@@ -83,7 +83,7 @@ impl Default for Fixture {
 				source: json!({"kind":"memory","text":"source text"}),
 				revision: 3,
 				point_id: Uuid::from_u128(4),
-				state: "PENDING".into(),
+				state: aidash_domain::semantic::indexing::EntryState::Pending,
 				attempts: 0,
 			},
 			old: None,
@@ -179,15 +179,22 @@ impl Drop for Cleanup {
 
 #[async_trait]
 impl SemanticIndexingRepository for Fixture {
-	async fn begin_visibility(&self) -> Result<Box<dyn SemanticVisibility>> {
+	async fn begin_visibility(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn SemanticVisibility>> {
 		self.record("visibility")?;
 		Ok(Box::new(Visibility(self.clone())))
 	}
-	async fn due(&self) -> Result<Vec<Uuid>> {
+	async fn due(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<Uuid>> {
 		self.record("due")?;
 		Ok(vec![self.id()])
 	}
-	async fn initial(&self, _: Uuid) -> Result<Option<(Uuid, Value)>> {
+	async fn initial(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<(Uuid, Value)>> {
 		self.record("initial")?;
 		let s = self.0.lock().unwrap();
 		Ok(s.exists.then(|| (s.entry.thread_id, s.authority.clone())))
@@ -257,7 +264,7 @@ impl SemanticIndexingRepository for Fixture {
 		}
 		Ok(INDEXED_IMAGE.to_vec())
 	}
-	async fn cleanup_due(&self) -> Result<CleanupBatch> {
+	async fn cleanup_due(&self, _outside: &mut crate::OutsideTx) -> Result<CleanupBatch> {
 		self.record("cleanup_due")?;
 		let s = self.0.lock().unwrap();
 		Ok(CleanupBatch {
@@ -407,7 +414,7 @@ impl SemanticIndexingSession for Session {
 		s.next_point = Some(point);
 		s.entry.point_id = point;
 		s.entry.revision += 1;
-		s.entry.state = "PENDING".into();
+		s.entry.state = aidash_domain::semantic::indexing::EntryState::Pending;
 		Ok(s.entry.clone())
 	}
 	async fn schedule_point(&mut self, _: &str) -> Result<()> {
@@ -445,9 +452,20 @@ impl SemanticIndexingSession for Session {
 	async fn ready(&mut self, _: Uuid) -> Result<()> {
 		self.fixture.record("ready")
 	}
-	async fn failed(&mut self, _: Uuid, attempts: i32, delay: f64) -> Result<()> {
+	async fn failed(
+		&mut self,
+		_: Uuid,
+		failure: aidash_domain::semantic::indexing::IndexFailure,
+	) -> Result<()> {
 		self.fixture.record("failed")?;
-		self.fixture.0.lock().unwrap().retry = Some((attempts, delay));
+		match failure {
+			aidash_domain::semantic::indexing::IndexFailure::Retry { attempts, delay } => {
+				self.fixture.0.lock().unwrap().retry = Some((attempts, delay))
+			}
+			aidash_domain::semantic::indexing::IndexFailure::Failed { .. } => {
+				self.fixture.record("exhausted")?
+			}
+		}
 		Ok(())
 	}
 }
@@ -529,6 +547,7 @@ impl VectorIndex for Fixture {
 	}
 	async fn query(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &VectorConfig,
 		_: &str,
 		_: &[f32],
@@ -537,7 +556,14 @@ impl VectorIndex for Fixture {
 	) -> Result<Vec<Point>> {
 		panic!("indexing cannot query candidates")
 	}
-	async fn present(&self, _: &VectorConfig, _: &str, _: &str, _: &[Uuid]) -> Result<bool> {
+	async fn present(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &VectorConfig,
+		_: &str,
+		_: &str,
+		_: &[Uuid],
+	) -> Result<bool> {
 		self.record("present")?;
 		Ok(self.0.lock().unwrap().present)
 	}
@@ -720,7 +746,7 @@ async fn repeated_revocation_keeps_tombstones_without_duplicate_history() {
 	{
 		let mut s = f.0.lock().unwrap();
 		s.text = None;
-		s.entry.state = "REVOKED".into();
+		s.entry.state = aidash_domain::semantic::indexing::EntryState::Revoked;
 	}
 	assert!(run_process(&f, f.id()).await.unwrap());
 	assert!(f.has("retire"));
@@ -732,7 +758,7 @@ async fn an_acknowledged_current_point_is_deferred_without_embedding() {
 	let f = Fixture::default();
 	{
 		let mut s = f.0.lock().unwrap();
-		s.entry.state = "READY".into();
+		s.entry.state = aidash_domain::semantic::indexing::EntryState::Ready;
 		s.old = Some((Some(indexing::content_digest("source text")), false));
 		s.present = true;
 	}
@@ -794,7 +820,7 @@ async fn a_present_check_failure_rewrites_the_current_point_under_the_same_autho
 	f.fault("present");
 	{
 		let mut s = f.0.lock().unwrap();
-		s.entry.state = "READY".into();
+		s.entry.state = aidash_domain::semantic::indexing::EntryState::Ready;
 		s.old = Some((Some(indexing::content_digest("source text")), false));
 	}
 	assert!(run_process(&f, f.id()).await.unwrap());
@@ -1166,6 +1192,16 @@ async fn a_retired_working_image_is_never_embedded() {
 	assert!(fixture.has("retire"));
 	assert!(!fixture.has("image"));
 	assert!(!fixture.has("embed_image"));
+}
+
+#[tokio::test]
+async fn exhausted_indexing_commits_the_failure_without_another_automatic_retry() {
+	let f = Fixture::default();
+	f.fault("embed");
+	f.0.lock().unwrap().entry.attempts = 9;
+	assert!(run_process(&f, f.id()).await.unwrap());
+	assert!(f.has("exhausted") && f.has("history:ERROR") && f.has("commit"));
+	assert!(f.0.lock().unwrap().retry.is_none());
 }
 
 /// The test's embedding call: it never answers while `pending` is set.

@@ -46,6 +46,7 @@ fn fixture() -> Fixture {
 		requester: requester.into(),
 		agent: Some(agent("reporter")),
 		playbook: None,
+		conductor: false,
 		state: "active".into(),
 		created_by_task: (requester == "alice").then_some(creating_task),
 	};

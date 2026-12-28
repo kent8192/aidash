@@ -99,7 +99,10 @@ impl MappingRepository for Repository<'_> {
 	) -> futures_util::future::BoxFuture<'o, Result<()>> {
 		Box::pin(async move {
 			let _visibility = if enabled {
-				Some(VisibilityEpoch::begin_for(&self.runtime.store, "peer_mapping").await?)
+				Some(
+					VisibilityEpoch::begin_for(outside, &self.runtime.store, "peer_mapping")
+						.await?,
+				)
 			} else {
 				None
 			};
@@ -115,7 +118,8 @@ impl MappingRepository for Repository<'_> {
 					format!("oidc:{}", administrator.identity_id)
 				});
 			let checks =
-				crate::authorization::identity::OriginChecks::credentials(pool, scope).await?;
+				crate::authorization::identity::OriginChecks::credentials(outside, pool, scope)
+					.await?;
 			pool.scoped_boxed(outside, scope, move |tx, _within| {
 				tx.origins = checks;
 				Box::pin(async move {
@@ -138,6 +142,7 @@ impl MappingRepository for Repository<'_> {
 	}
 	async fn resolved(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		node: &NodeName,
 		source: &NodeAddress,
@@ -147,7 +152,7 @@ impl MappingRepository for Repository<'_> {
 			self.runtime
 				.store
 				.pool
-				.in_scope(&TenancyScope::Tenant(tenant.clone())),
+				.in_scope_with(outside, &TenancyScope::Tenant(tenant.clone())),
 			tenant,
 			node,
 			source,
@@ -156,12 +161,16 @@ impl MappingRepository for Repository<'_> {
 		.await
 		.map_err(Into::into)
 	}
-	async fn credential_subject(&self, mapping: &Mapping) -> Result<Option<String>> {
+	async fn credential_subject(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		mapping: &Mapping,
+	) -> Result<Option<String>> {
 		credential_subject_in(
 			self.runtime
 				.store
 				.pool
-				.in_scope(&TenancyScope::tenant(&mapping.tenant)?),
+				.in_scope_with(outside, &TenancyScope::tenant(&mapping.tenant)?),
 			mapping,
 		)
 		.await

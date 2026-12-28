@@ -75,6 +75,13 @@ pub enum QueueNotice {
 		fields: Value,
 		state: String,
 	},
+	ExpertIntervention {
+		fields: Value,
+		state: String,
+	},
+	CollectorIntervention {
+		fields: Value,
+	},
 	ExpertRedeliveryRefused {
 		fields: Value,
 		why: String,
@@ -212,6 +219,8 @@ pub enum QueueNotice {
 pub enum BlockCause {
 	RecipientEnded,
 	RequiredReplyAbsent,
+	DeliveryHoldUnresolvable,
+	AcceptanceWaitExpired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,6 +383,21 @@ impl Notify for QueueNotice {
 				fields.clone(),
 			)
 			.quoting(Quote::new(QuoteAuthor::Node, state)),
+			Self::ExpertIntervention { fields, state } => about(
+				agent_code!("work_queue_expert_intervention"),
+				statement!(
+					"An external expert seat paused pending Intervention before answering its request. The open Ask stays intact without redelivery while the Intervention is unresolved."
+				),
+				fields.clone(),
+			)
+			.quoting(Quote::new(QuoteAuthor::Node, state)),
+			Self::CollectorIntervention { fields } => about(
+				agent_code!("work_queue_collector_intervention"),
+				statement!(
+					"A Work Queue Collector recipient paused pending Intervention while input admission remains open."
+				),
+				fields.clone(),
+			),
 			Self::ExpertRedeliveryRefused { fields, why } => about(
 				agent_code!("work_queue_expert_redelivery_refused"),
 				statement!(

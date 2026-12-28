@@ -3,8 +3,6 @@
 //! migration Job runs it, so these tests also prove that the command works
 //! under `FORCE ROW LEVEL SECURITY` with that login.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
 use aidash_server::apps::identity::models::{
 	AuthorizationBundle, AuthorizationCatalog, AuthorizationCatalogHistory, DemoDataLoad,
 	DemoReservation, DemoTenant, Node, Tenant,
@@ -12,6 +10,8 @@ use aidash_server::apps::identity::models::{
 use aidash_server::apps::identity::services::tenant_purge;
 use aidash_server::registry::Search;
 use aidash_server::store::Store;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 use native_database::{DatabaseFixture, database};
 use reinhardt::db::orm::Model;
 use rstest::rstest;
@@ -444,12 +444,19 @@ async fn demo_data_loads_once_and_adds_only_what_is_missing(#[future] database: 
 	)
 	.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new(acme.clone()).unwrap();
-	let tool = registry
-		.get(&tenant, "weather-lookup", "1.0.0")
-		.await
-		.unwrap();
+	let tool = aidash_server::database::test_root(async |outside| {
+		registry
+			.get(outside, &tenant, "weather-lookup", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(tool.config["registry_deployment"], DEPLOYMENT);
-	let listed = registry.list(&tenant, &Search::default()).await.unwrap();
+	let listed = aidash_server::database::test_root(async |outside| {
+		registry.list(outside, &tenant, &Search::default()).await
+	})
+	.await
+	.unwrap();
 	assert!(listed.iter().any(|entry| entry.id == "research-assistant"));
 
 	// Act: the same inputs again.
@@ -553,7 +560,11 @@ async fn a_purged_demo_tenant_is_not_recreated_by_a_changed_load(
 
 	// Act: purge the Tenant's rows. The Store shares the fixture's pool, so it
 	// stays open for the reload below.
-	tenant_purge::sweep(&store, 365).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		tenant_purge::sweep(outside, &store, 365).await
+	})
+	.await
+	.unwrap();
 
 	// Assert: the key-to-tombstone mapping survived the purge.
 	let mapping = f

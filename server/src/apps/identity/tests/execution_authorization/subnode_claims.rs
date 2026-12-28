@@ -4,6 +4,7 @@
 //! and the Run. These tests run with the lock order enforced.
 use super::*;
 use aidash_server::database::lock_order::{self, LockKey, LockMode, LockResource};
+use common::native_application as fixture;
 use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 
 const MEMBERS: [&str; 2] = ["subnode-leader", "subnode-second"];
@@ -57,19 +58,18 @@ async fn open_task(
 			"name": {"en": "Claude Ext"}, "description": {"en": "ACP external agent seat"},
 			"config": {"harness": "claude_code", "model": "claude-sonnet-4-5", "guidance": "Work."}
 		});
-		let (status, body) = request(app, &rig.token, "POST", "/api/registry", entry).await;
+		let (status, body) = app.post_as(&rig.token, "/api/registry", entry).await;
 		assert_eq!(status, 200, "register: {body}");
-		let (status, body) = request(
-			app,
-			&rig.token,
-			"POST",
-			"/api/authorization/acme/catalog/approvals",
-			json!({"node": rig.node.node.as_str(), "approvals": [{
-				"entry": {"id": EXTERNAL, "version": "1.0.0"},
-				"expected_revision": 0, "enabled": true
-			}]}),
-		)
-		.await;
+		let (status, body) = app
+			.post_as(
+				&rig.token,
+				"/api/authorization/acme/catalog/approvals",
+				json!({"node": rig.node.node.as_str(), "approvals": [{
+					"entry": {"id": EXTERNAL, "version": "1.0.0"},
+					"expected_revision": 0, "enabled": true
+				}]}),
+			)
+			.await;
 		assert_eq!(status, 200, "approve: {body}");
 		sqlx::query(
 			"INSERT INTO subnode_members (subnode_id, agent_id, tenant, agent_version, \
@@ -104,20 +104,16 @@ impl OpenTask {
 		tokio::spawn(async move {
 			match handover {
 				Handover::Claim => {
-					request(
-						&app,
+					app.post_as(
 						&token,
-						"POST",
 						&format!("/api/tasks/{task}/claim"),
 						json!({"revision":0,"agent":agent}),
 					)
 					.await
 				}
 				Handover::Delegate => {
-					request(
-						&app,
+					app.post_as(
 						&token,
-						"POST",
 						&format!("/api/tasks/{task}/delegate"),
 						json!({"node_id":node,"agent":agent}),
 					)
@@ -129,7 +125,11 @@ impl OpenTask {
 						pool: f.store.pool.clone(),
 					};
 					let aidash_server::authorization::identity::Actor::Subject(identity) =
-						authorization.authenticate(&token).await.unwrap()
+						aidash_server::database::test_root(async |outside| {
+							authorization.authenticate(outside, &token).await
+						})
+						.await
+						.unwrap()
 					else {
 						panic!("a Subject Credential authenticates a subject")
 					};
@@ -194,9 +194,7 @@ impl OpenTask {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_person_hands_out_a_task_of_an_active_subnode(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[values(Handover::Claim, Handover::Delegate, Handover::ExternalSeat)] handover: Handover,
 ) {
 	// Arrange
@@ -210,7 +208,11 @@ async fn a_person_hands_out_a_task_of_an_active_subnode(
 	let events = if handover == Handover::Claim { 1 } else { 2 };
 	assert_eq!(open.written().await, ("CLAIMED".into(), 1, 1, events));
 	let run = open.rig.run_of_task(open.task).await;
-	let run = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(run.thread_id, open.thread);
 	assert_eq!(subnode_state(&open.rig, open.subnode).await, "active");
 	cleanup(f, &url, &schema).await;
@@ -221,9 +223,7 @@ async fn a_person_hands_out_a_task_of_an_active_subnode(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_handover_that_waited_for_a_subnode_change_writes_nothing(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[values(Handover::Claim, Handover::Delegate, Handover::ExternalSeat)] handover: Handover,
 	#[values(Change::Dissolve, Change::RemoveMember)] change: Change,
 ) {
@@ -306,9 +306,7 @@ async fn a_handover_that_waited_for_a_subnode_change_writes_nothing(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_dissolved_subnode_refuses_the_handover_of_its_open_task(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[values(Handover::Claim, Handover::Delegate, Handover::ExternalSeat)] handover: Handover,
 ) {
 	// Arrange

@@ -591,15 +591,14 @@ pub(crate) async fn render_page(
 
 #[cfg(test)]
 mod tests {
-	#[test]
-	fn cached_drawing_does_not_embed_the_image_reservation() {
-		assert!(std::mem::size_of::<super::Drawing>() < 64);
-	}
-
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::PoolFixture as _;
 	use std::time::Duration;
 	use tokio::time::timeout;
+
+	// A cache hit must not carry an image reservation inline.
+	const _: () = assert!(std::mem::size_of::<Drawing>() < 64);
 
 	#[rstest::rstest]
 	#[tokio::test]

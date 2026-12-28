@@ -13,6 +13,8 @@ fn completion(
 		text: "answer".into(),
 		report: Vec::new(),
 		verdict: verdict.map(|verdict| Judgment {
+			unmet_criterion: None,
+			correction: None,
 			verdict,
 			reason: "judged".into(),
 		}),

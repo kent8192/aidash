@@ -18,7 +18,6 @@ use std::{
 	sync::Arc,
 	time::Duration,
 };
-use tokio::time::timeout;
 use uuid::Uuid;
 
 pub const SERVER_TIMEOUT: Duration = crate::mcp_listing::MCP_LIST_TIMEOUT;
@@ -93,11 +92,10 @@ pub async fn list_servers(
 					let config = config.clone();
 					group.spawn_root(outside, move |child| {
 						Box::pin(async move {
-							let listing = match timeout(
-								STDIO_SERVER_TIMEOUT,
-								stdio.list(child, run, &server_id, &config),
-							)
-							.await
+							let listing = match child
+								.deadline(STDIO_SERVER_TIMEOUT)
+								.run(stdio.list(child, run, &server_id, &config))
+								.await
 							{
 								Ok(Ok(tools)) => Listing::Listed(tools),
 								Ok(Err(Error::Invalid(cause))) => Listing::Unavailable(cause),

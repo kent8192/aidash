@@ -2,6 +2,9 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::apps::identity::models::DashboardIdentity;
+use crate::authorization::identity::OriginChecks;
+use crate::database::fixture::PoolFixture as _;
+use crate::database::native::{Opening, ended, with_disposal_fence};
 use aidash_application::ports::{
 	accounts::Authority,
 	authorization::dashboard::{AccountPolicy, Issuer},
@@ -69,6 +72,17 @@ impl Authority for Online {
 	}
 }
 
+/// Run a preflight as an opener does, on a token of its own.
+async fn opened<T>(work: impl AsyncFnOnce(&Opening) -> Result<T>) -> Result<T> {
+	crate::database::test_root(async |outside| {
+		with_disposal_fence(outside, "origin preflight", async |opening| {
+			ended(work(&opening).await)
+		})
+		.await
+	})
+	.await
+}
+
 #[rstest]
 #[tokio::test]
 async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_its_source(
@@ -85,12 +99,15 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		.replace("acme", 0, policy, "deployment_administrator")
 		.await
 		.unwrap();
-	let credential = crate::authorization::Authorization { pool: pool.clone() }
-		.issue_credential("acme", "alice", 3600, "deployment_administrator")
-		.await
-		.unwrap()
-		.credential
-		.id;
+	let credential = crate::database::test_root(async |outside| {
+		crate::authorization::Authorization { pool: pool.clone() }
+			.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
+			.await
+	})
+	.await
+	.unwrap()
+	.credential
+	.id;
 	let source = Uuid::new_v4();
 	let mapping = Uuid::new_v4();
 	let run = Uuid::new_v4();
@@ -225,7 +242,8 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	let pool = pool.with_dashboard_policy(Some(policy.clone()));
 	let check = async || -> Result<()> {
 		let checks =
-			crate::authorization::identity::OriginChecks::prepare(&pool, &scope, "alice").await?;
+			opened(async |opening| OriginChecks::prepare(opening, &pool, &scope, "alice").await)
+				.await?;
 		let mut tx = pool.begin(&scope).await?;
 		tx.origins = checks;
 		let checked = DashboardExecutionOrigin::require_current(&mut tx, run).await;
@@ -234,7 +252,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	};
 	check().await.unwrap();
 	let stale_checks =
-		crate::authorization::identity::OriginChecks::prepare(&pool, &scope, "alice")
+		opened(async |opening| OriginChecks::prepare(opening, &pool, &scope, "alice").await)
 			.await
 			.unwrap();
 	// Admission can persist exactly the checked source and mapping revision.
@@ -375,6 +393,14 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		|update| {
 			update
 				.value(Alias::new("control"), "ACTIVE")
+				.value_expr(
+					Alias::new("control_source"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN 'system' ELSE control_source END"),
+				)
+				.value_expr(
+					Alias::new("control_revision"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN control_revision + 1 ELSE control_revision END"),
+				)
 				.value(Alias::new("causes"), serde_json::json!({}))
 				.value(Alias::new("lease_owner"), worker)
 				.and_where(Expr::col("id").eq(Expr::value(run)));
@@ -484,23 +510,25 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 			.unwrap();
 	}
 	tx.commit().await.unwrap();
-	use crate::authorization::identity::OriginChecks;
-	let own = OriginChecks::prepare(&pool, &scope, "alice")
+	let own = opened(async |opening| OriginChecks::prepare(opening, &pool, &scope, "alice").await)
 		.await
 		.unwrap()
 		.unwrap();
 	assert!(own.has_origin(run) && own.has_origin(outage));
 	assert!(!own.has_origin(terminal) && !own.has_origin(cancelled));
-	let unrelated = OriginChecks::prepare(&pool, &scope, "unrelated")
-		.await
-		.unwrap()
-		.unwrap();
+	let unrelated =
+		opened(async |opening| OriginChecks::prepare(opening, &pool, &scope, "unrelated").await)
+			.await
+			.unwrap()
+			.unwrap();
 	assert!(!unrelated.has_origin(run));
 	assert!(!unrelated.was_mapped(credential));
-	let resumed = OriginChecks::for_worker(&pool, &scope, "alice", outage)
-		.await
-		.unwrap()
-		.unwrap();
+	let resumed = opened(async |opening| {
+		OriginChecks::for_worker(opening, &pool, &scope, "alice", outage).await
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	assert!(resumed.has_origin(outage));
 	assert!(resumed.has_origin(run));
 	assert!(!resumed.has_origin(terminal) && !resumed.has_origin(cancelled));
@@ -510,10 +538,20 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	);
 	// The creator may have finished before the next pass. A different
 	// caller still needs the recipient mapping, not a new admission epoch.
-	let pass = OriginChecks::for_run(&pool, &scope, "unrelated", terminal, Some(shared_thread))
+	let pass = opened(async |opening| {
+		OriginChecks::for_run(
+			opening,
+			&pool,
+			&scope,
+			"unrelated",
+			terminal,
+			Some(shared_thread),
+		)
 		.await
-		.unwrap()
-		.unwrap();
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	assert!(pass.has_origin(terminal) && pass.has_origin(outage));
 	assert!(!pass.has_origin(cancelled));
 	pass.require_mapping(source, mapping, 1).unwrap();

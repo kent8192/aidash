@@ -645,7 +645,7 @@ pub(crate) async fn published(
 	Ok(Some((
 		Publication {
 			content,
-			producer: QueryRow::from_backend_row(row).get("producer_run_id"),
+			producer: row.get("producer_run_id"),
 			audience: parse_audience(&scope, audience)?,
 			subnode_handoff,
 		},

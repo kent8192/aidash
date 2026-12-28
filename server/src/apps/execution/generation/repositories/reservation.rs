@@ -224,7 +224,14 @@ impl GenerationReservationScope for Session<'_> {
 			.fetch_optional(&mut **tx)
 			.await?
 		};
-		Ok(existing.map(|(digest, state)| ReservationBinding { digest, state }))
+		existing
+			.map(|(digest, state)| {
+				Ok(ReservationBinding {
+					digest,
+					state: aidash_domain::generation::lifecycle::ReservationState::parse(&state)?,
+				})
+			})
+			.transpose()
 	}
 	async fn debit_budget(&mut self, job: &Request, usage: &Usage) -> Result<u64> {
 		let tx = &mut self.transaction;

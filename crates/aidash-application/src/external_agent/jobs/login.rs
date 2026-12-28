@@ -14,6 +14,7 @@ use crate::{
 		runner::RunnerTransport,
 	},
 };
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::{
 	capabilities::operations::reconciliation::Snapshot,
 	external_agent::{
@@ -86,7 +87,7 @@ impl Login {
 				return Ok(());
 			}
 		};
-		operation.state = "running".into();
+		operation.state = OperationState::Running;
 		operation.result["login"] = serde_json::to_value(&self)?;
 		Ok(())
 	}
@@ -115,7 +116,7 @@ impl Login {
 					if !state_matches(&operation, expected, current_cancelling, cancelling) {
 						return Ok(());
 					}
-					let before = operation.state.clone();
+					let before = operation.state;
 					let end = match (signed_in, cancelling, declined) {
 						(true, ..) => SignInEnd::SignedIn,
 						(false, true, _) => SignInEnd::Abandoned,
@@ -124,7 +125,7 @@ impl Login {
 					};
 					self.end(scope, &operation, end).await?;
 					finish(&mut operation, end, cancelling, true);
-					persist(scope, &operation, &before).await
+					persist(scope, &mut operation, before).await
 				})
 			})
 			.await;
@@ -207,7 +208,7 @@ impl Login {
 				if !state_matches(&operation, expected, current_cancelling, cancelling) {
 					return Ok(());
 				}
-				let before = operation.state.clone();
+				let before = operation.state;
 				if matches!(observed.state, State::Absent) {
 					let end = if cancelling {
 						SignInEnd::Abandoned
@@ -216,7 +217,7 @@ impl Login {
 					};
 					self.end(scope, &operation, end).await?;
 					finish(&mut operation, end, cancelling, false);
-					return persist(scope, &operation, &before).await;
+					return persist(scope, &mut operation, before).await;
 				}
 				if let Some(harness_raw) = &open_sign_in_harness {
 					let request = scope
@@ -225,7 +226,7 @@ impl Login {
 					self.request = Some(request);
 				}
 				operation.result["login"] = serde_json::to_value(&self)?;
-				persist(scope, &operation, &before).await
+				persist(scope, &mut operation, before).await
 			})
 		})
 		.await
@@ -259,14 +260,13 @@ impl Login {
 fn finish(operation: &mut Snapshot, end: SignInEnd, cancelling: bool, termination_confirmed: bool) {
 	let signed_in = end == SignInEnd::SignedIn;
 	operation.state = if cancelling {
-		"cancelled"
+		OperationState::Cancelled
 	} else if operation.result["prompt_queued"] == false {
-		"failed"
+		OperationState::Failed
 	} else {
 		// Signing in does not settle what the queued prompt already did.
-		"uncertain"
-	}
-	.into();
+		OperationState::Uncertain
+	};
 	operation.result["status"] = json!(if cancelling {
 		"cancelled"
 	} else if signed_in {

@@ -16,6 +16,7 @@ use reinhardt::{
 use staging::StagingRow;
 use tokio::io::AsyncReadExt;
 
+#[derive(Serialize, Deserialize)]
 pub(super) struct Prepared {
 	pub(super) base: PublishBase,
 	pub(super) changes: Vec<Change>,
@@ -26,6 +27,19 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
+	pub(super) fn retain_paths(&mut self, changes: &[Change]) {
+		let paths: BTreeSet<_> = changes.iter().map(Change::path).collect();
+		self.changes.retain(|change| paths.contains(change.path()));
+		self.evidence.retain(|e| paths.contains(e.path.as_str()));
+		self.changed_proposals
+			.retain(|e| paths.contains(e.path.as_str()));
+		self.observed_keys
+			.retain(|(_, e)| paths.contains(e.path.as_str()));
+		if let PublishBase::Paths(base) = &mut self.base {
+			base.retain(|path, _| paths.contains(path.as_str()));
+		}
+	}
+
 	pub(super) async fn recheck_goal(&mut self, access: &mut Access, run: &Run) -> Result<()> {
 		if !self.changed_proposals.is_empty() {
 			// The current Goal contract stores verdicts without artifact digest
@@ -187,7 +201,7 @@ pub(super) async fn recover_staging(
 				if row.owner_token != owner_token && row.lease_until > now {
 					return Err(Error::SweepBusy("Drive staging"));
 				}
-				let reusable = row.state == "uploaded"
+				let reusable = row.state == aidash_domain::drive::pipeline::StagingState::Uploaded
 					&& needed.get(row.digest.as_str()) == Some(&row.size)
 					&& store
 						.capabilities

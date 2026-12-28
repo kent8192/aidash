@@ -55,16 +55,22 @@ pub(crate) struct Authority {
 	check: Check,
 }
 impl Authority {
+	/// Check the Binding online before the repository opens its transaction, on
+	/// a root of its own as that transaction has.
 	pub(crate) async fn preflight(authority: Option<&Self>) -> Result<Option<uuid::Uuid>> {
-		match authority {
-			Some(authority) => {
+		let Some(authority) = authority.cloned() else {
+			return Ok(None);
+		};
+		crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move {
 				authority
 					.identity
-					.checked_source(&authority.store.pool)
+					.checked_source(outside, &authority.store.pool)
 					.await
-			}
-			None => Ok(None),
-		}
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Unavailable(error.to_string()))?
 	}
 
 	pub(crate) fn new(

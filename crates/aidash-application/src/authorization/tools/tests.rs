@@ -3,7 +3,7 @@ use crate::ports::authorization::tools::{AgentToolRepository, AgentToolScope};
 use aidash_domain::ForbiddenReason;
 use aidash_domain::coordination::{call::CallRefusal, task::TaskRefusal};
 use aidash_domain::{
-	HumanRequest, RunControl, RunPhase, Task, TaskStatus,
+	HumanRequest, Task,
 	policy::Resource,
 	registry::{
 		Entry,
@@ -18,6 +18,48 @@ use rstest::{fixture, rstest};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
+/// Run `work` as the root of a task, with its token.
+async fn rooted<T>(work: impl AsyncFnOnce(&mut crate::OutsideTx) -> T) -> T {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(|_| {}, work)).await
+}
+async fn gate(
+	repository: &Repository,
+	run: &RunMetadata,
+	agent: &AgentConfig,
+	call: &ToolCall,
+	contract: &ToolContract,
+) -> Result<()> {
+	rooted(async |outside| super::authorize(outside, repository, run, agent, call, contract).await)
+		.await
+}
+async fn filter_tools<T: Send>(
+	repository: &Repository,
+	agent: &AgentConfig,
+	tools: &mut BTreeMap<String, T>,
+	contract: impl Fn(&T) -> ToolContract + Send + Sync,
+) -> Result<()> {
+	rooted(async |outside| super::filter(outside, repository, agent, tools, contract).await).await
+}
+async fn filter_remote<T: Send>(
+	repository: &Repository,
+	tools: &mut BTreeMap<String, T>,
+	contract: impl Fn(&T) -> ToolContract,
+) -> Result<()> {
+	rooted(async |outside| super::filter_remote(outside, repository, tools, contract).await).await
+}
+async fn action(
+	repository: &Repository,
+	run: &RunMetadata,
+	action: &str,
+	kind: &str,
+	id: &str,
+) -> Result<()> {
+	rooted(async |outside| super::action(outside, repository, run, action, kind, id).await).await
+}
+async fn human_read(repository: &Repository, run: &RunMetadata, id: Uuid) -> Result<()> {
+	rooted(async |outside| super::human_read(outside, repository, run, id).await).await
+}
+
 #[rstest]
 #[tokio::test]
 async fn renamed_builtin_keeps_its_grant_resource_and_agent_flag(
@@ -27,7 +69,7 @@ async fn renamed_builtin_keeps_its_grant_resource_and_agent_flag(
 ) {
 	let contract = aidash_domain::tool::builtin_contract("task_create").unwrap();
 	let input = call("make_work", json!({}));
-	super::authorize(&repository, &run, &agent, &input, &contract)
+	gate(&repository, &run, &agent, &input, &contract)
 		.await
 		.unwrap();
 	assert_eq!(
@@ -42,7 +84,7 @@ async fn renamed_builtin_keeps_its_grant_resource_and_agent_flag(
 	agent.operations.remove("task_create");
 	let before = repository.calls();
 	assert!(matches!(
-		super::authorize(&repository, &run, &agent, &input, &contract).await,
+		gate(&repository, &run, &agent, &input, &contract).await,
 		Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::AgentFlag
 	));
 	assert_eq!(repository.calls(), before);
@@ -70,7 +112,7 @@ async fn catalog_refusals_keep_policy_apart_from_catalog_approval(
 			allowed_hosts: vec![],
 		},
 	);
-	let result = super::authorize(
+	let result = gate(
 		&repository,
 		&run,
 		&agent,
@@ -100,7 +142,7 @@ async fn renamed_registry_alias_uses_exact_reference(
 			allowed_hosts: vec![],
 		},
 	);
-	super::authorize(
+	gate(
 		&repository,
 		&run,
 		&agent,
@@ -141,13 +183,13 @@ async fn descriptor_authorization_accepts_only_lowered_concurrency(
 	contract.behavior.concurrency = Concurrency::Sequential;
 	let input = call("file_read", json!({"path":"notes.txt"}));
 	// Act / Assert: the lowered contract is the admitted provider contract.
-	super::authorize(&repository, &run, &agent, &input, &contract)
+	gate(&repository, &run, &agent, &input, &contract)
 		.await
 		.unwrap();
 	// Any other difference is still a changed contract.
 	contract.disclosure = DisclosureBoundary::Home;
 	assert!(matches!(
-		super::authorize(&repository, &run, &agent, &input, &contract).await,
+		gate(&repository, &run, &agent, &input, &contract).await,
 		Err(Error::Conflict(_))
 	));
 	// Narrowing never raises a Sequential provider's declaration.
@@ -156,7 +198,7 @@ async fn descriptor_authorization_accepts_only_lowered_concurrency(
 	let mut raised = sequential.declared_contract(identity).unwrap();
 	raised.behavior.concurrency = Concurrency::SharedRead;
 	assert!(matches!(
-		super::authorize(&repository, &run, &agent, &input, &raised).await,
+		gate(&repository, &run, &agent, &input, &raised).await,
 		Err(Error::Conflict(_))
 	));
 }
@@ -195,7 +237,7 @@ async fn external_agent_alias_checks_its_admitted_source_before_dispatch(
 	// Descriptor availability comes from an admitted Binding. The standalone
 	// builtin contract also checks the runtime capability flag on invocation.
 	let builtin = aidash_domain::tool::builtin_contract(TOOL).unwrap();
-	let disabled = super::authorize(&repository, &run, &agent, &call, &builtin).await;
+	let disabled = gate(&repository, &run, &agent, &call, &builtin).await;
 	assert!(
 		matches!(&disabled, Err(Error::AuthorityRefused(refusal)) if refusal.check == RefusalCheck::CoreCapability),
 		"{disabled:?}"
@@ -214,29 +256,29 @@ async fn external_agent_alias_checks_its_admitted_source_before_dispatch(
 	call.arguments["direction"] = json!("Create an editable deck.");
 	repository.direction = Some((Some(message), "Create an editable deck.".into()));
 	assert!(matches!(
-		super::authorize(&repository, &run, &agent, &call, &contract).await,
+		gate(&repository, &run, &agent, &call, &contract).await,
 		Err(Error::ToolRefused(_))
 	));
 	call.arguments["direction"] = json!("Use Claude Code for the slides.");
 	repository.direction = None;
 	// An alias and a believable model-supplied quote grant nothing by themselves.
 	assert!(matches!(
-		super::authorize(&repository, &run, &agent, &call, &contract).await,
+		gate(&repository, &run, &agent, &call, &contract).await,
 		Err(Error::ToolRefused(_))
 	));
 	repository.direction = Some((Some(message), "> Use Claude Code for the slides.".into()));
 	assert!(matches!(
-		super::authorize(&repository, &run, &agent, &call, &contract).await,
+		gate(&repository, &run, &agent, &call, &contract).await,
 		Err(Error::ToolRefused(_))
 	));
 	repository.direction = Some((Some(message), "Use Claude Code for the slides.".into()));
-	super::authorize(&repository, &run, &agent, &call, &contract)
+	gate(&repository, &run, &agent, &call, &contract)
 		.await
 		.unwrap();
 
 	call.arguments["direction"] = json!("Use ACP for the slides.");
 	repository.direction = Some((Some(message), "Use ACP for the slides.".into()));
-	super::authorize(&repository, &run, &agent, &call, &contract)
+	gate(&repository, &run, &agent, &call, &contract)
 		.await
 		.unwrap();
 
@@ -244,12 +286,12 @@ async fn external_agent_alias_checks_its_admitted_source_before_dispatch(
 	call.arguments["source"] = json!({"kind":"agent_instruction"});
 	call.arguments["direction"] = json!("For slides, use Claude Code.");
 	repository.direction = Some((None, "For slides, use Claude Code.".into()));
-	super::authorize(&repository, &run, &agent, &call, &contract)
+	gate(&repository, &run, &agent, &call, &contract)
 		.await
 		.unwrap();
 	call.arguments["harness"] = json!("codex");
 	assert!(matches!(
-		super::authorize(&repository, &run, &agent, &call, &contract).await,
+		gate(&repository, &run, &agent, &call, &contract).await,
 		Err(Error::ToolRefused(_))
 	));
 }
@@ -281,7 +323,7 @@ async fn filter_leaves_remote_tools_to_the_federation_tool_lists(
 			),
 		),
 	]);
-	super::filter(&repository, &agent, &mut tools, Clone::clone)
+	filter_tools(&repository, &agent, &mut tools, Clone::clone)
 		.await
 		.unwrap();
 	// Remote use is decided per call from Tool Reach and the lists (ADR 0139).
@@ -315,10 +357,10 @@ async fn authorize(
 			})
 	});
 	let Some(contract) = contract else {
-		refresh(repository).await?;
+		crate::OutsideTx::test_root(async |outside| refresh(outside, repository).await).await?;
 		return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 	};
-	super::authorize(repository, run, config, call, &contract).await
+	gate(repository, run, config, call, &contract).await
 }
 async fn filter<T: Send + Clone>(
 	repository: &Repository,
@@ -337,7 +379,7 @@ async fn filter<T: Send + Clone>(
 			(name.clone(), (value.clone(), contract))
 		})
 		.collect();
-	let result = super::filter(repository, config, &mut assembled, |(_, contract)| {
+	let result = filter_tools(repository, config, &mut assembled, |(_, contract)| {
 		contract.clone()
 	})
 	.await;
@@ -359,24 +401,15 @@ fn reference() -> EntityRef {
 #[fixture]
 fn run() -> RunMetadata {
 	RunMetadata {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: id(1),
 		task_id: id(2),
 		thread_id: id(3),
 		home_node: "aidash://home".into(),
 		agent_id: "producer".into(),
 		agent_version: "1".into(),
-		phase: RunPhase::Ready,
-		control: RunControl::Active,
-		step: 0,
 		revision: 5,
-		observed_input_seq: 0,
 		ledger_worker_ready: false,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at: Utc::now(),
+		..crate::test_support::ready_run_metadata(Utc::now())
 	}
 }
 #[fixture]
@@ -517,12 +550,20 @@ impl AgentToolRepository for Repository {
 	fn plugin_tools(&self) -> Option<&aidash_domain::agent_plugin::PluginTools> {
 		self.plugin_tools.as_ref()
 	}
-	async fn lease(&self) -> Result<Box<dyn AgentToolScope + '_>> {
+	async fn lease<'a>(
+		&'a self,
+		_outside: &'a mut crate::OutsideTx,
+	) -> Result<Box<dyn AgentToolScope + 'a>> {
 		self.record("lease");
 		self.check("lease")?;
 		Ok(Box::new(Scope(self)))
 	}
-	async fn grant_output(&self, task: Uuid) -> Result<bool> {
+	async fn replace_remote_authority(&self, _outside: &mut crate::OutsideTx) -> Result<bool> {
+		self.record("replace");
+		self.check("replace")?;
+		Ok(self.replace)
+	}
+	async fn grant_output(&self, _outside: &mut crate::OutsideTx, task: Uuid) -> Result<bool> {
 		self.record(format!("grant_output:{task}"));
 		Ok(self.outputs.contains(&task))
 	}
@@ -558,10 +599,8 @@ impl AgentToolScope for Scope<'_> {
 			}
 		}))
 	}
-	async fn replace_remote_authority(&mut self) -> Result<bool> {
-		self.0.record("replace");
-		self.0.check("replace")?;
-		Ok(self.0.replace)
+	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
+		result
 	}
 	async fn remote_tool_lists(
 		&mut self,
@@ -637,20 +676,8 @@ impl AgentToolScope for Scope<'_> {
 			id: key,
 			thread_id: id(3),
 			title: "saved".into(),
-			description: String::new(),
-			status: TaskStatus::Open,
-			goal: None,
-			outcome: None,
-			outcome_reason: None,
-			requirements: json!({}),
-			owner: None,
-			created_by: "saved creator".into(),
-			dependencies: vec![],
-			parent_id: None,
-			task_model: None,
-			started_by_duty: None,
 			revision: 7,
-			created_at: Utc::now(),
+			..crate::test_support::open_task("saved creator".into(), Utc::now())
 		})
 	}
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource> {
@@ -743,13 +770,15 @@ async fn remote_refresh_precedes_even_a_disabled_tool_flag(
 		authorize(&repository, &run, &agent, &call("task_create", json!({}))).await,
 		Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::AgentFlag
 	));
-	assert_eq!(repository.calls(), vec!["lease", "replace", "release"]);
+	assert_eq!(repository.calls(), vec!["replace"]);
 	assert!(repository.decisions().is_empty());
 }
 #[rstest]
 #[tokio::test]
 async fn local_refresh_has_no_authority_io(repository: Repository) {
-	refresh(&repository).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| refresh(outside, &repository).await)
+		.await
+		.unwrap();
 	assert!(repository.calls().is_empty());
 }
 #[rstest]
@@ -771,11 +800,11 @@ async fn missing_remote_lease_denies_before_tool_authorization(
 		.await,
 		Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::RemoteAuthority
 	));
-	assert_eq!(repository.calls(), vec!["lease", "replace", "release"]);
+	assert_eq!(repository.calls(), vec!["replace"]);
 	assert!(repository.decisions().is_empty());
 }
 #[rstest]
-#[case::replace("replace", vec!["lease", "replace", "release"])]
+#[case::replace("replace", vec!["replace"])]
 #[tokio::test]
 async fn refresh_failures_release_authority_and_keep_the_adapter_fault(
 	mut repository: Repository,
@@ -819,9 +848,7 @@ async fn remote_tool_evaluation_reacquires_after_releasing_its_refresh_lease(
 	assert_eq!(
 		repository.calls(),
 		vec![
-			"lease",
 			"replace",
-			"release",
 			"lease",
 			"require:builtin:workspace_read:tool.invoke",
 			"release"
@@ -916,14 +943,14 @@ async fn a_read_only_registry_tool_refuses_an_explicit_policy_deny(
 	repository.catalog.config = serde_json::to_value(&config).unwrap();
 	let contract = ToolContract::registry(reference(), &config);
 	let input = call("configured", json!({}));
-	super::authorize(&repository, &run, &agent, &input, &contract)
+	gate(&repository, &run, &agent, &input, &contract)
 		.await
 		.unwrap();
 	repository
 		.outcomes
 		.insert((reference().id, CALL_UNAPPROVED.into()), Outcome::Forbidden);
 	assert!(matches!(
-		super::authorize(&repository, &run, &agent, &input, &contract).await,
+		gate(&repository, &run, &agent, &input, &contract).await,
 		Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::CallUnapprovedDeny
 	));
 }
@@ -1020,18 +1047,17 @@ async fn missing_core_capability_is_denied_after_the_invoke_check(
 	);
 }
 #[rstest]
-#[case::list("skill_list",json!({}))]
-#[case::load("skill_load",json!({}))]
-#[case::read_id("skill_read",json!({"skill_id":null}))]
+#[case::read("skill_asset_read", json!({"alias":"skill"}))]
 #[tokio::test]
-async fn core_skill_operations_use_the_skill_flag_even_for_a_null_skill_id(
-	repository: Repository,
+async fn core_skill_operations_use_the_skill_flag_even_for_a_minimal_input(
+	mut repository: Repository,
 	run: RunMetadata,
 	mut agent: AgentConfig,
 	#[case] name: &str,
 	#[case] arguments: Value,
 ) {
 	agent.core_capabilities.skills = true;
+	asset_snapshot(&mut repository, &run);
 	authorize(&repository, &run, &agent, &call(name, arguments))
 		.await
 		.unwrap();
@@ -1523,12 +1549,14 @@ async fn only_task_delegate_names_another_task_and_its_own_task_keeps_its_contex
 	// No other tool asks the Home about a named Task.
 	let contract = aidash_domain::tool::builtin_contract("task_create").unwrap();
 	assert!(
-		delegated_output(
+		crate::OutsideTx::test_root(async |outside| delegated_output(
+			outside,
 			&repository,
 			&run,
 			&call("task_create", json!({"task_id":id(9)})),
 			&contract
 		)
+		.await)
 		.await
 		.unwrap()
 		.is_none()
@@ -1582,80 +1610,6 @@ async fn remote_execution_names_home_resources_for_forwarded_tools(
 		.await,
 		Ok(())
 	));
-}
-#[rstest]
-#[tokio::test]
-async fn a_configured_registry_skill_uses_catalog_authority_without_a_core_flag(
-	mut repository: Repository,
-	run: RunMetadata,
-	agent: AgentConfig,
-) {
-	repository.catalog.kind = "skill".into();
-	authorize(
-		&repository,
-		&run,
-		&agent,
-		&call("skill_read", json!({"skill":reference()})),
-	)
-	.await
-	.unwrap();
-	assert_eq!(
-		repository.calls(),
-		vec![
-			"lease",
-			"require:builtin:skill_read:tool.invoke",
-			"catalog:configured:skill.use",
-			"release"
-		]
-	);
-}
-#[rstest]
-#[case::not_configured(true)]
-#[case::wrong_kind(false)]
-#[tokio::test]
-async fn registry_skill_requires_both_configuration_and_a_skill_entry(
-	mut repository: Repository,
-	run: RunMetadata,
-	mut agent: AgentConfig,
-	#[case] not_configured: bool,
-) {
-	if not_configured {
-		agent.skills.clear();
-	} else {
-		repository.catalog.kind = "tool".into();
-	}
-	assert!(matches!(
-		authorize(
-			&repository,
-			&run,
-			&agent,
-			&call("skill_read", json!({"skill":reference()}))
-		)
-		.await,
-		Err(Error::Invalid(_))
-	));
-	assert_eq!(
-		repository
-			.calls()
-			.iter()
-			.filter(|name| name.starts_with("catalog:"))
-			.count(),
-		usize::from(!not_configured)
-	);
-}
-#[rstest]
-#[tokio::test]
-async fn malformed_registry_skill_keeps_the_original_invalid_json_message(
-	repository: Repository,
-	run: RunMetadata,
-	agent: AgentConfig,
-) {
-	let expected = serde_json::from_value::<EntityRef>(Value::Null)
-		.unwrap_err()
-		.to_string();
-	assert!(
-		matches!(authorize(&repository,&run,&agent,&call("skill_read",json!({"skill":null}))).await,Err(Error::Invalid(ref message)) if message==&expected)
-	);
 }
 /// A deferred snapshot binding the configured Registry Skill; returns its alias.
 fn asset_snapshot(repository: &mut Repository, run: &RunMetadata) -> String {
@@ -1897,7 +1851,7 @@ async fn filter_keeps_remote_candidates_before_lease_failure_and_does_not_refres
 		("task_create".into(), 2),
 		("task_delegate".into(), 3),
 		("plugin_bad".into(), 4),
-		("skill_read".into(), 5),
+		("skill_asset_read".into(), 5),
 		("human_request".into(), 6),
 	]);
 	assert_fault(
@@ -1911,7 +1865,7 @@ async fn filter_keeps_remote_candidates_before_lease_failure_and_does_not_refres
 			("task_create".into(), 2),
 			("task_delegate".into(), 3),
 			("plugin_bad".into(), 4),
-			("skill_read".into(), 5),
+			("skill_asset_read".into(), 5),
 			("human_request".into(), 6),
 		])
 	);
@@ -2023,7 +1977,17 @@ async fn explicit_remote_thread_actions_refresh_and_keep_current_context(
 	);
 	assert_eq!(decision.0.attributes, repository.context);
 	assert_eq!(decision.1, "thread.read");
-	assert_eq!(repository.calls()[..3], vec!["lease", "replace", "release"]);
+	assert_eq!(
+		repository.calls()[..3],
+		vec![
+			"replace".to_owned(),
+			"lease".into(),
+			format!(
+				"require:aidash://home/threads/{}:thread.read",
+				run.thread_id
+			),
+		]
+	);
 }
 #[rstest]
 #[case::thread("thread")]
@@ -2040,10 +2004,7 @@ async fn explicit_remote_actions_cannot_escape_the_admitted_resource(
 		action(&repository, &run, "read", kind, &id(9).to_string()).await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
-	assert_eq!(
-		repository.calls(),
-		vec!["lease", "replace", "release", "lease", "release"]
-	);
+	assert_eq!(repository.calls(), vec!["replace", "lease", "release"]);
 	assert!(repository.decisions().is_empty());
 }
 #[rstest]
@@ -2251,7 +2212,7 @@ mod agent_plugin_tools {
 		let (reference, input) = setup(&mut repository, &mut agent, read_only);
 		let contract = ToolContract::agent_plugin(identity(&reference), read_only);
 
-		super::super::authorize(&repository, &run, &agent, &input, &contract)
+		super::gate(&repository, &run, &agent, &input, &contract)
 			.await
 			.unwrap();
 
@@ -2278,7 +2239,7 @@ mod agent_plugin_tools {
 		let (reference, input) = setup(&mut repository, &mut agent, false);
 		let lenient = ToolContract::agent_plugin(identity(&reference), true);
 
-		let result = super::super::authorize(&repository, &run, &agent, &input, &lenient).await;
+		let result = super::gate(&repository, &run, &agent, &input, &lenient).await;
 
 		assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
 	}
@@ -2295,7 +2256,7 @@ mod agent_plugin_tools {
 		unpinned.tool = "delete".into();
 		let contract = ToolContract::agent_plugin(unpinned, false);
 
-		let result = super::super::authorize(&repository, &run, &agent, &input, &contract).await;
+		let result = super::gate(&repository, &run, &agent, &input, &contract).await;
 
 		assert!(
 			matches!(result, Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::PluginTool),
@@ -2314,7 +2275,7 @@ mod agent_plugin_tools {
 		repository.plugin_tools = None;
 		let contract = ToolContract::agent_plugin(identity(&reference), false);
 
-		let result = super::super::authorize(&repository, &run, &agent, &input, &contract).await;
+		let result = super::gate(&repository, &run, &agent, &input, &contract).await;
 
 		assert!(
 			matches!(result, Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::PluginTool),
@@ -2335,9 +2296,9 @@ mod agent_plugin_tools {
 		let foreign = ToolContract::agent_plugin(foreign, false);
 		let own = ToolContract::agent_plugin(identity(&reference), false);
 
-		let digest = super::super::authorize(&repository, &run, &agent, &input, &foreign).await;
+		let digest = super::gate(&repository, &run, &agent, &input, &foreign).await;
 		agent.agent_plugins.clear();
-		let removed = super::super::authorize(&repository, &run, &agent, &input, &own).await;
+		let removed = super::gate(&repository, &run, &agent, &input, &own).await;
 
 		assert!(
 			matches!(digest, Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::PluginTool),
@@ -2392,7 +2353,7 @@ mod agent_plugin_tools {
 		// so requiring it would refuse every stdio call of such an Agent.
 		agent.core_capabilities.shell = false;
 
-		super::super::authorize(&repository, &run, &agent, &input, &contract)
+		super::gate(&repository, &run, &agent, &input, &contract)
 			.await
 			.unwrap();
 
@@ -2417,7 +2378,7 @@ mod agent_plugin_tools {
 			.outcomes
 			.insert((id, CALL_UNAPPROVED.into()), Outcome::Forbidden);
 
-		let result = super::super::authorize(&repository, &run, &agent, &input, &contract).await;
+		let result = super::gate(&repository, &run, &agent, &input, &contract).await;
 
 		assert!(
 			matches!(result, Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::CallUnapprovedDeny),
@@ -2438,7 +2399,7 @@ mod agent_plugin_tools {
 		};
 		let remote = ToolContract::agent_plugin(identity, false);
 
-		let result = super::super::authorize(&repository, &run, &agent, &input, &remote).await;
+		let result = super::gate(&repository, &run, &agent, &input, &remote).await;
 
 		assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
 	}
@@ -2454,7 +2415,7 @@ async fn subnode_tool_allowance_is_enforced_for_advertising_and_calls(
 	repository.subnode_allowance = Some(aidash_domain::subnodes::Allowance::default());
 	let coordinate = aidash_domain::tool::builtin_contract("task_create").unwrap();
 	let restricted = aidash_domain::tool::builtin_contract("human_request").unwrap();
-	super::authorize(
+	gate(
 		&repository,
 		&run,
 		&agent,
@@ -2464,7 +2425,7 @@ async fn subnode_tool_allowance_is_enforced_for_advertising_and_calls(
 	.await
 	.unwrap();
 	assert!(matches!(
-		super::authorize(
+		gate(
 			&repository,
 			&run,
 			&agent,
@@ -2478,7 +2439,7 @@ async fn subnode_tool_allowance_is_enforced_for_advertising_and_calls(
 		("coordinate".into(), coordinate),
 		("restricted".into(), restricted),
 	]);
-	super::filter(&repository, &agent, &mut tools, Clone::clone)
+	filter_tools(&repository, &agent, &mut tools, Clone::clone)
 		.await
 		.unwrap();
 	assert!(tools.contains_key("coordinate"));
@@ -2486,7 +2447,7 @@ async fn subnode_tool_allowance_is_enforced_for_advertising_and_calls(
 	repository.conducted = true;
 	let create = aidash_domain::tool::builtin_contract("task_create").unwrap();
 	assert!(matches!(
-		super::authorize(
+		gate(
 			&repository,
 			&run,
 			&agent,
@@ -2496,7 +2457,7 @@ async fn subnode_tool_allowance_is_enforced_for_advertising_and_calls(
 		.await,
 		Err(Error::AuthorityRefused(_))
 	));
-	super::filter(&repository, &agent, &mut tools, Clone::clone)
+	filter_tools(&repository, &agent, &mut tools, Clone::clone)
 		.await
 		.unwrap();
 	assert!(tools.is_empty());
@@ -2523,13 +2484,13 @@ async fn journal_tools_are_offered_to_a_subnode_member_only_when_not_conducted(
 			.collect::<BTreeMap<_, _>>()
 	};
 	let mut tools = journal();
-	super::filter(&repository, &agent, &mut tools, Clone::clone)
+	filter_tools(&repository, &agent, &mut tools, Clone::clone)
 		.await
 		.unwrap();
 	assert_eq!(tools.len(), 3);
 	repository.conducted = true;
 	let mut tools = journal();
-	super::filter(&repository, &agent, &mut tools, Clone::clone)
+	filter_tools(&repository, &agent, &mut tools, Clone::clone)
 		.await
 		.unwrap();
 	assert!(tools.is_empty(), "{:?}", tools.keys().collect::<Vec<_>>());
@@ -2578,7 +2539,7 @@ async fn subnode_enforces_pinned_tool_and_secret_even_with_a_renamed_alias(
 	let contract = ToolContract::registry(reference(), &config);
 	let call = call("renamed", json!({}));
 	assert!(matches!(
-		super::authorize(&repository, &run, &agent, &call, &contract).await,
+		gate(&repository, &run, &agent, &call, &contract).await,
 		Err(Error::AuthorityRefused(_))
 	));
 	repository
@@ -2587,7 +2548,7 @@ async fn subnode_enforces_pinned_tool_and_secret_even_with_a_renamed_alias(
 		.unwrap()
 		.secrets
 		.insert("named-secret".into());
-	super::authorize(&repository, &run, &agent, &call, &contract)
+	gate(&repository, &run, &agent, &call, &contract)
 		.await
 		.unwrap();
 	let other = QualifiedRef {
@@ -2596,12 +2557,12 @@ async fn subnode_enforces_pinned_tool_and_secret_even_with_a_renamed_alias(
 	};
 	repository.subnode_allowance.as_mut().unwrap().tools = [other.resource_id()].into();
 	assert!(matches!(
-		super::authorize(&repository, &run, &agent, &call, &contract).await,
+		gate(&repository, &run, &agent, &call, &contract).await,
 		Err(Error::AuthorityRefused(_))
 	));
 	repository.subnode_allowance.as_mut().unwrap().tools.clear();
 	assert!(matches!(
-		super::authorize(&repository, &run, &agent, &call, &contract).await,
+		gate(&repository, &run, &agent, &call, &contract).await,
 		Err(Error::AuthorityRefused(_))
 	));
 }
@@ -2674,7 +2635,7 @@ async fn a_block_pattern_leaves_run_reach_tools_in_the_remote_tool_map(mut repos
 			)
 		})
 		.collect();
-	super::filter_remote(&repository, &mut tools, Clone::clone)
+	filter_remote(&repository, &mut tools, Clone::clone)
 		.await
 		.unwrap();
 	assert_eq!(
@@ -2897,9 +2858,7 @@ async fn conducted_participant_skill_support_requires_bound_skills(
 	mut agent: AgentConfig,
 ) {
 	use aidash_domain::registry::Entry;
-	use aidash_domain::registry::bindings::{
-		EXPOSURE_TOOLS, ResolvedBinding, SKILL_ASSET_READ, SKILL_TOOLS,
-	};
+	use aidash_domain::registry::bindings::{EXPOSURE_TOOLS, ResolvedBinding, SKILL_ASSET_READ};
 
 	repository.conducted = true;
 	repository.subnode_allowance = Some(aidash_domain::subnodes::Allowance::default());
@@ -2908,12 +2867,7 @@ async fn conducted_participant_skill_support_requires_bound_skills(
 	repository.snapshot = Some(empty_snapshot.clone());
 
 	// Without any bound Skill, plugin Skill, or skill root, skill support tools are refused.
-	for name in SKILL_TOOLS
-		.iter()
-		.chain(EXPOSURE_TOOLS)
-		.copied()
-		.chain([SKILL_ASSET_READ])
-	{
+	for name in EXPOSURE_TOOLS.iter().copied().chain([SKILL_ASSET_READ]) {
 		assert!(
 			matches!(
 				authorize(&repository, &run, &agent, &call(name, json!({}))).await,
@@ -2955,16 +2909,8 @@ async fn conducted_participant_skill_support_requires_bound_skills(
 		excluded_reason: None,
 	});
 	repository.snapshot = Some(with_skill);
-	for name in SKILL_TOOLS
-		.iter()
-		.chain(EXPOSURE_TOOLS)
-		.copied()
-		.chain([SKILL_ASSET_READ])
-	{
-		// A legacy skill read names no skill_id, and an asset read needs the
-		// alias a Discoverable capability would supply.
+	for name in EXPOSURE_TOOLS.iter().copied().chain([SKILL_ASSET_READ]) {
 		let arguments = match name {
-			"skill_read" => json!({"skill_id": null}),
 			SKILL_ASSET_READ => json!({"alias": "skill-creator"}),
 			_ => json!({}),
 		};
@@ -2994,7 +2940,7 @@ async fn a_named_topology_participant_cannot_discover_or_delegate(
 			)
 		})
 		.collect();
-	super::filter_remote(&repository, &mut tools, Clone::clone)
+	filter_remote(&repository, &mut tools, Clone::clone)
 		.await
 		.unwrap();
 	assert_eq!(

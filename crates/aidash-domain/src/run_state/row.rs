@@ -327,6 +327,7 @@ impl RecoveryState {
 		// until the worker has answered them.
 		let egress = std::mem::take(&mut self.egress_budget_paused);
 		let repeated = self.repeated_refusal.take().is_some();
+		let had_delivery_budget = self.failure_delivery_budget.take().is_some();
 		let had_call = self.paused_call.take().is_some();
 		let had_outage = self.outage.take().is_some();
 		let had_suspension = self.account_suspension_epoch.take().is_some();
@@ -348,7 +349,7 @@ impl RecoveryState {
 			self.node_retry = 0;
 			true
 		} else {
-			egress || repeated || had_call || had_outage || had_suspension
+			egress || repeated || had_delivery_budget || had_call || had_outage || had_suspension
 		};
 		ReleasedPause {
 			rewrite_pending,

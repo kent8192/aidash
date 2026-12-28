@@ -12,6 +12,7 @@ use crate::domain::{RecoveryState, RunState, ToolCallState};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::provider::{ModelResponse, ToolCall};
 use aidash_domain::tool::{AuthorityRefusal, RefusalCheck, RefusalKind, RefusedCall};
+use aidash_server::database::fixture::PoolFixture as _;
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::Model;
 use reinhardt::query::ExprTrait as _;
@@ -100,7 +101,11 @@ impl World {
 		}
 	}
 	async fn run(&self) -> crate::domain::Run {
-		self.store.run(&TEST_FIXTURE, self.id).await.unwrap()
+		crate::database::test_root(async |outside| {
+			self.store.run(outside, &TEST_FIXTURE, self.id).await
+		})
+		.await
+		.unwrap()
 	}
 	/// Journal the call as `status` says: nothing, refused, started or completed.
 	async fn journal(&self, status: &str) {
@@ -264,9 +269,19 @@ async fn a_plain_pause_by_a_person_is_not_declinable(
 		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
 		true,
 		|update| {
-			update.value("control", "PAUSED").and_where(
-				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(w.id)),
-			);
+			update
+				.value("control", "PAUSED")
+				.value_expr(
+					reinhardt::query::Alias::new("control_source"),
+					reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("control_revision"),
+					reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(w.id)),
+				);
 		},
 	)
 	.await

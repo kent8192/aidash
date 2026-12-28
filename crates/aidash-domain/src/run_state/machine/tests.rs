@@ -214,11 +214,9 @@ impl StateMachineTest for SystemUnderTest {
 					detail: "boom".into(),
 				})
 			}
-			Transition::FinishDeliveryFailed => RunEvent::FinishFailureDelivery {
-				delivered_status: Some(crate::TaskStatus::Failed),
-				retry_at: None,
-				error: None,
-			},
+			Transition::FinishDeliveryFailed => {
+				RunEvent::FinishFailureDelivery(Ok(crate::TaskStatus::Failed))
+			}
 		};
 
 		let is_safety_pause = matches!(transition, Transition::PauseSafety);
@@ -395,6 +393,27 @@ fn six_orthogonal_contracts_cover_pauses_settle_and_handoff() {
 			human_parent: false,
 		}),
 		HandoffReadiness::Blocked(HandoffBlock::TenantDeletion)
+	);
+
+	// Only the decision about this completion may release the saved draft.
+	let review_id = Uuid::new_v4();
+	let mut review = initial_slot();
+	review.lease_owner = None;
+	review.state = RunState::Waiting(Box::new(WaitingState::CompletionReview {
+		review_id,
+		resume: ResumeState::ToolCall(Box::default()),
+	}));
+	assert_eq!(
+		review.scheduling(),
+		SchedulingContract::Activation(ActivationTrigger::CompletionReview { review_id })
+	);
+	assert_eq!(
+		review.handoff_readiness(HandoffContext {
+			external_operation_pending: false,
+			authority_allows: true,
+			human_parent: false,
+		}),
+		HandoffReadiness::Blocked(HandoffBlock::UnsupportedWaitState)
 	);
 
 	// Settle Wait preserves resume state on handback and ignores causes.
@@ -719,6 +738,10 @@ fn resume_drops_only_the_released_wait_and_retains_live_resolvers() {
 			answer_by: None,
 			resume: ResumeState::Ready(Default::default()),
 		},
+		WaitingState::CompletionReview {
+			review_id: Uuid::from_u128(4),
+			resume: ResumeState::ToolCall(Box::default()),
+		},
 		WaitingState::Approval {
 			approval: crate::run_state::ApprovalRef::Capability {
 				approval_id: Uuid::from_u128(3),
@@ -733,6 +756,9 @@ fn resume_drops_only_the_released_wait_and_retains_live_resolvers() {
 		let mut held = initial_slot();
 		let (kind, detail) = match &wait {
 			WaitingState::Human { .. } => (WaitKind::Person, "Waiting for an answer"),
+			WaitingState::CompletionReview { .. } => {
+				(WaitKind::Person, "Waiting for completion review")
+			}
 			WaitingState::Approval { .. } => (WaitKind::Person, "Waiting for approval"),
 			_ => (WaitKind::Service, wait.reason()),
 		};
@@ -925,6 +951,7 @@ fn a_step_save_never_pauses_a_run_without_an_owner() {
 		RunEventKind::MediaRouteBlocked,
 		RunEventKind::ServiceUnavailable,
 		RunEventKind::PlanAllowanceExhausted,
+		RunEventKind::ThrottleExhausted,
 		RunEventKind::NodeUnreachable,
 		RunEventKind::SemanticBlocked,
 		RunEventKind::ContextBlocked,
@@ -934,9 +961,13 @@ fn a_step_save_never_pauses_a_run_without_an_owner() {
 			"{kind}"
 		);
 	}
-	// The two pauses a step may save open the Intervention that owns them.
+	// The pauses a step may save open the Intervention that owns them.
 	for (kind, owner) in [
 		(RunEventKind::RepeatPaused, intervention::Kind::RepeatPause),
+		(
+			RunEventKind::FoldVerificationFailed,
+			intervention::Kind::FoldVerificationFailed,
+		),
 		(
 			RunEventKind::ConductorRequestsStalled,
 			intervention::Kind::ConductorRequestsUnresolved,

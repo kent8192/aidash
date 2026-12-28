@@ -11,16 +11,17 @@
 //! Statement counts come from the thread-local SQLx tracing recorder; field sizes
 //! are compact JSON values after parsing and reserializing the response.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+use aidash_server::database::fixture::PoolFixture as _;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::statements;
 use serde_json::{Value, json};
 use std::{
 	collections::BTreeMap,
 	time::{Duration, Instant},
 };
 use uuid::Uuid;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
-#[path = "../../execution/tests/support/statements.rs"]
-mod statements;
 
 const THREADS: i64 = 665;
 const RUNS: i64 = 670;
@@ -169,13 +170,19 @@ async fn state_latency_with_665_threads_and_670_runs(
 		.await
 		.unwrap()
 	};
-	let mut last_thread = f
-		.store
-		.task(&aidash_application::tenancy::TEST_FIXTURE, first_task)
-		.await
-		.unwrap()
-		.thread_id
-		.to_string();
+	let mut last_thread = aidash_server::database::test_root(async |outside| {
+		f.store
+			.task(
+				outside,
+				&aidash_application::tenancy::TEST_FIXTURE,
+				first_task,
+			)
+			.await
+	})
+	.await
+	.unwrap()
+	.thread_id
+	.to_string();
 	let mut last_root = first_task;
 	while count("threads").await < THREADS {
 		let (status, thread) = common::request(

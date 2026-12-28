@@ -11,6 +11,7 @@ use aidash_domain::{
 	topology::work_queue::{
 		AcpItemMetadata, ManifestEntry, ProfileHoldRecord, QueueEvent, QueueItemStatus,
 		QueueParticipant, SharedOutageHold, SignInHold, WorkQueueSummary, delivery::DeliveryView,
+		follow_up::FollowUpSummary,
 	},
 };
 use chrono::{DateTime, Utc};
@@ -256,6 +257,8 @@ struct ItemDelta {
 	participants: Option<Vec<QueueParticipant>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	deliveries: Option<Vec<DeliveryView>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	follow_ups: Option<Vec<FollowUpSummary>>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	history_added: Vec<RecordedQueueEvent>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -280,6 +283,7 @@ impl ItemDelta {
 			&& self.acp.is_none()
 			&& self.participants.is_none()
 			&& self.deliveries.is_none()
+			&& self.follow_ups.is_none()
 			&& self.history_added.is_empty()
 			&& self.history_reset.is_none()
 			&& self.topology_hash.is_none()
@@ -300,6 +304,8 @@ struct QueueDelta {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	circuit_broken: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	intervention_hold: Option<FieldChange<aidash_domain::topology::work_queue::InterventionHold>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	sign_in_hold: Option<FieldChange<SignInHold>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	outage_hold: Option<FieldChange<SharedOutageHold>>,
@@ -307,6 +313,8 @@ struct QueueDelta {
 	/// have none.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	profile_holds: Option<FieldChange<Vec<ProfileHoldRecord>>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	evidence_gates_retired: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	counts_override: Option<FieldChange<QueueCounts>>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -322,9 +330,11 @@ impl QueueDelta {
 			&& self.max_concurrency.is_none()
 			&& self.capacity_waiting.is_none()
 			&& self.circuit_broken.is_none()
+			&& self.intervention_hold.is_none()
 			&& self.sign_in_hold.is_none()
 			&& self.outage_hold.is_none()
 			&& self.profile_holds.is_none()
+			&& self.evidence_gates_retired.is_none()
 			&& self.counts_override.is_none()
 			&& self.items.is_empty()
 			&& self.removed_items.is_empty()
@@ -365,6 +375,7 @@ struct RecordedItem {
 	acp: Option<AcpItemMetadata>,
 	participants: Vec<QueueParticipant>,
 	deliveries: Vec<DeliveryView>,
+	follow_ups: Vec<FollowUpSummary>,
 	history: Vec<RecordedQueueEvent>,
 	topology_hash: Option<String>,
 }
@@ -387,6 +398,7 @@ impl RecordedItem {
 			acp: None,
 			participants: Vec::new(),
 			deliveries: Vec::new(),
+			follow_ups: Vec::new(),
 			history: Vec::new(),
 			topology_hash: None,
 		}
@@ -435,6 +447,9 @@ impl RecordedItem {
 		if let Some(deliveries) = &delta.deliveries {
 			self.deliveries = deliveries.clone();
 		}
+		if let Some(follow_ups) = &delta.follow_ups {
+			self.follow_ups = follow_ups.clone();
+		}
 		if let Some(reset) = &delta.history_reset {
 			self.history = reset.clone();
 		} else if !delta.history_added.is_empty() {
@@ -458,9 +473,11 @@ struct RecordedQueue {
 	max_concurrency: Option<u32>,
 	capacity_waiting: bool,
 	circuit_broken: bool,
+	intervention_hold: Option<aidash_domain::topology::work_queue::InterventionHold>,
 	sign_in_hold: Option<SignInHold>,
 	outage_hold: Option<SharedOutageHold>,
 	profile_holds: Option<Vec<ProfileHoldRecord>>,
+	evidence_gates_retired: bool,
 	counts_override: Option<QueueCounts>,
 	items: BTreeMap<String, RecordedItem>,
 }
@@ -485,6 +502,9 @@ impl RecordedQueue {
 		if let Some(circuit_broken) = delta.circuit_broken {
 			self.circuit_broken = circuit_broken;
 		}
+		if let Some(change) = &delta.intervention_hold {
+			change.apply(&mut self.intervention_hold);
+		}
 		if let Some(change) = &delta.sign_in_hold {
 			change.apply(&mut self.sign_in_hold);
 		}
@@ -493,6 +513,9 @@ impl RecordedQueue {
 		}
 		if let Some(change) = &delta.profile_holds {
 			change.apply(&mut self.profile_holds);
+		}
+		if let Some(retired) = delta.evidence_gates_retired {
+			self.evidence_gates_retired = retired;
 		}
 		if let Some(change) = &delta.counts_override {
 			change.apply(&mut self.counts_override);
@@ -837,6 +860,7 @@ fn diff_item(
 			acp: FieldChange::diff(None, next.acp.as_ref()),
 			participants: (!next.participants.is_empty()).then(|| next.participants.clone()),
 			deliveries: (!next.deliveries.is_empty()).then(|| next.deliveries.clone()),
+			follow_ups: (!next.follow_ups.is_empty()).then(|| next.follow_ups.clone()),
 			history_added: next_history.to_vec(),
 			history_reset: None,
 			topology_hash: FieldChange::diff(None, next_topo_hash.as_ref()),
@@ -867,6 +891,7 @@ fn diff_item(
 				participants: (prev.participants != next.participants)
 					.then(|| next.participants.clone()),
 				deliveries: (prev.deliveries != next.deliveries).then(|| next.deliveries.clone()),
+				follow_ups: (prev.follow_ups != next.follow_ups).then(|| next.follow_ups.clone()),
 				history_added,
 				history_reset,
 				topology_hash: FieldChange::diff(
@@ -900,6 +925,18 @@ fn summarize_ledger_event(event: &mut QueueLedgerEvent) {
 			} else {
 				details.push("Pod capacity available".to_owned());
 			}
+		}
+		if let Some(FieldChange::Set(hold)) = &q.intervention_hold {
+			if hold.held {
+				details.push("intervention hold".to_owned());
+				if let Some(reason) = &hold.reason
+					&& !reason.trim().is_empty()
+				{
+					reasons.insert(truncate_chars(reason, 200));
+				}
+			}
+		} else if matches!(q.intervention_hold, Some(FieldChange::Clear)) {
+			details.push("intervention hold cleared".to_owned());
 		}
 		if let Some(FieldChange::Set(hold)) = &q.outage_hold {
 			details.push(format!("outage hold ({})", hold.dependency_scope));
@@ -1163,9 +1200,11 @@ pub(crate) async fn record_queues(
 				max_concurrency: FieldChange::diff(None, next_q.max_concurrency.as_ref()),
 				capacity_waiting: next_q.capacity_waiting.then_some(true),
 				circuit_broken: next_q.circuit_broken.then_some(true),
+				intervention_hold: FieldChange::diff(None, next_q.intervention_hold.as_ref()),
 				sign_in_hold: FieldChange::diff(None, next_q.sign_in_hold.as_ref()),
 				outage_hold: FieldChange::diff(None, next_q.outage_hold.as_ref()),
 				profile_holds: FieldChange::diff(None, recorded_holds(next_q)),
+				evidence_gates_retired: next_q.evidence_gates_retired.then_some(true),
 				counts_override: FieldChange::diff(None, next_override.as_ref()),
 				items: item_deltas,
 				removed_items,
@@ -1186,6 +1225,10 @@ pub(crate) async fn record_queues(
 					.then_some(next_q.capacity_waiting),
 				circuit_broken: (prev.circuit_broken != next_q.circuit_broken)
 					.then_some(next_q.circuit_broken),
+				intervention_hold: FieldChange::diff(
+					prev.intervention_hold.as_ref(),
+					next_q.intervention_hold.as_ref(),
+				),
 				sign_in_hold: FieldChange::diff(
 					prev.sign_in_hold.as_ref(),
 					next_q.sign_in_hold.as_ref(),
@@ -1198,6 +1241,9 @@ pub(crate) async fn record_queues(
 					prev.profile_holds.as_ref(),
 					recorded_holds(next_q),
 				),
+				evidence_gates_retired: (prev.evidence_gates_retired
+					!= next_q.evidence_gates_retired)
+					.then_some(next_q.evidence_gates_retired),
 				counts_override: FieldChange::diff(
 					prev.counts_override.as_ref(),
 					next_override.as_ref(),
@@ -1324,29 +1370,49 @@ async fn filter_current_queues_inner(
 				item.history.clear();
 				item.topology = None;
 				item.deliveries.clear();
+				item.follow_ups.clear();
 				for participant in &mut item.participants {
 					participant.wait_reason = None;
 				}
-			} else if !item.deliveries.is_empty()
-				&& let Some(card_id) = inferred_card
-			{
-				let mut filtered = Vec::with_capacity(item.deliveries.len());
-				for delivery in item.deliveries.drain(..) {
-					if cache
-						.live_recipient_visible(
-							access,
-							card_id,
-							&queue_name,
-							&item.item_id,
-							&delivery.recipient,
-							now,
-						)
-						.await?
-					{
-						filtered.push(delivery);
+			} else if let Some(card_id) = inferred_card {
+				if !item.deliveries.is_empty() {
+					let mut filtered = Vec::with_capacity(item.deliveries.len());
+					for delivery in item.deliveries.drain(..) {
+						if cache
+							.live_recipient_visible(
+								access,
+								card_id,
+								&queue_name,
+								&item.item_id,
+								&delivery.recipient,
+								now,
+							)
+							.await?
+						{
+							filtered.push(delivery);
+						}
 					}
+					item.deliveries = filtered;
 				}
-				item.deliveries = filtered;
+				if !item.follow_ups.is_empty() {
+					let mut filtered = Vec::with_capacity(item.follow_ups.len());
+					for fu in item.follow_ups.drain(..) {
+						if cache
+							.live_recipient_visible(
+								access,
+								card_id,
+								&queue_name,
+								&item.item_id,
+								&fu.requester,
+								now,
+							)
+							.await?
+						{
+							filtered.push(fu);
+						}
+					}
+					item.follow_ups = filtered;
+				}
 			}
 		}
 	}
@@ -2249,6 +2315,7 @@ pub(super) async fn reconstruct_at(
 		let mut items = Vec::with_capacity(recorded_q.items.len());
 		for recorded_item in recorded_q.items.into_values() {
 			let mut child_task_id = recorded_item.child_task_id;
+			let mut follow_ups = recorded_item.follow_ups;
 			let mut summary = None;
 			let mut error = recorded_item.error.clone();
 			let mut acp = recorded_item.acp.clone();
@@ -2279,6 +2346,7 @@ pub(super) async fn reconstruct_at(
 				wait_reason = None;
 				participants.clear();
 				deliveries.clear();
+				follow_ups.clear();
 			} else {
 				let mut any_participant_task_denied = false;
 				let mut any_message_denied = false;
@@ -2377,6 +2445,7 @@ pub(super) async fn reconstruct_at(
 									}
 									history.clear();
 									deliveries.clear();
+									follow_ups.clear();
 									reason_denied = true;
 									break;
 								}
@@ -2402,6 +2471,18 @@ pub(super) async fn reconstruct_at(
 						}
 						deliveries = filtered;
 					}
+					if !reason_denied && !follow_ups.is_empty() {
+						let mut filtered = Vec::with_capacity(follow_ups.len());
+						for fu in follow_ups.drain(..) {
+							if cache
+								.recipient_visible_at(access, card, sequence, at, &fu.requester)
+								.await?
+							{
+								filtered.push(fu);
+							}
+						}
+						follow_ups = filtered;
+					}
 				} else {
 					summary = None;
 					error = None;
@@ -2412,6 +2493,7 @@ pub(super) async fn reconstruct_at(
 					}
 					recorded_history.clear();
 					deliveries.clear();
+					follow_ups.clear();
 				}
 			}
 
@@ -2427,6 +2509,7 @@ pub(super) async fn reconstruct_at(
 				revision: recorded_item.revision,
 				participants,
 				deliveries,
+				follow_ups,
 				history,
 				topology,
 				item_id: recorded_item.item_id,
@@ -2463,12 +2546,14 @@ pub(super) async fn reconstruct_at(
 			current_concurrency: recorded_q.current_concurrency,
 			max_concurrency: recorded_q.max_concurrency,
 			circuit_broken: recorded_q.circuit_broken,
+			intervention_hold: recorded_q.intervention_hold,
 			// Replay keeps whether a hold was on, not its live detail.
 			breaker_hold: None,
 			pilot: None,
 			sign_in_hold: recorded_q.sign_in_hold,
 			outage_hold: recorded_q.outage_hold,
 			profile_holds: recorded_q.profile_holds.unwrap_or_default(),
+			evidence_gates_retired: recorded_q.evidence_gates_retired,
 			items,
 		});
 	}
@@ -2509,6 +2594,7 @@ mod tests {
 				wait_reason: None,
 			}],
 			deliveries: vec![],
+			follow_ups: vec![],
 			history: vec![QueueEvent {
 				seq: 1,
 				operation: "enqueue".into(),

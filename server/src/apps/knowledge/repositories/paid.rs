@@ -252,12 +252,12 @@ pub(crate) async fn decide(
 	answer: &Answer,
 ) -> Result<()> {
 	let (state, decision) = match answer.decision {
-		Decision::Approve => ("approved", "approve"),
-		Decision::Decline => ("declined", "decline"),
+		Decision::Approve => (EmbeddingState::decision(true), "approve"),
+		Decision::Decline => (EmbeddingState::decision(false), "decline"),
 	};
 	let sql = Query::update()
 		.table(Alias::new(TABLE))
-		.value_expr(Alias::new("state"), Expr::value(state))
+		.value_expr(Alias::new("state"), Expr::value(state.as_str()))
 		.value_expr(Alias::new("decision"), Expr::value(decision))
 		.value_expr(Alias::new("decided_by"), Expr::value(actor))
 		.value_expr(Alias::new("decided_at"), Expr::cust("clock_timestamp()"))
@@ -324,7 +324,12 @@ impl DispatchAttempt {
 		let scope = TenancyScope::tenant(&self.tenant)?;
 		let result = match outside {
 			Some(outside) => self.pool.atomic_with(outside, &scope, work).await,
-			None => self.pool.atomic(&scope, work).await,
+			// The one send under a policy lease has no token to open with.
+			None => {
+				self.pool
+					.atomic_beside("embedding_dispatch", &scope, work)
+					.await
+			}
 		};
 		if result.as_ref().is_err_and(native::is_unconfirmed_disposal) {
 			self.unconfirmed.store(true, Ordering::SeqCst);
@@ -352,13 +357,9 @@ impl DispatchAttempt {
 						Expr::value(serde_json::to_value(vector)?),
 					);
 			} else {
-				let state = if saved(tx, tenant, key).await?.is_some() {
-					"reconciled"
-				} else {
-					"uncertain"
-				};
+				let state = EmbeddingState::lost_response(saved(tx, tenant, key).await?.is_some());
 				update
-					.value_expr(Alias::new("state"), Expr::value(state))
+					.value_expr(Alias::new("state"), Expr::value(state.as_str()))
 					.and_where(Expr::col("state").eq("sending"));
 			}
 			let (sql, values) = update.build(PostgresQueryBuilder);
@@ -453,8 +454,11 @@ impl Replacement {
 type Allowance =
 	Option<Box<dyn aidash_application::ports::semantic::embedding::EmbeddingAllowance>>;
 
-/// What a reserved index call sends with. One value, because a closure that
-/// takes the trait objects themselves cannot be shown `Send`.
+/// The attempt that a paid call sends with. A type of its own, because a closure
+/// that takes the trait object itself cannot be shown `Send`.
+pub(crate) struct Attempt(pub(crate) Dispatch);
+
+/// What a reserved index call sends with, for the same reason one value.
 pub(crate) struct Reserved {
 	pub(crate) dispatch: Option<Dispatch>,
 	pub(crate) allowance: Allowance,
@@ -473,7 +477,8 @@ pub(crate) async fn run_reserved_index(
 	) -> aidash_application::Result<Vec<f32>>,
 ) -> aidash_application::Result<Vec<f32>> {
 	// A saved vector or blocked switch bypasses the reservation entirely.
-	run_index(store, replacement, |dispatch| async move {
+	run_index(outside, store, replacement, async |outside, attempt| {
+		let dispatch = attempt.map(|Attempt(dispatch)| dispatch);
 		let allowance = reserve(outside).await?;
 		invoke(
 			outside,
@@ -487,23 +492,25 @@ pub(crate) async fn run_reserved_index(
 	.await
 }
 
-pub(crate) async fn run_index<F>(
+pub(crate) async fn run_index(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	replacement: Option<Replacement>,
-	invoke: impl FnOnce(Option<Dispatch>) -> F,
-) -> aidash_application::Result<Vec<f32>>
-where
-	F: Future<Output = aidash_application::Result<Vec<f32>>>,
-{
+	invoke: impl AsyncFnOnce(
+		&mut aidash_application::OutsideTx,
+		Option<Attempt>,
+	) -> aidash_application::Result<Vec<f32>>,
+) -> aidash_application::Result<Vec<f32>> {
 	match replacement {
-		None => invoke(None).await,
+		None => invoke(outside, None).await,
 		Some(work) => {
 			run(
+				outside,
 				store,
 				&work.tenant,
 				Build::Switch(work.revision),
 				work.portion,
-				|dispatch| invoke(Some(dispatch)),
+				async |outside, attempt| invoke(outside, Some(attempt)).await,
 			)
 			.await
 		}
@@ -512,19 +519,20 @@ where
 
 /// The closure retains the normal authority, provider, reservation and settlement
 /// path. A preflight refusal never creates a possibly charged attempt.
-pub(crate) async fn run<F>(
+pub(crate) async fn run(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	build: Build,
 	portion: Portion,
-	invoke: impl FnOnce(Dispatch) -> F,
-) -> aidash_application::Result<Vec<f32>>
-where
-	F: Future<Output = aidash_application::Result<Vec<f32>>>,
-{
+	invoke: impl AsyncFnOnce(
+		&mut aidash_application::OutsideTx,
+		Attempt,
+	) -> aidash_application::Result<Vec<f32>>,
+) -> aidash_application::Result<Vec<f32>> {
 	let pool = &store.control_pool;
 	let cached = pool
-		.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+		.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
 			if let Some(vector) = saved(tx, tenant, &portion.key).await? {
 				return Ok(Some(vector));
 			}
@@ -546,10 +554,10 @@ where
 		admitted: Mutex::new(None),
 		unconfirmed: AtomicBool::new(false),
 	});
-	let result = invoke(send.clone()).await;
+	let result = invoke(outside, Attempt(send.clone())).await;
 	let dispatched = send.admitted().is_some();
 	if result.is_err() && dispatched && !send.unconfirmed.load(Ordering::SeqCst) {
-		send.finish(None, None).await?;
+		send.finish(Some(outside), None).await?;
 	}
 	result
 }
@@ -586,3 +594,5 @@ pub(crate) async fn retain_vectors(tx: &mut dyn TransactionExecutor, tenant: &st
 	}
 	Ok(())
 }
+
+use aidash_domain::semantic::embedding_attempt::EmbeddingState;

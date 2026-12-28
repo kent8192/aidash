@@ -2,11 +2,10 @@
 // rstest injects each fixture as its own argument, and the attribute does not
 // reach the function the #[fixture] macro generates.
 #![allow(clippy::too_many_arguments)]
-#[path = "administrator.rs"]
-mod administrator;
-use crate::deployment::{authority::certificate_directory, deployment_command};
-use crate::native_database::{DatabaseFixture, database, with_login};
-use crate::otlp::OtlpReceiver;
+use super::deployment::{authority::certificate_directory, deployment_command};
+use aidash_server_test_support::administrator;
+use aidash_server_test_support::native_database::{DatabaseFixture, database, with_login};
+use aidash_server_test_support::otlp::OtlpReceiver;
 use reinhardt::test::APIClient;
 use reinhardt::test::fixtures::{api_client_from_url, http_client, temp_dir};
 use rstest::fixture;

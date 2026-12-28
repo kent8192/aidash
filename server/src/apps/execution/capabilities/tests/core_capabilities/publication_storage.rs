@@ -1,4 +1,5 @@
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 
 #[rstest::fixture]
@@ -9,14 +10,13 @@ fn storage_fixture(
 	async move {
 		let c = runtime_fixture.await;
 		let run = admit(&c).await;
-		let (status, area) = request(
-			&c.app,
-			&c.token,
-			"GET",
-			&format!("/api/executions/{}/execution-scope", run.id),
-			Value::Null,
-		)
-		.await;
+		let (status, area) = c
+			.app
+			.get_as(
+				&c.token,
+				&format!("/api/executions/{}/execution-scope", run.id),
+			)
+			.await;
 		assert_eq!(status, 200, "{area}");
 		(c, run.id, area)
 	}
@@ -526,9 +526,12 @@ async fn assembly_loses_its_lease_after_put_and_resumes_from_committed_parts(
 	let after: i64 = sqlx::query_scalar(&usage).fetch_one(pool).await.unwrap();
 	assert_eq!(after - before, 12, "the two replies charge one whole");
 	let take = json!({"upload_id":id,"path":"two.txt"});
-	let (status, one) = request(&c.app, &c.token, "POST", "/api/references", take.clone()).await;
+	let (status, one) = c
+		.app
+		.post_as(&c.token, "/api/references", take.clone())
+		.await;
 	assert_eq!(status, 200, "{one}");
-	let (status, two) = request(&c.app, &c.token, "POST", "/api/references", take).await;
+	let (status, two) = c.app.post_as(&c.token, "/api/references", take).await;
 	assert_eq!(status, 200, "{two}");
 	assert!(one["reference"]["reference_id"].is_string());
 	assert_eq!(

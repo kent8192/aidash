@@ -1,9 +1,10 @@
 //! #1121: checking Journal evidence must not block the updates that a Run makes
 //! to its own row on other connections, or the Run hangs. A library test,
 //! because the evidence check is crate-private.
-use super::fixture::*;
+use super::fixture::setup;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::apps::knowledge::repositories::{access::Lease, units};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::native;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::context::{ContextEvent, HistoryEntry};
@@ -178,13 +179,12 @@ async fn try_lock_run(
 #[tokio::test]
 async fn journal_evidence_check_never_blocks_the_runs_own_updates(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 	#[case] mode: aidash_server::database::lock_order::LockMode,
 	#[case] locked: bool,
 ) {
 	// Arrange
 	let database = database.await;
-	let (store, _, thread) = setup(&database, bounds).await;
+	let (store, _, thread) = setup(&database).await;
 	let run = journal_run(&store, thread, RunState::Completed(TerminalState {})).await;
 	let proof = Evidence::JournalRange {
 		run_id: run,
@@ -220,11 +220,10 @@ async fn journal_evidence_check_never_blocks_the_runs_own_updates(
 #[tokio::test]
 async fn background_journal_evidence_allows_worker_journal_inference_and_save_writes(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	// Arrange: lease an active Run and give its worker an event to journal.
 	let database = database.await;
-	let (mut store, _, thread) = setup(&database, bounds).await;
+	let (mut store, _, thread) = setup(&database).await;
 	let run_id = journal_run(&store, thread, RunState::default()).await;
 	let worker = Uuid::new_v4();
 	let mut run = store.lease_run(worker, 120).await.unwrap().unwrap();
@@ -293,9 +292,12 @@ async fn background_journal_evidence_allows_worker_journal_inference_and_save_wr
 	.await;
 
 	// Assert: the fenced Journal append committed the new event.
-	let entries = store
-		.context_journal(&TEST_FIXTURE, run_id, 2, 2)
-		.await
-		.unwrap();
+	let entries = crate::database::test_root(async |outside| {
+		store
+			.context_journal(outside, &TEST_FIXTURE, run_id, 2, 2)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(entries, vec![HistoryEntry::new(2, event)]);
 }

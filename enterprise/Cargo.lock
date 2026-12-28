@@ -240,6 +240,8 @@ dependencies = [
  "aidash-gcp",
  "aidash-integrations",
  "aidash-server",
+ "aidash-server-test-support",
+ "aidash-test-infra",
  "async-nats",
  "async-trait",
  "axum",
@@ -338,6 +340,7 @@ dependencies = [
  "chrono",
  "ed25519-dalek",
  "encoding_rs",
+ "flate2",
  "futures-util",
  "hayro",
  "hmac 0.12.1",
@@ -443,10 +446,12 @@ name = "aidash-runtime"
 version = "0.1.0"
 dependencies = [
  "aidash-application",
+ "async-trait",
  "chrono",
  "futures-util",
  "libc",
  "metrics",
+ "serde_json",
  "tokio",
  "tracing",
  "uuid",
@@ -513,6 +518,7 @@ dependencies = [
  "serde_path_to_error",
  "sha2 0.10.9",
  "sqlx",
+ "tar",
  "tempfile",
  "thiserror 2.0.20",
  "time",
@@ -525,6 +531,68 @@ dependencies = [
  "uuid",
  "x509-parser",
  "zeroize",
+]
+
+[[package]]
+name = "aidash-server-test-support"
+version = "0.1.0"
+dependencies = [
+ "aidash-application",
+ "aidash-capability",
+ "aidash-domain",
+ "aidash-integrations",
+ "aidash-server",
+ "aidash-test-infra",
+ "async-nats",
+ "async-stream",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "ctor 0.6.3",
+ "flate2",
+ "futures-util",
+ "http 1.5.0",
+ "opentelemetry-proto",
+ "prost",
+ "rcgen",
+ "reinhardt-web",
+ "reqwest 0.13.5",
+ "rstest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "aidash-test-infra"
+version = "0.1.0"
+dependencies = [
+ "aidash-domain",
+ "async-nats",
+ "ctor 0.6.3",
+ "futures-util",
+ "rcgen",
+ "reinhardt-web",
+ "reqwest 0.13.5",
+ "rstest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "uuid",
 ]
 
 [[package]]
@@ -3143,6 +3211,16 @@ name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+
+[[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -10125,6 +10203,16 @@ name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
+
+[[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
+]
 
 [[package]]
 name = "tcp-stream"

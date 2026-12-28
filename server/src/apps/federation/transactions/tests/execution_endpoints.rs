@@ -1,6 +1,6 @@
 //! Atomic completion retains the producing execution's live read dependencies.
+use super::execution_fixtures::{ExecutionFixture, execution};
 use crate::endpoint::assert_json;
-use crate::execution_fixtures::{ExecutionFixture, execution};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::{
 	federation::transactions::models::{
@@ -50,13 +50,15 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 			.unwrap(),
 		200,
 	);
-	let thread = app
-		.runtime
-		.store
-		.task(&TEST_FIXTURE, execution.task)
-		.await
-		.unwrap()
-		.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, execution.task)
+			.await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let sent = assert_json(
 		execution
 			.subject
@@ -85,13 +87,12 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 	};
 	assert!(harness.worker_once().await.unwrap());
 	assert!(harness.worker_once().await.unwrap());
-	let run = app
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		app.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(run.phase().as_str(), "TOOL_CALL", "{:?}", run.causes);
 	let task = Task::objects()
 		.filter(Task::field_id().eq(execution.task))
@@ -131,7 +132,11 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 		202,
 	);
 	for _ in 0..2 {
-		coordinator::advance(&app.runtime, id).await.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			coordinator::advance(outside, &app.runtime, id).await
+		})
+		.await
+		.unwrap();
 	}
 	let prepared = AtomicParticipant::objects()
 		.filter(AtomicParticipant::field_id().eq(id))
@@ -159,22 +164,26 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 			.is_empty()
 	);
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.store
-			.task(&TEST_FIXTURE, task.id)
-			.await
-			.unwrap()
-			.status,
+			.task(outside, &TEST_FIXTURE, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_server::domain::TaskStatus::Running
 	);
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"TOOL_CALL"
 	);
 	let history = AtomicHistory::objects()
@@ -195,10 +204,12 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 	// Commit and replay must persist exactly one Completion Message and its provenance.
 	let mut completed = false;
 	for _ in 0..8 {
-		if coordinator::advance(&app.runtime, id)
-			.await
-			.unwrap()
-			.complete
+		if aidash_server::database::test_root(async |outside| {
+			coordinator::advance(outside, &app.runtime, id).await
+		})
+		.await
+		.unwrap()
+		.complete
 		{
 			completed = true;
 			break;
@@ -206,16 +217,20 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 	}
 	assert!(completed);
 	for _ in 0..2 {
+		let share = share_for(&app.runtime, &manifest, &node(&app.runtime).await).await;
 		assert_eq!(
-			participant::finish(
+			aidash_server::database::test_root(async |outside| participant::finish(
+				outside,
 				&app.runtime,
 				None,
 				node(&app.runtime).await.as_str(),
-				&share_for(&app.runtime, &manifest, &node(&app.runtime).await).await
+				&share
 			)
+			.await)
 			.await
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 			"COMMITTED"
 		);
 	}
@@ -255,22 +270,26 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 			.is_empty()
 	);
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.store
-			.task(&TEST_FIXTURE, task.id)
-			.await
-			.unwrap()
-			.status,
+			.task(outside, &TEST_FIXTURE, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_server::domain::TaskStatus::Completed
 	);
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"COMPLETED"
 	);
 	let path = format!("/api/threads/{}", task.thread_id);
@@ -329,9 +348,11 @@ async fn share_for(
 	manifest: &aidash_server::transactions::Manifest,
 	node: &str,
 ) -> aidash_server::transactions::Share {
-	let seed = aidash_server::transactions::coordinator::status(coordinator, manifest.id)
-		.await
-		.map(|status| status.seed)
-		.unwrap_or_else(|_| "5e".repeat(32));
+	let seed = aidash_server::database::test_root(async |outside| {
+		aidash_server::transactions::coordinator::status(outside, coordinator, manifest.id).await
+	})
+	.await
+	.map(|status| status.seed)
+	.unwrap_or_else(|_| "5e".repeat(32));
 	manifest.share(&seed, node).unwrap()
 }

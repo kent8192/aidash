@@ -39,10 +39,18 @@ impl ReportsService {
 		})
 	}
 
-	pub(crate) async fn node_report(&self, actor: Actor, node: String) -> Result<ReportSnapshot> {
+	pub(crate) async fn node_report(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		node: String,
+	) -> Result<ReportSnapshot> {
 		let node = NodeName::parse(&node)?;
 		let reader = self.for_actor(actor)?;
-		reader.node_report(&node).await.map_err(Error::from)
+		reader
+			.node_report(outside, &node)
+			.await
+			.map_err(Error::from)
 	}
 }
 
@@ -53,8 +61,15 @@ pub(crate) struct ScopedReportReader {
 
 #[async_trait]
 impl ReportProjectionReader for ScopedReportReader {
-	async fn node_report(&self, node: &NodeName) -> aidash_application::Result<ReportSnapshot> {
-		let mut access = Access::begin(&self.runtime.store, &self.identity).await?;
+	async fn node_report(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		node: &NodeName,
+	) -> aidash_application::Result<ReportSnapshot> {
+		let mut access = crate::database::native::Open::with(outside, async |opening| {
+			Access::open(&opening, &self.runtime.store, &self.identity).await
+		})
+		.await?;
 		access.lists = true;
 		let result = reports_repo::node_report(&mut access, node.clone()).await;
 		access.finish(result).await.map_err(Into::into)

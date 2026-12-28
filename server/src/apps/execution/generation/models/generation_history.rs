@@ -19,8 +19,8 @@ pub struct GenerationHistory {
 		db_index = false
 	)]
 	pub request: ForeignKeyField<crate::apps::execution::generation::models::GenerationRequest>,
-	#[field(field_type = "text")]
-	pub status: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub status: super::states::GenerationRequestStatus,
 	#[field(field_type = "text")]
 	pub actor: String,
 	#[field(field_type = "text")]

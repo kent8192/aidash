@@ -203,11 +203,14 @@ impl GenerationEmbeddingRepository for NativeEmbeddingRepository {
 			request_bytes: attempt.request_bytes,
 		};
 		for authority in &self.approval.authorities {
-			authority.preflight().await?;
+			authority.preflight(outside).await?;
 		}
-		let checks =
-			crate::authorization::identity::OriginChecks::credentials(&self.pool, &self.scope)
-				.await?;
+		let checks = crate::authorization::identity::OriginChecks::credentials(
+			outside,
+			&self.pool,
+			&self.scope,
+		)
+		.await?;
 		self.pool
 			.scoped_boxed(outside, &self.scope, move |tx, _within| {
 				tx.origins = checks;

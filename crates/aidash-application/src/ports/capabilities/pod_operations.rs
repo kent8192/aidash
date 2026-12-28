@@ -6,6 +6,7 @@ use super::execution_pod::{
 };
 use crate::Result;
 use crate::recovery::DependencyWait;
+use aidash_domain::capabilities::operations::OperationState;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
@@ -87,7 +88,7 @@ pub struct PodOperation {
 	pub run_id: Uuid,
 	/// `shell` or `code_interpreter`.
 	pub kind: String,
-	pub state: String,
+	pub state: OperationState,
 	/// The admitted request, including `scratch_space_id`, `command` and
 	/// `seconds`. It never holds the Run credential.
 	pub input: Value,
@@ -107,13 +108,22 @@ pub struct PodOperation {
 #[async_trait]
 pub trait PodOperationRepository: Send + Sync {
 	/// Active Pod operations, oldest update first, at most a small batch.
-	async fn pending(&self) -> Result<Vec<Uuid>>;
-	async fn load(&self, id: Uuid) -> Result<PodOperation>;
+	async fn pending(&self, outside: &mut crate::OutsideTx) -> Result<Vec<Uuid>>;
+	async fn load(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<PodOperation>;
 	/// Admission is repeated against the original prepared operation.
-	async fn placement_ready(&self, _operation: &PodOperation) -> Result<bool> {
+	async fn placement_ready(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_operation: &PodOperation,
+	) -> Result<bool> {
 		Ok(true)
 	}
-	async fn defer_placement(&self, _operation: &PodOperation, _space: Uuid) -> Result<()> {
+	async fn defer_placement(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_operation: &PodOperation,
+		_space: Uuid,
+	) -> Result<()> {
 		Err(crate::Error::Invalid(
 			"prepared placement journal unavailable".into(),
 		))
@@ -138,10 +148,10 @@ pub trait PodOperationRepository: Send + Sync {
 		&self,
 		outside: &mut crate::OutsideTx,
 		operation: &PodOperation,
-		state: &str,
+		state: OperationState,
 		result: &Value,
 	) -> Result<bool> {
-		self.save(outside, operation.id, &operation.state, state, result)
+		self.save(outside, operation.id, operation.state, state, result)
 			.await
 	}
 	/// Record a new state and result, only while the row is still in `expected`.
@@ -150,8 +160,8 @@ pub trait PodOperationRepository: Send + Sync {
 		&self,
 		outside: &mut crate::OutsideTx,
 		id: Uuid,
-		expected: &str,
-		state: &str,
+		expected: OperationState,
+		state: OperationState,
 		result: &Value,
 	) -> Result<bool>;
 }

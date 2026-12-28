@@ -302,6 +302,89 @@ mod tests {
 	}
 
 	#[test]
+	fn a_file_contract_needs_a_live_read_of_every_destination_and_digest() {
+		use crate::settlement::{ProofSource, ReadPlaces};
+		let mut queue = WorkQueueState::new("ocr", Some(1));
+		enqueue(&mut queue, "one", 1..=11);
+		let endpoints = endpoints("collector").requiring_files();
+		for second in 0..3 {
+			match second {
+				1 => set(&mut queue, 1, QueueItemStatus::Running),
+				2 => set(&mut queue, 1, QueueItemStatus::Completed),
+				_ => {}
+			}
+			let events = queue
+				.observe_pilot(
+					&queue_id(),
+					PilotGateConfig::default(),
+					&endpoints,
+					if second == 0 { ENQUEUED } else { MOVED },
+					|_| true,
+					t(second),
+				)
+				.unwrap();
+			queue.record_pilot(&queue_id(), &events).unwrap();
+		}
+		let digest = Sha256Digest::parse(&"a".repeat(64)).unwrap();
+		tell(
+			&mut queue,
+			&PilotGateInput::DeliveryRecorded(PilotDelivery {
+				item_id: id(1),
+				attempt_id: AttemptId::for_queue_item(task(1)),
+				deliverable_id: DeliverableId::new(),
+				delivery_version: 1,
+				digest: digest.clone(),
+			}),
+			t(3),
+		);
+		tell(&mut queue, &PilotGateInput::StartCheck, t(3));
+		let check = gate(&queue).pending_check().unwrap();
+		let verify = |source, places| {
+			let input = PilotGateInput::ConcludeCheck {
+				check: Box::new(check.clone()),
+				finding: CheckFinding::Read {
+					observed: digest.clone(),
+					authority: VerificationAuthority::IntendedConsumerRole {
+						role: "collector".into(),
+					},
+					source,
+					places,
+				},
+			};
+			gate(&queue)
+				.decide(&input, &[], t(4))
+				.unwrap()
+				.iter()
+				.any(|e| matches!(e, PilotGateEvent::ClearanceGranted(_)))
+		};
+		assert!(!verify(
+			ProofSource::Accepted {
+				delivery: Uuid::new_v4()
+			},
+			None
+		));
+		let source = ProofSource::Run {
+			run: Uuid::new_v4(),
+			delivery: None,
+		};
+		let mut places = ReadPlaces {
+			files: digest.clone(),
+			space_base: None,
+			expected: BTreeMap::new(),
+			observed: BTreeMap::new(),
+		};
+		assert!(!verify(source, Some(places.clone())));
+		places.expected.insert("page.txt".into(), digest.clone());
+		places.observed.insert(
+			"page.txt".into(),
+			Sha256Digest::parse(&"b".repeat(64)).unwrap(),
+		);
+		assert!(!verify(source, Some(places.clone())));
+		places.observed = places.expected.clone();
+		assert!(verify(source, Some(places)));
+	}
+
+	#[test]
 	fn only_the_sample_starts_until_its_result_is_verified() {
 		let mut queue = bulk();
 		assert!(queue.item_admitted(&id(1), t(1)));
@@ -425,6 +508,7 @@ mod tests {
 		let mut restarted: WorkQueueState =
 			serde_json::from_value(serde_json::to_value(&queue).unwrap()).unwrap();
 		assert!(!observe(&mut restarted, MOVED, "collector", t(5_000)).is_empty());
+		assert!(observe(&mut restarted, MOVED, "collector", t(5001)).is_empty());
 		assert_eq!(
 			gate(&restarted).view().unwrap().status,
 			PilotGateStatus::Intervention
@@ -448,5 +532,66 @@ mod tests {
 		assert_eq!(look(&queue, &other), Err(GateRefusal::Conflict));
 		queue.stopped = true;
 		assert_eq!(look(&queue, &queue_id()), Ok(Vec::new()));
+	}
+}
+
+#[test]
+fn pilot_legacy_unverifiable_reason_and_cumulative_retry_limit_survive_replay() {
+	use crate::settlement::{
+		GateOperator, GateOperatorKind, PilotExit, PilotInterventionReason,
+		UnverifiableReason as Why,
+	};
+	use serde_json::json;
+	assert_eq!(
+		serde_json::from_value::<Why>(json!("publication_pending")).unwrap(),
+		Why::PublicationInProgress
+	);
+	for reason in [
+		Why::Undelivered,
+		Why::PublicationInProgress,
+		Why::ConsumerAbsent,
+		Why::PendingDecision,
+		Why::DestinationChanged,
+	] {
+		assert_eq!(
+			serde_json::from_value::<Why>(json!(reason)).unwrap(),
+			reason
+		);
+	}
+	let mut journal = vec![PilotGateEvent::PilotGateActivated {
+		config: PilotGateConfig::default(),
+		endpoints: PilotEndpoints::new("exit", "reader", "tools", "destination").unwrap(),
+	}];
+	let id = QueueId::new("tenant", uuid::Uuid::new_v4(), "pages").unwrap();
+	for round in 0..=2 {
+		journal.push(PilotGateEvent::InterventionRaised {
+			reason: PilotInterventionReason::RepairBudgetExhausted,
+		});
+		let gate = PilotGate::replay(id.clone(), &journal).unwrap();
+		assert_eq!(gate.conductor_retries(), round);
+		let decide = |kind| {
+			gate.decide(
+				&PilotGateInput::Operator {
+					epoch: gate.epoch().unwrap(),
+					operator: GateOperator {
+						kind,
+						subject: format!("agent-{round}"),
+						authority_current: true,
+					},
+					exit: PilotExit::Retry,
+				},
+				&[],
+				Utc::now(),
+			)
+		};
+		if round < 2 {
+			journal.extend(decide(GateOperatorKind::Conductor).unwrap());
+		} else {
+			assert_eq!(
+				decide(GateOperatorKind::Conductor),
+				Err(GateRefusal::Unauthorized)
+			);
+			assert!(decide(GateOperatorKind::Person).is_ok());
+		}
 	}
 }

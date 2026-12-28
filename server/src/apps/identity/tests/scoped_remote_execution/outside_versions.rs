@@ -118,14 +118,13 @@ async fn revoking_before_a_receiver_note_keeps_it_out_of_the_run(#[future(awt)] 
 		.push_back(("deliverable_note".into(), json!(version("revision-1"))));
 	step_to_model_request(&p, 1).await;
 	assert_eq!(p.run().await.phase(), RunPhase::ToolCall);
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
-		json!({}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
+			json!({}),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	p.step().await;
 	assert_eq!(p.run().await.control, RunControl::Paused);

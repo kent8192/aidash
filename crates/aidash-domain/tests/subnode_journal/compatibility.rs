@@ -1449,3 +1449,374 @@ fn historical_external_agent_topology_and_legacy_outage_replay_cleanly() {
 		Status::NeedsReconciliation
 	);
 }
+
+#[test]
+fn pinned_pass_only_wave_counts_actual_decisions_at_the_cutover_sequence() {
+	let (_, mut events) = setup(146);
+	let Change::TopologyApplied(applied) = &mut events[0].change else {
+		panic!()
+	};
+	applied.document.load_balancing[0].acceptance = Some(topology::AcceptanceRequirement {
+		recipients: vec!["c".into()],
+		require_evidence: true,
+	});
+	let reference = Uuid::new_v4();
+	push(&mut events, json!(dispatch(0)));
+	push(
+		&mut events,
+		progress(json!({"item_id":"0","entries":["d"],"deliveries":{
+			(reference.to_string()):{"recipient":"c","destination":{"member":{"task":Uuid::from_u128(12),"message":Uuid::new_v4()}},"requests":null,"decisions":[{"decision":"accept"}],"waiting_for_evidence":true}
+		}})),
+	);
+	push(&mut events, json!(settle(0, task(0, 1), done())));
+	let before = fold(&events).unwrap();
+	assert!(!before.queues["q"].executions["0"].acceptance_met("q"));
+	push(&mut events, json!("evidence_gates_retired"));
+	let after = fold(&events).unwrap();
+	assert_eq!(after.evidence_cutover, Some(after.sequence));
+	let queue = &after.queues["q"];
+	assert_eq!(queue.state.items.len(), 146);
+	let first = &queue.executions["0"];
+	assert!(first.acceptance_met("q"));
+	assert!(
+		first.pinned_document().unwrap().load_balancing[0]
+			.acceptance
+			.as_ref()
+			.unwrap()
+			.require_evidence
+	);
+	assert!(!first.deliveries[&reference].verified_at_acceptance);
+	assert!(!first.deliveries[&reference].waiting_for_evidence);
+	assert_eq!(first.deliveries[&reference].version(), 1);
+	assert!(first.deliveries[&reference].requests.is_none());
+}
+
+#[test]
+fn correction_count_survives_capacity_return_migration_and_predecessor_reenqueue() {
+	let (mut state, mut events) = setup(1);
+	for change in [
+		Change::EvidenceGatesRetired,
+		dispatch(0),
+		Change::ItemPhaseChanged {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			phase: ItemPhase::ReadyToJudge,
+		},
+		Change::JudgeLease {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			task: task(0, 1),
+			generation: 1,
+			action: JudgeAction::Reserve,
+		},
+		Change::JudgeLease {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			task: task(0, 1),
+			generation: 1,
+			action: JudgeAction::NotYet,
+		},
+		settle(0, task(0, 1), Outcome::CapacityReturned),
+		dispatch_with(0, task(0, 2), false),
+	] {
+		events.push(accept(&mut state, change));
+	}
+	let active = AdmissionPolicy {
+		conductor_requests: true,
+		image_hold_recovery: true,
+		..AdmissionPolicy::default()
+	};
+	let Decision::Accepted {
+		state: migrated,
+		event,
+		..
+	} = decide_with(
+		&state,
+		command(
+			&state,
+			Change::ItemMigrated {
+				queue: "q".into(),
+				item: "0".into(),
+				attempt: 1,
+				task: task(0, 3),
+				migration: "replace".into(),
+			},
+		),
+		active,
+	)
+	.unwrap()
+	else {
+		panic!("item migration should be admitted")
+	};
+	state.apply(&event).unwrap();
+	assert_eq!(
+		serde_json::to_value(&*migrated).unwrap(),
+		serde_json::to_value(&state).unwrap()
+	);
+	events.push(event);
+	events.push(accept(
+		&mut state,
+		settle(0, task(0, 3), Outcome::Failed("failed".into())),
+	));
+	assert_eq!(state.queues["q"].executions["0"].judge_not_yet_attempts, 1);
+	let (refusal, reason) = step(&mut state, enqueue(1, 1));
+	assert!(reason.is_some());
+	events.push(refusal);
+	let Change::Enqueued {
+		queue,
+		waiter,
+		wave,
+		items,
+	} = enqueue(1, 1)
+	else {
+		panic!()
+	};
+	events.push(accept(
+		&mut state,
+		Change::Reenqueued {
+			queue,
+			waiter,
+			wave,
+			items,
+			predecessors: [("1".into(), "0".into())].into(),
+		},
+	));
+	let restored = fold(&events).unwrap();
+	let next = &restored.queues["q"].executions["1"];
+	assert_eq!(next.predecessor.as_deref(), Some("0"));
+	assert_eq!(next.judge_not_yet_attempts, 1);
+}
+
+#[test]
+fn new_judgment_holds_have_a_safety_cause_and_release_without_a_correction() {
+	use aidash_domain::goal::machine::HoldCause;
+	let (mut state, mut events) = setup(1);
+	let hold = |held, cause| Change::JudgmentHold {
+		queue: "q".into(),
+		item: "0".into(),
+		task: task(0, 1),
+		held,
+		cause,
+	};
+	events.push(accept(&mut state, Change::EvidenceGatesRetired));
+	events.push(accept(&mut state, dispatch(0)));
+	let (rejected, reason) = step(&mut state, hold(true, None));
+	assert!(reason.is_some());
+	events.push(rejected);
+	events.push(accept(
+		&mut state,
+		hold(true, Some(HoldCause::ContextOverflow)),
+	));
+	let restored = fold(&events).unwrap();
+	assert_eq!(
+		restored.queues["q"].executions["0"].judgment_hold_cause,
+		Some(HoldCause::ContextOverflow)
+	);
+	events.push(accept(&mut state, hold(false, None)));
+	let restored = fold(&events).unwrap();
+	let exec = &restored.queues["q"].executions["0"];
+	assert_eq!(exec.judgment_hold_cause, None);
+	assert_eq!(exec.judge_not_yet_attempts, 0);
+}
+
+#[test]
+fn replay_of_a_follow_up_preserves_one_wake_and_never_reopens_the_item() {
+	use aidash_domain::{
+		registry::EntityRef,
+		settlement::{AttemptId, DeliverableId},
+	};
+	use topology::{
+		team::deadlock::{WaitGraph, WaitNode},
+		work_queue::{
+			delivery::{Delivery, DeliveryProducer, Destination},
+			follow_up as ask,
+		},
+	};
+	let (_, mut events) = setup(1);
+	let reference = Uuid::new_v4();
+	let recipient = Uuid::from_u128(12);
+	let binding = EntityRef::parse_short("worker@1.0.0").unwrap();
+	let mut delivery = Delivery::new(
+		"c".into(),
+		None,
+		DeliveryProducer {
+			participant: "d".into(),
+			task_id: Uuid::new_v4(),
+			run_id: Uuid::new_v4(),
+			agent_binding: binding.clone(),
+			attempt_id: AttemptId::for_queue_item(task(0, 1)),
+			deliverable_id: DeliverableId::new(),
+		},
+	);
+	delivery.destination = Destination::Member {
+		task: recipient,
+		message: Uuid::new_v4(),
+	};
+	push(&mut events, json!(dispatch(0)));
+	push(
+		&mut events,
+		progress(
+			json!({"item_id":"0","entries":["d"],"deliveries":{(reference.to_string()):delivery}}),
+		),
+	);
+	push(&mut events, json!(settle(0, task(0, 1), done())));
+	push(&mut events, json!("evidence_gates_retired"));
+	let mut state = fold(&events).unwrap();
+	let question = ask::Question {
+		origin: ask::Origin {
+			participant: "c".into(),
+			task_id: recipient,
+			run_id: Uuid::new_v4(),
+		},
+		operation: "question-1".into(),
+		delivery_ref: reference,
+		question: "What is missing?".into(),
+	};
+	let graph = WaitGraph::default();
+	let live = || ask::Admission {
+		authorized: true,
+		same_node: true,
+		subnode_live: true,
+		producer_binding: Some(&binding),
+		queue: "q",
+		item: "0",
+		delivery: Some(&delivery),
+		graph: &graph,
+		requester: WaitNode::team("c"),
+		resource_holder: None,
+	};
+	let now = DateTime::UNIX_EPOCH;
+	let ask::Decision::Record(admission) = state.follow_ups.decide(question.clone(), live(), now)
+	else {
+		panic!()
+	};
+	events.push(accept(&mut state, Change::DeliveryFollowUp(admission)));
+	let mut restored = fold(&events).unwrap();
+	let id = question.request_id();
+	assert_eq!(
+		restored.follow_ups.decide(question, live(), now),
+		ask::Decision::Replay(Ok(id.clone()))
+	);
+	assert_eq!(restored.follow_ups.pending_wakes(now).count(), 1);
+	let item = &restored.queues["q"].executions["0"];
+	assert_eq!(item.phase, ItemPhase::Completed);
+	assert!(item.open_requests.is_empty());
+	assert_eq!(item.deliveries[&reference].version(), 0);
+	events.push(accept(
+		&mut restored,
+		Change::MemberTaskEnded {
+			participant: "c".into(),
+			task: recipient,
+		},
+	));
+	let after = fold(&events).unwrap();
+	assert!(after.follow_ups.request(&id).is_some());
+	assert_eq!(after.follow_ups.pending_wakes(now).count(), 0);
+}
+
+#[test]
+fn failure_delivery_reconciliation_returns_capacity_once_without_restarting_the_attempt() {
+	let (mut state, mut events) = running_pairs(1);
+	events.push(accept(
+		&mut state,
+		Change::LimitChanged {
+			queue: "q".into(),
+			limit: Some(1),
+		},
+	));
+	events.push(accept(&mut state, enqueue(1, 1)));
+	let capacity = || settle(0, task(0, 1), Outcome::CapacityReturned);
+	for seat in ["d", "e"] {
+		let (_, run) = seat_ids(0, seat);
+		events.push(accept(&mut state, open_reconciliation(0, seat, run)));
+		if seat == "d" {
+			// Never surrender a sibling's working slot, or turn a different
+			// reconciliation into an acknowledgement of this Run's delivery.
+			assert_eq!(
+				step(&mut state.clone(), capacity()).1,
+				Some(Refusal::StaleHolder)
+			);
+			let mut unrelated = state.clone();
+			accept(
+				&mut unrelated,
+				open_reconciliation(0, "e", Uuid::from_u128(71)),
+			);
+			assert_eq!(unrelated.queues["q"].state.running_count(), 0);
+			assert_eq!(
+				step(&mut unrelated, capacity()).1,
+				Some(Refusal::StaleHolder)
+			);
+		}
+		assert_eq!(
+			state.queues["q"].state.running_count(),
+			usize::from(seat == "d")
+		);
+	}
+	let attempt = state.current_attempt("q", "0").unwrap();
+	let row = &state.queues["q"].state.items["0"];
+	assert!(attempt.can_return_delivery_capacity(row, Some(seat_ids(0, "d").0)));
+	assert!(!attempt.can_return_delivery_capacity(row, Some(task(0, 1))));
+	events.push(accept(&mut state, dispatch(1)));
+	assert!(step(&mut state.clone(), dispatch(0)).1.is_some());
+	events.push(accept(&mut state, capacity()));
+	assert!(step(&mut state.clone(), capacity()).1.is_some());
+	let q = &state.queues["q"].state;
+	assert_eq!(q.running_count(), 1);
+	assert_eq!(q.items["1"].status, Status::Running);
+	assert_eq!(q.items["0"].capacity_returns, 1);
+	assert!(q.items["0"].child_task_id.is_none());
+	assert_eq!(json!(fold(&events).unwrap()), json!(state));
+}
+
+#[test]
+fn failure_delivery_reconciliation_never_competes_with_the_intervention_writer() {
+	let legacy = AdmissionPolicy::default();
+	let writer = AdmissionPolicy {
+		journal_outer_edges: true,
+		..legacy
+	};
+	for fenced in [false, true] {
+		let (mut state, mut events) = setup(1);
+		events.push(accept(&mut state, dispatch(0)));
+		let row = &state.queues["q"].state.items["0"];
+		assert!(legacy.may_reconcile_blocked_delivery(row));
+		assert!(!writer.may_reconcile_blocked_delivery(row));
+		let park = || {
+			command(
+				&state,
+				Change::InterventionParked {
+					queue: "q".into(),
+					item: "0".into(),
+					attempt: 1,
+					task: task(0, 1),
+					intervention_id: Uuid::from_u128(150),
+					generation: 1,
+					kind: aidash_domain::intervention::Kind::RepeatPause,
+					reason: "Check the Home Task before resuming delivery".into(),
+					safety: topology::work_queue::SlotParkingSafety {
+						attempt_uniquely_identified: true,
+						writer_fenced: true,
+						side_effects_settled_or_fenced: fenced,
+						cannot_double_count: true,
+					},
+				},
+			)
+		};
+		let Decision::Accepted { event, .. } = decide_with(&state, park(), writer).unwrap() else {
+			panic!("expected the Card Writer to record the pause")
+		};
+		events.push(event);
+		let replay = fold(&events).unwrap();
+		let queue = &replay.queues["q"].state;
+		assert_eq!(queue.running_count(), usize::from(!fenced));
+		assert_eq!(queue.items["0"].slot_parked, fenced);
+		assert!(!legacy.may_reconcile_blocked_delivery(&queue.items["0"]));
+		assert!(matches!(
+			decide_with(&replay, park(), writer),
+			Ok(Decision::Duplicate)
+		));
+	}
+}

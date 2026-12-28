@@ -56,8 +56,11 @@ impl Access {
 }
 
 impl PinnedAuthority {
-	pub(crate) async fn preflight(&self) -> Result<()> {
-		self.identity.check_binding(&self.pool).await
+	pub(crate) async fn preflight(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
+		self.identity.check_binding(outside, &self.pool).await
 	}
 
 	/// The scope of every transaction this authority opens: its subject's Tenant.
@@ -122,19 +125,22 @@ impl PinnedAuthority {
 		+ Send
 		+ 'o,
 	) -> BoxFuture<'o, Result<T>> {
-		let setup = Box::pin(async move {
-			let mut access = Access::begin_on(
-				&self.pool,
-				&self.node_id,
-				self.wire.clone(),
-				&self.identity,
-				super::Proof::Now { exclusive: false },
-			)
-			.await?;
-			self.resume(&mut access);
-			access.defer_audit();
-			Ok(Some(access))
-		});
+		let setup = move |opening: crate::database::native::Opening| -> BoxFuture<'o, _> {
+			Box::pin(async move {
+				let mut access = Access::open_on(
+					&opening,
+					&self.pool,
+					&self.node_id,
+					self.wire.clone(),
+					&self.identity,
+					super::Proof::Now { exclusive: false },
+				)
+				.await?;
+				self.resume(&mut access);
+				access.defer_audit();
+				Ok(Some(access))
+			})
+		};
 		let scoped = Access::scoped_boxed(outside, setup, work);
 		Box::pin(async move {
 			scoped

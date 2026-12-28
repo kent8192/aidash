@@ -13,8 +13,8 @@ use aidash_domain::{
 	deliverable::OutsideVersion,
 	drive::Authority as DriveAuthority,
 	goal::evidence::{
-		self, Attachment, AttachmentDigest, CommandResult, Evidence, PublishAttempt,
-		PublishFailure, PublishedFile, VerifiedPublicationDigest,
+		self, Attachment, AttachmentDigest, ByteRange, CommandResult, DriveTextCoverage, Evidence,
+		PublishAttempt, PublishFailure, PublishedFile, VerifiedPublicationDigest,
 	},
 	identity::tenant_administration::{NODE_ADMINISTER, NODE_USE},
 	nodes::NodeName,
@@ -85,24 +85,76 @@ pub(super) async fn collect_without_attachments(
 	let Some(goal) = goal else {
 		return Ok(evidence);
 	};
-	evidence.outside_versions = store.outside_versions(scope, run).await?;
+	evidence.outside_versions = store.outside_versions(outside, scope, run).await?;
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
-	if !named.is_empty() {
-		let mut access = required_access_for_run(store, &run.metadata(), false).await?;
-		let result = async {
+	let tenant = scope.tenant_name().map(|t| t.as_str().to_owned());
+	let mut access = required_access_for_run(outside, store, &run.metadata(), false).await?;
+	let result = async {
+		if run.is_local(store.deployment.as_str())
+			&& let Some(tenant) = tenant.as_deref()
+		{
+			evidence.drive_text_coverage =
+				collect_run_drive_text_coverage(&mut access, tenant, run).await?;
+		}
+		if !named.is_empty() {
 			let evidence_runs = command_runs(store, &mut access, run).await?;
 			for (index, span) in named.into_iter().enumerate() {
 				let result =
 					shell_result(store, &mut access, run, &evidence_runs, &span, index < 8).await?;
 				evidence.commands.push((span, result));
 			}
-			Ok(())
 		}
-		.await;
-		access.finish(result).await?;
+		plan_run_layer_diff(store, &mut access, run).await
+	}
+	.await;
+	let layer_diff_plan = access.finish(result).await?;
+	match layer_diff_plan {
+		Some(crate::apps::execution::repositories::task_pods::view::PlannedLayerDiff::Diff(
+			plan,
+		)) => {
+			let diff = crate::apps::execution::repositories::task_pods::view::compute_layer_diff(
+				outside, store, plan,
+			)
+			.await?;
+			evidence.changed_paths = diff.paths;
+			evidence.omitted_changed_paths = diff.omitted;
+			evidence.changed_path_digests = diff.digests;
+		}
+		Some(crate::apps::execution::repositories::task_pods::view::PlannedLayerDiff::Request(
+			request,
+		)) => {
+			request.ask(store).await?;
+		}
+		None => {}
 	}
 	Ok(evidence)
+}
+
+async fn plan_run_layer_diff(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+) -> Result<Option<crate::apps::execution::repositories::task_pods::view::PlannedLayerDiff>> {
+	use crate::apps::workspaces::repositories::scratch;
+	let Ok((space_id, starter)) = scratch::run_binding(access, &run.metadata()).await else {
+		return Ok(None);
+	};
+	let tenant = &access.identity.tenant;
+	let Some(space) = scratch::hold_for_use(&mut **access.tx, tenant, space_id).await? else {
+		return Ok(None);
+	};
+	if space.node != run.node || !space.may_use(&starter) {
+		return Ok(None);
+	}
+	crate::apps::execution::repositories::task_pods::view::plan_layer_diff(
+		access.tx.native_mut(),
+		store,
+		tenant,
+		space_id,
+		run.task_id,
+	)
+	.await
 }
 
 type CommandPositions = Vec<Option<(DateTime<Utc>, Uuid)>>;
@@ -135,6 +187,8 @@ pub(crate) async fn item_record(
 			collect_run_published_files(access, tenant.as_str(), run).await?;
 		evidence.files = files;
 		evidence.verified_publications = verified_publications;
+		evidence.drive_text_coverage =
+			collect_run_drive_text_coverage(access, tenant.as_str(), run).await?;
 	}
 	evidence
 		.publishes
@@ -196,6 +250,27 @@ pub(crate) async fn item_record(
 					None
 				};
 			evidence.commands.push((command.to_owned(), result));
+		}
+	} else if crate::apps::execution::capabilities::services::sessions::run_area_readable(
+		access, run.id,
+	)
+	.await?
+	{
+		// After retiring mandatory Command requirements (ADR 0274), still collect
+		// up to eight bounded advisory shell observations per Run so the Judge
+		// can verify execution-based criteria from recorded host facts.
+		let recent = recent_shell_operations(access, run.id, 8).await?;
+		positions.reserve(recent.len());
+		for (operation, at) in recent {
+			match shell_observation(store, access, run, &operation, true, true).await {
+				Ok(result) => {
+					let command = result.command.clone();
+					positions.push(Some((at, operation.id)));
+					evidence.commands.push((command, Some(result)));
+				}
+				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
+				Err(err) => return Err(err),
+			}
 		}
 	}
 	Ok((evidence, positions))
@@ -403,6 +478,103 @@ async fn collect_run_published_files(
 		});
 	}
 	Ok((files, publications))
+}
+
+async fn collect_run_drive_text_coverage(
+	access: &mut Access,
+	tenant: &str,
+	run: &Run,
+) -> Result<Vec<DriveTextCoverage>> {
+	let Some(reads) = run.context.drive_text_reads.as_deref() else {
+		return Ok(Vec::new());
+	};
+	if reads.is_empty() {
+		return Ok(Vec::new());
+	}
+	let drr = Alias::new("drive_run_reads");
+	let entries = Alias::new("drive_entries");
+	let drives = Alias::new("drives");
+	let mut query = Query::select();
+	query
+		.column((entries.clone(), Alias::new("id")))
+		.column((drives.clone(), Alias::new("node")))
+		.columns(
+			["path", "digest", "size", "added_in_version"]
+				.map(|name| (entries.clone(), Alias::new(name))),
+		)
+		.from(drr.clone())
+		.inner_join(
+			entries.clone(),
+			Condition::all()
+				.add(
+					Expr::col((drr.clone(), Alias::new("tenant")))
+						.equals((entries.clone(), Alias::new("tenant"))),
+				)
+				.add(
+					Expr::col((drr.clone(), Alias::new("entry_id")))
+						.equals((entries.clone(), Alias::new("id"))),
+				),
+		)
+		.inner_join(
+			drives.clone(),
+			Condition::all()
+				.add(
+					Expr::col((entries.clone(), Alias::new("tenant")))
+						.equals((drives.clone(), Alias::new("tenant"))),
+				)
+				.add(
+					Expr::col((entries.clone(), Alias::new("drive_id")))
+						.equals((drives.clone(), Alias::new("id"))),
+				),
+		)
+		.and_where(Expr::col((drr.clone(), Alias::new("tenant"))).eq(tenant))
+		.and_where(Expr::col((drr, Alias::new("run_id"))).eq(Expr::value(run.id)))
+		.order_by((drives, Alias::new("node")), Order::Asc)
+		.order_by((entries.clone(), Alias::new("path")), Order::Asc)
+		.order_by((entries, Alias::new("added_in_version")), Order::Desc);
+	let rows = crate::database::native::query(&query.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut **access.tx)
+		.await?;
+	let mut grouped: BTreeMap<(String, String, i64, u64), Vec<ByteRange>> = BTreeMap::new();
+	for row in rows {
+		let entry_id: Uuid = row.try_get("id")?;
+		let node: String = row.try_get("node")?;
+		let path: String = row.try_get("path")?;
+		let digest: String = row.try_get("digest")?;
+		let size: i64 = row.try_get("size")?;
+		let version: i64 = row.try_get("added_in_version")?;
+		let Ok(bytes) = u64::try_from(size) else {
+			continue;
+		};
+		let matching: Vec<ByteRange> = reads
+			.iter()
+			.filter(|r| {
+				r.node == node
+					&& r.path.trim_matches('/') == path.trim_matches('/')
+					&& r.version == version
+					&& r.digest == digest
+					&& r.bytes == bytes
+			})
+			.flat_map(|r| r.ranges.iter().copied())
+			.collect();
+		if matching.is_empty() {
+			continue;
+		}
+		if !drives::repository::source_visible(access, entry_id).await? {
+			continue;
+		}
+		grouped
+			.entry((node, path, version, bytes))
+			.or_default()
+			.extend(matching);
+	}
+	let mut coverage = Vec::with_capacity(grouped.len());
+	for ((node, path, version, bytes), ranges) in grouped {
+		if let Some(item) = DriveTextCoverage::from_reads(node, path, version, bytes, ranges) {
+			coverage.push(item);
+		}
+	}
+	Ok(coverage)
 }
 
 async fn collect_run_outside_versions(
@@ -735,6 +907,45 @@ async fn shell_result(
 	Ok(Some(
 		shell_observation(store, access, run, &operation, include_output, false).await?,
 	))
+}
+
+pub(crate) async fn command_exit(
+	access: &mut Access,
+	runs: &BTreeMap<Uuid, Uuid>,
+	command: &str,
+) -> Result<Option<i64>> {
+	Ok(latest_shell_operation(access, runs, command)
+		.await?
+		.and_then(|(operation, _)| operation.result["exit_code"].as_i64()))
+}
+
+async fn recent_shell_operations(
+	access: &mut Access,
+	run_id: Uuid,
+	limit: u64,
+) -> Result<Vec<(Operation, DateTime<Utc>)>> {
+	// orm-query-exception: selects Operation rows via `Operation::decode` with JSON/limit
+	let rows = crate::database::native::query(
+		&Query::select()
+			.expr(Expr::col(ColumnRef::Asterisk))
+			.from(Alias::new("core_operations"))
+			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+			.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
+			.and_where(Expr::col("kind").eq(aidash_application::capabilities::pod::SHELL))
+			.order_by(Alias::new("created_at"), Order::Desc)
+			.order_by(Alias::new("id"), Order::Desc)
+			.limit(limit)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await?;
+	let mut results = Vec::with_capacity(rows.len());
+	for row in rows {
+		let operation = Operation::decode(&row, &[])?;
+		let created_at: DateTime<Utc> = row.try_get("created_at")?;
+		results.push((operation, created_at));
+	}
+	Ok(results)
 }
 
 async fn latest_shell_operation(

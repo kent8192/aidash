@@ -278,34 +278,50 @@ mod tests {
 		// Assert: validation must not trim significant credential bytes.
 		assert_eq!(normalized.client_id, oidc_config.client_id);
 		assert_eq!(normalized.client_secret, oidc_config.client_secret);
+		assert!(!format!("{normalized:?}").contains("fixture-secret"));
 	}
 
 	#[rstest]
-	#[case::ipv4("http://127.0.0.1:8080")]
-	#[case::hostname("http://localhost:8080")]
-	fn loopback_http_public_origins_fail_startup_validation(
+	#[case::ipv4(
+		"https://identity.example",
+		"http://127.0.0.1:8080",
+		"invalid dashboard.oidc.public_origin"
+	)]
+	#[case::hostname(
+		"https://identity.example",
+		"http://localhost:8080",
+		"invalid dashboard.oidc.public_origin"
+	)]
+	#[case::path(
+		"https://identity.example",
+		"https://example.com/path",
+		"public_origin must not contain a path"
+	)]
+	#[case::issuer(
+		"http://identity.example/issuer",
+		"https://example.com",
+		"invalid dashboard.oidc.issuer"
+	)]
+	fn invalid_oidc_urls_fail_startup_validation(
 		mut oidc_config: OidcConfig,
+		#[case] issuer: &str,
 		#[case] public_origin: &str,
+		#[case] expected: &str,
 	) {
-		// Arrange
+		oidc_config.issuer = issuer.into();
 		oidc_config.public_origin = public_origin.into();
 		let dashboard = DashboardSettings {
 			common_auth: None,
 			oidc: Some(oidc_config),
 		};
-		// Act
 		let error = dashboard.validate(&Profile::Development).unwrap_err();
-		// Assert: browser credentials must never be issued on a host-wide HTTP origin.
-		assert!(
-			error
-				.to_string()
-				.contains("invalid dashboard.oidc.public_origin")
-		);
+		assert!(error.to_string().contains(expected), "{error}");
 	}
 
 	#[rstest]
 	fn browser_sessions_default_to_seven_days_idle_and_thirty_days(oidc_config: OidcConfig) {
-		// Assert: #627 keeps people signed in within NIST SP 800-63B-4 AAL1 limits.
+		// #627 keeps people signed in within NIST SP 800-63B-4 AAL1 limits.
+		oidc_config.normalized().unwrap();
 		assert_eq!(oidc_config.session_idle_seconds, 604_800);
 		assert_eq!(oidc_config.session_absolute_seconds, 2_592_000);
 	}
@@ -334,14 +350,17 @@ mod tests {
 	fn https_public_origin_and_loopback_http_issuer_remain_supported(mut oidc_config: OidcConfig) {
 		// Arrange
 		oidc_config.issuer = "http://127.0.0.1:18099/issuer".into();
-		oidc_config.public_origin = "https://dashboard.example.test:8443/".into();
-		// Act
-		let normalized = oidc_config.normalized().unwrap();
-		// Assert
-		assert_eq!(normalized.issuer, oidc_config.issuer);
-		assert_eq!(
-			normalized.public_origin,
-			"https://dashboard.example.test:8443"
-		);
+		for (origin, expected) in [
+			("https://example.com:443/", "https://example.com"),
+			(
+				"https://dashboard.example.test:8443/",
+				"https://dashboard.example.test:8443",
+			),
+		] {
+			oidc_config.public_origin = origin.into();
+			let normalized = oidc_config.normalized().unwrap();
+			assert_eq!(normalized.issuer, oidc_config.issuer);
+			assert_eq!(normalized.public_origin, expected);
+		}
 	}
 }

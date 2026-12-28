@@ -27,7 +27,7 @@ pub trait JournalScope: Send {
 		id: Uuid,
 		failures: i32,
 		delay: Option<i64>,
-		state: &str,
+		state: aidash_domain::semantic::remote::journal::OperationState,
 		error: &str,
 	) -> Result<()>;
 	async fn activate(&mut self, id: Uuid, attempt: &Attempt, record: &Record) -> Result<()>;
@@ -41,7 +41,7 @@ pub trait JournalScope: Send {
 		record: &Record,
 		failures: i32,
 		delay: Option<i64>,
-		state: &str,
+		state: aidash_domain::semantic::remote::journal::OperationState,
 		error: &str,
 	) -> Result<()>;
 	async fn fail_attempt(&mut self, attempt: &Attempt, error: &str) -> Result<()>;
@@ -63,10 +63,15 @@ pub trait JournalRepository: Send + Sync {
 		outside: &'o mut OutsideTx,
 		work: JournalScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
-	async fn bound(&self, id: Uuid) -> Result<Record>;
+	async fn bound(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Record>;
 	/// Forget the READY receipt stored under `fence`. A receipt that a newer
 	/// attempt stored since is kept.
-	async fn expire_cached(&self, id: Uuid, fence: i64) -> Result<()>;
+	async fn expire_cached(
+		&self,
+		outside: &mut crate::OutsideTx,
+		id: Uuid,
+		fence: i64,
+	) -> Result<()>;
 	/// Complete `attempt` with a receipt whose provider work is already paid.
 	/// An adapter whose store can refuse for a moment repeats this same save.
 	async fn save(

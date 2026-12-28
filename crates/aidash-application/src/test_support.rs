@@ -26,7 +26,7 @@ pub(crate) fn agent(id: &str) -> Entry {
 	entry(
 		id,
 		"agent",
-		json!({"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Do the task.","bindings":[],"remove_default":[]}),
+		json!({"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Do the task.","exposure":{"version":"deferred@1"},"bindings":[],"remove_default":[]}),
 	)
 }
 pub(crate) const PLUGIN_SOURCE: &str =
@@ -237,6 +237,12 @@ pub(crate) fn http_tool(node: &str, id: &str, alias: &str) -> Entry {
 }
 pub(crate) fn builtin_entries(node: &str) -> Vec<Entry> {
 	let mut entries: Vec<Entry> = crate::registry::system::operations()
+		.chain(
+			aidash_domain::tool::preinstalled::MemoryGroup::ALL
+				.into_iter()
+				.flat_map(aidash_domain::tool::preinstalled::MemoryGroup::operations)
+				.copied(),
+		)
 		.map(|name| {
 			let mut entry = entry(
 				&format!("aidash.{name}"),
@@ -344,6 +350,58 @@ pub(crate) fn plugin_snapshot_with(
 	}
 	adjust(&mut root);
 	resolve_with_plugins(PLUGIN_NODE, &root, false, extras, plugins)
+}
+
+/// An unassigned Task with no dependencies, goal, or outcome.
+pub(crate) fn open_task(
+	created_by: String,
+	created_at: chrono::DateTime<chrono::Utc>,
+) -> aidash_domain::Task {
+	aidash_domain::Task {
+		id: uuid::Uuid::from_u128(2),
+		thread_id: uuid::Uuid::from_u128(3),
+		title: String::new(),
+		description: String::new(),
+		status: aidash_domain::TaskStatus::Open,
+		goal: None,
+		outcome: None,
+		outcome_reason: None,
+		requirements: json!({}),
+		owner: None,
+		created_by,
+		dependencies: vec![],
+		parent_id: None,
+		task_model: None,
+		started_by_duty: None,
+		revision: 0,
+		created_at,
+	}
+}
+
+/// A ready Run before its first step, with no lease or control history.
+pub(crate) fn ready_run_metadata(
+	updated_at: chrono::DateTime<chrono::Utc>,
+) -> aidash_domain::RunMetadata {
+	aidash_domain::RunMetadata {
+		node: "brave-otter-k3m9q2xa".parse().unwrap(),
+		id: uuid::Uuid::from_u128(1),
+		task_id: uuid::Uuid::from_u128(2),
+		thread_id: uuid::Uuid::from_u128(3),
+		home_node: "aidash://home/brave-otter-k3m9q2xa".into(),
+		agent_id: "agent".into(),
+		agent_version: "1".into(),
+		phase: aidash_domain::RunPhase::Ready,
+		control: aidash_domain::RunControl::Active,
+		step: 0,
+		revision: 0,
+		observed_input_seq: 0,
+		ledger_worker_ready: false,
+		control_revision: 0,
+		control_source: Default::default(),
+		causes: Default::default(),
+		lease_owner: None,
+		updated_at,
+	}
 }
 
 /// A Run bound to `snapshot`.
@@ -603,4 +661,20 @@ pub(crate) fn foreign_route(target: &str) -> aidash_domain::federation::route::R
 		},
 		atomic_transactions: true,
 	}
+}
+
+/// Simulate a Run saved before exposure was required, after normal admission.
+pub(crate) fn omit_exposure(snapshot: &mut BindingSnapshot) {
+	let root = snapshot
+		.definitions
+		.iter_mut()
+		.find(|item| item.identity == snapshot.agent)
+		.unwrap();
+	root.definition
+		.config
+		.as_object_mut()
+		.unwrap()
+		.remove("exposure");
+	root.digest =
+		aidash_domain::registry::rules::digest(&serde_json::to_value(&root.definition).unwrap());
 }

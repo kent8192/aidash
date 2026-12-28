@@ -69,7 +69,7 @@ impl InspectionRepository for Repository<'_> {
 					aidash_domain::ForbiddenReason::ActorNotAllowed,
 				));
 			};
-			let checked = actor.checked_source(&store.pool).await?;
+			let checked = actor.checked_source(outside, &store.pool).await?;
 			NativeAccess::scoped_boxed_ordinary(outside, store, &identity, move |lease, _within| {
 				Box::pin(async move {
 					lease.tx.checked_actor = checked;

@@ -68,6 +68,7 @@ pub(super) fn thread_wait_gate(run: &Run, continuation: &ToolContinuation) -> Op
 /// looked. Then the Run forgets that wait and thinks once more with what came
 /// back, so its next turn end is judged as a completion.
 pub(super) async fn conductor_turn_end_wait(
+	outside: &mut aidash_application::OutsideTx,
 	home: &dyn ExecutionHome,
 	store: &dyn ExecutionStore,
 	run: &mut Run,
@@ -83,13 +84,16 @@ pub(super) async fn conductor_turn_end_wait(
 		wait: AbandoningWait::TaskWait,
 		tasks: tasks.to_vec(),
 	};
-	match store.save_gated_wait(run, token, event, gate).await? {
+	match store
+		.save_gated_wait(outside, run, token, event, gate)
+		.await?
+	{
 		GatedSave::Saved => Ok(()),
 		GatedSave::Denied(denial) => {
 			*run = before;
 			let remembered = run.recovery.team_wait || run.recovery.handoff_task.is_some();
 			if remembered && denial.nothing_out() {
-				end_stale_wait(home, store, run, token).await
+				end_stale_wait(outside, home, store, run, token).await
 			} else {
 				refuse_turn_end(store, run, token, &denial).await
 			}
@@ -102,6 +106,7 @@ pub(super) async fn conductor_turn_end_wait(
 
 /// Forget a hand-over and a team that are no longer out.
 async fn end_stale_wait(
+	outside: &mut aidash_application::OutsideTx,
 	home: &dyn ExecutionHome,
 	store: &dyn ExecutionStore,
 	run: &mut Run,
@@ -113,7 +118,7 @@ async fn end_stale_wait(
 	// The end of the hand-over was never read as a wake, so its answer goes
 	// with this turn.
 	if let Some(child) = run.recovery.handoff_task.take()
-		&& let Some(work) = home.handoff_answer(child).await?
+		&& let Some(work) = home.handoff_answer(outside, child).await?
 	{
 		run.context.push(ContextEvent::Evidence {
 			items: vec![EvidenceItem::new(
@@ -137,6 +142,7 @@ async fn end_stale_wait(
 /// through the Card Writer's gate: `Some(denial)` means nothing was saved and
 /// the Run wakes instead, since something only it can move is waiting.
 pub(super) async fn save_reentry(
+	outside: &mut aidash_application::OutsideTx,
 	store: &dyn ExecutionStore,
 	run: &mut Run,
 	token: Uuid,
@@ -160,7 +166,10 @@ pub(super) async fn save_reentry(
 		AbandoningWait::TaskWait
 	};
 	let gate = WaitGate::ConductorAbandon { wait, tasks };
-	match store.save_gated_wait(run, token, event, gate).await? {
+	match store
+		.save_gated_wait(outside, run, token, event, gate)
+		.await?
+	{
 		GatedSave::Saved => Ok(None),
 		GatedSave::Denied(denial) => Ok(Some(denial)),
 		GatedSave::Resume { .. } => Err(Error::Internal(
@@ -222,13 +231,14 @@ pub(super) enum ReplyWake {
 /// its readable inputs or the request closed; otherwise `park` parks it again
 /// with no model call.
 pub(super) async fn participant_reply_wake(
+	outside: &mut aidash_application::OutsideTx,
 	store: &dyn ExecutionStore,
 	run: &mut Run,
 	token: Uuid,
 	request: ConductorRequestId,
 	park: impl FnOnce(&mut Run) -> Result<RunEventKind>,
 ) -> Result<ReplyWake> {
-	match store.conductor_reply(run, request).await? {
+	match store.conductor_reply(outside, run, request).await? {
 		ConductorReplyGate::Resume => {
 			run.recovery.conductor_request = None;
 			Ok(ReplyWake::Resume(None))
@@ -241,7 +251,13 @@ pub(super) async fn participant_reply_wake(
 			let before = run.clone();
 			let event = park(run)?;
 			match store
-				.save_gated_wait(run, token, event, WaitGate::Participant { request })
+				.save_gated_wait(
+					outside,
+					run,
+					token,
+					event,
+					WaitGate::Participant { request },
+				)
 				.await?
 			{
 				GatedSave::Saved => Ok(ReplyWake::Parked),

@@ -5,13 +5,11 @@ use aidash_domain::egress::{
 	ScopeId,
 	price::{EgressPrices, cost_increase},
 };
-use aidash_domain::entities::{ControlSource, RunControlAction};
-use aidash_domain::run_state::{CurrentWait, WaitKind};
 use chrono::{DateTime, NaiveDate, Utc};
 use reinhardt::db::orm::Model;
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, IntoValue, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SimpleExpr,
+	QueryStatementBuilder,
 };
 use uuid::Uuid;
 
@@ -28,9 +26,9 @@ const BUDGET_PAUSE: &str = "Egress Budget Hard Limit reached; raise the limit, t
 /// Whether a Run's credential may open or keep Host traffic. The Budgets'
 /// Hard Limit decides, whatever the Run's phase or why it is paused: a Run's
 /// Background processes outlive it (ADR 0148), and a Run paused by its model
-/// calls has the same exhausted Budget. An egress Pause also holds until a
-/// person resumes the Run, even after its limit is raised.
-pub(super) async fn refused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) -> Result<bool> {
+/// calls has the same exhausted Budget. An open `budget_stop` Intervention on
+/// a paused Run also holds until a person resumes it, even after its limit is raised.
+pub(crate) async fn refused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) -> Result<bool> {
 	if paused(tx, scope, run).await? {
 		return Ok(true);
 	}
@@ -55,11 +53,13 @@ async fn paused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) -> Result<bool
 		.from(Alias::new("run_interventions"))
 		.and_where(Expr::col(("run_interventions", "run_id")).equals(("task_executions", "id")))
 		.and_where(Expr::col(("run_interventions", "state")).eq("open"))
-		.and_where(Expr::col(("run_interventions", "kind")).eq("budget_hard_limit"))
+		.and_where(
+			Expr::col(("run_interventions", "kind")).is_in(["budget_stop", "budget_hard_limit"]),
+		)
 		.to_owned();
 	Ok(native::query_scalar::<Uuid>(
 		&Query::select()
-			.column(Alias::new("id"))
+			.column(("task_executions", "id"))
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.and_where(Expr::col("tenant").eq(Expr::value(scope.tenant.clone())))
@@ -216,25 +216,6 @@ impl Traffic {
 		let Some(run) = run else {
 			return Ok(Posted::default());
 		};
-		// Held since `hold_run`, unless the Run is gone.
-		let active = lock_order::late::scalar_optional::<String>(
-			tx.as_mut(),
-			LockResource::TaskExecutions,
-			vec![LockKey::Uuid(run)],
-			LockMode::NoKeyUpdate,
-			Query::select()
-				.column(Alias::new("control"))
-				.from(Alias::new("task_executions"))
-				.and_where(Expr::col("id").eq(Expr::value(run)))
-				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-				.and_where(
-					Expr::col("phase")
-						.is_not_in(["COMPLETED", "FAILED", "CANCELLED"].map(Expr::value)),
-				)
-				.to_owned(),
-		)
-		.await?
-		.is_some_and(|control| control == "ACTIVE");
 		let Some(charge) = budgets::charge_of(tx.as_mut(), run).await? else {
 			return Ok(Posted::default());
 		};
@@ -256,65 +237,12 @@ impl Traffic {
 		// by `refused` until the Budget has room.
 		let paused = match gate(tx, &charge).await? {
 			Gate::Open => return Ok(Posted::default()),
-			Gate::Stop { .. } => active,
+			Gate::Stop { .. } => store
+				.pause_for_budget_in(tx.as_mut(), run, tenant, BUDGET_PAUSE, "egress")
+				.await?
+				.is_some(),
 			Gate::Sleep { .. } => false,
 		};
-		if paused {
-			let (control, control_wakes) = store
-				.control_one_in_as_with_wakes(
-					tx.as_mut(),
-					run,
-					RunControlAction::Pause,
-					ControlSource::System,
-				)
-				.await?;
-			// Gateway has no Card Writer privileges. The durable request is swept.
-			control_wakes.defer_to_sweep();
-			let wait_json = serde_json::to_value(CurrentWait {
-				kind: WaitKind::Budget,
-				detail: BUDGET_PAUSE.into(),
-			})?;
-			lock_order::execute_update_for_mode(
-				tx.as_mut(),
-				LockResource::TaskExecutions,
-				vec![LockKey::Uuid(run)],
-				LockMode::NoKeyUpdate,
-				true,
-				|update| {
-					update
-						.value_expr(
-							Alias::new("pending"),
-							Expr::cust(
-								"jsonb_set(pending, '{recovery,egress_budget_paused}', 'true'::jsonb, true)",
-							),
-						)
-						.value_expr(
-							Alias::new("causes"),
-							SimpleExpr::CustomWithExpr(
-								"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".into(),
-								vec![Expr::value(wait_json).into()],
-							),
-						)
-						.and_where(Expr::col("id").eq(Expr::value(run)));
-				},
-			)
-			.await?;
-
-			store
-				.run_event(
-					tx,
-					run,
-					control
-						.is_local(store.deployment.as_str())
-						.then_some(control.thread_id),
-					"execution.budget_exhausted",
-					serde_json::json!({
-						"run_id": run, "task_id": control.task_id,
-						"message": BUDGET_PAUSE, "source": "egress",
-					}),
-				)
-				.await?;
-		}
 		Ok(Posted { stop: true, paused })
 	}
 
@@ -372,11 +300,12 @@ pub(super) async fn observe_transfer(
 		return;
 	}
 	metrics::histogram!("aidash_egress_observed_transfer_sent_bytes").record(row.sent_bytes as f64);
+	// Observe after committing accounting, with a bounded read.
+	let deadline = outside.deadline(std::time::Duration::from_secs(1));
 	let lookup = super::scoped_timed(outside, pool, &row.tenant, async |tx| {
 		similar_transfer(tx, row, run, now).await
 	});
-	// Observe after committing accounting, with a bounded read.
-	match tokio::time::timeout(std::time::Duration::from_secs(1), lookup).await {
+	match deadline.run(lookup).await {
 		Ok(Ok(true)) => {
 			metrics::counter!("aidash_egress_observed_similar_transfers_total").increment(1);
 			tracing::info!(%run, connection = %row.id, sent_bytes = row.sent_bytes, "egress_similar_sent_transfer");

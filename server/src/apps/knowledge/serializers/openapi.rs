@@ -18,172 +18,123 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		GrantListResponse, ListGrantsQuery, PromoteRequest, PromotionPreview,
 		PromotionPreviewRequest, PromotionResult, UnshareResult,
 	};
+	use super::super::services::memory_reconciliation::{
+		AcknowledgeCounterEvidenceResponse, ClearPinResponse, CounterEvidenceListResponse,
+		ListCounterEvidenceQuery, ListSupersessionsQuery, SupersessionListResponse,
+		UndoSupersessionResponse,
+	};
 	use super::super::services::native_memory::{
 		CreateParticipant, Participant, UpgradeParticipant,
 	};
 	contracts.path(document, views::memory::promotion_preview, &["Uuid"])?;
 	contracts.request::<_, PromotionPreviewRequest>(document, views::memory::promotion_preview)?;
-	contracts.response::<_, PromotionPreview>(
-		document,
-		views::memory::promotion_preview,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, PromotionPreview>(document, views::memory::promotion_preview)?;
 	contracts.path(document, views::memory::promotion_create, &["Uuid"])?;
 	contracts.request::<_, PromoteRequest>(document, views::memory::promotion_create)?;
-	contracts.response::<_, PromotionResult>(
-		document,
-		views::memory::promotion_create,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, PromotionResult>(document, views::memory::promotion_create)?;
 	contracts.query::<_, ListGrantsQuery>(document, views::memory::grants_list)?;
-	contracts.response::<_, GrantListResponse>(
-		document,
-		views::memory::grants_list,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, GrantListResponse>(document, views::memory::grants_list)?;
 	contracts.path(document, views::memory::grant_unshare, &["Uuid"])?;
-	contracts.response::<_, UnshareResult>(
+	contracts.json_ok::<_, UnshareResult>(document, views::memory::grant_unshare)?;
+	contracts.query::<_, ListSupersessionsQuery>(
 		document,
-		views::memory::grant_unshare,
-		200,
-		"application/json",
+		views::memory::reconciliation_supersessions_list,
+	)?;
+	contracts.json_ok::<_, SupersessionListResponse>(
+		document,
+		views::memory::reconciliation_supersessions_list,
+	)?;
+	contracts.path(
+		document,
+		views::memory::reconciliation_supersession_undo,
+		&["Uuid"],
+	)?;
+	contracts.json_ok::<_, UndoSupersessionResponse>(
+		document,
+		views::memory::reconciliation_supersession_undo,
+	)?;
+	contracts.path(document, views::memory::reconciliation_pin_clear, &["Uuid"])?;
+	contracts.json_ok::<_, ClearPinResponse>(document, views::memory::reconciliation_pin_clear)?;
+	contracts.query::<_, ListCounterEvidenceQuery>(
+		document,
+		views::memory::reconciliation_counter_evidence_list,
+	)?;
+	contracts.json_ok::<_, CounterEvidenceListResponse>(
+		document,
+		views::memory::reconciliation_counter_evidence_list,
+	)?;
+	contracts.path(
+		document,
+		views::memory::reconciliation_counter_evidence_acknowledge,
+		&["Uuid"],
+	)?;
+	contracts.json_ok::<_, AcknowledgeCounterEvidenceResponse>(
+		document,
+		views::memory::reconciliation_counter_evidence_acknowledge,
 	)?;
 	contracts.path(document, views::memory::learning, &["Uuid"])?;
-	contracts.response::<_, EnrollmentView>(
-		document,
-		views::memory::learning,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, EnrollmentView>(document, views::memory::learning)?;
 	contracts.path(document, views::memory::update_learning, &["Uuid"])?;
 	contracts.request::<_, EnrollmentUpdate>(document, views::memory::update_learning)?;
-	contracts.response::<_, EnrollmentView>(
-		document,
-		views::memory::update_learning,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, EnrollmentView>(document, views::memory::update_learning)?;
 
-	contracts.response::<_, super::super::services::native_memory::ParticipantPage>(
+	contracts.json_ok::<_, super::super::services::native_memory::ParticipantPage>(
 		document,
 		views::memory::participants,
-		200,
-		"application/json",
 	)?;
 	contracts
 		.query::<_, views::memory::ParticipantCursor>(document, views::memory::participants)?;
 	contracts.path(document, views::memory::participants, &["Uuid"])?;
-	contracts.response::<_, Option<super::super::services::native_memory::AssignedParticipant>>(
+	contracts.json_ok::<_, Option<super::super::services::native_memory::AssignedParticipant>>(
 		document,
 		views::memory::assign,
-		200,
-		"application/json",
 	)?;
 	contracts.request::<_, super::super::services::native_memory::AssignmentChange>(
 		document,
 		views::memory::assign,
 	)?;
 	contracts.path(document, views::memory::assign, &["Uuid", "Uuid"])?;
-	contracts.response::<_, super::super::services::native_memory::TaskAssignment>(
+	contracts.json_ok::<_, super::super::services::native_memory::TaskAssignment>(
 		document,
 		views::memory::assignment,
-		200,
-		"application/json",
 	)?;
 	contracts.path(document, views::memory::assignment, &["Uuid", "Uuid"])?;
 
-	contracts.response::<_, Participant>(
-		document,
-		views::memory::upgrade,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Participant>(document, views::memory::upgrade)?;
 	contracts.request::<_, UpgradeParticipant>(document, views::memory::upgrade)?;
 	contracts.path(document, views::memory::upgrade, &["Uuid", "Uuid"])?;
-	contracts.response::<_, Participant>(
-		document,
-		views::memory::participant,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Participant>(document, views::memory::participant)?;
 	contracts.request::<_, CreateParticipant>(document, views::memory::participant)?;
 	contracts.path(document, views::memory::participant, &["Uuid"])?;
-	contracts.response::<_, SemanticIndex>(
-		document,
-		views::entries::configure,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, SemanticIndex>(document, views::entries::configure)?;
 	contracts.request::<_, SemanticConfigureIndex>(document, views::entries::configure)?;
 	contracts.path(document, views::entries::configure, &["Uuid"])?;
-	contracts.response::<_, SemanticIndex>(
-		document,
-		views::entries::index,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, SemanticIndex>(document, views::entries::index)?;
 	contracts.path(document, views::entries::index, &["Uuid"])?;
-	contracts.response::<_, SemanticEntry>(
-		document,
-		views::entries::put,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, SemanticEntry>(document, views::entries::put)?;
 	contracts.request::<_, SemanticPutEntry>(document, views::entries::put)?;
 	contracts.path(document, views::entries::put, &["Uuid"])?;
-	contracts.response::<_, crate::apps::knowledge::serializers::contracts::EntryList>(
+	contracts.json_ok::<_, crate::apps::knowledge::serializers::contracts::EntryList>(
 		document,
 		views::entries::entries,
-		200,
-		"application/json",
 	)?;
 	contracts.path(document, views::entries::entries, &["Uuid"])?;
-	contracts.response::<_, SemanticEntry>(
-		document,
-		views::entries::delete,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, SemanticEntry>(document, views::entries::delete)?;
 	contracts.request::<_, SemanticRevision>(document, views::entries::delete)?;
 	contracts.path(document, views::entries::delete, &["Uuid", "Uuid"])?;
-	contracts.response::<_, SemanticEntry>(
-		document,
-		views::entries::reindex,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, SemanticEntry>(document, views::entries::reindex)?;
 	contracts.request::<_, SemanticRevision>(document, views::entries::reindex)?;
 	contracts.path(document, views::entries::reindex, &["Uuid", "Uuid"])?;
-	contracts.response::<_, SemanticSearchResult>(
-		document,
-		views::entries::search,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, SemanticSearchResult>(document, views::entries::search)?;
 	contracts.request::<_, SemanticSearch>(document, views::entries::search)?;
 	contracts.path(document, views::entries::search, &["Uuid"])?;
-	contracts.response::<_, Vec<SemanticHistory>>(
-		document,
-		views::entries::history,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Vec<SemanticHistory>>(document, views::entries::history)?;
 	contracts.path(document, views::entries::history, &["Uuid"])?;
-	contracts.response::<_, SemanticCleanupStatus>(
-		document,
-		views::entries::cleanup,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, SemanticCleanupStatus>(document, views::entries::cleanup)?;
 	contracts.path(document, views::entries::cleanup, &["Uuid"])?;
-	contracts.response::<_, Option<crate::semantic::remote::status::Provenance>>(
+	contracts.json_ok::<_, Option<crate::semantic::remote::status::Provenance>>(
 		document,
 		views::provenance::run_receipt,
-		200,
-		"application/json",
 	)?;
 	contracts.path(document, views::provenance::run_receipt, &["Uuid"])?;
 	Ok(())

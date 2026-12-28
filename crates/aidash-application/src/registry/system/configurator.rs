@@ -3,10 +3,19 @@ use aidash_domain::registry::{Entry, bindings::QualifiedRef};
 use serde_json::json;
 
 pub use aidash_domain::identity::tenant_administration::CONFIGURATOR_ID as ID;
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub use aidash_domain::tool::configurator::{
+	PREVIOUS_VERSION, SANDBOX, VERSION, sandbox_operation,
+};
 pub const GUIDE: &str = "aidash.tenant-configuration-guide";
 
-pub use aidash_domain::tool::configurator::{SANDBOX, sandbox_operation};
+const EAGER_TOOLS: &[&str] = &[
+	"tenant_overview",
+	"catalog_review_approve",
+	"scratch_space_configure",
+	"browser_handover",
+	"tenant_secret_set",
+	"setting_request",
+];
 
 pub(crate) fn sandbox_description(operation: &str) -> Option<&'static str> {
 	Some(match operation {
@@ -24,13 +33,25 @@ pub(crate) fn sandbox_description(operation: &str) -> Option<&'static str> {
 	})
 }
 
-pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
-	let guide = json!({"id":GUIDE,"kind":"skill","version":VERSION,
+fn build_definitions(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
+	let deferred = version == VERSION;
+	let instructions = if deferred {
+		include_str!("configuration-guide.md")
+	} else {
+		include_str!("legacy/configuration_guide_0_1_0.md")
+	};
+	let guide = json!({"id":GUIDE,"kind":"skill","version":version,
 		"name":{"en":"Tenant configuration guide"},"description":{"en":"Configure a Tenant for its administrator."},
 		"tags":["system"],"languages":[],"capabilities":[],"schema":{},
-		"config":{"instructions":include_str!("configuration-guide.md")}});
+		"config":{"instructions":instructions}});
+	let mut guide_binding =
+		json!({"kind":"skill","target":{"registry_deployment":node,"id":GUIDE,"version":version}});
+	if deferred {
+		guide_binding["exposure"] = json!("eager");
+	}
 	let mut bindings = vec![
-		json!({"kind":"skill","target":{"registry_deployment":node,"id":GUIDE,"version":VERSION}}),
+		guide_binding,
+		json!({"kind":"skill","target":{"registry_deployment":node,"id":aidash_domain::registry::bindings::builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_ID,"version":aidash_domain::registry::bindings::builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_VERSION}}),
 	];
 	for &operation in [
 		"node_create",
@@ -42,27 +63,56 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 	.chain(super::COLLECTION_TOOLS)
 	.chain(aidash_domain::tool::configurator::TOOLS)
 	{
-		bindings.push(
-			json!({"kind":"tool","target":QualifiedRef::builtin(node,operation),"alias":operation}),
-		);
+		let mut binding = json!({
+			"kind":"tool",
+			"target":QualifiedRef::builtin(node,operation),
+			"alias":operation
+		});
+		if deferred {
+			binding["exposure"] = json!(if EAGER_TOOLS.contains(&operation) {
+				"eager"
+			} else {
+				"deferred"
+			});
+		}
+		bindings.push(binding);
 	}
 	// Sandboxed operations pin their group's current declaration.
 	for &operation in SANDBOX {
 		let mut target = QualifiedRef::builtin(node, operation);
 		target.version = aidash_domain::tool::configurator::sandbox_version(operation).into();
-		bindings.push(json!({"kind":"tool","target":target,"alias":operation}));
+		let mut binding = json!({"kind":"tool","target":target,"alias":operation});
+		if deferred {
+			binding["exposure"] = json!(if EAGER_TOOLS.contains(&operation) {
+				"eager"
+			} else {
+				"deferred"
+			});
+		}
+		bindings.push(binding);
 	}
-	let agent = json!({"id":ID,"kind":"agent","version":VERSION,
+	let mut agent = json!({"id":ID,"kind":"agent","version":version,
 		"name":{"en":"Tenant Configurator","ja":"テナント設定エージェント"},
 		"description":{"en":"Configure this Tenant at its administrator's request."},
 		"tags":["system"],"languages":[],"capabilities":[],"schema":{},
 		// #1154 supplies the Task Model when this definition is admitted.
 		"config":{"instructions":"Respond in the person's language from your first message. Follow the Tenant configuration guide. Build and test missing capabilities in the Scratch Space. For a service that gives keys only on its website, create them yourself in the Agent Browser first: have the person sign in with browser_handover, then save each key with tenant_secret_set. Ask with setting_request only if that fails.",
 			"bindings":bindings}});
+	if deferred {
+		agent["config"]["exposure"] = json!({"version": "deferred@1"});
+	}
 	Ok([
 		serde_json::from_value(guide)?,
 		super::agent_definition(agent)?,
 	])
+}
+
+pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
+	build_definitions(node, VERSION)
+}
+
+pub fn legacy_definitions(node: &str) -> crate::Result<[Entry; 2]> {
+	build_definitions(node, PREVIOUS_VERSION)
 }
 
 /// Install this release's subject when a Node first receives it. A policy
@@ -103,7 +153,31 @@ mod tests {
 	#[test]
 	fn the_configurator_binds_the_agent_browser_and_is_told_to_create_keys_in_it_first() {
 		let [guide, agent] = definitions("aidash://node").unwrap();
+		assert_eq!(guide.version, VERSION);
+		assert_eq!(agent.version, VERSION);
+		assert_eq!(agent.config["exposure"]["version"], "deferred@1");
 		let bindings = agent.config["bindings"].as_array().unwrap();
+		assert_eq!(bindings[0]["target"]["id"], GUIDE);
+		assert_eq!(bindings[0]["exposure"], "eager");
+		for tool in EAGER_TOOLS {
+			let found = bindings
+				.iter()
+				.find(|binding| binding["alias"] == *tool && binding["kind"] == "tool")
+				.unwrap_or_else(|| panic!("missing eager tool {tool}"));
+			assert_eq!(found["exposure"], "eager", "{tool}");
+		}
+		for tool in [
+			"agent_create",
+			"browser_click",
+			"shell",
+			"collection_create",
+		] {
+			let found = bindings
+				.iter()
+				.find(|binding| binding["alias"] == tool && binding["kind"] == "tool")
+				.unwrap_or_else(|| panic!("missing deferred tool {tool}"));
+			assert_eq!(found["exposure"], "deferred", "{tool}");
+		}
 		for tool in aidash_domain::browser::FORWARDED_TOOLS
 			.iter()
 			.chain([&aidash_domain::browser::HANDOVER_TOOL])
@@ -126,11 +200,33 @@ mod tests {
 			assert!(text.contains("browser_handover") && text.contains("tenant_secret_set"));
 			assert!(text.contains("setting_request"));
 		}
+		assert!(guidance.contains("capability_load"));
 		assert!(guidance.contains("event_emit") && guidance.contains("event_cancel"));
-		for tool in super::super::COLLECTION_TOOLS {
+		assert!(bindings.iter().any(|binding| {
+			binding["kind"] == "skill"
+				&& binding["target"]["id"]
+					== aidash_domain::registry::bindings::builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_ID
+				&& binding["target"]["version"]
+					== aidash_domain::registry::bindings::builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_VERSION
+		}));
+		for tool in super::super::COLLECTION_TOOLS
+			.iter()
+			.chain(aidash_domain::apps::APP_TOOLS.iter())
+		{
+			assert!(
+				bindings
+					.iter()
+					.any(|binding| binding["alias"] == *tool && binding["kind"] == "tool"),
+				"{tool}"
+			);
 			assert!(guidance.contains(tool), "{tool}");
 		}
 		// The fallback is last: the guide asks for a key only after the browser failed.
 		assert!(guidance.contains("Only if creating or saving the key fails"));
+
+		let [legacy_guide, legacy_agent] = legacy_definitions("aidash://node").unwrap();
+		assert_eq!(legacy_guide.version, PREVIOUS_VERSION);
+		assert_eq!(legacy_agent.version, PREVIOUS_VERSION);
+		assert!(legacy_agent.config.get("exposure").is_none());
 	}
 }

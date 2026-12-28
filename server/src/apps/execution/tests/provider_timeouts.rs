@@ -1,5 +1,5 @@
-use crate::provider_fixtures::fixture_provider;
-use crate::provider_fixtures::{CompletionFixture, delayed_server};
+use super::provider_fixtures::fixture_provider;
+use super::provider_fixtures::{CompletionFixture, delayed_server};
 use aidash_server::{
 	Error, Result,
 	provider::{ModelRequest, ModelResponse},

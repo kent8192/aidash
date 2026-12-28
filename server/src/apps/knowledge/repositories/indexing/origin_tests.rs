@@ -1,10 +1,11 @@
 //! The origin of an embedding, checked again after the caller's lease (#2144).
 use super::*;
+use crate::database::fixture::PoolFixture as _;
 use crate::{
 	apps::{
 		execution::test_database::{DatabaseFixture, database},
 		knowledge::repositories::{
-			fixture::{administrator, bounds, completed_run, reference, setup},
+			fixture::{administrator, completed_run, reference, setup},
 			native_memory::bank_id,
 		},
 	},
@@ -13,7 +14,7 @@ use crate::{
 	semantic::services::native_memory::definition,
 };
 use aidash_application::{OutsideTx, tenancy::TEST_FIXTURE};
-use aidash_domain::memory::{Bank, Bounds};
+use aidash_domain::memory::Bank;
 use rstest::rstest;
 use serde_json::json;
 
@@ -217,10 +218,9 @@ impl Origin {
 #[tokio::test]
 async fn a_prepared_embedding_is_refused_when_its_generated_agent_stops_before_the_reservation(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let (store, _, thread) = setup(&database, bounds).await;
+	let (store, _, thread) = setup(&database).await;
 	let origin = Origin::new(store, thread).await;
 	let spec = json!({
 		"enabled": true,
@@ -291,14 +291,13 @@ async fn a_prepared_embedding_is_refused_when_its_generated_agent_stops_before_t
 #[tokio::test]
 async fn a_reservation_decides_again_in_the_transaction_that_charges(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	use crate::apps::execution::generation::repositories::embedding::Approval;
 	use aidash_application::ports::generation::embedding::GenerationEmbeddingRepository as _;
 
 	// Arrange
 	let database = database.await;
-	let (store, _, thread) = setup(&database, bounds).await;
+	let (store, _, thread) = setup(&database).await;
 	let origin = Origin::new(store, thread).await;
 	let spec = json!({
 		"enabled": true,

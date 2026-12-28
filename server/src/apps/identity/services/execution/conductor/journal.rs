@@ -809,7 +809,17 @@ impl Saved {
 			.runtime
 			.queues
 			.values()
-			.map(work_queues::WorkQueueRuntime::summary)
+			.map(|queue| {
+				let mut summary = queue.summary();
+				summary.evidence_gates_retired = self.state.evidence_cutover.is_some();
+				for entry in &mut summary.items {
+					entry.follow_ups = self
+						.state
+						.follow_ups
+						.item_summaries(&summary.queue, &entry.item_id);
+				}
+				summary
+			})
 			.collect();
 		crate::apps::workspaces::repositories::topology_history::record_queues(tx, card, summaries)
 			.await
@@ -1569,6 +1579,7 @@ fn change_name(change: &Change) -> String {
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::PoolFixture as _;
 	use aidash_domain::{
 		RunPhase,
 		nodes::DeploymentId,
@@ -1746,41 +1757,49 @@ mod tests {
 		let acme = TenantName::new("acme").unwrap();
 		let registry =
 			crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"model",
-					"model",
-					json!({
-						"provider": "openai_compatible",
-						"model_id": "fixture",
-						"endpoint": "http://127.0.0.1:9999/v1",
-						"context_window": 128000,
-						"provider_max_output_tokens": 4096,
-						"modalities": ["text"],
-						"cost": {}
-					}),
-				),
-			)
-			.await
-			.unwrap();
-		let agent = registry
-			.register(
-				&acme,
-				test_entry(
-					"agent",
-					"worker",
-					json!({
-						"model": {"id": "model", "version": "1.0.0"},
-						"instructions": "Work",
-						"bindings": [],
-						"remove_default": []
-					}),
-				),
-			)
-			.await
-			.unwrap();
+		crate::database::test_root(async |outside| {
+			registry
+				.register(
+					outside,
+					&acme,
+					test_entry(
+						"model",
+						"model",
+						json!({
+							"provider": "openai_compatible",
+							"model_id": "fixture",
+							"endpoint": "http://127.0.0.1:9999/v1",
+							"context_window": 128000,
+							"provider_max_output_tokens": 4096,
+							"modalities": ["text"],
+							"cost": {}
+						}),
+					),
+				)
+				.await
+		})
+		.await
+		.unwrap();
+		let agent = crate::database::test_root(async |outside| {
+			registry
+				.register(
+					outside,
+					&acme,
+					test_entry(
+						"agent",
+						"worker",
+						json!({
+							"model": {"id": "model", "version": "1.0.0"},
+							"instructions": "Work",
+							"bindings": [],
+							"remove_default": []
+						}),
+					),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 
 		let card = store
 			.create_thread(&scope, "alice", "Journal RunEnded")

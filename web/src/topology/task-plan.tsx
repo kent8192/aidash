@@ -1,3 +1,5 @@
+import { foldVerification } from "../scratch-settings";
+import { FoldPolicy } from "./fold-policy";
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactElement, RefCallback } from "react";
 import { useI18n } from "../ui";
@@ -212,6 +214,11 @@ export function TaskPlanGraph({
       parent: String(fields.get("parent") || "") || null,
       deliverable: String(fields.get("deliverable")).trim(),
       completion_criteria: String(fields.get("criteria")).trim(),
+      fold_verification: foldVerification(
+        false,
+        String(fields.get("foldCommand") ?? ""),
+        String(fields.get("foldCriteria") ?? ""),
+      ),
       dependencies: [],
     };
     if (
@@ -371,12 +378,7 @@ export function TaskPlanGraph({
             <p className="mb-2 mt-3 whitespace-pre-wrap text-sm">
               {task.completion_criteria}
             </p>
-            {task.duty_observation && (
-              <p className="mb-2 text-sm">
-                <strong>{t("planDutyCondition")}</strong>{" "}
-                {task.duty_observation.condition}
-              </p>
-            )}
+            <FoldPolicy policy={task.fold_verification} />
             <PlanReasons entry={entry} />
             {task.topology && <TopologyPicture doc={task.topology} />}
             {open.has(task.id) && (
@@ -635,6 +637,22 @@ export function TaskPlanGraph({
               <input
                 name="criteria"
                 required
+                className="block w-full rounded border bg-background"
+              />
+            </label>
+            <label>
+              {t("foldCommand")}
+              <textarea
+                name="foldCommand"
+                maxLength={2000}
+                className="block w-full rounded border bg-background"
+              />
+            </label>
+            <label>
+              {t("foldCriteria")}
+              <textarea
+                name="foldCriteria"
+                maxLength={4000}
                 className="block w-full rounded border bg-background"
               />
             </label>

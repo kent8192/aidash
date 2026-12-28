@@ -1,7 +1,9 @@
 //! Operation-local answers for authorities discovered by a borrowed access.
 //! Never look up an authority remotely from a transaction, even on a miss.
+use super::SubjectIdentity;
 use crate::apps::identity::models::{DashboardExecutionOrigin, DashboardMapping};
-use crate::{Error, Result, database::native::Pool};
+use crate::database::native::{Opening, Pool, ended, with_disposal_fence};
+use crate::{Error, Result};
 use aidash_application::{OutsideTx, ports::accounts::Authority, tenancy::TenancyScope};
 use aidash_domain::{ForbiddenReason, accounts::DurableOrigin};
 use reinhardt::db::orm::Model;
@@ -77,37 +79,95 @@ enum Boundary {
 
 impl OriginChecks {
 	pub(crate) async fn for_run(
+		opening: &Opening,
 		pool: &Pool,
 		scope: &TenancyScope,
 		subject: &str,
 		run: Uuid,
 		card: Option<Uuid>,
 	) -> Result<Option<Arc<Self>>> {
-		Self::load(pool, scope, Some(subject), Boundary::Run(run, card)).await
+		Self::load(
+			opening,
+			pool,
+			scope,
+			Some(subject),
+			Boundary::Run(run, card),
+		)
+		.await
 	}
 
 	pub(crate) async fn for_worker(
+		opening: &Opening,
 		pool: &Pool,
 		scope: &TenancyScope,
 		subject: &str,
 		run: Uuid,
 	) -> Result<Option<Arc<Self>>> {
-		Self::load(pool, scope, Some(subject), Boundary::Refresh(run)).await
+		Self::load(opening, pool, scope, Some(subject), Boundary::Refresh(run)).await
 	}
 
 	pub(crate) async fn prepare(
+		opening: &Opening,
 		pool: &Pool,
 		scope: &TenancyScope,
 		subject: &str,
 	) -> Result<Option<Arc<Self>>> {
-		Self::load(pool, scope, Some(subject), Boundary::Ordinary).await
+		Self::load(opening, pool, scope, Some(subject), Boundary::Ordinary).await
+	}
+
+	/// [`Self::for_run`] with the Binding of `identity`, for a caller that holds
+	/// the token.
+	pub(crate) async fn for_run_with(
+		outside: &mut OutsideTx,
+		pool: &Pool,
+		identity: &SubjectIdentity,
+		run: Uuid,
+	) -> Result<Option<Arc<Self>>> {
+		let scope = identity.tenancy()?;
+		with_disposal_fence(outside, "OriginChecks::for_run", async |opening| {
+			ended(
+				async {
+					identity.check_binding_opening(&opening, pool).await?;
+					Self::for_run(&opening, pool, &scope, &identity.subject, run, None).await
+				}
+				.await,
+			)
+		})
+		.await
+	}
+
+	/// [`Self::for_worker`] with the Binding of `identity`, which stays as it is
+	/// when it was removed, for a caller that holds the token.
+	pub(crate) async fn for_worker_with(
+		outside: &mut OutsideTx,
+		pool: &Pool,
+		scope: &TenancyScope,
+		identity: &SubjectIdentity,
+		run: Uuid,
+	) -> Result<Option<Arc<Self>>> {
+		with_disposal_fence(outside, "OriginChecks::for_worker", async |opening| {
+			ended(
+				async {
+					identity
+						.check_binding_read_only_opening(&opening, pool)
+						.await?;
+					Self::for_worker(&opening, pool, scope, &identity.subject, run).await
+				}
+				.await,
+			)
+		})
+		.await
 	}
 
 	pub(crate) async fn credentials(
+		outside: &mut OutsideTx,
 		pool: &Pool,
 		scope: &TenancyScope,
 	) -> Result<Option<Arc<Self>>> {
-		Self::load(pool, scope, None, Boundary::Ordinary).await
+		with_disposal_fence(outside, "OriginChecks::credentials", async |opening| {
+			ended(Self::load(&opening, pool, scope, None, Boundary::Ordinary).await)
+		})
+		.await
 	}
 
 	pub(crate) async fn candidate_subjects(
@@ -144,6 +204,7 @@ impl OriginChecks {
 	}
 
 	async fn load(
+		opening: &Opening,
 		pool: &Pool,
 		scope: &TenancyScope,
 		subject: Option<&str>,
@@ -159,7 +220,7 @@ impl OriginChecks {
 		// Recipients, publishers and peer credentials can differ from the caller.
 		// Read their candidate keys together, then release the connection before I/O.
 		let mut checks = pool
-			.atomic(scope, async |db| {
+			.open_atomic(opening, scope, async |db| {
 				let mut checks = Self::default();
 				if let Some(subject) = subject {
 					let focus = match boundary {

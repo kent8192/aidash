@@ -73,7 +73,7 @@ impl DraftRepository for Repository {
 		let runtime = self.runtime.clone();
 		Box::pin(async move {
 			let tenancy = actor.tenancy()?;
-			let checked = actor.checked_source(pool).await?;
+			let checked = actor.checked_source(outside, pool).await?;
 			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
 				Box::pin(async move {
 					tx.checked_actor = checked;
@@ -119,7 +119,7 @@ impl DraftRepository for Repository {
 			let mut exclusive = false;
 			loop {
 				let mut may_carry = false;
-				let checked = actor.checked_source(pool).await?;
+				let checked = actor.checked_source(outside, pool).await?;
 				let outcome = pool
 					.scoped_with(outside, &tenancy, async |tx| {
 						tx.checked_actor = checked;

@@ -165,6 +165,7 @@ export function ConversationTools({
   nodeId,
   deploymentAdministrator,
   thread,
+  focus,
   close,
 }: {
   view?: "files" | "progress";
@@ -173,6 +174,7 @@ export function ConversationTools({
   nodeId: string;
   deploymentAdministrator: boolean;
   thread?: string;
+  focus?: string;
   close: () => void;
 }) {
   const { locale } = useI18n();
@@ -212,7 +214,9 @@ export function ConversationTools({
           <Suspense
             fallback={<Loading>{ja ? "読み込み中…" : "Loading…"}</Loading>}
           >
-            {view === "files" && thread && <RequestFiles thread={thread} />}
+            {view === "files" && thread && (
+              <RequestFiles thread={thread} focus={focus} />
+            )}
             {view === "progress" && (
               <>
                 {stateError && <Alert>{stateError}</Alert>}
@@ -236,6 +240,6 @@ export function ConversationTools({
   );
 }
 
-function RequestFiles({ thread }: { thread: string }) {
-  return <ChannelFiles thread={thread} />;
+function RequestFiles({ thread, focus }: { thread: string; focus?: string }) {
+  return <ChannelFiles thread={thread} focus={focus} />;
 }

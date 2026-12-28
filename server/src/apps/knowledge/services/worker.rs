@@ -45,9 +45,12 @@ pub async fn run_reembedding(store: Store) -> Result<()> {
 	interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 	loop {
 		interval.tick().await;
-		if let Err(error) = Box::pin(crate::apps::knowledge::repositories::reembedding::sweep(
-			&store,
-		))
+		if let Err(error) = crate::database::run_owner(crate::database::run_root(async |outside| {
+			Box::pin(crate::apps::knowledge::repositories::reembedding::sweep(
+				outside, &store,
+			))
+			.await
+		}))
 		.await
 		{
 			tracing::warn!(%error, "tenant re-embedding sweep unavailable");

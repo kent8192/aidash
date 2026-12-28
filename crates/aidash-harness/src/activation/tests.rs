@@ -93,7 +93,10 @@ impl ActivationRepository for Repository {
 	fn lease_seconds(&self) -> i32 {
 		30
 	}
-	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>> {
+	async fn visibility(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Box<dyn VisibilityScope>> {
 		self.0.visibility.fetch_add(1, Ordering::AcqRel);
 		Ok(Box::new(Visibility(self.0.clone())))
 	}
@@ -735,6 +738,9 @@ impl SchedulingScope for WakeClaimScope {
 	) -> Result<Option<aidash_domain::run_state::RawRun>> {
 		Ok(Some(self.0.raw_run()))
 	}
+	async fn completion_review_decided(&mut self, _: Uuid) -> Result<bool> {
+		Ok(false)
+	}
 	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 		Ok(false)
 	}
@@ -863,7 +869,10 @@ impl ActivationRepository for WakeRepo {
 	fn lease_seconds(&self) -> i32 {
 		30
 	}
-	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>> {
+	async fn visibility(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Box<dyn VisibilityScope>> {
 		Ok(Box::new(WakeVisibility(self.0.clone())))
 	}
 	async fn claim_envelope(

@@ -15,6 +15,7 @@ import {
   type NodeCreator,
   type OrgChart,
 } from "./org-chart-model";
+import { targetLabel } from "./duties-model";
 import { Panel, useI18n } from "./ui";
 
 function errorText(reason: unknown): string {
@@ -138,8 +139,8 @@ function NodeBranch({
                 key={duty.id}
                 className="min-w-0 text-sm [overflow-wrap:anywhere]"
               >
-                {duty.title} · {duty.requester} · {duty.agent.id}@
-                {duty.agent.version} · {t(`orgChartDutyState_${duty.state}`)}
+                {duty.title} · {duty.requester} · {targetLabel(duty)} ·{" "}
+                {t(`orgChartDutyState_${duty.state}`)}
                 {duty.spend &&
                   ` · ${spendText(duty.spend)} ${t("budgetCredits")}`}
               </li>

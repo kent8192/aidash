@@ -36,7 +36,7 @@ fn snapshot_of(area: &Area, operation: &Operation) -> Snapshot {
 		digest: operation.digest.clone(),
 		runner_instance: operation.runner_instance.clone(),
 		kind: operation.kind.clone(),
-		state: operation.state.clone(),
+		state: operation.state,
 		result: operation.result.clone(),
 		epoch: operation.epoch,
 		generation: operation.generation,
@@ -95,7 +95,7 @@ async fn apply_change(
 				Alias::new("state"),
 				SimpleExpr::CustomWithExpr(
 					"(?)".to_owned(),
-					vec![Expr::value(change.state).into()],
+					vec![Expr::value(change.state.as_str()).into()],
 				),
 			)
 			.value_expr(
@@ -144,7 +144,7 @@ impl OperationWithdrawalRepository for Repository<'_> {
 			.scoped_with(outside, &self.scope, async |tx| {
 				let (area, operation) = lock_rows(tx, area, id).await?;
 				let snapshot = snapshot_of(&area, &operation);
-				match plan_withdrawal(&snapshot) {
+				match plan_withdrawal(&snapshot).map_err(crate::Error::from)? {
 					WithdrawalPlan::Skip => Ok(None),
 					WithdrawalPlan::Commit(change) => {
 						let cancel = !snapshot.never_dispatched();
@@ -170,7 +170,9 @@ impl OperationWithdrawalRepository for Repository<'_> {
 				let (area, operation) = lock_rows(tx, area, id).await?;
 				let settled = snapshot_of(&area, &operation);
 				let stop = WriterStop::from_reply(reply);
-				if let Some(change) = withdrawal_outcome(&settled, reply, stop) {
+				if let Some(change) =
+					withdrawal_outcome(&settled, reply, stop).map_err(crate::Error::from)?
+				{
 					apply_change(tx, &operation, change).await?;
 				}
 				Ok(())
@@ -214,7 +216,9 @@ impl OperationWithdrawalRepository for Repository<'_> {
 			.scoped_with(outside, &self.scope, async |tx| {
 				let (area, operation) = lock_rows(tx, area, id).await?;
 				let current = snapshot_of(&area, &operation);
-				if let Some(change) = captured_stop_outcome(expected, &current, stop) {
+				if let Some(change) =
+					captured_stop_outcome(expected, &current, stop).map_err(crate::Error::from)?
+				{
 					apply_change(tx, &operation, change).await?;
 				}
 				Ok(())
@@ -275,7 +279,7 @@ impl OperationWithdrawalRepository for Repository<'_> {
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(operation)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_optional(self.store.pool.in_scope(&self.scope))
+		.fetch_optional(self.store.pool.in_scope_with(outside, &self.scope))
 		.await?;
 		if let Some(row) = row {
 			if row.kind == aidash_domain::external_agent::TOOL {

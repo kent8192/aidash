@@ -2,16 +2,20 @@ use super::super::Saved;
 use super::{
 	ItemParticipantStatus, ItemPhase, OpenRequestKind, WorkQueueRuntime, queue_members_in_doc,
 };
-use aidash_domain::run_state::{HumanWaitKind, WaitResolverSummary};
+use crate::{Error, Result};
+use aidash_domain::run_state::{
+	HumanWaitKind, ProgressContext, ProgressContract, WaitResolverSummary,
+};
 use aidash_domain::topology::journal::EndKind;
 use aidash_domain::topology::team::{
 	Work,
 	deadlock::{
-		ProgressOwner, WaitEdge, WaitGraph, WaitKind, WaitNode, affected_items, format_cycle,
-		format_unresolvable_wait,
+		ProgressOwner, UnresolvableWait, WaitEdge, WaitGraph, WaitKind, WaitNode, affected_items,
+		format_cycle, format_unresolvable_wait,
 	},
 };
 use aidash_domain::topology::work_queue::{QueueItemRecord, QueueItemStatus};
+use reinhardt::db::backends::TransactionExecutor;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -527,6 +531,113 @@ pub(crate) fn build_card_liveness_wait_graph<'a>(
 		}
 	}
 	card
+}
+
+/// Tracks `(run_id -> seat_already_returned)` across live seats in `state`.
+fn tracked_run_states(state: &Saved) -> BTreeMap<Uuid, bool> {
+	let mut runs = BTreeMap::new();
+	for member in state
+		.runtime
+		.members
+		.values()
+		.chain(state.runtime.draining_members.values())
+	{
+		if let Some(run_id) = member.run {
+			runs.insert(run_id, member.returned);
+		}
+	}
+	for queue_rt in state.runtime.queues.values() {
+		for exec in queue_rt.executions.values() {
+			if exec.phase.is_terminal() {
+				continue;
+			}
+			for part in exec.participants.values() {
+				if !part.status.is_terminal()
+					&& let Some(run_id) = part.run
+				{
+					runs.insert(run_id, false);
+				}
+			}
+		}
+	}
+	runs
+}
+
+/// Evaluate non-cyclic unowned waits for `saved` using non-locking MVCC reads
+/// of `task_executions` and `run_interventions` (ADR 0227 §5).
+pub(crate) async fn detect_unowned_waits_for_saved(
+	tx: &mut dyn TransactionExecutor,
+	saved: &Saved,
+	card: Uuid,
+	trigger: &str,
+) -> Result<Vec<UnresolvableWait>> {
+	let tracked = tracked_run_states(saved);
+	let mut run_owners = BTreeMap::new();
+	if !tracked.is_empty() {
+		let run_ids: Vec<Uuid> = tracked.keys().copied().collect();
+		let open_interventions =
+			crate::apps::execution::repositories::interventions::summaries(tx, &run_ids).await?;
+		for (run_id, returned) in tracked {
+			let run = match crate::apps::execution::models::RunInput::read_run(tx, run_id).await {
+				Ok(run) => run,
+				Err(Error::NotFound(_)) => {
+					if !returned {
+						run_owners.insert(run_id, ProgressOwner::Missing);
+					}
+					continue;
+				}
+				Err(error) => return Err(error),
+			};
+			let mut slot = aidash_domain::run_state::RunSlot::from_run(&run);
+			slot.active_intervention = open_interventions.get(&run_id).map(|summary| summary.kind);
+			let owner = match slot.progress(ProgressContext {
+				conducted_child: true,
+				..ProgressContext::default()
+			}) {
+				ProgressContract::AutoRecovering(_)
+				| ProgressContract::Ending
+				| ProgressContract::TenantDeletionOwned { .. } => ProgressOwner::Runnable,
+				ProgressContract::NeedsIntervention { resolvers, .. } if resolvers.is_empty() => {
+					ProgressOwner::Missing
+				}
+				ProgressContract::NeedsIntervention { .. } => ProgressOwner::Runnable,
+				ProgressContract::Terminal if returned => ProgressOwner::Terminal,
+				ProgressContract::Terminal => ProgressOwner::Missing,
+			};
+			run_owners.insert(run_id, owner);
+		}
+	}
+	let graph = build_liveness_wait_graph(saved, &run_owners);
+	let unowned = graph.find_unresolvable_waits();
+	for wait in &unowned {
+		metrics::counter!(
+			"aidash_wait_graph_unowned_total",
+			"trigger" => trigger.to_owned()
+		)
+		.increment(1);
+		tracing::warn!(
+			%card,
+			trigger,
+			wait = %format_unresolvable_wait(wait),
+			"Non-cyclic wait graph node has no progress owner or resolver"
+		);
+	}
+	Ok(unowned)
+}
+
+/// Evaluate non-cyclic unowned waits for `card` on a non-locking MVCC read.
+/// Called only on significant Card Writer transitions (Intervention enter/clear,
+/// Stop, Settle) and during the 30-second reconcile sweep (never on routine steps
+/// or heartbeats).
+pub(crate) async fn detect_card_unowned_waits(
+	tx: &mut dyn TransactionExecutor,
+	card: Uuid,
+	trigger: &str,
+) -> Result<Vec<UnresolvableWait>> {
+	let Some(saved) = super::super::journal::read(tx, card).await? else {
+		return Ok(Vec::new());
+	};
+	detect_unowned_waits_for_saved(tx, &saved, card, trigger).await
 }
 
 /// Diagnostics only. Never feed these paths into cycle cancellation: an

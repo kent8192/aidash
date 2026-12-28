@@ -85,6 +85,8 @@ pub enum DeclaredEffect {
 	RecordsWrite,
 	Aidash(AidashDataKind),
 	Notify,
+	/// Send an event, now or later, and cancel one that waits (#1658 d45).
+	EventsEmit,
 	ExternalService(String),
 	Model(String),
 	Agent(String),
@@ -99,6 +101,7 @@ impl DeclaredEffect {
 			"records:read" => return Ok(Self::RecordsRead),
 			"records:write" => return Ok(Self::RecordsWrite),
 			"notify" => return Ok(Self::Notify),
+			"events:emit" => return Ok(Self::EventsEmit),
 			_ => {}
 		}
 		if let Some(kind) = raw.strip_prefix("aidash:") {
@@ -126,6 +129,7 @@ impl fmt::Display for DeclaredEffect {
 			Self::RecordsWrite => f.write_str("records:write"),
 			Self::Aidash(kind) => write!(f, "aidash:{}", kind.as_str()),
 			Self::Notify => f.write_str("notify"),
+			Self::EventsEmit => f.write_str("events:emit"),
 			Self::ExternalService(service) => write!(f, "external:{service}"),
 			Self::Model(model) => write!(f, "model:{model}"),
 			Self::Agent(agent) => write!(f, "agent:{agent}"),
@@ -150,6 +154,12 @@ impl<'de> Deserialize<'de> for DeclaredEffect {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct DeclaredEffects(pub BTreeSet<DeclaredEffect>);
+
+/// A reference as it was asked for, and its ID alone.
+fn names(reference: &str) -> impl Iterator<Item = String> + '_ {
+	let id = reference.split_once('@').map(|(id, _)| id);
+	std::iter::once(reference).chain(id).map(str::to_owned)
+}
 
 impl DeclaredEffects {
 	pub fn new(effects: impl IntoIterator<Item = DeclaredEffect>) -> Self {
@@ -182,6 +192,27 @@ impl DeclaredEffects {
 
 	pub fn allows_notify(&self) -> bool {
 		self.0.contains(&DeclaredEffect::Notify)
+	}
+
+	pub fn allows_events_emit(&self) -> bool {
+		self.0.contains(&DeclaredEffect::EventsEmit)
+	}
+
+	pub fn allows_external(&self, service: &str) -> bool {
+		self.0
+			.contains(&DeclaredEffect::ExternalService(service.to_owned()))
+	}
+
+	/// `model:<id>` allows every version of the model, `model:<id>@<version>`
+	/// that version only.
+	pub fn allows_model(&self, model: &str) -> bool {
+		names(model).any(|name| self.0.contains(&DeclaredEffect::Model(name)))
+	}
+
+	/// `agent:<id>` allows every version of the Agent, `agent:<id>@<version>`
+	/// that version only.
+	pub fn allows_agent(&self, agent: &str) -> bool {
+		names(agent).any(|name| self.0.contains(&DeclaredEffect::Agent(name)))
 	}
 
 	pub fn union(&self, other: &Self) -> Self {

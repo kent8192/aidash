@@ -53,7 +53,7 @@ impl PermissionRepository for Repository<'_> {
 		let actor = self.actor.clone();
 		Box::pin(async move {
 			let tenancy = actor.tenancy()?;
-			let checked = actor.checked_source(pool).await?;
+			let checked = actor.checked_source(outside, pool).await?;
 			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
 				Box::pin(async move {
 					tx.checked_actor = checked;

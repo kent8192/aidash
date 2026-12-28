@@ -442,6 +442,7 @@ impl ApprovalPreferences {
 
 	pub(crate) async fn preferences(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -449,13 +450,13 @@ impl ApprovalPreferences {
 	) -> Result<Preferences> {
 		let administrations = self.administrations();
 		let administrator = administrations
-			.administrator(actor, origin, &tenant)
+			.administrator(outside, actor, origin, &tenant)
 			.await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic(&administrator.scope()?, async |tx| {
+			.atomic_with(outside, &administrator.scope()?, async |tx| {
 				let snapshot = &administrator.lock(tx, false).await?;
 				let node = selected_node(tx, &tenant, node.as_ref()).await?;
 				administrator
@@ -478,6 +479,7 @@ impl ApprovalPreferences {
 
 	pub(crate) async fn update_preferences(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -487,13 +489,13 @@ impl ApprovalPreferences {
 		input.validate()?;
 		let administrations = self.administrations();
 		let administrator = administrations
-			.administrator(actor, origin, &tenant)
+			.administrator(outside, actor, origin, &tenant)
 			.await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic(&administrator.scope()?, async |tx| {
+			.atomic_with(outside, &administrator.scope()?, async |tx| {
 				let snapshot = &administrator.lock(tx, false).await?;
 				let node = selected_node(tx, &tenant, node.as_ref()).await?;
 				let mut audits = vec![administrator.authorize(
@@ -530,19 +532,20 @@ impl ApprovalPreferences {
 
 	pub(crate) async fn rules(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 	) -> Result<Rules> {
 		let administrations = self.administrations();
 		let administrator = administrations
-			.administrator(actor, origin, &tenant)
+			.administrator(outside, actor, origin, &tenant)
 			.await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic(&administrator.scope()?, async |tx| {
+			.atomic_with(outside, &administrator.scope()?, async |tx| {
 				let snapshot = &administrator.lock(tx, false).await?;
 				let subject = &administrator.identity.subject;
 				let rules = repository::rules(tx, &tenant, subject).await?;
@@ -556,6 +559,7 @@ impl ApprovalPreferences {
 
 	pub(crate) async fn add_rule(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -564,13 +568,13 @@ impl ApprovalPreferences {
 		input.validate()?;
 		let administrations = self.administrations();
 		let administrator = administrations
-			.administrator(actor, origin, &tenant)
+			.administrator(outside, actor, origin, &tenant)
 			.await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic(&administrator.scope()?, async |tx| {
+			.atomic_with(outside, &administrator.scope()?, async |tx| {
 				let snapshot = &administrator.lock(tx, false).await?;
 				let subject = &administrator.identity.subject;
 				repository::lock_owner(tx, &tenant, subject).await?;
@@ -600,6 +604,7 @@ impl ApprovalPreferences {
 
 	pub(crate) async fn delete_rule(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -607,13 +612,13 @@ impl ApprovalPreferences {
 	) -> Result<()> {
 		let administrations = self.administrations();
 		let administrator = administrations
-			.administrator(actor, origin, &tenant)
+			.administrator(outside, actor, origin, &tenant)
 			.await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic(&administrator.scope()?, async |tx| {
+			.atomic_with(outside, &administrator.scope()?, async |tx| {
 				administrator.lock(tx, false).await?;
 				let subject = &administrator.identity.subject;
 				repository::lock_owner(tx, &tenant, subject).await?;
@@ -631,6 +636,7 @@ impl ApprovalPreferences {
 	/// Administrators change none of it; they change only the ceiling.
 	pub(crate) async fn settings_of(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -639,13 +645,13 @@ impl ApprovalPreferences {
 		identifier(&subject)?;
 		let administrations = self.administrations();
 		let administrator = administrations
-			.administrator(actor, origin, &tenant)
+			.administrator(outside, actor, origin, &tenant)
 			.await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic(&administrator.scope()?, async |tx| {
+			.atomic_with(outside, &administrator.scope()?, async |tx| {
 				let snapshot = &administrator.lock(tx, false).await?;
 				administrator
 					.require(tx, snapshot, APPROVAL_READ, &subject, json!({}))
@@ -711,7 +717,9 @@ impl ApprovalPreferences {
 			));
 		};
 		super::configurator::mapping(&identity, origin.as_ref())?;
-		identity.check_binding(&self.runtime.store.pool).await?;
+		identity
+			.check_binding(outside, &self.runtime.store.pool)
+			.await?;
 		Access::scoped(outside, &self.runtime.store, &identity, work).await
 	}
 

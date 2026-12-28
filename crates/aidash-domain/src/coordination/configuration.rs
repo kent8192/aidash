@@ -164,100 +164,57 @@ impl ConfiguratorRefusal {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use rstest::rstest;
 
-	#[rstest]
-	#[case::secret_hosts_change(
-		ConfiguratorRefusal::SecretHostsChange,
-		"secret_hosts_change",
-		"The Tenant Configurator cannot change a Tenant Secret's hosts. A person changes them."
-	)]
-	#[case::http_method_invalid(
-		ConfiguratorRefusal::HttpMethodInvalid,
-		"http_method_invalid",
-		"The HTTP method of the call is not valid."
-	)]
-	#[case::response_not_json(ConfiguratorRefusal::ResponseNotJson { words: "w".into() }, "response_not_json", "The API answered without JSON; the status and path are quoted here.")]
-	#[case::response_too_large(
-		ConfiguratorRefusal::ResponseTooLarge,
-		"response_too_large",
-		"The API response exceeds 8 MiB."
-	)]
-	#[case::api_refused(ConfiguratorRefusal::ApiRefused { words: "w".into() }, "api_refused", "The API did not accept the request; its answer is quoted here.")]
-	#[case::draft_or_approval_missing(
-		ConfiguratorRefusal::DraftOrApprovalMissing,
-		"draft_or_approval_missing",
-		"The call has no agent draft or no Catalog Approval for it."
-	)]
-	#[case::instructions_not_text(
-		ConfiguratorRefusal::InstructionsNotText,
-		"instructions_not_text",
-		"The agent instructions are not text."
-	)]
-	#[case::skill_or_approval_missing(
-		ConfiguratorRefusal::SkillOrApprovalMissing,
-		"skill_or_approval_missing",
-		"The call has no Skill definition or no Catalog Approval for it."
-	)]
-	#[case::draft_without_id(
-		ConfiguratorRefusal::DraftWithoutId,
-		"draft_without_id",
-		"The saved draft has no id."
-	)]
-	#[case::attachment_field_missing(ConfiguratorRefusal::AttachmentFieldMissing { words: "w".into() }, "attachment_field_missing", "The call lacks an attachment field, which is quoted here.")]
-	#[case::attachment_too_large(
-		ConfiguratorRefusal::AttachmentTooLarge,
-		"attachment_too_large",
-		"The attachment exceeds 8 MiB."
-	)]
-	#[case::attachment_not_base64(
-		ConfiguratorRefusal::AttachmentNotBase64,
-		"attachment_not_base64",
-		"The attachment data is not valid base64."
-	)]
-	#[case::unknown_configuration_tool(
-		ConfiguratorRefusal::UnknownConfigurationTool,
-		"unknown_configuration_tool",
-		"The configuration tool is not known."
-	)]
-	#[case::arguments_not_object(
-		ConfiguratorRefusal::ArgumentsNotObject,
-		"arguments_not_object",
-		"The arguments, or the body, are not a JSON object."
-	)]
-	#[case::argument_missing(ConfiguratorRefusal::ArgumentMissing { words: "w".into() }, "argument_missing", "The call lacks an argument, which is quoted here.")]
-	#[case::argument_invalid(ConfiguratorRefusal::ArgumentInvalid { words: "w".into() }, "argument_invalid", "An argument of the call is not valid; it is quoted here.")]
-	#[case::definition_expected(ConfiguratorRefusal::DefinitionExpected { words: "w".into() }, "definition_expected", "The call needs a definition of the kind quoted here.")]
-	#[case::node_update_unknown(
-		ConfiguratorRefusal::NodeUpdateUnknown,
-		"node_update_unknown",
-		"The Node update action is not known."
-	)]
-	#[case::registration_or_mapping_missing(
-		ConfiguratorRefusal::RegistrationOrMappingMissing,
-		"registration_or_mapping_missing",
-		"The call has neither a registration nor a peer mapping."
-	)]
-	#[case::policy_or_settings_missing(
-		ConfiguratorRefusal::PolicyOrSettingsMissing,
-		"policy_or_settings_missing",
-		"The call takes either a policy document or individual settings, not both."
-	)]
-	#[case::conflicting_switches(ConfiguratorRefusal::ConflictingSwitches { words: "w".into() }, "conflicting_switches", "The allow and forbid switches of the setting quoted here contradict each other.")]
-	#[case::level_below_floor(ConfiguratorRefusal::LevelBelowFloor { words: "w".into() }, "level_below_floor", "The Data Protection Level is below the Deployment floor; both are quoted here.")]
-	#[case::node_listed_twice(
-		ConfiguratorRefusal::NodeListedTwice,
-		"node_listed_twice",
-		"expected_node_revisions names the same Node more than once."
-	)]
-	fn a_refusal_has_its_own_code_and_text(
-		#[case] refusal: ConfiguratorRefusal,
-		#[case] code: &str,
-		#[case] text: &str,
-	) {
-		let explanation = refusal.explain();
-
-		assert_eq!(explanation.code().as_str(), code);
-		assert_eq!(explanation.message().as_str(), text);
+	refusal_cases! { a_refusal_has_its_own_code_and_text(ConfiguratorRefusal);
+		secret_hosts_change: ConfiguratorRefusal::SecretHostsChange =>
+			"secret_hosts_change",
+			"The Tenant Configurator cannot change a Tenant Secret's hosts. A person changes them.";
+		http_method_invalid: ConfiguratorRefusal::HttpMethodInvalid =>
+			"http_method_invalid", "The HTTP method of the call is not valid.";
+		response_not_json: ConfiguratorRefusal::ResponseNotJson { words: "w".into() } =>
+			"response_not_json", "The API answered without JSON; the status and path are quoted here.";
+		response_too_large: ConfiguratorRefusal::ResponseTooLarge =>
+			"response_too_large", "The API response exceeds 8 MiB.";
+		api_refused: ConfiguratorRefusal::ApiRefused { words: "w".into() } =>
+			"api_refused", "The API did not accept the request; its answer is quoted here.";
+		draft_or_approval_missing: ConfiguratorRefusal::DraftOrApprovalMissing =>
+			"draft_or_approval_missing", "The call has no agent draft or no Catalog Approval for it.";
+		instructions_not_text: ConfiguratorRefusal::InstructionsNotText =>
+			"instructions_not_text", "The agent instructions are not text.";
+		skill_or_approval_missing: ConfiguratorRefusal::SkillOrApprovalMissing =>
+			"skill_or_approval_missing", "The call has no Skill definition or no Catalog Approval for it.";
+		draft_without_id: ConfiguratorRefusal::DraftWithoutId =>
+			"draft_without_id", "The saved draft has no id.";
+		attachment_field_missing: ConfiguratorRefusal::AttachmentFieldMissing { words: "w".into() } =>
+			"attachment_field_missing", "The call lacks an attachment field, which is quoted here.";
+		attachment_too_large: ConfiguratorRefusal::AttachmentTooLarge =>
+			"attachment_too_large", "The attachment exceeds 8 MiB.";
+		attachment_not_base64: ConfiguratorRefusal::AttachmentNotBase64 =>
+			"attachment_not_base64", "The attachment data is not valid base64.";
+		unknown_configuration_tool: ConfiguratorRefusal::UnknownConfigurationTool =>
+			"unknown_configuration_tool", "The configuration tool is not known.";
+		arguments_not_object: ConfiguratorRefusal::ArgumentsNotObject =>
+			"arguments_not_object", "The arguments, or the body, are not a JSON object.";
+		argument_missing: ConfiguratorRefusal::ArgumentMissing { words: "w".into() } =>
+			"argument_missing", "The call lacks an argument, which is quoted here.";
+		argument_invalid: ConfiguratorRefusal::ArgumentInvalid { words: "w".into() } =>
+			"argument_invalid", "An argument of the call is not valid; it is quoted here.";
+		definition_expected: ConfiguratorRefusal::DefinitionExpected { words: "w".into() } =>
+			"definition_expected", "The call needs a definition of the kind quoted here.";
+		node_update_unknown: ConfiguratorRefusal::NodeUpdateUnknown =>
+			"node_update_unknown", "The Node update action is not known.";
+		registration_or_mapping_missing: ConfiguratorRefusal::RegistrationOrMappingMissing =>
+			"registration_or_mapping_missing", "The call has neither a registration nor a peer mapping.";
+		policy_or_settings_missing: ConfiguratorRefusal::PolicyOrSettingsMissing =>
+			"policy_or_settings_missing",
+			"The call takes either a policy document or individual settings, not both.";
+		conflicting_switches: ConfiguratorRefusal::ConflictingSwitches { words: "w".into() } =>
+			"conflicting_switches",
+			"The allow and forbid switches of the setting quoted here contradict each other.";
+		level_below_floor: ConfiguratorRefusal::LevelBelowFloor { words: "w".into() } =>
+			"level_below_floor",
+			"The Data Protection Level is below the Deployment floor; both are quoted here.";
+		node_listed_twice: ConfiguratorRefusal::NodeListedTwice =>
+			"node_listed_twice", "expected_node_revisions names the same Node more than once.";
 	}
 }

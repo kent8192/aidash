@@ -1,9 +1,6 @@
 use super::*;
 use crate::{Error, ports::semantic::run_context::RunSemanticScope};
-use aidash_domain::{
-	TaskStatus,
-	semantic::results::{Match, SearchResult},
-};
+use aidash_domain::semantic::results::{Match, SearchResult};
 use async_trait::async_trait;
 use chrono::Utc;
 use rstest::{fixture, rstest};
@@ -67,19 +64,8 @@ fn task() -> Task {
 		thread_id: id(2),
 		title: "title 東京".into(),
 		description: "description".into(),
-		status: TaskStatus::Open,
-		goal: None,
-		outcome: None,
-		outcome_reason: None,
-		requirements: json!({}),
-		owner: None,
-		created_by: "deployment_administrator".into(),
-		dependencies: vec![],
-		parent_id: None,
-		task_model: None,
-		started_by_duty: None,
 		revision: 7,
-		created_at: Utc::now(),
+		..crate::test_support::open_task("deployment_administrator".into(), Utc::now())
 	}
 }
 #[fixture]
@@ -170,7 +156,7 @@ impl RunSemanticRepository for Repository {
 		state.budget = Some(budget);
 		Ok(state.remote_result.clone())
 	}
-	async fn refresh_remote(&self) -> Result<()> {
+	async fn refresh_remote(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		self.0.lock().unwrap().record("refresh")
 	}
 	async fn local_scope(&self) -> Result<Box<dyn RunSemanticScope + '_>> {

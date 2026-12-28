@@ -8,6 +8,7 @@ use crate::{
 	},
 };
 use aidash_domain::ForbiddenReason;
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::{
 	capabilities::CoreCapabilities, generation::policy::Policy, provider::ToolSpec,
 };
@@ -89,7 +90,7 @@ struct Repository(Arc<Mutex<State>>);
 fn repository() -> Repository {
 	let spec: Spec = serde_json::from_value(test_support::specification()).unwrap();
 	let mut job = test_support::request(1);
-	job.status = "QUEUED".into();
+	job.status = GenerationStatus::Queued;
 	job.expires_at = DateTime::from_timestamp(2000, 0).unwrap();
 	let mut definition = spec.template.clone();
 	definition.id = job.agent_id.clone();
@@ -146,7 +147,7 @@ struct Session {
 	kind: &'static str,
 	snapshot: Snapshot,
 	effects: Vec<String>,
-	transitioned: Option<String>,
+	transitioned: Option<GenerationStatus>,
 }
 impl Session {
 	fn new(state: Arc<Mutex<State>>, kind: &'static str) -> Self {
@@ -164,11 +165,16 @@ impl Session {
 		self.effects.push(name.to_owned());
 		Ok(())
 	}
-	async fn transition(&mut self, status: &str, actor: &str, reason: &str) -> Result<()> {
+	async fn transition(
+		&mut self,
+		status: GenerationStatus,
+		actor: &str,
+		reason: &str,
+	) -> Result<()> {
 		assert_eq!(actor, "generation-service");
 		self.effect(&format!("transition:{status}:{reason}"))
 			.await?;
-		self.transitioned = Some(status.to_owned());
+		self.transitioned = Some(status);
 		Ok(())
 	}
 	async fn finish(mut self: Box<Self>, result: Result<()>) -> Result<()> {
@@ -207,7 +213,7 @@ impl Drop for Read {
 }
 #[async_trait]
 impl GenerationProvisionRead for Read {
-	async fn jobs(&mut self) -> Result<Vec<Request>> {
+	async fn jobs(&mut self, _outside: &mut crate::OutsideTx) -> Result<Vec<Request>> {
 		point(&self.0, "scan").await?;
 		Ok(self.0.lock().unwrap().scan.clone())
 	}
@@ -225,16 +231,19 @@ impl GenerationProvisioning for Repository {
 	fn now(&self) -> DateTime<Utc> {
 		self.0.lock().unwrap().now
 	}
-	async fn dispatch_remote(&self) -> Result<()> {
+	async fn dispatch_remote(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		point(&self.0, "dispatch").await
 	}
-	async fn reconcile_foreign(&self) -> Result<()> {
+	async fn reconcile_foreign(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		point(&self.0, "foreign").await
 	}
-	async fn reconcile_retirements(&self) -> Result<()> {
+	async fn reconcile_retirements(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		Ok(())
 	}
-	async fn begin_read(&self) -> Result<Box<dyn GenerationProvisionRead>> {
+	async fn begin_read(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn GenerationProvisionRead>> {
 		point(&self.0, "read_begin").await?;
 		self.0.lock().unwrap().visibility += 1;
 		Ok(Box::new(Read(self.0.clone())))
@@ -322,7 +331,10 @@ async fn reconcile(
 	repository: &dyn GenerationProvisioning,
 	validation: &DefinitionValidation,
 ) -> Result<usize> {
-	let remote = super::reconcile_remote(repository).await;
+	let remote = crate::OutsideTx::test_root(async |outside| {
+		super::reconcile_remote(outside, repository).await
+	})
+	.await;
 	let jobs = match remote {
 		Ok(()) => {
 			crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
@@ -333,7 +345,11 @@ async fn reconcile(
 		}
 		Err(error) => Err(error),
 	};
-	let retirements = repository.reconcile_retirements().await;
+	let retirements = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| repository.reconcile_retirements(outside).await,
+	))
+	.await;
 	jobs.and_then(|count| retirements.map(|()| count))
 }
 
@@ -441,7 +457,7 @@ impl GenerationActivationScope for Session {
 		Ok(self.state.lock().unwrap().spec.template.clone())
 	}
 	async fn activate(&mut self, _: &Request, actor: &str, reason: &str) -> Result<()> {
-		Session::transition(self, "ACTIVE", actor, reason).await
+		Session::transition(self, GenerationStatus::Active, actor, reason).await
 	}
 	async fn announce_active(&mut self, _: &Request) -> Result<()> {
 		self.effect("announce").await
@@ -469,7 +485,7 @@ impl GenerationTerminalScope for Session {
 	async fn transition(
 		&mut self,
 		_: &Request,
-		status: &str,
+		status: GenerationStatus,
 		actor: &str,
 		reason: &str,
 	) -> Result<()> {
@@ -519,7 +535,7 @@ async fn activation_rechecks_authority_and_publishes_the_pinned_spec_in_one_scop
 		]
 	);
 	assert_eq!(state.subjects, job.subject_chain);
-	assert_eq!(state.job.status, "ACTIVE");
+	assert_eq!(state.job.status.as_str(), "ACTIVE");
 	assert_eq!(state.snapshot.revision, 8);
 	assert_eq!(state.released, 1);
 }
@@ -590,7 +606,7 @@ async fn stale_scan_state_is_reloaded_before_any_publication(
 	let job = repository.0.lock().unwrap().job.clone();
 	{
 		let mut state = repository.0.lock().unwrap();
-		state.job.status = status.into();
+		state.job.status = GenerationStatus::parse(status).unwrap();
 		state.job.expires_at = DateTime::from_timestamp(expiry, 0).unwrap();
 		state.visible = visible;
 		state.current_enabled = enabled;
@@ -655,7 +671,7 @@ async fn late_failure_rolls_back_publication_transition_and_delegation(
 	let result = activate(&repository, &job, &validation).await;
 	assert_eq!(result.unwrap_err().to_string(), "database unavailable");
 	let state = repository.0.lock().unwrap();
-	assert_eq!(state.job.status, "QUEUED");
+	assert_eq!(state.job.status.as_str(), "QUEUED");
 	assert_eq!(state.snapshot.revision, 7);
 	assert!(state.committed.is_empty());
 	assert_eq!(state.released, 1);
@@ -700,9 +716,14 @@ async fn terminal_rechecks_run_completion_after_the_exclusive_authority_lock(
 ) {
 	let job = repository.0.lock().unwrap().job.clone();
 	repository.0.lock().unwrap().phase = phase.map(str::to_owned);
-	terminal(&repository, &job, "EXPIRED", "generation lifetime elapsed")
-		.await
-		.unwrap();
+	terminal(
+		&repository,
+		&job,
+		GenerationStatus::Expired,
+		"generation lifetime elapsed",
+	)
+	.await
+	.unwrap();
 	let state = repository.0.lock().unwrap();
 	assert_eq!(
 		state.calls,
@@ -715,7 +736,7 @@ async fn terminal_rechecks_run_completion_after_the_exclusive_authority_lock(
 			"terminal_commit"
 		]
 	);
-	assert_eq!(state.job.status, expected);
+	assert_eq!(state.job.status.as_str(), expected);
 	assert_eq!(state.released, 1);
 }
 
@@ -730,14 +751,19 @@ async fn already_terminal_request_is_not_released_or_retired_again(
 	#[case] status: &str,
 ) {
 	let job = repository.0.lock().unwrap().job.clone();
-	repository.0.lock().unwrap().job.status = status.into();
-	terminal(&repository, &job, "EXPIRED", "generation lifetime elapsed")
-		.await
-		.unwrap();
+	repository.0.lock().unwrap().job.status = GenerationStatus::parse(status).unwrap();
+	terminal(
+		&repository,
+		&job,
+		GenerationStatus::Expired,
+		"generation lifetime elapsed",
+	)
+	.await
+	.unwrap();
 	let state = repository.0.lock().unwrap();
 	assert!(state.committed.is_empty());
 	assert!(!state.calls.iter().any(|call| call == "run_phase"));
-	assert_eq!(state.job.status, status);
+	assert_eq!(state.job.status.as_str(), status);
 }
 
 #[rstest]
@@ -761,11 +787,11 @@ async fn reconciliation_records_only_admission_failures_and_preserves_retry_erro
 	let state = repository.0.lock().unwrap();
 	if terminal_failure {
 		assert_eq!(result.unwrap(), 1);
-		assert_eq!(state.job.status, "FAILED");
+		assert_eq!(state.job.status.as_str(), "FAILED");
 		assert!(state.calls.iter().any(|call| call == "notify"));
 	} else {
 		assert!(result.is_err());
-		assert_eq!(state.job.status, "QUEUED");
+		assert_eq!(state.job.status.as_str(), "QUEUED");
 		assert!(state.committed.is_empty());
 		assert!(
 			!state
@@ -819,11 +845,11 @@ async fn a_pending_request_whose_task_ended_is_withdrawn_as_stopped(
 ) {
 	{
 		let mut state = repository.0.lock().unwrap();
-		state.job.status = "PENDING_APPROVAL".into();
+		state.job.status = GenerationStatus::PendingApproval;
 		state.scan = vec![state.job.clone()];
 	}
 	assert_eq!(reconcile(&repository, &validation).await.unwrap(), 1);
-	assert_eq!(repository.0.lock().unwrap().job.status, "STOPPED");
+	assert_eq!(repository.0.lock().unwrap().job.status.as_str(), "STOPPED");
 }
 
 #[rstest]
@@ -849,7 +875,7 @@ async fn a_busy_tenant_leaves_its_job_for_the_next_pass(
 	repository.0.lock().unwrap().fail = Some(("activation_begin", Failure::Busy));
 	assert_eq!(reconcile(&repository, &validation).await.unwrap(), 1);
 	let state = repository.0.lock().unwrap();
-	assert_eq!(state.job.status, "QUEUED");
+	assert_eq!(state.job.status.as_str(), "QUEUED");
 	assert!(state.committed.is_empty());
 	assert!(!state.calls.iter().any(|call| call == "terminal_begin"));
 }
@@ -925,7 +951,7 @@ async fn a_silent_node_leaves_the_job_queued_and_the_tick_goes_on_to_the_next_jo
 			.count(),
 		1
 	);
-	assert_eq!(state.job.status, "ACTIVE");
+	assert_eq!(state.job.status.as_str(), "ACTIVE");
 }
 
 #[rstest]
@@ -943,7 +969,7 @@ async fn a_generated_agent_another_chain_of_its_person_uses_stays_live(
 	// of the same person may still use it.
 	let job = {
 		let mut state = repository.0.lock().unwrap();
-		state.job.status = "ACTIVE".into();
+		state.job.status = GenerationStatus::Active;
 		state.phase = Some("COMPLETED".into());
 		state.in_use = in_use;
 		if status == "EXPIRED" {
@@ -952,9 +978,14 @@ async fn a_generated_agent_another_chain_of_its_person_uses_stays_live(
 		state.job.clone()
 	};
 	// Act
-	terminal(&repository, &job, status, "run reached terminal state")
-		.await
-		.unwrap();
+	terminal(
+		&repository,
+		&job,
+		GenerationStatus::parse(status).unwrap(),
+		"run reached terminal state",
+	)
+	.await
+	.unwrap();
 	// Assert
-	assert_eq!(repository.0.lock().unwrap().job.status, expected);
+	assert_eq!(repository.0.lock().unwrap().job.status.as_str(), expected);
 }

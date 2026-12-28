@@ -9,9 +9,9 @@ fn task(id: &str) -> PlannedTask {
 		completion_criteria: "The report includes references.".into(),
 		required_byproducts: vec![],
 		approvals: vec![],
-		duty_observation: None,
 		topology: None,
 		dependencies: vec![],
+		fold_verification: None,
 	}
 }
 
@@ -242,27 +242,6 @@ fn running_work_can_change_its_team_without_changing_its_input_contract() {
 	assert_eq!(
 		base.transition(decision(revised)).err().unwrap()[0].code,
 		"task_already_started"
-	);
-}
-
-#[test]
-fn duty_setup_states_a_condition_and_exact_payload_matches() {
-	assert!(serde_json::from_value::<DutyObservation>(json!({"condition":"Published."})).is_err());
-	let mut setup = task("availability");
-	setup.duty_observation = Some(DutyObservation {
-		condition: "Wait for the release API to report a published archive.".into(),
-		matches: json!({ "state": "published" }),
-	});
-	assert!(
-		validate(&TaskPlan {
-			tasks: vec![setup.clone()]
-		})
-		.is_empty()
-	);
-	setup.duty_observation.as_mut().unwrap().matches = json!(["published"]);
-	assert_eq!(
-		validate(&TaskPlan { tasks: vec![setup] })[0].code,
-		"invalid_duty_observation"
 	);
 }
 
@@ -509,4 +488,27 @@ fn replace_only_records_explicit_invalidate_deliverables_and_surfaces_finished_t
 		invalidating.plan.taint_affected_tasks(&graph),
 		BTreeSet::from(["consumer_bad".to_owned(), "consumer_good".to_owned()])
 	);
+}
+
+#[test]
+fn task_plan_validates_fold_verification_policy() {
+	let mut t = task("group");
+	t.fold_verification = Some(crate::scratch::FoldVerificationPolicy {
+		command: Some("   ".into()),
+		integration_criteria: None,
+	});
+	let violations = validate(&TaskPlan { tasks: vec![t] });
+	assert!(
+		violations.iter().any(
+			|v| v.code == "invalid_fold_verification" && v.path == "/tasks/0/fold_verification"
+		),
+		"{violations:?}"
+	);
+
+	let mut valid = task("group");
+	valid.fold_verification = Some(crate::scratch::FoldVerificationPolicy {
+		command: None,
+		integration_criteria: Some("Cross-section table totals must match.".into()),
+	});
+	assert!(validate(&TaskPlan { tasks: vec![valid] }).is_empty());
 }

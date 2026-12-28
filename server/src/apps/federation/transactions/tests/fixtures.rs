@@ -1,13 +1,5 @@
 //! Two native HTTP nodes with disposable databases and controllable network links.
-#[path = "../../../execution/tests/support/administrator.rs"]
-mod administrator;
 use crate::native_database::{DatabaseFixture, DatabaseFuture, database};
-#[path = "../../../execution/tests/support/browser_context.rs"]
-pub(crate) mod browser_context;
-#[path = "../../../execution/tests/support/federation.rs"]
-pub(crate) mod peering;
-#[path = "../../../execution/tests/support/tenant_roots.rs"]
-pub(crate) mod tenant_roots;
 use crate::settings::{process_settings, settings_for};
 use aidash_server::{
 	bootstrap,
@@ -15,6 +7,14 @@ use aidash_server::{
 	federation::Federation,
 	transactions::{Manifest, Status},
 };
+#[allow(unused_imports)]
+use aidash_server_test_support::administrator;
+#[allow(unused_imports)]
+pub(crate) use aidash_server_test_support::browser_context;
+#[allow(unused_imports)]
+pub(crate) use aidash_server_test_support::federation as peering;
+#[allow(unused_imports)]
+pub(crate) use aidash_server_test_support::tenant_roots;
 use chrono::{Duration, Utc};
 use futures_util::{
 	FutureExt,
@@ -47,7 +47,7 @@ pub fn pair(
 	#[from(node)]
 	#[with("b")]
 	second: BoxFuture<'static, Node>,
-) -> impl Future<Output = Option<Pair>> {
+) -> impl Future<Output = Pair> {
 	Box::pin(async move {
 		let mut a = first.await;
 		let mut b = second.await;
@@ -90,7 +90,7 @@ pub fn pair(
 			]
 		}))
 		.unwrap();
-		Some((a, b, manifest, wa, wb))
+		(a, b, manifest, wa, wb)
 	})
 }
 
@@ -205,11 +205,16 @@ impl Node {
 		self.stop().await;
 		self.f.store.pool.close().await;
 		self.f.store.control_pool.close().await;
-		let connection =
-			BackendConnection::connect_postgres_with_pool_size(&self.database.url, Some(12))
-				.await
-				.unwrap();
-		self.database.lease = DatabaseConnectionLease::register(connection.clone()).unwrap();
+		let connection = aidash_server::database::runtime::connect(&self.database.url, 12)
+			.await
+			.unwrap();
+		let fixture_pool = aidash_server::database::scope::test_fixture_driver(
+			std::str::FromStr::from_str(&self.database.url).unwrap(),
+			4,
+		);
+		let fixture_connection =
+			aidash_server::database::native::Pool::from(fixture_pool).connection();
+		self.database.lease = DatabaseConnectionLease::register(fixture_connection).unwrap();
 		self.database.connection = connection.clone();
 		let (f, server, context) = Self::serve(&self.settings, connection, &mut self.link).await;
 		self.f = f;
@@ -309,16 +314,20 @@ impl Node {
 	/// A Deployment Administrator has no HTTP route to submit one (#484); the
 	/// Subject routes are covered by the scoped suites.
 	pub async fn submit(&self, manifest: &Manifest) {
-		let status = aidash_server::transactions::coordinator::submit(&self.f, manifest)
-			.await
-			.unwrap();
+		let status = aidash_server::database::test_root(async |outside| {
+			aidash_server::transactions::coordinator::submit(outside, &self.f, manifest).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(status.id, manifest.id);
 	}
 
 	pub async fn status(&self, id: Uuid) -> Status {
-		aidash_server::transactions::coordinator::status(&self.f, id)
-			.await
-			.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::transactions::coordinator::status(outside, &self.f, id).await
+		})
+		.await
+		.unwrap()
 	}
 }
 

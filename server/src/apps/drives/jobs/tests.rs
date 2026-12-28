@@ -2,7 +2,9 @@
 //! makes an unintended attempt observable without contacting a Runner.
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, DatabaseFuture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+use crate::database::test_root;
 use reinhardt::query::{PostgresQueryBuilder, QueryStatementBuilder};
 use std::time::Duration;
 
@@ -152,7 +154,7 @@ async fn drive_job_releases_its_claim_connection_before_reading_the_run(database
 		.expect("Drive job waited for its own connection")
 		.unwrap();
 	let job = saved(&database, id).await;
-	assert_eq!(job.state, "failed");
+	assert_eq!(job.state.as_str(), "failed");
 	let result: Value = serde_json::from_str(&job.result.unwrap()).unwrap();
 	assert_eq!(result["job_id"], json!(id));
 	assert_eq!(result["error_code"], "not_found");
@@ -177,7 +179,7 @@ async fn drive_job_rechecks_due_time_after_another_worker_defers(database: Datab
 		"stale scan ran the job: {outcome:?}"
 	);
 	let job = saved(&database, id).await;
-	assert_eq!(job.state, "pending");
+	assert_eq!(job.state.as_str(), "pending");
 	assert!(job.result.is_none());
 	assert_eq!(job.attempts, 1);
 }
@@ -252,8 +254,8 @@ async fn drive_job_skips_contended_owners_and_revisits_after_release(database: D
 		.await
 		.unwrap()
 		.unwrap();
-	assert_eq!(saved(&database, busy).await.state, "pending");
-	assert_eq!(saved(&database, independent).await.state, "failed");
+	assert_eq!(saved(&database, busy).await.state.as_str(), "pending");
+	assert_eq!(saved(&database, independent).await.state.as_str(), "failed");
 	held.rollback().await.unwrap();
 
 	let row = db::select("drive_jobs", TENANT)
@@ -268,7 +270,7 @@ async fn drive_job_skips_contended_owners_and_revisits_after_release(database: D
 	assert_eq!(attempt.unwrap(), None);
 	assert_eq!(saved(&database, busy).await.attempts, 0);
 	tick(&store).await.unwrap();
-	assert_eq!(saved(&database, busy).await.state, "failed");
+	assert_eq!(saved(&database, busy).await.state.as_str(), "failed");
 }
 
 async fn heartbeat(store: &Store, owner: &mut Claim<'_>) -> Result<()> {
@@ -408,7 +410,7 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 	.await;
 	assert!(matches!(transient, Err(Error::Unavailable(_))));
 	let deferred = saved(&database, id).await;
-	assert_eq!(deferred.state, "pending");
+	assert_eq!(deferred.state.as_str(), "pending");
 	assert_eq!(deferred.attempts, 1);
 	assert!(deferred.result.is_none());
 	assert!(
@@ -432,12 +434,12 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 	})
 	.await;
 	assert!(matches!(waiting, Err(Error::Conflict(_))), "{waiting:?}");
-	assert_eq!(saved(&database, id).await.state, "pending");
+	assert_eq!(saved(&database, id).await.state.as_str(), "pending");
 	expire(&database, id).await;
 	let failure = process_test(&restarted, TENANT, id).await.unwrap().unwrap();
 	assert_eq!(failure["error_code"], "not_found");
 	let terminal = saved(&database, id).await;
-	assert_eq!(terminal.state, "failed");
+	assert_eq!(terminal.state.as_str(), "failed");
 	assert_eq!(
 		serde_json::from_str::<Value>(&terminal.result.unwrap()).unwrap(),
 		failure
@@ -484,10 +486,13 @@ async fn conductor(store: &Store) -> (Run, Uuid) {
 		conductor::VERSION,
 	)
 	.await;
-	let credential = Authorization {
-		pool: store.pool.clone(),
-	}
-	.issue_credential(TENANT, "alice", 3600, "fixture")
+	let credential = test_root(async |outside| {
+		Authorization {
+			pool: store.pool.clone(),
+		}
+		.issue_credential(outside, TENANT, "alice", 3600, "fixture")
+		.await
+	})
 	.await
 	.unwrap();
 	let mut tx = store.pool.begin(&scope).await.unwrap();
@@ -565,7 +570,12 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 		.unwrap(),
 		None
 	);
-	assert!(store.run_inputs(&scope, root.id).await.unwrap().is_empty());
+	assert!(
+		test_root(async |outside| store.run_inputs(outside, &scope, root.id).await)
+			.await
+			.unwrap()
+			.is_empty()
+	);
 
 	let receiver = root.id;
 	let blocked = while_held(
@@ -590,8 +600,13 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 	.await
 	.unwrap_err();
 	assert!(blocked.has_database_code("55P03"), "{blocked:?}");
-	assert_eq!(saved(&database, job.id).await.state, "pending");
-	assert!(store.run_inputs(&scope, root.id).await.unwrap().is_empty());
+	assert_eq!(saved(&database, job.id).await.state.as_str(), "pending");
+	assert!(
+		test_root(async |outside| store.run_inputs(outside, &scope, root.id).await)
+			.await
+			.unwrap()
+			.is_empty()
+	);
 
 	let failure = with_outside(async |outside| {
 		owner
@@ -616,7 +631,9 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 		.unwrap(),
 		None
 	);
-	let notices = store.run_inputs(&scope, root.id).await.unwrap();
+	let notices = test_root(async |outside| store.run_inputs(outside, &scope, root.id).await)
+		.await
+		.unwrap();
 	assert_eq!(notices.len(), 1);
 	assert_eq!(
 		notices[0].idempotency_key,
@@ -626,7 +643,7 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 			job.id
 		)
 	);
-	assert_eq!(saved(&database, job.id).await.state, "failed");
+	assert_eq!(saved(&database, job.id).await.state.as_str(), "failed");
 }
 
 struct Publication {
@@ -672,7 +689,13 @@ impl Publication {
 			tenant_id: Some(TENANT.into()),
 		};
 		let scope = TenancyScope::tenant(TENANT).unwrap();
-		crate::apps::execution::repositories::task_pods::ensure_base(&store, TENANT, space).await;
+		test_root(async |outside| {
+			crate::apps::execution::repositories::task_pods::ensure_base(
+				outside, &store, TENANT, space,
+			)
+			.await
+		})
+		.await;
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();
 		let placement = crate::apps::execution::repositories::task_pods::place(
 			&store,
@@ -867,11 +890,14 @@ impl Publication {
 				.unwrap()
 		})
 		.await;
-		self.store
-			.capabilities
-			.reap_transfers(&self.store.pool, None, Duration::from_secs(30))
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			self.store
+				.capabilities
+				.reap_transfers(outside, &self.store.pool, None, Duration::from_secs(30))
+				.await
+		})
+		.await
+		.unwrap();
 		reaped
 	}
 
@@ -1046,7 +1072,7 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 		None
 	);
 	assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
-	assert_eq!(saved(&database, f.id).await.state, "pending");
+	assert_eq!(saved(&database, f.id).await.state.as_str(), "pending");
 	assert_eq!(
 		poll().await,
 		json!({"status":"pending","job_id":f.id,"copied":1,"total":1})
@@ -1184,7 +1210,7 @@ async fn drive_job_rechecks_permission_after_upload_before_adoption(database: Da
 		.unwrap()
 		.unwrap();
 	assert_eq!(result["error_code"], "forbidden");
-	assert_eq!(saved(&database, f.id).await.state, "failed");
+	assert_eq!(saved(&database, f.id).await.state.as_str(), "failed");
 }
 
 #[rstest::rstest]
@@ -1222,7 +1248,7 @@ async fn drive_job_cancel_stops_renewal_and_restart_cleans_staged_refs(database:
 	tick(&f.store).await.unwrap();
 	assert_eq!(f.inspect().await, (0, vec![]));
 	let job = saved(&database, f.id).await;
-	assert_eq!(job.state, "failed");
+	assert_eq!(job.state.as_str(), "failed");
 	let result: Value = serde_json::from_str(&job.result.unwrap()).unwrap();
 	assert_eq!(result["error_code"], "conflict");
 }
@@ -1261,7 +1287,7 @@ async fn drive_job_control_change_fences_a_plan_without_dependencies(database: D
 		.unwrap();
 	assert_eq!(result["error_code"], "conflict");
 	assert_eq!(f.inspect().await, (0, vec![]));
-	assert_eq!(saved(&database, f.id).await.state, "failed");
+	assert_eq!(saved(&database, f.id).await.state.as_str(), "failed");
 	// The durable job already records this failure, so the Run must not count it again.
 	assert_eq!(result["job_id"], json!(f.id));
 	let receipt: aidash_domain::tool::receipts::PublishReceipt =
@@ -1407,7 +1433,7 @@ async fn drive_job_reconcile_recovers_uploaded_and_reclaims_interrupted_staging(
 	assert_eq!(rows.len(), 1);
 	assert_eq!(rows[0].id, uploaded_res.id);
 	assert_eq!(rows[0].owner_token, second_token);
-	assert_eq!(rows[0].state, "uploaded");
+	assert_eq!(rows[0].state.as_str(), "uploaded");
 
 	let recovered = staging::Reservation {
 		id: rows[0].id,
@@ -1676,7 +1702,7 @@ async fn drive_job_fences_staging_and_finalization_on_claim_loss(database: Datab
 		.await,
 		Err(Error::Unavailable(_))
 	));
-	assert_eq!(f.staging_rows().await[0].state, "reserved");
+	assert_eq!(f.staging_rows().await[0].state.as_str(), "reserved");
 	assert_eq!(f.staging_rows().await[0].owner_token, second_token);
 	assert!(matches!(
 		with_outside(async |outside| {
@@ -1711,7 +1737,7 @@ async fn drive_job_fences_staging_and_finalization_on_claim_loss(database: Datab
 		None
 	);
 	assert_eq!(f.inspect().await, (0, vec![]));
-	assert_eq!(saved(&database, f.id).await.state, "pending");
+	assert_eq!(saved(&database, f.id).await.state.as_str(), "pending");
 
 	let new_key = new_owner.lease_key();
 	with_outside(async |outside| {
@@ -2008,7 +2034,7 @@ async fn drive_job_transfers_of_one_claim_take_turns_and_survive_a_retry(databas
 		f.staging_rows()
 			.await
 			.iter()
-			.all(|row| row.state == "uploaded")
+			.all(|row| row.state.as_str() == "uploaded")
 	);
 
 	// Settling only expires the uploads, so the next claim never waits for them.
@@ -2087,4 +2113,125 @@ async fn drive_job_reservation_counts_what_the_tenant_already_keeps(database: Da
 	assert!(matches!(reserve(20, false).await, Err(Error::Conflict(_))));
 	assert!(f.staging_rows().await.is_empty());
 	assert_eq!(reserve(20, true).await.unwrap().len(), 1);
+}
+
+#[rstest::rstest]
+#[case::approve(true)]
+#[case::request_changes(false)]
+#[tokio::test]
+async fn drive_job_review_keeps_staged_files_private_until_commit(
+	database: DatabaseFuture,
+	#[case] approve: bool,
+) {
+	use crate::apps::{
+		execution::{models::CompletionReviewRecord, repositories::completion_reviews},
+		workspaces::models::Thread,
+	};
+	use reinhardt::db::orm::Model;
+	let database = database.await;
+	let f = Publication::new(&database).await;
+	let scope = TenancyScope::tenant(TENANT).unwrap();
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	let mut thread = Thread::objects()
+		.filter(Thread::field_id().eq(f.run.thread_id))
+		.all_with_executor(tx.as_mut())
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	thread.completion_review = Some(true);
+	Thread::objects()
+		.save_with_executor(tx.as_mut(), &thread)
+		.await
+		.unwrap();
+	assert!(matches!(
+		review::ready(tx.as_mut(), TENANT, f.run.id).await,
+		Err(Error::TransactionPending)
+	));
+	tx.commit().await.unwrap();
+	let (job, token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let mut owner = Claim::new(&job, token, until);
+	let staging = f.staging().await;
+	f.adopt(&staging, &owner).await.unwrap();
+	let receipt = f.publish(&staging, &mut owner).await.unwrap();
+	assert_eq!(receipt["status"], review::HELD);
+	assert!(!receipt.to_string().contains(&f.digest));
+	assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
+	assert_eq!(process_test(&f.store, TENANT, f.id).await.unwrap(), None);
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	review::ready(tx.as_mut(), TENANT, f.run.id).await.unwrap();
+	assert!(
+		review::has_held(tx.as_mut(), TENANT, f.run.id)
+			.await
+			.unwrap()
+	);
+	if !approve {
+		review::withdraw(tx.as_mut(), TENANT, f.run.id)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(f.inspect().await, (0, vec![]));
+		assert_eq!(saved(&database, f.id).await.state.as_str(), "superseded");
+		return;
+	}
+	let completion = aidash_domain::deliverable::Completion::new(
+		f.run.task_id,
+		&f.run.completion_key(),
+		"done".into(),
+		None,
+	);
+	let id = completion_reviews::open(
+		&mut tx,
+		TENANT,
+		&f.run,
+		&thread.into(),
+		&completion,
+		None,
+		None,
+		None,
+	)
+	.await
+	.unwrap();
+	assert!(matches!(
+		review::publish(&mut tx, &f.store, f.run.id, id).await,
+		Err(Error::Conflict(_))
+	));
+	let mut row = completion_reviews::read(tx.as_mut(), id).await.unwrap();
+	row.status = "approved".into();
+	CompletionReviewRecord::objects()
+		.save_with_executor(tx.as_mut(), &row)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	// A changed proposal set must invalidate the existing approval.
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	review::withdraw(tx.as_mut(), TENANT, f.run.id)
+		.await
+		.unwrap();
+	assert!(
+		matches!(review::publish(&mut tx,&f.store,f.run.id,id).await,Err(Error::Conflict(message)) if message == review::PUBLICATION_CHANGED)
+	);
+	tx.rollback().await.unwrap();
+	for commit in [false, true] {
+		let mut tx = f.store.pool.begin(&scope).await.unwrap();
+		let versions = review::publish(&mut tx, &f.store, f.run.id, id)
+			.await
+			.unwrap();
+		assert_eq!(versions.len(), 1);
+		assert_eq!(versions[0].version, 1);
+		assert_eq!(versions[0].paths, vec!["page.txt"]);
+		if commit {
+			tx.commit().await.unwrap();
+			assert_eq!(f.inspect().await, (1, vec![]));
+		} else {
+			tx.rollback().await.unwrap();
+			assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
+		}
+	}
 }

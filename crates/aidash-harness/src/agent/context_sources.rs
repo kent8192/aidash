@@ -14,7 +14,7 @@ impl Executor<'_> {
 	) -> Result<(String, SkillRead)> {
 		let revision = self
 			.environment
-			.source_revision(&source.handle, run)
+			.source_revision(outside, &source.handle, run)
 			.await?;
 		let cached = match (revision, &run.context.source_observation) {
 			(Some(revision), Some(observation)) => {
@@ -25,7 +25,7 @@ impl Executor<'_> {
 		if let Some(text) = cached.filter(|_| !source.refresh_each_step) {
 			match self
 				.environment
-				.recheck_source_observation(run, &json!({}))
+				.recheck_source_observation(outside, run, &json!({}))
 				.await
 			{
 				Ok(()) => return Ok((text, SkillRead::Reused)),
@@ -60,7 +60,7 @@ impl Executor<'_> {
 		let key = if retrieves && has_sources {
 			Some(
 				self.environment
-					.source_retrieval_key(run, bindings, frame)
+					.source_retrieval_key(outside, run, bindings, frame)
 					.await?,
 			)
 		} else {
@@ -87,7 +87,7 @@ impl Executor<'_> {
 		if let Some(content) = cached.filter(|_| reusable) {
 			match self
 				.environment
-				.recheck_source_observation(run, &content)
+				.recheck_source_observation(outside, run, &content)
 				.await
 			{
 				Ok(()) => {

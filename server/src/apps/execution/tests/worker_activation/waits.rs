@@ -1,6 +1,6 @@
 use super::*;
-#[path = "../support/isolated.rs"]
-mod isolated;
+#[allow(unused_imports)]
+use aidash_server_test_support::isolated;
 
 #[rstest::fixture]
 fn wait_router(#[from(upstream_fixtures::hits)] calls: Arc<AtomicUsize>) -> Arc<Router> {
@@ -24,7 +24,11 @@ fn wait_router(#[from(upstream_fixtures::hits)] calls: Arc<AtomicUsize>) -> Arc<
 async fn waiting(f: &Federation, run: Uuid) {
 	let start = Instant::now();
 	loop {
-		let current = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run).await
+		})
+		.await
+		.unwrap();
 		if matches!(current.state, aidash_server::domain::RunState::Waiting(ref w) if matches!(w.as_ref(), aidash_server::domain::WaitingState::TaskWait { .. }))
 		{
 			return;
@@ -75,7 +79,11 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 		let run = admit(&f, &token, task).await;
 		waiting(&f, run).await;
 		let before = calls.load(Ordering::SeqCst);
-		let parent = f.store.task(&TEST_FIXTURE, task).await.unwrap();
+		let parent = aidash_server::database::test_root(async |outside| {
+			f.store.task(outside, &TEST_FIXTURE, task).await
+		})
+		.await
+		.unwrap();
 		if scenario == "ceiling" {
 			assert_eq!(
 				calls.load(Ordering::SeqCst),
@@ -136,10 +144,20 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 					aidash_server::database::lock_order::LockMode::NoKeyUpdate,
 					true,
 					|update| {
-						update.value("control", "PAUSED").and_where(
-							reinhardt::query::Expr::col("id")
-								.eq(reinhardt::query::Expr::value(run)),
-						);
+						update
+							.value("control", "PAUSED")
+							.value_expr(
+								reinhardt::query::Alias::new("control_source"),
+								reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+							)
+							.value_expr(
+								reinhardt::query::Alias::new("control_revision"),
+								reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+							)
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(run)),
+							);
 					},
 				)
 				.await
@@ -177,10 +195,20 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 					aidash_server::database::lock_order::LockMode::NoKeyUpdate,
 					true,
 					|update| {
-						update.value("control", "ACTIVE").and_where(
-							reinhardt::query::Expr::col("id")
-								.eq(reinhardt::query::Expr::value(run)),
-						);
+						update
+							.value("control", "ACTIVE")
+							.value_expr(
+								reinhardt::query::Alias::new("control_source"),
+								reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN 'system' ELSE control_source END"),
+							)
+							.value_expr(
+								reinhardt::query::Alias::new("control_revision"),
+								reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN control_revision + 1 ELSE control_revision END"),
+							)
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(run)),
+							);
 					},
 				)
 				.await
@@ -274,7 +302,7 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 	let app = fixture.application;
 	let (mut policy, token, task) = bootstrap_with_area(&f, &app, &provider.url).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let mut agent = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	agent.version = "1.1.0".into();
 	agent.binding_normalization = None;
 	// Registry history also contains superseded bundles that share poll and
@@ -342,14 +370,14 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == task)
-		.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == task)
+	.unwrap();
 	let db = f.store.pool.fixture_driver();
 	let credential: Uuid = sqlx::query_scalar("SELECT id FROM authorization_credentials WHERE tenant = 'acme' AND subject = 'alice' ORDER BY created_at DESC LIMIT 1").fetch_one(db).await.unwrap();
 	let (area, epoch, generation, revision): (Uuid, i64, i64, i64) = sqlx::query_as("SELECT a.id, a.epoch, a.generation, a.revision FROM core_execution_scopes a JOIN core_run_scopes r ON r.area_id = a.id WHERE r.run_id = $1").bind(run.id).fetch_one(db).await.unwrap();
@@ -358,7 +386,11 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 		federation: f.clone(),
 	};
 	for _ in 0..20 {
-		let state = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let state = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap();
 		if matches!(state.state, aidash_server::domain::RunState::Waiting(ref w) if matches!(w.as_ref(), aidash_server::domain::WaitingState::Operation { .. }))
 		{
 			break;
@@ -368,7 +400,11 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 			"worker did not advance: {state:?}"
 		);
 	}
-	let state = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let state = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		matches!(state.state, aidash_server::domain::RunState::Waiting(ref w) if matches!(w.as_ref(), aidash_server::domain::WaitingState::Operation { .. })),
 		"{state:?}"
@@ -384,7 +420,11 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 		.await
 		.unwrap();
 	for _ in 0..20 {
-		let state = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let state = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap();
 		if state.phase().as_str() == "COMPLETED" {
 			break;
 		}
@@ -393,7 +433,11 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 			"completion did not wake Run: {state:?}"
 		);
 	}
-	let state = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let state = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(state.phase().as_str(), "COMPLETED", "{state:?}");
 	assert_eq!(calls.load(Ordering::SeqCst), 2);
 	drop(app);

@@ -22,6 +22,7 @@ fn ocr_doc() -> Topology {
 		scaling: None,
 		completion_criteria: "Verify OCR reading.".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "Process each page independently.".into(),
 	}];
 	doc
@@ -55,6 +56,7 @@ fn cross_queue_loop_doc(rounds: u64, control: Option<LoopControl>) -> Topology {
 			scaling: None,
 			completion_criteria: "Read page.".into(),
 			evidence_requirements: vec![],
+			fold_verification: None,
 			why: "OCR stage.".into(),
 		},
 		LoadBalancing {
@@ -65,6 +67,7 @@ fn cross_queue_loop_doc(rounds: u64, control: Option<LoopControl>) -> Topology {
 			scaling: None,
 			completion_criteria: "Translate and review page.".into(),
 			evidence_requirements: vec![],
+			fold_verification: None,
 			why: "Translation stage.".into(),
 		},
 	];
@@ -567,6 +570,7 @@ fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
 		scaling: None,
 		completion_criteria: "Done.".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "Single exit asks outside expert.".into(),
 	}];
 	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
@@ -595,6 +599,7 @@ fn multi_entry_fan_out_and_internal_join_isolate_across_items() {
 		scaling: None,
 		completion_criteria: "Merge both branches.".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "Parallel item branches.".into(),
 	}];
 	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
@@ -655,6 +660,7 @@ fn release_for_final_enqueue_wakes_blocked_join() {
 		scaling: None,
 		completion_criteria: "Finish.".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "Queue feeds collector.".into(),
 	}];
 	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
@@ -796,6 +802,7 @@ fn settle_bound_to_and_held_rounds_preserve_asker_and_lap_counts() {
 		scaling: None,
 		completion_criteria: "Work.".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "Queue.".into(),
 	}];
 	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
@@ -1001,6 +1008,7 @@ fn runtime_and_cross_boundary_deadlock_detection_catches_cycles_without_false_po
 		scaling: None,
 		completion_criteria: "Read.".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "Queue.".into(),
 	}];
 	// Validation catches the cross-boundary ask_join_stall too!
@@ -1096,6 +1104,7 @@ fn cross_boundary_cycle() -> (Topology, Work, Work, Work) {
 		scaling: None,
 		completion_criteria: "Read.".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "Queue.".into(),
 	}];
 	let reader = BTreeSet::from(["reader".to_string()]);
@@ -1326,7 +1335,7 @@ fn only_current_routed_answers_follow_the_result_across_restart() {
 	out.label_results(|who, ids| {
 		calls += 1;
 		assert_eq!(who, "collector");
-		let delivery = Delivery::new(who.into(), ids.cloned());
+		let delivery = Delivery::legacy(who.into(), ids.cloned());
 		let evidence = delivery.evidence(&history);
 		assert_eq!(evidence.status, EvidenceStatus::Verified);
 		assert_eq!(
@@ -1367,7 +1376,7 @@ fn correction_keeps_history_and_counts_each_delivery_once() {
 		Action, Counts, Decision, DecisionState, Delivery, Destination, Reason,
 	};
 	let make = |who: &str| {
-		let mut d = Delivery::new(who.to_owned(), Some(BTreeSet::new()));
+		let mut d = Delivery::legacy(who.to_owned(), Some(BTreeSet::new()));
 		d.destination = Destination::Member {
 			task: uuid::Uuid::new_v4(),
 			message: uuid::Uuid::new_v4(),
@@ -1441,7 +1450,9 @@ fn correction_keeps_history_and_counts_each_delivery_once() {
 }
 
 #[test]
-fn a_downstream_goal_can_require_verified_acceptance_without_blocking_item_completion() {
+fn a_downstream_goal_keeps_the_recipient_decision_and_only_drops_proof_at_cutover() {
+	use work_queue::delivery::Reason;
+	use work_queue::execution::{AcceptanceWait, DownstreamStatus, RecipientStatus};
 	use work_queue::{
 		delivery::{Action, Decision, Delivery, Destination},
 		execution::{ItemExecution, ItemPhase, PinnedRevision},
@@ -1451,7 +1462,7 @@ fn a_downstream_goal_can_require_verified_acceptance_without_blocking_item_compl
 		recipients: vec!["collector".into()],
 		require_evidence: true,
 	});
-	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+	assert!(validate_for_replay(&doc, &ALL_PARTICIPANTS).is_empty());
 	let mut item = ItemExecution::new("page", BTreeSet::from(["reader".into()]));
 	item.start_attempt(PinnedRevision {
 		item_task_id: uuid::Uuid::new_v4(),
@@ -1464,13 +1475,69 @@ fn a_downstream_goal_can_require_verified_acceptance_without_blocking_item_compl
 	item.phase = ItemPhase::Completed;
 	assert!(!item.acceptance_met("ocr"));
 	let id = uuid::Uuid::new_v4();
-	let mut delivered = Delivery::new("collector".into(), Some(BTreeSet::new()));
+	let mut delivered = Delivery::legacy("collector".into(), Some(BTreeSet::new()));
 	delivered.destination = Destination::Member {
 		task: uuid::Uuid::new_v4(),
 		message: uuid::Uuid::new_v4(),
 	};
 	item.deliveries.insert(id, delivered);
 	assert!(item.needs_follow_up("ocr"));
+	let mut waiting = item.clone();
+	waiting.retire_evidence_gates();
+	let now = chrono::Utc::now();
+	let deadline = now + chrono::Duration::minutes(10);
+	let live = |_: &str| RecipientStatus::Live;
+	assert_eq!(
+		waiting.downstream_status("ocr", now, live),
+		DownstreamStatus::NeedsBudget
+	);
+	assert_eq!(
+		waiting.downstream_status("ocr", now, |_| RecipientStatus::Ended),
+		DownstreamStatus::ReferConductor
+	);
+	waiting.acceptance_wait = Some(AcceptanceWait {
+		deadline,
+		remaining: 1,
+	});
+	assert_eq!(
+		waiting.downstream_status("ocr", now, live),
+		DownstreamStatus::Waiting { deadline }
+	);
+	assert_eq!(
+		waiting.downstream_status("ocr", deadline, live),
+		DownstreamStatus::ReferConductor
+	);
+	for (index, decision) in [Action::Hold, Action::Reject].into_iter().enumerate() {
+		waiting
+			.deliveries
+			.get_mut(&id)
+			.unwrap()
+			.decide(
+				index as u64,
+				Decision {
+					decision,
+					reason: Some(Reason::Mismatch),
+					explanation: Some("wrong month".into()),
+				},
+			)
+			.unwrap();
+		let status = if decision == Action::Hold {
+			RecipientStatus::HoldUnresolvable
+		} else {
+			RecipientStatus::Live
+		};
+		assert_eq!(
+			waiting.downstream_status("ocr", now, |_| status),
+			DownstreamStatus::ReferConductor
+		);
+	}
+	let mut pin = waiting.pinned().unwrap().clone();
+	pin.document.load_balancing[0].acceptance = None;
+	waiting.start_attempt(pin);
+	assert_eq!(
+		waiting.downstream_status("ocr", deadline, |_| RecipientStatus::Ended),
+		DownstreamStatus::Satisfied
+	);
 	item.deliveries
 		.get_mut(&id)
 		.unwrap()
@@ -1484,7 +1551,9 @@ fn a_downstream_goal_can_require_verified_acceptance_without_blocking_item_compl
 		)
 		.unwrap();
 	assert!(!item.acceptance_met("ocr"));
-	item.deliveries.get_mut(&id).unwrap().verified_at_acceptance = true;
+	item.retire_evidence_gates();
+	assert!(!item.deliveries[&id].verified_at_acceptance);
+	assert_eq!(item.deliveries[&id].version(), 1);
 	assert!(item.acceptance_met("ocr"));
 	assert!(!item.needs_follow_up("ocr"));
 	assert_eq!(item.phase, ItemPhase::Completed);
@@ -1559,7 +1628,7 @@ fn a_node_delivery_is_acknowledged_only_for_the_reserved_task_and_key() {
 	use crate::topology::work_queue::delivery::{Delivery, Destination};
 	let task = uuid::Uuid::new_v4();
 	let other = uuid::Uuid::new_v4();
-	let mut d = Delivery::new("collector".into(), Some(BTreeSet::new()));
+	let mut d = Delivery::legacy("collector".into(), Some(BTreeSet::new()));
 	d.destination = Destination::Node {
 		key: "joined".into(),
 		task: None,

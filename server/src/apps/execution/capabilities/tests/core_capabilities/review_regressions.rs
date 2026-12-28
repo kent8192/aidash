@@ -1,5 +1,6 @@
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 
@@ -9,14 +10,13 @@ async fn withdrawn_operation_fixture(
 ) -> (CoreFixture, aidash_server::domain::Run, Value, Uuid) {
 	let c = Box::pin(capability_fixture).await;
 	let run = admit(&c).await;
-	let (status, area) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{}/execution-scope", run.id),
-		Value::Null,
-	)
-	.await;
+	let (status, area) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!("/api/executions/{}/execution-scope", run.id),
+		)
+		.await;
 	assert_eq!(status, 200, "{area}");
 	let id = Uuid::new_v4();
 	// Recover a committed dispatch intent whose originating credential was lost.
@@ -159,14 +159,14 @@ async fn authority_withdrawal_before_dispatch_leaves_the_execution_scope_usable(
 		state, "active",
 		"an undispatched operation has no uncertain effects"
 	);
-	let (status, result) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/files/search", run.id),
-		json!({"query":"","mode":"path","scope":"references"}),
-	)
-	.await;
+	let (status, result) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/files/search", run.id),
+			json!({"query":"","mode":"path","scope":"references"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{result}");
 	assert!(result["matches"].is_array(), "{result}");
 	c.close().await;
@@ -244,7 +244,7 @@ async fn stale_extraction_credentials_do_not_starve_later_uploads(
 	let stop = worker.stop.clone();
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
 	let finished = loop {
-		let (status, state) = request(&c.app, &c.token, "GET", &path, Value::Null).await;
+		let (status, state) = c.app.get_as(&c.token, &path).await;
 		assert_eq!(status, 200, "{state}");
 		if state["state"] == "ready" || tokio::time::Instant::now() >= deadline {
 			break state;
@@ -258,14 +258,7 @@ async fn stale_extraction_credentials_do_not_starve_later_uploads(
 		"stale credentials must not starve later work: {finished}"
 	);
 	assert_eq!(finished["extraction_state"], "admission_disabled");
-	let (status, original) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("{path}/download"),
-		Value::Null,
-	)
-	.await;
+	let (status, original) = c.app.get_as(&c.token, &format!("{path}/download")).await;
 	assert_eq!(status, 200, "{original}");
 	assert_eq!(
 		STANDARD.decode(original["data"].as_str().unwrap()).unwrap(),
@@ -334,24 +327,23 @@ async fn missing_pod_runner_refuses_operation_at_either_mount_budget(
 	profile.working_bytes += writable_bytes;
 	c.f.store.capabilities = Runtime::new(profile).unwrap();
 	c.app.context.set_singleton(c.f.clone());
-	let (status, denied) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/shell", run.id),
-		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf must-not-run"}),
-	)
-	.await;
+	let (status, denied) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/shell", run.id),
+			json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf must-not-run"}),
+		)
+		.await;
 	assert_eq!(status, 400, "{denied}");
 	assert_eq!(denied["error"]["code"], "runtime_unavailable", "{denied}");
-	let (_, area) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{}/execution-scope", run.id),
-		Value::Null,
-	)
-	.await;
+	let (_, area) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!("/api/executions/{}/execution-scope", run.id),
+		)
+		.await;
 	assert_eq!(area["state"], "active");
 	let count: i64 = sqlx::query_scalar(
 		&Query::select()
@@ -415,7 +407,7 @@ async fn running_extraction_queue_fixture(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn cached_skill_context_rechecks_descriptor_authority_before_model_retry(
+async fn deferred_skill_context_rechecks_descriptor_authority_before_model_retry(
 	#[from(retry_calls)] calls: Arc<std::sync::atomic::AtomicUsize>,
 	#[from(retry_router)]
 	#[with(calls.clone())]
@@ -440,28 +432,23 @@ async fn cached_skill_context_rechecks_descriptor_authority_before_model_retry(
 	harness.worker_once().await.unwrap();
 	harness.worker_once().await.unwrap();
 	assert_eq!(calls.load(Ordering::SeqCst), 1);
-	let retry = c.f.store.run(&TEST_FIXTURE, admitted.id).await.unwrap();
-	let observed = retry
-		.context
-		.source_observation
-		.as_ref()
-		.expect("Source read precedes model HTTP");
-	assert!(
-		!observed
-			.skill
-			.as_ref()
-			.expect("the pinned Skill revision was cached")
-			.context
-			.is_empty()
-	);
-	let skill_digest = observed.skill.as_ref().unwrap().digest.clone();
+	let retry = aidash_server::database::test_root(async |outside| {
+		c.f.store.run(outside, &TEST_FIXTURE, admitted.id).await
+	})
+	.await
+	.unwrap();
+	let exposure = retry.context.exposure.clone();
 	let mut policy = c.policy.clone();
-	policy["policies"].as_array_mut().unwrap().push(json!({"id":"withdraw-skill-list","effect":"deny","subjects":{"any":true},"actions":["tool.invoke"],"resources":{"kinds":["tool"],"ids":[aidash_domain::registry::bindings::QualifiedRef::builtin(c.f.config.deployment.as_str(),"skill_list").resource_id()]}}));
+	policy["policies"].as_array_mut().unwrap().push(json!({"id":"withdraw-skill-asset-read","effect":"deny","subjects":{"any":true},"actions":["tool.invoke"],"resources":{"kinds":["tool"],"ids":[aidash_domain::registry::bindings::QualifiedRef::builtin(c.f.config.deployment.as_str(),"skill_asset_read").resource_id()]}}));
 	crate::common::replace_policy(&c.f.store, "acme", policy.clone()).await;
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
 	let blocked = loop {
 		harness.worker_once().await.unwrap();
-		let current = c.f.store.run(&TEST_FIXTURE, admitted.id).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			c.f.store.run(outside, &TEST_FIXTURE, admitted.id).await
+		})
+		.await
+		.unwrap();
 		if current.control == aidash_server::domain::RunControl::Paused {
 			break current;
 		}
@@ -481,26 +468,14 @@ async fn cached_skill_context_rechecks_descriptor_authority_before_model_retry(
 	// Catalog Approval.
 	assert_eq!(
 		blocked.causes.wait_detail(),
-		Some("skill_list: tool.invoke was denied")
+		Some("skill_asset_read: tool.invoke was denied")
 	);
-	assert_eq!(
-		blocked
-			.context
-			.source_observation
-			.as_ref()
-			.unwrap()
-			.skill
-			.as_ref()
-			.unwrap()
-			.digest,
-		skill_digest,
-		"the retry retains its original observation"
-	);
+	assert_eq!(blocked.context.exposure, exposure);
 	for path in [
 		"/api/state".to_owned(),
 		format!("/api/executions/{}", admitted.id),
 	] {
-		let (status, public) = request(&c.app, &c.token, "GET", &path, Value::Null).await;
+		let (status, public) = c.app.get_as(&c.token, &path).await;
 		assert_eq!(status, 200, "{public}");
 		let inspected = if path == "/api/state" {
 			public["runs"]
@@ -550,14 +525,14 @@ async fn direct_host_http_rejects_a_withdrawn_bound_tool_before_creating_an_oper
 		"resources":{"kinds":["tool"],"ids":[identity.resource_id()]}
 	}));
 	crate::common::replace_policy(&c.f.store, "acme", policy.clone()).await;
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/outbound", run.id),
-		json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/data"}),
-	)
-	.await;
+	let (status, body) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/outbound", run.id),
+			json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/data"}),
+		)
+		.await;
 	assert_eq!(status, 403, "{body}");
 	let count: i64 = sqlx::query_scalar(
 		&Query::select()
@@ -616,16 +591,20 @@ async fn command_cleanup_fixture(
 	let app = application.application;
 	let (policy, token, task) =
 		common::bootstrap_unassigned(&f, &app, "http://localhost:19999", false, false).await;
-	let (status, response) = request(
-		&app,
-		&token,
-		"POST",
-		&format!("/api/tasks/{task}/delegate"),
-		json!({"node_id":f.config.deployment,"agent":{"id":"research","version":"1.0.0"}}),
-	)
-	.await;
+	let (status, response) = app
+		.post_as(
+			&token,
+			&format!("/api/tasks/{task}/delegate"),
+			json!({"node_id":f.config.deployment,"agent":{"id":"research","version":"1.0.0"}}),
+		)
+		.await;
 	assert_eq!(status, 200, "{response}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let area = Uuid::new_v4();
 	let id = Uuid::new_v4();
 	sqlx::query(
@@ -836,11 +815,15 @@ async fn restoring_the_node_fences_the_previous_worker_and_closes_its_question(
 			.await
 			.unwrap()
 	);
-	aidash_server::generation::provision::reconcile(&c.f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &c.f).await)
 		.await
 		.unwrap();
 
-	let ended = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let ended = aidash_server::database::test_root(async |outside| {
+		c.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(ended.phase().as_str(), "CANCELLED");
 	use aidash_application::ports::execution::ExecutionStore as _;
 	let question =
@@ -890,7 +873,7 @@ async fn node_deletion_due_cursor_visits_later_jobs_after_a_failed_page(
 		let (status, body) = common::administer_node(&c.f, "acme", &path, body).await;
 		assert_eq!(status, 200, "{body}");
 	}
-	aidash_server::generation::provision::reconcile(&c.f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &c.f).await)
 		.await
 		.unwrap();
 	assert_eq!(
@@ -913,9 +896,11 @@ async fn node_deletion_due_cursor_visits_later_jobs_after_a_failed_page(
 			.unwrap(),
 		3
 	);
-	aidash_server::generation::provision::reconcile(&c.f.clone())
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &c.f.clone()).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		requests.lock().unwrap().len(),
 		35,
