@@ -2490,6 +2490,166 @@ async fn dreaming_sweep_isolates_provider_dispatch_from_a_sibling_read(
 	b.close().await;
 }
 
+/// Put a Budget of the Tenant at its Hard Limit.
+async fn exhaust_tenant_budget(pool: &sqlx::PgPool) {
+	use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let now = chrono::Utc::now();
+	let budget = Query::insert()
+		.into_table("budgets")
+		.columns([
+			"id",
+			"tenant",
+			"scope_kind",
+			"scope_key",
+			"period",
+			"hard_limit_nanocredits",
+			"on_hard_limit",
+			"recipients",
+			"revision",
+			"created_at",
+			"created_by",
+			"updated_at",
+		])
+		.from_subquery(
+			Query::select()
+				.expr(Expr::value(Uuid::now_v7()))
+				.expr(Expr::value("acme"))
+				.expr(Expr::value("tenant"))
+				.expr(Expr::value(""))
+				.expr(Expr::value("monthly"))
+				.expr(Expr::value(1_i64))
+				.expr(Expr::value("stop"))
+				.expr(Expr::value("{}"))
+				.expr(Expr::value(1))
+				.expr(Expr::value(now))
+				.expr(Expr::value("alice"))
+				.expr(Expr::value(now))
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&budget).execute(pool).await.unwrap();
+	let spend = Query::insert()
+		.into_table("budget_spend")
+		.columns([
+			"tenant",
+			"day",
+			"node",
+			"root_subject",
+			"duty_id",
+			"spent_nanocredits",
+			"unpriced_calls",
+		])
+		.from_subquery(
+			Query::select()
+				.expr(Expr::value("acme"))
+				.expr(Expr::value(
+					now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc(),
+				))
+				.expr(Expr::value("elsewhere"))
+				.expr(Expr::value(""))
+				.expr(Expr::value(Uuid::nil()))
+				.expr(Expr::value(1_i64))
+				.expr(Expr::value(0_i64))
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&spend).execute(pool).await.unwrap();
+}
+
+/// #2747: a learning job that nobody pays for is not tried over and over. The daily
+/// allowance lets it go on once it renews or a person raises it, and a Budget is
+/// asked again every hour.
+#[rstest::rstest]
+#[case::allowance(true)]
+#[case::budget(false)]
+#[tokio::test]
+async fn a_refused_learning_job_waits_for_its_allowance_or_budget(
+	#[case] allowance: bool,
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	type Time = chrono::DateTime<chrono::Utc>;
+	// Arrange
+	let b = Batching::with_files(runtime, scripted_model, 1, &[RUN_FACT.to_owned()]).await;
+	let pool = b.f.store.pool.fixture_driver().clone();
+	let unlearned = Unlearned::new(&b).await;
+	unlearned.script(&b, false, None);
+	let thread = test_root(async |outside| b.f.store.task(outside, &TEST_FIXTURE, b.task).await)
+		.await
+		.unwrap()
+		.thread_id;
+	let allow = async |daily_calls: i64| {
+		let path = format!("/api/threads/{thread}/memory/learning");
+		let (status, current) = common::get(&b.app, &b.token, &path).await;
+		assert_eq!(status, 200, "{current}");
+		let update = json!({
+			"expected_revision":current["revision"],
+			"selection":current["selection"],
+			"dreaming":{
+				"scope":"personal","expected_revision":current["dreaming"]["revision"],
+				"enabled":true,"daily_calls":daily_calls
+			}
+		});
+		let (status, saved) = common::request(&b.app, &b.token, "PUT", &path, update).await;
+		assert_eq!(status, 200, "{saved}");
+	};
+	if allowance {
+		allow(1).await;
+		sqlx::query(
+			"INSERT INTO memory_dreaming_usage (id, tenant, owner, day_number, calls) \
+			 SELECT gen_random_uuid(), tenant, owner, $1, daily_calls \
+			 FROM memory_dreaming_routes WHERE owner LIKE 'subject:%'",
+		)
+		.bind(chrono::Utc::now().timestamp().div_euclid(86400))
+		.execute(&pool)
+		.await
+		.unwrap();
+	} else {
+		exhaust_tenant_budget(&pool).await;
+	}
+
+	// Act
+	aidash_server::semantic::worker::sweep(&b.f.store)
+		.await
+		.unwrap();
+
+	// Assert
+	let refused: Vec<(String, Option<String>, Time, Time)> = sqlx::query_as(
+		"SELECT state, last_error, next_attempt, updated_at FROM memory_engine_jobs",
+	)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert!(refused.len() > 1, "{refused:?}");
+	for (state, error, next, settled) in refused {
+		assert_eq!(state, "pending");
+		if allowance {
+			assert_eq!(error.as_deref(), Some("allowance_exhausted"));
+			let tomorrow = settled.date_naive().succ_opt().unwrap();
+			assert_eq!(next, tomorrow.and_hms_opt(0, 0, 0).unwrap().and_utc());
+		} else {
+			assert_eq!(error.as_deref(), Some("budget_exhausted"));
+			assert!(next - settled > chrono::Duration::minutes(59), "{next}");
+		}
+	}
+	if allowance {
+		// Act
+		allow(8).await;
+		aidash_server::semantic::worker::sweep(&b.f.store)
+			.await
+			.unwrap();
+
+		// Assert
+		for extraction in [Extraction::Closing, Extraction::VersionedSource] {
+			let (_, state, _) = unlearned.job(&pool, extraction).await;
+			assert_eq!(state, "complete", "{extraction:?}");
+		}
+	}
+	b.close().await;
+}
+
 /// #1823, ADR 0224: Closing Extraction holds no database transaction while
 /// its model answers, so a Run step can lock the Run and its Thread
 /// meanwhile. A worker that lost its claim during the call publishes nothing
@@ -2639,68 +2799,7 @@ async fn closing_extraction_calls_its_model_outside_any_transaction(
 	);
 	// A concurrent charge exhausts the covering Budget after admission.
 	if !lose_claim && !change_run {
-		use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
-		let now = chrono::Utc::now();
-		let budget = Query::insert()
-			.into_table("budgets")
-			.columns([
-				"id",
-				"tenant",
-				"scope_kind",
-				"scope_key",
-				"period",
-				"hard_limit_nanocredits",
-				"on_hard_limit",
-				"recipients",
-				"revision",
-				"created_at",
-				"created_by",
-				"updated_at",
-			])
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(Uuid::now_v7()))
-					.expr(Expr::value("acme"))
-					.expr(Expr::value("tenant"))
-					.expr(Expr::value(""))
-					.expr(Expr::value("monthly"))
-					.expr(Expr::value(1_i64))
-					.expr(Expr::value("stop"))
-					.expr(Expr::value("{}"))
-					.expr(Expr::value(1))
-					.expr(Expr::value(now))
-					.expr(Expr::value("alice"))
-					.expr(Expr::value(now))
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder);
-		sqlx::query(&budget).execute(&pool).await.unwrap();
-		let spend = Query::insert()
-			.into_table("budget_spend")
-			.columns([
-				"tenant",
-				"day",
-				"node",
-				"root_subject",
-				"duty_id",
-				"spent_nanocredits",
-				"unpriced_calls",
-			])
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value("acme"))
-					.expr(Expr::value(
-						now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc(),
-					))
-					.expr(Expr::value("elsewhere"))
-					.expr(Expr::value(""))
-					.expr(Expr::value(Uuid::nil()))
-					.expr(Expr::value(1_i64))
-					.expr(Expr::value(0_i64))
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder);
-		sqlx::query(&spend).execute(&pool).await.unwrap();
+		exhaust_tenant_budget(&pool).await;
 	}
 	let taken_over = Uuid::now_v7();
 	if lose_claim {
