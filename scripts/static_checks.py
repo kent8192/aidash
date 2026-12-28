@@ -3621,6 +3621,13 @@ OUTSIDE_TX_OTHER_TASK = re.compile(
 )
 
 
+# A `TaskGroup` gives its children an owner and takes the caller's token first. The future of
+# any other `spawn` comes first, and its task has no owner.
+OUTSIDE_TX_BARE_SPAWN = re.compile(r"\bspawn(?:_local|_on)?\s*\(")
+OUTSIDE_TX_ROOT_ENTRY = re.compile(r"\b(?:run_root|with_root)\s*\(")
+OUTSIDE_TX_OWNER_CALL = re.compile(r"\b(?:run_owner|with_owner)\s*\(")
+
+
 def _paren_end(text, start):
     depth = 0
     for match in RUST_PAREN.finditer(text, start):
@@ -3726,6 +3733,24 @@ def _helper_roots(sources, lex):
                 signature = clean[clean.rfind("fn", 0, start) : start].partition(")")[0]
                 entering[rel, owner] = re.search(r"\bself\b", signature) is not None
                 fresh.add(owner)
+    return found
+
+
+def _unowned_roots(clean):
+    """Offsets of the roots that a spawned task enters with no owner to lend them."""
+    owned = [(m.start(), _paren_end(clean, m.end() - 1)) for m in OUTSIDE_TX_OWNER_CALL.finditer(clean)]
+    tasks = list(_deferred_task_arg_spans(clean, OUTSIDE_TX_OTHER_TASK))
+    found = []
+    for call in OUTSIDE_TX_BARE_SPAWN.finditer(clean):
+        paren = call.end() - 1
+        start, end = next(_split_top_level_args(clean, paren, _paren_end(clean, paren)), (paren, paren))
+        start = end - len(clean[start:end].lstrip())
+        for root in OUTSIDE_TX_ROOT_ENTRY.finditer(clean, start, end):
+            offset = root.start()
+            lent = any(start <= first < offset < last for first, last in owned)
+            nested = any(start < first <= offset < last for first, last in tasks)
+            if not (lent or nested):
+                found.append(offset)
     return found
 
 
@@ -3921,6 +3946,12 @@ def check_outside_tx_roots(
         _, clean = _strip_test_items(*lex(rel))
         spans = _function_spans(clean)
         run_root_reexport_spans = []
+
+        for offset in _unowned_roots(clean):
+            errors.append(
+                f"{rel}:{clean.count(chr(10), 0, offset) + 1}: this task was spawned and has no owner, so "
+                "its root panics; wrap it in run_owner (ADR 0234)"
+            )
 
         for pub_use in OUTSIDE_TX_PUB_USE.finditer(clean):
             tree = pub_use.group(1)

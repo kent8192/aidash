@@ -3268,6 +3268,45 @@ class OutsideTxRootsTests(unittest.TestCase):
                 if errors:
                     self.assertIn(f"the root that `{refused[body]}` enters panics", errors[0])
 
+    def test_a_spawned_task_that_enters_a_root_needs_an_owner(self):
+        tree = self.base_tree()
+        tree.write(
+            "server/src/apps/wakes.rs",
+            "fn refused() {\n"
+            "    tokio::spawn(async move {\n"
+            "        run_root(async |outside| deliver(outside).await).await;\n"
+            "    });\n"
+            "    set.spawn(run_root(async |_| {}));\n"
+            "    tokio::spawn(traced(async { OutsideTx::with_root(|_| {}, async |_| {}).await }));\n"
+            "}\n"
+            "async fn owned(outside: &mut OutsideTx) {\n"
+            "    run_owner(async { tokio::spawn(async { run_root(async |_| {}).await }) }).await;\n"
+            "    tokio::spawn(async move { run_owner(run_root(async |_| {})).await });\n"
+            "    tokio::spawn(run_owner(async move { run_root(async |_| {}).await }));\n"
+            "    group.spawn(outside, async move { run_root(async |_| {}).await });\n"
+            "    tokio::spawn(async move { group.try_spawn_root(async { run_root(async |_| {}).await }) });\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    async fn panics() { tokio::spawn(run_root(async |_| {})).await.unwrap_err(); }\n"
+            "}\n",
+        )
+        refused = [
+            error.split(":")[1]
+            for error in static_checks.check_outside_tx_roots(
+                tree.root,
+                run_root_sites={
+                    ("server/src/apps/wakes.rs", "refused"): 2,
+                    ("server/src/apps/wakes.rs", "owned"): 5,
+                },
+                with_root_sites={("server/src/apps/wakes.rs", "refused"): 1},
+                check_stale=False,
+            )
+            if "has no owner" in error
+        ]
+        # An owner around the `spawn` itself does not reach the new task.
+        self.assertEqual(refused, ["3", "5", "6", "9"])
+
     def test_a_test_root_is_refused_outside_tests_and_fixtures(self):
         tree = self.base_tree()
         call = "async fn f() { crate::database::test_root(async |_| {}).await; }\n"
