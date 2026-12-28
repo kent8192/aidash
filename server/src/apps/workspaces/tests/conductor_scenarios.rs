@@ -2828,8 +2828,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		"Check the twelve receipts."
 	};
 	{
-		let requests = receiver_requests.lock().unwrap();
-		let first = &requests[0];
+		let first = &receiver_requests.lock().unwrap()[0].clone();
 		let context = common::captured_context(first);
 		let snapshot = &context["snapshot"];
 		assert_eq!(snapshot["task"]["goal"], goal);

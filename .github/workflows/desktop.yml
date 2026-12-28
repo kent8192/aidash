@@ -14,6 +14,7 @@ on:
       - "scripts/generate-api.sh"
       - "scripts/install-browser.sh"
       - "scripts/install-ci-protoc.sh"
+      - "scripts/measure-server-rustc.py"
       - "scripts/setup-ci-swap.sh"
       - "scripts/test-desktop-browser.sh"
       - ".github/workflows/desktop.yml"
@@ -84,10 +85,10 @@ jobs:
         run: scripts/setup-ci-swap.sh --verify
       - run: rustup show active-toolchain
       - run: npm ci --prefix web
-      - run: npm run build --prefix web
+      - run: scripts/measure-server-rustc.py npm run build --prefix web
       - run: scripts/install-browser.sh
       - run: npm run test:desktop --prefix web
-      - run: bash scripts/test-desktop-browser.sh
+      - run: scripts/measure-server-rustc.py bash scripts/test-desktop-browser.sh
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: desktop-web-assets

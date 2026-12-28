@@ -141,7 +141,7 @@ async fn seed_connection(p: &Pair, resource: &str, subject: &str, expired: bool)
 	};
 	let (winner, _) = service
 		.repository
-		.find_or_insert_pending(&owner, &resource, &row)
+		.find_or_insert_pending(&owner, resource, &row)
 		.await
 		.unwrap();
 	if winner.state != ConnectionState::Active {
