@@ -7,10 +7,10 @@ pub use aidash_server_test_support::federation as peering;
 #[allow(unused_imports)]
 pub use aidash_server_test_support::{
 	administrator, application, browser_context, catalog_wait, common, default_scratch, duty_tools,
-	endpoint, environment, event_bus, federation, federation_clock, framework_serializers,
-	isolated, late_subnode, mcp, native_database, native_request, nats, otlp, peer, pki, postgres,
-	process_authority, secret_attachment, sender_schedule, settings, state, statements,
-	tenant_openrouter, tenant_roots, tus, upstream, workload_pki,
+	endpoint, environment, event_bus, federation, federation_clock, isolated, late_subnode, mcp,
+	native_database, native_request, nats, otlp, peer, pki, postgres, process_authority,
+	secret_attachment, sender_schedule, settings, state, statements, tenant_openrouter,
+	tenant_roots, tus, upstream, workload_pki,
 };
 
 #[path = "../src/apps/registry/workbench/tests/agent_workbenches.rs"]

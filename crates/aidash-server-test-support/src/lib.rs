@@ -20,7 +20,6 @@ pub mod event_bus;
 pub mod federation;
 pub mod federation_clock;
 pub mod fixtures;
-pub mod framework_serializers;
 pub mod late_subnode;
 pub mod mcp;
 pub mod native_database;
