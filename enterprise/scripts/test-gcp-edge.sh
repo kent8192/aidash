@@ -8,12 +8,15 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 edge_test_dir=$(mktemp -d)
+chmod 0755 "$edge_test_dir"
 caddy_container=""
 trap 'if [[ -n "$caddy_container" ]]; then docker rm -f "$caddy_container" >/dev/null 2>&1; fi; rm -rf "$edge_test_dir"' EXIT
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
   -subj '/CN=*.preview.aidash.run' -addext 'subjectAltName=DNS:*.preview.aidash.run' \
   -out "$edge_test_dir/tls.crt" -keyout "$edge_test_dir/tls.key" >/dev/null 2>&1
+chmod 0644 "$edge_test_dir/tls.crt"
+chmod 0600 "$edge_test_dir/tls.key"
 
 python3 - "$edge_test_dir" <<'PY'
 import json
@@ -47,8 +50,9 @@ docker run --rm --network none -v "$edge_test_dir:/fixture:ro" "$caddy_image" \
   caddy validate --config /fixture/Caddyfile --adapter caddyfile
 caddy_container=$(docker run -d --network none --label purpose=aidash-random-edge-check \
   -v "$edge_test_dir:/fixture:ro" "$caddy_image" caddy run --config /fixture/Caddyfile --adapter caddyfile)
+curl_image="curlimages/curl@sha256:94e9e444bcba979c2ea12e27ae39bee4cd10bc7041a472c4727a558e213744e6"
 docker run --rm -i --network "container:$caddy_container" \
-  -v "$edge_test_dir:/fixture:ro" curlimages/curl:8.12.1 sh -eu <<'SH'
+  -v "$edge_test_dir:/fixture:ro" "$curl_image" sh -eu <<'SH'
 known=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.preview.aidash.run
 unknown=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.preview.aidash.run
 for attempt in $(seq 50); do

@@ -1675,7 +1675,7 @@ pub(super) fn merge_direct_control_completion(
 	observation: &mut Observation,
 	payload: Value,
 ) -> Result<()> {
-	let was_uncertain = observation.state == State::Uncertain;
+	let was_uncertain = matches!(observation.state, State::Uncertain);
 	if observation.reply.is_none() && payload["reply"].is_object() {
 		observation.reply = Some(serde_json::from_value(payload["reply"].clone()).map_err(
 			|_| {
