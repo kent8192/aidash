@@ -68,10 +68,59 @@ impl StepPermitGuard {
 	}
 }
 
+/// Holds both the half-ceiling HTTP/ACP memory permit and the matching
+/// reservation on the shared process-wide working-memory budget.
+///
+/// Permits are always acquired in fixed order (`http_memory`, then `memory`)
+/// and dropped together (`_shared` first, then `_http`, LIFO relative to
+/// acquisition) so Steps always retain the other half of the budget.
+#[derive(Debug)]
+pub struct HttpMemoryPermit {
+	_shared: MemoryPermit,
+	_http: MemoryPermit,
+}
+
+#[derive(Debug)]
+pub(crate) enum HttpMemoryRefusal {
+	Refused(BudgetRefusal),
+	TimedOut,
+}
+
+/// Reserve up to `http_memory.ceiling_bytes()` (half of the shared budget) for
+/// a large HTTP body or ACP bundle download under one timeout covering both
+/// permits. Always acquires `http_memory` first and `shared_memory` second.
+pub(crate) async fn acquire_http_memory(
+	http_memory: &Arc<WorkingMemoryBudget>,
+	shared_memory: &Arc<WorkingMemoryBudget>,
+	tenant: &str,
+	requested_bytes: u64,
+	wait: std::time::Duration,
+	reason: &'static str,
+) -> std::result::Result<HttpMemoryPermit, HttpMemoryRefusal> {
+	let cost = requested_bytes
+		.min(http_memory.ceiling_bytes())
+		.min(shared_memory.ceiling_bytes());
+	match tokio::time::timeout(wait, async {
+		let http = http_memory.acquire(tenant, cost, reason).await?;
+		let shared = shared_memory.acquire(tenant, cost, reason).await?;
+		Ok::<_, BudgetRefusal>(HttpMemoryPermit {
+			_shared: shared,
+			_http: http,
+		})
+	})
+	.await
+	{
+		Ok(Ok(permit)) => Ok(permit),
+		Ok(Err(refusal)) => Err(HttpMemoryRefusal::Refused(refusal)),
+		Err(_) => Err(HttpMemoryRefusal::TimedOut),
+	}
+}
+
 #[derive(Debug)]
 pub struct StepAdmission {
 	permits: Arc<Semaphore>,
 	memory: Arc<WorkingMemoryBudget>,
+	http_memory: Arc<WorkingMemoryBudget>,
 	spool: Arc<WorkerSpool>,
 	/// Work connections one step may hold at once.
 	weight: u32,
@@ -96,11 +145,25 @@ impl StepAdmission {
 		)
 	}
 
-	/// Admission sharing explicit process-wide working-memory and disk-spool budgets.
+	/// Admission sharing explicit process-wide working-memory and disk-spool budgets,
+	/// creating the companion half-ceiling HTTP/ACP sub-budget.
 	pub fn with_budgets(
 		work: usize,
 		tool_parallelism: usize,
 		memory: Arc<WorkingMemoryBudget>,
+		spool: Arc<WorkerSpool>,
+	) -> Self {
+		let http_memory = WorkingMemoryBudget::new_sub_budget((memory.ceiling_bytes() / 2).max(1));
+		Self::with_all_budgets(work, tool_parallelism, memory, http_memory, spool)
+	}
+
+	/// Admission sharing explicit working-memory, half-ceiling HTTP/ACP, and
+	/// disk-spool budgets.
+	pub fn with_all_budgets(
+		work: usize,
+		tool_parallelism: usize,
+		memory: Arc<WorkingMemoryBudget>,
+		http_memory: Arc<WorkingMemoryBudget>,
 		spool: Arc<WorkerSpool>,
 	) -> Self {
 		let weight = step_weight(tool_parallelism);
@@ -112,6 +175,7 @@ impl StepAdmission {
 		Self {
 			permits: Arc::new(Semaphore::new(work_steps * weight)),
 			memory,
+			http_memory,
 			spool,
 			weight: weight as u32,
 			work_steps,
@@ -141,6 +205,10 @@ impl StepAdmission {
 
 	pub fn memory(&self) -> &Arc<WorkingMemoryBudget> {
 		&self.memory
+	}
+
+	pub fn http_memory(&self) -> &Arc<WorkingMemoryBudget> {
+		&self.http_memory
 	}
 
 	pub fn spool(&self) -> &Arc<WorkerSpool> {

@@ -294,21 +294,20 @@ impl ControlClient {
 		content_type: &str,
 		deadline: Instant,
 	) -> Result<(), Box<dyn Error>> {
-		// Wrap once in `reqwest::Body` (backed by refcounted `Bytes`) so 503
-		// retries never duplicate large session/output buffers in memory.
-		let body = reqwest::Body::from(bytes);
+		// Build the request once so `RequestBuilder::try_clone` reuses the
+		// refcounted `Bytes` body without duplicating large buffers on retries.
+		let request = self
+			.client
+			.put(self.url(suffix))
+			.bearer_auth(&self.token)
+			.header("content-type", content_type)
+			.body(bytes)
+			.timeout(Duration::from_secs(180));
 		let mut attempt: u32 = 0;
 		loop {
-			let payload = body
+			let response = request
 				.try_clone()
-				.ok_or("in-memory upload body is not cloneable")?;
-			let response = self
-				.client
-				.put(self.url(suffix))
-				.bearer_auth(&self.token)
-				.header("content-type", content_type)
-				.body(payload)
-				.timeout(Duration::from_secs(180))
+				.ok_or("in-memory upload request is not cloneable")?
 				.send()
 				.await?;
 			let status = response.status();
@@ -333,19 +332,18 @@ impl ControlClient {
 		read_conflict_body: bool,
 		deadline: Instant,
 	) -> Result<(StatusCode, Option<Vec<u8>>), Box<dyn Error>> {
-		let body = reqwest::Body::from(bytes);
+		let request = self
+			.client
+			.put(self.url("/profile"))
+			.bearer_auth(&self.token)
+			.header("content-type", "application/gzip")
+			.body(bytes)
+			.timeout(Duration::from_secs(180));
 		let mut attempt: u32 = 0;
 		let response = loop {
-			let payload = body
+			let resp = request
 				.try_clone()
-				.ok_or("in-memory profile body is not cloneable")?;
-			let resp = self
-				.client
-				.put(self.url("/profile"))
-				.bearer_auth(&self.token)
-				.header("content-type", "application/gzip")
-				.body(payload)
-				.timeout(Duration::from_secs(180))
+				.ok_or("in-memory profile request is not cloneable")?
 				.send()
 				.await?;
 			let status = resp.status();
@@ -674,14 +672,13 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 					break;
 				}
 				if !published {
-					if let Some(challenge) = sign_in::load(&dir) {
-						if control
+					if let Some(challenge) = sign_in::load(&dir)
+						&& control
 							.post_json("/auth/challenge", &challenge.public)
 							.await
 							.is_ok_and(|s| s.is_success())
-						{
-							published = true;
-						}
+					{
+						published = true;
 					}
 					tokio::time::sleep(Duration::from_millis(200)).await;
 					continue;

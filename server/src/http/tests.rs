@@ -379,21 +379,53 @@ fn malformed_trusted_proxy_entries_are_rejected(#[case] raw: &str) {
 	assert!(raw.parse::<ProxyNetwork>().is_err());
 }
 
+fn test_acp_token(seed: &[u8; 32], operation_id: uuid::Uuid, tenant: &str, exp: i64) -> String {
+	use crate::apps::execution::services::acp_control::{AcpOperationClaims, mint_token};
+	let claims = AcpOperationClaims {
+		operation_id,
+		run_id: uuid::Uuid::from_u128(10),
+		tenant: tenant.to_owned(),
+		requester_subject: "user-1".to_owned(),
+		harness: "claude_code".to_owned(),
+		credential_generation: 1,
+		allow_profile_write: true,
+		allow_session_write: true,
+		exp,
+	};
+	mint_token(seed, &claims).unwrap()
+}
+
 #[tokio::test]
 async fn large_acp_put_admits_by_memory_budget_before_body_and_releases_on_drop() {
 	use aidash_application::worker_budget::WorkingMemoryBudget;
 	use http::{Method, StatusCode, Uri};
 
+	let seed = [7u8; 32];
+	let op = uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+	let token = test_acp_token(
+		&seed,
+		op,
+		"tenant-alpha",
+		chrono::Utc::now().timestamp() + 300,
+	);
 	let budget = WorkingMemoryBudget::new(40 * 1024 * 1024);
 	let protection = Protection::with_memory_budget(Settings::default(), budget.clone())
+		.with_acp_token_key(seed)
 		.with_memory_wait(Duration::from_millis(30));
-	let uri: Uri = "/internal/acp/v1/jobs/00000000-0000-0000-0000-000000000001/session"
+	let http_budget = protection.http_memory().clone();
+	let expected_half = 20 * 1024 * 1024;
+	assert_eq!(http_budget.ceiling_bytes(), expected_half);
+	let uri: Uri = format!("/internal/acp/v1/jobs/{op}/session")
 		.parse()
 		.unwrap();
 	let mut headers = http::HeaderMap::new();
 	headers.insert(
 		header::CONTENT_LENGTH,
 		HeaderValue::from_static("31457280"), // 30 MiB
+	);
+	headers.insert(
+		header::AUTHORIZATION,
+		HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
 	);
 	let head = RequestHead {
 		method: &Method::PUT,
@@ -403,7 +435,43 @@ async fn large_acp_put_admits_by_memory_budget_before_body_and_releases_on_drop(
 	};
 
 	let first = protection.admit(head).await.expect("first 30 MiB PUT fits");
-	assert_eq!(budget.snapshot().used_bytes, budget.ceiling_bytes());
+	assert_eq!(http_budget.snapshot().used_bytes, expected_half);
+	assert_eq!(budget.snapshot().used_bytes, expected_half);
+	assert_eq!(
+		budget
+			.snapshot()
+			.per_tenant_used
+			.get("tenant-alpha")
+			.copied(),
+		Some(expected_half)
+	);
+	assert_eq!(
+		http_budget
+			.snapshot()
+			.per_tenant_used
+			.get("tenant-alpha")
+			.copied(),
+		Some(expected_half)
+	);
+	assert!(
+		!budget
+			.snapshot()
+			.per_tenant_used
+			.contains_key("http_large_body")
+	);
+
+	// With the HTTP half full, a Step-sized acquire on the shared budget still succeeds.
+	let step = budget
+		.try_acquire(
+			"tenant-step",
+			aidash_application::worker_budget::STEP_INITIAL_MEMORY_BYTES,
+			"step",
+		)
+		.expect("Step-sized acquire must succeed while HTTP half is full");
+	assert_eq!(
+		budget.snapshot().used_bytes,
+		expected_half + aidash_application::worker_budget::STEP_INITIAL_MEMORY_BYTES
+	);
 
 	let head2 = RequestHead {
 		method: &Method::PUT,
@@ -425,8 +493,10 @@ async fn large_acp_put_admits_by_memory_budget_before_body_and_releases_on_drop(
 		Some("1")
 	);
 
-	// Dropping the first guard (completed, errored, or disconnected) frees budget.
+	drop(step);
+	// Dropping the first guard (completed, errored, or disconnected) frees both budgets.
 	drop(first);
+	assert_eq!(http_budget.snapshot().used_bytes, 0);
 	assert_eq!(budget.snapshot().used_bytes, 0);
 
 	let head3 = RequestHead {
@@ -440,6 +510,7 @@ async fn large_acp_put_admits_by_memory_budget_before_body_and_releases_on_drop(
 		.await
 		.expect("third 30 MiB PUT fits after first drops");
 	drop(third);
+	assert_eq!(http_budget.snapshot().used_bytes, 0);
 	assert_eq!(budget.snapshot().used_bytes, 0);
 }
 
@@ -448,18 +519,33 @@ async fn large_acp_put_cost_above_ceiling_is_capped_and_admitted_when_idle() {
 	use aidash_application::worker_budget::WorkingMemoryBudget;
 	use http::{Method, Uri};
 
-	// 128 MiB budget vs 100 MiB PUT (2x cost = 200 MiB > 128 MiB ceiling).
+	let seed = [9u8; 32];
+	let op = uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+	let token = test_acp_token(
+		&seed,
+		op,
+		"tenant-cap",
+		chrono::Utc::now().timestamp() + 300,
+	);
+	// 128 MiB shared budget => 64 MiB HTTP half ceiling vs 100 MiB PUT (2x cost = 200 MiB).
 	let ceiling = 128 * 1024 * 1024;
+	let half = ceiling / 2;
 	let budget = WorkingMemoryBudget::new(ceiling);
 	let protection = Protection::with_memory_budget(Settings::default(), budget.clone())
+		.with_acp_token_key(seed)
 		.with_memory_wait(Duration::from_millis(30));
-	let uri: Uri = "/internal/acp/v1/jobs/00000000-0000-0000-0000-000000000001/session"
+	let http_budget = protection.http_memory().clone();
+	let uri: Uri = format!("/internal/acp/v1/jobs/{op}/session")
 		.parse()
 		.unwrap();
 	let mut headers = http::HeaderMap::new();
 	headers.insert(
 		header::CONTENT_LENGTH,
 		HeaderValue::from_static("104857600"), // 100 MiB
+	);
+	headers.insert(
+		header::AUTHORIZATION,
+		HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
 	);
 	let head = RequestHead {
 		method: &Method::PUT,
@@ -471,8 +557,109 @@ async fn large_acp_put_cost_above_ceiling_is_capped_and_admitted_when_idle() {
 	let admitted = protection
 		.admit(head)
 		.await
-		.expect("cost above ceiling must be capped and admitted when idle");
-	assert_eq!(budget.snapshot().used_bytes, ceiling);
+		.expect("cost above half ceiling must be capped and admitted when idle");
+	assert_eq!(http_budget.snapshot().used_bytes, half);
+	assert_eq!(budget.snapshot().used_bytes, half);
 	drop(admitted);
+	assert_eq!(http_budget.snapshot().used_bytes, 0);
+	assert_eq!(budget.snapshot().used_bytes, 0);
+}
+
+#[tokio::test]
+async fn large_acp_put_rejects_unauthenticated_and_unconfigured_requests_without_reserving() {
+	use aidash_application::worker_budget::WorkingMemoryBudget;
+	use http::{Method, StatusCode, Uri};
+
+	let seed = [11u8; 32];
+	let op = uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+	let other_op = uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+	let now = chrono::Utc::now().timestamp();
+	let forged = test_acp_token(&[12u8; 32], op, "acme", now + 300);
+	let expired = test_acp_token(&seed, op, "acme", now - 1);
+	let wrong_op = test_acp_token(&seed, other_op, "acme", now + 300);
+	let uri: Uri = format!("/internal/acp/v1/jobs/{op}/session")
+		.parse()
+		.unwrap();
+
+	let budget = WorkingMemoryBudget::new(64 * 1024 * 1024);
+	let protection = Protection::with_memory_budget(Settings::default(), budget.clone())
+		.with_acp_token_key(seed)
+		.with_memory_wait(Duration::from_millis(30));
+	let http_budget = protection.http_memory().clone();
+
+	let cases: Vec<(Option<String>, StatusCode, &str)> = vec![
+		(None, StatusCode::UNAUTHORIZED, "unauthorized"),
+		(
+			Some(format!("Bearer {forged}")),
+			StatusCode::UNAUTHORIZED,
+			"unauthorized",
+		),
+		(
+			Some(format!("Bearer {expired}")),
+			StatusCode::UNAUTHORIZED,
+			"unauthorized",
+		),
+		(
+			Some(format!("Bearer {wrong_op}")),
+			StatusCode::FORBIDDEN,
+			"forbidden",
+		),
+	];
+	for (auth, expected_status, expected_error) in cases {
+		let mut headers = http::HeaderMap::new();
+		headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("31457280"));
+		if let Some(value) = auth {
+			headers.insert(
+				header::AUTHORIZATION,
+				HeaderValue::from_str(&value).unwrap(),
+			);
+		}
+		let response = protection
+			.admit(RequestHead {
+				method: &Method::PUT,
+				uri: &uri,
+				headers: &headers,
+				remote_addr: None,
+			})
+			.await
+			.err()
+			.expect("invalid token must be refused before reserving");
+		assert_eq!(response.status, expected_status);
+		assert!(response.headers.get(header::RETRY_AFTER).is_none());
+		assert_eq!(
+			response
+				.headers
+				.get(header::CONTENT_TYPE)
+				.and_then(|v| v.to_str().ok()),
+			Some("application/json")
+		);
+		let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+		assert_eq!(body, serde_json::json!({ "error": expected_error }));
+		assert_eq!(http_budget.snapshot().used_bytes, 0);
+		assert_eq!(budget.snapshot().used_bytes, 0);
+	}
+
+	// Without a verifier configured, large ACP bodies must fail closed.
+	let unconfigured = Protection::with_memory_budget(Settings::default(), budget.clone())
+		.with_memory_wait(Duration::from_millis(30));
+	let valid = test_acp_token(&seed, op, "acme", now + 300);
+	let mut headers = http::HeaderMap::new();
+	headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("31457280"));
+	headers.insert(
+		header::AUTHORIZATION,
+		HeaderValue::from_str(&format!("Bearer {valid}")).unwrap(),
+	);
+	let response = unconfigured
+		.admit(RequestHead {
+			method: &Method::PUT,
+			uri: &uri,
+			headers: &headers,
+			remote_addr: None,
+		})
+		.await
+		.err()
+		.expect("missing verifier must refuse large ACP body");
+	assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+	assert_eq!(unconfigured.http_memory().snapshot().used_bytes, 0);
 	assert_eq!(budget.snapshot().used_bytes, 0);
 }

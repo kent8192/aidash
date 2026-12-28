@@ -1150,10 +1150,11 @@ impl Store {
 			tenancies: self.tenancies.clone(),
 			tool_slots: self.tool_slots.clone(),
 			step_admission: std::sync::Arc::new(
-				crate::database::admission::StepAdmission::with_budgets(
+				crate::database::admission::StepAdmission::with_all_budgets(
 					worker_pool_connections(self.tool_slots.ceiling()),
 					self.tool_slots.ceiling(),
 					self.step_admission.memory().clone(),
+					self.step_admission.http_memory().clone(),
 					self.step_admission.spool().clone(),
 				),
 			),

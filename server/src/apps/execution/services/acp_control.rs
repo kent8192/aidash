@@ -59,6 +59,9 @@ const MAX_SESSION_BYTES: usize = 256 << 20;
 const MAX_OUTPUT_BYTES: u64 = 1 << 30;
 const MAX_OUTPUT_CHUNK_BYTES: usize = 16 << 20;
 const BUNDLE_STREAM_CHUNK_BYTES: usize = 128 * 1024;
+/// Absolute lifetime for a decrypted bundle download producer task, matching
+/// the ACP client's own 120 s download timeout.
+const BUNDLE_STREAM_DEADLINE: Duration = Duration::from_secs(120);
 const BUNDLE_MEMORY_WAIT: Duration = Duration::from_secs(5);
 /// Envelope headroom on `POST /internal/acp/v1/jobs/{id}/complete` beyond the
 /// 4 MiB history report budget for reply metadata and artifact receipts.
@@ -311,15 +314,65 @@ pub(crate) fn open_bundle(
 	)
 }
 
-/// Streams decrypted bundle bytes in bounded 128 KiB chunks.
-///
-/// Rust drops struct fields in declaration order: `data` is declared before
-/// `_permit` so plaintext secrets are zeroized and freed before the memory
-/// permit returns its bytes to `WorkingMemoryBudget`.
-pub(crate) struct ZeroizingBodyStream {
+struct OwnedBundle {
+	// Declared before `_permits` so Rust drops (zeroizes and frees) plaintext
+	// secrets before returning the memory permits.
 	data: Zeroizing<Vec<u8>>,
-	offset: usize,
-	_permit: aidash_application::worker_budget::MemoryPermit,
+	_permits: crate::database::admission::HttpMemoryPermit,
+}
+
+/// Streams decrypted bundle bytes in bounded 128 KiB chunks from a detached
+/// producer task that owns both `Zeroizing<Vec<u8>>` and the
+/// [`crate::database::admission::HttpMemoryPermit`].
+///
+/// The bounded channel (capacity 1) and absolute deadline
+/// (`BUNDLE_STREAM_DEADLINE`) guarantee that a stalled client cannot hold
+/// plaintext secrets or memory permits indefinitely. If the receiver drops
+/// early or the deadline fires, the producer exits and zeroizes/frees the
+/// plaintext before releasing the permits. If the channel closes before all
+/// bytes were delivered, the stream yields `Err` so a truncated download never
+/// appears complete.
+pub(crate) struct ZeroizingBodyStream {
+	receiver: tokio::sync::mpsc::Receiver<bytes::Bytes>,
+	remaining: u64,
+}
+
+impl ZeroizingBodyStream {
+	fn spawn(
+		drain_slot: Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>>,
+		data: Zeroizing<Vec<u8>>,
+		permits: crate::database::admission::HttpMemoryPermit,
+		timeout: Duration,
+	) -> Result<Self> {
+		let total = data.len() as u64;
+		let (sender, receiver) = tokio::sync::mpsc::channel(1);
+		let deadline = tokio::time::Instant::now() + timeout;
+		crate::database::provider_io::spawn_detached_under(drain_slot, async move {
+			let mut owned = OwnedBundle {
+				data,
+				_permits: permits,
+			};
+			let mut offset = 0usize;
+			while offset < owned.data.len() {
+				let end = offset
+					.saturating_add(BUNDLE_STREAM_CHUNK_BYTES)
+					.min(owned.data.len());
+				let chunk = bytes::Bytes::copy_from_slice(&owned.data[offset..end]);
+				zeroize::Zeroize::zeroize(&mut owned.data[offset..end]);
+				offset = end;
+				match tokio::time::timeout_at(deadline, sender.send(chunk)).await {
+					Ok(Ok(())) => {}
+					Ok(Err(_)) | Err(_) => break,
+				}
+			}
+			drop(owned);
+		})
+		.map_err(|error| Error::Unavailable(error.to_string()))?;
+		Ok(Self {
+			receiver,
+			remaining: total,
+		})
+	}
 }
 
 impl futures_util::Stream for ZeroizingBodyStream {
@@ -327,19 +380,28 @@ impl futures_util::Stream for ZeroizingBodyStream {
 
 	fn poll_next(
 		mut self: std::pin::Pin<&mut Self>,
-		_cx: &mut std::task::Context<'_>,
+		cx: &mut std::task::Context<'_>,
 	) -> std::task::Poll<Option<Self::Item>> {
-		if self.offset >= self.data.len() {
+		if self.remaining == 0 {
 			return std::task::Poll::Ready(None);
 		}
-		let start = self.offset;
-		let end = start
-			.saturating_add(BUNDLE_STREAM_CHUNK_BYTES)
-			.min(self.data.len());
-		let chunk = bytes::Bytes::copy_from_slice(&self.data[start..end]);
-		zeroize::Zeroize::zeroize(&mut self.data[start..end]);
-		self.offset = end;
-		std::task::Poll::Ready(Some(Ok(chunk)))
+		match self.receiver.poll_recv(cx) {
+			std::task::Poll::Ready(Some(chunk)) => {
+				self.remaining = self.remaining.saturating_sub(chunk.len() as u64);
+				std::task::Poll::Ready(Some(Ok(chunk)))
+			}
+			std::task::Poll::Ready(None) => {
+				let remaining = self.remaining;
+				self.remaining = 0;
+				std::task::Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+					std::io::ErrorKind::UnexpectedEof,
+					format!(
+						"ACP bundle stream closed before completion ({remaining} bytes remaining)"
+					),
+				)))))
+			}
+			std::task::Poll::Pending => std::task::Poll::Pending,
+		}
 	}
 }
 
@@ -411,37 +473,45 @@ async fn open_encrypted_blob_stream(
 	wait: Duration,
 ) -> Result<Option<(u64, ZeroizingBodyStream)>> {
 	// Peak memory is 1x the ciphertext decrypted in place into `Zeroizing<Vec<u8>>`
-	// plus the 128 KiB streaming chunk. Cap at the budget ceiling so a single
-	// max-size download runs alone rather than returning 503 forever. Acquire
-	// before reading the blob and hold the permit inside the returned stream
-	// until sent or dropped.
-	let memory = store.step_admission.memory();
-	let cost = reference.bytes.min(memory.ceiling_bytes());
-	let permit =
-		match tokio::time::timeout(wait, memory.acquire(tenant, cost, "acp_bundle_get")).await {
-			Ok(Ok(permit)) => permit,
-			Ok(Err(refusal)) => return Err(Error::from(aidash_application::Error::from(refusal))),
-			Err(_) => {
-				return Err(Error::Unavailable(format!(
-					"ACP {kind} download busy: memory budget exhausted for {} bytes",
-					reference.bytes
-				)));
-			}
-		};
+	// plus the 128 KiB streaming chunk. Acquire from the shared HTTP half-ceiling
+	// budget first and then the shared process-wide budget so large HTTP bodies
+	// and bundle downloads together leave the other half for Steps. Cap at the
+	// HTTP half ceiling so a single max-size download runs alone rather than
+	// returning 503 forever.
+	let permits = match crate::database::admission::acquire_http_memory(
+		store.step_admission.http_memory(),
+		store.step_admission.memory(),
+		tenant,
+		reference.bytes,
+		wait,
+		"acp_bundle_get",
+	)
+	.await
+	{
+		Ok(permits) => permits,
+		Err(crate::database::admission::HttpMemoryRefusal::Refused(refusal)) => {
+			return Err(Error::from(aidash_application::Error::from(refusal)));
+		}
+		Err(crate::database::admission::HttpMemoryRefusal::TimedOut) => {
+			return Err(Error::Unavailable(format!(
+				"ACP {kind} download busy: memory budget exhausted for {} bytes",
+				reference.bytes
+			)));
+		}
+	};
 	let Some(plaintext) =
 		get_encrypted_blob(outside, store, seed_key, tenant, kind, owner, reference).await?
 	else {
 		return Ok(None);
 	};
 	let len = plaintext.len() as u64;
-	Ok(Some((
-		len,
-		ZeroizingBodyStream {
-			data: plaintext,
-			offset: 0,
-			_permit: permit,
-		},
-	)))
+	let stream = ZeroizingBodyStream::spawn(
+		store.run_drains.service_slot("acp_bundle_stream"),
+		plaintext,
+		permits,
+		BUNDLE_STREAM_DEADLINE,
+	)?;
+	Ok(Some((len, stream)))
 }
 
 async fn put_raw_blob(
@@ -3985,8 +4055,12 @@ mod tests {
 			budget.clone(),
 			aidash_application::worker_budget::WorkerSpool::disabled(),
 		));
+		let http_budget = store.step_admission.http_memory().clone();
+		let expected_cost = http_budget.ceiling_bytes();
 		let seed = [3u8; 32];
-		let payload = vec![0x42u8; 150_000];
+		// Three chunks (128 + 128 + 44 KiB) keep the producer blocked on the
+		// bounded capacity-1 channel after the first chunk is read.
+		let payload = vec![0x42u8; 300_000];
 		let bundle_ref = crate::database::test_root(async |outside| {
 			put_encrypted_blob(
 				outside,
@@ -4004,7 +4078,7 @@ mod tests {
 		.await
 		.unwrap();
 
-		// Stream holds the permit across partial reads until EOF.
+		// Stream holds the permits across partial reads until EOF.
 		let (len, mut stream) = crate::database::test_root(async |outside| {
 			open_encrypted_blob_stream(
 				outside,
@@ -4022,20 +4096,23 @@ mod tests {
 		.unwrap()
 		.unwrap();
 		assert_eq!(len, payload.len() as u64);
-		assert_eq!(budget.snapshot().used_bytes, bundle_ref.bytes);
+		assert_eq!(budget.snapshot().used_bytes, expected_cost);
+		assert_eq!(http_budget.snapshot().used_bytes, expected_cost);
 
 		let mut collected = Vec::new();
 		let first = stream.next().await.unwrap().unwrap();
 		collected.extend_from_slice(&first);
-		assert_eq!(budget.snapshot().used_bytes, bundle_ref.bytes);
+		assert_eq!(budget.snapshot().used_bytes, expected_cost);
+		assert_eq!(http_budget.snapshot().used_bytes, expected_cost);
 		while let Some(chunk) = stream.next().await {
 			collected.extend_from_slice(&chunk.unwrap());
 		}
 		assert_eq!(collected, payload);
 		drop(stream);
-		assert_eq!(budget.snapshot().used_bytes, 0);
+		wait_budget_zero(&budget).await;
+		wait_budget_zero(&http_budget).await;
 
-		// Permit also returns when dropped mid-stream (client disconnect).
+		// Permits also return when dropped mid-stream (client disconnect).
 		let (_, mut stream2) = crate::database::test_root(async |outside| {
 			open_encrypted_blob_stream(
 				outside,
@@ -4053,11 +4130,13 @@ mod tests {
 		.unwrap()
 		.unwrap();
 		let _ = stream2.next().await.unwrap().unwrap();
-		assert_eq!(budget.snapshot().used_bytes, bundle_ref.bytes);
+		assert_eq!(budget.snapshot().used_bytes, expected_cost);
+		assert_eq!(http_budget.snapshot().used_bytes, expected_cost);
 		drop(stream2);
-		assert_eq!(budget.snapshot().used_bytes, 0);
+		wait_budget_zero(&budget).await;
+		wait_budget_zero(&http_budget).await;
 
-		// Missing blob returns Ok(None) and immediately releases the permit.
+		// Missing blob returns Ok(None) and immediately releases the permits.
 		let missing = EncryptedBundleRef {
 			digest: "0".repeat(64),
 			..bundle_ref
@@ -4079,6 +4158,77 @@ mod tests {
 		.unwrap();
 		assert!(result.is_none());
 		assert_eq!(budget.snapshot().used_bytes, 0);
+		assert_eq!(http_budget.snapshot().used_bytes, 0);
+	}
+
+	async fn wait_budget_zero(
+		budget: &Arc<aidash_application::worker_budget::WorkingMemoryBudget>,
+	) {
+		for _ in 0..100 {
+			if budget.snapshot().used_bytes == 0 {
+				return;
+			}
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
+		assert_eq!(budget.snapshot().used_bytes, 0);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn zeroizing_body_stream_frees_permits_and_errors_on_deadline() {
+		use futures_util::StreamExt as _;
+
+		let shared = aidash_application::worker_budget::WorkingMemoryBudget::new(400_000);
+		let http_budget =
+			aidash_application::worker_budget::WorkingMemoryBudget::new_sub_budget(200_000);
+		let permits = crate::database::admission::acquire_http_memory(
+			&http_budget,
+			&shared,
+			"acme",
+			300_000,
+			Duration::from_secs(5),
+			"acp_bundle_get",
+		)
+		.await
+		.unwrap();
+		let drains = aidash_application::task_group::RunDrains::new();
+		let mut stream = ZeroizingBodyStream::spawn(
+			drains.service_slot("acp_bundle_stream"),
+			Zeroizing::new(vec![0xAB; 300_000]),
+			permits,
+			BUNDLE_STREAM_DEADLINE,
+		)
+		.unwrap();
+		// Let the producer enqueue chunk 1 and block on chunk 2 without polling.
+		for _ in 0..16 {
+			tokio::task::yield_now().await;
+		}
+		assert_eq!(http_budget.snapshot().used_bytes, 200_000);
+		assert_eq!(shared.snapshot().used_bytes, 200_000);
+
+		tokio::time::advance(BUNDLE_STREAM_DEADLINE).await;
+		for _ in 0..64 {
+			if shared.snapshot().used_bytes == 0 && http_budget.snapshot().used_bytes == 0 {
+				break;
+			}
+			tokio::task::yield_now().await;
+		}
+		assert_eq!(http_budget.snapshot().used_bytes, 0);
+		assert_eq!(shared.snapshot().used_bytes, 0);
+
+		// Reading after the deadline receives chunk 1 followed by an error,
+		// never a clean EOF that looks like a complete download.
+		let first = stream.next().await.unwrap().unwrap();
+		assert_eq!(first.len(), BUNDLE_STREAM_CHUNK_BYTES);
+		let err = stream
+			.next()
+			.await
+			.expect("truncated stream must yield an error")
+			.expect_err("truncated stream must not succeed");
+		assert!(
+			err.to_string().contains("closed before completion"),
+			"unexpected error: {err}"
+		);
+		assert!(stream.next().await.is_none());
 	}
 
 	#[rstest::rstest]

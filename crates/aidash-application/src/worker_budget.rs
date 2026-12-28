@@ -245,6 +245,7 @@ impl BudgetState {
 #[derive(Debug)]
 pub struct WorkingMemoryBudget {
 	ceiling_bytes: u64,
+	report_metrics: bool,
 	state: Mutex<BudgetState>,
 	notify: Notify,
 }
@@ -256,6 +257,19 @@ impl WorkingMemoryBudget {
 		metrics::gauge!("aidash_worker_memory_used_bytes").set(0.0);
 		Arc::new(Self {
 			ceiling_bytes: ceiling,
+			report_metrics: true,
+			state: Mutex::new(BudgetState::default()),
+			notify: Notify::new(),
+		})
+	}
+
+	/// Build an auxiliary sub-budget (such as the HTTP/ACP half-ceiling cap)
+	/// that enforces its own limit without overwriting the process-wide
+	/// `aidash_worker_memory_*` gauges.
+	pub fn new_sub_budget(ceiling_bytes: u64) -> Arc<Self> {
+		Arc::new(Self {
+			ceiling_bytes: ceiling_bytes.max(1),
+			report_metrics: false,
 			state: Mutex::new(BudgetState::default()),
 			notify: Notify::new(),
 		})
@@ -331,8 +345,10 @@ impl WorkingMemoryBudget {
 		record_exhausted_metric: bool,
 	) -> std::result::Result<MemoryPermit, BudgetRefusal> {
 		if bytes > self.ceiling_bytes {
-			metrics::counter!("aidash_worker_memory_refusals_total", "reason" => "exceeds_ceiling")
-				.increment(1);
+			if self.report_metrics {
+				metrics::counter!("aidash_worker_memory_refusals_total", "reason" => "exceeds_ceiling")
+					.increment(1);
+			}
 			return Err(BudgetRefusal::ExceedsCeiling {
 				resource: "worker_working_memory",
 				requested: bytes,
@@ -353,14 +369,18 @@ impl WorkingMemoryBudget {
 		if !fairness_block && state.try_grant(self.ceiling_bytes, tenant, bytes) {
 			let used = state.used_bytes;
 			drop(state);
-			metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
+			if self.report_metrics {
+				metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
+			}
 			return Ok(MemoryPermit::new(self.clone(), tenant.to_owned(), bytes));
 		}
 		let used = state.used_bytes;
 		drop(state);
 		if is_holding_lock() {
-			metrics::counter!("aidash_worker_memory_refusals_total", "reason" => reason)
-				.increment(1);
+			if self.report_metrics {
+				metrics::counter!("aidash_worker_memory_refusals_total", "reason" => reason)
+					.increment(1);
+			}
 			Err(BudgetRefusal::NeedsReleaseAndReadmit {
 				resource: "worker_working_memory",
 				requested: bytes,
@@ -369,7 +389,7 @@ impl WorkingMemoryBudget {
 				reason,
 			})
 		} else {
-			if record_exhausted_metric {
+			if record_exhausted_metric && self.report_metrics {
 				metrics::counter!("aidash_worker_memory_refusals_total", "reason" => reason)
 					.increment(1);
 			}
@@ -394,8 +414,10 @@ impl WorkingMemoryBudget {
 		reason: &'static str,
 	) -> std::result::Result<MemoryPermit, BudgetRefusal> {
 		if bytes > self.ceiling_bytes {
-			metrics::counter!("aidash_worker_memory_refusals_total", "reason" => "exceeds_ceiling")
-				.increment(1);
+			if self.report_metrics {
+				metrics::counter!("aidash_worker_memory_refusals_total", "reason" => "exceeds_ceiling")
+					.increment(1);
+			}
 			return Err(BudgetRefusal::ExceedsCeiling {
 				resource: "worker_working_memory",
 				requested: bytes,
@@ -415,9 +437,11 @@ impl WorkingMemoryBudget {
 			if !has_waiting && state.try_grant(self.ceiling_bytes, tenant, bytes) {
 				let used = state.used_bytes;
 				drop(state);
-				metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
-				metrics::histogram!("aidash_worker_memory_wait_seconds", "reason" => reason)
-					.record(started.elapsed().as_secs_f64());
+				if self.report_metrics {
+					metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
+					metrics::histogram!("aidash_worker_memory_wait_seconds", "reason" => reason)
+						.record(started.elapsed().as_secs_f64());
+				}
 				return Ok(MemoryPermit::new(self.clone(), tenant.to_owned(), bytes));
 			}
 			let id = state.next_waiter_id;
@@ -455,7 +479,9 @@ impl WorkingMemoryBudget {
 					let woke = state.wake_eligible(self.budget.ceiling_bytes);
 					let used = state.used_bytes;
 					drop(state);
-					metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
+					if self.budget.report_metrics {
+						metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
+					}
 					if woke {
 						self.budget.notify.notify_waiters();
 					}
@@ -486,9 +512,11 @@ impl WorkingMemoryBudget {
 					let used = state.used_bytes;
 					drop(state);
 					guard.taken = true;
-					metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
-					metrics::histogram!("aidash_worker_memory_wait_seconds", "reason" => reason)
-						.record(started.elapsed().as_secs_f64());
+					if self.report_metrics {
+						metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
+						metrics::histogram!("aidash_worker_memory_wait_seconds", "reason" => reason)
+							.record(started.elapsed().as_secs_f64());
+					}
 					return Ok(MemoryPermit::new(self.clone(), tenant.to_owned(), bytes));
 				}
 			}
@@ -509,8 +537,10 @@ impl WorkingMemoryBudget {
 			return Ok(());
 		}
 		if target_bytes > self.ceiling_bytes {
-			metrics::counter!("aidash_worker_memory_refusals_total", "reason" => "exceeds_ceiling")
-				.increment(1);
+			if self.report_metrics {
+				metrics::counter!("aidash_worker_memory_refusals_total", "reason" => "exceeds_ceiling")
+					.increment(1);
+			}
 			return Err(BudgetRefusal::ExceedsCeiling {
 				resource: "worker_working_memory",
 				requested: target_bytes,
@@ -529,7 +559,9 @@ impl WorkingMemoryBudget {
 		let woke = state.wake_eligible(self.ceiling_bytes);
 		let used = state.used_bytes;
 		drop(state);
-		metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
+		if self.report_metrics {
+			metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
+		}
 		if woke {
 			self.notify.notify_waiters();
 		}
