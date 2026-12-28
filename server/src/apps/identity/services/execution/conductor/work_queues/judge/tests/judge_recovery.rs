@@ -456,11 +456,14 @@ async fn lost_outcome_notices(
 		.count()
 }
 
+#[derive(Debug)]
 struct RequestRow {
 	is_paid: bool,
 	applied: bool,
 	failed: bool,
 	routed: bool,
+	#[allow(dead_code)]
+	last_error: Option<String>,
 }
 
 async fn only_request(
@@ -469,7 +472,7 @@ async fn only_request(
 	item_task: Uuid,
 ) -> Option<RequestRow> {
 	let mut tx = store.pool.begin(scope).await.unwrap();
-	let rows: Vec<(bool, bool, bool, bool)> = native::query_as(
+	let rows: Vec<(bool, bool, bool, bool, Option<String>)> = native::query_as(
 		&Query::select()
 			.column(Alias::new("is_paid"))
 			.expr_as(Expr::col("applied_at").is_not_null(), Alias::new("applied"))
@@ -478,24 +481,26 @@ async fn only_request(
 				Expr::col("intervention_routed_at").is_not_null(),
 				Alias::new("routed"),
 			)
+			.column(Alias::new("last_error"))
 			.from(Alias::new("card_judge_requests"))
 			.and_where(Expr::col("item_task_id").eq(Expr::value(item_task)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.columns(&["is_paid", "applied", "failed", "routed"])
+	.columns(&["is_paid", "applied", "failed", "routed", "last_error"])
 	.fetch_all(&mut *tx)
 	.await
 	.unwrap();
 	tx.rollback().await.unwrap();
 	assert!(rows.len() <= 1);
-	rows.into_iter()
-		.next()
-		.map(|(is_paid, applied, failed, routed)| RequestRow {
+	rows.into_iter().next().map(
+		|(is_paid, applied, failed, routed, last_error)| RequestRow {
 			is_paid,
 			applied,
 			failed,
 			routed,
-		})
+			last_error,
+		},
+	)
 }
 
 async fn first_execution(
@@ -638,7 +643,7 @@ async fn a_stale_paid_judgment_frees_its_item_for_a_new_generation(
 	let used = only_request(&fed.store, &scope, candidate.item_task_id)
 		.await
 		.unwrap();
-	assert!(used.is_paid && used.applied && !used.failed);
+	assert!(used.is_paid && used.applied && !used.failed, "{used:?}");
 
 	// The spent generation refuses a different judgment instead of losing it,
 	// and the item's next local judgment does not collide with it.
@@ -4232,7 +4237,7 @@ async fn a_paid_verdict_waits_for_the_files_it_rests_on(#[future] database: Data
 	let used = only_request(&fed.store, &scope, candidate.item_task_id)
 		.await
 		.unwrap();
-	assert!(used.is_paid && used.applied && !used.failed);
+	assert!(used.is_paid && used.applied && !used.failed, "{used:?}");
 	let exec = first_execution(&fed.store, &scope, card).await;
 	assert!(exec.judge_until.is_none());
 	assert_ne!(
@@ -4313,7 +4318,7 @@ async fn an_item_is_judged_once_its_files_are_saved(#[future] database: Database
 	evaluate().await;
 	assert_eq!(stub.0.load(Ordering::SeqCst), 1);
 	let used = only_request(&fed.store, &scope, first).await.unwrap();
-	assert!(used.is_paid && used.applied && !used.failed);
+	assert!(used.is_paid && used.applied && !used.failed, "{used:?}");
 	evaluate().await;
 	assert_eq!(stub.0.load(Ordering::SeqCst), 1, "judged once");
 }

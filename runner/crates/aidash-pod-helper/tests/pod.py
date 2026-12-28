@@ -178,11 +178,13 @@ def test_investigation(isolated):
     """Run the supported unittest command against a disposable image."""
     work = root / 'work'
     cache = root / 'var/cache/aidash-packages'
-    for folder in [work, cache, root / 'bin', root / 'tmp']:
+    for folder in [work, cache, root / 'bin', root / 'etc', root / 'tmp']:
         folder.mkdir(parents=True)
     (cache / 'source').write_text('synthetic original')
     (root.parent / 'environment.json').write_text('{"PATH":"/usr/local/bin:/bin"}')
     shutil.copy('/bin/sh', root / 'bin/sh')
+    if Path('/etc/ld.so.cache').exists():
+        shutil.copy('/etc/ld.so.cache', root / 'etc/ld.so.cache')
     for path in ['/lib', '/lib64', '/usr/local/lib']:
         if Path(path).is_dir():
             shutil.copytree(path, root / path[1:], symlinks=True,

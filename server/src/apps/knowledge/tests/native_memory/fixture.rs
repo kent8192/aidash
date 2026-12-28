@@ -223,6 +223,7 @@ async fn setup_endpoint_policy_with_window(
 	let tenant = Tenant::build()
 		.conductor_model(None)
 		.goal_judge_model(None)
+		.judgment_settings(None)
 		.name("acme".to_owned())
 		.label(Some("acme".to_owned()))
 		.personal(false)

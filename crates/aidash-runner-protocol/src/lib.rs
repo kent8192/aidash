@@ -435,7 +435,7 @@ mod investigation_tests {
 			command
 		);
 		request["code"] = json!({"isolated_tests":"cargo","args":["repair"]});
-		assert!(serde_json::from_value::<CommandRequest>(request).is_err());
+		assert!(serde_json::from_value::<CommandRequest>(request.clone()).is_err());
 		request["code"] = json!({"isolated_tests":"unknown"});
 		assert!(serde_json::from_value::<CommandRequest>(request).is_err());
 	}

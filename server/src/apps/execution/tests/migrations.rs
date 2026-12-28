@@ -337,6 +337,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0337_pod_heartbeats"),
 	("execution", "0338_staging_claims"),
 	("execution", "0339_pinned_definition_locks"),
+	("execution", "0340_judgment_layers"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each

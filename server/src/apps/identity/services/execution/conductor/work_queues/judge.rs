@@ -4279,7 +4279,7 @@ async fn run_item_goal_judge(
 			return Ok(None);
 		}
 		let mut held = root.lock().await;
-		judge_step(
+		Box::pin(judge_step(
 			&mut held,
 			f,
 			scope,
@@ -4289,7 +4289,7 @@ async fn run_item_goal_judge(
 			provider,
 			index,
 			None,
-		)
+		))
 		.await
 	})
 	.await
@@ -5848,7 +5848,7 @@ pub(crate) async fn apply_next_card_judge_request(
 							ApplyOutcome::Applied
 						}
 						JudgeRequestOutcome::Verdict { judgment } => {
-							apply_judgment_in_tx(
+							Box::pin(apply_judgment_in_tx(
 								f,
 								scope,
 								access,
@@ -5860,11 +5860,11 @@ pub(crate) async fn apply_next_card_judge_request(
 								manifests,
 								is_paid,
 								requests.as_mut(),
-							)
+							))
 							.await?
 						}
 						JudgeRequestOutcome::Hold { reason } => {
-							apply_judgment_in_tx(
+							Box::pin(apply_judgment_in_tx(
 								f,
 								scope,
 								access,
@@ -5876,11 +5876,11 @@ pub(crate) async fn apply_next_card_judge_request(
 								None,
 								is_paid,
 								requests.as_mut(),
-							)
+							))
 							.await?
 						}
 						JudgeRequestOutcome::Changed => {
-							apply_judgment_in_tx(
+							Box::pin(apply_judgment_in_tx(
 								f,
 								scope,
 								access,
@@ -5892,7 +5892,7 @@ pub(crate) async fn apply_next_card_judge_request(
 								None,
 								is_paid,
 								requests.as_mut(),
-							)
+							))
 							.await?
 						}
 					};
@@ -7184,6 +7184,7 @@ mod tests {
 					update
 						.value(Alias::new("status"), TaskStatus::Running.as_str())
 						.value(Alias::new("owner"), "alice")
+						.value_expr(Alias::new("work_queue_item_task_id"), Expr::col("id"))
 						.and_where(Expr::col("id").eq(Expr::value(tid)));
 				},
 			)
@@ -8029,8 +8030,22 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let reader_run =
-			crate::tenant_roots::local_run(&fed.store, scope, &reader_task, &agent).await;
+		let reader_run = crate::tenant_roots::admitted_run(fed, "acme", &reader_task, &agent).await;
+		let claimed = fed.store.task(scope, reader_task.id).await.unwrap();
+		let reader_owner = claimed
+			.owner
+			.clone()
+			.expect("admitted_run claims the reader task under the qualified worker owner");
+		fed.store
+			.transition(
+				scope,
+				claimed.id,
+				claimed.revision,
+				&reader_owner,
+				TaskStatus::Running,
+			)
+			.await
+			.unwrap();
 		let mut tx = fed.store.pool.begin(scope).await.unwrap();
 		let now = Utc::now();
 		let (appended, _) = saved
