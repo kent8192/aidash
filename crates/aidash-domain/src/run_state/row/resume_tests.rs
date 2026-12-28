@@ -17,6 +17,33 @@ fn raw() -> RawRun {
             "recovery":{"semantic_reason":"retries_exhausted","retry":{"count":3,"at":"2030-01-01T00:00:00Z"},"lease_recoveries":1}}
     })).unwrap()
 }
+#[rstest]
+fn a_plain_pause_releases_its_wait_without_rewriting_pending(mut raw: RawRun) {
+	raw.pending["recovery"] = json!({"retry":null});
+	raw.metadata
+		.causes
+		.wait(WaitKind::Person, "route unavailable", None);
+	let update = raw.resume_update(None).unwrap();
+	assert!(update.pending.is_none());
+	assert_eq!(update.wait, ResumeWait::Clear);
+
+	raw.metadata.control = RunControl::Active;
+	assert_eq!(raw.resume_update(None).unwrap().wait, ResumeWait::Keep);
+}
+
+#[rstest]
+fn a_recovery_rewrite_preserves_a_live_timer_wait(mut raw: RawRun) {
+	raw.metadata.phase = RunPhase::Waiting;
+	raw.pending["data"] = json!({
+		"reason":"timer","wake_at":"2030-01-01T00:00:00Z","resume":{"phase":"READY","data":{}}
+	});
+	raw.metadata
+		.causes
+		.wait(WaitKind::Service, "waiting for a timer", None);
+	let update = raw.resume_update(None).unwrap();
+	assert_eq!(update.pending.unwrap()["data"], raw.pending["data"]);
+	assert_eq!(update.wait, ResumeWait::Keep);
+}
 
 #[rstest]
 fn a_system_pause_over_a_timer_restores_the_timer_in_the_locked_update(mut raw: RawRun) {
@@ -69,11 +96,61 @@ fn manual_semantic_retry_clears_only_its_reason_and_schedule_and_preserves_the_c
 	assert_eq!(raw.control, RunControl::Paused);
 }
 #[rstest]
+#[case::active(RunControl::Active)]
+#[case::cancelled(RunControl::Cancelled)]
+fn a_nonpaused_run_keeps_its_existing_semantic_schedule(
+	mut raw: RawRun,
+	#[case] control: RunControl,
+) {
+	raw.metadata.control = control;
+	assert_eq!(raw.resumed_pending(None).unwrap(), None);
+}
+#[rstest]
+fn a_pause_without_a_semantic_reason_does_not_clear_ordinary_recovery(mut raw: RawRun) {
+	raw.pending["recovery"]
+		.as_object_mut()
+		.unwrap()
+		.remove("semantic_reason");
+	assert_eq!(raw.resumed_pending(None).unwrap(), None);
+}
+#[rstest]
+fn each_manual_retry_starts_a_new_decision_cycle(mut raw: RawRun) {
+	raw.pending["recovery"]["decision_cycle"] = json!(4);
+	let result = raw.resumed_pending(None).unwrap().unwrap();
+	assert_eq!(result["recovery"]["decision_cycle"], json!(5));
+}
+#[rstest]
+fn manual_context_retry_clears_its_typed_reason_and_schedule(mut raw: RawRun) {
+	let recovery = raw.pending["recovery"].as_object_mut().unwrap();
+	recovery.remove("semantic_reason");
+	recovery.insert("context_reason".into(), json!("output_truncated"));
+	let result = raw.resumed_pending(None).unwrap().unwrap();
+	assert_eq!(result["data"], raw.pending["data"]);
+	assert_eq!(
+		result["recovery"],
+		json!({"retry":null,"lease_recoveries":1,"decision_cycle":1})
+	);
+}
+#[rstest]
 fn a_manual_retry_of_a_semantic_pause_names_its_cause(raw: RawRun) {
 	assert_eq!(
 		raw.manual_semantic_retry().unwrap(),
 		Some(crate::semantic::Failure::RetriesExhausted)
 	);
+}
+#[rstest]
+#[case::active(RunControl::Active)]
+#[case::cancelled(RunControl::Cancelled)]
+fn only_a_paused_run_opens_a_retry_cycle(mut raw: RawRun, #[case] control: RunControl) {
+	raw.metadata.control = control;
+	assert_eq!(raw.manual_semantic_retry().unwrap(), None);
+}
+#[rstest]
+fn a_context_pause_does_not_open_a_retry_cycle(mut raw: RawRun) {
+	let recovery = raw.pending["recovery"].as_object_mut().unwrap();
+	recovery.remove("semantic_reason");
+	recovery.insert("context_reason".into(), json!("output_truncated"));
+	assert_eq!(raw.manual_semantic_retry().unwrap(), None);
 }
 #[rstest]
 #[case::unsupported_state("state")]
@@ -200,6 +277,22 @@ fn resuming_forgets_the_paused_call_and_keeps_declined_calls(mut raw: RawRun) {
 	assert!(result["recovery"].get("decision_cycle").is_none());
 }
 #[rstest]
+fn recovery_carries_a_paused_call_and_declined_calls_round_trip() {
+	let recovery: crate::RecoveryState = serde_json::from_value(json!({
+		"paused_call":{"key":"run:1:0","index":0,"replay_safe":false,"tool":"task_delegate","kind":"other_node"},
+		"declined_calls":[{"key":"run:1:2","kind":"agent_configuration"}],
+		"retry":null
+	}))
+	.unwrap();
+	let again: crate::RecoveryState =
+		serde_json::from_value(serde_json::to_value(&recovery).unwrap()).unwrap();
+	assert_eq!(again.paused_call, recovery.paused_call);
+	assert_eq!(again.declined_calls, recovery.declined_calls);
+	let plain: crate::RecoveryState = serde_json::from_value(json!({"retry":null})).unwrap();
+	let wire = serde_json::to_value(&plain).unwrap();
+	assert!(wire.get("paused_call").is_none() && wire.get("declined_calls").is_none());
+}
+#[rstest]
 fn resuming_after_a_node_did_not_answer_gives_a_fresh_set_of_retries(mut raw: RawRun) {
 	let recovery = raw.pending["recovery"].as_object_mut().unwrap();
 	recovery.remove("semantic_reason");
@@ -214,6 +307,18 @@ fn resuming_after_a_node_did_not_answer_gives_a_fresh_set_of_retries(mut raw: Ra
 	assert_eq!(
 		result["recovery"],
 		json!({"retry":null,"lease_recoveries":1})
+	);
+}
+
+#[rstest]
+fn a_resumed_run_keeps_its_media_eviction_boundary(mut raw: RawRun) {
+	let key = crate::media::MediaKey { seq: 2, index: 1 };
+	raw.context["media_replay"] = json!({"left_out_through": key});
+	let context: Context = serde_json::from_value(raw.context.clone()).unwrap();
+	assert_eq!(context.media_replay.left_out_through, Some(key));
+	assert_eq!(
+		raw.resumed_pending(None).unwrap().unwrap()["data"],
+		raw.pending["data"]
 	);
 }
 

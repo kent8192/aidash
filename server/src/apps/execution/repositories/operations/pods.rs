@@ -2270,3 +2270,17 @@ pub(crate) async fn capacity_wait_with_live(
 		},
 	))
 }
+
+#[cfg(test)]
+mod tests {
+	#[test]
+	fn pod_rows_are_selected_by_their_recorded_runtime() {
+		assert_eq!(
+			super::POD_ROWS,
+			format!(
+				"input->>'runtime' = '{}'",
+				aidash_domain::capabilities::operations::POD_RUNTIME
+			)
+		);
+	}
+}

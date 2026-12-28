@@ -47,6 +47,7 @@ impl AcceptErrorHandler for ListenerAcceptFailures {
 mod tests {
 	use super::*;
 	use metrics_exporter_prometheus::PrometheusBuilder;
+	use rstest::rstest;
 
 	#[test]
 	fn each_failed_accept_is_counted_and_retried_after_one_second() {
@@ -68,5 +69,24 @@ mod tests {
 		assert!(recorder.handle().render().lines().any(|line| {
 			line == "aidash_background_service_failures_total{service=\"api listener\"} 2"
 		}));
+	}
+
+	#[rstest]
+	#[case::aborted(io::ErrorKind::ConnectionAborted)]
+	#[case::reset(io::ErrorKind::ConnectionReset)]
+	#[case::refused(io::ErrorKind::ConnectionRefused)]
+	#[case::interrupted(io::ErrorKind::Interrupted)]
+	fn a_connection_error_is_retried_at_once_and_not_counted(#[case] kind: io::ErrorKind) {
+		// Arrange
+		let handler = ListenerAcceptFailures::new("probe listener");
+		let recorder = PrometheusBuilder::new().build_recorder();
+
+		// Act
+		let action =
+			metrics::with_local_recorder(&recorder, || handler.on_error(&io::Error::from(kind)));
+
+		// Assert
+		assert_eq!(action, AcceptErrorAction::RetryAfter(Duration::ZERO));
+		assert!(!recorder.handle().render().contains("probe listener"));
 	}
 }

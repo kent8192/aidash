@@ -445,6 +445,15 @@ async fn recorded_source_revocation_hides_journals_and_pauses_before_provider_io
 	retained_snapshot_revocation(fixture, false).await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn thread_event_revocation_hides_journals_and_pauses_before_provider_io(
+	#[future(awt)]
+	#[from(retained_snapshot_revocation_provider)]
+	fixture: RetainedSnapshotRevocationProvider,
+) {
+	retained_snapshot_revocation(fixture, true).await;
+}
 async fn retained_snapshot_revocation(
 	fixture: RetainedSnapshotRevocationProvider,
 	events_only: bool,

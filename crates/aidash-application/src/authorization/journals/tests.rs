@@ -332,6 +332,51 @@ async fn only_the_current_local_run_is_excluded_from_recursive_membership(
 	);
 }
 #[rstest]
+#[case::absent(json!({}))]
+#[case::malformed(json!({"id":"invalid","run_id":"invalid"}))]
+#[case::non_string(json!({"id":42,"run_id":43}))]
+#[tokio::test]
+async fn malformed_event_references_keep_workspace_events_without_inventing_sources(
+	mut scope: Scope,
+	#[case] data: Value,
+) {
+	let mut snapshot = snapshot();
+	snapshot.events = vec![event("conversation.started", data)];
+	track_snapshot(&mut scope, &snapshot).await.unwrap();
+	assert_eq!(scope.records[0].2.len(), 3);
+	assert!(
+		scope.records[0]
+			.2
+			.contains(&("workspace_events".into(), Uuid::from_u128(1)))
+	);
+}
+#[rstest]
+#[case::local(false)]
+#[case::remote(true)]
+#[tokio::test]
+async fn a_message_run_of_this_thread_stays_a_recorded_source(
+	mut scope: Scope,
+	#[case] remote: bool,
+) {
+	if remote {
+		scope.run = None;
+		scope.grant = Some(Uuid::from_u128(8));
+	}
+	scope.thread_runs = vec![Uuid::from_u128(13)];
+	let mut snapshot = snapshot();
+	snapshot.events = vec![event(
+		"message.created",
+		json!({"id":Uuid::from_u128(5),"run_id":Uuid::from_u128(13)}),
+	)];
+	track_snapshot(&mut scope, &snapshot).await.unwrap();
+	assert_eq!(scope.calls, vec!["runs", "sources_commit"]);
+	assert!(
+		scope.records[0]
+			.2
+			.contains(&("run".into(), Uuid::from_u128(13)))
+	);
+}
+#[rstest]
 #[case::local(false)]
 #[case::remote(true)]
 #[tokio::test]
@@ -386,7 +431,45 @@ async fn message_runs_are_looked_up_once_for_the_whole_page(mut scope: Scope) {
 		.collect();
 	assert_eq!(runs, vec![&("run".to_owned(), Uuid::from_u128(13))]);
 }
+#[rstest]
+#[tokio::test]
+async fn a_task_event_alone_records_the_task_and_completion_message(mut scope: Scope) {
+	let mut snapshot = snapshot();
+	snapshot.messages.clear();
+	snapshot.tasks.clear();
+	snapshot.events = vec![event(
+		"task.completed",
+		json!({
+			"task": {"id": Uuid::from_u128(6)}, "message_id": Uuid::from_u128(15),
+		}),
+	)];
+	track_snapshot(&mut scope, &snapshot).await.unwrap();
+	assert_eq!(
+		scope.records[0].2,
+		vec![
+			("message".into(), Uuid::from_u128(15)),
+			("task".into(), Uuid::from_u128(6)),
+			("workspace_events".into(), snapshot.thread.id),
+		]
+	);
+}
 
+#[rstest]
+#[tokio::test]
+async fn other_events_keep_their_run_without_a_thread_lookup(mut scope: Scope) {
+	let mut snapshot = snapshot();
+	snapshot.events = vec![event(
+		"task.progress",
+		json!({"id":Uuid::from_u128(6),"run_id":Uuid::from_u128(13)}),
+	)];
+	track_snapshot(&mut scope, &snapshot).await.unwrap();
+	assert_eq!(scope.calls, vec!["sources_commit"]);
+	assert!(
+		scope.records[0]
+			.2
+			.contains(&("run".into(), Uuid::from_u128(13)))
+	);
+}
 #[rstest]
 #[tokio::test]
 async fn legacy_message_membership_keeps_every_matching_immutable_row(mut scope: Scope) {
@@ -416,6 +499,58 @@ async fn legacy_message_membership_keeps_every_matching_immutable_row(mut scope:
 			.contains(&("message".into(), Uuid::from_u128(15)))
 	);
 	assert_eq!(scope.records[0].2.len(), 5);
+}
+#[rstest]
+#[tokio::test]
+async fn legacy_message_null_fields_are_forwarded_without_normalization(mut scope: Scope) {
+	let mut snapshot = snapshot();
+	let mut old = event("message.created", json!({"sender":9,"content":null}));
+	old.thread_id = None;
+	snapshot.events = vec![old];
+	track_snapshot(&mut scope, &snapshot).await.unwrap();
+	assert_eq!(scope.lookups, vec![(None, None, None)]);
+}
+#[rstest]
+#[tokio::test]
+async fn thread_open_events_without_a_message_id_do_not_use_legacy_content_matching(
+	mut scope: Scope,
+) {
+	let mut snapshot = snapshot();
+	snapshot.events = vec![event(
+		"message.thread_opened",
+		json!({"sender":"saved","content":"old"}),
+	)];
+	track_snapshot(&mut scope, &snapshot).await.unwrap();
+	assert!(scope.lookups.is_empty());
+	assert_eq!(scope.records[0].2.len(), 3);
+}
+#[rstest]
+#[tokio::test]
+async fn empty_membership_sources_keep_the_existing_commit_boundary(mut scope: Scope) {
+	let mut snapshot = snapshot();
+	snapshot.tasks.clear();
+	snapshot.messages.clear();
+	track_snapshot(&mut scope, &snapshot).await.unwrap();
+	assert_eq!(scope.calls, vec!["sources_commit"]);
+	assert!(scope.records[0].2.is_empty());
+}
+#[rstest]
+#[case::lookup("legacy")]
+#[case::commit("sources_commit")]
+#[tokio::test]
+async fn membership_errors_cannot_return_a_completed_disclosure(
+	mut scope: Scope,
+	#[case] fail: &'static str,
+) {
+	scope.fail = Some(fail);
+	let mut snapshot = snapshot();
+	snapshot.events = vec![event("message.created", json!({}))];
+	let Error::Port(error) = track_snapshot(&mut scope, &snapshot).await.unwrap_err() else {
+		panic!("expected opaque error");
+	};
+	assert!(error.is::<std::io::Error>());
+	assert!(scope.records.is_empty());
+	assert_eq!(scope.calls.last(), Some(&fail));
 }
 #[rstest]
 #[case::policy(true, None)]
@@ -516,6 +651,40 @@ async fn a_denied_grant_source_stops_before_run_dependencies(mut scope: Scope) {
 	);
 	assert!(scope.run_checks.is_empty());
 }
+#[rstest]
+#[tokio::test]
+async fn a_denied_run_dependency_stops_before_later_run_reads(mut scope: Scope) {
+	scope.sources = grant_sources();
+	scope.denied_run = Some(Uuid::from_u128(12));
+	assert!(
+		!grant_reads_visible(&mut scope, Uuid::from_u128(8))
+			.await
+			.unwrap()
+	);
+	assert_eq!(scope.source_checks.len(), 3);
+	assert_eq!(scope.run_checks, vec![Uuid::from_u128(12)]);
+}
+#[rstest]
+#[case::semantic("semantic")]
+#[case::rows("grant_sources")]
+#[case::source_policy("source_policy")]
+#[case::run_reads("run_reads")]
+#[tokio::test]
+async fn grant_adapter_errors_keep_their_opaque_identity(
+	mut scope: Scope,
+	#[case] fail: &'static str,
+) {
+	scope.sources = grant_sources();
+	scope.fail = Some(fail);
+	let Error::Port(error) = grant_reads_visible(&mut scope, Uuid::from_u128(8))
+		.await
+		.unwrap_err()
+	else {
+		panic!("expected opaque error");
+	};
+	assert!(error.is::<std::io::Error>());
+	assert_eq!(scope.calls.last(), Some(&fail));
+}
 
 #[rstest]
 #[case::local(false)]
@@ -569,6 +738,19 @@ async fn empty_child_page_keeps_the_existing_no_commit_boundary_even_with_confli
 		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(scope.calls.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn child_membership_write_failure_cannot_return_success(mut scope: Scope) {
+	scope.fail = Some("sources_commit");
+	let Error::Port(error) = track_tasks(&mut scope, Uuid::from_u128(1), &[Uuid::from_u128(2)])
+		.await
+		.unwrap_err()
+	else {
+		panic!("expected opaque error");
+	};
+	assert!(error.is::<std::io::Error>());
+	assert!(scope.records.is_empty());
 }
 #[rstest]
 #[tokio::test]

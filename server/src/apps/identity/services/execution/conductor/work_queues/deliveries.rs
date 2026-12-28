@@ -1377,6 +1377,44 @@ pub(crate) async fn remote_read(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use aidash_domain::topology::work_queue::QueueEvent;
+
+	#[test]
+	fn legacy_read_requires_one_intact_path_and_cannot_turn_into_acceptance() {
+		let mut exec = ItemExecution::new("page", BTreeSet::from(["reader".to_owned()]));
+		exec.phase = ItemPhase::Completed;
+		for (operation, from, to, id) in [
+			("ask", "reader", "reviewer", Some("a")),
+			("work_return", "reviewer", "reader", Some("a")),
+			("pass", "reader", "collector", None),
+			("complete", "", "", None),
+			("deliver", "", "collector", None),
+		] {
+			exec.history.push(QueueEvent {
+				seq: exec.history.len() as u64 + 1,
+				operation: operation.into(),
+				from: Some(from.into()),
+				to: Some(to.into()),
+				request_id: id.map(str::to_owned),
+				..QueueEvent::default()
+			});
+		}
+		let status = |item: &ItemExecution| {
+			Delivery::legacy("collector".into(), legacy_requests(item, "collector"))
+				.evidence(&item.history)
+				.status
+		};
+		assert_eq!(status(&exec), EvidenceStatus::Verified);
+		assert!(exec.deliveries.is_empty());
+		let mut missing = exec.clone();
+		missing.history.remove(1);
+		assert_eq!(status(&missing), EvidenceStatus::Unverifiable);
+		let mut revised = exec.clone();
+		revised.judge_not_yet_attempts = 1;
+		assert_eq!(status(&revised), EvidenceStatus::Unverifiable);
+		exec.history[1].request_id = Some("sibling".into());
+		assert_eq!(status(&exec), EvidenceStatus::Unverifiable);
+	}
 
 	#[test]
 	fn acknowledge_node_clears_outbox_wait_and_records_deliver_event_once() {

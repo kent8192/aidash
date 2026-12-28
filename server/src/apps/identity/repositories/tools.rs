@@ -770,6 +770,50 @@ mod tests {
 	}
 
 	#[test]
+	fn draining_member_retains_allowance_and_pinned_routes_even_after_item_completes() {
+		let v1 = doc_v1();
+		let v2 = doc_v2();
+		let mut saved = saved_from(v2.clone(), 2);
+
+		let collector_task = Uuid::new_v4();
+		let collector_run = Uuid::new_v4();
+		let collector_allowance = allowance(&["ocr_export"], &["secret_a"]);
+		let collector_member: crate::authorization::execution::conductor::teams::Member =
+			serde_json::from_value(json!({
+				"task": collector_task,
+				"run": collector_run,
+				"allowance": collector_allowance,
+				"agent": {"id": "collector", "version": "1.0.0"},
+			}))
+			.unwrap();
+		saved
+			.runtime
+			.draining_members
+			.insert("collector".into(), collector_member);
+
+		let slot: QueuedSlot = queued_slots(&v2).into_iter().next().unwrap();
+		let mut q_rt = WorkQueueRuntime::new("pages", Some(2), slot);
+		let mut exec = ItemExecution::new("p1", BTreeSet::from(["reader".into()]));
+		fixtures::start(&mut exec, fixtures::pin(&v1));
+		exec.phase = ItemPhase::Completed;
+		q_rt.executions.insert("p1".into(), exec);
+		saved.runtime.queues.insert("pages".into(), q_rt);
+
+		let (resolved_allowance, routed, _) = resolve_conducted_authority(
+			&saved,
+			collector_run,
+			collector_task,
+			Allowance::default(),
+			false,
+		);
+		assert_eq!(resolved_allowance, collector_allowance);
+		let tools = routed.expect("draining member gets routed tools");
+		assert!(tools.contains(&"pass"));
+		assert!(tools.contains(&"work_return"));
+		assert!(!tools.contains(&"queue_enqueue"));
+	}
+
+	#[test]
 	fn draining_member_replaced_with_same_id_keeps_its_own_allowance_and_pinned_routes() {
 		let v1 = doc_v1();
 		let v2 = doc_v2();
@@ -1028,6 +1072,212 @@ mod tests {
 		assert!(!collector_tools.contains(&"queue_wave_read"));
 		assert!(!collector_tools.contains(&"queue_enqueue"));
 		assert!(collector_shape.unwrap().confirms_named_result);
+	}
+
+	#[test]
+	fn resolve_conducted_authority_retains_request_id_for_migrated_open_asks() {
+		use aidash_domain::topology::{
+			ALL_PARTICIPANTS,
+			migration::{Destination, Mapping, Plan},
+			parse,
+			team::Work,
+		};
+
+		let before = parse(
+			&json!({
+				"participants": [
+					{"id": "entry_a", "agent": "worker@1", "why": "first asker"},
+					{"id": "entry_b", "agent": "worker@1", "why": "second asker"},
+					{"id": "specialist", "agent": "worker@1", "why": "initial ask target"}
+				],
+				"threads": [
+					{
+						"id": "ask_a",
+						"participants": ["entry_a", "specialist"],
+						"writers": ["entry_a"],
+						"ask": [["entry_a", "specialist"]],
+						"pass": [],
+						"why": "entry_a asks specialist."
+					},
+					{
+						"id": "ask_b",
+						"participants": ["entry_b", "specialist"],
+						"writers": ["entry_b"],
+						"ask": [["entry_b", "specialist"]],
+						"pass": [],
+						"why": "entry_b asks specialist."
+					}
+				],
+				"entry_points": ["entry_a", "entry_b"],
+				"exit_points": ["entry_a", "entry_b"],
+				"why_entry_exit": "standard"
+			})
+			.to_string(),
+			&ALL_PARTICIPANTS,
+		)
+		.unwrap();
+
+		let mut work = Work::default();
+		work.handoff(&before, "Start work").unwrap();
+		work.ask_request(
+			&before,
+			"entry_a",
+			"ask_a",
+			"specialist",
+			"Question A",
+			"req-a",
+		)
+		.unwrap();
+		work.ask_request(
+			&before,
+			"entry_b",
+			"ask_b",
+			"specialist",
+			"Question B",
+			"req-b",
+		)
+		.unwrap();
+		let specialist_pieces: Vec<String> = work
+			.pieces()
+			.into_iter()
+			.filter(|piece| piece.holder == "specialist")
+			.map(|piece| piece.id)
+			.collect();
+		assert_eq!(specialist_pieces.len(), 2);
+
+		// Post-migration Topology adds `migrated_holder` with NO incoming Ask or Pass route,
+		// while retaining the original Ask Threads for the two open Ask pieces (ADR 0213).
+		let after = parse(
+			&json!({
+				"participants": [
+					{"id": "entry_a", "agent": "worker@1", "why": "first asker"},
+					{"id": "entry_b", "agent": "worker@1", "why": "second asker"},
+					{"id": "specialist", "agent": "worker@1", "why": "original target"},
+					{"id": "migrated_holder", "agent": "worker@1", "why": "receives migrated asks"}
+				],
+				"threads": [
+					{
+						"id": "ask_a",
+						"participants": ["entry_a", "specialist"],
+						"writers": ["entry_a"],
+						"ask": [["entry_a", "specialist"]],
+						"pass": [],
+						"why": "retained ask thread a."
+					},
+					{
+						"id": "ask_b",
+						"participants": ["entry_b", "specialist"],
+						"writers": ["entry_b"],
+						"ask": [["entry_b", "specialist"]],
+						"pass": [],
+						"why": "retained ask thread b."
+					}
+				],
+				"entry_points": ["entry_a", "entry_b", "migrated_holder"],
+				"exit_points": ["entry_a", "entry_b", "migrated_holder"],
+				"why_entry_exit": "standard"
+			})
+			.to_string(),
+			&ALL_PARTICIPANTS,
+		)
+		.unwrap();
+
+		work.migrate(
+			&after,
+			&Plan {
+				id: "mig-asks".into(),
+				reason: "Move open asks".into(),
+				evidence: "test".into(),
+				mappings: specialist_pieces
+					.iter()
+					.map(|source| Mapping {
+						sources: vec![source.clone()],
+						select_holder: None,
+						destinations: vec![Destination {
+							holder: "migrated_holder".into(),
+							instruction: "Answer migrated ask".into(),
+							units: vec![],
+						}],
+						units: vec![],
+						overlap_reason: None,
+						retire_reason: None,
+					})
+					.collect(),
+			},
+		)
+		.unwrap();
+
+		// Topology alone reports `can_be_asked = false`, but live Work still holds both open Asks.
+		assert!(
+			!aidash_domain::topology::team::tool_shape(&after, "migrated_holder", false)
+				.can_be_asked
+		);
+		assert!(work.has_open_ask("migrated_holder"));
+
+		let holder_run = Uuid::new_v4();
+		let holder_task = Uuid::new_v4();
+		let mut saved: Saved = serde_json::from_value(json!({
+			"document": after,
+			"revision": 2,
+			"subnode": null,
+			"runtime": {
+				"members": {
+					"migrated_holder": {
+						"task": holder_task,
+						"run": holder_run,
+						"allowance": allowance(&[], &[]),
+						"agent": {"id": "worker", "version": "1.0.0"}
+					}
+				},
+				"links": {},
+				"work": work
+			}
+		}))
+		.unwrap();
+
+		let (_, routed, shape) = resolve_conducted_authority(
+			&saved,
+			holder_run,
+			holder_task,
+			Allowance::default(),
+			false,
+		);
+		assert!(routed.unwrap().contains(&"work_return"));
+		let shape = shape.unwrap();
+		assert!(
+			shape.can_be_asked,
+			"migrated holder with open keyed Asks must keep can_be_asked"
+		);
+
+		let builtins = aidash_application::tools::builtins();
+		let narrowed = aidash_application::tools::narrow_team_specification(
+			builtins["work_return"].specification(),
+			Some(shape),
+		);
+		assert!(
+			narrowed.parameters["properties"]
+				.get("request_id")
+				.is_some(),
+			"narrowed work_return must retain request_id for migrated keyed Asks: {}",
+			narrowed.parameters
+		);
+
+		// Confirm both migrated keyed Asks answer distinctly through Work::answer_request.
+		assert!(
+			saved
+				.runtime
+				.work
+				.answer_request(&saved.document, "migrated_holder", "req-a", "Answer A")
+				.is_ok()
+		);
+		assert!(
+			saved
+				.runtime
+				.work
+				.answer_request(&saved.document, "migrated_holder", "req-b", "Answer B")
+				.is_ok()
+		);
+		assert!(!saved.runtime.work.has_open_ask("migrated_holder"));
 	}
 
 	#[test]

@@ -1028,6 +1028,18 @@ mod tests {
 	}
 
 	#[test]
+	fn attachment_wire_format_stays_name_and_bytes_only() {
+		let attachment = Attachment {
+			name: "summary.md".into(),
+			bytes: 42,
+		};
+		assert_eq!(
+			serde_json::to_value(&attachment).unwrap(),
+			json!({"name": "summary.md", "bytes": 42})
+		);
+	}
+
+	#[test]
 	fn progress_fingerprint_ignores_timestamps_and_repeated_failures_but_tracks_attachment_digest()
 	{
 		let earlier = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
@@ -1116,6 +1128,85 @@ mod tests {
 			submitted_content: "draft",
 		});
 		assert_ne!(val1, val2);
+	}
+
+	#[test]
+	fn changed_paths_fit_deliverable_block_and_affect_fingerprints() {
+		let evidence = Evidence {
+			changed_paths: (0..120)
+				.map(|i| ChangedPath {
+					path: format!("src/very/long/module/path/number_{i}/implementation.rs"),
+					change: PathChangeKind::Modified,
+					added_lines: Some(10),
+					deleted_lines: Some(2),
+					byte_delta: Some(42),
+				})
+				.collect(),
+			omitted_changed_paths: 5,
+			..Default::default()
+		};
+		let block = evidence.deliverable_block().unwrap();
+		assert!(serde_json::to_vec(&block).unwrap().len() <= 16 * 1024);
+		assert_eq!(block["omitted_changed_paths"], 5);
+		assert!(block["changed_paths"].as_array().unwrap().len() < 120);
+		assert!(block["and_more"].as_str().is_some());
+
+		let mut modified_evidence = Evidence {
+			changed_paths: vec![ChangedPath {
+				path: "src/lib.rs".into(),
+				change: PathChangeKind::Added,
+				added_lines: None,
+				deleted_lines: None,
+				byte_delta: Some(12),
+			}],
+			omitted_changed_paths: 0,
+			..Default::default()
+		};
+		let fp_added = ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
+			evidence: Some(&modified_evidence),
+			attachment_digests: &[],
+			..Default::default()
+		});
+		modified_evidence.changed_paths[0].byte_delta = Some(99);
+		let fp_edited = ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
+			evidence: Some(&modified_evidence),
+			attachment_digests: &[],
+			..Default::default()
+		});
+		assert_ne!(fp_added, fp_edited);
+
+		// Same byte_delta with a different observed content digest must still
+		// advance the progress fingerprint even though the summary is identical.
+		let mut same_size_a = Evidence {
+			changed_paths: vec![ChangedPath {
+				path: "src/lib.rs".into(),
+				change: PathChangeKind::Modified,
+				added_lines: None,
+				deleted_lines: None,
+				byte_delta: Some(0),
+			}],
+			omitted_changed_paths: 0,
+			changed_path_digests: BTreeMap::from([(
+				"src/lib.rs".into(),
+				(Some("a".repeat(64)), Some("b".repeat(64))),
+			)]),
+			..Default::default()
+		};
+		let fp_same_size_a = ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
+			evidence: Some(&same_size_a),
+			attachment_digests: &[],
+			..Default::default()
+		});
+		same_size_a.changed_path_digests.insert(
+			"src/lib.rs".into(),
+			(Some("a".repeat(64)), Some("c".repeat(64))),
+		);
+		let fp_same_size_b = ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
+			evidence: Some(&same_size_a),
+			attachment_digests: &[],
+			..Default::default()
+		});
+		assert_ne!(fp_same_size_a, fp_same_size_b);
 	}
 }
 

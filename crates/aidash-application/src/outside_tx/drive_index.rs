@@ -80,3 +80,26 @@ pub async fn with_single_send<T>(work: impl AsyncFnOnce(DrivePersonalIndexSend) 
 	};
 	work(token).await
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn single_use_token_allows_one_consume_and_rejects_reuse() {
+		let used = Arc::new(AtomicBool::new(false));
+		let first = DrivePersonalIndexSend {
+			used: Arc::clone(&used),
+			_not_sync: PhantomData,
+		};
+		let second = DrivePersonalIndexSend {
+			used,
+			_not_sync: PhantomData,
+		};
+		first.consume();
+		let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			second.consume();
+		}));
+		assert!(panic.is_err());
+	}
+}

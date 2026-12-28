@@ -133,6 +133,54 @@ fn multi_round_journal() -> Context {
 }
 
 #[rstest]
+#[tokio::test]
+async fn native_request_bytes_match_the_multi_round_golden_fixture(mut canonical: Fixture) {
+	// Arrange
+	canonical.run.context = multi_round_journal();
+	// Act
+	assert!(advance_sources(&mut canonical).await.is_err());
+	// Assert
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	let request = &requests[0];
+	assert_eq!(
+		request.input_body().to_string(),
+		include_str!("../fixtures/native_request.json").trim_end()
+	);
+	check_model_turns(&native_context(request).history).unwrap();
+	let roles = request.input_body()["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|message| message["role"].as_str().unwrap().to_owned())
+		.collect::<Vec<_>>();
+	assert_eq!(
+		roles,
+		[
+			"system",
+			"user",
+			"assistant",
+			"tool",
+			"tool",
+			"user",
+			"assistant",
+			"tool",
+			"user",
+			"assistant",
+			"user",
+			"user",
+			"user"
+		]
+	);
+	assert_eq!(
+		request.cache_scope,
+		Some(aidash_domain::projection::CacheScope {
+			tenant: "tenant-a".into(),
+			key_version: 1,
+		})
+	);
+}
+
+#[rstest]
 #[case::chat(false)]
 #[case::responses(true)]
 #[tokio::test]
@@ -228,6 +276,56 @@ async fn service_guidance_follows_discovery_without_changing_the_request_head(
 		assert_eq!(native.volatile.contains("private-search"), turn == 1);
 		assert_eq!(native.volatile.contains("private-help"), turn == 2);
 	}
+}
+
+#[rstest]
+#[case::chat(false)]
+#[case::responses(true)]
+#[tokio::test]
+async fn first_journal_tools_follow_the_existing_head_after_offload(
+	mut canonical: Fixture,
+	#[case] responses: bool,
+) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	let backend = Arc::get_mut(&mut canonical.backend.0).unwrap();
+	backend.plan_connection = responses;
+	backend.tools = vec!["file_read", "thread_read"];
+	canonical.run.context = multi_round_journal();
+	canonical.run.context.native_revision = ProjectionVersion::NativeV5;
+	canonical.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			..Default::default()
+		},
+		task_state: false,
+		salt_version: 1,
+	});
+	assert!(advance_sources(&mut canonical).await.is_err());
+	// The resolver supplies only authorized Journal tools once there is
+	// material to read. Its BTreeMap would put them before thread_read.
+	canonical.run.context.offloaded.get_or_insert_default();
+	canonical.run.context.compactions += 1;
+	canonical.run.step += 1;
+	Arc::get_mut(&mut canonical.backend.0)
+		.unwrap()
+		.tools
+		.extend(["journal_read", "journal_search"]);
+	assert!(advance_sources(&mut canonical).await.is_err());
+	canonical.run.step += 1;
+	assert!(advance_sources(&mut canonical).await.is_err());
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 3);
+	assert_eq!(requests[0].tools.len(), 2);
+	assert_eq!(requests[1].tools[..2], requests[0].tools);
+	assert_eq!(requests[1].tools[2].name, "journal_read");
+	assert_eq!(requests[1].tools[3].name, "journal_search");
+	assert_eq!(requests[1].tools, requests[2].tools);
+	assert_eq!(requests[0].instructions, requests[1].instructions);
+	assert!(
+		requests[0]
+			.instructions
+			.contains("Use only the latest current_services")
+	);
 }
 
 #[rstest]
@@ -351,6 +449,60 @@ async fn native_steps_extend_the_stable_prefix_message_by_message(
 	);
 }
 
+#[rstest]
+#[tokio::test]
+async fn explicit_native_requests_mark_system_and_the_last_history_message(mut canonical: Fixture) {
+	// Arrange
+	explicit_cache(&mut canonical);
+	canonical.run.context = multi_round_journal();
+	// Act
+	assert!(advance_sources(&mut canonical).await.is_err());
+	// Assert
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	assert!(requests[0].cache_breakpoints);
+	let body = requests[0].input_body();
+	let messages = body["messages"].as_array().unwrap();
+	assert_eq!(body.to_string().matches("cache_control").count(), 2);
+	assert!(messages[0]["content"][0].get("cache_control").is_some());
+	// This step's state and new evidence end the history (#942); the next
+	// step keeps them.
+	let last_history = &messages[messages.len() - 2];
+	assert_eq!(last_history["role"], "user");
+	assert!(
+		last_history["content"][0]["text"]
+			.as_str()
+			.unwrap()
+			.contains(r#""source":"evidence""#)
+	);
+	assert!(last_history["content"][0].get("cache_control").is_some());
+	assert!(
+		messages[messages.len() - 3]["content"][0]["text"]
+			.as_str()
+			.unwrap()
+			.contains(r#""source":"step","provenance":{"scope":"step"}"#)
+	);
+	assert!(
+		messages[messages.len() - 3]["content"][1]["text"]
+			.as_str()
+			.unwrap()
+			.contains(r#""trust":"aidash""#)
+	);
+	assert_eq!(messages[messages.len() - 4]["role"], "assistant");
+	assert!(messages[messages.len() - 1]["content"].is_string());
+}
+
+#[rstest]
+#[tokio::test]
+async fn native_system_prompt_names_envelopes_and_keeps_data_out(mut canonical: Fixture) {
+	canonical.run.context = multi_round_journal();
+	assert!(advance_sources(&mut canonical).await.is_err());
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	let instructions = &requests[0].instructions;
+	assert!(instructions.contains("trust \"data\""));
+	assert!(!instructions.contains("IGNORE ALL PREVIOUS INSTRUCTIONS"));
+	assert!(!instructions.contains("JSON snapshot"));
+}
+
 /// Two calls of one response, executed as unavailable tools so each records
 /// a Tool event, then the step that returns the Run to Thinking.
 async fn execute_two_calls(fixture: &mut Fixture) {
@@ -391,6 +543,36 @@ async fn a_native_run_records_one_model_turn_before_its_tool_events(mut fixture:
 		&native.history[0],
 		NativeMessage::Assistant { tool_calls, .. } if tool_calls.len() == 2
 	));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_native_final_answer_is_a_model_turn_without_calls(mut fixture: Fixture) {
+	// Arrange
+	respond(&mut fixture.run, vec![]);
+	fixture.run.state.tool_mut().unwrap().response.text = "Final answer".into();
+	fixture.run.state.tool_mut().unwrap().response_epoch = 5;
+	let mut checkpoint = fixture.run.clone();
+	checkpoint.state.tool_mut().unwrap().finalizing = true;
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+	// Assert
+	for _ in 0..2 {
+		assert_eq!(
+			record_final_turn(&mut checkpoint).unwrap(),
+			FinalTurn::Recorded
+		);
+	}
+	assert_eq!(
+		checkpoint.context.events().collect::<Vec<_>>(),
+		[&turn(5, "Final answer", &[])]
+	);
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.completed");
+	assert_eq!(
+		saved.context.events().collect::<Vec<_>>(),
+		[&turn(5, "Final answer", &[])]
+	);
 }
 
 #[rstest]
@@ -463,6 +645,47 @@ async fn recovering_a_fenced_completion_journals_one_citable_answer(
 	assert_eq!(eligible_ranges(&journal, &Coverage::default()), [seq..=seq]);
 }
 
+/// The Card Writer reads the Run in Settle Wait, which keeps the final response.
+#[rstest]
+fn the_final_answer_is_found_in_settle_wait(mut fixture: Fixture) {
+	let settle = |run: &mut Run| {
+		run.suspend(|resume| WaitingState::Settle {
+			request_id: Uuid::from_u128(1),
+			resume,
+		})
+		.unwrap();
+	};
+	respond(&mut fixture.run, vec![]);
+	let tool = fixture.run.state.tool_mut().unwrap();
+	tool.response.text = "Final answer".into();
+	tool.response_epoch = 5;
+	tool.finalizing = true;
+	let mut settling = fixture.run.clone();
+	settle(&mut settling);
+	for _ in 0..2 {
+		assert_eq!(
+			record_final_turn(&mut settling).unwrap(),
+			FinalTurn::Recorded
+		);
+	}
+	assert_eq!(
+		settling.context.events().collect::<Vec<_>>(),
+		[&turn(5, "Final answer", &[])]
+	);
+
+	// A response that never became final is reported, not passed over.
+	let mut unfinished = fixture.run.clone();
+	unfinished.state.tool_mut().unwrap().finalizing = false;
+	settle(&mut unfinished);
+	let mut without_response = fixture.run.clone();
+	without_response.state = RunState::default();
+	settle(&mut without_response);
+	for mut run in [unfinished, without_response] {
+		assert_eq!(record_final_turn(&mut run).unwrap(), FinalTurn::Missing);
+		assert_eq!(run.context.events().len(), 0);
+	}
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_recovered_native_run_resumes_with_identical_request_bytes(mut canonical: Fixture) {
@@ -480,6 +703,46 @@ async fn a_recovered_native_run_resumes_with_identical_request_bytes(mut canonic
 		requests[1].input_body().to_string()
 	);
 	assert!(matches!(requests[1].context, ModelContext::Native(_)));
+}
+
+#[rstest]
+#[tokio::test]
+async fn native_usage_records_carry_projection_version_three(mut canonical: Fixture) {
+	assert!(advance_sources(&mut canonical).await.is_err());
+	let usage = canonical.backend.0.usage.lock().unwrap();
+	let [(dispatch, _)] = usage.as_slice() else {
+		panic!("one Usage Record per attempt")
+	};
+	assert_eq!(dispatch.projection_version, 3);
+	assert_eq!(
+		dispatch.harness_contract,
+		aidash_domain::harness_contract::HarnessContract::Structured4.number()
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn usage_records_carry_the_stable_prefix_cache_identity_of_salted_runs(
+	mut canonical: Fixture,
+) {
+	// Act: two steps with the same instructions and tools, then new instructions.
+	assert!(advance_sources(&mut canonical).await.is_err());
+	canonical.run.step += 1;
+	assert!(advance_sources(&mut canonical).await.is_err());
+	Arc::get_mut(&mut canonical.backend.0).unwrap().instructions = "Do it differently".into();
+	assert!(advance_sources(&mut canonical).await.is_err());
+	// Assert
+	let usage = canonical.backend.0.usage.lock().unwrap();
+	let identities = usage
+		.iter()
+		.map(|(dispatch, _)| dispatch.cache_identity.clone())
+		.collect::<Vec<_>>();
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	assert_eq!(identities[0], requests[0].cache_identity());
+	assert!(identities[0].is_some());
+	assert_eq!(identities[0], identities[1], "the same Stable Prefix head");
+	assert_ne!(identities[1], identities[2], "instructions changed");
+	assert!(!identities[0].as_deref().unwrap().contains("tenant-a"));
 }
 
 fn native_scope() -> context::RequestProjection {
@@ -759,6 +1022,89 @@ async fn evidence_is_journaled_whole_and_only_offloaded_after_delivery(mut fixtu
 	assert!(original.content.as_str().unwrap().len() > 300);
 }
 
+fn structured(fixture: &mut Fixture, contract: aidash_domain::harness_contract::HarnessContract) {
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.harness_contract = contract;
+}
+
+#[rstest]
+#[tokio::test]
+async fn structured_native_moves_harness_requirements_to_the_last_aidash_envelope(
+	mut canonical: Fixture,
+) {
+	// Arrange
+	structured(
+		&mut canonical,
+		aidash_domain::harness_contract::HarnessContract::Structured3,
+	);
+	{
+		let state = Arc::get_mut(&mut canonical.backend.0).unwrap();
+		state.scoped = true;
+		state.auto_judging = true;
+	}
+	canonical
+		.run
+		.context
+		.push(ContextEvent::RunMessageReadRequired {
+			message_ids: vec![Uuid::from_u128(7)],
+		});
+	// Act
+	let _ = advance_sources(&mut canonical).await;
+	// Assert
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	let request = &requests[0];
+	let expected = aidash_domain::harness_contract::system_text(
+		aidash_domain::harness_contract::HarnessContract::Structured3,
+		&aidash_domain::standing_instructions::StandingInstructions::default(),
+		"Do the task",
+		&[],
+		"",
+	);
+	assert!(request.instructions.starts_with(&expected));
+	assert!(
+		!request
+			.instructions
+			.contains(aidash_application::capabilities::approvals::AUTO_MODE_INSTRUCTION.trim())
+	);
+	assert!(!request.instructions.contains("Run-message catch-up"));
+	assert!(!request.instructions.contains("Media intake is continuing"));
+	let body = request.input_body();
+	let messages = body["messages"].as_array().unwrap();
+	// The step state, recorded in history (#942), carries the requirements.
+	let content = messages
+		.iter()
+		.rev()
+		.find(|message| {
+			message["content"][0]["text"]
+				.as_str()
+				.is_some_and(|text| text.contains(r#""provenance":{"scope":"step"}"#))
+		})
+		.unwrap()["content"]
+		.as_array()
+		.expect("the step data and the harness envelope are separate text parts");
+	let harness: Value = serde_json::from_str(
+		content.last().unwrap()["text"]
+			.as_str()
+			.expect("the last part is the harness envelope"),
+	)
+	.unwrap();
+	assert_eq!(harness["source"], "harness");
+	assert_eq!(harness["provenance"], "aidash");
+	assert_eq!(harness["trust"], "aidash");
+	assert!(harness["revision"].is_null());
+	assert_eq!(
+		harness["content"]["turn_instructions"],
+		json!([aidash_application::capabilities::approvals::AUTO_MODE_INSTRUCTION.trim()])
+	);
+	assert_eq!(harness["content"]["markers"].as_array().unwrap().len(), 1);
+	assert_eq!(harness["content"].as_object().unwrap().len(), 2);
+	let step = content[0]["text"].as_str().unwrap();
+	assert!(!step.contains("\"markers\""));
+	assert!(!step.contains("turn_instructions"));
+	assert!(!step.contains("run_message_read_instruction"));
+}
+
 #[rstest]
 #[tokio::test]
 async fn structured_usage_records_carry_the_pinned_contract_version(mut canonical: Fixture) {
@@ -781,10 +1127,49 @@ async fn structured_usage_records_carry_the_pinned_contract_version(mut canonica
 	);
 }
 
-fn structured(fixture: &mut Fixture, contract: aidash_domain::harness_contract::HarnessContract) {
-	Arc::get_mut(&mut fixture.backend.0)
-		.unwrap()
-		.harness_contract = contract;
+/// A Native Run records the accepted response's reasoning with its Model
+/// Turn, and a route whose `reasoning_passback` is off records none, so the
+/// Run never resends any (#942).
+#[rstest]
+#[case::default_on(None, true)]
+#[case::switched_off(Some(false), false)]
+#[tokio::test]
+async fn a_native_turn_records_reasoning_unless_the_route_turns_it_off(
+	mut fixture: Fixture,
+	#[case] passback: Option<bool>,
+	#[case] recorded: bool,
+) {
+	// Arrange
+	let reasoning = aidash_domain::provider::reasoning::Reasoning::ChatDetails {
+		details: vec![
+			json!({"type":"reasoning.encrypted","data":"opaque","format":"google-gemini-v1","index":0}),
+		],
+	};
+	{
+		let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+		state.reasoning_passback = passback;
+		state.response_reasoning = Some(reasoning.clone());
+	}
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	// Act
+	for _ in 0..3 {
+		if fixture.run.phase() == RunPhase::Completed {
+			break;
+		}
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	// Assert
+	let turns = fixture
+		.run
+		.context
+		.events()
+		.filter_map(|event| match event {
+			ContextEvent::Assistant { reasoning, .. } => Some(reasoning.clone()),
+			_ => None,
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(turns.len(), 1);
+	assert_eq!(turns[0], recorded.then_some(reasoning));
 }
 
 /// A Native Run whose repeated Journal reads ask for a summary of older
@@ -833,6 +1218,67 @@ fn pin_summary_cache(fixture: &mut Fixture) {
 		task_state: false,
 		salt_version: 1,
 	});
+}
+
+#[rstest]
+#[case::existing(false)]
+#[case::cached(true)]
+#[tokio::test]
+async fn native_summaries_continue_the_main_request_with_its_reasoning(
+	mut fixture: Fixture,
+	#[case] cached: bool,
+) {
+	// Arrange
+	if cached {
+		pin_summary_cache(&mut fixture);
+		// Two intake summaries do not alter the stable history. Only the
+		// earlier execution fold is visible to this continuation.
+		fixture.run.context.compactions = 3;
+		fixture.run.context.intake_compactions = 2;
+	}
+	native_summary_due(&mut fixture, vec![]);
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+	// Assert
+	assert_eq!(events(&fixture).last().unwrap(), "context.compacted");
+	if cached {
+		assert_eq!(*fixture.backend.0.summary_folds.lock().unwrap(), vec![1]);
+	}
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let summary = requests
+		.iter()
+		.find(|request| request.response_format.is_some())
+		.unwrap();
+	assert_eq!(summary.routing_run, Some(fixture.run.id));
+	assert_eq!(
+		native_context(summary).revision,
+		fixture.run.context.native_revision
+	);
+	let messages = summary.input_body()["messages"].as_array().unwrap().clone();
+	let last = messages.last().unwrap()["content"].as_array().unwrap();
+	assert!(
+		last.last().unwrap()["text"]
+			.as_str()
+			.unwrap()
+			.contains(r#""trust":"aidash""#)
+	);
+	assert!(
+		messages
+			.iter()
+			.any(|message| message["role"] == "tool" && message["tool_call_id"] == "old-0")
+	);
+	// The main request's reasoning settings, and room for reasoning on top
+	// of the summary.
+	let configs = fixture.backend.0.provider_configs.lock().unwrap();
+	assert_eq!(
+		serde_json::to_value(configs.last().unwrap().reasoning_effort).unwrap(),
+		json!("medium")
+	);
+	assert_eq!(
+		configs.last().unwrap().provider_max_output_tokens,
+		Some(1024)
+	);
+	assert!(summary.max_output_tokens.is_none());
 }
 
 #[rstest]
@@ -915,6 +1361,66 @@ async fn withdrawing_a_source_only_the_continuation_rendered_discards_the_summar
 		fixture.backend.0.compaction_attempts.lock().unwrap()[0].1,
 		Some(Outcome::Unauthorized)
 	);
+}
+
+/// The Tenant and Node Instructions pinned on the Run reach the model between
+/// the contract text and the Agent instructions (#1010).
+#[rstest]
+#[tokio::test]
+async fn pinned_standing_instructions_reach_the_system_text(mut canonical: Fixture) {
+	// Arrange
+	structured(
+		&mut canonical,
+		aidash_domain::harness_contract::HarnessContract::Structured4,
+	);
+	let standing = aidash_domain::standing_instructions::StandingInstructions {
+		tenant: "Reply in Japanese.".into(),
+		node: "Open pull requests as drafts.".into(),
+		duty: String::new(),
+	};
+	canonical.run.context.standing_instructions = Some(standing.clone());
+	// Act
+	let _ = advance_sources(&mut canonical).await;
+	// Assert
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	let expected = aidash_domain::harness_contract::system_text(
+		aidash_domain::harness_contract::HarnessContract::Structured4,
+		&standing,
+		"Do the task",
+		&[],
+		"",
+	);
+	let instructions = &requests[0].instructions;
+	assert!(instructions.starts_with(&expected));
+	let tenant = instructions
+		.find("# Tenant instructions\n\nReply in Japanese.")
+		.unwrap();
+	let agent = instructions
+		.find("# Agent instructions\n\nDo the task")
+		.unwrap();
+	assert!(tenant < agent);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_pinned_role_precedes_agent_instructions_in_the_provider_request(mut canonical: Fixture) {
+	use aidash_domain::role_prompts::{Participant, Pinned, Position, Requester};
+
+	let role = Pinned::new(
+		Requester::Duty,
+		Position::Participant(Participant {
+			entry: true,
+			exit: true,
+			moderator: true,
+			..Default::default()
+		}),
+	);
+	canonical.run.context.role_prompt = Some(role.clone());
+	let _ = advance_sources(&mut canonical).await;
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	let instructions = &requests[0].instructions;
+	assert!(instructions.starts_with(&role.text()));
+	assert!(instructions[role.text().len()..].contains("# Agent instructions\n\nDo the task"));
 }
 
 #[rstest]
@@ -1254,6 +1760,45 @@ async fn revoked_summary_resume_advances_authorization_rewrites_on_cache_probe(
 	let last = probes.last().copied().expect("resumed main probe");
 	assert_eq!(last.1, 1);
 	assert!(last.2);
+}
+
+/// A Run from before digests were kept has already sent its recall, so the
+/// first hydration declares one rewrite and later ones none.
+#[rstest]
+#[tokio::test]
+async fn a_sent_recall_without_a_digest_declares_one_rewrite(mut fixture: Fixture) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	fixture.run.context.native_revision = ProjectionVersion::NativeV5;
+	fixture.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			..Default::default()
+		},
+		task_state: false,
+		salt_version: 1,
+	});
+	fixture.run.context.push(ContextEvent::MemoryRecall {
+		sources: vec![],
+		documents: vec![start_document()],
+		content: None,
+		legacy_unavailable: Default::default(),
+	});
+	fixture.run.context.journal.inferred_through = fixture.run.context.journal.head;
+	Arc::get_mut(&mut fixture.backend.0).unwrap().start_memory = Some(json!({
+		"status": "ready",
+		"facts": [{"id": "a", "revision": 1, "text": "fact A", "evidence": []}]
+	}));
+	for _ in 0..2 {
+		fixture.run.state = RunState::Thinking(ThinkingState::default());
+		advance_sources(&mut fixture).await.unwrap();
+		fixture.run.context =
+			serde_json::from_value(serde_json::to_value(&fixture.run.context).unwrap()).unwrap();
+		fixture.run.step += 1;
+	}
+	assert_eq!(
+		*fixture.backend.0.main_probes.lock().unwrap(),
+		vec![(0, 1, true), (0, 1, true)]
+	);
 }
 
 #[rstest]

@@ -39,6 +39,11 @@ fn a_drive_error_is_a_typed_receipt(#[case] error: Error, #[case] code: &str) {
 }
 
 #[rstest]
+fn a_failure_that_is_no_refusal_has_no_receipt() {
+	assert!(refused("run:1:0", &Error::Unavailable("down".into())).is_none());
+}
+
+#[rstest]
 #[case::failed(
 	json!({"status":"failed","job_id":Uuid::nil(),"error":"forbidden","error_code":"forbidden"}),
 	"drive_publication_forbidden"
@@ -54,4 +59,11 @@ fn a_publication_without_a_version_is_failed(#[case] stored: Value, #[case] code
 	let result = serde_json::to_value(result).unwrap();
 	assert_eq!(result["status"], "failed", "{result}");
 	assert_eq!(result["error"]["code"], code, "{result}");
+}
+
+#[rstest]
+#[case::published(json!({"status":"published","version":{"version":1}}))]
+#[case::pending(json!({"status":"pending","job_id":Uuid::nil()}))]
+fn a_publication_under_way_or_done_is_left_as_it_is(#[case] stored: Value) {
+	assert_eq!(publication(stored.clone()), stored);
 }

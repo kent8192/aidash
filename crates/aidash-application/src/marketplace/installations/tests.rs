@@ -438,6 +438,56 @@ async fn unchanged_configuration_with_an_older_revision_does_not_create_new_pend
 	);
 	assert_eq!(unchanged.installation.active_revision, None);
 }
+/// A revision staged before the registration defaults omits what they fill. A
+/// retry must neither conflict with it nor stage a second one; only a real
+/// change does, and that one pins the current defaults (ADR 0249).
+#[tokio::test]
+async fn a_revision_staged_without_the_defaults_survives_an_unchanged_retry() {
+	// Arrange
+	let mut model = entry("source");
+	model.kind = "model".into();
+	model.config = json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"anthropic/claude-haiku-5.5","endpoint":"https://openrouter.ai/api/v1","context_window":200_000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}});
+	let mut scope = published_entity(model);
+	let validation = validation().with_provider_credentials(true);
+	let mut request = input(&scope);
+	let installed = install(&mut scope, &validation, "package", &request, "node")
+		.await
+		.unwrap();
+	assert_eq!(installed.entry.config["wire_api"], "responses");
+	assert_eq!(installed.entry.config["cache_mode"], "explicit");
+	let id = installed.installation.id;
+	let older = scope.revisions.get_mut(&format!("{id}:1")).unwrap();
+	for field in ["wire_api", "cache_mode"] {
+		older.entry.config.as_object_mut().unwrap().remove(field);
+	}
+	let older = older.entry.clone();
+	// Act
+	request.idempotency_key = Uuid::from_u128(1);
+	let retried = install(&mut scope, &validation, "package", &request, "node")
+		.await
+		.unwrap();
+	let mut change = ConfigureCommand {
+		expected_revision: 1,
+		config: json!({}),
+		bindings: vec![],
+		secrets: Default::default(),
+		idempotency_key: Uuid::from_u128(2),
+	};
+	let unchanged = configure(&mut scope, &validation, &id, &change, "node")
+		.await
+		.unwrap();
+	change.config = json!({"context_window":100_000,"wire_api":null});
+	change.idempotency_key = Uuid::from_u128(3);
+	let changed = configure(&mut scope, &validation, &id, &change, "node")
+		.await
+		.unwrap();
+	// Assert
+	assert_eq!((retried.revision, &retried.entry), (1, &older));
+	assert_eq!((unchanged.revision, &unchanged.entry), (1, &older));
+	assert_eq!(changed.revision, 2);
+	assert_eq!(changed.entry.config["wire_api"], "responses");
+	assert_eq!(changed.entry.config["cache_mode"], "explicit");
+}
 #[rstest]
 #[tokio::test]
 async fn revoked_revision_hides_the_diagnostic_for_a_changed_replay_input() {
@@ -531,6 +581,87 @@ async fn private_document_copy_precedes_provenance_and_requires_the_frozen_diges
 	}
 }
 
+#[tokio::test]
+async fn installation_refuses_to_transfer_private_reference_images() {
+	let mut scope = published();
+	let mut source = scope.versions["package"].clone();
+	let documents =
+		json!([{"name":"private.png","media_type":"image/png","data_base64":"iVBORw0KGgo="}]);
+	scope.documents.insert("source".into(), documents.clone());
+	let mut private_source = entry("source");
+	private_source.kind = "source".into();
+	private_source.config = json!({"schema_version":1,"source":{"adapter":"private_references","digest":aidash_domain::registry::knowledge::digest(&documents)}});
+	let mut package = manifest(&source).unwrap();
+	package.entity = private_source.clone();
+	source.kind = "source".into();
+	source.manifest_source = serde_json::to_string(&package).unwrap();
+	use sha2::{Digest, Sha256};
+	source.digest = format!(
+		"sha256:{:x}",
+		Sha256::digest(source.manifest_source.as_bytes())
+	);
+	let error = stage(
+		&mut scope,
+		&validation(),
+		prospective("owner", "package"),
+		&source,
+		json!({}),
+		(private_source, vec![], vec![]),
+	)
+	.await
+	.unwrap_err();
+	assert!(error.to_string().contains("private reference images"));
+	assert!(
+		!scope
+			.calls
+			.iter()
+			.any(|call| call == "persist_revision" || call == "insert_documents")
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn deterministic_staging_retains_source_version_and_current_active_pointer() {
+	// Arrange
+	let scope = published();
+	let mut installation = prospective("owner", "package");
+	installation.latest_revision = 4;
+	installation.active_revision = Some(3);
+	installation.activation_revision = 9;
+	let source = &scope.versions["package"];
+	let mut entity = entry("source");
+	entity.version = "9.8.7".into();
+	// Act
+	let staged = stage_revision(
+		installation,
+		source,
+		json!({"local":true}),
+		(entity, vec![], vec![]),
+		Uuid::nil(),
+	);
+	// Assert
+	assert_eq!(staged.installation.latest_revision, 5);
+	assert_eq!(staged.installation.active_revision, Some(3));
+	assert_eq!(staged.installation.activation_revision, 9);
+	assert_eq!(
+		staged.revision.entry.id,
+		"mkt-00000000000000000000000000000000"
+	);
+	assert_eq!(staged.revision.entry.version, "1.0.0");
+	assert_eq!(
+		staged
+			.revision
+			.entry
+			.installation
+			.as_ref()
+			.unwrap()
+			.revision,
+		5
+	);
+	assert_eq!(staged.revision.source.version, source.version);
+	assert_eq!(staged.revision.digest, key(&staged.revision.entry));
+	assert_eq!(staged.provenance.len(), 2);
+}
+
 #[async_trait]
 impl crate::ports::marketplace::MarketplaceRead for Fixture {
 	async fn version_page(&mut self, after: &str, limit: u64) -> Result<Vec<(String, Version)>> {
@@ -606,6 +737,15 @@ async fn active_admission_takes_the_lease_then_rechecks_the_selected_row(
 		}
 	);
 }
+#[rstest]
+#[tokio::test]
+async fn unprojected_definitions_need_no_marketplace_lease() {
+	let mut scope = published();
+	scope.denied = Some("installation_lease".into());
+	let active = active(&mut scope, &entry("native")).await.unwrap();
+	assert!(active);
+	assert_eq!(scope.calls, Vec::<String>::new());
+}
 
 impl crate::ports::authorization::visibility::RowOutcome for Fixture {
 	fn begin_row(&mut self) {
@@ -650,6 +790,46 @@ impl crate::ports::marketplace::ProvenanceScope for Fixture {
 	) -> Result<()> {
 		StagingScope::save_provenance(self, entry, edges).await
 	}
+}
+#[rstest]
+#[case::known_provenance(true)]
+#[case::native_untracked(false)]
+#[tokio::test]
+async fn provenance_propagation_preserves_ancestor_edges_without_manufacturing_empty_records(
+	#[case] tracked: bool,
+) {
+	let mut scope = published();
+	let edge = ConsentEdge {
+		source: "ancestor".into(),
+		redistributor: "owner".into(),
+		grant: SourceGrant::Consent,
+	};
+	if tracked {
+		scope.copies.insert(edge.clone());
+	}
+	propagate_provenance(
+		&mut scope,
+		&EntityRef {
+			id: "source".into(),
+			version: "1.0.0".into(),
+		},
+		&entry("target"),
+		"owner",
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		scope.provenance.get("target").cloned(),
+		tracked.then(|| BTreeSet::from([edge]))
+	);
+	assert_eq!(
+		scope
+			.calls
+			.iter()
+			.filter(|c| c.as_str() == "save_provenance")
+			.count(),
+		usize::from(tracked)
+	);
 }
 
 const NODE: &str = "aidash://node";
@@ -761,4 +941,147 @@ async fn a_personal_only_package_installs_with_no_shared_row_and_still_maps_its_
 			.await
 			.is_err()
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_package_whose_endpoint_is_not_among_a_tenant_secrets_hosts_cannot_be_given_it() {
+	let validation = validation().with_tenant_secrets(true);
+	let mut scope = published_with_secret_slot();
+	scope
+		.secret_hosts
+		.insert("mine".into(), vec!["elsewhere.example".into()]);
+	let command = with_secrets(&scope, &[("publisher-key", "mine")]);
+	let Err(error) = install(&mut scope, &validation, "package", &command, NODE).await else {
+		panic!("a Tenant Secret that does not record the host was accepted");
+	};
+	assert!(
+		error.to_string().contains("does not record the host"),
+		"{error}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn configuration_cannot_name_a_tenant_secret() {
+	let validation = validation().with_tenant_secrets(true);
+	let mut scope = published_with_secret_slot();
+	scope
+		.secret_hosts
+		.insert("mine".into(), vec!["production.example".into()]);
+	let mut command = with_secrets(&scope, &[("publisher-key", "mine")]);
+	command.config = json!({"transport": {"transport": "http", "secret": "mine"}});
+	let Err(error) = install(&mut scope, &validation, "package", &command, NODE).await else {
+		panic!("configuration named a Tenant Secret");
+	};
+	assert!(
+		error.to_string().contains("chosen with `secrets`"),
+		"{error}"
+	);
+}
+
+/// An Agent whose plugin's remote server names `secret` in its settings.
+fn agent_with_server_secret(secret: serde_json::Value) -> Entry {
+	let stored = crate::test_support::stored_plugin_with_servers(
+		"acme-tools",
+		serde_json::json!({"docs": {"type": "streamable-http", "url": "https://docs.example.com/mcp"}}),
+		&[],
+	);
+	let mut agent = crate::test_support::agent("agent");
+	agent.config["agent_plugins"] =
+		serde_json::json!([crate::test_support::plugin_reference(&stored)]);
+	agent.config["agent_plugin_settings"] =
+		serde_json::json!({"acme-tools": {"docs": {"secret": secret}}});
+	agent
+}
+
+#[rstest]
+#[case::shared_may_be_used(serde_json::json!({"name": "docs-token"}), true)]
+#[case::personal_only(serde_json::json!({"name": "docs-token", "owner": "personal"}), false)]
+#[tokio::test]
+async fn installing_an_agent_needs_secret_use_on_a_shared_plugin_server_secret(
+	#[case] secret: serde_json::Value,
+	#[case] needs_use: bool,
+) {
+	let entry = agent_with_server_secret(secret);
+	let mut scope = Fixture::new();
+	scope.denied = Some("secret.use".into());
+
+	let refused = require_secret_use(&mut scope, &entry).await;
+
+	assert_eq!(
+		matches!(refused, Err(Error::ForbiddenBecause(_))),
+		needs_use
+	);
+	assert_eq!(scope.calls.iter().any(|c| c == "secret.use"), needs_use);
+}
+
+/// A private Source whose stored documents are `documents`, staged for install.
+fn private_install(documents: Value) -> (Fixture, Version, Entry) {
+	let mut scope = published();
+	let mut source = scope.versions["package"].clone();
+	scope.documents.insert("source".into(), documents.clone());
+	let mut agent = entry("source");
+	agent.kind = "source".into();
+	agent.config = json!({"schema_version":1,"source":{"adapter":"private_references","digest":aidash_domain::registry::knowledge::digest(&documents)}});
+	let mut package = manifest(&source).unwrap();
+	package.entity = agent.clone();
+	source.kind = "source".into();
+	source.manifest_source = serde_json::to_string(&package).unwrap();
+	use sha2::{Digest, Sha256};
+	source.digest = format!(
+		"sha256:{:x}",
+		Sha256::digest(source.manifest_source.as_bytes())
+	);
+	(scope, source, agent)
+}
+
+#[tokio::test]
+async fn an_installed_copy_takes_its_uploaded_originals_with_it() {
+	// Arrange: a document sent as an upload names its original (#1168).
+	let documents = json!([{"name":"book.pdf","media_type":"application/pdf","text":"",
+		"original":{"digest":"a".repeat(64),"size":4096}}]);
+	let (mut scope, source, agent) = private_install(documents);
+	// Act
+	stage(
+		&mut scope,
+		&validation(),
+		prospective("owner", "package"),
+		&source,
+		json!({}),
+		(agent, vec![], vec![]),
+	)
+	.await
+	.unwrap();
+	// Assert: the copy gets the extractions and an object of its own for the
+	// same original, so page images work for it and reclaiming one version's
+	// objects never takes the copy's.
+	assert!(
+		scope.calls.contains(&"copy_texts".to_owned()),
+		"{:?}",
+		scope.calls
+	);
+}
+
+#[tokio::test]
+async fn a_private_source_the_installing_tenant_cannot_read_is_not_installed() {
+	// The private documents are read in the installing Tenant only; a Source
+	// whose documents are another Tenant's is never copied across (#1168).
+	let documents = json!([{"name":"Private text","media_type":"text/plain","text":"Elsewhere"}]);
+	let (mut scope, source, agent) = private_install(documents);
+	scope.documents.clear();
+	let result = stage(
+		&mut scope,
+		&validation(),
+		prospective("owner", "package"),
+		&source,
+		json!({}),
+		(agent, vec![], vec![]),
+	)
+	.await;
+	assert!(
+		matches!(result, Err(Error::ForbiddenBecause(_))),
+		"{result:?}"
+	);
+	assert!(!scope.calls.contains(&"insert_documents".to_owned()));
 }

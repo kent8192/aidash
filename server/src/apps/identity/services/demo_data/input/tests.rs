@@ -46,6 +46,13 @@ fn a_valid_pair_parses_and_lowercases_emails() {
 	assert_eq!(inputs.people_of("other").count(), 0);
 }
 
+#[test]
+fn people_are_optional() {
+	let inputs = parse(&structure(), None).unwrap();
+	assert!(inputs.people.is_none());
+	assert_eq!(inputs.people_of("acme").count(), 0);
+}
+
 #[rstest]
 #[case::empty("")]
 #[case::uppercase("Acme")]
@@ -58,6 +65,46 @@ fn a_bad_tenant_key_is_refused(#[case] key: &str) {
 	let mut document = structure();
 	document["tenants"][0]["key"] = json!(key);
 	assert!(refusal(parse(&document, None)).contains("tenant key"));
+}
+
+#[rstest]
+#[case::one("a")]
+#[case::hyphens("acme-research-2")]
+#[case::longest("a1234567890123456789012345678901")]
+fn a_valid_tenant_key_is_accepted(#[case] key: &str) {
+	let mut document = structure();
+	document["tenants"][0]["key"] = json!(key);
+	document["tenants"][0]["approvals"] = json!([]);
+	assert!(parse(&document, None).is_ok());
+}
+
+#[test]
+fn a_duplicate_tenant_key_is_refused() {
+	let mut document = structure();
+	let again = document["tenants"][0].clone();
+	document["tenants"].as_array_mut().unwrap().push(again);
+	assert!(refusal(parse(&document, None)).contains("appears twice"));
+}
+
+#[test]
+fn a_blank_label_is_refused() {
+	let mut document = structure();
+	document["tenants"][0]["label"] = json!("  ");
+	assert!(refusal(parse(&document, None)).contains("label"));
+}
+
+#[rstest]
+#[case::subject(json!({"tenants": [{"key": "acme", "label": "A", "subjects": [{"id": "d", "groups": ["owners"]}]}]}))]
+#[case::approval(json!({"tenants": [{"key": "acme", "label": "A", "approvals": [{"entry": {"id": "h", "version": "1"}, "groups": ["everyone"]}]}]}))]
+fn an_unknown_group_is_refused(#[case] document: Value) {
+	assert!(refusal(parse(&document, None)).contains("must be \"administrators\" or \"members\""));
+}
+
+#[test]
+fn an_approval_without_a_group_is_refused() {
+	let mut document = structure();
+	document["tenants"][0]["approvals"][0]["groups"] = json!([]);
+	assert!(refusal(parse(&document, None)).contains("names no group"));
 }
 
 #[test]
@@ -85,6 +132,35 @@ fn duplicate_subjects_entries_and_approvals_are_refused() {
 		.unwrap()
 		.push(approval);
 	assert!(refusal(parse(&document, None)).contains("approval of helper@1.0.0"));
+}
+
+#[test]
+fn a_subject_with_whitespace_is_refused() {
+	let mut document = structure();
+	document["tenants"][0]["subjects"][0]["id"] = json!("da na");
+	assert!(refusal(parse(&document, None)).contains("subject"));
+}
+
+#[rstest]
+#[case::structure_field(json!({"tenants": [], "extra": 1}), None)]
+#[case::tenant_field(json!({"tenants": [{"key": "a", "label": "A", "nodes": []}]}), None)]
+#[case::person_field(structure(), Some(json!({"people": [{"email": "a@b.c", "tenant": "acme", "subject": "a", "role": "member", "admin": true}]})))]
+fn an_unknown_field_is_refused(#[case] structure: Value, #[case] people: Option<Value>) {
+	assert!(refusal(parse(&structure, people.as_ref())).contains("unknown field"));
+}
+
+#[test]
+fn a_person_naming_an_unknown_tenant_is_refused() {
+	let mut listed = people();
+	listed["people"][0]["tenant"] = json!("nowhere");
+	assert!(refusal(parse(&structure(), Some(&listed))).contains("not a structure key"));
+}
+
+#[test]
+fn a_bad_role_is_refused() {
+	let mut listed = people();
+	listed["people"][0]["role"] = json!("owner");
+	assert!(refusal(parse(&structure(), Some(&listed))).contains("unknown variant"));
 }
 
 #[rstest]
@@ -117,6 +193,38 @@ fn the_same_email_twice_for_one_tenant_is_refused_whatever_its_case() {
 }
 
 #[test]
+fn one_email_may_be_reserved_in_two_tenants() {
+	let mut document = structure();
+	let mut second = document["tenants"][0].clone();
+	second["key"] = json!("globex");
+	second["approvals"] = json!([]);
+	document["tenants"].as_array_mut().unwrap().push(second);
+	let mut listed = people();
+	let mut other = listed["people"][0].clone();
+	other["tenant"] = json!("globex");
+	listed["people"].as_array_mut().unwrap().push(other);
+	assert!(parse(&document, Some(&listed)).is_ok());
+}
+
+#[test]
+fn malformed_json_names_the_input() {
+	assert!(refusal(Inputs::parse("{", None)).starts_with("structure:"));
+	assert!(refusal(Inputs::parse(&structure().to_string(), Some("[]"))).starts_with("people:"));
+}
+
+#[test]
+fn the_digest_ignores_key_order_and_layout() {
+	let reordered = r#" { "tenants" : [ { "approvals": [ { "groups": ["members"], "entry": { "version": "1.0.0", "id": "helper" } } ],
+		"registry": [ { "description": {"en":"Helps"}, "name": {"en":"Helper"}, "kind":"tool", "version":"1.0.0", "id":"helper" } ],
+		"subjects": [ { "groups": ["members"], "id": "dana" } ], "label": "Acme Research", "key": "acme" } ] } "#;
+	let original = parse(&structure(), Some(&people())).unwrap();
+	let again = Inputs::parse(reordered, Some(&people().to_string())).unwrap();
+	assert_eq!(original.digest, again.digest);
+	assert_eq!(original.digest.len(), 64);
+	assert!(original.digest.chars().all(|c| c.is_ascii_hexdigit()));
+}
+
+#[test]
 fn the_digest_follows_the_content_and_the_presence_of_people() {
 	let original = parse(&structure(), Some(&people())).unwrap().digest;
 	let without = parse(&structure(), None).unwrap().digest;
@@ -145,4 +253,10 @@ fn the_digest_follows_the_content_and_the_presence_of_people() {
 		parse(&two, None).unwrap().digest,
 		parse(&swapped, None).unwrap().digest
 	);
+}
+
+#[test]
+fn canonical_json_sorts_keys_at_every_depth() {
+	let value = json!({"b": [{"z": 1, "a": "x\"y"}], "a": null});
+	assert_eq!(canonical(&value), r#"{"a":null,"b":[{"a":"x\"y","z":1}]}"#);
 }

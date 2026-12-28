@@ -224,3 +224,6 @@ pub fn validate_path(path: &str) -> Result<()> {
 	}
 	Ok(())
 }
+
+#[cfg(test)]
+mod tests;

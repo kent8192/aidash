@@ -20,6 +20,35 @@ fn declared_loop(back: Value) -> Topology {
 }
 
 #[test]
+fn legacy_shape_reports_the_rewrite_needed() {
+	let mut doc = one();
+	doc["shape"] = json!({"one":"a","why":"standard"});
+	let problems = decode(&doc.to_string()).unwrap_err();
+	has(&problems, Rule::Form, "shape_removed", "/shape");
+	assert!(problems[0].message.contains("load_balancing[].members"));
+}
+
+#[test]
+fn asymmetric_free_form_graph_can_fork_join_and_ask() {
+	let graph = flow(
+		&["a", "b", "c", "d", "e", "f"],
+		&["a"],
+		&["e"],
+		&[("c", "f")],
+		&[
+			("a", "b"),
+			("a", "c"),
+			("a", "d"),
+			("b", "c"),
+			("b", "e"),
+			("c", "e"),
+			("d", "e"),
+		],
+	);
+	assert!(parse(&serde_json::to_string(&graph).unwrap(), &ALL_PARTICIPANTS).is_ok());
+}
+
+#[test]
 fn back_declarations_are_thread_local_unique_and_cover_every_cycle() {
 	let mut doc = loop_document();
 	assert!(errors(&doc).iter().any(|e| e.code == "undeclared_cycle"));
@@ -65,6 +94,39 @@ fn unbounded_back_pass_requires_control_and_a_path_leaving_the_component() {
 	);
 	doc["exit_points"] = json!(["c"]);
 	assert!(errors(&doc).is_empty());
+}
+
+#[test]
+fn controlled_back_pass_requires_a_route_at_its_holder() {
+	let mut doc = serde_json::to_value(flow(
+		&["a", "b", "c"],
+		&["a"],
+		&["c"],
+		&[],
+		&[("a", "b"), ("b", "a"), ("a", "c")],
+	))
+	.unwrap();
+	for back in [
+		json!({"pair":["b","a"],"rounds":1,"control":"break_continue"}),
+		json!({"pair":["b","a"]}),
+	] {
+		doc["threads"][1]["back"] = json!([back]);
+		doc["exit_points"] = json!(["c"]);
+		let problems = errors(&doc);
+		has(
+			&problems,
+			Rule::Cycles,
+			"no_break_route",
+			"/threads/1/back/0",
+		);
+		assert_eq!(problems.len(), 1, "{problems:?}");
+		assert_eq!(
+			problems[0].message,
+			"b closes a break/continue loop but has nowhere to go on break. Give it a pass pair that is not a Back Pass, or make it an Exit Point."
+		);
+		doc["exit_points"] = json!(["b", "c"]);
+		assert!(errors(&doc).is_empty());
+	}
 }
 
 #[test]
@@ -155,6 +217,55 @@ fn fixed_back_pass_fans_out_until_its_rounds_are_used_up() {
 	let second = work.pass(&doc, "b", "done", None, 32).unwrap();
 	assert_eq!(
 		second.destinations.into_keys().collect::<Vec<_>>(),
+		["link-2"]
+	);
+}
+
+#[test]
+fn controlled_back_pass_requires_a_choice_until_exhausted() {
+	use LoopChoice::{Break, Continue};
+	let doc = declared_loop(json!({"pair":["b","a"],"rounds":1,"control":"break_continue"}));
+	let mut work = Work::default();
+	work.handoff(&doc, "start").unwrap();
+	assert_eq!(
+		work.pass(&doc, "a", "review", Some(Break), 32).unwrap_err(),
+		"loop applies only to a participant that closes a break/continue loop"
+	);
+	work.pass(&doc, "a", "review", None, 32).unwrap();
+	let error = work
+		.pass(&doc, "b", "missing choice", None, 32)
+		.unwrap_err();
+	assert_eq!(
+		error,
+		"This participant closes a loop. Call pass with loop: \"continue\" to go round again or loop: \"break\" to leave it."
+	);
+	let mut early = work.clone();
+	assert_eq!(
+		early
+			.pass(&doc, "b", "done", Some(Break), 32)
+			.unwrap()
+			.destinations
+			.into_keys()
+			.collect::<Vec<_>>(),
+		["link-2"]
+	);
+	let next = work.pass(&doc, "b", "revise", Some(Continue), 32).unwrap();
+	assert_eq!(
+		next.destinations.into_keys().collect::<Vec<_>>(),
+		["link-1"]
+	);
+	work.pass(&doc, "a", "review again", None, 32).unwrap();
+	assert!(
+		work.pass(&doc, "b", "too many rounds", Some(Continue), 32)
+			.unwrap_err()
+			.contains("rounds are used up")
+	);
+	assert_eq!(
+		work.pass(&doc, "b", "done", None, 32)
+			.unwrap()
+			.destinations
+			.into_keys()
+			.collect::<Vec<_>>(),
 		["link-2"]
 	);
 }
@@ -261,6 +372,73 @@ fn non_writer_cannot_add_an_outgoing_pair_or_publish_by_passing() {
 }
 
 #[test]
+fn fixed_ring_keeps_only_the_exit_fork_after_the_last_lap() {
+	let mut doc = flow(
+		&["a", "b", "c"],
+		&["a"],
+		&["c"],
+		&[],
+		&[("a", "b"), ("b", "a"), ("a", "c")],
+	);
+	doc.threads[1].back.push(BackPass {
+		pair: ["b".into(), "a".into()],
+		rounds: Some(1),
+		control: None,
+	});
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+	let mut work = Work::default();
+	work.handoff(&doc, "start").unwrap();
+	assert_eq!(
+		work.pass(&doc, "a", "first", None, 32)
+			.unwrap()
+			.destinations
+			.len(),
+		2
+	);
+	assert!(work.answer(&doc, "c", "first result").unwrap().is_empty());
+	work.pass(&doc, "b", "lap", None, 32).unwrap();
+	assert_eq!(
+		work.pass(&doc, "a", "last", None, 32)
+			.unwrap()
+			.destinations
+			.into_keys()
+			.collect::<Vec<_>>(),
+		["link-2"]
+	);
+	assert_eq!(
+		work.answer(&doc, "c", "final result").unwrap(),
+		[team::Notice {
+			recipient: None,
+			messages: vec![
+				NoticeText::agent("first result"),
+				NoticeText::agent("final result")
+			],
+			pieces: Vec::new(),
+		}]
+	);
+}
+
+#[test]
+fn one_holder_cannot_mix_fixed_and_controlled_back_passes() {
+	let mut doc = serde_json::to_value(flow(
+		&["a", "b", "c", "d"],
+		&["a"],
+		&["d"],
+		&[],
+		&[("a", "b"), ("b", "a"), ("b", "c"), ("c", "b"), ("b", "d")],
+	))
+	.unwrap();
+	doc["threads"][1]["back"] = json!([{"pair":["b","a"],"control":"break_continue","rounds":1}]);
+	doc["threads"][2]["back"] = json!([{"pair":["b","c"],"rounds":1}]);
+	has(
+		&errors(&doc),
+		Rule::SimplePassing,
+		"mixed_back_controls",
+		"/threads/2/back/0",
+	);
+}
+
+#[test]
 fn slashes_in_identifiers_do_not_share_lap_counts() {
 	let mut doc = flow(
 		&["A", "B/C", "B", "C", "end"],
@@ -293,6 +471,47 @@ fn slashes_in_identifiers_do_not_share_lap_counts() {
 	let mut work: Work = serde_json::from_value(serde_json::to_value(work).unwrap()).unwrap();
 	let pass = work.pass(&doc, "B", "second", None, 32).unwrap();
 	assert!(pass.destinations.contains_key("t/A"), "{pass:?}");
+}
+
+#[test]
+fn explicit_invalid_unbounded_control_has_a_specific_diagnostic() {
+	let mut raw = loop_document();
+	let schema = schemars::schema_for!(Topology);
+	let validator = jsonschema::validator_for(schema.as_value()).unwrap();
+	for control in [
+		Value::Null,
+		json!("unknown"),
+		json!(false),
+		json!(1),
+		json!({}),
+		json!([]),
+		json!("fixed"),
+	] {
+		raw["threads"][1]["back"] = json!([{"pair":["b","a"], "control":control}]);
+		has(
+			&errors(&raw),
+			Rule::Cycles,
+			"unbounded_without_break",
+			"/threads/1/back/0/control",
+		);
+		assert!(!validator.is_valid(&raw), "{control}");
+	}
+}
+
+#[test]
+fn schema_accepts_omitted_control_and_limits_fixed_to_counted_rounds() {
+	let schema = schemars::schema_for!(Topology);
+	let validator = jsonschema::validator_for(schema.as_value()).unwrap();
+	let mut raw = loop_document();
+	for back in [
+		json!({"pair":["b","a"]}),
+		json!({"pair":["b","a"],"control":"break_continue"}),
+		json!({"pair":["b","a"],"rounds":2}),
+		json!({"pair":["b","a"],"rounds":2,"control":"fixed"}),
+	] {
+		raw["threads"][1]["back"] = json!([back]);
+		assert!(validator.is_valid(&raw), "{back}");
+	}
 }
 
 #[test]

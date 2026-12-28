@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.parse
@@ -77,6 +78,43 @@ class FakeAidash(http.server.BaseHTTPRequestHandler):
             self.reply(404)
 
 
+class BrowserSessionTests(unittest.TestCase):
+    def test_a_tenant_administrator_acts_through_an_approved_mapping(self):
+        with tempfile.TemporaryDirectory() as directory, oidc_fixture.IdentityProvider(pathlib.Path(directory)) as provider:
+            FakeAidash.subjects, FakeAidash.approved = [], []
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeAidash)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            base = f"http://127.0.0.1:{server.server_port}"
+            FakeAidash.issuer = provider.issuer
+            FakeAidash.origin_https = f"https://127.0.0.1:{server.server_port}"
+
+            session = oidc_fixture.tenant_administrator(base, FakeAidash.origin_https, provider, "admin-token", "acme", "alice")
+
+            self.assertEqual(FakeAidash.subjects, ["administrator-acme-alice"])
+            self.assertEqual(FakeAidash.approved, [{"tenant": "acme", "subject": "alice"}])
+            self.assertNotIn("__Host-aidash-login", session.cookies)
+            self.assertEqual(session.api("/api/tenants/acme/nodes", {"label": "Lab"}), {"name": "lab"})
+            self.assertEqual(session.headers()["X-Aidash-Context"], "mapping:acme:m1")
+            self.assertEqual(session.headers()["Cookie"], "__Host-aidash-session=s1; aidash-csrf=c1")
+            self.assertEqual(provider.calls["exchange"], 1)
+
+    def test_the_approval_creates_the_administrator_in_the_given_groups(self):
+        with tempfile.TemporaryDirectory() as directory, oidc_fixture.IdentityProvider(pathlib.Path(directory)) as provider:
+            FakeAidash.subjects, FakeAidash.approved = [], []
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeAidash)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            FakeAidash.issuer = provider.issuer
+            FakeAidash.origin_https = f"https://127.0.0.1:{server.server_port}"
+
+            oidc_fixture.tenant_administrator(f"http://127.0.0.1:{server.server_port}", FakeAidash.origin_https, provider,
+                                              "admin-token", "acme", "alice", groups=["administrators"])
+
+            self.assertEqual(FakeAidash.approved, [{"tenant": "acme", "subject": "alice", "groups": ["administrators"]}])
+
 
 def authorize(issuer, **extra):
     """The subject the issuer signs in for one authorization request."""
@@ -89,6 +127,13 @@ def authorize(issuer, **extra):
 
 
 class IssuerTests(unittest.TestCase):
+    def test_login_hint_names_the_person_and_its_absence_the_default(self):
+        with tempfile.TemporaryDirectory() as directory, oidc_fixture.IdentityProvider(pathlib.Path(directory)) as provider:
+            hinted = authorize(provider.issuer, login_hint="carol")
+            plain = authorize(provider.issuer)
+
+            self.assertEqual(provider.codes[hinted]["subject"], "carol")
+            self.assertEqual(provider.codes[plain]["subject"], oidc_fixture.DEFAULT_SUBJECT)
 
     def test_a_pod_issuer_names_the_url_its_relays_answer_at_and_reaches_through_one(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -120,6 +165,12 @@ class IssuerTests(unittest.TestCase):
                 claims = provider.token("n", provider.codes[code]["subject"]).split(".")[1]
                 claims = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))
                 self.assertEqual((claims["iss"], claims["sub"]), (issuer, "dave"))
+
+    def test_the_relay_sidecar_runs_inline_and_forwards_to_the_issuer_service(self):
+        container = oidc_fixture.relay_container(4100, "oidc:8000", "python:3.13-slim")
+
+        self.assertEqual(container["command"], ["python3", "-c", oidc_fixture.RELAY, "4100", "oidc:8000"])
+        self.assertNotIn("volumeMounts", container)
 
 
 if __name__ == "__main__":

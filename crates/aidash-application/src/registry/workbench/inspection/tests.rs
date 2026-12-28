@@ -56,6 +56,35 @@ impl DraftAuthority for Scope {
 	}
 }
 #[rstest]
+#[case(true)]
+#[case(false)]
+#[tokio::test]
+async fn inspection_requires_current_identity_and_exact_agent_version_policy(
+	#[case] allowed: bool,
+) {
+	let mut scope = Scope {
+		principal: Principal::Subject {
+			tenant: "tenant".into(),
+			subject: "reader".into(),
+		},
+		allowed,
+		calls: vec![],
+	};
+	let result = require(
+		&mut scope,
+		&EntityRef {
+			id: "agent".into(),
+			version: "1".into(),
+		},
+	)
+	.await;
+	assert_eq!(result.is_ok(), allowed);
+	if !allowed {
+		assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
+	}
+	assert_eq!(scope.calls, vec!["identity", "policy"]);
+}
+#[rstest]
 #[tokio::test]
 async fn a_deployment_administrator_inspects_no_agent_version() {
 	let mut scope = Scope {

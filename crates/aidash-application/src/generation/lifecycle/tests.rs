@@ -585,6 +585,16 @@ async fn exact_saved_replay_reloads_without_second_retirement_history_or_event()
 	assert_eq!(state.notifications, 1);
 }
 #[rstest]
+#[tokio::test]
+async fn same_status_without_exact_replay_keeps_its_distinct_conflict() {
+	let repo = Repository::new(true);
+	repo.state.lock().unwrap().job.status = GenerationStatus::Stopped;
+	assert!(
+		matches!(control(&repo,"tenant",Uuid::from_u128(1),&stop()).await,Err(Error::Conflict(message)) if message=="generation decision already recorded")
+	);
+	assert!(repo.state.lock().unwrap().effects.is_empty());
+}
+#[rstest]
 #[case("save_authority")]
 #[case("retirement")]
 #[case("status")]
@@ -700,7 +710,67 @@ async fn already_retired_request_does_not_release_or_retire_a_second_time() {
 	assert!(!repo.calls().contains(&"unused".into()));
 	assert!(!repo.calls().contains(&"save_authority".into()));
 }
+#[rstest]
+#[tokio::test]
+async fn exhausted_authority_revision_cannot_commit_prior_quota_changes() {
+	let repo = Repository::new(true);
+	repo.state.lock().unwrap().authority.revision = i64::MAX;
+	assert!(
+		matches!(control(&repo,"tenant",Uuid::from_u128(1),&stop()).await,Err(Error::Invalid(message)) if message=="authorization revision exhausted")
+	);
+	let state = repo.state.lock().unwrap();
+	assert!(state.effects.is_empty());
+	assert!(!state.calls.contains(&"retire_catalog".into()));
+	assert_eq!(state.notifications, 0);
+}
 
+#[rstest]
+#[case::empty(String::new(), true)]
+#[case::whitespace(" \n".into(), true)]
+#[case::oversized("a".repeat(4097), false)]
+#[tokio::test]
+async fn control_reason_validation_precedes_replay_lookup_and_protected_effects(
+	#[case] reason: String,
+	#[case] domain_error: bool,
+) {
+	let repo = Repository::new(true);
+	let result = control(
+		&repo,
+		"tenant",
+		Uuid::from_u128(1),
+		&Control {
+			action: Action::Stop,
+			reason,
+		},
+	)
+	.await;
+	if domain_error {
+		assert!(matches!(
+			result,
+			Err(Error::Domain(aidash_domain::Error::Invalid(_)))
+		));
+	} else {
+		assert!(
+			matches!(result,Err(Error::Invalid(message)) if message=="control reason exceeds 4096 bytes")
+		);
+	}
+	let state = repo.state.lock().unwrap();
+	assert!(!state.calls.contains(&"replay".into()));
+	assert!(state.effects.is_empty());
+	assert_eq!(state.notifications, 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_read_dependencies_are_checked_under_a_shared_lease_before_the_exclusive_scope() {
+	let repo = Repository::new(true);
+	control(&repo, "tenant", Uuid::from_u128(1), &stop())
+		.await
+		.unwrap();
+	let calls = repo.calls();
+	let at = |name: &str| calls.iter().position(|call| call == name).unwrap();
+	assert!(at("visible_shared") < at("begin") && at("begin") < at("visible_row"));
+}
 #[rstest]
 #[tokio::test]
 async fn a_refusal_under_the_shared_lease_is_forbidden_and_never_takes_the_exclusive_lock() {
@@ -709,6 +779,17 @@ async fn a_refusal_under_the_shared_lease_is_forbidden_and_never_takes_the_exclu
 	assert!(matches!(
 		control(&repo, "tenant", Uuid::from_u128(1), &stop()).await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+	assert_eq!(repo.calls(), ["visible_shared"]);
+}
+#[rstest]
+#[tokio::test]
+async fn a_node_that_did_not_answer_is_named_and_never_takes_the_exclusive_lock() {
+	let repo = Repository::new(true);
+	repo.state.lock().unwrap().silent = Some("aidash://other/sibling".into());
+	assert!(matches!(
+		control(&repo, "tenant", Uuid::from_u128(1), &stop()).await,
+		Err(Error::NodeUnreachable { node, after_effect: false }) if node == "aidash://other/sibling"
 	));
 	assert_eq!(repo.calls(), ["visible_shared"]);
 }

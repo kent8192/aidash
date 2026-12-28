@@ -110,3 +110,54 @@ pub async fn require(admission: &dyn Admission, tenant: &str, work: Work) -> Res
 		Verdict::Refuse(refusal) => Err(crate::Error::Refused(refusal.code)),
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn the_default_gate_admits_every_kind_of_work() {
+		for work in [Work::Run, Work::SandboxedTool, Work::Member] {
+			require(&AlwaysAdmit, "acme", work).await.unwrap();
+		}
+	}
+
+	struct Refuses;
+
+	#[async_trait]
+	impl Admission for Refuses {
+		async fn admit(&self, _: &str, _: Work) -> Result<Verdict> {
+			Ok(Verdict::refuse("suspended"))
+		}
+	}
+
+	#[tokio::test]
+	async fn a_refusal_carries_its_code() {
+		let error = require(&Refuses, "acme", Work::Run).await.unwrap_err();
+		assert!(matches!(error, crate::Error::Refused(code) if code == "suspended"));
+	}
+
+	#[tokio::test]
+	async fn the_default_sink_accepts_every_event() {
+		let now = Utc::now();
+		crate::OutsideTx::test_root(async |outside| {
+			NoUsage
+				.pod_time(
+					outside,
+					PodTime {
+						allocation: Uuid::nil(),
+						receipt_digest: "a".repeat(64),
+						tenant: "acme".into(),
+						started_at: now,
+						ended_at: now,
+					},
+				)
+				.await
+		})
+		.await
+		.unwrap();
+		crate::OutsideTx::test_root(async |outside| NoUsage.storage_sampled(outside, vec![]).await)
+			.await
+			.unwrap();
+	}
+}

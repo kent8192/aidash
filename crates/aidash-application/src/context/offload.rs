@@ -769,6 +769,19 @@ mod tests {
 	}
 
 	#[test]
+	fn marker_names_original_and_does_not_request_a_tool_reexecution() {
+		let original = json!(format!("{}tail", "あ".repeat(300)));
+		let value = marker(42, &original);
+		assert_eq!(value["head"], "あ".repeat(300));
+		assert!(is_marker(&value));
+		let text = value.to_string();
+		assert!(text.contains("Journal Query"));
+		assert!(text.contains("\"from_seq\":42"));
+		assert!(text.contains("\"through_seq\":42"));
+		assert!(!text.contains("run the tool"));
+	}
+
+	#[test]
 	fn intake_offloads_large_result_even_in_latest_turn() {
 		let mut context = Context::default();
 		assert!(!aidash_domain::context::journal_query::offloaded_any(
@@ -806,6 +819,52 @@ mod tests {
 		aidash_domain::agent_result::AgentReply::new(result, std::time::Duration::ZERO)
 			.stored()
 			.unwrap()
+	}
+
+	#[test]
+	fn completed_journal_results_share_immunity_and_escalation() {
+		let mut context = Context::default();
+		let policy = aidash_domain::context::policy::Effective::of(None);
+		let input = json!({"from_seq":3,"through_seq":5});
+		for (name, arguments, result) in [
+			(
+				"journal_read",
+				input.clone(),
+				json!({"text":"x".repeat(10_000)}),
+			),
+			(
+				"journal_search",
+				input.clone(),
+				json!({"results":[{"seq":3}]}),
+			),
+			(
+				"journal_query",
+				json!({"journal_range":input}),
+				json!({"contract":"aidash.journal.query/1","stdout":"found"}),
+			),
+		] {
+			let result = recorded(name, result);
+			context.push(ContextEvent::tool(call(name), result.clone()));
+			let seq = context.journal.head;
+			let contract = aidash_domain::tool::builtin_contract(name).unwrap();
+			note_journal_result(
+				&mut context,
+				uuid::Uuid::nil(),
+				&contract,
+				&arguments,
+				&result,
+				seq,
+				10,
+				&policy,
+			);
+		}
+		assert_eq!(context.offload_reads.ranges.len(), 3);
+		assert!(context.offload_reads.summary_pending && context.offload_reads.notice_pending);
+		assert!(intake(&mut context, 1000, 1, 13).ranges.is_empty());
+		assert_eq!(intake(&mut context, 1000, 1, 14).ranges.len(), 1);
+		let restored: Context =
+			serde_json::from_value(serde_json::to_value(context).unwrap()).unwrap();
+		assert_eq!(restored.offload_reads.ranges[2].reads, 3);
 	}
 
 	#[test]
@@ -864,6 +923,68 @@ mod tests {
 	}
 
 	#[test]
+	fn paging_and_unranged_reads_do_not_ask_for_a_summary() {
+		let mut context = Context::default();
+		let policy = aidash_domain::context::policy::Effective::of(None);
+		let read = aidash_domain::tool::builtin_contract("journal_read").unwrap();
+		let search = aidash_domain::tool::builtin_contract("journal_search").unwrap();
+		let query = aidash_domain::tool::builtin_contract("journal_query").unwrap();
+		let mut seq = 0;
+		let mut note = |context: &mut Context,
+		                contract: &aidash_domain::tool::ToolContract,
+		                input: Value,
+		                result: Value| {
+			seq += 1;
+			note_journal_result(
+				context,
+				uuid::Uuid::nil(),
+				contract,
+				&input,
+				// A success is recorded alike whichever Journal tool returned it.
+				&recorded("journal_read", result),
+				seq,
+				10,
+				&policy,
+			);
+		};
+		// One 9000-char original read in three pages.
+		for offset in [0, 4000, 8000] {
+			note(
+				&mut context,
+				&read,
+				json!({"from_seq":3,"through_seq":3,"offset":offset}),
+				json!({"text":"x","offset":offset,"total_chars":9000}),
+			);
+		}
+		for _ in 0..3 {
+			note(
+				&mut context,
+				&search,
+				json!({"query":"needle"}),
+				json!({"results":[{"seq":3}]}),
+			);
+			note(
+				&mut context,
+				&query,
+				json!({"code":"journal()"}),
+				json!({"contract":"aidash.journal.query/1","stdout":"ok"}),
+			);
+		}
+		assert!(!context.offload_reads.summary_pending);
+		assert!(!context.offload_reads.notice_pending);
+		// Reading the first page again still counts.
+		for _ in 0..2 {
+			note(
+				&mut context,
+				&read,
+				json!({"from_seq":3,"through_seq":3}),
+				json!({"text":"x","offset":0,"total_chars":9000}),
+			);
+		}
+		assert!(context.offload_reads.summary_pending);
+	}
+
+	#[test]
 	fn failed_or_spoofed_journal_results_do_not_record_reads() {
 		use aidash_domain::tool::{KnowledgeRefusal, Settlement};
 		let mut context = Context::default();
@@ -914,6 +1035,38 @@ mod tests {
 			),
 			(1, i64::MAX as u64)
 		);
+	}
+
+	#[rstest::rstest]
+	#[case::printed("partial", 1)]
+	#[case::silent("", 0)]
+	fn a_failed_cell_counts_as_a_read_only_when_it_printed(
+		#[case] stdout: &str,
+		#[case] reads: usize,
+	) {
+		use aidash_domain::tool::{KnowledgeRefusal, Settlement};
+		let mut context = Context::default();
+		let policy = aidash_domain::context::policy::Effective::of(None);
+		let contract = aidash_domain::tool::builtin_contract("journal_query").unwrap();
+		let receipt = KnowledgeRefusal::JournalCellFailed {
+			error: "ZeroDivisionError".into(),
+			stdout: stdout.into(),
+		}
+		.receipt(Settlement::Failed);
+		let result = recorded("journal_query", receipt);
+
+		note_journal_result(
+			&mut context,
+			uuid::Uuid::nil(),
+			&contract,
+			&json!({"code":"print(journal()); 1/0"}),
+			&result,
+			1,
+			0,
+			&policy,
+		);
+
+		assert_eq!(context.offload_reads.ranges.len(), reads);
 	}
 
 	#[test]
@@ -972,6 +1125,23 @@ mod tests {
 	}
 
 	#[test]
+	fn batch_sizes_an_unchanged_request_once() {
+		let mut context = Context::default();
+		for id in ["a", "b", "c"] {
+			turn(&mut context, id, 40);
+		}
+		turn(&mut context, "newest", 4000);
+		let mut estimates = 0;
+		let batch = batch(&mut context, 1000, 700, 250, 1, 0, |candidate| {
+			estimates += 1;
+			size(candidate)
+		});
+		assert!(batch.ranges.is_empty());
+		assert!(size(&context) > 700);
+		assert_eq!(estimates, 1);
+	}
+
+	#[test]
 	fn batch_offloads_oldest_until_target_and_keeps_newest_turn() {
 		let mut context = Context::default();
 		for id in ["a", "b", "c", "d"] {
@@ -994,6 +1164,20 @@ mod tests {
 	}
 
 	#[test]
+	fn protected_tail_is_bounded_by_size_not_only_count() {
+		let mut context = Context::default();
+		for id in ["a", "b", "c"] {
+			turn(&mut context, id, 4000);
+		}
+		let batch = batch(&mut context, 2500, 700, 250, 20, 0, size);
+		assert!(batch.ranges.iter().any(|r| r.from_seq == 2));
+		assert!(batch.ranges.iter().any(|r| r.from_seq == 4));
+		assert!(
+			matches!(&context.history[5].event, ContextEvent::Tool { result, .. } if !is_marker(result))
+		);
+	}
+
+	#[test]
 	fn a_read_back_result_is_not_offloaded_during_its_immunity() {
 		let mut context = Context::default();
 		turn(&mut context, "readback", 12_000);
@@ -1005,6 +1189,71 @@ mod tests {
 		assert!(!note_journal_read(&mut context, original, 2, 4, &policy));
 		assert!(intake(&mut context, 1000, 1, 7).ranges.is_empty());
 		assert_eq!(intake(&mut context, 1000, 1, 8).ranges.len(), 1);
+	}
+
+	#[test]
+	fn batch_shortens_and_omits_oldest_previews_before_grouping() {
+		let mut context = Context::default();
+		for n in 0..8 {
+			let mut pinned = json!({
+				"agent_state": {"phase": format!("{n}:{}", "s".repeat(1200))},
+				"thread": {"tasks": [{"title": format!("{n}:{}", "t".repeat(1200))}]},
+			});
+			aidash_domain::projection::native::record_step_state(&mut context, &pinned);
+			aidash_domain::projection::native::record_evidence(
+				&mut context,
+				&mut pinned,
+				usize::MAX,
+			);
+		}
+		context.journal.inferred_through = context.journal.head;
+		turn(&mut context, "newest", 10);
+
+		// Start from a history of individually offloaded entries.
+		let mut first = OffloadBatch::default();
+		for index in 0..16 {
+			replace(&mut context, index, &mut first);
+		}
+		assert_eq!(first.ranges.len(), 15);
+		let first_marker_head = match &context.history[0].event {
+			ContextEvent::StepState { state, .. } => state["head"].as_str().unwrap().len(),
+			_ => panic!("expected step state"),
+		};
+		assert_eq!(first_marker_head, 300);
+
+		// Tighter target forces preview shortening/omission on oldest entries
+		// without re-offloading any sequence or grouping when omission suffices.
+		let current = whole(&context);
+		let tight_window = ((current - 300) * 1000 / 700).max(100);
+		let (second, changed) =
+			batch_with_changes(&mut context, tight_window, 700, 50, 1, 2, whole);
+		assert!(changed);
+		assert!(
+			second.ranges.is_empty(),
+			"already-offloaded entries must not be re-emitted: {:?}",
+			second.ranges
+		);
+		match &context.history[0].event {
+			ContextEvent::StepState { state, .. } => {
+				assert!(is_marker(state));
+				assert!(!is_grouped_marker(state));
+				assert!(
+					state
+						.get("head")
+						.and_then(Value::as_str)
+						.is_none_or(|head| head.chars().count() < 300)
+				);
+			}
+			_ => panic!("expected step state"),
+		}
+		// Newest eligible state before latest keeps its 300-char preview when
+		// shortening oldest entries already reached target.
+		match &context.history[12].event {
+			ContextEvent::StepState { state, .. } => {
+				assert_eq!(state["head"].as_str().map(|s| s.chars().count()), Some(300));
+			}
+			_ => panic!("expected step state"),
+		}
 	}
 
 	#[test]

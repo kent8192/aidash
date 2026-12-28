@@ -22,13 +22,13 @@ use common::{
 	upstream_fixtures::{self, reply},
 };
 use reinhardt::ServerRouter as Router;
-use reinhardt::query::{ExprTrait as _, Query};
+use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 use reinhardt::test::fixtures::server::TestServerGuard;
 use serde_json::{Value, json};
 use std::{
 	collections::VecDeque,
 	sync::{Arc, Mutex},
-	time::Duration,
+	time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -556,6 +556,7 @@ impl Batching {
 struct Step {
 	before: Run,
 	after: Run,
+	elapsed: Duration,
 }
 
 /// Drive the Run to completion with a real worker, recording every step.
@@ -573,7 +574,9 @@ async fn complete(f: &Federation, run: Uuid) -> Vec<Step> {
 		if before.phase() == RunPhase::Completed {
 			return steps;
 		}
+		let started = Instant::now();
 		assert!(worker.worker_once().await.unwrap(), "{:?}", before.state);
+		let elapsed = started.elapsed();
 		let after = aidash_server::database::test_root(async |outside| {
 			f.store.run(outside, &TEST_FIXTURE, run).await
 		})
@@ -588,7 +591,11 @@ async fn complete(f: &Federation, run: Uuid) -> Vec<Step> {
 			after.phase(),
 			after.causes
 		);
-		steps.push(Step { before, after });
+		steps.push(Step {
+			before,
+			after,
+			elapsed,
+		});
 	}
 	panic!("run {run} did not complete");
 }
@@ -1419,6 +1426,37 @@ async fn rejected_batch_admission_writes_nothing(
 	b.close().await;
 }
 
+fn percentile(samples: &mut [Duration], percentile: usize) -> Duration {
+	samples.sort();
+	samples[((samples.len() - 1) * percentile) / 100]
+}
+
+fn report(label: &str, samples: &mut [Duration]) {
+	let (p50, p95) = (percentile(samples, 50), percentile(samples, 95));
+	println!(
+		"{label:<44} n={:<3} p50={:>8.2}ms p95={:>8.2}ms",
+		samples.len(),
+		p50.as_secs_f64() * 1e3,
+		p95.as_secs_f64() * 1e3
+	);
+}
+
+/// Wall time of the worker steps that executed one model response's calls.
+fn tool_phase(steps: &[Step]) -> (Duration, usize) {
+	let tool_steps = steps
+		.iter()
+		.filter(|step| step.before.phase() == RunPhase::ToolCall)
+		.filter(|step| {
+			let before = step.before.state.tool().unwrap();
+			before.cursor < before.response.tool_calls.len()
+		})
+		.collect::<Vec<_>>();
+	(
+		tool_steps.iter().map(|step| step.elapsed).sum(),
+		tool_steps.len(),
+	)
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn tool_parallelism_rollback_refuses_unfinished_runs_pinning_shared_read_tools(
@@ -1486,6 +1524,168 @@ async fn tool_parallelism_rollback_refuses_unfinished_runs_pinning_shared_read_t
 		.execute(&admin)
 		.await
 		.unwrap();
+	b.close().await;
+}
+
+/// Prints latency only; it asserts nothing about speedup.
+#[rstest::rstest]
+#[tokio::test]
+#[ignore = "benchmark: run with -- --ignored --nocapture"]
+async fn tool_batch_latency_benchmark(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	const ITERATIONS: usize = 10;
+	const READS: usize = 4;
+	let texts: Vec<_> = (0..READS)
+		.map(|index| {
+			format!(
+				"{index} {}",
+				"東京の資料 with a few searchable words\n".repeat(16)
+			)
+		})
+		.collect();
+	let b = Batching::with_files(runtime, scripted_model, 4, &texts).await;
+	let first = b.delegate(b.task).await;
+	complete(&b.f, first.id).await;
+	let mut sequential = b.f.clone();
+	sequential.store.tool_slots = ToolSlots::new(1);
+	for (workload, writes) in [("reads", false), ("interleaved read/write", true)] {
+		for (label, federation) in [("parallelism 1", &sequential), ("parallelism 4", &b.f)] {
+			let mut tool_phases = Vec::new();
+			let mut whole = Vec::new();
+			let mut step_counts = Vec::new();
+			for iteration in 0..ITERATIONS {
+				let task = b.new_task().await;
+				let run = b.delegate(task).await;
+				let mut calls = Vec::new();
+				for (index, file) in b.files.iter().enumerate() {
+					if writes && index == READS / 2 {
+						calls.push((
+							"write".to_owned(),
+							"workspace_message",
+							json!({"content":format!("progress {iteration}")}),
+						));
+					}
+					calls.push((
+						format!("read-{index}"),
+						"file_read",
+						json!({"file_id":file["file_id"],"representation":"text","max_bytes":512}),
+					));
+				}
+				b.script(
+					&calls
+						.iter()
+						.map(|(id, name, input)| (id.as_str(), *name, input.clone()))
+						.collect::<Vec<_>>(),
+				);
+				let started = Instant::now();
+				let steps = complete(federation, run.id).await;
+				whole.push(started.elapsed());
+				let (phase, count) = tool_phase(&steps);
+				tool_phases.push(phase);
+				step_counts.push(count);
+				let observed = tool_events(
+					&aidash_server::database::test_root(async |outside| {
+						b.f.store.run(outside, &TEST_FIXTURE, run.id).await
+					})
+					.await
+					.unwrap(),
+				);
+				assert_eq!(observed.len(), calls.len());
+			}
+			let workload = format!("{workload} ({label})");
+			println!(
+				"{workload}: tool steps per response {:?}",
+				step_counts.iter().max()
+			);
+			report(&format!("{workload} tool phase"), &mut tool_phases);
+			report(&format!("{workload} whole run"), &mut whole);
+		}
+	}
+	// Admission alone: one batch transaction versus one per call.
+	let mut batched = Vec::new();
+	let mut separate = Vec::new();
+	for iteration in 0..ITERATIONS {
+		let task = b.new_task().await;
+		let run = b.delegate(task).await;
+		let worker = Uuid::new_v4();
+		let mut leased = b.f.store.lease_run(worker, 30).await.unwrap().unwrap();
+		assert_eq!(leased.id, run.id);
+		leased.state = RunState::ToolCall(Box::new(common::tool_call(
+			json!({"included_input_seq":leased.observed_input_seq}),
+		)));
+		let input = json!({"file_id":Uuid::new_v4(),"representation":"text"});
+		let keys = (0..READS)
+			.map(|index| format!("{}:{iteration}:{index}", run.id))
+			.collect::<Vec<_>>();
+		leased.state.tool_mut().unwrap().batch_end = Some(READS);
+		let calls = keys
+			.iter()
+			.map(|key| (key.as_str(), "file_read", &input))
+			.collect::<Vec<_>>();
+		let started = Instant::now();
+		b.f.store
+			.invocation_start_batch(&TEST_FIXTURE, &leased, worker, &calls)
+			.await
+			.unwrap();
+		batched.push(started.elapsed());
+		leased.state.tool_mut().unwrap().batch_end = None;
+		let started = Instant::now();
+		for key in &keys {
+			b.f.store
+				.invocation_start(
+					&TEST_FIXTURE,
+					&leased,
+					worker,
+					&format!("{key}:sequential"),
+					"file_read",
+					&input,
+					true,
+				)
+				.await
+				.unwrap();
+		}
+		separate.push(started.elapsed());
+		let mut release = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *release,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), "COMPLETED")
+					.value(Alias::new("lease_owner"), Option::<Uuid>::None)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+			},
+		)
+		.await
+		.unwrap();
+		aidash_server::database::lock_order::execute_delete_for(
+			&mut *release,
+			aidash_server::database::lock_order::LockResource::RunLeases,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			true,
+			|delete| {
+				delete.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)));
+			},
+		)
+		.await
+		.unwrap();
+		release.commit().await.unwrap();
+	}
+	report(
+		&format!("admission of {READS} calls (one batch tx)"),
+		&mut batched,
+	);
+	report(
+		&format!("admission of {READS} calls (one tx per call)"),
+		&mut separate,
+	);
 	b.close().await;
 }
 

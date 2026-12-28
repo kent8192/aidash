@@ -42,3 +42,13 @@ pub(crate) fn forward() -> String {
 pub(crate) fn backward() -> String {
 	statement(&["openai_compatible"], "openai")
 }
+
+#[cfg(test)]
+mod tests {
+	#[test]
+	fn only_grant_less_embeddings_change() {
+		assert!(super::forward().contains("IN ('openrouter', 'openai')"));
+		assert!(super::forward().contains("provider_credential"));
+		assert!(super::backward().contains("'\"openai\"'"));
+	}
+}

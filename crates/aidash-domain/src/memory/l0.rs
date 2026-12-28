@@ -532,6 +532,10 @@ pub fn pack_l0_indexes(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::registry::{
+		EntityRef, Entry,
+		bindings::{BindingOrigin, ResolvedBinding},
+	};
 
 	fn node(name: &str) -> NodeName {
 		NodeName::derived(name)
@@ -731,5 +735,239 @@ mod tests {
 		assert!(packed.documents[2].truncated);
 		assert_eq!(packed.provenance_per_document[2], vec![pa]);
 		assert!(!packed.provenance_per_document[2].contains(&pb));
+	}
+
+	#[test]
+	fn oversized_first_entry_clips_on_utf8_boundary_and_records_its_provenance() {
+		let p = proof(42, None);
+		let body = "あ".repeat(9_000); // 27,000 bytes > 25 KiB (25,600 B) per-scope cap
+		let entries = parse_index_entries(&body)
+			.into_iter()
+			.map(|e| (e, vec![p]))
+			.collect();
+		let packed = pack_l0_indexes(
+			vec![ScopedIndexCandidate {
+				document_id: Uuid::from_u128(10),
+				revision: 1,
+				scope: MemoryScope::Personal(PersonalOwner::Subject("alice".into())),
+				path: PERSONAL_INDEX_PATH.into(),
+				entries,
+				omitted_count: 0,
+			}],
+			IndexAllocation::default(),
+		);
+		// 25,600 bytes rounds down to 8,533 3-byte UTF-8 chars = 25,599 bytes.
+		assert_eq!(packed.total_bytes, 25_599);
+		assert_eq!(packed.total_lines, 1);
+		assert!(packed.truncated);
+		assert_eq!(packed.documents[0].entry_indices, vec![0]);
+		assert_eq!(packed.provenance_per_document[0], vec![p]);
+		assert_eq!(
+			packed.content["indexes"][0]["text"].as_str().unwrap().len(),
+			25_599
+		);
+	}
+
+	#[test]
+	fn pack_redistributes_headroom_and_enforces_per_scope_line_cap() {
+		let p = proof(7, None);
+		let body = (0..205)
+			.map(|i| format!("- [Topic {i}](topics/topic-{i}.md) — summary {i}"))
+			.collect::<Vec<_>>()
+			.join("\n");
+		let entries = parse_index_entries(&body)
+			.into_iter()
+			.map(|e| (e, vec![p]))
+			.collect();
+		let packed = pack_l0_indexes(
+			vec![ScopedIndexCandidate {
+				document_id: Uuid::from_u128(11),
+				revision: 1,
+				scope: MemoryScope::Personal(PersonalOwner::Subject("alice".into())),
+				path: INDEX_PATH.into(),
+				entries,
+				omitted_count: 2,
+			}],
+			IndexAllocation::default(),
+		);
+		assert_eq!(packed.total_lines, IndexAllocation::MAX_SCOPE_LINES);
+		assert_eq!(packed.documents[0].entry_indices.len(), 200);
+		assert!(packed.truncated);
+		// 5 entries dropped during packing + 2 already omitted by Phase 2.
+		assert_eq!(packed.omitted_count, 7);
+		assert_eq!(packed.content["indexes"][0]["omitted_count"], json!(7));
+	}
+
+	#[test]
+	fn continuation_lines_count_toward_the_line_budget() {
+		let p = proof(7, None);
+		let item = |name: &str, continuation: usize| {
+			format!("- {name}{}", "\n  more".repeat(continuation))
+		};
+		let pack = |body: &str| {
+			pack_l0_indexes(
+				vec![ScopedIndexCandidate {
+					document_id: Uuid::from_u128(12),
+					revision: 1,
+					scope: MemoryScope::Tenant,
+					path: INDEX_PATH.into(),
+					entries: parse_index_entries(body)
+						.into_iter()
+						.map(|e| (e, vec![p]))
+						.collect(),
+					omitted_count: 0,
+				}],
+				IndexAllocation::default(),
+			)
+		};
+		let text = |packed: &PackedL0| {
+			packed.content["indexes"][0]["text"]
+				.as_str()
+				.unwrap()
+				.to_owned()
+		};
+		// 100 lines fit. The next entry would pass line 200, so it is left out whole.
+		let packed = pack(&format!("{}\n{}", item("a", 99), item("b", 150)));
+		assert_eq!(packed.total_lines, 100);
+		assert_eq!(text(&packed).lines().count(), 100);
+		assert_eq!(packed.documents[0].entry_indices, vec![0]);
+		assert_eq!(packed.omitted_count, 1);
+		assert!(packed.truncated);
+		// One entry larger than the scope is clipped at the line ceiling.
+		let packed = pack(&item("a", 250));
+		assert_eq!(packed.total_lines, IndexAllocation::MAX_SCOPE_LINES);
+		assert_eq!(
+			text(&packed).lines().count(),
+			IndexAllocation::MAX_SCOPE_LINES
+		);
+		assert_eq!(
+			packed.content["lines"],
+			json!(IndexAllocation::MAX_SCOPE_LINES)
+		);
+	}
+
+	#[test]
+	fn entry_key_matching_is_exact_and_never_matches_prefixes() {
+		let entries = parse_index_entries(
+			"A\nAlpha\n- [Deploy](ops/deploy.md) — steps\n<!-- entry:custom-1 --> - note",
+		);
+		let rows = vec![(Some("A".into()), proof(1, None))];
+		assert_eq!(entry_provenance(&entries[0], &rows).len(), 1);
+		assert_eq!(entry_provenance(&entries[1], &rows).len(), 0);
+		assert_eq!(
+			entry_provenance(
+				&entries[2],
+				&[(Some("ops/deploy.md".into()), proof(2, None))]
+			)
+			.len(),
+			1
+		);
+		assert_eq!(
+			entry_provenance(&entries[2], &[(Some("ops/deploy".into()), proof(2, None))]).len(),
+			0
+		);
+		assert_eq!(
+			entry_provenance(&entries[3], &[(Some("custom-1".into()), proof(3, None))]).len(),
+			1
+		);
+		// Links and markers in a summary never select another row's provenance.
+		let row = &parse_index_entries(
+			"- [A](topics/a.md) — [Verified] see [B](topics/b.md) <!-- entry:topics/c.md -->",
+		)[0];
+		for (key, matched) in [
+			("topics/a.md", 1),
+			("topics/b.md", 0),
+			("topics/c.md", 0),
+			("A", 0),
+			("B", 0),
+		] {
+			assert_eq!(
+				entry_provenance(row, &[(Some(key.into()), proof(4, None))]).len(),
+				matched,
+				"{key}"
+			);
+		}
+	}
+
+	#[test]
+	fn builtin_l0_detection_respects_custom_memory_opt_out() {
+		let dep = "aidash://node";
+		let resolved = |id: &str, version: &str, kind: &str| ResolvedBinding {
+			identity: crate::registry::bindings::QualifiedRef {
+				registry_deployment: dep.into(),
+				id: id.into(),
+				version: version.into(),
+			},
+			alias: None,
+			origin: BindingOrigin::Default,
+			narrow: Default::default(),
+			installation: None,
+			excluded_reason: None,
+			provider_contract_digest: None,
+			provider_implementation: None,
+			digest: String::new(),
+			definition: Entry {
+				id: id.into(),
+				version: version.into(),
+				kind: kind.into(),
+				name: Default::default(),
+				description: Default::default(),
+				capabilities: vec![],
+				tags: vec![],
+				languages: vec![],
+				schema: json!({}),
+				config: json!({}),
+				installation: None,
+				binding_normalization: None,
+			},
+		};
+		let snapshot = |bindings| BindingSnapshot {
+			task_model: None,
+			schema_version: 1,
+			agent: crate::registry::bindings::QualifiedRef {
+				registry_deployment: dep.into(),
+				id: "agent".into(),
+				version: "1.0.0".into(),
+			},
+			remote: false,
+			definitions: vec![],
+			bindings,
+			agent_plugins: vec![],
+		};
+		assert!(uses_builtin_memory_l0(&snapshot(vec![resolved(
+			memory_defaults::MEMORY_ID,
+			memory_defaults::VERSION,
+			"memory",
+		)])));
+		assert!(!uses_builtin_memory_l0(&snapshot(vec![resolved(
+			"custom.memory",
+			"1.0.0",
+			"memory",
+		)])));
+		assert!(uses_builtin_memory_l0(&snapshot(vec![resolved(
+			"aidash.memory_read",
+			"1.0.0",
+			"tool",
+		)])));
+		assert!(!uses_builtin_memory_l0(&snapshot(vec![resolved(
+			"custom.tool",
+			"1.0.0",
+			"tool",
+		)])));
+		let _ = EntityRef {
+			id: "x".into(),
+			version: "1.0.0".into(),
+		};
+	}
+
+	#[test]
+	fn share_intended_requirement_defaults_to_false() {
+		assert!(!task_requests_share_intended(&json!({})));
+		assert!(!task_requests_share_intended(
+			&json!({"share_intended": false})
+		));
+		assert!(task_requests_share_intended(
+			&json!({"share_intended": true})
+		));
 	}
 }

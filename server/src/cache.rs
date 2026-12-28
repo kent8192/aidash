@@ -994,6 +994,98 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn expired_versions_are_reclaimed_without_reading_the_old_key() {
+		let cache = JournalCache::in_memory(Some(Duration::from_millis(50)), 1);
+		cache.safe_set("old", &1_u64).await;
+		assert_eq!(cache.l1().get_statistics().await.entry_count, 1);
+		let next = cache.with_history_generation(2);
+		drop(cache);
+		tokio::time::timeout(Duration::from_secs(3), async {
+			while next.l1().get_statistics().await.entry_count != 0 {
+				tokio::time::sleep(Duration::from_millis(20)).await;
+			}
+		})
+		.await
+		.expect("unread expired keys must be reclaimed");
+	}
+
+	#[rstest::rstest]
+	fn cache_config_validates_memory_and_redis_settings() {
+		let memory = CacheConfig::from_settings(
+			&CacheSettings::default(),
+			&crate::config::settings::JournalCacheSettings {
+				history_generation: 1,
+			},
+		)
+		.unwrap();
+		assert_eq!(memory.redis_url, None);
+		assert_eq!(memory.ttl, Some(Duration::from_secs(300)));
+		assert_eq!(memory.history_generation, 1);
+
+		let redis_settings: CacheSettings = serde_json::from_value(serde_json::json!({
+			"backend": "redis",
+			"location": "redis://127.0.0.1:6379",
+			"timeout": 120
+		}))
+		.unwrap();
+		let redis = CacheConfig::from_settings(
+			&redis_settings,
+			&crate::config::settings::JournalCacheSettings {
+				history_generation: 3,
+			},
+		)
+		.unwrap();
+		assert_eq!(redis.redis_url.as_deref(), Some("redis://127.0.0.1:6379"));
+		assert_eq!(redis.ttl, Some(Duration::from_secs(120)));
+		assert_eq!(redis.history_generation, 3);
+
+		let no_expiry: CacheSettings =
+			serde_json::from_value(serde_json::json!({"backend":"memory","timeout":0})).unwrap();
+		assert!(
+			CacheConfig::from_settings(
+				&no_expiry,
+				&crate::config::settings::JournalCacheSettings {
+					history_generation: 1
+				}
+			)
+			.is_err()
+		);
+
+		let missing_location: CacheSettings =
+			serde_json::from_value(serde_json::json!({"backend": "redis"})).unwrap();
+		assert!(
+			CacheConfig::from_settings(
+				&missing_location,
+				&crate::config::settings::JournalCacheSettings {
+					history_generation: 1,
+				},
+			)
+			.is_err()
+		);
+	}
+
+	#[rstest::rstest]
+	fn cache_keys_scope_every_required_dimension_without_collisions() {
+		let subnode = Uuid::from_u128(42);
+		let a = sample_identity(subnode);
+		let mut b = a.clone();
+		b.tenant = "acme:n=other".into();
+		assert_ne!(
+			journal_versioned_key(&a, 1, SUBNODE_JOURNAL_FORMAT_VERSION, 7),
+			journal_versioned_key(&b, 1, SUBNODE_JOURNAL_FORMAT_VERSION, 7),
+		);
+		let key = journal_versioned_key(&a, 2, SUBNODE_JOURNAL_FORMAT_VERSION, 99);
+		assert!(key.contains("d=aidash%3A%2F%2Fnode-a"));
+		assert!(key.contains("placement=placement-a"));
+		assert!(key.contains("t=acme"));
+		assert!(key.contains("n=node-1"));
+		assert!(key.contains(&format!("card={}", a.card_trace)));
+		assert!(key.contains(&format!("sub={subnode}")));
+		assert!(key.contains("hg=2"));
+		assert!(key.contains("seq=99"));
+	}
+
+	#[tokio::test]
 	async fn late_older_write_and_ahead_or_mismatched_entries_are_rejected() {
 		let cache = JournalCache::in_memory(Some(Duration::from_secs(60)), 1);
 		let id = sample_identity(Uuid::from_u128(100));

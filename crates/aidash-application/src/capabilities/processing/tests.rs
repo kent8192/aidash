@@ -225,6 +225,26 @@ async fn acknowledgement_keeps_health_send_and_database_mark_in_order(repository
 	assert_eq!(cursor.operation, Uuid::from_u128(1));
 }
 #[rstest]
+#[tokio::test]
+async fn failed_job_acknowledgement_keeps_the_receipt_retryable(repository: Repository) {
+	repository.0.lock().unwrap().ack_failure = true;
+	let mut cursor = ReceiptCursor::default();
+	assert!(run_acknowledge(&repository, &mut cursor).await.is_err());
+	assert!(repository.0.lock().unwrap().marked.is_empty());
+	assert_eq!(cursor.operation, Uuid::from_u128(1));
+}
+#[rstest]
+#[tokio::test]
+async fn retired_receipts_do_not_contact_the_runner(repository: Repository) {
+	repository.0.lock().unwrap().external_agent = false;
+	run_acknowledge(&repository, &mut ReceiptCursor::default())
+		.await
+		.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert_eq!(trace.calls, ["receipts"]);
+	assert!(trace.marked.is_empty());
+}
+#[rstest]
 #[case::health("health")]
 #[case::mark("mark")]
 #[tokio::test]
@@ -245,6 +265,18 @@ async fn failed_health_or_mark_preserves_the_error_and_cursor_without_a_false_re
 	assert!(trace.marked.is_empty());
 	assert_eq!(cursor.operation, Uuid::from_u128(1));
 }
+#[rstest]
+#[tokio::test]
+async fn an_empty_receipt_page_wraps_the_cursor_back_to_nil(repository: Repository) {
+	let mut cursor = ReceiptCursor::default();
+	run_acknowledge(&repository, &mut cursor).await.unwrap();
+	run_acknowledge(&repository, &mut cursor).await.unwrap();
+	run_acknowledge(&repository, &mut cursor).await.unwrap();
+	assert_eq!(
+		repository.0.lock().unwrap().after,
+		vec![Uuid::nil(), Uuid::from_u128(1), Uuid::nil()]
+	);
+}
 async fn run_sweep(
 	repository: &dyn OperationProcessingRepository,
 	runner: &dyn RunnerTransport,
@@ -257,6 +289,39 @@ async fn run_sweep(
 	.await
 }
 
+#[rstest]
+#[tokio::test]
+async fn receipt_failure_does_not_terminate_a_reconciliation_batch(repository: Repository) {
+	repository.0.lock().unwrap().health_failure = true;
+	assert!(
+		run_sweep(&repository, &repository, &mut ReceiptCursor::default())
+			.await
+			.is_ok()
+	);
+	assert!(repository.0.lock().unwrap().marked.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn failed_operation_reconciliation_does_not_starve_following_ids_or_receipts(
+	repository: Repository,
+) {
+	repository.0.lock().unwrap().active = vec![Uuid::from_u128(2), Uuid::from_u128(3)];
+	run_sweep(&repository, &repository, &mut ReceiptCursor::default())
+		.await
+		.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert!(
+		trace
+			.calls
+			.contains(&format!("snapshot:{}", Uuid::from_u128(2)))
+	);
+	assert!(
+		trace
+			.calls
+			.contains(&format!("snapshot:{}", Uuid::from_u128(3)))
+	);
+	assert_eq!(trace.marked.len(), 1);
+}
 #[rstest]
 #[tokio::test]
 async fn domain_quota_failures_retain_the_same_blocked_publication_disclosure(
@@ -302,6 +367,20 @@ async fn fatal_scan_and_blocked_update_errors_stop_the_batch_before_receipt_work
 			.contains(&"receipts".into())
 	);
 }
+#[rstest]
+#[case::native_conflict(Error::Conflict("STORAGE_QUOTA: tenant".into()),true)]
+#[case::domain_conflict(Error::Domain(aidash_domain::Error::Conflict("runner output quota".into())),true)]
+#[case::external(
+	Error::upstream(crate::upstream::Service::Runner, "call Runner", "runner output quota"),
+	false
+)]
+#[case::other_conflict(Error::Conflict("AREA_BUSY".into()),false)]
+fn publication_disclosure_preserves_conflict_classification_across_the_domain_boundary(
+	#[case] error: Error,
+	#[case] blocked: bool,
+) {
+	assert_eq!(blocked_publication(&error).is_some(), blocked);
+}
 
 #[async_trait]
 impl PodUsageRepository for Repository {
@@ -346,6 +425,33 @@ impl PodUsageRepository for Repository {
 }
 
 #[rstest]
+#[case::configured(true, 2)]
+#[case::runnerless(false, 0)]
+#[tokio::test]
+async fn allocation_polling_depends_on_runner_configuration(
+	repository: Repository,
+	#[case] runner_configured: bool,
+	#[case] expected_scans: usize,
+) {
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.runner_configured = runner_configured;
+		trace.rows.clear();
+	}
+	let mut cursor = ReceiptCursor::default();
+	run_sweep(&repository, &repository, &mut cursor)
+		.await
+		.unwrap();
+	run_sweep(&repository, &repository, &mut cursor)
+		.await
+		.unwrap();
+	assert_eq!(
+		repository.0.lock().unwrap().allocation_scans,
+		expected_scans
+	);
+}
+
+#[rstest]
 #[tokio::test(start_paused = true)]
 async fn unavailable_runner_delays_only_allocation_polling_for_sixty_seconds(
 	repository: Repository,
@@ -379,4 +485,23 @@ async fn unavailable_runner_delays_only_allocation_polling_for_sixty_seconds(
 		.await
 		.unwrap();
 	assert_eq!(repository.0.lock().unwrap().allocation_scans, 3);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn pending_evidence_does_not_delay_the_next_page_of_a_scan(repository: Repository) {
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.allocation_more_pages = true;
+		trace.rows.clear();
+	}
+	let mut cursor = ReceiptCursor::default();
+	run_sweep(&repository, &repository, &mut cursor)
+		.await
+		.unwrap();
+	run_sweep(&repository, &repository, &mut cursor)
+		.await
+		.unwrap();
+	assert_eq!(repository.0.lock().unwrap().allocation_scans, 2);
+	assert!(cursor.allocation_retry_at.is_none());
 }

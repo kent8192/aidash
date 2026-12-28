@@ -300,6 +300,54 @@ async fn denied_inspection_cannot_enumerate_drafts_or_any_history() {
 }
 #[rstest]
 #[tokio::test]
+async fn factual_sources_are_sorted_and_incident_reads_start_only_after_commit() {
+	let repo = Repository::new();
+	let page = read(
+		&repo,
+		reference(),
+		AuditQuery {
+			offset: 0,
+			tenant: None,
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		page.items
+			.iter()
+			.map(|i| i.source.as_str())
+			.collect::<Vec<_>>(),
+		vec!["incident", "catalog", "sandbox", "registry"]
+	);
+	assert_eq!(
+		page.items[0].details,
+		json!({"incident_id":Uuid::from_u128(99),"change":{"status":"resolved"}})
+	);
+	assert_eq!(
+		page.items[1].details,
+		json!({"tenant":"tenant","node":"brave-otter-k3m9q2xa","revision":3,"enabled":false})
+	);
+	assert_eq!(page.items[2].actor, None);
+	assert_eq!(page.next_offset, None);
+	assert_eq!(
+		repo.state.lock().unwrap().calls,
+		vec![
+			"begin",
+			"inspection",
+			"registrations",
+			"draft",
+			"draft_authority",
+			"test",
+			"catalog_authority",
+			"catalog_history",
+			"commit",
+			"incidents",
+			"incident_events"
+		]
+	);
+}
+#[rstest]
+#[tokio::test]
 async fn wrong_tenant_or_hidden_draft_cannot_disclose_its_registration_or_sandbox() {
 	let mut repo = Repository::new();
 	repo.count = 2;
@@ -330,6 +378,38 @@ async fn wrong_tenant_or_hidden_draft_cannot_disclose_its_registration_or_sandbo
 			.filter(|c| **c == "draft_authority")
 			.count(),
 		1
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn catalog_and_incident_denials_hide_only_those_sources() {
+	let mut repo = Repository::new();
+	repo.catalog_allowed = false;
+	repo.incident_denied = true;
+	let page = read(
+		&repo,
+		reference(),
+		AuditQuery {
+			offset: 0,
+			tenant: None,
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		page.items
+			.iter()
+			.map(|i| i.source.as_str())
+			.collect::<Vec<_>>(),
+		vec!["sandbox", "registry"]
+	);
+	assert!(
+		!repo
+			.state
+			.lock()
+			.unwrap()
+			.calls
+			.contains(&"catalog_history")
 	);
 }
 #[rstest]

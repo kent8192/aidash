@@ -249,3 +249,39 @@ impl RenewalRepository for Grants {
 			.map_err(Into::into)
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// `expires_at <= CLOCK_TIMESTAMP() + make_interval(secs => 300)`, built by the query builder:
+	/// `make_interval`'s six leading arguments are zero, and the seconds are double precision.
+	#[test]
+	fn the_renewal_window_is_built_without_raw_sql() {
+		let (sql, values) = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("authorization_remote_grants"))
+			.and_where(Expr::col(Alias::new("expires_at")).lte(seconds_from_now(300)))
+			.build(PostgresQueryBuilder);
+		assert_eq!(
+			sql,
+			"SELECT \"id\" FROM \"authorization_remote_grants\" WHERE \"expires_at\" <= \
+			CLOCK_TIMESTAMP() + make_interval($1, $2, $3, $4, $5, $6, $7)"
+		);
+		assert_eq!(
+			format!("{values:?}"),
+			format!(
+				"{:?}",
+				reinhardt::query::Values(vec![
+					0_i32.into(),
+					0_i32.into(),
+					0_i32.into(),
+					0_i32.into(),
+					0_i32.into(),
+					0_i32.into(),
+					300_f64.into(),
+				])
+			)
+		);
+	}
+}

@@ -293,6 +293,93 @@ async fn registry_mcp_refreshes_once_and_restarts_the_call(
 }
 
 #[rstest::rstest]
+#[case::modern(true)]
+#[case::legacy(false)]
+#[tokio::test]
+async fn plugin_cached_session_reads_the_current_bearer_for_every_request(#[case] modern: bool) {
+	let server = upstream("never", 401, false, modern).await;
+	let endpoint = format!("{}/mcp", server.url());
+	let source = Arc::new(Tokens::default());
+	let auth = connection(&endpoint, source.clone());
+	let sessions = crate::plugin_sessions::McpPluginSessions::new(
+		permitting([endpoint.as_str()]),
+		ToolClients::new().unwrap(),
+	)
+	.scoped("fixture");
+	let run = uuid::Uuid::new_v4();
+	let identity = PluginServer {
+		plugin: "demo".to_owned().try_into().unwrap(),
+		digest: "copy".into(),
+		server: "search".to_owned().try_into().unwrap(),
+	};
+	let remote = RemoteServer {
+		url: endpoint.parse().unwrap(),
+		headers: vec![],
+	};
+	let listed =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				sessions
+					.list(outside, run, &identity, &remote, Some(&auth))
+					.await
+			},
+		))
+		.await
+		.unwrap();
+	let digest = schema_digest(&listed[0].input_schema);
+	for generation in [0, 1] {
+		source.generation.store(generation, SeqCst);
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					sessions
+						.call(
+							outside,
+							run,
+							&identity,
+							&remote,
+							"lookup",
+							&digest,
+							true,
+							json!({}),
+							"call",
+							Some(&auth),
+						)
+						.await
+				},
+			))
+			.await
+			.unwrap();
+		assert_eq!(result["content"][0]["text"], "authenticated");
+	}
+	let requests = server.all_calls();
+	let calls: Vec<_> = requests
+		.iter()
+		.filter(|r| r.body_json::<Value>().unwrap()["method"] == "tools/call")
+		.collect();
+	assert_eq!(calls.len(), 2);
+	assert_eq!(calls[0].headers["authorization"], "Bearer token-0");
+	assert_eq!(calls[1].headers["authorization"], "Bearer token-1");
+	assert_eq!(
+		requests
+			.iter()
+			.filter(|r| matches!(
+				r.body_json::<Value>().unwrap()["method"].as_str(),
+				Some("initialize" | "server/discover")
+			))
+			.count(),
+		if modern { 1 } else { 2 }
+	);
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| sessions.close(outside, run).await,
+	))
+	.await;
+}
+
+#[rstest::rstest]
 #[case::missing_initialize("all", 401, false, true, "connection_required")]
 #[case::missing_call("tools/call", 401, false, true, "connection_required")]
 #[case::refresh_initialize("all", 401, true, false, "")]
@@ -821,6 +908,16 @@ async fn http_connection_refusals_come_from_status_never_from_a_success_body(#[c
 	assert_eq!(server.all_calls().len(), 1);
 }
 
+/// A route source whose broker refuses to mint a token: the grant ended at refresh.
+struct EndedGrant(&'static str);
+#[async_trait]
+impl aidash_application::tenant_secrets::SecretRouteSource for EndedGrant {
+	async fn route(&self) -> Result<aidash_application::tenant_secrets::SecretRoute> {
+		Err(Error::Invalid(self.0.into()))
+	}
+	async fn invalidate(&self) {}
+}
+
 fn brokered_connection(
 	endpoint: &str,
 	source: Arc<dyn aidash_application::tenant_secrets::SecretRouteSource>,
@@ -839,6 +936,130 @@ fn brokered_connection(
 		)
 		.unwrap(),
 	}
+}
+
+fn http_config(endpoint: &str) -> ToolConfig {
+	ToolConfig::Http {
+		oauth_connection: None,
+		endpoint: endpoint.into(),
+		replay: "unsafe".into(),
+		secret: None,
+		secret_owner: Default::default(),
+	}
+}
+
+#[rstest::rstest]
+#[case::successful_body(200)]
+#[case::real_unauthorized(401)]
+#[case::real_scope_refusal(403)]
+#[tokio::test]
+async fn brokered_http_refusals_come_from_status_never_from_a_success_body(#[case] status: u16) {
+	let broker = MockServiceWorker::new();
+	let endpoint = "http://127.0.0.1:9/tool";
+	let body = json!({"error":"connection_required","resource":endpoint});
+	broker.handle(rest::post(UrlMatcher::regex("^/v1/forward")).respond({
+		let template = MockResponse::json(body.clone()).with_status(status);
+		match status {
+			401 => template.with_header("www-authenticate", "Bearer"),
+			403 => template.with_header(
+				"www-authenticate",
+				"Bearer error=\"insufficient_scope\", scope=\"files.read\"",
+			),
+			_ => template,
+		}
+	}));
+	broker.start().await;
+	let source = Arc::new(BrokerTokens {
+		base: format!("{}/v1/forward", broker.url()).parse().unwrap(),
+		generation: AtomicUsize::new(0),
+		invalidations: AtomicUsize::new(0),
+	});
+	let auth = brokered_connection(endpoint, source);
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				HttpTools::new(permitting([endpoint]), ToolClients::new().unwrap())
+					.invoke(
+						outside,
+						&http_config(endpoint),
+						json!({}),
+						"key",
+						Some(&auth),
+					)
+					.await
+			},
+		))
+		.await;
+	let resource = aidash_domain::oauth_connections::canonical_resource(endpoint).unwrap();
+	match status {
+		200 => assert_eq!(
+			result.unwrap(),
+			aidash_domain::agent_result::outside_body(body)
+		),
+		401 => assert_connection(result.unwrap_err(), "connection_required", &resource, None),
+		_ => assert_connection(
+			result.unwrap_err(),
+			"connection_scope_insufficient",
+			&resource,
+			Some("files.read"),
+		),
+	}
+	assert_eq!(broker.all_calls().len(), 1);
+}
+
+#[rstest::rstest]
+#[case::http_required(false, "connection_required")]
+#[case::http_scope(false, "connection_scope_insufficient")]
+#[case::mcp_required(true, "connection_required")]
+#[case::mcp_scope(true, "connection_scope_insufficient")]
+#[tokio::test]
+async fn a_broker_that_ended_the_grant_is_a_typed_refusal_before_any_request(
+	#[case] mcp: bool,
+	#[case] code: &'static str,
+) {
+	let endpoint = "http://127.0.0.1:9/tool";
+	let auth = brokered_connection(endpoint, Arc::new(EndedGrant(code)));
+	let tools = HttpTools::new(permitting([endpoint]), ToolClients::new().unwrap());
+	let result = if mcp {
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools
+					.invoke(
+						outside,
+						&config(endpoint.into()),
+						json!({}),
+						"key",
+						Some(&auth),
+					)
+					.await
+			},
+		))
+		.await
+	} else {
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools
+					.invoke(
+						outside,
+						&http_config(endpoint),
+						json!({}),
+						"key",
+						Some(&auth),
+					)
+					.await
+			},
+		))
+		.await
+	};
+	assert_connection(
+		result.unwrap_err(),
+		code,
+		&aidash_domain::oauth_connections::canonical_resource(endpoint).unwrap(),
+		None,
+	);
 }
 
 fn pasted() -> CallSecret {
@@ -930,4 +1151,46 @@ async fn preinstalled_anonymous_429_becomes_sign_in_refusal(
 			"expected ToolNotDelivered, got {error:?}"
 		);
 	}
+}
+
+#[rstest::rstest]
+#[case::unauthorized(401)]
+#[case::scope(403)]
+#[tokio::test]
+async fn an_http_tool_whose_pasted_secret_is_refused_answers_secret_rejected(#[case] status: u16) {
+	let server = MockServiceWorker::new();
+	server.handle(
+		rest::post("/tool").respond(match status {
+			401 => MockResponse::empty()
+				.with_status(401)
+				.with_header("www-authenticate", "Bearer"),
+			_ => MockResponse::empty().with_status(403).with_header(
+				"www-authenticate",
+				"Bearer error=\"insufficient_scope\", scope=\"files.write\"",
+			),
+		}),
+	);
+	server.start().await;
+	let endpoint = format!("{}/tool", server.url());
+	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+
+	let value =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools
+					.invoke(
+						outside,
+						&http_config(&endpoint),
+						json!({}),
+						"call-key",
+						Some(&pasted()),
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+
+	assert_eq!(value["error"], "secret_rejected", "{value}");
 }

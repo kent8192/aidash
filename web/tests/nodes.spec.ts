@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { readFileSync } from "node:fs";
 import type { NodeRecord } from "../src/generated/models";
 import { installBearerDashboard } from "./auth-fixture";
 import { defaultThreadApprovalMode, emptyOrgChart } from "./registry-fixture";
@@ -425,6 +426,112 @@ test("the selected Node decides which Threads are listed, and is remembered", as
   expect(errors).toEqual([]);
 });
 
+test("a link to a Thread of another Node opens in that Node", async ({
+  page,
+}) => {
+  const { errors } = await setup(page);
+  await page.goto("/collaboration?channel=w-lab");
+  await expect(
+    page.getByRole("heading", { name: "# Lab notebook", exact: true }),
+  ).toBeVisible();
+  await openAccountMenu(page);
+  await expect(page.getByTestId("node-selector")).toHaveValue("second");
+  expect(errors).toEqual([]);
+});
+
+test("a new Thread is created in the Node chosen in its form", async ({
+  page,
+}) => {
+  const { posts, errors } = await setup(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Prepare a channel", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByLabel("Node", { exact: true })).toHaveValue("first");
+  await dialog
+    .getByRole("textbox", { name: "Title", exact: true })
+    .fill("Draft");
+  await dialog.getByLabel("Request", { exact: true }).fill("Work here");
+  await dialog.getByLabel("Node", { exact: true }).selectOption("second");
+  await dialog.getByRole("button", { name: "Create", exact: true }).click();
+  await expect(page).toHaveURL(/channel=w-new/);
+  expect(posts).toEqual([
+    {
+      path: "/api/threads",
+      body: {
+        title: "Draft",
+        request: "Work here",
+        target_kind: "node",
+        target: { id: "second", version: "1" },
+      },
+    },
+  ]);
+  await openAccountMenu(page);
+  await expect(page.getByTestId("node-selector")).toHaveValue("second");
+  expect(errors).toEqual([]);
+});
+
+test("a saved video in the Node's Drive plays in its File preview", async ({
+  page,
+}) => {
+  // Saved files live in the Node's Drive (#1019); the Thread Working Area
+  // and its File preview pane are gone (#1176).
+  const { errors } = await setup(page);
+  const bytes = readFileSync(
+    new URL("./fixtures/preview.mp4", import.meta.url),
+  );
+  const reads: (string | null)[] = [];
+  await page.route(/\/api\/nodes\/first\/drive(\?.*)?$/, (route) =>
+    route.fulfill({
+      json: {
+        drive: { closed: false, head: 3 },
+        files: [
+          {
+            path: "saved.mp4",
+            size: bytes.length,
+            media_type: "video/mp4",
+            added_in_version: 3,
+          },
+        ],
+        versions: [],
+        trash: [],
+        drive_bytes: bytes.length,
+        scratch_capacity_bytes: null,
+        scratch_bytes: null,
+        can_write: false,
+        can_administer: false,
+        next_after: null,
+        index_confirmations: [],
+      },
+    }),
+  );
+  await page.route("**/api/nodes/first/drive/file?*", (route) => {
+    const url = new URL(route.request().url());
+    reads.push(
+      `${url.searchParams.get("path")}@${url.searchParams.get("version")}`,
+    );
+    return route.fulfill({ body: bytes, contentType: "video/mp4" });
+  });
+  await page.goto("/settings?view=nodes");
+  await page.getByRole("button", { name: "Preview", exact: true }).click();
+  const preview = page.getByRole("dialog", { name: "saved.mp4" });
+  const video = preview.locator("video");
+  await expect(video).toBeVisible();
+  await expect(video).toHaveAttribute("aria-label", "saved.mp4");
+  await expect(video).toHaveJSProperty("controls", true);
+  await expect
+    .poll(() =>
+      video.evaluate((element: HTMLVideoElement) => element.readyState),
+    )
+    .toBeGreaterThanOrEqual(1);
+  expect(reads).toEqual(["saved.mp4@3"]);
+  await page.keyboard.press("Escape");
+  await expect(preview).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("a Tenant Administrator adds and relabels Nodes", async ({ page }) => {
   const { posts, errors } = await setup(page);
   await page.goto("/settings?view=nodes");
@@ -535,6 +642,30 @@ test("registrations belong to the selected Node", async ({ page }) => {
     page.getByText("No Node is registered at this Node."),
   ).toBeVisible();
   await expect(page.locator("[data-registration]")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("a question is listed and answered within its selected Node", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { lab: { request: true } });
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: /^Decisions/ })).toHaveCount(0);
+  await openAccountMenu(page);
+  await page.getByTestId("node-selector").selectOption("second");
+  await page.getByRole("button", { name: /^Decisions/ }).click();
+  const queue = page.getByRole("button", {
+    name: /Lab \/ Lab notebook.*Which sample goes first\?/,
+  });
+  await expect(queue).toContainText("Lab / Lab notebook");
+  await queue.click();
+  const dialog = page.getByRole("dialog", { name: "Human input", exact: true });
+  await expect(dialog.getByText("Which sample goes first?")).toBeVisible();
+  await expect(page).toHaveURL(/channel=w-lab/);
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await openAccountMenu(page);
+  await expect(page.getByTestId("node-selector")).toHaveValue("second");
   expect(errors).toEqual([]);
 });
 
@@ -1124,6 +1255,53 @@ for (const [offering, notice] of [
     }
   });
 }
+
+test("an empty receiver Tool Ask page continues to Home asks", async ({
+  page,
+}) => {
+  await setup(page, { toolAsks: true });
+  const source = `${deployment}/sibling`;
+  const cursors: Array<string | null> = [];
+  await page.route("**/tool-asks**", (route) => {
+    const cursor = new URL(route.request().url()).searchParams.get("cursor");
+    cursors.push(cursor);
+    return route.fulfill({
+      json:
+        cursor === "home"
+          ? {
+              asks: [
+                {
+                  side: "home",
+                  id: "grant-id",
+                  run_id: "run-id",
+                  grant_id: "grant-id",
+                  task_id: "task-id",
+                  task_title: "Home task",
+                  tool: "fetch_records",
+                  key: "fetch_records",
+                  call: "call-id",
+                  paused_since: null,
+                },
+              ],
+            }
+          : { asks: [], next_cursor: "home" },
+    });
+  });
+
+  await page.goto("/settings?view=nodes");
+  const registration = page.locator(`[data-registration="${source}"]`);
+  await registration.getByText("Federation tools", { exact: true }).click();
+  const asks = registration.locator("[data-tool-asks]");
+  await expect(
+    asks.getByText("No waiting calls found on this page."),
+  ).toBeVisible();
+  await asks.getByRole("button", { name: "Next page", exact: true }).click();
+  await expect(asks.getByText("fetch_records", { exact: true })).toBeVisible();
+  await expect(
+    asks.getByRole("button", { name: "Next page", exact: true }),
+  ).toBeDisabled();
+  expect(cursors).toEqual([null, "home"]);
+});
 
 test("Node Data section manages Collections, Rules, Violations, Records, and History", async ({
   page,
@@ -1741,6 +1919,43 @@ test("Node Data section hides admin controls when node.administer is absent", as
   expect(errors).toEqual([]);
 });
 
+test("Node Data section surfaces GraphQL extension code, message, and details", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { nodeAdmin: true });
+  await page.route("**/api/app", async (route) => {
+    const body = route.request().postDataJSON() as { query: string };
+    if (body.query.includes("mutation CreateCollection")) {
+      return route.fulfill({
+        json: {
+          errors: [
+            {
+              message: "Duplicate collection name",
+              extensions: {
+                code: "DUPLICATE_KEY",
+                details: [{ name: "orders" }],
+              },
+            },
+          ],
+        },
+      });
+    }
+    return route.fulfill({ json: { data: { collections: [] } } });
+  });
+
+  await page.goto("/settings?view=nodes");
+  const section = page.locator('[data-node-data="first"]');
+  await section.getByLabel("Collection name", { exact: true }).fill("orders");
+  await section
+    .getByRole("button", { name: "Create collection", exact: true })
+    .click();
+  const alert = section.getByRole("alert");
+  await expect(alert).toContainText("DUPLICATE_KEY");
+  await expect(alert).toContainText("Duplicate collection name");
+  await expect(alert).toContainText("orders");
+  expect(errors).toEqual([]);
+});
+
 async function restoreFromTrash(
   page: Page,
   outcome:
@@ -1865,6 +2080,38 @@ test("a revoked Drive read after an uncertain restore hides cached trash", async
   expect(errors).toEqual([]);
 });
 
+test("a Drive restore with an incomplete receipt reads the current folder once", async ({
+  page,
+}) => {
+  const { requests, reads, errors } = await restoreFromTrash(page, "malformed");
+  await expect(
+    page.getByText(unconfirmedRestore, { exact: false }),
+  ).toBeVisible();
+  await expect.poll(() => reads.at(-1)).toBe("prefix=books");
+  expect(reads.filter((query) => query === "prefix=books")).toHaveLength(1);
+  expect(requests).toEqual([restoreRequest]);
+  expect(errors).toEqual([]);
+});
+
+for (const [outcome, message] of [
+  ["conflict", "Files changed since the version you used."],
+  ["refused", "Trash expired"],
+  ["preflight", "Cannot check the file"],
+  ["busy", "The change was not applied"],
+] as const) {
+  test(`a Drive restore with a known ${outcome} is not ambiguous`, async ({
+    page,
+  }) => {
+    const { requests, errors } = await restoreFromTrash(page, outcome);
+    await expect(page.getByText(message, { exact: false })).toBeVisible();
+    await expect(
+      page.getByText(unconfirmedRestore, { exact: false }),
+    ).toHaveCount(0);
+    expect(requests).toEqual(outcome === "preflight" ? [] : [restoreRequest]);
+    expect(errors).toEqual([]);
+  });
+}
+
 test("an uncertain Drive upload receipt refreshes the open folder without another upload", async ({
   page,
 }) => {
@@ -1951,4 +2198,79 @@ test("an uncertain Drive upload receipt refreshes the open folder without anothe
     { upload_id: id, path: "page.txt", base_version: "new", index: true },
   ]);
   expect(errors).toEqual([]);
+});
+
+test("Drive retry consent is separate from the publication estimate", async ({
+  page,
+}) => {
+  await setup(page);
+  const id = "62162307-3031-46b8-b28f-a66c5b3399cf";
+  const attempt = "aeeb5dbe-fe8a-400b-bf11-4ae9c500a10a";
+  const writes: unknown[] = [];
+  await page.route(/\/api\/nodes\/first\/drive(\?.*)?$/, (route) => {
+    if (route.request().method() === "POST") {
+      writes.push(route.request().postDataJSON());
+      return route.fulfill({ json: { updated: true } });
+    }
+    return route.fulfill({
+      json: {
+        drive: { closed: false, head: 6 },
+        files: [],
+        versions: [],
+        trash: [],
+        drive_bytes: 0,
+        scratch_capacity_bytes: null,
+        scratch_bytes: null,
+        can_write: true,
+        can_administer: false,
+        next_after: null,
+        index_confirmations: [
+          { id: "estimate", version: 5, estimated_micros: 12000000 },
+        ],
+        index_progress: writes.length
+          ? []
+          : [{ version: 6, prepared: 39, total: 100 }],
+        index_retries: writes.length
+          ? []
+          : [
+              {
+                id,
+                version: 6,
+                path: "reports/notes.txt",
+                retry: {
+                  attempt,
+                  source: "drive",
+                  ordinal: 39,
+                  target: "search@1.0.0",
+                  cost_micros: null,
+                },
+              },
+            ],
+      },
+    });
+  });
+  await page.goto("/settings?view=nodes");
+  const notice = page.getByRole("region", {
+    name: "Indexing paused for Drive version 6",
+  });
+  const progress = page.getByRole("status").filter({
+    hasText: "Preparing the search index for version 6",
+  });
+  await expect(progress).toContainText("39 / 100 files prepared");
+  await expect(progress).toContainText(
+    "Search updates when the index is complete",
+  );
+  await expect(notice).toContainText("reports/notes.txt");
+  await expect(notice).toContainText("Drive input 40");
+  await expect(notice).toContainText("second charge");
+  await notice.getByRole("button", { name: /Allow one retry/ }).click();
+  await expect(notice).toHaveCount(0);
+  await expect(progress).toHaveCount(0);
+  expect(writes).toEqual([
+    {
+      action: "decide_index_retry",
+      id,
+      retry: { attempt, decision: "approve" },
+    },
+  ]);
 });

@@ -419,6 +419,41 @@ async fn an_unconfirmed_message_is_counted_on_one_page_only() {
 	assert_eq!(first.unconfirmed.iter().map(|e| e.count).sum::<u64>(), 1);
 	assert_eq!(second.unconfirmed.iter().map(|e| e.count).sum::<u64>(), 1);
 }
+#[rstest]
+#[tokio::test]
+async fn cited_versions_are_recorded_before_attachments() {
+	let citations = [
+		CitedFileVersion {
+			area_id: Uuid::from_u128(20),
+			file_id: Uuid::from_u128(21),
+			run_id: None,
+		},
+		CitedFileVersion {
+			area_id: Uuid::from_u128(20),
+			file_id: Uuid::from_u128(22),
+			run_id: None,
+		},
+	];
+	let mut scope = Fixture::default();
+	let result = post(
+		&mut scope,
+		thread(),
+		MessageSubmission {
+			content: "correct the page",
+			idempotency_key: Uuid::from_u128(100),
+			attachment_ids: &[],
+			citations: &citations,
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(result.citations.len(), 2);
+	assert_eq!(result.citations[0].file_id, citations[0].file_id);
+	assert_eq!(
+		scope.calls,
+		vec!["message.insert", "message.context", "citations.record"]
+	);
+}
 
 #[rstest]
 #[tokio::test]
@@ -505,10 +540,54 @@ async fn posting_an_image_enters_it_into_the_index_with_its_message() {
 	assert!(bound < indexed, "{:?}", scope.calls);
 }
 
+#[rstest]
+#[tokio::test]
+async fn posting_without_an_image_leaves_the_index_alone() {
+	// Arrange
+	let ids = [Uuid::from_u128(10)];
+	let mut scope = Fixture {
+		links: vec![AttachmentLink {
+			attachment: metadata(10),
+			message_id: None,
+		}],
+		..Default::default()
+	};
+
+	// Act
+	post(&mut scope, thread(), submission(&ids)).await.unwrap();
+
+	// Assert
+	assert!(scope.indexed.is_empty());
+	assert!(!scope.calls.contains(&"attachment.index".to_owned()));
+}
+
 fn image_state() -> AttachmentState {
 	let mut state = attachment(Uuid::from_u128(100));
 	state.media_type = "image/png".into();
 	state
+}
+
+#[rstest]
+#[tokio::test]
+async fn only_the_writer_describes_an_image() {
+	// Arrange
+	let mut scope = Fixture {
+		stored: Some(image_state()),
+		..Default::default()
+	};
+
+	// Act
+	let described = describe(&mut scope, thread(), Uuid::from_u128(10), "A red bicycle")
+		.await
+		.unwrap();
+
+	// Assert
+	assert_eq!(described.description.as_deref(), Some("A red bicycle"));
+	assert_eq!(scope.described.as_deref(), Some("A red bicycle"));
+	assert_eq!(
+		scope.calls,
+		vec!["attachment.read", "message.read", "attachment.describe"]
+	);
 }
 
 #[rstest]
@@ -531,6 +610,51 @@ async fn someone_else_cannot_describe_the_image() {
 		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert!(scope.described.is_none());
+}
+
+#[rstest]
+#[case("text/plain", "A note")]
+#[case("image/png", " ")]
+#[tokio::test]
+async fn a_description_needs_an_image_and_words(#[case] media_type: &str, #[case] text: &str) {
+	// Arrange
+	let mut state = image_state();
+	state.media_type = media_type.into();
+	let mut scope = Fixture {
+		stored: Some(state),
+		..Default::default()
+	};
+
+	// Act
+	let result = describe(&mut scope, thread(), Uuid::from_u128(10), text).await;
+
+	// Assert
+	assert!(
+		matches!(result, Err(Error::Domain(_) | Error::Invalid(_))),
+		"{result:?}"
+	);
+	assert!(scope.described.is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_uploader_describes_an_image_before_posting_it() {
+	// Arrange
+	let mut state = image_state();
+	state.message_id = None;
+	let mut scope = Fixture {
+		stored: Some(state),
+		..Default::default()
+	};
+
+	// Act
+	let described = describe(&mut scope, thread(), Uuid::from_u128(10), "A red bicycle")
+		.await
+		.unwrap();
+
+	// Assert
+	assert_eq!(described.description.as_deref(), Some("A red bicycle"));
+	assert_eq!(scope.calls, vec!["attachment.read", "attachment.describe"]);
 }
 
 #[rstest]

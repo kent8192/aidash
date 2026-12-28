@@ -419,3 +419,34 @@ fn the_configuration_pin_commits_to_every_route_model() {
 	);
 	assert_eq!(first.max_request_bytes(), 600_000);
 }
+#[test]
+fn the_configuration_pin_commits_to_the_mode() {
+	let enforce = config();
+	let shadow = DeciderConfig {
+		mode: Mode::Shadow,
+		..config()
+	};
+	assert_eq!(
+		enforce.parameters_digest().unwrap(),
+		shadow.parameters_digest().unwrap()
+	);
+	assert_ne!(enforce.digest().unwrap(), shadow.digest().unwrap());
+}
+#[test]
+fn the_admitted_allowance_takes_the_lower_call_limit() {
+	let bound = |limit| BoundDecider {
+		pin: DeciderPin {
+			identity: QualifiedRef::builtin("aidash://node", "decision"),
+			definition_digest: format!("sha256:{}", "a".repeat(64)),
+			configuration_digest: format!("sha256:{}", "b".repeat(64)),
+			provider_implementation: "node-decision-adapter:23".into(),
+		},
+		config: config(),
+		restrictions: Restrictions {
+			max_calls_per_run: limit,
+			..Default::default()
+		},
+	};
+	assert_eq!(bound(None).allowance().max_calls_per_run, 20);
+	assert_eq!(bound(Some(4)).allowance().max_calls_per_run, 4);
+}

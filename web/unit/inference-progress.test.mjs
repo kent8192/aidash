@@ -2,10 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   SseParser,
+  MAX_ATTEMPTS,
   MAX_TEXT_BYTES,
   PROGRESS_EVENT_TYPE,
   initialInferenceState,
   reduceInference,
+  refreshesDashboard,
+  permanentlyDenied,
 } from "../src/inference-progress.ts";
 
 const EVENTS = {
@@ -50,6 +53,39 @@ test("parser joins multi-line data and strips one leading space", () => {
   ]);
 });
 
+test("parser handles CRLF, lone CR and CRLF split across chunks", () => {
+  const parser = new SseParser();
+  assert.deepEqual(parser.push("id: 1\r\ndata: a\r"), []);
+  assert.deepEqual(parser.push("\n\r\nid: 2\rdata: b\r\r"), [
+    { id: "1", data: "a" },
+    { id: "2", data: "b" },
+  ]);
+});
+
+test("parser buffers partial frames and skips comments", () => {
+  const parser = new SseParser();
+  assert.deepEqual(parser.push(": keepalive\n\n"), []);
+  assert.deepEqual(parser.push('event: gap\ndata: {"a"'), []);
+  assert.deepEqual(parser.push(":1}\n: note\n\n"), [
+    { event: "gap", data: '{"a":1}' },
+  ]);
+  assert.deepEqual(
+    parser.push("event: error\ndata: event stream interrupted\n\n"),
+    [{ event: "error", data: "event stream interrupted" }],
+  );
+});
+
+test("parser skips an oversized frame but keeps its id and event", () => {
+  const data = "x".repeat(300_000);
+  const frames = new SseParser().push(
+    `id: 41\nevent: thread.updated\ndata: ${data}\n\nid: 42\ndata: ok\n\n`,
+  );
+  assert.deepEqual(frames, [
+    { id: "41", event: "thread.updated", data: "" },
+    { id: "42", data: "ok" },
+  ]);
+});
+
 test("parser streams an oversized frame without buffering its data", () => {
   const stream =
     `event: thread.updated\r\ndata: ${"x".repeat(300_000)}\r\n` +
@@ -64,6 +100,13 @@ test("parser streams an oversized frame without buffering its data", () => {
     { id: "41", event: "thread.updated", data: "" },
     { id: "42", data: "ok" },
   ]);
+});
+
+test("parser accepts many bounded frames in a chunk larger than the frame limit", () => {
+  const frames = new SseParser().push("data: ok\n\n".repeat(10_000));
+  assert.equal(frames.length, 10_000);
+  assert.deepEqual(frames[0], { data: "ok" });
+  assert.deepEqual(frames.at(-1), { data: "ok" });
 });
 
 test("pending text concatenates and tool calls keep the latest status", () => {
@@ -203,6 +246,28 @@ test("gap marks the attempt once, keeps the cursor and precedes its outcome", ()
   );
 });
 
+test("unknown events, envelopes and malformed data are ignored", () => {
+  const state = fold([
+    { event: "error", data: "event stream interrupted" },
+    { id: "1", event: "inference.delta", data: "{" },
+    { id: "2", event: "inference.delta", data: JSON.stringify({ type: "x" }) },
+    { event: "gap", data: "not json" },
+  ]);
+  assert.equal(state, initialInferenceState);
+});
+
+test("only the newest attempts are kept", () => {
+  const frames = [];
+  for (let index = 0; index < MAX_ATTEMPTS + 3; index++)
+    frames.push(started(index + 1, `attempt-${index}`));
+  const state = fold(frames);
+  assert.equal(state.attempts.length, MAX_ATTEMPTS);
+  assert.deepEqual(
+    state.attempts.map((attempt) => attempt.id),
+    Array.from({ length: MAX_ATTEMPTS }, (_, i) => `attempt-${i + 3}`),
+  );
+});
+
 test("streamed text stays within the response bound", () => {
   const chunk = "é".repeat(128 * 1024);
   const frames = [started(1, "a")];
@@ -221,4 +286,31 @@ test("streamed text stays within the response bound", () => {
     new TextEncoder().encode(attempt.text).length,
   );
   assert.equal(attempt.text, chunk.repeat(3) + tail);
+});
+
+test("inference markers do not refresh the dashboard", () => {
+  const mesh = (type) => ({
+    id: "7",
+    event: "mesh",
+    data: JSON.stringify({ specversion: "1.0", type }),
+  });
+  assert.equal(refreshesDashboard(mesh("inference.started")), false);
+  assert.equal(refreshesDashboard(mesh("inference.accepted")), false);
+  assert.equal(refreshesDashboard(mesh("execution.updated")), true);
+  assert.equal(
+    refreshesDashboard({ ...mesh("execution.updated"), id: undefined }),
+    false,
+  );
+  assert.equal(refreshesDashboard({ id: "8", data: "not json" }), true);
+});
+
+test("only refused Run stream responses stop reconnecting", () => {
+  const refused = (status, responseReceived = true) =>
+    Object.assign(new Error("refused"), { status, responseReceived });
+  assert.equal(permanentlyDenied(refused(403)), true);
+  assert.equal(permanentlyDenied(refused(404)), true);
+  assert.equal(permanentlyDenied(refused(503)), false);
+  assert.equal(permanentlyDenied(refused(403, false)), false);
+  assert.equal(permanentlyDenied(new Error("stream closed")), false);
+  assert.equal(permanentlyDenied(undefined), false);
 });

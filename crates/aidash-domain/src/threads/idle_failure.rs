@@ -96,6 +96,26 @@ mod tests {
 		assert_eq!(state.decide(now), expected);
 	}
 
+	#[rstest]
+	#[case(23)]
+	#[case(29)]
+	fn the_card_gives_notice_in_the_last_seven_days(#[case] days: i64) {
+		let (state, now) = failed(days, days, false);
+		assert_eq!(
+			state.decide(now),
+			Decision::Notice {
+				closes_at: state.root_failed_at.unwrap() + Duration::days(IDLE_DAYS)
+			}
+		);
+	}
+
+	/// A recent failure is not old just because the Thread has an older write.
+	#[test]
+	fn a_recent_failure_is_not_closed_because_an_older_write_exists() {
+		let (state, now) = failed(2, 200, false);
+		assert_eq!(state.decide(now), Decision::Keep);
+	}
+
 	/// The 30 days count from the failure, so nobody writing does not close a
 	/// Thread that failed after its last write.
 	#[test]
@@ -109,5 +129,51 @@ mod tests {
 				closes_at: notice.root_failed_at.unwrap() + Duration::days(IDLE_DAYS)
 			}
 		);
+	}
+
+	/// Any write after the failure restarts the 30 days.
+	#[test]
+	fn a_write_after_the_failure_restarts_the_thirty_days() {
+		let (state, now) = failed(40, 3, false);
+		assert_eq!(state.decide(now), Decision::Keep);
+	}
+
+	/// A reopen clears the recorded failure, so a Root that fails again after
+	/// it starts a fresh 30 days instead of closing at once.
+	#[test]
+	fn a_root_without_a_recorded_failure_is_kept() {
+		let now = Utc::now();
+		let state = IdleFailure {
+			root: TaskStatus::Failed,
+			root_failed_at: None,
+			last_write: now - Duration::days(400),
+			waiting_for_person: false,
+		};
+		assert_eq!(state.closes_at(), None);
+		assert_eq!(state.decide(now), Decision::Keep);
+	}
+
+	#[test]
+	fn a_thread_waiting_on_a_person_is_never_closed_this_way() {
+		let (state, now) = failed(400, 400, true);
+		assert_eq!(state.closes_at(), None);
+		assert_eq!(state.decide(now), Decision::Keep);
+	}
+
+	#[rstest]
+	#[case(TaskStatus::Open)]
+	#[case(TaskStatus::Running)]
+	#[case(TaskStatus::Blocked)]
+	#[case(TaskStatus::Completed)]
+	#[case(TaskStatus::Abandoned)]
+	fn only_a_failed_root_is_closed_this_way(#[case] root: TaskStatus) {
+		let now = Utc::now();
+		let state = IdleFailure {
+			root,
+			root_failed_at: Some(now - Duration::days(400)),
+			last_write: now - Duration::days(400),
+			waiting_for_person: false,
+		};
+		assert_eq!(state.decide(now), Decision::Keep);
 	}
 }

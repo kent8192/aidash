@@ -978,3 +978,22 @@ pub(crate) fn unnamed_reference_document() -> SimpleExpr {
 	)
 	.into()
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_stored_extraction_reads_back_with_its_details() {
+		let row = json!({"document_index": 2, "state": "ready", "reason": null,
+			"details": {"pages": 3, "skipped_pages": [2]}, "text_size": 9,
+			"text_sha256": "a".repeat(64)});
+		let (index, extraction) = parse(&row).unwrap();
+		assert_eq!(index, 2);
+		assert_eq!(extraction.state, ExtractionState::Ready);
+		assert_eq!(extraction.details.pages, Some(3));
+		assert_eq!(extraction.details.skipped_pages, [2]);
+		assert_eq!(extraction.text_size, Some(9));
+		assert!(parse(&json!({"document_index": 0, "state": "pending", "details": {}})).is_err());
+	}
+}

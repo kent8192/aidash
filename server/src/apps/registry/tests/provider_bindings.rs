@@ -104,6 +104,166 @@ async fn database_accepts_every_host_operation_and_its_exact_lifecycle(
 		}
 	}
 }
+/// The physical Registry guard must admit the personal OAuth transport contract,
+/// even when data reaches the ORM without domain deserialization.
+#[rstest]
+#[tokio::test]
+async fn database_admits_personal_transports_and_rejects_invalid_connection_fields(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let registry = registry(&database).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	for transport in ["http", "mcp"] {
+		let mut config = json!({"transport":transport,"endpoint":"https://example.com/mcp","replay":"read_only","secret_owner":"personal"});
+		if transport == "mcp" {
+			config["tool_name"] = json!("search");
+			config["scopes"] = json!(["files:read"]);
+		}
+		let entry: Entry = serde_json::from_value(json!({
+            "id":format!("personal-{transport}"),"version":"1.0.0","kind":"tool",
+            "name":{"en":"Search"},"description":{"en":"Personal search"},
+            "config":{"registry_deployment":"aidash://node","provider":format!("integration.{transport}@1"),"operation":"invoke","default_alias":"search","tier":"integration","transport":config}
+        })).unwrap();
+		// Register and read the actual persisted descriptor, including declared scopes.
+		for (index, owner) in [Some("personal"), Some("any"), None]
+			.into_iter()
+			.enumerate()
+		{
+			let mut valid = entry.clone();
+			valid.id = format!("valid-{transport}-{index}");
+			if let Some(owner) = owner {
+				valid.config["transport"]["secret_owner"] = json!(owner);
+			} else {
+				valid.config["transport"]
+					.as_object_mut()
+					.unwrap()
+					.remove("secret_owner");
+			}
+			test_root(async |outside| registry.register(outside, &tenant, valid.clone()).await)
+				.await
+				.unwrap();
+			assert_eq!(
+				aidash_server::database::test_root(async |outside| registry
+					.get(outside, &tenant, &valid.id, &valid.version)
+					.await)
+				.await
+				.unwrap()
+				.config,
+				valid.config
+			);
+		}
+		// Deliberately bypass domain validation so rejection must come from the DB.
+		let mut invalid_fields = vec![
+			("unknown-owner", "secret_owner", json!("shared")),
+			("null-owner", "secret_owner", json!(null)),
+			("numeric-owner", "secret_owner", json!(1)),
+			("unknown-field", "credentials", json!("forbidden")),
+		];
+		if transport == "mcp" {
+			invalid_fields.extend([
+				("empty-scope", "scopes", json!([""])),
+				("blank-scope", "scopes", json!([" "])),
+				("non-string-scope", "scopes", json!([1])),
+				("scalar-scopes", "scopes", json!("files:read")),
+				("null-scopes", "scopes", json!(null)),
+			]);
+		} else {
+			invalid_fields.push(("http-scopes", "scopes", json!(["files:read"])));
+		}
+		let mut connection = database.lease.handle();
+		for (name, field, value) in invalid_fields {
+			let mut invalid = entry.clone();
+			invalid.id = format!("invalid-{transport}-{name}");
+			invalid.config["transport"][field] = value;
+			let definition = Definition::build()
+				.tenant("acme")
+				.id(&invalid.id)
+				.version(&invalid.version)
+				.kind(DefinitionKind::Tool)
+				.metadata(serde_json::to_value(&invalid).unwrap().into())
+				.pre_0138_metadata(None)
+				.finish();
+			let error = Definition::objects()
+				.create_with_conn(&mut connection, &definition)
+				.await
+				.unwrap_err();
+			assert!(
+				error.to_string().contains("registry_tool_config"),
+				"{transport}/{name}: {error}"
+			);
+		}
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn registry_accepts_context_sources_and_rejects_retired_memory_descriptors(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let registry = registry(&database).await;
+	for (kind, adapter) in [
+		("memory", "conversation_memory"),
+		("source", "workspace_retrieval"),
+	] {
+		let entry: Entry = serde_json::from_value(json!({
+			"id":format!("descriptor-{kind}"),"version":"1.0.0","kind":kind,
+			"name":{"en":"Context descriptor"},"description":{"en":"Context descriptor"},
+			"config":{"schema_version":1,"source":{"adapter":adapter}}
+		}))
+		.unwrap();
+		let result = test_root(async |outside| {
+			registry
+				.register(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+					entry.clone(),
+				)
+				.await
+		})
+		.await;
+		if kind == "memory" {
+			let error = result.unwrap_err();
+			assert!(
+				error
+					.to_string()
+					.contains("unsupported Registry kind memory"),
+				"{error}"
+			);
+			continue;
+		}
+		let saved = result.unwrap();
+		assert_eq!(saved.config, entry.config);
+		assert_eq!(
+			aidash_server::database::test_root(async |outside| registry
+				.get(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+					&saved.id,
+					&saved.version
+				)
+				.await)
+			.await
+			.unwrap(),
+			saved
+		);
+		let mut ambiguous = entry;
+		ambiguous.id = format!("ambiguous-{kind}");
+		ambiguous.config["engine"] = json!("hindsight_rust");
+		assert!(
+			test_root(async |outside| registry
+				.register(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+					ambiguous
+				)
+				.await)
+			.await
+			.is_err()
+		);
+	}
+}
 
 #[rstest]
 #[tokio::test]
@@ -228,6 +388,82 @@ async fn system_seed_is_discoverable_idempotent_and_rejects_owner_mutation(
 		.unwrap()
 		.len(),
 		definitions
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn existing_workspace_tool_versions_are_preserved_when_seeding_attachment_tools(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let registry = registry(&database).await;
+	let old = aidash_application::registry::system::legacy_workspace_entries(
+		&aidash_server::bootstrap::registry_validation(),
+		"aidash://node",
+	)
+	.unwrap();
+	let mut connection = database.lease.handle();
+	for entry in &old {
+		let definition = Definition::build()
+			.tenant("acme")
+			.id(&entry.id)
+			.version(&entry.version)
+			.kind(DefinitionKind::Tool)
+			.metadata(serde_json::to_value(entry).unwrap().into())
+			.pre_0138_metadata(None)
+			.finish();
+		Definition::objects()
+			.create_with_conn(&mut connection, &definition)
+			.await
+			.unwrap();
+	}
+	test_root(async |outside| registry.seed_system(outside).await)
+		.await
+		.unwrap();
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	for entry in old {
+		assert_eq!(
+			aidash_server::database::test_root(async |outside| registry
+				.get(outside, &tenant, &entry.id, &entry.version)
+				.await)
+			.await
+			.unwrap(),
+			entry
+		);
+		// workspace_search went from 1.0.0 straight to 1.1.0 (#622 part 2).
+		let next = if entry.id == "aidash.workspace_search" {
+			"1.1.0"
+		} else {
+			"1.0.1"
+		};
+		assert_eq!(
+			aidash_server::database::test_root(async |outside| registry
+				.get(outside, &tenant, &entry.id, next)
+				.await)
+			.await
+			.unwrap()
+			.version,
+			next
+		);
+	}
+	let current = aidash_server::database::test_root(async |outside| {
+		registry
+			.get(outside, &tenant, "aidash.workspace_read", "1.1.0")
+			.await
+	})
+	.await
+	.unwrap();
+	assert!(
+		current.schema["properties"]["kind"]["enum"]
+			.as_array()
+			.unwrap()
+			.contains(&json!("file"))
+	);
+	assert!(
+		current.schema["properties"]["kind"]["enum"]
+			.as_array()
+			.unwrap()
+			.contains(&json!("attachment"))
 	);
 }
 
@@ -624,6 +860,56 @@ async fn startup_upgrades_stored_system_declarations_without_changing_tenant_acc
 	);
 }
 
+#[rstest]
+#[tokio::test]
+async fn system_seed_restores_the_builds_reserved_bytes(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let registry = registry(&database).await;
+	let built = aidash_application::registry::system::entries(
+		&aidash_server::bootstrap::registry_validation(),
+		"aidash://node",
+	)
+	.unwrap()
+	.into_iter()
+	.find(|entry| entry.id == "aidash.workspace_read")
+	.unwrap();
+	let mut forged = built.clone();
+	forged.name.insert("en".into(), "Forged".into());
+	let definition = Definition::build()
+		.tenant("acme")
+		.id(&forged.id)
+		.version(&forged.version)
+		.kind(DefinitionKind::Tool)
+		.metadata(serde_json::to_value(&forged).unwrap().into())
+		.pre_0138_metadata(None)
+		.finish();
+	let mut connection = database.lease.handle();
+	Definition::objects()
+		.create_with_conn(&mut connection, &definition)
+		.await
+		.unwrap();
+	test_root(async |outside| registry.seed_system(outside).await)
+		.await
+		.unwrap();
+	let entries = aidash_server::database::test_root(async |outside| {
+		registry
+			.list(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				&Search::default(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	assert!(entries.len() > 1);
+	assert_eq!(
+		entries
+			.iter()
+			.find(|entry| entry.id == built.id && entry.version == built.version),
+		Some(&built)
+	);
+}
 #[rstest]
 #[tokio::test]
 async fn bundle_members_must_exist_and_database_accepts_the_new_kind(

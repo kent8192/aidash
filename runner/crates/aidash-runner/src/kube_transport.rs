@@ -607,6 +607,20 @@ mod tests {
 			assert!(a.truncated && b.truncated);
 		}
 	}
+	#[tokio::test]
+	async fn missing_status_is_not_success() {
+		let mut out = Output::default();
+		let result = exchange(
+			tokio::io::sink(),
+			&b""[..],
+			async { None },
+			drain(&b"ok"[..], 8, &mut out),
+			async { Ok(()) },
+		)
+		.await;
+		assert!(result.is_err());
+		assert_eq!(out.data, b"ok");
+	}
 
 	#[tokio::test]
 	async fn stdout_is_passed_on_before_the_process_ends() {
@@ -632,5 +646,72 @@ mod tests {
 		assert!(chunks.recv().await.is_none());
 		exit.send(Status::default()).unwrap();
 		assert!(exec.await.unwrap().is_ok());
+	}
+
+	#[tokio::test]
+	async fn an_idle_process_ends_with_its_reader() {
+		let (_process, stdout) = duplex(CHUNK);
+		let (to, chunks) = mpsc::channel(1);
+		drop(chunks);
+		let result = timeout(
+			Duration::from_secs(3),
+			exchange(
+				tokio::io::sink(),
+				&b""[..],
+				std::future::pending(),
+				relay(stdout, to),
+				async { Ok(()) },
+			),
+		);
+		assert!(result.await.unwrap().is_err());
+	}
+
+	#[tokio::test]
+	async fn gone_relists_before_resuming() {
+		use axum::{
+			body::Body,
+			http::{Request, Response},
+		};
+		use std::sync::{
+			Arc,
+			atomic::{AtomicUsize, Ordering},
+		};
+		let step = Arc::new(AtomicUsize::new(0));
+		let service = tower::service_fn(move |req: Request<kube::client::Body>| {
+			let n = step.fetch_add(1, Ordering::SeqCst);
+			async move {
+				let url = req.uri().to_string();
+				assert!(url.contains("/namespaces/sandbox/pods"));
+				let data = match n {
+					0 | 2 => {
+						assert!(!url.contains("watch=true"));
+						format!(
+							r#"{{"kind":"PodList","apiVersion":"v1","metadata":{{"resourceVersion":"{}"}},"items":[]}}"#,
+							n + 1
+						)
+					}
+					1 => {
+						assert!(url.contains("resourceVersion=1"));
+						r#"{"type":"ERROR","object":{"kind":"Status","apiVersion":"v1","code":410,"reason":"Expired","message":"old","status":"Failure"}}"#.to_string()
+					}
+					_ => {
+						assert!(url.contains("resourceVersion=3"));
+						r#"{"type":"ADDED","object":{"kind":"Pod","apiVersion":"v1","metadata":{"name":"after","resourceVersion":"4"}}}"#.to_string()
+					}
+				};
+				Ok::<_, std::convert::Infallible>(Response::new(Body::from(data + "\n")))
+			}
+		});
+		let pods = Pods::new(Client::new(service, "sandbox"), "sandbox");
+		let mut events = pods.watch("app=runner");
+		timeout(Duration::from_secs(6), async {
+			for _ in 0..2 {
+				assert!(matches!(events.next().await, Some(Event::Init)));
+				assert!(matches!(events.next().await, Some(Event::InitDone)));
+			}
+			assert!(matches!(events.next().await,Some(Event::Apply(p)) if p.name_any()=="after"));
+		})
+		.await
+		.unwrap();
 	}
 }

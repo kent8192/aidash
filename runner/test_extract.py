@@ -1,9 +1,12 @@
 """Extraction writes text page by page to a file and names every page it could not read (#1168)."""
 import importlib
+import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -91,6 +94,61 @@ class Extraction(unittest.TestCase):
         self.assertTrue(segments[1].startswith("[Page 2: no text]"))
         self.assertTrue(segments[3].startswith("[Page 4: no text]"))
 
+    def test_a_scan_is_not_extractable_but_every_page_is_marked(self):
+        state = self.extract.extract(self.pdf([None, None]), self.output)
+        self.assertEqual(state, "non_extractable")
+        self.assertEqual(self.extract.pages_without_text, [1, 2])
+        self.assertEqual(len(self.segments()), 2)
+        self.assertEqual(self.extract.summary(state)["output"], "extracted.txt")
+
+    def test_a_600_page_book_of_a_few_megabytes_is_extracted_whole(self):
+        # Arrange: 600 pages, each with text and 4 KiB of unused stream data.
+        pages = [f"Page body number {number} with enough words to count." for number in range(1, 601)]
+        original = self.pdf(pages, padding=4096)
+        self.assertGreater(original.stat().st_size, 2 * 1048576)
+
+        # Act
+        state = self.extract.extract(original, self.output)
+
+        # Assert: every page is in its own slot, none was cut or skipped.
+        segments = self.segments()
+        self.assertEqual(state, "ready")
+        self.assertEqual(self.extract.page_count, 600)
+        self.assertEqual(len(segments), 600)
+        self.assertIn("Page body number 600", segments[599])
+        self.assertEqual(self.extract.skipped_pages, [])
+        self.assertEqual(self.extract.summary(state)["bytes"], self.output.stat().st_size)
+
+    def test_a_page_over_its_time_is_skipped_even_where_pypdf_catches_errors(self):
+        class Page:
+            def __init__(self, slow):
+                self.slow = slow
+
+            def extract_text(self, **_):
+                # pypdf catches Exception inside its own text extraction.
+                try:
+                    if self.slow:
+                        time.sleep(5)
+                except Exception:
+                    return "swallowed"
+                return "Readable text on a page that renders quickly."
+
+        class Reader:
+            pages = [Page(False), Page(True), Page(False)]
+
+        self.extract.PAGE_SECONDS = 0.2
+        writer = self.extract.Writer(self.output)
+        texts = [self.extract.page_text(Reader, index) for index in range(3)]
+        writer.close()
+        self.assertIsNotNone(texts[0])
+        self.assertIsNone(texts[1])
+        self.assertIsNotNone(texts[2])
+        # The operation's remaining budget shortens a page's own time.
+        self.extract.PAGE_SECONDS = 30
+        started = time.monotonic()
+        self.assertIsNone(self.extract.page_text(Reader, 1, 0.2))
+        self.assertLess(time.monotonic() - started, 2)
+
     def test_pages_left_when_the_operation_budget_ends_are_skipped_by_number(self):
         state = self.extract.extract(self.pdf(["Readable text on the only page."] * 3), self.output, budget=0)
         self.assertEqual(state, "non_extractable")
@@ -148,6 +206,83 @@ class Extraction(unittest.TestCase):
         self.assertEqual(self.extract.extract(path, self.output), "ready")
         self.assertIn("[Sheet Costs!B2]\n42\n", self.output.read_text())
 
+    def test_a_form_feed_in_page_text_never_reads_as_a_page_break(self):
+        writer = self.extract.Writer(self.output)
+        writer.segment("Page 1", "before\fafter")
+        writer.cell("Sheet\fA!A1", "x\fy")
+        writer.segment("Page 2", "next")
+        writer.close()
+        segments = self.segments()
+        self.assertEqual(len(segments), 2)
+        self.assertIn("before\nafter", segments[0])
+        self.assertIn("[Sheet\nA!A1]\nx\ny\n", segments[0])
+
+    def test_counting_names_the_pages_so_the_extraction_gets_30_s_each(self):
+        original = self.pdf(["Readable text on a page."] * 7)
+        self.assertEqual(self.extract.count(original), ("counted", 7))
+        plain = self.directory / "plain"
+        plain.write_bytes(b"text")
+        self.assertEqual(self.extract.count(plain), ("unsupported", None))
+        # A workbook gets a unit per sheet and per started MiB of sheet XML.
+        workbook = self.directory / "book.xlsx"
+        with zipfile.ZipFile(workbook, "w") as archive:
+            archive.writestr("xl/workbook.xml", "<workbook/>")
+            archive.writestr("xl/worksheets/sheet1.xml", "<sheet/>" + " " * (3 * 1048576))
+            archive.writestr("xl/worksheets/sheet2.xml", "<sheet/>")
+        self.assertEqual(self.extract.count(workbook), ("counted", 2 + 3))
+
+    def test_top_level_bookmarks_are_written_with_their_pages(self):
+        from pypdf import PdfReader, PdfWriter
+        original = self.pdf(["Chapter one text here.", "More text on page two.", "Chapter two text here."])
+        writer = PdfWriter(clone_from=PdfReader(original))
+        first = writer.add_outline_item("Chapter 1", 0)
+        writer.add_outline_item("Section 1.1", 1, parent=first)
+        writer.add_outline_item("Chapter 2", 2)
+        marked = self.directory / "marked.pdf"
+        with marked.open("wb") as handle:
+            writer.write(handle)
+        self.assertEqual(self.extract.extract(marked, self.output), "ready")
+        outline = self.directory / "outline.json"
+        self.assertEqual(self.extract.write_outline(outline), "outline.json")
+        self.assertEqual(json.loads(outline.read_text()),
+                         [{"title": "Chapter 1", "page": 1}, {"title": "Chapter 2", "page": 3}])
+        self.assertEqual(self.extract.summary("ready", "outline.json")["outline"], "outline.json")
+
+    def test_plain_text_never_reaches_the_parser(self):
+        path = self.directory / "plain.md"
+        path.write_bytes(b"# plain\n")
+        self.assertEqual(self.extract.extract(path, self.output), "unsupported")
+        self.assertIsNone(self.extract.summary("unsupported")["output"])
+
+
+@unittest.skipUnless(os.environ.get("AIDASH_LARGE_PDF"), "set AIDASH_LARGE_PDF=1 to extract a 200 MB PDF")
+class LargeExtraction(unittest.TestCase):
+    """Run once locally (#1168 decision 25): a 200 MB PDF, with its peak memory recorded."""
+
+    def test_a_200_megabyte_pdf_extracts_in_a_separate_process(self):
+        try:
+            import pypdf  # noqa: F401
+        except ImportError:
+            self.skipTest("pypdf is not installed")
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory)
+        pages = [f"Large book page {number} with a sentence of readable text." for number in range(1, 601)]
+        original = write_pdf(directory / "original.pdf", pages, padding=350 * 1024)
+        self.assertGreater(original.stat().st_size, 200 * 1000 * 1000)
+        script = ("import json, resource, sys; sys.path.insert(0, sys.argv[1]); import extract; from pathlib import Path;"
+                  "state = extract.extract(Path(sys.argv[2]), Path(sys.argv[3]));"
+                  "print(json.dumps(dict(extract.summary(state), max_rss=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)))")
+        started = time.monotonic()
+        result = subprocess.run([sys.executable, "-c", script, str(Path(__file__).parent), str(original),
+                                 str(directory / "extracted.txt")], capture_output=True, check=True)
+        summary = json.loads(result.stdout)
+        # macOS reports ru_maxrss in bytes, Linux in KiB.
+        rss = summary["max_rss"] if sys.platform == "darwin" else summary["max_rss"] * 1024
+        print(f"\n200 MB PDF: {original.stat().st_size} bytes, {summary['page_count']} pages, "
+              f"{time.monotonic() - started:.1f} s, peak RSS {rss / 1048576:.1f} MiB")
+        self.assertEqual(summary["state"], "ready")
+        self.assertEqual(summary["page_count"], 600)
+        self.assertEqual(summary["skipped_pages"], [])
 
 
 if __name__ == "__main__":

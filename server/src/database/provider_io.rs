@@ -1028,12 +1028,31 @@ mod tests {
 	}
 
 	#[tokio::test]
+	#[should_panic(expected = "open database transaction")]
+	async fn single_send_token_does_not_bypass_require_no_transaction() {
+		let _held = Held::enter();
+		aidash_application::outside_tx::drive_index::with_single_send(async |token| {
+			require_no_transaction("test provider call");
+			token.consume();
+		})
+		.await;
+	}
+
+	#[tokio::test]
 	#[should_panic(expected = "DrivePersonalIndexSend token was already used")]
 	async fn single_send_token_is_single_use_at_runtime() {
 		let token =
 			aidash_application::outside_tx::drive_index::with_single_send(async |token| token)
 				.await;
 		token.consume();
+	}
+
+	#[tokio::test]
+	async fn another_task_does_not_see_this_tasks_transaction() {
+		let _held = Held::enter();
+		tokio::spawn(async { require_no_transaction("test provider call") })
+			.await
+			.unwrap();
 	}
 
 	#[tokio::test]
@@ -1093,6 +1112,29 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn isolated_task_propagates_refusal_note_when_scoped() {
+		use aidash_application::authorization::refusal_note::{self, Note};
+		use aidash_domain::tool::RefusalCheck;
+
+		let note = refusal_note::within(async {
+			let ((), returned) = isolated_task(refusal_note::scoped(async {
+				refusal_note::set(Note::new(RefusalCheck::Policy, Some("inference.run")));
+			}))
+			.await;
+			if let Some(note) = returned {
+				refusal_note::set(note);
+			}
+			refusal_note::take()
+		})
+		.await;
+
+		assert_eq!(
+			note,
+			Some(Note::new(RefusalCheck::Policy, Some("inference.run")))
+		);
+	}
+
+	#[tokio::test]
 	async fn isolated_task_scoped_merges_refusal_note() {
 		use aidash_application::authorization::refusal_note::{self, Note};
 		use aidash_domain::tool::RefusalCheck;
@@ -1114,6 +1156,42 @@ mod tests {
 			note,
 			Some(Note::new(RefusalCheck::Catalog, Some("child.check")))
 		);
+	}
+
+	#[tokio::test]
+	#[should_panic(expected = "open database transaction")]
+	async fn isolated_task_child_checks_strict_closed_root() {
+		let _held = Held::enter();
+		// Child runs under its own OutsideTx root with require_closed; opening
+		// a transaction and invoking require_closed inside still panics.
+		isolated_task(async {
+			let _child_held = Held::enter();
+			require_closed("child dispatch");
+		})
+		.await;
+	}
+
+	#[tokio::test]
+	async fn isolated_task_inherits_current_tracing_span() {
+		use tracing::Instrument as _;
+
+		let subscriber = tracing_subscriber::registry();
+		let dispatch = tracing::Dispatch::new(subscriber);
+		let _default = tracing::dispatcher::set_default(&dispatch);
+		let span = tracing::info_span!("parent_provider_io_span");
+		let expected_id = span.id();
+		assert!(expected_id.is_some());
+
+		let child_span_id = run_owner(run_root(async move |outside| {
+			aidash_application::spawn_isolated(outside, async { tracing::Span::current().id() })
+				.join()
+				.await
+				.value
+		}))
+		.instrument(span)
+		.await;
+
+		assert_eq!(child_span_id, expected_id);
 	}
 
 	#[tokio::test]
@@ -1254,6 +1332,33 @@ mod tests {
 		assert_eq!(independent, None);
 	}
 
+	/// Every helper that waits for children passes their staleness on, whatever
+	/// the child made of the refusal.
+	#[tokio::test]
+	async fn joined_children_that_swallow_a_stale_refusal_leave_the_caller_stale() {
+		use aidash_application::task_group::{
+			ExpectedVisibilityEpoch, check_expected_epoch, scope_expected_epoch,
+		};
+		async fn swallow() {
+			let _ = check_expected_epoch(8);
+		}
+		let (values, stale) = scope_expected_epoch(
+			ExpectedVisibilityEpoch(7),
+			join_isolated_tasks_ordered(vec![swallow(), swallow()], 2),
+		)
+		.await;
+		assert_eq!(values.unwrap(), vec![(), ()]);
+		assert!(stale);
+
+		let (results, stale) = scope_expected_epoch(
+			ExpectedVisibilityEpoch(7),
+			map_isolated_roots([()], 1, |()| |_| Box::pin(swallow())),
+		)
+		.await;
+		assert!(results.iter().all(std::result::Result::is_ok));
+		assert!(stale);
+	}
+
 	/// A shutdown that starts right after a detached spawn must find the task.
 	#[tokio::test]
 	async fn detached_work_is_registered_before_the_spawn_returns() {
@@ -1298,11 +1403,67 @@ mod tests {
 		spawn_detached_under(slot, async {}).unwrap().await.unwrap();
 	}
 
+	/// Registrations that meet at one slot are all admitted: a busy slot is not
+	/// a drain.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn concurrent_registrations_are_all_admitted() {
+		let slot = aidash_application::task_group::RunDrains::new().service_slot("test");
+		let runtime = tokio::runtime::Handle::current();
+		let start = std::sync::Barrier::new(8);
+		let refused: usize = std::thread::scope(|threads| {
+			let workers: Vec<_> = (0..8)
+				.map(|_| {
+					threads.spawn(|| {
+						let _runtime = runtime.enter();
+						start.wait();
+						(0..200)
+							.filter(|_| spawn_detached_under(slot.clone(), async {}).is_err())
+							.count()
+					})
+				})
+				.collect();
+			workers
+				.into_iter()
+				.map(|worker| worker.join().unwrap())
+				.sum()
+		});
+		assert_eq!(refused, 0);
+	}
+
+	#[tokio::test]
+	async fn a_bridge_cancelled_by_its_supervisor_reports_the_drain() {
+		let supervisor = DrainSupervisor::new(1);
+		let bridge = isolated_task_under(&supervisor, std::future::pending::<()>());
+		let (outcome, _) = tokio::join!(bridge, supervisor.abort_and_drain());
+		assert!(matches!(outcome, Err(DrainError::Draining { .. })));
+	}
+
 	async fn try_isolated_root_under_for_test(
 		_outside: &mut OutsideTx,
 		supervisor: DrainSupervisor,
 	) -> std::result::Result<(), DrainError> {
 		isolated_root_under(&supervisor, |_child| Box::pin(async {})).await?;
 		Ok(())
+	}
+
+	#[tokio::test]
+	async fn try_isolated_task_erases_large_future_before_await() {
+		let payload = [9u8; 64 * 1024];
+		let fut = try_isolated_task(async move { payload[payload.len() - 1] });
+		let size = std::mem::size_of_val(&fut);
+		assert!(
+			size <= 4096,
+			"expected try_isolated_task future <= 4096 bytes, got {size}"
+		);
+		assert_eq!(fut.await.unwrap(), 9);
+
+		let owner_payload = [5u8; 64 * 1024];
+		let owner_fut = run_owner(async move { owner_payload[owner_payload.len() - 1] });
+		let owner_size = std::mem::size_of_val(&owner_fut);
+		assert!(
+			owner_size <= 4096,
+			"expected run_owner future <= 4096 bytes, got {owner_size}"
+		);
+		assert_eq!(owner_fut.await, 5);
 	}
 }

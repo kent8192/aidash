@@ -642,6 +642,19 @@ mod tests {
 		assert!(committed.send(()).is_err());
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn slot_wait_times_out_as_decoder_busy_without_starting_work() {
+		let result = decode_bounded::<()>(Arc::new(Semaphore::new(0)), DECODE_DEADLINE, || {
+			panic!("no decoder slot was granted")
+		})
+		.await;
+		let response = result.unwrap_err().http_response();
+		assert_eq!(response.status.as_u16(), 503);
+		let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+		assert_eq!(body["code"], "media_decoder_busy");
+		assert!(body["error"].as_str().unwrap().contains("10 seconds"));
+	}
+
 	/// A timed-out decode keeps running detached, so the spool files it owns
 	/// stay reserved until it exits, and are released exactly once.
 	#[tokio::test]

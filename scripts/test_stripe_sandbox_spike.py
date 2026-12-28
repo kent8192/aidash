@@ -3,6 +3,7 @@
 from contextlib import redirect_stdout
 from copy import deepcopy
 import importlib.util
+import http.client
 import io
 import json
 import os
@@ -120,6 +121,13 @@ class SpikeBoundaryTests(unittest.TestCase):
         self.assertEqual((code, result["reason"]), (2, "credential_invalid"))
         network.assert_not_called()
 
+    def test_credentials_are_json_data_not_shell_programs(self):
+        self.credentials.write_text('STRIPE_SECRET_KEY=$(touch unexpectedly-executed)')
+        code, result, network = self.invoke()
+        self.assertEqual((code, result["reason"]), (2, "credential_invalid"))
+        self.assertFalse(Path("unexpectedly-executed").exists())
+        network.assert_not_called()
+
     def test_errors_and_reflected_secrets_do_not_authorize_fallback(self):
         for status, kind, message in (
             (401, "authentication_error", "Managed Payments does not support metered prices " + KEY),
@@ -151,6 +159,14 @@ class SpikeBoundaryTests(unittest.TestCase):
         self.assertEqual(result["compatibility_error"], {
             "kind": "metered_managed_payments_unsupported", "status": 400, "request_id": "req_refusal"})
         self.assertNotIn("fallback_session", result["object_ids"])
+
+    def test_network_failure_is_inconclusive_without_fallback(self):
+        for error in (urllib.error.URLError(KEY), http.client.BadStatusLine(KEY)):
+            with self.subTest(error=type(error).__name__):
+                self.partial_state()
+                code, result, _ = self.invoke(transport=error)
+                self.assertEqual((code, result["winner"], result["reason"], result["compatibility_error"]),
+                                 (2, "inconclusive", "network_error", None))
 
     def test_success_metadata_cannot_reflect_secret_in_id_or_header(self):
         for field in ("id", "header"):
@@ -279,6 +295,14 @@ class SpikeBoundaryTests(unittest.TestCase):
             self.assertEqual(result["winner"], "usage_credits" if status == "paid" else "inconclusive")
             self.assertEqual(code, 0 if status == "paid" else 2)
 
+    def test_old_uncertain_writes_are_not_retried_after_idempotency_window(self):
+        state = self.partial_state()
+        state["created_at"] -= 24 * 3600
+        self.output.write_text(json.dumps(state))
+        code, result, network = self.invoke()
+        self.assertEqual((code, result["reason"]), (2, "retry_window_expired"))
+        network.assert_not_called()
+
     def test_uncertain_first_write_keeps_identity_through_nocredential_and_resume(self):
         started = 1800000000
         attempts = []
@@ -355,6 +379,15 @@ class SpikeBoundaryTests(unittest.TestCase):
                     self.assertNotIn(email, self.output.read_text())
                     self.assertEqual((code, result["winner"]), (2, "inconclusive"))
                     network.assert_not_called()
+
+    def test_arbitrary_state_fields_are_not_reemitted(self):
+        state = self.partial_state()
+        state["unexpected"] = KEY
+        self.output.write_text(json.dumps(state))
+        code, result, network = self.invoke()
+        self.assertEqual((code, result["reason"]), (2, "state_invalid"))
+        self.assertNotIn("unexpected", result)
+        network.assert_not_called()
 
 
 if __name__ == "__main__":

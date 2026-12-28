@@ -143,6 +143,12 @@ fn a_remote_runs_hosts_must_pass_both_the_space_and_the_homes_request() {
 }
 
 #[test]
+fn scratch_scope_daily_budget_defaults_to_100_gib_per_direction() {
+	assert_eq!(DailyBudget::default().sent_bytes, 100 * (1 << 30));
+	assert_eq!(DailyBudget::default().received_bytes, 100 * (1 << 30));
+}
+
+#[test]
 fn recorded_bytes_always_count_and_report_a_reached_limit() {
 	let limits = Limits {
 		sent_bytes: 10,

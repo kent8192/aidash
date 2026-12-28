@@ -222,6 +222,20 @@ impl ManagementRepository for Repository {
 }
 
 #[rstest]
+#[tokio::test]
+async fn authenticated_authority_selects_the_shared_submission_workflow(
+	repository: Repository,
+	identity: ExecutionPrincipal,
+) {
+	let manifest = manifest(Uuid::from_u128(1));
+	assert_eq!(
+		submit(&repository, &identity, &manifest).await.unwrap().id,
+		manifest.id
+	);
+	assert_eq!(repository.calls(), ["submit:subject"]);
+}
+
+#[rstest]
 #[case("forbidden")]
 #[case("unauthorized")]
 #[case("not_found")]
@@ -326,6 +340,86 @@ async fn keyset_paging_fills_200_visible_rows_in_order_with_eight_live_checks(
 }
 
 #[rstest]
+#[case::owner("owner", & ["owner"])]
+#[case::status("status", & ["owner", "status"])]
+#[case::disclosure("transaction.read", & ["owner", "status", "transaction.read"])]
+#[tokio::test]
+async fn details_fail_before_disclosing_vote_or_audit_history(
+	repository: Repository,
+	identity: ExecutionPrincipal,
+	#[case] failure: &'static str,
+	#[case] calls: &[&str],
+) {
+	repository.state.lock().unwrap().failure = Some(failure);
+	assert!(
+		crate::OutsideTx::test_root(async |outside| details(
+			outside,
+			&repository,
+			&identity,
+			Uuid::from_u128(1)
+		)
+		.await)
+		.await
+		.is_err()
+	);
+	assert_eq!(repository.calls(), calls);
+}
+
+#[rstest]
+#[tokio::test]
+async fn authorized_details_preserve_vote_and_audit_facts(
+	repository: Repository,
+	identity: ExecutionPrincipal,
+) {
+	let id = Uuid::from_u128(1);
+	let details = crate::OutsideTx::test_root(async |outside| {
+		details(outside, &repository, &identity, id).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(details.transaction, status(id));
+	assert_eq!(
+		details.participants,
+		[Vote {
+			node_id: "aidash://peer/airy-hawk-2lu4as22".into(),
+			phase: aidash_domain::transactions::coordination::VotePhase::Prepared
+		}]
+	);
+	assert_eq!(details.history[0].transaction_id, id);
+	assert_eq!(details.history[0].sequence, 3);
+	assert_eq!(
+		repository.calls(),
+		["owner", "status", "transaction.read", "history"]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn abort_returns_the_new_decision_after_its_existing_authority_workflow(
+	repository: Repository,
+	identity: ExecutionPrincipal,
+) {
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| abort(
+			outside,
+			&repository,
+			&identity,
+			Uuid::from_u128(1)
+		)
+		.await)
+		.await
+		.unwrap()
+		.decision
+		.as_deref(),
+		Some("ABORT")
+	);
+	assert_eq!(
+		repository.calls(),
+		["owner", "status", "transaction.abort", "status"]
+	);
+}
+
+#[rstest]
 #[case::participant(Some("aidash://peer/airy-hawk-2lu4as22"), false)]
 #[case::outsider(Some("aidash://other/airy-hawk-2lu4as22"), true)]
 #[case::missing(None, true)]
@@ -359,4 +453,21 @@ async fn immutable_decision_is_disclosed_only_to_a_named_participant(
 		);
 	}
 	assert_eq!(repository.calls(), ["status"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn decision_lookup_and_manifest_errors_precede_caller_filtering(repository: Repository) {
+	crate::OutsideTx::test_root(async |outside| {
+		assert!(matches!(
+			decision(outside, &repository, None, Uuid::from_u128(9)).await,
+			Err(Error::NotFound(_))
+		));
+		repository.state.lock().unwrap().rows[0].manifest = json!({});
+		assert!(matches!(
+			decision(outside, &repository, None, Uuid::from_u128(1)).await,
+			Err(Error::Json(_))
+		));
+	})
+	.await;
 }

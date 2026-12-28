@@ -4,6 +4,7 @@ use crate::topology::{EvidenceSource, HandoffOperation, QueueItemInputValue};
 fn book() -> crate::media::MediaSourceRef {
 	crate::media::MediaSourceRef::drive("able-oak-abcd1234", "books/book.pdf").unwrap()
 }
+use serde_json::json;
 
 fn spec(id: &str, evidence_requirements: Vec<EvidenceRequirement>) -> QueueItemSpec {
 	QueueItemSpec {
@@ -64,6 +65,119 @@ fn ocr_ask_doc() -> Topology {
 		why: "Reader asks reviewer.".into(),
 	}];
 	doc
+}
+
+#[test]
+fn evidence_requirements_round_trip_and_schema_match_serde() {
+	let mut doc = ocr_parallel_doc();
+	doc.load_balancing[0].evidence_requirements = vec![
+		EvidenceRequirement::File {
+			path: "page.txt".into(),
+			participant: None,
+		},
+		EvidenceRequirement::ReadBack {
+			path: "page.txt".into(),
+			participant: Some("merger".into()),
+		},
+		EvidenceRequirement::Command {
+			command: "ocr-lint page.txt".into(),
+			participant: None,
+		},
+		EvidenceRequirement::PageImage {
+			source: EvidenceSource::Bound(book()),
+			page: 1,
+			participant: "reader_a".into(),
+		},
+		EvidenceRequirement::IndependentReading {
+			source: EvidenceSource::Bound(book()),
+			page: 1,
+			participants: vec!["reader_a".into(), "reader_b".into()],
+		},
+		EvidenceRequirement::Handoff {
+			from: "reader_a".into(),
+			to: "merger".into(),
+			operation: HandoffOperation::Pass,
+		},
+	];
+	let encoded = serde_json::to_value(&doc).unwrap();
+	let items = encoded["load_balancing"][0]["evidence_requirements"]
+		.as_array()
+		.unwrap();
+	assert_eq!(items[0], json!({"kind": "file", "path": "page.txt"}));
+	assert_eq!(
+		items[1],
+		json!({"kind": "read_back", "path": "page.txt", "participant": "merger"})
+	);
+	assert_eq!(
+		items[2],
+		json!({"kind": "command", "command": "ocr-lint page.txt"})
+	);
+	assert_eq!(
+		items[3],
+		json!({"kind": "page_image", "source": {"kind":"drive","node":"able-oak-abcd1234","path":"books/book.pdf"}, "page": 1, "participant": "reader_a"})
+	);
+	assert_eq!(
+		items[4],
+		json!({"kind": "independent_reading", "source": {"kind":"drive","node":"able-oak-abcd1234","path":"books/book.pdf"}, "page": 1, "participants": ["reader_a", "reader_b"]})
+	);
+	assert_eq!(
+		items[5],
+		json!({"kind": "handoff", "from": "reader_a", "to": "merger", "operation": "pass"})
+	);
+
+	let validator = jsonschema::validator_for(schema()).unwrap();
+	assert!(validator.is_valid(&encoded), "{encoded:#}");
+	let old = decode(&encoded.to_string()).unwrap();
+	assert!(validate_for_replay(&old, &ALL_PARTICIPANTS).is_empty());
+	has(
+		&parse(&encoded.to_string(), &ALL_PARTICIPANTS).unwrap_err(),
+		Rule::WorkQueues,
+		"evidence_requirements_retired",
+		"/load_balancing/0/evidence_requirements",
+	);
+	let mut item = spec("item", old.load_balancing[0].evidence_requirements.clone());
+	let queue = &old.load_balancing[0];
+	assert!(
+		queue
+			.validate_item_evidence(&old, &item, ValidationMode::Admission)
+			.unwrap_err()
+			.contains("evidence_requirements_retired")
+	);
+	item.evidence_requirements.clear();
+	queue
+		.validate_item_evidence(&old, &item, ValidationMode::Admission)
+		.unwrap();
+
+	// Empty evidence_requirements is omitted on serialization.
+	let empty_lb = serde_json::to_value(ocr_parallel_doc()).unwrap();
+	assert!(
+		empty_lb["load_balancing"][0]
+			.get("evidence_requirements")
+			.is_none()
+	);
+	let empty_spec = serde_json::to_value(spec("p1", vec![])).unwrap();
+	assert!(empty_spec.get("evidence_requirements").is_none());
+
+	// Unknown fields and schema constraints are rejected consistently.
+	let mut bad_unknown = encoded.clone();
+	bad_unknown["load_balancing"][0]["evidence_requirements"][0]["extra"] = json!(true);
+	assert!(!validator.is_valid(&bad_unknown));
+	let errs = decode(&bad_unknown.to_string()).unwrap_err();
+	has(
+		&errs,
+		Rule::Form,
+		"unknown_field",
+		"/load_balancing/0/evidence_requirements/0/extra",
+	);
+
+	let mut bad_page = encoded.clone();
+	bad_page["load_balancing"][0]["evidence_requirements"][3]["page"] = json!(0);
+	assert!(!validator.is_valid(&bad_page));
+
+	let mut bad_readers = encoded;
+	bad_readers["load_balancing"][0]["evidence_requirements"][4]["participants"] =
+		json!(["reader_a"]);
+	assert!(!validator.is_valid(&bad_readers));
 }
 
 #[test]
@@ -665,4 +779,38 @@ fn playbook_page_selector_binds_to_exactly_one_item_input() {
 		lb.validate_item_evidence(&doc, &item, ValidationMode::Replay)
 			.is_err()
 	);
+}
+
+#[test]
+fn media_selectors_are_structured_and_independent_readers_need_openable_targets() {
+	let doc = ocr_parallel_doc();
+	let lb = &doc.load_balancing[0];
+	for target in [
+		json!({"kind":"reference","path":"book.pdf"}),
+		json!({"kind":"reference_document","path":"book.pdf"}),
+		json!({"kind":"thread_attachment","filename":"book.pdf"}),
+	] {
+		let req:EvidenceRequirement=serde_json::from_value(json!({"kind":"independent_reading","source":target,"page":1,"participants":["reader_a","reader_b"]})).unwrap();
+		assert!(
+			lb.validate_item_evidence(&doc, &spec("item", vec![req]), ValidationMode::Replay)
+				.unwrap_err()
+				.contains("Drive")
+		);
+	}
+	assert!(serde_json::from_value::<HandoffOperation>(json!("return")).is_err());
+	assert_eq!(
+		serde_json::from_value::<EvidenceSource>(json!("$input")).unwrap(),
+		EvidenceSource::Input
+	);
+	let drive = json!({"kind":"drive","node":"able-oak-abcd1234","path":"/books/book.pdf/"});
+	assert_eq!(
+		serde_json::from_value::<EvidenceSource>(drive).unwrap(),
+		EvidenceSource::Bound(book())
+	);
+	for bad in [
+		json!({"kind":"drive","node":"n","path":"a.pdf"}),
+		json!({"kind":"reference","path":"///"}),
+	] {
+		assert!(serde_json::from_value::<QueueItemInputValue>(bad).is_err());
+	}
 }

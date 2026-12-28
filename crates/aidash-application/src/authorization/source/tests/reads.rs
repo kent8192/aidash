@@ -290,6 +290,24 @@ async fn rejected_producer_authority_restores_current_viewer_context() {
 }
 #[rstest]
 #[tokio::test]
+async fn malformed_producer_snapshot_restores_viewer_before_error_propagation() {
+	let mut reader = Reader::new();
+	reader.grant.as_mut().unwrap().inspection = json!({"invalid":true});
+	assert!(matches!(
+		use_case::visible(
+			&mut reader,
+			"aidash://receiver",
+			Uuid::from_u128(3),
+			Uuid::from_u128(5)
+		)
+		.await,
+		Err(Error::Json(_))
+	));
+	assert_eq!(reader.base.subjects, vec!["viewer"]);
+	assert_eq!(reader.base.context, json!({"viewer":"context"}));
+}
+#[rstest]
+#[tokio::test]
 async fn cancelled_producer_source_check_restores_viewer_via_guard_drop() {
 	let mut reader = Reader::new();
 	reader.blocked = true;
@@ -368,6 +386,20 @@ async fn output_coordinator_verifies_foreign_dependencies_before_visibility() {
 	);
 	assert_eq!(reader.verified.len(), 1);
 	assert!(reader.frontier.is_none());
+}
+#[rstest]
+#[tokio::test]
+async fn disabled_semantic_output_uses_current_membership_without_producer_or_foreign_checks() {
+	let mut reader = Reader::new();
+	reader.disabled = true;
+	reader.reads = false;
+	assert!(
+		!use_case::output_visible(&mut reader, Uuid::from_u128(3))
+			.await
+			.unwrap()
+	);
+	assert!(!reader.producer_entered);
+	assert!(reader.verified.is_empty());
 }
 #[rstest]
 #[tokio::test]

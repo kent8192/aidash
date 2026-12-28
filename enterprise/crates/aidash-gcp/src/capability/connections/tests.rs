@@ -205,3 +205,58 @@ async fn broker_store_resolves_latest_with_checksum_and_writes_only_oauth_connec
 	assert_eq!(calls.lock().unwrap().len(), 2);
 	server.abort();
 }
+
+#[tokio::test]
+async fn broker_faults_keep_deployment_administrator_correlation_while_invalid_grant_is_terminal() {
+	for (code, status) in [
+		("broker_rejected", 401),
+		("broker_unavailable", 503),
+		("connection_required", 401),
+		("upstream_unreachable", 502),
+	] {
+		let app = Router::new().fallback(move || async move {
+			(
+				StatusCode::from_u16(status).unwrap(),
+				[
+					("x-aidash-broker-error", code),
+					("x-aidash-correlation", "correlation-canary"),
+				],
+				Json(serde_json::json!({"error":code})),
+			)
+		});
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+		let adapter = ConnectionCallsAdapter::with_signer(
+			&url,
+			SecretIssuerConfiguration {
+				issuer: "server".into(),
+				audience: "dev-tsec".into(),
+				kid: "key".into(),
+			},
+			Arc::new(InMemorySigner::new("key".into(), [4; 32])),
+		)
+		.unwrap();
+		let failure = adapter
+			.refresh("tenant", Uuid::now_v7(), "1")
+			.await
+			.err()
+			.unwrap();
+		match (code, failure) {
+			(
+				"broker_rejected",
+				RefreshFailure::Unavailable(Error::BrokerRejected { correlation }),
+			)
+			| (
+				"broker_unavailable",
+				RefreshFailure::Unavailable(Error::BrokerUnavailable { correlation }),
+			) => assert_eq!(correlation.as_deref(), Some("correlation-canary")),
+			("connection_required", RefreshFailure::Terminal) => {}
+			("upstream_unreachable", RefreshFailure::Unavailable(Error::Upstream(c))) => {
+				assert_eq!(c.to_string(), "connection_unavailable")
+			}
+			(code, other) => panic!("unexpected classification for {code}: {other:?}"),
+		}
+		server.abort();
+	}
+}

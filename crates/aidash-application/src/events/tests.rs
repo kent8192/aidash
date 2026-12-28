@@ -155,6 +155,23 @@ async fn a_batch_whose_epoch_has_passed_records_nothing(mut outbox: Outbox) {
 
 #[rstest]
 #[tokio::test]
+async fn stale_claim_acknowledgements_are_not_counted_as_publication(mut outbox: Outbox) {
+	Arc::get_mut(&mut outbox.state).unwrap().lose_claim = true;
+	let publisher = Arc::new(Publisher {
+		failing: None,
+		pending: None,
+	});
+	let count = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| publish(outside, &outbox, publisher).await,
+	))
+	.await
+	.unwrap();
+	assert_eq!(count, 0);
+	assert_eq!(outbox.state.finished.lock().unwrap().len(), 2);
+}
+#[rstest]
+#[tokio::test]
 async fn publication_leaves_half_the_pool_free_and_releases_visibility_on_cancellation(
 	mut outbox: Outbox,
 ) {
@@ -266,4 +283,48 @@ async fn inbox_commit_precedes_wakeup_and_acknowledgement(
 	.await
 	.unwrap();
 	assert_eq!(*receiver.calls.lock().unwrap(), expected);
+}
+#[rstest]
+#[tokio::test]
+async fn malformed_envelopes_are_discarded_without_an_inbox_write() {
+	let receiver = Receiver {
+		calls: Arc::new(Mutex::new(vec![])),
+		inserted: true,
+		fail: false,
+	};
+	let mut subscription = Subscription(Some(Delivery {
+		id: None,
+		calls: receiver.calls.clone(),
+	}));
+	crate::OutsideTx::test_root(async |outside| {
+		receive(outside, &receiver, &mut subscription, &receiver).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(*receiver.calls.lock().unwrap(), ["discard"]);
+}
+#[rstest]
+#[tokio::test]
+async fn an_uncommitted_inbox_never_wakes_or_acknowledges() {
+	let receiver = Receiver {
+		calls: Arc::new(Mutex::new(vec![])),
+		inserted: true,
+		fail: true,
+	};
+	let mut subscription = Subscription(Some(Delivery {
+		id: Some(Uuid::new_v4()),
+		calls: receiver.calls.clone(),
+	}));
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| receive(
+			outside,
+			&receiver,
+			&mut subscription,
+			&receiver
+		)
+		.await)
+		.await,
+		Err(Error::Internal(_))
+	));
+	assert_eq!(*receiver.calls.lock().unwrap(), ["commit"]);
 }

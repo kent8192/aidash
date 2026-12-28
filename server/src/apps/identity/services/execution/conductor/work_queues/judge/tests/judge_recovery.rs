@@ -1501,6 +1501,278 @@ async fn card_writer_disconnect_stops_settlement_pass_until_fresh_owner_reconcil
 
 #[rstest::rstest]
 #[tokio::test]
+async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibling_judge(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::execution::models::SettleRequest;
+	use aidash_domain::deliverable::Completion;
+	use reinhardt::db::orm::{Json, Model as _};
+
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		second_task,
+		mut access,
+		mut saved,
+		..
+	} = test_root(async |outside| judge_pair(outside, &database, None).await).await;
+	let behind = next_judge_candidate(
+		access.tx.native_mut(),
+		&mut saved,
+		creator,
+		card,
+		&BTreeSet::from([first]),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert_eq!(behind.item_id, "p2");
+	assert_eq!(behind.item_task_id, second_task);
+	access.finish(Ok(())).await.unwrap();
+	cancel_task_for_test(&fed.store, &scope, second_task).await;
+	test_root(async |outside| {
+		insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+	})
+	.await;
+
+	// Queue a sibling Judge request on the same Card so a Settle disconnect
+	// that failed to poison the borrowed owner would continue and drain it.
+	let hold = JudgeRequestPayload::for_decision(
+		&Decision::Hold(HoldCause::ContextOverflow, "sibling behind"),
+		None,
+	);
+	let mut judge_tx = fed.store.pool.begin(&scope).await.unwrap();
+	enqueue_judge_request_in_tx(
+		&mut *judge_tx,
+		&behind,
+		&hold,
+		false,
+		RetryIntent::CrashOrContentionRecovery,
+	)
+	.await
+	.unwrap();
+	judge_tx.commit().await.unwrap();
+
+	// Create an OPEN Task, claim it via `local_run` with the registered worker
+	// Entry, then move that Run into Settle Wait with one queued SettleRequest.
+	let settle_task = fed
+		.store
+		.create_task(
+			&scope,
+			card,
+			&crate::domain::NewTask {
+				task_model: None,
+				title: "Settle work".into(),
+				description: "Complete work".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: None,
+			},
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let worker = crate::tenant_roots::registry_entry(&fed.registry, &acme, "worker", "1.0.0").await;
+	let settle_run =
+		crate::tenant_roots::local_run(&fed.store, &scope, &settle_task, &worker).await;
+	let settle_task =
+		test_root(async |outside| fed.store.task(outside, &scope, settle_task.id).await)
+			.await
+			.unwrap();
+	assert_eq!(settle_task.status, TaskStatus::Running);
+	let settle_owner = settle_task
+		.owner
+		.clone()
+		.expect("local_run claims the OPEN task under the qualified worker owner");
+	let request_id = Uuid::new_v4();
+	let settle_state =
+		aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::Settle {
+			request_id,
+			resume: aidash_domain::ResumeState::Ready(Default::default()),
+		}));
+	let pending = aidash_domain::run_state::encode(&settle_state, &Default::default()).unwrap();
+	let mut run_tx = fed.store.pool.begin(&scope).await.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		run_tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(settle_run.id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(
+					Alias::new("phase"),
+					aidash_domain::RunPhase::Waiting.as_str(),
+				)
+				.value(Alias::new("pending"), pending)
+				.value_expr(Alias::new("lease_owner"), Expr::cust("NULL"))
+				.value(
+					Alias::new("causes"),
+					json!({"current_wait": {"kind": "settle", "detail": "Settling"}}),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(settle_run.id)));
+		},
+	)
+	.await
+	.unwrap();
+	run_tx.commit().await.unwrap();
+	let settle_run = test_root(async |outside| fed.store.run(outside, &scope, settle_run.id).await)
+		.await
+		.unwrap();
+	let key = format!("complete-{}", settle_task.id);
+	let completion = Completion::new(settle_task.id, &key, "done".into(), None);
+	let mut db = database.lease.handle();
+	SettleRequest::objects()
+		.create_with_conn(
+			&mut db,
+			&SettleRequest {
+				run_id: settle_run.id,
+				request_id,
+				tenant: "acme".into(),
+				card_id: card,
+				task_id: settle_task.id,
+				owner: settle_owner,
+				completion_key: key,
+				completion: Json(serde_json::to_value(&completion).unwrap()),
+				abandon: Json(json!([])),
+				tracked: false,
+				control_revision: settle_run.control_revision,
+				attempts: 0,
+				failures: 0,
+				last_error: None,
+				failed_at: None,
+				created_at: Utc::now(),
+			},
+		)
+		.await
+		.unwrap();
+
+	// Fixture-only trigger DDL disconnects the Card Writer's own backend on
+	// the first attempt to forget the SettleRequest inside `step`.
+	sqlx::raw_sql(&format!(
+		r#"
+		CREATE SEQUENCE settle_writer_disconnect_attempt;
+		CREATE FUNCTION disconnect_card_writer_on_settle_forget() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+		BEGIN
+			IF OLD.run_id = '{}' THEN
+				IF nextval('settle_writer_disconnect_attempt') = 1 THEN
+					PERFORM pg_terminate_backend(pg_backend_pid());
+				END IF;
+			END IF;
+			RETURN OLD;
+		END $$;
+		CREATE TRIGGER disconnect_card_writer_on_settle_forget
+			BEFORE DELETE ON settle_requests
+			FOR EACH ROW EXECUTE FUNCTION disconnect_card_writer_on_settle_forget();
+		"#,
+		settle_run.id
+	))
+	.execute(&database.owner_connection.clone().into_postgres().unwrap())
+	.await
+	.unwrap();
+
+	let (result, usable) = tokio::time::timeout(
+		Duration::from_secs(10),
+		rooted(async |outside| {
+			let result =
+				crate::apps::execution::repositories::settle::drain_all_starting_at_settle(
+					outside, &fed, &scope, card,
+				)
+				.await;
+			(result, outside.is_usable())
+		}),
+	)
+	.await
+	.unwrap();
+	assert!(!usable, "disconnecting Settle Request must poison owner");
+	assert!(result.unwrap_err().is_database());
+	let mut seq_tx = fed.store.pool.begin(&scope).await.unwrap();
+	let disconnect_attempts: i64 =
+		native::query_scalar("SELECT last_value FROM settle_writer_disconnect_attempt")
+			.scalar_one(&mut *seq_tx)
+			.await
+			.unwrap();
+	seq_tx.rollback().await.unwrap();
+	assert_eq!(
+		disconnect_attempts, 1,
+		"disconnect trigger must have fired during SettleRequest forget"
+	);
+
+	// No Settle failure accounting, no Task completion, and no sibling Judge
+	// processing may run under the poisoned owner.
+	let settle_rows = SettleRequest::objects()
+		.filter(SettleRequest::field_run_id().eq(settle_run.id))
+		.all_with_db(&mut db)
+		.await
+		.unwrap();
+	assert_eq!(settle_rows.len(), 1);
+	assert_eq!(settle_rows[0].attempts, 0);
+	assert_eq!(settle_rows[0].failures, 0);
+	assert!(settle_rows[0].failed_at.is_none());
+	assert!(settle_rows[0].last_error.is_none());
+	assert_eq!(
+		test_root(async |outside| fed.store.task(outside, &scope, settle_task.id).await)
+			.await
+			.unwrap()
+			.status,
+		TaskStatus::Running
+	);
+	let sibling = only_request(&fed.store, &scope, second_task)
+		.await
+		.expect("sibling Judge request must stay untouched under poisoned owner");
+	assert!(!sibling.applied && !sibling.failed);
+
+	// A fresh owner settles both the SettleRequest and the sibling Judge request.
+	let restarted = Federation::fixture(fed.store.clone());
+	tokio::time::timeout(
+		Duration::from_secs(10),
+		rooted(async |outside| {
+			crate::apps::execution::repositories::settle::drain_all(
+				outside, &restarted, &scope, card,
+			)
+			.await
+		}),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	let remaining = SettleRequest::objects()
+		.filter(SettleRequest::field_run_id().eq(settle_run.id))
+		.all_with_db(&mut db)
+		.await
+		.unwrap();
+	assert!(remaining.is_empty());
+	let mut seq_tx = restarted.store.pool.begin(&scope).await.unwrap();
+	let final_attempts: i64 =
+		native::query_scalar("SELECT last_value FROM settle_writer_disconnect_attempt")
+			.scalar_one(&mut *seq_tx)
+			.await
+			.unwrap();
+	seq_tx.rollback().await.unwrap();
+	assert_eq!(final_attempts, 2);
+	assert_eq!(
+		test_root(async |outside| restarted.store.task(outside, &scope, settle_task.id).await)
+			.await
+			.unwrap()
+			.status,
+		TaskStatus::Completed
+	);
+	assert!(
+		only_request(&restarted.store, &scope, second_task)
+			.await
+			.is_none()
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn normal_entry_point_retries_55p03_handoff_once_and_settles_via_card_writer(
 	#[future] database: DatabaseFixture,
 ) {
@@ -1693,6 +1965,65 @@ async fn genuinely_undispatched_refusal_releases_promptly_with_pre_dispatch_proo
 		Some(Dispatch::Revoked)
 	));
 	check.rollback().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn local_no_lease_fast_path_for_goal_none(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		second_task,
+		access,
+		..
+	} = test_root(async |outside| judge_pair(outside, &database, None).await).await;
+	access.finish(Ok(())).await.unwrap();
+	cancel_task_for_test(&fed.store, &scope, second_task).await;
+	test_root(async |outside| {
+		insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+	})
+	.await;
+
+	let stub = Arc::new(Stub(AtomicUsize::new(0)));
+	rooted(async |outside| {
+		drive_settlement_with_provider(outside, &fed, &scope, card, false, None, &|_| {
+			Ok(stub.clone())
+		})
+		.await
+	})
+	.await
+	.unwrap();
+
+	assert_eq!(stub.0.load(Ordering::SeqCst), 0);
+	let mut check = fed.store.pool.begin(&scope).await.unwrap();
+	let state = super::super::super::super::journal::read(&mut *check, card)
+		.await
+		.unwrap()
+		.unwrap();
+	let exec = &state.runtime.queues["pages"].executions["p1"];
+	assert!(exec.judge_until.is_none());
+	assert_eq!(exec.judge_generation, 0);
+	let remaining: i64 = native::query_scalar(
+		&Query::select()
+			.expr(Expr::cust("COUNT(*)"))
+			.from(Alias::new("card_judge_requests"))
+			.and_where(Expr::col("item_task_id").eq(Expr::value(first)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *check)
+	.await
+	.unwrap();
+	assert_eq!(remaining, 0);
+	check.rollback().await.unwrap();
+	let item_task =
+		crate::database::test_root(async |outside| fed.store.task(outside, &scope, first).await)
+			.await
+			.unwrap();
+	assert_eq!(item_task.status, TaskStatus::Completed);
 }
 
 #[rstest::rstest]
@@ -1914,6 +2245,74 @@ async fn paid_failed_at_after_give_up_is_retained_and_routed_to_intervention(
 		entry.content.contains("[judge_intervention_required]")
 			&& entry.content.contains(&receipt_key)
 	}));
+}
+
+/// The Card Writer gave up on a local judgment. Deciding it again restarts its
+/// row, which would otherwise count as handed over and never be applied.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_failed_local_judgment_is_handed_over_again(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		mut access,
+		mut saved,
+		..
+	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
+	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
+	let hold = Decision::Hold(HoldCause::ContextOverflow, CONTEXT_OVERFLOW_HOLD);
+	let failed = enqueue_judge_request_in_tx(
+		&mut **access.tx,
+		&candidate,
+		&JudgeRequestPayload::for_decision(&hold, None),
+		false,
+		RetryIntent::CrashOrContentionRecovery,
+	)
+	.await
+	.unwrap();
+	lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		LockResource::CardJudgeRequests,
+		vec![LockKey::Uuid(failed)],
+		LockMode::NoKeyUpdate,
+		false,
+		|update| {
+			update
+				.value(Alias::new("failures"), 3_i32)
+				.value_expr(Alias::new("failed_at"), Expr::current_timestamp())
+				.and_where(Expr::col("id").eq(Expr::value(failed)));
+		},
+	)
+	.await
+	.unwrap();
+	access.finish(Ok(())).await.unwrap();
+	test_root(async |outside| {
+		insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+	})
+	.await;
+
+	assert!(
+		rooted(async |outside| {
+			hand_off_undispatched(outside, &fed, &scope, &candidate, &hold, None).await
+		})
+		.await
+		.unwrap()
+	);
+	let waiting = only_request(&fed.store, &scope, candidate.item_task_id)
+		.await
+		.unwrap();
+	assert!(!waiting.failed && !waiting.applied);
+	rooted(async |outside| {
+		crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card).await
+	})
+	.await
+	.unwrap();
+	let exec = first_execution(&fed.store, &scope, card).await;
+	assert_eq!(exec.phase, ItemPhase::JudgmentHold);
+	assert!(exec.judge_until.is_none());
 }
 
 /// A Card Writer took a local judgment, stalled, and comes back after the row
@@ -2192,6 +2591,120 @@ async fn a_full_queue_does_not_hide_a_lost_outcome(#[future] database: DatabaseF
 		lost_outcome_notices(&fed.store, &scope, creator, &candidate).await,
 		1
 	);
+}
+
+/// A provider that cannot be built was never called, and its recorded model
+/// call ends with the judgment instead of expiring as a lost one.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_unsent_judgment_ends_its_model_call(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let goal = "Verify the page.";
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		mut access,
+		mut saved,
+		..
+	} = test_root(async |outside| judge_pair(outside, &database, Some(goal)).await).await;
+	seed_creator_stint(&mut access, creator).await;
+	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
+	access.finish(Ok(())).await.unwrap();
+	test_root(async |outside| {
+		insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+	})
+	.await;
+	let snapshot =
+		rooted(async |outside| evidence::collect(outside, &fed, &scope, &candidate, false).await)
+			.await
+			.unwrap();
+	let refused = rooted(async |outside| {
+		run_item_goal_judge(outside, &fed, &scope, &candidate, &snapshot, false, &|_| {
+			Err(Error::Invalid("no such provider".into()))
+		})
+		.await
+	})
+	.await;
+	assert!(refused.is_err());
+
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	let outcomes: Vec<String> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("outcome"))
+			.from(Alias::new("inference_usage"))
+			.and_where(
+				Expr::col("attempt_id").eq(Expr::value(judge_attempt_identity(&candidate, 0).1)),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await
+	.unwrap();
+	tx.rollback().await.unwrap();
+	assert_eq!(outcomes, ["rejected"]);
+	let request = only_request(&fed.store, &scope, candidate.item_task_id)
+		.await
+		.unwrap();
+	assert!(request.is_paid && !request.failed && !request.applied);
+}
+
+/// More notices than one turn may try wait for an ending Conductor. The one
+/// behind them, whose item ended, is still reached.
+#[rstest::rstest]
+#[tokio::test]
+async fn waiting_interventions_do_not_hide_the_ones_behind_them(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		second_task,
+		mut access,
+		mut saved,
+		..
+	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
+	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
+	access.finish(Ok(())).await.unwrap();
+	test_root(async |outside| {
+		insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+	})
+	.await;
+	cancel_task_for_test(&fed.store, &scope, second_task).await;
+	set_ending(&fed.store, &scope, creator, true).await;
+	// One transaction each, so that they failed in this order.
+	for turn in 0..20 {
+		let mut lost = candidate.clone();
+		lost.exec.judge_generation += turn;
+		if turn == 19 {
+			lost.item_task_id = second_task;
+		}
+		let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+		give_up_paid_request(&mut *tx, &lost).await;
+		tx.commit().await.unwrap();
+	}
+
+	rooted(async |outside| {
+		crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card).await
+	})
+	.await
+	.unwrap();
+	let behind = only_request(&fed.store, &scope, second_task).await.unwrap();
+	assert!(
+		!behind.routed,
+		"one turn tries a bounded number of requests"
+	);
+	rooted(async |outside| {
+		crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card).await
+	})
+	.await
+	.unwrap();
+	let behind = only_request(&fed.store, &scope, second_task).await.unwrap();
+	assert!(behind.routed);
 }
 
 /// A judgment for a Card that closed is discarded, and its row says so.
@@ -3506,6 +4019,327 @@ async fn restart_resumes_only_the_unsent_parse_retry(#[future] database: Databas
 	tx.rollback().await.unwrap();
 	let request = only_request(&fed.store, &scope, first).await.unwrap();
 	assert!(request.is_paid && request.applied && !request.failed);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_restart(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let goal = "Verify the page.";
+	let JudgePair {
+		fed,
+		scope,
+		card: card_a,
+		creator: creator_a,
+		mut access,
+		mut saved,
+		..
+	} = test_root(async |outside| judge_pair(outside, &database, Some(goal)).await).await;
+	let identity = access.identity.clone();
+	insert_conductor_stint(access.tx.native_mut(), creator_a).await;
+	let candidate_a =
+		reserve_first_judge_candidate(card_a, creator_a, &mut access, &mut saved).await;
+	access.finish(Ok(())).await.unwrap();
+	test_root(async |outside| {
+		insert_active_subnode(outside, &fed.store, &scope, card_a, creator_a).await
+	})
+	.await;
+
+	let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let agent = crate::tenant_roots::registry_entry(&fed.registry, &acme, "worker", "1.0.0").await;
+	let (card_b, creator_b, _, candidate_b) =
+		seed_sibling_card_ready_for_judgment(&fed, &scope, &identity, &agent, goal).await;
+
+	let operator_token = test_root(async |outside| {
+		crate::authorization::Authorization {
+			pool: fed.store.pool.clone(),
+		}
+		.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
+		.await
+	})
+	.await
+	.unwrap()
+	.token;
+
+	// Fail final result receipt inserts while allowing dispatch fences and
+	// attempt 0's unreadable response accounting to commit, so card_a persists
+	// both attempt 0 and parse-retry attempt 1 with no final JudgeReceipt.
+	let owner_pool = database.owner_connection.clone().into_postgres().unwrap();
+	sqlx::raw_sql(
+		r#"
+		CREATE FUNCTION fail_parse_retry_receipt() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+		BEGIN
+			IF NEW.call_key LIKE 'wq-judge-result:%' AND NEW.call_key NOT LIKE '%:dispatch' AND NEW.call_key NOT LIKE '%:unknown-hold' THEN
+				RAISE EXCEPTION 'simulated process stop after parse retry dispatch' USING ERRCODE = 'P0001';
+			END IF;
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER fail_parse_retry_receipt
+			BEFORE INSERT ON subnode_operation_receipts
+			FOR EACH ROW EXECUTE FUNCTION fail_parse_retry_receipt();
+		"#,
+	)
+	.execute(&owner_pool)
+	.await
+	.unwrap();
+
+	let snap_a =
+		rooted(async |outside| evidence::collect(outside, &fed, &scope, &candidate_a, false).await)
+			.await
+			.unwrap();
+	let snap_b =
+		rooted(async |outside| evidence::collect(outside, &fed, &scope, &candidate_b, false).await)
+			.await
+			.unwrap();
+	let stub_a = Arc::new(ParseRetryStub(AtomicUsize::new(0)));
+	let stub_b = Arc::new(Stub(AtomicUsize::new(0)));
+	assert!(
+		rooted(async |outside| run_item_goal_judge(
+			outside,
+			&fed,
+			&scope,
+			&candidate_a,
+			&snap_a,
+			false,
+			&|_| { Ok(stub_a.clone()) }
+		)
+		.await)
+		.await
+		.is_err()
+	);
+	assert_eq!(
+		stub_a.0.load(Ordering::SeqCst),
+		2,
+		"card_a must have executed attempt 0 (unreadable) and parse-retry attempt 1"
+	);
+	assert!(
+		rooted(async |outside| run_item_goal_judge(
+			outside,
+			&fed,
+			&scope,
+			&candidate_b,
+			&snap_b,
+			false,
+			&|_| { Ok(stub_b.clone()) }
+		)
+		.await)
+		.await
+		.is_err()
+	);
+	assert_eq!(stub_b.0.load(Ordering::SeqCst), 1);
+
+	let spend_before_restart: i64 = {
+		let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+		let rows: Vec<i64> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("spent_nanocredits"))
+				.from(Alias::new("budget_spend"))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut *tx)
+		.await
+		.unwrap();
+		tx.rollback().await.unwrap();
+		rows.into_iter().sum()
+	};
+
+	sqlx::raw_sql(
+		"DROP TRIGGER fail_parse_retry_receipt ON subnode_operation_receipts; DROP FUNCTION fail_parse_retry_receipt();",
+	)
+	.execute(&owner_pool)
+	.await
+	.unwrap();
+	let restarted = Federation::fixture(fed.store.clone());
+	let expired_now = Utc::now() + chrono::Duration::minutes(6);
+	assert!(
+		rooted(async |outside| advance_under_lock_at(
+			outside,
+			&restarted,
+			&scope,
+			card_a,
+			creator_a,
+			true,
+			&mut SettlementPass::default(),
+			expired_now,
+		)
+		.await)
+		.await
+		.unwrap()
+		.is_none()
+	);
+	assert!(
+		rooted(async |outside| advance_under_lock_at(
+			outside,
+			&restarted,
+			&scope,
+			card_b,
+			creator_b,
+			true,
+			&mut SettlementPass::default(),
+			expired_now,
+		)
+		.await)
+		.await
+		.unwrap()
+		.is_none()
+	);
+
+	// Discovery must expose BOTH physical attempts on card_a and point its
+	// active attempt_id at parse-retry attempt 1 (not stale attempt 0).
+	let card_a_str = card_a.to_string();
+	let card_b_str = card_b.to_string();
+	let listed = run_recovery_cli(
+		&restarted.store,
+		&[
+			"judge-dispatch-recovery",
+			"list",
+			"--token",
+			&operator_token,
+			"--card",
+			&card_a_str,
+			"--card",
+			&card_b_str,
+		],
+		expired_now,
+	)
+	.await
+	.unwrap();
+	let entries = listed["unknown_dispatches"].as_array().unwrap();
+	assert_eq!(entries.len(), 2);
+	let entry_a = entries
+		.iter()
+		.find(|e| e["card_id"] == json!(card_a))
+		.expect("card_a discovered");
+	let attempts_a = entry_a["attempts"].as_array().unwrap();
+	assert_eq!(attempts_a.len(), 2);
+	assert_eq!(attempts_a[0]["attempt_index"], json!(0));
+	assert_eq!(attempts_a[1]["attempt_index"], json!(1));
+	let attempt_0_id = judge_attempt_identity(&candidate_a, 0).1;
+	let attempt_1_id = judge_attempt_identity(&candidate_a, 1).1;
+	assert_ne!(attempt_0_id, attempt_1_id);
+	assert_eq!(attempts_a[0]["attempt_id"], json!(attempt_0_id));
+	assert_eq!(attempts_a[1]["attempt_id"], json!(attempt_1_id));
+	assert_eq!(entry_a["attempt_id"], json!(attempt_1_id));
+	let digest_1 = attempts_a[1]["request_digest"].as_str().unwrap().to_owned();
+	let gen_a = entry_a["generation"].as_u64().unwrap().to_string();
+
+	// Attempting to reconcile with attempt 0's ID must be refused because
+	// parse-retry attempt 1 is the unresolved physical attempt.
+	let attempt_0_str = attempt_0_id.to_string();
+	let stale_attempt_err = run_recovery_cli(
+		&restarted.store,
+		&ReconcilePage {
+			token: &operator_token,
+			card: &card_a_str,
+			generation: &gen_a,
+			attempt_id: &attempt_0_str,
+			request_digest: &digest_1,
+			evidence_ref: "provider-req-attempt-0",
+			fingerprint: &snap_a.fingerprint,
+			reason: "Attempt 0 evidence cannot clear attempt 1.",
+		}
+		.args(),
+		expired_now,
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		matches!(stale_attempt_err, Error::Conflict(_)),
+		"{stale_attempt_err:?}"
+	);
+
+	// Reconciling with attempt 1's proof succeeds and settles card_a once with
+	// no extra provider call or debit, leaving sibling card_b unchanged.
+	let attempt_1_str = attempt_1_id.to_string();
+	let resolved = run_recovery_cli(
+		&restarted.store,
+		&ReconcilePage {
+			token: &operator_token,
+			card: &card_a_str,
+			generation: &gen_a,
+			attempt_id: &attempt_1_str,
+			request_digest: &digest_1,
+			evidence_ref: "provider-req-attempt-1",
+			fingerprint: &snap_a.fingerprint,
+			reason: "Reconciled from parse-retry attempt 1.",
+		}
+		.args(),
+		expired_now,
+	)
+	.await
+	.unwrap();
+	assert_eq!(resolved["resolved"], json!(true));
+	assert_eq!(resolved["attempt_id"], json!(attempt_1_id));
+
+	let replay_a = rooted(async |outside| {
+		advance_under_lock_at(
+			outside,
+			&restarted,
+			&scope,
+			card_a,
+			creator_a,
+			false,
+			&mut SettlementPass::default(),
+			expired_now,
+		)
+		.await
+	})
+	.await
+	.unwrap()
+	.expect("reconciled parse-retry generation must replay");
+	let outcome_a =
+		rooted(async |outside| judge_item(outside, &restarted, &scope, &replay_a, false).await)
+			.await;
+	assert!(matches!(outcome_a, Ok((Decision::Verdict(_), _))));
+	rooted(async |outside| {
+		settle_candidate(outside, &restarted, &scope, &replay_a, outcome_a, false).await
+	})
+	.await
+	.unwrap();
+
+	assert_eq!(
+		stub_a.0.load(Ordering::SeqCst),
+		2,
+		"no extra provider call may occur during parse-retry reconciliation"
+	);
+	assert_eq!(stub_b.0.load(Ordering::SeqCst), 1);
+
+	let mut verify_tx = restarted.store.pool.begin(&scope).await.unwrap();
+	let spend_after: Vec<i64> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("spent_nanocredits"))
+			.from(Alias::new("budget_spend"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *verify_tx)
+	.await
+	.unwrap();
+	assert_eq!(
+		spend_after.into_iter().sum::<i64>(),
+		spend_before_restart,
+		"no extra debit may occur during reconciliation"
+	);
+	let state_a = super::super::super::super::journal::read(&mut *verify_tx, card_a)
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(
+		state_a.runtime.queues["pages"].state.items["p1"]
+			.status
+			.is_terminal()
+	);
+	let state_b = super::super::super::super::journal::read(&mut *verify_tx, card_b)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(
+		state_b.runtime.queues["pages"].executions["p1"].phase,
+		ItemPhase::JudgmentHold
+	);
+	assert!(state_b.runtime.queues["pages"].state.items["p1"].judgment_hold);
+	verify_tx.rollback().await.unwrap();
 }
 
 /// The Layer of `p1`'s only participant, holding the file the item requires.

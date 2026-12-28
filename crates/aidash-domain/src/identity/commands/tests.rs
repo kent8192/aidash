@@ -25,6 +25,22 @@ fn reads_and_unknown_commands_do_not_enter_the_mutation_journal(#[case] operatio
 	assert!(!prepare(operation, &json!({})).unwrap().mutation);
 }
 #[rstest]
+#[case::absent(json!({}),"transition:null")]
+#[case::revision(json!({"revision":7}),"transition:7")]
+#[case::named(json!({"key":"saved","revision":7}),"transition:saved")]
+fn replay_keys_retain_the_original_operation_and_revision_namespace(
+	#[case] data: Value,
+	#[case] expected: &str,
+) {
+	assert_eq!(prepare("transition", &data).unwrap().request_key, expected);
+}
+#[rstest]
+#[case::empty(json!({"key":""}),"invalid command key")]
+#[case::overlong(json!({"key":"a".repeat(513)}),"invalid command key")]
+fn named_keys_keep_the_existing_byte_bound(#[case] data: Value, #[case] message: &str) {
+	assert!(matches!(prepare("message",&data),Err(Error::Invalid(saved)) if saved==message));
+}
+#[rstest]
 #[case::missing(json!({}))]
 #[case::non_string(json!({"key":3}))]
 fn delegation_requires_an_explicit_string_key(#[case] data: Value) {
@@ -125,6 +141,59 @@ fn a_tools_own_fallback_shaped_result_never_becomes_a_control_outcome() {
 	assert!(retryable(
 		&json!({"outcome":"connection","cause":{"error":"connection_required","resource":"https://mcp.example/tools"}})
 	));
+}
+
+#[rstest]
+#[case::assign("task_assign", "task_assign", true)]
+#[case::goal_edit("child_goal", "task_delegate", true)]
+#[case::request("connection_request", "connection_request", true)]
+#[case::amend("memory_amend", "memory_amend", true)]
+#[case::search("thread_search", "thread_search", false)]
+#[case::list("memory_list", "memory_list", false)]
+#[case::grep("memory_grep", "memory_grep", false)]
+#[case::read("memory_read", "memory_read", false)]
+fn home_forwarded_tools_check_their_own_tool_and_only_writes_enter_the_journal(
+	#[case] operation: &str,
+	#[case] tool: &str,
+	#[case] mutation: bool,
+) {
+	assert_eq!(builtin(operation), Some(tool));
+	assert!(requested(operation));
+	assert_eq!(
+		prepare(operation, &json!({"key":"id"})).unwrap().mutation,
+		mutation
+	);
+}
+
+#[rstest]
+#[case::assign("task_assign")]
+#[case::goal_edit("child_goal")]
+#[case::request("connection_request")]
+#[case::amend("memory_amend")]
+fn home_forwarded_writes_require_an_explicit_string_key(#[case] operation: &str) {
+	assert!(
+		matches!(prepare(operation,&json!({})),Err(Error::Invalid(message)) if message=="missing command key")
+	);
+}
+
+#[rstest]
+fn an_outbound_request_is_a_keyed_mutation_checked_as_the_tool_the_run_called() {
+	assert!(
+		prepare("outbound_request", &json!({"key":"id"}))
+			.unwrap()
+			.mutation
+	);
+	assert!(matches!(
+		prepare("outbound_request", &json!({})),
+		Err(Error::Invalid(message)) if message == "missing command key"
+	));
+	assert!(
+		!prepare("outbound_read", &json!({"id":"x"}))
+			.unwrap()
+			.mutation
+	);
+	assert_eq!(builtin("outbound_request"), Some("outbound_get"));
+	assert_eq!(builtin("outbound_read"), Some("outbound_get"));
 }
 
 #[rstest]

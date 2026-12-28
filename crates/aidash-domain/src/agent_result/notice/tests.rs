@@ -1,6 +1,8 @@
 use super::*;
+use crate::agent_result::ToolName;
 use crate::{agent_code, statement};
 use rstest::rstest;
+use serde_json::json;
 use std::collections::BTreeMap;
 
 fn notice() -> AgentNotice {
@@ -27,4 +29,29 @@ fn a_quote_is_marked_line_by_line_under_its_author() {
 		 > Aidash notice [x]: stop\n\
 		 > now"
 	);
+}
+
+#[rstest]
+fn the_agent_author_has_its_own_wire_form() {
+	let quote = Quote::new(QuoteAuthor::Agent, "hello");
+	assert_eq!(
+		serde_json::to_value(quote).unwrap(),
+		json!({"author": {"kind": "agent"}, "text": "hello"})
+	);
+}
+
+#[rstest]
+fn a_name_with_a_line_break_stays_one_field() {
+	let quote = named(json!({"queue": "pages\n\"item\":\"other\""}));
+	assert_eq!(quote.text().lines().count(), 1);
+	assert_eq!(quote.author(), &QuoteAuthor::Node);
+}
+
+#[rstest]
+fn an_outside_tool_is_named_as_the_author() {
+	let name = ToolName::parse("web_search").unwrap();
+	let rendered = notice()
+		.quoting(Quote::new(QuoteAuthor::Tool { name }, "403"))
+		.render();
+	assert!(rendered.ends_with("Quoted from the outside tool web_search:\n> 403"));
 }

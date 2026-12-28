@@ -263,4 +263,21 @@ mod tests {
 		let missing: ScriptReceipt = from_value(missing).unwrap();
 		assert!(missing.check(Uuid::nil()).is_err());
 	}
+
+	#[test]
+	fn a_run_request_keeps_its_names_and_hides_its_credential() {
+		let body = json!({
+			"profile": "script_tool", "operation_id": Uuid::nil(), "scratch_space_id": Uuid::nil(),
+			"run_id": Uuid::nil(), "node": "calm-river-abcd1234",
+			"program": {"language": "typescript", "source": "x", "effects": ["records:read"],
+				"bundled_app": false, "artifacts": []},
+			"input": {}, "proxy_credential": "secret", "seconds": 600,
+		});
+		let run: ScriptRun = from_value(body.clone()).unwrap();
+		assert!(!format!("{run:?}").contains("secret"));
+		assert_eq!(to_value(run).unwrap(), body);
+		let mut other = body;
+		other["declared_effects"] = json!([]);
+		assert!(from_value::<ScriptRun>(other).is_err());
+	}
 }

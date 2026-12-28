@@ -523,6 +523,114 @@ async fn idempotency_keys_belong_to_a_tenant_and_a_replay_decides_again(
 
 #[rstest]
 #[tokio::test]
+async fn a_denied_write_leaves_no_definition_request_approval_or_event(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let reader = credential(&fixture, "acme", "reader").await;
+	let member = credential(&fixture, "acme", "member").await;
+	reader
+		.set_header("Idempotency-Key", &Uuid::new_v4().to_string())
+		.await
+		.unwrap();
+	// Act
+	let (registration, _) = register(&reader, &model("model")).await;
+	let (registered, _) = register(&member, &model("model")).await;
+	let (approval_status, _) =
+		approve(&member, "acme", json!([approval("model", "1.0.0", true)])).await;
+	let deployment = fixture
+		.deployment_administrator
+		.post("/api/registry", &model("other"), "json")
+		.await
+		.unwrap()
+		.status_code();
+	// Assert
+	assert_eq!(registration, 403);
+	assert_eq!(registered, 200);
+	assert_eq!(approval_status, 403);
+	assert_eq!(deployment, 403);
+	assert_eq!(
+		count(
+			&fixture,
+			"SELECT count(*) FROM registry_requests WHERE tenant = $1",
+			"acme"
+		)
+		.await,
+		0
+	);
+	assert_eq!(
+		count(
+			&fixture,
+			"SELECT count(*) FROM authorization_catalog WHERE tenant = $1",
+			"acme"
+		)
+		.await,
+		0
+	);
+	assert_eq!(
+		count(
+			&fixture,
+			"SELECT count(*) FROM registry WHERE tenant = $1 AND id = 'other'",
+			"acme"
+		)
+		.await,
+		0
+	);
+	assert!(
+		count(
+			&fixture,
+			"SELECT count(*) FROM authorization_decisions WHERE tenant = $1 AND NOT (decision->>'allowed')::boolean",
+			"acme",
+		)
+		.await
+			>= 2
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_sandboxed_built_in_is_usable_only_after_the_tenant_approves_it(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	let versions = all_versions(&owner, &versions_path("acme")).await;
+	let bundle = versions["versions"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|version| version["entry"]["id"] == "aidash.bundle.apply_patch")
+		.unwrap_or_else(|| panic!("the Deployment offers Apply Patch: {versions}"))
+		.clone();
+	assert_eq!(bundle["needs_approval"], true);
+	assert_eq!(bundle["approval"], Value::Null);
+	// Act
+	let (alone, refusal) = approve(
+		&owner,
+		"acme",
+		json!([approval("aidash.bundle.apply_patch", "1.1.0", true)]),
+	)
+	.await;
+	let (closure, _) = approve(
+		&owner,
+		"acme",
+		json!([
+			approval("aidash.bundle.apply_patch", "1.1.0", true),
+			approval("aidash.apply_patch", "1.1.0", true)
+		]),
+	)
+	.await;
+	// Assert
+	assert_eq!(alone, 400, "{refusal}");
+	assert_eq!(closure, 200);
+}
+
+#[rstest]
+#[tokio::test]
 async fn agent_groups_need_group_authority_and_approval_never_restores_a_disabled_agent(
 	#[future] endpoint: EndpointFixture,
 ) {
@@ -738,6 +846,82 @@ async fn mcp_server(
 	upstream::upstream(Arc::new(router)).await
 }
 
+#[rstest]
+#[tokio::test]
+async fn an_mcp_tool_hint_needs_registry_create_and_stores_nothing(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange: the owner may register definitions, the reader only reads them.
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	let reader = credential(&fixture, "acme", "reader").await;
+	let requests = Arc::<std::sync::atomic::AtomicUsize>::default();
+	let server = mcp_server(requests.clone()).await;
+	let mcp = format!("{}/mcp", server.url);
+	let unreachable_endpoint = "http://127.0.0.1:1/mcp";
+	// The Deployment permits these private origins; nothing else is reachable.
+	for endpoint in [&mcp, unreachable_endpoint] {
+		fixture
+			.runtime
+			.store
+			.keyless
+			.permit_origin_of(endpoint)
+			.unwrap();
+	}
+	let hint = |client: Arc<APIClient>, endpoint: String, tool: &'static str| async move {
+		client
+			.post(
+				"/api/registry/mcp-tool-hint",
+				&json!({"endpoint": endpoint, "tool_name": tool}),
+				"json",
+			)
+			.await
+			.unwrap()
+	};
+	let stored = all_versions(&owner, &versions_path("acme")).await;
+	// Act
+	let read_only = hint(owner.clone(), mcp.clone(), "lookup").await;
+	let writes = hint(owner.clone(), mcp.clone(), "write").await;
+	let unannotated = hint(owner.clone(), mcp.clone(), "plain").await;
+	let unlisted = hint(owner.clone(), mcp.clone(), "missing").await;
+	let not_http = hint(owner.clone(), "ftp://example.com/mcp".into(), "lookup").await;
+	let unreachable = hint(owner.clone(), unreachable_endpoint.into(), "lookup").await;
+	let reading_only = hint(reader, mcp.clone(), "lookup").await;
+	let administrator = hint(
+		fixture.deployment_administrator.clone(),
+		mcp.clone(),
+		"lookup",
+	)
+	.await;
+	let anonymous = hint(fixture.anonymous.clone(), mcp, "lookup").await;
+	// Assert
+	assert_eq!(assert_json(read_only, 200), json!({"read_only_hint": true}));
+	assert_eq!(assert_json(writes, 200), json!({"read_only_hint": false}));
+	assert_eq!(
+		assert_json(unannotated, 200),
+		json!({"read_only_hint": null})
+	);
+	assert_eq!(
+		assert_json(unlisted, 400)["error"],
+		"the MCP server lists no tool with that name"
+	);
+	assert_json(not_http, 400);
+	assert_eq!(
+		assert_json(unreachable, 400)["error"],
+		"the MCP server could not be read",
+		"a refused connection must not describe the network behind the URL"
+	);
+	assert_eq!(reading_only.status_code(), 403, "{}", reading_only.text());
+	assert_eq!(administrator.status_code(), 403, "{}", administrator.text());
+	assert_eq!(anonymous.status_code(), 401, "{}", anonymous.text());
+	assert_eq!(
+		all_versions(&owner, &versions_path("acme")).await,
+		stored,
+		"reading a hint registers and approves nothing"
+	);
+}
+
 /// The endpoint is the owner's choice and nothing approves it first, so the
 /// server reaches only public addresses and the Deployment's permitted origins
 /// (ADR 0036), and a refusal reads like an unreachable server.
@@ -930,6 +1114,102 @@ async fn copies(fixture: &EndpointFixture, tenant: &str) -> i64 {
 		tenant,
 	)
 	.await
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_import_keeps_one_immutable_copy_per_digest_and_only_for_a_caller_who_may_register(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	tenant(&fixture, "globex").await;
+	let files = plugin_files();
+	let loaded = agent_plugin::load(&files).unwrap();
+	let later_commit =
+		"https://github.com/acme/tools/tree/89abcdef0123456789abcdef0123456789abcdef";
+	// Act
+	let (denied, denied_calls) = import_plugin(
+		&fixture,
+		"acme",
+		"reader",
+		fetched(files.clone(), PLUGIN_SOURCE, &[]),
+	)
+	.await;
+	let (first, _) = import_plugin(
+		&fixture,
+		"acme",
+		"owner",
+		fetched(files.clone(), PLUGIN_SOURCE, &["hooks/run.sh"]),
+	)
+	.await;
+	let (again, _) = import_plugin(
+		&fixture,
+		"acme",
+		"owner",
+		fetched(files.clone(), later_commit, &[]),
+	)
+	.await;
+	let (chosen, _) = import_plugin(
+		&fixture,
+		"acme",
+		"owner",
+		PluginFetch::Choose(vec!["plugins/a".into(), "plugins/b".into()]),
+	)
+	.await;
+	let (elsewhere, _) = import_plugin(
+		&fixture,
+		"globex",
+		"owner",
+		fetched(files.clone(), later_commit, &[]),
+	)
+	.await;
+	// Assert: a subject without registry.create causes no fetch and stores nothing.
+	assert!(matches!(&denied, Err(error) if error.is_forbidden()));
+	assert_eq!(denied_calls, 0);
+	// The import returns the reference the Agent definition pins.
+	let first = first.unwrap();
+	assert_eq!(first.plugins, vec!["plugins/tools"]);
+	let selected = first.selected.unwrap();
+	assert_eq!(
+		selected.reference,
+		AgentPluginRef::of(&loaded, PLUGIN_SOURCE)
+	);
+	assert_eq!(selected.denied, vec!["hooks/run.sh"]);
+	// A second import of the same files keeps the stored copy and its source.
+	let again = again.unwrap().selected.unwrap();
+	assert_eq!(again.reference, selected.reference);
+	assert_eq!(copies(&fixture, "acme").await, 1);
+	// A repository with several plugins stores nothing.
+	let chosen = chosen.unwrap();
+	assert_eq!(chosen.plugins, vec!["plugins/a", "plugins/b"]);
+	assert!(chosen.selected.is_none());
+	assert_eq!(copies(&fixture, "acme").await, 1);
+	// Another Tenant keeps its own copy, under its own source.
+	let elsewhere = elsewhere.unwrap().selected.unwrap();
+	assert_eq!(elsewhere.reference.digest, selected.reference.digest);
+	assert_eq!(elsewhere.reference.source, later_commit);
+	assert_eq!(copies(&fixture, "globex").await, 1);
+	// The row keeps the plugin, every fetched file (text or base64, in path order) and the
+	// denied paths of the import that stored it.
+	let stored: (Value, Value, Value) = sqlx::query_as(
+		"SELECT plugin, files, denied FROM agent_plugin_copies WHERE tenant = 'acme'",
+	)
+	.fetch_one(fixture.runtime.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(stored.0, serde_json::to_value(&loaded).unwrap());
+	assert_eq!(
+		stored.1,
+		json!([
+			{"path":"assets/logo.bin","encoding":"base64","content":"AGJpbmFyeQ=="},
+			{"path":"plugin.json","encoding":"utf8","content":String::from_utf8(files[0].bytes.clone()).unwrap()},
+			{"path":"skills/review/SKILL.md","encoding":"utf8","content":String::from_utf8(files[1].bytes.clone()).unwrap()},
+			{"path":"skills/review/references/guide.md","encoding":"utf8","content":"Guide."}
+		])
+	);
+	assert_eq!(stored.2, json!(["hooks/run.sh"]));
 }
 
 #[rstest]
@@ -1838,5 +2118,30 @@ async fn playbook_import_lists_each_missing_recommendation_and_registers_nothing
 			.unwrap()
 			.iter()
 			.any(|version| version["entry"]["id"] == "imported-review")
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn playbook_import_refuses_invalid_documents_with_the_native_rule(
+	#[future] endpoint: EndpointFixture,
+) {
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	let config = one_task_playbook(json!({
+		"id":"worker","kind":"any","ref":"helper@1.0.0","why":"Writes the summary."
+	}));
+	let result = import_file(&owner, &playbook_file(config), 400).await;
+	assert!(
+		result["violations"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|violation| {
+				violation["code"] == "any_seat_filled"
+					&& violation["path"] == "/tasks/main/topology/participants/worker/ref"
+			}),
+		"{result}"
 	);
 }

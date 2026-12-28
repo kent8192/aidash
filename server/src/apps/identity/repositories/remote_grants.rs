@@ -325,6 +325,39 @@ pub(crate) fn live_condition(grant: &str) -> SimpleExpr {
 	)
 }
 
+#[cfg(test)]
+mod live_condition_tests {
+	use reinhardt::query::{Alias, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
+
+	fn rendered(condition: reinhardt::query::SimpleExpr) -> String {
+		Query::select()
+			.expr(condition)
+			.from_as(Alias::new("authorization_remote_grants"), Alias::new("g"))
+			.to_string(PostgresQueryBuilder)
+	}
+
+	/// A live grant has time left or a recorded activation for a Task the
+	/// receiver holds or has yet to claim. Revocation takes precedence.
+	#[test]
+	fn the_condition_needs_this_grants_activation_its_executor_and_an_open_task() {
+		assert_eq!(
+			rendered(super::live_condition("g")),
+			"SELECT NOT \"g\".\"revoked\" AND (\"g\".\"expires_at\" > CLOCK_TIMESTAMP() \
+			OR EXISTS (SELECT TRUE FROM \"authorization_remote_execution\" AS \"live_binding\" \
+			INNER JOIN \"tasks\" AS \"live_task\" ON \"live_task\".\"id\" = \"live_binding\".\"task_id\" \
+			AND \"live_task\".\"tenant\" = \"live_binding\".\"tenant\" \
+			WHERE \"live_binding\".\"grant_id\" = \"g\".\"id\" \
+			AND \"live_binding\".\"task_id\" = \"g\".\"task_id\" \
+			AND \"live_binding\".\"activated_at\" IS NOT NULL \
+			AND (array_length(\"g\".\"subject_chain\", 1) = ANY(array_positions(\"g\".\"subject_chain\", \"live_task\".\"owner\")) \
+			AND \"live_task\".\"status\" NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'ABANDONED') \
+			OR \"live_task\".\"status\" = 'OPEN' AND \"live_task\".\"owner\" IS NULL \
+			AND \"live_task\".\"revision\" = \"g\".\"task_revision\" AND \"live_task\".\"revision\" = \"live_binding\".\"task_revision\"))) \
+			FROM \"authorization_remote_grants\" AS \"g\""
+		);
+	}
+}
+
 pub(crate) mod authority;
 
 pub(crate) mod persistence;

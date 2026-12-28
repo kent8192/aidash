@@ -281,6 +281,20 @@ impl World {
 		tx.commit().await.unwrap();
 	}
 
+	async fn journal(&self, status: &str) {
+		sqlx::query(
+			"INSERT INTO invocations (idempotency_key, run_id, tool, input, status, replay_safe, tenant) \
+			 VALUES ($1, $2, 'task_delegate', $3, $4, true, 'acme')",
+		)
+		.bind(self.key())
+		.bind(self.run)
+		.bind(json!({"task_id": Uuid::nil()}))
+		.bind(status)
+		.execute(self.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	}
+
 	async fn decline(&self, token: &str, call: &str) -> (u16, Value) {
 		common::request(
 			&self.app,
@@ -623,6 +637,84 @@ async fn a_new_child_run_does_not_inherit_the_parent_decision(
 }
 
 #[rstest::rstest]
+#[case::no_row(false)]
+#[case::refused_row(true)]
+#[tokio::test]
+async fn the_runs_person_declines_the_call_and_the_run_goes_on(
+	#[future(awt)] fixture: common::ApplicationFixture,
+	#[case] refused: bool,
+) {
+	let w = world(fixture).await;
+	let alice = w.alice.clone();
+	w.pause(true).await;
+	if refused {
+		w.journal("REFUSED").await;
+	}
+	// The page offers the call to someone who may decline it, and never inside `recovery`.
+	let (status, page) = w.get(&alice).await;
+	assert_eq!(status, 200, "{page}");
+	assert_eq!(
+		page["declinable_call"],
+		json!({"call": w.key(), "tool": "task_delegate", "kind": "policy"})
+	);
+	assert!(
+		!page["run"]["recovery"].to_string().contains(&w.key()),
+		"{page}"
+	);
+	// The credential is renewed to the person's own by their own decline.
+	let before = w.other_credential().await;
+	w.set_credential(before).await;
+
+	let (status, answer) = w.decline(&alice, &w.key()).await;
+	assert_eq!(status, 200, "{answer}");
+	assert_eq!(answer["control"], "ACTIVE");
+	assert_ne!(w.credential().await, before);
+
+	let (row, result) = w.row().await.expect("a declined call has a row");
+	assert_eq!(row, "COMPLETED");
+	assert_eq!(result, Some(declined(RefusalKind::Policy)));
+	let events = w.events().await;
+	let kinds: Vec<&str> = events.iter().map(|(kind, _)| kind.as_str()).collect();
+	assert!(kinds.contains(&"execution.call_declined"), "{kinds:?}");
+	assert!(kinds.contains(&"tool.completed"), "{kinds:?}");
+	assert!(!kinds.contains(&"tool.started"), "{kinds:?}");
+	let (_, event) = events
+		.iter()
+		.find(|(kind, _)| kind == "execution.call_declined")
+		.unwrap();
+	assert_eq!(event["by"], "alice");
+	assert_eq!(event["tool"], "task_delegate");
+	assert_eq!(event["kind"], "policy");
+	assert_eq!(event["call"], w.key());
+	assert!(!event.to_string().contains("task.delegate"), "{event}");
+	// Nothing is offered once the Run is no longer paused on it.
+	let (_, page) = w.get(&alice).await;
+	assert!(page.get("declinable_call").is_none(), "{page}");
+}
+
+#[rstest::rstest]
+#[case::started("STARTED")]
+#[case::completed("COMPLETED")]
+#[tokio::test]
+async fn a_call_that_may_have_run_is_not_offered_and_answers_conflict(
+	#[future(awt)] fixture: common::ApplicationFixture,
+	#[case] status: &str,
+) {
+	let w = world(fixture).await;
+	let alice = w.alice.clone();
+	// The pause records a call only when no row says it started; here a row says so, which is
+	// the state a `STARTED` or finished call leaves.
+	w.pause(false).await;
+	w.journal(status).await;
+	let (code, page) = w.get(&alice).await;
+	assert_eq!(code, 200, "{page}");
+	assert!(page.get("declinable_call").is_none(), "{page}");
+	let (code, body) = w.decline(&alice, &w.key()).await;
+	assert_eq!(code, 409, "{body}");
+	assert_eq!(w.management(&alice).await.1["control"], "PAUSED");
+}
+
+#[rstest::rstest]
 #[tokio::test]
 async fn a_pause_that_is_not_an_authority_pause_on_a_call_answers_conflict(
 	#[future(awt)] fixture: common::ApplicationFixture,
@@ -636,6 +728,61 @@ async fn a_pause_that_is_not_an_authority_pause_on_a_call_answers_conflict(
 	let (status, body) = w.decline(&alice, &w.key()).await;
 	assert_eq!(status, 409, "{body}");
 	assert!(w.row().await.is_none());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_stale_call_key_answers_conflict_and_changes_nothing(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	let alice = w.alice.clone();
+	w.pause(true).await;
+	let (status, body) = w.decline(&alice, &format!("{}:{EPOCH}:9", w.run)).await;
+	assert_eq!(status, 409, "{body}");
+	assert!(w.row().await.is_none());
+	assert_eq!(w.management(&alice).await.1["control"], "PAUSED");
+	let (status, body) = w.decline(&alice, "").await;
+	assert!(status == 400 || status == 422, "{status} {body}");
+	let (status, body) = w.decline(&alice, &"x".repeat(300)).await;
+	assert!(status == 400 || status == 422, "{status} {body}");
+	// An unknown field is refused rather than ignored.
+	let unknown = w
+		.app
+		.api_http
+		.request(
+			"POST".parse().unwrap(),
+			&format!("/api/executions/{}/declined-calls", w.run),
+		)
+		.header("Authorization", format!("Bearer {alice}"))
+		.json(&json!({"call": w.key(), "action": "resume"}))
+		.send()
+		.await
+		.unwrap();
+	assert!(
+		matches!(unknown.status_code(), 400 | 422),
+		"{}",
+		unknown.status_code()
+	);
+	assert!(w.row().await.is_none());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_run_blocked_by_what_it_read_answers_like_resuming(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	let alice = w.alice.clone();
+	w.pause(true).await;
+	w.keep_definition_from(&["alice"]).await;
+	let (status, resume) = w.control(&alice, "resume").await;
+	assert_eq!(status, 409, "{resume}");
+	let (status, body) = w.decline(&alice, &w.key()).await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(body["run_reads"], resume["run_reads"]);
+	assert!(w.row().await.is_none());
+	assert_eq!(w.management(&alice).await.1["control"], "PAUSED");
 }
 
 #[rstest::rstest]
@@ -724,6 +871,37 @@ impl World {
 			.await
 			.unwrap();
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn another_administrator_declines_and_the_runs_credential_is_left_alone(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	let erin = w.add_administrator("erin").await;
+	w.drop_working_area().await;
+	w.pause(true).await;
+	let before = w.other_credential().await;
+	w.set_credential(before).await;
+
+	let (status, page) = w.get(&erin).await;
+	assert_eq!(status, 200, "{page}");
+	assert_eq!(page["declinable_call"]["tool"], "task_delegate");
+	let (status, answer) = w.decline(&erin, &w.key()).await;
+	assert_eq!(status, 200, "{answer}");
+	assert_eq!(answer["control"], "ACTIVE");
+	// The Run goes on in its person's name, with the credential it had.
+	assert_eq!(w.credential().await, before);
+	let (row, result) = w.row().await.expect("a declined call has a row");
+	assert_eq!(row, "COMPLETED");
+	assert_eq!(result, Some(declined(RefusalKind::Policy)));
+	let events = w.events().await;
+	let (_, event) = events
+		.iter()
+		.find(|(kind, _)| kind == "execution.call_declined")
+		.unwrap();
+	assert_eq!(event["by"], "erin");
 }
 
 #[rstest::rstest]

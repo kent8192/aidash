@@ -24,6 +24,15 @@ fn agent_seat(id: &str, reference: &str) -> Value {
 	json!({"id": id, "kind": "agent", "ref": reference, "why": format!("{id} does the work.")})
 }
 
+fn open_seat(id: &str, kind: &str, description: &str) -> Value {
+	json!({
+		"id": id,
+		"kind": kind,
+		"description": description,
+		"why": format!("{id} is filled from the Tenant's approved definitions.")
+	})
+}
+
 /// A team of one seat, with no Thread.
 fn solo(seat: Value) -> Value {
 	let id = seat["id"].as_str().expect("a seat id").to_owned();
@@ -222,6 +231,46 @@ fn has(violations: &[Value], code: &str, path: &str) {
 // ------------------------------------------------------- the six checks
 
 #[tokio::test]
+async fn a_document_over_its_limits_is_refused() {
+	// Check 1: the document is within its limits.
+	let mut scope = published();
+	let mut value = solo_task(agent_seat("worker", "book-skill-writer@1.2.3"));
+	value["description"] = json!("x".repeat(4_001));
+	let entry = document(&mut scope, value);
+	let error = prepare_confirmed(&mut scope, &entry).await.unwrap_err();
+	has(&violations(error), "description_length", "/description");
+
+	// The Task count has the same check.
+	let mut scope = published();
+	let mut value = two_tasks();
+	let task = value["tasks"][0].clone();
+	value["tasks"] = Value::Array((0..33).map(|_| task.clone()).collect());
+	let entry = document(&mut scope, value);
+	let error = prepare_confirmed(&mut scope, &entry).await.unwrap_err();
+	has(&violations(error), "task_count", "/tasks");
+}
+
+#[tokio::test]
+async fn a_team_that_fails_the_topology_checks_is_refused() {
+	// Check 2: every Task's team passes the Topology checks.
+	let mut scope = published();
+	let mut value = one_task(vec![agent_seat("worker", "book-skill-writer")], &["worker"]);
+	value["tasks"][0]["topology"]["exit_points"] = json!(["ghost"]);
+	let entry = document(&mut scope, value);
+	let error = prepare_confirmed(&mut scope, &entry).await.unwrap_err();
+	let violations = violations(error);
+	assert!(
+		violations.iter().any(|violation| {
+			violation["code"] == "unknown_participant"
+				&& violation["path"]
+					.as_str()
+					.is_some_and(|path| path.starts_with("/tasks/write/topology"))
+		}),
+		"{violations:#?}"
+	);
+}
+
+#[tokio::test]
 async fn a_dependency_on_an_unknown_task_or_a_cycle_is_refused() {
 	// Check 3: dependencies name existing Tasks and form no cycle.
 	let mut scope = published();
@@ -252,6 +301,83 @@ async fn a_dependency_on_an_unknown_task_or_a_cycle_is_refused() {
 	);
 }
 
+#[tokio::test]
+async fn a_filled_person_or_node_seat_is_refused() {
+	// Check 4: person and Node seats are Open Seats.
+	for (kind, reference) in [
+		("person", "requester"),
+		("node", "aidash://peer/brave-otter-k3m9q2xa"),
+	] {
+		let mut scope = published();
+		// The person or Node seat sits between two Agent seats, which is what
+		// its kind is for: it receives and returns work, and is never the
+		// document's entry or exit.
+		let value = one_task(
+			vec![
+				agent_seat("worker", "book-skill-writer@1.2.3"),
+				json!({
+					"id": "approver",
+					"kind": kind,
+					"ref": reference,
+					"description": "Approves the result.",
+					"why": "A person or peer Node approves."
+				}),
+				agent_seat("checker", "skill-checker@1.0.0"),
+			],
+			&["worker", "approver", "checker"],
+		);
+		let entry = document(&mut scope, value);
+		let error = prepare_confirmed(&mut scope, &entry).await.unwrap_err();
+		has(
+			&violations(error),
+			"person_or_node_seat_filled",
+			"/tasks/write/topology/participants/approver/ref",
+		);
+	}
+}
+
+#[tokio::test]
+async fn a_queue_source_or_a_concurrency_ceiling_is_refused() {
+	// Check 5: no Work Queue source and no person-set concurrency ceiling.
+	let mut scope = published();
+	let mut value = solo_task(agent_seat("worker", "book-skill-writer@1.2.3"));
+	value["tasks"][0]["topology"]["load_balancing"] = json!([{
+		"queue": "books", "members": ["worker"],
+		"source": {"items": ["one-book"]},
+		"scaling": {"mode": "dynamic", "max_concurrency": 4},
+		"completion_criteria": "Each book becomes a Skill.",
+		"why": "One item per book."
+	}]);
+	let entry = document(&mut scope, value);
+	let error = prepare_confirmed(&mut scope, &entry).await.unwrap_err();
+	let violations = violations(error);
+	has(
+		&violations,
+		"playbook_queue_source",
+		"/tasks/write/topology/load_balancing/0/source",
+	);
+	has(
+		&violations,
+		"person_sets_max_concurrency",
+		"/tasks/write/topology/load_balancing/0/scaling/max_concurrency",
+	);
+}
+
+#[tokio::test]
+async fn a_seat_whose_agent_is_not_a_listing_is_refused() {
+	// Check 6: every recommended Agent is Built-in or a declared dependency.
+	let mut scope = published();
+	agent(&mut scope, "book-skill-writer", "1.0.0");
+	let value = solo_task(agent_seat("worker", "book-skill-writer@1.0.0"));
+	let entry = document(&mut scope, value);
+	let error = prepare_confirmed(&mut scope, &entry).await.unwrap_err();
+	has(
+		&violations(error),
+		"missing_agent_dependency",
+		"/tasks/write/topology/participants/worker/ref",
+	);
+}
+
 // --------------------------------------------------------- dependencies
 
 #[tokio::test]
@@ -279,6 +405,29 @@ async fn a_listed_seat_agent_is_a_dependency_at_the_publishers_version() {
 	);
 }
 
+#[tokio::test]
+async fn a_seat_agent_the_registry_does_not_hold_is_named_not_invented() {
+	// Only one of the two seat Agents exists in the publisher's Registry, so
+	// the other seat is refused instead of becoming an invented dependency.
+	let mut scope = published();
+	let theme = agent(&mut scope, "theme-skill-writer", "1.2.3");
+	list(&mut scope, &theme, "theme-package");
+	let entry = document(&mut scope, two_tasks());
+	let error = prepare_confirmed(&mut scope, &entry).await.unwrap_err();
+	let violations = violations(error);
+	has(
+		&violations,
+		"missing_agent_dependency",
+		"/tasks/write/topology/participants/writer/ref",
+	);
+	assert!(
+		!violations.iter().any(|violation| violation["path"]
+			.as_str()
+			.is_some_and(|path| path.contains("theme-writer"))),
+		"the listed seat is not refused: {violations:#?}"
+	);
+}
+
 fn dependency<'a>(graph: &'a [Dependency], id: &str) -> &'a Dependency {
 	graph
 		.iter()
@@ -292,6 +441,34 @@ fn dependency<'a>(graph: &'a [Dependency], id: &str) -> &'a Dependency {
 					.collect::<Vec<_>>()
 			)
 		})
+}
+
+#[tokio::test]
+async fn a_built_in_an_external_agent_and_an_open_seat_add_no_dependency() {
+	// Arrange: one Built-in Agent, one External Agent and one Open Seat.
+	let mut scope = published();
+	let value = one_task(
+		vec![
+			agent_seat("builtin", "aidash.writer-translator@1.0.0"),
+			json!({
+				"id": "external",
+				"kind": "external_agent",
+				"ref": "claude-code@1.0.0",
+				"harness": "claude_code",
+				"description": "Runs Claude Code.",
+				"why": "The work needs Claude Code."
+			}),
+			open_seat("open", "any", "Reads the source."),
+		],
+		&["builtin", "external", "open"],
+	);
+	let entry = document(&mut scope, value);
+	// Act
+	let (_, graph) = prepare_confirmed(&mut scope, &entry)
+		.await
+		.expect("a Built-in Agent, an External Agent and an Open Seat are publishable");
+	// Assert
+	assert!(graph.is_empty(), "none of those seats is a dependency");
 }
 
 // -------------------------------------------------------------- digests
@@ -338,7 +515,56 @@ async fn a_digest_that_does_not_match_the_document_is_refused() {
 	.expect("the document the publisher was shown publishes");
 }
 
+#[test]
+fn a_preview_names_the_document_digest_only_for_a_playbook() {
+	let mut scope = published();
+	let entry = document(&mut scope, two_tasks());
+	assert_eq!(preview_digest(&entry), Some(document_digest(&entry.config)));
+	let skill = scope.entries["source"].clone();
+	assert_eq!(preview_digest(&skill), None);
+}
+
 // ------------------------------------------------------------- installation
+
+#[test]
+fn an_installed_playbook_names_the_installed_agent_and_its_review_follows_it() {
+	// The installing Tenant's copy of the Agent has an ID of its own, so the
+	// installed Playbook must name that copy exactly, and the Approval Review
+	// follows the seat to it.
+	let mut scope = published();
+	let entry = document(&mut scope, two_tasks());
+	let mut installed = entry.clone();
+	installed.id = "mkt-books".into();
+	installed.version = "1.0.0".into();
+	let bindings = vec![aidash_domain::marketplace::DependencyBinding {
+		source: aidash_domain::registry::EntityRef {
+			id: "book-skill-writer".into(),
+			version: "1.2.3".into(),
+		},
+		target: aidash_domain::registry::EntityRef {
+			id: "mkt-writer".into(),
+			version: "1.0.0".into(),
+		},
+	}];
+	aidash_domain::marketplace::definitions::rewrite(&mut installed, &bindings, NODE)
+		.expect("a Playbook is rewritten through its bindings");
+	// The finished seat recommendation names the installed copy exactly.
+	let seats = aidash_domain::playbook::Playbook::decode(&installed.config.to_string())
+		.expect("the installed document decodes");
+	let first = seats.tasks[0].seats()[0]
+		.r#ref
+		.clone()
+		.expect("a filled seat");
+	assert_eq!(first, "mkt-writer@1.0.0");
+	// The Approval Review of the installed Playbook follows that seat.
+	let refs = crate::marketplace::definitions::refs(&installed, NODE)
+		.expect("the installed Playbook's references resolve");
+	assert!(
+		refs.iter()
+			.any(|(reference, kind)| reference.id == "mkt-writer" && kind == "agent"),
+		"{refs:#?}"
+	);
+}
 
 // ---------------------------------------------------------------- recall
 
@@ -479,7 +705,67 @@ async fn a_recalled_version_is_unusable_and_its_duty_requester_reads_the_notice(
 	);
 }
 
+#[tokio::test]
+async fn a_recall_needs_a_reason_and_tells_the_duty_once() {
+	let reference = reference_of("books-to-skills", "1.0.0");
+	let mut scope = Recalls::default();
+	scope.published("key-1", "books-to-skills", "1.0.0", reference.clone());
+	assert!(matches!(
+		recall(&mut scope, "key-1", "  ", "root", now()).await,
+		Err(Error::Invalid(text)) if text.contains("1 to 500 characters")
+	));
+	assert!(matches!(
+		recall(&mut scope, "missing", "Changed.", "root", now()).await,
+		Err(Error::NotFound(_))
+	));
+	let duty = uuid::Uuid::nil();
+	scope.duties.push(RecalledDuty {
+		id: duty,
+		tenant: "acme".into(),
+		requester: "alice".into(),
+		reference,
+	});
+	recall(&mut scope, "key-1", "Changed.", "root", now())
+		.await
+		.unwrap();
+	recall(&mut scope, "key-1", "Changed again.", "root", now())
+		.await
+		.unwrap();
+	// The first reason stands and no second notice is recorded.
+	assert_eq!(scope.recalls.len(), 1);
+	assert_eq!(scope.notices.len(), 1);
+	assert_eq!(scope.notices[&duty].1, "Changed.");
+}
+
 // ------------------------------------------------------------------- types
+
+#[test]
+fn a_seat_agent_names_its_task_and_seat() {
+	let value = two_tasks();
+	let playbook = aidash_domain::playbook::Playbook::decode(&value.to_string())
+		.expect("the document decodes");
+	let agents = seat_agents(&playbook);
+	assert_eq!(
+		agents
+			.iter()
+			.map(|agent| agent.path.as_str())
+			.collect::<Vec<_>>(),
+		[
+			"/tasks/write/topology/participants/writer",
+			"/tasks/themes/topology/participants/theme-writer"
+		]
+	);
+	assert_eq!(
+		split("book-skill-writer@1.2.3"),
+		("book-skill-writer", Some("1.2.3"))
+	);
+	assert_eq!(split("book-skill-writer"), ("book-skill-writer", None));
+	assert_eq!(
+		split("book-skill-writer@latest"),
+		("book-skill-writer", None)
+	);
+	assert!(is_built_in_agent("aidash.writer-translator"));
+}
 
 #[tokio::test]
 async fn playbook_publication_pins_each_seat_and_refuses_unlisted_or_missing_versions() {

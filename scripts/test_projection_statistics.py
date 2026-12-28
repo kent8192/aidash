@@ -25,6 +25,12 @@ def strata(repetitions=10, baseline=True, candidate=True,
 
 
 class ExactBinomialTest(unittest.TestCase):
+    def test_published_central_binomial_boundary(self):
+        # The familiar two-sided 95% exact interval for 5/10 is also the pair
+        # of one-sided 97.5% limits. These values are independent beta quantiles.
+        interval = stats.clopper_pearson(5, 10, 0.025)
+        self.assertAlmostEqual(interval[0], 0.18708602844739855, places=11)
+        self.assertAlmostEqual(interval[1], 0.8129139715526015, places=11)
 
     def test_extreme_counts_have_analytic_nonzero_width(self):
         self.assertEqual(stats.clopper_pearson(0, 10, 0.025)[0], 0.0)
@@ -74,6 +80,36 @@ class QualityGateTest(unittest.TestCase):
         self.assertEqual(denominator, {"pairs": 100, "baseline_successes": 100,
                                        "candidate_successes": 0})
 
+    def test_duplicate_coding_ids_share_one_quarter_of_population(self):
+        evidence = strata(100)
+        for entry in evidence:
+            coding = entry["task"].startswith("code-change")
+            for pair in entry["pairs"]:
+                pair["baseline_success"] = coding
+                pair["candidate_success"] = not coding
+        result = stats.quality_bound(evidence)
+        self.assertAlmostEqual(result["estimates"]["success_difference"], .5)
+        self.assertAlmostEqual(result["bounds"]["lower"],
+                               .75 * (2 * .0025 ** .01 - 1) - .25, places=12)
+
+    def test_fixed_population_weights_and_independence_cannot_be_silently_changed(self):
+        cases = []
+        invalid = strata(250)
+        invalid[0]["weight"], invalid[2]["weight"] = .25, .125
+        cases.append(invalid)
+        cases.append(strata(250)[:-1])
+        invalid = strata(250)
+        invalid[1]["task"] = invalid[0]["task"]
+        cases.append(invalid)
+        invalid = strata(250)
+        del invalid[0]["independent_blocks"]
+        cases.append(invalid)
+        for invalid in cases:
+            with self.subTest(invalid=invalid[0].get("task")):
+                result = stats.quality_bound(invalid)
+                self.assertEqual(result["status"], "inconclusive")
+                self.assertTrue(result["reasons"])
+
     def test_numeric_flags_and_nan_weights_are_not_valid_success_evidence(self):
         for field, value in [("baseline_success", 1), ("candidate_success", None)]:
             invalid = strata(250)
@@ -93,6 +129,24 @@ class CostGateTest(unittest.TestCase):
         self.assertGreater(result["bounds"]["upper"], .8)
         self.assertLess(result["bounds"]["upper"], .9)
         self.assertLess(result["bounds"]["baseline_mean_cost_lower"], 1)
+
+    def test_small_sample_zero_denominator_is_json_null_with_reason(self):
+        result = stats.cost_ratio_bound(strata(10))
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertIsNone(result["bounds"]["upper"])
+        self.assertTrue(any("denominator" in reason for reason in result["reasons"]))
+        json.dumps(result, allow_nan=False)
+
+    def test_empirical_variance_contributes_to_the_cost_radius(self):
+        evidence = strata(1000, candidate_cost=.2)
+        for entry in evidence:
+            for index, pair in enumerate(entry["pairs"]):
+                pair["baseline_cost"] = float(index % 2)
+        result = stats.cost_ratio_bound(evidence)
+        # Exactly 500 zeros and 500 ones: mean=.5, unbiased variance=250/999.
+        log_term = math.log(1600)
+        radius = math.sqrt(2 * (250 / 999) * log_term / 1000) + 7 * log_term / (3 * 999)
+        self.assertAlmostEqual(result["bounds"]["baseline_mean_cost_lower"], .5 - radius, places=12)
 
     def test_unknown_unbounded_unenforced_or_nonfinite_cost_never_passes(self):
         for value in [None, "unknown", math.nan, math.inf, True, -1]:
@@ -129,6 +183,22 @@ class CostGateTest(unittest.TestCase):
 
 
 class PlanningTest(unittest.TestCase):
+    def test_ten_successful_ties_do_not_manufacture_a_power_distribution(self):
+        pilot = {"routes": [{"route": route, "strata": strata()}
+                            for route in ("automatic", "explicit")]}
+        result = stats.choose_confirmation_n(pilot)
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertIsNone(result["selected_n"])
+        self.assertTrue(any("planning distribution" in reason for reason in result["reasons"]))
+        json.dumps(result, allow_nan=False)
+
+    def test_pilot_requires_both_routes_and_frozen_simulation_count(self):
+        pilot = {"routes": [{"route": "automatic", "strata": strata()}]}
+        self.assertEqual(stats.choose_confirmation_n(pilot)["status"], "inconclusive")
+        pilot["routes"].append({"route": "explicit", "strata": strata()})
+        result = stats.choose_confirmation_n(pilot, simulations=True)
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertTrue(any("10000" in reason for reason in result["reasons"]))
 
     def test_full_frozen_simulation_preserves_tie_uncertainty_and_pilot_covariance(self):
         # A balanced pilot can support a planning distribution; ten successes

@@ -1176,3 +1176,70 @@ impl MemoryModels for Models {
 		.map_err(Into::into)
 	}
 }
+
+#[cfg(test)]
+mod replay_tests {
+	use super::*;
+
+	#[test]
+	fn a_retry_is_the_same_request_after_the_index_changed() {
+		use aidash_domain::{memory::dreaming::TopicHint, registry};
+		let evidence = [Evidence::Message {
+			id: Uuid::from_u128(1),
+			revision: 1,
+			digest: "d".into(),
+		}];
+		let at: DateTime<Utc> = "2026-12-01T09:00:00Z".parse().unwrap();
+		let provider = registry::bindings::memory_defaults::definitions()
+			.unwrap()
+			.into_iter()
+			.find(|entry| entry.id == registry::bindings::memory_defaults::MEMORY_ID)
+			.unwrap();
+		let bounds = serde_json::from_value::<ProviderConfig>(provider.config)
+			.unwrap()
+			.policy
+			.bounds;
+		let context = |slugs: &[&str], text: &str| {
+			let hints: Vec<_> = slugs
+				.iter()
+				.map(|slug| TopicHint {
+					slug: (*slug).into(),
+					title: (*slug).into(),
+				})
+				.collect();
+			extraction_context(
+				text,
+				&evidence,
+				extraction::Mode::VersionedSource,
+				&bounds,
+				&hints,
+				&[Some(at)],
+			)
+		};
+		let first = context(&[], "approved yesterday");
+		let retried = context(&["release"], "approved yesterday");
+		assert_eq!(first["source_times"], json!([at]));
+		assert_eq!(retried["existing_topics"][0]["slug"], "release");
+		assert_eq!(replay_context(first.clone()), replay_context(retried));
+		assert_ne!(
+			replay_context(first),
+			replay_context(context(&[], "approved today"))
+		);
+
+		let closing = |hints: Value| {
+			replay_context(json!({
+				"guidance":{"final_answer":"done","existing_topics":hints,"source_times":{"4":at}},
+				"eligible_journal":[]
+			}))
+		};
+		assert_eq!(closing(json!([])), closing(json!([{"slug":"release"}])));
+		assert_eq!(closing(json!([]))["guidance"]["final_answer"], "done");
+
+		// A range has one time only while all of it was recorded on one day.
+		let next: DateTime<Utc> = "2026-12-02T00:10:00Z".parse().unwrap();
+		let late: DateTime<Utc> = "2026-12-01T23:50:00Z".parse().unwrap();
+		assert_eq!(one_day(Some(at), Some(late)), Some(late));
+		assert_eq!(one_day(Some(late), Some(next)), None);
+		assert_eq!(one_day(None, None), None);
+	}
+}

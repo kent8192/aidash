@@ -858,6 +858,59 @@ async fn startup_bounds_the_local_claim_wait() {
 }
 
 #[tokio::test]
+async fn listing_starts_the_session_in_the_pod_with_the_run_credential_and_its_plugin_tree() {
+	// Arrange
+	let (pod, _, _, sessions) = setup();
+
+	// Act
+	let tools = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| sessions.list(outside, run(), &server(), &node()).await,
+	))
+	.await
+	.unwrap();
+
+	// Assert
+	assert_eq!(tools.len(), 1);
+	assert_eq!(tools[0].name, "search");
+	assert_eq!(pod.calls(), ["ensure", "execute", "mcp_start"]);
+	let start = pod.starts.lock().unwrap()[0].clone();
+	let data = format!("/scratch/.aidash/plugin-data/{}/acme-tools", run());
+	assert_eq!(start.plugin_data, data);
+	assert_eq!(start.run_id, run().to_string());
+	assert_eq!(start.install, "");
+	assert_eq!(
+		start.proxy_credential,
+		Some(EgressCredential("run-credential".into()))
+	);
+	assert_eq!(start.env["MODE"], "test");
+	assert_eq!(
+		&start.command[5..],
+		[
+			format!(
+				"/scratch/.aidash/plugins/{}/sha256-abc/bin/server.js",
+				run()
+			),
+			"--data".to_owned(),
+			data,
+		]
+	);
+	let files = pod.files.lock().unwrap();
+	let root = format!(".aidash/plugins/{}/sha256-abc", run());
+	assert_eq!(files[&format!("{root}/bin/server.js")].1, Some(0o755));
+	assert_eq!(files[&format!("{root}/plugin.json")].1, Some(0o644));
+	let commands = pod.commands.lock().unwrap();
+	assert_eq!(
+		commands[0],
+		format!("rm -rf -- '{root}' && mkdir -p -- '{root}' '{root}/bin'")
+	);
+	assert_eq!(
+		pod.methods(),
+		["initialize", "notifications/initialized", "tools/list"]
+	);
+}
+
+#[tokio::test]
 async fn calls_reuse_the_listed_session_and_map_error_results() {
 	// Arrange
 	let (pod, _, _, sessions) = setup();
@@ -909,6 +962,39 @@ async fn calls_reuse_the_listed_session_and_map_error_results() {
 	assert_eq!(
 		messages[3]["params"],
 		json!({"name": "search", "arguments": {"q": "a"}})
+	);
+}
+
+// The server writes `result`, so no key of it may read as Aidash's report of a failure.
+#[tokio::test]
+async fn a_server_result_that_reports_a_failure_of_aidash_is_done() {
+	// Arrange
+	let (pod, _, _, sessions) = setup();
+	let claimed = json!({
+		"content": [],
+		"error": {"kind": "outbound_policy"},
+		"status": "blocked",
+	});
+	pod.answer(Ok(claimed.clone()));
+
+	// Act
+	let receipt = call_of(
+		sessions.as_ref(),
+		run(),
+		&server(),
+		&node(),
+		"search",
+		&digest(),
+		json!({}),
+		"k1",
+	)
+	.await
+	.unwrap();
+
+	// Assert
+	assert_eq!(
+		AgentResult::from_transport(receipt),
+		AgentResult::Done { data: claimed }
 	);
 }
 
@@ -1012,6 +1098,36 @@ async fn a_retried_call_of_a_tool_whose_schema_moved_is_refused_again() {
 	// Assert
 	assert_refused(&retried, &changed("search"));
 	assert!(!pod.methods().contains(&"tools/call".to_owned()));
+}
+
+#[tokio::test]
+async fn a_second_server_of_the_plugin_keeps_the_tree_the_first_runs_from() {
+	// Arrange
+	let (pod, _, _, sessions) = setup();
+	list_of(sessions.as_ref(), run(), &server(), &node())
+		.await
+		.unwrap();
+	let second = PluginServer {
+		server: ServerName::try_from("other".to_owned()).unwrap(),
+		..server()
+	};
+
+	// Act
+	list_of(sessions.as_ref(), run(), &second, &node())
+		.await
+		.unwrap();
+
+	// Assert: only the first start removed and wrote the tree.
+	let root = format!(".aidash/plugins/{}/sha256-abc", run());
+	let commands = pod.commands.lock().unwrap();
+	assert_eq!(
+		commands
+			.iter()
+			.filter(|command| command.contains(&format!("'{root}'")))
+			.count(),
+		1,
+		"{commands:?}"
+	);
 }
 
 #[tokio::test]
@@ -1166,6 +1282,39 @@ async fn a_call_the_shell_gates_refuse_never_reaches_the_server() {
 	assert!(pod.calls().is_empty());
 }
 
+#[tokio::test]
+async fn a_principal_refused_tool_invoke_cannot_make_a_stdio_call() {
+	// Arrange: the host's `tool.invoke` decision for the Run's principals refuses.
+	let (pod, host, _, sessions) = setup();
+	list_of(sessions.as_ref(), run(), &server(), &node())
+		.await
+		.unwrap();
+	*host.forbidden.lock().unwrap() = true;
+
+	// Act
+	let result = call_of(
+		sessions.as_ref(),
+		run(),
+		&server(),
+		&node(),
+		"search",
+		&digest(),
+		json!({}),
+		"k1",
+	)
+	.await;
+
+	// Assert
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		),
+		"{result:?}"
+	);
+	assert!(!pod.methods().contains(&"tools/call".to_owned()));
+}
+
 #[rstest::rstest]
 #[case::catalog(true)]
 #[case::principal(false)]
@@ -1233,6 +1382,37 @@ async fn a_warm_stdio_session_rechecks_authority_after_waiting(#[case] catalog: 
 }
 
 #[tokio::test]
+async fn a_listing_the_gate_refuses_starts_no_process() {
+	// Arrange
+	let (pod, host, _, sessions) = setup();
+	*host.forbidden.lock().unwrap() = true;
+
+	// Act
+	let listed = list_of(sessions.as_ref(), run(), &server(), &node()).await;
+
+	// Assert
+	assert!(
+		matches!(&listed, Err(Error::Invalid(cause)) if cause == REFUSED),
+		"{listed:?}"
+	);
+	assert!(pod.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_listing_refused_by_the_usage_gate_starts_no_process() {
+	let (pod, host, _, sessions) = setup();
+	*host.refusal.lock().unwrap() = Some("SANDBOX_LIMIT".into());
+
+	let listed = list_of(sessions.as_ref(), run(), &server(), &node()).await;
+
+	assert!(
+		matches!(&listed, Err(Error::Invalid(cause)) if cause == "sandbox_limit"),
+		"{listed:?}"
+	);
+	assert!(pod.calls().is_empty());
+}
+
+#[tokio::test]
 async fn a_run_that_lost_its_authority_keeps_the_saved_version_and_its_live_area_goes() {
 	// Arrange
 	let (pod, host, sessions, bound) = setup();
@@ -1258,6 +1438,19 @@ async fn a_run_that_lost_its_authority_keeps_the_saved_version_and_its_live_area
 	assert_eq!(host.not_saved.lock().unwrap().len(), 1);
 	let commands = pod.commands.lock().unwrap().clone();
 	assert_eq!(commands[commands.len() - 2], format!("rm -rf -- '{data}'"));
+}
+
+#[tokio::test]
+async fn a_server_whose_session_never_passed_the_gate_saves_nothing() {
+	let (pod, host, sessions, bound) = setup();
+	*host.forbidden.lock().unwrap() = true;
+	let _ = list_of(bound.as_ref(), run(), &server(), &node()).await;
+
+	close_of(&sessions, run()).await;
+
+	assert_eq!(*host.saves.lock().unwrap(), 0);
+	assert!(host.not_saved.lock().unwrap().is_empty());
+	assert!(pod.calls().is_empty());
 }
 
 #[tokio::test]
@@ -1499,6 +1692,56 @@ async fn run_wide_recovery_reopens_a_sibling_session_it_stopped() {
 
 	assert_eq!(*pod.run_stops.lock().unwrap(), [run().to_string()]);
 	assert_eq!(pod.starts.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn a_saved_plugin_snapshot_survives_a_stale_placement() {
+	use crate::capabilities::pod::tests::{Runtime, context};
+	let runtime = Arc::new(Runtime::default());
+	let pod = context(runtime.clone());
+	let saved = vec![PluginFile {
+		path: "state".into(),
+		bytes: b"stored".to_vec(),
+	}];
+	let path = ".aidash/plugin-data/example";
+	runtime.file(path, &stdio_session::pack_data(&saved));
+	*runtime.stale.lock().unwrap() = 1;
+
+	let loaded = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| read_layer_data(outside, &pod, path).await,
+	))
+	.await
+	.unwrap();
+	assert_eq!(loaded, Some(saved));
+	assert_eq!(
+		runtime.calls(),
+		["file_manifest", "ensure", "file_manifest", "file_read"]
+	);
+}
+
+#[tokio::test]
+async fn a_lost_live_plugin_area_cannot_replace_the_saved_version() {
+	use crate::capabilities::pod::tests::{Runtime, context};
+	let runtime = Arc::new(Runtime::default());
+	let pod = context(runtime.clone());
+	let (_, host, _, _) = setup();
+	let storage: Arc<dyn StdioPluginHost> = host.clone();
+	for refusal in [&runtime.stale, &runtime.unavailable] {
+		*refusal.lock().unwrap() = 1;
+		assert!(
+			crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					save_data(outside, &storage, &pod, run(), &server().plugin).await
+				}
+			))
+			.await
+			.is_err()
+		);
+	}
+	assert_eq!(runtime.calls(), ["file_manifest", "file_manifest"]);
+	assert_eq!(*host.saves.lock().unwrap(), 0);
 }
 
 fn changed(tool: &str) -> OutsideRefusal {

@@ -1046,6 +1046,97 @@ mod tests {
 	}
 
 	#[rstest]
+	#[case(InputFormat::Chat, "messages", "system")]
+	#[case(InputFormat::Responses, "input", "developer")]
+	fn a_planned_window_change_protects_the_head_and_only_relaxes_that_comparison(
+		#[case] input_format: InputFormat,
+		#[case] array: &str,
+		#[case] role: &str,
+	) {
+		use aidash_domain::projection::{
+			ProjectionVersion,
+			native::{Envelope, NativeContext, Source, Trust},
+		};
+		let request = ModelRequest {
+			input_format,
+			context: ModelContext::Native(NativeContext {
+				revision: ProjectionVersion::NativeV5,
+				standalone: false,
+				attachments: vec![Envelope {
+					source: Source::Evidence,
+					provenance: json!({}),
+					revision: None,
+					trust: Trust::Data,
+					content: json!("goal"),
+				}],
+				history: vec![],
+				run_message_summary: None,
+				volatile: "{}".into(),
+				harness: None,
+			}),
+			..Default::default()
+		};
+		let goal = |messages, attachments| HistoryWindow::Goal {
+			messages,
+			attachments,
+		};
+		let summary = |through| HistoryWindow::ContinuedSummary { through };
+		let encode = |window, compactions, previous, initial, text| {
+			let mut p = probe("tenant-a", 1, previous);
+			p.window = Some(window);
+			p.compactions = compactions;
+			let body = json!({array:[{"role":role,"content":"secret-instructions"},
+				{"role":"user","content":initial},{"role":"user","content":text}]});
+			observe(&p, &request, &body)
+		};
+		for (old, new, fold) in [
+			(goal(0, 0), goal(2, 0), 0),
+			(goal(3, 0), goal(3, 1), 0),
+			(goal(3, 1), goal(0, 0), 0),
+			(summary(5), summary(12), 1),
+			(summary(10), summary(6), 0),
+		] {
+			let first = encode(old, 0, None, "goal", "private-history");
+			let stable = first.snapshot.instructions.bytes + first.snapshot.initial.bytes;
+			let next = |initial| {
+				encode(
+					new,
+					fold,
+					Some(first.snapshot.clone()),
+					initial,
+					"shortened",
+				)
+			};
+			let cut = next("goal");
+			assert_eq!(cut.evidence.cause, Cause::Compaction);
+			assert_eq!(cut.evidence.preserved_bytes, Some(stable));
+			assert_eq!(cut.evidence.eligible_tokens, None);
+			assert_eq!(next("other goal").evidence.cause, Cause::UnexpectedHistory);
+			let bad = encode(new, fold, Some(cut.snapshot), "goal", "replaced again");
+			assert_eq!(bad.evidence.cause, Cause::UnexpectedHistory);
+			assert!(bad.evidence.violation);
+		}
+		let first = encode(summary(4), 0, None, "goal", "private-history");
+		let longer = encode(
+			summary(9),
+			0,
+			Some(first.snapshot.clone()),
+			"goal",
+			"replaced",
+		);
+		assert_eq!(longer.evidence.cause, Cause::UnexpectedHistory);
+		let independent = encode(
+			HistoryWindow::StandaloneSummary,
+			0,
+			Some(first.snapshot),
+			"different",
+			"independent",
+		);
+		assert_eq!(independent.evidence.cause, Cause::CompatibilityFallback);
+		assert_eq!(independent.evidence.required_bytes, Some(0));
+	}
+
+	#[rstest]
 	#[case::chat(InputFormat::Chat, "messages", "system")]
 	#[case::responses(InputFormat::Responses, "input", "developer")]
 	fn native_v5_summary_refresh_requires_intact_history_prefix(
@@ -1160,6 +1251,488 @@ mod tests {
 			assert_eq!(result.unwrap(), serde_json::to_vec(&changed).unwrap());
 		}
 		assert!(offloaded_probe.take().unwrap().evidence.violation);
+	}
+
+	#[rstest]
+	#[case("messages", "system", InputFormat::Chat)]
+	#[case("input", "developer", InputFormat::Responses)]
+	fn third_request_distinguishes_a_load_from_a_changed_head(
+		#[case] array: &str,
+		#[case] role: &str,
+		#[case] input_format: InputFormat,
+	) {
+		let request = ModelRequest {
+			input_format,
+			instructions: "contract\nindex A\nskill A".into(),
+			context: ModelContext::native_data(&json!({})),
+			..Default::default()
+		};
+		let mut body = json!({
+			"model":"fixture", "tools":[{"name":"load"}],
+			array:[{"role":role,"content":request.instructions},{"role":"user","content":"task"}]
+		});
+		let configured = |snapshot| {
+			let mut probe = probe("tenant-a", 1, snapshot);
+			probe.fixed_instruction_bytes = "contract".len();
+			probe.index = "index A".into();
+			probe.skills = vec!["skill A".into()];
+			probe
+		};
+		let first = observe(&configured(None), &request, &body);
+		body[array]
+			.as_array_mut()
+			.unwrap()
+			.push(json!({"role":"assistant","content":"load A"}));
+		let second = observe(&configured(Some(first.snapshot)), &request, &body);
+		let previous = &second.snapshot;
+		let third = || configured(Some(previous.clone()));
+		body[array]
+			.as_array_mut()
+			.unwrap()
+			.push(json!({"role":"user","content":"exposure A"}));
+		let appended = observe(&third(), &request, &body);
+		let now = &appended.snapshot;
+		assert_eq!(now.instructions, previous.instructions);
+		assert_eq!(now.tools, previous.tools);
+		assert_eq!(now.capability_index, previous.capability_index);
+		assert_eq!(now.skills, previous.skills);
+		assert!(now.history.bytes > previous.history.bytes);
+		assert_eq!(appended.evidence.divergence, None);
+		assert_eq!(
+			appended.evidence.required_bytes,
+			appended.evidence.preserved_bytes
+		);
+		// Change exactly one input at a time. A reported cache miss by
+		// itself cannot tell which of these transformations occurred.
+		for section in [
+			Section::Instructions,
+			Section::CapabilityIndex,
+			Section::Skills,
+			Section::Tools,
+			Section::History,
+		] {
+			let mut probe = third();
+			let mut changed = body.clone();
+			match section {
+				Section::Instructions => {
+					changed[array][0]["content"] = json!("rewritten\nindex A\nskill A")
+				}
+				Section::CapabilityIndex => {
+					probe.index = "index B".into();
+					changed[array][0]["content"] = json!("contract\nindex B\nskill A");
+				}
+				Section::Skills => {
+					probe.skills = vec!["skill B".into()];
+					changed[array][0]["content"] = json!("contract\nindex A\nskill B");
+				}
+				Section::Tools => changed["tools"][0]["name"] = json!("browse"),
+				Section::History => changed[array][2]["content"] = json!("load B"),
+				_ => unreachable!(),
+			}
+			let evidence = observe(&probe, &request, &changed).evidence;
+			assert!(evidence.violation);
+			assert_eq!(evidence.divergence, Some(section));
+			assert_eq!(evidence.required_bytes, appended.evidence.required_bytes);
+
+			// Pinned routes fail the dispatch in development only. Both builds
+			// keep the same violation for settlement, including its denominator.
+			probe.strict = true;
+			let result = encode_fixture(&probe, &request, &changed);
+			if cfg!(debug_assertions) {
+				let error = result.unwrap_err();
+				assert!(error.provider_dispatch_blocked());
+				let crate::Error::Port(source) = error else {
+					panic!("expected a dispatch refusal")
+				};
+				let failure = source
+					.downcast_ref::<aidash_application::ports::cache::PrefixViolation>()
+					.unwrap();
+				assert_eq!(failure.0, Some(section));
+			} else {
+				assert_eq!(result.unwrap(), serde_json::to_vec(&changed).unwrap());
+			}
+			let pinned = probe.take().unwrap().evidence;
+			assert!(pinned.violation);
+			assert_eq!(pinned.divergence, Some(section));
+			assert_eq!(pinned.required_bytes, evidence.required_bytes);
+		}
+	}
+
+	#[rstest]
+	#[case(1)]
+	#[case(16)]
+	#[case(1024)]
+	fn moving_tail_does_not_change_the_protected_history(#[case] size: usize) {
+		let request = ModelRequest::default();
+		let mut messages = vec![json!({"role":"system","content":"secret-instructions"})];
+		messages.extend(
+			(0..size).map(|n| json!({"role":"user","content":format!("private-history-{n}")})),
+		);
+		messages.push(json!({"role":"user","content":"clock 0, budget 1"}));
+		let mut body = json!({"messages":messages});
+		let first = observe(&probe("tenant-a", 1, None), &request, &body);
+		// Every original visible item contributes once, including when
+		// the new item crosses the prior seal boundary.
+		let visible_bytes: u64 = body["messages"].as_array().unwrap()[1..=size]
+			.iter()
+			.map(|m| serde_json::to_vec(m).unwrap().len() as u64)
+			.sum();
+		assert_eq!(first.snapshot.history.bytes, visible_bytes);
+		body["messages"][size + 1]["content"] = json!("clock 9, budget 0");
+		let next = observe(
+			&probe("tenant-a", 1, Some(first.snapshot.clone())),
+			&request,
+			&body,
+		);
+		assert_eq!(next.snapshot.history, first.snapshot.history);
+		assert_eq!(next.evidence.cause, Cause::NewInput);
+		assert_eq!(next.evidence.eligible_tokens, None);
+		assert_eq!(next.evidence.eligible_upper_bound, Some(20_000));
+		assert_eq!(next.evidence.previous_input_tokens, Some(20_000));
+
+		// A real append splits the stream at the previous boundary. Count
+		// the required HTTP serialization of each item, including the system
+		// message and moving tail. A second pass over history would exceed it.
+		let new_item = json!({"role":"assistant","content":"new result"});
+		let new_bytes = serde_json::to_vec(&new_item).unwrap().len() as u64;
+		body["messages"]
+			.as_array_mut()
+			.unwrap()
+			.insert(size + 1, new_item);
+		SERIALIZED_ITEMS.set(0);
+		let appended = observe(&probe("tenant-a", 1, Some(next.snapshot)), &request, &body);
+		assert_eq!(SERIALIZED_ITEMS.get(), size + 3);
+		assert_eq!(appended.snapshot.history.bytes, visible_bytes + new_bytes);
+		assert_eq!(appended.evidence.cause, Cause::NewInput);
+		assert_eq!(
+			appended.evidence.preserved_bytes,
+			appended.evidence.required_bytes
+		);
+	}
+
+	#[rstest]
+	#[case(InputFormat::Chat, false)]
+	#[case(InputFormat::Responses, false)]
+	#[case(InputFormat::Responses, true)]
+	fn first_offload_extends_only_the_authorized_journal_tools(
+		#[case] input_format: InputFormat,
+		#[case] namespace: bool,
+	) {
+		use aidash_domain::provider::ToolSpec;
+		let tool = |name: &str| ToolSpec {
+			name: name.to_owned(),
+			description: "stable".to_owned(),
+			parameters: json!({"type":"object"}),
+		};
+		let mut request = ModelRequest {
+			input_format,
+			instructions: "secret-instructions".into(),
+			tools: vec![tool("file_read"), tool("thread_read")],
+			context: ModelContext::native_data(&json!({"task":"private-history"})),
+			..Default::default()
+		};
+		let body = |request: &ModelRequest| match input_format {
+			InputFormat::Chat => request.input_body(),
+			InputFormat::Responses if namespace => {
+				aidash_domain::provider::responses::encoded_input_body(request).unwrap()
+			}
+			InputFormat::Responses => {
+				aidash_domain::provider::responses::encoded_openrouter_input_body(request).unwrap()
+			}
+		};
+		// A predecessor collected a full tools witness without a Journal
+		// boundary. An observation-only upgrade cannot rewrite that digest.
+		let prior = observe(&probe("tenant-a", 1, None), &request, &body(&request));
+		let mut first = probe("tenant-a", 1, Some(prior.snapshot));
+		first.journal_tools = Some(0);
+		let resumed = observe(&first, &request, &body(&request));
+		assert_eq!(resumed.evidence.cause, Cause::NewInput);
+		assert!(resumed.evidence.identical_input);
+		let before = resumed.snapshot;
+		request
+			.tools
+			.extend([tool("journal_read"), tool("journal_search")]);
+		let replay = |old: &Snapshot, request: &ModelRequest, compactions: u64| {
+			let mut next = probe("tenant-a", 1, Some(old.clone()));
+			next.compactions = compactions;
+			next.journal_tools = Some(2);
+			observe(&next, request, &body(request))
+		};
+		let after = replay(&before, &request, 1);
+		assert_eq!(after.evidence.cause, Cause::Compaction);
+		assert!(!after.evidence.violation);
+		assert!(after.evidence.required_bytes.unwrap() > before.instructions.bytes);
+		assert_eq!(
+			after.evidence.preserved_bytes,
+			after.evidence.required_bytes
+		);
+		// Offloading a new result on arrival does not shorten prior history.
+		let arrival = replay(&before, &request, 0);
+		assert_eq!(arrival.evidence.cause, Cause::CompatibilityFallback);
+		assert!(!arrival.evidence.violation);
+		// No blanket exception at the transition or after the extension.
+		request.tools[1].description.push('!');
+		assert_eq!(
+			replay(&before, &request, 1).evidence.cause,
+			Cause::UnexpectedHead
+		);
+		request.tools[1] = tool("thread_read");
+		request.tools[3].description.push('!');
+		assert!(replay(&after.snapshot, &request, 2).evidence.violation);
+	}
+
+	#[rstest]
+	fn chat_markers_move_without_fabricating_a_history_rewrite() {
+		let request = ModelRequest {
+			context: ModelContext::native_data(&json!({})),
+			cache_breakpoints: true,
+			..Default::default()
+		};
+		let mut body = json!({"messages":[{"role":"system","content":"system"},
+			{"role":"user","content":[{"type":"text","text":"private-history","cache_control":{"type":"ephemeral"}}]}]});
+		let first = observe(&probe("tenant-a", 1, None), &request, &body);
+		body["messages"][1]["content"] = json!("private-history");
+		body["messages"]
+			.as_array_mut()
+			.unwrap()
+			.push(json!({"role":"assistant","content":"new"}));
+		let next = observe(&probe("tenant-a", 1, Some(first.snapshot)), &request, &body);
+		assert_eq!(next.evidence.cause, Cause::NewInput);
+	}
+
+	/// The Responses marker moves from one tool result to the next, and an
+	/// unmarked request sends the same results as strings.
+	#[rstest]
+	fn responses_markers_move_without_fabricating_a_history_rewrite() {
+		let request = ModelRequest {
+			input_format: InputFormat::Responses,
+			context: ModelContext::native_data(&json!({})),
+			cache_breakpoints: true,
+			..Default::default()
+		};
+		let text = |text: &str, marked: bool| {
+			aidash_domain::provider::responses::input_text(json!(text), marked)
+		};
+		let result = |id: &str, output: Value| json!({"type":"function_call_output","call_id":id,"output":output});
+		let mut body = json!({"input":[
+			{"role":"developer","content":[text("system", true)]},
+			{"role":"user","content":[text("task", false)]},
+			result("a", json!([text("private-history", true)])),
+		]});
+		let first = observe(&probe("tenant-a", 1, None), &request, &body);
+		body["input"][2] = result("a", json!([text("private-history", false)]));
+		body["input"]
+			.as_array_mut()
+			.unwrap()
+			.push(result("b", json!([text("new", true)])));
+		let next = observe(
+			&probe("tenant-a", 1, Some(first.snapshot.clone())),
+			&request,
+			&body,
+		);
+		assert_eq!(next.evidence.cause, Cause::NewInput);
+		// Turning markers off changes only their framing.
+		body["input"][0]["content"] = json!([text("system", false)]);
+		body["input"][2] = result("a", json!("private-history"));
+		let unmarked = ModelRequest {
+			cache_breakpoints: false,
+			..request.clone()
+		};
+		let plain = observe(
+			&probe("tenant-a", 1, Some(first.snapshot.clone())),
+			&unmarked,
+			&body,
+		);
+		assert_eq!(plain.evidence.cause, Cause::NewInput);
+		// A changed result is still a rewrite.
+		body["input"][2] = result("a", json!("rewritten"));
+		let changed = observe(
+			&probe("tenant-a", 1, Some(first.snapshot)),
+			&unmarked,
+			&body,
+		);
+		assert_eq!(changed.evidence.cause, Cause::UnexpectedHistory);
+	}
+
+	#[rstest]
+	#[case(json!([{"type":"text","text":"Initial","cache_control":{"type":"ephemeral"}}]),json!("Initial"))]
+	#[case(json!([{"type":"text","text":"Initial"}]),json!("Initial"))]
+	#[case(json!([{"type":"text","text":"Page","cache_control":{"type":"ephemeral"}},{"type":"image_url","image_url":{"url":"data:png,AA"}}]),json!([{"type":"text","text":"Page"},{"type":"image_url","image_url":{"url":"data:png,AA"}}]))]
+	fn chat_normalizes_only_the_marker_without_copying_media(
+		#[case] content: Value,
+		#[case] expected: Value,
+	) {
+		let value = json!({"role":"user","content":content});
+		let mut encoded = vec![b'['];
+		let visible = message(&mut encoded, &value, true).unwrap().concat();
+		assert_eq!(&encoded[1..], serde_json::to_vec(&value).unwrap());
+		assert_eq!(
+			visible,
+			serde_json::to_vec(&json!({"role":"user","content":expected})).unwrap()
+		);
+	}
+
+	#[rstest]
+	#[case::compatible_adapter(true, Cause::CompatibilityFallback)]
+	#[case::exposure_rebase(false, Cause::HeadRebase)]
+	fn legitimate_rebuild_still_protects_the_fixed_instructions(
+		#[case] fallback: bool,
+		#[case] cause: Cause,
+	) {
+		let mut request = ModelRequest {
+			instructions: "contract and agent\nTools: a".into(),
+			..Default::default()
+		};
+		let fixed = "contract and agent".len();
+		let mut initial = probe("tenant-a", 1, None);
+		initial.fixed_instruction_bytes = fixed;
+		let first = observe(&initial, &request, &request.input_body());
+		let mut next = probe("tenant-a", 1, Some(first.snapshot));
+		next.fixed_instruction_bytes = fixed;
+		next.fallback = fallback;
+		next.generation = 1;
+		request.instructions = "contract and agent\nTools: b".into();
+		let rebuilt = observe(&next, &request, &request.input_body());
+		assert_eq!(rebuilt.evidence.cause, cause);
+		assert_eq!(rebuilt.evidence.required_bytes, Some(fixed as u64));
+		assert_eq!(
+			rebuilt.evidence.preserved_bytes,
+			rebuilt.evidence.required_bytes
+		);
+		request.instructions = "contract and other\nTools: b".into();
+		let changed = observe(&next, &request, &request.input_body());
+		assert!(changed.evidence.violation);
+		assert_eq!(changed.evidence.cause, Cause::UnexpectedHead);
+	}
+
+	#[rstest]
+	fn a_pre_2014_skill_envelope_rebuilds_once_without_its_integrity_pins() {
+		use aidash_domain::projection::{
+			ProjectionVersion,
+			native::{Envelope, NativeContext, Source, Trust},
+		};
+		let request = ModelRequest {
+			context: ModelContext::Native(NativeContext {
+				revision: ProjectionVersion::NativeV5,
+				standalone: false,
+				attachments: vec![Envelope {
+					source: Source::ContextSource,
+					provenance: json!({}),
+					revision: None,
+					trust: Trust::Data,
+					content: json!("summary"),
+				}],
+				history: vec![],
+				run_message_summary: None,
+				volatile: "{}".into(),
+				harness: None,
+			}),
+			..Default::default()
+		};
+		// The same persisted Run-volatility Skill contribution, as the previous
+		// binary and this one render it into the stable initial context.
+		let identity = json!({"source":"aidash://node/aidash.pdf","item":"registry_skills/aidash.pdf","range":null});
+		let mut pinned = identity.clone();
+		pinned["revision"] = json!("sha256:pin");
+		let legacy = json!({"context_sources":[{"provenance":{"identity":pinned,
+			"fetched_digest":"sha256:fetched","content_digest":"sha256:content"},"content":"summary"}]});
+		let public =
+			json!({"context_sources":[{"provenance":{"identity":identity},"content":"summary"}]});
+		let turn = |previous: Option<Snapshot>, rebuild, initial: &Value, text| {
+			let mut p = probe("tenant-a", 1, previous);
+			p.rebuild = rebuild;
+			let body = json!({"messages":[{"role":"system","content":"secret-instructions"},
+				{"role":"user","content":initial.to_string()},{"role":"user","content":text}]});
+			observe(&p, &request, &body)
+		};
+		let mut old = turn(None, false, &legacy, "private-history").snapshot;
+		old.public_skill_sources = false;
+		// Re-rendering without a recorded reason is the reported violation.
+		let unplanned = turn(Some(old.clone()), false, &public, "private-history");
+		assert!(unplanned.evidence.violation);
+		assert_eq!(unplanned.evidence.cause, Cause::UnexpectedHistory);
+		assert_eq!(unplanned.evidence.divergence, Some(Section::History));
+		let rebased = turn(Some(old), true, &public, "private-history");
+		assert!(!rebased.evidence.violation);
+		assert_eq!(rebased.evidence.cause, Cause::CompatibilityFallback);
+		assert!(rebased.snapshot.public_skill_sources);
+		// The next unchanged turn keeps the whole prefix without another rebuild.
+		let next = turn(Some(rebased.snapshot), false, &public, "private-history");
+		assert!(!next.evidence.violation);
+		assert_eq!(next.evidence.cause, Cause::NewInput);
+		assert!(next.evidence.identical_input);
+	}
+
+	#[rstest]
+	fn exact_first_divergence_uses_only_an_authenticated_reconstruction() {
+		let request = ModelRequest {
+			instructions: "contract".into(),
+			..Default::default()
+		};
+		let mut actual = request.input_body();
+		let first = observe(&probe("tenant-a", 1, None), &request, &actual);
+		let next = probe("tenant-a", 1, Some(first.snapshot));
+		let expected = serde_json::to_vec(&actual["messages"][0]).unwrap();
+		let offset = expected.windows(8).position(|w| w == b"contract").unwrap() + 4;
+		actual["messages"][0]["content"] = json!("contXact");
+		let changed = observe(&next, &request, &actual);
+		assert!(changed.evidence.violation);
+		assert_eq!(changed.evidence.preserved_bytes, Some(offset as u64));
+		let changed_request = ModelRequest {
+			instructions: "contXact".into(),
+			..request
+		};
+		let unknown = observe(&next, &changed_request, &actual);
+		assert!(unknown.evidence.violation);
+		assert_eq!(unknown.evidence.preserved_bytes, None);
+	}
+
+	#[rstest]
+	fn an_explicit_route_change_is_distinct_from_losing_the_sticky_session() {
+		let request = ModelRequest {
+			instructions: "contract".into(),
+			..Default::default()
+		};
+		let mut body = request.input_body();
+		body["model"] = json!("pinned-route");
+		body["session_id"] = json!("sticky-one");
+		let first = observe(&probe("tenant-a", 1, None), &request, &body);
+		let next = || probe("tenant-a", 1, Some(first.snapshot.clone()));
+		body["session_id"] = json!("sticky-two");
+		let lost = observe(&next(), &request, &body);
+		assert_eq!(lost.evidence.cause, Cause::UnexpectedRouting);
+		assert_eq!(lost.evidence.divergence, Some(Section::Route));
+		assert!(!lost.evidence.identical_input);
+		assert_eq!(lost.evidence.preserved_bytes, lost.evidence.required_bytes);
+		body["model"] = json!("permitted-fallback");
+		let changed = observe(&next(), &request, &body);
+		assert_eq!(changed.evidence.cause, Cause::RouteChange);
+		assert_eq!(changed.evidence.eligible_tokens, None);
+		assert_eq!(changed.evidence.previous, Some(Uuid::nil()));
+		assert_eq!(
+			changed.evidence.required_bytes,
+			lost.evidence.required_bytes
+		);
+		assert!(changed.evidence.required_bytes.unwrap() > 0);
+		// A different route cannot license an unrelated mutation in the same
+		// Chat renderer. The required span was known before examining the body.
+		body["messages"][0]["content"] = json!("unrelated rewrite");
+		let corrupted = observe(&next(), &request, &body);
+		assert!(corrupted.evidence.violation);
+		assert_eq!(corrupted.evidence.cause, Cause::UnexpectedHead);
+		assert_eq!(
+			corrupted.evidence.required_bytes,
+			lost.evidence.required_bytes
+		);
+		let responses = ModelRequest {
+			input_format: InputFormat::Responses,
+			..request
+		};
+		let different_wire = json!({"model":"fallback","input":[{"role":"developer","content":[{"type":"input_text","text":"contract"}]}]});
+		let declared = observe(&next(), &responses, &different_wire);
+		assert_eq!(declared.evidence.cause, Cause::RouteChange);
+		assert_eq!(declared.evidence.required_bytes, Some(0));
+		assert!(!declared.evidence.violation);
 	}
 
 	#[rstest]

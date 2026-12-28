@@ -1277,6 +1277,159 @@ test("cached policy details disappear when policy.read is removed", async ({
   ).toHaveCount(0);
 });
 
+for (const peerEdit of [true, false]) {
+  test(`an open ${peerEdit ? "peer edit" : "credential revoke"} dialog hides cached details after permission loss`, async ({
+    page,
+  }) => {
+    await page.clock.install();
+    await setup(page, { locale: "en-US", subject: true });
+    let readable = true;
+    let authorityReads = 0;
+    await page.route("**/api/tenants/acme/administration", (route) => {
+      authorityReads++;
+      return route.fulfill({
+        json: {
+          tenant: "acme",
+          actions: peerEdit
+            ? readable
+              ? ["peer_mapping.read", "peer_mapping.update"]
+              : ["peer_mapping.update"]
+            : readable
+              ? ["credential.read", "credential.revoke", "credential.issue"]
+              : ["credential.issue"],
+          issuable_subjects: peerEdit ? [] : ["ci"],
+          assignable_groups: [],
+          policy_revision: 1,
+        },
+      });
+    });
+    await page.route("**/api/authorization/acme/credentials**", (route) =>
+      route.fulfill({
+        json:
+          peerEdit || new URL(route.request().url()).searchParams.has("mine")
+            ? []
+            : [
+                {
+                  id: "00000000-0000-4000-8000-000000000777",
+                  tenant: "acme",
+                  subject: "private-service",
+                  created_at: "2026-10-23T00:00:00Z",
+                  expires_at: "2099-10-23T00:00:00Z",
+                  revoked_at: null,
+                  issued_by: "alice",
+                  mapping_id: null,
+                },
+              ],
+      }),
+    );
+    await page.route("**/api/authorization/acme/peer-mappings**", (route) =>
+      route.fulfill({
+        json: [
+          {
+            tenant: "acme",
+            node: defaultNode.name,
+            source_node: "aidash://remote/private-source",
+            source_subject: "private-subject",
+            credential_id: "private-credential",
+            enabled: true,
+            revision: 1,
+            actor: "alice",
+            updated_at: "2026-10-23T00:00:00Z",
+          },
+        ],
+      }),
+    );
+    await page.goto("/trust?view=authorization");
+    await page
+      .getByRole("button", {
+        name: peerEdit ? "Edit peer mapping" : "Revoke",
+        exact: true,
+      })
+      .click();
+    const dialog = page.getByRole("dialog");
+    if (peerEdit) {
+      await expect(
+        dialog.getByLabel("Source node", { exact: true }),
+      ).toHaveValue("aidash://remote/private-source");
+      await expect(
+        page.getByText("aidash://remote/private-source", { exact: true }),
+      ).toBeVisible();
+    } else {
+      await expect(
+        dialog.getByText("private-service", { exact: true }),
+      ).toBeVisible();
+    }
+    readable = false;
+    await page.clock.fastForward(2000);
+    // Refresh authority while the edit remains mounted, as on returning to the tab.
+    await page.evaluate(() =>
+      window.dispatchEvent(new Event("visibilitychange")),
+    );
+    await expect.poll(() => authorityReads).toBeGreaterThan(1);
+    await expect(dialog).toHaveCount(0);
+    await expect(
+      page.getByText(
+        peerEdit ? "aidash://remote/private-source" : "private-service",
+        { exact: true },
+      ),
+    ).toHaveCount(0);
+    // Remaining write authority permits new work without revealing cached records.
+    await page
+      .getByRole("button", {
+        name: peerEdit ? "Add peer mapping" : "Issue credential",
+        exact: true,
+      })
+      .click();
+    await expect(
+      dialog.getByLabel(peerEdit ? "Source node" : "Subject", {
+        exact: true,
+      }),
+    ).toHaveValue(peerEdit ? "" : "ci");
+  });
+}
+
+for (const role of ["administrator", "member", "node administrator"] as const) {
+  test(`Tenant Configurator entry points for ${role}`, async ({ page }) => {
+    await setup(page, { configuratorRole: role, locale: "en-US" });
+    await page.goto("/settings?view=node");
+    const configure = page.getByRole("button", {
+      name: "Ask an agent to configure this Tenant",
+    });
+    if (role === "administrator") {
+      let payload: unknown;
+      await page.route("**/api/tenants/*/configurator/threads", (r) => {
+        payload = r.request().postDataJSON();
+        return r.fulfill({ json: { id: "thread-one" } });
+      });
+      await configure.click();
+      const dialog = page.getByRole("dialog");
+      await dialog
+        .getByRole("textbox", { name: "Request", exact: true })
+        .fill("Set the retention policy");
+      await dialog.getByRole("button", { name: "Send request" }).click();
+      await expect
+        .poll(() => payload)
+        .toMatchObject({ request: "Set the retention policy" });
+    } else {
+      await expect(
+        page.getByRole("button", { name: "New request", exact: true }),
+      ).toBeVisible();
+      await expect(configure).toHaveCount(0);
+      await page
+        .getByRole("button", { name: "New request", exact: true })
+        .click();
+      await expect(
+        page.getByRole("dialog").locator('option[value="researcher@1.0.0"]'),
+      ).toHaveCount(0);
+      await expect(
+        page
+          .getByRole("dialog")
+          .locator('option[value="aidash.tenant-configurator@0.1.0"]'),
+      ).toHaveCount(0);
+    }
+  });
+}
+
 test("the Deployment locks plan usage while the Tenant can edit its other settings", async ({
   page,
 }) => {
@@ -1376,6 +1529,20 @@ test.describe("Tenant decision history", () => {
       created_at: "2026-12-16T10:00:01Z",
     },
   };
+  // The final marker contributes no new checks. It carries the saved totals.
+  const final = {
+    ...update,
+    sequence: 38,
+    created_at: "2026-12-16T10:00:02Z",
+    counts: {
+      ...update.counts,
+      sequence: 38,
+      increment: 2,
+      reuses: 0,
+      complete: true,
+      created_at: "2026-12-16T10:00:02Z",
+    },
+  };
   const allowed = {
     ...reader,
     sequence: 1,
@@ -1466,6 +1633,127 @@ test.describe("Tenant decision history", () => {
     ).toBeVisible();
     await expect(history(page)).toHaveCount(0);
     expect(reads).toBe(0);
+  });
+
+  test("shows the saved lower bound and final totals when a page starts with a count update", async ({
+    page,
+  }) => {
+    await member(page);
+    // Fill the first page with ordinary decisions and the first denial.
+    // Other Tenants can consume sequence numbers between these events.
+    const reads = Array.from({ length: 24 }, (_, i) => ({
+      ...allowed,
+      sequence: i + 1,
+    }));
+    await serveHistory(page, acme, () => [...reads, first, update, final]);
+    await page.goto("/creator");
+    await page
+      .getByRole("navigation", { name: "Main navigation" })
+      .getByRole("button", { name: "Trust", exact: true })
+      .click();
+    await page
+      .getByRole("button", { name: "Access and accounts", exact: true })
+      .click();
+    const panel = history(page);
+    const summaries = panel.locator("summary");
+    const initial =
+      "Auxiliary check denied #31 · Lower bound · Evaluations 1 · Reuses 0";
+    await expect(summaries).toHaveCount(25);
+    await expect(summaries.last()).toContainText(initial);
+    await expect(summaries.last()).toBeVisible();
+    await expect(
+      panel.getByText(/last saved totals are lower bounds/),
+    ).toBeVisible();
+    const nextPage = page.waitForRequest((request) => {
+      const url = new URL(request.url());
+      return (
+        url.pathname === "/api/authorization/acme/decisions" &&
+        url.searchParams.get("after") === "31"
+      );
+    });
+    await panel.getByRole("button", { name: "Next page" }).click();
+    await nextPage;
+
+    await expect(summaries).toHaveCount(2);
+    await expect(summaries).toContainText([
+      "Count update for check #31 · Lower bound · Evaluations 1 · Reuses 359",
+      "Count update for check #31 · Final total · Evaluations 1 · Reuses 359",
+    ]);
+    await expect(summaries.first()).not.toContainText("Final total");
+    await expect(summaries.last()).not.toContainText("Lower bound");
+    await expect(summaries.getByText("Denied", { exact: true })).toHaveCount(0);
+    await expect(
+      panel.getByRole("button", { name: "Next page" }),
+    ).toBeDisabled();
+    await summaries.last().click();
+    const details = panel.locator("details[open] pre");
+    await expect(details).toBeVisible();
+    await expect(details).toContainText('"reuses": 0');
+    await expect(details).toContainText('"total_reuses": 359');
+    await expect(details).toContainText('"complete": true');
+
+    await panel.getByRole("button", { name: "Previous page" }).click();
+    await expect(summaries.last()).toContainText(initial);
+    await expect(summaries.filter({ hasText: "Final total" })).toHaveCount(0);
+  });
+
+  test("leaves an update with a missing saved total unrecognized", async ({
+    page,
+  }) => {
+    await member(page);
+    // A partial payload must not turn a zero delta into a zero final total.
+    const incomplete = {
+      ...final,
+      counts: { ...final.counts, total_reuses: undefined },
+    };
+    await serveHistory(page, acme, () => [first, update, incomplete]);
+    await page.goto("/trust?view=authorization");
+    const summaries = history(page).locator("summary");
+    await expect(summaries).toHaveCount(3);
+    await expect(summaries.nth(1)).toContainText(
+      "Lower bound · Evaluations 1 · Reuses 359",
+    );
+    const unknown = summaries.last();
+    await expect(unknown).toContainText("Unrecognized audit entry");
+    await expect(unknown).toContainText("acme-drive-reader · node.administer");
+    await expect(unknown).not.toContainText(
+      /Final total|Lower bound|Evaluations|Reuses|Denied|Allowed/,
+    );
+  });
+
+  test("a legacy response preserves verdicts and never promotes a lower bound to a final total", async ({
+    page,
+  }) => {
+    await page.clock.install();
+    await member(page);
+    let legacy = false;
+    await serveHistory(page, acme, () =>
+      legacy ? [allowed, denial] : [allowed, first, update],
+    );
+    await page.goto("/trust?view=authorization");
+    const summaries = history(page).locator("summary");
+    await expect(summaries.last()).toContainText(
+      "Lower bound · Evaluations 1 · Reuses 359",
+    );
+
+    // The same denied decision can arrive without count metadata on refresh.
+    legacy = true;
+    await page.clock.fastForward(5_100);
+    await expect(summaries).toHaveCount(2);
+    await expect(
+      summaries.first().getByText("Allowed", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      summaries.last().getByText("Denied", { exact: true }),
+    ).toBeVisible();
+    await expect(summaries.last()).toContainText(
+      "acme-drive-reader · node.administer",
+    );
+    await expect(
+      summaries.filter({
+        hasText: /Final total|Lower bound|Evaluations|Reuses|Unrecognized/,
+      }),
+    ).toHaveCount(0);
   });
 
   test("switching Tenant hides the previous audit details while the new history loads", async ({

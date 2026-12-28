@@ -310,6 +310,36 @@ mod tests {
 	) {
 		assert_eq!(bounded_query("a日本", limit), (text.into(), truncated));
 	}
+	#[test]
+	fn disabled_is_the_only_implicit_mode() {
+		assert!(
+			serde_json::from_value::<Binding>(
+				serde_json::json!({"mode":"disabled","embedding":{}})
+			)
+			.is_err()
+		);
+		assert_eq!(
+			serde_json::to_value(Binding::default()).unwrap(),
+			serde_json::json!({"mode":"disabled"})
+		);
+		assert_eq!(Request::default(), Request::Disabled {});
+		assert_eq!(Binding::default(), Binding::Disabled {});
+		assert!(
+			serde_json::from_value::<Request>(serde_json::json!({"mode":"required_home"})).is_err()
+		);
+		assert!(
+			serde_json::from_value::<Request>(
+				serde_json::json!({"mode":"disabled","embedding":{}})
+			)
+			.is_err()
+		);
+		assert!(
+			serde_json::from_value::<Request>(serde_json::json!({
+				"mode":"disabled", "summarizer":{"id":"model","version":"1.0.0"}
+			}))
+			.is_err()
+		);
+	}
 }
 
 pub use super::InputRead;
@@ -383,6 +413,21 @@ mod native_tool_tests {
 		}
 	}
 
+	#[test]
+	fn a_memory_tool_writes_only_the_agents_participant_bank() {
+		let binding = binding();
+		assert_eq!(binding.write_bank().participant, Some(Uuid::from_u128(2)));
+		assert!(binding.writes_private_bank());
+		// The shared Thread bank is readable by the tool, and is not the write bank.
+		assert!(
+			binding
+				.read_banks()
+				.iter()
+				.any(|declared| declared.bank.participant.is_none())
+		);
+		assert_ne!(binding.write_bank(), &binding.read_banks()[0].bank);
+	}
+
 	/// A grant made before the built-in Memory changed under its version still
 	/// matches the Home's current binding; an altered provider does not.
 	#[test]
@@ -434,5 +479,12 @@ mod native_tool_tests {
 		let altered = with(&earlier);
 		assert_ne!(whole(&current).pinned_by(&whole(&altered)), whole(&altered));
 		assert_ne!(current.pinned_by(&altered), altered);
+	}
+
+	#[test]
+	fn a_binding_with_a_thread_wide_bank_has_no_private_write_bank() {
+		let mut binding = binding();
+		binding.participant.bank.participant = None;
+		assert!(!binding.writes_private_bank());
 	}
 }

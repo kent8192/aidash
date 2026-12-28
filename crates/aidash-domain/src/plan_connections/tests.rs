@@ -5,6 +5,31 @@ const REDIRECT: &str = "http://127.0.0.1:43123/auth/callback";
 const OWNER: Uuid = Uuid::from_u128(0xa);
 const OTHER: Uuid = Uuid::from_u128(0xb);
 
+#[test]
+fn unavailable_reasons_read_as_guidance_and_keep_their_codes() {
+	for (reason, code, next_step) in [
+		(
+			Unavailable::NeedsPostgresSecretStore,
+			"needs_postgres_secret_store",
+			"PostgreSQL Secret Store",
+		),
+		(
+			Unavailable::ForbiddenByDeployment,
+			"forbidden_by_deployment",
+			"This Deployment forbids",
+		),
+	] {
+		assert!(
+			reason.to_string().contains(next_step),
+			"{reason}: the message names the next step"
+		);
+		assert_eq!(
+			serde_json::to_value(reason).unwrap(),
+			serde_json::json!(code)
+		);
+	}
+}
+
 fn connection(state: State) -> PlanConnection {
 	let now = Utc::now();
 	PlanConnection {
@@ -84,6 +109,34 @@ fn plan_errors_follow_openais_recovery_table(
 }
 
 #[rstest]
+#[case(Some("model"), Unsupported::Model)]
+#[case(Some("tools[0].type"), Unsupported::Tools)]
+#[case(Some("input[1].content"), Unsupported::Input)]
+#[case(Some("reasoning.effort"), Unsupported::Reasoning)]
+#[case(Some("service_tier"), Unsupported::Other)]
+#[case(None, Unsupported::Other)]
+fn unsupported_capabilities_name_a_fixed_class(
+	#[case] param: Option<&str>,
+	#[case] expected: Unsupported,
+) {
+	assert_eq!(
+		classify(
+			400,
+			Some("subscription_sharing_unsupported_capability"),
+			param
+		),
+		Disposition::Fail(Failure::Unsupported(expected))
+	);
+}
+
+#[test]
+fn usage_limit_message_links_to_chatgpt_usage_settings() {
+	let message = Failure::UsageLimit.to_string();
+	assert!(message.starts_with("usage limit reached"));
+	assert!(message.contains(USAGE_SETTINGS_URL));
+}
+
+#[rstest]
 #[case("invalid_grant", true)]
 #[case("invalid_refresh_token", true)]
 #[case("token_expired", true)]
@@ -95,6 +148,33 @@ fn plan_errors_follow_openais_recovery_table(
 fn only_unusable_refresh_tokens_end_the_grant(#[case] code: &str, #[case] terminal: bool) {
 	assert_eq!(refresh_is_terminal(Some(code)), terminal);
 	assert!(!refresh_is_terminal(None));
+}
+
+#[test]
+fn plan_usage_needs_the_direct_token_scope() {
+	assert!(grants_plan_usage(
+		"openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+	));
+	assert!(!grants_plan_usage("openid profile email offline_access"));
+	assert!(!grants_plan_usage("chatgpt.tokens.use.direct.extra"));
+}
+
+#[test]
+fn redirect_uris_use_the_loopback_address_and_callback_path() {
+	assert_eq!(redirect_uri(43123).unwrap(), REDIRECT);
+	assert!(redirect_uri(0).is_err());
+	assert_eq!(
+		redirect_uri(PASTE_PORT).unwrap(),
+		"http://127.0.0.1:1457/auth/callback"
+	);
+	assert_ne!(PASTE_PORT, 1455, "Codex CLI listens on 1455");
+}
+
+#[test]
+fn host_ids_are_uuid_urns_of_random_uuids() {
+	let id = Uuid::new_v4();
+	assert_eq!(host_id(id).unwrap(), format!("urn:uuid:{id}"));
+	assert!(host_id(Uuid::now_v7()).is_err());
 }
 
 #[test]
@@ -163,6 +243,15 @@ fn other_urls_are_refused_before_their_parameters_are_read(#[case] url: &str) {
 }
 
 #[test]
+fn oversized_callbacks_are_refused() {
+	let url = format!(
+		"http://127.0.0.1:43123/auth/callback?state=s&code={}",
+		"a".repeat(MAX_CALLBACK_BYTES)
+	);
+	assert!(parse_callback(&url, REDIRECT).is_err());
+}
+
+#[test]
 fn reauthorization_keeps_the_saved_client() {
 	assert_eq!(issued_client(None, Some("oaiapp_1")).unwrap(), "oaiapp_1");
 	// A first registration must return an issued client.
@@ -203,6 +292,17 @@ fn only_active_connections_with_live_refresh_tokens_serve_calls() {
 	);
 }
 
+#[test]
+fn calls_refresh_tokens_shortly_before_they_expire() {
+	let now = Utc::now();
+	let mut value = connection(State::Active);
+	assert!(!value.needs_refresh(now));
+	value.access_expires_at = now + Duration::seconds(REFRESH_MARGIN_SECONDS);
+	assert!(value.needs_refresh(now));
+	value.access_expires_at = now - Duration::seconds(1);
+	assert!(value.needs_refresh(now));
+}
+
 /// OpenAI's `earliest_refresh_at` defers a refresh while the access token
 /// still works; an expired token is refreshed regardless.
 #[test]
@@ -219,6 +319,13 @@ fn refreshes_wait_for_the_earliest_refresh_time() {
 	value.earliest_refresh_at = Some(now + Duration::seconds(30));
 	value.access_expires_at = now;
 	assert!(value.needs_refresh(now));
+}
+
+#[test]
+fn revisions_detect_stale_writers() {
+	let value = connection(State::Active);
+	assert!(value.check_revision(1).is_ok());
+	assert!(value.check_revision(0).is_err());
 }
 
 fn mapped(id: Uuid, disabled: bool) -> MappedIdentity {
@@ -246,6 +353,14 @@ fn connections_serve_only_the_identity_that_connected_them() {
 		Some(OTHER)
 	);
 	assert_eq!(sole_identity(&[mapped(OWNER, true)]), None);
+}
+
+#[test]
+fn a_disabled_owner_still_holds_its_mapping() {
+	let value = connection(State::Active);
+	assert!(value.owner_mapped(&[mapped(OWNER, true)]));
+	assert!(!value.owner_mapped(&[mapped(OTHER, false)]));
+	assert!(!value.owner_mapped(&[]));
 }
 
 #[test]

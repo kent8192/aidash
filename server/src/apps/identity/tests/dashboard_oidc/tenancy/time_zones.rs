@@ -180,6 +180,45 @@ async fn time_zones_follow_the_person_and_the_tenant_default(
 	d.finish().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_personal_tenant_takes_its_owner_first_zone(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(
+		runtime,
+		TenancyRules {
+			personal_tenants: true,
+			..TenancyRules::of(Offering::SelfHosted)
+		},
+	)
+	.await;
+	let carol = d.person("zone-personal").await;
+	let (status, session) = d
+		.as_person(&carol, "GET", "/auth/session", None, Value::Null)
+		.await;
+	assert_eq!(status, 200, "{session}");
+	let personal = &session["mappings"][0];
+	assert_eq!(personal["personal"], true, "{session}");
+	let tenant = personal["tenant"].as_str().unwrap().to_owned();
+	let context = d.context(&carol, &tenant).await;
+	let (status, zones) = d
+		.as_person(
+			&carol,
+			"POST",
+			&mine(&tenant),
+			Some(&context),
+			json!({"time_zone":"Asia/Tokyo","if_unset":true}),
+		)
+		.await;
+	assert_eq!(status, 200, "{zones}");
+	assert_eq!(
+		zones,
+		json!({"own":"Asia/Tokyo","tenant_default":"Asia/Tokyo","effective":"Asia/Tokyo"})
+	);
+	d.finish().await;
+}
+
 /// Two sessions record the first zone of one person at the same time, each in
 /// another Tenant they made. Only the write that was first gives its Tenant a
 /// default, and a choice always beats a browser's capture.

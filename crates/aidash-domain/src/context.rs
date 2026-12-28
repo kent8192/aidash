@@ -1593,6 +1593,8 @@ pub mod summary;
 mod journal_tests;
 #[cfg(test)]
 mod page_images_tests;
+#[cfg(test)]
+mod plugin_tools_tests;
 
 pub mod source;
 
@@ -1635,6 +1637,34 @@ mod memory_recall_legacy_tests {
 			.unwrap();
 		assert!(recall["sources"].is_object());
 		assert!(recall["unavailable"].is_null());
+	}
+
+	#[rstest]
+	fn authorization_rewrite_fields_default_omitted_and_roundtrip() {
+		use super::Context;
+		let default = Context::default();
+		let encoded = serde_json::to_value(&default).unwrap();
+		assert!(encoded.get("authorization_rewrites").is_none());
+		assert!(encoded.get("memory_recall_digests").is_none());
+		let decoded: Context = serde_json::from_value(encoded).unwrap();
+		assert_eq!(decoded.authorization_rewrites, 0);
+		assert!(decoded.memory_recall_digests.is_empty());
+
+		let mut changed = default;
+		changed.record_authorization_rewrite();
+		changed.memory_recall_digests.insert(1, "sha256:abc".into());
+		let stored = serde_json::to_value(&changed).unwrap();
+		assert_eq!(stored["authorization_rewrites"], json!(1));
+		assert_eq!(stored["memory_recall_digests"], json!({"1": "sha256:abc"}));
+		let roundtripped: Context = serde_json::from_value(stored).unwrap();
+		assert_eq!(roundtripped.authorization_rewrites, 1);
+		assert_eq!(
+			roundtripped
+				.memory_recall_digests
+				.get(&1)
+				.map(String::as_str),
+			Some("sha256:abc")
+		);
 	}
 
 	#[rstest]

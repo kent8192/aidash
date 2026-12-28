@@ -1,6 +1,17 @@
 use super::*;
 use rstest::rstest;
 
+#[test]
+fn a_new_tenant_starts_at_no_training_with_no_switch_on() {
+	let default: DataProtection = serde_json::from_str("{}").unwrap();
+	assert_eq!(default, DataProtection::default());
+	assert_eq!(default.level, Level::NoTraining);
+	assert!(!default.forbid_plan_connections);
+	assert!(!default.forbid_keyless_endpoints);
+	assert!(serde_json::from_str::<DataProtection>(r#"{"model_call_zdr":true}"#).is_err());
+	assert!(serde_json::from_str::<Level>(r#""standard""#).is_err());
+}
+
 #[rstest]
 #[case(Level::NoRestriction, Requirement::None, serde_json::json!({}), false)]
 #[case(Level::NoTraining, Requirement::NoTraining, serde_json::json!({"data_collection":"deny"}), false)]
@@ -23,6 +34,14 @@ fn each_level_asks_openrouter_for_its_own_fields(
 		policy.permits(Destination::OpenRouter).unwrap(),
 		requirement
 	);
+}
+
+#[test]
+fn only_strict_zero_data_retention_excludes_safety_retention() {
+	assert!(!Requirement::Zdr.admits_safety_retention());
+	assert!(Requirement::SafetyRetention.admits_safety_retention());
+	assert!(Requirement::default().is_default());
+	assert_eq!(Requirement::default(), Requirement::Zdr);
 }
 
 #[test]
@@ -161,4 +180,45 @@ fn strict_zero_data_retention_drops_safety_retention_per_model_and_parent_tags()
 		admitted_routes(&catalog, "vendor/absent", Requirement::Zdr),
 		Err(CatalogRefusal::NoRoute)
 	);
+}
+
+#[test]
+fn a_pinned_safety_retention_route_has_its_own_reason() {
+	let catalog = catalog();
+	assert_eq!(
+		pinned_route_refusal(&catalog, "vendor/model", "kept", Requirement::Zdr),
+		Some(PinnedRefusal::SafetyRetentionOnly)
+	);
+	assert_eq!(
+		pinned_route_refusal(
+			&catalog,
+			"vendor/model",
+			"kept",
+			Requirement::SafetyRetention
+		),
+		None
+	);
+	assert_eq!(
+		pinned_route_refusal(&catalog, "vendor/model", "strict", Requirement::Zdr),
+		None
+	);
+	assert_eq!(
+		pinned_route_refusal(&catalog, "vendor/model", "missing", Requirement::Zdr),
+		Some(PinnedRefusal::NotListed)
+	);
+}
+
+#[test]
+fn only_meets_requires_a_nonempty_list_of_admitted_routes() {
+	use serde_json::json;
+	let catalog = catalog();
+	let meets = |only: Option<serde_json::Value>| {
+		only_meets(only.as_ref(), &catalog, "vendor/model", Requirement::Zdr)
+	};
+	assert!(meets(Some(json!(["strict"]))));
+	assert!(!meets(None));
+	assert!(!meets(Some(json!([]))));
+	assert!(!meets(Some(json!(["strict", "kept"]))));
+	assert!(!meets(Some(json!(["host"]))));
+	assert!(!meets(Some(json!("strict"))));
 }

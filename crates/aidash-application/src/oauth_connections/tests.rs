@@ -37,6 +37,9 @@ struct Repo {
 	lose_answer: Arc<AtomicBool>,
 	/// Reads of the connections to answer before one fails.
 	opens_before_failure: StdMutex<Option<usize>>,
+	/// A registration whose transaction ends only while the next caller waits
+	/// for the registration lock.
+	ending_registration: StdMutex<Option<DynamicClient>>,
 	unsettled_registrations: AtomicBool,
 	/// Another call commits a refresh just before the next claim.
 	overtake_claim: AtomicBool,
@@ -45,6 +48,8 @@ struct Repo {
 enum Registration {
 	Unanswered,
 	Refused,
+	/// Its commit is still under way when the caller gives up.
+	Ending,
 }
 
 #[async_trait]
@@ -452,8 +457,18 @@ impl Repository for Repo {
 	}
 	async fn cache_client(&self, c: &DynamicClient) -> Result<DynamicClient> {
 		let failing = self.failing_registrations.lock().unwrap().pop();
-		if let Some(Registration::Refused) = failing {
-			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+		match failing {
+			Some(Registration::Refused) => {
+				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+			}
+			Some(Registration::Ending) => {
+				self.ending_registration
+					.lock()
+					.unwrap()
+					.get_or_insert_with(|| c.clone());
+				return Err(unavailable());
+			}
+			_ => {}
 		}
 		let mut clients = self.clients.lock().unwrap();
 		let stored = clients.iter().find(|row| {
@@ -471,6 +486,9 @@ impl Repository for Repo {
 	async fn settled_client(&self, c: &DynamicClient) -> Result<Option<DynamicClient>> {
 		if self.unsettled_registrations.load(Ordering::SeqCst) {
 			return Err(unavailable());
+		}
+		if let Some(ending) = self.ending_registration.lock().unwrap().take() {
+			self.clients.lock().unwrap().push(ending);
 		}
 		self.dynamic_client(&c.tenant, &c.issuer, &c.redirect_uri)
 			.await
@@ -501,6 +519,44 @@ type SecretVersions = BTreeMap<String, String>;
 type SecretResources = BTreeMap<String, (String, SecretVersions)>;
 #[derive(Default)]
 struct Secrets(StdMutex<SecretResources>, AtomicUsize, AtomicBool);
+/// A pre-Connection Store retains its existing operations and inherits the
+/// port's refusal for the new namespace.
+struct LegacyStore(Arc<Secrets>);
+#[async_trait]
+impl Store for LegacyStore {
+	fn resource(&self, id: Uuid) -> String {
+		self.0.resource(id)
+	}
+	async fn create(&self, outside: &mut crate::OutsideTx, t: &str, id: Uuid) -> Result<()> {
+		self.0.create(outside, t, id).await
+	}
+	async fn add_version(
+		&self,
+		outside: &mut crate::OutsideTx,
+		t: &str,
+		r: &str,
+		k: &SecretString,
+	) -> Result<String> {
+		self.0.add_version(outside, t, r, k).await
+	}
+	async fn versions(
+		&self,
+		outside: &mut crate::OutsideTx,
+		t: &str,
+		r: &str,
+	) -> Result<Vec<String>> {
+		self.0.versions(outside, t, r).await
+	}
+	async fn disable(&self, outside: &mut crate::OutsideTx, t: &str, v: &str) -> Result<()> {
+		self.0.disable(outside, t, v).await
+	}
+	async fn destroy(&self, outside: &mut crate::OutsideTx, t: &str, v: &str) -> Result<()> {
+		self.0.destroy(outside, t, v).await
+	}
+	async fn delete(&self, outside: &mut crate::OutsideTx, t: &str, r: &str) -> Result<()> {
+		self.0.delete(outside, t, r).await
+	}
+}
 #[async_trait]
 impl Store for Secrets {
 	fn resource(&self, id: Uuid) -> String {
@@ -824,6 +880,53 @@ impl Fixture {
 		);
 		id
 	}
+}
+#[tokio::test]
+async fn oauth_connections_begin_refuses_a_store_without_connection_support() {
+	let mut f = Fixture::new();
+	f.service_mut().store = Arc::new(LegacyStore(f.secrets.clone()));
+	let result = crate::OutsideTx::test_root(async |outside| {
+		f.service
+			.begin(
+				outside,
+				&f.owner,
+				"https://mcp.example/mcp",
+				&["read".into()],
+				None,
+				&mut Lookup,
+				&Url::parse("https://aidash.example/auth/connections/callback").unwrap(),
+				"/settings",
+			)
+			.await
+	})
+	.await;
+	assert!(matches!(result, Err(Error::ConnectionStoreUnavailable)));
+	assert!(f.repo.rows.lock().await.rows.is_empty());
+	assert!(f.secrets.0.lock().unwrap().is_empty());
+	assert_eq!(f.oauth.exchanged.load(Ordering::SeqCst), 0);
+}
+#[tokio::test]
+async fn oauth_connections_discover_the_configured_url_and_store_the_canonical_resource() {
+	let f = Fixture::new();
+	assert!(
+		f.service
+			.probe("https://mcp.example/mcp/")
+			.await
+			.unwrap()
+			.oauth
+	);
+	let begin = f.begin().await;
+	// A server mounted only at `/mcp/` must be probed there, not at `/mcp`.
+	assert_eq!(
+		*f.oauth.probed.lock().unwrap(),
+		["https://mcp.example/mcp/", "https://mcp.example/mcp/"]
+	);
+	assert_eq!(begin.pending.resource, "https://mcp.example/mcp");
+	let rows = f.repo.rows.lock().await;
+	assert_eq!(
+		rows.rows[&begin.pending.connection].resource,
+		"https://mcp.example/mcp"
+	);
 }
 #[tokio::test]
 async fn oauth_connections_use_a_refresh_that_overtook_the_claim() {
@@ -1172,6 +1275,46 @@ async fn oauth_connections_a_failed_registration_keeps_only_a_stored_client_secr
 	}
 }
 
+/// A registration may still commit after its caller failed. Its client secret is
+/// deleted only once the registration lock shows that no row names it.
+#[rstest::rstest]
+#[case::committed_late(false)]
+#[case::never_read(true)]
+#[tokio::test]
+async fn oauth_connections_an_unsettled_registration_keeps_its_client_secret(
+	#[case] unsettled: bool,
+) {
+	let f = Fixture::new();
+	*f.repo.failing_registrations.lock().unwrap() =
+		vec![Registration::Ending, Registration::Ending];
+	f.repo
+		.unsettled_registrations
+		.store(unsettled, Ordering::SeqCst);
+	let begun = crate::OutsideTx::test_root(async |outside| {
+		f.service
+			.begin(
+				outside,
+				&f.owner,
+				"https://mcp.example/mcp/",
+				&["read".into()],
+				None,
+				&mut Lookup,
+				&Url::parse("https://aidash.example/auth/connections/callback").unwrap(),
+				"/settings",
+			)
+			.await
+	})
+	.await;
+	assert!(begun.is_err());
+	let late = f.repo.ending_registration.lock().unwrap().take();
+	let client = late.unwrap_or_else(|| f.repo.clients.lock().unwrap()[0].clone());
+	assert!(
+		f.secrets.0.lock().unwrap()[&client.secret_resource]
+			.1
+			.contains_key(&client.pinned_version)
+	);
+}
+
 /// A grant is revoked upstream only when no connection names it.
 #[rstest::rstest]
 #[case::refused(false, false, 1)]
@@ -1228,6 +1371,36 @@ async fn oauth_connections_revoke_only_a_grant_that_was_not_stored(
 		.unwrap();
 		assert_eq!(versions.len(), usize::from(committed));
 	}
+}
+
+#[tokio::test]
+async fn oauth_connections_recovered_rotation_commits_before_a_second_external_refresh() {
+	let f = Fixture::new();
+	f.connect().await;
+	f.oauth.short_refresh.store(true, Ordering::SeqCst);
+	f.repo.fail_commit.store(true, Ordering::SeqCst);
+	assert!(
+		crate::OutsideTx::test_root(async |outside| f
+			.service
+			.bearer(outside, &f.owner, "https://mcp.example/mcp")
+			.await)
+		.await
+		.is_err()
+	);
+	f.repo.fail_commit.store(true, Ordering::SeqCst);
+	assert!(
+		crate::OutsideTx::test_root(async |outside| f
+			.service
+			.bearer(outside, &f.owner, "https://mcp.example/mcp")
+			.await)
+		.await
+		.is_err()
+	);
+	assert_eq!(
+		f.oauth.refreshed.load(Ordering::SeqCst),
+		1,
+		"a recovered grant needs a durable base before another rotating effect"
+	);
 }
 
 struct ToolLookup {
@@ -1289,6 +1462,38 @@ async fn oauth_connections_tool_reference_bounds_scopes_and_the_exact_resource()
 			usize::from(allowed)
 		);
 	}
+}
+
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn tool_reference_accepts_legacy_and_descriptor_transport(#[case] descriptor: bool) {
+	let f = Fixture::new();
+	let mut lookup = ToolLookup {
+		endpoint: "https://mcp.example/mcp",
+		scopes: vec!["read".into()],
+		descriptor,
+	};
+	let result = crate::OutsideTx::test_root(async |outside| {
+		f.service
+			.begin(
+				outside,
+				&f.owner,
+				"https://mcp.example/mcp",
+				&["read".into()],
+				Some(&ToolRef {
+					id: "tool".into(),
+					version: "1.0.0".into(),
+				}),
+				&mut lookup,
+				&Url::parse("https://aidash.example/auth/connections/callback").unwrap(),
+				"/settings",
+			)
+			.await
+	})
+	.await;
+	assert!(result.is_ok());
 }
 
 #[tokio::test]

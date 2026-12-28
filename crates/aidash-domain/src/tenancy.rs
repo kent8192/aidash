@@ -64,6 +64,13 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn accepts_today_s_identifiers_including_separators() {
+		for name in ["brave-otter-k3m9q2xa", "acme", "a_b", "team:one"] {
+			assert_eq!(TenantName::new(name).unwrap().as_str(), name);
+		}
+	}
+
+	#[test]
 	fn rejects_what_the_identifier_rule_rejects() {
 		for name in ["", "with space", "wild*", &"x".repeat(257)] {
 			assert!(TenantName::new(name).is_err(), "{name:?}");

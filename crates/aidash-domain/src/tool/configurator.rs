@@ -186,4 +186,21 @@ mod tests {
 			assert!(!permits("mine", "POST", path), "{path}");
 		}
 	}
+
+	#[test]
+	fn the_configurator_binds_every_agent_browser_tool() {
+		for name in crate::browser::FORWARDED_TOOLS
+			.iter()
+			.chain([&crate::browser::HANDOVER_TOOL])
+		{
+			assert!(SANDBOX.contains(name), "{name}");
+		}
+		assert_eq!(
+			SANDBOX
+				.iter()
+				.filter(|name| crate::browser::is_browser_tool(name))
+				.count(),
+			crate::browser::FORWARDED_TOOLS.len() + 1
+		);
+	}
 }

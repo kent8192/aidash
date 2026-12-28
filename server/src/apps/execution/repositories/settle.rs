@@ -729,6 +729,25 @@ pub(crate) async fn drain_all(
 	.await
 }
 
+#[cfg(test)]
+pub(crate) async fn drain_all_starting_at_settle(
+	outside: &mut aidash_application::OutsideTx,
+	federation: &crate::federation::Federation,
+	scope: &TenancyScope,
+	card: Uuid,
+) -> Result<Vec<Uuid>> {
+	run_turn_with_start(
+		outside,
+		&federation.store,
+		Some(federation),
+		scope,
+		card,
+		TURN_TIME,
+		QueueKind::Settle.index(),
+	)
+	.await
+}
+
 /// Once only backed-off kinds are left, a turn waits for them within its time.
 /// A sweep's turn ends there instead: the sweep comes back to the Card, and
 /// until then other Cards do not wait behind it.
@@ -2764,6 +2783,84 @@ mod tests {
 		assert_eq!(scheduler.pick_next(now), NextAction::Done);
 	}
 
+	#[test]
+	fn scheduler_rotates_starting_kind_across_turns() {
+		let mut state = SchedulerState::default();
+		let order: Vec<usize> = (0..5).map(|_| state.take_start_kind()).collect();
+		assert_eq!(order, vec![0, 1, 2, 3, 0]);
+
+		let start = Instant::now();
+		let mut turn_from_effect = TurnScheduler::new(1, start, true);
+		assert_eq!(
+			turn_from_effect.pick_next(start),
+			NextAction::Run(QueueKind::Effect)
+		);
+		assert_eq!(
+			turn_from_effect.pick_next(start),
+			NextAction::Run(QueueKind::Intervention)
+		);
+		assert_eq!(
+			turn_from_effect.pick_next(start),
+			NextAction::Run(QueueKind::Judge)
+		);
+		assert_eq!(
+			turn_from_effect.pick_next(start),
+			NextAction::Run(QueueKind::Settle)
+		);
+
+		// Without a Federation the kind that needs one takes no turn.
+		let mut store_only = TurnScheduler::new(QueueKind::Judge.index(), start, false);
+		assert_eq!(
+			store_only.pick_next(start),
+			NextAction::Run(QueueKind::Settle)
+		);
+	}
+
+	#[test]
+	fn deferrals_count_as_tries_and_new_work_wakes_an_idle_kind() {
+		let start = Instant::now();
+		let mut scheduler = TurnScheduler::new(QueueKind::Judge.index(), start, true);
+		scheduler.record_idle(QueueKind::Settle);
+		scheduler.record_idle(QueueKind::Effect);
+		scheduler.record_idle(QueueKind::Intervention);
+		// Setting requests aside needs no backoff, but the turn stays bounded.
+		for _ in 0..PER_KIND_ATTEMPT_CAP {
+			assert_eq!(
+				scheduler.pick_next(start),
+				NextAction::Run(QueueKind::Judge)
+			);
+			scheduler.record_deferral(QueueKind::Judge);
+		}
+		assert_eq!(scheduler.pick_next(start), NextAction::Done);
+		scheduler.wake(QueueKind::Intervention);
+		assert_eq!(
+			scheduler.pick_next(start),
+			NextAction::Run(QueueKind::Intervention)
+		);
+	}
+
+	#[test]
+	fn a_capped_turn_leaves_its_waiting_requests_to_the_next_one() {
+		let card = Uuid::new_v4();
+		let first = Uuid::new_v4();
+		let mut turn = SetAside::resume(card, QueueKind::Judge);
+		assert!(!turn.reached_end(), "nothing was skipped");
+		turn.waits(first);
+		turn.keep();
+
+		let mut other = SetAside::resume(card, QueueKind::Intervention);
+		assert!(other.ids.is_empty(), "each kind has its own requests");
+		assert!(!other.reached_end());
+
+		let mut next = SetAside::resume(card, QueueKind::Judge);
+		assert_eq!(next.ids, BTreeSet::from([first]));
+		assert!(next.reached_end(), "the front was skipped and comes next");
+		next.waits(first);
+		assert!(!next.reached_end(), "one turn passes the queue once");
+		next.keep();
+		assert!(SetAside::resume(card, QueueKind::Judge).ids.is_empty());
+	}
+
 	/// Sixteen requests wait for a slot and the one behind them keeps failing.
 	/// Once a slot is free the front request has to be tried within a bounded
 	/// number of turns.
@@ -2795,5 +2892,67 @@ mod tests {
 			aside.keep();
 		}
 		assert_eq!(front_tried, [0, 2], "the front is tried every second turn");
+	}
+
+	#[test]
+	fn a_failed_request_is_tried_again_in_its_turn() {
+		let card = Uuid::new_v4();
+		let mut turn = SetAside::resume(card, QueueKind::Judge);
+		turn.failed(Uuid::new_v4());
+		assert!(turn.reached_end(), "it goes on at the front");
+		assert!(turn.ids.is_empty());
+		assert!(!turn.reached_end());
+	}
+
+	#[test]
+	fn slow_warning_clock_survives_across_thirty_second_turns() {
+		let mut state = SchedulerState::default();
+		let card = Uuid::new_v4();
+		let t0 = Instant::now();
+		assert_eq!(state.record_waiting(card, QueueKind::Judge, t0), None);
+		// Second 30s turn continues failing without resetting first_waiting_at.
+		let t35 = t0 + Duration::from_secs(35);
+		assert_eq!(state.record_waiting(card, QueueKind::Judge, t35), None);
+		// Crossing 60s emits the warning once and throttles duplicates for another 60s.
+		let t61 = t0 + Duration::from_secs(61);
+		assert_eq!(
+			state.record_waiting(card, QueueKind::Judge, t61),
+			Some(Duration::from_secs(61))
+		);
+		let t90 = t0 + Duration::from_secs(90);
+		assert_eq!(state.record_waiting(card, QueueKind::Judge, t90), None);
+		let t122 = t0 + Duration::from_secs(122);
+		assert_eq!(
+			state.record_waiting(card, QueueKind::Judge, t122),
+			Some(Duration::from_secs(122))
+		);
+		// Clearing on success/idle resets the clock.
+		state.clear_waiting(card, QueueKind::Judge);
+		assert_eq!(state.record_waiting(card, QueueKind::Judge, t122), None);
+	}
+
+	#[test]
+	fn paginate_waiting_cards_advances_cursor_and_wraps_around() {
+		let mut all = BTreeSet::new();
+		for idx in 0..5_u128 {
+			all.insert(("acme".to_owned(), Uuid::from_u128(idx + 1)));
+		}
+		let (page1, cursor1) = paginate_waiting_cards(all.clone(), 2);
+		assert_eq!(
+			page1,
+			vec![
+				("acme".to_owned(), Uuid::from_u128(1)),
+				("acme".to_owned(), Uuid::from_u128(2)),
+			]
+		);
+		assert_eq!(cursor1, Some(("acme".to_owned(), Uuid::from_u128(2))));
+
+		let remaining: BTreeSet<_> = all
+			.into_iter()
+			.filter(|entry| Some(entry) > cursor1.as_ref())
+			.collect();
+		let (page2, cursor2) = paginate_waiting_cards(remaining, 3);
+		assert_eq!(page2.len(), 3);
+		assert_eq!(cursor2, None);
 	}
 }

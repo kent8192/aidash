@@ -126,3 +126,17 @@ impl std::str::FromStr for Digest {
 		Ok(Self(bytes))
 	}
 }
+
+#[cfg(test)]
+mod digest_tests {
+	use super::Digest;
+
+	#[test]
+	fn digest_accepts_only_canonical_sha256_hex() {
+		let value = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+		assert_eq!(value.parse::<Digest>().unwrap().to_string(), value);
+		assert!("../etc/passwd".parse::<Digest>().is_err());
+		assert!(value.to_uppercase().parse::<Digest>().is_err());
+		assert!(value[..63].parse::<Digest>().is_err());
+	}
+}

@@ -11,6 +11,17 @@ const paused = (semantic_reason) => ({
   recovery: { semantic_reason },
 });
 
+test("a Run whose only way on is a follow-up Task cannot be resumed (#127)", () => {
+  for (const reason of [
+    "invalidated",
+    "context_budget",
+    "durable_memory_budget",
+    "embedding_model_not_found",
+  ]) {
+    assert.equal(resumableRun(paused(reason)), false, reason);
+  }
+});
+
 test("a Run whose cause offers a retry of its unchanged Binding can be resumed", () => {
   for (const reason of [
     "pending",

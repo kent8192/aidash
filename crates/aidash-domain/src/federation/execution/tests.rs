@@ -26,6 +26,50 @@ fn only_an_unrequested_semantic_version_is_a_matching_wildcard(
 	fresh.semantic_memory = fresh_version;
 	assert_eq!(fresh.satisfies(&pinned), matches);
 }
+#[rstest]
+#[case("node_id",json!("aidash://other"))]
+#[case("authority_digest",json!("sha256:changed"))]
+#[case("generation",json!({"revision":2}))]
+fn every_pinned_authority_or_provider_change_breaks_matching(
+	inspection: Inspection,
+	#[case] field: &str,
+	#[case] changed: serde_json::Value,
+) {
+	let mut wire = serde_json::to_value(&inspection).unwrap();
+	wire[field] = changed;
+	let fresh: Inspection = serde_json::from_value(wire).unwrap();
+	assert!(!fresh.satisfies(&inspection));
+}
+#[rstest]
+fn pinned_agent_metadata_and_definitions_are_exact(inspection: Inspection) {
+	let mut changed = inspection.clone();
+	changed
+		.agent
+		.description
+		.insert("en".into(), "Changed".into());
+	assert!(!changed.satisfies(&inspection));
+	let mut changed = inspection.clone();
+	changed.definitions.push(Definition {
+		entry: EntityRef {
+			id: "extra".into(),
+			version: "1.0.0".into(),
+		},
+		kind: "agent".into(),
+		digest: "digest".into(),
+		metadata: inspection.agent.clone(),
+	});
+	assert!(!changed.satisfies(&inspection));
+}
+#[rstest]
+fn optional_protocol_extensions_keep_their_legacy_omission(inspection: Inspection) {
+	let wire = serde_json::to_value(&inspection).unwrap();
+	for field in ["generation", "lineage", "semantic_memory"] {
+		assert!(wire.get(field).is_none());
+	}
+	let mut changed = wire;
+	changed["caller_authority"] = json!(true);
+	assert!(serde_json::from_value::<Inspection>(changed).is_err());
+}
 
 #[rstest]
 #[case::origin("registry_deployment", json!("aidash://other"))]
@@ -56,6 +100,13 @@ fn described(inspection: Inspection) -> serde_json::Value {
 	})
 }
 #[rstest]
+fn a_reply_without_a_corpus_digest_is_a_valid_older_protocol_reply(described: serde_json::Value) {
+	let reply = Described::from_value(described.clone()).unwrap();
+	assert_eq!(reply.corpus_digest, None);
+	// The Description parses unchanged and re-serializes without the field.
+	assert_eq!(serde_json::to_value(&reply).unwrap(), described);
+}
+#[rstest]
 fn the_corpus_digest_is_split_from_the_description_it_would_otherwise_change(
 	described: serde_json::Value,
 ) {
@@ -67,6 +118,15 @@ fn the_corpus_digest_is_split_from_the_description_it_would_otherwise_change(
 	// digest must not take part, or every corpus change would revoke the Run.
 	assert_eq!(serde_json::to_value(&reply.description).unwrap(), described);
 	assert_eq!(serde_json::to_value(&reply).unwrap(), wire);
+}
+#[rstest]
+fn a_malformed_digest_or_an_unknown_description_field_is_rejected(described: serde_json::Value) {
+	let mut wrong_type = described.clone();
+	wrong_type["corpus_digest"] = json!(7);
+	assert!(Described::from_value(wrong_type).is_err());
+	let mut unknown = described;
+	unknown["caller_authority"] = json!(true);
+	assert!(Described::from_value(unknown).is_err());
 }
 
 /// The release whose exposure tools an inspection binds.

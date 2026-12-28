@@ -288,3 +288,82 @@ impl Access {
 		Ok(())
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::policy::Resource;
+	use serde_json::json;
+	use std::collections::BTreeSet;
+
+	#[test]
+	fn auxiliary_denials_are_distinct_by_owner_subject_action_resource_revision_and_reason() {
+		let id = Uuid::new_v4();
+		let owner = DecisionOwner::Run(id);
+		let input = Evaluation {
+			subject: "reader".into(),
+			action: "node.administer".into(),
+			resource: Resource {
+				tenant: "acme".into(),
+				kind: "node".into(),
+				id: "primary".into(),
+				attributes: json!({}),
+			},
+			environment: json!({}),
+		};
+		let decision = Decision {
+			allowed: false,
+			reason: "explicit_deny".into(),
+			matched_policies: vec!["private".into()],
+			effective_roles: BTreeSet::new(),
+			revision: 2,
+		};
+		let mut groups = BTreeSet::new();
+		assert!(groups.insert(Key::new(owner, &input, &decision)));
+		assert!(!groups.insert(Key::new(owner, &input, &decision)));
+		assert!(groups.insert(Key::new(DecisionOwner::RemoteGrant(id), &input, &decision)));
+		assert!(groups.insert(Key::new(
+			DecisionOwner::Run(Uuid::new_v4()),
+			&input,
+			&decision
+		)));
+		for changed in [
+			Evaluation {
+				subject: "helper".into(),
+				..input.clone()
+			},
+			Evaluation {
+				action: "node.use".into(),
+				..input.clone()
+			},
+			Evaluation {
+				resource: Resource {
+					id: "other".into(),
+					..input.resource.clone()
+				},
+				..input.clone()
+			},
+			Evaluation {
+				resource: Resource {
+					kind: "thread".into(),
+					..input.resource.clone()
+				},
+				..input.clone()
+			},
+		] {
+			assert!(groups.insert(Key::new(owner, &changed, &decision)));
+		}
+		for changed in [
+			Decision {
+				revision: 3,
+				..decision.clone()
+			},
+			Decision {
+				reason: "no_matching_allow".into(),
+				..decision.clone()
+			},
+		] {
+			assert!(groups.insert(Key::new(owner, &input, &changed)));
+		}
+	}
+}

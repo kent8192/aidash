@@ -397,6 +397,23 @@ mod tests {
 	}
 
 	#[test]
+	fn a_bare_node_name_is_a_node_of_this_deployment() {
+		let deployment = DeploymentId::parse("aidash://local").unwrap();
+		let address = "aidash://local/brave-otter-k3m9q2xa";
+		assert_eq!(
+			node_address(&deployment, address).unwrap().to_string(),
+			address
+		);
+		assert_eq!(
+			node_address(&deployment, "brave-otter-k3m9q2xa")
+				.unwrap()
+				.to_string(),
+			address
+		);
+		assert!(node_address(&deployment, "not a node").is_err());
+	}
+
+	#[test]
 	fn the_creator_subject_is_read_on_the_subnode_node() {
 		let node = "aidash://local/brave-otter-k3m9q2xa";
 		let agent = EntityRef {

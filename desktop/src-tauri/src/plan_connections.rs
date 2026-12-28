@@ -548,6 +548,21 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
+	async fn cancelled_flows_do_not_accumulate_expiration_tasks() {
+		let relay = Relay::default();
+		let runtime = tokio::runtime::Handle::current();
+		let before = runtime.metrics().num_alive_tasks();
+		for _ in 0..32 {
+			let allocated = relay.listen().await.unwrap();
+			relay.cancel(&allocated.id);
+		}
+		for _ in 0..4 {
+			tokio::task::yield_now().await;
+		}
+		assert_eq!(runtime.metrics().num_alive_tasks(), before);
+	}
+
+	#[tokio::test(start_paused = true)]
 	async fn timeout_releases_both_unclaimed_and_active_listeners() {
 		let relay = Relay::default();
 		let idle = relay.listen().await.unwrap();

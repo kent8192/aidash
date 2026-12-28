@@ -131,6 +131,25 @@ async fn run_sweep(repository: &dyn PodUsageRepository, cursor: &mut Cursor) -> 
 	.await
 }
 
+#[tokio::test]
+async fn a_revoked_or_purged_tenant_needs_no_authority_to_deliver_a_complete_allocation() {
+	let repository = repository();
+	run_sweep(&repository, &mut Cursor::default())
+		.await
+		.unwrap();
+	assert_eq!(
+		*repository.calls.lock().unwrap(),
+		["pending", "sink", "ack"]
+	);
+	let events = repository.events.lock().unwrap();
+	assert_eq!(events[0].allocation, Uuid::from_u128(17));
+	assert_eq!(events[0].tenant, "purged-tenant");
+	assert_eq!(events[0].receipt_digest, repository.page.receipts[0].digest);
+	assert_eq!(
+		(events[0].ended_at - events[0].started_at).num_seconds(),
+		181
+	);
+}
 #[rstest::rstest]
 #[case::delivery(true)]
 #[case::acknowledgement(false)]
@@ -227,4 +246,34 @@ async fn altered_receipts_or_journal_identity_loss_are_never_delivered_or_acknow
 		);
 		assert_eq!(*repository.calls.lock().unwrap(), ["pending"], "{mutation}");
 	}
+}
+#[tokio::test]
+async fn unavailable_evidence_remains_operationally_visible() {
+	let mut repository = repository();
+	repository.page.receipts.clear();
+	repository.page.pending_evidence = 1;
+	assert!(
+		run_sweep(&repository, &mut Cursor::default())
+			.await
+			.is_err()
+	);
+	assert_eq!(*repository.calls.lock().unwrap(), ["pending"]);
+}
+
+#[tokio::test]
+async fn last_pages_wrap_and_empty_pages_still_detect_journal_replacement() {
+	let mut repository = repository();
+	repository.page.next_after = Some(Uuid::from_u128(17));
+	let mut cursor = Cursor::default();
+	run_sweep(&repository, &mut cursor).await.unwrap();
+	repository.page.receipts.clear();
+	repository.page.next_after = None;
+	run_sweep(&repository, &mut cursor).await.unwrap();
+	repository.page.instance = Uuid::new_v4();
+	assert!(run_sweep(&repository, &mut cursor).await.is_err());
+	assert_eq!(
+		*repository.after.lock().unwrap(),
+		[None, Some(Uuid::from_u128(17)), None]
+	);
+	assert_eq!(repository.events.lock().unwrap().len(), 1);
 }

@@ -281,6 +281,124 @@ test("administrators force disconnect metadata and edit immutable-issuer clients
   ).not.toContain("write-only-canary");
 });
 
+test("Registry MCP registration bounds scope choices and remains available when Connect is skipped", async ({
+  page,
+}) => {
+  await setup(page, ["registry.create", "secret.use"]);
+  let registered: Record<string, unknown> | null = null;
+  await page.route("**/api/registry", (route) => {
+    registered = route.request().postDataJSON();
+    return route.fulfill({ json: registered });
+  });
+  await page.goto("/registry");
+  await page
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("tool");
+  await dialog.getByLabel("Description", { exact: true }).fill("MCP tool");
+  await dialog
+    .getByLabel("Connection type", { exact: true })
+    .selectOption("mcp");
+  await dialog
+    .getByLabel("Endpoint", { exact: true })
+    .fill("https://mcp.example/mcp");
+  await dialog.getByLabel("MCP tool name", { exact: true }).fill("search");
+  await dialog
+    .getByLabel("Declared OAuth scopes (space separated)")
+    .fill("read admin");
+  await expect(
+    dialog.getByRole("checkbox", { name: "read", exact: true }),
+  ).toBeChecked();
+  await expect(
+    dialog.getByRole("checkbox", { name: "admin", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    dialog.getByRole("checkbox", { name: "write", exact: true }),
+  ).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Skip", exact: true }).click();
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  await expect.poll(() => registered).not.toBeNull();
+  expect(registered).toMatchObject({
+    config: { transport: { transport: "mcp", scopes: ["read", "admin"] } },
+  });
+});
+
+test("Tenant Administrator can disable and re-enable Preinstalled tools in Execution settings", async ({
+  page,
+}) => {
+  let settings = {
+    ...defaultExecutionSettings,
+    disabled_preinstalled_tools: [] as string[],
+    preinstalled_tools: [
+      {
+        id: "aidash.web_request",
+        name: "web_request",
+        description: "Send an HTTP request",
+      },
+      {
+        id: "aidash.preinstalled.exa_search",
+        name: "exa_search",
+        description: "Search the web with Exa",
+      },
+    ],
+  };
+  await setup(page, ["tenant.update"]);
+  await page.route("**/api/tenants/alpha/execution-settings", async (route) => {
+    const request = route.request();
+    if (request.method() === "GET") {
+      return route.fulfill({ json: settings });
+    }
+    if (request.method() === "PUT") {
+      const body = request.postDataJSON() as {
+        lease_recovery_limit: number;
+        disabled_preinstalled_tools?: string[];
+        expected_revision: number;
+      };
+      expect(body.expected_revision).toBe(settings.revision);
+      settings = {
+        ...settings,
+        lease_recovery_limit: body.lease_recovery_limit,
+        disabled_preinstalled_tools: body.disabled_preinstalled_tools ?? [],
+        revision: settings.revision + 1,
+      };
+      return route.fulfill({ json: settings });
+    }
+    return route.fallback();
+  });
+
+  await page.goto("/trust?view=authorization");
+  const executionPanel = panel(page, "Execution settings");
+  const webRequest = executionPanel.getByRole("checkbox", {
+    name: /web_request/,
+  });
+  const exaSearch = executionPanel.getByRole("checkbox", {
+    name: /exa_search/,
+  });
+  await expect(webRequest).toBeChecked();
+  await expect(exaSearch).toBeChecked();
+
+  await webRequest.uncheck();
+  await executionPanel
+    .getByRole("button", { name: "Save", exact: true })
+    .first()
+    .click();
+  await expect(executionPanel.getByRole("status")).toHaveText("Saved.");
+  await expect(webRequest).not.toBeChecked();
+  expect(settings.disabled_preinstalled_tools).toEqual(["aidash.web_request"]);
+
+  await webRequest.check();
+  await executionPanel
+    .getByRole("button", { name: "Save", exact: true })
+    .first()
+    .click();
+  await expect(executionPanel.getByRole("status")).toHaveText("Saved.");
+  await expect(webRequest).toBeChecked();
+  expect(settings.disabled_preinstalled_tools).toEqual([]);
+});
+
 test("Tenant Administrator controls adaptive storage settings within Deployment bounds", async ({
   page,
 }) => {

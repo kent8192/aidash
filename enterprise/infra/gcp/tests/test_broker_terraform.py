@@ -60,6 +60,42 @@ class CredentialBrokerTerraformTests(unittest.TestCase):
     def resources(self, run, kind):
         return [r["values"] for r in self.states[run] if r["type"] == kind]
 
+    def test_broker_sa_and_byok_read_grant_are_owned_exclusively_by_bootstrap(self):
+        for run in ("production", "staging"):
+            self.assertFalse(self.resources(run, "google_service_account"))
+            self.assertFalse(self.resources(run, "google_project_iam_custom_role"))
+            self.assertFalse(self.resources(run, "google_project_iam_member"))
+            # No managed resource in this module may mutate the BYOK project.
+            self.assertFalse([r for r in self.states[run] if r["mode"] == "managed" and r["values"].get("project") == "aidash-byok-fixture"])
+            environment = "production" if run == "production" else "test"
+            account = f"aidash-{environment}-broker@aidash-fixture.iam.gserviceaccount.com"
+            service, = self.resources(run, "google_cloud_run_v2_service")
+            self.assertEqual(service["template"][0]["service_account"], account)
+            # The deploy identity holds an IAM deny on the broker SA's setIamPolicy, so
+            # bootstrap alone binds anything on it (including the deploy actAs grant).
+            self.assertFalse(self.resources(run, "google_service_account_iam_member"))
+
+    def test_tenant_secret_broker_uses_its_own_account_and_both_issuers(self):
+        service, = self.resources("tenant_secrets", "google_cloud_run_v2_service")
+        self.assertEqual(service["name"], "aidash-production-tenant-secret-broker")
+        self.assertEqual(service["template"][0]["service_account"], "aidash-production-tsec@aidash-fixture.iam.gserviceaccount.com")
+        env = {item["name"]: item["value"] for item in service["template"][0]["containers"][0]["env"]}
+        self.assertEqual(env["AIDASH_BROKER_ROLE"], "tenant-secrets")
+        self.assertEqual(env["AIDASH_TENANT_SECRET_PREFIX"], "aidash-production-tsec-")
+        self.assertEqual(env["AIDASH_SECRET_CALL_AUDIENCE"], "production-tsec")
+        self.assertNotIn("AIDASH_CAPABILITY_ISSUER", env)
+        public_keys = json.loads(env["AIDASH_CAPABILITY_PUBLIC_KEYS"])
+        self.assertEqual(public_keys, {
+            "projects/aidash-fixture/locations/us-central1/keyRings/aidash-production-capability/cryptoKeys/capability/cryptoKeyVersions/1": "PUBLIC-KEY-FIXTURE",
+            "projects/aidash-fixture/locations/us-central1/keyRings/aidash-production-capability/cryptoKeys/tenant-secret/cryptoKeyVersions/1": "PUBLIC-KEY-FIXTURE",
+        })
+        self.assertEqual(json.loads(env["AIDASH_SECRET_CALL_ISSUERS"]), {
+            "projects/aidash-fixture/locations/us-central1/keyRings/aidash-production-capability/cryptoKeys/capability/cryptoKeyVersions/1": "aidash-worker",
+            "projects/aidash-fixture/locations/us-central1/keyRings/aidash-production-capability/cryptoKeys/tenant-secret/cryptoKeyVersions/1": "aidash-server",
+        })
+        self.assertEqual(set(json.loads(env["AIDASH_SECRET_CALL_ISSUERS"])), set(public_keys))
+        self.assertFalse(self.resources("tenant_secrets", "google_kms_crypto_key_iam_member"))
+
     def test_bootstrap_broker_bindings_are_the_only_byok_payload_accessors(self):
         for run, environments in (("broker_environments", ("develop", "test")), ("production_broker_bootstrap", ("production",))):
             with self.subTest(profile=run):
@@ -86,6 +122,16 @@ class CredentialBrokerTerraformTests(unittest.TestCase):
             "google_service_account.broker[", "google_service_account.tenant_secret_broker[",
             "google_project_iam_member.byok_broker_read[", "google_project_iam_member.byok_tenant_secret_broker_read[",
         ))])
+
+    def test_bootstrap_deploy_can_read_public_keys_without_a_signing_grant(self):
+        resources = self.bootstrap_states["broker_environments"]
+        keys = {r["values"]["id"] for r in resources if r["type"] == "google_kms_crypto_key"}
+        grants = [r["values"] for r in resources if r["type"] == "google_kms_crypto_key_iam_member"]
+        self.assertEqual(len(grants), 4)
+        self.assertEqual({grant["crypto_key_id"] for grant in grants}, keys)
+        self.assertTrue(all(grant["role"] == "roles/cloudkms.publicKeyViewer" and grant["member"] == "serviceAccount:aidash-deploy@aidash-fixture.iam.gserviceaccount.com" for grant in grants))
+        disabled = self.bootstrap_states["brokers_opt_in_only"]
+        self.assertFalse([r for r in disabled if r["type"] == "google_kms_crypto_key_iam_member"])
 
     def test_runtime_has_only_key_scoped_signing_and_no_broker_role(self):
         for run in ("production", "staging"):
@@ -115,6 +161,52 @@ class CredentialBrokerTerraformTests(unittest.TestCase):
         permanent = [r for r in self.lifecycle_plans["bootstrap_after_retirement_plan"] if r["type"] in material]
         self.assertEqual({r["type"] for r in permanent}, {"google_kms_key_ring", "google_kms_crypto_key"})
         self.assertTrue(all(r["change"]["actions"] == ["no-op"] for r in permanent))
+
+    def test_internal_ingress_uses_capability_auth_and_injected_public_keys(self):
+        for run in ("production", "staging"):
+            service, = self.resources(run, "google_cloud_run_v2_service")
+            self.assertEqual(service["ingress"], "INGRESS_TRAFFIC_INTERNAL_ONLY")
+            self.assertTrue(service["invoker_iam_disabled"])
+            template, = service["template"]
+            self.assertEqual(template["timeout"], "3600s")
+            self.assertEqual(template["scaling"][0]["max_instance_count"], 10)
+            self.assertEqual(template["scaling"][0]["min_instance_count"], 1 if run == "production" else 0)
+            self.assertFalse(template["vpc_access"])
+            env = {v["name"]: v["value"] for v in template["containers"][0]["env"]}
+            self.assertEqual(env["AIDASH_BROKER_TIMEOUT_SECS"], "3570")
+            keys = json.loads(env["AIDASH_CAPABILITY_PUBLIC_KEYS"])
+            self.assertEqual(list(keys.values()), ["PUBLIC-KEY-FIXTURE"])
+            self.assertTrue(next(iter(keys)).endswith("/cryptoKeyVersions/1"))
+
+    def test_managed_rotation_updates_service_without_replacing_key_material(self):
+        changes = self.lifecycle_plans["broker_rotation_plan"]
+        material = {"google_kms_key_ring", "google_kms_crypto_key", "google_kms_crypto_key_version"}
+        self.assertFalse([r for r in changes if r["mode"] == "managed" and r["type"] in material])
+        services = [r for r in changes if r["type"] == "google_cloud_run_v2_service"]
+        self.assertEqual(len(services), 2)
+        self.assertEqual({tuple(r["change"]["actions"]) for r in services}, {("update",)})
+        signers = [r for r in changes if r["type"] == "google_kms_crypto_key_iam_member"]
+        self.assertTrue(signers)
+        self.assertEqual({tuple(r["change"]["actions"]) for r in signers}, {("no-op",)})
+        worker_key = "projects/aidash-fixture/locations/us-central1/keyRings/aidash-test-capability/cryptoKeys/capability"
+        server_key = "projects/aidash-fixture/locations/us-central1/keyRings/aidash-test-capability/cryptoKeys/tenant-secret"
+        by_name = {}
+        for service in services:
+            env = {item["name"]: item["value"] for item in service["change"]["after"]["template"][0]["containers"][0]["env"]}
+            by_name[service["address"]] = json.loads(env["AIDASH_CAPABILITY_PUBLIC_KEYS"])
+        self.assertEqual(by_name['module.credential_broker["test"].google_cloud_run_v2_service.broker[0]'], {
+            f"{worker_key}/cryptoKeyVersions/1": "fixture-public-key",
+            f"{worker_key}/cryptoKeyVersions/2": "fixture-public-key-2",
+        })
+        self.assertEqual(by_name['module.tenant_secret_broker["test"].google_cloud_run_v2_service.broker[0]'], {
+            f"{server_key}/cryptoKeyVersions/1": "fixture-public-key",
+            f"{worker_key}/cryptoKeyVersions/1": "fixture-public-key",
+            f"{worker_key}/cryptoKeyVersions/2": "fixture-public-key-2",
+        })
+
+    def test_pr_and_disabled_environments_have_no_broker_or_accessor(self):
+        for run in ("pr", "disabled"):
+            self.assertFalse([r for r in self.states[run] if r["mode"] == "managed"])
 
 
 if __name__ == "__main__":

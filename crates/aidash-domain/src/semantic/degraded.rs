@@ -115,6 +115,29 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn the_marker_round_trips_and_other_statuses_are_not_degraded() {
+		let envelope =
+			json!({"thread":marker(OutageCause::VectorBackend),"memory":{"status":"disabled"}});
+		assert_eq!(
+			envelope["thread"],
+			json!({"status":"unavailable","cause":"vector_backend"})
+		);
+		assert_eq!(degraded(&envelope), Some(OutageCause::VectorBackend));
+		assert_eq!(
+			degraded(&marker(OutageCause::EmbeddingProvider)),
+			Some(OutageCause::EmbeddingProvider)
+		);
+		for thread in [
+			json!(null),
+			json!({"status":"no_space"}),
+			json!({"status":"unavailable","cause":"missing_points"}),
+			json!({"matches":[]}),
+		] {
+			assert_eq!(degraded(&json!({"thread":thread})), None);
+		}
+	}
+
+	#[test]
 	fn a_partial_result_holds_reads_to_recheck_and_the_marker_holds_none() {
 		let result = json!({"thread_id":"w","index_revision":1,"matches":[{"text":"x"}]});
 		assert!(holds_reads(&result));

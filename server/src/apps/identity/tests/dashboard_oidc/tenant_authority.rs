@@ -500,6 +500,76 @@ async fn a_member_issues_credentials_for_itself_that_end_with_its_mapping(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn active_self_issued_credentials_are_bounded_independently_of_history(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	use aidash_server::apps::identity::models::AuthorizationCredential;
+	use reinhardt::db::orm::Model;
+	let t = Team::new(runtime).await;
+	let active_id = Uuid::new_v4();
+	let mapping = Team::mapping(&t.bob_context).parse::<Uuid>().unwrap();
+	t.d.federation
+		.store
+		.pool
+		.atomic(&aidash_application::tenancy::TEST_FIXTURE, async |tx| {
+			let now = chrono::Utc::now();
+			for n in 0_u32..202 {
+				let entropy = Uuid::new_v4();
+				let row = AuthorizationCredential::build()
+					.id(if n == 0 { active_id } else { Uuid::new_v4() })
+					.tenant(t.tenant.clone())
+					.subject("bob")
+					.token_hash(entropy.as_bytes().repeat(2))
+					.created_at(now - chrono::Duration::hours(if n == 0 { 2 } else { 1 }))
+					.expires_at(if n > 0 && n.is_multiple_of(2) {
+						now - chrono::Duration::minutes(30)
+					} else {
+						now + chrono::Duration::hours(1)
+					})
+					.revoked_at(if n.is_multiple_of(2) {
+						None
+					} else {
+						Some(now - chrono::Duration::minutes(10))
+					})
+					.issued_by("history-fixture")
+					.mapping_id(Some(mapping))
+					.end_reason(None)
+					.parent_id(None)
+					.finish();
+				AuthorizationCredential::objects()
+					.create_with_conn(tx, &row)
+					.await?;
+			}
+			Ok(())
+		})
+		.await
+		.unwrap();
+	let (status, history) = t.bob("GET", "/credentials?mine=true", Value::Null).await;
+	assert_eq!(status, 200, "{history}");
+	assert_eq!(history.as_array().unwrap().len(), 200);
+	assert!(
+		history
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|row| row["id"] != json!(active_id))
+	);
+	let (status, active) = t
+		.bob("GET", "/credentials?mine=true&active=true", Value::Null)
+		.await;
+	assert_eq!(status, 200, "{active}");
+	assert_eq!(active.as_array().unwrap().len(), 1);
+	assert_eq!(active[0]["id"], json!(active_id));
+	let (status, page) = t
+		.bob("GET", "/credentials?mine=true&offset=200", Value::Null)
+		.await;
+	assert_eq!(status, 200, "{page}");
+	assert_eq!(page.as_array().unwrap().len(), 2);
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn tenant_owned_credential_may_issue_independent_credentials_under_policy(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
@@ -727,6 +797,60 @@ async fn tenant_credential_maximum_shortens_existing_credentials(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn a_tenant_maximum_shortens_credentials_issued_under_a_higher_deployment_maximum(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let (status, body) = t
+		.replace(|bundle| {
+			bundle["subjects"]["ci"] =
+				json!({"kind":"service", "node": t.node,"groups":["members"]});
+		})
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let (status, issued) = t
+		.alice("POST", "/credentials", json!({"subject":"ci"}))
+		.await;
+	assert_eq!(status, 200, "{issued}");
+	let id = Uuid::parse_str(issued["credential"]["id"].as_str().unwrap()).unwrap();
+	// Issued while the Deployment allowed 200 days; the Deployment's 90 days is
+	// already below it, so the Tenant's 90 days is no lower than what it reads.
+	sqlx::query(
+		"UPDATE authorization_credentials SET expires_at = created_at + interval '200 days' WHERE id = $1",
+	)
+	.bind(id)
+	.execute(t.d.federation.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let (status, body) =
+		t.d.as_person(
+			&t.alice,
+			"PUT",
+			&format!("/api/tenants/{}/credential-maximum", t.tenant),
+			Some(&t.alice_context),
+			json!({"seconds": 90 * 86400}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let (status, listed) = t.alice("GET", "/credentials", Value::Null).await;
+	assert_eq!(status, 200, "{listed}");
+	let row = listed
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|row| row["id"] == issued["credential"]["id"])
+		.unwrap();
+	assert_eq!(row["end_reason"], "lowered_maximum");
+	let created =
+		chrono::DateTime::parse_from_rfc3339(row["created_at"].as_str().unwrap()).unwrap();
+	let expires =
+		chrono::DateTime::parse_from_rfc3339(row["expires_at"].as_str().unwrap()).unwrap();
+	assert_eq!((expires - created).num_seconds(), 90 * 86400);
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn an_administrator_issues_credentials_only_for_subjects_no_person_was_mapped_to(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
@@ -856,6 +980,84 @@ async fn a_peer_mapping_binds_only_a_credential_its_author_could_issue(
 			.await;
 	assert_eq!(status, 403, "{body}");
 	t.finish().await;
+}
+
+/// A mapped subject's discovery of a Node in another Tenant of this Deployment
+/// runs the receiver's scoped discovery in this process, under the sender's
+/// own stack (#645). It completes on a debug build's worker stack whatever
+/// `RUST_MIN_STACK` the test run sets.
+#[rstest::rstest]
+fn a_mapped_subject_discovers_another_tenants_node_on_the_worker_stack(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let discovery = async move {
+		let t = Team::new(runtime).await;
+		let (remote_person, remote_tenant, remote_context, remote) =
+			t.d.nodes_tenant("Remote").await;
+		let receiving =
+			t.d.default_node(&t.alice, &t.alice_context, &t.tenant)
+				.await;
+		let address = t.d.address_of(&t.alice, &t.alice_context, &t.tenant).await;
+		t.d.accepts(&t.alice, &t.alice_context, &t.tenant, &remote)
+			.await;
+		t.d.accepts(&remote_person, &remote_context, &remote_tenant, &address)
+			.await;
+		let (status, body) = t
+			.replace(|bundle| {
+				bundle["subjects"]["ci"] =
+					json!({"kind":"service","node":receiving,"groups":["members"]});
+				bundle["policies"].as_array_mut().unwrap().push(json!({
+					"id":"ci-discovers","effect":"allow","subjects":{"ids":["ci"]},
+					"actions":["federation.discover","agent.execute"],"resources":{"kinds":["*"]}
+				}));
+			})
+			.await;
+		assert_eq!(status, 200, "{body}");
+		let (_, service) = t
+			.alice("POST", "/credentials", json!({"subject":"ci"}))
+			.await;
+		let (status, body) = t
+			.alice(
+				"POST",
+				"/peer-mappings",
+				json!({"node":receiving,"source_node":remote,"source_subject":"agent",
+					"credential_id":service["credential"]["id"],"enabled":true,
+					"expected_revision":0}),
+			)
+			.await;
+		assert_eq!(status, 200, "{body}");
+		let sender = aidash_domain::federation::route::Sender {
+			tenant: aidash_domain::tenancy::TenantName::new(&remote_tenant).unwrap(),
+			node: None,
+			subject: Some("agent".into()),
+		};
+
+		let discovered =
+			t.d.federation
+				.request::<Value>(
+					&sender,
+					&address,
+					reqwest::Method::POST,
+					"/scoped/discover",
+					Some(&json!({"search":{}})),
+				)
+				.await;
+
+		assert!(discovered.is_ok(), "{discovered:?}");
+		t.finish().await;
+	};
+	std::thread::Builder::new()
+		.stack_size(aidash_server::bootstrap::management::DEBUG_WORKER_STACK_BYTES)
+		.spawn(move || {
+			tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(discovery)
+		})
+		.unwrap()
+		.join()
+		.unwrap();
 }
 
 #[rstest::rstest]
@@ -1399,6 +1601,68 @@ async fn invitation_waits_when_tenant_issuer_loses_approval_authority(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn invitation_uses_another_current_mapping_of_its_issuer(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let holder = t.d.person("alternate-issuer-holder").await;
+	let path = format!("/api/tenants/{}/invitations", t.tenant);
+	let (status, invitation) =
+		t.d.as_person(&t.alice, "POST", &path, Some(&t.alice_context), json!({}))
+			.await;
+	assert_eq!(status, 201, "{invitation}");
+	let (status, body) = t
+		.replace(|bundle| {
+			bundle["subjects"]["alternate-owner"] = bundle["subjects"]["owner"].clone();
+		})
+		.await;
+	assert_eq!(status, 200, "{body}");
+
+	// Give the same External Identity a second Mapping, then retire the one
+	// used when the link was issued. Its other Mapping still may approve.
+	let original = Uuid::parse_str(Team::mapping(&t.alice_context)).unwrap();
+	let credential = Uuid::new_v4();
+	let mapping = Uuid::new_v4();
+	let pool = t.d.federation.store.pool.fixture_driver();
+	sqlx::query("INSERT INTO authorization_credentials (id, tenant, subject, token_hash, created_at, expires_at, revoked_at, issued_by, mapping_id) SELECT $1, tenant, 'alternate-owner', $2, created_at, expires_at, NULL, issued_by, NULL FROM authorization_credentials WHERE id = (SELECT credential_id FROM dashboard_mappings WHERE id = $3)")
+		.bind(credential).bind(Sha256::digest(Uuid::new_v4().as_bytes()).to_vec()).bind(original).execute(pool).await.unwrap();
+	sqlx::query("INSERT INTO dashboard_mappings (id, identity_id, tenant, subject, credential_id, enabled, revision) SELECT $1, identity_id, tenant, 'alternate-owner', $2, true, 1 FROM dashboard_mappings WHERE id = $3")
+		.bind(mapping).bind(credential).bind(original).execute(pool).await.unwrap();
+	sqlx::query("UPDATE dashboard_mappings SET enabled = false WHERE id = $1")
+		.bind(original)
+		.execute(pool)
+		.await
+		.unwrap();
+	let (status, registration) =
+		t.d.as_person(
+			&holder,
+			"POST",
+			"/auth/invitations/redeem",
+			None,
+			json!({"tenant":t.tenant,"secret":invitation["secret"]}),
+		)
+		.await;
+	assert_eq!(status, 200, "{registration}");
+	assert_eq!(registration["status"], "approved");
+	let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM dashboard_administration_history WHERE action = 'registration.approve' AND registration_id = $1 AND actor_identity_id = $2 AND actor_mapping_id = $3")
+		.bind(Uuid::parse_str(registration["id"].as_str().unwrap()).unwrap()).bind(t.alice.identity).bind(mapping).fetch_one(pool).await.unwrap();
+	assert_eq!(recorded, 1);
+	// The allowed check of a direct join is kept with its approval.
+	let allowed =
+		t.d.count(&format!(
+			"SELECT count(*) FROM authorization_decisions WHERE tenant = '{}' \
+			 AND action = 'registration.approve' AND resource_id = '{}' \
+			 AND (decision->>'allowed')::boolean",
+			t.tenant,
+			registration["id"].as_str().unwrap()
+		))
+		.await;
+	assert_eq!(allowed, 1);
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn invitation_waits_when_proposed_group_is_no_longer_assignable(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
@@ -1646,6 +1910,107 @@ async fn node_instructions_follow_the_node_read_policy(
 		t.d.as_person(&t.bob, "GET", &path, Some(&t.bob_context), Value::Null)
 			.await;
 	assert_eq!(status, 403, "{hidden}");
+}
+
+/// A Tenant's Lease Recovery limit (#1009): every member reads it, 5 by
+/// default; only an administrator's browser session sets it, from 1 to 20.
+#[rstest::rstest]
+#[tokio::test]
+async fn execution_settings_set_the_lease_recovery_limit(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let path = format!("/api/tenants/{}/execution-settings", t.tenant);
+	let (status, defaults) =
+		t.d.as_person(&t.bob, "GET", &path, Some(&t.bob_context), Value::Null)
+			.await;
+	assert_eq!(status, 200, "{defaults}");
+	assert_eq!(defaults["lease_recovery_limit"], 5);
+	assert_eq!(defaults["revision"], 0);
+	assert_eq!(defaults["task_pod"]["capacity"]["cpu_millis"], 1000);
+	assert_eq!(defaults["task_pod"]["cpu_source"], "built_in");
+	assert_eq!(
+		defaults["task_pod"]["capacity"]["storage_bytes"],
+		20_u64 << 30
+	);
+	assert_eq!(defaults["task_pod"]["start_storage_bytes"], 2_u64 << 30);
+	assert_eq!(defaults["task_pod"]["floor_storage_bytes"], 1_u64 << 30);
+	assert_eq!(defaults["task_pod"]["adaptive_storage"], true);
+	assert_eq!(defaults["task_pod"]["start_storage_source"], "built_in");
+	assert_eq!(defaults["task_pod"]["floor_storage_source"], "built_in");
+	assert_eq!(defaults["task_pod"]["adaptive_storage_source"], "built_in");
+	assert_eq!(defaults["disabled_preinstalled_tools"], json!([]));
+	let (status, denied) =
+		t.d.as_person(
+			&t.bob,
+			"PUT",
+			&path,
+			Some(&t.bob_context),
+			json!({"lease_recovery_limit":2,"expected_revision":0,"task_pod":{"storage_bytes":8_u64 << 30},"disabled_preinstalled_tools":["aidash.web_request"]}),
+		)
+		.await;
+	assert_eq!(status, 403, "{denied}");
+	for limit in [0, 21] {
+		let (status, invalid) =
+			t.d.as_person(
+				&t.alice,
+				"PUT",
+				&path,
+				Some(&t.alice_context),
+				json!({"lease_recovery_limit":limit,"expected_revision":0}),
+			)
+			.await;
+		assert_eq!(status, 400, "{limit}: {invalid}");
+	}
+	let (status, saved) =
+		t.d.as_person(
+			&t.alice,
+			"PUT",
+			&path,
+			Some(&t.alice_context),
+			json!({"lease_recovery_limit":2,"expected_revision":0,"task_pod":{"storage_bytes":8_u64 << 30},"disabled_preinstalled_tools":["aidash.web_request"]}),
+		)
+		.await;
+	assert_eq!(status, 200, "{saved}");
+	assert_eq!(saved["lease_recovery_limit"], 2);
+	assert_eq!(saved["revision"], 1);
+	assert_eq!(saved["task_pod"]["capacity"]["storage_bytes"], 8_u64 << 30);
+	assert_eq!(saved["task_pod"]["storage_source"], "tenant");
+	assert_eq!(saved["task_pod"]["memory_source"], "built_in");
+	assert_eq!(
+		saved["disabled_preinstalled_tools"],
+		json!(["aidash.web_request"])
+	);
+	let (status, stale) =
+		t.d.as_person(
+			&t.alice,
+			"PUT",
+			&path,
+			Some(&t.alice_context),
+			json!({"lease_recovery_limit":3,"expected_revision":0}),
+		)
+		.await;
+	assert_eq!(status, 409, "{stale}");
+	aidash_server::database::test_root(async |outside| {
+		t.d.federation
+			.registry
+			.seed(
+				outside,
+				&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let (status, read) =
+		t.d.as_person(&t.bob, "GET", &path, Some(&t.bob_context), Value::Null)
+			.await;
+	assert_eq!(status, 200, "{read}");
+	assert_eq!(read["lease_recovery_limit"], 2);
+	assert_eq!(
+		read["disabled_preinstalled_tools"],
+		json!(["aidash.web_request"])
+	);
 }
 
 #[rstest::rstest]
@@ -3612,6 +3977,232 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 			Position::Conductor
 		))
 	);
+	t.finish().await;
+}
+
+/// Run the Configurator routes with a separate worker login and reload the
+/// settings through the server connection (#2285).
+#[rstest::rstest]
+#[tokio::test]
+async fn configurator_executes_tenant_settings_and_overview_under_aidash_worker(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	use aidash_server::{
+		federation::{Federation, Home},
+		registry::{Entry, Registry},
+		store::Store,
+		tool::{ToolContext, builtins},
+	};
+	use reinhardt::Injectable;
+
+	let t = Box::pin(Team::new(runtime)).await;
+	let server_f = Federation::inject(&t.d.app.context).await.unwrap();
+	let tenant_name = aidash_domain::tenancy::TenantName::new(&t.tenant).unwrap();
+	let model_entry: Entry = serde_json::from_value(json!({
+		"id":"worker-config-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Worker config model"},"description":{"en":"Fixture model"},
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1",
+			"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
+	}))
+	.unwrap();
+	crate::common::register_entry(&server_f.registry, &tenant_name, model_entry).await;
+
+	let seeded = Box::pin(configurator_context(&t, &t.alice, &t.alice_context)).await;
+	let worker_url = common::with_login(&t.d.url, "aidash_worker");
+	let worker_pool = aidash_server::database::runtime::connect(&worker_url, 10)
+		.await
+		.unwrap()
+		.into_postgres()
+		.unwrap();
+	assert_eq!(
+		sqlx::query_scalar::<_, String>("SELECT current_user::text")
+			.fetch_one(&worker_pool)
+			.await
+			.unwrap(),
+		"aidash_worker"
+	);
+	let mut worker_store = Store::from_pool(worker_pool, server_f.config.deployment.clone())
+		.await
+		.unwrap()
+		.with_dashboard_policy(server_f.config.dashboard_policy())
+		.with_cache_salt(server_f.store.cache_salt.clone())
+		.with_data_protection_floor(server_f.store.data_protection_floor)
+		.with_offering(server_f.store.offering);
+	worker_store.capabilities = server_f.store.capabilities.clone();
+	worker_store.keyless = server_f.store.keyless.clone();
+	worker_store.schedule_tier = server_f.config.tier_limits.clone();
+	let worker_registry =
+		Registry::new(worker_store.pool.clone(), &worker_store.deployment).unwrap();
+	let mut worker_raw = server_f.clone();
+	worker_raw.config.database_url = worker_url;
+	worker_raw.store = worker_store;
+	worker_raw.registry = worker_registry;
+	super::super::personal_credentials::configure(&mut worker_raw).await;
+	let oauth = Arc::new(aidash_integrations::oauth::McpOAuth::for_test().unwrap());
+	aidash_server::bootstrap::configure_oauth_connections(
+		&mut worker_raw.store,
+		Some((oauth.clone(), oauth)),
+		&serde_json::from_value(json!({})).unwrap(),
+		aidash_server::bootstrap::ProcessRole::Worker,
+	)
+	.unwrap();
+	let worker_app = common::application(worker_raw).await;
+	let worker_f = Federation::inject(&worker_app.context).await.unwrap();
+	let context = ToolContext {
+		home: Home::new(worker_f.clone(), seeded.run.clone()),
+		store: worker_f.store.clone(),
+		run: seeded.run,
+		scope: seeded.scope,
+	};
+
+	let tools = builtins();
+	let invoke = |tool: &'static str, args: Value, key: &'static str| {
+		let context = &context;
+		let tools = &tools;
+		Box::pin(async move {
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| tools[tool].invoke(outside, context, args, key).await,
+			))
+			.await
+		})
+	};
+
+	let overview = invoke("tenant_overview", json!({}), "overview-initial")
+		.await
+		.unwrap();
+	let help = overview["configurator"]["agent_groups"].as_str().unwrap();
+	for term in [
+		"root_groups",
+		"catalog_approve",
+		"members",
+		"assignable",
+		"no groups",
+	] {
+		assert!(help.contains(term), "Missing {term} in {help}");
+	}
+	for section in [
+		"nodes",
+		"members",
+		"catalog",
+		"connections",
+		"providers",
+		"budgets",
+		"approval",
+	] {
+		assert!(
+			overview
+				.get(section)
+				.is_some_and(|value| value.get("error").is_none()),
+			"tenant_overview.{section} failed under aidash_worker: {}",
+			overview[section]
+		);
+	}
+	assert!(
+		overview["members"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|member| member["subject"] == "owner")
+	);
+
+	let model_ref = json!({"id":"worker-config-model","version":"1.0.0"});
+	for (setting, body) in [
+		(
+			"conductor-model",
+			json!({"task_model": {"model": model_ref}}),
+		),
+		("goal-judge-model", json!({"model": model_ref})),
+		("time-zone", json!({"time_zone": "Asia/Tokyo"})),
+		("label", json!({"label": "Worker Configured"})),
+		("credential-maximum", json!({"seconds": 7200})),
+	] {
+		invoke(
+			"aidash_api",
+			json!({
+				"method": "PUT",
+				"path": format!("/api/tenants/{}/{setting}", t.tenant),
+				"body": body,
+			}),
+			setting,
+		)
+		.await
+		.unwrap_or_else(|error| panic!("{setting}: {error:?}"));
+	}
+	let instructions = invoke(
+		"tenant_instructions_set",
+		json!({"text": "Use the shared policy.", "expected_revision": 0}),
+		"instructions",
+	)
+	.await
+	.unwrap();
+	assert_eq!(instructions["revision"], 1);
+
+	let scope = aidash_application::tenancy::TenancyScope::tenant(&t.tenant).unwrap();
+	let mut tx = server_f.store.pool.begin(&scope).await.unwrap();
+	let saved: Value = aidash_server::database::native::query_scalar(
+		"SELECT jsonb_build_array(conductor_model->'model', goal_judge_model,
+			 default_time_zone, label, credential_max_seconds) FROM tenants WHERE name = $1",
+	)
+	.bind(&t.tenant)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(
+		saved,
+		json!([
+			model_ref,
+			model_ref,
+			"Asia/Tokyo",
+			"Worker Configured",
+			7200
+		])
+	);
+	tx.rollback().await.unwrap();
+
+	// A worker cannot shorten credentials owned by another Cell.
+	let mut tx = server_f.store.pool.begin(&scope).await.unwrap();
+	aidash_server::database::native::query(
+		"INSERT INTO public.cell_node_copies (node, tenant, move_key, phase) \
+			 VALUES ($1, $2, 'retired-test', 'retired')",
+	)
+	.bind(&t.node)
+	.bind(&t.tenant)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let fenced_max = invoke(
+		"aidash_api",
+		json!({
+			"method": "PUT",
+			"path": format!("/api/tenants/{}/credential-maximum", t.tenant),
+			"body": {"seconds": 3600}
+		}),
+		"retired-credential-maximum",
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		refusal_words(&fenced_max).contains("409"),
+		"expected retired credential maximum refusal, got: {fenced_max}"
+	);
+
+	let mut cleanup = server_f.store.pool.begin(&scope).await.unwrap();
+	aidash_server::database::native::query(
+		"DELETE FROM public.cell_node_copies WHERE tenant = $1 AND node = $2",
+	)
+	.bind(&t.tenant)
+	.bind(&t.node)
+	.execute(&mut *cleanup)
+	.await
+	.unwrap();
+	cleanup.commit().await.unwrap();
+
+	worker_f.store.control_pool.close().await;
+	worker_f.store.pool.close().await;
+	drop(worker_app);
 	t.finish().await;
 }
 

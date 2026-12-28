@@ -37,3 +37,12 @@ fn destinations_that_can_leave_the_origin_are_refused(#[case] value: &str) {
 	// Act / Assert
 	assert!(return_path(Some(value)).is_err());
 }
+
+#[rstest]
+fn overlong_destinations_are_refused() {
+	// Arrange
+	let value = format!("/{}", "a".repeat(1024));
+
+	// Act / Assert
+	assert!(return_path(Some(&value)).is_err());
+}

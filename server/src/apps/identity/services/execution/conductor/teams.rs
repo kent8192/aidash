@@ -5516,6 +5516,48 @@ mod tests {
 	}
 
 	#[test]
+	fn topology_replays_only_new_memberships_in_the_current_links() {
+		let mut saved = make_saved(queue_with_external_expert_doc());
+		let (old, new, link) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+		saved.runtime.links.insert("out".into(), link);
+		saved.runtime.members.insert(
+			"collector".into(),
+			make_member(Uuid::new_v4(), old, "collector", "1"),
+		);
+		saved.runtime.members.insert(
+			"expert".into(),
+			make_member(Uuid::new_v4(), new, "expert", "1"),
+		);
+		let before = link_memberships(&saved);
+		assert_eq!(before, BTreeSet::from([(old, link)]));
+		saved
+			.document
+			.threads
+			.iter_mut()
+			.find(|t| t.id == "out")
+			.unwrap()
+			.participants
+			.push("expert".into());
+		assert_eq!(
+			link_memberships(&saved)
+				.difference(&before)
+				.copied()
+				.collect::<Vec<_>>(),
+			[(new, link)]
+		);
+		saved.runtime.members.remove("expert");
+		assert_eq!(link_memberships(&saved), before);
+	}
+
+	#[test]
+	fn admission_retry_preserves_the_request_id_only_for_the_same_run_and_operation() {
+		let run = Uuid::new_v4();
+		let first = ask_request_id(run, "operation");
+		assert_eq!(first, ask_request_id(run, "operation"));
+		assert_ne!(first, ask_request_id(run, "next"));
+		assert_ne!(first, ask_request_id(Uuid::new_v4(), "operation"));
+	}
+	#[test]
 	fn find_external_item_request_prefers_item_link_and_disambiguates_multiple_requests() {
 		let doc = queue_with_external_expert_doc();
 		let mut state = make_saved(doc.clone());
@@ -5748,6 +5790,20 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn append_exchange_summary_preserves_exchanged_attachment_ids() {
+		let file_id = Uuid::new_v4();
+		let key = "team-notice:run:k:0:files";
+		let expected_id = ChannelAttachment::exchanged_id(file_id, key);
+		let file = attachment(file_id);
+		let mut content = String::from("Reply text");
+		append_exchange_summary(&mut content, &[file], key);
+		assert!(content.contains("Aidash notice [thread_attachments]"));
+		assert!(content.contains(&format!("\"attachment\":\"{expected_id}\"")));
+		assert!(content.contains("\"sha256\":\"deadbeef\""));
+		assert!(content.contains("\"bytes\":256"));
+	}
+
 	fn joined_team(request: Option<&str>, target: Value) -> (Saved, Topology) {
 		let entry = if request.is_some() { "lead" } else { "hub" };
 		let link = |from: &str, to: &str, ask: bool| {
@@ -5840,6 +5896,114 @@ mod tests {
 	}
 
 	#[test]
+	fn an_earlier_return_keeps_its_own_files_until_the_last_answer() {
+		let (mut saved, doc) = joined_team(
+			Some("req-1"),
+			json!({"id": "ext", "agent": "worker@1.0.0", "why": "Answers"}),
+		);
+		let original = DeferredExchange {
+			author: Uuid::new_v4(),
+			receiver: Uuid::new_v4(),
+			link: Uuid::new_v4(),
+			source: Uuid::new_v4(),
+			exchange: Uuid::new_v4(),
+			attachments: vec![Uuid::new_v4()],
+		};
+		let work = &mut saved.runtime.work;
+		let early = work.answer_request(&doc, "left", "req-1", "same").unwrap();
+		assert!(early.is_empty());
+		assert!(work.defer_exchange("lead", 0, true, &original));
+		let mut last = work.answer_request(&doc, "right", "req-1", "same").unwrap();
+		assert_eq!(last.len(), 1);
+		let key = "team-notice:run:return:0";
+		let parts = by_request(&saved, last.remove(0), key);
+		let files = [attachment(Uuid::new_v4())];
+		let late = Uuid::new_v4();
+		assert!(matches!(
+			part_origins(NoticeOrigin::Exchange(late, &files, Some(original.link)), key, &parts)[..],
+			[
+				(NoticeOrigin::Deferred(held), Some(author)),
+				(NoticeOrigin::Exchange(sender, [_], Some(link)), None),
+			] if held == &original && author == original.author && sender == late && link == original.link
+		));
+	}
+
+	#[rstest::rstest]
+	#[case::an_ask(Some("req-1"), "team-notice:seat-ask:req-1:run:key:0")]
+	#[case::a_hand_off(None, "team-notice:run:key:0")]
+	fn work_that_reaches_an_external_agent_seat_from_two_runs_names_both_authors(
+		#[case] request: Option<&str>,
+		#[case] first: &str,
+	) {
+		let (mut saved, doc) = joined_team(
+			request,
+			json!({"id": "ext", "external_agent": "claude-ext@1.0.0", "why": "Answers"}),
+		);
+		let work = &mut saved.runtime.work;
+		let authors = [Uuid::from_u128(7), Uuid::from_u128(8)];
+		let mut notices = Vec::new();
+		for (seat, author) in ["left", "right"].into_iter().zip(authors) {
+			let pass = work.pass(&doc, seat, "same", None, 1).unwrap();
+			work.record_author(pass.added, author);
+			notices.extend(pass.notices);
+		}
+		assert_eq!(notices.len(), 1);
+		let parts = by_request(&saved, notices.remove(0), "team-notice:run:key:0");
+		assert_eq!(
+			parts
+				.iter()
+				.map(|(key, part)| (key.as_str(), part.author))
+				.collect::<Vec<_>>(),
+			[
+				(first, Some(authors[0])),
+				(format!("{first}:copy-1").as_str(), Some(authors[1])),
+			]
+		);
+		// The files of the releasing Pass go with its own text only.
+		let files = [attachment(Uuid::from_u128(1))];
+		let key = "team-notice:run:key:0";
+		let origins = part_origins(
+			NoticeOrigin::Exchange(authors[1], &files, None),
+			key,
+			&parts,
+		);
+		assert!(matches!(
+			origins[..],
+			[
+				(NoticeOrigin::Run(author), Some(_)),
+				(NoticeOrigin::Exchange(run, [_], None), None),
+			] if author == authors[0] && run == authors[1]
+		));
+
+		// A later post with the same text is no part of that work. Its writer and its
+		// files stay with it.
+		let text = parts[0].1.messages[0].clone();
+		let post = Notice {
+			recipient: Some("ext".into()),
+			messages: vec![text.clone()],
+			pieces: Vec::new(),
+		};
+		let parts = by_request(&saved, post, key);
+		assert_eq!(parts.len(), 1);
+		assert_eq!(parts[0].0, key);
+		assert_eq!((&parts[0].1.request, parts[0].1.author), (&None, None));
+		let other = Uuid::from_u128(9);
+		assert!(matches!(
+			part_origins(NoticeOrigin::Exchange(other, &files, None), key, &parts)[..],
+			[(NoticeOrigin::Exchange(run, [_], None), None)] if run == other
+		));
+		let message: aidash_domain::Message = serde_json::from_value(json!({
+			"id": Uuid::from_u128(2), "thread_id": Uuid::from_u128(3), "sender": "alice",
+			"content": render_texts(std::slice::from_ref(&text)), "idempotency_key": null, "created_at": "2026-12-23T00:00:00Z",
+		}))
+		.unwrap();
+		assert!(matches!(
+			part_origins(NoticeOrigin::Requester(&message), key, &parts)[..],
+			[(NoticeOrigin::Requester(_), None)]
+		));
+	}
+
+	#[test]
 	fn is_settled_checks_items_pending_nodes_work_and_draining_members() {
 		let doc = queue_with_external_expert_doc();
 		let mut state = make_saved(doc.clone());
@@ -5904,5 +6068,46 @@ mod tests {
 			.answer(&doc, "collector", "done")
 			.unwrap();
 		assert!(is_settled(&state));
+	}
+
+	#[test]
+	fn a_script_runs_in_the_first_persistent_entry_point_only() {
+		let mut doc = queue_with_external_expert_doc();
+		doc.participants.push(
+			serde_json::from_value(json!({
+				"id": "remote", "node": "aidash://calm-heron/able-oak-abcd1234", "why": "Another Node"
+			}))
+			.unwrap(),
+		);
+		let mut entries = |ids: &[&str]| {
+			doc.entry_points = ids.iter().map(|id| (*id).to_owned()).collect();
+			script_entry(&doc).map(str::to_owned)
+		};
+		assert_eq!(
+			entries(&["reader", "remote", "expert", "feeder"]).as_deref(),
+			Some("expert")
+		);
+		// A queued or remote Entry Point has no local member to run the script.
+		assert_eq!(entries(&["reader", "remote"]), None);
+	}
+
+	#[test]
+	fn send_refusal_formats_send_held_and_other_refusals() {
+		assert_eq!(
+			send_refusal(&topology::journal::Refusal::SendHeld),
+			json!({"status":"refused","code":"send_held","reason":"send_held",
+				"refusal":{"team":"send_held"}})
+		);
+		assert_eq!(
+			send_refusal(&topology::journal::Refusal::StaleHolder),
+			json!({"status":"refused","code":"refused",
+				"reason":topology::journal::Refusal::StaleHolder.to_string(),
+				"refusal":{"team":"stale_holder"}})
+		);
+		assert!(
+			!topology::journal::Refusal::StaleHolder
+				.to_string()
+				.contains("StaleHolder")
+		);
 	}
 }

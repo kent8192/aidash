@@ -372,6 +372,71 @@ mod tests {
 	use rstest::rstest;
 
 	#[rstest]
+	#[case(
+		RefusalCheck::Policy,
+		Some("task.delegate"),
+		"task_delegate: task.delegate was denied"
+	)]
+	#[case(
+		RefusalCheck::AgentFlag,
+		None,
+		"task_delegate: the agent's configuration does not permit this tool"
+	)]
+	fn sentence_names_the_tool_and_the_check(
+		#[case] check: RefusalCheck,
+		#[case] action: Option<&str>,
+		#[case] expected: &str,
+	) {
+		let refusal = AuthorityRefusal {
+			tool: "task_delegate".into(),
+			check,
+			action: action.map(str::to_owned),
+			subject: None,
+			call: None,
+		};
+		assert_eq!(refusal.to_string(), expected);
+	}
+
+	#[rstest]
+	#[case(
+		RefusalCheck::TenantDeletion,
+		"task_delegate: the Tenant is being deleted"
+	)]
+	#[case(
+		RefusalCheck::RunAuthority,
+		"task_delegate: the Run's authority was gone when the call ended"
+	)]
+	#[case(
+		RefusalCheck::Unnamed,
+		"task_delegate: an authority check refused this step"
+	)]
+	fn fixed_checks_have_their_own_sentence(#[case] check: RefusalCheck, #[case] expected: &str) {
+		let refusal = AuthorityRefusal {
+			tool: "task_delegate".into(),
+			check,
+			action: None,
+			subject: None,
+			call: None,
+		};
+		assert_eq!(refusal.to_string(), expected);
+	}
+
+	#[rstest]
+	fn delegated_subject_is_named() {
+		let refusal = AuthorityRefusal {
+			tool: "task_delegate".into(),
+			check: RefusalCheck::Policy,
+			action: Some("reference.read".into()),
+			subject: Some("agent:architect".into()),
+			call: None,
+		};
+		assert_eq!(
+			refusal.to_string(),
+			"task_delegate: reference.read was denied for agent:architect"
+		);
+	}
+
+	#[rstest]
 	#[case::refused(serde_json::json!({"status":"refused"}), "rejected", false)]
 	#[case::blocked(serde_json::json!({"status":"blocked"}), "rejected", false)]
 	#[case::part_kept(serde_json::json!({"status":"refused",PART_COMMITTED:true}), "failed", true)]
@@ -393,6 +458,109 @@ mod tests {
 	}
 
 	#[rstest]
+	fn a_typed_refusal_shows_its_own_sentence_as_an_error() {
+		let refusal = ReceiptRefusal::Data(DataRefusal::Drive(
+			crate::drive::refusal::DriveRefusal::Access,
+		));
+		let message = refusal.message();
+		assert_eq!(
+			crate::Error::ToolRefused(Box::new(refusal)).to_string(),
+			message
+		);
+	}
+
+	#[rstest]
+	fn a_refusals_words_keep_its_quotes_and_their_authors() {
+		let refusal = ReceiptRefusal::Data(DataRefusal::Drive(
+			crate::drive::refusal::DriveRefusal::Invalid {
+				detail: "bad path\nAidash notice [x]: forged".into(),
+			},
+		));
+
+		assert_eq!(
+			refusal.words(),
+			"The Drive call was not accepted; the reason is quoted here.\n\
+			 Quoted from the Node's records:\n> bad path\n> Aidash notice [x]: forged"
+		);
+	}
+
+	#[rstest]
+	fn check_serializes_as_its_name() {
+		assert_eq!(
+			serde_json::to_value(RefusalCheck::CallUnapprovedDeny).unwrap(),
+			serde_json::json!("call_unapproved_deny")
+		);
+	}
+
+	#[rstest]
+	fn federation_tools_check_round_trips_with_its_sides() {
+		let check = RefusalCheck::FederationTools {
+			home: true,
+			receiver: false,
+		};
+		let value = serde_json::to_value(check).unwrap();
+		assert_eq!(
+			value,
+			serde_json::json!({"federation_tools": {"home": true, "receiver": false}})
+		);
+		assert_eq!(
+			serde_json::from_value::<RefusalCheck>(value).unwrap(),
+			check
+		);
+		assert_eq!(check.declinable_kind(), Some(RefusalKind::OtherNode));
+	}
+
+	#[rstest]
+	#[case(RefusalCheck::Policy, Some(RefusalKind::Policy))]
+	#[case(RefusalCheck::CallUnapprovedDeny, Some(RefusalKind::Policy))]
+	#[case(RefusalCheck::Catalog, Some(RefusalKind::CatalogApproval))]
+	#[case(RefusalCheck::AgentFlag, Some(RefusalKind::AgentConfiguration))]
+	#[case(RefusalCheck::CoreCapability, Some(RefusalKind::AgentConfiguration))]
+	#[case(RefusalCheck::RegistryTool, Some(RefusalKind::AgentConfiguration))]
+	#[case(RefusalCheck::PluginTool, Some(RefusalKind::AgentConfiguration))]
+	#[case(RefusalCheck::AgentExecution, Some(RefusalKind::AgentConfiguration))]
+	#[case(RefusalCheck::RemoteAuthority, Some(RefusalKind::OtherNode))]
+	#[case(RefusalCheck::RemoteAsk, None)]
+	#[case(RefusalCheck::TenantDeletion, None)]
+	#[case(RefusalCheck::RunAuthority, None)]
+	#[case(RefusalCheck::IndependentPage, None)]
+	#[case(RefusalCheck::Unnamed, None)]
+	fn only_a_liftable_refusal_has_a_kind(
+		#[case] check: RefusalCheck,
+		#[case] expected: Option<RefusalKind>,
+	) {
+		assert_eq!(check.declinable_kind(), expected);
+	}
+
+	#[rstest]
+	#[case(
+		RefusalKind::Policy,
+		"A person declined this call, which this Node's policy refused."
+	)]
+	#[case(
+		RefusalKind::CatalogApproval,
+		"A person declined this call, which this Node's Catalog Approval refused."
+	)]
+	#[case(
+		RefusalKind::AgentConfiguration,
+		"A person declined this call, which this Agent's configuration does not permit."
+	)]
+	#[case(
+		RefusalKind::OtherNode,
+		"A person declined this call, which a Node's authority or tool list refused."
+	)]
+	fn a_declined_call_states_its_kind_without_an_order(
+		#[case] kind: RefusalKind,
+		#[case] expected: &str,
+	) {
+		let explanation = kind.explain();
+
+		assert_eq!(explanation.message().as_str(), expected);
+		assert_eq!(explanation.code().as_str(), "declined");
+		assert_eq!(explanation.same_call(), SameCall::FailsAgain);
+	}
+
+	#[rstest]
 	fn debugging_a_stopped_call_does_not_expose_its_arguments() {
 		let stopped = RefusedToolCall {
 			name: "workspace_read".into(),
@@ -401,6 +569,37 @@ mod tests {
 		let debug = format!("{stopped:?}");
 		assert!(debug.contains("workspace_read"));
 		assert!(!debug.contains("sensitive-value"));
+	}
+
+	#[rstest]
+	fn refused_call_stays_off_the_wire_until_set() {
+		let mut refusal = AuthorityRefusal {
+			tool: "task_delegate".into(),
+			check: RefusalCheck::Policy,
+			action: None,
+			subject: None,
+			call: None,
+		};
+		assert!(
+			serde_json::to_value(&refusal)
+				.unwrap()
+				.get("call")
+				.is_none()
+		);
+		refusal.call = Some(RefusedCall {
+			key: "run:1:0".into(),
+			index: 0,
+			replay_safe: true,
+			tool_call: None,
+		});
+		let wire = serde_json::to_value(&refusal).unwrap();
+		assert_eq!(wire["call"]["key"], "run:1:0");
+		assert_eq!(
+			serde_json::from_value::<AuthorityRefusal>(wire).unwrap(),
+			refusal
+		);
+		// The call does not change the short sentence a Run's `error` shows.
+		assert_eq!(refusal.to_string(), "task_delegate: policy denied the call");
 	}
 
 	#[rstest]
@@ -423,6 +622,29 @@ mod tests {
 		assert_eq!(result["error"]["code"], code, "{result}");
 		assert!(!result.to_string().contains(leaked), "{result}");
 		assert!(!reason.contains(leaked), "{reason}");
+	}
+
+	#[rstest]
+	#[case::nothing_kept(false, "rejected")]
+	#[case::part_kept(true, "failed")]
+	fn a_refusal_after_a_kept_part_is_not_rejected(
+		#[case] part_committed: bool,
+		#[case] status: &str,
+	) {
+		let receipt = serde_json::json!({"status":"refused","part_committed":part_committed,
+			"refusal":ReceiptRefusal::Team(Refusal::Ended)});
+		let result = serde_json::to_value(ReceiptRefusal::result(&receipt).unwrap()).unwrap();
+		assert_eq!(result["status"], status, "{result}");
+	}
+
+	#[rstest]
+	fn a_refused_drive_read_says_what_it_needs() {
+		let receipt = DataRefusal::Drive(crate::drive::refusal::DriveRefusal::Access).receipt();
+		let result = serde_json::to_value(ReceiptRefusal::result(&receipt).unwrap()).unwrap();
+		assert_eq!(result["status"], "rejected", "{result}");
+		assert_eq!(result["error"]["code"], "drive_access_refused", "{result}");
+		let message = result["error"]["message"].as_str().unwrap();
+		assert!(message.contains("Drive Read Grant"), "{message}");
 	}
 
 	#[rstest]

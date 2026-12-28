@@ -29,3 +29,31 @@ fn one_tenant_cannot_take_the_places_of_another() {
 	drop(other);
 	assert!(places.taken.lock().unwrap().is_empty());
 }
+
+#[test]
+fn waiting_requests_leave_half_of_the_pool() {
+	let places = Places::new(16);
+	let taken: Vec<_> = (0..8)
+		.map(|tenant| places.take(&tenant.to_string()).unwrap())
+		.collect();
+	assert!(places.take("late").is_err());
+	drop(taken);
+	assert!(places.take("late").is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_keeps_its_place_until_it_ends() {
+	let places = Places::new(8);
+	let answer = places.answer(DEADLINE, async {
+		admit("a").unwrap();
+		tokio::time::sleep(Duration::from_secs(60)).await;
+		places.take("a").is_err()
+	});
+	assert_eq!(answer.await, Some(true));
+	assert!(places.take("a").is_ok());
+}
+
+#[test]
+fn work_outside_a_request_needs_no_place() {
+	assert!(admit("a").is_ok());
+}

@@ -227,6 +227,41 @@ fn dispatch_with(item: usize, child: Uuid, budget_refused: bool) -> Change {
 }
 
 #[test]
+fn single_dispatch_replays_and_rechecks_the_window() {
+	let (mut state, mut events) = setup(2);
+	events.extend(take(&mut state));
+	events.push(accept(&mut state, settle(0, task(0, 1), done())));
+	events.push(accept(&mut state, settle(1, task(1, 1), done())));
+	events.push(accept(&mut state, enqueue(2, 3)));
+	events.push(accept(&mut state, dispatch(2)));
+	let queue = &state.queues["q"].state;
+	assert_eq!(queue.running_count(), 1);
+	assert_eq!(queue.items["2"].child_task_id, Some(task(2, 1)));
+	assert_eq!(queue.items["2"].attempts, 1);
+	for id in ["3", "4"] {
+		assert_eq!(queue.items[id].status, Status::Pending);
+		assert_eq!(queue.items[id].child_task_id, None);
+		assert_eq!(queue.items[id].attempts, 0);
+	}
+	events.push(accept(
+		&mut state,
+		Change::LimitChanged {
+			queue: "q".into(),
+			limit: Some(1),
+		},
+	));
+	let (refused, reason) = step(&mut state, dispatch(3));
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
+	events.push(refused);
+	assert_eq!(state.queues["q"].state.items["3"].attempts, 0);
+	events.push(accept(&mut state, settle(2, task(2, 1), done())));
+	events.push(accept(&mut state, dispatch(3)));
+	let serialized = serde_json::to_vec(&events).unwrap();
+	let rows: Vec<Event> = serde_json::from_slice(&serialized).unwrap();
+	assert_eq!(value(&fold(&rows).unwrap()), value(&state));
+}
+
+#[test]
 fn a_breaker_hold_is_resumed_through_the_journal_and_replays() {
 	let (mut state, mut events) = setup(6);
 	let thread = Uuid::from_u128(77);
@@ -303,6 +338,46 @@ fn a_breaker_hold_is_resumed_through_the_journal_and_replays() {
 	assert!(queue.breaker_hold().is_none());
 	let rows: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
 	assert_eq!(value(&fold(&rows).unwrap()), value(&state));
+}
+
+/// The Journal and the scheduler agree which item a taint holds, also after a
+/// cold replay (ADR 0253 Section 3).
+#[test]
+fn a_taint_hold_lets_the_next_item_start_and_replays() {
+	let (mut state, mut events) = setup(2);
+	let holds = |items: &[&str]| Change::TaintHoldsRecorded {
+		queue: "q".into(),
+		items: items.iter().map(ToString::to_string).collect(),
+	};
+	events.push(accept(&mut state, holds(&["0"])));
+	let (refused, reason) = step(&mut state, dispatch(0));
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
+	events.push(refused);
+	events.push(accept(&mut state, dispatch(1)));
+	let rows: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
+	let mut cold = fold(&rows).unwrap();
+	assert_eq!(value(&cold), value(&state));
+	let (_, reason) = step(&mut cold, dispatch(0));
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
+	accept(&mut state, holds(&[]));
+	accept(&mut state, dispatch(0));
+	assert_eq!(
+		step(&mut state, holds(&["9"])).1,
+		Some(Refusal::UnknownItem)
+	);
+}
+
+#[test]
+fn single_dispatch_cannot_skip_the_first_item() {
+	let (mut state, mut events) = setup(3);
+	let before = value(&state);
+	let mut event = accept(&mut state, dispatch(0));
+	let mut replay = fold(&events).unwrap();
+	event.change = dispatch(1);
+	assert!(matches!(replay.apply(&event), Err(Refusal::Invalid(_))));
+	assert_eq!(value(&replay), before);
+	events.push(event);
+	assert!(matches!(fold(&events), Err(Refusal::Invalid(_))));
 }
 
 #[test]
@@ -725,6 +800,48 @@ fn forwarding_a_keyed_ask_parks_the_sender_until_new_input() {
 }
 
 #[test]
+fn passing_a_handoff_does_not_release_an_outside_queue_request() {
+	use topology::work_queue::execution::{ItemExecution, ItemPhase, OpenRequest, OpenRequestKind};
+	let (mut state, _) = setup(1);
+	accept(&mut state, dispatch(0));
+	let mut item = ItemExecution::new("0", state.queues["q"].state.items["0"].entries.clone());
+	item.phase = ItemPhase::Running;
+	item.open_requests.push(OpenRequest {
+		request_id: "req-1".into(),
+		asker: "d".into(),
+		asker_task: task(0, 1),
+		target: "a".into(),
+		thread: "a-d".into(),
+		kind: OpenRequestKind::ExternalMember,
+		child_task_id: None,
+		files: None,
+	});
+	state
+		.queues
+		.get_mut("q")
+		.unwrap()
+		.executions
+		.insert("0".into(), item);
+	accept(
+		&mut state,
+		Change::Routed(Route::HandedOff {
+			text: "review".into(),
+		}),
+	);
+	accept(
+		&mut state,
+		Change::Routed(Route::Passed {
+			from: "a".into(),
+			text: "draft".into(),
+			choice: None,
+			max_rounds: 1,
+		}),
+	);
+	assert!(!state.work.unfinished("a"));
+	assert!(!state.members["a"].returned);
+}
+
+#[test]
 fn breaking_a_loop_at_an_exit_point_replays_the_return() {
 	let topology = json!({
 		"participants":[
@@ -948,6 +1065,46 @@ fn queued_pass_routes_only_after_its_own_attempt_settles() {
 }
 
 #[test]
+fn queued_pass_hold_counts_delivered_text_across_distinct_manifests() {
+	let (mut s, mut events) = setup(0);
+	for i in 0..3 {
+		let pass = queue_attempt(&mut s, &mut events, i);
+		events.push(accept(&mut s, pass));
+		assert!(s.send_holds.is_empty());
+		events.push(accept(&mut s, settle(i, task(i, 1), done())));
+		events.push(accept(
+			&mut s,
+			Change::QueueDelivered {
+				queue: "q".into(),
+				item: i.to_string(),
+				content: vec![NoticeText::unrecorded(format!("manifest {i}"))],
+				max_rounds: 1,
+			},
+		));
+		events.push(accept(
+			&mut s,
+			Change::Routed(Route::Answered {
+				request_id: None,
+				from: "c".into(),
+				text: format!("reviewed {i}"),
+				node_task: None,
+			}),
+		));
+	}
+	let replayed = fold(&events).unwrap();
+	assert_eq!(
+		replayed.send_holds["d"].reason,
+		HoldReason::IdenticalSends {
+			recipient: "c".into(),
+			kind: "pass".into(),
+			count: 3,
+		}
+	);
+	let pass = queue_attempt(&mut s, &mut events, 3);
+	assert_eq!(step(&mut s, pass).1, Some(Refusal::SendHeld));
+}
+
+#[test]
 fn queued_node_reply_before_dispatch_ack_is_final_on_replay() {
 	let target =
 		aidash_domain::nodes::NodeAddress::parse("aidash://peer/brave-otter-k3m9q2xa").unwrap();
@@ -1151,6 +1308,51 @@ fn send_hold_counts_matching_content_and_releases_only_for_a_person() {
 }
 
 #[test]
+fn send_hold_finds_earlier_spenders_when_the_median_changes() {
+	for order in [
+		["a", "b", "c"],
+		["a", "c", "b"],
+		["b", "a", "c"],
+		["b", "c", "a"],
+		["c", "a", "b"],
+		["c", "b", "a"],
+	] {
+		let (mut state, mut events) = setup(0);
+		let cost = |participant: &str| Change::CostRecorded {
+			participant: participant.into(),
+			nanocredits: if participant == "a" { 100 } else { 1 },
+		};
+		for (index, id) in order.into_iter().enumerate() {
+			let Decision::Accepted { event, notices, .. } =
+				decide(&state, command(&state, cost(id))).unwrap()
+			else {
+				panic!()
+			};
+			assert_eq!(notices.len(), usize::from(index == 2));
+			state.apply(&event).unwrap();
+			events.push(event);
+		}
+		assert_eq!(state.send_holds.len(), 1);
+		let hold = state.send_holds["a"].id;
+		assert_eq!(fold(&events).unwrap().send_holds, state.send_holds);
+		assert_eq!(step(&mut state, proposal("new")).1, Some(Refusal::SendHeld));
+		accept(
+			&mut state,
+			Change::SendHoldLifted {
+				hold,
+				by: LiftBy::Person {
+					subject: "person".into(),
+				},
+			},
+		);
+		accept(&mut state, cost("d"));
+		assert!(state.send_holds.is_empty());
+		accept(&mut state, cost("a"));
+		assert!(state.send_holds.contains_key("a"));
+	}
+}
+
+#[test]
 fn send_hold_records_each_new_outlier_when_one_charge_lowers_the_median() {
 	let (mut state, mut events) = setup_members(0, &["a", "b", "c", "d", "e"]);
 	let cost = |participant: &str, nanocredits| Change::CostRecorded {
@@ -1242,6 +1444,30 @@ proptest! {
 			prop_assert_eq!(refusal, Some(Refusal::SendHeld));
 		}
 	}
+}
+
+#[test]
+fn send_hold_replacement_starts_without_the_previous_participants_hold() {
+	let (mut state, _) = setup(0);
+	for _ in 0..3 {
+		accept(&mut state, proposal("repeat"));
+	}
+	assert!(state.send_holds.contains_key("a"));
+	accept(
+		&mut state,
+		Change::ParticipantLeft {
+			participant: "a".into(),
+		},
+	);
+	accept(
+		&mut state,
+		Change::ParticipantJoined {
+			participant: "a".into(),
+			task: Uuid::new_v4(),
+		},
+	);
+	assert!(state.send_holds.is_empty());
+	assert!(accept(&mut state, proposal("repeat")).send_hold.is_none());
 }
 
 #[test]
@@ -1656,6 +1882,36 @@ fn judge_failure_backs_off_1_2_4_min_then_judgment_hold() {
 		);
 		assert_eq!(s.current_attempt("q", "0").unwrap().judge_retry_at, None);
 	}
+}
+
+#[test]
+fn mixed_batch_readmits_existing_and_dispatches_fresh_with_concurrency_two() {
+	let (mut s, _) = setup(2);
+	// Size window = 2; dispatch item 0 and move it to WaitingForCorrection.
+	accept(&mut s, dispatch(0));
+	accept(
+		&mut s,
+		Change::ItemPhaseChanged {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			phase: topology::work_queue::execution::ItemPhase::WaitingForCorrection,
+		},
+	);
+	// Readmit item 0 (existing task) AND dispatch fresh item 1 under concurrency 2.
+	accept(
+		&mut s,
+		Change::Readmitted {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			task: task(0, 1),
+		},
+	);
+	accept(&mut s, dispatch(1));
+	assert_eq!(s.queues["q"].state.running_count(), 2);
+	assert_eq!(s.queues["q"].state.items["0"].attempts, 1);
+	assert_eq!(s.queues["q"].state.items["1"].attempts, 1);
 }
 
 fn bind_seat(name: &str, task: Uuid, run: Uuid) -> Change {
@@ -2170,6 +2426,26 @@ fn replay_sparse_item_progress_preserves_siblings_and_rolls_back_bad_deltas() {
 	}
 }
 
+#[test]
+fn a_pass_between_queues_is_an_exit_and_an_entry_in_document_order() {
+	let (state, _) = setup(0);
+	let mut doc = state.topology.unwrap().document;
+	let mut next = doc.load_balancing[0].clone();
+	next.queue = "checker".into();
+	next.members = vec!["c".into()];
+	doc.load_balancing.push(next);
+
+	let slots = topology::team::queued_slots(&doc);
+	assert_eq!(slots.len(), 2);
+	assert_eq!(slots[0].queue, "q");
+	assert_eq!(slots[0].entries, ["d".to_owned()].into());
+	assert_eq!(slots[0].exits, ["d".to_owned()].into());
+	assert_eq!(slots[1].queue, "checker");
+	assert_eq!(slots[1].upstream, ["d".to_owned()].into());
+	assert_eq!(slots[1].entries, ["c".to_owned()].into());
+	assert!(slots[1].exits.is_empty());
+}
+
 /// Two askers, `a` and `c`, each declare an Ask to `b`.
 fn two_asker_team() -> (State, Vec<Event>) {
 	let agents = ["a", "b", "c"].map(|id| json!({"id":id,"agent":"worker@1.0.0","why":"review"}));
@@ -2237,6 +2513,51 @@ fn refusal(s: &State, change: Change) -> Refusal {
 			matches!(other, Decision::Accepted { .. })
 		),
 	}
+}
+
+#[test]
+fn an_implicit_return_answers_every_plain_ask_at_admission_and_on_replay() {
+	let (mut s, mut events) = two_asker_team();
+	events.push(plain_ask(&mut s, "a"));
+	events.push(plain_ask(&mut s, "c"));
+	assert!(
+		s.work
+			.held_requests("b")
+			.iter()
+			.all(|held| held.request_id.is_none()),
+		"plain Asks carry no ID"
+	);
+	// No ID can select one of them: a guess is told to omit it and consumes nothing.
+	assert_eq!(
+		refusal(&s, answered(Some("req-guessed"))),
+		Refusal::Invalid(topology::team::ReplyRefusal::Unkeyed.message().into())
+	);
+	assert_eq!(s.work.held_requests("b").len(), 2);
+	// Phase 1 admits only plain Asks, so a new implicit return keeps the
+	// historical rule and answers both instead of leaving them unanswerable.
+	let mut admitted = s.clone();
+	accept(&mut admitted, answered(None));
+	assert!(admitted.work.held_requests("b").is_empty());
+	assert!(admitted.work.waiting_for("a").is_empty());
+	assert!(admitted.work.waiting_for("c").is_empty());
+	// The previous binary accepted one implicit return for both Asks.
+	let cmd = command(&s, answered(None));
+	events.push(Event {
+		sender_task: cmd.sender_task,
+		sequence: s.sequence + 1,
+		cause: cmd.cause,
+		dedup_key: cmd.dedup_key,
+		trace_id: cmd.trace_id,
+		at: cmd.at,
+		change: cmd.change,
+		send_hold: None,
+		additional_send_holds: vec![],
+	});
+	let stored: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
+	let replayed = fold(&stored).unwrap();
+	assert!(replayed.work.held_requests("b").is_empty());
+	assert!(replayed.work.waiting_for("a").is_empty());
+	assert!(replayed.work.waiting_for("c").is_empty());
 }
 
 #[test]

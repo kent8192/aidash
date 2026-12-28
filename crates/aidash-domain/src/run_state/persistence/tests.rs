@@ -168,3 +168,13 @@ fn a_node_pause_drops_the_retry_count_and_never_comes_from_a_step_save(mut run: 
 		Some(crate::intervention::Kind::OutageExhausted)
 	);
 }
+#[rstest]
+fn absent_diagnostics_and_retries_remain_absent_for_retry_events(mut run: Run) {
+	run.causes = Default::default();
+	run.recovery.retry = None;
+	run.recovery.lease_recoveries = 0;
+	let snapshot = run.worker_snapshot(RunEventKind::Retrying).unwrap();
+	assert_eq!(snapshot.causes, Default::default());
+	assert_eq!(snapshot.pending["recovery"]["retry"], Value::Null);
+	assert_eq!(snapshot.pending, run.stored_pending().unwrap());
+}

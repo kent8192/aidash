@@ -272,4 +272,13 @@ mod tests {
 		);
 		assert_eq!(writer.finish_prefixed(), expected);
 	}
+
+	#[test]
+	fn json_str_digest_matches_value_digest() {
+		let sample = "retry/key:\"東京\"\n";
+		assert_eq!(
+			json_str_digest(sample),
+			crate::registry::rules::digest(&json!(sample))
+		);
+	}
 }

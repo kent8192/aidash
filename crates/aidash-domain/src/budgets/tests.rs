@@ -41,6 +41,28 @@ fn a_budget_needs_a_positive_limit_and_soft_below_hard(
 	assert_eq!(result.is_ok(), valid.is_some(), "{result:?}");
 }
 
+#[rstest]
+#[case::missing_at("owner.example.com")]
+#[case::empty_local("@example.com")]
+#[case::space("own er@example.com")]
+#[case::two_ats("a@b@example.com")]
+fn soft_limit_mail_needs_plain_addresses(#[case] address: &str) {
+	// Arrange
+	let mut definition = budget(Some(5), None, OnHardLimit::Stop, Period::Monthly);
+	definition.recipients = vec![address.into()];
+	// Act / Assert
+	assert!(definition.validate().is_err());
+}
+
+#[test]
+fn a_soft_limit_without_recipients_is_refused() {
+	// Arrange
+	let mut definition = budget(Some(5), None, OnHardLimit::Stop, Period::Monthly);
+	definition.recipients.clear();
+	// Act / Assert
+	assert!(definition.validate().is_err());
+}
+
 #[test]
 fn a_monthly_window_starts_on_the_first_and_resets_on_the_next_first() {
 	// Arrange
@@ -59,6 +81,18 @@ fn a_monthly_window_starts_on_the_first_and_resets_on_the_next_first() {
 		at("2026-03-04T05:06:07Z")
 	);
 	assert_eq!(Period::Total.next_reset(now), None);
+}
+
+#[rstest]
+#[case::under(4, Standing::Under)]
+#[case::soft(5, Standing::Soft)]
+#[case::hard(10, Standing::Hard)]
+fn standing_follows_the_limits(#[case] spent: i64, #[case] expected: Standing) {
+	// Act / Assert
+	assert_eq!(
+		budget(Some(5), Some(10), OnHardLimit::Stop, Period::Monthly).standing(spent),
+		expected
+	);
 }
 
 #[test]
@@ -91,4 +125,25 @@ fn a_stop_wins_over_a_sleep_and_the_latest_reset_wins_among_sleeps() {
 		}
 	);
 	assert_eq!(stopped, Gate::Stop { budget: c });
+}
+
+#[test]
+fn scopes_round_trip_through_their_stored_parts() {
+	// Arrange
+	let duty = Uuid::now_v7();
+	for scope in [
+		Scope::Tenant,
+		Scope::Node {
+			node: "node-a".into(),
+		},
+		Scope::Duty { duty_id: duty },
+		Scope::Person {
+			subject: "alice".into(),
+		},
+	] {
+		// Act
+		let parsed = Scope::from_parts(scope.kind(), &scope.key()).unwrap();
+		// Assert
+		assert_eq!(parsed, scope);
+	}
 }

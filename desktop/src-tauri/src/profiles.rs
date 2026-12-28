@@ -122,6 +122,45 @@ mod tests {
 	fn accepts_supported_origins(#[case] value: &str, #[case] expected: &str) {
 		assert_eq!(origin(value).unwrap(), expected);
 	}
+	#[rstest::rstest]
+	#[case("http://localhost:8080", false)]
+	#[case("http://127.0.0.1:8080", false)]
+	#[case("https://aidash.example", true)]
+	#[case("not a URL", false)]
+	fn only_https_protects_refresh_credentials(#[case] value: &str, #[case] expected: bool) {
+		let profile = Profile {
+			id: "test".into(),
+			name: "test".into(),
+			origin: value.into(),
+		};
+		assert_eq!(profile.protects_refresh_credentials(), expected);
+	}
+	#[test]
+	fn unsupported_http_ipv6_has_actionable_guidance() {
+		let error = origin("http://[::1]:8080").unwrap_err();
+		assert!(error.contains("HTTP IPv6 origins are unsupported"));
+		assert!(error.contains("http://localhost"));
+		assert!(error.contains("http://127.0.0.1"));
+		assert!(error.contains("HTTPS"));
+	}
+	#[test]
+	fn persists_metadata_without_changing_destination() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("connections.json");
+		let mut profiles = Profiles::load(path.clone()).unwrap();
+		let id = uuid::Uuid::new_v4().to_string();
+		profiles
+			.persist(Settings {
+				profiles: vec![Profile {
+					id: id.clone(),
+					name: "Local".into(),
+					origin: origin("http://127.0.0.1:8080/").unwrap(),
+				}],
+				selected: Some(id.clone()),
+			})
+			.unwrap();
+		assert_eq!(Profiles::load(path).unwrap().selected().unwrap().id, id);
+	}
 	#[test]
 	fn remote_pages_have_no_native_window() {
 		assert!(!local_navigation(

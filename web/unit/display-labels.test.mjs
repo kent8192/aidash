@@ -26,6 +26,45 @@ test("equal names get distinct, order-independent labels without exposing IDs", 
   );
 });
 
+test("duplicate labels are scoped per node", () => {
+  const agents = [
+    { node: "peer", id: "b", name: "Researcher" },
+    { node: "peer", id: "a", name: "Researcher" },
+    { node: "home", id: "c", name: "Researcher" },
+  ];
+  const labels = disambiguateLabels(
+    agents,
+    (agent) => `${agent.node}/${agent.id}`,
+    (agent) => agent.name,
+    (agent) => agent.node,
+  );
+  assert.equal(labels.get("peer/a"), "Researcher (#1)");
+  assert.equal(labels.get("peer/b"), "Researcher (#2)");
+  assert.equal(labels.get("home/c"), "Researcher");
+});
+
+test("record presentation preserves user-authored config and schema examples", () => {
+  const id = "019a0000-0000-7000-8000-000000000001";
+  const sample = { id, version: "1.0.0" };
+  const record = {
+    id,
+    model: sample,
+    config: { example: sample },
+    schema: { example: sample },
+  };
+  const presented = presentRecord(
+    record,
+    new Map([[`${id}@1.0.0`, "Research model · 1.0.0"]]),
+    "Unavailable",
+  );
+  assert.deepEqual(presented, {
+    model: "Research model · 1.0.0",
+    config: { example: sample },
+    schema: { example: sample },
+  });
+  assert.deepEqual(record.config.example, sample);
+});
+
 test("typed registry references are named while unrelated configuration stays intact", () => {
   const model = { id: "model-id", version: "1.0.0" };
   const tool = { id: "tool-id", version: "2.0.0" };

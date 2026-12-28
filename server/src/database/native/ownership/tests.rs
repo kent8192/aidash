@@ -6,6 +6,18 @@ use rstest::rstest;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+#[rstest]
+#[tokio::test]
+async fn work_beside_a_held_transaction_is_an_explicit_protocol() {
+	// Act
+	let inside = beside("test", async { independent() }).await;
+	let outside = independent();
+
+	// Assert
+	assert!(matches!(inside, Ok(true)));
+	assert!(matches!(outside, Ok(false)));
+}
+
 /// #1847, ADR 0220: work beside a held transaction must not wait on a lock
 /// that is released only when the held transaction ends. Without the limit,
 /// the update below would wait for the holder forever.

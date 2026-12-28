@@ -355,6 +355,10 @@ mod tests {
 		SettingsValidation::validate(settings, &Profile::parse("local"))
 	}
 
+	fn problem(extra: serde_json::Value) -> String {
+		check(&settings(extra)).unwrap_err().to_string()
+	}
+
 	#[test]
 	fn scratch_ceilings_and_tenant_host_policies_are_validated() {
 		let defaults = settings(json!({}));
@@ -387,6 +391,66 @@ mod tests {
 			json!({"scratch_tenant_hosts": {"example": ["*"]}}),
 		))
 		.unwrap();
+	}
+
+	#[test]
+	fn deployment_defaults_and_invalid_startup_settings() {
+		let defaults = settings(json!({}));
+		check(&defaults).unwrap();
+		assert_eq!(defaults.lease_seconds, 30);
+		assert_eq!(defaults.worker_count, 64);
+		for invalid in [
+			json!({"id": "wrong://node"}),
+			json!({"endpoint": "file:///etc/passwd"}),
+			json!({"lease_seconds": 2}),
+			json!({"worker_count": 65}),
+			json!({"nats_url": "file:///tmp/nats"}),
+		] {
+			assert!(check(&settings(invalid.clone())).is_err(), "{invalid}");
+		}
+		let invalid = raw_settings(json!({"probe_listen": "not-an-address"}));
+		assert!(serde_json::from_value::<DeploymentSettings>(invalid).is_err());
+	}
+
+	#[test]
+	fn capacity_settings_default_and_stay_inside_their_resources() {
+		let capacity = settings(json!({})).capacity().unwrap();
+		assert_eq!(capacity.search_seconds, 5);
+		assert_eq!(capacity.object_storage_full_percent, 90);
+		check(&settings(json!({"file_search_seconds": 20}))).unwrap();
+		assert!(check(&settings(json!({"file_search_seconds": 21}))).is_err());
+		assert!(check(&settings(json!({"file_search_seconds": 0}))).is_err());
+		check(&settings(json!({"object_storage_full_percent": 100}))).unwrap();
+		assert!(check(&settings(json!({"object_storage_full_percent": 0}))).is_err());
+		assert!(check(&settings(json!({"object_storage_full_percent": 101}))).is_err());
+	}
+
+	#[test]
+	fn federation_is_on_and_there_is_no_key_unless_the_settings_say_otherwise() {
+		let defaults = settings(json!({}));
+		assert!(defaults.federation);
+		assert!(defaults.key.is_none());
+		check(&defaults).unwrap();
+		assert!(!settings(json!({"federation": false})).federation);
+	}
+
+	#[test]
+	fn a_key_names_exactly_one_of_a_file_and_a_kms_version() {
+		let file = settings(json!({"key": {"file": "keys/deployment.pem"}}));
+		check(&file).unwrap();
+		assert_eq!(
+			file.key.as_ref().unwrap().source().unwrap(),
+			DeploymentKeySource::File("keys/deployment.pem")
+		);
+		let kms = settings(json!({"key": {"kms": "projects/p/cryptoKeyVersions/1"}}));
+		check(&kms).unwrap();
+		assert_eq!(
+			kms.key.as_ref().unwrap().source().unwrap(),
+			DeploymentKeySource::Kms("projects/p/cryptoKeyVersions/1")
+		);
+		assert!(problem(json!({"key": {"file": "a", "kms": "b"}})).contains("both file and kms"));
+		assert!(problem(json!({"key": {}})).contains("must name a file or a kms"));
+		assert!(problem(json!({"key": {"file": "  "}})).contains("must not be blank"));
 	}
 
 	#[test]

@@ -146,4 +146,15 @@ mod tests {
 		let decoded: PublishReceipt = serde_json::from_value(receipt).unwrap();
 		assert_eq!(decoded.immediate_failure().unwrap().message, "stale");
 	}
+
+	#[test]
+	fn a_refusal_before_the_job_is_an_immediate_failure() {
+		let receipt = json!({"error": {"code": "conflict", "message": "stale"}});
+		let decoded: PublishReceipt = serde_json::from_value(receipt).unwrap();
+		let failure = decoded.immediate_failure().unwrap();
+		assert_eq!(
+			(failure.code.as_str(), failure.message.as_str()),
+			("conflict", "stale")
+		);
+	}
 }

@@ -54,6 +54,30 @@ fn every_participant_agrees_on_one_digest_without_the_other_parts(manifest: Mani
 }
 
 #[rstest]
+fn a_seal_reveals_nothing_without_the_random_value(manifest: Manifest) {
+	let seals = manifest.seals(SEED).unwrap();
+	let guessed = Part {
+		node_id: ALPHA.into(),
+		nonce: "0".repeat(64),
+		mutations: manifest.participants[0].mutations.clone(),
+	};
+	assert_ne!(guessed.seal().unwrap().hash, seals[0].hash);
+	assert_ne!(
+		manifest.sealed_digest(SEED).unwrap(),
+		manifest.sealed_digest(&"1".repeat(64)).unwrap()
+	);
+}
+
+#[rstest]
+fn claims_name_task_completions_and_run_finalizations_only(manifest: Manifest) {
+	let share = manifest.share(SEED, ALPHA).unwrap();
+	assert!(share.seals[0].claims.is_empty());
+	assert!(share.claims(BETA, &claim("finish_run", Uuid::from_u128(4))));
+	assert!(!share.claims(BETA, &claim("complete_task", Uuid::from_u128(4))));
+	assert!(!share.claims(ALPHA, &claim("finish_run", Uuid::from_u128(4))));
+}
+
+#[rstest]
 #[case::changed_part("part")]
 #[case::forged_claim("claim")]
 #[case::foreign_part("foreign")]
@@ -86,4 +110,24 @@ fn a_share_whose_part_does_not_match_its_own_seal_is_refused(
 		// A changed seal also changes what everyone agrees on.
 		assert_ne!(share.digest().unwrap(), digest);
 	}
+}
+
+#[rstest]
+fn a_share_requires_its_coordinator_among_sorted_participants(manifest: Manifest) {
+	let mut share = manifest.share(SEED, BETA).unwrap();
+	share.seals.swap(0, 1);
+	assert!(share.validate().is_err());
+	let mut share = manifest.share(SEED, BETA).unwrap();
+	share.seals.remove(0);
+	assert!(share.validate().is_err());
+}
+
+#[rstest]
+fn a_share_for_a_node_outside_the_manifest_is_forbidden(manifest: Manifest) {
+	assert_eq!(
+		manifest.share(SEED, "aidash://gamma/calm-heron-9x8y7z6w"),
+		Err(Error::Invalid(
+			"the Node takes no part in this transaction".into()
+		))
+	);
 }

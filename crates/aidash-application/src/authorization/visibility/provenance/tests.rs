@@ -424,6 +424,22 @@ fn semantic_output_fixture(mut scope: Scope, kind: &str) -> Scope {
 }
 
 #[rstest]
+#[case("message")]
+#[tokio::test]
+async fn changed_semantic_source_producer_retains_invalidation(scope: Scope, #[case] kind: &str) {
+	let mut scope = semantic_output_fixture(scope, kind);
+	scope
+		.invalid_runs
+		.insert(Uuid::from_u128(2), Failure::Invalidated);
+	assert_eq!(
+		run_reads_invalidity(&mut scope, Uuid::from_u128(1))
+			.await
+			.unwrap(),
+		Some(Failure::Invalidated)
+	);
+}
+
+#[rstest]
 #[case::cycle(None, None, None)]
 #[case::configuration(Some(Failure::Configuration), None, Some(Failure::Configuration))]
 #[case::semantic_authority(
@@ -482,6 +498,32 @@ async fn output_producer_cycles_terminate_and_preserve_other_producer_failure(mu
 	assert_eq!(
 		run_reads_invalidity(&mut scope, root).await.unwrap(),
 		Some(Failure::Configuration)
+	);
+}
+
+#[rstest]
+#[case("message.read")]
+#[case("output")]
+#[tokio::test]
+async fn denied_output_authority_is_not_masked_by_an_invalid_producer(
+	mut scope: Scope,
+	#[case] gate: &'static str,
+) {
+	let root = Uuid::from_u128(1);
+	let producer = Uuid::from_u128(2);
+	let thread = Uuid::from_u128(3);
+	let message = Uuid::from_u128(4);
+	scope
+		.graph
+		.insert(root, vec![(thread, "message".into(), message)]);
+	scope
+		.outputs
+		.insert((thread, "message".into(), message), vec![producer]);
+	scope.invalid_runs.insert(producer, Failure::Invalidated);
+	scope.denied = Some(gate);
+	assert_eq!(
+		run_reads_invalidity(&mut scope, root).await.unwrap(),
+		Some(Failure::Authority)
 	);
 }
 
@@ -605,6 +647,23 @@ async fn a_run_opens_its_subnode_threads_only_while_its_own_reads_are_checked(
 }
 #[rstest]
 #[tokio::test]
+async fn the_recovery_walk_opens_a_runs_subnode_threads_the_same_way(mut scope: Scope) {
+	let creator = Uuid::from_u128(1);
+	scope.opening = vec![creator];
+	scope.graph.insert(creator, vec![]);
+	assert_eq!(
+		run_reads_invalidity(&mut scope, creator).await.unwrap(),
+		None
+	);
+	let open = format!("open:{creator}");
+	assert!(scope.calls.contains(&open));
+	assert_eq!(
+		scope.calls.iter().filter(|c| c.as_str() == "close").count(),
+		1
+	);
+}
+#[rstest]
+#[tokio::test]
 async fn long_run_dependency_chains_use_a_worklist_instead_of_recursive_stack_frames(
 	mut scope: Scope,
 ) {
@@ -681,6 +740,65 @@ async fn a_walk_reports_the_read_that_stopped_it(
 	assert!(!run_reads_visible(&mut scope, root).await.unwrap());
 }
 #[rstest]
+#[tokio::test]
+async fn a_walk_that_passes_reports_no_block(mut scope: Scope) {
+	assert_eq!(
+		run_reads_block(&mut scope, Uuid::from_u128(1))
+			.await
+			.unwrap(),
+		None
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn denied_nested_run_stops_before_reading_its_journal_or_later_sources(mut scope: Scope) {
+	let root = Uuid::from_u128(1);
+	scope.denied = Some("base");
+	scope.graph.insert(
+		root,
+		vec![
+			(Uuid::from_u128(3), "run".into(), Uuid::from_u128(2)),
+			(Uuid::from_u128(3), "task".into(), Uuid::from_u128(5)),
+		],
+	);
+	assert!(!run_reads_visible(&mut scope, root).await.unwrap());
+	assert_eq!(
+		scope
+			.calls
+			.iter()
+			.filter(|c| c.starts_with("visited:"))
+			.count(),
+		1
+	);
+	assert!(!scope.calls.contains(&"task".into()));
+}
+#[rstest]
+#[case("task")]
+#[case("message")]
+#[case("run")]
+#[case("conversation")]
+#[case("generation")]
+#[tokio::test]
+async fn source_lookups_retain_the_exact_journal_thread_and_missing_rows_fail_closed(
+	mut scope: Scope,
+	#[case] kind: &str,
+) {
+	let thread = Uuid::from_u128(3);
+	let id = Uuid::from_u128(6);
+	let mut pending = vec![];
+	scope.missing = true;
+	assert!(
+		!source_visible(&mut scope, thread, kind, id, &mut pending)
+			.await
+			.unwrap()
+	);
+	assert!(pending.is_empty());
+	assert_eq!(
+		scope.calls,
+		vec![kind.to_owned(), format!("lookup:{kind}:{id}:{thread}")]
+	);
+}
+#[rstest]
 #[case("workspace_events", "thread.events")]
 #[case("task", "task.read")]
 #[case("message", "message.read")]
@@ -740,6 +858,23 @@ async fn unregistered_journal_source_kinds_fail_closed_without_queries(
 	assert!(pending.is_empty());
 }
 #[rstest]
+#[tokio::test]
+async fn successful_nested_run_is_enqueued_for_complete_provenance_checks(mut scope: Scope) {
+	let mut pending = vec![Uuid::from_u128(99)];
+	assert!(
+		source_visible(
+			&mut scope,
+			Uuid::from_u128(3),
+			"run",
+			Uuid::from_u128(6),
+			&mut pending
+		)
+		.await
+		.unwrap()
+	);
+	assert_eq!(pending, vec![Uuid::from_u128(99), Uuid::from_u128(6)]);
+}
+#[rstest]
 #[case("registry")]
 #[case("catalog")]
 #[case("remote")]
@@ -759,6 +894,38 @@ async fn journal_and_catalog_failures_are_preserved_without_becoming_denial_or_s
 	let error = run_reads_visible(&mut scope, Uuid::from_u128(1))
 		.await
 		.unwrap_err();
+	assert!(matches!(error,Error::Port(ref e) if e.to_string()=="provenance adapter fault"));
+	assert_eq!(scope.calls.last().map(String::as_str), Some(boundary));
+}
+#[rstest]
+#[case("task")]
+#[case("message")]
+#[case("run")]
+#[case("conversation")]
+#[case("generation")]
+#[case("base")]
+#[case("generation.read")]
+#[tokio::test]
+async fn source_read_errors_stop_following_provenance_checks(
+	mut scope: Scope,
+	#[case] boundary: &'static str,
+) {
+	scope.fail = Some(boundary);
+	let kind = match boundary {
+		"base" => "run",
+		"generation.read" => "generation",
+		kind => kind,
+	};
+	let mut pending = vec![];
+	let error = source_visible(
+		&mut scope,
+		Uuid::from_u128(3),
+		kind,
+		Uuid::from_u128(6),
+		&mut pending,
+	)
+	.await
+	.unwrap_err();
 	assert!(matches!(error,Error::Port(ref e) if e.to_string()=="provenance adapter fault"));
 	assert_eq!(scope.calls.last().map(String::as_str), Some(boundary));
 }

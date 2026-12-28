@@ -136,6 +136,47 @@ fn delivered(key: &str, task: Uuid, run: Uuid) -> ConductorRequestEffect {
 }
 
 #[test]
+fn request_ids_are_minted_per_card_and_admission() {
+	assert_eq!(id("journal:7"), id("journal:7"));
+	assert_ne!(id("journal:7"), id("journal:8"));
+	assert_ne!(
+		ConductorRequestId::mint(CARD, "journal:7"),
+		ConductorRequestId::mint(Uuid::from_u128(0xdead), "journal:7")
+	);
+	let request = id("journal:7");
+	assert_ne!(
+		request.resolution_input(RUN_A),
+		request.conductor_wake_input(RUN_A)
+	);
+	assert_ne!(
+		request.resolution_input(RUN_A),
+		request.resolution_input(RUN_A2)
+	);
+	assert_eq!(
+		request.resolution_input(RUN_A),
+		request.resolution_input(RUN_A)
+	);
+	// A Keyed Ask is a `req-…` string; a Conductor Request never looks like one.
+	let shown = request.to_string();
+	assert!(shown.starts_with("creq-"), "{shown}");
+	assert_eq!(
+		serde_json::to_value(request).unwrap(),
+		serde_json::Value::String(request.as_uuid().to_string())
+	);
+	// A model may repeat either form back to a tool.
+	assert_eq!(shown.parse::<ConductorRequestId>().unwrap(), request);
+	assert_eq!(
+		request
+			.as_uuid()
+			.to_string()
+			.parse::<ConductorRequestId>()
+			.unwrap(),
+		request
+	);
+	assert!("req-1234".parse::<ConductorRequestId>().is_err());
+}
+
+#[test]
 fn opening_wakes_an_accepting_conductor() {
 	let mut ledger = ledger();
 	let origin = member("a", TASK_A, RUN_A);
@@ -175,6 +216,30 @@ fn opening_wakes_an_accepting_conductor() {
 }
 
 #[test]
+fn opening_without_an_accepting_conductor_records_a_pending_wake() {
+	for seat in [
+		ConductorSeat::Absent,
+		ConductorSeat::Busy { run: CONDUCTOR },
+		ConductorSeat::HandingOver {
+			previous: Some(CONDUCTOR),
+		},
+	] {
+		let mut ledger = ConductorRequestLedger::new(CARD, seat);
+		let effects = ledger
+			.apply(question("q1", member("a", TASK_A, RUN_A)))
+			.unwrap();
+		assert_eq!(
+			effects,
+			vec![ConductorRequestEffect::RecordPendingConductorWake { request: id("q1") }]
+		);
+		assert_eq!(
+			ledger.request(id("q1")).unwrap().conductor_wake(),
+			&ConductorWake::Pending
+		);
+	}
+}
+
+#[test]
 fn replaying_an_admission_changes_nothing_and_a_different_retry_conflicts() {
 	let mut ledger = ledger();
 	ledger
@@ -199,6 +264,78 @@ fn replaying_an_admission_changes_nothing_and_a_different_retry_conflicts() {
 		Ok(vec![])
 	);
 	assert_eq!(ledger, resolved);
+}
+
+#[test]
+fn admissions_are_validated() {
+	let mut ledger = ledger();
+	refused(
+		&mut ledger,
+		question(" ", member("a", TASK_A, RUN_A)),
+		LedgerRefusal::EmptyAdmissionKey,
+	);
+	let mut blank = question("q1", member("a", TASK_A, RUN_A));
+	if let LedgerCommand::Open(open) = &mut blank {
+		open.text = "  ".into();
+	}
+	invalid(&mut ledger, blank);
+	// Only Participants ask Conductor Questions.
+	invalid(&mut ledger, question("q1", person()));
+	// A person's request has no Journal event; a Participant's needs its own.
+	let mut linked_person = topology("p1", person());
+	if let LedgerCommand::Open(open) = &mut linked_person {
+		open.journal = Some(JournalLink {
+			subnode: SUBNODE,
+			sequence: 1,
+		});
+	}
+	invalid(&mut ledger, linked_person);
+	let mut unlinked = question("q1", member("a", TASK_A, RUN_A));
+	if let LedgerCommand::Open(open) = &mut unlinked {
+		open.journal = None;
+	}
+	invalid(&mut ledger, unlinked);
+	let mut foreign = question("q1", member("a", TASK_A, RUN_A));
+	if let LedgerCommand::Open(open) = &mut foreign {
+		open.journal = Some(JournalLink {
+			subnode: OTHER_SUBNODE,
+			sequence: 1,
+		});
+	}
+	invalid(&mut ledger, foreign);
+	invalid(
+		&mut ledger,
+		open_with(
+			"q1",
+			ConductorRequestKind::ConductorQuestion,
+			member("a", TASK_A, RUN_A),
+			Some(PROPOSAL),
+		),
+	);
+	invalid(&mut ledger, question("q1", member(" ", TASK_A, RUN_A)));
+	let mut mismatched = item_member(1);
+	if let RequestOrigin::WorkQueueParticipant { source, .. } = &mut mismatched {
+		source.run = RUN_A;
+	}
+	invalid(&mut ledger, question("q1", mismatched));
+	// One request per Proposal.
+	ledger
+		.apply(open_with(
+			"p1",
+			ConductorRequestKind::TopologyRequest,
+			person(),
+			Some(PROPOSAL),
+		))
+		.unwrap();
+	invalid(
+		&mut ledger,
+		open_with(
+			"p2",
+			ConductorRequestKind::TopologyRequest,
+			member("a", TASK_A, RUN_A),
+			Some(PROPOSAL),
+		),
+	);
 }
 
 #[test]
@@ -471,6 +608,35 @@ fn resolves_batches_are_validated_whole_and_applied_atomically() {
 }
 
 #[test]
+fn two_changes_with_the_same_text_keep_their_own_batches() {
+	let mut ledger = ledger();
+	let apply = |operation: &str, keys: &[&str]| LedgerCommand::ResolveByChange {
+		operation: operation.into(),
+		resolves: keys.iter().map(|key| id(key)).collect(),
+		change: "topology_apply: Topology revision 3".into(),
+	};
+	ledger
+		.apply(question("a", member("a", TASK_A, RUN_A)))
+		.unwrap();
+	ledger
+		.apply(question("b", member("b", TASK_B, RUN_B)))
+		.unwrap();
+	ledger.apply(apply("first", &["a"])).unwrap();
+	ledger.apply(apply("second", &["b"])).unwrap();
+	// Each one's exact retry is recognised beside the other.
+	let before = ledger.clone();
+	assert_eq!(ledger.apply(apply("first", &["a"])), Ok(vec![]));
+	assert_eq!(ledger.apply(apply("second", &["b"])), Ok(vec![]));
+	assert_eq!(ledger, before);
+	// A joint batch that never ran is not mistaken for a retry.
+	refused(
+		&mut ledger,
+		apply("third", &["a", "b"]),
+		LedgerRefusal::AlreadyResolved(id("a")),
+	);
+}
+
+#[test]
 fn a_reply_for_a_run_that_ended_stays_pending_until_a_successor_run() {
 	let mut ledger = ledger();
 	let origin = member("a", TASK_A, RUN_A);
@@ -634,6 +800,131 @@ fn a_delayed_succession_never_hands_the_seat_back_to_a_replaced_run() {
 		entry.participant_wait_commit(&new),
 		WaitCommit::AlreadyDelivered
 	);
+}
+
+#[test]
+fn a_seat_that_was_vacant_twice_accepts_no_command_of_its_first_vacancy() {
+	let mut ledger = ledger();
+	let origin = member("a", TASK_A, RUN_A);
+	let seat = seat_of(&origin);
+	ledger.apply(question("q1", origin)).unwrap();
+	ledger.apply(answer("q1")).unwrap();
+	let ended = |run, generation| LedgerCommand::RecipientRunEnded {
+		seat: seat.clone(),
+		task: TASK_A,
+		run,
+		generation,
+	};
+	let owed = vec![ConductorRequestEffect::RecordPendingDelivery { request: id("q1") }];
+	assert_eq!(ledger.apply(ended(RUN_A, 0)), Ok(owed.clone()));
+	let bound = LedgerCommand::RecipientSucceeded {
+		seat: seat.clone(),
+		previous_task: TASK_A,
+		previous_generation: 1,
+		task: TASK_A,
+		run: RUN_A2,
+	};
+	assert_eq!(
+		ledger.apply(bound.clone()),
+		Ok(vec![delivered("q1", TASK_A, RUN_A2)])
+	);
+	// The second Run also ends before it reads the reply.
+	assert_eq!(ledger.apply(ended(RUN_A2, 2)), Ok(owed));
+
+	// Both vacancies look alike, but the late command names the first one: it
+	// would make the ended Run the recipient again.
+	refused(
+		&mut ledger,
+		bound,
+		LedgerRefusal::StaleSuccession {
+			participant: "a".into(),
+		},
+	);
+	refused(
+		&mut ledger,
+		LedgerCommand::ReplyObserved {
+			request: id("q1"),
+			run: RUN_A2,
+			input: id("q1").resolution_input(RUN_A2),
+		},
+		LedgerRefusal::NotDelivered(id("q1")),
+	);
+	// A late end changes nothing either.
+	let before = ledger.clone();
+	assert_eq!(ledger.apply(ended(RUN_A2, 0)), Ok(vec![]));
+	assert_eq!(ledger, before);
+
+	// The first Run stays replaced although its successor is gone.
+	let entry = ledger.request(id("q1")).unwrap();
+	let replaced = ReaderRun {
+		seat: &seat,
+		task: TASK_A,
+		run: RUN_A,
+	};
+	assert_eq!(
+		entry.participant_wait_commit(&replaced),
+		WaitCommit::NotRecipient
+	);
+	assert_eq!(entry.participant_wait_resolver(&replaced), None);
+	assert_eq!(
+		entry.resume_eligibility(&replaced, |_| true),
+		ResumeEligibility::NotRecipient
+	);
+
+	// The third Run succeeds the current vacancy and gets the reply once.
+	let third = Uuid::from_u128(0xa4);
+	assert_eq!(
+		ledger.apply(LedgerCommand::RecipientSucceeded {
+			seat,
+			previous_task: TASK_A,
+			previous_generation: 3,
+			task: TASK_A,
+			run: third,
+		}),
+		Ok(vec![delivered("q1", TASK_A, third)])
+	);
+}
+
+#[test]
+fn every_request_of_one_seat_shares_its_generation() {
+	let mut ledger = ledger();
+	let first = member("a", TASK_A, RUN_A);
+	let seat = seat_of(&first);
+	ledger.apply(question("q1", first)).unwrap();
+	ledger
+		.apply(LedgerCommand::RecipientSucceeded {
+			seat: seat.clone(),
+			previous_task: TASK_A,
+			previous_generation: 0,
+			task: TASK_A,
+			run: RUN_A2,
+		})
+		.unwrap();
+	ledger
+		.apply(question("q2", member("a", TASK_A, RUN_A2)))
+		.unwrap();
+	let generation = |ledger: &ConductorRequestLedger, key: &str| {
+		ledger
+			.request(id(key))
+			.unwrap()
+			.recipient()
+			.holder()
+			.unwrap()
+			.generation
+	};
+	assert_eq!(generation(&ledger, "q1"), 1);
+	assert_eq!(generation(&ledger, "q2"), 1);
+	// One command therefore vacates the seat for both.
+	ledger
+		.apply(LedgerCommand::RecipientRunEnded {
+			seat,
+			task: TASK_A,
+			run: RUN_A2,
+			generation: 1,
+		})
+		.unwrap();
+	assert_eq!(generation(&ledger, "q1"), 2);
+	assert_eq!(generation(&ledger, "q2"), 2);
 }
 
 #[test]
@@ -1191,6 +1482,32 @@ fn migrating_an_item_moves_all_of_its_requests_to_the_successor() {
 }
 
 #[test]
+fn a_migrated_attempt_opens_nothing_even_when_it_held_no_open_request() {
+	for answered in [false, true] {
+		let mut ledger = ledger();
+		if answered {
+			ledger.apply(question("unread", item_member(1))).unwrap();
+			ledger.apply(answer("unread")).unwrap();
+			assert_eq!(ledger.unsettled_in_item(SUBNODE, &scope(1)).count(), 1);
+		}
+		ledger
+			.apply(LedgerCommand::MigrateItem {
+				subnode: SUBNODE,
+				item: scope(1),
+				successor_attempt: 2,
+				migration: "migration-1".into(),
+			})
+			.unwrap();
+		assert_eq!(ledger.unsettled_in_item(SUBNODE, &scope(1)).count(), 0);
+		invalid(&mut ledger, question("late", item_member(1)));
+		let json = serde_json::to_string(&ledger).unwrap();
+		let mut restored: ConductorRequestLedger = serde_json::from_str(&json).unwrap();
+		invalid(&mut restored, question("late", item_member(1)));
+		restored.apply(question("next", item_member(2))).unwrap();
+	}
+}
+
+#[test]
 fn cancelling_closes_terminally_and_wakes_the_waiting_run() {
 	let mut ledger = ledger();
 	ledger
@@ -1373,4 +1690,75 @@ fn delivery_commands_are_checked() {
 			.unwrap(),
 		vec![]
 	);
+}
+
+#[test]
+fn journal_stages_never_reopen() {
+	use RequestStage::*;
+	let run = Delivered { run: RUN_A };
+	assert!(Open.may_become(&Open));
+	assert!(Open.may_become(&PendingDelivery));
+	assert!(PendingDelivery.may_become(&run));
+	assert!(run.may_become(&PendingDelivery));
+	assert!(run.may_become(&Closed));
+	let read = Observed { run: RUN_A };
+	assert!(run.may_become(&read));
+	assert!(read.may_become(&Closed));
+	assert!(!read.may_become(&PendingDelivery));
+	assert!(!read.may_become(&Delivered { run: RUN_A2 }));
+	assert!(Closed.may_become(&Closed));
+	assert!(!Closed.may_become(&Open));
+	assert!(!Closed.may_become(&PendingDelivery));
+	assert!(!PendingDelivery.may_become(&Open));
+	assert!(!run.may_become(&Open));
+	assert!(Open.is_outstanding());
+	assert!(PendingDelivery.is_outstanding());
+	assert!(run.is_outstanding(), "an unread reply is still owed");
+	assert!(!read.is_outstanding());
+	assert!(!Closed.is_outstanding());
+}
+
+#[test]
+fn the_ledger_round_trips_through_json() {
+	let mut ledger = ledger();
+	ledger.apply(question("q1", item_member(1))).unwrap();
+	ledger
+		.apply(open_with(
+			"plan",
+			ConductorRequestKind::TopologyRequest,
+			person(),
+			Some(PROPOSAL),
+		))
+		.unwrap();
+	ledger.apply(answer("q1")).unwrap();
+	let json = serde_json::to_string(&ledger).unwrap();
+	let back: ConductorRequestLedger = serde_json::from_str(&json).unwrap();
+	assert_eq!(back, ledger);
+}
+
+#[test]
+fn the_deciding_run_stays_on_the_request_it_decided() {
+	let ledger = ledger();
+	let (ledger, _) = ledger
+		.decide_as(question("q1", member("a", TASK_A, RUN_A)), Some(RUN_A))
+		.unwrap();
+	let q1 = ConductorRequestId::mint(CARD, "q1");
+	let decided_by = |ledger: &ConductorRequestLedger| {
+		ledger
+			.requests()
+			.find(|r| r.id() == q1)
+			.unwrap()
+			.decided_by()
+	};
+	assert_eq!(decided_by(&ledger), None, "opening decides nothing");
+	let (ledger, _) = ledger.decide_as(answer("q1"), Some(CONDUCTOR)).unwrap();
+	assert_eq!(decided_by(&ledger), Some(CONDUCTOR));
+	// A later command from another Run does not take the decision over.
+	let (ledger, _) = ledger
+		.decide_as(
+			question("q2", member("b", TASK_B, RUN_B)),
+			Some(NEXT_CONDUCTOR),
+		)
+		.unwrap();
+	assert_eq!(decided_by(&ledger), Some(CONDUCTOR));
 }

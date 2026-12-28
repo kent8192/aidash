@@ -14,6 +14,7 @@ for root in enterprise/infra/gcp/bootstrap enterprise/infra/gcp/environments ent
   terraform -chdir="$root" test -no-color
 done
 python3 -m unittest discover -s enterprise/infra/gcp/tests -v
+python3 -m unittest discover -s enterprise/infra/gcp/bootstrap/tests -v
 python3 -m unittest discover -s enterprise/infra/delivery/tests -v
 python3 -m unittest discover -s enterprise/infra/delivery/control/tests -v
 python3 -m unittest discover -s enterprise/infra/delivery/gcp -p "test_*.py" -v

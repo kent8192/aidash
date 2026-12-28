@@ -3227,3 +3227,59 @@ async fn deployment_administrators_cannot_read_write_or_control_agent_generation
 	assert_eq!(status, 403, "{response}");
 	cleanup(f, &url, &schema).await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn generated_agent_policy_accepts_and_discards_legacy_reservation_limits(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let mut spec = definition(&app, &token).await;
+	spec["approval_required"] = json!(false);
+	spec["limits"]["token_budget"] = json!(2_000_000);
+	let (status, body) = app
+		.post_as(
+			&token,
+			"/api/generation/acme/policies/research",
+			json!({"expected_revision":0,"spec":spec}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let model = json!({
+		"id":"large-output-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Large output model"},"description":{"en":"Budget fixture"},
+		"capabilities":[],"languages":["en"],"tags":[],
+		"schema":{"type":"object"},
+		"config":{"provider":"openai_compatible","model_id":"google/gemini-3.8-flash",
+			"endpoint":"https://openrouter.ai/api/v1","context_window":1048576,"provider_max_output_tokens":65536,
+			"modalities":["text"],"cost":{}}
+	});
+	let (status, body) = app.post_as(&token, "/api/registry", model).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = app.post_as(
+		&token,
+		"/api/authorization/acme/catalog",
+		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"large-output-model","version":"1.0.0"},"expected_revision":0,"enabled":true}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	spec["template"]["config"]["model"] = json!({"id":"large-output-model","version":"1.0.0"});
+	spec["limits"]["tokens_per_agent"] = json!(1_114_111);
+	let (status, body) = app
+		.post_as(
+			&token,
+			"/api/generation/acme/policies/research",
+			json!({"expected_revision":1,"spec":spec}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+
+	let (status, policies) = app.get_as(&token, "/api/generation/acme/policies").await;
+	assert_eq!(status, 200, "{policies}");
+	let limits = policies[0]["spec"]["limits"].as_object().unwrap();
+	assert!(!limits.contains_key("tokens_per_agent"));
+	assert!(!limits.contains_key("token_budget"));
+	cleanup(f, &url, &schema).await;
+}

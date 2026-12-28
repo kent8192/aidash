@@ -1003,6 +1003,24 @@ fn fragment_batches(fragments: &[Fragment], max_bytes: usize) -> Result<Vec<Vec<
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn default_source_uses_the_builtin_version_admitted_to_the_run() {
+		let node = "aidash://fixture";
+		let source = aidash_domain::registry::bindings::sources::NativeContext {
+			schema_version: 1,
+			source:
+				aidash_domain::registry::bindings::sources::NativeSource::WorkspaceObservation {},
+			context_source: None,
+		};
+		let mut declaration = source.declaration(&QualifiedRef::builtin(node, "workspace_read"));
+		let old = ["workspace_observe", "workspace_read"].map(|name| QualifiedRef {
+			version: "1.0.0".into(),
+			..QualifiedRef::builtin(node, name)
+		});
+		align_default_source_tools(&mut declaration, &old);
+		assert_eq!(declaration.tools.read, old);
+		assert_eq!(declaration.tools.detail, Some(old[0].clone()));
+	}
 	fn fragment(item: usize, bytes: usize) -> Fragment {
 		Fragment {
 			pointer: format!("/@text/{item}/{}", item + bytes),

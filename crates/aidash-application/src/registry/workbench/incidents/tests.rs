@@ -35,6 +35,13 @@ async fn get(repository: &Repository, id: Uuid) -> Result<Incident> {
 	))
 	.await
 }
+async fn events(repository: &Repository, id: Uuid) -> Result<Vec<IncidentEvent>> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::events(repository, outside, id).await,
+	))
+	.await
+}
 async fn update(repository: &Repository, id: Uuid, input: UpdateIncident) -> Result<Incident> {
 	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
@@ -383,6 +390,45 @@ impl IncidentRetentionScope for Scope<'_> {
 	}
 }
 #[rstest]
+#[tokio::test]
+async fn creation_commits_current_manage_authority_record_and_source_history_together() {
+	let r = Repository::new();
+	let result = create(&r, reference(), new_incident()).await.unwrap();
+	assert_eq!(result.revision, 1);
+	assert_eq!(result.status, "open");
+	assert_eq!(result.severity, "high");
+	assert_eq!(
+		result.evidence[0]["sha256"],
+		"b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+	);
+	let s = r.state.lock().unwrap();
+	assert_eq!(s.commits, 1);
+	assert!(!s.active);
+	assert_eq!(s.saved.as_ref().unwrap().id, result.id);
+	assert_eq!(
+		s.events,
+		vec![(
+			"reader".into(),
+			json!({"created":true,"severity":"high","status":"open","evidence_count":1})
+		)]
+	);
+	assert_eq!(s.evaluations[0].action, "agent_incident.manage");
+	assert_eq!(
+		s.calls,
+		vec![
+			"begin",
+			"target",
+			"inspection",
+			"effective",
+			"identity",
+			"policy",
+			"insert",
+			"event",
+			"read"
+		]
+	);
+}
+#[rstest]
 #[case("denied")]
 #[case("kind")]
 #[case("history")]
@@ -531,6 +577,26 @@ async fn listing_scans_full_hidden_pages_without_consuming_visible_slots() {
 	assert_eq!(s.commits, 1);
 }
 #[rstest]
+#[tokio::test]
+async fn event_history_is_authorized_under_the_locked_incident_and_returned_chronologically() {
+	let r = Repository::new();
+	let rows = events(&r, r.prior.id).await.unwrap();
+	assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+	let s = r.state.lock().unwrap();
+	assert_eq!(
+		s.calls,
+		vec![
+			"begin",
+			"read_locked",
+			"inspection",
+			"identity",
+			"policy",
+			"events"
+		]
+	);
+	assert_eq!(s.commits, 1);
+}
+#[rstest]
 #[case(false)]
 #[case(true)]
 #[tokio::test]
@@ -564,4 +630,18 @@ async fn retention_discards_payloads_atomically_while_retaining_source_digest_an
 		assert_eq!(copies[0]["recorded_at"], r.prior.evidence[0]["recorded_at"]);
 	}
 	assert!(!s.active);
+}
+#[rstest]
+#[tokio::test]
+async fn cancelled_history_append_releases_the_uncommitted_record_update() {
+	let mut r = Repository::new();
+	r.pause_event = true;
+	let mut future = Box::pin(update(&r, r.prior.id, change("open")));
+	assert!(futures_util::poll!(&mut future).is_pending());
+	assert!(r.state.lock().unwrap().active);
+	drop(future);
+	let s = r.state.lock().unwrap();
+	assert!(!s.active);
+	assert_eq!(s.commits, 0);
+	assert!(s.saved.is_none() && s.events.is_empty());
 }

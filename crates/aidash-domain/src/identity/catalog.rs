@@ -133,12 +133,45 @@ mod tests {
 	}
 
 	#[rstest::rstest]
+	#[case::initial(0, true)]
+	#[case::last_mutable(i64::MAX - 1, true)]
+	#[case::negative(-1, false)]
+	#[case::overflow(i64::MAX, false)]
+	fn revisions_allow_the_initial_and_last_nonoverflowing_updates(
+		#[case] expected: i64,
+		#[case] allowed: bool,
+	) {
+		assert_eq!(super::validate_revision(expected).is_ok(), allowed);
+	}
+
+	#[rstest::rstest]
 	fn an_approval_without_a_restriction_admits_everyone() {
 		let restriction = CatalogRestriction::default();
 		assert!(restriction.is_unrestricted());
 		assert!(restriction.allows("alice", &groups(&["members"])));
 		assert!(restriction.allows("agent@1", &BTreeSet::new()));
 		assert_eq!(restriction.clone().normalized(), None);
+	}
+
+	#[rstest::rstest]
+	fn a_named_subject_admits_only_that_subject() {
+		let restriction = CatalogRestriction {
+			subjects: groups(&["alice"]),
+			groups: BTreeSet::new(),
+		};
+		assert!(restriction.allows("alice", &BTreeSet::new()));
+		assert!(!restriction.allows("bob", &groups(&["members"])));
+	}
+
+	#[rstest::rstest]
+	fn an_assignable_group_admits_its_current_members() {
+		let restriction = CatalogRestriction {
+			subjects: BTreeSet::new(),
+			groups: groups(&["reviewers"]),
+		};
+		assert!(restriction.allows("bob", &groups(&["reviewers", "members"])));
+		assert!(!restriction.allows("carol", &groups(&["members"])));
+		assert!(!restriction.allows("carol", &BTreeSet::new()));
 	}
 
 	#[rstest::rstest]
@@ -171,5 +204,39 @@ mod tests {
 			groups: groups(&["reviewers"]),
 		};
 		assert!(valid.validate().is_ok());
+	}
+
+	#[rstest::rstest]
+	fn a_union_keeps_existing_members_and_adds_only_the_new_ones() {
+		let current = CatalogRestriction {
+			subjects: groups(&["alice"]),
+			groups: groups(&["reviewers"]),
+		};
+		let proposed = CatalogRestriction {
+			subjects: groups(&["alice", "writer@1"]),
+			groups: BTreeSet::new(),
+		};
+		let union = current.union(&proposed);
+		assert_eq!(union.subjects, groups(&["alice", "writer@1"]));
+		assert_eq!(union.groups, groups(&["reviewers"]));
+		assert!(union.contains(&current));
+		assert!(union.contains(&proposed));
+	}
+
+	#[rstest::rstest]
+	fn a_binding_without_a_restriction_keeps_its_previous_serialized_shape() {
+		let binding = Binding {
+			tenant: "acme".into(),
+			node: "brave-otter-k3m9q2xa".parse().unwrap(),
+			entry_id: "skill".into(),
+			entry_version: "1.0.0".into(),
+			enabled: true,
+			revision: 1,
+			restriction: None,
+		};
+		assert_eq!(
+			serde_json::to_value(&binding).unwrap(),
+			serde_json::json!({"tenant":"acme","node":"brave-otter-k3m9q2xa","entry_id":"skill","entry_version":"1.0.0","enabled":true,"revision":1})
+		);
 	}
 }

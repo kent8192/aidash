@@ -1416,6 +1416,44 @@ async fn a_thread_wipe_waits_for_a_saving_volume_and_a_stowed_copy(
 	assert!(error.contains("stored copy"), "{error}");
 }
 
+/// Only the Layer of an ended Task that could not be saved is discardable: a
+/// running Task's Recovering Layer or a waiting Task's Unsaved one is not, so
+/// the discard API and the list of Layers to decide on share one gate.
+#[rstest::rstest]
+#[tokio::test]
+async fn only_an_ended_tasks_unsaved_layer_is_discardable(#[future] database: DatabaseFixture) {
+	use crate::apps::execution::repositories::task_pods::unsaved::discardable;
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let task = rig.task().await;
+	let (layer, _) = rig.place(task).await;
+	let row = rig.rows(layer).await.layer;
+	let gate = |state: LayerState, ended: bool, discarded: bool| {
+		let mut layer = row.clone();
+		layer.state = state.as_str().to_owned();
+		layer.task_ended = ended;
+		layer.discarded = discarded;
+		discardable(&layer)
+	};
+	for state in [LayerState::Unsaved, LayerState::Recovering] {
+		assert!(
+			!gate(state, false, false),
+			"{state:?} of a Task that has not ended"
+		);
+		assert!(gate(state, true, false), "{state:?} of an ended Task");
+		assert!(!gate(state, true, true), "{state:?} already discarded");
+	}
+	for state in [
+		LayerState::Active,
+		LayerState::Saving,
+		LayerState::Stowed,
+		LayerState::Releasing,
+		LayerState::Released,
+	] {
+		assert!(!gate(state, true, false), "{state:?}");
+	}
+}
+
 /// Place the Task Pod of `leased`'s Run in `space`, as its worker does.
 async fn place_leased(
 	rig: &Rig,

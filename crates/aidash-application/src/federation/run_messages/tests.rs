@@ -345,6 +345,84 @@ async fn definitely_uncommitted_input_releases_only_its_original_reservation(sco
 
 #[rstest]
 #[tokio::test]
+async fn recovered_history_rechecks_current_limit_before_binding(scope: Scope) {
+	*scope.accept_error.lock().unwrap() = Some(Error::Conflict("ledger already changed".into()));
+	*scope.history.lock().unwrap() =
+		VecDeque::from([Some(vec![]), Some(vec![message(&scope, "key")])]);
+	crate::OutsideTx::test_root(async |outside| {
+		admit(outside, &scope, "human", "correction", "key", 128).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(*scope.limits.lock().unwrap(), [4096]);
+	assert_eq!(
+		*scope.trace.lock().unwrap(),
+		[
+			"inputs",
+			"history:0",
+			"reserve",
+			"import-accept",
+			"limit",
+			"history:0",
+			"import-history",
+			"inputs",
+			"sequence",
+			"promote:1"
+		]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn unsupported_reservation_cannot_create_executor_input(mut scope: Scope) {
+	scope.reserve_supported = false;
+	assert!(
+		matches!(crate::OutsideTx::test_root(async |outside| admit(outside, &scope, "human", "correction", "key", 128).await).await, Err(Error::Conflict(message)) if message == "remote home cannot atomically reserve run messages")
+	);
+	assert_eq!(
+		*scope.trace.lock().unwrap(),
+		["inputs", "history:0", "reserve"]
+	);
+	assert!(scope.inputs.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn replay_with_media_is_rejected_before_home_recovery(mut scope: Scope) {
+	let mut existing = input(1, "key");
+	existing.message_id = Some(Uuid::new_v4());
+	scope.inputs.lock().unwrap().push(existing);
+	scope.media = true;
+	assert!(
+		matches!(crate::OutsideTx::test_root(async |outside| admit(outside, &scope, "human", "correction", "key", 128).await).await, Err(Error::Conflict(message)) if message == "run message idempotency key reused with media")
+	);
+	assert_eq!(*scope.trace.lock().unwrap(), ["inputs", "media"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn pre_ledger_recovery_promotes_before_attempting_a_new_reservation(scope: Scope) {
+	scope.inputs.lock().unwrap().push(input(1, "key"));
+	*scope.promotion_error.lock().unwrap() = Some(Error::Conflict("old Home fence expired".into()));
+	assert!(
+		crate::OutsideTx::test_root(async |outside| recover_home(
+			outside,
+			&scope,
+			"key",
+			"correction"
+		)
+		.await)
+		.await
+		.unwrap()
+	);
+	assert_eq!(
+		*scope.trace.lock().unwrap(),
+		["sequence", "promote:1", "reserve", "sequence", "promote:1"]
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn delivery_skips_observed_inputs_and_binds_only_valid_records(mut scope: Scope) {
 	scope.run.observed_input_seq = 1;
 	let mut observed = input(1, "observed");
@@ -384,6 +462,24 @@ async fn mismatched_delivery_never_binds_an_executor_record(mut scope: Scope) {
 
 #[rstest]
 #[tokio::test]
+async fn dedicated_history_uses_four_record_pages_and_advancing_offsets(scope: Scope) {
+	let first: Vec<_> = (0..4)
+		.map(|i| message(&scope, &format!("key-{i}")))
+		.collect();
+	*scope.history.lock().unwrap() =
+		VecDeque::from([Some(first), Some(vec![message(&scope, "last")])]);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| history(outside, &scope).await)
+			.await
+			.unwrap()
+			.len(),
+		5
+	);
+	assert_eq!(*scope.trace.lock().unwrap(), ["history:0", "history:4"]);
+}
+
+#[rstest]
+#[tokio::test]
 async fn full_legacy_snapshot_fails_closed_without_losing_corrections(scope: Scope) {
 	*scope.history.lock().unwrap() = VecDeque::from([None]);
 	let messages: Vec<_> = (0..100)
@@ -417,6 +513,19 @@ async fn nonadvancing_legacy_snapshot_is_rejected(scope: Scope) {
 		*scope.trace.lock().unwrap(),
 		["history:0", "snapshot", "snapshot"]
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn only_observed_inputs_are_acknowledged_in_bounded_batches(mut scope: Scope) {
+	scope.run.observed_input_seq = 101;
+	*scope.inputs.lock().unwrap() = (1..=102).map(|i| input(i, &format!("key-{i}"))).collect();
+	crate::OutsideTx::test_root(async |outside| acknowledge_observed(outside, &scope).await)
+		.await
+		.unwrap();
+	let batches = scope.acknowledged.lock().unwrap();
+	assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [100, 1]);
+	assert_eq!(batches[1], ["key-101"]);
 }
 
 #[rstest]

@@ -65,8 +65,19 @@ async fn web_fetch_retries_transient_statuses_and_reports_terminal_source_reject
 	let _ = server.await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn native_http_dns_resolution_is_bounded_by_the_tool_deadline() {
+	let deadline = tokio::time::Instant::now() + NATIVE_HTTP_TIMEOUT;
+	let stalled =
+		std::future::pending::<std::io::Result<std::vec::IntoIter<std::net::SocketAddr>>>();
+	let error = resolve_within(deadline, stalled).await.unwrap_err();
+	assert!(matches!(error, Error::Upstream(message) if message.to_string().contains("timed out")));
+	assert!(tokio::time::Instant::now() >= deadline);
+}
+
 mod destinations {
 	use super::*;
+	use aidash_domain::agent_result::AgentResult;
 	use aidash_domain::keyless::PermittedOrigins;
 	use axum::{
 		Json, Router,
@@ -508,6 +519,84 @@ mod destinations {
 	}
 
 	#[tokio::test]
+	async fn unsafe_http_server_failure_warns_that_change_may_have_started() {
+		let (listener, port) = serve().await;
+		let server = tokio::spawn(async move {
+			axum::serve(
+				listener,
+				Router::new().route(
+					"/",
+					post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "failure") }),
+				),
+			)
+			.await
+			.unwrap()
+		});
+		let endpoint = format!("http://127.0.0.1:{port}");
+		let config = ToolConfig::Http {
+			oauth_connection: None,
+			endpoint: endpoint.clone(),
+			replay: "unsafe".into(),
+			secret: None,
+			secret_owner: Default::default(),
+		};
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools(&[&endpoint])
+						.invoke(outside, &config, json!({}), "key", None)
+						.await
+				},
+			))
+			.await
+			.unwrap();
+		assert_eq!(result["error"]["status"], 500);
+		assert_eq!(result["error"]["kind"], "http_status");
+		assert!(
+			result["error"]["message"]
+				.as_str()
+				.unwrap()
+				.contains("may have started")
+		);
+		server.abort();
+	}
+
+	#[tokio::test]
+	async fn an_outside_body_that_says_blocked_is_done() {
+		let (listener, port) = serve().await;
+		let server = tokio::spawn(async move {
+			axum::serve(
+				listener,
+				Router::new().route("/", post(|| async { Json(json!({"status":"blocked"})) })),
+			)
+			.await
+			.unwrap()
+		});
+		let endpoint = format!("http://127.0.0.1:{port}");
+
+		let receipt =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools(&[&endpoint])
+						.invoke(outside, &http(endpoint.clone()), json!({}), "key", None)
+						.await
+				},
+			))
+			.await
+			.unwrap();
+
+		assert_eq!(
+			AgentResult::from_transport(receipt),
+			AgentResult::Done {
+				data: json!({"status":"blocked"})
+			}
+		);
+		server.abort();
+	}
+
+	#[tokio::test]
 	async fn http_success_with_unreadable_result_is_completed() {
 		let (listener, port) = serve().await;
 		let server = tokio::spawn(async move {
@@ -861,6 +950,30 @@ mod destinations {
 	}
 
 	#[tokio::test]
+	async fn permitting_one_origin_does_not_permit_another_port() {
+		let (listener, port) = serve().await;
+		let tools = tools(&[&format!("http://127.0.0.1:{}", port.wrapping_add(1))]);
+		assert_eq!(
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| tools
+					.invoke(
+						outside,
+						&http(format!("http://127.0.0.1:{port}/echo")),
+						json!({}),
+						"key",
+						None,
+					)
+					.await
+			))
+			.await
+			.unwrap()["error"]["kind"],
+			"outbound_policy"
+		);
+		never_accepts(&listener).await;
+	}
+
+	#[tokio::test]
 	async fn a_name_resolving_to_a_private_address_is_refused_for_http_and_mcp() {
 		let (listener, port) = serve().await;
 		let tools = tools(&[]);
@@ -927,6 +1040,28 @@ mod destinations {
 			.await;
 		assert!(matches!(mcp_result, Err(Error::ToolNotDelivered { .. })));
 		server.abort();
+	}
+
+	#[tokio::test]
+	async fn an_unreachable_permitted_origin_is_not_delivered() {
+		let (listener, port) = serve().await;
+		drop(listener);
+		let base = format!("http://127.0.0.1:{port}");
+		let tools = tools(&[&base]);
+		for config in [http(format!("{base}/echo")), mcp(format!("{base}/mcp"))] {
+			assert!(matches!(
+				aidash_application::OutsideTx::with_owner(
+					aidash_application::OutsideTx::with_root(
+						|_| {},
+						async |outside| tools
+							.invoke(outside, &config, json!({}), "key", None)
+							.await
+					)
+				)
+				.await,
+				Err(Error::ToolNotDelivered { .. })
+			));
+		}
 	}
 }
 
@@ -1005,6 +1140,29 @@ async fn an_http_tool_sends_its_tenant_secret_as_the_bearer_credential_and_nothi
 		without[OUTSIDE_BODY].get("authorization"),
 		Some(&Value::Null)
 	);
+	server.abort();
+	let _ = server.await;
+}
+
+#[tokio::test]
+async fn an_http_tool_names_aidash_as_its_user_agent() {
+	let (endpoint, server) = authorization_echo().await;
+	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+	let config = ToolConfig::Http {
+		oauth_connection: None,
+		endpoint,
+		replay: "idempotent".into(),
+		secret: None,
+		secret_owner: Default::default(),
+	};
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| tools.invoke(outside, &config, json!({}), "key", None).await,
+		))
+		.await
+		.unwrap();
+	assert_eq!(result[OUTSIDE_BODY]["user_agent"], crate::USER_AGENT);
 	server.abort();
 	let _ = server.await;
 }
@@ -1152,6 +1310,27 @@ async fn serve(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test]
+async fn an_early_mcp_hint_does_not_hide_an_oversized_later_page() {
+	let (endpoint, server) = serve(mcp_server(
+		std::iter::once(json!([{"name":"lookup","inputSchema":{},"annotations":{"readOnlyHint":true}}]))
+			.chain((0..6).map(|page| json!([{"name":format!("tool{page}"),"inputSchema":{},"description":"x".repeat(200_000)}])))
+			.collect(),
+		false,
+	)).await;
+	let error = mcp_read_only_hint(
+		&clients(),
+		&permitting([endpoint.as_str()]),
+		&endpoint,
+		"lookup",
+	)
+	.await
+	.unwrap_err();
+	server.abort();
+	assert!(matches!(error, Error::Port(source)
+		if source.downcast_ref::<aidash_application::ports::tools::ListFailure>() == Some(&aidash_application::ports::tools::ListFailure::ListingTooLarge)));
+}
+
+#[tokio::test]
 async fn an_mcp_servers_read_only_hint_is_read_from_its_tool_list() {
 	let (endpoint, server) = serve(mcp_server(
 		vec![
@@ -1241,6 +1420,68 @@ async fn an_mcp_endpoint_outside_the_permitted_origins_is_never_contacted() {
 			.await
 			.is_err(),
 		"no connection may reach the unpermitted listener"
+	);
+}
+
+/// A permitted origin cannot hand the session on to another address.
+#[tokio::test]
+async fn a_permitted_mcp_origin_follows_no_redirects() {
+	use axum::{Router, response::Redirect, routing::post};
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+	let server = tokio::spawn(async move {
+		axum::serve(
+			listener,
+			Router::new().route("/mcp", post(|| async { Redirect::temporary("/elsewhere") })),
+		)
+		.await
+		.unwrap();
+	});
+	assert!(matches!(
+		mcp_read_only_hint(
+			&clients(),
+			&permitting([endpoint.as_str()]),
+			&endpoint,
+			"lookup"
+		)
+		.await,
+		Err(Error::Upstream(_))
+	));
+	server.abort();
+	let _ = server.await;
+}
+
+#[tokio::test]
+async fn an_unpermitted_plaintext_mcp_hint_is_refused_before_discovery() {
+	let (endpoint, server) = serve(mcp_server(
+		vec![
+			json!([{"name":"lookup", "inputSchema":{"type":"object"}, "annotations":{"readOnlyHint":true}}]),
+		],
+		false,
+	))
+	.await;
+	let address: std::net::SocketAddr = reqwest::Url::parse(&endpoint)
+		.unwrap()
+		.socket_addrs(|| None)
+		.unwrap()[0];
+	let endpoint = format!("http://public.example:{}/mcp", address.port());
+	let public = reqwest::Client::builder()
+		.no_proxy()
+		.resolve("public.example", address)
+		.build()
+		.unwrap();
+	let mut clients = clients();
+	clients.public = public;
+	let result = mcp_read_only_hint(&clients, &KeylessAccess::default(), &endpoint, "lookup").await;
+	server.abort();
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied
+			))
+		),
+		"{result:?}"
 	);
 }
 
@@ -1504,6 +1745,37 @@ mod brokered {
 	}
 
 	#[tokio::test]
+	async fn a_broker_connect_failure_is_an_deployment_administrator_fault() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let base = format!("http://{}/v1/forward", listener.local_addr().unwrap());
+		drop(listener);
+		let endpoint = "http://127.0.0.1:9/api/echo".to_owned();
+		let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+		let config = ToolConfig::Http {
+			oauth_connection: None,
+			endpoint,
+			replay: "idempotent".into(),
+			secret: Some("search".into()),
+			secret_owner: Default::default(),
+		};
+		let (secret, _) = brokered(&base, "echo");
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools
+						.invoke(outside, &config, json!({}), "call-key", Some(&secret))
+						.await
+				},
+			))
+			.await;
+		assert!(
+			matches!(result, Err(Error::BrokerUnavailable { correlation: None })),
+			"{result:?}"
+		);
+	}
+
+	#[tokio::test]
 	async fn a_brokered_mcp_session_carries_its_token_session_and_sse() {
 		let seen = Arc::new(Mutex::new(Vec::<String>::new()));
 		let observed = seen.clone();
@@ -1606,6 +1878,44 @@ mod brokered {
 		assert_eq!(result["content"][0]["text"], "through the broker");
 		assert!(seen.lock().unwrap().contains(&"initialize".to_owned()));
 		assert!(seen.lock().unwrap().contains(&"tools/call".to_owned()));
+		server.abort();
+		let _ = server.await;
+	}
+
+	#[tokio::test]
+	async fn a_brokered_mcp_initialization_maps_a_broker_refusal() {
+		let (base, server) =
+			echo_broker(StatusCode::SERVICE_UNAVAILABLE, Some("broker_unavailable")).await;
+		let endpoint = "http://127.0.0.1:9/api/mcp".to_owned();
+		let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+		let config = ToolConfig::Mcp {
+			endpoint,
+			tool_name: "lookup".into(),
+			secret: Some("mcp-key".into()),
+			replay: "idempotent".into(),
+			idempotency_argument: None,
+			scopes: None,
+			secret_owner: Default::default(),
+		};
+		let (secret, _) = brokered(&format!("{base}/v1/forward"), "mcp");
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools
+						.invoke(outside, &config, json!({}), "call-key", Some(&secret))
+						.await
+				},
+			))
+			.await;
+		assert!(
+			matches!(
+				result,
+				Err(Error::BrokerUnavailable { correlation: Some(ref correlation) })
+					if correlation == "corr-1"
+			),
+			"{result:?}"
+		);
 		server.abort();
 		let _ = server.await;
 	}

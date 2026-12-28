@@ -331,3 +331,11 @@ async fn trusted_successor_retries_do_not_need_to_reapply_the_old_proof() {
 		);
 	}
 }
+
+#[tokio::test]
+async fn transition_minting_rejects_invalid_claims_and_a_different_signer() {
+	assert!(mint_transition(&transition(), &signer(3)).await.is_err());
+	let mut claims = transition();
+	claims.retires_at += 1;
+	assert!(mint_transition(&claims, &signer(1)).await.is_err());
+}

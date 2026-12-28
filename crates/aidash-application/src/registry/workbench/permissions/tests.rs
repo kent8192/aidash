@@ -284,6 +284,32 @@ async fn subject_cannot_inspect_another_execution_identity_before_begin(
 }
 
 #[rstest]
+#[case(false, "agent", "inspection")]
+#[case(true, "tool", "kind")]
+#[tokio::test]
+async fn current_inspection_authority_and_agent_kind_gate_component_reads(
+	#[case] allowed: bool,
+	#[case] kind: &'static str,
+	#[case] denial: &str,
+) {
+	let mut repository = Repository::new();
+	repository.inspection_allowed = allowed;
+	repository.agent_kind = kind;
+	let error = inspect(&repository, reference("agent"), input())
+		.await
+		.unwrap_err();
+	if denial == "inspection" {
+		assert!(matches!(error, Error::ForbiddenBecause(_)));
+	} else {
+		assert!(matches!(error, Error::NotFound(ref value) if value == "agent version"));
+	}
+	let s = repository.state.lock().unwrap();
+	assert!(!s.active && !s.committed);
+	assert!(s.evaluations.is_empty());
+	assert!(!s.calls.iter().any(|v| v.starts_with("catalog:")));
+}
+
+#[rstest]
 #[tokio::test]
 async fn component_actions_use_exact_pinned_metadata_and_worker_context() {
 	let repository = Repository::new();
@@ -441,4 +467,17 @@ async fn thread_permission_uses_current_owner_and_the_final_action_revision(
 			json!({"thread_id":Uuid::from_u128(1),"node_id":"aidash://local","transport":"worker"})
 		);
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn cancelling_policy_evaluation_releases_the_uncommitted_scope() {
+	let mut repository = Repository::new();
+	repository.pause = true;
+	let mut future = Box::pin(inspect(&repository, reference("agent"), input()));
+	assert!(futures_util::poll!(&mut future).is_pending());
+	assert!(repository.state.lock().unwrap().active);
+	drop(future);
+	let s = repository.state.lock().unwrap();
+	assert!(!s.active && !s.committed);
 }

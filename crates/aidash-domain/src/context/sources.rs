@@ -163,6 +163,24 @@ mod tests {
 	use crate::context::source::{MAX_SOURCE_BYTES, QueryMaterial};
 	use serde_json::json;
 	#[test]
+	fn durable_roundtrip_recovers_only_the_same_inference_and_binding_graph() {
+		let observed = SourceObservation::new(
+			"4:9:3".into(),
+			"bindings-A".into(),
+			json!({"memory":{"fact":"observed"}}),
+		)
+		.unwrap();
+		let recovered: SourceObservation =
+			serde_json::from_slice(&serde_json::to_vec(&observed).unwrap()).unwrap();
+		assert_eq!(
+			recovered.at("4:9:3", "bindings-A").unwrap(),
+			Some(&observed.content)
+		);
+		assert!(recovered.at("5:9:3", "bindings-A").unwrap().is_none());
+		assert!(recovered.at("4:10:3", "bindings-A").unwrap().is_none());
+		assert!(recovered.at("4:9:3", "bindings-B").unwrap().is_none());
+	}
+	#[test]
 	fn corrupted_or_oversized_observation_cannot_reach_inference() {
 		let mut observed = SourceObservation::new(
 			"boundary".into(),
@@ -191,6 +209,41 @@ mod tests {
 			encoded.as_object().unwrap().keys().collect::<Vec<_>>(),
 			["binding_digest", "boundary", "content", "digest"]
 		);
+	}
+	#[test]
+	fn a_remote_observation_names_the_operation_of_its_receipt() {
+		let operation = Uuid::from_u128(5);
+		let remote = SourceObservation::new(
+			"key".into(),
+			"bindings".into(),
+			json!({"memory":null,"semantic_memory":{"operation_id":operation,"sources":[]}}),
+		)
+		.unwrap();
+		assert_eq!(remote.semantic_operation(), Some(operation));
+		let local = SourceObservation::new(
+			"key".into(),
+			"bindings".into(),
+			json!({"memory":null,"semantic_memory":{"thread":null,"memory":null}}),
+		)
+		.unwrap();
+		assert_eq!(local.semantic_operation(), None);
+	}
+	#[test]
+	fn skill_context_is_reused_only_at_the_same_record_revision_and_bindings() {
+		let mut observed =
+			SourceObservation::new("key".into(), "bindings".into(), json!({})).unwrap();
+		observed.skill = Some(SkillObservation::new(3, "Pinned Skills".into()).unwrap());
+		let recovered: SourceObservation =
+			serde_json::from_slice(&serde_json::to_vec(&observed).unwrap()).unwrap();
+		assert_eq!(
+			recovered.skill_at(3, "bindings").unwrap(),
+			Some("Pinned Skills")
+		);
+		assert_eq!(recovered.skill_at(4, "bindings").unwrap(), None);
+		assert_eq!(recovered.skill_at(3, "other").unwrap(), None);
+		let mut corrupted = recovered;
+		corrupted.skill.as_mut().unwrap().context = "Injected".into();
+		assert!(corrupted.skill_at(3, "bindings").is_err());
 	}
 	fn task() -> crate::Task {
 		serde_json::from_value(json!({"id":Uuid::nil(),"thread_id":Uuid::nil(),"title":"Task","description":"Describe","status":"RUNNING","requirements":{},"owner":null,"created_by":"human","dependencies":[],"parent_id":null,"revision":1,"created_at":"2026-10-02T00:00:00Z"})).unwrap()

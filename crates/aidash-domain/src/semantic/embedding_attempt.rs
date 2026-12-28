@@ -67,3 +67,9 @@ impl EmbeddingState {
 		}
 	}
 }
+#[test]
+fn only_a_durable_result_can_clear_an_uncertain_charge() {
+	assert!(EmbeddingState::lost_response(false).needs_consent());
+	assert!(EmbeddingState::Consumed.needs_consent());
+	assert!(!EmbeddingState::lost_response(true).needs_consent());
+}

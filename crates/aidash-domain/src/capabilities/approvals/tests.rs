@@ -137,6 +137,20 @@ fn workbench_approver_uses_only_the_approval_resource() {
 }
 
 #[rstest]
+#[case::ordinary(true, false, false, "approved")]
+#[case::grant(false, true, false, "approved")]
+#[case::approval(false, false, true, "pending")]
+#[case::unapprovable(false, false, false, "blocked")]
+fn requests_preserve_ordinary_grant_and_human_approval_precedence(
+	#[case] direct: bool,
+	#[case] grant: bool,
+	#[case] designated: bool,
+	#[case] state: &str,
+) {
+	assert_eq!(requested_state(direct, grant, designated).as_str(), state);
+}
+
+#[rstest]
 #[case::pending("pending", false, "approval_required", "pending")]
 #[case::expired("pending", true, "blocked", "expired")]
 #[case::denied("denied", false, "blocked", "denied")]
@@ -166,6 +180,30 @@ fn projection_keeps_the_existing_status_and_expiry_contract(
 	assert_eq!(value["approval_revision"], 7);
 	assert_eq!(value["effects_may_have_occurred"], true);
 	assert_eq!(value["targets"], record.data["targets"]);
+}
+
+#[rstest]
+fn the_decision_defaults_and_unknown_fields_match_the_http_contract() {
+	let key = Uuid::from_u128(1);
+	let value = json!({"idempotency_key":key,"expected_revision":3});
+	let decision: ApprovalDecision = serde_json::from_value(value.clone()).unwrap();
+	assert!(matches!(decision.choice, ApprovalChoice::AllowOnce));
+	let mut unexpected = value;
+	unexpected["unexpected"] = json!(true);
+	assert!(serde_json::from_value::<ApprovalDecision>(unexpected).is_err());
+}
+
+#[rstest]
+#[case::once("allow_once", |c: &ApprovalChoice| matches!(c, ApprovalChoice::AllowOnce))]
+#[case::run("allow_run", |c: &ApprovalChoice| matches!(c, ApprovalChoice::AllowRun))]
+#[case::always("allow_always", |c: &ApprovalChoice| matches!(c, ApprovalChoice::AllowAlways))]
+#[case::deny("deny", |c: &ApprovalChoice| matches!(c, ApprovalChoice::Deny))]
+fn the_decision_choices_use_their_wire_names(
+	#[case] name: &str,
+	#[case] is: fn(&ApprovalChoice) -> bool,
+) {
+	let choice: ApprovalChoice = serde_json::from_value(json!(name)).unwrap();
+	assert!(is(&choice), "{name}");
 }
 
 #[rstest]

@@ -87,6 +87,14 @@ impl SemanticSourceScope for Scope {
 	}
 }
 #[rstest]
+#[tokio::test]
+async fn exact_revision_and_digest_require_current_permission_before_content() {
+	let mut scope = Scope::new();
+	verify(&mut scope, Uuid::from_u128(1)).await.unwrap();
+	assert_eq!(scope.calls, vec!["sources", "entry", "permission", "text"]);
+	assert!(scope.visits.enter(key()).is_some());
+}
+#[rstest]
 #[case("missing")]
 #[case("deleted")]
 #[case("revision")]
@@ -125,6 +133,17 @@ async fn unavailable_source_remains_an_authority_denial() {
 	assert!(matches!(
 		verify(&mut scope, Uuid::from_u128(1)).await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+	assert_eq!(scope.calls, vec!["sources", "entry", "permission", "text"]);
+}
+#[rstest]
+#[tokio::test]
+async fn linked_content_change_invalidates_even_the_same_entry_revision() {
+	let mut scope = Scope::new();
+	scope.text = Some("updated linked content".into());
+	assert!(matches!(
+		verify(&mut scope, Uuid::from_u128(1)).await,
+		Err(Error::RemoteSemantic(Failure::Invalidated))
 	));
 	assert_eq!(scope.calls, vec!["sources", "entry", "permission", "text"]);
 }

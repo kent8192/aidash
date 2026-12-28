@@ -30,6 +30,16 @@ function fakeClient() {
 }
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+test("never cancels an in-flight refresh", async () => {
+  const client = fakeClient();
+  const { refresh } = coalescedRefresh(client);
+  refresh("state");
+  refresh("state");
+  refresh("state");
+  assert.equal(client.fetches.length, 1);
+  assert.ok(client.options.every((option) => option.cancelRefetch === false));
+});
+
 test("events during a fetch earn exactly one trailing refresh", async () => {
   const client = fakeClient();
   const { refresh } = coalescedRefresh(client);
@@ -42,6 +52,28 @@ test("events during a fetch earn exactly one trailing refresh", async () => {
   client.fetches[1]();
   await settle();
   assert.equal(client.fetches.length, 2, "no refresh without a new event");
+});
+
+test("an event overlapping a fetch it did not start refreshes again", async () => {
+  const client = fakeClient();
+  const { refresh } = coalescedRefresh(client);
+  void client.startExternalFetch();
+  refresh("state");
+  assert.equal(client.fetches.length, 1, "the external fetch is reused");
+  client.fetches[0]();
+  await settle();
+  assert.equal(client.fetches.length, 2, "its response may predate the event");
+});
+
+test("close stops pending trailing refreshes", async () => {
+  const client = fakeClient();
+  const { refresh, close } = coalescedRefresh(client);
+  refresh("state");
+  refresh("state");
+  close();
+  client.fetches[0]();
+  await settle();
+  assert.equal(client.fetches.length, 1);
 });
 
 test("a fetch it cannot wait on earns at most one trailing refresh", async () => {
@@ -60,4 +92,22 @@ test("a fetch it cannot wait on earns at most one trailing refresh", async () =>
   refresh("state");
   await settle();
   assert.equal(calls.length, 2);
+});
+
+test("only active fetches count as overlap", async () => {
+  // `invalidateQueries` refetches only active queries, so an inactive fetch
+  // is never waited on and needs no trailing refresh.
+  const calls = [];
+  const client = {
+    isFetching: (filters) => (filters.type === "active" ? 0 : 1),
+    invalidateQueries() {
+      calls.push(null);
+      if (calls.length > 10) throw new Error("refresh loop");
+      return Promise.resolve();
+    },
+  };
+  const { refresh } = coalescedRefresh(client);
+  refresh("state");
+  await settle();
+  assert.equal(calls.length, 1);
 });

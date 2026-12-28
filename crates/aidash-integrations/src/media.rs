@@ -513,6 +513,55 @@ mod tests {
 	}
 
 	#[test]
+	fn decodes_supported_audio_containers() {
+		for (mime, bytes) in [
+			(
+				"audio/aac",
+				include_bytes!("media/fixtures/short.aac").as_slice(),
+			),
+			(
+				"audio/mp4",
+				include_bytes!("media/fixtures/short.m4a").as_slice(),
+			),
+			(
+				"audio/mpeg",
+				include_bytes!("media/fixtures/short.mp3").as_slice(),
+			),
+			(
+				"audio/flac",
+				include_bytes!("media/fixtures/short.flac").as_slice(),
+			),
+			(
+				"audio/ogg",
+				include_bytes!("media/fixtures/short.ogg").as_slice(),
+			),
+		] {
+			let measured = validate(mime, bytes).unwrap_or_else(|e| panic!("{mime}: {e:?}"));
+			assert!(measured.duration_ms.unwrap() > 0, "{mime}: {measured:?}");
+		}
+	}
+
+	#[test]
+	fn decodes_opus_in_ogg_and_webm() {
+		for (mime, bytes) in [
+			(
+				"audio/ogg",
+				include_bytes!("media/fixtures/short-opus.ogg").as_slice(),
+			),
+			(
+				"audio/webm",
+				include_bytes!("media/fixtures/short-opus.webm").as_slice(),
+			),
+		] {
+			let measured = validate(mime, bytes).unwrap();
+			assert!(
+				(90..=120).contains(&measured.duration_ms.unwrap()),
+				"{mime}: {measured:?}"
+			);
+		}
+	}
+
+	#[test]
 	fn a_rendition_is_bounded_by_the_longest_decodable_audio() {
 		// No byte cap of its own (#1168): ten minutes render, within MAX_WAV_BYTES.
 		let longest = render_wav("audio/wav", &pcm_wav(600)).unwrap();
@@ -549,6 +598,12 @@ mod tests {
 				"{mime}: {original} {rendered}"
 			);
 		}
+	}
+
+	#[test]
+	fn svg_attachments_can_be_stored_without_raster_measurements() {
+		let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="3"/>"#;
+		assert_eq!(validate("image/svg+xml", svg), Ok(Measurements::default()));
 	}
 
 	#[test]

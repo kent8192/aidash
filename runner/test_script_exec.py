@@ -140,6 +140,52 @@ class ScriptExecTest(unittest.TestCase):
             {"first": {"code": "INV-1"}, "second": {"code": "INV-2"}},
         )
 
+    def test_python_mock_model_zero_network_and_failures(self) -> None:
+        source = (
+            "import json, sys, aidash\n"
+            "req = json.load(sys.stdin)\n"
+            "out = aidash.model.generate(req['model'], req['prompt'], schema=req['schema'])\n"
+            "print(json.dumps(out))\n"
+        )
+        schema = {
+            "type": "object",
+            "required": ["label"],
+            "properties": {"label": {"type": "string"}},
+            "additionalProperties": False,
+        }
+        ok = script_exec.execute_script(
+            language="python",
+            source=source,
+            stdin_text=json.dumps({"model": "test-m", "prompt": "hi", "schema": schema}),
+            effects=("model:test-m",),
+            api_url="http://127.0.0.1:1/",
+            mock_models=[{"label": "approved"}],
+        )
+        self.assertEqual(ok.exit_code, 0, ok.error)
+        self.assertEqual(ok.output, {"label": "approved"})
+
+        mismatch = script_exec.execute_script(
+            language="python",
+            source=source,
+            stdin_text=json.dumps({"model": "test-m", "prompt": "hi", "schema": schema}),
+            effects=("model:test-m",),
+            api_url="http://127.0.0.1:1/",
+            mock_models=[{"label": 123}],
+        )
+        self.assertNotEqual(mismatch.exit_code, 0)
+        self.assertIn("SCHEMA", mismatch.framed.decode("utf-8", errors="replace").upper() + (mismatch.error or "").upper())
+
+        exhausted = script_exec.execute_script(
+            language="python",
+            source=source,
+            stdin_text=json.dumps({"model": "test-m", "prompt": "hi", "schema": schema}),
+            effects=("model:test-m",),
+            api_url="http://127.0.0.1:1/",
+            mock_models=[],
+        )
+        self.assertNotEqual(exhausted.exit_code, 0)
+        self.assertIn("exhausted", (exhausted.error or "").lower())
+
     @unittest.skipUnless(HAS_DENO, "deno is not installed locally")
     def test_typescript_mock_model_zero_network(self) -> None:
         source = (

@@ -237,4 +237,13 @@ mod tests {
 		// The edited copy and a file under the original name cannot both be kept.
 		assert!(place(&[edited[0].clone(), file("queues/q/i/notes/report.md")]).is_err());
 	}
+
+	#[test]
+	fn a_job_without_a_prefix_gets_its_own_directory() {
+		let placed = destinations(&[file("answer.txt")], &[], Uuid::nil(), None).unwrap();
+		assert_eq!(
+			placed,
+			[format!("external-agent/{}/answer.txt", Uuid::nil())]
+		);
+	}
 }

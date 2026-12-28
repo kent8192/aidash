@@ -205,6 +205,19 @@ mod tests {
 	use crate::provider::ToolCall;
 	use rstest::rstest;
 
+	#[rstest]
+	fn compact_errors_and_identifiers_survive_large_payloads() {
+		let full = json!({"content":"data".repeat(5000),"path":"p","error":"denied","version":"v1","next_offset":99});
+		let m = compact_marker(12, "file_read", &full);
+		assert!(offload::is_marker(&m));
+		let preview: Value = serde_json::from_str(m["head"].as_str().unwrap()).unwrap();
+		assert_eq!(
+			preview,
+			json!({"path":"p","error":"denied","version":"v1","next_offset":99})
+		);
+		assert_eq!(m["journal"]["from_seq"], 12);
+	}
+
 	fn read(ctx: &mut Context, id: &str, version: &str, content: &str) {
 		push_read(
 			ctx,
@@ -301,6 +314,56 @@ mod tests {
 		let preview: Value = serde_json::from_str(marker["head"].as_str().unwrap()).unwrap();
 		assert_eq!(preview["digest"], digest);
 		assert!(preview.get("content").is_none());
+	}
+
+	#[rstest]
+	fn digest_free_skill_asset_reads_deduplicate_by_alias_and_path() {
+		let mut ctx = Context::default();
+		let full = json!({
+			"alias":"skill_guide_12345678",
+			"path":"references/notes.md",
+			"content":"data".repeat(500),
+			"offset":0,
+			"next_offset":null,
+			"truncated":false
+		});
+		push_read(
+			&mut ctx,
+			"asset-1",
+			"skill_asset_read",
+			json!({"alias":"skill_guide_12345678","path":"references/notes.md"}),
+			full.clone(),
+		);
+		push_read(
+			&mut ctx,
+			"asset-2",
+			"skill_asset_read",
+			json!({"alias":"skill_guide_12345678","path":"references/notes.md"}),
+			full.clone(),
+		);
+		ctx.cache_pin = Some(Pin {
+			features: Features {
+				tool_results: true,
+				..Default::default()
+			},
+			task_state: false,
+			salt_version: 1,
+		});
+		let contents: Vec<_> = native_context(&ctx, &json!({}))
+			.history
+			.into_iter()
+			.filter_map(|item| match item {
+				NativeMessage::Tool { envelope, .. } => Some(envelope.content),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(contents.len(), 2);
+		assert_eq!(contents[0], full);
+		assert_eq!(contents[1]["same_as_journal_seq"], 2);
+		assert_eq!(
+			contents[1]["version"],
+			json!({"alias":"skill_guide_12345678","path":"references/notes.md"})
+		);
 	}
 
 	#[rstest]

@@ -69,6 +69,22 @@ fn has(errors: &[Violation], rule: Rule, code: &str, path: &str) {
 }
 
 #[test]
+fn one_round_trips_and_matches_schema() {
+	let value = one();
+	let doc = parse(&value.to_string(), &ALL_PARTICIPANTS).unwrap();
+	let schema = serde_json::to_value(schemars::schema_for!(Topology)).unwrap();
+	let validator = jsonschema::validator_for(&schema).unwrap();
+	assert!(validator.is_valid(&value));
+	assert!(parse(&serde_json::to_string(&doc).unwrap(), &ALL_PARTICIPANTS).is_ok());
+	for path in ["/participants/0", ""] {
+		let mut bad = value.clone();
+		bad.pointer_mut(path).unwrap()["unknown"] = json!(true);
+		assert!(!validator.is_valid(&bad));
+		assert!(parse(&bad.to_string(), &ALL_PARTICIPANTS).is_err());
+	}
+}
+
+#[test]
 fn size_counts_bytes_before_parsing_and_text_counts_scalars() {
 	let mut doc = one();
 	doc["participants"][0]["why"] = json!("界".repeat(500));
@@ -88,6 +104,21 @@ fn size_counts_bytes_before_parsing_and_text_counts_scalars() {
 	] {
 		has(&e, Rule::Form, code, path);
 	}
+}
+
+#[test]
+fn reports_independent_violations_together() {
+	let mut doc = one();
+	doc["participants"] = json!([agent("a"), agent("b"), agent("c")]);
+	let mut thread = link();
+	thread["pass"] = json!([["a", "b"], ["b", "a"]]);
+	doc["threads"] = json!([thread]);
+	doc["exit_points"] = json!([]);
+	let e = errors(&doc);
+	has(&e, Rule::EntryExit, "empty_points", "/exit_points");
+	has(&e, Rule::Reachability, "unreachable", "/participants/2");
+	has(&e, Rule::Carriers, "stranded_carrier", "/participants/1");
+	assert!(e.iter().any(|e| e.rule == Rule::Cycles));
 }
 
 #[test]
@@ -158,6 +189,54 @@ fn people_nodes_and_board_rules_use_the_written_relations() {
 }
 
 #[test]
+fn agent_only_stage_refuses_people_nodes_and_external_agents() {
+	for participant in [
+		json!({"id":"a","person":"requester","why":"standard"}),
+		json!({"id":"a","node":"remote","why":"standard"}),
+		json!({
+			"id":"a",
+			"external_agent":"claude-code@1.0.0",
+			"why":"standard"
+		}),
+	] {
+		let mut doc = one();
+		doc["participants"] = json!([participant]);
+		let violations = parse(
+			&doc.to_string(),
+			&Support {
+				participants: &[ParticipantKind::Agent],
+				..ALL_PARTICIPANTS
+			},
+		)
+		.unwrap_err();
+		let refusal = violations
+			.iter()
+			.find(|violation| violation.code == "not_supported_yet")
+			.unwrap_or_else(|| panic!("{violations:?}"));
+		assert_eq!(refusal.path, "/participants/0");
+		assert!(
+			refusal.message.contains("is not supported yet"),
+			"{refusal:?}"
+		);
+	}
+}
+
+#[test]
+fn malformed_objects_report_the_independent_field_paths() {
+	let mut doc = one();
+	doc["participants"][0]
+		.as_object_mut()
+		.unwrap()
+		.remove("why");
+	doc["typo/why"] = json!("text");
+	doc["extra"] = json!([]);
+	let e = errors(&doc);
+	has(&e, Rule::Form, "missing_field", "/participants/0/why");
+	has(&e, Rule::Form, "unknown_field", "/typo~1why");
+	has(&e, Rule::Form, "unknown_field", "/extra");
+}
+
+#[test]
 fn board_uses_distinct_members_and_writers_for_reachability() {
 	let mut doc = one();
 	let mut board = link();
@@ -215,6 +294,84 @@ fn duplicate_ids_and_thread_local_references_are_reported_at_their_use() {
 		("outside_thread", "/threads/0/pass/0/1"),
 	] {
 		has(&e, Rule::Form, code, path);
+	}
+}
+
+#[test]
+fn routed_star_returns_to_each_asker_and_chain_keeps_the_conductors_address() {
+	for star in [true, false] {
+		let ids = ["lead", "second", "third"];
+		let mut doc = one();
+		doc["participants"] = json!(ids.map(agent));
+		doc["entry_points"] = json!(["lead"]);
+		doc["exit_points"] = if star {
+			json!(["lead"])
+		} else {
+			json!(["third"])
+		};
+		doc["threads"] = json!(
+			(1..3)
+				.map(|i| {
+					let a = if star { "lead" } else { ids[i - 1] };
+					let b = ids[i];
+					let mut l = link();
+					l["id"] = json!(format!("to-{b}"));
+					l["participants"] = json!([a, b]);
+					l["writers"] = json!([a, b]);
+					l[if star { "ask" } else { "pass" }] = json!([[a, b]]);
+					l
+				})
+				.collect::<Vec<_>>()
+		);
+		let doc = parse(&doc.to_string(), &ALL_PARTICIPANTS).unwrap();
+		let mut work = team::Work::default();
+		let wake = work.handoff(&doc, "request").unwrap();
+		assert_eq!(wake[0].recipient.as_deref(), Some("lead"));
+		assert!(work.ask(&doc, "lead", "absent", "third", "bypass").is_err());
+		if star {
+			for id in &ids[1..] {
+				assert_eq!(
+					work.ask(&doc, "lead", &format!("to-{id}"), id, "research")
+						.unwrap()[0]
+						.recipient
+						.as_deref(),
+					Some(*id)
+				);
+				assert!(work.answer(&doc, "lead", "too early").is_err());
+				assert_eq!(
+					work.answer(&doc, id, "found").unwrap()[0]
+						.recipient
+						.as_deref(),
+					Some("lead")
+				);
+			}
+			assert_eq!(
+				work.answer(&doc, "lead", "combined").unwrap()[0].recipient,
+				None
+			);
+		} else {
+			assert!(work.answer(&doc, "lead", "too early").is_err());
+			assert_eq!(
+				work.pass(&doc, "lead", "draft", None, DEFAULT_MAX_ROUNDS)
+					.unwrap()
+					.notices[0]
+					.recipient
+					.as_deref(),
+				Some("second")
+			);
+			assert_eq!(
+				work.pass(&doc, "second", "edited", None, DEFAULT_MAX_ROUNDS)
+					.unwrap()
+					.notices[0]
+					.recipient
+					.as_deref(),
+				Some("third")
+			);
+			assert_eq!(
+				work.answer(&doc, "third", "complete").unwrap()[0].recipient,
+				None
+			);
+		}
 	}
 }
 
@@ -320,6 +477,38 @@ fn replacement_keeps_an_exit_point_reachable_for_held_work() {
 	let mut replacement = doc.clone();
 	replacement.exit_points = vec!["b".into()];
 	assert!(work.check_replacement(&replacement).is_err());
+}
+
+#[test]
+fn a_second_handoff_waits_for_the_other_handoffs_copies() {
+	let d = parse(&one().to_string(), &ALL_PARTICIPANTS).unwrap();
+	let mut work = team::Work::default();
+	assert_eq!(work.handoff(&d, "first").unwrap().len(), 1);
+	assert_eq!(work.handoff(&d, "second").unwrap().len(), 1);
+	assert!(work.unfinished("a"));
+	let notices = work.answer(&d, "a", "both checked").unwrap();
+	assert_eq!(notices.len(), 1);
+	assert!(notices[0].recipient.is_none());
+	assert!(!work.unfinished("a"));
+}
+
+#[test]
+fn replacing_a_changed_agent_needs_its_own_reason() {
+	let original = parse(&one().to_string(), &ALL_PARTICIPANTS).unwrap();
+	let mut edited = one();
+	edited["participants"][0]["agent"] = json!("reviewer@2");
+	let changed = parse(&edited.to_string(), &ALL_PARTICIPANTS).unwrap();
+	assert_eq!(
+		team::stale_reason(&original, &changed).as_deref(),
+		Some("participants/a")
+	);
+	edited["participants"][0]["why"] = json!("The requester wants an independent review.");
+	let changed = parse(&edited.to_string(), &ALL_PARTICIPANTS).unwrap();
+	assert!(team::stale_reason(&original, &changed).is_none());
+	assert_eq!(
+		team::change_reasons(Some(&original), &changed),
+		["participants/a: The requester wants an independent review."]
+	);
 }
 
 #[test]
@@ -496,6 +685,30 @@ fn host_return_answers_asks_and_passes_only_to_a_unique_target() {
 	assert_eq!(rendered(&notices[0].messages), [returned(1), returned(2)]);
 }
 
+#[test]
+fn host_return_keeps_work_with_several_routes_or_a_loop_choice() {
+	let mut doc = one();
+	doc["participants"] = json!([agent("a"), agent("b"), agent("c")]);
+	doc["exit_points"] = json!(["b", "c"]);
+	doc["threads"] = json!([
+		{"id":"ab","participants":["a","b"],"writers":["a","b"],"ask":[],"pass":[["a","b"]],"why":"Check"},
+		{"id":"ac","participants":["a","c"],"writers":["a","c"],"ask":[],"pass":[["a","c"]],"why":"Read"}
+	]);
+	let doc = decode(&doc.to_string()).unwrap();
+	let mut work = team::Work::default();
+	work.handoff(&doc, "request").unwrap();
+	let (after, notices) = work
+		.host_return(&doc, "a", &host_input(1), DEFAULT_MAX_ROUNDS)
+		.unwrap();
+	assert!(notices.is_empty());
+	assert!(after.unfinished("a"));
+	assert!(
+		team::Work::default()
+			.host_return(&doc, "a", &host_input(1), DEFAULT_MAX_ROUNDS)
+			.is_none()
+	);
+}
+
 fn queued(item: Value) -> Value {
 	json!({"participants":[agent("ocr")],
 		"threads":[],"entry_points":["ocr"],"exit_points":["ocr"],"why_entry_exit":"standard",
@@ -549,4 +762,110 @@ fn task_plans_name_the_fields_of_their_malformed_topologies() {
 	);
 	let e = task_plan::decode(r#"{"tasks":[{"id":"t"}]"#).unwrap_err();
 	has(&e, Rule::Form, "task_plan_document", "");
+}
+
+#[test]
+fn legacy_shapes_keep_independent_queue_item_diagnostics() {
+	let mut topology = queued(json!({"item_id":"growth","payload":"draft"}));
+	topology["shape"] = json!({"one":"ocr"});
+	let plan = json!({"tasks":[{"id":"t","deliverable":"d","completion_criteria":"c","topology":topology}]});
+	let change =
+		json!({"revision":0,"operations":[{"operation":"append","task":plan["tasks"][0]}]});
+	for (errors, prefix) in [
+		(
+			task_plan::decode(&plan.to_string()).unwrap_err(),
+			"/tasks/0/topology",
+		),
+		(
+			task_plan::decode_change(&change.to_string()).unwrap_err(),
+			"/operations/0/task/topology",
+		),
+	] {
+		let shape = format!("{prefix}/shape");
+		has(&errors, Rule::Form, "shape_removed", &shape);
+		assert_eq!(errors.iter().filter(|error| error.path == shape).count(), 1);
+		let item = format!("{prefix}/load_balancing/0/source/items/0");
+		has(
+			&errors,
+			Rule::Form,
+			"unknown_field",
+			&format!("{item}/payload"),
+		);
+		has(
+			&errors,
+			Rule::Form,
+			"missing_field",
+			&format!("{item}/instruction"),
+		);
+	}
+}
+
+#[test]
+fn unknown_fields_list_what_the_object_accepts() {
+	let e = errors(&queued(
+		json!({"item_id":"growth","payload":"x","instruction":"y"}),
+	));
+	let message = e
+		.iter()
+		.find(|v| v.code == "unknown_field")
+		.map(|v| v.message.as_str())
+		.unwrap();
+	assert_eq!(
+		message,
+		"Remove the unrecognised field \"payload\". This object accepts: item_id, instruction, completion_criteria, evidence_requirements, inputs."
+	);
+	let e = errors(&json!({"participants":[agent("a")],"threads":[],
+		"entry_points":["a"],"exit_points":["a"],"why_entry_exit":"standard","extra":1}));
+	let message = e.iter().find(|v| v.code == "unknown_field").unwrap();
+	assert_eq!(message.path, "/extra");
+	assert!(
+		message.message.contains("accepts: ") && message.message.contains("participants"),
+		"{message:#?}"
+	);
+}
+
+#[test]
+fn task_plans_name_missing_and_unknown_fields_outside_the_topology() {
+	let e = task_plan::decode(r#"{"tasks":[{"id":"t","completion_criteria":"c","extra":1}]}"#)
+		.unwrap_err();
+	has(&e, Rule::Form, "missing_field", "/tasks/0/deliverable");
+	has(&e, Rule::Form, "unknown_field", "/tasks/0/extra");
+	let e = task_plan::decode(r#"{"tasks":[],"extra":1}"#).unwrap_err();
+	has(&e, Rule::Form, "unknown_field", "/extra");
+	// serde's own message remains when the schema finds nothing to name.
+	let e = task_plan::decode(
+		r#"{"tasks":[{"id":"t","deliverable":"d","completion_criteria":"c","approvals":["nope"]}]}"#,
+	)
+	.unwrap_err();
+	has(&e, Rule::Form, "task_plan_document", "");
+}
+
+#[test]
+fn the_derived_schemas_accept_what_serde_accepts() {
+	let plan = json!({"tasks":[{"id":"t","deliverable":"d","completion_criteria":"c",
+		"topology":queued(json!("one")),"dependencies":[{"producer":"p","result":"r","confirmed_by":"conductor"}]}]});
+	let change = json!({"revision":0,"operations":[
+		{"operation":"append","task":plan["tasks"][0]},
+		{"operation":"stop","id":"t","reason":"r"}]});
+	for (schema, document, ok) in [
+		(schema(), queued(json!("one")), true),
+		(task_plan::schema(), plan.clone(), true),
+		(task_plan::change_schema(), change.clone(), true),
+		(
+			task_plan::change_schema(),
+			json!({"revision":0,"operations":[{"operation":"stop","id":"t","reason":"r","x":1}]}),
+			false,
+		),
+	] {
+		let validator = jsonschema::validator_for(schema).unwrap();
+		assert_eq!(validator.is_valid(&document), ok, "{document}");
+	}
+	task_plan::decode(&plan.to_string()).unwrap();
+	serde_json::from_value::<task_plan::Change>(change).unwrap();
+	assert!(
+		serde_json::from_str::<task_plan::Change>(
+			r#"{"revision":0,"operations":[{"operation":"stop","id":"t","reason":"r","x":1}]}"#
+		)
+		.is_err()
+	);
 }

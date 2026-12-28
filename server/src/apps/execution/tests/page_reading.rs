@@ -109,6 +109,44 @@ fn described_digest(description: &Value) -> &str {
 		.unwrap_or_else(|| panic!("capability_describe did not return a digest: {description}"))
 }
 
+fn describe_chat_request(alias: &str, description: Value) -> Value {
+	let envelope = json!({
+		"source": "tool",
+		"provenance": {"invocation": "describe"},
+		"revision": null,
+		"trust": "data",
+		"content": description,
+	});
+	json!({
+		"messages": [
+			{
+				"role": "assistant",
+				"content": null,
+				"tool_calls": [{
+					"id": "describe",
+					"type": "function",
+					"function": {
+						"name": "capability_describe",
+						"arguments": json!({"alias": alias}).to_string(),
+					}
+				}]
+			},
+			{
+				"role": "tool",
+				"tool_call_id": "describe",
+				"content": envelope.to_string(),
+			}
+		]
+	})
+}
+
+fn scripted_describe_model(alias: &str) -> Model {
+	let model = Model::default();
+	*model.plan.lock().unwrap() = vec![json!({"url": "https://example.test/page"})];
+	*model.web_request.lock().unwrap() = alias == "web_request";
+	model
+}
+
 struct World {
 	f: Federation,
 	app: TestApplication,

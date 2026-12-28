@@ -163,6 +163,19 @@ async fn a_missing_volume_the_server_expects_is_never_created_again() {
 	assert!(rig.cluster.claim(&claim).is_none());
 }
 
+/// The outbox names no claim until a Pod reported one, and no sandbox wrote to a
+/// volume before that.
+#[tokio::test]
+async fn the_first_command_of_a_layer_creates_its_volume() {
+	let rig = Rig::new().await;
+	let first = ensure(None, None, false);
+	let receipt = accepted(&rig.server, &first).await;
+	let claim = receipt["claim"].as_str().unwrap();
+	let uid = rig.claim_uid(claim);
+	accepted(&rig.server, &first).await;
+	assert_eq!(rig.claim_uid(claim), uid);
+}
+
 /// A stowed Layer has no volume, and its files arrive as the placement's patch.
 #[tokio::test]
 async fn a_layer_that_resumes_from_a_saved_copy_gets_a_volume() {
@@ -204,6 +217,26 @@ async fn ending_a_pod_keeps_its_task_layer() {
 		accepted(&rig.server, &successor(&rig.cluster, &claim)).await;
 		assert_eq!(rig.claim_uid(&claim), uid);
 	}
+}
+
+/// A Pod that was gone before anyone stopped it is an answer, not an error,
+/// and its generation cannot come back from a delayed command.
+#[tokio::test]
+async fn a_pod_that_is_already_gone_is_reported_gone() {
+	let rig = Rig::new().await;
+	let (pod, claim) = rig.running().await;
+	let uid = rig.claim_uid(&claim);
+	rig.cluster.evict(&pod);
+	let end = request("pod_delete");
+	assert_eq!(accepted(&rig.server, &end).await, json!({"gone": true}));
+	let late = ensure(Some(&uid), None, false);
+	refused(&rig.server, &late, "stale_generation").await;
+	assert!(rig.cluster.pod(&pod).is_none());
+
+	let never = at(request("pod_stop"), 7, 1);
+	assert_eq!(accepted(&rig.server, &never).await, json!({"gone": true}));
+	let late = at(ensure(Some(&uid), None, false), 7, 1);
+	refused(&rig.server, &late, "stale_generation").await;
 }
 
 #[tokio::test]
@@ -573,6 +606,73 @@ async fn only_the_last_incarnation_of_a_layer_is_pruned() {
 	refused(&rig.server, &later, "unconfirmed_layer_volume").await;
 	assert_eq!(accepted(&rig.server, &prune).await, true);
 	assert_eq!(pods(&rig.cluster, READER).await.len(), 0);
+}
+
+/// The routes from before #1731 let a caller without a placement touch a Task
+/// Layer, so they are gone and not only unused.
+#[tokio::test]
+async fn the_routes_before_the_server_owned_the_layer_are_gone() {
+	let rig = Rig::new().await;
+	let (pod, claim) = rig.running().await;
+	let body = &request("pod_stop")["body"];
+	let task = "/v3/tasks/00000000-0000-0000-0000-000000000004";
+	let seen = rig.cluster.commands.lock().unwrap().len();
+	let mut gone: Vec<String> = ["prior", "read", "manifest"]
+		.map(|route| format!("{task}/layer/{route}"))
+		.into();
+	for route in ["base/has", "base/chunk"] {
+		gone.push(format!("{task}/{route}"));
+		gone.push(format!("/v2/{route}"));
+	}
+	for route in ["quiesce", "checkpoint", "release", "prune", "prune-chunk"] {
+		gone.push(format!("/v2/layer/{route}"));
+	}
+	for route in ["ensure", "stop", "delete"] {
+		gone.push(format!("/v2/pods/{route}"));
+	}
+	// Every call names a Task and its placement now.
+	for route in [
+		"health",
+		"commands/submit",
+		"commands/stop",
+		"runs/stop",
+		"background/list",
+		"files/write",
+		"files/clear-thread",
+		"python/cell",
+		"mcp/call",
+		"browser/stop",
+		"previews/stop",
+		"changes",
+		"viewers/heartbeat",
+	] {
+		gone.push(format!("/v2/{route}"));
+	}
+	for path in gone {
+		assert_eq!(
+			rig.server.exchange(&path, Some(body)).await.0,
+			404,
+			"{path}"
+		);
+	}
+	assert_eq!(rig.cluster.commands.lock().unwrap().len(), seen);
+	assert!(rig.cluster.pod(&pod).is_some() && rig.cluster.claim(&claim).is_some());
+
+	// The server resets a Task Layer itself, so nothing here changes one.
+	let uid = json!(rig.cluster.pod(&pod).unwrap().metadata.uid);
+	let reset = json!({"scratch_space_id": body["scratch_space_id"], "pod_uid": uid});
+	let path = "/v2/pods/request-system-reset";
+	let (status, refusal) = rig.server.exchange(path, Some(&reset)).await;
+	assert_eq!(
+		(status, &refusal["code"], &refusal["message"]),
+		(
+			409,
+			&json!("settings_mismatch"),
+			&json!("Reset the affected Task Layer from the Scratch Space")
+		)
+	);
+	assert_eq!(rig.cluster.commands.lock().unwrap().len(), seen);
+	assert_eq!(json!(rig.cluster.pod(&pod).unwrap().metadata.uid), uid);
 }
 
 /// The server asks by Space, and only one Task Pod can answer for it.

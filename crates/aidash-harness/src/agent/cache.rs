@@ -150,3 +150,80 @@ pub(super) async fn settle(
 	.await;
 	result
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::context::source::{CandidateIdentity, Completeness, SourceCandidate};
+	use aidash_domain::registry::bindings::QualifiedRef;
+
+	#[test]
+	fn a_pre_2014_witness_rebuilds_its_run_skill_envelopes_once() {
+		use aidash_domain::provider::cache::{Baseline, Snapshot};
+		let known = |snapshot: Snapshot| {
+			Previous::Known(Box::new(Baseline {
+				attempt: Uuid::nil(),
+				elapsed_ms: 0,
+				snapshot,
+				input: None,
+				output: None,
+			}))
+		};
+		// A witness the previous binary stored has no such field.
+		let mut stored = serde_json::to_value(Snapshot::default()).unwrap();
+		stored
+			.as_object_mut()
+			.unwrap()
+			.remove("public_skill_sources");
+		let legacy = known(serde_json::from_value(stored).unwrap());
+		let public = known(Snapshot {
+			public_skill_sources: true,
+			..Default::default()
+		});
+		let placed = |item: &str, slot: &str, volatility| {
+			let mut contribution: SourceContribution = SourceCandidate {
+				identity: CandidateIdentity {
+					source: QualifiedRef::builtin("aidash://node", "aidash.pdf"),
+					item: item.into(),
+					revision: "sha256:pin".into(),
+					range: None,
+				},
+				content: json!("summary"),
+				preview: "summary".into(),
+				provenance: vec![],
+				dependencies: vec![],
+				completeness: Completeness::Complete,
+				detail: None,
+				mandatory: false,
+			}
+			.into();
+			contribution.placement = Some(aidash_domain::context::source::SourcePlacement {
+				slot: slot.into(),
+				pointer: String::new(),
+				volatility,
+			});
+			contribution
+		};
+		let with = |item| {
+			let mut ctx = Context::default();
+			ctx.source_contributions.push(item);
+			ctx
+		};
+		use aidash_domain::context::source::Volatility::{Run, Step};
+		let run_skill = with(placed(
+			"registry_skills/aidash.pdf",
+			"registry_skills",
+			Some(Run),
+		));
+		assert!(skill_rendering_changed(&legacy, &run_skill));
+		assert!(!skill_rendering_changed(&public, &run_skill));
+		assert!(!skill_rendering_changed(&Previous::First, &run_skill));
+		assert!(!skill_rendering_changed(&Previous::Gap, &run_skill));
+		// Step envelopes ride in the volatile tail, outside the compared prefix,
+		// and other sources keep their full provenance.
+		let step_skill = with(placed("skills/guide", "skills", Some(Step)));
+		assert!(!skill_rendering_changed(&legacy, &step_skill));
+		let document = with(placed("references/a", "references", Some(Run)));
+		assert!(!skill_rendering_changed(&legacy, &document));
+	}
+}

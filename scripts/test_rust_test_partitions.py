@@ -20,6 +20,145 @@ SPEC.loader.exec_module(PARTITIONS)
 
 
 class RustPartitionCoverageTests(unittest.TestCase):
+    def test_local_server_filter_uses_the_ci_profile_and_propagates_failures(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            runner = scripts / "test-rust.sh"
+            shutil.copy(ROOT / "scripts" / runner.name, runner)
+            postgres = scripts / "build-test-postgres.sh"
+            postgres.write_text("#!/bin/sh\nexit 0\n")
+            postgres.chmod(0o755)
+            cargo = root / "cargo"
+            cargo.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+profile = Path(os.environ["AIDASH_CAPABILITY_PROFILE"])
+print(json.dumps([sys.argv[1:], str(profile), json.loads(profile.read_text()),
+                  os.environ["RUST_MIN_STACK"], os.environ["RUST_TEST_THREADS"],
+                  os.environ["AIDASH_WORKER_SPOOL_DIR"]]))
+sys.exit(101)
+""")
+            cargo.chmod(0o755)
+            env = {"PATH": f"{root}:{os.environ['PATH']}", "TMPDIR": temporary}
+            command = [runner, "--partition", "server-unit", "--filter", "contention::"]
+            result = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 101, result.stderr)
+            args, path, profile, stack, threads, spool = json.loads(result.stdout.splitlines()[-1])
+            self.assertEqual(args, ["test", "--locked", "--no-fail-fast", "-p", "aidash-server", "--lib", "--", "contention::"])
+            self.assertTrue(profile["admission"])
+            self.assertEqual(Path(profile["storage"]).parent, Path(path).parent)
+            self.assertEqual((stack, threads), ("33554432", "4"))
+            self.assertFalse(Path(path).exists())
+            self.assertFalse(Path(spool).exists())
+
+            # A caller-supplied profile and spool remain the caller's property.
+            custom = root / "custom.json"
+            custom.write_text('{"admission": false}')
+            env.update(AIDASH_CAPABILITY_PROFILE=str(custom), AIDASH_WORKER_SPOOL_DIR=temporary,
+                       RUST_MIN_STACK="67108864", RUST_TEST_THREADS="1")
+            result = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 101, result.stderr)
+            self.assertEqual(json.loads(result.stdout.splitlines()[-1])[1:],
+                             [str(custom), {"admission": False}, "67108864", "1", temporary])
+            self.assertTrue(custom.exists())
+
+            for flags in (["--coverage"], ["--build-archive"], ["--shard", "1"],
+                          ["--partition", "identity"], ["--filter", "--ignored"]):
+                with self.subTest(flags=flags):
+                    result = subprocess.run([*command, *flags], env=env, capture_output=True)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+
+    def test_workspace_inventory_maps_consolidated_targets_without_server_bins(self):
+        metadata = json.loads(subprocess.check_output(
+            ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT,
+        ))
+        inv = PARTITIONS.inventory(metadata, ROOT)
+        self.assertEqual(
+            [item["target"] for item in inv["server-unit"]],
+            ["aidash_server"],
+        )
+        self.assertEqual(
+            sorted(item["target"] for item in inv["identity"]),
+            ["authority_changes", "identity", "provider_credentials"],
+        )
+        self.assertEqual(
+            sorted(item["target"] for item in inv["execution"]),
+            ["execution", "execution_pods", "page_reading"],
+        )
+        for part, expected in (
+            ("persistence", ["persistence"]),
+            ("collaboration", ["collaboration"]),
+            ("federation", ["federation"]),
+            ("knowledge-marketplace", ["knowledge_marketplace"]),
+        ):
+            self.assertEqual([item["target"] for item in inv[part]], expected)
+        foundation_args = PARTITIONS.command_arguments(metadata, inv, "foundation", coverage=True)
+        self.assertIn("--exclude", foundation_args)
+        self.assertIn("aidash-server", foundation_args)
+        self.assertIn("aidash-server-test-support", foundation_args)
+
+    def test_manifest_test_partitions_maps_consolidated_modules_and_cross_app_consumers(self):
+        PARTITIONS._reverse_server_app_consumers.cache_clear()
+        mapped = PARTITIONS.manifest_test_partitions(ROOT)
+        consolidated_entrypoints = [p for p in mapped if p.startswith("server/tests/")]
+        app_targets = [p for p in mapped if p.startswith("server/src/apps/")]
+        self.assertEqual(len(consolidated_entrypoints), 6)
+        self.assertEqual(len(app_targets), 92)
+        self.assertEqual(len(mapped), 98)
+        self.assertEqual(mapped["server/tests/identity.rs"], {"identity"})
+        self.assertEqual(mapped["server/tests/persistence.rs"], {"persistence"})
+        self.assertEqual(
+            mapped["server/src/apps/identity/tests/plan_connections.rs"],
+            {"identity"},
+        )
+        self.assertEqual(
+            mapped["server/src/apps/execution/tests/startup_suite.rs"],
+            {"persistence"},
+        )
+        self.assertEqual(
+            mapped["server/src/apps/execution/tests/endpoint_suite.rs"],
+            {"execution"},
+        )
+        self.assertEqual(
+            mapped["server/src/apps/operations/tests/orchestration.rs"],
+            {"execution"},
+        )
+        self.assertEqual(
+            mapped["server/src/apps/identity/tests/provider_credentials.rs"],
+            {"identity"},
+        )
+
+        # Cross-app #[path] consumers resolve from identity -> execution startup_suite -> persistence.
+        cross_consumers = PARTITIONS.transitive_server_app_consumers(
+            "server/src/apps/identity/tests/deployment.rs", ROOT
+        )
+        self.assertIn("server/src/apps/execution/tests/startup_suite.rs", cross_consumers)
+        consumer_partitions = set().union(*(mapped[c] for c in cross_consumers if c in mapped))
+        self.assertIn("persistence", consumer_partitions)
+
+        # Intra-app #[path] consumers resolve database_roles.rs -> startup_suite.rs -> persistence.
+        role_consumers = PARTITIONS.transitive_server_app_consumers(
+            "server/src/apps/execution/tests/database_roles.rs", ROOT
+        )
+        self.assertIn("server/src/apps/execution/tests/startup_suite.rs", role_consumers)
+
+        # Mis-partitioned consolidated module must fail closed.
+        with tempfile.TemporaryDirectory() as temporary:
+            bad_root = Path(temporary)
+            (bad_root / "server/tests").mkdir(parents=True)
+            (bad_root / "server/src/apps/execution/tests").mkdir(parents=True)
+            (bad_root / "server/Cargo.toml").write_text(
+                '[package]\nname = "aidash-server"\nautotests = false\n'
+                '[[test]]\nname = "execution"\npath = "tests/execution.rs"\n'
+            )
+            (bad_root / "server/src/apps/execution/tests/migrations.rs").write_text("// persistence\n")
+            (bad_root / "server/tests/execution.rs").write_text(
+                '#[path = "../src/apps/execution/tests/migrations.rs"]\nmod migrations;\n'
+            )
+            with self.assertRaisesRegex(ValueError, "belongs in persistence, not execution"):
+                PARTITIONS.manifest_test_partitions(bad_root)
 
     def test_restore_rust_partition_verifies_sha_and_checksums_and_guards_fallback(self):
         script = ROOT / "scripts/restore-rust-partition.sh"
@@ -116,6 +255,62 @@ class RustPartitionCoverageTests(unittest.TestCase):
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("Refused", refused.stderr)
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux runner virtual-memory limit")
+    def test_restore_rust_partition_hashes_large_archive_under_memory_limit(self):
+        script = ROOT / "scripts/restore-rust-partition.sh"
+        head_sha = "a" * 40
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(temporary)
+            work = temp / "work"
+            work.mkdir()
+            gh_env = temp / "github.env"
+            gh_env.write_text("")
+
+            # A sparse 128 MiB archive is larger than the 64 MiB address-space
+            # budget, but can be verified without allocating its entire contents.
+            chunk = b"\0" * (1024 * 1024)
+            digest = hashlib.sha256()
+            for _ in range(128):
+                digest.update(chunk)
+
+            for corrupt in (False, True):
+                with self.subTest(corrupt=corrupt):
+                    dl = temp / f"download-{corrupt}"
+                    dl.mkdir()
+                    archive = dl / "rust-tests-identity.tar.gz"
+                    with archive.open("wb") as f:
+                        f.truncate(128 * len(chunk))
+                        if corrupt:
+                            f.seek(-1, os.SEEK_END)
+                            f.write(b"x")
+                    (dl / "BUILD_SHA").write_text(head_sha + "\n")
+                    (dl / "rust-tests-identity.sha256").write_text(
+                        f"{digest.hexdigest()}  {archive.name}\n"
+                    )
+                    completed = subprocess.run(
+                        [
+                            "bash", "-c", 'ulimit -v 65536; exec "$@"', "limited-restore",
+                            str(script), str(dl), "identity", head_sha, "false",
+                        ],
+                        cwd=work,
+                        env={**os.environ, "GITHUB_ENV": str(gh_env)},
+                        text=True, capture_output=True, check=False,
+                    )
+                    restored = work / archive.name
+                    if corrupt:
+                        self.assertNotEqual(completed.returncode, 0)
+                        self.assertIn("SHA-256 mismatch", completed.stderr)
+                        self.assertTrue(archive.is_file())
+                        self.assertFalse(restored.exists())
+                        self.assertEqual(gh_env.read_text(), "")
+                    else:
+                        self.assertEqual(completed.returncode, 0, completed.stderr)
+                        self.assertEqual(restored.stat().st_size, 128 * len(chunk))
+                        self.assertFalse(archive.exists())
+                        self.assertIn("AIDASH_ALLOW_ARCHIVE_REBUILD=0", gh_env.read_text())
+                        restored.unlink()
+                        gh_env.write_text("")
+
     def test_restore_rust_partition_rejects_invalid_manifest_and_artifact_entries(self):
         script = ROOT / "scripts/restore-rust-partition.sh"
         head_sha = "a" * 40
@@ -177,6 +372,153 @@ class RustPartitionCoverageTests(unittest.TestCase):
                     self.assertFalse((work / archive.name).exists())
                     self.assertFalse((cargo_home / "bin/cargo-llvm-cov").exists())
                     self.assertEqual(gh_env.read_text(), "")
+
+    def test_build_test_postgres_guards_gha_cache_tokens_and_prebuilt_fast_path(self):
+        script = ROOT / "scripts/build-test-postgres.sh"
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(temporary)
+            docker_log = temp / "docker.log"
+            stub = temp / "docker"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "with open(os.environ['DOCKER_LOG'], 'a') as fh:\n"
+                "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "if sys.argv[1:3] == ['image', 'inspect']:\n"
+                "    sys.exit(0 if os.environ.get('STUB_IMAGE_PRESENT') == '1' else 1)\n"
+                "sys.exit(0)\n"
+            )
+            stub.chmod(0o755)
+            base_env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith("ACTIONS_") and not k.startswith("AIDASH_")
+            }
+            base_env["PATH"] = f"{temp}{os.pathsep}{base_env.get('PATH', '')}"
+            base_env["DOCKER_LOG"] = str(docker_log)
+
+            # Missing GHA runtime token with AIDASH_DOCKER_GHA_CACHE=1 must fail fast.
+            missing_token = subprocess.run(
+                [str(script)],
+                env={**base_env, "AIDASH_DOCKER_GHA_CACHE": "1"},
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(missing_token.returncode, 0)
+            self.assertIn("ACTIONS_RUNTIME_TOKEN", missing_token.stderr)
+            self.assertFalse(docker_log.exists())
+
+            # Prebuilt fast-path skips building when image is already loaded.
+            prebuilt = subprocess.run(
+                [str(script)],
+                env={**base_env, "AIDASH_TEST_POSTGRES_PREBUILT": "1", "STUB_IMAGE_PRESENT": "1"},
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(prebuilt.returncode, 0, prebuilt.stderr)
+            self.assertEqual(
+                docker_log.read_text().splitlines(),
+                ["image inspect aidash-orm-test-postgres:17-pg-jsonschema-0.3.4"],
+            )
+
+            # Verified archive path must precede any prebuilt shortcut.
+            docker_log.unlink()
+            bad_archive = temp / "bad-archive"
+            bad_archive.mkdir()
+            (bad_archive / "BUILD_SHA").write_text("0" * 40 + "\n")
+            (bad_archive / "image.tar.gz").write_bytes(b"corrupt")
+            (bad_archive / "SHA256SUMS").write_text(f"{'f' * 64}  image.tar.gz\n")
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+            archive_precedence = subprocess.run(
+                [str(script)],
+                env={
+                    **base_env,
+                    "GITHUB_SHA": head,
+                    "AIDASH_TEST_POSTGRES_ARCHIVE": str(bad_archive),
+                    "AIDASH_TEST_POSTGRES_PREBUILT": "1",
+                    "STUB_IMAGE_PRESENT": "1",
+                },
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(archive_precedence.returncode, 0)
+            self.assertFalse(docker_log.exists(), "corrupt archive must fail before touching Docker")
+
+    def test_server_partitions_and_capability_runtime_raise_min_stack_budget(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(temporary)
+            scripts = temp / "scripts"
+            scripts.mkdir()
+            shutil.copy(ROOT / "scripts/test-rust.sh", scripts / "test-rust.sh")
+            shutil.copy(
+                ROOT / "scripts/test-capability-runtime.sh",
+                scripts / "test-capability-runtime.sh",
+            )
+            (scripts / "build-test-postgres.sh").write_text("#!/bin/sh\nexit 0\n")
+            (scripts / "build-test-postgres.sh").chmod(0o755)
+            (scripts / "rust-test-partitions.py").write_text("print('--lib')\n")
+            stack_out = temp / "stack.txt"
+            (scripts / "rust-test-archive.py").write_text(
+                "import os, pathlib\n"
+                f"pathlib.Path({str(stack_out)!r}).write_text(os.environ['RUST_MIN_STACK'])\n"
+            )
+            bin_dir = temp / "bin"
+            bin_dir.mkdir()
+            cargo_stub = bin_dir / "cargo"
+            cargo_stub.write_text("#!/bin/sh\nexit 0\n")
+            cargo_stub.chmod(0o755)
+            base_env = {k: v for k, v in os.environ.items() if k != "RUST_MIN_STACK"}
+            base_env["PATH"] = f"{bin_dir}{os.pathsep}{base_env.get('PATH', '')}"
+
+            def observed_stack(*extra_args: str, override: str | None = None) -> str:
+                run_env = dict(base_env)
+                if override is not None:
+                    run_env["RUST_MIN_STACK"] = override
+                stack_out.unlink(missing_ok=True)
+                completed = subprocess.run(
+                    [str(scripts / "test-rust.sh"), *extra_args, "--build-archive"],
+                    cwd=temp, env=run_env, text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                return stack_out.read_text().strip()
+
+            for partition in PARTITIONS.SERVER_PARTITIONS:
+                with self.subTest(mode="coverage", partition=partition):
+                    self.assertEqual(
+                        observed_stack("--coverage", "--partition", partition),
+                        "33554432",
+                    )
+                with self.subTest(mode="plain", partition=partition):
+                    self.assertEqual(
+                        observed_stack("--partition", partition),
+                        "33554432",
+                    )
+            self.assertEqual(
+                observed_stack("--coverage", "--partition", "foundation"),
+                "8388608",
+            )
+            self.assertEqual(
+                observed_stack("--partition", "foundation"),
+                "8388608",
+            )
+            self.assertEqual(
+                observed_stack(
+                    "--coverage", "--partition", "collaboration", override="67108864"
+                ),
+                "67108864",
+            )
+
+            # Capability runtime script must also set 32 MiB before delegating to python3.
+            py_stub = bin_dir / "python3"
+            py_stub.write_text(
+                f"#!/bin/sh\nprintf '%s' \"$RUST_MIN_STACK\" > {str(stack_out)!r}\nexit 0\n"
+            )
+            py_stub.chmod(0o755)
+            stack_out.unlink(missing_ok=True)
+            cap = subprocess.run(
+                [str(scripts / "test-capability-runtime.sh"), "--core-capabilities"],
+                cwd=temp,
+                env={**base_env, "AIDASH_CAPABILITY_PROFILE": "/nonexistent/profile.json"},
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(cap.returncode, 0, cap.stderr)
+            self.assertEqual(stack_out.read_text().strip(), "33554432")
 
     def test_an_extracted_archive_runs_every_binary_after_one_fails(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -1246,6 +1246,21 @@ mod tests {
 	}
 
 	#[test]
+	fn participants_that_share_a_saved_tree_each_get_their_files() {
+		let shared = (Uuid::new_v4(), [None; 5]);
+		let other = (shared.0, [Some(Uuid::new_v4()), None, None, None, None]);
+		let paths = |paths: &[&str]| paths.iter().map(|path| (*path).to_owned()).collect();
+		let trees = by_tree([
+			(shared, "shared", paths(&["a.txt"])),
+			(other, "patched", paths(&["a.txt"])),
+			(shared, "shared again", paths(&["a.txt", "b.txt"])),
+		]);
+		assert_eq!(trees.len(), 2, "each tree is read once");
+		assert_eq!(trees[&shared], ("shared", paths(&["a.txt", "b.txt"])));
+		assert_eq!(trees[&other], ("patched", paths(&["a.txt"])));
+	}
+
+	#[test]
 	fn judgment_rechecks_the_placement_before_using_prefetched_file_evidence() {
 		use aidash_application::scratch::space_base::TaskPlacement;
 		use aidash_domain::scratch::execution_pod::ExecutionFence;
@@ -1291,6 +1306,34 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn judgment_uses_only_the_saved_tree_it_prefetched() {
+		let digest = Digest::from_bytes(Sha256::digest(b"kept").into());
+		let tree = (
+			Uuid::new_v4(),
+			[Some(Uuid::new_v4()), None, None, None, None],
+		);
+		let gone = (Uuid::new_v4(), [None; 5]);
+		let mut files = FetchedFiles::default();
+		files.saved.insert(
+			tree,
+			Some(BTreeMap::from([
+				("kept.txt".to_owned(), Some(digest)),
+				("absent.txt".to_owned(), None),
+			])),
+		);
+		files.saved.insert(gone, None);
+
+		assert_eq!(files.saved(&tree, "kept.txt"), SavedFile::Found(digest));
+		assert_eq!(files.saved(&tree, "absent.txt"), SavedFile::Missing);
+		assert_eq!(files.saved(&tree, "unread.txt"), SavedFile::Stale);
+		assert_eq!(files.saved(&gone, "kept.txt"), SavedFile::Unavailable);
+		assert_eq!(
+			files.saved(&(tree.0, [None; 5]), "kept.txt"),
+			SavedFile::Stale
+		);
+	}
+
 	fn tool_record(seq: u64, name: &str, arguments: Value, result: Value) -> JournalRecord {
 		JournalRecord {
 			seq,
@@ -1305,6 +1348,18 @@ mod tests {
 			},
 			created_at: None,
 		}
+	}
+
+	fn tool_record_at(
+		seq: u64,
+		name: &str,
+		arguments: Value,
+		result: Value,
+		at: DateTime<Utc>,
+	) -> JournalRecord {
+		let mut record = tool_record(seq, name, arguments, result);
+		record.created_at = Some(at);
+		record
 	}
 
 	fn assistant_record(seq: u64, text: &str) -> JournalRecord {
@@ -1342,6 +1397,127 @@ mod tests {
 		assert_eq!(normalize_work_path("/etc/passwd"), None);
 		assert_eq!(normalize_work_path("../secret.txt"), None);
 		assert_eq!(normalize_work_path("queues/../secret.txt"), None);
+	}
+
+	#[test]
+	fn single_full_read_back_succeeds_for_own_task_layer() {
+		let task_id = Uuid::new_v4();
+		let file = sample_file(11);
+		let entries = vec![tool_record(
+			1,
+			"file_read",
+			json!({"path": "queues/q1/out.txt"}),
+			json!({
+				"path": "queues/q1/out.txt",
+				"content": "hello world",
+				"encoding": "utf-8",
+				"size": 11,
+				"truncated": false,
+				"read": {"source": "own_task_layer", "task": task_id},
+			}),
+		)];
+		let summary =
+			verify_participant_read_back(task_id, None, "queues/q1/out.txt", &file, &entries, &[])
+				.expect("full read-back should succeed");
+		assert_eq!(summary.read_count, 1);
+		assert_eq!(summary.last_read_seq, 1);
+	}
+
+	#[test]
+	fn multi_range_reads_combine_when_covering_all_bytes() {
+		let task_id = Uuid::new_v4();
+		let file = sample_file(10);
+		let entries = vec![
+			tool_record(
+				1,
+				"file_read",
+				json!({"path": "out.txt", "offset": 0, "max_bytes": 6}),
+				json!({
+					"path": "out.txt",
+					"content": "012345",
+					"size": 10,
+					"truncated": true,
+					"next_offset": 6,
+					"read": {"source": "own_task_layer", "task": task_id},
+				}),
+			),
+			tool_record(
+				2,
+				"file_read",
+				json!({"path": "out.txt", "offset": 5, "max_bytes": 5}),
+				json!({
+					"path": "out.txt",
+					"content": "56789",
+					"size": 10,
+					"truncated": false,
+					"input_correction": {"field": "offset", "used": 5},
+					"read": {"source": "own_task_layer", "task": task_id},
+				}),
+			),
+		];
+		let summary = verify_participant_read_back(task_id, None, "out.txt", &file, &entries, &[])
+			.expect("overlapping ranges covering [0..10] should pass");
+		assert_eq!(summary.read_count, 2);
+		assert_eq!(summary.last_read_seq, 2);
+	}
+
+	#[test]
+	fn gapped_multi_range_read_remains_unread() {
+		let task_id = Uuid::new_v4();
+		let file = sample_file(10);
+		let entries = vec![
+			tool_record(
+				1,
+				"file_read",
+				json!({"path": "out.txt", "offset": 0}),
+				json!({
+					"path": "out.txt",
+					"content": "0123",
+					"size": 10,
+					"read": {"source": "own_task_layer", "task": task_id},
+				}),
+			),
+			tool_record(
+				2,
+				"file_read",
+				json!({"path": "out.txt", "offset": 5}),
+				json!({
+					"path": "out.txt",
+					"content": "56789",
+					"size": 10,
+					"read": {"source": "own_task_layer", "task": task_id},
+				}),
+			),
+		];
+		assert!(
+			verify_participant_read_back(task_id, None, "out.txt", &file, &entries, &[]).is_none()
+		);
+	}
+
+	#[test]
+	fn zero_length_file_requires_explicit_empty_read() {
+		let task_id = Uuid::new_v4();
+		let file = sample_file(0);
+		assert!(
+			verify_participant_read_back(task_id, None, "empty.txt", &file, &[], &[]).is_none()
+		);
+
+		let entries = vec![tool_record(
+			3,
+			"file_read",
+			json!({"path": "empty.txt"}),
+			json!({
+				"path": "empty.txt",
+				"content": "",
+				"size": 0,
+				"truncated": false,
+				"read": {"source": "own_task_layer", "task": task_id},
+			}),
+		)];
+		let summary =
+			verify_participant_read_back(task_id, None, "empty.txt", &file, &entries, &[])
+				.expect("explicit zero-length read should pass");
+		assert_eq!(summary.read_count, 1);
 	}
 
 	#[test]
@@ -1521,6 +1697,115 @@ mod tests {
 				.map(|s| s.last_read_seq),
 			Some(4)
 		);
+	}
+
+	#[test]
+	fn later_or_running_write_operation_invalidates_read_back() {
+		let task_id = Uuid::new_v4();
+		let file = sample_file(5);
+		let read_time = Utc::now();
+		let entries = vec![tool_record_at(
+			1,
+			"file_read",
+			json!({"path": "out.txt"}),
+			json!({
+				"path": "out.txt",
+				"content": "hello",
+				"size": 5,
+				"read": {"source": "own_task_layer", "task": task_id},
+			}),
+			read_time,
+		)];
+		let later_op = vec![WriteOperationInfo {
+			state: OperationState::Completed,
+			updated_at: read_time + chrono::Duration::seconds(1),
+		}];
+		assert!(
+			verify_participant_read_back(task_id, None, "out.txt", &file, &entries, &later_op)
+				.is_none()
+		);
+		let active_op = vec![WriteOperationInfo {
+			state: OperationState::Running,
+			updated_at: read_time - chrono::Duration::seconds(5),
+		}];
+		assert!(
+			verify_participant_read_back(task_id, None, "out.txt", &file, &entries, &active_op)
+				.is_none()
+		);
+	}
+
+	#[test]
+	fn aliased_tools_resolve_through_binding_snapshot() {
+		let task_id = Uuid::new_v4();
+		let file = sample_file(4);
+		let snapshot: BindingSnapshot = serde_json::from_value(json!({
+			"schema_version": 1,
+			"agent": {"registry_deployment": "aidash://local", "id": "worker", "version": "1.0.0"},
+			"remote": false,
+			"bindings": [{
+				"identity": {"registry_deployment": "aidash://local", "id": "aidash.file_read", "version": "1.0.0"},
+				"definition": {
+					"id": "aidash.file_read",
+					"version": "1.0.0",
+					"kind": "tool",
+					"name": {"en": "Read"},
+					"description": {"en": "Read"},
+					"config": {"operation": "file_read"}
+				},
+				"digest": "d1",
+				"origin": "default",
+				"alias": "scratch_read_alias",
+				"narrow": {},
+				"installation": null,
+				"provider_contract_digest": null,
+				"provider_implementation": null,
+				"excluded_reason": null
+			}],
+			"definitions": []
+		}))
+		.expect("valid binding snapshot");
+		let entries = vec![tool_record(
+			1,
+			"scratch_read_alias",
+			json!({"path": "out.txt"}),
+			json!({
+				"path": "out.txt",
+				"content": "abcd",
+				"size": 4,
+				"read": {"source": "own_task_layer", "task": task_id},
+			}),
+		)];
+		assert!(
+			verify_participant_read_back(task_id, Some(&snapshot), "out.txt", &file, &entries, &[])
+				.is_some()
+		);
+	}
+
+	#[test]
+	fn verified_metadata_never_contains_file_content() {
+		let task_id = Uuid::new_v4();
+		let run_id = Uuid::new_v4();
+		let file = sample_file(12);
+		let meta = verified_metadata(
+			"queues/q1/out.txt",
+			&file,
+			task_id,
+			run_id,
+			Some(&ReadBackSummary {
+				read_count: 1,
+				last_read_seq: 4,
+			}),
+		);
+		assert_eq!(meta["path"], "queues/q1/out.txt");
+		assert_eq!(meta["size"], 12);
+		assert_eq!(meta["digest"], file.sha256);
+		assert_eq!(meta["version"], file.version);
+		assert_eq!(meta["task_id"], task_id.to_string());
+		assert_eq!(meta["run_id"], run_id.to_string());
+		assert_eq!(meta["verified_by"], "participant");
+		assert!(meta.get("content").is_none());
+		assert!(meta.get("preview").is_none());
+		assert!(meta.get("bytes").is_none());
 	}
 
 	#[test]

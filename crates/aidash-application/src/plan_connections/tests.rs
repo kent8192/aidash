@@ -1062,7 +1062,9 @@ impl KeyMaterialReader for FakeStore {
 enum RefreshMode {
 	Ok,
 	Terminal,
+	Unavailable,
 	Ambiguous,
+	WithoutPlanScope,
 }
 struct Calls {
 	exchanges: usize,
@@ -1159,12 +1161,21 @@ impl Authorization for FakeAuthorization {
 				&format!("refresh-r{n}"),
 				None,
 			)),
+			RefreshMode::WithoutPlanScope => Ok(issued(
+				"access-x",
+				"refresh-x",
+				Some("openid offline_access"),
+			)),
 			RefreshMode::Terminal => Err(RefreshFailure::Terminal),
 			RefreshMode::Ambiguous => Err(RefreshFailure::Ambiguous(Error::upstream(
 				crate::upstream::Service::OAuth,
 				"refresh token",
 				"lost refresh response",
 			))),
+			RefreshMode::Unavailable => Err(RefreshFailure::Unavailable(Error::ProviderRejected {
+				status: 503,
+				reason: "unavailable".into(),
+			})),
 		}
 	}
 	async fn revoke(&self, _: &str, refresh_token: &SecretString) -> Result<()> {
@@ -1330,6 +1341,22 @@ fn first_authorizations_register_a_client_for_this_host() {
 	assert_ne!(request.state.expose_secret(), request.nonce.expose_secret());
 }
 
+#[test]
+fn reauthorizations_reuse_the_issued_client() {
+	let request = begin(
+		HOST,
+		aidash_domain::plan_connections::PASTE_PORT,
+		Some("oaiapp_1"),
+	)
+	.unwrap();
+	let url = url::Url::parse(&request.url).unwrap();
+	let query: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
+	assert_eq!(query["client_id"], "oaiapp_1");
+	assert!(!query.contains_key("agent_name_hint"));
+	assert_eq!(query["redirect_uri"], "http://127.0.0.1:1457/auth/callback");
+	assert!(begin(HOST, 0, None).is_err());
+}
+
 #[tokio::test]
 async fn connecting_stores_only_the_access_and_refresh_tokens() {
 	let fixture = fixture(1, FakeAuthorization::default());
@@ -1375,6 +1402,102 @@ async fn connecting_stores_only_the_access_and_refresh_tokens() {
 }
 
 #[tokio::test]
+async fn declined_and_failed_consents_never_reach_the_exchange() {
+	let fixture = fixture(1, FakeAuthorization::default());
+	let verifier = SecretString::from("verifier-1".to_owned());
+	for (result, outcome) in [
+		(CallbackResult::Denied, Outcome::Denied),
+		(CallbackResult::Failed, Outcome::Failed),
+	] {
+		let value = crate::OutsideTx::test_root(async |outside| {
+			fixture
+				.service
+				.complete(
+					outside,
+					&owner(),
+					IDENTITY,
+					Pending {
+						state: "state-1",
+						verifier: &verifier,
+						nonce: "nonce-1",
+						redirect_uri: "http://127.0.0.1:43123/auth/callback",
+						saved_client: None,
+					},
+					&Callback {
+						state: "state-1".into(),
+						result,
+					},
+					"alice",
+				)
+				.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(value, outcome);
+	}
+	assert_eq!(fixture.authorization.calls.lock().unwrap().exchanges, 0);
+	assert_eq!(fixture.store.resources(), 0);
+}
+
+/// OpenAI's recovery guidance keeps a sign-in without plan usage: its tokens
+/// are revoked, but the issued client is kept for the next authorization.
+#[tokio::test]
+async fn grants_without_plan_usage_keep_only_the_issued_client() {
+	let fixture = fixture(
+		1,
+		FakeAuthorization {
+			scope: Some("openid profile email offline_access".into()),
+			..FakeAuthorization::default()
+		},
+	);
+	assert_eq!(
+		connect(&fixture, None, Some("oaiapp_1")).await.unwrap(),
+		Outcome::PlanUsageNotGranted
+	);
+	assert!(fixture.store.plaintexts().is_empty());
+	assert_eq!(
+		fixture.authorization.calls.lock().unwrap().revoked,
+		vec!["refresh-1"]
+	);
+	let row = only_row(&fixture).await;
+	assert_eq!(row.state, State::NeedsReconnection);
+	assert!(row.pinned_version.is_none());
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| fixture
+			.service
+			.check(outside, &owner(), IDENTITY)
+			.await)
+		.await
+		.unwrap()
+		.as_deref(),
+		Some("oaiapp_1")
+	);
+	// Asking again reuses the same client and row.
+	assert_eq!(
+		connect(&fixture, Some("oaiapp_1"), None).await.unwrap(),
+		Outcome::PlanUsageNotGranted
+	);
+	assert_eq!(only_row(&fixture).await.id, row.id);
+}
+
+#[tokio::test]
+async fn unverified_id_tokens_are_revoked_and_not_stored() {
+	let fixture = fixture(
+		1,
+		FakeAuthorization {
+			id_token_valid: false,
+			..FakeAuthorization::default()
+		},
+	);
+	assert!(connect(&fixture, None, Some("oaiapp_1")).await.is_err());
+	assert_eq!(fixture.store.resources(), 0);
+	assert_eq!(
+		fixture.authorization.calls.lock().unwrap().revoked,
+		vec!["refresh-1"]
+	);
+}
+
+#[tokio::test]
 async fn shared_subjects_cannot_hold_a_plan_connection() {
 	let fixture = fixture(2, FakeAuthorization::default());
 	assert!(matches!(
@@ -1394,6 +1517,60 @@ async fn shared_subjects_cannot_hold_a_plan_connection() {
 		fixture.authorization.calls.lock().unwrap().revoked,
 		vec!["refresh-1"]
 	);
+}
+
+#[tokio::test]
+async fn first_registrations_must_return_an_issued_client() {
+	let fixture = fixture(1, FakeAuthorization::default());
+	assert!(connect(&fixture, None, None).await.is_err());
+	assert_eq!(fixture.authorization.calls.lock().unwrap().exchanges, 0);
+}
+
+#[tokio::test]
+async fn reconnecting_rotates_tokens_in_place_and_keeps_the_client() {
+	let fixture = fixture(1, FakeAuthorization::default());
+	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
+	let first = only_row(&fixture).await;
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| fixture
+			.service
+			.check(outside, &owner(), IDENTITY)
+			.await)
+		.await
+		.unwrap()
+		.as_deref(),
+		Some("oaiapp_1")
+	);
+	assert_eq!(
+		connect(&fixture, Some("oaiapp_1"), None).await.unwrap(),
+		Outcome::Reconnected
+	);
+	let second = only_row(&fixture).await;
+	assert_eq!(second.id, first.id);
+	assert_eq!(second.revision, 3);
+	assert_ne!(second.pinned_version, first.pinned_version);
+	// The replaced version is destroyed; one version remains.
+	assert_eq!(fixture.store.plaintexts().len(), 1);
+	// A different client returned on reauthorization is refused.
+	assert!(
+		connect(&fixture, Some("oaiapp_1"), Some("oaiapp_2"))
+			.await
+			.is_err()
+	);
+}
+
+#[tokio::test]
+async fn fresh_tokens_serve_calls_without_a_refresh() {
+	let fixture = fixture(1, FakeAuthorization::default());
+	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
+	let row = only_row(&fixture).await;
+	let bearer = crate::OutsideTx::test_root(async |outside| {
+		fixture.service.bearer(outside, row.pin()).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(bearer.expose_secret(), "access-1");
+	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 0);
 }
 
 #[tokio::test]
@@ -1530,6 +1707,155 @@ async fn rejected_refreshes_discard_tokens_and_ask_for_reconnection() {
 }
 
 #[tokio::test]
+async fn refreshes_that_drop_plan_usage_end_the_connection() {
+	let fixture = fixture(
+		1,
+		FakeAuthorization {
+			refresh: RefreshMode::WithoutPlanScope,
+			..FakeAuthorization::default()
+		},
+	);
+	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
+	set_row(&fixture, |row| row.access_expires_at = Utc::now()).await;
+	let pin = only_row(&fixture).await.pin();
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| fixture.service.bearer(outside, pin).await)
+			.await,
+		Err(Error::Plan(Failure::NeedsReconnection))
+	));
+	assert_eq!(
+		fixture.authorization.calls.lock().unwrap().revoked,
+		vec!["refresh-x"]
+	);
+}
+
+#[tokio::test]
+async fn unavailable_refreshes_keep_the_tokens() {
+	let fixture = fixture(
+		1,
+		FakeAuthorization {
+			refresh: RefreshMode::Unavailable,
+			..FakeAuthorization::default()
+		},
+	);
+	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
+	set_row(&fixture, |row| row.access_expires_at = Utc::now()).await;
+	let before = only_row(&fixture).await;
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| fixture
+			.service
+			.bearer(outside, before.pin())
+			.await)
+		.await,
+		Err(Error::ProviderRejected { status: 503, .. })
+	));
+	let after = only_row(&fixture).await;
+	assert_eq!(after.state, State::Active);
+	assert_eq!(after.pinned_version, before.pinned_version);
+	assert_eq!(fixture.store.plaintexts().len(), 1);
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| fixture
+			.service
+			.bearer(outside, before.pin())
+			.await)
+		.await,
+		Err(Error::ProviderRejected { status: 503, .. })
+	));
+	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 2);
+}
+
+#[tokio::test]
+async fn unusable_connections_never_serve_calls() {
+	let fixture = fixture(1, FakeAuthorization::default());
+	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
+	let pin = only_row(&fixture).await.pin();
+	set_row(&fixture, |row| {
+		row.refresh_expires_at = Utc::now() - Duration::seconds(1)
+	})
+	.await;
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| fixture.service.bearer(outside, pin).await)
+			.await,
+		Err(Error::Plan(Failure::NeedsReconnection))
+	));
+	// An expired connection records that it needs reconnection.
+	let expired = only_row(&fixture).await;
+	assert_eq!(expired.state, State::NeedsReconnection);
+	assert!(expired.pinned_version.is_none());
+	assert!(fixture.store.plaintexts().is_empty());
+	assert!(
+		fixture
+			.repo
+			.0
+			.lock()
+			.await
+			.events
+			.contains(&"plan_connection.needs_reconnection".to_owned())
+	);
+	set_row(&fixture, |row| {
+		row.refresh_expires_at = Utc::now() + Duration::days(1);
+		row.state = State::Ineligible;
+	})
+	.await;
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| fixture.service.bearer(outside, pin).await)
+			.await,
+		Err(Error::Plan(Failure::Ineligible))
+	));
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| fixture
+			.service
+			.bearer(
+				outside,
+				Pin {
+					connection: Uuid::now_v7(),
+					identity: IDENTITY,
+				}
+			)
+			.await)
+		.await,
+		Err(Error::Plan(Failure::NotConnected))
+	));
+	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 0);
+}
+
+#[tokio::test]
+async fn a_second_mapping_stops_the_connection_serving_calls() {
+	let fixture = fixture(1, FakeAuthorization::default());
+	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
+	let pin = only_row(&fixture).await.pin();
+	fixture.repo.0.lock().await.mapped = mapped(2);
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| fixture.service.bearer(outside, pin).await)
+			.await,
+		Err(Error::Plan(Failure::NotConnected))
+	));
+}
+
+#[tokio::test]
+async fn rejected_access_tokens_force_one_refresh() {
+	let fixture = fixture(1, FakeAuthorization::default());
+	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
+	let pin = only_row(&fixture).await.pin();
+	assert!(
+		crate::OutsideTx::test_root(async |outside| fixture
+			.service
+			.refresh_rejected(outside, pin)
+			.await)
+		.await
+		.unwrap()
+	);
+	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 1);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| fixture.service.bearer(outside, pin).await)
+			.await
+			.unwrap()
+			.expose_secret(),
+		"access-r1"
+	);
+}
+
+#[tokio::test]
 async fn ineligible_plans_mark_the_connection_once() {
 	let fixture = fixture(1, FakeAuthorization::default());
 	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
@@ -1601,6 +1927,20 @@ async fn a_reconnection_completed_after_a_disconnect_is_refused() {
 		fixture.authorization.calls.lock().unwrap().revoked,
 		vec!["refresh-1", "refresh-1"]
 	);
+}
+
+#[tokio::test]
+async fn a_disconnect_without_a_connection_still_ends_pending_attempts() {
+	let fixture = fixture(1, FakeAuthorization::default());
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| fixture
+			.service
+			.disconnect(outside, &owner(), 1, "alice")
+			.await)
+		.await,
+		Err(Error::NotFound(_))
+	));
+	assert_eq!(fixture.repo.0.lock().await.cancelled_attempts, 1);
 }
 
 #[tokio::test]

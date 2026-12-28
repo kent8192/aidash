@@ -6,6 +6,7 @@ use aidash_domain::{
 	tool::ReceiptRefusal,
 };
 use aidash_domain::{
+	generation::requests::Request,
 	identity::execution::{ExecutionGrant, ExecutionPrincipal},
 	policy::Resource,
 };
@@ -65,6 +66,34 @@ fn delegated() -> Delegation {
 		node_id: "aidash://local/brave-otter-k3m9q2xa".into(),
 		agent_id: "coordinator".into(),
 		agent_version: "1".into(),
+	}
+}
+fn generated() -> Request {
+	Request {
+		node: "brave-otter-k3m9q2xa".parse().unwrap(),
+		id: id(9),
+		tenant: "tenant".into(),
+		policy_id: "policy".into(),
+		policy_revision: 3,
+		task_id: id(4),
+		home_node: "aidash://local/brave-otter-k3m9q2xa".into(),
+		foreign_intent: None,
+		prepared: false,
+		grant_id: None,
+		admission_id: None,
+		thread_id: id(3),
+		credential_id: id(8),
+		root_subject: "root".into(),
+		subject_chain: vec!["root".into(), "producer".into()],
+		agent_id: "generated".into(),
+		agent_version: "1".into(),
+		definition: json!({}),
+		status: aidash_domain::generation::lifecycle::GenerationRequestStatus::PendingApproval,
+		reason: "reason".into(),
+		depth: 1,
+		quota_released: false,
+		expires_at: Utc::now(),
+		created_at: Utc::now(),
 	}
 }
 struct Scope {
@@ -304,6 +333,39 @@ impl WorkerTaskScope for Scope {
 	}
 }
 #[rstest]
+#[case::existing(false)]
+#[case::generated(true)]
+#[tokio::test]
+async fn assignment_records_every_output_before_returning_it(
+	mut scope: Scope,
+	run: RunMetadata,
+	#[case] generate: bool,
+) {
+	if generate {
+		scope.assignment = Assignment::Generated {
+			generation: Box::new(generated()),
+		};
+	}
+	let expected = serde_json::to_value(&scope.assignment).unwrap();
+	let output = assign(&mut scope, &run, id(4), "policy", "reason", None)
+		.await
+		.unwrap();
+	assert_eq!(serde_json::to_value(output).unwrap(), expected);
+	let mut expected = vec![(id(1), id(3), "task".into(), id(4))];
+	if generate {
+		expected.push((id(1), id(3), "generation".into(), id(9)));
+	}
+	assert_eq!(scope.outputs, expected);
+	assert_eq!(
+		scope.calls.last(),
+		Some(&if generate {
+			"output.generation"
+		} else {
+			"output.task"
+		})
+	);
+}
+#[rstest]
 #[case::missing_assign(None, false)]
 #[case::foreign_assign(Some(id(99)), false)]
 #[case::missing_delegate(None, true)]
@@ -330,6 +392,34 @@ async fn worker_effects_cannot_target_tasks_outside_the_source_thread(
 	assert!(denied);
 	assert_eq!(scope.calls, vec!["task_thread"]);
 	assert!(scope.outputs.is_empty());
+}
+#[rstest]
+#[case::thread("task_thread")]
+#[case::assignment("assign")]
+#[case::task_journal("output.task")]
+#[case::generation_journal("output.generation")]
+#[tokio::test]
+async fn assignment_faults_do_not_disclose_a_partial_assignment(
+	mut scope: Scope,
+	run: RunMetadata,
+	#[case] fail: &'static str,
+) {
+	scope.assignment = Assignment::Generated {
+		generation: Box::new(generated()),
+	};
+	scope.fail = Some(fail);
+	let Error::Port(error) = assign(&mut scope, &run, id(4), "policy", "reason", None)
+		.await
+		.err()
+		.unwrap()
+	else {
+		panic!("expected adapter fault")
+	};
+	assert_eq!(
+		error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+		fail
+	);
+	assert_eq!(scope.calls.last(), Some(&fail));
 }
 #[rstest]
 #[tokio::test]
@@ -368,6 +458,21 @@ async fn a_child_task_retains_the_final_delegated_creator_key_and_producer(
 			"origin"
 		]
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn an_empty_delegated_chain_is_rejected_after_related_task_authority(
+	mut scope: Scope,
+	run: RunMetadata,
+) {
+	scope.subjects.clear();
+	assert!(matches!(
+		create_task(&mut scope, &run, "key", &input()).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+	));
+	assert_eq!(scope.calls, vec!["thread", "task.create", "related"]);
+	assert!(scope.creations.is_empty());
+	assert!(scope.origin_writes.is_empty());
 }
 #[rstest]
 #[case::producer("producer")]
@@ -414,7 +519,6 @@ async fn child_task_creation_and_returned_record_are_both_authorized(
 	assert!(scope.outputs.is_empty());
 	assert!(scope.origin_writes.is_empty());
 }
-
 #[rstest]
 #[case::thread("thread")]
 #[case::creation_policy("task.create")]
@@ -513,7 +617,52 @@ async fn an_existing_grant_cannot_hide_changed_delegation_authority(
 	assert_eq!(scope.calls.last(), Some(&"grant"));
 	assert!(!scope.calls.contains(&"delegate"));
 }
-
+#[rstest]
+#[tokio::test]
+async fn fresh_delegation_reuses_local_admission_only_after_task_authority(
+	mut scope: Scope,
+	run: RunMetadata,
+) {
+	let result = delegate(&mut scope, &run, id(4), &run.home_node, &agent())
+		.await
+		.unwrap();
+	assert_eq!(result.task_id, id(4));
+	assert_eq!(
+		scope.outputs,
+		vec![(id(1), id(3), "delegated_task".into(), id(4))]
+	);
+	assert_eq!(
+		scope.calls,
+		vec![
+			"task_thread",
+			"task_read",
+			"task_resource",
+			"task.delegate",
+			"grant",
+			"delegate",
+			"output.delegated_task"
+		]
+	);
+	assert_eq!(scope.decisions[0].0.attributes["created_by"], "producer");
+}
+#[rstest]
+#[tokio::test]
+async fn delegation_denial_precedes_grant_presence_or_any_external_effect(
+	mut scope: Scope,
+	run: RunMetadata,
+) {
+	scope.grant = Some(scope.grant());
+	scope.denied = Some("task.delegate");
+	assert!(matches!(
+		delegate(&mut scope, &run, id(4), &run.home_node, &agent()).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
+	assert_eq!(
+		scope.calls,
+		vec!["task_thread", "task_read", "task_resource", "task.delegate"]
+	);
+	assert!(!scope.calls.contains(&"grant"));
+}
 #[rstest]
 #[case::thread("task_thread")]
 #[case::task("task_read")]
@@ -566,6 +715,79 @@ async fn subnode_delegation_stays_within_current_members(mut scope: Scope, run: 
 		create_task(&mut scope, &run, "key", &input()).await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
+}
+
+/// #1058 decisions 1 and 7: a refusal of the Run's own Task names what refused
+/// and says retrying will not change it.
+#[rstest]
+#[case::policy(
+	OwnTaskRefusal::Policy,
+	"the task.read policy refuses task 00000000-0000-0000-0000-000000000004"
+)]
+#[case::read(
+	OwnTaskRefusal::Read(Some(ReadBlock::Source { kind: "message".into(), id: id(42) })),
+	"a read it depends on is refused: message 00000000-0000-0000-0000-00000000002a"
+)]
+#[case::definition(
+	OwnTaskRefusal::Read(Some(ReadBlock::Definition(agent()))),
+	"a read it depends on is refused: definition coordinator@1"
+)]
+#[tokio::test]
+async fn a_refusal_of_the_runs_own_task_names_what_refused(
+	mut scope: Scope,
+	run: RunMetadata,
+	#[case] own: OwnTaskRefusal,
+	#[case] reason: &str,
+) {
+	scope.source_run = Some(run.id);
+	scope.own_read = Some(Ok(own));
+	let Err(error) = delegate(&mut scope, &run, id(4), &run.home_node, &agent()).await else {
+		panic!("the Run's own Task must be refused with its reason");
+	};
+	let TaskRefusal::OwnTaskUnreadable { task, words } = refusal(&error) else {
+		panic!("{error:?}");
+	};
+	assert_eq!(*task, id(4));
+	assert!(words.contains(reason), "{words}");
+	assert_eq!(scope.calls, vec!["task_thread", "task_read"]);
+}
+/// #1058 decision 7: another Node that did not answer is not a refusal; the
+/// Run hears that it could not be confirmed and may try again.
+#[rstest]
+#[tokio::test]
+async fn a_silent_node_leaves_the_runs_own_task_unconfirmed(mut scope: Scope, run: RunMetadata) {
+	scope.source_run = Some(run.id);
+	scope.own_read = Some(Err(Error::NodeUnreachable {
+		node: "aidash://peer".into(),
+		after_effect: false,
+	}));
+	let error = delegate(&mut scope, &run, id(4), &run.home_node, &agent())
+		.await
+		.unwrap_err();
+	let text = error.to_string();
+	assert!(
+		matches!(error, Error::NodeUnreachable { ref node, after_effect: false } if node == "aidash://peer")
+	);
+	assert!(text.contains("could not be reached to confirm"), "{text}");
+	assert!(text.contains("Try again"), "{text}");
+}
+/// #1058 decision 1: a Task another Run created keeps the single text, so the
+/// model cannot probe for it.
+#[rstest]
+#[case::other_run(Some(id(99)))]
+#[case::no_origin(None)]
+#[tokio::test]
+async fn a_task_of_another_run_keeps_the_single_text(
+	mut scope: Scope,
+	run: RunMetadata,
+	#[case] source: Option<Uuid>,
+) {
+	scope.source_run = source;
+	scope.denied = Some("task_read");
+	let Err(error) = delegate(&mut scope, &run, id(4), &run.home_node, &agent()).await else {
+		panic!("another Run's Task must be refused");
+	};
+	assert_eq!(*refusal(&error), TaskRefusal::NotVisible);
 }
 
 /// #1058: a refused read another Run recorded is named by kind only; its id is

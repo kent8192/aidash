@@ -1368,6 +1368,16 @@ mod tests {
 	}
 
 	#[rstest::rstest]
+	fn a_native_conflict_is_still_an_input_refusal() {
+		let conflict = crate::Error::Conflict("stale revision".into());
+		let message = conflict.to_string();
+		let error = operation_error(conflict);
+
+		assert!(matches!(&error, Error::Invalid(words) if words == &message));
+		assert_http_refusal(error, StatusCode::BAD_REQUEST, &message);
+	}
+
+	#[rstest::rstest]
 	fn a_native_denial_keeps_its_reason_for_the_receipt_but_not_the_http_body() {
 		use aidash_domain::agent_result::Explain;
 		let reason = ForbiddenReason::PolicyDenied;

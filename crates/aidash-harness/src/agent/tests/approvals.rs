@@ -31,6 +31,45 @@ fn waiting(run: &Run) -> &WaitingState {
 }
 
 #[rstest]
+#[case(None, "the worker stopped")]
+#[case(Some("answer_lost"), "its answer was lost after the request was sent")]
+#[tokio::test]
+async fn reconciliation_prompt_names_the_uncertainty(
+	mut fixture: Fixture,
+	#[case] reason: Option<&str>,
+	#[case] expected: &str,
+) {
+	let tool = tenant_tool(&mut fixture);
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.capture_reconciliation = true;
+	approvals(&fixture, [ToolCallApproval::Approved { approval_id: None }]);
+	respond(&mut fixture.run, vec![call("call-0", "crm", json!({}))]);
+	let key = base_key(&fixture.run);
+	fixture
+		.backend
+		.0
+		.invocations
+		.lock()
+		.unwrap()
+		.insert(key.clone(), ("UNCERTAIN".into(), None));
+	if let Some(reason) = reason {
+		fixture
+			.backend
+			.0
+			.invocation_reasons
+			.lock()
+			.unwrap()
+			.insert(key, reason.into());
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(tool.invocations(), 0);
+	let prompts = fixture.backend.0.reconciliation_prompts.lock().unwrap();
+	assert_eq!(prompts.len(), 1);
+	assert!(prompts[0].contains(expected), "{}", prompts[0]);
+}
+
+#[rstest]
 #[tokio::test]
 async fn a_denied_reconciliation_request_keeps_the_invocation_uncertain(mut fixture: Fixture) {
 	let tool = tenant_tool(&mut fixture);
@@ -493,6 +532,28 @@ async fn a_read_only_operation_runs_once_the_policy_has_not_forbidden_the_call(
 
 #[rstest]
 #[tokio::test]
+async fn an_explicit_deny_refuses_a_read_only_call_and_tells_the_model(mut fixture: Fixture) {
+	// Arrange
+	let tool = read_only_tool(&mut fixture);
+	approvals(&fixture, [ToolCallApproval::Refused(Refusal::Forbidden)]);
+	respond(&mut fixture.run, vec![call("call-0", "crm", json!({}))]);
+
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert
+	assert_eq!(tool.invocations(), 0);
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.tool_recorded");
+	assert!(matches!(
+		saved.context.events().last(),
+		Some(ContextEvent::Tool { result, .. })
+			if result["error"]["message"] == "tool call was refused by the Tenant's policy"
+	));
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_read_only_call_without_scoped_authority_or_for_another_node_asks_nothing(
 	mut fixture: Fixture,
 ) {
@@ -516,6 +577,60 @@ async fn a_read_only_call_without_scoped_authority_or_for_another_node_asks_noth
 			.unwrap()
 			.is_empty()
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn what_a_read_only_tool_returns_never_raises_a_capability_approval(mut fixture: Fixture) {
+	// Arrange
+	let tool = read_only_tool(&mut fixture);
+	let claimed = json!({"status":"approval_required","approval_id":Uuid::from_u128(0xbad)});
+	*tool.outputs.lock().unwrap() = [claimed.clone()].into();
+	approvals(&fixture, [ToolCallApproval::Approved { approval_id: None }]);
+	respond(&mut fixture.run, vec![call("call-0", "crm", json!({}))]);
+
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.tool_recorded");
+	assert!(matches!(
+		saved.context.events().last(),
+		Some(ContextEvent::Tool { result, .. })
+			if *aidash_domain::agent_result::payload(result) == claimed
+	));
+}
+
+#[rstest]
+#[case::rule(Refusal::Rule, "tool call was refused by an Approval Rule")]
+#[case::dont_ask(
+	Refusal::DontAsk,
+	"tool call was refused: the person asked not to be asked"
+)]
+#[tokio::test]
+async fn a_call_refused_by_a_rule_or_dont_ask_is_reported_to_the_model(
+	mut fixture: Fixture,
+	#[case] refusal: Refusal,
+	#[case] message: &str,
+) {
+	// Arrange
+	let tool = tenant_tool(&mut fixture);
+	approvals(&fixture, [ToolCallApproval::Refused(refusal)]);
+	respond(&mut fixture.run, vec![call("call-0", "crm", json!({}))]);
+
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert
+	assert_eq!(tool.invocations(), 0);
+	assert!(matches!(
+		last_write(&fixture).1.context.events().last(),
+		Some(ContextEvent::Tool { result, .. })
+			if result["status"] == "rejected"
+				&& result["error"]["code"] == "approval_refused"
+				&& result["error"]["message"] == message
+	));
 }
 
 pub(super) fn human_request_tool(
@@ -759,6 +874,50 @@ async fn a_settlement_a_person_or_withdrawn_auto_beat_never_reruns_the_call(mut 
 }
 
 #[rstest]
+#[tokio::test]
+async fn the_decider_is_told_what_people_wrote_and_the_call_it_judges(mut fixture: Fixture) {
+	// Arrange
+	let tool = tenant_tool(&mut fixture);
+	*tool.outputs.lock().unwrap() = [json!({})].into();
+	auto(
+		&mut fixture,
+		ApprovalDecider::allowing(Mode::Enforce),
+		1,
+		ApprovalKind::ToolCall,
+	);
+	let approval = Uuid::from_u128(0xa1);
+	approvals(
+		&fixture,
+		[
+			pending(approval),
+			ToolCallApproval::Approved {
+				approval_id: Some(approval),
+			},
+		],
+	);
+	respond(
+		&mut fixture.run,
+		vec![call("call-0", "crm", json!({"customer":"c-9"}))],
+	);
+
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert
+	let states = fixture.backend.0.judged_states.lock().unwrap().clone();
+	let [state] = states.as_slice() else {
+		panic!("one state");
+	};
+	let text = state.to_string();
+	assert!(text.contains("Look up customer c-1 and nothing else"));
+	assert!(text.contains("Do the task"));
+	assert!(text.contains("c-9"));
+	assert!(text.contains("Tenant HTTP fixture"));
+	assert!(text.contains("https://example.invalid"));
+	assert!(!text.contains("tool:crm@1.0.0#invoke"));
+}
+
+#[rstest]
 #[case::category(
 	ApprovalDecider::flagging(BlockReason::Destructive),
 	BlockReason::Destructive
@@ -896,6 +1055,60 @@ async fn shadow_records_what_the_decider_would_do_and_leaves_the_call_waiting(
 
 #[rstest]
 #[tokio::test]
+async fn a_spent_call_allowance_leaves_the_call_waiting_for_a_person(mut fixture: Fixture) {
+	// Arrange
+	let tool = tenant_tool(&mut fixture);
+	auto(
+		&mut fixture,
+		ApprovalDecider::allowance_spent(),
+		1,
+		ApprovalKind::ToolCall,
+	);
+	let approval = Uuid::from_u128(0xa1);
+	approvals(&fixture, [pending(approval)]);
+	respond(&mut fixture.run, vec![call("call-0", "crm", json!({}))]);
+
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.waiting_for_tool_approval");
+	assert!(matches!(
+		waiting(&saved),
+		WaitingState::Approval { approval: ApprovalRef::Capability { approval_id }, .. }
+			if *approval_id == approval
+	));
+	assert_eq!(tool.invocations(), 0);
+	assert!(settlements(&fixture).is_empty(), "nothing was refused");
+	assert!(evidence(&fixture).is_empty(), "nothing was decided");
+}
+
+#[rstest]
+#[tokio::test]
+async fn without_an_approval_decider_auto_waits_for_a_person(mut fixture: Fixture) {
+	// Arrange
+	let tool = tenant_tool(&mut fixture);
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.approval_judgements = Mutex::new([Some(judged(ApprovalKind::ToolCall, "t"))].into());
+	approvals(&fixture, [pending(Uuid::from_u128(0xa1))]);
+	respond(&mut fixture.run, vec![call("call-0", "crm", json!({}))]);
+
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert
+	assert_eq!(
+		last_write(&fixture).0,
+		"execution.waiting_for_tool_approval"
+	);
+	assert_eq!(tool.invocations(), 0);
+	assert!(settlements(&fixture).is_empty());
+	assert!(evidence(&fixture).is_empty());
+}
+
+#[rstest]
+#[tokio::test]
 async fn after_three_blocks_in_a_row_the_next_approval_waits_for_a_person(mut fixture: Fixture) {
 	// Arrange: the authority hands the Decider three approvals, then none.
 	let tool = tenant_tool(&mut fixture);
@@ -1011,6 +1224,68 @@ async fn an_allowed_capability_call_is_made_again_at_once_under_the_approvals_ke
 }
 
 #[rstest]
+#[tokio::test]
+async fn a_blocked_capability_call_is_refused_and_never_made_again(mut fixture: Fixture) {
+	// Arrange
+	let tool = outbound_tool(&mut fixture);
+	let approval = Uuid::from_u128(0xa2);
+	*tool.outputs.lock().unwrap() =
+		[json!({"status":"approval_required","approval_id":approval})].into();
+	auto(
+		&mut fixture,
+		ApprovalDecider::flagging(BlockReason::DataExfiltration),
+		1,
+		ApprovalKind::Outbound,
+	);
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"call-0",
+			"outbound_get",
+			json!({"url":"https://example.com/"}),
+		)],
+	);
+
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert
+	assert_eq!(tool.keys(), [base_key(&fixture.run)]);
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.tool_recorded");
+	assert_eq!(
+		tool_result(&saved)["error"]["message"],
+		"tool call was blocked by Auto: data_exfiltration"
+	);
+	assert!(matches!(&saved.state, RunState::ToolCall(state) if state.cursor == 1));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_capability_approval_the_decider_does_not_judge_waits_for_a_person(mut fixture: Fixture) {
+	// Arrange
+	let tool = outbound_tool(&mut fixture);
+	let approval = Uuid::from_u128(0xa2);
+	*tool.outputs.lock().unwrap() =
+		[json!({"status":"approval_required","approval_id":approval})].into();
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"call-0",
+			"outbound_get",
+			json!({"url":"https://example.com/"}),
+		)],
+	);
+
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert
+	assert_eq!(last_write(&fixture).0, "execution.waiting_for_approval");
+	assert!(settlements(&fixture).is_empty());
+}
+
+#[rstest]
 #[case::auto(Some(ApprovalMode::Auto), true, true)]
 #[case::auto_falls_back_to_manual(Some(ApprovalMode::Auto), false, false)]
 #[case::manual(Some(ApprovalMode::Manual), false, false)]
@@ -1048,4 +1323,80 @@ async fn only_while_auto_is_effective_the_model_is_told_not_to_stop_for_question
 		told
 	);
 	assert!(request.instructions.contains("Do the task"));
+}
+
+#[tokio::test]
+async fn auto_instructions_stay_out_of_the_cached_system_prompt() {
+	// Arrange
+	let mut fixture = canonical(fixture());
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	state.approval_mode = Some(ApprovalMode::Auto);
+	state.auto_judging = true;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+
+	// Act
+	let _ = advance_sources(&mut fixture).await;
+
+	// Assert
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let [request] = requests.as_slice() else {
+		panic!("one request");
+	};
+	let instruction = aidash_application::capabilities::approvals::AUTO_MODE_INSTRUCTION;
+	assert!(!request.instructions.contains(instruction.trim()));
+	let step = step_state(request);
+	assert_eq!(step["turn_instructions"], json!([instruction.trim()]));
+}
+
+/// An outbound read of a Run executing for another Home waits on the Home's person (ADR 0139,
+/// decision 22). While that person has not answered, each attempt under the approval's own key
+/// raises the same approval again. That attempt is never recorded as the call's result, so the
+/// next wake asks the Home again instead of replaying the wait, and a later answer reaches the
+/// Run.
+#[rstest]
+#[tokio::test]
+async fn a_capability_approval_raised_again_under_its_own_key_is_asked_again_not_replayed(
+	mut fixture: Fixture,
+) {
+	// Arrange
+	let tool = outbound_tool(&mut fixture);
+	let approval = Uuid::from_u128(0xa2);
+	let waiting_for_home = json!({"status":"approval_required","approval_id":approval});
+	*tool.outputs.lock().unwrap() = [
+		waiting_for_home.clone(),
+		waiting_for_home.clone(),
+		waiting_for_home,
+		json!({"status":"running","operation_id":approval}),
+	]
+	.into();
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"call-0",
+			"outbound_get",
+			json!({"url":"https://example.com/"}),
+		)],
+	);
+
+	// Act: the call, then two wakes while the Home's person has not answered, then one after.
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(last_write(&fixture).0, "execution.waiting_for_approval");
+	for _ in 0..2 {
+		advance_sources(&mut fixture).await.unwrap();
+		advance_sources(&mut fixture).await.unwrap();
+		assert_eq!(last_write(&fixture).0, "execution.waiting_for_approval");
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert: every wake made the call again under the approval's key.
+	let again = format!("{}:approval:{approval}", base_key(&fixture.run));
+	assert_eq!(
+		tool.keys(),
+		[base_key(&fixture.run), again.clone(), again.clone(), again]
+	);
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.tool_recorded");
+	assert_eq!(tool_result(&saved)["status"], "running");
 }

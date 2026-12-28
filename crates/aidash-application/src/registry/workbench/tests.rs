@@ -77,6 +77,17 @@ impl DraftAuthority for Fake {
 }
 #[rstest]
 #[tokio::test]
+async fn owner_still_requires_current_credential_and_policy(draft: Draft) {
+	let mut scope = Fake::new("owner");
+	scope.allowed = false;
+	assert!(matches!(
+		authorize(&mut scope, &draft, "agent_draft.write", false).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
+	assert_eq!(scope.log, ["credential", "policy"]);
+}
+#[rstest]
+#[tokio::test]
 async fn tenant_mismatch_does_not_lock_or_disclose(draft: Draft) {
 	let mut scope = Fake::new("owner");
 	scope.principal = Principal::Subject {
@@ -125,6 +136,28 @@ async fn changed_private_documents_require_new_consent(mut draft: Draft) {
 	assert_eq!(scope.log, ["credential", "share"]);
 }
 #[rstest]
+#[tokio::test]
+async fn sharing_is_not_accepted_for_owner_operations(draft: Draft) {
+	let mut scope = Fake::new("guest");
+	scope.share = Some((true, digest(&draft.documents)));
+	assert!(matches!(
+		authorize(&mut scope, &draft, "agent_draft.share", false).await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	assert_eq!(scope.log, ["credential"]);
+}
+#[rstest]
+#[tokio::test]
+async fn a_deployment_administrator_reaches_no_draft(draft: Draft) {
+	let mut scope = Fake::new("ignored");
+	scope.principal = Principal::DeploymentAdministrator;
+	assert!(matches!(
+		authorize(&mut scope, &draft, "agent_draft.register", true).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
+	));
+	assert!(scope.log.is_empty());
+}
+#[rstest]
 fn subject_identity_cannot_be_overridden(draft: Draft) {
 	let actor = Principal::Subject {
 		tenant: draft.tenant.clone(),
@@ -138,6 +171,22 @@ fn subject_identity_cannot_be_overridden(draft: Draft) {
 		author_identity(&actor, Some("other"), None),
 		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
+}
+#[rstest]
+#[case(None, Some("owner"), "tenant is required")]
+#[case(Some("tenant"), None, "owner is required")]
+#[case(Some(" "), Some("owner"), "tenant is required")]
+fn deployment_administrator_requires_explicit_identity(
+	#[case] tenant: Option<&str>,
+	#[case] owner: Option<&str>,
+	#[case] message: &str,
+) {
+	assert_eq!(
+		author_identity(&Principal::DeploymentAdministrator, tenant, owner)
+			.unwrap_err()
+			.to_string(),
+		message
+	);
 }
 
 /// Allows every action except `secret.use`, and records each evaluated action.

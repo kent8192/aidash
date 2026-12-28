@@ -81,6 +81,18 @@ fn valid_manifest_passes_and_computes_effective_effects() {
 }
 
 #[test]
+fn manifest_rejects_graphql_files_in_package() {
+	let manifest = valid_manifest();
+	for bad in ["schema.graphql", "queries/list.gql", "API.GRAPHQL"] {
+		let files = vec!["server.ts".into(), bad.into()];
+		let error = validate_app_manifest(&manifest, &files, &default_allowlist())
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("GraphQL"), "{bad}: {error}");
+	}
+}
+
+#[test]
 fn manifest_rejects_shell_and_forbidden_bundled_tool_effects() {
 	let mut manifest = valid_manifest();
 	manifest.bundled_tools = vec![
@@ -201,6 +213,53 @@ fn manifest_rejects_unpinned_or_disallowed_cdn_dependencies() {
 }
 
 #[test]
+fn manifest_validates_declared_effects_and_settings_schema() {
+	let allowlist = default_allowlist();
+	let files = vec!["server.ts".into()];
+
+	let mut bad_effect = valid_manifest();
+	bad_effect.declared_effects.push("bogus:effect".into());
+	assert!(validate_app_manifest(&bad_effect, &files, &allowlist).is_err());
+
+	let mut bad_schema = valid_manifest();
+	bad_schema.settings_schema = json!({ "type": "string" });
+	assert!(validate_app_manifest(&bad_schema, &files, &allowlist).is_err());
+}
+
+#[test]
+fn placement_settings_validation_reports_structured_errors() {
+	let schema = valid_manifest().settings_schema;
+	assert!(
+		validate_placement_settings(
+			&schema,
+			&json!({
+				"view": "table",
+				"collection": "invoices"
+			})
+		)
+		.is_empty()
+	);
+
+	let errors =
+		validate_placement_settings(&schema, &json!({ "view": "calendar", "extra": true }));
+	assert!(
+		errors
+			.iter()
+			.any(|e| e.code == "missing_field" && e.path == "/collection")
+	);
+	assert!(
+		errors
+			.iter()
+			.any(|e| e.code == "unknown_field" && e.path == "/extra")
+	);
+	assert!(
+		errors
+			.iter()
+			.any(|e| e.code == "invalid_enum" && e.path == "/view")
+	);
+}
+
+#[test]
 fn narrowing_helpers_only_narrow_and_never_widen() {
 	let alice = "alice".to_owned();
 	let bob = "bob".to_owned();
@@ -250,6 +309,31 @@ fn narrowing_helpers_only_narrow_and_never_widen() {
 		narrow_allowed_nodes(None, Some(&BTreeSet::from([beta.clone()]))).unwrap(),
 		Some(BTreeSet::from([beta]))
 	);
+}
+
+#[test]
+fn serving_version_decisions_never_fall_back_automatically() {
+	let v1 = Uuid::now_v7();
+	let v2 = Uuid::now_v7();
+	assert!(decide_serving_switch(v1, "1.0.0", false, false).is_err());
+	assert!(decide_serving_switch(v1, "1.0.0", true, true).is_err());
+	assert_eq!(
+		decide_serving_switch(v2, "2.0.0", true, false).unwrap(),
+		ServingVersionDecision::Serve {
+			version_id: v2,
+			version: "2.0.0".into(),
+			drain_seconds: 60,
+		}
+	);
+	assert_eq!(
+		decide_serving_withdrawal(Some(v2), v2, "security recall"),
+		Some(ServingVersionDecision::Unavailable {
+			withdrawn_version_id: v2,
+			reason: "security recall".into(),
+			drain_seconds: 60,
+		})
+	);
+	assert_eq!(decide_serving_withdrawal(Some(v2), v1, "deprecated"), None);
 }
 
 fn templated_manifest() -> AppManifest {
@@ -367,6 +451,95 @@ fn a_duty_template_refuses_a_wrong_parameter(
 		)
 		.unwrap_err();
 	assert!(error.to_string().contains(reason), "{error}");
+}
+
+/// The parameters are those `measurementDutyParams` and `followDutyParams` of
+/// the Reports app send (#1868 decisions 13, 15-17).
+#[test]
+fn the_reports_templates_make_their_duties() {
+	let manifest = serde_json::from_str::<AppManifest>(include_str!(
+		"../../../../apps/builtin/reports/app.json"
+	))
+	.unwrap();
+	let templates = AppDutyTemplate::read_all(&manifest, |path| {
+		Ok(match path {
+			"duty_templates/measurement.json" => {
+				include_str!("../../../../apps/builtin/reports/duty_templates/measurement.json")
+			}
+			"duty_templates/follow.json" => {
+				include_str!("../../../../apps/builtin/reports/duty_templates/follow.json")
+			}
+			other => panic!("{other}"),
+		}
+		.into())
+	})
+	.unwrap();
+	let render = |id: &str, parameters: &[(&str, &str)]| {
+		let mut draft = templates
+			.iter()
+			.find(|template| template.id == id)
+			.unwrap()
+			.render(
+				&manifest,
+				&NodeName::parse("calm-river-abcd1234").unwrap(),
+				given(parameters),
+			)
+			.unwrap();
+		// Whoever creates the Duty chooses its Agent.
+		draft.definition.agent = Some(crate::registry::EntityRef {
+			id: "agent".into(),
+			version: "1.0.0".into(),
+		});
+		draft.definition.validate(chrono::Utc::now()).unwrap();
+		draft
+	};
+
+	let tool = "aidash.reports.measure-throughput@1.0.0";
+	let measurement = render(
+		"reports.measurement",
+		&[
+			("indicator_id", "k-1"),
+			("indicator_kind", "kgi"),
+			("name", "Tasks \"done\""),
+			("script_tool", tool),
+			("time_zone", "Asia/Tokyo"),
+		],
+	);
+	let definition = measurement.definition;
+	assert_eq!(definition.allowed_script_tools, [tool]);
+	let watcher = definition.watcher.unwrap();
+	assert_eq!(watcher.cron.unwrap().time_zone, "Asia/Tokyo");
+	let source = watcher.script.unwrap().source;
+	assert!(
+		source.contains("NODE = \"calm-river-abcd1234\""),
+		"{source}"
+	);
+	assert!(source.contains("\"indicator_id\": \"k-1\""), "{source}");
+
+	let (follow, a, b) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	let duty = render(
+		"reports.follow",
+		&[
+			("follow_id", &follow.to_string()),
+			("name", "Everything"),
+			("trigger_duty_ids", &a.to_string()),
+			("trigger_duty_ids_2", &b.to_string()),
+		],
+	);
+	assert_eq!(
+		duty.definition.router_tool.as_deref(),
+		Some("aidash.reports.report-router@1.0.0")
+	);
+	let topics: Vec<_> = duty
+		.triggers
+		.iter()
+		.filter_map(|trigger| match &trigger.kind {
+			crate::duties::events::TriggerKind::Topic { topic, .. } => Some(topic.clone()),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(topics, [format!("reports.follow.{follow}")]);
+	assert_eq!(duty.triggers.len(), 3);
 }
 
 /// A package whose template cannot make a Duty is refused as a whole.
@@ -488,6 +661,30 @@ fn an_approver_fills_in_only_what_the_app_leaves_open() {
 	assert_eq!(manifest.agent_at("ship", &reviewer), None);
 }
 
+#[test]
+fn a_manifest_lists_its_agent_places_clearly() {
+	let check = |manifest: &AppManifest| {
+		validate_app_manifest(manifest, &["server.ts".to_owned()], &default_allowlist())
+	};
+	check(&asking_manifest(json!([
+		{ "id": "check", "purpose": "Checks an invoice" },
+	])))
+	.unwrap();
+	for places in [
+		json!([{ "id": "Check it", "purpose": "Checks" }]),
+		json!([{ "id": "check", "purpose": " " }]),
+		json!([{ "id": "check", "purpose": "Checks", "agent": "a@b" }]),
+		json!([{ "id": "check", "purpose": "A" }, { "id": "check", "purpose": "B" }]),
+	] {
+		assert!(check(&asking_manifest(places.clone())).is_err(), "{places}");
+	}
+	let builtin = AppManifest {
+		agents: serde_json::from_value(json!([{ "id": "check", "purpose": "Checks" }])).unwrap(),
+		..valid_manifest()
+	};
+	assert!(check(&builtin).is_err());
+}
+
 fn files(entries: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
 	entries
 		.iter()
@@ -505,6 +702,18 @@ fn app_listing() -> AppListing {
 		files_digest: files_digest(&files(&[("server.ts", "serve()")])).unwrap(),
 		customizable: false,
 	}
+}
+
+#[test]
+fn an_app_listing_survives_its_marketplace_package() {
+	let listing = app_listing();
+
+	let package = listing.package("ACME").unwrap();
+
+	assert_eq!(package.entity.kind, REGISTRY_KIND);
+	assert_eq!(package.entity.id, "acme.board");
+	assert_eq!(package.permissions, ["records:read", "records:write"]);
+	assert_eq!(AppListing::from_package(&package).unwrap(), listing);
 }
 
 #[test]
@@ -539,6 +748,52 @@ fn a_file_with_a_credential_is_not_listed() {
 	assert!(refuse_secrets(&files(&[("static/a.bin", "base64:%")])).is_err());
 	assert!(refuse_secrets(&files(&[("static/a.bin", "base64:AJ8=")])).is_ok());
 	assert!(refuse_secrets(&files(&[("server.ts", "// set a ghp_ token")])).is_ok());
+}
+
+#[test]
+fn a_manifest_with_a_credential_is_not_listed() {
+	let mut manifest = app_listing().manifest;
+	assert!(refuse_manifest_secrets(&manifest).is_ok());
+	manifest.description = "Token:\nghp_0123456789abcdefghijABCDEFGHIJ".into();
+	assert!(refuse_manifest_secrets(&manifest).is_err());
+}
+
+fn origin(owner: &str, version: &str) -> ListingOrigin {
+	ListingOrigin {
+		key: format!("{owner}-{version}"),
+		repository: "node".into(),
+		owner_tenant: owner.into(),
+		package_id: "acme.board".into(),
+		version: version.into(),
+		customizable: false,
+	}
+}
+
+#[test]
+fn an_app_id_belongs_to_one_place() {
+	let (first, later, other) = (
+		origin("acme", "1.0.0"),
+		origin("acme", "1.1.0"),
+		origin("globex", "1.1.0"),
+	);
+
+	assert!(same_place(None, None));
+	assert!(same_place(Some(&first), Some(&later)));
+	assert!(!same_place(Some(&first), Some(&other)));
+	assert!(!same_place(Some(&first), None));
+	assert!(!same_place(None, Some(&first)));
+}
+
+#[test]
+fn versions_compare_by_number() {
+	assert!(is_later("0.9.0", "0.10.0"));
+	assert!(!is_later("1.0.0", "1.0.0"));
+	assert_eq!(
+		parse_lineage("acme.board@1.0.0").unwrap(),
+		("acme.board", "1.0.0")
+	);
+	assert!(parse_lineage("acme.board").is_err());
+	assert!(parse_lineage("@1.0.0").is_err());
 }
 
 #[test]

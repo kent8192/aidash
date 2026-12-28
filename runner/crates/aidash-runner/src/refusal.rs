@@ -133,3 +133,21 @@ pub(crate) fn changed() -> Failure {
 		"The input differs from the bytes already stored",
 	)
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::io::{Error, ErrorKind};
+
+	#[test]
+	fn a_write_names_only_a_full_volume_as_full() {
+		for kind in [ErrorKind::StorageFull, ErrorKind::QuotaExceeded] {
+			let full = unwritten(Error::from(kind));
+			assert_eq!(full.status, StatusCode::INSUFFICIENT_STORAGE);
+			assert_eq!(full.code(), &Code::RunnerDiskFull);
+		}
+		let denied = unwritten(Error::from(ErrorKind::PermissionDenied));
+		assert_eq!(denied.status, StatusCode::SERVICE_UNAVAILABLE);
+		assert_eq!(denied.code(), &Code::PodUnavailable);
+	}
+}

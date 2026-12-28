@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent_plugin::fixtures::reference_with_servers;
+use crate::{agent_plugin::fixtures::reference_with_servers, exposure::BindingExposure};
 use rstest::rstest;
 
 fn remote(name: &str) -> Value {
@@ -91,6 +91,14 @@ fn finding(
 	}
 }
 
+fn reasons(pinned: &PluginTools) -> Vec<Reason> {
+	pinned
+		.findings
+		.iter()
+		.map(|finding| finding.finding.reason)
+		.collect()
+}
+
 #[test]
 fn a_listed_server_pins_each_tool_with_its_alias_digest_and_description() {
 	let plugin = acme();
@@ -120,6 +128,22 @@ fn a_listed_server_pins_each_tool_with_its_alias_digest_and_description() {
 			}],
 		}]
 	);
+}
+
+#[test]
+fn a_tool_without_a_description_pins_an_empty_one() {
+	let plugin = acme();
+	let mut bare = tool("search");
+	bare.description = None;
+	let listed = listings(&[(&plugin, "docs", Listing::Listed(vec![bare]))]);
+
+	let pinned = run(
+		std::slice::from_ref(&plugin),
+		&PluginSettings::new(),
+		&listed,
+	);
+
+	assert_eq!(pinned.servers[0].tools[0].description, "");
 }
 
 #[test]
@@ -155,6 +179,59 @@ fn servers_pin_in_plugin_order_then_server_key_order() {
 }
 
 #[test]
+fn the_order_a_server_lists_its_tools_in_does_not_change_the_pin() {
+	let plugin = acme();
+	let settings = choose(
+		&plugin,
+		"docs",
+		ServerSettings {
+			tools: Some(["gone".to_owned(), "b".to_owned()].into()),
+			..Default::default()
+		},
+	);
+	let mut invalid = tool("a-invalid");
+	invalid.input_schema = json!([]);
+	let forward = vec![tool("b"), tool("c"), invalid.clone(), tool("b")];
+	let backward: Vec<_> = forward.iter().rev().cloned().collect();
+
+	let one = run(
+		std::slice::from_ref(&plugin),
+		&settings,
+		&listings(&[(&plugin, "docs", Listing::Listed(forward))]),
+	);
+	let other = run(
+		std::slice::from_ref(&plugin),
+		&settings,
+		&listings(&[(&plugin, "docs", Listing::Listed(backward))]),
+	);
+
+	assert_eq!(one, other);
+}
+
+#[test]
+fn a_remote_server_nobody_listed_is_skipped() {
+	let plugin = acme();
+
+	let pinned = run(
+		std::slice::from_ref(&plugin),
+		&PluginSettings::new(),
+		&Listings::new(),
+	);
+
+	assert!(pinned.servers.is_empty());
+	assert_eq!(
+		pinned.findings,
+		[finding(
+			&plugin,
+			"docs",
+			Outcome::Skipped,
+			Reason::ServerUnavailable,
+			"not listed"
+		)]
+	);
+}
+
+#[test]
 fn an_unavailable_server_is_skipped_with_its_cause_and_the_others_still_pin() {
 	let plugin = plugin_with("acme-tools", &["down", "up"]);
 	let listed = listings(&[
@@ -182,6 +259,66 @@ fn an_unavailable_server_is_skipped_with_its_cause_and_the_others_still_pin() {
 			"timeout"
 		)]
 	);
+}
+
+#[test]
+fn an_unlisted_stdio_server_is_reported_unavailable_and_a_listed_one_is_pinned() {
+	let plugin = reference_with_servers(
+		"acme-tools",
+		json!({"docs": remote("docs"), "local": {"type": "stdio", "command": "node"}}),
+	);
+	let unlisted = run(
+		std::slice::from_ref(&plugin),
+		&PluginSettings::new(),
+		&listings(&[(&plugin, "docs", tools(&["a"]))]),
+	);
+	let listed = run(
+		std::slice::from_ref(&plugin),
+		&PluginSettings::new(),
+		&listings(&[
+			(&plugin, "docs", tools(&["a"])),
+			(&plugin, "local", tools(&["b"])),
+		]),
+	);
+
+	assert_eq!(
+		unlisted.findings[0].finding.detail,
+		"stdio_session_unavailable"
+	);
+	assert_eq!(
+		pinned_names(&unlisted),
+		[("acme-tools".into(), "docs".into(), vec!["a"])]
+	);
+	assert!(listed.findings.is_empty());
+	assert_eq!(
+		pinned_names(&listed),
+		[
+			("acme-tools".into(), "docs".into(), vec!["a"]),
+			("acme-tools".into(), "local".into(), vec!["b"])
+		]
+	);
+}
+
+#[test]
+fn an_allowlist_keeps_only_the_tools_it_names_without_reporting_the_rest() {
+	let plugin = acme();
+	let settings = choose(
+		&plugin,
+		"docs",
+		ServerSettings {
+			tools: Some(["a".to_owned(), "c".to_owned()].into()),
+			..Default::default()
+		},
+	);
+	let listed = listings(&[(&plugin, "docs", tools(&["a", "b", "c"]))]);
+
+	let pinned = run(std::slice::from_ref(&plugin), &settings, &listed);
+
+	assert_eq!(
+		pinned_names(&pinned),
+		[("acme-tools".into(), "docs".into(), vec!["a", "c"])]
+	);
+	assert!(pinned.findings.is_empty());
 }
 
 #[test]
@@ -213,6 +350,33 @@ fn an_allowlisted_tool_the_server_did_not_list_is_reported() {
 			"gone"
 		)]
 	);
+}
+
+#[test]
+fn a_server_that_lost_every_tool_still_appears_with_an_empty_list() {
+	let plugin = acme();
+	let settings = choose(
+		&plugin,
+		"docs",
+		ServerSettings {
+			tools: Some(["gone".to_owned()].into()),
+			..Default::default()
+		},
+	);
+	let listed = listings(&[(&plugin, "docs", tools(&["a"]))]);
+
+	let pinned = run(std::slice::from_ref(&plugin), &settings, &listed);
+
+	assert_eq!(
+		pinned_names(&pinned),
+		[("acme-tools".into(), "docs".into(), vec![])]
+	);
+}
+
+fn schema_of_size(bytes: usize) -> Value {
+	let value = json!({"a": "x".repeat(bytes - 8)});
+	assert_eq!(value.to_string().len(), bytes);
+	value
 }
 
 #[rstest]
@@ -249,6 +413,128 @@ fn a_tool_with_an_unusable_schema_is_skipped(#[case] input_schema: Value, #[case
 			Outcome::Skipped,
 			Reason::ToolInvalid,
 			&format!("broken: {why}")
+		)]
+	);
+}
+
+#[test]
+fn pinning_preserves_large_tool_definitions() {
+	let plugin = acme();
+	let mut large = tool("large");
+	large.input_schema = schema_of_size(20_000);
+	large.description = Some("d".repeat(10_000));
+	let listed = listings(&[(&plugin, "docs", Listing::Listed(vec![large.clone()]))]);
+
+	let pinned = run(
+		std::slice::from_ref(&plugin),
+		&PluginSettings::new(),
+		&listed,
+	);
+
+	let tool = &pinned.servers[0].tools[0];
+	assert_eq!(tool.input_schema, large.input_schema);
+	assert_eq!(Some(&tool.description), large.description.as_ref());
+	assert!(pinned.findings.is_empty());
+}
+
+#[rstest]
+#[case::empty("")]
+#[case::too_long(&"t".repeat(MAX_TOOL_NAME + 1))]
+#[case::newline("a\nb")]
+#[case::nul("a\0b")]
+fn a_tool_with_an_unusable_name_is_skipped(#[case] name: &str) {
+	let plugin = acme();
+	let listed = listings(&[(&plugin, "docs", tools(&["fine", name]))]);
+
+	let pinned = run(
+		std::slice::from_ref(&plugin),
+		&PluginSettings::new(),
+		&listed,
+	);
+
+	assert_eq!(
+		pinned_names(&pinned),
+		[("acme-tools".into(), "docs".into(), vec!["fine"])]
+	);
+	assert_eq!(reasons(&pinned), [Reason::ToolInvalid]);
+	let detail = &pinned.findings[0].finding.detail;
+	assert!(detail.chars().count() <= MAX_TOOL_NAME + ": name".len());
+	assert!(!detail.chars().any(char::is_control));
+}
+
+#[test]
+fn a_name_of_the_longest_length_is_pinned_under_a_bounded_alias() {
+	let plugin = acme();
+	let name = "t".repeat(MAX_TOOL_NAME);
+	let listed = listings(&[(&plugin, "docs", tools(&[&name]))]);
+
+	let pinned = run(
+		std::slice::from_ref(&plugin),
+		&PluginSettings::new(),
+		&listed,
+	);
+
+	assert_eq!(pinned.servers[0].tools[0].name, name);
+	assert_eq!(pinned.servers[0].tools[0].alias.len(), 64);
+}
+
+fn numbered(count: usize) -> Vec<String> {
+	(0..count).map(|n| format!("t{n:03}")).collect()
+}
+
+fn listing_of(names: &[String]) -> Listing {
+	Listing::Listed(names.iter().map(|name| tool(name)).collect())
+}
+
+#[test]
+fn pinning_keeps_every_listed_tool_in_name_order() {
+	let plugin = plugin_with("acme-tools", &["a", "b"]);
+	let names = numbered(70);
+	let mut reversed = names.clone();
+	reversed.reverse();
+	let listed = listings(&[
+		(&plugin, "a", listing_of(&reversed)),
+		(&plugin, "b", listing_of(&names)),
+	]);
+
+	let pinned = run(
+		std::slice::from_ref(&plugin),
+		&PluginSettings::new(),
+		&listed,
+	);
+
+	assert_eq!(pinned.servers.len(), 2);
+	for server in &pinned.servers {
+		assert!(server.tools.iter().map(|tool| &tool.name).eq(&names));
+	}
+	assert!(pinned.findings.is_empty());
+}
+
+#[test]
+fn an_alias_that_is_taken_is_skipped_and_the_rest_pin() {
+	let plugin = acme();
+	let taken = BTreeSet::from(["acme-tools__docs__a".to_owned()]);
+	let listed = listings(&[(&plugin, "docs", tools(&["a", "b"]))]);
+
+	let pinned = pin(
+		std::slice::from_ref(&plugin),
+		&PluginSettings::new(),
+		&listed,
+		&taken,
+	);
+
+	assert_eq!(
+		pinned_names(&pinned),
+		[("acme-tools".into(), "docs".into(), vec!["b"])]
+	);
+	assert_eq!(
+		pinned.findings,
+		[finding(
+			&plugin,
+			"docs",
+			Outcome::Skipped,
+			Reason::ReservedAlias,
+			"a"
 		)]
 	);
 }
@@ -355,5 +641,148 @@ fn a_tool_is_read_only_only_against_the_schema_it_was_declared_for() {
 			Reason::ReadOnlyChanged,
 			"changed"
 		)]
+	);
+}
+
+#[test]
+fn a_read_only_declaration_for_a_tool_that_was_not_pinned_is_not_reported() {
+	let plugin = acme();
+	let settings = choose(
+		&plugin,
+		"docs",
+		ServerSettings {
+			tools: Some(["other".to_owned()].into()),
+			read_only: vec![declared("skipped", &format!("sha256:{}", "0".repeat(64)))],
+			..Default::default()
+		},
+	);
+	let listed = listings(&[(&plugin, "docs", tools(&["other", "skipped"]))]);
+
+	let pinned = run(std::slice::from_ref(&plugin), &settings, &listed);
+
+	assert!(pinned.findings.is_empty());
+}
+
+#[rstest]
+#[case::eager(Some(BindingExposure::Eager), true)]
+#[case::deferred(Some(BindingExposure::Deferred), false)]
+#[case::unset(None, false)]
+fn the_servers_exposure_decides_whether_its_tools_are_eager(
+	#[case] exposure: Option<BindingExposure>,
+	#[case] eager: bool,
+) {
+	let plugin = plugin_with("acme-tools", &["docs", "other"]);
+	let settings = choose(
+		&plugin,
+		"docs",
+		ServerSettings {
+			exposure,
+			..Default::default()
+		},
+	);
+	let listed = listings(&[
+		(&plugin, "docs", tools(&["a", "b"])),
+		(&plugin, "other", tools(&["c"])),
+	]);
+
+	let pinned = run(std::slice::from_ref(&plugin), &settings, &listed);
+
+	let flags: Vec<_> = pinned
+		.servers
+		.iter()
+		.flat_map(|server| server.tools.iter().map(|tool| tool.eager))
+		.collect();
+	assert_eq!(flags, [eager, eager, false]);
+}
+
+#[test]
+fn pinning_twice_gives_the_same_result() {
+	let plugin = plugin_with("acme-tools", &["docs", "other"]);
+	let listed = listings(&[
+		(&plugin, "docs", tools(&["b", "a"])),
+		(&plugin, "other", Listing::Unavailable("timeout".into())),
+	]);
+
+	let first = run(
+		std::slice::from_ref(&plugin),
+		&PluginSettings::new(),
+		&listed,
+	);
+	let second = run(
+		std::slice::from_ref(&plugin),
+		&PluginSettings::new(),
+		&listed,
+	);
+
+	assert_eq!(first, second);
+}
+
+#[test]
+fn what_a_run_pinned_survives_storage() {
+	let plugin = acme();
+	let listed = listings(&[(&plugin, "docs", tools(&["a", ""]))]);
+	let pinned = run(
+		std::slice::from_ref(&plugin),
+		&PluginSettings::new(),
+		&listed,
+	);
+
+	let stored = serde_json::to_value(&pinned).unwrap();
+
+	assert_eq!(
+		serde_json::from_value::<PluginTools>(stored).unwrap(),
+		pinned
+	);
+	assert_eq!(
+		serde_json::to_value(Reason::AliasCollision).unwrap(),
+		json!("alias_collision")
+	);
+}
+
+#[test]
+fn an_event_reports_each_skipped_server_once_with_a_reason_code_and_no_detail() {
+	let plugin = acme();
+	let pinned = PluginTools {
+		servers: Vec::new(),
+		findings: vec![
+			finding(
+				&plugin,
+				"docs",
+				Outcome::Skipped,
+				Reason::ServerUnavailable,
+				"https://docs.example.com/mcp answered 500",
+			),
+			finding(
+				&plugin,
+				"docs",
+				Outcome::Skipped,
+				Reason::ToolInvalid,
+				"a: name",
+			),
+			finding(
+				&plugin,
+				"docs",
+				Outcome::Skipped,
+				Reason::ToolInvalid,
+				"b: name",
+			),
+			finding(
+				&plugin,
+				"docs",
+				Outcome::Ignored,
+				Reason::ToolNotListed,
+				"c",
+			),
+		],
+	};
+
+	let skipped = serde_json::to_value(pinned.skipped()).unwrap();
+
+	assert_eq!(
+		skipped,
+		json!([
+			{"plugin": "acme-tools", "server": "docs", "reason": "server_unavailable"},
+			{"plugin": "acme-tools", "server": "docs", "reason": "tool_invalid"},
+		])
 	);
 }

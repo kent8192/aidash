@@ -3,7 +3,10 @@ use crate::ports::registry::*;
 use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	model::ModelConfig,
-	registry::rules::{digest, overlay_config},
+	registry::{
+		AgentConfig,
+		rules::{digest, overlay_config},
+	},
 };
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -13,6 +16,7 @@ use std::{
 };
 
 mod agent_plugins;
+mod memory;
 mod pinned_policies;
 mod projection;
 
@@ -124,6 +128,29 @@ impl PrivateKnowledgeScope for Scope {
 			.collect();
 		Ok(())
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn malformed_reference_set_is_refused_before_any_embedding() {
+	let scope = Scope::default();
+	let entry = definition(
+		"",
+		"agent",
+		json!({"model":{"id":"model","version":"1.0.0"},"exposure":{"version":"deferred@1"},"instructions":"Work","reference_embedding":{"id":"embed","version":"1.0.0"}}),
+	);
+	let registration = personal::PersonalRegistration {
+		entry,
+		documents: json!([
+			{"name":"good.png","media_type":"image/png","data_base64":"iVBORw0KGgo="},
+			{"name":"bad.png","media_type":"image/png","data_base64":"%%%"}
+		]),
+		source: definition("private", "source", json!({})),
+		objects: Default::default(),
+	};
+	assert!(personal::reference_images(&registration).is_err());
+	assert!(scope.trace.is_empty());
+	assert!(scope.entries.is_empty());
 }
 
 #[rstest]
@@ -424,6 +451,30 @@ fn tool_with_secret(name: &str) -> Entry {
 	tool
 }
 #[rstest]
+fn a_tenant_secret_is_refused_where_the_deployment_offers_none(validation: DefinitionValidation) {
+	let tool = tool_with_secret("search");
+	let error = validation.validate_in(&tool, true).unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("Tenant Secrets are not available"),
+		"{error}"
+	);
+}
+#[rstest]
+#[case::malformed_name("Not A Name")]
+fn tool_registration_validates_the_tenant_secret_name(
+	validation: DefinitionValidation,
+	#[case] name: &str,
+) {
+	let validation = validation.with_tenant_secrets(true);
+	assert!(
+		validation
+			.validate_in(&tool_with_secret(name), true)
+			.is_err()
+	);
+}
+#[rstest]
 #[tokio::test]
 async fn registration_sends_a_tenant_secret_only_to_a_recorded_host(
 	validation: DefinitionValidation,
@@ -528,6 +579,56 @@ async fn a_personal_only_tool_registers_without_a_shared_row_or_host(
 			.await
 			.unwrap()
 	);
+}
+
+#[rstest]
+#[case::remote(false)]
+#[case::local(true)]
+fn embedding_validation_needs_no_environment_credentials(#[case] local: bool) {
+	let validation = DefinitionValidation::new(Arc::new(CoreContracts));
+	let embedding = definition(
+		"embedding",
+		"embedding",
+		json!({"provider":"openai_compatible","endpoint":"https://embedding.example.test","model":"text","model_version":"1","dimensions":3}),
+	);
+	// ADR 0006: embeddings name a Provider Catalog entry or no key at all.
+	assert!(validation.validate_in(&embedding, local).is_ok());
+}
+
+#[rstest]
+#[case::missing(
+	0,
+	"private documents are unavailable on this node; run the original agent on its owning node"
+)]
+#[case::changed(1, "private document digest mismatch")]
+#[case::original(2, "")]
+#[tokio::test]
+async fn private_context_requires_the_original_node_content(
+	#[case] state: u8,
+	#[case] error: &str,
+) {
+	let documents =
+		json!([{"name":"private.pdf","media_type":"application/pdf","text":"private evidence"}]);
+	let entry = definition(
+		"private",
+		"source",
+		json!({"schema_version":1,"source":{"adapter":"private_references","digest":aidash_domain::registry::knowledge::digest(&documents)}}),
+	);
+	let mut scope = Scope {
+		documents: match state {
+			0 => None,
+			1 => Some(json!([])),
+			_ => Some(documents.clone()),
+		},
+		..Default::default()
+	};
+	let result = personal::load(&mut scope, &entry).await;
+	if error.is_empty() {
+		assert_eq!(result.unwrap(), documents);
+	} else {
+		assert_eq!(result.unwrap_err().to_string(), error);
+	}
+	assert_eq!(scope.trace, ["private_read"]);
 }
 
 #[tokio::test]
@@ -691,6 +792,40 @@ fn run_media_routes_follow_current_evidence_and_model_modalities() {
 fn entry() -> Entry {
 	serde_json::from_value(json!({"id":"research","version":"1.0.0","kind":"skill","name":{"en":"Research","ja":"調査"},"description":{"en":"Research"},"capabilities":["web.search"],"languages":["ja","en"],"config":{"instructions":"Research carefully"}})).unwrap()
 }
+#[rstest::fixture]
+fn behavior_config(
+	#[default(None)] creation: Option<bool>,
+	#[default(None)] delegation: Option<bool>,
+) -> AgentConfig {
+	{
+		let mut entry = crate::test_support::agent("fixture");
+		let mut removed = vec![];
+		if creation == Some(false) {
+			removed.push("task_create");
+		}
+		if delegation == Some(false) {
+			removed.push("task_delegate");
+		}
+		entry.config["remove_default"] = json!(removed);
+		serde_json::from_value(entry.config).unwrap()
+	}
+}
+#[rstest::rstest]
+#[case(None, None, true, true)]
+#[case(Some(true), Some(false), true, false)]
+#[case(Some(false), Some(true), false, true)]
+#[case(Some(false), Some(false), false, false)]
+fn task_assignment_obeys_delegation_independently_of_creation(
+	#[case] _creation: Option<bool>,
+	#[case] _delegation: Option<bool>,
+	#[case] creates: bool,
+	#[case] delegates: bool,
+	#[with(_creation, _delegation)] behavior_config: AgentConfig,
+) {
+	assert_eq!(behavior_config.permits_builtin("task_create"), creates);
+	assert_eq!(behavior_config.permits_builtin("task_delegate"), delegates);
+	assert!(!behavior_config.permits_builtin("task_assign"));
+}
 #[rstest::rstest]
 fn conjunctive_search_and_localization() {
 	let mut e = entry();
@@ -788,6 +923,15 @@ fn rejects_invalid_metadata() {
 	e.id = "../../escape".into();
 	assert!(validate(&e).is_err());
 }
+#[rstest::rstest]
+fn unknown_search_requirements_are_rejected() {
+	for value in [
+		json!({"capabilty":"web.search"}),
+		json!({"capabilities":["web.search"]}),
+	] {
+		assert!(serde_json::from_value::<Search>(value).is_err());
+	}
+}
 
 #[rstest::rstest]
 fn installation_overrides_cannot_clear_a_personal_agent_knowledge_digest() {
@@ -848,6 +992,48 @@ async fn dashboard_keyless_model_registration_uses_the_openai_compatible_contrac
 		assert!(error.to_string().contains(reason), "{error}");
 		assert!(refused.entries.is_empty());
 		assert!(refused.events.is_empty());
+	}
+}
+
+/// A Keyless definition says so in `provider` (#1169): `openai_compatible`
+/// names no grant, `openrouter` needs its Provider Credential, and a Keyless
+/// model declares no explicit prompt caching.
+#[rstest]
+#[case::keyless_model("model", json!({"provider":"openai_compatible"}), None)]
+#[case::keyless_model_named_openrouter("model", json!({"provider":"openrouter"}), Some("requires provider_credential"))]
+#[case::keyless_model_with_credential("model", json!({"provider":"openai_compatible","provider_credential":"openrouter"}), Some("names neither"))]
+#[case::keyless_model_with_plan("model", json!({"provider":"openai_compatible","plan_connection":"chatgpt"}), Some("names neither"))]
+#[case::keyless_model_explicit_cache("model", json!({"provider":"openai_compatible","model_id":"anthropic/claude-fixture","cache_mode":"explicit"}), Some("explicit prompt caching"))]
+#[case::keyless_embedding("embedding", json!({"provider":"openai_compatible"}), None)]
+#[case::older_keyless_embedding_name("embedding", json!({"provider":"openai"}), Some("invalid embedding provider"))]
+#[case::keyless_embedding_named_openrouter("embedding", json!({"provider":"openrouter"}), Some("requires provider_credential"))]
+#[case::keyless_embedding_with_credential("embedding", json!({"provider":"openai_compatible","provider_credential":"openrouter"}), Some("names neither"))]
+fn keyless_definitions_name_openai_compatible(
+	#[case] kind: &str,
+	#[case] changes: Value,
+	#[case] refusal: Option<&str>,
+) {
+	let mut config = if kind == "model" {
+		json!({"model_id":"vendor/model","endpoint":"https://model.example.test/v1","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}})
+	} else {
+		json!({"endpoint":"https://embedding.example.test/v1","model":"vendor/model","model_version":"1","dimensions":3})
+	};
+	for (key, value) in changes.as_object().unwrap() {
+		config[key] = value.clone();
+	}
+	let entry = definition(kind, kind, config);
+	let validation = validation()
+		.with_provider_credentials(true)
+		.with_plan_connections(true);
+	for local in [false, true] {
+		let result = validation.validate_in(&entry, local);
+		match refusal {
+			None => result.unwrap(),
+			Some(reason) => {
+				let error = result.unwrap_err().to_string();
+				assert!(error.contains(reason), "{error}");
+			}
+		}
 	}
 }
 
@@ -1037,6 +1223,69 @@ async fn plan_models_need_enabled_plan_connections_and_plan_usage_limits() {
 			.with_provider_credentials(true)
 			.validate_in(&openrouter, true)
 			.is_err()
+	);
+}
+
+#[rstest]
+#[case::omitted(None)]
+#[case::chat(Some("chat"))]
+#[case::responses(Some("responses"))]
+fn openrouter_models_may_declare_their_wire_api(#[case] wire_api: Option<&str>) {
+	let mut config = json!({
+		"provider":"openrouter","model_id":"vendor/model",
+		"endpoint":"https://openrouter.ai/api/v1",
+		"provider_credential":"openrouter","context_window":32768,
+		"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}
+	});
+	if let Some(wire_api) = wire_api {
+		config["wire_api"] = json!(wire_api);
+	}
+	let entry = definition("wire-api", "model", config);
+	let configured = validation().with_provider_credentials(true);
+	configured.validate_in(&entry, true).unwrap();
+	configured.validate_in(&entry, false).unwrap();
+}
+
+#[rstest]
+#[case::keyless(
+	json!({"provider":"openai_compatible","model_id":"vendor/model","endpoint":"https://example.test","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+	"wire_api"
+)]
+#[case::plan(
+	json!({"provider":"chatgpt","model_id":"gpt-fixture","endpoint":"https://api.openai.com/v1","plan_connection":"chatgpt","context_window":128000,"provider_max_output_tokens":16384,"modalities":["text"],"cost":{}}),
+	"Plan Connection"
+)]
+fn wire_api_is_refused_without_a_provider_credential(
+	#[case] mut config: Value,
+	#[case] expected: &str,
+) {
+	for wire_api in ["chat", "responses"] {
+		config["wire_api"] = json!(wire_api);
+		let entry = definition("wire-api-impossible", "model", config.clone());
+		let error = validation()
+			.with_provider_credentials(true)
+			.with_plan_connections(true)
+			.validate_in(&entry, true)
+			.unwrap_err();
+		assert!(error.to_string().contains(expected), "{error}");
+	}
+}
+
+#[rstest]
+#[case("node")]
+#[case("cluster")]
+#[case("memory")]
+#[case("reranker")]
+#[case("tokenizer")]
+#[case("decider")]
+fn retired_registry_kinds_are_refused(#[case] kind: &str) {
+	let mut entry = entry();
+	entry.kind = kind.into();
+	let error = validation().validate_in(&entry, true).unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains(&format!("unsupported Registry kind {kind}"))
 	);
 }
 

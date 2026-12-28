@@ -505,6 +505,30 @@ async fn a_missing_policy_is_a_revision_conflict_until_its_first_write(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn only_signed_in_people_and_deployment_administrators_create_tenants(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let closed = Deployment::new(runtime.clone(), TenancyRules::of(Offering::SelfHosted)).await;
+	let alice = closed.person("alice").await;
+	let (status, body) = closed
+		.as_person(
+			&alice,
+			"POST",
+			"/api/tenants",
+			None,
+			json!({"label":"Team"}),
+		)
+		.await;
+	assert_eq!(status, 403, "{body}");
+	let (_, session) = closed
+		.as_person(&alice, "GET", "/auth/session", None, Value::Null)
+		.await;
+	assert_eq!(session["tenant_creation"], false);
+	closed.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn a_browser_deployment_administrator_creates_tenants_only_while_granted(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
@@ -1047,6 +1071,63 @@ impl Deployment {
 	}
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_deployment_administrator_created_tenant_gets_its_first_administrator_by_invitation(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(runtime, TenancyRules::of(Offering::SelfHosted)).await;
+	let dana = d.person("dana").await;
+	let (_, created) = d
+		.as_deployment_administrator("POST", "/api/tenants", json!({"label":"Customer"}))
+		.await;
+	let tenant = created["name"].as_str().unwrap().to_owned();
+
+	let context = d
+		.admit(&tenant, &dana, "dana", json!(["administrators"]))
+		.await;
+
+	let (status, overview) = d
+		.as_person(
+			&dana,
+			"GET",
+			&format!("/api/tenants/{tenant}/administration"),
+			Some(context.as_str()),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{overview}");
+	let actions = overview["actions"].as_array().unwrap();
+	// The administrator and Registry actions, tenant update/delete and the
+	// caller's credential creation include both Node deletion and Subnode limits.
+	assert_eq!(actions.len(), 41, "{overview}");
+	for action in [
+		"tenant.instructions.update",
+		"node.administer",
+		"budget.manage",
+		"node.create",
+		"node.update",
+		"node.delete",
+		"node.federation_tools.manage",
+		"subnode.limits.update",
+		"approval.read",
+		"connection.scopes.update",
+		"connection.administer",
+		"duty.administer",
+		"secret.manage",
+		"secret.use",
+		"tenant.delete",
+		"registry.create",
+		"catalog.approve",
+		"marketplace.install",
+		"policy.update",
+		"credential.create",
+	] {
+		assert!(actions.contains(&json!(action)), "{action}: {overview}");
+	}
+	d.finish().await;
+}
+
 /// Waits until `count` backends of this test's database wait on a lock.
 async fn lock_waiters(d: &Deployment, count: i64) {
 	tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -1334,6 +1415,74 @@ async fn invitations_follow_the_rules(#[from(common::runtime)] runtime: common::
 		.await;
 
 	assert_eq!(status, 403, "{body}");
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_pending_invitation_request_keeps_the_display_attributes_its_administrators_need(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	let alice = d.person("alice").await;
+	let bob = d.person("bob").await;
+	let (_, created) = d
+		.as_person(
+			&alice,
+			"POST",
+			"/api/tenants",
+			None,
+			json!({"label":"Team"}),
+		)
+		.await;
+	let tenant = created["name"].as_str().unwrap().to_owned();
+	let context = d.context(&alice, &tenant).await;
+	let (_, invitation) = d
+		.as_person(
+			&alice,
+			"POST",
+			&format!("/api/tenants/{tenant}/invitations"),
+			Some(context.as_str()),
+			json!({"join_directly":false}),
+		)
+		.await;
+	let (status, _) = d
+		.as_person(
+			&bob,
+			"POST",
+			"/auth/invitations/redeem",
+			None,
+			json!({"tenant":tenant,"secret":invitation["secret"]}),
+		)
+		.await;
+	assert_eq!(status, 200);
+
+	// A retention pass without sign-in configuration counts no session or
+	// recent sign-in: only authority or a pending request can retain.
+	let mut unconfigured = d.federation.clone();
+	unconfigured.config.oidc = None;
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	stop.send(true).unwrap();
+	test_root(async |outside| {
+		aidash_server::dashboard_auth::enforce_display_retention(outside, unconfigured, stopping)
+			.await
+	})
+	.await
+	.unwrap();
+
+	let (_, pending) = d
+		.as_person(
+			&alice,
+			"GET",
+			&format!("/api/tenants/{tenant}/registrations"),
+			Some(context.as_str()),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(
+		pending[0]["identity"]["verified_email"], "bob@example.com",
+		"{pending}"
+	);
 	d.finish().await;
 }
 
@@ -1734,6 +1883,72 @@ async fn host_token_names_tenant_creator_and_stops_when_its_authority_ends(
 		if end == "grant revocation" { 403 } else { 401 },
 		"{refused}"
 	);
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn invitation_waits_when_host_tokens_issuing_grant_is_revoked(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	let holder = d.person("rotated-bearer-holder").await;
+	let first_holder = d.person("current-bearer-holder").await;
+	let (_, created) = d
+		.as_deployment_administrator("POST", "/api/tenants", json!({"label":"Team"}))
+		.await;
+	let tenant = created["name"].as_str().unwrap();
+	let (status, first) = d
+		.as_deployment_administrator(
+			"POST",
+			&format!("/api/tenants/{tenant}/invitations"),
+			json!({}),
+		)
+		.await;
+	assert_eq!(status, 201, "{first}");
+	let (status, joined) = d
+		.as_person(
+			&first_holder,
+			"POST",
+			"/auth/invitations/redeem",
+			None,
+			json!({"tenant":tenant,"secret":first["secret"]}),
+		)
+		.await;
+	assert_eq!(status, 200, "{joined}");
+	assert_eq!(joined["status"], "approved");
+	let issuer: Uuid =
+		sqlx::query_scalar("SELECT issued_by_identity FROM tenant_invitations WHERE id = $1")
+			.bind(Uuid::parse_str(first["id"].as_str().unwrap()).unwrap())
+			.fetch_one(d.federation.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(issuer, d.host_token().await.identity_id);
+	let (status, invitation) = d
+		.as_deployment_administrator(
+			"POST",
+			&format!("/api/tenants/{tenant}/invitations"),
+			json!({}),
+		)
+		.await;
+	assert_eq!(status, 201, "{invitation}");
+	sqlx::query("UPDATE dashboard_deployment_administrator_grants SET enabled = false, revision = revision + 1 WHERE identity_id = $1")
+		.bind(issuer)
+		.execute(d.federation.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let (status, registration) = d
+		.as_person(
+			&holder,
+			"POST",
+			"/auth/invitations/redeem",
+			None,
+			json!({"tenant":tenant,"secret":invitation["secret"]}),
+		)
+		.await;
+	assert_eq!(status, 200, "{registration}");
+	assert_eq!(registration["status"], "pending");
+	assert!(d.context_or_none(&holder, tenant).await.is_none());
 	d.finish().await;
 }
 

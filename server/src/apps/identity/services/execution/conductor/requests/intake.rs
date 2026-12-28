@@ -379,3 +379,40 @@ async fn relay_item_request(
 	ToolOutcome::TeamAction(TeamActionOutcome::TopologyRequested).write_receipt(&mut output);
 	Ok(output)
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::provenance::Audience;
+
+	fn seat(item: &str, item_task: Uuid) -> ItemSeat {
+		ItemSeat {
+			scope: ItemScope {
+				queue: "pages".into(),
+				item: item.into(),
+				attempt: 1,
+			},
+			source: ItemSource {
+				task: Uuid::from_u128(0x7a),
+				run: Uuid::from_u128(0x9a),
+				attempt: 1,
+			},
+			item_task,
+		}
+	}
+
+	#[test]
+	fn an_item_request_is_readable_inside_its_own_item_only() {
+		let thread = Uuid::from_u128(0x51);
+		let (first, second) = (Uuid::from_u128(1), Uuid::from_u128(2));
+		assert_eq!(
+			request_audience(thread, Some(&seat("page-1", first))),
+			Audience::Item(first)
+		);
+		assert_ne!(
+			request_audience(thread, Some(&seat("page-1", first))),
+			request_audience(thread, Some(&seat("page-2", second)))
+		);
+		assert_eq!(request_audience(thread, None), Audience::Thread(thread));
+	}
+}

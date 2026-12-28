@@ -1130,4 +1130,61 @@ mod tests {
 		assert!(card.migrations.is_empty());
 		assert_eq!(card.migration_mode, Some(Mode::ApprovalRequired));
 	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn migrations_up_to_respects_sequence_cutoff(#[from(database)] database: DatabaseFuture) {
+		let database = database.await;
+		let env = FixtureEnv::new(&database, "topology-mig-seq").await;
+		let doc = doc_with_handoff(&["writer_a", "writer_b"]);
+
+		let (card_id, first) = env
+			.with_tx(async |tx| {
+				let (card_id, run) = env.seed_conducted_card(tx, "Sequence Cutoff Card").await;
+				let first = env
+					.store
+					.event(
+						tx,
+						Some(card_id),
+						"topology.updated",
+						updated_payload(run.id, 2, &doc, "mig-1"),
+					)
+					.await
+					.unwrap();
+				env.store
+					.event(
+						tx,
+						Some(card_id),
+						"topology.updated",
+						updated_payload(run.id, 3, &doc, "mig-2"),
+					)
+					.await
+					.unwrap();
+				Ok((card_id, first))
+			})
+			.await;
+
+		let first = crate::database::test_root(async |outside| {
+			env.store
+				.committed_event(outside, &env.tenancy, first)
+				.await
+		})
+		.await
+		.unwrap();
+		let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+		let at_first = migrations_up_to(&mut access, card_id, Some(first.sequence))
+			.await
+			.unwrap();
+		let all = migrations_up_to(&mut access, card_id, None).await.unwrap();
+		access.finish(Ok::<_, Error>(())).await.unwrap();
+
+		assert_eq!(
+			at_first.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+			vec!["mig-1"]
+		);
+		assert_eq!(
+			all.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+			vec!["mig-1", "mig-2"]
+		);
+	}
 }

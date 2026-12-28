@@ -173,6 +173,35 @@ test("subjects visiting authorization see their own API tokens without Deploymen
   expect(deploymentAdministratorRequests).toEqual([]);
 });
 
+test("subject transaction creation waits for its selected Node", async ({
+  page,
+}) => {
+  await setup(page, { subject: true });
+  let releaseNodes!: () => void;
+  const nodesReady = new Promise<void>((resolve) => {
+    releaseNodes = resolve;
+  });
+  await page.route("**/api/tenants/acme/nodes", async (route) => {
+    await nodesReady;
+    await route.fallback();
+  });
+  await page.goto("/transactions");
+  const create = page.getByRole("button", {
+    name: "Create transaction",
+    exact: true,
+  });
+  try {
+    await expect(create).toBeDisabled();
+  } finally {
+    releaseNodes();
+  }
+  await expect(create).toBeEnabled();
+  await create.click();
+  const node = page.getByRole("dialog").getByLabel("Node", { exact: true });
+  await expect(node).toBeDisabled();
+  await expect(node).toHaveValue(`aidash://home/${defaultNode.name}`);
+});
+
 test("subjects compose transactions in their selected local Node", async ({
   page,
 }) => {

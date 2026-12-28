@@ -451,6 +451,93 @@ impl Harness {
 
 #[rstest]
 #[tokio::test]
+async fn team_wait_events_keeps_member_terminal_events_past_window(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let member_a = Uuid::new_v4();
+	let member_b = Uuid::new_v4();
+	let h = Harness::new(database.await, run, true, vec![member_a, member_b], None).await;
+
+	let gen_a = h
+		.push_activation(&format!("thread_task:{member_a}:CANCELLED"))
+		.await;
+	let gen_b = h
+		.push_activation(&format!("thread_task:{member_b}:CANCELLED"))
+		.await;
+	for _ in 0..58 {
+		let sibling = Uuid::new_v4();
+		h.push_activation(&format!("thread_task:{sibling}:CANCELLED"))
+			.await;
+	}
+	// Non-terminal activations for watched members must remain invisible too.
+	h.push_activation(&format!("thread_task:{member_a}:RUNNING"))
+		.await;
+
+	let wake = h.next_wait_event().await;
+	let events = h.wait_events().await;
+
+	assert!(wake.is_some(), "next_wait_event must wake the waiting Run");
+	assert!(
+		!events.has_more,
+		"unrelated sibling events must not open another page"
+	);
+	assert_eq!(
+		events
+			.events
+			.iter()
+			.map(|event| (event.generation, event.task_id, event.status.as_str()))
+			.collect::<Vec<_>>(),
+		vec![
+			(gen_a, member_a, "CANCELLED"),
+			(gen_b, member_b, "CANCELLED"),
+		]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_team_wait_pages_only_the_filtered_reasons(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let mut members = Vec::new();
+	for _ in 0..35 {
+		members.push(Uuid::new_v4());
+	}
+	let h = Harness::new(database.await, run, true, members.clone(), None).await;
+
+	let mut expected = Vec::new();
+	for (idx, member) in members.iter().enumerate() {
+		let generation = h
+			.push_activation(&format!("thread_task:{member}:COMPLETED"))
+			.await;
+		expected.push((generation, *member));
+		if idx < 10 {
+			h.push_activation(&format!("thread_task:{}:CANCELLED", Uuid::new_v4()))
+				.await;
+		}
+	}
+
+	let pages = h.pages().await;
+
+	assert_eq!(
+		pages.iter().map(Vec::len).collect::<Vec<_>>(),
+		[32, 3],
+		"pages must count only matching team_wait events, not unrelated siblings"
+	);
+	assert_eq!(
+		pages
+			.iter()
+			.flatten()
+			.map(|event| (event.generation, event.task_id))
+			.collect::<Vec<_>>(),
+		expected
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn team_wait_with_empty_team_tasks_ignores_thread_task_events(
 	#[future] database: DatabaseFixture,
 	run: Record,
@@ -516,6 +603,34 @@ async fn team_wait_delivers_a_member_and_a_later_handoff_together(
 }
 
 #[rstest]
+#[case::mixed(true)]
+#[case::handoff_only(false)]
+#[tokio::test]
+async fn a_pending_handoff_wakes_only_for_its_terminal_event(
+	#[future] database: DatabaseFixture,
+	run: Record,
+	#[case] team_wait: bool,
+) {
+	let child = Uuid::new_v4();
+	let h = Harness::new(database.await, run, team_wait, vec![], Some(child)).await;
+	h.push_activation(&format!("thread_task:{child}:RUNNING"))
+		.await;
+	h.push_activation(&format!("thread_task:{}:COMPLETED", Uuid::new_v4()))
+		.await;
+	assert!(h.next_wait_event().await.is_none());
+	assert!(h.wait_events().await.events.is_empty());
+
+	let generation = h
+		.push_activation(&format!("thread_task:{child}:COMPLETED"))
+		.await;
+	assert!(h.next_wait_event().await.is_some());
+	let events = h.wait_events().await;
+	assert_eq!(events.events.len(), 1);
+	assert_eq!(events.events[0].generation, generation);
+	assert_eq!(events.events[0].task_id, child);
+}
+
+#[rstest]
 #[tokio::test]
 async fn a_full_team_page_keeps_the_pending_handoff_and_pages_the_displaced_member(
 	#[future] database: DatabaseFixture,
@@ -542,6 +657,41 @@ async fn a_full_team_page_keeps_the_pending_handoff_and_pages_the_displaced_memb
 			.map(|event| event.task_id)
 			.collect::<Vec<_>>(),
 		std::iter::once(child).chain(members).collect::<Vec<_>>()
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_handoff_burst_does_not_crowd_out_an_older_watched_member(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let member = Uuid::new_v4();
+	let handoff = Uuid::new_v4();
+	let h = Harness::new(database.await, run, true, vec![member], Some(handoff)).await;
+	let member_gen = h
+		.push_activation(&format!("thread_task:{member}:FAILED"))
+		.await;
+	for _ in 0..34 {
+		h.push_activation(&format!("thread_task:{handoff}:FAILED"))
+			.await;
+	}
+	let handoff_gen = h
+		.push_activation(&format!("thread_task:{handoff}:COMPLETED"))
+		.await;
+
+	let events = h.wait_events().await;
+	assert!(!events.has_more);
+	assert_eq!(
+		events
+			.events
+			.iter()
+			.map(|event| (event.generation, event.task_id, event.status.as_str()))
+			.collect::<Vec<_>>(),
+		vec![
+			(member_gen, member, "FAILED"),
+			(handoff_gen, handoff, "COMPLETED"),
+		]
 	);
 }
 

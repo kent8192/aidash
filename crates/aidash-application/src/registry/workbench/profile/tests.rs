@@ -297,6 +297,31 @@ impl ProfileDraftScope for Scope<'_> {
 }
 #[rstest]
 #[tokio::test]
+async fn profile_listing_retains_subject_rule_matching() {
+	let r = Repository::new(subject());
+	let rows = list(
+		&r,
+		ProfileQuery {
+			tenant: Some("tenant".into()),
+			draft_id: Some(Uuid::from_u128(1)),
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		rows.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+		vec!["allowed"]
+	);
+	assert_eq!(
+		r.state.lock().unwrap().calls,
+		vec!["begin", "draft", "authority", "commit", "page"]
+	);
+	let wire = serde_json::to_value(&rows[0]).unwrap();
+	assert_eq!(wire.as_object().unwrap().len(), 3);
+	assert_eq!(wire["revision"], 7);
+}
+#[rstest]
+#[tokio::test]
 async fn a_deployment_administrator_reads_and_writes_no_test_profile() {
 	let r = Repository::new(Principal::DeploymentAdministrator);
 	assert!(matches!(
@@ -382,6 +407,33 @@ async fn a_subject_writes_no_other_tenants_profile_and_reads_nothing_first() {
 	));
 	assert!(r.state.lock().unwrap().calls.is_empty());
 	assert!(config.reads.lock().unwrap().is_empty());
+}
+#[rstest]
+#[case(true)]
+#[case(false)]
+#[tokio::test]
+async fn a_subject_writes_its_tenants_profile_under_the_action(#[case] authorized: bool) {
+	let mut r = Repository::new(subject());
+	r.authorized = authorized;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		put(
+			outside,
+			&r,
+			&Configuration::new(),
+			"tenant".into(),
+			"profile".into(),
+			input(),
+		)
+		.await
+	})
+	.await;
+	assert_eq!(result.is_ok(), authorized);
+	assert_eq!(r.state.lock().unwrap().saved.is_some(), authorized);
+	// A refused caller is refused before any definition is read.
+	assert_eq!(
+		r.state.lock().unwrap().calls.contains(&"definition"),
+		authorized
+	);
 }
 #[rstest]
 #[case("duplicate")]
@@ -475,6 +527,23 @@ fn real_rule_preserves_endpoint_and_replay_isolation(#[case] denial: &str) {
 		_ => rule.endpoint = "https://10.0.0.7/rpc".into(),
 	}
 	assert!(validate_real_rule(&Configuration::new(), &rule, &tool).is_err());
+}
+#[rstest]
+#[case("https://test.example/rpc", vec![])]
+#[case("http://127.0.0.1:8080/rpc", vec!["http://127.0.0.1:8080"])]
+#[case("http://test.lan/rpc", vec!["http://test.lan"])]
+fn test_endpoints_are_public_or_at_an_origin_the_deployment_permits(
+	#[case] endpoint: &str,
+	#[case] permitted: Vec<&'static str>,
+) {
+	let config = Configuration {
+		permitted,
+		reads: Mutex::new(vec![]),
+	};
+	let mut rule = rule();
+	rule.endpoint = endpoint.into();
+	validate_real_rule(&config, &rule, &tool()).unwrap();
+	assert_eq!(config.reads.lock().unwrap().as_slice(), [endpoint]);
 }
 #[rstest]
 #[tokio::test]

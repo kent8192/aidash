@@ -25,6 +25,47 @@ variables {
   broker_image_lock_file = "tests/fixtures/broker-image.json"
 }
 
+run "empty_runs_no_node_or_dns" {
+  command = plan
+  assert {
+    condition     = length(module.environment) == 0 && length(cloudflare_dns_record.environment) == 0 && google_container_node_pool.system.node_count == 0
+    error_message = "With no running environment, no VM may run and no DNS may exist."
+  }
+  assert {
+    condition     = length(module.credential_broker) == 0
+    error_message = "Brokers require explicit Provider Credential enablement."
+  }
+  assert {
+    condition     = google_compute_disk.preview_tls.name == "aidash-preview-tls" && google_compute_disk.preview_tls.size == 10 && output.preview_tls_volume_handle == "projects/aidash-fixture/zones/us-central1-a/disks/aidash-preview-tls"
+    error_message = "The preview TLS store must survive every PR and be addressable as a static volume."
+  }
+  assert {
+    condition = (
+      google_container_cluster.aidash.name == "aidash" && google_container_cluster.aidash.location == "us-central1-a" &&
+      google_container_cluster.aidash.deletion_protection && google_container_cluster.aidash.remove_default_node_pool &&
+      google_container_cluster.aidash.min_master_version == "1.37" &&
+      google_container_cluster.aidash.release_channel[0].channel == "REGULAR" &&
+      google_container_cluster.aidash.datapath_provider == "ADVANCED_DATAPATH" &&
+      google_container_cluster.aidash.workload_identity_config[0].workload_pool == "aidash-fixture.svc.id.goog" &&
+      output.cluster == { name = "aidash", location = "us-central1-a", project_id = "aidash-fixture", workload_pool = "aidash-fixture.svc.id.goog", pod_cidr = "10.44.0.0/14", zones = ["us-central1-a"] }
+    )
+    error_message = "One protected zonal Dataplane V2 cluster with Workload Identity hosts every environment."
+  }
+  assert {
+    condition = (
+      google_container_cluster.aidash.private_cluster_config[0].enable_private_nodes &&
+      google_container_cluster.aidash.control_plane_endpoints_config[0].dns_endpoint_config[0].allow_external_traffic &&
+      length(google_container_cluster.aidash.master_authorized_networks_config) == 1 &&
+      length(google_container_cluster.aidash.master_authorized_networks_config[0].cidr_blocks) == 0 &&
+      !google_container_cluster.aidash.master_authorized_networks_config[0].gcp_public_cidrs_access_enabled &&
+      google_compute_subnetwork.aidash.private_ip_google_access &&
+      google_compute_router_nat.aidash.source_subnetwork_ip_ranges_to_nat == "LIST_OF_SUBNETWORKS" &&
+      one(google_compute_router_nat.aidash.subnetwork).source_ip_ranges_to_nat == toset(["ALL_IP_RANGES"])
+    )
+    error_message = "Nodes are private behind NAT; the control plane is reachable only through the IAM-checked DNS endpoint."
+  }
+}
+
 run "identities_are_separated" {
   command = apply
   override_resource {
@@ -322,6 +363,112 @@ run "no_production" {
   expect_failures = [var.environments]
 }
 
+run "no_spot_develop" {
+  command = plan
+  variables {
+    environments = {
+      develop = {
+        kind           = "develop"
+        hostname_token = "00000000000000000000000000000004"
+        incarnation    = "aaaaaaaaaaaa"
+        generation     = 1
+        running        = true
+        published      = false
+        spot           = true
+      }
+    }
+  }
+  expect_failures = [var.environments]
+}
+
+run "environment_pools_are_n2" {
+  command = plan
+  variables {
+    environments = {
+      test = {
+        kind         = "test"
+        incarnation  = "aaaaaaaaaaaa"
+        generation   = 1
+        running      = true
+        published    = false
+        spot         = true
+        machine_type = "e2-standard-4"
+      }
+    }
+  }
+  expect_failures = [var.environments]
+}
+
+run "running_pool_needs_a_node" {
+  command = plan
+  variables {
+    environments = {
+      test = {
+        kind        = "test"
+        incarnation = "aaaaaaaaaaaa"
+        generation  = 1
+        running     = true
+        published   = false
+        spot        = true
+        nodes       = 0
+      }
+    }
+  }
+  expect_failures = [var.environments]
+}
+
+run "dns_address_is_ipv4" {
+  command = plan
+  variables {
+    environments = {
+      test = {
+        kind        = "test"
+        incarnation = "aaaaaaaaaaaa"
+        generation  = 1
+        running     = true
+        published   = true
+        spot        = true
+        address     = "test.aidash.run"
+      }
+    }
+  }
+  expect_failures = [var.environments]
+}
+
+run "sign_in_helper_is_firebase_or_public_origin" {
+  command = plan
+  variables {
+    environments = {
+      test = {
+        kind        = "test"
+        incarnation = "aaaaaaaaaaaa"
+        generation  = 1
+        running     = false
+        published   = false
+        spot        = true
+        auth_helper = "auth.example.test"
+      }
+    }
+  }
+  expect_failures = [var.environments]
+}
+
+run "no_two_running_previews" {
+  command = plan
+  variables {
+    environments = { for id in ["pr-1", "pr-2"] : id => {
+      kind           = "pr"
+      hostname_token = substr(sha256(id), 0, 32)
+      incarnation    = "aaaaaaaaaaaa"
+      generation     = 1
+      running        = true
+      published      = false
+      spot           = true
+    } }
+  }
+  expect_failures = [var.environments]
+}
+
 run "random_preview_hostnames_follow_incarnation_tokens" {
   command = plan
   variables {
@@ -358,6 +505,20 @@ run "random_preview_hostnames_follow_incarnation_tokens" {
     error_message = "Staging and PR DNS/auth origins must use their explicit persisted random host tokens."
   }
 }
+run "random_preview_token_required" {
+  command = plan
+  variables {
+    environments = { develop = {
+      kind        = "develop"
+      incarnation = "aaaaaaaaaaaa"
+      generation  = 1
+      running     = true
+      published   = false
+      spot        = false
+    } }
+  }
+  expect_failures = [var.environments]
+}
 run "preview_tokens_cannot_alias_another_environment" {
   command = plan
   variables {
@@ -374,3 +535,105 @@ run "preview_tokens_cannot_alias_another_environment" {
   expect_failures = [var.environments]
 }
 
+run "legacy_stopped_environment_reconciles" {
+  command   = apply
+  state_key = "legacy-host-upgrade"
+  variables {
+    environments = {
+      develop = {
+        kind            = "develop"
+        legacy_hostname = true
+        incarnation     = "aaaaaaaaaaaa"
+        generation      = 1
+        running         = false
+        published       = false
+        spot            = false
+      }
+      pr-7 = {
+        kind            = "pr"
+        legacy_hostname = true
+        incarnation     = "bbbbbbbbbbbb"
+        generation      = 1
+        running         = false
+        published       = false
+        spot            = true
+      }
+    }
+  }
+  assert {
+    condition = (
+      output.environments["develop"].hostname == "develop.aidash.run" &&
+      output.environments["pr-7"].hostname == "preview.aidash.run" &&
+      output.managed_configuration["develop"].legacy_hostname &&
+      output.managed_configuration["pr-7"].hostname_token == null &&
+      google_container_node_pool.system.node_count == 0 &&
+      length(cloudflare_dns_record.environment) == 0
+    )
+    error_message = "Trusted legacy-state recovery must preserve stopped environments without inventing new hosts or starting nodes."
+  }
+}
+run "legacy_stopped_environment_destroy_plan" {
+  command   = plan
+  state_key = "legacy-host-upgrade"
+  variables { environments = {} }
+  assert {
+    condition     = length(module.environment) == 0 && length(output.environments) == 0 && google_container_node_pool.system.node_count == 0
+    error_message = "Legacy environments must still have an executable retirement plan after the controller upgrade."
+  }
+}
+run "legacy_staging_promotes_to_random_host" {
+  command   = plan
+  state_key = "legacy-host-upgrade"
+  variables {
+    environments = { develop = {
+      kind           = "develop"
+      hostname_token = "0123456789abcdef0123456789abcdef"
+      incarnation    = "aaaaaaaaaaaa"
+      generation     = 2
+      running        = true
+      published      = true
+      spot           = false
+      address        = "203.0.113.20"
+    } }
+  }
+  assert {
+    condition = (
+      !output.managed_configuration["develop"].legacy_hostname &&
+      output.environments["develop"].hostname == "0123456789abcdef0123456789abcdef.preview.aidash.run" &&
+      output.environments["develop"].node_pool == "aidash-develop-aaaaaaaaaaaa" &&
+      cloudflare_dns_record.environment["develop"].name == "0123456789abcdef0123456789abcdef.preview.aidash.run"
+    )
+    error_message = "A new deployment replaces legacy host intent with its random token while retaining the environment incarnation."
+  }
+}
+run "legacy_flag_cannot_override_a_random_token" {
+  command = plan
+  variables {
+    environments = { develop = {
+      kind            = "develop"
+      legacy_hostname = true
+      hostname_token  = "0123456789abcdef0123456789abcdef"
+      incarnation     = "aaaaaaaaaaaa"
+      generation      = 1
+      running         = false
+      published       = false
+      spot            = false
+    } }
+  }
+  expect_failures = [var.environments]
+}
+run "fixed_test_environment_cannot_use_legacy_flag" {
+  command = plan
+  variables {
+    environments = { test = {
+      kind            = "test"
+      legacy_hostname = true
+      incarnation     = "aaaaaaaaaaaa"
+      generation      = 1
+      running         = false
+      published       = false
+      spot            = true
+    } }
+  }
+  expect_failures = [var.environments]
+}

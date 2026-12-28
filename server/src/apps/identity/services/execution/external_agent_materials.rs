@@ -315,6 +315,14 @@ mod tests {
 		assert!(input_root(text).is_err());
 	}
 
+	fn file(path: &str) -> ManifestFile {
+		ManifestFile {
+			path: path.into(),
+			size: 1,
+			sha256: "0".repeat(64),
+		}
+	}
+
 	#[rstest]
 	#[case("inputs/a.md", Some("inputs/a.md"))]
 	#[case("/work/inputs/a.md", Some("inputs/a.md"))]
@@ -328,13 +336,5 @@ mod tests {
 		#[case] path: Option<&str>,
 	) {
 		assert_eq!(work_path(text).as_deref(), path);
-	}
-
-	fn file(path: &str) -> ManifestFile {
-		ManifestFile {
-			path: path.into(),
-			size: 1,
-			sha256: "0".repeat(64),
-		}
 	}
 }

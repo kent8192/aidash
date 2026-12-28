@@ -44,3 +44,21 @@ pub fn former(operation: &str) -> Option<&'static str> {
 pub fn is(name: &str, operation: &str) -> bool {
 	current(name) == current(operation)
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn both_names_reach_the_same_operation() {
+		for (current_name, former_name) in RENAMED {
+			assert_eq!(current(former_name), current_name);
+			assert_eq!(current(current_name), current_name);
+			assert_eq!(former(current_name), Some(former_name));
+			assert!(is(former_name, current_name));
+		}
+		assert_eq!(current("task_create"), "task_create");
+		assert_eq!(former("task_create"), None);
+		assert!(!is("thread_read", "thread_message"));
+	}
+}

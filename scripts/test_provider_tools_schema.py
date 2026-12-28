@@ -282,6 +282,25 @@ class ProviderToolSchema(unittest.TestCase):
         value["bindings"][0]["narrow"]["provider_tool"] = None
         self.assertTrue(self.valid("aidash_agent_bindings_is_valid", value))
 
+    def test_legacy_function_identity_and_exact_bodies_are_preserved(self):
+        current = self.signature()
+        for public_name, backup_name in [
+            ("aidash_agent_bindings_is_valid", "aidash_agent_before_provider_tools_0050"),
+            ("aidash_descriptor_is_valid", "aidash_descriptor_before_provider_tools_0050"),
+        ]:
+            self.assertEqual(current[public_name]["oid"], self.before[public_name]["oid"])
+            result = self.sql(f"SELECT to_json(prosrc) FROM pg_proc WHERE oid = 'public.{backup_name}(jsonb)'::regprocedure;")
+            self.assertEqual(json.loads(result.stdout), self.before[public_name]["body"])
+        legacy = {
+            "registry_deployment": "aidash://provider-tools-test", "provider": "core.files@1",
+            "operation": "file_read", "default_alias": "file_read", "tier": "builtin",
+        }
+        self.assertTrue(self.valid("aidash_descriptor_is_valid", legacy))
+        connection = dict(legacy, provider="core.human@1", operation="connection_request", default_alias="connection_request")
+        self.assertTrue(self.valid("aidash_descriptor_is_valid", connection))
+        subnode = dict(legacy, provider="core.subnodes@1", operation="subnode_task", default_alias="subnode_task")
+        self.assertTrue(self.valid("aidash_descriptor_is_valid", subnode))
+
     def test_rollback_refuses_history_then_restores_original_contracts(self):
         reverse = (SQL / "backward/0062_provider_warning_tools.sql").read_text() + (SQL / "backward/0061_provider_tools.sql").read_text()
         self.sql("INSERT INTO registry VALUES ('tool'," + literal({"config": descriptor("datetime")}) + ");")

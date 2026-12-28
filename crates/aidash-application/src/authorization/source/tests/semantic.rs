@@ -207,6 +207,84 @@ async fn explicit_home_participant_uses_the_executors_builtin_memory_only() {
 	assert_eq!(scope.reads, vec!["native", "index", "entry", "lineage"]);
 }
 
+#[tokio::test]
+async fn a_custom_native_memory_request_is_rejected_before_source_reads() {
+	let mut scope = BindingScope::new();
+	let mut input = request();
+	if let Request::RequiredHome { native, .. } = &mut input {
+		*native = Some(Box::new(aidash_domain::semantic::remote::NativeRequest {
+			participant: Uuid::from_u128(50),
+			expected_revision: 3,
+			provider: EntityRef {
+				id: "native".into(),
+				version: "1.0.0".into(),
+			},
+		}));
+	}
+	assert!(matches!(
+		use_case::binding(
+			&mut scope,
+			&task(),
+			"aidash://receiver",
+			&remote_inspection(),
+			&input
+		)
+		.await,
+		Err(Error::RemoteSemantic(Failure::Configuration))
+	));
+	assert!(scope.reads.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn disabled_binding_does_not_read_or_disclose_home_state() {
+	let mut scope = BindingScope::new();
+	assert_eq!(
+		use_case::binding(
+			&mut scope,
+			&task(),
+			"aidash://receiver",
+			&remote_inspection(),
+			&Request::Disabled {}
+		)
+		.await
+		.unwrap(),
+		Binding::Disabled {}
+	);
+	assert!(scope.base.calls.is_empty());
+	assert!(scope.reads.is_empty());
+}
+#[rstest]
+#[case("version")]
+#[case("disabled_agent_memory")]
+#[tokio::test]
+async fn unsupported_inspection_or_agent_memory_is_rejected_before_source_reads(
+	#[case] change: &str,
+) {
+	let mut scope = BindingScope::new();
+	let mut inspection = remote_inspection();
+	match change {
+		"version" => inspection.semantic_memory += 1,
+		"disabled_agent_memory" => {
+			inspection.binding_snapshot =
+				crate::test_support::snapshot("aidash://receiver", "agent");
+		}
+		_ => panic!("unknown contract"),
+	}
+	assert!(matches!(
+		use_case::binding(
+			&mut scope,
+			&task(),
+			"aidash://receiver",
+			&inspection,
+			&request()
+		)
+		.await,
+		Err(Error::RemoteSemantic(Failure::Configuration))
+	));
+	assert!(scope.base.calls.is_empty());
+	assert!(scope.reads.is_empty());
+}
 #[rstest]
 #[tokio::test]
 async fn disclosure_permission_is_required_before_index_or_provider_reads() {
@@ -264,6 +342,33 @@ async fn home_index_must_exist_and_enable_the_same_tenant_context(#[case] change
 	assert_eq!(scope.reads, vec!["index"]);
 }
 #[rstest]
+#[case("kind")]
+#[case("configuration")]
+#[case("inputs")]
+#[tokio::test]
+async fn embedding_definition_must_match_the_locked_index_configuration(#[case] change: &str) {
+	let mut scope = BindingScope::new();
+	if change == "kind" {
+		scope.entry.kind = "model".into();
+	} else if change == "inputs" {
+		scope.entry.config["inputs"] = json!(["text", "image"]);
+	} else {
+		scope.entry.config["model"] = json!("changed");
+	}
+	assert!(matches!(
+		use_case::binding(
+			&mut scope,
+			&task(),
+			"aidash://receiver",
+			&remote_inspection(),
+			&request()
+		)
+		.await,
+		Err(Error::RemoteSemantic(Failure::Configuration))
+	));
+	assert_eq!(scope.reads, vec!["index", "entry"]);
+}
+#[rstest]
 #[tokio::test]
 async fn required_home_binding_pins_the_exact_index_document_and_provider_metadata() {
 	let mut scope = BindingScope::new();
@@ -297,6 +402,18 @@ async fn required_home_binding_pins_the_exact_index_document_and_provider_metada
 	assert_eq!(embedding.configuration_digest, config_digest);
 	assert_eq!(scope.reads, vec!["index", "entry", "lineage"]);
 }
+#[rstest]
+#[case::thread_retrieval(true)]
+#[case::builtin_memory_only(false)]
+fn selection_requirements_use_the_remote_closure_without_a_home_catalog(#[case] retrieval: bool) {
+	let mut inspection = remote_inspection();
+	if !retrieval {
+		inspection.binding_snapshot = crate::test_support::snapshot("aidash://receiver", "agent");
+	}
+	let requirements = use_case::requirements(&inspection).unwrap();
+	assert!(!requirements.native_required);
+	assert_eq!(requirements.memory_available, retrieval);
+}
 
 #[rstest]
 #[tokio::test]
@@ -317,6 +434,36 @@ async fn builtin_memory_does_not_require_a_remote_semantic_index() {
 	.unwrap();
 	assert!(matches!(result, Binding::Disabled {}));
 	assert!(scope.reads.is_empty());
+}
+
+#[rstest]
+#[case::keyless(false)]
+#[case::tenant(true)]
+#[tokio::test]
+async fn remote_home_binding_accepts_keyless_and_tenant_embeddings_under_the_same_authority(
+	#[case] tenant_source: bool,
+) {
+	// ADR 0006 leaves no environment source: a Tenant Provider Credential is
+	// the only keyed shape, and the Home resolves it through its own binding.
+	let mut scope = BindingScope::new();
+	scope.spec.embedding = serde_json::from_value(json!({
+		"provider":"openrouter", "endpoint":"https://openrouter.ai/api/v1",
+		"provider_credential":if tenant_source { Some("openrouter") } else { None },
+		"model":"embed", "model_version":"1", "dimensions":3
+	}))
+	.unwrap();
+	scope.entry.config = serde_json::to_value(&scope.spec.embedding).unwrap();
+	scope.index.spec = serde_json::to_value(&scope.spec).unwrap();
+	let result = use_case::binding(
+		&mut scope,
+		&task(),
+		"aidash://receiver",
+		&remote_inspection(),
+		&request(),
+	)
+	.await;
+	assert!(matches!(result.unwrap(), Binding::RequiredHome { .. }));
+	assert_eq!(scope.reads, vec!["index", "entry", "lineage"]);
 }
 
 #[tokio::test]

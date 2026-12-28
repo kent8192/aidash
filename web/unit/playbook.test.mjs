@@ -3,15 +3,23 @@ import assert from "node:assert/strict";
 import {
   DESCRIPTION_MAX,
   GOAL_EXAMPLE_MAX,
+  INPUTS_MAX,
   INSTRUCTION_MAX,
+  TASKS_MAX,
   TEXT_MAX,
+  chars,
   editablePlaybook,
+  emptyPlaybook,
   openDuties,
   openSeats,
   playbookTopology,
   playbookViolations,
+  agentMissingRows,
+  recommendedAgents,
   readPlaybookUpload,
   reviewDocument,
+  violationText,
+  violationsFromError,
 } from "../src/topology/playbook.ts";
 
 const team = () => ({
@@ -136,6 +144,38 @@ test("lengths count characters at each limit and one past it", () => {
   );
 });
 
+test("at most 16 inputs and 32 Tasks", () => {
+  const inputs = base();
+  inputs.inputs = Array.from({ length: INPUTS_MAX }, (_, i) => ({
+    name: "input" + i,
+    description: "A file.",
+  }));
+  assert.equal(
+    playbookViolations(inputs).some((v) => v.path === "/inputs"),
+    false,
+  );
+  inputs.inputs.push({ name: "one-more", description: "A file." });
+  assert.ok(playbookViolations(inputs).some((v) => v.path === "/inputs"));
+
+  const tasks = base();
+  tasks.tasks = Array.from({ length: TASKS_MAX }, (_, i) => ({
+    ...base().tasks[0],
+    id: "task" + i,
+  }));
+  assert.equal(
+    playbookViolations(tasks).some((v) =>
+      v.message.includes(`1 to ${TASKS_MAX}`),
+    ),
+    false,
+  );
+  tasks.tasks.push({ ...tasks.tasks[0], id: "one-more" });
+  assert.ok(
+    playbookViolations(tasks).some((v) =>
+      v.message.includes(`1 to ${TASKS_MAX}`),
+    ),
+  );
+});
+
 test("the whole document is at most 1 MiB of JSON", () => {
   const playbook = base();
   playbook.goal_example = "x".repeat(1024 * 1024 + 1);
@@ -232,6 +272,144 @@ test("Task ids, parents, producers and cycles are checked", () => {
   assert.ok(playbookViolations(parentCycle).some((v) => v.rule === "cycle"));
 });
 
+test("a queue source and a person's concurrency limit are refused", () => {
+  const playbook = base();
+  playbook.tasks[0].topology.load_balancing = [
+    {
+      queue: "books",
+      members: ["writer"],
+      source: { items: ["one"] },
+      scaling: { mode: "dynamic", max_concurrency: 4, why_limit: "Cost" },
+      completion_criteria: "Every book is done",
+      why: "One item per book",
+    },
+  ];
+  const found = playbookViolations(playbook);
+  assert.ok(found.some((v) => v.path.endsWith("/source")));
+  assert.ok(found.some((v) => v.path.endsWith("/max_concurrency")));
+  assert.ok(found.some((v) => v.path.endsWith("/why_limit")));
+});
+
+test("the Graph View keeps the written Back Pass and Work Queue members", () => {
+  const config = base();
+  const team = config.tasks[0].topology;
+  const thread = team.threads[0];
+  thread.pass.push(["checker", "writer"]);
+  thread.back = [{ pair: ["checker", "writer"], rounds: 2 }];
+  team.load_balancing = [
+    {
+      queue: "books",
+      members: ["writer"],
+      why: "One per book",
+      completion_criteria: "A Skill",
+    },
+  ];
+  const doc = editablePlaybook(config);
+  const graph = playbookTopology(doc.tasks[0]);
+  assert.deepEqual(graph.threads[0].back, thread.back);
+  assert.deepEqual(graph.load_balancing[0].members, ["writer"]);
+  assert.ok(!("shape" in graph));
+});
+
+test("a bad Entry Point is reported under its Task", () => {
+  const playbook = base();
+  playbook.tasks[0].topology.entry_points = ["missing"];
+  const found = playbookViolations(playbook);
+  assert.ok(
+    found.some(
+      (v) =>
+        v.path === "/tasks/write/topology" &&
+        v.message.includes("Invalid work Participant"),
+    ),
+  );
+});
+
+test("a Task without a team is refused", () => {
+  const playbook = base();
+  delete playbook.tasks[0].topology;
+  assert.ok(
+    playbookViolations(playbook).some(
+      (v) => v.path === "/tasks/write/topology",
+    ),
+  );
+});
+
+test("recommended Agents preserve version choices and exclude non-agent seats", () => {
+  const playbook = base();
+  playbook.tasks[0].topology.participants.push(
+    { id: "latest", kind: "agent", ref: "editor@latest" },
+    { id: "review", kind: "agent", ref: "checker@2.0.0" },
+    { id: "owner", kind: "person", ref: "alice" },
+  );
+  assert.deepEqual(recommendedAgents(playbook), [
+    "book-skill-writer",
+    "checker@2.0.0",
+    "editor@latest",
+  ]);
+});
+
+test("the initial Open Seat accepts either kind of Agent", () => {
+  const seat = emptyPlaybook().tasks[0].topology.participants[0];
+  assert.equal(seat.kind, "any");
+  assert.equal(seat.ref, undefined);
+});
+
+test("an empty Playbook reports the fields a person must fill", () => {
+  const found = playbookViolations(emptyPlaybook());
+  assert.ok(found.some((v) => v.path === "/description"));
+  assert.ok(found.some((v) => v.path === "/tasks/main/deliverable"));
+  assert.ok(chars("あ") === 1);
+});
+
+test("a refusal with only a code still reads, and agent_missing names its seat", () => {
+  const violations = violationsFromError({
+    detail: {
+      violations: [
+        {
+          code: "agent_missing",
+          path: "/tasks/write/topology/participants/writer/ref",
+          message: "The recommended Agent is not approved.",
+        },
+        {
+          code: "copied_text",
+          path: "/tasks/write/deliverable",
+        },
+      ],
+    },
+  });
+  assert.equal(violations.length, 2);
+  assert.equal(violations[0].code, "agent_missing");
+  assert.equal(violations[1].rule, undefined);
+  assert.equal(violationText(violations[1]), "copied_text");
+  const rows = agentMissingRows(base(), violations);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].seat, "write/writer");
+  assert.equal(rows[0].agent, "book-skill-writer");
+});
+
+test("the browser pre-check reads a file and leaves missing Agents to the server", () => {
+  const file = {
+    id: "books-to-skills",
+    version: "1.0.0",
+    name: { en: "Books to Skills" },
+    description: { en: "Turn books into Skills." },
+    config: base(),
+  };
+  const upload = readPlaybookUpload(JSON.stringify(file));
+  assert.equal(upload.ok, true);
+  assert.deepEqual(upload.violations, []);
+  assert.equal(readPlaybookUpload("not json").ok, false);
+  for (const [field, value] of [
+    ["description", ""],
+    ["tasks", []],
+  ]) {
+    const broken = { ...file, config: { ...base(), [field]: value } };
+    const refused = readPlaybookUpload(JSON.stringify(broken));
+    assert.equal(refused.ok, true);
+    assert.ok(refused.violations.some((v) => v.path === "/" + field));
+  }
+});
+
 function exported(config) {
   return JSON.stringify(
     {
@@ -245,6 +423,43 @@ function exported(config) {
     2,
   );
 }
+
+test("import rejects malformed seats and dependencies at their original paths", () => {
+  for (const [edit, path] of [
+    [
+      (task) => {
+        task.topology.participants[0].kind = "agent_typo";
+      },
+      "/topology/participants/writer/kind",
+    ],
+    [
+      (task) => {
+        task.dependencies = [{ result: "work", confirmed_by: "conductor" }];
+      },
+      "/dependencies/0/producer",
+    ],
+    [
+      (task) => {
+        task.topology.participants[0].harness = "unknown";
+      },
+      "/topology/participants/writer/harness",
+    ],
+    [
+      (task) => {
+        task.dependencies = [
+          { producer: "other", result: "work", confirmed_by: {} },
+        ];
+      },
+      "/dependencies/0/confirmed_by",
+    ],
+  ]) {
+    const config = base();
+    edit(config.tasks[0]);
+    const result = readPlaybookUpload(exported(config));
+    assert.equal(result.ok, false, path);
+    assert.ok(result.message.includes("/tasks/write" + path), result.message);
+  }
+});
 
 test("a pretty export round trips at the compact config byte limit", () => {
   const config = base();
@@ -371,4 +586,27 @@ test("a Playbook keeps its Duties and names the standing ones to choose", () => 
     }).map(({ key }) => key);
   });
   assert.deepEqual(keys, [["a~1b/c"], ["a/b~1c"], ["a~01b/c"]]);
+});
+
+test("an uploaded Playbook names the Duty it cannot read", () => {
+  const upload = readPlaybookUpload(
+    JSON.stringify({
+      id: "p",
+      version: "1.0.0",
+      name: { en: "P" },
+      description: { en: "P" },
+      config: {
+        description: "Checks a Skill.",
+        tasks: [
+          {
+            id: "check",
+            deliverable: "A checked Skill",
+            completion_criteria: "It works.",
+            topology: { ...team(), duties: [{ kind: "seat", id: "x" }] },
+          },
+        ],
+      },
+    }),
+  );
+  assert.match(JSON.stringify(upload), /topology\/duties\/0/);
 });

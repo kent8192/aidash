@@ -380,6 +380,25 @@ async fn transient_renewal_retries_use_capped_exponential_delay(leases: Leases) 
 
 #[rstest]
 #[tokio::test(start_paused = true)]
+async fn permanent_renewal_failure_is_not_retried(leases: Leases) {
+	leases
+		.renewals
+		.lock()
+		.unwrap()
+		.push_back(Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		)));
+	assert!(matches!(
+		renew(&leases, leases.run, Uuid::nil(), 60).await,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
+	assert_eq!(*leases.trace.lock().unwrap(), ["renew"]);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
 async fn pending_renewal_does_not_stop_the_step_from_committing(mut leases: Leases) {
 	// Arrange: the renewal cannot finish until the step releases its row lock.
 	let entered = Arc::new(tokio::sync::Notify::new());
@@ -425,6 +444,76 @@ async fn pending_renewal_does_not_stop_the_step_from_committing(mut leases: Leas
 	);
 }
 
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn released_step_owner_cancels_without_lookup_resume_or_recovery(leases: Leases) {
+	let mut scope = Scope::new(&leases);
+	scope.blocked = true;
+	leases.renewals.lock().unwrap().push_back(Ok(false));
+	let trace = leases.trace.clone();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			advance(outside, Box::new(scope), Arc::new(leases), Uuid::nil(), 3).await
+		},
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		*trace.lock().unwrap(),
+		["cancel", "admit", "invoke", "renew", "drop"]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn recovery_reads_committed_state_after_visibility_resumes(leases: Leases) {
+	let trace = leases.trace.clone();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			advance(
+				outside,
+				Box::new(Scope::new(&leases)),
+				Arc::new(leases),
+				Uuid::nil(),
+				60,
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		*trace.lock().unwrap(),
+		[
+			"cancel", "admit", "invoke", "finish", "resume", "recover", "pause", "drop"
+		]
+	);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn placement_yields_only_after_rollback_without_database_renewal_or_failure(leases: Leases) {
+	let mut scope = Scope::new(&leases);
+	scope.placement = Some(Uuid::new_v4());
+	let trace = leases.trace.clone();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			advance(outside, Box::new(scope), Arc::new(leases), Uuid::nil(), 60).await
+		},
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		*trace.lock().unwrap(),
+		[
+			"cancel", "admit", "invoke", "finish", "resume", "defer", "drop"
+		]
+	);
+}
+
 /// A step that failed on a database outage renews its lease, waiting for the
 /// database, before it records the failure, so the worker keeps its Run (#786).
 #[rstest]
@@ -458,6 +547,28 @@ async fn a_step_failed_by_an_outage_renews_before_it_records_the_failure(leases:
 	);
 }
 
+#[rstest]
+#[tokio::test]
+async fn expired_lease_conflict_reclaims_and_retries_without_recovery(leases: Leases) {
+	let mut scope = Scope::new(&leases);
+	scope.lease_lost = true;
+	let trace = leases.trace.clone();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			advance(outside, Box::new(scope), Arc::new(leases), Uuid::nil(), 60).await
+		},
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		*trace.lock().unwrap(),
+		[
+			"cancel", "admit", "invoke", "finish", "renew", "resume", "recover", "save", "drop"
+		]
+	);
+}
+
 /// If another worker took the Run while the step failed, the failure is theirs.
 #[rstest]
 #[tokio::test(start_paused = true)]
@@ -480,6 +591,28 @@ async fn a_step_failed_by_an_outage_leaves_a_run_taken_over(leases: Leases) {
 	assert_eq!(
 		*trace.lock().unwrap(),
 		["cancel", "admit", "invoke", "finish", "renew", "drop"]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn failed_visibility_resume_prevents_recovery(leases: Leases) {
+	let mut scope = Scope::new(&leases);
+	scope.resume_failed = true;
+	let trace = leases.trace.clone();
+	assert!(matches!(
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				advance(outside, Box::new(scope), Arc::new(leases), Uuid::nil(), 60).await
+			}
+		))
+		.await,
+		Err(Error::TransactionPending)
+	));
+	assert_eq!(
+		*trace.lock().unwrap(),
+		["cancel", "admit", "invoke", "finish", "resume", "drop"]
 	);
 }
 
@@ -617,6 +750,56 @@ async fn terminal_delivery_drains_a_burst_without_per_run_sleep(leases: Leases) 
 	delivery.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn isolated_step_waits_for_active_steps_and_blocks_new_steps() {
+	let gate = Arc::new(RwLock::new(()));
+	let normal = gate.read().await;
+	let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+	let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+	let isolated_gate = gate.clone();
+	let isolated_tx = started_tx.clone();
+	let mut isolated = Box::pin(async move {
+		step_with_gate(&isolated_gate, true, async move {
+			isolated_tx.send("isolated").unwrap();
+			release_rx.await.unwrap();
+		})
+		.await;
+	});
+	// Poll the writer once so it is queued before the next reader arrives.
+	tokio::select! {
+		biased;
+		_ = &mut isolated => panic!("isolated step ran while a normal step held the gate"),
+		_ = tokio::task::yield_now() => {},
+	}
+	let isolated = tokio::spawn(isolated);
+	let next_gate = gate.clone();
+	let next = tokio::spawn(async move {
+		step_with_gate(&next_gate, false, async move {
+			started_tx.send("normal").unwrap();
+		})
+		.await;
+	});
+	tokio::task::yield_now().await;
+	assert!(started_rx.try_recv().is_err());
+	drop(normal);
+	assert_eq!(
+		tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+			.await
+			.unwrap(),
+		Some("isolated")
+	);
+	assert!(started_rx.try_recv().is_err());
+	release_tx.send(()).unwrap();
+	assert_eq!(
+		tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+			.await
+			.unwrap(),
+		Some("normal")
+	);
+	isolated.await.unwrap();
+	next.await.unwrap();
+}
+
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn lease_is_renewed_while_waiting_for_isolation(leases: Leases) {
@@ -654,6 +837,51 @@ async fn lease_is_renewed_while_waiting_for_isolation(leases: Leases) {
 		supervised.await.unwrap(),
 		Completion::Completed(Ok(()))
 	));
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn lost_lease_cancels_a_step_waiting_for_isolation(leases: Leases) {
+	let gate = Arc::new(RwLock::new(()));
+	let normal = gate.read().await;
+	*leases.renewals.lock().unwrap() = [Ok(false)].into_iter().collect();
+	let started = Arc::new(AtomicBool::new(false));
+	let started_flag = started.clone();
+	let work_gate = gate.clone();
+	let run = leases.run;
+	assert!(matches!(
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				let admitted = leases.try_claim_run(run, 1, Uuid::nil()).await.unwrap();
+				keepalive(
+					outside,
+					admitted,
+					aidash_application::ports::execution::worker::noop_task_scope(),
+					move |_child| {
+						Box::pin(async move {
+							step_with_gate(&work_gate, true, async move {
+								started_flag.store(true, Ordering::Release);
+								Ok(())
+							})
+							.await
+						})
+					},
+					Arc::new(leases),
+					run,
+					Uuid::nil(),
+					3,
+				)
+				.await
+			}
+		))
+		.await
+		.unwrap(),
+		Completion::Lost
+	));
+	assert!(!started.load(Ordering::Acquire));
+	drop(normal);
+	assert!(gate.try_write().is_ok());
 }
 
 #[rstest]
@@ -698,6 +926,37 @@ async fn isolated_step_is_charged_only_after_it_holds_the_gate(leases: Leases) {
 		.copied()
 		.collect();
 	assert_eq!(steps[..3], ["charge", "cancel", "admit"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn ordinary_step_is_never_charged(leases: Leases) {
+	let gate: &'static RwLock<()> = Box::leak(Box::new(RwLock::new(())));
+	let trace = leases.trace.clone();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			let scope = Scope::new(&leases);
+			let meta = scope.metadata();
+			let admitted = leases
+				.try_claim_run(meta.id, meta.revision, Uuid::nil())
+				.await
+				.unwrap();
+			advance_step(
+				outside,
+				admitted,
+				gate,
+				Box::new(scope),
+				Arc::new(leases),
+				Uuid::nil(),
+				60,
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
+	assert!(!trace.lock().unwrap().contains(&"charge"));
 }
 
 #[rstest]

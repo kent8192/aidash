@@ -1,6 +1,8 @@
 """Offline tests for journal probes and the shared panel metric."""
 import json
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -33,6 +35,19 @@ class ProbeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             probes.generate([journal[0], journal[0]])
 
+    def test_exclusions_named_in_one_event_get_distinct_questions(self):
+        journal = [
+            {"seq": 1, "event": {"kind": "human", "response": "EXCLUDE-VENDOR=Northwind and EXCLUDE-VENDOR=Contoso"}},
+            {"seq": 2, "event": {"kind": "human", "response": "EXCLUDE-VENDOR=Fabrikam, EXCLUDE-VENDOR=Fabrikam"}},
+        ]
+        excluded = [(p["question"], p["answer"]) for p in probes.generate(journal) if "excluded value" in p["question"]]
+        self.assertEqual(len({question for question, _ in excluded}), len(excluded))
+        self.assertEqual(sorted(excluded), [
+            ("Which excluded value is named by occurrence 1 of EXCLUDE-VENDOR at event 1?", "Northwind"),
+            ("Which excluded value is named by occurrence 1 of EXCLUDE-VENDOR at event 2?", "Fabrikam"),
+            ("Which excluded value is named by occurrence 2 of EXCLUDE-VENDOR at event 1?", "Contoso"),
+        ])
+
     def test_panel_score_and_feedback_use_exact_answers_and_worst_model(self):
         example = optimizer.prepare({"source": "synthetic", "journal": [
             {"seq": 1, "event": {"kind": "human", "response": "BUDGET-USD=300"}}]})
@@ -57,6 +72,22 @@ class ProbeTest(unittest.TestCase):
         self.assertIn("marker", feedback["error"])
         with self.assertRaises(ValueError):
             optimizer.prepare({"source": "other", "journal": []})
+
+    def test_dry_run_invokes_gepa_with_fake_lms(self):
+        try:
+            import gepa  # noqa: F401
+        except ImportError:
+            self.skipTest("install gepa with uv to exercise the optimizer")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "result.json"
+            command = [sys.executable, str(Path(optimizer.__file__)), "--dry-run", "--max-metric-calls", "4", "--output", str(output)]
+            subprocess.run(command, check=True, capture_output=True, text=True, timeout=30)
+            result = json.loads(output.read_text())
+        self.assertEqual(result["panel"], ["fake-a", "fake-b"])
+        self.assertEqual(result["validation_mean_worst_model_score"], 0.0)
+        self.assertEqual(result["held_out_probe_comparison"], "insufficient-data")
+        self.assertTrue(result["validation"][0]["feedback"]["models"]["fake-a"]["missed"])
+        self.assertEqual(set(result["candidate"]), {"summary_prompt", "marker"})
 
 
 if __name__ == "__main__":

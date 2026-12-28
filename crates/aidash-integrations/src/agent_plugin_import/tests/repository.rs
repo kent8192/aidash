@@ -20,6 +20,7 @@ enum Node {
 		content: Vec<u8>,
 		declared: u64,
 	},
+	Submodule,
 }
 
 #[derive(Default)]
@@ -28,6 +29,7 @@ pub(super) struct Repository {
 	private: bool,
 	hidden: bool,
 	truncated: bool,
+	reversed: bool,
 }
 
 impl Repository {
@@ -46,6 +48,34 @@ impl Repository {
 	/// A file whose tree entry announces `declared` bytes while the download serves `content`.
 	pub(super) fn announcing(self, path: &str, declared: u64, content: Vec<u8>) -> Self {
 		self.blob(path, "100644", content, Some(declared))
+	}
+
+	pub(super) fn submodule(mut self, path: &str) -> Self {
+		self.nodes.insert(path.to_owned(), Node::Submodule);
+		self
+	}
+
+	/// The web page answers 404, as GitHub does for a private repository without credentials.
+	pub(super) fn hidden(mut self) -> Self {
+		self.hidden = true;
+		self
+	}
+
+	/// The API reports `private: true`.
+	pub(super) fn private(mut self) -> Self {
+		self.private = true;
+		self
+	}
+
+	pub(super) fn truncated(mut self) -> Self {
+		self.truncated = true;
+		self
+	}
+
+	/// Lists tree entries in reverse path order.
+	pub(super) fn reversed(mut self) -> Self {
+		self.reversed = true;
+		self
 	}
 
 	fn blob(
@@ -108,8 +138,17 @@ impl Repository {
 						"sha": format!("blob-{path}"),
 						"size": declared,
 					}),
+					Node::Submodule => json!({
+						"path": relative,
+						"type": "commit",
+						"mode": "160000",
+						"sha": "submodule",
+					}),
 				});
 			}
+		}
+		if self.reversed {
+			entries.reverse();
 		}
 		exists.then_some(entries)
 	}

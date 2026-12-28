@@ -5,6 +5,49 @@ use crate::{
 };
 use rstest::rstest;
 
+#[test]
+fn a_reference_records_what_an_approver_must_see() {
+	let loaded = plugin("acme-tools", &["lint", "deploy"]);
+
+	let reference = AgentPluginRef::of(&loaded, SOURCE);
+
+	assert_eq!(reference.digest, loaded.digest);
+	assert_eq!(reference.name, plugin_name("acme-tools"));
+	assert_eq!(reference.source, SOURCE);
+	assert_eq!(reference.version.as_deref(), Some("1.0.0"));
+	assert_eq!(reference.license.as_deref(), Some("MIT"));
+	assert_eq!(reference.skills, ["deploy", "lint"]);
+	assert_eq!(reference.servers, loaded.servers);
+	assert_eq!(reference.servers.len(), 1);
+	assert_eq!(reference.findings, loaded.findings);
+	assert_eq!(reference.findings.len(), 1);
+}
+
+#[test]
+fn a_reference_without_version_or_license_omits_them() {
+	let loaded = loaded(&[manifest_file("bare")]);
+
+	let stored = serde_json::to_value(AgentPluginRef::of(&loaded, SOURCE)).unwrap();
+
+	assert!(stored.get("version").is_none());
+	assert!(stored.get("license").is_none());
+	assert_eq!(
+		serde_json::from_value::<AgentPluginRef>(stored).unwrap(),
+		AgentPluginRef::of(&loaded, SOURCE)
+	);
+}
+
+#[test]
+fn a_stored_reference_refuses_unknown_fields_and_invalid_names() {
+	let mut stored = serde_json::to_value(reference("acme-tools", &["lint"])).unwrap();
+	stored["extra"] = json!(true);
+	assert!(serde_json::from_value::<AgentPluginRef>(stored).is_err());
+
+	let mut stored = serde_json::to_value(reference("acme-tools", &["lint"])).unwrap();
+	stored["name"] = json!("Bad Name");
+	assert!(serde_json::from_value::<AgentPluginRef>(stored).is_err());
+}
+
 #[rstest]
 #[case::accepted(SOURCE, true)]
 #[case::marketplace("marketplace://00000000-0000-0000-0000-000000000001/1.2.3", true)]
@@ -39,6 +82,13 @@ fn the_digest_is_sha256_in_lowercase_hex(#[case] digest: &str, #[case] accepted:
 }
 
 #[test]
+fn a_reference_accepts_more_than_sixteen_skill_names() {
+	let mut reference = reference("acme-tools", &["lint"]);
+	reference.skills = (0..17).map(|n| format!("s{n}")).collect();
+	reference.validate().unwrap();
+}
+
+#[test]
 fn a_plugin_skill_becomes_a_valid_direct_skill_with_a_stable_identity() {
 	let loaded = plugin("acme-tools", &["lint"]);
 	let skill = &loaded.skills[0];
@@ -70,4 +120,22 @@ fn the_skill_id_follows_the_plugin_copy_and_the_directory_only() {
 		id(&loaded, 0, "https://github.com/mirror/tools")
 	);
 	assert_eq!(id(&loaded, 0, SOURCE).get_version_num(), 8);
+}
+
+#[test]
+fn the_longest_accepted_source_still_yields_a_valid_skill_origin() {
+	let loaded = plugin("acme-tools", &["lint"]);
+	let skill = PluginSkill {
+		directory: "a".repeat(64),
+		name: "a".repeat(64),
+		..loaded.skills[0].clone()
+	};
+	let source = format!(
+		"https://github.com/{}",
+		"a".repeat(MAX_SOURCE_BYTES - "https://github.com/".len())
+	);
+
+	let attachment = skill.attachment(&loaded.digest, &source);
+
+	assert!(skills::validate(&attachment).is_ok());
 }

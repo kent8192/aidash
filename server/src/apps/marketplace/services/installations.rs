@@ -107,3 +107,66 @@ pub(super) async fn configure(
 }
 
 pub(crate) use super::super::repositories::installations::{provenance, revision};
+
+#[cfg(test)]
+mod conversion_tests {
+	use super::*;
+	use aidash_domain::marketplace::definitions::key;
+	use reinhardt::core::validators::Validate as _;
+	use rstest::rstest;
+	#[rstest]
+	fn installation_conversion_preserves_replay_bytes() {
+		let input = Install {
+			secrets: Default::default(),
+			digest: "sha256:fixture".into(),
+			config: json!({"instructions":"Frozen"}),
+			bindings: vec![DependencyBinding {
+				source: EntityRef {
+					id: "source".into(),
+					version: "1.0.0".into(),
+				},
+				target: EntityRef {
+					id: "target".into(),
+					version: "2.0.0".into(),
+				},
+			}],
+			idempotency_key: Uuid::nil(),
+		};
+		input.validate().unwrap();
+		let converted = install_command(&input);
+		assert_eq!(
+			serde_json::to_vec(&input).unwrap(),
+			serde_json::to_vec(&converted).unwrap()
+		);
+		assert_eq!(key(&("package", &input)), key(&("package", &converted)));
+	}
+	#[rstest]
+	fn configuration_conversion_preserves_replay_bytes() {
+		let input = Configure {
+			secrets: Default::default(),
+			expected_revision: 7,
+			config: json!({"instructions":"Changed"}),
+			bindings: vec![DependencyBinding {
+				source: EntityRef {
+					id: "source".into(),
+					version: "1.0.0".into(),
+				},
+				target: EntityRef {
+					id: "target".into(),
+					version: "2.0.0".into(),
+				},
+			}],
+			idempotency_key: Uuid::nil(),
+		};
+		input.validate().unwrap();
+		let converted = configure_command(&input);
+		assert_eq!(
+			serde_json::to_vec(&input).unwrap(),
+			serde_json::to_vec(&converted).unwrap()
+		);
+		assert_eq!(
+			key(&("installation", &input)),
+			key(&("installation", &converted))
+		);
+	}
+}

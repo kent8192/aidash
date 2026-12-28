@@ -5,6 +5,20 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 #[test]
+fn aidash_data_kind_round_trips_all_eight_kinds() {
+	assert_eq!(AidashDataKind::ALL.len(), 8);
+	for kind in AidashDataKind::ALL {
+		assert_eq!(AidashDataKind::parse(kind.as_str()).unwrap(), kind);
+		let encoded = serde_json::to_string(&kind).unwrap();
+		let decoded: AidashDataKind = serde_json::from_str(&encoded).unwrap();
+		assert_eq!(decoded, kind);
+	}
+	assert!(AidashDataKind::parse("messages").is_err());
+	assert!(AidashDataKind::parse("memory").is_err());
+	assert!(AidashDataKind::parse("audit").is_err());
+}
+
+#[test]
 fn declared_effect_parses_and_rejects_invalid_entries() {
 	let cases = [
 		("records:read", DeclaredEffect::RecordsRead),
@@ -280,5 +294,36 @@ fn notification_validators_accept_safe_relative_links_and_reject_unsafe_ones() {
 			validate_notification_link(bad).is_err(),
 			"expected error for {bad:?}"
 		);
+	}
+}
+
+#[test]
+fn the_shipped_apps_know_every_error_code() {
+	for (app, source) in [
+		(
+			"template",
+			include_str!("../../../../apps/template/lib/app_api.ts"),
+		),
+		(
+			"collection-view",
+			include_str!("../../../../apps/builtin/collection-view/lib/app_api.ts"),
+		),
+		(
+			"reports",
+			include_str!("../../../../apps/builtin/reports/lib/app_api.ts"),
+		),
+	] {
+		let mapping = source
+			.split("function statusForErrorCode(")
+			.nth(1)
+			.and_then(|rest| rest.split("\n}").next())
+			.unwrap();
+		for code in super::AppApiErrorCode::ALL {
+			assert!(
+				mapping.contains(&format!("case \"{}\":", code.as_str())),
+				"{app} does not map {}",
+				code.as_str()
+			);
+		}
 	}
 }

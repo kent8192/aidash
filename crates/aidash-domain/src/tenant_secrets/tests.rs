@@ -1,4 +1,5 @@
 use super::*;
+use crate::tool::ToolConfig;
 
 #[test]
 fn names_are_lowercase_identifiers() {
@@ -54,6 +55,24 @@ fn a_secret_goes_only_to_a_recorded_https_host() {
 	// Never in plaintext, except to a literal loopback address.
 	assert!(permits(&hosts, "http://api.example.com/").is_err());
 	assert!(permits(&["127.0.0.1".to_owned()], "http://127.0.0.1:9/").unwrap());
+}
+
+#[test]
+fn a_tool_names_its_secret_and_endpoint() {
+	let http: ToolConfig = serde_json::from_value(serde_json::json!({
+		"transport": "http", "endpoint": "https://api.example.com/run",
+		"replay": "safe", "secret": "search"
+	}))
+	.unwrap();
+	assert_eq!(
+		named(&http),
+		Some(("search", "https://api.example.com/run"))
+	);
+	let plain: ToolConfig = serde_json::from_value(serde_json::json!({
+		"transport": "http", "endpoint": "https://api.example.com/run", "replay": "safe"
+	}))
+	.unwrap();
+	assert_eq!(named(&plain), None);
 }
 
 #[test]
@@ -174,4 +193,14 @@ fn an_agent_names_the_shared_capable_secrets_of_its_plugin_servers_for_secret_us
 	);
 	// An Agent has no Tool secret of its own.
 	assert_eq!(definition_secret(&agent), None);
+}
+
+#[test]
+fn the_same_secret_on_two_servers_is_named_once() {
+	let agent = agent_with_server_secrets(serde_json::json!({
+		"docs": {"secret": {"name": "shared-token"}},
+		"wiki": {"secret": {"name": "shared-token"}},
+	}));
+
+	assert_eq!(definition_secret_names(&agent), ["shared-token"]);
 }

@@ -303,3 +303,30 @@ impl Default for Storage {
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn every_state_round_trips_through_its_text() {
+		for state in LayerState::ALL {
+			assert_eq!(LayerState::parse(state.as_str()), Some(*state));
+		}
+		for state in CheckpointState::ALL {
+			assert_eq!(CheckpointState::parse(state.as_str()), Some(*state));
+		}
+		for state in StorageState::ALL {
+			assert_eq!(StorageState::parse(state.as_str()), Some(*state));
+		}
+		assert_eq!(Outcome::parse("missing"), Some(Outcome::Missing));
+		assert_eq!(Purpose::parse("stow"), Some(Purpose::Stow));
+		assert_eq!(LayerState::parse("lost"), None);
+	}
+
+	#[test]
+	fn retakes_back_off_one_to_sixteen_minutes() {
+		let waits: Vec<_> = (1..=6).map(|n| save_backoff(n).num_minutes()).collect();
+		assert_eq!(waits, [1, 2, 4, 8, 16, 16]);
+	}
+}

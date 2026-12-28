@@ -695,3 +695,28 @@ fn minimum_storage_bytes(matching: &[&V]) -> Option<u64> {
 		.filter(|&bytes| bytes > 0)
 		.max()
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn largest_free_bytes_bounds_capacity_by_maximum_volume_size() {
+		let a = json!({"capacity": "100Gi", "maximumVolumeSize": "20Gi"});
+		let b = json!({"capacity": "15Gi", "maximumVolumeSize": "50Gi"});
+		let c = json!({"capacity": "12Gi"});
+		let items = vec![&a, &b, &c];
+		assert_eq!(largest_free_bytes(&items), Some(20_u64 << 30));
+	}
+
+	#[test]
+	fn minimum_storage_bytes_uses_minimum_volume_size_not_maximum() {
+		let a = json!({"capacity": "100Gi", "maximumVolumeSize": "500Gi"});
+		let b =
+			json!({"capacity": "100Gi", "minimumVolumeSize": "2Gi", "maximumVolumeSize": "500Gi"});
+		let c =
+			json!({"capacity": "100Gi", "minimumVolumeSize": "4Gi", "maximumVolumeSize": "500Gi"});
+		assert_eq!(minimum_storage_bytes(&[&a]), None);
+		assert_eq!(minimum_storage_bytes(&[&a, &b, &c]), Some(4_u64 << 30));
+	}
+}

@@ -125,3 +125,14 @@ async fn main() -> ExitCode {
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn shell_quote_escapes_single_quotes() {
+		assert_eq!(shell_quote("abc"), "'abc'");
+		assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+	}
+}

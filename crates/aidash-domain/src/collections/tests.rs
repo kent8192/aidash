@@ -34,6 +34,22 @@ fn rule(field: &str, kind: CollectionRuleKind) -> CollectionRule {
 }
 
 #[rstest]
+#[case("orders")]
+#[case("a")]
+#[case("order_items-2026")]
+fn valid_collection_names_parse(#[case] raw: &str) {
+	let parsed = CollectionName::parse(raw).unwrap();
+	assert_eq!(parsed.as_str(), raw);
+	assert_eq!(parsed.to_string(), raw);
+	let json = serde_json::to_value(&parsed).unwrap();
+	assert_eq!(json, json!(raw));
+	assert_eq!(
+		serde_json::from_value::<CollectionName>(json).unwrap(),
+		parsed
+	);
+}
+
+#[rstest]
 #[case("")]
 #[case("Orders")]
 #[case("1orders")]
@@ -46,6 +62,14 @@ fn rule(field: &str, kind: CollectionRuleKind) -> CollectionRule {
 fn invalid_collection_names_are_rejected(#[case] raw: &str) {
 	assert!(CollectionName::parse(raw).is_err());
 	assert!(serde_json::from_value::<CollectionName>(json!(raw)).is_err());
+}
+
+#[test]
+fn collection_name_enforces_max_length() {
+	let max = "a".repeat(CollectionName::MAX_LEN);
+	assert_eq!(CollectionName::parse(&max).unwrap().as_str(), max);
+	let too_long = "a".repeat(CollectionName::MAX_LEN + 1);
+	assert!(CollectionName::parse(&too_long).is_err());
 }
 
 #[test]
@@ -173,6 +197,13 @@ fn validate_record_enforces_required_type_and_reference_rules() {
 }
 
 #[test]
+fn validate_record_size_checks_max_value_bytes() {
+	assert!(validate_record_size(&json!({"ok": true})).is_ok());
+	let oversized = json!({"blob": "x".repeat(MAX_VALUE_BYTES)});
+	assert!(validate_record_size(&oversized).is_err());
+}
+
+#[test]
 fn normalize_unique_key_canonicalizes_numbers_objects_and_separates_types() {
 	assert_eq!(normalize_unique_key(&json!(null)), None);
 	assert_eq!(
@@ -202,6 +233,39 @@ fn normalize_unique_key_canonicalizes_numbers_objects_and_separates_types() {
 	];
 	let unique: std::collections::BTreeSet<_> = keys.iter().collect();
 	assert_eq!(unique.len(), keys.len());
+}
+
+#[test]
+fn lookup_op_serde_round_trips_all_twenty_variants() {
+	let cases = [
+		(LookupOp::Exact, "exact"),
+		(LookupOp::IExact, "iexact"),
+		(LookupOp::Ne, "ne"),
+		(LookupOp::Contains, "contains"),
+		(LookupOp::IContains, "icontains"),
+		(LookupOp::StartsWith, "startswith"),
+		(LookupOp::IStartsWith, "istartswith"),
+		(LookupOp::EndsWith, "endswith"),
+		(LookupOp::IEndsWith, "iendswith"),
+		(LookupOp::Regex, "regex"),
+		(LookupOp::IRegex, "iregex"),
+		(LookupOp::Gt, "gt"),
+		(LookupOp::Gte, "gte"),
+		(LookupOp::Lt, "lt"),
+		(LookupOp::Lte, "lte"),
+		(LookupOp::Range, "range"),
+		(LookupOp::In, "in"),
+		(LookupOp::NotIn, "not_in"),
+		(LookupOp::IsNull, "isnull"),
+		(LookupOp::IsNotNull, "isnotnull"),
+	];
+	for (op, expected) in cases {
+		assert_eq!(op.as_str(), expected);
+		assert_eq!(LookupOp::parse(expected).unwrap(), op);
+		let encoded = serde_json::to_value(op).unwrap();
+		assert_eq!(encoded, json!(expected));
+		assert_eq!(serde_json::from_value::<LookupOp>(encoded).unwrap(), op);
+	}
 }
 
 #[test]

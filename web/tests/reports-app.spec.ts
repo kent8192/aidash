@@ -1,5 +1,11 @@
 import { readFile } from "node:fs/promises";
-import { expect, test, type FrameLocator, type Page } from "@playwright/test";
+import {
+  expect,
+  test,
+  type FrameLocator,
+  type Page,
+  type Route,
+} from "@playwright/test";
 import { REPORT_SECTION_ORDER } from "../../apps/builtin/reports/domain/logic.ts";
 import { routeReport } from "../../apps/builtin/reports/tools/route_report.ts";
 import { createHandler } from "../../apps/builtin/reports/server.ts";
@@ -704,4 +710,125 @@ test("V5: pending decisions and stopped work are the Kanban's Cards, each with a
       },
     ]);
   await expect(page).toHaveURL(/channel=card-201/);
+});
+
+test("V6: a stopped Duty opens in the dashboard's Duty settings", async ({
+  page,
+}) => {
+  const api = createFakeTenant();
+  addDuty(api, "d-billing", "eng", "alice", { halt: "failures" });
+  await openDashboard(page, api, "alice");
+  const frame = await openReports(page, "default");
+  const stopped = frame.locator('[data-section-id="stopped_work"]');
+  await expect(stopped).toContainText("Its time trigger kept failing.");
+  await stopped.getByRole("button", { name: "Open Duty" }).click();
+  await expect(page).toHaveURL(/\/settings\?.*duty=d-billing/);
+});
+
+test("the page keeps its menus, dialogs and folds without a script of its own", async ({
+  page,
+}) => {
+  const api = createFakeTenant();
+  addKgi(api, "default", { name: "Shipped PRs" });
+  await openDashboard(page, api, "alice");
+  const frame = await openReports(page, "default");
+  const content = frame.locator("#app-content");
+  const manageButton = frame.locator(".rp-header [popovertarget]");
+  const entry = frame
+    .locator(".rp-header")
+    .getByRole("button", { name: "New KGI", exact: true });
+  const dialog = frame.getByRole("dialog", { name: "New KGI" });
+
+  // Escape closes the menu first, then the dialog, and the keyboard stays there.
+  await manageButton.press("Enter");
+  await expect(entry).toBeVisible();
+  await manageButton.press("Escape");
+  await expect(entry).toBeHidden();
+  await expect(manageButton).toBeFocused();
+  await manageButton.press("Enter");
+  await entry.press("Enter");
+  await expect(dialog).toBeVisible();
+  await expect(entry).toBeHidden();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(manageButton).toBeFocused();
+
+  // Only the Tenant's own throughput needs no Node to choose.
+  await manage(frame, "New KGI");
+  const node = dialog.locator('select[name="node"]');
+  await dialog.locator('select[name="scope"]').selectOption("tenant");
+  await expect(node).toBeHidden();
+  await dialog.locator('select[name="scope"]').selectOption("node");
+  await expect(node).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  // What the viewer opened stays open when the page is built again.
+  const uncertified = frame.locator('[data-section-id="uncertified_kpis"]');
+  await uncertified.locator("> summary").click();
+  await expect(uncertified).toHaveAttribute("open", "");
+  await manage(frame, "Enter a value by hand");
+  const manual = frame.getByRole("dialog", { name: "Enter a value by hand" });
+  await manual.locator('input[name="value"]').fill("15");
+  await manual.getByRole("button", { name: "Write measurement" }).click();
+  await expect(content).toContainText("15 ");
+  await expect(manual).toBeHidden();
+  await expect(uncertified).toHaveAttribute("open", "");
+  await expect(manageButton).toBeFocused();
+});
+
+test("a request Aidash never answers is said, and the page stays usable", async ({
+  page,
+}) => {
+  const api = createFakeTenant();
+  await openDashboard(page, api, "alice");
+  const frame = await openReports(page, "default");
+  await manage(frame, "New KGI");
+  const dialog = frame.getByRole("dialog", { name: "New KGI" });
+  await dialog.locator('input[name="name"]').fill("Shipped PRs");
+  await dialog.locator('input[name="target"]').fill("5");
+
+  const lost = `${REPORTS_ORIGIN}/**`;
+  const abort = (route: Route) => route.abort();
+  await page.route(lost, abort);
+  await dialog.getByRole("button", { name: "Create KGI" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("did not go through");
+  await expect(dialog.locator('input[name="name"]')).toHaveValue("Shipped PRs");
+  await page.keyboard.press("Escape");
+  await frame
+    .getByRole("button", { name: "Notifications", exact: true })
+    .click();
+  await expect(frame.getByRole("alert")).toContainText("did not go through");
+  await expect(frame.getByRole("dialog")).toHaveCount(0);
+
+  await page.unroute(lost, abort);
+  await frame
+    .getByRole("button", { name: "Notifications", exact: true })
+    .click();
+  await expect(
+    frame.getByRole("dialog", { name: "Notifications" }),
+  ).toBeVisible();
+  await expect(frame.getByRole("alert")).toHaveCount(0);
+});
+
+test("a narrow screen starts with the long lists folded and scrolls only down", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  const api = createFakeTenant();
+  addKgi(api, "default", { name: "Shipped PRs" });
+  await openDashboard(page, api, "alice");
+  const frame = await openReports(page, "default");
+  await expect(frame.locator("#app-content")).toContainText("Shipped PRs");
+  const folded = frame.locator('details[data-fold="narrow"]');
+  expect(await folded.count()).toBeGreaterThan(0);
+  expect(
+    await folded.evaluateAll((all) =>
+      all.every((one) => !(one as HTMLDetailsElement).open),
+    ),
+  ).toBe(true);
+  expect(
+    await frame
+      .locator("html")
+      .evaluate((html) => html.scrollWidth - html.clientWidth),
+  ).toBeLessThanOrEqual(0);
 });

@@ -45,3 +45,23 @@ fn set_soft(mut limit: libc::rlimit, soft: libc::rlim_t) -> std::io::Result<()> 
 		Err(std::io::Error::last_os_error())
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	#[cfg(unix)]
+	#[test]
+	fn the_soft_limit_never_goes_down() {
+		let mut before = libc::rlimit {
+			rlim_cur: 0,
+			rlim_max: 0,
+		};
+		// SAFETY: as above.
+		assert_eq!(
+			unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) },
+			0
+		);
+		let raised = super::raise_soft_limit().unwrap();
+		assert!(raised >= before.rlim_cur);
+		assert!(raised <= before.rlim_max);
+	}
+}

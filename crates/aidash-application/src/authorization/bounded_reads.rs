@@ -333,6 +333,31 @@ mod tests {
 		assert_eq!(scope.calls, 2);
 	}
 
+	#[tokio::test]
+	async fn requests_of_one_run_share_visibility_and_only_the_waited_request_has_a_deadline() {
+		use aidash_domain::{ReadyState, ResumeState, RunState, WaitingState};
+		let mut run = inspection();
+		let deadline = chrono::DateTime::from_timestamp(1_900_000_000, 0).unwrap();
+		run.state = Some(RunState::Waiting(Box::new(WaitingState::Human {
+			request_id: Uuid::from_u128(1),
+			answer_by: Some(deadline),
+			resume: ResumeState::Ready(ReadyState {}),
+		})));
+		let mut scope = Requests {
+			run,
+			calls: 0,
+			deadline,
+		};
+		let run_id = scope.run.id;
+		let page = humans(&mut scope, Some(run_id), HumanState::Pending, None)
+			.await
+			.unwrap();
+		assert_eq!(scope.calls, 1);
+		assert_eq!(page.items.len(), 2);
+		assert_eq!(page.items[0].answer_by, Some(deadline));
+		assert_eq!(page.items[1].answer_by, None);
+	}
+
 	/// Runs 1..=3 stop at a Node that did not answer, 4..=8 are refused, and the
 	/// requests of Run 1 are two, one of which the reader may not read (#770).
 	struct Mixed {
@@ -427,6 +452,25 @@ mod tests {
 				kind: Kind::Run,
 				thread_id: Uuid::from_u128(91),
 				count: 3,
+			}]
+		);
+	}
+
+	#[tokio::test]
+	async fn requests_of_a_run_that_cannot_be_confirmed_are_counted_after_human_read() {
+		let mut scope = Mixed { silence: None };
+		let page = humans(&mut scope, None, HumanState::All, None)
+			.await
+			.unwrap();
+		assert!(page.items.is_empty());
+		// Only the request the reader may read counts, once, under the silent Node.
+		assert_eq!(
+			page.unconfirmed,
+			vec![Unconfirmed {
+				node: "aidash://other/silent".into(),
+				kind: Kind::HumanRequest,
+				thread_id: Uuid::from_u128(91),
+				count: 1,
 			}]
 		);
 	}

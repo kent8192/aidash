@@ -27,6 +27,26 @@ fn a_path_that_leaves_its_directory_is_refused(#[case] path: &str) {
 	assert!(validate(&message(&[]), &[file(path, 1)]).is_err());
 }
 #[rstest]
+fn a_digest_must_be_lowercase_sha256_hex() {
+	let mut bad = file("a.txt", 1);
+	bad.digest = "A".repeat(64);
+	assert!(validate(&message(&[]), &[bad]).is_err());
+}
+#[rstest]
+fn a_message_has_no_file_count_or_size_of_its_own() {
+	// The receiver's Tenant storage bounds them when it stages them (#1168 decision 11).
+	let many: Vec<File> = (0..300).map(|i| file(&format!("f{i}.txt"), 1)).collect();
+	assert_eq!(validate(&message(&[]), &many).unwrap(), 300);
+	let book = 182 * 1024 * 1024;
+	assert_eq!(
+		validate(&message(&[]), &[file("book.pdf", book)]).unwrap(),
+		book
+	);
+	let duplicate = vec![file("same.txt", 1), file("same.txt", 2)];
+	assert!(validate(&message(&[]), &duplicate).is_err());
+	assert!(validate(&message(&[]), &[]).is_err());
+}
+#[rstest]
 fn a_message_describes_each_image_and_bounds_its_text() {
 	let mut picture = file("p.png", 3);
 	picture.media_type = "image/png".into();
@@ -53,6 +73,16 @@ fn a_message_describes_each_image_and_bounds_its_text() {
 	assert!(validate(&message(&[("other.png", "x")]), &[file("a.txt", 1)]).is_err());
 }
 #[rstest]
+fn the_same_key_names_the_same_delivery_and_another_admission_names_another() {
+	let admission = Uuid::new_v4();
+	assert_eq!(delivery_id(admission, "k"), delivery_id(admission, "k"));
+	assert_ne!(delivery_id(admission, "k"), delivery_id(admission, "l"));
+	assert_ne!(
+		delivery_id(admission, "k"),
+		delivery_id(Uuid::new_v4(), "k")
+	);
+}
+#[rstest]
 fn the_input_digest_binds_the_message_the_manifest_and_the_grant() {
 	let (grant, admission) = (Uuid::new_v4(), Uuid::new_v4());
 	let files = vec![file("a.txt", 1)];
@@ -77,6 +107,26 @@ fn the_input_digest_binds_the_message_the_manifest_and_the_grant() {
 		base,
 		input_digest(Uuid::new_v4(), admission, "k", &message(&[]), &files)
 	);
+}
+#[rstest]
+fn the_manifest_is_deterministic_so_its_digest_survives_a_retry() {
+	let id = Uuid::new_v4();
+	let files = vec![file("a.txt", 1), file("b.txt", 2)];
+	let one = manifest(id, &files);
+	let two = manifest(id, &files);
+	assert_eq!(one[0].file_id, two[0].file_id);
+	assert_ne!(one[0].file_id, one[1].file_id);
+	assert_eq!(one[1].path, "b.txt");
+	assert_eq!(one[1].scope, FileScope::Received);
+}
+
+#[rstest]
+fn each_part_of_a_deliverys_effect_has_its_own_stable_key() {
+	let id = Uuid::new_v4();
+	assert_eq!(part_key(id, 0), part_key(id, 0));
+	assert_ne!(part_key(id, 0), part_key(id, 1));
+	assert_ne!(part_key(id, 0), part_key(Uuid::new_v4(), 0));
+	assert_ne!(part_key(id, 0), id);
 }
 
 #[rstest]

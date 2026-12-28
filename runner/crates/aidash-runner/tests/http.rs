@@ -876,6 +876,38 @@ async fn task_pod_routes_take_their_own_requests_only() {
 	assert_eq!(exchange(addr, "GET /v2/health", "").await.0, 404);
 }
 
+/// No catch-all answers for a path the router does not name (#2119).
+#[tokio::test]
+async fn an_unknown_path_is_missing_and_a_known_one_refuses_other_methods() {
+	let (addr, _) = start(Auth::Loopback).await;
+	for path in [
+		"/",
+		"/v1",
+		"/v1/operations",
+		"/v2",
+		"/v2/x",
+		"/v3",
+		"/v3/x/y",
+		"/v4/health",
+	] {
+		for method in ["GET", "POST", "PATCH", "DELETE", "OPTIONS"] {
+			let route = format!("{method} {path}");
+			assert_eq!(exchange(addr, &route, "").await.0, 404, "{route}");
+		}
+	}
+	let ack = "/v1/allocations/00000000-0000-0000-0000-000000000001/ack";
+	for (method, path) in [
+		("POST", "/v1/health"),
+		("POST", "/v1/activity"),
+		("POST", "/v1/allocations/receipts"),
+		("GET", ack),
+		("POST", "/v3/health"),
+	] {
+		let route = format!("{method} {path}");
+		assert_eq!(exchange(addr, &route, "").await.0, 405, "{route}");
+	}
+}
+
 #[tokio::test]
 async fn the_routes_of_a_space_answer_its_state_and_refuse_its_reset() {
 	let (addr, _) = start(Auth::Loopback).await;
@@ -1003,6 +1035,106 @@ async fn external_agent_routes_take_their_own_requests_only() {
 	}
 }
 
+#[tokio::test]
+async fn isolated_routes_take_their_own_requests_only() {
+	let (addr, _) = start(Auth::Loopback).await;
+	let call = async |route: &str, body: &str| exchange(addr, route, body).await;
+	let trace = "0123456789abcdef0123456789abcdef";
+	let id = "00000000-0000-0000-0000-00000000001f";
+	let (session, job) = (
+		format!("/v2/journal-eval/sessions/{id}"),
+		format!("/v2/document-jobs/{id}"),
+	);
+	let digest = "a".repeat(64);
+	let mut intent = serde_json::json!({"instance": id, "job": sent("document_job")});
+	intent["job"].as_object_mut().unwrap().remove("chunk");
+	for (path, body, status, want) in [
+		(
+			"/v2/journal-eval/sessions".to_owned(),
+			sent("journal_session"),
+			200,
+			"run_id",
+		),
+		(
+			format!("{session}/query"),
+			sent("journal_query"),
+			200,
+			trace,
+		),
+		(
+			format!("{session}/ack"),
+			serde_json::json!({"operation_id": id, "result_digest": digest}),
+			200,
+			r#"{"acknowledged":true}"#,
+		),
+		(
+			format!("{session}/stop"),
+			serde_json::json!({"run_id": id, "instance": id}),
+			200,
+			r#"{"termination_confirmed":true}"#,
+		),
+		("/v2/document-jobs".into(), sent("document_job"), 200, trace),
+		(format!("{job}/cancel"), intent, 200, r#""cancelled""#),
+		(
+			format!("{job}/ack"),
+			serde_json::json!({"result_digest": digest}),
+			409,
+			"stale_generation",
+		),
+	] {
+		let post = format!("POST {path}");
+		let answer = call(&post, &body.to_string()).await;
+		assert_eq!(answer.0, status, "{path}: {}", answer.1);
+		assert!(answer.1.contains(want), "{path}: {}", answer.1);
+		let mut unknown = body.clone();
+		unknown["command"] = "sh".into();
+		let mut wrong = vec![(post.clone(), unknown.to_string()), (post, "[]".into())];
+		if path.contains(id) {
+			let other = format!("POST {}", path.replace(id, "not-an-id"));
+			wrong.push((other, body.to_string()));
+		}
+		for (route, body) in wrong {
+			let (status, refusal) = call(&route, &body).await;
+			assert_eq!(status, 400, "{route}: {refusal}");
+			assert!(refusal.contains("invalid_request"), "{route}: {refusal}");
+		}
+		assert_eq!(call(&format!("DELETE {path}"), "").await.0, 405, "{path}");
+	}
+	for body in ["", "{}"] {
+		let (status, answer) = call(&format!("POST {job}/cancel"), body).await;
+		assert_eq!(status, 200, "{answer}");
+		assert!(answer.contains(r#""cancelling""#), "{answer}");
+	}
+	for (path, status, want) in [
+		(session.clone(), 200, r#""live":true"#),
+		(job.clone(), 200, trace),
+		(
+			"/v2/document-jobs/limits".into(),
+			200,
+			r#"{"output_bytes":1,"disk_bytes":2}"#,
+		),
+		(format!("{job}/files/a.txt"), 200, r#""offset":0"#),
+		(format!("{job}/files/a.txt?offset=7"), 200, r#""offset":7"#),
+		(
+			format!("{job}/files/a.txt?offset=-1"),
+			400,
+			"invalid_request",
+		),
+		(format!("{job}/files/..%2Fa"), 400, "invalid_request"),
+		("/v2/document-jobs/not-an-id".into(), 400, "invalid_request"),
+	] {
+		let answer = call(&format!("GET {path}"), "").await;
+		assert_eq!(answer.0, status, "{path}: {}", answer.1);
+		assert!(answer.1.contains(want), "{path}: {}", answer.1);
+		assert_eq!(call(&format!("PUT {path}"), "").await.0, 405, "{path}");
+	}
+	// Only the two routes that carry input chunks take more than 2 MiB.
+	let over = "0".repeat((2 << 20) + 1);
+	for path in [format!("{session}/ack"), format!("{job}/cancel")] {
+		assert_eq!(call(&format!("POST {path}"), &over).await.0, 413, "{path}");
+	}
+}
+
 fn encode_b64(bytes: &[u8]) -> String {
 	const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 	let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -1118,6 +1250,137 @@ async fn isolated_profile_6mib_chunk_contract() {
 	}
 }
 
+#[tokio::test]
+async fn default_stderr_logs_successful_get_and_refusal() {
+	if std::env::var_os("AIDASH_TEST_STDERR_CHILD").is_some() {
+		let (addr, _) = start(Auth::Loopback).await;
+		let get_resp = send(
+			TcpStream::connect(addr).await.unwrap(),
+			"GET /v1/health",
+			b"",
+		)
+		.await;
+		assert!(get_resp.starts_with("HTTP/1.1 200"), "{get_resp}");
+		let ref_resp = send(
+			TcpStream::connect(addr).await.unwrap(),
+			&format!("GET {JOB}/auth"),
+			b"",
+		)
+		.await;
+		assert!(ref_resp.starts_with("HTTP/1.1 409"), "{ref_resp}");
+		let expand = EXPAND.replace("\"target_bytes\":2", "\"target_bytes\":1");
+		let typed = send(
+			TcpStream::connect(addr).await.unwrap(),
+			"POST /v3/task-pods/expand",
+			expand.as_bytes(),
+		)
+		.await;
+		assert!(typed.starts_with("HTTP/1.1 409"), "{typed}");
+		return;
+	}
+	let exe = std::env::current_exe().unwrap();
+	let output = std::process::Command::new(exe)
+		.args([
+			"--exact",
+			"default_stderr_logs_successful_get_and_refusal",
+			"--nocapture",
+		])
+		.env("AIDASH_TEST_STDERR_CHILD", "1")
+		.env_remove("RUST_LOG")
+		.output()
+		.unwrap();
+	assert!(output.status.success(), "{output:?}");
+	let stderr = String::from_utf8_lossy(&output.stderr);
+	let events: Vec<serde_json::Value> = stderr
+		.lines()
+		.filter_map(|line| serde_json::from_str(line).ok())
+		.filter(|v: &serde_json::Value| v["fields"]["message"] == "runner_request")
+		.collect();
+	let get_event = events
+		.iter()
+		.find(|v| v["fields"]["method"] == "GET" && v["fields"]["path"] == "/v1/health")
+		.unwrap_or_else(|| panic!("missing GET /v1/health stderr record in:\n{stderr}"));
+	assert_eq!(get_event["fields"]["status"], 200);
+	assert_eq!(get_event["fields"]["code"], "");
+	assert_eq!(
+		get_event["fields"]["trace_id"],
+		"0123456789abcdef0123456789abcdef"
+	);
+
+	let ref_event = events
+		.iter()
+		.find(|v| v["fields"]["path"] == format!("{JOB}/auth"))
+		.unwrap_or_else(|| panic!("missing GET {JOB}/auth stderr record in:\n{stderr}"));
+	assert_eq!(ref_event["fields"]["status"], 409);
+	assert_eq!(ref_event["fields"]["code"], "stale_generation");
+	assert_eq!(
+		ref_event["fields"]["trace_id"],
+		"0123456789abcdef0123456789abcdef"
+	);
+
+	let typed = events
+		.iter()
+		.find(|v| v["fields"]["path"] == "/v3/task-pods/expand")
+		.unwrap_or_else(|| panic!("missing POST /v3/task-pods/expand stderr record in:\n{stderr}"));
+	assert_eq!(typed["fields"]["code"], "stale_generation");
+	assert_eq!(
+		typed["fields"]["pod"],
+		"00000000-0000-0000-0000-000000000005"
+	);
+	assert_eq!(typed["fields"]["generation"], 7);
+	assert_eq!(
+		typed["fields"]["trace_id"],
+		"0123456789abcdef0123456789abcdef"
+	);
+}
+
+#[tokio::test]
+async fn disconnect_after_accept_and_during_write() {
+	let (addr, plane) = start(Auth::Loopback).await;
+	let mut client = TcpStream::connect(addr).await.unwrap();
+	let body = serde_json::json!({"instance":Uuid::nil(),"digest":"test"}).to_string();
+	client
+		.write_all(
+			format!(
+				"POST /v1/allocations/{}/ack HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+				Uuid::nil(),
+				body.len()
+			)
+			.as_bytes(),
+		)
+		.await
+		.unwrap();
+	timeout(Duration::from_secs(3), plane.accepted.notified())
+		.await
+		.unwrap();
+	drop(client);
+	tokio::time::sleep(Duration::from_millis(50)).await;
+	plane.release.notify_one();
+	timeout(Duration::from_secs(3), plane.done.notified())
+		.await
+		.unwrap();
+	let mut client = TcpStream::connect(addr).await.unwrap();
+	client
+		.write_all(
+			format!("GET {JOB}/artifacts/{FILE} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+		)
+		.await
+		.unwrap();
+	let mut prefix = [0; 1024];
+	client.read_exact(&mut prefix).await.unwrap();
+	assert!(prefix.starts_with(b"HTTP/1.1 200"));
+	drop(client);
+	assert!(
+		send(
+			TcpStream::connect(addr).await.unwrap(),
+			"GET /v1/health",
+			b""
+		)
+		.await
+		.starts_with("HTTP/1.1 200")
+	);
+}
+
 fn ca() -> CertifiedIssuer<'static, KeyPair> {
 	let mut params = CertificateParams::default();
 	params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -1226,6 +1489,45 @@ async fn workload_authorization_and_rotation() {
 				}
 			}
 		}
+	}
+}
+
+#[tokio::test]
+async fn app_pods_have_routes_of_their_own() {
+	let (addr, _) = start(Auth::Loopback).await;
+	let key = json!({"tenant":"acme","app":"acme.board","version":"1.0.0","package":"0"});
+	// A package is larger than the limit of other requests.
+	let package = "x".repeat(3 << 20);
+	let mut call = key.clone();
+	call["tool"] = json!("clock");
+	call["input"] = json!({});
+	call["token"] = json!("t");
+	call["seconds"] = json!(1);
+	for (path, body, answer) in [
+		("/ensure", key.to_string(), r#"{"state":"starting"}"#),
+		("/app-1/package", package, r#"{"received":true}"#),
+		("/stop", key.to_string(), r#"{"ending":1}"#),
+		(
+			"/tools/call",
+			call.to_string(),
+			r#"{"outcome":"succeeded","output":1}"#,
+		),
+	] {
+		let route = format!("POST /v3/app-pods{path}");
+		assert_eq!(exchange(addr, &route, &body).await, (200, answer.into()));
+	}
+}
+
+#[tokio::test]
+async fn bearer_is_required_even_on_localhost() {
+	let (addr, _) = start(Auth::Bearer("local-token".into())).await;
+	for (token, status) in [("wrong", 401), ("local-token", 200)] {
+		let mut stream = TcpStream::connect(addr).await.unwrap();
+		stream.write_all(format!("GET /v1/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+		let mut r = String::new();
+		stream.read_to_string(&mut r).await.unwrap();
+		assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{r}");
+		assert_eq!(status == 401, r.contains("runner_unavailable"), "{r}");
 	}
 }
 

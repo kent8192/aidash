@@ -22,6 +22,7 @@ enum Fault {
 	Forbidden,
 	Unauthorized,
 	Missing,
+	Storage,
 }
 impl Fault {
 	fn error(self) -> Error {
@@ -29,6 +30,7 @@ impl Fault {
 			Self::Forbidden => Error::ForbiddenBecause(ForbiddenReason::PolicyDenied),
 			Self::Unauthorized => Error::Unauthorized,
 			Self::Missing => Error::NotFound("definition".into()),
+			Self::Storage => Error::Internal("storage failed".into()),
 		}
 	}
 }
@@ -395,6 +397,14 @@ async fn revoked_source_identity_denies_disclosure(
 	assert!(!scope.calls.iter().any(|c| c == "source-lease"));
 }
 #[rstest]
+#[tokio::test]
+async fn source_storage_failures_propagate(mut scope: Scope, run: RunMetadata) {
+	scope.snapshot_fault = Some(Fault::Storage);
+	assert!(
+		matches!(visible(&mut scope,&run).await,Err(Error::Internal(ref message)) if message=="storage failed")
+	);
+}
+#[rstest]
 #[case("thread.read")]
 #[case("task.read")]
 #[case("task.execute")]
@@ -420,6 +430,19 @@ async fn hidden_current_definitions_deny_and_restore(
 ) {
 	scope.entry_fault = Some(fault);
 	assert!(!visible(&mut scope, &run).await.unwrap());
+	restored(&scope);
+}
+#[rstest]
+#[case(Fault::Unauthorized)]
+#[case(Fault::Storage)]
+#[tokio::test]
+async fn other_catalog_failures_keep_their_category_and_restore(
+	mut scope: Scope,
+	run: RunMetadata,
+	#[case] fault: Fault,
+) {
+	scope.entry_fault = Some(fault);
+	assert!(visible(&mut scope, &run).await.is_err());
 	restored(&scope);
 }
 #[rstest]
@@ -600,5 +623,88 @@ async fn binding_context_definitions_keep_current_reader_authority(
 			.iter()
 			.any(|call| call == "source:registry.read")
 	);
+	restored(&scope);
+}
+
+/// A Run admitted before the built-in Memory changed under its version stays
+/// readable; an altered definition does not (#2135, ADR 0202).
+#[rstest]
+#[tokio::test]
+async fn an_earlier_release_of_the_builtin_memory_stays_readable(
+	mut scope: Scope,
+	run: RunMetadata,
+) {
+	use aidash_domain::registry::bindings::memory_defaults::{MEMORY_ID, VERSION, definition};
+	let served = definition(MEMORY_ID, VERSION).unwrap().unwrap();
+	let mut saved = served.clone();
+	saved.config["context_source"]["query"] = json!("task-inputs@1");
+	scope.entry = served;
+	let pin = |scope: &mut Scope, entry: &Entry| {
+		let inspection = &mut scope.record.as_mut().unwrap().description.inspection;
+		inspection.definitions[0] = Definition {
+			entry: EntityRef {
+				id: entry.id.clone(),
+				version: entry.version.clone(),
+			},
+			kind: entry.kind.clone(),
+			digest: digest(&json!(entry)),
+			metadata: entry.clone(),
+		};
+	};
+	pin(&mut scope, &saved);
+	assert!(visible(&mut scope, &run).await.unwrap());
+
+	saved.config["policy"]["bounds"]["max_units"] = json!(63);
+	pin(&mut scope, &saved);
+	assert!(!visible(&mut scope, &run).await.unwrap());
+	restored(&scope);
+}
+
+#[rstest]
+#[tokio::test]
+async fn retired_capability_unload_definition_does_not_block_foreign_run_read(
+	mut scope: Scope,
+	run: RunMetadata,
+) {
+	let unload =
+		aidash_domain::registry::bindings::canonical_retired_capability_unload("aidash://local");
+	let unload_digest = digest(&json!(unload));
+	scope
+		.record
+		.as_mut()
+		.unwrap()
+		.description
+		.inspection
+		.definitions
+		.push(Definition {
+			entry: EntityRef {
+				id: unload.id.clone(),
+				version: unload.version.clone(),
+			},
+			kind: "tool".into(),
+			digest: unload_digest,
+			metadata: unload.clone(),
+		});
+	// Even if tool.invoke is denied for foreign disclosure, exact canonical retired unload is skipped.
+	scope.source_denied = Some("tool.invoke");
+	assert!(visible(&mut scope, &run).await.unwrap());
+	restored(&scope);
+
+	// Tampered metadata or digest must NOT bypass foreign read authorization.
+	let mut spoof = unload;
+	spoof.description.insert("en".into(), "Tampered".into());
+	let spoof_digest = digest(&json!(spoof));
+	let last = scope
+		.record
+		.as_mut()
+		.unwrap()
+		.description
+		.inspection
+		.definitions
+		.last_mut()
+		.unwrap();
+	last.metadata = spoof;
+	last.digest = spoof_digest;
+	assert!(!visible(&mut scope, &run).await.unwrap());
 	restored(&scope);
 }

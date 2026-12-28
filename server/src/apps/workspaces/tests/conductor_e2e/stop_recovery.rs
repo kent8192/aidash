@@ -1378,6 +1378,52 @@ async fn cancel_member(scenario: &Scenario, task: Uuid) {
 	assert_eq!(status, 200, "{stopped}");
 }
 
+/// Cancelling the sole holder orphans the assignment (ADR 0216).
+/// Only a new Task Plan can take the work from that stopped team.
+#[rstest::rstest]
+#[tokio::test]
+async fn cancelling_the_only_holder_restarts_work_through_the_plan(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":document().to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			call(
+				"topology_apply",
+				json!({"document":document().to_string(),"revision":1}),
+			),
+			call(
+				"task_plan_apply",
+				json!({"document":source_plan().to_string()}),
+			),
+		],
+	)
+	.await;
+	let waiting = scenario.advance_until(|r| r.recovery.team_wait).await;
+	let holder = waiting.recovery.team_tasks[0];
+	cancel_member(&scenario, holder).await;
+	let restarted = scenario
+		.advance_until(|r| {
+			r.recovery.team_wait
+				&& !r.recovery.team_tasks.is_empty()
+				&& !r.recovery.team_tasks.contains(&holder)
+		})
+		.await;
+	let applied = results(&restarted, "topology_apply");
+	assert!(
+		applied
+			.iter()
+			.any(|result| result.to_string().contains("was stopped")),
+		"{applied:?}"
+	);
+	let card = scenario.card().await;
+	assert!(card["task_plan"]["cards"]["source"].is_string(), "{card}");
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn restarting_before_the_first_ask_keeps_only_undelivered_seat_instructions(
@@ -1919,6 +1965,51 @@ async fn a_team_that_loses_its_holder_ends_its_duty_seats(
 	.await
 	.unwrap();
 	assert!(!task.status.is_terminal(), "{:?}", task.status);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn orphaned_work_with_an_empty_answer_overrides_a_done_declaration(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the scanned report."})),
+			call(
+				"task_plan_apply",
+				json!({"document":source_plan().to_string()}),
+			),
+			call(
+				"task_outcome",
+				json!({"outcome":"done","reason":"Stopped searching."}),
+			),
+			say("First draft"),
+			say("Second draft"),
+			say(r#"{"text":"","attachments":[]}"#),
+			call("task_plan_read", json!({})),
+		],
+	)
+	.await;
+	let root = scenario
+		.advance_until(|r| root_tool_result(r, "task_plan_read").is_some())
+		.await;
+	let read = root_tool_result(&root, "task_plan_read").unwrap();
+	let entry = &read["plan"]["entries"]["source"];
+	assert_eq!(entry["execution"], "failed", "{read}");
+	let holder = &entry["members"][0];
+	assert_eq!(holder["status"], "FAILED");
+	let id = serde_json::from_value(holder["task_id"].clone()).unwrap();
+	let participant = run_of(&scenario, id).await;
+	let declaration = root_tool_result(&participant, "task_outcome").unwrap();
+	assert_eq!(declaration["outcome"], "done", "{declaration}");
+	assert_eq!(holder["outcome"], "done");
+	assert_eq!(
+		holder["outcome_reason"],
+		"ended without work_return and without a final message"
+	);
+	assert_eq!(read["results"], json!([]));
 }
 
 /// A worker stops after `goal_propose` committed its change and before the call's

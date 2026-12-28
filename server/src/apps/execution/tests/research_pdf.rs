@@ -53,6 +53,17 @@ async fn the_child_extracts_lines_with_their_pages() {
 	);
 }
 
+#[rstest]
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn an_unreadable_document_fails_without_harming_the_parent() {
+	let outcome = engine()
+		.await
+		.extract(b"%PDF-1.7 not really".to_vec())
+		.await;
+	assert_eq!(outcome, Err(Failure::ExtractionFailed));
+}
+
 /// A one-page PDF whose content stream inflates to `inflated` zero bytes.
 fn decompression_bomb(inflated: usize) -> Vec<u8> {
 	let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());

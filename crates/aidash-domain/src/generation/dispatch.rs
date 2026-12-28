@@ -40,3 +40,37 @@ pub struct FinalizeInput {
 	pub usage: Usage,
 	pub result: Finalization,
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use serde_json::json;
+
+	#[test]
+	fn a_step_boundary_without_a_reuse_keeps_the_shape_older_peers_send() {
+		let boundary = StepBoundary {
+			step: 3,
+			reuses: None,
+		};
+		assert_eq!(serde_json::to_value(boundary).unwrap(), json!({"step":3}));
+		assert_eq!(
+			serde_json::from_value::<StepBoundary>(json!({"step":3})).unwrap(),
+			boundary
+		);
+	}
+
+	#[test]
+	fn a_reuse_step_names_the_reused_operation() {
+		let operation = Uuid::from_u128(7);
+		let boundary = StepBoundary {
+			step: 3,
+			reuses: Some(operation),
+		};
+		let value = serde_json::to_value(boundary).unwrap();
+		assert_eq!(value, json!({"step":3,"reuses":operation}));
+		assert_eq!(
+			serde_json::from_value::<StepBoundary>(value).unwrap(),
+			boundary
+		);
+	}
+}

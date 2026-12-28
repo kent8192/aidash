@@ -767,4 +767,38 @@ mod tests {
 		assert_ne!(digest("drafts", "Review."), digest("drafts", "Translate."));
 		assert_ne!(digest("drafts", "Review."), digest("other", "Review."));
 	}
+
+	#[rstest]
+	fn a_key_names_one_agent_or_policy() {
+		let of = |agent, policy| request(&input(agent, policy, None), Some("done"));
+		let first = of(Some("writer@1.0.0"), None);
+		assert_eq!(first, of(Some("writer@1.0.0"), None));
+		for other in [
+			of(Some("writer@1.1.0"), None),
+			of(Some("reviewer@1.0.0"), None),
+			of(None, Some("writer@1.0.0")),
+			request(&input(Some("writer@1.0.0"), None, None), Some("later")),
+		] {
+			assert_ne!(first, other);
+		}
+		assert_ne!(of(None, Some("drafts")), of(None, Some("reviews")));
+	}
+
+	#[rstest]
+	fn the_agent_reads_the_schema_its_answer_must_match() {
+		let schema = json!({"type": "object", "required": ["total"]});
+		let shown = description("Add them up.", Some(&schema));
+		assert!(shown.starts_with("Add them up.\n\n"), "{shown}");
+		assert!(shown.ends_with(&schema.to_string()), "{shown}");
+		assert_eq!(description("Add them up.", None), "Add them up.");
+	}
+
+	#[rstest]
+	#[case("QUEUED", false)]
+	#[case("ACTIVE", false)]
+	#[case("FAILED", true)]
+	#[case("EXPIRED", true)]
+	fn a_wait_ends_when_no_agent_will_come(#[case] status: &str, #[case] ended: bool) {
+		assert_eq!(generation_ended(status), ended);
+	}
 }

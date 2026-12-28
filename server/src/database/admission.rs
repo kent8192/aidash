@@ -438,4 +438,39 @@ mod tests {
 		assert_eq!(memory.snapshot().used_bytes, 0);
 		assert_eq!(admission.permits.available_permits(), all_work as usize);
 	}
+
+	#[tokio::test]
+	async fn simultaneous_memory_and_work_pool_contention_makes_progress_without_deadlock() {
+		let memory = WorkingMemoryBudget::new(8 * 1024 * 1024);
+		let spool = WorkerSpool::disabled();
+		let admission = Arc::new(StepAdmission::with_budgets(8, 1, memory.clone(), spool));
+		assert_eq!(admission.work_steps(), 2);
+		assert_eq!(admission.steps(), 2);
+
+		let first = admission.admit_for("t1", 4 * 1024 * 1024).await.unwrap();
+		let second = admission.admit_for("t2", 4 * 1024 * 1024).await.unwrap();
+
+		let mut tasks = Vec::new();
+		for i in 0..12 {
+			let admission = admission.clone();
+			let tenant = format!("t{}", i % 3);
+			tasks.push(tokio::spawn(async move {
+				let permit = admission.admit_for(&tenant, 4 * 1024 * 1024).await.unwrap();
+				tokio::task::yield_now().await;
+				drop(permit);
+			}));
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		drop(first);
+		drop(second);
+
+		tokio::time::timeout(std::time::Duration::from_secs(3), async {
+			for task in tasks {
+				task.await.unwrap();
+			}
+		})
+		.await
+		.expect("all waiters must complete under simultaneous memory and work-pool contention");
+		assert_eq!(memory.snapshot().used_bytes, 0);
+	}
 }

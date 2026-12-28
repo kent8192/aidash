@@ -2153,6 +2153,31 @@ mod tests {
 		assert!(waited.is_zero());
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn shortage_waits_only_above_the_share_and_records_elapsed_time() {
+		let (_stop, receiver) = tokio::sync::watch::channel(false);
+		let manager = Arc::new(super::TunnelManager::new(receiver));
+		let dominant = test_settings();
+		let held = Vec::from_iter((0..600).map(|_| manager.try_acquire(&dominant).unwrap()));
+		let _pressure = shortage(&manager, &dominant);
+		let pending = tokio::spawn({
+			let (manager, dominant) = (manager.clone(), dominant.clone());
+			async move { manager.acquire_watched(&dominant, || None).await.unwrap() }
+		});
+		let mut newcomer = dominant.clone();
+		newcomer.id.tenant = "new".into();
+		let (_, elapsed) = manager.acquire_watched(&newcomer, || None).await.unwrap();
+		assert!(elapsed.is_zero());
+		tokio::task::yield_now().await;
+		manager.update_pressure(Some(0.70), Some(0.70));
+		tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+		assert!(!pending.is_finished());
+		manager.update_pressure(Some(0.69), Some(0.69));
+		let (_, waited) = pending.await.unwrap();
+		assert_eq!(waited, std::time::Duration::from_secs(30));
+		drop(held);
+	}
+
 	#[tokio::test]
 	async fn a_minute_keeps_fifty_hosts_of_a_scope_apart() {
 		let (_stop, receiver) = tokio::sync::watch::channel(false);
@@ -2175,6 +2200,28 @@ mod tests {
 		assert_eq!(rest.count, 10);
 		manager.flush_tallies(&scopes).await;
 		assert_eq!(scopes.refusals().len(), 51, "a flush takes what it writes");
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_stopping_gateway_ends_every_wait_at_once() {
+		let (stop, receiver) = tokio::sync::watch::channel(false);
+		let manager = Arc::new(super::TunnelManager::new(receiver));
+		let one = test_settings();
+		let _held = manager.try_acquire(&one).unwrap();
+		let _pressure = shortage(&manager, &one);
+		let waiting = tokio::spawn({
+			let manager = manager.clone();
+			let one = one.clone();
+			async move { manager.acquire_watched(&one, || None).await.err() }
+		});
+		tokio::task::yield_now().await;
+		let started = tokio::time::Instant::now();
+		stop.send(true).unwrap();
+		assert_eq!(
+			waiting.await.unwrap(),
+			Some((hyper::StatusCode::SERVICE_UNAVAILABLE, "egress_stopping"))
+		);
+		assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -2303,6 +2350,12 @@ mod tests {
 			super::RECLAIMED,
 			"a reclaimed tunnel is not a transfer failure"
 		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn an_idle_tunnel_stays_open_while_nobody_waits() {
+		let (finished, _) = idle_tunnel(false).await;
+		assert!(!finished);
 	}
 
 	/// Counts `resolve` calls and refuses once revoked.
@@ -2469,6 +2522,42 @@ mod tests {
 		) -> aidash_application::Result<()> {
 			self.0.notify_many_hosts(id, hosts).await
 		}
+	}
+	#[tokio::test(start_paused = true)]
+	async fn shutdown_interrupts_a_stalled_authority_check() {
+		let settings = test_settings();
+		let scopes = Arc::new(StalledChecks(
+			Arc::new(MemoryScopes::new("token".into(), settings.clone())),
+			std::sync::atomic::AtomicUsize::new(0),
+		));
+		let (_client, gateway_client) = tokio::io::duplex(64);
+		let (gateway_server, _server) = tokio::io::duplex(64);
+		let (stop, receiver) = tokio::sync::watch::channel(false);
+		let task = tokio::spawn(super::tunnel_controlled(
+			gateway_client,
+			gateway_server,
+			scopes,
+			settings,
+			"token".into(),
+			"registry.npmjs.org".into(),
+			super::TunnelReports::default(),
+			receiver,
+		));
+		tokio::task::yield_now().await;
+		tokio::time::advance(std::time::Duration::from_secs(5)).await;
+		tokio::task::yield_now().await;
+		stop.send(true).unwrap();
+		let result = tokio::time::timeout(std::time::Duration::from_secs(1), task)
+			.await
+			.expect("shutdown must not wait for the authority")
+			.unwrap();
+		assert!(
+			result
+				.2
+				.unwrap_err()
+				.to_string()
+				.contains("egress_shutdown")
+		);
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -2763,6 +2852,144 @@ mod tests {
 		assert_eq!(result.0, 3);
 		assert_eq!(result.1, 3);
 		assert!(result.2.is_err());
+	}
+
+	#[tokio::test]
+	async fn public_ipv6_literal_is_resolved_without_brackets() {
+		let url = url::Url::parse("https://[2606:4700:4700::1111]/").unwrap();
+		let addresses = super::public_addresses(url.host_str().unwrap(), 443)
+			.await
+			.unwrap();
+		assert_eq!(
+			addresses,
+			vec!["[2606:4700:4700::1111]:443".parse().unwrap()]
+		);
+	}
+
+	#[tokio::test]
+	async fn a_lingering_upload_releases_its_tunnel_capacity() {
+		let mut settings = test_settings();
+		settings.allowed_hosts.hosts = vec!["127.0.0.1".into()];
+
+		let scopes = Arc::new(MemoryScopes::new("token".into(), settings));
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let (stop, receiver) = tokio::sync::watch::channel(false);
+		let server = tokio::spawn(super::super::serve_with_scopes(
+			listener,
+			scopes,
+			Default::default(),
+			receiver,
+		));
+		let mut first = tokio::net::TcpStream::connect(address).await.unwrap();
+		first.write_all(b"POST http://127.0.0.1/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Authorization: Bearer token\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n").await.unwrap();
+		let mut answer = Vec::new();
+		tokio::time::timeout(
+			std::time::Duration::from_secs(3),
+			first.read_to_end(&mut answer),
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		assert!(String::from_utf8_lossy(&answer).contains("egress_destination_forbidden"));
+		let mut second = tokio::net::TcpStream::connect(address).await.unwrap();
+		second.write_all(b"GET http://127.0.0.1/ HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Authorization: Bearer token\r\nConnection: close\r\n\r\n").await.unwrap();
+		let mut answer = Vec::new();
+		tokio::time::timeout(
+			std::time::Duration::from_secs(3),
+			second.read_to_end(&mut answer),
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		assert!(
+			String::from_utf8_lossy(&answer).contains("egress_destination_forbidden"),
+			"{}",
+			String::from_utf8_lossy(&answer)
+		);
+		drop(first);
+		stop.send(true).unwrap();
+		server.await.unwrap().unwrap();
+	}
+
+	#[tokio::test]
+	async fn host_and_external_service_memory_refusals_are_returned_and_counted() {
+		use hyper_util::rt::TokioIo;
+
+		let scope = settings_allowing_any_host();
+		let scopes = Arc::new(MemoryScopes::new("token".into(), scope.clone()));
+		let (_stop, receiver) = tokio::sync::watch::channel(false);
+		let manager = Arc::new(super::TunnelManager::new(receiver));
+		let _held = manager.try_acquire(&scope).unwrap();
+		let _pressure = shortage(&manager, &scope);
+		manager.update_pressure(Some(0.60), Some(0.81));
+
+		for (target, service) in [
+			("registry.npmjs.org", false),
+			(aidash_domain::egress::SERVICES_HOST, true),
+		] {
+			let (mut client, gateway) = tokio::io::duplex(1024);
+			let scopes = scopes.clone();
+			let manager = manager.clone();
+			let authority = hyper::service::service_fn(move |request| {
+				let scopes = scopes.clone();
+				let manager = manager.clone();
+				async move {
+					let settings = Arc::new(Default::default());
+					let lease = Arc::new(std::sync::Mutex::new(None));
+					let response = if service {
+						super::super::forward_service(
+							request,
+							reqwest::Client::new(),
+							reqwest::Client::new(),
+							scopes,
+							manager,
+							settings,
+							lease,
+						)
+						.await
+					} else {
+						super::forward(
+							request,
+							scopes,
+							manager,
+							&settings,
+							lease,
+							super::public_addresses,
+						)
+						.await
+					};
+					Ok::<_, std::convert::Infallible>(response)
+				}
+			});
+			let server = tokio::spawn(async move {
+				hyper::server::conn::http1::Builder::new()
+					.keep_alive(false)
+					.serve_connection(TokioIo::new(gateway), authority)
+					.await
+					.unwrap();
+			});
+			client.write_all(format!("GET http://{target}/package HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Bearer token\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+			let mut response = String::new();
+			tokio::time::timeout(
+				std::time::Duration::from_secs(2),
+				client.read_to_string(&mut response),
+			)
+			.await
+			.expect("an over-share connection must not queue under memory pressure")
+			.unwrap();
+			assert!(response.starts_with("HTTP/1.1 503"));
+			assert!(response.contains("egress_fair_share"));
+			server.await.unwrap();
+		}
+		manager.flush_tallies(&*scopes).await;
+		let tallies = scopes.refusals();
+		for host in ["registry.npmjs.org", aidash_domain::egress::SERVICES_HOST] {
+			assert!(tallies.iter().any(|tally| {
+				tally.host == host && tally.reason == "egress_fair_share" && tally.count == 1
+			}));
+		}
+		assert!(scopes.records().is_empty());
 	}
 
 	#[tokio::test]
@@ -3318,7 +3545,6 @@ mod tests {
 	async fn interrupted_close_delimited_http_response_does_not_end_cleanly() {
 		exercise_close_delimited_response(true).await;
 	}
-
 	#[tokio::test]
 	async fn complete_close_delimited_http_response_ends_cleanly() {
 		exercise_close_delimited_response(false).await;
@@ -3438,7 +3664,6 @@ mod tests {
 	async fn shutdown_drains_upgraded_tunnel_and_persists_usage_and_record() {
 		exercise_tunnel_termination(false).await;
 	}
-
 	#[tokio::test]
 	async fn aborted_tunnel_records_live_counters_and_interruption() {
 		exercise_tunnel_termination(true).await;
@@ -3671,27 +3896,6 @@ mod tests {
 		assert_eq!(records[0].sent_bytes, 5);
 		assert_eq!(records[0].received_bytes, 5);
 		assert_eq!(records[0].outcome, "completed");
-	}
-
-	#[tokio::test]
-	async fn a_failed_name_lookup_leaves_its_cause_without_the_host() {
-		let observed = super::super::tests::Observed::start();
-		let mut settings = test_settings();
-		settings.allowed_hosts.hosts = vec![HOST.into()];
-		let scopes = Arc::new(MemoryScopes::new(CREDENTIAL.into(), settings));
-		let response = proxy_response(
-			scopes.clone(),
-			format!(
-				"CONNECT {HOST}:443 HTTP/1.1\r\nHost: {HOST}:443\r\nProxy-Authorization: Bearer {CREDENTIAL}\r\nConnection: close\r\n\r\n"
-			),
-		)
-		.await;
-		assert!(response.contains("egress_dns_failed"), "{response}");
-		assert_eq!(scopes.records()[0].outcome, "dns_error");
-		let logs = observed.logs();
-		assert_eq!(lines_at(&logs, "WARN", "dns").len(), 1, "{logs}");
-		assert_private(&logs);
-		assert_eq!(observed.count(&failures("dns")), 1);
 	}
 
 	/// A store that fails the chosen calls, repeating what it was given in the
@@ -4025,6 +4229,141 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn only_waiters_dropped_before_shutdown_are_counted_as_client_closed() {
+		let (stop, manager) = manager();
+		let settings = test_settings();
+		let scopes = MemoryScopes::new(CREDENTIAL.into(), settings.clone());
+		let waiting = || super::PendingTally {
+			manager: manager.clone(),
+			scope: settings.id.clone(),
+			host: HOST.into(),
+			armed: true,
+		};
+		let client_closed = waiting();
+		let shutdown_aborted = waiting();
+		drop(client_closed);
+		stop.send(true).unwrap();
+		drop(shutdown_aborted);
+		manager.flush_tallies(&scopes).await;
+		let tallies = scopes.refusals();
+		assert_eq!(tallies.len(), 1);
+		assert_eq!(tallies[0].reason, "egress_client_closed");
+		assert_eq!(tallies[0].count, 1);
+	}
+
+	#[tokio::test]
+	async fn an_upstream_closing_without_a_response_leaves_the_cause_of_the_request() {
+		let observed = super::super::tests::Observed::start();
+		let settings = test_settings();
+		let scopes = Arc::new(MemoryScopes::new(CREDENTIAL.into(), settings.clone()));
+		let (_stop, manager) = manager();
+		let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = upstream.local_addr().unwrap();
+		let upstream_task = tokio::spawn(async move {
+			let (mut socket, _) = upstream.accept().await.unwrap();
+			let mut request = [0; 4096];
+			let _ = socket.read(&mut request).await.unwrap();
+		});
+		let response = forward_once(&manager, scopes.clone(), &settings, vec![address]).await;
+		assert!(response.contains("egress_upstream_failed"), "{response}");
+		upstream_task.await.unwrap();
+		manager.drain().await;
+		let records = scopes.records();
+		assert_eq!(records.len(), 1);
+		assert_eq!(records[0].error.as_deref(), Some("egress_upstream_failed"));
+		let logs = observed.logs();
+		assert_eq!(lines_at(&logs, "WARN", "request").len(), 1, "{logs}");
+		assert!(logs.contains("closed"), "{logs}");
+		assert_private(&logs);
+		assert_eq!(observed.count(&failures("request")), 1);
+	}
+
+	#[tokio::test]
+	async fn a_failed_upgrade_leaves_its_cause() {
+		use hyper::service::service_fn;
+		use std::convert::Infallible;
+		let observed = super::super::tests::Observed::start();
+		let settings = test_settings();
+		let scopes = Arc::new(MemoryScopes::new(CREDENTIAL.into(), settings.clone()));
+		let (_stop, manager) = manager();
+		let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let upstream_address = upstream.local_addr().unwrap();
+		let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = gateway.local_addr().unwrap();
+		let (service_manager, service_scopes) = (manager.clone(), scopes.clone());
+		let served = tokio::spawn(async move {
+			let (socket, _) = gateway.accept().await.unwrap();
+			let service = service_fn(move |request| {
+				let manager = service_manager.clone();
+				let scopes = service_scopes.clone();
+				let settings = settings.clone();
+				async move {
+					let scopes: Arc<dyn EgressScopes> = scopes;
+					let mut audit = audit_for(&manager, scopes.clone(), &settings);
+					audit.started_record = true;
+					let permit = Arc::new(manager.try_acquire(&settings).unwrap());
+					let upstream = tokio::net::TcpStream::connect(upstream_address)
+						.await
+						.unwrap();
+					let result = super::connect_tunnel(
+						request,
+						upstream,
+						scopes,
+						settings,
+						CREDENTIAL.into(),
+						audit,
+						permit,
+						manager,
+					)
+					.await;
+					Ok::<_, Infallible>(result)
+				}
+			});
+			let _ = hyper::server::conn::http1::Builder::new()
+				.serve_connection(hyper_util::rt::TokioIo::new(socket), service)
+				.with_upgrades()
+				.await;
+		});
+		let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+		// A plain request never upgrades, so the wait for it fails when the
+		// connection ends.
+		client
+			.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+			.await
+			.unwrap();
+		let mut response = Vec::new();
+		let _ = client.read_to_end(&mut response).await;
+		served.await.unwrap();
+		manager.drain().await;
+		assert_eq!(scopes.records()[0].outcome, "upgrade_failed");
+		let logs = observed.logs();
+		assert_eq!(lines_at(&logs, "WARN", "upgrade").len(), 1, "{logs}");
+		assert_private(&logs);
+		assert_eq!(observed.count(&failures("upgrade")), 1);
+	}
+
+	#[tokio::test]
+	async fn a_failed_name_lookup_leaves_its_cause_without_the_host() {
+		let observed = super::super::tests::Observed::start();
+		let mut settings = test_settings();
+		settings.allowed_hosts.hosts = vec![HOST.into()];
+		let scopes = Arc::new(MemoryScopes::new(CREDENTIAL.into(), settings));
+		let response = proxy_response(
+			scopes.clone(),
+			format!(
+				"CONNECT {HOST}:443 HTTP/1.1\r\nHost: {HOST}:443\r\nProxy-Authorization: Bearer {CREDENTIAL}\r\nConnection: close\r\n\r\n"
+			),
+		)
+		.await;
+		assert!(response.contains("egress_dns_failed"), "{response}");
+		assert_eq!(scopes.records()[0].outcome, "dns_error");
+		let logs = observed.logs();
+		assert_eq!(lines_at(&logs, "WARN", "dns").len(), 1, "{logs}");
+		assert_private(&logs);
+		assert_eq!(observed.count(&failures("dns")), 1);
+	}
+
+	#[tokio::test]
 	async fn connections_through_one_listener_share_one_thinned_line() {
 		let observed = super::super::tests::Observed::start();
 		let mut settings = test_settings();
@@ -4088,6 +4427,31 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn revoked_credentials_are_observable_without_a_connection_record() {
+		let observed = super::super::tests::Observed::start();
+		let mut scopes = FaultyScopes::new(&test_settings());
+		scopes.credential_revoked = true;
+		let scopes = Arc::new(scopes);
+		let response = proxy_response(
+			scopes.clone(),
+			format!("CONNECT {HOST}:443 HTTP/1.1\r\nHost: {HOST}:443\r\nProxy-Authorization: Bearer {CREDENTIAL}\r\nConnection: close\r\n\r\n"),
+		).await;
+		assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+		assert_eq!(
+			observed.count(r#"aidash_egress_refused_total{reason="egress_forbidden"}"#),
+			1
+		);
+		let logs = observed.logs();
+		assert_eq!(
+			lines_at(&logs, "WARN", "admission_forbidden").len(),
+			1,
+			"{logs}"
+		);
+		assert_private(&logs);
+		assert!(scopes.memory.records().is_empty());
+	}
+
+	#[tokio::test]
 	async fn refusals_before_a_record_exists_are_counted_by_reason() {
 		let observed = super::super::tests::Observed::start();
 		let scopes = Arc::new(MemoryScopes::new(CREDENTIAL.into(), test_settings()));
@@ -4134,6 +4498,67 @@ mod tests {
 			observed.count(r#"aidash_egress_refused_total{reason="egress_audit_unavailable"}"#),
 			1
 		);
+	}
+
+	#[tokio::test]
+	async fn the_start_record_is_unsettled() {
+		let settings = test_settings();
+		let scopes = Arc::new(MemoryScopes::new(CREDENTIAL.into(), settings.clone()));
+		let (_stop, manager) = manager();
+		let mut audit = audit_for(&manager, scopes.clone(), &settings);
+		assert!(audit.start().await);
+		assert_eq!(scopes.records()[0].outcome, "unsettled");
+		audit.finished = true;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn the_log_is_thinned_per_kind_and_reports_the_number_since_its_last_line() {
+		let log = super::FailureLog::default();
+		assert_eq!(log.due("connect"), Some(1));
+		assert_eq!(log.due("connect"), None);
+		assert_eq!(log.due("connect"), None);
+		assert_eq!(log.due("dns"), Some(1), "one kind must not hide another");
+		tokio::time::advance(std::time::Duration::from_secs(10)).await;
+		assert_eq!(log.due("connect"), Some(3));
+		assert_eq!(log.due("connect"), None);
+	}
+
+	#[tokio::test]
+	async fn only_an_end_with_no_named_code_counts_as_a_transfer_failure() {
+		let observed = super::super::tests::Observed::start();
+		let report = super::FailureReport {
+			host: HOST.into(),
+			..Default::default()
+		};
+		let failed = |text: &str| Err(std::io::Error::other(text.to_owned()));
+		assert_eq!(super::tunnel_ended(&report, &Ok(())), "completed");
+		assert_eq!(
+			super::tunnel_ended(&report, &failed("egress_idle_timeout")),
+			"egress_idle_timeout"
+		);
+		assert_eq!(
+			super::tunnel_ended(&report, &failed(super::CLIENT_CLOSED)),
+			super::CLIENT_CLOSED
+		);
+		assert_eq!(observed.count(&failures("transfer")), 0);
+		assert_eq!(
+			super::tunnel_ended(&report, &failed(&format!("reset by {HOST}"))),
+			"interrupted"
+		);
+		assert_eq!(observed.count(&failures("transfer")), 1);
+		assert_eq!(
+			super::tunnel_ended(
+				&report,
+				&failed("egress_authority_unavailable: the check timed out")
+			),
+			"egress_authority_unavailable"
+		);
+		assert_eq!(observed.count(&failures("transfer")), 1);
+		let logs = observed.logs();
+		assert!(logs.contains("reset by [host]"), "{logs}");
+		assert_eq!(lines_at(&logs, "ERROR", "authority").len(), 1, "{logs}");
+		assert!(logs.contains("the check timed out"), "{logs}");
+		assert_private(&logs);
 	}
 
 	/// Closing with linger 0 sends a reset rather than a normal close.
@@ -4314,6 +4739,47 @@ mod tests {
 		(received, task.await.unwrap().2)
 	}
 
+	/// A debit slower than the monitor's five-second check is a slow store, not
+	/// a refusal: the bytes wait for it and then move (#909).
+	#[tokio::test(start_paused = true)]
+	async fn a_slow_debit_holds_the_bytes_instead_of_closing_the_connection() {
+		let observed = super::super::tests::Observed::start();
+		let settings = settings_allowing_any_host();
+		let mut scopes = FaultyScopes::new(&settings);
+		scopes.debit_delay = std::time::Duration::from_secs(12);
+		let (received, result) = hello_through(settings, scopes, Default::default()).await;
+		assert_eq!(&received, b"hello");
+		assert!(
+			!result
+				.as_ref()
+				.is_err_and(|error| error.to_string().contains("egress_")),
+			"{result:?}"
+		);
+		assert_eq!(observed.count("aidash_egress_debit_retries_total"), 0);
+	}
+
+	/// A debit the store fails to answer a few times is tried again, and the
+	/// connection goes on once the store answers (#909).
+	#[tokio::test(start_paused = true)]
+	async fn a_debit_the_store_fails_for_a_while_is_tried_again() {
+		let observed = super::super::tests::Observed::start();
+		let settings = settings_allowing_any_host();
+		let scopes = FaultyScopes::new(&settings);
+		scopes.debit_failures.store(4, Ordering::SeqCst);
+		let targets = scopes.debit_targets.clone();
+		let (received, result) = hello_through(settings, scopes, Default::default()).await;
+		assert_eq!(&received, b"hello");
+		assert!(
+			!result
+				.as_ref()
+				.is_err_and(|error| error.to_string().contains("egress_")),
+			"{result:?}"
+		);
+		assert_eq!(observed.count("aidash_egress_debit_retries_total"), 4);
+		let targets = targets.lock().unwrap();
+		assert_eq!(targets.as_slice(), &[targets[0]; 5]);
+	}
+
 	/// Sends `hello` through the only tunnel its Scratch Space may hold while
 	/// another connection of that Space waits for the slot, so the tunnel makes
 	/// way once it has been quiet for [`super::RECLAIM_IDLE`]. Returns what the
@@ -4351,6 +4817,31 @@ mod tests {
 		(received, result)
 	}
 
+	/// A debit the store is slow to answer keeps its tunnel busy: the tunnel
+	/// does not make way for a waiting connection of its Space, and the bytes
+	/// move once the store answers (#909 decision 2).
+	#[tokio::test(start_paused = true)]
+	async fn a_slow_debit_is_not_an_idle_tunnel_to_reclaim() {
+		let observed = super::super::tests::Observed::start();
+		let (received, result) = hello_while_its_space_waits(|scopes| {
+			// A multiple of the reclaim check, so the debit ends on one of its
+			// ticks.
+			scopes.debit_delay = std::time::Duration::from_secs(6);
+		})
+		.await;
+		assert_eq!(&received, b"hello");
+		assert!(
+			!result
+				.as_ref()
+				.is_err_and(|error| error.to_string().contains("egress_")),
+			"{result:?}"
+		);
+		assert_eq!(
+			observed.count("aidash_egress_host_connection_reclaimed_total"),
+			0
+		);
+	}
+
 	/// The pauses between debits the store did not answer are part of the
 	/// debit, not quiet on the tunnel (#909 decision 2).
 	#[tokio::test(start_paused = true)]
@@ -4372,6 +4863,39 @@ mod tests {
 			observed.count("aidash_egress_host_connection_reclaimed_total"),
 			0
 		);
+	}
+
+	/// A tunnel that crosses UTC midnight refunds the day before it, and that
+	/// refund is the same store failure as the one that ends a tunnel.
+	#[tokio::test]
+	async fn a_refund_that_fails_when_the_day_rolls_is_named_and_counted() {
+		let observed = super::super::tests::Observed::start();
+		let settings = test_settings();
+		let mut scopes = FaultyScopes::new(&settings);
+		scopes.refund_fails = true;
+		let report = report_for(HOST);
+		let mut batch = super::Batch::new(
+			Arc::new(scopes),
+			settings,
+			aidash_application::egress::Direction::Sent,
+			report.clone(),
+		);
+		batch.day = batch.day.pred_opt().unwrap();
+		batch.remaining = 10;
+		let result = batch.charge(1).await;
+		// The day's unused bytes stay counted, and the connection goes on (#909).
+		assert!(result.is_ok(), "{result:?}");
+		assert_eq!(batch.day, chrono::Utc::now().date_naive());
+		assert_eq!(observed.count(&failures("transfer")), 0);
+		assert_eq!(
+			observed.count(
+				r#"aidash_egress_settle_failures_total{stage="refund",outcome="abandoned"}"#
+			),
+			1
+		);
+		let logs = observed.logs();
+		assert_eq!(lines_at(&logs, "ERROR", "refund").len(), 1, "{logs}");
+		assert!(logs.contains("pool timed out refunding"), "{logs}");
 	}
 
 	fn record(settings: &ScopeSettings) -> aidash_application::egress::ConnectionRecord {
@@ -4426,6 +4950,79 @@ mod tests {
 		assert!(observed.count(RETRIED) > 0);
 		assert_eq!(observed.count(ABANDONED), 0);
 		assert!(!observed.logs().contains("ERROR"), "{}", observed.logs());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn the_final_record_gives_up_after_about_a_minute_and_says_why() {
+		let observed = super::super::tests::Observed::start();
+		let settings = test_settings();
+		let mut scopes = FaultyScopes::new(&settings);
+		scopes.record_fails = Box::new(|_| true);
+		let began = tokio::time::Instant::now();
+		let (_stop, receiver) = tokio::sync::watch::channel(false);
+		super::settle_record(
+			Arc::new(scopes),
+			record(&settings),
+			receiver,
+			report_for(HOST),
+		)
+		.await;
+		assert!(began.elapsed() >= std::time::Duration::from_secs(60));
+		assert!(began.elapsed() < std::time::Duration::from_secs(80));
+		assert_eq!(observed.count(ABANDONED), 1);
+		let logs = observed.logs();
+		assert_eq!(lines_at(&logs, "ERROR", "final_record").len(), 1, "{logs}");
+		assert!(logs.contains("pool timed out recording [host]"), "{logs}");
+		assert_private(&logs);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_stop_during_the_wait_leaves_one_more_attempt() {
+		let observed = super::super::tests::Observed::start();
+		let settings = test_settings();
+		let mut scopes = FaultyScopes::new(&settings);
+		let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let counted = attempts.clone();
+		scopes.record_fails = Box::new(move |_| {
+			counted.fetch_add(1, Ordering::SeqCst);
+			true
+		});
+		let (stop, receiver) = tokio::sync::watch::channel(false);
+		let began = tokio::time::Instant::now();
+		let task = tokio::spawn(super::settle_record(
+			Arc::new(scopes),
+			record(&settings),
+			receiver,
+			report_for(HOST),
+		));
+		tokio::task::yield_now().await;
+		assert_eq!(attempts.load(Ordering::SeqCst), 1);
+		stop.send(true).unwrap();
+		task.await.unwrap();
+		assert_eq!(attempts.load(Ordering::SeqCst), 2);
+		assert!(began.elapsed() < std::time::Duration::from_secs(1));
+		assert_eq!(observed.count(ABANDONED), 1);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_process_already_stopping_bounds_its_one_attempt() {
+		let observed = super::super::tests::Observed::start();
+		let settings = test_settings();
+		let mut scopes = FaultyScopes::new(&settings);
+		scopes.record_hangs = true;
+		let (stop, receiver) = tokio::sync::watch::channel(false);
+		stop.send(true).unwrap();
+		let began = tokio::time::Instant::now();
+		super::settle_record(
+			Arc::new(scopes),
+			record(&settings),
+			receiver,
+			report_for(HOST),
+		)
+		.await;
+		assert_eq!(began.elapsed(), super::STOPPING_ATTEMPT);
+		assert_eq!(observed.count(ABANDONED), 1);
+		assert!(observed.logs().contains("attempt timed out"));
 	}
 
 	#[tokio::test]

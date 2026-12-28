@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   NoticeStore,
   NOTICE_INTERVAL,
+  NOTICE_HISTORY_LIMIT,
   storedWatermarks,
   taskEventScope,
 } from "../src/notifications/model.ts";
@@ -27,6 +28,25 @@ function frame(entries, scopes = ["home:one"]) {
   return { entries, scopes };
 }
 
+test("initial pending requests remain reachable without announcing history", () => {
+  const store = new NoticeStore();
+  store.observe(frame([entry("old", "input"), entry("done", "completed")]));
+  assert.equal(store.getSnapshot().pending.length, 1);
+  assert.deepEqual(store.takeBatch(100), []);
+  assert.equal(store.getSnapshot().recent.length, 0);
+});
+test("a newly observed completion event for an older task announces only once", () => {
+  const store = new NoticeStore();
+  const completed = { ...entry("old-task", "completed"), eventId: "event-1" };
+  store.observe(frame([]));
+  store.observe(frame([completed]));
+  assert.equal(store.takeBatch(0).length, 1);
+  store.observe(frame([completed]));
+  assert.equal(store.takeBatch(NOTICE_INTERVAL).length, 0);
+  const initial = new NoticeStore();
+  initial.observe(frame([completed]));
+  assert.equal(initial.takeBatch(0).length, 0);
+});
 test("a recovered task can fail again without reannouncing replayed failures", () => {
   const store = new NoticeStore();
   const failed = (revision, eventId) => ({
@@ -47,6 +67,35 @@ test("a recovered task can fail again without reannouncing replayed failures", (
   store.observe(frame([entry("task", null, "home:one", "3:OPEN")]));
   store.observe(frame([failed(2, "failure-2")]));
   assert.equal(store.takeBatch(3 * NOTICE_INTERVAL).length, 0);
+});
+test("new inputs deduplicate across polls, missing rows and reconnects", () => {
+  const store = new NoticeStore();
+  store.observe(frame([]));
+  store.observe(frame([entry("new", "approval")]));
+  assert.equal(store.takeBatch(100).length, 1);
+  store.observe(frame([]));
+  store.observe(null);
+  store.observe(frame([entry("new", "approval")]));
+  assert.deepEqual(store.takeBatch(100 + NOTICE_INTERVAL), []);
+});
+test("only observed terminal transitions announce, including failure recovery", () => {
+  const store = new NoticeStore();
+  store.observe(frame([entry("task", null, "home:one", "RUNNING")]));
+  store.observe(
+    frame([
+      entry("task", null, "home:one", "THINKING"),
+      entry("loaded-history", "completed"),
+    ]),
+  );
+  assert.deepEqual(store.takeBatch(0), []);
+  store.observe(frame([entry("task", "failed")]));
+  assert.equal(store.takeBatch(0)[0].kind, "failed");
+  store.observe(
+    frame([entry("task", "failed", "home:one", "revision-changed")]),
+  );
+  assert.deepEqual(store.takeBatch(NOTICE_INTERVAL), []);
+  store.observe(frame([entry("task", "completed")]));
+  assert.equal(store.takeBatch(NOTICE_INTERVAL)[0].kind, "completed");
 });
 for (const kind of ["completed", "failed"]) {
   test(`${kind} revisions retain history, queued toast and unread identity`, () => {
@@ -118,6 +167,80 @@ for (const kind of ["completed", "failed"]) {
     assert.equal(store.getCurrent(queued.id), undefined);
   });
 }
+test("bursts are grouped and a second announcement waits for the global interval", () => {
+  const store = new NoticeStore();
+  store.observe(frame([]));
+  store.observe(frame([entry("one", "input"), entry("two", "approval")]));
+  assert.equal(store.takeBatch(10).length, 2);
+  store.observe(
+    frame([
+      entry("one", "input"),
+      entry("two", "approval"),
+      entry("three", "input"),
+    ]),
+  );
+  assert.deepEqual(store.takeBatch(100), []);
+  assert.equal(store.delay(100), NOTICE_INTERVAL - 90);
+  assert.equal(store.takeBatch(10 + NOTICE_INTERVAL).length, 1);
+});
+test("resolved and revoked resources are removed before a queued toast can open them", () => {
+  const store = new NoticeStore();
+  store.observe(frame([]));
+  store.observe(frame([entry("new", "input")]));
+  const id = store.getSnapshot().pending[0].id;
+  store.observe(frame([entry("new", null)]));
+  assert.equal(store.getCurrent(id), undefined);
+  assert.deepEqual(store.takeBatch(100), []);
+  assert.equal(store.getSnapshot().pending.length, 0);
+  store.observe(frame([entry("later", "approval")]));
+  store.observe(frame([], []));
+  assert.deepEqual(store.takeBatch(100), []);
+  assert.deepEqual(store.getSnapshot(), {
+    pending: [],
+    recent: [],
+    unread: false,
+  });
+});
+test("newly granted and re-granted scopes seed quietly", () => {
+  const store = new NoticeStore();
+  store.observe(frame([]));
+  const extra = entry("old", "input", "remote:two");
+  store.observe(frame([extra], ["home:one", "remote:two"]));
+  assert.deepEqual(store.takeBatch(100), []);
+  assert.equal(store.getSnapshot().pending.length, 1);
+  store.observe(frame([]));
+  store.observe(frame([extra], ["home:one", "remote:two"]));
+  assert.deepEqual(store.takeBatch(100), []);
+});
+test("opening the center clears unread state and cancels redundant queued announcements", () => {
+  const store = new NoticeStore();
+  store.observe(frame([]));
+  store.observe(frame([entry("new", "input")]));
+  assert.equal(store.getSnapshot().unread, true);
+  store.markRead();
+  assert.equal(store.getSnapshot().unread, false);
+  assert.equal(store.getSnapshot().pending.length, 1);
+  assert.deepEqual(store.takeBatch(100), []);
+});
+test("visiting one notice acknowledges it while retaining other queued updates", () => {
+  const store = new NoticeStore();
+  store.observe(frame([entry("task", null)]));
+  store.observe(
+    frame([entry("task", "completed"), entry("question", "input")]),
+  );
+  const completed = store
+    .getSnapshot()
+    .recent.find((item) => item.kind === "completed");
+  store.markRead(completed.id);
+  assert.equal(store.getSnapshot().unread, true);
+  assert.deepEqual(
+    store.takeBatch(100).map((item) => item.key),
+    ["home:one:question"],
+  );
+  store.markRead(store.getSnapshot().pending[0].id);
+  assert.equal(store.getSnapshot().unread, false);
+  assert.equal(store.getSnapshot().pending.length, 1);
+});
 test("node identity keeps colliding request IDs distinct", () => {
   const store = new NoticeStore();
   const scopes = ["home:one", "remote:one"];
@@ -135,6 +258,38 @@ test("node identity keeps colliding request IDs distinct", () => {
     "home",
     "remote",
   ]);
+});
+test("history is bounded while every pending request remains reachable", () => {
+  const store = new NoticeStore();
+  const tasks = Array.from({ length: 75 }, (_, index) =>
+    entry(`task-${index}`),
+  );
+  store.observe(frame(tasks));
+  const completed = tasks.map((task) => ({ ...task, kind: "completed" }));
+  store.observe(frame(completed));
+  const history = store.getSnapshot().recent;
+  assert.equal(history.length, NOTICE_HISTORY_LIMIT);
+  const requests = Array.from({ length: 75 }, (_, index) =>
+    entry(`request-${index}`, "input"),
+  );
+  store.observe(frame([...completed, ...requests]));
+  assert.deepEqual(store.getSnapshot().recent, history);
+  assert.equal(store.getSnapshot().pending.length, 75);
+  assert.equal(store.takeBatch(100).length, 150);
+});
+
+test("a capability approval stays in the pending view after its toast", () => {
+  const store = new NoticeStore();
+  store.observe(frame([]));
+  const approval = {
+    ...entry("grant", "capability"),
+    target: { kind: "approval", node: "home", id: "grant", thread: "one" },
+  };
+  store.observe(frame([approval]));
+  assert.deepEqual(
+    store.view.pending.map((item) => item.target.kind),
+    ["approval"],
+  );
 });
 
 test("connection notifications carry the complete resource and consent scopes into Connect", async () => {
@@ -241,6 +396,44 @@ test("a scheduled Run's completion reaches the bell without a toast, its failure
     "loud",
     "quiet",
   ]);
+});
+
+test("an invitation approval is announced to an administrator once", () => {
+  const store = new NoticeStore();
+  const scope = "tenant:team";
+  store.observe(frame([], [scope]));
+  const approval = {
+    ...entry("invitation-1", "completed", scope),
+    target: {
+      kind: "administration",
+      node: "home",
+      id: "invitation-1",
+      thread: "",
+    },
+  };
+  store.observe(frame([approval], [scope]));
+  assert.equal(store.takeBatch(0).length, 1);
+  assert.equal(store.getSnapshot().recent.length, 1);
+  store.observe(frame([approval], [scope]));
+  assert.deepEqual(store.takeBatch(NOTICE_INTERVAL), []);
+});
+
+test("an existing invitation approval remains visible after a notification center loads", () => {
+  const store = new NoticeStore();
+  const scope = "tenant:team";
+  const approval = {
+    ...entry("old-invitation", "joined", scope),
+    target: {
+      kind: "administration",
+      node: "home",
+      id: "old-invitation",
+      thread: "",
+    },
+  };
+  store.observe(frame([approval], [scope]));
+  assert.equal(store.getSnapshot().recent.length, 1);
+  assert.equal(store.getSnapshot().unread, true);
+  assert.deepEqual(store.takeBatch(0), []);
 });
 
 function join(id, occurredAt, scope = "tenant:team") {
@@ -414,6 +607,18 @@ test("an app notice marks unread only when not quiet on initial load and polls",
   assert.deepEqual(
     polled.takeBatch(0).map((item) => item.target.id),
     ["unread-poll"],
+  );
+});
+
+test("a quiet task completion marks the bell unread without toasting", () => {
+  const store = new NoticeStore();
+  store.observe(frame([entry("duty-task", null, "home:one", "RUNNING")]));
+  store.observe(frame([{ ...entry("duty-task", "completed"), quiet: true }]));
+  assert.deepEqual(store.takeBatch(0), []);
+  assert.equal(store.getSnapshot().unread, true);
+  assert.deepEqual(
+    store.getSnapshot().recent.map((item) => item.target.id),
+    ["duty-task"],
   );
 });
 

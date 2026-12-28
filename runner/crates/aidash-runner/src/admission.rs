@@ -918,4 +918,49 @@ mod tests {
 		);
 		Ok(())
 	}
+
+	#[test]
+	fn a_pod_outlives_the_operation_it_runs() -> Result<()> {
+		let cfg = json!({"image":"runner","runtime_class":"runsc","cpu":1,"memory_bytes":1073741824,"working_bytes":4096,"temporary_bytes":4096});
+		// A 630-page book: 120 s and 30 s for each page.
+		let book = Profile::Document {
+			input_path: std::path::PathBuf::new(),
+			input_size: 1,
+			args: vec![],
+			outputs: vec![],
+			output_bytes: 1,
+			disk_bytes: 4096,
+			seconds: 19_020,
+		};
+		let query = Profile::Query {
+			code: String::new(),
+			input_path: std::path::PathBuf::new(),
+			seconds: 600,
+		};
+		let example = Profile::Script {
+			operation: Uuid::nil(),
+			payload: script::Payload {
+				bytes: vec![],
+				digest: String::new(),
+			},
+			image: None,
+			seconds: 600,
+		};
+		for (profile, containers, seconds) in [
+			(book, 2, "19260"),
+			(query, 1, "840"),
+			(example, 1, "840"),
+			(Profile::Admission, 1, "720"),
+		] {
+			let pod = serde_json::to_value(manifest(&cfg, Uuid::new_v4(), &profile)?)?;
+			let commands: Vec<_> = pod["spec"]["containers"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.map(|container| container["command"].clone())
+				.collect();
+			assert_eq!(commands, vec![json!(["sleep", seconds]); containers]);
+		}
+		Ok(())
+	}
 }

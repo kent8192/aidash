@@ -464,6 +464,87 @@ mod tests {
 		let large: Amend = serde_json::from_value(input).unwrap();
 		assert!(large.validate().is_err());
 	}
+
+	#[test]
+	fn a_body_splits_into_sections_and_lines_without_losing_text() {
+		let body = format!(
+			"intro\n\n{}\n### Amendment 2026-12-19 — why\n\n{}\n<!-- memory-section:cut -->\ntail",
+			block("a", "# Rules\nA"),
+			block("b", "B")
+		);
+		assert_eq!(
+			pieces(&body),
+			vec![
+				Piece::Line("intro"),
+				Piece::Line(""),
+				Piece::Section {
+					id: "a",
+					content: "# Rules\nA"
+				},
+				Piece::Line(""),
+				Piece::Line("### Amendment 2026-12-19 — why"),
+				Piece::Line(""),
+				Piece::Section {
+					id: "b",
+					content: "B"
+				},
+				Piece::Line(""),
+				Piece::Line("tail"),
+			]
+		);
+		assert_eq!(
+			statements(&body).collect::<Vec<_>>(),
+			["intro", "# Rules", "A", "B", "tail"]
+		);
+	}
+
+	#[test]
+	fn host_lines_follow_the_directions_in_force_and_nothing_else_changes() {
+		let body = format!(
+			"intro\n\n{}\n### Amendment 2026-12-19 — why\n\n{}",
+			block("a", "Sign off"),
+			block("b", "Sign off")
+		);
+		let of = |entries: &[(&str, &str)]| -> BTreeMap<String, String> {
+			entries
+				.iter()
+				.map(|(id, when)| ((*id).to_owned(), (*when).to_owned()))
+				.collect()
+		};
+		assert_eq!(mark_confirmed(&body, &of(&[])), body);
+		// Only the confirmed one of two sections with the same wording is marked.
+		let marked = mark_confirmed(&body, &of(&[("b", "production\n\non  Fridays")]));
+		assert_eq!(
+			marked,
+			body.replace(
+				&block("b", "Sign off"),
+				&format!(
+					"[Verified] Applies when: production\n[Verified] Applies when: on  Fridays\n{}",
+					block("b", "Sign off")
+				)
+			)
+		);
+		assert_eq!(
+			statements(&marked).collect::<Vec<_>>(),
+			statements(&body).collect::<Vec<_>>()
+		);
+		let changed = mark_confirmed(&marked, &of(&[("b", "always")]));
+		assert_eq!(changed.matches("[Verified]").count(), 1);
+		assert!(changed.contains("[Verified] Applies when: always\n"));
+		assert_eq!(mark_confirmed(&changed, &of(&[])), body);
+
+		// A direction that could not stay in one part is refused.
+		let mut edit: Amend = serde_json::from_value(json!({
+			"scope":"personal","path":"a.md","operation":"propose_verification",
+			"expected_revision":1,"reason":"policy","idempotency_key":"v",
+			"section_id":"b","applicability":"production"
+		}))
+		.unwrap();
+		let date = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+		edit.preview(&body, false, date).unwrap();
+		edit.applicability = Some("x".repeat(PAGE_BYTES));
+		assert!(edit.preview(&body, false, date).is_err());
+	}
 }
 
 #[cfg(test)]

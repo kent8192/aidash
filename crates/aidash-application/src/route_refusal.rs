@@ -77,3 +77,6 @@ impl fmt::Display for CandidateRefusals<'_> {
 		Ok(())
 	}
 }
+
+#[cfg(test)]
+mod tests;

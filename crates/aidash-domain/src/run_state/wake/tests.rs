@@ -56,6 +56,41 @@ fn terminal_and_paused_are_event_only(
 }
 
 #[test]
+fn settle_wait_is_event_only_and_cancelled_control_is_immediate() {
+	let t = now();
+	let settle = RunState::Waiting(Box::new(WaitingState::Settle {
+		request_id: Uuid::from_u128(5),
+		resume: ResumeState::Ready(ReadyState {}),
+	}));
+	let pending = encode(&settle, &RecoveryState::default()).unwrap();
+	for control in [RunControl::Active, RunControl::Cancelled] {
+		assert_eq!(
+			wake_schedule(&meta(RunPhase::Waiting, control, t), &pending, &json!({})),
+			WakeSchedule::EVENT_ONLY,
+			"{control:?}"
+		);
+	}
+
+	let cancelled = meta(RunPhase::Waiting, RunControl::Cancelled, t);
+	assert_eq!(
+		wake_schedule(&cancelled, &json!({"corrupt": true}), &json!({})),
+		WakeSchedule::REPAIR
+	);
+	let ordinary_cancelled = encode(
+		&RunState::Waiting(Box::new(WaitingState::Timer {
+			wake_at: t + Duration::minutes(10),
+			resume: ResumeState::Ready(ReadyState {}),
+		})),
+		&RecoveryState::default(),
+	)
+	.unwrap();
+	assert_eq!(
+		wake_schedule(&cancelled, &ordinary_cancelled, &json!({})),
+		WakeSchedule::IMMEDIATE
+	);
+}
+
+#[test]
 fn malformed_pending_or_context_requires_repair() {
 	let t = now();
 	let m = meta(RunPhase::Waiting, RunControl::Active, t);

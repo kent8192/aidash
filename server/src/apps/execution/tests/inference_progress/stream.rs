@@ -1,7 +1,7 @@
 //! `GET /api/executions/{run}/inference/stream` delivery, replay and closure.
 use super::{Conversation, common};
 use aidash_application::tenancy::TEST_FIXTURE;
-use aidash_domain::provider::progress::{InterruptionReason, ProgressOutcome};
+use aidash_domain::provider::progress::{InferenceProgress, InterruptionReason, ProgressOutcome};
 use aidash_server::sse;
 use common::request;
 use futures_util::{StreamExt, stream::BoxStream};
@@ -218,6 +218,69 @@ async fn replay_resumes_after_the_cursor_without_duplicates(
 
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_cursor_the_stream_starts_at_the_latest_attempt(
+	#[future(awt)]
+	#[from(stream_fixture)]
+	// A live delta has no marker. Only pending polling can deliver it before
+	// the frame deadline when reconciliation is this slow.
+	#[with(Duration::from_secs(30), sse::Service::new(sse::Settings {
+		reconcile_interval: Duration::from_secs(60),
+		..sse::Settings::default()
+	}))]
+	fixture: Fixture,
+) {
+	// Arrange
+	let c = &fixture.c;
+	let worker = Uuid::new_v4();
+	c.lease(worker).await;
+	let earlier = c.start(worker).await;
+	c.text(worker, earlier, "earlier").await;
+	c.f.store
+		.finish_inference(&TEST_FIXTURE, c.run.id, worker, earlier, stall())
+		.await
+		.unwrap();
+	let latest = c.start(worker).await;
+
+	// Act
+	let mut stream = fixture.stream(None, None).await;
+	let started = stream.frame().await;
+	let stale =
+		c.f.store
+			.append_inference_progress(&TEST_FIXTURE, c.run.id, worker, earlier, &[])
+			.await;
+	c.text(worker, latest, "\0").await;
+	c.f.store
+		.append_inference_progress(
+			&TEST_FIXTURE,
+			c.run.id,
+			worker,
+			latest,
+			&["live", "more"].map(|text| InferenceProgress::Text { text: text.into() }),
+		)
+		.await
+		.unwrap();
+	let live = stream.frame().await;
+	let more = stream.frame().await;
+
+	// Assert
+	assert!(matches!(
+		stale,
+		Err(aidash_server::error::Error::Conflict(_))
+	));
+	assert_eq!(started.id, Some(4));
+	assert_eq!(started.data["data"]["attempt_id"], json!(latest.0));
+	assert_eq!(started.data["data"]["kind"], "started");
+	assert_eq!(live.id, Some(5));
+	assert_eq!(live.event, "inference.delta");
+	assert_eq!(live.data["data"]["item"]["text"], "live");
+	assert_eq!(more.id, Some(6));
+	assert_eq!(more.data["data"]["item"]["text"], "more");
+	drop(stream);
+	fixture.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_gap_replaces_pruned_rows_and_outcomes_are_still_delivered(
 	#[future(awt)]
 	#[from(stream_fixture)]
@@ -362,6 +425,40 @@ async fn revocation_closes_the_stream_and_denies_reconnect(
 		"no progress after revocation: {closing:?}"
 	);
 	assert_eq!(fixture.open(None, None).await.status, reconnect);
+	fixture.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unread_stream_is_closed_by_backpressure(
+	#[future(awt)]
+	#[from(stream_fixture)]
+	#[with(Duration::from_secs(1))]
+	fixture: Fixture,
+) {
+	// Arrange
+	let c = &fixture.c;
+	let worker = Uuid::new_v4();
+	c.lease(worker).await;
+	let attempt = c.start(worker).await;
+	let text = "x".repeat(8 * 1024);
+	for _ in 0..32 {
+		c.text(worker, attempt, &text).await;
+	}
+
+	// Act
+	let response = fixture.open(None, None).await;
+	assert_eq!(response.status, 200); // Intentionally never poll the body.
+
+	// Assert
+	until(|| {
+		let snapshot = fixture.service.snapshot();
+		snapshot.backpressure_disconnects == 1 && snapshot.registered_scopes == 0
+	})
+	.await;
+	let mut healthy = fixture.stream(None, None).await;
+	assert_eq!(healthy.frame().await.id, Some(1));
+	drop((response, healthy));
 	fixture.finish().await;
 }
 

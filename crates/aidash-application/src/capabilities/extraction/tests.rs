@@ -220,6 +220,76 @@ async fn an_extraction_is_counted_first_and_given_30_s_a_page_then_streamed_and_
 	assert!(calls.last().unwrap().ends_with("/ack"));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_held_extraction_keeps_its_text_on_the_runner_until_it_is_streamed() {
+	let text = b"[Page 1]\nbody\n".to_vec();
+	let runner = Runner::new(
+		json!({"state":"ready","output":"extracted.txt","bytes":text.len(),"page_count":1}),
+		&[("extracted.txt", text.clone())],
+	);
+	let document = b"%PDF-1.7".to_vec();
+	let shot = OneShot {
+		transport: &runner,
+		tenant: "acme",
+	};
+	let held = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			extract_held(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
+	assert_eq!(held.text_bytes(), Some(text.len() as u64));
+	assert!(!runner.calls().iter().any(|call| call.contains("/files/")));
+	let mut sink = Collected::default();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| stream_text(outside, &shot, &held, &mut sink).await,
+	))
+	.await
+	.unwrap();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| release(outside, &shot, &held).await,
+	))
+	.await;
+	assert_eq!(sink.bytes, text);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_document_the_count_cannot_open_settles_without_an_extraction() {
+	let mut runner = Runner::new(json!({}), &[]);
+	runner.count = json!({"state":"encrypted","units":null});
+	let document = b"%PDF-1.7".to_vec();
+	let shot = OneShot {
+		transport: &runner,
+		tenant: "acme",
+	};
+	let held = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			extract_held(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
+	assert_eq!(held.extracted.summary.state, "encrypted");
+	assert_eq!(runner.commands.lock().unwrap().len(), 1);
+}
+
 #[rstest::rstest]
 #[case::failed("failed")]
 #[case::cancelled("cancelled")]
@@ -262,6 +332,130 @@ async fn an_operation_the_runner_ended_is_retried_not_settled_as_unreadable(
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_operation_given_up_on_is_cancelled_and_acknowledged() {
+	// Arrange
+	let mut runner = Runner::new(json!({}), &[]);
+	runner.refuse_inputs = true;
+	let document = b"%PDF-1.7".to_vec();
+	let shot = OneShot {
+		transport: &runner,
+		tenant: "acme",
+	};
+
+	// Act
+	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			extract_held(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap_err();
+
+	// Assert
+	assert_eq!(
+		error.runner_code(),
+		Some(&aidash_runner_protocol::ExecutionPodErrorCode::RunnerDiskFull)
+	);
+	let calls = runner.calls();
+	let tail = &calls[calls.len() - 2..];
+	assert!(tail[0].ends_with("/cancel"), "{calls:?}");
+	assert!(tail[1].ends_with("/ack"), "{calls:?}");
+}
+
+#[rstest::rstest]
+#[case::refused_before_it_was_created(true)]
+#[case::lost_after_it_started(false)]
+#[tokio::test(start_paused = true)]
+async fn a_cancel_of_an_operation_the_runner_does_not_know_is_the_last_call(#[case] refused: bool) {
+	// Arrange
+	let mut runner = Runner::new(json!({}), &[]);
+	runner.refuse_inputs = refused;
+	runner.absent = true;
+	let document = b"%PDF-1.7".to_vec();
+	let shot = OneShot {
+		transport: &runner,
+		tenant: "acme",
+	};
+
+	// Act
+	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			extract_held(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap_err();
+
+	// Assert: a lost operation is retried, not settled as an unreadable document.
+	if refused {
+		assert_eq!(
+			error.runner_code(),
+			Some(&aidash_runner_protocol::ExecutionPodErrorCode::RunnerDiskFull)
+		);
+	} else {
+		assert!(
+			matches!(&error, Error::Conflict(message) if message.starts_with("RUNTIME_UNAVAILABLE")),
+			"{error:?}"
+		);
+	}
+	let calls = runner.calls();
+	let commands = runner.commands.lock().unwrap();
+	let sent = commands.keys().next().unwrap();
+	assert_eq!(calls.last().unwrap(), &format!("POST {JOBS}/{sent}/cancel"));
+	let cancels = calls.iter().filter(|call| call.ends_with("/cancel"));
+	assert_eq!(cancels.count(), 1, "{calls:?}");
+	assert!(
+		!calls.iter().any(|call| call.ends_with("/ack")),
+		"{calls:?}"
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_outside_the_document_is_refused_by_name_and_still_acknowledged() {
+	let runner = Runner::new(json!({"state":"page_out_of_range","page_count":4}), &[]);
+	let document = b"%PDF-1.7".to_vec();
+	let shot = OneShot {
+		transport: &runner,
+		tenant: "acme",
+	};
+	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			render_once(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+				&rules::PageTarget::new(Some(9), Default::default(), false).unwrap(),
+				&mut Collected::default(),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap_err();
+	assert!(
+		matches!(&error, Error::Invalid(message) if message == "PAGE_OUT_OF_RANGE: the document has 4 pages"),
+		"{error:?}"
+	);
+	assert!(runner.calls().last().unwrap().ends_with("/ack"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_page_image_is_fetched_whole_and_checked_against_its_digest() {
 	let png = b"\x89PNG\r\n\x1a\nimage bytes".to_vec();
 	let runner = Runner::new(
@@ -295,6 +489,62 @@ async fn a_page_image_is_fetched_whole_and_checked_against_its_digest() {
 	assert_eq!(sink.digest.unwrap(), Runner::digest(&png));
 	let commands = runner.commands.lock().unwrap().clone();
 	assert_eq!(commands.values().next().unwrap()["seconds"], 150);
+}
+
+#[tokio::test]
+async fn a_changed_output_is_refused() {
+	let mut sink = Collected::default();
+	sink.begin(3).await.unwrap();
+	sink.write(b"abc").await.unwrap();
+	assert!(matches!(
+		sink.finish(&"0".repeat(64)).await,
+		Err(Error::Conflict(message)) if message == "EXTRACTION_OUTPUT_CHANGED"
+	));
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_renders_report_the_deadline_or_bounded_runner_cause_and_acknowledge() {
+	for expired in [true, false] {
+		let mut runner = Runner::new(
+			json!({"error":{"code":if expired {"DEADLINE_EXPIRED"} else {"COMMAND_FAILED"},
+				"message":format!("{}missing glyph", "broken font ".repeat(500))}}),
+			&[],
+		);
+		runner.status = "failed";
+		let document = b"%PDF-1.7".to_vec();
+		let shot = OneShot {
+			transport: &runner,
+			tenant: "acme",
+		};
+		let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				render_once(
+					outside,
+					&shot,
+					&mut Bytes(document.clone()),
+					&original(&document),
+					&rules::PageTarget::new(Some(1), Default::default(), false).unwrap(),
+					&mut Collected::default(),
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap_err();
+		if expired {
+			assert!(
+				matches!(error, Error::Invalid(ref message) if message.starts_with("PAGE_TIMEOUT:")),
+				"{error:?}"
+			);
+		} else {
+			assert!(
+				matches!(error, Error::Conflict(ref message) if message.starts_with("PAGE_IMAGE_FAILED: COMMAND_FAILED: ") && message.ends_with("missing glyph") && message.len() < 600),
+				"{error:?}"
+			);
+		}
+		assert!(runner.calls().last().unwrap().ends_with("/ack"));
+	}
 }
 
 #[tokio::test(start_paused = true)]

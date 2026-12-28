@@ -613,6 +613,91 @@ async fn desktop_expiry_and_cors_boundaries(
 }
 
 #[rstest::rstest]
+#[tokio::test]
+async fn desktop_invalid_inputs_preserve_handoffs_and_sessions(
+	#[future(awt)]
+	#[from(desktop_fixture)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	for (field, value) in [
+		("state", "short".to_owned()),
+		("state", "!".repeat(64)),
+		("code_challenge", "short".to_owned()),
+		("code_challenge", "!".repeat(43)),
+	] {
+		let mut input = handoff_input();
+		input[field] = json!(value);
+		json_response(post(&app, "/auth/desktop/start", input).await, 400).await;
+	}
+	let exchange = approved_handoff(&app).await;
+	for field in ["code", "verifier"] {
+		let mut invalid = exchange.clone();
+		invalid[field] = json!("short");
+		json_response(post(&app, "/auth/desktop/exchange", invalid).await, 401).await;
+	}
+	let tokens = json_response(post(&app, "/auth/desktop/exchange", exchange).await, 200).await;
+	let next = format!("aidash_refresh_{}", "d".repeat(64));
+	for (refresh, successor) in [
+		("wrong-prefix".to_owned(), next.clone()),
+		(
+			tokens["refresh_token"].as_str().unwrap().into(),
+			"wrong-prefix".into(),
+		),
+		(
+			tokens["refresh_token"].as_str().unwrap().into(),
+			"aidash_refresh_short".into(),
+		),
+		("aidash_refresh_short".into(), next.clone()),
+		(
+			tokens["refresh_token"].as_str().unwrap().into(),
+			tokens["refresh_token"].as_str().unwrap().into(),
+		),
+	] {
+		json_response(
+			post(
+				&app,
+				"/auth/desktop/refresh",
+				json!({"refresh_token": refresh, "next_token": successor}),
+			)
+			.await,
+			401,
+		)
+		.await;
+	}
+	for _ in 0..2 {
+		assert_eq!(
+			post(
+				&app,
+				"/auth/desktop/revoke",
+				json!({"refresh_token": "unknown-credential"})
+			)
+			.await
+			.status(),
+			StatusCode::NO_CONTENT
+		);
+	}
+	assert_eq!(
+		bearer(&app, "GET", "/auth/session", &tokens["access_token"])
+			.await
+			.status(),
+		StatusCode::OK
+	);
+	json_response(
+		post(
+			&app,
+			"/auth/desktop/refresh",
+			json!({"refresh_token": tokens["refresh_token"], "next_token": next}),
+		)
+		.await,
+		200,
+	)
+	.await;
+	common::cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
 #[case("expires_at", Expr::cust("clock_timestamp()-interval '1 second'").into())]
 #[case("origin", Expr::val("https://other.example").into())]
 #[case("code_hash", Expr::val(Sha256::digest(b"issued-code").to_vec()).into())]

@@ -153,6 +153,23 @@ impl ScratchScope for Memory {
 	}
 }
 
+#[tokio::test]
+async fn reads_do_not_lock_but_settings_updates_do() {
+	let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+	let mut scope = Memory {
+		person: "alice".into(),
+		..Default::default()
+	};
+	let space = space(now);
+	create(&mut scope, &space).await.unwrap();
+	read(&mut scope, space.id, now).await.unwrap();
+	assert_eq!((scope.read_loads, scope.locked_loads), (1, 0));
+	update_settings(&mut scope, space.id, now, 0, space.settings)
+		.await
+		.unwrap();
+	assert_eq!((scope.read_loads, scope.locked_loads), (1, 1));
+}
+
 fn space(now: DateTime<Utc>) -> ScratchSpace {
 	ScratchSpace {
 		is_default: false,
@@ -349,6 +366,33 @@ async fn run_requires_starter_authority_and_receiving_node() {
 }
 
 #[tokio::test]
+async fn removing_a_conversation_starter_revokes_their_runs() {
+	let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+	let mut scope = Memory {
+		person: "alice".into(),
+		..Default::default()
+	};
+	let space = space(now);
+	create(&mut scope, &space).await.unwrap();
+	add_member(&mut scope, space.id, now, "bob").await.unwrap();
+	let mut run =
+		crate::test_support::run_of(crate::test_support::snapshot("aidash://local", "agent"));
+	run.node = space.node.clone();
+	scope.binding = Some((space.id, "bob".into()));
+	assert_eq!(
+		scratch_space_for_run(&mut scope, &run, now).await.unwrap(),
+		space.id
+	);
+	remove_member(&mut scope, space.id, now, "bob")
+		.await
+		.unwrap();
+	assert!(matches!(
+		scratch_space_for_run(&mut scope, &run, now).await,
+		Err(Error::ForbiddenBecause(_))
+	));
+}
+
+#[tokio::test]
 async fn listing_shows_only_spaces_available_to_the_person_on_that_node() {
 	let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
 	let mut scope = Memory {
@@ -487,6 +531,30 @@ async fn members_can_use_services_already_shared_with_the_space() {
 }
 
 #[tokio::test]
+async fn run_admission_preserves_contents_after_long_inactivity() {
+	let now = Utc::now();
+	let mut scope = Memory {
+		person: "alice".into(),
+		..Default::default()
+	};
+	let space = space(now);
+	create(&mut scope, &space).await.unwrap();
+	let later = now + Duration::days(365);
+	let mut run =
+		crate::test_support::run_of(crate::test_support::snapshot("aidash://local", "agent"));
+	run.node = space.node.clone();
+	scope.binding = Some((space.id, "alice".into()));
+	assert_eq!(
+		scratch_space_for_run(&mut scope, &run, later)
+			.await
+			.unwrap(),
+		space.id
+	);
+	assert_eq!(scope.spaces[&space.id].wipe_generation, 0);
+	assert!(scope.cleared.is_empty());
+}
+
+#[tokio::test]
 async fn runtime_hosts_follow_a_narrowed_tenant_policy() {
 	let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
 	let mut scope = Memory {
@@ -587,6 +655,38 @@ async fn existing_default_settings_follow_reduced_resource_ceilings() {
 		)
 	);
 	assert_eq!(scope.spaces[&space.id].settings, space.settings);
+}
+
+#[tokio::test]
+async fn disabled_existing_member_does_not_block_new_member() {
+	let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+	let mut scope = Memory {
+		person: "alice".into(),
+		..Default::default()
+	};
+	let mut space = space(now);
+	space.members.insert("disabled".into());
+	let id = space.id;
+	scope.spaces.insert(id, space);
+	add_member(&mut scope, id, now, "bob").await.unwrap();
+	assert!(scope.spaces[&id].members.contains("bob"));
+}
+
+#[tokio::test]
+async fn fresh_run_admission_does_not_lock_the_space() {
+	let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+	let mut scope = Memory {
+		person: "alice".into(),
+		..Default::default()
+	};
+	let space = space(now);
+	create(&mut scope, &space).await.unwrap();
+	let mut run =
+		crate::test_support::run_of(crate::test_support::snapshot("aidash://local", "agent"));
+	run.node = space.node.clone();
+	scope.binding = Some((space.id, "alice".into()));
+	scratch_space_for_run(&mut scope, &run, now).await.unwrap();
+	assert_eq!(scope.locked_loads, 0);
 }
 
 #[tokio::test]

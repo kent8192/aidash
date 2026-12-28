@@ -386,7 +386,28 @@ async fn an_invalidated_run_is_refused_with_its_cause_to_the_person_who_could_re
 	assert!(!state.calls.contains(&"control".into()));
 	assert!(!state.calls.contains(&"notify".into()));
 }
-
+#[rstest]
+#[case::no_control("run.control")]
+#[case::not_the_root("subject")]
+#[tokio::test]
+async fn someone_who_may_not_resume_an_invalidated_run_never_learns_why(
+	repository: Repository,
+	#[case] boundary: &'static str,
+) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		invalidated(&mut state);
+		match boundary {
+			"run.control" => state.deny = Some("run.control"),
+			"subject" => state.grant.as_mut().unwrap().root_subject = "other".into(),
+			_ => panic!("unexpected boundary"),
+		}
+	}
+	assert!(matches!(
+		test_root(async |outside| resume(&repository, outside, id(1)).await).await,
+		Err(Error::ForbiddenBecause(_))
+	));
+}
 #[rstest]
 #[tokio::test]
 async fn another_semantic_pause_is_still_resumed_through_the_read_walk(repository: Repository) {
@@ -496,6 +517,65 @@ async fn undisclosable_or_unowned_runs_do_not_refresh_credentials_or_mutate(
 	assert_eq!(state.calls.last().map(String::as_str), Some("rollback"));
 }
 #[rstest]
+#[case::thread("thread.read")]
+#[case::run("run.control")]
+#[tokio::test]
+async fn revocation_prevents_control_before_the_resume_grant_lock(
+	repository: Repository,
+	#[case] action: &'static str,
+) {
+	repository.0.lock().unwrap().deny = Some(action);
+	assert!(matches!(
+		test_root(async |outside| resume(&repository, outside, id(1)).await).await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	let state = repository.0.lock().unwrap();
+	assert!(!state.calls.contains(&"grant_lock".into()));
+	assert!(!state.committed);
+	assert_eq!(state.calls.last().map(String::as_str), Some("rollback"));
+}
+#[rstest]
+#[case::begin("begin")]
+#[case::own_grant("own_grant")]
+#[case::run("run")]
+#[case::thread("thread")]
+#[case::thread_authority("thread.read")]
+#[case::visibility("visible")]
+#[case::control_authority("run.control")]
+#[case::grant_lock("grant_lock")]
+#[case::use_recheck("use")]
+#[case::credential_update("credential")]
+#[case::atomic_control("control")]
+#[case::commit("commit")]
+#[tokio::test]
+async fn adapter_faults_keep_their_identity_and_never_wake_workers(
+	repository: Repository,
+	#[case] boundary: &'static str,
+) {
+	repository.0.lock().unwrap().fail = Some(boundary);
+	let Error::Port(error) = test_root(async |outside| resume(&repository, outside, id(1)).await)
+		.await
+		.err()
+		.unwrap()
+	else {
+		panic!("expected adapter fault")
+	};
+	assert_eq!(
+		error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+		format!("{boundary} fault")
+	);
+	let state = repository.0.lock().unwrap();
+	assert!(!state.committed);
+	assert!(!state.calls.contains(&"notify".into()));
+	let expected = expected();
+	let last = expected.iter().position(|s| *s == boundary).unwrap();
+	assert_eq!(&state.calls[..=last], &expected[..=last]);
+	assert_eq!(
+		state.calls.len(),
+		last + 1 + usize::from(boundary != "begin")
+	);
+}
+#[rstest]
 #[tokio::test]
 async fn cancelling_a_resume_future_releases_the_scope_without_commit_or_notification(
 	repository: Repository,
@@ -513,6 +593,23 @@ async fn cancelling_a_resume_future_releases_the_scope_without_commit_or_notific
 	assert!(!state.committed);
 	assert_eq!(state.calls.last().map(String::as_str), Some("rollback"));
 	assert!(!state.calls.contains(&"notify".into()));
+}
+#[rstest]
+#[tokio::test]
+async fn resuming_an_inspectable_corrupt_run_does_not_turn_its_context_into_executable_state(
+	repository: Repository,
+) {
+	repository.0.lock().unwrap().raw.as_mut().unwrap().context = Value::Null;
+	let result = test_root(async |outside| resume(&repository, outside, id(1)).await)
+		.await
+		.unwrap();
+	assert_eq!(result.control, RunControl::Active);
+	assert!(result.context.is_none());
+	assert_eq!(
+		result.state_error.as_deref(),
+		Some("invalid execution context")
+	);
+	assert_eq!(repository.0.lock().unwrap().calls, expected());
 }
 
 fn call() -> &'static str {
@@ -572,6 +669,43 @@ async fn a_holder_of_run_decline_call_declines_and_leaves_the_credential(reposit
 	assert_eq!(state.declined.as_deref(), Some(call()));
 }
 #[rstest]
+#[tokio::test]
+async fn someone_else_declines_a_run_they_cannot_read_by_its_read_walk_alone(
+	repository: Repository,
+) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.grant.as_mut().unwrap().root_subject = "other".into();
+		// The Run is private to its person, as a Run with a Working Area is.
+		state.visible = false;
+	}
+	test_root(async |outside| decline_call(&repository, outside, id(1), call(), false).await)
+		.await
+		.unwrap();
+	let state = repository.0.lock().unwrap();
+	assert!(!state.calls.contains(&"visible".into()));
+	assert!(!state.calls.contains(&"block".into()));
+	assert!(state.calls.contains(&"stop".into()));
+	assert_eq!(state.declined.as_deref(), Some(call()));
+}
+#[rstest]
+#[tokio::test]
+async fn what_the_run_read_still_stops_someone_else_with_the_same_reason(repository: Repository) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.grant.as_mut().unwrap().root_subject = "other".into();
+		state.stop = Some(withdrawn());
+	}
+	let result =
+		test_root(async |outside| decline_call(&repository, outside, id(1), call(), false).await)
+			.await;
+	assert!(matches!(result, Err(Error::ResumeBlocked(block)) if block == withdrawn()));
+	let state = repository.0.lock().unwrap();
+	assert!(state.declined.is_none());
+	assert_eq!(state.credential, None);
+	assert!(!state.committed);
+}
+#[rstest]
 #[case::another_person_with_only_run_control("other", "run.decline_call")]
 #[case::the_runs_person_without_run_control("deployment_administrator", "run.control")]
 #[tokio::test]
@@ -612,6 +746,46 @@ async fn a_run_another_node_executes_is_never_declined_here(repository: Reposito
 	// Whatever the caller holds, the check ends before asking who they are.
 	assert!(!state.calls.contains(&"grant_lock".into()));
 }
+#[rstest]
+#[tokio::test]
+async fn declining_says_what_blocks_it_only_to_someone_who_may_decline(repository: Repository) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.visible = false;
+		state.block = Some(withdrawn());
+	}
+	let result =
+		test_root(async |outside| decline_call(&repository, outside, id(1), call(), false).await)
+			.await;
+	assert!(matches!(result, Err(Error::ResumeBlocked(block)) if block == withdrawn()));
+	{
+		let state = repository.0.lock().unwrap();
+		assert!(state.declined.is_none());
+		assert_eq!(state.credential, None);
+	}
+	// A holder of neither right never learns it.
+	repository.0.lock().unwrap().deny = Some("run.control");
+	assert!(matches!(
+		test_root(async |outside| decline_call(&repository, outside, id(1), call(), false).await)
+			.await,
+		Err(Error::ForbiddenBecause(_))
+	));
+}
+#[rstest]
+#[case::empty("")]
+#[case::too_long(&"x".repeat(257))]
+#[tokio::test]
+async fn the_call_key_is_bounded(repository: Repository, #[case] key: &str) {
+	assert!(matches!(
+		test_root(async |outside| decline_call(&repository, outside, id(1), key, false).await)
+			.await,
+		Err(Error::Invalid(_))
+	));
+	assert_eq!(
+		repository.0.lock().unwrap().calls,
+		vec!["begin", "rollback"]
+	);
+}
 fn unapproved() -> RunReadsBlock {
 	RunReadsBlock::DefinitionNotApproved {
 		definition: Some(EntityRef {
@@ -639,6 +813,31 @@ async fn resume_of_a_run_that_cannot_use_its_binding_says_so_and_wakes_nothing(
 	assert!(!state.calls.contains(&"control".into()));
 	assert!(!state.calls.contains(&"notify".into()));
 	assert_eq!(state.calls.last().map(String::as_str), Some("rollback"));
+}
+#[rstest]
+#[case::no_control("run.control")]
+#[case::no_grant("grant")]
+#[case::not_the_root("subject")]
+#[tokio::test]
+async fn the_use_recheck_runs_only_for_someone_who_may_resume(
+	repository: Repository,
+	#[case] boundary: &'static str,
+) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.use_block = Some(unapproved());
+		match boundary {
+			"run.control" => state.deny = Some("run.control"),
+			"grant" => state.grant = None,
+			"subject" => state.grant.as_mut().unwrap().root_subject = "other".into(),
+			_ => panic!("unexpected boundary"),
+		}
+	}
+	assert!(matches!(
+		test_root(async |outside| resume(&repository, outside, id(1)).await).await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	assert!(!repository.0.lock().unwrap().calls.contains(&"use".into()));
 }
 
 #[rstest]
@@ -694,4 +893,62 @@ async fn recompact_rejects_agents_without_reading_or_mutating_the_run(repository
 	assert_eq!(state.recompact_pause_id, None);
 	assert_eq!(state.credential, None);
 	assert_eq!(state.calls, vec!["begin", "rollback"]);
+}
+
+#[rstest]
+#[case::no_control("run.control")]
+#[case::not_the_root("subject")]
+#[tokio::test]
+async fn recompact_enforces_the_same_authorization_and_read_checks_as_resume(
+	repository: Repository,
+	#[case] boundary: &'static str,
+) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		match boundary {
+			"run.control" => state.deny = Some("run.control"),
+			"subject" => state.grant.as_mut().unwrap().root_subject = "other".into(),
+			_ => panic!("unexpected boundary"),
+		}
+	}
+	assert!(matches!(
+		test_root(async |outside| recompact(&repository, outside, id(1), id(55)).await).await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	let state = repository.0.lock().unwrap();
+	assert!(!state.committed);
+	assert_eq!(state.recompact_pause_id, None);
+	assert!(!state.calls.contains(&"recompact".into()));
+}
+
+#[rstest]
+#[tokio::test]
+async fn recompact_reports_read_blocks_like_ordinary_resume(repository: Repository) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.visible = false;
+		state.block = Some(withdrawn());
+	}
+	let result =
+		test_root(async |outside| recompact(&repository, outside, id(1), id(55)).await).await;
+	assert!(matches!(result, Err(Error::ResumeBlocked(block)) if block == withdrawn()));
+	let state = repository.0.lock().unwrap();
+	assert!(!state.committed);
+	assert_eq!(state.recompact_pause_id, None);
+	assert!(!state.calls.contains(&"recompact".into()));
+}
+#[rstest]
+#[tokio::test]
+async fn a_read_block_is_reported_before_the_use_recheck_runs(repository: Repository) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.visible = false;
+		state.block = Some(RunReadsBlock::DefinitionNotReadable);
+		state.use_block = Some(unapproved());
+	}
+	assert!(matches!(
+		test_root(async |outside| resume(&repository, outside, id(1)).await).await,
+		Err(Error::ResumeBlocked(RunReadsBlock::DefinitionNotReadable))
+	));
+	assert!(!repository.0.lock().unwrap().calls.contains(&"use".into()));
 }

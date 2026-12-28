@@ -340,6 +340,24 @@ impl Controller {
 }
 
 #[test]
+fn simultaneous_growth_and_shrink_with_counter_reset() {
+	let mut s = Samples::default();
+	for i in 0..=66 {
+		s.add(f64::from(i * 10) - 60., 500 << 20, i as u64 * 100_000)
+	}
+	let target = || s.decide((500, 512 << 20), (1000, 2 << 30), (100, 256 << 20));
+	assert_eq!(target(), Some((100, 768 << 20)));
+	s.last_shrink_at = Some(599.);
+	assert_eq!(
+		s.decide((500, 512 << 20), (1000, 2 << 30), (100, 256 << 20)),
+		Some((500, 768 << 20))
+	);
+	s.add(610., 100, 1);
+	assert_eq!(s.rows.len(), 1);
+	assert!(s.rates.is_empty());
+}
+
+#[test]
 fn shrinking_requires_a_full_window_even_with_jitter() {
 	let mut s = Samples::default();
 	let target = |s: &Samples| s.decide((500, 512 << 20), (1000, 2 << 30), (100, 256 << 20));

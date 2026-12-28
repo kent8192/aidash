@@ -858,4 +858,75 @@ mod tests {
 			vec![aidash_domain::agent_result::NoticeText::agent("New reader")]
 		);
 	}
+
+	#[test]
+	fn parallel_targets_preserve_unaffected_seat_and_route_all_selected() {
+		let doc = multi_doc();
+		let mut exec = ItemExecution::new(
+			"page-5",
+			BTreeSet::from(["reader".to_owned(), "helper".to_owned()]),
+		);
+		for seat in ["reader", "reviewer", "helper"] {
+			add_participant(&mut exec, seat, ItemParticipantStatus::Returned);
+		}
+		exec.record_output("reader", "Old reader".into());
+		exec.record_output("helper", "Old helper".into());
+		exec.record_output("reviewer", "Unaffected reviewer".into());
+		exec.phase = ItemPhase::ReadyToJudge;
+
+		let targets = BTreeSet::from(["reader".to_owned(), "helper".to_owned()]);
+		assert!(route(
+			&mut exec,
+			&doc,
+			&targets,
+			"Redo both parallel readings"
+		));
+		assert_eq!(exec.phase, ItemPhase::Running);
+		let recipients: BTreeSet<_> = exec
+			.pending_notices
+			.iter()
+			.filter_map(|n| n.recipient.as_deref())
+			.collect();
+		assert_eq!(recipients, BTreeSet::from(["reader", "helper"]));
+		assert!(!exec.participant_outputs.contains_key("reader"));
+		assert!(!exec.participant_outputs.contains_key("helper"));
+		assert_eq!(
+			exec.participant_outputs.get("reviewer").map(String::as_str),
+			Some("Unaffected reviewer")
+		);
+		assert!(exec.output_sources.contains_key("reviewer"));
+		assert!(!exec.participant_start.contains_key("reviewer"));
+	}
+
+	#[test]
+	fn empty_targets_falls_back_to_last_exit_or_entry_and_rejects_unknown_seats() {
+		let doc = ocr_ask_doc();
+		let mut exec = ItemExecution::new("page-3", BTreeSet::from(["reader".to_owned()]));
+		exec.record_output("reader", "Old draft".into());
+		exec.record_output("reviewer", "Preserved review".into());
+		exec.phase = ItemPhase::ReadyToJudge;
+
+		// No last_exit_participant -> falls back to entry ("reader").
+		assert!(route(&mut exec, &doc, &BTreeSet::new(), "Fix output"));
+		assert_eq!(exec.phase, ItemPhase::Running);
+		assert_eq!(exec.pending_notices.len(), 1);
+		assert_eq!(exec.pending_notices[0].recipient.as_deref(), Some("reader"));
+		assert!(!exec.participant_outputs.contains_key("reader"));
+		assert_eq!(
+			exec.participant_outputs.get("reviewer").map(String::as_str),
+			Some("Preserved review")
+		);
+
+		// Unknown target returns false without leaving exec in Running.
+		let mut missing = ItemExecution::new("page-4", BTreeSet::new());
+		missing.phase = ItemPhase::ReadyToJudge;
+		assert!(!route(
+			&mut missing,
+			&doc,
+			&BTreeSet::from(["ghost".to_owned()]),
+			"Fix output"
+		));
+		assert_eq!(missing.phase, ItemPhase::ReadyToJudge);
+		assert!(missing.pending_notices.is_empty());
+	}
 }

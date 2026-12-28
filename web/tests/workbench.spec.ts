@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 import { setup } from "./collaboration-fixture";
 import { minimalAgentConfig } from "./registry-fixture";
@@ -188,6 +189,62 @@ test("Trust refreshes the inspection and leaves draft polling to Creator", async
   await expect(page.getByLabel("Select a draft", { exact: true })).toHaveValue(
     "",
   );
+});
+
+test("Register has one release-notes editor", async ({ page }) => {
+  await editableDrafts(page);
+  await page
+    .getByRole("tablist", { name: "Creator" })
+    .getByRole("tab", { name: "Register in Registry" })
+    .click();
+  const notes = page.getByRole("textbox", {
+    name: "Release notes",
+    exact: true,
+  });
+  await expect(notes).toHaveCount(1);
+  await notes.fill("Ready for registration");
+  await expect(notes).toHaveValue("Ready for registration");
+});
+
+test("Creator retains dirty edits after a background refresh error", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const { state } = await editableDrafts(page);
+  const instructions = page.getByLabel("Additional instructions");
+  await instructions.fill("Keep these unsaved edits");
+  state.failRefresh = true;
+  await page.clock.runFor(10001);
+  await expect(page.getByRole("alert")).toContainText("refresh failed");
+  await expect(instructions).toHaveValue("Keep these unsaved edits");
+  await expect(
+    page
+      .locator(".wb-actions")
+      .getByRole("button", { name: "Save draft", exact: true }),
+  ).toBeEnabled();
+});
+
+test("Creator discards edits and hydrates a selected draft with another revision", async ({
+  page,
+}) => {
+  const { saves } = await editableDrafts(page);
+  const instructions = page.getByLabel("Additional instructions");
+  await instructions.fill("Discard these edits");
+  page.on("dialog", (dialog) => dialog.accept());
+  await page
+    .getByLabel("Select a draft", { exact: true })
+    .selectOption("second-agent@1.0.0");
+  await expect(instructions).toHaveValue("Second draft");
+  await instructions.fill("Saved second draft");
+  await page
+    .locator(".wb-actions")
+    .getByRole("button", { name: "Save draft", exact: true })
+    .click();
+  await expect.poll(() => saves.length).toBe(1);
+  expect(saves[0]).toMatchObject({
+    id: "00000000-0000-7000-8000-000000000002",
+    expected_revision: 7,
+  });
 });
 
 test("switching drafts keeps the selected Binding restrictions through save", async ({
@@ -434,6 +491,127 @@ for (const [viewport, locale] of [
   });
 }
 
+for (const [viewport, locale] of [
+  [{ width: 1280, height: 960 }, "en-US"],
+  [{ width: 390, height: 844 }, "ja-JP"],
+] as const) {
+  test(`Trust shows factual context without a verdict at ${viewport.width} ${locale}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    const { errors } = await setup(page, { locale });
+    await page.route("**/api/workbench/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === "/api/workbench/drafts") return route.fulfill({ json: [] });
+      if (path === "/api/workbench/versions/managed-agent/1.0.0")
+        return route.fulfill({
+          json: {
+            entry,
+            source_node: "aidash://home",
+            observed_at: "2026-09-25T00:00:00Z",
+            threads: [
+              {
+                thread_id: "thread-one",
+                title: "Research",
+                current: true,
+                latest_run_at: "2026-09-25T00:00:00Z",
+              },
+            ],
+            usage_truncated: false,
+            external_assessment_available: false,
+          },
+        });
+      if (path === "/api/workbench/versions/managed-agent/1.0.0/incidents")
+        return route.fulfill({ json: [] });
+      if (path === "/api/workbench/versions/managed-agent/1.0.0/permissions")
+        return route.fulfill({
+          json: {
+            tenant: "acme",
+            subject: "alice",
+            thread_id: null,
+            policy_revision: 1,
+            observed_at: "2026-09-25T00:00:00Z",
+            requested_capabilities: [],
+            rows: [
+              {
+                reference: { id: "model", version: "1.0.0" },
+                kind: "model",
+                action: "model.infer",
+                catalog_enabled: true,
+                policy_allowed: true,
+                registry_read_allowed: false,
+                effective_for_component: false,
+              },
+            ],
+            workspace_read: null,
+            note: "Execution permission context",
+          },
+        });
+      return route.fulfill({
+        status: 404,
+        json: { error: "fixture route unavailable" },
+      });
+    });
+    await page.goto("/trust?focus=managed-agent%401.0.0");
+    await expect(
+      page.getByRole("heading", {
+        name: locale === "ja-JP" ? "調査エージェント" : "Managed researcher",
+      }),
+    ).toBeVisible();
+    await expect(page.locator(".trust-overview")).toBeVisible();
+    await expect(
+      page.getByRole("main").getByText("Research", { exact: true }),
+    ).toBeVisible();
+    await page
+      .getByRole("tab", {
+        name: locale === "ja-JP" ? "認証" : "Certifications",
+      })
+      .click();
+    await expect(
+      page
+        .getByText(
+          locale === "ja-JP"
+            ? /Trust評価・認証は行いません/
+            : /Trust assessments and certification await/,
+        )
+        .first(),
+    ).toBeVisible();
+    await page
+      .getByRole("tab", {
+        name: locale === "ja-JP" ? "ポリシー" : "Policies",
+      })
+      .click();
+    await expect(page.locator(".wb-policy input").nth(0)).toHaveValue("acme");
+    await expect(page.locator(".wb-policy input").nth(1)).toHaveValue("alice");
+    await page
+      .getByRole("button", {
+        name:
+          locale === "ja-JP" ? "この条件で権限を確認" : "Check this context",
+      })
+      .click();
+    await expect(
+      page.getByRole("columnheader", {
+        name: locale === "ja-JP" ? "Registry参照" : "Registry read",
+      }),
+    ).toBeVisible();
+    await expect(
+      page.locator(".wb-policy tbody tr").getByRole("cell"),
+    ).toHaveText([
+      "model · model@1.0.0",
+      "model.infer",
+      ...(locale === "ja-JP"
+        ? ["許可", "許可", "制限", "制限"]
+        : ["Allowed", "Allowed", "Restricted", "Restricted"]),
+    ]);
+    const widths = await page.evaluate(() => ({
+      content: document.documentElement.scrollWidth,
+      viewport: window.innerWidth,
+    }));
+    expect(widths.content).toBeLessThanOrEqual(widths.viewport);
+    expect(errors).toEqual([]);
+  });
+}
+
 function behavioralSession(
   draft: { id: string; revision: number },
   status: string,
@@ -505,6 +683,27 @@ for (const status of [
   });
 }
 
+test("Creator renders object-valued Tool conversation content", async ({
+  page,
+}) => {
+  const { drafts } = await editableDrafts(page);
+  const session = {
+    ...behavioralSession(drafts[0], "completed"),
+    conversation: [
+      { role: "tool", content: { rows: [{ title: "Tool result" }], count: 1 } },
+    ],
+  };
+  await page.route(`**/api/workbench/drafts/${drafts[0].id}/tests`, (route) =>
+    route.fulfill({ json: [session] }),
+  );
+  await page.reload();
+  await page.getByRole("tab", { name: "Test", exact: true }).click();
+  await expect(
+    page.getByRole("log").locator('[data-role="tool"]'),
+  ).toContainText('"title": "Tool result"');
+  await expect(page.getByPlaceholder("Test message…")).toBeVisible();
+});
+
 for (const [label, choice] of [
   ["Allow once", "allow_once"],
   ["Deny", "deny"],
@@ -545,6 +744,90 @@ for (const [label, choice] of [
     await expect.poll(() => answers.length).toBe(1);
     expect(answers[0]).toEqual({ approval_id: approval.id, choice });
     await expect(card).toHaveCount(0);
+  });
+}
+
+for (const change of ["add", "replace", "remove", "unchanged"]) {
+  test(`Creator version differences include ${change} private reference state`, async ({
+    page,
+  }) => {
+    const { drafts } = await editableDrafts(page);
+    const previous = [
+      { name: "notes.txt", media_type: "text/plain", text: "元の参考資料" },
+    ];
+    const documents = change === "add" ? [] : previous;
+    const digest = documents.length
+      ? createHash("sha256")
+          .update(
+            JSON.stringify(
+              documents.map(({ media_type, name, text }) => ({
+                media_type,
+                name,
+                text,
+              })),
+            ),
+          )
+          .digest("hex")
+      : undefined;
+    const registered = {
+      ...drafts[0].entry,
+      config: { ...drafts[0].entry.config, knowledge_digest: digest },
+    };
+    drafts[0].documents =
+      change === "remove"
+        ? []
+        : change === "replace"
+          ? [{ ...previous[0], text: "Updated references" }]
+          : previous;
+    Object.assign(drafts[0].entry.config, { knowledge_digest: digest });
+    await page.route(
+      `**/api/workbench/drafts/${drafts[0].id}/versions`,
+      (route) =>
+        route.fulfill({
+          json: [
+            {
+              entry: registered,
+              registered_knowledge_digest: digest ?? null,
+              draft_knowledge_digest: drafts[0].documents.length
+                ? createHash("sha256")
+                    .update(
+                      JSON.stringify(
+                        (
+                          drafts[0].documents as {
+                            media_type: string;
+                            name: string;
+                            text: string;
+                          }[]
+                        ).map(({ media_type, name, text }) => ({
+                          media_type,
+                          name,
+                          text,
+                        })),
+                      ),
+                    )
+                    .digest("hex")
+                : null,
+              registered_at: "2026-09-25T00:00:00Z",
+              registered_by: "alice",
+              behavioral_tested: false,
+              release_notes: "",
+              source_id: null,
+              source_version: null,
+            },
+          ],
+        }),
+    );
+    await page.reload();
+    await page.getByRole("tab", { name: "Versions", exact: true }).click();
+    const differences = page
+      .getByRole("region", { name: "Version details" })
+      .locator("div")
+      .filter({
+        has: page.getByText("Differences from saved draft", { exact: true }),
+      });
+    await expect(differences).toContainText(
+      change === "unchanged" ? "None" : "Private references",
+    );
   });
 }
 
@@ -906,6 +1189,30 @@ test("Creator preserves unsaved edits across all five tabs and invalidates valid
   expect(registered[0]).toEqual({ expected_revision: drafts[0].revision });
 });
 
+for (const width of [1280, 900, 640, 600, 541, 390]) {
+  test(`Creator tab layouts stay within the viewport at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 960 });
+    await editableDrafts(page);
+    for (const name of [
+      "Build",
+      "Test",
+      "Versions",
+      "Register in Registry",
+      "Overview",
+    ]) {
+      await page.getByRole("tab", { name, exact: true }).click();
+      const dimensions = await page.evaluate(() => ({
+        width: document.documentElement.scrollWidth,
+        viewport: window.innerWidth,
+      }));
+      expect(dimensions.width, name).toBeLessThanOrEqual(dimensions.viewport);
+      await expect(page.locator(".wb-layout")).toBeVisible();
+    }
+  });
+}
+
 for (const attemptValidation of [false, true]) {
   test(`Creator registers a read/register-only draft after advisory validation attempted=${attemptValidation}`, async ({
     page,
@@ -1215,6 +1522,85 @@ test("a draft keeps the Agent Plugins it carries through an edit and save", asyn
   expect(saves[0]).toMatchObject({
     entry: { config: { instructions: "Edited with plugins", agent_plugins } },
   });
+});
+
+test("Tenant test settings enforce field minima and require a rules array before writing", async ({
+  page,
+}) => {
+  await setup(page, {
+    locale: "en-US",
+    subject: true,
+    tenantActions: [
+      "workbench.test_limits.update",
+      "workbench.test_profile.update",
+    ],
+  });
+  const limits = {
+    tenant: "acme",
+    revision: 1,
+    max_input_bytes: 4096,
+    max_steps: 4,
+    max_duration_secs: 30,
+    max_concurrent: 1,
+    payload_days: 7,
+    incident_evidence_days: 14,
+  };
+  const writes: unknown[] = [];
+  await page.route("**/api/workbench/test-limits/acme", (route) =>
+    route.fulfill({
+      json: {
+        limits,
+        ceilings: {
+          ...limits,
+          max_input_bytes: 1000000,
+          max_steps: 64,
+          max_duration_secs: 900,
+          max_concurrent: 32,
+          payload_days: 365,
+          incident_evidence_days: 3650,
+        },
+      },
+    }),
+  );
+  await page.route("**/api/workbench/test-profiles/acme", (route) =>
+    route.fulfill({ json: [] }),
+  );
+  await page.route("**/api/workbench/test-profiles/acme/*", (route) => {
+    writes.push(route.request().postDataJSON());
+    return route.fulfill({
+      json: { id: "new", revision: 1, enabled: true, rules: [] },
+    });
+  });
+  await page.goto("/settings?view=registry");
+  await page
+    .getByRole("button", { name: "Workbench tests", exact: true })
+    .click();
+  for (const [label, minimum] of [
+    ["Input bytes", 1024],
+    ["Seconds per test", 5],
+  ] as const) {
+    const input = page.getByLabel(label, { exact: true });
+    await expect(input).toHaveAttribute("min", String(minimum));
+    await input.fill(String(minimum - 1));
+    expect(
+      await input.evaluate(
+        (element: HTMLInputElement) => element.validity.rangeUnderflow,
+      ),
+    ).toBe(true);
+    await input.fill(String(minimum));
+  }
+  await page.getByLabel("Profile", { exact: true }).last().fill("new");
+  await page.getByLabel("Rules (JSON)", { exact: true }).fill("{}");
+  await page.getByRole("button", { name: "Save profile", exact: true }).click();
+  await expect(
+    page.getByText("Enter a valid JSON array of rules.", { exact: true }),
+  ).toBeVisible();
+  expect(writes).toEqual([]);
+  await page.getByLabel("Rules (JSON)", { exact: true }).fill("[]");
+  await page.getByRole("button", { name: "Save profile", exact: true }).click();
+  await expect
+    .poll(() => writes)
+    .toEqual([{ expected_revision: 0, enabled: true, rules: [] }]);
 });
 
 test("Tenant profile writers page to later profiles and keep the current revision on save", async ({

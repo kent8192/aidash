@@ -139,3 +139,27 @@ test("closing the popup settles the flow even while authorization is loading", a
   assert.deepEqual(b.navigations, []);
   assert.equal(b.listeners.size, 0);
 });
+
+test("a blocked popup falls back to full-page authorization", async (t) => {
+  const b = browser(t, true);
+  assert.equal(
+    await authorizePopup(async () => "https://issuer.example/authorize"),
+    "redirected",
+  );
+  assert.deepEqual(b.navigations, [
+    ["page", "https://issuer.example/authorize"],
+  ]);
+  assert.equal(b.listeners.size, 0);
+});
+
+test("a failed start closes the blank popup and releases the listener", async (t) => {
+  const b = browser(t);
+  await assert.rejects(
+    authorizePopup(async () => {
+      throw new Error("offline");
+    }),
+    /offline/,
+  );
+  assert.equal(b.popup.closed, true);
+  assert.equal(b.listeners.size, 0);
+});

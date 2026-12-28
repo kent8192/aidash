@@ -2,9 +2,12 @@
 //! sees them.
 use super::native_database::{DatabaseFixture, admin_pool, database, owner_pool};
 use aidash_application::tenancy::{TEST_FIXTURE, TenancyScope};
+use aidash_server::apps::identity::models::TenantDataProtection;
 use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::scope::{SCOPE_SETTING, TENANT_SETTING};
 use aidash_server::database::{native, policy, runtime};
+use chrono::Utc;
+use reinhardt::db::orm::Model;
 use rstest::rstest;
 use serde_json::Value;
 
@@ -211,6 +214,73 @@ async fn work_without_a_usable_scope_cannot_reach_tenant_owned_rows(
 	probe.drop().await;
 }
 
+fn rule(tenant: &str) -> TenantDataProtection {
+	TenantDataProtection {
+		tenant: tenant.to_owned(),
+		level: "no_training".to_owned(),
+		forbid_plan_connections: false,
+		forbid_keyless_endpoints: false,
+		updated_at: Utc::now(),
+		updated_by: "deployment_administrator".to_owned(),
+	}
+}
+
+async fn rules(pool: &native::Pool, scope: &TenancyScope) -> aidash_server::Result<Vec<String>> {
+	pool.atomic(scope, async |tx| {
+		Ok(TenantDataProtection::objects()
+			.all()
+			.all_with_executor(tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?
+			.into_iter()
+			.map(|rule| rule.tenant)
+			.collect())
+	})
+	.await
+}
+
+#[rstest]
+#[tokio::test]
+async fn orm_work_on_a_tenant_owned_table_stays_in_its_tenant(#[future] database: DatabaseFixture) {
+	// Arrange
+	let f = database.await;
+	let pool = server_pool(&f).await;
+	let acme = TenancyScope::tenant("acme").unwrap();
+	for tenant in ["acme", "beta", "gamma"] {
+		f.tenant(tenant).await;
+	}
+	for tenant in ["acme", "beta"] {
+		pool.atomic(&TEST_FIXTURE, async |tx| {
+			TenantDataProtection::objects()
+				.create_with_conn(tx, &rule(tenant))
+				.await?;
+			Ok(())
+		})
+		.await
+		.unwrap();
+	}
+	// Act
+	let seen = rules(&pool, &acme).await.unwrap();
+	let foreign = pool
+		.atomic(&acme, async |tx| {
+			TenantDataProtection::objects()
+				.create_with_conn(tx, &rule("gamma"))
+				.await?;
+			Ok(())
+		})
+		.await;
+	let no_tenant = rules(&pool, &TenancyScope::NoTenant).await;
+	// Assert
+	assert_eq!(seen, ["acme"]);
+	let error = foreign.unwrap_err().to_string();
+	assert!(error.contains(CHECK_FAILED), "{error}");
+	let error = no_tenant.unwrap_err().to_string();
+	assert!(error.contains(SCOPE_MISSING), "{error}");
+	let mut all = rules(&pool, &TEST_FIXTURE).await.unwrap();
+	all.sort();
+	assert_eq!(all, ["acme", "beta"]);
+}
+
 /// A row of each Tenant in a table that gained its `tenant` column in #265. The
 /// superuser writes them with foreign keys off, so a row needs none of its
 /// parents; what the test asks is how the policy treats the row.
@@ -311,4 +381,99 @@ async fn tables_that_gained_a_tenant_hide_other_tenants_and_refuse_their_values(
 	let error = written.unwrap_err().to_string();
 	assert!(error.contains(CHECK_FAILED), "{table}: {error}");
 	admin.close().await;
+}
+
+/// Every plan node of a JSON `EXPLAIN`, depth first.
+fn nodes(plan: &Value, found: &mut Vec<Value>) {
+	found.push(plan.clone());
+	for child in plan["Plans"].as_array().into_iter().flatten() {
+		nodes(child, found);
+	}
+}
+
+#[rstest]
+#[case::run_load_grant(
+	"SELECT EXISTS (SELECT 1 FROM authorization_execution \
+	 WHERE run_id = '00000000-0000-0000-0000-000000000001' \
+	 AND thread_id = '00000000-0000-0000-0000-000000000002')",
+	"authorization_execution_pkey"
+)]
+#[case::policy_revision(
+	"SELECT * FROM authorization_revisions WHERE tenant = 'acme' AND revision = 1",
+	"authorization_revisions_pkey"
+)]
+#[case::approval(
+	"SELECT * FROM core_records WHERE id = '00000000-0000-0000-0000-000000000001'",
+	"core_records_pkey"
+)]
+#[case::generation_request(
+	"SELECT * FROM generation_requests WHERE id = '00000000-0000-0000-0000-000000000001'",
+	"generation_requests_pkey"
+)]
+#[case::event_replay(
+	"SELECT * FROM events WHERE thread_id = '00000000-0000-0000-0000-000000000001' \
+	 AND sequence > 0 ORDER BY sequence LIMIT 100",
+	"events_thread"
+)]
+#[case::server_sent_event_read(
+	"SELECT * FROM events WHERE sequence > 0 ORDER BY sequence LIMIT 100",
+	"events_pkey"
+)]
+#[case::activation_claim(
+	concat!(
+		"SELECT generation FROM run_activations WHERE state <> 'settled' ",
+		"AND due_at <= CURRENT_TIMESTAMP ORDER BY due_at, generation LIMIT 64 ",
+		"FOR ",
+		"UPDATE SKIP LOCKED"
+	),
+	"activation_due"
+)]
+#[tokio::test]
+async fn hot_reads_use_their_index_and_evaluate_the_policy_once(
+	#[future] database: DatabaseFixture,
+	#[case] query: &str,
+	#[case] index: &str,
+) {
+	// Arrange: the planner may prefer a sequential scan on an empty table, so
+	// disable it to ask whether the policy leaves the index usable.
+	let f = database.await;
+	let pool = server_pool(&f).await;
+	let explain = format!("EXPLAIN (VERBOSE, FORMAT JSON) {query}");
+	// Act
+	let plan = pool
+		.scoped(&TenancyScope::tenant("acme").unwrap(), async |tx| {
+			native::query("SET LOCAL enable_seqscan = off")
+				.execute(&mut **tx)
+				.await?;
+			native::query_scalar::<Value>(&explain)
+				.scalar_one(&mut **tx)
+				.await
+		})
+		.await
+		.unwrap();
+	// Assert
+	let mut all = Vec::new();
+	nodes(&plan[0]["Plan"], &mut all);
+	assert!(
+		all.iter().any(|node| node["Index Name"] == index),
+		"{index} unused: {plan:#}"
+	);
+	let (init, rest): (Vec<_>, Vec<_>) = all
+		.iter()
+		.partition(|node| node["Parent Relationship"] == "InitPlan");
+	let calls = |node: &Value, function: &str| node.to_string().contains(function);
+	for function in ["aidash_deployment_scope()", "aidash_scope_tenant()"] {
+		assert!(
+			init.iter().any(|node| calls(node, function)),
+			"{function} is not an InitPlan: {plan:#}"
+		);
+		assert!(
+			rest.iter().all(|node| {
+				let mut own = (*node).clone();
+				own.as_object_mut().unwrap().remove("Plans");
+				!calls(&own, function)
+			}),
+			"{function} runs per row: {plan:#}"
+		);
+	}
 }

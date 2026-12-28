@@ -335,6 +335,26 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn wire_read_payload_validates_strictly() {
+		let id = Uuid::new_v4();
+		assert!(matches!(
+			parse_command(READ_OPERATION, &json!({"delivery_ref": id})),
+			Ok(ParsedCommand::Read {
+				delivery_ref,
+				run_id: None
+			}) if delivery_ref == id
+		));
+		assert!(matches!(
+			parse_command(READ_OPERATION, &json!({"delivery_ref": id, "extra": true})),
+			Err(crate::Error::Invalid(_))
+		));
+		assert!(matches!(
+			parse_command(READ_OPERATION, &json!({"delivery_ref": "not-a-uuid"})),
+			Err(crate::Error::Invalid(_))
+		));
+	}
+
+	#[test]
 	fn wire_decide_args_and_command_validate_constraints() {
 		let id = Uuid::new_v4();
 		let parsed = parse_decide_args(&json!({

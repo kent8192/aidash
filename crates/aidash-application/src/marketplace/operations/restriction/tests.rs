@@ -74,6 +74,14 @@ async fn active_revision_restriction_changes_while_a_newer_revision_is_staged() 
 }
 
 #[tokio::test]
+async fn an_empty_restriction_clears_the_stored_one() {
+	let (mut scope, mut input) = staged().await;
+	input.installations[0].restriction = CatalogRestriction::default();
+	restrict_active(&mut scope, &input).await.unwrap();
+	assert_eq!(scope.restrictions, vec![RestrictionChange::Replace(None)]);
+}
+
+#[tokio::test]
 async fn stale_or_unapproved_selections_fail_before_any_write() {
 	for change in 0..7 {
 		let (mut scope, mut input) = staged().await;

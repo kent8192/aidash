@@ -122,6 +122,31 @@ class TenantIAMTests(unittest.TestCase):
             with self.assertRaises(HTTPError):
                 reconcile_environment(OUTPUT, api=api)
 
+    def test_rest_transport_uses_exact_tenant_resource(self):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def read(self):
+                return b'{"etag":"fixture"}'
+
+        with (
+            patch("gcip.run", return_value=b"token"),
+            patch("gcip.urllib.request.urlopen", return_value=Response()) as request,
+        ):
+            TenantIAM().call(
+                "projects/aidash-fixture/tenants/pool-a", "getIamPolicy", {}
+            )
+        sent = request.call_args.args[0]
+        self.assertEqual(
+            sent.full_url,
+            "https://identitytoolkit.googleapis.com/admin/v2/projects/aidash-fixture/tenants/pool-a:getIamPolicy",
+        )
+        self.assertEqual(sent.get_header("Authorization"), "Bearer token")
+
 
 class FakeMFA(TenantMFA):
     def __init__(self, tenant):
@@ -205,6 +230,10 @@ class AuthorizedDomainTests(unittest.TestCase):
 
 
 class TenantMFATests(unittest.TestCase):
+    def test_new_tenant_without_mfa_config_already_holds_the_disabled_requirement(self):
+        api = FakeMFA({"name": "projects/aidash-fixture/tenants/pool-a"})
+        self.assertEqual(dict(reconcile_mfa(DECLARED, api=api)), {})
+        self.assertFalse(api.patches)
 
     def test_enabled_factors_are_drift_and_replaced_by_the_complete_declared_config(self):
         for actual, fields in (
@@ -218,6 +247,16 @@ class TenantMFATests(unittest.TestCase):
                 self.assertEqual(api.patches, [{"mfaConfig": DISABLED}])
                 self.assertEqual(dict(reconcile_mfa(DECLARED, api=api)), {})
                 self.assertEqual(len(api.patches), 1)
+
+    def test_inert_provider_configs_are_not_drift(self):
+        api = FakeMFA({"mfaConfig": {"state": "STATE_UNSPECIFIED", "enabledProviders": ["PROVIDER_UNSPECIFIED"], "providerConfigs": [{"state": "DISABLED", "totpProviderConfig": {"adjacentIntervals": 5}}]}})
+        self.assertEqual(dict(reconcile_mfa(DECLARED, api=api)), {})
+        self.assertFalse(api.patches)
+
+    def test_state_without_a_declaration_is_left_for_its_next_apply(self):
+        api = FakeMFA({"mfaConfig": {"state": "ENABLED"}})
+        self.assertEqual(dict(reconcile_mfa(OUTPUT, api=api)), {})
+        self.assertFalse(api.patches)
 
     def test_enabled_and_mandatory_requirements_hold_the_complete_totp_config(self):
         for state, intervals in (("enabled", 5), ("mandatory", 0), ("mandatory", 10)):
@@ -248,6 +287,23 @@ class TenantMFATests(unittest.TestCase):
         self.assertEqual(dict(reconcile_mfa(DECLARED, api=api)), {"pool-a": ["providerConfigs", "state"]})
         self.assertEqual(api.patches, [{"mfaConfig": DISABLED}])
 
+    def test_unsupported_requirement_is_refused_before_any_write(self):
+        for declared in (
+            "mandatory",
+            declare("required"),
+            declare("enabled", 11),
+            declare("enabled", -1),
+            declare("enabled", 2.5),
+            declare("enabled", True),
+            {"state": "enabled"},
+        ):
+            with self.subTest(declared=declared):
+                api = FakeMFA({"mfaConfig": {"state": "ENABLED"}})
+                output = dict(OUTPUT, gcip=dict(OUTPUT["gcip"], mfa={"pool-a": declared}))
+                with self.assertRaisesRegex(ValueError, "Unsupported MFA Requirement"):
+                    dict(reconcile_mfa(output, api=api))
+                self.assertFalse(api.patches)
+
     def test_a_later_tenant_failure_cannot_hide_an_earlier_correction(self):
         class LaterFailure(FakeMFA):
             def call(self, method, resource, body=None):
@@ -263,6 +319,29 @@ class TenantMFATests(unittest.TestCase):
         self.assertEqual(api.patches, [{"mfaConfig": DISABLED}])
         with self.assertRaises(HTTPError):
             next(corrections)
+
+    def test_rest_transport_reads_and_patches_only_the_tenant_mfa_config(self):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def read(self):
+                return b'{"mfaConfig":{"state":"ENABLED"}}'
+
+        with (
+            patch("gcip.run", return_value=b"token"),
+            patch("gcip.urllib.request.urlopen", return_value=Response()) as request,
+        ):
+            TenantMFA().reconcile("aidash-fixture", "pool-a", declare("disabled"))
+        read, write = (call.args[0] for call in request.call_args_list)
+        base = "https://identitytoolkit.googleapis.com/v2/projects/aidash-fixture/tenants/pool-a"
+        self.assertEqual((read.get_method(), read.full_url, read.data), ("GET", base, None))
+        self.assertEqual((write.get_method(), write.full_url), ("PATCH", base + "?updateMask=mfaConfig"))
+        self.assertEqual(json.loads(write.data), {"mfaConfig": DISABLED})
+        self.assertEqual(write.get_header("Authorization"), "Bearer token")
 
 
 class RuntimeConfigTests(unittest.TestCase):
@@ -334,6 +413,90 @@ class RuntimeConfigTests(unittest.TestCase):
                 "rotated",
             )
 
+    def test_the_shared_pool_reaches_the_runtime_and_leaves_with_it(self):
+        raw = {"dashboard": {"gcip": {"web_api_key": "public"}}}
+        published = []
+
+        def command(*args, **kwargs):
+            if "list" in args:
+                return b'[{"name":"projects/aidash-fixture/secrets/runtime/versions/1","state":"ENABLED"}]'
+            if "access" in args:
+                return json.dumps(raw).encode()
+            if "add" in args:
+                published.append(json.loads(kwargs["data"]))
+            return b""
+
+        shared = deepcopy(OUTPUT)
+        shared["gcip"].update(tenant_ids=["pool-a", "pool-s"], shared_pool="pool-s")
+        with patch("controller.run", side_effect=command):
+            controller.provision_secret({"project_id": "aidash-fixture"}, shared, "test")
+            gcip = published[-1]["dashboard"]["gcip"]
+            self.assertEqual(gcip["shared_pool"], "pool-s")
+            self.assertEqual(gcip["tenant_bindings"], {"pool-a": "acme"})
+            raw.clear()
+            raw.update(published[-1])
+            controller.provision_secret({"project_id": "aidash-fixture"}, OUTPUT, "test")
+            self.assertNotIn("shared_pool", published[-1]["dashboard"]["gcip"])
+            raw.clear()
+            raw.update({"dashboard": {"gcip": dict(gcip)}})
+            disabled = deepcopy(OUTPUT)
+            disabled["gcip"] = {}
+            controller.provision_secret({"project_id": "aidash-fixture"}, disabled, "test")
+            self.assertNotIn("shared_pool", published[-1]["dashboard"]["gcip"])
+
+    def test_mandatory_pools_reach_the_runtime_as_a_sign_in_hint(self):
+        raw = {"dashboard": {"gcip": {"web_api_key": "public"}}}
+
+        def command(*args, **kwargs):
+            if "list" in args:
+                return b'[{"name":"projects/aidash-fixture/secrets/runtime/versions/1","state":"ENABLED"}]'
+            if "access" in args:
+                return json.dumps(raw).encode()
+            if "add" in args:
+                raw.clear()
+                raw.update(json.loads(kwargs["data"]))
+            return b""
+
+        def hint(mfa):
+            output = deepcopy(OUTPUT)
+            if mfa is not None:
+                output["gcip"]["mfa"] = mfa
+            controller.provision_secret({"project_id": "aidash-fixture"}, output, "test")
+            return raw["dashboard"]["gcip"]["mfa_mandatory"]
+
+        with patch("controller.run", side_effect=command):
+            # State written before tenant MFA existed lists none.
+            self.assertEqual(hint(None), [])
+            self.assertEqual(hint({"pool-a": declare("enabled")}), [])
+            self.assertEqual(hint({"pool-a": declare("mandatory")}), ["pool-a"])
+            self.assertEqual(hint({"pool-a": declare("disabled")}), [])
+
+    def test_auth_helper_follows_the_applied_release_output(self):
+        raw = {"dashboard": {"gcip": {"web_api_key": "public"}}}
+
+        def command(*args, **kwargs):
+            if "list" in args:
+                return b'[{"name":"projects/aidash-fixture/secrets/runtime/versions/1","state":"ENABLED"}]'
+            if "access" in args:
+                return json.dumps(raw).encode()
+            if "add" in args:
+                raw.clear()
+                raw.update(json.loads(kwargs["data"]))
+            return b""
+
+        firebase = deepcopy(OUTPUT)
+        firebase["gcip"]["auth_helper"] = "firebase"
+        with patch("controller.run", side_effect=command):
+            # A refresh reloads a release deployed before the edge proxied the
+            # helper; the default needs no key.
+            controller.provision_secret({"project_id": "aidash-fixture"}, firebase, "test")
+            self.assertNotIn("auth_helper", raw["dashboard"]["gcip"])
+            self.assertEqual(raw["dashboard"]["gcip"]["tenant_bindings"], {"pool-a": "acme"})
+            controller.provision_secret({"project_id": "aidash-fixture"}, OUTPUT, "test")
+            self.assertEqual(raw["dashboard"]["gcip"]["auth_helper"], "public_origin")
+            controller.provision_secret({"project_id": "aidash-fixture"}, firebase, "test")
+            self.assertNotIn("auth_helper", raw["dashboard"]["gcip"])
+
     def test_oidc_and_gcip_runtime_configuration_cannot_coexist(self):
         with patch(
             "controller.run",
@@ -343,6 +506,19 @@ class RuntimeConfigTests(unittest.TestCase):
             ],
         ):
             with self.assertRaises(controller.Refused):
+                controller.provision_secret(
+                    {"project_id": "aidash-fixture"}, OUTPUT, "test"
+                )
+
+    def test_legacy_oidc_environment_cannot_coexist_with_gcip(self):
+        with patch(
+            "controller.run",
+            side_effect=[
+                b'[{"name":"projects/aidash-fixture/secrets/runtime/versions/1","state":"ENABLED"}]',
+                b'{"AIDASH_OIDC_CLIENT_ID":"legacy"}',
+            ],
+        ):
+            with self.assertRaisesRegex(controller.Refused, "Remove OIDC"):
                 controller.provision_secret(
                     {"project_id": "aidash-fixture"}, OUTPUT, "test"
                 )

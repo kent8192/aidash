@@ -222,6 +222,19 @@ async fn task_pod_observations_claim_nothing_for_a_pod_that_only_starts() {
 }
 
 #[tokio::test]
+async fn task_pod_observations_report_a_helper_this_runner_cannot_drive() {
+	let root = tempfile::tempdir().unwrap();
+	let mut cluster = Cluster::default();
+	cluster.incompatible_peer = Some("aidash-pod-helper");
+	let server = Server::start(&cluster, root.path()).await;
+	accepted(&server, &request("pod_ensure")).await;
+	let poll = server.call(OBSERVATIONS, None).await;
+	let pod = &poll["snapshot"]["pods"][0];
+	assert_eq!(pod["base"]["compatible"], false);
+	assert_eq!(pod["ready"], false);
+}
+
+#[tokio::test]
 async fn lost_pod_preserves_old_uid_guard_proof_across_replacement_outage_and_restart() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
@@ -965,6 +978,131 @@ async fn init_to_execution_guard_transition_uses_execution_identity_across_loss_
 	assert_eq!(term_reqs[0]["pod_uid"], json!(old_uid));
 	assert_eq!(term_reqs[0]["container_name"], json!("execution"));
 	assert_eq!(term_reqs[0]["container_id"], json!("a".repeat(64)));
+}
+
+#[tokio::test]
+async fn the_monitor_stops_neither_an_idle_nor_an_unknown_pod() {
+	let cluster = Cluster::default();
+	let elsewhere = tempfile::tempdir().unwrap();
+	let other = Server::start(&cluster, elsewhere.path()).await;
+	accepted(&other, &request("warm_pod_ensure")).await;
+	other.shutdown().await;
+
+	// Long idle and unready, and a Pod seen without a journal long ago.
+	let root = tempfile::tempdir().unwrap();
+	let server = Server::start(&cluster, root.path()).await;
+	let ensure = request("pod_ensure");
+	let name = accepted(&server, &ensure).await["pod"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let pod = ensure["body"]["placement"]["pod_id"].as_str().unwrap();
+	let folder = root.path().join("task-pods");
+	let record = folder.join(format!(
+		"{pod}/task-{pod}-1/execution-v2-spaces/{name}.json"
+	));
+	let mut state: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+	assert_eq!(state["admitted"], true);
+	state["last_command_at"] = json!(1.0);
+	fs::write(&record, state.to_string()).unwrap();
+	cluster.starting(&name);
+	let unready = json!({"uid":cluster.pod(&name).unwrap().metadata.uid,"at":1});
+	let journal = folder.join(format!("{pod}/task-{pod}-1"));
+	fs::write(journal.join("unready.json"), unready.to_string()).unwrap();
+	let running = async || -> serde_json::Map<String, Value> {
+		let pods = cluster.list("aidash.run/task-layer").await.unwrap();
+		pods.into_iter()
+			.map(|p| {
+				let first_seen = json!({"uid":p.metadata.uid,"since":1});
+				(p.metadata.name.unwrap(), first_seen)
+			})
+			.collect()
+	};
+	let before = running().await;
+	assert_eq!(before.len(), 2);
+	fs::write(
+		folder.join("orphan-observations.json"),
+		Value::from(before.clone()).to_string(),
+	)
+	.unwrap();
+
+	server.monitor();
+	// The monitor samples a Pod only after it decided not to stop it.
+	timeout(Duration::from_secs(5), async {
+		while !cluster
+			.guard_requests
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|r| r["action"] == "v2_usage" && r["pod_name"] == name)
+		{
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the monitor did not reach the idle Pod");
+	assert_eq!(running().await, before);
+	// A sample of 500 MiB grows the reservation to 768 MiB on the same Pod.
+	let patch = timeout(Duration::from_secs(5), async {
+		loop {
+			if let Some((_, patch)) = cluster
+				.resizes
+				.lock()
+				.unwrap()
+				.iter()
+				.find(|(pod, _)| pod == &name)
+			{
+				return patch.clone();
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the monitor did not resize the Pod");
+	assert_eq!(patch["metadata"]["uid"], unready["uid"]);
+	assert!(patch["metadata"]["resourceVersion"].is_string());
+	assert_eq!(
+		patch["spec"],
+		json!({"resources":{"requests":{"cpu":"250m","memory":(768 << 20).to_string()}}})
+	);
+}
+
+#[tokio::test]
+async fn capacity_routes_describe_live_pods_and_lease_routes_are_gone() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	let ensure = request("pod_ensure");
+	let name = accepted(&server, &ensure).await["pod"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let allocations = server.call("/v2/allocations", None).await;
+	assert_eq!(allocations.as_array().unwrap().len(), 1, "{allocations}");
+	assert_eq!(
+		allocations[0]["scratch_space_id"],
+		ensure["body"]["scratch_space_id"]
+	);
+	assert_eq!(
+		allocations[0]["pod_uid"],
+		json!(cluster.pod(&name).unwrap().metadata.uid)
+	);
+	let metrics = server.call("/v2/capacity-metrics", None).await;
+	assert_eq!(metrics["orphans_deleted"], 0);
+	assert_eq!(metrics["unavailable"], json!({}));
+
+	*cluster.fail_read.lock().unwrap() = Some("pods");
+	for path in ["/v2/allocations", "/v2/capacity-metrics"] {
+		let (status, refusal) = server.exchange(path, None).await;
+		assert_eq!(status, 503, "{path}: {refusal}");
+	}
+	*cluster.fail_read.lock().unwrap() = None;
+
+	for path in ["/v3/task-pods/leases", "/v3/task-pods/leases/confirm"] {
+		for body in [None, Some(&json!({"boot":Uuid::new_v4(),"pods":[]}))] {
+			assert_eq!(server.exchange(path, body).await.0, 404, "{path}");
+		}
+	}
 }
 
 /// A spare without a storage slot must not consume another Task's lease.

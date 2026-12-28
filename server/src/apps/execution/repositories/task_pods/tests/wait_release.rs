@@ -717,6 +717,377 @@ async fn live_process_blocks_release_identifies_holder_and_notifies_conductor_on
 	assert!(notices[0].content.contains("live process prevents release"));
 }
 
+async fn thread_node(rig: &Rig) -> aidash_domain::nodes::NodeName {
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let node: String = crate::database::native::query_scalar(
+		&Query::select()
+			.column("node")
+			.from("threads")
+			.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	aidash_domain::nodes::NodeName::parse(&node).unwrap()
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn nested_task_plan_card_notifies_root_conductor(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let node = thread_node(&rig).await;
+
+	let conductor_task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let conductor_run = rig
+		.insert_run(
+			conductor_task.id,
+			aidash_domain::tool::conductor::ID,
+			"WAITING",
+			None,
+		)
+		.await;
+
+	let (plan_thread, subnode_thread) = {
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(rig.thread_id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("conducted", true)
+					.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)));
+			},
+		)
+		.await
+		.unwrap();
+		let plan = rig
+			.store
+			.create_thread_in(
+				&mut tx,
+				crate::store::ThreadInsert {
+					card_thread_id: Some(rig.thread_id),
+					id: Uuid::new_v4(),
+					tenant: "acme",
+					node: &node,
+					title: "Task Plan Card",
+					scratch_space_id: rig.space,
+					created_by: "alice",
+					completion_review: None,
+				},
+			)
+			.await
+			.unwrap();
+		rig.store
+			.record_thread_tenant_in(&mut tx, plan.id, "acme", "alice")
+			.await
+			.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(plan.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("conducted", true)
+					.and_where(Expr::col("id").eq(Expr::value(plan.id)));
+			},
+		)
+		.await
+		.unwrap();
+		let subnode = rig
+			.store
+			.create_thread_in(
+				&mut tx,
+				crate::store::ThreadInsert {
+					card_thread_id: Some(plan.id),
+					id: Uuid::new_v4(),
+					tenant: "acme",
+					node: &node,
+					title: "Queue Subnode",
+					scratch_space_id: rig.space,
+					created_by: "alice",
+					completion_review: None,
+				},
+			)
+			.await
+			.unwrap();
+		rig.store
+			.record_thread_tenant_in(&mut tx, subnode.id, "acme", "alice")
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		(plan.id, subnode.id)
+	};
+	let _ = plan_thread;
+
+	let waiting = running(&rig.store, &rig.scope, subnode_thread, None).await;
+	let holder = running(&rig.store, &rig.scope, subnode_thread, None).await;
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		waits::record_with_live(
+			&mut tx,
+			"acme",
+			rig.space,
+			waiting.id,
+			&rig.settings,
+			None,
+			waits::WaitKind::Budget,
+			&std::collections::HashSet::from([holder.id]),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	test_root(async |outside| {
+		super::super::wait_release::notify_unresolvable(
+			outside,
+			&rig.store,
+			"acme",
+			rig.space,
+			waiting.id,
+			&std::collections::HashSet::from([holder.id]),
+			false,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let notices: Vec<_> = RunInput::objects()
+		.filter(RunInput::field_run_id().eq(conductor_run))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|input| {
+			input
+				.idempotency_key
+				.starts_with(aidash_domain::run_input::TEAM_NOTICE_PREFIX)
+		})
+		.collect();
+	assert_eq!(notices.len(), 1);
+	assert!(notices[0].content.contains(&waiting.id.to_string()));
+	let message_thread = crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("thread_id")
+			.from("messages")
+			.and_where(Expr::col("idempotency_key").eq(notices[0].idempotency_key.clone()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(message_thread, rig.thread_id);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn cluster_wide_notify_respects_progressing_holders_in_other_spaces(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let node = thread_node(&rig).await;
+
+	let conductor_task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let conductor_run = rig
+		.insert_run(
+			conductor_task.id,
+			aidash_domain::tool::conductor::ID,
+			"WAITING",
+			None,
+		)
+		.await;
+	let waiting = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		waits::record(
+			&mut tx,
+			"acme",
+			rig.space,
+			waiting.id,
+			&rig.settings,
+			Some("Pod admission pending in cluster.".into()),
+			waits::WaitKind::Cluster,
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	let other_space = Uuid::new_v4();
+	let other_thread = {
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		crate::apps::workspaces::repositories::scratch::insert(
+			&mut *tx,
+			"acme",
+			&aidash_domain::scratch::ScratchSpace {
+				id: other_space,
+				is_default: false,
+				node: node.clone(),
+				name: "Other Space".into(),
+				creator: "alice".into(),
+				members: Default::default(),
+				state: aidash_domain::scratch::ScratchState::Active,
+				revision: 0,
+				wipe_generation: 0,
+				wipe_completed_generation: 0,
+				settings: aidash_domain::scratch::ScratchSettings::for_node(),
+				created_at: Utc::now(),
+				last_used_at: Utc::now(),
+			},
+		)
+		.await
+		.unwrap();
+		let th = rig
+			.store
+			.create_thread_in(
+				&mut tx,
+				crate::store::ThreadInsert {
+					card_thread_id: None,
+					id: Uuid::new_v4(),
+					tenant: "acme",
+					node: &node,
+					title: "Other Space Thread",
+					scratch_space_id: other_space,
+					created_by: "alice",
+					completion_review: None,
+				},
+			)
+			.await
+			.unwrap();
+		rig.store
+			.record_thread_tenant_in(&mut tx, th.id, "acme", "alice")
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		th
+	};
+
+	let other_task = running(&rig.store, &rig.scope, other_thread.id, None).await;
+	let other_run = rig
+		.insert_run_in(
+			other_thread.id,
+			other_task.id,
+			"worker",
+			"TOOL_CALL",
+			Some(Uuid::new_v4()),
+		)
+		.await;
+	test_root(async |outside| ensure_base(outside, &rig.store, "acme", other_space).await).await;
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let other_settings = ExecutionPodSettings {
+			scratch_space_id: other_space.to_string(),
+			..rig.settings.clone()
+		};
+		assert!(
+			place(
+				&rig.store,
+				&mut tx,
+				"acme",
+				other_space,
+				other_task.id,
+				&other_settings,
+			)
+			.await
+			.unwrap()
+			.is_some()
+		);
+		tx.commit().await.unwrap();
+	}
+
+	assert!(
+		!test_root(async |outside| {
+			super::super::wait_release::release_for_task_outage(
+				outside, &rig.store, "acme", waiting.id,
+			)
+			.await
+		})
+		.await
+		.unwrap()
+	);
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let count = RunInput::objects()
+			.filter(RunInput::field_run_id().eq(conductor_run))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|input| {
+				input
+					.idempotency_key
+					.starts_with(aidash_domain::run_input::TEAM_NOTICE_PREFIX)
+			})
+			.count();
+		assert_eq!(
+			count, 0,
+			"progressing holder in another Space must suppress premature Conductor notification"
+		);
+	}
+
+	// Once the other Space's Run is paused (not progressing and not waiting-idle),
+	// cluster-wide wait has no progressing holder and notifies the Conductor.
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(other_run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("control", "PAUSED")
+					.value("control_source", "system")
+					.value_expr(
+						reinhardt::query::Alias::new("control_revision"),
+						Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(other_run)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	assert!(
+		!test_root(async |outside| {
+			super::super::wait_release::release_for_task_outage(
+				outside, &rig.store, "acme", waiting.id,
+			)
+			.await
+		})
+		.await
+		.unwrap()
+	);
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let count = RunInput::objects()
+			.filter(RunInput::field_run_id().eq(conductor_run))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|input| {
+				input
+					.idempotency_key
+					.starts_with(aidash_domain::run_input::TEAM_NOTICE_PREFIX)
+			})
+			.count();
+		assert_eq!(count, 1);
+	}
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn release_for_capacity_stops_once_start_reservation_fits_without_stowing_second_holder(

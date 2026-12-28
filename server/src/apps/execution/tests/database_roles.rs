@@ -121,6 +121,109 @@ async fn memory_recovery_init_if_missing_accepts_the_migration_owner(
 	assert_eq!(std::fs::read(home.join("ledger.cbor")).unwrap(), ledger);
 }
 
+/// The command must use the guarded maintenance connection even though the
+/// migration owner is accepted. Refusing a privileged login must leave the
+/// external ledger uninitialized.
+#[rstest]
+#[case::superuser(&["ALTER ROLE aidash_owner SUPERUSER"], "is a superuser")]
+#[case::bypassrls(&["ALTER ROLE aidash_owner BYPASSRLS"], "has BYPASSRLS")]
+#[case::replication(&["ALTER ROLE aidash_owner REPLICATION"], "has REPLICATION")]
+#[case::switched_role(
+	&["GRANT aidash_server TO aidash_owner", "ALTER ROLE aidash_owner SET role = 'aidash_server'"],
+	"starts as another role"
+)]
+#[tokio::test]
+async fn memory_recovery_init_if_missing_refuses_a_privileged_migration_login(
+	#[future] database: DatabaseFixture,
+	#[case] grants: &[&str],
+	#[case] reason: &str,
+) {
+	// Arrange: role DDL that Reinhardt Query cannot express. Change the owner's
+	// attributes only after the fixture has migrated, as a misconfigured Job login.
+	let f = database.await;
+	let admin = sqlx::PgPool::connect(&with_login(&f.url, ADMIN))
+		.await
+		.unwrap();
+	for statement in grants {
+		sqlx::query(statement).execute(&admin).await.unwrap();
+	}
+	admin.close().await;
+	let directory = tempfile::tempdir().unwrap();
+	let home = directory.path().join("home");
+	std::fs::create_dir(&home).unwrap();
+	let mut command = super::deployment::deployment_command(&f.owner_url, directory.path());
+	command
+		.args(["memory-recovery", "init-if-missing", "--directory"])
+		.arg(&home);
+	// Act
+	let output = command.output().await.expect("run memory-recovery");
+	// Assert: the login guard refuses the command before it creates a ledger.
+	let stderr = String::from_utf8_lossy(&output.stderr);
+	assert!(!output.status.success(), "{stderr}");
+	assert!(stderr.contains(reason), "{stderr}");
+	assert!(!home.join("epoch.cbor").exists());
+	assert!(!home.join("ledger.cbor").exists());
+}
+
+/// A login that owns no table but owns a schema can still create and drop
+/// objects in it, so it is refused as well.
+#[rstest]
+#[tokio::test]
+async fn server_refuses_a_login_that_owns_a_schema(#[future] database: DatabaseFixture) {
+	// Arrange: role and schema DDL that Reinhardt Query cannot express.
+	let f = database.await;
+	let admin = sqlx::PgPool::connect(&with_login(&f.url, ADMIN))
+		.await
+		.unwrap();
+	for statement in [
+		"CREATE ROLE schema_probe LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD NULL",
+		"CREATE SCHEMA probe AUTHORIZATION schema_probe",
+	] {
+		sqlx::query(statement).execute(&admin).await.unwrap();
+	}
+	admin.close().await;
+	let url = with_login(&f.url, "schema_probe");
+	// Act
+	let refused = runtime::connect(&url, 2).await;
+	// Assert
+	let error = refused.err().expect("a schema owner is refused");
+	assert!(error.to_string().contains("owns a schema"), "{error}");
+}
+
+/// Membership in the owning role carries its ownership, through inheritance
+/// or `SET ROLE`, so a member of `aidash_owner` is refused like the owner.
+#[rstest]
+#[case::inherited("INHERIT")]
+#[case::set_role_only("NOINHERIT")]
+#[tokio::test]
+async fn server_refuses_a_member_of_the_owner_role(
+	#[future] database: DatabaseFixture,
+	#[case] inheritance: &str,
+) {
+	// Arrange: role DDL that Reinhardt Query cannot express.
+	let f = database.await;
+	let admin = sqlx::PgPool::connect(&with_login(&f.url, ADMIN))
+		.await
+		.unwrap();
+	for statement in [
+		format!(
+			"CREATE ROLE member_probe LOGIN {inheritance} NOSUPERUSER NOBYPASSRLS PASSWORD NULL"
+		),
+		format!("GRANT {} TO member_probe", OWNER),
+	] {
+		sqlx::query(&statement).execute(&admin).await.unwrap();
+	}
+	admin.close().await;
+	let url = with_login(&f.url, "member_probe");
+	// Act
+	let refused = runtime::connect(&url, 2).await;
+	// Assert
+	let error = refused
+		.err()
+		.expect("a member of the owner role is refused");
+	assert!(error.to_string().contains("owns the database"), "{error}");
+}
+
 /// Privileges a login can gain without owning a schema or relation are refused
 /// too: REPLICATION, SET-capable membership in a BYPASSRLS or REPLICATION role,
 /// membership in a role that reaches the server's files or programs, CREATE,
@@ -481,5 +584,40 @@ async fn startup_roles_refuse_a_database_after_a_read_only_migration_plan(
 	assert!(
 		!ledger_exists,
 		"planning and refused startup must leave the baseline unapplied"
+	);
+}
+
+/// ADR 0113 bounds the time a vanished client can retain a transaction lock.
+#[rstest]
+#[tokio::test]
+async fn runtime_pools_configure_tcp_keepalive_on_reused_connections(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let pool = runtime::connect(&database.url, 1)
+		.await
+		.unwrap()
+		.into_postgres()
+		.unwrap();
+	// pg_settings.setting reports the numeric value in the GUC's base unit.
+	let settings = "SELECT pg_backend_pid(), ARRAY(
+		SELECT setting::int FROM pg_settings
+		WHERE name IN ('tcp_keepalives_count','tcp_keepalives_idle','tcp_keepalives_interval','tcp_user_timeout')
+		ORDER BY name)";
+	let mut connection = pool.acquire().await.unwrap();
+	let before: (i32, Vec<i32>) = sqlx::query_as(settings)
+		.fetch_one(&mut *connection)
+		.await
+		.unwrap();
+	assert_eq!(before.1, [3, 15, 5, 30_000]);
+	sqlx::query("SET tcp_keepalives_idle = 90")
+		.execute(&mut *connection)
+		.await
+		.unwrap();
+	drop(connection);
+	let after: (i32, Vec<i32>) = sqlx::query_as(settings).fetch_one(&pool).await.unwrap();
+	assert_eq!(
+		after, before,
+		"the same connection regains its login settings"
 	);
 }

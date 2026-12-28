@@ -179,6 +179,49 @@ impl ProviderCatalog for Providers {
 		Ok("test-implementation".into())
 	}
 }
+#[tokio::test]
+async fn configurator_pins_offered_sandbox_tools_and_their_lifecycle() {
+	use crate::registry::system::configurator::{self, SANDBOX};
+	let [guide, agent] = configurator::definitions(NODE).unwrap();
+	let mut catalog = Catalog::new();
+	catalog.insert(guide);
+	catalog.insert(crate::registry::system::skills::configuring_apps_and_scripts().unwrap());
+	let companions = ["shell_poll", "shell_cancel", "python_poll", "python_cancel"];
+	for name in SANDBOX.iter().copied().chain(companions) {
+		catalog.core(name);
+	}
+	let root = QualifiedRef {
+		registry_deployment: NODE.into(),
+		id: agent.id.clone(),
+		version: agent.version.clone(),
+	};
+	for unavailable in [None, Some("shell")] {
+		let providers = Providers {
+			unavailable: unavailable.map(str::to_owned),
+		};
+		if unavailable.is_some() {
+			catalog
+				.entries
+				.remove(&QualifiedRef::builtin(NODE, "shell"));
+		}
+		let snapshot = resolve(&mut catalog, &providers, root.clone(), &agent, false)
+			.await
+			.unwrap();
+		snapshot.validate().unwrap();
+		for name in SANDBOX.iter().copied().chain(companions) {
+			let offered =
+				unavailable.is_none() || !matches!(name, "shell" | "shell_poll" | "shell_cancel");
+			assert_eq!(
+				snapshot
+					.bindings
+					.iter()
+					.any(|b| b.alias.as_deref() == Some(name)),
+				offered,
+				"{name}"
+			);
+		}
+	}
+}
 
 #[tokio::test]
 async fn configurator_tool_specs_explain_scratch_paths() {
@@ -257,6 +300,50 @@ async fn snapshot(
 		remote,
 	)
 	.await
+}
+
+#[tokio::test]
+async fn develop_normalization_keeps_legacy_tool_versions() {
+	let mut config = agent_config();
+	config
+		.bindings
+		.push(aidash_domain::registry::bindings::Binding::tool(reference(
+			"aidash.subnode_task",
+		)));
+	let mut agent = agent_entry(&config);
+	agent.normalize_agent(NODE).unwrap();
+	for binding in &mut agent.binding_normalization.as_mut().unwrap().bindings {
+		if binding.binding.target.id.as_str() == "aidash.subnode_task" {
+			binding.binding.target.version = "1.0.0".into();
+		}
+	}
+	let original = agent.binding_normalization.clone();
+	let resolved = resolve(
+		&mut Catalog::new(),
+		&providers(),
+		reference("agent"),
+		&agent,
+		false,
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		resolved
+			.definitions
+			.iter()
+			.find(|definition| definition.identity == resolved.agent)
+			.unwrap()
+			.definition
+			.binding_normalization,
+		original
+	);
+	assert!(
+		resolved
+			.bindings
+			.iter()
+			.any(|binding| binding.identity.id == "aidash.subnode_task"
+				&& binding.identity.version == "1.0.0")
+	);
 }
 
 #[tokio::test]
@@ -410,6 +497,33 @@ async fn mounted_source_aggregation_rejects_ambiguous_ids_and_shared_limits(
 }
 
 #[tokio::test]
+async fn defaults_are_exact_and_a_saved_snapshot_is_immutable() {
+	let mut catalog = Catalog::new();
+	let saved = snapshot(&mut catalog, &agent_config(), false)
+		.await
+		.unwrap();
+	let encoded = serde_json::to_value(&saved).unwrap();
+	catalog
+		.entries
+		.get_mut(&QualifiedRef::builtin(NODE, "workspace_read"))
+		.unwrap()
+		.name
+		.insert("en".into(), "changed".into());
+	assert_eq!(serde_json::to_value(&saved).unwrap(), encoded);
+	assert_eq!(
+		saved.bindings.len(),
+		REQUIRED_TOOLS.len()
+			+ DEFAULT_TOOLS.len()
+			+ aidash_domain::registry::bindings::EXPOSURE_TOOLS.len()
+			+ 2
+	);
+	// Model and thread source dependencies remain pinned; the built-in
+	// memory's RRF and UTF-8 algorithms are internal implementation details.
+	assert_eq!(saved.definitions.len(), saved.bindings.len() + 2);
+	let recovered: BindingSnapshot = serde_json::from_value(encoded).unwrap();
+	recovered.validate().unwrap();
+}
+#[tokio::test]
 async fn missing_required_and_tampered_definitions_fail_closed() {
 	let mut catalog = Catalog::new();
 	let mut saved = snapshot(&mut catalog, &agent_config(), false)
@@ -471,6 +585,180 @@ async fn a_python_start_pins_its_poll_and_cancel_companions() {
 			.count(),
 		2
 	);
+}
+#[tokio::test]
+async fn selecting_async_start_also_pins_companions_but_not_other_starts() {
+	let mut catalog = Catalog::new();
+	let mut config = agent_config();
+	let code = catalog.core("code_interpreter");
+	let shell = catalog.core("shell");
+	catalog.core("shell_poll");
+	catalog.core("shell_cancel");
+	catalog.core("python_poll");
+	catalog.core("python_cancel");
+	let bundle = catalog.bundle("host", vec![code.clone(), shell]);
+	config.bindings.push(Binding {
+		kind: BindingKind::Bundle,
+		target: bundle,
+		alias: None,
+		narrow: Narrowing::default(),
+		members: vec![code.id],
+		exposure: None,
+	});
+	let saved = snapshot(&mut catalog, &config, false).await.unwrap();
+	assert!(
+		saved
+			.bindings
+			.iter()
+			.any(|binding| binding.alias.as_deref() == Some("python_poll"))
+	);
+	assert!(
+		!saved
+			.bindings
+			.iter()
+			.any(|binding| binding.alias.as_deref() == Some("shell"))
+	);
+}
+#[tokio::test]
+async fn incompatible_companions_cycles_and_undeclared_members_are_rejected() {
+	let mut catalog = Catalog::new();
+	let mut config = agent_config();
+	let shell = catalog.core("shell");
+	catalog.core("shell_poll");
+	catalog.core("shell_cancel");
+	let poll = catalog
+		.entries
+		.get_mut(&QualifiedRef::builtin(NODE, "shell_poll"))
+		.unwrap();
+	poll.config = serde_json::to_value(core_descriptor(NODE, "python_poll").unwrap()).unwrap();
+	config.bindings.push(Binding::tool(shell));
+	assert!(snapshot(&mut catalog, &config, false).await.is_err());
+	let mut catalog = Catalog::new();
+	let mut config = agent_config();
+	let cycle = catalog.bundle("cycle", vec![reference("cycle")]);
+	config.bindings.push(Binding {
+		kind: BindingKind::Bundle,
+		target: cycle,
+		alias: None,
+		narrow: Narrowing::default(),
+		members: vec![],
+		exposure: None,
+	});
+	assert!(snapshot(&mut catalog, &config, false).await.is_err());
+	config.bindings[0].members = vec!["absent".into()];
+	assert!(snapshot(&mut catalog, &config, false).await.is_err());
+}
+#[tokio::test]
+async fn alias_collisions_are_checked_after_expansion() {
+	let mut catalog = Catalog::new();
+	let mut config = agent_config();
+	let get = catalog.core("outbound_get");
+	let patch = catalog.core("apply_patch");
+	let mut a = Binding::tool(get);
+	a.alias = Some("lookup".into());
+	let mut b = Binding::tool(patch);
+	b.alias = Some("lookup".into());
+	config.bindings = vec![a, b];
+	assert!(snapshot(&mut catalog, &config, false).await.is_err());
+	config.bindings.pop();
+	config.bindings[0].alias = Some("thread_read".into());
+	assert!(snapshot(&mut catalog, &config, false).await.is_err());
+}
+#[test]
+fn memory_builtins_use_the_default_provider_without_an_explicit_provider() {
+	use crate::test_support::{agent, binding, entry, resolve, try_resolve};
+	let node = "aidash://node-a";
+	let built_in_memory = ["memory_list", "memory_grep", "memory_read", "memory_amend"];
+	let memory_tools = |saved: &BindingSnapshot| -> Vec<Option<String>> {
+		saved
+			.bindings
+			.iter()
+			.filter(|b| {
+				built_in_memory
+					.iter()
+					.any(|tool| b.identity.id == format!("aidash.{tool}"))
+			})
+			.inspect(|b| {
+				assert_eq!(b.origin, BindingOrigin::Default);
+				assert_eq!(
+					b.excluded_reason.is_some(),
+					b.provider_implementation.is_none()
+				);
+			})
+			.map(|b| b.excluded_reason.clone())
+			.collect()
+	};
+	let entries = crate::test_support::builtin_entries(node);
+	let deferred = serde_json::to_value(aidash_domain::exposure::ExposurePolicy::Deferred).unwrap();
+	let mut default_agent = agent("agent");
+	default_agent.config["exposure"] = deferred.clone();
+	let saved = resolve(node, &default_agent, false, entries.clone());
+	let reasons = memory_tools(&saved);
+	assert_eq!(reasons, vec![None; 4]);
+	saved.operation("memory_read").unwrap();
+
+	let mut root = agent("agent");
+	root.config["exposure"] = deferred;
+	root.config["bindings"] = json!([binding("tool", node, "aidash.memory_read")]);
+	let saved = resolve(node, &root, false, entries.clone());
+	assert_eq!(
+		aidash_domain::registry::AgentConfig::from_snapshot(&saved)
+			.unwrap()
+			.memory
+			.unwrap()
+			.id,
+		"aidash.memory"
+	);
+	assert!(saved.operation("memory_read").is_ok());
+	for adapter in ["semantic_memory", "conversation_memory"] {
+		let mut entries = entries.clone();
+		entries.push(entry(
+			adapter,
+			"memory",
+			json!({"schema_version":1,"source":{"adapter":adapter}}),
+		));
+		root.config["bindings"] = json!([binding("memory", node, adapter)]);
+		assert!(
+			try_resolve(node, &root, false, entries)
+				.unwrap_err()
+				.to_string()
+				.contains("built in")
+		);
+	}
+}
+#[tokio::test]
+async fn remote_defaults_have_durable_exclusion_reasons_and_explicit_inputs_fail() {
+	let mut catalog = Catalog::new();
+	let mut config = agent_config();
+	let saved = resolve(
+		&mut catalog,
+		&Providers {
+			unavailable: Some("duty_list".into()),
+		},
+		reference("agent"),
+		&agent_entry(&config),
+		true,
+	)
+	.await
+	.unwrap();
+	let files = saved
+		.bindings
+		.iter()
+		.find(|binding| binding.identity.id == "aidash.duty_list")
+		.unwrap();
+	assert!(files.excluded_reason.is_some());
+	assert!(files.provider_implementation.is_none());
+	assert!(
+		saved
+			.bindings
+			.iter()
+			.any(|binding| binding.alias.as_deref() == Some("human_request")
+				&& binding.excluded_reason.is_none())
+	);
+	config
+		.bindings
+		.push(Binding::tool(QualifiedRef::builtin(NODE, "duty_list")));
+	assert!(snapshot(&mut catalog, &config, true).await.is_err());
 }
 
 #[tokio::test]
@@ -586,6 +874,15 @@ async fn installed_exact_revisions_and_current_provider_availability_are_require
 		.await
 		.is_err()
 	);
+}
+#[tokio::test]
+async fn node_identity_cannot_be_replaced_by_a_same_named_local_definition() {
+	let mut catalog = Catalog::new();
+	let mut config = agent_config();
+	let mut target = catalog.core("outbound_get");
+	target.registry_deployment = "aidash://other".into();
+	config.bindings.push(Binding::tool(target));
+	assert!(snapshot(&mut catalog, &config, false).await.is_err());
 }
 #[tokio::test]
 async fn bundle_selections_reject_undeclared_ids_with_complete_defaults() {
@@ -1636,6 +1933,67 @@ async fn remote_registry_skill_asset_reader_does_not_require_a_native_working_ar
 	assert!(!settings.core_capabilities.skills);
 }
 
+/// An Agent cannot bind an Agent on another Node (#373): the resolver asks the
+/// catalog for it like any other definition, and a snapshot that still pins one
+/// is refused.
+#[tokio::test]
+async fn an_agent_transport_to_another_node_is_resolved_like_any_other_reference() {
+	let node = "aidash://node-b";
+	let child = QualifiedRef {
+		registry_deployment: node.into(),
+		..reference("child")
+	};
+	let mut catalog = Catalog::new();
+	let descriptor = ToolDescriptor {
+		registry_deployment: NODE.into(),
+		provider: "integration.agent@1".into(),
+		operation: "invoke".into(),
+		default_alias: "remote_child".into(),
+		tier: ToolTier::Integration,
+		narrow: Default::default(),
+		lifecycle: None,
+		transport: Some(aidash_domain::tool::ToolConfig::Agent {
+			node_id: child.registry_deployment.clone(),
+			agent: child.local(),
+		}),
+	};
+	catalog.insert(entry(
+		"foreign-transport",
+		"tool",
+		serde_json::to_value(descriptor).unwrap(),
+	));
+	let mut config = agent_config();
+	config
+		.bindings
+		.push(Binding::tool(reference("foreign-transport")));
+	assert!(matches!(
+		snapshot(&mut catalog, &config, false).await,
+		Err(Error::NotFound(id)) if id == "child"
+	));
+
+	// Even a catalog that hands out the other Node's whole closure cannot get
+	// it pinned.
+	let peer = Catalog::new();
+	for (mut identity, mut entry) in peer.entries {
+		identity.registry_deployment = node.into();
+		if entry.kind == "tool" {
+			let descriptor: ToolDescriptor = serde_json::from_value(entry.config).unwrap();
+			entry.config =
+				serde_json::to_value(core_descriptor(node, &descriptor.operation).unwrap())
+					.unwrap();
+		}
+		catalog.entries.insert(identity, entry);
+	}
+	let mut remote = agent_entry(&agent_config());
+	remote.id = child.id.clone();
+	catalog.entries.insert(child.clone(), remote);
+	let result = snapshot(&mut catalog, &config, false).await;
+	assert!(
+		matches!(&result, Err(Error::Domain(aidash_domain::Error::Invalid(message))) if message == "snapshot binds an Agent on another Node"),
+		"{result:?}"
+	);
+}
+
 #[tokio::test]
 async fn standalone_host_operations_derive_only_their_resource_authority() {
 	let mut catalog = Catalog::new();
@@ -1703,6 +2061,42 @@ fn builtin_memory_respects_removed_read_operations() {
 	assert!(admitted.operation("memory_list").is_err());
 	assert!(admitted.operation("memory_grep").is_err());
 	assert!(admitted.operation("memory_read").is_err());
+}
+
+#[tokio::test]
+async fn custom_decider_bindings_are_refused_for_local_and_remote_agents() {
+	let mut catalog = Catalog::new();
+	let mut custom = crate::registry::system::approval_decider().unwrap();
+	custom.id = "custom-decider".into();
+	catalog.insert(custom);
+	let mut config = agent_config();
+	config.bindings.push(
+		serde_json::from_value(json!({"kind":"decider","target":reference("custom-decider")}))
+			.unwrap(),
+	);
+	for remote in [false, true] {
+		let error = snapshot(&mut catalog, &config, remote).await.unwrap_err();
+		assert!(error.to_string().contains("built in"), "{error}");
+	}
+}
+
+#[test]
+fn decider_bindings_reject_deletion_widening_and_tool_only_fields() {
+	for narrow in [
+		json!({"decision":{"threshold":"3fe3333333333333"}}),
+		json!({"decision":{"preserve_recent":5}}),
+		json!({"allowed_hosts":["example.test"]}),
+		json!({"limits":{"max_calls":10}}),
+	] {
+		let binding: Binding = serde_json::from_value(
+			json!({"kind":"decider","target":reference("decider"),"narrow":narrow}),
+		)
+		.unwrap();
+		assert!(binding.validate().is_err());
+	}
+	let mut tool = Binding::tool(reference("tool"));
+	tool.narrow.decision = Some(Default::default());
+	assert!(tool.validate().is_err());
 }
 
 // Tool Batch concurrency is pinned with the Run: a Run admitted before its
@@ -1862,6 +2256,80 @@ async fn file_read_tool(run: &Run) -> (ToolContract, Option<ConcurrentCall>) {
 		.await
 		.unwrap();
 	(read.contract(), read.concurrent_call(&input))
+}
+
+#[rstest::rstest]
+#[case::drive_reader(true)]
+#[case::older_reader(false)]
+#[tokio::test]
+async fn pinned_drive_reader_distinguishes_read_and_search_scope(#[case] drive: bool) {
+	let mut catalog = Catalog::new();
+	let mut schema = json!({"type":"object","properties":{
+		"scope":{"type":["string","null"]}, "path":{"type":["string","null"]}
+	}});
+	if drive {
+		schema["properties"]["drive"] = json!({"type":["object","null"]});
+	}
+	for name in ["file_read", "file_search"] {
+		catalog
+			.entries
+			.get_mut(&QualifiedRef::builtin(NODE, name))
+			.unwrap()
+			.schema = schema.clone();
+	}
+	let saved = snapshot(&mut catalog, &agent_config(), false)
+		.await
+		.unwrap();
+	let run = snapshot_run(saved);
+	let providers = Arc::new(CurrentProviders);
+	let resolver = execution::PinnedResolver {
+		providers: providers.clone(),
+		authority: providers,
+		sessions: None,
+	};
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
+	let read = tools["file_read"].specification();
+	let search = tools["file_search"].specification();
+	assert_eq!(read.description.contains("scope = null"), drive);
+	assert!(!search.description.contains("scope = null"));
+	assert_eq!(read.parameters["properties"], schema["properties"]);
+	let mixed = json!({"drive":{"node":"books","path":"volume.pdf"},"scope":"drive"});
+	assert_eq!(search.parameters, schema);
+	if !drive {
+		assert!(read.parameters.get("not").is_none());
+	}
+	if drive {
+		let error = crate::tools::check_call_arguments("file_read", &read.parameters, &mixed)
+			.expect_err("Drive and scope must be rejected before dispatch");
+		assert!(matches!(error, Error::Invalid(message) if message.contains("leave scope")));
+		let input = json!({"drive":{"node":"books","path":"volume.pdf"},"scope":null});
+		crate::tools::check_call_arguments("file_read", &read.parameters, &input).unwrap();
+		assert_eq!(
+			invoke_tool(
+				tools["file_read"].as_ref(),
+				&run,
+				input.clone(),
+				"read-drive"
+			)
+			.await
+			.unwrap(),
+			input
+		);
+	}
+}
+
+#[tokio::test]
+async fn current_file_read_pin_is_shared_read() {
+	// Arrange: a Run admitted after file_read declared SharedRead.
+	let saved = snapshot(&mut Catalog::new(), &agent_config(), false)
+		.await
+		.unwrap();
+	let run = snapshot_run(saved);
+	// Act
+	let (contract, call) = file_read_tool(&run).await;
+	// Assert
+	assert_eq!(contract.behavior.concurrency, Concurrency::SharedRead);
+	assert!(call.is_some());
 }
 
 #[tokio::test]
@@ -2063,6 +2531,48 @@ async fn remote_home_receipt_obligation_rejects_on_demand_despite_false_declarat
 	);
 }
 
+#[rstest::rstest]
+#[case::undeclared(None, None, true)]
+#[case::one_explicit(Some(json!("accepted-inputs-first@1")), None, true)]
+#[case::both_explicit(Some(json!("accepted-inputs-first@1")), Some(json!("accepted-inputs-first@1")), true)]
+#[case::retired(Some(json!("task-inputs@1")), None, false)]
+#[case::stored_omission(Some(Value::Null), None, false)]
+#[case::stored_omission_beside_the_current_policy(Some(json!("accepted-inputs-first@1")), Some(Value::Null), false)]
+#[tokio::test]
+async fn a_run_binds_semantic_sources_only_under_the_current_query_policy(
+	// `None` declares no Context Source; `null` declares one without a policy.
+	#[case] first_query: Option<Value>,
+	#[case] second_query: Option<Value>,
+	#[case] accepted: bool,
+) {
+	let mut catalog = Catalog::new();
+	let mut config = agent_config();
+	config
+		.bindings
+		.push(Binding::tool(QualifiedRef::builtin(NODE, "workspace_read")));
+	for (id, query) in [
+		("first-query-source", first_query),
+		("second-query-source", second_query),
+	] {
+		let mut source = json!({"schema_version":1,"source":{"adapter":"workspace_retrieval","on_unavailable":"pause"}});
+		if let Some(query) = query {
+			source["context_source"] = json!({"provider":"aidash.native-context/1","operation":"workspace_retrieval","tools":{"read":[],"write":[],"detail":null}});
+			if !query.is_null() {
+				source["context_source"]["query"] = query;
+			}
+		}
+		catalog.insert(entry(id, "source", source));
+		config
+			.bindings
+			.push(serde_json::from_value(json!({"kind":"source","target":reference(id)})).unwrap());
+	}
+	let result = snapshot(&mut catalog, &config, false).await;
+	assert_eq!(result.is_ok(), accepted, "{result:?}");
+	if let Err(error) = result {
+		assert!(error.to_string().contains("task-inputs@1"), "{error}");
+	}
+}
+
 #[tokio::test]
 async fn provider_tools_bind_pinned_caps_and_only_loaded_tools_reach_requests() {
 	use aidash_domain::tool::provider_tools;
@@ -2163,6 +2673,48 @@ async fn provider_tools_bind_pinned_caps_and_only_loaded_tools_reach_requests() 
 		catalog.insert(entry("model", "model", denied));
 		assert!(snapshot(&mut catalog, &config, false).await.is_err());
 	}
+}
+
+/// An Agent version pinned before #745 may bind the removed `core.npm`
+/// package index, and one pinned before #738 any External service. Run start
+/// resolves such a version without the Binding (#738): the definition is not
+/// even loaded, so the Run starts whether or not it still exists.
+/// `registry/0070` also removes `core.npm` and `core.pypi` Bindings from
+/// registered versions; the `run_control` test checks Run start on those rows.
+#[tokio::test]
+async fn binding_resolution_skips_a_removed_package_index() {
+	let mut catalog = Catalog::new();
+	catalog.insert(entry(
+		"core.npm",
+		"external_service",
+		json!({"base_url":"https://registry.npmjs.org/","methods":["GET","HEAD"],"authentication":{"type":"bearer"}}),
+	));
+	let mut config = agent_config();
+	config
+		.bindings
+		.push(aidash_domain::registry::bindings::Binding {
+			kind: aidash_domain::registry::bindings::BindingKind::ExternalService,
+			target: reference("core.npm"),
+			alias: None,
+			narrow: Default::default(),
+			members: vec![],
+			exposure: None,
+		});
+	let resolved = snapshot(&mut catalog, &config, false).await.unwrap();
+	assert!(
+		!resolved
+			.bindings
+			.iter()
+			.any(|binding| binding.identity.id == "core.npm")
+	);
+	let mut without = Catalog::new();
+	let resolved = snapshot(&mut without, &config, false).await.unwrap();
+	assert!(
+		!resolved
+			.bindings
+			.iter()
+			.any(|binding| binding.definition.kind == "external_service")
+	);
 }
 
 #[tokio::test]

@@ -97,6 +97,36 @@ test("URL intents are the distinct readable http(s) addresses in the text", () =
   );
 });
 
+test("a URL keeps the closing brackets it opens itself", () => {
+  assert.deepEqual(
+    urlIntents(
+      "See https://en.wikipedia.org/wiki/Foo_(bar), [https://example.com/x] and https://example.com/a[1].",
+    ),
+    [
+      "https://en.wikipedia.org/wiki/Foo_(bar)",
+      "https://example.com/x",
+      "https://example.com/a[1]",
+    ],
+  );
+});
+
+test("a URL in angle brackets keeps its trailing punctuation", () => {
+  assert.deepEqual(
+    urlIntents(
+      "Read <https://en.wikipedia.org/wiki/Yahoo!> and https://example.com/page.",
+    ),
+    ["https://en.wikipedia.org/wiki/Yahoo!", "https://example.com/page"],
+  );
+});
+
+test("a URL longer than the server accepts is not offered", () => {
+  const base = "https://example.com/";
+  const fits = base + "a".repeat(4096 - base.length);
+  assert.deepEqual(urlIntents(`${fits} ${fits}b`), [fits]);
+  // The limit counts UTF-8 bytes, not characters.
+  assert.deepEqual(urlIntents(base + "é".repeat(2040)), []);
+});
+
 test("addresses the host would refuse are not offered", () => {
   assert.deepEqual(
     urlIntents(

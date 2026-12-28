@@ -56,6 +56,18 @@ async fn a_sibling_node_is_not_asked_without_a_runtime() {
 
 #[rstest]
 #[tokio::test]
+async fn an_authority_with_no_transport_asks_nobody() {
+	let reach = Reach(None, Hold::default());
+	let route = sibling();
+	assert!(matches!(
+		reach.check(&route, &input(), Duration::from_secs(20)).await,
+		Check::NotAsked
+	));
+	assert_eq!(reach.verify(&route, &[]).await, Verification::NotAsked);
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_transport_without_a_runtime_still_reaches_other_deployments() {
 	// Another Deployment goes over HTTP, so a missing runtime does not decide it.
 	let mut route = sibling();

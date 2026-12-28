@@ -524,6 +524,125 @@ mod tests {
 			wait_seconds: aidash_domain::BoundedWaitSeconds::TEAM_CEILING,
 		}
 	}
+	#[rstest::rstest]
+	#[case::qualified(false)]
+	#[case::recovered_legacy_assignment(true)]
+	fn both_readers_must_commit_both_pages_before_release(#[case] legacy: bool) {
+		let mut exec = ItemExecution::new("item", BTreeSet::new());
+		let document = serde_json::from_value(json!({
+			"participants": [], "threads": [], "entry_points": [], "exit_points": [],
+			"why_entry_exit": "Readings only"
+		}))
+		.unwrap();
+		let mut pin = fixtures::pin(&document);
+		let node = "able-oak-abcd1234";
+		let path = "book.pdf";
+		for page in [1, 2] {
+			pin.evidence_requirements
+				.push(EvidenceRequirement::IndependentReading {
+					source: if legacy {
+						EvidenceSource::LegacyUnqualified(path.into())
+					} else {
+						EvidenceSource::Bound(MediaSourceRef::drive(node, path).unwrap())
+					},
+					participants: vec!["a".into(), "b".into()],
+					page,
+				});
+		}
+		fixtures::start(&mut exec, pin);
+		for who in ["a", "b"] {
+			exec.participants.insert(
+				who.into(),
+				ItemParticipant {
+					name: who.into(),
+					kind: ItemParticipantKind::Agent,
+					task: Uuid::new_v4(),
+					run: Some(Uuid::new_v4()),
+					status: ItemParticipantStatus::Working,
+					attempts: 1,
+					wait_reason: None,
+					role_prompt: None,
+					external_agent: None,
+				},
+			);
+		}
+		exec.deferred_notices.push(PendingItemNotice {
+			recipient: Some("a".into()),
+			messages: vec![aidash_domain::agent_result::NoticeText::agent("compare")],
+			pieces: Vec::new(),
+		});
+		for (who, page, expected) in [
+			("a", 2, MorePages),
+			("b", 1, MorePages),
+			(
+				"a",
+				1,
+				WaitingForPeers {
+					wait_seconds: aidash_domain::BoundedWaitSeconds::TEAM_CEILING,
+				},
+			),
+			("b", 2, AllReleased),
+		] {
+			let image = PageImageSelection {
+				origin: PageImageOrigin::Drive {
+					node: node.into(),
+					path: path.into(),
+					entry_id: Uuid::nil(),
+				},
+				source_digest: "original".into(),
+				page_image: format!("png-{page}"),
+				visual: None,
+				page,
+			};
+			exec.readings.push(FirstReading {
+				participant: who.into(),
+				origin: exec.participants[who].source().unwrap(),
+				image,
+				text: "private".into(),
+			});
+			let mut prog = ItemExecutionProgress::from_execution(&exec);
+			let result = receipt(&exec, &mut prog, who);
+			prog.apply_to(&mut exec);
+			assert_eq!(
+				serde_json::from_value::<IndependentReadingReceipt>(json!(result)).unwrap(),
+				expected
+			);
+			// An incomplete reading goes on at once: no wait length, no wait
+			// (ADR 0240 defect #8).
+			let outcome = aidash_domain::ToolOutcome::IndependentReading(result);
+			assert_eq!(
+				outcome.continuation() == aidash_domain::ToolContinuation::Continue,
+				expected != result_waiting()
+			);
+			if expected == MorePages {
+				assert!(outcome.receipt().get("wait_seconds").is_none());
+			}
+			assert_eq!(waiting(&exec, "a"), expected != AllReleased);
+			assert_eq!(
+				exec.pending_notices.len(),
+				usize::from(expected == AllReleased)
+			);
+		}
+		// On migration, keep A's completed evidence with its original
+		// source. Replacing B must restore the barrier even when B's
+		// obsolete receipts are still in a replayed progress projection.
+		let origin = exec.participants.remove("a").unwrap().source().unwrap();
+		exec.preserved_readers
+			.entry("a".into())
+			.or_default()
+			.insert(Uuid::new_v4(), origin);
+		exec.participants.get_mut("b").unwrap().run = Some(Uuid::new_v4());
+		assert!(remaining(&exec, "a").is_empty());
+		assert_eq!(remaining(&exec, "b").len(), 2);
+		assert!(waiting(&exec, "b"));
+		let replacement = exec.participants["b"].source().unwrap();
+		for reading in exec.readings.iter_mut().filter(|r| r.participant == "b") {
+			reading.origin = replacement.clone();
+		}
+		assert!(!waiting(&exec, "b"));
+		exec.preserved_readers.clear();
+		assert!(waiting(&exec, "b"));
+	}
 
 	#[test]
 	fn a_reader_of_an_older_version_reads_the_page_again() {
@@ -633,6 +752,185 @@ mod tests {
 			Err(Error::ToolRefused(refusal)) if refusal == QueueRefusal::PageImageOutdated.refused()
 		));
 		assert_eq!(read("a", new).unwrap(), (AllReleased, vec![], 2));
+	}
+
+	#[test]
+	fn has_unsatisfied_image_evidence_preserves_completed_readers_and_flags_outstanding() {
+		let source = MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap();
+		let mut exec = ItemExecution::new("item", BTreeSet::new());
+		let document = serde_json::from_value(json!({
+			"participants": [], "threads": [], "entry_points": [], "exit_points": [],
+			"why_entry_exit": "Readings and page image"
+		}))
+		.unwrap();
+		let mut pin = fixtures::pin(&document);
+		pin.evidence_requirements
+			.push(EvidenceRequirement::IndependentReading {
+				source: EvidenceSource::Bound(source.clone()),
+				participants: vec!["a".into(), "b".into()],
+				page: 1,
+			});
+		pin.evidence_requirements
+			.push(EvidenceRequirement::PageImage {
+				source: EvidenceSource::Bound(source.clone()),
+				page: 1,
+				participant: "c".into(),
+			});
+		fixtures::start(&mut exec, pin);
+		let make_run = |exec: &mut ItemExecution, who: &str| {
+			let task = Uuid::new_v4();
+			let run = Run {
+				id: Uuid::new_v4(),
+				task_id: task,
+				thread_id: Uuid::new_v4(),
+				node: "brave-otter-k3m9q2xa".parse().unwrap(),
+				home_node: "aidash://journal".into(),
+				agent_id: "reader".into(),
+				agent_version: "1.0.0".into(),
+				state_version: Default::default(),
+				state: aidash_domain::run_state::RunState::Thinking(Default::default()),
+				recovery: Default::default(),
+				control: aidash_domain::RunControl::Active,
+				context: Default::default(),
+				step: 0,
+				revision: 1,
+				observed_input_seq: 0,
+				ledger_worker_ready: true,
+				control_revision: 0,
+				control_source: Default::default(),
+				causes: Default::default(),
+				lease_owner: None,
+				updated_at: chrono::Utc::now(),
+			};
+			exec.participants.insert(
+				who.into(),
+				ItemParticipant {
+					name: who.into(),
+					kind: ItemParticipantKind::Agent,
+					task,
+					run: Some(run.id),
+					status: ItemParticipantStatus::Working,
+					attempts: 1,
+					wait_reason: None,
+					role_prompt: None,
+					external_agent: None,
+				},
+			);
+			run
+		};
+		let mut run_a = make_run(&mut exec, "a");
+		let run_b = make_run(&mut exec, "b");
+		let mut run_c = make_run(&mut exec, "c");
+		let auth = |pairs: &[(ItemSource, &Run)]| AuthorizedImageEvidence {
+			entries: pairs
+				.iter()
+				.map(|(origin, run)| (origin.clone(), run.context.accepted_page_images.clone()))
+				.collect(),
+		};
+		let origin_a = exec.participants["a"].source().unwrap();
+		let origin_b = exec.participants["b"].source().unwrap();
+		let origin_c = exec.participants["c"].source().unwrap();
+		assert!(has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(origin_a.clone(), &run_a)]),
+			"a",
+		));
+		assert!(has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(origin_b.clone(), &run_b)]),
+			"b",
+		));
+		assert!(has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(origin_c.clone(), &run_c)]),
+			"c",
+		));
+
+		let image = PageImageSelection {
+			origin: PageImageOrigin::Drive {
+				node: "able-oak-abcd1234".into(),
+				path: "book.pdf".into(),
+				entry_id: Uuid::new_v4(),
+			},
+			source_digest: "v1".into(),
+			page_image: "png-1".into(),
+			visual: None,
+			page: 1,
+		};
+		run_a
+			.context
+			.record_accepted_page_images(std::slice::from_ref(&image));
+		exec.readings.push(FirstReading {
+			origin: origin_a.clone(),
+			participant: "a".into(),
+			image: image.clone(),
+			text: "page 1".into(),
+		});
+		// Reader A's required image reading is durably committed; B and C still owe theirs.
+		assert!(!has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(origin_a.clone(), &run_a)]),
+			"a",
+		));
+		assert!(has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(origin_b, &run_b)]),
+			"b",
+		));
+		assert!(has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(origin_c.clone(), &run_c)]),
+			"c",
+		));
+
+		// Even after migration removes A's active participant row, preserved A stays satisfied
+		// when its original Run remains authorized, and fails closed when revoked/excluded.
+		exec.participants.remove("a");
+		exec.preserved_readers
+			.entry("a".into())
+			.or_default()
+			.insert(Uuid::new_v4(), origin_a.clone());
+		assert!(!has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(origin_a, &run_a)]),
+			"a",
+		));
+		assert!(has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&AuthorizedImageEvidence::default(),
+			"a",
+		));
+
+		// PageImage seat C stays satisfied across a successor Run with empty accepted views
+		// as long as its preserved origin remains authorized, and fails closed if revoked.
+		run_c.context.record_accepted_page_images(&[image]);
+		exec.participants.remove("c");
+		exec.preserved_readers
+			.entry("c".into())
+			.or_default()
+			.insert(Uuid::new_v4(), origin_c.clone());
+		let succ_c = make_run(&mut exec, "c");
+		let succ_origin_c = exec.participants["c"].source().unwrap();
+		assert!(!has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(succ_origin_c.clone(), &succ_c), (origin_c, &run_c)]),
+			"c",
+		));
+		assert!(has_unsatisfied_image_evidence_for(
+			&exec,
+			exec.evidence_requirements(),
+			&auth(&[(succ_origin_c, &succ_c)]),
+			"c",
+		));
 	}
 
 	#[test]

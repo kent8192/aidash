@@ -159,6 +159,17 @@ async fn denied_policy_stops_before_reading_any_source(
 	assert!(scope.lookups.is_empty());
 }
 #[rstest]
+#[tokio::test]
+async fn deleted_history_retains_policy_and_skips_revoked_source_decode(
+	mut scope: Scope,
+	mut entry: Entry,
+) {
+	entry.deleted = true;
+	entry.source = json!({"removed":true});
+	assert!(permits(&mut scope, &entry, "semantic.read").await.unwrap());
+	assert_eq!(scope.calls, vec!["thread", "semantic_policy"]);
+}
+#[rstest]
 #[case::allowed(true)]
 #[case::denied(false)]
 #[tokio::test]
@@ -191,6 +202,62 @@ async fn deployment_administrator_disclosure_requires_visible_thread_before_any_
 }
 #[rstest]
 #[tokio::test]
+async fn scoped_source_bytes_require_the_stored_resource_to_be_visible(mut scope: Scope) {
+	let row_source = Source::Message {
+		id: Uuid::from_u128(8),
+	};
+	let result = source(&mut scope, Uuid::from_u128(2), &row_source)
+		.await
+		.unwrap();
+	assert_eq!(result, Some("original message bytes\n".into()));
+	assert_eq!(
+		scope.lookups,
+		vec![(Uuid::from_u128(8), Uuid::from_u128(2))]
+	);
+	assert_eq!(scope.calls, vec!["message", "message_visible"]);
+}
+#[rstest]
+#[case::missing_message(true)]
+#[case::denied_message(false)]
+#[tokio::test]
+async fn absent_or_denied_stored_source_cannot_disclose_content(
+	mut scope: Scope,
+	#[case] missing: bool,
+) {
+	if missing {
+		scope.message = None;
+	} else {
+		scope.visible = false;
+	}
+	let row_source = Source::Message {
+		id: Uuid::from_u128(8),
+	};
+	assert_eq!(
+		source(&mut scope, Uuid::from_u128(2), &row_source)
+			.await
+			.unwrap(),
+		None
+	);
+	assert_eq!(scope.calls.len(), if missing { 1 } else { 2 });
+}
+#[rstest]
+#[tokio::test]
+async fn deployment_administrator_source_checks_thread_and_retains_query_scope(mut scope: Scope) {
+	scope.scoped = false;
+	scope.visible = false;
+	let row_source = Source::Message {
+		id: Uuid::from_u128(8),
+	};
+	assert!(
+		source(&mut scope, Uuid::from_u128(2), &row_source)
+			.await
+			.unwrap()
+			.is_some()
+	);
+	assert_eq!(scope.calls, vec!["deployment_administrator", "message"]);
+}
+#[rstest]
+#[tokio::test]
 async fn active_semantic_read_rechecks_its_saved_underlying_source(
 	mut scope: Scope,
 	mut entry: Entry,
@@ -206,7 +273,44 @@ async fn active_semantic_read_rechecks_its_saved_underlying_source(
 		vec!["thread", "semantic_policy", "message", "message_visible"]
 	);
 }
-
+#[rstest]
+#[tokio::test]
+async fn malformed_active_source_returns_its_decode_error_after_policy(
+	mut scope: Scope,
+	mut entry: Entry,
+) {
+	entry.source = json!({"kind":"unknown"});
+	assert!(matches!(
+		permits(&mut scope, &entry, "semantic.read").await,
+		Err(Error::Json(_))
+	));
+	assert_eq!(scope.calls, vec!["thread", "semantic_policy"]);
+}
+#[rstest]
+#[case::thread("thread")]
+#[case::semantic("semantic_policy")]
+#[tokio::test]
+async fn source_policy_adapter_failures_remain_opaque(
+	mut scope: Scope,
+	mut entry: Entry,
+	#[case] fail: &'static str,
+) {
+	scope.fail = Some(fail);
+	scope.managed = Some(("managed".into(), "1".into()));
+	entry.source = serde_json::to_value(Source::Message {
+		id: Uuid::from_u128(7),
+	})
+	.unwrap();
+	let Error::Port(error) = permits(&mut scope, &entry, "semantic.read")
+		.await
+		.unwrap_err()
+	else {
+		panic!("expected opaque adapter error");
+	};
+	assert!(error.is::<std::io::Error>());
+	assert_eq!(error.to_string(), fail);
+	assert_eq!(scope.calls.last(), Some(&fail));
+}
 #[rstest]
 #[case::deployment_administrator("deployment_administrator", false)]
 #[tokio::test]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::Error;
 use rstest::rstest;
 
 fn with_manifest(extra: Vec<PluginFile>) -> Vec<PluginFile> {
@@ -32,6 +33,41 @@ fn invalid_paths_refuse_the_plugin(#[case] path: &str) {
 	assert_eq!(load(&files), Err(Rejection::InvalidPath(path.to_owned())));
 }
 
+#[rstest]
+#[case::dot_prefixed(".npmrc")]
+#[case::dot_directory("a/.b/c")]
+#[case::longest(&"a".repeat(240))]
+#[case::spaces_and_unicode("docs/guide 日本語.md")]
+fn valid_paths_load(#[case] path: &str) {
+	assert!(load(&with_manifest(vec![file(path, "x")])).is_ok());
+}
+
+#[test]
+fn a_duplicate_path_refuses_the_plugin() {
+	let files = with_manifest(vec![file("a.txt", "one"), file("a.txt", "two")]);
+	assert_eq!(load(&files), Err(Rejection::InvalidPath("a.txt".into())));
+}
+
+#[test]
+fn paths_are_checked_before_the_manifest_is_read() {
+	let files = vec![file("a//b", "x")];
+	assert_eq!(load(&files), Err(Rejection::InvalidPath("a//b".into())));
+}
+
+#[test]
+fn five_hundred_twelve_files_load_and_one_more_does_not() {
+	let numbered = |count: usize| {
+		(0..count)
+			.map(|n| file(&format!("f{n}.txt"), "x"))
+			.collect::<Vec<_>>()
+	};
+	assert!(load(&with_manifest(numbered(511))).is_ok());
+	assert_eq!(
+		load(&with_manifest(numbered(512))),
+		Err(Rejection::PackageLimit)
+	);
+}
+
 #[test]
 fn eight_mebibytes_load_and_one_more_byte_does_not() {
 	let limit = 8 * 1024 * 1024;
@@ -40,6 +76,27 @@ fn eight_mebibytes_load_and_one_more_byte_does_not() {
 	assert!(load(&at_limit).is_ok());
 	let over = with_manifest(vec![padding("big.bin", limit - manifest_len + 1)]);
 	assert_eq!(load(&over), Err(Rejection::PackageLimit));
+}
+
+#[test]
+fn limits_are_checked_before_anything_is_parsed() {
+	let files = vec![padding("big.bin", 8 * 1024 * 1024 + 1)];
+	assert_eq!(load(&files), Err(Rejection::PackageLimit));
+	let files: Vec<_> = (0..513).map(|n| file(&format!("f{n}"), "")).collect();
+	assert_eq!(load(&files), Err(Rejection::PackageLimit));
+}
+
+#[test]
+fn the_digest_follows_the_documented_construction() {
+	let files = [file("dir/b.txt", "world"), file("a.txt", "hello")];
+	assert_eq!(
+		tree_digest(&files),
+		"sha256:1c6529131cd8c1d5f43cb4cbcad8f7f7066f57b18ab704adf6456878a46e8140"
+	);
+	assert_eq!(
+		tree_digest(&[]),
+		"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	);
 }
 
 #[test]
@@ -55,4 +112,33 @@ fn the_digest_ignores_input_order_and_sees_every_change() {
 	for changed in [&one_byte[..], &renamed[..], &extra[..], &moved_boundary[..]] {
 		assert_ne!(tree_digest(&files), tree_digest(changed));
 	}
+}
+
+#[test]
+fn a_loaded_plugin_carries_the_digest_of_its_input() {
+	let files = with_manifest(vec![file("a.txt", "hello")]);
+	assert_eq!(loaded(&files).digest, tree_digest(&files));
+}
+
+#[rstest]
+#[case::no_manifest(Rejection::NoManifest, "AGENT_PLUGIN_NO_MANIFEST")]
+#[case::invalid_manifest(
+	Rejection::InvalidManifest("expected value".into()),
+	"AGENT_PLUGIN_INVALID_MANIFEST: expected value"
+)]
+#[case::version(
+	Rejection::UnsupportedVersion("2.0.0".into()),
+	"AGENT_PLUGIN_UNSUPPORTED_VERSION: 2.0.0"
+)]
+#[case::schema(
+	Rejection::SchemaViolation("name".into()),
+	"AGENT_PLUGIN_SCHEMA_VIOLATION: name"
+)]
+#[case::path(Rejection::InvalidPath("a//b".into()), "AGENT_PLUGIN_INVALID_PATH: a//b")]
+#[case::limit(Rejection::PackageLimit, "AGENT_PLUGIN_PACKAGE_LIMIT")]
+fn rejections_become_invalid_errors_with_a_code(
+	#[case] rejection: Rejection,
+	#[case] expected: &str,
+) {
+	assert_eq!(Error::from(rejection), Error::Invalid(expected.into()));
 }

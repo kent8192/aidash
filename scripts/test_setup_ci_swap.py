@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -158,6 +159,77 @@ class SetupCISwapTests(unittest.TestCase):
             final_state = json.loads(state_file.read_text())
             return proc, final_state
 
+    def test_fails_closed_for_0_3_and_4_gib_achievable_under_default_8_gib_floor(self):
+        for avail_gib in (0, 12, 15, 16):
+            with self.subTest(avail_gib=avail_gib):
+                proc, state = self.run_swap({"avail_gib": avail_gib})
+                self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                self.assertIn("Insufficient free disk", proc.stderr)
+                self.assertEqual(state["active"], {})
+
+    def test_exact_minimum_backing_file_is_insufficient_before_activation(self):
+        for min_gib in (4, 8):
+            with self.subTest(min_gib=min_gib):
+                proc, state = self.run_swap(
+                    {"avail_gib": 12 + min_gib},
+                    {"AIDASH_CI_SWAP_MIN_GIB": str(min_gib)},
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("Insufficient free disk", proc.stderr)
+                self.assertEqual(state["active"], {})
+                self.assertEqual(state["events"], [])
+
+    def test_minimum_plus_header_admits_exact_usable_floor(self):
+        proc, state = self.run_swap({"avail_bytes": 20 * GIB + PAGE})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(state["active"]["/swapfile-ci"], 8 * GIB)
+        self.assertEqual(state["avail_bytes"], 12 * GIB)
+
+    def test_requested_equal_to_minimum_with_room(self):
+        env = {"AIDASH_CI_SWAP_GIB": "8", "AIDASH_CI_SWAP_MIN_GIB": "8"}
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                proc, state = self.run_swap({"avail_gib": 40, "fail_fallocate": fallback}, env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(state["files"]["/swapfile-ci"], 8 * GIB + PAGE)
+                self.assertEqual(state["active"]["/swapfile-ci"], 8 * GIB)
+
+    def test_clamps_between_min_and_requested_and_allocates_full_16_gib(self):
+        proc12, state12 = self.run_swap({"avail_gib": 24})
+        self.assertEqual(proc12.returncode, 0, proc12.stderr)
+        self.assertEqual(state12["active"]["/swapfile-ci"], 12 * GIB - PAGE)
+        self.assertEqual(state12["avail_bytes"], 12 * GIB)
+
+        proc16, state16 = self.run_swap({"avail_gib": 40})
+        self.assertEqual(proc16.returncode, 0, proc16.stderr)
+        self.assertEqual(state16["active"]["/swapfile-ci"], 16 * GIB)
+        self.assertIn("requested=16GiB min=8GiB achieved=16GiB", proc16.stdout)
+
+    def test_actual_allocation_consuming_reserve_fails_before_activation(self):
+        proc, state = self.run_swap({
+            "avail_bytes": 20 * GIB + PAGE,
+            "allocation_overhead": 1,
+        })
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Insufficient free disk", proc.stderr)
+        self.assertEqual(state["active"], {})
+
+    def test_existing_sufficient_swap_with_insufficient_reserve_fails(self):
+        for avail_bytes in (12 * GIB - 1, 11 * GIB):
+            for extra_args in ([], ["--verify"]):
+                with self.subTest(avail_bytes=avail_bytes, args=extra_args):
+                    proc, state = self.run_swap(
+                        {
+                            "avail_bytes": avail_bytes,
+                            "files": {"/swapfile-ci": 16 * GIB + PAGE},
+                            "active": {"/swapfile-ci": 16 * GIB},
+                        },
+                        args=extra_args,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("Insufficient free disk", proc.stderr)
+                    self.assertEqual(state["events"], [])
+
     def test_post_cache_verify_rejects_cache_consuming_reserve_and_accepts_healthy_reserve(self):
         # 1. Admit swap on a runner with 30 GiB free -> leaves ~14 GiB free (>= 12 GiB reserve).
         admit_proc, state_after_admit = self.run_swap({"avail_gib": 30})
@@ -187,6 +259,49 @@ class SetupCISwapTests(unittest.TestCase):
         self.assertNotEqual(undersized_verify.returncode, 0)
         self.assertIn("below minimum", undersized_verify.stderr)
         self.assertEqual(undersized_state["events"], [])
+
+    def test_workflows_verify_reserve_after_docker_cache_and_artifact_restore(self):
+        # ADR 0264: a successful pre-cache admission cannot authorize a build
+        # after the Docker layer cache or restored artifacts consume the reserve.
+        # The workflow layout is fixed; no PyYAML dependency is needed in CI.
+        workflows = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+        for filename, job, restores, compiler in (
+            (
+                "rust-partition.yml",
+                "test",
+                ("scripts/restore-rust-partition.sh", "pattern: rust-test-postgres"),
+                "scripts/measure-server-rustc.py scripts/test-rust.sh",
+            ),
+            (
+                "ci.yml",
+                "enterprise",
+                (
+                    "Swatinem/rust-cache",
+                    "cache-from: type=gha,scope=aidash-test-postgres",
+                    "cache-to: type=gha,mode=max,scope=aidash-test-postgres",
+                ),
+                "--manifest-path enterprise/Cargo.toml --workspace",
+            ),
+        ):
+            with self.subTest(workflow=filename):
+                content = (workflows / filename).read_text()
+                block = re.search(rf"^  {job}:\n((?:    .*\n|\n)+)", content, re.MULTILINE)
+                self.assertIsNotNone(block)
+                steps = re.split(r"^      - ", block.group(1), flags=re.MULTILINE)
+                last_restore = max(
+                    next(i for i, step in enumerate(steps) if marker in step)
+                    for marker in restores
+                )
+                build = next(i for i, step in enumerate(steps) if compiler in step)
+                checks = [
+                    i for i, step in enumerate(steps)
+                    if re.search(r"^        run: scripts/setup-ci-swap\.sh --verify\s*$", step, re.MULTILINE)
+                    and not re.search(r"^        (?:if|continue-on-error):", step, re.MULTILINE)
+                ]
+                self.assertTrue(
+                    any(last_restore < check < build for check in checks),
+                    f"{filename}: verify swap and disk reserve after the last cache/restore, before compile",
+                )
 
     def test_idempotent_path_verifies_active_size_and_recreates_undersized_swap(self):
         # Already-active 16 GiB swap: passes without touching swapfile.

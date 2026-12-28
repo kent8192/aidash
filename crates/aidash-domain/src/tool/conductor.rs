@@ -697,6 +697,15 @@ pub fn permits_tool(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn a_receiving_approval_names_the_onward_node_without_copying_private_instructions() {
+		let node = "aidash://receiver/peer";
+		let document = serde_json::json!({"participants":[{"id":"exit","node":node,"why":"supplier"}],"threads":[],"entry_points":["exit"],"exit_points":["exit"],"why_entry_exit":"supplier"});
+		let args = serde_json::json!({"document":document.to_string()});
+		let summary = approval_summary(&args);
+		assert!(summary.contains(node));
+		assert!(summary.contains(&crate::registry::rules::digest(&args)));
+	}
 
 	#[test]
 	fn a_document_that_will_be_refused_asks_no_person_first() {

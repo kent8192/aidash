@@ -6,6 +6,7 @@ use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::identity::services::node_purge;
 use aidash_server::authorization::Authorization;
 use aidash_server::database::authority_change;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::native::{Pool, Transaction};
 use aidash_server::database::test_root;
 #[allow(unused_imports)]
@@ -563,6 +564,72 @@ async fn a_busy_tenant_does_not_stop_the_audit_erasure_of_other_tenants(
 	erased.expect("a Tenant that stays busy leaves its audit to the next pass");
 	assert_eq!(deletions(&app, quiet).await, 0);
 	assert_eq!(deletions(&app, busy).await, 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_deployment_administrator_disabling_a_mapping_is_an_authority_change(
+	#[future] endpoint: EndpointFixture,
+) {
+	short_limit();
+	let app = endpoint.await;
+	tenant(&app, "disabling").await;
+	let pool = app.runtime.store.pool.clone();
+	let mapping = endpoint_fixtures::browser_mapping(&app, "disabling", "member").await;
+	let administrator = Arc::new(endpoint_fixtures::browser_administrator(&app).await);
+	let credential: Uuid = mapping.credential.parse().unwrap();
+	let (id, revision): (Uuid, i64) =
+		sqlx::query_as("SELECT id, revision FROM dashboard_mappings WHERE credential_id = $1")
+			.bind(credential)
+			.fetch_one(pool.fixture_driver())
+			.await
+			.unwrap();
+	// A running step keeps the Mapping's credential shared.
+	let mut step = pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::query_all(
+		step.as_mut(),
+		aidash_server::database::lock_order::LockResource::AuthorizationCredentials,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			credential,
+		)],
+		aidash_server::database::lock_order::LockMode::Share,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("authorization_credentials"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(credential)))
+			.to_owned(),
+		None,
+		None,
+	)
+	.await
+	.unwrap();
+
+	let started = Instant::now();
+	let disabling = {
+		let administrator = administrator.clone();
+		tokio::spawn(async move {
+			administrator
+				.send(
+					"POST",
+					&format!("/api/dashboard/mappings/{id}/disable"),
+					json!({"expected_revision": revision}),
+				)
+				.await
+		})
+	};
+	// It must raise the flag, or overlapping Runs would starve it for good.
+	raised(&pool, "disabling").await;
+	let (status, body) = disabling.await.unwrap();
+	assert!(started.elapsed() >= LIMIT);
+	assert_eq!((status, body["error"].as_str()), (503, Some("POLICY_BUSY")));
+	step.commit().await.unwrap();
+	let enabled: bool = sqlx::query_scalar("SELECT enabled FROM dashboard_mappings WHERE id = $1")
+		.bind(id)
+		.fetch_one(pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(enabled, "the refused change left the Mapping as it was");
 }
 
 #[rstest]

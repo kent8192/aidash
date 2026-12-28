@@ -35,3 +35,6 @@ pub const TABLES: &[Table] = &[
 	// how each GCIP External Identity was admitted; names a Tenant, belongs to none
 	table("gcip", "gcip_admissions", DeploymentWide),
 ];
+
+#[cfg(test)]
+mod tests;

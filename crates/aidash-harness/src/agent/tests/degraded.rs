@@ -186,6 +186,24 @@ async fn degraded_context_is_recorded_and_retrieved_again_by_the_next_step(mut c
 }
 
 #[rstest]
+#[tokio::test]
+async fn a_step_that_degrades_again_saves_one_degradation_and_no_observation(
+	mut canonical: Fixture,
+) {
+	*canonical.backend.0.memory_value.lock().unwrap() = degraded_envelope();
+	assert!(advance_sources(&mut canonical).await.is_err());
+	// The same step is entered again, as after a worker crash.
+	assert!(advance_sources(&mut canonical).await.is_err());
+
+	let degraded = saved(&canonical, "execution.semantic_degraded");
+	assert_eq!(degraded.len(), 1);
+	assert_eq!(degraded[0].recovery.degraded.count, 1);
+	assert!(degraded[0].recovery.degraded.outage);
+	// The replay observed no source, so it reports none.
+	assert!(saved(&canonical, "execution.sources_observed").is_empty());
+}
+
+#[rstest]
 #[case::first_attempt(None, None, false, false)]
 #[case::fourth_retry(Some(SemanticFailure::Unavailable), Some(4), false, false)]
 #[case::last_retry(Some(SemanticFailure::Unavailable), Some(5), false, true)]

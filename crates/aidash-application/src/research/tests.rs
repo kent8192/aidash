@@ -61,6 +61,37 @@ async fn run_read(provider: &dyn PageProvider, input: &Value) -> Result<Value> {
 }
 
 #[tokio::test]
+async fn a_long_page_is_read_in_parts_and_a_missing_part_is_refused() {
+	let provider = Fixture {
+		lines: 40,
+		pages_without_text: vec![],
+		line: None,
+	};
+	let first = run_read(&provider, &json!({"url":"https://example.com/a"}))
+		.await
+		.unwrap();
+	assert_eq!(first["status"], "ok");
+	assert_eq!(first["data"]["part"], 1);
+	let parts = first["data"]["parts"].as_u64().unwrap();
+	assert!(parts > 1);
+	assert!(first["data"]["text"].as_str().unwrap().len() <= MAX_PART_BYTES);
+	let last = run_read(
+		&provider,
+		&json!({"url":"https://example.com/a","part":parts}),
+	)
+	.await
+	.unwrap();
+	assert_eq!(last["status"], "ok");
+	let beyond = run_read(
+		&provider,
+		&json!({"url":"https://example.com/a","part":parts + 1}),
+	)
+	.await
+	.unwrap();
+	assert_eq!(beyond["error"]["code"], "no_such_part");
+}
+
+#[tokio::test]
 async fn pages_without_text_are_listed_and_bad_input_is_refused() {
 	let provider = Fixture {
 		lines: 1,

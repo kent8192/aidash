@@ -262,4 +262,13 @@ mod tests {
 		request.decline("bob", "Not needed", Utc::now()).unwrap();
 		assert_eq!(request.decline_reason.as_deref(), Some("Not needed"));
 	}
+
+	#[test]
+	fn a_new_request_starts_open_and_trims_its_reason() {
+		let request = request();
+		assert_eq!(request.state, CatalogApprovalRequestState::Open);
+		assert_eq!(request.reason, "Needs the writer");
+		assert_eq!(request.revision, 1);
+		assert!(request.decided_by.is_none());
+	}
 }

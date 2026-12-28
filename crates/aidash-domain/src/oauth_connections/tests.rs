@@ -49,6 +49,20 @@ fn scopes(values: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn requested_scopes_are_sorted_and_deduplicated() {
+	assert_eq!(
+		admissible_scopes(
+			&scopes(&["files:write", "files:read", "files:write"]),
+			None,
+			None,
+			None
+		)
+		.unwrap(),
+		scopes(&["files:read", "files:write"])
+	);
+}
+
+#[test]
 fn every_present_bound_must_admit_a_requested_scope() {
 	let requested = scopes(&["files:read", "files:write"]);
 	let declared = scopes(&["files:read", "files:write"]);
@@ -79,6 +93,81 @@ fn a_scope_that_is_not_an_rfc_6749_token_is_refused(#[case] scope: &str) {
 		admissible_scopes(&[scope.to_owned()], None, None, None),
 		Err(Refusal::Invalid(_))
 	));
+}
+
+#[test]
+fn every_printable_token_character_is_admitted() {
+	let scope = "!#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+	assert_eq!(
+		admissible_scopes(&[scope.to_owned()], None, None, None).unwrap(),
+		[scope]
+	);
+}
+
+#[test]
+fn an_empty_request_admits_nothing() {
+	assert_eq!(
+		admissible_scopes(&[], None, None, None).unwrap(),
+		Vec::<String>::new()
+	);
+}
+
+#[test]
+fn the_owner_s_client_wins_over_the_tenant_s() {
+	let person = OAuthClient {
+		provider: None,
+		id: Uuid::from_u128(1),
+		tenant: "acme".into(),
+		owner: Some("alice".into()),
+		issuer: "https://auth.example.com".into(),
+		client_id: "person".into(),
+		secret_resource: None,
+		pinned_version: None,
+		created_at: Utc::now(),
+		updated_at: Utc::now(),
+		revision: 1,
+	};
+	let tenant = OAuthClient {
+		id: Uuid::from_u128(2),
+		owner: None,
+		client_id: "tenant".into(),
+		..person.clone()
+	};
+	assert_eq!(
+		pick_client(Some(&person), Some(&tenant)).map(|client| client.client_id.as_str()),
+		Some("person")
+	);
+	assert_eq!(
+		pick_client(None, Some(&tenant)).map(|client| client.client_id.as_str()),
+		Some("tenant")
+	);
+	assert!(pick_client(None, None).is_none());
+}
+
+#[test]
+fn a_client_is_bound_to_its_issuer_host() {
+	let client = OAuthClient {
+		provider: None,
+		id: Uuid::from_u128(1),
+		tenant: "acme".into(),
+		owner: None,
+		issuer: "https://auth.example.com:8443/tenant".into(),
+		client_id: "client".into(),
+		secret_resource: None,
+		pinned_version: None,
+		created_at: Utc::now(),
+		updated_at: Utc::now(),
+		revision: 1,
+	};
+	assert_eq!(client.host(), "auth.example.com");
+	assert_eq!(
+		OAuthClient {
+			issuer: "https://[::1]:8443".into(),
+			..client
+		}
+		.host(),
+		"[::1]"
+	);
 }
 
 #[test]

@@ -8,6 +8,14 @@ fn line(message: &str) -> Value {
 }
 
 #[rstest]
+fn a_log_keeps_its_lines_in_order() {
+	let mut logs = Vec::new();
+	assert!(add_line(&mut logs, line("first")));
+	assert!(add_line(&mut logs, line("second")));
+	assert_eq!(logs, [line("first"), line("second")]);
+}
+
+#[rstest]
 #[case::lines(vec![line("x"); MAX_LOG_LINES], line("one more"))]
 #[case::bytes(vec![line("x")], line(&"y".repeat(MAX_LOG_BYTES)))]
 fn a_full_log_says_so_once_and_takes_nothing_more(

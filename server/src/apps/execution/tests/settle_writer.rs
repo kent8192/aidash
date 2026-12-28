@@ -252,6 +252,53 @@ async fn a_deleted_cards_broken_stop_effect_is_given_up(#[future(awt)] database:
 	assert_eq!((failures, given_up), (3, true));
 }
 
+/// Only the request a Run names owns its Settle Wait: neither another
+/// generation's row nor one the Card Writer gave up on backs the save.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_settle_wait_is_backed_only_by_its_own_live_request(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	use aidash_domain::{ResumeState, RunState, WaitingState};
+	let waiting = Waiting::new(database).await;
+	let run = crate::database::test_root(async |outside| {
+		waiting
+			.store
+			.run(outside, &waiting.scope, waiting.run)
+			.await
+	})
+	.await
+	.unwrap();
+	let backed = async |run: &aidash_domain::Run| {
+		let mut tx = waiting.store.pool.begin(&waiting.scope).await.unwrap();
+		let verdict = crate::apps::execution::repositories::interventions::verify_wait_resolver(
+			&mut *tx,
+			run,
+			waiting.store.deployment.as_str(),
+			false,
+		)
+		.await;
+		tx.rollback().await.unwrap();
+		verdict
+	};
+	backed(&run).await.unwrap();
+
+	let mut other = run.clone();
+	other.state = RunState::Waiting(Box::new(WaitingState::Settle {
+		request_id: Uuid::new_v4(),
+		resume: ResumeState::Ready(Default::default()),
+	}));
+	let refused = backed(&other).await.unwrap_err().to_string();
+	assert!(refused.contains("CardSettle"), "{refused}");
+
+	sqlx::query("UPDATE settle_requests SET failed_at = now() WHERE run_id = $1")
+		.bind(waiting.run)
+		.execute(waiting.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	backed(&run).await.unwrap_err();
+}
+
 /// An open child makes every completion fail with a conflict that retrying
 /// cannot fix. After three tries the writer stops blocking the Card: the
 /// request is kept, marked, and the Run goes back to a worker, whose own
@@ -1933,6 +1980,218 @@ async fn egress_budget_pause_uses_typed_transition_and_run_interventions_gate(
 	tx.commit().await.unwrap();
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn non_cyclic_wait_graph_detects_unowned_participant_on_reconcile(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	use aidash_domain::topology::{
+		self,
+		journal::{AppliedTopology, Change, ParticipantBinding},
+	};
+	use std::collections::BTreeMap;
+
+	let rig = Readers::new(database, 1).await;
+	let raw = json!({
+		"participants": [
+			{"id": "lead", "agent": "worker@1.0.0", "why": "Leads"},
+			{"id": "worker", "agent": "worker@1.0.0", "why": "Works"}
+		],
+		"threads": [{
+			"id": "main",
+			"participants": ["lead", "worker"],
+			"writers": ["lead", "worker"],
+			"ask": [["lead", "worker"]],
+			"pass": [],
+			"why": "Lead asks worker"
+		}],
+		"entry_points": ["lead"],
+		"exit_points": ["lead"],
+		"why_entry_exit": "Lead owns output"
+	});
+	let doc = topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS).unwrap();
+	let lead_task = running(&rig.store, &rig.scope, rig.card, None).await;
+	let worker_task = running(&rig.store, &rig.scope, rig.card, None).await;
+	let worker_run_id = rig.readers[0].0.id;
+	let node = rig.readers[0].0.node.to_string();
+	let binding = ParticipantBinding {
+		agent: aidash_domain::registry::EntityRef {
+			id: "worker".into(),
+			version: "1.0.0".into(),
+		},
+		model: None,
+		allowance: aidash_domain::subnodes::Allowance::default(),
+		role_prompt: None,
+		external_agent: None,
+	};
+	let stream = crate::apps::execution::models::subnode_journal::Stream {
+		tenant: "acme".into(),
+		node,
+		card: rig.card,
+		subnode: rig.card,
+	};
+	use crate::authorization::execution::conductor::journal;
+	use aidash_domain::topology::journal::Command;
+	let now = chrono::Utc::now();
+	test_root(async |outside| {
+		crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+			outside,
+			&rig.store.pool,
+			&rig.scope,
+			async |tx| {
+				let apply = Change::TopologyApplied(Box::new(AppliedTopology {
+					document: doc.clone(),
+					conductor: rig.conductor,
+					links: BTreeMap::from([
+						("lead".into(), lead_task.id),
+						("worker".into(), worker_task.id),
+					]),
+					limits: BTreeMap::new(),
+					bindings: BTreeMap::from([
+						("lead".into(), binding.clone()),
+						("worker".into(), binding.clone()),
+					]),
+					confirmed_inputs: Default::default(),
+				}));
+				stream
+					.append(
+						&mut **tx,
+						Command {
+							expected_sequence: 0,
+							sender_task: None,
+							trace_id: rig.card,
+							cause: None,
+							at: now,
+							dedup_key: "apply-1".into(),
+							change: apply,
+						},
+						Some(rig.card),
+					)
+					.await?;
+				let mut saved = journal::read(&mut **tx, rig.card)
+					.await?
+					.expect("applied topology");
+				for (name, task) in [("lead", lead_task.id), ("worker", worker_task.id)] {
+					saved
+						.append_in(
+							&rig.store,
+							&mut **tx,
+							Change::ParticipantJoined {
+								participant: name.into(),
+								task,
+							},
+							format!("join-{name}"),
+							None,
+							now,
+						)
+						.await?;
+				}
+				for (name, run_id) in [("lead", rig.conductor), ("worker", worker_run_id)] {
+					saved
+						.append_in(
+							&rig.store,
+							&mut **tx,
+							Change::RunBound {
+								participant: name.into(),
+								run: run_id,
+							},
+							format!("bind-{name}"),
+							None,
+							now,
+						)
+						.await?;
+				}
+				// Restore the actual members from the transaction-local Journal.
+				let mut saved = journal::read(&mut **tx, rig.card)
+					.await?
+					.expect("bound participants");
+				assert_eq!(saved.runtime.members["worker"].run, Some(worker_run_id));
+				saved
+					.runtime
+					.work
+					.start_item(
+						&doc,
+						&std::collections::BTreeSet::from(["lead".into()]),
+						"work",
+					)
+					.unwrap();
+				saved
+					.runtime
+					.work
+					.ask_request(&doc, "lead", "main", "worker", "Need result", "req-1")
+					.unwrap();
+				saved.persist_in(&mut **tx, rig.card).await
+			},
+		)
+		.await
+	})
+	.await
+	.unwrap();
+
+	// End worker's Run directly while lead still waits on worker (non-cyclic unowned wait).
+	{
+		let mut fail_tx = rig.store.pool.begin(&rig.scope).await.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			fail_tx.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(worker_run_id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("phase"), "FAILED")
+					.and_where(
+						reinhardt::query::Expr::col("id")
+							.eq(reinhardt::query::Expr::value(worker_run_id)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		fail_tx.commit().await.unwrap();
+	}
+
+	let mut check_tx = rig.store.pool.begin(&rig.scope).await.unwrap();
+	let unowned =
+		crate::authorization::execution::conductor::work_queues::deadlock::detect_card_unowned_waits(
+			&mut *check_tx,
+			rig.card,
+			"test",
+		)
+		.await
+		.unwrap();
+	check_tx.commit().await.unwrap();
+	assert!(!unowned.is_empty());
+	let expected_worker = aidash_domain::topology::team::deadlock::WaitNode::TeamParticipant {
+		subnode: Some(rig.card),
+		participant: "worker".into(),
+	};
+	let expected_lead = aidash_domain::topology::team::deadlock::WaitNode::TeamParticipant {
+		subnode: Some(rig.card),
+		participant: "lead".into(),
+	};
+	assert!(
+		unowned
+			.iter()
+			.all(|wait| wait.terminal_blocker == expected_worker)
+	);
+	assert!(unowned.iter().any(|wait| wait.node == expected_lead));
+
+	// Verify 30-second reconcile sweep evaluates cleanly on the same Card.
+	let fed = crate::federation::Federation::fixture(rig.store.clone());
+	let dep_scope = TenancyScope::Deployment(
+		aidash_application::tenancy::DeploymentScopeReason::GenerationReconcile,
+	);
+	test_root(async |outside| {
+		crate::authorization::execution::conductor::journal::reconcile::reconcile_subnode(
+			outside, &fed, &dep_scope, rig.card,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+}
+
 impl Readers {
 	async fn persisted_run(&self, id: Uuid) -> serde_json::Value {
 		sqlx::query_scalar("SELECT to_jsonb(r) FROM task_executions r WHERE id=$1")
@@ -2298,6 +2557,63 @@ async fn a_pause_before_give_up_withdraws_authority(#[future(awt)] database: Dat
 			.scalar::<i64>("SELECT count(*) FROM settle_requests WHERE run_id = $1")
 			.await,
 		0
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_busy_card_yields_to_an_independent_card(#[future(awt)] database: DatabaseFixture) {
+	let waiting = Waiting::new(database).await;
+	let store = &waiting.store;
+	let scope = &waiting.scope;
+	let busy = waiting.thread.id;
+	let other = store
+		.create_thread(scope, "alice", "Independent Card")
+		.await
+		.unwrap();
+	let task = running(store, scope, other.id, None).await;
+	leave_request(
+		&waiting._database,
+		other.id,
+		&task,
+		&Completion::new(task.id, "other", "done".into(), None),
+		json!({"current_wait":{"kind":"settle","detail":"Settling"}}),
+	)
+	.await;
+	let mut holder = store.pool.begin_elsewhere(scope).await.unwrap();
+	assert!(
+		settle::CardHead::lock_ordered(&mut *holder, busy)
+			.await
+			.unwrap()
+	);
+	for _ in 0..2 {
+		let pass = crate::database::sweep::bounded(test_root(async |outside| {
+			settle::drain(outside, store, scope, busy).await
+		}));
+		assert!(
+			tokio::time::timeout(std::time::Duration::from_secs(5), pass)
+				.await
+				.unwrap()
+				.is_empty()
+		);
+	}
+	assert!(waiting.scalar::<bool>("SELECT attempts = 0 AND failures = 0 AND last_error IS NULL FROM settle_requests WHERE run_id = $1").await);
+	assert_eq!(
+		crate::database::sweep::bounded(test_root(async |outside| settle::drain(
+			outside, store, scope, other.id
+		)
+		.await))
+		.await,
+		[other.id]
+	);
+	holder.rollback().await.unwrap();
+	assert_eq!(
+		crate::database::sweep::bounded(test_root(async |outside| settle::drain(
+			outside, store, scope, busy
+		)
+		.await))
+		.await,
+		[busy]
 	);
 }
 

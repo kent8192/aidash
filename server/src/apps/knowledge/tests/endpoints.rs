@@ -1,7 +1,7 @@
 use crate::endpoint::{EndpointFixture, assert_json, assert_json_rejection, endpoint, thread};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::knowledge::models::{
-	SemanticCollection, SemanticEntry, SemanticHistory, SemanticPoint,
+	SemanticCollection, SemanticEntry, SemanticHistory, SemanticIndexe, SemanticPoint,
 };
 use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
@@ -77,6 +77,121 @@ async fn memory_byte_limit_and_index_revisions_are_enforced_over_http(
 	assert_eq!(unchanged["spec"]["max_input_bytes"], 256);
 	let entries = assert_json(member.get(&entries_path).await.unwrap(), 200)["entries"].clone();
 	assert_eq!(entries[0]["id"], saved["id"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn index_contract_validation_precedes_persistence_and_accepts_boundary_values(
+	#[future] endpoint: EndpointFixture,
+	index_spec: Value,
+) {
+	let app = endpoint.await;
+	let member = crate::endpoint::tenant_subject(&app, "member").await;
+	let thread = thread(&member, "Index contracts").await;
+	let path = format!(
+		"/api/threads/{}/semantic/index",
+		thread["id"].as_str().unwrap()
+	);
+	let mut invalid = vec![(json!({}), 422), (json!([]), 422), (Value::Null, 422)];
+	for field in index_spec.as_object().unwrap().keys() {
+		let mut missing = index_spec.clone();
+		missing.as_object_mut().unwrap().remove(field);
+		invalid.push((missing, 422));
+		let mut null = index_spec.clone();
+		null[field] = Value::Null;
+		invalid.push((null, 422));
+	}
+	for (field, value, status) in [
+		("/unexpected", json!(true), 422),
+		("/max_results", json!(1.5), 422),
+		("/max_sources", json!(-1), 422),
+		("/max_input_bytes", json!("8192"), 422),
+		("/enabled", json!("true"), 422),
+		("/embedding", json!({}), 422),
+		("/vector", json!({}), 422),
+		("/vector/provider", json!("pgvector"), 400),
+		("/vector/endpoint", json!("file:///tmp/vectors"), 400),
+		(
+			"/vector/endpoint",
+			json!("http://999.999.999.999/vectors"),
+			400,
+		),
+	] {
+		let mut wrong = index_spec.clone();
+		let (parent, key) = field.rsplit_once('/').unwrap();
+		wrong.pointer_mut(parent).unwrap()[key] = value;
+		invalid.push((wrong, status));
+	}
+	let bounds = [
+		("max_sources", 1, 1024),
+		("max_results", 1, 20),
+		("max_result_tokens", 128, 32768),
+		("max_input_bytes", 128, 32768),
+	];
+	for (field, min, max) in bounds {
+		for value in [min - 1, max + 1] {
+			let mut wrong = index_spec.clone();
+			wrong[field] = json!(value);
+			invalid.push((wrong, 400));
+		}
+	}
+	for section in ["vector"] {
+		for field in index_spec[section]
+			.as_object()
+			.unwrap()
+			.keys()
+			.filter(|key| *key != "credential_env")
+		{
+			let mut missing = index_spec.clone();
+			missing[section].as_object_mut().unwrap().remove(field);
+			invalid.push((missing, 422));
+			let mut null = index_spec.clone();
+			null[section][field] = Value::Null;
+			invalid.push((null, 422));
+		}
+		for (field, value) in [("unexpected", json!(true)), ("credential_env", json!(7))] {
+			let mut wrong = index_spec.clone();
+			wrong[section][field] = value;
+			invalid.push((wrong, 422));
+		}
+	}
+	for (spec, status) in invalid {
+		let response = member
+			.post(&path, &json!({"expected_revision":0,"spec":spec}), "json")
+			.await
+			.unwrap();
+		if status == 422 {
+			assert_json_rejection(response, 422);
+		} else {
+			assert_json(response, 400);
+		}
+	}
+	let indexes = app
+		.database
+		.fixture(async |tx| Ok(SemanticIndexe::objects().all().all_with_db(tx).await?))
+		.await;
+	assert!(indexes.is_empty());
+	let mut revision = 0;
+	for (field, min, max) in bounds {
+		for value in [min, max] {
+			let mut boundary = index_spec.clone();
+			boundary[field] = json!(value);
+			let saved = assert_json(
+				member
+					.post(
+						&path,
+						&json!({"expected_revision":revision,"spec":boundary}),
+						"json",
+					)
+					.await
+					.unwrap(),
+				200,
+			);
+			revision += 1;
+			assert_eq!(saved["revision"], revision);
+			assert_eq!(saved["spec"][field], value);
+		}
+	}
 }
 
 #[rstest]

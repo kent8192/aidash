@@ -45,6 +45,38 @@ fn health() -> Value {
 }
 #[rstest]
 #[tokio::test]
+async fn a_matching_probe_returns_the_original_runner_identity_and_observations() {
+	let transport = Transport {
+		health: health(),
+		fail: false,
+	};
+	assert_eq!(
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| { verified_health(outside, &transport, &profile(), true).await }
+		))
+		.await
+		.unwrap(),
+		health()
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn transport_failure_is_the_existing_actionable_runtime_unavailable_conflict() {
+	let transport = Transport {
+		health: health(),
+		fail: true,
+	};
+	assert!(matches!(
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(|_| {}, async |outside| {
+			verified_health(outside, &transport, &profile(), false).await
+		}))
+		.await,
+		Err(Error::Conflict(message)) if message=="RUNTIME_UNAVAILABLE: start the runner and pass its deployment probes"
+	));
+}
+#[rstest]
+#[tokio::test]
 async fn a_mismatched_probe_cannot_be_used_for_execution() {
 	let mut health = health();
 	health["image"] = json!("other");

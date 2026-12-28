@@ -40,6 +40,36 @@ class CoreEvidenceTests(unittest.TestCase):
                 self.assertFalse(results["AT01"]["passed"])
                 self.assertEqual(len(errors), 1)
 
+    def test_similar_or_obsolete_names_cannot_satisfy_a_required_assertion(self):
+        for name in (
+            "execution::limit",
+            "apps::execution::limit_extra",
+            "other::apps::execution::limit",
+        ):
+            with self.subTest(name=name):
+                results, errors = EVIDENCE.acceptance_results(self.mapping, {name: "ok"})
+                self.assertFalse(results["AT01"]["passed"])
+                self.assertEqual(len(errors), 1)
+
+    def test_inventory_accepts_cargo_cases_but_rejects_an_obsolete_identifier(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            directory = Path(temporary)
+            mapping = directory / "mapping.json"
+            mapping.write_text(json.dumps(self.mapping))
+            listing = directory / "tests.list"
+            listing.write_text(
+                "apps::execution::limit::case_1: test\n"
+                "\x1b[32mapps::execution::limit::case_2: test\x1b[0m\n"
+                "2 tests, 0 benchmarks\n"
+            )
+            with patch.object(EVIDENCE, "MAPPING", mapping):
+                self.assertEqual(EVIDENCE.check_inventory(directory), 0)
+                listing.write_text("execution::limit: test\n")
+                self.assertEqual(EVIDENCE.check_inventory(directory), 1)
+            report = json.loads((directory / "inventory-result.json").read_text())
+            self.assertFalse(report["valid"])
+            self.assertEqual(len(report["errors"]), 1)
+
     def test_successful_tests_do_not_replace_source_isolation_or_recovery_evidence(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
             directory = Path(temporary)

@@ -76,6 +76,30 @@ class PruneCIQueueTests(unittest.TestCase):
         for protected_id in (3, 5, 7, 9, 10, 11):
             self.assertNotIn(protected_id, ids)
 
+    def test_preserves_current_pr_runs_with_same_branch_forks_and_missing_association(self):
+        sha_a, sha_b = "a" * 40, "b" * 40
+        runs = [
+            make_run(1, "CI", "shared", sha_a, pr_number=21, repo_id=1, status="in_progress"),
+            make_run(2, "CI", "shared", sha_a, pr_number=21, repo_id=1, created_at="2026-12-24T12:00:00Z"),
+            make_run(3, "CI", "shared", sha_b, pr_number=22, repo_id=2),
+            make_run(4, "CI", "shared", sha_a, repo_id=3),
+        ]
+        selected = PRUNE.select_stale_runs(runs, open_prs={
+            21: {"head": {"sha": sha_a, "repo": {"id": 1}}},
+            22: {"head": {"sha": sha_b, "repo": {"id": 2}}},
+        }, develop_heads={})
+        self.assertEqual(selected, [])
+
+    def test_notification_pruning_preserves_active_and_manual_recovery(self):
+        runs = [
+            make_run(1, "Deployment notifications", "develop/0.1.0", event="schedule", status="in_progress"),
+            make_run(2, "Deployment notifications", "develop/0.1.0", event="workflow_dispatch", status="queued"),
+            make_run(3, "Deployment notifications", "develop/0.1.0", event="schedule", status="queued"),
+            make_run(4, "Deployment notifications", "develop/0.1.0", event="schedule", status="queued", created_at="2026-12-24T12:00:00Z"),
+        ]
+        selected = PRUNE.select_stale_runs(runs, open_prs={}, develop_heads={})
+        self.assertEqual([run["id"] for run, _ in selected], [3])
+
 
     def test_cli_rechecks_reopened_pr_before_post_and_retains_current_head(self):
         # The real CLI talks to a disposable fake gh executable, never GitHub.

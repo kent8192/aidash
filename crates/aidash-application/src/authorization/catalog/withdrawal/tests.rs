@@ -136,6 +136,31 @@ async fn withdrawing_a_tool_reached_through_a_bundle_lists_the_agent() {
 
 #[rstest]
 #[tokio::test]
+async fn withdrawing_an_agent_lists_the_agent_itself() {
+	// Arrange
+	let mut fixture = Fixture::new(vec![agent("a", &[]), agent("b", &[])]);
+	// Act
+	let impact = impact(&mut fixture, &reference("a")).await.unwrap();
+	// Assert
+	assert_eq!(impact.agents, [reference("a")]);
+	assert_eq!(impact.running_runs, 3);
+	assert_eq!(fixture.run_queries, [[reference("a")]]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_unreferenced_version_has_no_impact_and_reads_no_runs() {
+	// Arrange
+	let mut fixture = Fixture::new(vec![agent("none", &[])]);
+	// Act
+	let impact = impact(&mut fixture, &decider()).await.unwrap();
+	// Assert
+	assert_eq!(impact, WithdrawalImpact::default());
+	assert!(fixture.run_queries.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
 async fn reading_the_impact_needs_the_right_to_withdraw() {
 	// Arrange
 	let mut fixture = Fixture::new(vec![agent("a", &[])]);
@@ -151,4 +176,15 @@ async fn reading_the_impact_needs_the_right_to_withdraw() {
 		"{result:?}"
 	);
 	assert!(fixture.run_queries.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_unknown_version_is_not_found() {
+	// Arrange
+	let mut fixture = Fixture::new(vec![]);
+	// Act
+	let result = impact(&mut fixture, &reference("missing")).await;
+	// Assert
+	assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
 }

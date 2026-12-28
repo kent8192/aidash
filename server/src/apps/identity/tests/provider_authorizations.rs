@@ -910,6 +910,88 @@ async fn replayed_cross_session_and_expired_states_and_rejected_codes_store_noth
 	common::cleanup(fixture.f, &fixture.url, &fixture.schema).await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn only_browser_sessions_start_and_return_paths_stay_local(
+	#[from(parts)] parts: Parts,
+	#[future(awt)]
+	#[from(authorization_application)]
+	#[with(parts.clone())]
+	application: common::ApplicationFixture,
+) {
+	let fixture = Fixture::new(application, parts);
+	let context = member_context(&fixture).await;
+	// A Tenant Subject bearer has no browser to bind.
+	let token = common::tenant_token(&fixture.f.store, "alpha").await;
+	let response = send(
+		&fixture.app,
+		"POST",
+		"/api/tenants/alpha/provider-authorizations/openrouter",
+		&[
+			("content-type", "application/json"),
+			("authorization", &format!("Bearer {token}")),
+		],
+		json!({}),
+	)
+	.await;
+	assert_eq!(response.status(), 403);
+	// Key Material is not an accepted field.
+	let response = send(
+		&fixture.app,
+		"POST",
+		"/api/tenants/alpha/provider-authorizations/openrouter",
+		&[
+			("content-type", "application/json"),
+			("cookie", "__Host-aidash-session=browser-a"),
+			("origin", ORIGIN),
+			("x-aidash-csrf", "csrf-a"),
+			("x-aidash-context", &context),
+		],
+		json!({"key_material": "sk-or-v1-pasted"}),
+	)
+	.await;
+	assert!(response.status().is_client_error());
+	// Browsers drop tab and newline characters from a `Location`, so these
+	// would become `//attacker.example/`; every control character is refused.
+	for return_to in [
+		"https://attacker.example/",
+		"//attacker.example/",
+		"/\\attacker.example/",
+		"/\t/attacker.example/",
+		"/\n/attacker.example/",
+		"/\r/attacker.example/",
+		"/\u{0}/attacker.example/",
+		"/\u{7f}/attacker.example/",
+		"/\u{85}/attacker.example/",
+	] {
+		let response = start_request(
+			&fixture,
+			"browser-a",
+			&context,
+			json!({"return_to": return_to}),
+			None,
+		)
+		.await;
+		assert_eq!(response.status(), 400, "{return_to:?}");
+	}
+	assert_eq!(pending_authorizations(&fixture).await, 0);
+	// A local path with a query is kept and receives the outcome.
+	let started = start(
+		&fixture,
+		"browser-a",
+		json!({"return_to": "/settings?view=providerCredentials"}),
+		None,
+	)
+	.await;
+	let response = callback(&fixture, "browser-a", &started.browser, "").await;
+	assert_eq!(
+		location(&response),
+		"/settings?view=providerCredentials&provider_authorization=denied"
+	);
+	assert_eq!(credentials(&fixture).await.len(), 0);
+	common::cleanup(fixture.f, &fixture.url, &fixture.schema).await;
+}
+
 async fn pending_authorizations(fixture: &Fixture) -> i64 {
 	let query = Query::select()
 		.expr(Expr::cust("count(*)"))

@@ -7,6 +7,54 @@ use aidash_application::egress::Admission;
 use aidash_domain::egress::{AllowedHosts, AnomalyRule, DailyBudget};
 use reinhardt::query::{Expr, ExprTrait};
 
+/// The slowest pool waits can outlast the debit deadline. Count them even
+/// when no transaction opens, and stop the timer before running the work.
+#[rstest::rstest]
+#[tokio::test]
+#[timeout(std::time::Duration::from_secs(180))]
+async fn a_cancelled_pool_wait_still_reaches_the_histogram(#[future] database: DatabaseFixture) {
+	use crate::database::provider_io::{run_owner, run_root};
+
+	let database = database.await;
+	let driver = crate::database::runtime::connect(&database.url, 1)
+		.await
+		.unwrap()
+		.into_postgres()
+		.unwrap();
+	let pool = crate::database::native::Pool::from(driver.clone());
+	let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+	let handle = recorder.handle();
+	let _guard = metrics::set_default_local_recorder(&recorder);
+	let count = |n| {
+		let expected = format!("aidash_egress_store_begin_seconds_count {n}");
+		let report = handle.render();
+		assert!(report.lines().any(|line| line == expected), "{report}");
+	};
+	run_owner(run_root(async |outside| {
+		scoped_timed(outside, &pool, "acme", async |_| {
+			count(1);
+			Ok(())
+		})
+		.await
+		.unwrap();
+	}))
+	.await;
+	count(1);
+
+	let _held = driver.acquire().await.unwrap();
+	run_owner(run_root(async |outside| {
+		tokio::select! {
+			biased;
+			result = scoped_timed(outside, &pool, "acme", async |_| Ok(())) => {
+				panic!("the only connection was held: {result:?}");
+			}
+			() = std::future::ready(()) => {}
+		}
+	}))
+	.await;
+	count(2);
+}
+
 async fn received_bytes(store: &Store, id: &ScopeId, day: NaiveDate, service: &str) -> i64 {
 	let mut tx = store
 		.pool
@@ -433,6 +481,62 @@ impl BudgetRig {
 
 fn budget_refused<T: std::fmt::Debug>(result: &aidash_application::Result<T>) -> bool {
 	matches!(result, Err(aidash_application::Error::Refused(code)) if code == "egress_budget_exhausted")
+}
+
+#[rstest::rstest]
+#[tokio::test]
+#[timeout(std::time::Duration::from_secs(180))]
+async fn host_finalization_rechecks_reported_traffic_once(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let rig = BudgetRig::new(&database, "stop").await;
+	let (durable, scope) = (&rig.durable, &rig.scope);
+	// Keep finalization on the SQL recorder's task.
+	let caller = CallerTask(durable.clone());
+	let day = Utc::now().date_naive();
+	// Finalization posts only the remaining directions. A retry does neither.
+	for (sent, received, expected_checks, expected_posts) in [
+		(1024, 2048, 1, 0),
+		(1024, 1024, 1, 1),
+		(512, 2048, 1, 1),
+		(512, 1024, 0, 2),
+	] {
+		let mut row = unsettled_connection(scope);
+		durable.record(row.clone()).await.unwrap();
+		for (direction, total, reported) in [
+			(Direction::Sent, 1024, sent),
+			(Direction::Received, 2048, received),
+		] {
+			durable
+				.debit(scope, direction, total, day, row.id)
+				.await
+				.unwrap();
+			durable
+				.report_forwarded(scope, row.id, direction, reported, day)
+				.await
+				.unwrap();
+		}
+		row.sent_bytes = 1024;
+		row.received_bytes = 2048;
+		row.outcome = "completed".into();
+		for expected in [(expected_checks, expected_posts), (0, 0)] {
+			let (result, sql) =
+				crate::egress_tests::statements::recorded(caller.record(row.clone())).await;
+			result.unwrap();
+			let checks = sql
+				.iter()
+				.filter(|s| s.contains("egress_budget_paused"))
+				.count();
+			let posts = sql
+				.iter()
+				.filter(|s| s.contains("UPDATE") && s.contains("egress_usage_daily"))
+				.count();
+			assert_eq!(
+				(checks, posts),
+				expected,
+				"reported {sent} sent, {received} received"
+			);
+		}
+	}
 }
 
 #[rstest::rstest]

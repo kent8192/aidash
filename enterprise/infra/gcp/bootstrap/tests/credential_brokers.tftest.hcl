@@ -134,10 +134,72 @@ run "broker_environments" {
     error_message = "Bootstrap grants deploy only key-scoped public-key reads on the server signing key."
   }
 }
+run "brokers_opt_in_only" {
+  command = apply
+  assert {
+    condition     = length(google_service_account.broker) == 0 && length(google_service_account.tenant_secret_broker) == 0 && length(google_service_account_iam_member.deploy_act_as_broker) == 0 && length(google_service_account_iam_member.deploy_act_as_tenant_secret_broker) == 0 && length(google_project_iam_member.byok_broker_read) == 0 && length(google_project_iam_member.byok_tenant_secret_broker_read) == 0 && length(google_project_iam_member.byok_oauth_broker) == 0 && length(google_kms_crypto_key.capability) == 0 && length(google_kms_crypto_key.tenant_secret) == 0 && length(google_kms_crypto_key_iam_member.deploy_capability_public_key) == 0 && length(google_kms_crypto_key_iam_member.deploy_tenant_secret_public_key) == 0
+    error_message = "No broker identity, Tenant Secret identity or read grant without explicit opt-in."
+  }
+}
+run "without_provider_store" {
+  command = plan
+  variables {
+    byok_project_id          = ""
+    byok_broker_environments = ["test"]
+  }
+  assert {
+    condition     = length(google_service_account.broker) == 0 && length(google_service_account.tenant_secret_broker) == 0 && length(google_project_iam_member.byok_broker_read) == 0 && length(google_project_iam_member.byok_tenant_secret_broker_read) == 0 && length(google_project_iam_member.byok_oauth_broker) == 0 && length(google_kms_crypto_key_iam_member.deploy_capability_public_key) == 0 && length(google_kms_crypto_key_iam_member.deploy_tenant_secret_public_key) == 0 && output.broker_service_accounts == {} && output.tenant_secret_broker_service_accounts == {} && output.broker_signing_keys == {} && output.tenant_secret_signing_keys == {}
+    error_message = "Disabled BYOK must create no broker identities or payload-access grants even with an environment opt-in."
+  }
+}
+run "bootstrap_preview_broker_forbidden" {
+  command = plan
+  variables { byok_broker_environments = ["pr-137"] }
+  expect_failures = [var.byok_broker_environments]
+}
+run "longest_broker_identity_fits_gcp_account_id" {
+  command = plan
+  variables { byok_broker_environments = ["abcdefghijklmnop"] }
+  assert {
+    condition     = length(google_service_account.broker["abcdefghijklmnop"].account_id) == 30 && length(google_service_account.tenant_secret_broker["abcdefghijklmnop"].account_id) <= 30
+    error_message = "The 16-character environment boundary must fit GCP's 30-character account ID for both brokers."
+  }
+}
+run "bootstrap_17_character_broker_forbidden" {
+  command = plan
+  variables { byok_broker_environments = ["abcdefghijklmnopq"] }
+  expect_failures = [var.byok_broker_environments]
+}
 run "overlapping_credential_prefixes_forbidden" {
   command = plan
   variables { byok_broker_environments = ["prod", "prod-cred-blue"] }
   expect_failures = [var.byok_broker_environments]
+}
+run "overlapping_tenant_secret_prefixes_forbidden" {
+  command = plan
+  variables { byok_broker_environments = ["test", "test-tsec-blue"] }
+  expect_failures = [var.byok_broker_environments]
+}
+run "tenant_secret_prefix_overlapping_credentials_forbidden" {
+  command = plan
+  variables { byok_broker_environments = ["test", "test-tsec"] }
+  expect_failures = [var.byok_broker_environments]
+}
+run "distinct_credential_prefixes_with_shared_id_prefix" {
+  command = plan
+  variables { byok_broker_environments = ["development", "develop"] }
+  assert {
+    condition     = length(google_service_account.broker) == 2 && length(google_service_account.tenant_secret_broker) == 2
+    error_message = "Only namespace-prefix overlap is forbidden; a shared ID prefix is safe."
+  }
+}
+run "unsupported_broker_signing_region_forbidden" {
+  command = plan
+  variables {
+    byok_broker_environments = ["test"]
+    broker_signing_region    = "us-west1"
+  }
+  expect_failures = [var.broker_signing_region]
 }
 
 run "production_broker_bootstrap" {
@@ -198,22 +260,8 @@ run "production_broker_bootstrap" {
   }
 }
 
-run "brokers_opt_in_only" {
-  command = apply
-  assert {
-    condition     = length(google_service_account.broker) == 0 && length(google_service_account.tenant_secret_broker) == 0 && length(google_service_account_iam_member.deploy_act_as_broker) == 0 && length(google_service_account_iam_member.deploy_act_as_tenant_secret_broker) == 0 && length(google_project_iam_member.byok_broker_read) == 0 && length(google_project_iam_member.byok_tenant_secret_broker_read) == 0 && length(google_project_iam_member.byok_oauth_broker) == 0 && length(google_kms_crypto_key.capability) == 0 && length(google_kms_crypto_key.tenant_secret) == 0 && length(google_kms_crypto_key_iam_member.deploy_capability_public_key) == 0 && length(google_kms_crypto_key_iam_member.deploy_tenant_secret_public_key) == 0
-    error_message = "No broker identity, Tenant Secret identity or read grant without explicit opt-in."
-  }
-}
-
-run "without_provider_store" {
+run "overlapping_oauth_prefixes_forbidden" {
   command = plan
-  variables {
-    byok_project_id          = ""
-    byok_broker_environments = ["test"]
-  }
-  assert {
-    condition     = length(google_service_account.broker) == 0 && length(google_service_account.tenant_secret_broker) == 0 && length(google_project_iam_member.byok_broker_read) == 0 && length(google_project_iam_member.byok_tenant_secret_broker_read) == 0 && length(google_project_iam_member.byok_oauth_broker) == 0 && length(google_kms_crypto_key_iam_member.deploy_capability_public_key) == 0 && length(google_kms_crypto_key_iam_member.deploy_tenant_secret_public_key) == 0 && output.broker_service_accounts == {} && output.tenant_secret_broker_service_accounts == {} && output.broker_signing_keys == {} && output.tenant_secret_signing_keys == {}
-    error_message = "Disabled BYOK must create no broker identities or payload-access grants even with an environment opt-in."
-  }
+  variables { byok_broker_environments = ["prod", "prod-oauth-blue"] }
+  expect_failures = [var.byok_broker_environments]
 }

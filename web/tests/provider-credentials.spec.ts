@@ -274,6 +274,92 @@ test("metadata management supports binding and unbinding without key-entry contr
       fullPage: true,
     });
 });
+test("binding selection retains its metadata when the bound record is on another page", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, boundOutsidePage: true });
+  const selector = page.getByRole("combobox", {
+    name: "Provider Credential bindings",
+    exact: true,
+  });
+  await expect(selector).toHaveValue(id);
+  await expect(selector.locator(`option[value="${id}"]`)).toContainText(
+    metadata.fingerprint,
+  );
+  expect(await cachedBrowserData(page)).not.toContain("key_material");
+});
+test("revoke and delete use metadata revisions without accepting Key Material", async ({
+  page,
+}) => {
+  await setup(page, { subject: true });
+  await page.getByRole("button", { name: "Revoke", exact: true }).click();
+  await expect(page.getByText("Revoked", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Revoke", exact: true }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  await expect(page.getByText("Deleted", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Delete", exact: true }),
+  ).toHaveCount(0);
+});
+test("stale revocation reports an error and keeps current metadata", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, rejectRevoke: true });
+  await page.getByRole("button", { name: "Revoke", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText(
+    "stale Provider Credential revision",
+  );
+  await expect(page.getByText("Active", { exact: true })).toBeVisible();
+  await expect(page.locator('input[name="key_material"]')).toHaveCount(0);
+});
+test("missing Store disables management without offering a paste path", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, disabled: true });
+  await expect(page.getByRole("status")).toContainText(
+    "Secret Store is not configured",
+  );
+  await expect(
+    page.getByRole("combobox", {
+      name: "Provider Credential bindings",
+      exact: true,
+    }),
+  ).toHaveCount(0);
+  await expect(page.locator('input[name="key_material"]')).toHaveCount(0);
+});
+test("mapped session opens the Japanese Provider Credentials page without a tenant picker", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "ja-JP" });
+  await expect(
+    page.getByRole("heading", { name: "プロバイダ認証情報", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("Fingerprint", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: /追加|ローテーション/ }),
+  ).toHaveCount(0);
+  await expect(page.locator("input[name=tenant]")).toHaveCount(0);
+});
+test("connect starts Provider Authorization and leaves for the provider consent page", async ({
+  page,
+}) => {
+  const authorizations: unknown[] = [];
+  await setup(page, { subject: true, authorizations });
+  await expect(page.getByText("Not connected", { exact: true })).toBeVisible();
+  await page
+    .getByRole("button", { name: "Connect OpenRouter", exact: true })
+    .click();
+  await page.waitForURL(/^https:\/\/openrouter\.ai\/auth/);
+  expect(authorizations).toEqual([
+    {
+      provider_credential_id: null,
+      expected_revision: null,
+      return_to: "/settings?view=providerCredentials",
+    },
+  ]);
+});
 test("reconnect rotates the bound Provider Credential and links to its key settings", async ({
   page,
 }) => {
@@ -302,6 +388,53 @@ test("reconnect rotates the bound Provider Credential and links to its key setti
     },
   ]);
 });
+test("the callback outcome is reported once and removed from the address", async ({
+  page,
+}) => {
+  await setup(page, {
+    subject: true,
+    path: "/settings?view=providerCredentials&provider_authorization=failed",
+  });
+  await expect(page.getByRole("status")).toContainText(
+    "OpenRouter authorization failed. Nothing was stored",
+  );
+  expect(new URL(page.url()).searchParams.get("provider_authorization")).toBe(
+    null,
+  );
+  await page.reload();
+  await expect(
+    page.getByRole("button", { name: "Connect OpenRouter", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page
+      .getByRole("status")
+      .filter({ hasText: "OpenRouter authorization failed" }),
+  ).toHaveCount(0);
+});
+test("a connection left unbound is not reported as connected", async ({
+  page,
+}) => {
+  await setup(page, {
+    subject: true,
+    path: "/settings?view=providerCredentials&provider_authorization=unbound",
+  });
+  const notice = page
+    .getByRole("status")
+    .filter({ hasText: "it is not bound to this Tenant" });
+  await expect(notice).toBeVisible();
+  await expect(notice).not.toContainText("OpenRouter is connected.");
+});
+test("a Deployment Administrator sees no Provider Credentials or Tenant picker", async ({
+  page,
+}) => {
+  await setup(page, { subject: false });
+  await expect(
+    page.getByText(
+      "Tenant content is not available to a Deployment Administrator.",
+    ),
+  ).toBeVisible();
+  await expect(page.getByLabel("Tenant", { exact: true })).toHaveCount(0);
+});
 test("an outcome is never shown for another Tenant", async ({ page }) => {
   await setup(page, {
     subject: true,
@@ -314,6 +447,56 @@ test("an outcome is never shown for another Tenant", async ({ page }) => {
   await expect(
     page.getByRole("status").filter({ hasText: "authorization failed" }),
   ).toHaveCount(0);
+});
+test("connect waits for the bound record before choosing connect or reconnect", async ({
+  page,
+}) => {
+  let release = () => {};
+  const holdRows = new Promise<void>((resolve) => (release = resolve));
+  await setup(page, { subject: true, bound: true, holdRows });
+  // The binding is known, the credential list is not: no action yet.
+  await expect(
+    page.getByRole("button", { name: "Connect OpenRouter" }),
+  ).toBeDisabled();
+  release();
+  await expect(
+    page.getByRole("button", { name: "Reconnect", exact: true }).first(),
+  ).toBeEnabled();
+  await expect(
+    page.getByRole("button", { name: "Connect OpenRouter" }),
+  ).toHaveCount(0);
+});
+test("revocation asks the user to delete the key at OpenRouter", async ({
+  page,
+}) => {
+  const keySettingsUrl = "https://openrouter.ai/keys/" + "cd".repeat(32);
+  await setup(page, { subject: true, keySettingsUrl });
+  await page.getByRole("button", { name: "Revoke", exact: true }).click();
+  const notice = page.getByRole("status");
+  await expect(notice).toContainText("The key stays valid at OpenRouter");
+  await expect(
+    notice.getByRole("link", { name: "Manage key at OpenRouter" }),
+  ).toHaveAttribute("href", keySettingsUrl);
+});
+test("deletion keeps the link to delete the key at OpenRouter", async ({
+  page,
+}) => {
+  const keySettingsUrl = "https://openrouter.ai/keys/" + "ef".repeat(32);
+  await setup(page, { subject: true, keySettingsUrl });
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  const notice = page.getByRole("status");
+  await expect(notice).toContainText("The key stays valid at OpenRouter");
+  await expect(
+    notice.getByRole("link", { name: "Manage key at OpenRouter" }),
+  ).toHaveAttribute("href", keySettingsUrl);
+  // The deleted tombstone still links to the provider's settings page.
+  await expect(page.getByText("Deleted", { exact: true })).toBeVisible();
+  await expect(
+    page
+      .getByRole("row")
+      .filter({ hasText: "Deleted" })
+      .getByRole("link", { name: "Manage key at OpenRouter" }),
+  ).toHaveAttribute("href", keySettingsUrl);
 });
 test("a failure after OpenRouter issued a key links to that key", async ({
   page,
@@ -334,6 +517,28 @@ test("a failure after OpenRouter issued a key links to that key", async ({
   const search = new URL(page.url()).searchParams;
   expect(search.get("provider_authorization")).toBe(null);
   expect(search.get("provider_key_settings_url")).toBe(null);
+});
+test("a reconnect links to the replaced key and reports key warnings", async ({
+  page,
+}) => {
+  const previous = "https://openrouter.ai/keys/" + "02".repeat(32);
+  await setup(page, {
+    subject: true,
+    path:
+      "/settings?view=providerCredentials&provider_authorization=reconnected&provider_key_settings_url=" +
+      encodeURIComponent(previous) +
+      "&provider_key_warnings=1",
+  });
+  const notice = page
+    .getByRole("status")
+    .filter({ hasText: "The previous key stays valid at OpenRouter" });
+  await expect(
+    notice.getByRole("link", { name: "Manage key at OpenRouter" }),
+  ).toHaveAttribute("href", previous);
+  await expect(notice).toContainText("missing spending limit");
+  const search = new URL(page.url()).searchParams;
+  expect(search.get("provider_key_settings_url")).toBe(null);
+  expect(search.get("provider_key_warnings")).toBe(null);
 });
 test("a failure never links outside OpenRouter's key settings", async ({
   page,

@@ -222,6 +222,23 @@ test("Catalog Approval activates one installation with the current approval fenc
   ).toHaveCount(0);
 });
 
+test("a member without Catalog Approval sees installations without approval controls", async ({
+  page,
+}) => {
+  await approvingTenant(page, "en-US");
+  await routeTenantActions(page, ["marketplace.install"], { tenant: "a" });
+  await page.goto("/settings?view=marketplace");
+  await expect(
+    page.getByRole("heading", { name: "task", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: /Approve and activate/ }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("heading", { name: "Approve a reviewed set", exact: true }),
+  ).toHaveCount(0);
+});
+
 for (const locale of ["en-US", "ja-JP"] as const) {
   test(`scoped Marketplace stages and publishes exact definitions (${locale})`, async ({
     page,
@@ -621,3 +638,264 @@ for (const locale of ["en-US", "ja-JP"] as const) {
     ).toHaveCount(0);
   });
 }
+
+for (const locale of ["en-US", "ja-JP"] as const) {
+  test(`Deployment Administrator Marketplace lists retained revisions read-only and clears revoked results (${locale})`, async ({
+    page,
+  }) => {
+    await installBearerDashboard(page, "fixture");
+    await page.addInitScript(
+      (locale) => localStorage.setItem("aidash-locale", locale),
+      locale,
+    );
+    let denied = false;
+    await page.route("**/api/**", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname === "/api/events/stream") return route.abort();
+      if (url.pathname === "/api/session")
+        return route.fulfill({
+          json: {
+            access: { kind: "deployment_administrator" },
+            node_id: "aidash://node",
+          },
+        });
+      if (url.pathname === "/api/state")
+        return route.fulfill({
+          json: {
+            access: { kind: "deployment_administrator" },
+            deployment: {
+              id: "aidash://node",
+              endpoint: "http://localhost",
+              protocol_version: "0.1",
+              key: null,
+            },
+            registry: [],
+            threads: [],
+            tasks: [],
+            artifacts: [],
+            events: [],
+            runs: [],
+            conversations: [],
+            next_cursors: {
+              threads: null,
+              tasks: null,
+              runs: null,
+              artifacts: null,
+              human_requests: null,
+              conversations: null,
+            },
+            human_requests: [],
+            installations: [],
+          },
+        });
+      if (url.pathname === "/api/marketplace/administration") {
+        if (denied)
+          return route.fulfill({ status: 403, json: { error: "forbidden" } });
+        const second = url.searchParams.get("offset") === "50";
+        return route.fulfill({
+          headers: second ? {} : { "x-aidash-next-offset": "50" },
+          json: [
+            {
+              installation: {
+                id: "installation",
+                tenant: "a",
+                package_key: "package",
+                latest_revision: 2,
+                active_revision: null,
+                activation_revision: 0,
+              },
+              revision: second ? 2 : 1,
+              entry: {
+                id: "projected",
+                version: "1.0.0",
+                kind: "tool",
+                name: {
+                  en: second ? "Second revision" : "First revision",
+                  ja: second ? "後のrevision" : "最初のrevision",
+                },
+                description: { en: "fixture" },
+                config: { endpoint: "private-configuration" },
+              },
+              digest: "sha256:fixture",
+              config: {},
+              dependencies: [],
+              bindings: [],
+              approved: false,
+              actions: [],
+            },
+          ],
+        });
+      }
+      if (url.pathname === "/api/info")
+        return route.fulfill({
+          json: {
+            access: { kind: "deployment_administrator" },
+            node_id: "aidash://node",
+          },
+        });
+      return route.fulfill({ json: [] });
+    });
+    await page.goto("/settings?view=marketplace");
+    const ja = locale === "ja-JP";
+    const panel = page.locator(".panel").filter({
+      has: page.getByRole("heading", {
+        name: ja ? "テナント別の導入一覧" : "Installations by Tenant",
+        exact: true,
+      }),
+    });
+    await panel
+      .getByLabel(ja ? "テナント" : "Tenant", { exact: true })
+      .fill("a");
+    await panel
+      .getByRole("button", { name: ja ? "読み込み" : "Load", exact: true })
+      .click();
+    await expect(
+      panel.getByRole("heading", {
+        name: ja ? /最初のrevision/ : /First revision/,
+      }),
+    ).toBeVisible();
+    await expect(
+      panel.getByRole("button", {
+        name: ja ? "承認して有効化" : "Approve and activate",
+      }),
+    ).toHaveCount(0);
+    await panel
+      .getByRole("button", {
+        name: ja ? "次のページ" : "Next page",
+        exact: true,
+      })
+      .click();
+    await expect(
+      panel.getByRole("heading", {
+        name: ja ? /後のrevision/ : /Second revision/,
+      }),
+    ).toBeVisible();
+    denied = true;
+    await panel
+      .getByRole("button", { name: ja ? "読み込み" : "Load", exact: true })
+      .click();
+    await expect(panel.getByRole("alert")).toHaveText(
+      ja
+        ? "現在の権限ではこの項目を利用できません"
+        : "This item is unavailable with your current access",
+    );
+    await expect(
+      panel.getByRole("heading", {
+        name: /First revision|Second revision|最初のrevision|後のrevision/,
+      }),
+    ).toHaveCount(0);
+  });
+}
+
+const appSummary = {
+  key: "app-a",
+  repository: "aidash://node",
+  owner_tenant: "b",
+  package_id: "acme/invoices",
+  version: "1.0.0",
+  kind: "app",
+  name: { en: "Invoices" },
+  description: { en: "Track invoices." },
+  author: "Acme",
+  capabilities: [],
+  permissions: ["records:read"],
+  languages: ["en"],
+  digest: "sha256:app",
+  actions: ["read", "install"],
+};
+async function routeAppPackage(page: Page) {
+  const writes: { path: string; body: unknown }[] = [];
+  await page.route("**/api/marketplace/packages**", (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "POST") {
+      writes.push({ path, body: request.postDataJSON() });
+      return route.fulfill({ json: {} });
+    }
+    return route.fulfill({
+      json:
+        path === "/api/marketplace/packages"
+          ? [appSummary]
+          : {
+              summary: appSummary,
+              manifest: { permissions: ["records:read"], dependencies: [] },
+              audience: { revision: 1, tenants: ["a", "b"] },
+            },
+    });
+  });
+  return writes;
+}
+
+test("an app is added to the Tenant's apps and waits for approval", async ({
+  page,
+}) => {
+  await approvingTenant(page, "en-US");
+  const writes = await routeAppPackage(page);
+  await page.goto("/settings?view=marketplace");
+  await page.getByRole("button", { name: "Details", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Add to this Tenant's apps", exact: true })
+    .click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "The app was added." }),
+  ).toBeVisible();
+  expect(writes).toEqual([
+    {
+      path: "/api/marketplace/packages/app-a/app",
+      body: { digest: "sha256:app" },
+    },
+  ]);
+});
+
+test("a Deployment Administrator reads what a Recall does to an app", async ({
+  page,
+}) => {
+  await approvingTenant(page, "en-US");
+  const access = { kind: "deployment_administrator" };
+  await installBearerDashboard(page, "fixture");
+  await page.route("**/api/session", (route) =>
+    route.fulfill({ json: { access, node_id: "aidash://node" } }),
+  );
+  await page.route("**/api/state**", async (route) =>
+    route.fulfill({
+      json: {
+        access,
+        deployment: {
+          id: "aidash://node",
+          endpoint: "http://localhost",
+          protocol_version: "0.1",
+          key: null,
+        },
+        registry: [],
+        threads: [],
+        tasks: [],
+        artifacts: [],
+        events: [],
+        runs: [],
+        conversations: [],
+        next_cursors: {},
+        human_requests: [],
+        installations: [],
+      },
+    }),
+  );
+  const writes = await routeAppPackage(page);
+  await page.goto("/settings?view=marketplace");
+  await page.getByRole("button", { name: /Invoices/ }).click();
+  await page
+    .getByRole("button", { name: "Recall this version", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("withdraws the version in every Tenant");
+  await dialog.getByLabel("Reason for the Recall").fill("Leaks data");
+  await dialog
+    .getByRole("button", { name: "Recall this version", exact: true })
+    .click();
+  await expect(page.getByText("Version recalled")).toBeVisible();
+  expect(writes).toEqual([
+    {
+      path: "/api/marketplace/packages/app-a/recall",
+      body: { reason: "Leaks data" },
+    },
+  ]);
+});

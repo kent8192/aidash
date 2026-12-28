@@ -171,6 +171,25 @@ fn a_refusal_tells_nothing_about_what_is_hidden() {
 	}
 }
 
+#[test]
+fn a_flow_opens_one_kind_of_data_in_one_node() {
+	let flows = [flow(b(), TASKS, results())];
+	let may = |source, read| may_read(&a(), &source, &read, &flows);
+	assert!(may(FlowSource::Node(a()), RUNS));
+	assert!(may(FlowSource::Node(b()), TASKS));
+	assert!(!may(FlowSource::Node(b()), RUNS));
+	assert!(!may(FlowSource::Node(c()), TASKS));
+	assert!(!may(FlowSource::Tenant, TASKS));
+}
+
+#[test]
+fn an_output_no_flow_can_name_stays_in_the_runs_node() {
+	assert!(require_own_node(&a(), &[]).is_ok());
+	assert!(require_own_node(&a(), &[part(a(), TASKS)]).is_ok());
+	assert!(require_own_node(&a(), &[all(a(), TASKS), all(b(), TASKS)]).is_err());
+	assert!(require_own_node(&a(), &[tenant()]).is_err());
+}
+
 #[rstest]
 #[case("reports.follow.1", "reports.follow.1", true)]
 #[case("reports.follow.1", "reports.follow.2", false)]

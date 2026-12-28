@@ -76,6 +76,33 @@ run "isolated_regional_production" {
     error_message = "Production fails over to us-central1-b: Stateful HA, regional disk zones, and standby pools that start at zero nodes (ADR 0067)."
   }
 }
+run "production_broker_uses_production_identity" {
+  command = plan
+  variables {
+    broker_image_lock_file = "tests/fixtures/broker-image.json"
+    credential_brokers = { production = {
+      enabled                                    = true
+      byok_project_id                            = "aidash-production-byok-fixture"
+      secret_prefix                              = "aidash-production-cred-"
+      broker_service_account_email               = "aidash-production-broker@aidash-production-fixture.iam.gserviceaccount.com"
+      signing_key_id                             = "projects/aidash-production-fixture/locations/us-central1/keyRings/aidash-production-capability/cryptoKeys/capability"
+      tenant_secret_broker_service_account_email = "aidash-production-tsec@aidash-production-fixture.iam.gserviceaccount.com"
+      tenant_secret_signing_key_id               = "projects/aidash-production-fixture/locations/us-central1/keyRings/aidash-production-capability/cryptoKeys/tenant-secret"
+    } }
+  }
+  assert {
+    condition = (
+      keys(module.credential_broker) == ["production"] &&
+      keys(module.tenant_secret_broker) == ["production"] &&
+      module.credential_broker.production.service_account == "aidash-production-broker@aidash-production-fixture.iam.gserviceaccount.com" &&
+      module.tenant_secret_broker.production.service_account == "aidash-production-tsec@aidash-production-fixture.iam.gserviceaccount.com" &&
+      output.secret_prefix.production == "aidash-production-cred-" &&
+      output.tenant_secret_brokers.production.audience == "production-tsec" &&
+      output.tenant_secret_brokers.production.kid == "projects/aidash-production-fixture/locations/us-central1/keyRings/aidash-production-capability/cryptoKeys/tenant-secret/cryptoKeyVersions/1"
+    )
+    error_message = "Production capabilities and Secret Store prefixes must bind its dedicated bootstrap brokers and server key."
+  }
+}
 run "production_rejects_shared_project" {
   command = plan
   variables {
@@ -83,6 +110,54 @@ run "production_rejects_shared_project" {
     staging_project_id       = "aidash-production-fixture"
   }
   expect_failures = [var.nonproduction_project_id]
+}
+run "production_rejects_shared_state" {
+  command = plan
+  variables { nonproduction_state_bucket = "aidash-production-state" }
+  expect_failures = [var.nonproduction_state_bucket]
+}
+run "production_rejects_stop" {
+  command = plan
+  variables {
+    environments = { production = {
+      kind        = "production"
+      incarnation = "aaaaaaaaaaaa"
+      generation  = 1
+      running     = false
+      published   = false
+      spot        = false
+    } }
+  }
+  expect_failures = [var.environments]
+}
+run "production_rejects_more_nodes_than_the_autoscaler_survives_losing" {
+  command = plan
+  variables {
+    environments = { production = {
+      kind        = "production"
+      incarnation = "aaaaaaaaaaaa"
+      generation  = 1
+      running     = true
+      published   = false
+      spot        = false
+      nodes       = 3
+    } }
+  }
+  expect_failures = [var.environments]
+}
+run "production_rejects_spot" {
+  command = plan
+  variables {
+    environments = { production = {
+      kind        = "production"
+      incarnation = "aaaaaaaaaaaa"
+      generation  = 1
+      running     = true
+      published   = false
+      spot        = true
+    } }
+  }
+  expect_failures = [var.environments]
 }
 run "production_rejects_nonproduction_identity" {
   command = plan
@@ -99,3 +174,24 @@ run "production_rejects_nonproduction_identity" {
   expect_failures = [var.environments]
 }
 
+run "production_rejects_unrelated_staging_project" {
+  command = plan
+  variables { staging_project_id = "aidash-unrelated-fixture" }
+  expect_failures = [var.staging_project_id]
+}
+
+run "production_rejects_legacy_host_flag" {
+  command = plan
+  variables {
+    environments = { production = {
+      kind            = "production"
+      legacy_hostname = true
+      incarnation     = "aaaaaaaaaaaa"
+      generation      = 1
+      running         = true
+      published       = false
+      spot            = false
+    } }
+  }
+  expect_failures = [var.environments]
+}

@@ -554,4 +554,12 @@ mod tests {
 			);
 		}
 	}
+
+	#[test]
+	fn a_report_that_arrived_with_a_completion_is_replaced() {
+		let mut completion = Completion::new(Uuid::new_v4(), "1", "Done.".into(), None);
+		completion.report = vec![CompletionNotice::FoldLimit];
+		completion.begin_report();
+		assert_eq!(completion.report, Vec::new());
+	}
 }

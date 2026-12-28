@@ -15,6 +15,26 @@ struct Configuration {
 	_directory: tempfile::TempDir,
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn validity_cache_setting_defaults_and_rejects_values_above_limit(
+	mut configuration: Configuration,
+) {
+	let common = configuration
+		.settings
+		.dashboard
+		.common_auth
+		.as_mut()
+		.unwrap();
+	assert_eq!(common.validity_cache_seconds, 30);
+	common.validity_cache_seconds = 301;
+	let error = match Config::from_settings(&configuration.settings) {
+		Ok(_) => panic!("out-of-range cache lifetime was accepted"),
+		Err(error) => error,
+	};
+	assert!(error.to_string().contains("validity_cache_seconds"));
+}
+
 #[rstest::fixture]
 fn configuration(temp_dir: tempfile::TempDir) -> Configuration {
 	let mut ca_parameters = CertificateParams::default();
@@ -67,6 +87,39 @@ async fn cloud_composition_loads_mtls_and_retains_original_source_tenant_restric
 		policy.require_identity(ISSUER).is_err(),
 		"the downstream issuer cannot replace original pool restrictions"
 	);
+}
+
+#[rstest::rstest]
+#[case::dedicated(
+	Offering::Dedicated,
+	true,
+	"dashboard.common_auth is restricted to Cloud"
+)]
+#[case::self_hosted(
+	Offering::SelfHosted,
+	true,
+	"dashboard.common_auth is restricted to Cloud"
+)]
+#[case::missing_oidc(
+	Offering::Cloud,
+	false,
+	"dashboard.common_auth requires dashboard.oidc"
+)]
+#[tokio::test]
+async fn common_composition_rejects_another_offering_or_missing_oidc(
+	mut configuration: Configuration,
+	#[case] offering: Offering,
+	#[case] oidc: bool,
+	#[case] refusal: &str,
+) {
+	configuration.settings.deployment.offering = offering;
+	if !oidc {
+		configuration.settings.dashboard.oidc = None;
+	}
+	let error = Config::from_settings(&configuration.settings)
+		.err()
+		.expect("configuration must fail before connecting");
+	assert_eq!(error.to_string(), refusal);
 }
 
 enum InvalidTls {
@@ -127,4 +180,45 @@ async fn common_composition_refuses_missing_or_invalid_transport_material(
 			.to_string()
 			.contains("private-key-fixture-do-not-reflect")
 	);
+}
+
+#[rstest::rstest]
+#[case::empty_issuers(true)]
+#[case::invalid_tenant(false)]
+#[tokio::test]
+async fn common_composition_requires_explicit_sources_and_valid_bound_tenants(
+	mut configuration: Configuration,
+	#[case] empty: bool,
+) {
+	let common = configuration
+		.settings
+		.dashboard
+		.common_auth
+		.as_mut()
+		.unwrap();
+	if empty {
+		common.source_issuers.clear();
+	} else {
+		common
+			.source_issuers
+			.insert(BOUND.into(), "invalid tenant".into());
+	}
+	let error = Config::from_settings(&configuration.settings)
+		.err()
+		.expect("source policy must be valid before any request");
+	assert!(matches!(error, aidash_server::Error::Invalid(_)));
+}
+
+#[rstest::rstest]
+#[case::cloud(Offering::Cloud)]
+#[case::dedicated(Offering::Dedicated)]
+#[case::self_hosted(Offering::SelfHosted)]
+fn no_common_configuration_preserves_independent_deployment_startup(#[case] offering: Offering) {
+	let mut settings = common::settings_for("postgresql://fixture@127.0.0.1:1/unused");
+	settings.deployment.offering = offering;
+	let runtime = Config::from_settings(&settings).unwrap();
+	assert!(runtime.common_auth.is_none());
+	assert!(runtime.common_issuers.is_none());
+	assert!(runtime.oidc.is_none());
+	assert!(runtime.dashboard_policy().is_none());
 }

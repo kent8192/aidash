@@ -132,6 +132,15 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn losing_a_remote_attachment_before_sending_does_not_dispatch_the_request() {
+		let blocked = Err(Error::Port(Box::new(
+			crate::ports::execution::media::RemoteAttachmentChanged,
+		)));
+		assert_eq!(usage(&blocked), UsageOutcome::not_dispatched());
+		assert_eq!(outcome(&blocked), Outcome::Refused);
+	}
+
+	#[test]
 	fn only_a_wait_before_provider_io_is_a_known_non_dispatch() {
 		use crate::recovery::{DependencyWait, ProviderAdmissionWait};
 
@@ -150,5 +159,43 @@ mod tests {
 		assert_eq!(usage(&sent), UsageOutcome::Unknown);
 		assert_eq!(usage(&held), UsageOutcome::not_dispatched());
 		assert_eq!(outcome(&held), Outcome::Refused);
+	}
+
+	/// A caller without a next turn keeps failing on arguments that did not parse,
+	/// as every caller did before #1193; parsed arguments pass through.
+	#[test]
+	fn only_a_run_step_accepts_unparsed_arguments() {
+		let response = |text: &str| ModelResponse {
+			tool_calls: vec![aidash_domain::provider::ToolCall::from_provider_text(
+				"call-1".into(),
+				"search".into(),
+				text,
+			)],
+			..Default::default()
+		};
+		assert!(require_parsed_arguments(response(r#"{"q":"Rust"}"#)).is_ok());
+		assert!(matches!(
+			require_parsed_arguments(response("{")),
+			Err(Error::Upstream(failure))
+				if failure.to_string().starts_with("invalid provider tool arguments: invalid arguments: not valid JSON")
+		));
+	}
+
+	#[test]
+	fn a_billed_refusal_keeps_provider_usage() {
+		let response = ModelResponse {
+			reported: aidash_domain::provider::usage::ReportedUsage {
+				input_tokens: Some(15),
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let reported = response.reported.clone();
+		let result = Err(Error::TerminalResponse(
+			Failure::Refused,
+			Box::new(response),
+		));
+		assert_eq!(outcome(&result), Outcome::Refused);
+		assert_eq!(usage(&result), UsageOutcome::Completed(reported));
 	}
 }

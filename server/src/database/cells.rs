@@ -1088,6 +1088,12 @@ mod tests {
 		assert_eq!(retained, policy);
 	}
 
+	#[tokio::test]
+	async fn cross_cell_prepared_empty_commits_cleanly() {
+		let committed = CrossCellPrepared::empty().commit_all().await.unwrap();
+		assert!(committed.is_empty());
+	}
+
 	async fn sized(db: &DatabaseFixture, connections: u32) -> Pool {
 		let options = db.pool().await.connect_options();
 		Pool::from(

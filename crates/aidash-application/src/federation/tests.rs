@@ -120,6 +120,20 @@ async fn peer_status_and_protocol_headers_preserve_retry_classification(
 }
 
 #[rstest]
+#[tokio::test]
+async fn malformed_peer_success_is_an_external_failure(
+	repository: Repository,
+	transport: Transport,
+) {
+	let result = federation(Arc::new(repository), Arc::new(transport))
+		.request::<aidash_domain::registry::Entry>("aidash://remote", "GET", "/task", None)
+		.await;
+	assert!(
+		matches!(result,Err(Error::Upstream(failure)) if failure.to_string().starts_with("invalid response JSON:"))
+	);
+}
+
+#[rstest]
 #[case("PREVIEW_UNAVAILABLE", "PREVIEW_UNAVAILABLE")]
 #[case(
 	"FILE_VERSION_QUOTA_EXCEEDED: remote hold refused",

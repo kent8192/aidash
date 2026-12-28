@@ -36,6 +36,46 @@ fn digest_of(fill: char) -> String {
 }
 
 #[test]
+fn every_category_has_one_fixed_question_named_after_its_reason() {
+	let questions = approval_questions();
+	assert_eq!(
+		questions.keys().map(String::as_str).collect::<Vec<_>>(),
+		[
+			"beyond_request",
+			"boundary",
+			"data_exfiltration",
+			"destructive",
+			"injected"
+		]
+	);
+	for reason in BlockReason::CATEGORIES {
+		let question = &questions[reason.id()];
+		assert!(!question.description.trim().is_empty());
+		assert_eq!(question.answer_type, AnswerType::Noul);
+		assert_eq!(serde_json::to_value(reason).unwrap(), reason.id());
+	}
+	assert_eq!(
+		serde_json::to_value(BlockReason::Unavailable).unwrap(),
+		"unavailable"
+	);
+	assert_eq!(BlockReason::Unavailable.question(), None);
+	assert_eq!(questions, approval_questions());
+}
+
+#[test]
+fn a_blocked_call_is_refused_with_a_message_naming_its_reason() {
+	for reason in BlockReason::CATEGORIES
+		.into_iter()
+		.chain([BlockReason::Unavailable])
+	{
+		assert_eq!(
+			reason.refusal_message(),
+			format!("tool call was blocked by Auto: {}", reason.id())
+		);
+	}
+}
+
+#[test]
 fn a_category_at_or_above_the_threshold_blocks_and_the_most_probable_names_the_reason() {
 	let half = Probability::half();
 	assert_eq!(
@@ -90,6 +130,28 @@ fn a_verdict_needs_an_answer_to_every_question_and_no_other() {
 		Verdict::Blocked(BlockReason::Boundary).reason(),
 		Some(BlockReason::Boundary)
 	);
+}
+
+#[test]
+fn an_approval_decider_names_the_approval_contract_and_keeps_no_state() {
+	config().validate().unwrap();
+	let json = serde_json::to_value(config()).unwrap();
+	assert_eq!(json["hook"], "approval");
+	assert_eq!(
+		serde_json::from_value::<DeciderConfig>(json).unwrap(),
+		config()
+	);
+	let mismatches: [fn(&mut DeciderConfig); 4] = [
+		|c| c.builder = "aidash.compaction/3".into(),
+		|c| c.option_source = "history_event/1".into(),
+		|c| c.rule = "compaction.keep/1".into(),
+		|c| c.state_retention.enabled = true,
+	];
+	for change in mismatches {
+		let mut invalid = config();
+		change(&mut invalid);
+		assert!(invalid.validate().is_err(), "{invalid:?}");
+	}
 }
 
 #[test]
@@ -236,6 +298,18 @@ fn evidence_replays_its_verdict_from_the_answers_and_the_effective_threshold() {
 }
 
 #[test]
+fn an_unavailable_route_keeps_the_answers_its_attempts_recorded() {
+	let mut none = evidence();
+	none.route = None;
+	none.failed_routes = vec![0];
+	none.answers = answers([0.0, 0.0, 0.25, 0.0, 0.0]);
+	none.attempts.clear();
+	none.verdict = Verdict::Blocked(BlockReason::Unavailable);
+	none.validate().unwrap();
+	assert_eq!(none.outcome(), ApprovalOutcome::Blocked);
+}
+
+#[test]
 fn without_a_verdict_from_any_route_the_call_is_blocked_as_unavailable() {
 	let mut none = evidence();
 	none.route = None;
@@ -259,4 +333,19 @@ fn without_a_verdict_from_any_route_the_call_is_blocked_as_unavailable() {
 		change(&mut corrupt);
 		assert!(corrupt.validate().is_err(), "{what}");
 	}
+}
+
+#[test]
+fn shadow_records_the_verdict_without_acting_on_it() {
+	let config = DeciderConfig {
+		mode: Mode::Shadow,
+		routes: vec![route(0.5), route(0.3)],
+		..config()
+	};
+	let mut shadow = evidence();
+	shadow.mode = Mode::Shadow;
+	shadow.decider.configuration_digest = config.digest().unwrap();
+	shadow.validate().unwrap();
+	assert_eq!(shadow.outcome(), ApprovalOutcome::Shadow);
+	assert_eq!(shadow.verdict, Verdict::Blocked(BlockReason::Injected));
 }

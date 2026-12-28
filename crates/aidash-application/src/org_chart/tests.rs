@@ -1,5 +1,6 @@
 use super::*;
 use chrono::{TimeZone, Utc};
+use rstest::rstest;
 
 fn agent(id: &str) -> EntityRef {
 	EntityRef {
@@ -19,6 +20,8 @@ struct Fixture {
 	rows: Rows,
 	flow_root: Uuid,
 	creating_task: Uuid,
+	/// The Thread bob's Duty works in.
+	bobs_thread: Uuid,
 }
 
 /// Two Nodes: `research`, which alice's chain created, with a Duty of alice and
@@ -92,6 +95,7 @@ fn fixture() -> Fixture {
 		rows,
 		flow_root,
 		creating_task,
+		bobs_thread,
 	}
 }
 
@@ -142,6 +146,51 @@ fn a_member_sees_only_their_own_duty_and_subnode_and_the_rest_are_counted() {
 }
 
 #[test]
+fn node_read_alone_shows_no_work_on_the_node() {
+	// Arrange: erin requested nothing, created nothing and administers nothing.
+	let Fixture { rows, .. } = fixture();
+	// Act
+	let chart = shape(&viewer("erin"), rows, since());
+	// Assert
+	let research = &chart.nodes[0];
+	assert!(research.duties.is_empty() && research.subnodes.is_empty());
+	assert_eq!((research.hidden_duties, research.hidden_subnodes), (2, 2));
+	assert!(chart.people.is_empty());
+}
+
+#[rstest]
+#[case::successor("carol", false, false)]
+#[case::thread_reader("erin", true, false)]
+#[case::duty_administrator("erin", false, true)]
+fn a_duty_shows_to_whoever_its_own_page_shows_to(
+	#[case] subject: &str,
+	#[case] reads_thread: bool,
+	#[case] duty_administrator: bool,
+) {
+	// Arrange
+	let Fixture {
+		rows, bobs_thread, ..
+	} = fixture();
+	let mut person = viewer(subject);
+	if reads_thread {
+		person.threads.insert(bobs_thread);
+	}
+	person.duty_administrator = duty_administrator;
+	// Act
+	let chart = shape(&person, rows, since());
+	// Assert: bob's Duty shows; alice's only to the Duty administrator.
+	let research = &chart.nodes[0];
+	assert!(research.duties.iter().any(|duty| duty.requester == "bob"));
+	let expected = if duty_administrator { 2 } else { 1 };
+	assert_eq!(research.duties.len(), expected);
+	assert_eq!(research.hidden_duties, 2 - expected);
+	// Seeing a Duty shows none of its spend beyond the Budget rule.
+	assert!(research.duties.iter().all(|duty| duty.spend.is_none()));
+	// Neither shows a Subnode.
+	assert_eq!(research.hidden_subnodes, 2);
+}
+
+#[test]
 fn a_node_administrator_sees_its_subnodes_and_spend_but_not_others_duties() {
 	// Arrange
 	let Fixture { rows, .. } = fixture();
@@ -160,4 +209,83 @@ fn a_node_administrator_sees_its_subnodes_and_spend_but_not_others_duties() {
 	assert_eq!(sales.spend, None);
 	assert_eq!(sales.hidden_subnodes, 0);
 	assert!(chart.people.is_empty());
+}
+
+#[test]
+fn a_node_administrator_sees_the_spend_of_the_duties_they_see() {
+	// Arrange
+	let Fixture {
+		rows, bobs_thread, ..
+	} = fixture();
+	let mut dave = viewer("dave");
+	dave.administers.insert("research".into());
+	dave.threads.insert(bobs_thread);
+	// Act
+	let chart = shape(&dave, rows, since());
+	// Assert: a Duty with no ledger rows spent nothing.
+	let research = &chart.nodes[0];
+	assert_eq!(research.duties.len(), 1);
+	assert_eq!(research.duties[0].spend, Some(Spend::default()));
+}
+
+#[test]
+fn a_budget_manager_sees_every_spend_but_no_more_work() {
+	// Arrange
+	let Fixture { rows, .. } = fixture();
+	let mut manager = viewer("frank");
+	manager.budget_manager = true;
+	// Act
+	let chart = shape(&manager, rows, since());
+	// Assert
+	assert_eq!(chart.nodes[0].spend, Some(spend(300)));
+	assert_eq!(chart.nodes[1].spend, Some(spend(5)));
+	assert_eq!(chart.people.len(), 2);
+	assert_eq!(chart.nodes[0].hidden_duties, 2);
+	assert_eq!(chart.nodes[0].hidden_subnodes, 2);
+}
+
+#[test]
+fn a_node_without_node_read_is_left_out() {
+	// Arrange
+	let Fixture { rows, .. } = fixture();
+	let mut erin = viewer("erin");
+	erin.reads.remove("research");
+	erin.administers.insert("research".into());
+	// Act
+	let chart = shape(&erin, rows, since());
+	// Assert: neither the Node nor its Duties and Subnodes show anywhere.
+	assert_eq!(
+		chart
+			.nodes
+			.iter()
+			.map(|node| node.name.as_str())
+			.collect::<Vec<_>>(),
+		["sales"]
+	);
+	assert!(chart.nodes[0].duties.is_empty() && chart.nodes[0].subnodes.is_empty());
+}
+
+#[test]
+fn creating_tasks_cover_nodes_duties_and_subnodes() {
+	// Arrange
+	let Fixture {
+		rows,
+		creating_task,
+		..
+	} = fixture();
+	// Act
+	let tasks = rows.creating_tasks();
+	// Assert
+	assert_eq!(tasks, vec![creating_task]);
+}
+
+#[rstest]
+#[case(Utc.with_ymd_and_hms(2026, 11, 19, 13, 5, 0).unwrap(), Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap())]
+#[case(Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(), Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap())]
+#[case(Utc.with_ymd_and_hms(2027, 1, 31, 23, 59, 59).unwrap(), Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap())]
+fn spend_counts_from_the_first_of_the_utc_month(
+	#[case] now: chrono::DateTime<Utc>,
+	#[case] expected: chrono::DateTime<Utc>,
+) {
+	assert_eq!(month_start(now), expected);
 }

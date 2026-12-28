@@ -2,6 +2,20 @@
 //! Tenant" and a Tier's limit, and who may list, create and relabel them
 //! (#241), over HTTP and PostgreSQL.
 use super::*;
+use aidash_application::ports::nodes::TierLimits;
+
+/// A Tier that allows one Node, like the Free Tier #242 describes.
+struct OneNode;
+
+#[async_trait::async_trait]
+impl TierLimits for OneNode {
+	async fn nodes(
+		&self,
+		_: &aidash_domain::tenancy::TenantName,
+	) -> aidash_application::Result<Option<u32>> {
+		Ok(Some(1))
+	}
+}
 
 impl Deployment {
 	pub(super) async fn node_tenant(&self, person: &Person, label: &str) -> (String, String) {
@@ -53,6 +67,56 @@ impl Deployment {
 
 #[rstest::rstest]
 #[tokio::test]
+async fn every_way_to_create_a_tenant_leaves_one_default_node(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(
+		runtime,
+		TenancyRules {
+			personal_tenants: true,
+			..open_rules()
+		},
+	)
+	.await;
+	let alice = d.person("alice").await;
+	let (status, created) = d
+		.as_deployment_administrator("POST", "/api/tenants", json!({"label":"Research"}))
+		.await;
+	assert_eq!(status, 201, "{created}");
+	let (by_person, context) = d.node_tenant(&alice, "Team").await;
+	let (status, session) = d
+		.as_person(&alice, "GET", "/auth/session", None, Value::Null)
+		.await;
+	assert_eq!(status, 200, "{session}");
+	assert!(session["personal_account"].as_bool().unwrap(), "{session}");
+
+	let tenants = d.count("SELECT count(*) FROM tenants").await;
+	assert_eq!(tenants, 3);
+	assert_eq!(
+		d.count("SELECT count(*) FROM nodes WHERE is_default").await,
+		tenants
+	);
+	assert_eq!(d.count("SELECT count(*) FROM nodes").await, tenants);
+	assert_eq!(d.count("SELECT count(*) FROM node_names").await, tenants);
+	assert_eq!(
+		d.count("SELECT count(*) FROM tenants t JOIN node_names n ON n.tenant=t.name WHERE t.home_cell='default' AND n.cell=t.home_cell").await,
+		tenants
+	);
+	let nodes = d.nodes_of(&alice, &context, &by_person).await;
+	assert_eq!(nodes.len(), 1, "{nodes:?}");
+	assert_eq!(nodes[0]["default"], true);
+	assert_eq!(nodes[0]["label"], "Default");
+	let name = nodes[0]["name"].as_str().unwrap();
+	assert_assigned_name(name);
+	assert_eq!(
+		nodes[0]["address"],
+		format!("{}/{name}", d.federation.config.deployment)
+	);
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn nodes_per_tenant_refuses_a_creation_beyond_the_rule(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
@@ -84,6 +148,31 @@ async fn nodes_per_tenant_refuses_a_creation_beyond_the_rule(
 	let (status, refused) = d.create_node(&alice, &context, &tenant, "Eleventh").await;
 	assert_eq!(status, 403, "{refused}");
 	assert_eq!(refused["error"], "node_limit_reached");
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn the_rule_can_be_lowered_and_a_tier_may_be_stricter(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::with_tier_limits(
+		runtime,
+		TenancyRules {
+			nodes_per_tenant: 5,
+			..open_rules()
+		},
+		Some(Arc::new(OneNode)),
+	)
+	.await;
+	let alice = d.person("alice").await;
+	let (tenant, context) = d.node_tenant(&alice, "Team").await;
+
+	let (status, refused) = d.create_node(&alice, &context, &tenant, "Second").await;
+
+	assert_eq!(status, 403, "{refused}");
+	assert_eq!(refused["error"], "node_limit_reached");
+	assert_eq!(d.nodes_of(&alice, &context, &tenant).await.len(), 1);
 	d.finish().await;
 }
 

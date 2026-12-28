@@ -444,6 +444,93 @@ async fn a_forbidden_after_a_silent_node_names_the_node_unless_this_authority_de
 	));
 }
 
+/// One authority serves several calls, such as the calls of a Tool Batch. A Node
+/// an earlier call met, or a denial it made, says nothing about a later call's
+/// refusal: only what the call itself met and denied counts (#751).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_call_is_blamed_on_a_silent_node_only_if_its_own_checks_met_the_node(mut access: Access) {
+	let sibling = "aidash://other/sibling";
+	let thread = access.resource("thread", "w", json!({}));
+	let silent = |error: Error| matches!(error, Error::NodeUnreachable { node, after_effect: false } if node == sibling);
+	// A call that met the Node: its refusal is the Node's silence.
+	let first = access.call_mark();
+	access.mark_peer_unavailable(sibling);
+	assert!(silent(access.named_since(
+		first,
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+	)));
+	// A later call on the same authority never met it, and is refused as it is.
+	let second = access.call_mark();
+	assert!(matches!(
+		access.named_since(
+			second,
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+		),
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+	));
+	// The reading of a whole authority, which serves one call, still names it.
+	assert!(silent(access.named(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::PolicyDenied
+	))));
+	// A call that meets the Node again is told it is silent, though it is not asked again.
+	let third = access.call_mark();
+	assert!(access.peer_unavailable(sibling));
+	access.mark_peer_unavailable(sibling);
+	assert!(silent(access.named_since(
+		third,
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+	)));
+	// Unless a `require` of that same call denied: that is a real refusal.
+	assert!(matches!(
+		access.require(&thread, "thread.read").await,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
+	assert!(matches!(
+		access.named_since(
+			third,
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+		),
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+	));
+	// A denial of an earlier call does not hide a later call's silence.
+	let fourth = access.call_mark();
+	access.mark_peer_unavailable(sibling);
+	assert!(silent(access.named_since(
+		fourth,
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+	)));
+	// Only a refusal is made into silence.
+	assert!(matches!(
+		access.named_since(fourth, Error::Conflict("x".into())),
+		Error::Conflict(_)
+	));
+}
+
+/// What a publisher view finds silent is not the reader call's own (#751).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_publishers_silent_node_does_not_count_for_the_readers_call(mut access: Access) {
+	let identity = access.identity.clone();
+	let call = access.call_mark();
+	{
+		let mut publisher = access
+			.publisher_view(identity, vec!["alice".into()])
+			.await
+			.unwrap();
+		publisher.mark_peer_unavailable("aidash://other/publisher");
+	}
+	assert!(matches!(
+		access.named_since(
+			call,
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+		),
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+	));
+}
+
 /// No negative read verdict is kept while a Node has not answered, and a
 /// positive one is (#751).
 #[rstest::rstest]
@@ -466,6 +553,140 @@ async fn no_negative_read_verdict_is_remembered_while_a_node_is_silent(mut acces
 	);
 	access.remember_remote_read(other, RemoteReads::Visible);
 	assert_eq!(access.cached_remote_read(other), Some(RemoteReads::Visible));
+}
+
+/// The Node a row's check gave up on is its own: a list loop clears it when a
+/// row starts and takes it after the check, a Node already marked is named again
+/// by the next row, and the first Node a row reached is the one it is counted
+/// under (#770).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_row_is_counted_under_the_first_silent_node_its_check_reached_and_each_row_starts_clean(
+	mut access: Access,
+) {
+	access.begin_row();
+	assert_eq!(access.take_row_silence(), None);
+	// A check meets a silent Node, then another one.
+	access.mark_peer_unavailable("aidash://other/sibling");
+	access.mark_peer_unavailable("aidash://other/zebra");
+	assert_eq!(
+		access.row_silence().as_deref(),
+		Some("aidash://other/sibling")
+	);
+	assert_eq!(
+		access.take_row_silence().as_deref(),
+		Some("aidash://other/sibling")
+	);
+	// The next row stops at a Node already marked, without asking it.
+	access.begin_row();
+	assert_eq!(access.row_silence(), None);
+	assert!(access.peer_unavailable("aidash://other/sibling"));
+	access.skip_peer("aidash://other/sibling");
+	assert_eq!(
+		access.take_row_silence().as_deref(),
+		Some("aidash://other/sibling")
+	);
+	// A row that reached no silent Node has nothing to take.
+	access.begin_row();
+	assert_eq!(access.take_row_silence(), None);
+}
+
+/// While any peer is silent, no refusal is cached across publisher views (#751).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_refusal_is_not_cached_after_another_row_met_a_silent_node(mut access: Access) {
+	use aidash_application::ports::federation::registry_reads::RemoteReads;
+	let (refused, silent) = (Uuid::new_v4(), Uuid::new_v4());
+	access.mark_peer_unavailable("aidash://other/sibling");
+	access.begin_row();
+	access.remember_remote_read(refused, RemoteReads::Unconfirmed);
+	assert_eq!(access.cached_remote_read(refused), None);
+	access.skip_peer("aidash://other/sibling");
+	access.remember_remote_read(silent, RemoteReads::Unconfirmed);
+	assert_eq!(access.cached_remote_read(silent), None);
+}
+
+/// An authority with no transport asks nobody, so it never reads the memory of
+/// silent Nodes and a mark of its own is only its own (#751, #770).
+#[rstest::rstest]
+#[tokio::test]
+async fn an_authority_with_no_transport_does_not_use_the_memory_of_silent_nodes(
+	mut access: Access,
+) {
+	access.lists = true;
+	assert!(!access.peer_unavailable("aidash://other/sibling"));
+	access.mark_peer_unavailable("aidash://other/sibling");
+	// The mark is in this authority's own set, not in a memory shared with others.
+	access.unavailable_peers.clear();
+	assert!(!access.peer_unavailable("aidash://other/sibling"));
+}
+
+/// The row's silence is its reader's: a publisher check does not carry it in or
+/// out (#770).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_publisher_view_neither_sees_nor_leaves_the_readers_row_silence(mut access: Access) {
+	let identity = access.identity.clone();
+	access.mark_peer_unavailable("aidash://other/reader");
+	{
+		let mut publisher = access
+			.publisher_view(identity.clone(), vec!["alice".into()])
+			.await
+			.unwrap();
+		assert_eq!(publisher.row_silence(), None);
+		publisher.mark_peer_unavailable("aidash://other/publisher");
+	}
+	assert_eq!(
+		access.take_row_silence().as_deref(),
+		Some("aidash://other/reader")
+	);
+}
+
+/// A memory step names a Node that did not answer for `Invalidated` as well as
+/// for `Authority`, so decisions 7 and 8 can fire; other reasons keep their
+/// meaning (#751).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_memory_step_names_a_silent_node_for_authority_and_invalidated(mut access: Access) {
+	use aidash_domain::semantic::Failure;
+	let step = CallMark::default();
+	// Nobody is silent: the old mapping.
+	assert!(matches!(
+		access.memory_failure_since(step, Failure::Authority),
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+	));
+	assert!(matches!(
+		access.memory_failure_since(step, Failure::Invalidated),
+		Error::RemoteSemantic(Failure::Invalidated)
+	));
+	access.mark_peer_unavailable("aidash://other/sibling");
+	for reason in [Failure::Authority, Failure::Invalidated] {
+		assert!(matches!(
+			access.memory_failure_since(step, reason),
+			Error::NodeUnreachable { node, after_effect: false } if node == "aidash://other/sibling"
+		));
+	}
+	// Another reason is not made into silence.
+	assert!(matches!(
+		access.memory_failure_since(step, Failure::Allowance),
+		Error::RemoteSemantic(Failure::Allowance)
+	));
+	// A denial of this authority stays a refusal.
+	let thread = access.resource("thread", "w", json!({}));
+	assert!(matches!(
+		access.require(&thread, "thread.read").await,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
+	assert!(matches!(
+		access.memory_failure_since(step, Failure::Authority),
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+	));
+	assert!(matches!(
+		access.memory_failure_since(step, Failure::Invalidated),
+		Error::RemoteSemantic(Failure::Invalidated)
+	));
 }
 
 /// The memory path reads a call the same way: only a Node that call's own
@@ -554,6 +775,61 @@ async fn silent_nodes_and_denials_do_not_cross_a_publisher_view(mut access: Acce
 		)),
 		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
 	));
+}
+
+#[rstest::rstest]
+#[case::delegated_agent_is_denied(Some("agent-x"), Some("agent-x"))]
+#[case::no_delegated_agent(None, None)]
+#[tokio::test]
+async fn a_denial_leaves_a_note_that_names_only_the_agent_delegated_to(
+	mut access: Access,
+	#[case] delegated: Option<&str>,
+	#[case] named: Option<&str>,
+) {
+	// Arrange: the chain ends in an Agent the policy does not know, so it is denied.
+	access.subjects = vec!["alice".into(), "agent-x".into()];
+	access.delegated_subject = delegated.map(str::to_owned);
+	let resource = access.resource("memory", "bank", json!({}));
+	// Act
+	let (result, note) = refusal_note::scoped(access.require(&resource, "memory.read")).await;
+	// Assert
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
+	assert_eq!(
+		note,
+		Some(
+			refusal_note::Note::new(RefusalCheck::Policy, Some("memory.read"))
+				.subject(named.map(str::to_owned))
+		)
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_allowed_check_supersedes_an_earlier_policy_refusal_but_not_another_kind(
+	mut access: Access,
+) {
+	let resource = access.resource("memory", "bank", json!({}));
+	let denied = access.resource("secret", "vault", json!({}));
+	let (_, note) = refusal_note::scoped(async {
+		assert!(access.require(&denied, "secret.use").await.is_err());
+		access.require(&resource, "memory.read").await.unwrap();
+	})
+	.await;
+	assert_eq!(note, None, "the last check wins");
+	let (_, note) = refusal_note::scoped(async {
+		refusal_note::set(refusal_note::Note::new(RefusalCheck::TenantDeletion, None));
+		access.require(&resource, "memory.read").await.unwrap();
+	})
+	.await;
+	assert_eq!(
+		note,
+		Some(refusal_note::Note::new(RefusalCheck::TenantDeletion, None))
+	);
 }
 
 /// A scoped response can audit hundreds of checks. Database round trips, rather
@@ -646,6 +922,76 @@ async fn finishing_a_compound_check_bounds_audit_round_trips(
 	assert!(
 		round_trips <= budget,
 		"{decisions} decisions took {round_trips} database round trips (budget {budget})"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_reopened_authority_names_its_node_by_the_full_address(access: Access) {
+	use crate::apps::identity::services::execution::AuthorityMeta;
+	// Arrange
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let mut before = access;
+	let mut reopened = Access::fork(
+		&before,
+		&before.pool,
+		AccessTransaction::new(crate::database::native::Transaction::detached(
+			before.pool.clone(),
+		)),
+		false,
+	);
+	before.set_node(node.clone());
+
+	// Act
+	AuthorityMeta::from_access(&before).restore_node(&mut reopened);
+
+	// Assert: a reference to this Node stays local after the reopening.
+	assert_eq!(reopened.node_reference(), format!("aidash://home/{node}"));
+	assert_eq!(reopened.node_reference(), before.node_reference());
+}
+
+#[tokio::test]
+async fn catalog_admissions_end_with_their_transaction_or_a_savepoint_rollback() {
+	let pool: Pool = sqlx::postgres::PgPoolOptions::new()
+		.connect_lazy("postgres://unused@127.0.0.1:1/unused")
+		.unwrap()
+		.into();
+	let admission = CatalogAdmission {
+		tenant: "acme".into(),
+		node: None,
+		subject: "alice".into(),
+		revision: 1,
+		inherited_lease: false,
+		audit: true,
+		durable_audit: true,
+		authority: "authority".into(),
+		id: "first".into(),
+		version: "1.0.0".into(),
+		action: "registry.read".into(),
+	};
+	let entry: crate::registry::Entry = serde_json::from_value(json!({
+		"id":"first", "version":"1.0.0", "kind":"skill", "name":{"en":"first"},
+		"description":{"en":"Fixture"}, "config":{"instructions":"Frozen"}
+	}))
+	.unwrap();
+	let probe = crate::database::native::probe::SavepointProbe::default();
+	let mut tx = AccessTransaction::new(probe.transaction(pool.clone()));
+	tx.admit(admission.clone(), entry.clone());
+	assert_eq!(tx.admitted(&admission), Some(entry.clone()));
+	tx.rollback_to_savepoint("admission").await.unwrap();
+	assert_eq!(probe.statements(), ["ROLLBACK TO SAVEPOINT"]);
+	assert_eq!(
+		tx.admitted(&admission),
+		None,
+		"a savepoint rollback may have released the admission's locks"
+	);
+	tx.admit(admission.clone(), entry.clone());
+	assert_eq!(tx.admitted(&admission), Some(entry.clone()));
+	tx.replace(crate::database::native::Transaction::detached(pool));
+	assert_eq!(
+		tx.admitted(&admission),
+		None,
+		"a new transaction holds none of the earlier locks"
 	);
 }
 

@@ -1074,4 +1074,157 @@ mod judge_tests {
 		assert!(req.projection_bytes() <= config.context_window);
 		assert!(req.context.projection_version().number() >= 1);
 	}
+
+	#[test]
+	fn judge_request_candidate_size_matches_projection_bytes_for_utf8_and_truncation() {
+		let history: Vec<NativeMessage> = (0..6)
+			.map(|i| NativeMessage::Data {
+				envelope: test_envelope(
+					json!({"i": i}),
+					json!(format!(
+						"東京\"\\\r\n\t\x08\x0c\x01-{i}-{}",
+						"あ".repeat(12)
+					)),
+				),
+				media: Vec::new(),
+			})
+			.collect();
+		let transcript = ModelContext::Native(NativeContext {
+			revision: Default::default(),
+			run_message_summary: None,
+			standalone: false,
+			attachments: vec![test_envelope(
+				json!({"att": "x\"y"}),
+				json!("添付\\ファイル\n内容"),
+			)],
+			history,
+			volatile: "{\"note\":\"v\\n\\\"東京\\\"\"}".into(),
+			harness: None,
+		});
+		let mut evidence = Evidence::default();
+		evidence.commands.push((
+			"cmd-1".into(),
+			Some(aidash_domain::goal::evidence::CommandResult {
+				command: "echo \"hi\"".into(),
+				exit_code: Some(0),
+				output: format!("line1\n{}\t\"end\"", "漢".repeat(1500)),
+				cut_after_bytes: None,
+				runner_output_incomplete: false,
+			}),
+		));
+		let empty_volatile = ModelRequest {
+			instructions: GOAL_JUDGE_PROMPT.into(),
+			context: ModelContext::Native(NativeContext {
+				revision: Default::default(),
+				run_message_summary: None,
+				standalone: true,
+				attachments: Vec::new(),
+				history: Vec::new(),
+				volatile: String::new(),
+				harness: None,
+			}),
+			input_format: InputFormat::Chat,
+			..Default::default()
+		};
+		let frame_overhead = empty_volatile.projection_bytes();
+		let deliverable = evidence.deliverable_block().unwrap();
+		let cmds_ref = evidence.command_block();
+		for (omitted, attachments, max_out) in [
+			(0usize, true, usize::MAX),
+			(2usize, true, 1024usize),
+			(6usize, false, 256usize),
+			(6usize, false, 0usize),
+		] {
+			let cmds = judge_commands(&cmds_ref, max_out);
+			let mut owned_transcript = transcript.clone();
+			let mut omitted_attachments = 0;
+			if let ModelContext::Native(native) = &mut owned_transcript {
+				native.history.drain(..omitted.min(native.history.len()));
+				if !attachments {
+					omitted_attachments = native.attachments.len()
+						+ usize::from(native.run_message_summary.take().is_some());
+					native.attachments.clear();
+				}
+			}
+			let mut data = json!({
+				"goal": "Goal \"東京\"",
+				"aidash_deliverable_record": deliverable,
+				"aidash_captured_shell_results": cmds,
+				"transcript": {"context": owned_transcript, "answer": "Ans\n\"\\"},
+			});
+			if omitted > 0 || omitted_attachments > 0 {
+				data["omitted_earlier_messages"] = json!(omitted);
+				data["omitted_attachments"] = json!(omitted_attachments);
+			}
+			let owned = ModelRequest {
+				instructions: GOAL_JUDGE_PROMPT.into(),
+				context: ModelContext::native_data(&data),
+				input_format: InputFormat::Chat,
+				..Default::default()
+			};
+			let mut count = EscapedStringCountWriter(0);
+			let mut obj = aidash_domain::digest::CanonicalObject::begin(&mut count).unwrap();
+			obj.field_json("aidash_captured_shell_results", &cmds)
+				.unwrap();
+			obj.field_json("aidash_deliverable_record", &deliverable)
+				.unwrap();
+			obj.field_str("goal", "Goal \"東京\"").unwrap();
+			if omitted > 0 || omitted_attachments > 0 {
+				obj.field_u64("omitted_attachments", omitted_attachments as u64)
+					.unwrap();
+				obj.field_u64("omitted_earlier_messages", omitted as u64)
+					.unwrap();
+			}
+			obj.field_with("transcript", |w| {
+				let mut inner = aidash_domain::digest::CanonicalObject::begin(w)?;
+				inner.field_str("answer", "Ans\n\"\\")?;
+				inner.field_with("context", |w| match &transcript {
+					ModelContext::Native(native) => {
+						let mut ctx = aidash_domain::digest::CanonicalObject::begin(w)?;
+						if attachments {
+							ctx.field_with("attachments", |w| {
+								aidash_domain::digest::write_canonical_slice(w, &native.attachments)
+							})?;
+						} else {
+							ctx.field_with("attachments", |w| {
+								use std::io::Write as _;
+								w.write_all(b"[]")
+									.map_err(|e| aidash_domain::Error::Invalid(e.to_string()))
+							})?;
+						}
+						if let Some(harness) = &native.harness {
+							ctx.field_str("harness", harness)?;
+						}
+						let start = omitted.min(native.history.len());
+						ctx.field_with("history", |w| {
+							aidash_domain::digest::write_canonical_slice(
+								w,
+								&native.history[start..],
+							)
+						})?;
+						if !native.revision.is_original_native() {
+							ctx.field_json("revision", &native.revision)?;
+						}
+						if attachments && let Some(summary) = &native.run_message_summary {
+							ctx.field_json("run_message_summary", summary)?;
+						}
+						if native.standalone {
+							ctx.field_bool("standalone", true)?;
+						}
+						ctx.field_str("volatile", &native.volatile)?;
+						ctx.finish()
+					}
+					ModelContext::Sampling(_) => unreachable!(),
+				})?;
+				inner.finish()
+			})
+			.unwrap();
+			obj.finish().unwrap();
+			assert_eq!(
+				frame_overhead + count.0,
+				owned.projection_bytes(),
+				"mismatch for omitted={omitted}, attachments={attachments}, max_out={max_out}"
+			);
+		}
+	}
 }

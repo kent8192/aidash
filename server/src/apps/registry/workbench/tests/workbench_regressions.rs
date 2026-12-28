@@ -3,6 +3,7 @@ use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::authorization::identity::Actor;
 use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
+use aidash_server::registry::Registry;
 #[allow(unused_imports)]
 use aidash_server_test_support::fixtures as common;
 #[allow(unused_imports)]
@@ -679,6 +680,30 @@ async fn trust_permissions_use_worker_transport_and_registry_read(
 	assert_eq!(
 		model["effective_for_component"],
 		worker_allowed && registry_allowed
+	);
+	wb.cleanup().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn registry_reload_preserves_registered_behavior_flags(#[future(awt)] workbench: Workbench) {
+	let wb = workbench;
+	let registered = wb.register().await;
+	let entry: aidash_server::registry::Entry =
+		serde_json::from_value(registered["entry"].clone()).unwrap();
+	let reloaded = Registry::new(wb.f.store.pool.clone(), &wb.f.config.deployment).unwrap();
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| reloaded
+			.get(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				&entry.id,
+				&entry.version
+			)
+			.await)
+		.await
+		.unwrap(),
+		entry
 	);
 	wb.cleanup().await;
 }

@@ -122,6 +122,50 @@ class RestoreDrillTests(unittest.TestCase):
                     drill.restore(pathlib.Path(root), receipt)
                 self.assertTrue(all(call.args[0] == "GET" for call in cloud.call_args_list))
 
+    def test_release_evidence_requires_typed_revision_digests_and_receipt_milestones(self):
+        valid = {"performed_by": "drill runner", "revision": "a" * 40, "image_digests": ["sha256:" + "b" * 64, "sha256:" + "c" * 64], "fault_at": "2026-10-23T00:00:00Z", "verified_at": "2026-10-23T01:00:00Z", "checks": dict.fromkeys(drill.CHECKS, True), "report": "private/raw-report.json"}
+        invalid = [("revision", True), ("revision", "short"), ("image_digests", [""]), ("image_digests", "sha256:" + "b" * 64), ("image_digests", [True]), ("image_digests", ["sha256:fixture"]), ("report", {"path": "report"}), ("performed_by", "  "), ("fault_at", "2026-10-23T00:10:00Z"), ("verified_at", "2026-10-23T00:20:00Z")]
+        for field, value in invalid:
+            with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as root:
+                receipt = {"phase": "resources_restored", "prepared_at": "2026-10-23T00:00:00Z", "restore_completed_at": "2026-10-23T00:30:00Z"}
+                evidence = {**valid, field: value}
+                self.seal_release(pathlib.Path(root), receipt)
+                with self.assertRaises(ValueError):
+                    drill.record(pathlib.Path(root), receipt, evidence)
+                self.assertFalse(receipt["application_verified"])
+                self.assertFalse((pathlib.Path(root) / "human-evidence.json").exists())
+
+    def test_cleanup_deletes_child_volume_restores_before_destroying_infrastructure(self):
+        receipt = {"project_id": "aidash-drill-012345abcdef", "restore": "projects/aidash-drill-012345abcdef/locations/us-central1/restorePlans/pre-update-drill/restores/drill-012345abcdef"}
+        calls = []
+        def cloud(method, resource):
+            calls.append((method, resource))
+            if method == "DELETE":
+                if not resource.endswith("?force=true"):
+                    raise urllib.error.HTTPError(resource, 400, "VolumeRestores exist", {}, None)
+                return {}
+            raise urllib.error.HTTPError(resource, 404, "deleted", {}, None)
+        with tempfile.TemporaryDirectory() as root, patch.object(drill, "call", side_effect=cloud), patch.object(drill, "terraform") as terraform:
+            drill.destroy(pathlib.Path(root), receipt)
+            self.assertEqual(receipt["phase"], "destroyed")
+            self.assertEqual(calls, [("DELETE", receipt["restore"] + "?force=true"), ("GET", receipt["restore"])])
+            self.assertEqual(terraform.call_count, 2)
+
+    def test_copied_release_images_use_target_repository_and_preserve_exact_digests(self):
+        receipt = {"project_id": "aidash-drill-012345abcdef", "settings": SETTINGS}
+        release = sealed_release("1", "2")
+        with tempfile.TemporaryDirectory() as root:
+            directory = pathlib.Path(root)
+            drill.image_references(directory, receipt, release)
+            copied = drill.read(directory / "release.json")
+            self.assertEqual(copied["source_sha"], release["source_sha"])
+            self.assertEqual(copied["images"]["app"], "us-central1-docker.pkg.dev/aidash-drill-012345abcdef/restore-drill/app@sha256:" + "1" * 64)
+            self.assertEqual(copied["images"]["control"], "us-central1-docker.pkg.dev/aidash-drill-012345abcdef/restore-drill/control@sha256:" + "2" * 64)
+            self.assertEqual(drill.read(directory / "image-map.json")["app"]["source"], release["images"]["app"])
+            for invalid in ["app:latest", "app@sha256:short"]:
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "SHA-256"):
+                    drill.image_references(directory, receipt, {**release, "images": {**release["images"], "app": invalid}})
+
     def test_acceptance_binds_the_complete_sealed_release_and_rechecks_live_quiescence(self):
         release = sealed_release()
         valid = {"performed_by": "drill runner", "revision": "a" * 40, "image_digests": ["sha256:" + "b" * 64, "sha256:" + "c" * 64], "fault_at": "2026-10-23T00:00:00Z", "verified_at": "2026-10-23T01:00:00Z", "checks": dict.fromkeys(drill.CHECKS, True), "report": "private/raw-report.json"}
@@ -141,6 +185,11 @@ class RestoreDrillTests(unittest.TestCase):
                 entry = {"pre_update_backup":NAME, "writers_started":mutation == "writers"}
                 with patch.object(drill.subprocess,"check_output",return_value=json.dumps({"environments":{"production":entry}})), self.assertRaises(ValueError):
                     drill.record(directory,receipt,evidence)
+
+    def test_a_mistyped_ledger_claim_cannot_admit_a_backup_of_the_real_ledger(self):
+        volumes = [{"sourcePvc":{"namespace":"aidash-production","name":"memory-recovery"},"state":"SUCCEEDED"}]
+        with self.assertRaisesRegex(ValueError,"ledger"):
+            drill.validate_baseline({"pre_update_backup":NAME},{**SETTINGS,"ledger_claim":"memory-recovrey"},BACKUP,volumes)
 
     def test_cleanup_refuses_a_source_project_restore(self):
         receipt = {"project_id": "aidash-drill-012345abcdef", "restore": "projects/aidash-production/locations/us-central1/restorePlans/production/restores/real"}

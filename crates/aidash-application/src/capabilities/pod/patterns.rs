@@ -187,6 +187,20 @@ mod tests {
 	}
 
 	#[rstest]
+	#[case::any_depth("*.tmp", "a/b.tmp", true)]
+	#[case::one_component("a/*.tmp", "a/b/c.tmp", false)]
+	#[case::recursive("a/**/c.tmp", "a/c.tmp", true)]
+	#[case::directory("generated/", "a/generated/out", true)]
+	#[case::not_a_file("generated/", "generated", false)]
+	fn a_rule_matches_as_the_runner_does(
+		#[case] pattern: &str,
+		#[case] path: &str,
+		#[case] matches: bool,
+	) {
+		assert_eq!(Rule::new(pattern).unwrap().matches(path), matches);
+	}
+
+	#[rstest]
 	#[case::file_rule(&["*.tmp", "!keep.tmp"], "keep.tmp", false, Some(false))]
 	#[case::later_directory_rule(&["generated/", "!generated/"], "generated/out", false, Some(false))]
 	#[case::later_ignore(&["!generated/", "generated/"], "generated/out", false, Some(true))]
@@ -205,5 +219,14 @@ mod tests {
 				.verdict(path, is_directory),
 			verdict
 		);
+	}
+
+	#[rstest]
+	#[case::wildcards("**/node_modules/**/*.min.js")]
+	#[case::classes("*.[!0-9][^a-z]?")]
+	#[case::one_star("*")]
+	#[case::accents("ドキュメント/**/*.草稿")]
+	fn a_common_ignore_rule_fits_its_compiled_size(#[case] rule: &str) {
+		assert!(IgnoreRules::new(&[rule.to_owned()]).is_ok());
 	}
 }

@@ -1625,6 +1625,32 @@ pub(super) mod tests {
 	}
 
 	#[test]
+	fn a_saved_turn_keeps_its_key_and_never_guesses_what_to_do_next() {
+		let run = Uuid::from_u128(3);
+		let operation = Uuid::from_u128(4);
+		let mut turn = turn(SeatOrigin::Task);
+		// The key names the turn only, so a later message cannot make a second job.
+		assert_eq!(turn.key(run), format!("external-agent-seat:{run}:2"));
+		assert_eq!(turn.next(), TurnStep::Dispatch);
+		turn.operation_id = Some(operation);
+		assert_eq!(turn.next(), TurnStep::Observe(operation));
+		turn.may_run_again = true;
+		assert_eq!(turn.next(), TurnStep::Repeat);
+		turn.may_run_again = false;
+		turn.end = Some(TurnEnd::Response);
+		assert_eq!(turn.next(), TurnStep::Finish);
+		// The same delivery keeps its key. One the team held back gets a new one.
+		let key = turn.answer_key(operation);
+		assert_eq!(turn.answer_key(operation), key);
+		turn.held_back += 1;
+		assert_ne!(turn.answer_key(operation), key);
+		let saved: SeatTurn = serde_json::from_value(serde_json::to_value(&turn).unwrap()).unwrap();
+		assert_eq!(saved, turn);
+		// A state without a readable turn is refused instead of starting at one.
+		assert!(SeatTurn::of(&ToolCallState::default()).is_err());
+	}
+
+	#[test]
 	fn two_asks_never_share_a_prompt_and_are_answered_oldest_first() {
 		let inputs = vec![
 			ask(1, "ask-b", "MARKER-B"),
@@ -1699,6 +1725,54 @@ pub(super) mod tests {
 		assert_eq!(task, vec![5]);
 	}
 
+	#[test]
+	fn an_open_ask_whose_text_is_missing_keeps_the_seat_waiting() {
+		let survey = Survey::new(work(&["late"], false), Vec::new(), None);
+		assert_eq!(survey.next(None), None);
+		assert!(survey.waits_for_an_ask());
+		// Its delivery to this Run starts the turn.
+		let survey = Survey::new(work(&["late"], false), vec![ask(1, "late", "q")], None);
+		assert_eq!(survey.next(None), Some(SeatOrigin::Ask("late".into())));
+	}
+
+	#[test]
+	fn later_task_input_continues_the_exchange_with_only_what_it_has_not_seen() {
+		let mut done = turn(SeatOrigin::Task);
+		done.task = Some(TaskExchange {
+			operation: Uuid::from_u128(9),
+			scope: Some("task:1".into()),
+			seen: 2,
+			returned: true,
+		});
+		let mut inputs = vec![input(1, "k1", "first"), input(2, "k2", "second")];
+		let quiet = Survey::new(work(&[], false), inputs.clone(), Some(&done));
+		assert_eq!(quiet.next(Some(&done)), None);
+		let mut correction = input(3, "k3", "not yet: add the summary");
+		correction.is_data = false;
+		inputs.push(correction);
+		let survey = Survey::new(work(&[], false), inputs, Some(&done));
+		assert_eq!(survey.next(Some(&done)), Some(SeatOrigin::Task));
+		let sent: Vec<i64> = survey
+			.inputs_of(&SeatOrigin::Task, 2)
+			.map(|input| input.seq)
+			.collect();
+		assert_eq!(sent, vec![3]);
+	}
+
+	#[test]
+	fn an_answer_has_text_and_only_its_own_files() {
+		let result = json!({"response":" ","artifacts":[{"path":"a.md"},{"path":"b/c.md"}]});
+		assert!(!response_text(&result).trim().is_empty());
+		assert_eq!(answer_files(&result), vec!["a.md", "b/c.md"]);
+		assert_eq!(response_text(&json!({"response":"done"})), "done");
+		assert!(answer_files(&json!({"response":"done"})).is_empty());
+		// A turn whose files were lost says so, and it does not end by itself.
+		let lost = json!({"response":"done","artifacts_error":"two files for a.md"});
+		assert!(unsaved_files(&lost).is_some());
+		assert!(response_text(&lost).contains("two files for a.md"));
+		assert_eq!(unsaved_files(&result), None);
+	}
+
 	fn sample_task() -> Task {
 		Task {
 			task_model: None,
@@ -1719,6 +1793,23 @@ pub(super) mod tests {
 			revision: 1,
 			created_at: Utc::now(),
 		}
+	}
+
+	#[test]
+	fn build_seat_prompt_includes_task_goal_output_prefix_and_its_inputs() {
+		let attempt = ExternalAgentSeatAttemptContext {
+			output_prefix: Some("queues/pages/p1".into()),
+			..Default::default()
+		};
+		let fresh = input(2, "k2", "Fresh instruction");
+		let (prompt, messages) =
+			build_seat_prompt(&sample_task(), &[&fresh], &sample_seat(), &attempt);
+		assert_eq!(messages, vec![Uuid::from_u128(2)]);
+		assert!(prompt.contains("# Draft report"));
+		assert!(prompt.contains("Summarize findings."));
+		assert!(prompt.contains("Write summary.md"));
+		assert!(prompt.contains("Write output files under: queues/pages/p1"));
+		assert!(prompt.contains("- [seq 2] Fresh instruction"));
 	}
 
 	#[test]

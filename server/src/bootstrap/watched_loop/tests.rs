@@ -1,7 +1,10 @@
 use super::run;
 use metrics_exporter_prometheus::PrometheusBuilder;
 use rstest::rstest;
-use std::time::Duration;
+use std::{
+	sync::{Arc, Mutex},
+	time::Duration,
+};
 
 const SERVICE: &str = "test.watched";
 
@@ -36,4 +39,24 @@ async fn a_stalled_tick_shows_in_pass_age() {
 	// Assert: the loop is still waiting on it, and says for how long.
 	assert!(stalled.is_err());
 	assert!(pass_age(&handle.render()) >= 90.0);
+}
+
+/// Ticks keep their count and their cadence, which decide when the hourly purges run.
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn ticks_are_numbered_and_run_once_per_interval() {
+	// Arrange
+	let seen = Arc::new(Mutex::new(Vec::new()));
+	let recorded = seen.clone();
+	// Act
+	let _ = tokio::time::timeout(
+		Duration::from_secs(125),
+		run(SERVICE, Duration::from_secs(60), move |ticks| {
+			let recorded = recorded.clone();
+			async move { recorded.lock().unwrap().push(ticks) }
+		}),
+	)
+	.await;
+	// Assert
+	assert_eq!(*seen.lock().unwrap(), vec![0, 1, 2]);
 }

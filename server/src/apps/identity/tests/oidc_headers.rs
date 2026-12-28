@@ -29,6 +29,23 @@ fn credentials_in_later_cookie_fields_are_available(#[case] name: &str) {
 }
 
 #[rstest]
+fn invalid_cookie_fields_do_not_hide_a_later_valid_credential() {
+	let mut request = Request::builder().uri("/auth/session").build().unwrap();
+	request
+		.headers
+		.append(header::COOKIE, HeaderValue::from_bytes(b"\xff").unwrap());
+	request.headers.append(
+		header::COOKIE,
+		HeaderValue::from_static("aidash-session=valid"),
+	);
+
+	assert_eq!(
+		cookie_value(&request.headers, "aidash-session"),
+		Some("valid")
+	);
+}
+
+#[rstest]
 fn duplicate_cookie_names_keep_the_first_value_and_missing_names_stay_absent() {
 	let mut request = Request::builder().uri("/auth/logout").build().unwrap();
 	request.headers.append(

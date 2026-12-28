@@ -546,6 +546,28 @@ async fn run_thread_context(
 }
 
 #[rstest]
+#[case::native_bank_only(false)]
+#[case::explicit_thread_source(true)]
+#[tokio::test]
+async fn native_memory_does_not_implicitly_enable_ordinary_thread_search(#[case] thread: bool) {
+	let (calls, mut scope, vector) = fixture();
+	scope.rows[0].source = json!({"kind":"message","id":Uuid::from_u128(90)});
+	let mut agent = controls(true, thread);
+	agent.memory = Some(aidash_domain::registry::EntityRef {
+		id: "native-memory".into(),
+		version: "1.0.0".into(),
+	});
+	let result = run_context(&mut scope, &vector, &run(), "query", 1024, &agent)
+		.await
+		.unwrap();
+	assert_eq!(result.is_some(), thread);
+	assert_eq!(scope.embedded.is_some(), thread);
+	if !thread {
+		assert!(calls.lock().unwrap().is_empty());
+	}
+}
+
+#[rstest]
 #[case::blank_query("query", json!("  "))]
 #[case::query_byte_limit("query", json!("é".repeat(65)))]
 #[case::zero_limit("limit", json!(0))]
@@ -594,6 +616,35 @@ async fn denied_thread_stops_before_configuration_or_external_effects() {
 	);
 }
 #[rstest]
+#[case::configuration(true)]
+#[case::source(false)]
+#[tokio::test]
+async fn malformed_persisted_json_is_not_hidden_by_filters(#[case] configuration: bool) {
+	let (calls, mut scope, vector) = fixture();
+	if configuration {
+		scope.index.spec = json!({});
+	} else {
+		scope.rows[0].source = json!({"kind":"unknown"});
+	}
+	let request = Search {
+		agent: Some("another-agent".into()),
+		metadata: json!({"topic":"other"}),
+		..input()
+	};
+	assert!(matches!(
+		run_search(&mut scope, &vector, index().thread_id, &request, None, None).await,
+		Err(Error::Json(_))
+	));
+	assert_eq!(
+		*calls.lock().unwrap(),
+		if configuration {
+			vec!["phase_open", "thread", "index", "phase_close"]
+		} else {
+			vec!["phase_open", "thread", "index", "candidates", "phase_close"]
+		}
+	);
+}
+#[rstest]
 #[case::memory(json!({"kind":"memory","text":"private"}), false, true)]
 #[case::message(json!({"kind":"message","id":Uuid::from_u128(7)}), true, false)]
 #[tokio::test]
@@ -619,6 +670,65 @@ async fn agent_controls_filter_before_reading_source_content(
 	assert_eq!(
 		*calls.lock().unwrap(),
 		["phase_open", "thread", "index", "candidates", "phase_close"]
+	);
+}
+#[tokio::test]
+async fn native_agent_never_unions_unconfigured_legacy_memory_sources() {
+	let (calls, mut scope, vector) = fixture();
+	scope.rows[0].source = json!({"kind":"memory","text":"unconfigured memory"});
+	let mut agent = controls(true, true);
+	agent.memory = Some(aidash_domain::registry::EntityRef {
+		id: "native".into(),
+		version: "1.0.0".into(),
+	});
+	let result = run_search(
+		&mut scope,
+		&vector,
+		index().thread_id,
+		&input(),
+		None,
+		Some(&agent),
+	)
+	.await
+	.unwrap();
+	assert!(result.matches.is_empty());
+	assert_eq!(scope.embedded, None);
+	assert_eq!(
+		*calls.lock().unwrap(),
+		["phase_open", "thread", "index", "candidates", "phase_close"]
+	);
+}
+#[rstest]
+#[case::agent(0)]
+#[case::metadata(1)]
+#[case::authority(2)]
+#[case::deleted_source(3)]
+#[tokio::test]
+async fn inaccessible_candidates_do_not_consume_provider_allowance(#[case] rejection: u8) {
+	let (calls, mut scope, vector) = fixture();
+	let mut request = input();
+	match rejection {
+		0 => scope.rows[0].agent = Some("scoped-agent".into()),
+		1 => request.metadata = json!({"topic":"other"}),
+		2 => scope.permitted.push_back(false),
+		3 => scope.texts.push_back(None),
+		_ => unreachable!(),
+	}
+	// An inaccessible pending entry cannot make another authority's search incomplete.
+	scope.rows[0].state = "PENDING".into();
+	let result = run_search(&mut scope, &vector, index().thread_id, &request, None, None)
+		.await
+		.unwrap();
+	assert_eq!(result.matches.len(), 0);
+	assert_eq!(scope.embedded, None);
+	assert_eq!(
+		calls
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|&&name| name == "present" || name == "embed" || name == "query")
+			.count(),
+		0
 	);
 }
 
@@ -651,6 +761,111 @@ async fn incomplete_images_do_not_block_text_retrieval_or_use_text_source_quota(
 	.unwrap();
 	assert_eq!(result.matches.len(), 1);
 }
+#[tokio::test]
+async fn a_withdrawn_builtin_projection_does_not_block_other_thread_search_results() {
+	let (_, mut scope, vector) = fixture();
+	let mut projection = entry();
+	projection.id = Uuid::from_u128(8);
+	projection.point_id = Uuid::from_u128(9);
+	projection.source = json!({"kind": "unit", "id": projection.id});
+	projection.metadata["thread_index_embedding"] = json!(true);
+	projection.state = "REVOKED".into();
+	scope.rows.push(projection);
+
+	let result = run_search(&mut scope, &vector, index().thread_id, &input(), None, None)
+		.await
+		.unwrap();
+	assert_eq!(result.matches.len(), 1);
+	assert_eq!(result.matches[0].entry_id, entry().id);
+}
+
+#[rstest]
+#[case::pending(0)]
+#[case::stale_index(1)]
+#[case::changed_source(2)]
+#[tokio::test]
+async fn incomplete_authorized_candidates_stop_before_provider_effects(
+	#[case] incomplete: u8,
+	#[values(false, true)] run_context: bool,
+) {
+	let (calls, mut scope, vector) = fixture();
+	match incomplete {
+		0 => scope.rows[0].state = "PENDING".into(),
+		1 => scope.rows[0].index_revision -= 1,
+		2 => scope.digest = content_digest("old content"),
+		_ => unreachable!(),
+	}
+	let controls = controls(true, true);
+	let error = run_search(
+		&mut scope,
+		&vector,
+		index().thread_id,
+		&input(),
+		run_context.then(Uuid::new_v4),
+		run_context.then_some(&controls),
+	)
+	.await
+	.unwrap_err();
+	if run_context {
+		assert!(
+			matches!(error, Error::RemoteSemantic(Failure::Unavailable)),
+			"{error:?}"
+		);
+	} else {
+		assert_eq!(
+			error.to_string(),
+			"semantic index is incomplete; inspect entries and retry after indexing"
+		);
+	}
+	assert_eq!(
+		*calls.lock().unwrap(),
+		[
+			"phase_open",
+			"thread",
+			"index",
+			"candidates",
+			"permits",
+			"source",
+			"digest",
+			"phase_close"
+		]
+	);
+}
+/// Missing points and a backend outage are retried by a Run; a permanent
+/// adapter failure, which reaches the use case as an untyped `Port`, is not.
+/// Missing points need repair, so they are typed apart from an outage and
+/// pause instead of waiting (ADR 0059).
+#[rstest]
+#[case::missing(|| Ok(false), Some(Failure::IndexRepair))]
+#[case::provider_error(|| Err(Error::upstream(crate::upstream::Service::Semantic, "embed", "provider failed")), Some(Failure::Unavailable))]
+#[case::permanent_database(
+	|| Err(Error::Port(Box::new(std::io::Error::other("undefined table")))),
+	None
+)]
+#[tokio::test]
+async fn physical_point_check_precedes_embedding_allowance(
+	#[case] presence: fn() -> Result<bool>,
+	#[case] expected: Option<Failure>,
+) {
+	// Arrange
+	let (calls, mut scope, mut vector) = fixture();
+	vector.presence = presence;
+	// Act
+	let error = run_search(&mut scope, &vector, index().thread_id, &input(), None, None)
+		.await
+		.unwrap_err();
+	// Assert
+	if let Some(expected) = expected {
+		assert!(
+			matches!(error, Error::RemoteSemantic(failure) if failure == expected),
+			"{error:?}"
+		);
+	} else {
+		assert!(matches!(error, Error::SemanticUnavailable), "{error:?}");
+	}
+	assert_eq!(scope.embedded, None);
+	assert_eq!(calls.lock().unwrap().last(), Some(&"present"));
+}
 
 #[tokio::test]
 async fn a_database_outage_does_not_degrade_optional_thread_context() {
@@ -676,7 +891,6 @@ async fn a_database_outage_does_not_degrade_optional_thread_context() {
 	);
 	assert_eq!(scope.embedded, None);
 }
-
 #[rstest]
 #[tokio::test]
 async fn authorized_search_uses_current_source_bytes_and_same_scope_for_embedding() {
@@ -784,6 +998,27 @@ async fn strict_provider_contract_rejects_unapproved_or_mismatched_points(#[case
 	));
 }
 #[rstest]
+#[case::unknown_id("id", 0)]
+#[case::duplicate("duplicate", 1)]
+#[case::wrong_entry("entry_id", 0)]
+#[case::wrong_revision("revision", 0)]
+#[case::wrong_index("index_revision", 0)]
+#[case::wrong_tenant("tenant", 0)]
+#[case::wrong_thread("thread_id", 0)]
+#[tokio::test]
+async fn local_search_skips_invalid_provider_points(#[case] field: &str, #[case] expected: usize) {
+	let (_, mut scope, mut vector) = fixture();
+	match field {
+		"id" => vector.points[0].id = Uuid::from_u128(99),
+		"duplicate" => vector.points.push(point()),
+		field => vector.points[0].payload[field] = json!("wrong"),
+	}
+	let result = run_search(&mut scope, &vector, index().thread_id, &input(), None, None)
+		.await
+		.unwrap();
+	assert_eq!(result.matches.len(), expected);
+}
+#[rstest]
 #[case::revoked(false, 0)]
 #[case::removed(false, 1)]
 #[case::changed(false, 2)]
@@ -814,6 +1049,74 @@ async fn source_and_authority_are_rechecked_at_delivery(
 	} else {
 		assert_eq!(result.unwrap().matches.len(), 0);
 	}
+}
+#[rstest]
+#[case::local(false)]
+#[case::strict(true)]
+#[tokio::test]
+async fn strict_search_preserves_safe_remote_provider_failure(#[case] strict: bool) {
+	let (_, mut scope, mut vector) = fixture();
+	vector.failure = Some(Failure::Allowance);
+	let prepared = prepare(&mut scope, index().thread_id, &input(), None)
+		.await
+		.unwrap();
+	let result = deliver(&vector, &mut scope, prepared, strict).await;
+	if strict {
+		assert!(matches!(
+			result,
+			Err(Error::RemoteSemantic(Failure::Allowance))
+		));
+	} else {
+		assert!(matches!(result, Err(Error::SemanticUnavailable)));
+	}
+}
+#[rstest]
+#[case::local(false)]
+#[case::strict(true)]
+#[tokio::test]
+async fn strict_search_requires_backend_response_for_authorized_candidates(#[case] strict: bool) {
+	let (_, mut scope, mut vector) = fixture();
+	vector.points.clear();
+	let prepared = prepare(&mut scope, index().thread_id, &input(), None)
+		.await
+		.unwrap();
+	let result = deliver(&vector, &mut scope, prepared, strict).await;
+	if strict {
+		assert!(matches!(result, Err(Error::SemanticUnavailable)));
+	} else {
+		assert_eq!(result.unwrap().matches.len(), 0);
+	}
+}
+#[rstest]
+#[tokio::test]
+async fn token_budget_retains_empty_provenance_without_partial_match_content() {
+	let (_, mut scope, vector) = fixture();
+	let prepared = prepare(&mut scope, index().thread_id, &input(), None)
+		.await
+		.unwrap();
+	let budget = prepared.result.estimated_tokens;
+	let request = Search {
+		max_tokens: budget,
+		..input()
+	};
+	let result = run_search(&mut scope, &vector, index().thread_id, &request, None, None)
+		.await
+		.unwrap();
+	assert_eq!(result.matches.len(), 0);
+	assert!(result.truncated);
+	assert_eq!(result.estimated_tokens, budget);
+	let request = Search {
+		max_tokens: budget - 1,
+		..input()
+	};
+	assert_eq!(
+		prepare(&mut scope, index().thread_id, &request, None)
+			.await
+			.err()
+			.unwrap()
+			.to_string(),
+		"semantic token budget cannot hold provenance"
+	);
 }
 #[rstest]
 #[tokio::test]
@@ -957,7 +1260,57 @@ async fn automatic_context_truncates_query_at_utf8_boundary_and_keeps_run_origin
 	assert!(result.estimated_tokens <= 512);
 	assert_eq!(calls.lock().unwrap().get(1), Some(&"configured"));
 }
+#[rstest]
+#[tokio::test]
+async fn malformed_automatic_context_configuration_retains_storage_error_identity() {
+	let (calls, mut scope, vector) = fixture();
+	scope.index.spec = json!({});
+	assert!(matches!(
+		run_context(
+			&mut scope,
+			&vector,
+			&run(),
+			"query",
+			1024,
+			&controls(true, true)
+		)
+		.await,
+		Err(Error::Json(_))
+	));
+	assert_eq!(
+		*calls.lock().unwrap(),
+		["phase_open", "configured", "phase_close"]
+	);
+}
 
+#[tokio::test]
+async fn disabled_auto_context_does_not_read_or_embed_ordinary_candidates() {
+	let (calls, mut scope, vector) = fixture();
+	let mut configuration = spec();
+	configuration.auto_context = false;
+	scope.index.spec = json!(configuration);
+	let mut agent = controls(true, true);
+	agent.memory = Some(aidash_domain::registry::EntityRef {
+		id: "native".into(),
+		version: "1.0.0".into(),
+	});
+	let result = run_search(
+		&mut scope,
+		&vector,
+		index().thread_id,
+		&input(),
+		None,
+		Some(&agent),
+	)
+	.await
+	.unwrap();
+	assert!(result.matches.is_empty());
+	assert_eq!(scope.embedded, None);
+	assert_eq!(
+		*calls.lock().unwrap(),
+		["phase_open", "thread", "index", "phase_close"]
+	);
+}
 /// Only an outage that waiting can fix is returned as a cause the caller may
 /// degrade (ADR 0059). Missing points and a key rejection stay errors.
 #[rstest]
@@ -1150,6 +1503,49 @@ async fn a_run_cannot_query_with_another_runs_selection(#[case] invoking_run: Op
 }
 
 #[tokio::test]
+async fn a_selected_attachment_is_embedded_as_the_query() {
+	// Arrange
+	let (calls, mut scope, vector) = fixture();
+	let run_id = Uuid::from_u128(12);
+	scope.index.spec["embedding"]["inputs"] = json!(["text", "image"]);
+	scope.attachment_seen = true;
+
+	// Act
+	let result = run_search(
+		&mut scope,
+		&vector,
+		index().thread_id,
+		&attachment_query(run_id),
+		Some(run_id),
+		None,
+	)
+	.await;
+
+	// Assert
+	assert!(result.is_ok(), "{result:?}");
+	assert!(scope.image_embedded);
+	let calls = calls.lock().unwrap();
+	assert_eq!(
+		calls
+			.iter()
+			.filter(|call| **call == "query_attachment")
+			.count(),
+		3,
+		"the attachment is checked again before it is sent and after the vector search"
+	);
+	let read = calls.iter().position(|call| *call == "read_image").unwrap();
+	assert_eq!(
+		calls.iter().filter(|call| **call == "read_image").count(),
+		1
+	);
+	assert_eq!(
+		(calls[read - 1], calls[read + 1]),
+		("phase_close", "present"),
+		"its bytes are read between two phases, not inside one"
+	);
+}
+
+#[tokio::test]
 async fn an_attachment_withdrawn_during_the_point_check_is_never_embedded() {
 	// Arrange
 	let (calls, mut scope, vector) = fixture();
@@ -1229,4 +1625,19 @@ async fn a_source_that_a_node_stops_confirming_before_delivery_is_counted() {
 			..silent_entry()
 		}]
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn a_count_added_at_delivery_keeps_the_result_within_its_budget() {
+	// Arrange: the budget holds the empty result exactly.
+	let (_, mut scope, vector) = fixture();
+	let mut prepared = prepare(&mut scope, index().thread_id, &input(), None)
+		.await
+		.unwrap();
+	prepared.max_tokens = prepared.result.estimated_tokens;
+	// Act: the only candidate's source stops answering before delivery.
+	scope.silent_sources = 1;
+	let result = deliver(&vector, &mut scope, prepared, false).await;
+	// Assert: the count no longer fits, which fails as it would in `prepare`.
+	assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
 }

@@ -163,6 +163,23 @@ impl CreateScope for Scope {
 	}
 }
 
+/// Creating a Subnode is an ordinary member action (#1012, ADR 0143): an
+/// approved agent in the members group needs no named grant.
+#[tokio::test]
+async fn a_member_agent_creates_a_subnode_without_a_named_grant() {
+	let mut scope = scope();
+	let created = create(&mut scope, &run(), "key", &input()).await.unwrap();
+	assert_eq!(created.creator_run_id, run().id);
+	assert_eq!(scope.inserted, 1);
+	assert_eq!(scope.decisions.len(), 1);
+	assert!(
+		scope
+			.decisions
+			.iter()
+			.all(|(evaluation, _)| evaluation.subject == scope.subjects[1])
+	);
+}
+
 #[tokio::test]
 async fn receiving_conductor_needs_both_the_mapped_person_and_its_own_creation_authority() {
 	let mut scope = scope();
@@ -228,6 +245,32 @@ async fn conductor_creates_a_team_only_while_the_requester_may_create_a_subnode(
 	assert_eq!(scope.inserted, 1);
 }
 
+#[tokio::test]
+async fn creation_refuses_uncovered_members_but_admits_the_creator_agent() {
+	// Nesting and the number of Subnodes are not limited (#1012, ADR 0143), and a
+	// remote Run's consent comes from the Federation tool lists (ADR 0139).
+	let mut scope = scope();
+	scope.grant();
+	scope.member_required.tools.insert("private@1".into());
+	assert!(
+		matches!(create(&mut scope, &run(), "key", &input()).await, Err(error) if error.to_string() == "A member needs the tool named here, which is outside the allowance.")
+	);
+	assert_eq!(scope.inserted, 0);
+	scope.member_required = Allowance::default();
+	let mut request = input();
+	request.members.push(EntityRef {
+		id: run().agent_id,
+		version: "2".into(),
+	});
+	let created = create(&mut scope, &run(), "key", &request).await.unwrap();
+	assert!(
+		created
+			.members
+			.iter()
+			.any(|member| member.agent_id == run().agent_id)
+	);
+}
+
 fn list(patterns: &[&str]) -> aidash_domain::federation::tool_lists::ToolList {
 	use aidash_domain::federation::tool_lists::{ToolList, ToolPattern};
 	ToolList::new(patterns.iter().map(|p| ToolPattern::new(*p).unwrap())).unwrap()
@@ -280,6 +323,36 @@ fn a_member_needs_every_tool_to_pass_both_lists_of_the_creating_run() {
 			"{lacking}"
 		);
 	}
+}
+
+#[test]
+fn a_block_and_a_reach_that_never_refuse_the_member_whatever_the_lists_say() {
+	let blocked = lists(&["*"], &["*"], &["file_read"]);
+	assert!(within_federation_lists(&blocked, &keys(&["file_read"])).is_err());
+	assert!(within_federation_lists(&blocked, &keys(&["file_search"])).is_ok());
+	// `duty_list` is Reach never: no list makes it usable.
+	assert!(within_federation_lists(&lists(&["*"], &["*"], &[]), &keys(&["duty_list"])).is_err());
+}
+
+#[test]
+fn run_reach_and_coordination_tools_need_no_list_entry() {
+	let empty = lists(&[], &[], &[]);
+	assert!(
+		within_federation_lists(
+			&empty,
+			&keys(&[
+				"journal_read",
+				"subnode_message",
+				"task_create",
+				"agent_discover"
+			])
+		)
+		.is_ok()
+	);
+	// A run-only answer on either side counts, as it does for the creating Run's own calls.
+	let mut answered = lists(&["shell"], &[], &[]);
+	answered.run_allowance = list(&["shell"]);
+	assert!(within_federation_lists(&answered, &keys(&["shell"])).is_ok());
 }
 
 struct Management {
@@ -554,6 +627,82 @@ async fn creator_pause_preserves_subnode_and_terminal_end_cancels_members() {
 	);
 }
 
+/// Records the order of calls, to show what an end locks before it appends.
+#[derive(Default)]
+struct Logged {
+	calls: Vec<&'static str>,
+}
+#[async_trait]
+impl crate::ports::subnodes::EndScope for Logged {
+	async fn active_subnodes(&mut self, creator: Uuid) -> Result<Vec<(SubnodeId, Uuid)>> {
+		self.calls.push("subnodes");
+		let thread = if creator == run().id { 5 } else { 6 };
+		Ok(vec![(
+			SubnodeId(Uuid::from_u128(thread + 10)),
+			Uuid::from_u128(thread),
+		)])
+	}
+	async fn mark_ended(&mut self, _: SubnodeId, _: Uuid, _: subnodes::EndReason) -> Result<()> {
+		self.calls.push("mark_ended");
+		Ok(())
+	}
+	async fn member_runs(&mut self, thread: Uuid, _: bool) -> Result<Vec<(Uuid, bool)>> {
+		self.calls.push("runs");
+		Ok(if thread == Uuid::from_u128(5) {
+			vec![(Uuid::from_u128(8), true)]
+		} else {
+			vec![(run().id, true)]
+		})
+	}
+	async fn control_run(
+		&mut self,
+		_: Uuid,
+		_: aidash_domain::RunControlAction,
+		_: aidash_domain::ControlSource,
+	) -> Result<()> {
+		self.calls.push("control_run");
+		Ok(())
+	}
+}
+#[tokio::test]
+async fn an_end_locks_nested_subnodes_before_any_effect_and_visits_a_cycle_once() {
+	use aidash_domain::{ControlSource, RunControlAction};
+	let mut scope = Logged::default();
+	control_for_creator(
+		&mut scope,
+		run().id,
+		RunControlAction::Cancel,
+		ControlSource::System,
+		Some(subnodes::EndReason::CreatorCancelled),
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		scope.calls,
+		[
+			"subnodes",
+			"runs",
+			"subnodes",
+			"runs",
+			"mark_ended",
+			"mark_ended",
+			"control_run"
+		]
+	);
+	let mut locking = Logged::default();
+	lock_end(&mut locking, run().id).await.unwrap();
+	assert_eq!(locking.calls, ["subnodes", "runs", "subnodes", "runs"]);
+}
+
+#[tokio::test]
+async fn creator_agent_can_be_added_as_member() {
+	let mut scope = Management::new();
+	let id = scope.subnode.id;
+	let creator = scope.subnode.creator_agent.clone();
+	add_member(&mut scope, &run(), id, &creator).await.unwrap();
+	assert_eq!(scope.effects, ["add"]);
+}
+
 /// A creating Run whose Agent version stands as the Tenant says (#1012).
 struct Removal {
 	ending: Ending,
@@ -662,4 +811,13 @@ async fn a_disabled_creator_deletes_its_subnodes_and_an_absent_one_does_not(
 		assert!(scope.ending.marks.is_empty());
 		assert!(scope.ending.controls.is_empty());
 	}
+}
+
+#[tokio::test]
+async fn a_creator_without_active_subnodes_reads_nothing_more() {
+	let mut scope = Removal::new(Some(false), Some(false));
+	scope.creator = None;
+	assert!(!end_if_creator_removed(&mut scope, run().id).await.unwrap());
+	assert!(scope.asked.is_empty());
+	assert!(scope.ending.marks.is_empty());
 }

@@ -20,6 +20,7 @@ enum Reply {
 	Sample,
 	LiveThenModern,
 	InvalidInput,
+	Refused,
 	Outage,
 }
 
@@ -85,6 +86,7 @@ impl ExecutionTool for Remote {
 		inputs: Option<Arc<dyn PluginInputs>>,
 	) -> Result<ToolRound> {
 		match self.0 {
+			Reply::Refused => Err(Error::Refused("the plugin tool refused the call".into())),
 			Reply::Outage => Err(Error::Port(Box::new(
 				aidash_application::recovery::DependencyWait {
 					service: "MCP endpoint".into(),
@@ -217,6 +219,21 @@ async fn read_only_plugin_round_replays_after_a_lost_answer(mut fixture: Fixture
 		.unwrap()
 		.unwrap();
 	assert_eq!(result, invalid_batch_receipt());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_refused_round_is_a_call_error_the_model_hears(mut fixture: Fixture) {
+	fixture.run.state = RunState::ToolCall(Box::default());
+	let result = execute(&mut fixture, &Remote(Reply::Refused))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(result["status"], "rejected", "{result}");
+	assert_eq!(
+		result["error"]["quotes"][0]["text"],
+		"the plugin tool refused the call"
+	);
 }
 
 #[rstest]

@@ -102,6 +102,51 @@ proptest! {
 	}
 }
 
+#[test]
+fn every_four_vertex_forward_wiring_agrees_in_both_directions() {
+	let ids = ["a", "b", "c", "d"];
+	let edges: Vec<_> = (0..4)
+		.flat_map(|a| (a + 1..4).map(move |b| (ids[a], ids[b])))
+		.collect();
+	for p in 0..64 {
+		let pass: Vec<_> = edges
+			.iter()
+			.enumerate()
+			.filter_map(|(i, &edge)| (p & (1 << i) != 0).then_some(edge))
+			.collect();
+		if !ids
+			.iter()
+			.any(|v| pass.iter().filter(|(_, b)| b == v).count() >= 2)
+		{
+			continue;
+		}
+		for a in 0..64 {
+			let asks: Vec<_> = edges
+				.iter()
+				.enumerate()
+				.filter_map(|(i, &edge)| (a & (1 << i) != 0).then_some(edge))
+				.collect();
+			let entries: Vec<_> = ids
+				.iter()
+				.copied()
+				.filter(|v| !pass.iter().chain(&asks).any(|(_, b)| b == v))
+				.collect();
+			let exits: Vec<_> = ids
+				.iter()
+				.copied()
+				.filter(|v| !pass.iter().any(|(a, _)| a == v))
+				.collect();
+			let doc = flow(&ids, &entries, &exits, &asks, &pass);
+			let result = simulate(&doc);
+			assert_eq!(
+				check_flow(&doc),
+				result.all_returned && result.waiting.is_empty(),
+				"ask {asks:?}, pass {pass:?}"
+			);
+		}
+	}
+}
+
 // The same forward pass/ask masks as the join enumeration. Give each
 // wiring one declared last-to-first pass with a one-traversal budget.
 // This isolates the relation clauses independently of Rule 6.

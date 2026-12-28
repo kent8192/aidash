@@ -187,6 +187,87 @@ async fn streams_only_the_requested_session_and_declines_permission() {
 	assert!(observed.try_recv().is_err());
 }
 
+#[tokio::test]
+async fn prompt_records_structured_allowance_evidence_without_provider_error_text() {
+	for (data, expected) in [
+		(json!({"codexErrorInfo": "usageLimitExceeded"}), Some(None)),
+		(
+			json!({"errorKind": "rate_limit", "rateLimit": {"status": "rejected", "resetsAt": 1_800_000_000}}),
+			Some(Some(1_800_000_000)),
+		),
+		(json!({"codexErrorInfo": "rateLimitExceeded"}), None),
+	] {
+		let (client, agent) = tokio::io::duplex(8192);
+		let (stdout, stdin) = split(client);
+		let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+		let (result, ()) = tokio::join!(
+			exchange(
+				stdin,
+				stdout,
+				PathBuf::from("/work"),
+				new_prompt(),
+				Duration::from_secs(5),
+				CancellationToken::new(),
+				move |event| {
+					if let TurnEvent::ExternalAgent(record) = event {
+						events.send(record).unwrap();
+					}
+				},
+			),
+			async {
+				let mut agent = Agent::new(agent);
+				let prompt = agent.receive_prompt().await;
+				agent
+					.send(json!({"jsonrpc": "2.0", "id": prompt["id"], "error": {
+						"code": -32603, "message": "Provider error text", "data": data
+					}}))
+					.await;
+				// Keep the stream open until the client's request finishes.
+				agent.requests.next_line().await.unwrap();
+			}
+		);
+		assert_eq!(
+			result,
+			Err(expected.map_or(
+				TurnError::Protocol(super::ErrorCode::INTERNAL_ERROR),
+				|resets_at_unix| TurnError::AllowanceExhausted { resets_at_unix }
+			))
+		);
+		let queued = observed.try_recv().unwrap();
+		assert_eq!(queued.payload["phase"], "queued");
+		if let Some(reset) = expected {
+			let evidence = observed.try_recv().unwrap();
+			assert_eq!(evidence.method, "session/prompt");
+			assert_eq!(
+				evidence.payload,
+				json!({"phase": "response", "error": "allowance_exhausted", "resetsAtUnix": reset})
+			);
+		}
+		assert!(observed.try_recv().is_err());
+	}
+}
+
+#[tokio::test]
+async fn peer_disconnect_during_prompt_has_no_confirmed_outcome() {
+	let (client, agent) = tokio::io::duplex(8192);
+	let (stdout, stdin) = split(client);
+	let (result, ()) = tokio::join!(
+		exchange(
+			stdin,
+			stdout,
+			PathBuf::from("/work"),
+			new_prompt(),
+			Duration::from_secs(5),
+			CancellationToken::new(),
+			|_| {},
+		),
+		async {
+			Agent::new(agent).receive_prompt().await;
+		}
+	);
+	assert_eq!(result, Err(TurnError::Disconnected));
+}
+
 #[tokio::test(start_paused = true)]
 async fn peer_that_never_answers_initialize_hits_the_deadline() {
 	let (client, agent) = tokio::io::duplex(8192);
@@ -401,6 +482,82 @@ async fn a_follow_up_restored_by_load_records_only_its_own_turn() {
 			.iter()
 			.all(|record| record.source != RecordSource::Replayed)
 	);
+}
+
+#[tokio::test]
+async fn unsupported_restoration_does_not_open_a_replacement_session() {
+	let (client, agent) = tokio::io::duplex(8192);
+	let (stdout, stdin) = split(client);
+	let requester = exchange(
+		stdin,
+		stdout,
+		PathBuf::from("/work"),
+		Request::Prompt {
+			session: Some("slide-session".into()),
+			text: "Update slide three".into(),
+			model: None,
+		},
+		Duration::from_secs(60),
+		CancellationToken::new(),
+		|_| {},
+	);
+	let agent = async {
+		let mut agent = Agent::new(agent);
+		let initialize = agent.receive().await;
+		agent
+			.reply(&initialize, json!({"protocolVersion": 1}))
+			.await;
+		assert!(agent.requests.next_line().await.unwrap().is_none());
+	};
+	let (result, ()) = tokio::join!(requester, agent);
+	assert_eq!(result, Err(TurnError::RestorationUnsupported));
+}
+
+#[tokio::test]
+async fn unavailable_named_model_prevents_the_prompt() {
+	let (client, agent) = tokio::io::duplex(8192);
+	let (stdout, stdin) = split(client);
+	let requester = exchange(
+		stdin,
+		stdout,
+		PathBuf::from("/work"),
+		Request::Prompt {
+			session: None,
+			text: "Update slide three".into(),
+			model: Some("opus".into()),
+		},
+		Duration::from_secs(5),
+		CancellationToken::new(),
+		|_| {},
+	);
+	let agent = async {
+		let mut agent = Agent::new(agent);
+		let initialize = agent.receive().await;
+		agent
+			.reply(&initialize, json!({"protocolVersion": 1}))
+			.await;
+		let open = agent.receive().await;
+		assert_eq!(open["method"], "session/new");
+		agent
+			.reply(
+				&open,
+				json!({
+					"sessionId": "slide-session",
+					"configOptions": [{
+						"id": "model",
+						"name": "Model",
+						"category": "model",
+						"type": "select",
+						"currentValue": "sonnet",
+						"options": [{"value": "sonnet", "name": "Sonnet"}]
+					}]
+				}),
+			)
+			.await;
+		assert!(agent.requests.next_line().await.unwrap().is_none());
+	};
+	let (result, ()) = tokio::join!(requester, agent);
+	assert_eq!(result, Err(TurnError::ModelUnavailable));
 }
 
 #[tokio::test]
@@ -742,6 +899,19 @@ async fn an_allow_decision_selects_the_allow_once_option_and_sees_the_request() 
 			locations: vec!["/work/Cargo.toml".into()],
 		}]
 	);
+}
+
+#[tokio::test]
+async fn a_reject_decision_or_no_broker_selects_reject_once() {
+	let reject = Arc::new(FixedBroker(
+		PermissionDecision::RejectOnce,
+		Default::default(),
+	));
+	for broker in [Some(reject as Arc<dyn crate::PermissionBroker>), None] {
+		let outcome =
+			permission_outcome(broker, json!({"toolCallId": "run"}), both_options()).await;
+		assert_eq!(outcome, json!({"outcome": "selected", "optionId": "no"}));
+	}
 }
 
 #[tokio::test]

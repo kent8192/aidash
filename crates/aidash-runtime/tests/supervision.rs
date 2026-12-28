@@ -66,6 +66,41 @@ async fn service_failure_stops_and_drains_workers() {
 	assert!(drained.load(Ordering::SeqCst));
 }
 
+#[tokio::test]
+async fn a_panicking_service_is_named_when_it_stops_the_process() {
+	let mut supervisor = Supervisor::new(Duration::from_secs(20));
+	supervisor.spawn_service("capabilities.network", async { panic!("boom") });
+
+	let message = supervisor.run(pending()).await.unwrap_err().to_string();
+
+	assert!(message.contains("capabilities.network"), "{message}");
+}
+
+#[tokio::test]
+async fn requested_shutdown_wins_over_a_service_observing_the_same_signal() {
+	for _ in 0..32 {
+		let mut supervisor = Supervisor::new(Duration::from_secs(20));
+		let mut token = supervisor.stop_token();
+		let drained = Arc::new(AtomicBool::new(false));
+		let completed = drained.clone();
+		supervisor.spawn_worker("test worker", async move {
+			token.stopped().await;
+			completed.store(true, Ordering::SeqCst);
+			Ok(())
+		});
+		let (exited, observed) = oneshot::channel();
+		supervisor.spawn_service("test service", async move {
+			exited.send(()).unwrap();
+			Ok(())
+		});
+		observed.await.unwrap();
+		tokio::task::yield_now().await;
+		// Both the coordinator's signal and its exiting metrics task are ready.
+		supervisor.run(async {}).await.unwrap();
+		assert!(drained.load(Ordering::SeqCst));
+	}
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn requested_shutdown_takes_precedence_over_a_completed_service() {
@@ -117,4 +152,50 @@ async fn drain_timeout_aborts_uncooperative_workers() {
 		"worker drain deadline reached"
 	);
 	assert!(released.load(Ordering::SeqCst));
+}
+
+// Startup passes service futures through the supervisor on the caller's stack.
+// A normal small async block won't exercise the large inline handoff (#1665).
+// The payload is just under the size that no longer compiles.
+#[rstest::rstest]
+#[case::service(true)]
+#[case::worker(false)]
+fn large_future_starts_on_a_bounded_stack(#[case] service: bool) {
+	std::thread::Builder::new()
+		.stack_size(1600 * 1024)
+		.spawn(move || {
+			let runtime = tokio::runtime::Builder::new_current_thread()
+				.enable_time()
+				.build()
+				.unwrap();
+			let _entered = runtime.enter();
+			let mut supervisor = Supervisor::new(Duration::from_secs(2));
+			let payload = std::hint::black_box([7_u8; 240 * 1024]);
+			let task = async move {
+				tokio::task::yield_now().await;
+				let last = std::hint::black_box(payload.last()).unwrap();
+				Err(Error::Internal(format!("large task returned {last}")))
+			};
+
+			if service {
+				supervisor.spawn_service("large service", task);
+			} else {
+				supervisor.spawn_worker("large worker", task);
+			}
+			let error = runtime.block_on(supervisor.run(pending())).unwrap_err();
+
+			let message = error.to_string();
+			assert!(message.contains("large task returned 7"), "{message}");
+			assert!(
+				message.contains(if service {
+					"large service"
+				} else {
+					"large worker"
+				}),
+				"{message}"
+			);
+		})
+		.unwrap()
+		.join()
+		.unwrap();
 }

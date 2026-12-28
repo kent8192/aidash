@@ -604,4 +604,24 @@ mod tests {
 				.contains("Deploy handoff")
 		);
 	}
+
+	#[test]
+	fn prefix_stripping_and_procedure_detection_work() {
+		assert_eq!(
+			strip_synthesis_prefix("- [Supported, 2 independent] Always run checks"),
+			("Always run checks".into(), false)
+		);
+		assert_eq!(
+			strip_synthesis_prefix("- [Contradicted, 1 independent] Skip checks"),
+			("Skip checks".into(), true)
+		);
+		assert_eq!(
+			strip_synthesis_prefix("Plain note"),
+			("Plain note".into(), false)
+		);
+		assert!(is_procedure_text("手順: 1. テストを実行する"));
+		assert!(!is_procedure_text("The office has blue chairs."));
+		assert!(is_multi_task_text("Handoff from writer to reviewer"));
+		assert!(!is_multi_task_text("Always format code before committing"));
+	}
 }

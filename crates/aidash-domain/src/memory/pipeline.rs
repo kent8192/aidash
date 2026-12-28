@@ -127,6 +127,13 @@ impl EngineOutcome {
 		}
 	}
 }
+#[test]
+fn waits_are_free_but_exhaustion_is_terminal() {
+	assert_eq!(EngineOutcome::Waiting.settle(true), EngineState::Pending);
+	assert_eq!(EngineOutcome::Unavailable.settle(true), EngineState::Failed);
+	assert_eq!(CleanupState::retry(3, Some(3)), CleanupState::Failed);
+	assert!(!ModelAttempt::Purged.accepts_receipt());
+}
 
 impl EngineState {
 	pub fn in_progress(self) -> bool {

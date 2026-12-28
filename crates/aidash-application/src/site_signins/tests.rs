@@ -376,6 +376,62 @@ async fn a_cleanup_whose_claim_expired_keeps_the_newer_value() {
 	assert_eq!(names(&loaded), ["a=newer"]);
 }
 
+/// A save that removes one site and changes another is refused as a whole: the
+/// removed site keeps its value, because its row still names it.
+#[tokio::test]
+async fn a_failed_save_keeps_the_site_it_was_going_to_remove() {
+	// Arrange
+	let (service, memory) = service();
+	let old = state(vec![
+		cookie("a", "example.com", "old"),
+		cookie("b", "other.org", "old"),
+	]);
+	crate::OutsideTx::test_root(async |outside| {
+		service.save(outside, "t", "alice", None, &old).await
+	})
+	.await
+	.unwrap();
+	let loaded =
+		crate::OutsideTx::test_root(async |outside| service.load(outside, "t", "alice").await)
+			.await
+			.unwrap()
+			.unwrap();
+	let new = state(vec![cookie("b", "other.org", "new")]);
+	*memory.failing.lock().unwrap() = Some(Failing::RolledBack);
+	// Act
+	let failed = crate::OutsideTx::test_root(async |outside| {
+		service
+			.save(outside, "t", "alice", Some(&loaded), &new)
+			.await
+	})
+	.await;
+	// Assert
+	assert!(failed.is_err());
+	let kept =
+		crate::OutsideTx::test_root(async |outside| service.load(outside, "t", "alice").await)
+			.await
+			.unwrap()
+			.unwrap();
+	assert_eq!(names(&kept), ["a=old", "b=old"]);
+	// Act
+	crate::OutsideTx::test_root(async |outside| {
+		service
+			.save(outside, "t", "alice", Some(&loaded), &new)
+			.await
+	})
+	.await
+	.unwrap();
+	// Assert
+	let kept =
+		crate::OutsideTx::test_root(async |outside| service.load(outside, "t", "alice").await)
+			.await
+			.unwrap()
+			.unwrap();
+	assert_eq!(names(&kept), ["b=new"]);
+	assert_eq!(memory.rows.lock().unwrap().len(), 1);
+	assert_eq!(memory.values.lock().unwrap().len(), 1);
+}
+
 /// A deletion that did not commit destroys nothing. One whose answer was lost
 /// hides the sign-in at once and is finished by the next save.
 #[rstest::rstest]
@@ -545,6 +601,32 @@ async fn saving_merges_with_what_another_run_saved_and_drops_removed_cookies() {
 }
 
 #[tokio::test]
+async fn a_save_keeps_one_version_per_site() {
+	// Arrange
+	let (service, memory) = service();
+	// Act
+	for value in ["1", "2", "3"] {
+		crate::OutsideTx::test_root(async |outside| {
+			service
+				.save(
+					outside,
+					"t",
+					"alice",
+					None,
+					&state(vec![cookie("a", "example.com", value)]),
+				)
+				.await
+		})
+		.await
+		.unwrap();
+	}
+	// Assert
+	let values = memory.values.lock().unwrap();
+	assert_eq!(values.len(), 1);
+	assert_eq!(values.values().next().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_state_over_the_cap_is_refused_and_changes_nothing() {
 	// Arrange
 	let (service, memory) = service();
@@ -581,6 +663,62 @@ async fn a_value_that_is_not_a_storage_state_is_refused_without_echoing_it() {
 	.unwrap_err();
 	// Assert
 	assert!(!refused.to_string().contains("SECRET"));
+}
+
+#[tokio::test]
+async fn deleting_a_domain_destroys_its_value_and_keeps_other_sites() {
+	// Arrange
+	let (service, memory) = service();
+	crate::OutsideTx::test_root(async |outside| {
+		service
+			.save(
+				outside,
+				"t",
+				"alice",
+				None,
+				&state(vec![
+					cookie("a", "example.com", "1"),
+					cookie("b", "other.org", "2"),
+				]),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	// A deletion whose authority ended destroys nothing.
+	memory
+		.refused
+		.store(true, std::sync::atomic::Ordering::SeqCst);
+	let refused = crate::OutsideTx::test_root(async |outside| {
+		service.delete_person(outside, "t", "alice").await
+	})
+	.await;
+	assert!(matches!(
+		refused,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
+	assert_eq!(memory.values.lock().unwrap().len(), 2);
+	assert_eq!(service.list("t", "alice").await.unwrap().len(), 2);
+	memory
+		.refused
+		.store(false, std::sync::atomic::Ordering::SeqCst);
+	// Act
+	let deleted = crate::OutsideTx::test_root(async |outside| {
+		service
+			.delete_domain(outside, "t", "alice", "Login.Example.com")
+			.await
+	})
+	.await
+	.unwrap();
+	// Assert
+	assert_eq!(deleted.deleted, 1);
+	assert_eq!(memory.values.lock().unwrap().len(), 1);
+	let kept =
+		crate::OutsideTx::test_root(async |outside| service.load(outside, "t", "alice").await)
+			.await
+			.unwrap()
+			.unwrap();
+	assert_eq!(names(&kept), ["b=2"]);
 }
 
 #[tokio::test]
@@ -687,4 +825,33 @@ async fn deleting_a_person_or_a_tenant_removes_every_value() {
 			.unwrap()
 			.is_some()
 	);
+}
+
+#[tokio::test]
+async fn without_a_reader_nothing_is_loaded_or_saved() {
+	// Arrange
+	let (mut service, memory) = service();
+	service.reader = None;
+	// Act
+	crate::OutsideTx::test_root(async |outside| {
+		service
+			.save(
+				outside,
+				"t",
+				"alice",
+				None,
+				&state(vec![cookie("a", "example.com", "1")]),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	// Assert
+	assert!(
+		crate::OutsideTx::test_root(async |outside| service.load(outside, "t", "alice").await)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert!(memory.rows.lock().unwrap().is_empty());
 }

@@ -893,6 +893,49 @@ async fn deleting_the_discovered_node_hides_nothing(#[future(awt)] provider: Pro
 	world.close().await;
 }
 
+/// Opening a Run's live inference stream while the second Node is silent: what the
+/// Run read there is decided here (#769), so the stream opens. A reader who may not
+/// discover that Node, and one who may not read Threads, stay `403` naming no Node.
+#[rstest::rstest]
+#[tokio::test]
+async fn opening_a_run_stream_while_a_node_is_silent_opens_and_a_refusal_stays(
+	#[future(awt)] provider: Provider,
+) {
+	*provider.script.delegate.lock().unwrap() = false;
+	let mut world = world(provider).await;
+	let coordinator = world.run_coordinator(WITHOUT_DELEGATION).await;
+	add_policies(
+		&world,
+		&["bob", "carol"],
+		vec![bob_cannot_discover(), carol_reads_nothing()],
+	)
+	.await;
+	let bob = subject_credential(&world.f.store, "acme", "bob").await;
+	let carol = subject_credential(&world.f.store, "acme", "carol").await;
+	let path = format!("/api/executions/{}/inference/stream", coordinator.id);
+	let original = limit_pool(&mut world, 1).await;
+	let response = world
+		.app
+		.clone()
+		.native_oneshot(
+			http::Request::get(path.clone())
+				.header("authorization", format!("Bearer {}", world.token))
+				.body(bytes::Bytes::new())
+				.unwrap(),
+		)
+		.await
+		.unwrap();
+	assert_eq!(response.status, 200);
+	drop(response);
+	for credential in [&bob, &carol] {
+		let (status, body) = common::get(&world.app, credential, &path).await;
+		assert_eq!(status, 403, "{body}");
+		assert_ne!(body["code"], "node_unreachable", "{body}");
+	}
+	restore_pool(&mut world, original).await;
+	world.close().await;
+}
+
 /// Entries of `unconfirmed` for one kind, as `(node, thread, count)`.
 fn unconfirmed_of(body: &Value, kind: &str) -> Vec<(String, String, u64)> {
 	body["unconfirmed"]
@@ -1737,6 +1780,29 @@ async fn deleting_the_delegated_node_hides_nothing_the_home_decides(
 	world.close().await;
 }
 
+/// Resuming a paused Run checks what it read again. Its read on the second Node is
+/// decided here (#769), so a silent Node does not keep it paused.
+#[rstest::rstest]
+#[tokio::test]
+async fn resuming_while_a_node_is_silent_resumes(#[future(awt)] provider: Provider) {
+	*provider.script.delegate.lock().unwrap() = false;
+	let mut world = world(provider).await;
+	let run = world.run_coordinator(WITHOUT_DELEGATION).await;
+	let control = format!("/api/executions/{}/control", run.id);
+	let (status, body) = world_post(&world, &control, json!({"action":"pause"})).await;
+	assert_eq!(status, 200, "{body}");
+	let original = limit_pool(&mut world, 1).await;
+	let (status, body) = world_post(&world, &control, json!({"action":"resume"})).await;
+	assert_eq!(status, 200, "{body}");
+	restore_pool(&mut world, original).await;
+	assert_eq!(world.coordinator().await.control.as_str(), "ACTIVE");
+	world.close().await;
+}
+
+async fn world_post(world: &World, path: &str, body: Value) -> (u16, Value) {
+	common::post(&world.app, &world.token, path, body).await
+}
+
 /// #751 made the Node a reader asked run inside the reader's shared hold of the
 /// distribution lock without requesting it again (decision 13). Since #769 the
 /// read takes no catalog admission, so a writer holding that lock does not hold
@@ -1793,6 +1859,29 @@ fn alice_may_not_read_agents_found_on(id: &str, node: &str) -> Value {
 		"actions":["registry.read"],"resources":{"kinds":["agent"]},
 		"condition":{"op":"eq","left":{"source":"resource","path":"/remote_node"},
 			"right":{"source":"literal","value":node}}})
+}
+
+/// An Agent found on another Node of the Tenant is the Tenant's own definition,
+/// so a deny on `registry.read` that names it hides the Run as for a local one
+/// (#856, decisions 1 and 3).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_denied_registry_read_hides_a_run_that_found_the_agent_on_another_node(
+	#[future(awt)] provider: Provider,
+) {
+	*provider.script.delegate.lock().unwrap() = false;
+	let world = world(provider).await;
+	let coordinator = world.run_coordinator(WITHOUT_DELEGATION).await;
+	let run = format!("/api/executions/{}", coordinator.id);
+	let (status, body) = world.get(&run).await;
+	assert_eq!(status, 200, "{body}");
+
+	add_policies(&world, &[], vec![alice_may_not_read_sibling_agent()]).await;
+	let (status, body) = world.get(&run).await;
+	assert_eq!(status, 403, "{body}");
+	assert_eq!(body["run_reads"], json!({"kind":"definition_not_readable"}));
+	assert!(!body.to_string().contains("sibling-agent"), "{body}");
+	world.close().await;
 }
 
 /// `remote_node` still singles out the Node an Agent was found on (#856, decision 2).

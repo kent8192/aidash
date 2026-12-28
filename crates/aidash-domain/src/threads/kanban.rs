@@ -579,4 +579,43 @@ mod tests {
 			None
 		);
 	}
+
+	#[test]
+	fn kanban_card_defaults_same_family_judge_none_and_roundtrips() {
+		let now = chrono::Utc::now();
+		let card = Card {
+			thread_id: uuid::Uuid::new_v4(),
+			number: 1,
+			from_another_node: false,
+			title: "Card".into(),
+			conducted: false,
+			why: None,
+			participant_count: None,
+			requester: "alice".into(),
+			column: Column::Ended,
+			ending: Some(Ending::Completed),
+			open_questions: 0,
+			open_approvals: 0,
+			interventions: vec![],
+			tasks_by_status: Default::default(),
+			last_changed_at: now,
+			closed_at: Some(now),
+			closes_at: None,
+			capacity_wait: None,
+			playbooks: None,
+			has_tainted_deliverables: false,
+			changed_file_count: None,
+			fold_status: None,
+			goal_verdict: None,
+			flow_spend_nanocredits: None,
+			budget_limit_nanocredits: None,
+			your_turn_reason: None,
+			same_family_judge: Some(true),
+		};
+		let mut value = serde_json::to_value(&card).unwrap();
+		assert_eq!(value["same_family_judge"], true);
+		value.as_object_mut().unwrap().remove("same_family_judge");
+		let legacy: Card = serde_json::from_value(value).unwrap();
+		assert_eq!(legacy.same_family_judge, None);
+	}
 }

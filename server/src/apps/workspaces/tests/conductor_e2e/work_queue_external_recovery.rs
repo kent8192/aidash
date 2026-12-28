@@ -1544,6 +1544,219 @@ fn expert_wait_is_recorded(item: &Value, expert: &str) -> bool {
 }
 
 /// #1607:
+/// Two items (`p1`, `p2`) ask the same external-to-item `expert`, alongside an unaffected
+/// sibling (`p3_ok`). `expert` answers `p1` via `work_return(request_id)` and then completes
+/// with a final message about `p1` without answering `p2`.
+/// - `p1` completes once and delivers to `collector`.
+/// - `p3_ok` completes after `expert` ends and delivers to `collector`.
+/// - `p2` NEVER receives `expert`'s final message or `p1`'s reply, is never falsely completed
+///   or force-judged, preserves its `ask` evidence, and is flagged/notified to the Conductor.
+#[rstest::rstest]
+#[tokio::test]
+async fn outside_expert_answers_one_ask_and_ends_leaving_open_ask_blocked_without_synthesizing_reply(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let state = install_outside_expert(
+		&scenario,
+		OutsideExpertScript {
+			goal: "Consult expert for p1 and p2 while keeping p3_ok unaffected.",
+			wave: "expert-wave",
+			conductor_hold: "Hold Conductor after expert ends.",
+			sibling_instruction: "Pass unaffected sibling p3_ok.",
+			sibling_hold: "Hold p3_ok until expert finishes.",
+			feeder_after_enqueue: || say("Feeder finished."),
+			collector_reply: |turn| format!("Collector turn {turn} handled."),
+			answer_first: true,
+			expert_finish: || say("Finished reviewing p1."),
+		},
+	);
+
+	// Arrange: wait until p1 and p2 asks are both open and present in expert's run_inputs ledger.
+	let parked_card = tick_until_card(&scenario, "p1 and p2 asks reached expert", 350, |c| {
+		let p1 = item_record(c, PAGES_QUEUE, "p1");
+		let p2 = item_record(c, PAGES_QUEUE, "p2");
+		ask_request_id(p1).is_some() && ask_request_id(p2).is_some()
+	})
+	.await;
+	let p1_req = ask_request_id(item_record(&parked_card, PAGES_QUEUE, "p1")).unwrap();
+	let p2_req = ask_request_id(item_record(&parked_card, PAGES_QUEUE, "p2")).unwrap();
+	assert_ne!(p1_req, p2_req);
+	{
+		let mut st = state.lock().unwrap();
+		st.p1_req_id = Some(p1_req.clone());
+	}
+	tick_until_eval_pred(
+		&scenario,
+		"both Ask notices recorded in expert input ledger and p3_ok parked",
+		200,
+		|| async {
+			let runs = member_runs_for_seat(&scenario, "expert").await;
+			if runs.is_empty() {
+				return false;
+			}
+			let inputs = test_root(async |outside| {
+				scenario
+					.runtime
+					.store
+					.run_inputs(outside, &TEST_FIXTURE, runs[0].1.id)
+					.await
+			})
+			.await
+			.unwrap();
+			let has_1 = inputs.iter().any(|i| i.content.contains(&p1_req));
+			let has_2 = inputs.iter().any(|i| i.content.contains(&p2_req));
+			has_1
+				&& has_2 && pending_human_request_matching(
+				&scenario,
+				"Hold expert until both asks arrive.",
+			)
+			.await
+			.is_some() && pending_human_request_matching(
+				&scenario,
+				"Hold p3_ok until expert finishes.",
+			)
+			.await
+			.is_some()
+		},
+	)
+	.await;
+
+	let expert_run_id = member_runs_for_seat(&scenario, "expert").await[0].1.id;
+	let structured_sql = Query::select()
+		.column(Alias::new("ask_delivery"))
+		.from(Alias::new("run_inputs"))
+		.and_where(Expr::col("run_id").eq(Expr::value(expert_run_id)))
+		.and_where(Expr::col("ask_delivery").is_not_null())
+		.to_string(PostgresQueryBuilder);
+	let structured_records: Vec<Value> = query_scalar(&structured_sql)
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(
+		structured_records.len(),
+		2,
+		"always-on keyed Asks must populate ask_delivery for both asks: {structured_records:?}"
+	);
+
+	// Act: let expert answer p1 and then finish without answering p2.
+	wait_and_answer_human(
+		&scenario,
+		"Hold expert until both asks arrive.",
+		"Answer p1 only",
+	)
+	.await;
+
+	// Assert #1607: expert reaches terminal AND p2 is flagged/failed AND Conductor is notified.
+	tick_until_eval_pred(
+		&scenario,
+		"expert ended and open p2 request flagged to Conductor",
+		350,
+		|| async {
+			let expert_done = aidash_server::database::test_root(async |outside| {
+				scenario
+					.runtime
+					.store
+					.run(outside, &TEST_FIXTURE, expert_run_id)
+					.await
+			})
+			.await
+			.unwrap()
+			.phase()
+			.is_terminal();
+			let card = scenario.card().await;
+			let p1_done = item_record(&card, PAGES_QUEUE, "p1")["status"] == "completed";
+			let p2_flagged =
+				expert_wait_is_recorded(item_record(&card, PAGES_QUEUE, "p2"), "expert");
+			let prompts = state.lock().unwrap().conductor_prompts.clone();
+			let cond_saw = conductor_received(
+				&scenario,
+				&prompts,
+				&["work_queue_expert_ended", &p2_req, "p2"],
+			)
+			.await;
+			expert_done && p1_done && p2_flagged && cond_saw
+		},
+	)
+	.await;
+
+	// Release unaffected sibling p3_ok AFTER expert ended; it must complete and deliver to collector.
+	wait_and_answer_human(
+		&scenario,
+		"Hold p3_ok until expert finishes.",
+		"Finish sibling p3_ok",
+	)
+	.await;
+	let final_card = tick_until_card(&scenario, "p3_ok completed after expert ended", 250, |c| {
+		item_record(c, PAGES_QUEUE, "p3_ok")["status"] == "completed"
+	})
+	.await;
+	tick_until_eval_pred(
+		&scenario,
+		"collector received p1 and p3_ok",
+		200,
+		|| async {
+			!seat_queue_notices_for_item(
+				&scenario,
+				"collector",
+				PAGES_QUEUE,
+				"p1",
+				"Final p1 output.",
+			)
+			.await
+			.is_empty() && !seat_queue_notices_for_item(
+				&scenario,
+				"collector",
+				PAGES_QUEUE,
+				"p3_ok",
+				"Final p3_ok output.",
+			)
+			.await
+			.is_empty()
+		},
+	)
+	.await;
+
+	// Assert: p2 was never synthesized, never judged, never delivered, and preserves its Ask evidence.
+	let p2_item = item_record(&final_card, PAGES_QUEUE, "p2");
+	assert_ne!(p2_item["status"], "completed", "{p2_item}");
+	assert_eq!(ask_request_id(p2_item).as_deref(), Some(p2_req.as_str()));
+	assert!(
+		seat_queue_notices_for_item(
+			&scenario,
+			"collector",
+			PAGES_QUEUE,
+			"p2",
+			"Final p2 output."
+		)
+		.await
+		.is_empty(),
+		"collector must never receive p2"
+	);
+	{
+		let guard = state.lock().unwrap();
+		assert_eq!(guard.item_judge_calls.get("p1").copied(), Some(1));
+		assert_eq!(guard.item_judge_calls.get("p3_ok").copied(), Some(1));
+		assert_eq!(
+			guard.item_judge_calls.get("p2").copied().unwrap_or(0),
+			0,
+			"open request bound to terminal expert must never be force-judged"
+		);
+		let p2_prompts = &guard.seen_item_prompts[&("reader".into(), "p2".into())];
+		assert_eq!(
+			p2_prompts.len(),
+			1,
+			"p2 reader must never be woken with a synthesized reply: {p2_prompts:?}"
+		);
+		assert!(
+			!p2_prompts[0].contains("Finished reviewing p1.")
+				&& !p2_prompts[0].contains("Expert reply for p1.")
+		);
+	}
+	assert_no_redelivery_refusal(&scenario, &["p1", "p2"]).await;
+}
+
+/// #1607:
 /// Multiple unanswered item Asks (`p1`, `p2`) remain open when outside `expert` finishes
 /// without answering any request, alongside unaffected sibling `p3_ok`.
 /// Both open requests are flagged separately, survive a fresh `Federation` restart without

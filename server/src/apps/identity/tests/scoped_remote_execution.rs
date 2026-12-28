@@ -899,6 +899,52 @@ async fn home_resume_releases_a_media_pause_before_the_receiver_runs_again(
 	p.close().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn home_resume_after_a_second_pause_keeps_the_receivers_question(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	let token = Uuid::new_v4();
+	let mut run = p.b.store.lease_run(token, 180).await.unwrap().unwrap();
+	assert_eq!(run.id, p.admission);
+	common::pause_leased_question(&p.b, &mut run, token).await;
+	let path = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
+	let (status, held) =
+		p.aa.post_as(&p.token, &path, json!({"action":"pause"}))
+			.await;
+	assert_eq!(status, 200, "{held}");
+	assert_eq!(
+		p.run().await.causes.wait_detail(),
+		Some("authority withdrawn")
+	);
+	let (status, resumed) =
+		p.aa.post_as(&p.token, &path, json!({"action":"resume"}))
+			.await;
+	assert_eq!(status, 200, "{resumed}");
+	let (status, listed) =
+		p.aa.get_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-executions", p.task),
+		)
+		.await;
+	assert_eq!(status, 200, "{listed}");
+	for view in [&resumed, &listed[0]["execution"]] {
+		assert_eq!(view["control"], "ACTIVE", "{view}");
+		assert_eq!(view["wait_resolver"]["kind"], "human_request", "{view}");
+		assert_eq!(view["causes"]["current_wait"]["kind"], "person", "{view}");
+		assert!(!view.to_string().contains("authority withdrawn"));
+	}
+	let stored = p.run().await;
+	assert_eq!(stored.causes.wait_detail(), Some("Waiting for an answer"));
+	assert_eq!(
+		stored.stored_pending().unwrap(),
+		run.stored_pending().unwrap()
+	);
+	p.close().await;
+}
+
 /// The receiving Node starts a second Run while the first still holds its lease.
 #[rstest::rstest]
 #[tokio::test]
@@ -1983,6 +2029,51 @@ async fn remote_live_preview_reports_a_host_without_a_preview_domain(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn foreign_run_events_keep_the_executing_node(#[future(awt)] scoped_pair: Pair) {
+	let p = scoped_pair;
+	p.step().await;
+	p.step().await;
+	let events = aidash_server::database::test_root(async |outside| {
+		p.b.store
+			.events(outside, &TEST_FIXTURE, 0, None, 1000)
+			.await
+	})
+	.await
+	.unwrap();
+	let run_events: Vec<_> = events
+		.iter()
+		.filter(|event| event.thread_id.is_none() && event.data["run_id"] == json!(p.admission))
+		.collect();
+	assert!(
+		!run_events.is_empty(),
+		"remote inference writes Run events without a local Thread"
+	);
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	for event in run_events {
+		assert_eq!(event.node.as_ref(), Some(&node), "{}", event.kind);
+		assert_eq!(
+			event.cloud_event(p.b.config.deployment.as_str())["source"],
+			node_of(&p.b)
+		);
+	}
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let tenant_event = aidash_server::database::test_root(async |outside| {
+		p.b.store
+			.emit(outside, &scope, None, "tenant.fixture", json!({}))
+			.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(tenant_event.node, None);
+	assert_eq!(
+		tenant_event.cloud_event(p.b.config.deployment.as_str())["source"],
+		p.b.config.deployment.as_str()
+	);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn required_home_search_embeds_with_the_home_tenants_provider_credential(
 	#[with(true, false, false, false, false, true)]
 	#[future(awt)]
@@ -2492,6 +2583,19 @@ async fn slow_receiver_inspection_does_not_block_another_command_on_the_grant(
 	assert_eq!(first.1["id"], task);
 }
 
+/// A grant without Home semantic access must not disclose corpus changes.
+#[rstest::rstest]
+#[tokio::test]
+async fn home_describe_omits_the_corpus_digest_without_semantic_access(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let (status, body) = describe_from_receiver(&p).await;
+	assert_eq!(status, 200, "{body}");
+	assert!(body.get("corpus_digest").is_none(), "{body}");
+	p.close().await;
+}
+
 /// Step until the Run pauses, within a bound; returns the pausing Run.
 async fn step_until_paused(p: &Pair) -> aidash_server::domain::Run {
 	for _ in 0..5 {
@@ -2583,6 +2687,62 @@ async fn remote_run_retrieves_again_when_the_home_corpus_changed(
 		2,
 		"the new retrieval is reused"
 	);
+	p.close().await;
+}
+
+/// Issue #2135: the Receiver and the Home build the same query from the Task and
+/// the inputs each of them holds. The newest accepted input comes first, and the
+/// Home answers instead of refusing the operation as Forbidden.
+#[rstest::rstest]
+#[tokio::test]
+async fn accepted_inputs_lead_the_query_that_both_nodes_agree_on(
+	#[with(true)]
+	#[future(awt)]
+	scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.model.extra_tool_rounds.store(2, Ordering::Release);
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
+	let path = format!("/api/tasks/{}/remote-grants/{}/messages", p.task, p.grant);
+	let mut query = format!("{}\n{}", task.title, task.description);
+
+	p.step().await;
+	for (index, correction) in [
+		"Compare the falcon with the fern.",
+		"訂正: only the falcon matters.",
+	]
+	.into_iter()
+	.enumerate()
+	{
+		// Act: a person corrects the Run before its next retrieval.
+		let (status, body) =
+			p.aa.post_as(
+				&p.token,
+				&path,
+				json!({"id":Uuid::new_v4(),"content":correction}),
+			)
+			.await;
+		assert_eq!(status, 200, "{body}");
+		step_to_model_request(&p, index + 1).await;
+
+		// Assert: the Home embedded the shared query and its result reached the model.
+		query = format!("{correction}\n{query}");
+		let calls = p.semantic.as_ref().unwrap().requests.lock().await;
+		assert_eq!(calls.last().unwrap()["input"], json!(query));
+		drop(calls);
+		let memory = request_semantic_memory(&p, index + 1).await;
+		assert!(
+			memory.to_string().contains("ochre falcon"),
+			"request {index}: {memory}"
+		);
+		assert_eq!(remote_retrievals(&p).await, index as i64 + 1);
+	}
+	let run = p.run().await;
+	assert_eq!(run.control.as_str(), "ACTIVE", "{run:?}");
 	p.close().await;
 }
 
@@ -4184,6 +4344,91 @@ async fn receiver_ancestor_explicit_deny_is_a_policy_refusal(
 	p.close().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn review_receiver_missing_dependency_catalog_is_classified_and_audited(
+	#[future(awt)]
+	#[with(false, false, true)]
+	scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let authorization = aidash_server::authorization::Authorization {
+		pool: p.b.store.pool.clone(),
+	};
+	let model = EntityRef {
+		id: "model".into(),
+		version: "1.0.0".into(),
+	};
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&model,
+				1,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
+	let (status, body) = p.aa.post_as(&p.token, &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":Uuid::new_v4(),"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
+	assert_eq!(status, 403, "{body}");
+	assert!(body.to_string().contains("Catalog Approval"), "{body}");
+	let denied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM authorization_decisions WHERE decision->>'reason' = 'catalog_approval_missing' AND resource_id = 'model@1.0.0'").fetch_one(p.b.store.pool.fixture_driver()).await.unwrap();
+	assert!(denied > 0, "missing model approval must be audited");
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn receiver_owns_the_remote_executor_subject(
+	#[future(awt)]
+	#[with(false, false, true)]
+	scoped_pair: Pair,
+) {
+	let mut p = scoped_pair;
+	let executor = aidash_domain::agent_subject(&node_of(&p.b), "research", "1.0.0");
+	p.source_policy["subjects"]
+		.as_object_mut()
+		.unwrap()
+		.remove(&executor);
+	let authorization = aidash_server::authorization::Authorization {
+		pool: p.a.store.pool.clone(),
+	};
+	let revision = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap()
+	.revision;
+	authorization
+		.replace(
+			"acme",
+			revision,
+			serde_json::from_value(p.source_policy.clone()).unwrap(),
+			"deployment_administrator",
+		)
+		.await
+		.unwrap();
+	let grant = Uuid::new_v4();
+	let (status, body) = p.aa.post_as(&p.token, &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":grant,"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
+	assert_eq!(status, 200, "{body}");
+	// The source describes the grant by its sending chain, so activation starts
+	// remote work although the source policy does not know the executor.
+	let (status, activated) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-grants/{grant}/activate", p.task),
+			json!({}),
+		)
+		.await;
+	assert_eq!(status, 200, "{activated}");
+	p.close().await;
+}
+
 impl Pair {
 	/// Lists `task_delegate` and `agent_discover` on both Nodes (ADR 0139): the
 	/// Home's Federation Tool Request for the receiver and the receiver's
@@ -4348,6 +4593,134 @@ async fn a_remote_grant_run_hands_its_child_on_to_a_third_node_through_its_home(
 	.await
 	.unwrap();
 	assert_eq!(grants, 1);
+	p.close().await;
+}
+
+/// An inherited model is a fallback, not authority to overwrite a person's
+/// selection made after the original command lease has committed.
+#[cfg(feature = "test-support")]
+#[rstest::rstest]
+#[tokio::test]
+async fn onward_delegation_preserves_a_model_selected_after_the_command_lease(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.list_onward_tools().await;
+	let third =
+		p.a.config
+			.deployment
+			.node(common::second_node_in(p.a.store.pool.fixture_driver(), "acme").await);
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let research = crate::common::registry_entry(&p.a.registry, &tenant, "research", "1.0.0").await;
+	common::approve_agent_on(&p.a, "acme", &research, &third).await;
+	let run = p.run().await;
+	let inherited = run
+		.context
+		.binding_snapshot
+		.as_deref()
+		.unwrap()
+		.inherited_model()
+		.unwrap();
+	let mut selected = inherited.clone();
+	selected.reasoning_effort = Some(
+		if inherited.reasoning_effort == Some(aidash_domain::model::ReasoningEffort::Low) {
+			aidash_domain::model::ReasoningEffort::High
+		} else {
+			aidash_domain::model::ReasoningEffort::Low
+		},
+	);
+	assert_ne!(selected, inherited);
+	let home = Home::new(p.b.clone(), run);
+	let child = aidash_server::database::test_root(async |outside| {
+		home.create_task(
+			outside,
+			"model-race-child",
+			&NewTask {
+				task_model: None,
+				title: "Child with concurrent model selection".into(),
+				description: "Onward model selection race".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert!(child.task_model.is_none());
+	let agent = EntityRef {
+		id: "research".into(),
+		version: "1.0.0".into(),
+	};
+	let node = third.to_string();
+	let (entered, resume) = aidash_server::onward_model_regression::arm(child.id);
+	let delegate = aidash_server::database::test_root(async |outside| {
+		home.delegate_with_key(outside, "model-race", child.id, &node, &agent)
+			.await
+	});
+	let select = async {
+		tokio::time::timeout(std::time::Duration::from_secs(30), entered)
+			.await
+			.unwrap()
+			.unwrap();
+		// Commit a competing selection independently. A refused Generation
+		// assignment rolls back its selection and cannot model this race.
+		let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let changed = aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(child.id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("task_model"), Expr::value(json!(selected)))
+					.and_where(Expr::col("status").eq(Expr::value("OPEN")))
+					.and_where(Expr::col("task_model").is_null())
+					.and_where(Expr::col("id").eq(Expr::value(child.id)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(changed, 1);
+		let (current, status): (Option<Value>, String) =
+			sqlx::query_as("SELECT task_model, status::text FROM tasks WHERE id = $1")
+				.bind(child.id)
+				.fetch_one(p.a.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		assert_eq!(status, "OPEN");
+		assert_eq!(current, Some(json!(selected)));
+		resume.send(()).unwrap();
+	};
+	let (delegation, ()) = tokio::join!(delegate, select);
+	assert_eq!(delegation.unwrap().task_id, child.id);
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| home
+			.delegate_with_key(outside, "model-race", child.id, &node, &agent)
+			.await)
+		.await
+		.unwrap()
+		.task_id,
+		child.id
+	);
+	let current: Option<Value> = sqlx::query_scalar("SELECT task_model FROM tasks WHERE id = $1")
+		.bind(child.id)
+		.fetch_one(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let inspections: Vec<Value> = sqlx::query_scalar(
+		"SELECT inspection->'task_model' FROM authorization_remote_grants WHERE task_id = $1 AND node_id = $2",
+	).bind(child.id).bind(&node).fetch_all(p.a.store.pool.fixture_driver()).await.unwrap();
+	// This fixture's fixed-model Agent attests the Task selection, while its
+	// own model binding remains fixed. Check persisted selection and inspection.
+	assert_eq!(
+		(current, inspections),
+		(Some(json!(selected)), vec![json!(selected)])
+	);
 	p.close().await;
 }
 
@@ -14483,6 +14856,55 @@ async fn the_root_person_can_stop_a_remote_only_flow_without_node_administration
 	assert_eq!(p.run().await.control, aidash_domain::RunControl::Cancelled);
 	p.step().await;
 	assert_eq!(p.run().await.phase(), aidash_domain::RunPhase::Cancelled);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn cross_node_run_pins_another_node_role_prompt_when_enabled(
+	#[with(false, false, false, false, false, false, false, true, true)]
+	#[future(awt)]
+	scoped_pair: Pair,
+) {
+	use aidash_domain::role_prompts::{Pinned, Position, Requester};
+
+	let p = scoped_pair;
+	p.b.store.set_role_prompts(true);
+	let first = p.run().await;
+	let (status, task) = p.aa.post_as(
+		&p.token,
+		&format!("/api/threads/{}/tasks", first.thread_id),
+		json!({"title":"Cross-node role","description":"Verify AnotherNode role prompt","parent_id":p.task}),
+	)
+	.await;
+	assert_eq!(status, 200, "{task}");
+	let task: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
+	let grant = Uuid::new_v4();
+	let (status, prepared) = p.aa.post_as(
+		&p.token,
+		&format!("/api/tasks/{task}/remote-grants"),
+		json!({"id":grant,"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300,"semantic":{"mode":"disabled"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{prepared}");
+	let (status, activation) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{task}/remote-grants/{grant}/activate"),
+			json!({}),
+		)
+		.await;
+	assert_eq!(status, 200, "{activation}");
+	let second: Uuid = serde_json::from_value(activation["admission_id"].clone()).unwrap();
+	let started = aidash_server::database::test_root(async |outside| {
+		p.b.store.run(outside, &TEST_FIXTURE, second).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		started.context.role_prompt,
+		Some(Pinned::new(Requester::AnotherNode, Position::Direct))
+	);
 	p.close().await;
 }
 

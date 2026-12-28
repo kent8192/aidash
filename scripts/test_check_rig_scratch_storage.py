@@ -73,12 +73,42 @@ class CheckRigScratchStorageTest(unittest.TestCase):
         self.assertEqual(claim['spec']['resources']['requests']['storage'], str(1 << 30))
         self.assertTrue(cluster.deleted)
 
+    def test_a_refused_node_is_reported_before_any_probe(self):
+        cluster = FakeCluster(status={'state': 'refused', 'boot_id': 'boot-1',
+                                      'reason': 'backing file /var/lib/more.img is missing'})
+        with self.assertRaisesRegex(CHECK.Refused, 'more.img is missing'):
+            CHECK.check(cluster.rig(), self.health())
+        self.assertFalse(any('create' in call for call in cluster.calls))
+
+    def test_a_status_from_an_earlier_boot_is_not_trusted(self):
+        cluster = FakeCluster(status={'state': 'verified', 'boot_id': 'boot-0'})
+        with self.assertRaisesRegex(CHECK.Refused, 'earlier boot'):
+            CHECK.check(cluster.rig(), self.health())
+
     def test_an_unbound_claim_fails_after_120_seconds_and_is_deleted(self):
         cluster = FakeCluster(bind=False)
         with self.assertRaisesRegex(CHECK.Refused, 'within 120 s'):
             CHECK.check(cluster.rig(), self.health())
         self.assertGreaterEqual(cluster.now, 120)
         self.assertTrue(cluster.deleted)
+
+    def test_a_failed_write_is_refused(self):
+        cluster = FakeCluster(log='mismatch')
+        with self.assertRaisesRegex(CHECK.Refused, '16 MiB write probe failed: mismatch'):
+            CHECK.check(cluster.rig(), self.health())
+
+    def test_a_volume_that_is_never_released_is_refused(self):
+        cluster = FakeCluster(release=False)
+        with self.assertRaisesRegex(CHECK.Refused, 'pv-1 was not released within 120 s'):
+            CHECK.check(cluster.rig(), self.health())
+
+    def test_the_runner_must_have_admitted_execution_pods_recently(self):
+        with self.assertRaisesRegex(CHECK.Refused, 'has not admitted'):
+            CHECK.check(FakeCluster().rig(), self.health(verified=False))
+        cluster = FakeCluster()
+        with self.assertRaisesRegex(CHECK.Refused, 'older than 120 s'):
+            CHECK.check(cluster.rig(), self.health(age=600))
+        self.assertFalse(any('create' in call for call in cluster.calls))
 
 
 if __name__ == '__main__':

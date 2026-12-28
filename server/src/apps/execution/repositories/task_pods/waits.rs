@@ -981,3 +981,223 @@ fn describe_with_live(
 		}
 	)
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn pod(task: Uuid, layer: Uuid, state: &str) -> TaskPod {
+		TaskPod::build()
+			.id(Uuid::new_v4())
+			.tenant("acme".to_owned())
+			.scratch_space_id(Uuid::nil())
+			.layer_id(Some(layer))
+			.task_id(Some(task))
+			.generation(1)
+			.state(state.to_owned())
+			.image("image".to_owned())
+			.cpu_millis(1000)
+			.memory_bytes(2 << 30)
+			.storage_bytes(20 << 30)
+			.start_cpu_millis(Some(250))
+			.floor_cpu_millis(None)
+			.start_memory_bytes(Some(512 << 20))
+			.floor_memory_bytes(None)
+			.reservation_cpu_millis(Some(250))
+			.reservation_memory_bytes(Some(512 << 20))
+			.ready_since(None)
+			.base_update(None)
+			.placement_backoff_ms(0)
+			.next_placement_at(None)
+			.lease_expires_at(None)
+			.last_active_at(Utc::now())
+			.uid(None)
+			.node(None)
+			.ready(false)
+			.stop_at(None)
+			.retiring(reinhardt::db::orm::Json(serde_json::json!([])))
+			.ensured_at(None)
+			.finish()
+	}
+
+	#[test]
+	fn the_reason_says_what_each_holder_is_doing_and_which_layers_were_not_saved() {
+		let (paused, lost, stuck) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+		let card = Uuid::new_v4();
+		let (paused_layer, lost_layer, stuck_layer) =
+			(Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+		let pods = [
+			pod(paused, paused_layer, "stopped"),
+			pod(lost, lost_layer, "lost"),
+			pod(stuck, stuck_layer, "stopped"),
+		];
+		let since = DateTime::parse_from_rfc3339("2026-12-08T08:21:00Z")
+			.unwrap()
+			.with_timezone(&Utc);
+		let details = HashMap::from([(
+			paused,
+			Detail {
+				status: "RUNNING".into(),
+				thread: card,
+				run: Some(("PAUSED".into(), since)),
+			},
+		)]);
+		let settings = ExecutionPodSettings {
+			fallback_images: Vec::new(),
+			command_slots: 8,
+			scratch_space_id: Uuid::nil().to_string(),
+			image: "image".into(),
+			cpu: 8,
+			cpu_millis: None,
+			task_capacity: Some(PodCapacity {
+				cpu_millis: 1000,
+				memory_bytes: 2 << 30,
+				storage_bytes: 20 << 30,
+			}),
+			task_reservation: Default::default(),
+			memory_bytes: 16 << 30,
+			capacity_bytes: 40 << 30,
+			docker_enabled: false,
+			tenant_id: None,
+		};
+		let reason = describe_with_live(
+			&pods,
+			Uuid::new_v4(),
+			&settings,
+			&details,
+			&HashMap::from([
+				(lost_layer, None),
+				(
+					stuck_layer,
+					Some("its volume is missing and its saved copies are being checked".to_owned()),
+				),
+			]),
+			&HashSet::new(),
+		);
+		assert!(
+			reason.contains(&format!(
+				"Task {}… (Card /collaboration?channel={card}): 20.0 GiB (Task running, Run paused since 08:21 UTC, Pod stopped)",
+				&paused.to_string()[..8]
+			)),
+			"{reason}"
+		);
+		assert!(
+			reason.contains(&format!(
+				"Task {}…: 20.0 GiB (could not be saved — discarding frees 20.0 GiB)",
+				&lost.to_string()[..8]
+			)),
+			"{reason}"
+		);
+		assert!(
+			reason.contains(&format!(
+				"Task {}…: 20.0 GiB (preservation blocked: its volume is missing and its saved copies are being checked — discarding frees 20.0 GiB)",
+				&stuck.to_string()[..8]
+			)),
+			"{reason}"
+		);
+		assert!(reason.contains("Scratch Space page"), "{reason}");
+	}
+
+	#[test]
+	fn gib_keeps_one_decimal() {
+		assert_eq!(super::gib(20 << 30), "20.0 GiB");
+		assert_eq!(super::gib((14 << 30) + (1 << 29)), "14.5 GiB");
+	}
+
+	#[test]
+	fn describe_with_live_reports_live_holder_with_reservation_and_lost_retirement() {
+		let blocker = Uuid::new_v4();
+		let waiter = Uuid::new_v4();
+		let card = Uuid::new_v4();
+		let mut blocker_pod = pod(blocker, Uuid::new_v4(), "running");
+		blocker_pod.start_cpu_millis = Some(1000);
+		blocker_pod.start_memory_bytes = Some(2 << 30);
+		blocker_pod.storage_bytes = 20 << 30;
+		let details = HashMap::from([(
+			blocker,
+			Detail {
+				status: "WAITING".into(),
+				thread: card,
+				run: None,
+			},
+		)]);
+		let settings = ExecutionPodSettings {
+			fallback_images: Vec::new(),
+			command_slots: 8,
+			scratch_space_id: Uuid::nil().to_string(),
+			image: "image".into(),
+			cpu: 1,
+			cpu_millis: None,
+			task_capacity: Some(PodCapacity {
+				cpu_millis: 1000,
+				memory_bytes: 2 << 30,
+				storage_bytes: 20 << 30,
+			}),
+			task_reservation: aidash_domain::scratch::execution_pod::TaskPodReservation {
+				start_cpu_millis: 500,
+				floor_cpu_millis: 250,
+				start_memory_bytes: 1 << 30,
+				floor_memory_bytes: 512 << 20,
+			},
+			memory_bytes: 2 << 30,
+			capacity_bytes: 40 << 30,
+			docker_enabled: false,
+			tenant_id: Some("acme".into()),
+		};
+		let reason = describe_with_live(
+			&[blocker_pod],
+			waiter,
+			&settings,
+			&details,
+			&HashMap::new(),
+			&HashSet::from([blocker]),
+		);
+		assert!(
+			reason.contains("CPU 0 mCPU free of 1000, 500 needed"),
+			"{reason}"
+		);
+		assert!(reason.contains("live process prevents release"), "{reason}");
+
+		// A lost Pod whose end was not proved still holds its reservation.
+		let mut lost_own = pod(waiter, Uuid::new_v4(), "lost");
+		lost_own.generation = 2;
+		lost_own.retiring = reinhardt::db::orm::Json(
+			serde_json::json!([{"generation": 1, "uid": null, "node": null}]),
+		);
+		let retiring = describe_with_live(
+			&[lost_own],
+			waiter,
+			&settings,
+			&HashMap::new(),
+			&HashMap::new(),
+			&HashSet::new(),
+		);
+		assert!(
+			retiring.contains("waiting for its lost Pod to retire"),
+			"{retiring}"
+		);
+	}
+
+	#[test]
+	fn storage_wait_kind_holds_but_does_not_block_placement() {
+		assert_eq!(
+			WaitKind::parse(WaitKind::Storage.as_str()),
+			WaitKind::Storage
+		);
+		assert!(WaitKind::Storage.holds());
+		assert!(!kind_blocks_placement(WaitKind::Storage, false));
+		assert!(!kind_blocks_placement(WaitKind::Storage, true));
+		assert!(preserves_existing_on_report(
+			WaitKind::Storage,
+			WaitKind::Unschedulable
+		));
+		assert!(preserves_existing_on_report(
+			WaitKind::Storage,
+			WaitKind::Backoff
+		));
+		assert!(!preserves_existing_on_report(
+			WaitKind::Storage,
+			WaitKind::Evicted
+		));
+	}
+}

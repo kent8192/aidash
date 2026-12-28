@@ -38,6 +38,22 @@ def run_aggregate(results, *, mode="full", required_jobs=None, develop_desktop_c
 
 
 class CancellableAggregateTests(unittest.TestCase):
+    def test_guard_is_cancellable_and_never_skips_lightweight_or_retarget_runs(self):
+        # always() stays true after cancellation; skipping CI Success counts as
+        # passing in GitHub Rulesets, so lightweight runs MUST run and fail,
+        # while metadata-only PR edits skip under a distinct non-required name.
+        guard_line = re.search(r"^    if:\s*(.+)$", JOB, re.MULTILINE)
+        self.assertIsNotNone(guard_line, "Expected single-line guard on success job")
+        self.assertEqual(
+            guard_line.group(1).strip(),
+            "${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base == null) }}",
+        )
+        self.assertNotIn("always()", guard_line.group(1))
+
+        name_line = re.search(r"^    name:\s*(.+)$", JOB, re.MULTILINE)
+        self.assertIsNotNone(name_line)
+        self.assertIn("'CI No-op (metadata edit)'", name_line.group(1))
+        self.assertIn("'CI Success'", name_line.group(1))
 
     def test_lightweight_mode_fails_ci_success_explicitly(self):
         completed = run_aggregate(
@@ -47,6 +63,17 @@ class CancellableAggregateTests(unittest.TestCase):
         )
         self.assertNotEqual(completed.returncode, 0)
         self.assertIn("Lightweight PR checks ran", completed.stderr)
+
+    def test_every_successful_prerequisite_keeps_the_aggregate_green(self):
+        completed = run_aggregate({"lint": "success", "rust-tests": "success"})
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_any_unsuccessful_prerequisite_fails_the_aggregate(self):
+        for result in ("failure", "cancelled", "skipped"):
+            with self.subTest(result=result):
+                completed = run_aggregate({"lint": "success", "rust-tests": result})
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn(f"{{'rust-tests': '{result}'}}", completed.stderr)
 
     def test_scoped_mode_requires_exact_required_jobs_and_rejects_unplanned_skips(self):
         ok = run_aggregate(
@@ -77,6 +104,24 @@ class CancellableAggregateTests(unittest.TestCase):
 
 
 class WorkflowInvariantsTests(unittest.TestCase):
+    def test_ci_scope_full_jobs_match_ci_success_needs(self):
+        needs_block = re.search(r"needs:\n\s*\[(.*?)\]", JOB, re.DOTALL).group(1)
+        success_needs = [item.strip() for item in needs_block.split(",") if item.strip()]
+        expected = ["scope", "desktop", *ci_scope.ALL_FULL_JOBS]
+        self.assertEqual(set(success_needs), set(expected))
+
+    def test_pr_workflows_schedule_base_edits_and_isolate_metadata_edits(self):
+        for name, active_prefix, noop_prefix in (
+            ("ci.yml", "ci-pr-{0}", "ci-pr-noop-{0}"),
+            ("desktop.yml", "desktop-pr-{0}", "desktop-pr-noop-{0}"),
+        ):
+            text = (WORKFLOWS / name).read_text()
+            self.assertIn("types: [opened, synchronize, reopened, ready_for_review, edited]", text, name)
+            self.assertNotIn("closed", re.search(r"pull_request:\n\s*types:\s*\[([^\]]+)\]", text).group(1), name)
+            self.assertIn(f"format('{active_prefix}', github.event.pull_request.number)", text, name)
+            self.assertIn(f"format('{noop_prefix}', github.run_id)", text, name)
+            self.assertIn("github.event.action == 'edited' && github.event.changes.base == null", text, name)
+            self.assertIn("cancel-in-progress: true", text, name)
 
     def _run_lifecycle_script(
         self, script: str, *, live_pr: dict, runs: list[dict], extra_env: dict,
@@ -398,6 +443,76 @@ else:
             with self.subTest(changes=changes):
                 args = dict(live_pr=merged, runs=[run], branch_prs=[merged], extra_env=env)
                 self.assertEqual(self._run_lifecycle_script(script, **{**args, **changes}), [])
+
+    def test_pr_lifecycle_uses_actual_retarget_webhook_shape(self):
+        lifecycle = (WORKFLOWS / "pr-lifecycle.yml").read_text()
+        # Payload shape used by GitHub's pull_request.edited event:
+        # https://github.com/octokit/webhooks/blob/main/payload-types/schema.d.ts
+        event = {"changes": {"base": {"ref": {"from": "feat/parent"}, "sha": {"from": "1" * 40}}}}
+        expression = re.search(r"OLD_BASE_REF:\s*\$\{\{ github\.event\.([^ ]+) \|\| '' \}\}", lifecycle).group(1)
+        value = event
+        for component in expression.split("."):
+            value = value.get(component, {})
+        self.assertEqual(value, "feat/parent")
+
+    def test_server_build_jobs_enforce_swap_post_cache_verify_serial_codegen_and_durable_artifacts(self):
+        for name in ("ci.yml", "desktop.yml", "rust-partition.yml"):
+            text = (WORKFLOWS / name).read_text()
+            self.assertIn("setup-ci-swap.sh", text, name)
+            self.assertIn('CARGO_BUILD_JOBS: "1"', text, name)
+        self.assertNotIn("retention-days: 1", CI_TEXT)
+        self.assertIn("restore-server-release.sh", CI_TEXT)
+        self.assertIn("restore-rust-partition.sh", (WORKFLOWS / "rust-partition.yml").read_text())
+
+        # Every job in ci.yml and desktop.yml that admits swap AND restores
+        # Swatinem/rust-cache must re-verify swap and disk reserve after cache
+        # restore and before Cargo compilation.
+        for wf_name in ("ci.yml", "desktop.yml"):
+            wf_text = (WORKFLOWS / wf_name).read_text()
+            job_blocks = re.findall(r"^  ([a-z0-9_-]+):\n((?:    .*\n|\n)+)", wf_text, re.MULTILINE)
+            checked = 0
+            for job_id, body in job_blocks:
+                if "setup-ci-swap.sh" in body and "Swatinem/rust-cache@" in body:
+                    checked += 1
+                    cache_pos = body.index("Swatinem/rust-cache@")
+                    verify_pos = body.find("setup-ci-swap.sh --verify", cache_pos)
+                    self.assertGreater(
+                        verify_pos,
+                        cache_pos,
+                        f"{wf_name}:{job_id} must run setup-ci-swap.sh --verify after Swatinem/rust-cache",
+                    )
+                    compile_markers = [
+                        body.find(marker, cache_pos)
+                        for marker in ("cargo ", "measure-server-rustc.py", "npm run build", "npm run generate:api")
+                        if body.find(marker, cache_pos) != -1
+                    ]
+                    self.assertTrue(compile_markers, f"{wf_name}:{job_id} expected compile step after cache")
+                    self.assertLess(
+                        verify_pos,
+                        min(compile_markers),
+                        f"{wf_name}:{job_id} must verify post-cache reserve before compiling",
+                    )
+            self.assertGreater(checked, 0, wf_name)
+
+    def test_all_external_action_pins_use_full_40_hex_commit_shas(self):
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            text = path.read_text()
+            for match in re.finditer(r"uses:\s*([^\s#]+)", text):
+                ref = match.group(1)
+                if ref.startswith("./"):
+                    continue
+                self.assertIn("@", ref, f"{path.name}: {ref}")
+                sha = ref.split("@", 1)[1]
+                self.assertRegex(sha, r"^[0-9a-f]{40}$", f"{path.name}: invalid pinned SHA in {ref}")
+
+    def test_deployment_notifications_isolates_manual_dispatch_and_gcp_production_keeps_none(self):
+        notif = (WORKFLOWS / "deployment-notifications.yml").read_text()
+        self.assertIn("github.event_name == 'workflow_dispatch'", notif)
+        self.assertIn("deployment-notifications-manual-{0}", notif)
+        self.assertIn("'deployment-notifications'", notif)
+        self.assertIn("cancel-in-progress: false", notif)
+        prod = (WORKFLOWS / "gcp-production.yml").read_text()
+        self.assertNotIn("\nconcurrency:\n", prod)
 
 
 if __name__ == "__main__":

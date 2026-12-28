@@ -633,3 +633,26 @@ pub(super) fn route_refusal(reason: team::ReplyRefusal) -> Refusal {
 		| team::ReplyRefusal::Ambiguous => invalid(reason.message()),
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	#[test]
+	fn reply_refusals_preserve_their_class() {
+		use team::{PieceOrigin::*, ReplyRefusal::*, resolve_reply};
+		let ask = Ask {
+			asker: "a",
+			thread: Some("t"),
+			request_id: Some("k"),
+		};
+		assert_eq!(resolve_reply(None, []), Err(Stale));
+		assert_eq!(resolve_reply(Some("stale"), [ask, Handoff]), Err(Unknown));
+		assert_eq!(resolve_reply(None, [ask, Handoff]), Err(Ambiguous));
+		assert_eq!(resolve_reply(Some("k"), [ask, ask, Handoff]), Ok(()));
+		assert_eq!(route_refusal(Stale), Refusal::StaleHolder);
+		for reason in [Unknown, Unkeyed, Ambiguous] {
+			let expected = invalid(reason.message());
+			assert_eq!(route_refusal(reason), expected);
+		}
+	}
+}

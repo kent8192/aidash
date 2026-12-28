@@ -490,3 +490,29 @@ async fn settle(
 	)
 	.await
 }
+
+#[cfg(test)]
+mod tests {
+	use super::parse;
+
+	#[test]
+	fn continuation_requires_a_boolean_and_a_nonempty_reason() {
+		assert!(
+			parse(r#"{"continues":true,"reason":"It asks for a correction."}"#)
+				.unwrap()
+				.continues
+		);
+		assert!(
+			!parse(r#"{"continues":false,"reason":"Different topic."}"#)
+				.unwrap()
+				.continues
+		);
+		for malformed in [
+			r#"{"continues":"yes","reason":"OK"}"#,
+			r#"{"continues":false,"reason":" "}"#,
+			"call a tool",
+		] {
+			assert!(parse(malformed).is_none());
+		}
+	}
+}

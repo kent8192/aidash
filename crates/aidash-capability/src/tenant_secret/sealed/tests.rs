@@ -60,3 +60,24 @@ fn refuses_every_payload_that_is_not_exactly_a_sealed_secret() {
 		assert!(open(bytes).is_err(), "{bytes:?}");
 	}
 }
+
+#[test]
+fn sealing_invalid_hosts_is_refused_without_a_payload() {
+	let too_many: Vec<String> = (0..=MAX_HOSTS)
+		.map(|index| format!("h{index}.example"))
+		.collect();
+	for invalid in [
+		hosts(&[]),
+		too_many,
+		hosts(&["https://api.example.com"]),
+		hosts(&["api.example.com:443"]),
+	] {
+		assert!(seal(&invalid, "canary-value").is_err(), "{invalid:?}");
+	}
+}
+
+#[test]
+fn the_error_never_mentions_a_value() {
+	assert!(!SealedError.to_string().contains("canary"));
+	assert_eq!(MAX_HOSTS, 16);
+}

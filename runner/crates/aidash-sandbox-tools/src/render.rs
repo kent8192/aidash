@@ -220,3 +220,11 @@ async fn pdf(path: &Path, page: i64, out: &Path, text: bool, seconds: u64) -> Re
 		_ => Ok(json!({"state":"malformed","page_count":pages})),
 	}
 }
+
+#[test]
+fn bounds_resolution_and_accepts_missing_page_size() {
+	assert_eq!(resolution("Page    1 size: 7200 x 200 pts"), 40);
+	assert_eq!(resolution("Page    2 size: 200 x 200 pts"), 150);
+	assert_eq!(resolution("Page    3 size: 200 x 999999 pts"), 1);
+	assert_eq!(resolution(""), 150);
+}

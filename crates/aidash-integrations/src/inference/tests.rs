@@ -117,6 +117,22 @@ fn closing_replay_reuses_legacy_prefixes_only_when_reasoning_and_compression_mat
 	}
 }
 
+#[rstest::rstest]
+#[case("none", json!({"enabled": false}))]
+#[case("medium", json!({"effort": "medium"}))]
+fn openrouter_reasoning_request_shape(#[case] effort: &str, #[case] expected: Value) {
+	let config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","model_id":"fixture","endpoint":"https://openrouter.ai/api/v1","context_window":62000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{},"reasoning_effort":effort})).unwrap();
+	let body = request_body(
+		&config,
+		&ModelRequest::default(),
+		vec![],
+		None,
+		None,
+		Default::default(),
+	);
+	assert_eq!(body["reasoning"], expected);
+}
+
 fn body_for(provider: &str, effort: &str) -> Value {
 	let config: ModelConfig = serde_json::from_value(json!({"provider":provider,"model_id":"openai/gpt-6","endpoint":"https://openrouter.ai/api/v1","context_window":62000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{},"reasoning_effort":effort,"cache_mode":"none"})).unwrap();
 	let request = ModelRequest {
@@ -272,6 +288,27 @@ fn broken_tool_arguments_are_rejected_calls(#[case] arguments: &str, #[case] err
 	assert_eq!(result.tool_calls[1].arguments, json!({"q":"Rust"}));
 }
 #[rstest::rstest]
+fn missing_tool_arguments_still_fail_the_model_call() {
+	assert!(
+		parse(
+			json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[
+				{"id":"one","function":{"name":"search"}}
+			]}}]})
+		)
+		.is_err()
+	);
+}
+#[rstest::rstest]
+fn whitespace_only_tool_call_content_is_not_a_thread_message() {
+	let result = parse(json!({"choices":[{"finish_reason":"tool_calls","message":{"content":" \n\t ","tool_calls":[{"id":"one","function":{"name":"search","arguments":"{}"}}]}}]})).unwrap();
+	assert!(result.text.is_empty());
+	assert_eq!(result.tool_calls.len(), 1);
+	assert!(
+		parse(json!({"choices":[{"finish_reason":"stop","message":{"content":" \n\t "}}]}))
+			.is_err()
+	);
+}
+#[rstest::rstest]
 fn a_truncated_response_keeps_text_and_usage_without_exposing_tool_calls() {
 	let error = parse(json!({
 		"choices":[{"finish_reason":"length","message":{"content":"partial","tool_calls":[{"id":"unfinished","function":{"name":"write","arguments":"{"}}]}}],
@@ -289,6 +326,28 @@ fn a_truncated_response_keeps_text_and_usage_without_exposing_tool_calls() {
 	));
 }
 #[rstest::rstest]
+fn token_metrics_count_terminal_responses_but_not_failures() {
+	let truncated = parse(json!({
+		"choices":[{"finish_reason":"length","message":{"content":"partial"}}],
+		"usage":{"prompt_tokens":1200,"completion_tokens":256}
+	}));
+	let usage = billed_usage(&truncated).unwrap();
+	assert_eq!((usage.input_tokens, usage.output_tokens), (1200, 256));
+	let failed = parse(json!({"choices":[]}));
+	assert!(billed_usage(&failed).is_none());
+}
+#[rstest::rstest]
+#[case::length("length", Failure::OutputTruncated)]
+#[case::content_filter("content_filter", Failure::Refused)]
+fn truncated_or_filtered_output_never_yields_tool_calls(
+	#[case] finish_reason: &str,
+	#[case] expected: Failure,
+) {
+	let result = parse(json!({"choices":[{"finish_reason":finish_reason,"message":{
+		"tool_calls":[{"id":"one","function":{"name":"search","arguments":"{}"}}]}}]}));
+	assert!(matches!(result, Err(Error::TerminalResponse(actual, _)) if actual == expected));
+}
+#[rstest::rstest]
 #[case::stop("stop")]
 #[case::tool_calls("tool_calls")]
 fn a_refusal_is_typed_whatever_the_finish_reason(#[case] finish_reason: &str) {
@@ -298,6 +357,13 @@ fn a_refusal_is_typed_whatever_the_finish_reason(#[case] finish_reason: &str) {
 	assert!(matches!(
 		result,
 		Err(Error::TerminalResponse(Failure::Refused, _))
+	));
+}
+#[rstest::rstest]
+fn other_unexpected_finish_reasons_remain_external() {
+	assert!(matches!(
+		parse(json!({"choices":[{"finish_reason":"error","message":{"content":"x"}}]})),
+		Err(Error::Upstream(_))
 	));
 }
 #[rstest::rstest]
@@ -315,6 +381,20 @@ fn provider_proven_overflow_is_typed(#[case] status: u16, #[case] body: Value) {
 		));
 	}
 }
+/// The Credential Broker relays only the classification, so OpenRouter's
+/// canonical type must classify there without relying on provider prose.
+#[rstest::rstest]
+#[case::context(400, "context_length_exceeded", Some("provider_context_overflow"))]
+#[case::payload(413, "payload_too_large", Some("provider_payload_too_large"))]
+#[case::other(400, "invalid_request", None)]
+fn broker_classifies_openrouter_typed_refusals(
+	#[case] status: u16,
+	#[case] kind: &str,
+	#[case] expected: Option<&str>,
+) {
+	let body = json!({"error":{"code":status,"message":"Provider returned error","metadata":{"error_type":kind}}});
+	assert_eq!(input_rejection_code(status, Some(&body)), expected);
+}
 /// The model a rejected call was sent to, with or without a Provider Credential.
 fn rejecting_model(byok: bool) -> ModelConfig {
 	let mut config = json!({"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1","context_window":100000,"provider_max_output_tokens":1000,"modalities":["text"],"cost":{}});
@@ -322,6 +402,27 @@ fn rejecting_model(byok: bool) -> ModelConfig {
 		config["provider_credential"] = json!("openrouter");
 	}
 	serde_json::from_value(config).unwrap()
+}
+#[rstest::rstest]
+#[case::media(413, Some(json!({"error":{"message":"Audio exceeds the provider limit"}})), "Audio exceeds the provider limit")]
+#[case::entity(413, Some(json!({"error":{"message":"Request Entity Too Large"}})), "Request Entity Too Large")]
+#[case::unreadable(413, None, "HTTP 413")]
+#[case::file_size(400, Some(json!({"error":{"message":"Image file size exceeds the maximum allowed size of 20 MB"}})), "Image file size exceeds the maximum allowed size of 20 MB")]
+fn a_provider_size_refusal_names_the_provider_model_and_message(
+	#[case] status: u16,
+	#[case] body: Option<Value>,
+	#[case] message: &str,
+) {
+	// #1168 decision 12: nothing is checked beforehand, so the provider's
+	// own refusal says what was too large.
+	let error = rejection(status, body.as_ref(), &rejecting_model(false));
+	let expected = format!(
+		"provider_input_too_large: openrouter refused the input to vendor/model as too large: {message}"
+	);
+	assert!(
+		matches!(&error, Error::ProviderInputTooLarge { status: actual, reason } if *actual == status && *reason == expected),
+		"{error:?}"
+	);
 }
 #[rstest::rstest]
 #[case::invalid(400, Some(json!({"error":{"message":"Invalid tool schema: secret detail"}})))]
@@ -715,6 +816,76 @@ mod exact_routes {
 		assert_eq!(calls, 0);
 	}
 
+	#[tokio::test]
+	async fn expired_pin_and_unapproved_media_report_both_before_discovery() {
+		let (error, calls) = refusal_fixture(
+			Some(("fixture/us", -7200, -3600)),
+			vec![],
+			vec![],
+			vec![],
+			true,
+		)
+		.await;
+		let message = error.to_string();
+		let expired = message.find("approval evidence has expired").unwrap();
+		let media = message
+			.find("media formats not approved: image/png")
+			.unwrap();
+		assert!(expired < media, "{message}");
+		assert_eq!(calls, 0);
+	}
+
+	#[tokio::test]
+	async fn pinned_route_reports_all_catalog_reasons_in_order() {
+		let (error, calls) = refusal_fixture(
+			Some(("google-vertex/global", -60, 3600)),
+			vec![],
+			vec![
+				("google-vertex/global/priority", 1),
+				("google-vertex/global", 1),
+			],
+			vec![],
+			false,
+		)
+		.await;
+		let message = error.to_string();
+		let tags = message
+			.find("sub-tags exist: google-vertex/global/priority")
+			.unwrap();
+		assert!(!message.contains("context too long"));
+		let zdr = message.find("zero data retention").unwrap();
+		assert!(tags < zdr, "{message}");
+
+		assert!(message.contains("leaf tag"));
+		assert_eq!(calls, 2);
+	}
+
+	#[tokio::test]
+	async fn media_route_refusals_name_each_candidate_and_skip_unneeded_discovery() {
+		let (error, calls) = refusal_fixture(
+			None,
+			vec![
+				("fixture/expired", vec!["image/png"], -7200, -3600),
+				("fixture/wrong-format", vec!["image/jpeg"], -60, 3600),
+			],
+			vec![],
+			vec![],
+			true,
+		)
+		.await;
+		let message = error.to_string();
+		assert!(matches!(error, Error::MediaRouteUnavailable { .. }));
+		assert!(
+			message.contains("fixture/expired: approval evidence has expired"),
+			"{message}"
+		);
+		assert!(
+			message.contains("fixture/wrong-format: media formats not approved: image/png"),
+			"{message}"
+		);
+		assert_eq!(calls, 0);
+	}
+
 	/// Discovery may take seconds; evidence that lapses meanwhile must not
 	/// authorize the route even though both catalogs accept it.
 	#[tokio::test]
@@ -797,6 +968,32 @@ mod exact_routes {
 		);
 		assert_eq!(calls.load(Ordering::SeqCst), 2);
 	}
+
+	#[tokio::test]
+	async fn media_refusals_combine_evidence_and_catalog_failures() {
+		let (error, calls) = refusal_fixture(
+			None,
+			vec![
+				("fixture/expired", vec!["image/png"], -7200, -3600),
+				("fixture/missing", vec!["image/png"], -60, 3600),
+			],
+			vec![],
+			vec![],
+			true,
+		)
+		.await;
+		let message = error.to_string();
+		assert!(
+			message.contains("fixture/expired: approval evidence has expired"),
+			"{message}"
+		);
+		assert!(
+			message.contains("fixture/missing: endpoint missing"),
+			"{message}"
+		);
+		assert!(message.contains("zero data retention"));
+		assert_eq!(calls, 2);
+	}
 }
 
 #[rstest::rstest]
@@ -865,6 +1062,14 @@ fn openrouter_usage_keeps_unknown_fields_absent(
 		),
 		legacy
 	);
+}
+
+#[rstest::rstest]
+fn missing_usage_object_is_unknown() {
+	let result =
+		parse(json!({"choices":[{"finish_reason":"stop","message":{"content":"done"}}]})).unwrap();
+	assert_eq!(result.reported, ReportedUsage::default());
+	assert!(!result.usage_complete);
 }
 
 /// Costs keep their raw decimal text: rounding through `f64` first would turn
@@ -1130,6 +1335,83 @@ mod cache_salt {
 
 	#[rstest::rstest]
 	#[tokio::test]
+	async fn standalone_requests_are_sent_without_a_salt() {
+		let mut upstream = Upstream::start().await;
+		let request = standalone();
+		for keys in [Some(keys()), None] {
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					upstream
+						.provider(keys)
+						.infer(
+							outside,
+							request.clone(),
+							&aidash_application::ports::NoProgress,
+						)
+						.await
+				},
+			))
+			.await
+			.unwrap();
+		}
+		let bodies = upstream.bodies();
+		assert_eq!(bodies.len(), 2);
+		for body in &bodies {
+			assert_eq!(body["messages"], request.input_body()["messages"]);
+			assert_eq!(system(body), "Shared instructions");
+		}
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn native_requests_start_system_with_the_tenant_salt() {
+		let mut upstream = Upstream::start().await;
+		let request = native(scope("tenant-a", 1));
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				upstream
+					.provider(Some(keys()))
+					.infer(
+						outside,
+						request.clone(),
+						&aidash_application::ports::NoProgress,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		let bodies = upstream.bodies();
+		let body = &bodies[0];
+		// The ADR 0016 derivation: HMAC-SHA256(key secret, Tenant id), 128 bits.
+		use hmac::Mac as _;
+		let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(SECRET_ONE.as_bytes()).unwrap();
+		mac.update(b"tenant-a");
+		let digest = mac.finalize().into_bytes();
+		let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+		assert_eq!(
+			system(body),
+			format!("aidash-cache-scope:v1:{hex}\nShared instructions")
+		);
+		let line = first_line(body);
+		let digest = line
+			.strip_prefix("aidash-cache-scope:v1:")
+			.and_then(|rest| rest.strip_suffix('\n'))
+			.unwrap();
+		assert_eq!(digest.len(), 32);
+		assert!(
+			digest
+				.bytes()
+				.all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+		);
+		// Only `system` changes; the user parts and tools are the request's own.
+		assert_eq!(body["messages"][1], request.input_body()["messages"][1]);
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
 	async fn salts_separate_tenants_and_key_versions_but_repeat_for_the_same_scope() {
 		let mut upstream = Upstream::start().await;
 		let provider = upstream.provider(Some(keys()));
@@ -1257,6 +1539,176 @@ mod cache_salt {
 			first_line(&bodies[1]),
 			expected_line,
 			"the same Tenant salt with or without breakpoints"
+		);
+	}
+
+	/// Delegates to `KeylessAccess` and records the signed-scope request of every call.
+	struct Recording(std::sync::Mutex<Vec<(aidash_application::provider_access::Operation, bool)>>);
+	#[async_trait::async_trait]
+	impl ProviderAccess for Recording {
+		async fn resolve(
+			&self,
+			outside: &mut aidash_application::OutsideTx,
+			context: &Context,
+			endpoint: &str,
+			source: &Source,
+		) -> Result<aidash_application::provider_access::Access> {
+			let inference = context.inference.as_ref().unwrap();
+			self.0
+				.lock()
+				.unwrap()
+				.push((inference.operations[0], inference.cache_breakpoints));
+			permitting(endpoint)
+				.resolve(outside, context, endpoint, source)
+				.await
+		}
+		async fn check(
+			&self,
+			_: &mut aidash_application::OutsideTx,
+			_: &Context,
+			_: &str,
+			_: &Source,
+		) -> Result<()> {
+			unreachable!("inference never preflights a credential")
+		}
+	}
+
+	#[rstest::rstest]
+	#[case::opted_in(true)]
+	#[case::opted_out(false)]
+	#[tokio::test]
+	async fn chat_asks_the_issuer_for_cache_breakpoints_only_when_the_request_carries_them(
+		#[case] breakpoints: bool,
+	) {
+		// Arrange
+		let mut upstream = Upstream::start().await;
+		let access = Arc::new(Recording(Default::default()));
+		let config = json!({
+			"provider": "openrouter",
+			"model_id": "anthropic/claude-fixture",
+			"endpoint": upstream.endpoint,
+			"context_window": 100_000,
+			"provider_max_output_tokens": 1024,
+			"modalities": ["text"],
+			"cost": {},
+			"cache_mode": "explicit",
+
+		});
+		let provider = salted_provider(
+			test_clients(),
+			serde_json::from_value(config).unwrap(),
+			access.clone(),
+			Default::default(),
+			Some(keys()),
+		)
+		.unwrap();
+		// Act
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(
+						outside,
+						ModelRequest {
+							cache_breakpoints: breakpoints,
+							..native(scope("tenant-a", 1))
+						},
+						&aidash_application::ports::NoProgress,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		// Assert
+		assert_eq!(
+			*access.0.lock().unwrap(),
+			vec![(
+				aidash_application::provider_access::Operation::Chat,
+				breakpoints
+			)]
+		);
+		assert_eq!(
+			upstream.bodies()[0].to_string().contains("cache_control"),
+			breakpoints
+		);
+	}
+
+	/// Closing Extraction resends a captured prefix with the markers it was
+	/// first sent with, although its own request asks for none. The issuer
+	/// must sign them, or the Cloud Broker refuses the replay (#2149).
+	#[rstest::rstest]
+	#[case::marked(true)]
+	#[case::unmarked(false)]
+	#[tokio::test]
+	async fn a_replayed_chat_prefix_asks_the_issuer_for_the_breakpoints_it_carries(
+		#[case] marked: bool,
+	) {
+		// Arrange
+		let mut upstream = Upstream::start().await;
+		let access = Arc::new(Recording(Default::default()));
+		let config = json!({
+			"provider": "openrouter",
+			"model_id": "anthropic/claude-fixture",
+			"endpoint": upstream.endpoint,
+			"context_window": 100_000,
+			"provider_max_output_tokens": 1024,
+			"modalities": ["text"],
+			"cost": {},
+			"cache_mode": "explicit",
+		});
+		let provider = salted_provider(
+			test_clients(),
+			serde_json::from_value(config).unwrap(),
+			access.clone(),
+			Default::default(),
+			Some(keys()),
+		)
+		.unwrap();
+		let step = |cache_breakpoints| ModelRequest {
+			cache_breakpoints,
+			max_output_tokens: None,
+			..native(scope("tenant-a", 1))
+		};
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(
+						outside,
+						step(marked),
+						&aidash_application::ports::NoProgress,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		let captured = upstream.bodies()[0].clone();
+		// Act
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(outside, step(false), &RetainedRequest(captured.clone()))
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		// Assert
+		let replayed = upstream.bodies().pop().unwrap();
+		assert!(replayed.to_string().contains("extract facts"));
+		assert_eq!(replayed["messages"][0], captured["messages"][0]);
+		assert_eq!(
+			access
+				.0
+				.lock()
+				.unwrap()
+				.iter()
+				.map(|(_, breakpoints)| *breakpoints)
+				.collect::<Vec<_>>(),
+			[marked, marked]
 		);
 	}
 
@@ -1491,6 +1943,66 @@ mod cache_salt {
 	}
 
 	#[rstest::rstest]
+	#[case::empty_secret(&[(1, "  ")], 1)]
+	#[case::current_not_configured(&[(1, SECRET_ONE)], 2)]
+	#[case::duplicate_version(&[(1, SECRET_ONE), (1, SECRET_TWO)], 1)]
+	fn invalid_key_settings_are_rejected(#[case] keys: &[(u32, &str)], #[case] current: u32) {
+		let keys: Vec<CacheSaltKey> = keys
+			.iter()
+			.map(|(version, secret)| CacheSaltKey {
+				version: *version,
+				secret: (*secret).into(),
+			})
+			.collect();
+		let error = CacheSaltKeys::new(&keys, current).unwrap_err();
+		assert!(!format!("{error:?}").contains(SECRET_ONE));
+	}
+
+	/// Explicit mode reads only the breakpoints in the request itself, so a GPT
+	/// route marks the previous step's position as well (ADR 0115).
+	#[tokio::test]
+	async fn gpt_routes_use_explicit_mode_and_mark_the_previous_step() {
+		// Arrange
+		let mut upstream = Upstream::start().await;
+		let provider = upstream.route(Some(keys()), "openai/gpt-6.1-terra", Some("explicit"));
+		let marked = ModelRequest {
+			cache_breakpoints: true,
+			tool_choice_none: false,
+			in_history_exposure: false,
+			..native(scope("tenant-a", 1))
+		};
+		// Act
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(outside, marked, &aidash_application::ports::NoProgress)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		// Assert: system, the attachment the previous step ended on, the last result.
+		let bodies = upstream.bodies();
+		let body = &bodies[0];
+		let ephemeral = json!({"type":"ephemeral"});
+		assert_eq!(body["prompt_cache_options"], json!({"mode":"explicit"}));
+		let messages = body["messages"].as_array().unwrap();
+		let roles: Vec<&str> = messages
+			.iter()
+			.map(|m| m["role"].as_str().unwrap())
+			.collect();
+		// Since #942 no step state trails the history when nothing changed:
+		// an empty thread is evidence and appends nothing.
+		assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+		assert_eq!(messages[0]["content"][0]["cache_control"], ephemeral);
+		let attachment = messages[1]["content"].as_array().unwrap();
+		assert_eq!(attachment.last().unwrap()["cache_control"], ephemeral);
+		assert_eq!(messages[3]["content"][0]["cache_control"], ephemeral);
+		assert_eq!(body.to_string().matches("cache_control").count(), 3);
+	}
+
+	#[rstest::rstest]
 	#[case::unmarked_step_on_an_explicit_route("openai/gpt-6.1-terra", Some("explicit"), true)]
 	#[case::caching_declared_off("openai/gpt-5.6-sol", Some("none"), true)]
 	#[case::stored_model_without_a_mode("openai/gpt-6.1-terra", None, false)]
@@ -1648,6 +2160,93 @@ mod cache_salt {
 				.all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 		);
 		assert!(!ids[0].contains("tenant-a") && !ids[0].contains(&run.simple().to_string()));
+	}
+
+	#[rstest::rstest]
+	#[case::legacy_has_no_scope(standalone(), Some(uuid::Uuid::from_u128(7)))]
+	#[case::outside_a_run(native(scope("tenant-a", 1)), None)]
+	#[tokio::test]
+	async fn requests_without_a_scope_or_a_run_send_no_session_id(
+		#[case] request: ModelRequest,
+		#[case] run: Option<uuid::Uuid>,
+	) {
+		// Arrange
+		let mut upstream = Upstream::start().await;
+		let provider = upstream.route(Some(keys()), "vendor/model", None);
+		// Act
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(
+						outside,
+						ModelRequest {
+							routing_run: run,
+							..request
+						},
+						&aidash_application::ports::NoProgress,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		// Assert
+		assert!(upstream.bodies()[0].get("session_id").is_none());
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn native_requests_keep_the_salt_breakpoints_and_zdr() {
+		// Arrange
+		let mut upstream = Upstream::start().await;
+		let provider = upstream.route(Some(keys()), "anthropic/claude-fixture", Some("explicit"));
+		let marked = ModelRequest {
+			cache_breakpoints: true,
+			tool_choice_none: false,
+			in_history_exposure: false,
+			..native(scope("tenant-a", 1))
+		};
+		let expected_line = keys().line(&scope("tenant-a", 1)).unwrap();
+		// Act
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(
+						outside,
+						marked.clone(),
+						&aidash_application::ports::NoProgress,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		// Assert
+		let bodies = upstream.bodies();
+		let body = &bodies[0];
+		let ephemeral = json!({"type":"ephemeral"});
+		assert_eq!(
+			body["messages"][0]["content"],
+			json!([{"type":"text","text":format!("{expected_line}Shared instructions"),"cache_control":ephemeral}])
+		);
+		let messages = body["messages"].as_array().unwrap();
+		let roles: Vec<&str> = messages
+			.iter()
+			.map(|m| m["role"].as_str().unwrap())
+			.collect();
+		// Since #942 no step state trails the history when nothing changed.
+		assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+		assert_eq!(messages[2]["tool_calls"][0]["id"], "call-1");
+		assert_eq!(messages[3]["tool_call_id"], "call-1");
+		assert_eq!(messages[3]["content"][0]["cache_control"], ephemeral);
+		assert_eq!(body.to_string().matches("cache_control").count(), 2);
+		assert_eq!(
+			messages[1..],
+			marked.input_body()["messages"].as_array().unwrap()[1..]
+		);
+		assert_eq!(body["provider"]["zdr"], true);
 	}
 }
 
@@ -1956,6 +2555,34 @@ fn chat_reasoning_details_are_captured_and_sent_back_unchanged() {
 	assert!(assistant.get("reasoning").is_none());
 	assert!(!sent.to_string().contains("_reasoning_items"));
 }
+#[rstest::rstest]
+fn a_size_refusal_from_a_stream_or_a_plan_is_named_at_the_provider() {
+	// #1168 decision 12: the model is added where the provider knows it.
+	let body = json!({"error":{"message":"Request too large for this model"}});
+	assert!(unnamed_input_too_large(502, Some(&body), false).is_none());
+	let unnamed = unnamed_input_too_large(502, Some(&body), true).unwrap();
+	let named = name_input_too_large(unnamed, &rejecting_model(false));
+	assert!(
+		matches!(&named, Error::ProviderInputTooLarge { status: 502, reason }
+			if reason == "provider_input_too_large: openrouter refused the input to vendor/model as too large: Request too large for this model"),
+		"{named:?}"
+	);
+	let plan =
+		responses::plan_rejection(413, Some(&json!({"error":{"message":"payload too large"}})));
+	assert!(plan.disposition.is_none());
+	assert!(matches!(
+		name_input_too_large(plan.error, &rejecting_model(false)),
+		Error::ProviderInputTooLarge { status: 413, reason } if reason.starts_with("provider_input_too_large: openrouter")
+	));
+	let other = Error::ProviderRejected {
+		status: 400,
+		reason: "upstream rejected the request".into(),
+	};
+	assert!(matches!(
+		name_input_too_large(other, &rejecting_model(false)),
+		Error::ProviderRejected { reason, .. } if reason == "upstream rejected the request"
+	));
+}
 
 /// #1205 decision 3: when the retained prefix is gone, the Journal rebuild
 /// carries the system prompt, tool definitions, messages and the one appended
@@ -2126,6 +2753,19 @@ fn generation_window_exhaustion_is_billed_without_accepting_incomplete_calls(
 		error.settled(),
 		Error::Context(Failure::ModelContextWindowExceeded)
 	));
+}
+
+#[test]
+fn chat_output_limits_are_explicit_only() {
+	for provider in ["openai_compatible", "openrouter"] {
+		let ordinary = body_for(provider, "medium");
+		for key in ["max_tokens", "max_output_tokens", "max_completion_tokens"] {
+			assert!(ordinary.get(key).is_none());
+		}
+		if provider == "openai_compatible" {
+			assert!(ordinary.get("plugins").is_none());
+		}
+	}
 }
 
 #[test]

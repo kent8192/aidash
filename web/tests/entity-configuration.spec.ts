@@ -127,6 +127,46 @@ test.beforeEach(async ({ page }) => {
     .fill("Fixture configuration");
 });
 
+test("skill defaults are editable and need no JSON or localized metadata", async ({
+  page,
+}) => {
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("skill");
+  const original = await dialog
+    .getByLabel("Name", { exact: true })
+    .inputValue();
+  expect(original).toMatch(/^[a-z]+-[a-z]+$/);
+  await dialog.getByLabel("Entity type").selectOption("skill");
+  await expect(dialog.getByLabel("Name", { exact: true })).toHaveValue(
+    original,
+  );
+  await expect(dialog.getByLabel("Entity ID")).toHaveCount(0);
+  await expect(dialog.getByText(/UUID/i)).toHaveCount(0);
+  await expect(
+    dialog.locator(
+      '[name="name_ja"], [name="description_ja"], textarea[name="config"], textarea[name="schema"]',
+    ),
+  ).toHaveCount(0);
+  await expect(dialog.getByLabel("Supported languages")).toHaveValue("ja, en");
+  await dialog.getByLabel("Instructions").fill("Research reliable sources.");
+  const posted = page.waitForRequest(
+    (request) =>
+      request.url().endsWith("/api/registry") && request.method() === "POST",
+  );
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  const body = (await posted).postDataJSON();
+  expect(body).toMatchObject({
+    name: { en: original },
+    description: { en: "Fixture configuration" },
+    languages: ["ja", "en"],
+    config: { instructions: "Research reliable sources." },
+  });
+  expect(body.id).toBe("");
+  expect(Object.keys(body.name)).toEqual(["en"]);
+});
+
 test("delegates ID generation to the server on registration and retry", async ({
   page,
 }) => {
@@ -171,6 +211,67 @@ test("delegates ID generation to the server on registration and retry", async ({
   const secondRequest = await second;
   expect(secondRequest.postDataJSON().id).toBe(firstBody.id);
   expect(secondRequest.headers()["idempotency-key"]).toBe(key);
+});
+
+test("edited registration uses a new request key", async ({ page }) => {
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("skill");
+  await dialog.getByLabel("Instructions").fill("Research.");
+  await page.route("**/api/registry", (route) =>
+    route.fulfill({ status: 503, json: { error: "temporary failure" } }),
+  );
+  const keys: string[] = [];
+  for (const name of ["First skill", "Edited skill"]) {
+    await dialog.getByLabel("Name", { exact: true }).fill(name);
+    const posted = page.waitForRequest(
+      (request) =>
+        request.url().endsWith("/api/registry") && request.method() === "POST",
+    );
+    await dialog
+      .getByRole("button", { name: "Register entity", exact: true })
+      .click();
+    keys.push((await posted).headers()["idempotency-key"]);
+    await expect(page.getByRole("alert")).toContainText("temporary failure");
+  }
+  expect(keys[0]).toBeTruthy();
+  expect(keys[1]).toBeTruthy();
+  expect(keys[0]).not.toBe(keys[1]);
+});
+
+test("agent tool uses fixed task arguments", async ({ page }) => {
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("tool");
+  await dialog
+    .getByRole("button", { name: "Add argument", exact: true })
+    .click();
+  await dialog.getByLabel("Argument name", { exact: true }).fill("unrelated");
+  await dialog.getByLabel("Connection type").selectOption("agent");
+  await expect(
+    dialog.getByRole("button", { name: "Add argument", exact: true }),
+  ).toHaveCount(0);
+  await dialog.getByLabel("Executor agent").selectOption("coordinator@2.0.0");
+  const posted = page.waitForRequest(
+    (request) =>
+      request.url().endsWith("/api/registry") && request.method() === "POST",
+  );
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  expect((await posted).postDataJSON().schema).toEqual({
+    type: "object",
+    properties: {
+      title: { type: "string" },
+      description: { type: "string" },
+      requirements: { type: "object", additionalProperties: true },
+      dependencies: {
+        type: "array",
+        items: { type: "string", format: "uuid" },
+      },
+      parent_id: { type: ["string", "null"], format: "uuid" },
+    },
+    required: ["title", "description"],
+    additionalProperties: false,
+  });
 });
 
 test("MCP settings and nested arguments serialize without JSON input", async ({
@@ -283,6 +384,289 @@ test("a replay choice made while an MCP hint is pending wins over a late answer"
   await expect(
     dialog.getByText(/The server hints that this tool only reads/),
   ).toHaveCount(0);
+});
+
+test("an MCP server's read-only hint prefills the choice and never decides it", async ({
+  page,
+}) => {
+  const asked: unknown[] = [];
+  let answer: { status: number; json: unknown } = {
+    status: 200,
+    json: { read_only_hint: true },
+  };
+  await page.route("**/api/registry/mcp-tool-hint", (route) => {
+    asked.push(route.request().postDataJSON());
+    return route.fulfill(answer);
+  });
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("tool");
+  await dialog.getByLabel("Connection type").selectOption("mcp");
+  const check = dialog.getByRole("button", {
+    name: "Check the server's hint",
+    exact: true,
+  });
+  const replay = dialog.getByLabel("What a call does");
+  await expect(replay).toHaveValue("unsafe");
+  await expect(check).toBeDisabled();
+  await dialog
+    .getByLabel("Endpoint", { exact: true })
+    .fill("https://example.com/mcp");
+  await dialog.getByLabel("MCP tool name").fill("search");
+  await check.click();
+  await expect(replay).toHaveValue("read_only");
+  await expect(
+    dialog.getByText(/The server hints that this tool only reads/),
+  ).toBeVisible();
+  expect(asked).toEqual([
+    { endpoint: "https://example.com/mcp", tool_name: "search" },
+  ]);
+  // Changing Transport also invalidates the automatic prefill: an HTTP
+  // definition must not inherit an MCP server's read-only hint.
+  await dialog.getByLabel("Connection type").selectOption("http");
+  await expect(replay).toHaveValue("unsafe");
+  await dialog.getByLabel("Connection type").selectOption("mcp");
+  await expect(replay).toHaveValue("unsafe");
+  // Changing the queried tool undoes the automatic prefill and hides the old
+  // answer, so submitting another tool never inherits "read_only".
+  await dialog.getByLabel("MCP tool name").fill("search-more");
+  await expect(
+    dialog.getByText(/The server hints that this tool only reads/),
+  ).toHaveCount(0);
+  await expect(replay).toHaveValue("unsafe");
+  answer = { status: 200, json: { read_only_hint: false } };
+  await check.click();
+  await expect(
+    dialog.getByText("The server hints that this tool may change things."),
+  ).toBeVisible();
+  await expect(replay).toHaveValue("unsafe");
+  answer = { status: 200, json: { read_only_hint: null } };
+  await replay.selectOption("read_only");
+  await check.click();
+  await expect(
+    dialog.getByText("The server gives no hint for this tool."),
+  ).toBeVisible();
+  await expect(replay).toHaveValue("read_only");
+  answer = {
+    status: 400,
+    json: { error: "the MCP server lists no tool with that name" },
+  };
+  await check.click();
+  await expect(
+    dialog.getByText("the MCP server lists no tool with that name"),
+  ).toBeVisible();
+  const posted = page.waitForRequest(
+    (request) =>
+      request.url().endsWith("/api/registry") && request.method() === "POST",
+  );
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  expect((await posted).postDataJSON().config.transport).toMatchObject({
+    transport: "mcp",
+    tool_name: "search-more",
+    replay: "read_only",
+  });
+});
+
+test("an HTTP tool declares reads only itself", async ({ page }) => {
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("tool");
+  await dialog.getByLabel("Connection type").selectOption("http");
+  await expect(
+    dialog.getByRole("button", { name: "Check the server's hint" }),
+  ).toHaveCount(0);
+  await dialog
+    .getByLabel("Endpoint", { exact: true })
+    .fill("https://example.com/tool");
+  await dialog.getByLabel("What a call does").selectOption("read_only");
+  const posted = page.waitForRequest(
+    (request) =>
+      request.url().endsWith("/api/registry") && request.method() === "POST",
+  );
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  expect((await posted).postDataJSON().config.transport).toEqual({
+    transport: "http",
+    endpoint: "https://example.com/tool",
+    replay: "read_only",
+  });
+});
+
+test("changing tool transport excludes hidden settings", async ({ page }) => {
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("tool");
+  await dialog.getByLabel("Connection type").selectOption("mcp");
+  await dialog.getByLabel("What a call does").selectOption("unsafe");
+  await dialog.getByLabel("Connection type").selectOption("agent");
+  await dialog.getByLabel("Executor agent").selectOption("coordinator@2.0.0");
+  const posted = page.waitForRequest(
+    (request) =>
+      request.url().endsWith("/api/registry") && request.method() === "POST",
+  );
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  expect((await posted).postDataJSON().config.transport).toEqual({
+    transport: "agent",
+    node_id: "aidash://test",
+    agent: { id: "coordinator", version: "2.0.0" },
+  });
+});
+
+test("HTTP tools validate duplicate argument names and support typed lists", async ({
+  page,
+}) => {
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("tool");
+  await dialog.getByLabel("Connection type").selectOption("http");
+  await dialog
+    .getByLabel("Endpoint", { exact: true })
+    .fill("https://example.com/tool");
+  await dialog
+    .getByRole("button", { name: "Add argument", exact: true })
+    .click();
+  await dialog.getByLabel("Argument name", { exact: true }).fill("tags");
+  await dialog.getByLabel("Value type").selectOption("array");
+  await dialog.getByLabel("List item type").selectOption("string");
+  await dialog
+    .getByRole("button", { name: "Add argument", exact: true })
+    .click();
+  await dialog.getByLabel("Argument name", { exact: true }).nth(1).fill("tags");
+  await expect(dialog.locator("input:invalid")).toHaveCount(2);
+  await dialog
+    .getByRole("button", { name: "Remove argument", exact: true })
+    .nth(1)
+    .click();
+  await expect(dialog.locator("input:invalid")).toHaveCount(0);
+  const posted = page.waitForRequest(
+    (request) =>
+      request.url().endsWith("/api/registry") && request.method() === "POST",
+  );
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  expect((await posted).postDataJSON()).toMatchObject({
+    config: {
+      registry_deployment: "aidash://test",
+      provider: "integration.http@1",
+      operation: "invoke",
+      transport: {
+        transport: "http",
+        endpoint: "https://example.com/tool",
+        replay: "unsafe",
+      },
+    },
+    schema: {
+      properties: { tags: { type: "array", items: { type: "string" } } },
+      required: ["tags"],
+    },
+  });
+});
+
+test("HTTP arguments preserve JSON Schema constraints", async ({ page }) => {
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("tool");
+  await dialog.getByLabel("Connection type").selectOption("http");
+  await dialog
+    .getByLabel("Endpoint", { exact: true })
+    .fill("https://example.com/tool");
+  await dialog
+    .getByRole("button", { name: "Add argument", exact: true })
+    .click();
+  await dialog.getByLabel("Argument name", { exact: true }).fill("status");
+  await dialog
+    .getByLabel("Allowed values", { exact: true })
+    .fill("ready, done");
+  await dialog.getByLabel("Pattern", { exact: true }).fill("^[a-z]+$");
+  await dialog
+    .getByRole("button", { name: "Add argument", exact: true })
+    .click();
+  await dialog
+    .getByLabel("Argument name", { exact: true })
+    .nth(1)
+    .fill("limit");
+  await dialog.getByLabel("Value type").nth(1).selectOption("integer");
+  await dialog.getByLabel("Minimum", { exact: true }).fill("1");
+  await dialog.getByLabel("Maximum", { exact: true }).fill("100");
+  const posted = page.waitForRequest(
+    (request) =>
+      request.url().endsWith("/api/registry") && request.method() === "POST",
+  );
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  expect((await posted).postDataJSON().schema).toMatchObject({
+    properties: {
+      status: {
+        type: "string",
+        enum: ["ready", "done"],
+        pattern: "^[a-z]+$",
+      },
+      limit: { type: "integer", minimum: 1, maximum: 100 },
+    },
+  });
+});
+
+test("bundle members allow one version per ID and reenable siblings on removal", async ({
+  page,
+}) => {
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByLabel("Description", { exact: true })
+    .fill("Bundle fixture");
+  await dialog.getByLabel("Entity type").selectOption("bundle");
+  const first = dialog.getByRole("checkbox", { name: "Shared tool · 1.0.0" });
+  const second = dialog.getByRole("checkbox", { name: "Shared tool · 2.0.0" });
+  await first.check();
+  await expect(second).toBeDisabled();
+  await first.uncheck();
+  await expect(second).toBeEnabled();
+  await second.check();
+  await expect(first).toBeDisabled();
+  const posted = page.waitForRequest(
+    (request) =>
+      request.url().endsWith("/api/registry") && request.method() === "POST",
+  );
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  expect((await posted).postDataJSON().config.members).toEqual([
+    {
+      registry_deployment: "aidash://test",
+      id: "shared-tool",
+      version: "2.0.0",
+    },
+  ]);
+});
+
+test("changing Source adapter clears unsupported settings and prior validation", async ({
+  page,
+}) => {
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("source");
+  await dialog
+    .getByLabel("Context source")
+    .selectOption("reference_attachments");
+  await dialog.getByLabel("Source settings (JSON)").fill('{"references":[]}');
+  await dialog.getByLabel("Context source").selectOption("workspace_retrieval");
+  await expect(dialog.getByLabel("Source settings (JSON)")).toHaveValue("{}");
+  await dialog.getByLabel("Source settings (JSON)").fill("{");
+  await dialog
+    .getByLabel("Context source")
+    .selectOption("reference_attachments");
+  await dialog.getByLabel("Context source").selectOption("workspace_retrieval");
+  const posted = page.waitForRequest(
+    (request) =>
+      request.url().endsWith("/api/registry") && request.method() === "POST",
+  );
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  expect((await posted).postDataJSON().config).toEqual({
+    schema_version: 1,
+    source: { adapter: "workspace_retrieval" },
+  });
 });
 
 test("a folder of documents fills a Reference Source after a person reviews its files", async ({

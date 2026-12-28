@@ -544,3 +544,141 @@ async fn a_replaced_client_bound_to_another_issuer_cannot_receive_existing_grant
 	}
 	assert!(server.all_calls().is_empty());
 }
+
+#[rstest::rstest]
+#[case::discovery_failure(false)]
+#[case::revocation_failure(true)]
+#[tokio::test]
+async fn revocation_reports_upstream_failure(#[case] discovery_succeeds: bool) {
+	let server = MockServiceWorker::new();
+	server.start().await;
+	if discovery_succeeds {
+		metadata(&server).await;
+		server.handle(
+			rest::post("/revoke")
+				.expect(1)
+				.respond(MockResponse::empty().with_status(500)),
+		);
+	}
+	let f = Fixture::new(&server.url());
+	let payload = sealed::seal(Payload::Connection {
+		configured: false,
+		issuer: server.url(),
+		resource: "https://mcp.example/mcp".into(),
+		client_id: "public".into(),
+		client: None,
+		redirect_uri: None,
+		access_token: "token".into(),
+		refresh_token: None,
+		expires_at: None,
+		scope: None,
+		previous: None,
+	})
+	.unwrap();
+	f.store
+		.0
+		.lock()
+		.unwrap()
+		.insert((f.resource(f.connection), "1".into()), payload.to_vec());
+	let response = f
+		.call(
+			"/v1/connections/revoke",
+			ConnectionOperation::Revoke {
+				version: "1".into(),
+			},
+			"{}",
+		)
+		.await;
+	assert!(!response.status().is_success());
+}
+
+#[tokio::test]
+async fn configured_provider_refreshes_and_forwards_to_the_scratch_space_service() {
+	let server = MockServiceWorker::new();
+	server.start().await;
+	let f = Fixture::new(&server.url());
+	let endpoint = format!("{}/token", server.url());
+	let resource = "https://api.example.com/2";
+	let payload = sealed::seal(Payload::RegisteredClient {
+		configured_resource: Some(resource.into()),
+		issuer: endpoint.clone(),
+		client_id: "registered".into(),
+		client_secret: "secret".into(),
+	})
+	.unwrap();
+	f.store
+		.0
+		.lock()
+		.unwrap()
+		.insert((f.resource(f.client), "1".into()), payload.to_vec());
+	for (grant, access) in [("authorization_code", "first"), ("refresh_token", "fresh")] {
+		server.handle(
+			rest::post("/token")
+				.header("authorization", "Basic cmVnaXN0ZXJlZDpzZWNyZXQ=")
+				.body_contains(format!("grant_type={grant}"))
+				.expect(1)
+				.respond(MockResponse::json(serde_json::json!({"access_token":access,"refresh_token":"rotating","token_type":"Bearer","expires_in":3600}))),
+		);
+	}
+	let exchange = |target: &str| {
+		let mut op = f.exchange(&endpoint);
+		if let ConnectionOperation::Exchange {
+			configured,
+			resource,
+			..
+		} = &mut op
+		{
+			*configured = true;
+			*resource = target.into();
+		}
+		op
+	};
+	let body = r#"{"code":"code","verifier":"verifier"}"#;
+	let refused = f
+		.call(
+			"/v1/connections/exchange",
+			exchange("https://another.example"),
+			body,
+		)
+		.await;
+	assert!(!refused.status().is_success());
+	let response = f
+		.call("/v1/connections/exchange", exchange(resource), body)
+		.await;
+	assert_eq!(response.status(), StatusCode::OK);
+	let receipt = json(response).await;
+	let response = f
+		.call(
+			"/v1/connections/refresh",
+			ConnectionOperation::Refresh {
+				version: receipt["version"].as_str().unwrap().to_owned(),
+				sub: f.sub(),
+			},
+			"",
+		)
+		.await;
+	assert_eq!(response.status(), StatusCode::OK);
+	let receipt = json(response).await;
+	let mut call = f.forward(
+		receipt["version"].as_str().unwrap(),
+		"https://api.example.com",
+		"/2/",
+	);
+	if let ConnectionOperation::Forward { sub, .. } = &mut call {
+		*sub = SecretSubject::ScratchSpace {
+			tenant: "tenant".into(),
+			node: "node".into(),
+			space: Uuid::new_v4(),
+		};
+	}
+	server.handle(
+		rest::post("/2/items")
+			.header("authorization", "Bearer fresh")
+			.expect(1)
+			.respond(MockResponse::text("sent")),
+	);
+	assert_eq!(
+		f.call("/v1/forward/items", call, "{}").await.status(),
+		StatusCode::OK
+	);
+}

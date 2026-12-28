@@ -261,6 +261,16 @@ mod tests {
 		assert!(input(kind, target).validate().is_err());
 	}
 
+	#[test]
+	fn every_target_of_a_kind_needs_no_shape() {
+		let every = RuleInput {
+			kind: ApprovalKind::Outbound,
+			target: RuleTarget::Every,
+			effect: RuleEffect::Deny,
+		};
+		assert!(every.validate().is_ok());
+	}
+
 	#[rstest]
 	#[case::none(None, true)]
 	#[case::a_minute(Some(60), true)]

@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+	BoundedWaitSeconds, TeamWaitCause, ToolContinuation,
 	agent_result::{AgentStatus, Quote, QuoteAuthor, SameCall},
 	conductor_request::{
 		ConductorRequestId, ConductorRequestKind, ConductorRequestLedger, ConductorSeat,
@@ -9,7 +10,8 @@ use crate::{
 	external_agent::ProfileHoldKind,
 	intervention,
 	run_state::{
-		HumanWaitKind, IdentityAutoRecoveryKind, PauseOwner, TimerWaitKind, WaitResolverSummary,
+		HumanWaitKind, IdentityAutoRecoveryKind, PauseOwner, TimerWaitKind, WaitResolver,
+		WaitResolverSummary,
 	},
 	topology::team::deadlock::{
 		ProgressGap, ProgressOwner, WaitGraph, WaitKind, WaitNode, affected_items,
@@ -305,6 +307,79 @@ fn an_open_request_denies_abandoning_and_completion_but_not_resolution() {
 }
 
 #[test]
+fn every_resolution_wait_carries_its_own_resolver() {
+	let expected = [
+		WaitResolver::CapabilityApproval {
+			approval_id: Uuid::from_u128(1),
+		},
+		WaitResolver::HumanRequest {
+			request_id: Uuid::from_u128(2),
+			answer_by: Some(at()),
+			human: HumanWaitKind::HomeApproval,
+		},
+		WaitResolver::HumanRequest {
+			request_id: Uuid::from_u128(3),
+			answer_by: None,
+			human: HumanWaitKind::Question,
+		},
+		WaitResolver::Operation {
+			operation_id: Uuid::from_u128(4),
+			wake_at: at(),
+		},
+		WaitResolver::Intervention {
+			intervention: intervention::Kind::ManualPause,
+		},
+		WaitResolver::IdentityAutoRecovery {
+			recovery: IdentityAutoRecoveryKind::IdentityRefresh,
+		},
+		WaitResolver::TenantDeletion {
+			deletion_id: Uuid::from_u128(5),
+		},
+		WaitResolver::Timer {
+			wake_at: at(),
+			timer: TimerWaitKind::ExternalAgentAllowance,
+		},
+	];
+	let actual: Vec<_> = resolutions().iter().map(ResolutionWait::resolver).collect();
+	assert_eq!(actual, expected);
+	// None of them waits on the Conductor.
+	assert!(
+		actual
+			.iter()
+			.all(|resolver| !matches!(resolver, WaitResolver::AwaitingConductorDecision { .. }))
+	);
+}
+
+#[test]
+fn a_dispatch_seat_denies_and_a_runnable_seat_permits() {
+	let ledger = ledger();
+	let mut graph = WaitGraph::default();
+	graph.register_node(seat(FIRST, "b"), ProgressOwner::ConductorDispatch);
+	let denial = CardWaitSnapshot::new(&ledger, graph.clone())
+		.evaluate(abandon(AbandoningWait::HandoffWait, &[seat(FIRST, "b")]))
+		.unwrap_err();
+	assert!(denial.open_requests().is_empty());
+	assert!(denial.cycle().is_none());
+	assert_eq!(denial.missing_progress()[0].gap, ProgressGap::ConductorOnly);
+	assert!(denial.awaits_nothing());
+	assert!(denial.message().contains("only the Conductor can move it"));
+	assert_wait_refusal_without_requests(&denial, "plan_wait_missing_progress_owner");
+
+	graph.register_node(seat(FIRST, "b"), ProgressOwner::Runnable);
+	let snapshot = CardWaitSnapshot::new(&ledger, graph);
+	let permit = snapshot
+		.evaluate(abandon(AbandoningWait::HandoffWait, &[seat(FIRST, "b")]))
+		.unwrap();
+	assert_eq!(
+		permit.allowed(),
+		&AllowedWait::Abandon {
+			wait: AbandoningWait::HandoffWait,
+			awaits: vec![seat(FIRST, "b")],
+		}
+	);
+}
+
+#[test]
 fn external_resolvers_permit_without_any_runnable_seat() {
 	let proofs = [
 		ProgressOwner::Resolver(WaitResolverSummary::HumanRequest {
@@ -491,6 +566,43 @@ fn a_reply_without_a_run_to_take_it_proves_no_progress() {
 }
 
 #[test]
+fn a_refusal_names_the_tools_that_settle_each_kind_of_request() {
+	let mut ledger = ledger();
+	let proposal = Uuid::from_u128(0x9409);
+	ledger
+		.apply(LedgerCommand::Open(OpenRequest {
+			admission_key: "plan".into(),
+			kind: ConductorRequestKind::TopologyRequest,
+			origin: RequestOrigin::Person {
+				message: Uuid::from_u128(0x3e55),
+			},
+			proposal: Some(proposal),
+			text: "Split the review".into(),
+			journal: None,
+		}))
+		.unwrap();
+	let message = |ledger: &ConductorRequestLedger| {
+		CardWaitSnapshot::new(ledger, WaitGraph::default())
+			.evaluate(ConductorWaitIntent::Complete)
+			.unwrap_err()
+			.message()
+	};
+	let only = message(&ledger);
+	assert!(only.contains(&format!("task_plan_apply(proposal=\"{proposal}\")")));
+	assert!(only.contains(&format!(
+		"task_plan_reject(proposal=\"{proposal}\", reason)"
+	)));
+	assert!(!only.contains("request_reply"), "{only}");
+	open(&mut ledger, "q", FIRST, "writer");
+	let both = message(&ledger);
+	assert!(
+		both.contains(&format!("request_reply answers or declines {}", id("q"))),
+		"{both}"
+	);
+	assert!(both.contains("task_plan_apply(proposal="), "{both}");
+}
+
+#[test]
 fn a_mandatory_join_without_a_branch_denies_completion_and_waits() {
 	let ledger = ledger();
 	let mut graph = WaitGraph::default();
@@ -561,6 +673,25 @@ fn a_mandatory_join_without_a_branch_denies_completion_and_waits() {
 			.evaluate(ConductorWaitIntent::Complete)
 			.is_ok()
 	);
+}
+
+#[test]
+fn awaiting_nothing_is_woken_only_by_the_ceiling() {
+	let ledger = ledger();
+	let mut graph = WaitGraph::default();
+	graph.register_node(seat(FIRST, "done"), ProgressOwner::Terminal);
+	let snapshot = CardWaitSnapshot::new(&ledger, graph);
+	for awaits in [vec![], vec![seat(FIRST, "done")]] {
+		let denial = snapshot
+			.evaluate(abandon(AbandoningWait::TaskWait, &awaits))
+			.unwrap_err();
+		assert!(denial.awaits_nothing(), "{awaits:?}");
+		assert!(denial.missing_progress().is_empty(), "{awaits:?}");
+		assert!(denial.message().contains("wait ceiling"));
+		assert_wait_refusal_without_requests(&denial, "plan_wait_no_progress");
+	}
+	// Completion waits on nothing by definition.
+	assert!(snapshot.evaluate(ConductorWaitIntent::Complete).is_ok());
 }
 
 #[test]
@@ -700,4 +831,75 @@ fn a_denial_reports_every_finding_at_once() {
 	let reason = result.explanation().unwrap();
 	assert_eq!(reason.code().as_str(), "plan_open_conductor_requests");
 	assert_eq!(reason.quotes()[0].text(), format!("{message} {requests}"));
+}
+
+#[test]
+fn every_suspending_tool_continuation_has_an_intent() {
+	let awaits = vec![seat(FIRST, "a")];
+	let intent = |continuation: ToolContinuation| {
+		ConductorWaitIntent::for_continuation(&continuation, awaits.clone(), at())
+	};
+	let abandoned = |wait| {
+		Some(ConductorWaitIntent::Abandon {
+			wait,
+			awaits: awaits.clone(),
+		})
+	};
+	assert_eq!(intent(ToolContinuation::Continue), None);
+	assert_eq!(
+		intent(ToolContinuation::AwaitApproval {
+			approval_id: Uuid::from_u128(1)
+		}),
+		Some(ConductorWaitIntent::Resolve(ResolutionWait::Approval {
+			approval_id: Uuid::from_u128(1)
+		}))
+	);
+	assert_eq!(
+		intent(ToolContinuation::AwaitHuman {
+			request_id: Uuid::from_u128(2)
+		}),
+		Some(ConductorWaitIntent::Resolve(
+			ResolutionWait::HumanQuestion {
+				request_id: Uuid::from_u128(2),
+				answer_by: None,
+			}
+		))
+	);
+	assert_eq!(
+		intent(ToolContinuation::AwaitOperation {
+			operation_id: Uuid::from_u128(3),
+			poll_after: BoundedWaitSeconds::clamped(30),
+		}),
+		Some(ConductorWaitIntent::Resolve(ResolutionWait::Operation {
+			operation_id: Uuid::from_u128(3),
+			wake_at: at() + chrono::Duration::seconds(30),
+		}))
+	);
+	assert_eq!(
+		intent(ToolContinuation::AwaitTaskWait {
+			duration: BoundedWaitSeconds::TASK_WAIT_DEFAULT
+		}),
+		abandoned(AbandoningWait::TaskWait)
+	);
+	assert_eq!(
+		intent(ToolContinuation::AwaitSingleHandoff {
+			task_id: Uuid::from_u128(4)
+		}),
+		abandoned(AbandoningWait::HandoffWait)
+	);
+	for cause in [
+		TeamWaitCause::Participant,
+		TeamWaitCause::Handoff {
+			tasks: vec![Uuid::from_u128(5)],
+			wait_tasks: None,
+		},
+		TeamWaitCause::ReadingPeers {
+			duration: BoundedWaitSeconds::TEAM_CEILING,
+		},
+	] {
+		assert_eq!(
+			intent(ToolContinuation::AwaitTeam(cause)),
+			abandoned(AbandoningWait::TeamWait)
+		);
+	}
 }

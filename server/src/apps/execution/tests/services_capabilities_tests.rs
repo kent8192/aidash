@@ -32,3 +32,19 @@ fn idempotent_mcp_requires_a_nonblank_idempotency_argument() {
 	});
 	validate_config(&valid).unwrap();
 }
+
+#[rstest::rstest]
+fn tool_transports_cannot_name_a_deployment_secret() {
+	for config in [
+		json!({"transport":"http","endpoint":"https://tools.example/rpc","credential_env":"AIDASH_SECRET_TEST_PEER","replay":"read_only"}),
+		json!({"transport":"mcp","endpoint":"https://tools.example/mcp","credential_env":null,"tool_name":"lookup","replay":"read_only"}),
+	] {
+		let error = validate_config(&config).unwrap_err();
+		assert!(
+			error
+				.to_string()
+				.contains("cannot name a Deployment secret"),
+			"{error}"
+		);
+	}
+}

@@ -185,4 +185,25 @@ mod tests {
 			}
 		}
 	}
+
+	#[test]
+	fn legacy_command_errors_keep_inner_precedence_and_outer_fallback() {
+		for (wire, expected) in [
+			(json!({"error":"outer","result":{"error":"inner"}}), "inner"),
+			(
+				json!({"error":{"code":"NO","message":"denied"},"result":{"exit_code":2}}),
+				"NO: denied",
+			),
+			(json!({"error":"flat"}), "flat"),
+		] {
+			assert_eq!(
+				CommandPage::decode(&wire)
+					.unwrap()
+					.error
+					.unwrap()
+					.command_message(),
+				expected
+			);
+		}
+	}
 }

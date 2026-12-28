@@ -1424,6 +1424,9 @@ pub(crate) async fn mapping_credential(
 	.await
 }
 
+#[cfg(test)]
+mod tests;
+
 /// The Node of the Thread a Duty works in.
 pub(crate) async fn thread_node(
 	tx: &mut dyn TransactionExecutor,

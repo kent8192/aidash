@@ -251,6 +251,54 @@ mod tests {
 	}
 
 	#[rstest::rstest]
+	#[case::absolute("AIDASH_OIDC_SESSION_ABSOLUTE_SECONDS")]
+	#[case::idle("AIDASH_OIDC_SESSION_IDLE_SECONDS")]
+	fn session_tuning_does_not_enable_dashboard_oidc(#[case] tuning: &str) {
+		// Arrange: an installation without a provider retains its optional OIDC node.
+		let data = values(|name| (name == tuning).then(|| "3600".into())).unwrap();
+		// Act and Assert: tuning alone must not create incomplete provider settings.
+		assert!(!data.contains_key("dashboard"));
+		let settings = composed_dashboard(data, json!({}));
+		assert!(
+			settings
+				.require_path::<DashboardSettings>(&["dashboard"])
+				.unwrap()
+				.oidc
+				.is_none()
+		);
+	}
+
+	#[rstest::rstest]
+	#[case::issuer("AIDASH_OIDC_ISSUER")]
+	#[case::client("AIDASH_OIDC_CLIENT_ID")]
+	#[case::secret("AIDASH_OIDC_CLIENT_SECRET")]
+	#[case::origin("AIDASH_OIDC_PUBLIC_ORIGIN")]
+	fn provider_variables_retain_session_tuning_and_partial_validation(#[case] provider: &str) {
+		// Arrange: every legacy provider field still activates normal validation.
+		let data = values(|name| match name {
+			"AIDASH_OIDC_SESSION_ABSOLUTE_SECONDS" => Some("3600".into()),
+			"AIDASH_OIDC_SESSION_IDLE_SECONDS" => Some("900".into()),
+			name if name == provider => Some("provider-fixture".into()),
+			_ => None,
+		})
+		.unwrap();
+		// Assert: lifetimes are retained without supplying absent credentials.
+		assert_eq!(
+			data["dashboard"]["oidc"]["session_absolute_seconds"],
+			"3600"
+		);
+		assert_eq!(data["dashboard"]["oidc"]["session_idle_seconds"], "900");
+		assert_eq!(data["dashboard"]["oidc"].as_object().unwrap().len(), 3);
+		let settings = composed_dashboard(data, json!({}));
+		assert!(settings.has_path(&["dashboard", "oidc"]));
+		assert!(
+			settings
+				.require_path::<DashboardSettings>(&["dashboard"])
+				.is_err()
+		);
+	}
+
+	#[rstest::rstest]
 	fn configured_oidc_accepts_lifetime_overrides_without_legacy_provider_variables() {
 		// Arrange: files or native settings already supplied the provider.
 		let data = values_with_oidc(
@@ -312,6 +360,56 @@ mod tests {
 	}
 
 	#[rstest::rstest]
+	fn deployment_variables_preserve_workload_login_and_options() {
+		let data = values(|name| match name {
+            "DATABASE_URL" => Some("postgres://aidash_worker@localhost:5433/aidash?sslmode=verify-full&application_name=worker".into()),
+            "AIDASH_DEPLOYMENT_ID" => Some("aidash://test".into()),
+            "AIDASH_WORKER_SLOTS" => Some("2".into()),
+            _ => None,
+        }).unwrap();
+		let db = &data["core"]["databases"]["default"];
+		assert!(db.get("password").is_none());
+		assert_eq!(db["user"], "aidash_worker");
+		assert_eq!(db["port"], 5433);
+		assert_eq!(db["options"]["sslmode"], "verify-full");
+		assert_eq!(db["options"]["application_name"], "worker");
+		assert_eq!(data["deployment"]["worker_count"], "2");
+		assert!(!data.contains_key("dashboard"));
+	}
+
+	#[rstest::rstest]
+	#[case::true_text(Some("true"), Some(true))]
+	#[case::one(Some("1"), Some(true))]
+	#[case::false_text(Some("false"), Some(false))]
+	#[case::absent(None, None)]
+	fn demo_data_enabled_participates_in_settings_composition(
+		#[case] variable: Option<&str>,
+		#[case] expected: Option<bool>,
+	) {
+		use crate::apps::identity::serializers::demo_data_settings::DemoDataSettings;
+		// Arrange: the migration Job exports AIDASH_DEMO_DATA_ENABLED.
+		let data = values(|name| match name {
+			"AIDASH_DEMO_DATA_ENABLED" => variable.map(str::to_owned),
+			_ => None,
+		})
+		.unwrap();
+		// Act: deserialize the fragment the composed settings consume.
+		let settings = data
+			.get("demo_data")
+			.map(|value| serde_json::from_value::<DemoDataSettings>(value.clone()).unwrap());
+		// Assert: only an explicit value overrides the default, which is off.
+		assert_eq!(settings.map(|settings| settings.enabled), expected);
+	}
+
+	#[rstest::rstest]
+	fn malformed_demo_data_enabled_fails_settings_deserialization() {
+		use crate::apps::identity::serializers::demo_data_settings::DemoDataSettings;
+		let data =
+			values(|name| (name == "AIDASH_DEMO_DATA_ENABLED").then(|| "maybe".into())).unwrap();
+		assert!(serde_json::from_value::<DemoDataSettings>(data["demo_data"].clone()).is_err());
+	}
+
+	#[rstest::rstest]
 	#[case::listed(Some(" http://ollama.lan:11434 , https://models.lan:443,"), Some(&["http://ollama.lan:11434", "https://models.lan"][..]))]
 	#[case::absent(None, None)]
 	fn keyless_private_origins_participate_in_settings_composition(
@@ -343,6 +441,19 @@ mod tests {
 				assert_eq!(origins, aidash_domain::keyless::PermittedOrigins::default());
 			}
 		}
+	}
+
+	#[rstest::rstest]
+	fn malformed_keyless_private_origins_fail_settings_validation() {
+		let data = values(|name| match name {
+			"AIDASH_KEYLESS_PRIVATE_ORIGINS" => Some("http://ollama.lan/v1".into()),
+			_ => None,
+		})
+		.unwrap();
+		let settings: crate::apps::identity::serializers::keyless_endpoints::KeylessEndpointSettings =
+			serde_json::from_value(data["keyless_endpoints"].clone()).unwrap();
+		use reinhardt::conf::settings::{fragment::SettingsValidation, profile::Profile};
+		assert!(settings.validate(&Profile::Development).is_err());
 	}
 
 	#[rstest::rstest]
@@ -378,6 +489,60 @@ mod tests {
 	}
 
 	#[rstest::rstest]
+	#[case::defaults(None, None, None, true)]
+	#[case::api(Some("https://cluster.example.test"), None, None, true)]
+	#[case::ca(None, Some("/run/fixture/ca.crt"), None, true)]
+	#[case::token(None, None, Some("/run/fixture/token"), true)]
+	#[case::custom(
+		Some("https://cluster.example.test"),
+		Some("/run/fixture/ca.crt"),
+		Some("/run/fixture/token"),
+		true
+	)]
+	#[case::transport_only(
+		Some("https://cluster.example.test"),
+		Some("/run/fixture/ca.crt"),
+		Some("/run/fixture/token"),
+		false
+	)]
+	fn kubernetes_transport_overrides_preserve_composed_defaults(
+		#[case] endpoint: Option<&str>,
+		#[case] ca_file: Option<&str>,
+		#[case] token_file: Option<&str>,
+		#[case] observations: bool,
+	) {
+		// Arrange: transport-only variables must not enable observations.
+		let data = values(|name| match name {
+			"AIDASH_KUBERNETES_NAMESPACE" => observations.then(|| "fixture".into()),
+			"AIDASH_KUBERNETES_RELEASE" => observations.then(|| "migration".into()),
+			"AIDASH_KUBERNETES_API" => endpoint.map(str::to_owned),
+			"AIDASH_KUBERNETES_CA_FILE" => ca_file.map(str::to_owned),
+			"AIDASH_KUBERNETES_TOKEN_FILE" => token_file.map(str::to_owned),
+			_ => None,
+		})
+		.unwrap();
+		// Act
+		let settings: crate::apps::operations::serializers::settings::KubernetesSettings =
+			serde_json::from_value(data["kubernetes"].clone()).unwrap();
+		// Assert: omitted transport fields retain their in-cluster defaults.
+		assert_eq!(settings.enabled, observations);
+		assert_eq!(
+			settings.endpoint,
+			endpoint.unwrap_or("https://kubernetes.default.svc")
+		);
+		assert_eq!(
+			settings.ca_file,
+			ca_file.unwrap_or("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+		);
+		assert_eq!(
+			settings.token_file,
+			token_file.unwrap_or("/var/run/secrets/kubernetes.io/serviceaccount/token")
+		);
+		use reinhardt::conf::settings::{fragment::SettingsValidation, profile::Profile};
+		assert!(settings.validate(&Profile::Development).is_ok());
+	}
+
+	#[rstest::rstest]
 	fn invalid_database_urls_do_not_expose_credentials() {
 		for value in [
 			"https://secret:password@example.test/database",
@@ -391,5 +556,35 @@ mod tests {
 				"Parse error: DATABASE_URL must use PostgreSQL certificate authentication with verify-full"
 			);
 		}
+	}
+
+	#[rstest::rstest]
+	fn optional_redis_and_history_generation_map_into_cache_settings() {
+		let absent = values(|_| None).unwrap();
+		assert!(!absent.contains_key("cache"));
+		assert!(!absent.contains_key("journal_cache"));
+
+		let redis_only = values(|name| match name {
+			"REDIS_URL" => Some("redis://127.0.0.1:6379".into()),
+			_ => None,
+		})
+		.unwrap();
+		assert_eq!(
+			redis_only["cache"],
+			json!({"backend": "redis", "location": "redis://127.0.0.1:6379"})
+		);
+
+		let preferred = values(|name| match name {
+			"AIDASH_REDIS_URL" => Some("rediss://cache.internal:6380".into()),
+			"REDIS_URL" => Some("redis://127.0.0.1:6379".into()),
+			"AIDASH_CACHE_HISTORY_GENERATION" => Some("4".into()),
+			_ => None,
+		})
+		.unwrap();
+		assert_eq!(
+			preferred["cache"],
+			json!({"backend": "redis", "location": "rediss://cache.internal:6380"})
+		);
+		assert_eq!(preferred["journal_cache"], json!({"history_generation": 4}));
 	}
 }

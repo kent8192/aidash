@@ -419,6 +419,28 @@ mod tests {
 		Ok(())
 	}
 	#[test]
+	fn manifest_order_differs_from_search_and_resumes_after_delete() -> Result<()> {
+		let temp = tempfile::tempdir()?;
+		let d = File::open(temp.path())?;
+		mkdir(&temp.path().join("a"))?;
+		for name in ["a/z", "a.txt", "b", "a/b.log"] {
+			fs::write(temp.path().join(name), b"hit\n")?
+		}
+		let mut q = json!({"include":[],"exclude":["*.log"],"ignore_files":[],"max_files":1});
+		let m = walk::list(&d, "manifest", &q)?;
+		assert_eq!(m["files"][0]["path"], "a.txt");
+		assert_eq!(m["truncated"], true);
+		q["after"] = json!("b");
+		assert_eq!(walk::list(&d, "manifest", &q)?["files"][0]["path"], "a/z");
+		let mut q = json!({"pattern":"hit","regex":false,"max_results":1});
+		let result = walk::list(&d, "search", &q)?;
+		assert_eq!(result["matches"][0]["path"], "a/b.log");
+		q["after"] = result["next"].clone();
+		fs::remove_file(temp.path().join("a/z"))?;
+		assert_eq!(walk::list(&d, "search", &q)?["matches"][0]["path"], "a.txt");
+		Ok(())
+	}
+	#[test]
 	fn failed_patch_preserves_previous_files_and_claim() -> Result<()> {
 		let temp = tempfile::tempdir()?;
 		let d = File::open(temp.path())?;
@@ -431,6 +453,29 @@ mod tests {
 			"patch_receipt_incomplete"
 		);
 		assert_eq!(fs::read(temp.path().join("a"))?, b"old");
+		Ok(())
+	}
+	#[test]
+	fn a_missing_receipt_and_an_unfinished_one_have_different_codes() -> Result<()> {
+		let temp = tempfile::tempdir()?;
+		let d = File::open(temp.path())?;
+		let state = temp.path().join("state");
+		let mut q = json!({"run_id":"r","claim_id":"00000000-0000-0000-0000-000000000002","apply":false,"patch":"*** Begin Patch\n*** Add File: b\n+new\n*** End Patch"});
+		assert_eq!(
+			error(patch::apply(&d, &state, &q).unwrap_err())["code"],
+			"patch_receipt_unavailable"
+		);
+		// A helper stopped midway leaves the receipt it saved before changing files.
+		q["apply"] = json!(true);
+		patch::apply(&d, &state, &q)?;
+		let receipt = state.join("patch-00000000-0000-0000-0000-000000000002.json");
+		let mut saved: Value = serde_json::from_slice(&fs::read(&receipt)?)?;
+		saved["result"] = Value::Null;
+		fs::write(&receipt, saved.to_string())?;
+		assert_eq!(
+			error(patch::apply(&d, &state, &q).unwrap_err())["code"],
+			"patch_receipt_incomplete"
+		);
 		Ok(())
 	}
 	#[test]

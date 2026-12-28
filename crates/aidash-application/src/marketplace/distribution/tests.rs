@@ -305,3 +305,26 @@ async fn hidden_dependency_removes_read_and_install_without_hiding_owner_managem
 			.any(|(action, _)| action == "marketplace.install")
 	);
 }
+
+#[tokio::test]
+async fn migrated_native_dependency_preserves_read_and_install_only_for_the_frozen_content() {
+	let mut root = version("root", "recipient");
+	let mut child = entry("child");
+	child.kind = "agent".into();
+	child.config = json!({"instructions":"Assist.", "bindings":[], "exposure":{"version":"deferred@1","skill_bytes":32000}});
+	root.dependencies.push(Dependency {
+		reference: reference(&child),
+		kind: child.kind.clone(),
+		digest: aidash_domain::marketplace::definitions::content(&child),
+		package: None,
+	});
+	let mut scope = Fixture::new(root.clone());
+	scope.pre_0138 = Some(child.clone());
+	child.config["exposure"] = json!({"version":"deferred@1"});
+	scope.entries.insert(child.id.clone(), child);
+	let visible = summary(&mut scope, &root, "local").await.unwrap();
+	assert_eq!(visible.actions, vec!["read", "install", "share", "consent"]);
+	scope.entries.get_mut("child").unwrap().config["instructions"] = json!("Changed");
+	let hidden = summary(&mut scope, &root, "local").await.unwrap();
+	assert_eq!(hidden.actions, vec!["share", "consent"]);
+}

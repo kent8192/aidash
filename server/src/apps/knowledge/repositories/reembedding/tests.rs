@@ -631,6 +631,76 @@ async fn interrupted_dispatch_stays_held_after_claim_expiry_until_an_explicit_re
 
 #[rstest]
 #[tokio::test]
+async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let f = Fixture::new(&database).await;
+	let scope = TenancyScope::tenant(TENANT).unwrap();
+	let (old, source) = f
+		.store
+		.pool
+		.atomic(&scope, async |tx| {
+			let claim = embedding_settings::claim(tx, TENANT, f.revision)
+				.await?
+				.unwrap();
+			Ok((claim, sources(tx, &f.original, false).await?.pop().unwrap()))
+		})
+		.await
+		.unwrap();
+	let digest = aidash_domain::semantic::indexing::content_digest("Annual leave");
+	let replacement = paid::Replacement::claimed(&old, &source.entry, &source.authority, &digest);
+	// Renewal changes only ownership. Neither the model nor the request,
+	// source identity or settings revision can distinguish this stale send.
+	let result = test_root(async |outside| {
+		paid::run_index(
+			outside,
+			&f.store,
+			Some(replacement),
+			async |_outside, dispatch: Option<paid::Attempt>| {
+				let current = f
+					.store
+					.pool
+					.atomic(&scope, async |tx| old.renew(tx).await)
+					.await
+					.unwrap();
+				f.store
+					.pool
+					.atomic(&scope, async |tx| current.require(tx, false).await)
+					.await
+					.unwrap();
+				dispatch.unwrap().0.begin(None).await?;
+				panic!("a superseded claim was admitted");
+			},
+		)
+		.await
+	})
+	.await;
+	assert!(result.is_err());
+	let sql = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("embedding_attempts"))
+		.and_where(Expr::col("tenant").eq(TENANT))
+		.and_where(Expr::col("source_id").eq(Expr::value(f.source.id)))
+		.to_string(PostgresQueryBuilder);
+	assert!(
+		native::query(&sql)
+			.fetch_optional(f.store.pool.in_scope(&scope))
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert_eq!(f.calls(), 0);
+	f.expire().await;
+	let staged = f.stage().await;
+	crate::database::test_root(async |outside| staged.activate(outside, &f.store).await)
+		.await
+		.unwrap();
+	assert_eq!(f.calls(), 1);
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_slow_embedding_does_not_serialize_other_tenant_switches(
 	#[future] database: DatabaseFixture,
 ) {

@@ -472,3 +472,46 @@ async fn an_attach_time_listing_that_fails_says_why_and_lists_nothing(
 		}
 	);
 }
+
+#[rstest::rstest]
+#[case::not_connected(
+	Error::Invalid(aidash_domain::oauth_connections::CONNECTION_REQUIRED.into()),
+	"connection_required"
+)]
+#[case::shared_secret(
+	Error::Invalid(aidash_domain::tenant_secrets::UNAVAILABLE.into()),
+	"secret_unavailable"
+)]
+#[case::personal_secret(
+	crate::tenant_secrets::personal_required("docs-token"),
+	"secret_unavailable"
+)]
+fn an_unresolved_credential_is_a_typed_reason(#[case] error: Error, #[case] reason: &str) {
+	assert_eq!(
+		AttachListing::unavailable(&error),
+		AttachListing::Unavailable {
+			reason: reason.into()
+		}
+	);
+}
+
+#[test]
+fn agent_bindings_decodes_pre_0138_snapshot_with_retired_exposure_budgets() {
+	let mut snapshot = plugin_snapshot(vec![], serde_json::Value::Null);
+	let agent = snapshot
+		.definitions
+		.iter_mut()
+		.find(|d| d.identity == snapshot.agent)
+		.unwrap();
+	agent.definition.config["exposure"] = json!({
+		"version": "deferred@1",
+		"metadata_bytes": 4096,
+		"schema_bytes": 16384,
+		"skill_bytes": 32768
+	});
+	let bindings = agent_bindings(&snapshot).expect("stored pre-0138 snapshot must decode");
+	assert_eq!(
+		bindings.exposure_policy().unwrap(),
+		aidash_domain::exposure::ExposurePolicy::Deferred
+	);
+}

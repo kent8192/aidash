@@ -130,6 +130,40 @@ mod tests {
 	use rstest::rstest;
 
 	#[rstest]
+	#[case(ProjectionVersion::Native)]
+	#[case(ProjectionVersion::NativeV4)]
+	fn older_runs_have_no_new_rendering_or_fields(#[case] revision: ProjectionVersion) {
+		let mut context = Context {
+			native_revision: revision,
+			..Default::default()
+		};
+		let original = serde_json::to_vec(&context).unwrap();
+		context.pin_native_cache(&[], 2);
+		assert_eq!(serde_json::to_vec(&context).unwrap(), original);
+		assert!(
+			serde_json::to_value(context)
+				.unwrap()
+				.get("cache_pin")
+				.is_none()
+		);
+	}
+
+	#[rstest]
+	fn ordinary_image_replay_records_an_explicit_null_cap_in_the_witness() {
+		let features = Features {
+			rendering: true,
+			on_demand_service_guidance: true,
+			exposure: true,
+			model_calls: true,
+			tool_results: true,
+			..Features::default()
+		};
+		let witness = serde_json::to_value(features).unwrap();
+		assert_eq!(witness.get("images"), Some(&serde_json::Value::Null));
+		assert!(witness.get("batch_image_eviction").is_none());
+	}
+
+	#[rstest]
 	fn malformed_pins_cannot_change_a_recovered_run() {
 		let mut stored = serde_json::to_value(Context::default()).unwrap();
 		stored["native_revision"] = serde_json::json!("native_v5");
@@ -154,6 +188,14 @@ mod tests {
 		stored["native_revision"] = serde_json::json!("native_v4");
 		assert!(serde_json::from_value::<Context>(stored).is_err());
 	}
+	#[rstest]
+	fn cache_threshold_can_only_advance_a_registered_compaction() {
+		let features: Features = serde_json::from_str(r#"{"compaction_tokens":80000}"#).unwrap();
+		assert_eq!(features.compaction_threshold(128000), 80000);
+		assert_eq!(features.compaction_threshold(64000), 64000);
+		assert_eq!(Features::default().compaction_threshold(128000), 128000);
+		assert!(serde_json::from_str::<Features>(r#"{"compaction_tokens":0}"#).is_err());
+	}
 
 	fn admit(model: EntityRef, routes: &[Route]) -> Context {
 		use crate::registry::bindings::{BINDING_SCHEMA, BindingSnapshot, QualifiedRef};
@@ -176,6 +218,21 @@ mod tests {
 		let mut context = Context::admitted(snapshot, Default::default());
 		context.pin_native_cache(routes, 7);
 		context
+	}
+
+	#[rstest]
+	#[case(Features{batch_image_eviction:true,..Features::default()})]
+	#[case(Features{on_demand_service_guidance:true,..Features::default()})]
+	fn dependent_settings_alone_cannot_activate_a_pilot(#[case] features: Features) {
+		let model = EntityRef {
+			id: "fixture".into(),
+			version: "1.0.0".into(),
+		};
+		let routes = [Route {
+			model: model.clone(),
+			features,
+		}];
+		assert_eq!(admit(model, &routes).cache_pin, None);
 	}
 
 	#[rstest]

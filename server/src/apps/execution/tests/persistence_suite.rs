@@ -29,8 +29,9 @@ mod delivery;
 use aidash_server::apps::registry::models::Definition;
 use aidash_server::apps::registry::services::states::DefinitionKind;
 use chrono::{DateTime, Utc};
+use reinhardt::db::orm::Model;
 use reinhardt::model;
-use rstest::fixture;
+use rstest::{fixture, rstest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -44,6 +45,28 @@ fn definition() -> Definition {
         .kind(DefinitionKind::Skill)
         .metadata(json!({"id":"policy-test","version":"1.0.0","kind":"skill","name":{"en":"Test"},"description":{"en":"Test"},"capabilities":[],"tags":[],"languages":["en"],"schema":{},"config":{"instructions":"Test"}}).into())
         .pre_0138_metadata(None).finish()
+}
+
+#[rstest]
+#[tokio::test]
+async fn registry_natural_key_round_trips_through_the_orm(
+	#[future] database: DatabaseFixture,
+	definition: Definition,
+) {
+	let database = database.await;
+	database.tenant("acme").await;
+	let mut connection = database.lease.handle();
+	let saved = Definition::objects()
+		.create_with_conn(&mut connection, &definition)
+		.await
+		.unwrap();
+	let loaded = Definition::objects()
+		.filter(Definition::field_id().eq(definition.id.clone()))
+		.filter(Definition::field_version().eq(definition.version.clone()))
+		.get_with_db(&mut connection)
+		.await
+		.unwrap();
+	assert_eq!(loaded, saved);
 }
 
 // Exercise a nullable production shape without changing the application's model inventory.
@@ -60,6 +83,33 @@ struct NullableIdentity {
 	last_valid_at: Option<DateTime<Utc>>,
 	#[field(null = true)]
 	disabled_at: Option<DateTime<Utc>>,
+}
+
+#[fixture]
+fn nullable_identity() -> NullableIdentity {
+	NullableIdentity::build()
+		.issuer("fixture")
+		.subject("alice")
+		.last_valid_at(None)
+		.disabled_at(None)
+		.finish()
+}
+
+#[rstest]
+#[tokio::test]
+async fn nullable_timestamps_round_trip_through_the_orm(
+	#[future] database: DatabaseFixture,
+	nullable_identity: NullableIdentity,
+) {
+	let database = database.await;
+	database.tenant("acme").await;
+	let mut connection = database.lease.handle();
+	let saved = NullableIdentity::objects()
+		.create_with_conn(&mut connection, &nullable_identity)
+		.await
+		.unwrap();
+	assert_eq!(saved.last_valid_at, None);
+	assert_eq!(saved.disabled_at, None);
 }
 
 #[path = "database_area_queue.rs"]

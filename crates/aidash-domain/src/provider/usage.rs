@@ -215,6 +215,7 @@ impl UsageOutcome {
 mod tests {
 	use super::*;
 	use rstest::rstest;
+	use serde_json::json;
 
 	#[rstest]
 	#[case::integer("2", Some(2_000_000_000))]
@@ -246,6 +247,14 @@ mod tests {
 	}
 
 	#[rstest]
+	#[case::string("\"0.1\"")]
+	#[case::null("null")]
+	#[case::boolean("true")]
+	fn non_number_json_text_is_not_a_cost(#[case] text: &str) {
+		assert_eq!(parse_nanocredits(text), None);
+	}
+
+	#[rstest]
 	#[case::both(Some("0.002"), Some("0.0015"), Some(ProviderCost { nanocredits: 2_000_000, upstream_nanocredits: Some(1_500_000) }))]
 	#[case::cost_only(Some("0.002"), None, Some(ProviderCost { nanocredits: 2_000_000, upstream_nanocredits: None }))]
 	#[case::upstream_only(None, Some("0.0015"), None)]
@@ -257,5 +266,26 @@ mod tests {
 		#[case] expected: Option<ProviderCost>,
 	) {
 		assert_eq!(ProviderCost::from_report(cost, upstream), expected);
+	}
+
+	#[rstest]
+	fn pending_responses_keep_the_previous_json_shape() {
+		let previous = json!({"text":"done","tool_calls":[],"input_tokens":3,"output_tokens":5,"usage_complete":true});
+		let response = crate::provider::ModelResponse {
+			text: "done".into(),
+			input_tokens: 3,
+			output_tokens: 5,
+			usage_complete: true,
+			reported: ReportedUsage {
+				input_tokens: Some(3),
+				output_tokens: Some(5),
+				cache_read_tokens: Some(2),
+				..Default::default()
+			},
+			..Default::default()
+		};
+		assert_eq!(serde_json::to_value(&response).unwrap(), previous);
+		let restored: crate::provider::ModelResponse = serde_json::from_value(previous).unwrap();
+		assert_eq!(restored.reported, ReportedUsage::default());
 	}
 }

@@ -57,3 +57,25 @@ impl SilentNodes {
 			.is_some_and(|deadline| *deadline > Instant::now())
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_silent_node_is_remembered_per_tenant_until_it_answers() {
+		let silent = SilentNodes::default();
+		silent.note("tenant-a", "aidash://other/b");
+		assert!(silent.recent("tenant-a", "aidash://other/b"));
+		assert!(!silent.recent("tenant-b", "aidash://other/b"));
+		silent.clear("tenant-a", "aidash://other/b");
+		assert!(!silent.recent("tenant-a", "aidash://other/b"));
+	}
+
+	#[test]
+	fn a_silent_node_is_forgotten_when_the_memory_runs_out() {
+		let silent = SilentNodes::remembering(Duration::ZERO);
+		silent.note("tenant-a", "aidash://other/b");
+		assert!(!silent.recent("tenant-a", "aidash://other/b"));
+	}
+}

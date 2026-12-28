@@ -233,6 +233,23 @@ async fn new_and_system_definitions_use_the_latest_policies() {
 	);
 }
 
+/// A builder cannot set a field that the classification leaves out, and an
+/// unknown field is not one it may choose.
+#[test]
+fn a_system_agent_sets_only_the_fields_its_builders_may_choose() {
+	let definition = |field: &str, value: Value| {
+		let mut agent = json!({"id":"aidash.fixture","kind":"agent","version":"1.0.0",
+			"name":{"en":"Fixture"},"description":{"en":"Fixture"},"config":{"instructions":"Work"}});
+		agent["config"][field] = value;
+		agent
+	};
+	agent_definition(definition("exposure", json!({"version":"deferred@1"}))).unwrap();
+	for (field, value) in [("prompt_cache", json!("explicit")), ("future", json!(1))] {
+		let error = agent_definition(definition(field, value)).unwrap_err();
+		assert!(error.to_string().contains(field), "{error}");
+	}
+}
+
 /// What the classification of the fields promises is what registration does.
 #[tokio::test]
 async fn registration_writes_exactly_the_policies_classified_as_pinned() {

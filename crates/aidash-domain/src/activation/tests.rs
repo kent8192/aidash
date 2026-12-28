@@ -36,6 +36,30 @@ fn invalid_references_cannot_become_executable(
 }
 
 #[rstest]
+fn version_rejection_precedes_scope_rejection(mut envelope: Envelope) {
+	// Arrange
+	envelope.version = 2;
+	envelope.node_id = "aidash://other".into();
+	envelope.generation = 0;
+	// Act
+	let result = Envelope::decode(&serde_json::to_vec(&envelope).unwrap(), "aidash://home");
+	// Assert
+	assert_eq!(result.unwrap_err(), QuarantineReason::UnsupportedVersion);
+}
+
+#[rstest]
+fn reference_contract_remains_exact(envelope: Envelope) {
+	// Arrange
+	let expected = json!({"version":1,"node_id":"aidash://home","run_id":Uuid::from_u128(1),"activation_id":Uuid::from_u128(2),"generation":7});
+	// Act
+	let decoded =
+		Envelope::decode(&serde_json::to_vec(&expected).unwrap(), "aidash://home").unwrap();
+	// Assert
+	assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
+	assert_eq!(serde_json::to_value(envelope).unwrap(), expected);
+}
+
+#[rstest]
 fn obligation_binding_requires_both_run_and_generation(envelope: Envelope) {
 	// Arrange
 	let mut row = Obligation {

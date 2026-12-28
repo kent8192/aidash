@@ -116,4 +116,17 @@ mod tests {
 			}
 		}
 	}
+
+	#[test]
+	fn journal_lifecycle_distinguishes_ineligible_extraction() {
+		use ExtractionOutcome::*;
+		for phase in [RunPhase::Completed, RunPhase::Failed] {
+			assert_eq!(ExtractionOutcome::initial(phase, true), Pending);
+			assert_eq!(ExtractionOutcome::initial(phase, false), NotApplicable);
+		}
+		assert_eq!(
+			ExtractionOutcome::initial(RunPhase::Cancelled, true),
+			NotApplicable
+		);
+	}
 }

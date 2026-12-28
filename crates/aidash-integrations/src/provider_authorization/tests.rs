@@ -74,3 +74,16 @@ async fn rejected_codes_fail_without_echoing_the_provider_body() {
 		assert_eq!(matches!(error, Error::Invalid(_)), rejected, "{status}");
 	}
 }
+
+#[tokio::test]
+async fn empty_or_oversized_codes_are_refused_locally() {
+	let exchange = OpenRouterAuthorization::at(reqwest::Client::new(), "http://127.0.0.1:9".into());
+	for code in [String::new(), "c".repeat(1025)] {
+		assert!(matches!(
+			exchange
+				.exchange(Provider::Openrouter, &code, &"verifier".into())
+				.await,
+			Err(Error::Invalid(_))
+		));
+	}
+}

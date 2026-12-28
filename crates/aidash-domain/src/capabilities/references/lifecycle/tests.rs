@@ -32,6 +32,19 @@ fn invalid_originals_are_rejected_as_invalid_uploads(mut upload: Upload, #[case]
 	);
 }
 
+#[rstest]
+fn a_reference_file_has_no_size_cap_but_keeps_its_name_boundary(upload: Upload) {
+	// A 2 GiB book is accepted: the Tenant's storage bounds it (#1168 decision 5).
+	let mut input = upload;
+	input.size = 2 << 30;
+	input.media_type = "application/pdf".into();
+	assert!(validate_upload(&input).is_ok());
+	input.name = "a".repeat(255);
+	assert!(validate_upload(&input).is_ok());
+	input.name.push('a');
+	assert!(validate_upload(&input).is_err());
+}
+
 #[fixture]
 fn record(upload: Upload) -> Record {
 	Record {
@@ -45,6 +58,26 @@ fn record(upload: Upload) -> Record {
 		data: json!({"input":upload,"chunks":[],"uploaded_bytes":7,"original":null,"extraction":null}),
 		expires_at: None,
 	}
+}
+
+#[rstest]
+fn skipped_pages_are_shown_with_the_reference(mut record: Record) {
+	record.data["skipped_pages"] = json!([4, 9]);
+	assert_eq!(view(&record).unwrap().skipped_pages, vec![4, 9]);
+}
+
+#[rstest]
+fn parser_completion_preserves_the_original_and_schedules_only_a_receipt(mut record: Record) {
+	let original = json!({"binding":"immutable"});
+	record.data["original"] = original.clone();
+	finish_extraction(&mut record, "encrypted", "runner-digest");
+	assert_eq!(record.state, "ready");
+	assert!(record.expires_at.is_none());
+	assert_eq!(record.data["original"], original);
+	assert_eq!(record.data["receipt_pending"], true);
+	assert_eq!(record.data["runner_digest"], "runner-digest");
+	assert_eq!(record.data["extraction_state"], "encrypted");
+	assert_eq!(record.revision, 3);
 }
 
 #[rstest]
@@ -66,6 +99,76 @@ fn a_lost_extraction_starts_anew_until_its_last_attempt(mut record: Record) {
 	let shown = view(&record).unwrap();
 	assert_eq!(shown.extraction_state.as_deref(), Some("runtime_lost"));
 	assert_eq!(shown.extraction_attempt, None);
+}
+
+#[rstest]
+fn a_lost_extraction_fails_at_once_while_nothing_can_be_sent(mut record: Record) {
+	lose_extraction(&mut record, false);
+	assert_eq!(record.state, "failed");
+	assert_eq!(record.data["extraction_state"], "runtime_lost");
+}
+
+#[rstest]
+fn receipt_pages_advance_over_failed_rows_and_wrap_at_the_end() {
+	let page = vec![
+		(Uuid::from_u128(1), json!({})),
+		(Uuid::from_u128(2), json!({})),
+	];
+	assert_eq!(next_receipt_cursor(&page), Uuid::from_u128(2));
+	assert_eq!(next_receipt_cursor(&page[..1]), Uuid::from_u128(1));
+	assert_eq!(next_receipt_cursor(&[]), Uuid::nil());
+}
+
+#[rstest]
+fn the_reference_view_keeps_original_and_extraction_metadata_nullable(record: Record) {
+	let value = view(&record).unwrap();
+	assert_eq!(value.reference_id, record.id);
+	assert_eq!(value.revision, 3);
+	assert_eq!(value.uploaded_bytes, 7);
+	assert!(value.original.is_none());
+	assert!(value.extraction.is_none());
+	assert!(value.extraction_state.is_none());
+}
+
+#[test]
+fn content_decides_how_a_file_is_read_whatever_its_declared_type() {
+	assert_eq!(readability(b"# plan\n"), Readability::Text);
+	assert_eq!(readability("東京の資料".as_bytes()), Readability::Text);
+	assert_eq!(readability(b"%PDF-1.7"), Readability::Parser);
+	assert_eq!(readability(b"PK\x03\x04"), Readability::Parser);
+	assert_eq!(readability(b"PKCE flow notes"), Readability::Text);
+	assert_eq!(
+		readability(&[0x93, 0xfa, 0x96, 0x7b]),
+		Readability::Unsupported
+	);
+	assert_eq!(readability(b"text\0with nul"), Readability::Unsupported);
+	assert_eq!(sniffed_media_type(b"%PDF-1.7"), "application/pdf");
+	// A part that cuts a character in two still reads as text once the rest
+	// arrives, unless the file really ends there.
+	let text = "東京の資料".as_bytes();
+	let mut whole = ReadabilityCheck::default();
+	assert_eq!(whole.feed(&text[..4]), None);
+	assert_eq!(whole.feed(&text[4..]), None);
+	assert_eq!(whole.finish(), Readability::Text);
+	let mut cut = ReadabilityCheck::default();
+	assert_eq!(cut.feed(&text[..4]), None);
+	assert_eq!(cut.finish(), Readability::Unsupported);
+	let mut invalid = ReadabilityCheck::default();
+	assert_eq!(
+		invalid.feed(&[0x93, 0xfa, 0x96, 0x7b]),
+		Some(Readability::Unsupported)
+	);
+	assert_eq!(sniffed_media_type(b"# plan"), "text/plain");
+}
+
+#[test]
+fn a_text_file_counts_its_original_and_a_parsed_file_its_extraction() {
+	let text = json!({"plain_text":true,"original":{"size":10},"extraction":null});
+	let parsed = json!({"original":{"size":10},"extraction":{"size":3}});
+	let unreadable = json!({"original":{"size":10},"extraction":null});
+	assert_eq!(text_bytes(&text), 10);
+	assert_eq!(text_bytes(&parsed), 3);
+	assert_eq!(text_bytes(&unreadable), 0);
 }
 
 #[rstest]

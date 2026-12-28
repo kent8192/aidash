@@ -1,8 +1,9 @@
 use super::*;
 use aidash_application::{OutsideTx, provider_access::Access};
 use aidash_domain::{
+	agent_plugin::interaction::SamplingMessage,
 	projection::native::{Envelope, NativeContext, NativeMessage, Source as NativeSource, Trust},
-	provider::ModelContext,
+	provider::{ModelContext, SamplingContext},
 };
 use axum::{
 	Json, Router,
@@ -51,6 +52,16 @@ fn plan_history(body: &Value) -> &[Value] {
 	&input[1..]
 }
 
+#[rstest::rstest]
+#[case("none", json!({"enabled": false}))]
+#[case("medium", json!({"effort": "medium"}))]
+fn openrouter_responses_reasoning_request_shape(#[case] effort: &str, #[case] expected: Value) {
+	let mut config = config();
+	config.reasoning_effort = serde_json::from_value(json!(effort)).unwrap();
+	let body = openrouter_request_body(&config, &request(), None, None, vec![], Default::default())
+		.unwrap();
+	assert_eq!(body["reasoning"], expected);
+}
 fn sse(events: &[Value]) -> String {
 	events
 		.iter()
@@ -82,6 +93,46 @@ fn completed_event(output: Value) -> Value {
 		"status":"completed","output":output,
 		"usage":{"input_tokens":1200,"input_tokens_details":{"cached_tokens":800},"output_tokens":90,"output_tokens_details":{"reasoning_tokens":40}}
 	}})
+}
+
+#[test]
+fn plan_keeps_its_request_bytes_and_ignores_openrouter_only_events_and_usage() {
+	let body = request_body(&config(), &request(), Some("salt-line\n"), None).unwrap();
+	assert_eq!(
+		body.to_string(),
+		r#"{"include":["reasoning.encrypted_content"],"input":[{"content":[{"text":"salt-line\nBe precise.","type":"input_text"}],"role":"developer"},{"content":[{"text":"{\"task\":\"summarize\"}","type":"input_text"}],"role":"user"}],"instructions":"","max_output_tokens":4096,"model":"gpt-fixture","reasoning":{"effort":"high"},"store":false,"stream":true,"tools":[{"description":"Tools of this Aidash agent.","name":"aidash","tools":[{"description":"Search the thread","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"},"strict":false,"type":"function"}],"type":"namespace"}]}"#
+	);
+	let mut terminal = completed_event(
+		json!([{"type":"message","content":[{"type":"output_text","text":"complete"}]}]),
+	);
+	terminal["response"]["usage"]["input_tokens_details"]["cache_write_tokens"] = json!(10);
+	terminal["response"]["usage"]["cost"] = json!(0.1);
+	let mut router_done = terminal.clone();
+	router_done["type"] = json!("response.done");
+	router_done["response"]["output"][0]["content"][0]["text"] = json!("early");
+	let (result, progress) = assemble(&sse(&[
+		json!({"type":"response.content_part.delta","delta":"early"}),
+		router_done,
+		terminal,
+	]));
+	let result = result.unwrap();
+	assert_eq!(result.text, "complete");
+	assert_eq!(result.reported.cache_write_tokens, None);
+	assert_eq!(result.reported.cost, None);
+	assert!(progress.is_empty());
+}
+
+/// With neither a salt nor instructions there is nothing to lead with: the
+/// body adds no empty developer message and still sends `instructions` empty.
+#[test]
+fn plan_requests_without_instructions_add_no_developer_message() {
+	let mut request = request();
+	request.instructions.clear();
+	let body = request_body(&config(), &request, None, None).unwrap();
+	assert_eq!(body["instructions"], "");
+	let input = body["input"].as_array().unwrap();
+	assert_eq!(input.len(), 1);
+	assert_eq!(input[0]["role"], "user");
 }
 
 #[test]
@@ -137,6 +188,30 @@ fn requests_carry_the_projected_context_without_server_state() {
 	] {
 		assert!(body.get(absent).is_none(), "{absent}");
 	}
+}
+
+#[rstest::rstest]
+#[case::sampling(
+	ModelContext::Sampling(SamplingContext { sampling_messages: vec![
+		SamplingMessage { role: "assistant".into(), text: "Earlier answer".into() },
+		SamplingMessage { role: "user".into(), text: "Server follow-up".into() },
+		SamplingMessage { role: "assistant".into(), text: "Server supplied draft".into() },
+	] }),
+	json!([{"role":"assistant","content":[{"type":"input_text","text":"Earlier answer"}]},{"role":"user","content":[{"type":"input_text","text":"Server follow-up"}]},{"role":"assistant","content":[{"type":"input_text","text":"Server supplied draft"}]}])
+)]
+fn request_contexts_preserve_all_content_and_message_roles(
+	#[case] context: ModelContext,
+	#[case] expected: Value,
+) {
+	let mut request = request();
+	request.context = context;
+	request.tools.clear();
+	let body = request_body(&config(), &request, None, None).unwrap();
+	assert_eq!(Value::Array(plan_history(&body).to_vec()), expected);
+	assert_eq!(
+		body["input"][0]["content"],
+		json!([{"type":"input_text","text":"Be precise."}])
+	);
 }
 
 fn envelope(source: NativeSource, content: Value) -> Envelope {
@@ -339,6 +414,29 @@ fn plan_requests_replay_only_reasoning_with_encrypted_content() {
 	);
 }
 
+/// The plan body asks for encrypted reasoning whenever reasoning is passed
+/// back, and not when the model turns passback off (#942).
+#[test]
+fn plan_requests_ask_for_encrypted_reasoning_only_with_passback() {
+	let body = request_body(&config(), &request(), None, None).unwrap();
+	assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+	let mut off = config();
+	off.reasoning_passback = Some(false);
+	let body = request_body(&off, &request(), None, None).unwrap();
+	assert!(body.get("include").is_none());
+	// OpenRouter is stateless and never sends it.
+	let body = openrouter_request_body(
+		&config(),
+		&request(),
+		None,
+		None,
+		vec![],
+		Default::default(),
+	)
+	.unwrap();
+	assert!(body.get("include").is_none());
+}
+
 /// Breakpoints are an OpenRouter control; the plan route never sends them.
 #[tokio::test]
 async fn a_plan_refuses_cache_breakpoints_before_resolving_access() {
@@ -359,6 +457,22 @@ async fn a_plan_refuses_cache_breakpoints_before_resolving_access() {
 		"{error:?}"
 	);
 	assert!(access.reports.lock().unwrap().is_empty());
+}
+
+#[test]
+fn audio_input_is_refused_before_any_request() {
+	for mut request in [request(), native_request()] {
+		request.content_parts = vec![ContentPart::Audio {
+			format: "wav".into(),
+			bytes: vec![0; 4],
+		}];
+		assert!(matches!(
+			request_body(&config(), &request, None, None),
+			Err(Error::Plan(Failure::Unsupported(
+				aidash_domain::plan_connections::Unsupported::Input
+			)))
+		));
+	}
 }
 
 #[test]
@@ -402,6 +516,94 @@ fn completed_streams_yield_text_tool_calls_and_usage_without_cost() {
 	assert!(!format!("{progress:?}").contains("Rust"));
 }
 
+#[rstest::rstest]
+#[case::response_failed(json!({"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"limit canary"}}}))]
+#[case::nested_error(json!({"type":"error","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"The ChatGPT user has reached their Subscription Sharing usage limit…"},"sequence_number":3}))]
+#[case::flat_error(json!({"type":"error","code":"subscription_sharing_usage_limit_exceeded","message":"limit canary"}))]
+#[case::flat_error_with_non_object_error(json!({"type":"error","code":"subscription_sharing_usage_limit_exceeded","message":"limit canary","error":"detail"}))]
+fn usage_limits_after_the_stream_opened_keep_the_plan_failure(#[case] event: Value) {
+	let stream = sse(&[
+		json!({"type":"response.output_text.delta","output_index":0,"delta":"partial"}),
+		event,
+	]);
+	let (result, _) = assemble(&stream);
+	let error = result.unwrap_err();
+	assert!(
+		matches!(error, Error::Plan(Failure::UsageLimit)),
+		"{error:?}"
+	);
+	assert!(
+		error
+			.to_string()
+			.contains("https://chatgpt.com/settings/usage")
+	);
+	assert!(!error.to_string().contains("canary"));
+}
+
+/// The real built-in, after optional-property projection and ChatGPT
+/// namespacing, must allow strict dispatch without inventing a Node address.
+#[test]
+fn strict_work_handoff_distinguishes_dispatch_from_a_node_reply() {
+	use aidash_application::tools::{builtins, check_call_arguments};
+	let mut request = request();
+	request.tools = vec![builtins()["work_handoff"].specification()];
+	let body = request_body(&config(), &request, None, None).unwrap();
+	let tool = &body["tools"][0]["tools"][0];
+	assert_eq!(tool["name"], "work_handoff");
+	assert_eq!(tool["strict"], true);
+	let schema = &tool["parameters"];
+	assert_eq!(schema["required"], json!(["instruction", "question"]));
+	let dispatch = json!({"instruction":"Review the report.","question":null});
+	let reply = json!({"instruction":"Use yen.","question":{
+		"task":"864a53e1-48fa-4ed0-9220-34ca738ae677",
+		"grant":"e87669c1-648a-43dc-9253-7927a88c5751",
+		"request":"44d216be-a90c-4eae-9578-41ea5237e304"
+	}});
+	for arguments in [dispatch, reply] {
+		check_call_arguments("work_handoff", schema, &arguments).unwrap();
+		let stream = sse(&[completed_event(json!([{
+			"type":"function_call","call_id":"handoff","namespace":"aidash",
+			"name":"work_handoff","arguments":arguments.to_string()
+		}]))]);
+		let calls = assemble(&stream).0.unwrap().tool_calls;
+		assert_eq!(calls.len(), 1);
+		assert_eq!(calls[0].name, "work_handoff");
+		assert_eq!(calls[0].arguments, arguments);
+	}
+	let partial = json!({"instruction":"Review the report.","question":{"task":null}});
+	assert!(check_call_arguments("work_handoff", schema, &partial).is_err());
+}
+
+/// Calls into the Aidash namespace map back to the Aidash tool names.
+#[test]
+fn namespaced_tool_calls_keep_the_aidash_tool_name() {
+	let stream = sse(&[
+		json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_1","namespace":"aidash","name":"search","arguments":""}}),
+		completed_event(json!([
+			{"type":"function_call","call_id":"call_1","namespace":"aidash","name":"search","arguments":"{}"},
+			{"type":"function_call","call_id":"call_2","name":"aidash.search","arguments":"{}"}
+		])),
+	]);
+	let (result, _) = assemble(&stream);
+	let names = result
+		.unwrap()
+		.tool_calls
+		.into_iter()
+		.map(|call| call.name)
+		.collect::<Vec<_>>();
+	assert_eq!(names, ["search", "search"]);
+}
+
+/// An overflow reported after the stream opened enters compact-and-retry
+/// rather than a transient retry of the same request.
+#[rstest::rstest]
+#[case::failed_event(json!({"type":"response.failed","response":{"status":"failed","error":{"code":"context_length_exceeded","message":"too long"}}}))]
+#[case::error_event(json!({"type":"error","code":"invalid_request_error","message":"This model's maximum context length is 128000 tokens"}))]
+fn streamed_context_overflow_keeps_its_classification(#[case] event: Value) {
+	let (result, _) = assemble(&sse(&[event]));
+	assert!(matches!(result, Err(Error::ContextOverflow)), "{result:?}");
+}
+
 /// OpenRouter puts its canonical `error_type` on the failed Responses object
 /// and collapses the native code, so the type alone decides the class.
 #[rstest::rstest]
@@ -436,6 +638,15 @@ fn openrouter_typed_responses_failures_need_no_provider_prose(
 			),
 		}
 	}
+}
+
+#[test]
+fn unavailable_plan_usage_after_the_stream_opened_is_transient() {
+	let stream = sse(&[
+		json!({"type":"error","code":"subscription_sharing_usage_unavailable","message":"later"}),
+	]);
+	let (result, _) = assemble(&stream);
+	assert!(matches!(result, Err(Error::Upstream(_))));
 }
 
 #[test]
@@ -475,6 +686,20 @@ fn truncated_and_filtered_responses_keep_their_usage() {
 }
 
 #[test]
+fn refusals_are_typed_and_never_yield_tool_calls() {
+	let result = completed(
+		&completed_event(json!([
+			{"type":"message","content":[{"type":"refusal","refusal":"no"}]},
+			{"type":"function_call","call_id":"call_1","name":"search","arguments":"{}"}
+		]))["response"],
+	);
+	assert!(matches!(
+		result,
+		Err(Error::TerminalResponse(ContextFailure::Refused, _))
+	));
+}
+
+#[test]
 fn invalid_outputs_are_rejected_like_chat_completions() {
 	for output in [
 		json!([]),
@@ -492,6 +717,46 @@ fn invalid_outputs_are_rejected_like_chat_completions() {
 	}
 }
 
+/// Argument text that is not a JSON object is a Rejected Call, never a failed
+/// model call; blank text is a call without arguments (#1193).
+#[rstest::rstest]
+#[case::not_an_object("[1]", Some("invalid arguments: expected a JSON object, got array"))]
+#[case::not_json("{", Some("invalid arguments: not valid JSON ("))]
+#[case::blank("", None)]
+fn broken_arguments_are_rejected_calls(#[case] arguments: &str, #[case] error: Option<&str>) {
+	let output = json!([{"type":"function_call","call_id":"a","name":"x","arguments":arguments}]);
+
+	let completed = completed(&completed_event(output.clone())["response"]).unwrap();
+	let (streamed, _) = assemble(&sse(&[completed_event(output)]));
+
+	for response in [completed, streamed.unwrap()] {
+		let call = &response.tool_calls[0];
+		match error {
+			Some(error) => {
+				assert!(call.unparsed_arguments().unwrap().starts_with(error));
+				assert_eq!(*call.model_arguments(), json!({}));
+			}
+			None => assert_eq!(call.arguments, json!({})),
+		}
+	}
+}
+
+#[test]
+fn an_incomplete_response_with_broken_arguments_still_fails() {
+	let mut event = completed_event(json!([
+		{"type":"function_call","call_id":"a","name":"x","arguments":"{\"path\":"}
+	]));
+	event["response"]["status"] = json!("incomplete");
+	assert!(completed(&event["response"]).is_err());
+}
+
+#[test]
+fn streams_without_a_terminal_event_are_incomplete() {
+	let stream = sse(&[json!({"type":"response.output_text.delta","output_index":0,"delta":"x"})]);
+	let (result, _) = assemble(&stream);
+	assert!(matches!(result, Err(Error::Upstream(_))));
+}
+
 #[test]
 fn oversized_streams_are_refused() {
 	let recorder = Recorder::default();
@@ -502,6 +767,89 @@ fn oversized_streams_are_refused() {
 			.push(format!("data: {event}\n\n").as_bytes())
 			.is_err()
 	);
+}
+
+/// Function calls without an identity still cost their structure, so distinct
+/// output indices cannot grow the call table without reaching the cap.
+#[test]
+fn anonymous_function_calls_count_against_the_output_limit() {
+	let recorder = Recorder::default();
+	let mut assembler = Assembler::new(&recorder, 1024);
+	let refused = (0..64).any(|index| {
+		let event = json!({"type":"response.output_item.added","output_index":index,
+			"item":{"type":"function_call"}});
+		assembler
+			.push(format!("data: {event}\n\n").as_bytes())
+			.is_err()
+	});
+	assert!(refused);
+}
+
+/// Bytes of a data line still arriving keep the stream alive; comments do so
+/// before output, while other fields do not.
+#[test]
+fn partial_data_lines_are_liveness() {
+	let recorder = Recorder::default();
+	let mut assembler = Assembler::new(&recorder, MAX_RESPONSE_BYTES);
+	assert!(assembler.push(b": keep-alive\n").unwrap());
+	assert!(!assembler.push(b"event: response.completed\n").unwrap());
+	assert!(assembler.push(b"data: {\"type\":\"response.").unwrap());
+	assert!(assembler.push(b"completed\"").unwrap());
+	let mut empty = Assembler::new(&recorder, MAX_RESPONSE_BYTES);
+	assert!(!empty.push(b"data:\n").unwrap());
+}
+
+#[test]
+fn rejections_follow_the_plan_error_table() {
+	let cases = [
+		(
+			429,
+			json!({"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"x"}}),
+			"usage",
+		),
+		(401, json!({"detail":"not accepted"}), "refresh"),
+		(
+			403,
+			json!({"error":{"code":"subscription_sharing_user_not_eligible"}}),
+			"ineligible",
+		),
+		(
+			503,
+			json!({"detail":"direct routing unavailable"}),
+			"transient",
+		),
+		(
+			400,
+			json!({"error":{"code":"context_length_exceeded","message":"too long"}}),
+			"overflow",
+		),
+		(
+			400,
+			json!({"error":{"code":"subscription_sharing_unsupported_capability","param":"tools[0]"}}),
+			"unsupported",
+		),
+	];
+	for (status, body, expected) in cases {
+		let rejection = plan_rejection(status, Some(&body));
+		let matched = match expected {
+			"usage" => matches!(rejection.error, Error::Plan(Failure::UsageLimit)),
+			"refresh" => {
+				rejection.disposition == Some(Disposition::RefreshThenReconnect)
+					&& matches!(rejection.error, Error::Plan(Failure::NeedsReconnection))
+			}
+			"ineligible" => rejection.disposition == Some(Disposition::MarkIneligible),
+			"transient" => matches!(rejection.error, Error::Upstream(_)),
+			"overflow" => matches!(rejection.error, Error::ContextOverflow),
+			"unsupported" => matches!(
+				rejection.error,
+				Error::Plan(Failure::Unsupported(
+					aidash_domain::plan_connections::Unsupported::Tools
+				))
+			),
+			_ => unreachable!(),
+		};
+		assert!(matched, "{status} {body}: {:?}", rejection.error);
+	}
 }
 
 /// Hands out a bearer that changes after each forced refresh.
@@ -593,6 +941,50 @@ fn provider(url: &str, refresh_succeeds: bool) -> (ResponsesProvider, Arc<FakeAc
 }
 fn stream_response(events: &[Value]) -> axum::response::Response {
 	([(header::CONTENT_TYPE, "text/event-stream")], sse(events)).into_response()
+}
+
+#[rstest::rstest]
+#[case::typed(true)]
+#[case::untyped(false)]
+#[tokio::test]
+async fn plan_calls_stream_from_the_responses_endpoint_with_the_plan_bearer(
+	#[case] with_content_type: bool,
+) {
+	let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+	let history = seen.clone();
+	let app = Router::new().route(
+		"/responses",
+		post(move |headers: HeaderMap, Json(body): Json<Value>| {
+			let history = history.clone();
+			async move {
+				let bearer = headers[header::AUTHORIZATION].to_str().unwrap().to_owned();
+				history.lock().unwrap().push((bearer, body));
+				let mut response = stream_response(&[completed_event(json!([
+					{"type":"message","content":[{"type":"output_text","text":"done"}]}
+				]))]);
+				if !with_content_type {
+					response.headers_mut().remove(header::CONTENT_TYPE);
+				}
+				response
+			}
+		}),
+	);
+	let (url, _server) = serve(app).await;
+	let (plan, access) = provider(&url, true);
+	let recorder = Recorder::default();
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| plan.infer(outside, request(), &recorder).await,
+		))
+		.await
+		.unwrap();
+	assert_eq!(result.text, "done");
+	let seen = seen.lock().unwrap();
+	assert_eq!(seen[0].0, "Bearer access-0");
+	assert_eq!(seen[0].1["store"], false);
+	assert_eq!(seen[0].1["stream"], true);
+	assert!(access.reports.lock().unwrap().is_empty());
 }
 
 /// Plan usage keeps a Run on the machine holding its cache only when each
@@ -1044,7 +1436,7 @@ async fn usage_limits_fail_without_a_retry_and_ineligible_plans_are_reported() {
 mod openrouter {
 	use super::*;
 	use aidash_application::provider_access::ProviderAccess;
-	use aidash_domain::model::ProviderRouteEvidence;
+	use aidash_domain::model::{ProviderRouteEvidence, WireApi};
 	use axum::routing::get;
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1298,6 +1690,50 @@ mod openrouter {
 				.iter()
 				.all(|item| item.get("namespace").is_none())
 		);
+	}
+
+	#[tokio::test]
+	async fn non_streaming_parses_a_whole_response_with_cost() {
+		let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+		let history = seen.clone();
+		let app = Router::new().route(
+			"/v1/responses",
+			post(move |Json(body): Json<Value>| {
+				let history = history.clone();
+				async move {
+					history.lock().unwrap().push(body);
+					Json(responses_body(json!([
+						{"type":"message","content":[{"type":"output_text","text":"whole"}]}
+					])))
+				}
+			}),
+		);
+		let calls = Arc::new(AtomicUsize::new(0));
+		let (provider, _server) =
+			openrouter_provider(app, config("http://unused", false), calls).await;
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					provider
+						.infer(outside, request(), &Recorder::default())
+						.await
+				},
+			))
+			.await
+			.unwrap();
+		assert_eq!(result.text, "whole");
+		assert_eq!((result.input_tokens, result.output_tokens), (1200, 90));
+		assert_eq!(
+			result.reported.cost,
+			Some(ProviderCost {
+				nanocredits: 123_400,
+				upstream_nanocredits: Some(100_000)
+			})
+		);
+		let seen = seen.lock().unwrap();
+		assert!(seen[0].get("stream").is_none());
+		assert_eq!(seen[0]["max_output_tokens"], 512);
 	}
 
 	#[tokio::test]
@@ -1685,6 +2121,137 @@ mod openrouter {
 		assert!(signed.lock().unwrap().is_empty());
 	}
 
+	/// Closing Extraction resends a captured prefix with the markers it was
+	/// first sent with, although its own request asks for none. The issuer
+	/// must sign them, or the Cloud Broker refuses the replay.
+	#[tokio::test]
+	async fn a_replayed_marked_prefix_asks_the_issuer_for_breakpoints() {
+		use crate::inference::tests::RetainedRequest;
+
+		// Arrange
+		let (provider, _server, seen, signed) =
+			cached_provider("openai/gpt-6.1-terra", Some("explicit")).await;
+		let step = |breakpoints| {
+			let mut request = tool_step(breakpoints);
+			request.max_output_tokens = None;
+			request
+		};
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(outside, step(true), &Recorder::default())
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		let captured = seen.lock().unwrap()[0].clone();
+		// Act
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(outside, step(false), &RetainedRequest(captured.clone()))
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		// Assert
+		let seen = seen.lock().unwrap();
+		let items = captured["input"].as_array().unwrap();
+		assert_eq!(
+			seen[1]["input"].as_array().unwrap()[..items.len()],
+			items[..]
+		);
+		assert!(seen[1].to_string().contains("extract facts"));
+		assert_eq!(*signed.lock().unwrap(), [true, true]);
+	}
+
+	/// ADR 0251: a verified audio route takes the same nested part as Chat.
+	#[rstest::rstest]
+	#[case::declared(true)]
+	#[case::undeclared(false)]
+	#[tokio::test]
+	async fn audio_needs_a_declared_modality_and_a_verified_route(#[case] declared: bool) {
+		// Arrange
+		let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+		let history = seen.clone();
+		let app = Router::new()
+			.route(
+				"/v1/models/vendor/model/endpoints",
+				get(|| async {
+					Json(json!({"data":{"architecture":{"input_modalities":["text","audio"]},"endpoints":[{"tag":"vendor/route","context_length":100000}]}}))
+				}),
+			)
+			.route(
+				"/v1/responses",
+				post(move |Json(body): Json<Value>| {
+					let history = history.clone();
+					async move {
+						history.lock().unwrap().push(body);
+						Json(responses_body(json!([
+							{"type":"message","content":[{"type":"output_text","text":"heard"}]}
+						])))
+					}
+				}),
+			);
+		let now = chrono::Utc::now();
+		let mut config = config("http://unused", false);
+		if declared {
+			config.modalities = vec!["text".into(), "audio".into()];
+		}
+		config.media_routes = vec![aidash_domain::model::MediaRouteEvidence {
+			compression_opt_out: None,
+			tag: "vendor/route".into(),
+			formats: vec!["wav".into()],
+			source: "approval".into(),
+			verified_at: now - chrono::Duration::minutes(1),
+			expires_at: now + chrono::Duration::hours(1),
+		}];
+		let (provider, _server) = openrouter_provider_at(
+			app,
+			config,
+			Arc::new(AtomicUsize::new(0)),
+			Some(aidash_domain::data_protection::Level::SafetyRetention),
+		)
+		.await;
+		let mut request = run_request(None);
+		request.content_parts = vec![ContentPart::Audio {
+			format: "wav".into(),
+			bytes: b"RIFF0000WAVE".to_vec(),
+		}];
+		// Act
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| provider.infer(outside, request, &Recorder::default()).await,
+			))
+			.await;
+		// Assert
+		let seen = seen.lock().unwrap();
+		if !declared {
+			assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
+			assert!(seen.is_empty());
+			return;
+		}
+		assert_eq!(result.unwrap().text, "heard");
+		let audio: Vec<&Value> = seen[0]["input"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.flat_map(|item| item["content"].as_array().into_iter().flatten())
+			.filter(|part| part["type"] == "input_audio")
+			.collect();
+		assert_eq!(
+			audio,
+			[
+				&json!({"type":"input_audio","input_audio":{"data":"UklGRjAwMDBXQVZF","format":"wav"}})
+			]
+		);
+	}
+
 	/// Decision 3 of #776: every Run step sends the
 	/// sticky-routing id, on the Responses transport as on Chat (ADR 0115).
 	#[tokio::test]
@@ -1729,6 +2296,32 @@ mod openrouter {
 		assert_ne!(ids[0], ids[2], "another Run has its own key");
 		assert!(ids[0].starts_with(aidash_domain::projection::SESSION_ID_PREFIX));
 		assert!(!ids[0].contains("tenant-a") && !ids[0].contains(&run.simple().to_string()));
+	}
+
+	#[rstest::rstest]
+	#[case::outside_a_run(true, None)]
+	#[case::without_a_cache_scope(false, Some(uuid::Uuid::from_u128(7)))]
+	#[tokio::test]
+	async fn requests_without_a_scope_or_a_run_send_no_session_id(
+		#[case] scoped: bool,
+		#[case] run: Option<uuid::Uuid>,
+	) {
+		// Arrange
+		let seen = Arc::new(Mutex::new(Vec::new()));
+		let (provider, _server) = recording_provider(seen.clone()).await;
+		let mut request = run_request(run);
+		if !scoped {
+			request.cache_scope = None;
+		}
+		// Act
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, request, &Recorder::default()).await,
+		))
+		.await
+		.unwrap();
+		// Assert
+		assert!(seen.lock().unwrap()[0].get("session_id").is_none());
 	}
 
 	#[tokio::test]
@@ -1948,6 +2541,53 @@ mod openrouter {
 	}
 
 	#[tokio::test]
+	async fn omitted_or_chat_wire_api_keeps_the_chat_completions_path() {
+		for wire_api in [None, Some(WireApi::Chat)] {
+			let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+			let history = seen.clone();
+			let app = Router::new().route(
+				"/v1/chat/completions",
+				post(move |body: axum::body::Bytes| {
+					let history = history.clone();
+					async move {
+						history
+							.lock()
+							.unwrap()
+							.push(String::from_utf8(body.to_vec()).unwrap());
+						Json(json!({
+							"choices":[{"finish_reason":"stop","message":{"content":"chat"}}],
+							"usage":{"prompt_tokens":1,"completion_tokens":1}
+						}))
+					}
+				}),
+			);
+			let mut config = config("http://unused", false);
+			config.wire_api = wire_api;
+			let calls = Arc::new(AtomicUsize::new(0));
+			let (provider, _server) = openrouter_provider(app, config, calls).await;
+			let result = aidash_application::OutsideTx::with_owner(
+				aidash_application::OutsideTx::with_root(
+					|_| {},
+					async |outside| {
+						provider
+							.infer(outside, request(), &Recorder::default())
+							.await
+					},
+				),
+			)
+			.await
+			.unwrap();
+			assert_eq!(result.text, "chat");
+			assert_eq!(
+				seen.lock().unwrap().as_slice(),
+				[
+					r#"{"max_tokens":512,"messages":[{"content":"Be precise.","role":"system"},{"content":"{\"task\":\"summarize\"}","role":"user"}],"model":"vendor/model","plugins":[{"enabled":false,"id":"context-compression"}],"provider":{"allow_fallbacks":true,"only":["vendor/route"],"require_parameters":true,"zdr":true},"reasoning":{"effort":"high"},"tools":[{"function":{"description":"Search the thread","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"}},"type":"function"}],"transforms":[]}"#
+				]
+			);
+		}
+	}
+
+	#[tokio::test]
 	async fn openrouter_responses_requires_a_provider_credential() {
 		let mut config = config("http://unused", true);
 		config.provider_credential = None;
@@ -1971,6 +2611,32 @@ mod openrouter {
 		);
 		assert!(result.is_err(), "{:?}", result.err());
 	}
+}
+
+#[test]
+fn provider_tools_responses_activity_is_distinct_from_client_calls_and_reasoning() {
+	let value = json!({"status":"completed","output":[
+        {"type":"web_search_call","id":"search","status":"completed","action":{"query":"test"}},
+        {"type":"fusion_call","id":"panel","result":{"analysis":{"consensus":["Agreed"]},"responses":[{"model":"openai/gpt-4.1","content":"Panel answer","reasoning":"private"}]}},
+        {"type":"message","content":[{"type":"output_text","text":"Answer","annotations":[{"type":"url_citation","url":"https://example.com"}]}]},
+        {"type":"function_call","name":"openrouter:datetime","call_id":"clock","arguments":"{}"},
+        {"type":"function_call_output","call_id":"clock","output":r#"{"datetime":"2026-10-27","reasoning":"private","encrypted_content":"private"}"#},
+        {"type":"reasoning","summary":["private"]}
+    ],"usage":{"input_tokens":10,"output_tokens":20,"server_tool_use":{"web_search_requests":1}}});
+	let response = completed_with_cost(&value, None, true).unwrap();
+	assert!(response.tool_calls.is_empty());
+	assert_eq!(response.provider_activity.len(), 5);
+	assert_eq!(response.provider_activity[0]["action"]["query"], "test");
+	assert!(
+		response.provider_activity[1]["result"]["responses"][0]
+			.get("reasoning")
+			.is_none()
+	);
+	assert_eq!(response.reported.server_tool_use["web_search_requests"], 1);
+	let output = &response.provider_activity[4]["output"];
+	assert_eq!(output["datetime"], "2026-10-27");
+	assert!(output.get("reasoning").is_none());
+	assert!(output.get("encrypted_content").is_none());
 }
 
 #[test]
@@ -2090,4 +2756,55 @@ fn plan_in_history_bodies_lead_with_instructions_then_the_head_tools() {
 		before["input"].as_array().unwrap()[..3],
 		body["input"].as_array().unwrap()[..3]
 	);
+}
+
+#[test]
+fn openrouter_in_history_bodies_use_flat_tools_and_tool_choice_none() {
+	let mut request = in_history_request();
+	request.tool_choice_none = true;
+	let body = openrouter_request_body(&config(), &request, None, None, vec![], Default::default())
+		.unwrap();
+	assert!(body.get("tools").is_none());
+	assert_eq!(body["tool_choice"], "none");
+	let input = body["input"].as_array().unwrap();
+	assert_eq!(input[1]["type"], "additional_tools");
+	assert_eq!(input[1]["tools"][0]["name"], "search");
+	assert_eq!(input[3]["tools"][0]["name"], "file_search");
+}
+
+#[test]
+fn a_400_naming_additional_tools_is_an_exposure_rejection() {
+	let body = json!({"error":{"message":"Unknown input item type: additional_tools"}});
+	let in_history = in_history_request();
+	let error = super::super::exposure_rejection(400, Some(&body), &in_history).unwrap();
+	assert!(matches!(
+		error,
+		Error::ProviderRejected { status: 400, reason }
+			if reason.starts_with(aidash_domain::exposure::EXPOSURE_ENTRIES_REJECTED)
+	));
+	// Neither a head-rebuild request nor an unrelated 400 or 500 qualifies.
+	assert!(super::super::exposure_rejection(400, Some(&body), &request()).is_none());
+	let other = json!({"error":{"message":"bad temperature"}});
+	assert!(super::super::exposure_rejection(400, Some(&other), &in_history).is_none());
+	assert!(super::super::exposure_rejection(500, Some(&body), &in_history).is_none());
+	let chat = json!({"error":{"message":"tool capability_call has an invalid schema"}});
+	assert!(super::super::exposure_rejection(400, Some(&chat), &in_history).is_some());
+}
+
+#[test]
+fn plan_and_router_omit_ordinary_output_caps() {
+	let mut req = request();
+	req.max_output_tokens = None;
+	let plan = request_body(&config(), &req, None, None).unwrap();
+	let router =
+		openrouter_request_body(&config(), &req, None, None, vec![], Default::default()).unwrap();
+	for body in [&plan, &router] {
+		assert!(body.get("max_tokens").is_none() && body.get("max_output_tokens").is_none());
+	}
+	assert_eq!(
+		router["plugins"],
+		json!([{"id":"context-compression","enabled":false}])
+	);
+	assert_eq!(router["truncation"], "disabled");
+	assert!(plan.get("plugins").is_none());
 }

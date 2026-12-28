@@ -80,6 +80,22 @@ class Preflight(unittest.TestCase):
             ready.side_effect = subprocess.CalledProcessError(2, "pg_isready")
             refused("pg_isready")
 
+    def test_stale_launcher_and_invalid_discovery_cannot_pass_with_a_live_issuer(self):
+        with patch("rig_preflight.subprocess.run"), patch("sys.stderr", new_callable=io.StringIO) as errors:
+            with patch("sys.argv", self.argv + ["--issuer-script", str(self.cert.parent / "missing.py")]):
+                with self.assertRaises(SystemExit) as failure:
+                    rig_preflight.main()
+                self.assertEqual(failure.exception.code, 1)
+                self.assertIn("issuer script", errors.getvalue())
+
+    @patch("rig_preflight.subprocess.run")
+    def test_invalid_discovered_endpoint(self, ready):
+        with patch("sys.stderr", new_callable=io.StringIO) as errors:
+            self.discovery["token_endpoint"] = "missing"
+            with patch("sys.argv", self.argv), self.assertRaises(SystemExit):
+                rig_preflight.main()
+            self.assertIn("endpoint", errors.getvalue())
+
     def test_renewal_keeps_the_existing_session_without_a_second_submission(self):
         def probe(minimum):
             args = self.argv.copy()

@@ -30,6 +30,23 @@ fn goal_fixture() -> Fixture {
 }
 
 #[tokio::test]
+async fn legacy_home_with_a_pre_edited_goal_is_refused_before_judge_dispatch() {
+	let mut fixture = goal_fixture();
+	*fixture.backend.0.goal_revision.lock().unwrap() =
+		aidash_domain::goal::scope::GoalRevision::new(3);
+	*fixture.backend.0.legacy_judgment_reply.lock().unwrap() = true;
+	advance_sources(&mut fixture).await.unwrap();
+	let before = fixture.backend.0.requests.lock().unwrap().len();
+	assert_eq!(before, 1);
+	let result = advance_sources(&mut fixture).await;
+	assert!(matches!(result, Err(Error::Invalid(reason)) if reason.contains("goal_revision")));
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), before);
+	assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+	assert!(fixture.run.context.goal_judging.budget.is_none());
+}
+
+#[tokio::test]
 async fn restoring_the_goal_during_judgment_discards_every_kind_of_stale_verdict() {
 	for verdict in ["met", "impossible", "not_yet"] {
 		let mut fixture = goal_fixture();
@@ -64,6 +81,58 @@ async fn restoring_the_goal_during_judgment_discards_every_kind_of_stale_verdict
 		assert_eq!(verdicts.len(), 1);
 		assert_eq!(verdicts[0].judgment.reason, "Fresh assessment");
 		assert_eq!(fixture.backend.0.published.lock().unwrap().len(), 1);
+	}
+}
+
+#[tokio::test]
+async fn restored_goal_after_home_record_discards_feedback_and_exhausted_wait() {
+	for prior in [0, 2] {
+		let mut fixture = goal_fixture();
+		let backend = fixture.backend.clone();
+		backend
+			.0
+			.goal_replies
+			.lock()
+			.unwrap()
+			.extend((0..prior).map(|_| r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Earlier"}"#.into()));
+		for _ in 0..prior * 2 {
+			advance_sources(&mut fixture).await.unwrap();
+		}
+		let original = backend.0.task.lock().unwrap().goal.clone().unwrap();
+		backend
+			.0
+			.edits_after_record
+			.lock()
+			.unwrap()
+			.extend(["Other goal".into(), original]);
+		backend.0.goal_replies.lock().unwrap().extend([
+			r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Obsolete feedback"}"#.into(),
+			r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Fresh feedback"}"#.into(),
+		]);
+		for _ in 0..2 {
+			advance_sources(&mut fixture).await.unwrap();
+		}
+		assert_eq!(fixture.run.phase(), RunPhase::Thinking);
+		assert!(backend.0.human.lock().unwrap().is_none());
+		assert!(fixture.run.context.goal_judging.last.is_none());
+		assert!(fixture.run.context.goal_judging.budget.is_none());
+		assert_eq!(backend.0.goal_verdicts.lock().unwrap().len(), prior + 1);
+		for _ in 0..2 {
+			advance_sources(&mut fixture).await.unwrap();
+		}
+		let budget = fixture.run.context.goal_judging.budget.as_ref().unwrap();
+		assert_eq!(budget.total(), 1);
+		assert_eq!(
+			budget.goal_revision(),
+			aidash_domain::goal::scope::GoalRevision::new(3)
+		);
+		let requests = backend.0.requests.lock().unwrap();
+		assert_eq!(requests.len(), (prior + 2) * 2);
+		assert!(
+			!step_state(&requests[requests.len() - 2])
+				.to_string()
+				.contains("Obsolete feedback")
+		);
 	}
 }
 
@@ -191,6 +260,33 @@ async fn three_uninterrupted_not_yet_verdicts_ask_for_guidance() {
 	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn unrelated_provider_activity_does_not_restart_the_goal_budget() {
+	let mut fixture = goal_fixture();
+	fixture
+		.backend
+		.0
+		.goal_replies
+		.lock()
+		.unwrap()
+		.extend((0..3).map(|_| r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Read the report"}"#.into()));
+	for attempt in 1..=3 {
+		Arc::get_mut(&mut fixture.backend.0)
+			.unwrap()
+			.response_activity = vec![
+			json!({"type":"web_search_call","id":format!("lookup-{attempt}"),"status":"completed"}),
+		];
+		advance_sources(&mut fixture).await.unwrap();
+		advance_sources(&mut fixture).await.unwrap();
+		let progress = &fixture.run.context.goal_judging;
+		assert_eq!(progress.consecutive_not_yet, attempt);
+		assert_eq!(progress.budget.as_ref().unwrap().total(), attempt);
+	}
+	assert!(matches!(&fixture.run.state, RunState::Waiting(wait)
+		if matches!(wait.as_ref(), WaitingState::Human { .. })));
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+}
+
 /// ADR 0126: the final Model Turn remains a citable source, even when the
 /// response also carries provider activity (which alone is not evidence).
 #[tokio::test]
@@ -297,6 +393,98 @@ async fn final_answer_with_provider_activity_becomes_citable_only_after_adoption
 }
 
 #[tokio::test]
+async fn revising_a_completion_attachment_resets_the_stalled_not_yet_budget() {
+	use aidash_domain::goal::evidence::AttachmentDigest;
+
+	let mut fixture = goal_fixture();
+	fixture.backend.0.goal_replies.lock().unwrap().extend([
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Revise section 1"}"#.into(),
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Revise section 2"}"#.into(),
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Revise section 3"}"#.into(),
+		r#"{"verdict":"met","reason":"Attachment satisfies the Goal"}"#.into(),
+	]);
+	fixture
+		.backend
+		.0
+		.goal_attachment_digests
+		.lock()
+		.unwrap()
+		.extend(stable_evidence([
+			vec![AttachmentDigest {
+				name: "report.md".into(),
+				bytes: 12,
+				content_digest: "sha256-v1".into(),
+			}],
+			vec![AttachmentDigest {
+				name: "report.md".into(),
+				bytes: 12,
+				content_digest: "sha256-v2".into(),
+			}],
+			vec![AttachmentDigest {
+				name: "report.md".into(),
+				bytes: 12,
+				content_digest: "sha256-v3".into(),
+			}],
+			vec![AttachmentDigest {
+				name: "report.md".into(),
+				bytes: 12,
+				content_digest: "sha256-v4".into(),
+			}],
+		]));
+
+	for attempt in 1..=3 {
+		advance_sources(&mut fixture).await.unwrap();
+		advance_sources(&mut fixture).await.unwrap();
+		let progress = &fixture.run.context.goal_judging;
+		assert_eq!(progress.consecutive_not_yet, 1);
+		assert_eq!(progress.budget.as_ref().unwrap().total(), attempt);
+		assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert_eq!(fixture.backend.0.published.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn unchanged_completion_attachment_still_pauses_after_three_not_yet_verdicts() {
+	use aidash_domain::goal::evidence::AttachmentDigest;
+
+	let mut fixture = goal_fixture();
+	fixture
+		.backend
+		.0
+		.goal_replies
+		.lock()
+		.unwrap()
+		.extend((0..3).map(|_| r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Revise the attachment"}"#.into()));
+	fixture
+		.backend
+		.0
+		.goal_attachment_digests
+		.lock()
+		.unwrap()
+		.extend(stable_evidence((0..3).map(|_| {
+			vec![AttachmentDigest {
+				name: "report.md".into(),
+				bytes: 12,
+				content_digest: "sha256-same".into(),
+			}]
+		})));
+
+	for attempt in 1..=3 {
+		advance_sources(&mut fixture).await.unwrap();
+		advance_sources(&mut fixture).await.unwrap();
+		let progress = &fixture.run.context.goal_judging;
+		assert_eq!(progress.consecutive_not_yet, attempt);
+		assert_eq!(progress.budget.as_ref().unwrap().total(), attempt);
+	}
+	assert!(matches!(&fixture.run.state, RunState::Waiting(wait)
+		if matches!(wait.as_ref(), WaitingState::Human { .. })));
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn verified_read_and_publication_digests_reset_stalled_budget_and_survive_restart() {
 	use aidash_domain::context::source::{CandidateIdentity, Completeness, SourceDelivery};
 	use aidash_domain::goal::evidence::AttachmentDigest;
@@ -397,6 +585,85 @@ async fn verified_read_and_publication_digests_reset_stalled_budget_and_survive_
 	assert!(matches!(&fixture.run.state, RunState::Waiting(wait)
 		if matches!(wait.as_ref(), WaitingState::Human { .. })));
 	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn opaque_outside_version_note_does_not_reset_stalled_while_verified_publication_digest_does()
+{
+	use aidash_domain::deliverable::OutsideVersion;
+
+	let mut fixture = goal_fixture();
+	fixture.backend.0.goal_replies.lock().unwrap().extend([
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Round 1"}"#.into(),
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Round 2 opaque note"}"#.into(),
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Round 3 verified publish"}"#.into(),
+	]);
+	let note = |version: &str| {
+		vec![OutsideVersion {
+			system: "github".into(),
+			item: "org/repo#1".into(),
+			version: version.into(),
+			url: None,
+		}]
+	};
+	fixture
+		.backend
+		.0
+		.goal_outside_versions
+		.lock()
+		.unwrap()
+		.extend(stable_evidence([note("v1"), note("v2"), note("v2")]));
+	fixture
+		.backend
+		.0
+		.goal_verified_publications
+		.lock()
+		.unwrap()
+		.extend(stable_evidence([
+			publication("pub-sha-fixed-1"),
+			publication("pub-sha-fixed-1"),
+			publication("pub-sha-updated-2"),
+		]));
+
+	// Round 1: baseline.
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 1);
+
+	// Round 2: caller changed OutsideVersion.version from v1 to v2 with unchanged verified bytes -> MUST NOT reset stalled.
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 2);
+
+	// Round 3: host-verified publication content digest changed -> resets stalled to 1.
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 1);
+	assert_eq!(total_not_yet(&fixture.run), 3);
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+}
+
+#[tokio::test]
+async fn impossible_goal_settles_with_a_failed_task_and_one_message() {
+	let mut fixture = goal_fixture();
+	fixture
+		.backend
+		.0
+		.goal_replies
+		.lock()
+		.unwrap()
+		.push_back(r#"{"verdict":"impossible","reason":"The report was deleted"}"#.into());
+	for _ in 0..2 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	assert_eq!(fixture.run.phase(), RunPhase::Failed);
+	assert_eq!(fixture.backend.task_value().status, TaskStatus::Failed);
+	let completion = fixture.run.context.final_completion.as_ref().unwrap();
+	assert_eq!(
+		completion.verdict.as_ref().unwrap().reason,
+		"The report was deleted"
+	);
+	assert_eq!(fixture.backend.0.published.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -545,6 +812,44 @@ fn advisory_commands_fit_a_small_judge_window() {
 	assert_eq!(data["transcript"]["answer"], "All checks passed.");
 }
 
+#[test]
+fn goal_judge_dispatches_even_when_mandatory_input_exceeds_the_planning_window() {
+	use aidash_domain::goal::evidence::{CommandResult, Evidence};
+	let config = aidash_domain::model::ModelConfig::from_stored(json!({
+		"provider":"openai_compatible","model_id":"judge","endpoint":"http://fixture.invalid/v1",
+		"context_window":1024,"modalities":["text"],"cost":{}
+	}))
+	.unwrap();
+	let answer = "Report verified. ".repeat(100);
+	let evidence = Evidence {
+		commands: vec![(
+			"verify".into(),
+			Some(CommandResult::new("verify".into(), Some(0), "checked")),
+		)],
+		..Default::default()
+	};
+	let request = crate::agent::completion::judge_request(
+		"Run `verify`",
+		&ModelContext::native_data(&json!({})),
+		&answer,
+		&config,
+		&evidence,
+	)
+	.unwrap();
+	assert!(request.projection_bytes() > config.context_window);
+	assert!(request.max_output_tokens.is_none());
+	let ModelContext::Native(context) = &request.context else {
+		panic!("native judge context")
+	};
+	let data: Value = serde_json::from_str(&context.volatile).unwrap();
+	assert_eq!(data["goal"], "Run `verify`");
+	assert_eq!(data["transcript"]["answer"], answer);
+	let observed = &data["aidash_captured_shell_results"][0];
+	assert_eq!(observed["command"], "verify");
+	assert_eq!(observed["exit_code"], 0);
+	assert_eq!(observed["output_truncated_for_judge"], true);
+}
+
 #[tokio::test]
 async fn inline_code_and_unresolved_publication_are_advisory_and_a_gap_pauses_once() {
 	for verdict in ["met", "observation_gap"] {
@@ -654,6 +959,55 @@ async fn only_a_normal_completion_waits_for_open_conductor_requests(#[case] coul
 	}
 }
 
+/// A Conductor Request woke the Conductor while its team or its hand-over is
+/// still out, and the Conductor declared a failure. The failure ends the Card; it
+/// is not turned into one more wait, which the open request would refuse
+/// (ADR 0240 §6).
+#[rstest]
+#[case::team(true)]
+#[case::hand_over(false)]
+#[tokio::test]
+async fn a_declared_failure_ends_a_conductor_that_a_request_woke_from_its_wait(#[case] team: bool) {
+	use aidash_domain::conductor_wait::{AbandoningWait, ConductorWaitIntent};
+	use aidash_domain::goal::{OutcomeDeclaration, TaskOutcome};
+	let mut fixture = goal_fixture();
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	let out = Uuid::new_v4();
+	if team {
+		fixture.run.recovery.team_wait = true;
+		fixture.run.recovery.team_tasks = vec![out];
+	} else {
+		fixture.run.recovery.handoff_task = Some(out);
+	}
+	// Any wait asked for now would be refused, as with an open request.
+	fixture
+		.backend
+		.0
+		.wait_denials
+		.lock()
+		.unwrap()
+		.push_back(card_denial(
+			1,
+			ConductorWaitIntent::Abandon {
+				wait: AbandoningWait::TaskWait,
+				awaits: vec![],
+			},
+		));
+	fixture.run.context.task_outcome = Some(OutcomeDeclaration {
+		outcome: TaskOutcome::CouldNot,
+		reason: Some("The requested file is missing.".into()),
+	});
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Failed);
+	assert_eq!(fixture.backend.task_value().status, TaskStatus::Failed);
+	assert_eq!(
+		fixture.backend.0.wait_denials.lock().unwrap().len(),
+		1,
+		"no wait was asked for"
+	);
+}
+
 fn failed_publish() -> aidash_domain::goal::evidence::PublishAttempt {
 	use aidash_domain::goal::evidence::{PublishAttempt, PublishFailure};
 	PublishAttempt {
@@ -664,6 +1018,37 @@ fn failed_publish() -> aidash_domain::goal::evidence::PublishAttempt {
 			message: "the Drive is read-only".into(),
 		}),
 	}
+}
+
+#[tokio::test]
+async fn unresolved_publish_fails_a_task_without_a_goal_instead_of_erroring() {
+	let mut fixture = fixture();
+	fixture.backend.0.task.lock().unwrap().status = TaskStatus::Running;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	fixture.run.context.publish_failures.push(failed_publish());
+	for _ in 0..2 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	assert_eq!(fixture.run.phase(), RunPhase::Failed);
+	let task = fixture.backend.task_value();
+	assert_eq!(task.status, TaskStatus::Failed);
+	assert_eq!(task.outcome, None);
+	let completion = fixture.run.context.final_completion.as_ref().unwrap();
+	assert!(
+		completion
+			.harness_failure
+			.as_deref()
+			.is_some_and(|reason| reason.contains("reports/top.csv"))
+	);
+	// What Aidash says is not written into the Agent's words.
+	assert!(
+		!completion.text.contains("Aidash ended the Task as failed"),
+		"{}",
+		completion.text
+	);
+	// The Task had no Goal, so nothing was judged and no model call was spent.
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
+	assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -709,6 +1094,23 @@ async fn unresolved_publish_fails_a_could_not_task_and_keeps_the_declaration() {
 	);
 	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
 	assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn held_work_gets_two_notices_then_finishes_without_a_goal_judgment() {
+	let mut fixture = goal_fixture();
+	for revision in [1, 1, 2, 2] {
+		*fixture.backend.0.held_work_revision.lock().unwrap() = Some(revision);
+		respond(&mut fixture.run, vec![]);
+		advance_sources(&mut fixture).await.unwrap();
+		assert_eq!(last_write(&fixture).0, "execution.held_work_notice");
+		assert_eq!(fixture.backend.task_value().status, TaskStatus::Running);
+	}
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -784,6 +1186,124 @@ fn publication_receipts_record_only_trusted_pre_job_failures() {
 	let failure = second.failure.as_ref().unwrap();
 	assert_eq!(failure.code, "legacy");
 	assert_eq!(failure.message, "字".repeat(300));
+}
+
+/// The receipt `drive_publish` answers a finished job with: the job's stored result, with its
+/// refusal named beside it.
+fn job_receipt(result: Value, refusal: aidash_domain::drive::refusal::DriveRefusal) -> Value {
+	use aidash_domain::drive::refusal::DataRefusal;
+	let mut result = result;
+	result["refusal"] = json!(aidash_domain::tool::ReceiptRefusal::Data(
+		DataRefusal::Drive(refusal)
+	));
+	result
+}
+
+fn failed_job() -> Value {
+	use aidash_domain::drive::refusal::{DriveRefusal, PublicationFailure};
+	job_receipt(
+		json!(aidash_domain::tool::receipts::PublishJobReceipt::Failed {
+			job_id: Uuid::nil(),
+			error: "stale".into(),
+			error_code: "conflict".into(),
+		}),
+		DriveRefusal::PublicationFailed {
+			job: Uuid::nil(),
+			failure: PublicationFailure::Conflict,
+			detail: "stale".into(),
+		},
+	)
+}
+
+fn conflicting_job() -> Value {
+	job_receipt(
+		json!({"status":"conflict","paths":["a.txt"]}),
+		aidash_domain::drive::refusal::DriveRefusal::PublicationConflict {
+			detail: r#"{"paths":["a.txt"]}"#.into(),
+		},
+	)
+}
+
+fn unread_job() -> Value {
+	use aidash_domain::drive::refusal::{DataRefusal, DriveRefusal};
+	let mut receipt = DataRefusal::Drive(DriveRefusal::PublicationUnread {
+		job: Uuid::nil(),
+		detail: "database".into(),
+	})
+	.receipt();
+	receipt["job_id"] = json!(Uuid::nil());
+	receipt
+}
+
+fn refused_before_the_job() -> Value {
+	use aidash_domain::drive::refusal::{DataRefusal, DriveRefusal};
+	DataRefusal::Drive(DriveRefusal::Conflict {
+		detail: "stale".into(),
+	})
+	.receipt()
+}
+
+/// What a `drive_publish` call answered with `receipt` leaves as completion evidence, and
+/// with `stop` the same after the Run stopped between storing the result and saving the event.
+async fn publication_evidence(receipt: Value, stop: bool) -> Vec<(String, String, String)> {
+	let mut fixture = fixture();
+	let publish = Scripted::new(
+		ToolSpec {
+			name: "drive_publish".into(),
+			description: "Publish".into(),
+			parameters: json!({"type":"object"}),
+		},
+		"drive_publish",
+	);
+	*publish.outputs.lock().unwrap() = [receipt].into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.expect("sole owner")
+		.custom
+		.insert("drive_publish".into(), publish.clone());
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"publish",
+			"drive_publish",
+			json!({"destination":"/reports/"}),
+		)],
+	);
+	if stop {
+		let before = fixture.run.clone();
+		*fixture.backend.0.failing_save.lock().unwrap() = Some("execution.tool_recorded");
+		advance_sources(&mut fixture).await.unwrap_err();
+		fixture.run = before;
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(publish.invocations(), 1);
+	last_write(&fixture)
+		.1
+		.context
+		.publish_failures
+		.into_iter()
+		.map(|attempt| {
+			let failure = attempt.failure.expect("a recorded failure");
+			(attempt.destination, failure.code, failure.message)
+		})
+		.collect()
+}
+
+#[rstest]
+#[case::failed_job(failed_job(), None)]
+#[case::conflicting_job(conflicting_job(), None)]
+#[case::unread_job(unread_job(), None)]
+#[case::refused_before_the_job(refused_before_the_job(), Some(("drive_conflict", "stale")))]
+#[tokio::test]
+async fn a_replayed_publication_records_what_the_live_call_records(
+	#[case] receipt: Value,
+	#[case] expected: Option<(&str, &str)>,
+) {
+	let expected: Vec<_> = expected
+		.into_iter()
+		.map(|(code, message)| ("reports".to_owned(), code.to_owned(), message.to_owned()))
+		.collect();
+	assert_eq!(publication_evidence(receipt.clone(), false).await, expected);
+	assert_eq!(publication_evidence(receipt, true).await, expected);
 }
 
 #[rstest]
@@ -1044,6 +1564,51 @@ async fn distinct_family_requirement_holds_without_calling_provider_or_records_s
 		);
 		assert!(verdicts[0].same_family_judge);
 	}
+}
+
+#[test]
+fn changed_paths_render_inside_judge_request_within_deliverable_budget() {
+	use aidash_domain::goal::evidence::{ChangedPath, Evidence, PathChangeKind};
+
+	let config = ModelConfig::from_stored(openrouter_model_json("openai/gpt-6.3-astra")).unwrap();
+	let evidence = Evidence {
+		changed_paths: (0..120)
+			.map(|i| ChangedPath {
+				path: format!("crates/module_{i}/src/long_file_name_for_budget_test.rs"),
+				change: if i % 3 == 0 {
+					PathChangeKind::Added
+				} else if i % 3 == 1 {
+					PathChangeKind::Modified
+				} else {
+					PathChangeKind::Deleted
+				},
+				added_lines: None,
+				deleted_lines: None,
+				byte_delta: Some(128),
+			})
+			.collect(),
+		omitted_changed_paths: 7,
+		..Default::default()
+	};
+	let request = crate::agent::completion::judge_request(
+		"Verify the code changes",
+		&ModelContext::native_data(&json!({})),
+		"Updated crates",
+		&config,
+		&evidence,
+	)
+	.unwrap();
+	let ModelContext::Native(context) = &request.context else {
+		panic!("native judge context");
+	};
+	let data: Value = serde_json::from_str(&context.volatile).unwrap();
+	let deliverable = &data["aidash_deliverable_record"];
+	assert!(serde_json::to_vec(deliverable).unwrap().len() <= 16 * 1024);
+	assert_eq!(deliverable["omitted_changed_paths"], 7);
+	let rendered = deliverable["changed_paths"].as_array().unwrap();
+	assert!(!rendered.is_empty() && rendered.len() < 120);
+	assert_eq!(rendered[0]["change"], "added");
+	assert_eq!(rendered[0]["byte_delta"], 128);
 }
 
 #[tokio::test]

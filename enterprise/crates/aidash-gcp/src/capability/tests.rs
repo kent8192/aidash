@@ -202,6 +202,96 @@ async fn tenant_secret_source_reads_only_sealed_tsec_resources() {
 	}
 	assert_eq!(s.api.calls.load(Ordering::SeqCst), before);
 }
+#[tokio::test]
+async fn disabled_secret_versions_are_permanent_while_store_outages_are_retryable() {
+	let s = server().await;
+	let mut source = SecretManagerKeyMaterialSource::new(
+		"1234",
+		"aidash-test-cred-",
+		Arc::new(Tokens::default()),
+	)
+	.unwrap();
+	source.base = s.base.clone();
+	let secret = format!(
+		"projects/1234/secrets/aidash-test-cred-{}",
+		uuid::Uuid::from_u128(100)
+	);
+	for (mode, unavailable) in [("disabled", true), ("outage", false)] {
+		*s.api.mode.lock().await = mode.into();
+		let error = source.access(&secret, "1").await.unwrap_err();
+		assert_eq!(matches!(error, KeyMaterialError::Unavailable), unavailable);
+		assert!(!error.to_string().contains(CANARY));
+	}
+	assert_eq!(s.api.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn worker_audience_fits_the_bootstrap_service_account_name() {
+	let mut configuration = issuer::WorkerConfiguration {
+		endpoint: "https://broker.example/api/v1".into(),
+		issuer: "worker".into(),
+		audience: "a".repeat(16),
+		kid: KID.into(),
+	};
+	configuration.validate().unwrap();
+	configuration.audience.push('a');
+	assert!(configuration.validate().is_err());
+}
+
+#[test]
+fn worker_endpoint_requires_https_outside_literal_loopback() {
+	let configuration = |endpoint: &str| issuer::WorkerConfiguration {
+		endpoint: endpoint.into(),
+		issuer: "worker".into(),
+		audience: "test".into(),
+		kid: KID.into(),
+	};
+	for endpoint in [
+		"https://broker.example/api/v1",
+		"http://127.0.0.1:8080/api/v1",
+		"http://[::1]:8080/api/v1",
+	] {
+		configuration(endpoint).validate().unwrap();
+	}
+	for endpoint in [
+		"http://broker.example/api/v1",
+		"http://localhost:8080/api/v1",
+		"http://10.0.0.5/api/v1",
+	] {
+		assert!(configuration(endpoint).validate().is_err(), "{endpoint}");
+	}
+}
+
+#[tokio::test]
+async fn metadata_token_is_cached_and_requires_google_response_header() {
+	let s = server().await;
+	let mut tokens = MetadataTokenSource::new().unwrap();
+	tokens.url = format!("{}/token", s.base);
+	assert_eq!(
+		tokens.token().await.unwrap().expose_secret(),
+		"metadata-oauth"
+	);
+	tokens.token().await.unwrap();
+	assert_eq!(s.api.calls.load(Ordering::SeqCst), 1);
+}
+#[test]
+fn production_constructors_reject_resource_traversal_and_latest_versions() {
+	for kid in [
+		"https://attacker.invalid",
+		"projects/app/locations/us-central1/keyRings/broker/cryptoKeys/capability/cryptoKeyVersions/latest",
+		"projects/../locations/us-central1/keyRings/broker/cryptoKeys/capability/cryptoKeyVersions/1",
+	] {
+		assert!(KmsTokenSigner::new(kid.into(), Arc::new(Tokens::default())).is_err());
+	}
+	assert!(
+		SecretManagerKeyMaterialSource::new(
+			"project-id",
+			"aidash-test-cred-",
+			Arc::new(Tokens::default())
+		)
+		.is_err()
+	);
+}
 
 #[rstest::rstest]
 #[case::requested("anthropic/claude-fixture", true, false, true)]

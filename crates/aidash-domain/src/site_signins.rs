@@ -305,6 +305,20 @@ mod tests {
 	}
 
 	#[test]
+	fn a_playwright_state_round_trips_with_unknown_fields() {
+		// Arrange
+		let value = json!({
+			"cookies": [{"name":"a","value":"1","domain":".example.com","path":"/",
+				"expires":1.5,"httpOnly":false,"secure":true,"sameSite":"None","partitionKey":"k"}],
+			"origins": [{"origin":"https://example.com","localStorage":[{"name":"t","value":"v"}]}]
+		});
+		// Act
+		let state = StorageState::from_value(&value).unwrap();
+		// Assert
+		assert_eq!(state.to_value(), value);
+	}
+
+	#[test]
 	fn debug_output_never_contains_values() {
 		// Arrange
 		let mut s = state(vec![cookie("sid", "example.com", "SECRET-COOKIE")]);
@@ -329,6 +343,16 @@ mod tests {
 		] {
 			assert_eq!(site_of(host).as_deref(), site, "{host}");
 		}
+	}
+
+	#[test]
+	fn origin_hosts_ignore_scheme_port_and_userinfo() {
+		assert_eq!(
+			origin_host("https://u:p@a.example.com:8443/x").unwrap(),
+			"a.example.com"
+		);
+		assert_eq!(origin_host("http://[::1]:3000").unwrap(), "::1");
+		assert_eq!(origin_host("").as_deref(), None);
 	}
 
 	#[test]
@@ -370,6 +394,48 @@ mod tests {
 	}
 
 	#[test]
+	fn a_current_cookie_replaces_the_saved_one() {
+		// Arrange
+		let saved = state(vec![cookie("sid", "example.com", "old")]);
+		let current = state(vec![
+			cookie("sid", "example.com", "new"),
+			cookie("n", "example.com", "1"),
+		]);
+		// Act
+		let merged = merge(&saved, None, &current);
+		// Assert
+		assert_eq!(values(&merged), [("n", "1"), ("sid", "new")]);
+	}
+
+	#[test]
+	fn a_cookie_another_run_saved_survives() {
+		// Arrange
+		let loaded = state(vec![cookie("a", "example.com", "1")]);
+		let saved = state(vec![
+			cookie("a", "example.com", "1"),
+			cookie("b", "example.com", "from-other-run"),
+		]);
+		let current = state(vec![cookie("a", "example.com", "1")]);
+		// Act
+		let merged = merge(&saved, Some(&loaded), &current);
+		// Assert
+		assert_eq!(values(&merged), [("a", "1"), ("b", "from-other-run")]);
+	}
+
+	#[test]
+	fn cookies_with_the_same_name_differ_by_domain_and_path() {
+		// Arrange
+		let mut other_path = cookie("sid", "example.com", "p");
+		other_path.path = "/app".into();
+		let saved = state(vec![cookie("sid", "example.com", "root"), other_path]);
+		let current = state(vec![cookie("sid", ".example.com", "dotted")]);
+		// Act
+		let merged = merge(&saved, None, &current);
+		// Assert
+		assert_eq!(merged.cookies.len(), 3);
+	}
+
+	#[test]
 	fn local_storage_of_an_origin_is_replaced_and_other_origins_stay() {
 		// Arrange
 		let mut saved = StorageState::default();
@@ -389,5 +455,40 @@ mod tests {
 		assert_eq!(merged.origins.len(), 2);
 		assert_eq!(merged.origins[0].local_storage[0].name, "u");
 		assert_eq!(merged.origins[1].local_storage[0].value, "keep");
+	}
+
+	#[test]
+	fn merging_twice_changes_nothing() {
+		// Arrange
+		let saved = state(vec![
+			cookie("b", "example.com", "2"),
+			cookie("a", "example.com", "1"),
+		]);
+		let current = state(vec![cookie("c", "example.com", "3")]);
+		// Act
+		let once = merge(&saved, None, &current);
+		let twice = merge(&once, None, &current);
+		// Assert
+		assert_eq!(once, twice);
+	}
+
+	#[test]
+	fn expired_cookies_are_dropped_and_session_cookies_stay() {
+		// Arrange
+		let mut old = cookie("old", "example.com", "1");
+		old.expires = 100.0;
+		let mut fresh = cookie("fresh", "example.com", "1");
+		fresh.expires = 10_000.0;
+		let s = state(vec![old, fresh, cookie("session", "example.com", "1")]);
+		// Act
+		let kept = s.without_expired(5_000.0);
+		// Assert
+		assert_eq!(values(&kept), [("fresh", "1"), ("session", "1")]);
+	}
+
+	#[test]
+	fn the_domain_a_person_names_is_normalized() {
+		assert_eq!(parse_domain(" .Login.Example.COM ").unwrap(), "example.com");
+		assert!(parse_domain("a/b").is_err());
 	}
 }

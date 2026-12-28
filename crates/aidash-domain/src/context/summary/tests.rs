@@ -241,6 +241,24 @@ fn merge_rejects_overlapping_ranges() {
 }
 
 #[test]
+fn only_tool_events_are_absorbable() {
+	assert!(absorbable(&tool(1).event));
+	assert!(!absorbable(&ContextEvent::ModelMediaObservation {
+		text: "x".into(),
+		through_seq: None,
+		truncated: false
+	}));
+	assert!(!absorbable(&ContextEvent::Human {
+		request: "r".into(),
+		request_kind: "question".into(),
+		response: json!("no")
+	}));
+	assert!(!absorbable(&ContextEvent::RunMessageReadRequired {
+		message_ids: vec![]
+	}));
+}
+
+#[test]
 fn resolutions_and_verification_need_tool_call_evidence() {
 	let first = adopted(
 		&content(
@@ -551,6 +569,30 @@ fn new_artifacts_must_appear_in_absorbed_history() {
 	.unwrap();
 }
 
+#[test]
+fn a_bare_mention_never_drops_a_known_revision() {
+	let revised = tool_with(
+		2,
+		json!({"path":"src/parser.rs"}),
+		json!({"revision":"r1","status":"cargo test passed"}),
+	);
+	let mut first: serde_json::Value = serde_json::from_str(&content_text()).unwrap();
+	first["artifacts"] = json!([{"reference":"src/parser.rs","revision":"r1"}]);
+	let first = adopted(&first.to_string(), None, &[revised]);
+	// History that mentions the path without a revision states no newer one.
+	assert_eq!(
+		SummaryContent::parse(&content_text(), Some(&first), &[tool(5)], 4096),
+		Err(Rejection::DroppedArtifact("src/parser.rs".into()))
+	);
+	// Listing the bare mention beside the carried revision is still allowed.
+	let mut both: serde_json::Value = serde_json::from_str(&content_text()).unwrap();
+	both["artifacts"] = json!([
+		{"reference":"src/parser.rs","revision":"r1"},
+		{"reference":"src/parser.rs","revision":""}
+	]);
+	SummaryContent::parse(&both.to_string(), Some(&first), &[tool(5)], 4096).unwrap();
+}
+
 fn content_text() -> String {
 	content(&[], &[], &[])
 }
@@ -629,6 +671,16 @@ fn draft_rejects_a_missing_previous_item() {
 }
 
 #[test]
+fn draft_can_extend_a_previous_summary_near_the_model_output_limit() {
+	let mut first = adopted(&content(&[], &[], &[]), None, &[tool(2)]);
+	first.content.intent = "g".repeat(700);
+	let draft = json!({"retained":SummaryContent::retained_ids(Some(&first)),"labels":[],"prose":"d".repeat(400)}).to_string();
+	let result = SummaryContent::from_draft(&draft, "ignored", Some(&first), &[]).unwrap();
+	assert_eq!(result.intent, first.content.intent);
+	assert!(result.decisions.iter().any(|item| item == &"d".repeat(400)));
+}
+
+#[test]
 fn history_budget_evicts_oldest_decisions_then_verification_but_keeps_required_state() {
 	let mut summary = SummaryContent {
 		intent: "日本語の目的".into(),
@@ -677,4 +729,48 @@ fn history_budget_evicts_oldest_decisions_then_verification_but_keeps_required_s
 	assert_eq!(summary.constraints.len(), 1);
 	assert_eq!(summary.unresolved.len(), 1);
 	assert_eq!(summary.artifacts.len(), 1);
+}
+
+#[test]
+fn a_running_command_with_a_null_exit_code_keeps_its_status_as_outcome() {
+	let running = tool_with(
+		2,
+		json!({}),
+		json!({"exit_code":null,"status":"running","stdout":"partial"}),
+	);
+	let draft = json!({"retained":[],"labels":[],"prose":""}).to_string();
+	let content = SummaryContent::from_draft(&draft, "Ship", None, &[running]).unwrap();
+	assert!(
+		content
+			.verification
+			.iter()
+			.any(|item| item.reference == "call_2" && item.outcome == "running")
+	);
+}
+
+#[test]
+fn a_long_human_response_is_copied_as_a_bounded_excerpt_with_its_sequence() {
+	let human = HistoryEntry::new(
+		7,
+		ContextEvent::Human {
+			request: "Review this".into(),
+			request_kind: "instruction".into(),
+			response: json!("r".repeat(5 * 1024)),
+		},
+	);
+	let draft = json!({"retained":[],"labels":[],"prose":""}).to_string();
+	let content = SummaryContent::from_draft(&draft, "Ship", None, &[human]).unwrap();
+	let response = content
+		.constraints
+		.iter()
+		.find(|item| item.id == "journal-7-response")
+		.unwrap();
+	assert!(response.text.len() < 1024, "{}", response.text.len());
+	assert!(response.text.ends_with("Context Journal sequence 7]"));
+	assert!(
+		content
+			.constraints
+			.iter()
+			.any(|item| item.text == "Review this")
+	);
 }

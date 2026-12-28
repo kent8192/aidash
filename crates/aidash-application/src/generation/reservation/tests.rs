@@ -117,6 +117,15 @@ impl World {
 	fn bind(&self, usage: &Usage) {
 		self.0.lock().unwrap().attempt.digest = usage.digest().unwrap();
 	}
+	fn local(&self, usage: &mut Usage) {
+		usage.provider.node_id = "aidash://origin".into();
+		usage.dispatcher_node.clone_from(&usage.provider.node_id);
+		let entry: Entry =
+			serde_json::from_value(self.0.lock().unwrap().document.clone().unwrap()).unwrap();
+		usage.provider.digest = digest(&json!(entry));
+		usage.provider.configuration_digest = digest(&entry.config);
+		self.bind(usage);
+	}
 	fn clean(&self) {
 		let state = self.0.lock().unwrap();
 		assert_eq!(state.active, 0);
@@ -459,6 +468,28 @@ async fn all_ancestors_are_authorized_before_atomic_debits_and_exact_replay(
 	}
 }
 #[rstest]
+#[case(Purpose::Inference)]
+#[case(Purpose::Embedding)]
+#[tokio::test]
+async fn local_providers_require_exact_catalog_use_then_read(
+	world: World,
+	mut usage: Usage,
+	#[case] purpose: Purpose,
+) {
+	usage.purpose = purpose;
+	world.local(&mut usage);
+	let (mut authority, repository) = adapters(&world);
+	reserve(&mut authority, &repository, &usage).await.unwrap();
+	let calls = world.calls();
+	let document = calls.iter().position(|v| v == "catalog.document").unwrap();
+	assert_eq!(
+		&calls[document + 1..document + 4],
+		&[purpose.action(), "remember", "registry.read"]
+	);
+	assert!(world.0.lock().unwrap().resources.is_empty());
+	assert_eq!(world.0.lock().unwrap().committed.len(), 4);
+}
+#[rstest]
 #[case("registry.read")]
 #[case("model.infer")]
 #[tokio::test]
@@ -502,6 +533,73 @@ async fn remote_approvals_bind_the_exact_descriptor(
 	));
 	assert!(!world.calls().contains(&"registry.read".into()));
 	assert!(!world.calls().contains(&"begin".into()));
+	world.clean();
+}
+#[rstest]
+#[case("definition")]
+#[case("configuration")]
+#[tokio::test]
+async fn local_configuration_changes_cannot_open_a_debit(
+	world: World,
+	mut usage: Usage,
+	#[case] changed: &str,
+) {
+	world.local(&mut usage);
+	if changed == "definition" {
+		usage.provider.digest = format!("sha256:{}", "d".repeat(64));
+	} else {
+		usage.provider.configuration_digest = format!("sha256:{}", "d".repeat(64));
+	}
+	let (mut authority, repository) = adapters(&world);
+	assert!(matches!(
+		reserve(&mut authority, &repository, &usage).await,
+		Err(Error::RemoteSemantic(Failure::Configuration))
+	));
+	assert!(world.calls().contains(&"registry.read".into()));
+	assert!(!world.calls().contains(&"begin".into()));
+	world.clean();
+}
+#[rstest]
+#[tokio::test]
+async fn inherited_catalog_approval_is_applied_to_local_worker_usage(
+	world: World,
+	mut usage: Usage,
+) {
+	world.local(&mut usage);
+	{
+		let mut state = world.0.lock().unwrap();
+		state.inherited = true;
+		state.approved = false;
+	}
+	let (mut authority, repository) = adapters(&world);
+	assert!(matches!(
+		reserve(&mut authority, &repository, &usage).await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	assert!(!world.calls().contains(&"catalog.document".into()));
+	assert!(!world.calls().contains(&"begin".into()));
+	world.clean();
+}
+#[rstest]
+#[case("operation")]
+#[case("digest")]
+#[tokio::test]
+async fn invalid_usage_precedes_every_authority_and_database_operation(
+	world: World,
+	mut usage: Usage,
+	#[case] changed: &str,
+) {
+	match changed {
+		"operation" => usage.operation_id = Uuid::nil(),
+		"digest" => usage.input_digest = "invalid".into(),
+		_ => unreachable!(),
+	}
+	let (mut authority, repository) = adapters(&world);
+	assert!(matches!(
+		reserve(&mut authority, &repository, &usage).await,
+		Err(Error::RemoteSemantic(Failure::ProviderContract))
+	));
+	assert!(world.calls().is_empty());
 	world.clean();
 }
 #[rstest]
@@ -596,6 +694,32 @@ async fn terminal_attempt_or_changed_binding_precedes_any_budget_lock(
 	world.clean();
 }
 #[rstest]
+#[case("begin")]
+#[case("attempt")]
+#[case("budget")]
+#[case("existing")]
+#[case("debit")]
+#[case("insert")]
+#[case("commit")]
+#[tokio::test]
+async fn adapter_failures_return_no_receipts_or_partial_debits(
+	world: World,
+	usage: Usage,
+	#[case] phase: &str,
+) {
+	let phase = if ["budget", "existing", "debit", "insert"].contains(&phase) {
+		format!("{phase}:{}", Uuid::from_u128(22))
+	} else {
+		phase.into()
+	};
+	world.0.lock().unwrap().fail = Some(phase);
+	let (mut authority, repository) = adapters(&world);
+	assert!(
+		matches!(reserve(&mut authority,&repository,&usage).await,Err(Error::Internal(ref message)) if message=="adapter failure")
+	);
+	world.clean();
+}
+#[rstest]
 #[case("attempt")]
 #[case("debit")]
 #[case("insert")]
@@ -620,5 +744,22 @@ async fn cancellation_drops_owned_transactions_and_provisional_ancestor_debits(
 		assert_eq!(world.0.lock().unwrap().active, 1);
 	}
 	assert_eq!(world.calls().last().unwrap(), "rollback");
+	world.clean();
+}
+#[rstest]
+#[tokio::test]
+async fn even_an_empty_lineage_serializes_the_attempt_before_returning(world: World, usage: Usage) {
+	world.0.lock().unwrap().jobs.clear();
+	let (mut authority, repository) = adapters(&world);
+	assert!(
+		reserve(&mut authority, &repository, &usage)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	assert_eq!(
+		world.calls(),
+		vec!["jobs", "begin", "attempt", "commit", "drop"]
+	);
 	world.clean();
 }

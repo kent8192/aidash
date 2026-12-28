@@ -311,6 +311,646 @@ async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_l
 	insert_entry(pool, &combined).await.unwrap();
 }
 
+/// #1242: reversing registry 0096 as the migration owner, whom row-level
+/// security binds, must see every Tenant's models. A stored `wire_api` refuses
+/// the rollback with SQLSTATE 55000 and its hint, not a raw CheckViolation.
+#[rstest::rstest]
+#[tokio::test]
+async fn reversing_model_config_keys_refuses_stored_wire_api_as_the_owner(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	// Arrange: a Tenant's model declares wire_api.
+	let (f, _url, _schema) = fixture.parts();
+	let pool = f.store.pool.fixture_driver();
+	let mut entry = serde_json::to_value(model()).unwrap();
+	entry["config"]["wire_api"] = json!("responses");
+	insert_entry(pool, &entry).await.unwrap();
+	let owner = sqlx::PgPool::connect(fixture.owner_url()).await.unwrap();
+	let mut tx = owner.begin().await.unwrap();
+
+	// Act: the reverse SQL runs in one transaction, as the atomic migration does.
+	let error = sqlx::raw_sql(include_str!(
+		"../../../../migrations/registry/sql/backward/0096_model_config_keys.sql"
+	))
+	.execute(&mut *tx)
+	.await
+	.unwrap_err();
+	tx.rollback().await.unwrap();
+	owner.close().await;
+
+	// Assert: the guard counted the row and refused before any DDL ran.
+	let error = error.as_database_error().expect("a database error");
+	assert_eq!(error.code().as_deref(), Some("55000"), "{error}");
+	assert!(
+		error
+			.message()
+			.starts_with("registry 0096_model_config_keys cannot be reversed: 1 Definitions"),
+		"{error}"
+	);
+}
+
+/// ADR 0245: reversing registry 0129 as the migration owner must see every
+/// Tenant's models. A stored Keyless model without the provider output maximum
+/// refuses the rollback with SQLSTATE 55000 before the old constraint returns.
+#[rstest::rstest]
+#[tokio::test]
+async fn reversing_keyless_output_refuses_models_without_the_maximum_as_the_owner(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	// Arrange: a Tenant's Keyless model leaves the maximum unknown.
+	let (f, _url, _schema) = fixture.parts();
+	let pool = f.store.pool.fixture_driver();
+	let mut entry = serde_json::to_value(model()).unwrap();
+	entry["config"]["provider_max_output_tokens"] = Value::Null;
+	insert_entry(pool, &entry).await.unwrap();
+	let owner = sqlx::PgPool::connect(fixture.owner_url()).await.unwrap();
+	let mut tx = owner.begin().await.unwrap();
+
+	// Act: the reverse SQL runs in one transaction, as the atomic migration does.
+	let error = sqlx::raw_sql(include_str!(
+		"../../../../migrations/registry/sql/backward/0129_keyless_output.sql"
+	))
+	.execute(&mut *tx)
+	.await
+	.unwrap_err();
+	tx.rollback().await.unwrap();
+	owner.close().await;
+
+	// Assert: the guard counted the row and refused before any DDL ran.
+	let error = error.as_database_error().expect("a database error");
+	assert_eq!(error.code().as_deref(), Some("55000"), "{error}");
+	assert!(
+		error
+			.message()
+			.starts_with("registry 0129_keyless_output cannot be reversed: 1 Definitions"),
+		"{error}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn registry_admits_model_compaction_threshold(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	let (f, _url, _schema) = fixture.parts();
+	let pool = f.store.pool.fixture_driver();
+	let mut good = serde_json::to_value(model()).unwrap();
+	good["config"]["context_window"] = json!(272_000);
+
+	for (index, value) in [Value::Null, json!("maximum"), json!(1), json!(272_000)]
+		.into_iter()
+		.enumerate()
+	{
+		let mut entry = good.clone();
+		entry["version"] = json!(format!("2.1.{index}"));
+		entry["config"]["compaction_threshold"] = value.clone();
+		insert_entry(pool, &entry).await.unwrap_or_else(|error| {
+			panic!("compaction_threshold = {value} must be admitted: {error}")
+		});
+	}
+
+	for (index, value) in [
+		json!(0),
+		json!(-1),
+		json!(272_000.5),
+		json!("automatic"),
+		json!("272000"),
+		json!(true),
+		json!(272_001),
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let mut entry = good.clone();
+		entry["version"] = json!(format!("2.2.{index}"));
+		entry["config"]["compaction_threshold"] = value;
+		check_rejected(
+			insert_entry(pool, &entry).await,
+			"registry_model_compaction_threshold",
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn reversing_model_compaction_threshold_refuses_stored_rows_as_the_owner(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	let (f, _url, _schema) = fixture.parts();
+	let pool = f.store.pool.fixture_driver();
+	let mut entry = serde_json::to_value(model()).unwrap();
+	entry["config"]["compaction_threshold"] = json!("maximum");
+	insert_entry(pool, &entry).await.unwrap();
+	let owner = sqlx::PgPool::connect(fixture.owner_url()).await.unwrap();
+	let mut tx = owner.begin().await.unwrap();
+
+	let error = sqlx::raw_sql(include_str!(
+		"../../../../migrations/registry/sql/backward/0109_model_compaction_threshold.sql"
+	))
+	.execute(&mut *tx)
+	.await
+	.unwrap_err();
+	tx.rollback().await.unwrap();
+	owner.close().await;
+
+	let error = error.as_database_error().expect("a database error");
+	assert_eq!(error.code().as_deref(), Some("55000"), "{error}");
+	assert!(
+		error.message().starts_with(
+			"registry 0109_model_compaction_threshold cannot be reversed: 1 Definitions"
+		),
+		"{error}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn registry_constraints_reject_invalid_models_without_application_validation(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	let (f, url, schema) = fixture.parts();
+	let good = serde_json::to_value(model()).unwrap();
+	for (field, invalid) in [
+		("provider", json!("unsupported")),
+		("model_id", json!("   ")),
+		("endpoint", Value::Null),
+		("context_window", json!(0)),
+		("context_window", json!(2048.5)),
+		("context_window", json!("4096")),
+		("modalities", json!(["audio"])),
+		("reasoning_effort", json!("extreme")),
+	] {
+		let mut entry = good.clone();
+		entry["config"][field] = invalid;
+		check_rejected(
+			insert_entry(f.store.pool.fixture_driver(), &entry).await,
+			"registry_model_config",
+		);
+	}
+	for endpoint in [
+		"ftp://localhost/v1",
+		"http:///missing-host",
+		"http://user:pass@localhost/v1",
+		"https://localhost/v1?token=x",
+		"https://localhost/v1#fragment",
+	] {
+		let mut entry = good.clone();
+		entry["config"]["endpoint"] = json!(endpoint);
+		check_rejected(
+			insert_entry(f.store.pool.fixture_driver(), &entry).await,
+			"registry_model_config",
+		);
+	}
+	let mut missing = good.clone();
+	missing["config"]
+		.as_object_mut()
+		.unwrap()
+		.remove("model_id");
+	check_rejected(
+		insert_entry(f.store.pool.fixture_driver(), &missing).await,
+		"registry_model_config",
+	);
+	// ADR 0006: model configurations never name an environment key.
+	let mut keyed = good.clone();
+	keyed["config"]["credential_env"] = json!("AIDASH_SECRET_OPENROUTER");
+	check_rejected(
+		insert_entry(f.store.pool.fixture_driver(), &keyed).await,
+		"registry_model_provider_keys",
+	);
+	// ADR 0007: a `chatgpt` model is served only by a Plan Connection at
+	// OpenAI's endpoint, and no other model names one.
+	let mut plan = good.clone();
+	plan["id"] = json!("plan-model");
+	plan["config"]["provider"] = json!("chatgpt");
+	plan["config"]["endpoint"] = json!("https://api.openai.com/v1");
+	plan["config"]["plan_connection"] = json!("chatgpt");
+	for (field, invalid) in [
+		("plan_connection", Value::Null),
+		("plan_connection", json!("openrouter")),
+		("endpoint", json!("https://openrouter.ai/api/v1")),
+		("provider_credential", json!("openrouter")),
+	] {
+		let mut entry = plan.clone();
+		entry["config"][field] = invalid;
+		check_rejected(
+			insert_entry(f.store.pool.fixture_driver(), &entry).await,
+			"registry_plan_connection_config",
+		);
+	}
+	let mut borrowed = good.clone();
+	borrowed["config"]["plan_connection"] = json!("chatgpt");
+	check_rejected(
+		insert_entry(f.store.pool.fixture_driver(), &borrowed).await,
+		"registry_plan_connection_config",
+	);
+	insert_entry(f.store.pool.fixture_driver(), &plan)
+		.await
+		.unwrap();
+	let mut malformed = good.clone();
+	malformed["name"] = json!([]);
+	check_rejected(
+		insert_entry(f.store.pool.fixture_driver(), &malformed).await,
+		"registry_metadata_shape",
+	);
+	for version in ["latest", "01.0.0", "1.0.0-01"] {
+		let mut entry = good.clone();
+		entry["version"] = json!(version);
+		check_rejected(
+			insert_entry(f.store.pool.fixture_driver(), &entry).await,
+			"registry_semver",
+		);
+	}
+	insert_entry(f.store.pool.fixture_driver(), &good)
+		.await
+		.unwrap();
+	let mut bounded = good.clone();
+	bounded["id"] = json!("bounded-output-model");
+	bounded["config"]["provider_max_output_tokens"] = json!(4096);
+	insert_entry(f.store.pool.fixture_driver(), &bounded)
+		.await
+		.unwrap();
+	// An alias and a distinct version are intentionally valid; names/config are not unique keys.
+	let mut alias = good.clone();
+	alias["id"] = json!("alias");
+	insert_entry(f.store.pool.fixture_driver(), &alias)
+		.await
+		.unwrap();
+	alias["version"] = json!("1.1.0-rc.1+build.01");
+	insert_entry(f.store.pool.fixture_driver(), &alias)
+		.await
+		.unwrap();
+	check_rejected(
+		update(
+			f.store.pool.fixture_driver(),
+			"registry",
+			"id",
+			Expr::value("mismatch"),
+		)
+		.await,
+		"registry_identity",
+	);
+	let mut whitespace = model();
+	whitespace.config["model_id"] = json!("   ");
+	assert!(matches!(
+		aidash_server::registry::validate(&whitespace),
+		Err(aidash_server::Error::Invalid(_))
+	));
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn thread_task_and_run_constraints_preserve_local_and_remote_boundaries(
+	#[future(awt)]
+	#[from(executor_runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	let (f, url, schema) = fixture.parts();
+	common::tenant_scope(&f.store, "acme").await;
+	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
+	let other = f
+		.store
+		.create_thread(&ACME, "alice", "Other")
+		.await
+		.unwrap();
+	let input = NewTask {
+		task_model: None,
+		title: "Task".into(),
+		description: "Work".into(),
+		goal: None,
+		requirements: json!({}),
+		dependencies: vec![],
+		parent_id: None,
+	};
+	let task = f
+		.store
+		.create_task(&ACME, thread.id, &input, "human", None)
+		.await
+		.unwrap();
+	let foreign = f
+		.store
+		.create_task(&ACME, other.id, &input, "human", None)
+		.await
+		.unwrap();
+	check_rejected(
+		update(
+			f.store.pool.fixture_driver(),
+			"threads",
+			"revision",
+			Expr::value(-1),
+		)
+		.await,
+		"threads_content",
+	);
+	check_rejected(
+		update(
+			f.store.pool.fixture_driver(),
+			"tasks",
+			"title",
+			Expr::value(" "),
+		)
+		.await,
+		"tasks_content",
+	);
+	check_rejected(
+		update(
+			f.store.pool.fixture_driver(),
+			"tasks",
+			"parent_id",
+			Expr::col(Alias::new("id")),
+		)
+		.await,
+		"tasks_no_self_reference",
+	);
+	let set_task_revision = async |revision: i64| -> aidash_server::Result<()> {
+		let mut tx = f.store.pool.begin(&ACME).await?;
+		let result = aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(task.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("revision"), revision)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task.id)));
+			},
+		)
+		.await;
+		match result {
+			Ok(_) => tx.commit().await,
+			Err(error) => {
+				let _ = tx.rollback().await;
+				Err(error)
+			}
+		}
+	};
+	check_app_rejected(set_task_revision(i64::MAX).await, "tasks_content");
+	set_task_revision(i64::MAX - 1).await.unwrap();
+	check_app_rejected(set_task_revision(i64::MAX).await, "tasks_content");
+	check_rejected(
+		update(
+			f.store.pool.fixture_driver(),
+			"tasks",
+			"dependencies",
+			Expr::cust("ARRAY[id]"),
+		)
+		.await,
+		"tasks_no_self_reference",
+	);
+	let mut parent_tx = f.store.pool.begin(&ACME).await.unwrap();
+	let result = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *parent_tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(task.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("parent_id"), foreign.id)
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task.id)));
+		},
+	)
+	.await
+	.unwrap_err();
+	parent_tx.rollback().await.unwrap();
+	assert_app_constraint(result, "23503", "tasks_parent_thread");
+	// Remote runs are allowed even if their thread/task only exist at their home node.
+	let mut remote = task.clone();
+	remote.id = uuid::Uuid::new_v4();
+	remote.thread_id = uuid::Uuid::new_v4();
+	let run = common::remote_run(&f.store, &remote, "aidash://remote", "executor", "1.0.0").await;
+	let human_request = Query::insert()
+		.into_table(Alias::new("human_requests"))
+		.columns(
+			[
+				"id",
+				"thread_id",
+				"run_id",
+				"kind",
+				"prompt",
+				"request_key",
+				"tenant",
+			]
+			.map(Alias::new),
+		)
+		.from_subquery(
+			Query::select()
+				.expr(Expr::cust("gen_random_uuid()"))
+				.expr(Expr::cust("$1"))
+				.expr(Expr::cust("$2"))
+				.expr(Expr::value("QUESTION"))
+				.expr(Expr::value("Continue?"))
+				.expr(Expr::value("question-key"))
+				.expr(Expr::value("acme"))
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	let error = sqlx::query(&human_request)
+		.bind(thread.id)
+		.bind(run.id)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap_err();
+	assert_eq!(
+		error.as_database_error().unwrap().constraint(),
+		Some("human_requests_run_thread")
+	);
+	sqlx::query(&human_request)
+		.bind(remote.thread_id)
+		.bind(run.id)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	check_rejected(
+		update(
+			f.store.pool.fixture_driver(),
+			"task_executions",
+			"step",
+			Expr::value(-1),
+		)
+		.await,
+		"task_executions_counters",
+	);
+	// The lease clock left the Run row in execution 0311, and with it
+	// `task_executions_lease`; `run_leases_until_finite` covers the clock.
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn nonblank_constraints_match_rust_unicode_whitespace(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	let (f, url, schema) = fixture.parts();
+	common::tenant_scope(&f.store, "acme").await;
+	insert_entry(
+		f.store.pool.fixture_driver(),
+		&serde_json::to_value(model()).unwrap(),
+	)
+	.await
+	.unwrap();
+	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
+	f.store
+		.create_task(
+			&ACME,
+			thread.id,
+			&NewTask {
+				task_model: None,
+				title: "Task".into(),
+				description: "Work".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: None,
+			},
+			"human",
+			None,
+		)
+		.await
+		.unwrap();
+	// Derive the complete set independently from Rust, including NBSP and separators.
+	let whitespace: Vec<_> = (0..=0x10ffff)
+		.filter_map(char::from_u32)
+		.filter(|c| c.is_whitespace())
+		.collect();
+	let mut blanks: Vec<_> = whitespace.iter().map(char::to_string).collect();
+	blanks.push(whitespace.iter().collect());
+	blanks.push(String::new());
+	for blank in blanks {
+		assert!(blank.trim().is_empty());
+		for (kind, field, constraint) in [
+			("model", "model_id", "registry_model_config"),
+			("model", "endpoint", "registry_model_config"),
+			("agent", "instructions", "registry_agent_config"),
+			("skill", "instructions", "registry_skill_config"),
+		] {
+			let mut entry = serde_json::to_value(model()).unwrap();
+			entry["kind"] = json!(kind);
+			entry["config"][field] = json!(blank);
+			check_rejected(
+				insert_entry(f.store.pool.fixture_driver(), &entry).await,
+				constraint,
+			);
+		}
+		for (table, column, constraint) in [
+			("threads", "title", "threads_content"),
+			("tasks", "title", "tasks_content"),
+			("tasks", "description", "tasks_content"),
+		] {
+			check_rejected(
+				update(
+					f.store.pool.fixture_driver(),
+					table,
+					column,
+					Expr::value(blank.clone()),
+				)
+				.await,
+				constraint,
+			);
+		}
+	}
+	// Whitespace surrounding real content and non-whitespace Unicode remain valid.
+	for (index, content) in ["\t\u{a0}model\u{3000}\n", "\u{200b}"].iter().enumerate() {
+		assert!(!content.trim().is_empty());
+		for kind in ["model", "agent", "skill"] {
+			let mut entry = serde_json::to_value(model()).unwrap();
+			entry["id"] = json!(format!("{kind}-{index}"));
+			entry["kind"] = json!(kind);
+			if kind == "model" {
+				entry["config"]["model_id"] = json!(content);
+			} else {
+				entry["config"] = if kind == "agent" {
+					json!({"instructions":content, "model":{"id":"test-model", "version":"1.0.0"},"bindings":[],"remove_default":[]})
+				} else {
+					json!({"instructions":content})
+				};
+			}
+			insert_entry(f.store.pool.fixture_driver(), &entry)
+				.await
+				.unwrap();
+		}
+		for (table, column) in [
+			("threads", "title"),
+			("tasks", "title"),
+			("tasks", "description"),
+		] {
+			update(
+				f.store.pool.fixture_driver(),
+				table,
+				column,
+				Expr::value(*content),
+			)
+			.await
+			.unwrap();
+		}
+	}
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn localized_metadata_requires_string_values_for_every_locale(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	let (f, url, schema) = fixture.parts();
+	for field in ["name", "description"] {
+		for invalid in [
+			json!(7),
+			json!(true),
+			Value::Null,
+			json!([]),
+			json!(["text"]),
+			json!({"nested":"text"}),
+		] {
+			let mut entry = serde_json::to_value(model()).unwrap();
+			entry[field] = json!({"en":"Valid", "ja":invalid});
+			check_rejected(
+				insert_entry(f.store.pool.fixture_driver(), &entry).await,
+				"registry_metadata_shape",
+			);
+		}
+	}
+	let mut entry = model();
+	entry.name.insert("ja".into(), "モデル".into());
+	entry.description.insert("ja".into(), "説明".into());
+	insert_entry(
+		f.store.pool.fixture_driver(),
+		&serde_json::to_value(&entry).unwrap(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| f
+			.registry
+			.get(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				&entry.id,
+				&entry.version
+			)
+			.await)
+		.await
+		.unwrap(),
+		entry
+	);
+	cleanup(f, &url, &schema).await;
+}
+
 async fn insert_values(
 	pool: &sqlx::PgPool,
 	table: &str,
@@ -614,6 +1254,151 @@ async fn model_and_agent_configs_reject_unusable_shapes(
 		.await
 		.map(|_| ());
 	check_rejected(truncate_resource_refs, "registry_agent_resource_reference");
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn tool_configs_reject_undecodable_shapes(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	let (f, url, schema) = fixture.parts();
+	let mut tool = serde_json::to_value(model()).unwrap();
+	tool["id"] = json!("tool");
+	tool["kind"] = json!("tool");
+	for config in [
+		json!({"registry_deployment":"aidash://execution-test","provider":"integration.http@1","operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":{"transport":"http"}}),
+		json!({"registry_deployment":"aidash://execution-test","provider":"integration.http@1","operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":"not a URL","replay":"read_only"}}),
+		json!({"registry_deployment":"aidash://execution-test","provider":"integration.http@1","operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":"ftp://example.com","replay":"read_only"}}),
+		json!({"registry_deployment":"aidash://execution-test","provider":"integration.http@1","operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":"http:///missing-host","replay":"read_only"}}),
+		json!({"registry_deployment":"aidash://execution-test","provider":"integration.http@1","operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":"https://user:pass@example.com","replay":"read_only"}}),
+		json!({"registry_deployment":"aidash://execution-test","provider":"integration.http@1","operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":"http://example.com?token=value","replay":"read_only"}}),
+		json!({"registry_deployment":"aidash://execution-test","provider":"integration.http@1","operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":"https://example.com/path#fragment","replay":"read_only"}}),
+		json!({"registry_deployment":"aidash://execution-test","provider":"integration.mcp@1","operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":{"transport":"mcp","endpoint":"http://example.com?token=value","tool_name":"call","replay":"read_only"}}),
+		json!({"registry_deployment":"aidash://execution-test","provider":"integration.http@1","operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":{"transport":"native","operation":"http_get","allowed_hosts":[]}}),
+		json!({"registry_deployment":"aidash://execution-test","provider":"integration.http@1","operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":"http://localhost","replay":"invalid"}}),
+		json!({"registry_deployment":"aidash://execution-test","provider":"integration.mcp@1","operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":{"transport":"mcp","endpoint":"http://localhost","tool_name":"call","replay":"idempotent"}}),
+		json!({"registry_deployment":"aidash://execution-test","provider":"integration.mcp@1","operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":{"transport":"mcp","endpoint":"http://localhost","tool_name":"call","replay":"idempotent","idempotency_argument":" \t\n\u{2003}"}}),
+		json!({"registry_deployment":"aidash://execution-test","provider":"integration.agent@1","operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":{"transport":"agent","node_id":"bad node","agent":{"id":"agent","version":"1.0.0"}}}),
+		json!({"registry_deployment":"aidash://execution-test","provider":"integration.http@1","operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":"http://localhost","replay":"read_only","unexpected":true}}),
+		json!({"registry_deployment":"aidash://execution-test","provider":"integration.http@1","operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":"http://localhost","credential_env":"OPENAI_API_KEY","replay":"read_only"}}),
+		json!({"registry_deployment":"aidash://execution-test","provider":"integration.mcp@1","operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":{"transport":"mcp","endpoint":"http://localhost","credential_env":"SECRET_TOKEN","tool_name":"call","replay":"read_only"}}),
+	] {
+		tool["config"] = config;
+		check_rejected(
+			insert_entry(f.store.pool.fixture_driver(), &tool).await,
+			"registry_tool_config",
+		);
+	}
+	for (id, endpoint) in [
+		("tool", "http://model_gateway:8080/v1"),
+		("tool-leading-underscore", "http://_model_gateway:8080/v1"),
+		("tool-underscore-label", "http://model._gateway:8080/v1"),
+	] {
+		reqwest::Url::parse(endpoint).unwrap();
+		tool["id"] = json!(id);
+		tool["config"] = json!({"registry_deployment":"aidash://execution-test","provider":"integration.http@1","operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":{
+			"transport":"http",
+			"endpoint":endpoint,
+			"replay":"read_only"
+		}});
+		insert_entry(f.store.pool.fixture_driver(), &tool)
+			.await
+			.unwrap();
+	}
+	// A Tool never names a Deployment secret, even a well-formed one (#296).
+	tool["id"] = json!("secret-tool");
+	for (provider, transport) in [
+		(
+			"integration.http@1",
+			json!({"transport":"http","endpoint":"http://localhost","credential_env":"AIDASH_SECRET_TOOL_TOKEN","replay":"read_only"}),
+		),
+		(
+			"integration.http@1",
+			json!({"transport":"http","endpoint":"http://localhost","credential_env":null,"replay":"read_only"}),
+		),
+		(
+			"integration.mcp@1",
+			json!({"transport":"mcp","endpoint":"http://localhost","credential_env":"AIDASH_SECRET_TOOL_TOKEN","tool_name":"call","replay":"read_only"}),
+		),
+	] {
+		tool["config"] = json!({"registry_deployment":"aidash://execution-test","provider":provider,"operation":"invoke","default_alias":"fixture","tier":"integration","narrow":{},"transport":transport});
+		check_rejected(
+			insert_entry(f.store.pool.fixture_driver(), &tool).await,
+			"registry_tool_config",
+		);
+	}
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn retired_kinds_and_undecodable_embedding_configs_are_rejected(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	let (f, url, schema) = fixture.parts();
+	let mut entry = serde_json::to_value(model()).unwrap();
+	// Compactors went first; Deciders and the other retired kinds followed (#1019).
+	for (kind, config) in [
+		(
+			"compactor",
+			json!({"provider_credential":"openrouter","model":"typesafe/jev-1.13"}),
+		),
+		(
+			"decider",
+			aidash_application::registry::system::approval_decider()
+				.unwrap()
+				.config,
+		),
+		("memory", json!({})),
+		("reranker", json!({})),
+		("tokenizer", json!({})),
+	] {
+		entry["id"] = json!(kind);
+		entry["kind"] = json!(kind);
+		entry["config"] = config;
+		check_rejected(
+			insert_entry(f.store.pool.fixture_driver(), &entry).await,
+			"registry_active_kind",
+		);
+	}
+
+	entry["id"] = json!("embedding");
+	entry["kind"] = json!("embedding");
+	for invalid in [
+		json!({}),
+		json!({"provider":"openai","endpoint":"http://localhost","credential_env":null,"model":"m","model_version":"1","dimensions":0}),
+		json!({"provider":"openai","endpoint":"http://localhost","credential_env":7,"model":"m","model_version":"1","dimensions":3}),
+		json!({"provider":"openai","endpoint":"http://localhost","credential_env":null,"model":"m","model_version":"1","dimensions":3,"unexpected":true}),
+	] {
+		entry["config"] = invalid;
+		check_rejected(
+			insert_entry(f.store.pool.fixture_driver(), &entry).await,
+			"registry_embedding_config",
+		);
+	}
+	entry["config"] = json!({
+		"provider":"openai",
+		"endpoint":"http://localhost:9999/v1",
+		"model":"embedding-model",
+		"model_version":"1",
+		"dimensions":1536
+	});
+	insert_entry(f.store.pool.fixture_driver(), &entry)
+		.await
+		.unwrap();
+	entry["id"] = json!("openrouter-embedding");
+	entry["config"]["provider"] = json!("openrouter");
+	entry["config"]["endpoint"] = json!("https://openrouter.ai/api/v1");
+	entry["config"]["model"] = json!("google/gemini-embedding-2");
+	entry["config"]["dimensions"] = json!(3072);
+	insert_entry(f.store.pool.fixture_driver(), &entry)
+		.await
+		.unwrap();
 	cleanup(f, &url, &schema).await;
 }
 
@@ -1718,6 +2503,57 @@ async fn task_dependency_cycles_include_parent_edges(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn task_cycle_checks_deduplicate_diamond_reachability(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	let (f, url, schema) = fixture.parts();
+	common::tenant_scope(&f.store, "acme").await;
+	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
+	let input = NewTask {
+		task_model: None,
+		title: "Task".into(),
+		description: "Work".into(),
+		goal: None,
+		requirements: json!({}),
+		dependencies: vec![],
+		parent_id: None,
+	};
+	let mut levels: Vec<Vec<uuid::Uuid>> = Vec::new();
+	for _ in 0..20 {
+		let mut level = Vec::new();
+		for _ in 0..2 {
+			level.push(
+				f.store
+					.create_task(&ACME, thread.id, &input, "human", None)
+					.await
+					.unwrap()
+					.id,
+			);
+		}
+		if let Some(previous) = levels.last() {
+			for task_id in &level {
+				let mut tx = f.store.pool.begin(&ACME).await.unwrap();
+				set_task_dependencies_in(&mut tx, *task_id, previous.clone())
+					.await
+					.unwrap();
+				tx.commit().await.unwrap();
+			}
+		}
+		levels.push(level);
+	}
+	let mut tx = f.store.pool.begin(&ACME).await.unwrap();
+	let error = set_task_dependencies_in(&mut tx, levels[0][0], vec![levels.last().unwrap()[0]])
+		.await
+		.unwrap_err();
+	tx.rollback().await.unwrap();
+	assert_app_constraint(error, "23514", "tasks_dependency_cycle");
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn concurrent_parent_cycle_checks_are_serialized(
 	#[future(awt)]
 	#[from(common::runtime)]
@@ -1788,6 +2624,53 @@ async fn concurrent_parent_cycle_checks_are_serialized(
 	right_update.await.unwrap();
 	let error = right.commit().await.unwrap_err();
 	assert_app_constraint(error, "23514", "tasks_parent_cycle");
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn retired_kinds_and_registry_identity_constraints_match_application_bounds(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	let (f, url, schema) = fixture.parts();
+	// Clusters are no longer a Registry kind (#1019).
+	let mut cluster = serde_json::to_value(model()).unwrap();
+	cluster["id"] = json!("test-cluster");
+	cluster["kind"] = json!("cluster");
+	cluster["config"] = json!({"coordinator":{"id":"agent","version":"1.2.3+build.01"}});
+	check_rejected(
+		insert_entry(f.store.pool.fixture_driver(), &cluster).await,
+		"registry_active_kind",
+	);
+
+	let mut build_only = serde_json::to_value(model()).unwrap();
+	build_only["id"] = json!("build-only");
+	build_only["version"] = json!("1.2.3+build.01");
+	insert_entry(f.store.pool.fixture_driver(), &build_only)
+		.await
+		.unwrap();
+	let mut oversized = serde_json::to_value(model()).unwrap();
+	oversized["id"] = json!("oversized");
+	oversized["version"] = json!("18446744073709551616.0.0");
+	check_rejected(
+		insert_entry(f.store.pool.fixture_driver(), &oversized).await,
+		"registry_semver",
+	);
+
+	let mut agent = serde_json::to_value(model()).unwrap();
+	agent["id"] = json!("a".repeat(100));
+	agent["version"] = json!(format!("1.0.0+{}", "a".repeat(40)));
+	agent["kind"] = json!("agent");
+	agent["config"] = json!({
+		"model":{"id":"test-model","version":"1.0.0"},
+		"instructions":"Work","bindings":[],"remove_default":[]
+	});
+	check_rejected(
+		insert_entry(f.store.pool.fixture_driver(), &agent).await,
+		"registry_identity",
+	);
 	cleanup(f, &url, &schema).await;
 }
 

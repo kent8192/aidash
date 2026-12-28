@@ -595,6 +595,27 @@ pub(crate) fn reply(status: &str) -> CommandResult {
 }
 
 #[test]
+fn a_command_at_its_limit_reports_the_timeout_that_keeps_the_scratch_space() {
+	let operation = operation(SHELL, "running");
+	let (state, result) = observe(&operation, &reply("timed_out"), 10.0);
+	assert_eq!(state.as_str(), "failed");
+	let error = &result["error"];
+	assert_eq!(error["code"], "COMMAND_TIMED_OUT");
+	assert_eq!(error["details"]["limit_seconds"], 60);
+	assert_eq!(error["details"]["revision"], 4);
+	assert!(
+		error["message"]
+			.as_str()
+			.unwrap()
+			.contains("The Scratch Space keeps what the command wrote")
+	);
+	// The Runner's own status and code stay internal.
+	assert!(!result.to_string().contains("\"timeout\""));
+	assert_eq!(result["runner_acknowledged"], true);
+	assert_eq!(result["termination_confirmed"], true);
+}
+
+#[test]
 fn a_finished_command_keeps_its_output_order_exit_code_and_left_process() {
 	let operation = operation(SHELL, "running");
 	let mut finished = reply("completed");
@@ -636,11 +657,76 @@ fn a_running_command_shows_only_stdout_and_keeps_its_first_start() {
 }
 
 #[test]
+fn a_cell_that_raised_fails_with_its_traceback_as_output() {
+	let operation = operation(PYTHON, "running");
+	let mut cell = reply("completed");
+	cell.exit_code = Some(0);
+	cell.python_result =
+		Some(json!({"status":"failed","stdout":"Traceback ...","truncated":false}));
+	let (state, result) = observe(&operation, &cell, 1.0);
+	assert_eq!(state.as_str(), "failed");
+	assert_eq!(result["error"]["code"], "PYTHON_ERROR");
+	assert_eq!(
+		STANDARD
+			.decode(result["preview_bytes"].as_str().unwrap())
+			.unwrap(),
+		b"Traceback ..."
+	);
+}
+
+#[test]
+fn a_cell_whose_interpreter_ended_fails_with_the_helpers_output() {
+	let operation = operation(PYTHON, "running");
+	let mut cell = reply("completed");
+	cell.exit_code = Some(1);
+	cell.stderr = Some(STANDARD.encode("EOFError: interpreter closed"));
+	let (state, result) = observe(&operation, &cell, 1.0);
+	assert_eq!(state.as_str(), "failed");
+	assert_eq!(result["error"]["code"], "PYTHON_SESSION_ENDED");
+	assert_eq!(
+		STANDARD
+			.decode(result["preview_bytes"].as_str().unwrap())
+			.unwrap(),
+		b"EOFError: interpreter closed"
+	);
+}
+
+#[test]
+fn a_cell_in_a_restarted_interpreter_says_so_first() {
+	let operation = operation(PYTHON, "running");
+	let mut cell = reply("completed");
+	cell.exit_code = Some(0);
+	cell.session_replaced = Some(true);
+	cell.python_result = Some(json!({"status":"completed","stdout":"1\n","truncated":false}));
+	let (state, result) = observe(&operation, &cell, 1.0);
+	assert_eq!(state.as_str(), "completed");
+	assert_eq!(result["session_reset"], true);
+	let output = STANDARD
+		.decode(result["preview_bytes"].as_str().unwrap())
+		.unwrap();
+	assert!(output.starts_with(b"Aidash notice [python_session_restarted]"));
+	assert!(output.ends_with(b"1\n"));
+}
+
+#[test]
 fn a_lost_command_is_uncertain_and_never_confirmed() {
 	let (state, result) = observe(&operation(SHELL, "running"), &reply("interrupted"), 1.0);
 	assert_eq!(state.as_str(), "uncertain");
 	assert_eq!(result["termination_confirmed"], false);
 	assert_eq!(result["error"]["code"], "EXECUTION_UNVERIFIED");
+}
+
+#[test]
+fn a_failed_background_start_with_a_pending_stop_is_not_confirmed_ended() {
+	let mut failed = reply("failed");
+	failed.error_code = Some("watcher_start_failed".into());
+	failed.stop_pending = Some(true);
+	let (state, result) = observe(&operation(SHELL, "running"), &failed, 1.0);
+	assert_eq!(state.as_str(), "failed");
+	assert_eq!(result["termination_confirmed"], false);
+	failed.stop_pending = Some(false);
+	let (_, result) = observe(&operation(SHELL, "running"), &failed, 1.0);
+	assert_eq!(result["termination_confirmed"], true);
 }
 
 async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<()> {
@@ -677,6 +763,29 @@ async fn a_prepared_command_starts_the_pod_and_carries_the_run_credential() {
 	let saved = repository.operation.lock().unwrap().clone();
 	assert!(saved.result.get("dispatch_pending").is_none());
 	assert!(!saved.result.to_string().contains("run-credential"));
+}
+
+#[tokio::test]
+async fn node_cache_full_keeps_the_command_prepared_until_capacity_returns() {
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::NodeCacheFull,
+		message: "node cache full".into(),
+		call: None,
+	});
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	{
+		let waiting = repository.operation.lock().unwrap();
+		assert_eq!(waiting.state.as_str(), "prepared");
+		assert_eq!(waiting.result["waiting_reason"], "node cache full");
+	}
+	assert!(runtime.requests.lock().unwrap().is_empty());
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state.as_str(), "running");
+	assert!(active.result.get("waiting_reason").is_none());
+	assert_eq!(runtime.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -729,6 +838,71 @@ async fn space_base_staging_waits_without_running_the_stale_placement_clock() {
 	let active = repository.operation.lock().unwrap();
 	assert_eq!(active.state.as_str(), "running");
 	assert!(active.result.get("waiting_reason").is_none());
+}
+
+#[tokio::test]
+async fn a_stalled_space_base_transfer_ends_the_command_unsent() {
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::SpaceBaseStagingStalled,
+		message: "no progress".into(),
+		call: None,
+	});
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let ended = repository.operation.lock().unwrap();
+	assert_eq!(ended.state.as_str(), "failed");
+	assert_eq!(ended.result["error"]["code"], "SPACE_BASE_STAGING_STALLED");
+	assert_eq!(ended.result["effects_may_have_occurred"], false);
+	assert!(runtime.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_full_queue_shows_its_reason_until_the_command_is_admitted() {
+	// #1383: the Agent sees why the command waits.
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	let queue_full = |message: &str| {
+		Err(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::QueueFull,
+			message: message.into(),
+			call: None,
+		})
+	};
+	runtime.reply(queue_full("Scratch Space busy: 2/2 commands"));
+	assert!(drive(&repository, Uuid::from_u128(7)).await.is_err());
+	let saved = repository.operation.lock().unwrap().clone();
+	assert_eq!(
+		saved.result["waiting_reason"],
+		"Scratch Space busy: 2/2 commands"
+	);
+	// A changed reason is saved again.
+	runtime.reply(queue_full("Scratch Space busy: 1/2 commands"));
+	assert!(drive(&repository, saved.id).await.is_err());
+	assert_eq!(
+		repository.operation.lock().unwrap().result["waiting_reason"],
+		"Scratch Space busy: 1/2 commands"
+	);
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, saved.id).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state.as_str(), "running");
+	assert!(active.result.get("waiting_reason").is_none());
+}
+
+#[tokio::test]
+async fn a_new_placement_within_the_wait_sends_the_command() {
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::StaleGeneration,
+		message: "Stopped Task Pod requires a new generation".into(),
+		call: None,
+	});
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let active = repository.operation.lock().unwrap();
+	assert_eq!(active.state.as_str(), "running");
+	assert!(active.result.get("placement_stale_since").is_none());
+	assert_eq!(runtime.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -822,6 +996,25 @@ async fn a_missing_pod_is_ensured_again_before_resubmitting_the_same_command() {
 }
 
 #[tokio::test]
+async fn a_pod_that_cannot_start_keeps_its_command_prepared() {
+	let (repository, runtime) = repository(operation(SHELL, "prepared"));
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::StartupFailed,
+		message: "image pull failed".into(),
+		call: None,
+	});
+	assert!(matches!(
+		drive(&repository, Uuid::from_u128(7)).await,
+		Err(Error::Port(_))
+	));
+	assert_eq!(runtime.calls(), ["ensure"]);
+	assert_eq!(
+		repository.operation.lock().unwrap().state.as_str(),
+		"prepared"
+	);
+}
+
+#[tokio::test]
 async fn a_python_cell_carries_the_run_credential_and_returns_its_session() {
 	let (repository, runtime) = repository(operation(PYTHON, "prepared"));
 	let session_id = Uuid::from_u128(12);
@@ -892,6 +1085,16 @@ async fn a_cancelling_command_of_a_revoked_run_ends_uncertain_instead_of_retryin
 	assert_eq!(saved.result["error"]["code"], "EXECUTION_UNVERIFIED");
 }
 
+#[tokio::test]
+async fn a_finished_runs_command_stops_with_the_runs_foreground_work() {
+	let mut running = operation(SHELL, "running");
+	running.run_finished = true;
+	let (repository, runtime) = repository(running);
+	runtime.reply(Ok(reply("stopped")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	assert_eq!(runtime.calls(), ["cancel_waiting", "result"]);
+}
+
 #[rstest::rstest]
 #[case::completed(false, vec!["result"])]
 #[case::cancelled(true, vec!["run_cancelled", "result"])]
@@ -925,6 +1128,17 @@ async fn background_settlement_distinguishes_run_completion_and_cancellation(
 	assert_eq!(notice["output_tail"], format!("{}exit", "x".repeat(4092)));
 }
 
+#[tokio::test]
+async fn a_command_still_running_while_cancelling_stays_cancelling() {
+	let (repository, runtime) = repository(operation(SHELL, "cancelling"));
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	assert_eq!(
+		repository.operation.lock().unwrap().state.as_str(),
+		"cancelling"
+	);
+}
+
 /// A Run that ended reports RUN_NOT_ACTIVE even when admission is also off.
 #[rstest::rstest]
 #[case::run_finished(true, false, "RUN_NOT_ACTIVE")]
@@ -947,6 +1161,22 @@ async fn a_prepared_command_is_cancelled_without_the_runner(
 	assert_eq!(saved.result["effects_may_have_occurred"], false);
 	assert_eq!(saved.result["termination_confirmed"], true);
 	assert_eq!(saved.result["error"]["code"], code);
+}
+
+/// The rollback contract: with admission off, reconciliation stops the
+/// active command and never sends one that has not started.
+#[tokio::test]
+async fn disabled_admission_stops_a_running_command() {
+	let mut running = operation(SHELL, "running");
+	running.result = json!({"runner_acknowledged": true, "pod_status": "running"});
+	running.admission_disabled = true;
+	let (repository, runtime) = repository(running);
+	runtime.reply(Ok(reply("stopped")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	assert_eq!(runtime.calls(), ["stop_command", "result"]);
+	let saved = repository.operation.lock().unwrap().clone();
+	assert_eq!(saved.state.as_str(), "cancelled");
+	assert_eq!(saved.result["termination_confirmed"], true);
 }
 
 #[tokio::test]
@@ -1143,6 +1373,34 @@ async fn a_row_withdrawn_before_the_send_is_never_sent() {
 }
 
 #[tokio::test]
+async fn pre_dispatch_storage_hold_defers_once_and_resumes_without_replay() {
+	let mut prepared = operation(SHELL, "prepared");
+	prepared.state = OperationState::Prepared;
+	let (repository, runtime) = repository(prepared);
+	*repository.context_error.lock().unwrap() =
+		Some(Error::TaskPodCapacityPending(crate::CapacityPending {
+			reason: "node storage pressure".into(),
+			waited_seconds: 65,
+		}));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	{
+		let waiting = repository.operation.lock().unwrap();
+		assert_eq!(waiting.state.as_str(), "prepared");
+		assert_eq!(waiting.result["waiting_reason"], "node storage pressure");
+		assert!(runtime.requests.lock().unwrap().is_empty());
+	}
+
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	{
+		let active = repository.operation.lock().unwrap();
+		assert_eq!(active.state.as_str(), "running");
+		assert!(active.result.get("waiting_reason").is_none());
+		assert_eq!(runtime.requests.lock().unwrap().len(), 1);
+	}
+}
+
+#[tokio::test]
 async fn submitted_pre_dispatch_refusal_defers_and_clears_reason_on_dispatch() {
 	let mut submitted = operation(SHELL, "submitted");
 	submitted.result = json!({
@@ -1175,6 +1433,18 @@ async fn submitted_pre_dispatch_refusal_defers_and_clears_reason_on_dispatch() {
 	assert_eq!(active.state.as_str(), "running");
 	assert!(active.result.get("waiting_reason").is_none());
 	assert_eq!(runtime.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn running_receipt_harvest_and_stop_continue_without_deferral() {
+	let running = operation(SHELL, "running");
+	let (repository, runtime) = repository(running);
+	let mut finished = reply("completed");
+	finished.exit_code = Some(0);
+	runtime.reply(Ok(finished));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let saved = repository.operation.lock().unwrap().clone();
+	assert_eq!(saved.state.as_str(), "completed");
 }
 
 #[rstest::rstest]

@@ -4,7 +4,7 @@ use super::provider_fixtures::{CompletionFixture, completion_server, unavailable
 use aidash_application::ports::NoProgress;
 use aidash_server::{
 	provider::{ContentPart, ModelRequest, ToolSpec},
-	registry::{MediaRouteEvidence, ModelConfig},
+	registry::{Entry, MediaRouteEvidence, ModelConfig, validate},
 };
 use http::StatusCode;
 use reinhardt::ServerRouter as Router;
@@ -44,6 +44,73 @@ fn config(
 		provider_route: None,
 		reasoning_passback: None,
 		model_family: None,
+	}
+}
+
+#[rstest::rstest]
+fn model_configuration_uses_the_catalog_limit_and_preserves_legacy_records() {
+	let selected: ModelConfig = serde_json::from_value(json!({
+		"provider":"openai_compatible", "model_id":"google/gemini-3.8-flash",
+		"endpoint":"https://openrouter.ai/api/v1", "context_window":1048576, "provider_max_output_tokens":65536,
+		"modalities":["text"], "cost":{}
+	}))
+	.unwrap();
+	assert_eq!(selected.provider_max_output_tokens, Some(65536));
+
+	let mut missing = json!(selected);
+	missing
+		.as_object_mut()
+		.unwrap()
+		.remove("provider_max_output_tokens");
+	assert_eq!(
+		serde_json::from_value::<ModelConfig>(missing)
+			.unwrap()
+			.provider_max_output_tokens,
+		None
+	);
+}
+
+#[rstest::rstest]
+fn keyless_registration_validates_an_optional_output_limit() {
+	let mut entry: Entry = serde_json::from_value(json!({
+		"id":"router-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Router model"},"description":{"en":"Test model"},
+		"config":config("openai_compatible","https://openrouter.ai/api/v1".into())
+	}))
+	.unwrap();
+	for maximum in [1, 65536, 128000, 131072] {
+		entry.config["provider_max_output_tokens"] = json!(maximum);
+		validate(&entry).unwrap();
+	}
+	entry.config["provider_max_output_tokens"] = json!(0);
+	assert!(validate(&entry).is_err());
+	entry
+		.config
+		.as_object_mut()
+		.unwrap()
+		.remove("provider_max_output_tokens");
+	validate(&entry).unwrap();
+}
+
+#[rstest::rstest]
+fn registry_accepts_keyless_models_and_rejects_unknown_providers(http_client: Client) {
+	let mut entry: Entry = serde_json::from_value(json!({
+		"id":"router-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Router model"},"description":{"en":"Test model"},
+		"config":config("openai_compatible","https://openrouter.ai/api/v1".into())
+	}))
+	.unwrap();
+	validate(&entry).unwrap();
+	for unsupported in ["openai", "anthropic", "unsupported"] {
+		entry.config["provider"] = json!(unsupported);
+		assert!(validate(&entry).is_err());
+		assert!(
+			fixture_provider(
+				http_client.clone(),
+				config(unsupported, "http://localhost".into())
+			)
+			.is_err()
+		);
 	}
 }
 
@@ -489,6 +556,61 @@ fn inconsistent_stop_reasons_are_retryable() {
 			Err(Error::Upstream(_))
 		));
 	}
+}
+
+#[rstest::rstest]
+fn malformed_arguments_are_preserved_for_rejection() {
+	let response = aidash_server::provider::parse_openai(
+		json!({"choices":[{"finish_reason":"tool_calls","message":{
+			"tool_calls":[{"id":"one","function":{"name":"tool","arguments":"{"}}]
+		}}]})
+		.to_string()
+		.as_bytes(),
+	)
+	.unwrap();
+	let [call] = response.tool_calls.as_slice() else {
+		panic!("expected exactly one Tool Call");
+	};
+	assert_eq!(call.id, "one");
+	assert_eq!(call.name, "tool");
+	assert!(
+		call.unparsed_arguments()
+			.unwrap()
+			.starts_with("invalid arguments: not valid JSON (")
+	);
+	assert_eq!(*call.model_arguments(), json!({}));
+}
+
+#[rstest::rstest]
+fn registry_and_transport_configs_reject_misspelled_optional_fields() {
+	use aidash_server::{registry::AgentConfig, tool::ToolConfig};
+	let mut model =
+		serde_json::to_value(config("openrouter", "http://localhost/v1".into())).unwrap();
+	model["credential_en"] = json!("AIDASH_SECRET_MISSING");
+	assert!(serde_json::from_value::<ModelConfig>(model).is_err());
+	assert!(
+		serde_json::from_value::<AgentConfig>(
+			json!({"model":{"id":"m","version":"1.0.0"},"instructions":"test","tool":[]})
+		)
+		.is_err()
+	);
+	assert!(serde_json::from_value::<ToolConfig>(json!({"transport":"http","endpoint":"http://localhost","replay":"unsafe","credential_en":"typo"})).is_err());
+	assert!(serde_json::from_value::<Entry>(json!({"id":"a","version":"1.0.0","kind":"skill","name":{"en":"a"},"description":{},"capabilty":[]})).is_err());
+}
+
+#[rstest::rstest]
+fn reasoning_effort_is_optional_and_rejects_unknown_values() {
+	let mut value =
+		serde_json::to_value(config("openrouter", "http://localhost/v1".into())).unwrap();
+	value.as_object_mut().unwrap().remove("reasoning_effort");
+	assert!(
+		serde_json::from_value::<ModelConfig>(value.clone())
+			.unwrap()
+			.reasoning_effort
+			.is_none()
+	);
+	value["reasoning_effort"] = json!("ultra");
+	assert!(serde_json::from_value::<ModelConfig>(value).is_err());
 }
 
 #[rstest::rstest]

@@ -733,3 +733,41 @@ pub(crate) async fn duty_authority(
 		charge,
 	})
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Another request can change the selection or the credential while the
+	/// provider is asked. The answer must not enable the new choice.
+	#[test]
+	fn a_provider_answer_covers_only_the_route_it_was_asked_about() {
+		let asked = RouteProbe {
+			credential: Uuid::from_u128(1),
+			model_ids: vec!["a".into()],
+		};
+		let probed = [(asked.clone(), true)];
+		assert_eq!(answered(&probed, &asked), Some(true));
+		for changed in [
+			RouteProbe {
+				credential: Uuid::from_u128(2),
+				..asked.clone()
+			},
+			RouteProbe {
+				model_ids: vec!["b".into()],
+				..asked.clone()
+			},
+		] {
+			assert_eq!(answered(&probed, &changed), None);
+		}
+		assert_eq!(answered(&[], &asked), None);
+		// A request can need two routes: its enrollment's and its Dreaming policy's.
+		let second = RouteProbe {
+			credential: Uuid::from_u128(3),
+			..asked.clone()
+		};
+		let probed = [(asked.clone(), true), (second.clone(), false)];
+		assert_eq!(answered(&probed, &asked), Some(true));
+		assert_eq!(answered(&probed, &second), Some(false));
+	}
+}

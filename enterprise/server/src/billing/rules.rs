@@ -142,6 +142,7 @@ pub fn tier_change_refusal(
 mod tests {
 	use super::super::settings::sandbox_defaults;
 	use super::*;
+	use chrono::Duration;
 	use rstest::{fixture, rstest};
 
 	#[fixture]
@@ -155,6 +156,16 @@ mod tests {
 			status,
 			grace_ends_at: None,
 		}
+	}
+
+	#[rstest]
+	fn a_free_personal_tenant_is_covered_without_a_subscription(settings: Settings) {
+		let now = Utc::now();
+		assert_eq!(
+			cover(&settings, None, true, now),
+			Ok(Cover::Free(settings.free()))
+		);
+		assert_eq!(cover(&settings, None, false, now), Err(Denied::Required));
 	}
 
 	#[rstest]
@@ -180,6 +191,45 @@ mod tests {
 	}
 
 	#[rstest]
+	fn the_end_of_the_grace_period_suspends_without_a_report(settings: Settings) {
+		let now = Utc::now();
+		let mut past_due = subscription(Status::PastDue);
+		past_due.grace_ends_at = Some(now + Duration::days(14));
+		assert!(cover(&settings, Some(&past_due), false, now).is_ok());
+		assert_eq!(
+			cover(&settings, Some(&past_due), false, now + Duration::days(15)),
+			Err(Denied::Suspended)
+		);
+	}
+
+	#[rstest]
+	fn an_unknown_tier_covers_nothing_and_the_free_tier_is_never_a_subscription(
+		settings: Settings,
+	) {
+		let now = Utc::now();
+		for tier in ["gone", "free"] {
+			let mut subscription = subscription(Status::Active);
+			subscription.tier = tier.into();
+			assert_eq!(
+				cover(&settings, Some(&subscription), false, now),
+				Err(Denied::Required)
+			);
+		}
+	}
+
+	#[rstest]
+	fn the_free_tier_is_also_the_ceiling_of_a_free_tenant(settings: Settings) {
+		let free = settings.free();
+		assert!(!free_exhausted(
+			free,
+			free.pod_seconds - 1,
+			free.storage_bytes
+		));
+		assert!(free_exhausted(free, free.pod_seconds, 0));
+		assert!(free_exhausted(free, 0, free.storage_bytes + 1));
+	}
+
+	#[rstest]
 	#[case(None, 0, 1, Some(LimitRefusal::NoActiveSubscription))]
 	#[case(Some(Status::PastDue), 0, 1, Some(LimitRefusal::NoActiveSubscription))]
 	#[case(Some(Status::Active), 4, 10, None)]
@@ -196,6 +246,20 @@ mod tests {
 		assert_eq!(
 			attach_refusal(&settings, subscription.as_ref(), covered, nodes, Utc::now()),
 			expected
+		);
+	}
+
+	#[rstest]
+	fn a_tier_change_is_refused_on_any_limit_including_nodes(settings: Settings) {
+		let team = settings.paid("team").unwrap();
+		assert_eq!(tier_change_refusal(team, 5, 10), None);
+		assert_eq!(
+			tier_change_refusal(team, 6, 1),
+			Some(LimitRefusal::TenantLimit { limit: 5 })
+		);
+		assert_eq!(
+			tier_change_refusal(team, 1, 11),
+			Some(LimitRefusal::NodeLimit { limit: 10 })
 		);
 	}
 }

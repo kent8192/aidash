@@ -815,6 +815,48 @@ mod tests {
 		assert_eq!(ClaudeAuthMode::for_offering(offering), expected);
 	}
 
+	#[rstest]
+	#[case(
+		Harness::ClaudeCode,
+		Offering::SelfHosted,
+		ExternalAgentAuthMode::SubscriptionOAuth
+	)]
+	#[case(
+		Harness::ClaudeCode,
+		Offering::Cloud,
+		ExternalAgentAuthMode::ApiKeyGateway
+	)]
+	#[case(
+		Harness::ClaudeCode,
+		Offering::Dedicated,
+		ExternalAgentAuthMode::ApiKeyGateway
+	)]
+	#[case(
+		Harness::Codex,
+		Offering::SelfHosted,
+		ExternalAgentAuthMode::SubscriptionOAuth
+	)]
+	#[case(
+		Harness::Codex,
+		Offering::Cloud,
+		ExternalAgentAuthMode::SubscriptionOAuth
+	)]
+	#[case(
+		Harness::Antigravity,
+		Offering::Dedicated,
+		ExternalAgentAuthMode::SubscriptionOAuth
+	)]
+	fn external_agent_auth_mode_follows_harness_and_offering(
+		#[case] harness: Harness,
+		#[case] offering: Offering,
+		#[case] expected: ExternalAgentAuthMode,
+	) {
+		assert_eq!(
+			ExternalAgentAuthMode::for_harness_and_offering(harness, offering),
+			expected
+		);
+	}
+
 	#[test]
 	fn an_agent_can_neither_select_nor_see_the_sources_of_the_host() {
 		let id = Uuid::from_u128(1);
@@ -849,6 +891,14 @@ mod tests {
 			!schema.contains("attachment_id") && !schema.contains("drive"),
 			"{schema}"
 		);
+	}
+
+	#[test]
+	fn claude_gateway_constants_match_contract() {
+		assert_eq!(CLAUDE_API_KEY_SECRET, "anthropic_api_key");
+		assert_eq!(CLAUDE_API_ORIGIN, "https://api.anthropic.com");
+		assert_eq!(GATEWAY_HEADER, "x-aidash-external-agent-gateway");
+		assert_eq!(GATEWAY_PATH_PREFIX, "/v3/external-agent-gateway/");
 	}
 
 	#[test]
@@ -912,6 +962,33 @@ mod tests {
 		#[case] expected: Option<ReconciliationChoice>,
 	) {
 		assert_eq!(ReconciliationChoice::from_response(&input).ok(), expected);
+	}
+
+	#[test]
+	fn a_hold_request_is_recognized_and_its_answers_are_closed() {
+		let prompt = HoldPrompt::new(
+			Uuid::from_u128(1),
+			2,
+			ProfileHoldKind::ApiKey,
+			AcpProfileKey::new("acme", "alice", Harness::ClaudeCode).unwrap(),
+			"Add the key.".into(),
+		);
+		let stored = serde_json::to_string(&prompt).unwrap();
+		assert_eq!(HoldPrompt::parse(&stored), Some(prompt));
+		assert_eq!(HoldPrompt::parse("Continue?"), None);
+		assert!(!asks_reconciliation(&stored));
+		for (answer, expected) in [
+			(serde_json::json!("retry"), Some(HoldChoice::Retry)),
+			(
+				serde_json::json!({"choice": "decline"}),
+				Some(HoldChoice::Decline),
+			),
+			(serde_json::json!({"choice": "retry", "also": 1}), None),
+			(serde_json::json!("fail"), None),
+			(serde_json::json!(true), None),
+		] {
+			assert_eq!(HoldChoice::from_response(&answer).ok(), expected);
+		}
 	}
 
 	#[test]
@@ -1003,6 +1080,17 @@ mod tests {
 	}
 
 	#[rstest]
+	#[case(None, DispatchProof::Unknown)]
+	#[case(Some(true), DispatchProof::Queued)]
+	#[case(Some(false), DispatchProof::ProvenUnqueued)]
+	fn a_missing_observation_is_not_proof(
+		#[case] observed: Option<bool>,
+		#[case] expected: DispatchProof,
+	) {
+		assert_eq!(DispatchProof::from_observation(observed), expected);
+	}
+
+	#[rstest]
 	#[case(
 		DispatchProof::ProvenUnqueued,
 		SignalRecovery::Hold(ProfileHoldKind::SignIn)
@@ -1087,5 +1175,56 @@ mod tests {
 				reason: SafeRetryReason::SideEffectsStructurallyImpossible,
 			}
 		);
+	}
+
+	#[test]
+	fn run_target_seat_spec_and_wait_subscription_round_trip() {
+		let entry = EntityRef {
+			id: "claude-ext".into(),
+			version: "1.0.0".into(),
+		};
+		let target = RunTarget::ExternalAgent(ExternalAgentSnapshot {
+			entry: entry.clone(),
+			harness: Harness::ClaudeCode,
+			model: Some("sonnet".into()),
+			guidance: Some("Stay focused.".into()),
+			auth_mode: ExternalAgentAuthMode::SubscriptionOAuth,
+			authorization: ExternalAgentAuthorizationBasis::DirectSeat {
+				seat_id: "worker".into(),
+				topology_revision: 2,
+			},
+		});
+		let decoded_target: RunTarget =
+			serde_json::from_value(serde_json::to_value(&target).unwrap()).unwrap();
+		assert_eq!(decoded_target, target);
+
+		let seat = SeatSpec::ExternalAgent {
+			entry,
+			harness: Harness::Codex,
+			model: None,
+			guidance: None,
+			auth_mode: ExternalAgentAuthMode::SubscriptionOAuth,
+		};
+		let decoded_seat: SeatSpec =
+			serde_json::from_value(serde_json::to_value(&seat).unwrap()).unwrap();
+		assert_eq!(decoded_seat, seat);
+
+		let sub = ProfileWaitSubscription {
+			hold_id: Uuid::from_u128(9),
+			profile: sample_profile(),
+			kind: ProfileHoldKind::SignIn,
+			hold_generation: 2,
+			credential_generation: 1,
+		};
+		let decoded_sub: ProfileWaitSubscription =
+			serde_json::from_value(serde_json::to_value(&sub).unwrap()).unwrap();
+		assert_eq!(decoded_sub, sub);
+
+		let res = ProfileHoldResolution::Released {
+			credential_generation: 2,
+		};
+		let decoded_res: ProfileHoldResolution =
+			serde_json::from_value(serde_json::to_value(&res).unwrap()).unwrap();
+		assert_eq!(decoded_res, res);
 	}
 }

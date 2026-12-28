@@ -283,6 +283,18 @@ mod tests {
 	}
 
 	#[test]
+	fn logical_key_digest_distinguishes_goal_revisions() {
+		let run = Uuid::from_u128(1);
+		let rev1 = sample_key(run, 1, 1, "same-evidence");
+		let rev3 = sample_key(run, 1, 3, "same-evidence");
+		assert_ne!(rev1.canonical_digest(), rev3.canonical_digest());
+		assert_eq!(
+			rev1.canonical_digest(),
+			sample_key(run, 1, 1, "same-evidence").canonical_digest()
+		);
+	}
+
+	#[test]
 	fn reconcile_enforces_no_auto_resend_single_parse_retry_and_apply_only_replay() {
 		assert_eq!(
 			reconcile_settlement(

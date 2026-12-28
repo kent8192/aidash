@@ -333,6 +333,26 @@ mod tests {
 		}
 	}
 	#[test]
+	fn startup_rejects_ambiguous_peer_and_unknown_upstream_pool() {
+		let mut value = config();
+		value.grpc.product_peers.insert(
+			"marketplace".into(),
+			value.grpc.product_peers["cloud"].clone(),
+		);
+		assert!(
+			value.validate().is_err(),
+			"two products cannot share a transport identity"
+		);
+		value.grpc.product_peers.remove("marketplace");
+		value
+			.gcip_providers
+			.insert("misspelled-pool".into(), vec!["password".into()]);
+		assert!(
+			value.validate().is_err(),
+			"a misspelled pool must not silently use the default sign-in methods"
+		);
+	}
+	#[test]
 	fn proxy_network_contains_only_its_own_family_and_range() {
 		let network = |raw: &str| raw.parse::<ProxyNetwork>().unwrap();
 		let ip = |raw: &str| raw.parse::<std::net::IpAddr>().unwrap();
@@ -360,5 +380,42 @@ mod tests {
 				"{cidr} contains {address}"
 			);
 		}
+	}
+	#[test]
+	fn proxy_network_rejects_malformed_entries() {
+		for raw in [
+			"10.0.0.1/8",
+			"10.44.0.0/33",
+			"fd00::/129",
+			"fd00::1/8",
+			"10.0.0.0/",
+			"10.0.0.0/+8",
+			"10.0.0.0/-1",
+			"10.0.0.0/8/8",
+			"10.0.0.0/ 8",
+			"/8",
+			"",
+			"edge.example.com",
+			"10.0.0.0/eight",
+		] {
+			assert!(raw.parse::<ProxyNetwork>().is_err(), "{raw:?}");
+		}
+	}
+	#[test]
+	fn trusted_peer_requires_a_matching_network() {
+		let networks: Vec<ProxyNetwork> =
+			vec!["10.0.0.0/8".parse().unwrap(), "::1".parse().unwrap()];
+		let peer = |raw: &str| Some(raw.parse::<std::net::SocketAddr>().unwrap());
+		assert_eq!(
+			trusted_peer(&networks, peer("10.1.2.3:443")),
+			Some("10.1.2.3".parse().unwrap())
+		);
+		assert_eq!(
+			trusted_peer(&networks, peer("[::1]:443")),
+			Some("::1".parse().unwrap())
+		);
+		assert_eq!(trusted_peer(&networks, peer("192.0.2.1:443")), None);
+		assert_eq!(trusted_peer(&networks, None), None);
+		assert_eq!(trusted_peer(&[], peer("10.1.2.3:443")), None);
 	}
 }

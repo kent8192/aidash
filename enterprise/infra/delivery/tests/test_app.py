@@ -20,6 +20,26 @@ import app
 APP = Path(__file__).resolve().parents[1] / "control/app.py"
 
 
+class ManifestContractTests(unittest.TestCase):
+    def test_review_manifest_cannot_request_webhooks_user_grants_or_extra_permissions(self):
+        result = subprocess.run(
+            [sys.executable, str(APP), "manifest", "--port", "8123"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        value = json.loads(result.stdout)
+        self.assertEqual(value["default_permissions"], {
+            "actions": "read", "checks": "write", "contents": "write",
+            "metadata": "read", "pull_requests": "write",
+        })
+        self.assertEqual(value["default_events"], [])
+        self.assertFalse(value["hook_attributes"]["active"])
+        self.assertFalse(value["request_oauth_on_install"])
+        self.assertFalse(value["public"])
+        self.assertEqual(value["callback_urls"], [])
+
 
 class RegistrationBoundaryTests(unittest.TestCase):
     def value(self, pem=""):

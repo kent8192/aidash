@@ -90,6 +90,21 @@ fn command(action: Action, revision: i64, operation: u128) -> Command {
 }
 
 #[rstest]
+#[case(Action::Pause)]
+#[case(Action::Cancel)]
+#[tokio::test]
+async fn a_current_command_is_applied_and_recorded_once(#[case] action: Action) {
+	let mut ledger = Fake::with(RunControl::Active, 2);
+	let done = execute(&mut ledger, Actor::SharedBearer, &command(action, 2, 7))
+		.await
+		.unwrap();
+	assert_eq!(done.receipt.outcome, Outcome::Accepted);
+	assert_eq!(done.changed, Some(action));
+	assert_eq!(ledger.applied, vec![(action, Actor::SharedBearer)]);
+	assert_eq!(ledger.log, ["tenant", "lock", "receipt", "apply", "record"]);
+}
+
+#[rstest]
 #[tokio::test]
 async fn an_unknown_run_is_not_found_before_anything_is_recorded() {
 	let mut ledger = Fake::with(RunControl::Active, 0);
@@ -103,6 +118,23 @@ async fn an_unknown_run_is_not_found_before_anything_is_recorded() {
 	.unwrap_err();
 	assert!(matches!(error, Error::NotFound(_)));
 	assert!(ledger.receipts.is_empty() && ledger.applied.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_deleted_tenant_is_refused_before_the_run_is_touched() {
+	let mut ledger = Fake::with(RunControl::Active, 0);
+	ledger.deleted = true;
+	assert!(
+		execute(
+			&mut ledger,
+			Actor::SharedBearer,
+			&command(Action::Pause, 0, 7)
+		)
+		.await
+		.is_err()
+	);
+	assert_eq!(ledger.log, ["tenant"]);
 }
 
 #[rstest]
@@ -135,6 +167,28 @@ async fn an_identical_retry_replays_the_receipt_without_a_second_effect() {
 
 #[rstest]
 #[tokio::test]
+async fn a_changed_command_under_the_same_operation_id_conflicts() {
+	let mut ledger = Fake::with(RunControl::Active, 0);
+	execute(
+		&mut ledger,
+		Actor::SharedBearer,
+		&command(Action::Pause, 0, 7),
+	)
+	.await
+	.unwrap();
+	let error = execute(
+		&mut ledger,
+		Actor::SharedBearer,
+		&command(Action::Cancel, 0, 7),
+	)
+	.await
+	.unwrap_err();
+	assert!(matches!(error, Error::Conflict(_)));
+	assert_eq!(ledger.applied.len(), 1);
+}
+
+#[rstest]
+#[tokio::test]
 async fn operation_ids_are_scoped_to_the_caller() {
 	let mut ledger = Fake::with(RunControl::Active, 0);
 	execute(
@@ -153,6 +207,36 @@ async fn operation_ids_are_scoped_to_the_caller() {
 		.unwrap_err();
 	assert!(matches!(error, Error::Conflict(_)));
 	assert_eq!(ledger.applied.len(), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_stale_revision_conflicts_without_an_effect() {
+	let mut ledger = Fake::with(RunControl::Paused, 4);
+	let error = execute(
+		&mut ledger,
+		Actor::SharedBearer,
+		&command(Action::Cancel, 3, 7),
+	)
+	.await
+	.unwrap_err();
+	assert!(matches!(error, Error::Conflict(_)));
+	assert!(ledger.applied.is_empty() && ledger.receipts.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_pause_of_a_paused_run_is_accepted() {
+	let mut ledger = Fake::with(RunControl::Paused, 4);
+	let done = execute(
+		&mut ledger,
+		Actor::SharedBearer,
+		&command(Action::Pause, 4, 7),
+	)
+	.await
+	.unwrap();
+	assert_eq!(done.receipt.outcome, Outcome::Accepted);
+	assert_eq!(ledger.control.unwrap().control_revision, 5);
 }
 
 #[rstest]
@@ -178,4 +262,19 @@ async fn a_cancelled_or_ended_run_is_a_recorded_no_op(
 	assert_eq!(done.changed, None);
 	assert!(ledger.applied.is_empty());
 	assert_eq!(ledger.receipts.len(), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_failed_audit_fails_the_command() {
+	let mut ledger = Fake::with(RunControl::Active, 0);
+	ledger.fail_record = true;
+	let error = execute(
+		&mut ledger,
+		Actor::SharedBearer,
+		&command(Action::Pause, 0, 7),
+	)
+	.await
+	.unwrap_err();
+	assert!(matches!(error, Error::Internal(_)));
 }

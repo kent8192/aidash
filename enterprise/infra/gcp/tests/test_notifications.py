@@ -7,6 +7,7 @@
 import io
 import json
 import os
+import ssl
 import sys
 import unittest
 import urllib.request
@@ -174,6 +175,27 @@ class ReceiptBoundaryTests(unittest.TestCase):
             )
 
     @patch("notifications.time.time", return_value=NOW)
+    def test_pre_update_backup_fields_are_optional_but_exact(self, _):
+        name = "projects/aidash-test/locations/us-central1/backupPlans/aidash-production-pre-update/backups/pre-update-g4-" + "a" * 12
+        production = {"deployment_tier": "production"}
+        plain = receipt("production", hostname="aidash.run")
+        configuration = dict(production, production_origin="https://aidash.run")
+        self.assertNotIn("Pre-update Backup", message(plain, configuration)["text"])
+        text = message(dict(plain, pre_update_backup=name, writers_started=True), configuration)["text"]
+        self.assertIn(f"Pre-update Backup: {name}", text)
+        self.assertIn("Writers started: yes", text)
+        self.assertNotIn("Pre-update Backup", message(dict(plain, writers_started=True), configuration)["text"])
+        for changes in (
+            {"pre_update_backup": "projects/x/backups/y"},
+            {"pre_update_backup": name + "\nBcc: attacker@example.com"},
+            {"pre_update_backup": name, "writers_started": "yes"},
+            {"writers_started": False},
+            {"unexpected": True},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(Refused):
+                message(dict(plain, **changes), configuration)
+
+    @patch("notifications.time.time", return_value=NOW)
     def test_receipt_object_name_must_match_event_identity(self, _):
         store = MemoryStore([receipt()])
         old = store.objects.pop("notifications/" + "a" * 64 + ".json")
@@ -211,6 +233,41 @@ class CloudflareTransportTests(unittest.TestCase):
                 with self.assertRaises(Refused):
                     sender.send(payload)
                 sender.opener.open.assert_not_called()
+
+    def test_https_verified_fixed_api_request_and_provider_delivery_result(self):
+        for result, expected in (
+            ({"queued": ["stg.deployment@aidash.run"]}, "accepted"),
+            ({"delivered": ["stg.deployment@aidash.run"]}, "delivered"),
+        ):
+            with self.subTest(result=result):
+                sender = self.sender()
+                sender.opener.open = Mock(
+                    return_value=io.BytesIO(
+                        json.dumps({"success": True, "result": result}).encode()
+                    )
+                )
+                with patch("notifications.time.time", return_value=NOW):
+                    self.assertEqual(sender.send(message(receipt(), CONFIG)), expected)
+                request = sender.opener.open.call_args.args[0]
+                self.assertEqual(
+                    request.full_url,
+                    "https://api.cloudflare.com/client/v4/accounts/"
+                    + "1" * 32
+                    + "/email/sending/send",
+                )
+                self.assertEqual(request.get_method(), "POST")
+                self.assertEqual(sender.opener.open.call_args.kwargs["timeout"], 30)
+                payload = json.loads(request.data)
+                self.assertEqual(payload["to"], ["stg.deployment@aidash.run"])
+                self.assertEqual(payload["headers"]["X-Aidash-Event-ID"], "a" * 64)
+                self.assertNotIn("Message-ID", payload["headers"])
+                handler = next(
+                    item
+                    for item in sender.opener.handlers
+                    if isinstance(item, urllib.request.HTTPSHandler)
+                )
+                self.assertEqual(handler._context.verify_mode, ssl.CERT_REQUIRED)
+                self.assertTrue(handler._context.check_hostname)
 
     def test_redirects_cannot_forward_the_api_token(self):
         sender = self.sender()

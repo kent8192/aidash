@@ -114,4 +114,24 @@ mod tests {
 			json!({"key":"package","tenant":"owner","revision":3})
 		);
 	}
+
+	#[rstest]
+	#[case::only_the_owner_remains(audience(1, &["owner"]), audience(2, &["owner"]))]
+	#[case::the_owner_is_the_audience(audience(1, &[]), audience(2, &["owner"]))]
+	fn the_owner_is_never_addressed(#[case] previous: Audience, #[case] next: Audience) {
+		assert!(audience_announcements("package", "owner", &previous, &next).is_empty());
+	}
+
+	#[rstest]
+	fn a_withdrawn_tenant_is_not_addressed() {
+		// Arrange
+		let previous = audience(2, &["owner", "withdrawn", "kept"]);
+		let next = audience(3, &["owner", "kept"]);
+		// Act
+		let announcements = audience_announcements("package", "owner", &previous, &next);
+		// Assert
+		assert_eq!(announcements.len(), 1);
+		assert_eq!(announcements[0].kind, DISTRIBUTION_CHANGED);
+		assert_eq!(recipients(&announcements[0]), ["kept"]);
+	}
 }

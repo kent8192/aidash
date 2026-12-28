@@ -512,4 +512,16 @@ mod tests {
 		assert!(prune(&volume, json!({})).is_err());
 		assert_eq!(fs::read_to_string(data).unwrap(), "keep");
 	}
+
+	#[test]
+	fn pax_mtime_preserves_signed_pre_epoch_fractions() {
+		assert_eq!(format_pax_mtime(-1, 500_000_000), "-0.500000000");
+		assert_eq!(format_pax_mtime(-2, 750_000_000), "-1.250000000");
+		assert_eq!(format_pax_mtime(-1, 0), "-1.000000000");
+		assert_eq!(format_pax_mtime(0, 0), "0.000000000");
+		assert_eq!(
+			format_pax_mtime(1_700_000_000, 250_000_000),
+			"1700000000.250000000"
+		);
+	}
 }

@@ -292,6 +292,29 @@ mod tests {
 	use serde_json::{from_value, json, to_value};
 
 	#[test]
+	fn frozen_result_and_document_ack() {
+		let proof = "a".repeat(64);
+		let result = json!({"profile":"journal_eval","operation_id":Uuid::nil(),"status":"completed",
+            "termination_confirmed":false,"writer_frozen":true,"acknowledged":false,
+            "result_digest":proof,"stdout":"MQ==","truncated":false,"files":[],"error":null});
+		let decoded = from_value::<IsolatedReceipt>(result.clone()).unwrap();
+		assert_eq!(decoded.profile, IsolatedProfile::JournalEval);
+		assert_eq!(to_value(decoded).unwrap(), result);
+		let ack = json!({"result_digest":proof});
+		assert_eq!(
+			to_value(from_value::<DocumentAck>(ack.clone()).unwrap()).unwrap(),
+			ack
+		);
+		let ack = json!({"operation_id":Uuid::nil(),"result_digest":proof});
+		assert_eq!(
+			to_value(from_value::<JournalAck>(ack.clone()).unwrap()).unwrap(),
+			ack
+		);
+		// A Journal receipt always names the query it acknowledges.
+		assert!(from_value::<JournalAck>(json!({"result_digest":proof})).is_err());
+	}
+
+	#[test]
 	fn isolated_request_shapes() {
 		let mut body = json!({"profile":"document","operation_id":Uuid::nil(),"usage_tenant":"tenant",
             "seconds":10,"output_bytes":100,"disk_bytes":2048,"operation":{"kind":"extract","mode":"count"},

@@ -4,6 +4,7 @@ import {
   budgetProblems,
   creditsToNanocredits,
   formatCredits,
+  parseRecipients,
 } from "../src/budgets-model.ts";
 
 test("credits become nanocredits without floating point", () => {
@@ -14,6 +15,14 @@ test("credits become nanocredits without floating point", () => {
   assert.equal(creditsToNanocredits("0"), null);
   assert.equal(creditsToNanocredits("1.0000000001"), null);
   assert.equal(formatCredits(12_500_000_000), "12.50");
+});
+
+test("recipients split on lines and commas", () => {
+  assert.deepEqual(parseRecipients("a@example.com, b@example.com\n\n c@x.io"), [
+    "a@example.com",
+    "b@example.com",
+    "c@x.io",
+  ]);
 });
 
 test("a Budget needs a limit, soft below hard and a recipient for mail", () => {

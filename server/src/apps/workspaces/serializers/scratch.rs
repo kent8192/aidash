@@ -236,3 +236,38 @@ pub(crate) struct SystemReset {
 	pub generation: i64,
 	pub pod_uid: Uuid,
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use chrono::Utc;
+
+	#[test]
+	fn scratch_view_reports_space_scope() {
+		let now = Utc::now();
+		let space = aidash_domain::scratch::ScratchSpace {
+			is_default: true,
+			id: uuid::Uuid::new_v4(),
+			node: aidash_domain::nodes::NodeName::derived("scratch"),
+			name: "Node Scratch Space".into(),
+			creator: "alice".into(),
+			members: Default::default(),
+			state: aidash_domain::scratch::ScratchState::Active,
+			revision: 0,
+			wipe_generation: 0,
+			wipe_completed_generation: 0,
+			settings: ScratchSettings::default(),
+			created_at: now,
+			last_used_at: now,
+		};
+		let value = serde_json::to_value(ScratchView::new(space, Vec::new())).unwrap();
+		assert_eq!(value["is_default"], true);
+		assert_eq!(value["name"], "Node Scratch Space");
+		assert_eq!(value["external_service_status"], serde_json::json!([]));
+		let schema = serde_json::to_value(crate::config::openapi::openapi().unwrap()).unwrap();
+		assert_eq!(
+			schema["components"]["schemas"]["ScratchView"]["properties"]["is_default"]["type"],
+			"boolean"
+		);
+	}
+}

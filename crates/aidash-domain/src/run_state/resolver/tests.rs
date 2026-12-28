@@ -123,6 +123,29 @@ fn all_waiting_states(t: DateTime<Utc>) -> Vec<WaitingState> {
 }
 
 #[test]
+fn paused_without_owner_is_unrepresentable() {
+	assert!(matches!(
+		RunControlState::from_parts(RunControl::Paused, None),
+		Err(Error::Invalid(_))
+	));
+	let owner = PauseOwner::Intervention {
+		kind: intervention::Kind::ContextUnreducible,
+	};
+	assert!(matches!(
+		RunControlState::from_parts(RunControl::Active, Some(owner)),
+		Err(Error::Invalid(_))
+	));
+	assert!(matches!(
+		RunControlState::from_parts(RunControl::Cancelled, Some(owner)),
+		Err(Error::Invalid(_))
+	));
+	assert_eq!(
+		RunControlState::from_parts(RunControl::Paused, Some(owner)).unwrap(),
+		RunControlState::Paused(owner)
+	);
+}
+
+#[test]
 fn every_waiting_and_paused_combination_has_a_typed_resolver() {
 	let t = now();
 	let base_states: Vec<RunState> = std::iter::once(RunState::Ready(ReadyState {}))
@@ -270,6 +293,28 @@ fn retry_and_placement_capacity_waits_produce_timer_resolvers() {
 			wake_at: expected_due,
 			timer: TimerWaitKind::PlacementCapacity,
 		})
+	);
+}
+
+#[test]
+fn external_agent_allowance_without_reset_requires_intervention() {
+	let wait = WaitingState::ExternalAgentAllowance {
+		resets_at: None,
+		resume: Box::new(ToolCallState::default()),
+	};
+	assert_eq!(
+		wait.allowance_wait(),
+		Some(AllowanceWait::AwaitingIntervention)
+	);
+	assert_eq!(
+		wait.resolver(false),
+		WaitResolver::Intervention {
+			intervention: intervention::Kind::ExternalAgentAllowance,
+		}
+	);
+	assert_eq!(
+		intervention::Recovery::waiting(&RunState::Waiting(Box::new(wait))),
+		intervention::Recovery::NeedsDecision(intervention::Kind::ExternalAgentAllowance)
 	);
 }
 
@@ -498,6 +543,42 @@ impl ModelRun {
 }
 
 #[test]
+fn a_profile_hold_names_its_coordinator_hold_and_hides_it_from_other_nodes() {
+	let hold_id = Uuid::from_u128(41);
+	for (kind, needs_person) in [
+		(ProfileHoldKind::SignIn, true),
+		(ProfileHoldKind::ApiKey, true),
+		(ProfileHoldKind::AllowanceOutage, false),
+	] {
+		let resolver = WaitResolver::from(&ProfileWaitSubscription {
+			hold_id,
+			profile: crate::external_agent::AcpProfileKey::new(
+				"acme",
+				"alice",
+				crate::external_agent::Harness::ClaudeCode,
+			)
+			.unwrap(),
+			kind,
+			hold_generation: 3,
+			credential_generation: 2,
+		});
+		assert_eq!(
+			resolver,
+			WaitResolver::ProfileHold {
+				hold_id,
+				hold_generation: 3,
+				hold: kind,
+			}
+		);
+		assert_eq!(resolver.requires_decision(), needs_person);
+		assert_eq!(
+			serde_json::to_value(resolver.summary()).unwrap(),
+			serde_json::json!({"kind": "profile_hold", "hold": kind})
+		);
+	}
+}
+
+#[test]
 fn liveness_every_suspended_state_advances_to_runnable_or_terminal() {
 	let t = now();
 	let mut samples = Vec::new();
@@ -630,6 +711,37 @@ fn paused_raw() -> crate::run_state::RawRun {
 }
 
 #[test]
+fn a_settle_wait_names_its_own_request_even_under_a_pause() {
+	let request_id = Uuid::from_u128(0x5e);
+	let mut run = paused_raw().decode().unwrap();
+	run.state = RunState::Waiting(Box::new(WaitingState::Settle {
+		request_id,
+		resume: ResumeState::Ready(Default::default()),
+	}));
+	assert_eq!(
+		run.activity(Some(PauseOwner::Intervention {
+			kind: intervention::Kind::ManualPause,
+		}))
+		.unwrap(),
+		RunActivity::Suspended(WaitResolver::CardSettle {
+			request_id: Some(request_id),
+		})
+	);
+}
+
+#[test]
+fn terminal_after_pause_needs_no_owner() {
+	let mut run = paused_raw().decode().unwrap();
+	run.state = RunState::Completed(TerminalState {});
+	assert_eq!(
+		run.activity(None).unwrap(),
+		RunActivity::Terminal {
+			phase: RunPhase::Completed
+		}
+	);
+}
+
+#[test]
 fn deletion_supersedes_open_intervention() {
 	let mut raw = paused_raw();
 	let deletion_id = Uuid::from_u128(75);
@@ -639,6 +751,15 @@ fn deletion_supersedes_open_intervention() {
 		PauseOwner::from_persisted(deletion, Some(intervention::Kind::ManualPause)),
 		Some(PauseOwner::TenantDeletion { deletion_id })
 	);
+}
+
+#[test]
+fn resume_clears_egress_stop_even_without_other_recovery() {
+	let mut raw = paused_raw();
+	let original = raw.pending.clone();
+	raw.pending["recovery"]["egress_budget_paused"] = true.into();
+	assert!(raw.decode().unwrap().recovery.egress_budget_paused);
+	assert_eq!(raw.resumed_pending(None).unwrap(), Some(original));
 }
 
 #[test]
@@ -735,4 +856,30 @@ fn only_a_registered_duty_observation_turns_a_task_wait_into_its_own_proof() {
 			);
 		}
 	}
+}
+
+#[test]
+fn conductor_request_resolvers_are_content_free_and_only_a_decision_needs_one() {
+	let request_id = crate::conductor_request::ConductorRequestId::mint(Uuid::from_u128(1), "q");
+	let awaiting = WaitResolver::AwaitingConductorDecision { request_id };
+	let pending = WaitResolver::PendingConductorDelivery { request_id };
+	assert!(awaiting.requires_decision());
+	assert!(!pending.requires_decision());
+	assert_eq!(
+		awaiting.summary(),
+		WaitResolverSummary::AwaitingConductorDecision
+	);
+	assert_eq!(
+		pending.summary(),
+		WaitResolverSummary::PendingConductorDelivery
+	);
+	let wire = serde_json::to_value(awaiting.summary()).unwrap();
+	assert!(
+		!wire.to_string().contains(&request_id.to_string()),
+		"{wire}"
+	);
+	assert_eq!(
+		serde_json::from_value::<WaitResolver>(serde_json::to_value(&pending).unwrap()).unwrap(),
+		pending
+	);
 }

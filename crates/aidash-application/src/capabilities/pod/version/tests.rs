@@ -306,6 +306,34 @@ fn every_file() -> FileManifestRequest {
 	}
 }
 
+#[tokio::test]
+async fn a_listing_takes_a_bounded_number_of_ignore_rules() {
+	let allowed = "x\n".repeat(IGNORE_RULES / 2);
+	let two = [
+		("a/.gitignore", allowed.as_str()),
+		("a/x", ""),
+		("b/.gitignore", allowed.as_str()),
+		("b/y", ""),
+	];
+	let page = tree(&two).await.file_manifest(&every_file()).await.unwrap();
+	assert_eq!(
+		page.files
+			.iter()
+			.map(|f| f.path.as_str())
+			.collect::<Vec<_>>(),
+		["a/.gitignore", "b/.gitignore", "b/y"]
+	);
+
+	let mut three = two.to_vec();
+	three.push(("c/.gitignore", "x\n"));
+	let error = tree(&three)
+		.await
+		.file_manifest(&every_file())
+		.await
+		.unwrap_err();
+	assert!(error.to_string().contains("10000 rules"), "{error}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_listing_ends_at_the_time_of_a_file_operation() {
 	let paths: Vec<_> = (0..40).map(|n| format!("d{n}/.gitignore")).collect();
@@ -540,4 +568,13 @@ async fn a_slow_stored_stream_is_searched_page_by_page_within_the_time() {
 	}
 	assert!(pages > 5, "the file does not fit one page");
 	assert_eq!(found, expected);
+}
+
+/// A store that answers nothing within the time is an error, not a page that
+/// ends where it began.
+#[tokio::test(start_paused = true)]
+async fn a_page_that_read_nothing_is_an_error() {
+	let (blobs, stored) = store(&[("a.txt", b"target")]).await;
+	let tree = StoredTree::new(Arc::new(Slow(blobs, READ * 200)), "tenant", stored);
+	assert!(tree.file_search(&lines("target", 1)).await.is_err());
 }

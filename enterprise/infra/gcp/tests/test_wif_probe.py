@@ -121,6 +121,23 @@ class WifProbeTests(unittest.TestCase):
             "subjectTokenType": "urn:ietf:params:oauth:token-type:jwt", "subjectToken": jwt(self.claims),
         })
 
+    def test_unprotected_ref_with_environment_is_a_separate_experiment(self):
+        self.env.update(GITHUB_REF="refs/heads/wif-negative-control", WIF_REF_PROTECTED="false")
+        self.env["GITHUB_WORKFLOW_REF"] = "kent8192/aidash/.github/workflows/gcp-environments.yml@refs/heads/wif-negative-control"
+        self.claims.update(ref=self.env["GITHUB_REF"], workflow_ref=self.env["GITHUB_WORKFLOW_REF"], environment="nonproduction")
+        code, evidence, requests = self.execute(case=wif.CASES[1])
+        self.assertEqual((code, evidence["outcome"]), (0, "expected_denial"))
+        self.assertEqual(evidence["environment"], "nonproduction")
+        self.assertFalse(evidence["ref_protected"])
+        self.assertEqual(len(requests), 2)
+        # A wrong/missing Environment does not prove the ref boundary.
+        for value in (None, "production", ""):
+            with self.subTest(environment=value):
+                self.claims["environment"] = value
+                code, evidence, requests = self.execute(case=wif.CASES[1])
+                self.assertEqual((code, evidence["reason"]), (1, "wrong_environment_for_case"))
+                self.assertEqual(len(requests), 1)
+
     def test_wrong_claims_never_reach_sts_or_count_as_denial(self):
         for key in ("iss", "aud", "repository", "repository_id", "repository_owner_id", "event_name",
                     "ref", "workflow_ref", "workflow_sha", "run_id", "run_attempt"):
@@ -134,6 +151,15 @@ class WifProbeTests(unittest.TestCase):
             with self.subTest(environment=value):
                 code, evidence, requests = self.execute(oidc={"value": jwt(dict(self.claims, environment=value))})
                 self.assertEqual((code, evidence["reason"]), (1, "wrong_environment_for_case"))
+                self.assertEqual(len(requests), 1)
+
+    def test_bad_or_expired_tokens_are_inconclusive(self):
+        tokens = [SECRET, None, {}, "a.b.c", jwt(dict(self.claims, exp=0)),
+                  jwt(dict(self.claims, iat=0)), jwt(dict(self.claims, nbf=int(time.time()) + 1000))]
+        for token in tokens:
+            with self.subTest(token_type=type(token).__name__):
+                code, evidence, requests = self.execute(oidc={"value": token})
+                self.assertEqual((code, evidence["outcome"]), (1, "inconclusive"))
                 self.assertEqual(len(requests), 1)
 
     def test_wrong_context_or_endpoint_sends_no_bearer(self):
@@ -158,6 +184,11 @@ class WifProbeTests(unittest.TestCase):
                 code, evidence, requests = self.execute(sts=response, status=status)
                 self.assertEqual((code, evidence["outcome"]), (1, "unexpected_allow"))
                 self.assertEqual(len(requests), 2)
+
+    def test_missing_environment_mapping_refusal_is_distinct_from_condition_denial(self):
+        code, evidence, _ = self.execute(sts={"error": "invalid_grant", "error_description":
+                                            "Error mapping attribute 'attribute.workflow_role': no such key: environment"})
+        self.assertEqual((code, evidence["reason"]), (0, "provider_missing_environment_attribute"))
 
     def test_unavailable_malformed_and_unrelated_sts_failures_do_not_prove_boundary(self):
         responses = [(400, {"error": "invalid_grant", "error_description": "Token expired " + SECRET}),

@@ -283,6 +283,16 @@ impl ReadGuard {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn previously_persisted_read_records_default_to_own_run() {
+		let guard: ReadGuard = serde_json::from_value(serde_json::json!({
+			"ranges": [{"from_seq": 3, "through_seq": 5, "result_seq": 10,
+				"protect_through_step": 22, "reads": 1}]
+		}))
+		.unwrap();
+		assert_eq!(guard.ranges[0].target_run, None);
+		assert!(guard.protects(10, 22));
+	}
 
 	#[test]
 	fn repeated_range_is_protected_then_requests_summary() {
@@ -318,5 +328,42 @@ mod tests {
 		assert!(!guard.summary_pending && !guard.notice_pending);
 		assert!(!guard.record_for(None, page(0), 20, 4, 2, 3));
 		assert!(guard.record_for(None, page(0), 21, 5, 2, 3));
+	}
+
+	#[test]
+	fn a_protect_only_read_never_counts_toward_a_summary() {
+		let mut guard = ReadGuard::default();
+		for step in 1..=5 {
+			guard.protect(None, u64::from(step), step, 2);
+		}
+		assert!(!guard.summary_pending);
+		assert!(guard.protects(5, 7));
+		assert!(!guard.protects(1, 4));
+	}
+
+	#[test]
+	fn records_whose_protection_ended_are_pruned() {
+		let mut guard = ReadGuard::default();
+		for step in 0..100 {
+			guard.protect(None, u64::from(step) + 1, step, 2);
+			guard.record_for(None, page(0), u64::from(step) + 1, step, 2, 1000);
+		}
+		// Only the reads still protected remain; the newest carries the count.
+		assert!(guard.ranges.len() <= 8, "{}", guard.ranges.len());
+		assert_eq!(guard.ranges.iter().map(|item| item.reads).max(), Some(100));
+		assert!(guard.protects(100, 101));
+	}
+
+	#[test]
+	fn release_drops_the_request_and_starts_counting_again() {
+		let mut guard = ReadGuard::default();
+		for step in 0..3 {
+			guard.record(3, 5, u64::from(step) + 1, step, 2, 3);
+		}
+		assert!(guard.summary_pending);
+		guard.release();
+		assert!(!guard.summary_pending);
+		assert!(!guard.record(3, 5, 10, 4, 2, 3));
+		assert!(guard.protects(3, 4), "protection survives the release");
 	}
 }

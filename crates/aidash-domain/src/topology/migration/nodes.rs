@@ -914,6 +914,52 @@ mod tests {
 	}
 
 	#[test]
+	fn majority_insufficient_cannot_commit() {
+		let t = now();
+		let mut coord = CoordinatorRecord::new(three_node_start(), t).unwrap();
+		coord
+			.record_readiness(
+				&node("n1"),
+				"digest-1",
+				NodeReadiness::Ready {
+					prepared_digest: "digest-1".into(),
+					prepared_at: t,
+				},
+			)
+			.unwrap();
+		coord
+			.record_readiness(
+				&node("n2"),
+				"digest-1",
+				NodeReadiness::Ready {
+					prepared_digest: "digest-1".into(),
+					prepared_at: t,
+				},
+			)
+			.unwrap();
+		assert!(!coord.all_ready());
+		assert!(coord.commit(true, t).is_err());
+		assert_eq!(coord.decision, CoordinatorDecision::Undecided);
+
+		coord
+			.record_readiness(
+				&node("n3"),
+				"digest-1",
+				NodeReadiness::Ready {
+					prepared_digest: "digest-1".into(),
+					prepared_at: t,
+				},
+			)
+			.unwrap();
+		assert!(coord.all_ready());
+		coord.commit(true, t).unwrap();
+		assert!(matches!(
+			coord.decision,
+			CoordinatorDecision::Committed { .. }
+		));
+	}
+
+	#[test]
 	fn reject_forces_abort_and_blocks_later_commit() {
 		let t = now();
 		let mut coord = CoordinatorRecord::new(three_node_start(), t).unwrap();
@@ -1050,6 +1096,117 @@ mod tests {
 				.apply_outcome(&node("coord"), &outcome, false, t)
 				.unwrap()
 		);
+	}
+
+	#[test]
+	fn no_unilateral_resume_and_commit_never_overrides_local_stop() {
+		let t = now();
+		let req = PrepareRequest {
+			migration_id: "mig-stop".into(),
+			coordinator: node("coord"),
+			participant: node("n1"),
+			plan_digest: "digest-s".into(),
+			subnode: None,
+			grant_id: None,
+			task_id: None,
+			share: share("p1"),
+		};
+		let (mut part, _) =
+			ParticipantRecord::prepare(None, &node("coord"), &req, allowed(), t).unwrap();
+		assert!(!part.can_resume_unilaterally());
+		assert!(!part.can_execute_committed_work(false));
+
+		// Unauthenticated or wrong sender cannot deliver commit or abort.
+		assert!(
+			part.apply_outcome(
+				&node("impostor"),
+				&Outcome::Aborted {
+					reason: "fake".into(),
+					decided_at: t
+				},
+				false,
+				t
+			)
+			.is_err()
+		);
+		assert!(matches!(part.phase, ParticipantPhase::Prepared { .. }));
+
+		// Even when coordinator commits, an active local stop/revocation stays enforced.
+		assert!(
+			part.apply_outcome(
+				&node("coord"),
+				&Outcome::Committed { decided_at: t },
+				true,
+				t
+			)
+			.unwrap()
+		);
+		assert!(!part.can_execute_committed_work(false));
+		assert!(part.is_piece_paused("p1"));
+		// A replay without the stop cannot unstick it, and a terminal phase
+		// cannot be smuggled into a new journal as a preparation.
+		assert!(
+			!part
+				.apply_outcome(
+					&node("coord"),
+					&Outcome::Committed { decided_at: t },
+					false,
+					t
+				)
+				.unwrap()
+		);
+		assert!(!part.can_execute_committed_work(false));
+		assert!(
+			State::default()
+				.apply(&Event::ParticipantRecorded(part))
+				.is_err()
+		);
+	}
+
+	#[test]
+	fn rejects_conflicting_plan_digest_and_enforces_cost_boundary() {
+		let t = now();
+		let mut state = State::default();
+		let coord = CoordinatorRecord::new(three_node_start(), t).unwrap();
+		state.apply(&Event::CoordinationStarted(coord)).unwrap();
+
+		let conflicting = CoordinatorRecord::new(
+			CoordinationStart {
+				plan_digest: "different-digest".into(),
+				..three_node_start()
+			},
+			t,
+		)
+		.unwrap();
+		assert!(
+			state
+				.apply(&Event::CoordinationStarted(conflicting))
+				.is_err()
+		);
+
+		let req = PrepareRequest {
+			migration_id: "mig-1".into(),
+			coordinator: node("coord"),
+			participant: node("n3"),
+			plan_digest: "digest-1".into(),
+			subnode: None,
+			grant_id: None,
+			task_id: None,
+			share: share("p3"),
+		};
+		let (part, readiness) = ParticipantRecord::prepare(
+			None,
+			&node("coord"),
+			&req,
+			LocalGovernance {
+				within_cost_boundary: false,
+				..allowed()
+			},
+			t,
+		)
+		.unwrap();
+		assert!(matches!(part.phase, ParticipantPhase::Refused { .. }));
+		assert!(matches!(readiness, NodeReadiness::Refused { .. }));
 	}
 
 	#[test]

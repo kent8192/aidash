@@ -509,6 +509,32 @@ async fn head_confirms_progress_after_lost_patch_replies() {
 }
 
 #[tokio::test]
+async fn an_offset_conflict_rereads_head_and_continues() {
+	let rig = rig().await;
+	rig.runner.conflicts.store(2, Ordering::SeqCst);
+	let staging = Staging::new(fast());
+	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
+	let blobs = rig.runner.blobs.lock().unwrap();
+	assert_eq!(blobs[&digest_of(&rig.files[0])].data, rig.files[0]);
+}
+
+#[tokio::test]
+async fn a_460_restarts_that_blob_from_zero() {
+	let rig = rig().await;
+	rig.runner.corrupt_once.store(true, Ordering::SeqCst);
+	let staging = Staging::new(fast());
+	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
+	let patches = rig.runner.patches.lock().unwrap();
+	// The first blob finished (and was refused) once, so some blob has two offset-0 PATCHes.
+	let mut zero_starts: HashMap<&str, usize> = HashMap::new();
+	for patch in patches.iter().filter(|p| p.1 == 0) {
+		*zero_starts.entry(&patch.0).or_default() += 1;
+	}
+	assert!(zero_starts.values().any(|n| *n == 2), "{zero_starts:?}");
+	assert_eq!(rig.runner.blobs.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn replaying_a_discarded_prefix_does_not_mask_a_stall() {
 	let rig = rig_with_files(vec![vec![7; 96]]).await;
 	rig.runner.corrupt_always.store(true, Ordering::SeqCst);
@@ -540,6 +566,31 @@ async fn no_accepted_bytes_for_the_stall_window_reports_stalled_and_forgets_the_
 	// A resubmitted command starts a fresh job, which succeeds after the old claim expires.
 	rig.runner.failing.store(false, Ordering::SeqCst);
 	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
+}
+
+#[tokio::test]
+async fn lease_extension_is_throttled_to_the_renew_interval() {
+	let rig = rig().await;
+	let staging = Staging::new(StagingConfig {
+		renew_every: Duration::from_secs(3600),
+		..fast()
+	});
+	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
+	assert!(rig.runner.patches.lock().unwrap().len() > 1);
+	assert_eq!(rig.leases.0.load(Ordering::SeqCst), 1);
+
+	let every = rig_again().await;
+	let staging = Staging::new(fast());
+	assert_eq!(until_settled(&staging, &every).await, Status::Complete);
+	assert_eq!(
+		every.leases.0.load(Ordering::SeqCst),
+		every.runner.patches.lock().unwrap().len(),
+		"an interval of zero extends after every accepted segment"
+	);
+}
+
+async fn rig_again() -> Rig {
+	rig().await
 }
 
 #[tokio::test]
@@ -601,6 +652,73 @@ async fn a_remote_endpoint_without_tls_is_refused() {
 		staging.status(&target, &rig.versions).await,
 		Err(Error::Invalid(_))
 	));
+}
+
+#[tokio::test]
+async fn a_blob_ending_on_a_segment_boundary_declares_its_length_with_the_last_full_segment() {
+	let rig = rig().await;
+	// The 16-byte file is exactly one segment.
+	let file = digest_of(&rig.files[1]);
+	let staging = Staging::new(fast());
+	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
+	let patches = rig.runner.patches.lock().unwrap();
+	let mine: Vec<_> = patches.iter().filter(|p| p.0 == file).collect();
+	assert_eq!(mine.len(), 1);
+	assert_eq!((mine[0].1, mine[0].2, mine[0].3), (0, 16, true));
+}
+
+#[tokio::test]
+async fn a_full_partial_with_no_declared_length_is_finished_by_an_empty_patch() {
+	let rig = rig().await;
+	let file = digest_of(&rig.files[0]);
+	rig.runner.blobs.lock().unwrap().insert(
+		file.clone(),
+		Blob {
+			data: rig.files[0].clone(),
+			length: None,
+		},
+	);
+	let staging = Staging::new(fast());
+	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
+	let patches = rig.runner.patches.lock().unwrap();
+	let mine: Vec<_> = patches.iter().filter(|p| p.0 == file).collect();
+	assert_eq!(mine.len(), 1);
+	assert_eq!((mine[0].1, mine[0].2, mine[0].3), (40, 0, true));
+}
+
+#[tokio::test]
+async fn zero_byte_file_is_staged_with_an_explicit_segment_length() {
+	let rig = rig_with_files(vec![Vec::new()]).await;
+	let staging = Staging::new(fast());
+	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
+	let file = digest_of(&[]);
+	let blobs = rig.runner.blobs.lock().unwrap();
+	assert_eq!(blobs[&file].length, Some(0));
+	assert!(blobs[&file].data.is_empty());
+}
+
+#[tokio::test]
+async fn a_verified_cache_hit_restarts_the_stall_window_without_a_patch() {
+	let rig = rig().await;
+	let file = digest_of(&rig.files[0]);
+	rig.runner.blobs.lock().unwrap().insert(
+		file.clone(),
+		Blob {
+			data: rig.files[0].clone(),
+			length: Some(rig.files[0].len() as u64),
+		},
+	);
+	let mut worker = Worker::new(
+		fast(),
+		rig.target.clone(),
+		rig.target.endpoint.trim_end_matches('/').to_owned(),
+		rig.versions.clone(),
+	);
+	worker.last_progress = Instant::now() - Duration::from_secs(10);
+	let before = Instant::now();
+	assert!(worker.upload(file.parse().unwrap()).await.is_ok());
+	assert!(worker.last_progress >= before);
+	assert!(rig.runner.patches.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -828,6 +946,103 @@ async fn slow_source_preparation_past_claim_ttl_completes_without_discarding_seg
 	assert_eq!(staged_manifest.length, Some(rig.versions[0].size));
 	assert_eq!(digest_of(&staged_manifest.data), manifest_digest);
 	assert_eq!(blobs[&file_digest].data, rig.files[0]);
+}
+
+#[tokio::test]
+async fn reacquisition_head_consuming_lease_requires_post_head_renew_before_patch() {
+	let mut rig = rig_with_files(vec![vec![11; 12]]).await;
+	let manifest_digest = rig.versions[0].digest.clone();
+	let file_digest = digest_of(&rig.files[0]);
+	// Pre-stage the manifest so only the file blob exercises the claim lifecycle.
+	let mut manifest_bytes = Vec::new();
+	rig.target
+		.blobs
+		.get("acme", manifest_digest.parse().unwrap(), None)
+		.await
+		.unwrap()
+		.unwrap()
+		.read_to_end(&mut manifest_bytes)
+		.await
+		.unwrap();
+	rig.runner.blobs.lock().unwrap().insert(
+		manifest_digest.clone(),
+		Blob {
+			data: manifest_bytes,
+			length: Some(rig.versions[0].size),
+		},
+	);
+	let events = Arc::new(Mutex::new(Vec::new()));
+	*rig.runner.events.lock().unwrap() = Some(events.clone());
+	// Initial upload HEAD (0 ms), send_blob HEAD (0 ms), reacquisition HEAD (200 ms).
+	rig.runner.head_delays.lock().unwrap().insert(
+		file_digest.clone(),
+		std::collections::VecDeque::from([
+			Duration::ZERO,
+			Duration::ZERO,
+			Duration::from_millis(200),
+		]),
+	);
+	rig.target.blobs = Arc::new(DelayedBlobStore::new(
+		rig.target.blobs.clone(),
+		Duration::from_millis(250),
+		Some(file_digest.clone()),
+	));
+	{
+		let mut cfg = rig.leases.2.lock().unwrap();
+		// First Take (100 ms) expires during the 250 ms open; reacquisition Take returns 450 ms,
+		// leaving ~250 ms (< 420 ms min_patch_lease) after the 200 ms HEAD.
+		cfg.take_ttls = std::collections::VecDeque::from([
+			Duration::from_millis(100),
+			Duration::from_millis(450),
+		]);
+		cfg.ttl = Duration::from_millis(600);
+		cfg.events = Some(events.clone());
+	}
+	let staging = Staging::new(StagingConfig {
+		request_timeout: Duration::from_millis(400),
+		claim_safety_margin: Duration::from_millis(20),
+		stall_after: Duration::from_secs(3),
+		..fast()
+	});
+	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
+	assert_eq!(
+		rig.runner.blobs.lock().unwrap()[&file_digest].data,
+		rig.files[0]
+	);
+	let log = events.lock().unwrap().clone();
+	let take_event = format!("take:{file_digest}");
+	let head_event = format!("head:{file_digest}");
+	let renew_ok_event = format!("renew:{file_digest}:ok");
+	let patch_start_event = format!("patch_start:{file_digest}");
+	let take_positions: Vec<usize> = log
+		.iter()
+		.enumerate()
+		.filter_map(|(idx, entry)| (entry == &take_event).then_some(idx))
+		.collect();
+	assert!(
+		take_positions.len() >= 2,
+		"expected initial + reacquisition Take: {log:?}"
+	);
+	let reacquire_take = take_positions[1];
+	let tail = &log[reacquire_take..];
+	let head_idx = tail
+		.iter()
+		.position(|entry| entry == &head_event)
+		.expect("reacquisition HEAD recorded");
+	let renew_idx = tail
+		.iter()
+		.enumerate()
+		.skip(head_idx + 1)
+		.find_map(|(idx, entry)| (entry == &renew_ok_event).then_some(idx))
+		.unwrap_or_else(|| panic!("post-HEAD Renew must succeed before PATCH: {log:?}"));
+	let patch_idx = tail
+		.iter()
+		.position(|entry| entry == &patch_start_event)
+		.expect("PATCH recorded");
+	assert!(
+		head_idx < renew_idx && renew_idx < patch_idx,
+		"PATCH must wait for a fresh full Renew after slow HEAD: {tail:?}"
+	);
 }
 
 #[tokio::test]

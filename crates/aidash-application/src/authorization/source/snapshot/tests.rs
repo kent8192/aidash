@@ -61,3 +61,18 @@ async fn complete_snapshot_read_requires_same_grant_to_remain_live_at_delivery(#
 	}
 	assert_eq!(scope.calls, vec!["read_grant", "snapshot", "live"]);
 }
+#[rstest]
+#[tokio::test]
+async fn snapshot_authority_denial_stops_before_any_delivery_check() {
+	let mut scope = Scope {
+		live: true,
+		denied: true,
+		grant: None,
+		calls: vec![],
+	};
+	assert!(matches!(
+		read(&mut scope, Uuid::from_u128(1), Uuid::from_u128(2)).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
+	assert_eq!(scope.calls, vec!["read_grant", "snapshot"]);
+}

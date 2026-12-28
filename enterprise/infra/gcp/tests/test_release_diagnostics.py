@@ -15,6 +15,7 @@ import traceback
 import unittest
 from unittest.mock import patch
 
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "control"))
 import releases
@@ -104,6 +105,42 @@ class ReleaseDiagnosticsTests(unittest.TestCase):
         self.assertEqual(len(completed), 1)
         self.assertEqual(completed[0]["http_status"], 201)
 
+    def test_network_failure_reports_transport_category_without_raw_stderr(self):
+        _, failure, events = self.request(None, b"", exit_code=1, stderr=("connection reset by peer Authorization: Bearer " + self.token).encode())
+        self.assertIsNotNone(failure)
+        completed = [value for value in events if value.get("event") == "github.request.failed"]
+        self.assertEqual(len(completed), 1)
+        self.assertIsNone(completed[0]["http_status"])
+        self.assertIn("connection_reset", completed[0]["error_categories"])
+
+    def test_permission_failure_and_non_json_server_error_preserve_http_evidence(self):
+        for status, body, category in [
+            (403, json.dumps({"message": "Resource not accessible by integration", "body": self.token}).encode(), "integration_permission_denied"),
+            (503, b"<html>private-canary-response</html>", "unclassified"),
+            (200, json.dumps({"errors": [{"type": "FORBIDDEN", "message": self.config}]}).encode(), "unclassified"),
+        ]:
+            with self.subTest(status=status):
+                _, failure, events = self.request(status, body, exit_code=1)
+                self.assertIsNotNone(failure)
+                completed = [value for value in events if value.get("event") == "github.request.failed"]
+                self.assertEqual(completed[0]["http_status"], status)
+                self.assertIn(category, completed[0]["error_categories"])
+                if status == 200:
+                    self.assertEqual(completed[0]["validation_errors"], [{"type": "FORBIDDEN"}])
+
+    def test_malformed_success_response_is_reported_without_its_contents(self):
+        _, failure, events = self.request(200, b"private-canary-response\xff")
+        self.assertIsNotNone(failure)
+        self.assertEqual(events[-1]["http_status"], 200)
+        self.assertEqual(events[-1]["error_categories"], ["invalid_response"])
+
+    def test_binary_artifact_is_returned_byte_for_byte_without_logging_content(self):
+        artifact = b"PK\x03\x04\x00private-canary-response\xff\x00"
+        result, failure, events = self.request(200, artifact, raw=True)
+        self.assertIsNone(failure)
+        self.assertEqual(result, artifact)
+        self.assertEqual(events[-1]["http_status"], 200)
+
     def test_log_boundary_withholds_unknown_fields_and_mistyped_public_identifiers(self):
         output = io.StringIO()
         with redirect_stdout(output):
@@ -117,6 +154,19 @@ class ReleaseDiagnosticsTests(unittest.TestCase):
         self.assertTrue(event["token_present"])
         self.assertNotIn("configuration", event)
 
+
+class ReleaseWorkflowPrivacyTests(unittest.TestCase):
+    def test_controller_configuration_crosses_the_runner_boundary_as_a_secret(self):
+        caller = yaml.safe_load((WORKFLOWS / "release-pr.yml").read_text())
+        job = caller["jobs"]["release"]
+        self.assertIn("uses", job, "public configuration must be registered as a reusable-workflow secret before any runner output")
+        worker = yaml.safe_load((WORKFLOWS.parent.parent / job["uses"]).read_text())
+        self.assertEqual(job["secrets"]["AIDASH_GCP_CONFIG"], "${{ vars.AIDASH_GCP_CONFIG }}")
+        self.assertEqual(worker[True]["workflow_call"]["secrets"]["AIDASH_GCP_CONFIG"]["required"], True)
+        for worker_job in worker["jobs"].values():
+            self.assertEqual(worker_job["environment"], "release-automation")
+            self.assertEqual(worker_job["env"]["AIDASH_GCP_CONFIG"], "${{ secrets.AIDASH_GCP_CONFIG }}")
+            self.assertNotIn("vars.AIDASH_GCP_CONFIG", json.dumps(worker_job))
 
 
 if __name__ == "__main__":

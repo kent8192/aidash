@@ -1,6 +1,7 @@
 use super::*;
 use crate::tool::KnowledgeRefusal;
 use crate::{
+	context::{Context, ContextUsage},
 	registry::bindings::{BindingOrigin, Narrowing, ResolvedBinding, ResolvedDefinition},
 	tool::providers::core_descriptor,
 };
@@ -749,6 +750,156 @@ fn staged_updates_leave_the_current_request_unchanged_until_activation() {
 	assert!(select(&catalog, &state).tools.contains("lookup"));
 }
 
+#[test]
+fn renamed_skill_asset_read_stays_mandatory_and_is_named_in_skill_guidance() {
+	// Arrange: Skill support explicitly bound under a custom alias.
+	let mut run = Run::default();
+	for operation in REQUIRED_TOOLS.iter().chain(EXPOSURE_TOOLS) {
+		run.builtin(operation, BindingOrigin::Required);
+	}
+	run.bind_tool(
+		QualifiedRef::builtin(NODE, SKILL_ASSET_READ),
+		"read_asset",
+		core_descriptor(NODE, SKILL_ASSET_READ).unwrap(),
+		"Read Skill assets",
+		0,
+		BindingOrigin::SkillSupport,
+	)
+	.skill("packaged", "Packaged", "Follow the notes.");
+	let snapshot = run.snapshot();
+	// Act
+	let catalog = catalog(&snapshot, &run.specs, &[], None).unwrap();
+	let selection = select(&catalog, &ExposureState::default());
+	let skill = catalog
+		.iter()
+		.find(|c| c.kind == CapabilityKind::Skill)
+		.unwrap();
+	let body = registry_skill_body(&snapshot, skill).unwrap();
+	// Assert
+	assert!(capability(&catalog, "read_asset").mandatory);
+	assert!(selection.tools.contains("read_asset"));
+	assert!(body.starts_with("Follow the notes.\n\n"));
+	assert!(body.contains(&format!("through read_asset with alias {}", skill.alias)));
+	assert!(!body.contains(&skill.digest));
+	assert!(body.ends_with("\n- notes.md\n"));
+	assert!(!body.contains("skill_read"));
+	assert_eq!(
+		skill.definition_bytes,
+		escaped_len(&resident_block(skill, &body))
+	);
+}
+
+#[rstest]
+#[case::eager_tool("tool", 20_000)]
+#[case::eager_skill("skill", 40_000)]
+fn large_eager_capabilities_are_selected_without_byte_cap_refusal(
+	#[case] kind: &str,
+	#[case] size: usize,
+) {
+	let mut run = Run::default();
+	run.mandatory();
+	if kind == "tool" {
+		run.tool("huge", "Huge", size).eager("tool", "huge");
+	} else {
+		run.skill("huge", "Huge", &"x".repeat(size))
+			.eager("skill", "huge");
+	}
+	let catalog = run.catalog();
+	let selection = select(&catalog, &ExposureState::default());
+	if kind == "tool" {
+		assert!(selection.tools.contains("huge"));
+		assert!(selection.usage.schema_bytes >= size);
+	} else {
+		assert_eq!(selection.skills.len(), 1);
+		assert!(selection.usage.skill_bytes >= size);
+	}
+}
+
+#[test]
+fn describe_returns_detail_and_measured_bytes_without_budget() {
+	let mut run = Run::default();
+	run.mandatory().tool("lookup", "Lookup", 10);
+	let catalog = run.catalog();
+	let lookup = capability(&catalog, "lookup");
+	let described = describe(&catalog, "lookup").unwrap();
+	assert_eq!(
+		described["detail"],
+		serde_json::to_value(&run.specs["lookup"]).unwrap()
+	);
+	assert!(described.get("digest").is_none());
+	assert_eq!(described["bytes"], lookup.definition_bytes);
+	assert!(described.get("budget").is_none());
+	assert_eq!(described["identity"]["registry"]["id"], "lookup");
+	assert_eq!(
+		describe(&catalog, "missing"),
+		Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityUnknown.boxed()
+		))
+	);
+}
+
+#[test]
+fn policy_accepts_only_deferred_v1_without_budget_fields() {
+	let deferred: ExposurePolicy = serde_json::from_value(json!({"version":"deferred@1"})).unwrap();
+	assert_eq!(deferred, ExposurePolicy::Deferred);
+	deferred.validate().unwrap();
+	assert_eq!(
+		serde_json::to_value(deferred).unwrap(),
+		json!({"version":"deferred@1"})
+	);
+	for rejected in [
+		json!({"version":"legacy@1"}),
+		json!({"version":"deferred@1","metadata_bytes":4096}),
+		json!({"version":"deferred@1","schema_bytes":16384}),
+		json!({"version":"deferred@1","skill_bytes":32768}),
+		json!({"version":"deferred@1","tokens":1}),
+		json!({"version":"deferred@2"}),
+	] {
+		assert!(
+			serde_json::from_value::<ExposurePolicy>(rejected.clone()).is_err(),
+			"{rejected}"
+		);
+	}
+}
+
+#[test]
+fn legacy_context_and_usage_json_stay_byte_identical() {
+	let usage = r#"{"input_tokens":1,"output_tokens":2,"context_window":3,"compactions":4}"#;
+	let parsed: ContextUsage = serde_json::from_str(usage).unwrap();
+	assert_eq!(parsed.exposure, None);
+	assert_eq!(serde_json::to_string(&parsed).unwrap(), usage);
+	let context = serde_json::to_string(&Context::default()).unwrap();
+	assert!(!context.contains("exposure"));
+	let parsed: Context = serde_json::from_str(&context).unwrap();
+	assert!(parsed.exposure.is_empty());
+	assert_eq!(serde_json::to_string(&parsed).unwrap(), context);
+	assert!(
+		!serde_json::to_string(&parsed.inspection())
+			.unwrap()
+			.contains("exposure")
+	);
+
+	let mut deferred = Context::default();
+	deferred.exposure.apply(&ExposureUpdate::Load(Loaded {
+		alias: "lookup".into(),
+		kind: CapabilityKind::Tool,
+		identity: CapabilityIdentity::Registry(reference("lookup")),
+		digest: "sha256:a".into(),
+		step: 1,
+	}));
+	let encoded = serde_json::to_string(&deferred).unwrap();
+	assert!(encoded.contains(r#""exposure":{"loaded":[{"#));
+	assert_eq!(
+		serde_json::from_str::<Context>(&encoded).unwrap().exposure,
+		deferred.exposure
+	);
+	assert!(
+		serde_json::to_string(&deferred.inspection())
+			.unwrap()
+			.contains(r#""alias":"lookup""#)
+	);
+}
+
 #[rstest::rstest]
 #[case::text_only(Some(json!(["text"])), "image/png", 1, false)]
 #[case::images(Some(json!(["text", "image"])), "image/png", 1, true)]
@@ -870,6 +1021,90 @@ fn memory_lookup_is_mandatory_when_builtin_l0_is_enabled() {
 }
 
 #[test]
+fn persisted_pre_0138_exposure_state_and_entries_decode_without_losing_loaded_capabilities() {
+	let loaded_skill = json!({
+		"alias": "skill_guide_12345678",
+		"kind": "skill",
+		"identity": {
+			"registry": {
+				"registry_deployment": "aidash://node",
+				"id": "guide",
+				"version": "1.0.0"
+			}
+		},
+		"digest": "sha256:guide",
+		"step": 2
+	});
+	let head = json!({
+		"tools": ["capability_describe", "capability_load", "capability_search", "thread_read"],
+		"skills": [],
+		"exposed": [["thread_read", "sha256:thread_read"]],
+		"index": "",
+		"index_omitted": 0
+	});
+
+	// Empty historical `unloaded_eager: []` preserves loaded capabilities and head state.
+	let historical_empty: ExposureState = serde_json::from_value(json!({
+		"loaded": [loaded_skill.clone()],
+		"unloaded_eager": [],
+		"pending": [
+			{"unload": {"alias": "old_tool"}},
+			{"load": loaded_skill.clone()}
+		],
+		"delivery": "in_history",
+		"head": head.clone(),
+		"head_generation": 1
+	}))
+	.unwrap();
+	assert_eq!(historical_empty.loaded.len(), 1);
+	assert_eq!(historical_empty.loaded[0].alias, "skill_guide_12345678");
+	assert_eq!(historical_empty.pending.len(), 1);
+	assert!(historical_empty.head.is_some());
+	assert_eq!(historical_empty.head_generation, 1);
+	let reencoded = serde_json::to_value(&historical_empty).unwrap();
+	assert!(reencoded.get("unloaded_eager").is_none(), "{reencoded}");
+
+	// Non-empty historical `unloaded_eager` triggers a clean Head Rebase on in-history routes.
+	let historical_non_empty: ExposureState = serde_json::from_value(json!({
+		"loaded": [loaded_skill],
+		"unloaded_eager": ["eager_tool"],
+		"delivery": "in_history",
+		"head": head,
+		"head_generation": 1
+	}))
+	.unwrap();
+	assert!(historical_non_empty.head.is_none());
+	assert_eq!(historical_non_empty.head_generation, 2);
+
+	// Unknown fields other than retired `unloaded_eager` are still rejected.
+	assert!(
+		serde_json::from_value::<ExposureState>(json!({
+			"loaded": [],
+			"bogus_field": true
+		}))
+		.is_err()
+	);
+
+	// Historical Context Journal ExposureEntry with retired `withdrawn`/`available_again` decodes.
+	let entry: ExposureEntry = serde_json::from_value(json!({
+		"generation": 1,
+		"tools": [],
+		"skills": [{"alias": "skill_guide_12345678", "text": "Guide body"}],
+		"withdrawn": ["old_tool"],
+		"available_again": ["eager_tool"]
+	}))
+	.unwrap();
+	assert_eq!(entry.generation, 1);
+	assert_eq!(entry.skills.len(), 1);
+	let encoded_entry = serde_json::to_value(&entry).unwrap();
+	assert!(encoded_entry.get("withdrawn").is_none(), "{encoded_entry}");
+	assert!(
+		encoded_entry.get("available_again").is_none(),
+		"{encoded_entry}"
+	);
+}
+
+#[test]
 fn tier3_exact_16kib_alias_only_index_omits_nothing_and_one_byte_over_truncates_within_cap() {
 	let make_cap = |alias: String, kind: CapabilityKind, description: String| Capability {
 		alias: alias.clone(),
@@ -953,4 +1188,127 @@ fn tier3_exact_16kib_alias_only_index_omits_nothing_and_one_byte_over_truncates_
 	let utf8 = select(&utf8_catalog, &ExposureState::default());
 	assert!(utf8.index_omitted > 0);
 	assert!(escaped_len(&utf8.index) <= INDEX_BYTES);
+}
+
+#[test]
+fn new_exposure_state_and_head_snapshot_decode_under_strict_pre_0138_readers() {
+	// Exact pre-0138 strict wire shapes (`deny_unknown_fields`).
+	#[derive(Default, Deserialize)]
+	#[serde(default, deny_unknown_fields)]
+	struct Pre0138ExposureState {
+		loaded: Vec<Loaded>,
+		unloaded_eager: BTreeSet<String>,
+		pending: Vec<ExposureUpdate>,
+		delivery: Option<ExposureDelivery>,
+		head: Option<Pre0138HeadSnapshot>,
+		appended: Vec<Appended>,
+		head_generation: u32,
+		fallback: bool,
+	}
+	#[derive(Deserialize)]
+	#[serde(deny_unknown_fields)]
+	struct Pre0138HeadSnapshot {
+		tools: BTreeSet<String>,
+		skills: Vec<String>,
+		exposed: Vec<(String, String)>,
+		index: String,
+		index_omitted: usize,
+	}
+	#[derive(Deserialize)]
+	#[serde(deny_unknown_fields)]
+	struct Pre0138ExposureEntry {
+		generation: u32,
+		#[serde(default)]
+		tools: Vec<ToolSpec>,
+		#[serde(default)]
+		skills: Vec<EntrySkill>,
+		#[serde(default)]
+		withdrawn: Vec<String>,
+		#[serde(default)]
+		available_again: Vec<String>,
+	}
+
+	let make_tool = |alias: &str, digest: &str, mandatory: bool| Capability {
+		alias: alias.into(),
+		kind: CapabilityKind::Tool,
+		identity: CapabilityIdentity::Registry(QualifiedRef {
+			registry_deployment: "aidash://node".into(),
+			id: format!("aidash.{alias}"),
+			version: "1.0.0".into(),
+		}),
+		digest: digest.into(),
+		name: alias.into(),
+		description: alias.into(),
+		bundle: None,
+		companions: vec![],
+		companion_bytes: vec![],
+		definition_bytes: 100,
+		detail: json!({}),
+		mandatory,
+		eager: false,
+	};
+
+	// Case 1: empty mandatory set, fresh in-history HeadSnapshot.
+	let mut empty_state = ExposureState::default();
+	empty_state.decide_delivery(true, true);
+	empty_state.advance(&[make_tool("deferred_tool", "sha256:d1", false)]);
+	let encoded_empty = serde_json::to_value(&empty_state).unwrap();
+	let old_empty: Pre0138ExposureState = serde_json::from_value(encoded_empty).unwrap();
+	assert!(old_empty.unloaded_eager.is_empty());
+	assert!(old_empty.head.as_ref().unwrap().tools.is_empty());
+	assert_eq!(old_empty.head.as_ref().unwrap().index_omitted, 0);
+
+	// Case 2: populated mandatory set, then mandatory digest change triggers Head Rebase.
+	let mut catalog = vec![
+		make_tool("thread_read", "sha256:t1", true),
+		make_tool("deferred_tool", "sha256:d1", false),
+	];
+	let mut state = ExposureState::default();
+	state.decide_delivery(true, true);
+	state.advance(&catalog);
+	catalog[0].digest = "sha256:t2".into();
+	assert!(state.advance(&catalog).rebased);
+	let encoded_changed = serde_json::to_value(&state).unwrap();
+	let old_changed: Pre0138ExposureState = serde_json::from_value(encoded_changed).unwrap();
+	assert_eq!(old_changed.head_generation, 1);
+	assert!(
+		old_changed
+			.head
+			.as_ref()
+			.unwrap()
+			.tools
+			.contains("thread_read")
+	);
+	assert!(
+		old_changed
+			.head
+			.as_ref()
+			.unwrap()
+			.exposed
+			.contains(&("thread_read".into(), "sha256:t2".into()))
+	);
+	assert!(!old_changed.fallback);
+	assert!(old_changed.loaded.is_empty());
+	assert!(old_changed.pending.is_empty());
+	assert!(old_changed.appended.is_empty());
+	assert_eq!(old_changed.delivery, Some(ExposureDelivery::InHistory));
+	assert!(old_changed.head.as_ref().unwrap().skills.is_empty());
+	assert!(!old_changed.head.as_ref().unwrap().index.is_empty());
+
+	// Case 3: new ExposureEntry decodes cleanly under strict pre-0138 reader.
+	let entry = ExposureEntry {
+		generation: 1,
+		tools: vec![],
+		skills: vec![EntrySkill {
+			alias: "skill_a".into(),
+			text: "Body".into(),
+		}],
+	};
+	let old_entry: Pre0138ExposureEntry =
+		serde_json::from_value(serde_json::to_value(&entry).unwrap()).unwrap();
+	assert_eq!(old_entry.generation, 1);
+	assert_eq!(old_entry.skills.len(), 1);
+	assert!(old_entry.tools.is_empty());
+	assert!(old_entry.withdrawn.is_empty());
+	assert!(old_entry.available_again.is_empty());
 }

@@ -285,6 +285,21 @@ pub fn challenge(verifier: &str) -> String {
 mod tests {
 	use super::*;
 	#[rstest::rstest]
+	#[case(Endpoint::Refresh, 401, true)]
+	#[case(Endpoint::Refresh, 403, true)]
+	#[case(Endpoint::Refresh, 500, false)]
+	#[case(Endpoint::Refresh, 503, false)]
+	#[case(Endpoint::Exchange, 403, false)]
+	#[test]
+	fn refresh_denials_expire_credentials_but_outages_remain_retryable(
+		#[case] endpoint: Endpoint,
+		#[case] status: u16,
+		#[case] expired: bool,
+	) {
+		let status = reqwest::StatusCode::from_u16(status).unwrap();
+		assert_eq!(endpoint.expires_credentials(status), expired);
+	}
+	#[rstest::rstest]
 	#[case("http://localhost:9", Endpoint::Refresh)]
 	#[case("http://localhost:9", Endpoint::Revoke)]
 	#[case("http://127.0.0.1:9", Endpoint::Refresh)]
@@ -313,6 +328,12 @@ mod tests {
 		assert!(
 			matches!(failure, Failure::Other(message) if message == "Desktop refresh credentials require an HTTPS connection")
 		);
+	}
+	#[test]
+	fn interactive_login_endpoints_remain_available_over_plaintext() {
+		for endpoint in [Endpoint::Config, Endpoint::Start, Endpoint::Exchange] {
+			assert!(!endpoint.carries_refresh_credential());
+		}
 	}
 	#[test]
 	fn callback_is_bound_to_state_host_and_single_values() {

@@ -263,6 +263,26 @@ impl AccessTransaction {
 		self.subnode_creators.insert(thread, Some(run));
 	}
 
+	#[cfg(test)]
+	pub(super) async fn subnode_creator(
+		&mut self,
+		tenant: &str,
+		thread: Uuid,
+	) -> Result<Option<Uuid>> {
+		self.current_threads();
+		if let Some(creator) = self.subnode_creators.get(&thread) {
+			return Ok(*creator);
+		}
+		let creator = crate::apps::execution::models::subnodes::SubnodeRecord::creator_of_thread(
+			self.native_mut(),
+			tenant,
+			thread,
+		)
+		.await?;
+		self.subnode_creators.insert(thread, creator);
+		Ok(creator)
+	}
+
 	pub(crate) fn thread_owner(
 		&mut self,
 		id: Uuid,

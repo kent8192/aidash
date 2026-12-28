@@ -195,3 +195,25 @@ async fn denied_admission_can_reconcile_already_committed_terminal_completion(mu
 		["cancel", "admit", "recover_terminal_completion"]
 	);
 }
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn authority_boundary_receives_the_original_agent_outcome(
+	mut scope: Scope,
+	#[case] failed: bool,
+) {
+	scope.failed = failed;
+	let result = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| advance(outside, &mut scope, Uuid::nil()).await,
+	))
+	.await;
+	if failed {
+		assert!(matches!(result, Err(Error::Conflict(message)) if message == "stale response"));
+	} else {
+		result.unwrap();
+	}
+	assert_eq!(scope.calls, ["cancel", "admit", "invoke", "finish"]);
+}

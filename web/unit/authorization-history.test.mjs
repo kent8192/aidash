@@ -11,6 +11,30 @@ const counts = {
   complete: false,
 };
 
+test("ordinary decisions from legacy and count-aware pages retain their verdict", () => {
+  for (const allowed of [true, false]) {
+    assert.deepEqual(historyEntry({ decision: { allowed } }), {
+      kind: "decision",
+      allowed,
+    });
+  }
+});
+
+test("a saved auxiliary denial starts a lower bound even if the worker disappears", () => {
+  const entry = historyEntry({
+    kind: "auxiliary_denial",
+    decision: { allowed: false },
+    counts: { ...counts, evaluations: 1, reuses: 0, total_reuses: 0 },
+  });
+  assert.deepEqual(entry, {
+    kind: "auxiliary_denial",
+    parent: 17,
+    evaluations: 1,
+    reuses: 0,
+    complete: false,
+  });
+});
+
 test("an increment on a new page identifies the original check and never adds a refusal", () => {
   const kind = "auxiliary_increment";
   for (const complete of [false, true]) {

@@ -70,6 +70,15 @@ fn new_subjects_receive_only_assignable_groups(bundle: PolicyBundle, #[case] gro
 }
 
 #[rstest]
+fn a_new_subject_is_an_undelegated_user_without_roles(mut bundle: PolicyBundle) {
+	add_user_subject(&mut bundle, "carol", &set(&["members"])).unwrap();
+	let carol = &bundle.subjects["carol"];
+	assert_eq!(carol.kind, SubjectKind::User);
+	assert_eq!(carol.groups, set(&["members"]));
+	assert!(carol.roles.is_empty() && carol.delegated_by.is_none() && carol.enabled);
+}
+
+#[rstest]
 fn membership_changes_retain_groups_outside_the_assignable_boundary(mut bundle: PolicyBundle) {
 	assert!(replace_assignable_memberships(&mut bundle, "root", &set(&[])).unwrap());
 	assert_eq!(bundle.subjects["root"].groups, set(&["administrators"]));
@@ -80,6 +89,28 @@ fn membership_changes_retain_groups_outside_the_assignable_boundary(mut bundle: 
 	));
 	assert!(replace_assignable_memberships(&mut bundle, "bot", &set(&["members"])).unwrap());
 	assert!(bundle.subjects["bot"].groups.contains("members"));
+}
+
+#[rstest]
+fn assignable_flag_is_omitted_from_unmarked_groups(bundle: PolicyBundle) {
+	let document = serde_json::to_value(&bundle).unwrap();
+	assert_eq!(
+		document["groups"]["administrators"],
+		json!({"roles":["owner"]})
+	);
+	assert_eq!(document["groups"]["members"]["assignable"], json!(true));
+}
+
+#[test]
+fn connection_administration_is_a_tenant_administrator_action() {
+	assert!(ACTIONS.contains(&CONNECTION_SCOPES_UPDATE));
+	assert!(ACTIONS.contains(&CONNECTION_ADMINISTER));
+	assert!(!ADMINISTRATION_ACTIONS.contains(&CONNECTION_SCOPES_UPDATE));
+	assert!(!ADMINISTRATION_ACTIONS.contains(&CONNECTION_ADMINISTER));
+	assert_eq!(resource_kind(CONNECTION_SCOPES_UPDATE), "connection_scopes");
+	assert_eq!(resource_kind(CONNECTION_ADMINISTER), "connection");
+	assert!(!crate::identity::tenancy::MEMBER_ACTIONS.contains(&CONNECTION_SCOPES_UPDATE));
+	assert!(!crate::identity::tenancy::MEMBER_ACTIONS.contains(&CONNECTION_ADMINISTER));
 }
 
 #[test]

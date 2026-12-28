@@ -624,6 +624,76 @@ mod tests {
 	}
 
 	#[test]
+	fn every_text_of_the_item_goes_from_each_kind_of_event() {
+		let queue = || "batch".to_owned();
+		let item = || "page".to_owned();
+		let mut changes = vec![
+			settled("page", Outcome::Refused(RESULT.into())),
+			settled("page", Outcome::Reconcile(RESULT.into())),
+			Change::JudgeFailed {
+				queue: queue(),
+				item: item(),
+				attempt: 1,
+				error: RESULT.into(),
+			},
+			Change::ItemReconciliationOpened {
+				queue: queue(),
+				item: item(),
+				attempt: 1,
+				participant: "seat".into(),
+				request: Uuid::from_u128(3),
+				reason: RESULT.into(),
+			},
+			Change::ItemParticipantUpdated {
+				queue: queue(),
+				item: item(),
+				attempt: 1,
+				participant: "seat".into(),
+				status: crate::topology::work_queue::execution::ItemParticipantStatus::Working,
+				wait_reason: Some(RESULT.into()),
+			},
+			Change::ItemsAdvanced(Box::new(ItemProgress {
+				revision: 1,
+				queues: BTreeMap::from([(
+					queue(),
+					QueueProgress {
+						executions: BTreeMap::from([(item(), progress("page", RESULT))]),
+						..Default::default()
+					},
+				)]),
+				work: None,
+				draining: None,
+			})),
+		];
+		for change in &mut changes {
+			assert!(change.erase(&page()), "{change:?}");
+			assert!(!text(change).contains(RESULT), "{change:?}");
+		}
+	}
+
+	#[test]
+	fn a_replacement_is_never_longer_than_the_quote() {
+		let learn = |texts: &[&str], reasons: &[&str]| {
+			ErasedItem::new(
+				"batch".into(),
+				"page".into(),
+				texts.iter().map(|text| text.to_string()),
+				reasons.iter().map(|text| text.to_string()),
+			)
+			.results
+		};
+		assert!(learn(&["承認済み", "approved"], &["cancelled", "timed out"]).len() == 1);
+		let kept = learn(
+			&["請求番号は未承認"],
+			&["number 4111 refused", "Invoice of Example refused"],
+		);
+		assert_eq!(kept.len(), 3);
+		for text in kept {
+			assert!(text.chars().count() >= REDACTED.len());
+		}
+	}
+
+	#[test]
 	fn a_result_that_other_work_quotes_goes_and_the_rest_of_that_text_stays() {
 		let mut erased = page();
 		erased.learn(&settled(

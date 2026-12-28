@@ -230,6 +230,19 @@ mod tests {
 	}
 
 	#[test]
+	fn checked_selection_survives_arrivals_but_rejects_a_missing_source() {
+		let checked = plan().resolve(&[piece("draft")]).unwrap();
+		assert_eq!(
+			checked
+				.clone()
+				.resolve(&[piece("draft"), piece("late")])
+				.unwrap(),
+			checked
+		);
+		assert!(checked.resolve(&[piece("late")]).is_err());
+	}
+
+	#[test]
 	fn coverage_reports_both_gaps_and_overlap_and_requires_an_explanation() {
 		let mut p = plan();
 		p.mappings[0].destinations[1].units = vec!["2".into()];

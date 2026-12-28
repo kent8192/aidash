@@ -219,6 +219,97 @@ test("ChatGPT Plan registration offers default, provider maximum and custom wind
   expect(errors).toEqual([]);
 });
 
+test("ChatGPT Plan custom window rejects values above reported max_context_window and accepts valid custom values", async ({
+  page,
+}) => {
+  const { dialog, errors, submittedConfigs } =
+    await setupModelRegistration(page);
+  await dialog.getByLabel("Provider", { exact: true }).selectOption("chatgpt");
+  await dialog
+    .getByLabel("Provider model ID", { exact: true })
+    .selectOption("gpt-bounded");
+  await dialog.getByLabel("Description", { exact: true }).fill("Custom window");
+
+  await dialog
+    .getByLabel("Window preset", { exact: true })
+    .selectOption("custom");
+  const contextWindow = dialog.getByLabel("Context window", { exact: true });
+  await expect(contextWindow).not.toHaveAttribute("readonly", "");
+  await contextWindow.fill("872001");
+  await expect(dialog.getByRole("alert")).toContainText("872,000");
+
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  expect(submittedConfigs).toHaveLength(0);
+
+  await contextWindow.fill("400000");
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+
+  await expect(dialog).not.toBeVisible();
+  expect(submittedConfigs).toHaveLength(1);
+  expect(submittedConfigs[0]).toMatchObject({
+    model_id: "gpt-bounded",
+    context_window: 400000,
+  });
+  expect(errors).toEqual([]);
+});
+
+test("ChatGPT Plan model without max_context_window warns, omits maximum preset, allows manual entry and omits max_context_window on submit", async ({
+  page,
+}) => {
+  const { dialog, errors, submittedConfigs } =
+    await setupModelRegistration(page);
+  await dialog.getByLabel("Provider", { exact: true }).selectOption("chatgpt");
+  await dialog
+    .getByLabel("Provider model ID", { exact: true })
+    .selectOption("gpt-unknown-max");
+
+  await expect(
+    dialog.getByText(/maximum context window is unknown/i),
+  ).toBeVisible();
+  const windowPreset = dialog.getByLabel("Window preset", { exact: true });
+  await expect(
+    await windowPreset
+      .locator("option")
+      .evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value)),
+  ).toEqual(["default", "custom"]);
+
+  await windowPreset.selectOption("custom");
+  await dialog.getByLabel("Context window", { exact: true }).fill("512000");
+  await dialog
+    .getByLabel("Compaction threshold", { exact: true })
+    .selectOption("maximum");
+  await expect(
+    dialog
+      .getByRole("status")
+      .filter({ hasText: "Resolved compaction threshold:" }),
+  ).toContainText("512,000");
+
+  await dialog
+    .getByLabel("Description", { exact: true })
+    .fill("Unknown max plan");
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+
+  await expect(dialog).not.toBeVisible();
+  expect(submittedConfigs).toHaveLength(1);
+  expect(submittedConfigs[0]).toMatchObject({
+    provider: "chatgpt",
+    plan_connection: "chatgpt",
+    model_id: "gpt-unknown-max",
+    context_window: 512000,
+    compaction_threshold: "maximum",
+    provider_max_output_tokens: 64000,
+  });
+  expect(submittedConfigs[0]).not.toHaveProperty("max_context_window");
+  expect(errors).toEqual([]);
+});
+
 test("ChatGPT Plan compaction threshold validates against selected window and rejects stale values when window shrinks", async ({
   page,
 }) => {
@@ -276,6 +367,48 @@ test("ChatGPT Plan compaction threshold validates against selected window and re
     context_window: 272000,
     compaction_threshold: 272000,
   });
+  expect(errors).toEqual([]);
+});
+
+test("switching ChatGPT Plan models resets window to default and rejects stale custom threshold", async ({
+  page,
+}) => {
+  const { dialog, errors, submittedConfigs } =
+    await setupModelRegistration(page);
+  await dialog.getByLabel("Provider", { exact: true }).selectOption("chatgpt");
+  const modelSelect = dialog.getByLabel("Provider model ID", { exact: true });
+  await modelSelect.selectOption("gpt-bounded");
+  await dialog
+    .getByLabel("Window preset", { exact: true })
+    .selectOption("maximum");
+  await dialog
+    .getByLabel("Compaction threshold", { exact: true })
+    .selectOption("custom");
+  const customThreshold = dialog.getByLabel("Custom threshold tokens", {
+    exact: true,
+  });
+  await customThreshold.fill("500000");
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+
+  // Switch to another model whose default window is 272,000 and has no max_context_window.
+  await modelSelect.selectOption("gpt-unknown-max");
+  await expect(dialog.getByLabel("Window preset", { exact: true })).toHaveValue(
+    "default",
+  );
+  await expect(
+    dialog.getByLabel("Context window", { exact: true }),
+  ).toHaveValue("272000");
+  await expect(
+    dialog.getByText(/maximum context window is unknown/i),
+  ).toBeVisible();
+  await expect(dialog.getByRole("alert")).toContainText("272,000");
+  await dialog
+    .getByLabel("Description", { exact: true })
+    .fill("Switched model");
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  expect(submittedConfigs).toHaveLength(0);
   expect(errors).toEqual([]);
 });
 
@@ -365,6 +498,68 @@ test("OpenRouter preserves read-only context window and rejects invalid or stale
     compaction_threshold: "maximum",
     provider_max_output_tokens: 4096,
   });
+  expect(errors).toEqual([]);
+});
+
+test("Keyless registration supports Auto, Maximum and Custom compaction threshold and rejects stale values", async ({
+  page,
+}) => {
+  const { dialog, errors, submittedConfigs } =
+    await setupModelRegistration(page);
+  await dialog.getByLabel("Provider", { exact: true }).selectOption("keyless");
+  await dialog
+    .getByLabel("Endpoint", { exact: true })
+    .fill("http://127.0.0.1:11434/v1");
+  await dialog
+    .getByLabel("Provider model ID", { exact: true })
+    .fill("local-qwen");
+  await dialog
+    .getByLabel("Description", { exact: true })
+    .fill("Keyless threshold");
+  await expect(
+    dialog.getByLabel("Maximum output tokens", { exact: true }),
+  ).not.toHaveAttribute("required");
+
+  const resolvedThreshold = dialog
+    .getByRole("status")
+    .filter({ hasText: "Resolved compaction threshold:" });
+  const contextWindow = dialog.getByLabel("Context window", { exact: true });
+  await contextWindow.fill("500000");
+  await expect(resolvedThreshold).toContainText("400,000");
+
+  await dialog
+    .getByLabel("Compaction threshold", { exact: true })
+    .selectOption("custom");
+  const customThreshold = dialog.getByLabel("Custom threshold tokens", {
+    exact: true,
+  });
+  await customThreshold.fill("450000");
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+
+  // Lowering the Keyless window makes 450,000 stale and rejected.
+  await contextWindow.fill("128000");
+  await expect(dialog.getByRole("alert")).toContainText("128,000");
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  expect(submittedConfigs).toHaveLength(0);
+
+  await customThreshold.fill("128000");
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+
+  await expect(dialog).not.toBeVisible();
+  expect(submittedConfigs).toHaveLength(1);
+  expect(submittedConfigs[0]).toMatchObject({
+    provider: "openai_compatible",
+    model_id: "local-qwen",
+    context_window: 128000,
+    compaction_threshold: 128000,
+  });
+  expect(submittedConfigs[0]).not.toHaveProperty("provider_max_output_tokens");
+  expect(submittedConfigs[0]).not.toHaveProperty("max_context_window");
   expect(errors).toEqual([]);
 });
 

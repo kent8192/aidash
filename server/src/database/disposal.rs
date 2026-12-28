@@ -1657,6 +1657,47 @@ mod tests {
 		.await;
 	}
 
+	#[test]
+	fn backend_identity_query_uses_reinhardt_query() {
+		use reinhardt::query::{PostgresQueryBuilder, Query, QueryStatementBuilder};
+		let mut select = Query::select();
+		select_backend_identity(&mut select);
+		let sql = select.to_string(PostgresQueryBuilder);
+		assert!(sql.starts_with("SELECT "), "{sql}");
+		for needle in [
+			"pg_control_system()",
+			"system_id",
+			"pg_backend_pid()",
+			"backend_pid",
+			"pg_stat_activity",
+			"backend_start",
+			"pg_postmaster_start_time()",
+			"postmaster_start",
+			"pg_is_in_recovery()",
+			"in_recovery",
+			"inet_server_addr()",
+			"server_addr",
+			"inet_server_port()",
+			"server_port",
+		] {
+			assert!(sql.contains(needle), "missing {needle} in {sql}");
+		}
+		let batch = batch_probe_sql();
+		assert!(batch.starts_with("SELECT "), "{batch}");
+		for needle in [
+			"pg_control_system()",
+			"pg_postmaster_start_time()",
+			"pg_is_in_recovery()",
+			"inet_server_addr()",
+			"inet_server_port()",
+			"pg_stat_activity",
+			"unnest($1::int4[], $2::text[])",
+			"alive_identities",
+		] {
+			assert!(batch.contains(needle), "missing {needle} in {batch}");
+		}
+	}
+
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
 
 	struct RoutingProxy {
@@ -2148,6 +2189,98 @@ mod tests {
 	}
 
 	#[rstest::rstest]
+	#[tokio::test]
+	async fn cancelled_child_drains_when_pool_close_skips_after_release(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		let _serial = test_lock().await;
+		let scope = db.tenant("acme").await;
+		let observer_scope = db.tenant("acme").await;
+		let direct_options = crate::database::workload::options(&db.url).unwrap();
+		let proxy = crate::database::native::tests::DelayProxy::start(&db.url).await;
+		let hook = crate::database::runtime::TestReleaseHook::default();
+		let pool = crate::database::runtime::open_for_test(
+			&proxy.url,
+			2,
+			Duration::from_secs(60),
+			hook.clone(),
+		)
+		.await
+		.unwrap();
+		#[allow(clippy::disallowed_methods)] // Test drives SQLx pool shutdown directly.
+		let driver = pool.driver().clone();
+		let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
+		let started = Arc::new(tokio::sync::Notify::new());
+		let (identity_tx, identity_rx) = tokio::sync::oneshot::channel();
+		let baseline = in_flight_count();
+		let nowait_sql = nowait_label_sql();
+
+		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
+			&supervisor,
+			[lock_row_and_report_identity(
+				pool,
+				scope,
+				identity_tx,
+				Arc::clone(&started),
+				None,
+				None,
+			)],
+		));
+		assert!(futures_util::poll!(&mut parent).is_pending());
+		let identity = identity_rx.await.unwrap();
+		started.notified().await;
+
+		let close_driver = driver.clone();
+		let close_task = tokio::spawn(async move {
+			close_driver.close().await;
+		});
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while !driver.is_closed() {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("pool must enter closed state");
+
+		let pause = proxy.pause().await;
+		drop(parent);
+
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while in_flight_count() == baseline {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("cancelled child must register IN_FLIGHT hold");
+		assert_nowait_locked(&db, &observer_scope, &nowait_sql).await;
+		assert!(backend_alive(&direct_options, &identity).await.unwrap());
+
+		let mut drain = Box::pin(supervisor.abort_and_drain());
+		assert!(
+			tokio::time::timeout(Duration::from_millis(200), &mut drain)
+				.await
+				.is_err(),
+			"drain must stay pending while closed-pool backend still holds row lock"
+		);
+		assert_eq!(supervisor.active_count(), 1);
+		assert_eq!(in_flight_count(), baseline + 1);
+		assert_eq!(hook.calls.load(Ordering::SeqCst), 0);
+
+		drop(pause);
+		let drained = tokio::time::timeout(Duration::from_secs(5), drain)
+			.await
+			.expect("observer must confirm closed-pool backend termination");
+		close_task.await.unwrap();
+		assert_eq!(supervisor.next_generation(drained).unwrap().generation(), 2);
+		assert_eq!(supervisor.active_count(), 0);
+		assert_eq!(in_flight_count(), baseline);
+		assert_eq!(hook.calls.load(Ordering::SeqCst), 0);
+		assert!(!backend_alive(&direct_options, &identity).await.unwrap());
+		assert_nowait_unlocked(&db, &observer_scope, &nowait_sql).await;
+	}
+
+	#[rstest::rstest]
 	#[case::after_identity_lookup(true)]
 	#[case::before_identity_lookup(false)]
 	#[tokio::test]
@@ -2530,6 +2663,154 @@ mod tests {
 		assert_eq!(supervisor.next_generation(drained).unwrap().generation(), 2);
 	}
 
+	#[tokio::test]
+	async fn standby_hold_survives_in_place_promotion_and_releases_on_backend_exit() {
+		let _serial = test_lock().await;
+		let (
+			_container,
+			_certs,
+			_primary_admin_url,
+			_primary_server_url,
+			standby_admin_url,
+			standby_server_url,
+		) = start_primary_and_standby().await;
+		let standby_opts = crate::database::workload::options(&standby_server_url).unwrap();
+		let proxy = RoutingProxy::start(&standby_server_url).await;
+		let hook = crate::database::runtime::TestReleaseHook::default();
+		let pool = crate::database::runtime::open_for_test(
+			&proxy.url,
+			2,
+			Duration::from_millis(120),
+			hook.clone(),
+		)
+		.await
+		.unwrap();
+		let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
+		let started = Arc::new(tokio::sync::Notify::new());
+		let child_started = Arc::clone(&started);
+		let (identity_tx, identity_rx) = tokio::sync::oneshot::channel();
+		let baseline = in_flight_count();
+		let child_pool = pool.clone();
+
+		let child: std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> =
+			Box::pin(async move {
+				use reinhardt::query::{
+					Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+				};
+				let mut tx = child_pool
+					.begin(&aidash_application::tenancy::TEST_FIXTURE)
+					.await?;
+				let read_sql = Query::select()
+					.column(Alias::new("label"))
+					.from(Alias::new("disposal_lock"))
+					.and_where(Expr::col("id").eq(1))
+					.to_string(PostgresQueryBuilder);
+				let label: String = crate::database::native::query_scalar(&read_sql)
+					.scalar_one(&mut *tx)
+					.await?;
+				assert_eq!(label, "Default");
+				let mut select = Query::select();
+				select_backend_identity(&mut select);
+				let sql = select.to_string(PostgresQueryBuilder);
+				let row = tx.fetch_one(&sql, vec![]).await?;
+				let identity = BackendIdentity::from_row(&row)?;
+				assert!(
+					identity.instance.in_recovery,
+					"child must start on the hot standby before promotion"
+				);
+				// Exceed pool max_lifetime so cancellation skips after_release
+				// and relies entirely on the observer across promotion.
+				tokio::time::sleep(Duration::from_millis(180)).await;
+				let _ = identity_tx.send(identity);
+				child_started.notify_one();
+				std::future::pending::<()>().await;
+				drop(tx);
+				Ok(())
+			});
+		let mut parent = Box::pin(crate::capabilities::reclamation::join_isolated_under(
+			&supervisor,
+			[child],
+		));
+		assert!(futures_util::poll!(&mut parent).is_pending());
+		let identity = identity_rx.await.unwrap();
+		started.notified().await;
+
+		let held_standby = proxy.pause_existing().await;
+		drop(parent);
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while !has_identity_entry(&identity) {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("cancelled standby child must register IN_FLIGHT hold");
+		assert!(backend_alive(&standby_opts, &identity).await.unwrap());
+
+		// Promote the exact same running standby postmaster in place.
+		let mut standby_admin = sqlx::PgConnection::connect(&standby_admin_url)
+			.await
+			.unwrap();
+		let promoted: bool = sqlx::query_scalar("SELECT pg_promote(true, 60)")
+			.fetch_one(&mut standby_admin)
+			.await
+			.unwrap();
+		assert!(promoted, "standby promotion must succeed");
+		let (promoted_instance, alive_set) = query_batch_alive(
+			&mut standby_admin,
+			&[identity.key.backend_pid],
+			std::slice::from_ref(&identity.backend_start),
+		)
+		.await
+		.unwrap();
+		drop(standby_admin);
+		assert_eq!(promoted_instance.system_id, identity.instance.system_id);
+		assert_eq!(
+			promoted_instance.postmaster_start,
+			identity.instance.postmaster_start
+		);
+		assert!(!promoted_instance.in_recovery);
+		assert_eq!(promoted_instance, identity.instance);
+		assert!(alive_set.contains(&format!(
+			"{}|{}",
+			identity.key.backend_pid, identity.backend_start
+		)));
+
+		// While the original backend remains alive on the promoted postmaster,
+		// drain stays fenced without falsely reporting InstanceMismatch.
+		let mut drain = Box::pin(supervisor.abort_and_drain());
+		assert!(
+			tokio::time::timeout(Duration::from_millis(250), &mut drain)
+				.await
+				.is_err(),
+			"drain must stay pending while the promoted standby backend still lives"
+		);
+		assert_eq!(supervisor.active_count(), 1);
+		assert_eq!(in_flight_count(), baseline + 1);
+		assert_eq!(blocker_for(&identity), None);
+		assert_eq!(hook.calls.load(Ordering::SeqCst), 0);
+
+		// Allow Terminate to reach the original backend: observer recognizes
+		// the promoted postmaster as the same origin and releases the drain.
+		drop(held_standby);
+		let drained = tokio::time::timeout(Duration::from_secs(5), drain)
+			.await
+			.expect("physical exit on promoted standby must release the drain fence");
+		assert_eq!(supervisor.next_generation(drained).unwrap().generation(), 2);
+		assert_eq!(supervisor.active_count(), 0);
+		assert_eq!(in_flight_count(), baseline);
+		assert_eq!(hook.calls.load(Ordering::SeqCst), 0);
+		let promoted_identity = BackendIdentity {
+			instance: promoted_instance,
+			..identity
+		};
+		assert!(
+			!backend_alive(&standby_opts, &promoted_identity)
+				.await
+				.unwrap()
+		);
+		pool.close().await;
+	}
+
 	#[rstest::rstest]
 	#[tokio::test]
 	async fn bounded_observer_batches_many_held_disposals_without_exceeding_budget(
@@ -2678,6 +2959,117 @@ mod tests {
 		.await
 		.expect("observer must drop its dedicated connection once idle");
 		pool.close().await;
+	}
+
+	#[tokio::test]
+	async fn equal_cluster_and_pid_on_different_instances_keep_independent_holds() {
+		let _serial = test_lock().await;
+		let shared_key = BackendKey {
+			system_id: 900_077,
+			backend_pid: 1234,
+		};
+		let identity_a = BackendIdentity {
+			key: shared_key,
+			backend_start: "2026-12-21T00:00:00.000001Z".into(),
+			instance: InstanceIdentity {
+				system_id: shared_key.system_id,
+				postmaster_start: "2026-12-21T00:00:00.000000Z".into(),
+				in_recovery: false,
+				server_addr: Some("10.0.0.1".into()),
+				server_port: Some(5432),
+			},
+		};
+		let identity_b = BackendIdentity {
+			key: shared_key,
+			backend_start: "2026-12-21T00:00:00.000001Z".into(),
+			instance: InstanceIdentity {
+				system_id: shared_key.system_id,
+				postmaster_start: "2026-12-21T00:00:01.000000Z".into(),
+				in_recovery: true,
+				server_addr: Some("10.0.0.2".into()),
+				server_port: Some(5433),
+			},
+		};
+
+		let supervisor_a = aidash_application::task_group::DrainSupervisor::new(1);
+		let supervisor_b = aidash_application::task_group::DrainSupervisor::new(1);
+		let baseline = in_flight_count();
+
+		let id_a = identity_a.clone();
+		let (a_tx, a_rx) = tokio::sync::oneshot::channel();
+		let mut parent_a = Box::pin(crate::database::provider_io::isolated_task_under(
+			&supervisor_a,
+			async move {
+				let mut pending = take_slot_with_probe(id_a, None).expect("hold A");
+				pending.register_before_terminal();
+				let _ = a_tx.send(());
+				std::future::pending::<()>().await;
+			},
+		));
+		assert!(futures_util::poll!(&mut parent_a).is_pending());
+		a_rx.await.unwrap();
+
+		let id_b = identity_b.clone();
+		let (b_tx, b_rx) = tokio::sync::oneshot::channel();
+		let mut parent_b = Box::pin(crate::database::provider_io::isolated_task_under(
+			&supervisor_b,
+			async move {
+				let mut pending = take_slot_with_probe(id_b, None).expect("hold B");
+				pending.register_before_terminal();
+				let _ = b_tx.send(());
+				std::future::pending::<()>().await;
+			},
+		));
+		assert!(futures_util::poll!(&mut parent_b).is_pending());
+		b_rx.await.unwrap();
+
+		assert_eq!(in_flight_count(), baseline + 2);
+		assert!(has_identity_entry(&identity_a));
+		assert!(has_identity_entry(&identity_b));
+
+		// Confirming member B must release only B's hold and drain; member A
+		// stays registered and fenced despite matching system_id, pid, and
+		// backend_start.
+		confirm_identity(&identity_b);
+		assert!(!has_identity_entry(&identity_b));
+		assert!(has_identity_entry(&identity_a));
+		assert_eq!(in_flight_count(), baseline + 1);
+
+		drop(parent_b);
+		let drained_b =
+			tokio::time::timeout(Duration::from_secs(1), supervisor_b.abort_and_drain())
+				.await
+				.expect("member B drain must complete immediately after B's confirmation");
+		assert_eq!(
+			supervisor_b
+				.next_generation(drained_b)
+				.unwrap()
+				.generation(),
+			2
+		);
+
+		drop(parent_a);
+		let mut drain_a = Box::pin(supervisor_a.abort_and_drain());
+		assert!(
+			tokio::time::timeout(Duration::from_millis(150), &mut drain_a)
+				.await
+				.is_err(),
+			"member A drain must stay fenced while A's hold remains unconfirmed"
+		);
+		assert!(has_identity_entry(&identity_a));
+
+		confirm_identity(&identity_a);
+		let drained_a = tokio::time::timeout(Duration::from_secs(1), drain_a)
+			.await
+			.expect("member A drain must release once A itself is confirmed");
+		assert_eq!(
+			supervisor_a
+				.next_generation(drained_a)
+				.unwrap()
+				.generation(),
+			2
+		);
+		assert_eq!(in_flight_count(), baseline);
 	}
 
 	fn advisory_lock_and_report_identity(
@@ -2952,6 +3344,109 @@ mod tests {
 		for pool in pools {
 			pool.close().await;
 		}
+	}
+
+	#[test]
+	fn collect_due_targets_rotates_all_entries_past_batch_limit() {
+		const TOTAL: usize = WATCH_BATCH_LIMIT + 6;
+		let endpoint = EndpointKey {
+			host: "rotation.test.local".into(),
+			port: 5432,
+			database: Some("aidash".into()),
+			username: "aidash_server".into(),
+		};
+		let options = Arc::new(
+			sqlx::postgres::PgConnectOptions::new()
+				.host(&endpoint.host)
+				.port(endpoint.port)
+				.database("aidash")
+				.username(&endpoint.username),
+		);
+		let instance = InstanceIdentity {
+			system_id: 900_999,
+			postmaster_start: "2026-12-21T00:00:00.000000Z".into(),
+			in_recovery: false,
+			server_addr: Some("127.0.0.1".into()),
+			server_port: Some(5432),
+		};
+		let base_time = Instant::now();
+		let mut supervisors = Vec::with_capacity(TOTAL);
+		let mut keys = Vec::with_capacity(TOTAL);
+
+		let rt = tokio::runtime::Builder::new_current_thread()
+			.build()
+			.unwrap();
+		rt.block_on(async {
+			let _serial = test_lock().await;
+			for index in 0..TOTAL {
+				let sup = aidash_application::task_group::DrainSupervisor::new(1);
+				let key = BackendKey {
+					system_id: instance.system_id,
+					backend_pid: 10_000 + index as i32,
+				};
+				let identity = BackendIdentity {
+					key,
+					backend_start: format!("2026-12-21T00:00:{:02}.000000Z", index % 60),
+					instance: instance.clone(),
+				};
+				let disposal = DisposalKey::from_identity(&identity);
+				let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+				let storage_key = StorageKey {
+					disposal,
+					generation,
+				};
+				let task_hold = crate::database::provider_io::isolated_task_under(&sup, async {
+					aidash_application::task_group::current_disposal_hold()
+				})
+				.await
+				.unwrap()
+				.value;
+				assert!(task_hold.is_some());
+				let mut map = lock_in_flight();
+				map.insert(
+					storage_key.clone(),
+					Entry {
+						owner_id: None,
+						fence: None,
+						hold: Keep::new(None, task_hold),
+						endpoint: Some(endpoint.clone()),
+						probe_options: Some(Arc::clone(&options)),
+						next_poll_at: Some(base_time),
+						last_probed_seq: 0,
+						begin_pending: false,
+						blocker: None,
+					},
+				);
+				update_flag(&map);
+				supervisors.push(sup);
+				keys.push(storage_key);
+			}
+
+			let mut seen = HashSet::new();
+			let mut now = base_time;
+			for batch_index in 0..5 {
+				let (due, _, any_for_endpoint) = collect_due_targets(&endpoint, now);
+				assert!(any_for_endpoint);
+				assert_eq!(due.len(), WATCH_BATCH_LIMIT);
+				for target in &due {
+					seen.insert(target.storage_key.clone());
+					mark_alive(&target.storage_key, now + WATCH_POLL);
+				}
+				if batch_index == 1 {
+					assert_eq!(
+						seen.len(),
+						TOTAL,
+						"all {TOTAL} due entries must be probed within 2 batches"
+					);
+				}
+				now += WATCH_POLL;
+			}
+
+			for storage_key in &keys {
+				confirm_storage_key(storage_key);
+			}
+		});
+		drop(supervisors);
 	}
 
 	async fn try_exclusive_gate_lock(owner_url: &str) -> bool {
@@ -3231,5 +3726,74 @@ mod tests {
 		reused_tx.rollback().await.unwrap();
 		assert_eq!(reused_identity.key, warm_identity.key);
 		assert_eq!(reused_identity.backend_start, warm_identity.backend_start);
+	}
+
+	/// An unanswered `BEGIN` outlives its owner's scope when nothing supervises
+	/// it: the owner's fence goes, but the rollback the connection still needs
+	/// stays known until the pool has it back.
+	#[rstest::rstest]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn timed_out_begin_of_an_ended_owner_still_rolls_back_before_reuse(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		let _serial = test_lock().await;
+		let scope = db.tenant("acme").await;
+		let proxy = crate::database::native::tests::DelayProxy::start(&db.url).await;
+		let pool = crate::database::runtime::open_for_test(
+			&proxy.url,
+			1,
+			Duration::from_secs(60),
+			crate::database::runtime::TestReleaseHook::default(),
+		)
+		.await
+		.unwrap()
+		.with_deadline(Duration::from_millis(150));
+		let mut warm = pool.begin(&scope).await.unwrap();
+		let identity = read_tx_identity(&mut warm).await;
+		warm.rollback().await.unwrap();
+
+		let entered = Arc::new(tokio::sync::Notify::new());
+		let proceed = Arc::new(tokio::sync::Notify::new());
+		pool.pause_next_begin(crate::database::limits::TestBeginPause {
+			entered: Arc::clone(&entered),
+			proceed: Arc::clone(&proceed),
+		});
+		let (child_pool, child_scope) = (pool.clone(), scope.clone());
+		let owner = tokio::spawn(run_owner(run_root(async move |outside| {
+			child_pool
+				.scoped_with(outside, &child_scope, async |_| Ok(()))
+				.await
+		})));
+		tokio::time::timeout(Duration::from_secs(5), entered.notified())
+			.await
+			.expect("the owner must reach BEGIN");
+		let pause = proxy.pause().await;
+		proceed.notify_one();
+		assert!(owner.await.unwrap().is_err(), "BEGIN was not answered");
+		// Tests outside this module register disposals in the same map, so only
+		// this backend's own entry says anything.
+		assert!(
+			has_identity_entry(&identity),
+			"the ended owner must leave the rollback obligation behind"
+		);
+
+		drop(pause);
+		// Without the rollback, resetting the session leaves it "idle in
+		// transaction" for the next borrower.
+		let direct = crate::database::workload::options(&db.url).unwrap();
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while backend_state(&direct, &identity).await.as_deref() != Some("idle")
+				|| has_identity_entry(&identity)
+			{
+				tokio::time::sleep(Duration::from_millis(15)).await;
+			}
+		})
+		.await
+		.expect("the abandoned BEGIN must be rolled back before reuse");
+		let mut reused = pool.begin(&scope).await.unwrap();
+		assert_eq!(read_tx_identity(&mut reused).await.key, identity.key);
+		reused.rollback().await.unwrap();
+		assert!(!has_identity_entry(&identity));
 	}
 }

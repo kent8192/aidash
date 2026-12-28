@@ -6,7 +6,7 @@ use aidash_domain::{
 		catalog::{CatalogRestriction, RestrictionChange},
 		tenancy::{MEMBERS, initial_policy},
 	},
-	policy::PolicyBundle,
+	policy::{PolicyBundle, SubjectKind},
 };
 use async_trait::async_trait;
 use rstest::rstest;
@@ -202,6 +202,48 @@ async fn an_approval_with_an_unapproved_dependency_is_refused_without_writes() {
 
 #[rstest]
 #[tokio::test]
+async fn one_request_approves_a_closure_and_makes_the_agent_a_member() {
+	// Arrange
+	let mut fixture = Fixture::new(vec![agent("model", &[]), model()]);
+	// Act
+	let bindings = approve(
+		&mut fixture,
+		&[approval("agent", true), approval("model", true)],
+	)
+	.await
+	.unwrap();
+	// Assert
+	assert_eq!(bindings.len(), 2);
+	assert_eq!(
+		fixture.writes,
+		[
+			"approve:agent:true",
+			"history:agent:owner",
+			"approve:model:true",
+			"history:model:owner"
+		]
+	);
+	let created = &fixture.policy.subjects[&subject()];
+	assert_eq!(created.kind, SubjectKind::Agent);
+	assert_eq!(created.groups, [MEMBERS.to_owned()].into());
+	assert_eq!(created.delegated_by, None);
+	assert_eq!(fixture.saved, 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn built_ins_and_approved_versions_satisfy_dependencies() {
+	// Arrange
+	let mut fixture = Fixture::new(vec![agent("model", &["aidash.workspace_read"]), model()]);
+	fixture.approved.insert(("model".into(), "1.0.0".into()));
+	// Act
+	let result = approve(&mut fixture, &[approval("agent", true)]).await;
+	// Assert
+	assert!(result.is_ok(), "{result:?}");
+}
+
+#[rstest]
+#[tokio::test]
 async fn approving_without_catalog_approve_is_refused() {
 	// Arrange
 	let mut fixture = Fixture::new(vec![model()]);
@@ -217,6 +259,26 @@ async fn approving_without_catalog_approve_is_refused() {
 		"{result:?}"
 	);
 	assert!(fixture.writes.is_empty());
+}
+
+#[rstest]
+#[case::without_group_update(false, false)]
+#[case::with_group_update(true, true)]
+#[tokio::test]
+async fn other_groups_need_subject_group_update(#[case] holds: bool, #[case] created: bool) {
+	// Arrange
+	let mut fixture = Fixture::new(vec![agent("model", &[]), model()]);
+	fixture.approved.insert(("model".into(), "1.0.0".into()));
+	if holds {
+		fixture.actions.insert(rules::SUBJECT_GROUP_UPDATE);
+	}
+	let mut request = approval("agent", true);
+	request.groups = Some(["administrators".to_owned()].into());
+	// Act
+	let result = approve(&mut fixture, &[request]).await;
+	// Assert
+	assert_eq!(result.is_ok(), created, "{result:?}");
+	assert_eq!(fixture.policy.subjects.contains_key(&subject()), created);
 }
 
 #[rstest]
@@ -256,6 +318,26 @@ async fn withdrawing_a_dependency_is_not_blocked() {
 
 #[rstest]
 #[tokio::test]
+async fn a_dependency_withdrawn_in_the_same_request_is_unapproved() {
+	// Arrange
+	let mut fixture = Fixture::new(vec![agent("model", &[]), model()]);
+	fixture.approved.insert(("model".into(), "1.0.0".into()));
+	// Act
+	let result = approve(
+		&mut fixture,
+		&[approval("agent", true), approval("model", false)],
+	)
+	.await;
+	// Assert
+	assert!(
+		matches!(&result, Err(Error::Invalid(message)) if message == "CATALOG_DEPENDENCY_UNAPPROVED: model@1.0.0"),
+		"{result:?}"
+	);
+	assert!(fixture.writes.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
 async fn context_recovery_needs_no_separate_model_approval() {
 	let mut fixture = Fixture::new(vec![agent("model", &[]), model()]);
 	fixture.approved.insert(("model".into(), "1.0.0".into()));
@@ -266,8 +348,63 @@ async fn context_recovery_needs_no_separate_model_approval() {
 	);
 }
 
+#[rstest]
+#[tokio::test]
+async fn an_agent_whose_subject_has_another_kind_is_refused() {
+	// Arrange
+	let mut fixture = Fixture::new(vec![agent("model", &[]), model()]);
+	fixture.approved.insert(("model".into(), "1.0.0".into()));
+	fixture.policy.subjects.insert(
+		subject(),
+		serde_json::from_value(json!({"kind":"user"})).unwrap(),
+	);
+	// Act
+	let result = approve(&mut fixture, &[approval("agent", true)]).await;
+	// Assert
+	assert!(
+		matches!(&result, Err(Error::Conflict(message)) if message == "AGENT_SUBJECT_KIND"),
+		"{result:?}"
+	);
+	assert_eq!(fixture.policy.subjects[&subject()].kind, SubjectKind::User);
+	assert_eq!(fixture.saved, 0);
+}
+
 fn node() -> aidash_domain::nodes::NodeAddress {
 	NODE.parse().unwrap()
+}
+
+#[tokio::test]
+async fn warning_approval_requires_its_own_acknowledgment_and_records_exact_disclosure() {
+	let mut tool = model();
+	tool.id = "provider.openrouter.shell".into();
+	tool.kind = "tool".into();
+	tool.config = json!({"registry_deployment":"aidash://node-a","provider":"provider.openrouter.shell@1","operation":"provider_shell","default_alias":"provider_shell","tier":"provider"});
+	let mut fixture = Fixture::new(vec![tool]);
+	let mut request = approval("provider.openrouter.shell", true);
+	let error = approve(&mut fixture, &[request.clone()]).await.unwrap_err();
+	assert!(
+		matches!(error, Error::Invalid(ref message) if message == "PROVIDER_TOOL_ACKNOWLEDGMENT_REQUIRED")
+	);
+	assert!(fixture.writes.is_empty());
+	request.provider_warning_acknowledged = true;
+	approve(&mut fixture, &[request]).await.unwrap();
+	assert_eq!(
+		fixture.disclosures,
+		vec![aidash_domain::tool::provider_tools::warning_acknowledgment(
+			"provider.openrouter.shell",
+			"1.0.0"
+		)]
+	);
+	assert!(
+		fixture.disclosures[0]
+			.as_ref()
+			.unwrap()
+			.contains("not deleted by Aidash")
+	);
+	let mut withdrawal = approval("provider.openrouter.shell", false);
+	withdrawal.expected_revision = 1;
+	approve(&mut fixture, &[withdrawal]).await.unwrap();
+	assert_eq!(fixture.disclosures[1], None);
 }
 
 fn restricted(subjects: &[&str], groups: &[&str]) -> Option<CatalogRestriction> {
@@ -275,6 +412,22 @@ fn restricted(subjects: &[&str], groups: &[&str]) -> Option<CatalogRestriction> 
 		subjects: subjects.iter().map(|value| (*value).to_owned()).collect(),
 		groups: groups.iter().map(|value| (*value).to_owned()).collect(),
 	})
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_approval_records_a_restriction_of_existing_subjects_and_assignable_groups() {
+	// Arrange
+	let mut fixture = Fixture::new(vec![model()]);
+	let mut request = approval("model", true);
+	request.restriction = restricted(&["owner"], &["members"]);
+	// Act
+	let bindings = approve(&mut fixture, &[request]).await.unwrap();
+	// Assert
+	assert_eq!(
+		bindings[0].restriction,
+		restricted(&["owner"], &["members"])
+	);
 }
 
 #[rstest]
@@ -296,6 +449,23 @@ async fn a_restriction_naming_an_unknown_subject_is_refused_before_any_write() {
 
 #[rstest]
 #[tokio::test]
+async fn a_restriction_naming_a_group_that_is_not_assignable_is_refused() {
+	// Arrange
+	let mut fixture = Fixture::new(vec![model()]);
+	let mut request = approval("model", true);
+	request.restriction = restricted(&[], &["not-a-group"]);
+	// Act
+	let result = approve(&mut fixture, &[request]).await;
+	// Assert
+	assert!(
+		matches!(&result, Err(Error::Invalid(message)) if message == "CATALOG_RESTRICTION_NOT_ASSIGNABLE: not-a-group"),
+		"{result:?}"
+	);
+	assert!(fixture.writes.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
 async fn an_omitted_restriction_keeps_the_stored_one_and_an_empty_one_clears_it() {
 	// Arrange: an approval already restricted to owner.
 	let mut fixture = Fixture::new(vec![model()]);
@@ -310,6 +480,71 @@ async fn an_omitted_restriction_keeps_the_stored_one_and_an_empty_one_clears_it(
 	// Assert
 	assert_eq!(kept[0].restriction, restricted(&["owner"], &[]));
 	assert_eq!(cleared[0].restriction, None);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_restriction_may_name_the_agent_subject_this_request_creates() {
+	// Arrange: the model dependency is approved in the same request.
+	let mut fixture = Fixture::new(vec![agent("model", &[]), model()]);
+	let mut dependency = approval("model", true);
+	dependency.restriction = restricted(&[&subject()], &[]);
+	// Act
+	let bindings = approve(&mut fixture, &[approval("agent", true), dependency])
+		.await
+		.unwrap();
+	// Assert
+	assert_eq!(bindings[1].restriction, restricted(&[&subject()], &[]));
+}
+
+#[test]
+fn approval_defaults_to_carrying_across_the_deployment() {
+	let input: Approval = serde_json::from_value(
+		json!({"entry":{"id":"model","version":"1.0.0"},"enabled":true,"expected_revision":0}),
+	)
+	.unwrap();
+	assert!(input.carry_over);
+	assert_eq!(
+		input.scope,
+		aidash_domain::identity::catalog::ApprovalScope::Deployment
+	);
+}
+
+#[tokio::test]
+async fn deployment_scope_is_rejected_without_atomic_node_orchestration() {
+	let mut fixture = Fixture::new(vec![model()]);
+	let mut item = approval("model", true);
+	item.scope = aidash_domain::identity::catalog::ApprovalScope::Deployment;
+	assert!(
+		matches!(approve(&mut fixture, &[item]).await, Err(Error::Invalid(message)) if message == "CATALOG_DEPLOYMENT_SCOPE_UNAVAILABLE")
+	);
+	assert!(fixture.writes.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_reviewed_closure_can_exceed_the_direct_batch_limit() {
+	let definitions: Vec<_> = (0..129)
+		.map(|index| {
+			let mut entry = model();
+			entry.id = format!("review-model-{index}");
+			entry
+		})
+		.collect();
+	let decisions: Vec<_> = definitions
+		.iter()
+		.map(|entry| approval(&entry.id, true))
+		.collect();
+	let mut scope = Fixture::new(definitions);
+	assert!(
+		matches!(approve(&mut scope,&decisions).await, Err(Error::Invalid(code)) if code == "CATALOG_APPROVALS_BOUNDS")
+	);
+	assert!(scope.writes.is_empty());
+	let bindings =
+		approve_reviewed_with_satisfied(&mut scope, &decisions, &BTreeSet::new(), &BTreeSet::new())
+			.await
+			.unwrap();
+	assert_eq!(bindings.len(), 129);
 }
 
 #[tokio::test]

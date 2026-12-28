@@ -286,6 +286,46 @@ async fn fresh_proofs_are_required_and_cannot_be_replayed(fixture: Fixture) {
 	);
 }
 
+// Catches product-admin escalation, resurrected sessions, and cross-source stop.
+#[rstest::rstest]
+#[tokio::test]
+async fn restoration_records_only_the_suspension_epochs_explicitly_authorized(fixture: Fixture) {
+	let f = fixture;
+	f.service()
+		.suspend(Administrator::Authentication, id(10), f.now)
+		.await
+		.unwrap();
+	f.service()
+		.restore(Administrator::Authentication, id(10), false)
+		.await
+		.unwrap();
+	assert!(
+		f.store.0.lock().await.accounts[&id(10)]
+			.resumable_suspension_epochs
+			.is_empty()
+	);
+	f.service()
+		.suspend(Administrator::Authentication, id(10), f.now)
+		.await
+		.unwrap();
+	f.service()
+		.restore(Administrator::Authentication, id(10), true)
+		.await
+		.unwrap();
+	assert_eq!(
+		f.store.0.lock().await.accounts[&id(10)].resumable_suspension_epochs,
+		vec![2]
+	);
+	f.service()
+		.restore(Administrator::Authentication, id(10), true)
+		.await
+		.unwrap();
+	assert_eq!(
+		f.store.0.lock().await.accounts[&id(10)].resumable_suspension_epochs,
+		vec![2]
+	);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn account_stops_need_auth_admin_and_restore_does_not_revive_sessions(fixture: Fixture) {
@@ -358,6 +398,55 @@ async fn account_stops_need_auth_admin_and_restore_does_not_revive_sessions(fixt
 			.await
 			.unwrap(),
 		Validity::Active
+	);
+}
+
+// Catches eager legacy account allocation and conflating logout with work stop.
+#[rstest::rstest]
+#[tokio::test]
+async fn legacy_work_and_logout_keep_original_authority(fixture: Fixture) {
+	let f = fixture;
+	let legacy = DurableOrigin {
+		source_disable_epoch: None,
+		suspension_epoch: None,
+		identity_id: id(2),
+		account_id: None,
+	};
+	assert_eq!(
+		f.service().check_origin(&legacy, f.now).await.unwrap(),
+		Validity::Active
+	);
+	assert_eq!(
+		f.store.0.lock().await.identities[&id(2)].first_account,
+		None
+	);
+	f.session(30, 1).await;
+	f.session(31, 1).await;
+	f.service().logout(id(30), f.now).await.unwrap();
+	assert_eq!(
+		f.service().check_session(id(31), f.now).await.unwrap(),
+		Validity::Active
+	);
+	assert_eq!(
+		f.service()
+			.check_origin(
+				&DurableOrigin {
+					source_disable_epoch: None,
+					suspension_epoch: None,
+					identity_id: id(1),
+					account_id: Some(id(10))
+				},
+				f.now
+			)
+			.await
+			.unwrap(),
+		Validity::Active
+	);
+	f.proof(101, 2).await;
+	f.service().register(id(40), id(101), f.now).await.unwrap();
+	assert_eq!(
+		f.store.0.lock().await.identities[&id(2)].first_account,
+		Some(id(40))
 	);
 }
 

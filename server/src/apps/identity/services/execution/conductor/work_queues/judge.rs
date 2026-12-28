@@ -6269,6 +6269,26 @@ mod tests {
 			.unwrap()
 	}
 
+	#[test]
+	fn manifest_changes_invalidate_the_verdict_and_lock_refusals_reach_the_owner() {
+		assert!(matches!(
+			unavailable(Error::Conflict(evidence::STALE_MANIFEST.into())),
+			Ok(Decision::Changed)
+		));
+		assert!(matches!(
+			unavailable(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible
+			)),
+			Ok(Decision::Verdict(Judgment {
+				verdict: Verdict::ObservationGap,
+				..
+			}))
+		));
+		let busy = Error::SweepBusy("Space capacity ledger");
+		assert!(needs_owner(&busy));
+		assert!(matches!(unavailable(busy), Err(Error::SweepBusy(_))));
+	}
+
 	fn queue_doc() -> Topology {
 		let raw = json!({
 			"participants": [
@@ -6316,6 +6336,43 @@ mod tests {
 			"why_entry_exit": "The feeder submits pages and the collector returns results."
 		});
 		topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS).expect("valid topology")
+	}
+
+	#[test]
+	fn shared_goal_judges_only_the_assigned_item_and_respects_edits() {
+		use aidash_domain::{
+			goal::scope::GoalRevision,
+			topology::{QueueItemInputValue, QueueItemSpec},
+		};
+		let doc = queue_doc();
+		let queue = &doc.load_balancing[0];
+		let spec = QueueItemSpec {
+			item_id: "page-1".into(),
+			instruction: "Read page one".into(),
+			inputs: vec![QueueItemInputValue::Text("first.pdf".into())],
+			evidence_requirements: vec![],
+			completion_criteria: None,
+		};
+		let shared = item_goal_scope(
+			queue,
+			&spec,
+			&queue.completion_criteria,
+			GoalRevision::INITIAL,
+		)
+		.unwrap();
+		assert_eq!(shared["item_instruction"], "Read page one");
+		assert_eq!(shared["assigned_inputs"][0]["value"], "first.pdf");
+		assert!(
+			shared["boundary_instruction"]
+				.as_str()
+				.unwrap()
+				.contains("sibling")
+		);
+		let edited =
+			item_goal_scope(queue, &spec, "Read the caption", GoalRevision::new(2)).unwrap();
+		assert_eq!(edited["criteria"], "Read the caption");
+		assert_eq!(edited["goal_revision"], 2);
+		assert!(edited.get("boundary_instruction").is_none());
 	}
 
 	#[test]
@@ -6572,6 +6629,42 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn size_rejections_hold_judgment_without_dropping_evidence_for_a_retry() {
+		use aidash_application::Error as AppError;
+		for (failure, reason) in [
+			(
+				AppError::ContextOverflow,
+				"The evidence needed for judgment exceeds the model window.",
+			),
+			(
+				AppError::ProviderInputTooLarge {
+					status: 413,
+					reason: "payload too large".into(),
+				},
+				"The provider rejected the judgment evidence as too large.",
+			),
+			(
+				AppError::BrokerRequestBodyTooLarge,
+				"The judgment evidence exceeds the Broker request size limit.",
+			),
+		] {
+			let mut failure = Some(failure);
+			let decision = run_judge_attempts(|_| {
+				let error = failure
+					.take()
+					.expect("must not retry after a size rejection");
+				async move { classify_judge_response(Err(error)) }
+			})
+			.await
+			.unwrap();
+			assert!(matches!(
+				decision,
+				Decision::Hold(HoldCause::ContextOverflow, message) if message == reason
+			));
+		}
+	}
+
+	#[tokio::test]
 	async fn run_judge_attempts_retries_only_unparseable_or_tool_call_ok_responses() {
 		use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -6654,7 +6747,90 @@ mod tests {
 		assert!(matches!(err, Error::SemanticUnavailable));
 	}
 
+	#[test]
+	fn select_transition_targets_skips_terminal_and_awaiting_fold_items() {
+		let doc = queue_doc();
+		let mut state = Saved {
+			document: doc.clone(),
+			revision: 1,
+			subnode: None,
+			stream: None,
+			state: Default::default(),
+			pending_stop_effects: false,
+			runtime: teams::Runtime::default(),
+		};
+		super::super::sync_queues(&doc, &BTreeMap::new(), &mut state.runtime).unwrap();
+		let q = state.runtime.queues.get_mut("pages").unwrap();
+
+		for (id, phase) in [
+			("running", ItemPhase::Running),
+			("failed", ItemPhase::Failed),
+			("cancelled", ItemPhase::Cancelled),
+			("completed", ItemPhase::Completed),
+			("folding", ItemPhase::AwaitingFold),
+		] {
+			let mut exec = ItemExecution::new(id, BTreeSet::from(["reader".to_owned()]));
+			exec.phase = phase;
+			q.executions.insert(id.into(), exec);
+		}
+
+		let targets = select_transition_targets(&state);
+		assert_eq!(targets, vec![("pages".to_owned(), "running".to_owned())]);
+	}
+
+	#[test]
+	fn terminal_children_to_abandon_orders_deepest_terminal_descendants_first() {
+		let failed_retry = Uuid::new_v4();
+		let completed_retry = Uuid::new_v4();
+		let running_part = Uuid::new_v4();
+		let failed_parent = Uuid::new_v4();
+		let failed_node_child = Uuid::new_v4();
+		let cancelled_grandchild = Uuid::new_v4();
+
+		let levels = vec![
+			vec![
+				(failed_retry, "FAILED".into(), 2),
+				(completed_retry, "COMPLETED".into(), 3),
+				(running_part, "RUNNING".into(), 1),
+				(failed_parent, "FAILED".into(), 4),
+			],
+			vec![
+				(failed_node_child, "FAILED".into(), 1),
+				(cancelled_grandchild, "CANCELLED".into(), 5),
+			],
+		];
+
+		let ordered = terminal_children_to_abandon(levels);
+		assert_eq!(
+			ordered,
+			vec![
+				(failed_node_child, 1),
+				(cancelled_grandchild, 5),
+				(failed_retry, 2),
+				(failed_parent, 4),
+			]
+		);
+	}
+
 	use crate::apps::identity::services::execution::conductor::registry_fixtures::test_entry as judge_test_entry;
+
+	#[test]
+	fn judge_retry_delay_matches_1_2_4_minute_schedule() {
+		assert_eq!(aidash_domain::topology::journal::judge_retry_delay(0), None);
+		assert_eq!(
+			aidash_domain::topology::journal::judge_retry_delay(1),
+			Some(chrono::Duration::minutes(1))
+		);
+		assert_eq!(
+			aidash_domain::topology::journal::judge_retry_delay(2),
+			Some(chrono::Duration::minutes(2))
+		);
+		assert_eq!(
+			aidash_domain::topology::journal::judge_retry_delay(3),
+			Some(chrono::Duration::minutes(4))
+		);
+		assert_eq!(aidash_domain::topology::journal::judge_retry_delay(4), None);
+	}
 
 	#[rstest::rstest]
 	#[tokio::test]

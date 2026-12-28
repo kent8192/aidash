@@ -2,6 +2,73 @@ use super::*;
 use async_trait::async_trait;
 use std::sync::Mutex;
 
+#[derive(Default)]
+struct Transport(Mutex<Vec<(String, String, Option<Value>)>>);
+
+#[async_trait]
+impl RunnerTransport for Transport {
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<&Value>,
+	) -> Result<Value> {
+		self.0
+			.lock()
+			.unwrap()
+			.push((method.into(), path.into(), body.cloned()));
+		Ok(
+			json!({"status":"accepted","profile":"journal_eval","operation_id":body.unwrap()["operation_id"],"termination_confirmed":false,"writer_frozen":false,"acknowledged":false}),
+		)
+	}
+}
+
+#[tokio::test]
+async fn submits_the_exact_export_as_a_dedicated_read_only_journal_input() {
+	let transport = Transport::default();
+	let cell = Cell {
+		operation: Uuid::new_v4(),
+		area: Uuid::new_v4(),
+		session: Uuid::new_v4(),
+		runner_instance: "00000000-0000-0000-0000-000000000001",
+		epoch: 1,
+		tenant: "acme",
+		code: "journal()",
+		seconds: 10,
+		export: b"{\"seq\":1}\n",
+	};
+	assert_eq!(
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| { submit(outside, &transport, &cell.prepare()).await }
+		))
+		.await
+		.unwrap()["status"],
+		"accepted"
+	);
+	let calls = transport.0.lock().unwrap();
+	let request = calls[0].2.as_ref().unwrap();
+	assert_eq!(request["profile"], "journal_eval");
+	assert_eq!(request["input"]["path"], "journal.jsonl");
+	assert_eq!(
+		request["input"]["digest"],
+		format!("{:x}", Sha256::digest(cell.export))
+	);
+	assert!(request.get("egress").is_none());
+	assert_eq!(
+		STANDARD
+			.decode(request["chunk"]["data"].as_str().unwrap())
+			.unwrap(),
+		cell.export
+	);
+	assert_eq!(calls.len(), 1);
+	assert_eq!(
+		calls[0].1,
+		format!("/v2/journal-eval/sessions/{}/query", cell.session)
+	);
+}
+
 /// Answers `awaiting_files` until the last chunk, then `running`.
 struct Chunked(Mutex<Vec<Value>>);
 
@@ -95,6 +162,48 @@ fn output_is_bounded_at_a_utf8_boundary_and_requires_a_frozen_kernel() {
 	let mut plain = failed;
 	plain["error"] = json!("bad expression");
 	assert_eq!(output(&plain, 100).unwrap(), result);
+}
+
+struct Refuses(ExecutionPodErrorCode);
+
+#[async_trait]
+impl RunnerTransport for Refuses {
+	async fn request(
+		&self,
+		_: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+		_: Option<&Value>,
+	) -> Result<Value> {
+		Err(Error::Runner(Box::new(
+			crate::ports::capabilities::execution_pod::RunnerRefusal {
+				code: self.0.clone(),
+				message: "refused".into(),
+				call: None,
+			},
+		)))
+	}
+}
+
+/// Only a missing session counts as stopped. A missing route means another
+/// Runner version, which may still run the kernel.
+#[tokio::test]
+async fn only_a_session_the_runner_does_not_know_counts_as_stopped() {
+	let record = json!({"run":Uuid::from_u128(1),"runner_instance":Uuid::from_u128(2)});
+	let refused = async |code| {
+		let runner = Refuses(code);
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| stop(outside, &runner, Uuid::from_u128(3), &record).await,
+		))
+		.await
+	};
+	let unknown = refused(ExecutionPodErrorCode::OperationNotFound).await;
+	assert!(unknown.unwrap());
+	let error = refused(ExecutionPodErrorCode::RouteNotFound)
+		.await
+		.unwrap_err();
+	assert!(!lost(&error), "{error:?}");
 }
 
 struct Replies(Value);

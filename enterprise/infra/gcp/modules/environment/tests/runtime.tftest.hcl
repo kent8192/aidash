@@ -146,6 +146,31 @@ run "running_pool_and_workload_identities" {
   }
 }
 
+run "stopped_pool_scales_to_zero" {
+  command = plan
+  variables {
+    environment_id = "develop"
+    hostname       = "develop.aidash.run"
+    environment = {
+      kind         = "develop"
+      incarnation  = "cccccccccccc"
+      running      = false
+      spot         = false
+      nodes        = 2
+      machine_type = "n2-standard-8"
+    }
+  }
+  assert {
+    condition = (
+      google_container_node_pool.environment.name == "aidash-develop-cccccccccccc" &&
+      google_container_node_pool.environment.node_count == 0 &&
+      !google_container_node_pool.environment.node_config[0].spot &&
+      google_container_node_pool.environment.node_config[0].machine_type == "n2-standard-8"
+    )
+    error_message = "Stopping keeps the pool definition but runs no node."
+  }
+}
+
 run "preview_has_its_own_namespace_and_prefix" {
   command = plan
   variables {

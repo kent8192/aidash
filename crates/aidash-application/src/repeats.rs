@@ -172,6 +172,42 @@ mod tests {
 	}
 
 	#[test]
+	fn distinct_subjects_each_log_once() {
+		let mut repeats = Repeats::new();
+		let now = Instant::now();
+
+		assert_eq!(repeats.failed("checkpoints", "task-a", now), Report::First);
+		assert_eq!(repeats.failed("checkpoints", "task-b", now), Report::First);
+		assert_eq!(repeats.failed("cleanup", "task-a", now), Report::First);
+	}
+
+	#[test]
+	fn a_quiet_key_is_forgotten_and_logs_in_full_again() {
+		let mut repeats = Repeats::new();
+		let start = Instant::now();
+		repeats.failed("checkpoints", "task-a", start);
+
+		let again = repeats.failed("checkpoints", "task-a", start + FORGET_AFTER);
+
+		assert_eq!(again, Report::First);
+	}
+
+	#[test]
+	fn success_forgets_only_its_own_stage() {
+		let mut repeats = Repeats::new();
+		let now = Instant::now();
+		repeats.failed("checkpoints", "task-a", now);
+		repeats.failed("checkpoints", "task-a", now);
+		repeats.failed("cleanup", "task-a", now);
+
+		let recovered = repeats.succeeded("checkpoints");
+
+		assert_eq!(recovered, Some(2));
+		assert_eq!(repeats.succeeded("checkpoints"), None);
+		assert_eq!(repeats.failed("cleanup", "task-a", now), Report::Quiet);
+	}
+
+	#[test]
 	fn the_oldest_key_makes_room_when_full() {
 		let mut repeats = Repeats::new();
 		let start = Instant::now();

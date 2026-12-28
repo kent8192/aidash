@@ -282,6 +282,54 @@ async fn port_reservation_survives_concurrent_handover_and_process_restarts(
 	b.cleanup().await;
 }
 
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::occupied_port(false, "HTTP listener bind")]
+#[case::wrong_listener(true, "inherited HTTP listener")]
+#[tokio::test]
+async fn child_listener_conflicts_fail_with_endpoint_diagnostics(
+	#[future(awt)] handover_nodes: HandoverNodes,
+	#[case] wrong_listener: bool,
+	#[case] diagnostic: &str,
+	#[from(process_directory)] directory: Arc<TempDir>,
+) {
+	let HandoverNodes {
+		nodes: [mut a, mut b],
+		_environment,
+	} = handover_nodes;
+	a.stop().await;
+	b.stop().await;
+	let mut server = Server::start_with_listener(
+		&a,
+		None,
+		wrong_listener.then(|| b.reservation.as_deref().unwrap()),
+		directory,
+	);
+	let status = tokio::time::timeout(WallDuration::from_secs(60), async {
+		loop {
+			if let Some(status) = server.process.try_wait().unwrap() {
+				break status;
+			}
+			tokio::time::sleep(WallDuration::from_millis(25)).await;
+		}
+	})
+	.await
+	.unwrap_or_else(|_| panic!("conflicting child did not exit: {}", server.log()));
+	assert!(!status.success(), "a listener conflict must fail startup");
+	let log = server.log();
+	assert!(log.contains(diagnostic), "{log}");
+	assert!(log.contains(&a.listen.to_string()), "{log}");
+	if wrong_listener {
+		assert!(log.contains(&b.listen.to_string()), "{log}");
+		assert!(log.contains("expected"), "{log}");
+	} else {
+		assert!(log.contains("Address already in use"), "{log}");
+	}
+	drop(server);
+	a.cleanup().await;
+	b.cleanup().await;
+}
+
 // Submission has no real-process cut: no Deployment Administrator route
 // submits anymore and new cross-Deployment Subject submissions are suspended
 // (#484), so the host submits in this process and server A's coordinator

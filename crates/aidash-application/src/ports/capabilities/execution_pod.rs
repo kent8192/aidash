@@ -585,6 +585,38 @@ pub trait ExecutionPodRuntime: Send + Sync {
 mod tests {
 	use super::*;
 	#[test]
+	fn pod_receipt_preserves_image_change_and_defaults_for_older_runners() {
+		for (wire, expected) in [
+			(
+				r#"{"protocol":"aidash-runner/2","pod":"p","claim":"c","image_changed":true}"#,
+				true,
+			),
+			(
+				r#"{"protocol":"aidash-runner/2","pod":"p","claim":"c"}"#,
+				false,
+			),
+		] {
+			let receipt: PodReceipt = serde_json::from_str(wire).unwrap();
+			assert_eq!(receipt.image_changed, expected);
+		}
+	}
+	#[test]
+	fn a_coded_refusal_waits_only_as_long_as_its_cause_can_end() {
+		use ExecutionPodErrorCode as Code;
+		assert_eq!(
+			Code::RequestTooLarge.wait_class(),
+			WaitClass::Agent(RunnerAnswer::InvalidRequest)
+		);
+		for code in [
+			Code::RouteNotFound,
+			Code::OperationNotFound,
+			Code::OperationConflict,
+			Code::InputChanged,
+		] {
+			assert_eq!(code.wait_class(), WaitClass::NeedsPerson, "{code}");
+		}
+	}
+	#[test]
 	fn remote_error_codes_preserve_known_and_future_values() {
 		assert_eq!(
 			ExecutionPodErrorCode::from("termination_unconfirmed"),
@@ -635,11 +667,30 @@ mod tests {
 			ExecutionPodErrorCode::Unknown("future_code".into())
 		);
 	}
+	#[test]
+	fn command_result_carries_adopted_background_operation() {
+		let result: CommandResult = serde_json::from_value(serde_json::json!({
+			"operation_id":"op", "status":"completed", "left_running":"op.left"
+		}))
+		.unwrap();
+		assert_eq!(result.left_running.as_deref(), Some("op.left"));
+		assert_eq!(
+			serde_json::to_value(result).unwrap()["left_running"],
+			"op.left"
+		);
+	}
+	#[test]
+	fn interrupted_command_preserves_unknown_outcome_and_binary_output() {
+		let result: CommandResult = serde_json::from_str(r#"{"operation_id":"op","status":"interrupted","outcome":"unknown","stdout":"AP8=","error_code":"command_interrupted","message":"node died"}"#).unwrap();
+		assert_eq!(result.outcome.as_deref(), Some("unknown"));
+		assert_eq!(result.stdout.as_deref(), Some("AP8="));
+		assert_eq!(result.error_code.as_deref(), Some("command_interrupted"));
+	}
 }
 
 #[cfg(test)]
 mod egress_credential_tests {
-	use super::EgressCredential;
+	use super::{EgressCredential, ExecutionPodErrorCode};
 
 	#[test]
 	fn process_credential_uses_the_wire_name_and_is_redacted() {
@@ -651,5 +702,20 @@ mod egress_credential_tests {
 		let value = serde_json::to_value(&request).unwrap();
 		assert_eq!(value["proxy_credential"], "canary");
 		assert!(!format!("{request:?}").contains("canary"));
+	}
+
+	#[test]
+	fn runner_refusal_codes_round_trip_through_the_protocol() {
+		let source =
+			include_str!("../../../../../runner/crates/aidash-runner/src/execution_pod.rs");
+		let pattern = regex::Regex::new(r#"\bfail\(\s*"([a-z_0-9]+)""#).unwrap();
+		let mut codes = pattern.captures_iter(source).peekable();
+		assert!(codes.peek().is_some());
+		for capture in codes {
+			let wire = &capture[1];
+			let code = ExecutionPodErrorCode::from(wire);
+			assert!(!matches!(code, ExecutionPodErrorCode::Unknown(_)), "{wire}");
+			assert_eq!(code.as_str(), wire);
+		}
 	}
 }

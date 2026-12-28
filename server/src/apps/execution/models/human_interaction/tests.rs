@@ -5,7 +5,7 @@ use crate::apps::execution::models::{
 };
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
 use crate::database::fixture::PoolFixture as _;
-use crate::store::Store;
+use crate::store::{Store, ThreadInsert};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::coordination::team::TeamToolRefusal;
 use aidash_domain::{
@@ -348,6 +348,137 @@ async fn pending_information_questions_transfer_with_identity_and_deadline(
 		.unwrap();
 	assert_eq!(answered.run_id, to_run.id);
 	assert_eq!(answered.response, Some(json!({"answer": "Markdown"})));
+}
+
+#[rstest]
+#[tokio::test]
+async fn addressed_participant_question_keeps_conducted_card_thread_across_members(
+	#[future] database: DatabaseFixture,
+) {
+	let (_database, store, scope) = setup_store(database.await).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let card = store.create_thread(&scope, "alice", "Card").await.unwrap();
+	let (member_a, member_b) = {
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(card.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("conducted"), true)
+					.and_where(Expr::col("id").eq(Expr::value(card.id)));
+			},
+		)
+		.await
+		.unwrap();
+		let space = crate::apps::workspaces::repositories::scratch::default_space_id(
+			&mut *tx,
+			"acme",
+			node.as_str(),
+		)
+		.await
+		.unwrap();
+		let member_a = store
+			.create_thread_in(
+				&mut tx,
+				ThreadInsert {
+					card_thread_id: Some(card.id),
+					id: Uuid::new_v4(),
+					tenant: "acme",
+					node: &node,
+					title: "Member A",
+					scratch_space_id: space,
+					created_by: "alice",
+					completion_review: None,
+				},
+			)
+			.await
+			.unwrap();
+		let member_b = store
+			.create_thread_in(
+				&mut tx,
+				ThreadInsert {
+					card_thread_id: Some(card.id),
+					id: Uuid::new_v4(),
+					tenant: "acme",
+					node: &node,
+					title: "Member B",
+					scratch_space_id: space,
+					created_by: "alice",
+					completion_review: None,
+				},
+			)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		(member_a, member_b)
+	};
+	let task_a = store
+		.create_task(&scope, member_a.id, &new_task("Task A"), "alice", None)
+		.await
+		.unwrap();
+	let task_b = store
+		.create_task(&scope, member_b.id, &new_task("Task B"), "alice", None)
+		.await
+		.unwrap();
+	let from_run = insert_run(
+		&store,
+		&scope,
+		&local_run_record(
+			&store,
+			member_a.id,
+			task_a.id,
+			&RunState::Ready(ReadyState {}),
+			&RecoveryState::default(),
+			&Context::default(),
+		),
+	)
+	.await;
+	let to_run = insert_run(
+		&store,
+		&scope,
+		&local_run_record(
+			&store,
+			member_b.id,
+			task_b.id,
+			&RunState::Ready(ReadyState {}),
+			&RecoveryState::default(),
+			&Context::default(),
+		),
+	)
+	.await;
+
+	let mut tx = store
+		.pool
+		.begin(&scope)
+		.await
+		.unwrap()
+		.into_executor()
+		.await
+		.unwrap();
+	let (addressed, _) = HumanRequest::admit(
+		tx.as_mut(),
+		card.id,
+		from_run.id,
+		"QUESTION",
+		"Review chapter 3?",
+		"addressed-q",
+		Some("bob"),
+	)
+	.await
+	.unwrap();
+	HumanRequest::transfer_questions(tx.as_mut(), from_run.id, to_run.id)
+		.await
+		.unwrap();
+	let saved = load_request(tx.as_mut(), addressed.id).await;
+	tx.commit().await.unwrap();
+
+	assert_eq!(saved.run_id(), to_run.id);
+	assert_eq!(saved.thread_id, card.id);
+	assert_eq!(saved.participant_recipient.as_deref(), Some("bob"));
 }
 
 #[rstest]

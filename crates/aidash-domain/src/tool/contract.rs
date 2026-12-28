@@ -1104,8 +1104,56 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 
 #[cfg(test)]
 mod tests {
-	use super::*;
 	use crate::tool::ALL_BUILTINS;
+	#[test]
+	fn browser_tools_are_sandboxed_builtins_with_human_handover() {
+		for name in crate::browser::FORWARDED_TOOLS
+			.iter()
+			.chain([&crate::browser::HANDOVER_TOOL])
+		{
+			assert!(ALL_BUILTINS.contains(name), "{name}");
+			let contract = super::builtin_contract(name).unwrap();
+			assert_eq!(contract.reach, ToolReach::Never, "{name}");
+			assert_eq!(
+				contract.authorization.core,
+				Some(CorePermission::Shell),
+				"{name}"
+			);
+			assert_eq!(
+				crate::tool::providers::core_provider(name),
+				Some(crate::browser::PROVIDER)
+			);
+			assert_eq!(
+				crate::tool::providers::tier(name),
+				Some(crate::tool::providers::ToolTier::Sandboxed)
+			);
+			assert!(crate::tool::providers::requires_runner(name));
+			assert_eq!(
+				contract.behavior.continuation == Continuation::Human,
+				*name == crate::browser::HANDOVER_TOOL,
+				"{name}"
+			);
+		}
+		assert_eq!(
+			ALL_BUILTINS
+				.iter()
+				.filter(|name| crate::browser::is_browser_tool(name))
+				.count(),
+			crate::browser::FORWARDED_TOOLS.len() + 1
+		);
+		assert!(super::builtin_contract("browser_evaluate").is_none());
+	}
+	#[test]
+	fn command_calls_declare_an_operation_continuation() {
+		for name in ["shell", "shell_poll", "code_interpreter", "python_poll"] {
+			let contract = super::builtin_contract(name).unwrap();
+			assert_eq!(
+				serde_json::to_value(contract.behavior.continuation).unwrap(),
+				"Operation"
+			);
+		}
+	}
+	use super::*;
 	#[test]
 	fn native_memory_contracts_require_explicit_policy_and_stay_at_home() {
 		let mut config: AgentConfig = serde_json::from_value(serde_json::json!({
@@ -1165,6 +1213,96 @@ mod tests {
 			);
 		}
 		assert!(builtin_contract("memory_write").is_none());
+	}
+	#[test]
+	fn schedule_changes_need_a_tool_call_approval_and_stay_at_home() {
+		for (name, approval, effect) in [
+			(
+				"duty_create",
+				true,
+				ToolEffect::Unsafe(Settles::Reading(BuiltinTool::DutyList)),
+			),
+			(
+				"duty_update",
+				true,
+				ToolEffect::Unsafe(Settles::Reading(BuiltinTool::DutyList)),
+			),
+			(
+				"duty_delete",
+				true,
+				ToolEffect::Unsafe(Settles::Reading(BuiltinTool::DutyList)),
+			),
+			("duty_list", false, ToolEffect::ReadOnly),
+		] {
+			let contract = builtin_contract(name).unwrap();
+			assert_eq!(contract.behavior.tool_call_approval, approval, "{name}");
+			assert_eq!(contract.behavior.effect, effect, "{name}");
+			assert!(!contract.behavior.read_only_operation, "{name}");
+			assert_eq!(contract.reach, ToolReach::Never, "{name}");
+			assert_eq!(contract.disclosure, DisclosureBoundary::Home);
+			assert_eq!(
+				crate::tool::providers::core_provider(name),
+				Some("core.duties@1")
+			);
+		}
+	}
+	#[test]
+	fn node_tools_need_a_tool_call_approval_and_release_the_run_lease() {
+		for name in ["node_create", "node_delete"] {
+			// Act
+			let contract = builtin_contract(name).unwrap();
+			// Assert
+			assert!(contract.behavior.tool_call_approval, "{name}");
+			assert!(contract.behavior.authority_change, "{name}");
+			assert_eq!(
+				contract.behavior.effect,
+				ToolEffect::Unsafe(Settles::Person),
+				"{name}"
+			);
+			assert_eq!(contract.reach, ToolReach::Never, "{name}");
+			assert_eq!(contract.disclosure, DisclosureBoundary::Home);
+			assert_eq!(
+				crate::tool::providers::core_provider(name),
+				Some("core.nodes@1")
+			);
+			let encoded = serde_json::to_value(&contract).unwrap();
+			assert_eq!(encoded["behavior"]["authority_change"], true, "{name}");
+		}
+		// Every other contract keeps its pinned digest: the flag is omitted.
+		let encoded = serde_json::to_value(builtin_contract("duty_create").unwrap()).unwrap();
+		assert!(encoded["behavior"].get("authority_change").is_none());
+	}
+
+	#[test]
+	fn a_node_event_leaves_the_node_only_with_the_persons_approval() {
+		let contract = builtin_contract("duty_notify").unwrap();
+		assert!(contract.behavior.tool_call_approval);
+		assert_eq!(
+			contract.behavior.effect,
+			ToolEffect::Unsafe(Settles::Person)
+		);
+		assert_eq!(contract.disclosure, DisclosureBoundary::External);
+		// A Run that arrived through Federation never sends one.
+		assert_eq!(contract.reach, ToolReach::Never);
+		assert_eq!(
+			crate::tool::providers::core_provider("duty_notify"),
+			Some("core.duties@1")
+		);
+	}
+	#[test]
+	fn task_outcome_declares_its_own_task_and_names_no_resource() {
+		let contract = builtin_contract("task_outcome").expect("declared builtin");
+		assert_eq!(contract.reach, ToolReach::Run);
+		assert_eq!(
+			contract.behavior.effect,
+			ToolEffect::Idempotent(Settles::Record)
+		);
+		assert_eq!(contract.authorization.flag, None);
+		assert!(contract.authorization.requirements.is_empty());
+		assert_eq!(
+			crate::tool::providers::core_provider("task_outcome"),
+			Some("core.threads@1")
+		);
 	}
 
 	#[test]
@@ -1363,6 +1501,113 @@ mod tests {
 		assert!(!ToolReach::Run.listable() && !ToolReach::Never.listable());
 	}
 	#[test]
+	fn modes_are_explicit_sets() {
+		let names = [
+			"task_create",
+			"task_assign",
+			"task_delegate",
+			"deliverable_note",
+			"workspace_message",
+			"memory_amend",
+			"memory_list",
+			"memory_grep",
+			"memory_read",
+			"human_request",
+			"agent_discover",
+			"workspace_read",
+			"workspace_observe",
+			"workspace_wait",
+			"file_read",
+			"file_search",
+			"shell",
+			"shell_poll",
+			"shell_cancel",
+			"code_interpreter",
+			"python_poll",
+			"python_cancel",
+			"apply_patch",
+			"file_share",
+			"outbound_get",
+			"capability_search",
+			"capability_describe",
+			"capability_load",
+			"skill_asset_read",
+		];
+		let selected = |predicate: fn(&ToolContract) -> bool| {
+			names
+				.iter()
+				.copied()
+				.filter(|name| predicate(&builtin_contract(name).unwrap()))
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(
+			selected(|c| c.behavior.permits(ToolUseMode::MessageCatchUp)),
+			["workspace_read"]
+		);
+		assert_eq!(
+			selected(|c| c.behavior.permits(ToolUseMode::MediaPending)),
+			[
+				"workspace_read",
+				"workspace_observe",
+				"file_read",
+				"file_search",
+				"capability_search",
+				"capability_describe",
+				"skill_asset_read"
+			]
+		);
+		assert!(
+			!builtin_contract("agent_discover")
+				.unwrap()
+				.behavior
+				.media_pending
+		);
+		assert_eq!(
+			builtin_contract("outbound_get").unwrap().disclosure,
+			DisclosureBoundary::External
+		);
+		assert_eq!(
+			selected(|c| c.behavior.exposure_update),
+			["capability_load"]
+		);
+		for name in [
+			"capability_search",
+			"capability_describe",
+			"capability_load",
+		] {
+			let contract = builtin_contract(name).unwrap();
+			assert_eq!(contract.disclosure, DisclosureBoundary::Local);
+			assert_eq!(contract.authorization.flag, None);
+			assert_eq!(contract.authorization.core, None);
+			assert!(contract.authorization.requirements.is_empty());
+			assert_eq!(
+				contract.behavior.effect,
+				if contract.behavior.exposure_update {
+					ToolEffect::Idempotent(Settles::Record)
+				} else {
+					ToolEffect::ReadOnly
+				}
+			);
+		}
+		assert_eq!(
+			selected(|c| c.behavior.fitting == Some(ResultFitting::CapabilityDescription)),
+			["capability_describe"]
+		);
+		assert_eq!(
+			selected(|c| c.behavior.fitting == Some(ResultFitting::CapabilitySearch)),
+			["capability_search"]
+		);
+		let asset = builtin_contract("skill_asset_read").unwrap();
+		assert_eq!(asset.behavior.effect, ToolEffect::ReadOnly);
+		assert_eq!(asset.disclosure, DisclosureBoundary::Local);
+		assert_eq!(asset.authorization.core, Some(CorePermission::Skills));
+		assert_eq!(asset.behavior.fitting, Some(ResultFitting::SkillAsset));
+		assert_eq!(
+			asset.authorization.requirements,
+			[AuthorizationRequirement::ConfiguredSkill]
+		);
+	}
+	#[test]
 	fn existing_builtin_contracts_serialize_without_exposure_fields() {
 		// Every pinned `provider_contract_digest` hashes this exact behavior shape.
 		let legacy_keys = [
@@ -1436,6 +1681,35 @@ mod tests {
 		assert_eq!(encoded["behavior"]["exposure_update"], true);
 	}
 	#[test]
+	fn subnode_model_media_keeps_the_area_needed_for_authorization() {
+		let file = uuid::Uuid::new_v4();
+		let thread = uuid::Uuid::new_v4();
+		let area = uuid::Uuid::new_v4();
+		let input = serde_json::json!({"file_id":file,"expected_digest":"sha256:fixture","representation":"model_input","thread_id":thread,"area_id":area});
+		let output = serde_json::json!({"status":"completed","metadata":{"file_id":file}});
+		let selected = builtin_contract("file_read")
+			.unwrap()
+			.behavior
+			.model_media_selection(&input, &output)
+			.unwrap()
+			.unwrap();
+		assert_eq!(
+			serde_json::to_value(selected).unwrap(),
+			serde_json::json!({"file_id":file,"expected_digest":"sha256:fixture","thread_id":thread,"area_id":area})
+		);
+		let old_input = serde_json::json!({"file_id":file,"expected_digest":"sha256:fixture","representation":"model_input"});
+		let old = builtin_contract("file_read")
+			.unwrap()
+			.behavior
+			.model_media_selection(&old_input, &output)
+			.unwrap()
+			.unwrap();
+		assert_eq!(
+			serde_json::to_value(old).unwrap(),
+			serde_json::json!({"file_id":file,"expected_digest":"sha256:fixture"})
+		);
+	}
+	#[test]
 	fn admitted_builtin_digests_stay_unchanged() {
 		// Admitted Runs pin `provider_contract_digest` over these bytes.
 		let contract = builtin_contract("workspace_read")
@@ -1450,6 +1724,51 @@ mod tests {
 		assert_eq!(
 			crate::registry::rules::digest(&serde_json::to_value(&contract).unwrap()),
 			PINNED_THREAD_READ_DIGEST
+		);
+	}
+	#[test]
+	fn admitted_thread_reader_descriptor_keeps_its_original_contract() {
+		let identity =
+			crate::registry::bindings::QualifiedRef::builtin("aidash://node", "workspace_read");
+		let descriptor =
+			crate::tool::providers::core_descriptor("aidash://node", "workspace_read").unwrap();
+		let old_contract = descriptor
+			.declared_contract(crate::registry::bindings::QualifiedRef {
+				version: "1.0.0".into(),
+				..identity.clone()
+			})
+			.unwrap();
+		assert!(!old_contract.behavior.yields_model_media);
+		let current = descriptor
+			.declared_contract(crate::registry::bindings::QualifiedRef {
+				version: "1.1.0".into(),
+				..identity
+			})
+			.unwrap();
+		assert!(current.behavior.yields_model_media);
+		let mut old = current.clone();
+		old.behavior.yields_model_media = false;
+		assert_eq!(current.pinned(&old.digest().unwrap()).unwrap(), Some(old));
+	}
+	#[test]
+	fn scratch_image_selection_preserves_the_read_path_and_digest() {
+		let behavior = builtin_contract("file_read").unwrap().behavior;
+		let input = serde_json::json!({"representation":"model_input", "path":"shared/chart.png", "expected_digest":"abc"});
+		let mut output = serde_json::json!({
+			"status":"completed",
+			"metadata":{"scratch_path":"shared/chart.png", "digest":"abc"},
+			"selection":{"scratch_path":"shared/chart.png", "expected_digest":"abc"},
+		});
+		assert!(matches!(
+			behavior.model_media_selection(&input, &output).unwrap(),
+			Some(crate::media::ModelMedia::ScratchImage(_))
+		));
+		output["selection"]["scratch_path"] = serde_json::json!("other.png");
+		assert!(
+			behavior
+				.model_media_selection(&input, &output)
+				.unwrap()
+				.is_none()
 		);
 	}
 	#[test]
@@ -1516,7 +1835,80 @@ mod tests {
 			assert_eq!(contract.authorization, ToolAuthorization::none());
 		}
 	}
+	#[test]
+	fn a_read_only_plugin_tool_differs_from_a_normal_one_in_its_approval_gate_only() {
+		let normal = ToolContract::agent_plugin(plugin_tool(), false);
+		let mut read_only = ToolContract::agent_plugin(plugin_tool(), true);
 
+		assert_ne!(normal.digest().unwrap(), read_only.digest().unwrap());
+		assert!(normal.behavior.tool_call_approval);
+		assert!(!read_only.behavior.tool_call_approval);
+		assert!(read_only.behavior.read_only_operation);
+		read_only.behavior.tool_call_approval = true;
+		read_only.behavior.read_only_operation = false;
+		assert_eq!(normal, read_only);
+	}
+
+	#[test]
+	fn attachment_copy_is_a_write_operation() {
+		let contract = builtin_contract("attachment_copy").unwrap();
+		assert_eq!(
+			contract.behavior.effect,
+			ToolEffect::Idempotent(Settles::Reading(BuiltinTool::FileRead))
+		);
+		assert!(!contract.behavior.read_only_operation);
+	}
+	#[test]
+	fn a_plugin_tool_behaves_like_a_registry_mcp_tool_apart_from_identity_and_exposure() {
+		let registry = ToolContract::registry(
+			EntityRef {
+				id: "tool".into(),
+				version: "1".into(),
+			},
+			&ToolConfig::Mcp {
+				secret: None,
+				endpoint: "https://example.invalid".into(),
+				tool_name: "search".into(),
+				replay: "unsafe".into(),
+				idempotency_argument: None,
+				scopes: None,
+				secret_owner: Default::default(),
+			},
+		);
+		let plugin = ToolContract::agent_plugin(plugin_tool(), false);
+
+		assert_eq!(plugin.behavior, registry.behavior);
+		assert_eq!(plugin.authorization, registry.authorization);
+		assert_eq!(plugin.disclosure, registry.disclosure);
+		assert_eq!(registry.reach, ToolReach::ExternalServices);
+		assert_eq!(plugin.reach, ToolReach::Never);
+	}
+	#[test]
+	fn only_a_tenants_http_or_mcp_tool_passes_the_tool_call_gate() {
+		let reference = EntityRef {
+			id: "tool".into(),
+			version: "1".into(),
+		};
+		for config in [
+			ToolConfig::Agent {
+				node_id: "node".into(),
+				agent: reference.clone(),
+			},
+			ToolConfig::Native {
+				operation: "http_get".into(),
+				allowed_hosts: vec![],
+			},
+		] {
+			let contract = ToolContract::registry(reference.clone(), &config);
+			assert!(!contract.behavior.tenant_tool_call());
+		}
+		assert!(
+			!builtin_contract("human_request")
+				.unwrap()
+				.behavior
+				.tenant_tool_call()
+		);
+	}
 	const PINNED_THREAD_READ_DIGEST: &str =
 		"sha256:5ba171e3a421d6ff3f7d254e152b1efbc019e936f77d65e7fc140197b5f66465";
 	#[test]

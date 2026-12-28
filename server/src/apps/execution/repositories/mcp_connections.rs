@@ -690,3 +690,14 @@ impl PluginSessions for Sessions {
 		self.stdio.clone()
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::SessionMemory;
+
+	#[test]
+	fn mcp_session_memory_sampler_starts_without_a_tokio_runtime() {
+		let initialize = std::thread::spawn(SessionMemory::start);
+		assert!(initialize.join().is_ok());
+	}
+}

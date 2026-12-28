@@ -2167,6 +2167,82 @@ mod tests {
 	}
 
 	#[test]
+	fn a_legacy_delivery_is_linked_by_its_keys_never_by_its_content() {
+		// Arrange: the phase-1 writer keys the notice and the Thread post by the
+		// asker's operation, and the request ID is derived from the same pair.
+		let asker = Uuid::new_v4();
+		let run = Uuid::new_v4();
+		let link = Uuid::new_v4();
+		let message = Uuid::new_v4();
+		let exec = sample_exec("i", "a", Uuid::new_v4(), "b", "unused");
+		let mut req = exec.open_requests[0].clone();
+		req.request_id = aidash_domain::topology::team::ask_request_id(asker, "op:7");
+		let notice = format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:op:7:0");
+		let post = Message::keyed_id(link, &format!("wq-ask-post:op:7:{link}"));
+		let source = |key: &str, askers: &[Uuid], link| {
+			legacy_source(key, message, "q", "i", &req, run, askers, link)
+		};
+
+		// Act + Assert: the initial notice names the original post.
+		assert_eq!(source(&notice, &[asker], Some(link)), Some(post));
+		// Another asker's operation, a missing link or a structured key never links.
+		assert_eq!(source(&notice, &[Uuid::new_v4()], Some(link)), None);
+		assert_eq!(source(&notice, &[asker], None), None);
+		assert_eq!(
+			source(
+				&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:v2:{{}}"),
+				&[asker],
+				Some(link)
+			),
+			None
+		);
+		assert_eq!(
+			source(
+				&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:op:7:x"),
+				&[asker],
+				Some(link)
+			),
+			None
+		);
+		// A legacy redelivery to this Run carries the original post as its message.
+		let redelivered = redeliver_key("q", "i", &req.request_id, run);
+		assert_eq!(source(&redelivered, &[], None), Some(message));
+		let other_run = redeliver_key("q", "i", &req.request_id, Uuid::new_v4());
+		assert_eq!(source(&other_run, &[asker], Some(link)), None);
+		// A reminder never establishes delivery.
+		assert_eq!(
+			source(&reminder_key(run, &req.request_id), &[asker], Some(link)),
+			None
+		);
+	}
+	#[test]
+	fn delivery_uses_the_input_record_across_restarts_and_ignores_reminders() {
+		let task = Uuid::new_v4();
+		let msg = Uuid::new_v4();
+		let exec = sample_exec("i", "a", Uuid::new_v4(), "b", "key");
+		let req = &exec.open_requests[0];
+		let mut proof = DeliveryProof {
+			legacy: true,
+			..Default::default()
+		};
+		assert_eq!(proof.status(), EvidenceStatus::Unverifiable);
+		assert_eq!(proof.source(), None);
+		let mut delivery = AskDelivery::initial("q", "i", "key", "b", task, msg);
+		let stored: AskDelivery =
+			serde_json::from_value(serde_json::to_value(&delivery).unwrap()).unwrap();
+		proof.observe(&stored, false, "q", "i", req, task);
+		assert_eq!(proof.source(), Some(msg));
+		delivery.delivery_kind = DeliveryKind::Reminder;
+		proof.observe(&delivery, true, "q", "i", req, task);
+		assert!(!proof.received);
+		delivery.delivery_kind = DeliveryKind::Redeliver;
+		proof.observe(&delivery, true, "q", "i", req, task);
+		assert_eq!(proof.status(), EvidenceStatus::Verified);
+		delivery.source = Some(Uuid::new_v4());
+		proof.observe(&delivery, true, "q", "i", req, task);
+		assert_eq!(proof.source(), None);
+	}
+	#[test]
 	fn two_asks_answer_one_and_finish_with_unaffected_sibling() {
 		let card = Uuid::new_v4();
 		let expert_task = Uuid::new_v4();
@@ -2332,6 +2408,117 @@ mod tests {
 		assert_eq!(recoveries[0].seat, "ocr-expert");
 		assert_eq!(recoveries[0].request_id, "req-2");
 		assert_eq!(recoveries[0].ended_run, Some(expert_run));
+	}
+
+	#[test]
+	fn multiple_unanswered_requests_surface_individually_without_cross_broadcast() {
+		let card = Uuid::new_v4();
+		let expert_task = Uuid::new_v4();
+		let expert_run = Uuid::new_v4();
+		let ended = SeatLiveness::Ended {
+			task_id: Some(expert_task),
+			run_id: Some(expert_run),
+			phase: Some("COMPLETED".into()),
+			control: Some("ACTIVE".into()),
+		};
+
+		let mut item2 = sample_exec("page-2", "reader", Uuid::new_v4(), "ocr-expert", "req-2");
+		let mut item3 = sample_exec("page-3", "reader", Uuid::new_v4(), "ocr-expert", "req-3");
+		let req_3b = OpenRequest {
+			request_id: "req-3b".into(),
+			asker: "reviewer".into(),
+			asker_task: Uuid::new_v4(),
+			target: "ocr-expert".into(),
+			thread: "expert-link-2".into(),
+			kind: OpenRequestKind::ExternalMember,
+			child_task_id: None,
+			files: None,
+		};
+		item3.participants.insert(
+			"reviewer".into(),
+			ItemParticipant {
+				name: "reviewer".into(),
+				kind: ItemParticipantKind::Agent,
+				task: req_3b.asker_task,
+				run: None,
+				status: ItemParticipantStatus::Waiting,
+				attempts: 1,
+				wait_reason: Some("Waiting".into()),
+				role_prompt: None,
+				external_agent: None,
+			},
+		);
+		item3.open_requests.push(req_3b);
+
+		// Reminding when req-2 already had a reminder only surfaces req-3 and req-3b.
+		let existing = vec![DomainRunInput {
+			seq: 1,
+			sender: "host".into(),
+			content: "already reminded".into(),
+			idempotency_key: reminder_key(expert_run, "req-2"),
+			message_id: None,
+			reference_only: false,
+			is_data: false,
+		}];
+		let remaining = select_unreminded_requests(
+			expert_run,
+			vec![
+				OpenExternalAsk {
+					card,
+					queue: "ocr".into(),
+					item_id: "page-2".into(),
+					request: item2.open_requests[0].clone(),
+					cause: None,
+				},
+				OpenExternalAsk {
+					card,
+					queue: "ocr".into(),
+					item_id: "page-3".into(),
+					request: item3.open_requests[0].clone(),
+					cause: None,
+				},
+				OpenExternalAsk {
+					card,
+					queue: "ocr".into(),
+					item_id: "page-3".into(),
+					request: item3.open_requests[1].clone(),
+					cause: None,
+				},
+			],
+			&existing,
+		);
+		let reminded_ids: BTreeSet<_> = remaining
+			.iter()
+			.map(|item| item.request.request_id.as_str())
+			.collect();
+		assert_eq!(reminded_ids, BTreeSet::from(["req-3", "req-3b"]));
+
+		let request = item2.open_requests[0].clone();
+		let (_, wake2) =
+			apply_ended_expert_to_exec(card, "ocr", "page-2", &mut item2, &request, &ended);
+		let request = item3.open_requests[0].clone();
+		let (_, wake3a) =
+			apply_ended_expert_to_exec(card, "ocr", "page-3", &mut item3, &request, &ended);
+		let request = item3.open_requests[1].clone();
+		let (_, wake3b) =
+			apply_ended_expert_to_exec(card, "ocr", "page-3", &mut item3, &request, &ended);
+		let wake_keys: BTreeSet<_> = [wake2, wake3a, wake3b]
+			.into_iter()
+			.flatten()
+			.map(|w| w.key)
+			.collect();
+		assert_eq!(wake_keys.len(), 3);
+
+		let mut runtime = teams::Runtime::default();
+		runtime.queues.insert(
+			"ocr".into(),
+			sample_queue_runtime(vec![("page-2", item2), ("page-3", item3)]),
+		);
+		let mut liveness = BTreeMap::new();
+		liveness.insert("ocr-expert".into(), ended);
+		let recoveries = collect_recoveries_from_runtime(&runtime, None, card, &liveness);
+		let ids: BTreeSet<_> = recoveries.iter().map(|r| r.request_id.as_str()).collect();
+		assert_eq!(ids, BTreeSet::from(["req-2", "req-3", "req-3b"]));
 	}
 
 	#[test]

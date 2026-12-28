@@ -9,7 +9,9 @@
 use super::super::super::{
 	PlacementWait, SpaceAncestor, cluster, events,
 	fold::Files,
-	inspection, new_layer, stint,
+	inspection, new_layer,
+	publication::Draft,
+	stint,
 	tests::counting::{Counting, Op, unlocked_while_held},
 	view,
 };
@@ -21,7 +23,7 @@ use super::*;
 use crate::apps::{execution::models::task_pods::TaskLayer, workspaces::models::Message};
 use crate::database::test_root;
 use aidash_application::{scratch::space_base::SpaceBaseRepository as _, tenancy::TenancyScope};
-use aidash_domain::agent_result::PodNotice;
+use aidash_domain::agent_result::{Notify, PodNotice};
 use aidash_domain::{
 	deliverable::Completion,
 	scratch::{
@@ -88,6 +90,9 @@ fn every_kind(rig: &Rig) -> Vec<u8> {
 	member(&mut out, "etc/removed", b'3', b"", "");
 	finish(out)
 }
+
+/// The bytes [`every_kind`] restores, its hardlinked file counted once.
+const EVERY_KIND_BYTES: i64 = 5 + 3 + 7 + 4;
 
 /// The eligible files [`every_kind`] leaves over [`seeded`].
 fn eligible(rig: &Rig) -> Files {
@@ -379,6 +384,68 @@ async fn a_child_and_a_retry_inherit_every_kind_of_member(#[future] database: Da
 	assert_clean(&rig, &blobs, &bytes).await;
 }
 
+/// A tree shows the files as they were captured. A child of a Layer that was
+/// rebased since keeps the Space Base of that capture as its ancestor, so its
+/// own Rebase and Fold still see what changed in between.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_child_of_a_rebased_layer_keeps_the_ancestor_its_tree_was_captured_over(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let settings = roomy(&rig);
+	let captured = seed(&rig).await;
+	let (parent, layer) = running_layer(&rig).await;
+	let rest_on = async |version: Uuid, seq: i64| {
+		sqlx::query(
+			"UPDATE execution_task_layers SET base_version_id = $1, space_ancestor_id = $1, space_ancestor_seq = $2 WHERE id = $3",
+		)
+		.bind(version)
+		.bind(seq)
+		.bind(layer)
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	};
+	rest_on(captured.id, 7).await;
+	let copy = save_copy(&rig, layer, &every_kind(&rig), true).await;
+	request(&rig, layer, copy).await;
+	drain(&rig).await;
+	let tree = ready(&rig, copy).await;
+	let mut next = seeded(&rig);
+	next.insert("shared/new.txt".into(), sha(b"other"));
+	let taken = advance(&rig, next, &[b"other"]).await;
+	rest_on(taken.id, 9).await;
+
+	let child = rig.child(parent).await;
+	assert!(
+		place(&rig.store, &rig, child, &settings)
+			.await
+			.unwrap()
+			.is_ok()
+	);
+
+	let row = layer_row(&rig, child).await.unwrap();
+	assert_eq!(row.base_version_id, tree.effective_work.id);
+	assert_eq!(row.space_ancestor_id, Some(captured.id));
+	assert_eq!(row.space_ancestor_seq, Some(7));
+
+	// The Layer is back on the version of the capture, which a later Fold brought
+	// back: the files left alone are the ones that Fold published.
+	rest_on(captured.id, 11).await;
+	let child = rig.child(parent).await;
+	assert!(
+		place(&rig.store, &rig, child, &settings)
+			.await
+			.unwrap()
+			.is_ok()
+	);
+	let row = layer_row(&rig, child).await.unwrap();
+	assert_eq!(row.space_ancestor_id, Some(captured.id));
+	assert_eq!(row.space_ancestor_seq, Some(11));
+}
+
 /// A Fold publishes the eligible files and deletions of the upper and of a
 /// completed child, records what each path was read from, and names what it
 /// could not publish. What a child wrote outside the Fold Scope is kept, and
@@ -469,6 +536,118 @@ async fn a_fold_publishes_every_eligible_kind_of_member(
 			json!({"digest": null, "ctime_ns": null})
 		);
 	}
+	assert_clean(&rig, &blobs, &bytes).await;
+}
+
+/// A rebase takes in a new Space Base under an upper of every kind without
+/// touching what the upper shows, and stays pinned when the new base writes
+/// where the upper has a whiteout, an opaque directory, a symlink or a FIFO.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_rebase_respects_every_kind_of_member(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let dir = home(&rig);
+	let bytes = every_kind(&rig);
+	let (task, layer, _) = stowed_ready(&rig, &bytes).await;
+	let mut next = seeded(&rig);
+	next.insert("shared/new.txt".into(), sha(b"other"));
+	let taken = advance(&rig, next.clone(), &[b"other"]).await;
+	let (store, blobs) = counted(&rig).await;
+
+	assert_eq!(start_stint(&store, task).await, Vec::<PodNotice>::new());
+
+	let rebased = rig.rows(layer).await.layer;
+	assert_eq!(rebased.space_ancestor_id, Some(taken.id));
+	assert_eq!(files_of(&rig, rebased.base_version_id).await, next);
+	assert_eq!(
+		rebased.patch_version_id, None,
+		"the upper needs no patch over the new base"
+	);
+
+	let covered = ["gone", "fresh/other.txt", "sym", "pipe"];
+	for path in covered {
+		next.insert(format!("{dir}/{path}"), sha(b"covered"));
+	}
+	advance(&rig, next, &[b"covered"]).await;
+	let notices = start_stint(&store, task).await;
+	let [notice] = notices.as_slice() else {
+		panic!("expected one notice, got {notices:?}");
+	};
+	assert!(
+		matches!(notice, PodNotice::RebaseConflicts { .. }),
+		"{notice:?}"
+	);
+	for path in covered {
+		assert!(
+			notice
+				.notice()
+				.render()
+				.contains(&format!("{dir}/{path} (file_directory)")),
+			"{notice:?}"
+		);
+	}
+	let pinned = rig.rows(layer).await.layer;
+	assert_eq!(pinned.base_version_id, rebased.base_version_id);
+	assert_eq!(pinned.space_ancestor_id, rebased.space_ancestor_id);
+	assert_clean(&rig, &blobs, &bytes).await;
+}
+
+/// A saved copy shows its system changes, a read of it lists its work files,
+/// and its restore size is the one its tree verified: the file bytes, with a
+/// hardlinked file counted once.
+#[rstest::rstest]
+#[tokio::test]
+async fn inspection_a_stowed_read_and_restore_sizing_agree_on_every_kind_of_member(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let bytes = every_kind(&rig);
+	let (task, layer, tree) = stowed_ready(&rig, &bytes).await;
+	let (store, blobs) = counted(&rig).await;
+
+	assert_eq!(
+		system_changes(&store, &rig, task).await.unwrap(),
+		[
+			("/etc/app.conf".to_owned(), false),
+			("/etc/removed".to_owned(), true)
+		]
+	);
+	let (read_files, read) = stowed_read(&store, &rig, task).await;
+	assert_eq!(read_files, visible(&rig));
+	assert_eq!(
+		read["version"],
+		json!(tree.effective_work.id),
+		"one recorded version holds exactly these files"
+	);
+
+	let row = checkpoint(&rig, layer, tree.checkpoint).await;
+	assert_eq!(row.restore_uncompressed_bytes, Some(EVERY_KIND_BYTES));
+	let slot = rig.rows(layer).await.layer;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let source = fold::restore_source(&mut tx, &slot).await.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(
+		source,
+		fold::RestoreSource::Bytes(Some(EVERY_KIND_BYTES)),
+		"the size comes from the tree, not from the stored archive"
+	);
+	let draft = Draft::new(&store, "acme").await.unwrap();
+	assert_eq!(
+		test_root(async |outside| fold::restore_bytes(
+			outside,
+			&draft,
+			&source,
+			&Files::new(),
+			None,
+			&BTreeMap::new()
+		)
+		.await)
+		.await
+		.unwrap(),
+		Some(EVERY_KIND_BYTES)
+	);
 	assert_clean(&rig, &blobs, &bytes).await;
 }
 
@@ -858,6 +1037,31 @@ async fn a_publication_holds_no_lock_while_it_uploads(
 	assert_clean(&rig, &blobs, b"no archive").await;
 }
 
+/// An inspection of a saved copy locks nothing while the blob store is slow.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_inspection_holds_no_lock_while_it_reads(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = Arc::new(Rig::new(&db, None).await);
+	let bytes = every_kind(&rig);
+	let (task, _, _) = stowed_ready(&rig, &bytes).await;
+	let (store, blobs) = counted(&rig).await;
+	let reader = rig.clone();
+
+	let changes = unlocked_while_held(
+		&rig.store,
+		rig.space,
+		blobs.hold(Op::Read),
+		async move { system_changes(&store, &reader, task).await },
+		async {},
+	)
+	.await
+	.unwrap();
+
+	assert_eq!(changes.len(), 2);
+	assert_clean(&rig, &blobs, &bytes).await;
+}
+
 /// An inspection of a copy whose tree is not built asks for it once and is
 /// retried; one whose tree never will be fails for good.
 #[rstest::rstest]
@@ -904,6 +1108,35 @@ async fn an_inspection_waits_for_its_tree_or_fails_with_it(
 			CheckpointState::Saved.as_str()
 		);
 	}
+}
+
+/// A Task that completes before its copy's tree exists is completed all the
+/// same; the Materializer folds it once the tree is ready.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_pending_fold_settles_once_its_tree_is_ready(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	seed(&rig).await;
+	let (task, layer) = running_layer(&rig).await;
+	let bytes = every_kind(&rig);
+	let copy = save_copy(&rig, layer, &bytes, true).await;
+
+	let (id, text) = complete(&rig.store, &rig, task).await;
+	assert_eq!(text, "done");
+	assert!(rig.rows(layer).await.layer.fold_pending);
+	assert!(matches!(tree(&rig, copy).await, read::TreeStatus::Pending));
+	assert_eq!(current_files(&rig).await, seeded(&rig));
+
+	drain(&rig).await;
+
+	assert!(!rig.rows(layer).await.layer.fold_pending);
+	assert_eq!(current_files(&rig).await, eligible(&rig));
+	assert!(
+		message(&rig, id)
+			.await
+			.contains("Aidash notice [not_folded]")
+	);
 }
 
 /// A Fold whose tree will never be built ends: the Completion Message says
@@ -1063,6 +1296,81 @@ async fn a_fold_whose_files_are_gone_is_refused_and_told_to_the_parent(
 	assert_eq!(current_files(&rig).await, seeded(&rig));
 }
 
+/// A Layer that lost an earlier volume and started afresh is copied from its
+/// new one like any other, instead of being completed without its files.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_layer_that_started_afresh_after_a_loss_is_folded(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	seed(&rig).await;
+	let (task, layer) = running_layer(&rig).await;
+	sqlx::query("UPDATE execution_task_layers SET lost = true WHERE id = $1")
+		.bind(layer)
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	let (id, _) = complete(&rig.store, &rig, task).await;
+
+	let rows = rig.rows(layer).await;
+	assert!(rows.layer.fold_pending);
+	assert_eq!(
+		rows.checkpoints.len(),
+		1,
+		"a copy of the volume is asked for"
+	);
+	assert_eq!(folded(&rig, task, id).await, None);
+}
+
+/// A Layer that lost its volume and was placed again has asked for a new one.
+/// Until a sandbox mounts it there is nothing to copy, so completing then
+/// reports the loss, to its parent too.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_loss_is_told_when_the_new_volume_was_never_mounted(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	seed(&rig).await;
+	let parent = rig.task().await;
+	let child = rig.child(parent).await;
+	let (layer, _) = rig.place(child).await;
+	sqlx::query("UPDATE execution_task_layers SET lost = true WHERE id = $1")
+		.bind(layer)
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let placed = rig.rows(layer).await.layer;
+	assert!(placed.lost && placed.has_volume && placed.claim_uid.is_none());
+
+	let (child_message, _) = complete(&rig.store, &rig, child).await;
+	let (parent_message, _) = complete(&rig.store, &rig, parent).await;
+	// The child's Fold ends first; its parent's waited for it.
+	test_root(async |outside| events::folds(outside, &rig.store).await)
+		.await
+		.unwrap();
+	test_root(async |outside| events::folds(outside, &rig.store).await)
+		.await
+		.unwrap();
+
+	assert!(!rig.rows(layer).await.layer.fold_pending);
+	let result = folded(&rig, child, child_message).await;
+	assert!(
+		matches!(&result, Some(FoldResult::Refused(reason)) if reason.contains("volume vanished")),
+		"{result:?}"
+	);
+	let result = folded(&rig, parent, parent_message).await;
+	assert!(
+		matches!(
+			&result,
+			Some(FoldResult::ParticipantFailed(reason))
+				if reason.contains(&child.to_string()) && reason.contains("volume vanished")
+		),
+		"{result:?}"
+	);
+	assert_eq!(current_files(&rig).await, seeded(&rig));
+}
+
 /// A child's result that a Stint laid as a patch for a volume no sandbox has
 /// mounted yet is folded with the Task: it is written nowhere else.
 #[rstest::rstest]
@@ -1213,6 +1521,50 @@ async fn a_rebase_stays_pinned_until_its_tree_is_ready(#[future] database: Datab
 	assert_eq!(files_of(&rig, rebased.base_version_id).await, next);
 }
 
+/// A rebase whose tree will never be built stays pinned, says why at every
+/// Stint, and never asks for the same tree again.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_rebase_without_a_tree_stays_pinned_and_does_not_ask_again(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (task, layer, copy) = stowed(&rig, &every_kind(&rig), false).await;
+	let before = rig.rows(layer).await.layer;
+	let mut next = seeded(&rig);
+	next.insert("shared/new.txt".into(), sha(b"other"));
+	advance(&rig, next, &[b"other"]).await;
+	assert_eq!(start_stint(&rig.store, task).await, [PodNotice::TreePin]);
+	drain(&rig).await;
+	let failed = checkpoint(&rig, layer, copy).await;
+	assert_eq!(
+		failed.materialization_state,
+		MaterializationState::Failed.as_str()
+	);
+
+	for _ in 0..2 {
+		let notices = start_stint(&rig.store, task).await;
+		let [notice] = notices.as_slice() else {
+			panic!("expected one notice, got {notices:?}");
+		};
+		assert!(
+			matches!(
+				notice,
+				PodNotice::CheckpointUnreadable { error }
+					if error.starts_with("legacy_unreconstructable")
+			),
+			"{notice:?}"
+		);
+		assert!(materialize_commands(&rig).await.is_empty());
+	}
+	assert_eq!(checkpoint(&rig, layer, copy).await, failed);
+	let after = rig.rows(layer).await.layer;
+	assert_eq!(after.base_version_id, before.base_version_id);
+	assert_eq!(after.restore, before.restore);
+	assert_eq!(failed.state, CheckpointState::Saved.as_str());
+}
+
 /// What `task`'s stored files are read from, as a judge asks.
 async fn saved_tree(rig: &Rig, task: Uuid) -> std::result::Result<view::SavedTree, view::Unserved> {
 	let layer = layer_row(rig, task).await.unwrap();
@@ -1220,6 +1572,33 @@ async fn saved_tree(rig: &Rig, task: Uuid) -> std::result::Result<view::SavedTre
 	let tree = view::saved_tree(&mut tx, &layer).await.unwrap();
 	tx.commit().await.unwrap();
 	tree
+}
+
+/// A judge reads the files of a Stowed Task from its copy once their tree is
+/// built, and asks for that tree itself.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_stowed_task_is_judged_on_its_copy(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let bytes = every_kind(&rig);
+	let (task, _, _) = stowed(&rig, &bytes, true).await;
+
+	let Err(view::Unserved::Pending(Some(request))) = saved_tree(&rig, task).await else {
+		panic!("the tree is not built yet");
+	};
+	crate::database::test_root(async |outside| request.ask(outside, &rig.store).await)
+		.await
+		.unwrap();
+	drain(&rig).await;
+
+	let tree = saved_tree(&rig, task).await.unwrap();
+	let mut asked: std::collections::BTreeSet<_> = visible(&rig).into_keys().collect();
+	asked.extend(["gone", "sym", "pipe"].map(|name| format!("{}/{name}", home(&rig))));
+	assert_eq!(
+		tree.digests(&rig.store, &asked).await.unwrap(),
+		Some(visible(&rig))
+	);
 }
 
 /// Only the newest copy counts: one being taken holds the read back, and an

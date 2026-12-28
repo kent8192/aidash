@@ -122,6 +122,46 @@ fn a_template_of_a_duty_keeps_its_work_and_leaves_its_people_and_ids_behind() {
 }
 
 #[rstest]
+fn a_template_suggests_no_agent_unless_asked() {
+	let template = Template::from_duty(&definition(), &[], &notes()[..1], false).unwrap();
+	assert_eq!(template.agent, None);
+}
+
+#[rstest]
+#[case(vec![TriggerNote { kind: Slot::NodeEvent, instruction: "x".into() }], "no node_event trigger")]
+#[case(
+	vec![
+		TriggerNote { kind: Slot::Time, instruction: "a".into() },
+		TriggerNote { kind: Slot::Time, instruction: "b".into() },
+	],
+	"two instructions"
+)]
+fn a_note_must_match_one_trigger_of_the_duty(
+	#[case] notes: Vec<TriggerNote>,
+	#[case] reason: &str,
+) {
+	let error = Template::from_duty(&definition(), &[TriggerKind::Webhook], &notes, true)
+		.unwrap_err()
+		.to_string();
+	assert!(error.contains(reason), "{error}");
+}
+
+#[rstest]
+fn a_published_template_needs_an_instruction_for_every_trigger() {
+	// Arrange: the webhook has no instruction.
+	let template =
+		Template::from_duty(&definition(), &[TriggerKind::Webhook], &notes()[..1], true).unwrap();
+	// Act
+	let error = template.validate(now()).unwrap_err().to_string();
+	// Assert
+	assert!(
+		error.contains("webhook trigger needs an instruction"),
+		"{error}"
+	);
+	assert!(self::template().validate(now()).is_ok());
+}
+
+#[rstest]
 #[case::subject_credential("token = 'aidash_subject_acme_0123456789abcdefghijklmnop'", true)]
 #[case::github(
 	"curl -H 'Authorization: token ghp_0123456789abcdefABCDEF0123456789abcd'",
@@ -139,6 +179,29 @@ fn a_template_of_a_duty_keeps_its_work_and_leaves_its_people_and_ids_behind() {
 #[case::environment("token = os.environ['GITHUB_TOKEN']", false)]
 fn a_credential_written_into_text_looks_secret(#[case] text: &str, #[case] secret: bool) {
 	assert_eq!(secret_like(text), secret, "{text}");
+}
+
+#[rstest]
+#[case::mission(|t: &mut Template| t.mission.push_str(" ghp_0123456789abcdefABCDEF0123456789abcd"), "mission")]
+#[case::procedure(|t: &mut Template| t.procedure = "use AKIAIOSFODNN7EXAMPLE".into(), "procedure")]
+#[case::router(|t: &mut Template| t.router = Some(script("KEY='sk-or-v1-0123456789abcdef0123456789'")), "Router")]
+#[case::watcher(
+	|t: &mut Template| t.watcher.as_mut().unwrap().script = Some(script("x='xoxp-1234567890-abcdefghijklmnop'")),
+	"Watcher"
+)]
+#[case::instruction(
+	|t: &mut Template| t.triggers[1] = ExpectedTrigger::Webhook { instruction: "secret: ghs_0123456789abcdefABCDEF0123".into() },
+	"trigger instruction"
+)]
+fn a_template_with_a_credential_is_refused(#[case] change: fn(&mut Template), #[case] part: &str) {
+	// Arrange
+	let mut template = template();
+	change(&mut template);
+	// Act
+	let error = template.validate(now()).unwrap_err().to_string();
+	// Assert
+	assert!(error.contains("carries no secrets"), "{error}");
+	assert!(error.contains(part), "{error}");
 }
 
 #[rstest]
@@ -170,6 +233,87 @@ fn a_template_keeps_the_limits_of_a_duty(#[case] change: fn(&mut Template)) {
 }
 
 #[rstest]
+fn an_installed_template_is_a_duty_with_its_time_trigger_and_the_chosen_agent() {
+	// Arrange
+	let template = template();
+	let agent = EntityRef {
+		id: "local-fixer".into(),
+		version: "3.0.0".into(),
+	};
+	// Act
+	let duty = template.definition(Some(agent.clone()), None);
+	// Assert: the work and the time trigger as given, the defaults of a new Duty.
+	assert!(duty.validate(now()).is_ok());
+	assert_eq!(duty.title, "GitHub CI duty");
+	assert_eq!(duty.agent, Some(agent));
+	assert_eq!(duty.trigger, definition().trigger);
+	assert_eq!(duty.router, template.router);
+	assert_eq!(duty.watcher, template.watcher);
+	assert_eq!(duty.approval_mode, None);
+	assert_eq!(duty.max_lateness_seconds, DEFAULT_MAX_LATENESS_SECONDS);
+	assert_eq!(duty.pause_after_failures, DEFAULT_PAUSE_AFTER_FAILURES);
+	// Assert: the webhook is left for the person to create.
+	assert_eq!(
+		template.to_create(),
+		vec![ExpectedTrigger::Webhook {
+			instruction: "Add the URL as a workflow_run webhook in GitHub.".into()
+		}]
+	);
+}
+
+#[rstest]
+fn a_package_carries_the_template_and_nothing_else() {
+	// Arrange
+	let template = template();
+	// Act
+	let package = template
+		.package(Listing {
+			package_id: "github-ci-duty",
+			version: "1.0.0",
+			author: "Acme",
+			description: "",
+		})
+		.unwrap();
+	// Assert
+	assert_eq!(package.entity.kind, KIND);
+	assert_eq!(package.entity.name["en"], "GitHub CI duty");
+	assert_eq!(
+		package.entity.description["en"],
+		"Fix failing CI runs on main."
+	);
+	assert!(package.permissions.is_empty() && package.secrets.is_empty());
+	assert_eq!(Template::from_package(&package).unwrap(), template);
+}
+
+#[rstest]
+#[case::not_semver("1.0", "github-ci-duty", "Acme", "")]
+#[case::bad_package_id("1.0.0", "github ci", "Acme", "")]
+#[case::no_author("1.0.0", "github-ci-duty", " ", "")]
+#[case::secret_description(
+	"1.0.0",
+	"github-ci-duty",
+	"Acme",
+	"uses ghp_0123456789abcdefABCDEF0123456789abcd"
+)]
+fn a_package_listing_is_checked(
+	#[case] version: &str,
+	#[case] package_id: &str,
+	#[case] author: &str,
+	#[case] description: &str,
+) {
+	assert!(
+		template()
+			.package(Listing {
+				package_id,
+				version,
+				author,
+				description,
+			})
+			.is_err()
+	);
+}
+
+#[rstest]
 #[case::secret_field(json!({"title":"t","mission":"m","webhook_secret":"abc"}))]
 #[case::requester_field(json!({"title":"t","mission":"m","requester":"alice"}))]
 #[case::trigger_secret(json!({"title":"t","mission":"m","triggers":[{"kind":"webhook","instruction":"x","secret":"abc"}]}))]
@@ -190,6 +334,20 @@ fn a_package_whose_template_names_a_secret_like_field_is_refused(#[case] config:
 	let error = Template::from_package(&package).unwrap_err().to_string();
 	// Assert
 	assert!(error.contains("not a valid Duty template"), "{error}");
+}
+
+#[rstest]
+fn a_package_that_names_tenant_secrets_is_refused() {
+	let mut package = template()
+		.package(Listing {
+			package_id: "github-ci-duty",
+			version: "1.0.0",
+			author: "Acme",
+			description: "",
+		})
+		.unwrap();
+	package.secrets = vec!["GITHUB_TOKEN".into()];
+	assert!(Template::from_package(&package).is_err());
 }
 
 #[rstest]
@@ -215,4 +373,92 @@ fn an_update_changes_the_work_and_keeps_the_requesters_choices() {
 	assert_eq!(updated.title, installed.title);
 	assert_eq!(updated.agent, installed.agent);
 	assert_eq!(updated.trigger, installed.trigger);
+}
+
+/// A template carries the Script tool versions its Duty names, and an update
+/// moves an installed Duty between code and a named version (#1657).
+#[rstest]
+fn a_template_carries_the_script_tools_a_duty_names() {
+	let mut duty = definition();
+	duty.router = None;
+	duty.router_tool = Some("route-ci@1.2.0".into());
+	duty.allowed_script_tools = vec!["normalize-run@1.0.0".into()];
+	let template = Template::from_duty(&duty, &[TriggerKind::Webhook], &notes(), true).unwrap();
+	let installed = template.definition(duty.agent.clone(), None);
+	assert_eq!(installed.router_tool, duty.router_tool);
+	assert_eq!(installed.allowed_script_tools, duty.allowed_script_tools);
+	let mut next = template.clone();
+	next.router_tool = None;
+	next.router = Some(script("print('{\"action\":\"drop\"}')"));
+	next.allowed_script_tools = vec![];
+	let (updated, _) = next.update_patch().apply(&installed);
+	assert_eq!(updated.router, next.router);
+	assert_eq!(updated.router_tool, None);
+	assert_eq!(updated.allowed_script_tools, Vec::<String>::new());
+	let (back, _) = template.update_patch().apply(&updated);
+	assert_eq!(back.router, None);
+	assert_eq!(back.router_tool, installed.router_tool);
+}
+
+fn version(package_id: &str, version: &str) -> crate::marketplace::Version {
+	crate::marketplace::Version {
+		key: format!("{package_id}@{version}"),
+		repository: "aidash://deployment/node".into(),
+		owner_tenant: "acme".into(),
+		package_id: package_id.into(),
+		version: version.into(),
+		kind: KIND.into(),
+		publisher: "alice".into(),
+		source: EntityRef {
+			id: package_id.into(),
+			version: version.into(),
+		},
+		manifest_source: String::new(),
+		digest: String::new(),
+		dependencies: vec![],
+		lineage: Default::default(),
+	}
+}
+
+#[rstest]
+#[case(version("github-ci-duty", "1.1.0"), true)]
+#[case(version("github-ci-duty", "1.0.0"), false)]
+#[case(version("github-ci-duty", "0.9.0"), false)]
+#[case(version("gmail-triage", "2.0.0"), false)]
+fn a_later_version_of_the_same_template_supersedes_it(
+	#[case] candidate: crate::marketplace::Version,
+	#[case] newer: bool,
+) {
+	let source = Source::of(&version("github-ci-duty", "1.0.0"), Some(Uuid::nil()));
+	assert_eq!(source.superseded_by(&candidate), newer);
+	assert_eq!(source.shown().install_key, None);
+}
+
+/// A Duty the Conductor carries out installs without an Agent; an Agent the
+/// person chooses takes its place (#1659).
+#[rstest]
+fn a_template_says_the_conductor_carries_the_duty_out() {
+	// Arrange
+	let mut duty = definition();
+	duty.agent = None;
+	duty.conductor = true;
+	duty.goal = Some("The build on main is green.".into());
+	// Act
+	let template = Template::from_duty(&duty, &[TriggerKind::Webhook], &notes(), true).unwrap();
+	// Assert
+	assert!(template.validate(now()).is_ok());
+	let installed = template.definition(None, None);
+	assert!(installed.conductor);
+	assert_eq!(installed.agent, None);
+	assert!(installed.validate(now()).is_ok());
+	let chosen = definition().agent;
+	let staffed = template.definition(chosen.clone(), None);
+	assert!(!staffed.conductor);
+	assert_eq!(staffed.agent, chosen);
+	let mut both = template;
+	both.agent = Some(SuggestedAgent {
+		id: "ci-fixer".into(),
+		version: "1.2.0".into(),
+	});
+	assert!(both.validate(now()).is_err());
 }

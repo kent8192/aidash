@@ -619,6 +619,20 @@ pub fn run(args: &[&str]) -> Result<()> {
 	);
 	Ok(())
 }
+#[test]
+fn diagnostic_evidence() -> Result<()> {
+	assert!(fork_failure(
+		b"sh: fork: retry: Resource temporarily unavailable\n"
+	));
+	assert!(!fork_failure(b"echo cannot fork safely"));
+	let d = tempfile::tempdir()?;
+	fs::write(d.path().join("pids.max"), "12")?;
+	fs::write(d.path().join("pids.current"), "11")?;
+	assert_eq!(cgroup(d.path(), 64), (true, None));
+	fs::write(d.path().join("pids.current"), "12")?;
+	assert_eq!(cgroup(d.path(), 64), (true, Some(12)));
+	Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -640,6 +654,22 @@ mod tests {
 	}
 
 	#[test]
+	fn bash_expands_braces_and_takes_the_command_as_one_argument() {
+		assert!(
+			Path::new("/bin/bash").is_file(),
+			"this test needs /bin/bash"
+		);
+		assert_eq!(
+			run("/bin/bash", "echo {ocr.md,log.json}", None),
+			(Some(0), "ocr.md log.json\n".into())
+		);
+		assert_eq!(
+			run("/bin/bash", r#"printf '%s|' "a b" '$1' "$#"; exit 7"#, None),
+			(Some(7), "a b|$1|0|".into())
+		);
+	}
+
+	#[test]
 	fn an_image_bash_hook_does_not_run_before_the_command() {
 		assert!(
 			Path::new("/bin/bash").is_file(),
@@ -650,5 +680,16 @@ mod tests {
 		let result = run("/bin/bash", "echo \"$BASH_ENV\"", Some(&hook));
 		fs::remove_file(&hook).unwrap();
 		assert_eq!(result, (Some(0), format!("{}\n", hook.display())));
+	}
+
+	#[test]
+	fn without_a_bash_file_the_command_runs_under_sh() {
+		let directory = std::env::temp_dir();
+		for bash in ["/nonexistent/bash", directory.to_str().unwrap()] {
+			assert_eq!(
+				run(bash, "echo fallback; exit 7", None),
+				(Some(7), "fallback\n".into())
+			);
+		}
 	}
 }

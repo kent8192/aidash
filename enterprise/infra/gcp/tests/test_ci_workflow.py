@@ -35,6 +35,12 @@ class CISuccessTests(unittest.TestCase):
             capture_output=True, text=True, timeout=10,
         )
 
+    def test_verified_release_and_main_do_not_require_repeated_full_jobs(self):
+        for mode in ("release", "main"):
+            with self.subTest(mode=mode):
+                result = self.gate(self.outcomes(mode))
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_full_ci_requires_every_test_partition_and_supporting_job(self):
         needs = self.outcomes("full")
         self.assertEqual(self.gate(needs).returncode, 0)
@@ -44,6 +50,12 @@ class CISuccessTests(unittest.TestCase):
                     changed = deepcopy(needs)
                     changed[name]["result"] = status
                     self.assertNotEqual(self.gate(changed).returncode, 0)
+
+    def test_application_pr_keeps_full_ci_without_repeating_its_separate_desktop_workflow(self):
+        needs = self.outcomes("full")
+        needs["desktop"] = {"result": "skipped"}
+        result = self.gate(needs, develop=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_scoped_pr_requires_declared_jobs_and_rejects_unplanned_skips_or_extras(self):
         required = ["lint", "licensing"]
@@ -62,6 +74,13 @@ class CISuccessTests(unittest.TestCase):
         no_declared = deepcopy(needs)
         no_declared["scope"]["outputs"].pop("required_jobs")
         self.assertNotEqual(self.gate(no_declared, develop=False).returncode, 0)
+
+    def test_lightweight_pr_mode_fails_required_ci_success(self):
+        needs = {name: {"result": "success" if name == "lint" else "skipped"} for name in self.jobs}
+        needs["scope"] = {"result": "success", "outputs": {"mode": "lightweight", "required_jobs": '["lint"]'}}
+        result = self.gate(needs, develop=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Lightweight PR checks ran", result.stderr)
 
     def test_lightweight_gate_requires_successful_verification_and_skipped_full_jobs(self):
         needs = self.outcomes("release")

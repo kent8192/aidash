@@ -3,6 +3,15 @@ use crate::capabilities::pod::tests::{Runtime, context};
 use crate::ports::capabilities::execution_pod::EgressCredential;
 use std::sync::Arc;
 
+#[test]
+fn the_gateway_host_comes_from_an_address_on_the_started_port() {
+	assert_eq!(host("10.0.0.7:8080", 8080).unwrap(), "10.0.0.7");
+	assert_eq!(host("[fd00::7]:8080", 8080).unwrap(), "fd00::7");
+	assert!(host("10.0.0.7:9090", 8080).is_err());
+	assert!(host("10.0.0.7", 8080).is_err());
+	assert!(host(":8080", 8080).is_err());
+}
+
 #[tokio::test]
 async fn a_preview_starts_in_the_pod_with_the_run_credential() {
 	let runtime = Arc::new(Runtime::default());
@@ -35,5 +44,20 @@ async fn a_preview_starts_in_the_pod_with_the_run_credential() {
 	assert_eq!(
 		request.proxy_credential,
 		Some(EgressCredential("run-credential".into()))
+	);
+}
+
+#[tokio::test]
+async fn stopping_a_preview_stops_its_process() {
+	let runtime = Arc::new(Runtime::default());
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| stop(outside, runtime.as_ref(), Uuid::from_u128(5)).await,
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		*runtime.stopped.lock().unwrap(),
+		[Uuid::from_u128(5).to_string()]
 	);
 }

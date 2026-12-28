@@ -582,6 +582,51 @@ async fn an_installer_cannot_swap_the_files_a_source_binds_through_configuration
 }
 
 #[rstest]
+fn native_provider_dependency_substitution_rewrites_every_role() {
+	let mut provider = crate::test_support::native_memory_entries()
+		.into_iter()
+		.find(|e| e.kind == "memory")
+		.unwrap();
+	let dependencies = refs(&provider, "aidash://publisher").unwrap();
+	let bindings = dependencies
+		.into_iter()
+		.map(|(source, _)| DependencyBinding {
+			target: r(&format!("installed-{}", source.id)),
+			source,
+		})
+		.collect::<Vec<_>>();
+	rewrite(&mut provider, &bindings, "aidash://receiver").unwrap();
+	for (reference, _) in refs(&provider, "aidash://receiver").unwrap() {
+		assert!(reference.id.starts_with("installed-"));
+	}
+	let mut source = entry(
+		"source",
+		"source",
+		json!({"scope":"thread","memory":r("native"),"max_tokens":4096}),
+	);
+	rewrite(
+		&mut source,
+		&[DependencyBinding {
+			source: r("native"),
+			target: r("installed-native"),
+		}],
+		"aidash://receiver",
+	)
+	.unwrap();
+	assert_eq!(source.config["memory"], json!(r("installed-native")));
+	let mut reranker = entry(
+		"ranker",
+		"reranker",
+		json!({"provider":"model","model":r("fixture-model")}),
+	);
+	rewrite(&mut reranker, &bindings, "aidash://receiver").unwrap();
+	assert_eq!(
+		reranker.config["model"],
+		json!(r("installed-fixture-model"))
+	);
+}
+
+#[rstest]
 #[tokio::test]
 async fn model_installation_overrides_validate_compaction_threshold_against_effective_window() {
 	use aidash_domain::model::ModelConfig;
@@ -718,6 +763,48 @@ async fn installing_pins_the_policies_that_configuration_leaves_out(
 			Some(&json!(value)),
 			"{field}"
 		);
+	}
+}
+
+#[tokio::test]
+async fn a_source_declaration_override_must_be_an_object() {
+	let source = package(entry(
+		"published",
+		"source",
+		json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"}}),
+	));
+	let error = install(
+		&mut Fixture::default(),
+		&source,
+		json!({"context_source":["aidash.native-context/1","workspace_retrieval",{"read":[],"write":[],"detail":null}]}),
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("context_source must be an object"),
+		"{error}"
+	);
+}
+
+/// Every field of an Agent, a Model and a Source declaration is refused or accepted as classified,
+/// so a new field cannot slip past the dependency protection.
+#[rstest]
+#[case::agent(aidash_domain::registry::fields::AGENT_INSTALLATION)]
+#[case::model(aidash_domain::registry::fields::MODEL_INSTALLATION)]
+#[case::source(aidash_domain::registry::fields::SOURCE_INSTALLATION)]
+fn configuration_overrides_only_the_fields_classified_as_overridable(
+	#[case] table: &[(&str, OnInstall)],
+) {
+	for (field, class) in table {
+		let result = require_overridable(table, &json!({ *field: null }));
+		match class {
+			OnInstall::Overridable => result.unwrap(),
+			OnInstall::Dependency | OnInstall::Protected => {
+				assert!(matches!(result, Err(Error::Invalid(_))), "{field}");
+			}
+		}
 	}
 }
 

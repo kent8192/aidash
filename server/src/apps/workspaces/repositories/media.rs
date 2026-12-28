@@ -1022,4 +1022,21 @@ mod tests {
 		assert_eq!(remote_media_bytes("image/png", b"GIF89a".to_vec()), None);
 		assert_eq!(remote_media_bytes("audio/wav", b"not wav".to_vec()), None);
 	}
+
+	#[test]
+	fn missing_or_revoked_attachment_is_unavailable_but_corruption_is_an_error() {
+		assert!(attachment_unavailable(&crate::Error::Unauthorized));
+		assert!(attachment_unavailable(&crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible
+		)));
+		assert!(attachment_unavailable(&crate::Error::NotFound(
+			"missing".into()
+		)));
+		assert!(attachment_unavailable(
+			&crate::apps::identity::repositories::visibility::records::creator_thread_boundary()
+		));
+		assert!(!attachment_unavailable(&crate::Error::Conflict(
+			"OBJECT_INTEGRITY".into()
+		)));
+	}
 }

@@ -844,6 +844,7 @@ fn compact_queue_enqueue_parameters(prepared: bool) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use aidash_domain::topology::{self, task_plan};
 
 	/// Every schema embedded in `description`, in order of appearance.
 	fn embedded(description: &str) -> Vec<serde_json::Value> {
@@ -856,6 +857,62 @@ mod tests {
 			rest = &rest[start + stream.byte_offset()..];
 		}
 		schemas
+	}
+
+	#[test]
+	fn the_conductor_tool_descriptions_carry_the_schemas_the_checks_use() {
+		let tools: std::collections::BTreeMap<_, _> = builtins()
+			.map(|tool| (tool.name, tool.description))
+			.collect();
+		assert!(tools["topology_apply"].contains("topology_check ($defs.Topology)"));
+		for (name, expected) in [
+			("topology_check", vec![brief_duties(task_plan::schema())]),
+			("topology_apply", vec![]),
+			(
+				"task_plan_apply",
+				vec![brief_duties(task_plan::change_schema())],
+			),
+		] {
+			let description = tools[name];
+			assert!(
+				description.len() <= 32 * 1024,
+				"{name}: {}",
+				description.len()
+			);
+			let found = embedded(description);
+			assert_eq!(found.len(), expected.len(), "{name}");
+			for (found, expected) in found.iter().zip(expected) {
+				assert_eq!(*found, expected, "{name}");
+				// Shorter only about Duties.
+				assert!(expected["$defs"]["TopologyDuty"].is_object(), "{name}");
+				for (key, definition) in expected["$defs"].as_object().unwrap() {
+					if key != "TopologyDuty" {
+						assert_eq!(
+							definition,
+							&task_plan::change_schema()["$defs"][key],
+							"{key}"
+						);
+					}
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn topology_check_reuses_the_standalone_topology_schema() {
+		let plan = task_plan::schema();
+		let mut standalone = topology::schema().as_object().unwrap().clone();
+		standalone.remove("$schema");
+		standalone.remove("title");
+		let definitions = standalone.remove("$defs").unwrap();
+
+		assert_eq!(
+			plan["$defs"]["Topology"],
+			serde_json::Value::Object(standalone)
+		);
+		for (name, definition) in definitions.as_object().unwrap() {
+			assert_eq!(&plan["$defs"][name], definition, "{name}");
+		}
 	}
 
 	#[test]

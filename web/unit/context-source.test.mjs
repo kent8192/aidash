@@ -21,6 +21,9 @@ const form = () => {
     input.set(name, value);
   return input;
 };
+test("existing source definitions remain unmodified until explicitly opted in", () => {
+  assert.equal(contextSourceConfiguration(new FormData()), undefined);
+});
 test("source policy submits exact qualified dependencies and versioned query selection", () => {
   const input = form();
   input.append("source_read", JSON.stringify(ref("read")));
@@ -36,6 +39,23 @@ test("source policy submits exact qualified dependencies and versioned query sel
     detail: ref("detail"),
   });
   assert.equal(value.query, "accepted-inputs-first@1");
+});
+test("policies nobody chose are left to the server", () => {
+  const input = form();
+  input.set("source_query", "");
+  const value = contextSourceConfiguration(input);
+  assert.equal("query" in value, false);
+  assert.equal("refresh" in value, false);
+});
+test("Required-Home keeps Always delivery and rejects OnDemand", () => {
+  const input = form();
+  input.set("source_required_home", "on");
+  assert.equal(contextSourceConfiguration(input).required_home, true);
+  input.set("source_pin", "on_demand");
+  assert.throws(
+    () => contextSourceConfiguration(input),
+    /Required-Home sources use Always delivery/,
+  );
 });
 test("Scored pins are rejected and Tool references must be exact", () => {
   const input = form();

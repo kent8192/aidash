@@ -83,6 +83,29 @@ async fn a_run_cannot_stop_or_read_another_runs_process() {
 }
 
 #[tokio::test]
+async fn stopping_an_own_process_reaches_the_runner() {
+	let runtime = runtime();
+	let stopped = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			stop(
+				outside,
+				&context(runtime.clone()),
+				"run-a",
+				ProcessStop {
+					operation_id: "mine.left".into(),
+				},
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
+	assert_eq!(stopped["status"], "stopped");
+	assert_eq!(*runtime.stopped.lock().unwrap(), ["mine.left"]);
+}
+
+#[tokio::test]
 async fn a_log_read_is_bounded_and_decoded() {
 	let runtime = runtime();
 	let context = context(runtime.clone());

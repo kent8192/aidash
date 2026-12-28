@@ -220,14 +220,54 @@ async function openAgentSettings(page: Page) {
   return panel;
 }
 
-test("Agent settings keep skill_asset_read locked when a Skill source is added", async ({
+test("Agent capability retries reuse keys only for the same Agent", async ({
+  page,
+}) => {
+  const panel = await openAgentSettings(page);
+  const calls: { path: string; key: string }[] = [];
+  await page.route("**/api/agents/*/capabilities", (route) => {
+    const request = route.request();
+    calls.push({
+      path: new URL(request.url()).pathname,
+      key: request.postDataJSON().idempotency_key,
+    });
+    if (calls.length === 1) return route.abort("failed");
+    return route.fulfill({ json: { catalog_approval_required: true } });
+  });
+  const source = panel.getByLabel("Source Agent version");
+  const save = panel.getByRole("button", { name: "Save a new version" });
+  await source.selectOption("alpha@1.0.0");
+  await save.click();
+  await expect(panel.getByRole("alert")).toBeVisible();
+  await save.click();
+  await expect(panel.getByRole("status")).toContainText("Saved 1.0.1");
+  await source.selectOption("beta@1.0.0");
+  await save.click();
+  await expect(panel.getByRole("status")).toContainText("Saved 1.0.1");
+  expect(calls.map((c) => c.path)).toEqual([
+    "/api/agents/alpha/capabilities",
+    "/api/agents/alpha/capabilities",
+    "/api/agents/beta/capabilities",
+  ]);
+  expect(calls[0].key).toBeTruthy();
+  expect(calls[1].key).toBe(calls[0].key);
+  expect(calls[2].key).toBeTruthy();
+  expect(calls[2].key).not.toBe(calls[0].key);
+});
+
+test("Agent settings follow the pinned Skill exposure policy", async ({
   page,
 }) => {
   const panel = await openAgentSettings(page);
   const source = panel.getByLabel("Source Agent version");
   const tool = (name: string) =>
     panel.getByRole("checkbox", { name, exact: true });
+  await source.selectOption("alpha@1.0.0");
+  await expect(tool("skill_list")).toBeEnabled();
+  await expect(tool("skill_asset_read")).toHaveCount(0);
   await source.selectOption("deferred@1.0.0");
+  for (const name of ["skill_list", "skill_load", "skill_read"])
+    await expect(tool(name)).toHaveCount(0);
   const asset = tool("skill_asset_read");
   await asset.uncheck();
   const saved: Record<string, unknown>[] = [];
@@ -548,6 +588,51 @@ async function openThread(page: Page) {
   await page.getByRole("tab", { name: /^Results/ }).click();
   await expect(page.getByRole("heading", { name: "Agent work" })).toBeVisible();
 }
+
+for (const role of ["member", "administrator"] as const) {
+  test(`Thread offers a minimal Agent and respects Configurator access for the ${role}`, async ({
+    page,
+  }) => {
+    await core(page, {
+      coreCapabilities: false,
+      coreVersion: false,
+      configuratorRole: role,
+    });
+    await openThread(page);
+    const agents = page.getByLabel("Agent to run");
+    await expect(agents.locator("option")).toHaveText([
+      "Choose",
+      "researcher@1.0.0",
+      ...(role === "administrator" ? ["aidash.tenant-configurator@0.1.0"] : []),
+    ]);
+    await expect(agents).toHaveValue("researcher@1.0.0");
+  });
+}
+
+test("Live preview background status is quiet when absent or unavailable", async ({
+  page,
+}) => {
+  const { errors } = await core(page);
+  let status = 404;
+  let requests = 0;
+  await page.route("**/api/executions/run-0/live-preview", (route) => {
+    requests++;
+    return route.fulfill({
+      status,
+      json: { error: status === 404 ? "not_found" : "unavailable" },
+    });
+  });
+  await openThread(page);
+  await expect.poll(() => requests).toBeGreaterThan(0);
+  await expect(page.getByText("Live preview", { exact: true })).toHaveCount(0);
+
+  status = 503;
+  await expect(
+    page.getByText("Live preview status is temporarily unavailable. Retrying."),
+  ).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
 
 test("starting work, steering and stopping remain usable; stale Python requires explicit acknowledgement", async ({
   page,
@@ -1050,6 +1135,36 @@ test("a Thread registers a chosen Task Model, approves it and retries the same s
     model_id: "openai/gpt-6.2-sol",
   });
   await expect(review).toHaveCount(0);
+});
+
+test("steering retries reuse an ambiguous key and changed prompts get a new key", async ({
+  page,
+}) => {
+  const { errors } = await core(page);
+  const requests: Record<string, unknown>[] = [];
+  await page.route("**/api/execution-scopes/area-one/steer", async (route) => {
+    requests.push(route.request().postDataJSON());
+    if (requests.length === 1) return route.abort("failed");
+    return route.fulfill({ json: { status: "queued" } });
+  });
+  await openThread(page);
+  const prompt = page.getByLabel("Next instruction");
+  const steer = page.getByRole("button", {
+    name: "Steer active Run",
+    exact: true,
+  });
+  await prompt.fill("Keep the original request");
+  await steer.click();
+  await expect(page.getByRole("alert")).toBeVisible();
+  await steer.click();
+  await expect.poll(() => requests.length).toBe(2);
+  await prompt.fill("Use a changed request");
+  await steer.click();
+  await expect.poll(() => requests.length).toBe(3);
+  expect(requests[0].expected_run_id).toBe("run-0");
+  expect(requests[0].idempotency_key).toBe(requests[1].idempotency_key);
+  expect(requests[2].idempotency_key).not.toBe(requests[1].idempotency_key);
+  expect(errors).toEqual([]);
 });
 
 test("a generated image uses its Run and command download endpoint", async ({

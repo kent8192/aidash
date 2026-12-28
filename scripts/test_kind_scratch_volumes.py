@@ -117,6 +117,10 @@ class KindScratchVolumesTest(unittest.TestCase):
         self.assertEqual(self.admitted_devices(), ['/dev/loop1'])
         self.assertEqual(self.kernel.loops['/dev/loop0']['owner'], 'other')
 
+    def test_restore_is_idempotent_while_the_device_is_still_attached(self):
+        self.assertEqual(volumes.main(['restore']), 0)
+        self.assertEqual(sorted(self.kernel.loops), ['/dev/loop0'])
+
     def test_a_missing_backing_file_is_refused_without_creating_anything(self):
         self.kernel.restart()
         self.first.unlink()
@@ -128,6 +132,27 @@ class KindScratchVolumesTest(unittest.TestCase):
         self.assertFalse(any(call[0] in ('vgcreate', 'vgchange') or call[:2] == ['losetup', '--find']
                              for call in self.kernel.calls))
 
+    def test_a_backing_file_with_another_label_is_refused(self):
+        record = json.loads((self.root / 'record.json').read_text())
+        record['files'][0]['pv_uuid'] = 'pv-replaced'
+        (self.root / 'record.json').write_text(json.dumps(record))
+        self.kernel.restart()
+        self.assertEqual(volumes.main(['restore']), 1)
+        self.assertIn('carries', self.status()['reason'])
+        self.assertEqual(self.admitted_devices(), [])
+
+    def test_a_resized_backing_file_is_refused(self):
+        with open(self.first, 'r+b') as target:
+            target.truncate(2 << 20)
+        self.assertEqual(volumes.main(['restore']), 1)
+        self.assertIn('recorded {}'.format(1 << 20), self.status()['reason'])
+
+    def test_a_failed_activation_is_reported_as_refused(self):
+        self.kernel.fail.add('vgchange')
+        self.assertEqual(volumes.main(['restore']), 1)
+        self.assertEqual(self.status()['state'], 'refused')
+        self.assertIn('vgchange --activate failed: simulated failure', self.status()['reason'])
+
     def test_grow_records_the_new_file_and_restores_both(self):
         second = self.root / 'more.img'
         self.assertEqual(volumes.main(['grow', str(second), str(2 << 20)]), 0)
@@ -138,6 +163,22 @@ class KindScratchVolumesTest(unittest.TestCase):
         self.kernel.restart()
         self.assertEqual(volumes.main(['restore']), 0)
         self.assertEqual(self.admitted_devices(), ['/dev/loop0', '/dev/loop1'])
+
+    def test_grow_after_a_restart_records_the_node_paths(self):
+        self.kernel.restart()
+        self.assertEqual(volumes.main(['restore']), 0)
+        second = self.root / 'more.img'
+        self.assertEqual(volumes.main(['grow', str(second), str(2 << 20)]), 0)
+        record = json.loads((self.root / 'record.json').read_text())
+        self.assertEqual([entry['path'] for entry in record['files']], [str(self.first), str(second)])
+
+    def test_record_adopts_a_live_group_from_named_files(self):
+        (self.root / 'record.json').unlink()
+        self.assertEqual(volumes.main(['record', 'scratch_group', str(self.first)]), 0)
+        record = json.loads((self.root / 'record.json').read_text())
+        self.assertEqual(record['files'][0]['path'], str(self.first))
+        with self.assertRaisesRegex(SystemExit, 'is not attached to any of'):
+            volumes.main(['record', 'scratch_group', str(self.root / 'other.img')])
 
     def test_create_refuses_a_node_that_already_has_a_record(self):
         with self.assertRaises(SystemExit):

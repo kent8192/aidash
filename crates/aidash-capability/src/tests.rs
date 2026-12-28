@@ -105,6 +105,29 @@ async fn verifies_and_rejects_each_claim_failure() {
 }
 
 #[tokio::test]
+async fn cache_breakpoint_authority_round_trips_and_is_omitted_when_unset() {
+	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
+	let mut keys = PublicKeys::default();
+	keys.insert(signer.kid().into(), signer.public_key());
+	let mut granted = claims();
+	granted.cache_breakpoints = true;
+	for (value, wire) in [(claims(), None), (granted, Some(true))] {
+		assert_eq!(
+			serde_json::to_value(&value)
+				.unwrap()
+				.get("cache_breakpoints"),
+			wire.map(serde_json::Value::Bool).as_ref(),
+			"tokens without the authority keep today's wire shape"
+		);
+		let token = mint(&value, &signer).await.unwrap();
+		let verified = keys
+			.verify(token.expose_secret(), "worker", "environment", 100)
+			.unwrap();
+		assert_eq!(verified.cache_breakpoints, wire.is_some());
+	}
+}
+
+#[tokio::test]
 async fn signed_output_authority_is_explicit_unambiguous_and_operation_specific() {
 	use serde_json::json;
 	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
@@ -396,6 +419,18 @@ async fn decision_tokens_are_alone_for_a_run_without_an_output_bound() {
 	}
 }
 
+#[test]
+fn a_public_key_pem_yields_its_raw_bytes_and_nothing_else_does() {
+	use ed25519_dalek::pkcs8::{EncodePublicKey, spki::der::pem::LineEnding};
+	let key = InMemorySigner::new("kid".into(), [9; 32]).public_key();
+	let pem = key.to_public_key_pem(LineEnding::LF).unwrap();
+	assert_eq!(public_key_bytes(&pem).unwrap(), key.to_bytes());
+	assert!(public_key_bytes("not a key").is_err());
+	assert!(
+		public_key_bytes("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n").is_err()
+	);
+}
+
 #[tokio::test]
 async fn observation_tokens_are_tenant_bound_decision_attempts_without_a_run() {
 	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
@@ -456,6 +491,32 @@ async fn observation_tokens_are_tenant_bound_decision_attempts_without_a_run() {
 			assert_eq!(verified.ops, vec![Operation::Decision]);
 		}
 	}
+}
+
+#[tokio::test]
+async fn observation_discovery_token_cannot_authorize_a_decision() {
+	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
+	let mut keys = PublicKeys::default();
+	keys.insert(signer.kid().into(), signer.public_key());
+	let mut value = claims();
+	value.sub = TokenSubject::ApprovalObservation {
+		observation: Uuid::from_u128(42),
+		tenant: value.tenant.clone(),
+		call: Uuid::from_u128(43),
+	};
+	value.ops = vec![Operation::Discovery];
+	value.max_output_tokens = Some(1);
+	let token = mint(&value, &signer).await.unwrap();
+	let verified = keys
+		.verify(token.expose_secret(), "worker", "environment", 100)
+		.unwrap();
+	assert_eq!(verified.ops, vec![Operation::Discovery]);
+	value.ops.push(Operation::Decision);
+	let token = mint(&value, &signer).await.unwrap();
+	assert!(
+		keys.verify(token.expose_secret(), "worker", "environment", 100)
+			.is_err()
+	);
 }
 
 #[tokio::test]

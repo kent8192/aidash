@@ -451,6 +451,67 @@ for (const locale of ["en-US", "ja-JP"] as const) {
     expect(errors).toEqual([]);
   });
 
+  test(`a Run hidden by a withdrawn approval says why in ${locale}`, async ({
+    page,
+  }) => {
+    const ja = locale === "ja-JP";
+    const { errors } = await setup(page, { subject: true, locale });
+    await page.route("**/api/executions/run-0**", (route) => {
+      if (new URL(route.request().url()).pathname.endsWith("/management"))
+        return route.fulfill({
+          json: {
+            id: "run-0",
+            phase: "THINKING",
+            control: "PAUSED",
+            control_source: "deployment_administrator",
+            may_control: true,
+          },
+        });
+      return route.fulfill({
+        status: 403,
+        json: {
+          error: "forbidden",
+          run_reads: {
+            kind: "definition_not_readable",
+          },
+        },
+      });
+    });
+    await page.goto("/collaboration?channel=thread-one");
+    await page
+      .getByRole("button", {
+        name: ja ? "実行履歴" : "Execution history",
+        exact: true,
+      })
+      .click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button")
+      .filter({ hasText: "Researcher" })
+      .click();
+    await expect(page.getByRole("dialog")).toContainText(
+      ja
+        ? "この Run が読んだ定義を読む権限がありません。"
+        : "Your permissions do not allow a definition this Run read.",
+    );
+    const panel = page.getByRole("region", {
+      name: ja ? "実行の管理" : "Execution management",
+    });
+    await expect(panel).toContainText("Deployment Administrator");
+    await expect(panel).not.toContainText(
+      ja
+        ? "元の Home Node で権限と参照元を確認して再開"
+        : "Resume from the original Home node",
+    );
+    await expect(
+      panel.getByRole("button", {
+        name: ja ? "実行を中止" : "Cancel execution",
+        exact: true,
+      }),
+    ).toBeVisible();
+    expect(errors).toEqual([]);
+  });
+
   for (const failure of ["transport", "create", "activate"]) {
     test(`remote generation preserves approval and activation bindings after ${failure} in ${locale}`, async ({
       page,
@@ -976,6 +1037,58 @@ for (const locale of ["en-US", "ja-JP"] as const) {
   });
 }
 
+for (const viewport of [
+  { width: 1440, height: 700 },
+  { width: 390, height: 600 },
+  { width: 900, height: 400 },
+]) {
+  test(`long registration dialog stays contained at ${viewport.width}x${viewport.height}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    const { errors } = await setup(page, { subject: true });
+    await page.goto("/settings?view=registry");
+    await page
+      .getByRole("button", { name: "Register entity", exact: true })
+      .click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Entity type").selectOption("model");
+    const heading = dialog.getByRole("heading", { name: "Register entity" });
+    // Measure after the open transition so only scrolling could move the heading.
+    await dialog.evaluate((element) =>
+      Promise.all(
+        element
+          .getAnimations({ subtree: true })
+          .map((animation) => animation.finished),
+      ),
+    );
+    const headingBefore = await heading.boundingBox();
+    const submit = dialog.getByRole("button", {
+      name: "Register entity",
+      exact: true,
+    });
+    await submit.scrollIntoViewIfNeeded();
+    await expect(submit).toBeInViewport();
+    await expect(heading).toBeInViewport();
+    expect(await heading.boundingBox()).toEqual(headingBefore);
+    const bounds = await dialog.boundingBox();
+    const buttonBounds = await submit.boundingBox();
+    expect(bounds!.y).toBeGreaterThanOrEqual(0);
+    expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(viewport.height);
+    expect(buttonBounds!.y + buttonBounds!.height).toBeLessThan(
+      bounds!.y + bounds!.height,
+    );
+    expect(
+      await dialog.evaluate(
+        (element) => element.scrollWidth <= element.clientWidth,
+      ),
+    ).toBe(true);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+}
+
 test("conversation is the landing view, with contextual progress and account settings", async ({
   page,
 }) => {
@@ -991,6 +1104,33 @@ test("conversation is the landing view, with contextual progress and account set
   await expect(
     page.getByRole("button", { name: "Prepare a channel", exact: true }),
   ).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("new request opens a Thread with the Japanese request contract", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { subject: true, locale: "ja-JP" });
+  let payload: unknown;
+  await page.route("**/api/threads", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    payload = route.request().postDataJSON();
+    return route.fulfill({ json: { id: "thread-two" } });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "新しい依頼", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByLabel("依頼", { exact: true })
+    .fill("Rustフレームワークを比較して");
+  await expect(dialog.getByLabel("コーディネーター")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "依頼する", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page).toHaveURL(/channel=thread-two/);
+  expect(payload).toEqual({
+    node: defaultNode.name,
+    request: "Rustフレームワークを比較して",
+  });
   expect(errors).toEqual([]);
 });
 
@@ -1152,6 +1292,29 @@ test("preparing a channel does not invoke agent execution", async ({
   expect(errors).toEqual([]);
 });
 
+test("channel intervention answers a human request without settings navigation", async ({
+  page,
+}) => {
+  const { submissions, errors } = await setup(page, { subject: true });
+  await page.goto("/");
+  await page
+    .getByRole("button")
+    .filter({ hasText: "Which market should I examine?" })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByRole("textbox", { name: "Answer", exact: true })
+    .fill("Japan");
+  await dialog.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(
+    submissions.some(
+      (item) => item.path === "/api/human-requests/question-one/answer",
+    ),
+  ).toBe(true);
+  expect(errors).toEqual([]);
+});
+
 for (const action of ["accept", "decline", "cancel"] as const) {
   test(`MCP elicitation ${action} sends a typed response from the Thread`, async ({
     page,
@@ -1295,6 +1458,232 @@ for (const [constraint, property] of [
   });
 }
 
+test("MCP elicitation shows constants and defaults and preserves their primitive types", async ({
+  page,
+}) => {
+  const { submissions, errors } = await setup(page, {
+    subject: true,
+    elicitation: {
+      message: "Confirm the fixed settings",
+      schema: {
+        type: "object",
+        properties: {
+          market: { type: "string", title: "Market", const: "Japan" },
+          empty: { type: "string", title: "Empty", const: "" },
+          zero: { type: "integer", title: "Zero", const: 0 },
+          publish: { type: "boolean", title: "Publish", const: false },
+          label: { type: "string", title: "Label", default: "Quarterly" },
+          count: { type: "number", title: "Count", default: 0 },
+          optional: { type: "boolean", title: "Optional", default: false },
+          choice: {
+            type: "string",
+            title: "Choice",
+            enum: ["", "Japan"],
+            default: "",
+          },
+        },
+        required: ["market", "empty", "zero", "publish"],
+      },
+    },
+  });
+  await page.goto("/");
+  await page
+    .getByRole("button")
+    .filter({ hasText: "Confirm the fixed settings" })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByLabel("Market", { exact: true })).toHaveValue(
+    "Japan",
+  );
+  await expect(dialog.getByLabel("Zero", { exact: true })).toHaveValue("0");
+  await expect(dialog.getByLabel("Publish", { exact: true })).toHaveValue(
+    "false",
+  );
+  await expect(dialog.getByLabel("Label", { exact: true })).toHaveValue(
+    "Quarterly",
+  );
+  await dialog.getByRole("button", { name: "Accept", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(
+    submissions.find(
+      (item) => item.path === "/api/human-requests/question-one/answer",
+    )?.body,
+  ).toEqual({
+    action: "accept",
+    content: {
+      market: "Japan",
+      empty: "",
+      zero: 0,
+      publish: false,
+      label: "Quarterly",
+      count: 0,
+      optional: false,
+      choice: "",
+    },
+  });
+  expect(errors).toEqual([]);
+});
+
+for (const { constraint, property, invalid, valid } of [
+  {
+    constraint: "pattern",
+    property: { type: "string", pattern: "[A-Z]{2}" },
+    invalid: "lowercase",
+    valid: "prefixJPtail",
+  },
+  {
+    constraint: "multipleOf",
+    property: { type: "number", minimum: 0.1, multipleOf: 0.5 },
+    invalid: "0.6",
+    valid: "0.5",
+  },
+  {
+    constraint: "fractional multipleOf",
+    property: { type: "number", multipleOf: 0.1 },
+    invalid: "0.31",
+    valid: "0.3",
+  },
+  {
+    constraint: "precise multipleOf",
+    property: { type: "number", multipleOf: 1 },
+    invalid: "1.00000001",
+    valid: "2",
+  },
+  {
+    constraint: "exclusiveMinimum",
+    property: { type: "integer", exclusiveMinimum: 2 },
+    invalid: "2",
+    valid: "3",
+  },
+  {
+    constraint: "exclusiveMaximum",
+    property: { type: "number", exclusiveMaximum: 4 },
+    invalid: "4",
+    valid: "3.5",
+  },
+  {
+    constraint: "enum constraints",
+    property: { type: "number", enum: [1, 2], minimum: 2 },
+    invalid: "1",
+    valid: "2",
+  },
+  {
+    constraint: "format",
+    property: { type: "string", format: "email" },
+    invalid: "invalid-address",
+    valid: "person@example.com",
+  },
+  {
+    constraint: "Unicode minLength",
+    property: { type: "string", minLength: 2 },
+    invalid: "😀",
+    valid: "😀a",
+  },
+  {
+    constraint: "Unicode maxLength",
+    property: { type: "string", maxLength: 2 },
+    invalid: "abc",
+    valid: "😀a",
+  },
+]) {
+  test(`MCP elicitation validates ${constraint} before sending an answer`, async ({
+    page,
+  }) => {
+    const { submissions, errors } = await setup(page, {
+      subject: true,
+      elicitation: {
+        message: "Choose a constrained value",
+        schema: {
+          type: "object",
+          properties: { value: { ...property, title: "Value" } },
+          required: ["value"],
+        },
+      },
+    });
+    await page.goto("/");
+    await page
+      .getByRole("button")
+      .filter({ hasText: "Choose a constrained value" })
+      .click();
+    const dialog = page.getByRole("dialog");
+    const control = dialog.getByLabel("Value", { exact: true });
+    const enter = (value: string) =>
+      "enum" in property
+        ? control.selectOption({ label: value })
+        : control.fill(value);
+    await enter(invalid);
+    await dialog.getByRole("button", { name: "Accept", exact: true }).click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("alert")).toBeVisible();
+    expect(
+      submissions.filter(
+        (item) => item.path === "/api/human-requests/question-one/answer",
+      ),
+    ).toEqual([]);
+    await enter(valid);
+    await dialog.getByRole("button", { name: "Accept", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(
+      submissions.find(
+        (item) => item.path === "/api/human-requests/question-one/answer",
+      )?.body,
+    ).toEqual({
+      action: "accept",
+      content: { value: property.type === "string" ? valid : Number(valid) },
+    });
+    expect(errors).toEqual([]);
+  });
+}
+
+test("a waiting question says when its Run continues on its own", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, {
+    subject: true,
+    answerBy: "2026-10-21T10:30:00Z",
+  });
+  await page.goto("/");
+  const card = page
+    .getByRole("button")
+    .filter({ hasText: "Which market should I examine?" });
+  await expect(card).toContainText(
+    /The Run continues on its own at Oct \d+, \d{2}:\d{2}/,
+  );
+  await card.click();
+  await expect(page.getByRole("dialog")).toContainText(
+    /The Run continues on its own at Oct \d+, \d{2}:\d{2}/,
+  );
+  expect(errors).toEqual([]);
+});
+
+test("a question without an Answer Deadline names no time to continue", async ({
+  page,
+}) => {
+  await setup(page, { subject: true });
+  await page.goto("/");
+  const card = page
+    .getByRole("button")
+    .filter({ hasText: "Which market should I examine?" });
+  await expect(card).toBeVisible();
+  await expect(card).not.toContainText("continues on its own");
+});
+
+test("a waiting question names its time to continue in Japanese", async ({
+  page,
+}) => {
+  await setup(page, {
+    subject: true,
+    locale: "ja-JP",
+    answerBy: "2026-10-21T10:30:00Z",
+  });
+  await page.goto("/");
+  await expect(
+    page
+      .getByRole("button")
+      .filter({ hasText: "Which market should I examine?" }),
+  ).toContainText("に Run が自身の判断で続行します");
+});
+
 test("a question closed at the Answer Deadline reads as unanswered", async ({
   page,
 }) => {
@@ -1332,6 +1721,21 @@ test("a question closed at the Answer Deadline reads as unanswered", async ({
   expect(errors).toEqual([]);
 });
 
+test("revoked history is hidden rather than retaining a stale conversation", async ({
+  page,
+}) => {
+  const { revokeHistory } = await setup(page);
+  await page.goto("/collaboration?channel=thread-one");
+  await expect(
+    page.getByText("Evidence is ready to review.", { exact: true }),
+  ).toBeVisible();
+  revokeHistory();
+  await expect(
+    page.getByText("Evidence is ready to review.", { exact: true }),
+  ).toHaveCount(0);
+  await expect(page.getByRole("alert")).toContainText("unavailable");
+});
+
 test("an inaccessible explicit channel is not silently replaced with another channel", async ({
   page,
 }) => {
@@ -1346,6 +1750,18 @@ test("an inaccessible explicit channel is not silently replaced with another cha
       exact: true,
     }),
   ).toBeVisible();
+});
+
+test("legacy management links are routed into secondary settings", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { subject: true });
+  await page.goto("/agents");
+  await expect(page).toHaveURL(/\/settings\?.*view=agents/);
+  await expect(
+    page.getByRole("heading", { name: "Researcher", exact: true }),
+  ).toBeVisible();
+  expect(errors).toEqual([]);
 });
 
 test("mobile conversation and channel switching do not require horizontal scrolling", async ({
@@ -1428,6 +1844,87 @@ test("older message pages are prepended without losing the latest messages", asy
   ).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test("local run details retain execution memory", async ({ page }) => {
+  const { errors } = await setup(page, { subject: true, runMemory: true });
+  await page.goto("/collaboration?channel=thread-one");
+  await page
+    .getByRole("button", { name: "Execution history", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: "Researcher" })
+    .click();
+  await page.getByText("Memory", { exact: true }).click();
+  await expect(
+    page.getByRole("dialog").locator("details").filter({ hasText: "Memory" }),
+  ).toContainText("Retained execution memory.");
+  expect(errors).toEqual([]);
+});
+
+for (const locale of ["en-US", "ja-JP"] as const) {
+  test(`run details keep the wait, the end, the retry error and unrecorded calls apart in ${locale}`, async ({
+    page,
+  }) => {
+    const ja = locale === "ja-JP";
+    const { errors } = await setup(page, {
+      subject: true,
+      locale,
+      runCauses: {
+        current_wait: {
+          kind: "delivery",
+          detail: "could not serialize access due to concurrent update",
+        },
+        last_transient_error: "database",
+        terminal_cause: {
+          kind: "could_not",
+          detail: "the source files are encrypted",
+        },
+        unrecorded_calls: [{ tool: "fs_write", moved_on: false }],
+      },
+    });
+    await page.goto("/collaboration?channel=thread-one");
+    await page
+      .getByRole("button", {
+        name: ja ? "実行履歴" : "Execution history",
+        exact: true,
+      })
+      .click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button")
+      .filter({ hasText: "Researcher" })
+      .click();
+    const causes = page
+      .getByRole("dialog")
+      .locator("dl")
+      .filter({
+        hasText: ja ? "終了理由" : "Ended because",
+      });
+    const value = (term: string) =>
+      causes
+        .locator("dt", { hasText: term })
+        .locator("xpath=following-sibling::dd[1]");
+    await expect(value(ja ? "待っているもの" : "Waiting for")).toHaveText(
+      `${ja ? "失敗の通知" : "Failure delivery"}: could not serialize access due to concurrent update`,
+    );
+    await expect(value(ja ? "終了理由" : "Ended because")).toHaveText(
+      `${ja ? "エージェントが達成できないと宣言" : "The Agent declared it could not"}: the source files are encrypted`,
+    );
+    await expect(
+      value(ja ? "直近の一時エラー" : "Last transient error"),
+    ).toHaveText(ja ? "データベース" : "Database");
+    await expect(
+      value(ja ? "結果を記録できなかったツール" : "Unrecorded tool calls"),
+    ).toHaveText(
+      ja
+        ? "fs_write は Run が止まる前に結果を記録できず、一部だけ実行された可能性があります。"
+        : "Tool fs_write did not record its outcome before the Run stopped and may have partly happened.",
+    );
+    expect(errors).toEqual([]);
+  });
+}
 
 test("run message attachments stay fixed while an upload is pending", async ({
   page,
@@ -1527,6 +2024,59 @@ test("run media picker follows the effective model route before uploads", async 
   expect(errors).toEqual([]);
 });
 
+test("mobile history remains reachable from Kanban and settings", async ({
+  page,
+}) => {
+  await setup(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const url of ["/kanban", "/settings?view=agents"]) {
+    await page.goto(url);
+    await page.getByRole("button", { name: "Channels", exact: true }).click();
+    await expect(
+      page.getByRole("link", { name: "# Research", exact: true }),
+    ).toBeVisible();
+    await page
+      .getByRole("button", { name: "Close history", exact: true })
+      .click();
+    await expect(
+      page.getByRole("dialog", { name: "Menu", exact: true }),
+    ).toHaveCount(0);
+  }
+});
+
+test("a same-length refreshed page follows a new latest message", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, {
+    latestMessageChangesOnPoll: true,
+    olderMessages: 39,
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  const feed = page.getByRole("region", { name: "Conversation", exact: true });
+  await expect(feed.getByRole("article")).toHaveCount(40);
+  await expect(
+    page.getByText("New latest message.", { exact: true }),
+  ).toBeVisible({
+    timeout: 5000,
+  });
+  await expect(feed.getByRole("article")).toHaveCount(40);
+  await expect
+    .poll(async () =>
+      feed.evaluate((element) => {
+        const messages = element.querySelectorAll("article");
+        const latest = messages[messages.length - 1];
+        return (
+          Math.abs(
+            latest.getBoundingClientRect().bottom -
+              element.getBoundingClientRect().bottom,
+          ) < 5
+        );
+      }),
+    )
+    .toBe(true);
+  expect(errors).toEqual([]);
+});
+
 test("message following keeps context after the latest message and respects reading older history", async ({
   page,
 }) => {
@@ -1595,6 +2145,104 @@ test("message following keeps context after the latest message and respects read
   ).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+for (const locale of ["en-US", "ja-JP"] as const) {
+  test(`progress overview remains reachable after every detail tab in ${locale}`, async ({
+    page,
+  }) => {
+    const ja = locale === "ja-JP";
+    if (ja) await page.setViewportSize({ width: 390, height: 1000 });
+    const { errors } = await setup(page, { subject: true, locale });
+    await page.goto("/collaboration?channel=thread-one");
+    const open = page.getByRole("button", {
+      name: ja ? "状況を表示" : "Show channel status",
+      exact: true,
+    });
+    await open.click();
+    const sheet = page.getByRole("dialog", {
+      name: ja ? "依頼の進捗" : "Request progress",
+    });
+    const nav = sheet.getByRole("tablist");
+    const pause = sheet.getByRole("button", {
+      name: ja
+        ? "このチャンネルの実行を一時停止"
+        : "Pause runs in this channel",
+      exact: true,
+    });
+    await expect(pause).toBeVisible();
+    for (const name of ja
+      ? ["タスクと成果物", "ファイル", "実行履歴"]
+      : ["Tasks and results", "Files", "Execution history"]) {
+      await nav.getByRole("tab", { name, exact: true }).click();
+      await expect(pause).toHaveCount(0);
+      await nav
+        .getByRole("tab", { name: ja ? "概要" : "Overview", exact: true })
+        .click();
+      await expect(pause).toBeVisible();
+    }
+    await nav
+      .getByRole("tab", {
+        name: ja ? "タスクと成果物" : "Tasks and results",
+        exact: true,
+      })
+      .click();
+    await sheet
+      .getByRole("button", { name: ja ? "閉じる" : "Close", exact: true })
+      .click();
+    await expect(sheet).toHaveCount(0);
+    await open.click();
+    await expect(pause).toBeVisible();
+    expect(errors).toEqual([]);
+  });
+}
+
+for (const action of ["task", "participant", "new task"] as const) {
+  test(`overview ${action} replaces the progress sheet with one dismissible dialog`, async ({
+    page,
+  }) => {
+    const { errors } = await setup(page, { subject: true });
+    await page.goto("/collaboration?channel=thread-one");
+    const open = page.getByRole("button", {
+      name: "Show channel status",
+      exact: true,
+    });
+    await open.click();
+    const sheet = page.getByRole("dialog", { name: "Request progress" });
+    if (action === "task")
+      await sheet
+        .getByRole("button")
+        .filter({ hasText: "Collect evidence" })
+        .click();
+    else if (action === "participant")
+      await sheet.getByRole("button").filter({ hasText: "Researcher" }).click();
+    else
+      await sheet
+        .getByRole("button", { name: "Assign a task", exact: true })
+        .click();
+    await expect(sheet).toHaveCount(0);
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toHaveCount(1);
+    if (action === "task")
+      await expect(
+        dialog.getByRole("heading", { name: "Collect evidence", exact: true }),
+      ).toBeVisible();
+    else if (action === "participant")
+      await expect(dialog).toContainText("Thinking");
+    else {
+      await expect(dialog.getByLabel("Title", { exact: true })).toHaveValue("");
+      await expect(dialog.getByLabel("Thread", { exact: true })).toHaveValue(
+        "thread-one",
+      );
+    }
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await open.click();
+    await expect(sheet).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+}
 
 test("revoking a Thread read hides its cached messages and composer without opening another Thread", async ({
   page,
@@ -1776,6 +2424,70 @@ test("channel can resume a paused run outside the state window", async ({
   ).toBeEnabled();
 });
 
+test("search, notifications, thread navigation and persisted theme work", async ({
+  page,
+}) => {
+  const { errors } = await setup(page);
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "# Research", exact: true }),
+  ).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+K");
+  // The history matches Thread titles; a Thread has no goal (#1008).
+  await page.getByRole("searchbox", { name: "Search history" }).fill("plan");
+  await expect(page.getByRole("link", { name: "# Research" })).toHaveCount(0);
+  await page.getByRole("link", { name: "# Planning" }).click();
+  await expect(page).toHaveURL(/channel=thread-two/);
+  await expect(
+    page.getByRole("heading", { name: "# Planning", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Notifications", exact: true })
+    .click();
+  await page
+    .locator(".intent-notifications")
+    .getByRole("button", { name: /Which market should I examine\?/ })
+    .click();
+  await expect(page.locator(".intent-notifications")).toHaveCount(0);
+  await expect(
+    page.getByRole("dialog", { name: "Human input", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Close", exact: true })
+    .click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await page
+    .getByRole("button", { name: "Switch to light theme", exact: true })
+    .click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await page.reload();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await page
+    .getByRole("button", { name: "Account settings", exact: true })
+    .click();
+  await page.getByRole("radio", { name: "System", exact: true }).click();
+  await expect(
+    page.getByRole("radio", { name: "System", exact: true }),
+  ).toBeChecked();
+  expect(await page.evaluate(() => localStorage.getItem("aidash-theme"))).toBe(
+    "system",
+  );
+  await page.keyboard.press("Escape");
+  await page
+    .getByRole("button", { name: "Show channel status", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("tab", { name: "Tasks and results", exact: true })
+    .click();
+  await expect(
+    page.getByRole("button", { name: "Add task", exact: true }),
+  ).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test("composer preserves IME input and safely renders inline formatting", async ({
   page,
 }) => {
@@ -1800,6 +2512,92 @@ test("composer preserves IME input and safely renders inline formatting", async 
     .last();
   await expect(latest.locator("strong")).toHaveText("Important");
   await expect(latest).toContainText("<script>");
+  expect(errors).toEqual([]);
+});
+
+for (const viewport of [
+  { width: 390, height: 844 },
+  { width: 900, height: 400 },
+]) {
+  test(`composer and status remain in view at ${viewport.width}x${viewport.height}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    const { errors } = await setup(page, { olderMessages: 45 });
+    await page.goto("/");
+    await expect(
+      page.getByRole("textbox", { name: "Message", exact: true }),
+    ).toBeInViewport();
+    await expect(
+      page.getByRole("button", { name: "Send", exact: true }),
+    ).toBeInViewport();
+    await page.getByRole("button", { name: "Show channel status" }).click();
+    await expect(
+      page.getByRole("button", { name: "Pause runs in this channel" }),
+    ).toBeInViewport();
+    await page.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(
+      page.getByRole("textbox", { name: "Message", exact: true }),
+    ).toBeInViewport();
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    ).toBe(true);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("thread reference renders light, dark and thread layouts", async ({
+  page,
+}, testInfo) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const { errors } = await setup(page, {
+    subject: true,
+    referenceLayout: true,
+    locale: "ja-JP",
+  });
+  await page.goto("/");
+  await expect(
+    page.getByRole("button", { name: "承認する", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "状況を表示", exact: true }).click();
+  await expect(
+    page.getByRole("button", {
+      name: "このチャンネルの実行を一時停止",
+      exact: true,
+    }),
+  ).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("thread-dark.png") });
+  await page.getByRole("dialog").screenshot({
+    path: testInfo.outputPath("thread-status.png"),
+  });
+  await page.keyboard.press("Escape");
+  await page
+    .locator("form")
+    .filter({ has: page.getByRole("textbox", { name: "メッセージ" }) })
+    .screenshot({
+      path: testInfo.outputPath("thread-composer.png"),
+    });
+  await page
+    .getByRole("button", { name: "ライトテーマに切り替え", exact: true })
+    .click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await page.screenshot({
+    path: testInfo.outputPath("thread-light.png"),
+    animations: "disabled",
+  });
+  // The Thread's Agent work sits in its Results tab (#1008: there are no
+  // reply threads to open beside the conversation).
+  await page.getByRole("tab", { name: /^成果物/ }).click();
+  await expect(
+    page.getByRole("heading", { name: "Agent の作業", exact: true }),
+  ).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("thread-results.png") });
+  await page.setViewportSize({ width: 1280, height: 960 });
+  await page.screenshot({
+    path: testInfo.outputPath("thread-results-tall.png"),
+  });
   expect(errors).toEqual([]);
 });
 
@@ -2113,6 +2911,36 @@ test("paused failure delivery can resume while retaining its invalid Context dia
         submissions.filter(
           (item) =>
             item.path.endsWith("/control") && item.body.action === "resume",
+        ).length,
+    )
+    .toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("channel controls resume a validated failure delivery with an invalid Context", async ({
+  page,
+}) => {
+  const { submissions, errors } = await setup(page, {
+    subject: true,
+    failureDeliveryRun: true,
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page
+    .getByRole("button", { name: "Show channel status", exact: true })
+    .click();
+  const resume = page.getByRole("button", {
+    name: "Resume runs in this channel",
+    exact: true,
+  });
+  await expect(resume).toBeEnabled();
+  await resume.click();
+  await expect
+    .poll(
+      () =>
+        submissions.filter(
+          (item) =>
+            item.path === "/api/executions/run-0/control" &&
+            item.body.action === "resume",
         ).length,
     )
     .toBe(1);
@@ -2773,6 +3601,97 @@ for (const failDecline of [false, true]) {
   });
 }
 
+test("the decline button is absent when the server offers no call", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, {
+    subject: true,
+    semanticPause: "invalidated",
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page
+    .getByRole("button", { name: "Execution history", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: "Researcher" })
+    .click();
+  await expect(
+    page.getByRole("button", { name: "Decline this call" }),
+  ).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("a hidden Run offers declining a paused call without a sentence field", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { subject: true });
+  const declined: Record<string, unknown>[] = [];
+  let control = "PAUSED";
+  await page.route("**/api/executions/run-0**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/declined-calls")) {
+      declined.push(route.request().postDataJSON());
+      control = "ACTIVE";
+      return route.fulfill({ json: { id: "run-0", control } });
+    }
+    if (path.endsWith("/management"))
+      return route.fulfill({
+        json: {
+          id: "run-0",
+          phase: "THINKING",
+          control,
+          control_source: "tenant",
+          may_control: false,
+          ...(control === "PAUSED"
+            ? {
+                declinable_call: {
+                  call: "run-0:3:0",
+                  tool: "task_delegate",
+                  kind: "policy",
+                },
+              }
+            : {}),
+        },
+      });
+    // The Run's content is private to its owner, so the reader gets a plain refusal.
+    return route.fulfill({ status: 403, json: { error: "forbidden" } });
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page
+    .getByRole("button", { name: "Execution history", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: "Researcher" })
+    .click();
+  const panel = page.getByRole("region", { name: "Execution management" });
+  await expect(
+    panel.getByRole("button", { name: "Decline this call", exact: true }),
+  ).toBeVisible();
+  await expect(
+    panel.getByRole("button", { name: /Pause|Cancel execution|Resume/ }),
+  ).toHaveCount(0);
+  await panel
+    .getByRole("button", { name: "Decline this call", exact: true })
+    .click();
+  await expect(panel.getByText("task_delegate")).toBeVisible();
+  // Someone who cannot read the Run cannot send it a message: no sentence field.
+  await expect(panel.getByLabel("Tell the Agent why (optional)")).toHaveCount(
+    0,
+  );
+  await panel
+    .getByRole("button", { name: "Decline and continue", exact: true })
+    .click();
+  await expect.poll(() => declined).toEqual([{ call: "run-0:3:0" }]);
+  await expect(
+    panel.getByRole("button", { name: "Decline this call" }),
+  ).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 for (const failMessage of [false, true]) {
   test(`on another Node the call is declined first and the sentence follows${failMessage ? ", and a retry sends only the sentence" : ""}`, async ({
     page,
@@ -2891,6 +3810,50 @@ for (const failMessage of [false, true]) {
   });
 }
 
+test("thread history continues from its candidate cursor", async ({ page }) => {
+  await setup(page, { locale: "en-US" });
+  const data = fixture();
+  await page.route("**/api/state**", (route) =>
+    route.fulfill({
+      json: {
+        ...data,
+        access: { kind: "subject", tenant: "acme", subject: "alice" },
+        next_cursors: { ...data.next_cursors, threads: "next-page" },
+      },
+    }),
+  );
+  let requested = "";
+  await page.route("**/api/threads?**", (route) => {
+    requested = route.request().url();
+    return route.fulfill({
+      json: {
+        items: [
+          {
+            ...data.threads[0],
+            id: "older-thread",
+            title: "Older thread",
+          },
+        ],
+        next_cursor: null,
+      },
+    });
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page.getByRole("button", { name: /Switch request/ }).click();
+  await page.getByRole("button", { name: "Show more" }).click();
+  await expect(
+    page.getByRole("link", { name: "# Older thread" }),
+  ).toBeVisible();
+  expect(new URL(requested).searchParams.get("cursor")).toBe("next-page");
+  expect(new URL(requested).searchParams.get("node")).toBe(defaultNode.name);
+  await expect(page.getByRole("button", { name: "Show more" })).toHaveCount(0);
+  await page.getByRole("link", { name: "# Older thread" }).click();
+  await expect(page).toHaveURL(/channel=older-thread/);
+  await expect(
+    page.getByRole("heading", { name: "# Older thread" }),
+  ).toBeVisible();
+});
+
 test("pending requests continue within the selected node", async ({ page }) => {
   await setup(page, { locale: "en-US" });
   const data = fixture();
@@ -2958,6 +3921,69 @@ test("pending requests continue within the selected node", async ({ page }) => {
   );
 });
 
+test("an empty pending-request page can continue", async ({ page }) => {
+  await setup(page, { locale: "en-US" });
+  const data = fixture();
+  await page.route("**/api/state**", (route) =>
+    route.fulfill({
+      json: {
+        ...data,
+        human_requests: [],
+        access: { kind: "subject", tenant: "acme", subject: "alice" },
+        next_cursors: { ...data.next_cursors, human_requests: "hidden-page" },
+      },
+    }),
+  );
+  await page.route("**/api/human-requests?**", (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          {
+            ...data.human_requests[0],
+            prompt: "Request beyond hidden candidates",
+          },
+        ],
+        next_cursor: null,
+      },
+    }),
+  );
+  await page.goto("/collaboration?channel=thread-one");
+  await page.getByRole("button", { name: /Decisions 0/ }).click();
+  await page.getByRole("button", { name: "Show more" }).click();
+  await expect(
+    page
+      .getByRole("button", {
+        name: /Information requested.*Request beyond hidden candidates/,
+      })
+      .last(),
+  ).toBeVisible();
+});
+
+test("an opened older thread survives a fresh state window", async ({
+  page,
+}) => {
+  await setup(page, { locale: "en-US" });
+  const data = fixture();
+  await page.route("**/api/threads/older-thread", (route) =>
+    route.fulfill({
+      json: {
+        thread: {
+          ...data.threads[0],
+          id: "older-thread",
+          title: "Older thread",
+        },
+        tasks: [],
+        events: [],
+        messages: [],
+      },
+    }),
+  );
+  await page.goto("/collaboration?channel=older-thread");
+  await expect(
+    page.getByRole("heading", { name: "# Older thread" }),
+  ).toBeVisible();
+});
+
 test("task dependency picker can load older tasks on demand", async ({
   page,
 }) => {
@@ -3007,6 +4033,103 @@ test("task dependency picker can load older tasks on demand", async ({
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await refreshed;
   await expect(dependencies).toHaveValues(["old-task"]);
+});
+
+test("failed task can be abandoned even when older runs exist", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  const data = fixture();
+  const task = { ...data.tasks[0], status: "FAILED" };
+  await page.route("**/api/state**", (route) =>
+    route.fulfill({
+      json: {
+        ...data,
+        tasks: [task],
+        access: { kind: "subject", tenant: "acme", subject: "alice" },
+        next_cursors: { ...data.next_cursors, runs: "older" },
+      },
+    }),
+  );
+  await page.route("**/api/threads/thread-one", (route) =>
+    route.fulfill({
+      json: {
+        thread: data.threads[0],
+        tasks: [task],
+        events: [],
+        messages: [],
+      },
+    }),
+  );
+  await page.goto("/collaboration?channel=thread-one");
+  await page
+    .getByRole("button", { name: "Show channel status", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("tab", { name: "Tasks and results", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: task.title })
+    .click();
+  await expect(page.getByRole("button", { name: /abandon/i })).toBeVisible();
+});
+
+test("open task details omit the cursor on the first execution page", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  const data = fixture();
+  const task = { ...data.tasks[0], status: "OPEN", owner: null };
+  await page.route("**/api/state**", (route) =>
+    route.fulfill({
+      json: {
+        ...data,
+        tasks: [task],
+        runs: [],
+        access: { kind: "subject", tenant: "acme", subject: "alice" },
+        next_cursors: { ...data.next_cursors, runs: null },
+      },
+    }),
+  );
+  await page.route("**/api/threads/thread-one", (route) =>
+    route.fulfill({
+      json: {
+        thread: data.threads[0],
+        tasks: [task],
+        events: [],
+        messages: [],
+      },
+    }),
+  );
+  const cursors: (string | null)[] = [];
+  await page.route(`**/api/tasks/${task.id}/executions**`, (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    cursors.push(params.get("cursor"));
+    return params.has("cursor")
+      ? route.fulfill({ status: 400, json: { error: "invalid cursor" } })
+      : route.fulfill({
+          json: { items: [], next_cursor: null, unconfirmed: [] },
+        });
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page
+    .getByRole("button", { name: "Show channel status", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("tab", { name: "Tasks and results", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: task.title })
+    .click();
+  await expect.poll(() => cursors.length).toBe(1);
+  expect(cursors).toEqual([null]);
+  await expect(page.getByRole("button", { name: /abandon/i })).toBeVisible();
 });
 
 test("a remote decline holder sees only the paused call and cannot send a sentence", async ({
@@ -3368,6 +4491,49 @@ test("Setting Request completes on the matching provider authorization return", 
         )?.body,
     )
     .toEqual({ action: "done" });
+});
+
+test("Setting Request keeps a Japanese node purge pending until the person's operation succeeds", async ({
+  page,
+}) => {
+  const { submissions } = await setup(page, {
+    subject: true,
+    locale: "ja-JP",
+    setting: {
+      kind: "purge",
+      label: "古いノード",
+      target: { type: "node", node: "old-node" },
+    },
+  });
+  let calls = 0;
+  await page.route("**/api/tenants/acme/nodes/old-node/purge", (route) => {
+    calls++;
+    return calls === 1
+      ? route.fulfill({
+          status: 409,
+          json: { error: { message: "まだ削除されていません。" } },
+        })
+      : route.fulfill({ json: {} });
+  });
+  await page.goto("/");
+  await page.getByRole("button").filter({ hasText: "古いノード" }).click();
+  const dialog = page.getByRole("dialog");
+  const purge = dialog.getByRole("button", { name: "完全に消去する" });
+  await expect(purge).toHaveAttribute("data-variant", "destructive");
+  await expect(dialog.getByRole("button", { name: "あとで" })).toBeEnabled();
+  expect(calls).toBe(0);
+  await purge.click();
+  await expect(dialog.getByRole("alert")).toContainText(
+    "まだ削除されていません。",
+  );
+  expect(
+    submissions.filter((item) => item.path.endsWith("/answer")),
+  ).toHaveLength(0);
+  await purge.click();
+  await expect(dialog).toHaveCount(0);
+  expect(
+    submissions.find((item) => item.path.endsWith("/answer"))?.body,
+  ).toEqual({ action: "done", language: "ja" });
 });
 
 test("Setting Request connects a configured OAuth provider for the displayed Scratch Space", async ({

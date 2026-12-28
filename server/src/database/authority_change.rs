@@ -981,6 +981,29 @@ mod tests {
 		worker.close().await;
 	}
 
+	#[rstest]
+	#[case(30, true)]
+	#[case(21, true)]
+	#[case(20, false)]
+	#[case(5, false)]
+	fn the_default_limit_must_fit_twice_in_the_request_limit(
+		#[case] request_seconds: u64,
+		#[case] accepted: bool,
+	) {
+		assert_eq!(
+			validate(Duration::from_secs(request_seconds)).is_ok(),
+			accepted
+		);
+	}
+
+	#[rstest]
+	#[case(Duration::from_secs(30), 30)]
+	#[case(Duration::from_millis(29_001), 30)]
+	#[case(Duration::from_millis(1), 1)]
+	fn retry_after_rounds_up(#[case] left: Duration, #[case] seconds: u64) {
+		assert_eq!(seconds_up(left), seconds);
+	}
+
 	#[test]
 	fn a_pause_answers_only_for_its_own_tenant_and_database() {
 		refuse("database", "paused-tenant", Duration::ZERO, None);

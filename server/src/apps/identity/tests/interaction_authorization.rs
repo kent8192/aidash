@@ -124,6 +124,73 @@ async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn a_request_opens_a_thread_whose_root_task_carries_it(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	// Arrange
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+
+	// Act: a person asks, and the host starts the conducted Thread from the
+	// fixture's saved one-Agent Topology.
+	let created = start_research_handoff(
+		&f,
+		&token,
+		"Scoped conversation",
+		"Complete approved work",
+		"Complete approved work",
+	)
+	.await;
+
+	// Assert: the Root Task carries the request, and the request is the
+	// Thread's first message.
+	let thread = created.thread.id;
+	assert_eq!(created.thread.title, "Scoped conversation");
+	assert_eq!(created.root.thread_id, thread);
+	assert_eq!(created.root.description, "Complete approved work");
+	assert!(created.root.parent_id.is_none());
+	assert_eq!(
+		created
+			.delegation
+			.as_ref()
+			.map(|delegation| delegation.task_id),
+		Some(created.root.id)
+	);
+	let (status, snapshot) = common::get(&app, &token, &format!("/api/threads/{thread}")).await;
+	assert_eq!(status, 200, "{snapshot}");
+	let tasks = snapshot["tasks"].as_array().unwrap();
+	assert!(
+		tasks
+			.iter()
+			.any(|task| task["id"] == json!(created.root.id)),
+		"{snapshot}"
+	);
+	assert!(
+		snapshot["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|message| message["content"] == "Complete approved work"),
+		"{snapshot}"
+	);
+	// Without a target the Thread opens empty.
+	let (status, empty) = common::post(
+		&app,
+		&token,
+		"/api/threads",
+		json!({"title":"Just a Thread"}),
+	)
+	.await;
+	assert!(
+		(400..500).contains(&status),
+		"a Thread without a request or a target is refused: {empty}"
+	);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_attribution(
 	#[future(awt)] fixture: common::ApplicationFixture,
 ) {

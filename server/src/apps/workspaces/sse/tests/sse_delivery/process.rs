@@ -1,6 +1,6 @@
+use super::otlp::OtlpReceiver;
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
-use aidash_server_test_support::otlp::OtlpReceiver;
 use std::{
 	path::{Path, PathBuf},
 	process::{Child, Command},

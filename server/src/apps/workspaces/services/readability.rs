@@ -223,8 +223,67 @@ pub(crate) async fn annotate(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::{
+		apps::{
+			execution::test_database::{DatabaseFixture, database},
+			identity::services::access::Access,
+			workspaces::repositories::topology::test_fixtures::FixtureEnv,
+		},
+		database::fixture::AccessFixture as _,
+		egress_tests::statements::recorded,
+	};
 	use chrono::{Duration, Utc};
 	use serde_json::json;
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn only_conversion_candidates_trigger_duration_reads(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		let env = FixtureEnv::new(&database, "readability").await;
+		let mut lease = Lease::from_access(Access::begin(&env.store, &env.alice).await.unwrap());
+		let thread = Uuid::new_v4();
+		let node = env.node.as_str();
+		let mut items = [
+			"image/png",
+			"application/pdf",
+			"audio/wav",
+			"audio/x-wav",
+			"audio/ogg",
+		]
+		.map(|media_type| ChannelAttachment {
+			id: Uuid::new_v4(),
+			filename: "file".into(),
+			media_type: media_type.into(),
+			size_bytes: 1,
+			no_assigned_agent_can_read: false,
+			description: None,
+			index_state: None,
+		});
+
+		// Even with no duration lookup, every file in this unassigned Thread must warn.
+		let mut files: Vec<_> = items[..4].iter_mut().collect();
+		let (result, statements) = recorded(annotate(&mut lease, thread, node, &mut files)).await;
+		result.unwrap();
+		assert!(files.iter().all(|file| file.no_assigned_agent_can_read));
+		assert!(!statements.iter().any(|sql| sql.contains("duration_ms")));
+
+		let mut mixed: Vec<_> = items.iter_mut().collect();
+		let (result, statements) = recorded(annotate(&mut lease, thread, node, &mut mixed)).await;
+		result.unwrap();
+		assert!(mixed.iter().all(|file| file.no_assigned_agent_can_read));
+		let mut reads = statements.iter().filter(|sql| sql.contains("duration_ms"));
+		let read = reads.next().expect("one duration read for the Ogg file");
+		assert!(reads.next().is_none());
+		assert!(read.contains(&items[4].id.to_string()));
+		assert!(
+			items[..4]
+				.iter()
+				.all(|file| !read.contains(&file.id.to_string()))
+		);
+		lease.finish(Ok(())).await.unwrap();
+	}
 
 	fn fixture() -> (Entry, HashMap<(String, String), Entry>) {
 		let mut agent: Entry = serde_json::from_value(json!({"id":"agent", "version":"1.0.0", "kind":"agent", "name":{"en":"Agent"}, "description":{"en":"Agent"}, "schema":{}, "config":{"instructions":"Work", "model":{"id":"model", "version":"1.0.0"}, "exposure":{"version":"deferred@1"}}})).unwrap();

@@ -59,3 +59,30 @@ pub fn describe(code: &str) -> String {
 		_ => code.to_owned(),
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn every_agent_code_states_the_problem_allowed_values_and_an_example() {
+		for code in AGENT_CODES {
+			let text = guidance(code).unwrap_or_else(|| panic!("{code} has no guidance"));
+			for part in ["What is wrong:", "Allowed:", "Example:"] {
+				assert!(text.contains(part), "{code} lacks {part}: {text}");
+			}
+		}
+	}
+
+	#[test]
+	fn environment_and_authority_codes_are_not_agent_guidance() {
+		for code in [
+			"runner_disk_full",
+			"startup_failed",
+			"Forbidden",
+			"MCP_TIMEOUT",
+		] {
+			assert!(guidance(code).is_none(), "{code}");
+		}
+	}
+}

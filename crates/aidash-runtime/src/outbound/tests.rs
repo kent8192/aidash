@@ -154,6 +154,23 @@ async fn the_loop_ends_when_its_token_may_not_go_on() {
 
 #[rstest]
 #[tokio::test]
+async fn stopping_before_admission_does_not_scan_outbound_work() {
+	let repository = Arc::new(Repository::new(1, false));
+	let (_stop, receiver) = watch::channel(true);
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			run(outside, repository.clone(), repository.clone(), receiver)
+				.await
+				.unwrap();
+		},
+	))
+	.await;
+	assert_eq!(repository.scans.load(Ordering::SeqCst), 0);
+}
+
+#[rstest]
+#[tokio::test]
 async fn outbound_concurrency_is_bounded_and_stop_drains_the_owned_batch() {
 	let repository = Arc::new(Repository::new(16, true));
 	let (stop, receiver) = watch::channel(false);
@@ -186,4 +203,30 @@ async fn outbound_concurrency_is_bounded_and_stop_drains_the_owned_batch() {
 	assert_eq!(repository.snapshots.load(Ordering::SeqCst), 16);
 	assert_eq!(repository.maximum.load(Ordering::SeqCst), 8);
 	assert_eq!(repository.active.load(Ordering::SeqCst), 0);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn an_empty_batch_retains_the_original_polling_interval() {
+	let repository = Arc::new(Repository::new(0, false));
+	let (stop, receiver) = watch::channel(false);
+	let observe = async {
+		repository.entered.notified().await;
+		tokio::time::advance(Duration::from_millis(299)).await;
+		tokio::task::yield_now().await;
+		assert_eq!(repository.scans.load(Ordering::SeqCst), 1);
+		tokio::time::advance(Duration::from_millis(1)).await;
+		while repository.scans.load(Ordering::SeqCst) < 2 {
+			repository.entered.notified().await;
+		}
+		assert_eq!(repository.scans.load(Ordering::SeqCst), 2);
+		stop.send_replace(true);
+	};
+	let run_loop =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| run(outside, repository.clone(), repository.clone(), receiver).await,
+		));
+	let (result, ()) = tokio::join!(run_loop, observe);
+	result.unwrap();
 }

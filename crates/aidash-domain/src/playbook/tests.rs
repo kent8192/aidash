@@ -120,6 +120,13 @@ fn errors(value: &Value) -> Vec<Violation> {
 	}
 }
 
+fn decode_error(value: &Value) -> Vec<Violation> {
+	match Playbook::decode(&value.to_string()) {
+		Ok(_) => panic!("the document must not decode: {value}"),
+		Err(violations) => violations,
+	}
+}
+
 fn has(errors: &[Violation], rule: Rule, code: &str, path: &str) {
 	assert!(
 		errors
@@ -200,6 +207,65 @@ fn from_topology_limits_the_description_and_keeps_the_task_deliverable() {
 }
 
 #[test]
+fn the_contract_example_decodes_and_keeps_what_it_says() {
+	let playbook = decode(&contract_example());
+	assert_eq!(playbook.tasks.len(), 2);
+	assert_eq!(playbook.inputs.len(), 1);
+	assert_eq!(playbook.inputs[0].name, "books");
+	assert_eq!(playbook.tasks[0].id, "write");
+	assert_eq!(
+		playbook.tasks[0].seats()[0].r#ref.as_deref(),
+		Some("book-skill-writer")
+	);
+	assert_eq!(playbook.tasks[0].seats()[1].kind, SeatKind::Any);
+	assert_eq!(
+		playbook.tasks[1].dependencies[0].confirmed_by,
+		crate::topology::task_plan::Confirmation::Conductor
+	);
+	assert_eq!(
+		playbook.open_seats(),
+		vec![
+			("write".to_owned(), "checker".to_owned()),
+			("themes".to_owned(), "theme-writer".to_owned())
+		]
+	);
+	assert_eq!(
+		playbook
+			.seat_instructions("write")
+			.get("writer")
+			.map(String::as_str),
+		Some("Keep page markers. Front-load SKILL.md.")
+	);
+	assert!(playbook.seat_instructions("themes").is_empty());
+	assert!(playbook.seat_instructions("no-such-task").is_empty());
+	// Without a Thread from the writer, no work can reach the checker.
+	let violations = playbook.violations();
+	assert!(
+		violations
+			.iter()
+			.any(|violation| violation.code == "unreachable"
+				&& violation.path.starts_with("/tasks/write/topology"))
+	);
+	lacks(&violations, "unknown_participant");
+}
+
+#[test]
+fn the_document_has_a_schema_that_accepts_the_contract_example_and_its_own_output() {
+	let value = contract_example();
+	let schema = serde_json::to_value(schemars::schema_for!(Playbook)).expect("a JSON schema");
+	let validator = jsonschema::validator_for(&schema).expect("the derived schema is valid");
+	assert!(
+		validator.is_valid(&value),
+		"{:#?}",
+		validator.iter_errors(&value).collect::<Vec<_>>()
+	);
+	let playbook = decode(&value);
+	let output = serde_json::to_value(&playbook).expect("the document serializes");
+	assert!(validator.is_valid(&output), "{output:#}");
+	assert!(Playbook::decode(&output.to_string()).is_ok());
+}
+
+#[test]
 fn lengths_are_counted_in_characters_at_their_edges() {
 	let mut value = one_task();
 	value["description"] = json!("界".repeat(MAX_DESCRIPTION_CHARS));
@@ -228,6 +294,145 @@ fn lengths_are_counted_in_characters_at_their_edges() {
 		Rule::Form,
 		"goal_example_length",
 		"/goal_example",
+	);
+}
+
+#[test]
+fn inputs_are_bounded_and_each_name_and_description_is_bounded() {
+	let mut value = one_task();
+	value["inputs"] = json!(
+		(0..MAX_INPUTS)
+			.map(|index| json!({"name": format!("input-{index}"), "description": "A file."}))
+			.collect::<Vec<_>>()
+	);
+	assert!(errors(&value).is_empty());
+	value["inputs"] = json!(
+		(0..=MAX_INPUTS)
+			.map(|index| json!({"name": format!("input-{index}"), "description": "A file."}))
+			.collect::<Vec<_>>()
+	);
+	has(&errors(&value), Rule::Form, "input_count", "/inputs");
+
+	let mut value = one_task();
+	value["inputs"] = json!([{
+		"name": "n".repeat(MAX_INPUT_NAME_CHARS),
+		"description": "d".repeat(MAX_INPUT_DESCRIPTION_CHARS)
+	}]);
+	assert!(errors(&value).is_empty());
+	value["inputs"] = json!([{
+		"name": "n".repeat(MAX_INPUT_NAME_CHARS + 1),
+		"description": "d".repeat(MAX_INPUT_DESCRIPTION_CHARS + 1)
+	}]);
+	let violations = errors(&value);
+	has(
+		&violations,
+		Rule::Form,
+		"input_name_length",
+		"/inputs/0/name",
+	);
+	has(
+		&violations,
+		Rule::Form,
+		"input_description_length",
+		"/inputs/0/description",
+	);
+}
+
+#[test]
+fn there_are_one_to_thirty_two_tasks() {
+	let mut value = one_task();
+	value["tasks"] = json!([]);
+	has(&errors(&value), Rule::Form, "task_count", "/tasks");
+
+	let tasks: Vec<Value> = (0..MAX_TASKS)
+		.map(|index| {
+			task(
+				&format!("t{index}"),
+				solo(agent_seat("worker", "an-agent@1")),
+			)
+		})
+		.collect();
+	let mut value = playbook(tasks);
+	assert!(errors(&value).is_empty());
+	value["tasks"].as_array_mut().unwrap().push(task(
+		"one-too-many",
+		solo(agent_seat("worker", "an-agent@1")),
+	));
+	has(&errors(&value), Rule::Form, "task_count", "/tasks");
+}
+
+#[test]
+fn the_document_is_at_most_one_mebibyte_of_json() {
+	let value = one_task();
+	let mut input = value.to_string();
+	input.push_str(&" ".repeat(MAX_DOCUMENT_BYTES - input.len()));
+	assert!(Playbook::decode(&input).is_ok());
+	let oversized = " ".repeat(MAX_DOCUMENT_BYTES + 1);
+	assert_eq!(
+		Playbook::decode(&oversized).unwrap_err()[0].code,
+		"document_size"
+	);
+}
+
+#[test]
+fn a_seat_states_its_description_its_why_and_its_instruction_within_their_limits() {
+	let mut value = one_task();
+	value["tasks"][0]["topology"]["participants"][0]["instruction"] =
+		json!("i".repeat(MAX_SEAT_INSTRUCTION_CHARS));
+	value["tasks"][0]["topology"]["participants"][0]["description"] =
+		json!("d".repeat(MAX_SEAT_DESCRIPTION_CHARS));
+	assert!(errors(&value).is_empty());
+
+	value["tasks"][0]["topology"]["participants"][0]["instruction"] =
+		json!("i".repeat(MAX_SEAT_INSTRUCTION_CHARS + 1));
+	value["tasks"][0]["topology"]["participants"][0]["description"] =
+		json!("d".repeat(MAX_SEAT_DESCRIPTION_CHARS + 1));
+	let violations = errors(&value);
+	has(
+		&violations,
+		Rule::Form,
+		"seat_instruction_length",
+		"/tasks/main/topology/participants/worker/instruction",
+	);
+	has(
+		&violations,
+		Rule::Form,
+		"seat_description_length",
+		"/tasks/main/topology/participants/worker/description",
+	);
+
+	let mut value = one_task();
+	value["tasks"][0]["topology"]["participants"][0]["why"] = json!("w".repeat(MAX_SEAT_WHY_CHARS));
+	assert!(errors(&value).is_empty());
+	value["tasks"][0]["topology"]["participants"][0]["why"] =
+		json!("w".repeat(MAX_SEAT_WHY_CHARS + 1));
+	has(
+		&errors(&value),
+		Rule::Form,
+		"why_length",
+		"/tasks/main/topology/participants/worker/why",
+	);
+}
+
+#[test]
+fn an_open_seat_must_say_what_it_does() {
+	let mut value = one_task();
+	value["tasks"][0]["topology"]["participants"][0] = open_seat(
+		"worker",
+		"agent",
+		"Reads one book and writes one Skill for it.",
+	);
+	assert!(errors(&value).is_empty());
+
+	value["tasks"][0]["topology"]["participants"][0]
+		.as_object_mut()
+		.unwrap()
+		.remove("description");
+	has(
+		&errors(&value),
+		Rule::Form,
+		"seat_description_required",
+		"/tasks/main/topology/participants/worker/description",
 	);
 }
 
@@ -348,6 +553,128 @@ fn a_saved_node_selection_round_trips_through_a_playbook() {
 		let applied = serde_json::to_value(restored.single_topology().unwrap()).unwrap();
 		assert_eq!(applied["participants"][0], member);
 	}
+}
+
+#[test]
+fn a_named_remote_agent_requires_a_filled_node_seat_and_a_valid_reference() {
+	let mut value = one_task();
+	value["tasks"][0]["topology"]["participants"][0]["agent"] = json!("reviewer");
+	let path = "/tasks/main/topology/participants/worker/agent";
+	has(
+		&errors(&value),
+		Rule::Form,
+		"node_agent_not_applicable",
+		path,
+	);
+	let seat = &mut value["tasks"][0]["topology"]["participants"][0];
+	seat["kind"] = json!("node");
+	seat["ref"] = json!("aidash://peer/brave-otter-k3m9q2xa");
+	seat["agent"] = json!("reviewer@");
+	has(&errors(&value), Rule::Form, "invalid_agent_reference", path);
+}
+
+#[test]
+fn a_duplicate_seat_id_is_reported_at_the_seat() {
+	let mut value = one_task();
+	value["tasks"][0]["topology"] = json!({
+		"participants": [
+			agent_seat("worker", "a@1"),
+			agent_seat("worker", "b@1")
+		],
+		"threads": [],
+		"entry_points": ["worker"],
+		"exit_points": ["worker"],
+		"why_entry_exit": "The seat receives and returns."
+	});
+	has(
+		&errors(&value),
+		Rule::Form,
+		"duplicate_id",
+		"/tasks/main/topology/participants/worker/id",
+	);
+}
+
+#[test]
+fn an_unknown_field_is_refused_at_every_level() {
+	for (path, mutate) in [
+		("/extra", 0),
+		("/tasks/main/extra", 1),
+		("/tasks/main/topology/participants/worker/extra", 2),
+	] {
+		let mut value = one_task();
+		match mutate {
+			0 => value["extra"] = json!(true),
+			1 => value["tasks"][0]["extra"] = json!(true),
+			_ => value["tasks"][0]["topology"]["participants"][0]["extra"] = json!(true),
+		}
+		let violations = decode_error(&value);
+		has(&violations, Rule::Form, "unknown_field", path);
+	}
+}
+
+#[test]
+fn a_seat_cannot_name_a_secret() {
+	// A seat has no `secrets` field, so the closed document refuses one. This
+	// is what publication check 5's Secret part rests on.
+	let mut value = one_task();
+	value["tasks"][0]["topology"]["participants"][0]["secrets"] = json!(["anthropic_api_key"]);
+	let violations = decode_error(&value);
+	has(
+		&violations,
+		Rule::Form,
+		"unknown_field",
+		"/tasks/main/topology/participants/worker/secrets",
+	);
+}
+
+#[test]
+fn a_bad_thread_is_reported_under_its_task() {
+	let mut value = playbook(vec![task(
+		"write",
+		chain(
+			vec![
+				agent_seat("writer", "book-skill-writer@1"),
+				agent_seat("checker", "skill-checker@1"),
+			],
+			&["writer", "checker", "ghost"],
+		),
+	)]);
+	// The chain names a Participant the team lacks; keep the Thread and points
+	// consistent so that the only team violation is the unknown name.
+	value["tasks"][0]["topology"]["entry_points"] = json!(["writer"]);
+	value["tasks"][0]["topology"]["exit_points"] = json!(["ghost"]);
+	let violations = errors(&value);
+	has(
+		&violations,
+		Rule::Form,
+		"unknown_participant",
+		"/tasks/write/topology/threads/0/participants/2",
+	);
+}
+
+#[test]
+fn a_parent_must_name_a_task_and_form_no_cycle() {
+	let mut value = playbook(vec![
+		task("first", solo(agent_seat("worker", "a@1"))),
+		task("second", solo(agent_seat("worker", "a@1"))),
+	]);
+	value["tasks"][0]["parent"] = json!("second");
+	value["tasks"][1]["parent"] = json!("first");
+	has(
+		&errors(&value),
+		Rule::Cycles,
+		"task_parent_cycle",
+		"/tasks/first",
+	);
+
+	let mut value = playbook(vec![task("first", solo(agent_seat("worker", "a@1")))]);
+	value["tasks"][0]["parent"] = json!("ghost");
+	has(
+		&errors(&value),
+		Rule::Form,
+		"unknown_task_parent",
+		"/tasks/first/parent",
+	);
 }
 
 #[test]

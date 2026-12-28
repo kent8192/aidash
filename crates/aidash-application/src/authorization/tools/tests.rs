@@ -1,7 +1,7 @@
 use super::*;
 use crate::ports::authorization::tools::{AgentToolRepository, AgentToolScope};
 use aidash_domain::ForbiddenReason;
-use aidash_domain::coordination::task::TaskRefusal;
+use aidash_domain::coordination::{call::CallRefusal, task::TaskRefusal};
 use aidash_domain::{
 	HumanRequest, Task,
 	policy::Resource,
@@ -88,6 +88,73 @@ async fn renamed_builtin_keeps_its_grant_resource_and_agent_flag(
 		Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::AgentFlag
 	));
 	assert_eq!(repository.calls(), before);
+}
+
+#[rstest]
+#[case::policy(Some(Error::Unauthorized), RefusalCheck::Policy)]
+#[case::catalog(
+	Some(Error::ForbiddenBecause(ForbiddenReason::NotVisible)),
+	RefusalCheck::Catalog
+)]
+#[tokio::test]
+async fn catalog_refusals_keep_policy_apart_from_catalog_approval(
+	mut repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+	#[case] denial: Option<Error>,
+	#[case] expected: RefusalCheck,
+) {
+	repository.catalog_denial = denial;
+	let contract = ToolContract::registry(
+		reference(),
+		&ToolConfig::Native {
+			operation: "echo".into(),
+			allowed_hosts: vec![],
+		},
+	);
+	let result = gate(
+		&repository,
+		&run,
+		&agent,
+		&call("no_index_here", json!({})),
+		&contract,
+	)
+	.await;
+	let Err(Error::AuthorityRefused(refusal)) = result else {
+		panic!("expected an authority refusal, got {result:?}");
+	};
+	assert_eq!(refusal.check, expected);
+	assert_eq!(refusal.tool, "no_index_here");
+	assert_eq!(refusal.action.as_deref(), Some("tool.invoke"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn renamed_registry_alias_uses_exact_reference(
+	repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	let contract = ToolContract::registry(
+		reference(),
+		&ToolConfig::Native {
+			operation: "echo".into(),
+			allowed_hosts: vec![],
+		},
+	);
+	gate(
+		&repository,
+		&run,
+		&agent,
+		&call("no_index_here", json!({})),
+		&contract,
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		repository.calls(),
+		["lease", "catalog:configured:tool.invoke", "release"]
+	);
 }
 
 #[rstest]
@@ -229,6 +296,43 @@ async fn external_agent_alias_checks_its_admitted_source_before_dispatch(
 	));
 }
 
+#[rstest]
+#[tokio::test]
+async fn filter_leaves_remote_tools_to_the_federation_tool_lists(
+	mut repository: Repository,
+	agent: AgentConfig,
+) {
+	repository.remote = true;
+	let mut tools = BTreeMap::from([
+		(
+			"create_alias".into(),
+			aidash_domain::tool::builtin_contract("task_create").unwrap(),
+		),
+		(
+			"external_alias".into(),
+			aidash_domain::tool::builtin_contract("outbound_get").unwrap(),
+		),
+		(
+			"registered_alias".into(),
+			ToolContract::registry(
+				reference(),
+				&ToolConfig::Native {
+					operation: "echo".into(),
+					allowed_hosts: vec![],
+				},
+			),
+		),
+	]);
+	filter_tools(&repository, &agent, &mut tools, Clone::clone)
+		.await
+		.unwrap();
+	// Remote use is decided per call from Tool Reach and the lists (ADR 0139).
+	assert_eq!(
+		tools.keys().map(String::as_str).collect::<Vec<_>>(),
+		["create_alias", "external_alias", "registered_alias"]
+	);
+}
+
 // Fixtures assemble contracts just as the native tool composition does.
 async fn authorize(
 	repository: &Repository,
@@ -358,6 +462,7 @@ struct Journal {
 #[derive(Clone, Copy)]
 enum Outcome {
 	Forbidden,
+	Unauthorized,
 	Missing,
 	Fault,
 }
@@ -542,6 +647,7 @@ impl AgentToolScope for Scope<'_> {
 		}
 		match self.0.outcomes.get(&(resource.id.clone(), action.into())) {
 			Some(Outcome::Forbidden) => Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)),
+			Some(Outcome::Unauthorized) => Err(Error::Unauthorized),
 			Some(Outcome::Missing) => Err(Error::NotFound("saved tool".into())),
 			Some(Outcome::Fault) => Err(Error::Port(Box::new(std::io::Error::other(
 				"require fault",
@@ -553,6 +659,7 @@ impl AgentToolScope for Scope<'_> {
 		self.0.record(format!("denied:{}:{action}", resource.id));
 		match self.0.outcomes.get(&(resource.id.clone(), action.into())) {
 			Some(Outcome::Forbidden) => Ok(true),
+			Some(Outcome::Unauthorized) => Err(Error::Unauthorized),
 			Some(Outcome::Missing) => Err(Error::NotFound("saved tool".into())),
 			Some(Outcome::Fault) => Err(Error::Port(Box::new(std::io::Error::other("deny fault")))),
 			None => Ok(false),
@@ -628,6 +735,53 @@ fn assert_fault(error: Error, message: &str) {
 	);
 }
 #[rstest]
+#[case::create("task_create")]
+#[case::delegate("task_delegate")]
+#[case::memory("memory_amend")]
+#[case::retrieval("workspace_read")]
+#[tokio::test]
+async fn disabled_local_tool_flags_precede_acquiring_authority(
+	repository: Repository,
+	run: RunMetadata,
+	mut agent: AgentConfig,
+	#[case] name: &str,
+) {
+	agent.operations.remove("task_create");
+	agent.operations.remove("task_delegate");
+	agent.operations.remove("task_assign");
+	agent.operations.remove("memory_amend");
+	agent.operations.remove("thread_read");
+	assert!(matches!(
+		authorize(&repository, &run, &agent, &call(name, json!({}))).await,
+		Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::AgentFlag
+	));
+	assert!(repository.calls().is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn remote_refresh_precedes_even_a_disabled_tool_flag(
+	mut repository: Repository,
+	run: RunMetadata,
+	mut agent: AgentConfig,
+) {
+	repository.remote = true;
+	agent.operations.remove("task_create");
+	assert!(matches!(
+		authorize(&repository, &run, &agent, &call("task_create", json!({}))).await,
+		Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::AgentFlag
+	));
+	assert_eq!(repository.calls(), vec!["replace"]);
+	assert!(repository.decisions().is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn local_refresh_has_no_authority_io(repository: Repository) {
+	crate::OutsideTx::test_root(async |outside| refresh(outside, &repository).await)
+		.await
+		.unwrap();
+	assert!(repository.calls().is_empty());
+}
+#[rstest]
 #[tokio::test]
 async fn missing_remote_lease_denies_before_tool_authorization(
 	mut repository: Repository,
@@ -650,6 +804,58 @@ async fn missing_remote_lease_denies_before_tool_authorization(
 	assert!(repository.decisions().is_empty());
 }
 #[rstest]
+#[case::replace("replace", vec!["replace"])]
+#[tokio::test]
+async fn refresh_failures_release_authority_and_keep_the_adapter_fault(
+	mut repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+	#[case] fault: &'static str,
+	#[case] expected: Vec<&str>,
+) {
+	repository.remote = true;
+	repository.fault = Some(fault);
+	assert_fault(
+		authorize(
+			&repository,
+			&run,
+			&agent,
+			&call("workspace_read", json!({})),
+		)
+		.await
+		.err()
+		.unwrap(),
+		&format!("{fault} fault"),
+	);
+	assert_eq!(repository.calls(), expected);
+}
+#[rstest]
+#[tokio::test]
+async fn remote_tool_evaluation_reacquires_after_releasing_its_refresh_lease(
+	mut repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	repository.remote = true;
+	authorize(
+		&repository,
+		&run,
+		&agent,
+		&call("workspace_read", json!({})),
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		repository.calls(),
+		vec![
+			"replace",
+			"lease",
+			"require:builtin:workspace_read:tool.invoke",
+			"release"
+		]
+	);
+}
+#[rstest]
 #[tokio::test]
 async fn unknown_builtin_is_denied_after_its_invoke_decision(
 	repository: Repository,
@@ -661,6 +867,39 @@ async fn unknown_builtin_is_denied_after_its_invoke_decision(
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 	assert_eq!(repository.calls(), Vec::<&str>::new());
+}
+#[rstest]
+#[tokio::test]
+async fn native_plugin_requires_the_pinned_catalog_without_a_builtin_decision(
+	repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	authorize(&repository, &run, &agent, &call("plugin_0", json!({})))
+		.await
+		.unwrap();
+	assert_eq!(
+		repository.calls(),
+		vec!["lease", "catalog:configured:tool.invoke", "release"]
+	);
+	assert!(repository.decisions().is_empty());
+}
+#[rstest]
+#[case::missing_index("plugin_9",vec![])]
+#[case::malformed_index("plugin_bad",vec![])]
+#[tokio::test]
+async fn unavailable_aliases_are_rejected_before_tool_authorization(
+	repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+	#[case] name: &str,
+	#[case] expected: Vec<&str>,
+) {
+	assert!(matches!(
+		authorize(&repository, &run, &agent, &call(name, json!({}))).await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	assert_eq!(repository.calls(), expected);
 }
 #[rstest]
 #[case::disabled(true)]
@@ -718,6 +957,80 @@ async fn a_read_only_registry_tool_refuses_an_explicit_policy_deny(
 
 #[rstest]
 #[tokio::test]
+async fn an_agent_plugin_requires_target_execution_and_thread_creation(
+	mut repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	repository.catalog.config =
+		json!({"transport":"agent","node_id":run.home_node,"agent":{"id":"target","version":"1"}});
+	authorize(&repository, &run, &agent, &call("plugin_0", json!({})))
+		.await
+		.unwrap();
+	assert_eq!(
+		repository.calls(),
+		vec![
+			"lease".into(),
+			"catalog:configured:tool.invoke".into(),
+			"catalog:target:agent.execute".into(),
+			format!("require:{}:task.create", run.thread_id),
+			"release".into()
+		]
+	);
+	let decisions = repository.decisions();
+	assert_eq!(decisions[0].0.attributes, json!({}));
+	assert_eq!(decisions[0].0.kind, "thread");
+}
+#[rstest]
+#[tokio::test]
+async fn malformed_plugin_configuration_keeps_the_json_error(
+	mut repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	repository.catalog.config = json!({"transport":"unsupported"});
+	assert!(matches!(
+		authorize(&repository, &run, &agent, &call("plugin_0", json!({}))).await,
+		Err(Error::Json(_))
+	));
+	assert_eq!(
+		repository.calls(),
+		vec!["lease", "catalog:configured:tool.invoke", "release"]
+	);
+}
+#[rstest]
+#[case::files("file_read")]
+#[case::shell("shell_poll")]
+#[case::python("python_poll")]
+#[case::patch("apply_patch")]
+#[case::sharing("file_share")]
+#[case::outbound("outbound_get")]
+#[tokio::test]
+async fn core_tools_require_invoke_and_the_declared_capability(
+	repository: Repository,
+	run: RunMetadata,
+	mut agent: AgentConfig,
+	#[case] name: &str,
+) {
+	agent.core_capabilities.files = true;
+	agent.core_capabilities.shell = true;
+	agent.core_capabilities.python = true;
+	agent.core_capabilities.patch = true;
+	agent.core_capabilities.sharing = true;
+	authorize(&repository, &run, &agent, &call(name, json!({})))
+		.await
+		.unwrap();
+	assert_eq!(
+		repository.calls(),
+		vec![
+			"lease".into(),
+			format!("require:builtin:{name}:tool.invoke"),
+			"release".into()
+		]
+	);
+}
+#[rstest]
+#[tokio::test]
 async fn missing_core_capability_is_denied_after_the_invoke_check(
 	repository: Repository,
 	run: RunMetadata,
@@ -731,6 +1044,56 @@ async fn missing_core_capability_is_denied_after_the_invoke_check(
 	assert_eq!(
 		repository.calls(),
 		vec!["lease", "require:builtin:file_read:tool.invoke", "release"]
+	);
+}
+#[rstest]
+#[case::read("skill_asset_read", json!({"alias":"skill"}))]
+#[tokio::test]
+async fn core_skill_operations_use_the_skill_flag_even_for_a_minimal_input(
+	mut repository: Repository,
+	run: RunMetadata,
+	mut agent: AgentConfig,
+	#[case] name: &str,
+	#[case] arguments: Value,
+) {
+	agent.core_capabilities.skills = true;
+	asset_snapshot(&mut repository, &run);
+	authorize(&repository, &run, &agent, &call(name, arguments))
+		.await
+		.unwrap();
+	assert!(
+		repository
+			.calls()
+			.iter()
+			.all(|name| !name.starts_with("catalog:"))
+	);
+	assert_eq!(repository.decisions().len(), 1);
+}
+#[rstest]
+#[tokio::test]
+async fn a_remote_grant_run_discovers_through_its_home_without_a_hop_limit(
+	mut repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	// Multi-hop delegation (#654, ADR 0109): discovery is a Home command, so this
+	// Node checks only that its policy lets the Run use the tool.
+	repository.remote = true;
+	authorize(
+		&repository,
+		&run,
+		&agent,
+		&call("agent_discover", json!({})),
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		repository
+			.decisions()
+			.into_iter()
+			.map(|(resource, action)| (resource.id, action))
+			.collect::<Vec<_>>(),
+		vec![("builtin:agent_discover".into(), "tool.invoke".into())]
 	);
 }
 #[rstest]
@@ -804,6 +1167,77 @@ async fn protected_builtins_use_the_saved_resource_and_exact_action(
 	}
 }
 #[rstest]
+#[tokio::test]
+async fn task_delegation_checks_target_catalog_before_saved_task_visibility(
+	repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	authorize(
+		&repository,
+		&run,
+		&agent,
+		&call(
+			"task_delegate",
+			json!({"task_id":id(9),"node_id":run.home_node,"agent":reference()}),
+		),
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		repository.calls(),
+		vec![
+			"lease".into(),
+			"require:builtin:task_delegate:tool.invoke".into(),
+			"catalog:configured:agent.execute".into(),
+			format!("task_read:{}", id(9)),
+			"task_resource".into(),
+			format!("require:{}:task.delegate", id(9)),
+			"release".into()
+		]
+	);
+	assert_eq!(
+		repository.decisions()[1].0.attributes,
+		json!({"revision":7,"creator":"saved creator"})
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn a_task_id_that_is_no_uuid_is_a_typed_refusal(
+	repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	let result = authorize(
+		&repository,
+		&run,
+		&agent,
+		&call("task_delegate", json!({"task_id":"invalid"})),
+	)
+	.await;
+
+	assert!(
+		matches!(result, Err(Error::ToolRefused(ref refusal)) if *refusal == CallRefusal::TaskIdInvalid.refused()),
+		"{result:?}"
+	);
+}
+#[rstest]
+#[case::missing_policy("task_assign",json!({}),CallRefusal::GenerationPolicyMissing)]
+#[tokio::test]
+async fn invalid_builtin_arguments_keep_the_existing_error_after_invoke(
+	repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+	#[case] name: &str,
+	#[case] arguments: Value,
+	#[case] expected: CallRefusal,
+) {
+	assert!(
+		matches!(authorize(&repository,&run,&agent,&call(name,arguments)).await,Err(Error::ToolRefused(ref actual)) if *actual==expected.refused())
+	);
+	assert_eq!(repository.decisions().len(), 1);
+}
+#[rstest]
 #[case::short_name(json!({"task_id":id(9),"node_id":"fancy-egret"}))]
 #[case::missing(json!({"task_id":id(9)}))]
 #[tokio::test]
@@ -875,6 +1309,78 @@ async fn an_existing_task_refused_by_policy_stays_an_authority_pause(
 				&& refusal.action.as_deref() == Some("task.delegate")),
 		"{result:?}"
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn an_unauthorized_policy_require_is_an_authority_pause_naming_the_tool(
+	mut repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	repository.outcomes.insert(
+		(id(9).to_string(), "task.delegate".into()),
+		Outcome::Unauthorized,
+	);
+	let result = authorize(
+		&repository,
+		&run,
+		&agent,
+		&call(
+			"task_delegate",
+			json!({"task_id":id(9),"node_id":run.home_node,"agent":reference()}),
+		),
+	)
+	.await;
+	assert!(
+		matches!(result, Err(Error::AuthorityRefused(ref refusal))
+			if refusal.check == RefusalCheck::Policy
+				&& refusal.tool == "task_delegate"
+				&& refusal.action.as_deref() == Some("task.delegate")),
+		"{result:?}"
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn malformed_delegate_agent_is_a_rejected_call(
+	repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	assert!(matches!(
+		authorize(
+			&repository,
+			&run,
+			&agent,
+			&call(
+				"task_delegate",
+				json!({"task_id":id(9),"node_id":run.home_node,"agent":null})
+			)
+		)
+		.await,
+		Err(Error::ToolRefused(_))
+	));
+	assert_eq!(repository.decisions().len(), 1);
+}
+#[rstest]
+#[tokio::test]
+async fn outside_version_checks_the_task_resource(
+	repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	authorize(
+		&repository,
+		&run,
+		&agent,
+		&call("deliverable_note", json!({})),
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		repository.decisions()[1].0.attributes,
+		json!({"creator":"saved creator","revision":7})
+	);
+	assert_eq!(repository.decisions()[1].1, "task.complete");
 }
 #[rstest]
 #[tokio::test]
@@ -1056,6 +1562,55 @@ async fn only_task_delegate_names_another_task_and_its_own_task_keeps_its_contex
 		.is_none()
 	);
 }
+#[rstest]
+#[tokio::test]
+async fn a_remote_grant_run_names_a_home_task_only_by_its_id(
+	mut repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	repository.remote = true;
+	let result = authorize(
+		&repository,
+		&run,
+		&agent,
+		&call(
+			"task_delegate",
+			json!({"task_id":"not-a-task","node_id":"aidash://third/node","agent":reference()}),
+		),
+	)
+	.await;
+	assert!(matches!(result, Err(Error::ToolRefused(_))), "{result:?}");
+	assert!(
+		!repository
+			.decisions()
+			.iter()
+			.any(|(_, action)| action == "task.delegate")
+	);
+}
+#[rstest]
+#[case::memory("memory_amend")]
+#[case::generation("task_assign")]
+#[tokio::test]
+/// Memory and Generation name Home resources a remote Run's tools are forwarded to (ADR 0139).
+async fn remote_execution_names_home_resources_for_forwarded_tools(
+	mut repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+	#[case] name: &str,
+) {
+	repository.remote = true;
+	assert!(matches!(
+		authorize(
+			&repository,
+			&run,
+			&agent,
+			&call(name, json!({"policy_id":"saved"}))
+		)
+		.await,
+		Ok(())
+	));
+}
 /// A deferred snapshot binding the configured Registry Skill; returns its alias.
 fn asset_snapshot(repository: &mut Repository, run: &RunMetadata) -> String {
 	let node = run.home_node.as_str();
@@ -1184,6 +1739,38 @@ async fn a_direct_skill_asset_read_requires_the_core_skills_permission(
 	}
 }
 #[rstest]
+#[tokio::test]
+async fn an_unknown_asset_alias_without_direct_skills_reaches_the_recoverable_validator(
+	mut repository: Repository,
+	run: RunMetadata,
+	mut agent: AgentConfig,
+) {
+	// Arrange: Registry Skills only; the direct Skills capability is off.
+	asset_snapshot(&mut repository, &run);
+	agent.core_capabilities.skills = false;
+	agent.skill_attachments.clear();
+	agent.skill_roots.clear();
+	// Act
+	let result = authorize(
+		&repository,
+		&run,
+		&agent,
+		&call(
+			"skill_asset_read",
+			json!({"alias":"skill_mistyped_0000","digest":"d","path":"a"}),
+		),
+	)
+	.await;
+	// Assert: no Registry authority is consulted for a name that reaches no asset.
+	result.unwrap();
+	assert!(
+		!repository
+			.calls()
+			.iter()
+			.any(|call| call.starts_with("catalog:"))
+	);
+}
+#[rstest]
 #[case::discovery("agent_discover")]
 #[case::observe("workspace_observe")]
 #[case::read("workspace_read")]
@@ -1250,6 +1837,39 @@ async fn filtering_removes_denied_tools_immediately_before_a_later_adapter_fault
 			"release"
 		]
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn filter_keeps_remote_candidates_before_lease_failure_and_does_not_refresh(
+	mut repository: Repository,
+	agent: AgentConfig,
+) {
+	repository.remote = true;
+	repository.fault = Some("lease");
+	let mut tools = BTreeMap::from([
+		("memory_amend".into(), 1),
+		("task_create".into(), 2),
+		("task_delegate".into(), 3),
+		("plugin_bad".into(), 4),
+		("skill_asset_read".into(), 5),
+		("human_request".into(), 6),
+	]);
+	assert_fault(
+		filter(&repository, &agent, &mut tools).await.err().unwrap(),
+		"lease fault",
+	);
+	assert_eq!(
+		tools,
+		BTreeMap::from([
+			("memory_amend".into(), 1),
+			("task_create".into(), 2),
+			("task_delegate".into(), 3),
+			("plugin_bad".into(), 4),
+			("skill_asset_read".into(), 5),
+			("human_request".into(), 6),
+		])
+	);
+	assert_eq!(repository.calls(), vec!["lease"]);
 }
 #[rstest]
 #[tokio::test]
@@ -1321,6 +1941,18 @@ async fn explicit_actions_require_saved_task_visibility_before_the_final_action(
 		repository.decisions()[0].0.attributes,
 		json!({"revision":7,"creator":"saved creator"})
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn invalid_explicit_task_id_is_forbidden_before_reading_a_task(
+	repository: Repository,
+	run: RunMetadata,
+) {
+	assert!(matches!(
+		action(&repository, &run, "task.update", "task", "invalid").await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+	assert_eq!(repository.calls(), vec!["lease", "release"]);
 }
 #[rstest]
 #[tokio::test]
@@ -1412,6 +2044,67 @@ async fn a_saved_human_request_is_authorized_under_its_run_and_thread(
 		json!({"run":run.id,"thread":run.thread_id,"prompt":"saved question"})
 	);
 	assert_eq!(decision.1, "human.read");
+}
+#[rstest]
+#[tokio::test]
+async fn a_missing_scoped_request_is_forbidden_without_constructing_a_resource(
+	mut repository: Repository,
+	run: RunMetadata,
+) {
+	repository.missing_request = true;
+	assert!(matches!(
+		human_read(&repository, &run, id(9)).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+	assert!(repository.decisions().is_empty());
+	assert!(!repository.calls().contains(&"human_resource".into()));
+	assert_eq!(repository.calls().last().unwrap(), "release");
+}
+#[rstest]
+#[tokio::test]
+async fn human_request_denial_releases_authority_after_the_exact_read_decision(
+	mut repository: Repository,
+	run: RunMetadata,
+) {
+	repository
+		.outcomes
+		.insert((id(9).to_string(), "human.read".into()), Outcome::Forbidden);
+	assert!(matches!(
+		human_read(&repository, &run, id(9)).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
+	assert_eq!(repository.decisions()[0].1, "human.read");
+	assert_eq!(repository.calls().last().unwrap(), "release");
+}
+#[rstest]
+#[case::query("human")]
+#[case::resource("human_resource")]
+#[tokio::test]
+async fn human_read_adapter_failures_keep_their_identity_without_a_final_decision(
+	mut repository: Repository,
+	run: RunMetadata,
+	#[case] stage: &'static str,
+) {
+	repository.fault = Some(stage);
+	assert_fault(
+		human_read(&repository, &run, id(9)).await.err().unwrap(),
+		&format!("{stage} fault"),
+	);
+	assert!(repository.decisions().is_empty());
+	assert_eq!(repository.calls().last().unwrap(), "release");
+}
+#[rstest]
+#[tokio::test]
+async fn cancelling_a_human_read_releases_the_held_authority(
+	mut repository: Repository,
+	run: RunMetadata,
+) {
+	repository.stall = Some("human.read".into());
+	let mut pending = Box::pin(human_read(&repository, &run, id(9)));
+	assert!(futures_util::poll!(pending.as_mut()).is_pending());
+	assert_ne!(repository.calls().last().unwrap(), "release");
+	drop(pending);
+	assert_eq!(repository.calls().last().unwrap(), "release");
 }
 
 #[rstest]
@@ -1538,6 +2231,60 @@ mod agent_plugin_tools {
 
 	#[rstest]
 	#[tokio::test]
+	async fn the_contract_must_be_the_one_the_pin_declares(
+		mut repository: Repository,
+		run: RunMetadata,
+		mut agent: AgentConfig,
+	) {
+		let (reference, input) = setup(&mut repository, &mut agent, false);
+		let lenient = ToolContract::agent_plugin(identity(&reference), true);
+
+		let result = super::gate(&repository, &run, &agent, &input, &lenient).await;
+
+		assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn a_tool_the_run_did_not_pin_is_refused(
+		mut repository: Repository,
+		run: RunMetadata,
+		mut agent: AgentConfig,
+	) {
+		let (reference, input) = setup(&mut repository, &mut agent, false);
+		let mut unpinned = identity(&reference);
+		unpinned.tool = "delete".into();
+		let contract = ToolContract::agent_plugin(unpinned, false);
+
+		let result = super::gate(&repository, &run, &agent, &input, &contract).await;
+
+		assert!(
+			matches!(result, Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::PluginTool),
+			"{result:?}"
+		);
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn a_run_that_pinned_nothing_authorizes_no_plugin_tool(
+		mut repository: Repository,
+		run: RunMetadata,
+		mut agent: AgentConfig,
+	) {
+		let (reference, input) = setup(&mut repository, &mut agent, false);
+		repository.plugin_tools = None;
+		let contract = ToolContract::agent_plugin(identity(&reference), false);
+
+		let result = super::gate(&repository, &run, &agent, &input, &contract).await;
+
+		assert!(
+			matches!(result, Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::PluginTool),
+			"{result:?}"
+		);
+	}
+
+	#[rstest]
+	#[tokio::test]
 	async fn a_plugin_copy_the_agent_does_not_reference_is_refused(
 		mut repository: Repository,
 		run: RunMetadata,
@@ -1616,6 +2363,45 @@ mod agent_plugin_tools {
 		assert_eq!(calls.len(), 3, "{calls:?}");
 		assert!(calls[1].starts_with("denied:agent-plugin:acme/docs/search:"));
 		assert!(calls[1].ends_with(CALL_UNAPPROVED));
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn a_tenant_deny_of_unapproved_calls_stops_a_stdio_call(
+		mut repository: Repository,
+		run: RunMetadata,
+		mut agent: AgentConfig,
+	) {
+		let (contract, input) = stdio_setup(&mut repository, &mut agent);
+		let id = "agent-plugin:acme/docs/search".to_owned();
+		repository
+			.outcomes
+			.insert((id, CALL_UNAPPROVED.into()), Outcome::Forbidden);
+
+		let result = super::gate(&repository, &run, &agent, &input, &contract).await;
+
+		assert!(
+			matches!(result, Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::CallUnapprovedDeny),
+			"{result:?}"
+		);
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn a_stdio_tool_does_not_take_the_remote_contract(
+		mut repository: Repository,
+		run: RunMetadata,
+		mut agent: AgentConfig,
+	) {
+		let (contract, input) = stdio_setup(&mut repository, &mut agent);
+		let ToolIdentity::AgentPlugin(identity) = contract.identity else {
+			unreachable!()
+		};
+		let remote = ToolContract::agent_plugin(identity, false);
+
+		let result = super::gate(&repository, &run, &agent, &input, &remote).await;
+
+		assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
 	}
 }
 
@@ -1816,6 +2602,23 @@ fn a_list_change_withdraws_the_work_that_depends_on_the_tool(
 	assert_eq!(tool_withdrawn(Some(&lists), tool), withdrawn);
 }
 
+#[test]
+fn a_run_without_lists_is_never_withdrawn_by_them() {
+	assert!(!tool_withdrawn(None, "shell"));
+}
+
+#[test]
+fn a_run_only_answer_keeps_the_work_until_it_is_gone() {
+	use aidash_domain::federation::tool_lists::{ToolList, ToolPattern};
+	let only = |name: &str| ToolList::new([ToolPattern::new(name).unwrap()]).unwrap();
+	let mut owned = lists(&[], &[], &[]);
+	owned.run_request = only("shell");
+	owned.run_allowance = only("shell");
+	assert!(!tool_withdrawn(Some(&owned), "shell"));
+	owned.run_allowance = ToolList::default();
+	assert!(tool_withdrawn(Some(&owned), "shell"));
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_block_pattern_leaves_run_reach_tools_in_the_remote_tool_map(mut repository: Repository) {
@@ -1839,6 +2642,20 @@ async fn a_block_pattern_leaves_run_reach_tools_in_the_remote_tool_map(mut repos
 		tools.keys().map(String::as_str).collect::<Vec<_>>(),
 		["journal_read"]
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_listed_tool_runs_in_a_remote_run(
+	mut repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	repository.remote = true;
+	repository.lists = Some(lists(&["thread_read"], &["thread_*"], &[]));
+	authorize(&repository, &run, &agent, &call("thread_read", json!({})))
+		.await
+		.unwrap();
 }
 
 #[rstest]
@@ -2012,6 +2829,25 @@ async fn a_run_only_answer_of_each_side_lets_the_call_through(
 	authorize(&repository, &run, &agent, &call("thread_read", json!({})))
 		.await
 		.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn without_lists_only_reach_never_is_refused(
+	mut repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	repository.remote = true;
+	authorize(&repository, &run, &agent, &call("thread_read", json!({})))
+		.await
+		.unwrap();
+	let result = authorize(&repository, &run, &agent, &call("duty_list", json!({}))).await;
+	assert!(
+		matches!(result, Err(Error::Invalid(ref message))
+			if message == aidash_domain::federation::tool_lists::UNAVAILABLE_TOOL),
+		"{result:?}"
+	);
 }
 
 #[rstest]

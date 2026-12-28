@@ -80,3 +80,22 @@ impl Preflight {
 		Ok(())
 	}
 }
+#[test]
+fn no_missing_or_negative_proof_can_be_skipped() {
+	for &blocked in REQUIRED {
+		let mut check = Preflight::default();
+		for &gate in REQUIRED {
+			if gate == blocked {
+				assert!(check.observe(gate, false).is_err());
+			} else if check.observe(gate, true).is_err() {
+				break;
+			}
+		}
+		assert!(check.finish().is_err());
+	}
+	let mut check = Preflight::default();
+	for &gate in REQUIRED {
+		check.observe(gate, true).unwrap();
+	}
+	check.finish().unwrap();
+}

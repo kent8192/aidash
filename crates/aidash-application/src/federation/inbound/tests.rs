@@ -453,6 +453,25 @@ async fn an_unknown_receiving_node_and_a_deleted_tenant_look_alike() {
 }
 
 #[tokio::test]
+async fn a_deleted_sending_tenant_is_refused_inside_the_deployment() {
+	let mut world = World::new();
+	let sender = address(OWN, NEIGHBOUR);
+	world.register(sender.clone(), Counterpart::SameDeployment, true);
+	world.deleted.push(tenant(NEIGHBOURS));
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| accept(
+			outside,
+			local(sender, ""),
+			&digest(),
+			&world
+		)
+		.await)
+		.await,
+		Err(Error::Unauthorized)
+	));
+}
+
+#[tokio::test]
 async fn a_token_never_comes_from_this_deployment_and_a_process_never_speaks_for_another() {
 	let mut world = World::new();
 	let signer = signer(1);
@@ -554,6 +573,56 @@ async fn another_tenant_inside_the_deployment_needs_a_registration_and_a_mapping
 		.await)
 		.await,
 		Err(Error::Unauthorized)
+	));
+}
+
+#[tokio::test]
+async fn within_a_tenant_the_policy_decides_and_nothing_is_registered() {
+	let mut world = World::new();
+	let sender = address(OWN, SIBLING);
+	let admitted = crate::OutsideTx::test_root(async |outside| {
+		accept(outside, local(sender.clone(), "alice"), &digest(), &world).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		admitted.acting,
+		Acting::SameTenant {
+			subject: "alice".into()
+		}
+	);
+	assert!(
+		!world.asked.lock().unwrap().contains(&"registration"),
+		"no registration is read within a Tenant"
+	);
+	assert!(
+		!world.asked.lock().unwrap().contains(&"mapping"),
+		"no Peer Mapping is read within a Tenant"
+	);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| accept(
+			outside,
+			local(sender.clone(), ""),
+			&digest(),
+			&world
+		)
+		.await)
+		.await
+		.unwrap()
+		.acting,
+		Acting::Node
+	);
+	world.may_use = false;
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| accept(
+			outside,
+			local(sender, "alice"),
+			&digest(),
+			&world
+		)
+		.await)
+		.await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 }
 
@@ -673,6 +742,84 @@ async fn every_way_a_token_can_be_wrong_answers_unauthorized() {
 	}
 }
 
+#[tokio::test]
+async fn the_switch_and_the_key_gate_every_token() {
+	let signer = signer(1);
+	for (enabled, key) in [(false, true), (true, false)] {
+		let mut world = World::new();
+		let sender = remote(&mut world, &signer);
+		world.map(sender.clone(), "alice", true);
+		world.enabled = enabled;
+		world.key = key;
+		let result = crate::OutsideTx::test_root(async |outside| {
+			accept(
+				outside,
+				token(&signer, &sender, "alice", |_| {}).await,
+				&digest(),
+				&world,
+			)
+			.await
+		})
+		.await;
+		assert!(
+			matches!(result, Err(Error::Unauthorized)),
+			"{enabled} {key}: {result:?}"
+		);
+	}
+	let mut world = World::new();
+	let sender = remote(&mut world, &signer);
+	world.enabled = false;
+	let local_only = address(OWN, NEIGHBOUR);
+	world.register(local_only.clone(), Counterpart::SameDeployment, true);
+	world.map(local_only.clone(), "alice", true);
+	assert!(
+		crate::OutsideTx::test_root(async |outside| accept(
+			outside,
+			local(local_only, "alice"),
+			&digest(),
+			&world
+		)
+		.await)
+		.await
+		.is_ok(),
+		"exchange inside the Deployment needs neither the switch nor a key"
+	);
+	let _ = sender;
+}
+
+#[tokio::test]
+async fn an_unregistered_sender_and_a_missing_mapping_differ_only_after_the_signature() {
+	let mut world = World::new();
+	let signer = signer(1);
+	let sender = address(OTHER, SENDING);
+	let unregistered = crate::OutsideTx::test_root(async |outside| {
+		accept(
+			outside,
+			token(&signer, &sender, "alice", |_| {}).await,
+			&digest(),
+			&world,
+		)
+		.await
+	})
+	.await;
+	assert!(matches!(unregistered, Err(Error::Unauthorized)));
+	let _ = remote(&mut world, &signer);
+	let unmapped = crate::OutsideTx::test_root(async |outside| {
+		accept(
+			outside,
+			token(&signer, &sender, "alice", |_| {}).await,
+			&digest(),
+			&world,
+		)
+		.await
+	})
+	.await;
+	assert!(matches!(
+		unmapped,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+	));
+}
+
 // Owner-boundary regression: a valid successor request must reach admission
 // without looking up the public endpoint; capability owns proof cryptography.
 #[tokio::test]
@@ -789,6 +936,31 @@ async fn rejected_successor_requests_never_replace_receiving_trust() {
 }
 
 #[tokio::test]
+async fn a_token_is_recorded_until_thirty_seconds_after_it_expires() {
+	let mut world = World::new();
+	let signer = signer(1);
+	let sender = remote(&mut world, &signer);
+	world.map(sender.clone(), "alice", true);
+	let inbound = token(&signer, &sender, "alice", |claims| {
+		claims.jti = Uuid::from_u128(42);
+	})
+	.await;
+	crate::OutsideTx::test_root(async |outside| accept(outside, inbound, &digest(), &world).await)
+		.await
+		.unwrap();
+	assert_eq!(
+		*world.recorded.lock().unwrap(),
+		vec![(
+			tenant(TENANT),
+			node(RECEIVING),
+			DeploymentId::parse(OTHER).unwrap(),
+			Uuid::from_u128(42),
+			NOW + 60 + TOKEN_RECORD_GRACE_SECS,
+		)]
+	);
+}
+
+#[tokio::test]
 async fn a_token_seen_before_is_refused_with_the_uniform_unauthorized() {
 	let mut world = World::new();
 	let signer = signer(1);
@@ -838,5 +1010,60 @@ async fn a_token_whose_jti_cannot_be_recorded_is_refused() {
 	})
 	.await;
 	assert!(matches!(result, Err(Error::Internal(_))), "{result:?}");
+	assert!(world.recorded.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_request_refused_for_another_reason_records_no_jti() {
+	let mut world = World::new();
+	let signer = signer(1);
+	let sender = remote(&mut world, &signer);
+	// No Peer Mapping: the signature verifies, then the mapping check refuses.
+	let unmapped = crate::OutsideTx::test_root(async |outside| {
+		accept(
+			outside,
+			token(&signer, &sender, "alice", |_| {}).await,
+			&digest(),
+			&world,
+		)
+		.await
+	})
+	.await;
+	assert!(
+		matches!(
+			unmapped,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+		),
+		"{unmapped:?}"
+	);
+	// A token for another audience fails its claims binding before any record.
+	let wrong_audience = crate::OutsideTx::test_root(async |outside| {
+		accept(
+			outside,
+			token(&signer, &sender, "alice", |claims| {
+				claims.aud = address(OWN, SIBLING).to_string();
+			})
+			.await,
+			&digest(),
+			&world,
+		)
+		.await
+	})
+	.await;
+	assert!(matches!(wrong_audience, Err(Error::Unauthorized)));
+	assert!(world.recorded.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_process_inside_the_deployment_records_no_jti() {
+	let mut world = World::new();
+	let sender = address(OWN, NEIGHBOUR);
+	world.register(sender.clone(), Counterpart::SameDeployment, true);
+	world.map(sender.clone(), "alice", true);
+	crate::OutsideTx::test_root(async |outside| {
+		accept(outside, local(sender, "alice"), &digest(), &world).await
+	})
+	.await
+	.unwrap();
 	assert!(world.recorded.lock().unwrap().is_empty());
 }

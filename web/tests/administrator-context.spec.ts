@@ -30,3 +30,16 @@ for (const path of [
     expect(errors).toEqual([]);
   });
 }
+
+test("the switch control opens the authority switcher", async ({ page }) => {
+  await setup(page, { administrator: true });
+  await page.goto("/collaboration");
+  await page.getByRole("button", { name: "Switch to a Mapping" }).click();
+  await expect(page.getByRole("combobox").first()).toBeVisible();
+});
+
+test("a Mapping still shows Tenant content", async ({ page }) => {
+  await setup(page, { subject: true });
+  await page.goto("/collaboration?channel=thread-one");
+  await expect(page.getByText(notice)).toHaveCount(0);
+});

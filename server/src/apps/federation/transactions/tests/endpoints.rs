@@ -1,7 +1,8 @@
 use crate::endpoint::{
 	EndpointFixture, assert_json, assert_json_rejection, endpoint, subject, thread,
 };
-use aidash_server::apps::federation::transactions::models::AtomicCoordinator;
+use aidash_server::apps::federation::transactions::models::states::AtomicCoordinatorDecision;
+use aidash_server::apps::federation::transactions::models::{AtomicCoordinator, AtomicHistory};
 use aidash_server::database::fixture::PoolFixture as _;
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::Model;
@@ -101,6 +102,68 @@ async fn atomic_submission_validates_the_entire_manifest_before_creating_work(
 	);
 	// No mutation reached the Thread: its title is still its own.
 	assert_eq!(snapshot["thread"]["title"], "Atomic validation");
+}
+
+#[rstest]
+#[tokio::test]
+async fn submit_replay_abort_and_history_preserve_the_manifest(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange
+	let app = endpoint.await;
+	let member = crate::endpoint::tenant_subject(&app, "member").await;
+	let thread = thread(&member, "Atomic mutation").await;
+	let id = Uuid::new_v4();
+	let manifest = json!({"id":id,"coordinator":node(&app).await,"isolation":"serializable","deadline":Utc::now()+Duration::minutes(5),"participants":[{"node_id":node(&app).await,"mutations":[{"kind":"thread_title","thread_id":thread["id"],"expected_revision":0,"title":"Committed"}]}]});
+	let path = format!("/api/transactions/{id}");
+	// Act
+	let admitted = member
+		.post("/api/transactions", &manifest, "json")
+		.await
+		.unwrap();
+	let replay = member
+		.post("/api/transactions", &manifest, "json")
+		.await
+		.unwrap();
+	let abort = member
+		.post(&format!("{path}/abort"), &json!({}), "json")
+		.await
+		.unwrap();
+	let repeated = member
+		.post(&format!("{path}/abort"), &json!({}), "json")
+		.await
+		.unwrap();
+	let details = member.get(&path).await.unwrap();
+	// Assert
+	assert_eq!(assert_json(admitted, 202)["id"], json!(id));
+	assert_eq!(assert_json(replay, 202)["manifest"], manifest);
+	assert_eq!(assert_json(abort, 200)["decision"], "ABORT");
+	assert_eq!(assert_json(repeated, 200)["decision"], "ABORT");
+	assert_eq!(
+		assert_json(details, 200)["transaction"]["manifest"],
+		manifest
+	);
+	let saved = AtomicCoordinator::objects()
+		.filter(AtomicCoordinator::field_id().eq(id))
+		.get_with_db(&mut app.database.lease.handle())
+		.await
+		.unwrap();
+	assert_eq!(saved.decision, Some(AtomicCoordinatorDecision::Abort));
+	let history = AtomicHistory::objects()
+		.filter(AtomicHistory::field_transaction_id().eq(id))
+		.all_with_db(&mut app.database.lease.handle())
+		.await
+		.unwrap();
+	assert_eq!(history.len(), 2, "one admission and one durable abort");
+	let snapshot = assert_json(
+		member
+			.get(&format!("/api/threads/{}", thread["id"].as_str().unwrap()))
+			.await
+			.unwrap(),
+		200,
+	);
+	// The aborted title change never reached the Thread.
+	assert_eq!(snapshot["thread"]["title"], "Atomic mutation");
 }
 
 #[rstest]
@@ -237,6 +300,39 @@ async fn tenant_subject_abort_is_durable_while_recovery_owns_the_lease(
 	assert_eq!(persisted["transaction"]["decision"], "ABORT");
 	assert_eq!(persisted["history"].as_array().unwrap().len(), 2);
 	assert_eq!(persisted["history"][1]["phase"], "ABORT");
+}
+
+#[rstest]
+#[tokio::test]
+async fn participant_list_reads_persisted_orm_state(#[future] endpoint: EndpointFixture) {
+	use aidash_server::apps::federation::transactions::models::{
+		AtomicParticipant, states::AtomicParticipantPhase,
+	};
+	// Arrange
+	let app = endpoint.await;
+	let participant = AtomicParticipant::build()
+		.coordinator(node(&app).await.as_str())
+		.digest("fixture-manifest")
+		.manifest(json!({"literal":"'$1 $2'"}).into())
+		.phase(AtomicParticipantPhase::Reserved)
+		.finish();
+	AtomicParticipant::objects()
+		.create_with_conn(&mut app.database.lease.handle(), &participant)
+		.await
+		.unwrap();
+	// Act
+	let saved = assert_json(
+		app.deployment_administrator
+			.get("/api/transactions/participants")
+			.await
+			.unwrap(),
+		200,
+	);
+	// Assert
+	assert_eq!(saved.as_array().unwrap().len(), 1);
+	assert_eq!(saved[0]["id"], json!(participant.id));
+	assert_eq!(saved[0]["phase"], "RESERVED");
+	assert_eq!(saved[0]["manifest"], participant.manifest.0);
 }
 
 #[rstest]

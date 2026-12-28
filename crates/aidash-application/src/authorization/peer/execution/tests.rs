@@ -247,6 +247,38 @@ async fn missing_executor_authority_stops_before_catalog_access() {
 
 #[rstest]
 #[tokio::test]
+async fn inactive_installation_stops_before_model_or_pinned_dependency_use() {
+	let mut scope = Scope::new();
+	scope.active = false;
+	assert!(matches!(
+		inspect(&mut scope, "aidash://home", &input()).await,
+		Err(Error::RemoteExecutionRefused(
+			aidash_domain::federation::execution::Refusal::InstallationInactive
+		))
+	));
+	assert_eq!(scope.calls.last().unwrap().0, "active");
+	assert!(
+		!scope
+			.calls
+			.iter()
+			.any(|(name, _)| name == "pinned" || name == "model.infer")
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn wrong_dependency_kind_cannot_become_an_admitted_definition() {
+	let mut scope = Scope::new();
+	scope.model_kind = "tool".into();
+	let result = inspect(&mut scope, "aidash://home", &input()).await;
+	assert!(
+		matches!(result, Err(Error::Invalid(ref message)) if message=="executor dependency has the wrong kind")
+	);
+	assert!(!scope.calls.iter().any(|(name, _)| name == "lineage"));
+}
+
+#[rstest]
+#[tokio::test]
 async fn denied_bound_tool_invocation_prevents_remote_preflight() {
 	let mut scope = Scope::new();
 	scope.denied_action = Some("tool.invoke".into());
@@ -264,6 +296,26 @@ async fn denied_bound_tool_invocation_prevents_remote_preflight() {
 			"mapped".to_owned(),
 			aidash_domain::agent_subject(&receiver_address(), "agent", "1.0.0")
 		]
+	);
+	assert!(!scope.calls.iter().any(|(name, _)| name == "lineage"));
+}
+
+/// A dependency this Node lacks is refused like an unapproved one, so a peer cannot
+/// tell a missing definition from an unapproved one (#813).
+#[rstest]
+#[tokio::test]
+async fn a_missing_dependency_is_refused_like_an_unapproved_one() {
+	let mut scope = Scope::new();
+	scope.missing_action = Some("tool.invoke".into());
+	let result = inspect(&mut scope, "aidash://home", &input()).await;
+	assert!(
+		matches!(
+			result,
+			Err(Error::RemoteExecutionRefused(
+				aidash_domain::federation::execution::Refusal::CatalogApproval
+			))
+		),
+		"{result:?}"
 	);
 	assert!(!scope.calls.iter().any(|(name, _)| name == "lineage"));
 }

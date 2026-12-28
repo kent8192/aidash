@@ -2493,6 +2493,157 @@ async fn a_final_wave_replays_its_own_receipt_after_resuming_an_earlier_page(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn growth_survives_a_busy_first_reader_and_rechecks_the_limit_after_two_starts(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::topology::journal::Change;
+	use aidash_server::authorization::services::execution::{
+		StepAuthority, testing::stage_queue_correction,
+	};
+	let (s, feeder) = open_reader_queue(&fixture, true).await;
+	let f = &s.runtime;
+	let authority = test_root(async |outside| StepAuthority::begin(outside, f, &feeder).await)
+		.await
+		.unwrap();
+	let wave = |ids: &[&str]| {
+		let items = ids
+			.iter()
+			.map(|id| json!({"item_id":id, "instruction":format!("Review {id}")}))
+			.collect::<Vec<_>>();
+		json!({"queue":QUEUE,"items":items})
+	};
+	let receipt = authority
+		.team_call(
+			f,
+			&feeder,
+			"queue_enqueue",
+			wave(&["p1", "p2", "p3", "p4", "p5"]),
+			"pages",
+		)
+		.await
+		.unwrap();
+	assert_eq!(receipt["dispatched"], 1, "{receipt}");
+	let initial = folded_queue(&s).await;
+	assert_eq!(initial.state.running_count(), 4);
+	// The active attempts retain their Reader Tasks. Three smaller IDs
+	// fill the freed slots ahead of these replies, leaving a full window.
+	for id in ["p1", "p2", "p3"] {
+		stage_queue_correction(f, s.thread, QUEUE, id)
+			.await
+			.unwrap();
+	}
+	let earlier = authority
+		.team_call(
+			f,
+			&feeder,
+			"queue_enqueue",
+			wave(&["a", "b", "c"]),
+			"earlier",
+		)
+		.await
+		.unwrap();
+	assert_eq!(earlier["dispatched"], 1, "{earlier}");
+	let start = Utc::now();
+	for tick in 0..12 {
+		evaluate_at(&s, start + Span::seconds(5 * tick)).await;
+	}
+	let full = folded_queue(&s).await;
+	assert_eq!(full.state.running_count(), 4);
+	assert_eq!(full.state.scaler.effective_limit(), 4);
+	for id in ["p1", "p2", "p3"] {
+		assert!(full.state.items[id].awaiting_correction);
+	}
+	let before = committed_changes(&s, &[s.thread]).await.len();
+	let reader = |id: &str| initial.executions[id].participants["right"].run.unwrap();
+	// Do not refresh Run timestamps while this row is held. The last
+	// refresh was five simulated seconds ago, within the scheduling grace.
+	let growth = start + Span::seconds(60);
+	let evaluate_growth = || async {
+		tokio::time::timeout(
+			std::time::Duration::from_secs(10),
+			work_queue_evaluation_pass(f, growth),
+		)
+		.await
+		.expect("the sweep waited on a Reader")
+		.unwrap();
+	};
+	let first = hold_reader(&s, reader("p1")).await;
+	evaluate_growth().await;
+	first.rollback().await.unwrap();
+	let scaled = folded_queue(&s).await;
+	assert_eq!(scaled.state.scaler.effective_limit(), 8);
+	assert_eq!(scaled.state.running_count(), 4);
+	assert!(scaled.state.items["p1"].awaiting_correction);
+
+	// Resume the same evaluation timestamp. The next interruption should
+	// roll back only p3, even though p1 and p2 ran in this activation.
+	let third = hold_reader(&s, reader("p3")).await;
+	evaluate_growth().await;
+	third.rollback().await.unwrap();
+	let resumed = folded_queue(&s).await;
+	assert_eq!(resumed.state.running_count(), 6);
+	let (code, body) = put_limit(
+		&s,
+		json!({
+			"expected_revision":0, "max_concurrency":6, "why_limit":"Six review pairs are available"
+		}),
+	)
+	.await;
+	assert_eq!(code, 200, "{body}");
+	evaluate_growth().await;
+	let limited = folded_queue(&s).await;
+	assert_eq!(limited.state.scaler.effective_limit(), 6);
+	assert_eq!(limited.state.running_count(), 6);
+	assert!(limited.state.items["p3"].awaiting_correction);
+	assert_eq!(limited.state.items["p5"].attempts, 0);
+	assert!(limited.state.items["p5"].child_task_id.is_none());
+	for (id, expected) in [("p1", 1), ("p2", 1), ("p3", 0)] {
+		assert_eq!(limited.state.items[id].attempts, 1);
+		assert_eq!(
+			limited.state.items[id].child_task_id,
+			initial.state.items[id].child_task_id
+		);
+		for recipient in ["left", "right"] {
+			let run = initial.executions[id].participants[recipient].run.unwrap();
+			let notice = format!("Correct {id} for {recipient}");
+			let inputs =
+				test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run).await)
+					.await
+					.unwrap();
+			assert_eq!(
+				inputs
+					.iter()
+					.filter(|i| i.content.contains(&notice))
+					.count(),
+				expected,
+				"{id} {recipient}"
+			);
+		}
+	}
+	let events = committed_changes(&s, &[s.thread]).await;
+	let mut evaluations = Vec::new();
+	let mut starts = Vec::new();
+	for (tx, event) in &events[before..] {
+		match &event.change {
+			Change::Evaluated { .. } => evaluations.push(tx),
+			Change::Readmitted { item, .. } => starts.push((tx, item.as_str())),
+			Change::ItemDispatched { .. } => panic!("a fresh Item skipped a pending reply"),
+			_ => {}
+		}
+	}
+	assert_eq!(
+		evaluations.len(),
+		1,
+		"the scale-up was observed more than once"
+	);
+	assert_eq!(starts.len(), 2);
+	assert_eq!((starts[0].1, starts[1].1), ("p1", "p2"));
+	assert_ne!(starts[0].0, starts[1].0);
+	assert!(starts.iter().all(|(tx, _)| *tx != evaluations[0]));
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn an_interrupted_handoff_recovers_both_source_queues_until_team_stop(
 	#[future(awt)] fixture: common::ApplicationFixture,
 ) {

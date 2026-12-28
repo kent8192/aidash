@@ -1,5 +1,19 @@
 use super::*;
+use aidash_application::tenancy::DeploymentScopeReason;
 use std::path::{Path, PathBuf};
+
+#[test]
+fn every_scope_has_its_own_setting_value() {
+	assert_eq!(
+		scope_value(&TenancyScope::tenant("acme").unwrap()),
+		"tenant"
+	);
+	assert_eq!(
+		scope_value(&TenancyScope::Deployment(DeploymentScopeReason::Retention)),
+		"deployment"
+	);
+	assert_eq!(scope_value(&TenancyScope::NoTenant), "none");
+}
 
 fn sources(directory: &Path, found: &mut Vec<PathBuf>) {
 	for entry in std::fs::read_dir(directory).unwrap() {
@@ -12,6 +26,28 @@ fn sources(directory: &Path, found: &mut Vec<PathBuf>) {
 		{
 			found.push(path);
 		}
+	}
+}
+
+#[test]
+fn fold_and_review_migrations_preserve_tenant_scope() {
+	let forward = include_str!(
+		"../../../migrations/execution/sql/forward/0341_fold_verification_and_completion_reviews.sql"
+	);
+	let backward = include_str!(
+		"../../../migrations/execution/sql/backward/0341_fold_verification_and_completion_reviews.sql"
+	);
+	for table in [
+		"execution_fold_verifications",
+		"execution_completion_reviews",
+	] {
+		assert!(forward.contains(&format!(
+			"ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY;"
+		)));
+		assert!(forward.contains(&format!(
+			"CREATE POLICY tenant_isolation ON public.{table} "
+		)));
+		assert!(backward.contains(&format!("DROP POLICY tenant_isolation ON public.{table};")));
 	}
 }
 

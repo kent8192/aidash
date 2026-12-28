@@ -210,6 +210,100 @@ test("the Registry list follows next_offset through every page", async ({
   expect([...new Set(offsets)].sort()).toEqual(["0", "100"]);
 });
 
+test("every version shows its approval state and newest-first history", async ({
+  page,
+}) => {
+  const history = [
+    {
+      revision: 1,
+      enabled: true,
+      actor: "alice",
+      created_at: "2026-10-01T09:00:00Z",
+    },
+    {
+      revision: 2,
+      enabled: false,
+      actor: "bob",
+      created_at: "2026-10-02T09:00:00Z",
+    },
+    {
+      revision: 3,
+      enabled: true,
+      actor: "carol",
+      carried_from_version: "0.9.0",
+      carried_from_approver: "alice",
+      created_at: "2026-10-03T09:00:00Z",
+    },
+  ];
+  await dashboard(page, tenantSubject, () => [
+    registryVersion(entry("search", "tool"), {
+      approval: {
+        enabled: true,
+        revision: 3,
+        carried_from_version: "0.9.0",
+        carried_from_approver: "alice",
+      },
+      history,
+    }),
+    registryVersion(entry("model", "model"), unapproved),
+    registryVersion(entry("notes", "skill"), {
+      approval: { enabled: false, revision: 2 },
+      history: history.slice(0, 2),
+    }),
+    registryVersion(entry("aidash.file_read", "tool"), {
+      needs_approval: false,
+      ...unapproved,
+    }),
+  ]);
+  await routeTenantActions(page, []);
+  await page.goto("/settings?view=registry");
+  // The list opens on the first kind present and hides the others.
+  await expect(page.locator('[data-registry-kind="model"]')).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(row(page, "model")).toHaveCount(1);
+  await expect(row(page, "search")).toHaveCount(0);
+  await page.locator('[data-registry-kind="all"]').click();
+  await expect(page.locator(".entity-card")).toHaveCount(4);
+  for (const [name, state, kind] of [
+    ["search", "Approved", "tool"],
+    ["model", "Not approved", "model"],
+    ["notes", "Withdrawn", "skill"],
+    ["aidash.file_read", "Built-in", "tool"],
+  ]) {
+    await page.locator(`[data-registry-kind="${kind}"]`).click();
+    await expect(row(page, name).locator(".badge:visible")).toContainText([
+      state,
+    ]);
+  }
+  await row(page, "search").click();
+  await expect(
+    approval(page).getByText("Carried from version 0.9.0 · alice"),
+  ).toHaveCount(2);
+  await expect(approval(page).locator(".catalog-history")).toHaveText([
+    /Approved.*Revision 3 · carol/,
+    /Withdrawn.*Revision 2 · bob/,
+    /Approved.*Revision 1 · alice/,
+  ]);
+  await expect(
+    approval(page).getByRole("button", {
+      name: "Approval Review",
+      exact: true,
+    }),
+  ).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await page.locator('[data-registry-kind="model"]').click();
+  await row(page, "model").click();
+  await expect(approval(page)).toContainText("No approval decisions yet.");
+  await expect(
+    approval(page).getByRole("button", {
+      name: "Approval Review",
+      exact: true,
+    }),
+  ).toHaveCount(1);
+});
+
 test("a new agent version starts from the groups of the latest approved earlier version", async ({
   page,
 }) => {
@@ -302,6 +396,9 @@ test("without subject.group.update an agent approval keeps the default group", a
   });
 });
 
+const SCOPE =
+  "Only Runs using this version stop. Results produced so far stay readable. To hide them too, deny registry.read on this version in Access policies.";
+
 test("stopping carry keeps an approval enabled", async ({ page }) => {
   const { decisions } = await dashboard(page, tenantSubject, () => [
     registryVersion(entry("writer", "agent"), {
@@ -353,6 +450,63 @@ test("deployment approval submits the reviewed Node revisions", async ({
     .click();
   await expect.poll(() => decisions.length).toBe(1);
   expect(decisions[0].body.expected_node_revisions).toEqual({ sibling: 4 });
+});
+
+test("withdrawing says that only Runs using the version stop, with or without impact", async ({
+  page,
+}) => {
+  await dashboard(
+    page,
+    tenantSubject,
+    () => [
+      registryVersion(entry("search", "tool"), {
+        approval: { enabled: true, revision: 3 },
+      }),
+    ],
+    () => ({ status: 200, json: {} }),
+  );
+  await routeTenantActions(page, ["catalog.approve"]);
+  await page.route("**/catalog/impact**", (route) =>
+    route.fulfill({
+      json: { agents: [ref("helper")], running_runs: 2 },
+    }),
+  );
+  await page.goto("/settings?view=registry");
+  await row(page, "search").click();
+  await approval(page)
+    .getByRole("button", { name: "Withdraw approval", exact: true })
+    .click();
+  await expect(approval(page)).toContainText("helper@1.0.0");
+  await expect(approval(page)).toContainText(SCOPE);
+  await expect(approval(page)).not.toContainText("read this version");
+  await expect(approval(page)).not.toContainText(
+    "No approved agent on this Node uses it.",
+  );
+});
+
+test("a withdrawal with no impact still says what stays readable", async ({
+  page,
+}) => {
+  await dashboard(
+    page,
+    tenantSubject,
+    () => [
+      registryVersion(entry("search", "tool"), {
+        approval: { enabled: true, revision: 3 },
+      }),
+    ],
+    () => ({ status: 200, json: {} }),
+  );
+  await routeTenantActions(page, ["catalog.approve"]);
+  await page.goto("/settings?view=registry");
+  await row(page, "search").click();
+  await approval(page)
+    .getByRole("button", { name: "Withdraw approval", exact: true })
+    .click();
+  await expect(approval(page)).toContainText(
+    "No approved agent on this Node uses it.",
+  );
+  await expect(approval(page)).toContainText(SCOPE);
 });
 
 test("withdrawing fences on the approval revision and reports a conflict", async ({
@@ -431,6 +585,80 @@ test("withdrawing a Deployment-wide approval reaches every Node unless the appro
     scope: "node",
     node: defaultNode.name,
   });
+});
+
+test("a tool version shows what a call does, and approving it covers a read-only declaration", async ({
+  page,
+}) => {
+  const tool = (id: string, transport: Record<string, unknown>) =>
+    entry(id, "tool", {
+      registry_deployment: "aidash://node",
+      provider: `integration.${transport.transport}@1`,
+      operation: "invoke",
+      default_alias: id,
+      tier: "integration",
+      narrow: {},
+      transport,
+    });
+  const reads = tool("lookup", {
+    transport: "http",
+    endpoint: "https://example.com/lookup",
+    replay: "read_only",
+  });
+  const writes = tool("update", {
+    transport: "mcp",
+    endpoint: "https://example.com/mcp",
+    tool_name: "update",
+    replay: "unsafe",
+    idempotency_argument: null,
+  });
+  const delegate = tool("delegate", {
+    transport: "agent",
+    node_id: `aidash://node/${defaultNode.name}`,
+    agent: ref("worker"),
+  });
+  const approved = new Set<string>();
+  const { decisions } = await dashboard(
+    page,
+    tenantSubject,
+    () =>
+      [reads, writes, delegate].map((value) =>
+        registryVersion(value, approved.has(value.id) ? {} : unapproved),
+      ),
+    ({ body }) => {
+      approved.add((body.entry as { id: string }).id);
+      return { json: {} };
+    },
+  );
+  await routeTenantActions(page, ["catalog.approve"]);
+  await page.goto("/settings?view=registry");
+  const dialog = page.getByRole("dialog");
+  const effect = (value: string) =>
+    dialog.locator("dl").filter({ hasText: "What a call does" }).filter({
+      hasText: value,
+    });
+
+  await row(page, "lookup").click();
+  await expect(effect("Reads only (needs no approval)")).toBeVisible();
+  const notice = approval(page).locator(".read-only-notice");
+  await expect(notice).toContainText(
+    "Approving the version approves that declaration.",
+  );
+  await approval(page)
+    .getByRole("button", { name: "Approve", exact: true })
+    .click();
+  await expect(notice).toHaveCount(0);
+  await expect(effect("Reads only (needs no approval)")).toBeVisible();
+  expect(decisions.map(({ body }) => body.entry)).toEqual([ref("lookup")]);
+  await page.keyboard.press("Escape");
+
+  await row(page, "update").click();
+  await expect(effect("May change things (asks for approval)")).toBeVisible();
+  await expect(approval(page).locator(".read-only-notice")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  await row(page, "delegate").click();
+  await expect(dialog.getByText("What a call does")).toHaveCount(0);
 });
 
 test("warning tool approval requires acknowledgment once and hides the warning after approval", async ({
@@ -514,6 +742,56 @@ test("dependency review requires acknowledgment for each warning tool", async ({
       decisions[0].body.items as { provider_warning_acknowledged?: boolean }[]
     ).map((item) => item.provider_warning_acknowledged),
   ).toEqual([true, true]);
+});
+
+test("Catalog Approval distinguishes OAuth, personal secrets, and shared secrets", async ({
+  page,
+}) => {
+  const definitions = [
+    entry("oauth", "tool", {
+      transport: "mcp",
+      endpoint: "https://mcp.example/mcp",
+      tool_name: "search",
+      replay: "unsafe",
+      idempotency_argument: null,
+    }),
+    entry("personal", "tool", {
+      transport: "http",
+      endpoint: "https://api.example/personal",
+      secret: "personal-key",
+      secret_owner: "personal",
+      replay: "read_only",
+    }),
+    entry("shared", "tool", {
+      transport: "http",
+      endpoint: "https://api.example/shared",
+      secret: "shared-key",
+      replay: "read_only",
+    }),
+  ];
+  await dashboard(page, tenantSubject, () =>
+    definitions.map((value) => registryVersion(value, unapproved)),
+  );
+  await routeTenantActions(page, ["catalog.approve", "secret.use"]);
+  await page.route("**/connections/probe?*", (route) =>
+    route.fulfill({
+      json: {
+        oauth: true,
+        scopes_supported: null,
+        issuer: "https://issuer.example",
+      },
+    }),
+  );
+  await page.goto("/settings?view=registry");
+  for (const [id, disclosure] of [
+    ["oauth", "per person (OAuth) → mcp.example"],
+    ["personal", "per person (secret) → api.example"],
+    ["shared", "shared secret → api.example"],
+  ]) {
+    await row(page, id).click();
+    await expect(approval(page)).toContainText(disclosure);
+    await page.keyboard.press("Escape");
+  }
 });
 
 const reviewItem = (
@@ -1360,8 +1638,98 @@ test("a consumer's request is fulfilled through the approver queue and then read
   );
 });
 
+test("the shell shows the tenant-wide pending count on every page", async ({
+  page,
+}) => {
+  await dashboard(page, tenantSubject, () => []);
+  await page.route(
+    "**/api/authorization/acme/catalog/requests/pending/count",
+    (route) => route.fulfill({ json: { count: 3 } }),
+  );
+  await page.goto("/settings?view=registry");
+  await expect(
+    page.getByRole("button", { name: "3 approval requests" }),
+  ).toBeVisible();
+  await page.goto("/collaboration");
+  await expect(
+    page.getByRole("button", { name: "3 approval requests" }),
+  ).toBeVisible();
+});
+
+test("a person can turn Catalog Approval Request mail off", async ({
+  page,
+}) => {
+  await dashboard(page, tenantSubject, () => []);
+  let enabled = true;
+  await page.route(
+    "**/api/tenants/acme/approval-request-mail/mine",
+    async (route) => {
+      if (route.request().method() === "POST")
+        enabled = route.request().postDataJSON().enabled;
+      await route.fulfill({ json: { enabled } });
+    },
+  );
+  await page.goto("/collaboration");
+  await page
+    .getByRole("button", { name: "Account settings", exact: true })
+    .click();
+  const setting = page.getByLabel("Email me Catalog Approval Requests");
+  await expect(setting).toBeChecked();
+  await setting.uncheck();
+  await expect.poll(() => enabled).toBe(false);
+  await expect(setting).not.toBeChecked();
+});
+
 test.describe("time zones in the account menu", () => {
   test.use({ timezoneId: "Asia/Tokyo" });
+
+  test("the browser's zone is recorded once, then the person changes it (#1867)", async ({
+    page,
+  }) => {
+    await dashboard(page, tenantSubject, () => []);
+    const changes: unknown[] = [];
+    let own: string | null = null;
+    await page.route("**/api/tenants/acme/time-zone/mine", async (route) => {
+      if (route.request().method() === "POST") {
+        const change = route.request().postDataJSON();
+        changes.push(change);
+        if (!(change.if_unset && own !== null)) own = change.time_zone;
+      }
+      await route.fulfill({
+        json: { own, tenant_default: "UTC", effective: own ?? "UTC" },
+      });
+    });
+    await page.goto("/collaboration");
+    await expect
+      .poll(() => changes)
+      .toEqual([{ time_zone: "Asia/Tokyo", if_unset: true }]);
+    await page
+      .getByRole("button", { name: "Account settings", exact: true })
+      .click();
+    const zone = page.getByTestId("time-zone-selector");
+    await expect(zone).toHaveValue("Asia/Tokyo");
+    await zone.selectOption("Europe/Paris");
+    await expect.poll(() => own).toBe("Europe/Paris");
+    await expect(zone).toHaveValue("Europe/Paris");
+    expect(changes).toHaveLength(2);
+  });
+});
+
+test("an approval-request mail link opens the named Node's review", async ({
+  page,
+}) => {
+  await reviewDashboard(page, {
+    actions: ["catalog.approve"],
+    review: () => reviewBody([reviewItem("writer", "agent", "approvable")]),
+    pending: () => [requestBody("linked-request")],
+    answer: () => ({ json: [] }),
+  });
+  await page.goto(
+    `/settings?view=registry&tenant=acme&node=${defaultNode.name}&request=linked-request`,
+  );
+  const review = page.getByRole("region", { name: "Approval Review" });
+  await expect(review).toBeVisible();
+  await expect(review).toContainText("Answering a Catalog Approval Request.");
 });
 
 for (const available of [false, true]) {

@@ -166,6 +166,45 @@ async fn decision_and_audit_commit_together(#[case] fail_audit: bool, #[case] su
 }
 
 #[rstest::rstest]
+#[tokio::test]
+async fn simulation_has_no_decision_audit() {
+	let state = Arc::new(Mutex::new(State::default()));
+	let service = Authorization::new(Arc::new(Store {
+		state: state.clone(),
+		fail_audit: true,
+	}));
+
+	let decision =
+		test_root(async |outside| service.simulate(outside, "acme", &evaluation()).await)
+			.await
+			.unwrap();
+
+	assert!(decision.allowed);
+	assert_eq!(decision.revision, 7);
+	assert!(state.lock().unwrap().decisions.is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn invalid_replacement_never_opens_a_transaction() {
+	let state = Arc::new(Mutex::new(State::default()));
+	let service = Authorization::new(Arc::new(Store {
+		state: state.clone(),
+		fail_audit: false,
+	}));
+
+	let result = test_root(async |outside| {
+		service
+			.replace(outside, "other", 7, bundle(), "deployment_administrator")
+			.await
+	})
+	.await;
+
+	assert!(matches!(result, Err(Error::Invalid(_))));
+	assert_eq!(state.lock().unwrap().begun, 0);
+}
+
+#[rstest::rstest]
 #[case("thread.read", true)]
 #[case("thread.delete", false)]
 #[tokio::test]

@@ -219,6 +219,40 @@ async fn thread_creation_denial_prevents_the_thread_and_ownership_writes(mut sco
 	assert_eq!(scope.calls, vec!["thread.create"]);
 }
 #[rstest]
+#[case::policy("thread.create")]
+#[case::node("node.use")]
+#[case::row("thread_insert")]
+#[case::ownership("owner_record")]
+#[tokio::test]
+async fn creation_errors_preserve_their_identity_at_the_original_transaction_boundary(
+	mut scope: Scope,
+	#[case] fail: &'static str,
+) {
+	scope.fail = Some(fail);
+	let Error::Port(error) = create(&mut scope, Uuid::from_u128(1), "title", None)
+		.await
+		.unwrap_err()
+	else {
+		panic!("expected opaque error");
+	};
+	assert!(error.is::<std::io::Error>());
+	assert_eq!(scope.calls.last().unwrap(), fail);
+}
+#[rstest]
+#[tokio::test]
+async fn title_update_requires_read_before_update_and_keeps_revision_and_text(mut scope: Scope) {
+	let title = "日本語の題名";
+	let value = update(&mut scope, Uuid::from_u128(1), 19, title)
+		.await
+		.unwrap();
+	assert_eq!(value.id, scope.thread.id);
+	assert_eq!(
+		scope.calls,
+		vec!["thread.read", "thread.update", "title_update"]
+	);
+	assert_eq!(scope.title_writes, vec![(19, title.to_owned())]);
+}
+#[rstest]
 #[case::read("thread.read")]
 #[case::update("thread.update")]
 #[tokio::test]
@@ -233,6 +267,65 @@ async fn title_update_denial_prevents_the_atomic_write(
 	));
 	assert!(scope.title_writes.is_empty());
 	assert_eq!(scope.calls.last().unwrap(), action);
+}
+#[rstest]
+#[case::read("thread.read")]
+#[case::permission("thread.update")]
+#[case::write("title_update")]
+#[tokio::test]
+async fn title_update_errors_keep_their_opaque_identity(
+	mut scope: Scope,
+	#[case] fail: &'static str,
+) {
+	scope.fail = Some(fail);
+	let Error::Port(error) = update(&mut scope, Uuid::from_u128(1), 1, "Renamed")
+		.await
+		.unwrap_err()
+	else {
+		panic!("expected opaque error");
+	};
+	assert!(error.is::<std::io::Error>());
+	assert!(scope.title_writes.is_empty());
+}
+#[rstest]
+#[case::unkeyed(None)]
+#[case::keyed(Some("retry-key"))]
+#[case::empty_key(Some(""))]
+#[tokio::test]
+async fn task_creation_keeps_authorization_reference_checks_and_post_write_disclosure(
+	mut scope: Scope,
+	#[case] key: Option<&str>,
+) {
+	let input = input();
+	let result = create_task(&mut scope, Uuid::from_u128(1), &input, key)
+		.await
+		.unwrap();
+	assert_eq!(result.id, scope.task.id);
+	assert_eq!(
+		scope.calls,
+		vec![
+			"thread.read",
+			"task.create",
+			"related_tasks",
+			"task_insert",
+			"task_resource",
+			"task.read"
+		]
+	);
+	assert_eq!(scope.task_inputs, vec![(json!(input), "primary".into())]);
+	let expected = key.map(|key| {
+		format!(
+			"subject:{}",
+			aidash_domain::registry::rules::digest(&json!([
+				"tenant",
+				"primary",
+				Uuid::from_u128(1),
+				key
+			]))
+		)
+	});
+	assert_eq!(scope.task_keys, vec![expected]);
+	assert_eq!(scope.resources[0].1, "task.read");
 }
 #[rstest]
 #[tokio::test]
@@ -289,6 +382,28 @@ async fn task_creation_and_returned_record_use_current_authority(
 	assert_eq!(scope.task_inputs.len(), usize::from(action == "task.read"));
 }
 #[rstest]
+#[case::read("thread.read")]
+#[case::create("task.create")]
+#[case::references("related_tasks")]
+#[case::insert("task_insert")]
+#[case::resource("task_resource")]
+#[case::disclosure("task.read")]
+#[tokio::test]
+async fn task_creation_errors_keep_their_opaque_identity(
+	mut scope: Scope,
+	#[case] fail: &'static str,
+) {
+	scope.fail = Some(fail);
+	let Error::Port(error) = create_task(&mut scope, Uuid::from_u128(1), &input(), Some("retry"))
+		.await
+		.unwrap_err()
+	else {
+		panic!("expected opaque error");
+	};
+	assert!(error.is::<std::io::Error>());
+	assert_eq!(scope.calls.last().unwrap(), fail);
+}
+#[rstest]
 #[tokio::test]
 async fn message_creation_keeps_the_existing_sender_and_idempotency_namespace(mut scope: Scope) {
 	message(
@@ -323,4 +438,22 @@ async fn message_policy_denial_prevents_writing_or_emitting_the_record(mut scope
 	));
 	assert!(scope.messages.is_empty());
 	assert_eq!(scope.calls, vec!["message.create"]);
+}
+#[rstest]
+#[case::policy("message.create")]
+#[case::insert("message_insert")]
+#[tokio::test]
+async fn message_creation_errors_keep_their_opaque_identity(
+	mut scope: Scope,
+	#[case] fail: &'static str,
+) {
+	scope.fail = Some(fail);
+	let Error::Port(error) = message(&mut scope, Uuid::from_u128(1), "text", Uuid::from_u128(42))
+		.await
+		.unwrap_err()
+	else {
+		panic!("expected opaque error");
+	};
+	assert!(error.is::<std::io::Error>());
+	assert!(scope.messages.is_empty());
 }

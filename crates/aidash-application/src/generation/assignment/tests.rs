@@ -507,6 +507,79 @@ async fn a_stored_template_generates_an_agent_with_the_current_exposure_tools(
 	);
 }
 #[rstest]
+#[tokio::test]
+async fn local_creation_locks_before_reservation_and_notifies_after_commit(
+	validation: DefinitionValidation,
+) {
+	let repo = Repository::new();
+	let job = generated(
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				assign(
+					outside,
+					&repo,
+					Uuid::from_u128(2),
+					"policy",
+					"work",
+					&validation,
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap(),
+	);
+	assert_eq!(job.status.as_str(), "PENDING_APPROVAL");
+	assert_eq!(job.depth, 1);
+	assert_eq!(job.agent_id, "generated-00000000000000000000000000000001");
+	assert_eq!(job.definition["tags"], json!(["generated"]));
+	let state = repo.scope.state.lock().unwrap();
+	assert_eq!(
+		(
+			state.commits,
+			state.rollbacks,
+			state.notifications,
+			state.active
+		),
+		(1, 0, 1, 0)
+	);
+	assert_eq!(
+		state.effects,
+		[
+			"insert",
+			"allocate:0",
+			"budget:0",
+			"history:PENDING_APPROVAL",
+			"event"
+		]
+	);
+	assert_eq!(
+		&state.calls[..11],
+		[
+			"begin",
+			"task.lock",
+			"thread",
+			"context",
+			"origin",
+			"decide:thread.read:alice",
+			"task.resource",
+			"decide:task.read:alice",
+			"decide:task.delegate:alice",
+			"decide:generation.request:alice",
+			"decide:generation.read:alice"
+		]
+	);
+	let position = |call: &str| state.calls.iter().position(|c| c == call).unwrap();
+	assert!(position("policy.read") < position("existing"));
+	assert!(position("existing") < position("policy.lock"));
+	assert!(position("policy.lock") < position("insert"));
+	assert_eq!(
+		&state.calls[state.calls.len() - 3..],
+		["visible", "finish", "notify"]
+	);
+}
+#[rstest]
 #[case(" ")]
 #[case("")]
 #[case(&"x".repeat(4097))]
@@ -757,6 +830,20 @@ async fn a_generated_agent_is_reused_only_in_its_root_persons_chains(
 }
 #[rstest]
 #[tokio::test]
+async fn an_agent_retired_during_the_assignment_is_a_conflict(validation: DefinitionValidation) {
+	// Arrange
+	let mut scope = Scope::new();
+	scope.ordinary("generated", true, SubjectKind::Agent);
+	scope.generated.insert("generated".into());
+	scope.reusable.insert("generated".into());
+	scope.retired_meanwhile = true;
+	// Act
+	let result = scope.assign_work(&validation).await;
+	// Assert
+	assert!(matches!(result, Err(Error::Conflict(_))));
+}
+#[rstest]
+#[tokio::test]
 async fn a_generated_agent_is_never_handed_a_task_by_its_own_chain(
 	validation: DefinitionValidation,
 ) {
@@ -798,6 +885,33 @@ async fn narrowed_candidate_denial_restores_the_chain_and_continues_generation(
 	assert_eq!(job.subject_chain, ["alice"]);
 	assert_eq!(scope.chain, ["alice"]);
 	assert!(!scope.calls().iter().any(|c| c == "delegate"));
+}
+#[rstest]
+#[tokio::test]
+async fn candidate_cancellation_restores_a_borrowed_worker_chain(validation: DefinitionValidation) {
+	let mut scope = Scope::new();
+	scope.ordinary("ordinary", true, SubjectKind::Agent);
+	scope.state.lock().unwrap().pause = Some(
+		"decide:task.execute:alice+aidash://local/brave-otter-k3m9q2xa/agents/ordinary@1.0.0"
+			.into(),
+	);
+	assert!(
+		tokio::time::timeout(
+			Duration::from_millis(20),
+			assign_in(
+				&mut scope,
+				Uuid::from_u128(2),
+				"policy",
+				"work",
+				&validation
+			)
+		)
+		.await
+		.is_err()
+	);
+	assert_eq!(scope.chain, ["alice"]);
+	assert_eq!(scope.calls().last().unwrap(), "subjects:alice");
+	assert!(scope.effects.is_empty());
 }
 #[rstest]
 #[case("insert")]
@@ -1138,6 +1252,31 @@ async fn a_deny_rule_or_dont_ask_refuses_the_request_without_reserving_anything(
 	));
 	assert!(scope.effects.is_empty());
 }
+#[rstest]
+#[tokio::test]
+async fn auto_leaves_a_generation_request_to_a_person_as_it_has_no_step_to_judge(
+	validation: DefinitionValidation,
+) {
+	let mut scope = Scope::new();
+	empowered(&mut scope);
+	advising(&mut scope, ApprovalMode::Auto, vec![]);
+
+	let job = generated(scope.assign_work(&validation).await.unwrap());
+
+	assert_eq!(job.status.as_str(), "PENDING_APPROVAL");
+}
+#[rstest]
+#[tokio::test]
+async fn a_request_without_a_person_of_the_tenant_is_never_covered(
+	validation: DefinitionValidation,
+) {
+	let mut scope = Scope::new();
+	empowered(&mut scope);
+
+	let job = generated(scope.assign_work(&validation).await.unwrap());
+
+	assert_eq!(job.status.as_str(), "PENDING_APPROVAL");
+}
 
 #[rstest]
 #[tokio::test]
@@ -1325,6 +1464,24 @@ async fn a_remote_runs_assignment_never_selects_another_node(
 
 #[rstest]
 #[tokio::test]
+async fn a_remote_runs_assignment_may_generate_an_agent_there(validation: DefinitionValidation) {
+	let mut scope = Scope::new();
+	let job = generated(
+		assign_in_home(
+			&mut scope,
+			Uuid::from_u128(2),
+			"policy",
+			"work",
+			&validation,
+		)
+		.await
+		.unwrap(),
+	);
+	assert_eq!(job.agent_id, "generated-00000000000000000000000000000001");
+}
+
+#[rstest]
+#[tokio::test]
 async fn script_caller_refuses_policy_requiring_human_approval(validation: DefinitionValidation) {
 	let mut scope = Scope::new();
 	scope.policy.spec.approval_required = true;
@@ -1342,6 +1499,29 @@ async fn script_caller_refuses_policy_requiring_human_approval(validation: Defin
 	.await;
 	assert!(matches!(result, Err(Error::Refused(_))), "{result:?}");
 	assert!(scope.created.is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn script_caller_allows_policy_without_human_approval(validation: DefinitionValidation) {
+	let mut scope = Scope::new();
+	scope.policy.spec.approval_required = false;
+	let job = generated(
+		assign_in_drafted_with_options(
+			&mut scope,
+			Uuid::from_u128(2),
+			"policy",
+			"script call",
+			&validation,
+			AssignmentOptions {
+				script: Some(ScriptCaller::default()),
+				..Default::default()
+			},
+		)
+		.await
+		.unwrap(),
+	);
+	assert_eq!(job.agent_id, "generated-00000000000000000000000000000001");
 }
 
 #[rstest]

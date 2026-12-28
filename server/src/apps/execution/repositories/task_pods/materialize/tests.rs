@@ -576,6 +576,37 @@ async fn a_saved_checkpoint_derives_the_tree_a_live_hand_off_builds(
 	);
 }
 
+/// A checkpoint saved before capture provenance existed fails for good as
+/// `LegacyUnreconstructable`; nothing guesses its inputs from the live Layer.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_legacy_checkpoint_fails_without_guessing_its_inputs(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (_, layer) = running_layer(&rig).await;
+	let id = save_copy(&rig, layer, &archive(b"legacy"), false).await;
+	request(&rig, layer, id).await;
+	let before = versions(&rig).await.len();
+
+	drain(&rig).await;
+
+	match tree(&rig, id).await {
+		read::TreeStatus::Failed(error) => {
+			assert_eq!(
+				error.kind,
+				MaterializationErrorKind::LegacyUnreconstructable
+			);
+		}
+		other => panic!("expected a terminal failure, got {other:?}"),
+	}
+	let row = checkpoint(&rig, layer, id).await;
+	assert_eq!(row.materialization_attempts, 1);
+	assert!(materialize_commands(&rig).await.is_empty());
+	assert_eq!(versions(&rig).await.len(), before, "no version was started");
+}
+
 /// Neither Layer outbox path runs a materialize command: it stays queued
 /// and unclaimed for the Materializer.
 #[rstest::rstest]
@@ -674,6 +705,48 @@ async fn a_pending_tree_keeps_its_inputs_through_a_newer_copy_a_hand_over_and_a_
 		tree(&rig, c2).await,
 		read::TreeStatus::NotRequested
 	));
+}
+
+/// Regression 3: deleting the Thread while the tree is pending discards the
+/// Layer and ends the request; the queued command finds nothing to publish,
+/// drops without an event, and leaves no version under construction. (A
+/// person's discard needs an ended, Unsaved Layer; the reducer tests cover
+/// it.)
+#[rstest::rstest]
+#[tokio::test]
+async fn a_thread_deletion_while_pending_drops_the_command_without_a_tree(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (_, layer) = running_layer(&rig).await;
+	let id = save_copy(&rig, layer, &archive(b"discarded"), true).await;
+	request(&rig, layer, id).await;
+	let now = lifecycle::clock(Utc::now());
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	lifecycle::apply(&mut tx, layer, &Event::ThreadDeleted, now)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	drain(&rig).await;
+
+	assert!(materialize_commands(&rig).await.is_empty());
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	if let Some(status) = read::tree_of(&mut *tx, id).await.unwrap() {
+		assert!(
+			matches!(status, read::TreeStatus::NotRequested),
+			"the request ended: {status:?}"
+		);
+	}
+	tx.commit().await.unwrap();
+	assert!(
+		versions(&rig)
+			.await
+			.iter()
+			.all(|row| row.constructing_for.is_none()),
+		"no construction is left"
+	);
 }
 
 /// Regression 3: a tree invalidated while a worker is between building and
@@ -1019,6 +1092,40 @@ async fn a_taken_over_claim_outlives_its_first_worker_and_a_late_recovery(
 	}
 }
 
+/// Neither a full disk nor a database that refuses a connection says anything
+/// about the archive, so neither spends its attempts.
+#[rstest::rstest]
+#[case::disk(crate::Error::Io(std::io::ErrorKind::StorageFull.into()), true)]
+#[case::pool(crate::Error::Database(sqlx::Error::PoolTimedOut), false)]
+fn a_shortage_is_never_an_archive_failure(#[case] error: crate::Error, #[case] blocked: bool) {
+	let failure = Failure::classify(error, MaterializationErrorKind::Archive);
+	assert_eq!(
+		matches!(failure, Failure::Blocked(_)),
+		blocked,
+		"{failure:?}"
+	);
+	assert_eq!(matches!(failure, Failure::Busy(_)), !blocked, "{failure:?}");
+}
+
+/// A stored archive that stops delivering spends an attempt, so a store that
+/// never delivers it ends the tree instead of keeping its consumers waiting. A
+/// Runner that takes its resources back spends none.
+#[rstest::rstest]
+#[case::stored_archive(crate::Error::Io(std::io::ErrorKind::TimedOut.into()), true)]
+#[case::runner_release(crate::Error::Unavailable("the Runner went away".into()), false)]
+fn a_stalled_stored_archive_spends_an_attempt(#[case] error: crate::Error, #[case] counted: bool) {
+	let failure = Failure::classify(error, MaterializationErrorKind::Archive);
+	assert_eq!(
+		matches!(
+			failure,
+			Failure::Failed(MaterializationErrorKind::Transient, _)
+		),
+		counted,
+		"{failure:?}"
+	);
+	assert_eq!(matches!(failure, Failure::Busy(_)), !counted, "{failure:?}");
+}
+
 /// Where a gated read waits.
 #[derive(Default)]
 struct Gate {
@@ -1342,6 +1449,93 @@ async fn a_full_tenant_pauses_the_tree_until_maintenance_asks_again(
 		checkpoint(&rig, layer, id).await.materialization_attempts,
 		0
 	);
+}
+
+/// The collector keeps a published tree's outputs, its capture inputs and
+/// the patch version its provenance names, the ancestor and patch version a
+/// streaming snapshot pinned, and a version a pending tree is constructing;
+/// it removes a construction whose tree stopped.
+#[rstest::rstest]
+#[tokio::test]
+async fn collection_keeps_what_trees_name_and_drops_abandoned_construction(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (_, layer) = running_layer(&rig).await;
+	let published_id = save_copy(&rig, layer, &archive(b"kept"), true).await;
+	request(&rig, layer, published_id).await;
+	drain(&rig).await;
+	let published = ready(&rig, published_id).await;
+
+	let pending = save_copy(&rig, layer, &archive(b"pending"), true).await;
+	request(&rig, layer, pending).await;
+	let patch = loose_version(&rig, &[("patch.diff", b"patch")]).await;
+	sqlx::query(
+		"UPDATE execution_layer_checkpoints SET input_patch_provenance = jsonb_build_object('patch_version_id', $1::text) WHERE id = $2",
+	)
+	.bind(patch.id.to_string())
+	.bind(published_id)
+	.execute(rig.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let constructing = loose_version(&rig, &[("in-progress", b"in progress")]).await;
+	sqlx::query("UPDATE execution_space_base_versions SET constructing_for = $1 WHERE id = $2")
+		.bind(pending)
+		.bind(constructing.id)
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let unreferenced = loose_version(&rig, &[("stray", b"stray")]).await;
+	// A snapshot still streaming pins the ancestor and patch version its
+	// provenance will name.
+	let ancestor = loose_version(&rig, &[("ancestor", b"ancestor")]).await;
+	let streaming_patch = loose_version(&rig, &[("streaming.diff", b"streaming")]).await;
+	sqlx::query(
+		"INSERT INTO execution_layer_captures (id, tenant, scratch_space_id, layer_id, stint_id, pod_id, pod_generation, task_generation, kind, space_ancestor_id, patch_version_id, captured_at) VALUES (gen_random_uuid(), 'acme', $1, $2, $2, gen_random_uuid(), 1, 1, 'inputs', $3, $4, now())",
+	)
+	.bind(rig.space)
+	.bind(layer)
+	.bind(ancestor.id)
+	.bind(streaming_patch.id)
+	.execute(rig.store.pool.fixture_driver())
+	.await
+	.unwrap();
+
+	collect(&rig).await;
+
+	for kept in [
+		published.upper_manifest.id,
+		published.effective_work.id,
+		published.inherited_layout.id,
+		patch.id,
+		constructing.id,
+		ancestor.id,
+		streaming_patch.id,
+	] {
+		assert!(version_exists(&rig, kept).await, "{kept} is kept");
+	}
+	assert!(!version_exists(&rig, unreferenced.id).await);
+
+	// The pending tree fails for good: its construction is abandoned and
+	// maintenance collects it.
+	let now = lifecycle::clock(Utc::now());
+	rig.step(
+		layer,
+		Event::MaterializationFailed {
+			checkpoint: pending,
+			kind: MaterializationErrorKind::Format,
+			detail: "test".into(),
+		},
+		now,
+	)
+	.await;
+	crate::database::test_root(async |outside| maintain(outside, &rig.store, FAST).await)
+		.await
+		.unwrap();
+	assert!(!version_exists(&rig, constructing.id).await);
+	assert!(version_exists(&rig, published.effective_work.id).await);
+	assert!(version_exists(&rig, patch.id).await);
 }
 
 /// A capacity wait pinned to a checkpoint makes progress while the copy is

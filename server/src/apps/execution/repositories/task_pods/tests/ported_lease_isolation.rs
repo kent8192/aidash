@@ -839,6 +839,60 @@ async fn a_bare_node_record_learns_its_node_object_but_never_a_boot(
 	assert_eq!(rig.slot(layer).await.pod.unwrap().state, PodState::Lost);
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_replayed_bare_node_loss_never_retires_a_bare_record_beside_an_inventory(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let reply = Arc::new(Mutex::new(Value::Null));
+	let endpoint = observation_runner(reply.clone()).await;
+	let rig = Rig::new(&db, Some(&endpoint)).await;
+	let (layer, placed) = rig.place(rig.task().await).await;
+	let pod = json!({
+		"pod_id":placed.fence.pod_id,"task_layer_id":layer,
+		"pod_generation":placed.fence.pod_generation,"task_generation":placed.fence.task_generation,
+		"uid":"a","node":"worker","ready":true,"claim_uid":"a"
+	});
+	let inventory = |pods| {
+		complete_snapshot(
+			Utc::now().timestamp(),
+			pods,
+			vec![json!({"claim_uid":"a"})],
+			vec![json!({"name":"worker","uid":"node-object","boot_id":"boot-2"})],
+		)
+	};
+	*reply.lock().unwrap() = inventory(vec![pod]);
+	poll(&rig.store).await.unwrap();
+	record_bare_node(&rig, placed.fence.pod_id, "worker").await;
+	// The Pod is not listed, so its own report cannot rename the record
+	// first. A name-only loss the Runner replays may be about an earlier
+	// boot than the one this sandbox runs on; the inventory lists the node.
+	let mut next = inventory(Vec::new());
+	next["observations"] = json!([Observation {
+		pod_id: None,
+		task_layer_id: None,
+		pod_generation: None,
+		task_generation: None,
+		observed_at: Utc::now(),
+		kind: ObservationKind::NodeGone {
+			node: "worker".into(),
+			uid: None,
+			boot_id: None,
+		},
+	}]);
+	for complete in [false, true] {
+		next["complete"] = json!(complete);
+		*reply.lock().unwrap() = next.clone();
+		poll(&rig.store).await.unwrap();
+		assert_eq!(rig.slot(layer).await.pod.unwrap().state, PodState::Running);
+		assert_eq!(
+			recorded_node(&rig, placed.fence.pod_id).await,
+			json!("worker")
+		);
+	}
+}
+
 /// ADR 0255 §1c: a copy the store did not hold is recorded as Missing only
 /// while the catalogue still names the generation that was asked for. A writer
 /// that stored the bytes again meanwhile keeps the copy.

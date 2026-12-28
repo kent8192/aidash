@@ -361,6 +361,29 @@ mod tests {
 	}
 
 	#[rstest::rstest]
+	fn obsolete_plan_connections_table_is_rejected_at_startup(
+		#[from(managed_fixture)] directory: tempfile::TempDir,
+	) {
+		let check = || {
+			let scoped = file_settings_builder("local", directory.path(), directory.path())
+				.build_scoped()
+				.unwrap();
+			crate::bootstrap::build::Build::COMMUNITY.check(&scoped)
+		};
+		std::fs::write(directory.path().join("local.toml"), "").unwrap();
+		check().unwrap();
+		for legacy in ["[plan_connections]", "[plan_connections]\nenabled = false"] {
+			std::fs::write(directory.path().join("local.toml"), legacy).unwrap();
+			assert!(
+				check()
+					.unwrap_err()
+					.to_string()
+					.contains("[plan_connections] was removed")
+			);
+		}
+	}
+
+	#[rstest::rstest]
 	fn managed_deployment_settings_reach_scoped_and_composed_startup(
 		#[from(managed_fixture)] directory: tempfile::TempDir,
 	) {
@@ -555,6 +578,178 @@ mod tests {
 	}
 
 	#[rstest::rstest]
+	#[case::enabled(true)]
+	#[case::disabled(false)]
+	fn managed_provider_store_settings_are_loaded_without_secret_material(
+		#[case] enabled: bool,
+		#[from(managed_fixture)] directory: tempfile::TempDir,
+	) {
+		let path = directory.path().join("settings.json");
+		let store = enabled.then(|| {
+			serde_json::json!({
+				"kind":"secret_manager", "byok_project_id":"aidash-byok-fixture",
+				"environment_id":"pr-42"
+			})
+		});
+		let fingerprint =
+			enabled.then(|| serde_json::json!({"env":"AIDASH_PROVIDER_FINGERPRINT_KEY"}));
+		std::fs::write(
+			&path,
+			serde_json::to_vec(
+				&serde_json::json!({"provider_credentials":{"store":store,"fingerprint_key":fingerprint}}),
+			)
+			.unwrap(),
+		)
+		.unwrap();
+		let resolved = managed_settings_builder(
+			"local",
+			directory.path(),
+			directory.path(),
+			Some(&path),
+			None,
+		)
+		.build_pending_composed::<ProjectSettings>()
+		.unwrap()
+		.resolve()
+		.unwrap();
+		let credentials = &resolved.settings().provider_credentials;
+		let config = &credentials.store;
+		if enabled {
+			let crate::apps::identity::serializers::provider_credentials::StoreConfig::Enterprise(
+				store,
+			) = config.as_ref().unwrap()
+			else {
+				panic!("managed Cloud settings must select an Enterprise Store");
+			};
+			assert!(store.get("master_key").is_none());
+			assert_eq!(store["byok_project_id"], "aidash-byok-fixture");
+			assert_eq!(store["environment_id"], "pr-42");
+			let key = credentials.fingerprint_key.as_ref().unwrap();
+			assert_eq!(key.env.as_deref(), Some("AIDASH_PROVIDER_FINGERPRINT_KEY"));
+			assert!(key.file.is_none());
+			assert_eq!(credentials.max_per_tenant, 20);
+		} else {
+			assert!(config.is_none());
+			assert!(credentials.fingerprint_key.is_none());
+		}
+	}
+
+	#[rstest::rstest]
+	fn managed_provider_settings_reject_other_sections_and_missing_sources(
+		#[from(temp_dir)] directory: tempfile::TempDir,
+	) {
+		let path = directory.path().join("settings.json");
+		assert!(
+			managed_settings_builder(
+				"local",
+				directory.path(),
+				directory.path(),
+				Some(&path),
+				None
+			)
+			.build_scoped()
+			.is_err()
+		);
+		std::fs::write(
+			&path,
+			r#"{"provider_credentials":{"store":null},"core":{"secret_key":"forbidden"}}"#,
+		)
+		.unwrap();
+		assert!(
+			managed_settings_builder(
+				"local",
+				directory.path(),
+				directory.path(),
+				Some(&path),
+				None
+			)
+			.build_scoped()
+			.is_err()
+		);
+	}
+
+	#[rstest::rstest]
+	#[case::local("local")]
+	#[case::development_alias("development")]
+	fn profile_overrides_preserve_required_base_settings(
+		#[case] profile: &str,
+		#[from(profile_files)] directory: tempfile::TempDir,
+	) {
+		// Arrange: isolated files supply only local test credentials.
+		// Act: exercise the same file composition used by process startup.
+		let settings = file_settings_builder(profile, directory.path(), directory.path())
+			.build_pending_composed::<ProjectSettings>()
+			.unwrap()
+			.resolve()
+			.unwrap();
+		// Assert: an override keeps sibling values and the installed app registry.
+		assert_eq!(
+			settings.settings().core.secret_key,
+			"isolated-settings-test-secret-0123456789"
+		);
+		assert!(settings.settings().core.debug);
+		assert_eq!(settings.settings().deployment.worker_count, 2);
+		assert_eq!(settings.settings().deployment.id, "aidash://local");
+		assert!(settings.settings().contacts.admins.is_empty());
+		assert!(settings.settings().contacts.managers.is_empty());
+		assert!(settings.settings().dashboard.oidc.is_none());
+		assert!(!settings.settings().kubernetes.enabled);
+		assert_eq!(
+			settings.settings().core.installed_apps,
+			super::super::apps::APP_LABELS
+		);
+	}
+
+	#[rstest::rstest]
+	fn oidc_presence_does_not_resolve_unselected_credentials(
+		#[from(oidc_files)] directory: tempfile::TempDir,
+	) {
+		// Arrange: management operations may only need to inspect provider presence.
+		// Act: inspect the same scoped settings graph before adding legacy tuning.
+		let settings = file_settings_builder("local", directory.path(), directory.path())
+			.build_scoped()
+			.unwrap();
+		// Assert: no interpolation or required-field validation is needed for presence.
+		assert!(settings.has_path(&["dashboard", "oidc"]));
+	}
+
+	#[rstest::fixture]
+	fn profile_files(temp_dir: tempfile::TempDir) -> tempfile::TempDir {
+		let directory = temp_dir;
+		let source = include_str!("../../settings/base.example.toml").replace(
+			"[core]\n",
+			"[core]\nsecret_key = \"isolated-settings-test-secret-0123456789\"\n",
+		);
+		std::fs::write(directory.path().join("base.toml"), source).unwrap();
+		std::fs::write(
+			directory.path().join("local.toml"),
+			"[core]\ndebug = true\n[deployment]\nworker_count = 2\n",
+		)
+		.unwrap();
+		std::fs::write(
+			directory.path().join("development.toml"),
+			"[deployment]\nworker_count = 9\n",
+		)
+		.unwrap();
+		directory
+	}
+
+	#[rstest::fixture]
+	fn oidc_files(temp_dir: tempfile::TempDir) -> tempfile::TempDir {
+		let directory = temp_dir;
+		std::fs::write(
+			directory.path().join("base.toml"),
+			concat!(
+				"[dashboard.oidc]\n",
+				"client_id = 'configured-client'\n",
+				"client_secret = '${AIDASH_UNSELECTED_OIDC_REGRESSION_SECRET}'\n",
+			),
+		)
+		.unwrap();
+		directory
+	}
+
+	#[rstest::rstest]
 	fn cache_salt_keys_load_from_interpolated_toml() {
 		// Arrange: the documented example plus one interpolated Cache Salt Key.
 		let directory = tempfile::tempdir().unwrap();
@@ -579,5 +774,21 @@ mod tests {
 		let cache_salt = &settings.settings().cache_salt;
 		assert_eq!(cache_salt.keys().unwrap().unwrap().current(), 2);
 		assert!(!format!("{cache_salt:?}").contains("fixture-cache-salt-secret"));
+	}
+
+	#[rstest::rstest]
+	fn omitted_cache_salt_leaves_only_legacy_runs() {
+		let directory = tempfile::tempdir().unwrap();
+		let base = include_str!("../../settings/base.example.toml").replace(
+			"[core]\n",
+			"[core]\nsecret_key = 'isolated-settings-test-secret-0123456789'\n",
+		);
+		std::fs::write(directory.path().join("base.toml"), base).unwrap();
+		let settings = file_settings_builder("local", directory.path(), directory.path())
+			.build_pending_composed::<ProjectSettings>()
+			.unwrap()
+			.resolve()
+			.unwrap();
+		assert!(settings.settings().cache_salt.keys().unwrap().is_none());
 	}
 }

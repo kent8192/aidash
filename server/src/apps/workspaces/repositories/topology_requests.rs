@@ -880,6 +880,36 @@ mod tests {
 	}
 
 	#[test]
+	fn edit_request_parses_migration_fields_and_rejects_unknown_fields() {
+		let parsed: EditRequest = serde_json::from_value(json!({
+			"expected_revision": 1,
+			"document": {"participants": []},
+			"changes": [],
+			"reason": "Move piece",
+			"summary": "Reassign",
+			"migration": sample_move_plan("m1", "p1", "b"),
+			"migration_mode": "approval_required",
+			"approve_migration": true
+		}))
+		.unwrap();
+		assert_eq!(parsed.migration_mode, Some(Mode::ApprovalRequired));
+		assert!(parsed.approve_migration);
+		assert_eq!(parsed.migration.as_ref().unwrap().id, "m1");
+
+		let err = serde_json::from_value::<EditRequest>(json!({
+			"expected_revision": 1,
+			"document": {},
+			"changes": [],
+			"reason": "r",
+			"summary": "s",
+			"unexpected": true
+		}))
+		.err()
+		.unwrap();
+		assert!(err.to_string().contains("unknown field"));
+	}
+
+	#[test]
 	fn adds_authority_detects_new_external_or_widened_seats_only() {
 		let base = aidash_domain::topology::decode(&doc_agents(&["a"], false).to_string()).unwrap();
 		let same_kind =

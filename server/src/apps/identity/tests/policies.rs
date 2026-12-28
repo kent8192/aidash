@@ -626,6 +626,73 @@ async fn a_large_scoped_response_retains_every_authorization_decision(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn subject_receives_the_event_of_a_message_posted_into_a_visible_thread(
+	#[future] endpoint: EndpointFixture,
+) {
+	use futures_util::StreamExt;
+	use std::time::Duration;
+
+	let (app, store, credential, thread) = subject_fixture(endpoint.await).await;
+	let token = credential["token"].as_str().unwrap();
+	let thread_id = Uuid::parse_str(thread["id"].as_str().unwrap()).unwrap();
+	let cursor = test_root(async |outside| {
+		store
+			.events(outside, &TEST_FIXTURE, 0, Some(thread_id), 100)
+			.await
+	})
+	.await
+	.unwrap()
+	.last()
+	.unwrap()
+	.sequence;
+	let stream_path = format!("/api/events/stream?thread_id={thread_id}&after={cursor}");
+	let mut response = stream_response(&app, &stream_path, token).await;
+	assert_eq!(response.status, 200);
+	let mut stream = response
+		.take_stream_body()
+		.expect("native streaming response");
+	// Messages are flat (#1008): posting one is a `message.created` event of
+	// the Thread itself, not a reply thread opened on a root message.
+	let (status, posted) = scoped_request(
+		&app,
+		token,
+		"POST",
+		&format!("/api/threads/{thread_id}/channel-messages"),
+		json!({"content":"Visible message","idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 200, "{posted}");
+	let message_id = posted["message"]["id"].as_str().unwrap().to_owned();
+	// This router fixture has no broker supervisor; exercise canonical fallback.
+	let frame = tokio::time::timeout(Duration::from_secs(6), stream.next())
+		.await
+		.unwrap()
+		.unwrap()
+		.unwrap();
+	let frame = String::from_utf8_lossy(&frame);
+	assert!(frame.contains("message.created"), "{frame}");
+	assert!(frame.contains(&message_id), "{frame}");
+	let (status, events) = scoped_request(
+		&app,
+		token,
+		"GET",
+		&format!("/api/events?thread_id={thread_id}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{events}");
+	assert!(events["events"].as_array().unwrap().iter().any(|event| {
+		event["kind"] == "message.created"
+			&& event["data"]["id"].as_str() == Some(message_id.as_str())
+	}));
+	assert!(
+		!events.to_string().contains("message.thread_opened"),
+		"no reply thread is opened: {events}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn subject_streams_recheck_buffered_frames_after_policy_and_credential_revocation(
 	#[future] endpoint: EndpointFixture,
 ) {
@@ -1280,4 +1347,42 @@ fn lock_timeout_sql() -> String {
 			],
 		))
 		.to_string(PostgresQueryBuilder)
+}
+
+/// A replacement that keeps no group able to administer the Tenant is saved,
+/// and says so (#1170); one that keeps the Initial Policy's groups says nothing.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_replacement_without_an_administrator_group_is_saved_with_a_warning(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let tenant = "acme";
+	crate::endpoint::tenant_root(&app.runtime, tenant).await;
+	let (status, saved) = request(
+		&app,
+		&format!("/api/authorization/{tenant}"),
+		json!({"expected_revision":0,"bundle":thread_policy(tenant)}),
+		true,
+	)
+	.await;
+	assert_eq!(status, 200, "{saved}");
+	assert_eq!(
+		saved["warnings"],
+		json!([{
+			"code": "no_administrator_group",
+			"message": saved["warnings"][0]["message"],
+		}])
+	);
+	let revision = saved["revision"].as_i64().unwrap();
+	let initial = aidash_domain::identity::tenancy::initial_policy(tenant, false).unwrap();
+	let (status, saved) = request(
+		&app,
+		&format!("/api/authorization/{tenant}"),
+		json!({"expected_revision":revision,"bundle":initial}),
+		true,
+	)
+	.await;
+	assert_eq!(status, 200, "{saved}");
+	assert_eq!(saved["warnings"], json!([]));
 }

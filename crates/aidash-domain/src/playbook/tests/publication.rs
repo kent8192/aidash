@@ -128,6 +128,51 @@ fn a_recommended_agent_must_be_built_in_or_a_declared_dependency() {
 }
 
 #[test]
+fn an_external_agent_an_open_seat_and_a_built_in_add_no_dependency() {
+	let mut value = one_task();
+	value["tasks"][0]["topology"]["participants"] = json!([
+		{
+			"id": "external",
+			"kind": "external_agent",
+			"ref": "claude-code@1.0.0",
+			"harness": "claude_code",
+			"description": "Runs Claude Code.",
+			"why": "The work needs Claude Code."
+		},
+		{
+			"id": "open",
+			"kind": "any",
+			"description": "Reads the source.",
+			"why": "The requester fills this seat."
+		}
+	]);
+
+	value["tasks"][0]["topology"]["entry_points"] = json!(["external"]);
+	value["tasks"][0]["topology"]["exit_points"] = json!(["open"]);
+	value["tasks"][0]["topology"]["threads"] = json!([{
+		"id": "handoff",
+		"participants": ["external", "open"],
+		"writers": ["external", "open"],
+		"ask": [],
+		"pass": [["external", "open"]],
+		"why": "Work is passed on."
+	}]);
+	let playbook = decode(&value);
+	let violations = playbook.publication_violations(|_| false, &[]);
+	assert!(
+		!codes(&violations).contains(&"missing_agent_dependency"),
+		"{violations:#?}"
+	);
+
+	let mut value = one_task();
+	value["tasks"][0]["topology"]["participants"][0]["ref"] = json!("builtin-writer@1");
+	assert!(
+		!codes(&decode(&value).publication_violations(|id| id == "builtin-writer", &[]))
+			.contains(&"missing_agent_dependency")
+	);
+}
+
+#[test]
 fn a_published_playbook_declares_no_queue_source_and_no_concurrency_ceiling() {
 	let mut value = one_task();
 	value["tasks"][0]["topology"]["load_balancing"] = json!([{
@@ -140,6 +185,16 @@ fn a_published_playbook_declares_no_queue_source_and_no_concurrency_ceiling() {
 	let violations = decode(&value).publication_violations(|_| false, &[]);
 	assert!(codes(&violations).contains(&"playbook_queue_source"));
 	assert!(codes(&violations).contains(&"person_sets_max_concurrency"));
+}
+
+#[test]
+fn a_publishable_playbook_has_no_violations() {
+	let playbook = decode(&full_playbook());
+	assert!(
+		playbook.publication_violations(|_| true, &[]).is_empty(),
+		"{:#?}",
+		playbook.publication_violations(|_| true, &[])
+	);
 }
 
 /// A Task whose team works with one Duty.
@@ -161,6 +216,21 @@ fn standing_duty(chosen: Option<&str>) -> serde_json::Value {
 		duty["duty"] = json!(chosen);
 	}
 	duty
+}
+
+#[test]
+fn a_published_playbook_leaves_its_standing_duties_open() {
+	let open = decode(&with_duty(standing_duty(None)));
+	assert!(open.publication_violations(|_| true, &[]).is_empty());
+	let filled = decode(&with_duty(standing_duty(Some(
+		"6f6f5b0e-5a37-4a4b-9a55-0d2f5a1f6a11",
+	))));
+	has(
+		&filled.publication_violations(|_| true, &[]),
+		Rule::NamedEntities,
+		"standing_duty_filled",
+		"/tasks/main/topology/duties/inbox/duty",
+	);
 }
 
 #[test]
@@ -193,6 +263,14 @@ fn what_a_duty_seat_names_must_be_available_to_the_installer() {
 			.publication_violations(built_in, &declared)
 			.is_empty()
 	);
+}
+
+#[test]
+fn no_two_duties_of_a_playbook_share_a_choice_key() {
+	assert_eq!(duty_key("main", "inbox"), "main/inbox");
+	assert_eq!(duty_key("a/b", "c"), "a~1b/c");
+	assert_eq!(duty_key("a", "b/c"), "a/b~1c");
+	assert_eq!(duty_key("a~1b", "c"), "a~01b/c");
 }
 
 #[test]

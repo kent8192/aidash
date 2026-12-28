@@ -152,4 +152,29 @@ mod tests {
 	fn a_hidden_resource_reads_like_one_that_does_not_exist(#[case] reason: ForbiddenReason) {
 		assert_eq!(reason.explain(), not_found());
 	}
+
+	#[rstest]
+	#[case(ForbiddenReason::PolicyDenied, "policy_denied")]
+	#[case(ForbiddenReason::ReadRecheckFailed, "read_recheck_failed")]
+	#[case(ForbiddenReason::CrossNodeGrantRevoked, "cross_node_grant_revoked")]
+	#[case(ForbiddenReason::CapabilityUnapproved, "capability_unapproved")]
+	#[case(ForbiddenReason::DriveAccessDenied, "drive_access_refused")]
+	#[case(ForbiddenReason::AccountSuspended, "account_suspended")]
+	#[case(ForbiddenReason::HandoffProvenanceDenied, "handoff_provenance_denied")]
+	#[case(ForbiddenReason::ActorNotAllowed, "actor_not_allowed")]
+	#[case(ForbiddenReason::AuthorityChanged, "authority_changed")]
+	#[case(ForbiddenReason::LocalRunOnly, "local_run_only")]
+	#[case(ForbiddenReason::NotGranted, "not_granted")]
+	#[case(ForbiddenReason::SubnodeThreadReadOnly, "subnode_thread_read_only")]
+	#[case(ForbiddenReason::ThreadNotConducted, "thread_not_conducted")]
+	fn a_visible_resource_states_its_reason(#[case] reason: ForbiddenReason, #[case] code: &str) {
+		let explanation = reason.explain();
+
+		assert_eq!(explanation.code().as_str(), code);
+		assert_ne!(explanation.message(), not_found().message());
+		assert_eq!(
+			explanation.same_call() == SameCall::MaySucceed,
+			reason == ForbiddenReason::AuthorityChanged
+		);
+	}
 }

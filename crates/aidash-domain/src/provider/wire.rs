@@ -1440,6 +1440,69 @@ mod tests {
 		assert_eq!(body["prompt_cache_options"], json!({"mode":"explicit"}));
 	}
 
+	/// Provider activity is framed as an assistant message of its own. It must
+	/// not pass for the turn that follows the previous step's position.
+	#[test]
+	fn provider_activity_never_hides_the_previous_responses_breakpoint() {
+		let mut request = tool_steps(2);
+		let ModelContext::Native(native) = &mut request.context else {
+			unreachable!()
+		};
+		let activity = |id: &str| NativeMessage::ProviderActivity {
+			items: vec![json!({
+				"type":"openrouter:advisor","id":id,"instance_name":"advisor_0",
+				"status":"ok","advice":"observable advice"
+			})],
+		};
+		native.history.insert(2, activity("a1"));
+		native.history.push(activity("a2"));
+		let body = openrouter_body(&request, true);
+		// instructions, task, call, result, activity, call, result, activity,
+		// volatile
+		assert_eq!(marked_items(&body), (vec![0, 3, 6], 3));
+		let input = body["input"].as_array().unwrap();
+		assert_eq!(input[4]["type"], "openrouter:advisor");
+		assert_eq!(input[7]["type"], "openrouter:advisor");
+	}
+
+	/// The next step moves the marker and changes nothing else in the prefix.
+	#[test]
+	fn a_moved_responses_breakpoint_keeps_the_earlier_items() {
+		fn unmarked(body: &Value) -> Vec<Value> {
+			let mut items = body["input"].as_array().unwrap().clone();
+			for item in &mut items {
+				for field in ["content", "output"] {
+					for part in item
+						.get_mut(field)
+						.and_then(Value::as_array_mut)
+						.into_iter()
+						.flatten()
+					{
+						part.as_object_mut()
+							.unwrap()
+							.remove(responses::CACHE_BREAKPOINT_KEY);
+					}
+				}
+			}
+			items
+		}
+		let (first, second) = (
+			unmarked(&openrouter_body(&tool_steps(2), false)),
+			unmarked(&openrouter_body(&tool_steps(3), false)),
+		);
+		// Everything before the volatile message.
+		assert_eq!(first[..6], second[..6]);
+	}
+
+	#[test]
+	fn an_unmarked_responses_request_keeps_string_tool_results() {
+		let mut request = tool_steps(1);
+		request.cache_breakpoints = false;
+		let body = openrouter_body(&request, false);
+		assert_eq!(marked_items(&body), (vec![], 0));
+		assert!(body["input"][3]["output"].is_string());
+	}
+
 	/// The sent bytes and the body that budgets, digests and diagnostics use
 	/// are built separately and must describe one request.
 	#[test]
@@ -1464,6 +1527,32 @@ mod tests {
 			audio,
 			[&json!({"type":"input_audio","input_audio":{"data":data,"format":"wav"}})]
 		);
+	}
+
+	#[test]
+	fn plan_responses_still_refuse_audio() {
+		let mut request = sample_request_with_len(8);
+		request.content_parts[1] = ContentPart::Audio {
+			format: "wav".into(),
+			bytes: b"RIFF0000WAVE".to_vec(),
+		};
+		let error = build_responses_wire_body(
+			&request,
+			&ResponsesWireControls {
+				model: "example/responses",
+				salt: None,
+				is_plan: true,
+				provider_tools: &[],
+				reasoning_passback: true,
+				reasoning_effort: None,
+				provider_preferences: None,
+				session_id: None,
+				explicit_cache_only: false,
+				streaming: true,
+			},
+		)
+		.unwrap_err();
+		assert!(error.to_string().contains("unsupported Responses input"));
 	}
 
 	/// An Exposure Entry becomes an `additional_tools` item, which carries no
@@ -1501,6 +1590,24 @@ mod tests {
 			&sent["input"].as_array().unwrap()[1..],
 			accounted["input"].as_array().unwrap()
 		);
+	}
+
+	#[test]
+	fn streaming_digests_match_value_digests_exactly() {
+		let request = sample_request_with_len(12);
+		assert_eq!(
+			request.source_request_digest().unwrap(),
+			crate::registry::rules::digest(&serde_json::to_value(&request).unwrap())
+		);
+		let scope = request.cache_scope.as_ref().unwrap();
+		let expected_cache = crate::registry::rules::digest(&json!({
+			"projection_version": request.context.projection_version(),
+			"tenant": scope.tenant,
+			"key_version": scope.key_version,
+			"instructions": request.instructions,
+			"tools": request.tools,
+		}));
+		assert_eq!(request.cache_identity().unwrap(), expected_cache);
 	}
 
 	#[test]

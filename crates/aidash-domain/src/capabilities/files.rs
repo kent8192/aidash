@@ -185,3 +185,5 @@ pub struct WorkingCopy {
 	pub paths: Vec<String>,
 	pub destination: Option<String>,
 }
+#[cfg(test)]
+mod tests;

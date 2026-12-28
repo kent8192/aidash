@@ -120,6 +120,13 @@ fn live_incarnation(pod: &Pod, uid: &str) -> Reply<()> {
 	}
 	Ok(())
 }
+/// Whether the journal still proves the admission of the Pod `uid`.
+#[cfg(test)]
+fn guard_matches_command(state: &Value, record: &Value) -> bool {
+	record["pod_uid"].as_str().is_some_and(|uid| {
+		!uid.is_empty() && state["pod_uid"] == uid && state["guard"]["pod_uid"] == uid
+	})
+}
 
 fn already_admitted(state: &Value, uid: &str, claim_uid: Option<&str>) -> bool {
 	state["admitted"] == true
@@ -2340,6 +2347,24 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn a_missing_or_replaced_pod_is_not_a_command_stop_proof() {
+		let record = json!({"pod_uid":"old"});
+		assert!(!guard_matches_command(&json!({}), &record));
+		assert!(!guard_matches_command(&json!({"pod_uid":"old"}), &record));
+		assert!(!guard_matches_command(
+			&json!({"pod_uid":"old","guard":{"pod_uid":"new"}}),
+			&record
+		));
+		assert!(!guard_matches_command(
+			&json!({"pod_uid":"new","guard":{"pod_uid":"old"}}),
+			&record
+		));
+		assert!(guard_matches_command(
+			&json!({"pod_uid":"old","guard":{"pod_uid":"old"}}),
+			&record
+		));
+	}
 
 	#[tokio::test]
 	async fn stale_old_uid_stop_pod_refuses_without_deleting_replacement_pod() {

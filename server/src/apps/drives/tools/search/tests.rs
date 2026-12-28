@@ -1,4 +1,5 @@
 use super::*;
+use rstest::rstest;
 
 fn cursor() -> SearchCursor {
 	SearchCursor {
@@ -21,6 +22,33 @@ fn a_cursor_round_trips_for_the_same_query_only() {
 		SearchCursor::decode("%%%", "q"),
 		Err(Error::ToolRefused(_))
 	));
+}
+
+#[rstest]
+#[case::earlier_node("alpha", "zzz.txt", true)]
+#[case::earlier_path("team", "books/a.txt", true)]
+#[case::same_file("team", "books/b.txt", false)]
+#[case::later_path("team", "books/c.txt", false)]
+#[case::later_node("zeta", "a.txt", false)]
+fn a_cursor_passes_only_files_before_it(
+	#[case] node: &str,
+	#[case] path: &str,
+	#[case] passed: bool,
+) {
+	assert_eq!(cursor().passed(node, path), passed);
+}
+
+#[rstest]
+#[case::markdown("text/markdown", false)]
+#[case::makefile("application/octet-stream", false)]
+#[case::pdf("application/pdf", true)]
+#[case::image("image/png", true)]
+#[case::workbook(
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	true
+)]
+fn only_media_that_never_hold_text_are_skipped_unread(#[case] media: &str, #[case] binary: bool) {
+	assert_eq!(binary_media(media), binary);
 }
 
 /// The lines of `text` when it arrives in parts of `part` bytes, up to its end
@@ -53,6 +81,26 @@ fn a_line_longer_than_the_bound_is_never_held_whole() {
 	assert_eq!(lines, [b"short\n"]);
 	assert!(too_long);
 	assert!(held <= SEARCH_LINE_BYTES + 1024, "{held}");
+}
+
+#[rstest]
+#[case::with_its_line_break(SEARCH_LINE_BYTES - 1, false)]
+#[case::one_byte_over(SEARCH_LINE_BYTES, true)]
+fn the_line_bound_counts_the_line_break(#[case] letters: usize, #[case] over: bool) {
+	let mut text = vec![b'x'; letters];
+	text.push(b'\n');
+	assert_eq!(read_in_parts(&text, 1000).1, over);
+	assert_eq!(read_in_parts(&text, text.len()).1, over);
+}
+
+#[rstest]
+#[case::empty(b"", &[])]
+#[case::no_last_line_break(b"one\ntwo", &[&b"one\n"[..], b"two"])]
+#[case::last_line_break(b"one\n\ntwo\n", &[&b"one\n"[..], b"\n", b"two\n"])]
+fn lines_do_not_depend_on_where_the_parts_end(#[case] text: &[u8], #[case] expected: &[&[u8]]) {
+	for part in 1..=text.len().max(1) {
+		assert_eq!(read_in_parts(text, part).0, expected, "parts of {part}");
+	}
 }
 
 fn candidate(size: u64, text: bool, skip: usize) -> Candidate {

@@ -618,6 +618,75 @@ async fn failing_in_scope_with_rolls_back_and_keeps_root_usable(
 
 #[rstest]
 #[tokio::test]
+async fn each_owner_counts_exactly_one_and_a_second_checkout_counts_two(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let pool = db.pool().await;
+	for commit in [true, false] {
+		let scoped = pool
+			.scoped(&TEST_FIXTURE, async |_| {
+				assert_eq!(open(), 1);
+				if commit {
+					Ok(())
+				} else {
+					Err(Error::Conflict("rollback".into()))
+				}
+			})
+			.await;
+		assert_eq!(scoped.is_ok(), commit);
+		assert_eq!(open(), 0);
+
+		let atomic = pool
+			.atomic(&TEST_FIXTURE, async |_| {
+				assert_eq!(open(), 1);
+				if commit {
+					Ok(())
+				} else {
+					Err(Error::Conflict("rollback".into()))
+				}
+			})
+			.await;
+		assert_eq!(atomic.is_ok(), commit);
+		assert_eq!(open(), 0);
+
+		let atomic_write = pool
+			.atomic_write(&TEST_FIXTURE, async |_| {
+				assert_eq!(open(), 1);
+				if commit {
+					Ok(())
+				} else {
+					Err(Error::Conflict("rollback".into()))
+				}
+			})
+			.await;
+		assert_eq!(atomic_write.is_ok(), commit);
+		assert_eq!(open(), 0);
+
+		let tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+		assert_eq!(open(), 1);
+		let erased = tx.into_executor().await.unwrap();
+		assert_eq!(open(), 1);
+		if commit {
+			erased.commit().await.unwrap();
+		} else {
+			erased.rollback().await.unwrap();
+		}
+		assert_eq!(open(), 0);
+	}
+
+	let first = pool.connection().begin().await.unwrap();
+	assert_eq!(open(), 1);
+	let second = pool.connection().begin().await.unwrap();
+	assert_eq!(open(), 2);
+	first.rollback().await.unwrap();
+	assert_eq!(open(), 1);
+	second.rollback().await.unwrap();
+	assert_eq!(open(), 0);
+}
+
+#[rstest]
+#[tokio::test]
 async fn orm_and_direct_owners_share_the_same_guard(#[future] database: DatabaseFixture) {
 	use futures_util::FutureExt;
 	use std::panic::AssertUnwindSafe;

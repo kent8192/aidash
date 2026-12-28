@@ -856,6 +856,75 @@ async fn rejected_admission_releases_all_leases_and_returns_no_session(
 	assert!(!state.committed);
 	assert!(state.admitted.is_none());
 }
+#[rstest]
+#[case("profile_disabled")]
+#[case("profile_empty")]
+#[case("profile_foreign")]
+#[case("profile_missing")]
+#[tokio::test]
+async fn missing_disabled_empty_or_foreign_profile_is_never_admitted(
+	#[case] failure: &'static str,
+) {
+	let mut repository = Repository::new();
+	repository.failure = Some(failure);
+	let mut input = input();
+	input.mode = "real".into();
+	if failure != "profile_missing" {
+		input.profile_id = Some("profile".into());
+	}
+	let error = admit(&repository.admission(), draft().id, input)
+		.await
+		.err()
+		.unwrap();
+	match failure {
+		"profile_disabled" => assert!(matches!(error, Error::Conflict(_))),
+		"profile_foreign" => assert!(matches!(error, Error::Invalid(_))),
+		_ => {}
+	}
+	let state = repository.state.lock().unwrap();
+	assert!(!state.active);
+	assert!(!state.committed);
+	assert!(state.admitted.is_none());
+	assert!(!state.order.contains(&"model_factory"));
+}
+#[tokio::test]
+async fn stale_continuation_stops_before_model_construction_or_admission() {
+	let mut repository = Repository::new();
+	repository.failure = Some("continuation");
+	let mut input = input();
+	input.continue_from = Some(Uuid::from_u128(8));
+	assert!(
+		admit(&repository.admission(), draft().id, input)
+			.await
+			.is_err()
+	);
+	let state = repository.state.lock().unwrap();
+	assert!(!state.order.contains(&"model_factory"));
+	assert!(!state.committed);
+	assert!(!state.active);
+}
+#[tokio::test]
+async fn fixture_payload_limit_is_checked_without_persisting_an_active_slot() {
+	let repository = Repository::new();
+	let mut input = input();
+	input.fixtures.insert(
+		"shell".into(),
+		Fixture {
+			status: FixtureStatus::Success,
+			response: json!("x".repeat(65536)),
+		},
+	);
+	let error = admit(&repository.admission(), draft().id, input)
+		.await
+		.err()
+		.unwrap();
+	assert_eq!(error.to_string(), "test fixtures exceed 64 KiB");
+	let state = repository.state.lock().unwrap();
+	assert!(state.order.contains(&"model_factory"));
+	assert!(!state.order.contains(&"admit"));
+	assert!(!state.committed);
+	assert!(!state.active);
+}
 #[tokio::test]
 async fn cancellation_during_authorization_releases_the_exclusive_draft_scope() {
 	let mut repository = Repository::new();
@@ -871,6 +940,18 @@ async fn cancellation_during_authorization_releases_the_exclusive_draft_scope() 
 	assert!(!state.active);
 	assert!(!state.committed);
 	assert!(state.admitted.is_none());
+}
+
+#[tokio::test]
+async fn unresolved_mounted_skill_context_cannot_produce_behavioral_evidence() {
+	let mut repository = Repository::new();
+	repository.skill_source = Some(
+		json!({"schema_version":1,"source":{"adapter":"skill_roots","roots":[".agents/skills"]}}),
+	);
+	assert!(
+		matches!(admit(&repository.admission(), draft().id, input()).await, Err(Error::Invalid(message)) if message.contains("Skill Sources require"))
+	);
+	assert!(!repository.state.lock().unwrap().committed);
 }
 
 #[rstest]
@@ -1006,6 +1087,83 @@ async fn a_remote_plugin_server_is_listed_once_and_its_tools_are_offered(#[case]
 }
 
 #[tokio::test]
+async fn listing_reservation_does_not_charge_an_unavailable_warning_to_the_final_request() {
+	let sessions = Arc::new(crate::test_support::FakeSessions::default());
+	sessions.script("docs", crate::test_support::Listed::Tools(vec![]));
+	let repository = plugin_repository(&["docs"], &sessions);
+	let mut request = input();
+	request.message = "x".repeat(2048);
+	let admitted = admit(&repository.admission(), draft().id, request)
+		.await
+		.unwrap();
+	let final_bytes = admitted
+		.job
+		.request
+		.model_input_body()
+		.unwrap()
+		.to_string()
+		.len();
+	assert!(
+		!admitted
+			.job
+			.request
+			.instructions
+			.contains("unavailable in this test")
+	);
+
+	let sessions = Arc::new(crate::test_support::FakeSessions::default());
+	sessions.script("docs", crate::test_support::Listed::Tools(vec![]));
+	let mut repository = plugin_repository(&["docs"], &sessions);
+	repository.max_input_bytes = Some(i32::try_from(final_bytes).unwrap());
+	let mut request = input();
+	request.message = "x".repeat(2048);
+	let admitted = admit(&repository.admission(), draft().id, request)
+		.await
+		.expect("the actual final request fits exactly within the input byte limit");
+	assert_eq!(
+		admitted
+			.job
+			.request
+			.model_input_body()
+			.unwrap()
+			.to_string()
+			.len(),
+		final_bytes
+	);
+	assert_eq!(sessions.listings().len(), 1);
+}
+
+#[tokio::test]
+async fn listing_completion_restores_the_unavailable_stdio_server_warning() {
+	let sessions = serving("search");
+	let mut repository = plugin_repository(&["docs"], &sessions);
+	let mut configured = servers(&["docs"]);
+	configured["local"] = json!({"type":"stdio","command":"node","args":["server.js"]});
+	repository.plugins = vec![crate::test_support::stored_plugin_with_servers(
+		"acme",
+		configured,
+		&[],
+	)];
+	let admitted = admit(&repository.admission(), draft().id, input())
+		.await
+		.unwrap();
+
+	assert_eq!(sessions.listings().len(), 1);
+	assert!(offered(&admitted.job.request, PLUGIN_TOOL));
+	assert!(
+		admitted
+			.job
+			.request
+			.instructions
+			.contains("acme/local are unavailable in this test")
+	);
+	assert_eq!(
+		skipped(&admitted.session.scenario["plugin_tools"]),
+		["acme/local"]
+	);
+}
+
+#[tokio::test]
 async fn a_continued_session_reuses_the_pinned_tools_and_never_lists_again() {
 	let sessions = serving("search");
 	let first = plugin_repository(&["docs"], &sessions);
@@ -1033,6 +1191,41 @@ async fn a_continued_session_reuses_the_pinned_tools_and_never_lists_again() {
 		first.session.scenario["plugin_tools"]
 	);
 	assert_eq!(continued.job.plugin_tools, first.job.plugin_tools);
+}
+
+#[tokio::test]
+async fn a_real_tool_test_offers_plugin_tools_without_referencing_them() {
+	let sessions = serving("search");
+	let repository = plugin_repository(&["docs"], &sessions);
+	let mut request = input();
+	request.mode = "real".into();
+	request.profile_id = Some("profile".into());
+	let admitted = admit(&repository.admission(), draft().id, request)
+		.await
+		.unwrap();
+	assert!(offered(&admitted.job.request, PLUGIN_TOOL));
+	assert!(!admitted.job.tool_references.contains_key(PLUGIN_TOOL));
+	assert!(admitted.job.profile.is_some());
+}
+
+#[tokio::test]
+async fn without_a_session_port_every_server_is_skipped_and_the_test_says_so() {
+	let sessions = serving("search");
+	let mut repository = plugin_repository(&["docs", "wiki"], &sessions);
+	repository.sessions = None;
+	let admitted = admit(&repository.admission(), draft().id, input())
+		.await
+		.unwrap();
+	assert!(sessions.listings().is_empty());
+	assert!(!offered(&admitted.job.request, PLUGIN_TOOL));
+	assert!(admitted.job.plugin_tools.servers.is_empty());
+	assert!(admitted.job.request.instructions.contains(
+		"the tools of the plugin servers acme/docs, acme/wiki are unavailable in this test"
+	));
+	assert_eq!(
+		skipped(&admitted.session.scenario["plugin_tools"]),
+		["acme/docs", "acme/wiki"]
+	);
 }
 
 #[rstest]
@@ -1213,6 +1406,27 @@ async fn an_agent_without_remote_plugin_servers_lists_nothing_and_admits_as_befo
 			.filter(|step| **step == "admit")
 			.count(),
 		1
+	);
+}
+
+#[rstest]
+#[case("revision")]
+#[case("archived")]
+#[case("content")]
+#[case("concurrency")]
+#[tokio::test]
+async fn rejected_plugin_drafts_do_not_contact_remote_servers(#[case] failure: &'static str) {
+	let sessions = serving("search");
+	let mut repository = plugin_repository(&["docs"], &sessions);
+	repository.failure = Some(failure);
+	assert!(
+		admit(&repository.admission(), draft().id, input())
+			.await
+			.is_err()
+	);
+	assert!(
+		sessions.listings().is_empty(),
+		"rejected drafts must make no outbound listing"
 	);
 }
 

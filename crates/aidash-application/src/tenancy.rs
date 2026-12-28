@@ -270,3 +270,90 @@ impl DeploymentScopeReason {
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn only_reasons_that_read_are_read_only() {
+		assert!(
+			TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministratorList)
+				.read_only()
+		);
+		assert!(TenancyScope::Deployment(DeploymentScopeReason::ScratchSpaceTenant).read_only());
+		assert!(TenancyScope::Deployment(DeploymentScopeReason::DutyTicks).read_only());
+		assert!(!TenancyScope::Deployment(DeploymentScopeReason::SecretStoreRecovery).read_only());
+		assert!(!TenancyScope::Deployment(DeploymentScopeReason::Retention).read_only());
+		assert!(!TenancyScope::tenant("acme").unwrap().read_only());
+		assert!(!TenancyScope::NoTenant.read_only());
+	}
+
+	#[test]
+	fn labels_are_kebab_case_and_distinct() {
+		let reasons = [
+			DeploymentScopeReason::ActivationClaim,
+			DeploymentScopeReason::OutboxDispatch,
+			DeploymentScopeReason::GenerationReconcile,
+			DeploymentScopeReason::SemanticIndexing,
+			DeploymentScopeReason::SemanticMaintenance,
+			DeploymentScopeReason::Retention,
+			DeploymentScopeReason::ThreadReopening,
+			DeploymentScopeReason::WorkQueueEvaluation,
+			DeploymentScopeReason::TransactionRecovery,
+			DeploymentScopeReason::AtomicParticipant,
+			DeploymentScopeReason::CapabilityMaintenance,
+			DeploymentScopeReason::BuiltInSeeding,
+			DeploymentScopeReason::SharedRegistry,
+			DeploymentScopeReason::MemoryRecovery,
+			DeploymentScopeReason::SecretStoreRecovery,
+			DeploymentScopeReason::CredentialReconcile,
+			DeploymentScopeReason::DeploymentAdministratorList,
+			DeploymentScopeReason::DeploymentAdministration,
+			DeploymentScopeReason::IdentityTenants,
+			DeploymentScopeReason::TenantCreation,
+			DeploymentScopeReason::Bootstrap,
+			DeploymentScopeReason::IdentityStatus,
+			DeploymentScopeReason::FederationInbound,
+			DeploymentScopeReason::RunTenant,
+			DeploymentScopeReason::ScratchSpaceTenant,
+			DeploymentScopeReason::DutyTicks,
+			DeploymentScopeReason::SettleSweep,
+			DeploymentScopeReason::DataProtectionEvaluation,
+			DeploymentScopeReason::PlanConnectionOwner,
+			DeploymentScopeReason::OAuthAuthorization,
+			DeploymentScopeReason::ActivityObserver,
+			DeploymentScopeReason::MarketplaceDistribution,
+			DeploymentScopeReason::UsageSampling,
+			DeploymentScopeReason::TenantPurge,
+			DeploymentScopeReason::RemoteGrantRenewal,
+			DeploymentScopeReason::NodePurge,
+			DeploymentScopeReason::CellRefresh,
+			DeploymentScopeReason::DemoData,
+		];
+		let labels = reasons
+			.iter()
+			.map(|reason| reason.label())
+			.collect::<std::collections::BTreeSet<_>>();
+		assert_eq!(labels.len(), reasons.len());
+		for label in labels {
+			assert!(
+				label.chars().all(|c| c.is_ascii_lowercase() || c == '-'),
+				"{label}"
+			);
+		}
+	}
+
+	#[test]
+	fn a_tenant_scope_validates_its_name() {
+		assert!(TenancyScope::tenant("bad name").is_err());
+		assert_eq!(
+			TenancyScope::tenant("acme")
+				.unwrap()
+				.tenant_name()
+				.unwrap()
+				.as_str(),
+			"acme"
+		);
+	}
+}

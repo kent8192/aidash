@@ -2,6 +2,14 @@ use super::*;
 use chrono::TimeDelta;
 
 #[test]
+fn base32_lower_encodes_without_padding() {
+	assert_eq!(base32_lower(b""), "");
+	assert_eq!(base32_lower(b"f"), "my");
+	assert_eq!(base32_lower(b"foo"), "mzxw6");
+	assert_eq!(base32_lower(b"foobar"), "mzxw6ytboi");
+}
+
+#[test]
 fn a_label_carries_at_least_128_bits_and_is_dns_safe() {
 	let first = PreviewLabel::generate().unwrap();
 	let second = PreviewLabel::generate().unwrap();
@@ -95,6 +103,14 @@ fn the_content_security_policy_confines_the_page_to_its_own_origin() {
 }
 
 #[test]
+fn the_frame_ancestor_is_canonicalized_and_the_port_is_kept() {
+	assert_eq!(
+		content_security_policy("HTTPS://Dashboard.Example:8443/").unwrap(),
+		content_security_policy("https://dashboard.example:8443").unwrap()
+	);
+}
+
+#[test]
 fn a_preview_domain_must_be_a_registrable_domain_or_localhost() {
 	assert_eq!(
 		preview_domain("aidashusercontent.app").unwrap(),
@@ -162,6 +178,21 @@ fn a_session_stops_at_its_cookie_lifetime() {
 		}
 		.accept(now)
 		.is_err()
+	);
+}
+
+#[test]
+fn a_handover_screen_opens_the_novnc_client_with_its_token() {
+	assert_eq!(
+		handover_landing("a-b_c"),
+		"/vnc.html?autoconnect=1&reconnect=1&reconnect_delay=1000&resize=scale&path=websockify%3Ftoken%3Da-b_c"
+	);
+	assert_eq!(
+		PreviewKind::Handover {
+			request_id: Uuid::nil()
+		}
+		.name(),
+		"handover"
 	);
 }
 

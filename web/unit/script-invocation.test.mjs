@@ -20,6 +20,23 @@ function follow(answers, options = {}) {
   return { result, asked };
 }
 
+test("a started call is followed until it ends", async () => {
+  const { result, asked } = follow([
+    call("running"),
+    call("running"),
+    call("succeeded", { output: null }),
+  ]);
+  assert.deepEqual(await result, call("succeeded", { output: null }));
+  assert.equal(asked.times, 3);
+});
+
+test("every other end stops the wait with its reason", async () => {
+  for (const status of ["refused", "failed", "cancelled", "uncertain"]) {
+    const { result } = follow([call(status, { error: "why" })]);
+    assert.equal((await result).error, "why");
+  }
+});
+
 test("a lost answer is asked again, and repeated failures are reported", async () => {
   const lost = new Error("offline");
   assert.equal((await follow([lost, call("failed")]).result).status, "failed");
@@ -41,4 +58,16 @@ test("a call nobody may read any more ends the wait at once", async () => {
     await assert.rejects(result, InvocationGone);
     assert.equal(asked.times, before.length + 1);
   }
+});
+
+test("a panel that closed stops asking", async () => {
+  let active = true;
+  const { result, asked } = follow([call("running"), call("succeeded")], {
+    active: () => active,
+    wait: async () => {
+      active = false;
+    },
+  });
+  assert.equal(await result, null);
+  assert.equal(asked.times, 1);
 });

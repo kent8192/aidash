@@ -47,6 +47,22 @@ fn has(root: &Path, r: &Value) -> bool {
 		.unwrap()
 }
 #[test]
+fn locked_space_stream_requests_the_body_only_before_installation() {
+	let tmp = tempfile::tempdir().unwrap();
+	let root = tmp.path();
+	let (request, header, body) = transfer();
+	assert!(!has(root, &request));
+	assert_eq!(
+		cache(root, "space-stream", &body, LIMIT, 0).stdout,
+		b"send\n"
+	);
+	assert_eq!(
+		cache(root, "space-stream", &header, LIMIT, 0).stdout,
+		b"hit\n"
+	);
+	assert!(has(root, &request));
+}
+#[test]
 fn ordered_transfer_early_hit_and_pinned_eviction() {
 	let tmp = tempfile::tempdir().unwrap();
 	let root = tmp.path();

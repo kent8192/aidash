@@ -1,6 +1,18 @@
 use super::*;
 use rstest::rstest;
 #[rstest]
+#[case("active", true)]
+#[case("running", true)]
+#[case("deleted", false)]
+#[case("recoverable", false)]
+#[case("uncertain", false)]
+#[case("cleaning", false)]
+#[case("cleanup_failed", false)]
+#[case("retained", false)]
+fn retained_context_cannot_be_reused(#[case] state: &str, #[case] expected: bool) {
+	assert_eq!(reusable_context(state), expected);
+}
+#[rstest]
 #[case(vec!["alice","parent","agent"],"alice","agent",true)]
 #[case(vec!["mallory","agent"],"alice","agent",false)]
 #[case(vec!["alice","other"],"alice","agent",false)]
@@ -39,6 +51,14 @@ fn area(constraints: Value) -> Area {
 		manifest: json!([]),
 		constraints,
 	}
+}
+
+#[test]
+fn only_a_receiving_area_names_its_home() {
+	assert!(!area(json!([])).is_remote_home());
+	assert!(!area(json!([{"kind":"reference_bound","id":Uuid::nil()}])).is_remote_home());
+	assert!(area(json!([remote_home_constraint("aidash://home/node")])).is_remote_home());
+	assert!(!area(json!("malformed")).is_remote_home());
 }
 
 #[test]

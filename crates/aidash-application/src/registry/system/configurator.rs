@@ -145,3 +145,88 @@ pub fn install_subject(
 	);
 	true
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn the_configurator_binds_the_agent_browser_and_is_told_to_create_keys_in_it_first() {
+		let [guide, agent] = definitions("aidash://node").unwrap();
+		assert_eq!(guide.version, VERSION);
+		assert_eq!(agent.version, VERSION);
+		assert_eq!(agent.config["exposure"]["version"], "deferred@1");
+		let bindings = agent.config["bindings"].as_array().unwrap();
+		assert_eq!(bindings[0]["target"]["id"], GUIDE);
+		assert_eq!(bindings[0]["exposure"], "eager");
+		for tool in EAGER_TOOLS {
+			let found = bindings
+				.iter()
+				.find(|binding| binding["alias"] == *tool && binding["kind"] == "tool")
+				.unwrap_or_else(|| panic!("missing eager tool {tool}"));
+			assert_eq!(found["exposure"], "eager", "{tool}");
+		}
+		for tool in [
+			"agent_create",
+			"browser_click",
+			"shell",
+			"collection_create",
+		] {
+			let found = bindings
+				.iter()
+				.find(|binding| binding["alias"] == tool && binding["kind"] == "tool")
+				.unwrap_or_else(|| panic!("missing deferred tool {tool}"));
+			assert_eq!(found["exposure"], "deferred", "{tool}");
+		}
+		for tool in aidash_domain::browser::FORWARDED_TOOLS
+			.iter()
+			.chain([&aidash_domain::browser::HANDOVER_TOOL])
+			.chain(["event_emit", "event_cancel"].iter())
+			.chain(super::super::COLLECTION_TOOLS.iter())
+		{
+			assert!(
+				bindings
+					.iter()
+					.any(|binding| binding["alias"] == *tool && binding["kind"] == "tool"),
+				"{tool}"
+			);
+		}
+		// The person chooses its model, and its Runs cache wherever that model can.
+		assert!(agent.config["model"].is_null());
+		assert!(agent.config.get("prompt_cache").is_none());
+		let instructions = agent.config["instructions"].as_str().unwrap();
+		let guidance = guide.config["instructions"].as_str().unwrap();
+		for text in [instructions, guidance] {
+			assert!(text.contains("browser_handover") && text.contains("tenant_secret_set"));
+			assert!(text.contains("setting_request"));
+		}
+		assert!(guidance.contains("capability_load"));
+		assert!(guidance.contains("event_emit") && guidance.contains("event_cancel"));
+		assert!(bindings.iter().any(|binding| {
+			binding["kind"] == "skill"
+				&& binding["target"]["id"]
+					== aidash_domain::registry::bindings::builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_ID
+				&& binding["target"]["version"]
+					== aidash_domain::registry::bindings::builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_VERSION
+		}));
+		for tool in super::super::COLLECTION_TOOLS
+			.iter()
+			.chain(aidash_domain::apps::APP_TOOLS.iter())
+		{
+			assert!(
+				bindings
+					.iter()
+					.any(|binding| binding["alias"] == *tool && binding["kind"] == "tool"),
+				"{tool}"
+			);
+			assert!(guidance.contains(tool), "{tool}");
+		}
+		// The fallback is last: the guide asks for a key only after the browser failed.
+		assert!(guidance.contains("Only if creating or saving the key fails"));
+
+		let [legacy_guide, legacy_agent] = legacy_definitions("aidash://node").unwrap();
+		assert_eq!(legacy_guide.version, PREVIOUS_VERSION);
+		assert_eq!(legacy_agent.version, PREVIOUS_VERSION);
+		assert!(legacy_agent.config.get("exposure").is_none());
+	}
+}

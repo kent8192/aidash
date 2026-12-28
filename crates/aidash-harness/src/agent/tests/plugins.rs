@@ -173,6 +173,40 @@ async fn discoverable_plugin_tools_over_the_soft_threshold_stay_out_of_inference
 
 #[rstest]
 #[tokio::test]
+async fn listing_rechecks_visibility_before_reacquiring_authority(mut fixture: Fixture) {
+	with_plugin(&mut fixture, Some(pinned(false)));
+	state(&mut fixture).scoped = true;
+
+	advance(&mut fixture).await.unwrap();
+
+	let calls = fixture.backend.calls();
+	let listed = position(&calls, "plugins.list");
+	let suspended = position(&calls, "visibility.suspend");
+	assert!(position(&calls, "authority.release") < suspended);
+	assert!(suspended < listed);
+	assert!(listed < position(&calls, "visibility.resume"));
+	assert!(position(&calls, "visibility.resume") < position(&calls, "authority.resume"));
+	assert!(position(&calls, "authority.resume") < position(&calls, "save"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_recovered_run_that_pinned_its_tools_never_lists_again(mut fixture: Fixture) {
+	with_plugin(&mut fixture, Some(pinned(true)));
+	fixture.run.context.plugin_tools = Some(pinned(false));
+
+	advance(&mut fixture).await.unwrap();
+
+	assert_eq!(listings(&fixture), 0);
+	assert_eq!(fixture.backend.events(), ["execution.started"]);
+	assert_eq!(
+		written(&fixture, "execution.started").context.plugin_tools,
+		Some(pinned(false))
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_crash_before_the_pin_is_saved_lists_again(mut fixture: Fixture) {
 	with_plugin(&mut fixture, Some(pinned(false)));
 	*state(&mut fixture).failing_save.lock().unwrap() = Some("execution.plugin_tools_pinned");
@@ -186,6 +220,36 @@ async fn a_crash_before_the_pin_is_saved_lists_again(mut fixture: Fixture) {
 	assert_eq!(
 		fixture.backend.events(),
 		["execution.plugin_tools_pinned", "execution.started"]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_run_without_plugins_lists_and_emits_nothing_new(mut fixture: Fixture) {
+	state(&mut fixture).plugin_listing = Some(pinned(false));
+
+	advance(&mut fixture).await.unwrap();
+
+	assert_eq!(listings(&fixture), 0);
+	assert_eq!(fixture.backend.events(), ["execution.started"]);
+	assert_eq!(
+		written(&fixture, "execution.started").context.plugin_tools,
+		None
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_environment_without_plugin_support_pins_nothing(mut fixture: Fixture) {
+	with_plugin(&mut fixture, None);
+
+	advance(&mut fixture).await.unwrap();
+
+	assert_eq!(listings(&fixture), 1);
+	assert_eq!(fixture.backend.events(), ["execution.started"]);
+	assert_eq!(
+		written(&fixture, "execution.started").context.plugin_tools,
+		None
 	);
 }
 
@@ -344,6 +408,74 @@ async fn an_approved_plugin_call_runs_once(mut fixture: Fixture) {
 			.backend
 			.events()
 			.contains(&"execution.waiting_for_tool_approval".into())
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_read_only_plugin_call_proceeds_without_approval(mut fixture: Fixture) {
+	plugin_call(&mut fixture, true);
+	// The gate only checks the Tenant's policy for a read-only tool.
+	approvals(&fixture, [ToolCallApproval::Approved { approval_id: None }]);
+
+	advance(&mut fixture).await.unwrap();
+
+	assert_eq!(scripted(&fixture).invocations(), 1);
+	let requests = fixture.backend.0.tool_call_requests.lock().unwrap();
+	assert!(
+		requests.iter().all(|request| request.read_only),
+		"{requests:?}"
+	);
+	drop(requests);
+	assert!(
+		!fixture
+			.backend
+			.events()
+			.contains(&"execution.waiting_for_tool_approval".into())
+	);
+	assert!(fixture.backend.0.human.lock().unwrap().is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_run_executing_for_another_node_asks_that_node_with_the_prompt_prefix_it_always_had(
+	mut fixture: Fixture,
+) {
+	let call = plugin_call(&mut fixture, false);
+	Arc::get_mut(&mut fixture.backend.0).unwrap().remote_home = true;
+
+	advance(&mut fixture).await.unwrap();
+
+	assert_eq!(
+		fixture.backend.events(),
+		["execution.waiting_for_tool_approval"]
+	);
+	assert!(
+		fixture
+			.backend
+			.0
+			.tool_call_requests
+			.lock()
+			.unwrap()
+			.is_empty(),
+		"a capability approval needs the executing Node's own authority"
+	);
+	let prompt = fixture
+		.backend
+		.0
+		.human
+		.lock()
+		.unwrap()
+		.as_ref()
+		.expect("the Home Node is asked")
+		.prompt
+		.clone();
+	assert_eq!(
+		prompt,
+		format!(
+			"Approve this exact external tool action once? Tool: agent-plugin:acme/docs/search@0123456789ab; call: {}",
+			serde_json::to_string(&call).unwrap()
+		)
 	);
 }
 

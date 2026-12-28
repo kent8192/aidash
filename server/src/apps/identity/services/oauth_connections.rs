@@ -546,6 +546,16 @@ mod tests {
 		assert_eq!(origin.join(path).unwrap().origin(), origin.origin());
 	}
 	#[test]
+	fn oauth_connections_unsupported_store_returns_a_retryable_http_failure() {
+		let response =
+			Error::from(aidash_application::Error::ConnectionStoreUnavailable).http_response();
+		assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+		assert_eq!(
+			serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(),
+			serde_json::json!({"error":"connection_unavailable"})
+		);
+	}
+	#[test]
 	fn callback_document_binds_its_script_to_csp_and_escapes_return_destinations() {
 		let response = popup_response(
 			"https://dashboard.example",

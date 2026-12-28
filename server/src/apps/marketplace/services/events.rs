@@ -9,6 +9,11 @@ use crate::{
 };
 use reinhardt::Response;
 
+#[cfg(test)]
+pub(crate) fn recipient_event(event: Event) -> Event {
+	aidash_domain::marketplace::events::recipient_event(event)
+}
+
 pub(crate) async fn visible(access: &mut Access, event: &Event, node: &str) -> Result<bool> {
 	aidash_application::marketplace::events::visible(
 		&mut crate::bootstrap::marketplace_distribution_scope(access),
@@ -115,3 +120,7 @@ pub(crate) async fn frame(
 	output.apply_refusal_note();
 	output.value
 }
+
+#[cfg(test)]
+#[path = "../tests/events.rs"]
+mod tests;

@@ -3030,6 +3030,52 @@ mod tests {
 	}
 
 	#[test]
+	fn an_open_ask_keeps_its_original_expert_until_answered() {
+		use super::super::{OpenRequest, OpenRequestKind, check_pinned_recipients};
+		let mut doc = collector_topology();
+		doc.threads[1]
+			.ask
+			.push(["worker".into(), "collector".into()]);
+		let mut item = ItemExecution::new("p1", BTreeSet::from(["worker".into()]));
+		item.phase = ItemPhase::Running;
+		fixtures::start(&mut item, fixtures::pin(&doc));
+		item.open_requests.push(OpenRequest {
+			request_id: "page-one".into(),
+			asker: "worker".into(),
+			asker_task: Uuid::new_v4(),
+			target: "collector".into(),
+			thread: "collect_pages".into(),
+			kind: OpenRequestKind::ExternalMember,
+			child_task_id: None,
+			files: None,
+		});
+		check_pinned_recipients(&doc, "pages", &item).unwrap();
+		let mut removed = doc.clone();
+		removed.participants.retain(|p| p.id() != "collector");
+		assert!(matches!(
+			check_pinned_recipients(&removed, "pages", &item),
+			Err(Error::Conflict(_))
+		));
+		let mut changed = doc;
+		if let Participant::Agent { agent, .. } = &mut changed.participants[2] {
+			*agent = "other@1.0.0".into();
+		}
+		assert!(matches!(
+			check_pinned_recipients(&changed, "pages", &item),
+			Err(Error::Conflict(_))
+		));
+		item.open_requests.clear();
+		check_pinned_recipients(&removed, "pages", &item).unwrap();
+		// The Item can issue another Ask until it finishes.
+		assert!(matches!(
+			check_pinned_recipients(&changed, "pages", &item),
+			Err(Error::Conflict(_))
+		));
+		item.phase = ItemPhase::Completed;
+		check_pinned_recipients(&changed, "pages", &item).unwrap();
+	}
+
+	#[test]
 	fn held_delivery_blocks_completion_keeps_seat_referenced_and_clears_on_stop() {
 		let mut exec = sample_exec_with_pending("collector");
 		assert!(item_has_pending_delivery(&exec));
@@ -3545,6 +3591,31 @@ mod tests {
 		assert_eq!(deleted.rows_affected, 1);
 	}
 
+	/// `run` has the text of one result as an input, and `author` is its producer.
+	async fn assert_resent(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		message: Uuid,
+		author: Uuid,
+		result: Uuid,
+		text: &str,
+	) {
+		let content: String = native::query_scalar(
+			&Query::select()
+				.column("content")
+				.from(Alias::new("run_inputs"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.and_where(Expr::col("message_id").eq(Expr::value(message)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await
+		.unwrap();
+		assert_eq!(content, referenced(result, text).render());
+		let (_, publication, _) = Message::published(tx, message).await.unwrap().unwrap();
+		assert_eq!(publication.producer, Some(author));
+	}
+
 	/// Deliver through the real ledger before the Collector places the result on hold.
 	async fn held_result(fx: &OutboxFixture) -> (Saved, Uuid, Uuid, Uuid) {
 		use aidash_domain::topology::work_queue::delivery::{Action, Decision, Reason};
@@ -3604,6 +3675,244 @@ mod tests {
 			})
 			.unwrap();
 		(saved, run, thread, id)
+	}
+
+	/// Two exits of one item reach an External Agent seat as two messages. Each result
+	/// is proved by its own message, so a lost one is seen and sent again.
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn results_of_two_authors_are_proved_by_their_own_messages(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let thread = fx.create_thread("Collector").await;
+		let (task, run) = fx
+			.seed_member_run(thread, "collector", SeedState::Live)
+			.await;
+		let item_thread = fx.create_thread("Item").await;
+		let (item, first_author) = fx
+			.seed_member_run(item_thread, "first", SeedState::TerminalFailed)
+			.await;
+		let thread = fx.create_thread("Second").await;
+		let (_, second_author) = fx
+			.seed_member_run(thread, "second", SeedState::TerminalFailed)
+			.await;
+		let mut doc = collector_topology();
+		*doc.participants
+			.iter_mut()
+			.find(|seat| seat.id() == "collector")
+			.unwrap() = serde_json::from_value(json!({
+			"id": "collector", "external_agent": "claude-ext@1.0.0", "why": "Collects results"
+		}))
+		.unwrap();
+		let mut saved = empty_saved(doc.clone(), None);
+		saved
+			.runtime
+			.members
+			.insert("collector".into(), test_member(task, Some(run)));
+		let first =
+			add_completed_item(&mut saved, "pages", "worker", "p1", "w1", item, "collector");
+		let second = Uuid::new_v4();
+		saved
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.update_progress("p1", |prog| {
+				prog.deliveries
+					.insert(second, Delivery::legacy("collector".into(), None));
+			})
+			.unwrap();
+		let results = |[one, two]: [Uuid; 2]| {
+			staged(
+				&doc,
+				&[
+					(one, Some(first_author), "page 1 done"),
+					(two, Some(second_author), "page 2 done"),
+				],
+			)
+		};
+		let held = results([first, second]);
+		let notices = saved.runtime.work.absorb(&doc, held);
+		assert_eq!(notices.len(), 1);
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		deliver_or_defer_item_notices(
+			&fx.store, &mut tx, &mut saved, fx.card_id, "pages", "p1", notices,
+		)
+		.await
+		.unwrap();
+		assert_eq!(run_input_count(&mut *tx, run).await, 2);
+		let exec = saved.runtime.queues["pages"].executions["p1"].clone();
+		assert!(
+			verified_item_deliveries(&mut *tx, &saved, "pages", "p1", &exec)
+				.await
+				.unwrap()
+				.all_verified
+		);
+		tx.commit().await.unwrap();
+
+		let message = |exec: &ItemExecution, id: Uuid| match exec.deliveries[&id].destination {
+			Destination::Member { message, .. } => message,
+			ref other => panic!("{other:?}"),
+		};
+		assert_ne!(message(&exec, first), message(&exec, second));
+		// The second author wrote last, and the item has a summary of its own. Neither
+		// may stand for a result that is sent again.
+		saved
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.update_progress("p1", |prog| {
+				prog.last_exit_participant = Some("second".into());
+				prog.output_sources.insert(
+					"second".into(),
+					aidash_domain::topology::work_queue::execution::ItemSource {
+						task: item,
+						run: second_author,
+						attempt: 1,
+					},
+				);
+			})
+			.unwrap();
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		Message::insert_fixture(
+			&mut **access.tx,
+			item_thread,
+			"system",
+			"summary of the item",
+			&super::super::item_completion_key(item, 1),
+			None,
+		)
+		.await
+		.unwrap();
+		for (lost, author, text) in [
+			(first, first_author, "page 1 done"),
+			(second, second_author, "page 2 done"),
+		] {
+			drop_input(&mut **access.tx, message(&exec, lost)).await;
+			assert_eq!(run_input_count(&mut **access.tx, run).await, 1);
+			assert!(
+				reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+					.await
+					.unwrap()
+			);
+			let after = saved.runtime.queues["pages"].executions["p1"].clone();
+			assert_eq!(message(&after, lost), message(&exec, lost));
+			assert_resent(
+				&mut **access.tx,
+				run,
+				message(&after, lost),
+				author,
+				lost,
+				text,
+			)
+			.await;
+			assert_eq!(run_input_count(&mut **access.tx, run).await, 2);
+			assert!(
+				verified_item_deliveries(&mut **access.tx, &saved, "pages", "p1", &after)
+					.await
+					.unwrap()
+					.all_verified
+			);
+			assert!(
+				!reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+					.await
+					.unwrap()
+			);
+		}
+		access.finish(Ok(())).await.unwrap();
+
+		// Another Run of the seat gets a copy with the same text and author.
+		let thread = fx.create_thread("Replacement").await;
+		let (task, run) = fx
+			.seed_member_run(thread, "replacement", SeedState::Live)
+			.await;
+		saved
+			.runtime
+			.members
+			.insert("collector".into(), test_member(task, Some(run)));
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		drop_input(&mut **access.tx, message(&exec, first)).await;
+		reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+			.await
+			.unwrap();
+		let after = saved.runtime.queues["pages"].executions["p1"].clone();
+		let copy = message(&after, first);
+		assert_ne!(copy, message(&exec, first));
+		assert_eq!(message(&after, second), message(&exec, second));
+		assert_resent(
+			&mut **access.tx,
+			run,
+			copy,
+			first_author,
+			first,
+			"page 1 done",
+		)
+		.await;
+
+		// A message that does not exist any more is not replaced by something else.
+		saved
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.update_progress("p1", |prog| {
+				prog.deliveries.get_mut(&first).unwrap().destination = Destination::Member {
+					task,
+					message: Uuid::new_v4(),
+				};
+			})
+			.unwrap();
+		reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+			.await
+			.unwrap();
+		let after = &saved.runtime.queues["pages"].executions["p1"];
+		assert_eq!(after.deliveries[&first].destination, Destination::Waiting);
+		assert_eq!(run_input_count(&mut **access.tx, run).await, 1);
+		assert!(
+			!verified_item_deliveries(&mut **access.tx, &saved, "pages", "p1", after)
+				.await
+				.unwrap()
+				.all_verified
+		);
+		access.finish(Ok(())).await.unwrap();
+
+		// A seat that has no Run yet gets both messages when it starts.
+		let later = [Uuid::new_v4(), Uuid::new_v4()];
+		saved
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.update_progress("p1", |prog| {
+				for id in later {
+					prog.deliveries
+						.insert(id, Delivery::legacy("collector".into(), None));
+				}
+			})
+			.unwrap();
+		saved.runtime.members.get_mut("collector").unwrap().run = None;
+		let held = results(later);
+		let notice = saved.runtime.work.absorb(&doc, held).remove(0);
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let key = format!("{TEAM_NOTICE_PREFIX}release:0");
+		teams::deliver_queue_notice(&fx.store, &mut tx, &mut saved, notice, key, None)
+			.await
+			.unwrap();
+		tx.rollback().await.unwrap();
+		let deliveries = &saved.runtime.queues["pages"].executions["p1"].deliveries;
+		let pending = &saved.runtime.members["collector"].pending;
+		assert_eq!(pending.len(), 2);
+		for (id, (message, _)) in later.iter().zip(pending) {
+			assert_eq!(
+				deliveries[id].destination,
+				Destination::Member {
+					task,
+					message: *message
+				}
+			);
+		}
 	}
 
 	/// The second message of a notice is refused after the first one was bound. The held
@@ -4276,6 +4585,93 @@ mod tests {
 		assert!(!reconcile_once(&fx, &mut merged.saved).await);
 	}
 
+	/// The result with files is lost while the seat has no live Run. The other result of
+	/// the same item keeps its proof, and only the lost one reaches the replacement.
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn held_files_belong_to_their_own_result(#[future] database: DatabaseFixture) {
+		let fx = OutboxFixture::new(database.await).await;
+		let thread = fx.create_thread("Item").await;
+		let (item, first_author) = fx
+			.seed_member_run(thread, "first", SeedState::TerminalFailed)
+			.await;
+		let (_, second_author) = fx
+			.seed_member_run(
+				fx.create_thread("Second").await,
+				"second",
+				SeedState::TerminalFailed,
+			)
+			.await;
+		let mut doc = collector_topology();
+		*doc.participants
+			.iter_mut()
+			.find(|seat| seat.id() == "collector")
+			.unwrap() = serde_json::from_value(json!({
+			"id": "collector", "external_agent": "claude-ext@1.0.0", "why": "Collects results"
+		}))
+		.unwrap();
+		let mut saved = empty_saved(doc.clone(), None);
+		seat_collector(&fx, &mut saved, SeedState::Live).await;
+		let first =
+			add_completed_item(&mut saved, "pages", "worker", "p1", "w1", item, "collector");
+		let second = Uuid::new_v4();
+		let exchange = exchange_of(&fx, thread, first_author).await;
+		saved
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.update_progress("p1", |prog| {
+				prog.deliveries
+					.insert(second, Delivery::legacy("collector".into(), None));
+				prog.files.insert("collector".into(), vec![exchange]);
+			})
+			.unwrap();
+		let held = staged(
+			&doc,
+			&[
+				(first, Some(first_author), "page 1 done"),
+				(second, Some(second_author), "page 2 done"),
+			],
+		);
+		let notices = saved.runtime.work.absorb(&doc, held);
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		deliver_or_defer_item_notices(
+			&fx.store, &mut tx, &mut saved, fx.card_id, "pages", "p1", notices,
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		let lost = sent_message(&saved, "p1", first);
+		let proved = sent_message(&saved, "p1", second);
+		assert_ne!(lost, proved);
+
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		drop_input(&mut **access.tx, lost).await;
+		access.finish(Ok(())).await.unwrap();
+		seat_collector(&fx, &mut saved, SeedState::TerminalFailed).await;
+		assert!(reconcile_once(&fx, &mut saved).await);
+		assert!(!reconcile_once(&fx, &mut saved).await);
+		let exec = &saved.runtime.queues["pages"].executions["p1"];
+		assert_eq!(exec.deliveries[&first].destination, Destination::Waiting);
+		assert!(blocked_by(exec, BLOCKER_ENDED));
+		assert_eq!(sent_message(&saved, "p1", second), proved);
+
+		let run = seat_collector(&fx, &mut saved, SeedState::Live).await;
+		assert!(reconcile_once(&fx, &mut saved).await);
+		assert_ne!(sent_message(&saved, "p1", first), lost);
+		assert_eq!(sent_message(&saved, "p1", second), proved);
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, run).await
+		})
+		.await
+		.unwrap();
+		assert_eq!(inputs.len(), 2);
+		assert!(inputs[0].content.contains("report.txt"));
+		assert!(inputs[1].content.contains("page 1 done"));
+		assert!(!reconcile_once(&fx, &mut saved).await);
+	}
+
 	/// Another seat's Pass with files released the result. A replacement Run gets the same
 	/// text with files of its own, and nothing when the files are not complete any more.
 	#[rstest::rstest]
@@ -4533,6 +4929,131 @@ mod tests {
 		.await
 		.unwrap();
 		assert_eq!(inputs.len(), 1);
+		assert!(!reconcile_once(&fx, &mut merged.saved).await);
+	}
+
+	/// Every piece that a held notice names must be known. A piece that is other work is
+	/// recorded as such, and that is not the same as no record.
+	#[rstest::rstest]
+	#[case::other_work(Some(PieceContent::NoResult), true)]
+	#[case::not_on_record(None, false)]
+	#[tokio::test]
+	async fn a_held_notice_goes_only_when_each_piece_in_it_is_known(
+		#[future] database: DatabaseFixture,
+		#[case] content: Option<PieceContent>,
+		#[case] goes: bool,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let mut merged = Merged::new(&fx).await;
+		seat_collector(&fx, &mut merged.saved, SeedState::TerminalFailed).await;
+		merged.deliver(&fx).await;
+		merged.assert_held(None, BLOCKER_ENDED);
+		let pages = merged.saved.runtime.queues.get_mut("pages").unwrap();
+		pages
+			.update_progress("a", |prog| {
+				assert_eq!(prog.held_pieces.len(), 2);
+				let piece = 99;
+				prog.pending_notices[0].pieces.push(piece);
+				prog.held_pieces.extend(content.map(|content| HeldPiece {
+					seat: "collector".into(),
+					piece,
+					content,
+				}));
+			})
+			.unwrap();
+
+		let run = seat_collector(&fx, &mut merged.saved, SeedState::Live).await;
+		assert!(reconcile_once(&fx, &mut merged.saved).await);
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, run).await
+		})
+		.await
+		.unwrap();
+		let exec = &merged.saved.runtime.queues["pages"].executions["a"];
+		assert_eq!(blocked_by(exec, BLOCKER_NOT_RESENDABLE), !goes);
+		assert_eq!(exec.pending_notices.is_empty(), goes);
+		assert_eq!(inputs.len(), usize::from(goes));
+		if goes {
+			assert!(exec.held_pieces.is_empty());
+			merged.message();
+		} else {
+			merged.assert_held(None, BLOCKER_NOT_RESENDABLE);
+		}
+	}
+
+	/// The files of `b` were still held when the Collector got a new Task. The new Run gets
+	/// the result with them and can decide on it. A result of its own message stays where
+	/// it was received.
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn held_files_take_their_result_to_the_new_task_of_the_seat(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let mut merged = Merged::new(&fx).await;
+		merged.hold_files_of_b(&fx).await;
+		merged.deliver(&fx).await;
+		let first = merged.message();
+		let other = add_completed_item(
+			&mut merged.saved,
+			"pages",
+			"worker",
+			"c",
+			"w3",
+			merged.tasks[0],
+			"collector",
+		);
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		deliver_or_defer_item_notices(
+			&fx.store,
+			&mut tx,
+			&mut merged.saved,
+			fx.card_id,
+			"pages",
+			"c",
+			vec![Notice {
+				recipient: Some("collector".into()),
+				messages: vec![referenced(other, "text of c")],
+				pieces: Vec::new(),
+			}],
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		let proved = sent_message(&merged.saved, "c", other);
+
+		let run = seat_collector(&fx, &mut merged.saved, SeedState::Live).await;
+		let task = merged.saved.runtime.members["collector"].task;
+		assert!(reconcile_once(&fx, &mut merged.saved).await);
+		let message = merged.message();
+		assert_ne!(message, first);
+		assert_eq!(sent_message(&merged.saved, "c", other), proved);
+		let exec = &merged.saved.runtime.queues["pages"].executions["b"];
+		let id = merged.results[1];
+		assert_eq!(
+			exec.deliveries[&id].destination,
+			Destination::Member { task, message }
+		);
+		assert!(exec.files.is_empty());
+		assert_eq!(exec.delivered_files["collector"].len(), 1);
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let reader = RunInput::read_run(&mut **access.tx, run).await.unwrap();
+		access.finish(Ok(())).await.unwrap();
+		deliveries::authorize(
+			&merged.saved,
+			&reader,
+			"collector",
+			&json!({"delivery_ref": id}),
+		)
+		.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, run).await
+		})
+		.await
+		.unwrap();
+		assert_eq!(inputs.len(), 2);
+		assert!(inputs[0].content.contains("report.txt"));
+		assert!(inputs[1].content.contains("text of b"));
 		assert!(!reconcile_once(&fx, &mut merged.saved).await);
 	}
 
@@ -5544,6 +6065,264 @@ mod tests {
 			assert_eq!(run_input_count(&mut **access.tx, other_run).await, 1);
 			access.finish(Ok(())).await.unwrap();
 		}
+	}
+
+	#[rstest::rstest]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn reconcile_recovers_deferred_and_legacy_deliveries_idempotently(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let item_thread = fx.create_thread("ItemThread").await;
+		let collector_thread = fx.create_thread("CollectorThread").await;
+		let conductor_thread = fx.create_thread("ConductorThread").await;
+
+		let (_, conductor_run) = fx
+			.seed_member_run(conductor_thread, "conductor", SeedState::Live)
+			.await;
+		let (ended_task, _) = fx
+			.seed_member_run(collector_thread, "ended", SeedState::TerminalFailed)
+			.await;
+		let (live_task, live_run) = fx
+			.seed_member_run(collector_thread, "replacement", SeedState::Live)
+			.await;
+		let (item_task, _) = fx
+			.seed_member_run(item_thread, "item", SeedState::TerminalFailed)
+			.await;
+
+		let mut saved = empty_saved(collector_topology(), Some(conductor_run));
+		saved
+			.runtime
+			.members
+			.insert("collector".into(), test_member(live_task, Some(live_run)));
+
+		let p1_delivery = add_completed_item(
+			&mut saved,
+			"pages",
+			"worker",
+			"p1",
+			"w1",
+			item_task,
+			"collector",
+		);
+		{
+			let exec = saved
+				.runtime
+				.queues
+				.get_mut("pages")
+				.unwrap()
+				.executions
+				.get_mut("p1")
+				.unwrap();
+			exec.pending_notices.push(PendingItemNotice {
+				recipient: Some("collector".into()),
+				messages: vec![referenced(p1_delivery, "page 1 done")],
+				pieces: Vec::new(),
+			});
+			exec.deliveries
+				.get_mut(&p1_delivery)
+				.unwrap()
+				.waiting_for_evidence = true;
+		}
+
+		// 1. Replacement live collector receives deferred `p1` notice + ledger row once,
+		//    and repeating `reconcile` is idempotent.
+		{
+			let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+			let changed =
+				native::borrowed(reconcile(&mut access, &fx.store, fx.card_id, &mut saved))
+					.await
+					.unwrap();
+			assert!(changed);
+			assert_eq!(run_input_count(&mut **access.tx, live_run).await, 1);
+
+			let repeated = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+				.await
+				.unwrap();
+			assert!(!repeated);
+			assert_eq!(run_input_count(&mut **access.tx, live_run).await, 1);
+
+			let exec = &saved.runtime.queues["pages"].executions["p1"];
+			assert!(exec.pending_notices.is_empty());
+			assert!(exec.deliveries[&p1_delivery].delivered());
+			assert!(settled(&saved.document, &saved.runtime));
+
+			let verified = verified_item_deliveries(&mut **access.tx, &saved, "pages", "p1", exec)
+				.await
+				.unwrap();
+			assert!(verified.all_verified);
+			assert!(verified.outstanding.is_empty());
+			access.finish(Ok(())).await.unwrap();
+		}
+
+		// 2. Legacy completed item claiming Member delivery without a `run_inputs` row stays
+		//    unverified until `reconcile` recovers it once from its keyed completion message.
+		{
+			let legacy_delivery = add_completed_item(
+				&mut saved,
+				"pages",
+				"worker",
+				"p2",
+				"w2",
+				item_task,
+				"collector",
+			);
+			let q = saved.runtime.queues.get_mut("pages").unwrap();
+			assert_eq!(q.state.items["p2"].attempts, 1);
+			let p2_exec = q.executions.get_mut("p2").unwrap();
+			p2_exec.push_event(
+				"deliver",
+				None,
+				Some("collector".into()),
+				None,
+				None,
+				None,
+				None,
+			);
+			p2_exec
+				.deliveries
+				.get_mut(&legacy_delivery)
+				.unwrap()
+				.destination = Destination::Member {
+				task: ended_task,
+				message: Uuid::new_v4(),
+			};
+
+			let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+			let _ = Message::insert_fixture(
+				&mut **access.tx,
+				item_thread,
+				"system",
+				"legacy completion payload",
+				&super::super::item_completion_key(item_task, 1),
+				None,
+			)
+			.await
+			.unwrap();
+			let unverified = verified_item_deliveries(
+				&mut **access.tx,
+				&saved,
+				"pages",
+				"p2",
+				&saved.runtime.queues["pages"].executions["p2"],
+			)
+			.await
+			.unwrap();
+			assert!(!unverified.all_verified);
+			assert_eq!(
+				unverified.outstanding[0]["reason"],
+				json!("missing_ledger_delivery")
+			);
+
+			let changed = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+				.await
+				.unwrap();
+			assert!(changed);
+			assert_eq!(run_input_count(&mut **access.tx, live_run).await, 2);
+
+			let repeated = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+				.await
+				.unwrap();
+			assert!(!repeated);
+			assert_eq!(run_input_count(&mut **access.tx, live_run).await, 2);
+
+			let recovered = verified_item_deliveries(
+				&mut **access.tx,
+				&saved,
+				"pages",
+				"p2",
+				&saved.runtime.queues["pages"].executions["p2"],
+			)
+			.await
+			.unwrap();
+			assert!(recovered.all_verified);
+			assert!(settled(&saved.document, &saved.runtime));
+			access.finish(Ok(())).await.unwrap();
+		}
+	}
+
+	#[rstest::rstest]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn reconcile_delivers_notice_held_on_cancelled_item_after_recipient_recovers(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let item_thread = fx.create_thread("ItemThread").await;
+		let collector_thread = fx.create_thread("CollectorThread").await;
+		let (collector_task, collector_run) = fx
+			.seed_member_run(collector_thread, "collector", SeedState::Live)
+			.await;
+		let (item_task, _) = fx
+			.seed_member_run(item_thread, "item", SeedState::TerminalFailed)
+			.await;
+
+		let mut saved = empty_saved(collector_topology(), None);
+		saved.runtime.members.insert(
+			"collector".into(),
+			test_member(collector_task, Some(collector_run)),
+		);
+		let delivery_id = add_completed_item(
+			&mut saved,
+			"pages",
+			"worker",
+			"p1",
+			"w1",
+			item_task,
+			"collector",
+		);
+		{
+			// A circuit breaker cancelled the item, then a pass notice was held
+			// because the collector could not receive it at that moment.
+			let q = saved.runtime.queues.get_mut("pages").unwrap();
+			q.state.items.get_mut("p1").unwrap().status = QueueItemStatus::Cancelled;
+			let exec = q.executions.get_mut("p1").unwrap();
+			exec.phase = ItemPhase::Cancelled;
+			exec.pending_notices.push(PendingItemNotice {
+				recipient: Some("collector".into()),
+				messages: vec![referenced(delivery_id, "page 1 done")],
+				pieces: Vec::new(),
+			});
+			exec.deliveries
+				.get_mut(&delivery_id)
+				.unwrap()
+				.waiting_for_evidence = true;
+		}
+		assert!(!settled(&saved.document, &saved.runtime));
+
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let changed = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+			.await
+			.unwrap();
+		assert!(changed);
+		assert_eq!(run_input_count(&mut **access.tx, collector_run).await, 1);
+
+		let repeated = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+			.await
+			.unwrap();
+		assert!(!repeated);
+		assert_eq!(run_input_count(&mut **access.tx, collector_run).await, 1);
+
+		let exec = &saved.runtime.queues["pages"].executions["p1"];
+		assert_eq!(exec.phase, ItemPhase::Cancelled);
+		assert!(exec.pending_notices.is_empty());
+		assert!(exec.deliveries[&delivery_id].delivered());
+		assert!(settled(&saved.document, &saved.runtime));
+		access.finish(Ok(())).await.unwrap();
+	}
+
+	#[test]
+	fn conductor_and_node_notice_keys_carry_the_card() {
+		let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+		let raw = format!("{TEAM_NOTICE_PREFIX}queue:pages:page-1:0");
+		assert_eq!(
+			card_notice_key(first, &raw),
+			format!("{TEAM_NOTICE_PREFIX}queue:{first}:pages:page-1:0")
+		);
+		assert_eq!(
+			card_notice_key(first, &raw),
+			super::super::item_notice_key(first, "pages", "page-1", "queue", 0)
+		);
+		assert_ne!(card_notice_key(first, &raw), card_notice_key(second, &raw));
 	}
 
 	#[test]

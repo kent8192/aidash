@@ -290,6 +290,25 @@ async fn each_executor_authority_or_liveness_change_is_forbidden(
 	assert_eq!(scope.events, ["job"]);
 }
 #[rstest]
+#[tokio::test]
+async fn ordinary_agents_and_missing_foreign_tasks_preserve_their_existing_boundaries(
+	mut scope: Scope,
+) {
+	let task = scope.task.id;
+	scope.job = None;
+	assert_eq!(
+		inspect(&mut scope, "aidash://home", Some(task), &agent())
+			.await
+			.unwrap(),
+		None
+	);
+	let mut scope = crate::generation::foreign::tests::scope();
+	assert!(matches!(
+		inspect(&mut scope, "aidash://home", None, &agent()).await,
+		Err(Error::ForbiddenBecause(_))
+	));
+}
+#[rstest]
 #[case("QUEUED", false, false)]
 #[case("QUEUED", true, true)]
 #[case("ACTIVE", true, false)]
@@ -366,6 +385,68 @@ async fn foreign_binding_fences_precede_every_mutation(mut scope: Scope, #[case]
 	assert_eq!(scope.activations, Vec::<Uuid>::new());
 }
 #[rstest]
+#[tokio::test]
+async fn already_bound_grant_and_admission_are_idempotent(mut scope: Scope) {
+	scope.job.as_mut().unwrap().grant_id = Some(scope.description.grant_id);
+	scope.job.as_mut().unwrap().admission_id = Some(Uuid::from_u128(6));
+	let description = scope.description.clone();
+	bind(&mut scope, &description, Uuid::from_u128(6), false)
+		.await
+		.unwrap();
+	assert_eq!(scope.bound.len(), 1);
+	assert_eq!(scope.activations.len(), 0);
+}
+#[rstest]
+#[tokio::test]
+async fn home_guard_holds_the_saved_binding_then_requires_all_current_permissions(
+	mut scope: Scope,
+) {
+	let task = scope.task.clone();
+	let generation = json!(scope.intent);
+	check_home(&mut scope, &task, "aidash://executor", Some(&generation))
+		.await
+		.unwrap();
+	assert_eq!(
+		scope.events,
+		[
+			"intent",
+			"lineage",
+			"thread",
+			"require",
+			"require",
+			"task.resource",
+			"require",
+			"require",
+			"require",
+			"require"
+		]
+	);
+	assert_eq!(
+		scope
+			.required
+			.iter()
+			.map(|(_, action)| action.as_str())
+			.collect::<Vec<_>>(),
+		[
+			"thread.read",
+			"generation.disclose",
+			"task.read",
+			"task.delegate",
+			"federation.execute",
+			"generation.request"
+		]
+	);
+	assert_eq!(scope.required[4].0.id, "aidash://executor");
+	assert_eq!(
+		scope.required[5].0.id,
+		"aidash://executor/generation-policies/policy"
+	);
+	assert_eq!(
+		scope.required[5].0.attributes,
+		json!({"remote_node":"aidash://executor"})
+	);
+}
+#[rstest]
 #[case("cancelled")]
 #[case("binding")]
 #[case("credential")]
@@ -435,6 +516,68 @@ async fn missing_or_changed_home_lineage_never_uses_current_permissions(mut scop
 	assert_eq!(scope.required.len(), 0);
 }
 #[rstest]
+#[case("thread.read", 1)]
+#[case("generation.disclose", 2)]
+#[case("task.read", 3)]
+#[case("task.delegate", 4)]
+#[case("federation.execute", 5)]
+#[case("generation.request", 6)]
+#[tokio::test]
+async fn current_home_denial_stops_at_the_exact_action(
+	mut scope: Scope,
+	#[case] action: &str,
+	#[case] count: usize,
+) {
+	scope.denied = Some(action.into());
+	let task = scope.task.clone();
+	let generation = json!(scope.intent);
+	assert!(matches!(
+		check_home(&mut scope, &task, "aidash://executor", Some(&generation)).await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	assert_eq!(scope.required.len(), count);
+	assert_eq!(scope.required.last().unwrap().1, action);
+}
+#[rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn active_generation_uses_the_exact_database_liveness_predicate(
+	mut scope: Scope,
+	#[case] live: bool,
+) {
+	scope.live = live;
+	let description = scope.description.clone();
+	let result = require_active(&mut scope, &description, Uuid::from_u128(6)).await;
+	if live {
+		result.unwrap();
+	} else {
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
+		));
+	}
+	assert_eq!(scope.events, ["active"]);
+}
+#[rstest]
+#[tokio::test]
+async fn ordinary_execution_skips_foreign_only_guards(mut scope: Scope) {
+	let mut description = scope.description.clone();
+	description.inspection.generation = None;
+	bind(&mut scope, &description, Uuid::from_u128(6), true)
+		.await
+		.unwrap();
+	require_active(&mut scope, &description, Uuid::from_u128(6))
+		.await
+		.unwrap();
+	let task = scope.task.clone();
+	check_home(&mut scope, &task, "aidash://executor", None)
+		.await
+		.unwrap();
+	check_preparation(&task, None).unwrap();
+	assert_eq!(scope.events, Vec::<&str>::new());
+}
+#[rstest]
 #[case("task")]
 #[case("revision")]
 fn preparation_requires_the_same_task_and_revision(scope: Scope, #[case] changed: &str) {
@@ -449,4 +592,28 @@ fn preparation_requires_the_same_task_and_revision(scope: Scope, #[case] changed
 		matches!(check_preparation(&task,Some(&json!(scope.intent))),Err(Error::Conflict(message))
         if message=="generation intent task revision changed before grant preparation")
 	);
+}
+#[rstest]
+fn malformed_intent_keeps_json_failure_distinct_from_authority_denial(scope: Scope) {
+	assert!(matches!(
+		check_preparation(&scope.task, Some(&Value::Null)),
+		Err(Error::Json(_))
+	));
+}
+#[rstest]
+#[tokio::test]
+async fn cancellation_before_binding_has_no_provisional_mutation(mut scope: Scope) {
+	scope.pause = Some("prepared");
+	let description = scope.description.clone();
+	assert!(
+		tokio::time::timeout(
+			std::time::Duration::from_millis(10),
+			bind(&mut scope, &description, Uuid::from_u128(6), true)
+		)
+		.await
+		.is_err()
+	);
+	assert_eq!(scope.events, ["prepared"]);
+	assert!(scope.bound.is_empty());
+	assert_eq!(scope.activations, Vec::<Uuid>::new());
 }

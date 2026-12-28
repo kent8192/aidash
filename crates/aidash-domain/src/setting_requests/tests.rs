@@ -137,3 +137,49 @@ fn choices_must_be_offered_and_have_the_right_cardinality() {
 		}
 	}
 }
+#[test]
+fn rejects_invalid_forms_before_asking() {
+	for (pattern, message) in [
+		("(".into(), "Explain".into()),
+		("x".repeat(501), "Explain".into()),
+		("x".into(), " ".into()),
+		("x".into(), "x".repeat(201)),
+	] {
+		assert!(
+			text(json!({"type":"regex","pattern":pattern,"message":message}))
+				.validate()
+				.is_err()
+		);
+	}
+	let fields: Vec<_> = (0..11)
+		.map(|i| json!({"name":format!("f{i}"),"label":"Field"}))
+		.collect();
+	assert!(
+		form(json!({"kind":"text","fields":fields}))
+			.validate()
+			.is_err()
+	);
+	assert!(
+		form(json!({"kind":"choice","label":"x".repeat(201),"options":["a"]}))
+			.validate()
+			.is_err()
+	);
+	assert!(
+		form(
+			json!({"kind":"choice","label":"x","options":(0..51).map(|n|n.to_string()).collect::<Vec<_>>()})
+		)
+		.validate()
+		.is_err()
+	);
+}
+
+#[test]
+fn browser_time_zone_names_match_the_domain_database() {
+	let mut expected: Vec<_> = chrono_tz::TZ_VARIANTS
+		.iter()
+		.map(|zone| zone.name())
+		.collect();
+	expected.sort_unstable();
+	let browser = include_str!("../../../../web/src/collaboration/setting-time-zones.txt");
+	assert_eq!(browser.lines().collect::<Vec<_>>(), expected);
+}

@@ -161,6 +161,81 @@ async fn a_reserved_email_signing_in_is_mapped_and_spends_the_reservation(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn a_second_external_identity_with_the_same_email_gets_nothing(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::with_demo_data(runtime, rules(false), true).await;
+	let tenant = d.demo_tenant("Acme Research", "dana").await;
+	d.provide(&tenant, "dana@example.com", "dana").await;
+
+	let first = d.sign_in_as("dana-google", Some("dana@example.com")).await;
+	let second = d
+		.sign_in_as("dana-password", Some("dana@example.com"))
+		.await;
+
+	assert_eq!(d.mappings(first, &tenant).await, 1);
+	assert_eq!(d.mappings(second, &tenant).await, 0);
+	assert_eq!(d.spent_by(&tenant, "dana@example.com").await, Some(first));
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_deployment_that_does_not_load_demo_data_fulfils_nothing(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::with_demo_data(runtime, rules(false), false).await;
+	let tenant = d.demo_tenant("Acme Research", "dana").await;
+	d.provide(&tenant, "dana@example.com", "dana").await;
+
+	let identity = d.sign_in_as("dana-google", Some("dana@example.com")).await;
+
+	assert_eq!(d.mappings(identity, &tenant).await, 0);
+	assert_eq!(d.spent_by(&tenant, "dana@example.com").await, None);
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_sign_in_without_a_verified_email_fulfils_nothing(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::with_demo_data(runtime, rules(false), true).await;
+	let tenant = d.demo_tenant("Acme Research", "dana").await;
+	d.provide(&tenant, "dana@example.com", "dana").await;
+
+	let identity = d.sign_in_as("dana-google", None).await;
+
+	assert_eq!(d.mappings(identity, &tenant).await, 0);
+	assert_eq!(d.spent_by(&tenant, "dana@example.com").await, None);
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_identity_that_exists_before_the_load_is_mapped_at_load_time(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::with_demo_data(runtime, rules(false), true).await;
+	let tenant = d.demo_tenant("Acme Research", "alex").await;
+	// `person` holds alex@example.com and signed in before any load.
+	let alex = d.person("alex").await;
+
+	d.provide(&tenant, "alex@example.com", "alex").await;
+
+	assert_eq!(d.mappings(alex.identity, &tenant).await, 1);
+	assert_eq!(
+		d.spent_by(&tenant, "alex@example.com").await,
+		Some(alex.identity)
+	);
+	// Loading again changes nothing.
+	d.provide(&tenant, "alex@example.com", "alex").await;
+	assert_eq!(d.mappings(alex.identity, &tenant).await, 1);
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn an_address_more_than_one_identity_holds_stays_reserved_at_load_time(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
@@ -181,6 +256,29 @@ async fn an_address_more_than_one_identity_holds_stays_reserved_at_load_time(
 		.await;
 	assert_eq!(d.mappings(second, &tenant).await, 1);
 	assert_eq!(d.spent_by(&tenant, "dana@example.com").await, Some(second));
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn reservations_in_two_demo_tenants_are_both_fulfilled(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::with_demo_data(runtime, rules(false), true).await;
+	let acme = d.demo_tenant("Acme Research", "dana").await;
+	let globex = d.demo_tenant("Globex", "dana-globex").await;
+	d.provide(&acme, "dana@example.com", "dana").await;
+	d.provide(&globex, "dana@example.com", "dana-globex").await;
+
+	let identity = d.sign_in_as("dana-google", Some("dana@example.com")).await;
+
+	assert_eq!(d.mappings(identity, &acme).await, 1);
+	assert_eq!(d.mappings(identity, &globex).await, 1);
+	assert_eq!(d.spent_by(&acme, "dana@example.com").await, Some(identity));
+	assert_eq!(
+		d.spent_by(&globex, "dana@example.com").await,
+		Some(identity)
+	);
 	d.finish().await;
 }
 
@@ -290,6 +388,125 @@ async fn bootstrap_reserves_both_roles_and_reruns_idempotently(
 	d.finish().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn bootstrap_grants_an_existing_identity_immediately(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::with_demo_data(runtime, rules(false), false).await;
+	let identity = d
+		.sign_in_as("existing-bootstrap", Some("existing@example.com"))
+		.await;
+	let result = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			&d.federation.store.pool,
+			&d.federation.config,
+			"existing@example.com",
+			"default",
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(d.mappings(identity, &result.tenant).await, 1);
+	let again = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			&d.federation.store.pool,
+			&d.federation.config,
+			"existing@example.com",
+			&result.tenant,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(again.tenant_administrator, "already mapped");
+	assert_eq!(again.deployment_administrator, "already granted");
+	assert_eq!(d.mappings(identity, &result.tenant).await, 1);
+	let db = d.federation.store.pool.fixture_driver();
+	sqlx::query(
+		"UPDATE dashboard_mappings SET enabled = false WHERE identity_id = $1 AND tenant = $2",
+	)
+	.bind(identity)
+	.bind(&result.tenant)
+	.execute(db)
+	.await
+	.unwrap();
+	sqlx::query(
+		"UPDATE dashboard_deployment_administrator_grants SET enabled = false WHERE identity_id = $1",
+	)
+	.bind(identity)
+	.execute(db)
+	.await
+	.unwrap();
+	let recovered = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			&d.federation.store.pool,
+			&d.federation.config,
+			"existing@example.com",
+			&result.tenant,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(recovered.tenant_administrator, "mapped");
+	assert_eq!(recovered.deployment_administrator, "granted");
+	assert_eq!(d.mappings(identity, &result.tenant).await, 1);
+	assert_eq!(d.count(&format!("SELECT count(*) FROM dashboard_deployment_administrator_grants WHERE identity_id = '{identity}' AND enabled")).await, 1);
+	assert_eq!(
+		d.count("SELECT count(*) FROM bootstrap_deployment_administrator_reservations")
+			.await,
+		0
+	);
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn bootstrap_reuses_name_and_refuses_ambiguous_labels(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::with_demo_data(runtime, rules(false), false).await;
+	let a = d.demo_tenant("Duplicate", "member-a").await;
+	let b = d.demo_tenant("Duplicate", "member-b").await;
+	let pool = &d.federation.store.pool;
+	let config = &d.federation.config;
+	let error = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"admin@example.com",
+			"Duplicate",
+		)
+		.await
+	})
+	.await
+	.unwrap_err()
+	.to_string();
+	assert!(error.contains(&a));
+	assert!(error.contains(&b));
+	let by_name = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"admin@example.com",
+			&a,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(by_name.tenant, a);
+	assert!(!by_name.created);
+	d.finish().await;
+}
+
 struct BoundIssuer(String);
 impl aidash_application::ports::authorization::dashboard::Issuers for BoundIssuer {
 	fn admitted(&self) -> Vec<String> {
@@ -301,6 +518,40 @@ impl aidash_application::ports::authorization::dashboard::Issuers for BoundIssue
 	fn restricted_issuer(&self, tenant: &str) -> Option<String> {
 		(tenant == self.0).then(|| GOOGLE.to_owned())
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn demo_reservation_never_maps_a_tenant_bound_issuer(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::with_demo_data(runtime, rules(false), true).await;
+	let tenant = d.demo_tenant("Bound", "dana").await;
+	let identity = d
+		.sign_in_as("bound-person", Some("bound@example.com"))
+		.await;
+	let policy = aidash_application::ports::authorization::dashboard::AccountPolicy {
+		issuers: std::sync::Arc::new(BoundIssuer(tenant.clone())),
+		authority: None,
+		personal_tenants: false,
+		demo_data: true,
+	};
+	test_root(async |outside| {
+		DemoReservation::provide(
+			outside,
+			&d.federation.store.pool,
+			Some(&policy),
+			&tenant,
+			"bound@example.com",
+			"dana",
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(d.mappings(identity, &tenant).await, 0);
+	assert_eq!(d.spent_by(&tenant, "bound@example.com").await, None);
+	d.finish().await;
 }
 
 #[rstest::rstest]
@@ -360,6 +611,103 @@ async fn a_tenant_bound_issuer_never_claims_the_deployment_administrator_reserva
 			.await,
 		0
 	);
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn the_deployment_administrator_reservation_follows_the_tenant_reservation_holder(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	use aidash_server::apps::identity::models::BootstrapDeploymentAdministratorReservation;
+	let d = Deployment::with_demo_data(runtime, rules(false), false).await;
+	let pool = &d.federation.store.pool;
+	let policy = d.federation.config.dashboard_policy();
+	let a = d.sign_in_as("split-first", Some("split@example.com")).await;
+	let b = d
+		.sign_in_as("split-second", Some("split@example.com"))
+		.await;
+	let result = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			&d.federation.config,
+			"split@example.com",
+			"default",
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(result.deployment_administrator, "reserved");
+	// Identity A wins the Tenant reservation, as a concurrent sign-in can
+	// before B reaches the Deployment Administrator reservation.
+	sqlx::query(
+		"UPDATE demo_reservations SET spent_at = clock_timestamp(), spent_by = $1 WHERE email = 'split@example.com' AND source = 'host_access'",
+	)
+	.bind(a)
+	.execute(pool.fixture_driver())
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		BootstrapDeploymentAdministratorReservation::consume(
+			outside,
+			pool,
+			policy.as_ref(),
+			"split@example.com",
+			b,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(d.count(&format!("SELECT count(*) FROM dashboard_deployment_administrator_grants WHERE identity_id = '{b}' AND enabled")).await, 0);
+	test_root(async |outside| {
+		BootstrapDeploymentAdministratorReservation::consume(
+			outside,
+			pool,
+			policy.as_ref(),
+			"split@example.com",
+			a,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(d.count(&format!("SELECT count(*) FROM dashboard_deployment_administrator_grants WHERE identity_id = '{a}' AND enabled")).await, 1);
+	assert_eq!(
+		d.count("SELECT count(*) FROM bootstrap_deployment_administrator_reservations")
+			.await,
+		0
+	);
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn bootstrap_coexists_with_an_existing_demo_reservation(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::with_demo_data(runtime, rules(false), true).await;
+	let tenant = d.demo_tenant("Demo", "alex").await;
+	let identity = d.sign_in_as("alex-demo", Some("alex@example.com")).await;
+	d.provide(&tenant, "alex@example.com", "alex").await;
+	let result = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			&d.federation.store.pool,
+			&d.federation.config,
+			"alex@example.com",
+			&tenant,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(result.tenant, tenant);
+	assert_eq!(d.mappings(identity, &tenant).await, 2);
+	assert_eq!(d.count(&format!("SELECT count(*) FROM demo_reservations WHERE tenant = '{tenant}' AND email = 'alex@example.com' AND spent_by = '{identity}'")).await, 2);
+	assert_eq!(d.count(&format!("SELECT count(*) FROM dashboard_deployment_administrator_grants WHERE identity_id = '{identity}' AND enabled")).await, 1);
 	d.finish().await;
 }
 
@@ -493,6 +841,20 @@ impl Deployment {
 			)
 			.await
 			.unwrap();
+	}
+
+	/// Changes subject `name` of `tenant`'s policy, as a Tenant Administrator
+	/// replacing the policy would.
+	async fn change_subject(
+		&self,
+		tenant: &str,
+		name: &str,
+		change: impl FnOnce(&mut aidash_domain::policy::Subject),
+	) {
+		self.change_policy(tenant, |bundle| {
+			change(bundle.subjects.get_mut(name).unwrap())
+		})
+		.await;
 	}
 
 	async fn subject(&self, tenant: &str, name: &str) -> Option<aidash_domain::policy::Subject> {
@@ -732,6 +1094,207 @@ async fn bootstrap_refused_by_a_deny_still_grants_deployment_administrator(
 			.iter()
 			.all(|policy| policy.id != "administrators-2")
 	);
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn bootstrap_keeps_a_removed_administrator_subject_dormant(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	use aidash_server::apps::identity::services::bootstrap_command::bootstrap;
+	let d = Deployment::with_demo_data(runtime, rules(false), false).await;
+	let pool = &d.federation.store.pool;
+	let config = &d.federation.config;
+	let former = d.sign_in_as("former", Some("former@example.com")).await;
+	let tenant = d.demo_tenant("Existing", "owner").await;
+	d.change_subject(&tenant, "owner", |owner| owner.enabled = false)
+		.await;
+	let first = test_root(async |outside| {
+		bootstrap(outside, pool, config, "former@example.com", &tenant).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(first.subject, "host-administrator");
+	assert_eq!(d.mappings(former, &tenant).await, 1);
+	d.change_policy(&tenant, |bundle| {
+		bundle.subjects.remove(&first.subject);
+	})
+	.await;
+
+	let second = test_root(async |outside| {
+		bootstrap(outside, pool, config, "replacement@example.com", &tenant).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(second.subject, "host-administrator-2");
+	assert!(d.subject(&tenant, &first.subject).await.is_none());
+	assert_eq!(d.mappings(former, &tenant).await, 1);
+	d.finish().await;
+}
+
+/// #966: an address whose subject became unusable moves to the next free
+/// `host-administrator` subject; its old Mapping is left alone.
+#[rstest::rstest]
+#[tokio::test]
+async fn bootstrap_moves_a_mapped_address_off_an_unusable_subject(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::with_demo_data(runtime, rules(false), false).await;
+	let pool = &d.federation.store.pool;
+	let config = &d.federation.config;
+	let identity = d.sign_in_as("moving", Some("moving@example.com")).await;
+	let first = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"moving@example.com",
+			"default",
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let tenant = first.tenant;
+	d.change_subject(&tenant, "owner", |owner| {
+		owner.groups.remove("administrators");
+	})
+	.await;
+	let moved = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"moving@example.com",
+			&tenant,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(moved.subject, "host-administrator");
+	assert_eq!(moved.tenant_administrator, "mapped");
+	assert_eq!(d.mappings(identity, &tenant).await, 2);
+	assert_eq!(
+		d.spent_by(&tenant, "moving@example.com").await,
+		Some(identity)
+	);
+
+	d.change_subject(&tenant, "host-administrator", |subject| {
+		subject.enabled = false;
+	})
+	.await;
+	let next = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"moving@example.com",
+			&tenant,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(next.subject, "host-administrator-2");
+	assert_eq!(next.tenant_administrator, "mapped");
+	assert!(
+		!d.subject(&tenant, "host-administrator")
+			.await
+			.unwrap()
+			.enabled
+	);
+	assert_eq!(d.mappings(identity, &tenant).await, 3);
+	d.finish().await;
+}
+
+/// #966: Deployment Administrator is Deployment-wide, so Bootstrap grants it
+/// even when the Tenant cannot be recovered, and still reports the Tenant.
+#[rstest::rstest]
+#[tokio::test]
+async fn bootstrap_grants_deployment_administrator_when_the_tenant_is_deleted(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::with_demo_data(runtime, rules(false), false).await;
+	let pool = &d.federation.store.pool;
+	let config = &d.federation.config;
+	let tenant = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"keeper@example.com",
+			"default",
+		)
+		.await
+	})
+	.await
+	.unwrap()
+	.tenant;
+	sqlx::query(
+		"INSERT INTO tenant_deletions \
+		 (id, tenant, deleted_at, deleted_by_kind, purge_after, purge_failures) \
+		 VALUES ($1, $2, now(), 'deployment_administrator', now() + interval '1 day', 0)",
+	)
+	.bind(Uuid::new_v4())
+	.bind(&tenant)
+	.execute(pool.fixture_driver())
+	.await
+	.unwrap();
+	let identity = d.sign_in_as("rescuer", Some("rescuer@example.com")).await;
+
+	let error = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"rescuer@example.com",
+			&tenant,
+		)
+		.await
+	})
+	.await
+	.unwrap_err()
+	.to_string();
+
+	assert!(error.contains("Tenant is deleted"), "{error}");
+	assert!(
+		error.contains("Deployment Administrator: granted"),
+		"{error}"
+	);
+	assert_eq!(d.count(&format!("SELECT count(*) FROM dashboard_deployment_administrator_grants WHERE identity_id = '{identity}' AND enabled")).await, 1);
+	assert_eq!(d.mappings(identity, &tenant).await, 0);
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn bootstrap_grants_deployment_administrator_with_an_invalid_tenant_selector(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	use aidash_server::apps::identity::services::bootstrap_command::bootstrap;
+	let d = Deployment::with_demo_data(runtime, rules(false), false).await;
+	let identity = d.sign_in_as("rescuer", Some("rescuer@example.com")).await;
+	let error = test_root(async |outside| {
+		bootstrap(
+			outside,
+			&d.federation.store.pool,
+			&d.federation.config,
+			"rescuer@example.com",
+			"   ",
+		)
+		.await
+	})
+	.await
+	.unwrap_err()
+	.to_string();
+	assert!(error.contains("label needs 1 to 64 characters"), "{error}");
+	assert!(
+		error.contains("Deployment Administrator: granted"),
+		"{error}"
+	);
+	assert_eq!(d.count(&format!("SELECT count(*) FROM dashboard_deployment_administrator_grants WHERE identity_id = '{identity}' AND enabled")).await, 1);
 	d.finish().await;
 }
 

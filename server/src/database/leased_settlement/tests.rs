@@ -196,6 +196,61 @@ async fn receipt_absence_alone_cannot_produce_safe_to_release() {
 }
 
 #[test]
+fn expiry_and_generation_reentry_close_redispatch_windows() {
+	let existing = Uuid::now_v7();
+
+	assert_eq!(
+		AttemptState::ReservedNeverDispatched.evaluate_after_expiry(false),
+		ExpiryAction::ReconcileOrRevoke
+	);
+	assert_eq!(
+		AttemptState::ReservedNeverDispatched.evaluate_after_expiry(true),
+		ExpiryAction::ReplayReceipt
+	);
+	for state in [
+		AttemptState::DispatchAuthorized,
+		AttemptState::DispatchedOutcomeUnknown,
+		AttemptState::ResponseObtainedReceiptPending,
+	] {
+		assert_eq!(
+			state.evaluate_after_expiry(false),
+			ExpiryAction::RetainAndReconcile
+		);
+		assert_eq!(
+			state.evaluate_after_expiry(true),
+			ExpiryAction::ReplayReceipt
+		);
+	}
+	assert_eq!(
+		AttemptState::ReceiptCommitted.evaluate_after_expiry(false),
+		ExpiryAction::ReplayReceipt
+	);
+	assert_eq!(
+		AttemptState::HandoffCommitted.evaluate_after_expiry(true),
+		ExpiryAction::AwaitConsumer
+	);
+	assert_eq!(
+		AttemptState::AppliedOrObsolete.evaluate_after_expiry(true),
+		ExpiryAction::StartNewAttempt
+	);
+
+	for state in AttemptState::ALL {
+		assert_eq!(
+			state.on_reenter_generation(Some(existing)),
+			ReentryAction::Reuse(existing)
+		);
+	}
+	assert_eq!(
+		AttemptState::ReservedNeverDispatched.on_reenter_generation(None),
+		ReentryAction::MayAllocate
+	);
+	assert_eq!(
+		AttemptState::DispatchAuthorized.on_reenter_generation(None),
+		ReentryAction::Retain
+	);
+}
+
+#[test]
 fn crash_without_outcome_inquiry_escalates_to_intervention() {
 	for state in [
 		AttemptState::DispatchAuthorized,
@@ -222,6 +277,75 @@ fn crash_without_outcome_inquiry_escalates_to_intervention() {
 			Escalation::None
 		);
 	}
+}
+
+#[tokio::test]
+async fn local_fast_path_skips_leased_branch() {
+	let leased_called = AtomicU32::new(0);
+	let local = run_local_or_leased(
+		"judge_test",
+		ExecutionPlan::<&str, &str>::LocalFastPath("no_goal"),
+		|value| async move { Ok(value) },
+		|value| {
+			leased_called.fetch_add(1, Ordering::Relaxed);
+			async move { Ok(value) }
+		},
+	)
+	.await
+	.unwrap();
+	assert!(local.is_local_no_lease());
+	assert_eq!(local.into_inner(), "no_goal");
+	assert_eq!(leased_called.load(Ordering::Relaxed), 0);
+
+	let local_called = AtomicU32::new(0);
+	let leased = run_local_or_leased(
+		"judge_test",
+		ExecutionPlan::<&str, &str>::Leased("provider"),
+		|value| {
+			local_called.fetch_add(1, Ordering::Relaxed);
+			async move { Ok(value) }
+		},
+		|value| async move { Ok(value) },
+	)
+	.await
+	.unwrap();
+	assert!(!leased.is_local_no_lease());
+	assert_eq!(leased.into_inner(), "provider");
+	assert_eq!(local_called.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_absolute_deadline_recomputes_lock_timeout_and_refuses_zero_remaining() {
+	let deadline = SettlementDeadline::from_policy(DEFAULT_POLICY);
+	assert_eq!(
+		deadline.remaining_lock_timeout(),
+		Some(Duration::from_millis(150))
+	);
+
+	tokio::time::sleep(Duration::from_millis(60)).await;
+	assert_eq!(
+		deadline.remaining_lock_timeout(),
+		Some(Duration::from_millis(100))
+	);
+
+	tokio::time::sleep(Duration::from_millis(110)).await;
+	assert_eq!(
+		deadline.remaining_lock_timeout(),
+		Some(Duration::from_millis(1))
+	);
+
+	tokio::time::sleep(Duration::from_micros(29_500)).await;
+	assert_eq!(deadline.remaining_lock_timeout(), None);
+
+	tokio::time::sleep(Duration::from_millis(1)).await;
+	assert!(deadline.is_expired());
+	assert_eq!(deadline.remaining_lock_timeout(), None);
+
+	let short = SettlementDeadline::from_budget(Duration::from_millis(20));
+	assert_eq!(
+		short.remaining_lock_timeout(),
+		Some(Duration::from_millis(20))
+	);
 }
 
 #[rstest]
@@ -932,6 +1056,20 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 	);
 }
 
+#[test]
+fn a_repeated_escalation_logs_in_full_once_per_attempt() {
+	let subject = Uuid::now_v7();
+	let report = |generation| {
+		repeated_escalation(
+			"repeated_escalation_probe",
+			&sample_fence(subject, generation),
+		)
+	};
+	assert_eq!(report(1), Report::First);
+	assert_eq!(report(1), Report::Quiet);
+	assert_eq!(report(2), Report::First, "a new attempt is a new failure");
+}
+
 #[rstest]
 #[tokio::test]
 async fn an_attempt_that_ignores_its_deadline_still_ends_with_it(
@@ -975,6 +1113,97 @@ async fn an_attempt_that_ignores_its_deadline_still_ends_with_it(
 	assert!(active().is_none());
 	holder.release().await;
 	assert_eq!(table.read_row(&pool, &scope, id).await.generation, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_revocation_leaves_the_release_only_the_rest_of_the_budget() {
+	let deadlines = std::sync::Mutex::new(Vec::new());
+	let outcome = reconcile_unpaid_release(
+		"shared_budget",
+		sample_fence(Uuid::now_v7(), 1),
+		"rev".into(),
+		AttemptState::ReservedNeverDispatched,
+		OutcomeInquirySupport::Unsupported,
+		DEFAULT_POLICY,
+		|deadline| {
+			deadlines.lock().unwrap().push(deadline.deadline());
+			async {
+				tokio::time::sleep(Duration::from_millis(120)).await;
+				Ok(RevocationDecision::RevokedNeverDispatched)
+			}
+		},
+		|_, deadline| {
+			deadlines.lock().unwrap().push(deadline.deadline());
+			async { Ok(ReleaseApplyOutcome::Released) }
+		},
+	)
+	.await
+	.unwrap();
+	assert!(matches!(outcome, ReconciliationOutcome::Released { .. }));
+	let deadlines = deadlines.into_inner().unwrap();
+	assert_eq!(deadlines[0], deadlines[1]);
+
+	// A refused revocation is retried inside the same budget, and running out of it
+	// says that dispatch authority may still stand.
+	let refusals = AtomicU32::new(0);
+	let deferred = reconcile_unpaid_release(
+		"shared_budget",
+		sample_fence(Uuid::now_v7(), 1),
+		"rev".into(),
+		AttemptState::ReservedNeverDispatched,
+		OutcomeInquirySupport::Unsupported,
+		DEFAULT_POLICY,
+		|_| {
+			refusals.fetch_add(1, Ordering::Relaxed);
+			async { Err(db_error("55P03", DatabaseErrorKind::Transaction, "busy")) }
+		},
+		|_, _| async { Ok(ReleaseApplyOutcome::Released) },
+	)
+	.await
+	.unwrap();
+	assert!(refusals.load(Ordering::Relaxed) > 1);
+	assert!(matches!(
+		deferred,
+		ReconciliationOutcome::DeferredForNextSweep { revoked: false, .. }
+	));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deferred_release_is_swept_again_until_the_lease_expires() {
+	let fence = sample_fence(Uuid::now_v7(), 1);
+	let deferred = ReconciliationOutcome::DeferredForNextSweep {
+		fence: fence.clone(),
+		revocation_key: "rev".into(),
+		revoked: true,
+	};
+
+	let passes = AtomicU32::new(0);
+	let settled = reconcile_until_expiry(Duration::from_secs(30), || {
+		let first = passes.fetch_add(1, Ordering::Relaxed) == 0;
+		let outcome = if first {
+			deferred.clone()
+		} else {
+			ReconciliationOutcome::Released {
+				fence: fence.clone(),
+			}
+		};
+		async move { Ok(outcome) }
+	})
+	.await
+	.unwrap();
+	assert_eq!(settled, ReconciliationOutcome::Released { fence });
+	assert_eq!(passes.load(Ordering::Relaxed), 2);
+
+	// A row that stays busy is given up when the lease ends, not before and not later.
+	let started = tokio::time::Instant::now();
+	let busy = reconcile_until_expiry(Duration::from_secs(2), || {
+		let outcome = deferred.clone();
+		async move { Ok(outcome) }
+	})
+	.await
+	.unwrap();
+	assert_eq!(busy, deferred);
+	assert_eq!(started.elapsed(), Duration::from_millis(1_500));
 }
 
 #[tokio::test(start_paused = true)]

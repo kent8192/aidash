@@ -3,6 +3,7 @@
 //! The counts are the same on the commit before #769: a definition is decided once per
 //! transaction however many Runs of a walk name it.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::harness::Harness;
 #[allow(unused_imports)]
@@ -132,6 +133,106 @@ async fn thread_live_runs_continue_to_an_older_paused_run(
 			.unwrap()
 			.iter()
 			.any(|run| run["id"] == old.to_string() && run["control"] == "PAUSED")
+	);
+	common::cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_walk_over_two_runs_with_one_binding_decides_each_definition_once(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, first) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
+	// A second Task of the same Thread, claimed by the same Agent, so both Runs name one Binding.
+	let run = |task: Uuid| {
+		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}).to_string()
+			+ &task.to_string()
+	};
+	let _ = run;
+	let thread: Uuid = sqlx::query_scalar("SELECT thread_id FROM tasks WHERE id = $1")
+		.bind(first)
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let (status, second) = common::request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/threads/{thread}/tasks"),
+		json!({"title":"Second","description":"Same Binding","parent_id":first}),
+	)
+	.await;
+	assert_eq!(status, 200, "{second}");
+	let second: Uuid = second["id"].as_str().unwrap().parse().unwrap();
+	for task in [first, second] {
+		let (status, body) = common::request(
+			&app,
+			&token,
+			"POST",
+			&format!("/api/tasks/{task}/claim"),
+			json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+	}
+	let runs = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(runs.len(), 2);
+	let (read, reader) = (runs[0].id, runs[1].id);
+	// The second Run read the first, so reading the second walks both. The product records the
+	// delivery with the read; an undelivered read hides the Run's work (ADR 0221).
+	for statement in [
+		"INSERT INTO authorization_run_inputs (run_id, tenant, thread_id, resource_kind, resource_id, walk, created_at) \
+		 VALUES ($1, 'acme', $2, 'run', $3, 'producer', now())",
+		"INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id) \
+		 VALUES ($1, 'acme', $2, 'run', $3)",
+	] {
+		sqlx::query(statement)
+			.bind(reader)
+			.bind(thread)
+			.bind(read)
+			.execute(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+
+	let before = registry_reads(&f).await;
+	let (status, body) = common::request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/executions/{reader}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let after = registry_reads(&f).await;
+	let written: Vec<(String, i64)> = after
+		.iter()
+		.map(|(id, count)| {
+			let earlier = before
+				.iter()
+				.find(|(other, _)| other == id)
+				.map_or(0, |(_, count)| *count);
+			(id.clone(), count - earlier)
+		})
+		.filter(|(_, count)| *count > 0)
+		.collect();
+	assert!(!written.is_empty(), "the walk decided nothing");
+	assert!(
+		written.iter().all(|(_, count)| *count == 1),
+		"each definition is decided once across both Runs: {written:?}"
+	);
+	println!(
+		"WALK_DEFINITIONS={} WALK_DECISIONS={}",
+		written.len(),
+		written.iter().map(|(_, c)| c).sum::<i64>()
 	);
 	common::cleanup(f, &url, &schema).await;
 }
@@ -465,5 +566,92 @@ async fn state_decisions_stay_bounded_when_threads_and_runs_double(
 		measurements[0], measurements[1],
 		"decision counts: {measurements:?}; by action: {decision_breakdowns:?}"
 	);
+	common::cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn state_node_scope_empty_cursors_and_administrator_collections(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, _) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (status, state) = common::request(&app, &token, "GET", "/api/state", Value::Null).await;
+	assert_eq!(status, 200, "{state}");
+	let thread = &state["threads"][0];
+	let node = thread["node"].as_str().unwrap();
+	assert!(state["next_cursors"]["threads"].is_null());
+	let (status, scoped) = common::request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/state?node={node}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{scoped}");
+	assert!(
+		scoped["threads"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|row| row["node"] == node)
+	);
+	assert!(
+		scoped["events"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|row| row["node"].is_null() || row["node"] == node)
+	);
+	assert!(
+		scoped["threads"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|row| row["id"] == thread["id"])
+	);
+	let (status, absent) = common::request(
+		&app,
+		&token,
+		"GET",
+		"/api/state?node=missing-node",
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{absent}");
+	for field in [
+		"threads",
+		"tasks",
+		"runs",
+		"human_requests",
+		"conversations",
+	] {
+		assert!(
+			absent[field].as_array().unwrap().is_empty(),
+			"{field}: {absent}"
+		);
+		assert!(absent["next_cursors"][field].is_null());
+	}
+	let (status, admin) = common::request(
+		&app,
+		&common::administrator_token(&f.store.pool).await,
+		"GET",
+		"/api/state",
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{admin}");
+	for field in [
+		"threads",
+		"tasks",
+		"runs",
+		"human_requests",
+		"conversations",
+	] {
+		assert!(admin[field].as_array().unwrap().is_empty());
+		assert!(admin["next_cursors"][field].is_null());
+	}
 	common::cleanup(f, &url, &schema).await;
 }

@@ -227,6 +227,20 @@ mod tests {
 	}
 
 	#[test]
+	fn stored_summary_keeps_its_call_budget_without_the_legacy_cap() {
+		let policy = parse(serde_json::json!({
+			"version": "context-recovery/1",
+			"summary": {"call_budget": 4, "max_tokens": 128}
+		}))
+		.unwrap();
+		assert_eq!(Effective::of(Some(&policy)).summary.unwrap().call_budget, 4);
+		assert_eq!(
+			serde_json::to_value(&policy).unwrap()["summary"],
+			serde_json::json!({"call_budget":4})
+		);
+	}
+
+	#[test]
 	fn pinned_summary_provenance_survives_round_trip() {
 		for (summary, scope) in [
 			(serde_json::json!({}), SummaryScope::UntilAccepted),
@@ -243,5 +257,13 @@ mod tests {
 			Effective::of(None).summary_scope,
 			SummaryScope::UntilAccepted
 		);
+	}
+
+	#[test]
+	fn absent_policy_enables_recovery_and_summary() {
+		let effective = Effective::of(None);
+		assert_eq!(effective.version, RECOVERY_V1);
+		assert_eq!(effective.overflow_retries, 2);
+		assert!(effective.summary.is_some());
 	}
 }

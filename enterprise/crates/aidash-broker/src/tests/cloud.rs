@@ -562,6 +562,44 @@ async fn worker_distinguishes_the_broker_body_limit_and_delivers_only_the_reduce
 }
 
 #[tokio::test]
+async fn transient_signing_failure_is_external_and_recovers_before_any_broker_call() {
+	let c = Cloud::new(false).await;
+	let provider = aidash_integrations::inference::provider(
+		clients(reqwest::Client::new()),
+		c.config(),
+		c.access.clone(),
+		c.context.clone(),
+	)
+	.unwrap();
+	c.signer.unavailable.store(true, Ordering::SeqCst);
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, Cloud::request(), &NoProgress).await,
+		))
+		.await
+		.unwrap_err();
+	assert!(matches!(error, aidash_application::Error::Upstream(_)));
+	assert_eq!(error.to_string(), "Capability Token signing unavailable");
+	assert_eq!(c.signer.claims.lock().unwrap().len(), 1);
+	assert_eq!(c.broker_calls.load(Ordering::SeqCst), 0);
+	assert_eq!(c.fixture.source.reads.load(Ordering::SeqCst), 0);
+	c.signer.unavailable.store(false, Ordering::SeqCst);
+	assert_eq!(
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, Cloud::request(), &NoProgress).await
+		))
+		.await
+		.unwrap()
+		.text,
+		"ok"
+	);
+	assert_eq!(c.signer.claims.lock().unwrap().len(), 2);
+	assert_eq!(c.broker_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn cloud_mint_routes_chat_media_discovery_embeddings_and_early_streaming() {
 	let c = Cloud::new(false).await;
 	let client = reqwest::Client::new();
@@ -1004,6 +1042,120 @@ async fn cloud_responses_resend_the_reasoning_of_earlier_turns(#[case] item: Val
 	let input = received[0]["input"].as_array().unwrap();
 	let at = input.iter().position(|sent| *sent == item).unwrap();
 	assert_eq!(input[at + 1]["type"], "function_call");
+}
+
+/// ADR 0251: one step of a Run over the Responses API, with a marked Stable
+/// Prefix and an audio attachment, passes the adapter, the issuer and the
+/// Broker, and the Provider receives exactly what the adapter encoded.
+#[tokio::test]
+async fn cloud_responses_deliver_signed_breakpoints_and_audio() {
+	use aidash_domain::{
+		context::{Context as RunContext, ContextEvent},
+		projection::native::native_context,
+		provider::{ContentPart, InputFormat, ModelContext, ToolCall},
+	};
+
+	// Arrange
+	let c = Cloud::new(false).await;
+	let provider = c.responses_provider("audio", "wav");
+	let mut run = RunContext::default();
+	for (epoch, id) in [(1, "call-1"), (2, "call-2")] {
+		run.push(ContextEvent::Assistant {
+			epoch,
+			calls: vec![id.into()],
+			text: String::new(),
+			provider_activity: vec![],
+			reasoning: None,
+		});
+		run.push(ContextEvent::Tool {
+			call: ToolCall {
+				id: id.into(),
+				name: "file_read".into(),
+				arguments: json!({}),
+			},
+			result: json!({"status":"completed"}),
+			media: None,
+		});
+	}
+	let step = |cache_breakpoints| aidash_domain::provider::ModelRequest {
+		context: ModelContext::Native(native_context(&run, &Value::Null)),
+		content_parts: vec![ContentPart::Audio {
+			format: "wav".into(),
+			bytes: b"RIFF0000WAVE".to_vec(),
+		}],
+		input_format: InputFormat::Responses,
+		cache_breakpoints,
+		..Cloud::request()
+	};
+
+	// Act
+	for cache_breakpoints in [true, false] {
+		assert_eq!(
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					provider
+						.infer(outside, step(cache_breakpoints), &NoProgress)
+						.await
+				}
+			))
+			.await
+			.unwrap()
+			.text,
+			"ok"
+		);
+	}
+
+	// Assert: the token signs breakpoints for the marked call only.
+	let signed: Vec<bool> = c
+		.signer
+		.claims
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|claims| claims.ops == [Operation::Chat])
+		.map(|claims| claims.cache_breakpoints)
+		.collect();
+	assert_eq!(signed, [true, false]);
+	let received = c.fixture.provider.responses.lock().unwrap();
+	let [marked, plain] = received.as_slice() else {
+		panic!("one Provider call per step: {received:?}");
+	};
+	let outputs = |body: &Value| -> Vec<Value> {
+		body["input"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|item| item["type"] == "function_call_output")
+			.map(|item| item["output"].clone())
+			.collect()
+	};
+	let marker = json!({"mode":"explicit"});
+	assert_eq!(
+		marked["input"][0]["content"][0]["prompt_cache_breakpoint"],
+		marker
+	);
+	let results = outputs(marked);
+	assert_eq!(results.len(), 2);
+	// Both the previous step's end and this one's are marked on a GPT route.
+	for result in &results {
+		assert_eq!(result[0]["prompt_cache_breakpoint"], marker);
+	}
+	assert_eq!(
+		marked
+			.to_string()
+			.matches("prompt_cache_breakpoint")
+			.count(),
+		3
+	);
+	assert!(!plain.to_string().contains("prompt_cache_breakpoint"));
+	assert!(outputs(plain).iter().all(Value::is_string));
+	for body in [marked, plain] {
+		assert_eq!(body["prompt_cache_options"], marker);
+		assert!(body.to_string().contains(
+			r#"{"input_audio":{"data":"UklGRjAwMDBXQVZF","format":"wav"},"type":"input_audio"}"#
+		));
+	}
 }
 
 /// Closing Extraction sends the last request of a finished Run again with one
@@ -1515,6 +1667,44 @@ async fn an_independent_observer_mints_and_relays_its_exact_decision_attempt() {
 			.iter()
 			.all(|line| !line.contains(CANARY))
 	);
+}
+
+#[tokio::test]
+async fn reference_maintenance_mints_only_the_embedding_operation() {
+	let c = Cloud::new(false).await;
+	let id = c.context.provider_credential_id.unwrap();
+	*c.repo.bindings.lock().unwrap() = vec![Binding {
+		tenant: "tenant-a".into(),
+		provider: Provider::Openrouter,
+		provider_credential_id: Some(id),
+		revision: 1,
+	}];
+	let mut context = c.scoped(CallOperation::Embeddings);
+	context.run = None;
+	context.maintenance = Some(MaintenancePurpose::ReferenceIndexing);
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			c.access
+				.resolve(
+					outside,
+					&context,
+					Provider::Openrouter.base_url(),
+					&AccessSource::Tenant {
+						provider: "openrouter".into(),
+					},
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
+	let claim = c.signer.claims.lock().unwrap().last().unwrap().clone();
+	assert_eq!(
+		serde_json::to_value(claim.sub).unwrap(),
+		json!({"maintenance":"reference_indexing","tenant":"tenant-a"})
+	);
+	assert_eq!(claim.ops, vec![aidash_capability::Operation::Embeddings]);
 }
 
 #[tokio::test]

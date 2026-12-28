@@ -215,6 +215,105 @@ fn inv01_crash_between_provider_response_and_receipt_prevents_auto_resend_and_re
 }
 
 #[test]
+fn ambiguous_hold_reconciles_only_confirmed_outcomes_for_the_held_attempt() {
+	let policy = JudgmentPolicy::standalone();
+	let key = standalone_key(Uuid::from_u128(7), 1, 1, "v1");
+	let mut budget = NotYetBudget::standalone(GoalRevision(1));
+	let awaiting = GoalJudgmentMachine::transition(
+		policy,
+		&GoalJudgmentMachine::start(key.clone()),
+		&mut budget,
+		ready_evidence("v1", "p1"),
+	);
+	let mut observe = |state: &JudgmentState, obs| {
+		GoalJudgmentMachine::transition(
+			policy,
+			state,
+			&mut budget,
+			JudgmentEvent::SettlementObserved(key.clone(), obs),
+		)
+	};
+	let held = observe(
+		&awaiting.state,
+		SettlementObservation::InFlightUnknown { attempt_index: 0 },
+	)
+	.state;
+	for stale in [
+		SettlementObservation::NotStarted,
+		SettlementObservation::InFlightUnknown { attempt_index: 0 },
+		SettlementObservation::MalformedResponse {
+			attempt_index: 1,
+			parse_attempts: 2,
+			detail: "unrelated".into(),
+		},
+	] {
+		let ignored = observe(&held, stale);
+		assert_eq!(ignored.state, held);
+		assert_eq!(ignored.decision, JudgmentDecision::NoOp);
+	}
+	let malformed = SettlementObservation::MalformedResponse {
+		attempt_index: 0,
+		parse_attempts: 1,
+		detail: "missing JSON".into(),
+	};
+	let retry = observe(&held, malformed.clone());
+	assert!(matches!(
+		retry.decision,
+		JudgmentDecision::RetryParse {
+			next_attempt_index: 1,
+			..
+		}
+	));
+	assert_eq!(
+		observe(&retry.state, malformed).decision,
+		JudgmentDecision::NoOp
+	);
+	assert_eq!(
+		observe(&retry.state, SettlementObservation::NotStarted).decision,
+		JudgmentDecision::NoOp
+	);
+	let provider = |kind| SettlementObservation::ProviderFailure {
+		attempt_index: 0,
+		kind,
+		retryable: true,
+	};
+	assert!(matches!(
+		observe(&held, provider(ProviderFailureKind::Outage)).decision,
+		JudgmentDecision::RetryProviderFailure {
+			next_attempt_index: 1,
+			..
+		}
+	));
+	assert!(matches!(
+		observe(&held, provider(ProviderFailureKind::Refused)).decision,
+		JudgmentDecision::Settle {
+			outcome: TerminalJudgment::Failed { .. },
+			..
+		}
+	));
+	assert!(matches!(
+		observe(
+			&held,
+			SettlementObservation::ContextOverflow { attempt_index: 0 }
+		)
+		.decision,
+		JudgmentDecision::EnterHold {
+			cause: HoldCause::ContextOverflow,
+			..
+		}
+	));
+	assert!(matches!(
+		observe(
+			&held,
+			SettlementObservation::VerdictRecorded(recorded(Verdict::Met, "ok", &key, 0))
+		)
+		.decision,
+		JudgmentDecision::RecheckEvidence { .. }
+	));
+	assert_eq!(budget.total(), 0);
+}
+
+#[test]
 fn operation_recovery_and_hold_preserve_the_physical_retry_index() {
 	let key = standalone_key(Uuid::from_u128(8), 1, 1, "v1");
 	let mut budget = NotYetBudget::standalone(GoalRevision(1));
@@ -373,6 +472,69 @@ fn delayed_settlement_results_cannot_dispatch_or_retry_another_epoch() {
 			next_attempt_index: 0
 		}
 	);
+	assert_eq!(budget.total(), 0);
+}
+
+#[test]
+fn inv02_crash_after_first_malformed_json_retries_parse_once_then_fails_judgment() {
+	let key = standalone_key(Uuid::from_u128(20), 1, 1, "v1");
+	let mut budget = NotYetBudget::standalone(GoalRevision(1));
+	let start = GoalJudgmentMachine::start(key.clone());
+	let awaiting = GoalJudgmentMachine::transition(
+		JudgmentPolicy::standalone(),
+		&start,
+		&mut budget,
+		ready_evidence("v1", "p1"),
+	)
+	.state;
+
+	// Crash recovery after attempt 0's malformed JSON settled permits exactly one retry.
+	let first = GoalJudgmentMachine::transition(
+		JudgmentPolicy::standalone(),
+		&awaiting,
+		&mut budget,
+		JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::MalformedResponse {
+				attempt_index: 0,
+				parse_attempts: 1,
+				detail: "truncated json".into(),
+			},
+		),
+	);
+	assert_eq!(
+		first.decision,
+		JudgmentDecision::RetryParse {
+			next_attempt_index: 1,
+			detail: "truncated json".into(),
+		}
+	);
+	assert!(matches!(
+		first.state,
+		JudgmentState::AwaitingSettlement { .. }
+	));
+
+	// Second malformed response exhausts max_parse_attempts = 2 and fails the judgment.
+	let second = GoalJudgmentMachine::transition(
+		JudgmentPolicy::standalone(),
+		&first.state,
+		&mut budget,
+		JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::MalformedResponse {
+				attempt_index: 1,
+				parse_attempts: 2,
+				detail: "still not json".into(),
+			},
+		),
+	);
+	assert!(matches!(
+		second.decision,
+		JudgmentDecision::Settle {
+			outcome: TerminalJudgment::Failed { .. },
+			..
+		}
+	));
 	assert_eq!(budget.total(), 0);
 }
 
@@ -1795,6 +1957,23 @@ proptest! {
 				}
 			}
 		}
+	}
+}
+
+#[test]
+fn nested_evidence_round_trips() {
+	for observation in [
+		EvidenceObservation::PrerequisiteInProgress(EvidencePrerequisiteRef::PodTeardown {
+			participant_task_id: Uuid::from_u128(7),
+			generation: 2,
+		}),
+		EvidenceObservation::Unverifiable(UnverifiableCause::ContextOverflow),
+	] {
+		let encoded = serde_json::to_string(&observation).unwrap();
+		assert_eq!(
+			serde_json::from_str::<EvidenceObservation>(&encoded).unwrap(),
+			observation
+		);
 	}
 }
 

@@ -464,6 +464,26 @@ async fn a_long_delegation_chain_is_admitted() {
 	assert!(s.claim_args.is_some());
 }
 #[tokio::test]
+async fn persisted_agent_configuration_errors_keep_the_json_error_kind() {
+	let mut s = Scope::new();
+	s.entry.config = json!({"model":false});
+	assert!(matches!(
+		admit(&mut s, Uuid::from_u128(1), None, &agent(), false).await,
+		Err(Error::Json(_))
+	));
+	assert!(s.claim_args.is_none());
+}
+#[tokio::test]
+async fn wrong_catalog_kind_keeps_the_existing_invalid_executor_error() {
+	let mut s = Scope::new();
+	s.entry.kind = "tool".into();
+	let e = admit(&mut s, Uuid::from_u128(1), None, &agent(), false)
+		.await
+		.unwrap_err();
+	assert!(matches!(e,Error::Invalid(ref m) if m=="executor must be an agent"));
+	assert!(!s.calls.contains(&"pinned".into()));
+}
+#[tokio::test]
 async fn local_delegation_is_audited_only_after_admission_and_grant_binding() {
 	let mut s = Scope::new();
 	let d = delegate(&mut s, Uuid::from_u128(1), &agent())

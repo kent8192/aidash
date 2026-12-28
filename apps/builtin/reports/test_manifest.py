@@ -353,6 +353,178 @@ class ReportsManifestTest(unittest.TestCase):
         bad_tmpl_path["duty_templates"][0]["path"] = "duty_templates/does_not_exist.json"
         self.assertTrue(any("missing" in e for e in validate_app_manifest(bad_tmpl_path, APP_DIR)))
 
+    def test_manifest_identity_and_effects(self) -> None:
+        self.assertEqual(self.manifest["schema_version"], 1)
+        self.assertEqual(self.manifest["id"], "aidash.reports")
+        self.assertEqual(self.manifest["version"], "1.0.0")
+        self.assertEqual(self.manifest["source"], "builtin")
+        self.assertEqual(self.manifest["entry"], "server.ts")
+        self.assertEqual(self.manifest["static_dir"], "static")
+
+        expected_effects = [
+            "records:read",
+            "records:write",
+            "aidash:tasks",
+            "aidash:runs",
+            "aidash:people",
+            "aidash:duties",
+            "aidash:decisions",
+            "aidash:spend",
+            "aidash:settings",
+            "notify",
+            "events:emit",
+        ]
+        self.assertEqual(self.manifest["declared_effects"], expected_effects)
+
+    def test_no_graphql_files_in_package(self) -> None:
+        graphql_files = [
+            p.relative_to(APP_DIR)
+            for p in APP_DIR.rglob("*")
+            if p.suffix.lower() in {".graphql", ".gql", ".graphqls"}
+        ]
+        self.assertEqual(graphql_files, [])
+
+    def test_bundled_tools_policy(self) -> None:
+        tools = {t["name"]: t for t in self.manifest["bundled_tools"]}
+        self.assertEqual(set(tools.keys()), {"report-router", "report-clock", "measure-throughput"})
+        self.assertEqual(tools["report-router"]["runtime"], "deno")
+        self.assertEqual(tools["measure-throughput"]["runtime"], "python")
+        self.assertEqual(tools["report-clock"]["runtime"], "deno")
+        # Both write Records themselves, so that the server records their version.
+        for name in ("report-router", "measure-throughput"):
+            self.assertIn("records:write", tools[name]["declared_effects"])
+        self.assertIn("notify", tools["report-router"]["declared_effects"])
+        self.assertNotIn("notify", tools["measure-throughput"]["declared_effects"])
+        self.assertEqual(tools["report-clock"]["declared_effects"], [])
+
+        # A call without its effect is refused only when a Duty fires.
+        calls = {"notify": "notify", "emitEvent": "events:emit", "cancelEvent": "events:emit"}
+        for name, tool in tools.items():
+            source = (APP_DIR / tool["entry"]).read_text(encoding="utf-8")
+            for call, effect in calls.items():
+                if re.search(rf"\b{call}\(\w+: \$", source):
+                    with self.subTest(tool=name, call=call):
+                        self.assertIn(effect, tool["declared_effects"])
+
+        for name, tool in tools.items():
+            with self.subTest(tool=name):
+                self.assertEqual(set(tool.keys()) | {"data_flows"}, BUNDLED_TOOL_FIELDS)
+                self.assertTrue((APP_DIR / tool["entry"]).is_file())
+                for eff in tool["declared_effects"]:
+                    self.assertTrue(is_valid_declared_effect(eff), eff)
+
+    def test_data_leaves_a_node_only_for_what_reports_writes(self) -> None:
+        flows = {t["name"]: t.get("data_flows", []) for t in self.manifest["bundled_tools"]}
+        self.assertEqual(
+            {name: [(f["to"], f.get("coverage", "visible")) for f in found] for name, found in flows.items()},
+            {
+                "report-router": [
+                    ("bell", "visible"),
+                    ("collection:follow", "visible"),
+                    ("topic:reports.follow.*", "visible"),
+                ],
+                "report-clock": [],
+                "measure-throughput": [("collection:measurement", "complete")],
+            },
+        )
+        # The Router reads one Report for all three, so each names all of it.
+        router = [set(f["read"]) for f in flows["report-router"]]
+        tool = next(t for t in self.manifest["bundled_tools"] if t["name"] == "report-router")
+        reads = {e for e in tool["declared_effects"] if e.startswith("aidash:") or e == "records:read"}
+        self.assertEqual(router, [reads] * 3)
+
+    def test_duty_templates_refs_and_files(self) -> None:
+        refs = {t["id"]: t for t in self.manifest["duty_templates"]}
+        self.assertEqual(set(refs.keys()), {"reports.measurement", "reports.follow"})
+
+        self.assertEqual(refs["reports.measurement"]["version"], "1.0.0")
+        self.assertEqual(refs["reports.follow"]["version"], "1.0.0")
+
+        meas_path = APP_DIR / refs["reports.measurement"]["path"]
+        follow_path = APP_DIR / refs["reports.follow"]["path"]
+        self.assertTrue(meas_path.is_file())
+        self.assertTrue(follow_path.is_file())
+
+        # Whether they make a Duty is `the_reports_templates_make_their_duties` in
+        # aidash-domain; here is what the Issue decided about them.
+        meas = json.loads(meas_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            meas["duty"]["watcher"]["cron"],
+            {"expression": "0 3 * * *", "time_zone": "${time_zone}"},
+        )
+        self.assertEqual(meas["duty"]["watcher"]["every_seconds"], 15 * 60)
+        tool = next(t for t in self.manifest["bundled_tools"] if t["name"] == "measure-throughput")
+        for name in tool["input_schema"]["required"]:
+            self.assertIn(f'"{name}":', meas["duty"]["watcher"]["script"]["source"])
+
+        follow = json.loads(follow_path.read_text(encoding="utf-8"))
+        self.assertEqual(follow["duty"]["router_tool"], "${tool:report-router}")
+        self.assertEqual(follow["duty"]["watcher_tool"], "${tool:report-clock}")
+        self.assertEqual(follow["duty"]["watcher"], {"every_seconds": 24 * 60 * 60})
+        # A time Trigger would start an Agent Task instead of the Router.
+        self.assertNotIn("trigger", follow["duty"])
+        self.assertNotIn("trigger", meas["duty"])
+        delivery = next(t["trigger"] for t in follow["triggers"] if t["trigger"]["kind"] == "topic")
+        self.assertIs(delivery["allow_own_events"], True)
+
+    def test_cdn_dependencies_and_static_shell(self) -> None:
+        deps = self.manifest["cdn_dependencies"]
+        self.assertEqual({d["name"] for d in deps}, {"htmx.org", "htmx-ext-sse"})
+        html = INDEX_HTML_PATH.read_text(encoding="utf-8")
+
+        for dep in deps:
+            self.assertIn(dep["url"], html)
+            self.assertIn(dep["integrity"], html)
+
+        self.assertIn('href="/_aidash/theme.css"', html)
+        self.assertIn('src="/_aidash/bridge.js"', html)
+        # The gateway's bridge, HTML and CSS do what a script of its own did.
+        self.assertEqual(list((APP_DIR / "static").glob("*.js")), [])
+        self.assertIn('hx-ext="sse"', html)
+        self.assertIn('sse-connect="/_aidash/events"', html)
+        self.assertIsNone(INLINE_HANDLER_RE.search(html))
+
+        css = STYLES_CSS_PATH.read_text(encoding="utf-8")
+        for token in ("--background", "--foreground", "--surface", "--primary", "--border", "--b1", "--p"):
+            self.assertIn(token, css)
+        self.assertIn('[data-theme="light"]', css)
+        self.assertIn('[data-theme="dark"]', css)
+
+    def test_settings_schema_defaults_and_bounds(self) -> None:
+        props = self.schema["properties"]
+        self.assertEqual(props["limits"]["properties"]["tenant_kgi"]["default"], 3)
+        self.assertEqual(props["limits"]["properties"]["node_kgi"]["default"], 3)
+        self.assertEqual(props["limits"]["properties"]["duty_kpi"]["default"], 3)
+        self.assertEqual(props["measurement_retention_months"]["default"], 13)
+
+        self.assertEqual(
+            validate_against_schema(
+                {
+                    "limits": {"tenant_kgi": 1, "node_kgi": 10, "duty_kpi": 3},
+                    "measurement_retention_months": 60,
+                    "default_follow_rules": {
+                        "tenant_kgis": True,
+                        "administered_node_kgis": True,
+                        "requested_duties": False,
+                        "default_batch_minutes": 60,
+                        "default_pace_threshold_ratio": 0.2,
+                    },
+                },
+                self.schema,
+            ),
+            [],
+        )
+        for bad in (
+            {"limits": {"tenant_kgi": 0}},
+            {"limits": {"node_kgi": 11}},
+            {"limits": {"duty_kpi": 12}},
+            {"measurement_retention_months": 0},
+            {"measurement_retention_months": 61},
+            {"unknown": True},
+        ):
+            with self.subTest(bad=bad):
+                self.assertNotEqual(validate_against_schema(bad, self.schema), [])
+
 
 if __name__ == "__main__":
     unittest.main()

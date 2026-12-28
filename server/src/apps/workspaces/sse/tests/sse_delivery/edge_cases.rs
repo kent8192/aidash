@@ -1,7 +1,133 @@
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::query::Expr;
 use sha2::{Digest, Sha256};
+
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audited_frames_allocate_sequences_only_after_serialization_lock(
+	#[future(awt)]
+	#[from(sse_fixture)]
+	#[with(Duration::from_secs(60), Duration::from_secs(30), 128)]
+	root: Arc<Fixture>,
+) {
+	let fixture = root;
+	let ws = fixture.threads[0];
+	let event = fixture.emit(ws, 1).await;
+	let mut barrier = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::advisory_xact(
+		barrier.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryAuthorizationDecision,
+		aidash_server::database::lock_order::LockKey::Text("acme".into()),
+		vec![
+			Expr::value(71_003_202_i64).into(),
+			reinhardt::query::SimpleExpr::FunctionCall(
+				reinhardt::query::IntoIden::into_iden("hashtext"),
+				vec![Expr::value("acme").into()],
+			),
+		],
+	)
+	.await
+	.unwrap();
+	let sequence_sql = Query::select()
+		.columns([Alias::new("last_value"), Alias::new("is_called")])
+		.from(Alias::new("authorization_decisions_sequence_seq"))
+		.to_string(PostgresQueryBuilder);
+	let before: (i64, bool) = sqlx::query_as(&sequence_sql)
+		.fetch_one(fixture.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	// The first nextval returns last_value itself on an unused sequence.
+	let first_sequence = before.0 + i64::from(before.1);
+	let mut observers = Vec::new();
+	for _ in 0..2 {
+		let mut response = fixture.open(event.sequence - 1, Some(ws), None).await;
+		assert_eq!(response.status, 200);
+		observers.push(tokio::spawn(async move {
+			let mut frames = response.take_stream_body().unwrap().boxed();
+			frame(&mut frames).await
+		}));
+	}
+	tokio::time::timeout(Duration::from_secs(3), async {
+		loop {
+			let waiting: i64 = sqlx::query_scalar(
+				&Query::select()
+					.expr(Expr::cust("COUNT(*)"))
+					.from(Alias::new("pg_locks"))
+					.inner_join(
+						Alias::new("pg_stat_activity"),
+						Expr::col((Alias::new("pg_locks"), Alias::new("pid")))
+							.equals((Alias::new("pg_stat_activity"), Alias::new("pid"))),
+					)
+					// A transaction appends its label after `|` (#1847).
+					.and_where(Expr::cust_with_values(
+						"split_part(application_name, '|', 1) = ?",
+						[fixture.schema.clone()],
+					))
+					.and_where(Expr::col(Alias::new("locktype")).eq("advisory"))
+					.and_where(Expr::col(Alias::new("classid")).eq(71003202))
+					.and_where(
+						Expr::col(Alias::new("granted")).eq(reinhardt::query::Expr::value(false)),
+					)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_one(fixture.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+			if waiting == 2 {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("both per-frame audits must wait for serialization");
+	let blocked: (i64, bool) = sqlx::query_as(&sequence_sql)
+		.fetch_one(fixture.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(
+		blocked, before,
+		"waiting audits cannot allocate sequence IDs"
+	);
+	assert!(observers.iter().all(|task| !task.is_finished()));
+	barrier.commit().await.unwrap();
+	for observer in observers {
+		assert_eq!(
+			observer.await.unwrap(),
+			(
+				event.sequence,
+				event.cloud_event(fixture.f.config.deployment.as_str())
+			)
+		);
+	}
+	let audits: Vec<(i64, String)> = sqlx::query_as(
+		&Query::select()
+			.columns([Alias::new("sequence"), Alias::new("action")])
+			.from(Alias::new("authorization_decisions"))
+			.and_where(Expr::col(Alias::new("sequence")).gte(first_sequence))
+			.order_by(Alias::new("sequence"), reinhardt::query::Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(fixture.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		audits,
+		[
+			"thread.read",
+			"thread.events",
+			"thread.read",
+			"thread.events"
+		]
+		.into_iter()
+		.enumerate()
+		.map(|(n, action)| (first_sequence + n as i64, action.to_owned()))
+		.collect::<Vec<_>>()
+	);
+	fixture.finish().await;
+}
 
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -64,6 +190,166 @@ async fn buffered_resource_revocation_filters_without_rewinding(
 		);
 	}
 	drop(stream);
+	fixture.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_flood_preserves_fallback_and_idle_revocation(
+	#[from(sse_fixture)]
+	#[with(Duration::from_millis(500), Duration::from_secs(30), 128)]
+	root: SseFuture,
+
+	#[future(awt)]
+	#[from(sse_subscription)]
+	#[with(root.clone())]
+	subscription: SseSubscription,
+) {
+	let fixture = root.await;
+	let (stop, subscriber) = subscription;
+	let mut selected = fixture.stream(-1, Some(fixture.threads[0]), None).await;
+	let mut unrelated = fixture.stream(-1, Some(fixture.threads[1]), None).await;
+	until(|| fixture.service.snapshot().query_causes[0] == 4).await;
+	let first = fixture.emit(fixture.threads[0], 1).await;
+	let missed = fixture.emit(fixture.threads[1], 2).await;
+	let nats = aidash_integrations::nats::connection::connect(&fixture.f.config.nats_url)
+		.await
+		.unwrap();
+	let subject = format!(
+		"aidash.{}.events",
+		fixture
+			.f
+			.config
+			.deployment
+			.as_str()
+			.trim_start_matches("aidash://")
+	);
+	let payload = first
+		.cloud_event(fixture.f.config.deployment.as_str())
+		.to_string();
+	let (end, mut ending) = tokio::sync::watch::channel(false);
+	let flood = tokio::spawn(async move {
+		let mut ticks = tokio::time::interval(Duration::from_millis(5));
+		loop {
+			tokio::select! {
+				_ = ending.changed() => break,
+				_ = ticks.tick() => {
+					for _ in 0..16 {
+						nats.publish(subject.clone(), payload.clone().into()).await.unwrap();
+					}
+					nats.flush().await.unwrap();
+				}
+			}
+		}
+	});
+	assert_eq!(frame(&mut selected).await.0, first.sequence);
+	assert_eq!(frame(&mut unrelated).await.0, missed.sequence);
+	let audit_sql = Query::select()
+		.expr(Expr::cust("COUNT(*)"))
+		.from(Alias::new("authorization_decisions"))
+		.to_string(PostgresQueryBuilder);
+	let audit_before: i64 = sqlx::query_scalar(&audit_sql)
+		.fetch_one(fixture.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	until(|| fixture.service.snapshot().query_causes[3] >= 4).await;
+	let audit_after: i64 = sqlx::query_scalar(&audit_sql)
+		.fetch_one(fixture.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(
+		audit_after, audit_before,
+		"empty notification/fallback/authority checks do not append decisions"
+	);
+	let before = fixture.service.snapshot();
+	assert!(before.notifications >= 100);
+	assert_eq!(before.registered_scopes, 2);
+	// Prove that authority monitoring progresses while notifications continue.
+	// After revocation, a reader may detect denial and close the stream before
+	// the next monitor tick, so that tick is not a condition of safe closure.
+	until(|| fixture.service.snapshot().authority_checks > before.authority_checks).await;
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: fixture.f.store.control_pool.clone(),
+		}
+		.revoke_credential(outside, "acme", fixture.credential)
+		.await
+	})
+	.await
+	.unwrap();
+	// Neither body is polled while notifications continue. Revocation must
+	// close both connections and remove registrations independently.
+	until(|| fixture.service.snapshot().registered_scopes == 0).await;
+	end.send_replace(true);
+	flood.await.unwrap();
+	stop.send_replace(true);
+	subscriber.await.unwrap();
+	drop((selected, unrelated));
+	fixture.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notification_during_initial_authority_read_is_retained(
+	#[from(sse_fixture)]
+	#[with(Duration::from_secs(60), Duration::from_secs(30), 128)]
+	root: SseFuture,
+
+	#[future(awt)]
+	#[from(sse_subscription)]
+	#[with(root.clone())]
+	subscription: SseSubscription,
+) {
+	let fixture = root.await;
+	let (stop, subscriber) = subscription;
+	let ws = fixture.threads[0];
+	let before = fixture.emit(ws, 1).await;
+	let mut ownership = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::query_all(
+		ownership.as_mut(),
+		aidash_server::database::lock_order::LockResource::AuthorizationThreads,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("thread_id"))
+			.from(Alias::new("authorization_threads"))
+			.to_owned(),
+		None,
+		None,
+	)
+	.await
+	.unwrap();
+	// Initial liveness uses a read-only snapshot, but the canonical page reader
+	// cannot pass the real ownership lease until this transaction releases it.
+	let mut response = fixture.open(before.sequence, Some(ws), None).await;
+	assert_eq!(response.status, 200);
+	until(|| fixture.service.snapshot().registered_scopes == 1).await;
+	let event = fixture.emit(ws, 2).await;
+	let nats = aidash_integrations::nats::connection::connect(&fixture.f.config.nats_url)
+		.await
+		.unwrap();
+	hint(
+		&nats,
+		&fixture.f,
+		event.cloud_event(fixture.f.config.deployment.as_str()),
+	)
+	.await;
+	until(|| fixture.service.snapshot().notifications == 1).await;
+	assert_eq!(fixture.service.snapshot().event_queries, 0);
+	ownership.rollback().await.unwrap();
+	let mut frames = response.take_stream_body().unwrap().boxed();
+	assert_eq!(
+		frame(&mut frames).await,
+		(
+			event.sequence,
+			event.cloud_event(fixture.f.config.deployment.as_str())
+		)
+	);
+	assert_eq!(fixture.service.snapshot().query_causes[3], 0);
+	stop.send_replace(true);
+	subscriber.await.unwrap();
+	drop(frames);
 	fixture.finish().await;
 }
 

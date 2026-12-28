@@ -94,6 +94,25 @@ fn skills_are_not_searched_for_below_one_directory_level() {
 }
 
 #[test]
+fn a_deeper_skill_file_belongs_to_the_skill_above_it() {
+	let plugin = plugin_with(vec![
+		skill("alpha"),
+		file(
+			"skills/alpha/nested/SKILL.md",
+			&skill_md("nested", "Not loaded."),
+		),
+	]);
+	assert_eq!(plugin.findings, []);
+	assert_eq!(plugin.skills.len(), 1);
+	let paths: Vec<_> = plugin.skills[0]
+		.files
+		.iter()
+		.map(|f| f.path.as_str())
+		.collect();
+	assert_eq!(paths, ["nested/SKILL.md"]);
+}
+
+#[test]
 fn files_of_other_skills_are_not_mixed_in() {
 	let plugin = plugin_with(vec![
 		skill("alpha"),
@@ -152,6 +171,62 @@ fn a_skill_name_follows_the_agent_skills_pattern(#[case] name: &str) {
 }
 
 #[test]
+fn the_longest_valid_name_loads() {
+	let name = "a".repeat(64);
+	let plugin = plugin_with(vec![skill(&name)]);
+	assert_eq!(plugin.skills[0].name, name);
+}
+
+#[rstest]
+#[case::missing_opening("name: alpha\ndescription: d\n---\nBody")]
+#[case::missing_closing("---\nname: alpha\ndescription: d\nBody")]
+#[case::empty_file("")]
+#[case::only_body("# Alpha\n")]
+fn a_skill_needs_frontmatter(#[case] text: &str) {
+	assert_skipped(
+		vec![file("skills/alpha/SKILL.md", text)],
+		Reason::SkillInvalid,
+	);
+}
+
+#[test]
+fn a_skill_that_is_not_utf8_is_skipped() {
+	let files = vec![PluginFile {
+		path: "skills/alpha/SKILL.md".into(),
+		bytes: b"---\nname: alpha\ndescription: d\n---\n\xff".to_vec(),
+	}];
+	assert_skipped(files, Reason::SkillInvalid);
+}
+
+#[test]
+fn description_and_compatibility_are_counted_in_characters() {
+	let kana = "あ";
+	let frontmatter = format!(
+		"name: alpha\ndescription: {}\ncompatibility: {}",
+		kana.repeat(1024),
+		kana.repeat(500)
+	);
+	let plugin = plugin_with(vec![skill_with(&frontmatter)]);
+	assert_eq!(plugin.skills[0].description.chars().count(), 1024);
+
+	let too_long = format!("name: alpha\ndescription: {}", "a".repeat(1025));
+	assert_skipped(vec![skill_with(&too_long)], Reason::SkillInvalid);
+	let too_long = format!(
+		"name: alpha\ndescription: d\ncompatibility: {}",
+		"a".repeat(501)
+	);
+	assert_skipped(vec![skill_with(&too_long)], Reason::SkillInvalid);
+}
+
+#[test]
+fn crlf_frontmatter_loads_and_the_text_is_kept_as_written() {
+	let text = "---\r\nname: alpha\r\ndescription: Works.\r\n---\r\n\r\nBody\r\n";
+	let plugin = plugin_with(vec![file("skills/alpha/SKILL.md", text)]);
+	assert_eq!(plugin.skills[0].description, "Works.");
+	assert_eq!(plugin.skills[0].instructions, text);
+}
+
+#[test]
 fn text_stays_text_and_anything_else_is_base64() {
 	let mut files = vec![
 		skill("alpha"),
@@ -184,6 +259,38 @@ fn text_stays_text_and_anything_else_is_base64() {
 	);
 }
 
+#[test]
+fn large_skill_packages_load_with_all_files_and_instructions() {
+	let text = format!(
+		"---\nname: alpha\ndescription: d\n---\n{}",
+		"x".repeat(65_536)
+	);
+	let mut files = vec![file("skills/alpha/SKILL.md", &text)];
+	files.extend((0..64).map(|n| file(&format!("skills/alpha/f{n}.txt"), &"x".repeat(4_096))));
+	let plugin = plugin_with(files);
+	assert!(plugin.findings.is_empty());
+	assert_eq!(plugin.skills[0].instructions, text);
+	assert_eq!(plugin.skills[0].files.len(), 64);
+}
+
+#[test]
+fn nul_in_skill_md_is_invalid() {
+	let text = "---\nname: alpha\ndescription: d\n---\na\0b";
+	assert_skipped(
+		vec![file("skills/alpha/SKILL.md", text)],
+		Reason::SkillInvalid,
+	);
+}
+
+#[test]
+fn frontmatter_is_limited_to_8192_bytes() {
+	let padding = "k".repeat(8192);
+	let frontmatter = format!("name: alpha\ndescription: d\n# {padding}");
+	assert_skipped(vec![skill_with(&frontmatter)], Reason::SkillLimit);
+	let fits = format!("name: alpha\ndescription: d\n# {}", "k".repeat(8000));
+	assert_eq!(plugin_with(vec![skill_with(&fits)]).skills.len(), 1);
+}
+
 #[rstest]
 #[case::hidden_file("skills/alpha/.env")]
 #[case::hidden_directory("skills/alpha/.git/config")]
@@ -207,4 +314,18 @@ fn a_bad_skill_does_not_stop_the_others() {
 			.collect::<Vec<_>>(),
 		[(Component::Skill("broken".into()), Reason::SkillInvalid)]
 	);
+}
+
+fn numbered(count: usize) -> Vec<PluginFile> {
+	(0..count).map(|n| skill(&format!("s{n:02}"))).collect()
+}
+
+#[test]
+fn skills_past_the_sixteenth_load_in_directory_order() {
+	let mut files = numbered(34);
+	files.reverse();
+	let plugin = plugin_with(files);
+	assert!(plugin.findings.is_empty());
+	assert_eq!(plugin.skills.len(), 34);
+	assert_eq!(plugin.skills.last().unwrap().directory, "s33");
 }

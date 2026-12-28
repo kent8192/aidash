@@ -1,14 +1,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  answeredRequest,
+  canRequestAgain,
+  consumerLabel,
   defaultSelection,
   itemKey,
   needsAction,
   needsAgents,
+  needsAnotherApprover,
   requestChanged,
   readApprovalRequests,
   requestForRoot,
+  restrictionFor,
   reviewSubmission,
+  statusKeys,
+  submittable,
 } from "../src/approval-review-model.ts";
 
 const item = (id, status, can_approve = true, extra = {}) => ({
@@ -101,6 +108,37 @@ test("a submission carries local approvals and activations in one body", () => {
   ]);
 });
 
+test("an approved root can be reselected only after its restriction is edited", () => {
+  const root = item("root", "approved");
+  const value = review([root]);
+  assert.deepEqual(defaultSelection(value), []);
+  assert.deepEqual(
+    reviewSubmission(value, ["root@1.0.0"], {
+      "root@1.0.0": { subjects: ["alice"], groups: [] },
+    }).items,
+    [
+      {
+        reference: { id: "root", version: "1.0.0" },
+        digest: "sha256:root",
+        expected_revision: 2,
+        restriction: { subjects: ["alice"], groups: [] },
+      },
+    ],
+  );
+});
+
+test("an edit replaces the proposed restriction, including clearing it", () => {
+  const value = item("model", "approvable");
+  assert.deepEqual(restrictionFor(value, {}), value.proposed_restriction);
+  assert.deepEqual(
+    restrictionFor(value, {
+      [itemKey(value)]: { subjects: ["alice"], groups: [] },
+    }),
+    { subjects: ["alice"], groups: [] },
+  );
+  assert.equal(restrictionFor(value, { [itemKey(value)]: null }), null);
+});
+
 test("the request for a root prefers the open one and detects a changed closure", () => {
   const requests = [
     {
@@ -125,6 +163,13 @@ test("the request for a root prefers the open one and detects a changed closure"
   );
 });
 
+test("every review status has a label and an explanation", () => {
+  for (const status of Object.keys(statusKeys)) {
+    const [label, help] = statusKeys[status];
+    assert.ok(label && help);
+  }
+});
+
 test("an explicit Unrestricted edit clears the restriction", () => {
   const approved = item("model", "approved", true, {
     restriction: { subjects: ["alice"], groups: [] },
@@ -142,6 +187,66 @@ test("an explicit Unrestricted edit clears the restriction", () => {
     subjects: ["agent@1"],
     groups: [],
   });
+});
+
+test("only an open request is answered by a submission", () => {
+  const open = { id: "r1", state: "open" };
+  assert.equal(answeredRequest(open, "r1"), "r1");
+  for (const state of ["declined", "withdrawn", "fulfilled", "stale"])
+    assert.equal(answeredRequest({ id: "r1", state }, "r1"), undefined);
+  assert.equal(answeredRequest(undefined, "queued"), "queued");
+  assert.equal(answeredRequest(undefined), undefined);
+});
+
+test("an edited approved item can be submitted without other work", () => {
+  const approved = item("model", "approved");
+  const current = review([approved], { ready: true });
+  assert.equal(submittable(current, [], {}), false);
+  assert.equal(
+    submittable(current, [itemKey(approved)], {
+      [itemKey(approved)]: { subjects: ["bob"], groups: [] },
+    }),
+    true,
+  );
+});
+
+test("a partially authorized approver can still ask another approver", () => {
+  const mixed = review([
+    item("agent", "approvable"),
+    item("model", "needs_other_approver", false),
+  ]);
+  assert.equal(needsAnotherApprover(mixed), true);
+  assert.equal(
+    needsAnotherApprover(review([item("agent", "approvable")])),
+    false,
+  );
+  assert.equal(
+    needsAnotherApprover(review([item("agent", "approvable")], { hidden: 1 })),
+    true,
+  );
+  assert.equal(needsAnotherApprover(review([], { ready: true })), false);
+});
+
+test("a final request lets the requester ask again while unready", () => {
+  const current = review([item("model", "needs_other_approver", false)]);
+  const request = (state) => ({
+    state,
+    closure_digest: current.closure_digest,
+  });
+  assert.equal(canRequestAgain(request("open"), current), false);
+  assert.equal(canRequestAgain(request("declined"), current), true);
+  assert.equal(canRequestAgain(request("withdrawn"), current), true);
+  assert.equal(
+    canRequestAgain(request("declined"), { ...current, ready: true }),
+    false,
+  );
+});
+
+test("visible consumers explain the proposed restriction", () => {
+  const model = item("model", "approvable", true, {
+    consumers: ["node/agents/a@1", "node/agents/b@1"],
+  });
+  assert.equal(consumerLabel(model), "node/agents/a@1, node/agents/b@1");
 });
 
 test("approval review reads past a full page and an empty continuation", async () => {

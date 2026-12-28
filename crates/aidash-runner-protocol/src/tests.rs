@@ -230,6 +230,31 @@ fn helper_versions_and_capabilities() {
 }
 
 #[test]
+fn job_profile_modes_round_trip_and_older_runners_omit_them() {
+	let mut request = json!({
+		"operation_id": uuid::Uuid::nil(),
+		"profile_id": "b".repeat(64),
+		"job": {"harness": "codex", "timeout_seconds": 5, "request": {"operation": "authenticate"}},
+	});
+	assert_eq!(round_trip::<JobRequest>(&request), request);
+	request["profile_mode"] = json!("ephemeral_snapshot");
+	request["credential_generation"] = json!(4);
+	assert_eq!(round_trip::<JobRequest>(&request), request);
+
+	let mut health =
+		json!({"protocol": "aidash-external-agent-jobs/1", "verified": true, "sign_in": true});
+	assert_eq!(round_trip::<JobHealth>(&health), health);
+	health["capabilities"] = json!({
+		"profile_modes": ["master_serialized"],
+		"snapshot_strategy": "snapshotter_pod",
+		"structured_failures": true,
+		"credential_generation": true,
+		"gateway_ephemeral_profile": false,
+	});
+	assert_eq!(round_trip::<JobHealth>(&health), health);
+}
+
+#[test]
 fn job_files_are_bounded_and_disjoint() {
 	let entry = json!({"id":uuid::Uuid::nil(),"path":"dir/a","size":3,"digest":"0".repeat(64)});
 	let manifest = json!([entry]);
@@ -267,6 +292,44 @@ fn job_files_are_bounded_and_disjoint() {
 	assert!(chunk.matches(&file, 1));
 	chunk.offset = u64::MAX;
 	assert!(!chunk.matches(&file, 1));
+}
+
+#[test]
+fn acknowledgement_binds_the_journal_and_digest() {
+	let replies = fixture!("runner-responses");
+	let replies = by_scenario(&replies);
+	let wire =
+		|case: &Value| -> Value { serde_json::from_str(case["wire"].as_str().unwrap()).unwrap() };
+	let page: ReceiptPage = serde_json::from_value(wire(replies["allocation_receipts"])).unwrap();
+	let receipt = &page.receipts[0];
+	assert_eq!(receipt.runner_instance, page.instance);
+	// The server sends the identity the Runner listed, at the receipt's path.
+	let requests = fixture!("server-requests");
+	let request = by_scenario(&requests)["allocation_ack"];
+	assert_eq!(
+		request["path"],
+		format!("/v1/allocations/{}/ack", receipt.allocation_id)
+	);
+	let ack: AllocationAck = serde_json::from_value(request["body"].clone()).unwrap();
+	assert_eq!(
+		(ack.instance, &ack.digest),
+		(page.instance, &receipt.digest)
+	);
+	// The Runner echoes that identity, and the receipt leaves the listing.
+	let reply: AllocationAcknowledgement =
+		serde_json::from_value(wire(replies["allocation_ack"])).unwrap();
+	assert_eq!(
+		(
+			reply.allocation_id,
+			reply.instance,
+			&reply.digest,
+			reply.acknowledged
+		),
+		(receipt.allocation_id, page.instance, &receipt.digest, true)
+	);
+	let after: ReceiptPage =
+		serde_json::from_value(wire(replies["allocation_receipts_after_ack"])).unwrap();
+	assert!(after.receipts.is_empty());
 }
 
 #[test]
@@ -308,4 +371,61 @@ fn an_incomplete_incarnation_is_no_request_without_one() {
 	assert!(read(worker).unwrap().request.incarnation.is_none());
 	let named = read(named).unwrap().request.incarnation.unwrap();
 	assert!(named.fresh && named.claim_uid.is_some());
+}
+
+/// The Runner compares a job by its digest, so it must not lose a part of one.
+#[test]
+fn a_job_with_an_unread_part_is_refused() {
+	let job = by_scenario(&fixture!("server-requests"))["external_agent_job"]["body"].clone();
+	let read = |job: &Value| serde_json::from_value::<JobRequest>(job.clone()).is_ok();
+	assert!(read(&job));
+	// The server names no model this way.
+	let mut unnamed = job.clone();
+	unnamed["job"]["request"]["model"] = Value::Null;
+	assert!(read(&unnamed));
+	for (path, field, value) in [
+		("", "future", json!(1)),
+		("", "files", Value::Null),
+		("", "operation_id", json!("0".repeat(32))),
+		("/job", "future", json!(1)),
+		("/job", "permission_wait_seconds", Value::Null),
+		("/job", "gateway", Value::Null),
+		(
+			"/job",
+			"gateway",
+			json!({"base_url":"https://a/","headers":{},"future":1}),
+		),
+		("/job/request", "future", json!(1)),
+	] {
+		let mut changed = job.clone();
+		changed.pointer_mut(path).unwrap()[field] = value;
+		assert!(!read(&changed), "{path}/{field}");
+	}
+	for operation in ["inspect_authentication", "authenticate"] {
+		let mut other = job.clone();
+		other["job"]["request"] = json!({"operation":operation});
+		assert_eq!(round_trip::<JobRequest>(&other), other);
+		other["job"]["request"]["text"] = json!("ignored");
+		assert!(!read(&other), "{operation}");
+	}
+}
+
+#[test]
+fn a_thread_wipe_names_the_volume_it_was_probed_on() {
+	let settings = by_scenario(&fixture!("server-requests"))["pod_ensure"]["body"].clone();
+	let id = uuid::Uuid::nil();
+	let ticket = json!({"ticket":"12","claim_uid":"claim","receipt":null});
+	let clear = |ticket: Value| json!({"settings":settings,"thread_id":id,"wipe_ticket":ticket});
+	let read = |body: Value| serde_json::from_value::<ClearThread>(body);
+	let wipe = read(clear(ticket.clone())).unwrap().wipe_ticket.unwrap();
+	assert_eq!(serde_json::to_value(wipe).unwrap(), ticket);
+	// A bare ticket would clear whatever volume is there now.
+	assert!(read(clear(json!("12"))).is_err());
+	assert!(read(clear(json!({"ticket":"12"}))).is_err());
+	for probe in [
+		json!({"wiped":false,"volume":"absent"}),
+		json!({"wiped":true,"volume":"present","precondition":{"claim_uid":"claim","receipt":"12"}}),
+	] {
+		assert_eq!(round_trip::<ThreadWipeProbe>(&probe), probe);
+	}
 }

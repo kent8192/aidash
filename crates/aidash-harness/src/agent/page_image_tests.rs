@@ -728,6 +728,23 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 }
 
 #[tokio::test]
+async fn compaction_and_recovery_preserve_accepted_page_images() {
+	let p1 = page("docs/book.pdf", 1, "src-v1", "img-1");
+	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(p1.clone())]);
+	push_page_read(&mut run.context, &p1);
+	let token = run.lease_owner.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
+	assert_eq!(run.context.accepted_page_images, vec![p1.clone()]);
+
+	// Offload tool results and round-trip through RawRun-like JSON recovery.
+	aidash_application::context::offload::batch(&mut run.context, 256, 500, 0, 0, 2, |ctx| {
+		serde_json::to_vec(&ctx.history).unwrap().len()
+	});
+	let restored: Run = serde_json::from_value(serde_json::to_value(&run).unwrap()).unwrap();
+	assert_eq!(restored.context.accepted_page_images, vec![p1]);
+}
+
+#[tokio::test]
 async fn failed_inferences_authority_revocations_and_failed_saves_never_record_provenance() {
 	let p1 = page("docs/book.pdf", 1, "src-v1", "img-1");
 
@@ -817,6 +834,17 @@ fn twenty_pages() -> (Run, HarnessBackend) {
 	(run, backend)
 }
 
+#[tokio::test]
+async fn twenty_page_images_reach_provider_before_any_size_decision() {
+	let (mut run, backend) = twenty_pages();
+	let token = run.lease_owner.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
+	let requests = backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	assert_eq!(media_history::accepted_page_images(&requests[0]).len(), 20);
+	assert_eq!(run.context.accepted_page_images.len(), 20);
+}
+
 #[rstest::rstest]
 #[case::overflow_accept_prefix(false, 1)]
 #[case::payload_accept_prefix(true, 1)]
@@ -882,6 +910,78 @@ async fn rejected_media_shrinks_across_worker_restarts_and_stays_omitted(
 		kept
 	);
 	assert_eq!(run.context.accepted_page_images.len(), kept);
+}
+
+#[rstest::rstest]
+#[case::silent(None)]
+#[case::above_registered_window(Some(310000))]
+#[tokio::test]
+async fn context_uses_only_the_optional_provider_count(#[case] input: Option<u64>) {
+	let (mut run, backend) = twenty_pages();
+	let token = run.lease_owner.unwrap();
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Ok(ModelResponse {
+			text: "Done".into(),
+			reported: ReportedUsage {
+				input_tokens: input,
+				..Default::default()
+			},
+			..Default::default()
+		}));
+	advance(&backend, &mut run, token).await.unwrap();
+	assert_eq!(run.context.usage.unwrap().input_tokens, input);
+	assert_eq!(run.context.input_anchor.map(|a| a.tokens), input);
+	assert_eq!(run.context.accepted_page_images.len(), 20);
+}
+
+#[tokio::test]
+async fn only_a_rejected_mandatory_request_can_pause_after_a_singleton_is_omitted() {
+	let p = page("book.pdf", 1, "src", "image");
+	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(p.clone())]);
+	push_page_read(&mut run.context, &p);
+	let token = run.lease_owner.unwrap();
+	for _ in 0..2 {
+		backend
+			.0
+			.infer_outcomes
+			.lock()
+			.unwrap()
+			.push_back(Err(Error::ProviderInputTooLarge {
+				status: 413,
+				reason: "payload too large".into(),
+			}));
+	}
+	for _ in 0..2 {
+		advance(&backend, &mut run, token).await.unwrap();
+		run.context = serde_json::from_value(serde_json::to_value(&run.context).unwrap()).unwrap();
+	}
+	for _ in 0..2 {
+		let answer = advance(&backend, &mut run, token).await;
+		assert!(
+			matches!(
+				answer,
+				Err(Error::Context(
+					context::recovery::Failure::ContextUnreducible
+				))
+			),
+			"{answer:?}"
+		);
+	}
+	let requests = backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 2);
+	assert_eq!(media_history::accepted_page_images(&requests[0]), [p]);
+	assert!(media_history::accepted_page_images(&requests[1]).is_empty());
+	assert!(
+		requests[1]
+			.input_body()
+			.to_string()
+			.contains("Do not retry this item unchanged")
+	);
+	assert!(run.context.accepted_page_images.is_empty());
 }
 
 fn add_message(backend: &HarnessBackend, seq: i64) -> Uuid {
@@ -1594,6 +1694,53 @@ async fn incomplete_generation_bills_the_attempt_without_adopting_media_or_calls
 	assert!(run.context.input_anchor.is_none());
 	assert!(run.context.recovery.is_initial());
 	assert!(!matches!(run.state, RunState::ToolCall(_)));
+}
+
+#[tokio::test]
+async fn singleton_guard_survives_acceptance_and_another_anchor_but_permits_changed_renditions() {
+	let first = page("book.pdf", 1, "version", "original");
+	let mut smaller = first.clone();
+	smaller.page_image = "smaller".into();
+	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(first.clone())]);
+	let token = run.lease_owner.unwrap();
+	push_page_read(&mut run.context, &first);
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Err(Error::ContextOverflow));
+	for _ in 0..2 {
+		advance(&backend, &mut run, token).await.unwrap();
+	}
+	assert!(run.context.recovery.is_initial());
+	assert!(run.context.accepted_page_images.is_empty());
+	assert!(!run.context.rejected_media.is_empty());
+	for (image, allowed) in [(first, false), (smaller, true)] {
+		run.context = serde_json::from_value(serde_json::to_value(&run.context).unwrap()).unwrap();
+		push_page_read(&mut run.context, &image);
+		run.state = RunState::Thinking(ThinkingState {
+			selected_media: vec![ModelMedia::PageImage(image.clone())],
+			..Default::default()
+		});
+		advance(&backend, &mut run, token).await.unwrap();
+		let requests = backend.0.requests.lock().unwrap();
+		let request = requests.last().unwrap();
+		assert_eq!(
+			media_history::accepted_page_images(request).contains(&image),
+			allowed
+		);
+		assert_eq!(run.context.accepted_page_images.contains(&image), allowed);
+		if !allowed {
+			assert!(
+				request
+					.input_body()
+					.to_string()
+					.contains("could not fit in the rejected request")
+			);
+			assert!(run.state.tool().unwrap().inferred_selected_media.is_empty());
+		}
+	}
 }
 
 struct FakePageReadTool;

@@ -862,6 +862,111 @@ fn an_item_is_not_done_when_a_participants_fold_was_refused(
 	});
 }
 
+/// A parent that starts another Stint after a child's Fold was refused is told
+/// so once and can make up for it: its own completion then counts as whole.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_stint_takes_a_childs_refused_fold_over(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let f = Family::new(&db).await;
+	f.unfolded_layer(f.parent.id).await;
+	let child = running(&f.store, &f.scope, f.thread.id, Some(f.parent.id))
+		.await
+		.id;
+	f.complete(child).await;
+	f.refuse_fold(child).await;
+
+	let told = |notices: Vec<aidash_domain::agent_result::PodNotice>| {
+		notices.iter().any(|notice| {
+			aidash_domain::agent_result::Notify::notice(notice)
+				.render()
+				.contains(&format!("Child Task {child} did not hand over"))
+		})
+	};
+	let start = || {
+		test_root(async |outside| {
+			stint::start_task(outside, &f.store, f.parent.id, "acme", Uuid::new_v4()).await
+		})
+	};
+	assert!(told(start().await.unwrap()));
+	assert!(!told(start().await.unwrap()));
+	assert_eq!(f.complete(f.parent.id).await, "done");
+}
+
+/// A reopened Task that completes again has two Completion Messages. Its Fold
+/// is recorded on the one it ended with; what the first completion came to
+/// stays as it was.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_fold_is_recorded_on_the_completion_it_belongs_to(#[future] database: DatabaseFixture) {
+	use aidash_domain::scratch::fold::FoldResult;
+	let db = database.await;
+	let f = Family::new(&db).await;
+	let task = f.parent.id;
+	let driver = f.store.pool.fixture_driver();
+	assert_eq!(f.complete(task).await, "done");
+
+	sqlx::query("UPDATE threads SET closed_at = NULL WHERE id = $1")
+		.bind(f.thread.id)
+		.execute(driver)
+		.await
+		.unwrap();
+	sqlx::query("UPDATE tasks SET status = 'RUNNING', completion_key = NULL WHERE id = $1")
+		.bind(task)
+		.execute(driver)
+		.await
+		.unwrap();
+	// Its second attempt's volume vanished before anything was saved.
+	f.unfolded_layer(task).await;
+	sqlx::query("UPDATE execution_task_layers SET lost = true WHERE task_id = $1")
+		.bind(task)
+		.execute(driver)
+		.await
+		.unwrap();
+	let text = f.complete_as(task, "again").await;
+	assert!(text.contains(fold::NOT_FOLDED), "{text}");
+
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	let mut completions = Vec::new();
+	for key in [format!("complete-{task}"), "again".to_owned()] {
+		let message = crate::apps::workspaces::models::Message::objects()
+			.filter(
+				crate::apps::workspaces::models::Message::field_id()
+					.eq(Completion::message_id(task, &key)),
+			)
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.expect("each completion keeps its message");
+		completions.push(message.into_completion(task).unwrap());
+	}
+	assert_eq!(completions[0].text, "done");
+	assert_eq!(completions[0].fold, None);
+	assert!(matches!(completions[1].fold, Some(FoldResult::Refused(_))));
+
+	// A result with no message to stand on is an error, not a silent loss.
+	let missing = crate::apps::workspaces::models::Message::record_fold(
+		&mut *tx,
+		Uuid::new_v4(),
+		&[],
+		&FoldResult::Published,
+	)
+	.await;
+	assert!(matches!(missing, Err(Error::Internal(_))), "{missing:?}");
+}
+
+/// Two workers that pick the same Layer do not block each other.
+#[test]
+fn a_layer_is_folded_by_one_worker_at_a_time() {
+	let layer = Uuid::new_v4();
+	let held = fold::Folding::start(layer).expect("nobody folds it");
+	assert!(fold::Folding::start(layer).is_none());
+	assert!(fold::Folding::start(Uuid::new_v4()).is_some());
+	drop(held);
+	assert!(fold::Folding::start(layer).is_some());
+}
+
 /// A person clears a child's saved copy after the parent completed but before
 /// the parent's own Fold ran: the copy goes, and what the child changed still
 /// reaches the parent.

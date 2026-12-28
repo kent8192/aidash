@@ -85,6 +85,35 @@ fn input(data: &Value) -> Command<'_> {
 }
 #[rstest]
 #[tokio::test]
+async fn fresh_commands_authorize_the_saved_task_and_builtin_in_the_existing_order(
+	mut scope: Scope,
+) {
+	let data = json!({"key":"id","content":"saved"});
+	let Admission::Ready(prepared) = prepare(&mut scope, input(&data)).await.unwrap() else {
+		panic!("fresh command must be prepared")
+	};
+	assert_eq!(
+		scope.calls,
+		vec![
+			"binding",
+			"task",
+			"builtin:thread_message",
+			"previous",
+			"task_resource"
+		]
+	);
+	assert_eq!(prepared.task.id, Uuid::from_u128(2));
+	assert_eq!(
+		prepared.owner,
+		aidash_domain::agent_subject("aidash://peer", "agent", "1")
+	);
+	assert_eq!(
+		prepared.key,
+		format!("scoped:{}:message:id", Uuid::from_u128(4))
+	);
+}
+#[rstest]
+#[tokio::test]
 async fn an_exact_replay_survives_terminal_state_and_owner_changes_without_repeating_effect_checks(
 	mut scope: Scope,
 ) {
@@ -174,6 +203,24 @@ async fn fresh_mutations_cannot_replace_an_owner_or_change_terminal_tasks(
 		scope.calls,
 		vec!["binding", "task", "builtin:thread_message", "previous"]
 	);
+}
+#[rstest]
+#[case::binding("binding")]
+#[case::task("task")]
+#[case::previous("previous")]
+#[case::resource("task_resource")]
+#[case::builtin("builtin:thread_message")]
+#[tokio::test]
+async fn failed_ports_preserve_the_error_and_stop_admission_at_that_boundary(
+	mut scope: Scope,
+	#[case] failure: &str,
+) {
+	let data = json!({"key":"id"});
+	scope.failure = Some(failure.into());
+	assert!(
+		matches!(prepare(&mut scope,input(&data)).await,Err(Error::Internal(message)) if message==format!("fault:{failure}"))
+	);
+	assert_eq!(scope.calls.last().unwrap(), failure);
 }
 
 #[rstest]

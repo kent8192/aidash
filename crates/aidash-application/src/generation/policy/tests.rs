@@ -33,6 +33,19 @@ fn spec() -> Spec {
         "approval_required":true
     })).unwrap()
 }
+#[rstest]
+fn a_saved_spec_keeps_generation_limits_without_legacy_reservations(spec: Spec) {
+	let mut saved = serde_json::to_value(&spec).unwrap();
+	saved["limits"]["token_budget"] = json!(16_384);
+	saved["limits"]["tokens_per_agent"] = json!(4_096);
+	let loaded: Spec = serde_json::from_value(saved).unwrap();
+	assert_eq!(loaded.limits.max_agents, Some(5));
+	assert_eq!(loaded.limits.max_concurrent, Some(2));
+	assert_eq!(
+		serde_json::to_value(loaded).unwrap(),
+		serde_json::to_value(spec).unwrap()
+	);
+}
 fn bundle() -> Value {
 	json!({"tenant":"tenant", "roles":{"role":{}}, "groups":{"group":{}}, "subjects":{}, "policies":[]})
 }
@@ -428,6 +441,28 @@ async fn denied_worker_call_preserves_denial_audit_without_bundle_read_or_write(
 	);
 }
 #[rstest]
+#[case(-1)]
+#[case(i64::MAX)]
+#[tokio::test]
+async fn invalid_revision_never_reads_or_writes_policy_rows(
+	spec: Spec,
+	validation: DefinitionValidation,
+	#[case] revision: i64,
+) {
+	let repo = Repository::new();
+	assert!(
+		matches!(set(&repo,"tenant","policy",revision,&spec,&validation).await,Err(Error::Invalid(message)) if message=="invalid generation policy revision")
+	);
+	assert_eq!(
+		repo.calls(),
+		vec![
+			"begin:tenant:true",
+			"decide:policy:generation.manage",
+			"finish"
+		]
+	);
+}
+#[rstest]
 #[tokio::test]
 async fn unchanged_disable_survives_revoked_catalog_and_invalid_authorization_document(
 	mut spec: Spec,
@@ -676,6 +711,49 @@ fn policy_permissions_and_private_reference_boundary_remain_strict(
 		matches!(validate(&validation,&spec,&serde_json::from_value(bundle()).unwrap()),Err(Error::Invalid(actual)) if actual==message)
 	);
 }
+#[rstest]
+#[case::kind(true, "generation component must be a model")]
+#[tokio::test]
+async fn approved_component_kind_is_checked_before_cas(
+	spec: Spec,
+	validation: DefinitionValidation,
+	#[case] wrong_kind: bool,
+	#[case] message: &str,
+) {
+	let repo = Repository::new();
+	if wrong_kind {
+		repo.state
+			.lock()
+			.unwrap()
+			.approved
+			.get_mut(&("model".into(), "1.0.0".into()))
+			.unwrap()["kind"] = json!("tool");
+	}
+	assert!(
+		matches!(set(&repo,"tenant","policy",0,&spec,&validation).await,Err(Error::Invalid(actual)) if actual==message)
+	);
+	let state = repo.state.lock().unwrap();
+	assert!(state.persisted.is_empty());
+	assert!(state.history.is_empty());
+	assert!(!state.calls.iter().any(|call| call.starts_with("cas:")));
+}
+#[rstest]
+#[tokio::test]
+async fn corrupt_saved_metadata_retains_json_error_instead_of_becoming_a_permission_denial(
+	spec: Spec,
+	validation: DefinitionValidation,
+) {
+	let repo = Repository::new();
+	repo.state.lock().unwrap().approved.insert(
+		("model".into(), "1.0.0".into()),
+		json!({"invalid":"metadata"}),
+	);
+	assert!(matches!(
+		set(&repo, "tenant", "policy", 0, &spec, &validation).await,
+		Err(Error::Json(_))
+	));
+	assert!(repo.state.lock().unwrap().persisted.is_empty());
+}
 
 #[rstest]
 #[tokio::test]
@@ -725,6 +803,45 @@ async fn a_deployment_administrator_lists_and_sets_no_generation_policy(
 		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert!(!repo.calls().iter().any(|call| call.starts_with("begin:")));
+}
+
+/// Count, depth and lifetime have no upper bound (#1012, ADR 0143), and a
+/// policy may leave each of them out.
+#[rstest]
+#[case("max_agents", Some(100_000))]
+#[case("max_depth", Some(1_000))]
+#[case("lifetime_seconds", Some(31_536_000))]
+#[case("max_agents", None)]
+#[case("max_concurrent", None)]
+#[case("max_depth", None)]
+#[case("lifetime_seconds", None)]
+fn generation_limits_have_no_upper_bound(
+	spec: Spec,
+	validation: DefinitionValidation,
+	#[case] field: &str,
+	#[case] value: Option<i64>,
+) {
+	let mut value_spec = json!(spec);
+	match value {
+		Some(value) => value_spec["limits"][field] = json!(value),
+		None => {
+			value_spec["limits"].as_object_mut().unwrap().remove(field);
+		}
+	}
+	if field == "max_agents" && value.is_none() {
+		// A concurrency cap without a total cap stays valid.
+		value_spec["limits"]["max_concurrent"] = json!(2);
+	}
+	let spec: Spec = serde_json::from_value(value_spec).unwrap();
+	assert!(
+		validate(
+			&validation,
+			&spec,
+			&serde_json::from_value(bundle()).unwrap()
+		)
+		.is_ok(),
+		"{field}: {value:?}"
+	);
 }
 
 #[rstest]

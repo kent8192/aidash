@@ -217,6 +217,32 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn a_grant_near_expiry_with_a_holding_chain_gets_a_fresh_hour() {
+		let fake = Fake::new(10, true);
+		assert_eq!(
+			crate::OutsideTx::test_root(async |outside| renew(outside, &fake, Uuid::nil()).await)
+				.await
+				.unwrap(),
+			Renewal::Renewed
+		);
+		assert_eq!(fake.expires_at(), fake.now + Duration::hours(1));
+	}
+
+	#[tokio::test]
+	async fn a_grant_with_time_left_is_not_touched_and_its_chain_is_not_evaluated() {
+		let fake = Fake::new(45, true);
+		let before = fake.expires_at();
+		assert_eq!(
+			crate::OutsideTx::test_root(async |outside| renew(outside, &fake, Uuid::nil()).await)
+				.await
+				.unwrap(),
+			Renewal::NotDue
+		);
+		assert_eq!(fake.expires_at(), before);
+		assert_eq!(*fake.chain_checks.lock().unwrap(), 0);
+	}
+
+	#[tokio::test]
 	async fn a_broken_chain_is_left_to_expire_without_revocation() {
 		let fake = Fake::new(5, false);
 		let before = fake.expires_at();
@@ -280,5 +306,38 @@ mod tests {
 			Renewal::NotDue
 		);
 		assert_eq!(fake.expires_at(), fake.now + Duration::hours(1));
+	}
+
+	#[tokio::test]
+	async fn use_renews_without_evaluating_the_chain_again() {
+		let fake = Fake::new(19, false);
+		assert_eq!(
+			crate::OutsideTx::test_root(async |outside| renew_after_use(
+				outside,
+				&fake,
+				Uuid::nil()
+			)
+			.await)
+			.await
+			.unwrap(),
+			Renewal::Renewed
+		);
+		assert_eq!(*fake.chain_checks.lock().unwrap(), 0);
+	}
+
+	#[test]
+	fn the_window_is_twenty_minutes_inclusive() {
+		let now = Utc::now();
+		let life = |left: Duration| GrantLife {
+			revoked: false,
+			expires_at: now + left,
+			now,
+			run_live: true,
+		};
+		assert_eq!(life(Duration::minutes(20)).standing(), Standing::Due);
+		assert_eq!(
+			life(Duration::minutes(20) + Duration::seconds(1)).standing(),
+			Standing::NotDue
+		);
 	}
 }

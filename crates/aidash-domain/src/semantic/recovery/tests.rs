@@ -45,3 +45,23 @@ fn an_invalidated_run_is_never_offered_a_resume() {
 		);
 	}
 }
+
+#[test]
+fn recovery_serializes_with_stable_snake_case_names() {
+	let value = serde_json::to_value(Recovery::new(Failure::Invalidated, false)).unwrap();
+	assert_eq!(
+		value,
+		serde_json::json!({"cause":"invalidated","actions":["create_follow_up_task"]})
+	);
+	let value = serde_json::to_value(Recovery::new(Failure::Pending, true)).unwrap();
+	assert_eq!(
+		value,
+		serde_json::json!({"cause":"pending","actions":["wait"]})
+	);
+	assert!(
+		serde_json::from_value::<Recovery>(
+			serde_json::json!({"cause":"pending","actions":["wait"],"label":"resume"})
+		)
+		.is_err()
+	);
+}

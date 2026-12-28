@@ -136,6 +136,19 @@ impl RunnerTransport for Repository {
 }
 #[rstest]
 #[tokio::test]
+async fn an_already_stopped_loop_does_not_admit_a_new_batch() {
+	let repository = Repository::default();
+	let (_stop, receiver) = watch::channel(true);
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| execution_loop(outside, &repository, &repository, receiver).await,
+	))
+	.await
+	.unwrap();
+	assert_eq!(repository.ticks.load(Ordering::SeqCst), 0);
+}
+#[rstest]
+#[tokio::test]
 async fn stop_waits_for_the_in_flight_batch_before_exiting() {
 	let repository = Arc::new(Repository {
 		block: true,
@@ -156,6 +169,29 @@ async fn stop_waits_for_the_in_flight_batch_before_exiting() {
 	repository.release.notify_one();
 	task.await.unwrap().unwrap();
 	assert_eq!(repository.ticks.load(Ordering::SeqCst), 1);
+}
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn successful_batches_retain_the_three_hundred_millisecond_cadence() {
+	let repository = Arc::new(Repository::default());
+	let (stop, receiver) = watch::channel(false);
+	let running = repository.clone();
+	let task = tokio::spawn(aidash_application::OutsideTx::with_owner(
+		aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| execution_loop(outside, &*running, &*running, receiver).await,
+		),
+	));
+	repository.entered.notified().await;
+	tokio::task::yield_now().await;
+	tokio::time::advance(Duration::from_millis(299)).await;
+	tokio::task::yield_now().await;
+	assert_eq!(repository.ticks.load(Ordering::SeqCst), 1);
+	tokio::time::advance(Duration::from_millis(1)).await;
+	repository.entered.notified().await;
+	assert_eq!(repository.ticks.load(Ordering::SeqCst), 2);
+	stop.send_replace(true);
+	task.await.unwrap().unwrap();
 }
 /// #728: this returned the error, which stopped the whole process.
 #[rstest]
@@ -183,6 +219,107 @@ async fn a_sweep_that_fails_with_a_pool_timeout_does_not_end_the_loop() {
 	stop.send_replace(true);
 	task.await.unwrap().unwrap();
 	assert!(repository.ticks.load(Ordering::SeqCst) >= 4);
+}
+/// A slow check must not delay another Tenant's commands.
+struct StuckRechecks;
+#[async_trait]
+impl ReadRecheckRepository for StuckRechecks {
+	async fn targets(&self, _outside: &mut aidash_application::OutsideTx) -> Result<Vec<Target>> {
+		std::future::pending().await
+	}
+	async fn check(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Target,
+	) -> Result<Outcome> {
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
+	}
+	async fn stop_refused(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Target,
+	) -> Result<()> {
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
+	}
+	async fn withhold(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
+	}
+	async fn serve_again(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
+	}
+	async fn stop_unconfirmed(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stuck_read_recheck_does_not_delay_the_operation_sweep() {
+	// Arrange
+	let repository = Repository::default();
+	let (stop, receiver) = watch::channel(false);
+
+	// Act: production runs the two loops as services, each on a task of its own.
+	let rechecks = tokio::spawn({
+		let receiver = receiver.clone();
+		async move {
+			aidash_application::OutsideTx::test_root(async |outside| {
+				read_recheck_loop(outside, &StuckRechecks, receiver).await
+			})
+			.await
+		}
+	});
+	let sweep = async {
+		tokio::try_join!(
+			Box::pin(aidash_application::OutsideTx::with_owner(
+				aidash_application::OutsideTx::with_root(
+					|_| {},
+					async |outside| {
+						execution_loop(outside, &repository, &repository, receiver.clone()).await
+					}
+				),
+			)),
+			async {
+				tokio::select! {
+					result = rechecks => result.unwrap(),
+					() = async {
+						while repository.ticks.load(Ordering::SeqCst) < 3 {
+							tokio::time::sleep(Duration::from_millis(100)).await;
+						}
+						stop.send(true).unwrap();
+					} => Ok(()),
+				}
+			},
+		)
+	};
+	tokio::time::timeout(Duration::from_secs(60), sweep)
+		.await
+		.expect("the sweep keeps its own pace")
+		.unwrap();
+
+	// Assert
+	assert!(repository.ticks.load(Ordering::SeqCst) >= 3);
 }
 
 #[async_trait]

@@ -831,6 +831,15 @@ mod tests {
 	}
 
 	#[test]
+	fn only_a_runner_that_does_not_answer_is_an_outage() {
+		use aidash_application::upstream::Service;
+		let failed = |service| Error::upstream(service, "file_manifest", "connection reset");
+		assert!(is_runner_outage(&failed(Service::Runner)));
+		assert!(!is_runner_outage(&failed(Service::ModelProvider)));
+		assert!(!is_runner_outage(&Error::OrchestrationUnavailable));
+	}
+
+	#[test]
 	fn legacy_resolution_requires_a_unique_authorized_origin() {
 		let req: Requirement = serde_json::from_value(
 			json!({"kind":"page_image","source":"books/a.pdf","page":1,"participant":"reader"}),

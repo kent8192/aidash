@@ -405,6 +405,67 @@ async fn a_connection_result_needs_the_command_to_be_admitted_again(
 		None => assert!(matches!(settled, Err(Error::ForbiddenBecause(_)))),
 	}
 }
+#[rstest]
+#[tokio::test]
+async fn a_connection_result_refuses_disclosure_after_target_revocation(mut scope: Scope) {
+	let data = connection_data();
+	let command = input("mcp.connection_call", &data);
+	let ConnectionStep::Call(work) = connection(&mut scope, command).await.unwrap() else {
+		panic!("a personal connection is called")
+	};
+	let result = scope.connect(&work);
+	// A target policy change can withdraw tool.invoke even while the grant stays live.
+	scope.failure = Some("connection_target".into());
+	let settled = settle_connection(&mut scope, command, result).await;
+	assert!(settled.is_err());
+	assert!(scope.journal.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn a_connection_recheck_refuses_revoked_grant_or_changed_owner(mut scope: Scope) {
+	let data = connection_data();
+	let command = input("mcp.connection_call", &data);
+	let ConnectionStep::Call(work) = connection(&mut scope, command).await.unwrap() else {
+		panic!("a personal connection is called")
+	};
+	assert!(
+		recheck_connection(&mut scope, command, &work.owner)
+			.await
+			.is_ok()
+	);
+	scope.live = false;
+	assert!(matches!(
+		recheck_connection(&mut scope, command, &work.owner).await,
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked
+		))
+	));
+	scope.live = true;
+	scope.person = false;
+	assert!(matches!(
+		recheck_connection(&mut scope, command, &work.owner).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
+	));
+}
+#[rstest]
+#[tokio::test]
+async fn remote_judgment_requires_an_explicit_revision_only_for_a_goal(mut scope: Scope) {
+	use aidash_domain::goal::scope::GoalRevision;
+	let plain = run(&mut scope, "task", &json!({})).await.unwrap();
+	assert_eq!(
+		remote_judgment_target(plain).unwrap(),
+		(scope.task.clone(), GoalRevision::INITIAL)
+	);
+	scope.task.goal = Some("Pre-edited Goal".into());
+	let mut legacy = run(&mut scope, "task", &json!({})).await.unwrap();
+	assert!(
+		matches!(remote_judgment_target(legacy.clone()),Err(Error::Invalid(reason)) if reason.contains("goal_revision"))
+	);
+	for invalid in [Value::Null, json!(0), json!("3"), json!(-1)] {
+		legacy["goal_revision"] = invalid;
+		assert!(remote_judgment_target(legacy.clone()).is_err());
+	}
+}
 
 #[rstest]
 #[tokio::test]
@@ -441,6 +502,86 @@ async fn remote_judgment_carries_the_home_goal_revision_separately_from_the_task
 
 #[rstest]
 #[tokio::test]
+async fn remote_observation_keeps_attachment_metadata_and_rechecks_grant(mut scope: Scope) {
+	scope.record = json!({"messages":[{"id":Uuid::from_u128(6),"attachments":[{"id":Uuid::from_u128(7),"filename":"image.png","media_type":"image/png","size_bytes":32}]}]});
+	let data = json!({"offset":0,"limit":20});
+	let result = run(&mut scope, "workspace_observation", &data)
+		.await
+		.unwrap();
+	assert_eq!(
+		result["messages"][0]["attachments"][0]["filename"],
+		"image.png"
+	);
+	assert_eq!(scope.calls.last().unwrap(), "live");
+	scope.live = false;
+	assert!(matches!(
+		run(&mut scope, "workspace_observation", &data).await,
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked
+		))
+	));
+}
+#[rstest]
+#[tokio::test]
+async fn remote_observation_passes_an_optional_run_to_leave_out(mut scope: Scope) {
+	// A caller that sends no key, as older Nodes do, gets every event.
+	run(
+		&mut scope,
+		"workspace_observation",
+		&json!({"offset":0,"limit":20}),
+	)
+	.await
+	.unwrap();
+	assert_eq!(scope.excluded_run, None);
+	// A per-step view names its own Run (#942).
+	let own = Uuid::from_u128(11);
+	run(
+		&mut scope,
+		"workspace_observation",
+		&json!({"offset":0,"limit":20,"exclude_run":own}),
+	)
+	.await
+	.unwrap();
+	assert_eq!(scope.excluded_run, Some(own));
+	assert!(
+		run(
+			&mut scope,
+			"workspace_observation",
+			&json!({"offset":0,"limit":20,"exclude_run":"not-a-run"}),
+		)
+		.await
+		.is_err()
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn message_effect_output_journal_and_final_lease_check_keep_their_order(mut scope: Scope) {
+	let data = json!({"key":"id","content":"saved"});
+	assert_eq!(
+		run(&mut scope, "message", &data).await.unwrap(),
+		json!({"sent":true})
+	);
+	assert_eq!(
+		&scope.calls[4..],
+		&[
+			"task_resource",
+			"thread",
+			"require:message.create",
+			"apply",
+			"output:message",
+			"journal",
+			"live"
+		]
+	);
+	assert_eq!(
+		scope.applied[0],
+		json!({"effect":{"kind":"message","content":"saved","through":null},"task":Uuid::from_u128(2),"owner":aidash_domain::agent_subject("aidash://peer","agent","1"),"key":format!("scoped:{}:message:id",Uuid::from_u128(4)),"admission":Uuid::from_u128(1)})
+	);
+	assert_eq!(scope.journal[0]["result"], json!({"sent":true}));
+	assert_eq!(scope.journal[0]["key"], json!("message:id"));
+}
+#[rstest]
+#[tokio::test]
 async fn exact_durable_replays_repeat_neither_effects_nor_fresh_lease_checks(mut scope: Scope) {
 	let data = json!({"key":"id","content":"saved"});
 	scope.previous = Some((
@@ -457,6 +598,25 @@ async fn exact_durable_replays_repeat_neither_effects_nor_fresh_lease_checks(mut
 	assert_eq!(scope.calls.len(), 4);
 	assert!(scope.applied.is_empty());
 	assert!(scope.journal.is_empty());
+}
+#[rstest]
+#[case::builtin("builtin:thread_message")]
+#[case::thread("thread")]
+#[case::permission("require:message.create")]
+#[case::effect("apply")]
+#[case::output("output:message")]
+#[case::journal("journal")]
+#[case::lease("live")]
+#[tokio::test]
+async fn port_failures_stop_the_procedure_at_the_failed_boundary(
+	mut scope: Scope,
+	#[case] failure: &str,
+) {
+	scope.failure = Some(failure.into());
+	assert!(
+		matches!(run(&mut scope,"message",&json!({"key":"id","content":"saved"})).await,Err(Error::Internal(message)) if message==format!("fault:{failure}"))
+	);
+	assert_eq!(scope.calls.last().unwrap(), failure);
 }
 #[rstest]
 #[tokio::test]
@@ -1075,6 +1235,71 @@ async fn the_homes_own_node_is_never_handed_on(mut scope: Scope) {
 	));
 	assert!(scope.calls.is_empty());
 }
+#[rstest]
+#[case::created(true)]
+#[case::not_created(false)]
+#[tokio::test]
+async fn a_receiver_asks_whether_its_grant_created_a_task(mut scope: Scope, #[case] created: bool) {
+	scope.created = created;
+	let result = run(
+		&mut scope,
+		"created_task",
+		&json!({"task_id":Uuid::from_u128(5)}),
+	)
+	.await
+	.unwrap();
+	assert_eq!(result, json!({"created": created}));
+	assert_eq!(
+		scope.calls,
+		[
+			"binding",
+			"task:00000000-0000-0000-0000-000000000002",
+			"builtin:task_delegate",
+			"task_resource",
+			"provenance",
+			"live"
+		]
+	);
+	assert!(scope.journal.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn a_remote_run_discovers_from_its_homes_task_node_and_rechecks_the_grant(mut scope: Scope) {
+	let result = run(&mut scope, "discover", &json!({"search":{"kind":"agent"}}))
+		.await
+		.unwrap();
+	assert_eq!(result, json!({"agents":[],"errors":[]}));
+	assert_eq!(
+		scope.calls,
+		[
+			"binding",
+			"task:00000000-0000-0000-0000-000000000002",
+			"builtin:agent_discover",
+			"task_resource",
+			"discover:agent",
+			"live"
+		]
+	);
+	// Discovery writes nothing and is never recorded for replay.
+	assert!(scope.journal.is_empty());
+	scope.live = false;
+	assert!(matches!(
+		run(&mut scope, "discover", &json!({})).await,
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked
+		))
+	));
+}
+#[rstest]
+#[tokio::test]
+async fn remote_failure_accepts_the_declared_kind_without_private_text(mut scope: Scope) {
+	let data =
+		json!({"key":"id","revision":8,"status":"FAILED","through_seq":0,"reason":"could_not"});
+	run(&mut scope, "run_message_terminal_transition", &data)
+		.await
+		.unwrap();
+	assert_eq!(scope.applied[0]["effect"]["reason"], "could_not");
+}
 
 fn frozen(disposition: aidash_domain::settlement::RunDisposition) -> Value {
 	use aidash_domain::settlement::{AttemptId, SettlementId, SettlementOutcome, SettlementRecord};
@@ -1142,6 +1367,30 @@ async fn a_frozen_settlement_reaches_the_home_effect(mut scope: Scope) {
 }
 
 #[rstest]
+#[case::another_end(json!({"settlement_version":3,"settlement":frozen(
+	aidash_domain::settlement::RunDisposition::Completed { verdict_ref: None }
+)}), "The settlement does not end the Task that way")]
+#[case::none(json!({"settlement_version":3}), "Invalid v3 completion settlement record")]
+#[case::earlier_version(json!({"settlement_version":2,"settlement":{}}), "This settlement version carries no settlement record")]
+#[case::unknown_version(json!({"settlement_version":4}), "Unsupported completion settlement version")]
+#[tokio::test]
+async fn a_terminal_transition_needs_the_settlement_its_version_names(
+	mut scope: Scope,
+	#[case] extra: Value,
+	#[case] message: &str,
+) {
+	let mut data = json!({"revision":8,"status":"FAILED","through_seq":0});
+	for (name, value) in extra.as_object().unwrap() {
+		data[name] = value.clone();
+	}
+	assert!(matches!(
+		run(&mut scope, "run_message_terminal_transition", &data).await,
+		Err(Error::Invalid(error)) if error == message
+	));
+	assert!(scope.applied.is_empty());
+}
+
+#[rstest]
 #[case::private("run_message_terminal_transition",json!({"key":"id","revision":8,"status":"FAILED","through_seq":0,"reason":"private"}),"invalid remote failure reason")]
 #[case::terminal("run_message_terminal_transition",json!({"key":"id","revision":8,"status":"COMPLETED","through_seq":-1}),"invalid terminal sequence")]
 #[case::complete("run_message_complete",json!({"key":"id","settlement_version":2,"completion":aidash_domain::deliverable::Completion::new(Uuid::nil(), "id", "saved".into(), None),"through_seq":-1}),"Invalid completion settlement identity")]
@@ -1193,6 +1442,16 @@ async fn input_delivery_uses_run_and_thread_authority_without_mutation_replay(
 	assert!(scope.journal.is_empty());
 }
 #[rstest]
+#[tokio::test]
+async fn empty_inputs_are_rejected_after_both_authority_checks(mut scope: Scope) {
+	let data = json!({"key":format!("human:{}:input",Uuid::from_u128(1)),"content":""});
+	assert!(
+		matches!(run(&mut scope,"run_message_reserve",&data).await,Err(Error::Domain(aidash_domain::Error::Invalid(message))) if message=="run message must contain 1 to 64000 bytes")
+	);
+	assert_eq!(scope.calls.last().unwrap(), "require:message.create");
+	assert!(scope.applied.is_empty());
+}
+#[rstest]
 #[case::ack("run_message_ack", false)]
 #[case::release("run_message_release", true)]
 #[tokio::test]
@@ -1213,6 +1472,25 @@ async fn input_acknowledgement_and_release_keep_their_existing_effect_contract(
 	assert_eq!(scope.calls.last().unwrap(), "live");
 }
 #[rstest]
+#[case::foreign_run(vec![format!("human:{}:input",Uuid::nil())],true)]
+#[case::too_many(vec![format!("human:{}:input",Uuid::from_u128(1));1025],false)]
+#[tokio::test]
+async fn release_validates_every_key_before_its_effect(
+	mut scope: Scope,
+	#[case] keys: Vec<String>,
+	#[case] domain: bool,
+) {
+	let result = run(&mut scope, "run_message_release", &json!({"keys":keys})).await;
+	if domain {
+		assert!(
+			matches!(result,Err(Error::Domain(aidash_domain::Error::Invalid(message))) if message=="invalid scoped run message key")
+		);
+	} else {
+		assert!(matches!(result,Err(Error::Invalid(message)) if message=="too many input keys"));
+	}
+	assert!(scope.applied.is_empty());
+}
+#[rstest]
 #[tokio::test]
 async fn audit_effects_bind_the_saved_task_grant_and_admission_without_protected_bytes(
 	mut scope: Scope,
@@ -1228,7 +1506,76 @@ async fn audit_effects_bind_the_saved_task_grant_and_admission_without_protected
 	);
 	assert_eq!(scope.journal.len(), 1);
 }
+#[rstest]
+#[tokio::test]
+async fn history_rechecks_disclosure_for_every_stored_message(mut scope: Scope) {
+	scope.history = (10..12)
+		.map(|id| Message {
+			causing_event: None,
+			dedup_key: None,
+			trace_id: None,
+			id: Uuid::from_u128(id),
+			thread_id: scope.task.thread_id,
+			sender: "human@aidash://peer".into(),
+			content: "protected".into(),
+			completion: None,
+			idempotency_key: None,
+			created_at: chrono::Utc::now(),
+			run_id: None,
+		})
+		.collect();
+	assert_eq!(
+		run(&mut scope, "run_message_history", &json!({"offset":7}))
+			.await
+			.unwrap(),
+		json!([{"visible":true},{"visible":true}])
+	);
+	assert_eq!(
+		&scope.calls[3..],
+		&[
+			"history",
+			&format!("record:message:{}", Uuid::from_u128(10)),
+			&format!("record:message:{}", Uuid::from_u128(11)),
+			"live"
+		]
+	);
+	assert!(scope.journal.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn chunk_size_errors_follow_the_original_record_disclosure_check(mut scope: Scope) {
+	let id = Uuid::from_u128(9);
+	let data = json!({"kind":"artifact","id":id,"offset":0,"max_chars":16001});
+	assert!(
+		matches!(run(&mut scope,"thread_record_chunk",&data).await,Err(Error::Invalid(message)) if message=="thread chunk exceeds 16000 characters")
+	);
+	assert_eq!(
+		scope.calls.last().unwrap(),
+		&format!("record:artifact:{id}")
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn a_missing_output_identifier_rejects_the_effect_before_journaling(mut scope: Scope) {
+	scope.output = None;
+	assert!(
+		matches!(run(&mut scope,"message",&json!({"key":"id","content":"saved"})).await,Err(Error::Upstream(failure)) if failure.to_string()=="remote output identifier missing")
+	);
+	assert!(scope.journal.is_empty());
+	assert_eq!(scope.calls.last().unwrap(), "apply");
+}
 
+#[rstest]
+#[tokio::test]
+async fn claims_bind_the_complete_inspected_agent_definition(mut scope: Scope) {
+	let definition = agent();
+	let data = json!({"entry":definition,"revision":8});
+	assert!(run(&mut scope, "claim", &data).await.is_ok());
+	assert_eq!(
+		scope.applied[0]["effect"],
+		json!({"kind":"claim","revision":8,"agent":definition})
+	);
+}
 #[rstest]
 #[case::only_reference(json!({"id":"agent","version":"1"}))]
 #[case::changed_config(json!({"id":"agent","version":"1","kind":"agent","name":{"en":"Fixture agent"},"description":{"en":"Fixture description"},"capabilities":[],"tags":[],"languages":[],"skills":[],"schema":{},"config":{"tools":["other-tool"]}}))]
@@ -1394,6 +1741,24 @@ fn assign_data() -> Value {
 	json!({"key":"assign","task_id":Uuid::from_u128(5),"policy":"policy","reason":"work"})
 }
 #[rstest]
+#[tokio::test]
+async fn forwarded_assignment_needs_the_grants_own_child_and_is_replay_journaled(mut scope: Scope) {
+	let child = scope.child();
+	scope.additional.insert(child.id, child);
+	let data = assign_data();
+	assert_eq!(
+		run(&mut scope, "task_assign", &data).await.unwrap(),
+		json!({"saved":true})
+	);
+	assert!(scope.calls.contains(&"builtin:task_assign".to_string()));
+	assert_eq!(
+		scope.applied[0]["effect"],
+		json!({"kind":"assign","child":Uuid::from_u128(5),"policy":"policy","reason":"work"})
+	);
+	assert_eq!(scope.journal[0]["key"], json!("task_assign:assign"));
+	assert_eq!(scope.calls.last().unwrap(), "live");
+}
+#[rstest]
 #[case::not_created_by_this_grant(false, false)]
 #[case::another_task_of_the_thread(true, true)]
 #[tokio::test]
@@ -1415,8 +1780,82 @@ async fn forwarded_assignment_refuses_a_task_the_grant_did_not_create(
 	assert!(scope.applied.is_empty());
 	assert!(scope.journal.is_empty());
 }
+#[rstest]
+#[tokio::test]
+async fn forwarded_assignment_refuses_fields_it_does_not_define(mut scope: Scope) {
+	let child = scope.child();
+	scope.additional.insert(child.id, child);
+	let mut data = assign_data();
+	data["node_id"] = json!("aidash://elsewhere");
+	assert!(matches!(
+		run(&mut scope, "task_assign", &data).await,
+		Err(Error::Invalid(_))
+	));
+	assert!(scope.applied.is_empty());
+}
 fn connection_prompt() -> String {
 	json!({"resource":"https://mcp.example.com","scopes":["read"],"reason":"needed","tool":"connection_request","message":"Connect"}).to_string()
+}
+#[rstest]
+#[tokio::test]
+async fn forwarded_connection_request_asks_the_home_person_under_human_request_authority(
+	mut scope: Scope,
+) {
+	let data = json!({"key":"ask","prompt":connection_prompt()});
+	run(&mut scope, "connection_request", &data).await.unwrap();
+	assert!(
+		scope
+			.calls
+			.contains(&"builtin:connection_request".to_string())
+	);
+	assert!(scope.calls.contains(&"require:human.request".to_string()));
+	assert_eq!(
+		scope.applied[0]["effect"]["request_kind"],
+		aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn forwarded_connection_request_needs_a_person_at_the_root(mut scope: Scope) {
+	scope.person = false;
+	let data = json!({"key":"ask","prompt":connection_prompt()});
+	assert!(matches!(
+		run(&mut scope, "connection_request", &data).await,
+		Err(Error::Invalid(_))
+	));
+	assert!(scope.applied.is_empty());
+}
+#[rstest]
+#[case::not_json("not json")]
+#[case::other_tool(r#"{"tool":"human_request","resource":"https://mcp.example.com/"}"#)]
+#[case::not_canonical(r#"{"tool":"connection_request","resource":"HTTPS://MCP.EXAMPLE.COM"}"#)]
+#[tokio::test]
+async fn forwarded_connection_request_rechecks_the_prompt_the_tool_composed(
+	mut scope: Scope,
+	#[case] prompt: &str,
+) {
+	let data = json!({"key":"ask","prompt":prompt});
+	assert!(run(&mut scope, "connection_request", &data).await.is_err());
+	assert!(scope.applied.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn forwarded_thread_search_needs_thread_read_and_refuses_images(mut scope: Scope) {
+	let data = json!({"run_id":Uuid::from_u128(1),"input":{"query":"notes","limit":3}});
+	run(&mut scope, "thread_search", &data).await.unwrap();
+	assert!(scope.calls.contains(&"require:thread.read".to_string()));
+	assert_eq!(
+		scope.applied[0],
+		json!({"search":{"query":"notes","limit":3}})
+	);
+	assert!(scope.journal.is_empty(), "a search is a read");
+	scope.applied.clear();
+	let image = json!({"input":{"query":"x","image":{"file_id":"a"}}});
+	assert!(matches!(
+		run(&mut scope, "thread_search", &image).await,
+		Err(Error::Invalid(_))
+	));
+	assert!(scope.applied.is_empty());
 }
 
 fn outbound_prompt() -> String {
@@ -1580,4 +2019,15 @@ async fn the_home_serves_a_forwarded_tool_its_request_or_a_run_only_answer_names
 	run_requested(&mut scope, "task_assign", &assign_data(), &answered)
 		.await
 		.unwrap();
+}
+#[rstest]
+#[tokio::test]
+async fn older_operations_keep_only_the_binding_check_under_a_request(mut scope: Scope) {
+	// A Run's own traffic (here, a record read for its context) names no list.
+	let request = home_request(&[]);
+	let data = json!({"kind":"message","id":Uuid::from_u128(6)});
+	run_requested(&mut scope, "thread_record", &data, &request)
+		.await
+		.unwrap();
+	assert!(scope.calls.contains(&"builtin:thread_read".to_string()));
 }

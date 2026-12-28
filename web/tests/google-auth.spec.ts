@@ -140,6 +140,143 @@ for (const locale of ["ja-JP", "en-US"] as const) {
   });
 }
 
+for (const selected of [
+  "mapping:team:shared-mapping",
+  "deployment_administrator",
+  null,
+]) {
+  test(`personal onboarding ${selected ? `preserves explicitly selected ${selected}` : "defaults to personal access with a Deployment Administrator grant"}`, async ({
+    page,
+  }) => {
+    await installSession(page, {
+      deploymentAdministrator: true,
+      selected: selected ?? undefined,
+      mappings: [
+        personalMapping,
+        {
+          id: "shared-mapping",
+          tenant: "team",
+          subject: "alice",
+          personal: false,
+          credential_active: true,
+        },
+      ],
+    });
+    await page.route("**/api/session", (route) => {
+      expect(route.request().headers()["x-aidash-context"]).toBe(
+        selected ?? "mapping:acme:personal-mapping",
+      );
+      return route.fallback();
+    });
+    await page.goto("/collaboration");
+    await page
+      .getByRole("button", { name: "Account settings", exact: true })
+      .click();
+    await expect(
+      page.getByRole("combobox", {
+        name: "Choose the authority for this tab",
+      }),
+    ).toHaveValue(selected ?? "mapping:acme:personal-mapping");
+  });
+}
+
+test("a denied shared request keeps personal access and reports the failure", async ({
+  page,
+}) => {
+  await installSession(page);
+  await page.route("**/auth/registration", (route) =>
+    route.request().method() === "POST"
+      ? route.fulfill({ status: 403, json: { error: "Request rejected" } })
+      : route.fulfill({ json: null }),
+  );
+  await page.goto("/collaboration");
+  await page
+    .getByRole("button", { name: "Account settings", exact: true })
+    .click();
+  const request = page.getByRole("button", {
+    name: "Request access to shared tenant",
+    exact: true,
+  });
+  await request.click();
+  await expect(page.getByRole("alert")).toHaveText("Request rejected");
+  await expect(request).toBeEnabled();
+  await expect(
+    page.getByRole("combobox", {
+      name: "Choose the authority for this tab",
+    }),
+  ).toHaveValue("mapping:acme:personal-mapping");
+});
+
+test("legacy mappings still require an explicit authority choice", async ({
+  page,
+}) => {
+  await installSession(page, {
+    personalAccount: false,
+    mappings: [{ ...personalMapping, personal: false }],
+  });
+  await page.goto("/collaboration");
+  await expect(
+    page.getByRole("heading", {
+      name: "Choose the authority for this tab",
+    }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "acme / alice", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Deployment Administrator", exact: true }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "acme / alice", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Account settings", exact: true })
+    .click();
+  await expect(
+    page.getByRole("button", {
+      name: "Request access to shared tenant",
+      exact: true,
+    }),
+  ).toHaveCount(0);
+});
+
+test("a revoked personal credential is not selected automatically", async ({
+  page,
+}) => {
+  await installSession(page, {
+    deploymentAdministrator: true,
+    mappings: [
+      { ...personalMapping, credential_active: false },
+      {
+        id: "shared-mapping",
+        tenant: "team",
+        subject: "alice",
+        personal: false,
+        credential_active: true,
+      },
+    ],
+  });
+  const selected: string[] = [];
+  await page.route("**/api/session", (route) => {
+    selected.push(route.request().headers()["x-aidash-context"]);
+    return route.fallback();
+  });
+  await page.goto("/collaboration");
+  await expect(
+    page.getByRole("heading", {
+      name: "Choose the authority for this tab",
+    }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "team / alice", exact: true }),
+  ).toBeVisible();
+  expect(selected).toEqual([]);
+  await page.getByRole("button", { name: "team / alice", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Account settings", exact: true }),
+  ).toBeVisible();
+  expect(selected).toContain("mapping:team:shared-mapping");
+  expect(selected).not.toContain("mapping:acme:personal-mapping");
+});
+
 test("a saved personal selection with an inactive credential returns to the chooser", async ({
   page,
 }) => {
@@ -177,4 +314,48 @@ test("a saved personal selection with an inactive credential returns to the choo
   ).toBeVisible();
   expect(selected).toContain("deployment_administrator");
   expect(selected).not.toContain("mapping:acme:personal-mapping");
+});
+
+test("a disabled personal mapping keeps the shared-access request", async ({
+  page,
+}) => {
+  await installSession(page, {
+    selected: "mapping:team:shared-mapping",
+    mappings: [
+      {
+        id: "shared-mapping",
+        tenant: "team",
+        subject: "alice",
+        personal: false,
+        credential_active: true,
+      },
+    ],
+  });
+  let registration: { status: string; expires_at: string } | null = null;
+  await page.route("**/auth/registration", (route) => {
+    if (route.request().method() === "POST")
+      registration = {
+        status: "pending",
+        expires_at: "2099-01-01T00:00:00Z",
+      };
+    return route.fulfill({ json: registration });
+  });
+  await page.goto("/collaboration");
+  await page
+    .getByRole("button", { name: "Account settings", exact: true })
+    .click();
+  await page
+    .getByRole("button", {
+      name: "Request access to shared tenant",
+      exact: true,
+    })
+    .click();
+  await expect(
+    page.getByText("Your registration is awaiting approval.", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("combobox", {
+      name: "Choose the authority for this tab",
+    }),
+  ).toHaveValue("mapping:team:shared-mapping");
 });

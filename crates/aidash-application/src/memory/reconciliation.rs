@@ -520,6 +520,18 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn a_pair_with_a_verdict_in_force_is_not_asked_again() {
+		let judge = judge(vec![]);
+		let mut input = input(vec![fact(1, "v1", 0, None), fact(2, "v2", 60, None)]);
+		input.resolved_pairs = BTreeSet::from([pair_key(Uuid::from_u128(1), Uuid::from_u128(2))]);
+		let out = run(&input, &judge, &StubFreshness::new(None, 0))
+			.await
+			.unwrap();
+		assert_eq!(out, ReconciliationOutcome::default());
+		assert_eq!(judge.calls.load(Ordering::SeqCst), 0);
+	}
+
+	#[tokio::test]
 	async fn a_newer_source_version_holds_its_pairs_and_makes_room_for_others() {
 		let decision = |winner: u128, loser: u128| ModelDecision::Supersede {
 			winner_fact_id: Uuid::from_u128(winner),

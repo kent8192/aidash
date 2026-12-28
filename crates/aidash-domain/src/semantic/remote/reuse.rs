@@ -70,6 +70,13 @@ mod tests {
 	}
 
 	#[rstest]
+	#[case::same_step(1)]
+	#[case::later_step(4)]
+	fn a_ready_operation_of_this_run_authorizes_its_step_and_later_ones(#[case] step: i32) {
+		assert_eq!(cited().authorizes(RUN, GRANT, step), Ok(()));
+	}
+
+	#[rstest]
 	#[case::another_run(|c: &mut CitedOperation| c.admission_id = Uuid::from_u128(9))]
 	#[case::another_grant(|c: &mut CitedOperation| c.grant_id = Uuid::from_u128(9))]
 	#[case::not_ready(|c: &mut CitedOperation| c.ready = false)]
@@ -78,5 +85,21 @@ mod tests {
 		let mut operation = cited();
 		change(&mut operation);
 		assert_eq!(operation.authorizes(RUN, GRANT, 2), Err(Refusal::Foreign));
+	}
+
+	#[rstest]
+	#[case::unchanged("corpus-1", Some("corpus-1"), Ok(()))]
+	#[case::changed("corpus-2", Some("corpus-1"), Err(Refusal::Stale))]
+	#[case::never_recorded("corpus-1", None, Err(Refusal::Stale))]
+	fn only_an_unchanged_corpus_keeps_the_retrieval_current(
+		#[case] current: &str,
+		#[case] recorded: Option<&str>,
+		#[case] expected: Result<(), Refusal>,
+	) {
+		let operation = CitedOperation {
+			corpus_digest: recorded.map(str::to_owned),
+			..cited()
+		};
+		assert_eq!(operation.current(current), expected);
 	}
 }

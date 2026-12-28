@@ -3029,6 +3029,45 @@ fn store_settings_validate_shape_without_loading_keys() {
 	);
 }
 
+#[test]
+fn tenant_secrets_are_offered_only_where_the_store_can_hold_them() {
+	use aidash_server::apps::identity::serializers::provider_credentials::Settings;
+	let fingerprint = json!({"env":"AIDASH_PROVIDER_FINGERPRINT_KEY"});
+	// A PostgreSQL Store reads Tenant Secrets locally.
+	let postgres = json!({"fingerprint_key":fingerprint.clone(),"store":{"kind":"postgres","master_key":{"env":"AIDASH_PROVIDER_STORE_MASTER_KEY"}}});
+	assert!(
+		serde_json::from_value::<Settings>(postgres)
+			.unwrap()
+			.offers_tenant_secrets()
+	);
+	// A Secret Manager Store is write-only: without its broker, Tenant
+	// Secrets stay unavailable.
+	let cloud = json!({"fingerprint_key":fingerprint,"store":{"kind":"secret_manager","byok_project_id":"byok-project","environment_id":"local"}});
+	assert!(
+		!serde_json::from_value::<Settings>(cloud.clone())
+			.unwrap()
+			.offers_tenant_secrets()
+	);
+	let mut brokered = cloud;
+	brokered["tenant_secret_broker"] = json!({
+		"endpoint":"https://broker.example.test",
+		"issuer":"aidash-server",
+		"audience":"local-tsec",
+		"kid":"kms/tenant-secret"
+	});
+	assert!(
+		serde_json::from_value::<Settings>(brokered)
+			.unwrap()
+			.offers_tenant_secrets()
+	);
+	// No Store at all offers none.
+	assert!(
+		!serde_json::from_value::<Settings>(json!({}))
+			.unwrap()
+			.offers_tenant_secrets()
+	);
+}
+
 #[rstest]
 #[tokio::test]
 async fn bootstrap_loads_trimmed_keys_and_fails_closed_without_valid_key_sources(

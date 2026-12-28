@@ -10,8 +10,8 @@ use aidash_server::{
 		federation::remote::models::Delegation,
 		federation::transactions::{
 			models::{
-				AtomicCoordinator, AtomicParticipant, coordinator_records,
-				states::{AtomicCoordinatorDecision, AtomicParticipantPhase},
+				AtomicCoordinator, AtomicHistory, AtomicParticipant, coordinator_records,
+				states::{AtomicCoordinatorDecision, AtomicHistoryRole, AtomicParticipantPhase},
 			},
 			services::decisions::CoordinatorTransition,
 		},
@@ -24,7 +24,8 @@ use aidash_server::{
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::Model;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SimpleExpr,
 };
 use rstest::rstest;
 use serde_json::{Value, json};

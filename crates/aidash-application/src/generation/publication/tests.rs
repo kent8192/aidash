@@ -183,6 +183,22 @@ async fn a_queued_request_with_earlier_exposure_tools_still_publishes(
 }
 #[rstest]
 #[tokio::test]
+async fn a_queued_request_from_an_explicit_template_still_publishes(
+	mut publication: Publication,
+	specification: Spec,
+	mut job: Request,
+) {
+	job.definition["config"]["prompt_cache"] = json!("explicit");
+	publish(&mut publication, &job, &specification)
+		.await
+		.unwrap();
+	assert_eq!(
+		publication.calls,
+		["replace", "authority", "register", "approve", "history"]
+	);
+}
+#[rstest]
+#[tokio::test]
 async fn a_nested_subject_is_delegated_only_by_the_last_current_ancestor(
 	mut publication: Publication,
 	specification: Spec,
@@ -273,6 +289,42 @@ async fn invalid_generated_authority_never_reaches_storage(
 	assert!(publication.calls.is_empty());
 }
 #[rstest]
+#[tokio::test]
+async fn revision_exhaustion_does_not_mutate_or_publish_authority(
+	mut publication: Publication,
+	specification: Spec,
+	job: Request,
+) {
+	publication.snapshot.revision = i64::MAX;
+	let before = json!(publication.snapshot);
+	assert!(
+		matches!(publish(&mut publication,&job,&specification).await,Err(Error::Invalid(message)) if message=="authorization revision exhausted")
+	);
+	assert_eq!(json!(publication.snapshot), before);
+	assert!(publication.calls.is_empty());
+}
+#[rstest]
+#[case("authority",vec!["replace","authority"])]
+#[case("register",vec!["replace","authority","register"])]
+#[case("approve",vec!["replace","authority","register","approve"])]
+#[case("history",vec!["replace","authority","register","approve","history"])]
+#[tokio::test]
+async fn a_publication_failure_stops_before_the_next_atomic_step(
+	mut publication: Publication,
+	specification: Spec,
+	job: Request,
+	#[case] operation: &'static str,
+	#[case] expected: Vec<&'static str>,
+) {
+	publication.fail = Some(operation);
+	assert!(
+		publish(&mut publication, &job, &specification)
+			.await
+			.is_err()
+	);
+	assert_eq!(publication.calls, expected);
+}
+#[rstest]
 #[case::no_approver(None, true)]
 #[case::approver_lost_catalog_approve(Some("owner"), false)]
 #[tokio::test]
@@ -291,6 +343,20 @@ async fn a_publication_without_a_current_catalog_approver_is_refused(
 	));
 	assert!(!publication.calls.contains(&"approve"));
 	assert!(!publication.calls.contains(&"history"));
+}
+#[rstest]
+#[tokio::test]
+async fn malformed_definition_remains_a_json_error_before_authority_mutation(
+	mut publication: Publication,
+	specification: Spec,
+	mut job: Request,
+) {
+	job.definition = json!({"id":false});
+	assert!(matches!(
+		publish(&mut publication, &job, &specification).await,
+		Err(Error::Json(_))
+	));
+	assert!(publication.calls.is_empty());
 }
 #[rstest]
 #[tokio::test]
@@ -369,6 +435,12 @@ async fn check(live: &mut Live) -> Result<()> {
 	.await
 }
 #[rstest]
+#[tokio::test]
+async fn ordinary_agents_need_no_generation_ancestry(mut live: Live) {
+	check(&mut live).await.unwrap();
+	assert_eq!(live.calls, ["jobs"]);
+}
+#[rstest]
 #[case("tenant")]
 #[case("status")]
 #[case("expiry")]
@@ -407,6 +479,18 @@ async fn current_worker_checks_deny_each_stale_or_unbound_generation(
 }
 #[rstest]
 #[tokio::test]
+async fn ancestor_task_binding_is_distinct_from_the_executing_generated_agent(mut live: Live) {
+	let mut ancestor = test_support::request(5);
+	ancestor.agent_id = "ancestor".into();
+	ancestor.task_id = Uuid::from_u128(7);
+	ancestor.home_node = "aidash://home".into();
+	ancestor.foreign_intent = Some(serde_json::json!({}));
+	live.jobs = [ancestor, test_support::request(1)].into();
+	check(&mut live).await.unwrap();
+	assert_eq!(live.calls.len(), 3);
+}
+#[rstest]
+#[tokio::test]
 async fn any_revoked_ancestor_stops_the_whole_worker_chain(mut live: Live) {
 	let mut ancestor = test_support::request(5);
 	ancestor.agent_id = "ancestor".into();
@@ -416,6 +500,14 @@ async fn any_revoked_ancestor_stops_the_whole_worker_chain(mut live: Live) {
 		check(&mut live).await,
 		Err(Error::ForbiddenBecause(_))
 	));
+	assert_eq!(live.calls.len(), 2);
+}
+#[rstest]
+#[tokio::test]
+async fn policy_storage_failure_stops_before_execution(mut live: Live) {
+	live.jobs.push(test_support::request(1));
+	live.fail = true;
+	assert!(matches!(check(&mut live).await, Err(Error::Internal(_))));
 	assert_eq!(live.calls.len(), 2);
 }
 

@@ -69,6 +69,71 @@ async fn a_rejected_minimum_pauses_without_resending_it(
 }
 
 #[rstest::rstest]
+#[case::length("length", Failure::OutputTruncated)]
+#[case::content_filter("content_filter", Failure::Refused)]
+#[tokio::test]
+async fn a_terminal_answer_pauses_and_never_dispatches_its_tool_call(
+	#[case] finish: &str,
+	#[case] reason: Failure,
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+) {
+	// The provider includes a tool call alongside a terminal finish reason.
+	let l = LongRun::new(runtime, json!({})).await;
+	let run = l.delegate().await;
+	l.raw(json!({"choices":[{"index":0,"finish_reason":finish,"message":{"role":"assistant",
+		"content":null,"tool_calls":[{"id":"cut","type":"function","function":{"name":"plugin_0","arguments":"{}"}}]}}],
+		"usage":{"prompt_tokens":10,"completion_tokens":1024}}));
+
+	// Act
+	let paused = l.context_paused(run.id, reason).await;
+
+	// Assert
+	assert_eq!(l.inferences().len(), 1);
+	assert_eq!(l.effects(), 0);
+	assert!(tool_results(&paused).is_empty());
+	l.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn openrouter_requests_disable_provider_transforms_so_only_the_policy_reduces_context(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+) {
+	// The first tool turn gives recovery a concrete result to offload.
+	let l = LongRun::openrouter(runtime).await;
+	let run = l.delegate().await;
+	l.call("call-0", "plugin_0", json!({}), None);
+	l.tool_result(large("evidence", 9000));
+	l.reject(400, json!({"error":{"code":"provider_context_overflow"}}));
+	l.reply(json!({"role":"assistant","content":"Finished"}), 1);
+
+	// Act
+	l.complete(run.id).await;
+
+	// Assert: every request on the wire, including the reduced retry, turns
+	// OpenRouter's middle-out compression off.
+	let inferences = l.inferences();
+	assert_eq!(inferences.len(), 3, "{inferences:?}");
+	for body in &inferences {
+		assert_eq!(body["transforms"], json!([]), "{body}");
+		assert!(
+			body["plugins"]
+				.as_array()
+				.unwrap()
+				.contains(&json!({"id":"context-compression","enabled":false}))
+		);
+		assert!(body.get("max_tokens").is_none());
+		assert_eq!(body["model"], "vendor/fixture-small");
+	}
+	assert_eq!(l.effects(), 1);
+	l.close().await;
+}
+
+#[rstest::rstest]
 #[tokio::test]
 async fn mid_generation_window_exhaustion_is_billed_without_acceptance_or_recovery(
 	#[future(awt)]

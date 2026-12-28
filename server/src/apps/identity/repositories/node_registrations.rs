@@ -458,3 +458,42 @@ pub(crate) async fn enabled_of(
 		.map(registration_of)
 		.collect()
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use uuid::Uuid;
+
+	#[test]
+	fn optional_relay_runs_preserve_sql_null_and_reject_invalid_json() {
+		let mut row = Row::new();
+		row.insert("relay_runs".into(), QueryValue::Null);
+		assert_eq!(
+			optional_json::<Vec<Uuid>>(&row, "relay_runs").unwrap(),
+			None
+		);
+		row.insert("relay_runs".into(), QueryValue::Json(None));
+		assert_eq!(
+			optional_json::<Vec<Uuid>>(&row, "relay_runs").unwrap(),
+			None
+		);
+
+		let relay = Uuid::from_u128(1);
+		row.insert(
+			"relay_runs".into(),
+			QueryValue::Json(Some(Box::new(serde_json::json!([relay])))),
+		);
+		assert_eq!(
+			optional_json::<Vec<Uuid>>(&row, "relay_runs").unwrap(),
+			Some(vec![relay])
+		);
+
+		for malformed in [serde_json::Value::Null, serde_json::json!(["not-a-uuid"])] {
+			row.insert(
+				"relay_runs".into(),
+				QueryValue::Json(Some(Box::new(malformed))),
+			);
+			assert!(optional_json::<Vec<Uuid>>(&row, "relay_runs").is_err());
+		}
+	}
+}

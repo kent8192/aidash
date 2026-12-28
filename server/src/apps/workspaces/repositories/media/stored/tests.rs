@@ -54,6 +54,26 @@ fn a_digest_is_checked_once_for_each_media_type_it_is_sent_as() {
 	);
 }
 
+#[test]
+fn media_the_model_is_not_shown_is_checked_too() {
+	let withheld = missing(attachment());
+	let batch = HumanMediaBatch {
+		references: Vec::new(),
+		parts: vec![handle("b", "image/png", true)],
+		withheld,
+		through_seq: None,
+		has_more: false,
+	};
+	let mut checked = CheckedMedia::default();
+	let digests = |checked: &CheckedMedia| -> Vec<_> {
+		let left = checked.unchecked_batch(&batch).into_iter();
+		left.map(|handle| handle.sha256).collect()
+	};
+	assert_eq!(digests(&checked), ["b", "a"]);
+	checked.checked.insert(("a".into(), "image/png".into()));
+	assert_eq!(digests(&checked), ["b"]);
+}
+
 fn missing(selection: ModelMedia) -> Vec<MediaHandle> {
 	vec![MediaHandle {
 		media_type: "image/png".into(),
@@ -75,6 +95,17 @@ fn attachment() -> ModelMedia {
 		expected_digest: "a".into(),
 		wav: false,
 	})
+}
+
+#[test]
+fn a_selected_attachment_without_bytes_is_lost_only_after_the_last_round() {
+	let mut checked = CheckedMedia::selected();
+	for _ in 1..MISSING_ROUNDS {
+		checked.count_missing(missing(attachment())).unwrap();
+		assert!(checked.lost().is_empty());
+	}
+	checked.count_missing(missing(attachment())).unwrap();
+	assert_eq!(checked.lost(), HashSet::from(["a".to_owned()]));
 }
 
 #[test]

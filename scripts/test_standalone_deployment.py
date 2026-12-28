@@ -76,6 +76,24 @@ class StandaloneDeploymentTests(unittest.TestCase):
                 for name in ("postgres-password", "auth-owner-password", "marketplace-app-password", "marketplace-client-secret"):
                     self.assertNotIn((self.directory / name).read_text().strip(), rendered)
 
+    def test_every_standalone_helm_example_renders_with_non_root_read_only_runtime(self):
+        chart = ROOT / "enterprise/deploy/standalone-service"
+        for values in sorted(chart.glob("*.values.yaml")):
+            with self.subTest(values=values.name):
+                output = subprocess.check_output(["helm", "template", "fixture", str(chart), "-f", str(values),
+                                                  "--set-string", "image=registry.example/product@sha256:" + "a" * 64])
+                objects = [item for item in yaml.safe_load_all(output) if item]
+                pod = next(item for item in objects if item["kind"] == "Deployment")["spec"]["template"]["spec"]
+                self.assertTrue(pod["securityContext"]["runAsNonRoot"])
+                container = pod["containers"][0]
+                self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
+                self.assertFalse(container["securityContext"]["allowPrivilegeEscalation"])
+                self.assertEqual(container["readinessProbe"]["httpGet"]["path"], "/healthz")
+                for mount in container["volumeMounts"]:
+                    volume = next(volume for volume in pod["volumes"] if volume["name"] == mount["name"])
+                    if "secret" in volume:
+                        self.assertTrue(mount["readOnly"])
+
     def render_chart(self, *arguments):
         chart = ROOT / "enterprise/deploy/standalone-service"
         output = subprocess.check_output(["helm", "template", "fixture", str(chart), *arguments,
@@ -121,6 +139,24 @@ class StandaloneDeploymentTests(unittest.TestCase):
                     # Private gRPC never admits the edge, and every peer names a namespace.
                     self.assertNotIn({"podSelector": {"matchLabels": {"aidash.run/edge": "env"}}}, by_port[9091])
                     self.assertTrue(all("namespaceSelector" in peer for peer in by_port[9091]))
+
+    def test_default_values_render_no_network_policy_and_unsafe_rules_are_refused(self):
+        self.assertFalse([item for item in self.render_chart() if item["kind"] == "NetworkPolicy"])
+        enabled = ["--set", "networkPolicy.enabled=true"]
+        edge = "networkPolicy.ingress[0].from[0].podSelector.matchLabels.aidash\\.run/edge=env"
+        for name, arguments in (
+            ("no rules", enabled),
+            ("empty from", enabled + ["--set", "networkPolicy.ingress[0].port=http"]),
+            ("empty selector", enabled + ["--set", "networkPolicy.ingress[0].port=http",
+                                           "--set-json", 'networkPolicy.ingress[0].from=[{"podSelector":{}}]']),
+            ("empty match labels", enabled + ["--set", "networkPolicy.ingress[0].port=http",
+                                               "--set-json", 'networkPolicy.ingress[0].from=[{"podSelector":{"matchLabels":{}}}]']),
+            ("ip block", enabled + ["--set", "networkPolicy.ingress[0].port=http",
+                                     "--set-json", 'networkPolicy.ingress[0].from=[{"ipBlock":{"cidr":"0.0.0.0/0"}}]']),
+            ("grpc without grpc enabled", enabled + ["--set", "networkPolicy.ingress[0].port=grpc", "--set", edge]),
+        ):
+            with self.subTest(name=name), self.assertRaises(subprocess.CalledProcessError):
+                self.render_chart(*arguments)
 
 
 if __name__ == "__main__":

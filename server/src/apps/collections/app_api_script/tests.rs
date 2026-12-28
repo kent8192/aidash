@@ -48,6 +48,17 @@ fn inline_code_reaches_neither_models_nor_agents_nor_events() {
 }
 
 #[rstest]
+#[case::nothing(&[], false)]
+#[case::another_effect(&["records:write", "notify"], false)]
+#[case::the_effect(&["events:emit"], true)]
+fn a_script_sends_events_only_when_it_declares_them(
+	#[case] effects: &[&str],
+	#[case] allowed: bool,
+) {
+	assert_eq!(events::require_declared(&script(effects)).is_ok(), allowed);
+}
+
+#[rstest]
 fn a_key_belongs_to_its_caller_and_its_target() {
 	let caller = |invocation| AppCallerScope {
 		invocation_id: Some(invocation),

@@ -138,3 +138,84 @@ fn current_failure_prevents_receipt_decoding_or_disclosure(
 		Some(crate::semantic::recovery::Recovery::new(reason, retry))
 	);
 }
+#[rstest]
+fn a_ready_view_offers_no_recovery(binding: Binding, record: Record) {
+	let view = project(&binding, None, Some(record)).unwrap();
+	assert_eq!(view.recovery, None);
+	assert!(json!(view).get("recovery").is_none());
+}
+
+#[rstest]
+#[case::spent("durable_memory_budget", Failure::DurableMemoryBudget)]
+#[case::future("future_budget_cause", Failure::ContextBudget)]
+fn permanent_journal_errors_block_claims_and_receipt_disclosure(
+	binding: Binding,
+	mut record: Record,
+	#[case] code: &str,
+	#[case] expected: Failure,
+) {
+	record.state = crate::semantic::remote::journal::OperationState::Failed;
+	record.error = Some(code.into());
+	record.receipt = Some(json!({"private":"a receipt must not be decoded"}));
+	assert!(
+		matches!(super::super::journal::claim_plan(&record, Utc::now()), super::super::journal::ClaimPlan::Rejected(reason) if reason == expected)
+	);
+	let view = project(&binding, None, Some(record)).unwrap();
+	assert_eq!(view.reason, Some(expected));
+	assert_eq!(view.state, "paused");
+	assert_eq!(view.result_count, None);
+	assert_eq!(view.retrieved_at, None);
+	assert_eq!(
+		view.recovery.unwrap().actions,
+		[crate::semantic::recovery::Action::CreateFollowUpTask]
+	);
+}
+#[rstest]
+fn disabled_and_unstarted_bindings_keep_their_original_initial_state(
+	binding: Binding,
+	mut record: Record,
+) {
+	record.receipt = Some(Value::Null);
+	let disabled = project(
+		&Binding::Disabled {},
+		Some(Failure::Authority),
+		Some(record),
+	)
+	.unwrap();
+	assert_eq!(disabled.state, "disabled");
+	assert_eq!(disabled.operation_id, None);
+	assert_eq!(disabled.reason, Some(Failure::Authority));
+	assert_eq!(
+		disabled.recovery,
+		Some(crate::semantic::recovery::Recovery::new(
+			Failure::Authority,
+			false
+		)),
+		"a disabled Binding still carries the typed actions for its cause"
+	);
+	let pending = project(&binding, None, None).unwrap();
+	assert_eq!(pending.state, "pending");
+	assert_eq!(pending.retry_count, 0);
+}
+#[rstest]
+fn provenance_keeps_identity_and_digests_without_source_or_result_text(receipt: Receipt) {
+	let view = Provenance::from(receipt.clone());
+	assert_eq!(view.home_node, receipt.home_node);
+	assert_eq!(view.sources.len(), 1);
+	assert_eq!(view.sources[0].entry_id, receipt.sources[0].entry_id);
+	assert_eq!(view.sources[0].revision, 8);
+	assert_eq!(view.sources[0].content_digest, "source-digest");
+	assert_eq!(view.sources[0].agent.as_deref(), Some("agent"));
+	assert!(view.allowances.is_empty());
+	assert_eq!(view.allowance_node, "");
+	let value = json!(view);
+	assert!(value.get("query").is_none());
+	assert!(value["sources"][0].get("source").is_none());
+	assert!(value["sources"][0].get("text").is_none());
+	assert!(!value.to_string().contains("private"));
+}
+#[rstest]
+fn malformed_ready_receipt_remains_a_contract_error(binding: Binding, mut record: Record) {
+	record.receipt = Some(json!({"invalid":"receipt"}));
+	assert!(project(&binding, None, Some(record)).is_err());
+}

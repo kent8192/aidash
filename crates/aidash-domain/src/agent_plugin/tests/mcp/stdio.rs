@@ -64,6 +64,40 @@ fn a_command_must_be_one_executable_token(#[case] command: &str) {
 }
 
 #[rstest]
+#[case::node("node", Executable::Node)]
+#[case::npm("npm", Executable::Npm)]
+#[case::npx("npx", Executable::Npx)]
+#[case::python3("python3", Executable::Python3)]
+#[case::uv("uv", Executable::Uv)]
+#[case::uvx("uvx", Executable::Uvx)]
+fn the_runner_images_bare_commands_are_supported(
+	#[case] name: &str,
+	#[case] executable: Executable,
+) {
+	assert_eq!(
+		the_only_server(json!({"type": "stdio", "command": name})),
+		McpServer::Stdio(stdio(Command::Bare(executable)))
+	);
+}
+
+#[rstest]
+#[case::python("python")]
+#[case::bash("bash")]
+#[case::deno("deno")]
+#[case::case_sensitive("Node")]
+#[case::dot("..")]
+fn any_other_bare_command_is_skipped_as_unsupported(#[case] name: &str) {
+	assert_eq!(
+		the_only_finding(json!({"type": "stdio", "command": name})),
+		skipped(
+			Component::Server("srv".into()),
+			Reason::UnsupportedCommand,
+			name
+		)
+	);
+}
+
+#[rstest]
 #[case::simple("./bin/server.js", "bin/server.js")]
 #[case::nested("./bin/tool/run.sh", "bin/tool/run.sh")]
 #[case::dot_segment("./bin/./server.js", "bin/server.js")]
@@ -106,6 +140,29 @@ fn a_command_that_is_not_a_file_of_the_plugin_is_skipped(#[case] command: &str) 
 			Reason::MissingCommand,
 			command
 		)
+	);
+}
+
+#[test]
+fn args_and_env_are_kept() {
+	let server = the_only_server(json!({
+		"type": "stdio",
+		"command": "npx",
+		"args": ["-y", "@scope/pkg@1.2.3", "--root", "${PLUGIN_ROOT}"],
+		"env": {"B": "2", "A": "${PLUGIN_DATA}/x"},
+	}));
+	assert_eq!(
+		server,
+		McpServer::Stdio(StdioServer {
+			args: ["-y", "@scope/pkg@1.2.3", "--root", "${PLUGIN_ROOT}"]
+				.map(String::from)
+				.to_vec(),
+			env: BTreeMap::from([
+				("A".into(), "${PLUGIN_DATA}/x".into()),
+				("B".into(), "2".into())
+			]),
+			..stdio(Command::Bare(Executable::Npx))
+		})
 	);
 }
 

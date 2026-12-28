@@ -105,6 +105,16 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(any('link' in call or 'delete' in call for call in calls))
         self.assertEqual(json.loads(self.manifest.read_text())['status'], 'creating')
 
+    def test_explicit_no_organization_project_lifecycle(self):
+        m = json.loads(self.manifest.read_text())
+        m['parent'] = 'none'
+        m['broker_digest'] = None
+        self.manifest.write_text(json.dumps(m))
+        self.call('create')
+        self.call('cleanup')
+        self.assertEqual(json.loads(self.manifest.read_text())['status'], 'shutdown_verified')
+        self.assertFalse(any(any(arg.startswith(('--folder=', '--organization=')) for arg in call) for call in json.loads(self.db.read_text())['calls']))
+
     def test_explicit_routing_and_verified_shutdown(self):
         self.call('create')
         result = self.call('cleanup')
@@ -286,6 +296,15 @@ class LifecycleTests(unittest.TestCase):
         self.call('probe', '--requests', str(requests), ok=False)
         self.assertFalse(any('print-access-token' in call for call in json.loads(self.db.read_text())['calls']))
 
+    def test_wrong_project_request_rejected_before_token_or_http(self):
+        self.call('create')
+        requests = self.root / 'requests.json'
+        requests.write_text(json.dumps([dict(id='bad', assumption=3, project='byok',
+            identity='aidash-test-broker@aidash-sbx-app-one.iam.gserviceaccount.com',
+            method='GET', url='https://secretmanager.googleapis.com/v1/projects/production-project/secrets/secret/versions/1:access', expected='allow')]))
+        self.call('probe', '--requests', str(requests), ok=False)
+        self.assertFalse(any('print-access-token' in call for call in json.loads(self.db.read_text())['calls']))
+
 
 class ResponseTests(unittest.TestCase):
     def test_denial_requires_exact_iam_boundary(self):
@@ -305,11 +324,31 @@ class ResponseTests(unittest.TestCase):
         detail['reason'] = 'SERVICE_DISABLED'
         self.assertEqual(runner.classify(403, body, spec), 'inconclusive')
 
+    def test_successful_forbidden_operation_is_failure(self):
+        self.assertEqual(runner.classify(200, {'accessToken': 'SECRET_TOKEN_REFLECTED'}, {'expected': 'deny'}), 'failed')
+
+    def test_malformed_denial_never_crashes_or_passes(self):
+        for body in (["SECRET_TOKEN_REFLECTED"], {"error": "SECRET_TOKEN_REFLECTED"}, {"error": {"status": "PERMISSION_DENIED", "details": ["SECRET_TOKEN_REFLECTED"]}}):
+            self.assertEqual(runner.classify(403, body, {"expected": "deny"}), "inconclusive")
+
     def test_http_success_requires_semantic_assertion(self):
         spec = {'expected': 'allow', 'assert': {'name': 'projects/1001/secrets/dummy'}}
         self.assertEqual(runner.classify(200, {'name': 'projects/1001/secrets/other'}, spec), 'failed')
         self.assertEqual(runner.classify(200, {'name': 'projects/1001/secrets/dummy'}, spec), 'passed')
         self.assertEqual(runner.classify(200, {}, {'expected': 'allow'}), 'observation_only')
+
+    def test_resource_requests_do_not_add_quota_project_permission(self):
+        class Response(io.BytesIO):
+            status = 204
+        with mock.patch('urllib.request.OpenerDirector.open', return_value=Response(b'')) as transport:
+            status, _ = runner.request({'url': 'https://secretmanager.googleapis.com/v1/projects/1001/secrets/dummy', 'method': 'DELETE'}, 'private-token', 'aidash-sbx-app-one')
+        self.assertEqual(status, 204)
+        self.assertFalse(transport.call_args.args[0].has_header('X-goog-user-project'))
+
+    def test_transport_error_and_redirect_never_become_denial(self):
+        with mock.patch('urllib.request.OpenerDirector.open', side_effect=OSError('SECRET_TOKEN_REFLECTED')):
+            self.assertEqual(runner.request({'url': 'https://secretmanager.googleapis.com/v1/projects/1001/secrets/dummy', 'method': 'GET'}, 'private-token', 'aidash-sbx-app-one'), (0, {}))
+        self.assertIsNone(runner.NoRedirect().redirect_request(None, None, None, None, None, None))
 
 
 if __name__ == '__main__':

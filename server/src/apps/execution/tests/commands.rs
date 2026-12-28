@@ -50,6 +50,90 @@ async fn schema_export_is_valid_json_without_runtime_settings_or_services(
 }
 
 #[rstest]
+#[case::help("--help", true, "Usage: manage runworker")]
+#[case::invalid_address("not-an-address", false, "probe address must be")]
+#[tokio::test]
+async fn worker_command_validates_arguments_before_loading_runtime_settings(
+	#[future(awt)]
+	#[from(management_process)]
+	_process_slot: tokio::sync::SemaphorePermit<'static>,
+
+	temp_dir: TempDir,
+	#[case] argument: &str,
+	#[case] success: bool,
+	#[case] expected: &str,
+) {
+	// Arrange
+	std::fs::write(temp_dir.path().join("base.toml"), "not valid TOML!").unwrap();
+	let mut command = Command::new(env!("CARGO_BIN_EXE_manage"));
+	command
+		.args(["runworker", argument])
+		.env_clear()
+		.env("TOKIO_WORKER_THREADS", "2")
+		.env("REINHARDT_SETTINGS_DIR", temp_dir.path())
+		.current_dir(temp_dir.path())
+		.kill_on_drop(true);
+	// Act
+	let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+		.await
+		.expect("argument validation does not start background services")
+		.unwrap();
+	// Assert
+	assert_eq!(output.status.success(), success);
+	let text = if success {
+		&output.stdout
+	} else {
+		&output.stderr
+	};
+	let text = String::from_utf8_lossy(text);
+	assert!(text.contains(expected), "{text}");
+}
+
+#[rstest]
+#[case::serve("serve")]
+#[case::server("server")]
+#[case::worker("worker")]
+#[case::openapi("openapi")]
+#[case::diagnostics("diagnostics")]
+#[case::activation("activation-provision")]
+#[tokio::test]
+async fn deployment_aliases_use_reinhardt_commands_before_runtime_configuration(
+	#[future(awt)]
+	#[from(management_process)]
+	_process_slot: tokio::sync::SemaphorePermit<'static>,
+
+	temp_dir: TempDir,
+	#[case] name: &str,
+) {
+	// Arrange
+	std::fs::write(temp_dir.path().join("base.toml"), "invalid TOML!").unwrap();
+	// Act: both binaries select the same registered command without opening DB/HTTP.
+	for binary in [env!("CARGO_BIN_EXE_aidash"), env!("CARGO_BIN_EXE_manage")] {
+		let mut command = Command::new(binary);
+		command
+			.args([name, "--help"])
+			.env_clear()
+			.env("TOKIO_WORKER_THREADS", "2")
+			.env("REINHARDT_SETTINGS_DIR", temp_dir.path())
+			.current_dir(temp_dir.path())
+			.kill_on_drop(true);
+		let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+			.await
+			.unwrap()
+			.unwrap();
+		// Assert
+		assert!(
+			output.status.success(),
+			"{}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+		let text = String::from_utf8_lossy(&output.stdout);
+		assert!(text.contains(name), "{text}");
+		assert!(text.contains("Usage:"), "{text}");
+	}
+}
+
+#[rstest]
 #[case::toml("toml", "aidash://file-target")]
 #[case::legacy("legacy", "aidash://legacy-target")]
 #[case::composed("composed", "aidash://composed-target")]
@@ -164,6 +248,50 @@ nats_url = "${{REINHARDT_ACTIVATION_TEST_NATS}}"
 		);
 	}
 	// The container owns all created streams and consumers, including failed cases.
+}
+
+#[rstest]
+#[case::acceptance("acceptance")]
+#[case::evaluation("evaluation")]
+#[case::memory("remote-memory")]
+#[case::cache("cache")]
+#[tokio::test]
+async fn diagnostics_are_registered_static_commands_instead_of_example_binaries(
+	#[future(awt)]
+	#[from(management_process)]
+	_process_slot: tokio::sync::SemaphorePermit<'static>,
+
+	temp_dir: TempDir,
+	#[case] profile: &str,
+) {
+	// Arrange
+	std::fs::write(temp_dir.path().join("base.toml"), "invalid TOML!").unwrap();
+	let mut command = Command::new(env!("CARGO_BIN_EXE_manage"));
+	command
+		.args(["diagnostics", profile])
+		.env_clear()
+		.env("TOKIO_WORKER_THREADS", "2")
+		.env("REINHARDT_SETTINGS_DIR", temp_dir.path())
+		.current_dir(temp_dir.path())
+		.kill_on_drop(true);
+	// Act
+	let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+		.await
+		.unwrap()
+		.unwrap();
+	// Assert
+	assert!(
+		output.status.success(),
+		"{}",
+		String::from_utf8_lossy(&output.stderr)
+	);
+	let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+	assert!(!document.as_object().unwrap().is_empty());
+	assert!(document.as_object().unwrap().values().any(|value| {
+		value
+			.as_str()
+			.is_some_and(|query| query.contains("SELECT") || query.contains("UPDATE"))
+	}));
 }
 
 #[rstest]

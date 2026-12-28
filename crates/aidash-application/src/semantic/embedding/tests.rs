@@ -248,6 +248,95 @@ async fn provider_outage_keeps_conservative_charge_and_hides_provider_details(
 	assert_eq!(*calls.lock().unwrap(), ["reserve", "provider"]);
 	assert!(scope.reported.lock().unwrap().is_empty());
 }
+/// A rejected key or a broken response contract is not an outage, so it must
+/// not become the transient `Unavailable` failure that a Run retries.
+#[rstest]
+#[case::key_rejected(
+	|| Error::RemoteSemantic(aidash_domain::semantic::Failure::Configuration),
+	aidash_domain::semantic::Failure::Configuration
+)]
+#[case::provider_contract(
+	|| Error::RemoteSemantic(aidash_domain::semantic::Failure::ProviderContract),
+	aidash_domain::semantic::Failure::ProviderContract
+)]
+#[case::model_not_found(
+	|| Error::RemoteSemantic(aidash_domain::semantic::Failure::EmbeddingModelNotFound),
+	aidash_domain::semantic::Failure::EmbeddingModelNotFound
+)]
+#[tokio::test]
+async fn provider_rejection_and_contract_violation_keep_their_typed_reason(
+	#[case] failure: fn() -> Error,
+	#[case] reason: aidash_domain::semantic::Failure,
+) {
+	let (calls, mut scope, mut provider) = fixture();
+	provider.failure = Some(failure);
+	let error = run_invoke(
+		&mut scope,
+		&provider,
+		Uuid::from_u128(1),
+		&configuration(),
+		"query",
+		Origin::Query(Some(Uuid::from_u128(2))),
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		matches!(error, Error::RemoteSemantic(actual) if actual == reason),
+		"{error:?}"
+	);
+	assert_eq!(*calls.lock().unwrap(), ["reserve", "provider"]);
+	assert!(scope.reported.lock().unwrap().is_empty());
+}
+#[rstest]
+#[case::network(|| Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))]
+#[case::data_protection(|| {
+	use aidash_domain::data_protection::{DataProtection, Destination};
+	DataProtection { forbid_keyless_endpoints: true, ..Default::default() }
+		.permits(Destination::TenantKeyless).unwrap_err().into()
+})]
+#[tokio::test]
+async fn a_refused_keyless_destination_is_not_an_outage(#[case] failure: fn() -> Error) {
+	let (calls, mut scope, mut provider) = fixture();
+	provider.failure = Some(failure);
+	let reason = failure().to_string();
+	assert!(configuration().provider_credential.is_none());
+	let error = run_invoke(
+		&mut scope,
+		&provider,
+		Uuid::from_u128(1),
+		&configuration(),
+		"query",
+		Origin::Query(Some(Uuid::from_u128(2))),
+	)
+	.await
+	.unwrap_err();
+	assert_eq!(error.to_string(), reason);
+	assert!(matches!(
+		error,
+		Error::ForbiddenBecause(_) | Error::Domain(_)
+	));
+	assert_eq!(*calls.lock().unwrap(), ["reserve", "provider"]);
+}
+/// A Run without a pin for the provider keeps the typed outcome, so Drive
+/// search can fall back to name and path matches (#1476).
+#[tokio::test]
+async fn an_unbound_provider_keeps_its_typed_outcome() {
+	let (_, mut scope, mut provider) = fixture();
+	provider.failure = Some(|| Error::ProviderUnbound {
+		provider: "openrouter".into(),
+	});
+	let error = run_invoke(
+		&mut scope,
+		&provider,
+		Uuid::from_u128(1),
+		&configuration(),
+		"query",
+		Origin::Query(Some(Uuid::from_u128(2))),
+	)
+	.await
+	.unwrap_err();
+	assert!(matches!(error, Error::ProviderUnbound { .. }));
+}
 #[rstest]
 #[tokio::test]
 async fn settlement_error_keeps_adapter_identity_and_withholds_embedding() {
@@ -266,6 +355,53 @@ async fn settlement_error_keeps_adapter_identity_and_withholds_embedding() {
 	assert!(matches!(error, Error::Port(error) if error.is::<AdapterFailure>()));
 	assert_eq!(*calls.lock().unwrap(), ["reserve", "provider", "settle"]);
 	assert_eq!(*scope.reported.lock().unwrap(), [Some(1)]);
+}
+
+struct TenantScope;
+#[async_trait]
+impl SemanticEmbeddingScope for TenantScope {
+	async fn reserve(
+		&mut self,
+		_: Uuid,
+		_: &EmbeddingConfig,
+		_: aidash_domain::semantic::EmbeddingInput<'_>,
+		_: Origin,
+	) -> Result<Option<Box<dyn EmbeddingAllowance>>> {
+		Ok(None)
+	}
+}
+struct RevokedProvider;
+#[async_trait]
+impl EmbeddingProvider for RevokedProvider {
+	async fn embed(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &EmbeddingConfig,
+		_: aidash_domain::semantic::EmbeddingInput<'_>,
+	) -> Result<Embedding> {
+		Err(Error::Invalid("Provider Credential is not active".into()))
+	}
+}
+#[rstest]
+#[tokio::test]
+async fn revoked_tenant_embedding_remains_a_non_retryable_state_error() {
+	let mut config = configuration();
+	config.provider = "openrouter".into();
+	config.endpoint = "https://openrouter.ai/api/v1".into();
+	config.provider_credential = Some("openrouter".into());
+	let error = run_invoke(
+		&mut TenantScope,
+		&RevokedProvider,
+		Uuid::now_v7(),
+		&config,
+		"query",
+		Origin::Query(None),
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		matches!(error, Error::Invalid(ref message) if message == "Provider Credential is not active")
+	);
 }
 
 #[tokio::test]

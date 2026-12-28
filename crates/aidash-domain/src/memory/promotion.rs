@@ -293,6 +293,27 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn target_defaults_to_runs_node_and_resolves_explicit_targets() {
+		let home = NodeName::derived("home");
+		let other = NodeName::derived("other");
+		assert_eq!(
+			PromotionTarget::default().resolve_scope(&home),
+			MemoryScope::Node(home.clone())
+		);
+		assert_eq!(
+			PromotionTarget::Node {
+				node: Some(other.clone())
+			}
+			.resolve_scope(&home),
+			MemoryScope::Node(other)
+		);
+		assert_eq!(
+			PromotionTarget::Tenant.resolve_scope(&home),
+			MemoryScope::Tenant
+		);
+	}
+
+	#[test]
 	fn non_escalation_distinguishes_own_personal_from_third_party_restricted() {
 		let node_a = NodeName::derived("node-a");
 		let node_b = NodeName::derived("node-b");
@@ -370,6 +391,31 @@ mod tests {
 		assert_eq!(
 			evaluate_memory_read("alice", &alice, &tenant, false, false),
 			Err(PromotionBlockReason::MemoryDocumentScopeExceedsTarget)
+		);
+	}
+
+	#[test]
+	fn markdown_validation_and_candidate_rendering_are_bounded_and_utf8_safe() {
+		assert!(validate_episode_markdown(None, "   ").is_err());
+		assert!(validate_episode_markdown(None, "ok\0bad").is_err());
+		assert!(validate_episode_markdown(Some("bad\ntitle"), "ok").is_err());
+		assert!(validate_episode_markdown(None, &"a".repeat(MAX_EPISODE_BYTES + 1)).is_err());
+		assert_eq!(
+			validate_episode_markdown(None, "  手順メモ  ").unwrap(),
+			("Promoted episode".into(), "手順メモ".into())
+		);
+		let big = "日本語".repeat(MAX_EPISODE_BYTES);
+		let rendered = render_episode_candidate("run", &big, &["docs/spec.md".into()], &[]);
+		assert!(rendered.starts_with("# Memory Episode\n"));
+		assert!(rendered.len() <= MAX_EPISODE_BYTES);
+		assert!(std::str::from_utf8(rendered.as_bytes()).is_ok());
+		let formatted = format_blocked_error(&BTreeSet::from([
+			PromotionBlockReason::ExternalCallDependency,
+			PromotionBlockReason::MemoryDocumentRestricted,
+		]));
+		assert_eq!(
+			formatted,
+			"episode_promotion_blocked:memory_document_restricted,external_call_dependency"
 		);
 	}
 }

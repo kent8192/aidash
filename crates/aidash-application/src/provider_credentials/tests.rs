@@ -401,6 +401,29 @@ async fn lifecycle_rotates_disables_revokes_irreversibly_and_keeps_tombstone() {
 	assert!(repo.0.lock().await.rows.contains_key(&id));
 }
 #[tokio::test]
+async fn invalid_key_is_never_stored_and_metadata_never_serializes_secret_references() {
+	let (s, repo, store) = service();
+	let id = Uuid::now_v7();
+	assert!(
+		s.create(
+			"alpha",
+			id,
+			Provider::Openrouter,
+			"invalid-key".into(),
+			"actor"
+		)
+		.await
+		.is_err()
+	);
+	assert!(store.state.lock().await.is_empty());
+	assert_eq!(repo.0.lock().await.rows[&id].state, State::Deleted);
+	let v = create(&s, "alpha").await;
+	let json = serde_json::to_string(&v).unwrap();
+	assert!(!json.contains("secret_resource"));
+	assert!(!json.contains("pinned_version"));
+	assert!(!json.contains("valid-provider-key"));
+}
+#[tokio::test]
 async fn tenant_fingerprints_and_quota_are_isolated_and_bindings_require_active_local_rows() {
 	let (s, _, _) = service();
 	let a = create(&s, "alpha").await;
@@ -479,6 +502,36 @@ async fn tenant_fingerprints_and_quota_are_isolated_and_bindings_require_active_
 		.await,
 		Err(Error::Conflict(_))
 	));
+}
+#[tokio::test]
+async fn pending_reconciliation_uses_rows_and_cleans_only_expired_pending_resources() {
+	let (s, repo, store) = service();
+	let active = create(&s, "alpha").await;
+	let active_id = active.provider_credential.id;
+	let mut pending = repo.0.lock().await.rows[&active_id].clone();
+	pending.id = Uuid::now_v7();
+	pending.secret_resource = store.resource(pending.id);
+	pending.state = State::Pending;
+	pending.created_at = Utc::now() - Duration::minutes(6);
+	let id = pending.id;
+	repo.0.lock().await.rows.insert(id, pending);
+	crate::OutsideTx::test_root(async |outside| store.create(outside, "alpha", id).await)
+		.await
+		.unwrap();
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| s.reconcile(outside).await)
+			.await
+			.unwrap(),
+		1
+	);
+	assert_eq!(repo.0.lock().await.rows[&id].state, State::Deleted);
+	assert!(
+		store
+			.state
+			.lock()
+			.await
+			.contains_key(&store.resource(active_id))
+	);
 }
 
 #[tokio::test]
@@ -578,6 +631,46 @@ async fn run_resolve(
 		async |outside| access.resolve(outside, context, endpoint, source).await,
 	))
 	.await
+}
+
+#[tokio::test]
+async fn unbind_preserves_revision_and_allows_deleting_the_last_credential() {
+	let (s, _, _) = service();
+	let row = create(&s, "alpha").await.provider_credential;
+	s.bind("alpha", Provider::Openrouter, row.id, 0, "actor")
+		.await
+		.unwrap();
+	assert!(matches!(
+		s.bind("alpha", Provider::Openrouter, None, 0, "actor")
+			.await,
+		Err(Error::Conflict(_))
+	));
+	let unbound = s
+		.bind("alpha", Provider::Openrouter, None, 1, "actor")
+		.await
+		.unwrap();
+	assert_eq!(unbound.revision, 2);
+	assert_eq!(unbound.provider_credential_id, None);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| s
+			.delete(outside, "alpha", row.id, row.revision, "actor")
+			.await)
+		.await
+		.unwrap()
+		.state,
+		State::Deleted
+	);
+}
+/// A plan-only Provider Catalog entry has no Provider Credential to bind.
+#[tokio::test]
+async fn bindings_refuse_plan_only_providers() {
+	let (s, repo, _) = service();
+	assert!(
+		s.bind("alpha", Provider::Chatgpt, None, 0, "actor")
+			.await
+			.is_err()
+	);
+	assert!(repo.0.lock().await.bindings.is_empty());
 }
 
 #[async_trait]
@@ -729,6 +822,113 @@ async fn a_failed_rotation_destroys_only_what_it_did_not_pin(
 		assert_eq!(state[&resource][&new].1, "destroyed");
 		assert_eq!(state[&resource][&old].1, "enabled");
 	}
+}
+
+/// A later rotation can commit before a refused one is settled. The refused
+/// version then has a lower number than the pin, and is still destroyed.
+#[tokio::test]
+async fn a_refused_version_is_destroyed_after_a_later_rotation() {
+	let (s, repo, store) = service();
+	let first = create(&s, "alpha").await.provider_credential;
+	let resource = store.resource(first.id);
+	let mut refused = repo.0.lock().await.rows[&first.id].clone();
+	refused.pinned_version = Some(
+		crate::OutsideTx::test_root(async |outside| {
+			store
+				.add_version(outside, "alpha", &resource, &"refused-key-5678".into())
+				.await
+		})
+		.await
+		.unwrap(),
+	);
+	s.rotate(
+		"alpha",
+		first.id,
+		first.revision,
+		"replacement-key-5678".into(),
+		"actor",
+	)
+	.await
+	.unwrap();
+	let ClaimOutcome::Acquired(claim) = s
+		.repository
+		.acquire_claim("alpha", CLAIM_LEASE_SECONDS)
+		.await
+		.unwrap()
+	else {
+		panic!("the rotation released its claim");
+	};
+	crate::OutsideTx::test_root(async |outside| {
+		s.settle_failed_write(outside, claim, &refused).await
+	})
+	.await;
+	let state = store.state.lock().await;
+	let states: Vec<_> = (1..=3)
+		.map(|n| state[&resource][&format!("{resource}/versions/{n}")].1)
+		.collect();
+	assert_eq!(states, ["disabled", "destroyed", "enabled"]);
+}
+
+#[tokio::test]
+async fn committed_rotation_returns_metadata_and_reconciles_failed_old_version_cleanup() {
+	let (s, repo, store) = service();
+	let first = create(&s, "alpha").await.provider_credential;
+	let original = repo.0.lock().await.rows[&first.id].clone();
+	*store.disable_failure.lock().await = Some("rotation-cleanup-error-canary".into());
+	let rotated = s
+		.rotate(
+			"alpha",
+			first.id,
+			first.revision,
+			"replacement-key-5678".into(),
+			"actor",
+		)
+		.await
+		.unwrap();
+	assert_eq!(rotated.provider_credential.revision, first.revision + 1);
+	assert_eq!(rotated.provider_credential.last4, "5678");
+	assert_eq!(rotated.provider_credential.state, State::Active);
+	assert_eq!(
+		rotated.warnings,
+		[
+			"No spending limit is configured",
+			"Provider Credential rotation committed; previous version cleanup is pending",
+		]
+	);
+	// Only the provider's own finding concerns the key the user must review.
+	assert_eq!(
+		rotated.key_warnings().collect::<Vec<_>>(),
+		["No spending limit is configured"]
+	);
+	let serialized = serde_json::to_string(&rotated).unwrap();
+	assert!(!serialized.contains("rotation-cleanup-error-canary"));
+	assert!(!serialized.contains("replacement-key"));
+	let committed = repo.0.lock().await.rows[&first.id].clone();
+	assert_eq!(committed.revision, rotated.provider_credential.revision);
+	assert_ne!(committed.pinned_version, original.pinned_version);
+	let old = original.pinned_version.unwrap();
+	let new = committed.pinned_version.unwrap();
+	assert!(
+		crate::OutsideTx::test_root(async |outside| s.reconcile(outside).await)
+			.await
+			.is_err()
+	);
+	{
+		let versions = store.state.lock().await;
+		assert_eq!(versions[&committed.secret_resource][&old].1, "enabled");
+		assert_eq!(versions[&committed.secret_resource][&new].1, "enabled");
+	}
+	*store.disable_failure.lock().await = None;
+	crate::OutsideTx::test_root(async |outside| s.reconcile(outside).await)
+		.await
+		.unwrap();
+	let versions = store.state.lock().await;
+	assert_eq!(versions[&committed.secret_resource][&old].1, "disabled");
+	assert_eq!(versions[&committed.secret_resource][&new].1, "enabled");
+	assert_eq!(
+		repo.0.lock().await.rows[&first.id].revision,
+		committed.revision
+	);
 }
 
 #[tokio::test]
@@ -895,6 +1095,36 @@ async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_
 	assert_eq!(
 		repo.0.lock().await.rows[&first.id].revision,
 		revoked.revision
+	);
+}
+
+#[tokio::test]
+async fn deletion_commit_failure_preserves_metadata_and_key_material() {
+	let (s, repo, store) = service();
+	let first = create(&s, "alpha").await.provider_credential;
+	let original = repo.0.lock().await.rows[&first.id].clone();
+	repo.0.lock().await.commit_failure = true;
+	assert!(
+		crate::OutsideTx::test_root(async |outside| s
+			.delete(outside, "alpha", first.id, first.revision, "actor")
+			.await)
+		.await
+		.is_err()
+	);
+	assert!(store.version_lists.lock().await.is_empty());
+	let data = repo.0.lock().await;
+	assert_eq!(data.rows[&first.id].state, State::Active);
+	assert_eq!(data.rows[&first.id].revision, first.revision);
+	assert_eq!(data.rows[&first.id].pinned_version, original.pinned_version);
+	assert!(
+		data.events
+			.iter()
+			.all(|(_, event, _)| event != "provider_credential.deleted")
+	);
+	assert!(
+		store.state.lock().await[&original.secret_resource]
+			.values()
+			.all(|v| v.1 == "enabled")
 	);
 }
 
@@ -1156,6 +1386,44 @@ async fn authorization_connects_and_reconnects_with_a_deep_link_digest() {
 				.as_str()
 		)
 	);
+}
+#[tokio::test]
+async fn rejected_or_replayed_codes_and_wrong_verifiers_store_nothing() {
+	let (s, repo, store, _) = authorizing(&[("only-code", "sk-or-v1-issued-key")]);
+	let wrong = SecretString::from("wrong-verifier");
+	let failure = crate::OutsideTx::test_root(async |outside| {
+		s.authorize(
+			outside,
+			"alpha",
+			Provider::Openrouter,
+			Target::Connect { id: Uuid::now_v7() },
+			"only-code",
+			&wrong,
+			"actor",
+		)
+		.await
+	})
+	.await
+	.unwrap_err();
+	// No key was issued, so there is nothing to clean up at the provider.
+	assert!(failure.key_settings_url.is_none());
+	let failure = crate::OutsideTx::test_root(async |outside| {
+		s.authorize(
+			outside,
+			"alpha",
+			Provider::Openrouter,
+			Target::Connect { id: Uuid::now_v7() },
+			"expired-code",
+			&"fixture-verifier".into(),
+			"actor",
+		)
+		.await
+	})
+	.await
+	.unwrap_err();
+	assert!(failure.key_settings_url.is_none());
+	assert!(repo.0.lock().await.rows.is_empty());
+	assert!(store.state.lock().await.is_empty());
 }
 #[tokio::test]
 async fn failures_after_the_exchange_report_the_issued_key_settings_page() {

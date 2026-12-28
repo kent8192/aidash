@@ -177,6 +177,27 @@ impl ExecutionGrantSession for Scope {
 }
 
 #[rstest]
+#[case::scoped(true)]
+#[case::untenanted(false)]
+#[tokio::test]
+async fn worker_admission_reads_only_the_grant(#[case] scoped: bool) {
+	let (run, binding, _) = fixture();
+	let repository = Repository {
+		current: scoped.then_some(binding),
+		calls: Mutex::new(vec![]),
+		fail: None,
+	};
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| grant(outside, &repository, &run).await)
+			.await
+			.unwrap()
+			.is_some(),
+		scoped
+	);
+	assert_eq!(*repository.calls.lock().unwrap(), ["grant"]);
+}
+
+#[rstest]
 #[tokio::test]
 async fn invalid_scoped_binding_is_refused() {
 	let (run, mut binding, _) = fixture();
@@ -191,6 +212,52 @@ async fn invalid_scoped_binding_is_refused() {
 		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(*repository.calls.lock().unwrap(), ["grant"]);
+}
+
+#[rstest]
+#[case::grant("grant")]
+#[tokio::test]
+async fn admission_preserves_adapter_error_identity(#[case] fail: &'static str) {
+	let repository = Repository {
+		current: None,
+		calls: Mutex::new(vec![]),
+		fail: Some(fail),
+	};
+	let Err(Error::Port(error)) = crate::OutsideTx::test_root(async |outside| {
+		grant(outside, &repository, &fixture().0).await
+	})
+	.await
+	else {
+		panic!("expected original port error")
+	};
+	assert!(error.downcast_ref::<std::io::Error>().is_some());
+	assert_eq!(repository.calls.lock().unwrap().last(), Some(&fail));
+}
+
+#[rstest]
+#[case::durable(true)]
+#[case::transient(false)]
+#[tokio::test]
+async fn binding_retains_every_delegator_and_requires_the_thread(#[case] durable: bool) {
+	let (run, initial, _) = fixture();
+	let mut scope = Scope::default();
+	bind_worker(&mut scope, &run, &initial, durable)
+		.await
+		.unwrap();
+	assert_eq!(scope.subjects, initial.subject_chain);
+	assert_eq!(scope.selected, Some((run.id, Some(durable))));
+	assert_eq!(scope.context, json!({"thread":"context"}));
+	assert_eq!(
+		scope.calls,
+		[
+			"required_grant",
+			"subjects",
+			"worker",
+			"thread",
+			"context",
+			"require"
+		]
+	);
 }
 
 #[rstest]
@@ -213,6 +280,20 @@ async fn changed_authority_retries_before_thread_or_worker_selection(#[case] cre
 }
 
 #[rstest]
+#[tokio::test]
+async fn missing_required_grants_preserve_storage_failure_identity() {
+	let mut scope = Scope {
+		current: None,
+		..Default::default()
+	};
+	assert!(matches!(
+		bind_worker(&mut scope, &fixture().0, &fixture().1, true).await,
+		Err(Error::Port(_))
+	));
+	assert_eq!(scope.calls, ["required_grant"]);
+}
+
+#[rstest]
 #[case::binding(false)]
 #[case::refresh(true)]
 #[tokio::test]
@@ -228,6 +309,72 @@ async fn authority_binding_cannot_bypass_a_thread_denial(#[case] refreshed: bool
 	};
 	assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 	assert_eq!(scope.calls.last(), Some(&"require"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn management_inheritance_preserves_the_full_grant_without_worker_side_effects() {
+	let mut scope = Scope::default();
+	scope.identity.credential_id = Uuid::from_u128(9);
+	inherit_run(&mut scope, &fixture().0).await.unwrap();
+	assert_eq!(scope.subjects, fixture().1.subject_chain);
+	assert_eq!(scope.calls, ["optional_grant", "subjects"]);
+	assert!(scope.selected.is_none());
+}
+
+#[rstest]
+#[case::missing(false)]
+#[case::mismatch(true)]
+#[tokio::test]
+async fn management_inheritance_retains_the_existing_visibility_errors(#[case] mismatch: bool) {
+	let mut scope = Scope::default();
+	if mismatch {
+		scope.identity.subject = "other".into();
+	} else {
+		scope.current = None;
+	}
+	let result = inherit_run(&mut scope, &fixture().0).await;
+	if mismatch {
+		assert!(matches!(result,Err(Error::NotFound(message)) if message=="run unavailable"));
+	} else {
+		assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
+	}
+	assert_eq!(scope.calls, ["optional_grant"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn refresh_locks_policy_and_credential_before_the_current_grant() {
+	let mut scope = Scope::default();
+	refresh_worker(&mut scope, "aidash://node", &fixture().0)
+		.await
+		.unwrap();
+	assert_eq!(
+		scope.calls,
+		[
+			"refresh",
+			"optional_grant",
+			"subjects",
+			"worker",
+			"thread",
+			"context",
+			"require"
+		]
+	);
+	assert_eq!(scope.subjects, fixture().1.subject_chain);
+	assert_eq!(scope.selected, Some((fixture().0.id, None)));
+}
+
+#[rstest]
+#[tokio::test]
+async fn refreshed_credential_mismatch_never_selects_a_worker() {
+	let mut scope = Scope::default();
+	scope.identity.credential_id = Uuid::from_u128(9);
+	assert!(
+		matches!(refresh_worker(&mut scope,"aidash://node",&fixture().0).await,Err(Error::Internal(message)) if message=="execution authority changed; retry boundary")
+	);
+	assert_eq!(scope.calls, ["refresh", "optional_grant"]);
+	assert!(scope.selected.is_none());
 }
 
 #[rstest]
@@ -294,4 +441,32 @@ async fn task_origin_cannot_replace_an_already_delegated_authority() {
 	));
 	assert_eq!(scope.calls, ["local_origin"]);
 	assert_eq!(scope.subjects, ["root", "different-delegator"]);
+}
+
+#[rstest]
+#[case::refresh("refresh")]
+#[case::grant("optional_grant")]
+#[case::thread("thread")]
+#[case::decision("require")]
+#[tokio::test]
+async fn refresh_preserves_scoped_adapter_errors(#[case] fail: &'static str) {
+	let mut scope = Scope {
+		fail: Some(fail),
+		..Default::default()
+	};
+	let Err(Error::Port(error)) = refresh_worker(&mut scope, "aidash://node", &fixture().0).await
+	else {
+		panic!("expected original port error")
+	};
+	assert!(error.downcast_ref::<std::io::Error>().is_some());
+	assert_eq!(scope.calls.last(), Some(&fail));
+}
+
+#[rstest]
+#[case::agent("agent", true)]
+#[case::user("user", false)]
+#[case::missing("missing", false)]
+fn execution_admission_requires_an_agent_subject(#[case] subject: &str, #[case] permitted: bool) {
+	let bundle:PolicyBundle=serde_json::from_value(json!({"tenant":"tenant","subjects":{"agent":{"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme"),"delegated_by":null},"user":{"kind":"user","delegated_by":null}}})).unwrap();
+	assert_eq!(require_agent(&bundle, subject).is_ok(), permitted);
 }

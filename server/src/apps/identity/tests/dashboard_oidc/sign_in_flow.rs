@@ -263,6 +263,45 @@ async fn only_the_browser_that_began_a_login_can_finish_it(#[future(awt)] rig: R
 	assert_eq!(rig.count("dashboard_sessions").await, 0);
 }
 
+// While the provider's token endpoint cannot be reached, the callback
+// refuses and signs nobody in; it never falls back to trusting the code.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_unreachable_token_endpoint_signs_nobody_in(#[future(awt)] rig: Rig) {
+	let login = rig.begin().await;
+	rig.provider.worker.reset_handlers();
+	rig.provider
+		.worker
+		.handle(reinhardt_test::msw::rest::post("/token").network_error());
+	let response = rig
+		.callback(Some(&login.cookie), &login.params["state"], "fixture-code")
+		.await;
+	assert_eq!(response.status(), 401);
+	assert_eq!(rig.count("dashboard_identities").await, 0);
+	assert_eq!(rig.count("dashboard_sessions").await, 0);
+}
+
+// An issuer whose discovery document is unavailable begins no login and
+// keeps no pending login for the browser.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_unavailable_issuer_begins_no_login(#[future(awt)] rig: Rig) {
+	let mut federation = rig.federation.clone();
+	let down = Provider::start().await;
+	down.worker.reset_handlers();
+	federation.config.oidc.as_mut().unwrap().issuer = down.issuer();
+	let mut app = common::application(federation).await;
+	app.api_http = Arc::new(browser_client().base_url(&app.server.url).build());
+	let response = app
+		.api_http
+		.request(Method::GET, &app.url("/auth/login"))
+		.send()
+		.await
+		.unwrap();
+	assert!(response.status().is_server_error(), "{}", response.status());
+	assert_eq!(rig.count("dashboard_login_transactions").await, 0);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn provider_logout_ends_only_the_named_browser_session(#[future(awt)] rig: Rig) {

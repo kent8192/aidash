@@ -33,6 +33,40 @@ fn policy(value: Value) -> PolicyBundle {
 }
 
 #[rstest::rstest]
+fn inherited_group_roles_require_matching_resource_and_environment_attributes() {
+	let rules = policy(document());
+	rules.validate().unwrap();
+	let mut request = input();
+	let decision = rules.evaluate(&request);
+	assert!(decision.allowed);
+	assert_eq!(decision.matched_policies, vec!["read"]);
+	assert!(decision.effective_roles.contains("editor"));
+	assert!(decision.effective_roles.contains("reader"));
+	request.environment = json!({"network":"public"});
+	assert!(!rules.evaluate(&request).allowed);
+	request.environment = json!({"network":"vpn"});
+	request.resource.attributes = json!({"team":"finance"});
+	assert!(!rules.evaluate(&request).allowed);
+}
+
+#[rstest::rstest]
+fn explicit_deny_overrides_allow_in_both_policy_orders() {
+	let mut doc = document();
+	doc["policies"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({"id":"deny","effect":"deny",
+        "subjects":{"ids":["alice"]},"actions":["*"],"resources":{"kinds":["*"]}}));
+	for _ in 0..2 {
+		let decision = policy(doc.clone()).evaluate(&input());
+		assert!(!decision.allowed);
+		assert_eq!(decision.reason, "explicit_deny");
+		assert!(decision.matched_policies.contains(&"deny".into()));
+		doc["policies"].as_array_mut().unwrap().reverse();
+	}
+}
+
+#[rstest::rstest]
 fn default_deny_and_tenant_boundary_apply_even_to_wildcard_policies() {
 	let mut doc = document();
 	doc["policies"] = json!([]);
@@ -47,6 +81,19 @@ fn default_deny_and_tenant_boundary_apply_even_to_wildcard_policies() {
 	request.subject = "unknown".into();
 	assert!(!rules.evaluate(&request).allowed);
 	request.subject = "Alice".into();
+	assert!(!rules.evaluate(&request).allowed);
+}
+
+#[rstest::rstest]
+fn missing_attributes_fail_closed_for_inequality_while_null_is_a_value() {
+	let mut doc = document();
+	doc["policies"][0]["condition"] = json!({"op":"not_eq","left":{"source":"resource","path":"/classification"},"right":{"source":"literal","value":"secret"}});
+	let rules = policy(doc);
+	let mut request = input();
+	assert!(!rules.evaluate(&request).allowed);
+	request.resource.attributes["classification"] = Value::Null;
+	assert!(rules.evaluate(&request).allowed);
+	request.resource.attributes["classification"] = json!("secret");
 	assert!(!rules.evaluate(&request).allowed);
 }
 
@@ -89,5 +136,45 @@ fn cycles_and_dangling_authority_references_are_rejected() {
 	}
 	let mut doc = document();
 	doc["subjects"]["alice"]["delegated_by"] = json!("worker");
+	assert!(policy(doc).validate().is_err());
+}
+
+#[rstest::rstest]
+fn malformed_expressions_duplicate_policy_ids_and_ambiguous_selectors_are_rejected() {
+	let mut doc = document();
+	doc["policies"][0]["condition"] = json!({"op":"any","conditions":[]});
+	assert!(policy(doc).validate().is_err());
+	let mut doc = document();
+	let duplicate = doc["policies"][0].clone();
+	doc["policies"].as_array_mut().unwrap().push(duplicate);
+	assert!(policy(doc).validate().is_err());
+	let mut doc = document();
+	doc["policies"][0]["subjects"] = json!({});
+	assert!(policy(doc).validate().is_err());
+	let mut doc = document();
+	doc["policies"][0]["conditon"] = json!({"op":"any","conditions":[]});
+	assert!(
+		serde_json::from_value::<PolicyBundle>(doc).is_err(),
+		"unknown fields must not silently remove constraints"
+	);
+}
+
+#[rstest::rstest]
+fn expression_depth_and_role_graph_limits_prevent_unbounded_evaluation() {
+	let mut expression = json!({"op":"exists","value":{"source":"environment","path":"/network"}});
+	for _ in 0..40 {
+		expression = json!({"op":"all","conditions":[expression]});
+	}
+	let mut doc = document();
+	doc["policies"][0]["condition"] = expression;
+	assert!(policy(doc).validate().is_err());
+	let mut doc = document();
+	for i in 0..40 {
+		doc["roles"][format!("role{i}")] = if i == 0 {
+			json!({})
+		} else {
+			json!({"inherits":[format!("role{}", i-1)]})
+		};
+	}
 	assert!(policy(doc).validate().is_err());
 }

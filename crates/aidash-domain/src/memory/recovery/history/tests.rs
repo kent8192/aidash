@@ -35,6 +35,31 @@ fn publish(history: &mut History, units: Vec<Floor>, recovering: bool) {
 }
 
 #[test]
+fn durable_history_keeps_failed_commit_floors_and_permanent_deletions() {
+	let mut history = seed();
+	publish(&mut history, vec![floor(1, false, "original")], false);
+	// There is deliberately no SQL outcome in this history: independent
+	// durability must survive a failed business commit.
+	publish(&mut history, vec![floor(2, true, "deleted")], false);
+	let revive = history
+		.next(
+			Uuid::new_v4(),
+			Change::Floors {
+				units: vec![floor(3, false, "revived")],
+				recovering: false,
+			},
+		)
+		.unwrap();
+	assert!(history.apply(&revive).is_err());
+	let saved = &history.ledger.units[&Uuid::from_u128(10)];
+	assert_eq!(
+		(saved.revision, saved.deleted, saved.digest.as_str()),
+		(2, true, "deleted")
+	);
+	assert_eq!(history.head.sequence, 2);
+}
+
+#[test]
 fn history_rejects_gaps_epoch_changes_and_same_revision_visible_rewrites() {
 	let mut history = seed();
 	publish(&mut history, vec![floor(1, false, "original")], false);

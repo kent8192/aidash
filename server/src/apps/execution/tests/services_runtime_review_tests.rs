@@ -1,3 +1,46 @@
+use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::test_root;
+
+#[rstest::rstest]
+#[tokio::test]
+async fn cancellation_only_poll_skips_the_input_lookup(#[future] database: DatabaseFixture) {
+	use crate::apps::workspaces::repositories::topology::test_fixtures::FixtureEnv;
+	use crate::egress_tests::statements::recorded;
+
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "acme").await;
+	let mut tx = env.begin().await;
+	let (_, run) = env.seed_conducted_card(&mut tx, "Polling").await;
+	tx.commit().await.unwrap();
+
+	let (store, tenancy) = (&env.store, &env.tenancy);
+	let poll = |seq| {
+		test_root(async move |outside| {
+			super::inference_interruption(outside, store, tenancy, run.id, seq).await
+		})
+	};
+	for (seq, input_reads) in [(i64::MAX, 0), (i64::MAX - 1, 1)] {
+		let (result, sql) = recorded(poll(seq)).await;
+		assert_eq!(result.unwrap(), None);
+		let reads = |table: &str| sql.iter().filter(|s| s.contains(table)).count();
+		assert_eq!(reads("task_executions"), 1);
+		assert_eq!(reads("run_inputs"), input_reads);
+	}
+
+	env.store
+		.control(
+			&env.tenancy,
+			run.id,
+			aidash_domain::RunControlAction::Cancel,
+		)
+		.await
+		.unwrap();
+	assert_eq!(
+		poll(i64::MAX).await.unwrap(),
+		Some(super::InferenceInterruption::Cancelled)
+	);
+}
+
 #[rstest::rstest]
 #[tokio::test(start_paused = true)]
 
@@ -22,6 +65,25 @@ async fn inference_interruption_poll_errors_do_not_signal_interruption(
 			"a failed control or input read must not interrupt the in-flight inference"
 		);
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_store_hands_the_deployment_capacity_to_its_object_runtime(
+	#[future(awt)] interruption_store: crate::store::Store,
+) {
+	// Without `[deployment]` the object store volume is not measured; startup
+	// passes the Deployment's values to both (#1168 decision 3).
+	assert_eq!(interruption_store.capabilities.2, None);
+	let capacity = aidash_domain::capacity::DeploymentCapacity {
+		search_seconds: 7,
+		object_storage_full_percent: 80,
+		scratch_capacity_bytes: Some(1 << 40),
+		..Default::default()
+	};
+	let store = interruption_store.with_capacity(capacity);
+	assert_eq!(store.capacity, capacity);
+	assert_eq!(store.capabilities.2, Some(capacity));
 }
 
 #[rstest::fixture]

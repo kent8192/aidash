@@ -709,6 +709,93 @@ fn a_fault_keeps_its_code_and_words(
 }
 
 #[rstest]
+#[case(Moved::TenantPolicy, "the Tenant policy", "The Tenant policy")]
+#[case(
+	Moved::ExecutionPod,
+	"the Run's Execution Pod",
+	"The Run's Execution Pod"
+)]
+#[case(
+	Moved::PodSettings,
+	"the Execution Pod settings",
+	"The Execution Pod settings"
+)]
+#[case(
+	Moved::PodCredential,
+	"the Execution Pod credential",
+	"The Execution Pod credential"
+)]
+#[case(Moved::WorkingArea, "the Working Area", "The Working Area")]
+fn a_moved_context_names_what_moved(
+	#[case] moved: Moved,
+	#[case] subject: &str,
+	#[case] opening: &str,
+) {
+	// Arrange
+	let fault = PodFault::ScratchContextChanged {
+		moved,
+		tool: "file_search".into(),
+	};
+
+	// Act
+	let explanation = fault.explain();
+
+	// Assert
+	assert_eq!(fault.kind(), FaultKind::Conflict);
+	assert_eq!(
+		fault.to_string(),
+		format!(
+			"SCRATCH_CONTEXT_CHANGED: {subject} changed while file_search ran. No results were returned. Submit the search again."
+		)
+	);
+	assert_eq!(explanation.code().as_str(), "scratch_context_changed");
+	assert_eq!(
+		explanation.message().as_str(),
+		format!("{opening} changed while the call ran, so its result was withheld.")
+	);
+	assert_eq!(explanation.same_call(), MAY);
+}
+
+#[rstest]
+#[case(
+	"apply_patch",
+	"The patch may already have been applied. Check the affected files before retrying."
+)]
+#[case("file_read", "No content was returned. Submit the read again.")]
+fn a_moved_context_keeps_the_advice_people_read(#[case] tool: &str, #[case] advice: &str) {
+	let fault = PodFault::ScratchContextChanged {
+		moved: Moved::WorkingArea,
+		tool: tool.into(),
+	};
+	assert_eq!(
+		fault.to_string(),
+		format!("SCRATCH_CONTEXT_CHANGED: the Working Area changed while {tool} ran. {advice}")
+	);
+}
+
+#[rstest]
+#[case(PodFault::InputUnreadable { words: words() }, QuoteAuthor::InputDecoder, "words")]
+#[case(PodFault::PodAdmissionFailed { words: words() }, QuoteAuthor::Service, "words")]
+#[case(PodFault::SessionReset { words: words() }, QuoteAuthor::Service, "words")]
+#[case(PodFault::ScratchAccessDenied { check: words() }, QuoteAuthor::Node, "words")]
+#[case(PodFault::DuplicatePatchPath { path: "a.md".into() }, QuoteAuthor::Node, "a.md")]
+#[case(PodFault::PatchDeleteOnlyRequired { path: "a.md".into() }, QuoteAuthor::Node, "a.md")]
+#[case(PodFault::BrowserRequestInvalid { words: words() }, QuoteAuthor::Service, "words")]
+#[case(PodFault::CapabilityRequestRefused { words: words() }, QuoteAuthor::Node, "words")]
+#[case(PodFault::AccessRefused { words: words() }, QuoteAuthor::Node, "words")]
+#[case(PodFault::NotFoundElsewhere { words: words() }, QuoteAuthor::Node, "words")]
+#[case(PodFault::ConflictElsewhere { words: words() }, QuoteAuthor::Node, "words")]
+#[case(PodFault::InvalidElsewhere { words: words() }, QuoteAuthor::Node, "words")]
+#[case(PodFault::Unclassified { words: words() }, QuoteAuthor::Node, "words")]
+fn run_time_words_of_a_fault_are_quoted(
+	#[case] fault: PodFault,
+	#[case] author: QuoteAuthor,
+	#[case] text: &str,
+) {
+	assert_eq!(quoted(&fault.explain()), [(author, text)]);
+}
+
+#[rstest]
 #[case(
 	RunnerAnswer::InvalidPath,
 	"invalid_path",
@@ -1187,6 +1274,48 @@ fn a_receipt_with_an_error_states_whether_anything_ran(
 	assert_eq!(error.code().as_str(), code);
 }
 
+#[test]
+fn a_receipt_keeps_its_output_as_a_quote_of_the_tool() {
+	// Arrange
+	let receipt = json!({
+		"status": "failed",
+		"exit_code": 7,
+		"effects_may_have_occurred": true,
+		"error": {"code": "PYTHON_ERROR", "message": "raised"},
+	});
+
+	// Act
+	let result = result_of("code_interpreter", receipt, false);
+
+	// Assert
+	let quotes = quoted(result.explanation().expect("an error result"));
+	let tool = QuoteAuthor::Tool {
+		name: ToolName::parse("code_interpreter").expect("a tool name"),
+	};
+	let (author, output) = quotes.last().expect("the receipt is quoted");
+	assert_eq!(*author, tool);
+	assert!(output.contains("\"exit_code\":7"), "{output}");
+	assert!(!output.contains("PYTHON_ERROR"), "{output}");
+}
+
+#[test]
+fn a_named_refusal_in_a_receipt_wins_over_its_error() {
+	// Arrange
+	let receipt = json!({
+		"status": "refused",
+		"error": {"code": "CONFLICT", "message": "other words"},
+		"refusal": PodFault::CopyWouldDisclose.refusal(),
+	});
+
+	// Act
+	let result = result_of("file_read", receipt, true);
+
+	// Assert
+	assert_eq!(result.status(), AgentStatus::Rejected);
+	let error = result.explanation().expect("an error result");
+	assert_eq!(error.code().as_str(), "copy_would_disclose");
+}
+
 #[rstest]
 #[case::failed(json!({"status": "failed", "error": {"code": "patch_helper_failed"}}), true)]
 #[case::uncertain(json!({"status": "uncertain", "error": {"code": "patch_claim_changed"}}), true)]
@@ -1223,4 +1352,41 @@ fn a_patch_that_did_not_succeed_after_it_was_sent_leaves_files_in_doubt(
 #[case("team_send", false)]
 fn only_receipts_of_this_family_are_read_here(#[case] name: &str, #[case] covered: bool) {
 	assert_eq!(covers(name), covered);
+}
+
+/// A tool of this family that `covers` does not name would have its receipts read without its own cases.
+/// `attachment_copy` is not here: the shared builtin adapter reads its refusals. The tools of
+/// `core.scratch@1` are retired and are only ever refused.
+#[test]
+fn every_tool_of_this_family_has_its_receipts_read_here() {
+	let family = [
+		"core.files@1",
+		"core.sandbox@1",
+		"core.processes@1",
+		"core.preview@1",
+		crate::browser::PROVIDER,
+	];
+	for name in crate::tool::ALL_BUILTINS.iter().copied() {
+		let ours = crate::tool::providers::core_provider(name)
+			.is_some_and(|provider| family.contains(&provider));
+		if ours && name != "attachment_copy" {
+			assert!(covers(name), "{name}");
+		}
+	}
+}
+
+#[rstest]
+#[case(RunnerAnswer::CommandNotFound.code(), &["process_list"])]
+#[case(RunnerAnswer::NotBackground.code(), &["process_list"])]
+#[case(PodFault::ProcessUnavailable { id: "p1".into() }.explain().code(), &["process_list"])]
+#[case(RunnerAnswer::CommandConflict.code(), &["shell_poll"])]
+#[case(PodFault::RetiredFileTool { name: words() }.explain().code(), &["shell", "apply_patch"])]
+#[case(RunnerAnswer::ScratchDiskFull.code(), &["shell"])]
+#[case(PodEnd::PatchDiskFull { words: words() }.explain().code(), &["shell"])]
+#[case(RunnerAnswer::PythonUnavailable.code(), &["shell"])]
+#[case(PodFault::CopyWouldDisclose.explain().code(), &[])]
+#[case(RunnerAnswer::InvalidPath.code(), &[])]
+fn a_way_forward_is_offered_by_operation(#[case] code: AgentCode, #[case] operations: &[&str]) {
+	let names: Vec<_> = ways(code, None).iter().map(|tool| tool.name()).collect();
+	assert_eq!(names, operations);
 }

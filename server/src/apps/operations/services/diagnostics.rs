@@ -69,3 +69,43 @@ impl CapabilityCommand for Diagnostics {
 		Ok(())
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	#[test]
+	fn every_cluster_profile_includes_the_generated_pgroonga_flush_query() {
+		let query = super::acceptance::pgroonga_ready();
+		assert!(query.contains("pgroonga_command"));
+		assert!(query.contains("io_flush"));
+		for document in [
+			super::acceptance::document(),
+			super::remote_memory::document(),
+		] {
+			assert_eq!(document["pgroonga_ready"], query);
+		}
+	}
+
+	#[test]
+	fn evaluation_usage_query_is_parameterless_and_excludes_lease_tokens() {
+		// Act
+		let query = super::evaluation::inference_usage();
+		// Assert
+		assert!(query.starts_with("SELECT row_to_json(\"e\")"), "{query}");
+		assert!(query.contains("FROM \"inference_usage\""), "{query}");
+		assert!(!query.contains("WHERE"), "{query}");
+		assert!(!query.contains(":'"), "{query}");
+		assert!(
+			query.contains("ORDER BY \"u\".\"created_at\" ASC, \"u\".\"attempt_id\" ASC"),
+			"{query}"
+		);
+		assert!(
+			query.contains("cache_diagnostic") && query.contains("LEFT JOIN"),
+			"{query}"
+		);
+		assert!(!query.contains("lease_token"), "{query}");
+		assert_eq!(
+			super::evaluation::document()["inference_usage"],
+			serde_json::json!(query)
+		);
+	}
+}

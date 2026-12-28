@@ -622,6 +622,48 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn ownership_classifies_owned_foreign_and_legacy_unknown() {
+		let ns = host::namespace();
+		let rt = host::runtime();
+		assert_eq!(
+			ownership(&json!({
+				"native_cleanup_namespace": ns,
+				"native_cleanup_root": rt,
+			})),
+			Ownership::Owned
+		);
+		assert_eq!(
+			ownership(&json!({
+				"native_cleanup_namespace": "other-sandbox",
+				"native_cleanup_root": rt,
+			})),
+			Ownership::Foreign
+		);
+		assert_eq!(
+			ownership(&json!({
+				"native_cleanup_namespace": ns,
+				"native_cleanup_root": "/run/other/runsc/k8s.io",
+			})),
+			Ownership::Foreign
+		);
+		assert_eq!(ownership(&json!({})), Ownership::LegacyUnknown);
+		assert_eq!(
+			ownership(&json!({"native_cleanup_namespace": ns})),
+			Ownership::LegacyUnknown
+		);
+	}
+
+	#[test]
+	fn backoff_grows_exponentially_and_caps_at_thirty_seconds() {
+		assert_eq!(backoff_duration(1), Duration::from_millis(200));
+		assert_eq!(backoff_duration(2), Duration::from_millis(400));
+		assert_eq!(backoff_duration(3), Duration::from_millis(800));
+		assert_eq!(backoff_duration(8), Duration::from_millis(25_600));
+		assert_eq!(backoff_duration(9), CLEANUP_BACKOFF_MAX);
+		assert_eq!(backoff_duration(100), CLEANUP_BACKOFF_MAX);
+	}
+
+	#[test]
 	fn due_retries_and_new_entries_take_turns_by_age() {
 		let start = Instant::now();
 		let path = |name: &str| PathBuf::from(format!("/q/{name}.json"));

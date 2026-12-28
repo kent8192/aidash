@@ -33,6 +33,21 @@ fn run(root: &Path, args: &[&str], input: &[u8], code: i32) -> Output {
 	out
 }
 
+#[test]
+fn image_handshake() {
+	let tmp = tempfile::tempdir().unwrap();
+	let version = run(tmp.path(), &["--version"], b"", 0);
+	assert_eq!(
+		version.stdout,
+		format!("aidash-acp {}\n", env!("CARGO_PKG_VERSION")).as_bytes()
+	);
+	let caps = run(tmp.path(), &["--capabilities"], b"", 0);
+	assert_eq!(
+		serde_json::from_slice::<Value>(&caps.stdout).unwrap(),
+		json!({"protocol_version":"1.0.0","capabilities":["account_sign_in","acp_process","job_files"]})
+	);
+}
+
 const SHA: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
 #[test]
@@ -60,6 +75,32 @@ fn binary_transfer_matches_python_manifest_and_rejects_changed_bytes() {
 		.unwrap()
 		.set_len((1 << 30) + 1)
 		.unwrap();
+	run(root, &["files", "manifest"], b"", 1);
+}
+
+#[test]
+fn empty_out_of_contract_directories_do_not_break_artifact_collection() {
+	let tmp = tempfile::tempdir().unwrap();
+	let root = tmp.path();
+	run(root, &["files", "stage", "report.txt", "3", SHA], b"abc", 0);
+	// Create empty directories whose paths violate the file contract (backslash and, on Linux, >1024 bytes).
+	let bad_dir = root.join("empty\\dir");
+	fs::create_dir(&bad_dir).unwrap();
+	#[cfg(target_os = "linux")]
+	{
+		let mut deep = root.join("cache");
+		for _ in 0..45 {
+			deep.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+		}
+		fs::create_dir_all(&deep).unwrap();
+	}
+	let manifest = run(root, &["files", "manifest"], b"", 0);
+	assert_eq!(
+		serde_json::from_slice::<Value>(&manifest.stdout).unwrap(),
+		json!([{"id":"023344cb-d4ee-5497-ba65-7358bc61ce9a","path":"report.txt","size":3,"digest":SHA}])
+	);
+	// A regular file inside an out-of-contract directory must still be rejected.
+	fs::write(bad_dir.join("bad.txt"), b"x").unwrap();
 	run(root, &["files", "manifest"], b"", 1);
 }
 

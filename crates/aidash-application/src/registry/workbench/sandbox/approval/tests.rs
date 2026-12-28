@@ -66,6 +66,20 @@ fn alice(person: Option<Uuid>) -> Approver {
 	}
 }
 
+#[test]
+fn the_eligible_starter_may_answer() {
+	assert_eq!(
+		standing(
+			&bundle(Value::Null),
+			Some(&alice(Some(PERSON))),
+			&started(),
+			&approval("tool", "tool.call_unapproved", true),
+			true
+		),
+		Standing::Askable
+	);
+}
+
 #[rstest]
 #[case::subject_credential(Some(alice(None)), started())]
 #[case::another_person(Some(alice(Some(Uuid::from_u128(6)))), started())]
@@ -112,6 +126,36 @@ fn a_call_the_policy_allows_needs_no_starter() {
 }
 
 #[test]
+fn a_denied_call_cannot_be_approved() {
+	let deny = json!({"id":"call","effect":"deny","subjects":{"ids":["alice"]},"actions":["tool.call_unapproved"],"resources":{"kinds":["tool"]}});
+	assert_eq!(
+		standing(
+			&bundle(deny),
+			Some(&alice(Some(PERSON))),
+			&started(),
+			&approval("tool", "tool.call_unapproved", true),
+			true
+		),
+		Standing::Refused
+	);
+}
+
+#[test]
+fn an_ineligible_starter_cannot_answer() {
+	let deny = json!({"id":"no-approval","effect":"deny","subjects":{"ids":["alice"]},"actions":["capability.approve"],"resources":{"kinds":["tool"]}});
+	assert_eq!(
+		standing(
+			&bundle(deny),
+			Some(&alice(Some(PERSON))),
+			&started(),
+			&approval("tool", "tool.call_unapproved", true),
+			true
+		),
+		Standing::Refused
+	);
+}
+
+#[test]
 fn only_known_actions_and_admitted_origins_are_asked() {
 	let starter = alice(Some(PERSON));
 	let check = |approval: &TestApproval, admitted| {
@@ -135,4 +179,29 @@ fn only_known_actions_and_admitted_origins_are_asked() {
 		check(&approval("outbound", "network.get", true), true),
 		Standing::Askable
 	);
+}
+
+#[test]
+fn a_stored_request_names_the_same_approval() {
+	let original = approval("tool", "tool.call_unapproved", true);
+	let pending = json!({"call":original.call,"resource":original.resource,"action":original.action,"state":"pending"});
+	let read = requested(&pending).unwrap();
+	assert_eq!(read.call, original.call);
+	assert_eq!(read.action, original.action);
+	assert_eq!(
+		serde_json::to_value(read.resource).unwrap(),
+		serde_json::to_value(original.resource).unwrap()
+	);
+	let mut forged = pending.clone();
+	forged["action"] = json!("registry.read");
+	assert!(requested(&forged).is_none());
+}
+
+#[test]
+fn concealing_removes_the_starter_and_the_request() {
+	let mut row = started();
+	row.scenario["pending_approval"] = json!({"state":"pending"});
+	row.scenario["mode"] = json!("real");
+	conceal(&mut row);
+	assert_eq!(row.scenario, json!({"mode":"real"}));
 }

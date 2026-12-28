@@ -29,11 +29,9 @@ pub fn program(arch: u32) -> Vec<(u16, u8, u8, u32)> {
 		(6, 0, 0, 0x7fff0000),
 	]
 }
-#[cfg(target_os = "linux")]
 pub fn clamp(ceiling: u64, hard: u64) -> u64 {
 	ceiling.min(hard)
 }
-#[cfg(target_os = "linux")]
 pub fn blocked(docker: bool) -> u32 {
 	(1 << 6)
 		| (1 << 7)
@@ -43,6 +41,19 @@ pub fn blocked(docker: bool) -> u32 {
 		} else {
 			(1 << 12) | (1 << 13) | (1 << 18) | (1 << 21)
 		}
+}
+#[test]
+fn profiles() {
+	assert_eq!(clamp(800, 100), 100);
+	assert_eq!(clamp(800, u64::MAX), 800);
+	for cap in 0..32 {
+		for docker in [true, false] {
+			assert_eq!(
+				blocked(docker) & (1 << cap) != 0,
+				[6, 7, 24].contains(&cap) || !docker && [12, 13, 18, 21].contains(&cap)
+			)
+		}
+	}
 }
 #[test]
 fn syscall_policy() {

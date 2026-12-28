@@ -20,6 +20,16 @@ enum Mode {
 	Modern,
 	Callbacks,
 	UnsupportedRevision,
+	/// Every page lists one tool and offers another page.
+	Endless {
+		schema_bytes: usize,
+	},
+	/// `initialize` answers with a JSON-RPC error.
+	RejectInitialize,
+	/// `initialize` answers with HTTP 500.
+	BreakInitialize,
+	/// `tools/list` answers with something that is not MCP.
+	GarbageList,
 	/// `tools/call` fails after the server received it.
 	BreakCall,
 	RateCall,
@@ -100,6 +110,10 @@ impl Fake {
 			.count()
 	}
 
+	fn requests(&self) -> usize {
+		self.seen.lock().unwrap().len()
+	}
+
 	/// The session ids that requests other than `initialize` carried.
 	fn sessions_used(&self) -> HashSet<Option<String>> {
 		self.seen
@@ -126,6 +140,17 @@ impl Fake {
 	}
 
 	fn page(&self, cursor: &Value) -> Value {
+		let mode = *self.mode.lock().unwrap();
+		if let Mode::Endless { schema_bytes } = mode {
+			let n: usize = cursor.as_str().map_or(0, |cursor| cursor.parse().unwrap());
+			return json!({
+				"tools": [{
+					"name": format!("tool{n}"),
+					"inputSchema": {"type": "object", "description": "x".repeat(schema_bytes)}
+				}],
+				"nextCursor": (n + 1).to_string()
+			});
+		}
 		let tools = self.tools.lock().unwrap().clone();
 		if cursor.is_null() {
 			json!({"tools": tools[..1], "nextCursor": "second"})
@@ -135,14 +160,25 @@ impl Fake {
 	}
 
 	fn initialize(&self, id: Value, body: &Value) -> Response {
-		let session = format!("s{}", self.issued.fetch_add(1, SeqCst) + 1);
-		self.live.lock().unwrap().insert(session.clone());
-		let result = json!({
-			"protocolVersion": body["params"]["protocolVersion"],
-			"capabilities": {"tools": {}},
-			"serverInfo": {"name": "fake", "version": "1.0.0"}
-		});
-		([("mcp-session-id", session)], reply(id, result)).into_response()
+		match *self.mode.lock().unwrap() {
+			Mode::RejectInitialize => Json(json!({
+				"jsonrpc": "2.0",
+				"id": id,
+				"error": {"code": -32603, "message": "initialize refused"}
+			}))
+			.into_response(),
+			Mode::BreakInitialize => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+			_ => {
+				let session = format!("s{}", self.issued.fetch_add(1, SeqCst) + 1);
+				self.live.lock().unwrap().insert(session.clone());
+				let result = json!({
+					"protocolVersion": body["params"]["protocolVersion"],
+					"capabilities": {"tools": {}},
+					"serverInfo": {"name": "fake", "version": "1.0.0"}
+				});
+				([("mcp-session-id", session)], reply(id, result)).into_response()
+			}
+		}
 	}
 }
 
@@ -262,6 +298,9 @@ async fn rpc(
 	}
 
 	match method.as_str() {
+		"tools/list" if matches!(*fake.mode.lock().unwrap(), Mode::GarbageList) => {
+			([("content-type", "text/plain")], "not MCP").into_response()
+		}
 		"tools/list" => reply(id, fake.page(&body["params"]["cursor"])),
 		"tools/call" if matches!(*fake.mode.lock().unwrap(), Mode::BreakCall) => {
 			StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -545,6 +584,22 @@ async fn closing_the_run_ends_the_session_and_the_next_call_starts_another() {
 }
 
 #[tokio::test]
+async fn closing_a_run_that_never_opened_a_session_changes_nothing() {
+	let fixture = Fixture::start().await;
+	fixture.list().await.unwrap();
+
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| fixture.sessions.close(outside, Uuid::new_v4()).await,
+	))
+	.await;
+
+	fixture.list().await.unwrap();
+	assert_eq!(fixture.fake.count("initialize"), 1);
+	assert!(fixture.fake.deleted().is_empty());
+}
+
+#[tokio::test]
 async fn a_sent_call_is_never_replayed_on_session_loss_and_a_later_call_reopens_explicitly() {
 	let fixture = Fixture::start().await;
 	fixture.list().await.unwrap();
@@ -718,6 +773,52 @@ async fn retained_and_reopened_sessions_refuse_a_tool_whose_schema_changed_or_di
 				.unwrap();
 			assert_eq!(fixture.fake.count("tools/call"), 1);
 		}
+	}
+}
+
+#[tokio::test]
+async fn an_mcp_error_result_is_returned_as_data() {
+	let fixture = Fixture::start().await;
+	fixture.list().await.unwrap();
+
+	let result = fixture
+		.call("alpha", &digest(&alpha()), json!({"fail": true}))
+		.await
+		.unwrap();
+
+	assert_eq!(
+		result,
+		json!({"is_error": true, "content": [{"type": "text", "text": "boom"}]})
+	);
+}
+
+#[tokio::test]
+async fn arguments_must_be_an_object() {
+	let fixture = Fixture::start().await;
+
+	let result = fixture
+		.call("alpha", &digest(&alpha()), json!("not an object"))
+		.await;
+
+	assert!(matches!(result, Err(Error::ToolRefused(_))));
+	assert_eq!(fixture.fake.requests(), 0);
+}
+
+#[tokio::test]
+async fn the_servers_headers_accompany_every_request() {
+	let fixture =
+		Fixture::start_with(&[("x-plugin", "demo"), ("X-Region", "eu")], IDLE_LIMIT).await;
+
+	fixture.list().await.unwrap();
+	fixture
+		.call("alpha", &digest(&alpha()), json!({}))
+		.await
+		.unwrap();
+
+	let seen = fixture.fake.seen.lock().unwrap();
+	for seen in seen.iter() {
+		assert_eq!(seen.headers["x-plugin"], "demo", "{}", seen.method);
+		assert_eq!(seen.headers["x-region"], "eu", "{}", seen.method);
 	}
 }
 
@@ -1008,6 +1109,38 @@ async fn a_refused_oauth_connection_still_reads_as_connection_required() {
 }
 
 #[tokio::test]
+async fn a_secret_that_cannot_be_a_header_value_is_refused_before_any_request() {
+	let fixture = Fixture::start().await;
+	let secret = pasted(
+		"line\nbreak",
+		aidash_capability::tenant_secret::Attach::Header {
+			name: "X-Api-Key".into(),
+		},
+	);
+
+	let listed =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				fixture
+					.sessions
+					.list(
+						outside,
+						fixture.run,
+						&server("demo"),
+						&fixture.config,
+						Some(&secret),
+					)
+					.await
+			},
+		))
+		.await;
+
+	assert!(listed.is_err());
+	assert_eq!(fixture.fake.requests(), 0);
+}
+
+#[tokio::test]
 async fn an_origin_the_deployment_did_not_permit_is_refused_before_any_connection() {
 	let (listener, origin) = bind().await;
 	let sessions = sessions(&[], IDLE_LIMIT);
@@ -1058,6 +1191,26 @@ async fn an_origin_the_deployment_did_not_permit_is_refused_before_any_connectio
 			.is_err(),
 		"no connection may reach the listener"
 	);
+}
+
+#[tokio::test]
+async fn a_server_that_rejects_initialization_is_reported_as_initialize_failed() {
+	for mode in [Mode::RejectInitialize, Mode::BreakInitialize] {
+		let fixture = Fixture::start().await;
+		fixture.fake.set_mode(mode);
+
+		let listed = fixture.list().await;
+		let called = fixture.call("alpha", &digest(&alpha()), json!({})).await;
+
+		assert_eq!(
+			failure(listed.unwrap_err()),
+			Some(ListFailure::InitializeFailed)
+		);
+		match mode {
+			Mode::BreakInitialize => assert_eq!(called.unwrap()["error"]["status"], 500),
+			_ => assert!(matches!(called, Err(Error::ToolNotDelivered { .. }))),
+		}
+	}
 }
 
 #[tokio::test]
@@ -1114,6 +1267,32 @@ async fn a_server_nobody_answers_for_is_reported_as_unreachable() {
 		))
 		.await;
 	assert!(matches!(called, Err(Error::ToolNotDelivered { .. })));
+}
+
+#[tokio::test]
+async fn a_listing_that_is_not_mcp_is_an_invalid_response() {
+	let fixture = Fixture::start().await;
+	fixture.fake.set_mode(Mode::GarbageList);
+
+	let listed = fixture.list().await;
+
+	assert_eq!(
+		failure(listed.unwrap_err()),
+		Some(ListFailure::InvalidResponse)
+	);
+}
+
+#[tokio::test]
+async fn a_large_listing_reports_the_shared_byte_limit() {
+	let fixture = Fixture::start().await;
+	fixture.fake.set_mode(Mode::Endless {
+		schema_bytes: 200_000,
+	});
+
+	let error = fixture.list().await.unwrap_err();
+	assert!(error.to_string().contains("1 MiB"));
+	assert_eq!(failure(error), Some(ListFailure::ListingTooLarge));
+	assert_eq!(fixture.fake.count("tools/list"), 6);
 }
 
 #[tokio::test]

@@ -122,6 +122,33 @@ async function open(page: Page, name: string) {
 const approval = (page: Page) =>
   page.getByRole("dialog").getByRole("region", { name: "Catalog Approval" });
 
+test("Catalog Approval says that a Keyless definition carries no data retention guarantee", async ({
+  page,
+}) => {
+  await registry(page, ["catalog.approve"]);
+
+  await expect(
+    page
+      .locator(".entity-card")
+      .filter({ hasText: "approved-keyless-model" })
+      .locator(".keyless-origin"),
+  ).toHaveText("No retention guarantee · http://ollama.lan:11434");
+
+  await open(page, "pending-keyless-embedding");
+  const notice = approval(page).getByRole("status").filter({
+    hasText: "no zero-data-retention guarantee",
+  });
+  await expect(notice).toHaveClass(/keyless-notice/);
+  await expect(notice).toContainText("https://embeddings.example");
+  await page.keyboard.press("Escape");
+
+  // A Provider Catalog definition carries no such notice.
+  await open(page, "pending-catalog-model");
+  await expect(approval(page)).toBeVisible();
+  await expect(approval(page).locator(".keyless-notice")).toHaveCount(0);
+  await expect(approval(page).locator(".keyless-origin")).toHaveCount(0);
+});
+
 test("an approved Keyless definition keeps saying where it sends requests", async ({
   page,
 }) => {
@@ -145,4 +172,28 @@ test("an approved Keyless definition keeps saying where it sends requests", asyn
       node: defaultNode.name,
     },
   ]);
+});
+
+test("a member who cannot approve still sees the Keyless destination", async ({
+  page,
+}) => {
+  await registry(page, []);
+  await open(page, "pending-keyless-embedding");
+  await expect(approval(page).locator(".keyless-origin")).toHaveText(
+    "No retention guarantee · https://embeddings.example",
+  );
+  await expect(approval(page).locator(".keyless-notice")).toHaveCount(0);
+  // A consumer reaches the read-only review to request approval, but has no
+  // approve or withdraw control.
+  await expect(
+    approval(page).getByRole("button", {
+      name: "Approval Review",
+      exact: true,
+    }),
+  ).toHaveCount(1);
+  await expect(
+    approval(page).getByRole("button", {
+      name: /^(Approve|Withdraw approval)$/,
+    }),
+  ).toHaveCount(0);
 });

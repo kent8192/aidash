@@ -47,6 +47,14 @@ fn native() -> ModelRequest {
 	)
 }
 
+#[rstest]
+fn breakpoints_never_change_native_projection_bytes(mut native: ModelRequest) {
+	let unmarked = native.projection_bytes();
+	native.cache_breakpoints = true;
+	assert_eq!(native.projection_bytes(), unmarked);
+	assert_eq!(unmarked, native.input_body().to_string().len());
+}
+
 /// Accounting reserves the marker framing whatever the request asks for, so a
 /// marked OpenRouter Responses request never exceeds its own estimate.
 #[rstest]
@@ -63,6 +71,31 @@ fn responses_projection_covers_a_marked_request(mut native: ModelRequest) {
 	assert!(!responses::has_breakpoints(
 		&responses::encoded_input_body(&native).unwrap()
 	));
+}
+
+#[rstest]
+fn breakpoints_are_part_of_the_request_identity(mut native: ModelRequest) {
+	let unmarked = native.inference_digest();
+	assert!(
+		!serde_json::to_string(&native)
+			.unwrap()
+			.contains("cache_breakpoints")
+	);
+	native.cache_breakpoints = true;
+	assert_ne!(native.inference_digest(), unmarked);
+}
+
+#[test]
+fn standalone_requests_reject_breakpoints_and_keep_their_bytes() {
+	let mut standalone = ModelRequest {
+		context: ModelContext::native_data(&json!({"task":"standalone"})),
+		..Default::default()
+	};
+	let (body, estimate) = (standalone.input_body(), standalone.projection_bytes());
+	standalone.cache_breakpoints = true;
+	assert!(standalone.validate().is_err());
+	assert_eq!(standalone.input_body(), body);
+	assert_eq!(standalone.projection_bytes(), estimate);
 }
 
 /// Each Tenant's salt starts a prefix no other Tenant can reuse, so identical

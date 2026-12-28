@@ -1529,6 +1529,221 @@ pub(super) async fn deliver_carried_text(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use aidash_domain::agent_result::render_texts;
+	use aidash_domain::{
+		conductor_request::{
+			ConductorRequestId, ConductorRequestKind, ConductorSeat, JournalLink, OpenRequest,
+			Reply, RequestOrigin,
+		},
+		run_state::{ReadyState, ResumeState},
+		topology::journal::{AttemptParticipant, RunRecord},
+		topology::work_queue::execution::{
+			ItemParticipant, ItemParticipantKind, ItemParticipantStatus, ItemSource,
+		},
+	};
+
+	const CARD: Uuid = Uuid::from_u128(0xca7d);
+	const SUBNODE: Uuid = Uuid::from_u128(0x51);
+
+	fn scope() -> ItemScope {
+		ItemScope {
+			queue: "pages".into(),
+			item: "page-1".into(),
+			attempt: 1,
+		}
+	}
+
+	fn question(ledger: &mut ConductorRequestLedger, who: &str, seq: u64) -> ConductorRequestId {
+		let (task, run) = (
+			Uuid::from_u128(0x7a + u128::from(seq)),
+			Uuid::from_u128(0x9a + u128::from(seq)),
+		);
+		ledger
+			.apply(LedgerCommand::Open(OpenRequest {
+				admission_key: who.into(),
+				kind: ConductorRequestKind::ConductorQuestion,
+				origin: RequestOrigin::WorkQueueParticipant {
+					subnode: SUBNODE,
+					queue: "pages".into(),
+					item_id: "page-1".into(),
+					attempt: 1,
+					source: ItemSource {
+						task,
+						run,
+						attempt: 1,
+					},
+					participant: who.into(),
+					task,
+					run,
+				},
+				proposal: None,
+				text: format!("{who} asks for the format."),
+				journal: Some(JournalLink {
+					subnode: SUBNODE,
+					sequence: seq,
+				}),
+			}))
+			.unwrap();
+		ConductorRequestId::mint(CARD, who)
+	}
+
+	#[test]
+	fn a_moved_seat_carries_its_open_request_and_its_unread_reply() {
+		let mut ledger = ConductorRequestLedger::new(
+			CARD,
+			ConductorSeat::Accepting {
+				run: Uuid::from_u128(0xc0),
+			},
+		);
+		let answered = question(&mut ledger, "reader", 1);
+		let open = question(&mut ledger, "writer", 2);
+		let conductor = Uuid::from_u128(0xc0);
+		let (ledger, _) = ledger
+			.decide_as(
+				LedgerCommand::Reply {
+					request: answered,
+					reply: Reply::Answer("Use Markdown.".into()),
+				},
+				Some(conductor),
+			)
+			.unwrap();
+		let mut exec = ItemExecution::new("page-1", BTreeSet::from(["reader".to_owned()]));
+		for (name, status) in [
+			("reader", ItemParticipantStatus::Waiting),
+			("done", ItemParticipantStatus::Completed),
+		] {
+			exec.participants.insert(
+				name.into(),
+				ItemParticipant {
+					name: name.into(),
+					kind: ItemParticipantKind::Agent,
+					task: Uuid::new_v4(),
+					run: None,
+					status,
+					attempts: 1,
+					wait_reason: None,
+					role_prompt: None,
+					external_agent: None,
+				},
+			);
+		}
+
+		let seats = carried_seats(&ledger, SUBNODE, &scope(), &exec);
+		assert_eq!(seats.keys().collect::<Vec<_>>(), ["reader", "writer"]);
+		assert!(seats["reader"].asked.is_empty());
+		assert_eq!(seats["writer"].asked, [open.to_string()]);
+		// Each text keeps the Run that wrote it, and the host's own notice
+		// quotes neither.
+		let [reply] = seats["reader"].texts.as_slice() else {
+			panic!("{:?}", seats["reader"]);
+		};
+		assert_eq!(reply.producer, Some(conductor));
+		assert!(reply.text.render().contains("Use Markdown."));
+		let [asked] = seats["writer"].texts.as_slice() else {
+			panic!("{:?}", seats["writer"]);
+		};
+		assert_eq!(asked.producer, Some(Uuid::from_u128(0x9a + 2)));
+		assert!(asked.text.render().contains("writer asks for the format."));
+		for (seat, quoted) in [
+			("reader", "Use Markdown."),
+			("writer", "asks for the format"),
+		] {
+			let notice = successor_notice(2, "m1", 2, &seats[seat]);
+			assert!(!render_texts(&notice).contains(quoted));
+		}
+	}
+
+	#[test]
+	fn a_moved_item_takes_along_what_earlier_runs_may_have_changed() {
+		let (ended, quiet) = (Uuid::from_u128(1), Uuid::from_u128(2));
+		let mut first = AttemptRecord::new(1, Uuid::from_u128(0xa1));
+		for (name, run) in [("publisher", ended), ("reader", quiet)] {
+			let task = Uuid::from_u128(0x70 + run.as_u128());
+			first.participants.insert(
+				name.into(),
+				AttemptParticipant {
+					task,
+					run: Some(run),
+					status: ItemParticipantStatus::Failed,
+					wait_reason: None,
+					held_by_hold_ids: BTreeSet::new(),
+					reconciling: None,
+					ended: true,
+					waiting_for_reply: false,
+				},
+			);
+			first.runs.insert(
+				run,
+				RunRecord {
+					run,
+					task,
+					ended_phase: Some(aidash_domain::RunPhase::Failed),
+				},
+			);
+		}
+		// A second Migration of the same item still names it.
+		let attempts = BTreeMap::from([
+			(1, first),
+			(2, AttemptRecord::new(2, Uuid::from_u128(0xa2))),
+		]);
+		let call = |outcome| LostCall {
+			run: ended,
+			key: "k1".into(),
+			tool: "mcp.publish".into(),
+			outcome,
+		};
+		let warned = |outcome, confirmed: &BTreeMap<String, (Uuid, ConfirmedOutcome)>| {
+			outcome_warnings("page-1", &attempts, &[call(outcome)], confirmed)
+		};
+		let none = BTreeMap::new();
+		let unrecorded = warned(LostOutcome::Unrecorded, &none).unwrap();
+		assert_eq!(unrecorded[0].producer, None);
+		for part in ["publisher", "mcp.publish", "k1", "could repeat it"] {
+			assert!(unrecorded[0].text.render().contains(part), "{unrecorded:?}");
+		}
+		assert!(
+			outcome_warnings("page-1", &attempts, &[], &none)
+				.unwrap()
+				.is_empty()
+		);
+
+		// Only a person settles an Uncertain Call, and the item waits for that.
+		let refused = warned(LostOutcome::Uncertain, &none).unwrap_err();
+		assert!(matches!(refused, Error::ToolRefused(_)), "{refused:?}");
+		assert!(
+			refused.words().contains("uncertain_call=\"k1\""),
+			"{refused:?}"
+		);
+		let confirmed = BTreeMap::from([(
+			"k1".to_owned(),
+			(
+				quiet,
+				ConfirmedOutcome::Happened {
+					note: Some("It is online.".into()),
+				},
+			),
+		)]);
+		let settled = warned(LostOutcome::Uncertain, &confirmed).unwrap();
+		assert_eq!(settled[0].producer, Some(quiet));
+		for part in ["the change happened", "It is online."] {
+			assert!(settled[0].text.render().contains(part), "{settled:?}");
+		}
+		// One confirmed call moves nothing while another is still open.
+		let other = LostCall {
+			key: "k2".into(),
+			..call(LostOutcome::Uncertain)
+		};
+		let refused = outcome_warnings(
+			"page-1",
+			&attempts,
+			&[call(LostOutcome::Uncertain), other],
+			&confirmed,
+		)
+		.unwrap_err()
+		.words();
+		assert!(refused.contains("uncertain_call=\"k2\""), "{refused}");
+		assert!(!refused.contains("k1"), "{refused}");
+	}
 
 	#[test]
 	fn every_run_of_a_moved_seat_is_owed_what_came_along() {
@@ -1559,5 +1774,169 @@ mod tests {
 		reset_attempt_progress(&mut prog, false);
 		prog.apply_to(&mut exec);
 		assert_eq!(ids(&exec, "reader"), ["unrecorded:k1"]);
+	}
+
+	#[test]
+	fn an_item_moves_only_once_its_old_runs_can_no_longer_act() {
+		let parked = RunState::Waiting(Box::new(WaitingState::TaskWait {
+			wake_at: Utc::now(),
+			cursor: 0,
+			resume: ResumeState::Ready(ReadyState::default()),
+		}));
+		let working = RunState::Ready(ReadyState::default());
+		assert!(settled_for_move(&parked, RunControl::Active, false));
+		// A worker still holds it, or a person paused it.
+		assert!(!settled_for_move(&parked, RunControl::Active, true));
+		assert!(!settled_for_move(&parked, RunControl::Paused, false));
+		assert!(!settled_for_move(&working, RunControl::Active, false));
+	}
+
+	#[test]
+	fn unscoped_command_selection_matches_judge_newest_across_participants() {
+		let t0 = Utc::now();
+		let t1 = t0 + chrono::Duration::seconds(5);
+		let required = BTreeSet::from(["cargo test"]);
+		let id_a = Uuid::from_u128(1);
+		let id_b = Uuid::from_u128(2);
+
+		let latest = latest_shell_ops_by_command(
+			[
+				ShellOpRecord {
+					command: "cargo test",
+					exit_code: Some(1),
+					created_at: t0,
+					id: id_a,
+				},
+				ShellOpRecord {
+					command: "  cargo test \n",
+					exit_code: Some(0),
+					created_at: t1,
+					id: id_b,
+				},
+			],
+			&required,
+		);
+		assert_eq!(latest["cargo test"], (t1, id_b, Some(0)));
+
+		// A stale pass in reader_a followed by a newer failure in reader_b is
+		// NOT verified passing evidence: judge selects reader_b's failure.
+		let stale_pass_overridden = select_newest_command_winner(&[
+			CommandWinner {
+				participant: "reader_a",
+				exit_code: Some(0),
+				created_at: t0,
+			},
+			CommandWinner {
+				participant: "reader_b",
+				exit_code: Some(1),
+				created_at: t1,
+			},
+		])
+		.unwrap();
+		assert_eq!(stale_pass_overridden.participant, "reader_b");
+		assert_eq!(stale_pass_overridden.exit_code, Some(1));
+
+		// A newer pass in reader_a overrides an earlier failure in reader_b.
+		let newer_pass = select_newest_command_winner(&[
+			CommandWinner {
+				participant: "reader_b",
+				exit_code: Some(1),
+				created_at: t0,
+			},
+			CommandWinner {
+				participant: "reader_a",
+				exit_code: Some(0),
+				created_at: t1,
+			},
+		])
+		.unwrap();
+		assert_eq!(newer_pass.participant, "reader_a");
+		assert_eq!(newer_pass.exit_code, Some(0));
+
+		// Equal timestamps across distinct participants are ambiguous.
+		assert_eq!(
+			select_newest_command_winner(&[
+				CommandWinner {
+					participant: "reader_a",
+					exit_code: Some(0),
+					created_at: t1,
+				},
+				CommandWinner {
+					participant: "reader_b",
+					exit_code: Some(0),
+					created_at: t1,
+				},
+			]),
+			None
+		);
+	}
+
+	#[test]
+	fn unscoped_file_and_readback_selection_matches_judge_provenance() {
+		let carried = BTreeSet::from(["reviewer"]);
+		assert!(
+			select_verified_file_producers(&[], &carried)
+				.unwrap()
+				.is_empty()
+		);
+
+		// Single finished producer with verified file digest.
+		assert_eq!(
+			select_verified_file_producers(
+				&[VerifiedFileHolder {
+					participant: "reader_a",
+					digest: "sha256:aaa",
+					is_terminal: true,
+				}],
+				&carried,
+			)
+			.unwrap(),
+			vec!["reader_a"]
+		);
+
+		// Digest conflict across participants fails closed with AuthorityChanged.
+		let conflict = select_verified_file_producers(
+			&[
+				VerifiedFileHolder {
+					participant: "reader_a",
+					digest: "sha256:aaa",
+					is_terminal: true,
+				},
+				VerifiedFileHolder {
+					participant: "reader_b",
+					digest: "sha256:bbb",
+					is_terminal: true,
+				},
+			],
+			&carried,
+		)
+		.unwrap_err();
+		assert!(matches!(
+			conflict,
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
+		));
+
+		// If an already-carried seat holds the verified file (even for unscoped
+		// ReadBack, where the judge checks host-read `read && named.is_some()`),
+		// do not respawn a duplicate finished holder.
+		assert!(
+			select_verified_file_producers(
+				&[
+					VerifiedFileHolder {
+						participant: "reader_a",
+						digest: "sha256:aaa",
+						is_terminal: true,
+					},
+					VerifiedFileHolder {
+						participant: "reviewer",
+						digest: "sha256:aaa",
+						is_terminal: false,
+					},
+				],
+				&carried,
+			)
+			.unwrap()
+			.is_empty()
+		);
 	}
 }

@@ -209,6 +209,32 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn task_pod_override_update_applies_storage_fields_and_preserves_unspecified_reservation() {
+		let previous = PodCapacityOverride {
+			start_cpu_millis: Some(300),
+			floor_cpu_millis: Some(150),
+			start_storage_bytes: Some(4 << 30),
+			floor_storage_bytes: Some(1 << 30),
+			adaptive_storage: Some(false),
+			..Default::default()
+		};
+		let update: TaskPodOverrideUpdate = serde_json::from_value(serde_json::json!({
+			"storage_bytes": 10_u64 << 30,
+			"start_storage_bytes": 3_u64 << 30,
+			"adaptive_storage": true
+		}))
+		.unwrap();
+		let applied = update.apply(previous);
+		assert_eq!(applied.storage_bytes, Some(10 << 30));
+		assert_eq!(applied.start_storage_bytes, Some(3 << 30));
+		assert_eq!(applied.floor_storage_bytes, None);
+		assert_eq!(applied.adaptive_storage, Some(true));
+		// CPU/memory reservation stays preserved when omitted.
+		assert_eq!(applied.start_cpu_millis, Some(300));
+		assert_eq!(applied.floor_cpu_millis, Some(150));
+	}
+
+	#[test]
 	fn goal_judge_model_serializer_supports_legacy_ordered_and_rejects_contradictory_or_over_limit()
 	{
 		let m1 = aidash_domain::registry::EntityRef {

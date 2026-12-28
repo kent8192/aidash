@@ -132,6 +132,18 @@ fn remove_state(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	};
+
+	struct Guard(Arc<AtomicUsize>);
+
+	impl Drop for Guard {
+		fn drop(&mut self) {
+			self.0.fetch_add(1, Ordering::SeqCst);
+		}
+	}
 
 	fn state(pki_dir: PathBuf) -> State {
 		State {
@@ -140,6 +152,55 @@ mod tests {
 			database_url: "fixture".into(),
 			nats_url: Some("fixture".into()),
 		}
+	}
+
+	#[test]
+	fn failed_state_persistence_drops_both_containers_and_pki() {
+		let directory = tempfile::tempdir().unwrap();
+		let impossible_path = directory.path().join("not-a-file");
+		fs::create_dir(&impossible_path).unwrap();
+		let pki = tempfile::tempdir().unwrap();
+		let pki_path = pki.path().to_owned();
+		let dropped = Arc::new(AtomicUsize::new(0));
+		assert!(
+			persist_ownership(
+				&impossible_path,
+				&state(pki_path.clone()),
+				pki,
+				Guard(dropped.clone()),
+				Some(Guard(dropped.clone())),
+			)
+			.is_err()
+		);
+		assert_eq!(dropped.load(Ordering::SeqCst), 2);
+		assert!(!pki_path.exists());
+	}
+
+	#[test]
+	fn startup_records_postgres_before_the_next_service_can_fail() {
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("state.json");
+		let dropped = Arc::new(AtomicUsize::new(0));
+		let pki = tempfile::tempdir().unwrap();
+		let pki_path = pki.path().to_owned();
+		let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			let pki = pki;
+			let mut state = state(pki.path().to_owned());
+			state.containers.clear();
+			begin(&path, &state).unwrap();
+			let _postgres = Guard(dropped.clone());
+			state.containers.push("postgres".into());
+			record(&path, &state).unwrap();
+			panic!("NATS startup failed");
+		}));
+		assert!(failure.is_err());
+		assert_eq!(dropped.load(Ordering::SeqCst), 1);
+		assert!(!pki_path.exists());
+		// If container Drop also failed, the caller can still remove the
+		// previously started PostgreSQL by its recorded ID.
+		let remaining: State = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+		assert_eq!(remaining.containers, ["postgres"]);
+		assert!(begin(&path, &state(pki_path)).is_err());
 	}
 
 	#[cfg(unix)]
@@ -173,5 +234,14 @@ mod tests {
 			fs::read_to_string(directory.path().join("attempts")).unwrap(),
 			"postgres\nnats\nnats\n"
 		);
+	}
+
+	#[test]
+	fn malformed_state_is_not_discarded() {
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("state.json");
+		fs::write(&path, "{").unwrap();
+		assert!(stop(&path, OsStr::new("unreachable-docker")).is_err());
+		assert_eq!(fs::read_to_string(path).unwrap(), "{");
 	}
 }

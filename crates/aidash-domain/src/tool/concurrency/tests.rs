@@ -19,6 +19,24 @@ fn subnode_file_reads_are_not_batched_with_the_creators_working_area() {
 	assert!(core_call("file_read", &input, CEILINGS).is_none());
 }
 
+#[rstest]
+#[case(ResourceAccess::Shared, ResourceAccess::Shared, false)]
+#[case(ResourceAccess::Shared, ResourceAccess::Exclusive, true)]
+#[case(ResourceAccess::Exclusive, ResourceAccess::Shared, true)]
+#[case(ResourceAccess::Exclusive, ResourceAccess::Exclusive, true)]
+fn only_exclusive_access_to_the_same_resource_conflicts(
+	#[case] first: ResourceAccess,
+	#[case] second: ResourceAccess,
+	#[case] conflict: bool,
+) {
+	let claim = |resource, access| ResourceClaim { resource, access };
+	assert_eq!(
+		claim(Resource::PinnedSkills, first).conflicts(&claim(Resource::PinnedSkills, second)),
+		conflict
+	);
+	assert!(!claim(Resource::PinnedSkills, first).conflicts(&claim(Resource::WorkingArea, second)));
+}
+
 #[test]
 fn only_provider_verified_reads_declare_shared_read() {
 	let mut shared = Vec::new();
@@ -104,6 +122,21 @@ fn sequential_contracts_keep_their_pinned_serialization() {
 }
 
 #[rstest]
+#[case(None, Concurrency::SharedRead)]
+#[case(Some(Concurrency::SharedRead), Concurrency::SharedRead)]
+#[case(Some(Concurrency::Sequential), Concurrency::Sequential)]
+fn restrictions_only_lower_concurrency(
+	#[case] restriction: Option<Concurrency>,
+	#[case] expected: Concurrency,
+) {
+	assert_eq!(Concurrency::SharedRead.narrowed(restriction), expected);
+	assert_eq!(
+		Concurrency::Sequential.narrowed(restriction),
+		Concurrency::Sequential
+	);
+}
+
+#[rstest]
 #[case(json!({"file_id":"00000000-0000-0000-0000-000000000001","representation":"text"}), Some(16384))]
 #[case(json!({"file_id":"00000000-0000-0000-0000-000000000001","representation":"text","max_bytes":64}), Some(64))]
 #[case(json!({"file_id":"00000000-0000-0000-0000-000000000001","representation":"text","max_bytes":1_000_000}), Some(16384))]
@@ -119,4 +152,42 @@ fn file_reads_are_bounded_by_the_node_ceiling_and_media_stays_sequential(
 	if let Some(call) = call {
 		assert_eq!(call.claims, [ResourceClaim::shared(Resource::WorkingArea)]);
 	}
+}
+
+#[test]
+fn file_search_reserves_its_json_ceiling() {
+	let search = core_call(
+		"file_search",
+		&json!({"query":"x","mode":"literal","scope":"working"}),
+		CEILINGS,
+	)
+	.unwrap();
+	assert_eq!(search.output_bytes, CEILINGS.search_bytes);
+	assert_eq!(search.output, OutputKind::Json);
+}
+
+#[test]
+fn undeclared_operations_have_no_concurrent_derivation() {
+	for operation in [
+		"skill_read",
+		"workspace_read",
+		"outbound_get",
+		"shell",
+		"apply_patch",
+	] {
+		assert!(core_call(operation, &json!({}), CEILINGS).is_none());
+	}
+}
+
+#[rstest]
+#[case::search("file_search", json!({"query":"x","mode":"literal","scope":"working"}), true)]
+#[case::read("file_read", json!({"file_id":"00000000-0000-0000-0000-000000000000","representation":"text"}), true)]
+#[case::media("file_read", json!({"file_id":"00000000-0000-0000-0000-000000000000","representation":"model_input"}), false)]
+#[case::write("file_write", json!({}), false)]
+fn only_calls_sharing_every_resource_take_shared_locks(
+	#[case] operation: &str,
+	#[case] input: Value,
+	#[case] shared: bool,
+) {
+	assert_eq!(shares_every_resource(operation, &input), shared);
 }

@@ -7,7 +7,9 @@
 import json
 import io
 from copy import deepcopy
+import os
 from pathlib import Path
+import stat
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -40,6 +42,12 @@ class SetupTests(unittest.TestCase):
             self.api[prefix + "/deployment-branch-policies?per_page=100&page=1"] = {"branch_policies": [{"id": 100, "name": branch, "type": "branch"}]}
         patch.object(setup, "github", side_effect=lambda path: self.api[path]).start()
 
+    def test_unrelated_rulesets_and_variables_are_never_adopted(self):
+        adoption = setup.github_adoption()
+        self.assertEqual(adoption["existing_delivery_ruleset_ids"], {})
+        self.assertEqual(adoption["existing_repository_variables"], ["GCP_ENVIRONMENTS_ENABLED"])
+        self.assertNotIn("USER_SETTING", json.dumps(adoption))
+
     def test_ambiguous_owned_rule_or_active_workflow_blocks_setup(self):
         rules = self.api["repos/kent8192/aidash/rulesets?per_page=100&page=1"]
         rules.extend([{"id": 1, "name": setup.RULESETS["main"]}, {"id": 2, "name": setup.RULESETS["main"]}])
@@ -50,6 +58,14 @@ class SetupTests(unittest.TestCase):
             "conditions": {"ref_name": {"include": ["refs/heads/main"], "exclude": []}},
             "rules": [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "CI Success", "integration_id": 15368}]}}]}
         self.api["repos/kent8192/aidash/actions/variables?per_page=100&page=1"]["variables"][0]["value"] = "true"
+        with self.assertRaises(setup.Refused):
+            setup.github_adoption()
+
+    def test_existing_owned_name_with_additional_controls_is_never_adopted(self):
+        self.api["repos/kent8192/aidash/rulesets?per_page=100&page=1"].append({"id": 1, "name": setup.RULESETS["main"]})
+        self.api["repos/kent8192/aidash/rulesets/1"] = {"name": setup.RULESETS["main"], "target": "branch", "enforcement": "active",
+            "conditions": {"ref_name": {"include": ["refs/heads/main"], "exclude": []}},
+            "rules": [{"type": "pull_request"}]}
         with self.assertRaises(setup.Refused):
             setup.github_adoption()
 
@@ -92,6 +108,16 @@ class SetupTests(unittest.TestCase):
             with self.assertRaises(setup.Refused):
                 setup.plan_changes({"resource_changes": [change]})
 
+    def test_private_input_files_are_not_world_readable_and_refuse_symlinks(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "inputs.json"
+            setup.private_json(path, {"private": "input"})
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            link = Path(directory) / "link.json"
+            os.symlink(path, link)
+            with self.assertRaises(setup.Refused):
+                setup.private_json(link, {})
+
     def test_reviewed_migration_never_revokes_another_identity_or_destroys_resources(self):
         project = "aidash-nonproduction"
         binding = {"mode": "managed", "type": "google_project_iam_member", "address": 'google_project_iam_member.deploy["roles/compute.securityAdmin"]',
@@ -124,6 +150,18 @@ class SetupTests(unittest.TestCase):
                 extra(tier, output)
             setup.private_json(path, output)
         return values
+
+    def test_composition_forwards_the_production_pre_update_backup_plan_only(self):
+        plan = "projects/aidash-production/locations/us-central1/backupPlans/aidash-production-pre-update"
+        def extra(tier, output):
+            output["operations_configuration"]["value"]["pre_update_backup_plan"] = plan if tier == "production" else None
+        with TemporaryDirectory() as directory:
+            result = setup.compose(self.account_inputs(Path(directory), extra))
+            self.assertEqual(json.loads(result["production_config_json"])["pre_update_backup_plan"], plan)
+            self.assertNotIn("pre_update_backup_plan", json.loads(result["nonproduction_config_json"]))
+        with TemporaryDirectory() as directory:
+            result = setup.compose(self.account_inputs(Path(directory)))
+            self.assertNotIn("pre_update_backup_plan", json.loads(result["production_config_json"]))
 
     def test_composition_filters_bootstrap_only_fields_and_keeps_activation_disabled(self):
         with TemporaryDirectory() as directory:

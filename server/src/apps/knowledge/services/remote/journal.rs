@@ -3,6 +3,8 @@ use super::{Binding, Operation};
 pub(crate) use crate::apps::knowledge::repositories::remote_journal::Record;
 use crate::{Result, store::Store};
 use aidash_application::tenancy::TenancyScope;
+#[cfg(test)]
+pub(crate) use aidash_domain::semantic::remote::journal::retry_delay;
 use uuid::Uuid;
 pub(crate) async fn prepare(
 	store: &Store,
@@ -64,4 +66,17 @@ pub(crate) async fn resume_in(
 	)
 	.await
 	.map_err(Into::into)
+}
+#[cfg(test)]
+mod tests {
+	use super::*;
+	#[test]
+	fn retry_schedule_is_bounded_without_resetting_failed_attempts() {
+		assert_eq!(
+			(1..=6).map(retry_delay).collect::<Vec<_>>(),
+			vec![Some(2), Some(4), Some(8), Some(16), Some(32), None]
+		);
+		assert_eq!(retry_delay(0), None);
+		assert_eq!(retry_delay(i32::MAX), None);
+	}
 }

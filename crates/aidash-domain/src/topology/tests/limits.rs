@@ -86,6 +86,19 @@ fn rounds_above_the_persons_cap_are_refused_with_the_rule() {
 }
 
 #[test]
+fn the_default_cap_is_thirty_two_rounds() {
+	parse(&ring(32), &ALL_PARTICIPANTS).expect("the default cap allows 32 rounds");
+	let errors =
+		parse(&ring(33), &ALL_PARTICIPANTS).expect_err("the default cap refuses 33 rounds");
+	assert!(
+		errors
+			.iter()
+			.any(|error| error.message.contains("lower rounds to 32")),
+		"{errors:#?}"
+	);
+}
+
+#[test]
 fn a_writer_must_be_a_declared_participant_of_the_thread() {
 	let errors =
 		parse(&link(&["a", "ghost"]), &ALL_PARTICIPANTS).expect_err("an unknown writer is refused");

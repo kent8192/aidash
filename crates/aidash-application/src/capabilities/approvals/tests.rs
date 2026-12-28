@@ -272,6 +272,42 @@ fn scope(extra: Value) -> Fake {
 	}
 }
 
+#[rstest::rstest]
+#[case::shorter_than_a_minute(Duration::seconds(30), false)]
+#[case::one_minute(Duration::minutes(1), true)]
+#[case::the_deployment_ceiling(Duration::minutes(60), true)]
+#[case::beyond_the_ceiling(Duration::minutes(61), false)]
+#[tokio::test]
+async fn a_run_grant_lasts_between_one_minute_and_the_deployment_ceiling(
+	#[case] lasting: Duration,
+	#[case] accepted: bool,
+) {
+	let mut scope = tool_scope(Value::Null);
+	let approval_id = pending_call(&mut scope, "run:0:0").await;
+	scope.principal = "bob".into();
+	let revision = scope.records[&approval_id].revision;
+	let result = decide(
+		&mut scope,
+		approval_id,
+		ApprovalDecision {
+			idempotency_key: Uuid::new_v4(),
+			expected_revision: revision,
+			choice: ApprovalChoice::AllowRun,
+			targets: Some(vec![TOOL_TARGET.to_owned()]),
+			expires_at: Some(Utc::now() + lasting),
+		},
+	)
+	.await;
+	match result {
+		Ok(_) => assert!(accepted, "a grant lasting {lasting} was accepted"),
+		Err(Error::Invalid(reason)) => {
+			assert!(!accepted, "a grant lasting {lasting} was refused");
+			assert_eq!(reason, "INVALID_GRANT_SCOPE");
+		}
+		Err(error) => panic!("unexpected {error:?}"),
+	}
+}
+
 fn tool_scope(extra: Value) -> Fake {
 	let mut scope = scope(extra);
 	scope.bundle.policies.push(
@@ -435,6 +471,61 @@ async fn policy_can_permit_or_forbid_a_tool_call_without_approval() {
 }
 
 #[tokio::test]
+async fn without_an_eligible_approver_a_tool_call_is_blocked() {
+	let mut scope = tool_scope(Value::Null);
+	scope
+		.bundle
+		.policies
+		.retain(|policy| !matches!(policy.id.as_str(), "approve" | "approve-tools"));
+
+	assert_eq!(
+		ask(&mut scope, tool_request("run:0:0", json!({}))).await,
+		ToolCallApproval::Refused(Refusal::Blocked)
+	);
+	assert!(
+		scope
+			.records
+			.values()
+			.all(|record| record.state == "blocked")
+	);
+}
+
+#[tokio::test]
+async fn a_denied_tool_call_stays_denied() {
+	let mut scope = tool_scope(Value::Null);
+	let approval_id = pending_call(&mut scope, "run:0:0").await;
+	decide_tool(&mut scope, approval_id, ApprovalChoice::Deny)
+		.await
+		.unwrap();
+
+	assert_eq!(
+		ask(
+			&mut scope,
+			tool_request("run:0:0", json!({"customer":"c-1"}))
+		)
+		.await,
+		ToolCallApproval::Refused(Refusal::Denied)
+	);
+}
+
+#[tokio::test]
+async fn an_unanswered_tool_call_approval_expires() {
+	let mut scope = tool_scope(Value::Null);
+	let approval_id = pending_call(&mut scope, "run:0:0").await;
+	scope.records.get_mut(&approval_id).unwrap().expires_at =
+		Some(Utc::now() - Duration::seconds(1));
+
+	assert_eq!(
+		ask(
+			&mut scope,
+			tool_request("run:0:0", json!({"customer":"c-1"}))
+		)
+		.await,
+		ToolCallApproval::Refused(Refusal::Expired)
+	);
+}
+
+#[tokio::test]
 async fn an_approval_that_lapsed_before_its_call_resumed_admits_nothing() {
 	let mut scope = tool_scope(Value::Null);
 	let approval_id = pending_call(&mut scope, "run:0:0").await;
@@ -477,6 +568,25 @@ async fn a_tool_call_approval_admits_nothing_once_its_approver_is_ineligible() {
 		ToolCallApproval::Refused(Refusal::Revoked)
 	);
 	assert_eq!(scope.records[&approval_id].state, "approved");
+}
+
+#[tokio::test]
+async fn an_approval_revoked_before_its_call_resumed_admits_nothing() {
+	let mut scope = tool_scope(Value::Null);
+	let approval_id = pending_call(&mut scope, "run:0:0").await;
+	decide_tool(&mut scope, approval_id, ApprovalChoice::AllowOnce)
+		.await
+		.unwrap();
+	scope.records.get_mut(&approval_id).unwrap().state = "revoked".into();
+
+	assert_eq!(
+		ask(
+			&mut scope,
+			tool_request("run:0:0", json!({"customer":"c-1"}))
+		)
+		.await,
+		ToolCallApproval::Refused(Refusal::Revoked)
+	);
 }
 
 #[tokio::test]
@@ -753,6 +863,36 @@ fn plugin_request(key: &str, tool: ToolCallTarget) -> ToolCallRequest {
 const PLUGIN_TARGET: &str = "tool:agent-plugin:acme/docs/search@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#invoke";
 
 #[tokio::test]
+async fn a_plugin_tool_call_waits_for_the_designated_approver_and_names_the_tool_it_asks_for() {
+	let mut scope = tool_scope(Value::Null);
+	let run = scope.run.clone();
+
+	let ToolCallApproval::Pending { approval_id, .. } = ask(
+		&mut scope,
+		plugin_request("run:0:0", plugin_tool("search", 'a')),
+	)
+	.await
+	else {
+		panic!("a designated approver must decide first");
+	};
+
+	let record = scope.records[&approval_id].clone();
+	assert_eq!(record.kind, TOOL_CALL);
+	assert_eq!(record.data["targets"], json!([PLUGIN_TARGET]));
+	assert_eq!(record.data["tool"], "agent-plugin:acme/docs/search");
+	assert_eq!(record.data["plugin_tool"]["plugin"], "acme");
+	assert_eq!(record.data["plugin_tool"]["server"], "docs");
+	assert_eq!(record.data["plugin_tool"]["tool"], "search");
+	assert!(record.data["approver"].is_null());
+	let card = view(&mut scope, &run, &record).await.unwrap();
+	assert_eq!(card["plugin_tool"], record.data["plugin_tool"]);
+	assert_eq!(card["call"]["arguments"], json!({"q":"rust"}));
+	// A Registry tool's approval names no plugin.
+	let registry = pending_call(&mut scope, "run:0:1").await;
+	assert!(scope.records[&registry].data["plugin_tool"].is_null());
+}
+
+#[tokio::test]
 async fn a_run_grant_covers_one_plugin_tool_of_one_copy_and_no_other() {
 	let mut scope = tool_scope(Value::Null);
 	let ToolCallApproval::Pending { approval_id, .. } = ask(
@@ -972,6 +1112,30 @@ async fn a_rule_names_a_tool_and_never_one_of_its_versions() {
 	}
 }
 
+#[tokio::test]
+async fn a_rule_for_every_tool_covers_each_one() {
+	let mut scope = advising(
+		empowered(),
+		ApprovalMode::Manual,
+		vec![ApprovalRule {
+			target: RuleTarget::Every,
+			..tool_rule(5, RuleEffect::Allow)
+		}],
+	);
+	let mut other_tool = tool_request("run:0:0", json!({}));
+	other_tool.tool = ToolCallTarget::Registry(aidash_domain::registry::EntityRef {
+		id: "billing".into(),
+		version: "1.0.0".into(),
+	});
+
+	assert!(matches!(
+		ask(&mut scope, other_tool).await,
+		ToolCallApproval::Approved {
+			approval_id: Some(_)
+		}
+	));
+}
+
 #[rstest::rstest]
 #[case::not_an_approver(&[APPROVAL_ADVANCE])]
 #[case::advance_not_allowed(&["capability.approve"])]
@@ -1026,6 +1190,26 @@ async fn a_deny_rule_refuses_the_tool_call_and_the_record_says_why() {
 }
 
 #[tokio::test]
+async fn dont_ask_refuses_a_tool_call_so_the_run_never_waits() {
+	let mut scope = advising(empowered(), ApprovalMode::DontAsk, vec![]);
+
+	let refused = ask(&mut scope, tool_request("run:0:0", json!({}))).await;
+
+	assert_eq!(refused, ToolCallApproval::Refused(Refusal::DontAsk));
+	let record = scope.records.values().next().unwrap();
+	assert_eq!(record.state, "denied");
+	assert_eq!(record.data["refused_by"], json!({"mode":"dont_ask"}));
+	assert_eq!(
+		ask(&mut scope, tool_request("run:0:0", json!({}))).await,
+		refused
+	);
+	assert_eq!(
+		Refusal::DontAsk.message(),
+		"tool call was refused: the person asked not to be asked"
+	);
+}
+
+#[tokio::test]
 async fn an_explicit_ask_rule_asks_even_in_bypass_and_is_refused_in_dont_ask() {
 	let mut bypass = advising(
 		empowered(),
@@ -1046,6 +1230,22 @@ async fn an_explicit_ask_rule_asks_even_in_bypass_and_is_refused_in_dont_ask() {
 		ask(&mut quiet, tool_request("run:0:0", json!({}))).await,
 		ToolCallApproval::Refused(Refusal::DontAsk)
 	);
+}
+
+#[tokio::test]
+async fn bypass_approves_within_the_ceiling_and_names_the_mode() {
+	let mut scope = advising(empowered(), ApprovalMode::Bypass, vec![]);
+
+	let ToolCallApproval::Approved {
+		approval_id: Some(approval_id),
+	} = ask(&mut scope, tool_request("run:0:0", json!({}))).await
+	else {
+		panic!("bypass approves");
+	};
+
+	assert_eq!(given_by(&scope, approval_id), json!({"mode":"bypass"}));
+	assert_eq!(scope.records[&approval_id].data["approver"], "alice");
+	assert_eq!(scope.records[&approval_id].state, "consumed");
 }
 
 #[rstest::rstest]
@@ -1097,6 +1297,26 @@ async fn advance_permissions_use_the_same_api_context_as_settings(
 	}
 }
 
+#[tokio::test]
+async fn bypass_beyond_the_ceiling_asks() {
+	let mut scope = tool_scope(Value::Null);
+	// Alice may use Bypass, yet may not approve tool calls herself.
+	allow_alice(&mut scope, &[APPROVAL_ADVANCE], &["tool"]);
+	allow_alice(&mut scope, &[MODE_BYPASS], &[MODE_RESOURCE]);
+	let mut scope = advising(scope, ApprovalMode::Bypass, vec![]);
+
+	assert!(matches!(
+		ask(&mut scope, tool_request("run:0:0", json!({}))).await,
+		ToolCallApproval::Pending { .. }
+	));
+	assert!(
+		scope
+			.records
+			.values()
+			.all(|record| record.state == "pending")
+	);
+}
+
 #[rstest::rstest]
 #[case::policy_does_not_name_bypass(true, false)]
 #[case::acceptance_not_recorded(false, true)]
@@ -1140,6 +1360,66 @@ async fn a_run_no_person_of_the_tenant_started_is_asked_as_before() {
 	};
 
 	assert_eq!(scope.records[&approval_id].state, "pending");
+}
+
+#[tokio::test]
+async fn auto_leaves_a_tool_call_pending_for_the_decider_to_judge() {
+	let mut scope = advising(empowered(), ApprovalMode::Auto, vec![]);
+
+	let approval_id = pending_call(&mut scope, "run:0:0").await;
+
+	let record = &scope.records[&approval_id];
+	assert_eq!(record.state, "pending");
+	assert_eq!(record.data["judge"], true);
+	assert!(record.data.get("given_by").is_none());
+	assert!(record.data.get("refused_by").is_none());
+}
+
+#[rstest::rstest]
+#[case::manual(ApprovalMode::Manual)]
+#[case::bypass_asks_nobody(ApprovalMode::DontAsk)]
+#[tokio::test]
+async fn only_auto_marks_an_approval_for_the_decider(#[case] mode: ApprovalMode) {
+	let mut scope = advising(empowered(), mode, vec![]);
+
+	let outcome = ask(&mut scope, tool_request("run:0:0", json!({}))).await;
+
+	assert!(
+		scope
+			.records
+			.values()
+			.all(|r| r.data.get("judge").is_none())
+	);
+	assert!(!matches!(outcome, ToolCallApproval::Approved { .. }));
+}
+
+#[tokio::test]
+async fn an_outbound_read_waits_for_the_decider_too() {
+	let mut scope = advising(empowered(), ApprovalMode::Auto, vec![]);
+	let run = scope.run.clone();
+
+	let view = prepare(&mut scope, &run, Uuid::new_v4(), outbound_input())
+		.await
+		.unwrap();
+
+	assert_eq!(view["status"], "approval_required");
+	let judged: Vec<_> = scope
+		.records
+		.values()
+		.map(|record| {
+			(
+				record.kind.as_str(),
+				record.state.as_str(),
+				&record.data["judge"],
+			)
+		})
+		.collect();
+	assert_eq!(judged.len(), 1);
+	assert!(
+		judged
+			.iter()
+			.all(|(_, state, judge)| *state == "pending" && **judge == json!(true))
+	);
 }
 
 fn person_input(seq: i64, sender: &str, content: &str) -> RunInput {
@@ -1212,6 +1492,20 @@ async fn an_outbound_read_names_its_kind_and_origin_to_the_decider() {
 
 	assert_eq!(request.kind, ApprovalKind::Outbound);
 	assert_eq!(request.target, "https://example.com");
+}
+
+#[tokio::test]
+async fn an_approval_asked_of_a_person_is_not_judged() {
+	let mut scope = advising(empowered(), ApprovalMode::Manual, vec![]);
+	let run = scope.run.clone();
+	let approval_id = pending_call(&mut scope, "run:0:0").await;
+
+	assert!(
+		judgement(&mut scope, &run, approval_id)
+			.await
+			.unwrap()
+			.is_none()
+	);
 }
 
 #[tokio::test]
@@ -1383,6 +1677,43 @@ async fn settling_again_changes_nothing_and_a_persons_decision_stands() {
 	assert!(scope.records[&by_a_person].data.get("given_by").is_none());
 }
 
+#[tokio::test]
+async fn a_call_is_not_allowed_after_the_persons_mode_stopped_saying_auto() {
+	let mut scope = advising(empowered(), ApprovalMode::Auto, vec![]);
+	let run = scope.run.clone();
+	let id = pending_call(&mut scope, "run:0:0").await;
+	scope.settings.as_mut().unwrap().mode = ApprovalMode::Manual;
+
+	settle(
+		&mut scope,
+		&run,
+		id,
+		Settlement::Allowed {
+			evidence: Uuid::from_u128(0xe5),
+		},
+	)
+	.await
+	.unwrap();
+
+	assert_eq!(scope.records[&id].state, "pending");
+	assert!(scope.records[&id].data.get("given_by").is_none());
+}
+
+#[tokio::test]
+async fn only_a_judged_approval_of_the_run_settles() {
+	let mut scope = advising(empowered(), ApprovalMode::Manual, vec![]);
+	let run = scope.run.clone();
+	let asked_of_a_person = pending_call(&mut scope, "run:0:0").await;
+	let allow = Settlement::Allowed {
+		evidence: Uuid::from_u128(0xe6),
+	};
+
+	let settled = settle(&mut scope, &run, asked_of_a_person, allow).await;
+
+	assert!(matches!(settled, Err(Error::NotFound(_))));
+	assert_eq!(scope.records[&asked_of_a_person].state, "pending");
+}
+
 /// Stamp when the Decider or a person decided `id`, so the records order.
 fn decided_at(scope: &mut Fake, id: Uuid, second: i64) {
 	let at = Utc::now() - Duration::hours(1) + Duration::seconds(second);
@@ -1414,6 +1745,27 @@ fn allowed() -> Settlement {
 	Settlement::Allowed {
 		evidence: Uuid::new_v4(),
 	}
+}
+
+#[tokio::test]
+async fn auto_judging_requires_an_available_decider_and_no_suspension() {
+	let mut scope = advising(empowered(), ApprovalMode::Auto, vec![]);
+	scope.settings.as_mut().unwrap().auto_available = true;
+	let run = scope.run.clone();
+	assert!(auto_judging(&mut scope, &run).await.unwrap());
+
+	// A withdrawn Decider Catalog Approval makes Auto fall back to Manual.
+	scope.settings.as_mut().unwrap().auto_available = false;
+	assert!(!auto_judging(&mut scope, &run).await.unwrap());
+	scope.settings.as_mut().unwrap().auto_available = true;
+
+	// Three blocks in a row suspend Auto as well.
+	for n in 0..3 {
+		judge_next(&mut scope, n, blocked(BlockReason::Destructive))
+			.await
+			.expect("judged");
+	}
+	assert!(!auto_judging(&mut scope, &run).await.unwrap());
 }
 
 #[tokio::test]
@@ -1478,6 +1830,30 @@ async fn a_blocked_verdict_is_not_recorded_once_auto_no_longer_covers_it() {
 }
 
 #[tokio::test]
+async fn a_call_the_decider_allows_ends_the_blocks_in_a_row() {
+	let mut scope = advising(empowered(), ApprovalMode::Auto, vec![]);
+	for (n, verdict) in [
+		(0, blocked(BlockReason::Boundary)),
+		(1, blocked(BlockReason::Boundary)),
+		(2, allowed()),
+		(3, blocked(BlockReason::Boundary)),
+		(4, blocked(BlockReason::Boundary)),
+	] {
+		judge_next(&mut scope, n, verdict).await.expect("judged");
+	}
+	let run = scope.run.clone();
+
+	let blocks = scope.auto_blocks(&run).await.unwrap();
+
+	assert_eq!((blocks.trailing, blocks.since_person), (2, 4));
+	assert!(!blocks.suspended());
+	assert!(
+		judge_next(&mut scope, 5, allowed()).await.is_some(),
+		"still the Decider's to judge"
+	);
+}
+
+#[tokio::test]
 async fn twenty_blocks_in_one_run_return_it_to_asking_whatever_was_allowed_between() {
 	let mut scope = advising(empowered(), ApprovalMode::Auto, vec![]);
 	for n in 0..20 {
@@ -1489,6 +1865,46 @@ async fn twenty_blocks_in_one_run_return_it_to_asking_whatever_was_allowed_betwe
 				.await
 				.expect("judged");
 		}
+	}
+	let run = scope.run.clone();
+
+	assert!(scope.auto_blocks(&run).await.unwrap().suspended());
+	assert!(
+		judge_next(&mut scope, 99, allowed()).await.is_none(),
+		"a person is asked"
+	);
+}
+
+#[tokio::test]
+async fn a_decider_outage_is_no_streak_but_counts_toward_the_total() {
+	let mut scope = advising(empowered(), ApprovalMode::Auto, vec![]);
+	for n in 0..5 {
+		judge_next(&mut scope, n, blocked(BlockReason::Unavailable))
+			.await
+			.expect("judged");
+	}
+	let run = scope.run.clone();
+
+	assert_eq!(
+		scope.auto_blocks(&run).await.unwrap(),
+		AutoBlocks {
+			trailing: 0,
+			since_person: 5
+		}
+	);
+	assert!(
+		judge_next(&mut scope, 5, allowed()).await.is_some(),
+		"the Decider is still asked"
+	);
+}
+
+#[tokio::test]
+async fn a_long_outage_returns_the_run_to_asking_a_person() {
+	let mut scope = advising(empowered(), ApprovalMode::Auto, vec![]);
+	for n in 0..i64::from(AutoBlocks::RUN_LIMIT) {
+		judge_next(&mut scope, n, blocked(BlockReason::Unavailable))
+			.await
+			.expect("judged");
 	}
 	let run = scope.run.clone();
 
@@ -1692,11 +2108,93 @@ async fn always_allow_needs_advance_authority_not_only_the_right_to_approve_once
 		.unwrap();
 }
 
+#[tokio::test]
+async fn always_allow_records_the_existing_rule_when_the_rule_already_exists() {
+	let mut scope = advising(empowered(), ApprovalMode::Manual, vec![]);
+	let approval_id = pending_call(&mut scope, "run:0:0").await;
+	// Elsewhere another pending approval for the same target already created
+	// this rule.
+	let existing = tool_rule(42, RuleEffect::Allow);
+	scope
+		.settings
+		.as_mut()
+		.unwrap()
+		.rules
+		.push(existing.clone());
+
+	let decided = decide_as(
+		&mut scope,
+		"alice",
+		approval_id,
+		ApprovalChoice::AllowAlways,
+	)
+	.await
+	.unwrap();
+
+	assert_eq!(decided["state"], "approved");
+	assert_eq!(
+		scope.records[&approval_id].data["rule_id"],
+		json!(existing.id)
+	);
+	assert!(
+		scope.created_rules.is_empty(),
+		"the equal rule is reused, not stored twice"
+	);
+}
+
+#[tokio::test]
+async fn always_allow_is_offered_only_to_the_person_the_chain_starts_at() {
+	let mut scope = advising(tool_scope(Value::Null), ApprovalMode::Manual, vec![]);
+	let approval_id = pending_call(&mut scope, "run:0:0").await;
+	assert!(decides_now(&mut scope, approval_id, "bob").await);
+	assert!(!decides_now(&mut scope, approval_id, "alice").await);
+
+	let refused = decide_as(&mut scope, "bob", approval_id, ApprovalChoice::AllowAlways).await;
+
+	assert!(matches!(
+		refused,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
+	assert!(scope.created_rules.is_empty());
+	assert_eq!(scope.records[&approval_id].state, "pending");
+	// Bob may still allow it once.
+	decide_as(&mut scope, "bob", approval_id, ApprovalChoice::AllowOnce)
+		.await
+		.unwrap();
+}
+
 fn outbound_input() -> aidash_domain::capabilities::approvals::Outbound {
 	aidash_domain::capabilities::approvals::Outbound {
 		idempotency_key: Uuid::new_v4(),
 		url: "https://example.com/page".into(),
 	}
+}
+
+#[tokio::test]
+async fn two_active_runs_can_request_outbound_reads_in_the_same_session() {
+	let mut scope = advising(empowered(), ApprovalMode::Manual, vec![]);
+	let session = Uuid::new_v4();
+	let first = scope.run.clone();
+	let first_view = prepare(&mut scope, &first, session, outbound_input())
+		.await
+		.unwrap();
+
+	let mut second = first.clone();
+	second.id = Uuid::new_v4();
+	scope.run = second.clone();
+	let second_view = prepare(&mut scope, &second, session, outbound_input())
+		.await
+		.unwrap();
+
+	assert_ne!(first_view["operation_id"], second_view["operation_id"]);
+	let admitted_runs: Vec<_> = scope
+		.records
+		.values()
+		.filter(|record| record.kind == "outbound" && record.area_id == Some(session))
+		.map(|record| record.data["run_id"].clone())
+		.collect();
+	assert!(admitted_runs.contains(&json!(first.id)));
+	assert!(admitted_runs.contains(&json!(second.id)));
 }
 
 #[tokio::test]
@@ -1776,6 +2274,24 @@ async fn bypass_approves_an_outbound_read_within_the_ceiling_and_asks_beyond_it(
 		.await
 		.unwrap();
 	assert_eq!(view["status"], "approval_required");
+}
+
+#[tokio::test]
+async fn the_approver_sees_which_rule_or_mode_gave_an_approval() {
+	let mut scope = advising(empowered(), ApprovalMode::Bypass, vec![]);
+	let run = scope.run.clone();
+	let ToolCallApproval::Approved {
+		approval_id: Some(approval_id),
+	} = ask(&mut scope, tool_request("run:0:0", json!({}))).await
+	else {
+		panic!("bypass approves");
+	};
+
+	let record = scope.records[&approval_id].clone();
+	let card = view(&mut scope, &run, &record).await.unwrap();
+
+	assert_eq!(card["given_by"], json!({"mode":"bypass"}));
+	assert!(card.get("refused_by").is_none());
 }
 
 mod sampling;
@@ -2002,6 +2518,35 @@ async fn a_late_decision_is_told_who_decided_after_the_approval_moved_on(#[case]
 }
 
 #[tokio::test]
+async fn a_late_decision_on_what_the_auto_decider_settled_names_the_person() {
+	// Arrange: Alice's Auto mode leaves the call to the Decider, which refuses it.
+	let mut scope = advising(empowered(), ApprovalMode::Auto, vec![]);
+	let run = scope.run.clone();
+	let approval_id = pending_call(&mut scope, "run:0:0").await;
+	settle(
+		&mut scope,
+		&run,
+		approval_id,
+		Settlement::Blocked {
+			reason: BlockReason::DataExfiltration,
+			evidence: Uuid::from_u128(0xe2),
+		},
+	)
+	.await
+	.unwrap();
+
+	// Act
+	let late = decide_as(&mut scope, "alice", approval_id, ApprovalChoice::AllowOnce).await;
+
+	// Assert
+	assert!(matches!(
+		late,
+		Err(Error::ApprovalDecided { ref decided_by, outcome: approvals::DecidedOutcome::Denied })
+			if decided_by == "alice"
+	));
+}
+
+#[tokio::test]
 async fn a_record_whose_thread_is_gone_stays_with_its_requester_and_fails_no_reader() {
 	// Arrange: Bob may decide Alice's waiting call, then her Node is deleted.
 	let mut scope = tool_scope(Value::Null);
@@ -2024,6 +2569,54 @@ async fn a_record_whose_thread_is_gone_stays_with_its_requester_and_fails_no_rea
 		}
 	);
 	assert_eq!(bob.unwrap(), Reader::default());
+}
+
+#[tokio::test]
+async fn a_decided_approval_leaves_the_approvers_who_did_not_decide_it() {
+	// Arrange: Bob and Carol may approve Alice's call; Carol allows it once.
+	let mut scope = tool_scope(Value::Null);
+	add_carol(&mut scope, &["tool"]);
+	let approval_id = pending_call(&mut scope, "run:0:0").await;
+	decide_as(&mut scope, "carol", approval_id, ApprovalChoice::AllowOnce)
+		.await
+		.unwrap();
+	let record = scope.records[&approval_id].clone();
+	let revision = record.revision;
+	let read_as = async |scope: &mut Fake, who: &str| {
+		let previous = std::mem::replace(&mut scope.principal, who.into());
+		let read = reader(scope, &record).await.unwrap();
+		scope.principal = previous;
+		read
+	};
+
+	// Act
+	let alice = read_as(&mut scope, "alice").await;
+	let carol = read_as(&mut scope, "carol").await;
+	let bob = read_as(&mut scope, "bob").await;
+	scope.principal = "bob".into();
+	let bob_revokes = revoke(
+		&mut scope,
+		approval_id,
+		TOOL_CALL,
+		Revoke {
+			idempotency_key: Uuid::new_v4(),
+			expected_revision: revision,
+		},
+	)
+	.await;
+
+	// Assert: only Run grants may be revoked by any Eligible approver.
+	assert!(alice.visible);
+	assert_eq!(
+		carol,
+		Reader {
+			visible: true,
+			approver: true
+		}
+	);
+	assert_eq!(bob, Reader::default());
+	assert!(matches!(bob_revokes, Err(Error::NotFound(_))));
+	assert_eq!(scope.records[&approval_id].state, "approved");
 }
 
 // An outbound read of a Run executing for another Home waits for the Home's person (ADR 0139).
@@ -2062,6 +2655,19 @@ mod home {
 		home_settle(scope, &run, record, answer).await
 	}
 
+	#[tokio::test]
+	async fn the_first_call_records_a_read_that_only_the_home_can_approve() {
+		let mut scope = outbound_scope();
+		let key = Uuid::new_v4();
+		let asked = ask(begin(&mut scope, key).await);
+		assert!(asked.home_request.is_none());
+		let record = &scope.records[&asked.record];
+		assert_eq!(record.kind, OUTBOUND);
+		assert_eq!(record.state, AWAITING_HOME);
+		assert_eq!(record.data["targets"], json!(["https://example.com"]));
+		assert_eq!(record.data["approver"], Value::Null);
+		assert!(asked.prompt.contains("https://example.com/data.txt"));
+	}
 	#[tokio::test]
 	async fn the_receivers_own_origins_and_policy_still_apply_before_the_home_is_asked() {
 		let mut scope = outbound_scope();
@@ -2109,6 +2715,70 @@ mod home {
 		assert_eq!(again.home_request, Some(Uuid::from_u128(77)));
 		assert_eq!(scope.records.len(), 1);
 		assert_eq!(again.key, first.key, "the Home deduplicates on one key");
+	}
+	#[tokio::test]
+	async fn an_approval_from_the_home_makes_the_record_approved_for_the_worker() {
+		let mut scope = outbound_scope();
+		let asked = ask(begin(&mut scope, Uuid::new_v4()).await);
+		let request = Uuid::from_u128(77);
+		settle(&mut scope, asked.record, HomeAnswer::Asked(request))
+			.await
+			.unwrap();
+		let waiting = settle(
+			&mut scope,
+			asked.record,
+			HomeAnswer::Read {
+				request,
+				verdict: HomeVerdict::Pending,
+			},
+		)
+		.await
+		.unwrap();
+		assert_eq!(waiting["status"], "approval_required");
+		assert_eq!(scope.records[&asked.record].state, AWAITING_HOME);
+		let done = settle(
+			&mut scope,
+			asked.record,
+			HomeAnswer::Read {
+				request,
+				verdict: HomeVerdict::Approved {
+					by: Some("alice".into()),
+				},
+			},
+		)
+		.await
+		.unwrap();
+		assert_eq!(done["status"], "running");
+		let record = &scope.records[&asked.record];
+		assert_eq!(record.state, "approved");
+		assert_eq!(record.data["decided_by"], "alice");
+		// The worker's own re-check of this Node's authority and origins is untouched: the
+		// record names the same URL and target the receiver's limits judged.
+		assert_eq!(record.data["url"], "https://example.com/data.txt");
+	}
+	#[tokio::test]
+	async fn a_decline_an_expiry_or_a_misread_answer_refuses_the_call() {
+		for (verdict, code) in [
+			(HomeVerdict::Declined, "OUTBOUND_HOME_DECLINED"),
+			(HomeVerdict::Expired, "OUTBOUND_HOME_EXPIRED"),
+		] {
+			let mut scope = outbound_scope();
+			let asked = ask(begin(&mut scope, Uuid::new_v4()).await);
+			let request = Uuid::from_u128(77);
+			settle(&mut scope, asked.record, HomeAnswer::Asked(request))
+				.await
+				.unwrap();
+			let refused = settle(
+				&mut scope,
+				asked.record,
+				HomeAnswer::Read { request, verdict },
+			)
+			.await
+			.unwrap();
+			assert_eq!(refused["status"], "blocked");
+			assert_eq!(refused["error"], code);
+			assert_eq!(scope.records[&asked.record].state, "denied");
+		}
 	}
 	#[tokio::test]
 	async fn the_worker_fetches_a_home_approved_read_under_this_nodes_own_checks() {
@@ -2179,7 +2849,6 @@ mod home {
 		.unwrap();
 		assert_eq!(refused["error"], "OUTBOUND_HOME_EXPIRED");
 	}
-
 	#[tokio::test]
 	async fn only_the_request_this_record_asked_can_settle_it() {
 		let mut scope = outbound_scope();
@@ -2204,6 +2873,54 @@ mod home {
 			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 		));
 		assert_eq!(scope.records[&asked.record].state, AWAITING_HOME);
+	}
+	#[tokio::test]
+	async fn an_approval_for_an_origin_the_receiver_no_longer_allows_does_not_open_the_network() {
+		let mut scope = outbound_scope();
+		let asked = ask(begin(&mut scope, Uuid::new_v4()).await);
+		let request = Uuid::from_u128(77);
+		settle(&mut scope, asked.record, HomeAnswer::Asked(request))
+			.await
+			.unwrap();
+		scope.records.get_mut(&asked.record).unwrap().data["url"] =
+			json!("https://elsewhere.example/x");
+		assert!(
+			settle(
+				&mut scope,
+				asked.record,
+				HomeAnswer::Read {
+					request,
+					verdict: HomeVerdict::Approved { by: None },
+				},
+			)
+			.await
+			.is_err()
+		);
+		assert_eq!(scope.records[&asked.record].state, AWAITING_HOME);
+	}
+	#[tokio::test]
+	async fn a_settled_read_answers_a_repeated_call_from_its_record() {
+		let mut scope = outbound_scope();
+		let key = Uuid::new_v4();
+		let asked = ask(begin(&mut scope, key).await);
+		let request = Uuid::from_u128(77);
+		settle(&mut scope, asked.record, HomeAnswer::Asked(request))
+			.await
+			.unwrap();
+		settle(
+			&mut scope,
+			asked.record,
+			HomeAnswer::Read {
+				request,
+				verdict: HomeVerdict::Declined,
+			},
+		)
+		.await
+		.unwrap();
+		let HomeOutbound::Settled(view) = begin(&mut scope, key).await else {
+			panic!("a settled read is not asked again")
+		};
+		assert_eq!(view["status"], "blocked");
 	}
 }
 
@@ -2271,6 +2988,15 @@ async fn an_external_agent_request_is_refused_by_a_deny_rule_or_dont_ask() {
 	}
 }
 
+#[tokio::test]
+async fn an_external_agent_request_without_a_rule_waits_for_the_person() {
+	let mut scope = advising(empowered(), ApprovalMode::Manual, vec![]);
+
+	let result = ask(&mut scope, permission_request("job:p1", "file_read", false)).await;
+
+	assert!(matches!(result, ToolCallApproval::Pending { .. }));
+}
+
 #[rstest::rstest]
 #[case::bypass(ApprovalMode::Bypass, vec![])]
 #[case::auto(ApprovalMode::Auto, vec![])]
@@ -2288,6 +3014,19 @@ async fn a_request_with_no_aidash_equivalent_is_asked_whatever_would_allow_it(
 		matches!(result, ToolCallApproval::Pending { .. }),
 		"{mode:?}"
 	);
+}
+
+#[tokio::test]
+async fn a_request_with_no_aidash_equivalent_is_still_refused_by_a_deny_rule() {
+	let mut scope = advising(
+		empowered(),
+		ApprovalMode::Bypass,
+		vec![permission_rule("ask_person", RuleEffect::Deny)],
+	);
+
+	let result = ask(&mut scope, permission_request("job:p1", "ask_person", true)).await;
+
+	assert!(matches!(result, ToolCallApproval::Refused(_)));
 }
 
 #[rstest::rstest]

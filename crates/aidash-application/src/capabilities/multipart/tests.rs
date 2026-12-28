@@ -29,6 +29,17 @@ fn metadata_decodes_utf8_names_and_defaults_the_media_type() {
 }
 
 #[test]
+fn metadata_keeps_a_declared_media_type() {
+	let header = format!(
+		"filename {}, filetype {}, sha256 {}",
+		encoded("a.pdf"),
+		encoded("application/pdf"),
+		encoded(DIGEST)
+	);
+	assert_eq!(metadata(&header).unwrap().media_type, "application/pdf");
+}
+
+#[test]
 fn metadata_refuses_missing_or_malformed_fields() {
 	let cases = [
 		format!("sha256 {}", encoded(DIGEST)),
@@ -82,6 +93,17 @@ fn append_accepts_only_the_server_offset_and_never_passes_the_length() {
 		append(u64::MAX, u64::MAX, u64::MAX, 1),
 		Err(AppendRefusal::PastLength { length: u64::MAX })
 	);
+}
+
+#[test]
+fn parts_must_cover_the_length_once_in_order() {
+	let span = |offset, size| Span { offset, size };
+	assert!(contiguous(&[], 0));
+	assert!(contiguous(&[span(0, 3), span(3, 4)], 7));
+	assert!(!contiguous(&[span(0, 3), span(4, 3)], 7));
+	assert!(!contiguous(&[span(0, 3), span(2, 5)], 7));
+	assert!(!contiguous(&[span(0, 3)], 7));
+	assert!(!contiguous(&[span(0, 0), span(0, 7)], 7));
 }
 
 struct Collect(Vec<u8>);

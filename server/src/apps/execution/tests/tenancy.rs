@@ -318,6 +318,76 @@ async fn a_transaction_carries_its_scope_until_it_ends(
 	assert_eq!(after.3, "off");
 }
 
+#[rstest]
+#[tokio::test]
+async fn a_read_only_reason_refuses_writes_and_row_locks(#[future] database: DatabaseFixture) {
+	// Arrange
+	let f = database.await;
+	let pool = native::Pool::from(
+		runtime::connect(&f.url, 1)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap(),
+	);
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministratorList);
+	for statement in [
+		"DELETE FROM inbox WHERE false",
+		concat!("SELECT 1 FROM inbox ", "FOR ", "UPDATE"),
+	] {
+		// Act
+		let refused = pool
+			.scoped(&scope, async |tx| {
+				native::query(statement).execute(&mut **tx).await?;
+				Ok(())
+			})
+			.await;
+		// Assert: SQLSTATE 25006, read_only_sql_transaction.
+		let error = refused.expect_err(statement).to_string();
+		assert!(
+			error.contains("read-only transaction"),
+			"{statement}: {error}"
+		);
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn scoped_work_returns_its_error_and_orm_work_carries_the_scope(
+	#[future] database: DatabaseFixture,
+) {
+	// Arrange
+	let f = database.await;
+	let pool = native::Pool::from(
+		runtime::connect(&f.url, 1)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap(),
+	);
+	let scope = TenancyScope::tenant("acme").unwrap();
+	// Act: a failing unit of work after a statement that took effect.
+	let failed = pool
+		.scoped(&scope, async |tx| {
+			native::query("SELECT set_config('aidash.probe', 'kept', true)")
+				.execute(&mut **tx)
+				.await?;
+			Err::<(), _>(aidash_server::Error::Conflict("probe".into()))
+		})
+		.await;
+	let orm = pool
+		.atomic(&scope, async |tx| {
+			native::query_scalar::<String>("SELECT current_setting('aidash.tenant', true)")
+				.scalar_one(tx)
+				.await
+		})
+		.await
+		.unwrap();
+	// Assert
+	assert!(matches!(failed, Err(aidash_server::Error::Conflict(_))));
+	assert_eq!(orm, "acme");
+}
+
 /// The Deployment-wide tables that carry a `tenant` column without being
 /// Tenant data, and why purge leaves them. Anything else with a `tenant` column
 /// must be classified Tenant-owned, so purge deletes it or declares it kept.

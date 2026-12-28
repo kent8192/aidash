@@ -235,3 +235,44 @@ async fn visibility_and_completion_are_monotonic(
 	assert_eq!(final_state.digest, original.digest);
 	assert_eq!(final_state.manifest, original.manifest);
 }
+
+#[rstest]
+#[tokio::test]
+async fn audit_detail_preserves_quotes_and_placeholder_text(
+	#[future] database: DatabaseFixture,
+	coordinator: AtomicCoordinator,
+) {
+	let database = database.await;
+	let pool = database.pool().await;
+	let mut connection = database.lease.handle();
+	let original = AtomicCoordinator::objects()
+		.create_with_conn(&mut connection, &coordinator)
+		.await
+		.unwrap();
+	let detail = "provider said '$1 $2 $3 $4' literally";
+	test_root(async |outside| {
+		coordinator_records::transition(
+			outside,
+			&pool,
+			original.id,
+			CoordinatorTransition::Decide(AtomicCoordinatorDecision::Abort),
+			detail,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let history = AtomicHistory::objects()
+		.filter(AtomicHistory::field_transaction_id().eq(original.id))
+		.all_with_db(&mut connection)
+		.await
+		.unwrap();
+	assert_eq!(history.len(), 1);
+	assert_eq!(history[0].detail, detail);
+	let state = AtomicCoordinator::objects()
+		.filter(AtomicCoordinator::field_id().eq(original.id))
+		.get_with_db(&mut connection)
+		.await
+		.unwrap();
+	assert_eq!(state.last_error.as_deref(), Some(detail));
+}

@@ -11,10 +11,7 @@ use axum::{
 };
 use rstest::rstest;
 use serde_json::Value;
-use std::{
-	sync::{Arc, Mutex},
-	time::Duration,
-};
+use std::sync::{Arc, Mutex};
 type Calls = Arc<Mutex<Vec<(HeaderMap, Value)>>>;
 async fn receive(
 	Path(mode): Path<String>,
@@ -39,11 +36,11 @@ async fn receive(
 			Ok(vec![b' '; 600]),
 		]))),
 		"late-headers" => {
-			tokio::time::sleep(Duration::from_millis(250)).await;
+			tokio::time::sleep(Duration::from_secs(11)).await;
 			"true".into_response()
 		}
 		"late-body" => Response::new(Body::from_stream(futures_util::stream::once(async {
-			tokio::time::sleep(Duration::from_millis(250)).await;
+			tokio::time::sleep(Duration::from_secs(11)).await;
 			Ok::<_, std::io::Error>("true")
 		}))),
 		_ => "true".into_response(),

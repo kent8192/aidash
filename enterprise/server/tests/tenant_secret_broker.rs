@@ -111,6 +111,17 @@ impl FakeStore {
 				},
 			);
 	}
+	fn disable_version(&self, resource: &str, version: &str) {
+		if let Some(entry) = self
+			.versions
+			.lock()
+			.unwrap()
+			.get_mut(resource)
+			.and_then(|versions| versions.get_mut(&format!("{resource}/versions/{version}")))
+		{
+			entry.enabled = false;
+		}
+	}
 	fn reads(&self) -> usize {
 		self.reads.load(Ordering::SeqCst)
 	}
@@ -1368,6 +1379,68 @@ async fn sealed_hosts_and_the_sealing_store_refuse_a_hosts_change_without_the_va
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn an_unavailable_version_maps_to_the_repairable_secret_unavailable_error() {
+	let h = Harness::new().await;
+	let metadata = h.put_secret("tenant-a", "search", &[HTTP_HOST]).await;
+	// The value's version is gone while the metadata still names it (a revoke
+	// that has not reached the metadata row, or a destroyed version).
+	let resource = format!("projects/1234/secrets/aidash-test-tsec-{}", metadata.id);
+	h.store.disable_version(&resource, "1");
+	let call = h.call_secret(HTTP_ENDPOINT, &["POST"]).await;
+	let tools = h.tools(&["https://upstream.test"]);
+	let tool = http_tool(HTTP_ENDPOINT);
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				tools
+					.invoke(outside, &tool, json!({}), "call-key", Some(&call))
+					.await
+			},
+		))
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(&error, Error::Invalid(message) if message == "secret_unavailable"),
+		"{error:?}"
+	);
+	assert_eq!(h.upstream.calls.load(Ordering::SeqCst), 0);
+
+	// A deleted Tenant Secret is the same repairable refusal before any broker
+	// call is minted.
+	test_root(async |outside| {
+		h.service
+			.delete(outside, "tenant-a", "search", metadata.revision, "actor")
+			.await
+	})
+	.await
+	.unwrap();
+	let error = match h
+		.service
+		.resolve(
+			"tenant-a",
+			"search",
+			HTTP_ENDPOINT,
+			Some(SecretCall {
+				destination: endpoint_destination(HTTP_ENDPOINT).unwrap(),
+				methods: vec!["POST".into()],
+				attach: Attach::Bearer,
+				subject: run_subject(),
+				max_response_bytes: None,
+			}),
+		)
+		.await
+	{
+		Ok(_) => panic!("a deleted Tenant Secret must not resolve"),
+		Err(error) => error,
+	};
+	assert!(
+		matches!(&error, Error::Invalid(message) if message == "secret_unavailable"),
+		"{error:?}"
+	);
+}
+
+#[tokio::test]
 async fn a_broker_outage_is_an_deployment_administrator_fault_and_never_falls_back_to_a_direct_call()
  {
 	let mut h = Harness::new().await;
@@ -1399,4 +1472,35 @@ async fn a_broker_outage_is_an_deployment_administrator_fault_and_never_falls_ba
 		0,
 		"a broker outage must not retry the tool endpoint directly"
 	);
+}
+
+#[tokio::test]
+async fn a_secret_store_outage_is_broker_unavailable_not_a_direct_read() {
+	let h = Harness::new().await;
+	h.put_secret("tenant-a", "search", &[HTTP_HOST]).await;
+	h.store.store_unavailable.store(true, Ordering::SeqCst);
+	let call = h.call_secret(HTTP_ENDPOINT, &["POST"]).await;
+	let tools = h.tools(&["https://upstream.test"]);
+	let tool = http_tool(HTTP_ENDPOINT);
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				tools
+					.invoke(outside, &tool, json!({}), "call-key", Some(&call))
+					.await
+			},
+		))
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(
+			&error,
+			Error::BrokerUnavailable {
+				correlation: Some(_)
+			}
+		),
+		"{error:?}"
+	);
+	assert_eq!(h.upstream.calls.load(Ordering::SeqCst), 0);
 }

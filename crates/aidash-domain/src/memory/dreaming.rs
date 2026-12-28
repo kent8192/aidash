@@ -428,4 +428,96 @@ mod tests {
 			MemoryScope::Personal(home)
 		);
 	}
+	#[test]
+	fn approval_never_attributes_an_inference_to_a_person() {
+		let mut decision = json!({"approved":true});
+		let inferred = Some("Correction preceded approval".into());
+		assert_eq!(
+			Rationale::approval(&decision, inferred.clone()).human_stated_rationale,
+			None
+		);
+		decision["reason"] = json!("Within cap");
+		assert_eq!(
+			Rationale::approval(&decision, inferred.clone()),
+			Rationale {
+				human_stated_rationale: Some("Within cap".into()),
+				context_inferred_rationale: inferred
+			}
+		);
+	}
+	#[test]
+	fn a_live_alternative_does_not_replace_a_pin() {
+		let pin = Payer::ChatGptPlan {
+			connection: Uuid::new_v4(),
+			identity: Uuid::new_v4(),
+		};
+		assert_eq!(deferral(true, None, None, 1), Some("route_unavailable"));
+		for live in [None, Some(&Payer::DeploymentHosted)] {
+			assert_eq!(
+				deferral(true, Some(&pin), live, 1),
+				Some("pinned_route_unavailable")
+			);
+		}
+		assert_eq!(
+			deferral(true, Some(&pin), Some(&pin), 0),
+			Some("allowance_exhausted")
+		);
+		assert_eq!(deferral(true, Some(&pin), Some(&pin), 1), None);
+	}
+
+	#[test]
+	fn slug_summary_and_index_hint_helpers_normalize_and_bound_inputs() {
+		assert_eq!(
+			normalize_slug("  Deploy / Checklist_v2!!  ").as_deref(),
+			Some("deploy-checklist_v2")
+		);
+		assert_eq!(
+			normalize_slug("../etc/passwd").as_deref(),
+			Some("etc-passwd")
+		);
+		assert_eq!(normalize_slug("///---").as_deref(), None);
+		// The sibling parts of a split `deploy` topic own `deploy-part2`.
+		assert_eq!(
+			normalize_slug("Deploy part2").as_deref(),
+			Some("deploy_part2")
+		);
+		assert_eq!(
+			normalize_slug("deploy-partner").as_deref(),
+			Some("deploy-partner")
+		);
+		let long_slug = normalize_slug(&"a".repeat(80)).unwrap();
+		assert_eq!(long_slug.chars().count(), MAX_SLUG_CHARS);
+
+		let long_summary =
+			sanitize_summary(&format!("line1\n\tline2 {}", "あ".repeat(60))).unwrap();
+		assert!(long_summary.len() <= MAX_SUMMARY_BYTES);
+		assert!(!long_summary.contains('\n'));
+		assert!(long_summary.ends_with('…'));
+
+		let index_body = "\
+- [Deploy Rules](topics/deploy-rules.md) — [Verified] require sign-off
+- [API Retry](topics/api-retry.md) — backoff on 429
+- [Duplicate](topics/deploy-rules.md) — ignored duplicate
+- [Ignored Non-Topic](notes/other.md) — skip
+";
+		let rows = || index_body.lines().zip(0..);
+		let hints = vec![
+			(
+				TopicHint {
+					slug: "deploy-rules".into(),
+					title: "Deploy Rules".into(),
+				},
+				0,
+			),
+			(
+				TopicHint {
+					slug: "api-retry".into(),
+					title: "API Retry".into(),
+				},
+				1,
+			),
+		];
+		assert_eq!(index_hints(rows(), 1), hints[..1]);
+		assert_eq!(index_hints(rows(), MAX_TOPIC_HINTS), hints);
+	}
 }

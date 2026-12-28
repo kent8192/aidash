@@ -146,4 +146,16 @@ mod tests {
 		assert_eq!(reply(torn).unwrap()["records"].as_array().unwrap().len(), 1);
 		assert!(reply(&saved.as_bytes()[..10]).is_none());
 	}
+
+	#[test]
+	fn only_records_are_history() {
+		for line in [
+			"{\"permission_request\":{\"id\":\"p\"}}\n",
+			"{\"status\":\"stopped\",\"reason\":\"end_turn\"}\n",
+			"{\"sequence\":1,\"source\":\"live\",\"session_id\":\"s\",\"method\":\"m\"}",
+			"not json\n",
+		] {
+			assert!(!is_record(line.as_bytes()), "{line}");
+		}
+	}
 }

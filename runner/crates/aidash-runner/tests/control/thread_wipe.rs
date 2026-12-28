@@ -216,6 +216,23 @@ async fn a_wipe_without_a_receipt_is_no_wipe() {
 	assert_eq!(send(&rig.server, &foreign).await.0, 400);
 }
 
+/// A stored copy of the Layer may still hold the files of a Thread, so a volume
+/// that is not there proves no wipe.
+#[tokio::test]
+async fn an_absent_volume_is_reported_absent() {
+	let rig = Rig::new().await;
+	let thread = Uuid::new_v4();
+	let absent = accepted(&rig.server, &status(thread, "1")).await;
+	assert_eq!(absent, json!({"wiped":false,"volume":"absent"}));
+	let probe = json!({"precondition":{"claim_uid":Uuid::new_v4(),"receipt":null}});
+	let wipe = clear(thread, "1", &probe);
+	refused(&rig.server, &wipe, "stale_generation").await;
+	// Without a ticket the server only wants the files gone.
+	let answer = accepted(&rig.server, &clear_now(thread)).await;
+	assert_eq!(answer, json!({"cleared":true}));
+	assert_eq!(cleared(&rig.cluster), 0);
+}
+
 #[tokio::test]
 async fn a_layer_is_measured_with_and_without_its_pod() {
 	let rig = Rig::new().await;

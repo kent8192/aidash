@@ -1,10 +1,38 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  blockReasonLabel,
+  canOfferPromotion,
+  defaultPromotionTarget,
   parseBlockedReasonsFromError,
   parseGrantList,
   parsePromotionPreview,
 } from "../src/memory-promotion-model.ts";
+
+test("defaultPromotionTarget selects Node scope by default", () => {
+  assert.deepEqual(defaultPromotionTarget("alpha-node-12345678"), {
+    kind: "node",
+    node: "alpha-node-12345678",
+  });
+  assert.deepEqual(defaultPromotionTarget(undefined), {
+    kind: "node",
+    node: null,
+  });
+});
+
+test("canOfferPromotion enables opt-in control only on COMPLETED runs", () => {
+  assert.equal(canOfferPromotion("COMPLETED"), true);
+  assert.equal(canOfferPromotion("FAILED"), false);
+  assert.equal(canOfferPromotion("CANCELLED"), false);
+  assert.equal(canOfferPromotion("RUNNING"), false);
+});
+
+test("blockReasonLabel explains third-party restriction in EN and JA", () => {
+  const en = blockReasonLabel("memory_document_restricted", "en-US");
+  const ja = blockReasonLabel("memory_document_restricted", "ja-JP");
+  assert.match(en, /no confirmation bypass/i);
+  assert.match(ja, /確認による回避不可/);
+});
 
 test("parseBlockedReasonsFromError extracts typed codes from detail and message", () => {
   assert.deepEqual(

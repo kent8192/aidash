@@ -71,6 +71,21 @@ fn snapshot(remote: bool, definitions: Vec<ResolvedDefinition>) -> BindingSnapsh
 }
 
 #[rstest]
+fn readable_pages_in_any_order_are_accepted() {
+	// Arrange
+	let pages = vec![
+		"https://example.com/notes".to_owned(),
+		"http://example.org/a?b=c".to_owned(),
+	];
+
+	// Act
+	let checked = validate(&pages);
+
+	// Assert
+	assert_eq!(checked, Ok(()));
+}
+
+#[rstest]
 #[case("ftp://example.com/file")]
 #[case("example.com/page")]
 #[case("https://user:secret@example.com/")]

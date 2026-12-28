@@ -178,6 +178,31 @@ impl SemanticEntriesSession for Scope {
 }
 
 #[rstest]
+#[tokio::test]
+async fn new_sources_share_one_authorized_write_and_history_order() {
+	let mut scope = Scope::default();
+	let result = put(&mut scope, Uuid::from_u128(1), input()).await.unwrap();
+	assert_eq!(result.revision, 1);
+	assert_eq!(result.created_by, "current");
+	assert_eq!(result.state, "PENDING");
+	assert_eq!(
+		scope.calls,
+		[
+			"thread",
+			"index_update",
+			"by_key",
+			"saved",
+			"count",
+			"write",
+			"read",
+			"source",
+			"put",
+			"schedule",
+			"history"
+		]
+	);
+}
+#[rstest]
 #[case::zero(0)]
 #[case::current(1)]
 #[tokio::test]
@@ -222,6 +247,30 @@ async fn authority_precedes_tombstone_or_source_decoding(
 	assert_eq!(error.to_string(), "write");
 	assert_eq!(scope.calls.last(), Some(&"write"));
 	assert!(!scope.calls.contains(&"put"));
+}
+#[rstest]
+#[case::thread("thread")]
+#[case::index("index_update")]
+#[case::key("by_key")]
+#[case::authority("saved")]
+#[case::count("count")]
+#[case::write("write")]
+#[case::read("read")]
+#[case::source("source")]
+#[case::write_database("put")]
+#[case::point("schedule")]
+#[case::history("history")]
+#[tokio::test]
+async fn port_failures_stop_the_mutation_without_later_effects(#[case] failure: &'static str) {
+	let mut scope = Scope {
+		fail: Some(failure),
+		..Default::default()
+	};
+	let error = put(&mut scope, Uuid::from_u128(1), input())
+		.await
+		.unwrap_err();
+	assert_eq!(error.to_string(), failure);
+	assert_eq!(scope.calls.last(), Some(&failure));
 }
 #[rstest]
 #[case::count(8, Some("content".into()), "semantic source limit reached")]
@@ -336,6 +385,26 @@ async fn mutation_replays_check_read_authority_and_skip_new_effects(#[case] dele
 	assert!(scope.calls.contains(&"read"));
 	assert!(!scope.calls.contains(&"change"));
 	assert!(!scope.calls.contains(&"source"));
+}
+#[rstest]
+#[tokio::test]
+async fn listing_omits_sources_that_have_disappeared() {
+	let mut scope = Scope {
+		rows: vec![entry()],
+		text: None,
+		..Default::default()
+	};
+	assert!(
+		entries(&mut scope, Uuid::from_u128(1))
+			.await
+			.unwrap()
+			.0
+			.is_empty()
+	);
+	assert_eq!(
+		scope.calls,
+		["thread", "index_share", "list", "read", "source"]
+	);
 }
 
 #[rstest]

@@ -1,17 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  APP_IFRAME_SANDBOX,
   BRIDGE_COOKIE_DROPPED_REASONS,
   BRIDGE_OPEN_TARGETS,
+  POD_READY_TIMEOUT_SECONDS,
+  WITHDRAW_UNAVAILABLE_SECONDS,
   agentsToChoose,
+  allUnifiedEffects,
   appTicketErrorKey,
   buildAppPath,
   withAppQuery,
+  buildBridgeContext,
   buildOpenTargetRoute,
+  groupDeclaredEffects,
+  hasWriteEffect,
   isPlacementAccessibleInNode,
   isSafeAppOrigin,
   isValidExpectedOrigin,
   normalizeAppSubPath,
+  opensPage,
   parseAppPath,
   parseSettingsValidationErrors,
   sortRecentPlacements,
@@ -44,6 +52,21 @@ function makePlacement(overrides = {}) {
     ...overrides,
   };
 }
+
+test("iframe sandbox constant allows required capabilities and forbids top-level navigation", () => {
+  assert.equal(
+    APP_IFRAME_SANDBOX,
+    "allow-scripts allow-same-origin allow-forms allow-popups allow-downloads",
+  );
+  const tokens = APP_IFRAME_SANDBOX.split(" ");
+  assert.equal(tokens.includes("allow-top-navigation"), false);
+  assert.equal(
+    tokens.includes("allow-top-navigation-by-user-activation"),
+    false,
+  );
+  assert.equal(WITHDRAW_UNAVAILABLE_SECONDS, 60);
+  assert.equal(POD_READY_TIMEOUT_SECONDS, 120);
+});
 
 test("buildAppPath and parseAppPath round-trip root, nested paths, and encoded identifiers", () => {
   const root = buildAppPath("main", "plc-1", "/");
@@ -126,6 +149,25 @@ test("origin helpers enforce canonical isolated origins", () => {
   assert.equal(isSafeAppOrigin(APP_ORIGIN, DASHBOARD_ORIGIN), true);
   assert.equal(isSafeAppOrigin(DASHBOARD_ORIGIN, DASHBOARD_ORIGIN), false);
   assert.equal(isSafeAppOrigin("null", DASHBOARD_ORIGIN), false);
+});
+
+test("buildBridgeContext sends only theme, locale, node, and placementId (never settings)", () => {
+  const input = {
+    theme: "dark",
+    locale: "ja-JP",
+    node: "main",
+    placementId: "plc-1",
+    settings: { collection: "invoices", adminOverride: true },
+  };
+  const message = buildBridgeContext(input);
+  assert.deepEqual(message, {
+    type: "aidash:context",
+    theme: "dark",
+    locale: "ja-JP",
+    node: "main",
+    placementId: "plc-1",
+  });
+  assert.equal("settings" in message, false);
 });
 
 test("validateBridgeMessage enforces strict origin equality and source matching", () => {
@@ -571,6 +613,50 @@ test("an app's Duty draft keeps its blanks and names when it runs", () => {
   );
 });
 
+test("buildOpenTargetRoute returns same-origin relative routes for every target", () => {
+  assert.equal(
+    buildOpenTargetRoute(
+      { type: "aidash:open", target: "card", id: "th-1" },
+      "main",
+    ),
+    "/collaboration?node=main&channel=th-1",
+  );
+  assert.equal(
+    buildOpenTargetRoute(
+      { type: "aidash:open", target: "run", id: "run-9" },
+      "main",
+    ),
+    "/collaboration?node=main&focus=run-9",
+  );
+  assert.equal(
+    buildOpenTargetRoute(
+      { type: "aidash:open", target: "drive_version", id: "dv-3" },
+      "main",
+    ),
+    "/collaboration?node=main&view=files&focus=dv-3",
+  );
+  assert.equal(
+    opensPage({ type: "aidash:open", target: "duty_template", id: "tpl-2" }),
+    false,
+  );
+  assert.equal(
+    buildOpenTargetRoute(
+      { type: "aidash:open", target: "duty", id: "duty-5" },
+      "main",
+      "acme",
+    ),
+    "/settings?node=main&view=schedules&duty=duty-5",
+  );
+  assert.equal(
+    buildOpenTargetRoute(
+      { type: "aidash:open", target: "catalog_request", id: "req-7" },
+      "main",
+      "acme",
+    ),
+    "/settings?node=main&view=registry&tenant=acme&request=req-7",
+  );
+});
+
 test("an opened item keeps its own Node when the app names it", () => {
   for (const target of BRIDGE_OPEN_TARGETS.filter(
     (target) => target !== "duty_template",
@@ -586,6 +672,68 @@ test("an opened item keeps its own Node when the app names it", () => {
       target,
     );
   }
+});
+
+test("groupDeclaredEffects, allUnifiedEffects, and hasWriteEffect handle unified effects and bundled tools", () => {
+  const bundledTools = [
+    {
+      name: "export_csv",
+      runtime: "python",
+      declared_effects: ["records:read", "aidash:drive", "external:s3"],
+    },
+    {
+      name: "sync_status",
+      runtime: "typescript",
+      declared_effects: ["records:write", "notify"],
+    },
+  ];
+  const grouped = groupDeclaredEffects(
+    [
+      "records:read",
+      "aidash:tasks",
+      "aidash:runs",
+      "notify",
+      "model:gpt-5",
+      "agent:triage",
+      "custom:flag",
+      "aidash:tasks",
+    ],
+    bundledTools,
+    "acme/ops-app",
+  );
+
+  assert.deepEqual(grouped.records, ["records:read"]);
+  assert.deepEqual(grouped.aidashData, ["aidash:runs", "aidash:tasks"]);
+  assert.equal(grouped.notify, true);
+  assert.deepEqual(grouped.external, []);
+  assert.deepEqual(grouped.models, ["model:gpt-5"]);
+  assert.deepEqual(grouped.agents, ["agent:triage"]);
+  assert.deepEqual(grouped.other, ["custom:flag"]);
+
+  const sender = groupDeclaredEffects(["records:read", "events:emit"]);
+  assert.deepEqual(sender.events, ["events:emit"]);
+  assert.deepEqual(sender.other, []);
+  assert.equal(hasWriteEffect(sender), true);
+  assert.equal(grouped.bundledTools.length, 2);
+  assert.equal(
+    grouped.bundledTools[0].qualifiedName,
+    "acme/ops-app.export_csv",
+  );
+  assert.equal(grouped.bundledTools[0].runtime, "python");
+  assert.deepEqual(grouped.bundledTools[0].effects.external, ["external:s3"]);
+  assert.equal(
+    grouped.bundledTools[1].qualifiedName,
+    "acme/ops-app.sync_status",
+  );
+  assert.equal(hasWriteEffect(grouped), true);
+
+  const readOnly = groupDeclaredEffects(["records:read", "aidash:people"]);
+  assert.equal(hasWriteEffect(readOnly), false);
+
+  assert.deepEqual(
+    allUnifiedEffects(["records:read", "notify"], bundledTools),
+    ["aidash:drive", "external:s3", "notify", "records:read", "records:write"],
+  );
 });
 
 test("placement filtering, recent sorting, validation error parsing, and ticket error classification", () => {
@@ -659,6 +807,20 @@ test("placement filtering, recent sorting, validation error parsing, and ticket 
   assert.equal(appTicketErrorKey({ status: 404 }), "not_found");
   assert.equal(appTicketErrorKey({ status: 503 }), "unavailable");
   assert.equal(appTicketErrorKey(new Error("network")), "generic");
+});
+
+test("only the Tenant's own uncustomized version is publishable", async () => {
+  const { isPublishable } = await import("../src/tenant-apps/model.ts");
+  const app = { source: "marketplace" };
+  const own = { withdrawn: false, listing: null, customized_from: null };
+  assert.equal(isPublishable(app, own), true);
+  assert.equal(isPublishable({ source: "builtin" }, own), false);
+  assert.equal(isPublishable(app, { ...own, withdrawn: true }), false);
+  assert.equal(isPublishable(app, { ...own, listing: { key: "k" } }), false);
+  assert.equal(
+    isPublishable(app, { ...own, customized_from: "acme/a@1.0.0" }),
+    false,
+  );
 });
 
 test("agentsToChoose offers approved Agents and the built-in ones once each", () => {

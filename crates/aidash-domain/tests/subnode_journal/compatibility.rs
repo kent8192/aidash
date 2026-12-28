@@ -325,6 +325,86 @@ fn post_stop_history_waits_for_both_settled_and_cancelled_runs() {
 }
 
 #[test]
+fn legacy_participant_stop_does_not_wait_for_an_unwritten_confirmation() {
+	let (mut state, mut events) = setup(0);
+	let member_task = state.members["b"].task;
+	let run = Uuid::from_u128(703);
+	events.push(accept(
+		&mut state,
+		Change::RunBound {
+			participant: "b".into(),
+			run,
+		},
+	));
+	let stop = json!({"stopped":{"scope":{"participant":"b"},"reason":"done"}});
+	let mut legacy = events.clone();
+	push(&mut legacy, stop.clone());
+	let before = fold(&legacy).unwrap();
+	assert!(before.finished());
+	assert!(!before.requires_lifecycle_writer());
+
+	// After a lifecycle record a partial stop must wait for its own Run.
+	events.push(accept(&mut state, enqueue(0, 1)));
+	events.push(accept(&mut state, dispatch(0)));
+	events.push(accept(&mut state, settle(0, task(0, 1), done())));
+	push(&mut events, stop);
+	let waiting = fold(&events).unwrap();
+	assert!(waiting.has_unconfirmed_run_end(run));
+	assert!(!waiting.finished());
+	push(
+		&mut events,
+		json!({"run_ended":{"run":run,"task":member_task,"phase":"CANCELLED"}}),
+	);
+	assert!(fold(&events).unwrap().finished());
+}
+
+#[test]
+fn unknown_or_ambiguous_journal_input_is_not_silently_downgraded() {
+	let (state, events) = setup(1);
+	let mut envelope = json!(events.last().unwrap());
+	envelope["future_dispatch"] = json!({"item":"0"});
+	assert!(serde_json::from_value::<Event>(envelope).is_err());
+	for change in [
+		// A full queue delta could reset a live item, and progress that names
+		// a revision could move an attempt off its pin (ADR 0260).
+		json!({"items_advanced":{"revision":1,"queues":state.queues}}),
+		progress(json!({"item_id":"0","revision":1})),
+		progress(json!({"item_id":"0","document":state.topology.unwrap().document})),
+		json!({"taken":{"queue":"q","tasks":{"0":task(0,1)},"budget_refused":false}}),
+		json!({"unknown_dispatch":{"queue":"q"}}),
+		json!({"item_dispatched":{
+			"queue":"q","item":"0","task":task(0,1),"budget_refused":false,"attempt":2
+		}}),
+		progress(json!({"item_id":"0","phase":"running"})),
+		progress(json!({"item_id":"0","participants":{}})),
+	] {
+		assert!(
+			serde_json::from_value::<Change>(change.clone()).is_err(),
+			"{change}"
+		);
+	}
+}
+
+#[test]
+fn empty_progress_has_the_same_lifecycle_boundary_before_and_after_storage() {
+	let (mut state, mut events) = setup(1);
+	let revision = state.revision;
+	events.push(accept(
+		&mut state,
+		Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision,
+			queues: BTreeMap::new(),
+			work: None,
+			draining: None,
+		})),
+	));
+	let saved: Vec<Event> = serde_json::from_value(json!(events)).unwrap();
+	let reloaded = fold(&saved).unwrap();
+	assert!(!reloaded.requires_lifecycle_writer());
+	assert_eq!(value(&state), value(&reloaded));
+}
+
+#[test]
 fn judgment_reservation_survives_replay_and_fences_a_late_verdict() {
 	let (mut state, mut events) = setup(1);
 	events.push(accept(&mut state, dispatch(0)));
@@ -490,6 +570,37 @@ fn judge_dispatch_state_blocks_natural_expiry_and_local_not_yet_skips_lease() {
 		replayed.queues["q"].executions["0"].judge_not_yet_attempts,
 		1
 	);
+}
+
+#[test]
+fn legacy_topology_requests_and_proposals_replay_without_opening_requests() {
+	let (state, mut events) = setup(0);
+	let task_a = state.members["a"].task;
+	let legacy = [
+		json!({"routed":{"topology_requested":{
+			"from":"a","message":Uuid::from_u128(5),"reason":"Add a reviewer"
+		}}}),
+		json!({"routed":{"plan_proposed":{
+			"from":"a","proposal":Uuid::from_u128(6),"reason":"Split the work"
+		}}}),
+	];
+	for change in &legacy {
+		let mut event = stored(&events, change.clone());
+		event.sender_task = Some(task_a);
+		events.push(event);
+	}
+	let replayed = fold(&events).unwrap();
+	assert!(replayed.conductor_requests.is_empty());
+	assert!(!replayed.has_outstanding_conductor_requests());
+	assert_eq!(replayed.finished(), state.finished());
+	// Rewriting the stored rows adds no key, so older readers still parse them.
+	for (event, change) in events[events.len() - legacy.len()..].iter().zip(&legacy) {
+		assert_eq!(&serde_json::to_value(&event.change).unwrap(), change);
+	}
+	let snapshot = serde_json::to_value(&replayed).unwrap();
+	assert!(snapshot.get("conductor_requests").is_none(), "{snapshot}");
+	let restored: State = serde_json::from_value(snapshot.clone()).unwrap();
+	assert_eq!(serde_json::to_value(&restored).unwrap(), snapshot);
 }
 
 #[test]
@@ -1228,6 +1339,115 @@ fn a_refused_item_fails_without_the_circuit_breaker_and_leaves_no_hold() {
 	assert!(queue.state.circuit_breaker.unsettled.is_empty());
 	assert!(queue.state.profile_holds.is_empty());
 	assert_eq!(json!(fold(&events).unwrap()), json!(state));
+}
+
+#[test]
+fn historical_external_agent_topology_and_legacy_outage_replay_cleanly() {
+	let trace = Uuid::from_u128(77);
+	let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+	let doc: topology::Topology = serde_json::from_value(json!({
+		"participants": [
+			{"id": "ext", "external_agent": "claude-ext@1.0.0", "why": "legacy seat"},
+			{"id": "helper", "agent": "worker@1.0.0", "why": "helper"},
+			{"id": "collector", "agent": "collector@1.0.0", "why": "collector"}
+		],
+		"threads": [
+			{
+				"id": "t1",
+				"participants": ["ext", "helper"],
+				"writers": ["ext", "helper"],
+				"ask": [["ext", "helper"]],
+				"pass": [],
+				"why": "pre-ADR-0252 outgoing ask"
+			},
+			{
+				"id": "t2",
+				"participants": ["ext", "collector"],
+				"writers": ["ext"],
+				"ask": [],
+				"pass": [["ext", "collector"]],
+				"why": "exit"
+			}
+		],
+		"entry_points": ["ext"],
+		"exit_points": ["collector"],
+		"why_entry_exit": "historical replay"
+	}))
+	.unwrap();
+	assert!(
+		topology::validate(&doc, &topology::ALL_PARTICIPANTS)
+			.iter()
+			.any(|v| v.code == "external_agent_ask")
+	);
+	// A new command meets today's rules, whatever the caller checked before.
+	let (_, reason) = step(
+		&mut State::default(),
+		Change::TopologyApplied(Box::new(AppliedTopology {
+			document: doc.clone(),
+			conductor: Uuid::from_u128(78),
+			links: BTreeMap::new(),
+			limits: BTreeMap::new(),
+			bindings: BTreeMap::new(),
+			confirmed_inputs: vec![],
+		})),
+	);
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
+	let applied = Event {
+		sender_task: None,
+		sequence: 1,
+		cause: None,
+		dedup_key: "hist-1".into(),
+		trace_id: trace,
+		at,
+		change: Change::TopologyApplied(Box::new(AppliedTopology {
+			document: doc,
+			conductor: Uuid::from_u128(78),
+			links: BTreeMap::new(),
+			limits: BTreeMap::new(),
+			bindings: BTreeMap::new(),
+			confirmed_inputs: vec![],
+		})),
+		send_hold: None,
+		additional_send_holds: vec![],
+	};
+	assert!(fold(&[applied]).is_ok());
+
+	// Legacy Outcome::Outage, Outcome::Reconcile, and HoldReleased { sign_in: false } replay cleanly.
+	let (mut state, mut events) = setup(2);
+	events.push(accept(&mut state, dispatch(0)));
+	events.push(accept(&mut state, dispatch(1)));
+	push(
+		&mut events,
+		json!({"settled":{
+			"queue":"q","item":"0","task":task(0,1),
+			"outcome":{"outage":{
+				"profile":{"requester":"alice","harness":"claude_code"},
+				"reset_at":null,
+				"reason":"legacy outage"
+			}}
+		}}),
+	);
+	push(
+		&mut events,
+		json!({"settled":{
+			"queue":"q","item":"1","task":task(1,1),
+			"outcome":{"reconcile":"legacy disconnect"}
+		}}),
+	);
+	push(
+		&mut events,
+		json!({"hold_released":{"queue":"q","sign_in":false}}),
+	);
+	let replayed = fold(&events).unwrap();
+	assert!(replayed.queues["q"].state.outage_hold.is_none());
+	assert_eq!(
+		replayed.queues["q"].state.items["0"].status,
+		Status::Pending
+	);
+	assert_eq!(
+		replayed.queues["q"].state.items["1"].status,
+		Status::NeedsReconciliation
+	);
 }
 
 #[test]

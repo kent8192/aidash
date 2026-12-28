@@ -197,6 +197,24 @@ async fn a_settlement_without_time_left_does_not_send_its_commit() {
 	assert_eq!(sent.load(Ordering::Relaxed), 0);
 }
 
+/// A supervised transaction acquires its connection itself. A failure there
+/// keeps SQLx's cause, so that a full pool is named, and never counts as an
+/// unconfirmed disposal: no transaction was opened.
+#[rstest]
+#[case(sqlx::Error::PoolTimedOut, crate::database::fair_share::POOL_BUSY_CODE)]
+#[case(
+	sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+	NOT_OPENED_CODE
+)]
+fn a_failed_acquisition_opened_nothing(#[case] cause: sqlx::Error, #[case] code: &str) {
+	let error = not_opened(Some("work"), 1, map_sqlx_error(cause));
+	assert_eq!(error.database_error().unwrap().code(), Some(code));
+	assert!(!crate::database::native::is_unconfirmed_disposal_framework(
+		&error
+	));
+	assert!(crate::Error::from(error).is_transient_database());
+}
+
 /// A server that refuses the connection with a SQLSTATE, as while it starts,
 /// opened nothing either. The SQLSTATE stays readable.
 #[rstest]
@@ -391,4 +409,23 @@ fn unconfirmed_rollback_preserves_outage_and_transient_classification() {
 		classify_failure(&terminal),
 		ExecutionFailure::Other(_)
 	));
+}
+
+#[test]
+fn worker_recovery_uses_only_observed_database_codes() {
+	use crate::apps::execution::repositories::worker::recovery_sqlstate;
+	use aidash_application::Error;
+	for code in ["40P01", "55P03", "40001"] {
+		let native = crate::Error::Framework(
+			DatabaseError::new(DatabaseErrorKind::Transaction, "redacted")
+				.with_code(code)
+				.into(),
+		);
+		assert_eq!(recovery_sqlstate(&native.into()).as_deref(), Some(code));
+	}
+	assert_eq!(
+		recovery_sqlstate(&Error::Conflict("worker lease lost".into())),
+		None
+	);
+	assert_eq!(recovery_sqlstate(&Error::TransactionPending), None);
 }

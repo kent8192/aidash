@@ -1032,6 +1032,71 @@ mod tests {
 		assert_eq!(first.warm_pool_size, 2);
 	}
 
+	/// The poll reply in the shape the Runner sends it (#1731 contract),
+	/// with every Pod fact the server records (#1503).
+	#[test]
+	fn every_poll_field_the_runner_sends_parses() {
+		let (pod, layer) = (Uuid::new_v4(), Uuid::new_v4());
+		let started = |capacity: serde_json::Value| {
+			serde_json::json!({
+				"pod_id": pod, "task_layer_id": layer, "pod_generation": 3,
+				"task_generation": 2, "uid": "u1", "node": "n1", "ready": false,
+				"claim_uid": "c1", "capacity": capacity,
+			})
+		};
+		let poll: Poll = serde_json::from_value(serde_json::json!({
+			"boot": Uuid::new_v4(), "next": 7, "observed_at": 1, "settled_at": 1, "complete": true,
+			"snapshot": {
+				"pods": [
+					{"pod_id": pod, "task_layer_id": layer, "pod_generation": 3,
+					 "task_generation": 2, "uid": "u1", "node": "n1", "ready": true,
+					 "claim_uid": "c1",
+					 "reservation": {"cpu_millis": 250, "memory_bytes": 536870912}},
+					started(serde_json::json!("unschedulable")),
+					started(serde_json::json!("resize_deferred")),
+					started(serde_json::json!("evicted")),
+					started(serde_json::Value::Null),
+					// Not scheduled yet, and its claim not in the Runner's cache.
+					{"pod_id": pod, "task_layer_id": null, "pod_generation": 1,
+					 "task_generation": null, "uid": "u2", "node": null, "ready": false,
+					 "claim_uid": null, "capacity": null},
+				],
+				"volumes": [
+					{"claim_uid": "c1"},
+					{"task_layer_id": layer, "claim_uid": "c2", "bytes": 21474836480_u64},
+					{"task_layer_id": layer, "claim_uid": "c3", "bytes": null},
+				],
+				"nodes": [{"name": "n1", "uid": "x", "boot_id": "b"}],
+			},
+			"observations": [{"kind": "something new"}],
+		}))
+		.unwrap();
+		let pods = &poll.snapshot.pods;
+		assert_eq!(pods[0].reservation.unwrap().cpu_millis, 250);
+		assert_eq!(pods[0].reservation.unwrap().memory_bytes, 512 << 20);
+		assert!(pods[0].capacity.is_none());
+		assert_eq!(pods[1].capacity, Some(PodCapacityReport::Unschedulable));
+		assert_eq!(pods[2].capacity, Some(PodCapacityReport::ResizeDeferred));
+		assert_eq!(pods[3].capacity, Some(PodCapacityReport::Evicted));
+		assert!(pods[4].capacity.is_none() && pods[4].reservation.is_none());
+		assert!(pods[5].node.is_none() && pods[5].claim_uid.is_none());
+		assert_eq!(pods[0].node.as_deref(), Some("n1"));
+		assert_eq!(poll.snapshot.volumes[0].claim_uid, "c1");
+		assert_eq!(poll.snapshot.volumes[1].task_layer_id, Some(layer));
+		assert_eq!(poll.snapshot.volumes[1].bytes, Some(20 << 30));
+		assert!(poll.snapshot.volumes[2].bytes.is_none());
+		assert_eq!(poll.snapshot.nodes[0].boot_id.as_deref(), Some("b"));
+		// An observation the server cannot read is counted, not fatal.
+		assert!(serde_json::from_value::<Observation>(poll.observations[0].clone()).is_err());
+		// The contract carries no Warm Pod count; its absence keeps the pool empty.
+		assert_eq!(poll.warm_pool_size, 0);
+		// The lowercase spelling of a variant is not the wire value.
+		assert!(
+			serde_json::from_value::<PodCapacityReport>(serde_json::json!("resizedeferred"))
+				.is_err()
+		);
+	}
+
 	#[test]
 	fn an_unowned_volume_is_reported_once_after_a_day() {
 		let volume = |claim: &str| SnapshotVolume {

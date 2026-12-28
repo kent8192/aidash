@@ -83,6 +83,49 @@ async fn oversized_utf8_recipient_frame_is_rejected_after_current_authorization(
 	assert!(scope.calls.iter().any(|c| c == "marketplace.read"));
 }
 #[rstest]
+#[case::read_denied("thread.read",vec!["thread.read"])]
+#[case::events_denied("thread.events",vec!["thread.read","thread.events"])]
+#[case::resource_denied("thread_event_visible",vec!["thread.read","thread.events","thread_event_visible"])]
+#[tokio::test]
+async fn polling_applies_thread_and_event_authority_in_order(
+	#[case] denied: &str,
+	#[case] expected_calls: Vec<&str>,
+) {
+	let mut scope = published();
+	scope.denied = Some(denied.into());
+	let mut source = event("thread.changed", json!({}));
+	source.thread_id = Some(Uuid::nil());
+	let (result, _) = poll_events(&mut scope, vec![source], "node").await.unwrap();
+	assert_eq!(result.len(), 0);
+	assert_eq!(scope.calls, expected_calls);
+}
+#[rstest]
+#[tokio::test]
+async fn polling_keeps_event_order_and_hides_deployment_administrator_audit() {
+	let mut scope = published();
+	let mut thread = event("thread.changed", json!({}));
+	thread.thread_id = Some(Uuid::nil());
+	let (result, _) = poll_events(
+		&mut scope,
+		vec![
+			event("marketplace.audit", json!({})),
+			thread,
+			event(
+				"marketplace.published",
+				json!({"key":"package","actor":"private-subject"}),
+			),
+		],
+		"node",
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		result.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+		vec!["thread.changed", "marketplace.published"]
+	);
+	assert_eq!(result[1].data, json!({"key":"package"}));
+}
+#[rstest]
 #[case::retained_single(true, 1)]
 #[case::inactive_list(false, 0)]
 #[tokio::test]

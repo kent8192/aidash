@@ -1,6 +1,6 @@
 use super::*;
 use crate::Error;
-use aidash_domain::{RawRun, RunState, TerminalState, context::Context};
+use aidash_domain::{RawRun, RunControl, RunState, TerminalState, context::Context};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
 use serde_json::json;
@@ -90,6 +90,29 @@ impl ScopedCancellationRepository for Repository {
 	}
 }
 #[rstest]
+#[case::active(RunControl::Active)]
+#[case::paused(RunControl::Paused)]
+#[tokio::test]
+async fn noncancelled_runs_do_not_read_any_execution_grant(
+	repository: Repository,
+	mut run: Run,
+	#[case] control: RunControl,
+) {
+	run.control = control;
+	assert!(
+		!crate::OutsideTx::test_root(async |outside| cancel_if_scoped(
+			outside,
+			&repository,
+			&run,
+			id(5)
+		)
+		.await)
+		.await
+		.unwrap()
+	);
+	assert_eq!(*repository.calls.lock().unwrap(), Vec::<String>::new());
+}
+#[rstest]
 #[tokio::test]
 async fn scoped_receiver_cleanup_clears_only_disposition_and_error_without_contacting_home(
 	mut repository: Repository,
@@ -151,4 +174,69 @@ async fn local_scoped_cancellation_retains_the_original_run_for_its_atomic_casca
 		serde_json::to_value(&repository.saved.lock().unwrap()[0]).unwrap(),
 		serde_json::to_value(run).unwrap()
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn legacy_runs_without_either_scoped_grant_leave_cancellation_to_the_existing_path(
+	mut repository: Repository,
+	run: Run,
+) {
+	repository.local = false;
+	assert!(
+		!crate::OutsideTx::test_root(async |outside| cancel_if_scoped(
+			outside,
+			&repository,
+			&run,
+			id(5)
+		)
+		.await)
+		.await
+		.unwrap()
+	);
+	assert_eq!(
+		*repository.calls.lock().unwrap(),
+		vec!["remote_grant", "local_grant"]
+	);
+	assert!(repository.saved.lock().unwrap().is_empty());
+}
+#[rstest]
+#[case::remote_grant("remote_grant", true)]
+#[case::receiver_save("save", true)]
+#[case::local_grant("local_grant", false)]
+#[case::local_cancel("cancel", false)]
+#[tokio::test]
+async fn scoped_cancellation_faults_stop_at_the_existing_boundary(
+	mut repository: Repository,
+	run: Run,
+	#[case] boundary: &'static str,
+	#[case] remote: bool,
+) {
+	repository.remote = remote;
+	repository.fail = Some(boundary);
+	let Error::Port(error) = crate::OutsideTx::test_root(async |outside| {
+		cancel_if_scoped(outside, &repository, &run, id(5)).await
+	})
+	.await
+	.err()
+	.unwrap() else {
+		panic!("expected cancellation fault")
+	};
+	assert_eq!(
+		error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+		format!("{boundary} fault")
+	);
+	assert_eq!(
+		repository.calls.lock().unwrap().last().map(String::as_str),
+		Some(boundary)
+	);
+	assert!(repository.saved.lock().unwrap().is_empty());
+	if remote {
+		assert!(
+			!repository
+				.calls
+				.lock()
+				.unwrap()
+				.contains(&"local_grant".into())
+		);
+	}
 }

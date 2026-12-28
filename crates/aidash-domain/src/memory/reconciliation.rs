@@ -892,6 +892,45 @@ mod tests {
 	}
 
 	#[test]
+	fn exception_marker_without_quoted_condition_downgrades_to_unresolved() {
+		let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
+		let old = sample_fact(
+			1,
+			"Timeout is 30s, except 120s for bulk exports",
+			0,
+			"run",
+			None,
+			None,
+			scope.clone(),
+		);
+		let new = sample_fact(2, "Timeout is 60s", 60, "run", None, None, scope.clone());
+		let out = validate_batch(
+			&scope,
+			&[old.clone(), new.clone()],
+			&[],
+			&BTreeSet::new(),
+			1,
+			DEFAULT_CONFIDENCE_THRESHOLD_MILLIONTHS,
+			JudgeBatchOutput {
+				decisions: vec![ModelDecision::Supersede {
+					winner_fact_id: new.fact_id,
+					loser_fact_id: old.fact_id,
+					reason_code: ReasonCode::ExplicitReversal,
+					confidence_millionths: 950_000,
+					loser_conditions: vec![],
+				}],
+			},
+		)
+		.unwrap();
+		assert!(out.supersessions.is_empty());
+		assert_eq!(out.unresolved.len(), 1);
+		assert_eq!(
+			out.unresolved[0].reason_code,
+			ReasonCode::UncoveredCondition
+		);
+	}
+
+	#[test]
 	fn invented_condition_quote_is_rejected_into_unresolved() {
 		let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
 		let old = sample_fact(
@@ -962,6 +1001,98 @@ mod tests {
 		.unwrap();
 		assert_eq!(good.supersessions.len(), 1);
 		assert!(good.unresolved.is_empty());
+	}
+
+	#[test]
+	fn older_historical_source_cannot_supersede_newer_source() {
+		let scope = MemoryScope::Node(NodeName::derived("eng"));
+		let older_v1 = sample_fact(
+			1,
+			"v1",
+			10,
+			"drive",
+			Some("eng"),
+			Some("drive:doc"),
+			scope.clone(),
+		);
+		let newer_v2 = sample_fact(
+			2,
+			"v2",
+			200,
+			"drive",
+			Some("eng"),
+			Some("drive:doc"),
+			scope.clone(),
+		);
+		let out = validate_batch(
+			&scope,
+			&[older_v1.clone(), newer_v2.clone()],
+			&[],
+			&BTreeSet::new(),
+			1,
+			DEFAULT_CONFIDENCE_THRESHOLD_MILLIONTHS,
+			JudgeBatchOutput {
+				decisions: vec![ModelDecision::Supersede {
+					winner_fact_id: older_v1.fact_id,
+					loser_fact_id: newer_v2.fact_id,
+					reason_code: ReasonCode::NewerSourceRevision,
+					confidence_millionths: 990_000,
+					loser_conditions: vec![],
+				}],
+			},
+		)
+		.unwrap();
+		assert!(out.supersessions.is_empty());
+		assert_eq!(
+			out.unresolved[0].reason_code,
+			ReasonCode::TemporalOrderInvalid
+		);
+	}
+
+	#[test]
+	fn automated_run_cannot_supersede_human_or_drive_fact() {
+		let scope = MemoryScope::Node(NodeName::derived("eng"));
+		let drive = sample_fact(
+			1,
+			"Retry limit is 3",
+			0,
+			"drive",
+			Some("eng"),
+			None,
+			scope.clone(),
+		);
+		let run = sample_fact(
+			2,
+			"Retry limit is 5",
+			100,
+			"run",
+			Some("eng"),
+			None,
+			scope.clone(),
+		);
+		let out = validate_batch(
+			&scope,
+			&[drive.clone(), run.clone()],
+			&[],
+			&BTreeSet::new(),
+			1,
+			DEFAULT_CONFIDENCE_THRESHOLD_MILLIONTHS,
+			JudgeBatchOutput {
+				decisions: vec![ModelDecision::Supersede {
+					winner_fact_id: run.fact_id,
+					loser_fact_id: drive.fact_id,
+					reason_code: ReasonCode::ExplicitReversal,
+					confidence_millionths: 950_000,
+					loser_conditions: vec![],
+				}],
+			},
+		)
+		.unwrap();
+		assert!(out.supersessions.is_empty());
+		assert_eq!(
+			out.unresolved[0].reason_code,
+			ReasonCode::AuthorityHierarchyBlocked
+		);
 	}
 
 	#[test]
@@ -1036,5 +1167,57 @@ mod tests {
 		)
 		.unwrap();
 		assert_eq!(allowed.supersessions.len(), 1);
+	}
+
+	#[test]
+	fn human_undo_pin_blocks_resupersession_and_verified_amendment_gets_counter_evidence_only() {
+		let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
+		let old = sample_fact(1, "Use tabs", 0, "run", None, None, scope.clone());
+		let new = sample_fact(2, "Use spaces", 100, "run", None, None, scope.clone());
+		let amendment = VerifiedAmendmentRef {
+			amendment_id: Uuid::from_u128(99),
+			document_id: Uuid::from_u128(999),
+			topic: "topics/style.md".into(),
+			wording: "Always use tabs".into(),
+			applicability: "Rust files".into(),
+		};
+		let out = validate_batch(
+			&scope,
+			&[old.clone(), new.clone()],
+			std::slice::from_ref(&amendment),
+			&BTreeSet::from([old.fact_id]),
+			1,
+			DEFAULT_CONFIDENCE_THRESHOLD_MILLIONTHS,
+			JudgeBatchOutput {
+				decisions: vec![
+					ModelDecision::Supersede {
+						winner_fact_id: new.fact_id,
+						loser_fact_id: old.fact_id,
+						reason_code: ReasonCode::ExplicitReversal,
+						confidence_millionths: 980_000,
+						loser_conditions: vec![],
+					},
+					ModelDecision::VerifiedConflict {
+						amendment_id: amendment.amendment_id,
+						fact_id: new.fact_id,
+						reason_code: ReasonCode::VerifiedConflict,
+						confidence_millionths: 910_000,
+					},
+				],
+			},
+		)
+		.unwrap();
+		assert!(out.supersessions.is_empty());
+		assert_eq!(out.unresolved[0].reason_code, ReasonCode::PinnedByHuman);
+		assert_eq!(out.counter_evidence.len(), 1);
+		assert_eq!(out.counter_evidence[0].amendment_id, amendment.amendment_id);
+	}
+
+	#[test]
+	fn reconciliation_budget_caps_at_quarter_of_daily_calls() {
+		assert_eq!(reconciliation_call_budget(0), 0);
+		assert_eq!(reconciliation_call_budget(1), 1);
+		assert_eq!(reconciliation_call_budget(3), 1);
+		assert_eq!(reconciliation_call_budget(32), 8);
 	}
 }

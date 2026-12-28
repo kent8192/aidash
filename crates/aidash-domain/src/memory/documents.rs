@@ -208,6 +208,7 @@ impl IndexAllocation {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::memory::{ModelVerification, Verification};
 
 	#[test]
 	fn paths_are_checked_even_on_deserialization() {
@@ -231,6 +232,25 @@ mod tests {
 		] {
 			assert!(serde_json::from_value::<DocumentPath>(bad.into()).is_err());
 		}
+	}
+
+	#[test]
+	fn only_host_records_round_trip_verified() {
+		for value in ["unverified", "recorded", "supported", "contradicted"] {
+			let state: ModelVerification = serde_json::from_value(value.into()).unwrap();
+			assert_eq!(
+				serde_json::to_value(Verification::from(state)).unwrap(),
+				value
+			);
+		}
+		let verified = serde_json::to_value(Verification::Verified).unwrap();
+		assert_eq!(verified, "verified");
+		assert!(serde_json::from_value::<ModelVerification>(verified.clone()).is_err());
+		assert!(
+			serde_json::from_value::<Verification>(verified)
+				.unwrap()
+				.is_host_only()
+		);
 	}
 
 	#[test]

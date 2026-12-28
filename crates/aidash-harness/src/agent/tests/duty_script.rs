@@ -178,6 +178,196 @@ async fn a_duty_script_retries_only_completion_after_child_intervention(mut fixt
 	assert_eq!(poll.invocations(), 1);
 }
 
+#[rstest]
+#[tokio::test]
+async fn a_script_that_exits_unsuccessfully_fails_its_run_with_the_reason(mut fixture: Fixture) {
+	script_run(
+		&mut fixture,
+		vec![
+			json!({"status":"completed","result":{"exit_code":2,"output":format!(
+				"{MARK}\n\u{1e}aidash-duty-script-error 2\nTraceback: KeyError 'pr'\n"
+			)}}),
+		],
+	);
+	for _ in 0..3 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	let error = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("exited with code 2: Traceback: KeyError 'pr'"),
+		"{error}"
+	);
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_script_run_never_reaches_a_model(mut fixture: Fixture) {
+	script_run(&mut fixture, vec![]);
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	let error = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(error.to_string().contains("never calls a model"), "{error}");
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_agent_without_the_scripts_tool_fails_with_the_reason(mut fixture: Fixture) {
+	Arc::get_mut(&mut fixture.backend.0).unwrap().duty_script = TaskScript::Script(Invocation {
+		language: Language::Python,
+		source: "print('[]')".into(),
+		stdin: String::new(),
+	});
+	let error = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(
+		error.to_string().contains("cannot run python scripts"),
+		"{error}"
+	);
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+/// The input the bound `code_interpreter` accepts, as the server's `Python`
+/// contract reads it: `code` is required and any other field is refused.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct PythonInput {
+	idempotency_key: Uuid,
+	code: String,
+	expected_revision: i64,
+	expected_session_id: Option<Uuid>,
+	timeout_seconds: Option<u64>,
+	wait_seconds: Option<u64>,
+}
+
+/// A bound `code_interpreter` that refuses input the real operation refuses,
+/// then answers as `inner` is scripted to.
+struct PythonTool {
+	inner: Arc<Scripted>,
+	codes: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl ExecutionTool for PythonTool {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
+	fn mcp_rounds(&self) -> bool {
+		false
+	}
+	fn specification(&self) -> ToolSpec {
+		self.inner.specification()
+	}
+	fn contract(&self) -> aidash_domain::tool::ToolContract {
+		self.inner.contract()
+	}
+	fn external_target(&self) -> Option<String> {
+		None
+	}
+	fn replay_safe(&self) -> bool {
+		self.inner.replay_safe()
+	}
+	async fn invoke(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
+		let input: PythonInput =
+			serde_json::from_value(input).map_err(|error| Error::Invalid(error.to_string()))?;
+		self.codes.lock().unwrap().push(input.code);
+		self.inner.invoke(outside, run, Value::Null, key).await
+	}
+}
+
+/// A Python Router runs through `code_interpreter`, whose input names the
+/// code `code` (#1011): the call is accepted and the Task completes.
+#[rstest]
+#[tokio::test]
+async fn a_python_script_sends_its_code_as_the_python_operation_reads_it(mut fixture: Fixture) {
+	// Arrange: the cell runs, then its poll returns the script's stdout.
+	let operation = Uuid::new_v4();
+	let cell = tool("code_interpreter");
+	*cell.outputs.lock().unwrap() = [json!({"status":"running", "operation_id":operation})].into();
+	let python = Arc::new(PythonTool {
+		inner: cell,
+		codes: Mutex::new(vec![]),
+	});
+	let poll = tool("python_poll");
+	*poll.outputs.lock().unwrap() = [json!({
+		"status":"completed",
+		"operation_id":operation,
+		"result":{"output":format!("{MARK}{{\"action\":\"drop\"}}\n")},
+	})]
+	.into();
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state
+		.tools_by_alias
+		.insert("code_interpreter".into(), python.clone());
+	state.custom.insert("python_poll".into(), poll.clone());
+	state.duty_script = TaskScript::Script(Invocation {
+		language: Language::Python,
+		source: "import json\nprint(json.dumps({'action': 'drop'}))\n".into(),
+		stdin: r#"{"event":{"pr":7}}"#.into(),
+	});
+	// Act: Ready, the call (which waits for its operation), the wake-up, the end.
+	for _ in 0..4 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	// Assert
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert_eq!(fixture.backend.task_value().status, TaskStatus::Completed);
+	assert_eq!(
+		*fixture.backend.0.published.lock().unwrap(),
+		vec!["{\"action\":\"drop\"}\n"]
+	);
+	let codes = python.codes.lock().unwrap().clone();
+	assert_eq!(codes.len(), 1, "{codes:?}");
+	assert!(codes[0].contains("os.makedirs"), "{}", codes[0]);
+	assert_eq!(poll.invocations(), 1);
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+/// A script Task whose script went with its Duty fails at its first step and
+/// never asks a model (#1011).
+#[rstest]
+#[tokio::test]
+async fn a_script_task_whose_script_is_gone_fails_before_it_starts(mut fixture: Fixture) {
+	// Arrange
+	Arc::get_mut(&mut fixture.backend.0).unwrap().duty_script = TaskScript::Gone;
+	// Act
+	let error = advance_sources(&mut fixture).await.unwrap_err();
+	// Assert
+	assert_eq!(error.to_string(), TaskScript::GONE);
+	assert!(!matches!(fixture.run.state, RunState::Thinking(_)));
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+	assert!(
+		!fixture
+			.backend
+			.events()
+			.iter()
+			.any(|event| event == "execution.started"),
+		"{:?}",
+		fixture.backend.events()
+	);
+	assert!(
+		!fixture
+			.run
+			.context
+			.events()
+			.any(|event| matches!(event, ContextEvent::MemoryRecall { .. })),
+		"a gone script recalls no memory"
+	);
+}
+
 /// A script Run part way through its calls whose script went with its Duty
 /// fails rather than run the rest as a model's calls, whether its Task still
 /// shows it was a script Task or not (#1011).
@@ -243,6 +433,28 @@ async fn a_script_tool_run_completes_with_the_calls_json_without_a_model(mut fix
 		vec![r#"{"total":3}"#]
 	);
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_script_tool_cannot_resume_as_a_duty_call(mut fixture: Fixture) {
+	script_tool_run(&mut fixture, Ok(json!({"total":3})));
+	*fixture.backend.0.complete_error.lock().unwrap() = Some(Error::UnresolvedChildren);
+	assert!(matches!(
+		advance_sources(&mut fixture).await,
+		Err(Error::UnresolvedChildren)
+	));
+	assert!(fixture.backend.0.human.lock().unwrap().is_none());
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_failed_script_tool_call_fails_its_run_with_the_reason(mut fixture: Fixture) {
+	script_tool_run(&mut fixture, Err(Error::Invalid("no such report".into())));
+	let error = advance_sources(&mut fixture).await.unwrap_err();
+	assert_eq!(error.to_string(), "no such report");
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
 }
 
 #[rstest]

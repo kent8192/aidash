@@ -274,6 +274,24 @@ async fn policy_failure_does_not_return_partial_state() {
 }
 
 #[tokio::test]
+async fn hidden_task_candidates_still_advance_the_page() {
+	let mut scope = Scope {
+		tasks: (1..=50)
+			.map(|n| {
+				let mut row = task(n);
+				row.thread_id = id(99);
+				row
+			})
+			.collect(),
+		..Default::default()
+	};
+	let output = state(&mut scope, None, None).await.unwrap();
+	assert!(output.tasks.is_empty());
+	assert_eq!(output.next_cursors.tasks, Some(id(50).to_string()));
+	assert_eq!(scope.calls, [id(99)]);
+}
+
+#[tokio::test]
 async fn standalone_task_page_preserves_cursor_and_stops_on_authority_failure() {
 	let mut scope = Scope::default();
 	let page = task_page(&mut scope, 400).await.unwrap();
@@ -359,4 +377,15 @@ async fn requests_of_a_run_left_out_for_a_silent_node_are_counted_after_human_re
 	// The Thread of the unconfirmed rows is returned, so the Web keeps the
 	// warning when it narrows by Node.
 	assert!(state.threads.iter().any(|row| row.id == id(1)));
+}
+
+#[tokio::test]
+async fn a_state_with_nothing_left_out_has_an_empty_unconfirmed_list() {
+	let mut scope = Scope {
+		runs: vec![run(3, true)],
+		humans: vec![human(5, true)],
+		..Default::default()
+	};
+	let state = state(&mut scope, None, None).await.unwrap();
+	assert!(state.unconfirmed.is_empty());
 }

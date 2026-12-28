@@ -209,4 +209,20 @@ mod tests {
 		))
 		.await;
 	}
+
+	#[tokio::test(start_paused = true)]
+	async fn cache_io_distinguishes_late_storage_from_an_error_without_exposing_it() {
+		struct Private;
+		assert_eq!(bounded(ready(Ok::<_, Private>(7))).await, Ok(7));
+		assert_eq!(
+			bounded(ready(Err::<(), _>(Private))).await,
+			Err(IoFailure::Store)
+		);
+		let start = tokio::time::Instant::now();
+		assert_eq!(
+			bounded(pending::<Result<(), Private>>()).await,
+			Err(IoFailure::Timeout)
+		);
+		assert_eq!(start.elapsed(), std::time::Duration::from_millis(250));
+	}
 }

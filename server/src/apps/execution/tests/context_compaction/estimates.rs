@@ -18,6 +18,24 @@ async fn estimates(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn the_registry_refuses_an_active_tokenizer_override(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+) {
+	let l = LongRun::new(runtime, json!({})).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut model = crate::common::registry_entry(&l.f.registry, &tenant, "small", "1.0.0").await;
+	model.version = "1.0.1".into();
+	model.config["request_estimator"] = json!({"tokenized": "o200k_base"});
+	let (status, body) = common::post(&l.app, &l.token, "/api/registry", json!(model)).await;
+	assert_eq!(status, 400, "{body}");
+	assert!(body.to_string().contains("request_estimator"), "{body}");
+	l.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn a_keyless_model_records_provider_usage_without_estimates(
 	#[future(awt)]
 	#[from(common::runtime)]

@@ -122,6 +122,42 @@ fn pages_without_text_are_listed_and_contribute_no_lines() {
 	assert!(text.lines.iter().all(|line| line.page == Some(1)));
 }
 
+#[rstest]
+fn a_pdf_with_no_text_at_all_extracts_no_lines() {
+	let text = extract(&pdf(&[String::new()])).unwrap();
+	assert!(text.lines.is_empty());
+	assert_eq!(text.pages_without_text, vec![1]);
+}
+
+#[rstest]
+#[case::not_a_pdf(b"<html>not a pdf</html>".to_vec())]
+#[case::truncated(pdf(&[text_page(&["cut short"])])[..40].to_vec())]
+fn unreadable_documents_are_extraction_failures(#[case] bytes: Vec<u8>) {
+	assert_eq!(extract(&bytes), Err(Failure::ExtractionFailed));
+}
+
+#[rstest]
+fn the_child_reply_round_trips() {
+	let text = extract(&pdf(&[text_page(&[
+		"Round trip through the child protocol.",
+	])]))
+	.unwrap();
+	let encoded = serde_json::to_vec(&Reply::Text(text.clone())).unwrap();
+	assert!(
+		matches!(serde_json::from_slice(&encoded).unwrap(), Reply::Text(decoded) if decoded == text)
+	);
+	let encoded = serde_json::to_vec(&Reply::Failure(Failure::EncryptedDocument)).unwrap();
+	assert!(matches!(
+		serde_json::from_slice(&encoded).unwrap(),
+		Reply::Failure(Failure::EncryptedDocument)
+	));
+}
+
+#[rstest]
+fn other_invocations_are_not_the_child() {
+	assert_eq!(child_main(&["aidash".into(), "runserver".into()]), None);
+}
+
 // Generated once with Ghostscript's pdfwrite from one line of Helvetica text:
 // a user password; an owner password whose permissions clear bit 5; and an
 // owner password whose permissions keep it.
@@ -161,6 +197,18 @@ fn encrypt_in_page_text_does_not_make_a_document_encrypted() {
 	assert_eq!(text.lines[0].text, "Trailers name /Encrypt << >> here.");
 }
 
+/// Encrypted fixtures name their security dictionary from a trailer; plain
+/// documents name none, even when their text spells `/Encrypt`.
+#[rstest]
+#[case::plain(pdf(&[text_page(&["Plain text."])]), false)]
+#[case::encrypt_in_text(pdf(&[text_page(&["See /Encrypt << >> here."])]), false)]
+#[case::extraction_permitted(EXTRACTION_PERMITTED.to_vec(), true)]
+#[case::no_extraction(NO_EXTRACTION.to_vec(), true)]
+fn only_trailers_name_encryption(#[case] bytes: Vec<u8>, #[case] named: bool) {
+	let pdf = Pdf::new(bytes).unwrap();
+	assert_eq!(names_encryption(&pdf), named);
+}
+
 #[rstest]
 fn an_encrypted_document_that_permits_extraction_is_read() {
 	let text = extract(EXTRACTION_PERMITTED).unwrap();
@@ -170,5 +218,57 @@ fn an_encrypted_document_that_permits_extraction_is_read() {
 			text: "Protected evidence on page one.".into(),
 			page: Some(1)
 		}]
+	);
+}
+
+/// A reply within the snapshot bounds fits the child's output cap even when
+/// JSON escaping doubles its text.
+#[rstest]
+fn the_reply_cap_holds_an_escaped_text_at_the_snapshot_bounds() {
+	let text = "\\\"".repeat(13);
+	let lines = (0..MAX_LINES)
+		.map(|n| Line {
+			text: text.clone(),
+			page: Some(u32::try_from(n % MAX_PAGES).unwrap() + 1),
+		})
+		.collect::<Vec<_>>();
+	assert!(lines.iter().map(|line| line.text.len()).sum::<usize>() <= MAX_SNAPSHOT_BYTES);
+	let reply = Reply::Text(PdfText {
+		title: Some("\"".repeat(MAX_TITLE_BYTES)),
+		page_count: u32::try_from(MAX_PAGES).unwrap(),
+		lines,
+		pages_without_text: (1..=u32::try_from(MAX_PAGES).unwrap()).collect(),
+		completeness: Completeness::TextLimit,
+	});
+	let serialized = serde_json::to_vec(&reply).unwrap();
+	assert!(serialized.len() > 2 * MAX_SNAPSHOT_BYTES + 64 * 1024);
+	assert!(serialized.len() <= MAX_REPLY_BYTES);
+}
+
+/// Info-dictionary titles without a byte order mark are PDFDocEncoding, which
+/// differs from Latin-1 in its typographic punctuation.
+#[rstest]
+#[case::em_dash_and_quotes(b"\x8dReport\x8e \x84 2026".to_vec(), "\u{201C}Report\u{201D} \u{2014} 2026")]
+#[case::bullet_and_euro(b"\x80 Costs in \xa0".to_vec(), "\u{2022} Costs in \u{20AC}")]
+#[case::latin_1_letters(b"Caf\xe9".to_vec(), "Caf\u{e9}")]
+#[case::utf_16(vec![0xfe, 0xff, 0x20, 0x14], "\u{2014}")]
+#[case::utf_8(b"\xef\xbb\xbf\xe2\x80\x94".to_vec(), "\u{2014}")]
+fn titles_decode_as_pdf_text_strings(#[case] raw: Vec<u8>, #[case] expected: &str) {
+	assert_eq!(decode_text_string(&raw), expected);
+}
+
+/// Only text a snapshot keeps makes a page text-bearing: control characters
+/// count for nothing, as they become spaces.
+#[rstest]
+fn a_page_of_control_characters_carries_no_text() {
+	assert_eq!(page_text(vec!["\u{1}\u{2}\u{7}".repeat(8)]), None);
+	assert_eq!(
+		page_text(vec![format!("Quarterly\u{1}report {}", "\u{2}".repeat(20))]),
+		None,
+		"fifteen characters of text"
+	);
+	assert_eq!(
+		page_text(vec!["Quarterly\u{1}results".into(), " ".into()]),
+		Some(vec!["Quarterly results".to_owned()])
 	);
 }

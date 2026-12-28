@@ -1027,6 +1027,34 @@ mod tests {
 	}
 
 	#[test]
+	fn a_seat_without_a_run_moves_only_when_the_conductor_dispatches_it() {
+		let mut state = saved();
+		state.runtime.members.insert("feeder".into(), member(None));
+		let graph = build_liveness_wait_graph(&state, &BTreeMap::new());
+		let feeder = WaitNode::team("feeder");
+		assert_eq!(
+			graph.owner(&feeder),
+			Some(&ProgressOwner::ConductorDispatch)
+		);
+		// Diagnostics count the Conductor's dispatch as an owner.
+		assert!(graph.find_unresolvable_waits().is_empty());
+		// A Conductor about to sleep cannot count on it.
+		let gaps = graph.find_unresolvable_for_conductor_wait(std::slice::from_ref(&feeder));
+		assert!(!gaps.progress_proven);
+		assert_eq!(gaps.missing_progress[0].gap, ProgressGap::ConductorOnly);
+
+		let run = Uuid::new_v4();
+		state
+			.runtime
+			.members
+			.insert("feeder".into(), member(Some(run)));
+		let graph =
+			build_liveness_wait_graph(&state, &BTreeMap::from([(run, ProgressOwner::Runnable)]));
+		let gaps = graph.find_unresolvable_for_conductor_wait(&[feeder]);
+		assert!(gaps.progress_proven && gaps.missing_progress.is_empty());
+	}
+
+	#[test]
 	fn a_runnable_item_never_stands_in_for_its_participants() {
 		let mut state = saved();
 		reading_item(&mut state, None, 1);
@@ -1117,6 +1145,52 @@ mod tests {
 			.status = ItemParticipantStatus::RetryPending;
 		let ended = BTreeMap::from([(parked, watch), (reviewing, ProgressOwner::Terminal)]);
 		assert!(gaps(&state, &ended).is_empty());
+	}
+
+	#[test]
+	fn a_seat_that_ended_with_a_question_open_follows_its_answer() {
+		let mut state = saved();
+		let run = Uuid::new_v4();
+		let asker = member(Some(run));
+		let mut seat = topology::journal::Member {
+			task: asker.task,
+			run: Some(run),
+			run_ended: true,
+			returned: false,
+			pending: vec![],
+			receives_node_inputs: false,
+			stopped: false,
+			waiting_for_reply: true,
+		};
+		state.runtime.members.insert("feeder".into(), asker);
+		state.state.members.insert("feeder".into(), seat.clone());
+		let owners = BTreeMap::from([(run, ProgressOwner::Terminal)]);
+		let feeder = WaitNode::team("feeder");
+		let owner = |state: &Saved| {
+			build_liveness_wait_graph(state, &owners)
+				.owner(&feeder)
+				.cloned()
+		};
+		assert_eq!(owner(&state), Some(ProgressOwner::Unbound));
+		seat.waiting_for_reply = false;
+		state.state.members.insert("feeder".into(), seat);
+		assert_eq!(owner(&state), Some(ProgressOwner::Terminal));
+	}
+
+	#[test]
+	fn an_item_whose_outcome_is_unknown_waits_for_the_conductor() {
+		let mut state = saved();
+		reading_item(&mut state, None, 1);
+		let queue = state.runtime.queues.get_mut("pages").unwrap();
+		queue.executions.clear();
+		queue
+			.state
+			.record_acp_unknown_disconnect("p1", "The harness connection was lost".into());
+		let graph = build_liveness_wait_graph(&state, &BTreeMap::new());
+		let item = WaitNode::queue_item("pages", "p1");
+		assert_eq!(graph.owner(&item), Some(&ProgressOwner::ConductorDispatch));
+		let gaps = graph.find_unresolvable_for_conductor_wait(&[item]);
+		assert_eq!(gaps.missing_progress[0].gap, ProgressGap::ConductorOnly);
 	}
 
 	#[test]

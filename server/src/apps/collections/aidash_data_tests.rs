@@ -2657,3 +2657,75 @@ async fn off_page_thread_revocation_affects_selected_totals_only(
 		);
 	}
 }
+
+/// The time belongs to the Task, whoever may see the Run that ended it.
+#[rstest]
+#[tokio::test]
+async fn a_completed_task_tells_when_it_was_settled(#[from(database)] database: DatabaseFuture) {
+	let env = TestEnv::new(database.await).await;
+	let (node, auth) = env
+		.seed_tenant_with_policy("acme", full_policy("acme", &["alice"]))
+		.await;
+	let alice = env.browser_person(&auth, "acme", "alice").await;
+	let (_, run) = env.seed_run("acme", &node, &alice).await;
+	let completed_at = async || {
+		let answer = env
+			.graphql(
+				&alice,
+				"{ tasks { items { status completedAt } } }",
+				json!({}),
+			)
+			.await;
+		assert!(answer["errors"].is_null(), "{answer}");
+		answer["data"]["tasks"]["items"][0].clone()
+	};
+	// Completed as far as its status goes, but nothing settled it.
+	assert_eq!(
+		completed_at().await,
+		json!({ "status": "COMPLETED", "completedAt": null })
+	);
+
+	let store = &env.federation.store;
+	let mut tx = store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	let mut running = reinhardt::query::Query::update();
+	running
+		.value(reinhardt::query::Alias::new("status"), "RUNNING")
+		.value(reinhardt::query::Alias::new("owner"), "alice")
+		.and_where(
+			reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run.task_id)),
+		);
+	let _: Option<aidash_domain::Task> = crate::database::lock_order::execute_built_row_update(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Tasks,
+		run.task_id,
+		&mut running,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(completed_at().await["completedAt"], Value::Null);
+	let before = Utc::now();
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let task = test_root(async |outside| store.task(outside, &scope, run.task_id).await)
+		.await
+		.unwrap();
+	let mut tx = store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::apps::workspaces::models::Task::complete(tx.as_mut(), &task, "Done", "done", None)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let completed = completed_at().await;
+	let at = chrono::DateTime::parse_from_rfc3339(completed["completedAt"].as_str().unwrap());
+	assert!(
+		(before..=Utc::now()).contains(&at.unwrap().to_utc()),
+		"{completed}"
+	);
+}

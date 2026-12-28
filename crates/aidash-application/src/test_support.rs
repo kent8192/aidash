@@ -178,6 +178,15 @@ pub(crate) fn resolve_with_plugins(
 ) -> BindingSnapshot {
 	try_resolve_with_plugins(node, root, remote, extras, plugins).unwrap()
 }
+/// [`resolve`] that returns the admission error instead of panicking.
+pub(crate) fn try_resolve(
+	node: &str,
+	root: &Entry,
+	remote: bool,
+	extras: Vec<Entry>,
+) -> crate::Result<BindingSnapshot> {
+	try_resolve_with_plugins(node, root, remote, extras, vec![])
+}
 fn try_resolve_with_plugins(
 	node: &str,
 	root: &Entry,

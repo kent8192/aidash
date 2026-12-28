@@ -124,3 +124,19 @@ pub(crate) fn reply_thread_modes() -> String {
 			.to_string(PostgresQueryBuilder)
 	)
 }
+
+#[cfg(test)]
+mod tests {
+	#[test]
+	fn the_data_statements_name_the_columns_before_their_rename() {
+		let areas = super::duplicate_areas();
+		assert!(
+			areas.contains("s.workspace_id = core_areas.workspace_id"),
+			"{areas}"
+		);
+		assert!(areas.contains("q.area_id = core_areas.id"), "{areas}");
+		assert!(
+			super::reply_thread_modes().contains("DELETE FROM \"identity_thread_approval_modes\"")
+		);
+	}
+}

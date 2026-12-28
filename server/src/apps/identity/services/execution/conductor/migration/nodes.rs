@@ -1705,6 +1705,23 @@ mod tests {
 		json!({"node_handoff": route})
 	}
 
+	#[test]
+	fn only_a_complete_unpinned_route_can_prepare_a_subcard_migration() {
+		let source = addr("source");
+		let receiver = addr("receiver");
+		let mut description = handoff_description(&source, &receiver);
+		assert!(admits_conductor_handoff(&description, &source, &receiver));
+		assert!(!admits_conductor_handoff(&description, &receiver, &source));
+		assert!(!admits_conductor_handoff(&json!({}), &source, &receiver));
+		assert!(!admits_conductor_handoff(
+			&json!({"node_handoff": {}}),
+			&source,
+			&receiver
+		));
+		description["node_handoff"]["agent"] = json!({"id":"worker","version":"1.0.0"});
+		assert!(!admits_conductor_handoff(&description, &source, &receiver));
+	}
+
 	#[allow(
 		clippy::too_many_arguments,
 		reason = "test fixture writing one row column by column"

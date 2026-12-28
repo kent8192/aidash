@@ -82,6 +82,31 @@ async fn run_three_phases(script: &mut Script) -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_message_admits_streams_with_no_transaction_and_admits_again() {
+	let mut script = Script::new(2);
+	run_three_phases(&mut script).await.unwrap();
+	assert_eq!(
+		script.ran(),
+		[
+			"admit",
+			"stage 0",
+			"stage 1",
+			"complete 2",
+			"removed 0",
+			"removed 1"
+		]
+	);
+}
+
+#[tokio::test]
+async fn a_message_already_sent_streams_nothing() {
+	let mut script = Script::new(2);
+	script.posted = true;
+	run_three_phases(&mut script).await.unwrap();
+	assert_eq!(script.ran(), ["admit"]);
+}
+
+#[tokio::test]
 async fn a_refused_completion_leaves_no_staged_file() {
 	let mut script = Script::new(2);
 	script.refused = true;
@@ -109,4 +134,12 @@ async fn a_file_that_does_not_match_its_digest_removes_what_streamed() {
 	script.stage_fails_at = Some(1);
 	assert!(run_three_phases(&mut script).await.is_err());
 	assert_eq!(script.ran(), ["admit", "stage 0", "stage 1", "removed 0"]);
+}
+
+#[test]
+fn each_effect_of_a_call_has_its_own_stable_id() {
+	let run = Uuid::from_u128(7);
+	assert_eq!(operation_id(run, "k", 0), operation_id(run, "k", 0));
+	assert_ne!(operation_id(run, "k", 0), operation_id(run, "k", 8));
+	assert_ne!(operation_id(run, "k", 0), operation_id(run, "j", 0));
 }

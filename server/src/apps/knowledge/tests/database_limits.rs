@@ -1,11 +1,120 @@
 use crate::native_database::{DatabaseFixture, database};
+use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::Error;
+use aidash_server::apps::knowledge::models::{SemanticEntry, SemanticIndexe};
 use aidash_server::authorization::identity::Actor;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::semantic::{
 	ConfigureIndex, EmbeddingConfig, IndexSpec, PutEntry, Source, VectorConfig, service,
 };
 use aidash_server::store::Store;
+use reinhardt::db::orm::{Json, Model};
 use rstest::{fixture, rstest};
 use serde_json::json;
+
+#[rstest]
+#[tokio::test]
+async fn persisted_semantic_authority_and_revision_counters_remain_constrained(
+	#[future] database: DatabaseFixture,
+	spec: IndexSpec,
+) {
+	let database = database.await;
+	let store = Store::from_pool(
+		database.connection.into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://limits").unwrap(),
+	)
+	.await
+	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let thread = store
+		.create_thread(&scope, "alice", "Constraints")
+		.await
+		.unwrap();
+	let admin = administrator(&store).await;
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		service::configure(
+			outside,
+			&store,
+			&admin,
+			thread.id,
+			ConfigureIndex {
+				expected_revision: 0,
+				spec,
+			},
+		)
+		.await
+	}))
+	.await
+	.unwrap();
+	let admin = administrator(&store).await;
+	let saved =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::put(outside, &store, &admin, thread.id, memory("Source".into())).await
+		}))
+		.await
+		.unwrap();
+	let mut db = database.lease.handle();
+	let original = SemanticEntry::objects()
+		.get(saved.id)
+		.get_with_db(&mut db)
+		.await
+		.unwrap();
+	for invalid in [
+		json!({}),
+		json!([]),
+		json!({"credential":null,"tenant":"","subject":"without_subject","subjects":[7]}),
+		json!({"credential":"not-a-uuid","tenant":"","subject":"without_subject","subjects":[]}),
+		json!({"credential":null,"tenant":7,"subject":"without_subject","subjects":[]}),
+	] {
+		assert!(
+			SemanticEntry::objects()
+				.filter(SemanticEntry::field_id().eq(saved.id))
+				.update_fields_with_conn(
+					&mut db,
+					[(SemanticEntry::field_authority(), Json(invalid))]
+				)
+				.await
+				.is_err()
+		);
+	}
+	// The index holds a row-level policy, so only a scoped write reaches the limit.
+	assert!(
+		store
+			.pool
+			.atomic(&TEST_FIXTURE, async |tx| {
+				Ok(SemanticIndexe::objects()
+					.filter(SemanticIndexe::field_revision().eq(1))
+					.update_fields_with_conn(tx, [(SemanticIndexe::field_revision(), i64::MAX)])
+					.await?)
+			})
+			.await
+			.is_err()
+	);
+	assert!(
+		SemanticEntry::objects()
+			.filter(SemanticEntry::field_id().eq(saved.id))
+			.update_fields_with_conn(&mut db, [(SemanticEntry::field_revision(), 0_i64)])
+			.await
+			.is_err()
+	);
+	let unchanged = SemanticEntry::objects()
+		.get(saved.id)
+		.get_with_db(&mut db)
+		.await
+		.unwrap();
+	assert_eq!(unchanged.authority, original.authority);
+	assert_eq!(unchanged.revision, 1);
+	let admin = administrator(&store).await;
+	assert_eq!(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::get_index(outside, &store, &admin, thread.id).await
+		}))
+		.await
+		.unwrap()
+		.revision,
+		1
+	);
+}
 
 #[fixture]
 fn spec() -> IndexSpec {
@@ -45,6 +154,126 @@ fn memory(text: String) -> PutEntry {
 		agent: None,
 		metadata: json!({}),
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn memory_and_index_limits_are_enforced_without_triggers(
+	#[future] database: DatabaseFixture,
+	mut spec: IndexSpec,
+) {
+	let database = database.await;
+	let store = Store::from_pool(
+		database.connection.into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://limits").unwrap(),
+	)
+	.await
+	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let thread = store
+		.create_thread(&scope, "alice", "Limits")
+		.await
+		.unwrap();
+	let admin = administrator(&store).await;
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		service::configure(
+			outside,
+			&store,
+			&admin,
+			thread.id,
+			ConfigureIndex {
+				expected_revision: 0,
+				spec: spec.clone(),
+			},
+		)
+		.await
+	}))
+	.await
+	.unwrap();
+	let admin = administrator(&store).await;
+
+	// Japanese text exercises byte length rather than character count.
+	let oversized =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::put(outside, &store, &admin, thread.id, memory("あ".repeat(86))).await
+		}))
+		.await;
+	assert!(matches!(oversized, Err(Error::Invalid(_))), "{oversized:?}");
+	let admin = administrator(&store).await;
+	assert!(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::entries(outside, &store, &admin, thread.id).await
+		}))
+		.await
+		.unwrap()
+		.is_empty()
+	);
+	let admin = administrator(&store).await;
+	let saved =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::put(outside, &store, &admin, thread.id, memory("あ".repeat(80))).await
+		}))
+		.await
+		.unwrap();
+
+	spec.max_input_bytes = 128;
+	let admin = administrator(&store).await;
+	let reduced =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::configure(
+				outside,
+				&store,
+				&admin,
+				thread.id,
+				ConfigureIndex {
+					expected_revision: 1,
+					spec: spec.clone(),
+				},
+			)
+			.await
+		}))
+		.await;
+	assert!(matches!(reduced, Err(Error::Conflict(_))), "{reduced:?}");
+	let admin = administrator(&store).await;
+	let unchanged =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::get_index(outside, &store, &admin, thread.id).await
+		}))
+		.await
+		.unwrap();
+	assert_eq!(unchanged.revision, 1);
+	assert_eq!(unchanged.configuration().unwrap().max_input_bytes, 256);
+	let admin = administrator(&store).await;
+	assert_eq!(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::entries(outside, &store, &admin, thread.id).await
+		}))
+		.await
+		.unwrap()[0]
+			.id,
+		saved.id
+	);
+
+	spec.max_input_bytes = 240;
+	let admin = administrator(&store).await;
+	let equal =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service::configure(
+				outside,
+				&store,
+				&admin,
+				thread.id,
+				ConfigureIndex {
+					expected_revision: 1,
+					spec,
+				},
+			)
+			.await
+		}))
+		.await
+		.unwrap();
+	assert_eq!(equal.revision, 2);
+	assert_eq!(equal.configuration().unwrap().max_input_bytes, 240);
 }
 
 #[rstest]

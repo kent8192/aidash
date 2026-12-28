@@ -298,6 +298,8 @@ async fn append_event(
 struct QueueCard {
 	card: Uuid,
 	team: Uuid,
+	stream: Stream,
+	sequence: u64,
 }
 
 async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
@@ -498,6 +500,7 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 	)
 	.await
 	.unwrap();
+	seq = team.sequence();
 
 	let mut active_plan = ActivePlan::default();
 	active_plan.entries.insert(
@@ -547,6 +550,8 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 	QueueCard {
 		card: card_thread,
 		team: subnode_thread.id,
+		stream,
+		sequence: seq,
 	}
 }
 
@@ -556,6 +561,18 @@ async fn report_for(env: &FixtureEnv, viewer: &SubjectIdentity) -> ReportSnapsho
 	access.lists = true;
 	let report = node_report(&mut access, env.node.clone()).await;
 	access.finish(report).await.unwrap()
+}
+
+/// The report of `viewer` with what an App Run would keep of its read.
+async fn report_with_sources(
+	env: &FixtureEnv,
+	viewer: &SubjectIdentity,
+) -> (ReportSnapshot, Sources) {
+	let mut access = Access::begin(&env.store, viewer).await.unwrap();
+	access.lists = true;
+	access.use_node(env.node.clone()).await.unwrap();
+	let read = report(&mut access, env.node.clone()).await;
+	access.finish(read).await.unwrap()
 }
 
 /// Read the board and the report as `viewer` and check that they agree.
@@ -1133,6 +1150,78 @@ async fn ask(
 	.unwrap();
 }
 
+/// A team's queue opens only with a member's Task and the Run it works in, as in
+/// the Conductor's plan. One without the other shows no item.
+#[rstest]
+#[tokio::test]
+async fn a_queue_stays_hidden_from_a_viewer_who_cannot_read_a_members_run(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-queue-sight").await;
+	let mut queue = seed_queue_card(&env).await;
+	let mut tx = env.begin().await;
+	let task = seed_child_task(
+		&env,
+		&mut tx,
+		queue.team,
+		None,
+		"Collector",
+		TaskStatus::Running,
+	)
+	.await;
+	let run = seed_run(&env, &mut tx, queue.team, task, RunControl::Active, false).await;
+	for (key, change) in [
+		(
+			"sight:join",
+			Change::ParticipantJoined {
+				participant: "collector".into(),
+				task,
+			},
+		),
+		(
+			"sight:bind",
+			Change::RunBound {
+				participant: "collector".into(),
+				run,
+			},
+		),
+	] {
+		append_event(
+			&queue.stream,
+			&mut tx,
+			&mut queue.sequence,
+			queue.card,
+			Utc::now(),
+			key,
+			change,
+		)
+		.await;
+	}
+	tx.commit().await.unwrap();
+
+	let open = report_for(&env, &env.bob).await;
+	assert_eq!(open.queue_counts.map(|counts| counts.done), Some(6));
+
+	env.hide_run_from(1, "bob", run).await;
+	let hidden = report_for(&env, &env.bob).await;
+	// The Card's own team has a queue too, and no item in it.
+	assert_eq!(hidden.queue_counts, Some(QueueOutcomeCounts::default()));
+	assert!(hidden.failed.iter().all(|row| row.queue.is_none()));
+	// The person who asked for the Card keeps the whole of it.
+	let (owner, sources) = report_with_sources(&env, &env.alice).await;
+	assert_eq!(owner.queue_counts, open.queue_counts);
+	assert!(sources.records.contains(&(queue.team, "run", run)));
+	assert!(!sources.owned, "others are judged by the member's rows");
+
+	// With no member left to judge others by, the counts stay the owner's.
+	env.hide_run_from(2, "alice", run).await;
+	let (owner, sources) = report_with_sources(&env, &env.alice).await;
+	assert_eq!(owner.queue_counts, open.queue_counts);
+	assert!(!sources.records.contains(&(queue.team, "run", run)));
+	assert!(sources.owned);
+}
+
 /// The Card `thread` on the board as `viewer` reads it.
 async fn card_as(env: &FixtureEnv, viewer: &SubjectIdentity, thread: Uuid) -> KanbanCard {
 	let mut access = Access::begin(&env.store, viewer).await.unwrap();
@@ -1206,6 +1295,54 @@ async fn card_spend_follows_the_viewers_budget_permission(#[future] database: Da
 		assert_eq!(detail.budget_limit_nanocredits, allowed.then_some(100_000));
 		assert_eq!(detail.budget_scope.as_deref(), allowed.then_some("tenant"));
 	}
+}
+
+/// The policy may hide the Thread of a team and still let its Tasks through. The
+/// Card then shows neither those Tasks nor what waits in them, in both views.
+#[rstest]
+#[tokio::test]
+async fn work_in_a_hidden_team_thread_does_not_reach_its_card(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-hidden-team").await;
+	let queue = seed_queue_card(&env).await;
+	let mut tx = env.begin().await;
+	let task = seed_child_task(
+		&env,
+		&mut tx,
+		queue.team,
+		None,
+		"Secret work",
+		TaskStatus::Running,
+	)
+	.await;
+	let run = seed_run(&env, &mut tx, queue.team, task, RunControl::Paused, false).await;
+	ask(&env, &mut tx, queue.team, run).await;
+	tx.commit().await.unwrap();
+
+	let open = card_as(&env, &env.bob, queue.card).await;
+	assert_eq!(open.column, BoardColumn::YourTurn);
+	assert_eq!(open.open_questions, 1);
+	assert_eq!(
+		open.your_turn_reason,
+		Some(aidash_domain::threads::kanban::YourTurnReason::HumanRequest)
+	);
+
+	env.hide_from(1, "bob", "thread", queue.team).await;
+	let hidden = card_as(&env, &env.bob, queue.card).await;
+	assert_ne!(hidden.column, BoardColumn::YourTurn);
+	assert_eq!(
+		task_columns(&env, &env.bob).await[&queue.card],
+		hidden.column
+	);
+	assert_eq!(hidden.open_questions, 0);
+	assert_eq!(hidden.your_turn_reason, None);
+	assert!(
+		hidden.tasks_by_status.values().sum::<u64>() < open.tasks_by_status.values().sum::<u64>(),
+		"no Task of the hidden Thread is counted"
+	);
+	let report = report_matching_board(&env, &env.bob).await;
+	assert_eq!(report.kanban_columns.your_turn, 0);
+	assert_eq!(report.queue_counts, Some(QueueOutcomeCounts::default()));
 }
 
 /// A readable Task keeps its own status, but what its hidden Run says about the
@@ -1603,6 +1740,90 @@ async fn a_team_without_a_plan_reports_its_items_and_wakes_with_causes(
 	assert_eq!(failure.retry_class(), RetryClass::SameGoalEligible);
 }
 
+/// A Work Queue settles its Item Task without naming a Run. The end still rests
+/// on whoever worked for the item, so one hidden worker Run keeps it back even
+/// where the queue itself is not shown.
+#[rstest]
+#[tokio::test]
+async fn an_end_without_a_run_needs_every_worker_run(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-hidden-worker").await;
+	let mut tx = env.begin().await;
+	let (card, root) = env.seed_conducted_card(&mut tx, "Hidden worker").await;
+	let item = seed_child_task(
+		&env,
+		&mut tx,
+		card,
+		root.task_id,
+		"Item",
+		TaskStatus::Failed,
+	)
+	.await;
+	let worker = seed_child_task(
+		&env,
+		&mut tx,
+		card,
+		root.task_id,
+		"Worker",
+		TaskStatus::Completed,
+	)
+	.await;
+	crate::database::lock_order::execute_row_update::<crate::domain::Task>(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Tasks,
+		worker,
+		|update| {
+			update
+				.value(Alias::new("work_queue_item_task_id"), item)
+				.and_where(Expr::col("id").eq(Expr::value(worker)));
+		},
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	let run = seed_run(&env, &mut tx, card, worker, RunControl::Active, false).await;
+	let attempt = AttemptId::for_task(item, 0);
+	let transition = TerminalTransition::from_settlement(
+		SettlementRecord::new(
+			SettlementId::for_attempt(attempt),
+			SettlementOutcome::TaskAttempt {
+				task_id: item,
+				attempt_id: attempt,
+				disposition: unavailable(),
+			},
+			Vec::new(),
+			Vec::new(),
+			Vec::new(),
+			None,
+			Utc::now(),
+		)
+		.unwrap(),
+	)
+	.unwrap();
+	settlement_repo::seed_in(tx.as_mut(), &env.tenant, item, &transition)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	let of_item = |report: &ReportSnapshot| {
+		let row = report
+			.failed
+			.iter()
+			.find(|row| row.task_id == Some(item))
+			.expect("the readable Task keeps its status");
+		row.settlement.is_some()
+	};
+	let open = report_for(&env, &env.bob).await;
+	assert!(of_item(&open));
+	assert_eq!(open.rollup.historical_failed_attempts, 1);
+
+	env.hide_run_from(1, "bob", run).await;
+	let hidden = report_for(&env, &env.bob).await;
+	assert!(!of_item(&hidden));
+	assert_eq!(hidden.outcomes, SettledOutcomeCounts::default());
+	assert_eq!(hidden.rollup.historical_failed_attempts, 0);
+}
+
 /// An unanswered external call keeps a failure with a person until somebody
 /// answers it, as in the Goal view.
 #[rstest]
@@ -1820,6 +2041,83 @@ async fn a_taint_under_a_second_root_shows_in_both_views(#[future] database: Dat
 	assert_eq!(report.rollup.tainted, 2);
 }
 
+/// A Run that sleeps until an outage, a timer or a retry is over does not work,
+/// although its Task is running and nobody paused it.
+#[rstest]
+#[tokio::test]
+async fn a_sleeping_run_waits_on_the_system(#[future] database: DatabaseFixture) {
+	use aidash_domain::run_state::{
+		OutageCadence, ReadyState, RecoveryState, ResumeState, RetryState, RunState, WaitingState,
+		encode,
+	};
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-sleeping").await;
+	let wake_at = Utc::now() + chrono::Duration::minutes(5);
+	let resume = ResumeState::Ready(ReadyState {});
+	let outage = RunState::Waiting(Box::new(WaitingState::Outage {
+		service: "model".into(),
+		started_at: Utc::now(),
+		wake_at,
+		cadence: OutageCadence::Service,
+		cause: None,
+		asked: None,
+		outage_id: None,
+		resume: resume.clone(),
+	}));
+	let timer = RunState::Waiting(Box::new(WaitingState::Timer { wake_at, resume }));
+	let retry = RecoveryState {
+		retry: Some(RetryState {
+			count: 1,
+			at: wake_at,
+			waits: 0,
+		}),
+		..Default::default()
+	};
+	let mut tx = env.begin().await;
+	let (card, root) = env.seed_conducted_card(&mut tx, "Sleeping").await;
+	for (title, state, recovery) in [
+		("Outage", outage, RecoveryState::default()),
+		("Timer", timer, RecoveryState::default()),
+		("Retry", RunState::Ready(ReadyState {}), retry),
+		(
+			"Works",
+			RunState::Ready(ReadyState {}),
+			RecoveryState::default(),
+		),
+	] {
+		let task = seed_child_task(
+			&env,
+			&mut tx,
+			card,
+			root.task_id,
+			title,
+			TaskStatus::Running,
+		)
+		.await;
+		let run = seed_run(&env, &mut tx, card, task, RunControl::Active, false).await;
+		crate::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), state.phase().as_str())
+					.value(Alias::new("pending"), encode(&state, &recovery).unwrap())
+					.and_where(Expr::col("id").eq(Expr::value(run)));
+			},
+		)
+		.await
+		.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	let report = report_for(&env, &env.alice).await;
+	assert_eq!(report.rollup.waiting_on_system, 3);
+	assert_eq!(report.rollup.waiting_on_person, 0);
+}
+
 /// A Card that ended before the board's window is history, not a column. It stays
 /// history after the retention pass archived it, until it is deleted.
 #[rstest]
@@ -1870,5 +2168,102 @@ async fn a_card_that_ended_long_ago_is_counted_as_history(#[future] database: Da
 			},
 			"archived: {archived}"
 		);
+	}
+}
+
+/// Settlements are read for the whole Node at once and only their latest rows
+/// are loaded, so neither Cards nor earlier attempts add statements.
+#[rstest]
+#[tokio::test]
+async fn settlement_statements_do_not_grow_with_cards_or_attempts(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-cost").await;
+	let mut counts = Vec::new();
+	for (cards, attempts) in [(1, 1), (4, 6)] {
+		let mut tx = env.begin().await;
+		for card in 0..cards {
+			let (thread, root) = env
+				.seed_conducted_card(&mut tx, &format!("Card {card}"))
+				.await;
+			let task = seed_child_task(
+				&env,
+				&mut tx,
+				thread,
+				root.task_id,
+				"Worker",
+				TaskStatus::Failed,
+			)
+			.await;
+			let run = seed_run(&env, &mut tx, thread, task, RunControl::Active, false).await;
+			for attempt in 0..attempts {
+				settlement_repo::seed_run_attempt_in(
+					tx.as_mut(),
+					&env.tenant,
+					task,
+					run,
+					attempt,
+					unavailable(),
+				)
+				.await
+				.unwrap();
+			}
+		}
+		tx.commit().await.unwrap();
+		let (report, statements) = statements::recorded(report_for(&env, &env.alice)).await;
+		assert!(report.rollup.historical_failed_attempts >= u64::from(attempts));
+		counts.push(
+			statements
+				.iter()
+				.filter(|sql| sql.contains("execution_task_settlements"))
+				.count(),
+		);
+	}
+	assert!(counts[0] > 0, "the recorder must observe the read");
+	assert_eq!(counts[0], counts[1]);
+}
+
+/// A Node keeps every Card it ever ended. Dating them must not take a statement
+/// for each.
+#[rstest]
+#[tokio::test]
+async fn old_cards_are_dated_in_one_statement(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-dating").await;
+	let mut old = 0;
+	for cards in [1, 4] {
+		let mut tx = env.begin().await;
+		for card in 0..cards {
+			let (thread, root) = env
+				.seed_conducted_card(&mut tx, &format!("Old {cards}-{card}"))
+				.await;
+			set_task_status(&mut tx, root.task_id, TaskStatus::Completed).await;
+			crate::database::lock_order::execute_row_update::<crate::domain::Thread>(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Threads,
+				thread,
+				|update| {
+					update
+						.value(Alias::new("conducted"), false)
+						.and_where(Expr::col("id").eq(Expr::value(thread)));
+				},
+			)
+			.await
+			.unwrap()
+			.unwrap();
+		}
+		tx.commit().await.unwrap();
+		old += cards;
+		let (report, statements) = statements::recorded(report_for(&env, &env.alice)).await;
+		assert_eq!(report.history.completed, old);
+		let dating = statements
+			.iter()
+			.filter(|sql| sql.contains("task.abandoned"))
+			.count();
+		assert_eq!(dating, 1, "{old} old Cards");
+		let columns = task_columns(&env, &env.alice).await;
+		assert_eq!(columns.len() as u64, old);
+		assert!(columns.values().all(|column| *column == BoardColumn::Ended));
 	}
 }

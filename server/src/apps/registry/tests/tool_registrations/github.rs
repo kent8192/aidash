@@ -151,6 +151,7 @@ impl Repo {
 pub struct GitHub {
 	pub worker: MockServiceWorker,
 	repos: Arc<Mutex<BTreeMap<(String, String), Repo>>>,
+	snapshots: Arc<Mutex<BTreeMap<String, Value>>>,
 	_route: tokio::sync::MutexGuard<'static, ()>,
 }
 
@@ -161,7 +162,8 @@ impl GitHub {
 		let route = ROUTE.lock().await;
 		let worker = MockServiceWorker::new();
 		let repos: Arc<Mutex<BTreeMap<(String, String), Repo>>> = Arc::default();
-		let served = repos.clone();
+		let snapshots: Arc<Mutex<BTreeMap<String, Value>>> = Arc::default();
+		let (served, skills) = (repos.clone(), snapshots.clone());
 		worker.handle(
 			rest::get(UrlMatcher::regex("^/.*$")).respond_with(move |request| {
 				let (path, query) = request
@@ -174,7 +176,12 @@ impl GitHub {
 					.map(|part| part.replace("%2F", "/"))
 					.collect();
 				let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-				respond(&served.lock().unwrap(), &parts, query)
+				respond(
+					&served.lock().unwrap(),
+					&skills.lock().unwrap(),
+					&parts,
+					query,
+				)
 			}),
 		);
 		worker.start().await;
@@ -184,6 +191,7 @@ impl GitHub {
 		Self {
 			worker,
 			repos,
+			snapshots,
 			_route: route,
 		}
 	}
@@ -193,6 +201,11 @@ impl GitHub {
 			.lock()
 			.unwrap()
 			.insert((owner.into(), name.into()), repo);
+	}
+
+	/// A skills.sh snapshot answer for `owner/repo/skill`.
+	pub fn snapshot(&self, page: &str, snapshot: Value) {
+		self.snapshots.lock().unwrap().insert(page.into(), snapshot);
 	}
 
 	/// The paths requested so far, in order.
@@ -223,9 +236,16 @@ fn not_found() -> MockResponse {
 	MockResponse::json(json!({"message":"Not Found"})).with_status(404)
 }
 
-fn respond(repos: &BTreeMap<(String, String), Repo>, parts: &[&str], query: &str) -> MockResponse {
-	if parts.starts_with(&["api", "download"]) {
-		return not_found();
+fn respond(
+	repos: &BTreeMap<(String, String), Repo>,
+	snapshots: &BTreeMap<String, Value>,
+	parts: &[&str],
+	query: &str,
+) -> MockResponse {
+	if let ["api", "download", owner, repo, skill] = parts {
+		return snapshots
+			.get(&format!("{owner}/{repo}/{skill}"))
+			.map_or_else(not_found, |snapshot| MockResponse::json(snapshot.clone()));
 	}
 	if parts.first() == Some(&"repos") {
 		let Some(repo) = parts

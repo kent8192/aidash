@@ -247,6 +247,55 @@ async fn manage(root: &std::path::Path, args: &[&str]) -> std::process::Output {
 
 #[rstest]
 #[tokio::test]
+async fn e2e_knowledge_migration_seed_default_check_leaves_missing_rollback_for_explicit_repair(
+	#[from(reinhardt::test::fixtures::temp_dir)] directory: tempfile::TempDir,
+) {
+	let root = directory.path();
+	std::fs::write(root.join("base.toml"), "invalid settings!").unwrap();
+	for app in
+		std::fs::read_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations")).unwrap()
+	{
+		let app = app.unwrap();
+		if app.file_type().unwrap().is_dir() {
+			for direction in ["forward", "backward"] {
+				std::fs::create_dir_all(root.join(app.file_name()).join("sql").join(direction))
+					.unwrap();
+			}
+		}
+	}
+	let root_arg = root.to_str().unwrap();
+	let write = ["migrationseeds", "--write", "--migration-dir", root_arg];
+	let check = ["migrationseeds", "--check", "--migration-dir", root_arg];
+	let generated = manage(root, &write).await;
+	assert!(
+		generated.status.success(),
+		"{}",
+		String::from_utf8_lossy(&generated.stderr)
+	);
+	assert!(manage(root, &check).await.status.success());
+
+	let asset = "knowledge/sql/backward/0061_keyless_openai_compatible.sql";
+	let path = root.join(asset);
+	let committed = std::fs::read(
+		PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+			.join("migrations")
+			.join(asset),
+	)
+	.unwrap();
+	std::fs::remove_file(&path).unwrap();
+	let rejected = manage(root, &["migrationseeds", "--migration-dir", root_arg]).await;
+	assert!(!rejected.status.success());
+	assert!(
+		!path.exists(),
+		"the default check must leave missing assets missing"
+	);
+	assert!(manage(root, &write).await.status.success());
+	assert_eq!(std::fs::read(path).unwrap(), committed);
+	assert!(manage(root, &check).await.status.success());
+}
+
+#[rstest]
+#[tokio::test]
 async fn e2e_knowledge_evaluation_queries_read_run_counters_inside_tenant_scope(
 	#[future(awt)]
 	#[from(common::native_application)]

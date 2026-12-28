@@ -301,3 +301,27 @@ async fn a_handover_that_waited_for_a_subnode_change_writes_nothing(
 	assert_eq!(open.written().await, ("OPEN".into(), 0, 0, 0));
 	cleanup(f, &url, &schema).await;
 }
+
+/// The unlocked permission check already refuses an ended Subnode.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_dissolved_subnode_refuses_the_handover_of_its_open_task(
+	#[future(awt)] fixture: common::ApplicationFixture,
+	#[values(Handover::Claim, Handover::Delegate, Handover::ExternalSeat)] handover: Handover,
+) {
+	// Arrange
+	let (f, url, schema) = fixture.runtime.parts();
+	let open = open_task(&f, &fixture.application, handover).await;
+	let (status, body) = start_end(&open.rig, Ending::Dissolve, open.subnode)
+		.await
+		.unwrap();
+	assert_eq!(status, 200, "dissolve: {body}");
+	let before = open.written().await;
+	// Act
+	let (status, body) = open.hand_over(handover).await.unwrap();
+	// Assert
+	assert_ne!(status, 200, "{body}");
+	assert_ne!(status, 500, "{body}");
+	assert_eq!(open.written().await, before);
+	cleanup(f, &url, &schema).await;
+}

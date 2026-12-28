@@ -115,6 +115,11 @@ class ReleaseCITests(unittest.TestCase):
         self.verify("main")
         self.assertEqual(self.github.writes, [])
 
+    def test_main_can_be_reverified_by_manual_dispatch(self):
+        self.github.merge()
+        self.verify("main", event_name="workflow_dispatch", event_ref="main")
+        self.assertEqual(self.github.writes, [])
+
     def test_main_requires_human_merge_matching_tree_and_original_staging_check(self):
         changes = [
             lambda gh: gh.prs.clear(),
@@ -135,6 +140,13 @@ class ReleaseCITests(unittest.TestCase):
                 with self.assertRaises(Refused):
                     self.verify("main")
                 self.assertEqual(self.github.writes, [])
+
+    def test_wrong_event_cannot_claim_lightweight_release_verification(self):
+        with self.assertRaises(Refused):
+            self.verify(event_name="workflow_dispatch")
+        self.github.merge()
+        with self.assertRaises(Refused):
+            self.verify("main", event_name="pull_request")
 
 
 if __name__ == "__main__":

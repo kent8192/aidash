@@ -74,6 +74,35 @@ fn applied(outcome: PatchOutcome) -> Value {
 	}
 }
 
+async fn manifest_page(
+	context: &PodContext,
+	request: &FileManifestRequest,
+) -> Result<FileManifestResult> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::manifest_page(outside, context, request).await,
+	))
+	.await
+}
+
+#[tokio::test]
+async fn a_snapshot_rejects_empty_and_nonempty_directories_as_invalid() {
+	let runtime = Arc::new(Runtime {
+		empty_directories: ["empty".into()].into(),
+		..Runtime::default()
+	});
+	runtime.file("reports/report.txt", b"report");
+	runtime.directories.lock().unwrap().insert("empty".into());
+	let context = context(runtime);
+	for path in ["empty", "reports"] {
+		let result = snapshot_file(&context, path).await;
+		assert!(
+			matches!(&result, Err(Error::Invalid(message)) if *message == format!("{path} is not a regular Scratch Space file")),
+			"{path}: {result:?}"
+		);
+	}
+}
+
 #[tokio::test]
 async fn a_read_stops_before_a_cut_character_and_continues_from_there() {
 	let runtime = Arc::new(Runtime::default());
@@ -92,6 +121,21 @@ async fn a_read_stops_before_a_cut_character_and_continues_from_there() {
 	assert_eq!(rest["input_correction"]["used"], 2);
 	assert_eq!(rest["truncated"], false);
 	assert!(rest["next_offset"].is_null());
+}
+
+#[tokio::test]
+async fn a_read_larger_than_the_runs_most_returns_its_most_and_where_to_continue() {
+	// #1168 decision 9: the Run's window decides the most; asking for more is
+	// not refused, and the result says where the rest starts.
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("book.txt", &[b'x'; 40]);
+	let context = context(runtime.clone());
+	let page = read(&context, scratch_read("book.txt", None, Some(1 << 20)), 16)
+		.await
+		.unwrap();
+	assert_eq!(page["content"].as_str().unwrap().len(), 16);
+	assert_eq!(page["next_offset"], 16);
+	assert_eq!(page["truncated"], true);
 }
 
 #[tokio::test]
@@ -142,6 +186,31 @@ async fn a_manifest_refused_again_after_ensure_ends_the_call() {
 }
 
 #[tokio::test]
+async fn a_refused_manifest_page_keeps_its_cursor_and_selectors() {
+	let runtime = Arc::new(Runtime::default());
+	let pod = context(runtime.clone());
+	let page = FileManifestRequest {
+		scratch_space_id: pod.scratch_space_id().into(),
+		root: ".".into(),
+		ignore_files: vec![".gitignore".into()],
+		include: vec!["*.txt".into()],
+		exclude: vec![],
+		max_files: Some(1),
+		after: Some("a.txt".into()),
+		missing_ok: true,
+	};
+	runtime.file("a.txt", b"first");
+	runtime.file("b.txt", b"next");
+	*runtime.stale.lock().unwrap() = 1;
+	let result = manifest_page(&pod, &page).await.unwrap();
+	assert_eq!(result.files[0].path, "b.txt");
+	assert_eq!(
+		runtime.manifests.lock().unwrap().as_slice(),
+		std::slice::from_ref(&page)
+	);
+}
+
+#[tokio::test]
 async fn a_manifest_waits_for_a_real_pod_admission_outage() {
 	use crate::ports::capabilities::execution_pod::PodOutage;
 	let runtime = Arc::new(Runtime::default());
@@ -176,6 +245,25 @@ fn line_search(limit: Option<usize>, cursor: Option<String>) -> ScratchSearch {
 		limit,
 		task: None,
 	}
+}
+
+#[rstest::rstest]
+#[case::literal(SearchMode::Literal)]
+#[case::regex(SearchMode::Regex)]
+#[tokio::test]
+async fn a_line_search_refused_again_after_ensure_ends_the_call(#[case] mode: SearchMode) {
+	let runtime = Arc::new(Runtime::default());
+	*runtime.unavailable.lock().unwrap() = 2;
+	let pod = context(runtime.clone());
+	let mut input = line_search(None, None);
+	input.mode = mode;
+
+	let result = search(&pod, input, limits(32_768)).await;
+	assert!(
+		matches!(&result, Err(error) if error.pod_fault() == Some(&PodFault::TaskPodStopped)),
+		"{result:?}"
+	);
+	assert_eq!(runtime.calls(), ["file_search", "ensure", "file_search"]);
 }
 
 #[tokio::test]
@@ -366,6 +454,18 @@ async fn a_large_write_arrives_in_bounded_chunks_and_appears_only_at_the_end() {
 	assert_eq!(writes[1].run_id, "run");
 }
 
+#[tokio::test]
+async fn an_empty_file_is_written_with_one_final_chunk() {
+	let runtime = Arc::new(Runtime::default());
+	let context = context(runtime.clone());
+	write(&context, "run", "empty.txt", b"", None)
+		.await
+		.unwrap();
+	let writes = runtime.writes.lock().unwrap().clone();
+	assert_eq!(writes.len(), 1);
+	assert!(writes[0].final_chunk);
+}
+
 /// A write the Runner stopped midway is not an error, which would say that nothing ran.
 #[rstest::rstest]
 #[case::helper_stopped("file_helper_failed", PodEnd::WriteHelperFailed { words: "words".into() })]
@@ -386,6 +486,19 @@ async fn a_write_the_runner_stopped_midway_is_not_answered_as_nothing_ran(
 	assert_eq!(runtime.calls(), ["file_write"]);
 }
 
+/// A refusal that follows a finished write cannot say that nothing ran (#2199).
+#[test]
+fn a_refusal_after_a_whole_write_is_answered_as_uncertain() {
+	let receipt = after_write(Error::Conflict("IDEMPOTENCY_CONFLICT".into()), "key").unwrap();
+	assert_eq!(receipt["status"], "uncertain", "{receipt}");
+	// An error the harness records as `rejected`, though no repository refused it.
+	let receipt = after_write(Error::Refused("quota".into()), "key").unwrap();
+	assert_eq!(receipt["status"], "uncertain", "{receipt}");
+
+	let lost = after_write(Error::Internal("the database is gone".into()), "key");
+	assert!(matches!(lost, Err(Error::Internal(_))), "{lost:?}");
+}
+
 /// The first send of a claim on a known volume, with no storage hold.
 fn first_dispatch() -> PatchDispatch {
 	PatchDispatch {
@@ -397,6 +510,22 @@ fn first_dispatch() -> PatchDispatch {
 		sent_before: false,
 		held: None,
 	}
+}
+
+#[tokio::test]
+async fn a_patch_reaches_the_runner_with_the_run() {
+	let runtime = Arc::new(Runtime::default());
+	let context = context(runtime.clone());
+	let result = patch(
+		&context,
+		"run",
+		"*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch".into(),
+		first_dispatch(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(applied(result)["changed"], json!(["a.txt"]));
+	assert_eq!(runtime.patches.lock().unwrap()[0].run_id, "run");
 }
 
 #[tokio::test]
@@ -441,6 +570,28 @@ async fn a_patch_to_a_replaced_pod_starts_the_new_placement_and_is_applied_once(
 	assert_eq!(applied(result)["changed"], json!(["a.txt"]));
 	assert_eq!(runtime.calls(), ["file_patch", "ensure", "file_patch"]);
 	assert_eq!(runtime.patches.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_placement_still_stale_after_one_ensure_ends_the_call_for_the_agent() {
+	let runtime = Arc::new(Runtime::default());
+	*runtime.stale.lock().unwrap() = 2;
+	let context = context(runtime.clone());
+	let result = patch(
+		&context,
+		"run",
+		"*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch".into(),
+		first_dispatch(),
+	)
+	.await;
+	// A refusal reaches the Agent as a tool answer; an outage would make the Run
+	// retry the same stale placement without end.
+	assert!(
+		matches!(&result, Err(error) if error.pod_fault() == Some(&PodFault::TaskPodPlacementChanged)),
+		"the stale placement is the Agent's answer"
+	);
+	assert_eq!(runtime.calls(), ["file_patch", "ensure", "file_patch"]);
+	assert!(runtime.patches.lock().unwrap().is_empty());
 }
 
 /// The volume went with the Pod, so the ensure before the second send is refused in place

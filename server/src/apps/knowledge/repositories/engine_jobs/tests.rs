@@ -1,4 +1,7 @@
-use super::{CHANGED_DURING_CALL, settle_while_claimed, settled};
+use super::{
+	CHANGED_DURING_CALL, DUTY_AUTHORITY_UNAVAILABLE, ERROR_DETAIL_BYTES, error_detail,
+	settle_while_claimed, settled,
+};
 use crate::{Error, semantic::remote::Failure};
 use rstest::rstest;
 
@@ -27,8 +30,35 @@ fn a_live_model_attempt_waits_without_consuming_a_job_attempt(
 	assert_eq!((actual.0.as_str(), actual.1, actual.2), expected);
 }
 
+/// The Run can move while Closing Extraction's model answers: its publication
+/// then fails with a conflict that must be retried, not block the job.
+#[rstest]
+#[case::moved_source("closing Run changed during the model call", CHANGED_DURING_CALL)]
+#[case::duty_authority(DUTY_AUTHORITY_UNAVAILABLE, DUTY_AUTHORITY_UNAVAILABLE)]
+fn a_conflict_after_the_model_call_is_a_change_during_it(#[case] met: &str, #[case] kept: &str) {
+	let error = super::changed_during_call(uuid::Uuid::nil(), Error::Conflict(met.into()));
+	assert!(matches!(error, Error::Conflict(message) if message == kept));
+}
+
 fn pool_timeout() -> Error {
 	Error::Database(sqlx::Error::PoolTimedOut)
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn settlement_does_not_repeat_a_failure_that_is_not_the_database() {
+	// Arrange
+	let writes = std::cell::Cell::new(0);
+	let writes = &writes;
+	// Act
+	let result = settle_while_claimed(|| async move {
+		writes.set(writes.get() + 1);
+		Err(Error::Conflict("engine claim was replaced".into()))
+	})
+	.await;
+	// Assert
+	assert!(matches!(result, Err(Error::Conflict(_))));
+	assert_eq!(writes.get(), 1);
 }
 
 /// An outage past expiry does not stop settlement when the database recovers.
@@ -52,6 +82,29 @@ async fn settlement_succeeds_after_the_claim_expires() {
 	let waited = started.elapsed();
 	assert!(waited >= std::time::Duration::from_secs(30), "{waited:?}");
 	assert!(waited < std::time::Duration::from_secs(36), "{waited:?}");
+}
+
+/// #1163: a failed job keeps the reason its fixed `last_error` code hides.
+#[rstest]
+#[case::short("derived memory must be unverified".to_owned())]
+#[case::multibyte_over_the_cap("記".repeat(ERROR_DETAIL_BYTES))]
+fn the_error_detail_keeps_the_reason_within_its_byte_cap(#[case] message: String) {
+	// Arrange
+	let error = Error::Invalid(message.clone());
+
+	// Act
+	let detail = error_detail(&error);
+
+	// Assert
+	assert!(detail.len() <= ERROR_DETAIL_BYTES, "{} bytes", detail.len());
+	let full = error.to_string();
+	assert!(full.starts_with(&detail));
+	if full.len() <= ERROR_DETAIL_BYTES {
+		assert_eq!(detail, full);
+	} else {
+		// Cut on a character boundary, as close to the cap as UTF-8 allows.
+		assert!(detail.len() > ERROR_DETAIL_BYTES - '記'.len_utf8());
+	}
 }
 
 fn db_error(

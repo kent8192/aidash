@@ -390,6 +390,65 @@ fn openapi_separates_the_subject_and_safety_stop_management_contracts(document: 
 	assert!(document["paths"]["/api/authorization/{tenant}/safety-stops"]["get"].is_object());
 }
 
+/// The Node a read is made for and the paging of the Node Registration reads
+/// are part of the contract, so the generated web client sends them.
+#[rstest]
+#[case("/api/discover", "post", &[("node", false)])]
+#[case("/api/authorization/{tenant}/catalog", "get", &[("node", true)])]
+#[case("/api/registry/versions", "get", &[("node", true), ("offset", false)])]
+#[case(
+	"/api/nodes/{node}/kanban",
+	"get",
+	&[("planning", false), ("your_turn", false), ("doing", false), ("stuck", false), ("ended", false)]
+)]
+#[case(
+	"/api/tenants/{tenant}/nodes/{node}/registrations",
+	"get",
+	&[("offset", false), ("limit", false)]
+)]
+#[case(
+	"/api/tenants/{tenant}/nodes/{node}/registration-history",
+	"get",
+	&[("after", false), ("limit", false)]
+)]
+#[case(
+	"/api/executions/{id}",
+	"get",
+	&[("offset", false), ("stints_after", false), ("model_calls_after", false)]
+)]
+fn openapi_declares_the_node_and_paging_queries(
+	document: Value,
+	#[case] path: &str,
+	#[case] method: &str,
+	#[case] queries: &[(&str, bool)],
+) {
+	let parameters = document["paths"][path][method]["parameters"]
+		.as_array()
+		.expect("parameters");
+	for (name, required) in queries {
+		let parameter = parameters
+			.iter()
+			.find(|parameter| parameter["name"] == *name && parameter["in"] == "query")
+			.unwrap_or_else(|| panic!("{method} {path} declares the query {name}"));
+		assert_eq!(parameter["required"], *required, "{method} {path} {name}");
+	}
+}
+
+#[rstest]
+fn the_state_names_its_deployment_and_no_node(document: Value) {
+	let state = &document["components"]["schemas"]["StateResponse"];
+	assert_eq!(
+		state["properties"]["deployment"]["$ref"],
+		"#/components/schemas/DeploymentIdentity"
+	);
+	assert!(state["properties"].get("node").is_none());
+	assert!(
+		document["components"]["schemas"]
+			.get("NodeIdentity")
+			.is_none()
+	);
+}
+
 #[rstest]
 fn openapi_retains_dashboard_component_names(document: Value) {
 	let schemas = &document["components"]["schemas"];
@@ -499,6 +558,41 @@ fn assert_references_resolve(value: &Value, document: &Value) {
 }
 
 #[rstest]
+fn every_upload_consumer_takes_an_upload_id(document: Value) {
+	let schemas = &document["components"]["schemas"];
+	for (path, schema) in [
+		("/api/references", "Request_ReferenceFromUpload"),
+		("/api/nodes/{node}/drive/uploads", "Request_DriveUploadSpec"),
+		(
+			"/api/threads/{id}/attachments",
+			"Request_ChannelAttachmentFromUpload",
+		),
+	] {
+		assert_eq!(
+			document["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"]
+				["$ref"],
+			format!("#/components/schemas/{schema}"),
+			"{path}"
+		);
+		assert!(
+			schemas[schema]["properties"]["upload_id"].is_object(),
+			"{schema}"
+		);
+	}
+	for retired in [
+		"/api/references/uploads",
+		"/api/references/{id}/chunks",
+		"/api/references/{id}/commit",
+		"/api/references/batch",
+		"/api/nodes/{node}/drive/uploads/{id}/chunks",
+		"/api/nodes/{node}/drive/uploads/{id}/commit",
+	] {
+		assert!(document["paths"][retired].is_null(), "{retired}");
+	}
+	assert!(schemas["Request_ReferenceChunk"].is_null());
+}
+
+#[rstest]
 fn openapi_describes_declining_a_paused_call(document: Value) {
 	let decline = &document["paths"]["/api/executions/{id}/declined-calls"]["post"];
 	// It answers what `/control` answers.
@@ -515,4 +609,119 @@ fn openapi_describes_declining_a_paused_call(document: Value) {
 		document["paths"]["/api/tasks/{task}/remote-grants/{id}/declined-calls"]["post"]
 			.is_object()
 	);
+}
+
+#[rstest]
+fn openapi_exposes_thread_back_passes_and_work_queue_members(document: Value) {
+	let schemas = &document["components"]["schemas"];
+	for name in ["Topology", "KanbanCard", "ScratchThreadCard"] {
+		assert!(schemas[name]["properties"].is_object(), "{name}");
+		assert!(schemas[name]["properties"].get("shape").is_none(), "{name}");
+	}
+	assert!(schemas.get("Shape").is_none());
+	assert_eq!(
+		schemas["TopologyThread"]["properties"]["back"]["items"]["$ref"],
+		"#/components/schemas/BackPass"
+	);
+	let back = schemas["BackPass"]["anyOf"].as_array().unwrap();
+	assert_eq!(back.len(), 2);
+	assert_eq!(back[0]["required"], json!(["pair", "rounds"]));
+	assert_eq!(back[0]["properties"]["rounds"]["type"], "integer");
+	assert_eq!(
+		back[0]["properties"]["control"]["$ref"],
+		"#/components/schemas/LoopControl"
+	);
+	assert_eq!(back[1]["required"], json!(["pair"]));
+	assert_eq!(
+		back[1]["properties"]["control"]["enum"],
+		json!(["break_continue"])
+	);
+	assert_eq!(back[1]["properties"]["rounds"]["type"], "null");
+	assert_eq!(
+		schemas["LoopControl"]["enum"],
+		json!(["fixed", "break_continue"])
+	);
+	assert_eq!(
+		schemas["LoadBalancing"]["properties"]["members"]["minItems"],
+		1
+	);
+	assert!(
+		schemas["LoadBalancing"]["required"]
+			.as_array()
+			.unwrap()
+			.contains(&json!("members"))
+	);
+}
+
+#[rstest]
+fn memory_reconciliation_publishes_its_typed_http_contracts(document: Value) {
+	for (path, method, name, schema, parameters) in [
+		(
+			"/api/memory/reconciliation/supersessions",
+			"get",
+			"memory-reconciliation-supersessions-list",
+			"SupersessionListResponse",
+			&[
+				("query", "include_shadow", "boolean"),
+				("query", "include_undone", "boolean"),
+			][..],
+		),
+		(
+			"/api/memory/reconciliation/supersessions/{supersession}/undo",
+			"post",
+			"memory-reconciliation-supersession-undo",
+			"UndoSupersessionResponse",
+			&[("path", "supersession", "uuid")][..],
+		),
+		(
+			"/api/memory/reconciliation/pins/{pin}/clear",
+			"post",
+			"memory-reconciliation-pin-clear",
+			"ClearPinResponse",
+			&[("path", "pin", "uuid")][..],
+		),
+		(
+			"/api/memory/reconciliation/counter-evidence",
+			"get",
+			"memory-reconciliation-counter-evidence-list",
+			"CounterEvidenceListResponse",
+			&[
+				("query", "include_acknowledged", "boolean"),
+				("query", "include_shadow", "boolean"),
+			][..],
+		),
+		(
+			"/api/memory/reconciliation/counter-evidence/{counter_evidence}/acknowledge",
+			"post",
+			"memory-reconciliation-counter-evidence-acknowledge",
+			"AcknowledgeCounterEvidenceResponse",
+			&[("path", "counter_evidence", "uuid")][..],
+		),
+	] {
+		let operation = &document["paths"][path][method];
+		assert_eq!(operation["operationId"], name, "{path}");
+		assert_eq!(operation["security"], json!([{"bearer_auth": []}]));
+		assert_eq!(
+			operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+			format!("#/components/schemas/{schema}")
+		);
+		assert!(document["components"]["schemas"][schema].is_object());
+		let actual = operation["parameters"]
+			.as_array()
+			.expect("typed parameters");
+		assert_eq!(actual.len(), parameters.len(), "{path}");
+		for (location, name, kind) in parameters {
+			let parameter = actual
+				.iter()
+				.find(|p| p["in"] == *location && p["name"] == *name)
+				.unwrap_or_else(|| panic!("{path} missing {location} {name}"));
+			if *location == "path" {
+				assert_eq!(parameter["required"], true);
+				assert_eq!(parameter["schema"]["format"], *kind);
+			} else {
+				assert_eq!(parameter["required"], false);
+				assert_eq!(parameter["schema"]["type"], *kind);
+			}
+		}
+	}
 }

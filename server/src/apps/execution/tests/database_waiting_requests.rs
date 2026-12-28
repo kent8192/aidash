@@ -1,4 +1,4 @@
-use super::run_fixtures::{human_pending, pending, run};
+use super::run_fixtures::{approval_pending, human_pending, pending, run};
 use crate::native_database::{DatabaseFixture, database};
 use aidash_server::apps::execution::models::{
 	HumanRequest, Run,
@@ -51,6 +51,93 @@ async fn cancelling_a_run_preserves_its_old_agent_snapshot(
 		.unwrap();
 	assert_eq!(saved.control, RunControl::Cancelled);
 	assert_eq!(saved.context.0["binding_snapshot"], snapshot);
+}
+
+#[rstest]
+#[tokio::test]
+async fn remote_waiting_requests_keep_home_identity_without_a_local_request(
+	#[future] database: DatabaseFixture,
+	mut run: Run,
+) {
+	let database = database.await;
+	database.tenant("acme").await;
+	let pool =
+		aidash_server::database::native::Pool::from(database.connection.into_postgres().unwrap());
+	let mut db = database.lease.handle();
+	let request = Uuid::new_v4();
+	run.context.0["binding_snapshot"] = serde_json::json!({"schema_version":1,"agent":{"registry_deployment":"aidash://receiver","id":"fixture","version":"1.0.0"},"remote":true,"bindings":[],"definitions":[]});
+	run.phase = RunPhase::Waiting;
+	run.pending = human_pending(request).into();
+	super::run_fixtures::insert_run(&pool, &run).await;
+	let saved = Run::objects()
+		.get(run.id)
+		.get_with_db(&mut db)
+		.await
+		.unwrap();
+	assert_eq!(
+		saved.pending.0["data"]["request_id"],
+		serde_json::json!(request)
+	);
+	assert_eq!(saved.pending_human_request_id, None);
+	assert!(
+		HumanRequest::objects()
+			.filter(HumanRequest::field_id().eq(request))
+			.all_with_db(&mut db)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn remote_approval_waits_keep_home_identity_and_capability_waits_name_no_request(
+	#[future] database: DatabaseFixture,
+	run: Run,
+) {
+	// Arrange: neither wait names a row of the local request table.
+	let database = database.await;
+	database.tenant("acme").await;
+	let pool =
+		aidash_server::database::native::Pool::from(database.connection.into_postgres().unwrap());
+	let mut db = database.lease.handle();
+	let approval = Uuid::new_v4();
+	let mut remote = run.clone();
+	remote.context.0["binding_snapshot"] = serde_json::json!({"schema_version":1,"agent":{"registry_deployment":"aidash://receiver","id":"fixture","version":"1.0.0"},"remote":true,"bindings":[],"definitions":[]});
+	remote.phase = RunPhase::Waiting;
+	remote.pending = approval_pending(approval, true).into();
+	let local = Run {
+		id: Uuid::new_v4(),
+		task_id: Uuid::new_v4(),
+		phase: RunPhase::Waiting,
+		pending: approval_pending(approval, false).into(),
+		..run.clone()
+	};
+
+	// Act
+	for waiting in [&remote, &local] {
+		super::run_fixtures::insert_run(&pool, waiting).await;
+	}
+
+	// Assert: the Home request lives at Home, and a capability approval is no request.
+	for (waiting, source) in [(&remote, "home"), (&local, "capability")] {
+		let saved = Run::objects()
+			.get(waiting.id)
+			.get_with_db(&mut db)
+			.await
+			.unwrap();
+		assert_eq!(saved.pending.0["data"]["reason"], "approval");
+		assert_eq!(saved.pending.0["data"]["approval"]["source"], source);
+		assert_eq!(saved.pending_human_request_id, None, "{source}");
+	}
+	assert!(
+		HumanRequest::objects()
+			.filter(HumanRequest::field_id().eq(approval))
+			.all_with_db(&mut db)
+			.await
+			.unwrap()
+			.is_empty()
+	);
 }
 
 #[rstest]

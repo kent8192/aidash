@@ -123,6 +123,41 @@ fn native_summary_candidates_are_whole_turns_outside_the_protected_tail() {
 	);
 }
 
+#[test]
+fn a_large_recent_tail_cannot_protect_all_older_turns() {
+	let context = turns(4);
+	let count = super::super::bounded_native_tail(&context, 6, 1);
+	assert_eq!(count, 1);
+	let candidates = native_summary_candidates(&context, count);
+	assert_eq!(candidates.len(), 9);
+	assert!(
+		candidates
+			.iter()
+			.all(|entry| entry.seq < context.journal.head - 2)
+	);
+}
+
+#[rstest::rstest]
+fn a_turn_that_renders_nothing_takes_no_protected_slot() {
+	// Arrange: the latest response's only call was deferred before it ran.
+	let mut context = turns(10);
+	context.push(ContextEvent::Assistant {
+		provider_activity: vec![],
+		epoch: 10,
+		text: String::new(),
+		calls: vec!["deferred".into()],
+		reasoning: None,
+	});
+	context.journal.inferred_through = context.journal.head;
+	// Act
+	let candidates = native_summary_candidates(&context, 6);
+	// Assert: the six latest rendered turns stay protected, as without it.
+	assert_eq!(
+		candidates.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+		(2..=13).collect::<Vec<_>>()
+	);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn native_summaries_absorb_whole_turns_and_keep_the_recent_ones() {
@@ -195,6 +230,22 @@ fn only_a_provider_rejection_reduces_the_protected_tail_to_the_newest_turn() {
 	assert_eq!(plan.absorbed.len(), 6);
 }
 
+#[rstest::rstest]
+fn a_turn_with_a_verbatim_result_is_never_absorbed_in_part() {
+	// Arrange
+	let mut absorbed = turns(3).history[1..].to_vec();
+	// Act: the second turn's first result must stay verbatim.
+	retain_summarizable_turns(
+		&mut absorbed,
+		|event| !matches!(event, ContextEvent::Tool { call, .. } if call.id == "t1-a"),
+	);
+	// Assert
+	assert_eq!(
+		absorbed.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+		[2, 3, 4, 8, 9, 10]
+	);
+}
+
 /// `turns(count)` with each turn's reasoning recorded (#942).
 fn turns_with_reasoning(count: usize) -> Context {
 	let mut context = turns(count);
@@ -223,6 +274,24 @@ fn reasoning_by_turn(context: &Context) -> Vec<bool> {
 			_ => None,
 		})
 		.collect()
+}
+
+#[test]
+fn an_ordinary_step_keeps_every_turns_reasoning() {
+	let context = turns_with_reasoning(10);
+	let pinned = json!({});
+	let budget = budget(1_000_000);
+	let policy = recovery_policy(true);
+	let fitting = Fitting {
+		budget: &budget,
+		pinned: &pinned,
+		policy: &policy,
+	};
+	assert!(matches!(
+		super::super::compact(&context, &fitting, fitting.budget.window, 0).unwrap(),
+		Compaction::Fits
+	));
+	assert!(reasoning_by_turn(&context).iter().all(|kept| *kept));
 }
 
 #[test]
@@ -257,6 +326,34 @@ fn a_compaction_step_drops_reasoning_only_before_the_protected_tail() {
 	assert!(kept[first_kept..].iter().all(|kept| *kept));
 	assert!(compacted.compactions > context.compactions);
 	assert!(reasoning_by_turn(&context).iter().all(|kept| *kept));
+}
+
+#[test]
+fn turns_a_summary_absorbs_carry_no_reasoning_into_it() {
+	let mut context = turns_with_reasoning(3);
+	let pinned = json!({"task": {"description": "x".repeat(500_000)}});
+	let budget = budget(100_000);
+	let policy = recovery_policy(true);
+	let fitting = Fitting {
+		budget: &budget,
+		pinned: &pinned,
+		policy: &policy,
+	};
+	reject_current(&mut context, &fitting);
+	let Compaction::NeedsSummary(plan, _) =
+		super::super::compact(&context, &fitting, fitting.budget.window, 0).unwrap()
+	else {
+		panic!("older turns remain reducible")
+	};
+	assert!(!plan.absorbed.is_empty());
+	assert!(plan.absorbed.iter().all(|entry| !matches!(
+		&entry.event,
+		ContextEvent::Assistant {
+			reasoning: Some(_),
+			..
+		}
+	)));
+	assert_eq!(reasoning_by_turn(&plan.pruned).last(), Some(&true));
 }
 
 /// Whether each rendered Model Turn still resends its recorded reasoning in
@@ -345,6 +442,38 @@ async fn reasoning_stays_withheld_after_a_summary_absorbs_the_revoked_result() {
 	let kept = full_reasoning_by_turn(&adopted);
 	assert!(!kept.is_empty());
 	assert!(kept.iter().all(|full| !full));
+}
+
+/// Offloading at a compaction step keeps the mark, and later turns still
+/// withhold their reasoning.
+#[test]
+fn reasoning_stays_withheld_after_offloading() {
+	let context = revoked_in_second_turn(10);
+	let pinned = json!({});
+	let full = budget(usize::MAX)
+		.request(&context, &pinned)
+		.projection_bytes();
+	let budget = budget(full - 1);
+	let policy = recovery_policy(false);
+	let fitting = Fitting {
+		budget: &budget,
+		pinned: &pinned,
+		policy: &policy,
+	};
+	let Compaction::Offloaded {
+		context: offloaded,
+		batch,
+	} = super::super::compact(&context, &fitting, fitting.budget.window, 0).unwrap()
+	else {
+		panic!("offloading fits the request")
+	};
+	assert!(!batch.ranges.is_empty());
+	assert_eq!(offloaded.reasoning_withheld_from_seq, Some(6));
+	assert!(
+		full_reasoning_by_turn(&offloaded)[2..]
+			.iter()
+			.all(|full| !full)
+	);
 }
 
 #[test]
@@ -700,6 +829,56 @@ fn grouped_old_step_states_and_evidence_fit_and_survive_reconstruction(#[case] w
 		super::super::compact(&reconstructed, &fitting, window, 151).unwrap(),
 		Compaction::Fits
 	));
+}
+
+#[test]
+fn mandatory_content_over_window_survives_optional_offloading() {
+	let mut context = Context::default();
+	let mut pinned = json!({
+		"task": {"description": "Mandatory"},
+		"agent_state": {"step": 1},
+		"run_messages": [{"seq": 1, "content": "m".repeat(5_000)}],
+	});
+	aidash_domain::projection::native::record_step_state(&mut context, &pinned);
+	aidash_domain::projection::native::record_evidence(&mut context, &mut pinned, usize::MAX);
+	context.push(ContextEvent::Assistant {
+		provider_activity: vec![],
+		epoch: 1,
+		text: String::new(),
+		calls: vec!["only".into()],
+		reasoning: None,
+	});
+	context.push(ContextEvent::tool(call("only"), json!("r".repeat(20_000))));
+	// Even after newest tool offload, mandatory instructions +
+	// un-inferred run_messages exceed the window, and no older turn exists.
+	let instructions = "i".repeat(30_000);
+	let window = 20_000;
+	let budget = RequestBudget {
+		input_format: Default::default(),
+		window,
+		instructions: &instructions,
+		tools: &[],
+
+		projection: &NATIVE,
+	};
+	let policy = recovery_policy(true);
+	let fitting = Fitting {
+		budget: &budget,
+		pinned: &pinned,
+		policy: &policy,
+	};
+	let before = context.clone();
+	let Compaction::Offloaded {
+		context: smaller, ..
+	} = super::super::compact(&context, &fitting, window, 1).unwrap()
+	else {
+		panic!("expected an offloaded result");
+	};
+	assert!(matches!(
+		super::super::compact(&smaller, &fitting, window, 1),
+		Ok(Compaction::Fits)
+	));
+	assert_eq!(json!(context), json!(before));
 }
 
 #[test]

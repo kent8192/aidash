@@ -687,6 +687,60 @@ async fn the_statement_count_does_not_grow_with_the_reads(
 
 #[rstest]
 #[tokio::test]
+async fn publication_reads_the_producer_only_on_conflict(#[future] database: DatabaseFixture) {
+	use crate::apps::identity::services::run_inputs;
+	use aidash_domain::provenance::{Content, ContentKind};
+
+	let f = fixture(database.await, 0).await;
+	let first = finished_run(&f).await;
+	let later = finished_run(&f).await;
+	let other = private_fixture_thread(&f).await;
+	let message = Content::new(ContentKind::Message, Uuid::new_v4());
+	let scope = acme_scope();
+	for (thread, producer, reads) in [
+		(f.thread, first, 0),
+		(f.thread, first, 1),
+		// Only the event stream is new. That must not make this Run the producer.
+		(other, later, 1),
+	] {
+		let mut tx = f.store.pool.begin(&scope).await.unwrap();
+		let ((), statements) = recorded(deliver(
+			&mut *tx,
+			thread,
+			"message",
+			message.id,
+			Some(producer),
+			f.run,
+		))
+		.await;
+		assert_eq!(
+			statements
+				.iter()
+				.filter(|sql| sql.contains("SELECT") && sql.contains("authorization_publications"))
+				.count(),
+			reads,
+			"{statements:#?}"
+		);
+		tx.commit().await.unwrap();
+	}
+
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	let original = run_inputs::ledger(&mut *tx, first).await.unwrap();
+	let republisher = run_inputs::ledger(&mut *tx, later).await.unwrap();
+	let stream = Content::new(ContentKind::WorkspaceEvents, other);
+	assert!(original.outputs.contains(&message));
+	assert!(!republisher.outputs.contains(&message));
+	assert!(
+		run_inputs::published(&mut *tx, stream)
+			.await
+			.unwrap()
+			.is_some()
+	);
+	tx.commit().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_delivered_message_event_is_visible_but_an_unaddressed_one_is_not(
 	#[future] database: DatabaseFixture,
 ) {
@@ -1086,6 +1140,75 @@ async fn running_targets(fixture: &Fixture) -> (Uuid, Uuid) {
 		.bind(preview).bind(fixture.run).bind(now).bind(now + chrono::Duration::hours(2))
 		.execute(driver).await.unwrap();
 	(operation, preview)
+}
+
+#[rstest]
+#[tokio::test]
+async fn preview_targets_use_one_read_and_keep_legacy_previews_last(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::execution::capabilities::models::{CoreLivePreviews, LivePreviewState};
+	use reinhardt::db::orm::Model;
+
+	let fixture = fixture(database.await, 1).await;
+	let stale_run = finished_run(&fixture).await;
+	let starting_run = finished_run(&fixture).await;
+	let [stale, running] = [Uuid::new_v4(), Uuid::new_v4()];
+	let now = chrono::Utc::now();
+	let mut tx = fixture._database.begin_fixture().await;
+	for (id, run, state, reason) in [
+		(stale, stale_run, LivePreviewState::Stale, None),
+		(
+			Uuid::new_v4(),
+			fixture.run,
+			LivePreviewState::Stopped,
+			Some("replaced"),
+		),
+		(running, fixture.run, LivePreviewState::Running, None),
+		(
+			Uuid::new_v4(),
+			starting_run,
+			LivePreviewState::Starting,
+			None,
+		),
+	] {
+		let row = CoreLivePreviews::build()
+			.id(id)
+			.tenant("acme".to_owned())
+			.run(run)
+			.port(3000)
+			.state(state)
+			.stop_reason(reason.map(str::to_owned))
+			.idle_seconds(900)
+			.absolute_seconds(7200)
+			.started_at(now)
+			.last_request_at(now)
+			.expires_at(now + chrono::Duration::hours(2))
+			.pod_host(None)
+			.termination_confirmed(reason.is_some())
+			.unconfirmed_since(None)
+			.updated_at(now)
+			.finish();
+		CoreLivePreviews::objects()
+			.insert_with_executor(&mut *tx, &row)
+			.await
+			.unwrap();
+	}
+	tx.commit().await.unwrap();
+	let repository = fixture.read_repository();
+	let (targets, statements) =
+		recorded(test_root(async |outside| repository.targets(outside).await)).await;
+	assert_eq!(
+		targets.unwrap(),
+		[Target::LivePreview(running), Target::LivePreview(stale)]
+	);
+	assert_eq!(
+		statements
+			.iter()
+			.filter(|s| s.contains("core_live_previews"))
+			.count(),
+		1
+	);
 }
 
 async fn operation_state(fixture: &Fixture, id: Uuid) -> (String, Value) {
@@ -4393,6 +4516,69 @@ async fn conductor_that_read_a_members_notice(fixture: &Fixture) -> (Uuid, Uuid)
 	(member, publication)
 }
 
+/// Neither contributor owns the system's combined notice. A read missing from
+/// either contributor's ledger must stop the receiver's walk.
+#[rstest]
+#[tokio::test]
+async fn combined_notice_walks_each_contributor(#[future] database: DatabaseFixture) {
+	use crate::apps::workspaces::models::{Message as MessageRow, NewMessage, Publisher};
+	use aidash_domain::{agent_result::NoticeText, provenance::Audience};
+	let fixture = fixture(database.await, 1).await;
+	let authors = [finished_run(&fixture).await, finished_run(&fixture).await];
+	let mut tx = fixture.store.pool.begin(&acme_scope()).await.unwrap();
+	let texts = [NoticeText::unrecorded("wave").with_producers([authors[0]])];
+	let message = MessageRow::publish_message(
+		&mut *tx,
+		NewMessage {
+			thread: fixture.thread,
+			sender: "system",
+			content: &texts[0].render(),
+			key: None,
+			publisher: Publisher::notice(&texts, Some(authors[1])),
+			cause: None,
+		},
+		Audience::Run(fixture.run),
+	)
+	.await
+	.unwrap();
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		&mut *tx,
+		fixture.run,
+		fixture.thread,
+		&[("message".to_owned(), message.id)],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert!(
+		fixture
+			.access()
+			.await
+			.run_reads_visible(fixture.run)
+			.await
+			.unwrap()
+	);
+	for author in authors {
+		let missing = Uuid::new_v4();
+		sqlx::query("INSERT INTO authorization_run_reads (run_id,tenant,thread_id,resource_kind,resource_id) VALUES ($1,'acme',$2,'message',$3)")
+			.bind(author).bind(fixture.thread).bind(missing).execute(fixture.driver()).await.unwrap();
+		assert!(
+			!fixture
+				.access()
+				.await
+				.run_reads_visible(fixture.run)
+				.await
+				.unwrap()
+		);
+		sqlx::query("DELETE FROM authorization_run_reads WHERE run_id=$1 AND resource_id=$2")
+			.bind(author)
+			.bind(missing)
+			.execute(fixture.driver())
+			.await
+			.unwrap();
+	}
+}
+
 /// Before any Run records a read of a combined notice, direct message visibility
 /// (`message_visible` via uncached `Reads`, batched `prepare_outputs`, and cached
 /// `prepare_state_messages` / `state_producers`) must still walk every contributor
@@ -4621,6 +4807,33 @@ async fn a_deleted_read_fails_the_step_and_a_denied_one_pauses_it_each_naming_it
 	assert_eq!(
 		removed,
 		RunRefusal::Removed {
+			check: "message read".into()
+		}
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_read_the_policy_denies_pauses_the_step_naming_its_check(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::authorization::guard::RunRefusal;
+	// Arrange
+	let fixture = fixture(database.await, 0).await;
+	fixture
+		.set_policy(1, Some(("reader", "message.read")))
+		.await;
+
+	// Act
+	let (visible, mut access) = walk_as(&fixture, fixture.run, fixture.run).await;
+	let refusal = access.run_refusal().unwrap();
+	access.finish(Ok(())).await.unwrap();
+
+	// Assert: a change of the policy lifts it, so the Run pauses for a person.
+	assert!(!visible);
+	assert_eq!(
+		refusal,
+		RunRefusal::Authority {
 			check: "message read".into()
 		}
 	);
@@ -5343,6 +5556,65 @@ async fn a_members_read_of_a_publication_is_checked_against_the_member_not_the_l
 	access.finish(Ok(())).await.unwrap();
 }
 
+/// #1640: these are the two hot lookups beneath the Task and Run detail
+/// endpoints. Exercise the production adapter in a non-dashboard read walk.
+#[rstest]
+#[tokio::test]
+async fn one_walk_batches_exchange_delivery_and_repeated_run_metadata(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::authorization::visibility::provenance::ReadProvenanceScope as _;
+	let f = fixture(database.await, 32).await;
+	let mut access = f.access().await;
+	access.read_lookups.start_walk("fixture".into());
+	access.walking_run = Some(f.run);
+	let mut sources = crate::bootstrap::run_visibility_scope(&mut access)
+		.sources(f.run)
+		.await
+		.unwrap();
+	let wrong_thread = Uuid::new_v4();
+	sources.push((f.thread, "run".into(), f.run));
+	sources.push((wrong_thread, "run".into(), f.run));
+	let (count, statements) = recorded(async {
+		access.prepare_walk_sources(&sources).await.unwrap();
+		let mut count = 0;
+		for (thread, kind, id) in &sources {
+			if kind != "message" {
+				continue;
+			}
+			let _message = crate::bootstrap::run_visibility_scope(&mut access)
+				.source_message(*id, *thread)
+				.await
+				.unwrap()
+				.unwrap();
+			let mut scope = crate::bootstrap::run_visibility_scope(&mut access);
+			assert_eq!(
+				scope.source_run(f.run, f.thread).await.unwrap().unwrap().id,
+				f.run
+			);
+			assert!(
+				scope
+					.source_run(f.run, wrong_thread)
+					.await
+					.unwrap()
+					.is_none()
+			);
+			count += 1;
+		}
+		count
+	})
+	.await;
+	assert_eq!(count, 33);
+	access.read_lookups.end_walk(true);
+	access.finish(Ok(())).await.unwrap();
+	assert!(!statements.is_empty(), "statement recorder is active");
+	assert!(
+		statements.len() <= 12,
+		"{} statements for {count} messages",
+		statements.len()
+	);
+}
+
 #[path = "read_recheck_tests/memory_lookup.rs"]
 mod memory_lookup;
 
@@ -5443,6 +5715,44 @@ async fn drive_history(fixture: &Fixture, count: usize) -> Vec<Uuid> {
 
 #[rstest]
 #[tokio::test]
+async fn a_worker_rechecks_360_drive_entries_with_one_administrator_denial(
+	#[future] database: DatabaseFixture,
+) {
+	let fixture = fixture(database.await, 0).await;
+	fixture
+		.set_policy(1, Some(("reader", "node.administer")))
+		.await;
+	drive_history(&fixture, 360).await;
+	let mut access = fixture.access().await;
+	access.worker();
+	access.read_run = Some(fixture.run);
+	access.durable_audit = true;
+	let (result, statements) = recorded(access.recheck_run_reads(fixture.run)).await;
+	result.unwrap();
+
+	// Inspect from another connection before the authority transaction ends.
+	assert_eq!(
+		fixture
+			.rows("action = 'node.administer' AND subject = 'reader'")
+			.await,
+		1
+	);
+	assert_eq!(
+		fixture
+			.rows("action = 'node.use' AND subject = 'reader' AND coalesced")
+			.await,
+		1
+	);
+	let fetches = statements
+		.iter()
+		.filter(|sql| sql.contains("drive_entries"))
+		.count();
+	assert_eq!(fetches, 1, "batch the manifest, including each file's path");
+	access.finish(Ok(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn drive_rechecks_drop_access_after_a_policy_change_and_after_savepoint_rollback(
 	#[future] database: DatabaseFixture,
 ) {
@@ -5527,6 +5837,98 @@ impl Fixture {
 			.filter(|row| row.get("counts").is_some())
 			.collect()
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn auxiliary_counts_follow_the_cursor_across_two_rechecks_and_an_effect(
+	#[future] database: DatabaseFixture,
+) {
+	let fixture = fixture(database.await, 0).await;
+	fixture
+		.set_policy(1, Some(("reader", "node.administer")))
+		.await;
+	drive_history(&fixture, 360).await;
+	let mut access = fixture.worker_access().await;
+	let after_first = audit_worker_step(async {
+		let (result, statements) = recorded(access.recheck_run_reads(fixture.run)).await;
+		result?;
+		assert_eq!(
+			statements
+				.iter()
+				.filter(|s| s.contains("pg_advisory_xact_lock") && s.contains("hashtext"))
+				.count(),
+			2,
+			"one first denial and one delta including all new allows: {statements:#?}"
+		);
+		let page = fixture.counted(0).await;
+		assert_eq!(page.len(), 2);
+		assert_eq!(page[0]["kind"], "auxiliary_denial");
+		assert_eq!(page[0]["decision"]["reason"], "explicit_deny");
+		assert_eq!(page[0]["counts"]["evaluations"], 1);
+		assert_eq!(page[0]["counts"]["reuses"], 0);
+		let first = page[0]["sequence"].as_i64().unwrap();
+		assert_eq!(page[1]["kind"], "auxiliary_increment");
+		assert_eq!(page[1]["counts"]["decision_sequence"], first);
+		assert_eq!(page[1]["counts"]["evaluations"], 0);
+		assert_eq!(page[1]["counts"]["reuses"], 359);
+		assert_eq!(page[1]["counts"]["complete"], false);
+		assert!(page[1].get("decision").is_none());
+		let tool = access.resource("tool", "search", json!({}));
+		access.require(&tool, "tool.invoke").await?;
+		access.recheck_run_reads(fixture.run).await?;
+		let next = fixture.counted(page[1]["sequence"].as_i64().unwrap()).await;
+		assert_eq!(next.len(), 1);
+		assert_eq!(next[0]["counts"]["evaluations"], 1);
+		assert_eq!(next[0]["counts"]["reuses"], 359);
+		assert_eq!(next[0]["counts"]["total_evaluations"], 2);
+		assert_eq!(next[0]["counts"]["total_reuses"], 718);
+		assert_eq!(next[0]["counts"]["complete"], false);
+		access.finish(Ok(first)).await
+	})
+	.await
+	.unwrap();
+
+	// A client that advanced its cursor before the first delta must also see
+	// the final marker. Exercise mixed pages of size one, including allows.
+	let mut cursor = after_first;
+	let mut updates = vec![];
+	while let Some(row) = fixture.decisions_with_counts(cursor, 1).await.pop() {
+		let sequence = row["sequence"].as_i64().unwrap();
+		assert!(sequence > cursor);
+		cursor = sequence;
+		if row.get("counts").is_some() {
+			assert_eq!(row["counts"]["decision_sequence"], after_first);
+			assert!(row.get("decision").is_none());
+			updates.push(row);
+		}
+	}
+	assert_eq!(updates.len(), 3);
+	assert_eq!(updates[2]["counts"]["complete"], true);
+	assert_eq!(updates[2]["counts"]["total_reuses"], 718);
+	assert_eq!(updates[2]["counts"]["reuses"], 0);
+	assert_eq!(updates[2]["counts"]["total_evaluations"], 2);
+	let legacy = test_root(async |outside| {
+		Authorization {
+			pool: fixture.store.pool.clone(),
+		}
+		.decisions(outside, "acme", 0, 200)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		legacy
+			.iter()
+			.filter(|r| r["action"] == "node.administer")
+			.count(),
+		1
+	);
+	assert!(
+		legacy
+			.iter()
+			.all(|r| r.get("counts").is_none() && r["decision"]["allowed"].is_boolean())
+	);
 }
 
 #[rstest]
@@ -5682,6 +6084,76 @@ async fn auxiliary_receipts_survive_a_lost_reply_and_reject_changed_or_skipped_d
 	assert_eq!(history.last().unwrap()["counts"]["total_reuses"], 7);
 	assert_eq!(fixture.rows("action = 'node.administer'").await, 1);
 	access.finish(Ok(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn same_node_refusals_and_revoked_run_stops_never_enter_the_auxiliary_group(
+	#[future] database: DatabaseFixture,
+) {
+	let fixture = fixture(database.await, 0).await;
+	fixture
+		.set_policy(1, Some(("reader", "node.administer")))
+		.await;
+	drive_history(&fixture, 3).await;
+	audit_worker_step(async {
+		let mut access = fixture.worker_access().await;
+		access.recheck_run_reads(fixture.run).await?;
+		let resource = access
+			.node_resource(&aidash_domain::nodes::NodeName::derived("acme"))
+			.await?;
+		for _ in 0..2 {
+			assert!(matches!(
+				access.require(&resource, "node.administer").await,
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied
+				))
+			));
+		}
+		assert_eq!(
+			fixture
+				.rows("action = 'node.administer' AND revision = 2")
+				.await,
+			3
+		);
+		access
+			.finish::<()>(Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			)))
+			.await
+			.unwrap_err();
+		let mut revoked = policy(Some(("reader", "node.administer")));
+		revoked["policies"][1]["actions"] = json!(["node.administer", "node.use"]);
+		fixture.replace_policy(2, revoked).await;
+		for _ in 0..2 {
+			let mut access = fixture.worker_access().await;
+			let result = access.recheck_run_reads(fixture.run).await.map(|_| ());
+			assert!(
+				access
+					.finish(result)
+					.await
+					.is_err_and(|error| error.is_forbidden())
+			);
+		}
+		Ok(())
+	})
+	.await
+	.unwrap();
+	let counts = fixture.counted(0).await;
+	assert_eq!(counts.len(), 3);
+	assert!(counts.iter().all(|row| row["revision"] == 2));
+	assert_eq!(counts[2]["counts"]["total_evaluations"], 1);
+	assert_eq!(counts[2]["counts"]["total_reuses"], 2);
+	for action in ["node.administer", "node.use"] {
+		assert_eq!(
+			fixture
+				.rows(&format!(
+					"revision = 3 AND action = '{action}' AND NOT coalesced"
+				))
+				.await,
+			2
+		);
+	}
 }
 
 #[rstest]
@@ -5985,6 +6457,72 @@ async fn plan_publishers_reuse_source_rows_but_recheck_their_own_authority(
 	next.read_lookups.plan = Some(next.new_plan_sources());
 	assert!(!next.run_reads_visible(f.run).await.unwrap());
 	next.finish(Ok(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn plan_sources_are_thread_specific_and_end_at_savepoint_rollback(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::authorization::visibility::provenance::ReadProvenanceScope as _;
+	let f = fixture(database.await, 1).await;
+	let mut access = f.access().await;
+	access.thread(f.thread).await.unwrap();
+	let wrong = Uuid::new_v4();
+	access.tx.savepoint("plan_read").await.unwrap();
+	access.read_lookups.plan = Some(access.new_plan_sources());
+	for thread in [f.thread, wrong] {
+		access.read_lookups.start_walk("plan".into());
+		access
+			.prepare_walk_sources(&[(thread, "run".into(), f.run)])
+			.await
+			.unwrap();
+		let run = crate::bootstrap::run_visibility_scope(&mut access)
+			.source_run(f.run, thread)
+			.await
+			.unwrap();
+		assert_eq!(
+			run.map(|run| run.thread_id),
+			(thread == f.thread).then_some(f.thread)
+		);
+		access.read_lookups.end_walk(true);
+	}
+	assert!(access.plan_sources().is_some());
+	// An open walk keeps its current Thread set. The next walk must see
+	// a sibling created in the same apply, until the savepoint rolls back.
+	let before = access.tx.run_threads("acme", f.run).await.unwrap();
+	assert!(!before.owned.contains(&wrong));
+	access.tx.remember_subnode(f.run, wrong);
+	assert!(!before.owned.contains(&wrong));
+	assert!(
+		access
+			.tx
+			.run_threads("acme", f.run)
+			.await
+			.unwrap()
+			.owned
+			.contains(&wrong)
+	);
+	assert_eq!(
+		access.tx.subnode_creator("acme", wrong).await.unwrap(),
+		Some(f.run)
+	);
+	access.tx.rollback_to_savepoint("plan_read").await.unwrap();
+	assert!(access.plan_sources().is_none());
+	assert!(
+		!access
+			.tx
+			.run_threads("acme", f.run)
+			.await
+			.unwrap()
+			.owned
+			.contains(&wrong)
+	);
+	assert_eq!(
+		access.tx.subnode_creator("acme", wrong).await.unwrap(),
+		None
+	);
+	access.finish(Ok(())).await.unwrap();
 }
 
 #[rstest]

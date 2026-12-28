@@ -49,6 +49,10 @@ fn on(server: &str, settings: ServerSettings) -> PluginSettings {
 	)])
 }
 
+fn names(count: usize) -> BTreeSet<String> {
+	(0..count).map(|n| format!("tool-{n}")).collect()
+}
+
 fn read_only(name: &str, schema_digest: String) -> ReadOnlyTool {
 	ReadOnlyTool {
 		name: name.to_owned(),
@@ -67,6 +71,22 @@ fn secret(name: &str, header: &str) -> ServerSecret {
 
 fn accepted(settings: PluginSettings, deferred: bool) -> bool {
 	agent(settings, deferred).validate().is_ok()
+}
+
+#[test]
+fn an_agent_without_settings_keeps_its_bytes() {
+	let stored = serde_json::to_value(agent(PluginSettings::new(), false)).unwrap();
+
+	assert!(stored.get("agent_plugin_settings").is_none());
+	let reloaded: AgentBindings = serde_json::from_value(stored.clone()).unwrap();
+	assert_eq!(serde_json::to_value(reloaded).unwrap(), stored);
+}
+
+#[test]
+fn settings_that_choose_nothing_are_not_serialized() {
+	let stored = serde_json::to_value(ServerSettings::default()).unwrap();
+
+	assert_eq!(stored, json!({}));
 }
 
 #[test]
@@ -99,6 +119,46 @@ fn settings_round_trip_through_the_definition_and_the_settings_view() {
 	assert_eq!(serde_json::to_value(&config).unwrap(), stored);
 }
 
+#[rstest]
+#[case::a_field_nobody_defined(json!({"extra": true}))]
+#[case::a_read_only_declaration_without_a_digest(json!({"read_only": [{"name": "search"}]}))]
+#[case::a_secret_without_a_name(json!({"secret": {"header": "Authorization"}}))]
+#[case::a_secret_with_a_form_nobody_defined(json!({"secret": {"name": "token", "form": "basic"}}))]
+#[case::a_read_only_declaration_with_a_field_nobody_defined(
+	json!({"read_only": [{"name": "search", "schema_digest": "x", "extra": 1}]})
+)]
+fn stored_settings_refuse_unknown_or_missing_fields(#[case] stored: Value) {
+	assert!(serde_json::from_value::<ServerSettings>(stored).is_err());
+}
+
+#[test]
+fn settings_may_narrow_expose_and_declare_read_only_tools() {
+	let settings = on(
+		REMOTE,
+		ServerSettings {
+			tools: Some(names(3)),
+			exposure: Some(BindingExposure::Deferred),
+			read_only: vec![read_only("tool-1", digest("0"))],
+			secret: None,
+		},
+	);
+
+	assert!(accepted(settings, true));
+}
+
+#[test]
+fn an_empty_allowlist_offers_nothing_and_is_accepted() {
+	let settings = on(
+		REMOTE,
+		ServerSettings {
+			tools: Some(BTreeSet::new()),
+			..Default::default()
+		},
+	);
+
+	assert!(accepted(settings, true));
+}
+
 #[test]
 fn a_plugin_that_is_not_attached_is_refused() {
 	let settings = BTreeMap::from([(
@@ -107,6 +167,16 @@ fn a_plugin_that_is_not_attached_is_refused() {
 	)]);
 
 	assert!(!accepted(settings, true));
+}
+
+#[test]
+fn a_server_the_plugin_does_not_have_is_refused() {
+	assert!(!accepted(on("missing", ServerSettings::default()), true));
+}
+
+#[test]
+fn a_server_the_plugin_skipped_is_refused() {
+	assert!(!accepted(on("legacy", ServerSettings::default()), true));
 }
 
 #[rstest]
@@ -122,6 +192,19 @@ fn only_a_remote_server_declares_read_only_tools(#[case] server: &str, #[case] o
 	);
 
 	assert_eq!(accepted(settings, true), ok);
+}
+
+#[test]
+fn a_stdio_server_may_still_narrow_its_tools() {
+	let settings = on(
+		STDIO,
+		ServerSettings {
+			tools: Some(names(1)),
+			..Default::default()
+		},
+	);
+
+	assert!(accepted(settings, true));
 }
 
 #[test]
@@ -158,6 +241,37 @@ fn a_schema_digest_is_sha256_in_lowercase_hex(#[case] schema_digest: String, #[c
 	);
 
 	assert_eq!(accepted(settings, true), ok);
+}
+
+#[test]
+fn a_server_allows_a_large_allowlist() {
+	let count = 70;
+	let settings = on(
+		REMOTE,
+		ServerSettings {
+			tools: Some(names(count)),
+			..Default::default()
+		},
+	);
+
+	assert!(accepted(settings, true));
+}
+
+#[test]
+fn a_server_allows_many_read_only_declarations() {
+	let count = 70;
+	let settings = on(
+		REMOTE,
+		ServerSettings {
+			read_only: names(count)
+				.into_iter()
+				.map(|name| read_only(&name, digest("a")))
+				.collect(),
+			..Default::default()
+		},
+	);
+
+	assert!(accepted(settings, true));
 }
 
 #[rstest]
@@ -210,6 +324,32 @@ fn exposure_needs_the_deferred_policy_like_a_binding_does(
 	assert_eq!(accepted(settings, deferred), ok);
 }
 
+#[test]
+fn a_secret_defaults_to_authorization_and_any_owner() {
+	let stored: ServerSettings =
+		serde_json::from_value(json!({"secret": {"name": "docs-token"}})).unwrap();
+
+	let secret = stored.secret.unwrap();
+	assert_eq!(secret.header, SECRET_HEADER);
+	assert_eq!(secret.owner, SecretOwner::Any);
+	assert!(secret.bearer());
+	assert_eq!(
+		serde_json::to_value(&secret).unwrap(),
+		json!({"name": "docs-token", "header": "Authorization"})
+	);
+}
+
+#[rstest]
+#[case::authorization("Authorization", true)]
+#[case::authorization_in_any_case("aUTHORIZATION", true)]
+#[case::another_header("X-Api-Key", false)]
+fn without_a_form_only_authorization_carries_the_bearer_form(
+	#[case] header: &str,
+	#[case] bearer: bool,
+) {
+	assert_eq!(secret("token", header).bearer(), bearer);
+}
+
 /// ADR 0073 (2026-10-23): the definition chooses raw or Bearer form; Authorization defaults to
 /// Bearer and other headers to raw. Bearer goes only in Authorization, which the broker can send.
 #[rstest]
@@ -236,6 +376,27 @@ fn a_form_chooses_raw_anywhere_and_bearer_only_in_authorization(
 
 	assert_eq!(accepted(settings, true), ok);
 	assert_eq!(chosen.bearer(), bearer);
+}
+
+#[test]
+fn a_chosen_form_is_written_out_and_read_back() {
+	let stored = json!({"name": "docs-token", "header": "Authorization", "form": "raw"});
+
+	let secret: ServerSecret = serde_json::from_value(stored.clone()).unwrap();
+
+	assert_eq!(secret.form, Some(SecretForm::Raw));
+	assert_eq!(serde_json::to_value(&secret).unwrap(), stored);
+}
+
+#[test]
+fn a_personal_secret_is_written_out() {
+	let mut personal = secret("token", "Authorization");
+	personal.owner = SecretOwner::Personal;
+
+	assert_eq!(
+		serde_json::to_value(&personal).unwrap(),
+		json!({"name": "token", "header": "Authorization", "owner": "personal"})
+	);
 }
 
 #[rstest]

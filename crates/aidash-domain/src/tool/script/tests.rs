@@ -23,6 +23,34 @@ fn sample_example() -> ScriptExampleTest {
 }
 
 #[rstest]
+#[case(ScriptLanguage::Python, "python")]
+#[case(ScriptLanguage::Shell, "shell")]
+#[case(ScriptLanguage::TypeScript, "typescript")]
+fn script_language_uses_snake_case_strings(#[case] language: ScriptLanguage, #[case] raw: &str) {
+	assert_eq!(language.as_str(), raw);
+	assert_eq!(ScriptLanguage::parse(raw).unwrap(), language);
+	assert_eq!(serde_json::to_value(language).unwrap(), json!(raw));
+	assert_eq!(
+		serde_json::from_value::<ScriptLanguage>(json!(raw)).unwrap(),
+		language
+	);
+}
+
+#[rstest]
+#[case(ScriptReplay::ReadOnly, "read_only", true)]
+#[case(ScriptReplay::Idempotent, "idempotent", false)]
+#[case(ScriptReplay::Unsafe, "unsafe", false)]
+fn script_replay_matches_contract_strings(
+	#[case] replay: ScriptReplay,
+	#[case] raw: &str,
+	#[case] read_only: bool,
+) {
+	assert_eq!(replay.as_str(), raw);
+	assert_eq!(replay.is_read_only(), read_only);
+	assert_eq!(serde_json::to_value(replay).unwrap(), json!(raw));
+}
+
+#[rstest]
 #[case::null(json!({"name": "one", "input": {}, "expected_output": null}), Some(json!(null)))]
 #[case::missing(json!({"name": "one", "input": {}, "expected_error": "boom"}), None)]
 fn an_example_may_expect_null(#[case] raw: Value, #[case] expected: Option<Value>) {

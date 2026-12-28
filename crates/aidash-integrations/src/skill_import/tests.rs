@@ -138,6 +138,57 @@ async fn github_mock_response(
 		.unwrap()
 }
 
+#[rstest::fixture]
+fn skills_sh_snapshot() -> (&'static str, SkillsShSnapshot) {
+	(
+		"https://skills.sh/vercel-labs/skills/find-skills",
+		SkillsShSnapshot {
+			files: vec![
+				SkillsShFile {
+					path: "SKILL.md".into(),
+					contents:
+						"---\nname: find-skills\ndescription: Find reusable skills\n---\nBody"
+							.into(),
+				},
+				SkillsShFile {
+					path: "references/catalog.md".into(),
+					contents: "Catalog fixture".into(),
+				},
+			],
+		},
+	)
+}
+
+#[rstest::fixture]
+fn github_skill_tree() -> Tree {
+	Tree {
+		truncated: false,
+		tree: vec![
+			TreeEntry {
+				path: "skills/.curated/aspnet-core/SKILL.md".into(),
+				kind: "blob".into(),
+				sha: "skill".into(),
+				mode: None,
+				size: None,
+			},
+			TreeEntry {
+				path: "skills/.curated/aspnet-core/references/stack-selection.md".into(),
+				kind: "blob".into(),
+				sha: "reference".into(),
+				mode: None,
+				size: None,
+			},
+			TreeEntry {
+				path: "skills/.curated/aspnet-core/assets/icon.png".into(),
+				kind: "blob".into(),
+				sha: "binary".into(),
+				mode: None,
+				size: None,
+			},
+		],
+	}
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn github_import_fetches_commits_tree_files_and_enforces_total_size(
@@ -295,6 +346,45 @@ fn converts_registry_snapshot_without_losing_reference_files() {
 	assert!(selected.instructions.contains("references/guide.md"));
 	assert_eq!(selected.files[0].path, "references/guide.md");
 	assert_eq!(selected.files[0].content, "Guide");
+}
+
+#[rstest::rstest]
+fn imports_skills_sh_snapshot(
+	#[from(skills_sh_snapshot)] (url, snapshot): (&str, SkillsShSnapshot),
+) {
+	let result = imported_snapshot(url, snapshot).unwrap();
+	assert!(
+		result
+			.selected
+			.unwrap()
+			.instructions
+			.contains("name: find-skills")
+	);
+}
+
+#[rstest::rstest]
+fn imports_github_skill_directory_fixture(github_skill_tree: Tree) {
+	let selected = "skills/.curated/aspnet-core/SKILL.md";
+	assert_eq!(
+		candidates(&github_skill_tree, Some(selected)),
+		vec![selected]
+	);
+	assert_eq!(
+		resource_paths(&github_skill_tree, selected).unwrap(),
+		vec![
+			"SKILL.md",
+			"assets/icon.png",
+			"references/stack-selection.md"
+		]
+	);
+	assert!(
+		github_instructions(
+			b"---\nname: aspnet-core\n---\nUse references/stack-selection.md".to_vec(),
+			selected,
+		)
+		.unwrap()
+		.contains("name: aspnet-core")
+	);
 }
 
 #[rstest::rstest]
@@ -491,4 +581,17 @@ async fn github_refusals_name_their_cause(
 	}
 	let mut response = reqwest::Response::from(response.body(body.as_bytes().to_vec()).unwrap());
 	assert_eq!(Refusal::of(&mut response).await, expected);
+}
+
+#[rstest::rstest]
+fn missing_cli_reports_the_refusal_not_a_rate_limit() {
+	let message = Refusal::Unauthorized.without_cli().to_string();
+	assert!(message.contains("GitHub refused the request"), "{message}");
+	assert!(!message.contains("rate limit"), "{message}");
+	assert!(
+		Refusal::RateLimited
+			.without_cli()
+			.to_string()
+			.contains("GITHUB_TOKEN")
+	);
 }

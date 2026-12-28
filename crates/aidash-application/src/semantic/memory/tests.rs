@@ -208,6 +208,27 @@ async fn dependency_recheck_reports_the_actual_local_cause(
 		Some(expected)
 	);
 }
+#[rstest]
+#[case::empty(false)]
+#[case::complete(true)]
+#[tokio::test]
+async fn unchanged_dependencies_remain_visible(#[case] dependency: bool) {
+	let entry = entry();
+	let mut scope = Scope::default();
+	if dependency {
+		scope.dependencies.push((entry.id, entry.revision));
+		scope.entries.push(entry);
+	}
+	assert!(reads_visible(&mut scope, Uuid::from_u128(7)).await.unwrap());
+	assert_eq!(
+		scope.calls,
+		if dependency {
+			vec!["dependencies", "entry", "read", "source", "digest"]
+		} else {
+			vec!["dependencies"]
+		}
+	);
+}
 
 #[rstest]
 #[case::deleted("deleted")]
@@ -242,6 +263,57 @@ async fn changed_dependencies_prevent_content_delivery(#[case] change: &str) {
 	if change == "revoked" {
 		assert_eq!(scope.calls, ["dependencies", "entry", "read"]);
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn corrupt_persisted_source_is_a_storage_error() {
+	let mut entry = entry();
+	entry.source = json!({"kind":"invalid"});
+	let mut scope = Scope {
+		dependencies: vec![(entry.id, entry.revision)],
+		entries: vec![entry],
+		..Default::default()
+	};
+	assert!(matches!(
+		reads_visible(&mut scope, Uuid::from_u128(7)).await,
+		Err(Error::Json(_))
+	));
+	assert_eq!(scope.calls, ["dependencies", "entry", "read"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn every_dependency_is_checked_before_content_is_visible() {
+	let first = entry();
+	let mut second = first.clone();
+	second.id = Uuid::from_u128(8);
+	second.revision = 2;
+	let mut scope = Scope {
+		dependencies: vec![(first.id, first.revision), (second.id, 1)],
+		entries: vec![first, second],
+		..Default::default()
+	};
+	assert!(!reads_visible(&mut scope, Uuid::from_u128(7)).await.unwrap());
+	assert_eq!(
+		scope.calls,
+		["dependencies", "entry", "read", "source", "digest", "entry"]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn missing_native_dependency_denies_without_policy_or_digest() {
+	let mut scope = Scope {
+		dependencies: vec![(Uuid::from_u128(999), 1)],
+		..Default::default()
+	};
+	assert!(
+		!reads_visible(&mut scope, Uuid::from_u128(10))
+			.await
+			.unwrap()
+	);
+	assert_eq!(scope.calls, vec!["dependencies", "entry"]);
 }
 
 fn attachment_entry() -> Entry {

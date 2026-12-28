@@ -179,6 +179,66 @@ async fn a_401_challenge_points_at_the_protected_resource_metadata() {
 }
 
 #[tokio::test]
+async fn a_401_without_a_challenge_falls_back_to_the_path_well_known() {
+	let (base, listener) = bind().await;
+	let app = Router::new()
+		.route("/mcp/server", post(|| async { StatusCode::UNAUTHORIZED }))
+		.route(
+			"/.well-known/oauth-protected-resource/mcp/server",
+			get({
+				let base = base.clone();
+				move || async move { Json(prm(&format!("{base}/mcp/server"))) }
+			}),
+		);
+	let _server = serve(listener, app);
+	let metadata = McpOAuth::for_test()
+		.unwrap()
+		.protected_resource(&format!("{base}/mcp/server"))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(metadata.resource, format!("{base}/mcp/server"));
+}
+
+#[tokio::test]
+async fn a_401_without_a_challenge_falls_back_to_the_origin_well_known() {
+	let (base, listener) = bind().await;
+	let app = Router::new()
+		.route("/mcp/server", post(|| async { StatusCode::UNAUTHORIZED }))
+		.route(
+			"/.well-known/oauth-protected-resource",
+			get({
+				let base = base.clone();
+				move || async move { Json(prm(&format!("{base}/mcp/server"))) }
+			}),
+		);
+	let _server = serve(listener, app);
+	let metadata = McpOAuth::for_test()
+		.unwrap()
+		.protected_resource(&format!("{base}/mcp/server"))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(metadata.resource, format!("{base}/mcp/server"));
+}
+
+#[tokio::test]
+async fn a_server_that_initializes_without_a_token_needs_no_oauth() {
+	let (base, listener) = bind().await;
+	let app = Router::new().route(
+		"/mcp",
+		post(|| async { Json(json!({"jsonrpc": "2.0", "id": 1, "result": {}})) }),
+	);
+	let _server = serve(listener, app);
+	let metadata = McpOAuth::for_test()
+		.unwrap()
+		.protected_resource(&format!("{base}/mcp"))
+		.await
+		.unwrap();
+	assert!(metadata.is_none());
+}
+
+#[tokio::test]
 async fn a_metadata_document_for_another_resource_is_refused() {
 	let (base, listener) = bind().await;
 	let app = Router::new()
@@ -247,6 +307,48 @@ async fn rfc8414_path_insertion_is_used_for_an_issuer_with_a_path() {
 		*seen.lock().unwrap(),
 		vec!["/.well-known/oauth-authorization-server/tenant1".to_owned()]
 	);
+}
+
+#[tokio::test]
+async fn openid_discovery_is_the_fallback() {
+	let (base, listener) = bind().await;
+	let issuer = format!("{base}/tenant1");
+	let app = Router::new().route(
+		"/tenant1/.well-known/openid-configuration",
+		get({
+			let base = base.clone();
+			let issuer = issuer.clone();
+			move || async move { Json(authorization_document(&base, &issuer, true)) }
+		}),
+	);
+	let _server = serve(listener, app);
+	let server = McpOAuth::for_test()
+		.unwrap()
+		.authorization_server(&issuer)
+		.await
+		.unwrap();
+	assert_eq!(server.issuer, issuer);
+}
+
+#[tokio::test]
+async fn another_issuer_is_refused() {
+	let (base, listener) = bind().await;
+	let app = Router::new().route(
+		"/.well-known/oauth-authorization-server",
+		get({
+			let base = base.clone();
+			let other = format!("{base}/other");
+			move || async move { Json(authorization_document(&base, &other, true)) }
+		}),
+	);
+	let _server = serve(listener, app);
+	let error = McpOAuth::for_test()
+		.unwrap()
+		.authorization_server(&base)
+		.await
+		.err()
+		.expect("metadata must be refused");
+	assert!(matches!(error, Error::Invalid(_)));
 }
 
 #[tokio::test]
@@ -394,6 +496,48 @@ async fn an_exchange_sends_the_resource_verifier_and_client_secret() {
 	assert_eq!(form["client_secret"], "secret-canary");
 }
 
+#[rstest::rstest]
+#[case::discovered(false)]
+#[case::configured(true)]
+#[tokio::test]
+async fn a_public_client_sends_only_its_client_id(#[case] configured: bool) {
+	let (base, listener) = bind().await;
+	let seen = Arc::new(Mutex::new(Seen::default()));
+	let app = Router::new().route(
+		"/token",
+		post({
+			let seen = seen.clone();
+			move |Form(form): Form<BTreeMap<String, String>>| {
+				let seen = seen.clone();
+				async move {
+					seen.lock().unwrap().token_forms.push(form);
+					Json(json!({"access_token": "access-canary"}))
+				}
+			}
+		}),
+	);
+	let _server = serve(listener, app);
+	let redirect = Url::parse("https://app.example/auth/connections/callback").unwrap();
+	let mut server = discovered(&base);
+	server.configured = configured;
+	McpOAuth::for_test()
+		.unwrap()
+		.exchange(
+			&server,
+			&client(None),
+			"code-canary",
+			&verifier(),
+			&redirect,
+			"https://mcp.example.com/mcp",
+		)
+		.await
+		.unwrap();
+	let form = &seen.lock().unwrap().token_forms[0];
+	assert_eq!(form.contains_key("resource"), !configured);
+	assert_eq!(form["client_id"], "client-1");
+	assert!(!form.contains_key("client_secret"));
+}
+
 #[tokio::test]
 async fn invalid_grant_ends_the_grant() {
 	let (base, listener) = bind().await;
@@ -417,6 +561,48 @@ async fn invalid_grant_ends_the_grant() {
 		)
 		.await;
 	assert!(matches!(result, Err(RefreshFailure::Terminal)));
+}
+
+#[tokio::test]
+async fn a_server_error_keeps_the_tokens() {
+	let (base, listener) = bind().await;
+	let app = Router::new().route(
+		"/token",
+		post(|| async {
+			(
+				StatusCode::SERVICE_UNAVAILABLE,
+				Json(json!({"error": "temporarily_unavailable"})),
+			)
+		}),
+	);
+	let _server = serve(listener, app);
+	let result = McpOAuth::for_test()
+		.unwrap()
+		.refresh(
+			&discovered(&base),
+			&client(None),
+			&SecretString::from("refresh-canary".to_owned()),
+			"https://mcp.example.com/mcp",
+		)
+		.await;
+	assert!(matches!(result, Err(RefreshFailure::Unavailable(_))));
+}
+
+#[tokio::test]
+async fn an_unparsable_refresh_reply_is_ambiguous() {
+	let (base, listener) = bind().await;
+	let app = Router::new().route("/token", post(|| async { "not a token response" }));
+	let _server = serve(listener, app);
+	let result = McpOAuth::for_test()
+		.unwrap()
+		.refresh(
+			&discovered(&base),
+			&client(None),
+			&SecretString::from("refresh-canary".to_owned()),
+			"https://mcp.example.com/mcp",
+		)
+		.await;
+	assert!(matches!(result, Err(RefreshFailure::Ambiguous(_))));
 }
 
 #[tokio::test]
@@ -461,6 +647,44 @@ async fn revocation_posts_the_token() {
 		.revoke(&without, &client(None), &verifier())
 		.await
 		.unwrap();
+}
+
+#[tokio::test]
+async fn an_oversized_metadata_body_is_refused() {
+	let (base, listener) = bind().await;
+	let app = Router::new()
+		.route(
+			"/mcp",
+			post({
+				let base = base.clone();
+				move || async move {
+					bearer(&format!(
+						"Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\""
+					))
+				}
+			}),
+		)
+		.route(
+			"/.well-known/oauth-protected-resource",
+			get({
+				let base = base.clone();
+				move || async move {
+					Json(json!({
+						"resource": format!("{base}/mcp"),
+						"authorization_servers": ["https://auth.example.com"],
+						"scopes_supported": ["x".repeat(70 * 1024)],
+					}))
+				}
+			}),
+		);
+	let _server = serve(listener, app);
+	let error = McpOAuth::for_test()
+		.unwrap()
+		.protected_resource(&format!("{base}/mcp"))
+		.await
+		.err()
+		.expect("metadata must be refused");
+	assert!(matches!(error, Error::Upstream(message) if message.to_string().contains("64 KiB")));
 }
 
 #[tokio::test]
@@ -585,6 +809,21 @@ async fn token_operations_refuse_endpoints_with_inline_credentials() {
 		adapter.revoke(&server, &client(None), &verifier()).await,
 		Err(Error::Invalid(_))
 	));
+}
+
+#[tokio::test]
+async fn initialize_preserves_the_configured_resource_path() {
+	let (base, listener) = bind().await;
+	let app = Router::new().route("/mcp/", post(|| async { StatusCode::OK }));
+	let _server = serve(listener, app);
+	assert!(
+		McpOAuth::for_test()
+			.unwrap()
+			.protected_resource(&format!("{base}/mcp/"))
+			.await
+			.unwrap()
+			.is_none()
+	);
 }
 
 #[tokio::test]

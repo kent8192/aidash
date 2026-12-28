@@ -83,6 +83,41 @@ fn fixture() -> Scope {
 }
 
 #[rstest]
+#[tokio::test]
+async fn all_remote_grants_are_authorized_before_loading_or_reading_local_producers() {
+	let mut scope = fixture();
+	let thread = Uuid::from_u128(5);
+	let id = Uuid::from_u128(6);
+	assert!(
+		output_visible(&mut scope, thread, "artifact", id)
+			.await
+			.unwrap()
+	);
+	assert_eq!(
+		scope.scopes,
+		vec![
+			(thread, "artifact".into(), id),
+			(thread, "artifact".into(), id)
+		]
+	);
+	assert_eq!(
+		scope.calls,
+		vec![
+			"grants".into(),
+			"grant".into(),
+			format!("grant:{}", Uuid::from_u128(1)),
+			"grant".into(),
+			format!("grant:{}", Uuid::from_u128(2)),
+			"producers".into(),
+			"producer".into(),
+			format!("producer:{}", Uuid::from_u128(3)),
+			"producer".into(),
+			format!("producer:{}", Uuid::from_u128(4))
+		]
+	);
+}
+
+#[rstest]
 #[case(1)]
 #[case(2)]
 #[tokio::test]
@@ -103,6 +138,32 @@ async fn denied_remote_grants_stop_before_any_local_producer_lookup(#[case] deni
 	assert_eq!(
 		scope.calls.iter().filter(|c| c.as_str() == "grant").count(),
 		denied as usize
+	);
+}
+
+#[rstest]
+#[case(3)]
+#[case(4)]
+#[tokio::test]
+async fn a_denied_local_producer_hides_its_output_after_grant_checks(#[case] denied: u128) {
+	let mut scope = fixture();
+	scope.denied = Some(Uuid::from_u128(denied));
+	assert!(
+		!output_visible(&mut scope, Uuid::from_u128(5), "task", Uuid::from_u128(6))
+			.await
+			.unwrap()
+	);
+	assert_eq!(
+		scope.calls.iter().filter(|c| c.as_str() == "grant").count(),
+		2
+	);
+	assert_eq!(
+		scope
+			.calls
+			.iter()
+			.filter(|c| c.as_str() == "producer")
+			.count(),
+		(denied - 2) as usize
 	);
 }
 
@@ -130,6 +191,36 @@ async fn the_native_local_reader_checks_only_its_local_producer_journal() {
 			.count(),
 		2
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn outputs_without_provenance_members_are_readable_without_external_checks() {
+	let mut scope = Scope::default();
+	assert!(
+		output_visible(&mut scope, Uuid::from_u128(5), "task", Uuid::from_u128(6))
+			.await
+			.unwrap()
+	);
+	assert_eq!(scope.calls, vec!["grants", "producers"]);
+}
+
+#[rstest]
+#[case("grants")]
+#[case("grant")]
+#[case("producers")]
+#[case("producer")]
+#[tokio::test]
+async fn output_membership_and_read_failures_keep_their_error_identity(
+	#[case] boundary: &'static str,
+) {
+	let mut scope = fixture();
+	scope.fail = Some(boundary);
+	let error = output_visible(&mut scope, Uuid::from_u128(5), "task", Uuid::from_u128(6))
+		.await
+		.unwrap_err();
+	assert!(matches!(error,Error::Port(ref error) if error.to_string()=="output adapter fault"));
+	assert_eq!(scope.calls.last().map(String::as_str), Some(boundary));
 }
 
 #[rstest]

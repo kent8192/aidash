@@ -337,6 +337,91 @@ async fn promptly<T>(call: impl Future<Output = Reply<T>>) -> T {
 }
 
 #[tokio::test]
+async fn a_legacy_document_is_neither_absent_nor_available_for_resubmission() {
+	let root = tempfile::tempdir().unwrap();
+	let op = Uuid::new_v4();
+	let path = root.path().join(format!("{op}.json"));
+	let previous = json!({"operation_id":op,"status":"running","termination_confirmed":false});
+	// Seed legacy evidence BEFORE Controller::initialize() / admission so
+	// startup recovery is exercised against preexisting old records (#2222).
+	save(&path, &previous).unwrap();
+	let raw_before = std::fs::read(&path).unwrap();
+
+	let kube = RaceKube::default();
+	let config = json!({
+		"runtime_class": "runsc",
+		"image": "runner",
+		"resolved_image_source": "imageVolume",
+		"node_guard": {"namespace": "guard", "selector": "app=node-guard"},
+		"cpu": 2,
+		"host_tasks": 512,
+		"processes": 128,
+		"memory_bytes": 2147483648_u64,
+		"working_bytes": 4096,
+		"temporary_bytes": 4096,
+		"output_bytes": 4096,
+		"disk_limit_percent": 100,
+	});
+	let controller = Arc::new(Controller::new(
+		Arc::new(kube),
+		root.path().to_path_buf(),
+		config,
+	));
+	controller.initialize().await.unwrap();
+	assert!(controller.admitted(), "admission closed");
+	assert_eq!(std::fs::read(&path).unwrap(), raw_before);
+
+	for result in [
+		controller.document(op).await.map(|_| ()),
+		controller.cancel_document(op, None).await.map(|_| ()),
+		controller
+			.submit_document(extraction(op, b"hello", 5))
+			.await
+			.map(|_| ()),
+		controller
+			.acknowledge_document(
+				op,
+				DocumentAck {
+					result_digest: "proof".into(),
+				},
+			)
+			.await
+			.map(|_| ()),
+		controller
+			.document_output(
+				op,
+				OutputName::try_from("extracted.txt".to_owned()).unwrap(),
+				0,
+			)
+			.await
+			.map(|_| ()),
+	] {
+		assert_eq!(
+			result.unwrap_err().code(),
+			&ExecutionPodErrorCode::PodUnavailable
+		);
+	}
+	assert_eq!(std::fs::read(&path).unwrap(), raw_before);
+	assert_eq!(read(&path).unwrap(), previous);
+	assert!(
+		!controller
+			.isolated_root()
+			.join(format!("document-{op}.json"))
+			.exists()
+	);
+
+	// An unrelated new Document starts and settles normally alongside legacy evidence.
+	let fresh = Uuid::new_v4();
+	let started = controller
+		.submit_document(extraction(fresh, b"hello", 5))
+		.await
+		.unwrap();
+	assert_eq!(started.operation_id, fresh);
+	assert_eq!(started.status, "completed");
+	assert_eq!(std::fs::read(&path).unwrap(), raw_before);
+}
+
+#[tokio::test]
 async fn worker_settlement_preserves_confirmed_cancellation_receipt() {
 	let root = tempfile::tempdir().unwrap();
 	let controller = admitted(&RaceKube::default(), root.path()).await;
@@ -579,6 +664,21 @@ async fn a_full_state_volume_only_delays_how_an_operation_ends() {
 }
 
 #[tokio::test]
+async fn outputs_are_written_once_there_is_space() {
+	let root = tempfile::tempdir().unwrap();
+	let controller = admitted(&RaceKube::default(), root.path()).await;
+	let op = Uuid::new_v4();
+	let outputs = json!({"object": STANDARD.encode("text")});
+	FULL.lock().unwrap().insert(root.path().into());
+	let full = controller.save_outputs(op, &outputs).unwrap_err();
+	assert_eq!(full.code(), &ExecutionPodErrorCode::RunnerDiskFull);
+	FULL.lock().unwrap().remove(root.path());
+	controller.save_outputs(op, &outputs).unwrap();
+	let saved = controller.isolated_output_dir(op).join("object");
+	assert_eq!(fs::read(saved).unwrap(), b"text");
+}
+
+#[tokio::test]
 async fn create_intent_disk_full_cancelled_and_released_never_creates_pod() {
 	for mode in [
 		"cancel_and_ack",
@@ -740,6 +840,117 @@ async fn create_intent_disk_full_cancelled_and_released_never_creates_pod() {
 
 		server.abort();
 	}
+}
+
+#[tokio::test]
+async fn stale_settlement_after_cancel_ack_and_replacement_does_not_overwrite_replacement() {
+	let root = tempfile::tempdir().unwrap();
+	let kube = RaceKube::default();
+	let controller = admitted(&kube, root.path()).await;
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let server = tokio::spawn(
+		axum::serve(
+			listener,
+			crate::routes(controller.clone()).layer(axum::Extension(crate::listener::Access::Full)),
+		)
+		.into_future(),
+	);
+
+	let op = Uuid::new_v4();
+	let old_payload = b"old-submission-payload";
+	let mut old_job = extraction(op, old_payload, old_payload.len());
+	old_job.release_on_ack = true;
+	let old_body = serde_json::to_value(&old_job).unwrap();
+
+	// 1. Run job 1 through execution and hold its settlement at Pause::Settle.
+	let mut old_settle = Held::new(Pause::Settle, op);
+	let mut old_worker = tokio::spawn(async move {
+		http_exchange(addr, "POST", "/v2/document-jobs", Some(&old_body)).await
+	});
+	old_settle.reached(&mut old_worker).await;
+	assert_eq!(kube.executions.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+	// 2. While job 1 is paused at settlement, cancel + ACK (release_on_ack=true) removes its record.
+	let cancel_path = format!("/v2/document-jobs/{op}/cancel");
+	let ack_path = format!("/v2/document-jobs/{op}/ack");
+	let (cs, cancelled) = http_exchange(addr, "POST", &cancel_path, Some(&json!({}))).await;
+	assert_eq!(cs, 200, "{cancelled}");
+	assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
+	assert_eq!(cancelled["termination_confirmed"], true, "{cancelled}");
+	let (as_, acked) = http_exchange(
+		addr,
+		"POST",
+		&ack_path,
+		Some(&json!({"result_digest": cancelled["result_digest"]})),
+	)
+	.await;
+	assert_eq!(as_, 200, "{acked}");
+	assert!(
+		!root
+			.path()
+			.join("isolated")
+			.join(format!("document-{op}.json"))
+			.exists()
+	);
+
+	// 3. Submit replacement job 2 reusing the same operation ID, held at Pause::Verify
+	// before its own execution begins.
+	let new_payload = b"replacement-submission-payload-bytes";
+	let mut new_job = extraction(op, new_payload, new_payload.len());
+	new_job.release_on_ack = true;
+	let new_body = serde_json::to_value(&new_job).unwrap();
+	let mut new_verify = Held::new(Pause::Verify, op);
+	let mut new_worker = tokio::spawn(async move {
+		http_exchange(addr, "POST", "/v2/document-jobs", Some(&new_body)).await
+	});
+	new_verify.reached(&mut new_worker).await;
+
+	// 4. Release old job 1's settlement: it MUST detect the superseded submission_id/digest,
+	// refuse with 409 conflict, leave job 2 pending with intact staged input and zero old outputs.
+	drop(old_settle);
+	let (old_status, old_reply) = timeout(Duration::from_secs(5), old_worker)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(old_status, 409, "{old_reply}");
+
+	let job_path = format!("/v2/document-jobs/{op}");
+	let (gs, during) = http_exchange(addr, "GET", &job_path, None).await;
+	assert_eq!(gs, 200, "{during}");
+	assert_eq!(during["status"], "running", "{during}");
+	assert_eq!(during["termination_confirmed"], false, "{during}");
+	assert!(during.get("result_digest").is_none(), "{during}");
+	assert_eq!(
+		fs::read(controller.isolated_input_path(op)).unwrap(),
+		new_payload,
+		"stale settlement must not delete or corrupt replacement input"
+	);
+	assert!(
+		!controller.isolated_output_dir(op).exists()
+			|| fs::read_dir(controller.isolated_output_dir(op))
+				.unwrap()
+				.next()
+				.is_none(),
+		"stale settlement must not copy old outputs into replacement"
+	);
+
+	// 5. Release replacement job 2: it executes independently and produces its own receipt.
+	drop(new_verify);
+	let (ns, new_settled) = timeout(Duration::from_secs(5), new_worker)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(ns, 200, "{new_settled}");
+	assert_eq!(new_settled["status"], "completed", "{new_settled}");
+	assert_eq!(new_settled["termination_confirmed"], true, "{new_settled}");
+	assert_ne!(
+		new_settled["result_digest"], cancelled["result_digest"],
+		"replacement must settle with its own independent receipt"
+	);
+	assert_eq!(kube.executions.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+	server.abort();
 }
 
 #[tokio::test]

@@ -57,6 +57,66 @@ fn binding() -> (Record, ExecutionPrincipal, Description) {
 	(record, identity, description)
 }
 
+#[rstest]
+fn the_request_rides_the_description_only_when_there_is_one(
+	binding: (Record, ExecutionPrincipal, Description),
+) {
+	use crate::federation::tool_lists::{FederationToolRequest, ToolAuthorizationDetail};
+	let (_, _, mut description) = binding;
+	assert!(
+		serde_json::to_value(&description)
+			.unwrap()
+			.get("authorization_details")
+			.is_none()
+	);
+	description.authorization_details = vec![ToolAuthorizationDetail::new(
+		&FederationToolRequest::defaults(),
+	)];
+	let wire = serde_json::to_value(&description).unwrap();
+	assert_eq!(
+		wire["authorization_details"][0]["type"],
+		"aidash.federation.tools"
+	);
+	let back: Description = serde_json::from_value(wire).unwrap();
+	assert_eq!(
+		back.authorization_details,
+		description.authorization_details
+	);
+}
+
+#[rstest]
+fn identical_admission_retains_the_original_binding(
+	binding: (Record, ExecutionPrincipal, Description),
+) {
+	let (record, identity, description) = binding;
+	assert!(
+		record
+			.matches(&identity, &["mapped".into(), "agent".into()], &description)
+			.unwrap()
+	);
+	assert_eq!(record.view(&description).id, record.id);
+	assert_eq!(record.view(&description).expires_at, description.expires_at);
+}
+
+/// The Home renews the grant and its tool Request changes between describes; neither
+/// ends the admission (ADR 0139).
+#[rstest]
+fn a_renewed_grant_or_a_changed_tool_request_keeps_the_admission(
+	binding: (Record, ExecutionPrincipal, Description),
+) {
+	let (record, identity, mut description) = binding;
+	description.expires_at += chrono::Duration::hours(1);
+	description.authorization_details =
+		vec![crate::federation::tool_lists::ToolAuthorizationDetail::new(
+			&crate::federation::tool_lists::FederationToolRequest::defaults(),
+		)];
+	assert!(
+		record
+			.matches(&identity, &["mapped".into(), "agent".into()], &description)
+			.unwrap()
+	);
+}
+
 /// The admission keeps the Request the Home last described, widened or narrowed, so checks that
 /// hold no Home connection read it (ADR 0139, decision 12); nothing else it pinned moves.
 #[rstest]
@@ -141,6 +201,79 @@ fn a_replayed_id_cannot_change_authority(
 		!record
 			.matches(&identity, &["mapped".into(), "agent".into()], &description)
 			.unwrap()
+	);
+}
+
+#[rstest]
+#[case(RemoteExecutionControl::Pause, "pause")]
+#[case(RemoteExecutionControl::Resume, "resume")]
+#[case(RemoteExecutionControl::Cancel, "cancel")]
+fn peer_controls_keep_the_wire_spelling(
+	#[case] action: RemoteExecutionControl,
+	#[case] expected: &str,
+) {
+	assert_eq!(serde_json::to_value(action).unwrap(), json!(expected));
+}
+
+#[rstest]
+fn peer_phase_and_inactive_control_keep_the_protocol_spelling() {
+	assert_eq!(
+		serde_json::to_value(RemoteExecutionPhase::from(crate::RunPhase::ToolCall)).unwrap(),
+		json!("TOOL_CALL")
+	);
+	assert_eq!(
+		serde_json::to_value(RemoteExecutionControlState::Inactive).unwrap(),
+		json!("INACTIVE")
+	);
+}
+
+#[rstest]
+fn activation_carries_a_context_pause_reason_only_when_present() {
+	let mut activation = Activation {
+		grant_id: Uuid::from_u128(1),
+		admission_id: Uuid::from_u128(2),
+		run_id: Uuid::from_u128(2),
+		phase: RemoteExecutionPhase::Thinking,
+		control: RemoteExecutionControlState::Paused,
+		causes: Default::default(),
+		semantic_reason: None,
+		context_reason: None,
+		summary_exhaustion: None,
+		declinable_call: None,
+		wait_resolver: None,
+		intervention: None,
+	};
+	assert!(activation.requires_attention());
+	activation.phase = RemoteExecutionPhase::Completed;
+	assert!(!activation.requires_attention());
+	activation.phase = RemoteExecutionPhase::Thinking;
+	activation.control = RemoteExecutionControlState::Cancelled;
+	assert!(!activation.requires_attention());
+	activation.control = RemoteExecutionControlState::Paused;
+	// Peers without the field keep their exact wire shape.
+	let legacy = serde_json::to_value(&activation).unwrap();
+	assert!(legacy.get("context_reason").is_none());
+	assert!(legacy.get("summary_exhaustion").is_none());
+	assert!(
+		serde_json::from_value::<Activation>(legacy.clone())
+			.unwrap()
+			.context_reason
+			.is_none()
+	);
+	assert!(
+		serde_json::from_value::<Activation>(legacy)
+			.unwrap()
+			.summary_exhaustion
+			.is_none()
+	);
+	activation.context_reason = Some(crate::context::recovery::Failure::SummaryInvalid);
+	let paused = serde_json::to_value(&activation).unwrap();
+	assert_eq!(paused["context_reason"], json!("summary_invalid"));
+	assert_eq!(
+		serde_json::from_value::<Activation>(paused)
+			.unwrap()
+			.context_reason,
+		Some(crate::context::recovery::Failure::SummaryInvalid)
 	);
 }
 
@@ -249,6 +382,54 @@ fn a_receiver_never_serves_its_home_for_an_ended_run(
 	));
 }
 
+#[rstest]
+fn recompact_control_serializes_with_pause_id_and_maps_to_resume() {
+	let pause_id = Uuid::from_u128(42);
+	let action = RemoteExecutionControl::Recompact { pause_id };
+	let wire = serde_json::to_value(&action).unwrap();
+	assert_eq!(wire, json!({"recompact": {"pause_id": pause_id}}));
+	let decoded: RemoteExecutionControl = serde_json::from_value(wire).unwrap();
+	assert!(matches!(
+		decoded,
+		RemoteExecutionControl::Recompact { pause_id: parsed } if parsed == pause_id
+	));
+	assert_eq!(decoded.action(), crate::RunControlAction::Resume);
+}
+
+#[rstest]
+fn activation_carries_summary_exhaustion_alongside_context_reason() {
+	let pause_id = Uuid::from_u128(77);
+	let exhaustion: crate::context::recovery::SummaryExhaustion = serde_json::from_value(json!({
+		"pause_id": pause_id,
+		"scope": "until_accepted",
+		"used": 8,
+		"limit": 8,
+		"last_reduction_tokens": 1200,
+		"needed_tokens": 4500
+	}))
+	.unwrap();
+	let activation = Activation {
+		grant_id: Uuid::from_u128(1),
+		admission_id: Uuid::from_u128(2),
+		run_id: Uuid::from_u128(2),
+		phase: RemoteExecutionPhase::Thinking,
+		control: RemoteExecutionControlState::Paused,
+		causes: Default::default(),
+		semantic_reason: None,
+		context_reason: Some(crate::context::recovery::Failure::SummaryAllowanceExhausted),
+		summary_exhaustion: Some(exhaustion),
+		declinable_call: None,
+		wait_resolver: None,
+		intervention: None,
+	};
+	let wire = serde_json::to_value(&activation).unwrap();
+	assert_eq!(wire["context_reason"], json!("summary_allowance_exhausted"));
+	assert_eq!(wire["summary_exhaustion"]["pause_id"], json!(pause_id));
+	assert_eq!(wire["summary_exhaustion"]["scope"], json!("until_accepted"));
+	let decoded: Activation = serde_json::from_value(wire).unwrap();
+	assert_eq!(decoded.summary_exhaustion, Some(exhaustion));
+}
+
 #[test]
 fn a_receiver_safety_stop_cannot_be_replaced_or_lifted_from_home() {
 	for action in [
@@ -282,6 +463,19 @@ fn legacy_activation(phase: &str, control: &str) -> Activation {
 	"run_id": Uuid::from_u128(2), "phase": phase, "control": control
 	}))
 	.unwrap()
+}
+
+#[test]
+fn legacy_suspensions_have_no_known_progress_owner() {
+	for run in [
+		legacy_activation("THINKING", "PAUSED"),
+		legacy_activation("WAITING", "ACTIVE"),
+	] {
+		assert_eq!(run.activity(), RemoteActivity::SuspendedLegacyPeer);
+		assert_eq!(run.progress_owner(), ProgressOwner::RemoteUnconfirmed);
+		let wire = serde_json::to_value(run).unwrap();
+		assert!(wire.get("wait_resolver").is_none() && wire.get("intervention").is_none());
+	}
 }
 
 #[test]
@@ -405,4 +599,28 @@ fn an_opaque_peer_reply_is_never_an_ownerless_diagnosis() {
 		)),
 		"{waits:?}"
 	);
+}
+
+#[test]
+fn a_retained_protected_stop_never_overrides_a_stronger_resolver() {
+	use crate::intervention::Kind;
+	for resolver in [
+		WaitResolverSummary::TenantDeletion,
+		WaitResolverSummary::CardSettle,
+		WaitResolverSummary::Intervention {
+			intervention: Kind::BudgetStop,
+		},
+	] {
+		let mut run = legacy_activation("THINKING", "PAUSED");
+		run.wait_resolver = Some(resolver.clone());
+		run.intervention = Some(Kind::SafetyStop.summary(Uuid::from_u128(3), true));
+		assert_eq!(run.activity(), RemoteActivity::Suspended(resolver.clone()));
+		assert_eq!(run.progress_owner(), ProgressOwner::Resolver(resolver));
+	}
+	let mut run = legacy_activation("THINKING", "PAUSED");
+	run.wait_resolver = Some(WaitResolverSummary::Intervention {
+		intervention: Kind::SafetyStop,
+	});
+	run.intervention = Some(Kind::SafetyStop.summary(Uuid::from_u128(3), true));
+	assert_eq!(run.progress_owner(), ProgressOwner::HumanProtectedStop);
 }

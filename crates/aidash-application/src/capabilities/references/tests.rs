@@ -5,12 +5,99 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Mutex;
 
+struct Receipts {
+	rows: Vec<(Uuid, Value)>,
+	acknowledged: Mutex<Vec<Uuid>>,
+}
+#[async_trait]
+impl ReferenceRepository for Receipts {
+	fn stage_text(&self) -> Result<Box<dyn StagedText>> {
+		unreachable!()
+	}
+	async fn verified_health(&self, _outside: &mut crate::OutsideTx) -> Result<Value> {
+		unreachable!()
+	}
+	async fn snapshot(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Record> {
+		unreachable!("no active reference work")
+	}
+	async fn read_for_drive(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: Uuid,
+	) -> Result<(Limits, Record)> {
+		unreachable!("no active reference work")
+	}
+	async fn read_checked_chunk(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: &FileEntry,
+		_: u64,
+	) -> Result<Vec<u8>> {
+		unreachable!("no active reference work")
+	}
+	async fn update_checked(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: &mut Record,
+		_: Option<(Box<dyn StagedText>, u64, String)>,
+	) -> Result<()> {
+		unreachable!("no active reference work")
+	}
+	async fn active(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Vec<Uuid>> {
+		Ok(vec![])
+	}
+	async fn receipts(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+	) -> Result<Vec<(Uuid, Value)>> {
+		Ok(self.rows.clone())
+	}
+	async fn acknowledge(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<()> {
+		self.acknowledged.lock().unwrap().push(id);
+		Ok(())
+	}
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+		_: Option<Value>,
+	) -> Result<Value> {
+		Ok(json!({"acknowledged":true}))
+	}
+}
+
 async fn sweep_once(repository: &dyn ReferenceRepository) -> Result<()> {
 	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
 		async |outside| sweep(outside, repository, &mut Cursor::default()).await,
 	))
 	.await
+}
+
+/// #728: this row stopped the process, and again after each restart.
+#[tokio::test]
+async fn a_receipt_that_cannot_be_read_does_not_hold_back_the_rest_of_the_batch() {
+	// Arrange
+	let (unreadable, readable) = (Uuid::from_u128(1), Uuid::from_u128(2));
+	let repository = Receipts {
+		rows: vec![
+			(unreadable, json!({"operation_id": "not a uuid"})),
+			(
+				readable,
+				json!({"operation_id": Uuid::from_u128(3), "result_digest": "a".repeat(64)}),
+			),
+		],
+		acknowledged: Mutex::default(),
+	};
+	// Act
+	sweep_once(&repository).await.unwrap();
+	// Assert
+	assert_eq!(*repository.acknowledged.lock().unwrap(), [readable]);
 }
 
 /// A Runner whose first acknowledgement of a stopped Document job harvests
@@ -144,6 +231,23 @@ impl ReferenceRepository for Harvesting {
 		}
 		Ok(json!({"acknowledged": true}))
 	}
+}
+
+#[tokio::test]
+async fn a_receipt_changed_by_harvest_at_acknowledgement_is_refreshed_and_acknowledged() {
+	// Arrange
+	let repository = Harvesting::new(false);
+	// Act
+	sweep_once(&repository).await.unwrap();
+	// Assert
+	assert_eq!(
+		*repository.calls.lock().unwrap(),
+		[repository.ack("a"), repository.get(), repository.ack("b")]
+	);
+	assert_eq!(
+		*repository.acknowledged.lock().unwrap(),
+		[Uuid::from_u128(1)]
+	);
 }
 
 #[tokio::test]
@@ -323,6 +427,19 @@ impl UploadBytes for One {
 	}
 }
 
+/// #826: the uploader may be gone, so the Tenant's policy decides who revokes.
+#[tokio::test]
+async fn a_subject_granted_reference_delete_revokes_a_file_it_did_not_upload() {
+	// Arrange
+	let mut scope = One::new("bob", &["reference.delete"]);
+	// Act
+	revoke(&mut scope, Uuid::from_u128(7), 3).await.unwrap();
+	// Assert
+	let updated = scope.updated.unwrap();
+	assert_eq!(updated.state, "revoked");
+	assert!(updated.expires_at.is_some());
+}
+
 #[tokio::test]
 async fn a_subject_without_reference_delete_gets_not_found_for_a_file_it_did_not_upload() {
 	// Arrange
@@ -342,6 +459,31 @@ async fn a_subject_granted_only_reference_delete_cannot_read_the_file() {
 	let read = inspect(&mut scope, Uuid::from_u128(7)).await;
 	// Assert: even a read grant stops at the uploader.
 	assert!(matches!(read, Err(Error::NotFound(_))), "{read:?}");
+}
+
+#[tokio::test]
+async fn revoking_with_a_stale_revision_conflicts() {
+	let mut scope = One::new("bob", &["reference.delete"]);
+	let stale = revoke(&mut scope, Uuid::from_u128(7), 2).await;
+	assert!(matches!(stale, Err(Error::Conflict(_))), "{stale:?}");
+}
+
+#[tokio::test]
+async fn a_revoked_file_cannot_be_revoked_again() {
+	let mut scope = One::new("bob", &["reference.delete"]);
+	scope.record.state = "revoked".into();
+	let again = revoke(&mut scope, Uuid::from_u128(7), 3).await;
+	assert!(matches!(again, Err(Error::NotFound(_))), "{again:?}");
+}
+
+#[tokio::test]
+async fn the_revocation_view_needs_reference_delete_and_names_the_revision() {
+	let mut allowed = One::new("bob", &["reference.delete"]);
+	let record = revocation(&mut allowed, Uuid::from_u128(7)).await.unwrap();
+	assert_eq!((record.revision, record.state.as_str()), (3, "ready"));
+	let mut refused = One::new("bob", &["reference.read"]);
+	let refused = revocation(&mut refused, Uuid::from_u128(7)).await;
+	assert!(matches!(refused, Err(Error::NotFound(_))), "{refused:?}");
 }
 
 fn from(path: Option<&str>) -> FromUpload {
@@ -379,6 +521,56 @@ async fn a_finished_upload_becomes_a_reference_whose_bytes_are_adopted_once() {
 }
 
 #[tokio::test]
+async fn a_text_upload_is_ready_at_once_and_defaults_its_path_to_the_file_name() {
+	let mut scope = One::uploading("# 計画\n".as_bytes(), "text/plain");
+	let added = scope.take(from(None)).await.unwrap();
+	assert_eq!(added.reference.state, "ready");
+	assert_eq!(added.reference.extraction_state.as_deref(), Some("ready"));
+	assert_eq!(added.attachment.path, "plan.pdf");
+	assert_eq!(scope.reads.iter().sum::<u64>(), 182 * 1024 * 1024);
+	assert!(scope.reads.iter().all(|read| *read <= EXAMINED_PART));
+}
+
+#[tokio::test]
+async fn an_upload_is_not_taken_for_bytes_that_were_not_examined() {
+	let mut scope = One::uploading(b"%PDF-1.7", "application/pdf");
+	let refused = from_upload(&mut scope, from(None), None).await;
+	assert!(matches!(refused, Err(Error::Conflict(code)) if code == "UPLOAD_CHANGED"));
+
+	let file = to_examine(&mut scope, Uuid::from_u128(9))
+		.await
+		.unwrap()
+		.unwrap();
+	let examined = examine(&mut scope, &file).await.unwrap();
+	scope.upload.as_mut().unwrap().digest = "e".repeat(64);
+	let refused = from_upload(&mut scope, from(None), Some(examined)).await;
+	assert!(matches!(refused, Err(Error::Conflict(code)) if code == "UPLOAD_CHANGED"));
+	assert!(scope.claims.is_empty());
+}
+
+#[tokio::test]
+async fn the_same_content_returns_the_existing_reference_without_storing_it_again() {
+	let mut scope = One::uploading(b"%PDF-1.7", "application/pdf");
+	let mut existing = scope.record.clone();
+	existing.id = Uuid::from_u128(21);
+	existing.data = json!({"input": {"idempotency_key": Uuid::nil(), "name": "old.pdf",
+		"media_type": "application/pdf", "size": 1, "digest": "d".repeat(64)},
+		"uploaded_bytes": 1});
+	scope.existing = Some(existing);
+	let added = scope.take(from(Some("plan.pdf"))).await.unwrap();
+	assert!(added.reused);
+	assert_eq!(added.reference.reference_id, Uuid::from_u128(21));
+	assert_eq!(
+		scope.claims,
+		[(
+			json!({"reference_id": Uuid::from_u128(21), "reused": true}),
+			false
+		)]
+	);
+	assert!(scope.reads.is_empty(), "known content is not read again");
+}
+
+#[tokio::test]
 async fn taking_a_claimed_upload_again_answers_with_its_reference() {
 	let mut scope = One::uploading(b"%PDF-1.7", "application/pdf");
 	scope.record.data = json!({"input": {"idempotency_key": Uuid::nil(), "name": "plan.pdf",
@@ -393,4 +585,12 @@ async fn taking_a_claimed_upload_again_answers_with_its_reference() {
 	scope.upload.as_mut().unwrap().claim = Some(json!({"attachment_id": Uuid::nil()}));
 	let other = scope.take(from(None)).await;
 	assert!(matches!(other, Err(Error::Conflict(code)) if code == "UPLOAD_CLAIMED"));
+}
+
+#[tokio::test]
+async fn a_path_a_source_would_refuse_is_refused_before_the_upload_is_taken() {
+	let mut scope = One::uploading(b"notes", "text/plain");
+	let refused = scope.take(from(Some("plan/api.md.extracted.txt"))).await;
+	assert!(matches!(refused, Err(Error::Invalid(code)) if code == "INVALID_PATH"));
+	assert!(scope.claims.is_empty());
 }

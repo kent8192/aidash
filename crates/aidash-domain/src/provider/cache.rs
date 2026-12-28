@@ -886,6 +886,32 @@ mod tests {
 	}
 
 	#[rstest]
+	#[case(20_000, 6_000, 0.30)]
+	#[case(12_000, 6_000, 0.50)]
+	fn eligible_tokens_survive_an_unexpected_rewrite(
+		#[case] eligible: u64,
+		#[case] reads: u64,
+		#[case] expected: f64,
+	) {
+		let mut totals = Totals::default();
+		totals.observe(
+			Some(21_000),
+			Some(reads),
+			Some(&Evidence {
+				eligible_tokens: Some(eligible),
+				reused_tokens: Some(reads),
+				required_bytes: Some(90),
+				preserved_bytes: Some(90),
+				..Default::default()
+			}),
+			None,
+		);
+		assert_eq!(totals.reuse.report(99).rate, Some(expected));
+		assert_eq!(totals.preservation.report(100).verdict, Verdict::Pass);
+		assert_eq!(totals.hit.report(95).denominator, 21_000);
+	}
+
+	#[rstest]
 	fn observed_reads_bound_unknown_reuse_even_after_daily_rollup() {
 		let mut day = Totals::default();
 		day.observe(
@@ -928,6 +954,59 @@ mod tests {
 	}
 
 	#[rstest]
+	fn an_eligibility_limit_does_not_require_all_unread_tokens_to_be_eligible() {
+		let mut bounded = Counter::default();
+		bounded.observe_capped(None, None, Some(20_000), Some(6_000));
+		let mut pooled = Counter::default();
+		pooled.observe(Some(5_000), Some(10_000), None);
+		pooled.merge(&bounded);
+		let rate = pooled.report(99);
+		assert_eq!(rate.lower_bound, Some(5_000.0 / 30_000.0));
+		assert_eq!(rate.upper_bound, Some(11_000.0 / 16_000.0));
+		assert_eq!(rate.verdict, Verdict::Miss);
+	}
+
+	#[rstest]
+	fn missing_usage_and_missing_diagnostics_do_not_pass() {
+		let mut totals = Totals::default();
+		assert_eq!(totals.hit.report(95).verdict, Verdict::Insufficient);
+		assert_eq!(totals.hit.report(95).upper_bound, None);
+		totals.observe(
+			Some(100_000),
+			Some(95_000),
+			Some(&Evidence {
+				required_bytes: Some(9_000_000),
+				preserved_bytes: Some(8_999_999),
+				..Default::default()
+			}),
+			None,
+		);
+		totals.observe(
+			None,
+			None,
+			Some(&Evidence {
+				input_upper_bound: Some(1_000),
+				..Default::default()
+			}),
+			None,
+		);
+		assert_eq!(
+			totals.hit.report(95).lower_bound,
+			Some(95_000.0 / 101_000.0)
+		);
+		assert_eq!(totals.hit.report(95).verdict, Verdict::Insufficient);
+		assert_eq!(
+			totals.hit.report(95).upper_bound,
+			Some(96_000.0 / 101_000.0)
+		);
+		totals.observe(None, None, None, None);
+		assert_eq!(totals.hit.report(95).lower_bound, None);
+		assert_eq!(totals.hit.report(95).upper_bound, None);
+		assert_eq!(totals.preservation.report(100).verdict, Verdict::Miss);
+		assert_eq!(totals.diagnostics, 2);
+	}
+
+	#[rstest]
 	#[case::read_exceeds_input(Some(2), Some(1), None)]
 	#[case::read_exceeds_upper_bound(Some(2), None, Some(1))]
 	#[case::input_exceeds_upper_bound(Some(2), Some(2), Some(1))]
@@ -944,5 +1023,72 @@ mod tests {
 		assert_eq!(rate.unknown, 1);
 		assert_eq!(rate.lower_bound, None);
 		assert_eq!(rate.rate, None);
+	}
+
+	#[rstest]
+	#[case::too_many_attributed_reads(3)]
+	#[case::too_many_total_reads(101)]
+	fn contradictory_attribution_never_certifies_reuse(#[case] read: u64) {
+		let mut totals = Totals::default();
+		totals.observe(
+			Some(100),
+			Some(read),
+			Some(&Evidence {
+				eligible_tokens: Some(100),
+				reused_tokens: Some(100),
+				..Default::default()
+			}),
+			Some(0),
+		);
+		assert_eq!(totals.reuse.report(99).verdict, Verdict::Insufficient);
+	}
+
+	#[rstest]
+	fn zero_reads_are_observed_and_rejection_needs_proof() {
+		let mut totals = Totals::default();
+		totals.observe(Some(20), Some(0), None, None);
+		totals.observe(
+			None,
+			None,
+			Some(&Evidence {
+				pre_dispatch_rejection: true,
+				..Default::default()
+			}),
+			None,
+		);
+		assert_eq!(totals.hit.report(95).rate, Some(0.0));
+		assert_eq!(totals.attempts, 2);
+		assert_eq!(totals.pre_dispatch_rejections, 1);
+		assert_eq!(totals.reuse.report(99).verdict, Verdict::Insufficient);
+	}
+
+	#[rstest]
+	fn cache_decision_preserves_legacy_rows_and_records_optional_ttl() {
+		let legacy = serde_json::json!({
+			"resolution": "markers",
+			"breakpoints": true
+		});
+		let decoded: CacheDecision = serde_json::from_value(legacy.clone()).unwrap();
+		assert_eq!(
+			decoded,
+			CacheDecision {
+				resolution: CacheResolution::Markers,
+				breakpoints: true,
+				cache_ttl: None,
+			}
+		);
+		assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
+
+		let one_hour = CacheDecision {
+			resolution: CacheResolution::Markers,
+			breakpoints: true,
+			cache_ttl: Some(ResolvedCacheTtl::OneHour),
+		};
+		let encoded = serde_json::to_value(one_hour).unwrap();
+		assert_eq!(encoded["cache_ttl"], "1h");
+		assert_eq!(
+			serde_json::from_value::<CacheDecision>(encoded).unwrap(),
+			one_hour
+		);
 	}
 }

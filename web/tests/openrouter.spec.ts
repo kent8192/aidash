@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { test, expect, type Page } from "@playwright/test";
 import { installBearerDashboard } from "./auth-fixture";
 import {
@@ -170,6 +171,12 @@ async function openPicker(page: Page) {
 }
 
 /** Searches the picker and clicks a row; the picker stays open. */
+async function pickModel(page: Page, query: string, name: RegExp) {
+  const search = await openPicker(page);
+  await search.fill(query);
+  await page.getByRole("option", { name }).click();
+  return search;
+}
 
 const effortGroup = (page: Page) =>
   page.getByRole("radiogroup", { name: "推論強度" });
@@ -238,6 +245,123 @@ test("searches and selects a model without credential input", async ({
   await expect(dialog).not.toBeVisible();
 });
 
+test("prompt caching can be turned off for a model", async ({ page }) => {
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("名前").fill("OpenRouter test model");
+  await dialog.getByLabel("説明").fill("A model for agent execution");
+  const search = await pickModel(page, "FIXTURE", /Fixture Chat/);
+  await search.press("Escape");
+  await dialog.getByLabel("プロンプトキャッシュ").selectOption("none");
+  const submitted = page.waitForRequest(
+    (r) =>
+      new URL(r.url()).pathname === "/api/registry" && r.method() === "POST",
+  );
+  await dialog
+    .getByRole("button", { name: "エンティティを登録", exact: true })
+    .click();
+  expect((await submitted).postDataJSON().config).toMatchObject({
+    cache_mode: "none",
+    // Default writes no effort.
+    reasoning_effort: null,
+  });
+});
+
+for (const [label, wireApi] of [
+  ["Chat Completions", "chat"],
+  ["Responses API", "responses"],
+]) {
+  test(`an explicit ${label} choice is stored`, async ({ page }) => {
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("名前").fill("OpenRouter test model");
+    await dialog.getByLabel("説明").fill("A model for agent execution");
+    const search = await pickModel(page, "FIXTURE", /Fixture Chat/);
+    await search.press("Escape");
+    const select = dialog.getByLabel("Wire API");
+    await expect(select).toHaveValue("");
+    await select.selectOption({ label });
+    const submitted = page.waitForRequest(
+      (r) =>
+        new URL(r.url()).pathname === "/api/registry" && r.method() === "POST",
+    );
+    await dialog
+      .getByRole("button", { name: "エンティティを登録", exact: true })
+      .click();
+    expect((await submitted).postDataJSON().config).toMatchObject({
+      wire_api: wireApi,
+    });
+  });
+}
+
+test("requires a catalog selection and supports keyboard selection", async ({
+  page,
+}) => {
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByLabel("エンティティID")).toHaveCount(0);
+  await dialog.getByLabel("名前").fill("Model");
+  await dialog.getByLabel("説明").fill("Model description");
+  await dialog
+    .getByRole("button", { name: "エンティティを登録", exact: true })
+    .click();
+  await expect(
+    dialog.getByText("一覧からモデルを選択してください。", { exact: false }),
+  ).toBeVisible();
+  await expect(dialog.locator('[name="model_id"]')).toHaveValue("");
+  const search = await openPicker(page);
+  // Without favorites the largest vendor opens; "other" wins the tie by slug.
+  await expect(page.getByRole("tab", { name: "other" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await expect(page.getByRole("option", { name: /Other Model/ })).toBeVisible();
+  await search.press("ArrowRight");
+  await expect(page.getByRole("tab", { name: "vendor" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await expect(page.getByRole("option", { name: /Other Model/ })).toHaveCount(
+    0,
+  );
+  await search.press("ArrowLeft");
+  await search.press("ArrowLeft");
+  await expect(page.getByRole("tab", { name: "お気に入り" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await search.fill("vendor/");
+  await expect(
+    page.getByRole("option", { name: /Fixture Chat/ }),
+  ).toBeVisible();
+  await search.press("Enter");
+  await expect(search).toBeHidden();
+  await expect(dialog.locator('[name="model_id"]')).toHaveValue(
+    "vendor/fixture-model",
+  );
+});
+
+test("retries a failed model catalog request", async ({ page }) => {
+  await page.route("**/api/providers/openrouter/models", async (route) => {
+    await route.fulfill({
+      status: 502,
+      json: { error: "upstream unavailable" },
+    });
+  });
+  await page.reload();
+  await page
+    .getByRole("button", { name: "エンティティを登録", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("エンティティの種類").selectOption("model");
+  await expect(dialog.getByRole("alert")).toContainText(
+    "モデル一覧を取得できませんでした。",
+  );
+  await page.unroute("**/api/providers/openrouter/models");
+  await dialog.getByRole("button", { name: "再試行", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+  const search = await openPicker(page);
+  await search.fill("other/model");
+  await expect(page.getByRole("option", { name: /Other Model/ })).toBeVisible();
+});
+
 test("the favorite toggle of the active row is one Tab stop from the search box", async ({
   page,
 }) => {
@@ -287,6 +411,76 @@ test("the favorite toggle of the active row is one Tab stop from the search box"
   ).toBe('["vendor/fixture-model"]');
 });
 
+test("a picker opened while the catalog loads starts on the largest vendor", async ({
+  page,
+}) => {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route("**/api/providers/openrouter/models", async (route) => {
+    await held;
+    await route.fallback();
+  });
+  await page.reload();
+  await page
+    .getByRole("button", { name: "エンティティを登録", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByLabel("エンティティの種類")
+    .selectOption("model");
+  await openPicker(page);
+  await expect(
+    page.getByRole("dialog").getByText("OpenRouterのモデル一覧を取得中…"),
+  ).toBeVisible();
+  release();
+  await expect(page.getByRole("tab", { name: "other" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await expect(page.getByRole("option", { name: /Other Model/ })).toBeVisible();
+});
+
+test("clears reasoning settings when selecting an unsupported model", async ({
+  page,
+}) => {
+  const dialog = page.getByRole("dialog");
+  const search = await pickModel(page, "fixture", /Fixture Chat/);
+  await effortGroup(page).getByRole("radio", { name: "High" }).click();
+  await search.fill("other/model");
+  await page.getByRole("option", { name: /Other Model/ }).click();
+  await expect(effortGroup(page)).toHaveCount(0);
+  await search.press("Escape");
+  await expect(dialog.locator('[name="reasoning_effort"]')).toHaveValue("");
+  await expect(dialog.getByLabel("コンテキスト上限")).toHaveValue("8192");
+  await expect(dialog.getByLabel("名前", { exact: true })).toHaveValue(
+    "other-model-none",
+  );
+});
+
+test("model names follow provider, model and effort until manually edited", async ({
+  page,
+}) => {
+  const dialog = page.getByRole("dialog");
+  const name = dialog.getByLabel("名前", { exact: true });
+  await expect(name).toHaveValue("");
+  const search = await pickModel(page, "fixture", /Fixture Chat/);
+  await expect(name).toHaveValue("vendor-fixture-model-low");
+  await effortGroup(page).getByRole("radio", { name: "High" }).click();
+  await expect(name).toHaveValue("vendor-fixture-model-high");
+  await search.press("Escape");
+  await dialog.getByLabel("説明").fill("Auto-named model");
+  const posted = page.waitForRequest(
+    (request) =>
+      request.url().endsWith("/api/registry") && request.method() === "POST",
+  );
+  await dialog
+    .getByRole("button", { name: "エンティティを登録", exact: true })
+    .click();
+  expect((await posted).postDataJSON().name).toEqual({
+    en: "vendor-fixture-model-high",
+  });
+});
+
 test("manual model names survive model and effort changes", async ({
   page,
 }) => {
@@ -302,6 +496,36 @@ test("manual model names survive model and effort changes", async ({
   await openPicker(page);
   await effortGroup(page).getByRole("radio", { name: "既定" }).click();
   await expect(name).toHaveValue("vendor-fixture-model-low");
+});
+
+test("favorites persist per Tenant and Subject and open the picker on ★", async ({
+  page,
+}) => {
+  const search = await openPicker(page);
+  await search.fill("fixture");
+  await page
+    .getByRole("button", { name: "お気に入りに追加: Fixture Chat" })
+    .click();
+  await expect(
+    page.getByRole("button", { name: "お気に入りから外す: Fixture Chat" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await search.press("Escape");
+  expect(
+    await page.evaluate(() =>
+      localStorage.getItem("aidash-model-favorites:acme:alice"),
+    ),
+  ).toBe('["vendor/fixture-model"]');
+  await openPicker(page);
+  await expect(page.getByRole("tab", { name: "お気に入り" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await expect(
+    page.getByRole("option", { name: /Fixture Chat/ }),
+  ).toBeVisible();
+  await expect(page.getByRole("option", { name: /Other Model/ })).toHaveCount(
+    0,
+  );
 });
 
 test("provider-first selection discovers personal plan models and submits an explicit Plan source", async ({
@@ -343,6 +567,53 @@ test("provider-first selection discovers personal plan models and submits an exp
   });
   expect(config).not.toHaveProperty("provider_credential");
   expect(config).not.toHaveProperty("projection_versions");
+});
+
+test("switching to a Keyless endpoint discards a provider catalog selection", async ({
+  page,
+}) => {
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByLabel("プロバイダー", { exact: true })
+    .selectOption("chatgpt");
+  await dialog
+    .getByLabel("プロバイダーのモデルID", { exact: true })
+    .selectOption("gpt-plan-fixture");
+  await dialog
+    .getByLabel("プロバイダー", { exact: true })
+    .selectOption("keyless");
+  await expect(
+    dialog.getByLabel("プロバイダーのモデルID", { exact: true }),
+  ).toHaveValue("");
+  await dialog.getByLabel("説明").fill("Local Keyless model");
+  await dialog
+    .getByLabel("エンドポイント", { exact: true })
+    .fill("http://127.0.0.1:11434/v1");
+  await dialog
+    .getByLabel("プロバイダーのモデルID", { exact: true })
+    .fill("local-model");
+  await dialog.getByLabel("最大出力トークン数").fill("16384");
+  const submitted = page.waitForRequest(
+    (request) =>
+      new URL(request.url()).pathname === "/api/registry" &&
+      request.method() === "POST",
+  );
+  await dialog
+    .getByRole("button", { name: "エンティティを登録", exact: true })
+    .click();
+  const config = (await submitted).postDataJSON().config;
+  const acceptedContract = JSON.parse(
+    readFileSync(
+      new URL(
+        "../../crates/aidash-application/src/registry/tests/fixtures/keyless-dashboard-model.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  expect(config).toMatchObject(acceptedContract);
+  expect(config).not.toHaveProperty("provider_credential");
+  expect(config).not.toHaveProperty("plan_connection");
 });
 
 test("Plan configuration disablement blocks model registration until enabled", async ({
@@ -404,4 +675,38 @@ test("Plan configuration disablement blocks model registration until enabled", a
     "一覧からモデルを選択してください。",
   );
   expect(submitted).toBe(false);
+});
+
+test("requires a connected catalog to register a Plan model", async ({
+  page,
+}) => {
+  let discoveries = 0;
+  await page.route("**/api/tenants/acme/plan-connections/chatgpt", (route) =>
+    route.fulfill({ json: { enabled: true, connection: null } }),
+  );
+  await page.route(
+    "**/api/tenants/acme/plan-connections/chatgpt/models",
+    (route) => {
+      discoveries++;
+      return route.fulfill({
+        status: 403,
+        json: { error: "No personal connection" },
+      });
+    },
+  );
+  await page.goto("/registry");
+  await page
+    .getByRole("button", { name: "エンティティを登録", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("エンティティの種類").selectOption("model");
+  await dialog
+    .getByLabel("プロバイダー", { exact: true })
+    .selectOption("chatgpt");
+  await expect(
+    dialog.getByLabel("プロバイダーのモデルID", { exact: true }),
+  ).toBeDisabled();
+  await expect(dialog.getByLabel("最大出力トークン数")).toHaveValue("");
+  await expect(dialog.getByText("未接続", { exact: true })).toBeVisible();
+  expect(discoveries).toBe(0);
 });

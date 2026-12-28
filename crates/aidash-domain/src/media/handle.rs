@@ -143,6 +143,22 @@ mod tests {
 	use crate::media::PageImageSelection;
 
 	#[test]
+	fn encoded_base64_len_handles_remainders_and_overflow() {
+		assert_eq!(encoded_base64_len(0), Some(0));
+		assert_eq!(encoded_base64_len(1), Some(4));
+		assert_eq!(encoded_base64_len(2), Some(4));
+		assert_eq!(encoded_base64_len(3), Some(4));
+		assert_eq!(encoded_base64_len(4), Some(8));
+		assert_eq!(encoded_base64_len(65_536), Some(87_384));
+		assert_eq!(encoded_base64_len(u64::MAX), None);
+		assert_eq!(
+			encoded_base64_len((u64::MAX / 4) * 3),
+			Some((u64::MAX / 4) * 4)
+		);
+		assert_eq!(encoded_base64_len((u64::MAX / 4) * 3 + 1), None);
+	}
+
+	#[test]
 	fn only_verified_immutable_blob_store_skips_pre_egress_spool() {
 		let selection = ModelMedia::PageImage(PageImageSelection {
 			visual: None,

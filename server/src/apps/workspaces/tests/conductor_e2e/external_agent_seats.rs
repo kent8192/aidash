@@ -22,7 +22,7 @@ use super::work_queue_items::{
 };
 use super::*;
 use aidash_application::ports::{
-	capabilities::reconciliation::{SignInEnd, SignInStart},
+	capabilities::reconciliation::{SignInEnd, SignInStart, SignInWait},
 	execution::ExternalAgentSeatHoldState,
 };
 use aidash_domain::external_agent::{
@@ -2010,6 +2010,82 @@ async fn a_key_saved_around_the_wait_releases_it(
 	let refused = early.wait_for_api_key(s.run, Uuid::new_v4()).await.unwrap();
 	sweep(&s, Span::minutes(4)).await;
 	assert_eq!(early.hold_state(s.run, &refused).await.unwrap(), Open);
+}
+
+/// Two delegated Operations of one Run wait for the sign-in of another job, each
+/// with its own subscription.
+#[rstest::rstest]
+#[tokio::test]
+async fn delegated_operations_wait_for_one_sign_in_and_one_of_them_takes_it_over(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let s = Scenario::open(&fixture, false, vec![]).await;
+	let account = account(&s, "alice");
+	let owner = Uuid::new_v4();
+	assert_eq!(
+		account.begin_sign_in(owner, 1).await.unwrap(),
+		SignInStart::Own
+	);
+	// Each waiter as `(operation, its own sign-in job)`.
+	let waiters = [(); 2].map(|()| (Uuid::new_v4(), Uuid::new_v4()));
+	let look = async || {
+		let mut seen = Vec::new();
+		for (operation, job) in waiters {
+			seen.push(
+				account
+					.await_sign_in(s.run, operation, job, 1)
+					.await
+					.unwrap(),
+			);
+		}
+		seen
+	};
+	assert_eq!(look().await, [SignInWait::Waiting, SignInWait::Waiting]);
+	sweep(&s, Span::zero()).await;
+	assert_eq!(look().await, [SignInWait::Waiting, SignInWait::Waiting]);
+
+	// The owner is cancelled. The first waiter drives the sign-in from now on.
+	account
+		.sign_in_ended(owner, SignInEnd::Abandoned)
+		.await
+		.unwrap();
+	sweep(&s, Span::zero()).await;
+	assert_eq!(look().await, [SignInWait::Own, SignInWait::Waiting]);
+
+	account
+		.sign_in_ended(waiters[0].1, SignInEnd::Declined)
+		.await
+		.unwrap();
+	let (operation, job) = waiters[1];
+	assert_eq!(
+		account
+			.await_sign_in(s.run, operation, job, 1)
+			.await
+			.unwrap(),
+		SignInWait::Declined
+	);
+
+	// Somebody asks again and signs in. A new Operation waits and then goes on.
+	let (again, operation, job) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	assert_eq!(
+		account.begin_sign_in(again, 1).await.unwrap(),
+		SignInStart::Own
+	);
+	for (end, expected) in [
+		(None, SignInWait::Waiting),
+		(Some(SignInEnd::SignedIn), SignInWait::Renewed),
+	] {
+		if let Some(end) = end {
+			account.sign_in_ended(again, end).await.unwrap();
+		}
+		assert_eq!(
+			account
+				.await_sign_in(s.run, operation, job, 1)
+				.await
+				.unwrap(),
+			expected
+		);
+	}
 }
 
 /// Without a reset time one waiter tries the account. A delegation whose exchange is

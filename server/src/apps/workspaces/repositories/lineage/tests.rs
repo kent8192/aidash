@@ -22,12 +22,14 @@ use aidash_domain::{
 		DriveVersionRef,
 	},
 	settlement::{
-		AttemptId, ConsumedInput, ConsumptionSource, DeliverableBinding, DeliverableId,
-		DeliverableKind, NonEmptyReason, ProducedDeliverable, Sha256Digest, TaintDispute,
-		TaintEvaluation,
+		AttemptId, ConfirmedResult, ConsumedInput, ConsumptionSource, DeliverableBinding,
+		DeliverableId, DeliverableKind, NonEmptyReason, ProducedDeliverable, Sha256Digest,
+		TaintDispute, TaintEvaluation,
 	},
 	threads::kanban::{Column, Cursors},
-	topology::task_plan::{ActivePlan, Execution, PlanEntry, PlannedTask, TaskDependency},
+	topology::task_plan::{
+		ActivePlan, Confirmation, Execution, PlanEntry, PlannedTask, TaskDependency,
+	},
 };
 use chrono::Utc;
 use rstest::rstest;
@@ -95,6 +97,211 @@ async fn store_plan_json(
 	.await
 	.unwrap()
 	.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn multifile_correction_taints_only_targeted_file_consumer(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-multifile").await;
+	let mut tx = env.begin().await;
+	let (_card, root_run) = env.seed_conducted_card(&mut tx, "Multi-file").await;
+	let root_task = root_run.task_id;
+	let prod_attempt = AttemptId::new();
+	let (d_a, p_a) = produced("producer", prod_attempt, 'a');
+	let (d_b, p_b) = produced("producer", prod_attempt, 'b');
+	record_produced_in(tx.as_mut(), &env.tenant, root_task, &p_a)
+		.await
+		.unwrap();
+	record_produced_in(tx.as_mut(), &env.tenant, root_task, &p_b)
+		.await
+		.unwrap();
+
+	let drive_id = Uuid::new_v4();
+	record_binding_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		&DeliverableBinding::DriveVersion {
+			deliverable_id: d_a,
+			published_by: prod_attempt,
+			drive_id,
+			version: 1,
+			normalized_path: "a.csv".into(),
+			digest: digest('a'),
+		},
+	)
+	.await
+	.unwrap();
+	record_binding_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		&DeliverableBinding::DriveVersion {
+			deliverable_id: d_b,
+			published_by: prod_attempt,
+			drive_id,
+			version: 1,
+			normalized_path: "b.csv".into(),
+			digest: digest('b'),
+		},
+	)
+	.await
+	.unwrap();
+
+	// Single Message confirms both independently taintable deliverables.
+	let msg_id = Uuid::new_v4();
+	record_confirmed_result_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		&ConfirmedResult {
+			message_id: msg_id,
+			confirmed_by: "conductor".into(),
+			deliverables: BTreeSet::from([d_a, d_b]),
+		},
+	)
+	.await
+	.unwrap();
+
+	record_consumed_input_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		&ConsumedInput {
+			consumer_attempt: AttemptId::new(),
+			consumer_task: "consumer_a".into(),
+			source: ConsumptionSource::TaskPlanDependency,
+			deliverables: BTreeSet::from([d_a]),
+		},
+	)
+	.await
+	.unwrap();
+	record_consumed_input_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		&ConsumedInput {
+			consumer_attempt: AttemptId::new(),
+			consumer_task: "consumer_b".into(),
+			source: ConsumptionSource::TaskPlanDependency,
+			deliverables: BTreeSet::from([d_b]),
+		},
+	)
+	.await
+	.unwrap();
+
+	// Correction Request targeting only a.csv.
+	let corr_task = Uuid::new_v4();
+	let source_event = Uuid::new_v4();
+	let created = apply_correction_request_in(
+		tx.as_mut(),
+		&env.tenant,
+		source_event,
+		corr_task,
+		&[DriveVersionRef {
+			drive_id,
+			version: 1,
+			paths: vec!["a.csv".into()],
+		}],
+		&[],
+		&NonEmptyReason::parse("a.csv had corrupted header").unwrap(),
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(created.len(), 1);
+	assert_eq!(created[0].1.deliverable_id, d_a);
+
+	let eval_a = verify_unblocked_dispatch_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		"consumer_a",
+		&BTreeSet::from([d_a]),
+	)
+	.await
+	.unwrap();
+	assert!(matches!(eval_a, TaintEvaluation::Blocked { .. }));
+
+	let eval_b = verify_unblocked_dispatch_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		"consumer_b",
+		&BTreeSet::from([d_b]),
+	)
+	.await
+	.unwrap();
+	assert_eq!(eval_b, TaintEvaluation::Clear);
+	tx.commit().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn replace_empty_creates_zero_taints_and_explicit_taints_only_named(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-replace").await;
+	let mut tx = env.begin().await;
+	let (_card, root_run) = env.seed_conducted_card(&mut tx, "Replace").await;
+	let root_task = root_run.task_id;
+	let attempt = AttemptId::new();
+	let (d1, p1) = produced("producer", attempt, '1');
+	let (d2, p2) = produced("producer", attempt, '2');
+	record_produced_in(tx.as_mut(), &env.tenant, root_task, &p1)
+		.await
+		.unwrap();
+	record_produced_in(tx.as_mut(), &env.tenant, root_task, &p2)
+		.await
+		.unwrap();
+
+	let reason = NonEmptyReason::parse("Plan refinement").unwrap();
+	let none_created = apply_replace_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		"producer",
+		&[],
+		Uuid::new_v4(),
+		&reason,
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	assert!(none_created.is_empty());
+	assert!(
+		load_graph_in(tx.as_mut(), &env.tenant, root_task)
+			.await
+			.unwrap()
+			.taints()
+			.is_empty()
+	);
+
+	let explicit = apply_replace_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		"producer",
+		&[d1],
+		Uuid::new_v4(),
+		&NonEmptyReason::parse("d1 superseded due to defect").unwrap(),
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(explicit.len(), 1);
+	assert_eq!(explicit[0].deliverable_id, d1);
+
+	let graph = load_graph_in(tx.as_mut(), &env.tenant, root_task)
+		.await
+		.unwrap();
+	assert_eq!(graph.tainted_deliverables(), BTreeSet::from([d1]));
+	assert!(!graph.tainted_deliverables().contains(&d2));
+	tx.commit().await.unwrap();
 }
 
 #[rstest]
@@ -339,6 +546,133 @@ async fn dispute_wakes_without_blocking_and_scoped_waiver_does_not_hide_second_t
 		.unwrap(),
 		TaintEvaluation::Blocked { .. }
 	));
+	access.finish(Ok::<_, Error>(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn running_task_continues_while_parent_completion_blocked_and_snapshot_shows_finished_taint(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-lifecycle").await;
+	let mut tx = env.begin().await;
+	let (card, root_run) = env.seed_conducted_card(&mut tx, "Lifecycle").await;
+	let root_task = root_run.task_id;
+	let (d1, p1) = produced("producer", AttemptId::new(), 'd');
+	record_produced_in(tx.as_mut(), &env.tenant, root_task, &p1)
+		.await
+		.unwrap();
+	let active_plan = ActivePlan {
+		revision: 1,
+		entries: BTreeMap::from([
+			(
+				"running_task".into(),
+				PlanEntry {
+					task: planned_task("running_task", vec![]),
+					execution: Execution::Running,
+					stop_reason: None,
+					replaced_by: None,
+					retired: None,
+					started_at: Some(Utc::now()),
+					last_change_at: Some(Utc::now()),
+				},
+			),
+			(
+				"finished_consumer".into(),
+				PlanEntry {
+					task: planned_task(
+						"finished_consumer",
+						vec![TaskDependency {
+							producer: "producer".into(),
+							result: "report".into(),
+							confirmed_by: Confirmation::Conductor,
+							version: Some(Uuid::from_u128(1)),
+							consumed_deliverables: vec![d1],
+						}],
+					),
+					execution: Execution::Finished,
+					stop_reason: None,
+					replaced_by: None,
+					retired: None,
+					started_at: Some(Utc::now()),
+					last_change_at: Some(Utc::now()),
+				},
+			),
+		]),
+	};
+	store_plan_json(&mut tx, card, &active_plan).await;
+	record_consumed_input_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		&ConsumedInput {
+			consumer_attempt: AttemptId::new(),
+			consumer_task: "finished_consumer".into(),
+			source: ConsumptionSource::TaskPlanDependency,
+			deliverables: BTreeSet::from([d1]),
+		},
+	)
+	.await
+	.unwrap();
+	// Mark running_task finished only in a clean plan check after tainting? First taint!
+	apply_replace_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		"producer",
+		&[d1],
+		Uuid::new_v4(),
+		&NonEmptyReason::parse("upstream retracted").unwrap(),
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	// 1. Running task is NEVER auto-cancelled.
+	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	let snapshot = plan::view(&mut access, card).await.unwrap();
+	let snapshot_json = serde_json::to_value(&snapshot).unwrap();
+	assert_eq!(
+		snapshot_json["plan"]["entries"]["running_task"]["execution"],
+		"running"
+	);
+	assert_eq!(snapshot_json["tainted_tasks"], json!(["finished_consumer"]));
+	assert_eq!(
+		snapshot_json["confirmed_taints"].as_array().unwrap().len(),
+		1
+	);
+
+	// 2. Unstarted dispatch is blocked inside the write transaction.
+	assert!(matches!(
+		verify_unblocked_dispatch_in(
+			&mut **access.tx,
+			&env.tenant,
+			root_task,
+			"unstarted_consumer",
+			&BTreeSet::from([d1]),
+		)
+		.await
+		.unwrap(),
+		TaintEvaluation::Blocked { .. }
+	));
+
+	// 3. Even once all entries finish, parent completion is blocked by confirmed taint.
+	let mut all_finished = active_plan.clone();
+	all_finished
+		.entries
+		.get_mut("running_task")
+		.unwrap()
+		.execution = Execution::Finished;
+	store_plan_json(access.tx.native_mut(), card, &all_finished).await;
+	let err = plan::require_finished(&mut **access.tx, card, &answer(root_task))
+		.await
+		.expect_err("parent completion must be blocked by unwaived taint");
+	assert!(
+		err.to_string().contains("Deliverable Taint"),
+		"unexpected error: {err}"
+	);
 	access.finish(Ok::<_, Error>(())).await.unwrap();
 }
 
@@ -1246,6 +1580,99 @@ async fn space_base_of(
 	outputs::SpaceBaseAt { space_id, seq }
 }
 
+/// Three Tasks publish X, then Y, then X again at one path of the Space Base. The
+/// last X is a new file, and whoever leaves the path alone has the X of the Base it
+/// started from.
+#[rstest]
+#[tokio::test]
+async fn a_file_that_returns_to_the_space_base_is_another_deliverable(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-returns").await;
+	let mut tx = env.begin().await;
+	let (card, root_run) = env.seed_conducted_card(&mut tx, "X, Y, X").await;
+	let (elsewhere, other_run) = env.seed_conducted_card(&mut tx, "Another Card").await;
+	let space_id = Uuid::new_v4();
+	let file = |place: outputs::Place, content: &str| outputs::Output {
+		place,
+		digest: Some(content.repeat(64)),
+		bytes: Some(1),
+	};
+	let folded = || outputs::Place::SpaceBase {
+		space_id,
+		path: "out/a.csv".into(),
+		unchanged_in: None,
+	};
+	let taken = |unchanged_in: Option<outputs::SpaceBaseAt>| outputs::Place::Sandbox {
+		path: "out/a.csv".into(),
+		attached: None,
+		unchanged_in,
+	};
+	let mut folds = Vec::new();
+	for (thread, root, content) in [
+		(card, root_run.task_id, "a"),
+		(card, root_run.task_id, "b"),
+		(card, root_run.task_id, "a"),
+		(elsewhere, other_run.task_id, "a"),
+	] {
+		let (task, run) = producing_task(&env, &mut tx, thread, root).await;
+		// Its layer changed the path, so what it attaches is its own file, although
+		// an earlier Base had the same one there.
+		let own = outputs::record_in(
+			tx.as_mut(),
+			&env.tenant,
+			task.id,
+			Some(run.id),
+			&[file(taken(None), content)],
+		)
+		.await
+		.unwrap();
+		let published = outputs::record_in(
+			tx.as_mut(),
+			&env.tenant,
+			task.id,
+			Some(run.id),
+			&[file(folded(), content)],
+		)
+		.await
+		.unwrap();
+		assert_eq!(own, published);
+		folds.push((
+			published[0],
+			space_base_of(tx.as_mut(), &env.tenant, space_id).await,
+		));
+	}
+	let ids: BTreeSet<_> = folds.iter().map(|(id, _)| *id).collect();
+	assert_eq!(ids.len(), folds.len());
+	let graph = load_graph_in(tx.as_mut(), &env.tenant, root_run.task_id)
+		.await
+		.unwrap();
+	assert_eq!(graph.derived_from(folds[2].0).count(), 0);
+
+	let (reader, run) = producing_task(&env, &mut tx, card, root_run.task_id).await;
+	let mut read = Vec::new();
+	for fold in [0, 2, 3] {
+		read.extend(
+			outputs::record_in(
+				tx.as_mut(),
+				&env.tenant,
+				reader.id,
+				Some(run.id),
+				&[file(taken(Some(folds[fold].1)), "a")],
+			)
+			.await
+			.unwrap(),
+		);
+	}
+	assert_eq!(read[..2], [folds[0].0, folds[2].0]);
+	assert!(
+		!ids.contains(&read[2]),
+		"another Card's file has its own log"
+	);
+	tx.commit().await.unwrap();
+}
+
 /// The Root answers for a file it publishes or attaches although a Task that has
 /// left the plan made it. One it only passed on in a Message is not its answer.
 #[rstest]
@@ -1399,6 +1826,85 @@ async fn the_root_answers_for_files_it_hands_on_from_a_retired_task(
 			.contains("Deliverable Taint")
 	);
 	access.finish(Ok::<_, Error>(())).await.unwrap();
+}
+
+/// A Task publishes the file of another one to the path of that one's own file. A
+/// Message still names what its author published there.
+#[rstest]
+#[tokio::test]
+async fn a_message_names_what_its_own_author_published(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-publisher").await;
+	let mut tx = env.begin().await;
+	let (card, root_run) = env.seed_conducted_card(&mut tx, "Two publishers").await;
+	let root_task = root_run.task_id;
+	let (author, author_run) = producing_task(&env, &mut tx, card, root_task).await;
+	let (other, other_run) = producing_task(&env, &mut tx, card, root_task).await;
+	let attachment = attachment_row(tx.as_mut(), &env.tenant, card, 'a').await;
+	outputs::record_attached_in(
+		tx.as_mut(),
+		&env.tenant,
+		&outputs::AttachedFile {
+			task: author.id,
+			run: Some(author_run.id),
+			path: "x.csv",
+			digest: &"a".repeat(64),
+			bytes: 1,
+			unchanged_in: None,
+			thread: card,
+			attachment,
+		},
+	)
+	.await
+	.unwrap();
+	let drive_id = Uuid::new_v4();
+	let copy = outputs::Source::Attachment(attachment);
+	let mut published = Vec::new();
+	for (task, run, version, content, source) in [
+		(author.id, author_run.id, 1, "b", None),
+		(other.id, other_run.id, 2, "a", Some(copy)),
+	] {
+		let file = outputs::Output {
+			place: outputs::Place::Drive {
+				drive_id,
+				version,
+				path: "pub/a.csv".into(),
+				source,
+			},
+			digest: Some(content.repeat(64)),
+			bytes: Some(1),
+		};
+		published.extend(
+			outputs::record_in(tx.as_mut(), &env.tenant, task, Some(run), &[file])
+				.await
+				.unwrap(),
+		);
+	}
+	for (key, run, named) in [
+		("author", author_run.id, published[0]),
+		("other", other_run.id, published[1]),
+	] {
+		let note = Message::insert_fixture(
+			tx.as_mut(),
+			card,
+			"research",
+			"pub/a.csv is ready.",
+			key,
+			Some(run),
+		)
+		.await
+		.unwrap();
+		let graph = load_graph_in(tx.as_mut(), &env.tenant, root_task)
+			.await
+			.unwrap();
+		assert_eq!(
+			graph.produced()[&published[1]].producer_task(),
+			author.id.to_string(),
+			"the copy is still the author's file"
+		);
+		assert_eq!(graph.handed_over(note.id), BTreeSet::from([named]), "{key}");
+	}
+	tx.commit().await.unwrap();
 }
 
 /// Work that rests on one file of an attempt is held for that file only, wherever

@@ -109,6 +109,26 @@ async fn a_refusal_is_not_a_failure_to_answer(#[case] mode: &str, #[case] unansw
 	assert_eq!(calls.lock().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn an_oversized_dependency_response_names_its_limit() {
+	let (_server, client, route, input, _keys, _) = fixture("oversize").await;
+	let check = client.check(&route, &input, Duration::from_secs(20)).await;
+	assert!(
+		matches!(check, Check::ResponseTooLarge(error) if error.to_string().contains("128 KiB"))
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_answer_of_not_visible_is_confirmed_as_such() {
+	let (_server, client, route, input, _keys, _calls) = fixture("not-visible").await;
+	let Check::Confirmed(checked) = client.check(&route, &input, Duration::from_secs(20)).await
+	else {
+		panic!("a 200 answers")
+	};
+	assert!(!checked.visible);
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_disabled_deployment_sends_nothing_and_refuses() {

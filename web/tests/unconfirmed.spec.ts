@@ -16,6 +16,8 @@ const entry = (
 
 const english = (count: number, node: string) =>
   `${count} items are not shown because ${node} could not be reached to confirm them. They are checked again once it answers.`;
+const japanese = (count: number, node: string) =>
+  `${node} に確認できなかったため、${count} 件を表示していません。${node} が応答したら確認し直します。`;
 
 test("the Task list names each silent Node once, with the Tasks it left out", async ({
   page,
@@ -42,5 +44,73 @@ test("the Task list names each silent Node once, with the Tasks it left out", as
     english(3, "Default"),
   ]);
   await expect(page.getByText("Collect evidence").first()).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("an empty Task list with a count shows the warning instead of its empty text", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, {
+    subject: true,
+    withoutWork: true,
+    unconfirmed: [entry(known, "task", 4)],
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page.getByRole("tab", { name: /^Tasks/ }).click();
+  await expect(page.getByText(english(4, "Default"))).toBeVisible();
+  await expect(page.getByText("No tasks in this channel yet.")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("an empty Task list with nothing unconfirmed keeps its empty text", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { subject: true, withoutWork: true });
+  await page.goto("/collaboration?channel=thread-one");
+  await page.getByRole("tab", { name: /^Tasks/ }).click();
+  await expect(page.getByText("No tasks in this channel yet.")).toBeVisible();
+  await expect(page.getByText("could not be reached")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("a Thread without the field reads as nothing left out", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, {
+    subject: true,
+    omitUnconfirmed: true,
+    unconfirmed: [entry(known, "task", 3)],
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page.getByRole("tab", { name: /^Tasks/ }).click();
+  await expect(page.getByText("Collect evidence").first()).toBeVisible();
+  await expect(page.getByText("could not be reached")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("message counts belong in the conversation", async ({ page }) => {
+  const { errors } = await setup(page, {
+    subject: true,
+    unconfirmed: [entry(stranger, "message", 5), entry(known, "task", 7)],
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await expect(page.getByText(english(5, stranger))).toBeVisible();
+  await expect(page.getByText(english(7, "Default"))).toHaveCount(0);
+  await page.getByRole("tab", { name: /^Results/ }).click();
+  await expect(page.getByText(english(5, stranger))).toBeHidden();
+  expect(errors).toEqual([]);
+});
+
+test("the warning is in Japanese, with the Node named twice", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, {
+    subject: true,
+    locale: "ja-JP",
+    unconfirmed: [entry(known, "task", 3)],
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page.getByRole("tab", { name: /^タスク/ }).click();
+  await expect(page.getByText(japanese(3, "Default"))).toBeVisible();
   expect(errors).toEqual([]);
 });

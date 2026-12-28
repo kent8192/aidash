@@ -77,3 +77,12 @@ fn main() -> Result<std::process::ExitCode> {
 	telemetry::shutdown();
 	result.map(|()| std::process::ExitCode::SUCCESS)
 }
+
+#[test]
+fn reports_only_supported_capabilities() {
+	cli::check_commands(
+		"aidash-runner",
+		r#"{"capabilities":["activity","allocation_receipts","app_pods","document_jobs","external_agent_jobs","journal_eval","task_pods"],"protocol_version":"1.0.0"}"#,
+		false,
+	);
+}

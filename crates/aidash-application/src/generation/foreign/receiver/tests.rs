@@ -279,6 +279,41 @@ async fn run_prepare(repository: &Repository, source: &str, id: Uuid) -> Result<
 	.await
 }
 #[rstest]
+#[tokio::test]
+async fn prepared_foreign_executor_is_published_once_inside_its_scope(repository: Repository) {
+	let prepared = run_prepare(
+		&repository,
+		"aidash://home/brave-otter-k3m9q2xa",
+		Uuid::from_u128(4),
+	)
+	.await
+	.unwrap();
+	assert!(prepared.prepared);
+	assert_eq!(prepared.request_id, Uuid::from_u128(9));
+	assert_eq!(prepared.status.as_str(), "QUEUED");
+	let w = repository.0.lock().unwrap();
+	assert_eq!(w.committed, 1);
+	assert_eq!(w.leases, 0);
+	assert_eq!(
+		w.events,
+		vec![
+			"describe",
+			"begin",
+			"federation.execute",
+			"task.read",
+			"generation.request",
+			"generation.read",
+			"policy",
+			"existing",
+			"replayed",
+			"create",
+			"publish",
+			"mark_prepared",
+			"commit"
+		]
+	);
+}
+#[rstest]
 #[case("id",json!(Uuid::from_u128(99)))]
 #[case("home_node",json!("aidash://other"))]
 #[case("target_node",json!("aidash://other"))]
@@ -447,6 +482,27 @@ async fn preparation_requires_a_generated_assignment(repository: Repository) {
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.committed, 0);
 	assert!(!w.events.contains(&"publish".into()));
+}
+#[rstest]
+#[case("policy")]
+#[case("existing")]
+#[case("replayed")]
+#[case("create")]
+#[case("publish")]
+#[case("mark_prepared")]
+#[case("commit")]
+#[tokio::test]
+async fn preparation_failure_preserves_error_and_does_not_commit(
+	repository: Repository,
+	#[case] operation: &'static str,
+) {
+	repository.0.lock().unwrap().failure = Some(operation);
+	assert!(
+		matches!(run_prepare(&repository,"aidash://home/brave-otter-k3m9q2xa",Uuid::from_u128(4)).await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
+	);
+	let w = repository.0.lock().unwrap();
+	assert_eq!(w.committed, 0);
+	assert_eq!(w.leases, 0);
 }
 #[rstest]
 #[case("create")]

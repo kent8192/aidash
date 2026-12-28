@@ -4,6 +4,29 @@ use crate::database::fixture::PoolFixture as _;
 use crate::database::native;
 use rstest::rstest;
 
+#[rstest]
+#[tokio::test]
+async fn keeps_an_application_name_within_the_postgresql_limit() {
+	// Arrange
+	const LONG: &str = "an_operation_label_long_enough_to_push_the_name_past_the_limit";
+
+	// Act
+	let name = operation(LONG, async { application_name(Some(Location::caller())) }).await;
+	let unlabelled = application_name(None);
+
+	// Assert
+	assert_eq!(name.len(), NAME_LIMIT, "{name}");
+	assert!(name.starts_with("aidash:an_operation_label"), "{name}");
+	assert_eq!(unlabelled, "aidash:unlabelled");
+}
+
+#[rstest]
+#[case(r#"could not obtain lock on row in relation "threads""#, "threads")]
+#[case("deadlock detected", "unknown")]
+fn reads_the_relation_of_a_refusal(#[case] message: &str, #[case] relation: &str) {
+	assert_eq!(relation_of(message), relation);
+}
+
 /// #1847 acceptance: a refused NOWAIT names the transactions that held the
 /// row, by the operation and the line that opened them. Shared holders (the
 /// foreign-key `KEY SHARE` case) sit behind a multixact. Each case has its own

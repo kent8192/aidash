@@ -1,4 +1,6 @@
 use super::Error;
+use crate::database::fixture::PoolFixture as _;
+use aidash_application::ports::tools::ListFailure;
 use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
 use rstest::{fixture, rstest};
 use serde_json::Value;
@@ -133,6 +135,77 @@ fn a_refusal_reads_the_same_whatever_its_reason() {
 	assert!(!credential.is_forbidden());
 }
 
+#[test]
+fn an_unbound_provider_is_provider_unavailable_and_not_an_access_error() {
+	let error = Error::from(aidash_application::Error::ProviderUnbound {
+		provider: "openrouter".into(),
+	});
+	assert!(matches!(&error, Error::ProviderUnbound { provider } if provider == "openrouter"));
+	let response = error.http_response();
+	let body: Value = serde_json::from_slice(&response.body).unwrap();
+	let message = body["error"].as_str().unwrap();
+	let tool = aidash_domain::capabilities::errors::CapabilityError::message(
+		response.status.as_u16(),
+		message,
+	);
+	assert_eq!(tool.code, "PROVIDER_UNAVAILABLE");
+	assert!(!tool.retryable);
+	assert!(message.contains("openrouter"));
+	assert_ne!(response.status.as_u16(), 403);
+	// Retrying across the application boundary keeps the typed outcome.
+	assert!(matches!(
+		aidash_application::Error::from(Error::ProviderUnbound {
+			provider: "openrouter".into()
+		}),
+		aidash_application::Error::ProviderUnbound { .. }
+	));
+}
+
+#[test]
+fn mcp_session_share_refusal_reports_503_and_the_share() {
+	use aidash_application::ports::tools::McpSessionMemoryShort;
+	let error = aidash_application::Error::Port(Box::new(McpSessionMemoryShort { share: 4 }));
+	let response = Error::from(error).http_response();
+	assert_eq!(response.status.as_u16(), 503);
+	let body: Value = serde_json::from_slice(&response.body).unwrap();
+	assert_eq!(body["code"], "mcp_session_memory_short");
+	assert!(body["error"].as_str().unwrap().contains("4 sessions"));
+}
+
+#[test]
+fn stale_inference_reports_503_with_the_visibility_changed_code() {
+	let response = Error::StaleInference.http_response();
+	assert_eq!(response.status.as_u16(), 503);
+	let body: Value = serde_json::from_slice(&response.body).unwrap();
+	assert_eq!(body["code"], "visibility_changed");
+}
+
+#[rstest]
+#[case::timeout(
+	ListFailure::ListingTimeout,
+	504,
+	"timeout",
+	"timeout: MCP tool listing exceeded 15 seconds"
+)]
+#[case::too_large(
+	ListFailure::ListingTooLarge,
+	502,
+	"mcp_listing_too_large",
+	"mcp_listing_too_large: MCP tool listing exceeds 1 MiB"
+)]
+fn mcp_listing_failure_reports_the_upstream_status_and_limit(
+	#[case] failure: ListFailure,
+	#[case] status: u16,
+	#[case] code: &str,
+	#[case] message: &str,
+) {
+	let response = Error::from(aidash_application::Error::from(failure)).http_response();
+	assert_eq!(response.status.as_u16(), status);
+	let body: Value = serde_json::from_slice(&response.body).unwrap();
+	assert_eq!(body["code"], code);
+	assert_eq!(body["error"], message);
+}
+
 #[fixture]
 fn database_error() -> DatabaseError {
 	DatabaseError::new(DatabaseErrorKind::Query, "private database diagnostic")
@@ -203,6 +276,23 @@ fn task_cycle_responses_require_both_the_sqlstate_and_constraint(
 	assert!(!response.headers.contains_key("retry-after"));
 	let body: Value = serde_json::from_slice(&response.body).unwrap();
 	assert!(!body.to_string().contains("private database diagnostic"));
+}
+
+#[rstest]
+#[case(DatabaseErrorKind::CheckViolation)]
+#[case(DatabaseErrorKind::NotNullViolation)]
+fn persistence_constraints_keep_the_legacy_server_error_envelope(#[case] kind: DatabaseErrorKind) {
+	// Arrange: these kinds carry a framework HTTP 400 default.
+	let error = Error::Framework(DatabaseError::new(kind, "private constraint detail").into());
+	// Act
+	let response = error.http_response();
+	// Assert: an unexpected persistence failure keeps Aidash's existing contract.
+	assert_eq!(response.status.as_u16(), 500);
+	assert_eq!(
+		serde_json::from_slice::<Value>(&response.body).unwrap(),
+		serde_json::json!({"error":"operation failed; see server logs"})
+	);
+	assert!(!response.headers.contains_key("retry-after"));
 }
 
 #[rstest]
@@ -285,6 +375,109 @@ fn persisted_semantic_decode_errors_keep_the_internal_error_boundary(#[case] sou
 	assert!(!response.headers.contains_key("retry-after"));
 }
 
+#[rstest]
+fn stalled_streams_retry_like_provider_transport_timeouts() {
+	// Arrange
+	let stalled = Error::from(aidash_application::Error::InferenceStalled);
+	let timeout = Error::from(aidash_application::Error::upstream(
+		aidash_application::upstream::Service::ModelProvider,
+		"infer",
+		"model inference timed out",
+	));
+	// Act
+	let classify = crate::apps::execution::repositories::worker::classify_failure;
+	// Assert
+	assert!(matches!(stalled, Error::InferenceStalled));
+	assert!(classify(&stalled).retryable());
+	assert_eq!(
+		classify(&stalled).retryable(),
+		classify(&timeout).retryable()
+	);
+	assert!(matches!(
+		aidash_application::Error::from(stalled),
+		aidash_application::Error::InferenceStalled
+	));
+}
+
+/// Issue #233: a local semantic outage is the same typed transient failure as a
+/// Home one; a rejected key or a contract violation keeps its own reason.
+#[rstest]
+#[case(
+	Error::RemoteSemantic(crate::semantic::remote::Failure::Unavailable),
+	crate::semantic::remote::Failure::Unavailable
+)]
+#[case(
+	Error::RemoteSemantic(crate::semantic::remote::Failure::Configuration),
+	crate::semantic::remote::Failure::Configuration
+)]
+#[case(
+	Error::RemoteSemantic(crate::semantic::remote::Failure::ProviderContract),
+	crate::semantic::remote::Failure::ProviderContract
+)]
+fn semantic_failures_keep_a_typed_reason_for_local_and_home_runs(
+	#[case] error: Error,
+	#[case] expected: crate::semantic::remote::Failure,
+) {
+	// Act
+	let failure = crate::apps::execution::repositories::worker::classify_failure(&error);
+	// Assert
+	assert!(
+		matches!(
+			failure,
+			aidash_application::recovery::ExecutionFailure::Semantic(reason) if reason == expected
+		),
+		"{failure:?}"
+	);
+}
+
+/// `SemanticUnavailable` also reports invariant and allowance violations, such
+/// as usage beyond a reservation; retrying cannot fix those, so it is not
+/// classified as a transient semantic outage.
+#[test]
+fn semantic_invariant_failures_are_not_retried_as_outages() {
+	// Act
+	let failure =
+		crate::apps::execution::repositories::worker::classify_failure(&Error::SemanticUnavailable);
+	// Assert
+	assert!(
+		matches!(
+			failure,
+			aidash_application::recovery::ExecutionFailure::Other(_)
+		),
+		"{failure:?}"
+	);
+}
+
+#[test]
+fn tool_retry_survives_native_worker_error_conversion() {
+	let native = Error::from(aidash_application::Error::ToolRetry {
+		message: "not delivered".into(),
+		count: 3,
+		retry_after: Some(std::time::Duration::from_secs(11)),
+	});
+	let application = aidash_application::Error::from(native);
+	let native = Error::from(application);
+	assert!(
+		matches!(crate::apps::execution::repositories::worker::classify_failure(&native),
+		aidash_application::recovery::ExecutionFailure::ToolRetry { count: 3, retry_after: Some(delay), .. } if delay == std::time::Duration::from_secs(11))
+	);
+}
+
+#[test]
+fn a_refused_authority_change_says_so_and_when_to_try_again() {
+	let response = Error::PolicyBusy { retry_after: 30 }.http_response();
+	assert_eq!(response.status.as_u16(), 503);
+	assert_eq!(response.headers["retry-after"], "30");
+	assert_eq!(response.headers["x-aidash-policy-busy"], "30");
+	assert!(
+		!response
+			.headers
+			.contains_key("x-aidash-transaction-pending")
+	);
+	let body: Value = serde_json::from_slice(&response.body).unwrap();
+	assert_eq!(body["error"], "POLICY_BUSY");
+}
+
 /// #728: a temporary failure used to end the Run for good.
 #[rstest]
 #[case("40001")]
@@ -306,6 +499,52 @@ fn a_temporary_database_error_defers_the_run(database_error: DatabaseError, #[ca
 		failure,
 		aidash_application::recovery::ExecutionFailure::DatabaseUnavailable
 	));
+}
+
+#[rstest]
+fn a_permanent_database_error_still_fails_the_run(database_error: DatabaseError) {
+	// Arrange
+	let error = Error::Framework(database_error.with_code("23514").into());
+	// Act
+	let failure = crate::apps::execution::repositories::worker::classify_failure(&error);
+	// Assert
+	assert!(matches!(
+		failure,
+		aidash_application::recovery::ExecutionFailure::Database(_)
+	));
+}
+
+/// #728: a real pool timeout, from a database nothing listens on, through the
+/// same conversions a sweep and a Run step take.
+#[rstest]
+#[tokio::test]
+async fn a_real_pool_timeout_is_a_temporary_database_error() {
+	// Arrange
+	let driver = sqlx::postgres::PgPoolOptions::new()
+		.acquire_timeout(std::time::Duration::from_millis(100))
+		.connect_lazy("postgres://nobody@127.0.0.1:1/nothing")
+		.unwrap();
+	let pool = crate::database::native::Pool::from(driver);
+	let scope = aidash_application::tenancy::TenancyScope::Deployment(
+		aidash_application::tenancy::DeploymentScopeReason::SemanticMaintenance,
+	);
+	// Act
+	let error = pool.begin(&scope).await.err().unwrap();
+	// Assert
+	assert!(error.is_transient_database(), "{error}");
+	assert!(matches!(
+		crate::apps::execution::repositories::worker::classify_failure(&error),
+		aidash_application::recovery::ExecutionFailure::DatabaseUnavailable
+	));
+	let application = aidash_application::Error::from(error);
+	assert!(matches!(
+		application,
+		aidash_application::Error::TemporaryDatabase(_)
+	));
+	assert_eq!(
+		Error::from(application).http_response().status.as_u16(),
+		503
+	);
 }
 
 /// Only a connection failure starts a hold on lease recoveries (ADR 0123).
@@ -338,6 +577,48 @@ fn only_an_unreachable_database_holds_lease_recoveries(
 	assert_eq!(error.is_database_unreachable(), unreachable);
 	assert_eq!(outage.holds_recoveries(30), unreachable);
 	assert!(!outage.holds_recoveries(0));
+}
+
+#[test]
+fn sqlx_pool_acquire_timeout_retries_without_holding_lease_recoveries() {
+	let wrapped = DatabaseError::new(DatabaseErrorKind::Timeout, "pool timed out")
+		.with_source(sqlx::Error::PoolTimedOut);
+	for error in [
+		Error::Database(sqlx::Error::PoolTimedOut),
+		Error::Framework(wrapped.into()),
+	] {
+		let outage = crate::apps::execution::repositories::store::run_state::Outage::default();
+		outage.note(&error, 30);
+		assert!(error.is_transient_database(), "{error:?}");
+		assert!(!outage.holds_recoveries(30), "{error:?}");
+	}
+}
+
+#[rstest]
+#[case::io(|| sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into()))]
+#[case::tls(|| sqlx::Error::Tls(std::io::Error::other("TLS handshake failed").into()))]
+#[case::protocol(|| sqlx::Error::Protocol("invalid frame".into()))]
+fn sqlx_transport_errors_hold_lease_recoveries(#[case] transport_error: fn() -> sqlx::Error) {
+	let source = transport_error();
+	let wrapped =
+		DatabaseError::new(DatabaseErrorKind::Connection, source.to_string()).with_source(source);
+	for error in [
+		Error::Database(transport_error()),
+		Error::Framework(wrapped.into()),
+	] {
+		let outage = crate::apps::execution::repositories::store::run_state::Outage::default();
+		outage.note(&error, 30);
+		assert!(outage.holds_recoveries(30), "{error:?}");
+	}
+}
+
+#[test]
+fn a_closed_pool_wrapped_as_a_framework_connection_error_does_not_hold_lease_recoveries() {
+	let error = DatabaseError::new(DatabaseErrorKind::Connection, "pool closed")
+		.with_source(sqlx::Error::PoolClosed);
+	let outage = crate::apps::execution::repositories::store::run_state::Outage::default();
+	outage.note(&Error::Framework(error.into()), 30);
+	assert!(!outage.holds_recoveries(30));
 }
 
 #[tokio::test(start_paused = true)]

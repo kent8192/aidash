@@ -12,8 +12,25 @@ fn fields(value: Value) -> serde_json::Map<String, Value> {
 	value.as_object().unwrap().clone()
 }
 
+fn secret_manager() -> serde_json::Map<String, Value> {
+	fields(
+		json!({"kind":"secret_manager","byok_project_id":"aidash-byok-fixture","environment_id":"test"}),
+	)
+}
+
 fn broker(audience: &str) -> Value {
 	json!({"endpoint":"https://broker.run.app/api/v1","issuer":"aidash","audience":audience,"kid":KID})
+}
+
+#[test]
+fn a_secret_manager_store_is_served_by_its_credential_broker() {
+	assert!(store(&secret_manager(), None).unwrap().issuer.is_none());
+	assert!(
+		store(&secret_manager(), Some(&broker("test")))
+			.unwrap()
+			.issuer
+			.is_some()
+	);
 }
 
 #[rstest]

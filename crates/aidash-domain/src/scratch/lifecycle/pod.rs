@@ -400,6 +400,20 @@ mod tests {
 	}
 
 	#[test]
+	fn a_pod_that_stops_answering_stays_running() {
+		let mut pod = running();
+		let mut effects = PodEffects::default();
+		pod.observe(
+			Some(pod.generation),
+			&started(false),
+			DateTime::UNIX_EPOCH,
+			&mut effects,
+		);
+		assert_eq!(pod.state, PodState::Running);
+		assert!(!pod.ready);
+	}
+
+	#[test]
 	fn a_lapsed_lease_retires_the_incarnation_until_proof_arrives() {
 		let mut pod = running();
 		let old = pod.generation;
@@ -413,6 +427,24 @@ mod tests {
 		pod.observe(
 			Some(old),
 			&ObservationKind::TerminationConfirmed { uid: "u1".into() },
+			DateTime::UNIX_EPOCH,
+			&mut effects,
+		);
+		assert!(pod.quiet());
+	}
+
+	#[test]
+	fn a_lost_node_proves_both_incarnations_stopped() {
+		let mut pod = running();
+		let mut effects = PodEffects::default();
+		pod.tick(DateTime::UNIX_EPOCH + Duration::seconds(31), &mut effects);
+		pod.observe(
+			None,
+			&ObservationKind::NodeGone {
+				node: "n1".into(),
+				uid: None,
+				boot_id: None,
+			},
 			DateTime::UNIX_EPOCH,
 			&mut effects,
 		);
@@ -442,6 +474,24 @@ mod tests {
 		);
 		assert_eq!(effects.ignored, Some(Ignored::Stale));
 		assert_eq!(pod.state, PodState::Stopped);
+	}
+
+	#[test]
+	fn a_retired_warm_pod_is_forgotten_after_it_stops() {
+		let mut pod = Pod::new(Uuid::nil(), None);
+		pod.state = PodState::Pooled;
+		let (pod, commands) = pod.retire();
+		assert_eq!(pod.state, PodState::Draining);
+		assert!(matches!(commands[..], [Command::StopPod { .. }]));
+		let (pod, commands, _) = pod.next_warm(
+			Some((
+				Some(pod.generation),
+				&ObservationKind::TerminationConfirmed { uid: "u".into() },
+			)),
+			DateTime::UNIX_EPOCH,
+		);
+		assert_eq!(pod.state, PodState::Stopped);
+		assert!(matches!(commands[..], [Command::ForgetPod]));
 	}
 
 	#[test]

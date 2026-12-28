@@ -84,6 +84,12 @@ mod tests {
 	use super::*;
 
 	#[tokio::test]
+	async fn outside_a_scope_nothing_is_recorded() {
+		set(Note::new(RefusalCheck::Policy, Some("task.read")));
+		assert_eq!(take(), None);
+	}
+
+	#[tokio::test]
 	async fn the_last_refusal_wins_and_an_allow_clears_a_policy_note() {
 		let (_, note) = scoped(async {
 			set(Note::new(RefusalCheck::Policy, Some("a")));
@@ -103,5 +109,30 @@ mod tests {
 		})
 		.await;
 		assert_eq!(note, Some(Note::new(RefusalCheck::Catalog, Some("a"))));
+	}
+
+	#[tokio::test]
+	async fn concurrent_scopes_do_not_see_each_other() {
+		let first = scoped(async {
+			set(Note::new(RefusalCheck::Policy, Some("first")));
+			tokio::task::yield_now().await;
+		});
+		let second = scoped(async {
+			tokio::task::yield_now().await;
+		});
+		let ((_, first), (_, second)) = tokio::join!(first, second);
+		assert_eq!(first, Some(Note::new(RefusalCheck::Policy, Some("first"))));
+		assert_eq!(second, None);
+	}
+
+	#[tokio::test]
+	async fn a_spawned_task_does_not_inherit_the_note() {
+		let (_, note) = scoped(async {
+			tokio::spawn(async { set(Note::new(RefusalCheck::Policy, None)) })
+				.await
+				.unwrap();
+		})
+		.await;
+		assert_eq!(note, None);
 	}
 }

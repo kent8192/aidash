@@ -1,4 +1,5 @@
 import { expect, test, type Page, type BrowserContext } from "@playwright/test";
+import { setup as collaborationSetup } from "./collaboration-fixture";
 import { installBearerDashboard } from "./auth-fixture";
 import { emptyOrgChart } from "./registry-fixture";
 
@@ -298,6 +299,28 @@ test("consent in another browser context cannot give the polling tab a grant", a
   }
 });
 
+test("an attempt conflict leaves the dashboard session intact", async ({
+  page,
+}) => {
+  await setup(page, { listening: true, conflict: true });
+  await page.evaluate(() =>
+    window.addEventListener("aidash:unauthorized", () =>
+      sessionStorage.setItem("reset", "yes"),
+    ),
+  );
+  await page
+    .getByRole("button", { name: "Connect ChatGPT", exact: true })
+    .click();
+  await expect(page.getByRole("alert")).toContainText(
+    "This authorization has ended",
+    { timeout: 10000 },
+  );
+  await expect(
+    page.getByRole("button", { name: "Connect ChatGPT", exact: true }),
+  ).toBeEnabled();
+  expect(await page.evaluate(() => sessionStorage.getItem("reset"))).toBeNull();
+});
+
 for (const first of ["paste", "receipt"]) {
   test(`a slow ${first} completes once without signing the owner out`, async ({
     page,
@@ -407,6 +430,57 @@ test("expired consent waits for an explicit retry and clears the error on succes
   await expect(expired).toBeHidden();
 });
 
+test("a blocked popup exposes the manual callback without losing the attempt", async ({
+  page,
+}) => {
+  const requests = await setup(page, { listening: true });
+  await page
+    .getByRole("button", { name: "Connect ChatGPT", exact: true })
+    .click();
+  await page.evaluate(() => {
+    window.open = () => null;
+  });
+  await page
+    .context()
+    .route("https://auth.openai.com/**", (route) =>
+      route.fulfill({ body: "Consent" }),
+    );
+  await page.getByRole("link", { name: "Continue in browser" }).click();
+  const input = page.getByLabel("Callback URL", { exact: true });
+  await expect(input).toBeVisible();
+  await input.fill(callback.replace(":1457", ":52011"));
+  await page
+    .getByRole("button", { name: "Complete connection", exact: true })
+    .click();
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  await expect(input).toBeHidden();
+  expect(
+    requests.filter((r) => r.path.endsWith("/authorizations/complete")),
+  ).toHaveLength(1);
+});
+
+test("a listening authorization still accepts a pasted callback from another machine", async ({
+  page,
+}) => {
+  const requests = await setup(page, { listening: true });
+  await page
+    .getByRole("button", { name: "Connect ChatGPT", exact: true })
+    .click();
+  await page
+    .getByText("Not completing automatically?", { exact: false })
+    .click();
+  await page
+    .getByLabel("Callback URL", { exact: true })
+    .fill(callback.replace(":1457", ":52011"));
+  await page
+    .getByRole("button", { name: "Complete connection", exact: true })
+    .click();
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  expect(
+    requests.find((r) => r.path.endsWith("/authorizations/complete"))?.body,
+  ).toEqual({ attempt_id, callback_url: callback.replace(":1457", ":52011") });
+});
+
 test("personal connect pastes a single-use callback, clears it and disconnects by revision", async ({
   page,
 }) => {
@@ -456,6 +530,86 @@ test("personal connect pastes a single-use callback, clears it and disconnects b
   ).toEqual({ expected_revision: 4 });
 });
 
+test("a Self-hosted subject sees why a PostgreSQL Store is needed", async ({
+  page,
+}) => {
+  await setup(page, { unavailable: "needs_postgres_secret_store" });
+  await expect(
+    page
+      .getByText("Plan Connections need the PostgreSQL Secret Store.")
+      .first(),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Connect ChatGPT" }),
+  ).toHaveCount(0);
+});
+
+test("configuration disablement keeps personal status and disconnect without connect", async ({
+  page,
+}) => {
+  await setup(page, {
+    connected: true,
+    unavailable: "forbidden_by_deployment",
+  });
+  await expect(
+    page.getByText("This Deployment forbids Plan Connections").first(),
+  ).toBeVisible();
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Reconnect", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Disconnect", exact: true }),
+  ).toBeEnabled();
+});
+
+test("reconnection and ineligibility have distinct persistent guidance", async ({
+  page,
+}) => {
+  await setup(page, { connected: true, state: "ineligible" });
+  await expect(
+    page
+      .getByText(
+        "Your ChatGPT plan, workspace, or current Aidash identity/Mapping is not eligible. Check your plan and current identity/Mapping.",
+      )
+      .first(),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Reconnect", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("link", { name: "Manage usage" }).first(),
+  ).toHaveAttribute("href", "https://chatgpt.com/settings/usage");
+  await page.goto("/collaboration");
+  await expect(
+    page.getByText(
+      "Your ChatGPT plan, workspace, or current Aidash identity/Mapping is not eligible. Check your plan and current identity/Mapping.",
+    ),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "Open Plan Connections", exact: true }),
+  ).toBeVisible();
+});
+
+test("expired grants ask for reconnection without hiding disconnect", async ({
+  page,
+}) => {
+  await setup(page, { connected: true, state: "needs_reconnection" });
+  await expect(
+    page
+      .getByText(
+        "Your ChatGPT plan needs reconnection. Reconnect in personal settings.",
+      )
+      .first(),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Reconnect", exact: true }),
+  ).toBeEnabled();
+  await expect(
+    page.getByRole("button", { name: "Disconnect", exact: true }),
+  ).toBeEnabled();
+});
+
 test("cancelled completion cannot publish its late result", async ({
   page,
 }) => {
@@ -499,6 +653,19 @@ test("errors never reflect a callback URL into the presentation", async ({
     "",
   );
   await expect(page.locator("body")).not.toContainText("private-code");
+});
+
+test("Deployment Administrators have no personal Plan execution settings", async ({
+  page,
+}) => {
+  const requests = await setup(page, { admin: true });
+  await expect(
+    page.getByText("Plan Connections belong to a signed-in subject."),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Connect ChatGPT", exact: true }),
+  ).toHaveCount(0);
+  expect(requests).toEqual([]);
 });
 
 for (const sameSubject of [false, true])
@@ -631,4 +798,33 @@ test("Desktop relays through its authenticated session and drops a callback afte
     ),
   ).toHaveLength(1);
   await expect(page.getByLabel("Callback URL", { exact: true })).toHaveCount(0);
+});
+
+test("a Plan Run explains its source and links to personal usage management", async ({
+  page,
+}) => {
+  const { errors } = await collaborationSetup(page, {
+    subject: true,
+    planModel: true,
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page
+    .getByRole("button", { name: "Execution history", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: "Researcher" })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await expect(
+    dialog.getByText("Using ChatGPT plan", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    dialog.getByRole("link", { name: "Manage usage", exact: true }),
+  ).toHaveAttribute("href", "https://chatgpt.com/settings/usage");
+  await expect(dialog).toContainText(
+    "When the usage limit is reached, the Run waits and retries hourly with the same Plan Connection.",
+  );
+  expect(errors).toEqual([]);
 });

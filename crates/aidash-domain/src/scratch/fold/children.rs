@@ -278,4 +278,17 @@ mod tests {
 				.is_none()
 		);
 	}
+
+	#[test]
+	fn fully_published_child_changes_leave_no_private_manifest() {
+		let old = Digest::from_bytes([1; 32]);
+		let next = Digest::from_bytes([2; 32]);
+		let before = Files::from([("shared/a".into(), old), ("shared/b".into(), old)]);
+		let after = Files::from([("shared/a".into(), next), ("shared/c".into(), next)]);
+		let merged = FinalChildren::from_views(before, &after, vec![]);
+		assert_eq!(merged.edits["shared/b"], None);
+		assert_eq!(merged.edits["shared/c"], Some(next));
+		let published = merged.edits.keys().cloned().collect();
+		assert!(merged.leftovers(&published, BTreeMap::new()).is_none());
+	}
 }

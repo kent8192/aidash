@@ -25,6 +25,15 @@ fn input(source: &str, endpoint: Option<&str>, key: Option<&str>) -> Registratio
 	}
 }
 
+#[test]
+fn a_node_of_this_deployment_pins_nothing() {
+	let request = input("aidash://brave-otter/calm-heron-e5f6g7h8", None, None);
+	assert_eq!(
+		request.requested(&own(), &owner()).unwrap(),
+		Requested::SameDeployment
+	);
+}
+
 #[rstest]
 #[case::endpoint(Some("https://peer.example.com"), None)]
 #[case::key(None, Some(KEY))]
@@ -108,5 +117,39 @@ fn disabling_a_node_of_another_deployment_asks_nothing_of_it() {
 	assert_eq!(
 		request.requested(&own(), &owner()).unwrap(),
 		Requested::Keep
+	);
+}
+
+#[test]
+fn the_three_columns_are_all_set_or_all_null() {
+	assert_eq!(
+		Counterpart::from_columns(None, None, None).unwrap(),
+		Counterpart::SameDeployment
+	);
+	let other = Counterpart::from_columns(
+		Some("https://peer.example.com".into()),
+		Some("pem".into()),
+		Some(KEY.into()),
+	)
+	.unwrap();
+	assert_eq!(
+		other.columns(),
+		(Some("https://peer.example.com"), Some("pem"), Some(KEY))
+	);
+	for partial in [
+		(Some("https://peer.example.com".to_owned()), None, None),
+		(None, Some("pem".to_owned()), None),
+		(None, None, Some(KEY.to_owned())),
+		(
+			Some("https://peer.example.com".to_owned()),
+			Some("pem".to_owned()),
+			None,
+		),
+	] {
+		assert!(Counterpart::from_columns(partial.0, partial.1, partial.2).is_err());
+	}
+	assert!(
+		Counterpart::from_columns(Some("e".into()), Some("p".into()), Some("short".into()))
+			.is_err()
 	);
 }

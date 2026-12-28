@@ -314,6 +314,33 @@ mod tests {
 	}
 
 	#[test]
+	fn an_item_output_folder_folds_whole_inside_its_own_thread_only() {
+		let thread = Uuid::new_v4();
+		let other = Uuid::new_v4();
+		let scope = FoldScope::new(thread, None, std::iter::empty());
+		let folder = FoldScope::item_output_folder(thread, "ocr", "book-1");
+		assert_eq!(folder, format!("/work/threads/{thread}/queues/ocr/book-1/"));
+		let inside = folder.trim_start_matches("/work/");
+		let mut rules = FoldIgnores::default();
+		rules.add(&format!("threads/{thread}"), b"*.md\n").unwrap();
+		for file in ["ocr.md", "build/page-1.txt", "node_modules/x/y.json"] {
+			let path = format!("{inside}{file}");
+			assert!(scope.includes(&path), "{path}");
+			assert!(scope.item_output(&path), "{path}");
+		}
+		assert!(rules.ignored(&format!("{inside}ocr.md")));
+		for path in [
+			format!("threads/{other}/queues/ocr/book-1/ocr.md"),
+			format!("threads/{thread}/queues/ocr/book-1"),
+			format!("threads/{thread}/queues/ocr/"),
+			"queues/ocr/book-1/ocr.md".into(),
+		] {
+			assert!(!scope.item_output(&path), "{path}");
+		}
+		assert!(!scope.includes(&format!("threads/{thread}/build/out.txt")));
+	}
+
+	#[test]
 	fn not_folded_groups_by_top_level_name_and_skips_expected_drops() {
 		let thread = Uuid::new_v4();
 		let other = Uuid::new_v4();
@@ -354,5 +381,78 @@ mod tests {
 				},
 			]
 		);
+	}
+
+	#[test]
+	fn not_folded_counts_child_overwrites_once_and_omits_deletions() {
+		use crate::capabilities::Digest;
+
+		let scope = FoldScope::new(Uuid::new_v4(), None, std::iter::empty());
+		let mut children = children::FinalChildren::default();
+		let written = Some(Digest::from_bytes([1; 32]));
+		children.edits.extend([
+			("tmp/updated".into(), written),
+			("removed".into(), None),
+			("added".into(), written),
+		]);
+		let found = scope.not_folded(
+			["tmp/updated", "removed", "untouched"],
+			&children,
+			&FoldIgnores::default(),
+		);
+		assert_eq!(
+			found,
+			vec![
+				NotFolded::File("added".into()),
+				NotFolded::Directory {
+					path: "tmp".into(),
+					files: 1,
+				},
+				NotFolded::File("untouched".into()),
+			]
+		);
+	}
+
+	#[test]
+	fn not_folded_notice_lists_collapses_and_caps_entries() {
+		assert_eq!(not_folded_notice(&[]), None);
+		let few = [
+			NotFolded::File("ocr_manifest.json".into()),
+			NotFolded::Directory {
+				path: "tmp".into(),
+				files: 3,
+			},
+			NotFolded::Directory {
+				path: "one".into(),
+				files: 1,
+			},
+		];
+		assert_eq!(
+			not_folded_notice(&few),
+			Some(PodNotice::NotFolded {
+				paths: vec![
+					"/work/ocr_manifest.json".into(),
+					"/work/tmp/ (3 files)".into(),
+					"/work/one/ (1 file)".into(),
+				],
+				more: 0,
+			})
+		);
+		let many: Vec<_> = (0..25)
+			.map(|i| NotFolded::File(format!("f{i:02}")))
+			.collect();
+		let Some(PodNotice::NotFolded { paths, more }) = not_folded_notice(&many) else {
+			panic!("25 paths were not Folded");
+		};
+		assert_eq!(paths.last().map(String::as_str), Some("/work/f19"));
+		assert_eq!(more, 5);
+	}
+
+	#[test]
+	fn component_boundaries_distinguish_files_and_directories() {
+		let files = BTreeMap::from([("lib/item".into(), ()), ("library".into(), ())]);
+		assert!(file_directory_conflict(&files, "lib"));
+		assert!(file_directory_conflict(&files, "library/child"));
+		assert!(!file_directory_conflict(&files, "lib/items"));
 	}
 }

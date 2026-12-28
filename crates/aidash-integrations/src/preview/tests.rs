@@ -1,5 +1,32 @@
 use super::*;
 
+#[test]
+fn the_session_cookie_is_host_only_and_framed_cross_site() {
+	let cookie = session_cookie("secret", 3600);
+	assert_eq!(
+		cookie,
+		"__Host-aidash-preview=secret; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=None; Partitioned"
+	);
+	assert!(cookie.contains("__Host-"));
+	assert!(!cookie.contains("Domain"));
+	assert!(cookie.contains("Path=/"));
+	assert!(cookie.contains("Secure"));
+	assert!(cookie.contains("HttpOnly"));
+	assert!(cookie.contains("SameSite=None"));
+	assert!(cookie.contains("Partitioned"));
+}
+
+#[test]
+fn only_this_gateways_cookie_is_read() {
+	assert_eq!(
+		session_value("other=1; __Host-aidash-preview=abc; more=2"),
+		Some("abc")
+	);
+	assert_eq!(session_value("__Host-aidash-preview="), None);
+	assert_eq!(session_value("__Host-aidash-preview"), None);
+	assert_eq!(session_value("other=1"), None);
+}
+
 use aidash_application::preview::{Authority, Exchange, Page};
 use async_trait::async_trait;
 use std::sync::Mutex;
@@ -152,6 +179,27 @@ async fn a_preview_response_carries_the_confinement_headers() {
 }
 
 #[tokio::test]
+async fn a_pdf_response_is_inline() {
+	let fake = Fake {
+		page: Some(page("application/pdf", Some("inline"))),
+		revoked: false,
+		served: Mutex::new(Vec::new()),
+	};
+	let response = dispatch(
+		&fake,
+		Some("label.aidashusercontent.app"),
+		&hyper::Method::GET,
+		"/",
+		"",
+		Some("__Host-aidash-preview=session"),
+	)
+	.await;
+	let (_, headers, _) = body(response).await;
+	assert_eq!(headers[hyper::header::CONTENT_TYPE], "application/pdf");
+	assert_eq!(headers[hyper::header::CONTENT_DISPOSITION], "inline");
+}
+
+#[tokio::test]
 async fn a_revoked_viewer_gets_forbidden_on_the_next_request() {
 	let fake = Fake {
 		page: Some(page("text/html", None)),
@@ -229,6 +277,24 @@ fn a_forwarded_request_never_carries_the_viewer_s_cookies() {
 	] {
 		assert!(!forwarded_request_header(name), "{name}");
 	}
+}
+
+#[test]
+fn a_pod_response_may_not_replace_the_confinement_headers() {
+	for name in [
+		"content-security-policy",
+		"content-length",
+		"connection",
+		"transfer-encoding",
+		"cross-origin-resource-policy",
+		"cross-origin-opener-policy",
+		"origin-agent-cluster",
+		"x-aidash-viewer-token",
+	] {
+		assert!(!forwarded_response_header(name), "{name}");
+	}
+	assert!(forwarded_response_header("content-type"));
+	assert!(forwarded_response_header("set-cookie"));
 }
 
 struct LiveAuthority {
@@ -1225,6 +1291,45 @@ async fn a_starting_app_answers_within_its_limit(
 	let (status, headers, _) = body(response).await;
 	assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 	assert_eq!(headers[header::CONTENT_TYPE], media_type);
+}
+
+#[tokio::test]
+async fn a_page_says_why_the_app_does_not_open() {
+	let page = |kind, language| {
+		app::waiting(
+			kind,
+			&hyper::Method::GET,
+			&header_map(&[("sec-fetch-dest", "iframe"), ("accept-language", language)]),
+		)
+	};
+	for (kind, language, status, text) in [
+		(
+			app::Waiting::Failed,
+			"en-US",
+			StatusCode::BAD_GATEWAY,
+			"The app does not start",
+		),
+		(
+			app::Waiting::Withdrawn,
+			"en-US",
+			StatusCode::GONE,
+			"This app was withdrawn",
+		),
+		(
+			app::Waiting::Withdrawn,
+			"ja,en;q=0.8",
+			StatusCode::GONE,
+			"取り下げられました",
+		),
+	] {
+		let (answered, headers, bytes) = body(page(kind, language)).await;
+		assert_eq!(answered, status);
+		assert_isolation_headers(&headers);
+		let html = String::from_utf8(bytes).unwrap();
+		assert!(html.contains(text), "{html}");
+		// Nothing changes by waiting, so the page does not load itself again.
+		assert!(!html.contains("aria-busy=\"true\""));
+	}
 }
 
 fn decode_http_body(head_lower: &str, raw_body: &str) -> String {

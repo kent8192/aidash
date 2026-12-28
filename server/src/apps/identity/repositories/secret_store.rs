@@ -1007,3 +1007,21 @@ impl Store for PostgresStore {
 		self.delete_scoped(outside, tenant, resource, true).await
 	}
 }
+
+#[cfg(test)]
+mod database_failure_tests {
+	use super::*;
+
+	#[test]
+	fn temporary_database_errors_remain_typed_and_non_database_errors_stay_redacted() {
+		let timeout = reinhardt::core::exception::DatabaseError::new(
+			reinhardt::core::exception::DatabaseErrorKind::Timeout,
+			"database timed out",
+		);
+		assert!(matches!(db_error(timeout), Error::TemporaryDatabase(_)));
+		let other = native_db_error(crate::Error::Invalid("sensitive detail".into()));
+		assert!(
+			matches!(other, Error::Upstream(failure) if failure.to_string() == "Secret Store is unavailable")
+		);
+	}
+}

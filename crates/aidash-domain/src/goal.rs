@@ -464,6 +464,13 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn goals_are_independent_of_model_windows() {
+		assert!(validate_goal(Some(" ")).is_err());
+		assert!(validate_goal(Some(&"界".repeat(40000))).is_ok());
+		assert!(validate_goal(None).is_ok());
+	}
+
+	#[test]
 	fn verdict_requires_a_supported_verdict_and_a_bounded_reason() {
 		let reason = "界".repeat(2_000);
 		let ready = serde_json::json!({"verdict": "not_yet", "reason": reason, "unmet_criterion":"report totals", "correction":"add the missing sum"});
@@ -728,5 +735,30 @@ mod tests {
 				..
 			}) if reference == &qwen_local.reference
 		));
+	}
+
+	#[test]
+	fn verdict_record_defaults_and_preserves_same_family_judge_on_adopt() {
+		let legacy_json = serde_json::json!({
+			"run_id": Uuid::new_v4(),
+			"response_epoch": 1,
+			"goal": "Ship it",
+			"judgment": {"verdict": "met", "reason": "Done"},
+			"judged_at": "2026-01-01T00:00:00Z",
+			"cost_nanocredits": 10,
+			"model": {"id": "judge", "version": "1.0.0"}
+		});
+		let decoded: VerdictRecord = serde_json::from_value(legacy_json).unwrap();
+		assert!(!decoded.same_family_judge);
+
+		let attempt_id = AttemptId::new();
+		let record = VerdictRecord {
+			same_family_judge: true,
+			..decoded
+		}
+		.identified(Uuid::new_v4(), attempt_id, scope::GoalRevision(1))
+		.unwrap();
+		let adopted = record.adopt(attempt_id, scope::GoalRevision(1));
+		assert!(adopted.unwrap().same_family_judge());
 	}
 }

@@ -182,6 +182,47 @@ async fn registration_refuses_a_tool_endpoint_at_a_private_address_unless_its_or
 
 #[rstest::rstest]
 #[tokio::test]
+async fn registry_assigns_uuid_v7_to_blank_ids_and_preserves_explicit_ids(
+	#[future(awt)] application_fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = application_fixture.runtime.parts();
+	let token = tenant_token(&f.store, "acme").await;
+	let app = application_fixture.application.clone();
+	let mut generated = Vec::new();
+	for id in ["", "", "explicit-tool"] {
+		let mut entry = tool(id);
+		entry.name.insert("en".into(), "calm-otter".into());
+		let (status, result) = common::post(&app, &token, "/api/registry", json!(entry)).await;
+		assert_eq!(status, 200, "{result}");
+		let assigned = result["id"].as_str().unwrap();
+		if id.is_empty() {
+			assert_eq!(Uuid::parse_str(assigned).unwrap().get_version_num(), 7);
+			generated.push(assigned.to_owned());
+		} else {
+			assert_eq!(assigned, id);
+		}
+		assert_eq!(
+			aidash_server::database::test_root(async |outside| f
+				.registry
+				.get(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+					assigned,
+					"1.0.0"
+				)
+				.await)
+			.await
+			.unwrap()
+			.id,
+			assigned
+		);
+	}
+	assert_ne!(generated[0], generated[1]);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn ancestor_dependencies_and_invalid_local_executor_are_rejected(
 	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
@@ -407,6 +448,127 @@ async fn run_message_retries_have_one_durable_effect(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn scoped_run_details_keep_memory_home_namespace(
+	#[future(awt)] application_fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = application_fixture.runtime.parts();
+	let app = application_fixture.application.clone();
+	let (_, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	assert_eq!(
+		common::post(
+			&app,
+			&token,
+			&format!("/api/tasks/{task}/claim"),
+			json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}})
+		)
+		.await
+		.0,
+		200
+	);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
+	let (status, details) = common::get(&app, &token, &format!("/api/executions/{}", run.id)).await;
+	assert_eq!(status, 200, "{details}");
+	assert!(
+		details["memory"].is_null(),
+		"an Agent without a memory provider has no bank binding"
+	);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+fn agent_versions_fit_the_authorization_identity_limit() {
+	// The qualified identity reserves the largest Node address.
+	let room = 256 - aidash_domain::nodes::NodeAddress::MAX_LEN - "/agents/@".len();
+	let mut entry = tool(&"a".repeat(100));
+	entry.kind = "agent".into();
+	entry.config = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"test","bindings":[],"remove_default":[]});
+	entry.version = format!("1.0.0+{}", "x".repeat(room - 100 - "1.0.0+".len()));
+	aidash_server::registry::validate(&entry).unwrap();
+	entry.version.push('x');
+	assert!(aidash_server::registry::validate(&entry).is_err());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn large_agent_context_does_not_gate_registration(
+	#[future(awt)] application_fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = application_fixture.runtime.parts();
+	let app = application_fixture.application.clone();
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let mut skill = tool("large-skill");
+	skill.kind = "skill".into();
+	skill.config = json!({"instructions":"x".repeat(60000)});
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		skill.clone(),
+	)
+	.await;
+	skill.id = "large-skill-second".into();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		skill,
+	)
+	.await;
+	let mut large_tool = tool("large-schema");
+	large_tool.schema = json!({"type":"object","description":"x".repeat(128000)});
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		large_tool,
+	)
+	.await;
+	for source in ["instructions", "skills", "tools"] {
+		let mut agent = crate::common::registry_entry(
+			&f.registry,
+			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			"research",
+			"1.0.0",
+		)
+		.await;
+		agent.id = format!("oversized-{source}");
+		agent.binding_normalization = None;
+		if source == "instructions" {
+			agent.config["instructions"] = json!("x".repeat(128000));
+		} else {
+			let (kind, ids) = if source == "skills" {
+				("skill", vec!["large-skill", "large-skill-second"])
+			} else {
+				("tool", vec!["large-schema"])
+			};
+			agent.config["bindings"] = json!(ids.into_iter().map(|id| json!({"kind":kind,"target":{"registry_deployment":f.config.deployment,"id":id,"version":"1.0.0"},"narrow":{}})).collect::<Vec<_>>());
+		}
+		// The context estimate limits optional material when building a request.
+		let (status, body) = common::post(&app, &token, "/api/registry", json!(agent)).await;
+		assert_eq!(status, 200, "{source}: {body}");
+		assert_eq!(body["id"], agent.id);
+		let stored = crate::common::registry_entry(
+			&f.registry,
+			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			&agent.id,
+			&agent.version,
+		)
+		.await;
+		assert_eq!(stored.config["instructions"], agent.config["instructions"]);
+		if source != "instructions" {
+			assert_eq!(
+				stored.config["bindings"].as_array().unwrap().len(),
+				agent.config["bindings"].as_array().unwrap().len()
+			);
+		}
+	}
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn malformed_broker_messages_do_not_stop_valid_delivery(
 	#[from(common::native_application)] application_future: common::ApplicationFuture,
 	#[future(awt)]
@@ -622,6 +784,26 @@ async fn thread_messages_deduplicate_retries_and_isolate_actor_and_thread_keys(
 		.0,
 		200
 	);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn subject_conversation_returns_the_committed_task_revision(
+	#[future(awt)] application_fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = application_fixture.runtime.parts();
+	let app = application_fixture.application.clone();
+	let (_, _token, handoff) =
+		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let task = aidash_server::database::test_root(async |outside| {
+		f.store
+			.task(outside, &TEST_FIXTURE, handoff.agent_task)
+			.await
+	})
+	.await
+	.unwrap();
+	assert!(task.revision > 0);
 	cleanup(f, &url, &schema).await;
 }
 

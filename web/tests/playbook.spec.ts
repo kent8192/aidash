@@ -112,6 +112,26 @@ async function open(
   await page.goto("/collaboration?channel=thread-one");
   await page.getByRole("tab", { name: "Graph View" }).click();
 }
+test("Thread URL opens its Card, graph, work, reasons and linked Thread", async ({
+  page,
+}) => {
+  await open(page);
+  await expect(page.getByText("T-17", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText("Publish findings", { exact: false }),
+  ).toBeVisible();
+  await page
+    .getByRole("list", { name: "Participant lanes" })
+    .getByRole("button", { name: "writer" })
+    .click();
+  await expect(
+    page.getByText("Reference · writer@1", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByRole("link", { name: "Open Thread" })).toHaveAttribute(
+    "href",
+    "/collaboration?channel=nested",
+  );
+});
 test("two Graph Views wait for Retry-After and recover in place", async ({
   page,
   browser,
@@ -426,6 +446,54 @@ test("drawing Threads and editing a Back Pass sends the written graph", async ({
       ],
     });
 });
+test("save the current revision as a Registry draft", async ({ page }) => {
+  await open(page);
+  let payload: unknown;
+  await page.route("**/api/threads/thread-one/drafts", (r) => {
+    payload = r.request().postDataJSON();
+    return r.fulfill({ json: { id: "independent-review", version: "1.0.0" } });
+  });
+  await page
+    .getByText("Save as Playbook draft", { exact: true })
+    .first()
+    .click();
+  const form = page.locator("form").filter({
+    has: page.getByRole("button", { name: "Save as Playbook draft" }),
+  });
+  await form.getByLabel("Name", { exact: true }).fill("Independent review");
+  await form.getByLabel("Description").fill("For reports");
+  await form.getByRole("button").click();
+  await expect(form.getByRole("status")).toContainText(
+    "independent-review@1.0.0",
+  );
+  expect(payload).toEqual({
+    revision: 1,
+    name: "Independent review",
+    description: "For reports",
+  });
+});
+test("an empty conducted Thread allows a writer to design the first team", async ({
+  page,
+}) => {
+  await open(page, { ...snapshot, topology: null, participants: [] });
+  await expect(
+    page.getByRole("list", { name: "Participant lanes" }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "Edit topology" }).click();
+  await page.getByLabel("Topology document").fill(JSON.stringify(doc));
+  await page
+    .getByLabel("Reason for the request")
+    .fill("Two reviewers requested");
+  let request: unknown;
+  await page.route("**/api/threads/thread-one/topology/requests", (r) => {
+    request = r.request().postDataJSON();
+    return r.fulfill({ json: {} });
+  });
+  await page.getByRole("button", { name: "Send Topology Request" }).click();
+  await expect
+    .poll(() => request)
+    .toMatchObject({ expected_revision: 0, document: doc });
+});
 test("a missing Conductor model links to the editable Tenant default", async ({
   page,
 }) => {
@@ -530,6 +598,77 @@ test("Registry authoring reads a Playbook and registers the document for approva
   await expect
     .poll(() => body)
     .toMatchObject({ kind: "playbook", config: playbook });
+});
+test("the Duty history reads its pinned Playbook in full", async ({ page }) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  const duty = {
+    id: "daily",
+    title: "Daily report",
+    thread_id: "thread-one",
+    mission: "Check reports",
+    procedure: "Review",
+    // The server names one target, so a Playbook Duty has no Agent.
+    agent: null,
+    status: "active",
+    requester: "alice",
+    mine: true,
+    trigger: null,
+    playbook: { id: "books", version: "1.0.0" },
+  };
+  await page.route("**/api/duties?scope=mine", (r) =>
+    r.fulfill({ json: [duty] }),
+  );
+  await page.route("**/api/duties/daily", (r) =>
+    r.fulfill({ json: { duty, ticks: [] } }),
+  );
+  await page.route("**/api/registry/books/1.0.0", (r) =>
+    r.fulfill({
+      json: {
+        id: "books",
+        version: "1.0.0",
+        kind: "playbook",
+        name: { en: "Books to Skills" },
+        description: { en: "Turn books into Skills" },
+        capabilities: [],
+        tags: [],
+        languages: ["en"],
+        skills: [],
+        schema: {},
+        config: playbookDoc(),
+      },
+    }),
+  );
+  await page.goto("/settings?view=schedules");
+  await page.getByRole("button", { name: "Daily report", exact: true }).click();
+  const reading = page.getByRole("region", { name: "Playbook" });
+  await expect(reading).toContainText("One Skill per book.");
+  await expect(reading).toContainText("Every book has a Skill.");
+  await expect(reading).toContainText("Writes");
+});
+test("large teams render one node and lane for every Participant", async ({
+  page,
+}) => {
+  const members = Array.from({ length: 81 }, (_, i) => ({
+    ...member("reviewer"),
+    id: "slot" + i,
+  }));
+  const parallel = {
+    ...doc,
+    participants: members,
+    threads: [],
+    entry_points: members.map((p) => p.id),
+    exit_points: members.map((p) => p.id),
+  };
+  await open(page, {
+    ...snapshot,
+    topology: { revision: 2, document: parallel },
+  });
+  await expect(
+    page.getByLabel("Topology drawing").getByRole("button"),
+  ).toHaveCount(81);
+  await expect(
+    page.getByRole("list", { name: "Participant lanes" }).getByRole("listitem"),
+  ).toHaveCount(81);
 });
 test("Work Queue badges render live metrics and drill down into child item tasks", async ({
   page,
@@ -973,6 +1112,42 @@ test("Thread start offers Playbooks and refuses as-written use with the reason",
   await expect(dialog.getByText(/Open Seats/).first()).toBeVisible();
 });
 
+test("Thread start sends the chosen Playbook and as-written use", async ({
+  page,
+}) => {
+  await setup(page, {
+    subject: true,
+    locale: "en-US",
+    playbooks: [
+      { id: "books", name: "Books to Skills", config: playbookDoc() },
+    ],
+  });
+  let body: Record<string, unknown> | undefined;
+  await page.route("**/api/threads", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    body = route.request().postDataJSON();
+    return route.fulfill({ json: { id: "thread-new" } });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "New request", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByRole("textbox", { name: "Request", exact: true })
+    .fill("Turn these books into Skills");
+  await dialog.getByRole("checkbox", { name: /Books to Skills/ }).check();
+  await dialog.getByRole("radio", { name: "Use it as written" }).check();
+  await dialog
+    .getByRole("button", { name: "Send request", exact: true })
+    .click();
+  await expect
+    .poll(() => body)
+    .toMatchObject({
+      request: "Turn these books into Skills",
+      playbooks: [{ id: "books", version: "1.0.0" }],
+      playbook_use: "as_written",
+    });
+});
+
 test("Thread start asks for the standing Duty a Playbook leaves open", async ({
   page,
 }) => {
@@ -1116,6 +1291,78 @@ test("Duty form hands the work to the Conductor once it has a Goal", async ({
   expect(body).not.toHaveProperty("playbook");
 });
 
+test("Playbook editor shows each violation on its Task and refuses to save", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  await page.goto("/settings?view=registry");
+  await page
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("playbook");
+  await dialog
+    .getByLabel("Playbook document")
+    .fill(JSON.stringify(playbookDoc()));
+  const task = dialog.getByRole("group", { name: /Task · write/ });
+  await expect(task.getByLabel("Deliverable")).toHaveValue(
+    "One Skill per book.",
+  );
+  await task.getByLabel("Deliverable").fill("");
+  await task.getByLabel("Deliverable").blur();
+  await expect(
+    task.getByRole("list", { name: "Task violations" }),
+  ).toContainText("Name the deliverable.");
+  await dialog.getByLabel("Name", { exact: true }).fill("Books to Skills");
+  await dialog
+    .getByLabel("Description", { exact: true })
+    .fill("Turn books into Skills");
+  let posted = false;
+  await page.route("**/api/registry", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    posted = true;
+    return route.fulfill({ json: { id: "books", version: "1.0.0" } });
+  });
+  await dialog
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  await expect(
+    dialog.getByText("Fix the Playbook violations before saving."),
+  ).toBeVisible();
+  expect(posted).toBe(false);
+});
+
+test("Playbook editor adds a Task and an Open Seat", async ({ page }) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  await page.goto("/settings?view=registry");
+  await page
+    .getByRole("button", { name: "Register entity", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Entity type").selectOption("playbook");
+  const field = dialog.getByLabel("Playbook document");
+  await field.fill(JSON.stringify(playbookDoc()));
+  const tasks = dialog.getByRole("group", { name: /^Tasks/ });
+  await tasks.getByLabel("New Task ID").fill("review");
+  await tasks.getByRole("button", { name: "Add Task" }).click();
+  await expect(dialog.getByLabel("Task", { exact: true })).toHaveValue("1");
+  await dialog.getByText("Participants and Threads", { exact: true }).click();
+  await dialog.getByLabel("New item ID").fill("helper");
+  await dialog.getByRole("button", { name: "Add seat" }).click();
+  await dialog.getByLabel("Edit item").selectOption("p/helper");
+  await dialog.getByLabel("Seat description").fill("Helps the writer");
+  await dialog.getByLabel("Seat reason").fill("One helper per Task");
+  const document = JSON.parse(await field.inputValue());
+  expect(document.tasks).toHaveLength(2);
+  expect(document.tasks[1].id).toBe("review");
+  expect(
+    document.tasks[1].topology.participants.some(
+      (seat: { id: string; kind: string }) =>
+        seat.id === "helper" && seat.kind === "any",
+    ),
+  ).toBe(true);
+});
+
 test("a Playbook version is read in full and exported as one file", async ({
   page,
 }) => {
@@ -1219,6 +1466,51 @@ test("Playbook import sends the file and lists the missing Agents", async ({
   expect(posted).toMatchObject({ id: "books", config: ghost });
 });
 
+for (const [id, source] of [
+  ["ad", "b"],
+  ["bc", "a"],
+]) {
+  test(`dragging to crossing Thread ${id} extends only that Thread`, async ({
+    page,
+  }) => {
+    const draft: Topology = {
+      ...doc,
+      participants: ["a", "b", "c", "d"].map(member),
+      entry_points: ["a", "b"],
+      exit_points: ["c", "d"],
+      threads: ["ad", "bc"].map((name) => ({
+        ...doc.threads[0],
+        id: name,
+        participants: [...name],
+        writers: [...name],
+        pass: [[name[0], name[1]]],
+      })),
+    };
+    await open(page, {
+      ...snapshot,
+      topology: { revision: 1, document: draft },
+    });
+    await page.getByRole("button", { name: "Edit topology" }).click();
+    const editor = page.locator("details").filter({
+      has: page.getByText("Participants and Threads", { exact: true }),
+    });
+    await editor.getByText("Participants and Threads", { exact: true }).click();
+    const graph = editor.getByLabel("Topology drawing");
+    await graph
+      .locator(
+        `[data-topology-target="participant"][data-topology-id="${source}"]`,
+      )
+      .dragTo(graph.getByRole("button", { name: id, exact: true }), {
+        timeout: 5000,
+      });
+    await expect(editor.getByLabel("Edit item")).toHaveValue("t/" + id);
+    await expect(
+      graph.locator(`[data-topology-thread="${id}"] circle`),
+    ).toHaveCount(1);
+    await expect(graph.locator("[data-topology-thread] circle")).toHaveCount(1);
+  });
+}
+
 function ocrRevisionDoc(includeAuditor: boolean): Topology {
   const participants = [
     member("feeder"),
@@ -1310,6 +1602,200 @@ function ocrRevisionDoc(includeAuditor: boolean): Topology {
     ],
   };
 }
+
+test("Graph View expands only the selected Work Queue item with pinned revision, participants, history, and outputs", async ({
+  page,
+}) => {
+  const rev1Doc = ocrRevisionDoc(false);
+  const rev2Doc = ocrRevisionDoc(true);
+  await open(page, {
+    ...snapshot,
+    topology: { revision: 2, document: rev2Doc },
+    work_queues: [
+      {
+        queue: "ocr-pages",
+        current_wave: "wave-2",
+        total: 3,
+        pending: 1,
+        running: 1,
+        waiting_outage: 0,
+        completed: 1,
+        failed: 0,
+        fold_conflicts: 0,
+        cancelled: 0,
+        current_concurrency: 2,
+        max_concurrency: 2,
+        capacity_waiting: true,
+        circuit_broken: false,
+        items: [
+          {
+            item_id: "page-01",
+            wave: "wave-1",
+            wave_name: "OCR Batch",
+            status: "running",
+            attempts: 2,
+            wait_reason: "Waiting for reviewer reply on req-page-1",
+            revision: 1,
+            output_dir: "/work/queues/ocr-pages/page-01/",
+            child_task_id: "item-task-01",
+            participants: [
+              {
+                id: "reader",
+                task_id: "task-reader-01",
+                status: "waiting_on_person",
+                wait_reason: "Waiting on req-page-1",
+              },
+              {
+                id: "reviewer",
+                task_id: "task-reviewer-01",
+                status: "running",
+              },
+            ],
+            history: [
+              {
+                seq: 2,
+                operation: "ask",
+                from: "reader",
+                to: "reviewer",
+                thread: "read-review",
+                request_id: "req-page-1",
+                reason: "Verify table numbers",
+              },
+              {
+                seq: 1,
+                operation: "dispatch",
+                to: "reader",
+                thread: "feed-read",
+              },
+              {
+                seq: 3,
+                operation: "back_pass",
+                from: "joiner",
+                to: "reader",
+                thread: "join-read-back",
+                round: 1,
+                reason: "Re-read blurry footer",
+              },
+              {
+                seq: 4,
+                operation: "retry",
+                to: "reviewer",
+                reason: "Recovered Pod restart",
+              },
+            ],
+            topology: rev1Doc,
+          },
+          {
+            item_id: "page-02",
+            wave: "wave-2",
+            wave_name: "OCR Batch",
+            status: "completed",
+            attempts: 1,
+            revision: 2,
+            output_dir: "/work/queues/ocr-pages/page-02/",
+            child_task_id: "item-task-02",
+            summary: "Completed page 2 with audited figures",
+            acp: {
+              exchange_id: "ex-page-02",
+              harness: "claude-code",
+              saved_files: [
+                {
+                  path: "/work/queues/ocr-pages/page-02/page-02.md",
+                  sha256: "abcdef1234567890abcdef",
+                  bytes: 1280,
+                },
+              ],
+            },
+            participants: [
+              { id: "reader", status: "completed" },
+              { id: "reviewer", status: "completed" },
+              { id: "auditor", status: "completed" },
+              { id: "joiner", status: "completed" },
+            ],
+            history: [
+              {
+                seq: 1,
+                operation: "dispatch",
+                to: "reader",
+                thread: "feed-read",
+              },
+              {
+                seq: 2,
+                operation: "reply",
+                from: "reviewer",
+                to: "reader",
+                thread: "read-review",
+                request_id: "req-page-2",
+              },
+              {
+                seq: 3,
+                operation: "join",
+                from: "auditor",
+                to: "joiner",
+                thread: "audit-join",
+              },
+              {
+                seq: 4,
+                operation: "complete",
+                from: "joiner",
+                to: "collector",
+                thread: "collect",
+              },
+            ],
+            topology: rev2Doc,
+          },
+        ],
+      },
+    ],
+  });
+
+  const badge = page.getByRole("button", { name: /Work Queue: ocr-pages/ });
+  await expect(badge).toContainText("1/3");
+  await expect(badge).toContainText("Running 1");
+  await expect(badge).toContainText("Concurrency 2/2");
+  await expect(badge).toContainText("Capacity waiting");
+
+  await badge.click();
+  const panel = page.getByRole("region", { name: "Work Queue · ocr-pages" });
+  await expect(panel).toContainText("OCR Batch (wave-1)");
+  await expect(panel).toContainText("OCR Batch (wave-2)");
+  await expect(panel).toContainText("Attempts: 2");
+  await expect(panel).toContainText("Revision 1 (pinned)");
+  await expect(panel).toContainText(
+    "Waiting: Waiting for reviewer reply on req-page-1",
+  );
+  await expect(
+    page.getByRole("region", { name: "Work Queue item details · page-01" }),
+  ).toHaveCount(0);
+
+  await panel.getByRole("button", { name: "page-01 Expand item" }).click();
+  const page1Details = page.getByRole("region", {
+    name: "Work Queue item details · page-01",
+  });
+  await expect(page1Details).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Work Queue item details · page-02" }),
+  ).toHaveCount(0);
+  await expect(page1Details).toContainText("Item Topology (Revision 1)");
+  await expect(page1Details).toContainText("task-reader-01");
+  await expect(page1Details).toContainText("Request: req-page-1");
+  await expect(page1Details).toContainText("Round 1");
+  await expect(page1Details).toContainText("Recovered Pod restart");
+  await expect(page1Details).toContainText("Back Pass · ×2 · Fixed");
+
+  await panel.getByRole("button", { name: "page-02 Expand item" }).click();
+  await expect(page1Details).toHaveCount(0);
+  const page2Details = page.getByRole("region", {
+    name: "Work Queue item details · page-02",
+  });
+  await expect(page2Details).toBeVisible();
+  await expect(page2Details).toContainText("Item Topology (Revision 2)");
+  await expect(page2Details).toContainText("Joins: joiner");
+  await expect(page2Details).toContainText(
+    "Completed page 2 with audited figures",
+  );
+  await expect(page2Details).toContainText("page-02.md (1280 B");
+});
 
 test("Replay reconstructs Work Queue revision changes and hides unauthorized stale historical data", async ({
   page,
@@ -1552,6 +2038,182 @@ test("Replay reconstructs Work Queue revision changes and hides unauthorized sta
   );
   await expect(panel).toHaveCount(0);
 });
+
+for (const locale of ["en-US", "ja-JP"] as const) {
+  test(`Graph View derives delivery counts from visible item deliveries and shows item decisions, versions, reasons, and evidence in ${locale}`, async ({
+    page,
+  }) => {
+    const ja = locale === "ja-JP";
+    const docWithAuditor = ocrRevisionDoc(true);
+    await open(
+      page,
+      {
+        ...snapshot,
+        topology: { revision: 2, document: docWithAuditor },
+        work_queues: [
+          {
+            queue: "ocr-pages",
+            current_wave: "wave-1",
+            total: 4,
+            pending: 1,
+            running: 0,
+            waiting_outage: 0,
+            completed: 3,
+            failed: 0,
+            fold_conflicts: 0,
+            cancelled: 0,
+            current_concurrency: 0,
+            max_concurrency: 2,
+            circuit_broken: false,
+            items: [
+              {
+                item_id: "page-01",
+                wave: "wave-1",
+                status: "completed",
+                revision: 2,
+                output_dir: "/work/queues/ocr-pages/page-01/",
+                deliveries: [
+                  {
+                    recipient: "translator",
+                    state: "accepted",
+                    version: 1,
+                    evidence: "verified",
+                  },
+                  {
+                    recipient: "archivist",
+                    state: "on_hold",
+                    version: 1,
+                    reason: "unconfirmed_reply",
+                    evidence: "unverifiable",
+                  },
+                ],
+                topology: docWithAuditor,
+              },
+              {
+                item_id: "page-02",
+                wave: "wave-1",
+                status: "completed",
+                revision: 2,
+                output_dir: "/work/queues/ocr-pages/page-02/",
+                deliveries: [
+                  {
+                    recipient: "translator",
+                    state: "accepted",
+                    version: 2,
+                    evidence: "verified",
+                  },
+                  {
+                    recipient: "archivist",
+                    state: "rejected",
+                    version: 2,
+                    reason: "mismatch",
+                    evidence: "absent",
+                  },
+                ],
+                topology: docWithAuditor,
+              },
+              {
+                item_id: "page-03",
+                wave: "wave-1",
+                status: "completed",
+                revision: 2,
+                output_dir: "/work/queues/ocr-pages/page-03/",
+                topology: docWithAuditor,
+              },
+            ],
+          },
+        ],
+      },
+      locale,
+    );
+
+    const badge = page.getByRole("button", {
+      name: new RegExp(`${ja ? "ワークキュー" : "Work Queue"}: ocr-pages`),
+    });
+    await expect(badge).toContainText("3/4");
+    const expectedSummary = ja
+      ? "配信 4 · 受理 2 · 保留 1 · 却下 1"
+      : "Deliveries 4 · Accepted 2 · On hold 1 · Rejected 1";
+    await expect(badge).toContainText(ja ? "配信 4" : "Deliveries 4");
+    await expect(badge).toContainText(ja ? "受理 2" : "Accepted 2");
+    await expect(badge).toContainText(ja ? "保留 1" : "On hold 1");
+    await expect(badge).toContainText(ja ? "却下 1" : "Rejected 1");
+
+    await badge.click();
+    const panel = page.getByRole("region", {
+      name: `${ja ? "ワークキュー" : "Work Queue"} · ocr-pages`,
+    });
+    await expect(panel).toContainText(expectedSummary);
+
+    const detailsTitle = ja
+      ? "ワークキュー項目の詳細"
+      : "Work Queue item details";
+    await expect(
+      page.getByRole("region", { name: `${detailsTitle} · page-01` }),
+    ).toHaveCount(0);
+
+    await panel
+      .getByRole("button", {
+        name: `page-01 ${ja ? "項目を展開" : "Expand item"}`,
+      })
+      .click();
+    const page1Details = page.getByRole("region", {
+      name: `${detailsTitle} · page-01`,
+    });
+    const page1Deliveries = page1Details.getByRole("list", {
+      name: `${ja ? "配信結果" : "Deliveries"} · page-01`,
+    });
+    await expect(page1Deliveries).toContainText("translator");
+    await expect(page1Deliveries).toContainText(ja ? "受理" : "Accepted");
+    await expect(page1Deliveries).toContainText(
+      ja ? "バージョン 1" : "Version 1",
+    );
+    await expect(page1Deliveries).toContainText(
+      ja ? "問い合わせ証跡: 検証済み" : "Ask evidence: Verified",
+    );
+    await expect(page1Deliveries).toContainText("archivist");
+    await expect(page1Deliveries).toContainText(ja ? "保留" : "On hold");
+    await expect(page1Deliveries).toContainText(
+      ja ? "問い合わせ証跡: 検証不可" : "Ask evidence: Unverifiable",
+    );
+    await expect(page1Deliveries).toContainText(
+      ja ? "理由: 未確認の返信" : "Reason: Unconfirmed reply",
+    );
+
+    await panel
+      .getByRole("button", {
+        name: `page-02 ${ja ? "項目を展開" : "Expand item"}`,
+      })
+      .click();
+    await expect(page1Details).toHaveCount(0);
+    const page2Deliveries = page
+      .getByRole("region", { name: `${detailsTitle} · page-02` })
+      .getByRole("list", {
+        name: `${ja ? "配信結果" : "Deliveries"} · page-02`,
+      });
+    await expect(page2Deliveries).toContainText(
+      ja ? "バージョン 2" : "Version 2",
+    );
+    await expect(page2Deliveries).toContainText(ja ? "却下" : "Rejected");
+    await expect(page2Deliveries).toContainText(
+      ja ? "問い合わせ証跡: 該当返信なし" : "Ask evidence: Absent",
+    );
+    await expect(page2Deliveries).toContainText(
+      ja ? "理由: 内容の不一致" : "Reason: Mismatch",
+    );
+
+    await panel
+      .getByRole("button", {
+        name: `page-03 ${ja ? "項目を展開" : "Expand item"}`,
+      })
+      .click();
+    await expect(
+      page.getByRole("list", {
+        name: `${ja ? "配信結果" : "Deliveries"} · page-03`,
+      }),
+    ).toHaveCount(0);
+  });
+}
 
 test("Replay reconstructs delivery holds, resolutions, and corrections by time and enforces current access after revocation", async ({
   page,
@@ -1812,6 +2474,152 @@ test("Replay reconstructs delivery holds, resolutions, and corrections by time a
     "Your current permissions do not allow this operation.",
   );
   await expect(panel).toHaveCount(0);
+});
+
+test("Graph View displays Judgment Hold, resumption, and evidence verification per item under isolation", async ({
+  page,
+}) => {
+  const revDoc = ocrRevisionDoc(false);
+  await open(page, {
+    ...snapshot,
+    topology: { revision: 1, document: revDoc },
+    work_queues: [
+      {
+        queue: "ocr-pages",
+        current_wave: "wave-1",
+        total: 2,
+        pending: 1,
+        running: 1,
+        waiting_outage: 0,
+        completed: 0,
+        failed: 0,
+        fold_conflicts: 0,
+        cancelled: 0,
+        current_concurrency: 1,
+        max_concurrency: 1,
+        circuit_broken: false,
+        items: [
+          {
+            item_id: "page-01",
+            wave: "wave-1",
+            wave_name: "OCR Batch",
+            status: "pending",
+            attempts: 1,
+            wait_reason: "Waiting for access decision",
+            revision: 1,
+            output_dir: "/work/queues/ocr-pages/page-01/",
+            child_task_id: "item-task-01",
+            participants: [
+              { id: "reader", status: "completed" },
+              { id: "reviewer", status: "completed" },
+            ],
+            history: [
+              {
+                seq: 1,
+                operation: "dispatch",
+                to: "reader",
+                thread: "feed-read",
+              },
+              {
+                seq: 2,
+                operation: "evidence_checked",
+                reason: "1/2 verified; 1 unavailable",
+              },
+              {
+                seq: 3,
+                operation: "judgment_hold",
+                reason: "Waiting for access decision",
+              },
+            ],
+            topology: revDoc,
+          },
+          {
+            item_id: "page-02",
+            wave: "wave-1",
+            wave_name: "OCR Batch",
+            status: "running",
+            attempts: 1,
+            revision: 1,
+            output_dir: "/work/queues/ocr-pages/page-02/",
+            child_task_id: "item-task-02",
+            participants: [{ id: "reader", status: "running" }],
+            history: [
+              {
+                seq: 1,
+                operation: "dispatch",
+                to: "reader",
+                thread: "feed-read",
+              },
+              {
+                seq: 2,
+                operation: "judgment_hold",
+                reason: "Waiting for source node",
+              },
+              {
+                seq: 3,
+                operation: "judgment_resumed",
+                reason: "Source node answered",
+              },
+              {
+                seq: 4,
+                operation: "evidence_checked",
+                reason: "2/2 verified",
+              },
+            ],
+            topology: revDoc,
+          },
+        ],
+      },
+    ],
+  });
+
+  const badge = page.getByRole("button", { name: /Work Queue: ocr-pages/ });
+  await expect(badge).toContainText("0/2");
+  await expect(badge).toContainText("Judgment hold 1");
+  await badge.click();
+
+  const panel = page.getByRole("region", { name: "Work Queue · ocr-pages" });
+  await expect(panel).toContainText("Judgment hold: 1");
+  await expect(panel).toContainText(
+    "Evidence verification: 1/2 verified; 1 unavailable",
+  );
+  await expect(panel).toContainText("Judgment resumed: Source node answered");
+  await expect(panel).toContainText("Evidence verification: 2/2 verified");
+
+  await panel.getByRole("button", { name: "page-01 Expand item" }).click();
+  const page1Details = page.getByRole("region", {
+    name: "Work Queue item details · page-01",
+  });
+  await expect(page1Details).toContainText(
+    "Judgment hold: Waiting for access decision",
+  );
+  await expect(page1Details).toContainText(
+    "Evidence verification: 1/2 verified; 1 unavailable",
+  );
+  const page1History = page1Details.getByRole("list", {
+    name: "Item history · page-01",
+  });
+  await expect(page1History).toContainText("Evidence checked");
+  await expect(page1History).toContainText("Judgment hold");
+  await expect(page1History).not.toContainText("Judgment resumed");
+
+  await panel.getByRole("button", { name: "page-02 Expand item" }).click();
+  const page2Details = page.getByRole("region", {
+    name: "Work Queue item details · page-02",
+  });
+  await expect(page2Details).toContainText(
+    "Judgment resumed: Source node answered",
+  );
+  await expect(page2Details).toContainText(
+    "Evidence verification: 2/2 verified",
+  );
+  await expect(page2Details).not.toContainText("Waiting for access decision");
+  const page2History = page2Details.getByRole("list", {
+    name: "Item history · page-02",
+  });
+  await expect(page2History).toContainText("Judgment hold");
+  await expect(page2History).toContainText("Judgment resumed");
+  await expect(page2History).toContainText("Evidence checked");
 });
 
 test("Replay displays Judgment Hold, resumption, evidence verification, and per-item viewer redaction", async ({

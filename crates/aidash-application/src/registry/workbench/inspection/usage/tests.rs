@@ -239,6 +239,28 @@ impl InspectionScope for Scope<'_> {
 	}
 }
 #[rstest]
+#[case(false, "agent")]
+#[case(true, "tool")]
+#[tokio::test]
+async fn inspection_authority_and_agent_kind_precede_usage(
+	#[case] allowed: bool,
+	#[case] kind: &'static str,
+) {
+	let mut r = Repository::new();
+	r.inspection = allowed;
+	r.kind = kind;
+	let error = inspect(&r, reference()).await.unwrap_err();
+	if !allowed {
+		assert!(matches!(error, Error::ForbiddenBecause(_)));
+	} else {
+		assert!(matches!(error,Error::NotFound(ref s) if s=="agent version"));
+	}
+	let s = r.state.lock().unwrap();
+	assert!(!s.active && !s.finished);
+	assert!(s.cursors.is_empty());
+	assert_eq!(s.evidence_reads, 0);
+}
+#[rstest]
 #[tokio::test]
 async fn hidden_full_pages_do_not_consume_the_visible_usage_bound() {
 	let mut r = Repository::new();
@@ -261,6 +283,45 @@ async fn hidden_full_pages_do_not_consume_the_visible_usage_bound() {
 	);
 	assert_eq!(s.titles, vec![Uuid::from_u128(1)]);
 	assert!(!s.active && s.finished);
+}
+#[rstest]
+#[tokio::test]
+async fn overflow_counts_visible_runs_and_merges_current_and_latest_usage() {
+	let mut r = Repository::new();
+	r.pages = vec![
+		(1..=501)
+			.map(|i| {
+				run(
+					i,
+					if i == 501 { 2 } else { 1 },
+					if i == 2 { "WAITING" } else { "FAILED" },
+				)
+			})
+			.collect(),
+	];
+	let result = inspect(&r, reference()).await.unwrap();
+	assert!(result.usage_truncated);
+	assert_eq!(result.threads.len(), 1);
+	assert!(result.threads[0].current);
+	assert_eq!(result.threads[0].latest_run_at, at(1999));
+	assert_eq!(r.state.lock().unwrap().titles, vec![Uuid::from_u128(1)]);
+}
+#[rstest]
+#[tokio::test]
+async fn a_deployment_administrator_cannot_inspect_a_tenant_agent_version() {
+	let mut r = Repository::new();
+	r.principal = Principal::DeploymentAdministrator;
+	r.pages = vec![vec![run(1, 1, "READY")]];
+	let result = inspect(&r, reference()).await;
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
+		),
+		"{:?}",
+		result.err()
+	);
+	assert_eq!(r.state.lock().unwrap().thread_reads, 0);
 }
 #[rstest]
 #[case(false)]
@@ -315,4 +376,16 @@ async fn sandbox_evidence_requires_current_draft_sharing_and_preserves_overflow_
 			assert_eq!(row.expired_at, Some(at(30)));
 		}
 	}
+}
+#[rstest]
+#[tokio::test]
+async fn cancellation_releases_the_same_audit_allocation_without_finishing() {
+	let mut r = Repository::new();
+	r.pause = true;
+	let mut future = Box::pin(inspect(&r, reference()));
+	assert!(futures_util::poll!(&mut future).is_pending());
+	assert!(r.state.lock().unwrap().active);
+	drop(future);
+	let s = r.state.lock().unwrap();
+	assert!(!s.active && !s.finished);
 }

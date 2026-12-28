@@ -3896,6 +3896,33 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn refusal_masks_silence_on_the_other_participant_dependency() {
+		use RowVisibility::*;
+		let silent = Unconfirmed("peer".into());
+		assert_eq!(silent.and(&Hidden), Hidden);
+		assert_eq!(Hidden.and(&silent), Hidden);
+		assert_eq!(silent.and(&Visible), silent);
+		assert_eq!(Visible.and(&silent), silent);
+	}
+
+	/// A plan whose only silent row is the source of a taint is partial as well,
+	/// so the Conductor gets the Node as an error and never the plan (GvO-H).
+	#[test]
+	fn a_silent_taint_source_makes_the_whole_read_unconfirmed() {
+		let mut silent_node = None;
+		let mut silence = Silence::default();
+		note_silence(&mut silent_node, &silence);
+		assert_eq!(silent_node, None);
+		silence.note(Uuid::from_u128(1), "aidash://peer/source".into());
+		note_silence(&mut silent_node, &silence);
+		assert_eq!(silent_node.as_deref(), Some("aidash://peer/source"));
+		// A Node that was silent before keeps its place.
+		let mut earlier = Some("aidash://peer/member".to_owned());
+		note_silence(&mut earlier, &silence);
+		assert_eq!(earlier.as_deref(), Some("aidash://peer/member"));
+	}
+
+	#[test]
 	fn a_draft_identifies_the_result_missing_from_a_finished_producer() {
 		let mut state: State = serde_json::from_value(json!({
 			"plan": {"revision": 1, "entries": {
@@ -4020,6 +4047,42 @@ mod tests {
 		assert!(response.get("deliverables").is_none());
 	}
 
+	#[test]
+	fn only_ready_tasks_with_finished_dependencies_are_not_started() {
+		let state: State = serde_json::from_value(json!({
+			"plan": {"revision": 1, "entries": {
+				"done": entry("finished", json!([])),
+				"busy": entry("running", json!([])),
+				"after_done": entry("ready", json!([{"producer":"done","result":"r","confirmed_by":"conductor"}])),
+				"after_busy": entry("ready", json!([{"producer":"busy","result":"r","confirmed_by":"conductor"}])),
+				"free": entry("ready", json!([])),
+				"retired": {"task": {"id":"r","deliverable":"d","completion_criteria":"c"},
+					"execution": "ready", "retired": "replaced"}
+			}},
+			"cards": {},
+			"results": []
+		}))
+		.unwrap();
+		// A Task behind a running dependency needs no entry: the running
+		// dependency's Tasks are already waited on.
+		assert_eq!(not_started(&state), ["after_done", "free"]);
+	}
+
+	#[test]
+	fn a_plan_stored_without_times_still_decodes() {
+		let state: State = serde_json::from_value(json!({
+			"plan": {"revision": 1, "entries": {"a": entry("running", json!([]))}},
+			"cards": {},
+			"results": []
+		}))
+		.unwrap();
+		let entry = &state.plan.entries["a"];
+		assert!(entry.started_at.is_none() && entry.last_change_at.is_none());
+		assert_eq!(seconds_ago(chrono::Utc::now(), entry.started_at), None);
+		let at = chrono::Utc::now() - chrono::Duration::seconds(90);
+		assert_eq!(seconds_ago(chrono::Utc::now(), Some(at)), Some(90));
+	}
+
 	#[tokio::test]
 	async fn whole_read_timeout_fails_with_gateway_timeout_distinct_from_empty_plan() {
 		let outcome: Result<()> = run_with_read_timeout(
@@ -4040,5 +4103,53 @@ mod tests {
 		);
 		let http_resp = Error::ReadTimeout("Topology read timed out".into()).http_response();
 		assert_eq!(http_resp.status, http::StatusCode::GATEWAY_TIMEOUT);
+	}
+
+	#[test]
+	fn proposal_preserves_optional_task_migrations_and_reports_retired_open_waits() {
+		let state: State = serde_json::from_value(json!({
+			"plan": {"revision": 2, "entries": {
+				"old": {"task": {
+					"id": "old",
+					"deliverable": "Draft",
+					"completion_criteria": "Complete"
+				}, "execution": "stopped", "retired": "Split across tasks"}
+			}},
+			"cards": {},
+			"results": []
+		}))
+		.unwrap();
+		let proposal: Proposal = serde_json::from_value(json!({
+			"id": Uuid::from_u128(9),
+			"author": "alice",
+			"reason": "Rebalance work",
+			"status": "reviewing",
+			"change": {"revision": 2, "operations": [{
+				"operation": "append",
+				"task": {
+					"id": "follow",
+					"deliverable": "Review",
+					"completion_criteria": "Approved",
+					"dependencies": [{"producer": "old", "result": "draft", "confirmed_by": "conductor"}]
+				}
+			}]},
+			"migrations": {
+				"active": {
+					"id": "mig-proposal",
+					"reason": "Move piece",
+					"evidence": "Queue wait",
+					"mappings": [{
+						"sources": ["piece-1-0"],
+						"destinations": [{"holder": "b", "instruction": "Continue"}]
+					}]
+				}
+			}
+		}))
+		.unwrap();
+		assert!(proposal.migrations.contains_key("active"));
+		let confirmed = Confirmations::new(&state.results);
+		let waits = proposal_waits(&state, &confirmed, &proposal);
+		assert_eq!(waits.len(), 1);
+		assert_eq!(waits[0].status, ResultWait::ProducerEnded);
 	}
 }

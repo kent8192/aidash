@@ -1,7 +1,8 @@
 //! HTTP regressions for a Thread's flat messages (#1008, ADR 0140): every
 //! message belongs directly to its Thread; there are no reply threads.
-use super::channel_fixtures::{ScopedChannel, client_for, request, scoped_channel};
+use super::channel_fixtures::{ScopedChannel, client_for, decoded, request, scoped_channel};
 use crate::endpoint::{EndpointFixture, endpoint};
+use reinhardt::test::fixtures::server::test_server_guard;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -42,6 +43,52 @@ async fn history(app: &EndpointFixture, token: &str, thread: &str, query: &str) 
 		Value::Null,
 	)
 	.await
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn messages_are_flat_survive_a_new_router_and_do_not_become_tasks(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let token = crate::endpoint::tenant_token(&app.runtime.store, "acme").await;
+	let thread = thread(&app, "acme", "Threads").await;
+	let (status, first) = post(&app, &token, &thread, "A question", Uuid::new_v4()).await;
+	assert_eq!(status, 200, "{first}");
+	let (status, second) = post(
+		&app,
+		&token,
+		&thread,
+		"Supporting information",
+		Uuid::new_v4(),
+	)
+	.await;
+	assert_eq!(status, 200, "{second}");
+	assert!(
+		second.get("thread_id").is_none(),
+		"a message names no reply thread: {second}"
+	);
+	let restarted = test_server_guard(
+		aidash_server::routes()
+			.with_di_context(app.context.clone())
+			.into_server(),
+	)
+	.await;
+	let client = client_for(&restarted.url, &token).await;
+	let (status, channel) = decoded(
+		client
+			.get(&format!("/api/threads/{thread}/message-history?limit=20"))
+			.await
+			.unwrap(),
+	);
+	assert_eq!(status, 200, "{channel}");
+	let messages = channel["messages"].as_array().unwrap();
+	assert_eq!(messages.len(), 2, "{channel}");
+	assert_eq!(messages[0]["message"]["content"], "A question");
+	assert_eq!(messages[1]["message"]["content"], "Supporting information");
+	let (status, snapshot) = decoded(client.get(&format!("/api/threads/{thread}")).await.unwrap());
+	assert_eq!(status, 200, "{snapshot}");
+	assert!(snapshot["tasks"].as_array().unwrap().is_empty());
 }
 
 #[rstest::rstest]

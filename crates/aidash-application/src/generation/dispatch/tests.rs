@@ -322,6 +322,26 @@ impl GenerationDispatchSettlement for Repository {
 }
 
 #[rstest]
+#[tokio::test]
+async fn preparation_commits_only_after_exact_locked_binding(repository: Repository, input: Input) {
+	prepare(&repository, &input, "aidash://home").await.unwrap();
+	assert_eq!(
+		repository.calls(),
+		[
+			"begin_preparation",
+			"insert",
+			"locked_record",
+			"commit",
+			"preparation_drop"
+		]
+	);
+	assert_eq!(
+		repository.0.lock().unwrap().record.as_ref().unwrap().usage,
+		json!(input.usage)
+	);
+}
+
+#[rstest]
 #[case("digest")]
 #[case("boundary")]
 #[case("peer")]
@@ -477,6 +497,87 @@ async fn bound_denies_missing_or_mismatched_admission(
 }
 
 #[rstest]
+#[tokio::test]
+async fn bound_preserves_peer_and_state_for_caller_authorization(
+	repository: Repository,
+	input: Input,
+) {
+	let mut previous = record(&input);
+	previous.peer_node = "aidash://different".into();
+	previous.state = aidash_domain::generation::lifecycle::DispatchState::Aborted;
+	repository.0.lock().unwrap().record = Some(previous);
+	let actual =
+		crate::OutsideTx::test_root(async |outside| bound(outside, &repository, &input).await)
+			.await
+			.unwrap();
+	assert_eq!(actual.peer_node, "aidash://different");
+	assert_eq!(actual.state.as_str(), "ABORTED");
+}
+
+#[rstest]
+#[case(0, false)]
+#[case(1, true)]
+#[case(2, false)]
+#[tokio::test]
+async fn admission_requires_exactly_one_atomic_update(
+	repository: Repository,
+	input: Input,
+	#[case] rows: u64,
+	#[case] allowed: bool,
+) {
+	repository.0.lock().unwrap().admit_rows = rows;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		admitted(outside, &repository, &input, &[]).await
+	})
+	.await;
+	assert_eq!(result.is_ok(), allowed);
+	if !allowed {
+		assert!(matches!(
+			result,
+			Err(Error::RemoteSemantic(Failure::Pending))
+		));
+	}
+	assert_eq!(repository.calls(), ["admit"]);
+}
+
+#[rstest]
+#[case(Finalization::Aborted {}, "PREPARING", "ABORTED")]
+#[case(Finalization::Settled { reported: Some(123) }, "DISPATCHED", "SETTLED")]
+#[tokio::test]
+async fn finalization_persists_exact_transition_before_either_refund(
+	repository: Repository,
+	input: Input,
+	#[case] result: Finalization,
+	#[case] from: &str,
+	#[case] to: &str,
+) {
+	let mut previous = record(&input);
+	previous.state = serde_json::from_value(json!(from)).unwrap();
+	repository.0.lock().unwrap().record = Some(previous);
+	crate::OutsideTx::test_root(async |outside| {
+		finish(outside, &repository, &repository, &input, result.clone()).await
+	})
+	.await
+	.unwrap();
+	let data = repository.0.lock().unwrap();
+	assert_eq!(data.writes, [(from.into(), to.into(), json!(result))]);
+	assert_eq!(
+		data.calls,
+		[
+			"record",
+			"persist",
+			"begin_visibility",
+			"terminal_record",
+			"local",
+			"visibility_drop",
+			"peer",
+			"acknowledge"
+		]
+	);
+	assert!(data.record.as_ref().unwrap().peer_finalized);
+}
+
+#[rstest]
 #[case(Finalization::Aborted {})]
 #[case(Finalization::Settled { reported: None })]
 #[tokio::test]
@@ -536,6 +637,46 @@ async fn different_terminal_decision_cannot_issue_refunds(
 		Err(Error::Conflict(_))
 	));
 	assert_eq!(repository.calls(), ["record", "persist"]);
+}
+
+#[rstest]
+#[case("usage")]
+#[case("finalization")]
+#[case("missing_finalization")]
+#[tokio::test]
+async fn corrupt_terminal_payload_releases_lease_without_refund(
+	repository: Repository,
+	input: Input,
+	#[case] field: &str,
+) {
+	repository.terminal(&input, Finalization::Aborted {});
+	{
+		let mut data = repository.0.lock().unwrap();
+		let record = data.record.as_mut().unwrap();
+		match field {
+			"usage" => record.usage = Value::Null,
+			"finalization" => record.finalization = Some(Value::Null),
+			"missing_finalization" => record.finalization = None,
+			_ => unreachable!(),
+		}
+	}
+	let result = crate::OutsideTx::test_root(async |outside| {
+		deliver(outside, &repository, &repository, input.usage.attempt_id).await
+	})
+	.await;
+	if field == "missing_finalization" {
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+		));
+	} else {
+		assert!(matches!(result, Err(Error::Json(_))));
+	}
+	assert_eq!(
+		repository.calls(),
+		["begin_visibility", "terminal_record", "visibility_drop"]
+	);
+	assert_eq!(repository.0.lock().unwrap().visibility, 0);
 }
 
 #[rstest]
@@ -617,6 +758,37 @@ async fn provider_contract_failure_is_durable_and_acknowledged_but_still_returne
 }
 
 #[rstest]
+#[case("peer")]
+#[case("acknowledge")]
+#[tokio::test]
+async fn delivery_failure_retains_pending_outbox(
+	repository: Repository,
+	input: Input,
+	#[case] at: &'static str,
+) {
+	repository.terminal(&input, Finalization::Aborted {});
+	repository.0.lock().unwrap().fail = Some((at, Fault::External));
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| deliver(
+			outside,
+			&repository,
+			&repository,
+			input.usage.attempt_id
+		)
+		.await)
+		.await,
+		Err(Error::Port(_))
+	));
+	let data = repository.0.lock().unwrap();
+	assert_eq!(data.visibility, 0);
+	assert!(!data.record.as_ref().unwrap().peer_finalized);
+	assert_eq!(
+		data.record.as_ref().unwrap().finalization,
+		Some(json!({"state":"aborted"}))
+	);
+}
+
+#[rstest]
 #[case("local")]
 #[case("peer")]
 #[tokio::test]
@@ -644,6 +816,31 @@ async fn cancelled_delivery_releases_visibility_without_acknowledging(
 	let data = repository.0.lock().unwrap();
 	assert_eq!(data.visibility, 0);
 	assert!(!data.record.as_ref().unwrap().peer_finalized);
+}
+
+#[rstest]
+#[tokio::test]
+async fn false_peer_wire_reply_retains_existing_acknowledgment_contract(
+	repository: Repository,
+	input: Input,
+) {
+	repository.terminal(&input, Finalization::Aborted {});
+	repository.0.lock().unwrap().peer_ack = false;
+	crate::OutsideTx::test_root(async |outside| {
+		deliver(outside, &repository, &repository, input.usage.attempt_id).await
+	})
+	.await
+	.unwrap();
+	assert!(
+		repository
+			.0
+			.lock()
+			.unwrap()
+			.record
+			.as_ref()
+			.unwrap()
+			.peer_finalized
+	);
 }
 
 #[rstest]
@@ -705,4 +902,24 @@ async fn recovery_scans_pending_attempts_and_continues_after_failed_delivery(
 	assert_eq!(data.calls.iter().filter(|name| *name == "peer").count(), 2);
 	assert_eq!(data.visibility, 0);
 	assert!(!data.record.as_ref().unwrap().peer_finalized);
+}
+
+#[rstest]
+#[case("abort_stale")]
+#[case("pending")]
+#[tokio::test]
+async fn recovery_scan_failure_propagates_and_releases_visibility(
+	repository: Repository,
+	#[case] at: &'static str,
+) {
+	repository.0.lock().unwrap().fail = Some((at, Fault::External));
+	assert!(matches!(
+		crate::OutsideTx::test_root(
+			async |outside| reconcile(outside, &repository, &repository).await
+		)
+		.await,
+		Err(Error::Port(_))
+	));
+	assert_eq!(repository.0.lock().unwrap().visibility, 0);
+	assert!(!repository.calls().contains(&"local".into()));
 }

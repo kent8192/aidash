@@ -235,4 +235,24 @@ mod tests {
 			assert_eq!(parse_mapping_selector(&selector), None, "{selector}");
 		}
 	}
+
+	#[test]
+	fn a_mapping_selector_round_trips() {
+		let id = Uuid::new_v4();
+		for name in ["acme", "a:b", "team_one"] {
+			let tenant = TenantName::new(name).unwrap();
+			assert_eq!(
+				parse_mapping_selector(&mapping_selector(&tenant, id)),
+				Some((tenant, id))
+			);
+		}
+		for selector in [
+			format!("mapping:{id}"),
+			"mapping:acme:not-a-uuid".into(),
+			format!("deployment_administrator:acme:{id}"),
+			format!("mapping::{id}"),
+		] {
+			assert_eq!(parse_mapping_selector(&selector), None, "{selector}");
+		}
+	}
 }

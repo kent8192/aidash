@@ -37,3 +37,18 @@ pub fn run() -> ExitCode {
 		ExitCode::from(2)
 	}
 }
+
+#[cfg(test)]
+pub fn check_commands(name: &str, expected: &str, has_manifest: bool) {
+	assert_eq!(output(Some("--capabilities")).as_deref(), Some(expected));
+	assert_eq!(
+		output(Some("manifest")).as_deref(),
+		has_manifest.then_some(expected)
+	);
+	assert_eq!(
+		output(Some("--version")),
+		Some(format!("{name} {}", env!("CARGO_PKG_VERSION")))
+	);
+	assert_eq!(output(Some("unknown")), None);
+	assert_eq!(output(None), None);
+}

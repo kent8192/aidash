@@ -79,6 +79,20 @@ async fn one_denied_subject_denies_the_effect_without_omitting_other_audits(
 	assert!(lease.records[1 - denied].1.allowed);
 }
 #[rstest]
+#[tokio::test]
+async fn audit_failure_cannot_return_an_allowed_effect(mut lease: Lease) {
+	lease.fail = true;
+	let resource = resource("tenant", &json!({}), "thread", "1", json!({}));
+	let Error::Port(error) = decide(&mut lease, &resource, "thread.read")
+		.await
+		.unwrap_err()
+	else {
+		panic!("expected opaque audit error");
+	};
+	assert!(error.is::<std::io::Error>());
+	assert_eq!(lease.records.len(), 2);
+}
+#[rstest]
 fn saved_resource_attributes_override_context_defaults_without_mutating_either_input() {
 	let context = json!({"owner":"request-owner","created_by":"request-author","thread_id":"current","nested":{"default":true}});
 	let attributes = json!({"created_by":"saved-author","nested":{"saved":true}});
@@ -101,7 +115,6 @@ fn saved_resource_attributes_override_context_defaults_without_mutating_either_i
 	);
 	assert_eq!(context["created_by"], "request-author");
 }
-
 #[rstest]
 #[case::null(Value::Null)]
 #[case::array(json!([1,2]))]

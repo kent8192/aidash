@@ -110,6 +110,21 @@ class OperationalObservationTests(unittest.TestCase):
             membership=self.membership,
         )
 
+    def test_successful_snapshot_and_config_never_prove_restore_or_mail_delivery(self):
+        observation = self.observe()
+        self.assertTrue(observation["successful_backup_observed"])
+        self.assertTrue(observation["protected_application_membership_verified"])
+        self.assertFalse(observation["restore_verified"])
+        self.assertFalse(observation["notification_delivery_proven"])
+        self.assertIn("independent_native_home_ledger", observation["required_next_evidence"])
+
+    def test_pre_update_plans_are_reported_and_may_be_absent_from_older_outputs(self):
+        self.assertTrue(self.observe()["pre_update_plans_verified"])
+        for key in ("pre_update_backup_plan", "pre_update_restore_plan"):
+            del self.operations[key]
+        self.pre_update = self.restore = None
+        self.assertFalse(self.observe()["pre_update_plans_verified"])
+
     def test_the_daily_plan_and_backup_must_select_exactly_the_protected_application(self):
         for mutate in (
             lambda: self.plan["backupConfig"].update(selectedNamespaces={"namespaces": ["aidash-production"]}),
@@ -120,6 +135,29 @@ class OperationalObservationTests(unittest.TestCase):
             mutate()
             with self.assertRaises(Refused):
                 self.observe()
+
+    def test_daily_inspection_requires_a_live_application_membership_observation(self):
+        self.membership = None
+        with self.assertRaisesRegex(Refused, "membership was not observed"):
+            self.observe()
+
+    def test_daily_inspection_rejects_a_drifted_application_selector(self):
+        for selection in (
+            {},
+            {"type": "All"},
+            {"type": "Selector", "selector": {}},
+            {"type": "Selector", "selector": {"matchExpressions": [
+                {"key": "aidash.run/backup", "operator": "In", "values": ["exclude"]},
+            ]}},
+            {"type": "Selector", "selector": {"matchExpressions": [
+                {"key": "aidash.run/backup", "operator": "NotIn", "values": ["exclude"]},
+            ], "matchLabels": {"app.kubernetes.io/instance": "app"}}},
+        ):
+            with self.subTest(selection=selection):
+                self.setUp()
+                self.membership["application"]["spec"]["resourceSelection"] = selection
+                with self.assertRaisesRegex(Refused, "ProtectedApplication selector"):
+                    self.observe()
 
     def test_daily_inspection_rejects_missing_or_included_ledger_claims(self):
         for mutate in (
@@ -135,6 +173,20 @@ class OperationalObservationTests(unittest.TestCase):
                 mutate()
                 with self.assertRaises(Refused):
                     self.observe()
+
+    def test_daily_inspection_rejects_missing_retained_claims_and_other_exclusions(self):
+        for kind, name in (("PersistentVolumeClaim", "capability-objects"), ("Secret", "app-runtime")):
+            with self.subTest(kind=kind, name=name):
+                self.setUp()
+                self.membership["excluded"].append({
+                    "kind": kind, "metadata": {"namespace": "aidash-production", "name": name, "labels": {"aidash.run/backup": "exclude"}},
+                })
+                with self.assertRaisesRegex(Refused, "other than the ledger"):
+                    self.observe()
+        self.setUp()
+        self.membership["claims"].pop()
+        with self.assertRaisesRegex(Refused, "Retained volumes are missing"):
+            self.observe()
 
     def test_pre_update_plans_must_stay_unscheduled_application_scoped_and_unable_to_delete_the_namespace(self):
         mutations = [
@@ -156,6 +208,70 @@ class OperationalObservationTests(unittest.TestCase):
         self.pre_update = None
         with self.assertRaisesRegex(Refused, "not observed"):
             self.observe()
+
+    def test_the_pre_update_plan_must_be_active_and_ready(self):
+        for mutate in (
+            lambda: self.pre_update.pop("state"),
+            lambda: self.pre_update.update(state="CREATING"),
+            lambda: self.pre_update.update(state="DEACTIVATED"),
+            lambda: self.pre_update.update(deactivated=True),
+        ):
+            with self.subTest(mutate=mutate):
+                self.setUp()
+                mutate()
+                with self.assertRaisesRegex(Refused, "Pre-update Backup plan"):
+                    self.observe()
+
+    def test_the_pre_update_plan_must_not_have_a_smart_rpo_schedule(self):
+        for schedule in ({"rpoConfig": {}}, {"rpoConfig": {"targetRpoMinutes": 60}}):
+            with self.subTest(schedule=schedule):
+                self.setUp()
+                self.pre_update["backupSchedule"] = schedule
+                with self.assertRaisesRegex(Refused, "Pre-update Backup plan"):
+                    self.observe()
+
+    def test_the_restore_plan_must_be_ready(self):
+        for state in (None, "CREATING", "CLUSTER_PENDING", "FAILED", "DELETING"):
+            with self.subTest(state=state):
+                self.setUp()
+                if state is None:
+                    self.restore.pop("state")
+                else:
+                    self.restore["state"] = state
+                with self.assertRaisesRegex(Refused, "could delete more"):
+                    self.observe()
+
+    def test_the_restore_plan_must_not_override_the_volume_restore_policy(self):
+        for policy in ("NO_VOLUME_DATA_RESTORATION", "REUSE_VOLUME_HANDLE_FROM_BACKUP"):
+            with self.subTest(policy=policy):
+                self.setUp()
+                self.restore["restoreConfig"]["volumeDataRestorePolicyBindings"] = [
+                    {"volumeType": "GCE_PERSISTENT_DISK", "policy": policy}
+                ]
+                with self.assertRaisesRegex(Refused, "could delete more"):
+                    self.observe()
+        self.setUp()
+        self.restore["restoreConfig"]["volumeDataRestorePolicyBindings"] = [
+            {"volumeType": "GCE_PERSISTENT_DISK", "policy": "RESTORE_VOLUME_DATA_FROM_BACKUP"}
+        ]
+        self.assertTrue(self.observe()["pre_update_plans_verified"])
+
+    def test_the_restore_plan_must_leave_cluster_resources_untouched(self):
+        for scope in (
+            None,
+            {"noGroupKinds": False},
+            {"allGroupKinds": True},
+            {"noGroupKinds": True, "selectedGroupKinds": [{"group": "rbac.authorization.k8s.io", "kind": "ClusterRole"}]},
+            {"noGroupKinds": True, "excludedGroupKinds": [{"group": "", "kind": "Namespace"}]},
+        ):
+            with self.subTest(scope=scope):
+                self.setUp()
+                if scope is None:
+                    self.restore["restoreConfig"].pop("clusterResourceRestoreScope")
+                else:
+                    self.restore["restoreConfig"]["clusterResourceRestoreScope"] = scope
+                with self.assertRaisesRegex(Refused, "could delete more"):
+                    self.observe()
 
     def test_recent_completion_cannot_hide_stale_snapshot_or_missing_actual_backup(self):
         stale = deepcopy(self.backup)
@@ -233,6 +349,14 @@ class ApplicationMembershipReadTests(unittest.TestCase):
         self.kinds = b""
         with patch.object(inspect_operations.subprocess, "check_output", self.command):
             with self.assertRaisesRegex(Refused, "enumerate"):
+                inspect_operations.observe_membership("aidash-production", "inspection-token")
+        self.assertTrue(self.kubeconfigs)
+        self.assertTrue(all(not path.exists() for path in self.kubeconfigs))
+
+    def test_exclusion_listing_failure_is_not_treated_as_an_empty_inventory(self):
+        self.failure = True
+        with patch.object(inspect_operations.subprocess, "check_output", self.command):
+            with self.assertRaises(subprocess.CalledProcessError):
                 inspect_operations.observe_membership("aidash-production", "inspection-token")
         self.assertTrue(self.kubeconfigs)
         self.assertTrue(all(not path.exists() for path in self.kubeconfigs))

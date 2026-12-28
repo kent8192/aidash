@@ -12,6 +12,29 @@ fn model_ids_match_capability_bounds_and_catalog_paths() {
 		assert!(validate_model_id(&invalid).is_err());
 	}
 }
+#[rstest]
+#[case("https://openrouter.ai/api/v1", "openrouter", true)]
+#[case("https://openrouter.ai/api/v1/", "openrouter", false)]
+#[case("https://attacker.test/api/v1", "openrouter", false)]
+#[case("https://openrouter.ai/api/v1", "other", false)]
+fn tenant_source_is_closed_to_the_catalog_entry(
+	#[case] endpoint: &str,
+	#[case] provider: &str,
+	#[case] valid: bool,
+) {
+	assert_eq!(
+		validate_source(endpoint, provider, Some("openrouter")).is_ok(),
+		valid
+	);
+}
+#[test]
+fn catalog_id_rejects_record_ids_and_unknown_providers() {
+	assert!(Provider::parse("credential:019a0000-0000-7000-8000-000000000001").is_err());
+	assert!(Provider::parse("openai").is_err());
+	assert_eq!(Provider::parse("chatgpt").unwrap(), Provider::Chatgpt);
+	// A keyless configuration may call any valid endpoint.
+	assert!(validate_source("http://localhost:8000/v1", "openrouter", None).is_ok());
+}
 #[test]
 fn model_and_embedding_configurations_reject_environment_keys() {
 	// ADR 0006: no model-provider configuration can name an environment key.
@@ -30,6 +53,25 @@ fn model_and_embedding_configurations_reject_environment_keys() {
 	assert!(serde_json::from_value::<crate::semantic::EmbeddingConfig>(embedding).is_err());
 }
 
+#[test]
+fn each_catalog_entry_has_one_kind_of_grant() {
+	// ADR 0007: no entry falls back from one kind of grant to the other.
+	assert_eq!(Provider::Openrouter.grant(), Grant::ProviderCredential);
+	assert_eq!(Provider::Chatgpt.grant(), Grant::PlanConnection);
+	assert_eq!(
+		Provider::credential("openrouter").unwrap(),
+		Provider::Openrouter
+	);
+	assert!(Provider::credential("chatgpt").is_err());
+	assert_eq!(Provider::plan("chatgpt").unwrap(), Provider::Chatgpt);
+	assert!(Provider::plan("openrouter").is_err());
+	assert_eq!(Provider::Chatgpt.base_url(), "https://api.openai.com/v1");
+	assert!(Provider::Chatgpt.key_settings_url("ab12").is_none());
+	assert_eq!(
+		Provider::Openrouter.key_settings_url("ab12").as_deref(),
+		Some("https://openrouter.ai/keys/ab12")
+	);
+}
 #[rstest]
 #[case("https://api.openai.com/v1", "chatgpt", None, Some("chatgpt"), true)]
 #[case(

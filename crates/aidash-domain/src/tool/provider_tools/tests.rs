@@ -179,6 +179,21 @@ fn shell_wire_identity_is_signed_and_never_authorable() {
 }
 
 #[test]
+fn shell_binding_schema_accepts_exact_hosts_and_refuses_wildcards() {
+	let tool = declaration("openrouter:shell").unwrap();
+	let mut pin = tool.defaults();
+	pin.parameters["environment"]["network_policy"] =
+		json!({"type":"allowlist","allowed_domains":["pypi.org","files.pythonhosted.org"]});
+	let schema = tool.binding_schema();
+	let validator = jsonschema::validator_for(&schema).unwrap();
+	assert!(validator.is_valid(&serde_json::to_value(&pin).unwrap()));
+	tool.validate(&pin).unwrap();
+	pin.parameters["environment"]["network_policy"]["allowed_domains"] = json!(["*.example.com"]);
+	assert!(!validator.is_valid(&serde_json::to_value(&pin).unwrap()));
+	assert!(tool.validate(&pin).is_err());
+}
+
+#[test]
 fn replayed_provider_items_must_stay_inside_the_closed_observable_shape() {
 	let ok = [
 		json!({"type":"openrouter:advisor","instance_name":"advisor_0","model":"vendor/advisor","advice":"bounded"}),
@@ -213,4 +228,14 @@ fn replayed_provider_items_must_stay_inside_the_closed_observable_shape() {
 		&json!({"type":"shell_call_output","container_id":"bad id!","output":[]}),
 		None
 	));
+}
+
+#[test]
+fn provider_activity_replays_an_admitted_search_schema() {
+	let item = json!({"type":"tool_search_output","tools":[{"type":"function","name":"search","parameters":{"type":"object","properties":{"freshness":{"oneOf":[{"type":"string"}]}}}}]});
+	assert!(replay_item_is_closed(&item, None));
+	let mut forged = item.clone();
+	forged["tools"][0]["parameters"]["properties"]["freshness"]["oneOf"][0]["type"] =
+		json!("openrouter:shell");
+	assert!(!replay_item_is_closed(&forged, None));
 }

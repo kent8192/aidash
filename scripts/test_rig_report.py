@@ -40,6 +40,29 @@ class Reports(unittest.TestCase):
             self.assertEqual(count_events([path, previous, previous]), 2)
             self.assertIsNone(count_events([]))
 
+    def test_usage_is_scoped_to_latest_good_counts(self):
+        root = uuid4()
+        usage = [{"upstream_model": "reader", "purpose": "main", "outcome": "completed",
+                  "n": 2, "inputs": 15, "hits": 10, "reported": 2},
+                 {"upstream_model": "other", "purpose": "main", "outcome": "completed",
+                  "n": 1, "inputs": 10, "hits": None, "reported": 0}]
+        counts = {"root": str(root), "runs": None, "usage": usage}
+        rows = [json.dumps({"epoch": 1, "counts": counts})]
+        self.assertEqual(summarize(rows, root, 2, 5)["cache"], usage)
+        self.assertIsNone(summarize(rows, root, 7, 5)["cache"])
+        rows.extend([json.dumps({"epoch": 4, "error": "offline"}),
+                     json.dumps({"epoch": 2, "counts": counts})])
+        self.assertIsNone(summarize(rows, root, 5, 5)["cache"])
+
+    def test_unreported_lists_are_unknown_and_empty_lists_are_zero(self):
+        root = uuid4()
+        for value, runs, cache in ((None, None, None), ([], 0, [])):
+            counts = {"root": str(root), "runs": value, "usage": value}
+            report = summarize([json.dumps({"epoch": 1, "counts": counts})], root, 2, 5)
+            self.assertEqual((report["runs"], report["run_groups"], report["cache"]),
+                             (runs, runs, cache))
+            self.assertFalse(report["collector_error"])
+
     def test_replayed_rows_do_not_clear_a_later_failure(self):
         root = uuid4()
 
@@ -69,3 +92,13 @@ class Reports(unittest.TestCase):
             log.write_bytes(b"INFO truncated file was rewritten\n")
             self.assertEqual(count_events([log, previous], offsets), 2)
 
+    def test_malformed_usage_is_not_measured_zero(self):
+        root = uuid4()
+        for usage in ({}, "", False, 0):
+            with self.subTest(usage=usage):
+                counts = {"root": str(root), "runs": [], "usage": usage}
+                row = json.dumps({"epoch": 1, "counts": counts})
+                report = summarize([row], root, 2, 5)
+                self.assertIsNone(report["cache"])
+                self.assertTrue(report["collector_error"])
+                self.assertEqual(report["malformed_rows"], 1)

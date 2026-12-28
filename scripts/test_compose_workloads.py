@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import uuid
@@ -42,6 +43,31 @@ with socket.create_connection(("nats", 4222), timeout=10) as raw:
 
 
 class ComposeWorkloads(unittest.TestCase):
+    def test_worker_enrols_separately_without_the_issuer_key(self):
+        from workload_enrol import start_key
+
+        rendered = json.loads(subprocess.check_output(
+            ["docker", "compose", "config", "--format", "json"], cwd=ROOT,
+        ))
+        server, worker = (rendered["services"][key] for key in ("backend", "worker"))
+        self.assertIn("aidash_server@", server["environment"]["DATABASE_URL"])
+        self.assertIn("aidash_worker@", worker["environment"]["DATABASE_URL"])
+        self.assertEqual(worker["command"][-2:], ["aidash", "worker"])
+        self.assertNotIn("AIDASH_WORKLOAD_ISSUER_FILE", worker["environment"])
+        worker_mounts = {v["target"]: v for v in worker["volumes"]}
+        self.assertNotIn("/run/aidash/root", worker_mounts)
+        config = json.loads(rendered["configs"]["worker-enrolment"]["content"])
+        self.assertTrue(config["compose"])
+        self.assertEqual(config["identity"], {"workload": "worker", "cell": "default"})
+        issuer = json.loads(rendered["configs"]["workload-issuer"]["content"])
+        binding, = [k for k in issuer["authentication"]["keys"] if k["identity"] == config["identity"]]
+        mount, = [v for v in server["volumes"] if v["target"] == str(Path(binding["file"]).parent)]
+        self.assertTrue(mount["read_only"])
+        self.assertEqual(mount["source"], worker_mounts[str(Path(config["token_file"]).parent)]["source"])
+        with tempfile.TemporaryDirectory() as directory:
+            key = Path(directory) / "token"
+            first = start_key(key)
+            self.assertNotEqual(start_key(key), first)
 
     @unittest.skipUnless(os.getenv("AIDASH_TEST_LIVE_COMPOSE") == "1", "requires a running disposable stack")
     def test_worker_claims_a_reference_and_persists_its_disposition(self):

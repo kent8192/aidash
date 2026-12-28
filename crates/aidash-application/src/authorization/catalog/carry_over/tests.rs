@@ -75,6 +75,28 @@ async fn a_backport_carries_only_from_the_highest_lower_opted_in_version() {
 }
 
 #[tokio::test]
+async fn compatible_builtin_approval_decider_version_can_carry() {
+	// The compaction Decider was removed by #853; the approval Decider is the
+	// remaining built-in Decider.
+	let next = crate::registry::system::approval_decider().unwrap();
+	let mut previous = next.clone();
+	previous.version = "0.9.0".into();
+	let mut fixture = Fixture {
+		sources: vec![Source {
+			definition: previous,
+			enabled: true,
+			carry_over: true,
+			scope: ApprovalScope::Deployment,
+			approver: "alice".into(),
+		}],
+		..Default::default()
+	};
+	let result = carry(&mut fixture, &next).await.unwrap();
+	assert!(result[0].carried);
+	assert_eq!(fixture.writes, [("0.9.0".into(), next.version)]);
+}
+
+#[tokio::test]
 async fn a_changed_consent_surface_is_reported_without_writing_an_approval() {
 	let mut fixture = Fixture {
 		sources: vec![source("1.0.0", true)],
@@ -84,6 +106,46 @@ async fn a_changed_consent_surface_is_reported_without_writing_an_approval() {
 	assert!(fixture.writes.is_empty());
 	assert!(!result[0].carried);
 	assert_eq!(result[0].changed, ["provider"]);
+}
+
+#[tokio::test]
+async fn an_unapproved_dependency_prevents_agent_carry() {
+	let agent = |version: &str| -> Entry {
+		serde_json::from_value(json!({"id":"writer","version":version,"kind":"agent","name":{},"description":{},"config":{"model":{"id":"model","version":"1.0.0"},"exposure":{"version":"deferred@1"},"instructions":"help","remove_default":[]}})).unwrap()
+	};
+	let mut fixture = Fixture {
+		sources: vec![Source {
+			definition: agent("1.0.0"),
+			enabled: true,
+			carry_over: true,
+			scope: ApprovalScope::Node,
+			approver: "alice".into(),
+		}],
+		..Default::default()
+	};
+	let result = carry(&mut fixture, &agent("1.1.0")).await.unwrap();
+	assert!(fixture.writes.is_empty());
+	assert_eq!(
+		result[0].unapproved_dependencies,
+		[EntityRef {
+			id: "model".into(),
+			version: "1.0.0".into()
+		}]
+	);
+}
+
+#[tokio::test]
+async fn invalid_consent_surface_reports_failure_without_writing() {
+	let mut fixture = Fixture {
+		sources: vec![source("1.0.0", true)],
+		..Default::default()
+	};
+	let mut entry = model("1.1.0", "provider");
+	entry.config = json!({"provider": "incomplete"});
+	let result = carry(&mut fixture, &entry).await.unwrap();
+	assert!(!result[0].carried);
+	assert!(result[0].changed[0].contains("consent comparison failed"));
+	assert!(fixture.writes.is_empty());
 }
 
 #[tokio::test]
@@ -118,4 +180,29 @@ async fn model_carry_requires_success_on_every_node() {
 		.await
 		.unwrap();
 	assert_eq!(fixture.scopes, [ApprovalScope::Deployment]);
+}
+
+#[tokio::test]
+async fn a_node_without_a_model_carry_source_prevents_tenant_wide_carry() {
+	let deployment = Source {
+		definition: model("1.0.0", "provider"),
+		enabled: true,
+		carry_over: true,
+		scope: ApprovalScope::Deployment,
+		approver: "alice".into(),
+	};
+	let stopped: NodeAddress = "aidash://local/calm-heron-p4t7w2zb".parse().unwrap();
+	let mut fixture = Fixture {
+		sources: vec![deployment],
+		approved: true,
+		// Carry-over was stopped there, so it has no source.
+		other_nodes: vec![(stopped, vec![])],
+		..Default::default()
+	};
+	let result = carry(&mut fixture, &model("1.1.0", "provider"))
+		.await
+		.unwrap();
+	assert!(!result[0].carried);
+	assert!(!result[1].carried);
+	assert!(fixture.scopes.is_empty());
 }

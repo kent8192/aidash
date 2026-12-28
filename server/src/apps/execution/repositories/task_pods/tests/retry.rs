@@ -521,6 +521,76 @@ async fn released_item_participant_retry_recovers_predecessor_tree_and_inherited
 
 #[rstest::rstest]
 #[tokio::test]
+async fn host_owned_item_preserves_inherited_layout_for_all_item_children(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let f = RetryFixture::new(&db).await;
+	let space = f.thread.scratch_space_id;
+	let feeder = f.task(None, None, "RUNNING").await;
+	let item = f.task(None, None, "RUNNING").await;
+	let reader = f.task(Some(item.id), None, "RUNNING").await;
+	let reviewer = f.task(Some(item.id), None, "RUNNING").await;
+
+	let lower = test_root(async |outside| bases::ensure(outside, &f.store, "acme", space).await)
+		.await
+		.unwrap();
+	let page_digest = store_blob(&f.store, b"page 1").await;
+	let feeder_tree = store_files(&f.store, space, [("page1.txt", page_digest)]).await;
+	let inherited = store_inherited_layout(&f.store, space).await;
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	let mut feeder_layer = new_layer(
+		Uuid::new_v4(),
+		"acme",
+		space,
+		feeder.id,
+		SpaceAncestor {
+			id: lower.id,
+			seq: None,
+		},
+		&lower,
+		Some(&inherited),
+		0,
+	);
+	feeder_layer.retained_version_id = Some(feeder_tree.id);
+	super::insert_released(&mut tx, feeder_layer).await;
+	record_layer_source(&mut tx, "acme", item.id, feeder.id)
+		.await
+		.unwrap();
+
+	let (_, reader_base, reader_inherited, _) = fold::child_base(
+		&mut f.lock(&mut tx).await,
+		"acme",
+		space,
+		reader.id,
+		lower.clone(),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert_eq!(reader_base.id, feeder_tree.id);
+	assert_eq!(reader_inherited.as_ref().map(|v| v.id), Some(inherited.id));
+
+	let (_, reviewer_base, reviewer_inherited, _) = fold::child_base(
+		&mut f.lock(&mut tx).await,
+		"acme",
+		space,
+		reviewer.id,
+		lower,
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert_eq!(reviewer_base.id, feeder_tree.id);
+	assert_eq!(
+		reviewer_inherited.as_ref().map(|v| v.id),
+		Some(inherited.id)
+	);
+	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn item_modifying_unfolded_feeder_files_folds_without_false_conflict(
 	#[future] database: DatabaseFixture,
 ) {

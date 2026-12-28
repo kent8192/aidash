@@ -1333,4 +1333,16 @@ mod database_failure_tests {
 		assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
 		assert_eq!(response.headers[header::RETRY_AFTER], "1");
 	}
+
+	#[test]
+	fn a_permanent_database_failure_stays_redacted() {
+		use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
+		let error = crate::store::database_failure(DatabaseError::new(
+			DatabaseErrorKind::Query,
+			"relation does not exist",
+		));
+		assert!(
+			matches!(error, aidash_application::Error::Unavailable(message) if message == "authentication persistence unavailable")
+		);
+	}
 }

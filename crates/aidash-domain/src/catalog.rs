@@ -182,6 +182,32 @@ mod tests {
 			Some(8192)
 		);
 	}
+
+	#[rstest::rstest]
+	fn catalog_rejects_models_without_a_known_output_limit() {
+		let mut unknown_limit = json!({
+			"id":"vendor/model", "name":"Text model", "context_length":32768,
+			"pricing":{"prompt":"0.000001","completion":"0.000002"},
+			"architecture":{"input_modalities":["text"],"output_modalities":["text"]},
+			"supported_parameters":["tools"]
+		});
+		unknown_limit["top_provider"] = json!({"max_completion_tokens":null});
+		let catalog: Catalog = serde_json::from_value(json!({"data":[unknown_limit]})).unwrap();
+		assert!(eligible(catalog.data).is_empty());
+	}
+
+	#[rstest::rstest]
+	fn catalog_rejects_output_limits_larger_than_the_context_window() {
+		let catalog: Catalog = serde_json::from_value(json!({"data":[{
+			"id":"vendor/model", "name":"Text model", "context_length":32768,
+			"top_provider":{"max_completion_tokens":65536},
+			"pricing":{"prompt":"0.000001","completion":"0.000002"},
+			"architecture":{"input_modalities":["text"],"output_modalities":["text"]},
+			"supported_parameters":["tools"]
+		}]}))
+		.unwrap();
+		assert!(eligible(catalog.data).is_empty());
+	}
 }
 
 pub mod carry_over;

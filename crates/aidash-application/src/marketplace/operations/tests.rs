@@ -276,6 +276,44 @@ async fn activation_needs_the_approving_tenant_and_administration_a_deployment_a
 	assert_eq!(scope.events.len(), 0);
 }
 #[rstest]
+#[case(true, Some(1))]
+#[case(false, Some(7))]
+#[tokio::test]
+async fn activation_and_revocation_preserve_pointer_semantics_and_effect_order(
+	#[case] enabled: bool,
+	#[case] expected: Option<i64>,
+) {
+	// Arrange
+	let (mut scope, id) = DeploymentAdministratorFixture::installed().await;
+	scope
+		.inner
+		.installations
+		.get_mut(&id)
+		.unwrap()
+		.active_revision = Some(7);
+	// Act
+	let result = activate(&mut scope, &id, &activation_input(enabled))
+		.await
+		.unwrap();
+	// Assert
+	assert_eq!(result.active_revision, expected);
+	assert_eq!(result.activation_revision, 1);
+	assert_eq!(scope.approvals[0].2, 5);
+	assert_eq!(scope.approvals[0].3, enabled);
+	assert_eq!(
+		scope.inner.calls,
+		[
+			"load_tenant",
+			"exclusive_lock",
+			"enable_writer",
+			"set_approval",
+			"save_installation",
+			"event:marketplace.activation_changed",
+		]
+	);
+	assert_eq!(scope.events[0].1["actor"], "deployment_administrator");
+}
+#[rstest]
 #[tokio::test]
 async fn revoked_dependency_prevents_catalog_and_pointer_changes() {
 	let (mut scope, id) = DeploymentAdministratorFixture::installed().await;
@@ -307,6 +345,44 @@ async fn denied_catalog_write_cannot_advance_the_active_pointer_or_emit_an_event
 	));
 	assert_eq!(scope.inner.installations[&id].activation_revision, 0);
 	assert_eq!(scope.events.len(), 0);
+}
+#[rstest]
+#[tokio::test]
+async fn administration_preserves_candidate_progress_and_has_no_subject_actions() {
+	let (mut scope, id) = DeploymentAdministratorFixture::installed().await;
+	let original = scope.inner.revisions[&format!("{id}:1")].clone();
+	scope.inner.revisions.insert(
+		format!("{id}:2"),
+		Revision {
+			revision: 2,
+			..original
+		},
+	);
+	let first = administration(
+		&mut scope,
+		&AdministrationQuery {
+			tenant: "owner".into(),
+			offset: 0,
+			limit: 1,
+		},
+	)
+	.await
+	.unwrap();
+	let second = administration(
+		&mut scope,
+		&AdministrationQuery {
+			tenant: "owner".into(),
+			offset: first.next_offset.unwrap(),
+			limit: 1,
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(first.entries[0].revision, 1);
+	assert_eq!(second.entries[0].revision, 2);
+	assert_eq!(first.next_offset, Some(1));
+	assert_eq!(second.next_offset, None);
+	assert_eq!(first.entries[0].actions, Vec::<String>::new());
 }
 
 use serde_json::Value;

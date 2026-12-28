@@ -11,9 +11,9 @@ use axum::{
 };
 use rstest::rstest;
 use serde_json::{Value, json};
-use std::{
-	sync::{Arc, Mutex},
-	time::Duration,
+use std::sync::{
+	Arc, Mutex,
+	atomic::{AtomicBool, Ordering},
 };
 
 type Calls = Arc<Mutex<Vec<(String, HeaderMap, Value)>>>;
@@ -58,16 +58,16 @@ async fn receive(
 			Ok(vec![b' '; 2_097_153]),
 		]))),
 		"late-headers" => {
-			tokio::time::sleep(Duration::from_millis(250)).await;
+			tokio::time::sleep(Duration::from_secs(11)).await;
 			"{}".into_response()
 		}
 		"late-body" => Response::new(Body::from_stream(futures_util::stream::once(async {
-			tokio::time::sleep(Duration::from_millis(250)).await;
+			tokio::time::sleep(Duration::from_secs(11)).await;
 			Ok::<_, std::io::Error>("{}")
 		}))),
 		"late-after-lookup" => {
 			Response::new(Body::from_stream(futures_util::stream::once(async {
-				tokio::time::sleep(Duration::from_millis(100)).await;
+				tokio::time::sleep(Duration::from_secs(5)).await;
 				Ok::<_, std::io::Error>("{}")
 			})))
 		}
@@ -235,4 +235,80 @@ async fn lookup_headers_and_body_share_one_ten_second_deadline(
 	assert!(started.elapsed() >= Duration::from_millis(120));
 	assert!(started.elapsed() < Duration::from_secs(2));
 	assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn slow_peer_lookup_expires_before_sending() {
+	let (_server, transport, peer, _key, calls) = fixture("ok").await;
+	let started = tokio::time::Instant::now();
+	let result = transport
+		.transaction::<Value>(
+			async {
+				tokio::time::sleep(Duration::from_secs(11)).await;
+				Ok(peer)
+			},
+			"GET",
+			"/rpc",
+			None::<&()>,
+		)
+		.await;
+	assert!(
+		matches!(result, Err(Error::Upstream(message)) if message.to_string() == "transaction participant response timed out; outcome retained for recovery")
+	);
+	assert_eq!(started.elapsed(), Duration::from_secs(10));
+	assert!(calls.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn route_lookup_and_a_disabled_deployment_fail_without_contacting_the_peer() {
+	let (_server, mut transport, peer, _key, calls) = fixture("ok").await;
+	let result = transport
+		.transaction::<Value>(
+			async { Err(Error::NotFound("peer disabled".into())) },
+			"GET",
+			"/rpc",
+			None::<&()>,
+		)
+		.await;
+	assert!(matches!(result, Err(Error::NotFound(message)) if message == "peer disabled"));
+	transport.egress.enabled = false;
+	let result = transport
+		.transaction::<Value>(async { Ok(peer) }, "GET", "/rpc", None::<&()>)
+		.await;
+	assert!(matches!(result, Err(Error::FederationDisabled)));
+	assert!(calls.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn serialization_still_precedes_lookup_and_the_response_deadline() {
+	struct Unserializable;
+	impl Serialize for Unserializable {
+		fn serialize<S: serde::Serializer>(
+			&self,
+			_serializer: S,
+		) -> std::result::Result<S::Ok, S::Error> {
+			Err(serde::ser::Error::custom("fixture serialization failure"))
+		}
+	}
+	let (_server, transport, peer, _key, calls) = fixture("ok").await;
+	let looked_up = AtomicBool::new(false);
+	let result = transport
+		.transaction::<Value>(
+			async {
+				looked_up.store(true, Ordering::SeqCst);
+				Ok(peer)
+			},
+			"POST",
+			"/rpc",
+			Some(&Unserializable),
+		)
+		.await;
+	assert!(
+		matches!(result, Err(Error::Json(error)) if error.to_string() == "fixture serialization failure")
+	);
+	assert!(!looked_up.load(Ordering::SeqCst));
+	assert!(calls.lock().unwrap().is_empty());
 }

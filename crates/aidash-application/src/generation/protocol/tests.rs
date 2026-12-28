@@ -661,6 +661,31 @@ fn each_inference_binding_change_is_forbidden(world: World, #[case] changed: &st
 	));
 }
 #[rstest]
+#[case(Purpose::Embedding)]
+fn semantic_provider_must_match_every_pin_and_dispatcher(world: World, #[case] purpose: Purpose) {
+	let state = world.0.lock().unwrap();
+	let Binding::RequiredHome { embedding, .. } = &state.description.semantic else {
+		panic!("binding")
+	};
+	let mut usage = state.input.usage.clone();
+	usage.purpose = purpose;
+	usage.provider = (**embedding).clone();
+	usage.dispatcher_node = usage.provider.node_id.clone();
+
+	exact_provider(&state.description, &usage).unwrap();
+	usage.provider.digest = "wrong".into();
+	assert!(matches!(
+		exact_provider(&state.description, &usage),
+		Err(Error::ForbiddenBecause(_))
+	));
+	usage.provider = (**embedding).clone();
+	usage.dispatcher_node = "aidash://other".into();
+	assert!(matches!(
+		exact_provider(&state.description, &usage),
+		Err(Error::ForbiddenBecause(_))
+	));
+}
+#[rstest]
 #[tokio::test]
 async fn inference_reservation_verifies_the_peer_before_any_local_charge(world: World) {
 	let input = world.input();
@@ -685,6 +710,46 @@ async fn inference_reservation_verifies_the_peer_before_any_local_charge(world: 
 	);
 	let state = world.0.lock().unwrap();
 	assert_eq!((state.active, state.charges, state.commits), (0, 1, 2));
+}
+#[rstest]
+#[tokio::test]
+async fn summary_reservation_follows_the_inference_authority_path(world: World) {
+	let mut input = world.input();
+	input.usage.purpose = Purpose::Summary;
+	let receipts = crate::OutsideTx::test_root(async |outside| {
+		reserve(outside, &world, "aidash://executor", input).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(receipts.len(), 1);
+	assert_eq!(
+		world.events(),
+		[
+			"grant",
+			"binding",
+			"lease.finish",
+			"peer.verify",
+			"grant",
+			"binding",
+			"local.reserve",
+			"lease.finish"
+		]
+	);
+	assert_eq!(world.0.lock().unwrap().charges, 1);
+}
+#[rstest]
+#[tokio::test]
+async fn embedding_reservation_verifies_the_exact_utf8_body_without_a_callback(world: World) {
+	let input = world.embedding_input();
+	crate::OutsideTx::test_root(async |outside| {
+		reserve(outside, &world, "aidash://home", input).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		world.events(),
+		["semantic.evidence", "leaf", "local.reserve", "lease.finish"]
+	);
 }
 #[rstest]
 #[case("id")]
@@ -722,6 +787,25 @@ async fn embedding_body_mismatch_rolls_back_before_local_charge(world: World, #[
 	assert_eq!((state.charges, state.rollbacks, state.denials), (0, 1, 1));
 }
 #[rstest]
+#[tokio::test]
+async fn an_embedding_for_a_step_the_run_left_never_charges(world: World) {
+	let input = world.embedding_input();
+	world.0.lock().unwrap().run.step += 1;
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| reserve(
+			outside,
+			&world,
+			"aidash://home",
+			input
+		)
+		.await)
+		.await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	let state = world.0.lock().unwrap();
+	assert_eq!((state.active, state.charges, state.denials), (0, 0, 1));
+}
+#[rstest]
 #[case("binding")]
 #[case("peer")]
 #[tokio::test]
@@ -747,6 +831,64 @@ async fn rejected_binding_or_peer_never_charges(world: World, #[case] rejected: 
 	));
 	let state = world.0.lock().unwrap();
 	assert_eq!((state.active, state.charges, state.denials), (0, 0, 1));
+}
+#[rstest]
+#[tokio::test]
+async fn a_boundary_that_is_not_a_step_boundary_is_refused(world: World) {
+	let mut input = world.input();
+	input.boundary = json!("not a step boundary");
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| reserve(
+			outside,
+			&world,
+			"aidash://executor",
+			input
+		)
+		.await)
+		.await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+	));
+	assert_eq!(world.0.lock().unwrap().charges, 0);
+}
+#[rstest]
+#[tokio::test]
+async fn verification_of_a_boundary_that_is_not_a_step_boundary_is_refused(world: World) {
+	let boundary = json!("not a step boundary");
+	world.0.lock().unwrap().record.as_mut().unwrap().boundary = boundary.clone();
+	let mut input = world.input();
+	input.boundary = boundary;
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| verify(
+			outside,
+			&world,
+			&world,
+			&world,
+			"aidash://home",
+			input
+		)
+		.await)
+		.await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+	));
+}
+#[rstest]
+#[case("grant")]
+#[case("binding")]
+#[case("peer.verify")]
+#[case("local.reserve")]
+#[case("lease.finish")]
+#[tokio::test]
+async fn reservation_failures_preserve_adapter_errors_and_no_charge(
+	world: World,
+	#[case] failed: &'static str,
+) {
+	world.0.lock().unwrap().failure = Some(failed);
+	assert!(
+		matches!(crate::OutsideTx::test_root(async |outside|reserve(outside,&world, "aidash://executor", world.input()).await).await,
+        Err(Error::Internal(message)) if message == format!("{failed} failed"))
+	);
+	let state = world.0.lock().unwrap();
+	assert_eq!((state.active, state.charges), (0, 0));
 }
 #[rstest]
 #[tokio::test]
@@ -871,6 +1013,38 @@ async fn missing_semantic_readiness_preserves_pending_and_rolls_back(world: Worl
 	let state = world.0.lock().unwrap();
 	assert_eq!((state.active, state.denials, state.rollbacks), (0, 0, 1));
 }
+#[rstest]
+#[tokio::test]
+async fn disabled_semantics_need_no_ready_retrieval(world: World) {
+	{
+		let mut state = world.0.lock().unwrap();
+		state.description.semantic = Binding::Disabled {};
+		state.ready = false;
+	}
+	assert!(
+		crate::OutsideTx::test_root(async |outside| verify(
+			outside,
+			&world,
+			&world,
+			&world,
+			"aidash://home",
+			world.input()
+		)
+		.await)
+		.await
+		.unwrap()
+	);
+	assert_eq!(
+		world.events(),
+		[
+			"dispatch.record",
+			"run",
+			"semantic.ready",
+			"leaf",
+			"lease.finish"
+		]
+	);
+}
 async fn admit_fixture(world: &World) -> Result<Input> {
 	let run = world.0.lock().unwrap().run.clone();
 	let input = world.input();
@@ -949,6 +1123,29 @@ async fn unproven_home_or_lost_worker_authority_durably_aborts_before_charge(
 	}
 }
 #[rstest]
+#[case("peer.reserve")]
+#[case("worker")]
+#[case("local.reserve")]
+#[case("lease.finish")]
+#[case("dispatch.admit")]
+#[tokio::test]
+async fn admission_errors_preserve_the_failure_after_durable_abort(
+	world: World,
+	#[case] failed: &'static str,
+) {
+	world.0.lock().unwrap().failure = Some(failed);
+	assert!(
+		matches!(admit_fixture(&world).await, Err(Error::Internal(message)) if message == format!("{failed} failed"))
+	);
+	let state = world.0.lock().unwrap();
+	assert_eq!(state.active, 0);
+	assert_eq!(state.record.as_ref().unwrap().state.as_str(), "ABORTED");
+	assert_eq!(
+		state.record.as_ref().unwrap().finalization,
+		Some(json!({"state":"aborted"}))
+	);
+}
+#[rstest]
 #[tokio::test]
 async fn cancellation_during_home_rpc_leaves_recoverable_preparation(world: World) {
 	world.0.lock().unwrap().pause = Some("peer.reserve");
@@ -997,6 +1194,50 @@ async fn a_reuse_step_cites_the_operation_its_source_observation_reuses(world: W
 		input.boundary,
 		"the cited operation is bound durably before the Home is asked"
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn a_step_with_its_own_ready_retrieval_cites_nothing(world: World) {
+	world.0.lock().unwrap().run.context.source_observation = Some(
+		aidash_domain::context::sources::SourceObservation::new(
+			"retrieval-key".into(),
+			"bindings".into(),
+			json!({"memory":null,"semantic_memory":{"operation_id":CITED}}),
+		)
+		.unwrap(),
+	);
+	let input = admit_fixture(&world).await.unwrap();
+	assert_eq!(input.boundary, json!({"step":7}));
+}
+#[rstest]
+#[tokio::test]
+async fn the_home_admits_a_current_citation_before_verifying_the_peer(world: World) {
+	let input = reuse_input(&world);
+	crate::OutsideTx::test_root(async |outside| {
+		reserve(outside, &world, "aidash://executor", input).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		world.events(),
+		[
+			"grant",
+			"binding",
+			"semantic.operation",
+			"semantic.sources",
+			"corpus",
+			"lease.finish",
+			"peer.verify",
+			"grant",
+			"binding",
+			"semantic.operation",
+			"semantic.sources",
+			"corpus",
+			"local.reserve",
+			"lease.finish"
+		]
+	);
+	assert_eq!(world.0.lock().unwrap().charges, 1);
 }
 #[rstest]
 #[case::unknown_operation(|s: &mut State| s.cited = None)]
@@ -1054,6 +1295,35 @@ fn assert_refused_before_the_peer(world: &World) {
 	let state = world.0.lock().unwrap();
 	assert!(!state.events.iter().any(|event| event == "peer.verify"));
 	assert_eq!((state.active, state.charges, state.rollbacks), (0, 0, 1));
+}
+#[rstest]
+#[tokio::test]
+async fn the_executing_peer_verifies_its_own_citation_instead_of_the_exact_step(world: World) {
+	world.0.lock().unwrap().ready = false;
+	let input = reuse_input(&world);
+	assert!(
+		crate::OutsideTx::test_root(async |outside| verify(
+			outside,
+			&world,
+			&world,
+			&world,
+			"aidash://home",
+			input
+		)
+		.await)
+		.await
+		.unwrap()
+	);
+	assert_eq!(
+		world.events(),
+		[
+			"dispatch.record",
+			"run",
+			"leaf",
+			"semantic.operation",
+			"lease.finish"
+		]
+	);
 }
 #[rstest]
 #[case::unknown_operation(|s: &mut State| s.cited = None)]

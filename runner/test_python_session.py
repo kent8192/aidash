@@ -35,6 +35,20 @@ def session(*, use_temp_cwd=False):
 
 
 class PythonSessionTest(unittest.TestCase):
+    def test_cells_share_state_within_one_run(self):
+        with session() as (_, socket_path):
+            first = send_cell(socket_path, 'value = 41', 2, 1024)
+            second = send_cell(socket_path, 'value + 1', 2, 1024)
+            self.assertEqual(first['status'], 'completed')
+            self.assertEqual(second['stdout'], '42\n')
+
+    def test_each_cell_uses_its_requested_working_directory(self):
+        with session(use_temp_cwd=True) as (root, socket_path):
+            (root / 'child').mkdir()
+            result = send_cell(socket_path, "open('relative', 'w').write('ok')", 2, 1024, cwd='child')
+            self.assertEqual(result['status'], 'completed')
+            self.assertEqual((root / 'child' / 'relative').read_text(), 'ok')
+            self.assertEqual(send_cell(socket_path, "__import__('os').getcwd()", 2, 1024)['stdout'], repr(str(root.resolve())) + '\n')
 
     def test_first_cell_in_a_new_thread_creates_its_task_folder(self):
         with session(use_temp_cwd=True) as (root, socket_path):
@@ -60,3 +74,23 @@ class PythonSessionTest(unittest.TestCase):
             self.assertEqual(len(limited['stdout']), 10)
             self.assertTrue(limited['truncated'])
 
+    def test_cell_output_is_bounded(self):
+        with session() as (_, socket_path):
+            result = send_cell(socket_path, 'print("x" * 100)', 2, 10)
+            self.assertEqual(result['stdout'], 'x' * 10)
+            self.assertTrue(result['truncated'])
+
+    def test_cell_waits_for_interpreter_startup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.relpath(Path(directory) / 'delayed.sock')
+            script = ('import time,sys; time.sleep(.2); '
+                      'sys.path.insert(0,sys.argv[1]); from python_session import serve; serve(sys.argv[2])')
+            server = subprocess.Popen([sys.executable, '-I', '-c', script, str(Path(__file__).parent), path],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            try:
+                result = send_cell(path, '2 + 3', 2, 1024)
+                self.assertEqual(result['stdout'], '5\n')
+            finally:
+                server.terminate()
+                server.wait(timeout=3)
+                server.stderr.close()

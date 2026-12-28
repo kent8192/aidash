@@ -45,6 +45,17 @@ class LocalCredentialsTest(unittest.TestCase):
             MODULE.initialize(["kubectl"])
         self.assertEqual(run.call_count, 1, "existing keys must never be rewritten")
 
+    def test_application_valid_key_formats_are_preserved(self):
+        for fingerprint in ("raw-fingerprint-key-with-32-bytes!", "界" * 11, "  " + "x" * 32 + "\n"):
+            with self.subTest(fingerprint=fingerprint):
+                data = {
+                    MODULE.KEYS[0]: base64.b64encode(fingerprint.encode()).decode(),
+                    MODULE.KEYS[1]: base64.b64encode(("  " + "AB" * 32 + "\n").encode()).decode(),
+                }
+                with patch.object(MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps({"data": data}).encode())) as run:
+                    MODULE.initialize(["kubectl"])
+                self.assertEqual(run.call_count, 1, "valid recovered keys must never be rewritten")
+
     def test_partial_or_invalid_keys_are_never_rotated(self):
         valid = {
             MODULE.KEYS[0]: base64.b64encode(b"x" * 32).decode(),

@@ -1,4 +1,5 @@
 use super::*;
+use chrono::TimeZone;
 use rstest::{fixture, rstest};
 
 #[rstest]
@@ -94,4 +95,47 @@ fn record() -> Record {
 		data: json!({"url":"https://example.com/path","targets":["https://example.com"],"binding":"retained"}),
 		expires_at: None,
 	}
+}
+
+#[rstest]
+fn durable_intent_retains_the_exact_attempt_and_deadline_fields(mut record: Record) {
+	let at = Utc.timestamp_opt(1000, 0).unwrap();
+	let deadline = at + chrono::Duration::seconds(90);
+	attempted(&mut record, at, deadline).unwrap();
+	assert_eq!(record.state, "attempted");
+	assert_eq!(record.data["attempted_at"], json!(at));
+	assert_eq!(record.data["attempt_deadline"], json!(deadline));
+	assert_eq!(record.revision, 7);
+	assert_eq!(record.data["binding"], "retained");
+}
+
+#[rstest]
+fn completed_network_output_preserves_the_existing_file_contract(mut record: Record) {
+	record.state = "attempted".into();
+	let file_id = Uuid::from_u128(3);
+	completed(
+		&mut record,
+		file_id,
+		"digest".into(),
+		201,
+		b"hello",
+		"https://example.com/final",
+	)
+	.unwrap();
+	assert_eq!(record.state, "completed");
+	assert_eq!(record.data["http_status"], 201);
+	assert_eq!(record.data["final_url"], "https://example.com/final");
+	assert_eq!(record.data["binding"], "retained");
+	assert_eq!(
+		record.data["output_file"],
+		json!({"file_id":file_id,"path":format!("outbound-{}.bin",record.id),"digest":"digest","size":5,"media_type":"application/octet-stream","scope":"working","provenance":{"kind":"outbound","operation_id":record.id}})
+	);
+}
+
+#[rstest]
+fn uncertain_execution_discloses_prior_effects_without_a_retry_grant() {
+	assert_eq!(
+		failure_disclosure("OUTBOUND_EFFECT_UNCERTAIN"),
+		json!({"error":{"code":"OUTBOUND_EFFECT_UNCERTAIN","message":"Outbound execution stopped; earlier effects may have occurred.","retryable":false}})
+	);
 }

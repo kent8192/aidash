@@ -560,6 +560,87 @@ mod tests {
 	}
 
 	#[test]
+	fn legacy_work_without_piece_ids_deserializes_and_identifies_cleanly() {
+		let legacy_json = json!({
+			"pieces": [{
+				"holder": "a",
+				"asker": null,
+				"rounds": {},
+				"message": []
+			}],
+			"waiting": [],
+			"answers": {}
+		});
+		let mut work: Work = serde_json::from_value(legacy_json).unwrap();
+		assert_eq!(work.pieces().len(), 1);
+		work.identify(7);
+		let identified = work.pieces();
+		assert_eq!(identified.len(), 1);
+		assert_eq!(identified[0].holder, "a");
+		assert!(!identified[0].id.is_empty());
+		work.identify(8);
+		assert_eq!(work.pieces(), identified);
+	}
+
+	#[test]
+	fn transfer_preserves_id_and_delivers_handoff_notice() {
+		let old_doc = make_doc(
+			vec![agent("a"), agent("c")],
+			&["a"],
+			&["c"],
+			vec![thread("ac", &["a", "c"], &[], &[("a", "c")])],
+		);
+		let new_doc = make_doc(
+			vec![agent("b"), agent("c")],
+			&["b"],
+			&["c"],
+			vec![thread("bc", &["b", "c"], &[], &[("b", "c")])],
+		);
+		let mut work = Work::default();
+		work.handoff(&old_doc, "draft report").unwrap();
+		work.identify(1);
+		let piece_id = work.pieces()[0].id.clone();
+
+		let notices = work
+			.migrate(
+				&new_doc,
+				&plan(
+					"mig-move",
+					vec![mapping(
+						vec![piece_id.as_str()],
+						vec![dest("b", "Take over drafting and pass to c", vec![])],
+					)],
+				),
+			)
+			.unwrap();
+
+		assert_eq!(
+			work.pieces(),
+			vec![PieceRef {
+				id: piece_id,
+				holder: "b".into(),
+			}]
+		);
+		assert_eq!(
+			notices,
+			vec![Notice {
+				recipient: Some("b".into()),
+				messages: vec![NoticeText::handed_over(
+					"mig-move",
+					&[],
+					"Take over drafting and pass to c"
+				)],
+				pieces: Vec::new(),
+			}]
+		);
+		assert!(work.held_by("b"));
+		let pass = work
+			.pass(&new_doc, "b", "ready for review", None, 32)
+			.unwrap();
+		assert!(pass.destinations.values().flatten().any(|h| h == "c"));
+	}
+
+	#[test]
 	fn split_and_combination_derive_fresh_ids_and_preserve_rounds_and_evidence() {
 		let loop_doc_json = json!({
 			"participants": [agent("a"), agent("b")],
@@ -742,6 +823,80 @@ mod tests {
 		work.answer_request(&doc, "e", "host", "ok").unwrap();
 		assert_eq!(work.held_requests("e")[0].request_id, None);
 		work.answer(&doc, "e", "legacy").unwrap();
+	}
+	#[test]
+	fn ask_split_preserves_request_id_waiting_holder_and_collects_all_answers() {
+		let old_doc = make_doc(
+			vec![agent("a"), agent("b")],
+			&["a"],
+			&["a"],
+			vec![thread("ask-ab", &["a", "b"], &[("a", "b")], &[])],
+		);
+		let new_doc = make_doc(
+			vec![agent("a"), agent("b"), agent("c"), agent("d")],
+			&["a"],
+			&["a"],
+			vec![
+				thread("ask-ab", &["a", "b"], &[("a", "b")], &[]),
+				thread("ask-ac", &["a", "c"], &[("a", "c")], &[]),
+				thread("ask-ad", &["a", "d"], &[("a", "d")], &[]),
+			],
+		);
+		let mut work = Work::default();
+		work.handoff(&old_doc, "root").unwrap();
+		work.ask_request(&old_doc, "a", "ask-ab", "b", "review ch 3", "req-ch3")
+			.unwrap();
+		work.identify(1);
+		let ask_piece_id = work
+			.pieces()
+			.into_iter()
+			.find(|p| p.holder == "b")
+			.unwrap()
+			.id;
+
+		let notices = work
+			.migrate(
+				&new_doc,
+				&plan(
+					"mig-ask-split",
+					vec![mapping(
+						vec![ask_piece_id.as_str()],
+						vec![
+							dest("c", "Check style", vec!["style"]),
+							dest("d", "Check facts", vec!["facts"]),
+						],
+					)],
+				),
+			)
+			.unwrap();
+		assert_eq!(notices.len(), 2);
+		assert!(
+			notices
+				.iter()
+				.all(|n| n.messages[0].render().contains("\"req-ch3\""))
+		);
+		assert_eq!(work.waiting_for("a"), vec!["c", "d"]);
+
+		// First answer buffers while `a` keeps waiting on `d`.
+		let first_reply = work
+			.answer_request(&new_doc, "c", "req-ch3", "style ok")
+			.unwrap();
+		assert!(first_reply.is_empty());
+		assert_eq!(work.waiting_for("a"), vec!["d"]);
+
+		// Second answer completes the Ask and delivers both answers to `a`.
+		let second_reply = work
+			.answer_request(&new_doc, "d", "req-ch3", "facts ok")
+			.unwrap();
+		assert_eq!(
+			second_reply,
+			vec![Notice {
+				recipient: Some("a".into()),
+				messages: vec![NoticeText::agent("style ok"), NoticeText::agent("facts ok")],
+				pieces: Vec::new(),
+			}]
+		);
+		assert!(work.waiting_for("a").is_empty());
 	}
 
 	#[test]

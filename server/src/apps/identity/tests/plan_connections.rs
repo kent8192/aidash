@@ -361,6 +361,13 @@ fn parts() -> Parts {
 	Parts::default()
 }
 #[rstest::fixture]
+fn storeless_parts() -> Parts {
+	Parts {
+		postgres: false,
+		..Parts::default()
+	}
+}
+#[rstest::fixture]
 fn disabled_parts() -> Parts {
 	Parts {
 		deployment_forbids: true,
@@ -2532,6 +2539,34 @@ async fn context_header(fixture: &Fixture, subject: &str) -> String {
 		.await
 		.unwrap();
 	format!("mapping:alpha:{id}")
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn without_a_postgres_store_plan_status_explains_the_refusal(
+	#[from(storeless_parts)] parts: Parts,
+	#[future(awt)]
+	#[from(plan_application)]
+	#[with(parts.clone())]
+	application: common::ApplicationFixture,
+) {
+	let fixture = Fixture::new(application, parts);
+	let (_, context) = map(&fixture, "browser-a", "alice").await;
+	let response = send(&fixture, "browser-a", &context, "GET", PLAN, Value::Null).await;
+	assert_eq!(response.status(), 200);
+	assert_eq!(
+		json_body(&response),
+		json!({"enabled":false, "connection":null,"unavailable":"needs_postgres_secret_store"})
+	);
+	for (method, path) in [
+		("POST", format!("{PLAN}/authorizations")),
+		("GET", format!("{PLAN}/models")),
+	] {
+		let response = send(&fixture, "browser-a", &context, method, &path, json!({})).await;
+		assert_eq!(response.status(), 409);
+		assert_eq!(json_body(&response)["code"], "needs_postgres_secret_store");
+	}
+	fixture.cleanup().await;
 }
 
 #[path = "plan_connections/journey.rs"]

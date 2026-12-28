@@ -1,6 +1,11 @@
 import { expect, test, type Page } from "@playwright/test";
 import { installBearerDashboard } from "./auth-fixture";
-import { defaultNode, emptyOrgChart, tenantSubject } from "./registry-fixture";
+import {
+  defaultNode,
+  emptyOrgChart,
+  tenantSubject,
+  routeTenantActions,
+} from "./registry-fixture";
 
 /**
  * Mocked Playwright UI tests for Tenant Apps (#1658).
@@ -493,6 +498,49 @@ test("embedded Tenant App enforces iframe sandbox and syncs theme and locale wit
     .toBeGreaterThan(received!.length);
 });
 
+test("deep-link reload restores the same app placement and sub-path", async ({
+  page,
+}) => {
+  await mockTenantAppsDashboard(page);
+  const deepLink = `/nodes/${defaultNode.name}/apps/plc-invoice/board/q4`;
+  await page.goto(deepLink);
+  await expect(page.locator('iframe[title="Invoices Queue"]')).toBeVisible();
+
+  await page.reload();
+  await expect(page).toHaveURL(new RegExp(deepLink));
+  await expect(page.locator('iframe[title="Invoices Queue"]')).toBeVisible();
+});
+
+test("an in-app navigation keeps its query in the dashboard address", async ({
+  page,
+}) => {
+  const { ticketRequests } = await mockTenantAppsDashboard(page);
+  await page.goto(`/nodes/${defaultNode.name}/apps/plc-invoice`);
+  const frame = page.frameLocator('iframe[title="Invoices Queue"]');
+  await expect(frame.locator("body")).toBeVisible();
+
+  await frame
+    .locator("body")
+    .evaluate(() =>
+      window.parent.postMessage(
+        { type: "aidash:navigate", path: "/board/q4?tenant=open&offset=50" },
+        "*",
+      ),
+    );
+
+  await expect(page).toHaveURL(/\/apps\/plc-invoice\/board\/q4\?/);
+  expect([...new URL(page.url()).searchParams]).toEqual([
+    ["app_query", "?tenant=open&offset=50"],
+  ]);
+
+  ticketRequests.length = 0;
+  await page.reload();
+  await expect.poll(() => ticketRequests.length).toBeGreaterThan(0);
+  expect(ticketRequests[0]).toEqual({
+    path: "/board/q4?tenant=open&offset=50",
+  });
+});
+
 test("Back and Forward show the app at the path in the dashboard address", async ({
   page,
 }) => {
@@ -525,6 +573,20 @@ test("Back and Forward show the app at the path in the dashboard address", async
   await expect(page).toHaveURL(/\/apps\/plc-invoice\/b\?/);
   await expect.poll(shown).toBe(step);
   expect(ticketRequests).toEqual(["/a", "/a", step].map((path) => ({ path })));
+});
+
+test("cookie-drop fallback displays warning and offers Open in new tab", async ({
+  page,
+}) => {
+  await mockTenantAppsDashboard(page, { cookieDropped: true });
+  await page.goto(`/nodes/${defaultNode.name}/apps/plc-invoice`);
+
+  await expect(
+    page.getByText("Browser dropped the app cookie in the frame"),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Open in new tab" }).first(),
+  ).toBeVisible();
 });
 
 test("iframe aidash:cookie-dropped message surfaces fallback and re-issues ticket on open_new_tab while rejecting spoofed messages", async ({
@@ -565,6 +627,43 @@ test("iframe aidash:cookie-dropped message surfaces fallback and re-issues ticke
   expect(ticketRequests[1]).toEqual({ path: "/board/q4" });
   for (const opened of openedPages) {
     await opened.close();
+  }
+});
+
+test("an app opens a Duty and a Catalog Approval Request in the dashboard", async ({
+  page,
+}) => {
+  await mockTenantAppsDashboard(page);
+  for (const { target, id, search } of [
+    {
+      target: "duty",
+      id: "duty-5",
+      search: { view: "schedules", duty: "duty-5" },
+    },
+    {
+      target: "catalog_request",
+      id: "req-7",
+      search: { view: "registry", request: "req-7", tenant: "acme" },
+    },
+  ]) {
+    await page.goto(`/nodes/${defaultNode.name}/apps/plc-invoice`);
+    const app = page.frameLocator('iframe[title="Invoices Queue"]');
+    await expect(app.locator("#app")).toBeVisible();
+    await app
+      .locator("#app")
+      .evaluate(
+        (_element, message) => window.parent.postMessage(message, "*"),
+        { type: "aidash:open", target, id, params: { node: defaultNode.name } },
+      );
+    await expect
+      .poll(() => {
+        const url = new URL(page.url());
+        return {
+          path: url.pathname,
+          ...Object.fromEntries(url.searchParams),
+        };
+      })
+      .toEqual({ path: "/settings", node: defaultNode.name, ...search });
   }
 });
 
@@ -651,6 +750,51 @@ test("an app sets up a Duty only after the person read it and chose an Agent", a
   ]);
 });
 
+test("Settings Apps switches Serving Version, toggles always_on, and warns on withdraw", async ({
+  page,
+}) => {
+  const { mutations } = await mockTenantAppsDashboard(page);
+  await page.goto("/settings?view=apps");
+
+  await expect(
+    page.getByText("Serving Version", { exact: true }),
+  ).toBeVisible();
+  await page.locator("#tenant-app-serving-version").selectOption("2.0.0");
+  await page.getByRole("button", { name: "Switch Serving Version" }).click();
+  await expect
+    .poll(() =>
+      mutations.some((entry) => entry.path.endsWith("/serving-version")),
+    )
+    .toBe(true);
+
+  await page.getByRole("checkbox", { name: "Always on" }).click();
+  await expect
+    .poll(() => mutations.some((entry) => entry.path.endsWith("/always-on")))
+    .toBe(true);
+
+  await page.getByRole("button", { name: "Withdraw" }).first().click();
+  await expect(
+    page.getByText("unavailable within 60s, data retained"),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Withdraw version" }).click();
+  await expect
+    .poll(() => mutations.some((entry) => entry.path.endsWith("/withdraw")))
+    .toBe(true);
+});
+
+test("Approval Review displays unified Declared Effects and bundled Script tools", async ({
+  page,
+}) => {
+  await mockTenantAppsDashboard(page);
+  await page.goto("/settings?view=apps");
+
+  await expect(page.getByText("Declared Effects").first()).toBeVisible();
+  await expect(page.getByText("records:write").first()).toBeVisible();
+  await expect(page.getByText("aidash:tasks").first()).toBeVisible();
+  await expect(page.getByText("events:emit").first()).toBeVisible();
+  await expect(page.getByText("acme/invoice-board.export_csv")).toBeVisible();
+});
+
 test("a version that is not in service is tried read-only and put into service from the trial", async ({
   page,
 }) => {
@@ -687,6 +831,27 @@ test("a version that is not in service is tried read-only and put into service f
   });
 });
 
+test("the Tenant's own version is published with what a person chose", async ({
+  page,
+}) => {
+  const { mutations } = await mockTenantAppsDashboard(page);
+  await page.goto("/settings?view=apps");
+
+  await page.getByRole("button", { name: "Publish: v2.0.0" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(
+    dialog.getByRole("button", { name: "Publish", exact: true }),
+  ).toBeDisabled();
+  await dialog.getByLabel("Display author").fill("Acme");
+  await dialog.getByLabel("Let Tenants that install it customize it").check();
+  await dialog.getByRole("button", { name: "Publish", exact: true }).click();
+  await expect(page.getByText("Published to the Marketplace.")).toBeVisible();
+  expect(mutations.at(-1)).toMatchObject({
+    path: "/api/tenant-apps/acme%2Finvoice-board/versions/2.0.0/publish",
+    body: { author: "Acme", customizable: true },
+  });
+});
+
 test("a refused publication stays in its dialog", async ({ page }) => {
   await mockTenantAppsDashboard(page, { publishRefused: true });
   await page.goto("/settings?view=apps");
@@ -697,6 +862,42 @@ test("a refused publication stays in its dialog", async ({ page }) => {
   await expect(dialog.getByRole("alert")).toContainText(
     "Your current permissions do not allow this operation.",
   );
+});
+
+test("a customized app shows its original's new version and is not published", async ({
+  page,
+}) => {
+  await mockTenantAppsDashboard(page, { customized: true });
+  await page.goto("/settings?view=apps");
+
+  await expect(
+    page.getByText(/acme\/original.* has a new version 1\.1\.0/).first(),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Ask the Tenant Configurator to make a new version"),
+  ).toBeVisible();
+  await expect(page.getByText("acme/original@1.0.0").first()).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Publish/ })).toHaveCount(0);
+});
+
+test("a Tenant Administrator is told once that an original has a new version", async ({
+  page,
+}) => {
+  await mockTenantAppsDashboard(page, { customized: true });
+  await routeTenantActions(page, ["policy.update"], { tenant: "acme" });
+  await page.goto("/settings?view=marketplace");
+
+  const bell = page.getByRole("button", { name: "Notifications" }).first();
+  await bell.click();
+  await page
+    .getByRole("button", { name: /New version of an app's original/ })
+    .click();
+  await expect(page).toHaveURL(/\/settings\?view=apps/);
+  await expect(
+    page.getByText("Ask the Tenant Configurator to make a new version"),
+  ).toBeVisible();
+  // What was read stays read after the page loads again.
+  await expect(bell.locator("span")).toHaveCount(0);
 });
 
 /** The data flows of the sample's bundled tool, kept in memory. */
@@ -819,4 +1020,20 @@ test("each source of a bundled tool is approved for one destination after its re
       body: { ...decision, approved },
     })),
   );
+});
+
+test("a person who may not approve data flows sees them without buttons", async ({
+  page,
+}) => {
+  await mockDataFlows(page, false);
+  await page.goto("/settings?view=apps");
+
+  const flows = page.getByRole("region", {
+    name: "Data from outside the Node: acme/invoice-board.export_csv",
+  });
+  await expect(
+    flows.getByText("Only a Tenant Administrator can approve."),
+  ).toBeVisible();
+  await expect(flows.getByText("Not approved")).toHaveCount(3);
+  await expect(flows.getByRole("button", { name: /Approve/ })).toHaveCount(0);
 });

@@ -16,12 +16,24 @@ import {
   countFollowUps,
   countJudgmentHolds,
   formatFollowUpState,
+  formatWaveLabel,
   isTerminalQueueItemStatus,
+  itemJoinParticipants,
   itemJudgmentState,
   latestEvidenceCheck,
+  queueWaitReason,
+  resolveSelectedItem,
+  resolveSelectedQueue,
+  sortedItemHistory,
+  translateItemLabel,
+  waitsOutOutage,
 } from "../src/topology/work-queue-view.ts";
 
-import { dependencyEdges } from "../src/topology/task-plan-edges.ts";
+import {
+  DEPENDENCY_LABEL_WIDTH,
+  dependencyEdges,
+  routeDependencies,
+} from "../src/topology/task-plan-edges.ts";
 import {
   activeRevisions,
   buildEditProposal,
@@ -29,6 +41,9 @@ import {
   detectStaleMappings,
   mappingKind,
   migrationAwaitingApproval,
+  migrationDiff,
+  migrationVisualLinks,
+  participantChanges,
   reconcileConcurrentUpdate,
   resolveSelectedPiece,
   sanitizeMigrationRecord,
@@ -61,6 +76,20 @@ const one = {
   exit_points: ["a"],
   why_entry_exit: "standard",
 };
+
+test("cheap checks agree with one participant and diagnose an unknown exit and empty reason", () => {
+  assert.deepEqual(checkDocument(JSON.stringify(one)), []);
+  assert.match(
+    checkDocument(
+      JSON.stringify({ ...one, why_entry_exit: " ", exit_points: ["b"] }),
+    ).join(" "),
+    /Invalid work Participant b/,
+  );
+  assert.match(
+    checkDocument(JSON.stringify({ ...one, why_entry_exit: " " })).join(" "),
+    /reason/,
+  );
+});
 
 test("slim Participants allow external_agent and reject draft, role, tools, secrets, and model", () => {
   const ext = {
@@ -160,6 +189,25 @@ const thread = (id, a, b) => ({
 });
 const validate = (doc, cap) => checkDocument(JSON.stringify(doc), cap);
 
+test("the old shape field is refused and a free-form graph can be edited", () => {
+  const legacy = { ...one, shape: { one: "a", why: "standard" } };
+  assert.match(validate(legacy).join(), /Remove shape/);
+  assert.equal(editableDocument(JSON.stringify(legacy)), null);
+  const doc = {
+    ...one,
+    participants: ["a", "b", "c", "d"].map(participant),
+    threads: [
+      thread("ab", "a", "b"),
+      thread("ac", "a", "c"),
+      thread("bc", "b", "c"),
+      thread("cd", "c", "d"),
+    ],
+    exit_points: ["d"],
+  };
+  assert.deepEqual(validate(doc), []);
+  assert.deepEqual(editableDocument(JSON.stringify(doc)), doc);
+});
+
 test("drawing creates one edge and extending it adds spokes while preserving traffic and writers", () => {
   const doc = { ...one, participants: ["a", "b", "c", "d"].map(participant) };
   const created = connectThread(doc, "a", { kind: "participant", id: "b" });
@@ -189,6 +237,29 @@ test("drawing creates one edge and extending it adds spokes while preserving tra
     undefined,
   );
   assert.equal(doc.threads.length, 0);
+});
+
+test("board notes make a non-carrier reachable from an entering writer", () => {
+  const board = {
+    ...one,
+    participants: [
+      participant("a"),
+      participant("b"),
+      { id: "p", person: "reviewer", why: "Read notes" },
+    ],
+    threads: [
+      {
+        id: "board",
+        participants: ["a", "b", "p"],
+        writers: ["a"],
+        ask: [],
+        pass: [],
+        wake: "named",
+        why: "Notify reviewers",
+      },
+    ],
+  };
+  assert.deepEqual(validate(board), []);
 });
 
 function cyclic(back) {
@@ -234,6 +305,13 @@ test("Back Passes mark explicit pass pairs and bounded control defaults to fixed
   });
 });
 
+test("each independent cycle needs a Back Pass even when cycles share a participant", () => {
+  const doc = cyclic({ pair: ["b", "a"], rounds: 4 });
+  doc.participants.push(participant("c"));
+  doc.threads.push(thread("ac", "a", "c"), thread("ca", "c", "a"));
+  assert.match(validate(doc).join(), /Declare a Back Pass/);
+});
+
 test("an unbounded Back Pass defaults to break/continue and needs an exit outside its cycle", () => {
   const back = { pair: ["b", "a"] };
   const doc = cyclic(back);
@@ -249,6 +327,26 @@ test("an unbounded Back Pass defaults to break/continue and needs an exit outsid
   assert.deepEqual(validate(doc), []);
   doc.threads[2].wake = null;
   assert.ok(editableDocument(JSON.stringify(doc)));
+});
+
+test("a break/continue holder needs an ordinary pass or must be an Exit Point", () => {
+  for (const back of [
+    { pair: ["b", "a"], rounds: 4, control: "break_continue" },
+    { pair: ["b", "a"] },
+  ]) {
+    const doc = cyclic(back);
+    doc.participants.push(participant("c"));
+    doc.threads.push(thread("ac", "a", "c"));
+    doc.exit_points = ["c"];
+    assert.deepEqual(validate(doc), [
+      "/threads/1/back/0: b closes a break/continue loop but has nowhere to go on break. Give it a pass pair that is not a Back Pass, or make it an Exit Point.",
+    ]);
+    doc.exit_points.push("b");
+    assert.deepEqual(validate(doc), []);
+    doc.exit_points.pop();
+    doc.threads[2] = thread("bc", "b", "c");
+    assert.deepEqual(validate(doc), []);
+  }
 });
 
 const queued = {
@@ -298,6 +396,40 @@ test("a Work Queue frames just its members and derives its entry and exit from p
   assert.match(validate(draft).join(), /Choose at least one Participant/);
 });
 
+test("a Work Queue rejects an ask through a non-interface member or a Board crossing its boundary", () => {
+  const doc = structuredClone(queued);
+  doc.threads.push({ ...thread("ac", "a", "c"), pass: [], ask: [["a", "c"]] });
+  assert.match(validate(doc).join(), /must cross the Work Queue boundary/);
+  doc.threads.at(-1).participants.push("b");
+  doc.threads.at(-1).wake = "named";
+  assert.match(validate(doc).join(), /Board ac cannot cross/);
+});
+
+test("queue member changes are tracked and the person-owned concurrency limit stays outside the document", () => {
+  const edited = structuredClone(queued);
+  edited.load_balancing[0].members = ["b"];
+  assert.deepEqual(
+    changesTo(queued, edited).map(({ path }) => path),
+    ["/load_balancing/docs/members"],
+  );
+  assert.deepEqual(validate(edited), []);
+  for (const blank of ["", "  ", undefined]) {
+    const invalid = structuredClone(edited);
+    invalid.load_balancing[0].completion_criteria = blank;
+    assert.match(validate(invalid).join(), /completion_criteria/);
+    assert.equal(
+      editableDocument(JSON.stringify(invalid)) === null,
+      blank === undefined,
+    );
+  }
+  edited.load_balancing[0].scaling.max_concurrency = 4;
+  edited.load_balancing[0].scaling.why_limit = "Protect the renderer";
+  assert.match(
+    validate(edited).join(),
+    /A person sets max_concurrency through the queue limit control/,
+  );
+});
+
 test("collapsed tasks group external dependencies and expand to exact endpoints", () => {
   const input = (producer, result, version) => ({
     producer,
@@ -333,6 +465,90 @@ test("collapsed tasks group external dependencies and expand to exact endpoints"
       ["counters", "analysis"],
     ],
   );
+});
+
+test("Task Plan dependencies reserve label space and reuse a clear gutter lane", () => {
+  const endpoints = [
+    ["parent", { x: 300, y: 40 }],
+    ["nested", { x: 330, y: 100 }],
+    ["consumer", { x: 300, y: 170 }],
+    ["later", { x: 300, y: 250 }],
+    ["exit", { x: 300, y: 360 }],
+  ];
+  const edges = [
+    ["nested", "consumer"],
+    ["parent", "consumer"],
+    ["later", "exit"],
+    ["parent", "hidden"],
+  ].map(([from, to]) => ({ from, to, requirements: [] }));
+  const { gutter, routes } = routeDependencies(edges, new Map(endpoints));
+  assert.equal(routes.length, 3);
+  const [nested, root, independent] = routes;
+  assert.equal(nested.x, independent.x);
+  assert.ok(root.x - nested.x > DEPENDENCY_LABEL_WIDTH);
+  for (const route of routes) {
+    assert.ok(route.x - DEPENDENCY_LABEL_WIDTH / 2 > 0);
+    assert.ok(route.x + DEPENDENCY_LABEL_WIDTH / 2 < gutter);
+  }
+  assert.equal(nested.line, `M330,100 H${nested.x} V170 H300`);
+});
+
+test("an explicit control must select break/continue without rounds", () => {
+  for (const control of [null, false, "unknown", "fixed", {}, []]) {
+    const doc = cyclic({ pair: ["b", "a"], control });
+    assert.equal(editableDocument(JSON.stringify(doc)), null);
+    assert.match(
+      validate(doc).join(),
+      /\/threads\/1\/back\/0\/control.*requires break\/continue/,
+    );
+  }
+});
+
+test("crossing and repeated edges reserve separate targets clear of Participants", () => {
+  const { edges, positions } = layout({
+    ...one,
+    participants: ["a", "b", "c", "d"].map(participant),
+    threads: [
+      thread("ad", "a", "d"),
+      thread("bc", "b", "c"),
+      thread("again", "a", "d"),
+      thread("ab", "a", "b"),
+      thread("ac", "a", "c"),
+    ],
+  });
+  for (const [index, edge] of edges.entries()) {
+    for (const other of edges.slice(0, index)) {
+      assert.ok(
+        Math.abs(edge.label.x - other.label.x) >= 88 ||
+          Math.abs(edge.label.y - other.label.y) >= 38,
+        edge.thread.id,
+      );
+    }
+    for (const pos of positions.values()) {
+      assert.ok(
+        Math.abs(edge.label.x - pos.x) >= 108 ||
+          Math.abs(edge.label.y - 9 - pos.y) >= 48,
+        edge.thread.id,
+      );
+    }
+  }
+});
+
+test("a pair needs a writer and one holder needs consistent loop controls", () => {
+  const doc = cyclic({
+    pair: ["b", "a"],
+    rounds: 1,
+    control: "break_continue",
+  });
+  doc.threads[0].writers = ["b"];
+  assert.match(validate(doc).join(), /Only a writer may ask or pass from a/);
+  doc.threads[0].writers.push("a");
+  doc.participants.push(participant("c"));
+  doc.threads.push(
+    { ...thread("bc", "b", "c"), back: [{ pair: ["b", "c"], rounds: 1 }] },
+    thread("cb", "c", "b"),
+  );
+  assert.match(validate(doc).join(), /same control for every Back Pass from b/);
 });
 
 test("outside ask into a Work Queue entry is refused with pair and suggestion while exit and internal asks are allowed", () => {
@@ -414,6 +630,158 @@ test("outside ask into a Work Queue entry is refused with pair and suggestion wh
     why: "Non-exit asks outside",
   });
   assert.match(validate(nonExitAsk).join(" "), /b → expert.*exits/);
+});
+
+test("Work Queue view helpers format waves, detect joins, sort history, and drop redacted selections", () => {
+  assert.equal(formatWaveLabel("wave-1"), "wave-1");
+  assert.equal(formatWaveLabel("wave-1", "wave-1"), "wave-1");
+  assert.equal(formatWaveLabel("wave-2", "OCR Batch"), "OCR Batch (wave-2)");
+  assert.equal(formatWaveLabel("wave-3", "OCR Batch"), "OCR Batch (wave-3)");
+
+  const itemDoc = {
+    participants: ["reader", "left", "right", "joiner"].map(participant),
+    threads: [
+      thread("rl", "reader", "left"),
+      thread("rr", "reader", "right"),
+      thread("lj", "left", "joiner"),
+      thread("rj", "right", "joiner"),
+      {
+        ...thread("jr", "joiner", "reader"),
+        back: [{ pair: ["joiner", "reader"], rounds: 2 }],
+      },
+    ],
+    entry_points: ["reader"],
+    exit_points: ["joiner"],
+    why_entry_exit: "Merge parallel checks",
+  };
+  assert.deepEqual(itemJoinParticipants(itemDoc), ["joiner"]);
+
+  assert.deepEqual(
+    sortedItemHistory([
+      { seq: 3, operation: "reply" },
+      { seq: 1, operation: "dispatch" },
+      { seq: 2, operation: "ask" },
+    ]).map((entry) => entry.seq),
+    [1, 2, 3],
+  );
+
+  assert.equal(resolveSelectedQueue("docs", one, []), null);
+  assert.ok(resolveSelectedQueue("docs", queued, [])?.config);
+
+  const summary = {
+    queue: "docs",
+    total: 1,
+    pending: 0,
+    running: 1,
+    waiting_outage: 0,
+    completed: 0,
+    failed: 0,
+    fold_conflicts: 0,
+    cancelled: 0,
+    current_concurrency: 1,
+    circuit_broken: false,
+    items: [
+      {
+        item_id: "page-1",
+        wave: "wave-1",
+        status: "running",
+        output_dir: "/work/page-1",
+      },
+    ],
+  };
+  assert.equal(resolveSelectedItem("page-1", summary)?.item_id, "page-1");
+  assert.equal(
+    resolveSelectedItem("page-1", { ...summary, items: [] }),
+    undefined,
+  );
+
+  const dict = { wqOp_ask: "Ask", awake: "Awake" };
+  const t = (key) => dict[key] ?? key;
+  assert.equal(translateItemLabel(t, "wqOp_", "ask"), "Ask");
+  assert.equal(translateItemLabel(t, "wqStatus_", "awake"), "Awake");
+  assert.equal(translateItemLabel(t, "wqOp_", "custom_step"), "custom_step");
+});
+
+test("Graph View distinguishes placement contention from capacity and human waits", () => {
+  const t = (key) => (key === "wqPlacementWait" ? "配置を再試行" : key);
+  assert.equal(
+    queueWaitReason(
+      t,
+      "Waiting for Task Pod placement while the Scratch Space is busy. Retrying automatically.",
+    ),
+    "配置を再試行",
+  );
+  for (const reason of [
+    "Waiting for Pod capacity",
+    "Waiting for answer from reviewer",
+  ]) {
+    assert.equal(queueWaitReason(t, reason), reason);
+  }
+});
+
+test("Work Queue item localization keys exist in both en-US and ja-JP", () => {
+  const required = [
+    "wqCapacityWaiting",
+    "wqJudgmentHold",
+    "wqJudgmentResumed",
+    "wqEvidenceVerification",
+    "wqFoldConflicts",
+    "wqCancelled",
+    "wqAttempts",
+    "wqWaitReason",
+    "wqPlacementWait",
+    "wqRevision",
+    "wqPinnedRevision",
+    "wqExpandItem",
+    "wqCollapseItem",
+    "wqItemDetails",
+    "wqChildTask",
+    "wqItemParticipants",
+    "wqItemTopology",
+    "wqItemHistory",
+    "wqItemOutputs",
+    "wqJoins",
+    "wqRound",
+    "wqRequestId",
+    "wqSavedFiles",
+    "wqOp_dispatch",
+    "wqOp_ask",
+    "wqOp_pass",
+    "wqOp_back_pass",
+    "wqOp_reply",
+    "wqOp_work_return",
+    "wqOp_join",
+    "wqOp_retry",
+    "wqOp_host_return",
+    "wqOp_complete",
+    "wqOp_cancel",
+    "wqOp_judge",
+    "wqOp_judgment_hold",
+    "wqOp_judgment_resumed",
+    "wqOp_evidence_checked",
+    "wqEvidenceGatesRetired",
+    "wqFollowUps",
+    "wqItemFollowUps",
+    "wqFollowUpOriginal",
+    "wqFollowUpAdditions",
+    "wqFollowUpDeadline",
+    "wqFollowUpState_admitted",
+    "wqFollowUpState_running",
+    "wqFollowUpState_completed",
+    "wqFollowUpState_delivered",
+    "wqFollowUpState_observed",
+    "wqFollowUpClosed_cancelled",
+    "wqFollowUpClosed_origin_ended",
+    "wqFollowUpClosed_authority_revoked",
+    "wqFollowUpClosed_expired",
+    "wqFollowUpClosed_subnode_ended",
+  ];
+  for (const name of ["en-US", "ja-JP"]) {
+    const locale = JSON.parse(
+      readFileSync(new URL(`../src/locales/${name}.json`, import.meta.url)),
+    );
+    for (const key of required) assert.ok(locale[key], `${name}: ${key}`);
+  }
 });
 
 test("Work Queue follow-up view helpers count follow-ups and format open and closed states", () => {
@@ -982,6 +1350,75 @@ test("concurrent work_pieces or revision changes detect stale mappings and reset
   assert.equal(reconciled.nextMigrationMode, "approval_required");
 });
 
+test("replay diff and graph links surface participant additions, continuations, mode shifts, and migration lineage", () => {
+  const prevDoc = {
+    participants: [participant("a"), participant("b")],
+    threads: [thread("ab", "a", "b")],
+    entry_points: ["a"],
+    exit_points: ["b"],
+    why_entry_exit: "Initial",
+  };
+  const nextDoc = {
+    participants: [participant("b"), participant("c")],
+    threads: [thread("bc", "b", "c")],
+    entry_points: ["b"],
+    exit_points: ["c"],
+    why_entry_exit: "Handover",
+  };
+  assert.deepEqual(participantChanges(prevDoc, nextDoc), {
+    added: ["c"],
+    removed: ["a"],
+    continued: ["b"],
+  });
+
+  const prevSnap = {
+    conducted: true,
+    conductor: null,
+    topology: { revision: 1, document: prevDoc },
+    participants: [],
+    migration_mode: "automatic",
+    migrations: [
+      {
+        id: "mig-1",
+        reason: "Move to c",
+        from_revision: 1,
+        to_revision: 2,
+        status: "preparing",
+        mappings: [
+          {
+            sources: [],
+            select_holder: "b",
+            destinations: [{ holder: "c", instruction: "Finish work" }],
+          },
+        ],
+      },
+    ],
+  };
+  const nextSnap = {
+    ...prevSnap,
+    topology: { revision: 2, document: nextDoc },
+    migration_mode: "approval_required",
+    migrations: [{ ...prevSnap.migrations[0], status: "completed" }],
+  };
+  const diff = migrationDiff(prevSnap, nextSnap);
+  assert.deepEqual(diff.modeChanged, {
+    from: "automatic",
+    to: "approval_required",
+  });
+  assert.equal(diff.migrations.length, 1);
+  assert.equal(diff.migrations[0].prevStatus, "preparing");
+  assert.equal(diff.migrations[0].record.status, "completed");
+
+  const links = migrationVisualLinks(
+    nextDoc,
+    [{ id: "p-1", holder: "b" }],
+    nextSnap.migrations,
+  );
+  assert.equal(links.length, 1);
+  assert.equal(links[0].fromHolder, "b");
+  assert.equal(links[0].toHolder, "c");
+});
+
 test("Graph View, Editor, and Replay render migration mode, work_pieces, source lineage, and approval controls without leaking private data", () => {
   const doc = {
     participants: [participant("a"), participant("b")],
@@ -1150,6 +1587,36 @@ test("Work Queue judgment hold, resumption, and evidence verification helpers ha
     countJudgmentHolds([redacted, heldUnsorted, resumed, cancelledAfterHold]),
     1,
   );
+});
+
+test("a queue shows an outage only for an outage", () => {
+  const queue = (status, more = {}) => ({
+    waiting_outage: 1,
+    items: [{ item_id: "p1", status }],
+    ...more,
+  });
+  for (const status of [
+    "waiting_sign_in",
+    "waiting_api_key",
+    "needs_reconciliation",
+  ])
+    assert.equal(waitsOutOutage(queue(status)), false, status);
+  assert.equal(waitsOutOutage(queue("waiting_outage")), true);
+  assert.equal(
+    waitsOutOutage(queue("running", { outage_hold: { reason: "down" } })),
+    true,
+  );
+  assert.equal(
+    waitsOutOutage(
+      queue("running", { profile_holds: [{ kind: "allowance_outage" }] }),
+    ),
+    true,
+  );
+  assert.equal(
+    waitsOutOutage(queue("running", { profile_holds: [{ kind: "sign_in" }] })),
+    false,
+  );
+  assert.equal(waitsOutOutage(undefined), false);
 });
 
 test("Task Plan explains failed work and keeps disclosed member outcomes separate from successful work", () => {

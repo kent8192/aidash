@@ -1,5 +1,5 @@
 use crate::endpoint::{EndpointFixture, assert_json, endpoint, thread};
-use aidash_server::apps::workspaces::models::{Task, Thread};
+use aidash_server::apps::workspaces::models::{Task, TaskDependency, Thread};
 use http::Method;
 use reinhardt::db::orm::Model;
 use rstest::rstest;
@@ -255,6 +255,107 @@ async fn thread_round_trip_and_revision_conflict_preserve_saved_state(
 	);
 	assert!(inherited["completion_review"].is_null());
 	assert_eq!(inherited["revision"], 3);
+}
+
+#[rstest]
+#[tokio::test]
+async fn task_dependencies_are_projected_once_and_cycles_are_rejected_over_http(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange
+	let app = endpoint.await;
+	let member = crate::endpoint::tenant_subject(&app, "member").await;
+	let thread = thread(&member, "Task graph").await;
+	let thread_id = thread["id"].as_str().unwrap();
+	let path = format!("/api/threads/{thread_id}/tasks");
+	let ancestor = assert_json(
+		member
+			.post(
+				&path,
+				&json!({"title":"Ancestor","description":"Root","parent_id":thread["task"]["id"]}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	let dependent_input = json!({"title":"Dependent","description":"Wait for ancestor","dependencies":[ancestor["id"],ancestor["id"]],"parent_id":thread["task"]["id"]});
+	// Act
+	let dependent = assert_json(
+		member
+			.request(Method::POST, &path)
+			.header("idempotency-key", "endpoint-task")
+			.json(&dependent_input)
+			.send()
+			.await
+			.unwrap(),
+		200,
+	);
+	let repeated = member
+		.request(Method::POST, &path)
+		.header("idempotency-key", "endpoint-task")
+		.json(&dependent_input)
+		.send()
+		.await
+		.unwrap();
+	let cycle = member.post(&path, &json!({"title":"Cycle","description":"Reject","parent_id":ancestor["id"],"dependencies":[dependent["id"]]}), "json").await.unwrap();
+	// Assert
+	assert_eq!(assert_json(repeated, 200)["id"], dependent["id"]);
+	assert_eq!(
+		assert_json(cycle, 400),
+		json!({"error":"Task parents and dependencies must not form a cycle."})
+	);
+	let id = serde_json::from_value::<Uuid>(dependent["id"].clone()).unwrap();
+	let links = TaskDependency::objects()
+		.filter(TaskDependency::field_task_key().eq(id))
+		.all_with_db(&mut app.database.lease.handle())
+		.await
+		.unwrap();
+	assert_eq!(links.len(), 1);
+	let snapshot = assert_json(
+		member
+			.get(&format!("/api/threads/{thread_id}"))
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_eq!(snapshot["tasks"].as_array().unwrap().len(), 3);
+}
+
+#[rstest]
+#[tokio::test]
+async fn invalid_json_and_path_parameters_do_not_create_records(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange
+	let app = endpoint.await;
+	let member = crate::endpoint::tenant_subject(&app, "member").await;
+	// Act
+	let malformed = member
+		.post_raw("/api/threads", b"{", "application/json")
+		.await
+		.unwrap();
+	let unknown = member
+		.post(
+			"/api/threads",
+			&json!({"title":"Rejected","unexpected":true}),
+			"json",
+		)
+		.await
+		.unwrap();
+	let invalid_id = member.get("/api/threads/not-a-uuid").await.unwrap();
+	// Assert
+	assert_eq!(malformed.status_code(), 400, "{}", malformed.text());
+	assert_eq!(unknown.status_code(), 422, "{}", unknown.text());
+	assert_eq!(invalid_id.status_code(), 400, "{}", invalid_id.text());
+	assert!(
+		Thread::objects()
+			.all()
+			.all_with_db(&mut app.database.lease.handle())
+			.await
+			.unwrap()
+			.is_empty()
+	);
 }
 
 #[rstest]

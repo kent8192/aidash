@@ -92,6 +92,28 @@ fn the_plan_route_keeps_the_aidash_namespace_in_additional_tools() {
 }
 
 #[test]
+fn a_head_rebuild_request_keeps_its_bytes() {
+	let plain = request(false);
+	let body = responses::openrouter_input_body(&plain, std::iter::empty()).unwrap();
+	assert_eq!(body["tools"][0]["name"], "head_tool");
+	assert!(
+		body["input"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|item| item["type"] != "additional_tools")
+	);
+	let serialized = serde_json::to_value(&plain).unwrap();
+	assert!(serialized.get("in_history_exposure").is_none());
+	assert!(serialized.get("tool_choice_none").is_none());
+	assert_ne!(
+		plain.cache_identity(),
+		request(true).cache_identity(),
+		"the two head layouts are different prefixes"
+	);
+}
+
+#[test]
 fn a_chat_request_adds_the_dispatcher_and_renders_entries_as_user_text() {
 	let body = request(true).input_body();
 	let tools = body["tools"].as_array().unwrap();
@@ -108,6 +130,15 @@ fn a_chat_request_adds_the_dispatcher_and_renders_entries_as_user_text() {
 }
 
 #[test]
+fn an_in_history_chat_request_without_head_tools_still_sends_the_dispatcher() {
+	let mut bare = request(true);
+	bare.tools.clear();
+	let body = bare.input_body();
+	assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+	assert_eq!(body["tools"][0]["function"]["name"], CAPABILITY_CALL);
+}
+
+#[test]
 fn tool_choice_none_keeps_the_tools_and_forbids_calls_on_every_wire() {
 	let mut media = request(true);
 	media.tool_choice_none = true;
@@ -120,4 +151,31 @@ fn tool_choice_none_keeps_the_tools_and_forbids_calls_on_every_wire() {
 	assert!(request(true).input_body().get("tool_choice").is_none());
 	let plain = responses::input_body(&request(true), std::iter::empty()).unwrap();
 	assert!(plain.get("tool_choice").is_none());
+}
+
+#[test]
+fn anthropic_breakpoints_close_the_head_and_the_latest_message() {
+	let mut marked = request(true);
+	marked.cache_breakpoints = true;
+	let body = marked.input_body();
+	let messages = body["messages"].as_array().unwrap();
+	assert_eq!(
+		messages[0]["content"][0]["cache_control"]["type"],
+		"ephemeral"
+	);
+	let last = messages.last().unwrap();
+	assert_eq!(last["role"], "user");
+	assert_eq!(last["content"][0]["cache_control"]["type"], "ephemeral");
+	assert!(
+		last["content"][0]["text"]
+			.as_str()
+			.unwrap()
+			.contains("file_search")
+	);
+}
+
+#[test]
+fn the_exposure_marker_never_inflates_an_estimate() {
+	let with_entry = request(true).projection_frame(&[]).unwrap();
+	assert!(!with_entry.to_string().contains("_exposure"));
 }

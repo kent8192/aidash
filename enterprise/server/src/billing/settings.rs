@@ -132,6 +132,18 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn the_sandbox_defaults_are_valid_and_free_is_not_a_paid_tier() {
+		let settings = Settings::from_value(sandbox_defaults()).unwrap();
+		assert_eq!(settings.usage_retention_years, 7);
+		assert_eq!(settings.free().nodes, 1);
+		assert!(settings.paid(FREE).is_none());
+		assert_eq!(settings.paid("team").unwrap().tenants, 5);
+		assert_eq!(settings.free().schedules, Some(5));
+		assert_eq!(settings.paid("team").unwrap().prices, Prices::default());
+		assert!(settings.paid("missing").is_none());
+	}
+
+	#[test]
 	fn invalid_settings_are_refused_with_their_reason() {
 		let mut value = sandbox_defaults();
 		value["tiers"].as_object_mut().unwrap().remove(FREE);

@@ -198,6 +198,8 @@ impl EgressScopes for MemoryScopes {
 
 #[cfg(test)]
 mod tests {
+	use super::*;
+	use aidash_domain::egress::{AllowedHosts, AnomalyRule, DailyBudget};
 
 	#[test]
 	fn credential_comparison_rejects_mismatches() {
@@ -210,5 +212,62 @@ mod tests {
 			"fixed-tokem"
 		));
 		assert!(!super::super::credentials_match("fixed-token", "short"));
+	}
+
+	#[tokio::test]
+	async fn credential_and_budget_are_scoped() {
+		let settings = ScopeSettings {
+			run_id: None,
+			services: None,
+			id: ScopeId {
+				tenant: "tenant".into(),
+				node: "node".into(),
+				scratch_space: uuid::Uuid::new_v4(),
+			},
+			allowed_hosts: AllowedHosts::default(),
+			budget: DailyBudget {
+				sent_bytes: 10,
+				received_bytes: 10,
+			},
+			anomaly: AnomalyRule::default(),
+			operator_allows_all: false,
+			tunnel_limits: Default::default(),
+		};
+		let authority = MemoryScopes::new("token".into(), settings.clone());
+		assert!(authority.resolve("wrong").await.is_err());
+		let scope = authority.resolve("token").await.unwrap();
+		let day = chrono::Utc::now().date_naive();
+		authority
+			.debit(&scope, Direction::Sent, 10, day, uuid::Uuid::new_v4())
+			.await
+			.unwrap();
+		assert!(
+			authority
+				.debit(&scope, Direction::Sent, 1, day, uuid::Uuid::new_v4())
+				.await
+				.is_err()
+		);
+		assert!(
+			authority
+				.admit_connection(&scope)
+				.await
+				.unwrap_err()
+				.to_string()
+				.contains("egress_budget_exhausted")
+		);
+		authority
+			.refund(&scope, Direction::Sent, 1, day)
+			.await
+			.unwrap();
+		authority
+			.debit(&scope, Direction::Sent, 1, day, uuid::Uuid::new_v4())
+			.await
+			.unwrap();
+		authority
+			.refund(&scope, Direction::Sent, 1, day)
+			.await
+			.unwrap();
+		authority.admit_connection(&scope).await.unwrap();
+		authority.admit_connection(&scope).await.unwrap();
 	}
 }

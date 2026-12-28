@@ -263,6 +263,168 @@ const deadlinePanel = (page: Page) =>
     has: page.getByRole("heading", { name: "Answer Deadline" }),
   });
 
+test("the Answer Deadline is edited as a duration and saved with the preferences", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { subject: true });
+  const { calls } = await approvals(page, { allowed: ["manual", "dont_ask"] });
+  await page.goto("/settings?view=approvals");
+
+  const panel = deadlinePanel(page);
+  await expect(panel).toContainText(
+    "When the Agent asks a question and the deadline passes, the Run continues on the Agent's judgment. A Run paused by Goal judgment waits for a reply.",
+  );
+  await expect(panel.getByRole("radio", { name: "After" })).toBeChecked();
+  const amount = panel.getByRole("spinbutton", { name: "Duration" });
+  const unit = panel.getByRole("combobox", { name: "Unit" });
+  await expect(amount).toHaveValue("5");
+  await expect(unit).toHaveValue("minutes");
+  const save = panel.getByRole("button", { name: "Save Answer Deadline" });
+  await expect(save).toBeDisabled();
+
+  await amount.fill("2");
+  await unit.selectOption("hours");
+  await save.click();
+  await expect(panel.getByRole("status")).toHaveText("Saved");
+  expect(calls.preferences).toEqual([
+    {
+      expected_revision: 3,
+      default_mode: "manual",
+      answer_deadline_seconds: 7200,
+      accept_bypass: false,
+    },
+  ]);
+  await expect(save).toBeDisabled();
+
+  await panel.getByRole("radio", { name: "None" }).click();
+  await expect(amount).toHaveCount(0);
+  await save.click();
+  await expect(panel.getByRole("status")).toHaveText("Saved");
+  expect(calls.preferences.at(-1)).toEqual({
+    expected_revision: 4,
+    default_mode: "manual",
+    answer_deadline_seconds: null,
+    accept_bypass: false,
+  });
+
+  await radio(page, "Don't ask").click();
+  await expect(radio(page, "Don't ask")).toBeChecked();
+  expect(calls.preferences.at(-1)).toEqual({
+    expected_revision: 5,
+    default_mode: "dont_ask",
+    answer_deadline_seconds: null,
+    accept_bypass: false,
+  });
+  expect(errors).toEqual([]);
+});
+
+test("no Answer Deadline is the default, and choosing one starts from five minutes", async ({
+  page,
+}) => {
+  await setup(page, { subject: true });
+  const { calls } = await approvals(page, { answerDeadline: null });
+  await page.goto("/settings?view=approvals");
+
+  const panel = deadlinePanel(page);
+  await expect(panel.getByRole("radio", { name: "None" })).toBeChecked();
+  await expect(panel.getByRole("spinbutton")).toHaveCount(0);
+  await expect(
+    panel.getByRole("button", { name: "Save Answer Deadline" }),
+  ).toBeDisabled();
+
+  await panel.getByRole("radio", { name: "After" }).click();
+  await expect(panel.getByRole("spinbutton", { name: "Duration" })).toHaveValue(
+    "5",
+  );
+  await panel.getByRole("button", { name: "Save Answer Deadline" }).click();
+  await expect(panel.getByRole("status")).toHaveText("Saved");
+  expect(calls.preferences).toEqual([
+    {
+      expected_revision: 3,
+      default_mode: "manual",
+      answer_deadline_seconds: 300,
+      accept_bypass: false,
+    },
+  ]);
+});
+
+test("an Answer Deadline outside a minute to 30 days is explained and not sent", async ({
+  page,
+}) => {
+  await setup(page, { subject: true });
+  const { calls } = await approvals(page);
+  await page.goto("/settings?view=approvals");
+
+  const panel = deadlinePanel(page);
+  const amount = panel.getByRole("spinbutton", { name: "Duration" });
+  const unit = panel.getByRole("combobox", { name: "Unit" });
+  const save = panel.getByRole("button", { name: "Save Answer Deadline" });
+  const problem = panel.getByRole("alert");
+
+  await amount.fill("0");
+  await save.click();
+  await expect(problem).toHaveText("Enter a number greater than zero.");
+  await amount.fill("0.5");
+  await save.click();
+  await expect(problem).toHaveText("An Answer Deadline is at least 1 minute.");
+  await unit.selectOption("days");
+  await amount.fill("31");
+  await save.click();
+  await expect(problem).toHaveText("An Answer Deadline is at most 30 days.");
+  await amount.fill("30");
+  await expect(problem).toHaveCount(0);
+  await save.click();
+  await expect(panel.getByRole("status")).toHaveText("Saved");
+  expect(calls.preferences).toEqual([
+    {
+      expected_revision: 3,
+      default_mode: "manual",
+      answer_deadline_seconds: 30 * 24 * 60 * 60,
+      accept_bypass: false,
+    },
+  ]);
+});
+
+test("the Answer Deadline settings read in Japanese", async ({ page }) => {
+  await setup(page, { subject: true, locale: "ja-JP" });
+  const { calls } = await approvals(page, { answerDeadline: 7200 });
+  await page.goto("/settings?view=approvals");
+
+  const panel = page.locator("section.panel").filter({
+    has: page.getByRole("heading", { name: "Answer Deadline" }),
+  });
+  await expect(panel).toContainText(
+    "Agent 自身の質問に期限までに回答がなければ、Run は Agent の判断で続行します。ゴールの判定で一時停止した Run は、回答があるまで待機します。",
+  );
+  await expect(panel.getByRole("radio", { name: "経過後" })).toBeChecked();
+  await expect(panel.getByRole("spinbutton", { name: "期間" })).toHaveValue(
+    "2",
+  );
+  await expect(panel.getByRole("combobox", { name: "単位" })).toHaveValue(
+    "hours",
+  );
+  await panel.getByRole("radio", { name: "なし" }).click();
+  await panel.getByRole("button", { name: "Answer Deadline を保存" }).click();
+  await expect(panel.getByRole("status")).toHaveText("保存しました");
+  expect(calls.preferences.at(-1)?.answer_deadline_seconds).toBeNull();
+});
+
+test("the server's reason shows when a mode cannot be saved", async ({
+  page,
+}) => {
+  await setup(page, { subject: true });
+  await approvals(page, {
+    allowed: ["manual", "auto", "dont_ask"],
+    refuseMode: "auto",
+  });
+  await page.goto("/settings?view=approvals");
+  await radio(page, "Auto").click();
+  await expect(page.getByRole("alert")).toHaveText(
+    "Auto needs the Tenant's approval Decider",
+  );
+  await expect(radio(page, "Manual")).toBeChecked();
+});
+
 test("the first choice of Bypass explains it and records the person's acceptance", async ({
   page,
 }) => {
@@ -393,6 +555,41 @@ test("Approval Rules are listed, added with inline server errors, and deleted", 
   await expect(page.getByRole("alert")).toHaveCount(0);
 });
 
+test("Approvals settings read in Japanese and are absent for a Deployment Administrator", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "ja-JP" });
+  await approvals(page);
+  await page.goto("/settings?view=approvals");
+  await expect(
+    page.getByRole("heading", { name: "既定の Approval Mode" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("radio", { name: "Don't ask", exact: true }),
+  ).toHaveAccessibleDescription(/Run は待機しません/);
+  await expect(
+    page.getByRole("radio", { name: "Bypass", exact: true }),
+  ).toHaveAccessibleDescription(/許可されていません/);
+  await expect(
+    page.getByRole("heading", { name: "Approval Rule" }),
+  ).toBeVisible();
+});
+
+test("a Deployment Administrator has no Approvals section", async ({
+  page,
+}) => {
+  await setup(page, { administrator: true });
+  await page.goto("/settings?view=approvals");
+  await expect(
+    page
+      .getByRole("status")
+      .filter({ hasText: "Approvals belong to a person" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Approvals", exact: true }),
+  ).toHaveCount(0);
+});
+
 /** Opens the Thread `thread-one`. Its composer carries the person's Approval
  *  Mode switcher for the Thread (#1008: there are no reply threads). */
 async function openThread(page: Page, ja = false) {
@@ -431,6 +628,69 @@ test("a Thread's composer switches the Approval Mode and returns to the default"
   await expect(mode.locator("option:checked")).toHaveText("Default: Manual");
   expect(calls.thread.at(-1)).toEqual({ mode: null });
   expect(errors).toEqual([]);
+});
+
+test("a Thread's switcher lists modes the policy withholds as unavailable and reports a refusal", async ({
+  page,
+}) => {
+  await setup(page, { subject: true });
+  await approvals(page, {
+    allowed: ["manual", "dont_ask"],
+    bypassAcceptedAt: "2026-10-19T00:00:00Z",
+    failThreadWrite: true,
+  });
+  const mode = await openThread(page);
+
+  await expect(mode.locator("option[value=auto]")).toBeDisabled();
+  await expect(mode.locator("option[value=auto]")).toHaveText(
+    "Auto (not allowed by policy)",
+  );
+  await expect(mode.locator("option[value=dont_ask]")).toBeEnabled();
+
+  await mode.selectOption("dont_ask");
+  await expect(page.getByRole("alert")).toContainText(
+    "accept the risk of Bypass in your preferences first",
+  );
+  await expect(mode).toHaveValue("default");
+});
+
+test("a Deployment Administrator cannot open a Tenant Thread", async ({
+  page,
+}) => {
+  await setup(page, { administrator: true });
+  await page.goto("/collaboration?channel=thread-one");
+  await expect(
+    page.getByText(
+      "Tenant content is not available to a Deployment Administrator.",
+    ),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("textbox", { name: "Message", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("combobox", { name: "Approval Mode for this Thread" }),
+  ).toHaveCount(0);
+});
+
+test("the Thread switcher keeps a narrow composer free of horizontal scrolling", async ({
+  page,
+}) => {
+  await setup(page, { subject: true });
+  await approvals(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mode = await openThread(page);
+  await expect(mode).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+  const send = page.getByRole("button", { name: "Send", exact: true });
+  const [select, button] = await Promise.all([
+    mode.boundingBox(),
+    send.boundingBox(),
+  ]);
+  expect(select!.x + select!.width).toBeLessThanOrEqual(button!.x);
 });
 
 const pending = (patch: Record<string, unknown> = {}) => ({
@@ -505,6 +765,24 @@ test("an approval the person's own Run waits for offers Always allow, with no sc
     expires_at: null,
   });
   expect(errors).toEqual([]);
+});
+
+test("Allow for this Run still carries its targets and expiry", async ({
+  page,
+}) => {
+  await setup(page, { subject: true });
+  const decisions = await inbox(page, [pending()]);
+  await page.goto("/collaboration?channel=thread-one");
+  await page.getByRole("button", { name: /Decisions/ }).click();
+  const card = page.getByRole("article", { name: "Tool call approval" });
+  await card.getByRole("checkbox").check();
+  await card.getByRole("button", { name: "Allow for this Run" }).click();
+  await expect.poll(() => decisions.length).toBe(1);
+  expect(decisions[0]).toMatchObject({
+    choice: "allow_run",
+    targets: ["tool:crm@1.0.0#invoke"],
+  });
+  expect(typeof decisions[0].expires_at).toBe("string");
 });
 
 test("Sampling approval shows the server messages and grants only the pinned server", async ({
@@ -614,6 +892,16 @@ async function runApprovals(page: Page, items: unknown[], ja = false) {
   });
 }
 
+const given = (id: string, by: unknown) =>
+  pending({
+    id,
+    state: "approved",
+    allow_always: false,
+    given_by: by,
+    decided_by: "alice",
+    decided_at: "2026-10-20T00:00:00Z",
+  });
+
 /** A call refused before anyone was asked: nobody approves it. */
 const refused = (id: string, by: unknown, person = "alice") =>
   pending({
@@ -625,6 +913,23 @@ const refused = (id: string, by: unknown, person = "alice") =>
     decided_by: person,
     decided_at: "2026-10-20T00:00:00Z",
   });
+
+test("an approval given in advance says which rule or mode gave it", async ({
+  page,
+}) => {
+  await setup(page, { subject: true });
+  const cards = await runApprovals(page, [
+    given("by-rule", { rule: "2f1c0b1e" }),
+    given("by-bypass", { mode: "bypass" }),
+    given("by-auto", { mode: "auto", decision: "4d1e9b27" }),
+    pending({ id: "by-person", state: "approved", allow_always: false }),
+  ]);
+  await expect(cards).toHaveCount(4);
+  await expect(cards.nth(0)).toContainText("Allowed by your rule");
+  await expect(cards.nth(1)).toContainText("Allowed by Bypass");
+  await expect(cards.nth(2)).toContainText("Allowed by Auto");
+  await expect(cards.nth(3)).not.toContainText("Allowed by");
+});
 
 test("a refused approval says what refused it, and why Auto blocked it", async ({
   page,
@@ -656,6 +961,25 @@ test("a refused approval says what refused it, and why Auto blocked it", async (
   await expect(cards).toHaveCount(texts.length);
   for (const [index, text] of texts.entries())
     await expect(cards.nth(index)).toContainText(text);
+});
+
+test("what gave or refused an approval reads in Japanese", async ({ page }) => {
+  await setup(page, { subject: true, locale: "ja-JP" });
+  const cards = await runApprovals(
+    page,
+    [
+      given("by-auto", { mode: "auto", decision: "4d1e9b27" }),
+      refused("blocked", { mode: "auto", reason: "injected" }),
+      refused("by-rule", { rule: "9a0b" }),
+    ],
+    true,
+  );
+  await expect(cards).toHaveCount(3);
+  await expect(cards.nth(0)).toContainText("Auto により許可");
+  await expect(cards.nth(1)).toContainText(
+    "Auto がブロック: Run が読んだ内容に動かされている",
+  );
+  await expect(cards.nth(2)).toContainText("あなたのルールにより拒否");
 });
 
 test("a Tenant Administrator with approval.read sees a member's mode and rules, read only", async ({
@@ -854,6 +1178,23 @@ test("Auto without the approval judge says it is unavailable", async ({
   );
 });
 
+test("Bypass explains that its risk is accepted when first chosen as the default", async ({
+  page,
+}) => {
+  await setup(page, { subject: true });
+  await approvals(page, { allowed: everyMode });
+  await page.goto("/settings?view=approvals");
+
+  await expect(radio(page, "Bypass")).toBeEnabled();
+  await expect(radio(page, "Bypass")).toHaveAccessibleDescription(
+    /You accept the risk of Bypass when you first choose it as your default\./,
+  );
+  await expect(radio(page, "Auto")).toBeEnabled();
+  await expect(radio(page, "Auto")).not.toHaveAccessibleDescription(
+    /Catalog Approval/,
+  );
+});
+
 test("the Settings reasons read in Japanese", async ({ page }) => {
   await setup(page, { subject: true, locale: "ja-JP" });
   await approvals(page, { allowed: everyMode, auto: "decider_unapproved" });
@@ -880,6 +1221,17 @@ test("the Thread switcher names why Auto and Bypass cannot be chosen", async ({
   );
   await expect(mode.locator("option[value=bypass]")).toHaveText(
     "Bypass (choose it as default first)",
+  );
+});
+
+test("the Thread switcher says when the approval judge is unavailable", async ({
+  page,
+}) => {
+  await setup(page, { subject: true });
+  await approvals(page, { allowed: everyMode, auto: "no_decider" });
+  const mode = await openThread(page);
+  await expect(mode.locator("option[value=auto]")).toHaveText(
+    "Auto (approval judge unavailable)",
   );
 });
 

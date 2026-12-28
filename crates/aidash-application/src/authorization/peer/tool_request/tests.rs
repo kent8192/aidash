@@ -1,5 +1,25 @@
 use super::*;
-use aidash_domain::federation::tool_lists::{ToolList, ToolPattern};
+use aidash_domain::federation::tool_lists::{HostPattern, ToolList, ToolPattern};
+
+fn request() -> FederationToolRequest {
+	FederationToolRequest {
+		tools: ToolList::new([ToolPattern::new("file_*").unwrap()]).unwrap(),
+		hosts: vec![HostPattern::new("*.example.com").unwrap()],
+	}
+}
+
+#[test]
+fn another_tenant_receiver_gets_one_detail_with_the_request() {
+	let request = request();
+	let details = authorization_details(Some(&request));
+	assert_eq!(details.len(), 1);
+	assert_eq!(details[0].request().unwrap(), request);
+}
+
+#[test]
+fn a_receiver_without_registration_gets_no_detail() {
+	assert!(authorization_details(None).is_empty());
+}
 
 fn asking(tools: &[&str]) -> FederationToolRequest {
 	FederationToolRequest {
@@ -38,6 +58,16 @@ fn the_home_refuses_a_tool_its_request_does_not_name_whatever_the_receiver_sent(
 }
 
 #[test]
+fn a_run_only_answer_inside_the_request_is_served() {
+	// The Home's "this Run only" answer joins the Request the Description carries.
+	let run_only = ToolList::new([ToolPattern::new("outbound_get").unwrap()]).unwrap();
+	let request = asking(&["thread_message"])
+		.with_run_tools(&run_only)
+		.unwrap();
+	require_requested(Some(&request), "outbound_get").unwrap();
+}
+
+#[test]
 fn reach_never_and_unknown_tools_are_refused_even_under_a_wildcard() {
 	let request = asking(&["*"]);
 	assert!(unavailable(require_requested(Some(&request), "duty_list")));
@@ -45,4 +75,10 @@ fn reach_never_and_unknown_tools_are_refused_even_under_a_wildcard() {
 		Some(&request),
 		"no_such_tool"
 	)));
+}
+
+#[test]
+fn a_receiver_of_the_homes_own_tenant_has_no_lists() {
+	require_requested(None, "thread_search").unwrap();
+	require_requested(None, "outbound_get").unwrap();
 }

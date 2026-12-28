@@ -144,6 +144,23 @@ async fn a_damaged_or_foreign_public_key_is_refused() {
 	}
 }
 
+#[test]
+fn only_a_full_key_version_resource_name_is_accepted() {
+	for version in [
+		"",
+		"projects/p/locations/l/keyRings/r/cryptoKeys/k",
+		"projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/latest",
+		"projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/0",
+		"projects/../locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1",
+	] {
+		let built = tokio::runtime::Builder::new_current_thread()
+			.build()
+			.unwrap()
+			.block_on(KmsDeploymentKey::new(version.into(), Arc::new(Tokens)));
+		assert!(built.is_err(), "{version}");
+	}
+}
+
 /// KMS source selection uses the real HTTP signer against the existing fake
 /// KMS API. The fake owns no schedule or activation logic.
 #[tokio::test]

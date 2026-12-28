@@ -31,6 +31,13 @@ fn client_id_is_an_https_document_url(#[case] value: &str, #[case] ok: bool) {
 }
 
 #[rstest]
+fn reads_a_public_client_document() {
+	let metadata = metadata(ID, &document(serde_json::json!({}))).unwrap();
+	assert_eq!(metadata.client_name, "Example Harness");
+	assert_eq!(metadata.redirect_uris.len(), 2);
+}
+
+#[rstest]
 fn a_missing_name_falls_back_to_the_host() {
 	let body = serde_json::to_vec(&serde_json::json!({
 		"client_id": ID,
@@ -51,6 +58,12 @@ fn a_missing_name_falls_back_to_the_host() {
 #[case(serde_json::json!({"client_name": "x".repeat(101)}))]
 fn refuses_documents_it_cannot_honour(#[case] change: serde_json::Value) {
 	assert!(metadata(ID, &document(change)).is_err());
+}
+
+#[rstest]
+fn refuses_an_oversized_document() {
+	let body = vec![b' '; MAX_DOCUMENT_BYTES + 1];
+	assert!(metadata(ID, &body).is_err());
 }
 
 #[rstest]
@@ -83,4 +96,22 @@ fn refresh_recovers_a_lost_response_and_ends_a_replayed_family(
 	#[case] expected: Refresh,
 ) {
 	assert_eq!(refresh(successor), expected);
+}
+
+#[rstest]
+#[case(300, 2_592_000, 7_776_000, true)]
+#[case(59, 60, 60, false)]
+#[case(901, 2_592_000, 7_776_000, false)]
+#[case(300, 7_776_001, 7_776_000, false)]
+fn lifetimes_stay_within_bounds(
+	#[case] access: i64,
+	#[case] idle: i64,
+	#[case] absolute: i64,
+	#[case] ok: bool,
+) {
+	assert_eq!(Lifetimes::new(access, idle, absolute).is_ok(), ok);
+	assert_eq!(
+		Lifetimes::default(),
+		Lifetimes::new(300, 2_592_000, 7_776_000).unwrap()
+	);
 }

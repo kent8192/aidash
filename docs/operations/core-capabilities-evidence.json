@@ -657,7 +657,7 @@
       "acceptance": ["AT03", "AT05", "AT29"]
     },
     {
-      "name": "denied approval shows actionable state",
+      "name": "progressive Skills and denied approval show actionable state",
       "source": "web/tests/core-capabilities.spec.ts",
       "acceptance": ["AT10", "AT13"]
     },

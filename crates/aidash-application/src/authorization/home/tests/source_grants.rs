@@ -526,6 +526,23 @@ async fn invalid_preparation_never_opens_authority_or_persists(#[case] invalid: 
 	);
 	assert!(repository.repository.calls().is_empty());
 }
+#[rstest]
+#[tokio::test]
+async fn preparation_inherits_original_authority_before_checking_assignment() {
+	let repository = SourceRepository::new();
+	assert!(
+		matches!(crate::OutsideTx::test_root(async |outside|use_case::prepare(outside,&repository,task().id,input()).await).await,Err(Error::Conflict(ref text)) if text=="task is already assigned")
+	);
+	assert_eq!(
+		repository.repository.calls(),
+		vec![
+			"source_begin",
+			"inherit_origin",
+			"task.read",
+			"rollback_with_denial_audit"
+		]
+	);
+}
 
 #[tokio::test]
 async fn subnode_tasks_cannot_prepare_a_remote_grant() {
@@ -600,6 +617,60 @@ async fn already_revoked_grant_has_no_second_revocation_event() {
 	assert_eq!(repository.repository.calls().last().unwrap(), "commit");
 }
 #[rstest]
+#[tokio::test]
+async fn first_revocation_writes_under_its_lock_before_event_and_commit() {
+	let repository = SourceRepository::new();
+	assert!(
+		crate::OutsideTx::test_root(async |outside| use_case::revoke(
+			outside,
+			&repository,
+			task().id,
+			Uuid::from_u128(4)
+		)
+		.await)
+		.await
+		.unwrap()
+		.revoked
+	);
+	let calls = repository.repository.calls();
+	let write = calls.iter().position(|c| c == "revoke_locked").unwrap();
+	assert_eq!(
+		&calls[write..],
+		&["revoke_locked", "task.remote_grant_revoked", "commit"]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn revoked_live_authority_is_not_retried_as_a_revision_race() {
+	let mut repository = SourceRepository::new();
+	repository.live = false;
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| use_case::description(
+			outside,
+			&repository,
+			&receiver(),
+			Uuid::from_u128(4)
+		)
+		.await
+		.map(|(_, description)| description))
+		.await,
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked
+		))
+	));
+	assert_eq!(
+		repository
+			.repository
+			.calls()
+			.iter()
+			.filter(|c| c.as_str() == "begin_saved")
+			.count(),
+		1
+	);
+	assert!(!repository.repository.calls().contains(&"task.read".into()));
+	assert_eq!(repository.repository.state.lock().unwrap().scopes, 0);
+}
+#[rstest]
 #[case::description(false)]
 #[case::commands(true)]
 #[tokio::test(start_paused = true)]
@@ -631,6 +702,28 @@ async fn grant_revision_race_is_retried_at_most_three_times(#[case] command: boo
 	);
 	assert_eq!(start.elapsed(), std::time::Duration::from_millis(20));
 	assert_eq!(repository.repository.state.lock().unwrap().scopes, 0);
+}
+#[rstest]
+#[tokio::test]
+async fn unavailable_saved_credentials_are_forbidden_without_retries() {
+	let mut repository = SourceRepository::new();
+	repository.saved_unauthorized = true;
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| use_case::description(
+			outside,
+			&repository,
+			&receiver(),
+			Uuid::from_u128(4)
+		)
+		.await
+		.map(|(_, description)| description))
+		.await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+	));
+	assert_eq!(
+		repository.repository.calls(),
+		vec!["source_grant", "begin_saved"]
+	);
 }
 #[rstest]
 #[tokio::test]
@@ -710,6 +803,58 @@ fn inspections(repository: &SourceRepository) -> usize {
 	let calls = repository.repository.calls();
 	calls.iter().filter(|call| *call == "source_rpc").count()
 }
+/// The Home's evidence expires while an earlier release's Remote Run continues, and the
+/// receiver now serves this release's built-in Memory (#2135, ADR 0202).
+#[rstest]
+#[case::retired_query(false)]
+#[case::with_per_call_caps(true)]
+#[tokio::test(start_paused = true)]
+async fn a_continuing_grant_keeps_its_builtin_memory_after_the_inspection_expires(
+	#[case] per_call_caps: bool,
+) {
+	let served = inspection_with_memory(|_| {});
+	let saved = inspection_with_memory(|config| {
+		retired_query(config);
+		if per_call_caps {
+			config["policy"]["bounds"]["max_model_tokens"] = json!(65_536);
+			config["policy"]["bounds"]["max_cost_micros"] = json!(1_000_000);
+		}
+	});
+	assert!(!served.satisfies(&saved));
+	let mut repository = SourceRepository::new();
+	repository.current.as_mut().unwrap().inspection = json!(saved);
+	repository.inspected = Some(saved.clone());
+	crate::OutsideTx::test_root(async |outside| {
+		// The server runs the lease on a `Send` future.
+		fn send<F: Future + Send>(future: F) -> F {
+			future
+		}
+		let node = receiver();
+		send(async {
+			let (scope, description) =
+				use_case::description(&mut *outside, &repository, &node, Uuid::from_u128(4))
+					.await?;
+			tokio::task::yield_now().await;
+			drop(scope);
+			Ok::<_, Error>(description)
+		})
+		.await
+	})
+	.await
+	.unwrap();
+	repository.inspected = Some(served);
+	tokio::time::advance(std::time::Duration::from_secs(31)).await;
+	let description = crate::OutsideTx::test_root(async |outside| {
+		use_case::description(outside, &repository, &receiver(), Uuid::from_u128(4))
+			.await
+			.map(|(_, description)| description)
+	})
+	.await
+	.unwrap();
+	assert_eq!(inspections(&repository), 2);
+	// The receiver matches these bytes with the ones its Run pinned.
+	assert_eq!(json!(description.inspection), json!(saved));
+}
 #[rstest]
 #[case::altered_memory(true, false)]
 #[case::never_admitted(false, true)]
@@ -744,6 +889,38 @@ async fn a_fresh_inspection_refuses_other_builtin_memory_pins(
 	assert_eq!(inspections(&repository), 1);
 }
 
+#[rstest]
+#[tokio::test]
+async fn selection_inspection_checks_assignment_authority_without_creating_a_grant() {
+	let repository = SourceRepository::new();
+	let input = input();
+	let preview = aidash_domain::federation::execution::AgentInspectionInput {
+		task_model: None,
+		node_id: input.node_id,
+		agent: input.agent,
+	};
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| use_case::agent_inspection(
+			outside,
+			&repository,
+			task().id,
+			preview
+		)
+		.await)
+		.await,
+		Err(Error::Conflict(_))
+	));
+	assert_eq!(
+		repository.repository.calls(),
+		vec![
+			"source_begin",
+			"inherit_origin",
+			"task.read",
+			"rollback_with_denial_audit"
+		]
+	);
+}
+
 #[test]
 fn a_receiver_reads_the_request_a_description_carries() {
 	use crate::authorization::peer::tool_request::{authorization_details, requested_tools};
@@ -762,6 +939,44 @@ fn a_receiver_reads_the_request_a_description_carries() {
 	.concat();
 	description.authorization_details = twice;
 	assert!(requested_tools(&description).is_err());
+}
+
+#[rstest]
+#[tokio::test]
+async fn prepare_inherited_yields_to_existing_task_model() {
+	let chosen = aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "chosen-model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	};
+	let inherited = aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "parent-model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	};
+	let mut repository = SourceRepository::new();
+	repository.task.status = TaskStatus::Open;
+	repository.task.task_model = Some(chosen.clone());
+	let mut request_input = input();
+	request_input.task_model = Some(inherited);
+	// Inspection stops at receiver unavailable after recording the outgoing inspect request.
+	assert!(
+		crate::OutsideTx::test_root(async |outside| {
+			use_case::prepare_inherited(outside, &repository, task().id, request_input).await
+		})
+		.await
+		.is_err()
+	);
+	let requests = repository.repository.state.lock().unwrap().requests.clone();
+	let (_, inspect_body) = requests
+		.iter()
+		.find(|(path, _)| path == "/scoped/execution/inspect")
+		.expect("prepare_inherited must send inspection request");
+	assert_eq!(inspect_body["task_model"], json!(chosen));
 }
 
 #[rstest]

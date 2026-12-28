@@ -52,6 +52,29 @@ fn offers_merge_until_the_pending_bound_then_drop() {
 	assert!(pending.items.len() < MAX_PENDING_BYTES / chunk.len());
 }
 
+#[rstest]
+fn withheld_text_is_not_streamed_but_tool_progress_is() {
+	// Arrange: text that is not the Run's answer.
+	let buffer = ProgressBuffer::withholding_text(Instant::now(), true);
+	// Act
+	buffer.offer(InferenceProgress::Text {
+		text: "A sampling reply".into(),
+	});
+	buffer.offer(InferenceProgress::ToolCall {
+		index: 0,
+		id: Some("call-0".into()),
+		name: Some("file_read".into()),
+		argument_bytes: 12,
+	});
+	// Assert
+	let pending = buffer.pending();
+	assert_eq!(pending.items.len(), 1);
+	assert!(matches!(
+		pending.items[0],
+		InferenceProgress::ToolCall { .. }
+	));
+}
+
 #[test]
 fn closing_capture_spools_to_disk_drops_media_and_handles_spool_full_and_abort() {
 	use aidash_domain::model::WireApi;
@@ -207,4 +230,61 @@ async fn idle_close_ends_flusher_promptly_and_drops_later_offers() {
 	});
 	assert!(buffer.pending().items.is_empty());
 	assert_eq!(writer.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn close_at_pre_append_barrier_prevents_writer_invocation() {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+	struct CountingWriter(AtomicUsize);
+	#[async_trait::async_trait]
+	impl aidash_application::ports::execution::InferenceProgressWriter for CountingWriter {
+		async fn append(&self, _: &[InferenceProgress]) -> aidash_application::Result<()> {
+			self.0.fetch_add(1, Ordering::SeqCst);
+			Ok(())
+		}
+	}
+	let buffer = Arc::new(ProgressBuffer::new(Instant::now()));
+	let writer = Arc::new(CountingWriter(AtomicUsize::new(0)));
+	let entered = Arc::new(tokio::sync::Notify::new());
+	let release = Arc::new(tokio::sync::Notify::new());
+	buffer.pause_before_append_once(Arc::clone(&entered), Arc::clone(&release));
+	buffer.offer(InferenceProgress::Text {
+		text: "taken-before-refusal".into(),
+	});
+	buffer.finish();
+	let flush_buf = Arc::clone(&buffer);
+	let flush_writer: Arc<dyn aidash_application::ports::execution::InferenceProgressWriter> =
+		writer.clone();
+	let handle = tokio::spawn(async move {
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				flush_buf
+					.flush_with(
+						outside,
+						Uuid::now_v7(),
+						InferenceAttemptId::new(),
+						flush_writer,
+						None,
+					)
+					.await;
+			},
+		))
+		.await;
+	});
+	tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+		.await
+		.expect("append child must reach pre-append barrier after batch take");
+	buffer.close();
+	release.notify_one();
+	tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+		.await
+		.expect("flusher must exit promptly after pre-append refusal")
+		.unwrap();
+	assert!(buffer.pending().closed);
+	assert_eq!(
+		writer.0.load(Ordering::SeqCst),
+		0,
+		"closing at the pre-append barrier must prevent any writer invocation"
+	);
 }

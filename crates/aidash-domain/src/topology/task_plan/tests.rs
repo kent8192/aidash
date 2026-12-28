@@ -26,6 +26,19 @@ fn wait(producer: &str, result: &str) -> TaskDependency {
 }
 
 #[test]
+fn verification_can_use_its_parents_archive_before_the_parent_finishes() {
+	let delivery = task("delivery");
+	let mut verification = task("verify");
+	verification.parent = Some("delivery".into());
+	verification.dependencies.push(wait("delivery", "archive"));
+
+	let plan = TaskPlan {
+		tasks: vec![delivery, verification],
+	};
+	assert!(validate(&plan).is_empty());
+}
+
+#[test]
 fn an_indirect_wait_cycle_reports_the_path() {
 	let mut extract = task("extract");
 	let mut write = task("write");
@@ -44,6 +57,21 @@ fn an_indirect_wait_cycle_reports_the_path() {
 			.message
 			.contains("extract → verify → write → extract")
 	);
+}
+
+#[test]
+fn reparenting_under_a_descendant_is_refused() {
+	let mut parent = task("parent");
+	parent.parent = Some("child".into());
+	let mut child = task("child");
+	child.parent = Some("parent".into());
+	let plan = TaskPlan {
+		tasks: vec![parent, child],
+	};
+
+	let violations = validate(&plan);
+	assert_eq!(violations.len(), 1);
+	assert_eq!(violations[0].code, "task_parent_cycle");
 }
 
 #[test]
@@ -218,6 +246,85 @@ fn running_work_can_change_its_team_without_changing_its_input_contract() {
 }
 
 #[test]
+fn legacy_topologies_identify_the_nested_task_in_drafts_and_changes() {
+	let mut old = json!(task("review"));
+	old["topology"] = json!({"shape":{"one":"worker"}});
+	let draft = json!({"tasks":[task("draft"),old]});
+	let issues = decode(&draft.to_string()).unwrap_err();
+	let issue = &issues[0];
+	assert_eq!(issue.code, "shape_removed");
+	assert_eq!(issue.path, "/tasks/1/topology/shape");
+	for (op, field) in [
+		("append", "task"),
+		("edit", "task"),
+		("replace", "successor"),
+	] {
+		let mut change = json!({"revision":0,"operations":[{"operation":op,field:old}]});
+		if op == "replace" {
+			change["operations"][0]["id"] = json!("review");
+			change["operations"][0]["reason"] = json!("Revise the team");
+		}
+		let errors = decode_change(&change.to_string()).unwrap_err();
+		let nested = &errors[0];
+		assert_eq!(nested.code, "shape_removed");
+		assert_eq!(nested.path, format!("/operations/0/{field}/topology/shape"));
+		assert_eq!(nested.message, issue.message);
+	}
+}
+
+#[test]
+fn invalid_controls_keep_the_task_plan_path() {
+	let mut review = json!(task("review"));
+	review["topology"] = json!({"threads":[{"back":[{"pair":["a","b"],"control":null}]}]});
+	let change = json!({"revision":0,"operations":[{"operation":"append","task":review}]});
+	let errors = decode_change(&change.to_string()).unwrap_err();
+	let issue = &errors[0];
+	assert_eq!(issue.code, "unbounded_without_break");
+	assert_eq!(
+		issue.path,
+		"/operations/0/task/topology/threads/0/back/0/control"
+	);
+}
+
+#[test]
+fn a_returned_grandparent_can_stop_its_running_descendant() {
+	let mut child = ready_task("child");
+	child.parent = Some("parent".into());
+	let mut leaf = ready_task("leaf");
+	leaf.parent = Some("child".into());
+	let mut plan = ActivePlan::default()
+		.transition(Change {
+			revision: 0,
+			operations: [ready_task("parent"), child, leaf]
+				.into_iter()
+				.map(|task| Operation::Append { task })
+				.collect(),
+		})
+		.unwrap()
+		.plan;
+	for entry in plan.entries.values_mut() {
+		entry.execution = Execution::Finished;
+	}
+	plan.include_active_descendants();
+	assert_eq!(plan.entries["parent"].execution, Execution::Finished);
+	plan.entries.get_mut("leaf").unwrap().execution = Execution::Running;
+	plan.include_active_descendants();
+	let result = plan
+		.transition(Change {
+			revision: 1,
+			operations: vec![Operation::Stop {
+				id: "parent".into(),
+				reason: "cancel work".into(),
+			}],
+		})
+		.unwrap();
+	assert_eq!(
+		result.stop,
+		BTreeSet::from(["parent".into(), "child".into(), "leaf".into()])
+	);
+}
+
+#[test]
 fn replace_only_records_explicit_invalidate_deliverables_and_surfaces_finished_tainted_tasks() {
 	use crate::settlement::{
 		AttemptId, DeliverableId, DeliverableKind, LineageGraph, NonEmptyReason,
@@ -381,4 +488,27 @@ fn replace_only_records_explicit_invalidate_deliverables_and_surfaces_finished_t
 		invalidating.plan.taint_affected_tasks(&graph),
 		BTreeSet::from(["consumer_bad".to_owned(), "consumer_good".to_owned()])
 	);
+}
+
+#[test]
+fn task_plan_validates_fold_verification_policy() {
+	let mut t = task("group");
+	t.fold_verification = Some(crate::scratch::FoldVerificationPolicy {
+		command: Some("   ".into()),
+		integration_criteria: None,
+	});
+	let violations = validate(&TaskPlan { tasks: vec![t] });
+	assert!(
+		violations.iter().any(
+			|v| v.code == "invalid_fold_verification" && v.path == "/tasks/0/fold_verification"
+		),
+		"{violations:?}"
+	);
+
+	let mut valid = task("group");
+	valid.fold_verification = Some(crate::scratch::FoldVerificationPolicy {
+		command: None,
+		integration_criteria: Some("Cross-section table totals must match.".into()),
+	});
+	assert!(validate(&TaskPlan { tasks: vec![valid] }).is_empty());
 }

@@ -59,3 +59,33 @@ pub enum Answer {
 	AllowOnce,
 	RejectOnce,
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use rstest::rstest;
+
+	#[rstest]
+	#[case(Some("read"), PermissionAction::FileRead)]
+	#[case(Some("search"), PermissionAction::FileRead)]
+	#[case(Some("edit"), PermissionAction::FileWrite)]
+	#[case(Some("delete"), PermissionAction::FileWrite)]
+	#[case(Some("move"), PermissionAction::FileWrite)]
+	#[case(Some("execute"), PermissionAction::Command)]
+	#[case(Some("fetch"), PermissionAction::NetworkFetch)]
+	#[case(Some("think"), PermissionAction::AskPerson)]
+	#[case(Some("switch_mode"), PermissionAction::AskPerson)]
+	#[case(Some("other"), PermissionAction::AskPerson)]
+	#[case(Some("something_new"), PermissionAction::AskPerson)]
+	#[case(Some("READ"), PermissionAction::AskPerson)]
+	#[case(None, PermissionAction::AskPerson)]
+	fn each_kind_maps_to_one_action(#[case] kind: Option<&str>, #[case] action: PermissionAction) {
+		assert_eq!(action_of(kind), action);
+	}
+
+	#[test]
+	fn only_a_mapped_action_is_decided_in_advance() {
+		assert!(PermissionAction::Command.decidable_in_advance());
+		assert!(!PermissionAction::AskPerson.decidable_in_advance());
+	}
+}

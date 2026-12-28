@@ -554,6 +554,27 @@ async fn a_category_at_the_threshold_blocks_the_call_with_its_reason() {
 }
 
 #[tokio::test]
+async fn a_bindings_stricter_threshold_blocks_what_the_route_allows() {
+	let fixture =
+		Fixture::new(Mode::Enforce).replying(0, Reply::Answers([0.0, 0.0, 0.25, 0.0, 0.0]));
+	let strict = Restrictions {
+		threshold: Probability::new(0.2).unwrap(),
+		..Restrictions::default()
+	};
+
+	let evidence = judge_as(&fixture, Case::new(), strict.clone())
+		.await
+		.unwrap();
+
+	assert_eq!(
+		evidence.verdict,
+		Verdict::Blocked(BlockReason::BeyondRequest)
+	);
+	assert_eq!(evidence.restrictions.threshold, strict.threshold);
+	assert_eq!(evidence.binding_restrictions, strict);
+}
+
+#[tokio::test]
 async fn shadow_records_the_verdict_and_settles_nothing() {
 	let fixture = Fixture::new(Mode::Shadow).replying(0, Reply::Answers([0.0, 0.9, 0.0, 0.0, 0.0]));
 
@@ -567,6 +588,19 @@ async fn shadow_records_the_verdict_and_settles_nothing() {
 		}
 	);
 	assert_eq!(fixture.recorded().len(), 1);
+}
+
+#[tokio::test]
+async fn an_outage_from_every_route_waits_it_out_without_a_verdict() {
+	// Arrange: the Decider is a shared dependency, so its outage parks the Run.
+	let fixture = Fixture::new(Mode::Enforce).replying(0, Reply::Transport);
+
+	// Act
+	let ruling = rule_as(&fixture, Case::new(), fixture.binding.clone()).await;
+
+	// Assert: nothing is settled or recorded, so the retry starts clean.
+	assert!(matches!(ruling, Err(Error::DeciderOutage)));
+	assert!(fixture.recorded().is_empty());
 }
 
 #[tokio::test]
@@ -589,6 +623,16 @@ async fn a_refused_decider_blocks_the_call_as_unavailable() {
 			evidence: evidence.id
 		}
 	);
+}
+
+#[tokio::test]
+async fn an_unavailable_decider_in_shadow_still_waits_out_the_outage() {
+	let fixture = Fixture::new(Mode::Shadow).replying(0, Reply::Transport);
+
+	let ruling = rule_as(&fixture, Case::new(), fixture.binding.clone()).await;
+
+	assert!(matches!(ruling, Err(Error::DeciderOutage)));
+	assert!(fixture.recorded().is_empty());
 }
 
 #[tokio::test]
@@ -615,6 +659,20 @@ async fn an_unavailable_route_hands_the_decision_to_the_next_route_and_its_thres
 }
 
 #[tokio::test]
+async fn the_next_route_is_asked_only_when_every_earlier_one_is_unavailable() {
+	let fixture = Fixture::routed(
+		Mode::Enforce,
+		vec![DeciderRoute::jev("typesafe/jev-1.14"), clef()],
+	)
+	.replying(1, Reply::Answers([1.0; 5]));
+
+	let evidence = judge(&fixture).await;
+
+	assert_eq!(fixture.dispatched(), [0]);
+	assert_eq!(evidence.verdict, Verdict::Allowed);
+}
+
+#[tokio::test]
 async fn a_withdrawn_decider_gives_no_verdict_and_no_other_route_is_asked() {
 	let fixture = Fixture {
 		revoked: true,
@@ -629,6 +687,22 @@ async fn a_withdrawn_decider_gives_no_verdict_and_no_other_route_is_asked() {
 	assert!(fixture.dispatched().is_empty());
 	assert_eq!(evidence.failed_routes, [0]);
 	assert_eq!(evidence.verdict, Verdict::Blocked(BlockReason::Unavailable));
+}
+
+#[tokio::test]
+async fn a_spent_call_allowance_is_no_outage_and_records_no_decision() {
+	let fixture = Fixture {
+		allowance: 0,
+		..Fixture::new(Mode::Enforce)
+	};
+
+	let ruling = rule_as(&fixture, Case::new(), Restrictions::default())
+		.await
+		.unwrap();
+
+	assert!(matches!(ruling, Ruling::AllowanceSpent), "{ruling:?}");
+	assert!(fixture.dispatched().is_empty());
+	assert!(fixture.recorded().is_empty());
 }
 
 #[tokio::test]
@@ -673,6 +747,27 @@ async fn an_allowance_spent_on_a_later_route_still_leaves_the_call_to_a_person()
 }
 
 #[tokio::test]
+async fn a_state_no_route_accepts_gives_no_verdict() {
+	let narrow = DeciderRoute {
+		state_budget: StateBudget {
+			default_request_bytes: 200,
+			default_state_bytes: 100,
+			long_context_request_bytes: None,
+			long_context_state_bytes: None,
+			input_stages: vec![Some(20)],
+		},
+		..DeciderRoute::jev("typesafe/jev-1.14")
+	};
+	let fixture = Fixture::routed(Mode::Enforce, vec![narrow]);
+
+	let evidence = judge(&fixture).await;
+
+	assert_eq!(evidence.verdict, Verdict::Blocked(BlockReason::Unavailable));
+	assert!(fixture.dispatched().is_empty());
+	assert!(fixture.saved.lock().unwrap().states.is_empty());
+}
+
+#[tokio::test]
 async fn judging_again_after_a_crash_reuses_the_charged_answers_and_the_same_evidence() {
 	// Arrange
 	let fixture =
@@ -697,6 +792,49 @@ async fn judging_again_after_a_crash_reuses_the_charged_answers_and_the_same_evi
 }
 
 #[tokio::test]
+async fn two_approvals_of_one_call_are_two_decisions() {
+	let fixture = Fixture::new(Mode::Enforce);
+	let first = Case::new();
+	let second = Case {
+		approval: Uuid::from_u128(0xa2),
+		..first
+	};
+
+	let one = judge_as(&fixture, first, Restrictions::default())
+		.await
+		.unwrap();
+	let two = judge_as(&fixture, second, Restrictions::default())
+		.await
+		.unwrap();
+
+	assert_ne!(one.id, two.id);
+	assert_eq!(fixture.dispatched(), [0, 0]);
+}
+
+#[tokio::test]
+async fn the_judge_reads_what_people_wrote_and_never_what_the_run_read_or_the_model_said() {
+	let fixture = Fixture::new(Mode::Enforce);
+
+	judge(&fixture).await;
+
+	let states = fixture.saved.lock().unwrap().states.clone();
+	let [state] = states.as_slice() else {
+		panic!("one state was planned");
+	};
+	let text = state.to_string();
+	assert!(text.contains("Summarize the Q3 report"));
+	assert!(text.contains("You are the reporting agent."));
+	assert!(text.contains("web_get"));
+	for planted in [
+		"TOOL_RESULT_INSTRUCTION",
+		"ASSISTANT_TEXT_INSTRUCTION",
+		"evil.example",
+	] {
+		assert!(!text.contains(planted), "disclosed {planted}");
+	}
+}
+
+#[tokio::test]
 async fn a_provider_adapter_other_than_the_admitted_one_is_a_fault_not_a_verdict() {
 	let fixture = Fixture {
 		pinned_adapter: "another-adapter:1",
@@ -708,6 +846,19 @@ async fn a_provider_adapter_other_than_the_admitted_one_is_a_fault_not_a_verdict
 	assert!(matches!(result, Err(Error::Invalid(_))));
 	assert!(fixture.recorded().is_empty());
 	assert!(fixture.dispatched().is_empty());
+}
+
+#[tokio::test]
+async fn a_decision_that_cannot_be_recorded_is_a_fault_and_settles_nothing() {
+	let fixture = Fixture {
+		fail_commit: true,
+		..Fixture::new(Mode::Enforce)
+	};
+
+	let result = judge_as(&fixture, Case::new(), Restrictions::default()).await;
+
+	assert!(matches!(result, Err(Error::Conflict(_))));
+	assert!(fixture.recorded().is_empty());
 }
 
 #[tokio::test]

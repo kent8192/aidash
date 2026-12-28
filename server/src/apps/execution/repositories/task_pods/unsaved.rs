@@ -112,3 +112,19 @@ pub(crate) async fn save_again(
 	outbox::wake();
 	Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::agent_result::Notify as _;
+
+	#[test]
+	fn a_read_of_a_discarded_layer_names_who_and_when() {
+		let task = Uuid::nil();
+		let at = DateTime::<Utc>::from_timestamp(1_796_700_000, 0).unwrap();
+		let text = discarded_notice(task, "alice", at).notice().render();
+		assert!(text.contains(&format!("The Task Layer of Task {task} was discarded")));
+		assert!(text.contains("\"alice\""));
+		assert!(text.contains(&at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)));
+	}
+}

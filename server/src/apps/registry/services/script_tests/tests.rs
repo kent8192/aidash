@@ -100,10 +100,28 @@ async fn an_example_passes_only_with_the_result_it_promises(
 
 #[rstest]
 #[tokio::test]
+async fn an_example_that_promises_another_shape_is_not_run() {
+	let runner = runner("completed", Some(json!({"sum": 1})), None);
+	let example = json!({"name": "one", "input": {}, "expected_output": {"sum": 1}});
+	assert!(run(&runner, example).await.is_err());
+	assert!(runner.asked.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_test_without_an_observed_image_is_not_a_receipt() {
 	let mut runner = runner("completed", Some(json!({"total": 1})), None);
 	runner.result["image_digest"] = Value::Null;
 	let example = json!({"name": "one", "input": {}, "expected_output": {"total": 1}});
 	assert!(run(&runner, example).await.is_err());
 	assert!(refuse_failed(&ExampleTestReport { receipts: vec![] }).is_err());
+}
+
+#[test]
+fn the_examples_of_a_version_share_the_time_of_one_command() {
+	let left = |seconds| remaining(Duration::from_secs(seconds)).map(NonZeroU32::get);
+	assert_eq!(left(0), Some(600));
+	assert_eq!(left(590), Some(10));
+	assert_eq!(left(600), None);
+	assert_eq!(left(u64::MAX), None);
 }

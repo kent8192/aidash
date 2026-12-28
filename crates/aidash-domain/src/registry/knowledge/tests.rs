@@ -50,6 +50,47 @@ fn reference_matches_use_only_tokens_remaining_after_thread_results() {
 			.is_empty()
 	);
 }
+#[rstest::rstest]
+fn documents_are_validated_without_size_or_count_caps() {
+	let mut docs: Vec<ReferenceDocument> = serde_json::from_value(serde_json::json!([
+		{"name":"personal.pdf","media_type":"application/pdf","text":"Reference data"}
+	]))
+	.unwrap();
+	assert!(validate(&docs).is_ok());
+	docs[0].name = "invalid\0name".into();
+	assert!(validate(&docs).unwrap_err().to_string().contains("NUL"));
+	docs[0].name = "personal.pdf".into();
+	// A PDF without a text layer registers; its pages are read as images.
+	docs[0].text.clear();
+	assert!(validate(&docs).is_ok());
+	docs[0].media_type = "text/plain".into();
+	assert!(validate(&docs).is_err());
+	docs[0].media_type = "application/pdf".into();
+	// The 64 KiB and 8-document caps are gone (#1168).
+	docs[0].text = "x".repeat(4 * 1024 * 1024);
+	docs.extend((0..40).map(|index| {
+		serde_json::from_value(
+			serde_json::json!({"name":format!("{index}.txt"),"media_type":"text/plain","text":"y"}),
+		)
+		.unwrap()
+	}));
+	assert!(validate(&docs).is_ok());
+	assert!(validate(&[]).is_err());
+}
+
+#[test]
+fn bookmarks_point_at_a_page_of_the_document() {
+	let mut docs: Vec<ReferenceDocument> = serde_json::from_value(serde_json::json!([
+		{"name":"book.pdf","media_type":"application/pdf","text":"t","pages":10,
+		 "bookmarks":[{"title":"Intro","page":1},{"title":"End","page":10,"level":1}]}
+	]))
+	.unwrap();
+	assert!(validate(&docs).is_ok());
+	docs[0].bookmarks[0].page = 11;
+	assert!(validate(&docs).is_err());
+	docs[0].bookmarks[0].page = 0;
+	assert!(validate(&docs).is_err());
+}
 
 #[test]
 fn stored_text_metadata_is_read_only_and_text_is_kept_apart() {
@@ -90,6 +131,29 @@ fn stored_text_metadata_is_read_only_and_text_is_kept_apart() {
 }
 
 #[test]
+fn a_submitted_document_names_no_upload_or_original() {
+	// Only the server resolves an upload and records an original (#1168).
+	for field in [
+		serde_json::json!({"upload_id": uuid::Uuid::nil()}),
+		serde_json::json!({"original": {"digest": "a".repeat(64), "size": 1}}),
+	] {
+		let mut value =
+			serde_json::json!({"name":"plan.md","media_type":"text/plain","text":"plan"});
+		value
+			.as_object_mut()
+			.unwrap()
+			.extend(field.as_object().unwrap().clone());
+		let document: ReferenceDocument = serde_json::from_value(value).unwrap();
+		assert!(
+			validate(&[document])
+				.unwrap_err()
+				.to_string()
+				.contains("read-only")
+		);
+	}
+}
+
+#[test]
 fn reference_images_require_valid_original_bytes_and_no_extracted_text() {
 	use base64::{Engine as _, engine::general_purpose::STANDARD};
 	let png = b"\x89PNG\r\n\x1a\nreference-image";
@@ -111,6 +175,35 @@ fn reference_images_require_valid_original_bytes_and_no_extracted_text() {
 	let mut invalid = document;
 	invalid.data_base64 = Some("%%%".into());
 	assert!(image_bytes(&invalid).is_err());
+}
+
+#[test]
+fn reference_set_validates_every_image_before_it_can_be_embedded() {
+	use base64::{Engine as _, engine::general_purpose::STANDARD};
+	let png = STANDARD.encode(b"\x89PNG\r\n\x1a\nimage");
+	let mut docs: Vec<ReferenceDocument> = serde_json::from_value(serde_json::json!([
+		{"name":"good.png","media_type":"image/png","data_base64":png},
+		{"name":"bad.png","media_type":"image/png","data_base64":"%%%"}
+	]))
+	.unwrap();
+	assert!(validated_images(&docs).is_err());
+	docs.pop();
+	let images = validated_images(&docs).unwrap();
+	assert_eq!(images.len(), 1);
+	assert_eq!(images[0].document_index, 0);
+}
+
+#[test]
+fn automatic_reference_context_lists_images_by_name_without_their_bytes() {
+	let documents: Vec<ReferenceDocument> = serde_json::from_value(serde_json::json!([
+		{"name":"notes.txt","media_type":"text/plain","text":"Evidence"},
+		{"name":"photo.png","media_type":"image/png","data_base64":"c2VjcmV0"}
+	]))
+	.unwrap();
+	let context = visible_documents(&documents).unwrap();
+	assert_eq!(context[0]["text"], "Evidence");
+	assert_eq!(context[1], serde_json::json!({"name":"photo.png"}));
+	assert!(!context.to_string().contains("c2VjcmV0"));
 }
 
 #[test]

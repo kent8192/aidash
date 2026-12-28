@@ -1,6 +1,9 @@
 //! Visibility Epochs and Step Admission (ADR 0153).
 use crate::endpoint::{EndpointFixture, endpoint};
-use aidash_application::tenancy::TenancyScope;
+use aidash_application::{
+	task_group::{ExpectedVisibilityEpoch, scope_expected_epoch},
+	tenancy::TenancyScope,
+};
 use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{Error, database::visibility::VisibilityEpoch};
@@ -86,6 +89,149 @@ async fn a_commit_refuses_the_unit_until_its_holder_resumes(#[future] endpoint: 
 			.commit()
 			.await
 			.unwrap();
+	})
+	.await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_read_only_snapshot_under_a_unit_is_checked_without_the_gate_lock(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	in_task(async move {
+		let store = &app.runtime.store;
+		let _unit =
+			test_root(async |outside| VisibilityEpoch::begin_for(outside, store, "test").await)
+				.await
+				.unwrap();
+		let snapshot = store
+			.pool
+			.begin_read_only(&TenancyScope::NoTenant)
+			.await
+			.unwrap();
+		// The open snapshot does not keep a commit out.
+		let mut commit = store
+			.control_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		assert!(try_exclusive_gate(commit.as_mut()).await);
+		commit.rollback().await.unwrap();
+		snapshot.rollback().await.unwrap();
+
+		commit_atomic_transaction(&app).await;
+		let refused = store.pool.begin_read_only(&TenancyScope::NoTenant).await;
+
+		assert!(matches!(refused, Err(Error::StaleInference)));
+	})
+	.await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_suspended_unit_is_not_checked_and_resume_reports_the_commit(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange: a step during a model call records progress while suspended.
+	let app = endpoint.await;
+	in_task(async move {
+		let store = &app.runtime.store;
+		let mut unit =
+			test_root(async |outside| VisibilityEpoch::begin_for(outside, store, "test").await)
+				.await
+				.unwrap();
+		unit.suspend().await.unwrap();
+		commit_atomic_transaction(&app).await;
+		// Act
+		let progress = store.pool.begin(&TenancyScope::NoTenant).await;
+		progress
+			.expect("a suspended unit does not check")
+			.commit()
+			.await
+			.unwrap();
+		let resumed =
+			aidash_server::database::test_root(async |outside| unit.resume(outside, store).await)
+				.await;
+		// Assert
+		assert!(matches!(resumed, Err(Error::StaleInference)), "{resumed:?}");
+	})
+	.await;
+}
+
+#[rstest]
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // An autocommit statement on purpose.
+async fn an_autocommit_statement_under_a_unit_is_checked(#[future] endpoint: EndpointFixture) {
+	// Arrange
+	let app = endpoint.await;
+	in_task(async move {
+		let store = &app.runtime.store;
+		let unit =
+			test_root(async |outside| VisibilityEpoch::begin_for(outside, store, "test").await)
+				.await
+				.unwrap();
+		let expected = ExpectedVisibilityEpoch(unit.commit_epoch());
+		let child_store = store.clone();
+		commit_atomic_transaction(&app).await;
+		// Act
+		let refused = store
+			.pool
+			.connection()
+			.fetch_one("SELECT 1 AS one", vec![])
+			.await;
+		// A child task has no unit of its own, only the epoch its parent expects.
+		let (child, stale) = tokio::spawn(scope_expected_epoch(expected, async move {
+			child_store
+				.pool
+				.connection()
+				.fetch_one("SELECT 1 AS one", vec![])
+				.await
+				.err()
+		}))
+		.await
+		.unwrap();
+		// Assert
+		let error = Error::from(refused.expect_err("the statement ran unchecked"));
+		assert!(matches!(error, Error::StaleInference), "{error:?}");
+		let error = Error::from(child.expect("the child's statement ran unchecked"));
+		assert!(matches!(error, Error::StaleInference), "{error:?}");
+		assert!(stale, "the parent must learn that its child was refused");
+	})
+	.await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_idle_unit_holds_nothing_a_commit_waits_for(#[future] endpoint: EndpointFixture) {
+	// Arrange: a unit between transactions, as a step is during a model call.
+	let app = endpoint.await;
+	in_task(async move {
+		let store = &app.runtime.store;
+		let _unit =
+			test_root(async |outside| VisibilityEpoch::begin_for(outside, store, "test").await)
+				.await
+				.unwrap();
+		let mut writer = store
+			.control_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		// Act
+		let taken = try_exclusive_gate(writer.as_mut()).await;
+		let refused = store.pool.begin(&TenancyScope::NoTenant).await;
+		writer.rollback().await.unwrap();
+		let admitted = store.pool.begin(&TenancyScope::NoTenant).await;
+		// Assert
+		assert!(taken, "an idle unit kept the commit out");
+		let refused = refused.err();
+		assert!(
+			refused
+				.as_ref()
+				.is_some_and(|error| error.has_database_code("55P03")),
+			"{refused:?}"
+		);
+		admitted.unwrap().commit().await.unwrap();
 	})
 	.await;
 }

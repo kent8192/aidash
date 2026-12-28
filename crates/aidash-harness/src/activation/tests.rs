@@ -306,6 +306,40 @@ async fn finite_pulls_expire_before_the_same_slot_returns_to_recovery(repository
 	assert_eq!(repository.0.visibility.load(Ordering::Acquire), 0);
 }
 
+/// The instants at which a worker meets the lock, every `every` for `total`.
+fn contended_every(start: Instant, every: Duration, total: Duration) -> Vec<Instant> {
+	let mut at = vec![];
+	let mut elapsed = Duration::ZERO;
+	while elapsed <= total {
+		at.push(start + elapsed);
+		elapsed += every;
+	}
+	at
+}
+
+#[test]
+fn contention_that_keeps_returning_warns_after_one_minute() {
+	// Arrange: a deferred delivery returns after 250 ms and the worker sleeps
+	// 100 ms, so a contended pass comes about every 350 ms with idle passes
+	// (which record nothing) between them.
+	let start = Instant::now();
+	let mut contention = Contention::default();
+
+	// Act
+	let warned = contended_every(start, Duration::from_millis(350), Duration::from_secs(90))
+		.into_iter()
+		.filter(|at| contention.contended(*at))
+		.map(|at| at - start)
+		.collect::<Vec<_>>();
+
+	// Assert
+	assert_eq!(warned.len(), 1, "{warned:?}");
+	assert!(
+		(Duration::from_secs(60)..Duration::from_secs(61)).contains(&warned[0]),
+		"{warned:?}"
+	);
+}
+
 #[test]
 fn two_isolated_contentions_do_not_add_up_to_a_long_one() {
 	// Arrange
@@ -368,15 +402,28 @@ fn a_delivery_that_went_through_ends_the_contention() {
 	assert_eq!(warned, 0);
 }
 
-/// The instants at which a worker meets the lock, every `every` for `total`.
-fn contended_every(start: Instant, every: Duration, total: Duration) -> Vec<Instant> {
-	let mut at = vec![];
-	let mut elapsed = Duration::ZERO;
-	while elapsed <= total {
-		at.push(start + elapsed);
-		elapsed += every;
-	}
-	at
+#[rstest]
+#[tokio::test]
+async fn a_delayed_pull_failure_cannot_retire_a_replacement(repository: Repository) {
+	let runtime = driver(&repository);
+	let transport = |first| -> Arc<dyn ActivationTransport> {
+		Arc::new(RotatingTransport {
+			first,
+			read: AtomicBool::new(false),
+			fail_status: false,
+		})
+	};
+	let first = transport(true);
+	let replacement = transport(false);
+	runtime.install(first.clone());
+	assert!(runtime.first_failure(&first));
+	assert!(!runtime.first_failure(&first));
+	runtime.install(replacement.clone());
+	assert!(!runtime.first_failure(&first));
+	assert!(!runtime.failed.load(Ordering::Acquire));
+	let current = runtime.broker.borrow().clone().unwrap();
+	assert_eq!(current.status().await.unwrap().position.first_sequence, 1);
+	assert!(runtime.first_failure(&replacement));
 }
 
 /// One worker slot on its own root, as the server runs it.

@@ -2,14 +2,37 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   mergeMessagePages,
+  attachmentWarningKey,
+  attachmentWarningText,
   submissionFor,
   validAttachments,
+  validRunMediaAttachments,
   runMediaAccept,
   validRunMediaRoute,
+  uploadDescription,
+  descriptionTooLong,
+  MAX_IMAGE_DESCRIPTION_CHARS,
 } from "../src/collaboration/conversation-model.ts";
 
 const message = (id, content = id) => ({
   message: { id, content, created_at: `2026-09-23T00:00:0${id}Z` },
+});
+
+test("unreadable attachments warn before posting and a changed set warns again", () => {
+  const readable = { id: "a", no_assigned_agent_can_read: false };
+  const unreadable = { id: "b", no_assigned_agent_can_read: true };
+  assert.equal(attachmentWarningKey([readable]), null);
+  const warned = attachmentWarningKey([readable, unreadable]);
+  assert.equal(warned, JSON.stringify(["a", "b"]));
+  assert.notEqual(attachmentWarningKey([unreadable]), warned);
+  const words = {
+    attachmentUnreadable: "file",
+    attachmentUnreadableAudio: "audio",
+    attachmentUnreadableImage: "image",
+  };
+  assert.equal(attachmentWarningText("audio/ogg", words), "audio");
+  assert.equal(attachmentWarningText("image/png", words), "image");
+  assert.equal(attachmentWarningText("application/pdf", words), "file");
 });
 
 test("history is chronological and refreshed messages win over older pages", () => {
@@ -44,6 +67,32 @@ test("identical retry keeps its key and another Thread cannot reuse it", () => {
   }
 });
 
+test("empty page list remains empty without inventing conversation data", () => {
+  assert.deepEqual(mergeMessagePages([]), []);
+});
+
+test("message retry identity includes attachment order", () => {
+  let n = 0;
+  const key = () => String(++n);
+  const first = submissionFor(null, "thread", "source", key, ["b", "a"]);
+  assert.notEqual(
+    submissionFor(first, "thread", "source", key, ["a", "b"]).key,
+    first.key,
+  );
+  assert.equal(
+    submissionFor(first, "thread", "source", key, ["b", "a"]).key,
+    first.key,
+  );
+  assert.notEqual(
+    submissionFor(first, "thread", "source", key, ["b"]).key,
+    first.key,
+  );
+  assert.notEqual(
+    submissionFor(first, "thread", "source", key, []).key,
+    first.key,
+  );
+});
+
 test("attachment validation rejects empty and unsafe selections but no size or count", () => {
   const file = { name: "evidence.txt", size: 8 * 1024 * 1024 };
   assert.equal(validAttachments([{ ...file, size: 1024 * 1024 + 1 }]), true);
@@ -60,6 +109,20 @@ test("attachment validation rejects empty and unsafe selections but no size or c
     { ...file, name: "語".repeat(86) },
   ]) {
     assert.equal(validAttachments([bad]), false);
+  }
+});
+
+test("run media selection accepts only supported image and audio MIME types", () => {
+  const file = { name: "evidence.png", size: 1024, type: "image/png" };
+  assert.equal(validRunMediaAttachments([file]), true);
+  assert.equal(
+    validRunMediaAttachments([
+      { ...file, name: "sound.wav", type: "audio/wav" },
+    ]),
+    true,
+  );
+  for (const type of ["", "application/pdf", "text/plain", "image/svg+xml"]) {
+    assert.equal(validRunMediaAttachments([{ ...file, type }]), false);
   }
 });
 
@@ -107,4 +170,26 @@ test("participants keep node and version identity and prefer a still-active run"
     ["active", "remote", "new-version"],
   );
   assert.equal(runs[0].run.id, "recent-done");
+});
+
+test("only an image sends its trimmed Image Description", () => {
+  assert.equal(
+    uploadDescription("image/png", "  A red bicycle  "),
+    "A red bicycle",
+  );
+  assert.equal(uploadDescription("image/png", "   "), undefined);
+  assert.equal(uploadDescription("image/png", undefined), undefined);
+  assert.equal(uploadDescription("text/plain", "Notes"), undefined);
+});
+
+test("a long Image Description is reported, not dropped, in characters", () => {
+  const japanese = "画".repeat(MAX_IMAGE_DESCRIPTION_CHARS);
+  assert.equal(descriptionTooLong(japanese), false);
+  assert.equal(uploadDescription("image/jpeg", japanese), japanese);
+  assert.equal(descriptionTooLong(`${japanese}画`), true);
+  assert.equal(
+    uploadDescription("image/jpeg", `${japanese}画`),
+    `${japanese}画`,
+  );
+  assert.equal(descriptionTooLong(undefined), false);
 });

@@ -1,6 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chooseNode, nodeView, isLocalRun } from "../src/node-selection.ts";
+import {
+  chooseNode,
+  nodeLabel,
+  nodeStorageKey,
+  nodeView,
+  parseNodeAddress,
+  isLocalRun,
+} from "../src/node-selection.ts";
 
 const node = (name, options = {}) => ({
   name,
@@ -10,6 +17,19 @@ const node = (name, options = {}) => ({
   state: "live",
 });
 const nodes = [node("first", { default: true }), node("second")];
+
+test("the remembered Node is used while the Tenant still holds it", () => {
+  assert.equal(chooseNode(nodes, "second")?.name, "second");
+});
+
+test("a forgotten or unknown Node falls back to the default Node", () => {
+  assert.equal(chooseNode(nodes, null)?.name, "first");
+  assert.equal(chooseNode(nodes, "gone")?.name, "first");
+});
+
+test("each Tenant remembers its own Node", () => {
+  assert.notEqual(nodeStorageKey("one"), nodeStorageKey("two"));
+});
 
 const state = () => ({
   access: { kind: "subject", tenant: "acme", subject: "ryota" },
@@ -86,6 +106,37 @@ test("a Node's view holds only what its Threads own, and names the Node", () => 
   );
 });
 
+test("a State from a server that predates `unconfirmed` has none", () => {
+  const old = state();
+  delete old.unconfirmed;
+  assert.deepEqual(nodeView(old, nodes[1]).unconfirmed, []);
+  assert.deepEqual(nodeView(old, undefined).unconfirmed, []);
+});
+
+test("a Deployment Administrator has no Node, so State stays whole and names the Deployment", () => {
+  const whole = state();
+  const view = nodeView(whole, undefined);
+  assert.deepEqual(view.node, { id: "aidash://home", endpoint: "http://home" });
+  assert.deepEqual(view.threads, whole.threads);
+  assert.deepEqual(view.runs, whole.runs);
+});
+
+test("a Node is shown by its label, or by its name until the list arrives", () => {
+  const labelled = [node("first", { label: "Lab" })];
+  assert.equal(nodeLabel(labelled, "first"), "Lab");
+  assert.equal(nodeLabel(labelled, "other"), "other");
+});
+
+test("a Node address splits into its Deployment and Node name", () => {
+  assert.deepEqual(parseNodeAddress("aidash://home/brave-otter-ab12cd34"), {
+    deployment: "home",
+    node: "brave-otter-ab12cd34",
+  });
+  assert.equal(parseNodeAddress("aidash://home"), null);
+  assert.equal(parseNodeAddress("aidash://home/a/b"), null);
+  assert.equal(parseNodeAddress("https://home/a"), null);
+});
+
 test("subjects monitor only Runs homed on their selected Node", () => {
   const subject = {
     access: { kind: "subject" },
@@ -102,6 +153,21 @@ test("subjects monitor only Runs homed on their selected Node", () => {
   );
 });
 
+test("Deployment Administrators monitor every Node of their own Deployment", () => {
+  const administrator = {
+    access: { kind: "deployment_administrator" },
+    node: { id: "aidash://home" },
+  };
+  assert.equal(
+    isLocalRun({ home_node: "aidash://home/first" }, administrator),
+    true,
+  );
+  assert.equal(
+    isLocalRun({ home_node: "aidash://home/second" }, administrator),
+    true,
+  );
+});
+
 test("Deployment Administrators do not treat a foreign Deployment's Run as local", () => {
   const administrator = {
     access: { kind: "deployment_administrator" },
@@ -115,6 +181,19 @@ test("Deployment Administrators do not treat a foreign Deployment's Run as local
     isLocalRun({ home_node: "aidash://home-other/first" }, administrator),
     false,
   );
+});
+
+test("Deployment Administrator monitoring requires a valid Node address", () => {
+  const administrator = {
+    access: { kind: "deployment_administrator" },
+    node: { id: "aidash://home" },
+  };
+  for (const home_node of [
+    "aidash://home",
+    "aidash://home/first/extra",
+    "https://home/first",
+  ])
+    assert.equal(isLocalRun({ home_node }, administrator), false);
 });
 
 test("a remembered deleted Node and deleted default never enter live selection", () => {

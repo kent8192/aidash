@@ -95,12 +95,95 @@ fn an_error_without_a_case_never_passes_as_success(#[case] receipt: Value, #[cas
 }
 
 #[rstest]
+#[case("task_create", true)]
+#[case("work_return", true)]
+#[case("thread_message", true)]
+#[case("budget_set", true)]
+#[case("workspace_search", false)]
+#[case("memory_recall", false)]
+#[case("playbook_read", false)]
+fn these_tools_are_named(#[case] tool: &str, #[case] owned: bool) {
+	assert_eq!(owns(tool), owned, "{tool}");
+}
+
+#[rstest]
 #[case::blocked_task("task_assign", serde_json::json!({"status":"blocked"}))]
 #[case::api_body("aidash_api", serde_json::json!({"status":"refused","error":"a stored field"}))]
 fn data_that_looks_like_an_error_stays_done(#[case] tool: &str, #[case] receipt: Value) {
 	let result = serde_json::to_value(unnamed(tool, receipt, false)).unwrap();
 
 	assert_eq!(result["status"], "done", "{result}");
+}
+
+#[rstest]
+#[case::hidden(task::TaskRefusal::NotVisible, "not_found")]
+#[case::own(
+	task::TaskRefusal::OwnTaskUnreadable { task: ID, words: words() },
+	"own_task_unreadable"
+)]
+#[case::origin(task::TaskRefusal::OriginDiffers, "task_origin_differs")]
+#[case::target(
+	task::TaskRefusal::DelegationTargetNotMember,
+	"delegation_target_not_member"
+)]
+#[case::authority(
+	task::TaskRefusal::DelegatedUnderOtherAuthority,
+	"delegated_under_other_authority"
+)]
+#[case::remote_goal(task::TaskRefusal::RemoteGoalPinned, "remote_goal_pinned")]
+#[case::unrecorded(
+	task::TaskRefusal::DelegationUnrecorded { task: Some(ID), words: words() },
+	"delegation_unrecorded"
+)]
+fn a_task_refusal_has_its_own_code(#[case] refusal: task::TaskRefusal, #[case] code: &str) {
+	assert_eq!(Refusal::Task(refusal).explain().code().as_str(), code);
+}
+
+#[rstest]
+fn an_unrecorded_delegation_names_the_task_and_is_uncertain() {
+	let receipt = Refusal::Task(task::TaskRefusal::DelegationUnrecorded {
+		task: Some(ID),
+		words: words(),
+	})
+	.receipt("uncertain");
+
+	let result = serde_json::to_value(ReceiptRefusal::result(&receipt).unwrap()).unwrap();
+
+	assert_eq!(result["status"], "uncertain", "{result}");
+	assert_eq!(
+		result["error"]["message"],
+		format!(
+			"A step after the target Node acted failed, so Task {ID} may be delegated there; the cause is quoted here."
+		)
+	);
+}
+
+#[rstest]
+#[case::tool(
+	crate::subnodes::Refusal::CreatorTool("shell".into()),
+	"subnode_tool_outside_creator",
+	Some("shell")
+)]
+#[case::leader(
+	crate::subnodes::Refusal::LeaderNotMember,
+	"subnode_leader_not_member",
+	None
+)]
+#[case::ended(crate::subnodes::Refusal::Ended, "subnode_ended", None)]
+#[case::member(
+	crate::subnodes::Refusal::MemberUnavailable("agent@2.0.0".into()),
+	"subnode_member_unavailable",
+	Some("agent@2.0.0")
+)]
+fn a_subnode_refusal_quotes_only_the_item(
+	#[case] refusal: crate::subnodes::Refusal,
+	#[case] code: &str,
+	#[case] item: Option<&str>,
+) {
+	let explanation = Refusal::Subnode(refusal).explain();
+
+	assert_eq!(explanation.code().as_str(), code);
+	assert_eq!(explanation.quotes().first().map(|quote| quote.text()), item);
 }
 
 #[rstest]
@@ -193,4 +276,17 @@ fn a_target_refusal_has_its_own_code(
 
 	assert_eq!(explanation.code().as_str(), code);
 	assert_eq!(explanation.same_call(), same_call);
+}
+
+#[rstest]
+fn an_unanswered_admission_names_the_task_and_claims_no_outcome() {
+	let explanation = Refusal::Task(task::TaskRefusal::AdmissionUnanswered { task: ID }).explain();
+
+	assert_eq!(explanation.same_call(), SameCall::Unknown);
+	assert!(
+		explanation
+			.message()
+			.to_string()
+			.contains(&format!("Task {ID} may or may not be admitted"))
+	);
 }

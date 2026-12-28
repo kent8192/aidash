@@ -48,6 +48,11 @@ fn limits() -> ManifestLimits {
 	}
 }
 #[rstest::rstest]
+fn a_complete_bounded_manifest_reserves_its_exact_bytes() {
+	let now = Utc::now();
+	assert_eq!(validate(&manifest(now), &limits(), now).unwrap(), 5);
+}
+#[rstest::rstest]
 #[case(0)]
 #[case(-1)]
 #[case(25)]
@@ -75,5 +80,12 @@ fn altered_metadata_cannot_keep_a_stale_manifest_digest() {
 	d.files[0].media_type = "image/png".into();
 	assert!(
 		matches!(validate(&d,&limits(),now),Err(Error::Invalid(code)) if code=="TRANSFER_MANIFEST_INTEGRITY")
+	);
+}
+#[rstest::rstest]
+fn chunk_digest_is_the_exact_sha256_of_received_bytes() {
+	assert_eq!(
+		chunk_digest(b"abc"),
+		"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 	);
 }

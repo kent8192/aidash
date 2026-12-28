@@ -94,6 +94,36 @@ impl GenerationVisibility for Scope {
 	}
 }
 #[rstest]
+#[tokio::test]
+async fn local_request_rechecks_task_and_thread_before_generation_disclosure(
+	job: Request,
+	mut scope: Scope,
+) {
+	assert!(visible(&mut scope, &job).await.unwrap());
+	assert_eq!(
+		scope.calls,
+		vec![
+			"context".into(),
+			format!("thread:{}", job.thread_id),
+			format!("task:{}:{}", job.task_id, job.thread_id),
+			format!("task_visible:{}", job.task_id),
+			"context".into(),
+			format!("decide:thread.read:{}", job.thread_id),
+			format!("decide:generation.read:{}", job.id)
+		]
+	);
+	assert_eq!(
+		scope.decisions[1].attributes,
+		json!({"policy_id":"policy","root_subject":"alice","task_id":job.task_id,"team":"research"})
+	);
+	assert!(
+		scope
+			.decisions
+			.iter()
+			.all(|resource| resource.attributes.get("stale").is_none())
+	);
+}
+#[rstest]
 #[case("missing_task", false)]
 #[case("task_visibility", false)]
 #[case("thread.read", true)]
@@ -209,6 +239,27 @@ async fn inherited_worker_context_survives_foreign_generation_visibility(
 		]
 	);
 	assert_eq!(scope.decisions[1].attributes["team"], "leased");
+}
+#[rstest]
+#[tokio::test]
+async fn authority_lookup_failure_keeps_its_error_and_never_discloses_request(
+	job: Request,
+	mut scope: Scope,
+) {
+	scope.thread_failure = true;
+	assert!(
+		matches!(visible(&mut scope,&job).await,Err(crate::Error::Internal(message)) if message=="authority unavailable")
+	);
+	assert!(scope.decisions.is_empty());
+}
+#[rstest]
+fn portable_request_omits_internal_foreign_intent_and_credential_from_json(mut job: Request) {
+	job.foreign_intent = Some(json!({"internal":"private"}));
+	let json = serde_json::to_value(&job).unwrap();
+	assert!(json.get("foreign_intent").is_none());
+	assert!(json.get("credential_id").is_none());
+	assert_eq!(json["policy_revision"], 7);
+	assert_eq!(json["status"], "ACTIVE");
 }
 
 #[rstest]

@@ -5,6 +5,28 @@ use aidash_domain::tool::KnowledgeRefusal;
 use serde_json::Value;
 
 #[rstest::rstest]
+#[case("abc")]
+#[case("日本語")]
+#[case("A😀B")]
+#[case("e\u{301}界")]
+fn text_pages_reconstruct_using_scalar_cursors(#[case] text: &str) {
+	let mut offset = 0;
+	let mut reconstructed = String::new();
+	loop {
+		let (chunk, next) = text_chunk(text, offset, 1, 4).unwrap();
+		assert_eq!(chunk.chars().count(), 1);
+		assert!(chunk.len() <= 4);
+		reconstructed.push_str(chunk);
+		let Some(next) = next else {
+			break;
+		};
+		assert_eq!(next, offset + 1);
+		offset = next;
+	}
+	assert_eq!(reconstructed, text);
+}
+
+#[rstest::rstest]
 fn scalar_quota_and_encoded_byte_cap_are_independent() {
 	assert_eq!(text_chunk("😀界a", 0, 100, 4).unwrap(), ("😀", Some(1)));
 	assert_eq!(text_chunk("😀界a", 1, 100, 4).unwrap(), ("界a", None));
@@ -342,6 +364,63 @@ mod exposure {
 		.unwrap()
 	}
 
+	#[rstest::rstest]
+	#[case::attached(false)]
+	#[case::mounted(true)]
+	#[tokio::test]
+	async fn direct_skills_pin_packages_larger_than_the_old_limits(#[case] mounted: bool) {
+		let mut scope = scope(true, &metadata());
+		let instructions = "---\nname: test\ndescription: Fixture\n---\nRead this.";
+		let assets: Vec<_> = (0..65)
+			.map(|index| SkillFile {
+				path: format!("asset-{index}.txt"),
+				content: "x".repeat(4_000),
+				encoding: None,
+			})
+			.collect();
+		let mut config = AgentConfig::from_snapshot(&scope.snapshot).unwrap();
+		config.core_capabilities.skills = true;
+		let area = if mounted {
+			let root = ".agents/skills";
+			config.skill_roots = vec![root.into()];
+			let entries: Vec<_> = std::iter::once(("SKILL.md", instructions))
+				.chain(
+					assets
+						.iter()
+						.map(|asset| (asset.path.as_str(), asset.content.as_str())),
+				)
+				.map(|(path, content)| {
+					let path = format!("{root}/test/{path}");
+					let file = file(&path, content.as_bytes());
+					scope.files.insert(path, content.as_bytes().to_vec());
+					file
+				})
+				.collect();
+			area(json!(entries))
+		} else {
+			let mut attachment = SkillAttachment {
+				skill_id: Uuid::new_v4(),
+				origin: "fixture".into(),
+				digest: String::new(),
+				instructions: instructions.into(),
+				files: assets,
+			};
+			attachment.digest = content_digest(&attachment);
+			config.skill_attachments = vec![attachment];
+			area(json!([]))
+		};
+
+		pin(&mut scope, run().id, &area, &config).await.unwrap();
+
+		let pinned: Vec<Pinned> = serde_json::from_value(scope.pinned).unwrap();
+		assert_eq!(pinned.len(), 1);
+		assert_eq!(pinned[0].files.len(), 66);
+		assert_eq!(
+			pinned[0].files.iter().map(|file| file.size).sum::<u64>(),
+			260_000 + instructions.len() as u64
+		);
+	}
+
 	#[tokio::test]
 	async fn declared_binary_attachment_files_stay_binary_after_pinning() {
 		// Arrange: base64 content whose decoded bytes happen to be UTF-8.
@@ -379,6 +458,17 @@ mod exposure {
 		// Assert
 		assert_eq!(binary, None);
 		assert_eq!(text.as_deref(), Some(&b"notes"[..]));
+	}
+
+	#[tokio::test]
+	async fn legacy_runs_fail_direct_skill_catalog_with_exposure_retired() {
+		let skill = metadata();
+		let mut scope = scope(false, &skill);
+		assert!(matches!(
+			direct(&mut scope, &run()).await,
+			Err(Error::ExposureRetired(_))
+		));
+		assert!(scope.required.is_empty());
 	}
 
 	#[tokio::test]

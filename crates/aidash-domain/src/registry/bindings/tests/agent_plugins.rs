@@ -1,13 +1,14 @@
 use super::*;
 use crate::{
 	agent_plugin::{
-		PinnedAgentPlugin,
+		AgentPluginRef, PinnedAgentPlugin,
 		fixtures::{SOURCE, plugin, reference},
 	},
 	capabilities::skills,
 	registry::AgentConfig,
 	tool::providers::core_descriptor,
 };
+use rstest::rstest;
 
 const NODE: &str = "aidash://node-a";
 
@@ -214,6 +215,20 @@ fn a_definition_without_plugins_keeps_its_bytes_and_its_digest() {
 }
 
 #[test]
+fn a_snapshot_without_plugins_keeps_its_bytes() {
+	let snapshot = snapshot_of(&agent(), vec![]);
+
+	snapshot.validate().unwrap();
+
+	assert!(
+		serde_json::to_value(&snapshot)
+			.unwrap()
+			.get("agent_plugins")
+			.is_none()
+	);
+}
+
+#[test]
 fn implicit_thread_source_uses_the_reader_version_in_the_snapshot() {
 	let mut snapshot = snapshot_of(&agent(), vec![]);
 	let mut native = sources::NativeContext {
@@ -258,6 +273,28 @@ fn implicit_thread_source_uses_the_reader_version_in_the_snapshot() {
 }
 
 #[test]
+fn a_definition_records_its_plugins_and_the_settings_view_returns_them() {
+	let definition = agent_with(&[("acme-tools", &["lint"]), ("other-tools", &[])]);
+
+	let stored = serde_json::to_value(&definition).unwrap();
+	let config = AgentConfig::from_definition(serde_json::from_value(stored.clone()).unwrap());
+
+	assert_eq!(stored["agent_plugins"].as_array().unwrap().len(), 2);
+	assert_eq!(config.agent_plugins, definition.agent_plugins);
+	assert_eq!(serde_json::to_value(&config).unwrap(), stored);
+}
+
+#[test]
+fn an_agent_can_attach_more_than_eight_plugins() {
+	let mut definition = agent();
+	definition.agent_plugins = (0..9)
+		.map(|n| reference(&format!("plugin-{n}"), &[]))
+		.collect();
+
+	definition.validate().unwrap();
+}
+
+#[test]
 fn plugin_names_and_digests_are_unique() {
 	let mut definition = agent_with(&[("acme-tools", &["lint"]), ("other-tools", &["lint"])]);
 	definition.validate().unwrap();
@@ -271,6 +308,35 @@ fn plugin_names_and_digests_are_unique() {
 	assert!(same_digest.validate().is_err());
 	definition.agent_plugins[1].source = "https://example.com/x".into();
 	assert!(definition.validate().is_err());
+}
+
+#[rstest]
+#[case::one_with_skills(Some(&["lint"][..]), false)]
+#[case::one_without_skills(Some(&[][..]), false)]
+#[case::none(None, false)]
+fn plugin_skills_do_not_replace_an_eager_skill_binding(
+	#[case] directories: Option<&[&str]>,
+	#[case] accepted: bool,
+) {
+	let mut definition = agent();
+	definition.agent_plugins = directories
+		.map(|directories| reference("acme-tools", directories))
+		.into_iter()
+		.collect();
+	definition.instructions.clear();
+
+	assert_eq!(definition.validate().is_ok(), accepted);
+}
+
+#[test]
+fn an_agent_accepts_more_than_thirty_two_plugin_skills() {
+	let names = |from: usize, to: usize| (from..to).map(|n| format!("s{n:02}")).collect::<Vec<_>>();
+	let mut definition = agent();
+	definition.agent_plugins = vec![reference("first", &[]), reference("second", &[])];
+	definition.agent_plugins[0].skills = names(0, 17);
+	definition.agent_plugins[1].skills = names(17, 33);
+
+	definition.validate().unwrap();
 }
 
 #[test]
@@ -298,6 +364,32 @@ fn a_run_pins_the_plugin_skills_as_direct_skills() {
 	);
 	assert!(config.core_capabilities.skills);
 	assert_eq!(config.agent_plugins.len(), 2);
+}
+
+#[test]
+fn a_plugin_without_skills_adds_none_and_enables_nothing() {
+	let plugins = [("acme-tools", &[][..])];
+	let snapshot = snapshot_of(&agent_with(&plugins), pinned_for(&plugins));
+
+	let config = AgentConfig::from_snapshot(&snapshot).unwrap();
+
+	assert!(config.skill_attachments.is_empty());
+	assert!(!config.core_capabilities.skills);
+}
+
+#[test]
+fn a_run_may_pin_more_than_sixteen_plugin_skills() {
+	let names: Vec<String> = (0..17).map(|n| format!("s{n:02}")).collect();
+	let directories: Vec<&str> = names.iter().map(String::as_str).collect();
+	let plugins = [
+		("first", &directories[..16]),
+		("second", &directories[16..]),
+	];
+	let snapshot = snapshot_of(&agent_with(&plugins), pinned_for(&plugins));
+
+	let config = AgentConfig::from_snapshot(&snapshot).unwrap();
+
+	assert_eq!(config.skill_attachments.len(), 17);
 }
 
 #[test]
@@ -365,6 +457,17 @@ fn a_pinned_skill_must_be_a_valid_unchanged_direct_skill() {
 }
 
 #[test]
+fn plugin_skills_require_the_skill_support_tools() {
+	let plugins = [("acme-tools", &["lint"][..])];
+	let mut definition = agent_with(&plugins);
+	definition.remove_default.push("skill_asset_read".into());
+
+	let error = refusal(&snapshot_of(&definition, pinned_for(&plugins)));
+
+	assert!(error.contains("Skill support"), "{error}");
+}
+
+#[test]
 fn plugin_skills_promote_the_skill_support_tools() {
 	let plugins = [("acme-tools", &["lint"][..])];
 	let definition = agent_with(&plugins);
@@ -387,4 +490,22 @@ fn a_remote_run_pins_no_plugins() {
 	snapshot.remote = true;
 
 	assert!(refusal(&snapshot).contains("unavailable remotely"));
+}
+
+#[test]
+fn the_reference_an_approver_reads_is_the_one_the_definition_stores() {
+	let definition = agent_with(&[("acme-tools", &["lint"])]);
+
+	let stored = serde_json::to_value(&definition).unwrap();
+
+	let reference: AgentPluginRef =
+		serde_json::from_value(stored["agent_plugins"][0].clone()).unwrap();
+	assert_eq!(reference, definition.agent_plugins[0]);
+	assert_eq!(
+		stored["agent_plugins"][0]["findings"]
+			.as_array()
+			.unwrap()
+			.len(),
+		1
+	);
 }

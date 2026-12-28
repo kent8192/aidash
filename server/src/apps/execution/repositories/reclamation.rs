@@ -603,3 +603,6 @@ impl ReclamationScope for Scope<'_, '_> {
 		Ok(())
 	}
 }
+#[cfg(test)]
+#[path = "reclamation/tests.rs"]
+mod tests;

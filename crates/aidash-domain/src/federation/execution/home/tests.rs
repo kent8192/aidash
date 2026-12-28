@@ -182,6 +182,14 @@ fn unbound_description_requires_an_open_task(#[case] status: crate::TaskStatus) 
 	current.status = status;
 	assert!(grant().admitted_task(&current, None).unwrap().is_none());
 }
+#[rstest]
+fn malformed_original_snapshot_preserves_decoding_failure() {
+	let mut current = task();
+	current.revision = 8;
+	let mut binding = bound();
+	binding.initial_task = json!({"bad":"snapshot"});
+	assert!(grant().admitted_task(&current, Some(&binding)).is_err());
+}
 
 fn liveness(expired: bool, held: bool, task: Option<crate::TaskStatus>) -> Liveness {
 	let now = Utc::now();
@@ -200,6 +208,18 @@ fn liveness(expired: bool, held: bool, task: Option<crate::TaskStatus>) -> Liven
 }
 
 #[rstest]
+#[case::claimed(crate::TaskStatus::Claimed)]
+#[case::running(crate::TaskStatus::Running)]
+#[case::blocked(crate::TaskStatus::Blocked)]
+fn an_activated_held_grant_lives_past_its_lifetime_while_its_task_is_open(
+	#[case] status: crate::TaskStatus,
+) {
+	// The Run's Stint may sleep for days on an approval, CI or a child Task;
+	// nothing about the Run enters the rule, only the Task.
+	assert!(liveness(true, true, Some(status)).live(Utc::now()));
+}
+
+#[rstest]
 #[case::completed(crate::TaskStatus::Completed)]
 #[case::failed(crate::TaskStatus::Failed)]
 #[case::cancelled(crate::TaskStatus::Cancelled)]
@@ -209,6 +229,28 @@ fn a_held_grant_ends_with_its_task(#[case] status: crate::TaskStatus) {
 	// Within its lifetime the grant itself has not ended; the Home refuses a
 	// command for an ended Task on its own.
 	assert!(liveness(false, true, Some(status)).live(Utc::now()));
+}
+
+#[rstest]
+fn a_grant_its_receiver_does_not_hold_still_expires() {
+	let now = Utc::now();
+	// Prepared or admitted only, claimed by someone else, or reopened by a retry.
+	assert!(!liveness(true, false, Some(crate::TaskStatus::Open)).live(now));
+	assert!(!liveness(true, false, Some(crate::TaskStatus::Running)).live(now));
+	assert!(liveness(false, false, Some(crate::TaskStatus::Open)).live(now));
+	// A gone Task keeps nothing alive.
+	assert!(!liveness(true, true, None).live(now));
+}
+
+#[rstest]
+fn a_task_status_never_stands_in_for_the_activation() {
+	// The receiver's executor holds a running Task, but this grant's own
+	// binding never recorded an activation: its lifetime still bounds it.
+	let mut grant = liveness(true, true, Some(crate::TaskStatus::Running));
+	grant.activated = false;
+	assert!(!grant.live(Utc::now()));
+	grant.expires_at = Utc::now() + chrono::Duration::hours(1);
+	assert!(grant.live(Utc::now()));
 }
 
 #[rstest]
@@ -252,4 +294,17 @@ fn liveness_reads_this_grants_binding_and_the_executor_that_owns_its_task() {
 	binding.task_revision = held.revision;
 	assert!(!Liveness::of(&grant, Some(&binding), Some(&held)).live(Utc::now()));
 	assert!(!Liveness::of(&grant, Some(&binding), None).live(Utc::now()));
+}
+
+#[rstest]
+fn the_ending_statuses_are_exactly_the_terminal_ones() {
+	assert_eq!(
+		ending_statuses().collect::<Vec<_>>(),
+		vec![
+			crate::TaskStatus::Completed,
+			crate::TaskStatus::Failed,
+			crate::TaskStatus::Cancelled,
+			crate::TaskStatus::Abandoned,
+		]
+	);
 }

@@ -100,9 +100,20 @@ impl SettingsValidation for TenancySettings {
 mod tests {
 	use super::TenancySettings;
 	use aidash_domain::offering::Offering;
+	use reinhardt::conf::settings::{fragment::SettingsValidation, profile::Profile};
 
 	fn settings(value: serde_json::Value) -> TenancySettings {
 		serde_json::from_value(value).unwrap()
+	}
+
+	#[test]
+	fn credential_maximum_defaults_to_90_days_and_rejects_out_of_range_values() {
+		let default = settings(serde_json::json!({}));
+		assert_eq!(default.credential_max_days, 90);
+		for value in [0, 366] {
+			let setting = settings(serde_json::json!({"credential_max_days": value}));
+			assert!(setting.validate(&Profile::Development).is_err());
+		}
 	}
 
 	#[test]

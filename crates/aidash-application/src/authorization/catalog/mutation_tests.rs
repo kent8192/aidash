@@ -122,6 +122,45 @@ async fn deployment_administrator_history_label_cannot_elevate_a_subject_before_
 	assert_eq!(scope.calls, Vec::<String>::new());
 }
 #[rstest]
+#[case(-1)]
+#[case(i64::MAX)]
+#[tokio::test]
+async fn invalid_revision_cannot_read_or_mutate_catalog(#[case] revision: i64) {
+	let mut scope = Fixture::new();
+	let result = set_catalog(
+		&mut scope,
+		"tenant",
+		&node(),
+		&reference(),
+		revision,
+		false,
+		"deployment_administrator",
+	)
+	.await;
+	assert!(
+		matches!(result,Err(Error::Domain(aidash_domain::Error::Invalid(message))) if message=="invalid catalog revision")
+	);
+	assert_eq!(scope.calls, Vec::<String>::new());
+}
+#[rstest]
+#[tokio::test]
+async fn missing_definition_cannot_create_approval_or_history() {
+	let mut scope = Fixture::new();
+	scope.registered = false;
+	let result = set_in(
+		&mut scope,
+		"tenant",
+		&node(),
+		&reference(),
+		0,
+		true,
+		"deployment_administrator",
+	)
+	.await;
+	assert!(matches!(result,Err(Error::NotFound(message)) if message=="registry entry"));
+	assert_eq!(scope.calls, vec!["exists:skill:1.0.0"]);
+}
+#[rstest]
 #[tokio::test]
 async fn lost_revision_race_never_appends_a_new_history_row() {
 	let mut scope = Fixture::new();
@@ -140,6 +179,48 @@ async fn lost_revision_race_never_appends_a_new_history_row() {
 	assert_eq!(
 		scope.calls,
 		vec!["exists:skill:1.0.0", "cas:tenant:skill:1.0.0:1:false"]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn failed_update_keeps_its_retry_error_without_history() {
+	let mut scope = Fixture::new();
+	scope.failure = Some("cas");
+	let result = set_in(
+		&mut scope,
+		"tenant",
+		&node(),
+		&reference(),
+		1,
+		false,
+		"deployment_administrator",
+	)
+	.await;
+	assert!(matches!(result,Err(Error::Internal(message)) if message=="fixture CAS failed"));
+	assert_eq!(
+		scope.calls,
+		vec!["exists:skill:1.0.0", "cas:tenant:skill:1.0.0:1:false"]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn failed_history_returns_the_failure_to_the_transaction_owner() {
+	let mut scope = Fixture::new();
+	scope.failure = Some("history");
+	let result = set_in(
+		&mut scope,
+		"tenant",
+		&node(),
+		&reference(),
+		1,
+		false,
+		"deployment_administrator",
+	)
+	.await;
+	assert!(matches!(result,Err(Error::Internal(message)) if message=="fixture history failed"));
+	assert_eq!(
+		scope.calls.last().unwrap(),
+		"history:tenant:skill:1.0.0:2:false:deployment_administrator"
 	);
 }
 #[rstest]
@@ -200,6 +281,31 @@ async fn projected_catalog_approvals_are_owned_by_marketplace_activation(#[case]
 		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(scope.calls, vec!["load:tenant", "definition:skill:1.0.0"]);
+}
+#[rstest]
+#[tokio::test]
+async fn marketplace_uses_the_same_cas_inside_its_existing_protected_scope() {
+	let mut scope = Fixture::new();
+	let result = set_in(
+		&mut scope,
+		"tenant",
+		&node(),
+		&reference(),
+		1,
+		false,
+		"deployment-administrator-activation",
+	)
+	.await
+	.unwrap();
+	assert_eq!(result, binding());
+	assert_eq!(
+		scope.calls,
+		vec![
+			"exists:skill:1.0.0",
+			"cas:tenant:skill:1.0.0:1:false",
+			"history:tenant:skill:1.0.0:2:false:deployment-administrator-activation"
+		]
+	);
 }
 
 fn node() -> NodeName {

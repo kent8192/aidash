@@ -70,6 +70,27 @@ mod tests {
 	}
 
 	#[test]
+	fn only_the_handover_tool_announces_a_wait() {
+		let at = chrono::DateTime::from_timestamp(1_800_001_800, 0).unwrap();
+		let handover = json!({
+			"human_request_id": Uuid::nil(),
+			"kind": HANDOVER_REQUEST_KIND,
+			"handover_answer_by": at.to_rfc3339(),
+		});
+		assert_eq!(answer_by(&handover), Some(at));
+		assert_eq!(answer_by(&json!({"human_request_id": Uuid::nil()})), None);
+		assert_eq!(
+			answer_by(&json!({"kind": "QUESTION", "handover_answer_by": at.to_rfc3339()})),
+			None
+		);
+		assert_eq!(
+			answer_by(&json!({"kind": HANDOVER_REQUEST_KIND, "handover_answer_by": "soon"})),
+			None
+		);
+		assert!(is_handover(HANDOVER_REQUEST_KIND) && !is_handover("QUESTION"));
+	}
+
+	#[test]
 	fn the_model_reads_the_reason_and_whether_the_person_finished_but_never_the_token() {
 		let (request, done) = model_view(&prompt(), &json!({"done": true}));
 		assert_eq!(request, "X にログインしてください");

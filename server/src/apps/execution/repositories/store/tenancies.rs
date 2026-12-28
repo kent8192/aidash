@@ -69,3 +69,25 @@ impl<V: Clone> Ids<V> {
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn found_tenants_are_remembered_and_a_full_map_starts_over() {
+		let tenancies = Tenancies::default();
+		let acme = TenantName::new("acme").unwrap();
+		let run = Uuid::new_v4();
+		assert_eq!(tenancies.run(run), None);
+		tenancies.remember_run(run, acme.clone());
+		assert_eq!(tenancies.run(run), Some(acme.clone()));
+		for _ in 0..CAPACITY {
+			tenancies.remember_thread(Uuid::new_v4(), acme.clone());
+		}
+		let last = Uuid::new_v4();
+		tenancies.remember_thread(last, acme.clone());
+		assert_eq!(tenancies.thread(last), Some(acme));
+		assert_eq!(tenancies.threads.lock().len(), 1);
+	}
+}

@@ -721,6 +721,61 @@ async fn deferred_load_results_reshape_the_next_request() {
 	assert_eq!(replayed.loaded[0].alias, "thread_observe");
 }
 #[tokio::test]
+async fn deferred_search_without_room_stops_instead_of_retaining_a_result() {
+	// Arrange: a deferred session whose window barely carries its first request.
+	let mut repository = Repository::new();
+	repository.entry.config["exposure"] = json!({"version":"deferred@1"});
+	let snapshot = crate::test_support::resolve("aidash://local", &repository.entry, false, vec![]);
+	repository.state.get_mut().unwrap().session.scenario =
+		json!({"binding_snapshot":snapshot.clone().for_workbench_test()});
+	let repository = Arc::new(repository);
+	let search = ModelResponse {
+		text: "step".into(),
+		tool_calls: vec![ToolCall {
+			id: "search".into(),
+			name: "capability_search".into(),
+			arguments: json!({}),
+		}],
+		input_tokens: 3,
+		output_tokens: 5,
+		usage_complete: true,
+		..Default::default()
+	};
+	let model = model(repository.clone(), vec![search]);
+	let mut job = job(model.clone());
+	let state = ExposureState::default();
+	let (text, tools) = deferred::Deferred::new(&snapshot, None)
+		.unwrap()
+		.request(&snapshot, &state)
+		.unwrap();
+	job.request.instructions = format!("sandbox{text}");
+	job.request.tools = tools;
+	job.limits.max_input_bytes =
+		job.request.model_input_body().unwrap().to_string().len() as i32 + 20;
+	job.exposure = SessionExposure {
+		prefix: "sandbox".into(),
+		suffix: String::new(),
+		state,
+	};
+	// Act
+	let outcome = simulate(&execution(repository), session().id, &job)
+		.await
+		.unwrap();
+	// Assert: no search envelope is retained, and no oversized request is sent.
+	assert_eq!(outcome.status, "blocked");
+	assert!(
+		outcome
+			.error
+			.as_deref()
+			.is_some_and(|error| error.contains("no room for the capability_search result")),
+		"{:?}",
+		outcome.error
+	);
+	assert_eq!(outcome.tool_calls[0]["outcome"], "denied");
+	assert!(outcome.tool_calls[0].get("result").is_none());
+	assert_eq!(model.requests.lock().unwrap().len(), 1);
+}
+#[tokio::test]
 async fn absent_fixture_blocks_without_claiming_a_tool_result() {
 	let repository = Arc::new(Repository::new());
 	let job = job(model(repository.clone(), vec![response(true)]));
@@ -782,7 +837,170 @@ async fn fresh_revocation_after_progress_prevents_a_second_inference(
 	assert_eq!(outcome.conversation.as_array().unwrap().len(), 3);
 	assert_eq!(outcome.tool_calls[0]["outcome"], "simulated");
 }
+#[rstest]
+#[case("profile_revision")]
+#[case("profile_disabled")]
+#[case("profile_rules")]
+#[tokio::test]
+async fn changed_profile_prevents_inference(#[case] failure: &'static str) {
+	let mut repository = Repository::new();
+	repository.failure = Some((1, failure));
+	let repository = Arc::new(repository);
+	let model = model(repository.clone(), vec![response(false)]);
+	let mut job = job(model.clone());
+	job.profile = Some(ProfilePin {
+		id: "profile".into(),
+		revision: 7,
+		tenant: "tenant".into(),
+		rules: vec![],
+	});
+	assert!(matches!(
+		simulate(&execution(repository.clone()), session().id, &job).await,
+		Err(Error::Conflict(_))
+	));
+	assert_eq!(model.requests.lock().unwrap().len(), 0);
+	assert!(!repository.state.lock().unwrap().active);
+}
+#[tokio::test]
+async fn stopped_session_performs_no_authority_or_inference() {
+	let repository = Arc::new(Repository::new());
+	repository.state.lock().unwrap().session.status = "stopped".into();
+	let model = model(repository.clone(), vec![]);
+	let job = job(model.clone());
+	let outcome = simulate(&execution(repository.clone()), session().id, &job)
+		.await
+		.unwrap();
+	assert_eq!(outcome.status, "stopped");
+	assert_eq!(outcome.error, None);
+	assert_eq!(repository.state.lock().unwrap().begun, 0);
+	assert_eq!(model.requests.lock().unwrap().len(), 0);
+}
 
+#[rstest]
+#[case("bytes")]
+#[tokio::test]
+async fn input_budget_rejection_occurs_before_inference(#[case] budget: &str) {
+	let repository = Arc::new(Repository::new());
+	let model = model(repository.clone(), vec![]);
+	let mut job = job(model.clone());
+	match budget {
+		"bytes" => job.limits.max_input_bytes = 1,
+		_ => unreachable!(),
+	}
+	let outcome = simulate(&execution(repository), session().id, &job)
+		.await
+		.unwrap();
+	assert_eq!(outcome.status, "blocked");
+	assert_eq!(
+		outcome.error.as_deref(),
+		Some("test context exceeds configured input limit")
+	);
+	assert_eq!(model.requests.lock().unwrap().len(), 0);
+}
+#[rstest]
+#[case(false, false, "failed")]
+#[case(false, true, "timed_out")]
+#[case(true, false, "outcome_unknown")]
+#[case(true, true, "outcome_unknown")]
+#[tokio::test]
+async fn completion_classifies_failure_from_durable_evidence(
+	#[case] unknown: bool,
+	#[case] timeout: bool,
+	#[case] status: &str,
+) {
+	let repository = Arc::new(Repository::new());
+	let job = job(model(repository.clone(), vec![]));
+	let prior = json!([{"id":"call","outcome":if unknown {"outcome_unknown"} else {"real"}}]);
+	repository.state.lock().unwrap().session.tool_calls = Some(prior.clone());
+	let failure = if timeout {
+		Failure::TimedOut
+	} else {
+		Failure::Execution(Error::upstream(
+			crate::upstream::Service::ModelProvider,
+			"run inference",
+			"inference failed",
+		))
+	};
+	crate::OutsideTx::test_root(async |outside| {
+		settle(
+			outside,
+			repository.as_ref(),
+			session().id,
+			&job.input.message,
+			Err(failure),
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let state = repository.state.lock().unwrap();
+	let outcome = state.finished.as_ref().unwrap();
+	assert_eq!(outcome.status, status);
+	assert_eq!(outcome.tool_calls, prior);
+	assert_eq!(outcome.conversation, session().conversation.unwrap());
+	assert_eq!(outcome.usage, session().usage);
+	assert_eq!(
+		outcome.error.as_deref(),
+		Some(if !timeout {
+			"inference failed"
+		} else if unknown {
+			"test timed out while an external call was in flight; its outcome is unknown"
+		} else {
+			"model request timed out; provider outcome is unknown"
+		})
+	);
+	assert_eq!(state.order, ["snapshot", "finish"]);
+}
+#[tokio::test]
+async fn missing_payload_uses_only_the_original_message_and_finish_preserves_stop() {
+	let repository = Arc::new(Repository::new());
+	let job = job(model(repository.clone(), vec![]));
+	{
+		let mut state = repository.state.lock().unwrap();
+		state.session.conversation = None;
+		state.session.tool_calls = None;
+	}
+	crate::OutsideTx::test_root(async |outside| {
+		settle(
+			outside,
+			repository.as_ref(),
+			session().id,
+			&job.input.message,
+			Err(Failure::TimedOut),
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	{
+		let state = repository.state.lock().unwrap();
+		assert_eq!(
+			state.finished.as_ref().unwrap().conversation,
+			json!([{"role":"user","content":"original"}])
+		);
+		assert_eq!(state.finished.as_ref().unwrap().tool_calls, json!([]));
+	}
+	{
+		let mut state = repository.state.lock().unwrap();
+		state.session.status = "stopped".into();
+		state.finished = None;
+	}
+	crate::OutsideTx::test_root(async |outside| {
+		settle(
+			outside,
+			repository.as_ref(),
+			session().id,
+			&job.input.message,
+			Err(Failure::TimedOut),
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let state = repository.state.lock().unwrap();
+	assert_eq!(state.session.status, "stopped");
+	assert!(state.finished.is_none());
+}
 #[tokio::test]
 async fn cancelled_inference_has_no_completion_or_progress_and_no_held_lease() {
 	let repository = Arc::new(Repository::new());
@@ -971,6 +1189,220 @@ fn calling(name: &str) -> ModelResponse {
 	answer.tool_calls[0].name = name.into();
 	answer.tool_calls[0].arguments = json!({"q":"x"});
 	answer
+}
+
+fn plugin_fixture() -> Fixture {
+	Fixture {
+		status: FixtureStatus::Success,
+		response: json!({"content":[{"type":"text","text":"found"}]}),
+	}
+}
+
+#[rstest]
+#[case::deferred_with_fixture(Some("eager"), true)]
+#[case::deferred_without_fixture(Some("eager"), false)]
+#[tokio::test]
+async fn a_pinned_plugin_tool_is_answered_only_by_its_fixture(
+	#[case] exposure: Option<&str>,
+	#[case] fixture: bool,
+) {
+	let (repository, snapshot, pinned) = plugin_repository(exposure).await;
+	let repository = Arc::new(repository);
+	let model = model(
+		repository.clone(),
+		vec![calling(PLUGIN_TOOL), response(false)],
+	);
+	let mut job = offering(job(model.clone()), &snapshot, pinned);
+	if fixture {
+		job.input
+			.fixtures
+			.insert(PLUGIN_TOOL.into(), plugin_fixture());
+	}
+	let outcome = simulate(&execution(repository), session().id, &job)
+		.await
+		.unwrap();
+	let requests = model.requests.lock().unwrap();
+	assert!(
+		requests[0]
+			.tools
+			.iter()
+			.any(|tool| tool.name == PLUGIN_TOOL)
+	);
+	if fixture {
+		assert_eq!(outcome.status, "completed");
+		assert_eq!(outcome.error, None);
+		assert_eq!(outcome.tool_calls[0]["outcome"], "simulated");
+		assert_eq!(outcome.tool_calls[0]["fixture"]["status"], "success");
+		assert_eq!(requests.len(), 2);
+	} else {
+		assert_eq!(outcome.status, "blocked");
+		assert_eq!(
+			outcome.error.as_deref(),
+			Some("a tool call has no explicit simulated fixture")
+		);
+		assert_eq!(outcome.tool_calls[0]["outcome"], "missing_fixture");
+		assert_eq!(outcome.tool_calls[0]["fixture"], Value::Null);
+		assert_eq!(requests.len(), 1);
+	}
+}
+
+#[tokio::test]
+async fn a_discoverable_plugin_tool_is_answered_only_after_it_is_loaded() {
+	let (repository, snapshot, pinned) = plugin_repository(Some("deferred")).await;
+	let digest = pinned.servers[0].tools[0].schema_digest.clone();
+	let repository = Arc::new(repository);
+	let respond = |tool_calls| ModelResponse {
+		text: "step".into(),
+		tool_calls,
+		input_tokens: 3,
+		output_tokens: 5,
+		usage_complete: true,
+		..Default::default()
+	};
+	let call = |id: &str, name: &str, arguments: Value| ToolCall {
+		id: id.into(),
+		name: name.into(),
+		arguments,
+	};
+	let model = model(
+		repository.clone(),
+		vec![
+			respond(vec![
+				call("early", PLUGIN_TOOL, json!({"q":"x"})),
+				call(
+					"load",
+					"capability_load",
+					json!({"alias":PLUGIN_TOOL,"digest":digest}),
+				),
+				call("same", PLUGIN_TOOL, json!({"q":"x"})),
+			]),
+			respond(vec![call("late", PLUGIN_TOOL, json!({"q":"x"}))]),
+			respond(vec![]),
+		],
+	);
+	let mut job = offering(job(model.clone()), &snapshot, pinned);
+	job.limits.max_steps = 8;
+	job.input
+		.fixtures
+		.insert(PLUGIN_TOOL.into(), plugin_fixture());
+	let outcome = simulate(&execution(repository), session().id, &job)
+		.await
+		.unwrap();
+	assert_eq!(outcome.status, "completed");
+	assert_eq!(outcome.error, None);
+	assert_eq!(outcome.tool_calls[0]["outcome"], deferred::EVALUATED);
+	assert_eq!(
+		outcome.tool_calls[0]["result"]["error"]["code"],
+		"capability_not_loaded"
+	);
+	assert_eq!(
+		outcome.tool_calls[0]["result"]["error"]["available"],
+		serde_json::json!(["capability_load"])
+	);
+	assert_eq!(outcome.tool_calls[1]["result"]["status"], "loaded");
+	assert_eq!(
+		outcome.tool_calls[2]["result"]["error"]["code"],
+		"capability_not_loaded_yet"
+	);
+	assert_eq!(outcome.tool_calls[3]["outcome"], "simulated");
+	let requests = model.requests.lock().unwrap();
+	let advertises =
+		|request: &ModelRequest| request.tools.iter().any(|tool| tool.name == PLUGIN_TOOL);
+	assert!(!advertises(&requests[0]));
+	assert!(
+		requests[0]
+			.instructions
+			.contains(&format!("{PLUGIN_TOOL} [tool]"))
+	);
+	assert!(advertises(&requests[1]));
+}
+
+#[tokio::test]
+async fn a_simulated_plugin_call_never_requests_approval() {
+	let (repository, snapshot, pinned) = plugin_repository(Some("eager")).await;
+	let repository = Arc::new(repository);
+	let model = model(
+		repository.clone(),
+		vec![calling(PLUGIN_TOOL), response(false)],
+	);
+	let mut job = offering(job(model), &snapshot, pinned);
+	job.input
+		.fixtures
+		.insert(PLUGIN_TOOL.into(), plugin_fixture());
+	let outcome = simulate(&execution(repository.clone()), session().id, &job)
+		.await
+		.unwrap();
+	assert_eq!(outcome.status, "completed");
+	assert_eq!(outcome.tool_calls[0]["outcome"], "simulated");
+	assert_eq!(repository.state.lock().unwrap().approvals, 0);
+}
+
+#[rstest]
+#[case::offered_and_missing(false)]
+#[case::offered_and_simulated(true)]
+#[tokio::test]
+async fn a_real_tool_profile_never_dispatches_a_plugin_tool(#[case] fixture: bool) {
+	let (mut repository, snapshot, pinned) = plugin_repository(Some("eager")).await;
+	let permitted = EntityRef {
+		id: "message".into(),
+		version: "1.0.0".into(),
+	};
+	repository.rules = vec![RealToolRule {
+		read_only_verified: true,
+		secret: None,
+		tool: permitted.clone(),
+		endpoint: "https://test.example/rpc".into(),
+		allowed_actions: vec!["read".into()],
+		allowed_resources: vec!["fixture".into()],
+	}];
+	let repository = Arc::new(repository);
+	let model = model(
+		repository.clone(),
+		vec![calling(PLUGIN_TOOL), response(false)],
+	);
+	let mut job = offering(job(model), &snapshot, pinned);
+	job.input.mode = "real".into();
+	job.input.profile_id = Some("profile".into());
+	job.profile = Some(ProfilePin {
+		id: "profile".into(),
+		revision: 7,
+		tenant: "tenant".into(),
+		rules: repository.rules.clone(),
+	});
+	job.tool_references = BTreeMap::from([("thread_message".to_owned(), permitted)]);
+	if fixture {
+		job.input
+			.fixtures
+			.insert(PLUGIN_TOOL.into(), plugin_fixture());
+	}
+	// The repository panics if the session reaches for a real dispatch.
+	let outcome = simulate(&execution(repository), session().id, &job)
+		.await
+		.unwrap();
+	assert_eq!(
+		outcome.tool_calls[0]["outcome"],
+		if fixture {
+			"simulated"
+		} else {
+			"missing_fixture"
+		}
+	);
+}
+
+#[tokio::test]
+async fn a_plugin_tool_the_session_did_not_pin_stays_denied_despite_a_fixture() {
+	let (repository, snapshot, pinned) = plugin_repository(Some("eager")).await;
+	let repository = Arc::new(repository);
+	let alias = "acme__docs__other";
+	let model = model(repository.clone(), vec![calling(alias)]);
+	let mut job = offering(job(model.clone()), &snapshot, pinned);
+	job.input.fixtures.insert(alias.into(), plugin_fixture());
+	let outcome = simulate(&execution(repository), session().id, &job)
+		.await
+		.unwrap();
+	assert_eq!(outcome.status, "blocked");
+	assert_eq!(outcome.tool_calls[0]["outcome"], "denied");
+	assert_eq!(model.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

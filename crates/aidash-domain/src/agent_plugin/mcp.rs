@@ -13,6 +13,11 @@ mod stdio;
 pub use remote::{Header, RemoteServer, secret_header_valid};
 pub use stdio::{Command, Cwd, Executable, StdioServer};
 
+#[cfg(test)]
+pub(super) use remote::KEYS as REMOTE_KEYS;
+#[cfg(test)]
+pub(super) use stdio::KEYS as STDIO_KEYS;
+
 const MCP_PATH: &str = "mcp.json";
 const MAX_NAME_LEN: usize = 64;
 

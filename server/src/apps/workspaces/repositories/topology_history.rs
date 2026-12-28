@@ -956,6 +956,20 @@ mod migration_tests {
 		.unwrap();
 	}
 
+	#[test]
+	fn strip_migration_details_drops_proposed_migration_suffix() {
+		assert_eq!(
+			strip_migration_details(&format!(
+				"Person edit summary{PROPOSED_MIGRATION_MARKER}SECRET_MAPPING_INSTRUCTION"
+			)),
+			"Person edit summary"
+		);
+		assert_eq!(
+			strip_migration_details("Plain request summary"),
+			"Plain request summary"
+		);
+	}
+
 	#[rstest]
 	#[tokio::test]
 	async fn replay_projects_mode_work_pieces_and_redacts_private_details(

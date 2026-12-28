@@ -71,6 +71,13 @@ fn snapshot(rows: usize) -> ThreadSnapshot {
 }
 
 #[rstest::rstest]
+fn an_ordinary_observation_has_no_unconfirmed_field() {
+	let value = project(&snapshot(2), 0, 2);
+	assert!(value.get("unconfirmed").is_none());
+	assert!(value.get("unconfirmed_note").is_none());
+}
+
+#[rstest::rstest]
 fn a_snapshot_cannot_assume_the_model_has_a_reader() {
 	let mut source = snapshot(1);
 	let prefix = "計".repeat(512);

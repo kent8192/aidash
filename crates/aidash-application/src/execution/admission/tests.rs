@@ -93,6 +93,17 @@ impl InferenceAdmissionRepository<u64> for Repository {
 }
 #[rstest]
 #[tokio::test]
+async fn local_inference_needs_no_token_reservation(repository: Repository, request: ModelRequest) {
+	assert!(
+		admit(&repository, attempt(), &request)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert!(repository.calls.lock().unwrap().is_empty());
+}
+#[rstest]
+#[tokio::test]
 async fn home_admission_binds_attempt_and_digest(
 	mut repository: Repository,
 	request: ModelRequest,
@@ -108,4 +119,44 @@ async fn home_admission_binds_attempt_and_digest(
 		*repository.admitted.lock().unwrap(),
 		Some((attempt(), request.inference_digest()))
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn home_admission_identifies_a_summary_request(
+	mut repository: Repository,
+	mut request: ModelRequest,
+) {
+	repository.remote = true;
+	request.response_format =
+		Some(aidash_domain::context::summary::SummaryContent::response_format());
+	admit(&repository, attempt(), &request).await.unwrap();
+	assert_eq!(*repository.summary.lock().unwrap(), vec![true]);
+}
+#[rstest]
+#[case::home("remote", true)]
+#[tokio::test]
+async fn an_admission_fault_preserves_its_identity_without_switching_accounting_mode(
+	mut repository: Repository,
+	request: ModelRequest,
+	#[case] boundary: &'static str,
+	#[case] remote: bool,
+) {
+	repository.remote = remote;
+	repository.fail = Some(boundary);
+	let Error::Port(error) = admit(&repository, attempt(), &request).await.err().unwrap() else {
+		panic!("expected admission fault")
+	};
+	assert_eq!(
+		error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+		format!("{boundary} fault")
+	);
+	assert_eq!(
+		*repository.calls.lock().unwrap(),
+		match boundary {
+			"remote" => vec!["remote"],
+			_ => vec!["local"],
+		}
+	);
+	assert_eq!(*repository.admitted.lock().unwrap(), None);
 }

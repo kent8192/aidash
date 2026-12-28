@@ -137,6 +137,10 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(self.output(body, mode="file"), {"n": [1, None, "é"]})
         self.assertFalse(self.workdir.exists())
 
+    def test_null_is_an_answer_and_an_input(self) -> None:
+        body = payload("import sys; assert sys.stdin.read() == 'null'; print('null')", input=None)
+        self.assertIsNone(self.output(body))
+
     def test_a_changed_payload_does_not_run(self) -> None:
         body = payload("print(1)")
         self.assertIn("did not arrive", self.failure(body, digest="0" * 64))

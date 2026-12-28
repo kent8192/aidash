@@ -776,6 +776,7 @@ struct Scripted<'a> {
 enum Answer {
 	Same,
 	Changed,
+	Missing,
 	NotPermittedYet,
 }
 
@@ -830,6 +831,10 @@ impl ConsumerReader for Scripted<'_> {
 			Answer::Changed => PilotReadOutcome::Read {
 				observed: Sha256Digest::parse(&"c".repeat(64)).unwrap(),
 				mismatched: Vec::new(),
+				places: None,
+			},
+			Answer::Missing => PilotReadOutcome::MissingExpectedOutput {
+				detail: "The consumer found no file.".into(),
 				places: None,
 			},
 			Answer::NotPermittedYet => PilotReadOutcome::Unverifiable {
@@ -1011,6 +1016,33 @@ fn a_changed_file_taints_only_itself_and_the_next_item_becomes_the_sample(
 		assert_eq!(card.gate().await.sample_item(), Some(item(2).as_str()));
 		assert!(card.admitted(2).await);
 		assert!(!card.admitted(3).await);
+	});
+}
+
+#[rstest]
+fn a_missing_file_uses_a_repair_attempt_and_taints_nothing(
+	#[from(database)] database: DatabaseFuture,
+) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-missing", 15).await;
+		let stored = card.drive_file("out/a.txt", b"page a", b"page a").await;
+		let Place::Drive {
+			drive_id, version, ..
+		} = stored.place
+		else {
+			unreachable!()
+		};
+		card.finish(1, &[output(drive_id, version, "out/absent.txt", b"page")])
+			.await;
+		assert_eq!(
+			card.step(Utc::now(), &card.reader()).await,
+			PilotVerificationStepResult::RepairableFailure {
+				attempts: 1,
+				taint_recorded: false,
+				intervention: None,
+			}
+		);
+		assert!(card.tainted().await.is_empty());
 	});
 }
 
@@ -1249,6 +1281,35 @@ fn a_dispatch_never_starts_on_a_proof_that_a_decision_ended(
 	});
 }
 
+#[rstest]
+fn a_consumer_that_lost_its_access_ends_the_proof(#[from(database)] database: DatabaseFuture) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-revoked", 15).await;
+		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
+		card.finish(1, &[file]).await;
+		let reader = scripted(Answer::Same);
+		assert!(matches!(
+			card.step(Utc::now(), &reader).await,
+			PilotVerificationStepResult::Verified { .. }
+		));
+		reader.may_read.store(false, Ordering::SeqCst);
+		card.recheck(&reader).await;
+		assert!(!card.admitted(2).await);
+		// The consumer's read cannot prove the sample again without the access.
+		assert!(matches!(
+			card.step(Utc::now(), &reader).await,
+			PilotVerificationStepResult::Unverifiable {
+				reason: UnverifiableReason::PermissionPending,
+				..
+			}
+		));
+		assert_eq!(granted(&card.gate_events().await), 1);
+		reader.may_read.store(true, Ordering::SeqCst);
+		card.step(Utc::now(), &reader).await;
+		assert!(card.admitted(2).await);
+	});
+}
+
 /// Nothing starts while nobody can tell whether the proof still holds, and the
 /// next check has a deadline.
 #[rstest]
@@ -1313,6 +1374,75 @@ fn a_proof_ends_with_the_run_that_read_it(#[from(database)] database: DatabaseFu
 		));
 		assert_eq!(reader.reads.load(Ordering::SeqCst), 2);
 		assert!(!card.admitted(2).await);
+	});
+}
+
+/// What happens to a result while its consumer reads it.
+#[derive(Clone, Copy, PartialEq)]
+enum During {
+	Moves,
+	Busy,
+	AccessLost,
+}
+
+/// A result that changes during every read never proves anything, and neither does
+/// one whose Space is busy or whose consumer lost its access after every read. A
+/// file that is missing or different then is no failure yet. Somebody decides once
+/// the first deadline has passed.
+#[rstest]
+#[case::moved(During::Moves, Answer::Same)]
+#[case::busy(During::Busy, Answer::Same)]
+#[case::busy_and_missing(During::Busy, Answer::Missing)]
+#[case::busy_and_different(During::Busy, Answer::Changed)]
+#[case::denied(During::AccessLost, Answer::Same)]
+#[case::denied_and_missing(During::AccessLost, Answer::Missing)]
+#[case::denied_and_different(During::AccessLost, Answer::Changed)]
+fn changes_during_every_read_keep_the_first_deadline(
+	#[from(database)] database: DatabaseFuture,
+	#[case] during: During,
+	#[case] answer: Answer,
+) {
+	on_deep_stack(database, move |database| async move {
+		let card = PilotCard::new(&database, "pilot-moving", 15).await;
+		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
+		card.finish(1, &[file]).await;
+		let reader = scripted(answer);
+		reader
+			.moves
+			.store(during == During::Moves, Ordering::SeqCst);
+		reader.busy.store(during == During::Busy, Ordering::SeqCst);
+		let may_read = during != During::AccessLost;
+		reader.may_read.store(may_read, Ordering::SeqCst);
+		let expected = match during {
+			During::Moves => UnverifiableReason::DestinationChanged,
+			During::Busy => UnverifiableReason::PublicationInProgress,
+			During::AccessLost => UnverifiableReason::PermissionPending,
+		};
+		let start = Utc::now();
+		let mut deadlines = BTreeSet::new();
+		for seconds in [0, 5, 899] {
+			let result = card.step(start + Duration::seconds(seconds), &reader).await;
+			let PilotVerificationStepResult::Unverifiable {
+				reason,
+				deadline_at,
+				intervention: None,
+			} = result
+			else {
+				panic!("expected an unverifiable check, got {result:?}");
+			};
+			assert_eq!(reason, expected);
+			deadlines.insert(deadline_at.unwrap());
+		}
+		assert_eq!(deadlines.len(), 1);
+		assert!(card.tainted().await.is_empty());
+		assert_eq!(card.gate().await.repair_attempts_used(), Some(0));
+		card.step(start + Duration::seconds(901), &reader).await;
+		assert!(matches!(
+			card.gate().await.verification(),
+			Some(PilotVerificationOutcome::InterventionRequired {
+				reason: PilotInterventionReason::UnverifiableDeadlineExceeded,
+			})
+		));
 	});
 }
 
@@ -1408,6 +1538,128 @@ fn a_missing_file_does_not_hide_a_denied_one(#[from(database)] database: Databas
 				.await
 				.unwrap(),
 			Standing::Changed
+		);
+		tx.commit().await.unwrap();
+	});
+}
+
+/// The consumer reads an attachment as anyone does: with the Message that carries
+/// it. A copy it may not read does not hide the one it may.
+#[rstest]
+fn an_attachment_is_read_with_its_message(#[from(database)] database: DatabaseFuture) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-attachment", 15).await;
+		let mut tx = card.env.begin().await;
+		let message = MessageRecord::insert_fixture(
+			tx.as_mut(),
+			card.thread,
+			"research",
+			"The page.",
+			"carrying",
+			None,
+		)
+		.await
+		.unwrap();
+		let mut outputs = Vec::new();
+		for message in [None, Some(message.id)] {
+			let attachment_id = Uuid::new_v4();
+			let file = output(Uuid::new_v4(), 1, "page.txt", b"page");
+			let sql = Query::insert()
+				.into_table(Alias::new("channel_attachments"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"message_id",
+						"uploaded_by",
+						"idempotency_key",
+						"filename",
+						"media_type",
+						"sha256",
+						"size_bytes",
+						"content",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(attachment_id),
+					Expr::value(card.env.tenant.clone()),
+					Expr::value(card.thread),
+					Expr::value(message),
+					Expr::value("research"),
+					Expr::value(Uuid::new_v4()),
+					Expr::value("page.txt"),
+					Expr::value("text/plain"),
+					Expr::value(file.digest.clone().unwrap()),
+					Expr::value(4_i64),
+					Expr::value("page"),
+				])
+				.to_string(PostgresQueryBuilder);
+			tx.execute(&sql, vec![]).await.unwrap();
+			outputs.push(Output {
+				place: Place::Attachment {
+					thread_id: card.thread,
+					attachment_id,
+				},
+				..file
+			});
+		}
+		tx.commit().await.unwrap();
+
+		card.finish(1, &outputs[..1]).await;
+		assert_eq!(
+			card.step(Utc::now(), &card.reader()).await,
+			PilotVerificationStepResult::RepairableFailure {
+				attempts: 1,
+				taint_recorded: false,
+				intervention: None,
+			},
+			"nobody was given a file that no Message carries"
+		);
+
+		card.finish(2, &outputs[1..]).await;
+		let host = Host::Subject(&card.env.alice);
+		let mut sample = crate::database::test_root(async |outside| {
+			advance(
+				outside,
+				&card.federation,
+				host,
+				&card.at(Utc::now()),
+				&card.reader(),
+			)
+			.await
+		})
+		.await
+		.unwrap()
+		.expect("the finished sample starts a check");
+		let Consumer::Reads { run, .. } = sample.consumer else {
+			panic!("a Run of the collector reads the result");
+		};
+		let file = &mut sample.result.as_mut().unwrap().files[0];
+		file.places.insert(
+			0,
+			DeliverableBinding::SpaceFile {
+				deliverable_id: file.deliverable,
+				space_id: Uuid::new_v4(),
+				path: "page.txt".into(),
+				digest: file.digest.clone(),
+			},
+		);
+		assert!(matches!(
+			crate::database::test_root(async |outside| card.reader().read(outside, &sample, run).await).await,
+			PilotReadOutcome::Read { mismatched, .. } if mismatched.is_empty()
+		));
+		// Without the copy it may read, the consumer is refused.
+		let file = &mut sample.result.as_mut().unwrap().files[0];
+		file.places.truncate(1);
+		let mut tx = card.env.begin().await;
+		assert_eq!(
+			card.reader()
+				.standing_in(&mut tx, &sample, run, None)
+				.await
+				.unwrap(),
+			Standing::Denied
 		);
 		tx.commit().await.unwrap();
 	});

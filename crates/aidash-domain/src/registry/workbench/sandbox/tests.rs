@@ -111,6 +111,33 @@ fn sandbox_admission_preserves_request_boundaries(#[case] boundary: &str) {
 }
 
 #[rstest]
+fn default_simulation_and_typed_fixture_contracts_remain_unchanged() {
+	let mut input = selected();
+	assert_eq!(input.mode, "simulated");
+	validate_request(&input).unwrap();
+	for i in 0..64 {
+		input.fixtures.insert(
+			i.to_string(),
+			Fixture {
+				status: FixtureStatus::Denied,
+				response: json!({"reason":"fixture"}),
+			},
+		);
+	}
+	validate_request(&input).unwrap();
+	assert!(
+		serde_json::from_value::<TestInput>(
+			json!({"expected_revision":5,"message":"message","unknown":true})
+		)
+		.is_err()
+	);
+	assert_eq!(
+		serde_json::to_value(FixtureStatus::Timeout).unwrap(),
+		"timeout"
+	);
+}
+
+#[rstest]
 #[case("draft")]
 #[case("revision")]
 #[case("status")]
@@ -138,6 +165,22 @@ fn conversation_continuation_is_fenced_to_the_exact_completed_session(#[case] mi
 }
 
 #[rstest]
+fn completed_conversation_is_returned_exactly_and_missing_payload_is_rejected() {
+	assert_eq!(
+		continued_conversation(previous(), &draft(), &selected(), None).unwrap(),
+		vec![json!({"role":"assistant","content":"completed response"})]
+	);
+	let mut prior = previous();
+	prior.conversation = None;
+	assert_eq!(
+		continued_conversation(prior, &draft(), &selected(), None),
+		Err(crate::Error::Conflict(
+			"previous test conversation is unavailable".into()
+		))
+	);
+}
+
+#[rstest]
 #[case(None, false)]
 #[case(Some(json!([])), false)]
 #[case(Some(json!({"outcome":"outcome_unknown"})), false)]
@@ -148,6 +191,46 @@ fn recovery_detects_any_durable_unknown_outcome(
 	#[case] unknown: bool,
 ) {
 	assert_eq!(has_unknown_call(&calls), unknown);
+}
+
+#[test]
+fn the_default_ceilings_are_the_largest_values_a_tenant_may_set() {
+	let ceilings = TestLimitCeilings::default();
+	ceilings.validate().unwrap();
+	let mut largest = limits();
+	largest.max_input_bytes = 1_000_000;
+	largest.max_steps = 64;
+	largest.max_duration_secs = 900;
+	largest.max_concurrent = 32;
+	largest.payload_days = 365;
+	largest.incident_evidence_days = 3650;
+	validate_limits(&largest).unwrap();
+	ceilings.permits(&largest).unwrap();
+}
+
+#[rstest]
+#[case::below_the_range(0)]
+#[case::above_the_range(33)]
+fn a_ceiling_outside_the_settable_range_is_refused(#[case] max_concurrent: i32) {
+	let ceilings = TestLimitCeilings {
+		max_concurrent,
+		..TestLimitCeilings::MAXIMA
+	};
+	assert!(ceilings.validate().is_err());
+}
+
+#[test]
+fn a_value_above_a_ceiling_is_refused_by_name() {
+	let ceilings = TestLimitCeilings {
+		max_steps: 4,
+		..TestLimitCeilings::MAXIMA
+	};
+	let mut value = limits();
+	value.max_steps = 5;
+	let error = ceilings.permits(&value).unwrap_err().to_string();
+	assert!(error.contains("max_steps"), "{error}");
+	value.max_steps = 4;
+	ceilings.permits(&value).unwrap();
 }
 
 #[test]

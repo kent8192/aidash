@@ -1,7 +1,7 @@
 //! Layer 1 property tests and contract invariants for `RunSlot` / `next` (ADR 0226 §4, ADR 0227 §1–2).
 use super::*;
 use crate::run_state::contracts::*;
-use crate::{ThinkingState, ToolCallState};
+use crate::{RunPhase, StateRequirements, ThinkingState, ToolCallState};
 use proptest::prelude::*;
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 use serde_json::json;
@@ -549,6 +549,23 @@ fn a_hand_back_keeps_the_cause_of_a_cancelled_run(
 	);
 }
 
+/// A seat that was parked with its team, or never started, keeps that state too.
+#[rstest::rstest]
+#[case::parked(json!({"reason":"task_wait","wake_at":now(),"cursor":3,"resume":{"phase":"TOOL_CALL","data":ToolCallState::default()}}), RunPhase::ToolCall)]
+#[case::never_asked(json!({"reason":"task_wait","wake_at":now(),"cursor":3,"resume":{"phase":"READY","data":{}}}), RunPhase::Ready)]
+#[case::backed_off(json!({"reason":"timer","wake_at":now(),"resume":{"phase":"TOOL_CALL","data":ToolCallState::default()}}), RunPhase::ToolCall)]
+#[case::dependencies(json!({"reason":"dependencies","wake_at":now(),"resume":{}}), RunPhase::Ready)]
+fn a_seat_settles_from_a_wait_for_others(
+	#[case] wait: serde_json::Value,
+	#[case] expected: RunPhase,
+) {
+	let state = RunState::Waiting(Box::new(serde_json::from_value(wait).unwrap()));
+	assert_eq!(
+		state.before_settle().unwrap().into_state().phase(),
+		expected
+	);
+}
+
 /// A call that waits for its approval is not an end of the Run.
 #[test]
 fn a_call_that_waits_for_approval_cannot_settle() {
@@ -754,6 +771,87 @@ fn resume_drops_only_the_released_wait_and_retains_live_resolvers() {
 }
 
 #[test]
+fn authority_pause_releases_its_diagnostic_before_the_next_worker_step() {
+	let mut delivery = initial_slot();
+	delivery.state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+		target: FailureTarget::Failed,
+		wake_at: now(),
+		last_delivery_error: Some("unreachable".into()),
+	}));
+	delivery.causes.wait(
+		WaitKind::Delivery,
+		"delivering failure",
+		Some(TransientError::Delivery),
+	);
+	delivery.causes.terminal_cause = Some(TerminalCause::new(TerminalKind::CouldNot));
+	let mut retry = initial_slot();
+	retry.recovery.retry = Some(RetryState {
+		count: 3,
+		at: now(),
+		waits: 1,
+	});
+	retry.causes.wait(
+		WaitKind::Provider,
+		"backoff",
+		Some(TransientError::ProviderThrottle),
+	);
+	let mut timer = initial_slot();
+	timer.state = RunState::Waiting(Box::new(WaitingState::Timer {
+		wake_at: now(),
+		resume: ResumeState::Ready(Default::default()),
+	}));
+	timer.causes.wait(WaitKind::Service, "timer", None);
+	for original in [delivery, retry, timer] {
+		let paused = next(
+			original.clone(),
+			RunEvent::Observed(StepObservation::PauseRequested {
+				kind: intervention::Kind::AuthorityPause,
+				event_kind: RunEventKind::AuthorizationBlocked,
+				source: ControlSource::System,
+				detail: "authority withdrawn".into(),
+				identity_refresh_scheduled: false,
+				account_suspension_epoch: None,
+				semantic_reason: None,
+				context_reason: None,
+			}),
+			now(),
+		)
+		.unwrap()
+		.slot;
+		assert_eq!(paused.causes.wait_detail(), Some("authority withdrawn"));
+		let resumed = next(
+			paused,
+			RunEvent::ControlApplied {
+				action: RunControlAction::Resume,
+				source: ControlSource::Tenant,
+				detail: None,
+			},
+			now(),
+		)
+		.unwrap()
+		.slot;
+		assert_eq!(resumed.control, RunControl::Active);
+		assert_eq!(
+			resumed.causes.current_wait.unwrap().kind,
+			original.causes.current_wait.unwrap().kind
+		);
+		assert_eq!(
+			resumed.causes.last_transient_error,
+			original.causes.last_transient_error
+		);
+		assert_eq!(
+			resumed.causes.terminal_cause,
+			original.causes.terminal_cause
+		);
+		assert_eq!(
+			json!(resumed.recovery.retry),
+			json!(original.recovery.retry)
+		);
+		assert_eq!(json!(resumed.state), json!(original.state));
+	}
+}
+
+#[test]
 fn a_second_pause_cannot_turn_a_system_diagnostic_into_an_answer_wait() {
 	let mut slot = initial_slot();
 	slot.state = RunState::Waiting(Box::new(WaitingState::Human {
@@ -879,6 +977,49 @@ fn a_step_save_never_pauses_a_run_without_an_owner() {
 		assert_eq!(saved.slot.control, RunControl::Paused, "{kind}");
 		assert_eq!(saved.slot.active_intervention, Some(owner), "{kind}");
 	}
+}
+
+#[test]
+fn event_names_format_one_way_without_duplicating_settle_stint_end() {
+	assert_eq!(RunEventKind::ModelCompleted.as_str(), "model.completed");
+	assert_eq!(
+		RunEventKind::RepeatPaused.as_str(),
+		"execution.repeat_paused"
+	);
+	assert_eq!(
+		RunEventKind::SettleWaiting.as_str(),
+		"execution.settle_waiting"
+	);
+	assert_eq!(
+		RunEventKind::ConductorRequestsStalled.as_str(),
+		"execution.conductor_requests_stalled"
+	);
+	assert_eq!(
+		RunEventKind::WaitingForConductor.as_str(),
+		"execution.waiting_for_conductor"
+	);
+	assert_eq!(
+		RunEventKind::ConductorWaitRefused.as_str(),
+		"execution.conductor_wait_refused"
+	);
+	assert_eq!(
+		RunEventKind::FailureDeferredForConnection.as_str(),
+		"execution.failure_deferred_for_connection"
+	);
+	let settle = WaitingState::Settle {
+		request_id: Uuid::new_v4(),
+		resume: ResumeState::Ready(Default::default()),
+	};
+	assert!(!settle.ends_stint());
+	assert_eq!(settle.reason(), "settle");
+	assert_eq!(
+		StateRequirements::of(
+			&RunState::Waiting(Box::new(settle)),
+			&RecoveryState::default()
+		)
+		.names(),
+		&["settle_wait"]
+	);
 }
 
 fn task_wait_causes() -> Vec<TaskWaitCause> {
@@ -1022,6 +1163,40 @@ fn entering_a_task_wait_matches_assigning_it_and_saving_its_event() {
 }
 
 #[test]
+fn a_task_plan_wait_records_its_team_tasks() {
+	let wait_tasks = vec![Uuid::from_u128(7)];
+	let entered = next(
+		thinking_slot(),
+		RunEvent::EnterTaskWait(TaskWaitEntry {
+			wake_at: now(),
+			cursor: 0,
+			resume: ResumeState::Thinking(ThinkingState::default()),
+			cause: TaskWaitCause::TaskPlanRunning {
+				wait_tasks: wait_tasks.clone(),
+			},
+		}),
+		now(),
+	)
+	.unwrap();
+	assert!(entered.slot.recovery.team_wait);
+	assert_eq!(entered.slot.recovery.team_tasks, wait_tasks);
+	// Other causes leave the team wait as the harness installed it.
+	let entered = next(
+		thinking_slot(),
+		RunEvent::EnterTaskWait(TaskWaitEntry {
+			wake_at: now(),
+			cursor: 0,
+			resume: ResumeState::Thinking(ThinkingState::default()),
+			cause: TaskWaitCause::ThreadActivity,
+		}),
+		now(),
+	)
+	.unwrap();
+	assert!(!entered.slot.recovery.team_wait);
+	assert!(entered.slot.recovery.team_tasks.is_empty());
+}
+
+#[test]
 fn an_ended_run_never_enters_a_task_wait() {
 	let mut slot = thinking_slot();
 	slot.state = RunState::Completed(TerminalState {});
@@ -1037,5 +1212,50 @@ fn an_ended_run_never_enters_a_task_wait() {
 			now(),
 		)
 		.is_err()
+	);
+}
+
+#[test]
+fn conductor_requests_stalled_step_saved_opens_intervention_and_pauses() {
+	let detail = "Conductor Requests still need a decision: creq-1.".to_owned();
+	let observed = next(
+		thinking_slot(),
+		RunEvent::Observed(StepObservation::ConductorRequestsUnresolved {
+			detail: detail.clone(),
+		}),
+		now(),
+	)
+	.unwrap();
+	// Mirror save_run_fenced: RunSlot::from_run does not carry active_intervention.
+	let mut reloaded = observed.slot;
+	reloaded.active_intervention = None;
+	let saved = next(
+		reloaded,
+		RunEvent::StepSaved {
+			kind: RunEventKind::ConductorRequestsStalled,
+		},
+		now(),
+	)
+	.unwrap();
+	assert_eq!(saved.slot.control, RunControl::Paused);
+	assert_eq!(saved.slot.control_source, ControlSource::System);
+	assert_eq!(
+		saved.slot.active_intervention,
+		Some(intervention::Kind::ConductorRequestsUnresolved)
+	);
+	assert_eq!(
+		saved.effects.control,
+		ControlEffect::Change {
+			to: RunControl::Paused,
+			source: ControlSource::System,
+			require_active: true,
+		}
+	);
+	assert_eq!(
+		saved.effects.intervention,
+		InterventionEffect::Open {
+			kind: intervention::Kind::ConductorRequestsUnresolved,
+			detail,
+		}
 	);
 }

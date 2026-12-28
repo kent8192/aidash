@@ -31,3 +31,15 @@ class RouteTests(unittest.TestCase):
                     self.assertEqual(self.rows, before)
                     self.rows[index] = item
 
+    def test_unavailable_models_block_their_roles(self):
+        self.models["models"].pop()
+        with self.assertRaisesRegex(ValueError, "skill"):
+            self.verify()
+        self.models["models"].clear()
+        with self.assertRaisesRegex(ValueError, "ocr"):
+            self.verify()
+
+    def test_a_pinned_registry_version_cannot_select_two_provider_models(self):
+        self.routes["conductor"] = "reader@1=writer"
+        with self.assertRaisesRegex(ValueError, "conductor"):
+            self.verify()

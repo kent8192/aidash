@@ -1672,3 +1672,21 @@ async fn acknowledge(
 	}
 	Ok(())
 }
+
+#[test]
+fn runner_accepts_external_job() {
+	let cases: Value = serde_json::from_str(include_str!(concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/../../runner/fixtures/runner-responses.json"
+	)))
+	.unwrap();
+	let case = cases
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|v| v["scenario"] == "external_agent_job")
+		.unwrap();
+	let observation: Observation = serde_json::from_str(case["wire"].as_str().unwrap()).unwrap();
+	assert!(matches!(observation.state, State::Accepted));
+	assert_eq!(observation.operation_id, Some(Uuid::from_u128(14)));
+}

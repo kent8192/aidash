@@ -237,6 +237,40 @@ async fn id_tokens_must_name_this_client_and_nonce() {
 	}
 }
 
+/// Unreadable signing keys are a retryable outage, not a rejected
+/// authorization.
+#[tokio::test]
+async fn unavailable_signing_keys_are_not_an_authentication_failure() {
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url = format!("http://{}", listener.local_addr().unwrap());
+	let discovery = json!({
+		"issuer": ISSUER,
+		"token_endpoint": format!("{url}/oauth/token"),
+		"jwks_uri": format!("{url}/jwks"),
+		"revocation_endpoint": format!("{url}/oauth/revoke"),
+	});
+	let app = Router::new()
+		.route(
+			"/.well-known/openid-configuration",
+			get(move || async move { Json(discovery) }),
+		)
+		.route("/jwks", get(|| async { StatusCode::SERVICE_UNAVAILABLE }));
+	let _server = Server(tokio::spawn(async move {
+		axum::serve(listener, app).await.unwrap();
+	}));
+	let authorization = ChatgptAuthorization::at(
+		reqwest::Client::new(),
+		format!("{url}/.well-known/openid-configuration"),
+		format!("{url}/v1"),
+	);
+	let token = id_token(claims("oaiapp_1", "nonce-1"), "fixture");
+	let error = authorization
+		.verify_id_token(&token, "oaiapp_1", "nonce-1")
+		.await
+		.unwrap_err();
+	assert!(matches!(error, Error::Upstream(_)), "{error:?}");
+}
+
 #[tokio::test]
 async fn refreshes_keep_the_grant_and_classify_rejections() {
 	let (authorization, seen, _server) = fake(
@@ -281,6 +315,39 @@ async fn refreshes_keep_the_grant_and_classify_rejections() {
 			);
 		}
 	}
+}
+
+#[tokio::test]
+async fn revocations_send_the_refresh_token_and_client() {
+	let (authorization, seen, _server) = fake(
+		(StatusCode::OK, tokens(domain::SCOPES)),
+		StatusCode::OK,
+		ok_models(),
+	)
+	.await;
+	authorization
+		.revoke("oaiapp_1", &"refresh-1".to_owned().into())
+		.await
+		.unwrap();
+	let form = seen.lock().unwrap().revocations[0].clone();
+	assert_eq!(form["token"], "refresh-1");
+	assert_eq!(form["token_type_hint"], "refresh_token");
+	assert_eq!(form["client_id"], "oaiapp_1");
+
+	let (authorization, seen, _server) = fake(
+		(StatusCode::OK, tokens(domain::SCOPES)),
+		StatusCode::SERVICE_UNAVAILABLE,
+		ok_models(),
+	)
+	.await;
+	assert!(
+		authorization
+			.revoke("oaiapp_1", &"refresh-1".to_owned().into())
+			.await
+			.is_err()
+	);
+	// Transient failures are retried before giving up.
+	assert_eq!(seen.lock().unwrap().revocations.len(), 3);
 }
 
 #[tokio::test]
@@ -337,6 +404,42 @@ async fn model_lists_require_reported_output_and_default_missing_context() {
 			},
 		]
 	);
+}
+
+#[tokio::test]
+async fn model_list_rejections_use_the_plan_error_table() {
+	let (authorization, _, _server) = fake(
+		(StatusCode::OK, tokens(domain::SCOPES)),
+		StatusCode::OK,
+		(
+			StatusCode::FORBIDDEN,
+			json!({"error":{"code":"subscription_sharing_user_not_eligible","message":"canary"}}),
+		),
+	)
+	.await;
+	let error = authorization
+		.models(&"access-1".to_owned().into())
+		.await
+		.unwrap_err();
+	assert!(matches!(error, Error::Plan(domain::Failure::Ineligible)));
+}
+
+/// `earliest_refresh_at` has no documented format: epoch seconds and RFC 3339
+/// are read, and anything else is ignored rather than failing the tokens.
+#[test]
+fn earliest_refresh_times_are_read_leniently() {
+	let at = DateTime::from_timestamp(1_790_000_000, 0);
+	assert_eq!(instant(&json!(1_790_000_000)), at);
+	assert_eq!(instant(&json!("1790000000")), at);
+	assert_eq!(instant(&json!("2026-09-21T14:13:20Z")), at);
+	assert_eq!(instant(&json!("soon")), None);
+	assert_eq!(instant(&json!(null)), None);
+	let tokens: Tokens = serde_json::from_value(json!({
+		"access_token":"a","refresh_token":"r","expires_in":3600,
+		"earliest_refresh_at":1_790_000_000
+	}))
+	.unwrap();
+	assert_eq!(tokens.into_issued().unwrap().earliest_refresh_at, at);
 }
 
 /// A malformed successful refresh response can follow upstream rotation.
@@ -413,4 +516,44 @@ fn empty_picker_distinguishes_missing_limits_from_hidden_and_invalid_models() {
 			invalid_output_limit: 2,
 		}
 	);
+}
+
+#[tokio::test]
+async fn empty_plan_catalog_reports_field_presence_without_model_or_account_data() {
+	let (authorization, _, _server) = fake(
+		(StatusCode::OK, tokens(domain::SCOPES)),
+		StatusCode::OK,
+		(
+			StatusCode::OK,
+			json!({"models":[
+				{"slug":"private-no-limit","visibility":"list"},
+				{"slug":"private-null","visibility":"list","max_output_tokens":null},
+				{"slug":"private-zero","visibility":"list","max_output_tokens":0},
+				{"slug":"private-hidden","visibility":"hide"}
+			]}),
+		),
+	)
+	.await;
+	let log = tempfile::NamedTempFile::new().unwrap();
+	let subscriber = tracing_subscriber::fmt()
+		.with_ansi(false)
+		.with_max_level(tracing::Level::WARN)
+		.with_writer(log.reopen().unwrap())
+		.finish();
+	let _guard = tracing::subscriber::set_default(subscriber);
+	let models = authorization
+		.models(&"private-access".to_owned().into())
+		.await
+		.unwrap();
+	assert!(models.is_empty());
+	let warning = std::fs::read_to_string(log.path()).unwrap();
+	for count in [
+		"received=4",
+		"hidden=1",
+		"missing_output_limit=1",
+		"invalid_output_limit=2",
+	] {
+		assert!(warning.contains(count), "missing {count}");
+	}
+	assert!(!warning.contains("private-"));
 }

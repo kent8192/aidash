@@ -73,6 +73,28 @@ export default {
     )
 
 
+class PolicyAndCommandTests(unittest.TestCase):
+    def test_deno_command_uses_hardened_defaults(self) -> None:
+        cmd, env = supervisor.build_deno_command(
+            deno_bin="deno",
+            host_ts=pathlib.Path("/opt/aidash/app_pod/host.ts"),
+            pkg_dir=pathlib.Path("/app/pkg"),
+            sock_path=pathlib.Path("/tmp/pod/app.sock"),
+        )
+        self.assertIn("--no-prompt", cmd)
+        self.assertIn("--cached-only", cmd)
+        self.assertIn("--allow-net=api.aidash.internal,unix:/tmp/pod/app.sock", cmd)
+        self.assertIn("--allow-read=/app/pkg,/tmp/pod/app.sock", cmd)
+        self.assertIn("--allow-write=/tmp/pod/app.sock", cmd)
+        self.assertFalse(any(arg.startswith("--allow-env") for arg in cmd))
+        self.assertFalse(any(arg.startswith("--allow-run") for arg in cmd))
+        self.assertNotIn("AIDASH_API_URL", env)
+
+    def test_api_url_rejects_external_host(self) -> None:
+        with self.assertRaises(supervisor.PodValidationError) as ctx:
+            supervisor.api_net_allowlist("https://evil.example.com/")
+        self.assertEqual(ctx.exception.code, "invalid_api_url")
+
 
 class SupervisorHttpTests(unittest.TestCase):
     def _start_server(self, pkg: pathlib.Path, *, start_deno: bool = False):
@@ -90,6 +112,23 @@ class SupervisorHttpTests(unittest.TestCase):
         server.server_close()
         thread.join(timeout=2.0)
         runtime.stop()
+
+    def test_health_reports_starting_when_deno_not_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = pathlib.Path(tmp)
+            _write_test_app_pkg(pkg)
+            runtime, server, port, thread = self._start_server(pkg, start_deno=False)
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/_health")
+                resp = conn.getresponse()
+                data = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual(resp.status, 503)
+                self.assertEqual(data["status"], "starting")
+                self.assertFalse(data["deno_ready"])
+            finally:
+                self._stop_server(runtime, server, thread)
 
     def test_deno_proxy_forwards_token_and_strips_response_headers(self) -> None:
         if shutil.which("deno") is None:

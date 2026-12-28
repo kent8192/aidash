@@ -370,6 +370,27 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn byte_rejections_plan_the_smallest_nonempty_human_prefix() {
+		for cause in [
+			InputRejection::BrokerRequestBodyTooLarge,
+			InputRejection::ProviderInputTooLarge,
+		] {
+			assert_eq!(cause.human_retry_count(8), 1);
+			assert_eq!(cause.human_retry_count(0), 0);
+		}
+		assert_eq!(InputRejection::ContextOverflow.human_retry_count(8), 4);
+	}
+
+	#[test]
+	fn legacy_recovery_does_not_shrink_later_requests() {
+		let state: RecoveryState = serde_json::from_str(
+			r#"{"window_permille":562,"overflow_attempts":2,"overflow_request_tokens":900}"#,
+		)
+		.unwrap();
+		assert!(state.is_initial());
+	}
+
+	#[test]
 	fn a_shorter_human_prefix_is_a_reduction_but_the_same_prefix_is_not() {
 		let previous = InputShape {
 			projection: "both".into(),

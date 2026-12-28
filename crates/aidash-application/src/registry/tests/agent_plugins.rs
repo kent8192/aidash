@@ -61,6 +61,25 @@ async fn an_agent_registers_with_the_plugin_copies_it_takes_in(validation: Defin
 
 #[rstest]
 #[tokio::test]
+async fn registration_refuses_a_missing_copy_before_any_write(validation: DefinitionValidation) {
+	let mut scope = scope_with_core();
+	let plugin = stored_plugin("acme-tools", &[("lint", "Lint it.")]);
+
+	let error = register_definition(
+		&mut scope,
+		&validation,
+		&agent_taking_in(&plugin, Value::Null),
+		HOME,
+	)
+	.await
+	.unwrap_err();
+
+	assert_eq!(error.to_string(), "AGENT_PLUGIN_MISSING: acme-tools");
+	assert!(!scope.trace.contains(&"insert".to_owned()));
+}
+
+#[rstest]
+#[tokio::test]
 async fn registration_refuses_a_copy_that_differs_from_the_definition(
 	validation: DefinitionValidation,
 ) {
@@ -81,4 +100,28 @@ async fn registration_refuses_a_copy_that_differs_from_the_definition(
 
 	assert!(matches!(error, Error::Conflict(_)), "{error:?}");
 	assert!(!scope.trace.contains(&"insert".to_owned()));
+}
+
+#[rstest]
+#[case::small(100)]
+#[case::large(4000)]
+#[tokio::test]
+async fn deferred_registration_admits_plugin_skills_without_skill_byte_caps(
+	validation: DefinitionValidation,
+	#[case] body: usize,
+) {
+	let mut scope = scope_with_core();
+	let plugin = stored_plugin("acme-tools", &[("lint", &"y".repeat(body))]);
+	store(&mut scope, &plugin);
+	let exposure = json!({"version": "deferred@1"});
+
+	let result = register_definition(
+		&mut scope,
+		&validation,
+		&agent_taking_in(&plugin, exposure),
+		HOME,
+	)
+	.await;
+
+	assert!(result.is_ok(), "{result:?}");
 }

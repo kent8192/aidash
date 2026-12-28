@@ -61,6 +61,25 @@ fn deferred() -> Option<Value> {
 }
 
 #[rstest]
+fn deferred_registration_rejects_omitted_exposure_and_counts_unloaded_skills_out() {
+	let mut legacy = snapshot(None, 10, 20_000, 200_000);
+	crate::test_support::omit_exposure(&mut legacy);
+	let retired = validation()
+		.bound_prompt_headroom(&legacy, &Value::Null)
+		.unwrap_err();
+	assert!(matches!(retired, Error::ExposureRetired(_)), "{retired}");
+	let headroom = validation()
+		.bound_prompt_headroom(&snapshot(deferred(), 10, 20_000, 200_000), &Value::Null)
+		.unwrap();
+	let eager = validation()
+		.bound_prompt_headroom(&snapshot(deferred(), 10, 20_000, 200_000), &Value::Null)
+		.unwrap();
+	// Deferred registration counts only Mandatory, Eager, and the initial index,
+	// leaving the unloaded 20 KB Skill out of initial prompt headroom (ADR 0272).
+	assert_eq!(headroom, eager);
+}
+
+#[rstest]
 fn initial_exposure_over_the_planning_window_leaves_no_optional_quota() {
 	let remaining = validation()
 		.bound_prompt_headroom(&snapshot(deferred(), 40_000, 10, 30_000), &Value::Null)
@@ -88,6 +107,21 @@ mod endpoints {
 
 	fn refusal(result: Result<()>) -> String {
 		result.unwrap_err().to_string()
+	}
+
+	#[rstest]
+	fn a_tool_endpoint_at_a_public_https_address_is_accepted(
+		#[values(http, mcp)] transport: fn(&str) -> Value,
+	) {
+		for endpoint in [
+			"https://tools.example.com/rpc",
+			"https://tools.example.com:8443/rpc",
+			"https://8.8.8.8/rpc",
+		] {
+			validation()
+				.validate_tool(&transport(endpoint))
+				.unwrap_or_else(|error| panic!("{endpoint}: {error}"));
+		}
 	}
 
 	#[rstest]
@@ -162,6 +196,13 @@ mod endpoints {
 	}
 
 	#[rstest]
+	fn native_tools_have_no_endpoint_to_check() {
+		validation()
+			.validate_tool(&json!({"transport": "native", "operation": "echo"}))
+			.unwrap();
+	}
+
+	#[rstest]
 	fn registration_refuses_a_tool_definition_with_a_private_endpoint() {
 		let mut tool = crate::test_support::http_tool(NODE, "private-tool", "private_tool");
 		tool.config["transport"]["endpoint"] = json!("http://10.1.2.3/rpc");
@@ -182,6 +223,19 @@ mod endpoints {
 		let mut agent = crate::test_support::agent("agent");
 		agent.config["agent_plugins"] = json!([reference]);
 		agent
+	}
+
+	#[rstest]
+	fn an_agent_takes_in_the_remote_servers_of_a_plugin_at_public_addresses() {
+		validation()
+			.validate_in(&crate::test_support::agent("agent"), true)
+			.unwrap();
+		validation()
+			.validate_in(
+				&agent_with_server("search", "https://search.example.com/mcp?v=1"),
+				true,
+			)
+			.unwrap();
 	}
 
 	#[rstest]
@@ -252,6 +306,14 @@ mod endpoints {
 				"{message}"
 			);
 		}
+	}
+
+	#[rstest]
+	fn a_permitted_origin_admits_a_plugin_server_at_a_private_address() {
+		let agent = agent_with_server("private", "http://127.0.0.1:8080/mcp");
+		permitting(&["http://127.0.0.1:8080"])
+			.validate_in(&agent, true)
+			.unwrap();
 	}
 }
 

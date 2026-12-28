@@ -1149,6 +1149,45 @@ mod tests {
 		);
 		assert_eq!(body(&[1, 2], undone()), "- [Recorded, 1 independent] f2\n");
 	}
+	#[test]
+	fn counter_evidence_follows_the_confirmed_wording_and_keeps_it() {
+		let (amendment_id, refs) = (Uuid::from_u128(7), source());
+		let page = Signal {
+			confirmed: vec![Direction {
+				id: amendment_id,
+				section: "rule".into(),
+				confirmed_on: "2026-12-19".into(),
+				wording: "Sign off".into(),
+				applicability: "production".into(),
+				sources: source(),
+				text_sources: source(),
+			}],
+			counter_evidence: vec![ActiveCounterEvidence {
+				amendment_id,
+				fact_id: Uuid::from_u128(1),
+				reason_code: ReasonCode::VerifiedConflict,
+				stage: 2,
+				confidence_millionths: 900_000,
+				sources: refs.clone(),
+			}],
+			..Default::default()
+		}
+		.consolidate()
+		.pop()
+		.unwrap();
+		assert_eq!(
+			page.body,
+			format!(
+				"[Verified] Applies when: production\n{}\n- [Contradicted counter-evidence, stage \
+				 2, reason verified_conflict, fact {}]\n",
+				block("rule", "Sign off"),
+				Uuid::from_u128(1)
+			)
+		);
+		assert!(page.contradiction);
+		assert_eq!(page.verification(), Verification::Verified);
+		assert!(page.sources.is_superset(&refs));
+	}
 
 	#[test]
 	fn index_rows_keep_one_link_and_only_the_host_label() {

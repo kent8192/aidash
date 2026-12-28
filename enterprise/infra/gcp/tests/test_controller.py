@@ -65,6 +65,24 @@ def unseal(identity):
     return [("scale", identity, "server", 1), ("scale", identity, "worker", 1), ("admission", identity, "open")]
 
 
+class ConfigurationTests(unittest.TestCase):
+    def test_existing_lifecycle_config_does_not_require_byok(self):
+        config = dict.fromkeys(
+            ("project_id", "state_bucket", "release_bucket", "cloudflare_zone_id",
+             "deploy_service_account", "repository", "develop_branch"),
+            "fixture",
+        )
+        config["domain"] = "aidash.run"
+        with TemporaryDirectory() as directory, patch.object(
+            controller, "CONFIG", Path(directory) / "absent.json"
+        ):
+            for byok in [None, "aidash-byok-fixture"]:
+                value = dict(config)
+                if byok is not None:
+                    value["byok_project_id"] = byok
+                with patch.dict(os.environ, {"AIDASH_GCP_CONFIG": json.dumps(value)}):
+                    self.assertEqual(controller.load_config(), value)
+
 
 class ProductionSourceTests(unittest.TestCase):
     def verify(self, trusted_sha):
@@ -355,6 +373,19 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         self.assertFalse(self.cloud.managed["develop"]["running"])
         self.assertFalse(self.deployed("develop"))
 
+    def test_partial_start_preserves_another_running_environment(self):
+        self.request()
+        self.reconcile()
+        tokens = self.kube.secret("aidash-test", "aidash-identity")
+        with self.partial_start():
+            self.reconcile()
+        self.assertEqual(self.store.state["environments"]["develop"]["status"], "ready")
+        self.assertEqual(self.store.state["environments"]["test"]["status"], "ready")
+        self.assertTrue(self.cloud.managed["test"]["running"])
+        self.assertTrue(self.cloud.managed["test"]["published"])
+        self.assertEqual(self.kube.secret("aidash-test", "aidash-identity"), tokens)
+        self.assertEqual(self.calls.count(("migrate", "test")), 1)
+
     def test_newer_stop_fences_a_partially_applied_start(self):
         partial = self.partial_start()
         self.request("develop", action="stop", source_ref="develop/0.1.0")
@@ -364,6 +395,15 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         self.assertEqual(entry["status"], "stopped")
         self.assertFalse(entry["start_pending"])
         self.assertFalse(self.cloud.managed["develop"]["running"])
+        self.assertFalse(self.deployed("develop"))
+
+    def test_newer_destroy_fences_a_partially_applied_start(self):
+        partial = self.partial_start()
+        self.request("develop", action="destroy", source_ref="develop/0.1.0")
+        with partial:
+            self.reconcile()
+        self.assertEqual(self.store.state["environments"]["develop"]["status"], "destroyed")
+        self.assertNotIn("develop", self.cloud.managed)
         self.assertFalse(self.deployed("develop"))
 
     def test_create_installs_dependencies_migrates_with_writers_stopped_then_publishes(self):
@@ -553,6 +593,61 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
             self.reconcile()
         return brokers
 
+    def test_blocked_multi_environment_broker_change_restores_sealed_environments(self):
+        brokers = self.broker_pair()
+        for busy in brokers:
+            with self.subTest(busy=busy):
+                self.config["credential_brokers"] = brokers
+                self.reconcile()
+                self.config["credential_brokers"] = {}
+                self.cloud.plans.clear()
+                self.calls.clear()
+                self.busy = {busy}
+                self.reconcile()
+                self.busy = False
+                self.assertEqual(self.cloud.plans, [])
+                self.assertEqual(self.cloud.brokers, brokers)
+                idle = next(identity for identity in brokers if identity != busy)
+                expected = []
+                for identity in ["develop", "test"]:
+                    expected += seal(identity) + (unseal(identity) if identity == busy else [])
+                self.assertEqual(self.calls, expected + unseal(idle))
+                self.assertEqual(self.store.state["environments"][busy]["status"], "waiting_for_active_work")
+
+    def test_broker_preflight_failure_restores_prior_seals(self):
+        brokers = self.broker_pair()
+        self.config["credential_brokers"] = {}
+        self.cloud.plans.clear()
+        self.calls.clear()
+        self.kube.fail(("observe", "test"), RuntimeError("seal unavailable"))
+        with self.assertRaisesRegex(RuntimeError, "seal unavailable"):
+            self.reconcile()
+        self.assertEqual(self.calls, seal("develop") + seal("test")[:-1] + unseal("test") + unseal("develop"))
+        self.assertEqual(self.cloud.plans, [])
+        self.assertEqual(self.cloud.brokers, brokers)
+
+    def test_broker_apply_failure_restores_all_presealed_environments_and_can_retry(self):
+        brokers = self.broker_pair()
+        for desired in [{key: dict(value, enabled=False) for key, value in brokers.items()}, {}, {key: dict(value, image="rotated") for key, value in brokers.items()}]:
+            with self.subTest(desired=desired):
+                self.config["credential_brokers"] = brokers
+                self.reconcile()
+                self.config["credential_brokers"] = desired
+                self.calls.clear()
+                managed = deepcopy(self.cloud.managed)
+                def failed_apply(*args, **kwargs):
+                    self.calls.append(("apply", "all"))
+                    raise RuntimeError("plan/apply unavailable")
+                with patch.object(self.cloud, "apply", side_effect=failed_apply), self.assertRaisesRegex(RuntimeError, "plan/apply unavailable"):
+                    self.reconcile()
+                self.assertEqual(self.calls, seal("develop") + seal("test") + [("apply", "all")] + unseal("develop") + unseal("test"))
+                self.assertEqual(self.cloud.managed, managed)
+                self.assertEqual(self.cloud.brokers, brokers)
+                self.calls.clear()
+                self.reconcile()
+                self.assertEqual(self.cloud.brokers, desired)
+                self.assertFalse(any(self.deployed(identity) or self.stopped(identity) for identity in brokers))
+
     def test_failed_broker_apply_restoration_still_attempts_every_environment(self):
         self.broker_pair()
         self.config["credential_brokers"] = {}
@@ -591,6 +686,19 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
                 self.assertEqual(self.calls, expected)
                 self.assertEqual(self.cloud.brokers, brokers)
                 self.assertFalse(self.store.locked)
+
+    def test_broker_restoration_attempts_every_environment_after_failure_or_deadline(self):
+        terraform = type("Fixture", (), {"cluster": lambda _: self.kube})()
+        for error in [RuntimeError("unseal unavailable"), controller.OperationDeadline("fixture cleanup deadline")]:
+            with self.subTest(error=type(error).__name__):
+                attempts = []
+                def restore(cluster, identity, error=error, attempts=attempts):
+                    attempts.append(identity)
+                    if identity == "develop":
+                        raise error
+                with patch.object(controller.kube, "unseal", side_effect=restore), self.assertRaisesRegex(RuntimeError, "admission restoration failed"):
+                    controller.restore_broker_admission(terraform, {"develop", "test"})
+                self.assertEqual(attempts, ["develop", "test"])
 
     def test_byok_retirement_freezes_writers_without_starting_a_stopped_environment(self):
         for running in [True, False]:
@@ -641,6 +749,36 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         self.retirement_failure = False
         self.reconcile(byok=True)
         self.assertNotIn("test", self.cloud.managed)
+
+    def test_partial_byok_retirement_still_cleans_without_a_managed_environment(self):
+        self.request()
+        self.reconcile()
+        self.request(action="destroy")
+        del self.cloud.managed["test"]
+        self.calls.clear()
+        self.reconcile(byok=True)
+        self.assertEqual(self.calls, [("retire_secrets", "test")])
+        self.assertEqual(self.store.state["environments"]["test"]["status"], "destroyed")
+
+    def test_node_pool_starts_only_with_an_explicit_start_authorization(self):
+        self.request()
+        self.reconcile()
+        self.request(action="resume")
+        self.reconcile()
+        self.assertFalse(self.store.state["environments"]["test"]["start_pending"])
+        self.request(action="stop")
+        self.reconcile()
+        entry = self.store.state["environments"]["test"]
+        # A running intent without a pending start (e.g. a stale retry) never starts the pool.
+        entry.update(desired="running", sha="b" * 40, release={"source_sha": "b" * 40, "trusted_sha": TRUSTED, "images": deepcopy(IMAGES)})
+        self.cloud.plans.clear()
+        self.calls.clear()
+        self.reconcile()
+        self.assertEqual(self.store.state["environments"]["test"]["status"], "interrupted")
+        self.assertEqual(self.store.state["environments"]["test"]["desired"], "stopped")
+        self.assertEqual(self.cloud.plans, [])
+        self.assertFalse(self.cloud.managed["test"]["running"])
+        self.assertFalse(self.deployed("test"))
 
     def test_provider_descriptor_change_waits_for_work_then_reloads_once_without_restarting(self):
         self.request()
@@ -906,6 +1044,38 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
                 controller.reconcile(config, self.store)
             self.assertTrue(entry()["gcip_pending"])
 
+    def test_deployment_apply_that_first_outputs_tenant_mfa_enforces_it_before_unsealing(self):
+        self.request()
+        self.reconcile()
+        config = dict(CONFIG, gcip_tenants={"company": {"tenant": "acme"}})
+        # Terraform state written before tenant MFA existed has no `mfa` output.
+        self.cloud.gcip = {"project_id": "aidash-fixture", "tenant_ids": ["pool"], "tenant_bindings": {"pool": "acme"}}
+
+        def mfa(output):
+            self.calls.append(("mfa", output["runtime_secret"], "mfa" in output["gcip"]))
+            return iter(())
+
+        original = self.cloud.apply
+
+        def apply(managed, **kwargs):
+            original(managed, **kwargs)
+            self.cloud.gcip["mfa"] = {"pool": {"state": "disabled", "totp_adjacent_intervals": 5}}
+
+        with (
+            patch.object(controller, "reconcile_mfa", mfa),
+            patch.object(controller, "reconcile_environment"),
+            patch.dict(os.environ, {"AIDASH_GCIP_IDP_SECRETS": "{}"}),
+        ):
+            controller.reconcile(config, self.store)
+            self.request(action="up", sha="b" * 40)
+            self.calls.clear()
+            with patch.object(self.cloud, "apply", apply):
+                controller.reconcile(config, self.store)
+        # Output-only MFA changes fence nothing, so the deployment enforces it itself.
+        self.assertEqual(self.calls[0], ("mfa", "test", False))
+        self.assertLess(self.calls.index(("mfa", "test", True)), self.calls.index(("admission", "test", "open")))
+        self.assertEqual(self.store.state["environments"]["test"]["status"], "ready")
+
     def test_mfa_only_change_applies_and_refreshes_the_runtime_without_fencing(self):
         self.request()
         self.reconcile()
@@ -965,11 +1135,46 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
                     self.assertEqual(published, [])
                     self.assertFalse(any(call[0] == "helm" for call in self.calls))
 
+    def test_gcip_change_fences_a_running_unpublished_failed_deployment(self):
+        self.request()
+        self.reconcile()
+        self.cloud.managed["test"].update(published=False, address=None)
+        entry = self.store.state["environments"]["test"]
+        entry["failed_deployment_generation"] = entry["generation"]
+        self.calls.clear()
+        original = self.cloud.apply
+
+        def apply(*args, **kwargs):
+            self.assertIn(("scale", "test", "runner", 0), self.calls)
+            original(*args, **kwargs)
+
+        with patch.object(self.cloud, "apply", apply):
+            controller.reconcile(dict(CONFIG, gcip_tenants={"company": {"tenant": "new"}}), self.store)
+        self.assertNotIn(("admission", "test", "open"), self.calls)
+        self.assertFalse(self.cloud.managed["test"]["published"])
+
+    def test_unrelated_apply_refreshes_generated_gcip_id_drift(self):
+        self.exercise_gcip_output_drift(
+            [{"type": "google_identity_platform_tenant", "change": {"actions": ["delete", "create"]}}], {}
+        )
+
     def test_output_only_gcip_id_drift_is_fenced_before_apply(self):
         self.exercise_gcip_output_drift([], {"environments": {
             "before": {"test": {"gcip": {"tenant_ids": ["old-pool"], "tenant_bindings": {"old-pool": "acme"}}}},
             "after": {"test": {"gcip": {"tenant_ids": ["new-pool"], "tenant_bindings": {"new-pool": "acme"}}}},
         }})
+
+    def test_first_gcip_creation_does_not_query_outputs_before_apply(self):
+        self.request()
+        original = self.cloud.outputs
+
+        def outputs():
+            self.assertTrue(self.cloud.managed, "no environments output exists before the first apply")
+            return original()
+
+        with patch.object(self.cloud, "outputs", outputs):
+            controller.reconcile(dict(CONFIG, gcip_tenants={"company": {"tenant": "acme"}}), self.store)
+        self.assertEqual(self.store.state["environments"]["test"]["status"], "ready")
 
     def exercise_gcip_output_drift(self, resource_changes, output_changes):
         self.context.enter_context(patch.object(controller, "reconcile_environment"))
@@ -1056,6 +1261,23 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
             self.assertNotIn(("admission", "test", "open"), self.calls)
             self.assertFalse(self.cloud.managed["test"]["running"])
 
+    def test_failed_gcip_refresh_does_not_block_closed_pr_retirement(self):
+        self.request()
+        self.reconcile()
+        self.request("pr-1")
+        self.reconcile()
+        self.closed.add("pr-1")
+        self.calls.clear()
+        config = dict(CONFIG, gcip_tenants={"company": {"tenant": "new"}})
+        with self.fail_reload("test"):
+            with self.assertRaisesRegex(RuntimeError, "Reconciliation incomplete"):
+                controller.reconcile(config, self.store)
+        self.assertNotIn("pr-1", self.cloud.managed)
+        self.assertEqual(self.store.state["environments"]["pr-1"]["status"], "destroyed")
+        self.assertNotIn(("reload", "pr-1"), self.calls)
+        self.assertNotIn(("admission", "pr-1", "open"), self.calls)
+        self.assertTrue(self.store.state["environments"]["test"]["gcip_pending"])
+
     def test_stop_and_resume_keep_claims_and_resume_reauthorizes_the_pool(self):
         self.request()
         self.reconcile()
@@ -1103,6 +1325,24 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         self.assertEqual(self.store.state["environments"]["test"]["status"], "ready")
         self.assertFalse(self.deployed("test"))
 
+    def test_active_work_defers_update_and_then_installs_latest_source(self):
+        self.request("pr-1")
+        self.reconcile()
+        self.request("pr-1", "update", sha="b" * 40)
+        self.busy = True
+        self.reconcile()
+        self.assertEqual(self.cloud.managed["pr-1"]["release_sha"], SHA)
+        self.assertEqual(
+            self.store.state["environments"]["pr-1"]["status"],
+            "waiting_for_active_work",
+        )
+        self.request("pr-1", "update", sha="c" * 40)
+        self.busy = False
+        self.reconcile()
+        self.assertEqual(self.cloud.managed["pr-1"]["release_sha"], "c" * 40)
+        self.assertEqual(self.calls.count(("helm", "pr-1", "app")), 2)
+        self.assertEqual(self.kube.get("deployment", "app-aidash-server", "aidash-pr-1")["metadata"]["annotations"]["aidash.run/source-sha"], "c" * 40)
+
     def test_fresh_seal_observation_must_be_idle_or_service_is_restored(self):
         self.request()
         self.reconcile()
@@ -1124,6 +1364,29 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         self.calls.clear()
         self.reconcile()
         self.assertEqual(self.cloud.managed["test"]["release_sha"], "b" * 40)
+
+    def test_runner_and_dependencies_stop_only_after_the_post_drain_observation(self):
+        self.request()
+        self.reconcile()
+        self.request(action="stop")
+        self.calls.clear()
+        apply = self.cloud.apply
+
+        def recorded_apply(managed, **kwargs):
+            self.calls.append(("apply", managed["test"]["published"], managed["test"]["running"]))
+            apply(managed, **kwargs)
+
+        with patch.object(self.cloud, "apply", side_effect=recorded_apply):
+            self.reconcile()
+        drained = self.calls.index(("scale", "test", "worker", 0))
+        observed = self.calls.index(("observe", "test"))
+        self.assertLess(self.calls.index(("admission", "test", "close")), drained)
+        self.assertLess(drained, observed)
+        for name in ("runner", "edge", "postgres", "nats"):
+            self.assertLess(observed, self.calls.index(("scale", "test", name, 0)))
+        self.assertLess(observed, self.calls.index(("apply", False, True)))
+        self.assertLess(self.calls.index(("delete_lb", "test")), self.calls.index(("apply", False, False)))
+        self.assertEqual(self.store.state["environments"]["test"]["status"], "stopped")
 
     def test_preview_tls_rebinding_waits_for_the_previous_attachment(self):
         self.request("pr-1")
@@ -1191,6 +1454,23 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         self.assertNotEqual(self.store.state["environments"]["pr-1"]["status"], "destroyed")
         self.assertFalse(any(call[0] in {"uninstall", "delete_namespace", "delete_disk"} for call in self.calls))
         self.assertEqual(self.kube.disks, disks)
+
+    def test_pending_build_restores_broker_presealed_healthy_release(self):
+        self.config["develop_branch"] = "develop/0.1.0"
+        self.config["credential_brokers"] = {"develop": {"enabled": True, "image": "initial"}}
+        self.request("develop", source_ref="develop/0.1.0")
+        self.reconcile()
+        self.request("develop", action="update", sha="b" * 40, source_ref="develop/0.1.0")["release"] = None
+        self.assertEqual(self.store.state["environments"]["develop"]["sha"], "b" * 40)
+        self.config["credential_brokers"]["develop"]["image"] = "rotated"
+        self.calls.clear()
+        self.reconcile()
+        self.assertEqual(self.store.state["environments"]["develop"]["status"], "awaiting_build")
+        self.assertLess(self.calls.index(("observe", "develop")), self.calls.index(("admission", "develop", "open")))
+        self.assertTrue(self.cloud.managed["develop"]["running"])
+        self.assertTrue(self.cloud.managed["develop"]["published"])
+        self.assertEqual(self.cloud.managed["develop"]["release_sha"], SHA)
+        self.assertFalse(self.deployed("develop") or self.stopped("develop"))
 
     def test_pending_build_reloads_changed_broker_settings_for_the_existing_release(self):
         self.config["develop_branch"] = "develop/0.1.0"
@@ -1274,6 +1554,19 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         self.assertEqual(entry["failed_deployment_generation"], entry["generation"])
         self.assertFalse(self.stopped("develop"))
 
+    def test_declined_idle_stop_restores_broker_presealed_healthy_release(self):
+        self.config["credential_brokers"] = {"test": {"enabled": True, "image": "initial"}}
+        self.request()
+        self.reconcile()
+        self.config["credential_brokers"]["test"]["image"] = "rotated"
+        self.idle = True
+        self.kube.script = ["flags", "busy"]
+        self.calls.clear()
+        self.reconcile()
+        self.assertEqual(self.calls, seal("test") + [("activity", "test")] + seal("test") + unseal("test") + unseal("test"))
+        self.assertTrue(self.cloud.managed["test"]["running"])
+        self.assertTrue(self.cloud.managed["test"]["published"])
+
     def test_broker_change_does_not_unseal_a_deliberately_failed_release(self):
         self.config["credential_brokers"] = {"test": {"enabled": True, "image": "initial"}}
         self.request()
@@ -1315,6 +1608,18 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         self.assertFalse(self.cloud.managed["pr-1"]["running"])
         self.assertEqual(self.calls, [])
 
+    def test_stale_idle_snapshot_never_starts_a_drain(self):
+        self.request()
+        self.reconcile()
+        self.idle = True
+        self.calls.clear()
+        with patch.object(self.kube, "snapshot", side_effect=lambda namespace, mode="flags": dict(
+            FakeCluster.snapshot(self.kube, namespace, mode), observed_at=9000
+        )):
+            self.reconcile()
+        self.assertEqual(self.calls, [("activity", "test")])
+        self.assertTrue(self.cloud.managed["test"]["running"])
+
     def test_deploy_passes_the_validated_demo_people_without_logging_them(self):
         self.request()
         people = {"people": [{"email": "alex@example.test", "subject": "alex"}]}
@@ -1328,12 +1633,36 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         self.assertFalse(call.kwargs["fork"])
         self.assertNotIn("alex@example.test", output.getvalue())
 
+    def test_deploy_without_demo_people_passes_none(self):
+        self.request()
+        with patch.dict(os.environ, {"AIDASH_DEMO_DATA": ""}), \
+                patch.object(controller.kube, "deploy", wraps=controller.kube.deploy) as deploy:
+            self.reconcile()
+        (call,) = deploy.call_args_list
+        self.assertIsNone(call.kwargs["demo_people"])
+
     def test_demo_people_must_be_a_json_object_and_are_never_echoed(self):
         for raw in ('["alex@example.test"]', "not json alex@example.test", '"alex@example.test"'):
             with self.subTest(raw=raw), patch.dict(os.environ, {"AIDASH_DEMO_DATA": raw}):
                 with self.assertRaises(controller.Refused) as raised:
                     controller.demo_people()
                 self.assertNotIn("alex", str(raised.exception))
+
+    def test_failed_deployment_waits_for_explicit_retry_and_keeps_data(self):
+        self.request()
+        with patch.object(controller.kube, "migrate", side_effect=RuntimeError("fixture migration failure")):
+            with self.assertRaises(RuntimeError):
+                self.reconcile()
+        self.assertFalse(self.cloud.managed["test"]["published"])
+        self.assertEqual(self.kube.replicas("aidash-test", "deployment", "app-aidash-server"), 0)
+        self.calls.clear()
+        self.reconcile()
+        self.assertFalse(self.deployed("test"))
+        self.request(action="resume", force=True)
+        self.reconcile()
+        self.assertEqual(self.store.state["environments"]["test"]["status"], "ready")
+        self.assertIn(("helm", "test", "app"), self.calls)
+        self.assertFalse(any(retiring for _, retiring in self.cloud.plans))
 
     def fail_deployment(self, identity="test", **extra):
         self.request(identity, **extra)
@@ -1361,6 +1690,23 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         self.reconcile()
         self.assertEqual(self.store.state["environments"]["test"]["status"], "ready")
 
+    def test_update_without_build_still_stops_unpublished_failed_host(self):
+        self.fail_deployment("develop", source_ref="develop/0.1.0")
+        with patch.object(controller.time, "time", return_value=10100):
+            entry = self.request("develop", action="update", sha="b" * 40, source_ref="develop/0.1.0")
+            entry["release"] = None
+            entry["requested_at"] = 10100
+        self.busy = True
+        with patch.object(controller.time, "time", return_value=13699):
+            self.reconcile()
+        self.assertTrue(self.cloud.managed["develop"]["running"])
+        self.assertEqual(self.store.state["environments"]["develop"]["status"], "awaiting_build")
+        with patch.object(controller.time, "time", return_value=13700):
+            self.reconcile()
+        self.assertFalse(self.cloud.managed["develop"]["running"])
+        self.assertEqual(self.store.state["environments"]["develop"]["status"], "stopped")
+        self.assertNotIn(("admission", "develop", "open"), self.calls)
+
     def test_broker_change_does_not_reopen_busy_failed_host(self):
         self.config["credential_brokers"] = {"test": {"enabled": True, "image": "initial"}}
         self.fail_deployment()
@@ -1385,6 +1731,48 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
             self.reconcile()
         self.assertFalse(self.cloud.managed["test"]["running"])
         self.assertNotIn(("admission", "test", "open"), self.calls)
+
+    def test_failed_deployment_stop_never_brings_the_failed_release_back(self):
+        self.fail_deployment()
+        with patch.object(controller.time, "time", return_value=10000 + 3600):
+            self.reconcile()
+        self.assertNotIn(("admission", "test", "open"), self.calls)
+        self.assertEqual(self.kube.replicas("aidash-test", "deployment", "app-aidash-server"), 0)
+        self.assertEqual(self.kube.replicas("aidash-test", "deployment", "app-aidash-worker"), 0)
+
+    def test_failed_deployment_stop_does_not_wait_for_an_activity_observation(self):
+        self.fail_deployment()
+        # A Runner at zero or crash-looping reports `activity unavailable` forever.
+        self.busy = True
+        with patch.object(controller.time, "time", return_value=10000 + 3600), \
+                patch.object(controller.kube, "drain_and_observe", side_effect=AssertionError("must not observe")):
+            self.reconcile()
+        self.assertFalse(self.cloud.managed["test"]["running"])
+
+    def test_failed_deployment_stop_finishes_on_the_next_run_after_an_interruption(self):
+        self.fail_deployment()
+        with patch.object(controller.time, "time", return_value=10000 + 3600):
+            with patch.object(controller.kube, "stop", side_effect=RuntimeError("fixture stop failure")), \
+                    self.assertRaises(RuntimeError):
+                self.reconcile()
+            entry = self.store.state["environments"]["test"]
+            self.assertEqual((entry["desired"], entry["force"]), ("stopped", True))
+            self.reconcile()
+        self.assertFalse(self.cloud.managed["test"]["running"])
+        self.assertEqual(self.store.state["environments"]["test"]["status"], "stopped")
+        self.assertNotIn(("admission", "test", "open"), self.calls)
+
+    def test_interrupted_failed_deployment_stop_does_not_unseal_a_broker_presealed_release(self):
+        self.config["credential_brokers"] = {"test": {"enabled": True, "image": "initial"}}
+        self.fail_deployment()
+        self.config["credential_brokers"]["test"]["image"] = "rotated"
+        self.kube.now = 10000 + 3600
+        with patch.object(controller.time, "time", return_value=10000 + 3600), \
+                patch.object(controller.kube, "stop", side_effect=RuntimeError("fixture stop failure")), \
+                self.assertRaises(RuntimeError):
+            self.reconcile()
+        self.assertNotIn(("admission", "test", "open"), self.calls)
+        self.assertEqual(self.kube.replicas("aidash-test", "deployment", "app-aidash-server"), 0)
 
     def test_failed_generation_still_serving_its_old_release_is_not_stopped(self):
         self.request()
@@ -1629,6 +2017,13 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
                 self.assertFalse(json.loads(destination.read_text())["build"])
                 self.assertEqual(self.store.state, stopped)
 
+    def test_accepted_stop_fences_an_older_create_before_any_apply(self):
+        self.request()
+        self.request(action="stop")
+        self.reconcile()
+        self.assertFalse(self.cloud.plans)
+        self.assertFalse(self.calls)
+
 
 PLAN = f"projects/{PROJECT}/locations/us-central1/backupPlans/aidash-production-pre-update"
 EXPECTED_CLUSTER = f"projects/{PROJECT}/locations/us-central1-a/clusters/aidash"
@@ -1752,6 +2147,23 @@ class PreUpdateBackupTests(ReconcileFixture, unittest.TestCase):
         self.assertEqual(self.entry()["desired"], "running")
         self.assertFalse(self.stopped("production"))
 
+    def test_update_backs_up_after_the_seal_and_before_any_terraform_apply(self):
+        self.running_production()
+        baseline = len(self.cloud.plans)
+        self.production_request(UPDATE)
+        self.reconcile()
+        entry = self.entry()
+        name = f"{PLAN}/backups/pre-update-g2-{'b' * 12}"
+        self.assertEqual((entry["status"], entry["pre_update_backup"]), ("ready", name))
+        created = self.calls[self.event("backup_create")]
+        self.assertEqual(created, ("backup_create", name, baseline))
+        self.assertGreaterEqual(len([call for call in self.calls if call[0] == "backup_get"]), 2)
+        self.assertLess(self.calls.index(("admission", "production", "close")), self.event("protect"))
+        self.assertLess(self.event("protect"), self.event("backup_create"))
+        self.assertLess(self.event("backup_get"), self.event("helm"))
+        self.assertGreater(len(self.cloud.plans), baseline)
+        self.assertFalse(backup.restorable(entry))
+
     def shared_change(self):
         # Both a broker rotation and a GCIP change reach the shared apply; its
         # refresh reloads the running release and reopens admission.
@@ -1759,6 +2171,32 @@ class PreUpdateBackupTests(ReconcileFixture, unittest.TestCase):
         self.config["gcip_tenants"] = {"company": {"tenant": "acme"}}
         self.cloud.gcip = {"tenant_ids": ["pool"], "tenant_bindings": {"pool": "acme"}}
         return patch.object(controller, "reconcile_environment", lambda *args: None)
+
+    def test_the_backup_waits_for_the_protected_application_to_be_ready(self):
+        plan = self.config.pop("pre_update_backup_plan")
+        self.running_production()
+        self.assertIsNone(self.kube.get("protectedapplication", "aidash", "aidash-production"))
+        self.config["pre_update_backup_plan"] = plan
+        self.production_request(UPDATE)
+        statuses = [None, {}, {"readyToBackup": False}, {"readyToBackup": "true"}, {"readyToBackup": True}]
+        get = self.kube.get
+
+        def observe(kind, name, namespace=None):
+            application = get(kind, name, namespace)
+            if kind == "protectedapplication":
+                status = statuses.pop(0)
+                self.calls.append(("backup_readiness", status))
+                if status is None:
+                    return None
+                application["status"] = status
+            return application
+
+        with patch.object(self.kube, "get", observe):
+            self.reconcile()
+        self.assertEqual(statuses, [])
+        ready = self.calls.index(("backup_readiness", {"readyToBackup": True}))
+        self.assertLess(ready, self.event("backup_create"))
+        self.assertEqual(self.entry()["status"], "ready")
 
     def test_application_readiness_timeout_preserves_the_deployment_budget_and_applies_nothing(self):
         self.running_production()
@@ -1859,6 +2297,47 @@ class PreUpdateBackupTests(ReconcileFixture, unittest.TestCase):
         self.assertEqual(self.writers(), 1)
         self.assertEqual(entry["status"], "ready")
 
+    def test_a_shared_refresh_does_not_start_writers_before_a_failed_migration(self):
+        self.running_production()
+        self.production_request(UPDATE)
+        with patch.object(controller.kube, "migrate", side_effect=RuntimeError("migration failed")), self.shared_change():
+            with self.assertRaises(RuntimeError):
+                self.reconcile()
+        entry = self.entry()
+        self.assertTrue(backup.restorable(entry))
+        self.assertFalse(entry.get("writers_started"))
+        after = self.calls[self.event("backup_create") + 1:]
+        self.assertNotIn(("scale", "production", "server", 1), after)
+        self.assertNotIn(("admission", "production", "open"), after)
+
+    def test_a_failure_after_the_backup_fences_the_generation_before_unsealing(self):
+        self.running_production()
+        self.production_request(UPDATE)
+        update = controller.update_entry
+
+        def fail_before_deploy(store, identity, generation, **fields):
+            if (
+                fields.get("start_pending") is False
+                and "writers_started" not in fields
+                and "pre_update_backup" not in fields
+            ):
+                raise RuntimeError("failure after the backup")
+            return update(store, identity, generation, **fields)
+
+        with patch.object(controller, "update_entry", side_effect=fail_before_deploy):
+            with self.assertRaises(RuntimeError):
+                self.reconcile()
+        entry = self.entry()
+        self.assertTrue(entry.get("pre_update_backup"))
+        self.assertTrue(entry.get("writers_started"))
+        self.assertEqual(entry["failed_deployment_generation"], entry["generation"])
+        self.assertFalse(entry["start_pending"])
+        self.assertFalse(backup.restorable(entry))
+        self.assertEqual(self.calls[-1], ("admission", "production", "open"))
+        self.assertIsNone(controller.pending_production_update(
+            self.config, self.store, self.cloud, self.cloud.managed
+        ))
+
     def test_a_recorded_backup_is_not_reused_after_writers_started(self):
         self.running_production()
         self.production_request(UPDATE)
@@ -1871,11 +2350,75 @@ class PreUpdateBackupTests(ReconcileFixture, unittest.TestCase):
         self.assertEqual(entry["failed_deployment_generation"], entry["generation"])
         self.assertFalse(backup.restorable(entry))
 
+    def test_a_blocked_seal_returns_not_ready_and_waits_for_active_work(self):
+        self.running_production()
+        self.production_request(UPDATE)
+        entry = self.entry()
+        terraform = type("Fixture", (), {"cluster": lambda _: self.kube})()
+        with patch.object(controller, "pending_production_update", return_value=entry), \
+                patch.object(controller.kube, "seal", return_value=False):
+            sealed, pending, ready = controller.take_pre_update_backup_before_shared(
+                self.config, self.store, terraform, self.cloud.managed, set()
+            )
+        self.assertEqual((sealed, pending, ready), (set(), True, False))
+        self.assertEqual(self.entry()["status"], "waiting_for_active_work")
+
+    def test_a_blocked_pre_update_seal_skips_the_shared_apply(self):
+        self.running_production()
+        baseline = len(self.cloud.plans)
+        self.production_request(UPDATE)
+        with self.shared_change(), patch.object(
+            controller, "take_pre_update_backup_before_shared", return_value=(set(), True, False)
+        ):
+            self.reconcile()
+        self.assertEqual(len(self.cloud.plans), baseline)
+        self.assertNotIn("helm", [call[0] for call in self.calls])
+
+    def test_an_update_with_a_missing_running_namespace_is_refused(self):
+        self.running_production()
+        self.production_request(UPDATE)
+        entry = self.entry()
+        self.kube.objects.pop(("namespace", None, "aidash-production"))
+        terraform = type("Fixture", (), {"cluster": lambda _: self.kube})()
+        with self.assertRaisesRegex(controller.Refused, "namespace is missing"):
+            controller.pre_update_backup(
+                self.config, self.store, terraform, "production", entry["generation"], entry
+            )
+
     def test_an_unexpected_excluded_retained_volume_refuses_the_update(self):
         self.running_production()
         baseline = len(self.cloud.plans)
         self.kube.patch(
             "persistentvolumeclaim", "capability-objects",
+            {"metadata": {"labels": {"aidash.run/backup": "exclude"}}}, "aidash-production",
+        )
+        self.production_request(UPDATE)
+        with self.assertRaises(RuntimeError):
+            self.reconcile()
+        entry = self.entry()
+        self.assertEqual(entry["status"], "failed")
+        self.assertNotIn("pre_update_backup", entry)
+        self.assertEqual(self.api.requests, [])
+        self.assertEqual(len(self.cloud.plans), baseline)
+
+    def test_a_missing_retained_volume_refuses_the_update(self):
+        self.running_production()
+        baseline = len(self.cloud.plans)
+        self.kube.objects.pop(("pvc", "aidash-production", "capability-objects"))
+        self.production_request(UPDATE)
+        with self.assertRaises(RuntimeError):
+            self.reconcile()
+        entry = self.entry()
+        self.assertEqual(entry["status"], "failed")
+        self.assertNotIn("pre_update_backup", entry)
+        self.assertEqual(self.api.requests, [])
+        self.assertEqual(len(self.cloud.plans), baseline)
+
+    def test_an_unexpected_excluded_secret_refuses_the_update(self):
+        self.running_production()
+        baseline = len(self.cloud.plans)
+        self.kube.patch(
+            "secret", "app-runtime",
             {"metadata": {"labels": {"aidash.run/backup": "exclude"}}}, "aidash-production",
         )
         self.production_request(UPDATE)
@@ -1926,6 +2469,46 @@ class PreUpdateBackupTests(ReconcileFixture, unittest.TestCase):
         self.assertEqual(entry["status"], "failed")
         self.assertEqual(entry["failed_deployment_generation"], entry["generation"])
         self.assertFalse(entry["start_pending"])
+
+    def test_update_discovery_failure_restores_the_preflight_seals(self):
+        self.running_production()
+        self.production_request(UPDATE)
+        terraform = type("Fixture", (), {"cluster": lambda _: self.kube})()
+        with patch.object(controller, "pending_production_update", side_effect=RuntimeError("outputs unavailable")), \
+                patch.object(controller.kube, "unseal") as unseal:
+            with self.assertRaisesRegex(RuntimeError, "outputs unavailable"):
+                controller.take_pre_update_backup_before_shared(
+                    self.config, self.store, terraform, self.cloud.managed, {"production"}
+                )
+        self.assertTrue(unseal.called)
+        self.assertNotEqual(self.entry()["status"], "failed")
+
+    def test_a_resumed_update_revalidates_its_source_before_the_shared_apply(self):
+        self.running_production()
+        self.production_request(UPDATE)
+        self.entry()["pre_update_backup"] = "recorded"
+        baseline = len(self.cloud.plans)
+        with self.shared_change(), patch.object(
+            controller, "verify_source", side_effect=controller.Refused("source superseded")
+        ):
+            with self.assertRaisesRegex(controller.Refused, "source superseded"):
+                self.reconcile()
+        self.assertEqual(len(self.cloud.plans), baseline)
+        entry = self.entry()
+        self.assertEqual(entry["status"], "failed")
+        self.assertEqual(entry["failed_deployment_generation"], entry["generation"])
+        self.assertTrue(entry.get("writers_started"))
+        self.assertEqual(self.writers(), 1)
+
+    def test_restoring_admission_after_a_backup_records_the_started_writers(self):
+        self.running_production()
+        self.entry()["pre_update_backup"] = "recorded"
+        terraform = type("Fixture", (), {"cluster": lambda _: self.kube})()
+        with patch.object(controller.kube, "unseal") as unseal:
+            controller.restore_broker_admission(terraform, {"production"}, self.store)
+        self.assertTrue(unseal.called)
+        self.assertTrue(self.entry().get("writers_started"))
+        self.assertFalse(backup.restorable(self.entry()))
 
     def test_a_backup_failure_before_a_shared_apply_unseals_and_applies_nothing(self):
         self.running_production()
@@ -1981,6 +2564,38 @@ class PreUpdateBackupTests(ReconcileFixture, unittest.TestCase):
             f"{PLAN}/backups/pre-update-g2-{'b' * 12}", f"{PLAN}/backups/pre-update-g3-{'b' * 12}",
         ]))
 
+    def test_a_deleting_or_vanished_backup_also_fails_the_update(self):
+        self.running_production()
+
+        def vanishes(method, resource, body=None):
+            if method == "GET":
+                raise urllib.error.HTTPError(resource, 404, "NOT_FOUND", {}, None)
+            return {}
+
+        for replacement in (None, vanishes):
+            self.api.states = ["DELETING"]
+            self.production_request(UPDATE)
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(backup, "NOT_FOUND_GRACE", 0))
+                if replacement:
+                    stack.enter_context(patch.object(backup, "call", replacement))
+                with self.assertRaises(RuntimeError):
+                    self.reconcile()
+            self.assertEqual(self.entry()["status"], "failed")
+            self.assertNotIn("pre_update_backup", self.entry())
+            self.assertEqual(self.writers(), 1)
+
+    def test_a_backup_that_does_not_finish_in_time_fails_the_update(self):
+        self.running_production()
+        self.api.states = ["IN_PROGRESS"]
+        self.production_request(UPDATE)
+        with patch.object(backup, "MAX_WAIT", 0.05), self.assertRaises(RuntimeError):
+            self.reconcile()
+        self.assertEqual(self.entry()["status"], "failed")
+        self.assertNotIn("pre_update_backup", self.entry())
+        self.assertNotIn("helm", [call[0] for call in self.calls])
+        self.assertEqual(self.writers(), 1)
+
     def test_a_backup_not_yet_readable_after_creation_is_polled_again(self):
         self.running_production()
         unread = []
@@ -2018,6 +2633,18 @@ class PreUpdateBackupTests(ReconcileFixture, unittest.TestCase):
         self.assertNotIn("helm", [call[0] for call in self.calls])
         self.assertEqual(self.writers(), 1)
         self.assertEqual(self.api.requests, [])
+
+    def test_other_tiers_update_without_a_backup(self):
+        self.config = deepcopy(CONFIG)
+        self.request("pr-1")
+        self.reconcile()
+        self.request("pr-1", "update", sha=UPDATE)
+        self.reconcile()
+        self.assertEqual(self.store.state["environments"]["pr-1"]["status"], "ready")
+        self.assertEqual(self.cloud.managed["pr-1"]["release_sha"], UPDATE)
+        self.assertEqual(self.api.requests, [])
+        self.assertNotIn("protect", [call[0] for call in self.calls])
+        self.assertNotIn("writers_started", self.store.state["environments"]["pr-1"])
 
     def test_writers_started_is_written_before_the_writers_start(self):
         self.running_production()
@@ -2064,8 +2691,82 @@ class PreUpdateBackupTests(ReconcileFixture, unittest.TestCase):
         self.assertTrue(entry["pre_update_backup"] and entry["writers_started"])
         self.assertFalse(backup.restorable(entry))
 
+    def test_a_new_generation_forgets_the_previous_backup_and_start_marker(self):
+        self.running_production()
+        self.production_request(UPDATE)
+        self.reconcile()
+        self.assertTrue(self.entry()["writers_started"])
+        self.production_request("c" * 40)
+        self.assertNotIn("pre_update_backup", self.entry())
+        self.assertNotIn("writers_started", self.entry())
+
+    def test_the_receipt_names_the_backup_and_the_started_writers(self):
+        self.running_production()
+        self.production_request(UPDATE)
+        self.reconcile()
+        self.config["release_flow_enabled"] = False
+        sent = []
+        with patch.object(controller.delivery, "immutable_write", lambda store, key, value: sent.append(value)), \
+                patch.object(controller.delivery, "Store"), patch.dict(os.environ, {"GITHUB_RUN_ID": "7"}), \
+                patch.object(controller.delivery, "trusted_revision", lambda: TRUSTED):
+            controller.delivery.publish_result(
+                dict(self.config, notification_bucket="notifications", production_origin="https://aidash.run"),
+                self.store, "production", self.entry()["generation"], None, "ready",
+            )
+        receipt = sent[0]
+        self.assertEqual(receipt["pre_update_backup"], self.entry()["pre_update_backup"])
+        self.assertIs(receipt["writers_started"], True)
+
 
 class BackupTests(unittest.TestCase):
+    def test_backup_ids_are_lowercase_and_fit_a_resource_id(self):
+        identifier = backup.backup_id(123456789, "ABCDEF0123456789"[:16].lower() + "a" * 24)
+        self.assertRegex(identifier, r"^[a-z][a-z0-9-]{0,62}$")
+        self.assertEqual(identifier, "pre-update-g123456789-abcdef012345")
+
+    def test_a_backup_is_restorable_only_until_a_writer_starts(self):
+        self.assertFalse(backup.restorable({}))
+        self.assertTrue(backup.restorable({"pre_update_backup": "x"}))
+        self.assertFalse(backup.restorable({"pre_update_backup": "x", "writers_started": True}))
+
+    def test_the_wait_never_eats_the_deployments_reserve_of_the_reconcile_budget(self):
+        self.assertEqual(backup.wait_window(), 30 * 60)
+        with operation_budget(60 * 60):
+            self.assertEqual(backup.wait_window(), 30 * 60)
+        with operation_budget(35 * 60):
+            self.assertTrue(14 * 60 < backup.wait_window() <= 15 * 60)
+        with operation_budget(20 * 60), self.assertRaisesRegex(controller.Refused, "Too little"):
+            backup.wait_window()
+
+    def test_a_backup_that_selected_nothing_is_no_backup(self):
+        empty = {"state": "SUCCEEDED", "containsVolumeData": True, "containsSecrets": True, "resourceCount": 3, "volumeCount": 0}
+        with patch.object(backup, "call", lambda method, resource, body=None: empty):
+            with self.assertRaisesRegex(controller.Refused, "no volume data"):
+                backup.take(PLAN, 2, UPDATE, EXPECTED_CLUSTER)
+
+    def test_a_successful_backup_without_secrets_is_not_a_restore_point(self):
+        for contains_secrets in (False, None):
+            with self.subTest(containsSecrets=contains_secrets):
+                succeeded = {
+                    "state": "SUCCEEDED", "containsVolumeData": True, "containsSecrets": contains_secrets,
+                    "resourceCount": 12, "volumeCount": 4,
+                }
+                if contains_secrets is None:
+                    del succeeded["containsSecrets"]
+                with patch.object(backup, "call", lambda method, resource, body=None, succeeded=succeeded: succeeded):
+                    with self.assertRaisesRegex(controller.Refused, "no Secrets"):
+                        backup.take(PLAN, 2, UPDATE, EXPECTED_CLUSTER)
+
+    def test_a_permissive_mode_backup_is_not_a_restore_point(self):
+        succeeded = {
+            "state": "SUCCEEDED", "containsVolumeData": True, "containsSecrets": True,
+            "resourceCount": 12, "volumeCount": 4, "permissiveMode": True,
+            "selectedApplications": {"namespacedNames": [{"namespace": "aidash-production", "name": "aidash"}]},
+            "clusterMetadata": {"cluster": EXPECTED_CLUSTER},
+        }
+        with patch.object(backup, "call", lambda method, resource, body=None, value=succeeded: value):
+            with self.assertRaisesRegex(controller.Refused, "permissive mode"):
+                backup.take(PLAN, 2, UPDATE, EXPECTED_CLUSTER)
 
     def test_a_successful_backup_must_select_the_protected_application(self):
         succeeded = {
@@ -2104,6 +2805,28 @@ class BackupTests(unittest.TestCase):
                     with self.assertRaisesRegex(controller.Refused, "another cluster"):
                         backup.take(PLAN, 2, UPDATE, EXPECTED_CLUSTER)
 
+    def test_an_invalid_plan_name_is_refused_before_any_request(self):
+        with patch.object(backup, "call", side_effect=AssertionError("no request")):
+            with self.assertRaisesRegex(controller.Refused, "invalid"):
+                backup.take("projects/other/backupPlans/x/../y", 2, UPDATE, EXPECTED_CLUSTER)
+
+
+class PlanConfigurationTests(unittest.TestCase):
+    PRODUCTION = {
+        "deployment_tier": "production", "project_id": PROJECT, "nonproduction_project_id": "aidash-np",
+        "nonproduction_state_bucket": "np-state", "staging_release_bucket": "np-releases", "staging_project_id": "aidash-np",
+        "notification_bucket": "notes", "release_app_bot_login": "bot[bot]", "state_bucket": "state", "release_bucket": "releases",
+        "production_origin": "https://aidash.run",
+    }
+
+    def test_only_production_names_a_plan_inside_its_own_project(self):
+        controller.delivery.validate_config(dict(self.PRODUCTION, pre_update_backup_plan=PLAN))
+        controller.delivery.validate_config(self.PRODUCTION)
+        for bad in (PLAN.replace(PROJECT, "aidash-other"), "projects/x", 7):
+            with self.assertRaises(controller.Refused):
+                controller.delivery.validate_config(dict(self.PRODUCTION, pre_update_backup_plan=bad))
+        with self.assertRaises(controller.Refused):
+            controller.delivery.validate_config({"project_id": PROJECT, "pre_update_backup_plan": PLAN})
 
 
 class IntakeTests(unittest.TestCase):
@@ -2191,6 +2914,36 @@ class IntakeTests(unittest.TestCase):
             # A retained preview may still be updated at the cap.
             state["environments"]["pr-2"]["desired"] = "running"
             self.assertEqual(controller.requests(config, event, "issue_comment", state)[0]["environment"], "pr-2")
+
+    def test_job_setup_time_reduces_the_operation_budget(self):
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GITHUB_ACTIONS": "true",
+                    "GITHUB_REPOSITORY": CONFIG["repository"],
+                    "GITHUB_RUN_ID": "1",
+                    "GITHUB_RUN_ATTEMPT": "1",
+                    "GITHUB_JOB": "apply",
+                },
+            ),
+            patch.object(
+                controller,
+                "github",
+                return_value={
+                    "jobs": [{"name": "apply", "started_at": "2026-09-28T00:00:00Z"}]
+                },
+            ),
+            patch.object(controller.time, "time", return_value=1790553600 + 45 * 60),
+        ):
+            self.assertEqual(controller.controller_budget("reconcile"), 3 * 60)
+            with patch.object(
+                controller.time, "time", return_value=1790553600 + 50 * 60
+            ):
+                with self.assertRaisesRegex(
+                    controller.Refused, "Insufficient job time"
+                ):
+                    controller.controller_budget("reconcile")
 
 
 if __name__ == "__main__":

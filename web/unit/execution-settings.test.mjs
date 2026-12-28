@@ -4,6 +4,7 @@ import {
   DEFAULT_FLOOR_STORAGE_BYTES,
   DEFAULT_START_STORAGE_BYTES,
   MIB,
+  normalizeGoalJudgeResponse,
   parseGoalJudgeForm,
   parseTaskPodForm,
 } from "../src/execution-settings-model.ts";
@@ -37,6 +38,22 @@ const emptyRaw = {
   floor_storage_bytes: "",
   adaptive_storage: "",
 };
+
+test("blank overrides preserve inheritance and small ceilings remain valid", () => {
+  assert.deepEqual(parseTaskPodForm(emptyRaw, defaultSnapshot), {
+    ok: true,
+    taskPod: {},
+  });
+
+  // Lowering ceiling to 512 MiB without specifying start/floor clamps built-in values on the server.
+  assert.deepEqual(
+    parseTaskPodForm({ ...emptyRaw, storage_bytes: "512" }, defaultSnapshot),
+    {
+      ok: true,
+      taskPod: { storage_bytes: 512 * MIB },
+    },
+  );
+});
 
 test("storage hierarchy and invalid numbers are rejected before submission", () => {
   assert.deepEqual(
@@ -172,6 +189,41 @@ test("Deployment bounds disallow Tenant enable when disabled and enforce numeric
       deploymentRequired,
     ),
     { ok: false, error: "taskPodAdaptiveRequiredByDeployment" },
+  );
+});
+
+test("normalizeGoalJudgeResponse reads both legacy single model and ordered models", () => {
+  assert.deepEqual(normalizeGoalJudgeResponse(undefined), {
+    models: [],
+    require_distinct_judge_family: false,
+  });
+
+  assert.deepEqual(
+    normalizeGoalJudgeResponse({
+      model: { id: "judge-a", version: "1.0.0" },
+    }),
+    {
+      models: [{ id: "judge-a", version: "1.0.0" }],
+      require_distinct_judge_family: false,
+    },
+  );
+
+  assert.deepEqual(
+    normalizeGoalJudgeResponse({
+      model: { id: "judge-a", version: "1.0.0" },
+      goal_judge_models: [
+        { id: "judge-a", version: "1.0.0" },
+        { id: "judge-b", version: "2.0.0" },
+      ],
+      require_distinct_judge_family: true,
+    }),
+    {
+      models: [
+        { id: "judge-a", version: "1.0.0" },
+        { id: "judge-b", version: "2.0.0" },
+      ],
+      require_distinct_judge_family: true,
+    },
   );
 });
 

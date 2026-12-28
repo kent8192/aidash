@@ -146,6 +146,40 @@ impl ReportSources for Sources {
 	}
 }
 #[rstest]
+#[case(None, Format::Json)]
+#[case(Some("json"), Format::Json)]
+#[case(Some("html"), Format::Html)]
+#[tokio::test]
+async fn accepted_formats_share_the_same_independently_authorized_factual_sources(
+	#[case] format: Option<&str>,
+	#[case] expected: Format,
+) {
+	let sources = Sources::new(subject());
+	let mut input = query();
+	input.format = format.map(str::to_owned);
+	let before = Utc::now();
+	let result = assemble(&sources, reference(), input).await.unwrap();
+	assert_eq!(result.format, expected);
+	assert_eq!(result.report.inspection.source_node, "node");
+	assert_eq!(result.report.permission_context.unwrap().policy_revision, 9);
+	assert!(result.report.exported_at >= before);
+	assert_eq!(
+		sources.state.lock().unwrap().calls,
+		vec!["inspection", "permissions", "incidents"]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn invalid_format_precedes_any_source_or_authority_reads() {
+	let sources = Sources::new(subject());
+	let mut input = query();
+	input.format = Some("pdf".into());
+	assert!(
+		matches!(assemble(&sources,reference(),input).await,Err(Error::Invalid(ref text)) if text=="report format must be json or html")
+	);
+	assert!(sources.state.lock().unwrap().calls.is_empty());
+}
+#[rstest]
 #[case(Some("other"), None)]
 #[case(None, Some("other"))]
 #[tokio::test]
@@ -196,4 +230,18 @@ async fn sensitivity_controls_only_the_copied_payload_content(#[case] sensitive:
 	assert_eq!(incident.evidence[1], "untouched");
 	assert_eq!(incident.notes, "source notes");
 	assert_eq!(incident.revision, 7);
+}
+#[rstest]
+#[case("inspection",vec!["inspection"])]
+#[case("permissions",vec!["inspection","permissions"])]
+#[case("incidents",vec!["inspection","permissions","incidents"])]
+#[tokio::test]
+async fn source_denials_and_failures_are_not_replaced_with_partial_reports(
+	#[case] failed: &'static str,
+	#[case] calls: Vec<&'static str>,
+) {
+	let mut sources = Sources::new(subject());
+	sources.failed = Some(failed);
+	assert!(assemble(&sources, reference(), query()).await.is_err());
+	assert_eq!(sources.state.lock().unwrap().calls, calls);
 }

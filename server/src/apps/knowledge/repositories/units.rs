@@ -828,3 +828,16 @@ pub(crate) fn current<'a>(
 		Ok(())
 	})
 }
+
+#[cfg(test)]
+mod run_scope_tests {
+	use super::*;
+	#[test]
+	fn facts_become_visible_to_other_runs_only_at_terminal_state() {
+		let owner = Uuid::now_v7();
+		let other = Uuid::now_v7();
+		assert!(run_memory_visible(Some(owner), owner, false));
+		assert!(!run_memory_visible(Some(other), owner, false));
+		assert!(run_memory_visible(Some(other), owner, true));
+	}
+}

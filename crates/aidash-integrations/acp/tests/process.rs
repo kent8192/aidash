@@ -229,6 +229,32 @@ send({"method": "session/update", "params": {
 }
 
 #[test]
+fn authentication_required_returns_before_queuing_a_prompt() {
+	let root = tempfile::tempdir().unwrap();
+	for dir in ["adapters", "profile", "work"] {
+		fs::create_dir(root.path().join(dir)).unwrap();
+	}
+	fixture(
+		&root.path().join("adapters/codex-acp"),
+		r#"#!/usr/bin/env python3
+import json
+
+request = json.loads(input())
+assert request["method"] == "initialize"
+print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"protocolVersion": 1}}), flush=True)
+request = json.loads(input())
+assert request["method"] == "session/new"
+print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "Authentication required"}}), flush=True)
+"#,
+	);
+	let result = run(root.path(), "codex");
+	assert_eq!(result["status"], "failed");
+	assert_eq!(result["reason"], "authentication_required");
+	assert_eq!(result["prompt_queued"], false);
+	assert_eq!(result["records"], json!([]));
+}
+
+#[test]
 fn claude_checks_the_native_profile_before_queuing_a_prompt() {
 	let root = tempfile::tempdir().unwrap();
 	for dir in ["adapters", "profile", "work"] {
@@ -442,6 +468,21 @@ sys.stdin.read()
 	);
 	assert_eq!(wrong_harness["status"], "failed");
 	assert_eq!(wrong_harness["reason"], "authentication_unavailable");
+}
+
+#[test]
+fn gateway_config_debug_redacts_header_values() {
+	let config = aidash_acp::GatewayConfig {
+		base_url: "http://10.96.0.90:8950/v3/external-agent-gateway/op-1".into(),
+		headers: std::collections::BTreeMap::from([(
+			"x-aidash-external-agent-gateway".into(),
+			"top-secret-token".into(),
+		)]),
+	};
+	let debug = format!("{config:?}");
+	assert!(debug.contains("x-aidash-external-agent-gateway"));
+	assert!(debug.contains("<redacted>"));
+	assert!(!debug.contains("top-secret-token"));
 }
 
 #[test]

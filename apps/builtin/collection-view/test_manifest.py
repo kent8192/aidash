@@ -7,6 +7,7 @@ import json
 import pathlib
 import re
 import unittest
+from urllib.parse import urlparse
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 MANIFEST_PATH = APP_DIR / "app.json"
@@ -118,6 +119,48 @@ class CollectionViewManifestTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
         cls.schema = cls.manifest["settings_schema"]
+
+    def test_manifest_identity_and_effects(self) -> None:
+        self.assertEqual(self.manifest["schema_version"], 1)
+        self.assertEqual(self.manifest["id"], "aidash.collection-view")
+        self.assertEqual(self.manifest["version"], "1.0.0")
+        self.assertEqual(self.manifest["source"], "builtin")
+        self.assertEqual(self.manifest["entry"], "server.ts")
+        self.assertEqual(self.manifest["static_dir"], "static")
+        self.assertNotIn("graphql", self.manifest)
+        self.assertTrue((APP_DIR / self.manifest["entry"]).is_file())
+        self.assertTrue((APP_DIR / self.manifest["static_dir"]).is_dir())
+
+        effects = self.manifest["declared_effects"]
+        self.assertEqual(effects, ["records:read", "records:write"])
+        for effect in effects:
+            ok = effect in ALLOWED_EFFECTS or (
+                effect.startswith("aidash:") and effect.split(":", 1)[1] in AIDASH_DATA_KINDS
+            )
+            self.assertTrue(ok, f"unexpected effect: {effect}")
+
+    def test_no_graphql_files_in_package(self) -> None:
+        graphql_files = [
+            p.relative_to(APP_DIR)
+            for p in APP_DIR.rglob("*")
+            if p.suffix.lower() in {".graphql", ".gql"}
+        ]
+        self.assertEqual(graphql_files, [])
+
+    def test_cdn_dependencies_pinned_and_sri_valid(self) -> None:
+        deps = self.manifest["cdn_dependencies"]
+        self.assertEqual({d["name"] for d in deps}, {"htmx.org", "htmx-ext-sse"})
+        html = INDEX_HTML_PATH.read_text(encoding="utf-8")
+
+        for dep in deps:
+            parsed = urlparse(dep["url"])
+            self.assertEqual(parsed.scheme, "https")
+            self.assertIn(parsed.hostname, ALLOWED_CDN_HOSTS)
+            self.assertRegex(dep["url"], PINNED_VERSION_RE)
+            self.assertRegex(dep["integrity"], SRI_SHA384_RE)
+            self.assertEqual(dep["crossorigin"], "anonymous")
+            self.assertIn(dep["url"], html)
+            self.assertIn(dep["integrity"], html)
 
     def test_static_shell_loads_gateway_assets_and_bridge_events(self) -> None:
         html = INDEX_HTML_PATH.read_text(encoding="utf-8")

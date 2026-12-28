@@ -2208,6 +2208,59 @@ mod tests {
 	}
 
 	#[test]
+	fn coordinator_state_allocates_monotonic_generations_per_kind() {
+		let mut state = ProfileCoordinatorState::default();
+		assert_eq!(state.allocate_generation(ProfileHoldKind::SignIn), 1);
+		assert_eq!(state.allocate_generation(ProfileHoldKind::SignIn), 2);
+		assert_eq!(state.allocate_generation(ProfileHoldKind::ApiKey), 1);
+		assert_eq!(
+			state.allocate_generation(ProfileHoldKind::AllowanceOutage),
+			1
+		);
+		let encoded = serde_json::to_value(&state).unwrap();
+		let decoded: ProfileCoordinatorState = serde_json::from_value(encoded).unwrap();
+		assert_eq!(decoded, state);
+	}
+
+	#[test]
+	fn a_profile_is_due_when_its_earliest_hold_is() {
+		let mut state = ProfileCoordinatorState::default();
+		assert_eq!(state.due_at(), None);
+		let (hold, is_new) = state.join(ProfileHoldKind::SignIn, 1, "sign in", at(0));
+		assert!(is_new);
+		hold.check_at = at(90);
+		let (hold, _) = state.join(ProfileHoldKind::ApiKey, 1, "key", at(0));
+		hold.check_at = at(30);
+		assert_eq!(state.due_at(), Some(at(30)));
+		// A second waiter joins the same hold and has it looked at again.
+		let first = state.sign_in.clone().unwrap();
+		let (hold, is_new) = state.join(ProfileHoldKind::SignIn, 1, "again", at(10));
+		assert!(!is_new);
+		assert_eq!(hold.hold_id, first.hold_id);
+		assert_eq!(state.due_at(), Some(at(10)));
+	}
+
+	#[test]
+	fn an_unknown_reset_is_tried_with_a_growing_delay_and_a_known_one_is_not() {
+		let mut hold = entry(ProfileHoldKind::AllowanceOutage);
+		hold.probe_at = Some(at(300));
+		assert!(!hold.take_probe(at(299)));
+		assert!(hold.take_probe(at(300)));
+		assert_eq!(hold.probe_at, Some(at(300 + 600)));
+		assert_eq!(hold.ask_after, Some(at(360)));
+		assert_eq!(
+			(0..6)
+				.map(|n| probe_delay(n).num_minutes())
+				.collect::<Vec<_>>(),
+			[5, 10, 20, 40, 60, 60]
+		);
+		assert!(hold.needs_person());
+		hold.resets_at = Some(at(5_000));
+		assert!(!hold.needs_person());
+		assert_eq!(hold.next_check(at(400)), at(5_000));
+	}
+
+	#[test]
 	fn a_sign_in_needs_a_person_only_while_no_job_drives_it() {
 		let mut hold = entry(ProfileHoldKind::SignIn);
 		assert!(hold.needs_person());

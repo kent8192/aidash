@@ -58,3 +58,18 @@ fn begin_rejects_callbacks_that_could_smuggle_parameters() {
 		assert!(begin(Provider::Openrouter, callback, "acme").is_err());
 	}
 }
+
+/// Plan Connections use Sign in with ChatGPT; this flow never starts for them.
+#[test]
+fn begin_refuses_plan_only_providers() {
+	assert!(begin(Provider::Chatgpt, "https://aidash.example/callback", "acme").is_err());
+}
+
+#[test]
+fn key_labels_are_bounded_and_digests_are_unkeyed_sha256() {
+	assert_eq!(key_label(&"t".repeat(300)).chars().count(), 64);
+	assert_eq!(
+		key_digest(&SecretString::from("abc")),
+		"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+	);
+}

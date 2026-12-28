@@ -57,6 +57,14 @@ fn probes(cluster: &Cluster) -> usize {
 	commands.iter().filter(probe).count()
 }
 
+#[tokio::test]
+async fn the_next_guest_must_keep_its_limit_after_the_fork_probe() {
+	let rig = Rig::new().await;
+	rig.cluster.leak_fork_limit.store(true, Ordering::SeqCst);
+	refused(&rig.server, &request("pod_ensure"), "admission_failed").await;
+	assert_eq!(probes(&rig.cluster), 3);
+}
+
 /// The outbox and every worker repeat an ensure. Taking the admission back while
 /// the same Pod is proven again would refuse the work that runs in it.
 #[tokio::test]
@@ -346,6 +354,25 @@ async fn a_mounted_volume_is_not_pruned() {
 	accepted(&rig.server, &request("layer_prune_chunk")).await;
 	refused(&rig.server, &request("layer_prune"), "stale_generation").await;
 	assert!(rig.cluster.claim(&claim).is_some());
+}
+
+/// The interpreter resolves the directory of a cell from `/work`, so it has to
+/// start there also when the first cell names a Thread.
+#[tokio::test]
+async fn the_first_cell_of_a_thread_starts_its_interpreter_in_work() {
+	let rig = Rig::new().await;
+	rig.running().await;
+	let mut cell = request("python_cell");
+	cell["body"]["cwd"] = json!("threads/7");
+	cell["body"]
+		.as_object_mut()
+		.unwrap()
+		.remove("expected_session_id");
+	accepted(&rig.server, &cell).await;
+	let id = cell["body"]["operation_id"].as_str().unwrap();
+	let session = command_record(rig.root.path(), id)["session_operation_id"].clone();
+	let session = command_record(rig.root.path(), session.as_str().unwrap());
+	assert_eq!(session["cwd"], ".");
 }
 
 /// A Runner that ended while it stopped the interpreter of an aborted cell, and

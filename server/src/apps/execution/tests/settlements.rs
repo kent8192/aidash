@@ -25,6 +25,7 @@ use crate::database::{
 use crate::domain::{NewTask, RecoveryState, RunState, Task, TaskStatus, TerminalState};
 use aidash_application::{
 	ports::settlement::{SettlementRepository as _, TerminalFence},
+	settlement_mappers::map_application_error,
 	tenancy::TenancyScope,
 };
 use aidash_domain::{
@@ -810,6 +811,76 @@ async fn settlement_record_persists_with_rls_and_idempotent_replay_and_ack(
 	));
 }
 
+#[test]
+fn boundary_failure_disclosure_and_forbidden_http_body_preserve_adr_0120() {
+	let app_err = aidash_application::Error::ForbiddenBecause(ForbiddenReason::ReadRecheckFailed);
+	assert_eq!(app_err.to_string(), "forbidden");
+	let mapped = map_application_error(&app_err);
+	assert_eq!(
+		mapped,
+		BoundaryFailure::Authority(ForbiddenReason::ReadRecheckFailed)
+	);
+	assert_eq!(mapped.public_code(), "authority.denied");
+
+	// The external and model tier is the public code alone.
+	assert_eq!(
+		json!(mapped.disclose_external_or_model()),
+		json!({"public_code": "authority.denied"})
+	);
+
+	// Same-node without reveal_authority_reason still hides ForbiddenReason.
+	let redacted =
+		mapped.disclose_same_node_authorized(Some(Uuid::nil()), Some("hidden".into()), false);
+	assert!(redacted.same_node_failure().is_none());
+	assert!(redacted.scoped_detail().is_none());
+
+	// Outward HTTP body stays identical ("forbidden") per ADR 0120.
+	let server_err: crate::Error = app_err.into();
+	let resp = server_err.http_response();
+	assert_eq!(resp.status, reinhardt::StatusCode::FORBIDDEN);
+	let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+	assert_eq!(body, json!({"error": "forbidden"}));
+}
+
+#[rstest]
+#[tokio::test]
+async fn new_invocation_requires_one_journal_statement(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let w = World::new(database.await, run).await;
+	let run = w.run().await;
+	let mut tx = w.begin().await;
+	let key = format!("{}:second", run.id);
+	let input = json!({"path":"file"});
+	let (opened, sql) = crate::egress_tests::statements::recorded(w.store.start_invocation_in(
+		&mut tx,
+		&run,
+		&key,
+		"workspace_write",
+		&input,
+		false,
+	))
+	.await;
+	let (first, unexecuted) = opened.unwrap();
+	assert!(unexecuted);
+	assert_eq!(first.status, "STARTED");
+	assert_eq!(sql.iter().filter(|s| s.contains("invocations")).count(), 1);
+	tx.commit().await.unwrap();
+
+	// The first attempt may already have had its effect.
+	let mut tx = w.begin().await;
+	let (retry, unexecuted) = w
+		.store
+		.start_invocation_in(&mut tx, &run, &key, "workspace_write", &input, false)
+		.await
+		.unwrap();
+	assert!(!unexecuted);
+	assert_eq!(retry.status, "UNCERTAIN");
+	assert_eq!(retry.created_at, first.created_at);
+	tx.rollback().await.unwrap();
+}
+
 /// The port believes the caller only about how the attempt ended.
 #[rstest]
 #[tokio::test]
@@ -946,6 +1017,350 @@ async fn the_port_settles_from_the_rows_and_not_from_the_callers_record(
 	.unwrap();
 	assert_eq!(replayed, settled);
 	assert_eq!(resources().await, closed);
+}
+
+/// Both settlement refusal sites (`require_proof_in` via `SettlementRepository::settle`
+/// and `settle_attempt` via `Store::transition_in`) report only the Run ID and differing
+/// verdict reference field names without disclosing Goal text, verdict IDs, or digests (#2296).
+#[rstest]
+#[tokio::test]
+async fn refused_verdict_settlements_log_differing_dimensions_without_disclosing_values(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	use aidash_domain::{
+		goal::{Judgment, Verdict, VerdictRecord},
+		settlement::{AdoptedVerdictRef, EvidenceFingerprint},
+	};
+	use std::{
+		fmt::{Debug, Write as _},
+		sync::{Arc, Mutex, OnceLock},
+	};
+	use tracing::{
+		Dispatch, Event, Level, Metadata, Subscriber,
+		field::{Field, Visit},
+		instrument::WithSubscriber,
+		level_filters::LevelFilter,
+		span::{Attributes, Id, Record as SpanRecord},
+		subscriber::Interest,
+	};
+
+	#[derive(Clone, Default)]
+	struct RefusalRecorder(Arc<Mutex<Vec<String>>>);
+	struct Fields(String);
+	impl Visit for Fields {
+		fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+			let _ = write!(self.0, "{}={value:?} ", field.name());
+		}
+	}
+	impl Subscriber for RefusalRecorder {
+		fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+			Interest::sometimes()
+		}
+		fn max_level_hint(&self) -> Option<LevelFilter> {
+			Some(LevelFilter::TRACE)
+		}
+		fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+			*metadata.level() <= Level::WARN && metadata.target().contains("settlement::terminal")
+		}
+		fn new_span(&self, _: &Attributes<'_>) -> Id {
+			Id::from_u64(1)
+		}
+		fn record(&self, _: &Id, _: &SpanRecord<'_>) {}
+		fn record_follows_from(&self, _: &Id, _: &Id) {}
+		fn event(&self, event: &Event<'_>) {
+			let mut text = Fields(String::new());
+			event.record(&mut text);
+			self.0.lock().unwrap().push(text.0);
+		}
+		fn enter(&self, _: &Id) {}
+		fn exit(&self, _: &Id) {}
+	}
+	async fn capture_warnings<T>(future: impl std::future::Future<Output = T>) -> (T, Vec<String>) {
+		static ALWAYS_TRACE: OnceLock<Dispatch> = OnceLock::new();
+		ALWAYS_TRACE.get_or_init(|| Dispatch::new(RefusalRecorder::default()));
+		let recorder = RefusalRecorder::default();
+		let value = future
+			.with_subscriber(Dispatch::new(recorder.clone()))
+			.await;
+		let events = recorder.0.lock().unwrap().clone();
+		(value, events)
+	}
+
+	let w = World::new(database.await, run).await;
+	let (task, run_row) = (w.task().await, w.run().await);
+	let current = AttemptId::for_run(w.run, 0);
+	let fence = TerminalFence {
+		task_id: w.task,
+		task_revision: task.revision,
+		run_revision: Some(run_row.revision),
+	};
+	let repository = w.repository();
+	let make_ref = |id: Uuid, attempt: AttemptId, goal_revision: u64, digit: &str| {
+		AdoptedVerdictRef::new(
+			id,
+			attempt,
+			goal_revision,
+			EvidenceFingerprint::new(Sha256Digest::parse(&digit.repeat(64)).unwrap()),
+		)
+		.unwrap()
+	};
+	let make_record = |disposition: RunDisposition| {
+		SettlementRecord::new(
+			SettlementId::for_attempt(current),
+			SettlementOutcome::RunAttempt {
+				task_id: w.task,
+				run_id: w.run,
+				attempt_id: current,
+				disposition,
+			},
+			vec![],
+			vec![],
+			vec![],
+			None,
+			Utc::now(),
+		)
+		.unwrap()
+	};
+	let assert_refusal_log = |events: &[String], expected_diff: &str, secret_values: &[&str]| {
+		assert_eq!(events.len(), 1, "expected one refusal warning: {events:?}");
+		let line = &events[0];
+		assert!(
+			line.contains("settlement refused a different Goal verdict"),
+			"{line}"
+		);
+		assert!(line.contains(&w.run.to_string()), "{line}");
+		assert!(
+			line.contains(&format!("differences={expected_diff}")),
+			"expected differences={expected_diff}, got: {line}"
+		);
+		assert!(!line.contains("Produce quarterly report"), "{line}");
+		for secret in secret_values {
+			assert!(
+				!line.contains(secret),
+				"log must not disclose {secret}: {line}"
+			);
+		}
+	};
+
+	// 1. require_proof_in: no adopted Goal verdict yet -> missing_adopted.
+	let fabricated_id = Uuid::from_u128(0x0011_2233_4455_6677_8899_aabb_ccdd_eeff);
+	let fabricated_digest = "f".repeat(64);
+	let fabricated = make_ref(fabricated_id, current, 1, "f");
+	let missing_adopted_transition =
+		TerminalTransition::from_settlement(make_record(RunDisposition::Completed {
+			verdict_ref: Some(fabricated),
+		}))
+		.unwrap();
+	let (result, events) = capture_warnings(test_root(async |outside| {
+		repository
+			.settle(outside, &w.acme, &missing_adopted_transition, &fence)
+			.await
+	}))
+	.await;
+	assert!(matches!(
+		result,
+		Err(aidash_application::Error::Conflict(_))
+	));
+	assert_refusal_log(
+		&events,
+		r#"["missing_adopted"]"#,
+		&[&fabricated_id.to_string(), &fabricated_digest],
+	);
+
+	// Persist a real adopted Goal verdict through the Reinhardt-backed goals repository.
+	let mut tx = w.begin().await;
+	let recorded = goals::record(
+		tx.as_mut(),
+		w.task,
+		&VerdictRecord {
+			run_id: w.run,
+			response_epoch: 1,
+			goal: "Produce quarterly report".into(),
+			judgment: Judgment {
+				verdict: Verdict::Met,
+				reason: "Verified against quarterly figures".into(),
+				unmet_criterion: None,
+				correction: None,
+			},
+			model: None,
+			same_family_judge: false,
+			cost_nanocredits: None,
+			judged_at: Utc::now(),
+			input_digest: Some(Sha256Digest::parse(&"a".repeat(64)).unwrap()),
+			identity: None,
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let goal_revision = recorded.identity.as_ref().unwrap().goal_revision;
+	let adopted = recorded.adopt(current, goal_revision).unwrap();
+	let adopted_id = adopted.verdict_id().to_string();
+	let adopted_digest = adopted
+		.evidence_fingerprint()
+		.as_digest()
+		.as_str()
+		.to_owned();
+	let task = w.task().await;
+
+	// 2. require_proof_in: evidence_fingerprint mismatch only.
+	let bad_digest_ref = make_ref(
+		adopted.verdict_id(),
+		adopted.attempt_id(),
+		adopted.goal_revision(),
+		"b",
+	);
+	let bad_digest_record = make_record(RunDisposition::Completed {
+		verdict_ref: Some(bad_digest_ref),
+	});
+	let (result, events) = capture_warnings(test_root(async |outside| {
+		repository
+			.settle(
+				outside,
+				&w.acme,
+				&TerminalTransition::from_settlement(bad_digest_record).unwrap(),
+				&fence,
+			)
+			.await
+	}))
+	.await;
+	assert!(matches!(
+		result,
+		Err(aidash_application::Error::Conflict(_))
+	));
+	assert_refusal_log(
+		&events,
+		r#"["evidence_fingerprint"]"#,
+		&[&adopted_id, &adopted_digest, &"b".repeat(64)],
+	);
+
+	// 3. require_proof_in: verdict_id, goal_revision, and evidence_fingerprint mismatch.
+	let other_verdict_id = Uuid::from_u128(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00);
+	let different_ref = make_ref(other_verdict_id, current, adopted.goal_revision() + 1, "c");
+	let different_verdict_record = make_record(RunDisposition::Completed {
+		verdict_ref: Some(different_ref.clone()),
+	});
+	let (result, events) = capture_warnings(test_root(async |outside| {
+		repository
+			.settle(
+				outside,
+				&w.acme,
+				&TerminalTransition::from_settlement(different_verdict_record).unwrap(),
+				&fence,
+			)
+			.await
+	}))
+	.await;
+	assert!(matches!(
+		result,
+		Err(aidash_application::Error::Conflict(_))
+	));
+	assert_refusal_log(
+		&events,
+		r#"["verdict_id", "goal_revision", "evidence_fingerprint"]"#,
+		&[
+			&adopted_id,
+			&other_verdict_id.to_string(),
+			&adopted_digest,
+			&"c".repeat(64),
+		],
+	);
+
+	// 4. settle_attempt via Store::transition_in: missing_received.
+	let mut impossible_causes = RunCauses::default();
+	impossible_causes.end(TerminalCause::failed(
+		TerminalKind::GoalImpossible,
+		"goal impossible",
+	));
+	let failed_without_verdict = make_record(RunDisposition::Failed {
+		failure: SUMMARY_REJECTED,
+	});
+	let mut tx = w.begin().await;
+	let (result, events) = capture_warnings(w.store.transition_in(
+		&mut tx,
+		w.task,
+		task.revision,
+		&w.owner,
+		TaskStatus::Failed,
+		&Ending {
+			evidence: AttemptEvidence {
+				causes: Some(&impossible_causes),
+				adopted: Some(adopted.clone()),
+				..AttemptEvidence::default()
+			},
+			received: Some(&failed_without_verdict),
+			..Ending::default()
+		},
+	))
+	.await;
+	tx.rollback().await.unwrap();
+	assert!(matches!(result, Err(crate::Error::Conflict(_))));
+	assert_refusal_log(
+		&events,
+		r#"["missing_received"]"#,
+		&[&adopted_id, &adopted_digest],
+	);
+
+	// 5. settle_attempt via Store::transition_in: all four fields differing
+	// (including attempt_id against the adopted verdict).
+	let other_attempt = AttemptId::for_run(w.run, 1);
+	let other_attempt_adopted = make_ref(
+		adopted.verdict_id(),
+		other_attempt,
+		adopted.goal_revision(),
+		"d",
+	);
+	let different_impossible_record = make_record(RunDisposition::GoalImpossible {
+		verdict_ref: different_ref,
+	});
+	let mut tx = w.begin().await;
+	let (result, events) = capture_warnings(w.store.transition_in(
+		&mut tx,
+		w.task,
+		task.revision,
+		&w.owner,
+		TaskStatus::Failed,
+		&Ending {
+			evidence: AttemptEvidence {
+				causes: Some(&impossible_causes),
+				adopted: Some(other_attempt_adopted),
+				..AttemptEvidence::default()
+			},
+			received: Some(&different_impossible_record),
+			..Ending::default()
+		},
+	))
+	.await;
+	tx.rollback().await.unwrap();
+	assert!(matches!(result, Err(crate::Error::Conflict(_))));
+	assert_refusal_log(
+		&events,
+		r#"["verdict_id", "attempt_id", "goal_revision", "evidence_fingerprint"]"#,
+		&[
+			&adopted_id,
+			&other_verdict_id.to_string(),
+			&"c".repeat(64),
+			&"d".repeat(64),
+		],
+	);
+
+	// 6. Positive control: settling with the exact adopted verdict succeeds with no refusal warning.
+	let valid_transition =
+		TerminalTransition::from_settlement(make_record(RunDisposition::Completed {
+			verdict_ref: Some(adopted.clone()),
+		}))
+		.unwrap();
+	let (settled, events) = capture_warnings(test_root(async |outside| {
+		repository
+			.settle(outside, &w.acme, &valid_transition, &fence)
+			.await
+	}))
+	.await;
+	let settled = settled.unwrap();
+	assert!(events.is_empty(), "unexpected refusal warning: {events:?}");
+	assert_eq!(settled.outcome().verdict_ref(), Some(&adopted));
+	assert_eq!(w.task().await.status, TaskStatus::Completed);
 }
 
 /// The port refuses what only another caller can prove: a Run of another Node,
@@ -1540,6 +1955,118 @@ async fn taint(tx: &mut Transaction, task: Uuid) {
 	.unwrap();
 }
 
+/// What the parent gave up is recorded however the parent itself ends (#1952).
+#[rstest]
+#[case::failed(TaskStatus::Failed)]
+#[case::cancelled(TaskStatus::Cancelled)]
+#[tokio::test]
+async fn a_parent_that_does_not_complete_still_names_the_children_it_abandoned(
+	#[future] database: DatabaseFixture,
+	run: Record,
+	#[case] status: TaskStatus,
+) {
+	let w = World::new(database.await, run).await;
+	let parent = w.task().await;
+	let child = w
+		.store
+		.create_task(
+			&w.acme,
+			parent.thread_id,
+			&new_task("Early", None, Some(parent.id)),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	made_by(&w.store, child.id, w.run).await;
+	assert_eq!(
+		w.store
+			.abandon_unassigned_for_run(&w.acme, parent.id, &w.owner, w.run, &[child.id])
+			.await
+			.unwrap(),
+		vec![child.id]
+	);
+
+	let causes = summary_rejected();
+	let ending = Ending {
+		evidence: AttemptEvidence {
+			causes: Some(&causes),
+			cancelled: Some(CancelReason::AuthorityRevoked),
+			..AttemptEvidence::default()
+		},
+		..Ending::default()
+	};
+	let parent = w.task().await;
+	let mut tx = w.begin().await;
+	w.store
+		.transition_in(
+			&mut tx,
+			parent.id,
+			parent.revision,
+			&w.owner,
+			status,
+			&ending,
+		)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	let settled = w.settled().await;
+	let SettlementOutcome::RunAttempt {
+		run_id,
+		disposition,
+		..
+	} = settled.outcome()
+	else {
+		panic!("the parent's Run ends with it: {settled:?}");
+	};
+	assert_eq!(*run_id, w.run);
+	assert_eq!(
+		*disposition,
+		if status == TaskStatus::Failed {
+			RunDisposition::Failed {
+				failure: SUMMARY_REJECTED,
+			}
+		} else {
+			RunDisposition::Cancelled {
+				reason: CancelReason::AuthorityRevoked,
+			}
+		}
+	);
+	let [abandoned] = settled.abandoned_children() else {
+		panic!("{:?}", settled.abandoned_children());
+	};
+	assert_eq!(abandoned.task_id, child.id);
+	assert_eq!(abandoned.title, "Early");
+	assert!(abandoned.early_abandonment);
+	// The call the Run left open is recovered by the same end.
+	assert_eq!(settled.unrecorded_calls().len(), 1);
+
+	// The Run ends later and adopts what its Task settled.
+	let mut run = w.run().await;
+	run.state = RunState::Failed(TerminalState {});
+	run.causes = summary_rejected();
+	let saved = w
+		.store
+		.save_run(
+			&w.acme,
+			&run,
+			w.worker,
+			aidash_domain::run_state::RunEventKind::Failed,
+		)
+		.await
+		.unwrap();
+	assert_eq!(
+		saved.phase(),
+		if status == TaskStatus::Failed {
+			aidash_domain::RunPhase::Failed
+		} else {
+			aidash_domain::RunPhase::Cancelled
+		}
+	);
+	assert_eq!(w.settled().await, settled);
+}
+
 #[rstest]
 #[tokio::test]
 async fn one_worker_claims_the_judgment_and_replays_the_committed_home_receipt(
@@ -1762,6 +2289,122 @@ async fn home_rejects_a_judgment_of_a_restored_goal_even_on_replay(
 	);
 }
 
+/// A worker may stop after closing the inbox but before freezing the result.
+/// The next worker must still send the verdict the Home identified (#2296).
+#[rstest]
+#[case::met(aidash_domain::goal::Verdict::Met, aidash_domain::RunPhase::Completed)]
+#[case::impossible(
+	aidash_domain::goal::Verdict::Impossible,
+	aidash_domain::RunPhase::Failed
+)]
+#[tokio::test]
+async fn finalization_preserves_the_home_verdict_for_freeze_after_restart(
+	#[future] database: DatabaseFixture,
+	run: Record,
+	#[case] verdict: aidash_domain::goal::Verdict,
+	#[case] phase: aidash_domain::RunPhase,
+) {
+	use aidash_domain::goal::{Judgment, VerdictRecord};
+
+	let w = World::new(database.await, run).await;
+	let mut run = w.run().await;
+	let proposed = VerdictRecord {
+		run_id: run.id,
+		response_epoch: run.state.tool().unwrap().response_epoch,
+		goal: w.task().await.goal.unwrap(),
+		judgment: Judgment {
+			verdict,
+			reason: "Reviewed the report.".into(),
+			unmet_criterion: None,
+			correction: None,
+		},
+		model: None,
+		same_family_judge: false,
+		cost_nanocredits: None,
+		judged_at: Utc::now(),
+		input_digest: None,
+		identity: None,
+	};
+	let mut tx = w.begin().await;
+	let recorded = goals::record(tx.as_mut(), w.task, &proposed).await.unwrap();
+	tx.commit().await.unwrap();
+	let expected = recorded
+		.adopt(
+			AttemptId::for_run(run.id, 0),
+			recorded.identity.as_ref().unwrap().goal_revision,
+		)
+		.unwrap();
+	run.context.final_completion = Some(Box::new(aidash_domain::deliverable::Completion::new(
+		w.task,
+		&run.completion_key(),
+		"Report reviewed.".into(),
+		Some(recorded.judgment.clone()),
+	)));
+	run.context.goal_judging.last = Some(Box::new(recorded));
+	assert!(
+		w.store
+			.begin_final_completion(&w.acme, &run, w.worker)
+			.await
+			.unwrap()
+	);
+
+	let writer = w.run().await.metadata();
+	// Freeze from the committed row alone, without a worker's in-memory verdict.
+	let mut tx = w.begin().await;
+	let frozen = terminal::freeze_in(
+		tx.as_mut(),
+		&writer,
+		phase,
+		&Ending::default(),
+		SettlementVersion::Frozen,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(frozen.record.outcome().verdict_ref(), Some(&expected));
+}
+
+#[rstest]
+#[case::legacy(SettlementVersion::HomeOnly)]
+#[case::current(SettlementVersion::Frozen)]
+#[tokio::test]
+async fn a_declaration_cannot_be_cancelled_as_unsent_after_freezing(
+	#[future] database: DatabaseFixture,
+	mut run: Record,
+	#[case] version: SettlementVersion,
+) {
+	run.context.0["task_outcome"] = json!({"outcome":"could_not","reason":"instrument offline"});
+	let w = World::new(database.await, run).await;
+	let phase = aidash_domain::RunPhase::Cancelled;
+	let writer = w.run().await.metadata();
+	let mut tx = w.begin().await;
+	assert!(
+		terminal::run_end_in(tx.as_mut(), w.run, phase)
+			.await
+			.unwrap()
+			.has_unsettled_declaration()
+	);
+	terminal::freeze_in(
+		tx.as_mut(),
+		&writer,
+		aidash_domain::RunPhase::Failed,
+		&Ending::default(),
+		version,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let mut tx = w.begin().await;
+	assert!(
+		!terminal::run_end_in(tx.as_mut(), w.run, phase)
+			.await
+			.unwrap()
+			.has_unsettled_declaration()
+	);
+	tx.commit().await.unwrap();
+}
+
 #[rstest]
 #[case::owner(true)]
 #[case::revision(false)]
@@ -1792,6 +2435,52 @@ async fn a_superseded_freeze_cannot_recover_calls(
 	));
 	tx.commit().await.unwrap();
 	assert!(w.run().await.context.final_settlement.is_none());
+}
+
+/// A former delivery owner cannot freeze a contradictory new intent after
+/// the attempt has already settled (ADR 0253 Section 1).
+#[rstest]
+#[case::legacy(SettlementVersion::HomeOnly)]
+#[case::current(SettlementVersion::Frozen)]
+#[tokio::test]
+async fn a_late_freeze_cannot_replace_an_already_settled_attempt(
+	#[future] database: DatabaseFixture,
+	run: Record,
+	#[case] version: SettlementVersion,
+) {
+	let w = World::new(database.await, run).await;
+	let writer = w.run().await.metadata();
+	let settled = w.fail().await;
+	let before = w.run().await;
+	assert_eq!(before.phase(), aidash_domain::RunPhase::Failed);
+	assert!(before.context.final_settlement.is_none());
+
+	// A former worker got its Home capability reply before losing ownership.
+	// Its deferred freeze must not create another intent for this ended attempt.
+	let mut tx = w.begin().await;
+	let stale = terminal::freeze_in(
+		tx.as_mut(),
+		&writer,
+		aidash_domain::RunPhase::Cancelled,
+		&Ending::cancelled(CancelReason::AuthorityRevoked),
+		version,
+	)
+	.await;
+	if stale.is_ok() {
+		tx.commit().await.unwrap();
+	} else {
+		tx.rollback().await.unwrap();
+	}
+	let after = w.run().await;
+	assert_eq!(after.phase(), before.phase());
+	assert_eq!(after.revision, before.revision);
+	assert!(after.context.final_settlement.is_none());
+	assert_eq!(w.settled().await, settled);
+	// A canonical, already-settled receipt is also safe; a contradictory
+	// successful freeze is not.
+	if let Ok(frozen) = stale {
+		assert_eq!(frozen.record, settled);
+	}
 }
 
 /// The settlement a Home hears is fixed before the first send, with the version

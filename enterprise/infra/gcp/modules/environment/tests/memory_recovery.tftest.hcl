@@ -16,6 +16,18 @@ variables {
   cluster              = { name = "aidash", location = "us-central1", workload_pool = "aidash-fixture.svc.id.goog", node_locations = ["us-central1-a"] }
   environment          = { kind = "production", incarnation = "aaaaaaaaaaaa", running = true, spot = false, nodes = 1, machine_type = "n2-standard-4" }
 }
+run "nonproduction_is_explicit_opt_in" {
+  command = plan
+  variables {
+    deployment_tier = "nonproduction"
+    environment_id  = "test"
+    environment     = { kind = "test", incarnation = "aaaaaaaaaaaa", running = true, spot = true, nodes = 1, machine_type = "n2-standard-4" }
+  }
+  assert {
+    condition     = !output.memory_recovery.required && length(google_storage_bucket.memory_history) == 0 && length(google_service_account.memory_jobs) == 0
+    error_message = "Ordinary local/nonproduction profiles remain opt-in."
+  }
+}
 run "production_keeps_history_without_body_retention_leftovers" {
   command = apply
   assert {
@@ -45,5 +57,18 @@ run "production_keeps_history_without_body_retention_leftovers" {
       google_service_account_iam_member.memory_jobs["prune"].member == "serviceAccount:aidash-fixture.svc.id.goog[aidash-production/app-aidash-memory-prune]"
     )
     error_message = "Safety writers cannot delete or overwrite; backup and prune have distinct bucket-scoped identities."
+  }
+}
+run "maximum_project_ids_keep_bucket_names_valid" {
+  command   = plan
+  state_key = "maximum-project-id"
+  variables { project_id = "paaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+  assert {
+    condition = (
+      length(google_storage_bucket.memory_history[0].name) <= 63 &&
+      length(google_storage_bucket.memory_archives[0].name) <= 63 &&
+      google_storage_bucket.memory_history[0].name != google_storage_bucket.memory_archives[0].name
+    )
+    error_message = "Valid 30-character project IDs must produce valid distinct GCS bucket names."
   }
 }

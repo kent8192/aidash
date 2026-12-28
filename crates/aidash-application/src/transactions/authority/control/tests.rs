@@ -552,6 +552,47 @@ impl AuthorityRepository for Repository {
 }
 
 #[rstest]
+#[tokio::test]
+async fn submission_holds_admission_until_remote_preflight_then_commits_before_waking(
+	origin: Origin,
+	manifest: Manifest,
+) {
+	// Arrange: admission starts without a coordinator record.
+	let repository = Repository::new(origin.clone());
+	// Act.
+	let result = submit(Arc::new(repository.clone()), &principal(&origin), &manifest)
+		.await
+		.unwrap();
+	// Assert: no durable record or binding precedes successful remote admission.
+	assert_eq!(result, sealed(&manifest, &result.seed));
+	let state = repository.state.lock().unwrap();
+	assert_eq!(state.status.as_ref(), Some(&result));
+	assert_eq!(state.binding.as_ref().unwrap().subjects, vec!["owner"]);
+	let calls: Vec<&str> = state
+		.log
+		.iter()
+		.filter(|call| !call.starts_with("require:"))
+		.map(String::as_str)
+		.collect();
+	assert_eq!(
+		calls,
+		[
+			"source",
+			"status",
+			"gate",
+			"transfer",
+			"submit",
+			"bind:submission",
+			"preflight:aidash://peer/airy-hawk-2lu4as22",
+			"coordinator.submit.before",
+			"commit:submission",
+			"coordinator.submit.after",
+			"wake"
+		]
+	);
+}
+
+#[rstest]
 #[case("require:transaction.submit:thread", true, "rollback:denied")]
 #[case(
 	"preflight:aidash://peer/airy-hawk-2lu4as22",
@@ -659,6 +700,81 @@ async fn preflight_reservation_is_immutable_and_denials_do_not_replace_it(
 		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(repository.log(), Vec::<String>::new());
+}
+
+#[rstest]
+#[case(Some("ABORT"), true, false)]
+#[case(None, false, true)]
+#[tokio::test]
+async fn ticket_requires_an_undecided_record_and_a_pending_attempt(
+	origin: Origin,
+	manifest: Manifest,
+	#[case] decision: Option<&str>,
+	#[case] pending: bool,
+	#[case] queries_attempt: bool,
+) {
+	let repository = Repository::new(origin);
+	let mut stored = status(&manifest);
+	stored.decision = decision.map(str::to_owned);
+	{
+		let mut state = repository.state.lock().unwrap();
+		state.status = Some(stored);
+		state.pending = pending;
+	}
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| ticket(
+			outside,
+			Arc::new(repository.clone()),
+			manifest.id,
+			"aidash://peer/airy-hawk-2lu4as22"
+		)
+		.await)
+		.await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	let calls = repository.log();
+	assert_eq!(
+		calls.iter().any(|call| call == "pending-attempt"),
+		queries_attempt
+	);
+	assert!(!calls.iter().any(|call| call.starts_with("require:")));
+	assert_eq!(calls.last().map(String::as_str), Some("rollback:denied"));
+}
+
+#[rstest]
+#[case("authority.issue.before", false, "rollback:control")]
+#[case("authority.issue.after", true, "authority.issue.after")]
+#[tokio::test]
+async fn issue_faults_preserve_only_committed_attempts(
+	origin: Origin,
+	manifest: Manifest,
+	#[case] fault: &str,
+	#[case] durable: bool,
+	#[case] last: &str,
+) {
+	let repository = Repository::new(origin);
+	repository.state.lock().unwrap().failure = Some(fault.into());
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| issue(
+			outside,
+			Arc::new(repository.clone()),
+			&status(&manifest),
+			PEER
+		)
+		.await)
+		.await,
+		Err(Error::Internal(_))
+	));
+	let state = repository.state.lock().unwrap();
+	assert_eq!(
+		state.attempts,
+		if durable {
+			vec![(manifest.id, "aidash://peer/airy-hawk-2lu4as22".into())]
+		} else {
+			vec![]
+		}
+	);
+	assert_eq!(state.log.last().map(String::as_str), Some(last));
 }
 
 #[rstest]
@@ -819,6 +935,72 @@ async fn admission_requires_the_reserved_subject_chain_and_exact_remote_proof(
 	assert_eq!(
 		repository.state.lock().unwrap().binding.as_ref(),
 		Some(&bound)
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn read_access_rejects_current_local_identity_changes_before_policy_checks(
+	origin: Origin,
+	manifest: Manifest,
+) {
+	let repository = Repository::new(origin.clone());
+	let input = sealed_request(&manifest, SEED, &origin, &repository.node).unwrap();
+	{
+		let mut state = repository.state.lock().unwrap();
+		state.binding = Some(Binding {
+			request: input.clone(),
+			local: origin.clone(),
+			subjects: vec!["owner".into()],
+		});
+		let mut changed = origin;
+		changed.credential_id = Uuid::from_u128(77);
+		state.local = Some(changed);
+	}
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| read_access(
+			outside,
+			Arc::new(repository.clone()),
+			&manifest.coordinator,
+			&input
+		)
+		.await)
+		.await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	assert_eq!(
+		repository.log(),
+		["mapped", "audit:false", "rollback:denied"]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn submission_fanout_is_bounded_to_eight_independent_participants(
+	origin: Origin,
+	mut manifest: Manifest,
+) {
+	let local = manifest.participants[0].clone();
+	manifest.participants = vec![local.clone()];
+	for index in 0..15 {
+		manifest.participants.push(Participant {
+			node_id: format!("aidash://peer{index:02}/airy-hawk-2lu4as22"),
+			mutations: local.mutations.clone(),
+		});
+	}
+	let repository = Repository::new(origin.clone());
+	submit(Arc::new(repository.clone()), &principal(&origin), &manifest)
+		.await
+		.unwrap();
+	assert_eq!(repository.peak.load(Ordering::SeqCst), 8);
+	assert_eq!(repository.concurrent.load(Ordering::SeqCst), 0);
+	assert_eq!(
+		repository
+			.log()
+			.iter()
+			.filter(|call| call.starts_with("preflight:"))
+			.count(),
+		15
 	);
 }
 
@@ -1039,6 +1221,85 @@ async fn concurrent_commit_remains_irrevocable_after_authorized_subject_abort(
 }
 
 #[rstest]
+#[case::transition("abort", & ["abort", "rollback:submission"], None)]
+#[case::status("status:submission", & ["abort", "status:submission", "rollback:submission"], None)]
+#[case::before("coordinator.abort.before", & ["abort", "status:submission", "coordinator.abort.before", "rollback:submission"], None)]
+#[case::after("coordinator.abort.after", & ["abort", "status:submission", "coordinator.abort.before", "commit:submission", "coordinator.abort.after"], Some("ABORT"))]
+#[tokio::test]
+async fn subject_abort_faults_preserve_the_native_commit_boundary(
+	origin: Origin,
+	manifest: Manifest,
+	#[case] failure: &str,
+	#[case] suffix: &[&str],
+	#[case] decision: Option<&str>,
+) {
+	let repository = Repository::new(origin.clone());
+	let stored = status(&manifest);
+	{
+		let mut state = repository.state.lock().unwrap();
+		state.status = Some(stored.clone());
+		state.failure = Some(failure.into());
+	}
+	assert!(
+		matches!(crate::OutsideTx::test_root(async |outside|manage(outside,Arc::new(repository.clone()), &principal(&origin), &stored, "transaction.abort").await).await, Err(Error::Internal(message)) if message == failure)
+	);
+	assert_eq!(
+		repository
+			.state
+			.lock()
+			.unwrap()
+			.status
+			.as_ref()
+			.unwrap()
+			.decision
+			.as_deref(),
+		decision
+	);
+	let calls = repository.log();
+	assert_eq!(&calls[calls.len() - suffix.len()..], suffix);
+}
+
+#[rstest]
+#[tokio::test]
+async fn only_the_coordinator_and_nodes_of_the_submitting_tenant_skip_the_remote_preflight(
+	origin: Origin,
+) {
+	let repository = Repository::new(origin.clone());
+	{
+		let mut state = repository.state.lock().unwrap();
+		state
+			.tenants
+			.push(("aidash://home/same-tenant-node".into(), "tenant".into()));
+		state
+			.tenants
+			.push(("aidash://home/other-tenant-node".into(), "other".into()));
+	}
+	let coordinator = "aidash://home/airy-hawk-2lu4as22";
+	let needs = |node: &'static str| {
+		let repository = &repository;
+		let tenant = origin.tenant.clone();
+		async move {
+			remote_node(repository, &tenant, coordinator, node)
+				.await
+				.unwrap()
+		}
+	};
+	assert!(!needs(coordinator).await, "the coordinator's own Node");
+	assert!(
+		!needs("aidash://home/same-tenant-node").await,
+		"a Node of the submitting Tenant"
+	);
+	assert!(
+		needs("aidash://home/other-tenant-node").await,
+		"another Tenant's Node on this Deployment is remote"
+	);
+	assert!(
+		needs("aidash://peer/airy-hawk-2lu4as22").await,
+		"a Node elsewhere"
+	);
+}
+
+#[rstest]
 #[tokio::test]
 async fn a_participant_admits_only_the_binding_made_for_its_own_targets(
 	origin: Origin,
@@ -1115,6 +1376,21 @@ async fn a_participant_refuses_a_share_whose_part_is_for_another_node(
 		.await,
 		Err(Error::ForbiddenBecause(_))
 	));
+}
+
+/// Disclosure is no permission (#1108): a policy that denies it blocks
+/// neither submission nor its remote preflight.
+#[rstest]
+#[tokio::test]
+async fn a_policy_denying_disclosure_does_not_block_submission(origin: Origin, manifest: Manifest) {
+	let repository = Repository::new(origin.clone());
+	repository.state.lock().unwrap().denial = Some("require:transaction.disclose:thread".into());
+	submit(Arc::new(repository.clone()), &principal(&origin), &manifest)
+		.await
+		.unwrap();
+	let log = repository.log();
+	assert!(!log.iter().any(|call| call.contains("transaction.disclose")));
+	assert!(log.iter().any(|call| call == "commit:submission"));
 }
 
 /// Every Node's preflight and the binding carry the stored seed's digest,

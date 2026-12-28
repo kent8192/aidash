@@ -319,4 +319,15 @@ mod tests {
 		);
 		assert!(effects_within(&scope(app), &config(effects)).is_ok());
 	}
+
+	#[rstest]
+	#[case::never_sent(false, InvocationStatus::Refused)]
+	#[case::no_answer(true, InvocationStatus::Uncertain)]
+	fn a_lost_call_was_refused_or_its_end_is_not_known(
+		#[case] sent: bool,
+		#[case] status: InvocationStatus,
+	) {
+		let error = Error::Unavailable("gone".into());
+		assert_eq!(Lost { sent, error }.status(), status);
+	}
 }

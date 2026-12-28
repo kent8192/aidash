@@ -18,3 +18,8 @@ fn a_node_serves_only_its_own_version(
 ) {
 	assert_eq!(compatible(local, peer), accepted);
 }
+
+#[test]
+fn the_current_version_is_0_6() {
+	assert_eq!(CURRENT, "0.6");
+}

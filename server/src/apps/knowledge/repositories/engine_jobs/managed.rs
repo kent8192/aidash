@@ -1146,7 +1146,41 @@ async fn already_queued(lease: &mut Lease<'_>, bank: &Bank, key: &str) -> Result
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
-	use crate::database::fixture::AccessFixture as _;
+	use crate::database::fixture::{AccessFixture as _, PoolFixture as _};
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn managed_parts_lock_by_job_id_and_keep_their_source_indices(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		db.tenant("acme").await;
+		let store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			aidash_domain::nodes::DeploymentId::parse("aidash://managed-parts").unwrap(),
+		)
+		.await
+		.unwrap();
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let seed = Uuid::nil();
+		let id = |part| {
+			crate::semantic::native_memory::request_id(seed, &format!("part:{part}")).unwrap()
+		};
+		assert!(id(0) > id(1));
+		let single = part_jobs(seed, 1).unwrap();
+		assert_eq!(single.as_slice(), &[(id(0), 0)]);
+		let jobs = part_jobs(seed, 3).unwrap();
+		assert_eq!(jobs.as_slice(), &[(id(2), 2), (id(1), 1), (id(0), 0)]);
+		for &(job, _) in jobs.iter() {
+			let row =
+				lock_job_with_deadline(tx.as_mut(), None, "engine_job_enqueue", job, None, None)
+					.await
+					.unwrap();
+			assert!(row.is_none());
+		}
+		tx.rollback().await.unwrap();
+	}
 
 	#[rstest::rstest]
 	#[tokio::test]

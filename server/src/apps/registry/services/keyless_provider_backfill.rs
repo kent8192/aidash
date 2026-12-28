@@ -165,3 +165,18 @@ pub(crate) fn backward() -> String {
 		false,
 	)
 }
+
+#[cfg(test)]
+mod tests {
+	#[test]
+	fn only_grant_less_definitions_change() {
+		let forward = super::forward();
+		assert_eq!(forward.matches("UPDATE").count(), 6);
+		assert_eq!(forward.matches("- 'prompt_cache'").count(), 2);
+		assert!(!super::backward().contains("prompt_cache"));
+		assert_eq!(forward.matches("provider_credential").count(), 4);
+		assert!(forward.contains("- 'provider_route'"));
+		assert!(forward.contains("IN ('openrouter', 'openai')"));
+		assert!(super::backward().contains("'\"openrouter\"'"));
+	}
+}

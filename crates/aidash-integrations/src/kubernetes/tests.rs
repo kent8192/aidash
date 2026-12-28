@@ -133,6 +133,70 @@ async fn projected_tokens_are_resolved_again_after_rotation() {
 }
 
 #[rstest]
+#[tokio::test]
+async fn stateful_sets_are_observed_beside_deployments() {
+	// Arrange: production runs its disk-holding workloads as StatefulSets (ADR 0067).
+	let workload = |name: &str| json!({"items":[{"metadata":{"name":name,"uid":name,"namespace":"tenant-a","labels":{"app.kubernetes.io/name":"aidash","app.kubernetes.io/instance":"release-a","app.kubernetes.io/component":name}},"spec":{"replicas":1},"status":{"readyReplicas":1}}],"metadata":{}});
+	let (deployment, stateful_set) = (workload("edge"), workload("server"));
+	let empty = json!({"items":[],"metadata":{}});
+	let router = Router::new()
+		.route(
+			"/apis/apps/v1/namespaces/tenant-a/deployments",
+			get(move || async move { Json(deployment) }),
+		)
+		.route(
+			"/apis/apps/v1/namespaces/tenant-a/statefulsets",
+			get(move || async move { Json(stateful_set) }),
+		)
+		.route(
+			"/api/v1/namespaces/tenant-a/pods",
+			get({
+				let empty = empty.clone();
+				move || async move { Json(empty) }
+			}),
+		)
+		.route(
+			"/api/v1/namespaces/tenant-a/events",
+			get(move || async move { Json(empty) }),
+		);
+	let (endpoint, _server) = serve(router).await;
+	let client = Kubernetes::new(settings(endpoint, String::new()));
+	// Act
+	let inventory = client.observe_with_token("fixture-token").await.unwrap();
+	// Assert
+	let roles: Vec<_> = inventory
+		.deployments
+		.iter()
+		.map(|workload| (workload.value.role.as_str(), workload.value.ready))
+		.collect();
+	assert_eq!(roles, [("edge", 1), ("server", 1)]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_four_lists_share_one_observation_limit() {
+	// Arrange: no list answers before all four have been requested.
+	let requested = Arc::new(tokio::sync::Barrier::new(4));
+	async fn handler(State(requested): State<Arc<tokio::sync::Barrier>>) -> Json<Value> {
+		requested.wait().await;
+		Json(json!({"items":[],"metadata":{}}))
+	}
+	let mut router = Router::new();
+	for path in [
+		"/apis/apps/v1/namespaces/tenant-a/deployments",
+		"/apis/apps/v1/namespaces/tenant-a/statefulsets",
+		"/api/v1/namespaces/tenant-a/pods",
+		"/api/v1/namespaces/tenant-a/events",
+	] {
+		router = router.route(path, get(handler));
+	}
+	let (endpoint, _server) = serve(router.with_state(requested)).await;
+	let client = Kubernetes::new(settings(endpoint, String::new()));
+	// Act and assert
+	client.observe_with_token("fixture-token").await.unwrap();
+}
+
+#[rstest]
 fn protocol_decoding_preserves_replica_conditions_and_restart_details() {
 	// Arrange
 	let metadata = |name: &str, release: &str| json!({"name":name,"uid":name,"namespace":"tenant-a","generation":2,"labels":{"app.kubernetes.io/name":"aidash","app.kubernetes.io/instance":release,"app.kubernetes.io/component":"worker"}});

@@ -985,6 +985,23 @@ async fn current_authority_and_complete_input_boundary_precede_journal_or_provid
 	}
 }
 #[rstest]
+#[tokio::test]
+async fn an_index_reconfigured_to_a_tenant_embedding_keeps_the_same_authority_path() {
+	// ADR 0006: the Home embeds Tenant-backed queries itself, so a Tenant
+	// embedding follows exactly the authority and journal steps of any other.
+	let mut repo = Repository::new();
+	repo.tenant_embedding = true;
+	let receipt = run_search(&repo, "aidash://receiver", operation())
+		.await
+		.unwrap();
+	assert_eq!(receipt.operation_id, operation().id);
+	assert_eq!(repo.authority.lock().unwrap().active, 0);
+	let trace = repo.trace.lock().unwrap();
+	assert!(trace.contains(&"candidates"));
+	assert!(trace.contains(&"claim"));
+	assert!(!trace.contains(&"finish_denied"));
+}
+#[rstest]
 #[case(true)]
 #[case(false)]
 #[tokio::test]
@@ -1052,6 +1069,36 @@ async fn empty_candidates_complete_one_attempt_without_provider_effects_and_reac
 			"drop_lease"
 		]
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn cached_receipt_replays_only_when_current_candidate_identity_still_matches() {
+	let repo = Repository::new();
+	repo.cached(&digest(&json!([])));
+	let receipt = run_search(&repo, "aidash://receiver", operation())
+		.await
+		.unwrap();
+	assert_eq!(receipt.retrieved_at, Utc.timestamp_opt(0, 0).unwrap());
+	assert_eq!(repo.authority.lock().unwrap().opened, 3);
+	let trace = repo.trace.lock().unwrap();
+	assert!(!trace.contains(&"claim"));
+	assert!(!trace.contains(&"complete"));
+	assert!(!trace.contains(&"expire_cache"));
+}
+#[rstest]
+#[tokio::test]
+async fn changed_candidate_set_expires_cached_receipt_before_claiming_a_new_attempt() {
+	let repo = Repository::new();
+	repo.cached("different candidates");
+	let receipt = run_search(&repo, "aidash://receiver", operation())
+		.await
+		.unwrap();
+	assert_eq!(receipt.candidate_digest, digest(&json!([])));
+	let trace = repo.trace.lock().unwrap();
+	let expiry = trace.iter().position(|v| *v == "expire_cache").unwrap();
+	let claim = trace.iter().position(|v| *v == "claim").unwrap();
+	assert!(expiry < claim);
+	assert!(trace.contains(&"complete"));
 }
 /// Native memory changed after this search read it. Its reading is the stale one,
 /// so it neither expires the receipt of a newer search nor saves its own answer.

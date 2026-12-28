@@ -193,6 +193,24 @@ pub struct UsageByPurpose {
 mod tests {
 	use super::*;
 	use crate::provider::{ContentPart, ModelContext};
+	use serde_json::json;
+
+	#[test]
+	fn a_call_has_one_owner_on_the_wire() {
+		let id = Uuid::new_v4();
+		let owner = Owner::Stint {
+			stint_id: id,
+			run_id: id,
+		};
+		let mut encoded = serde_json::to_value(&owner).unwrap();
+		assert_eq!(
+			serde_json::from_value::<Owner>(encoded.clone()).unwrap(),
+			owner
+		);
+		encoded["tenant"] = json!("acme");
+		encoded["node"] = json!("acme");
+		assert!(serde_json::from_value::<Owner>(encoded).is_err());
+	}
 
 	#[test]
 	fn digest_uses_canonical_native_input_and_changes_with_media() {
@@ -211,5 +229,19 @@ mod tests {
 		request.content_parts = vec![ContentPart::Text("attachment".into())];
 		let digest = Dispatch::new(Purpose::CompactionSummary, &request).unwrap();
 		assert_ne!(digest.request_digest, dispatch.request_digest);
+	}
+
+	#[test]
+	fn script_tool_purpose_is_listed_and_serializes_as_snake_case() {
+		assert_eq!(Purpose::ScriptTool.as_str(), "script_tool");
+		assert_eq!(
+			serde_json::to_value(Purpose::ScriptTool).unwrap(),
+			json!("script_tool")
+		);
+		assert_eq!(
+			serde_json::from_value::<Purpose>(json!("script_tool")).unwrap(),
+			Purpose::ScriptTool
+		);
+		assert!(Purpose::ALL.contains(&Purpose::ScriptTool));
 	}
 }

@@ -69,3 +69,29 @@ async fn a_public_endpoint_must_use_https() {
 		UNREACHABLE
 	);
 }
+
+#[tokio::test]
+async fn a_closed_port_a_server_error_and_malformed_json_answer_the_same() {
+	let closed = {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		format!("http://{}", listener.local_addr().unwrap())
+	};
+	let failing = Router::new().route(
+		"/.well-known/aidash",
+		get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+	);
+	let (failing, _a) = serve(failing).await;
+	let garbage = Router::new().route("/.well-known/aidash", get(|| async { "not json" }));
+	let (garbage, _b) = serve(garbage).await;
+	let directory = directory(&[&closed, &failing, &garbage]);
+	let answers = [
+		unprocessable(directory.identity(&closed).await),
+		unprocessable(directory.identity(&failing).await),
+		unprocessable(directory.identity(&garbage).await),
+		unprocessable(directory.identity("not a url").await),
+	];
+	assert!(
+		answers.iter().all(|answer| answer == UNREACHABLE),
+		"{answers:?}"
+	);
+}

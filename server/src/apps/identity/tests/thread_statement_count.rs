@@ -99,6 +99,52 @@ async fn measured_read(
 	(body, recorded.len())
 }
 
+// The SQL recorder follows the request future. Dispatch through the
+// production router directly so its queries run under that subscriber.
+#[rstest::rstest]
+#[tokio::test]
+async fn thread_read_statement_count_does_not_grow_with_rows(
+	#[future(awt)]
+	#[from(common::direct_application)]
+	#[with(aidash_server::http::Settings { actor_burst: 100_000, ..Default::default() })]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, root) =
+		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
+	let db = f.store.pool.fixture_driver();
+	let thread: Uuid = sqlx::query_scalar("SELECT thread_id FROM tasks WHERE id = $1")
+		.bind(root)
+		.fetch_one(db)
+		.await
+		.unwrap();
+	grow(&app, &token, db, thread, root, 2, 2, 14).await;
+	let (few_body, few) = measured_read(&app, &token, thread, "few").await;
+	grow(&app, &token, db, thread, root, 10, 10, 70).await;
+	let (many_body, many) = measured_read(&app, &token, thread, "many").await;
+	assert_eq!(
+		many_body["tasks"].as_array().unwrap().len(),
+		10,
+		"{many_body}"
+	);
+	assert_eq!(
+		many_body["messages"].as_array().unwrap().len(),
+		10,
+		"{many_body}"
+	);
+	eprintln!(
+		"THREAD_ROWS few: tasks={} messages={} events={}; many: events={}",
+		few_body["tasks"].as_array().unwrap().len(),
+		few_body["messages"].as_array().unwrap().len(),
+		few_body["events"].as_array().unwrap().len(),
+		many_body["events"].as_array().unwrap().len(),
+	);
+	assert_eq!(few, many, "few={few}, many={many}");
+	assert!(many <= CEILING, "{many} statements");
+	common::cleanup(f, &url, &schema).await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn thread_read_denied_task_and_message_stay_hidden(

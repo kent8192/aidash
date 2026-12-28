@@ -2,6 +2,7 @@
 use super::*;
 use crate::Error;
 use async_trait::async_trait;
+use rstest::rstest;
 use std::sync::Mutex;
 use uuid::Uuid;
 
@@ -127,6 +128,164 @@ async fn a_target_is_checked_at_once_and_then_every_period() {
 	assert_eq!(repository.checks(), 2);
 }
 
+#[rstest]
+#[case::command(operation())]
+#[case::live_preview(preview())]
+#[tokio::test]
+async fn a_refusal_stops_the_target_as_a_revocation(#[case] target: Target) {
+	// Arrange
+	let repository = Repository::with(target, Outcome::Refused);
+
+	// Act
+	crate::OutsideTx::test_root(async |outside| {
+		pass(
+			outside,
+			&repository,
+			&mut Schedule::default(),
+			Instant::now(),
+		)
+		.await
+	})
+	.await
+	.unwrap();
+
+	// Assert
+	assert_eq!(*repository.refused.lock().unwrap(), vec![target]);
+}
+
+#[tokio::test]
+async fn a_failed_stop_is_retried_after_a_growing_wait_that_never_passes_a_period() {
+	// Arrange
+	let repository = Repository {
+		stop_fails: true,
+		..Repository::with(operation(), Outcome::Refused)
+	};
+	let mut schedule = Schedule::default();
+	let start = Instant::now();
+
+	// Act and Assert: the first failure waits 5 seconds, the next 10, then 20, and
+	// no wait is longer than a period.
+	for (seconds, retried) in [
+		(0, true),
+		(1, false),
+		(4, false),
+		(5, true),
+		(14, false),
+		(15, true),
+		(34, false),
+		(35, true),
+		(64, false),
+		(65, true),
+		(94, false),
+		(95, true),
+	] {
+		let before = repository.stop_attempts.lock().unwrap().len();
+		let now = start + Duration::from_secs(seconds);
+		crate::OutsideTx::test_root(async |outside| {
+			pass(outside, &repository, &mut schedule, now).await
+		})
+		.await
+		.unwrap();
+		assert_eq!(
+			repository.stop_attempts.lock().unwrap().len() > before,
+			retried,
+			"at {seconds} s"
+		);
+	}
+}
+
+#[tokio::test]
+async fn a_stop_that_works_ends_the_retries() {
+	// Arrange
+	let target = operation();
+	let mut repository = Repository {
+		stop_fails: true,
+		..Repository::with(target, Outcome::Refused)
+	};
+	let mut schedule = Schedule::default();
+	let start = Instant::now();
+	crate::OutsideTx::test_root(async |outside| {
+		pass(outside, &repository, &mut schedule, start).await
+	})
+	.await
+	.unwrap();
+
+	// Act
+	repository.stop_fails = false;
+	crate::OutsideTx::test_root(async |outside| {
+		pass(outside, &repository, &mut schedule, start + RETRY_FROM).await
+	})
+	.await
+	.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		pass(
+			outside,
+			&repository,
+			&mut schedule,
+			start + RETRY_FROM + Duration::from_secs(1),
+		)
+		.await
+	})
+	.await
+	.unwrap();
+
+	// Assert: one stop, and then the ordinary period.
+	assert_eq!(*repository.refused.lock().unwrap(), vec![target]);
+	assert_eq!(repository.checks(), 1);
+	assert_eq!(repository.stop_attempts.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_unanswered_check_leaves_a_command_running() {
+	// Arrange
+	let repository = Repository::with(operation(), Outcome::Unconfirmed);
+	let mut schedule = Schedule::default();
+	let start = Instant::now();
+
+	// Act
+	for round in 0..20 {
+		crate::OutsideTx::test_root(async |outside| {
+			pass(outside, &repository, &mut schedule, start + PERIOD * round).await
+		})
+		.await
+		.unwrap();
+	}
+
+	// Assert
+	assert_eq!(repository.checks(), 20);
+	assert!(repository.refused.lock().unwrap().is_empty());
+	assert!(repository.unconfirmed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_unanswered_check_withholds_a_live_preview_without_stopping_it() {
+	// Arrange
+	let target = preview();
+	let Target::LivePreview(id) = target else {
+		unreachable!()
+	};
+	let repository = Repository::with(target, Outcome::Unconfirmed);
+	let mut schedule = Schedule::default();
+	let start = Instant::now();
+
+	// Act: far more misses than the old five-miss rule allowed (#906).
+	for round in 0..20 {
+		crate::OutsideTx::test_root(async |outside| {
+			pass(outside, &repository, &mut schedule, start + PERIOD * round).await
+		})
+		.await
+		.unwrap();
+	}
+
+	// Assert
+	assert!(repository.withheld.lock().unwrap().contains_key(&id));
+	assert!(repository.unconfirmed.lock().unwrap().is_empty());
+	assert!(
+		repository.refused.lock().unwrap().is_empty(),
+		"an unanswered check is not a revocation"
+	);
+}
+
 #[tokio::test]
 async fn a_live_preview_withheld_for_the_outage_bound_stops_as_unconfirmed() {
 	// Arrange: withheld since just past the bound (ADR 0129).
@@ -217,6 +376,61 @@ async fn a_failed_check_decides_nothing_and_does_not_block_the_next_target() {
 	// Assert
 	assert_eq!(repository.checks(), 2);
 	assert!(repository.refused.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_ended_target_is_forgotten() {
+	// Arrange
+	let target = preview();
+	let mut schedule = Schedule::default();
+	let start = Instant::now();
+	crate::OutsideTx::test_root(async |outside| {
+		pass(
+			outside,
+			&Repository::with(target, Outcome::Unconfirmed),
+			&mut schedule,
+			start,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+
+	// Act
+	crate::OutsideTx::test_root(async |outside| {
+		pass(outside, &Repository::default(), &mut schedule, start).await
+	})
+	.await
+	.unwrap();
+
+	// Assert
+	assert!(schedule.checked.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_stop_is_retried_after_legacy_withdrawal_ends_the_target() {
+	let target = operation();
+	let mut repository = Repository {
+		stop_fails: true,
+		..Repository::with(target, Outcome::Refused)
+	};
+	let mut schedule = Schedule::default();
+	let start = Instant::now();
+	crate::OutsideTx::test_root(async |outside| {
+		pass(outside, &repository, &mut schedule, start).await
+	})
+	.await
+	.unwrap();
+	repository.targets.clear();
+	repository.stop_fails = false;
+	crate::OutsideTx::test_root(async |outside| {
+		pass(outside, &repository, &mut schedule, start + RETRY_FROM).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(*repository.refused.lock().unwrap(), vec![target]);
+	assert_eq!(repository.checks(), 1);
+	assert!(schedule.failed.is_empty());
 }
 
 #[tokio::test]

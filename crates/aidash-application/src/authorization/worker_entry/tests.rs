@@ -253,6 +253,47 @@ async fn scoped_receivers_keep_their_agent_without_entering_the_local_path(
 	assert_eq!(repository.0.lock().unwrap().alive, 0);
 }
 #[rstest]
+#[case::disabled(false, RunControl::Active)]
+#[case::cancelled(true, RunControl::Cancelled)]
+#[tokio::test]
+async fn a_receiving_area_is_bound_only_for_a_run_that_may_still_use_files(
+	repository: Repository,
+	mut run: Run,
+	#[case] files: bool,
+	#[case] control: RunControl,
+) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.remote = true;
+		state.files = files;
+	}
+	run.control = control;
+	let entry = entered_execution(&repository, &run).await.unwrap();
+	assert!(entry.remote);
+	assert_eq!(
+		repository.0.lock().unwrap().calls,
+		vec!["receiver", "scratch"]
+	);
+	drop(entry);
+}
+#[rstest]
+#[tokio::test]
+async fn a_refused_receiving_area_stops_the_remote_run_before_it_works(
+	repository: Repository,
+	run: Run,
+) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.remote = true;
+		state.failure = Some("initialize_remote");
+	}
+	assert!(matches!(
+		entered_execution(&repository, &run).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
+	assert_eq!(repository.0.lock().unwrap().alive, 0);
+}
+#[rstest]
 #[case::execution(false)]
 #[case::delivery(true)]
 #[tokio::test]
@@ -284,6 +325,23 @@ async fn runs_without_a_grant_never_execute(
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.calls, vec!["receiver", "local"]);
 	assert_eq!(state.alive, 0);
+}
+#[rstest]
+#[tokio::test]
+async fn delivery_checks_current_authority_without_decoding_context_or_initializing_core(
+	repository: Repository,
+	run: Run,
+) {
+	let entry = entered_delivery(&repository, &run.metadata())
+		.await
+		.unwrap();
+	assert!(!entry.remote);
+	assert_eq!(
+		repository.0.lock().unwrap().calls,
+		vec!["receiver", "local", "authorize_delivery"]
+	);
+	drop(entry);
+	assert_eq!(repository.0.lock().unwrap().alive, 0);
 }
 #[rstest]
 #[case::receiver("receiver", 0)]
@@ -337,6 +395,16 @@ async fn every_entry_denial_stops_before_effects_and_releases_owned_authority(
 	}
 	assert_eq!(state.calls, expected);
 	assert_eq!(state.alive, 0);
+}
+#[rstest]
+#[tokio::test]
+async fn a_receiver_error_never_falls_back_to_local_delivery(repository: Repository, run: Run) {
+	repository.0.lock().unwrap().failure = Some("receiver");
+	assert!(matches!(
+		entered_delivery(&repository, &run.metadata()).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
+	assert_eq!(repository.0.lock().unwrap().calls, vec!["receiver"]);
 }
 #[rstest]
 #[case::guard("authorize_execution")]

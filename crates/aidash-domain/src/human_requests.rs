@@ -44,3 +44,39 @@ impl HumanRequestState {
 		json!({"answered":false,"reason":"run_ended"})
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	#[test]
+	fn transfer_preserves_the_answer_and_only_the_system_can_close_a_question() {
+		let successor = Uuid::from_u128(1);
+		let closed = HumanRequestState::close_response();
+		for (response, by, state) in [
+			(None, None, HumanRequestState::Pending),
+			(
+				Some(closed.clone()),
+				Some("person"),
+				HumanRequestState::Answered,
+			),
+			(
+				Some(HumanRequestState::deadline_response()),
+				Some("system"),
+				HumanRequestState::Expired,
+			),
+		] {
+			assert_eq!(
+				HumanRequestState::read(response.as_ref(), by).transfer(successor),
+				Some(Transfer {
+					run: successor,
+					state
+				})
+			);
+		}
+		assert!(
+			HumanRequestState::read(Some(&closed), Some("system"))
+				.transfer(successor)
+				.is_none()
+		);
+	}
+}

@@ -1,5 +1,5 @@
 use super::*;
-use aidash_application::recovery::AuthorityFailure;
+use aidash_application::{authorization::refusal_note, recovery::AuthorityFailure};
 use aidash_domain::{
 	RecoveryState, ResumeState, RetryState, Run, StateVersion, ThinkingState,
 	context::{Context, recovery::Failure as ContextFailure},
@@ -197,6 +197,48 @@ async fn pending_semantic_operations_do_not_consume_retry_allowance(
 	);
 	assert_eq!(run.observed_input_seq, 7);
 	assert_eq!(run.revision, 9);
+	assert_eq!(
+		*repository.writes.lock().unwrap(),
+		[Write::Save("execution.semantic_retrying".into())]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn a_repeated_pending_replay_backs_off_without_consuming_retry_allowance(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	// Arrange: the previous replay already found the memory attempt live.
+	{
+		let mut run = repository.run.lock().unwrap();
+		let recovery = &mut run.as_mut().unwrap().recovery;
+		recovery.semantic_reason = Some(SemanticFailure::Pending);
+		recovery.retry = Some(RetryState {
+			count: 2,
+			at: now,
+			waits: 0,
+		});
+	}
+	// Act
+	let metric = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Semantic(SemanticFailure::Pending),
+			now,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	// Assert: every replay repeats the charged thread embedding, so the
+	// next one waits longer, and the outage retry count stays the same.
+	assert!(!metric);
+	let run = repository.run.lock().unwrap();
+	let retry = run.as_ref().unwrap().recovery.retry.as_ref().unwrap();
+	assert_eq!(retry.count, 2);
+	assert_eq!(retry.at, now + chrono::Duration::seconds(30));
 	assert_eq!(
 		*repository.writes.lock().unwrap(),
 		[Write::Save("execution.semantic_retrying".into())]
@@ -509,7 +551,83 @@ async fn lost_authority_pauses_instead_of_replaying_work(
 		other => panic!("unexpected writes {other:?}"),
 	}
 }
+#[rstest]
+#[tokio::test]
+async fn an_unnamed_refusal_takes_its_check_from_the_note_of_the_step(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	let retry = refusal_note::within(async {
+		refusal_note::set(refusal_note::Note::new(
+			RefusalCheck::Catalog,
+			Some("catalog.use"),
+		));
+		aidash_application::OutsideTx::test_root(async |outside| {
+			recover(
+				outside,
+				&repository,
+				repository.token,
+				ExecutionFailure::Authority(AuthorityFailure::Denied(None)),
+				now,
+			)
+			.await
+		})
+		.await
+	})
+	.await
+	.unwrap();
+	assert!(!retry);
+	assert_eq!(
+		*repository.writes.lock().unwrap(),
+		[Write::Refused(
+			"model call: Catalog Approval refused catalog.use".into(),
+			"execution.authorization_blocked".into(),
+			AuthorityRefusal {
+				tool: "model call".into(),
+				check: RefusalCheck::Catalog,
+				action: Some("catalog.use".into()),
+				subject: None,
+				call: None,
+			}
+		)]
+	);
+}
 
+#[rstest]
+#[tokio::test]
+async fn a_refused_tool_pauses_naming_the_tool_and_the_check(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	let refusal = AuthorityRefusal {
+		tool: "task_delegate".into(),
+		check: RefusalCheck::Policy,
+		action: Some("task.delegate".into()),
+		subject: None,
+		call: None,
+	};
+	let retry = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Authority(AuthorityFailure::Denied(Some(refusal.clone()))),
+			now,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert!(!retry);
+	assert_eq!(
+		*repository.writes.lock().unwrap(),
+		[Write::Refused(
+			"task_delegate: task.delegate was denied".into(),
+			"execution.authorization_blocked".into(),
+			refusal,
+		)]
+	);
+}
 #[rstest]
 #[tokio::test]
 async fn unacknowledged_terminal_delivery_remains_durable(
@@ -934,7 +1052,6 @@ async fn decider_wait_preserves_start_and_pauses_after_twenty_four_hours(
 		Some(&Write::Context(ContextFailure::DeciderUnavailable))
 	);
 }
-
 #[rstest]
 #[tokio::test]
 async fn a_node_that_did_not_answer_is_retried_then_waits_naming_it(
@@ -1760,6 +1877,18 @@ async fn a_connection_shaped_tool_body_is_not_a_failure_deferral_candidate(
 	);
 }
 
+#[rstest]
+#[case("task_delegate", true)]
+#[case("plugin__remote__ask", true)]
+#[case("", false)]
+#[case("two words", false)]
+#[case("line\nbreak", false)]
+#[case("<script>", false)]
+#[case(&"x".repeat(65), false)]
+fn only_a_plain_tool_name_is_shown_as_the_stage(#[case] name: &str, #[case] plain: bool) {
+	assert_eq!(plain_tool_name(name), plain);
+}
+
 /// Database and Pod capacity waits spend no attempts.
 #[rstest]
 #[case::database(false)]
@@ -1817,6 +1946,27 @@ async fn waiting_for_resources_spends_no_retry_allowance(
 			"{delay}"
 		);
 	}
+}
+
+/// #1847: consecutive database waits back off from 1 to 30 seconds, each
+/// shortened by up to half and never lengthened.
+#[rstest]
+#[case::first_wait_shortest(1, 0, 500)]
+#[case::first_wait_longest(1, 500, 1000)]
+#[case::first_wait_never_passes_a_second(1, 1000, 999)]
+#[case::third_wait(3, 500, 4000)]
+#[case::sixth_wait(6, 500, 30000)]
+#[case::later_waits_stay_at_thirty(40, 500, 30000)]
+#[case::zero_counts_as_first(0, 500, 1000)]
+fn database_waits_back_off_with_jitter(
+	#[case] waits: u32,
+	#[case] entropy: u128,
+	#[case] milliseconds: i64,
+) {
+	assert_eq!(
+		database_wait_delay(waits, entropy),
+		chrono::Duration::milliseconds(milliseconds)
+	);
 }
 
 /// #1847: any retry that does not wait for the database starts the count again.
@@ -1879,6 +2029,49 @@ async fn another_kind_of_retry_resets_database_waits(
 	assert!(retry.at - now <= chrono::Duration::milliseconds(1500));
 }
 
+/// #728: the Run shows why it waits, not the error of an earlier step.
+#[rstest]
+#[tokio::test]
+async fn waiting_on_the_database_says_so(repository: Repository, now: DateTime<Utc>) {
+	// Arrange
+	{
+		let mut run = repository.run.lock().unwrap();
+		run.as_mut().unwrap().causes.wait(
+			aidash_domain::run_state::WaitKind::Provider,
+			"an earlier step failed",
+			Some(aidash_domain::run_state::TransientError::Provider),
+		);
+	}
+	// Act
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::DatabaseUnavailable,
+			now,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	// Assert
+	let run = repository.run.lock().unwrap();
+	let causes = &run.as_ref().unwrap().causes;
+	assert_eq!(
+		causes.current_wait,
+		Some(aidash_domain::run_state::CurrentWait {
+			kind: aidash_domain::run_state::WaitKind::Database,
+			detail: "the database is temporarily unavailable".into(),
+		})
+	);
+	assert_eq!(
+		causes.last_transient_error,
+		Some(aidash_domain::run_state::TransientError::Database)
+	);
+	assert_eq!(causes.terminal_cause, None);
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_queue_items_throttle_waits_without_spending_an_attempt(
@@ -1913,6 +2106,35 @@ async fn a_queue_items_throttle_waits_without_spending_an_attempt(
 		);
 		assert!(matches!(run.as_ref().unwrap().state, RunState::Thinking(_)));
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn another_runs_throttle_retries_no_sooner_than_retry_after_and_counts_attempts(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	let result = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Throttle {
+				status: 429,
+				retry_after: Some(std::time::Duration::from_secs(20)),
+				message: "slow down".into(),
+			},
+			now,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert!(result);
+	let run = repository.run.lock().unwrap();
+	let retry = run.as_ref().unwrap().recovery.retry.as_ref().unwrap();
+	assert_eq!(retry.count, 1);
+	assert_eq!(retry.at, now + chrono::Duration::seconds(20));
 }
 
 #[rstest]
@@ -2091,6 +2313,41 @@ async fn a_declared_could_not_survives_a_database_failure_and_a_cancel(
 	assert_eq!(
 		*repository.writes.lock().unwrap(),
 		[Write::Save("execution.failure_pending".into())]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_database_failure_ends_the_run_with_its_own_text(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	// Act
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Database("duplicate key value violates unique constraint".into()),
+			now,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+
+	// Assert: a genuine database failure is kept, not turned into a wait.
+	let run = repository.run.lock().unwrap();
+	let causes = &run.as_ref().unwrap().causes;
+	assert_eq!(
+		causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::DatabaseError)
+	);
+	assert!(
+		causes
+			.end_detail()
+			.is_some_and(|detail| detail.contains("duplicate key value")),
+		"{causes:?}"
 	);
 }
 

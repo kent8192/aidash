@@ -113,6 +113,101 @@ async function open(page: Page, initial: Snapshot = snapshot) {
   return page.getByRole("region", { name: "Playbook changes" });
 }
 
+test("a Card names the Playbook, its use and the number of departures", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  const card = {
+    thread_id: "thread-two",
+    number: 5,
+    title: "Books",
+    column: "doing",
+    ending: null,
+    conducted: true,
+    participant_count: 2,
+    why: "Turn books into Skills",
+    requester: "Alice",
+    open_questions: 0,
+    open_approvals: 0,
+    tasks_by_status: { RUNNING: 1 },
+    last_changed_at: "2026-12-11T00:00:00Z",
+    closed_at: null,
+    playbooks: {
+      use: "adapted",
+      items: [books],
+      departures: [
+        {
+          key: "seat_replaced:write/writer",
+          playbook: { id: "books", version: "1.0.0" },
+          description: "The writer seat changed.",
+          reason: "Not approved here.",
+        },
+        {
+          key: "task_changed:write",
+          playbook: { id: "books", version: "1.0.0" },
+          description: "The deliverable changed.",
+          reason: "Two books became one.",
+        },
+      ],
+      seat_filled: [
+        {
+          key: "seat_filled:write/checker",
+          playbook: { id: "books", version: "1.0.0" },
+          description: "checker filled by researcher.",
+          seat: { kind: "agent", ref: "researcher" },
+        },
+      ],
+      tasks: [],
+    },
+  };
+  await page.route("**/api/nodes/default-node/kanban*", (route) =>
+    route.fulfill({
+      json: {
+        planning: { cards: [], next_cursor: null },
+        your_turn: { cards: [], next_cursor: null },
+        doing: { cards: [card], next_cursor: null },
+        stuck: { cards: [], next_cursor: null },
+        ended: { cards: [], next_cursor: null },
+      },
+    }),
+  );
+  await page.goto("/kanban");
+  await expect(
+    page.getByText("Playbook: Books to Skills · adapted · 2 departures"),
+  ).toBeVisible();
+  await page
+    .getByText("Playbook: Books to Skills · adapted · 2 departures")
+    .click();
+  const details = page.getByRole("region", { name: "Playbook changes" });
+  for (const text of [
+    "1.0.0",
+    "The writer seat changed.",
+    "Not approved here.",
+    "The deliverable changed.",
+    "Two books became one.",
+  ])
+    await expect(details).toContainText(text);
+});
+
+test("the Graph View lists each departure by Task, filled seats apart", async ({
+  page,
+}) => {
+  const panel = await open(page);
+  await expect(panel).toBeVisible();
+  await expect(panel).toContainText("Books to Skills");
+  await expect(panel).toContainText("adapted");
+  await expect(panel).toContainText("The writer seat now recommends reviewer.");
+  await expect(panel).toContainText(
+    "Reason: The recommended Agent is not approved here.",
+  );
+  await expect(panel).toContainText("Seats the Conductor filled");
+  await expect(panel).toContainText("checker filled by researcher.");
+  await expect(panel).toContainText("left out, no reason given");
+  await expect(panel).toContainText("themes");
+  await expect(panel).toContainText("not started");
+  await expect(panel).toContainText("verify");
+});
+
 test("the Graph View marks Tasks that rest on a result known to be wrong", async ({
   page,
 }) => {
@@ -144,6 +239,38 @@ test("the Graph View marks Tasks that rest on a result known to be wrong", async
   await expect(
     page.getByText("The reason is in a Thread you cannot read"),
   ).toBeVisible();
+});
+
+test("saving from the Task Plan submits its revision and shows the pending draft", async ({
+  page,
+}) => {
+  await open(page);
+  let request: unknown;
+  await page.route("**/api/threads/thread-one/drafts", (route) => {
+    request = route.request().postDataJSON();
+    return route.fulfill({ status: 202, json: { pending: true } });
+  });
+  await page
+    .getByText("Save as Playbook draft", { exact: true })
+    .first()
+    .click();
+  const form = page.locator("form").filter({
+    has: page.getByRole("button", { name: "Save as Playbook draft" }),
+  });
+  await form.getByLabel("Name", { exact: true }).fill("Books to Skills");
+  await expect(form.getByLabel("Description")).toHaveCount(0);
+  await form.getByRole("button").click();
+  const status = form.getByRole("status");
+  await expect(status).toContainText(
+    "The Conductor is writing the Playbook's text.",
+  );
+  await expect(status).toContainText("Registry");
+  await expect(status).toContainText("not approved");
+  expect(request).toEqual({
+    revision: 3,
+    name: "Books to Skills",
+    description: "",
+  });
 });
 
 test("an ended Task Plan shows the draft refusal and uses the plan revision when both projections exist", async ({

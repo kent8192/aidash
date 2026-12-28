@@ -8,6 +8,8 @@ use std::{collections::BTreeSet, sync::Mutex};
 #[derive(Clone, Copy)]
 enum ProviderResult {
 	Enabled,
+	Revoked,
+	Disabled,
 	Offline,
 }
 struct State {
@@ -104,6 +106,14 @@ impl AccountStatus for Scope {
 			ProviderResult::Enabled => Ok(aidash_domain::identity::dashboard::AccountState {
 				disabled: false,
 				valid_since: self.valid_since,
+			}),
+			ProviderResult::Disabled => Ok(aidash_domain::identity::dashboard::AccountState {
+				disabled: true,
+				valid_since: self.valid_since,
+			}),
+			ProviderResult::Revoked => Ok(aidash_domain::identity::dashboard::AccountState {
+				disabled: false,
+				valid_since: Some(state.now - Duration::seconds(60)),
 			}),
 			ProviderResult::Offline => Err(Error::Internal("provider unavailable".into())),
 		}
@@ -221,6 +231,27 @@ fn authority(scope: Arc<Scope>) -> DashboardAuthority {
 }
 
 #[rstest]
+#[tokio::test]
+async fn slow_lookup_records_its_start_and_does_not_extend_validity(mut scope: Scope) {
+	scope.delay_seconds = 600;
+	let account = scope.state.lock().unwrap().account.clone();
+	let started = scope.state.lock().unwrap().now;
+	let scope = Arc::new(scope);
+	crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone())
+			.account_valid(outside, &account)
+			.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(scope.state.lock().unwrap().recorded, [started]);
+	assert_eq!(
+		scope.state.lock().unwrap().trace,
+		["lookup:subject", "record"]
+	);
+}
+
+#[rstest]
 #[case(299, false, false)]
 #[case(300, true, false)]
 #[case(899, true, false)]
@@ -253,6 +284,22 @@ async fn provider_failure_retains_exact_freshness_and_hard_deadlines(
 		vec![]
 	};
 	assert_eq!(scope.state.lock().unwrap().trace, expected);
+}
+
+#[rstest]
+#[tokio::test]
+async fn old_issuer_refresh_disables_without_contacting_the_new_provider(scope: Scope) {
+	let mut account = scope.state.lock().unwrap().account.clone();
+	account.issuer = "old".into();
+	let scope = Arc::new(scope);
+	crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone()).refresh(outside, account).await
+	})
+	.await;
+	assert_eq!(
+		scope.state.lock().unwrap().trace,
+		["disable-current", "mark-disabled"]
+	);
 }
 
 /// Counts the origin checks it is asked to make.
@@ -335,6 +382,19 @@ async fn recovery_rechecks_original_subjects_and_notifies_only_committed_resumes
 
 #[rstest]
 #[tokio::test]
+async fn a_statusless_issuer_refresh_reads_no_account_status(mut scope: Scope) {
+	scope.statusless = true;
+	let account = scope.state.lock().unwrap().account.clone();
+	let scope = Arc::new(scope);
+	crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone()).refresh(outside, account).await
+	})
+	.await;
+	assert_eq!(scope.state.lock().unwrap().trace.len(), 0);
+}
+
+#[rstest]
+#[tokio::test]
 async fn restoring_a_disabled_identity_checks_provider_before_the_same_scope_write(
 	mut scope: Scope,
 ) {
@@ -355,6 +415,17 @@ async fn restoring_a_disabled_identity_checks_provider_before_the_same_scope_wri
 		["lookup:subject", "restore"]
 	);
 	assert_eq!(scope.state.lock().unwrap().recorded, [started]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn active_identity_cannot_be_restored_without_a_disabled_state(scope: Scope) {
+	let id = scope.state.lock().unwrap().account.id;
+	let scope = Arc::new(scope);
+	assert!(
+		matches!(crate::OutsideTx::test_root(async |outside|authority(scope.clone()).restore(outside,id).await).await, Err(Error::Conflict(reason)) if reason == "identity is not disabled for the configured issuer")
+	);
+	assert_eq!(scope.state.lock().unwrap().trace.len(), 0);
 }
 
 #[async_trait]
@@ -536,6 +607,151 @@ async fn login_skips_personal_tenants_when_the_rules_do_not_cover_the_identity(
 	);
 }
 
+/// Whether a sign-in of `email` fulfilled Demo Reservations, and whether the
+/// Personal Tenant followed, as the trace of one login.
+async fn demo_login(mut scope: Scope, email: Option<&str>) -> Vec<String> {
+	scope.personal_tenants = true;
+	let scope = Arc::new(scope);
+	let mut login = ExistingLogin(scope.state.clone());
+	let sign_in = SignIn {
+		verified_email: email.map(str::to_owned),
+		..sign_in()
+	};
+	crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone())
+			.admit_login(outside, &mut login, &sign_in)
+			.await
+	})
+	.await
+	.unwrap();
+	scope.state.lock().unwrap().trace.clone()
+}
+
+#[rstest]
+#[tokio::test]
+async fn login_fulfils_demo_reservations_before_provisioning_the_personal_tenant(mut scope: Scope) {
+	scope.demo_data = true;
+	let id = scope.state.lock().unwrap().account.id;
+	let trace = demo_login(scope, Some("dana@example.com")).await;
+	assert_eq!(
+		trace,
+		[
+			"lookup:subject".to_owned(),
+			"register".to_owned(),
+			format!("demo:{id}:dana@example.com"),
+			format!("personal:{id}"),
+			"record".to_owned()
+		]
+	);
+}
+
+#[rstest]
+#[case::no_verified_email(true, None, None)]
+#[tokio::test]
+async fn login_does_not_fulfil_demo_reservations_outside_their_conditions(
+	mut scope: Scope,
+	#[case] demo_data: bool,
+	#[case] pool: Option<&str>,
+	#[case] email: Option<&str>,
+) {
+	scope.demo_data = demo_data;
+	if let Some(pool) = pool {
+		scope.restrictions = Some([(pool.to_owned(), "acme".to_owned())].into());
+		scope.state.lock().unwrap().account.issuer = pool.into();
+	}
+	scope.personal_tenants = true;
+	let scope = Arc::new(scope);
+	let mut login = ExistingLogin(scope.state.clone());
+	let sign_in = SignIn {
+		issuer: pool.unwrap_or("issuer").to_owned(),
+		verified_email: email.map(str::to_owned),
+		..sign_in()
+	};
+	crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone())
+			.admit_login(outside, &mut login, &sign_in)
+			.await
+	})
+	.await
+	.unwrap();
+	assert!(
+		!scope
+			.state
+			.lock()
+			.unwrap()
+			.trace
+			.iter()
+			.any(|step| step.starts_with("demo:"))
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_disabled_account_fulfils_no_demo_reservation(mut scope: Scope) {
+	scope.demo_data = true;
+	{
+		let mut state = scope.state.lock().unwrap();
+		state.account.disabled_at = Some(state.now);
+	}
+	let scope = Arc::new(scope);
+	let mut login = ExistingLogin(scope.state.clone());
+	let sign_in = SignIn {
+		verified_email: Some("dana@example.com".into()),
+		..sign_in()
+	};
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| authority(scope.clone())
+			.admit_login(outside, &mut login, &sign_in)
+			.await)
+		.await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
+	));
+	assert!(
+		!scope
+			.state
+			.lock()
+			.unwrap()
+			.trace
+			.iter()
+			.any(|step| step.starts_with("demo:"))
+	);
+}
+
+#[rstest]
+#[case::removed(false)]
+#[case::bound(true)]
+#[tokio::test]
+async fn removed_binding_refresh_disables_an_inactive_identity(
+	mut scope: Scope,
+	#[case] bound: bool,
+) {
+	scope.active = false;
+	scope.restrictions = Some(if bound {
+		[("pool-a".into(), "acme".into())].into()
+	} else {
+		Default::default()
+	});
+	scope.state.lock().unwrap().account.issuer = "pool-a".into();
+	assert!(
+		crate::OutsideTx::test_root(async |outside| authority(Arc::new(scope.clone()))
+			.active(outside)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
+	);
+	let state = scope.state.lock().unwrap();
+	assert_eq!(state.account.disabled_at.is_some(), !bound);
+	assert_eq!(
+		state.trace,
+		if bound {
+			vec![]
+		} else {
+			vec!["disable-current", "mark-disabled"]
+		}
+	);
+}
+
 #[rstest]
 #[tokio::test]
 async fn removed_binding_login_persists_disable_across_binding_restoration(mut scope: Scope) {
@@ -566,6 +782,41 @@ async fn removed_binding_login_persists_disable_across_binding_restoration(mut s
 		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 	));
+}
+
+#[rstest]
+#[tokio::test]
+async fn removed_binding_unknown_login_never_registers_or_contacts_provider(mut scope: Scope) {
+	scope.restrictions = Some(Default::default());
+	let sign_in = SignIn {
+		issuer: "pool-a".into(),
+		..sign_in()
+	};
+	let mut login = Recovery(scope.state.clone());
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| authority(Arc::new(scope.clone()))
+			.admit_login(outside, &mut login, &sign_in)
+			.await)
+		.await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
+	));
+	assert!(scope.state.lock().unwrap().trace.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn rejected_login_never_registers_an_account(mut scope: Scope) {
+	scope.result = ProviderResult::Disabled;
+	let scope = Arc::new(scope);
+	let mut login = Recovery(scope.state.clone());
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| authority(scope.clone())
+			.admit_login(outside, &mut login, &sign_in())
+			.await)
+		.await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
+	));
+	assert_eq!(scope.state.lock().unwrap().trace, ["lookup:subject"]);
 }
 
 #[rstest]
@@ -610,6 +861,16 @@ impl crate::ports::authorization::dashboard::BackchannelLogout for Recovery {
 	}
 }
 
+#[rstest]
+#[tokio::test]
+async fn signed_login_token_cannot_revoke_sessions_through_backchannel(scope: Scope) {
+	let logout = Recovery(scope.state.clone());
+	assert!(
+		matches!(crate::OutsideTx::test_root(async |outside|backchannel_logout(outside,&logout, "signed").await).await, Err(Error::Domain(aidash_domain::Error::Invalid(reason))) if reason == "invalid logout token claims")
+	);
+	assert_eq!(scope.state.lock().unwrap().trace, ["verify-signature"]);
+}
+
 fn sign_in() -> SignIn {
 	SignIn {
 		issuer: "issuer".into(),
@@ -618,6 +879,60 @@ fn sign_in() -> SignIn {
 		verified_email: None,
 		display_name: None,
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn restricted_revocation_ends_older_sessions_without_disabling_work(mut scope: Scope) {
+	scope.result = ProviderResult::Revoked;
+	scope.restrictions = Some([("pool-a".into(), "acme".into())].into());
+	let mut account = scope.state.lock().unwrap().account.clone();
+	account.issuer = "pool-a".into();
+	scope.state.lock().unwrap().account.issuer = account.issuer.clone();
+	let now = scope.state.lock().unwrap().now;
+	let scope = Arc::new(scope);
+	crate::OutsideTx::test_root(async |outside| {
+		authority(scope.clone())
+			.account_valid(outside, &account)
+			.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		scope.state.lock().unwrap().trace,
+		[
+			"lookup:subject".to_owned(),
+			"record".into(),
+			format!(
+				"revoke-before:{}",
+				(now - Duration::seconds(60)).timestamp()
+			)
+		]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn disabled_restricted_account_disables_identity_and_marks_work_at_a_boundary(
+	mut scope: Scope,
+) {
+	scope.result = ProviderResult::Disabled;
+	scope.restrictions = Some([("pool-a".into(), "acme".into())].into());
+	let mut account = scope.state.lock().unwrap().account.clone();
+	account.issuer = "pool-a".into();
+	scope.state.lock().unwrap().account.issuer = account.issuer.clone();
+	let scope = Arc::new(scope);
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| authority(scope.clone())
+			.account_valid(outside, &account)
+			.await)
+		.await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
+	));
+	assert_eq!(
+		scope.state.lock().unwrap().trace,
+		["lookup:subject", "disable-current", "mark-disabled"]
+	);
 }
 
 #[rstest]
@@ -666,6 +981,19 @@ fn mapping_requires_the_exact_bound_tenant(
 	};
 	assert!(unrestricted.require_mapping("issuer", tenant).is_ok());
 	assert!(unrestricted.require_mapping(pool, tenant).is_err());
+}
+
+#[rstest]
+#[case(-1, true)]
+#[case(0, false)]
+#[case(1, false)]
+fn valid_since_compares_authentication_time_strictly(#[case] seconds: i64, #[case] revoked: bool) {
+	let since = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+	assert_eq!(
+		session_revoked(since + Duration::seconds(seconds), Some(since)),
+		revoked
+	);
+	assert!(!session_revoked(since, None));
 }
 
 #[rstest]

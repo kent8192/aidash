@@ -32,6 +32,22 @@ fn request() -> ModelRequest {
 }
 
 #[rstest]
+fn admission_fingerprint_uses_native_metadata_and_ordered_media_hashes(request: ModelRequest) {
+	let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+	let expected = json!({"request":{"instructions":"system","context":{"standalone":true,"attachments":[],"history":[],"volatile":"{\"text\":\"東京\"}"},"tools":[],"max_output_tokens":12},
+        "media":[{"text":abc},{"media_type":"image/png","digest":abc},{"format":"wav","digest":abc}]});
+	assert_eq!(
+		request.inference_digest(),
+		crate::registry::rules::digest(&expected)
+	);
+	assert!(
+		serde_json::to_value(request)
+			.unwrap()
+			.get("content_parts")
+			.is_none()
+	);
+}
+#[rstest]
 #[case::instructions("instructions")]
 #[case::context("context")]
 #[case::output_budget("output")]

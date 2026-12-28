@@ -121,6 +121,7 @@ fn task_change(reason: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use reinhardt::query::{PostgresQueryBuilder, QueryStatementBuilder};
 	#[test]
 	fn wait_filter_pages_progress_without_skipping_duties() {
 		for count in [32, 33, 65] {
@@ -175,6 +176,50 @@ mod tests {
 		assert!(next.accept(35, duty));
 		assert!(next.accept(36, format!("thread_task:{task}:FAILED")));
 		assert_eq!(next.entries.len(), 2);
+	}
+	#[test]
+	fn a_team_wait_matches_terminal_statuses_and_deliverable_duty_events() {
+		let member = Uuid::from_u128(42);
+		let sql = |tasks: Vec<Uuid>| {
+			matching(Uuid::nil(), 0, &WaitFilter::TeamTasks { tasks })
+				.column(Alias::new("generation"))
+				.to_string(PostgresQueryBuilder)
+		};
+		let watched = sql(vec![member]);
+		for status in ["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"] {
+			assert!(
+				watched.contains(&format!("thread_task:{member}:{status}")),
+				"missing {status} in {watched}"
+			);
+		}
+		assert!(watched.contains("duty_events"), "{watched}");
+		assert!(watched.contains("duty_plan_waits"), "{watched}");
+		let empty = sql(vec![]);
+		assert!(!empty.contains("thread_task:"), "{empty}");
+		assert!(empty.contains("duty_events"), "{empty}");
+	}
+	#[test]
+	fn wait_filter_sql_escapes_literal_underscore() {
+		let sql = Query::select()
+			.expr(Expr::value(1))
+			.from(Alias::new("run_inputs"))
+			.cond_where(inputs(InputWakeFilter::TeamOrHandoff))
+			.to_string(PostgresQueryBuilder);
+		assert!(
+			sql.contains(r"background\_exit:") || sql.contains(r"background\\_exit:"),
+			"{sql}"
+		);
+		assert!(!sql.contains("team-notice"));
+		let reply_sql = Query::select()
+			.expr(Expr::value(1))
+			.from(Alias::new("run_inputs"))
+			.cond_where(inputs(InputWakeFilter::ConductorReply))
+			.to_string(PostgresQueryBuilder);
+		assert!(
+			reply_sql.contains("LIKE 'team-notice:conductor-reply:%'"),
+			"{reply_sql}"
+		);
+		assert!(!reply_sql.contains("NOT LIKE"), "{reply_sql}");
 	}
 }
 

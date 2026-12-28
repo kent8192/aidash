@@ -184,6 +184,78 @@ else:
                 self.assertFalse(any(c[:2] == ["pr", "merge"] for c in final["calls"]))
                 self.assertFalse(any(c[:2] == ["pr", "comment"] for c in final["calls"]))
 
+    def test_provisions_web_dependencies_in_temporary_worktree_for_orval_and_tsc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            caller, state_file, log, env, _, head_sha = self.setup_fixture(tmp_path)
+            seed = tmp_path / "seed"
+            git(seed, "checkout", "fix/pr-77")
+            (seed / ".gitignore").write_text("web/node_modules/\n")
+            (seed / "web").mkdir()
+            (seed / "web" / "package.json").write_text('{"name":"aidash-web","private":true}\n')
+            (seed / "web" / "package-lock.json").write_text('{"name":"aidash-web","lockfileVersion":3}\n')
+            gate = seed / "scripts" / "merge-gate.sh"
+            gate.write_text("""#!/usr/bin/env bash
+set -euo pipefail
+# Simulate generate-api.sh (orval) and web tsc -b in a fresh temporary worktree.
+PATH="$PWD/web/node_modules/.bin:$PATH" orval --config orval.config.ts
+(cd web && npx tsc -b)
+test -z "$(git status --porcelain)"
+echo "WEB_GATE_OK=1" >> "$TEST_LOG"
+""")
+            gate.chmod(0o755)
+            git(seed, "add", "-A")
+            git(seed, "commit", "-m", "add web lockfile and orval/tsc gate")
+            new_head_sha = git(seed, "rev-parse", "HEAD")
+            self.assertNotEqual(new_head_sha, head_sha)
+            git(seed, "push", "-f", "origin", "HEAD:refs/pull/77/head")
+
+            # Caller has local web/node_modules installed, which temporary git worktrees do NOT inherit.
+            (caller / "web" / "node_modules" / ".bin").mkdir(parents=True)
+            (caller / "web" / "node_modules" / ".bin" / "orval").write_text("#!/bin/sh\nexit 0\n")
+
+            state = json.loads(state_file.read_text())
+            state["pr"]["head"]["sha"] = new_head_sha
+            state_file.write_text(json.dumps(state))
+
+            bin_dir = tmp_path / "bin"
+            npm = bin_dir / "npm"
+            npm.write_text("""#!/usr/bin/env python3
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+assert args[:3] == ["ci", "--prefix", "web"], f"unexpected npm args: {args}"
+assert Path("web/package-lock.json").is_file(), "missing web/package-lock.json"
+bin_path = Path("web/node_modules/.bin")
+bin_path.mkdir(parents=True, exist_ok=True)
+for tool in ("orval", "tsc"):
+    exe = bin_path / tool
+    exe.write_text("#!/bin/sh\\nexit 0\\n")
+    exe.chmod(0o755)
+""")
+            npm.chmod(0o755)
+            npx = bin_dir / "npx"
+            npx.write_text("""#!/usr/bin/env python3
+import os, subprocess, sys
+from pathlib import Path
+tool = Path("node_modules/.bin") / sys.argv[1]
+if not os.access(tool, os.X_OK):
+    sys.stderr.write(f"{sys.argv[1]}: not found\\n")
+    sys.exit(127)
+sys.exit(subprocess.call([str(tool), *sys.argv[2:]]))
+""")
+            npx.chmod(0o755)
+
+            proc = subprocess.run(
+                ["bash", str(ADMIN_MERGE), "77", "--reason", "Verify web node_modules in temp worktree"],
+                cwd=caller,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn("WEB_GATE_OK=1", log.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

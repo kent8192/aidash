@@ -214,3 +214,63 @@ async fn run(compatibility: bool) {
 		exit(exit_code);
 	}
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+	use super::*;
+	use std::ffi::OsStr;
+
+	#[inline(never)]
+	fn touch_stack_frames(remaining: usize, seed: u8) -> u8 {
+		let mut buf = [seed; 64 * 1024];
+		std::hint::black_box(&mut buf);
+		if remaining == 0 {
+			buf[0]
+		} else {
+			touch_stack_frames(remaining - 1, buf[0].wrapping_add(1))
+		}
+	}
+
+	#[test]
+	fn worker_stack_defaults_apply_only_when_rust_min_stack_is_unset() {
+		assert_eq!(worker_stack_size(true, None), Some(16 * 1024 * 1024));
+		assert_eq!(worker_stack_size(false, None), Some(8 * 1024 * 1024));
+		let explicit = Some(OsStr::new("33554432"));
+		assert_eq!(worker_stack_size(true, explicit), None);
+		assert_eq!(worker_stack_size(false, explicit), None);
+	}
+
+	#[test]
+	fn run_with_debug_stack_exceeds_default_8mib_main_thread_stack() {
+		let result = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+		let out = std::sync::Arc::clone(&result);
+		run_with_debug_stack(true, Some(DEBUG_WORKER_STACK_BYTES), move || {
+			// 160 * 64 KiB = 10 MiB (> 8 MiB macOS default main-thread stack).
+			let value = touch_stack_frames(160, 7);
+			out.store(value, std::sync::atomic::Ordering::SeqCst);
+		});
+		assert_eq!(
+			result.load(std::sync::atomic::Ordering::SeqCst),
+			7u8.wrapping_add(160)
+		);
+	}
+
+	#[test]
+	fn run_with_debug_stack_uses_current_thread_when_disabled() {
+		let caller = std::thread::current().id();
+		let ran_on = std::sync::Arc::new(std::sync::Mutex::new(None));
+		let out = std::sync::Arc::clone(&ran_on);
+		run_with_debug_stack(false, None, move || {
+			*out.lock().unwrap() = Some(std::thread::current().id());
+		});
+		assert_eq!(*ran_on.lock().unwrap(), Some(caller));
+	}
+
+	#[test]
+	#[should_panic(expected = "boom")]
+	fn run_with_debug_stack_propagates_panics() {
+		run_with_debug_stack(true, Some(DEBUG_WORKER_STACK_BYTES), || {
+			panic!("boom");
+		});
+	}
+}

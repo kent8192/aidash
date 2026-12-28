@@ -1,5 +1,7 @@
 use super::*;
 use futures_util::poll;
+use reinhardt::StatusCode;
+use serde_json::Value;
 
 async fn occupy(pool: &Arc<FairShare>, tenant: &str, count: usize) -> Vec<Permit> {
 	let tenant = TenantName::new(tenant).unwrap();
@@ -83,6 +85,32 @@ async fn an_operation_between_transactions_must_rejoin_admission() {
 	assert!(state.holders.is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn fair_share_wait_returns_503_with_the_current_share() {
+	let pool = Arc::new(FairShare::new(10));
+	let first = occupy(&pool, "first", 8).await;
+	let _second = occupy(&pool, "second", 1).await;
+	let _system = pool.acquire(None, None).await.unwrap();
+	let tenant = TenantName::new("first").unwrap();
+	let start = tokio::time::Instant::now();
+
+	let error = pool
+		.acquire(Some(tenant), None)
+		.await
+		.err()
+		.expect("over-share wait expires");
+	let response = crate::Error::from(error).http_response();
+	let body: Value = serde_json::from_slice(&response.body).unwrap();
+
+	assert_eq!(start.elapsed(), Duration::from_secs(10));
+	assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+	assert_eq!(body["code"], FAIR_SHARE_CODE);
+	let message = body["error"].as_str().unwrap();
+	assert!(message.contains("Work pool has 10 connections"));
+	assert!(message.contains("Tenant's share is 5"));
+	drop(first);
+}
+
 #[tokio::test]
 async fn pressure_stays_active_until_usage_falls_below_seventy_percent() {
 	let pool = Arc::new(FairShare::new(10));
@@ -135,4 +163,23 @@ async fn a_two_borrow_operation_does_not_wait_at_a_share_of_one() {
 		));
 	})
 	.await;
+}
+
+#[tokio::test]
+async fn a_full_pool_refuses_continuations_without_waiting_or_overbooking() {
+	let pool = Arc::new(FairShare::new(2));
+	let _other = occupy(&pool, "other", 1).await;
+	pool.operation(Some(TenantName::new("searching").unwrap()), async {
+		let authority = pool.borrow().await.unwrap();
+		let mut continuation = Box::pin(pool.borrow());
+		let std::task::Poll::Ready(Err(error)) = poll!(&mut continuation) else {
+			panic!("the owner must get pressure back before waiting for itself");
+		};
+		assert_eq!(error.database_error().unwrap().code(), Some(POOL_BUSY_CODE));
+		assert_eq!(pool.state.lock().unwrap().used, 2);
+		drop(authority);
+		drop(pool.borrow().await.unwrap());
+	})
+	.await;
+	assert_eq!(pool.state.lock().unwrap().used, 1);
 }

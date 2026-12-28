@@ -1242,6 +1242,11 @@ mod tracking {
 		lock().owner_scopes.contains_key(&owner)
 	}
 
+	#[cfg(test)]
+	pub(super) fn is_active(owner: Owner) -> bool {
+		lock().active.contains(&owner)
+	}
+
 	pub(super) struct Root(pub(super) Owner);
 	impl Root {
 		pub(super) fn enter() -> Self {
@@ -1270,6 +1275,21 @@ mod tracking {
 mod tests {
 	use super::*;
 
+	/// Every `async fn` between a root and its spawn stores its argument more
+	/// than once, so a root that held its work inline grew at each of them.
+	#[test]
+	fn a_root_stays_small_whatever_its_work_holds() {
+		let root = OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |_outside| {
+				let held = std::hint::black_box([0_u8; 64 * 1024]);
+				tokio::task::yield_now().await;
+				std::hint::black_box(&held);
+			},
+		));
+		assert!(size_of_val(&root) < 4 * 1024, "{}", size_of_val(&root));
+	}
+
 	/// A guard dropped by an early return leaves its cleanup under way. The
 	/// token stays usable, and its next operation starts after that cleanup.
 	#[tokio::test(start_paused = true)]
@@ -1297,6 +1317,23 @@ mod tests {
 		.await;
 	}
 
+	/// A cleanup that lost its connection is handed to the owner, not confirmed.
+	#[tokio::test]
+	async fn a_transferred_cleanup_ends_the_owner() {
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				let mut fence = outside.disposal_fence("guard");
+				outside.may_leave("guard");
+				fence.activate();
+				fence.transfer_to_owner();
+				assert!(outside.settle().await.is_err());
+				assert!(!outside.is_usable());
+			},
+		))
+		.await;
+	}
+
 	/// A commit that was cancelled may have reached the database.
 	#[tokio::test(start_paused = true)]
 	async fn a_cancelled_close_ends_the_owner() {
@@ -1317,6 +1354,22 @@ mod tests {
 		.await;
 	}
 
+	/// Without a confirmation the owner may not go on.
+	#[tokio::test(start_paused = true)]
+	async fn an_unconfirmed_cleanup_ends_the_owner() {
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				let mut fence = outside.disposal_fence("guard");
+				outside.may_leave("guard");
+				fence.activate();
+				assert!(outside.settle().await.is_err());
+				assert!(!outside.is_usable());
+				fence.confirm();
+			},
+		))
+		.await;
+	}
 	use futures_util::FutureExt;
 	use std::{panic::AssertUnwindSafe, sync::atomic::AtomicUsize};
 
@@ -1362,6 +1415,66 @@ mod tests {
 		let message = error.downcast::<String>().unwrap();
 		assert!(message.contains("OutsideTx crossed tasks"));
 		OutsideTx::with_owner(OutsideTx::with_root(|_| {}, async |_| {})).await;
+	}
+
+	#[tokio::test]
+	async fn a_suspended_exclusive_operation_rechecks_task_ownership_without_rechecking_open_tx() {
+		static CHECK_CALLS: AtomicUsize = AtomicUsize::new(0);
+		fn count_check(_: &'static str) {
+			CHECK_CALLS.fetch_add(1, Ordering::SeqCst);
+		}
+
+		// Resuming on the same task rechecks ownership without rerunning `check`.
+		tokio::spawn(OutsideTx::with_owner(async {
+			CHECK_CALLS.store(0, Ordering::SeqCst);
+			let (send, receive) = tokio::sync::oneshot::channel();
+			let mut root = Box::pin(OutsideTx::with_root(count_check, async move |token| {
+				token
+					.exclusive(async move || {
+						receive.await.unwrap();
+					})
+					.await;
+			}));
+			assert!(futures_util::poll!(&mut root).is_pending());
+			// Once at root entry, once at exclusive entry.
+			assert_eq!(CHECK_CALLS.load(Ordering::SeqCst), 2);
+			send.send(()).unwrap();
+			root.await;
+			assert_eq!(CHECK_CALLS.load(Ordering::SeqCst), 2);
+		}))
+		.await
+		.unwrap();
+
+		// Moving a suspended exclusive operation onto another task panics on resume
+		// before running the rest of the closure.
+		let resumed_on_other = Arc::new(AtomicBool::new(false));
+		let resumed_flag = resumed_on_other.clone();
+		let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+		let (send, receive) = tokio::sync::oneshot::channel();
+		let mut root = Box::pin(OutsideTx::with_owner(async move {
+			OutsideTx::with_root(
+				|_| {},
+				async move |token| {
+					token
+						.exclusive(async move || {
+							entered_tx.send(()).unwrap();
+							receive.await.unwrap();
+							resumed_flag.store(true, Ordering::SeqCst);
+						})
+						.await;
+				},
+			)
+			.await;
+		}));
+		tokio::select! {
+			() = &mut root => panic!("root completed before suspension"),
+			result = entered_rx => result.unwrap(),
+		}
+		send.send(()).unwrap();
+		let error = tokio::spawn(root).await.unwrap_err().into_panic();
+		let message = error.downcast::<String>().unwrap();
+		assert!(message.contains("OutsideTx crossed tasks"), "{message}");
+		assert!(!resumed_on_other.load(Ordering::SeqCst));
 	}
 
 	#[tokio::test]
@@ -1733,6 +1846,44 @@ mod tests {
 		.unwrap();
 	}
 
+	#[tokio::test]
+	async fn repeated_cancelled_tasks_clean_up_owner_and_poison_registries() {
+		let mut owners = Vec::new();
+		for _ in 0..32 {
+			let owner = tokio::spawn(OutsideTx::with_owner(async {
+				let owner = tracking::current();
+				OutsideTx::with_root(
+					|_| {},
+					async |token| {
+						let mut op =
+							Box::pin(token.exclusive_disposing("loop scope", async || {
+								std::future::pending::<()>().await;
+								((), true)
+							}));
+						assert!(futures_util::poll!(&mut op).is_pending());
+						drop(op);
+					},
+				)
+				.await;
+				// Still fenced while the owning scope lives.
+				assert!(tracking::is_poisoned(owner));
+				let next = AssertUnwindSafe(OutsideTx::with_root(|_| {}, async |_| {}))
+					.catch_unwind()
+					.await;
+				assert!(next.is_err());
+				owner
+			}))
+			.await
+			.unwrap();
+			owners.push(owner);
+		}
+		for owner in owners {
+			assert!(!tracking::is_poisoned(owner));
+			assert!(!tracking::has_owner_scope(owner));
+			assert!(!tracking::is_active(owner));
+		}
+	}
+
 	#[test]
 	fn thread_owner_scope_cleans_up_after_cancellation() {
 		let handle = std::thread::spawn(|| {
@@ -1803,6 +1954,15 @@ mod tests {
 		}))
 		.await
 		.unwrap();
+	}
+
+	#[test]
+	#[should_panic(expected = "requires an active OutsideTx::with_owner")]
+	fn root_without_owner_scope_is_rejected() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.build()
+			.unwrap();
+		runtime.block_on(OutsideTx::with_root(|_| {}, async |_| {}));
 	}
 
 	#[derive(Clone, Copy)]

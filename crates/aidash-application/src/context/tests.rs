@@ -16,6 +16,20 @@ fn tool(id: &str, result: &str) -> ContextEvent {
 	)
 }
 
+#[rstest::rstest]
+fn ordinary_run_request_omits_output_cap() {
+	let budget = RequestBudget {
+		input_format: Default::default(),
+		window: 1_048_576,
+		instructions: "",
+		tools: &[],
+
+		projection: &PROJECTION,
+	};
+	let request = budget.request(&Context::default(), &json!({}));
+	assert_eq!(request.max_output_tokens, None);
+}
+
 #[test]
 fn a_soft_target_does_not_block_when_the_projection_cannot_shrink() {
 	let context = journaled(vec![tool("first", "result"), tool("second", "result")]);
@@ -55,6 +69,45 @@ fn a_soft_target_does_not_block_when_the_projection_cannot_shrink() {
 		compact(&context, &fitting, fitting.budget.window, 1),
 		Ok(Compaction::Fits)
 	));
+}
+
+#[rstest::rstest]
+fn tool_event_growth_matches_the_complete_request_delta() {
+	use provider::ToolSpec;
+	let tools = vec![ToolSpec {
+		name: "workspace_read".into(),
+		description: "Read a record".into(),
+		parameters: json!({"type":"object","properties":{"id":{"type":"string"}}}),
+	}];
+	let pinned = json!({"private":"日本語 \"quoted\" \\ escaped context"});
+	let context = journaled(vec![tool("previous", "result")]);
+	let event = tool(
+		"read",
+		&json!({"content":"quotes \" and backslashes \\ and 日本語"}).to_string(),
+	);
+	let mut context = context;
+	context.push(ContextEvent::Assistant {
+		epoch: 2,
+		text: String::new(),
+		calls: vec!["read".into()],
+		reasoning: None,
+		provider_activity: vec![],
+	});
+	let mut after = context.clone();
+	after.push(event.clone());
+	let budget = RequestBudget {
+		input_format: Default::default(),
+		window: usize::MAX,
+		instructions: "instructions with newline\n",
+		tools: &tools,
+
+		projection: &PROJECTION,
+	};
+	let delta = budget
+		.request(&after, &pinned)
+		.projection_bytes()
+		.saturating_sub(budget.request(&context, &pinned).projection_bytes());
+	assert!(tool_event_growth(&context, &event) >= delta);
 }
 
 #[rstest::rstest]
@@ -100,6 +153,18 @@ fn large_optional_thread_snapshot_fits_without_changing_task_identity() {
 }
 
 #[rstest::rstest]
+fn snapshot_budget_also_bounds_wide_state_objects() {
+	let state: serde_json::Map<String, Value> = (0..4000)
+		.map(|n| (format!("field-{n}"), json!(true)))
+		.collect();
+	let mut pinned = json!({"identity":{"agent_id":"research"},"task":{"id":"task-id"},"thread":{"state":state}});
+	bound_snapshot(&mut pinned, 2000).unwrap();
+	assert!(estimated_tokens(&pinned.to_string()) <= 2000);
+	assert_eq!(pinned["task"]["id"], "task-id");
+	assert_eq!(pinned["snapshot_truncated"], true);
+}
+
+#[rstest::rstest]
 #[case::chat(provider::InputFormat::Chat)]
 #[case::responses(provider::InputFormat::Responses)]
 fn registration_and_execution_share_the_context_reserve_at_its_boundary(
@@ -142,6 +207,22 @@ fn registration_and_execution_share_the_context_reserve_at_its_boundary(
 			input_format,
 		)
 		.unwrap() == 0
+	);
+}
+
+#[rstest::rstest]
+fn compaction_snapshot_redacts_private_documents_without_mutating_inference_context() {
+	let pinned = json!({
+		"task":{"title":"Summarize references"},
+		"reference_documents":[{"text":"PRIVATE-REFERENCE-123"}],
+	});
+	let redacted = compaction_snapshot(&pinned);
+	assert!(redacted.get("reference_documents").is_none());
+	assert!(!redacted.to_string().contains("PRIVATE-REFERENCE-123"));
+	assert_eq!(redacted["task"]["title"], "Summarize references");
+	assert_eq!(
+		pinned["reference_documents"][0]["text"],
+		"PRIVATE-REFERENCE-123"
 	);
 }
 
@@ -478,6 +559,73 @@ async fn revoked_summary_restores_original_journal_events() {
 }
 
 #[rstest::rstest]
+#[tokio::test]
+async fn revoked_summary_restores_only_the_entries_it_absorbed() {
+	let scenario = Scenario::new();
+	let policy = recovery_policy(true);
+	let original = long_history();
+	let mut plan = needs_summary(scenario.plan(&mut original.clone(), &policy).await.unwrap());
+	// One whole model turn was omitted before the merge and must not be restored.
+	let retained = |entry: &HistoryEntry| !(10..=11).contains(&entry.seq);
+	plan.absorbed.retain(retained);
+	plan.pruned.history.retain(retained);
+	let (mut adopted, _) = scenario
+		.adopt(&plan, &summary_text(&["c1"], &[], &[]), &policy)
+		.unwrap();
+	let summary = adopted.execution_summary.as_ref().unwrap();
+	assert_eq!(summary.source.absorbed, vec![[1, 9], [12, 61]]);
+	restore_summarized(&mut adopted, original.history.clone()).unwrap();
+	let expected = original
+		.history
+		.iter()
+		.filter(|entry| retained(entry))
+		.cloned()
+		.collect::<Vec<_>>();
+	assert_eq!(adopted.history, expected);
+}
+
+#[tokio::test]
+async fn repeated_summary_adoption_bounds_older_prose_in_context_bytes() {
+	let mut scenario = Scenario::new();
+	scenario.pinned["task"]["description"] = json!("g".repeat(433));
+	let policy = recovery_policy(true);
+	let mut context = long_history();
+	for round in 0..4 {
+		let plan = needs_summary(scenario.plan(&mut context, &policy).await.unwrap());
+		let previous = plan.pruned.execution_summary.as_deref();
+		let draft = json!({"retained":SummaryContent::retained_ids(previous),"labels":[],"prose":format!("round {round}: {}", "x".repeat(700))}).to_string();
+		let (adopted, _) = scenario.adopt(&plan, &draft, &policy).unwrap();
+		let content = &adopted.execution_summary.as_ref().unwrap().content;
+		assert!(serde_json::to_string(content).unwrap().len() <= scenario.window / 8);
+		assert_eq!(content.intent, "g".repeat(433));
+		assert!(content.decisions.iter().any(|item| {
+			item.starts_with("Full tool results remain in Context Journal sequences ")
+		}));
+		assert!(
+			content
+				.decisions
+				.iter()
+				.any(|item| item.starts_with(&format!("round {round}:")))
+		);
+		context = adopted;
+		append_journaled(
+			&mut context,
+			(0..30)
+				.map(|i| tool(&format!("old-{round}-{i}"), &"z".repeat(400)))
+				.chain((0..6).map(|i| tool(&format!("recent-{round}-{i}"), "recent"))),
+		);
+		context.journal.inferred_through = context.journal.head;
+	}
+	let content = &context.execution_summary.as_ref().unwrap().content;
+	assert!(
+		!content
+			.decisions
+			.iter()
+			.any(|item| item.starts_with("round 0:"))
+	);
+}
+
+#[rstest::rstest]
 fn an_oversized_rehydrated_original_goes_back_to_its_marker_so_the_summary_fits() {
 	// Arrange: the oldest absorbed result is larger than the summary window.
 	let mut context = journaled(vec![
@@ -580,4 +728,59 @@ fn intake_cuts_a_large_error_and_leaves_a_small_one() {
 	assert_eq!(large["error"]["code"], "TOOL_FAILED");
 	assert_eq!(result_of(&context.history, "small"), &small);
 	assert_eq!(batch.ranges.len(), 1);
+}
+
+#[rstest::rstest]
+fn an_oversized_rehydrated_error_is_cut_so_the_summary_fits() {
+	// Arrange: the only large absorbed result is an error.
+	let mut context = journaled(vec![
+		failed_tool("huge", &"x".repeat(40_000)),
+		failed_tool("small", "403 Forbidden"),
+		tool("recent", "recent"),
+	]);
+	context.journal.inferred_through = context.journal.head;
+	let mut plan = SummaryPlan {
+		pruned: context.clone(),
+		absorbed: context.history[..4].to_vec(),
+		people: vec![],
+		before_bytes: usize::MAX,
+	};
+	let small = result_of(&plan.absorbed, "small").clone();
+	let pinned = json!({"task":{"description":"Work"}});
+	let window = 8_000;
+	assert!(summary_request(&plan, &pinned).projection_bytes() > window);
+
+	// Act
+	assert!(offload_largest_absorbed(&mut plan.absorbed, 0));
+
+	// Assert: the request fits, the error still says why, and the summary points to
+	// the whole words in the Journal.
+	let huge = result_of(&plan.absorbed, "huge");
+	assert!(super::offload::is_offloaded_result(huge));
+	assert_eq!(huge["error"]["code"], "TOOL_FAILED");
+	assert_eq!(
+		huge["error"]["quotes"][0]["offloaded"]["journal"]["from_seq"],
+		2
+	);
+	assert_eq!(result_of(&plan.absorbed, "small"), &small);
+	assert!(summary_request(&plan, &pinned).projection_bytes() <= window);
+	assert!(!offload_largest_absorbed(&mut plan.absorbed, 0));
+	let policy = recovery_policy(true);
+	let budget = Scenario::budget(window);
+	let fitting = Fitting {
+		budget: &budget,
+		pinned: &pinned,
+		policy: &policy,
+	};
+	let draft = json!({"retained":[],"labels":[],"prose":"the read failed"}).to_string();
+	let (adopted, _) =
+		summary_candidate(&plan, &draft, Default::default(), summarizer(), &fitting).unwrap();
+	let summary = adopted.execution_summary.unwrap();
+	assert!(
+		summary
+			.content
+			.decisions
+			.iter()
+			.any(|decision| decision.contains("sequences 2 through 2"))
+	);
 }

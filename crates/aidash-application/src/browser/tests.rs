@@ -49,6 +49,14 @@ impl Pod {
 	}
 }
 
+fn gone() -> ExecutionPodError {
+	ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::BrowserNotStarted,
+		message: "no browser".into(),
+		call: None,
+	}
+}
+
 #[async_trait]
 impl ExecutionPodRuntime for Pod {
 	async fn ensure(
@@ -507,6 +515,29 @@ async fn a_warm_browser_checks_authority_after_the_queue_and_before_returning_co
 }
 
 #[tokio::test]
+async fn a_run_without_a_person_loads_and_saves_nothing() {
+	// Arrange
+	let (pod, signins, _, sessions) = setup();
+	let host = Arc::new(Host {
+		person: None,
+		..Arc::try_unwrap(Host::new(&pod, &signins)).ok().unwrap()
+	});
+	*pod.state.lock().unwrap() = Some(cookie("sid"));
+
+	// Act
+	call(&sessions, &host, "browser_snapshot", json!({}))
+		.await
+		.unwrap();
+	close_browser(&sessions, run()).await;
+
+	// Assert
+	assert_eq!(pod.starts.lock().unwrap()[0].storage_state, None);
+	assert_eq!(*signins.loads.lock().unwrap(), 0);
+	assert!(signins.baselines.lock().unwrap().is_empty());
+	assert_eq!(pod.calls().last().unwrap(), "browser_stop");
+}
+
+#[tokio::test]
 async fn closing_stops_the_browser_and_saves_its_state_against_what_was_loaded() {
 	// Arrange
 	let (pod, signins, host, sessions) = setup();
@@ -539,6 +570,32 @@ async fn closing_stops_the_browser_and_saves_its_state_against_what_was_loaded()
 	// A restart is a new Runner command, never the ended one again.
 	assert_ne!(starts[0].operation_id, starts[1].operation_id);
 	assert!(Uuid::parse_str(&starts[1].operation_id).is_ok());
+}
+
+#[tokio::test]
+async fn an_unconfirmed_stop_keeps_the_session_for_a_later_close() {
+	// Arrange
+	let (pod, signins, host, sessions) = setup();
+	call(&sessions, &host, "browser_snapshot", json!({}))
+		.await
+		.unwrap();
+	*pod.state.lock().unwrap() = Some(cookie("new"));
+	*pod.stop_fails.lock().unwrap() = true;
+
+	// Act
+	close_browser(&sessions, run()).await;
+	*pod.stop_fails.lock().unwrap() = false;
+	close_browser(&sessions, run()).await;
+
+	// Assert
+	assert_eq!(
+		pod.calls()
+			.iter()
+			.filter(|call| *call == "browser_stop")
+			.count(),
+		2
+	);
+	assert_eq!(*signins.stored.lock().unwrap(), Some(cookie("new")));
 }
 
 #[tokio::test]
@@ -605,6 +662,41 @@ async fn a_handover_asks_the_person_with_the_screen_token_and_saves_the_state_wh
 }
 
 #[tokio::test]
+async fn a_handover_reason_is_checked_before_anything_starts() {
+	// Arrange
+	let (pod, _, host, sessions) = setup();
+
+	// Act
+	let empty = call(&sessions, &host, "browser_handover", json!({"reason": " "})).await;
+	let missing = call(&sessions, &host, "browser_handover", json!({})).await;
+
+	// Assert
+	assert!(matches!(empty, Err(Error::Domain(_) | Error::Invalid(_))));
+	assert!(missing.is_err());
+	assert!(pod.calls().is_empty());
+	assert!(host.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_pod_that_lost_the_browser_is_started_again_by_the_next_call() {
+	// Arrange
+	let (pod, _, host, sessions) = setup();
+	call(&sessions, &host, "browser_snapshot", json!({}))
+		.await
+		.unwrap();
+	pod.answers.lock().unwrap().push_back(Err(gone()));
+
+	// Act
+	let lost = call(&sessions, &host, "browser_click", json!({"target": "e1"})).await;
+	let again = call(&sessions, &host, "browser_click", json!({"target": "e1"})).await;
+
+	// Assert
+	assert!(matches!(lost, Err(Error::ToolNotDelivered { .. })));
+	assert!(again.is_ok());
+	assert_eq!(pod.starts.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn a_lost_answer_is_not_sent_again_and_other_runner_errors_name_their_code() {
 	// Arrange
 	let (pod, _, host, sessions) = setup();
@@ -660,4 +752,147 @@ async fn a_lost_answer_is_not_sent_again_and_other_runner_errors_name_their_code
 		matches!(&unknown, Err(Error::Upstream(f)) if f.to_string().starts_with("BROWSER_OUTCOME_UNKNOWN"))
 	);
 	assert_eq!(pod.forwarded.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn a_deployment_without_a_browser_credential_refuses_before_starting() {
+	// Arrange
+	let (pod, signins, _, sessions) = setup();
+	let host = Arc::new(Host {
+		credential: String::new(),
+		..Arc::try_unwrap(Host::new(&pod, &signins)).ok().unwrap()
+	});
+
+	// Act
+	let result = call(&sessions, &host, "browser_snapshot", json!({})).await;
+
+	// Assert
+	assert!(
+		matches!(result, Err(error) if error.pod_fault() == Some(&PodFault::BrowserUnavailable))
+	);
+	assert!(pod.calls().is_empty());
+}
+
+#[tokio::test]
+async fn only_browser_tools_are_run() {
+	let (_, _, host, sessions) = setup();
+	assert!(call(&sessions, &host, "shell", json!({})).await.is_err());
+	assert!(
+		call(&sessions, &host, "browser_evaluate", json!({}))
+			.await
+			.is_err()
+	);
+	assert!(
+		call(&sessions, &host, "browser_click", json!("x"))
+			.await
+			.is_err()
+	);
+}
+
+#[test]
+fn images_are_not_sent_to_the_model_and_long_pages_are_cut() {
+	let result = call_result(BrowserCallResult {
+		content: vec![
+			json!({"type": "image", "mimeType": "image/png", "data": "AAAA"}),
+			json!({"type": "text", "text": "a".repeat(MAX_RESULT_CHARS + 5)}),
+			json!({"type": "resource"}),
+		],
+		is_error: true,
+	});
+	assert_eq!(result["is_error"], true);
+	let content = result["content"].as_array().unwrap();
+	assert!(content[0]["text"].as_str().unwrap().contains("image/png"));
+	assert!(!result.to_string().contains("AAAA"));
+	assert!(content[1]["text"].as_str().unwrap().contains("[truncated"));
+	assert!(content[2]["text"].as_str().unwrap().contains("unsupported"));
+}
+
+#[test]
+fn requests_with_a_state_or_a_credential_do_not_print_them() {
+	let start = BrowserStartRequest {
+		operation_id: "op".into(),
+		scratch_space_id: "space".into(),
+		run_id: "run".into(),
+		proxy_credential: "browser-credential".into(),
+		storage_state: Some(cookie("sid")),
+	};
+	for printed in [
+		format!("{start:?}"),
+		format!(
+			"{:?}",
+			BrowserState {
+				storage_state: cookie("sid")
+			}
+		),
+		format!(
+			"{:?}",
+			BrowserStopped {
+				storage_state: Some(cookie("sid"))
+			}
+		),
+		format!(
+			"{:?}",
+			BrowserStarted {
+				handover_port: 6080,
+				handover_token: "screen-token".into(),
+				display: ":99".into()
+			}
+		),
+	] {
+		assert!(!printed.contains("secret") && !printed.contains("browser-credential"));
+		assert!(!printed.contains("screen-token"));
+	}
+}
+
+#[test]
+fn every_browser_tool_is_declared_once_with_an_object_schema() {
+	let specifications = specifications();
+	let names: Vec<_> = specifications
+		.iter()
+		.map(|(name, _, _)| name.as_str())
+		.collect();
+	let expected: Vec<_> = browser::FORWARDED_TOOLS
+		.iter()
+		.copied()
+		.chain([HANDOVER_TOOL])
+		.collect();
+	assert_eq!(names, expected);
+	for (name, description, schema) in &specifications {
+		assert!(!description.is_empty(), "{name}");
+		assert_eq!(schema["type"], "object", "{name}");
+		assert_eq!(schema["additionalProperties"], false, "{name}");
+		assert!(schema.get("$schema").is_none(), "{name}");
+	}
+	let handover = &specifications[specifications.len() - 1];
+	assert!(handover.1.contains("30 minutes"));
+	assert_eq!(handover.2["required"], json!(["reason"]));
+	// The screenshot's `scale` has a default, so a model need not send it.
+	let screenshot = specifications
+		.iter()
+		.find(|(name, _, _)| name == "browser_take_screenshot")
+		.unwrap();
+	assert!(screenshot.2.get("required").is_none());
+	// Where a model starts, it is told what to do with keys and when to hand over.
+	for name in ["browser_navigate", "browser_snapshot"] {
+		let text = &specifications.iter().find(|(n, _, _)| n == name).unwrap().1;
+		assert!(
+			text.contains("Tenant Secret") && text.contains("browser_handover"),
+			"{name}"
+		);
+	}
+	assert_eq!(PINNED_VERSION, "0.0.86");
+}
+
+#[test]
+fn the_sandboxed_group_offers_exactly_the_browser_tools() {
+	let (_, operations) = crate::registry::system::packages::SANDBOXED_GROUPS
+		.iter()
+		.find(|(name, _)| *name == browser::GROUP)
+		.expect("the browser group");
+	let expected: Vec<_> = browser::FORWARDED_TOOLS
+		.iter()
+		.copied()
+		.chain([HANDOVER_TOOL])
+		.collect();
+	assert_eq!(*operations, expected);
 }

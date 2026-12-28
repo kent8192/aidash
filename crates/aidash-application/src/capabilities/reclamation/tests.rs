@@ -254,6 +254,18 @@ async fn run_reclaim(
 	.await
 }
 
+async fn run_sweep(
+	repository: &dyn ReclamationRepository,
+	runner: &dyn RunnerTransport,
+	cursor: &mut Cursor,
+) -> Result<()> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| sweep(outside, repository, runner, cursor).await,
+	))
+	.await
+}
+
 #[rstest]
 #[case::unattempted(false, "expired")]
 #[case::attempted(true, "expired_unconfirmed")]
@@ -281,6 +293,50 @@ async fn expired_transfer_release_commits_ownership_and_preserves_prior_effect_u
 			"commit"
 		]
 	);
+	assert_eq!(state.scopes, 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn delivered_transfer_receipt_keeps_its_snapshot_until_the_record_is_removed(
+	repository: Repository,
+) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.record.state = "delivered".into();
+		state.record.expires_at = None;
+		state.record.data["receipt"] = json!({"id":"receipt"});
+	}
+	run_reclaim(&repository, &repository, Uuid::from_u128(1))
+		.await
+		.unwrap();
+	let state = repository.0.lock().unwrap();
+	assert_eq!(state.record.data["receipt_retained"], true);
+	assert_eq!(state.calls, vec!["lock-record", "update", "commit"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn released_records_keep_the_original_no_work_rollback_boundary(repository: Repository) {
+	repository.0.lock().unwrap().record.data["objects_released"] = json!(true);
+	run_reclaim(&repository, &repository, Uuid::from_u128(1))
+		.await
+		.unwrap();
+	let state = repository.0.lock().unwrap();
+	assert_eq!(state.calls, vec!["lock-record", "no-work"]);
+	assert_eq!(state.record.revision, 1);
+	assert_eq!(state.scopes, 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_unexpired_transfer_cannot_release_its_objects(repository: Repository) {
+	repository.0.lock().unwrap().record.expires_at = None;
+	run_reclaim(&repository, &repository, Uuid::from_u128(1))
+		.await
+		.unwrap();
+	let state = repository.0.lock().unwrap();
+	assert_eq!(state.calls, vec!["lock-record", "no-work"]);
 	assert_eq!(state.scopes, 0);
 }
 
@@ -390,6 +446,51 @@ async fn an_unconfirmed_parser_stop_cannot_delete_the_reference_original(reposit
 }
 
 #[rstest]
+#[case::absent(json!({"status":"absent"}), true)]
+#[case::still_held(json!({"status":"cancelling","termination_confirmed":false}), false)]
+#[tokio::test]
+async fn a_pre_cutover_row_settles_only_on_a_verified_absence(
+	repository: Repository,
+	#[case] observed: Value,
+	#[case] released: bool,
+) {
+	reference(&repository);
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.record.data.as_object_mut().unwrap().remove("chunks");
+		// Committed before #2054, so it names no isolated Document job.
+		state
+			.record
+			.data
+			.as_object_mut()
+			.unwrap()
+			.remove("document_job");
+		state.observed = observed;
+	}
+	let result = run_reclaim(&repository, &repository, Uuid::from_u128(1)).await;
+	let state = repository.0.lock().unwrap();
+	let get = format!("GET /v2/document-jobs/{}", Uuid::from_u128(3));
+	assert!(state.calls.contains(&get));
+	assert!(
+		!state
+			.calls
+			.iter()
+			.any(|path| path.ends_with("/cancel") || path.ends_with("/ack"))
+	);
+	if released {
+		result.unwrap();
+		assert_eq!(state.record.data["runner_released"], true);
+		assert!(state.record.data["original"].is_null());
+	} else {
+		assert!(
+			matches!(result, Err(Error::Conflict(message)) if message == "EXTRACTOR_STOP_PENDING")
+		);
+		assert_eq!(state.record.data["original"], json!(file()));
+	}
+	assert_eq!(state.scopes, 0);
+}
+
+#[rstest]
 #[case::never_sent(true)]
 #[case::lost_after_it_started(false)]
 #[tokio::test]
@@ -424,6 +525,41 @@ async fn an_absent_extraction_releases_its_storage_without_an_acknowledgement(
 
 #[rstest]
 #[tokio::test]
+async fn an_undispatched_isolated_intent_settles_through_a_bound_cancellation(
+	repository: Repository,
+) {
+	reference(&repository);
+	let operation = Uuid::from_u128(3);
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.record.data.as_object_mut().unwrap().remove("chunks");
+		state.record.data["dispatch_pending"] = json!(true);
+		// The Runner recorded the cancellation for the absent operation.
+		state.observed = json!({"profile":"document","operation_id":operation,"status":"cancelled",
+			"termination_confirmed":true,"writer_frozen":false,"acknowledged":false,
+			"result_digest":"a".repeat(64),"stdout":"","truncated":false,"files":[],"error":null});
+	}
+	run_reclaim(&repository, &repository, Uuid::from_u128(1))
+		.await
+		.unwrap();
+	let state = repository.0.lock().unwrap();
+	let cancel = format!("/v2/document-jobs/{operation}/cancel");
+	let ack = format!("/v2/document-jobs/{operation}/ack");
+	assert_eq!(
+		state
+			.calls
+			.iter()
+			.filter(|path| [&cancel, &ack].contains(path))
+			.collect::<Vec<_>>(),
+		[&cancel, &ack]
+	);
+	assert_eq!(state.record.data["runner_released"], true);
+	assert!(state.record.data["original"].is_null());
+	assert_eq!(state.scopes, 0);
+}
+
+#[rstest]
+#[tokio::test]
 async fn positive_termination_is_acknowledged_before_reference_bytes_are_reclaimed(
 	repository: Repository,
 ) {
@@ -446,12 +582,50 @@ async fn positive_termination_is_acknowledged_before_reference_bytes_are_reclaim
 	assert_eq!(state.scopes, 0);
 }
 
+#[rstest]
+#[tokio::test]
+async fn sweep_marks_expired_preview_tickets_and_sessions(
+	#[from(repository)] repository: Repository,
+) {
+	let mut cursor = Cursor::default();
+	run_sweep(&repository, &repository, &mut cursor)
+		.await
+		.unwrap();
+	assert!(
+		repository
+			.0
+			.lock()
+			.unwrap()
+			.calls
+			.contains(&"expire-previews".into()),
+		"the periodic sweep removes expired Preview tickets and sessions"
+	);
+}
+
 fn page_images(repository: &Repository) {
 	let mut state = repository.0.lock().unwrap();
 	state.record.kind = "page_images".into();
 	state.record.state = "ready".into();
 	state.record.data = json!({"source":"b".repeat(64),"images":{"3@150":file()}});
 	state.kind = "page_image".into();
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_unused_page_image_cache_releases_its_images_once_expired(repository: Repository) {
+	page_images(&repository);
+	run_reclaim(&repository, &repository, Uuid::from_u128(1))
+		.await
+		.unwrap();
+	let state = repository.0.lock().unwrap();
+	assert_eq!(state.record.state, "expired");
+	assert_eq!(state.record.data["images"], json!({}));
+	assert_eq!(state.record.data["objects_released"], true);
+	assert!(state.record.expires_at.is_none());
+	assert_eq!(
+		state.calls,
+		vec!["lock-record", "object-kind", "erase", "update", "commit"]
+	);
 }
 
 #[rstest]

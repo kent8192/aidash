@@ -217,6 +217,33 @@ fn the_pending_call_is_judged_whole_and_never_twice() {
 }
 
 #[test]
+fn earlier_tool_inputs_are_abridged_by_stage_before_any_call_is_left_out() {
+	let context = run_of_calls(12, 300);
+	let people = [message(1, "person", "Research the topic")];
+	let pending = call("pending", "http_post", json!({"body":"x"}));
+	let build = |budget: &StateBudget| {
+		build_approval_state(&context, &people, "Do it", &pending, &tool(), budget).unwrap()
+	};
+	let whole = build(&budget(9_000, vec![None, Some(200), Some(60)]));
+	assert!(whole.fits && whole.omitted_calls == 0);
+	assert!(
+		whole.state["history"][0]["arguments"]["q"]
+			.as_str()
+			.unwrap()
+			.len() > 300
+	);
+
+	// Each stage is tried in order and the first that fits is kept.
+	for (state_bytes, characters) in [(4_000, 200), (3_000, 60)] {
+		let abridged = build(&budget(state_bytes, vec![None, Some(200), Some(60)]));
+		assert!(abridged.fits && abridged.omitted_calls == 0);
+		let first = abridged.state["history"][0]["arguments"].as_str().unwrap();
+		assert!(first.ends_with('…') && first.chars().count() == characters);
+		assert!(serde_json::to_vec(&abridged.state).unwrap().len() <= state_bytes);
+	}
+}
+
+#[test]
 fn the_oldest_calls_are_left_out_when_abridging_is_not_enough() {
 	let context = run_of_calls(40, 300);
 	let people = [message(1, "person", "Research the topic")];
@@ -257,4 +284,59 @@ fn the_oldest_calls_are_left_out_when_abridging_is_not_enough() {
 	)
 	.unwrap();
 	assert_eq!(fewer.omitted_calls, 1);
+}
+
+#[test]
+fn a_state_no_stage_can_shrink_is_returned_unfit() {
+	let enormous = "a".repeat(10_000);
+	let state = build_approval_state(
+		&run_of_calls(2, 10),
+		&[message(1, "person", &enormous)],
+		"Do it",
+		&call("pending", "http_post", json!({"body":"x"})),
+		&tool(),
+		&budget(4_000, vec![None, Some(60)]),
+	)
+	.unwrap();
+	assert!(!state.fits);
+	// Nothing was cut to make it fit: the Route refuses it, and a later one may take it.
+	assert_eq!(state.state["thread"], json!([enormous]));
+	assert_eq!(state.omitted_calls, 0);
+	assert_eq!(state.state["history"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_call_without_a_name_or_a_tool_without_an_identity_is_refused() {
+	let build = |pending: ToolCall, tool: ApprovalTool| {
+		build_approval_state(
+			&Context::default(),
+			&[],
+			"Do it",
+			&pending,
+			&tool,
+			&StateBudget::default(),
+		)
+	};
+	build(call("p", "http_post", json!({})), tool()).unwrap();
+	assert!(build(call("p", " ", json!({})), tool()).is_err());
+	assert!(
+		build(
+			call("p", "http_post", json!({})),
+			ApprovalTool {
+				id: String::new(),
+				..tool()
+			}
+		)
+		.is_err()
+	);
+	assert!(
+		build(
+			call("p", "http_post", json!({})),
+			ApprovalTool {
+				version: " ".into(),
+				..tool()
+			}
+		)
+		.is_err()
+	);
 }

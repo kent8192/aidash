@@ -56,3 +56,29 @@ impl<'de> Deserialize<'de> for Update {
 		})
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::Update;
+	use serde_json::json;
+
+	#[test]
+	fn an_update_refuses_unknown_policy_fields_and_keeps_its_revision() {
+		let update: Update =
+			serde_json::from_value(json!({"expected_revision":3,"level":"zero_data_retention"}))
+				.unwrap();
+		assert_eq!(update.expected_revision, Some(3));
+		assert!(
+			serde_json::from_value::<Update>(
+				json!({"level":"zero_data_retention","model_call_zdr":false})
+			)
+			.is_err()
+		);
+		assert!(
+			serde_json::from_value::<Update>(json!({"expected_revision":null}))
+				.unwrap()
+				.expected_revision
+				.is_none()
+		);
+	}
+}

@@ -1,6 +1,92 @@
 use super::*;
 use std::collections::BTreeSet;
 
+#[test]
+fn run_sources_name_their_run() {
+	let run = Uuid::new_v4();
+	let journal = Evidence::JournalRange {
+		run_id: run,
+		from_seq: 1,
+		through_seq: 1,
+	};
+	let result = Evidence::Run {
+		id: run,
+		revision: 1,
+		digest: "d".into(),
+	};
+	let message = Evidence::Message {
+		id: Uuid::new_v4(),
+		revision: 1,
+		digest: "d".into(),
+	};
+	let file = Evidence::DriveFile {
+		file: crate::drive::FileEvidence {
+			drive_id: Uuid::new_v4(),
+			version: 1,
+			entry_id: Uuid::new_v4(),
+			digest: "d".into(),
+		},
+	};
+	assert_eq!(journal.run_id(), Some(run));
+	assert_eq!(result.run_id(), Some(run));
+	assert_eq!(message.run_id(), None);
+	assert_eq!(file.run_id(), None);
+}
+
+#[test]
+fn policy_accepts_agent_roles_without_embedding() {
+	let mut value: serde_json::Value = serde_json::from_str(include_str!(
+		"../../../../tests/fixtures/native_memory_policy_baseline.json"
+	))
+	.unwrap();
+	for role in ["extraction", "derivation", "reflection"] {
+		value[role] = serde_json::json!("agent_model");
+	}
+	value["embedding"] = serde_json::Value::Null;
+	value["bounds"]["max_model_tokens"] = serde_json::json!(2048);
+	value["bounds"]["max_cost_micros"] = serde_json::json!(100_000);
+	let policy: Policy = serde_json::from_value(value).unwrap();
+	assert!(policy.validate().is_ok());
+	let stored = serde_json::to_value(&policy).unwrap();
+	assert!(stored["bounds"].get("max_model_tokens").is_none());
+	assert!(stored["bounds"].get("max_cost_micros").is_none());
+}
+
+#[test]
+fn role_model_accepts_agent_model_or_a_pinned_entry() {
+	let own: RoleModel = serde_json::from_str("\"agent_model\"").unwrap();
+	assert!(own.validate().is_ok());
+	assert_eq!(
+		serde_json::to_value(&own).unwrap(),
+		serde_json::json!("agent_model")
+	);
+	let entry: RoleModel =
+		serde_json::from_value(serde_json::json!({"id":"model","version":"1.0.0"})).unwrap();
+	assert!(entry.validate().is_ok());
+	assert_eq!(
+		serde_json::to_value(&entry).unwrap(),
+		serde_json::json!({"id":"model","version":"1.0.0"})
+	);
+	let invalid: RoleModel =
+		serde_json::from_value(serde_json::json!({"id":"model","version":""})).unwrap();
+	assert!(invalid.validate().is_err());
+	assert!(serde_json::from_str::<RoleModel>("\"other\"").is_err());
+}
+
+#[test]
+fn journal_evidence_accepts_only_a_nonempty_ordered_range() {
+	let run = Uuid::from_u128(42);
+	let mut fact = unit(1).content;
+	for (from, through, valid) in [(1, 1, true), (1, 5, true), (0, 1, false), (5, 4, false)] {
+		let source: Evidence = serde_json::from_value(serde_json::json!({
+			"kind": "journal_range", "run_id": run, "from_seq": from, "through_seq": through
+		}))
+		.unwrap();
+		fact.evidence = vec![source];
+		assert_eq!(fact.validate(&bounds()).is_ok(), valid);
+	}
+}
+
 fn bounds() -> Bounds {
 	Bounds {
 		max_unit_bytes: 1024,
@@ -391,6 +477,50 @@ fn response_schemas_match_the_typed_answers(
 }
 
 #[test]
+fn the_extraction_contract_offers_no_derived_kind_or_verification() {
+	let format = extraction::Extraction::response_format();
+	let fact = &format["json_schema"]["schema"]["properties"]["facts"]["items"];
+	assert_eq!(format["json_schema"]["strict"], true);
+	assert_eq!(
+		fact["properties"]["kind"]["enum"],
+		serde_json::json!(["world", "experience"])
+	);
+	assert!(fact["properties"].get("verification").is_none());
+	assert!(fact["properties"].get("mental_model").is_none());
+	// Strict schemas require every property the contract declares.
+	let declared: BTreeSet<_> = fact["properties"]
+		.as_object()
+		.unwrap()
+		.keys()
+		.cloned()
+		.collect();
+	let required: BTreeSet<_> = fact["required"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|key| key.as_str().unwrap().to_owned())
+		.collect();
+	assert_eq!(declared, required);
+	// The schema accepts what the contract type serializes.
+	let parsed: extraction::Extraction = serde_json::from_value(serde_json::json!({
+		"facts":[{"text":"t","kind":"experience","learning":"failure","occurred":null,
+			"entities":[{"name":"n","category":"c","aliases":[]}],"evidence":[0]}],
+		"causal":[]
+	}))
+	.unwrap();
+	assert_eq!(parsed.facts[0].kind, extraction::ExtractedKind::Experience);
+	assert!(
+		serde_json::from_value::<extraction::Extraction>(serde_json::json!({
+			"facts":[{"text":"t","kind":"observation","learning":"fact","occurred":null,
+				"entities":[],"evidence":[0]}],
+			"causal":[]
+		}))
+		.is_err(),
+		"a derived kind is not part of the contract"
+	);
+}
+
+#[test]
 fn semantic_consolidation_cannot_drop_conflicts_or_add_foreign_changed_support() {
 	let first = unit(1);
 	let mut conflict = unit(2);
@@ -482,6 +612,32 @@ fn derived_memory_cannot_become_verified_or_claim_raw_run_support() {
 	content.verification = Verification::Supported;
 	assert!(content.validate(&bounds()).is_err());
 }
+#[test]
+fn mutation_requires_client_observed_revision_and_unique_ids() {
+	let id = Uuid::from_u128(1);
+	assert!(
+		Change::Delete {
+			id,
+			expected_revision: 0
+		}
+		.validate(&bounds())
+		.is_err()
+	);
+	assert!(
+		Change::Delete {
+			id,
+			expected_revision: 1
+		}
+		.validate(&bounds())
+		.is_ok()
+	);
+	let entity = Entity {
+		name: "  ケント  ".into(),
+		category: " Person ".into(),
+		aliases: vec![],
+	};
+	assert_eq!(entity.key(), "person:ケント");
+}
 
 #[test]
 fn observations_group_conflicts_transitively_and_keep_a_stable_admitted_seed() {
@@ -531,6 +687,41 @@ fn observations_group_conflicts_transitively_and_keep_a_stable_admitted_seed() {
 		consolidation::sources(&a, &snapshot, &smaller).is_err(),
 		"an oversized connected group cannot silently omit a conflict"
 	);
+}
+#[test]
+fn observations_deduplicate_whitespace_without_case_folding_or_crossing_categories() {
+	let mut a = unit(1);
+	a.content.text = "Use TLS".into();
+	let mut b = unit(2);
+	b.content.text = "Use   TLS\n".into();
+	let mut c = unit(3);
+	c.content.text = "Use tls".into();
+	let mut experience = unit(4);
+	experience.content.kind = Kind::Experience;
+	experience.content.text = a.content.text.clone();
+	let mut failure = unit(5);
+	failure.content.learning = Learning::Failure;
+	failure.content.text = a.content.text.clone();
+	let mut stale = unit(6);
+	stale.stale = true;
+	stale.content.text = a.content.text.clone();
+	let snapshot = vec![a.clone(), b.clone(), c, experience, failure, stale];
+	assert_eq!(
+		consolidation::sources(&a, &snapshot, &bounds())
+			.unwrap()
+			.iter()
+			.map(|unit| unit.id)
+			.collect::<Vec<_>>(),
+		vec![a.id, b.id]
+	);
+	let mut foreign = unit(7);
+	foreign.bank.participant = Some(Uuid::from_u128(999));
+	let mut invalid = snapshot;
+	invalid.push(foreign);
+	assert!(consolidation::sources(&a, &invalid, &bounds()).is_err());
+	let mut changed = a.clone();
+	changed.revision += 1;
+	assert!(consolidation::sources(&changed, &[a], &bounds()).is_err());
 }
 
 fn inverted_time() -> TimeRange {
@@ -595,6 +786,21 @@ fn link(target: u128, weight: f64) -> Link {
 		kind: LinkKind::Entity,
 		weight,
 	}
+}
+
+#[test]
+fn aliases_require_distinct_nonempty_bounded_source_names() {
+	let mut content = unit(1).content;
+	content.entities = vec![Entity {
+		name: "Tokyo".into(),
+		category: "city".into(),
+		aliases: vec!["東京".into()],
+	}];
+	assert!(content.validate(&bounds()).is_ok());
+	content.entities[0].aliases.push(" tokyo ".into());
+	assert!(content.validate(&bounds()).is_err());
+	content.entities[0].aliases = vec![" ".into()];
+	assert!(content.validate(&bounds()).is_err());
 }
 
 fn raw_entity(name: &str, category: &str, aliases: &[&str]) -> RawEntity {
@@ -677,6 +883,76 @@ fn extracted_entities_are_canonicalized_within_each_entity(
 	content.validate(&limits).unwrap();
 }
 
+#[test]
+fn an_extracted_fact_survives_repairable_entities() {
+	let mut fact = extracted("Kestrel is a device", vec![0]);
+	fact.entities = vec![
+		raw_entity("Kestrel", "device", &[" kestrel ", ""]),
+		raw_entity("", "device", &[]),
+	];
+	let mut second = extracted("Rook is a device", vec![0]);
+	second.entities = vec![raw_entity("Rook", "device", &["ROOK"])];
+	let admitted = extraction::Extraction {
+		facts: vec![fact, second],
+		causal: vec![],
+		topic_slug: None,
+		title: None,
+		summary: None,
+	}
+	.admit(&[journal_proof()], &bounds())
+	.unwrap();
+
+	assert!(admitted.dropped().is_empty());
+	assert_eq!(
+		admitted
+			.facts
+			.iter()
+			.map(|fact| fact.entities.clone())
+			.collect::<Vec<_>>(),
+		[
+			vec![entity("Kestrel", "device", &[])],
+			vec![entity("Rook", "device", &[])]
+		]
+	);
+	assert_eq!(
+		admitted.canonicalization,
+		EntityCanonicalizationCounts {
+			dropped_empty_entities: 1,
+			dropped_empty_aliases: 1,
+			deduped_aliases: 2,
+			..Default::default()
+		}
+	);
+}
+
+/// Saved model attempts hold entities in this format, so it must not change.
+#[test]
+fn raw_entities_keep_the_stored_entity_wire_format() {
+	let omitted = serde_json::json!({"name":"Kestrel","category":"device"});
+	let raw: RawEntity = serde_json::from_value(omitted.clone()).unwrap();
+	assert_eq!(raw, raw_entity("Kestrel", "device", &[]));
+	let written = serde_json::to_value(&raw).unwrap();
+	assert_eq!(
+		written,
+		serde_json::json!({"name":"Kestrel","category":"device","aliases":[]})
+	);
+	assert_eq!(
+		written,
+		serde_json::to_value(serde_json::from_value::<Entity>(omitted).unwrap()).unwrap()
+	);
+	let unnormalized = serde_json::json!({"name":" K ","category":"","aliases":["k",""," K "]});
+	assert_eq!(
+		serde_json::to_value(serde_json::from_value::<RawEntity>(unnormalized.clone()).unwrap())
+			.unwrap(),
+		unnormalized
+	);
+	assert!(
+		serde_json::from_value::<RawEntity>(
+			serde_json::json!({"name":"K","category":"device","kind":"x"})
+		)
+		.is_err()
+	);
+}
 fn decay_policy() -> Decay {
 	Decay {
 		half_life_days: 30,
@@ -750,5 +1026,80 @@ fn decay_policy_validation_and_legacy_serde_byte_identity() {
 	}
 	assert!(serde_json::from_value::<Policy>(serde_json::json!({"dormancy": {}})).is_err());
 	policy.decay = None;
+	assert_eq!(serde_json::to_string(&policy).unwrap(), baseline);
+}
+
+/// Issue #127: a caller cannot attach a label that classifies a change as
+/// metadata-only, index-only or otherwise exempt from revision checks. Content,
+/// change and mutation shapes reject unknown fields instead of ignoring them.
+#[rstest::rstest]
+#[case::change_class("change_class", serde_json::json!("metadata_only"))]
+#[case::exemption("exempt", serde_json::json!(true))]
+#[case::index_only("index_only", serde_json::json!(true))]
+#[case::verification("verification", serde_json::json!("verified"))]
+#[case::verified_flag("verified", serde_json::json!(true))]
+fn a_caller_label_cannot_exempt_a_memory_change(
+	#[case] key: &str,
+	#[case] label: serde_json::Value,
+) {
+	// Arrange
+	let content = serde_json::json!({
+		"text": "Deploy from the release branch only.",
+		"kind": "world",
+		"learning": "fact",
+		"verification": "unverified",
+		"occurred": null,
+		"entities": [],
+		"evidence": [],
+		"links": [],
+	});
+	let change = serde_json::json!({
+		"operation": "correct",
+		"id": Uuid::from_u128(7),
+		"expected_revision": 1,
+		"content": content,
+	});
+	let mutation = serde_json::json!({
+		"operation_id": Uuid::from_u128(8),
+		"provider": {"id": "p", "version": "1.0.0"},
+		"bank": {"home": "home", "tenant": "tenant", "workspace": Uuid::from_u128(9), "participant": null},
+		"changes": [change],
+	});
+	serde_json::from_value::<Mutation>(mutation.clone()).expect("the unlabelled request is valid");
+	let labelled = |mut value: serde_json::Value| {
+		value[key] = label.clone();
+		value
+	};
+
+	// Act
+	let content = serde_json::from_value::<Content>(labelled(content));
+	let change = serde_json::from_value::<Change>(labelled(change));
+	let mutation = serde_json::from_value::<Mutation>(labelled(mutation));
+
+	// Assert
+	assert!(content.is_err(), "a labelled Content must be rejected");
+	assert!(change.is_err(), "a labelled Change must be rejected");
+	assert!(mutation.is_err(), "a labelled Mutation must be rejected");
+}
+
+#[test]
+fn diversity_lambda_is_optional_validated_and_omitted_when_unset() {
+	let baseline =
+		include_str!("../../../../tests/fixtures/native_memory_policy_baseline.json").trim();
+	let mut policy: Policy = serde_json::from_str(baseline).unwrap();
+	assert_eq!(policy.diversity_lambda_millionths, None);
+	assert_eq!(serde_json::to_string(&policy).unwrap(), baseline);
+	for lambda in [1, 700_000, 1_000_000] {
+		policy.diversity_lambda_millionths = Some(lambda);
+		policy.validate().unwrap();
+		let encoded = serde_json::to_string(&policy).unwrap();
+		assert!(encoded.contains(&format!("\"diversity_lambda_millionths\":{lambda}")));
+		assert_eq!(serde_json::from_str::<Policy>(&encoded).unwrap(), policy);
+	}
+	for lambda in [0, 1_000_001] {
+		policy.diversity_lambda_millionths = Some(lambda);
+		assert!(policy.validate().is_err());
+	}
+	policy.diversity_lambda_millionths = None;
 	assert_eq!(serde_json::to_string(&policy).unwrap(), baseline);
 }

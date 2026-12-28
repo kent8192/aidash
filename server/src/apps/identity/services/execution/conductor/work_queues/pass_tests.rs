@@ -55,6 +55,44 @@ fn run_worker_stack_test<F: std::future::Future<Output = ()> + 'static>(
 		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
+#[test]
+fn work_queue_evaluation_and_settlement_futures_stay_bounded() {
+	// An early sign that a phase lost its box (#2127). The stack in use is
+	// covered by `the_evaluator_settles_an_item_on_the_worker_stack`.
+	const MAX_FUTURE_BYTES: usize = 64 * 1024;
+	fn assert_future_size<'a, Fut: std::future::Future>(
+		name: &str,
+		_: impl FnOnce(
+			&'a mut aidash_application::OutsideTx,
+			&'a Federation,
+			&'a TenancyScope,
+			&'a str,
+		) -> Fut,
+	) {
+		let bytes = std::mem::size_of::<Fut>();
+		assert!(
+			bytes <= MAX_FUTURE_BYTES,
+			"{name} future is {bytes} bytes (limit {MAX_FUTURE_BYTES} bytes); box inner phases"
+		);
+	}
+
+	assert_future_size("work_queues::evaluation_pass", |_, f, _, _| {
+		evaluation_pass(f)
+	});
+	assert_future_size("work_queues::evaluate_card", |outside, f, _, tenant| {
+		evaluate_card(outside, f, tenant, Uuid::nil(), Utc::now())
+	});
+	assert_future_size("work_queues::card_pass", |outside, f, scope, _| {
+		card_pass(outside, f, scope, Uuid::nil(), Uuid::nil(), None)
+	});
+	assert_future_size("judge::settle_ready_items", |outside, f, scope, _| {
+		judge::settle_ready_items(outside, f, scope, Uuid::nil(), false)
+	});
+	assert_future_size("judge::drive_settlement", |outside, f, scope, _| {
+		judge::drive_settlement(outside, f, scope, Uuid::nil(), false, None)
+	});
+}
+
 pub(crate) async fn queue_card(
 	database: &DatabaseFixture,
 	entries: &[&str],
@@ -639,6 +677,45 @@ async fn settle_items_under_one_run(database: DatabaseFixture) {
 }
 
 #[test]
+fn retry_replays_inputs_without_reusing_a_previous_attempts_output() {
+	let mut progress = ItemExecutionProgress::from_execution(&ItemExecution::new(
+		"page",
+		BTreeSet::from(["reader".into()]),
+	));
+	let source = Uuid::new_v4();
+	progress.delivered_files.insert(
+		"reader".into(),
+		vec![topology::work_queue::execution::Exchange {
+			source,
+			thread: Uuid::new_v4(),
+			publisher: Uuid::new_v4(),
+			sender: "feeder".into(),
+			request_id: None,
+			files: 0,
+		}],
+	);
+	progress
+		.participant_outputs
+		.insert("reader".into(), "stale".into());
+	progress.pending_notices.push(PendingItemNotice {
+		recipient: Some("reader".into()),
+		messages: vec![aidash_domain::agent_result::NoticeText::agent("corrected")],
+		pieces: Vec::new(),
+	});
+	reset_attempt_progress(&mut progress, true);
+	assert!(progress.participant_outputs.is_empty());
+	assert!(progress.delivered_files.is_empty());
+	assert_eq!(progress.files["reader"][0].source, source);
+	assert_eq!(
+		progress.pending_notices[0].messages,
+		[aidash_domain::agent_result::NoticeText::agent("corrected")]
+	);
+	reset_attempt_progress(&mut progress, false);
+	assert!(progress.pending_notices.is_empty());
+	assert_eq!(progress.files["reader"].len(), 1);
+}
+
+#[test]
 fn a_migrated_seat_keeps_its_open_ask_and_gets_its_files_again() {
 	let ask = |asker: &str| topology::work_queue::execution::OpenRequest {
 		request_id: format!("ask-{asker}"),
@@ -680,6 +757,76 @@ fn a_migrated_seat_keeps_its_open_ask_and_gets_its_files_again() {
 	// Only the seat that bound again takes its Ask along.
 	assert_eq!(progress.open_requests[0].asker_task, Uuid::from_u128(2));
 	assert_eq!(progress.open_requests[1].asker_task, Uuid::from_u128(1));
+}
+
+#[rstest::rstest]
+fn dispatch_pending_for_thread_and_settlement_reject_open_transaction(database: DatabaseFuture) {
+	run_settlement_test(database, reject_open_transaction);
+}
+
+async fn reject_open_transaction(database: DatabaseFixture) {
+	use futures_util::FutureExt as _;
+	use std::panic::AssertUnwindSafe;
+
+	let (store, scope, card) = queue_card(&database, &["reader"]).await;
+	let f = database.federation(store.clone());
+
+	let tx = store.pool.begin(&scope).await.unwrap();
+	let open = crate::database::provider_io::open();
+	assert!(open >= 1, "expected an open transaction, got {open}");
+
+	let dispatch_err = AssertUnwindSafe(crate::database::run_owner(crate::database::run_root(
+		async |outside| dispatch_pending_for_thread(outside, &f, &scope, card).await,
+	)))
+	.catch_unwind()
+	.await
+	.expect_err("dispatch_pending_for_thread must panic when a transaction is open (ADR 0224)");
+	let dispatch_msg = dispatch_err
+		.downcast_ref::<String>()
+		.map(String::as_str)
+		.or_else(|| dispatch_err.downcast_ref::<&str>().copied())
+		.unwrap_or_default();
+	assert!(
+		dispatch_msg.contains("ADR 0224"),
+		"unexpected panic message: {dispatch_msg}"
+	);
+
+	let settle_err = AssertUnwindSafe(crate::database::run_owner(crate::database::run_root(
+		async |outside| {
+			Box::pin(judge::drive_settlement(
+				outside, &f, &scope, card, false, None,
+			))
+			.await
+		},
+	)))
+	.catch_unwind()
+	.await
+	.expect_err("drive_settlement must panic when a transaction is open (ADR 0224)");
+	let settle_msg = settle_err
+		.downcast_ref::<String>()
+		.map(String::as_str)
+		.or_else(|| settle_err.downcast_ref::<&str>().copied())
+		.unwrap_or_default();
+	assert!(
+		settle_msg.contains("ADR 0224"),
+		"unexpected panic message: {settle_msg}"
+	);
+
+	tx.commit().await.unwrap();
+	assert_eq!(crate::database::provider_io::open(), 0);
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		dispatch_pending_for_thread(outside, &f, &scope, card).await
+	}))
+	.await
+	.unwrap();
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Box::pin(judge::drive_settlement(
+			outside, &f, &scope, card, false, None,
+		))
+		.await
+	}))
+	.await
+	.unwrap();
 }
 
 #[rstest::rstest]

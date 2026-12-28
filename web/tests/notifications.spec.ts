@@ -43,6 +43,144 @@ async function nextToast(page: Page) {
   await expect(page.locator(".intent-toast-open")).toBeVisible();
 }
 
+test("an older task completing emits one notice from the visible event", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await setup(page, { subject: true, locale: "en-US" });
+  await page.goto("/collaboration?channel=thread-one");
+  const data = await stateAfterLoad(page);
+  const old = {
+    ...data.tasks[0],
+    id: "old-task",
+    title: "Older task",
+    thread_id: "older-thread",
+    status: "COMPLETED",
+    revision: 42,
+  };
+  data.tasks = data.tasks.filter((task) => task.id !== old.id);
+  data.events.push({
+    id: "completion-event",
+    sequence: 123456,
+    kind: "task.completed",
+    thread_id: old.thread_id,
+    node: data.threads[0].node,
+    created_at: new Date().toISOString(),
+    data: { task: old },
+  });
+  await nextToast(page);
+  await expect(page.locator(".intent-toast-open")).toContainText("Older task");
+  await refreshState(page);
+  await page.clock.runFor(6000);
+  await expect(page.locator(".intent-toast")).toHaveCount(0);
+});
+
+test("Duty completions from state and events appear only in the bell", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const { passAnswerDeadline } = await setup(page, {
+    subject: true,
+    locale: "en-US",
+  });
+  passAnswerDeadline();
+  await page.route("**/api/duties/notices", (route) =>
+    route.fulfill({ json: { stopped: [], scheduled_tasks: [] } }),
+  );
+  await page.goto("/collaboration?channel=thread-one");
+  const data = await stateAfterLoad(page);
+  const toasts: string[] = [];
+  await page.exposeFunction("recordToast", (title: string) =>
+    toasts.push(title),
+  );
+  await page.evaluate(() => {
+    const observer = new MutationObserver(() => {
+      const toast = document.querySelector(".intent-toast-open");
+      if (toast?.textContent)
+        void (
+          window as unknown as { recordToast: (text: string) => Promise<void> }
+        ).recordToast(toast.textContent);
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  });
+  const completed = {
+    ...data.tasks[0],
+    status: "COMPLETED" as const,
+    revision: data.tasks[0].revision + 1,
+    started_by_duty: "duty-digest",
+  };
+  data.tasks[0] = completed;
+  data.events.push({
+    id: "duty-completion-event",
+    sequence: 123456,
+    kind: "task.completed",
+    thread_id: completed.thread_id,
+    node: data.threads[0].node,
+    created_at: new Date().toISOString(),
+    data: {
+      task: { ...completed, id: "event-only-task", title: "Duty digest" },
+    },
+  });
+  await refreshState(page);
+  // Wait for the bell's unread indicator before advancing the toast timer.
+  const bell = page.getByRole("button", { name: "Notifications", exact: true });
+  await expect(bell.locator(".bg-brand-mark")).toBeVisible();
+  await page.clock.runFor(NOTICE_INTERVAL + 5500);
+  expect(toasts).toEqual([]);
+  await bell.click();
+  const center = page.locator(".intent-notifications");
+  await expect(center).toContainText(completed.title);
+  await expect(center).toContainText("Duty digest");
+});
+
+test("a notice opens an older task through its thread snapshot", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await setup(page, { subject: true, locale: "en-US" });
+  await page.goto("/collaboration?channel=thread-one");
+  const data = await stateAfterLoad(page);
+  const thread = {
+    ...data.threads[0],
+    id: "older-thread",
+    title: "Older thread",
+  };
+  const task = {
+    ...data.tasks[0],
+    id: "old-task",
+    title: "Older task",
+    thread_id: thread.id,
+    status: "COMPLETED" as const,
+    revision: 42,
+  };
+  await page.route("**/api/threads/older-thread", (route) =>
+    route.fulfill({
+      json: {
+        thread,
+        tasks: [task],
+        artifacts: [],
+        events: [],
+        messages: [],
+      },
+    }),
+  );
+  data.events.push({
+    id: "completion-event",
+    sequence: 123456,
+    kind: "task.completed",
+    thread_id: thread.id,
+    node: thread.node,
+    created_at: new Date().toISOString(),
+    data: { task },
+  });
+  await nextToast(page);
+  await page.locator(".intent-toast-open").click();
+  await expect(page).toHaveURL(/channel=older-thread/);
+  await expect(
+    page.getByRole("dialog").getByRole("heading", { name: "Older task" }),
+  ).toBeVisible();
+});
+
 for (const width of [1440, 390]) {
   test(`quiet baseline and actionable approval toast at ${width}px`, async ({
     page,
@@ -317,6 +455,25 @@ test("app notifications appear in the bell, mark read on click, and follow relat
   expect(errors).toEqual([]);
 });
 
+test("app notifications stay empty when another user has none", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { subject: true, locale: "en-US" });
+  await page.route("**/api/app", (route) =>
+    route.fulfill({ json: { data: { myNotifications: [] } } }),
+  );
+  await page.goto("/collaboration?channel=thread-one");
+  await expect(
+    page.getByRole("textbox", { name: "Message", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Notifications", exact: true })
+    .click();
+  const center = page.locator(".intent-notifications");
+  await expect(center.getByText(/KGI pace dropped/)).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("App notice snapshots survive HTTP and GraphQL errors and reconcile reads from a second tab", async ({
   page,
   context,
@@ -411,4 +568,74 @@ test("App notice snapshots survive HTTP and GraphQL errors and reconcile reads f
       page.getByRole("button", { name: /App notice.*Shared update/ }),
     ).toHaveCount(0);
   }
+});
+
+test("reading App notices does not acknowledge a different subject's notices in the same Tenant", async ({
+  page,
+  context,
+}) => {
+  for (const subjectName of ["alice", "bob"]) {
+    const tab = subjectName === "alice" ? page : await context.newPage();
+    await setup(tab, { subject: true, subjectName, withoutWork: true });
+    await tab.route("**/api/app", (route) =>
+      route.fulfill({
+        json: {
+          data: {
+            myNotifications: [
+              {
+                id: subjectName,
+                node: null,
+                title: "Reports",
+                body: "Notice for " + subjectName,
+                link: null,
+                sourceKind: "viewer_token",
+                createdAt: "2026-12-19T00:00:00Z",
+                readAt: null,
+              },
+            ],
+          },
+        },
+      }),
+    );
+    await tab.goto("/collaboration?channel=thread-one");
+    const bell = tab.getByRole("button", {
+      name: "Notifications",
+      exact: true,
+    });
+    await expect(bell.locator(".bg-brand-mark")).toBeVisible();
+    await bell.click();
+    await expect(tab.locator(".intent-notifications")).toContainText(
+      "Notice for " + subjectName,
+    );
+  }
+});
+
+test("an App API Duty decision link opens the named takeover", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, tenantActions: ["duty.administer"] });
+  const duty = {
+    id: "weekly-review",
+    title: "Weekly review",
+    mission: "Review all updates",
+    agent: { id: "reporter", version: "1.0.0" },
+    trigger: null,
+    next_scheduled_at: null,
+    status: "stopped",
+    halt: "requester_left",
+    requester: "alice",
+    thread_deleted: true,
+    may_take_over: true,
+  };
+  await page.route("**/api/duties?scope=tenant", (route) =>
+    route.fulfill({ json: [duty] }),
+  );
+  await page.route("**/api/duties/weekly-review", (route) =>
+    route.fulfill({ json: { duty, ticks: [] } }),
+  );
+  await page.goto("/settings?view=schedules&duty=weekly-review");
+  await expect(page.getByText("Review all updates")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Take over and resume" }),
+  ).toBeVisible();
 });

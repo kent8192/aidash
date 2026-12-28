@@ -1476,6 +1476,112 @@ mod tests {
 		assert!(run_rel.context.independent_pages.is_empty());
 	}
 
+	/// ADR 0240 defects #7 and #8: an incomplete reading (`more_pages`) and a
+	/// `work_return` that leaves held work go on at once. Neither the typed
+	/// receipts nor the legacy contradictory ones (`wait_seconds: 0`, or
+	/// `team_wait: false` with `wait_seconds: 3600`) park the reader.
+	#[tokio::test]
+	async fn incomplete_reading_and_more_held_work_continue_without_waiting() {
+		for output in [
+			aidash_domain::ToolOutcome::IndependentReading(IndependentReadingReceipt::MorePages)
+				.receipt(),
+			json!({"team_wait": false, "wait_seconds": 0}),
+			aidash_domain::ToolOutcome::WorkReturn(aidash_domain::WorkReturnOutcome::MoreHeldWork)
+				.receipt(),
+			json!({"team_wait": false, "wait_seconds": 3600, "status": "returned"}),
+		] {
+			let (tools, _, work_return, _) = default_tools();
+			work_return.push_output(output.clone());
+			let mut run = isolated_run(RunState::ToolCall(Box::new(ToolCallState {
+				response: ModelResponse {
+					tool_calls: vec![ToolCall {
+						id: "wr-more".into(),
+						name: "work_return".into(),
+						arguments: json!({
+							"content": "Page 2 text",
+							"independent_reading": {"source": {"kind":"drive","node":"able-oak-abcd1234","path":"docs/scan.pdf"}, "page": 2}
+						}),
+					}],
+					..Default::default()
+				},
+				response_epoch: 1,
+				request_window: 128_000,
+				..Default::default()
+			})));
+			let backend = TestBackend::new(&run, tools);
+			let token = run.lease_owner.unwrap();
+			advance(&backend, &mut run, token).await.unwrap();
+			assert_ne!(run.phase(), RunPhase::Waiting, "{output} parked the reader");
+			assert!(!run.recovery.team_wait, "{output}");
+			assert_eq!(work_return.calls.lock().unwrap().len(), 1);
+		}
+	}
+
+	#[test]
+	fn drive_file_read_and_selected_media_enforce_exact_source_and_page() {
+		let mut run = isolated_run(RunState::Ready(ReadyState {}));
+		run.context.independent_pages = vec![(
+			MediaSourceRef::drive("able-oak-abcd1234", "folder/doc.pdf").unwrap(),
+			3,
+		)];
+		let (tools, _, _, _) = default_tools();
+		let file_read = tools.get("file_read").unwrap().as_ref();
+
+		let valid_drive = ToolCall {
+			id: "d1".into(),
+			name: "file_read".into(),
+			arguments: json!({
+				"drive": {"node": "able-oak-abcd1234", "path": "/folder/doc.pdf"},
+				"page": 3,
+				"representation": "page_image"
+			}),
+		};
+		assert!(validate_tool_call(&run, &valid_drive, file_read).is_ok());
+
+		let wrong_node = ToolCall {
+			id: "d2".into(),
+			name: "file_read".into(),
+			arguments: json!({
+				"drive": {"node": "able-oak-abcd1235", "path": "folder/doc.pdf"},
+				"page": 3,
+				"representation": "page_image"
+			}),
+		};
+		assert!(validate_tool_call(&run, &wrong_node, file_read).is_err());
+
+		let allowed_media = ModelMedia::PageImage(PageImageSelection {
+			visual: None,
+			page_image: "img".into(),
+			page: 3,
+			origin: aidash_domain::media::PageImageOrigin::Drive {
+				node: "able-oak-abcd1234".into(),
+				path: "folder/doc.pdf".into(),
+				entry_id: Uuid::nil(),
+			},
+			source_digest: "src".into(),
+		});
+		assert!(permits_selected_media(
+			&run.context.independent_pages,
+			&allowed_media
+		));
+
+		let wrong_page_media = ModelMedia::PageImage(PageImageSelection {
+			visual: None,
+			page_image: "img".into(),
+			page: 4,
+			origin: aidash_domain::media::PageImageOrigin::Drive {
+				node: "able-oak-abcd1234".into(),
+				path: "folder/doc.pdf".into(),
+				entry_id: Uuid::nil(),
+			},
+			source_digest: "src".into(),
+		});
+		assert!(!permits_selected_media(
+			&run.context.independent_pages,
+			&wrong_page_media
+		));
+	}
+
 	#[tokio::test]
 	async fn pinned_cache_run_releases_independent_reading_with_typed_isolation_boundary() {
 		use aidash_domain::projection::{
@@ -1632,5 +1738,62 @@ mod tests {
 		);
 		assert_eq!(requests[1].instructions, requests[2].instructions);
 		assert_eq!(requests[1].tools, requests[2].tools);
+	}
+
+	#[test]
+	fn validate_call_arguments_accepts_independent_reading_when_work_return_is_narrowed() {
+		// Production `ProviderTool::specification()` narrows `work_return` via
+		// `narrow_team_specification`, stripping `independent_reading` while keeping
+		// `additionalProperties: false`. During isolated independent reading,
+		// `validate_call_arguments` must validate against the offered isolated spec
+		// so valid independent-reading commits pass while normal turns still reject them.
+		let narrowed_spec = aidash_application::tools::narrow_team_specification(
+			aidash_application::tools::builtins()["work_return"].specification(),
+			Some(aidash_domain::topology::team::TeamToolShape::default()),
+		);
+		assert!(
+			narrowed_spec.parameters["properties"]
+				.get("independent_reading")
+				.is_none()
+		);
+		let narrowed_work_return = ScriptedTool::builtin("work_return", narrowed_spec.parameters);
+		let call = ToolCall {
+			id: "call-ir-1".into(),
+			name: "work_return".into(),
+			arguments: json!({
+				"content": "Page 2 independent reading.",
+				"independent_reading": {
+					"source": {"kind": "drive", "node": "able-oak-abcd1234", "path": "docs/scan.pdf"},
+					"page": 2
+				}
+			}),
+		};
+
+		let isolated = isolated_run(RunState::Thinking(ThinkingState::default()));
+		assert!(isolated.context.is_independent_reading());
+		validate_call_arguments(&isolated, &call, narrowed_work_return.as_ref())
+			.expect("isolated independent reading call must match offered isolated spec");
+
+		// A page outside the assigned independent_pages is still rejected by the offered schema.
+		let wrong_page = ToolCall {
+			id: "call-ir-2".into(),
+			name: "work_return".into(),
+			arguments: json!({
+				"content": "Page 99 independent reading.",
+				"independent_reading": {
+					"source": {"kind": "drive", "node": "able-oak-abcd1234", "path": "docs/scan.pdf"},
+					"page": 99
+				}
+			}),
+		};
+		assert!(
+			validate_call_arguments(&isolated, &wrong_page, narrowed_work_return.as_ref()).is_err()
+		);
+
+		// Outside isolated independent reading, the narrowed spec still rejects `independent_reading`.
+		let mut normal = isolated;
+		normal.context.independent_pages.clear();
+		assert!(!normal.context.is_independent_reading());
+		assert!(validate_call_arguments(&normal, &call, narrowed_work_return.as_ref()).is_err());
 	}
 }

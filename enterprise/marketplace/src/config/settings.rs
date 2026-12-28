@@ -210,4 +210,21 @@ mod tests {
 			assert!(raw.parse::<ProxyNetwork>().is_err(), "{raw:?}");
 		}
 	}
+	#[test]
+	fn trusted_peer_requires_a_matching_network() {
+		let networks: Vec<ProxyNetwork> =
+			vec!["10.0.0.0/8".parse().unwrap(), "::1".parse().unwrap()];
+		let peer = |raw: &str| Some(raw.parse::<std::net::SocketAddr>().unwrap());
+		assert_eq!(
+			trusted_peer(&networks, peer("10.1.2.3:443")),
+			Some("10.1.2.3".parse().unwrap())
+		);
+		assert_eq!(
+			trusted_peer(&networks, peer("[::1]:443")),
+			Some("::1".parse().unwrap())
+		);
+		assert_eq!(trusted_peer(&networks, peer("192.0.2.1:443")), None);
+		assert_eq!(trusted_peer(&networks, None), None);
+		assert_eq!(trusted_peer(&[], peer("10.1.2.3:443")), None);
+	}
 }

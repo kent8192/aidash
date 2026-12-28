@@ -1,6 +1,15 @@
 import { expect, test } from "@playwright/test";
 import { setup } from "./collaboration-fixture";
 
+test("a saved Graph View link opens the Node Kanban", async ({ page }) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  await page.goto("/graph?channel=thread-one&focus=retired");
+  await expect(page).toHaveURL(/\/kanban$/);
+  await expect(
+    page.getByRole("heading", { name: "Kanban", exact: true }),
+  ).toBeVisible();
+});
+
 const card = (
   number: number,
   title: string,
@@ -161,6 +170,66 @@ test("five named columns show Card facts and page independently", async ({
   await expect(doing).toContainText("Second page");
   expect(requests).toEqual(["", "?doing=12", "?ended=13"]);
 });
+
+for (const conducted of [false, true]) {
+  test(`opening a ${conducted ? "conducted" : "direct"} Card keeps its Thread exchange and reference`, async ({
+    page,
+    context,
+  }) => {
+    await setup(page, { subject: true, locale: "en-US" });
+    if (!conducted) await page.setViewportSize({ width: 390, height: 844 });
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const empty = { cards: [], next_cursor: null };
+    await page.route("**/api/nodes/default-node/kanban", (route) =>
+      route.fulfill({
+        json: {
+          planning: empty,
+          your_turn: empty,
+          stuck: empty,
+          ended: empty,
+          doing: {
+            cards: [
+              {
+                ...card(24, "Research", "doing"),
+                thread_id: "thread-one",
+                conducted,
+              },
+            ],
+            next_cursor: null,
+          },
+        },
+      }),
+    );
+    await page.route("**/api/threads/thread-one/topology", (route) =>
+      route.fulfill({
+        json: {
+          conducted: true,
+          conductor: null,
+          topology: null,
+          participants: [],
+        },
+      }),
+    );
+    await page.goto("/kanban");
+    await page.getByRole("button", { name: "T-24 Research" }).click();
+    await expect(page).toHaveURL(/collaboration\?channel=thread-one/);
+    await expect(
+      page.getByText("Evidence is ready to review.", { exact: true }).first(),
+    ).toBeVisible();
+    await page.getByRole("tab", { name: "Graph View" }).click();
+    await expect(
+      page.getByText(conducted ? "Conductor" : "This Thread has no Conductor."),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Copy reference" }).click();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+      "@T-24",
+    );
+    await page.reload();
+    await expect(
+      page.getByRole("button", { name: "Copy reference" }),
+    ).toBeVisible();
+  });
+}
 
 test("the administrator context never requests Node cards", async ({
   page,

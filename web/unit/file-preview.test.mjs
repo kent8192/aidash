@@ -1,9 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import ExcelJS from "exceljs";
-import { parseCsv } from "../src/file-preview/csv.ts";
-import { parseMarkdown } from "../src/file-preview/markdown.ts";
+import { detectCsvDelimiter, parseCsv } from "../src/file-preview/csv.ts";
+import {
+  FILE_PREVIEW_BYTE_LIMIT,
+  exceedsFilePreviewLimit,
+} from "../src/file-preview/limits.ts";
+import {
+  isHttpSafeUrl,
+  parseMarkdown,
+  sameRevisionImagePath,
+} from "../src/file-preview/markdown.ts";
 import { classifyFilePreview } from "../src/file-preview/preview-kind.ts";
+import { SpreadsheetPreviewError } from "../src/file-preview/spreadsheet-types.ts";
 import { parseXlsx } from "../src/file-preview/xlsx.ts";
 import { resolveRelativeFilePath } from "../src/file-preview/relative-path.ts";
 import { remotePreviewUrl } from "../src/capabilities/remote-preview-url.ts";
@@ -29,6 +38,11 @@ const toArrayBuffer = (value) =>
   value instanceof ArrayBuffer
     ? value
     : value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+
+function spreadsheetError(code) {
+  return (error) =>
+    error instanceof SpreadsheetPreviewError && error.code === code;
+}
 
 test("the dispatcher chooses a renderer from the media type and extension", () => {
   const cases = [
@@ -73,6 +87,21 @@ test("the dispatcher chooses a renderer from the media type and extension", () =
   }
 });
 
+test("the 16 MiB limit is inclusive and refuses every dashboard preview", () => {
+  assert.equal(
+    exceedsFilePreviewLimit(new ArrayBuffer(FILE_PREVIEW_BYTE_LIMIT)),
+    false,
+  );
+  assert.equal(
+    exceedsFilePreviewLimit(new ArrayBuffer(FILE_PREVIEW_BYTE_LIMIT + 1)),
+    true,
+  );
+  assert.throws(
+    () => parseCsv(new ArrayBuffer(FILE_PREVIEW_BYTE_LIMIT + 1)),
+    spreadsheetError("filePreviewSpreadsheetTooLarge"),
+  );
+});
+
 test("CSV handles a BOM, quoted delimiters, escaped quotes and newlines", () => {
   const csv =
     '\uFEFFname,note\r\n"Smith, J.","He said ""hi""\nnext"\r\nplain,ok\n';
@@ -83,6 +112,54 @@ test("CSV handles a BOM, quoted delimiters, escaped quotes and newlines", () => 
     ["Smith, J.", 'He said "hi"\nnext'],
     ["plain", "ok"],
   ]);
+});
+
+test("CSV preserves empty fields, an unclosed quote and detects the delimiter", () => {
+  assert.deepEqual(parseCsv(bytesOf("a,,c")).sheets[0].rows, [["a", "", "c"]]);
+  assert.deepEqual(parseCsv(bytesOf('a,"b')).sheets[0].rows, [["a", "b"]]);
+  assert.deepEqual(parseCsv(bytesOf("")).sheets[0].rows, []);
+  assert.equal(detectCsvDelimiter("a;b;c"), ";");
+  assert.equal(detectCsvDelimiter("a\tb\tc"), "\t");
+  assert.equal(detectCsvDelimiter('"a,b";c'), ";");
+  assert.deepEqual(parseCsv(bytesOf("a;b\n1;2")).sheets[0].rows, [
+    ["a", "b"],
+    ["1", "2"],
+  ]);
+});
+
+test("CSV refuses non-UTF-8 bytes instead of showing garbage", () => {
+  const latin1 = new Uint8Array([0x61, 0x2c, 0xe9, 0x0a]).buffer;
+  assert.throws(
+    () => parseCsv(latin1),
+    spreadsheetError("filePreviewSpreadsheetNotUtf8"),
+  );
+  const utf16 = new Uint8Array([0xff, 0xfe, 0x61, 0x00]).buffer;
+  assert.throws(
+    () => parseCsv(utf16),
+    spreadsheetError("filePreviewSpreadsheetNotUtf8"),
+  );
+});
+
+test("CSV limits stop the parse and ask for a download", () => {
+  const limits = { maxRows: 1, maxCells: 10, maxColumns: 10 };
+  assert.throws(
+    () => parseCsv(bytesOf("a,b\nc,d"), { limits }),
+    spreadsheetError("filePreviewSpreadsheetRowsLimit"),
+  );
+  assert.throws(
+    () =>
+      parseCsv(bytesOf("a,b\nc,d"), {
+        limits: { maxRows: 10, maxCells: 3, maxColumns: 10 },
+      }),
+    spreadsheetError("filePreviewSpreadsheetCellsLimit"),
+  );
+  assert.throws(
+    () =>
+      parseCsv(bytesOf("a,b"), {
+        limits: { maxRows: 10, maxCells: 10, maxColumns: 1 },
+      }),
+    spreadsheetError("filePreviewSpreadsheetColumnsLimit"),
+  );
 });
 
 test("XLSX shows cached formula results, stored formats and merges", async () => {
@@ -181,6 +258,34 @@ test("Markdown drops raw HTML, external links and external images", () => {
     ),
     false,
   );
+});
+
+test("Markdown image and link paths only accept same-revision http(s) forms", () => {
+  assert.equal(sameRevisionImagePath("./images/a.png"), "./images/a.png");
+  assert.equal(sameRevisionImagePath("../a.png?v=1#x"), "../a.png");
+  assert.equal(sameRevisionImagePath("https://example.com/a.png"), null);
+  assert.equal(sameRevisionImagePath("//example.com/a.png"), null);
+  assert.equal(sameRevisionImagePath("/etc/passwd"), null);
+  assert.equal(sameRevisionImagePath("javascript:alert(1)"), null);
+  assert.equal(isHttpSafeUrl("https://example.com/a"), true);
+  assert.equal(isHttpSafeUrl("http://example.com/a"), true);
+  assert.equal(isHttpSafeUrl("javascript:alert(1)"), false);
+  assert.equal(isHttpSafeUrl("HTTPS://example.com"), true);
+  assert.equal(isHttpSafeUrl("https://example.com/a b"), false);
+});
+
+test("Markdown bounds pathological syntax instead of stalling", () => {
+  assert.ok(Array.isArray(parseMarkdown("[".repeat(100_000))));
+  assert.ok(Array.isArray(parseMarkdown("<".repeat(100_000))));
+  assert.ok(Array.isArray(parseMarkdown("*".repeat(100_000))));
+  assert.ok(
+    Array.isArray(
+      parseMarkdown(`${">".repeat(1_000)}\n${"nested".repeat(10)}`),
+    ),
+  );
+  const formatted = parseMarkdown("**bold** and *em* and `code`");
+  assert.ok(JSON.stringify(formatted).includes('"kind":"strong"'));
+  assert.ok(JSON.stringify(formatted).includes('"kind":"em"'));
 });
 
 test("Markdown image paths resolve inside the file root", () => {

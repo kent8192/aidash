@@ -781,6 +781,17 @@ async fn listing_filters_by_membership_and_loads_members(#[future] database: Dat
 	tx.rollback().await.unwrap();
 }
 
+#[test]
+fn only_an_active_space_lets_its_threads_continue() {
+	// Deleting a named space tombstones it (`deleted`). Spaces deleted before
+	// #724, and those `workspaces/0071_node_scratch_spaces` wiped, stay
+	// `cleared` and can never be used again (#724 decision 6).
+	assert!(!space_state_deleted(None));
+	assert!(!space_state_deleted(Some("active")));
+	assert!(space_state_deleted(Some("cleared")));
+	assert!(space_state_deleted(Some("deleted")));
+}
+
 struct TestGate {
 	entered: tokio::sync::Notify,
 	release: tokio::sync::Notify,

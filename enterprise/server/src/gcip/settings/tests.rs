@@ -33,6 +33,46 @@ fn gcip_rejects_invalid_origins(mut gcip_config: GcipConfig, #[case] origin: &st
 	assert!(gcip_config.normalized().is_err());
 }
 #[rstest]
+#[case("acme.com", "pool-b", "GCIP Sign-in Domain requires a Tenant Binding")]
+#[case(
+	"ACME.com",
+	"pool-a",
+	"GCIP Sign-in Domains must be lowercase ASCII DNS names"
+)]
+#[case(
+	"bücher.example",
+	"pool-a",
+	"GCIP Sign-in Domains must be lowercase ASCII DNS names"
+)]
+#[case(
+	"localhost",
+	"pool-a",
+	"GCIP Sign-in Domains must be lowercase ASCII DNS names"
+)]
+#[case(
+	"192.0.2.1",
+	"pool-a",
+	"GCIP Sign-in Domains must be lowercase ASCII DNS names"
+)]
+#[case(
+	"acme.0x1f",
+	"pool-a",
+	"GCIP Sign-in Domains must be lowercase ASCII DNS names"
+)]
+fn gcip_rejects_noncanonical_or_unbound_sign_in_domains(
+	mut gcip_config: GcipConfig,
+	#[case] domain: &str,
+	#[case] pool: &str,
+	#[case] reason: &str,
+) {
+	gcip_config
+		.sign_in_domains
+		.insert(domain.into(), pool.into());
+	assert!(matches!(gcip_config.normalized(), Err(Error::Invalid(message)) if message == reason));
+	gcip_config.sign_in_domains = [("xn--bcher-kva.example".into(), "pool-a".into())].into();
+	assert!(gcip_config.normalized().is_ok());
+}
+#[rstest]
 #[case::default_keeps_google_helper(None, "fixture-project.firebaseapp.com")]
 #[case::firebase(Some("firebase"), "fixture-project.firebaseapp.com")]
 #[case::public_origin(Some("public_origin"), "dashboard.example.test")]
@@ -43,6 +83,17 @@ fn auth_domain_follows_the_auth_helper(#[case] helper: Option<&str>, #[case] exp
 	}
 	let config: GcipConfig = serde_json::from_value(value).unwrap();
 	assert_eq!(config.auth_domain(), expected);
+}
+#[rstest]
+fn public_origin_auth_domain_keeps_a_non_default_port(mut gcip_config: GcipConfig) {
+	gcip_config.public_origin = "https://dashboard.example.test:8443".into();
+	gcip_config.auth_helper = AuthHelper::PublicOrigin;
+	assert_eq!(gcip_config.auth_domain(), "dashboard.example.test:8443");
+}
+#[rstest]
+fn unknown_auth_helper_is_rejected() {
+	let value = serde_json::json!({"project_id":"fixture-project","web_api_key":"public-key","public_origin":"https://dashboard.example.test","tenant_bindings":{},"auth_helper":"auth.example.test"});
+	assert!(serde_json::from_value::<GcipConfig>(value).is_err());
 }
 
 #[rstest::rstest]
@@ -113,6 +164,15 @@ fn email_routes_only_by_exact_sign_in_domain(#[case] email: &str, #[case] expect
 		("xn--bcher-kva.example".to_owned(), "pool-b".to_owned()),
 	]);
 	assert_eq!(routed_gcip_tenant(&domains, email), expected);
+}
+
+#[rstest]
+fn overlong_addresses_never_route() {
+	let domains = std::collections::BTreeMap::from([("acme.com".to_owned(), "pool-a".to_owned())]);
+	assert_eq!(
+		routed_gcip_tenant(&domains, &format!("{}@acme.com", "a".repeat(65))),
+		None
+	);
 }
 
 #[rstest]

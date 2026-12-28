@@ -564,4 +564,139 @@ mod tests {
 		assert_eq!(result["error"]["code"], "memory_unavailable", "{result}");
 		assert_eq!(result["error"]["message"], "The memory operation failed.");
 	}
+
+	#[rstest]
+	#[case::unknown(
+		KnowledgeRefusal::CapabilityUnknown,
+		"capability_unknown",
+		"No capability of this Run has that alias."
+	)]
+	#[case::changed(
+		KnowledgeRefusal::CapabilityChanged,
+		"capability_changed",
+		"The digest given is not the current digest of this capability."
+	)]
+	#[case::not_loaded(
+		KnowledgeRefusal::CapabilityNotLoaded,
+		"capability_not_loaded",
+		"This file can be read only after the capability is loaded."
+	)]
+	#[case::mandatory(
+		KnowledgeRefusal::CapabilityMandatory,
+		"capability_mandatory",
+		"This capability is mandatory and cannot be unloaded."
+	)]
+	#[case::file(
+		KnowledgeRefusal::SkillFileUnavailable,
+		"skill_file_unavailable",
+		"The Skill has no readable file at that path."
+	)]
+	#[case::digest(
+		KnowledgeRefusal::SkillContentChanged,
+		"skill_content_changed",
+		"The digest given is not the content this Run pinned. The Skill id alone selects the pinned Skill."
+	)]
+	#[case::page(
+		KnowledgeRefusal::SkillPageInvalid,
+		"skill_page_invalid",
+		"The cursor is not a position in the Skill list, or the limit is zero. A cursor of 0 and a limit of 16 are valid."
+	)]
+	#[case::malformed_digest(
+		KnowledgeRefusal::SkillDigestInvalid,
+		"skill_digest_invalid",
+		"The digest given is not a digest. The Skill id alone selects the pinned Skill."
+	)]
+	#[case::range(
+		KnowledgeRefusal::SkillReadRangeInvalid,
+		"read_range_invalid",
+		"The read offset is outside the file, or max_chars is zero. Offsets run from 0 to the file's length."
+	)]
+	#[case::budget(
+		KnowledgeRefusal::SkillReadBudget,
+		"read_budget",
+		"The read budget cannot hold the next character, which takes up to 4 bytes."
+	)]
+	#[case::max_chars(
+		KnowledgeRefusal::JournalMaxCharsTooLarge,
+		"journal_max_chars_too_large",
+		"max_chars is above the limit of 4000."
+	)]
+	#[case::export(
+		KnowledgeRefusal::JournalExportLimit,
+		"journal_export_limit",
+		"The Journal range is too large for the kernel's working memory."
+	)]
+	fn a_refusal_reads_as_its_own_text(
+		#[case] refusal: KnowledgeRefusal,
+		#[case] code: &str,
+		#[case] text: &str,
+	) {
+		let explanation = refusal.explain();
+
+		assert_eq!(explanation.code().as_str(), code);
+		assert_eq!(explanation.message().as_str(), text);
+		assert!(explanation.quotes().is_empty());
+	}
+
+	#[rstest]
+	fn words_of_another_layer_are_quoted_and_never_the_message() {
+		let explanation = KnowledgeRefusal::InvalidInput {
+			detail: "expected a map".into(),
+		}
+		.explain();
+
+		assert_eq!(explanation.code().as_str(), "invalid_input");
+		assert_eq!(
+			explanation.message().as_str(),
+			"The call's input was not accepted."
+		);
+		assert_eq!(explanation.quotes()[0].text(), "expected a map");
+	}
+
+	#[rstest]
+	fn a_missing_row_reads_like_a_hidden_one() {
+		assert_eq!(KnowledgeRefusal::NotFound.explain(), not_found());
+	}
+
+	#[rstest]
+	fn a_failed_cell_keeps_its_error_and_output_apart_from_the_message() {
+		let result = read(
+			KnowledgeRefusal::JournalCellFailed {
+				error: "ZeroDivisionError".into(),
+				stdout: "partial".into(),
+			}
+			.receipt(Settlement::Failed),
+		);
+
+		assert_eq!(result["error"]["quotes"][0]["text"], "ZeroDivisionError");
+		assert_eq!(result["error"]["quotes"][1]["text"], "partial");
+	}
+
+	#[rstest]
+	fn a_revision_conflict_names_the_current_revision() {
+		let result = read(
+			KnowledgeRefusal::MemoryRevisionConflict {
+				current_revision: 4,
+			}
+			.receipt(Settlement::Rejected),
+		);
+
+		assert_eq!(
+			result["error"]["message"],
+			"The document is at revision 4, not the expected one. Nothing was changed."
+		);
+	}
+
+	#[rstest]
+	#[case("memory_read", true)]
+	#[case("journal_query", true)]
+	#[case("playbook_draft", true)]
+	#[case("skill_asset_read", true)]
+	#[case("capability_load", true)]
+	#[case("workspace_search", true)]
+	#[case("thread_search", false)]
+	#[case("file_read", false)]
+	fn the_family_is_the_tools_this_module_types(#[case] tool: &str, #[case] expected: bool) {
+		assert_eq!(is_knowledge_tool(tool), expected);
+	}
 }

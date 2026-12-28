@@ -120,6 +120,28 @@ mod tests {
 	}
 
 	#[rstest::rstest]
+	fn configured_keys_win_over_the_derived_one() {
+		let configured = CacheSaltSettings {
+			keys: vec![key(7, SECRET)],
+			current: Some(7),
+		};
+		let keys = configured.node_keys("node-secret").unwrap().unwrap();
+		assert_eq!(keys.current(), 7);
+	}
+
+	#[rstest::rstest]
+	fn configured_keys_expose_only_the_current_version() {
+		let settings = CacheSaltSettings {
+			keys: vec![key(1, SECRET), key(2, "fixture-rotated-secret")],
+			current: Some(2),
+		};
+		assert_eq!(settings.keys().unwrap().unwrap().current(), 2);
+		let rendered = format!("{settings:?} {:?}", settings.keys().unwrap());
+		assert!(!rendered.contains(SECRET));
+		assert!(!rendered.contains("fixture-rotated-secret"));
+	}
+
+	#[rstest::rstest]
 	#[case::keys_without_current(vec![key(1, SECRET)], None)]
 	#[case::current_without_key(vec![key(1, SECRET)], Some(2))]
 	#[case::current_without_any_key(vec![], Some(1))]

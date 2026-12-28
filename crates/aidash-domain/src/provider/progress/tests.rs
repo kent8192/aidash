@@ -45,3 +45,31 @@ fn tool_call_status_merges_per_index_without_arguments() {
 	}));
 	assert!(!item.absorb(&text("tail")));
 }
+
+#[test]
+fn outcomes_name_their_marker_and_reason() {
+	assert_eq!(ProgressOutcome::Accepted.event_kind(), "inference.accepted");
+	assert_eq!(ProgressOutcome::Discarded.reason(), "correction");
+	let lost = ProgressOutcome::Interrupted(InterruptionReason::LeaseLost);
+	assert_eq!(lost.event_kind(), "inference.interrupted");
+	assert_eq!(
+		serde_json::to_value(lost).unwrap(),
+		serde_json::json!({"outcome":"interrupted","reason":"lease_lost"})
+	);
+}
+
+#[test]
+fn every_marker_kind_shares_the_projection_prefix() {
+	let outcomes = [
+		ProgressOutcome::Accepted,
+		ProgressOutcome::Discarded,
+		ProgressOutcome::Interrupted(InterruptionReason::Stall),
+	];
+	for kind in outcomes
+		.map(ProgressOutcome::event_kind)
+		.into_iter()
+		.chain([STARTED_EVENT])
+	{
+		assert!(kind.starts_with(MARKER_PREFIX), "{kind}");
+	}
+}

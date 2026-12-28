@@ -102,3 +102,11 @@ fn unbound_or_malformed_audit_events_are_rejected(
 		));
 	}
 }
+#[rstest]
+fn byte_limits_accept_the_original_inclusive_boundary() {
+	let run = Uuid::from_u128(1);
+	let input = json!({"kind":"remote.tool.completed","data":{"run_id":run,"call":{"id":"x".repeat(256),"name":"x".repeat(256)}}});
+	assert!(audit_event(&input, run).is_ok());
+	let input = json!({"kind":"remote.run.recovered","data":{"run_id":run,"phase":"x".repeat(32),"cause":"expired worker lease"}});
+	assert!(audit_event(&input, run).is_ok());
+}

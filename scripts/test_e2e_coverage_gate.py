@@ -32,6 +32,19 @@ class E2ECoverageGateTests(unittest.TestCase):
                 (root / name).write_text(text)
             return GATE.measure(root, config, root=Path("/repo"))
 
+    def test_unit_hits_count_in_the_denominator_but_not_as_covered(self):
+        # Arrange: line 1 only a unit test reaches, line 2 only an E2E test.
+        files = {
+            "rust-foundation-1.lcov": record("/repo/crates/aidash-domain/src/a.rs", [(1, 3), (2, 0)]),
+            "rust-identity-1.lcov": record("/repo/crates/aidash-domain/src/a.rs", [(1, 0), (2, 5)]),
+        }
+
+        # Act
+        covered, total, _ = self.measure(files)
+
+        # Assert
+        self.assertEqual((covered, total), (1, 2))
+
     def test_files_only_unit_tests_load_still_count_as_uncovered(self):
         # Arrange
         files = {
@@ -114,6 +127,14 @@ class E2ECoverageGateTests(unittest.TestCase):
 
         # Assert: plugin.rs line 1 and live.rs remain; the two test modules leave.
         self.assertEqual((covered, total), (0, 2))
+
+    def test_a_run_without_e2e_partitions_is_refused(self):
+        # Arrange
+        files = {"rust-foundation-1.lcov": record("/repo/crates/aidash-domain/src/a.rs", [(1, 1)])}
+
+        # Act / Assert
+        with self.assertRaisesRegex(ValueError, "No E2E partition"):
+            self.measure(files)
 
     def test_the_gate_fails_below_the_threshold(self):
         # Arrange: 1 of 4 lines (25%) against a 50% floor.

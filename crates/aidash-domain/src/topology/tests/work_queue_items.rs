@@ -214,6 +214,30 @@ fn independent_items_isolate_ocr_asks_and_deliver_on_opposite_reply_order() {
 }
 
 #[test]
+fn a_work_queue_ask_is_delivered_with_one_header() {
+	let doc = flow(
+		&["lead", "r1", "r2", "expert"],
+		&["lead"],
+		&["r1", "r2"],
+		&[("r1", "expert"), ("r2", "expert")],
+		&[("lead", "r1"), ("lead", "r2")],
+	);
+	let mut work = Work::default();
+	work.handoff(&doc, "start").unwrap();
+	work.pass(&doc, "lead", "branch", None, 32).unwrap();
+	let delivered = |notices: Vec<team::Notice>| {
+		notices
+			.into_iter()
+			.flat_map(|notice| notice.messages)
+			.collect::<Vec<_>>()
+	};
+	let current = work
+		.ask_request(&doc, "r2", "link-1", "expert", "q2", "req-2")
+		.unwrap();
+	assert_eq!(delivered(current), [NoticeText::asked("req-2", "q2")]);
+}
+
+#[test]
 fn an_external_agent_seat_gets_each_ask_apart_and_can_be_asked_again() {
 	let mut doc = flow(
 		&["lead", "r1", "r2", "ext"],
@@ -335,6 +359,91 @@ fn final_enqueue_releases_every_waiting_author_at_a_join() {
 			.flat_map(crate::agent_result::NoticeText::producers)
 			.collect::<Vec<_>>(),
 		authors
+	);
+}
+
+/// Two seats can pass the same work on with the same text. Each text stays with the Run
+/// that wrote it, whoever sends the work to the seat, and however often.
+#[rstest::rstest]
+#[case::an_ask(Some("req-1"))]
+#[case::a_hand_off(None)]
+fn work_that_two_runs_pass_on_keeps_both_authors(#[case] request: Option<&str>) {
+	let entry = if request.is_some() { "lead" } else { "hub" };
+	let mut doc = flow(
+		&["lead", "hub", "a", "b", "ext"],
+		&[entry],
+		&["lead"],
+		&[("lead", "hub")],
+		&[("hub", "a"), ("hub", "b"), ("a", "ext"), ("b", "ext")],
+	);
+	*doc.participants
+		.iter_mut()
+		.find(|p| p.id() == "ext")
+		.unwrap() = serde_json::from_value(
+		serde_json::json!({"id": "ext", "external_agent": "claude-ext@1.0.0", "why": "reads"}),
+	)
+	.unwrap();
+	let mut work = Work::default();
+	work.handoff(&doc, "start").unwrap();
+	if let Some(request) = request {
+		work.ask_request(&doc, "lead", "link-0", "hub", "q", request)
+			.unwrap();
+	}
+	let fork = work.pass(&doc, "hub", "look", None, 32).unwrap();
+	assert_eq!(fork.added, 2);
+	work.record_author(fork.added, uuid::Uuid::from_u128(6));
+	let authors = [7, 8].map(uuid::Uuid::from_u128);
+	let first = work.pass(&doc, "a", "same", None, 32).unwrap();
+	work.record_author(first.added, authors[0]);
+	// The join holds the text back until the other seat passes its work too.
+	assert!(first.notices.is_empty());
+	let second = work.pass(&doc, "b", "same", None, 32).unwrap();
+	work.record_author(second.added, authors[1]);
+	let mut messages = second.notices[0].messages.clone();
+	let pieces = second.notices[0].pieces.clone();
+	assert_eq!(pieces.len(), 2);
+	assert_eq!(messages[0], messages[1]);
+	let named = |parts: Vec<team::NoticePart>| {
+		parts
+			.into_iter()
+			.map(|part| (part.request, part.author))
+			.collect::<Vec<_>>()
+	};
+	let both = authors.map(|author| (request.map(str::to_owned), Some(author)));
+	assert_eq!(
+		named(work.split_by_request("ext", messages.clone(), &pieces)),
+		both.clone()
+	);
+	// The piece tells whose text it is, and without one the text is no held work.
+	for (piece, expected) in pieces.iter().zip(both.clone()) {
+		let one = messages[..1].to_vec();
+		assert_eq!(
+			named(work.split_by_request("ext", one, &[*piece])),
+			[expected]
+		);
+	}
+	assert_eq!(
+		named(work.split_by_request("ext", messages[..1].to_vec(), &[])),
+		[(None, None)]
+	);
+	// What the host adds goes with each Ask. For other work it is a part of its own.
+	messages.push("playbook".into());
+	let mut expected = both.to_vec();
+	if request.is_none() {
+		expected.push((None, None));
+	}
+	let parts = work.split_by_request("ext", messages, &pieces);
+	assert!(
+		parts
+			.last()
+			.is_some_and(|part| part.messages.last().is_some_and(|text| text == "playbook"))
+	);
+	assert_eq!(named(parts), expected);
+	assert_eq!(
+		work.given("ext")
+			.map(|given| given.author)
+			.collect::<Vec<_>>(),
+		authors.map(Some)
 	);
 }
 
@@ -528,6 +637,51 @@ fn multi_entry_fan_out_and_internal_join_isolate_across_items() {
 	item1.pass(&doc, "merger", "merged-1", None, 32).unwrap();
 	assert!(item1.is_settled_for(&members));
 	assert!(!item2.is_settled_for(&members));
+}
+
+#[test]
+fn release_for_final_enqueue_wakes_blocked_join() {
+	let mut doc = flow(
+		&["feeder", "branch", "worker", "collector"],
+		&["feeder", "branch"],
+		&["collector"],
+		&[],
+		&[
+			("feeder", "worker"),
+			("worker", "collector"),
+			("branch", "collector"),
+		],
+	);
+	doc.load_balancing = vec![LoadBalancing {
+		acceptance: None,
+		queue: "work".into(),
+		members: vec!["worker".into()],
+		source: None,
+		scaling: None,
+		completion_criteria: "Finish.".into(),
+		evidence_requirements: vec![],
+		fold_verification: None,
+		why: "Queue feeds collector.".into(),
+	}];
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+
+	let mut parent = Work::default();
+	parent.handoff(&doc, "start").unwrap();
+	// branch passes to collector, which waits because feeder still holds an ordinary piece.
+	let pass = parent.pass(&doc, "branch", "side ready", None, 32).unwrap();
+	assert!(pass.notices.is_empty());
+	assert_eq!(parent.join_waiting_for(&doc, "collector"), ["feeder"]);
+
+	// Final enqueue releases feeder's ordinary piece and wakes collector.
+	let notices = parent.release(&doc, "feeder").unwrap();
+	assert_eq!(
+		notices,
+		[team::Notice {
+			recipient: Some("collector".into()),
+			messages: vec![NoticeText::agent("side ready")],
+			pieces: Vec::new(),
+		}]
+	);
 }
 
 #[test]
@@ -1109,6 +1263,33 @@ fn forwarded_review_can_be_answered_by_its_last_holder() {
 }
 
 #[test]
+fn staged_output_reaches_the_collector_once_after_settlement() {
+	let doc = ocr_doc();
+	let members = BTreeSet::from(["reader".into(), "reviewer".into()]);
+	let mut item = Work::default();
+	item.start_item(&doc, &BTreeSet::from(["reader".into()]), "page")
+		.unwrap();
+	let pass = item
+		.pass(&doc, "reader", "page two verified", None, 32)
+		.unwrap();
+	let mut staged = Work::default();
+	staged.stage_outputs(item.stage_exit(&members, &pass, "page two verified"));
+	assert!(item.is_empty());
+	let mut parent = Work::default();
+	assert!(!parent.held_by("collector"));
+	let notices = parent.settle_outside(&doc, "page-two", staged);
+	assert_eq!(
+		notices,
+		[team::Notice {
+			recipient: Some("collector".into()),
+			messages: vec![NoticeText::agent("page two verified")],
+			pieces: Vec::new(),
+		}]
+	);
+	assert!(parent.held_by("collector"));
+}
+
+#[test]
 fn only_current_routed_answers_follow_the_result_across_restart() {
 	use work_queue::{
 		QueueEvent,
@@ -1520,6 +1701,36 @@ fn an_ask_passed_out_of_an_item_is_caught_but_ordinary_work_leaves() {
 			.as_deref(),
 		Some("c")
 	);
+}
+
+#[rstest::rstest]
+#[case::unknown_field(
+	serde_json::json!({"item_id":"b","instructions":"Read page 2."}),
+	"items[1]: unknown field `instructions`"
+)]
+#[case::missing_field(serde_json::json!({"item_id":"b"}), "items[1]: missing field `instruction`")]
+#[case::wrong_type(
+	serde_json::json!({"item_id":2,"instruction":"Read page 2."}),
+	"items[1]: `item_id`: invalid type: integer `2`, expected a string"
+)]
+#[case::wrong_input(
+	serde_json::json!({"item_id":"b","instruction":"Read.","inputs":["a",{"kind":"tape"}]}),
+	"items[1]: `inputs[1]`"
+)]
+#[case::wrong_item(serde_json::json!(7), "items[1]: an item is a string or an object")]
+fn a_refused_queue_item_names_its_index_and_field(
+	#[case] second: serde_json::Value,
+	#[case] expected: &str,
+) {
+	let items = serde_json::json!(["page-1", second]);
+	let listed = queue_items(items.clone()).unwrap_err().to_string();
+	let sourced = serde_json::from_value::<QueueSource>(serde_json::json!({ "items": items }))
+		.unwrap_err()
+		.to_string();
+	for error in [listed, sourced] {
+		assert!(error.starts_with(expected), "{error}");
+		assert!(!error.contains("untagged"), "{error}");
+	}
 }
 
 #[test]

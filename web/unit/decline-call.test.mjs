@@ -1,6 +1,33 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { nextDeclineStep } from "../src/collaboration/decline-call-model.ts";
+import {
+  declineKindKey,
+  nextDeclineStep,
+  offeredDecline,
+} from "../src/collaboration/decline-call-model.ts";
+
+const offered = { call: "run:1:0", tool: "task_delegate", kind: "policy" };
+
+test("the form shows only for a paused Run the server offered a call for", () => {
+  assert.deepEqual(
+    offeredDecline({ declinable_call: offered }, "PAUSED"),
+    offered,
+  );
+  assert.equal(offeredDecline({}, "PAUSED"), undefined);
+  assert.equal(offeredDecline(undefined, "PAUSED"), undefined);
+  // A stale response for a Run that already went on offers nothing.
+  assert.equal(
+    offeredDecline({ declinable_call: offered }, "ACTIVE"),
+    undefined,
+  );
+  assert.equal(
+    offeredDecline(
+      { declinable_call: { ...offered, kind: "other" } },
+      "PAUSED",
+    ),
+    undefined,
+  );
+});
 
 const steps = (over) => ({
   sentence: "no",
@@ -35,4 +62,14 @@ test("on another Node the call is declined first and the sentence follows", () =
     nextDeclineStep(steps({ ...remote, sentence: "", declined: true })),
     "done",
   );
+});
+
+test("each kind of refusal has its own words", () => {
+  const keys = [
+    "policy",
+    "catalog_approval",
+    "agent_configuration",
+    "other_node",
+  ].map(declineKindKey);
+  assert.equal(new Set(keys).size, 4);
 });

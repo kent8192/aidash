@@ -179,4 +179,17 @@ mod tests {
 		assert_eq!(past_due(Some(now)).at(now), Status::Suspended);
 		assert_eq!(past_due(None).at(now), Status::PastDue);
 	}
+
+	#[test]
+	fn a_status_round_trips_through_its_stored_text() {
+		for status in [
+			Status::Active,
+			Status::PastDue,
+			Status::Suspended,
+			Status::Canceled,
+		] {
+			assert_eq!(Status::parse(status.as_str()).unwrap(), status);
+		}
+		assert!(Status::parse("paused").is_err());
+	}
 }

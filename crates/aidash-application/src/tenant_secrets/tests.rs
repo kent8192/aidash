@@ -554,6 +554,40 @@ async fn a_refused_value_is_destroyed(#[case] exists: bool) {
 }
 
 #[tokio::test]
+async fn changing_hosts_takes_effect_at_the_next_resolution() {
+	let (s, _, _) = service();
+	let created = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
+			"alpha",
+			"search",
+			put(Some("value-1234"), Some(&["api.example.com"]), 0),
+			"actor",
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
+			"alpha",
+			"search",
+			put(None, Some(&["other.example"]), created.revision),
+			"actor",
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert!(s.resolve_value("alpha", "search", ENDPOINT).await.is_err());
+	assert_eq!(
+		s.hosts("alpha", "search").await.unwrap().unwrap(),
+		["other.example"]
+	);
+}
+
+#[tokio::test]
 async fn deleting_makes_calls_fail_destroys_the_value_and_frees_the_name() {
 	let (s, repo, store) = service();
 	let created = crate::OutsideTx::test_root(async |outside| {
@@ -787,6 +821,15 @@ async fn reconciliation_finishes_an_interrupted_delete_and_purge_removes_everyth
 	);
 	assert!(store.state.lock().await.is_empty());
 	assert!(repo.0.lock().await.rows.is_empty());
+}
+
+#[test]
+fn admission_refuses_a_missing_secret_and_an_unrecorded_host() {
+	let hosts = ["api.example.com".to_owned()];
+	assert!(admit("search", ENDPOINT, Some(&hosts)).is_ok());
+	assert!(admit("search", ENDPOINT, None).is_err());
+	assert!(admit("search", "https://evil.example/", Some(&hosts)).is_err());
+	assert!(admit("search", "http://api.example.com/", Some(&hosts)).is_err());
 }
 
 /// `aidash-capability` is a leaf crate, so its sealed-payload codec repeats the
@@ -1078,6 +1121,18 @@ async fn corrupt_pinned_versions_are_never_sent_to_the_broker() {
 	assert!(grants.0.lock().await.is_empty());
 }
 
+#[test]
+fn a_path_directory_keeps_its_last_slash() {
+	for (path, directory) in [
+		("/", "/"),
+		("/invoke", "/"),
+		("/v1/invoke", "/v1/"),
+		("/v1/", "/v1/"),
+	] {
+		assert_eq!(path_directory(path), directory, "{path}");
+	}
+}
+
 /// The signed destination is the endpoint path's directory, never a sibling.
 #[test]
 fn an_endpoint_signs_its_directory_and_forwards_only_the_remaining_path() {
@@ -1187,6 +1242,158 @@ async fn a_brokered_call_secret_records_metadata_and_refreshes_one_route() {
 	assert_eq!(grants.0.lock().await.len(), 2);
 }
 
+#[tokio::test]
+async fn a_self_hosted_call_secret_returns_the_value_and_records_metadata() {
+	let (s, _, _) = service_with(FakeStore::default());
+	let created = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
+			"alpha",
+			"search",
+			put(Some("canary-value-1234"), Some(&["api.example.com"]), 0),
+			"actor",
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let secret = Arc::new(s)
+		.call_secret(
+			"alpha",
+			"search",
+			ENDPOINT,
+			SecretCall {
+				destination: endpoint_destination(ENDPOINT).unwrap(),
+				methods: vec!["POST".into()],
+				attach: Attach::Bearer,
+				subject: SecretSubject::Workbench {
+					tenant: "alpha".into(),
+					call: Uuid::from_u128(2),
+				},
+				max_response_bytes: Some(262_144),
+			},
+		)
+		.await
+		.unwrap();
+	let CallSecret::Value { record, value, .. } = secret else {
+		panic!("a self-hosted call returns the value");
+	};
+	assert_eq!(record.id, created.id);
+	assert_eq!(record.version, "1");
+	assert_eq!(record.host, "api.example.com");
+	assert_eq!(value.expose_secret(), "canary-value-1234");
+}
+
+#[tokio::test]
+async fn a_resolution_reports_the_tenant_secret_id_and_pinned_version() {
+	let (s, _, _) = service_with_calls(FakeStore {
+		seals: true,
+		..Default::default()
+	});
+	let created = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
+			"alpha",
+			"search",
+			put(Some("canary-value-1234"), Some(&["api.example.com"]), 0),
+			"actor",
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let call = SecretCall {
+		destination: Destination {
+			origin: "https://api.example.com".into(),
+			path_prefix: "/v1/".into(),
+		},
+		methods: vec!["GET".into()],
+		attach: Attach::Bearer,
+		subject: SecretSubject::Operation {
+			operation: Uuid::from_u128(3),
+			tenant: "alpha".into(),
+		},
+		max_response_bytes: None,
+	};
+	let resolution = s
+		.resolve_with_secret("alpha", "search", ENDPOINT, Some(call))
+		.await
+		.unwrap();
+	assert!(matches!(resolution.resolved, Resolved::Brokered(_)));
+	assert_eq!(
+		resolution.secret,
+		Some(SecretIdentity {
+			id: created.id,
+			version: "1".into()
+		})
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cached_routes_are_reissued_after_fifty_seconds() {
+	let cache = RouteCache::default();
+	let operation = Uuid::from_u128(7);
+	cache.insert(
+		operation,
+		"images",
+		CachedRoute {
+			base: Url::parse("https://broker.example/v1/forward").unwrap(),
+			token: "first-token".into(),
+			secret: SecretIdentity {
+				id: Uuid::from_u128(8),
+				version: "1".into(),
+			},
+		},
+	);
+	assert_eq!(
+		cache
+			.get(operation, "images")
+			.unwrap()
+			.token
+			.expose_secret(),
+		"first-token"
+	);
+	tokio::time::advance(std::time::Duration::from_secs(49)).await;
+	assert!(cache.get(operation, "images").is_some());
+	tokio::time::advance(std::time::Duration::from_secs(2)).await;
+	assert!(
+		cache.get(operation, "images").is_none(),
+		"a route is not reused past its 50-second cache lifetime"
+	);
+}
+
+#[tokio::test]
+async fn concurrent_route_cache_access_stays_consistent() {
+	let cache = Arc::new(RouteCache::default());
+	let operation = Uuid::from_u128(9);
+	let workers = (0..8)
+		.map(|worker| {
+			let cache = cache.clone();
+			tokio::spawn(async move {
+				for _ in 0..100 {
+					let _ = cache.get(operation, "images");
+					cache.insert(
+						operation,
+						"images",
+						CachedRoute {
+							base: Url::parse("https://broker.example/v1/forward").unwrap(),
+							token: format!("token-{worker}").into(),
+							secret: SecretIdentity {
+								id: Uuid::from_u128(10),
+								version: "1".into(),
+							},
+						},
+					);
+				}
+			})
+		})
+		.collect::<Vec<_>>();
+	for worker in workers {
+		worker.await.unwrap();
+	}
+	assert!(cache.get(operation, "images").is_some());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_stale_operation_route_is_minted_again() {
 	let (s, grants, _) = service_with_calls(FakeStore {
@@ -1251,6 +1458,47 @@ async fn a_stale_operation_route_is_minted_again() {
 		2,
 		"a fresh token is minted after the cache expires"
 	);
+}
+
+#[tokio::test]
+async fn active_secrets_exclude_pending_and_deleted_names() {
+	let (s, _, _) = service_with(FakeStore::default());
+	let kept = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
+			"alpha",
+			"kept",
+			put(Some("canary-kept-value"), Some(&["api.example.com"]), 0),
+			"actor",
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let removed = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
+			"alpha",
+			"removed",
+			put(Some("canary-removed-value"), Some(&["api.example.com"]), 0),
+			"actor",
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		s.delete(outside, "alpha", "removed", removed.revision, "actor")
+			.await
+	})
+	.await
+	.unwrap();
+	let active = s.active("alpha").await.unwrap();
+	assert_eq!(active.len(), 1);
+	assert_eq!(active[0].id, kept.id);
+	assert_eq!(active[0].name, "kept");
+	assert_eq!(active[0].hosts, ["api.example.com"]);
+	assert!(s.active("beta").await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1660,6 +1908,25 @@ fn the_domain_header_rule_matches_the_broker(#[case] name: &str) {
 		aidash_capability::tenant_secret::header_valid(name),
 		"{name}"
 	);
+}
+
+#[tokio::test]
+async fn a_missing_fingerprint_key_is_a_server_fault() {
+	let (mut service, _, _) = service();
+	service.fingerprint_key = None;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				"alpha",
+				"search",
+				put(Some("first-value-aaaa"), Some(&["api.example.com"]), 0),
+				"actor",
+			)
+			.await
+	})
+	.await;
+	assert!(matches!(result, Err(Error::Internal(_))));
 }
 
 /// Listing the Store outlasted the claim and a replacement committed meanwhile.

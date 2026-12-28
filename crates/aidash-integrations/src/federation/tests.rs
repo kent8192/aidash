@@ -229,6 +229,30 @@ async fn each_request_carries_a_token_minted_for_it() {
 
 #[rstest]
 #[tokio::test]
+async fn a_request_acting_as_the_node_names_no_subject() {
+	let (_server, client, mut route, key) = fixture().await;
+	route.subject = None;
+	let reply = client
+		.request(&route, "POST", "/reply/200", Some(&json!({})))
+		.await
+		.unwrap();
+	let mut headers = HeaderMap::new();
+	headers.insert(
+		"authorization",
+		reply.body["headers"]["authorization"]
+			.as_str()
+			.unwrap()
+			.parse()
+			.unwrap(),
+	);
+	assert_eq!(
+		verified(&key, &headers, "POST", "/reply/200", b"{}").subject,
+		""
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_token_does_not_verify_for_another_request() {
 	let (_server, client, route, key) = fixture().await;
 	let reply = client
@@ -291,6 +315,17 @@ async fn nothing_is_sent_while_federation_is_off_or_keyless() {
 			.send(&route, "POST", "/reply/200", Some(&json!({})))
 			.await,
 		Err(Error::FederationDisabled)
+	));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_node_of_this_deployment_is_never_reached_over_http() {
+	let (_server, client, mut route, _key) = fixture().await;
+	route.counterpart = Counterpart::SameDeployment;
+	assert!(matches!(
+		client.send(&route, "GET", "/observe", None).await,
+		Err(Error::Invalid(_))
 	));
 }
 
@@ -372,6 +407,46 @@ async fn authority_transport_preserves_specific_and_compatible_semantic_causes(
 	assert_eq!(reply.status, 409);
 	assert_eq!(reply.semantic_reason, expected);
 	assert!(reply.body.unwrap().is_empty());
+}
+#[rstest]
+#[case(503, true, false)]
+#[case(409, false, true)]
+#[case(400, false, false)]
+#[tokio::test]
+async fn retry_headers_survive_the_transport_boundary(
+	#[case] status: u16,
+	#[case] transaction_pending: bool,
+	#[case] run_message_pending: bool,
+) {
+	let (_server, client, route, _key) = fixture().await;
+	let reply = client
+		.request(
+			&route,
+			"POST",
+			&format!("/reply/{status}"),
+			Some(&json!({})),
+		)
+		.await
+		.unwrap();
+	assert_eq!(reply.status, status);
+	assert_eq!(reply.transaction_pending, transaction_pending);
+	assert_eq!(reply.run_message_pending, run_message_pending);
+	assert_eq!(reply.body.is_null(), status != 400);
+}
+
+#[rstest]
+#[tokio::test]
+async fn remote_preview_conflict_keeps_the_public_reason() {
+	let (_server, client, route, _key) = fixture().await;
+	let reply = client
+		.request(&route, "POST", "/scoped/previews/retain", Some(&json!({})))
+		.await
+		.unwrap();
+	assert_eq!(reply.status, 409);
+	assert_eq!(
+		reply.body,
+		json!({"error":"FILE_VERSION_QUOTA_EXCEEDED: remote hold refused"})
+	);
 }
 
 #[rstest]

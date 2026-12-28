@@ -620,6 +620,43 @@ pub(super) async fn immediate(
 
 #[rstest]
 #[tokio::test]
+async fn publication_rejects_unowned_executors_and_cached_identity_ranges(
+	#[future] database: DatabaseFixture,
+) {
+	use reinhardt::db::backends::{DatabaseBackend, PostgresBackend};
+	let db = database.await;
+	let scope = db.tenant("acme").await;
+	let pool = db.pool().await;
+	let mut unowned = PostgresBackend::new(db.connection.clone().into_postgres().unwrap())
+		.begin()
+		.await
+		.unwrap();
+	crate::database::scope::enter(unowned.as_mut(), &scope, None)
+		.await
+		.unwrap();
+	let cause = write(unowned.as_mut(), "no owner").await.unwrap_err();
+	assert!(
+		cause.to_string().contains("no publication owner"),
+		"{cause:?}"
+	);
+	unowned.commit().await.unwrap();
+	assert!(page(&pool, &scope, 0).await.is_empty());
+
+	// Fixture-only DDL reproduces a database where nextval can go backwards
+	// across sessions even with a correctly serialized commit section.
+	db.owner_connection
+		.execute("ALTER SEQUENCE public.events_sequence_seq CACHE 8", vec![])
+		.await
+		.unwrap();
+	let mut tx = pool.begin_serializable(&scope).await.unwrap();
+	write(&mut *tx, "misconfigured").await.unwrap();
+	let cause = tx.commit().await.unwrap_err();
+	assert!(cause.to_string().contains("CACHE 1"), "{cause:?}");
+	assert!(page(&pool, &scope, 0).await.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
 async fn publication_commit_rejection_preserves_the_original_database_reason(
 	#[future] database: DatabaseFixture,
 ) {

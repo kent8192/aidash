@@ -396,6 +396,55 @@ async fn bounded_recovery_advances_past_a_full_page_of_future_waits(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn resume_clears_a_system_pause_even_when_the_pending_state_does_not_change(
+	#[from(super::store)] _store_fixture: StoreFuture,
+	#[from(super::federation)]
+	#[with(_store_fixture.clone())]
+	_federation: common::RuntimeFuture,
+) {
+	use aidash_application::{ports::ExecutionRecoveryStore, recovery::Pause};
+	use aidash_server::apps::execution::repositories::RecoveryRepository;
+
+	let (store, url, schema) = _store_fixture.clone().await.parts();
+	let f = _federation.await.federation;
+	let agent = seed(&f.registry).await;
+	let run = create_alone(&f, &agent, "Resume").await;
+	let token = Uuid::new_v4();
+	let owned = store.lease_run(token, 60).await.unwrap().unwrap();
+	assert_eq!(owned.id, run.id);
+	RecoveryRepository {
+		store: store.clone(),
+	}
+	.pause(&owned, token, "route unavailable", Pause::MediaRoute, None)
+	.await
+	.unwrap();
+	let paused =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
+	assert_eq!(paused.control, RunControl::Paused);
+	assert_eq!(paused.causes.wait_detail(), Some("route unavailable"));
+
+	let resumed = store
+		.control(&ACME, run.id, RunControlAction::Resume)
+		.await
+		.unwrap();
+	assert_eq!(resumed.control, RunControl::Active);
+	assert!(resumed.causes.current_wait.is_none());
+	let stored =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
+	assert_eq!(stored.causes, resumed.causes);
+	assert_eq!(
+		stored.stored_pending().unwrap(),
+		paused.stored_pending().unwrap()
+	);
+	cleanup(store, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn resume_after_a_second_pause_keeps_the_question_under_the_run_lock(
 	#[from(super::store)] _store_fixture: StoreFuture,
 	#[from(super::federation)]

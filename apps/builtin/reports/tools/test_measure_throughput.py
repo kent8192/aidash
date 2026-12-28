@@ -57,8 +57,27 @@ class PeriodTest(unittest.TestCase):
                 self.assertEqual(tool.period_start(period, at, tokyo), expected)
         self.assertIsNone(tool.period_start("cumulative", at, tokyo))
 
+    def test_every_period_is_followed_by_the_next_one(self) -> None:
+        zone = ZoneInfo("Europe/London")
+        for period, starts in (
+            ("week", [(2027, 3, 22), (2027, 3, 29)]),
+            ("month", [(2028, 1, 1), (2028, 2, 1), (2028, 3, 1)]),
+            ("quarter", [(2026, 10, 1), (2027, 1, 1), (2027, 4, 1)]),
+        ):
+            for start, following in zip(starts, starts[1:]):
+                with self.subTest(period=period, start=start):
+                    self.assertEqual(
+                        tool.next_period_start(period, datetime(*start, tzinfo=zone), zone),
+                        datetime(*following, tzinfo=zone),
+                    )
+
 
 class WindowTest(unittest.TestCase):
+    def test_the_first_run_counts_the_current_period(self) -> None:
+        now = utc(2026, 12, 16, 3)
+        [window] = tool.windows(indicator(), None, now)
+        self.assertEqual((window.since, window.until), (utc(2026, 12, 1), now + tool.TICK))
+        self.assertEqual(window.measured_at, now)
 
     def test_windows_meet_without_a_gap_or_an_overlap(self) -> None:
         last = utc(2026, 10, 20, 3)
@@ -72,6 +91,13 @@ class WindowTest(unittest.TestCase):
             self.assertLess(before.measured_at, before.until)
             self.assertGreaterEqual(before.measured_at, before.start)
 
+    def test_a_cumulative_indicator_counts_from_its_creation(self) -> None:
+        now = utc(2026, 12, 16, 3)
+        [first] = tool.windows(indicator(period="cumulative"), None, now)
+        self.assertEqual(first.since, utc(2026, 10, 15))
+        [later] = tool.windows(indicator(period="cumulative"), utc(2026, 12, 1), now)
+        self.assertEqual((later.start, later.since), (utc(2026, 10, 15), utc(2026, 12, 1) + tool.TICK))
+
     def test_a_cumulative_indicator_closes_at_its_deadline(self) -> None:
         deadline = utc(2026, 12, 16)
         kgi = indicator(period="cumulative", deadline="2026-12-16T00:00:00.000Z")
@@ -83,6 +109,10 @@ class WindowTest(unittest.TestCase):
         self.assertEqual(last.measured_at, deadline)
         self.assertEqual(tool.windows(kgi, deadline, after), [])
 
+    def test_an_unknown_time_zone_cannot_be_measured(self) -> None:
+        with self.assertRaises(tool.Unmeasurable):
+            tool.windows(indicator(timeZone="Mars/Olympus"), None, utc(2026, 12, 16))
+
 
 class ProvenanceTest(unittest.TestCase):
     def test_a_field_belongs_to_the_version_that_last_changed_it(self) -> None:
@@ -93,6 +123,11 @@ class ProvenanceTest(unittest.TestCase):
         ]
         self.assertEqual(tool.field_provenance(history, "measuredAt")["changedBy"], "erin")
         self.assertEqual(tool.field_provenance(history, "value")["changedBy"], "bob")
+
+    def test_a_gap_in_the_history_proves_nothing(self) -> None:
+        history = [version(3, "UPDATED", ["note"]), version(1, "INSERTED", ["value"])]
+        self.assertEqual(tool.field_provenance(history, "value"), {})
+        self.assertEqual(tool.field_provenance([], "value"), {})
 
     def test_only_a_person_using_reports_writes_for_reports(self) -> None:
         self.assertEqual(tool.builtin_version_id("aidash.reports@1.0.0"), REPORTS_ID)
@@ -136,6 +171,10 @@ class PagingTest(unittest.TestCase):
         reads = iter([([{"id": "a"}], 2), ([{"id": "a"}], 2), ([{"id": "a"}, {"id": "b"}], 2)])
         self.assertEqual(tool.read_all(lambda _: next(reads)), [{"id": "a"}, {"id": "b"}])
 
+    def test_a_list_that_never_settles_is_a_failure(self) -> None:
+        with self.assertRaises(tool.Unmeasurable):
+            tool.read_all(lambda _: ([{"id": "a"}], 2))
+
 
 class InputTest(unittest.TestCase):
     def test_incomplete_input_is_refused_before_anything_is_read(self) -> None:
@@ -152,6 +191,22 @@ class InputTest(unittest.TestCase):
 
 
 class ExpireTest(unittest.TestCase):
+    def test_expire_preserves_protected_cumulative_measurements(self) -> None:
+        batches: list[list[dict[str, object]]] = []
+
+        class FakeCollection:
+            retention_days = 30
+
+            def batch(self, ops: list[dict[str, object]]) -> None:
+                batches.append(ops)
+
+        old_at = "2026-01-01T00:00:00.000Z"
+        existing = [
+            {"id": "cum-1", "version": 1, "createdAt": old_at, "data": {"indicatorId": "k-cum", "measuredAt": old_at}},
+            {"id": "mon-1", "version": 2, "createdAt": old_at, "data": {"indicatorId": "k-mon", "measuredAt": old_at}},
+        ]
+        tool.expire(FakeCollection(), existing, utc(2026, 12, 16), {"k-cum"})
+        self.assertEqual(batches, [[{"op": "delete", "id": "mon-1", "expected_version": 2}]])
 
     def test_expire_preserves_current_quarter_contributions(self) -> None:
         batches: list[list[dict[str, object]]] = []

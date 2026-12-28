@@ -106,6 +106,150 @@ async fn upload(
 	body
 }
 
+#[tokio::test]
+async fn fixture_pod_lifecycle_requires_matching_root_and_placement_fields() {
+	let pods = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
+		String,
+		Value,
+	>::new()));
+	let space = Uuid::new_v4();
+	let other_space = Uuid::new_v4();
+	let task = Uuid::new_v4();
+	let seed = |pods: &std::sync::Mutex<std::collections::BTreeMap<String, Value>>,
+	            pod_id: &str,
+	            generation: u64| {
+		pods.lock().unwrap().insert(
+			pod_id.to_owned(),
+			json!({
+				"pod_id": pod_id,
+				"pod_generation": generation,
+				"scratch_space_id": space,
+			}),
+		);
+	};
+	seed(&pods, "pod-stop", 7);
+	seed(&pods, "pod-delete", 9);
+
+	let state = Arc::clone(&pods);
+	let handler = upstream_fixtures::any_handler(move |request: reinhardt::Request| {
+		let state = Arc::clone(&state);
+		async move {
+			match request.json::<Value>() {
+				Ok(input) => handle_pod_lifecycle(&state, &input),
+				Err(error) => reinhardt::Response::new(http::StatusCode::BAD_REQUEST)
+					.with_json(&json!({"error": error.to_string()}))
+					.unwrap(),
+			}
+		}
+	});
+	let peer = upstream(Arc::new(Router::new().handler("/{*rest}", handler))).await;
+	let client = reqwest::Client::new();
+	let stop_url = format!("{}/v3/tasks/{task}/pods/stop", peer.url);
+	let delete_url = format!("{}/v3/tasks/{task}/pods/delete", peer.url);
+
+	// Missing root pod_generation must be rejected without retiring the Pod.
+	let missing_gen = client
+		.post(&stop_url)
+		.json(&json!({
+			"scratch_space_id": space,
+			"placement": {
+				"pod_id": "pod-stop",
+				"scratch_space_id": space,
+				"pod_generation": 7,
+			}
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(missing_gen.status(), http::StatusCode::BAD_REQUEST);
+	assert!(pods.lock().unwrap().contains_key("pod-stop"));
+
+	// Mismatched root vs placement pod_generation must be rejected without retiring the Pod.
+	let mut mismatched_gen = aidash_application::ports::capabilities::runner::pod_lifecycle(
+		space,
+		std::num::NonZeroU64::new(8).unwrap(),
+	);
+	mismatched_gen["placement"] = json!({
+		"pod_id": "pod-stop",
+		"scratch_space_id": space,
+		"pod_generation": 7,
+	});
+	let mismatched_gen = client
+		.post(&stop_url)
+		.json(&mismatched_gen)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(mismatched_gen.status(), http::StatusCode::BAD_REQUEST);
+	assert!(pods.lock().unwrap().contains_key("pod-stop"));
+
+	// Missing or mismatched root scratch_space_id must be rejected without retiring the Pod.
+	let mut mismatched_space = aidash_application::ports::capabilities::runner::pod_lifecycle(
+		other_space,
+		std::num::NonZeroU64::new(9).unwrap(),
+	);
+	mismatched_space["placement"] = json!({
+		"pod_id": "pod-delete",
+		"scratch_space_id": space,
+		"pod_generation": 9,
+	});
+	let mismatched_space = client
+		.post(&delete_url)
+		.json(&mismatched_space)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(mismatched_space.status(), http::StatusCode::BAD_REQUEST);
+	assert!(pods.lock().unwrap().contains_key("pod-delete"));
+
+	// Valid stop/delete requests built with pod_lifecycle() retire their respective Pods.
+	let mut valid_stop = aidash_application::ports::capabilities::runner::pod_lifecycle(
+		space,
+		std::num::NonZeroU64::new(7).unwrap(),
+	);
+	valid_stop["placement"] = json!({
+		"pod_id": "pod-stop",
+		"scratch_space_id": space,
+		"pod_generation": 7,
+	});
+	let stopped = client
+		.post(&stop_url)
+		.json(&valid_stop)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(stopped.status(), http::StatusCode::OK);
+	assert_eq!(
+		stopped.json::<Value>().await.unwrap(),
+		json!({"gone": true})
+	);
+	assert!(!pods.lock().unwrap().contains_key("pod-stop"));
+
+	let mut valid_delete = aidash_application::ports::capabilities::runner::pod_lifecycle(
+		space,
+		std::num::NonZeroU64::new(9).unwrap(),
+	);
+	valid_delete["placement"] = json!({
+		"pod_id": "pod-delete",
+		"scratch_space_id": space,
+		"pod_generation": 9,
+	});
+	let deleted = client
+		.post(&delete_url)
+		.json(&valid_delete)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(deleted.status(), http::StatusCode::OK);
+	assert_eq!(
+		deleted.json::<Value>().await.unwrap(),
+		json!({"gone": true})
+	);
+	assert!(!pods.lock().unwrap().contains_key("pod-delete"));
+
+	drop(peer);
+}
+
 struct AudioBatchCase<'a> {
 	agent_version: &'a str,
 	first_audio: &'a [u8],

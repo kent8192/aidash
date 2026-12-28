@@ -36,6 +36,13 @@ async fn set_limits(
 	))
 	.await
 }
+async fn sessions(repository: &Repository, id: Uuid) -> Result<Vec<TestSession>> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::sessions(repository, outside, id).await,
+	))
+	.await
+}
 async fn stop(repository: &Repository, id: Uuid) -> Result<TestSession> {
 	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
@@ -345,6 +352,27 @@ async fn limit_changes_are_authorized_then_validated_within_the_ceilings(
 	assert!(!s.committed && s.limits.is_none());
 }
 #[rstest]
+#[case::member(Principal::Subject { tenant: "tenant".into(), subject: "admin".into() })]
+#[tokio::test]
+async fn authorized_limit_changes_commit_the_next_revision(#[case] principal: Principal) {
+	let mut r = Repository::new();
+	r.principal = principal;
+	let result = set_limits(&r, "tenant".into(), limits()).await.unwrap();
+	assert_eq!(result.limits.revision, limits().revision + 1);
+	assert_eq!(result.ceilings, TestLimitCeilings::MAXIMA);
+	let s = r.state.lock().unwrap();
+	assert!(!s.active && s.committed);
+	assert_eq!(
+		s.calls,
+		vec![
+			"begin",
+			"tenant_authority",
+			"field_validation",
+			"save_limits"
+		]
+	);
+}
+#[rstest]
 #[case(true)]
 #[case(false)]
 #[tokio::test]
@@ -366,6 +394,54 @@ async fn reading_a_tenants_limits_needs_the_update_action(#[case] allowed: bool)
 		));
 		assert!(!s.committed);
 	}
+}
+#[tokio::test]
+async fn tests_run_within_a_lowered_ceiling() {
+	let mut r = Repository::new();
+	r.ceilings.max_concurrent = 1;
+	assert_eq!(
+		get_limits(&r, Uuid::from_u128(1))
+			.await
+			.unwrap()
+			.max_concurrent,
+		1
+	);
+}
+#[rstest]
+#[case(true)]
+#[case(false)]
+#[tokio::test]
+async fn session_listing_keeps_payload_cleanup_before_authorized_draft_read(#[case] allowed: bool) {
+	let mut r = Repository::new();
+	r.allowed = allowed;
+	let result = sessions(&r, Uuid::from_u128(1)).await;
+	assert_eq!(result.is_ok(), allowed);
+	let s = r.state.lock().unwrap();
+	assert_eq!(s.calls[0], "purge");
+	assert_eq!(s.calls[3], "read_authority");
+	assert_eq!(s.calls.contains(&"sessions"), allowed);
+	assert_eq!(s.committed, allowed);
+}
+#[rstest]
+#[case("running", "stopped")]
+#[case("completed", "completed")]
+#[case("outcome_unknown", "outcome_unknown")]
+#[tokio::test]
+async fn stop_preserves_terminal_outcomes_and_only_releases_running_sessions(
+	#[case] prior: &'static str,
+	#[case] expected: &str,
+) {
+	let mut r = Repository::new();
+	r.status = prior;
+	let result = stop(&r, Uuid::from_u128(9)).await.unwrap();
+	assert_eq!(result.status, expected);
+	let s = r.state.lock().unwrap();
+	assert!(!s.active && s.committed);
+	assert_eq!(s.status.as_deref(), Some(expected));
+	assert_eq!(
+		s.calls,
+		vec!["begin", "session", "draft", "test_authority", "stop"]
+	);
 }
 #[rstest]
 #[tokio::test]

@@ -416,6 +416,209 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 	.unwrap();
 }
 
+// #724: a named space lists the Cards each member may read, a Card the member
+// may not read leaves no trace, and a closed Card cannot reopen once its
+// space is deleted.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_named_space_lists_readable_cards_and_a_deleted_space_refuses_reopening(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let store = &app.runtime.store;
+	let token = node_owner(&app).await;
+	replace_policy(
+		store,
+		"acme",
+		json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},
+			"policies":[{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}),
+	)
+	.await;
+	let bob = subject_credential(store, "acme", "bob").await;
+	let alice = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let (private, root) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			alice
+				.open_conducted(outside, "Private", "Secret request", None, policy)
+				.await
+		}))
+		.await
+		.unwrap();
+	let (status, body) = request(
+		&app,
+		&token,
+		"PUT",
+		&format!("/api/nodes/{}/thread-visibility", private.node),
+		json!({"node_readable":true}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let (shared, _) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			alice
+				.open_conducted(outside, "Shared", "Shared request", None, policy)
+				.await
+		}))
+		.await
+		.unwrap();
+	let (status, space) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/scratch-spaces",
+		json!({"node":private.node,"name":"Apart"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{space}");
+	let space: uuid::Uuid = serde_json::from_value(space["id"].clone()).unwrap();
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/scratch-spaces/{space}/members"),
+		json!({"subject":"bob"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	// Both Cards were opened on the Node's space; move them to the named one.
+	let mut tx = store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	let ids = aidash_server::database::lock_order::SortedIds::new([private.id, shared.id]);
+	for thread in ids.iter().copied() {
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Threads,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("scratch_space_id"), space)
+					.and_where(
+						reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(thread)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	let path = format!("/api/scratch-spaces/{space}/threads");
+	let (status, own) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{own}");
+	assert_eq!(own["node_default"], false);
+	let ids: Vec<_> = own["cards"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|card| card["thread_id"].clone())
+		.collect();
+	assert_eq!(ids, vec![json!(shared.id), json!(private.id)]);
+	assert_eq!(own["cards"][0]["column"], "planning");
+	let (status, seen) = request(&app, &bob, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{seen}");
+	assert_eq!(seen["cards"].as_array().unwrap().len(), 1, "{seen}");
+	assert_eq!(seen["cards"][0]["thread_id"], json!(shared.id));
+	assert!(!seen.to_string().contains(&private.id.to_string()));
+
+	let (_, spaces) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/scratch-spaces?node={}", private.node),
+		Value::Null,
+	)
+	.await;
+	let default = spaces
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|space| space["is_default"] == true)
+		.unwrap()["id"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let (status, listed) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/scratch-spaces/{default}/threads"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{listed}");
+	assert_eq!(listed["node_default"], true);
+	assert_eq!(listed["cards"], json!([]));
+
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	store
+		.abandon_task(&scope, root.id, root.revision, "Done")
+		.await
+		.unwrap();
+	// Deleting names the running Tasks the person can see, as clearing does:
+	// an unconfirmed or stale list is refused.
+	let (_, listed) = request(&app, &token, "GET", &path, Value::Null).await;
+	let running: Vec<String> = listed["running_tasks"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|task| task.as_str().unwrap().to_owned())
+		.collect();
+	if !running.is_empty() {
+		let (status, body) = request(
+			&app,
+			&token,
+			"DELETE",
+			&format!("/api/scratch-spaces/{space}"),
+			Value::Null,
+		)
+		.await;
+		assert_eq!(status, 409, "{body}");
+	}
+	let (status, body) = request(
+		&app,
+		&token,
+		"DELETE",
+		&format!(
+			"/api/scratch-spaces/{space}?confirmed_tasks={}",
+			uuid::Uuid::nil()
+		),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+	let (status, body) = request(
+		&app,
+		&token,
+		"DELETE",
+		&format!(
+			"/api/scratch-spaces/{space}?confirmed_tasks={}",
+			running.join(",")
+		),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let (status, refused) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/threads/{}/channel-messages", private.id),
+		json!({"content":"Continue","idempotency_key":uuid::Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 409, "{refused}");
+	assert!(
+		refused.to_string().contains("Scratch Space was deleted"),
+		"{refused}"
+	);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn archive_keeps_references_until_the_current_tenant_retention_expires(
@@ -579,6 +782,309 @@ async fn archive_keeps_references_until_the_current_tenant_retention_expires(
 		.await
 		.is_err()
 	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn failed_conducted_root_stays_open_and_direct_card_follows_the_latest_root(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let store = &app.runtime.store;
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let token = node_owner(&app).await;
+	let threads = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let direct =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads.create(outside, "Direct", None, None, policy).await
+		}))
+		.await
+		.unwrap();
+	let (conducted, root) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "Failed", "Try", None, policy)
+				.await
+		}))
+		.await
+		.unwrap();
+	store
+		.transition(
+			&scope,
+			root.id,
+			root.revision,
+			"alice",
+			aidash_domain::TaskStatus::Failed,
+		)
+		.await
+		.unwrap();
+	let path = format!("/api/nodes/{}/kanban", direct.node);
+	let (status, board) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{board}");
+	assert!(board["doing"]["cards"].as_array().unwrap().is_empty());
+	let failed = &board["stuck"]["cards"][0];
+	assert_eq!(failed["thread_id"], json!(conducted.id));
+	assert_eq!(failed["changed_file_count"], 0);
+	assert!(failed.get("failure_premise").is_none());
+	let (status, detail) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/threads/{}", conducted.id),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	let summary = &detail["outcome_summary"];
+	assert_eq!(summary["root_task_id"], json!(root.id));
+	assert_eq!(summary["card_number"], failed["number"]);
+	assert!(summary["failure_premise"].is_string());
+	assert!(summary.get("flow_spend_nanocredits").is_none());
+	let (status, queue) =
+		request(&app, &token, "GET", "/api/completion-reviews", Value::Null).await;
+	assert_eq!(status, 200, "{queue}");
+	assert_eq!(queue, json!([]));
+	assert!(failed["closed_at"].is_null());
+	let input = serde_json::from_value(json!({"title":"First","description":"Request"})).unwrap();
+	let prior =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads.create_task(outside, direct.id, &input, None).await
+		}))
+		.await
+		.unwrap();
+	store
+		.abandon_task(&scope, prior.id, prior.revision, "Ended")
+		.await
+		.unwrap();
+	let (_, board) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(board["ended"]["cards"][0]["thread_id"], json!(direct.id));
+	let next =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads.create_task(outside, direct.id, &input, None).await
+		}))
+		.await
+		.unwrap();
+	assert_ne!(next.id, prior.id);
+	let (status, detail) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/threads/{}", direct.id),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	assert_eq!(detail["outcome_summary"]["root_task_id"], json!(next.id));
+	assert_eq!(
+		detail["outcome_summary"]["root_task_revision"],
+		next.revision
+	);
+	let cursor = failed["number"].as_i64().unwrap();
+	let (status, board) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("{path}?stuck={cursor}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	assert_eq!(board["doing"]["cards"][0]["thread_id"], json!(direct.id));
+	assert!(board["ended"]["cards"].as_array().unwrap().is_empty());
+	assert!(board["stuck"]["cards"].as_array().unwrap().is_empty());
+
+	let failed = aidash_server::database::test_root(async |outside| {
+		store.task(outside, &scope, root.id).await
+	})
+	.await
+	.unwrap();
+	store
+		.transition(
+			&scope,
+			root.id,
+			failed.revision,
+			"alice",
+			aidash_domain::TaskStatus::Cancelled,
+		)
+		.await
+		.unwrap();
+	let (_, board) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(board["ended"]["cards"][0]["ending"], "cancelled");
+	let (status, posted) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/threads/{}/channel-messages", conducted.id),
+		json!({"content":"Resume planning", "idempotency_key": uuid::Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 200, "{posted}");
+	let request_id = serde_json::from_value(posted["message"]["id"].clone()).unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		threads
+			.decide_reopen(outside, conducted.id, request_id, None)
+			.await
+	}))
+	.await
+	.unwrap();
+	let reopened = aidash_server::database::test_root(async |outside| {
+		store.task(outside, &scope, root.id).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(reopened.status, aidash_domain::TaskStatus::Open);
+	assert!(reopened.owner.is_none());
+	let followup = serde_json::from_value(
+		json!({"title":"Continue", "description":"Follow up on the request", "parent_id":root.id}),
+	)
+	.unwrap();
+	let child =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.create_task(outside, conducted.id, &followup, None)
+				.await
+		}))
+		.await
+		.unwrap();
+	assert_eq!(child.parent_id, Some(root.id));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_node_target_opened_over_http_is_a_direct_card(#[future] endpoint: EndpointFixture) {
+	let app = endpoint.await;
+	let token = node_owner(&app).await;
+	let node = crate::endpoint::default_node(&app.runtime.store, "acme")
+		.await
+		.node;
+	let (status, opened) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/threads",
+		json!({"title":"Node conversation","request":"Coordinate work","target_kind":"node",
+            "target":{"id":node,"version":"1"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	assert_eq!(opened["conversation"]["target_kind"], "node");
+	assert!(opened["delegation"].is_null());
+	let (status, board) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/nodes/{node}/kanban"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	let card = &board["doing"]["cards"][0];
+	assert_eq!(card["thread_id"], opened["id"]);
+	assert!(card.get("why").is_none());
+	let id = opened["id"].as_str().unwrap();
+	let (status, view) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/threads/{id}/topology"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{view}");
+	assert_eq!(view["conducted"], false);
+	assert_eq!(view["can_write"], true);
+	assert!(view.get("thread_ids").is_none());
+	assert!(view["conductor"].is_null());
+	let (status, detail) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/threads/{id}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	assert_eq!(detail["card_number"], card["number"]);
+	assert_eq!(detail["conducted"], false);
+	assert_eq!(card["conducted"], false);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn planning_cursor_continues_after_fifty_readable_cards(#[future] endpoint: EndpointFixture) {
+	let app = endpoint.await;
+	let token = node_owner(&app).await;
+	let threads = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let (oldest, _) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "First", "First request", None, policy)
+				.await
+		}))
+		.await
+		.unwrap();
+	for number in 2..=51 {
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(
+					outside,
+					&format!("Request {number}"),
+					"Plan it",
+					Some(&oldest.node),
+					policy,
+				)
+				.await
+		}))
+		.await
+		.unwrap();
+	}
+	let path = format!("/api/nodes/{}/kanban", oldest.node);
+	let (status, first) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{first}");
+	let page = &first["planning"];
+	let cards = page["cards"].as_array().unwrap();
+	assert_eq!(cards.len(), 50);
+	assert!(
+		cards
+			.windows(2)
+			.all(|pair| pair[0]["number"].as_i64().unwrap() > pair[1]["number"].as_i64().unwrap())
+	);
+	assert_eq!(page["next_cursor"], cards.last().unwrap()["number"]);
+	let cursor = page["next_cursor"].as_i64().unwrap();
+	let (status, next) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("{path}?planning={cursor}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{next}");
+	let page = &next["planning"];
+	assert_eq!(page["cards"].as_array().unwrap().len(), 1);
+	assert_eq!(page["cards"][0]["thread_id"], json!(oldest.id));
+	assert!(page["next_cursor"].is_null());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_request_only_start_needs_a_task_model_before_creating_a_card(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let token = node_owner(&app).await;
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/threads",
+		json!({"request":"Read the request and settle a goal."}),
+	)
+	.await;
+	assert!((400..500).contains(&status), "{body}");
+	assert!(body.to_string().contains("task_model_required"), "{body}");
 }
 
 #[rstest::rstest]
@@ -1110,6 +1616,25 @@ async fn fail_and_idle(app: &EndpointFixture, thread: uuid::Uuid, days: i32) {
 	idle_for(app, thread, days).await;
 }
 
+/// An unanswered question bound to a Run that is no longer waiting for it and
+/// that names no participant: nobody can resume the Run to answer it.
+async fn orphaned_question(app: &EndpointFixture, thread: uuid::Uuid, run: uuid::Uuid) {
+	let pool = app.runtime.store.pool.fixture_driver();
+	let mut tx = begin_fixture_deployment(pool).await.unwrap();
+	sqlx::query(
+		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key)
+         SELECT $1, tenant, id, $2, 'QUESTION', 'Which edition?', $3 FROM threads WHERE id = $4",
+	)
+	.bind(uuid::Uuid::new_v4())
+	.bind(run)
+	.bind(uuid::Uuid::new_v4().to_string())
+	.bind(thread)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+}
+
 /// Claim a Task through the fixture Agent, returning the owner it was claimed
 /// for. A Run now exists for it.
 async fn claim_task(app: &EndpointFixture, task: &aidash_server::domain::Task) -> String {
@@ -1139,6 +1664,28 @@ async fn claim_task(app: &EndpointFixture, task: &aidash_server::domain::Task) -
 	.await
 	.unwrap();
 	owner
+}
+
+/// Claim and start a Task through the fixture Agent.
+async fn start_task(app: &EndpointFixture, task: &aidash_server::domain::Task) {
+	let store = &app.runtime.store;
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let owner = claim_task(app, task).await;
+	let claimed = aidash_server::database::test_root(async |outside| {
+		store.task(outside, &scope, task.id).await
+	})
+	.await
+	.unwrap();
+	store
+		.transition(
+			&scope,
+			task.id,
+			claimed.revision,
+			&owner,
+			aidash_domain::TaskStatus::Running,
+		)
+		.await
+		.unwrap();
 }
 
 async fn task_node(
@@ -1325,6 +1872,261 @@ async fn a_failed_thread_left_idle_for_thirty_days_closes_as_abandoned(
 			.unwrap()
 			.iter()
 			.any(|c| c["thread_id"] == json!(written.id))
+	);
+}
+
+/// #1271 decision 4: reopening clears the recorded Root failure, so a Root
+/// that fails again starts a fresh 30 days instead of closing at once because
+/// the last write in the Thread is old.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_reopened_thread_that_fails_again_gets_a_fresh_thirty_days(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let store = &app.runtime.store;
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let token = node_owner(&app).await;
+	let threads = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let (thread, root) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "Reopened", "Check the plan", None, policy)
+				.await
+		}))
+		.await
+		.unwrap();
+	fail_and_idle(&app, thread.id, 31).await;
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
+	}))
+	.await
+	.unwrap();
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &scope, root.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
+		aidash_domain::TaskStatus::Abandoned
+	);
+
+	let (status, posted) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/threads/{}/channel-messages", thread.id),
+		json!({"content":"Resume planning","idempotency_key":uuid::Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 200, "{posted}");
+	let request_id = serde_json::from_value(posted["message"]["id"].clone()).unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		threads
+			.decide_reopen(outside, thread.id, request_id, None)
+			.await
+	}))
+	.await
+	.unwrap();
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &scope, root.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
+		aidash_domain::TaskStatus::Open
+	);
+	// As if nobody wrote for 31 days after the reopen, then the Root fails.
+	idle_for(&app, thread.id, 31).await;
+	fail_root(&app, thread.id).await;
+
+	let path = format!("/api/nodes/{}/kanban", thread.node);
+	let (status, board) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{board}");
+	let card = board["stuck"]["cards"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|card| card["thread_id"] == json!(thread.id))
+		.expect("the reopened failed Thread is stuck")
+		.clone();
+	assert!(
+		card.get("closes_at").is_none(),
+		"the fresh failure must not close at once: {card}"
+	);
+
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
+	}))
+	.await
+	.unwrap();
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &scope, root.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
+		aidash_domain::TaskStatus::Failed
+	);
+}
+
+/// #1271 decision 4: an unanswered question whose Run no longer waits for it
+/// and that names no participant is owed by nobody. It neither puts the Card
+/// in "your turn" nor keeps a failed Thread open forever.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_question_no_run_waits_for_neither_shows_your_turn_nor_keeps_the_card_open(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let store = &app.runtime.store;
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let token = node_owner(&app).await;
+	let threads = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let (thread, root) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "Orphan", "Check the report", None, policy)
+				.await
+		}))
+		.await
+		.unwrap();
+	// The claim creates a Run, but it is not waiting for the question below.
+	claim_task(&app, &root).await;
+	fail_root(&app, thread.id).await;
+	let run = aidash_server::database::test_root(async |outside| store.runs(outside, &scope).await)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == root.id)
+		.expect("the claim queued a Run");
+	orphaned_question(&app, thread.id, run.id).await;
+	idle_for(&app, thread.id, 31).await;
+
+	let path = format!("/api/nodes/{}/kanban", thread.node);
+	let (status, board) = request(&app, &token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{board}");
+	assert!(
+		!board["your_turn"]["cards"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|card| card["thread_id"] == json!(thread.id)),
+		"nobody can answer the question, so it is not the viewer's turn"
+	);
+	let card = board["stuck"]["cards"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|card| card["thread_id"] == json!(thread.id))
+		.expect("the failed Thread is stuck")
+		.clone();
+	assert!(card.get("closes_at").is_none(), "{card}");
+
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
+	}))
+	.await
+	.unwrap();
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &scope, root.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
+		aidash_domain::TaskStatus::Abandoned
+	);
+}
+
+/// #1271 decision 4: a descendant someone is still working on refuses to be
+/// abandoned, so the whole Thread stays open for a later sweep.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_descendant_still_being_worked_on_keeps_the_failed_thread_open(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let store = &app.runtime.store;
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let token = node_owner(&app).await;
+	let threads = service(&app, &token).await;
+	let policy = &app.runtime.config.scratch_policy;
+	let (thread, root) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(outside, "Busy", "Check the report", None, policy)
+				.await
+		}))
+		.await
+		.unwrap();
+	let child =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.create_task(
+					outside,
+					thread.id,
+					&serde_json::from_value(json!({
+						"title":"Check the numbers",
+						"description":"Keep checking the numbers",
+						"requirements":{},
+						"parent_id":root.id
+					}))
+					.unwrap(),
+					None,
+				)
+				.await
+		}))
+		.await
+		.unwrap();
+	start_task(&app, &child).await;
+	fail_and_idle(&app, thread.id, 31).await;
+
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
+	}))
+	.await
+	.unwrap();
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &scope, root.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
+		aidash_domain::TaskStatus::Failed,
+		"the Root Task is not abandoned while a descendant still runs"
+	);
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &scope, child.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
+		aidash_domain::TaskStatus::Running
+	);
+	let (status, board) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/nodes/{}/kanban", thread.node),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	assert!(
+		!board["ended"]["cards"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|card| card["thread_id"] == json!(thread.id)),
+		"the Thread stays open, not ended"
 	);
 }
 
@@ -1581,5 +2383,44 @@ async fn direct_threads_are_archived_and_deleted_on_the_same_horizons(
 		.await
 		.is_err(),
 		"the Tenant's shorter retention applies to a Thread already archived"
+	);
+}
+
+// The caller can see the Card, so a missing Conductor Run is its state, not a refusal.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_topology_edit_without_a_conductor_run_is_a_conflict(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let token = tenant_token(&app.runtime.store, "acme").await;
+	let threads = service(&app, &token).await;
+	let (thread, _) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(
+					outside,
+					"Trip",
+					"Plan the trip",
+					None,
+					&app.runtime.config.scratch_policy,
+				)
+				.await
+		}))
+		.await
+		.unwrap();
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/threads/{}/topology/requests", thread.id),
+		json!({"expected_revision":0,"document":{},"changes":[],"reason":"Edit","summary":"Change the team"}),
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+	assert!(
+		body.to_string()
+			.contains("this Thread has no Conductor Run"),
+		"{body}"
 	);
 }

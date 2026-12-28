@@ -226,4 +226,34 @@ mod tests {
 		));
 		assert_eq!(asking.await.unwrap(), PermissionDecision::RejectOnce);
 	}
+
+	#[tokio::test(start_paused = true)]
+	async fn no_answer_in_time_rejects() {
+		let (broker, _sink) = broker(Duration::from_secs(5));
+		assert_eq!(broker.decide(query()).await, PermissionDecision::RejectOnce);
+	}
+
+	#[tokio::test]
+	async fn a_closed_channel_rejects_the_waiting_request() {
+		let (broker, sink) = broker(Duration::from_secs(60));
+		let asking = tokio::spawn({
+			let broker = Arc::clone(&broker);
+			async move { broker.decide(query()).await }
+		});
+		first_request_id(&sink).await;
+		broker.close();
+		assert_eq!(asking.await.unwrap(), PermissionDecision::RejectOnce);
+	}
+
+	#[tokio::test]
+	async fn too_little_job_time_left_rejects_without_asking() {
+		let sink = Sink::default();
+		let broker = StdioPermissions::new(
+			sink.clone(),
+			Instant::now() + Duration::from_secs(10),
+			Duration::from_secs(60),
+		);
+		assert_eq!(broker.decide(query()).await, PermissionDecision::RejectOnce);
+		assert!(sink.0.lock().unwrap().is_empty());
+	}
 }

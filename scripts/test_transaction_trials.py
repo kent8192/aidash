@@ -39,6 +39,17 @@ class QueueTrials(unittest.TestCase):
         with self.assertRaises(ValueError):
             trials.compare(pairs[:-1])
 
+    def test_both_limits_are_inclusive_and_neither_can_mask_the_other(self):
+        pair = {
+            "base": {"items_per_second": 100, "p99_us": 100},
+            "candidate": {"items_per_second": 95, "p99_us": 110},
+        }
+        self.assertTrue(trials.compare([pair] * 5)["passed"])
+        pair["candidate"]["p99_us"] = 111
+        self.assertFalse(trials.compare([pair] * 5)["passed"])
+        pair["candidate"].update(items_per_second=94, p99_us=100)
+        self.assertFalse(trials.compare([pair] * 5)["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -597,4 +597,28 @@ mod tests {
 		drop(tree);
 		assert!(!staged.exists(), "the staged copy is removed");
 	}
+
+	#[test]
+	fn a_single_root_is_read_in_place() {
+		let community = tempfile::tempdir().unwrap();
+		let tree = Tree::stage(&[community.path().into()]).unwrap();
+		assert_eq!(tree.path(), community.path());
+		drop(tree);
+		assert!(community.path().exists());
+	}
+
+	#[test]
+	fn an_app_in_two_roots_is_refused() {
+		let first = tempfile::tempdir().unwrap();
+		let second = tempfile::tempdir().unwrap();
+		fs::create_dir_all(first.path().join("identity")).unwrap();
+		fs::create_dir_all(second.path().join("identity")).unwrap();
+		let error = Tree::stage(&[first.path().into(), second.path().into()])
+			.err()
+			.unwrap();
+		assert_eq!(
+			error.to_string(),
+			"migration app identity is in more than one root"
+		);
+	}
 }

@@ -129,6 +129,20 @@ fn headers_keep_their_casing_and_are_listed_by_name() {
 }
 
 #[rstest]
+#[case("https://example.com/sse")]
+#[case("http://example.com/sse")]
+fn a_valid_sse_entry_is_skipped_as_an_unsupported_transport(#[case] url: &str) {
+	assert_eq!(
+		the_only_finding(json!({"type": "sse", "url": url, "headers": {"X-A": "1"}})),
+		skipped(
+			Component::Server("srv".into()),
+			Reason::UnsupportedTransport,
+			"sse"
+		)
+	);
+}
+
+#[rstest]
 #[case::no_url(json!({"type": "sse"}))]
 #[case::command(json!({"type": "sse", "url": "https://example.com/sse", "command": "node"}))]
 fn an_invalid_sse_entry_is_invalid_rather_than_unsupported(#[case] entry: Value) {

@@ -429,3 +429,26 @@ fn outside_fold_paths(
 	}
 	Some(paths)
 }
+
+#[cfg(test)]
+mod fold_tests {
+	use super::*;
+
+	#[test]
+	fn a_duty_warns_only_for_another_threads_directory() {
+		let found = json!({
+			"root": [["shared", true]],
+			"duties": [["daily", true]],
+			"threads": [["own", true], ["other", true]]
+		});
+		assert_eq!(
+			outside_fold_paths(&found, "duties", "daily", Some("own")).unwrap(),
+			["/work/threads/other/"]
+		);
+		assert!(
+			outside_fold_paths(&found, "duties", "daily", None)
+				.unwrap()
+				.is_empty()
+		);
+	}
+}

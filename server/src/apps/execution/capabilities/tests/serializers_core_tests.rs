@@ -8,6 +8,36 @@ fn chart_profile() -> Value {
 }
 
 #[test]
+fn chart_application_profile_is_a_valid_runner_profile_without_runner_only_fields() {
+	let profile: Profile = serde_json::from_value(chart_profile()).unwrap();
+	let runner = profile.runner.clone().unwrap();
+	assert_eq!(runner.endpoint, "http://app-execution-runner:8949");
+	assert_eq!(runner.runtime_class, "aidash-gvisor-pr-1");
+	assert!(runner.journal.is_none() && runner.listen_port.is_none());
+	assert!(profile.admission);
+	assert!(crate::capabilities::Runtime::new(profile).is_ok());
+}
+
+#[test]
+fn a_profile_shared_with_the_runner_keeps_its_runner_only_fields() {
+	let mut value = chart_profile();
+	value["runner"]["journal"] = json!("/var/lib/aidash/journal");
+	value["runner"]["kubectl"] = json!("/usr/local/bin/kubectl");
+	value["runner"]["kubeconfig"] = json!("/etc/aidash/kubeconfig");
+	value["runner"]["listen_host"] = json!("127.0.0.1");
+	value["runner"]["listen_port"] = json!(8949);
+	let runner = serde_json::from_value::<Profile>(value)
+		.unwrap()
+		.runner
+		.unwrap();
+	assert_eq!(runner.listen_port, Some(8949));
+	assert_eq!(
+		runner.journal.as_deref(),
+		Some(std::path::Path::new("/var/lib/aidash/journal"))
+	);
+}
+
+#[test]
 fn egress_profiles_require_a_runner_and_positive_cumulative_limits() {
 	let mut value = chart_profile();
 	value["egress"] = json!({"listen":"0.0.0.0:8950"});
@@ -58,4 +88,24 @@ fn egress_isolation_at_server_start(
 	if let Err(error) = result {
 		assert!(error.to_string().contains("egress.in_process=false"));
 	}
+}
+
+#[rstest::rstest]
+#[case::sentry_pids_limit(&["host_tasks"], json!(512))]
+#[case::runner_scheduling(&["runner", "node_selector"], json!({"pool": "execution"}))]
+#[case::runner_endpoint_missing(&["runner", "endpoint"], Value::Null)]
+fn runner_only_or_incomplete_profiles_are_rejected(#[case] path: &[&str], #[case] value: Value) {
+	let mut profile = chart_profile();
+	let (last, parents) = path.split_last().unwrap();
+	let object = parents
+		.iter()
+		.fold(&mut profile, |node, key| &mut node[*key])
+		.as_object_mut()
+		.unwrap();
+	if value.is_null() {
+		object.remove(*last);
+	} else {
+		object.insert((*last).into(), value);
+	}
+	assert!(serde_json::from_value::<Profile>(profile).is_err());
 }

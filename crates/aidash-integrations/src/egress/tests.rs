@@ -171,6 +171,66 @@ fn request_head(method: &str, credential: &str, path: &str, length: Option<usize
 	)
 }
 
+#[test]
+fn debit_refusals_use_their_public_codes_and_store_failures_are_temporary() {
+	use aidash_application::Error;
+	let authority = aidash_domain::tool::AuthorityRefusal {
+		tool: "fixture".into(),
+		check: aidash_domain::tool::RefusalCheck::Policy,
+		action: None,
+		subject: None,
+		call: None,
+	};
+	for (error, status, code) in [
+		(
+			Error::Conflict(aidash_domain::egress::LIMIT_EXCEEDED.into()),
+			StatusCode::TOO_MANY_REQUESTS,
+			aidash_domain::egress::LIMIT_EXCEEDED,
+		),
+		(
+			Error::Conflict(aidash_domain::egress::OPERATION_EXPIRED.into()),
+			StatusCode::FORBIDDEN,
+			aidash_domain::egress::OPERATION_EXPIRED,
+		),
+		(
+			Error::Conflict(aidash_domain::egress::OPERATION_INACTIVE.into()),
+			StatusCode::FORBIDDEN,
+			aidash_domain::egress::OPERATION_INACTIVE,
+		),
+		(
+			Error::Refused("egress_budget_exhausted".into()),
+			StatusCode::TOO_MANY_REQUESTS,
+			"egress_budget_exhausted",
+		),
+		(
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+			StatusCode::FORBIDDEN,
+			"egress_forbidden",
+		),
+		(
+			Error::Unauthorized,
+			StatusCode::FORBIDDEN,
+			"egress_forbidden",
+		),
+		(
+			Error::AuthorityRefused(Box::new(authority)),
+			StatusCode::FORBIDDEN,
+			"egress_forbidden",
+		),
+	] {
+		let refusal = Refusal::of(&error);
+		assert_eq!((refusal.status, refusal.code), (status, code));
+		assert!(!refusal.temporary());
+	}
+	for error in [
+		Error::upstream(Service::Egress, "call Egress gateway", "unavailable"),
+		Error::Conflict("other".into()),
+		Error::Refused("other".into()),
+	] {
+		assert!(Refusal::of(&error).temporary(), "{error}");
+	}
+}
+
 #[derive(Default)]
 struct Audit {
 	stopped: AtomicBool,
@@ -352,6 +412,55 @@ async fn three_consecutive_authority_failures_cut_the_stream() {
 	upstream.abort();
 }
 
+#[tokio::test]
+async fn a_stopped_operation_interrupts_an_idle_response() {
+	let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let upstream_url = format!("http://{}/", upstream.local_addr().unwrap());
+	let upstream_task = tokio::spawn(async move {
+		axum::serve(
+			upstream,
+			Router::new().route(
+				"/{*path}",
+				any(|| async {
+					let stream = async_stream::stream! {
+						yield Ok::<_, std::io::Error>(Bytes::from_static(b"started"));
+						std::future::pending::<()>().await;
+					};
+					AxumBody::from_stream(stream)
+				}),
+			),
+		)
+		.await
+		.unwrap();
+	});
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let origin = format!("http://{}", listener.local_addr().unwrap());
+	let audit = Arc::new(Audit::default());
+	let (stop, receiver) = watch::channel(false);
+	let gateway = tokio::spawn(serve(
+		listener,
+		Arc::new(FixtureAuthority {
+			upstream: upstream_url,
+			audit: audit.clone(),
+		}),
+		receiver,
+	));
+	let response = service_get(&origin, "images/idle").await.unwrap();
+	let mut body = response.bytes_stream();
+	assert_eq!(
+		body.next().await.unwrap().unwrap(),
+		Bytes::from_static(b"started")
+	);
+	audit.stall_charge.store(true, Ordering::Release);
+	audit.stopped.store(true, Ordering::Release);
+	let next = tokio::time::timeout(Duration::from_secs(6), body.next())
+		.await
+		.expect("idle response was not interrupted after stop");
+	assert!(matches!(next, Some(Err(_))), "expected an interrupted body");
+	stop.send(true).unwrap();
+	gateway.await.unwrap().unwrap();
+	upstream_task.abort();
+}
 #[tokio::test]
 async fn a_stopped_operation_releases_an_unread_response() {
 	let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1476,6 +1585,28 @@ async fn a_connect_to_the_services_host_is_refused_as_not_plain_http() {
 }
 
 #[tokio::test]
+async fn the_former_origin_form_routes_are_gone() {
+	let (origin, _memory, gateway, stop) = memory_gateway().await;
+	for path in [
+		"/v1/scope-token/images/photo",
+		"/v2/services/images/photo",
+		"/",
+	] {
+		let (line, body) = raw_exchange(
+			&origin,
+			&format!(
+				"GET {path} HTTP/1.1\r\nhost: gateway\r\nauthorization: Bearer scope-token\r\nconnection: close\r\n\r\n"
+			),
+		)
+		.await;
+		assert!(line.starts_with("HTTP/1.1 404"), "{path}: {line}");
+		assert_eq!(body, r#"{"error":"egress_route_not_found"}"#, "{path}");
+	}
+	stop.send(true).unwrap();
+	gateway.await.unwrap();
+}
+
+#[tokio::test]
 async fn a_service_request_without_a_proxy_credential_is_asked_for_one() {
 	let (origin, memory, gateway, stop) = memory_gateway().await;
 	let host = aidash_domain::egress::SERVICES_HOST;
@@ -1500,6 +1631,32 @@ async fn a_service_request_without_a_proxy_credential_is_asked_for_one() {
 		assert_eq!(body, r#"{"error":"proxy_auth_required"}"#, "{headers}");
 	}
 	assert_eq!(memory.notifications(), 0);
+	stop.send(true).unwrap();
+	gateway.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_service_says_why_and_which_services_are_available() {
+	let (origin, _memory, gateway, stop) = memory_gateway().await;
+	let (line, body) = raw_exchange(
+		&origin,
+		&format!(
+			"GET {} HTTP/1.1\r\nhost: {}\r\nproxy-authorization: {}\r\nconnection: close\r\n\r\n",
+			service_url("images/photo"),
+			aidash_domain::egress::SERVICES_HOST,
+			basic("scope-token"),
+		),
+	)
+	.await;
+	assert!(line.starts_with("HTTP/1.1 403"), "{line}");
+	let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+	assert_eq!(
+		body,
+		serde_json::json!({
+			"error": aidash_domain::egress::SERVICE_NOT_AVAILABLE,
+			"available_services": [],
+		})
+	);
 	stop.send(true).unwrap();
 	gateway.await.unwrap();
 }
@@ -1767,6 +1924,67 @@ async fn a_large_download_is_debited_in_batches_and_totals_the_streamed_bytes() 
 	shutdown(tasks, stop).await;
 }
 
+/// The authority's recheck happens before `duration_ms` starts, which is how it
+/// stayed hidden while it grew with a Run's reads (#752).
+#[tokio::test]
+async fn a_request_records_how_long_its_admission_took() {
+	let admission = Duration::from_millis(50);
+	let (origin, audit, tasks, stop) = gateway_admitting_after(u64::MAX, false, admission).await;
+	for path in ["download/1", "sized/1"] {
+		let response = service_get(&origin, &format!("images/{path}"))
+			.await
+			.unwrap();
+		drain(response).await;
+		tokio::time::timeout(Duration::from_secs(5), audit.finished.notified())
+			.await
+			.unwrap();
+	}
+	let times = audit.times.lock().unwrap().clone();
+	assert_eq!(times.len(), 2);
+	assert!(
+		times
+			.iter()
+			.all(|times| times.admission_ms >= millis(admission)),
+		"{times:?}"
+	);
+	shutdown(tasks, stop).await;
+}
+
+/// Hyper stops polling a body once `Content-Length` bytes are written, so this
+/// path never reaches the end of the stream (#710).
+#[tokio::test]
+async fn a_download_with_a_content_length_is_recorded_as_complete() {
+	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
+	let response = service_get(&origin, "images/sized/40").await.unwrap();
+	assert_eq!(response.content_length(), Some(40 * CHUNK as u64));
+	let (total, clean) = drain(response).await;
+	assert!(clean);
+	assert_eq!(total, 40 * CHUNK);
+	tokio::time::timeout(Duration::from_secs(5), audit.finished.notified())
+		.await
+		.unwrap();
+	assert_eq!(audit.received.load(Ordering::Relaxed), total as u64);
+	assert_eq!(*audit.finished_records.lock().unwrap(), vec![(200, None)]);
+	shutdown(tasks, stop).await;
+}
+
+#[tokio::test]
+async fn a_download_the_client_abandons_is_recorded_as_interrupted() {
+	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
+	// Far more than the socket buffers hold, so the gateway is still writing.
+	let mut response = service_get(&origin, "images/sized/1600").await.unwrap();
+	response.chunk().await.unwrap().unwrap();
+	drop(response);
+	tokio::time::timeout(Duration::from_secs(5), audit.finished.notified())
+		.await
+		.unwrap();
+	assert_eq!(
+		*audit.finished_records.lock().unwrap(),
+		vec![(200, Some("stream_interrupted".into()))]
+	);
+	shutdown(tasks, stop).await;
+}
+
 #[tokio::test]
 async fn an_interrupted_download_still_debits_every_streamed_byte() {
 	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
@@ -1807,6 +2025,60 @@ async fn an_exhausted_budget_stops_a_download_after_at_most_one_batch_over() {
 }
 
 #[tokio::test]
+async fn an_exhausted_upload_budget_is_reported_as_the_limit_not_the_upstream() {
+	let (origin, audit, tasks, stop) = metered_gateway(BATCH_BYTES, false).await;
+	// Reach the limit without leaving additional client bytes to race the
+	// gateway's refusal and reset the socket before its response is read.
+	let upload = futures_util::stream::iter(std::iter::once(Ok::<_, std::io::Error>(Bytes::from(
+		vec![1; BATCH_BYTES as usize],
+	))));
+	let response = proxy_client(&origin)
+		.post(service_url("images/upload"))
+		.body(reqwest::Body::wrap_stream(upload))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+	assert_eq!(
+		response.text().await.unwrap(),
+		r#"{"error":"egress_limit_exceeded"}"#
+	);
+	let sent = audit.sent.load(Ordering::Relaxed);
+	assert!((BATCH_BYTES..=2 * BATCH_BYTES).contains(&sent));
+	assert_eq!(
+		*audit.finished_records.lock().unwrap(),
+		vec![(429, Some("egress_limit_exceeded".into()))]
+	);
+	shutdown(tasks, stop).await;
+}
+
+#[tokio::test]
+async fn scoped_refusals_are_reported_on_upload() {
+	for (limit, status, code) in [(0, StatusCode::TOO_MANY_REQUESTS, "egress_budget_exhausted")] {
+		let (origin, audit, tasks, stop) = metered_gateway(limit, false).await;
+		let upload = futures_util::stream::iter(
+			(0..32).map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![1; CHUNK]))),
+		);
+		let response = proxy_client(&origin)
+			.post(service_url("images/upload"))
+			.body(reqwest::Body::wrap_stream(upload))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(response.status(), status);
+		assert_eq!(
+			response.text().await.unwrap(),
+			format!(r#"{{"error":"{code}"}}"#)
+		);
+		assert_eq!(
+			*audit.finished_records.lock().unwrap(),
+			vec![(status.as_u16(), Some(code.into()))]
+		);
+		shutdown(tasks, stop).await;
+	}
+}
+
+#[tokio::test]
 async fn an_expired_operation_is_reported_as_expired_not_as_an_exhausted_budget() {
 	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, true).await;
 	let response = service_get(&origin, "images/download/1").await.unwrap();
@@ -1840,6 +2112,20 @@ async fn an_expired_operation_is_reported_as_expired_not_as_an_exhausted_budget(
 		]
 	);
 	shutdown(tasks, stop).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_client_write_times_out() {
+	use tokio::io::AsyncWriteExt;
+	let (socket, _client) = tokio::io::duplex(1);
+	let task = tokio::spawn(async move {
+		let mut socket = WriteDeadline::new(socket, Duration::from_secs(2));
+		socket.write_all(b"ab").await
+	});
+	tokio::task::yield_now().await;
+	tokio::time::advance(Duration::from_secs(3)).await;
+	let error = task.await.unwrap().unwrap_err();
+	assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
 }
 
 /// Sends a whole request before reading anything, as a client without a
@@ -1885,6 +2171,87 @@ async fn a_refusal_during_an_upload_reaches_a_client_that_sends_everything_first
 }
 
 #[tokio::test]
+async fn a_refusal_at_admission_reaches_a_client_that_sends_everything_first() {
+	let (origin, _audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
+	let answer = tokio::time::timeout(
+		Duration::from_secs(15),
+		upload_then_read(&origin, "wrong-token", "images/upload", 64),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+	assert!(answer.contains("egress_forbidden"), "{answer}");
+	shutdown(tasks, stop).await;
+}
+
+#[test]
+fn only_a_request_with_a_body_lingers() {
+	let unread = UnreadBody::default();
+	let request = |method, body: &'static [u8]| {
+		Request::builder()
+			.method(method)
+			.body(Full::new(Bytes::from_static(body)))
+			.unwrap()
+	};
+	unread.note(&request(hyper::Method::POST, b"body"));
+	assert!(unread.0.load(Ordering::Relaxed));
+	unread.note(&request(hyper::Method::GET, b""));
+	assert!(!unread.0.load(Ordering::Relaxed));
+	unread.note(&request(hyper::Method::CONNECT, b"body"));
+	assert!(!unread.0.load(Ordering::Relaxed));
+}
+
+/// A tunnel closes its side toward the client when the upstream stops sending,
+/// through the same socket wrapper, and what the client still sends must arrive.
+#[tokio::test]
+async fn an_upgraded_connection_keeps_reading_after_closing_its_sending_side() {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let address = listener.local_addr().unwrap();
+	let (tunnel, tunneled) = tokio::sync::oneshot::channel();
+	let gateway = tokio::spawn(async move {
+		let (socket, _) = listener.accept().await.unwrap();
+		let unread = UnreadBody::default();
+		let noting = unread.clone();
+		let tunnel = Arc::new(Mutex::new(Some(tunnel)));
+		let service = service_fn(move |mut request: Request<hyper::body::Incoming>| {
+			noting.note(&request);
+			let upgrade = hyper::upgrade::on(&mut request);
+			let tunnel = tunnel.lock().unwrap().take().unwrap();
+			tokio::spawn(async move {
+				let mut client = TokioIo::new(upgrade.await.unwrap());
+				client.shutdown().await.unwrap();
+				let mut input = [0; 5];
+				client.read_exact(&mut input).await.unwrap();
+				tunnel.send(input).unwrap();
+			});
+			async { Ok::<_, Infallible>(Response::new(Full::new(Bytes::new()))) }
+		});
+		hyper::server::conn::http1::Builder::new()
+			.serve_connection(TokioIo::new(LingeringClose::new(socket, unread)), service)
+			.with_upgrades()
+			.await
+			.unwrap();
+	});
+	let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+	client
+		.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nhost: example.com:443\r\ncontent-length: 5\r\n\r\n")
+		.await
+		.unwrap();
+	let mut answer = Vec::new();
+	client.read_to_end(&mut answer).await.unwrap();
+	assert!(answer.starts_with(b"HTTP/1.1 200"));
+	client.write_all(b"hello").await.unwrap();
+	let input = tokio::time::timeout(Duration::from_secs(10), tunneled)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(&input, b"hello");
+	gateway.abort();
+}
+
+#[tokio::test]
 async fn an_upload_past_the_discard_limit_is_cut_off_and_counted() {
 	let observed = Observed::start();
 	let (origin, _audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
@@ -1901,6 +2268,100 @@ async fn an_upload_past_the_discard_limit_is_cut_off_and_counted() {
 		1
 	);
 	shutdown(tasks, stop).await;
+}
+
+/// A refused client that keeps its connection open holds a slot until the time
+/// limit and no longer.
+/// Once the gateway has read the full upload, a client that holds its socket
+/// open must not make the discard timer count an upload cut off by that timer.
+#[tokio::test]
+async fn a_received_upload_held_open_is_not_counted_at_the_time_limit() {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	let observed = Observed::start();
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let address = listener.local_addr().unwrap();
+	let gateway = tokio::spawn(async move {
+		let (socket, _) = listener.accept().await.unwrap();
+		let unread = UnreadBody::default();
+		let noting = unread.clone();
+		let service = service_fn(move |request: Request<hyper::body::Incoming>| {
+			noting.note(&request);
+			async move {
+				drop(request);
+				Ok::<_, Infallible>(
+					Response::builder()
+						.status(403)
+						.header(hyper::header::CONNECTION, "close")
+						.body(Full::new(Bytes::new()))
+						.unwrap(),
+				)
+			}
+		});
+		hyper::server::conn::http1::Builder::new()
+			.serve_connection(TokioIo::new(LingeringClose::new(socket, unread)), service)
+			.await
+			.unwrap();
+	});
+	let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+	client
+		.write_all(b"POST /upload HTTP/1.1\r\nhost: gateway\r\ncontent-length: 1024\r\n\r\n")
+		.await
+		.unwrap();
+	let mut status = [0; 12];
+	client.read_exact(&mut status).await.unwrap();
+	assert_eq!(&status, b"HTTP/1.1 403");
+	client.write_all(&[1; 1024]).await.unwrap();
+	let mut answer = Vec::new();
+	tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut answer))
+		.await
+		.unwrap()
+		.unwrap();
+	tokio::time::timeout(LINGER_TIME + Duration::from_secs(10), gateway)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(
+		observed.count(r#"aidash_egress_linger_limit_total{limit="time"}"#),
+		0
+	);
+	drop(client);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_still_sending_at_the_time_limit_is_counted() {
+	use tokio::io::AsyncWriteExt;
+	let observed = Observed::start();
+	let (socket, mut client) = tokio::io::duplex(1024);
+	let closing = tokio::spawn(async move {
+		let unread = UnreadBody::default();
+		unread.0.store(true, Ordering::Relaxed);
+		unread
+			.1
+			.lock()
+			.unwrap()
+			.read(b"POST / HTTP/1.1\r\ncontent-length: 100\r\n\r\n");
+		unread.1.lock().unwrap().note(Some(100), true);
+		LingeringClose::new(socket, unread).shutdown().await
+	});
+	client.write_all(b"unread").await.unwrap();
+	tokio::time::sleep(LINGER_TIME + Duration::from_secs(1)).await;
+	closing.await.unwrap().unwrap();
+	assert_eq!(
+		observed.count(r#"aidash_egress_linger_limit_total{limit="time"}"#),
+		1
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_without_a_body_closes_at_once() {
+	use tokio::io::AsyncWriteExt;
+	let (socket, _client) = tokio::io::duplex(1024);
+	let started = tokio::time::Instant::now();
+	LingeringClose::new(socket, UnreadBody::default())
+		.shutdown()
+		.await
+		.unwrap();
+	assert_eq!(started.elapsed(), Duration::ZERO);
 }
 
 /// What the gateway logs and counts on this test's thread. `#[tokio::test]` runs
@@ -2007,6 +2468,45 @@ async fn an_unexpected_admission_failure_is_logged_and_counted_without_the_reque
 }
 
 #[tokio::test]
+async fn an_expected_refusal_is_counted_by_reason_and_not_logged_as_an_error() {
+	let observed = Observed::start();
+	let (origin, _audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
+	let response = service_get_as(&origin, "wrong-token", "images/download/1")
+		.await
+		.unwrap();
+	assert_eq!(response.status(), StatusCode::FORBIDDEN);
+	assert_eq!(
+		observed.count(r#"aidash_egress_refused_total{reason="egress_forbidden"}"#),
+		1
+	);
+	assert!(!observed.logs().contains("ERROR"), "{}", observed.logs());
+	shutdown(tasks, stop).await;
+}
+
+struct ExhaustedAuthority;
+#[async_trait]
+impl Authority for ExhaustedAuthority {
+	async fn admit(&self, _: &str, _: &str, _: &str, _: &str, _: &str) -> Result<Admission> {
+		Err(aidash_application::Error::Refused(
+			"egress_budget_exhausted".into(),
+		))
+	}
+}
+
+#[tokio::test]
+async fn an_exhausted_scope_is_refused_and_counted_by_its_own_reason() {
+	let observed = Observed::start();
+	let (origin, gateway, stop) = gateway_with(Arc::new(ExhaustedAuthority)).await;
+	let response = service_get(&origin, "images/private-path").await.unwrap();
+	assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+	assert_eq!(
+		observed.count(r#"aidash_egress_refused_total{reason="egress_budget_exhausted"}"#),
+		1
+	);
+	shutdown(vec![gateway], stop).await;
+}
+
+#[tokio::test]
 async fn an_unreachable_upstream_is_logged_with_its_cause_and_without_the_url() {
 	let observed = Observed::start();
 	// No test can be given port 1, unlike a port that was just released.
@@ -2089,6 +2589,63 @@ fn completion(meter: Arc<dyn Meter>, expected: Option<u64>) -> Completion {
 	}
 }
 
+/// A store that takes `DEBIT` for each debit.
+struct SlowDebit(Audit);
+const DEBIT: Duration = Duration::from_secs(3);
+#[async_trait]
+impl Meter for SlowDebit {
+	async fn charge(&self, direction: Direction, bytes: usize) -> Result<()> {
+		tokio::time::sleep(DEBIT).await;
+		self.0.charge(direction, bytes).await
+	}
+	async fn finish(&self, status: u16, times: RequestTimes, error: Option<&str>) -> Result<()> {
+		self.0.finish(status, times, error).await
+	}
+}
+
+#[tokio::test]
+async fn failure_response_and_record_share_the_client_status() {
+	let meter = FlakyMeter::failing(0, 0);
+	let mut completion = completion(meter.clone(), None);
+	let response = completion
+		.fail(StatusCode::FORBIDDEN, "operation_expired", "egress_expired")
+		.await;
+	assert_eq!(response.status(), StatusCode::FORBIDDEN);
+	assert_eq!(
+		*meter.audit.finished_records.lock().unwrap(),
+		vec![(403, Some("operation_expired".into()))]
+	);
+}
+
+fn assert_final_debit_timed(audit: &Audit) {
+	let times = audit.times.lock().unwrap().clone();
+	assert_eq!(times.len(), 1);
+	assert_eq!(times[0].admission_ms, 7);
+	assert!(
+		(millis(DEBIT)..millis(DEBIT) + 100).contains(&times[0].settle_ms),
+		"{times:?}"
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_ends_itself_records_how_long_its_final_debit_took() {
+	let meter = Arc::new(SlowDebit(Audit::default()));
+	let mut completion = completion(meter.clone(), None);
+	completion.debits.count(Direction::Received, 100);
+	assert!(completion.finish(None).await.is_none());
+	assert_final_debit_timed(&meter.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_response_that_stops_at_its_length_records_how_long_its_final_debit_took() {
+	let meter = Arc::new(SlowDebit(Audit::default()));
+	let completion = completion(meter.clone(), Some(100));
+	completion.debits.count(Direction::Received, 100);
+	drop(completion);
+	tokio::time::sleep(SETTLE_BUDGET).await;
+	assert_final_debit_timed(&meter.0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_complete_download_settles_after_a_storage_stall() {
 	let observed = Observed::start();
@@ -2110,6 +2667,48 @@ async fn a_complete_download_settles_after_a_storage_stall() {
 	// The retries are part of settling: waits of 1, 2 and 4 seconds.
 	let times = meter.audit.times.lock().unwrap().clone();
 	assert!(times[0].settle_ms >= 7_000, "{times:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shorter_body_than_its_content_length_is_recorded_as_interrupted() {
+	let meter = FlakyMeter::failing(0, 0);
+	let completion = completion(meter.clone(), Some(100));
+	completion.debits.count(Direction::Received, 99);
+	drop(completion);
+	tokio::time::sleep(Duration::from_secs(1)).await;
+	assert_eq!(meter.audit.received.load(Ordering::Relaxed), 99);
+	assert_eq!(
+		*meter.audit.finished_records.lock().unwrap(),
+		vec![(200, Some("stream_interrupted".into()))]
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn settling_gives_up_with_an_error_and_leaves_the_record_unsettled() {
+	let observed = Observed::start();
+	let meter = FlakyMeter::failing(u64::MAX, u64::MAX);
+	let completion = completion(meter.clone(), Some(100));
+	completion.debits.count(Direction::Received, 100);
+	drop(completion);
+	tokio::time::sleep(SETTLE_BUDGET * 2).await;
+	assert!(meter.audit.finished_records.lock().unwrap().is_empty());
+	for (stage, message) in [
+		("debit", "Egress debit abandoned"),
+		("record", "Egress request record abandoned"),
+	] {
+		assert_eq!(
+			observed.count(&format!(
+				r#"aidash_egress_settle_failures_total{{stage="{stage}",outcome="abandoned"}}"#
+			)),
+			1
+		);
+		assert!(observed.logs().contains(message), "{}", observed.logs());
+	}
+	assert!(
+		observed.logs().contains("pool timed out"),
+		"{}",
+		observed.logs()
+	);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2141,6 +2740,22 @@ async fn a_temporary_debit_failure_stops_the_stream_but_keeps_its_bytes() {
 	drop(debits);
 	tokio::time::sleep(Duration::from_secs(1)).await;
 	assert_eq!(meter.audit.received.load(Ordering::Relaxed), 100);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_final_record_retries_without_holding_the_response() {
+	let meter = FlakyMeter::failing(0, 2);
+	let mut completion = completion(meter.clone(), None);
+	completion.close(None).await;
+	assert!(
+		meter.audit.finished_records.lock().unwrap().is_empty(),
+		"the first attempt failed and the rest run in the background"
+	);
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert_eq!(
+		*meter.audit.finished_records.lock().unwrap(),
+		vec![(200, None)]
+	);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2382,6 +2997,35 @@ impl Meter for StalledRecord {
 	}
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_stalled_record_does_not_hold_the_response_for_longer_than_a_moment() {
+	let meter = Arc::new(StalledRecord(Audit::default()));
+	let mut completion = completion(meter.clone(), None);
+	let began = tokio::time::Instant::now();
+	completion.close(None).await;
+	assert!(began.elapsed() <= RECORD_WAIT + Duration::from_millis(100));
+	assert!(meter.0.finished_records.lock().unwrap().is_empty());
+	tokio::time::sleep(STALL).await;
+	assert_eq!(*meter.0.finished_records.lock().unwrap(), vec![(200, None)]);
+}
+
+/// Hyper drops a response body when its client disconnects, wherever the body
+/// is waiting.
+#[tokio::test(start_paused = true)]
+async fn a_record_stalled_in_the_store_still_arrives_after_the_client_disconnects() {
+	let meter = Arc::new(StalledRecord(Audit::default()));
+	let mut completion = completion(meter.clone(), None);
+	let disconnected = tokio::time::timeout(RECORD_WAIT / 2, completion.close(None)).await;
+	assert!(disconnected.is_err(), "the client left mid-write");
+	drop(completion);
+	tokio::time::sleep(STALL * 2).await;
+	assert_eq!(
+		*meter.0.finished_records.lock().unwrap(),
+		vec![(200, None)],
+		"the write is not tied to the response"
+	);
+}
+
 /// The client leaves once it has the body, while the gateway is still writing the
 /// record that ends the response. Hyper drops the response stream, wherever it
 /// is waiting, when its connection closes.
@@ -2427,6 +3071,41 @@ async fn a_final_debit_that_fails_for_good_is_recorded_as_abandoned() {
 	assert!(times[0].settle_ms >= millis(SETTLE_BUDGET), "{times:?}");
 }
 
+/// Refuses uploads and cannot be asked about downloads.
+struct RefusedUpload(Audit);
+#[async_trait]
+impl Meter for RefusedUpload {
+	async fn charge(&self, direction: Direction, _: usize) -> Result<()> {
+		match direction {
+			Direction::Sent => Err(aidash_application::Error::Conflict(
+				aidash_domain::egress::LIMIT_EXCEEDED.into(),
+			)),
+			Direction::Received => Err(aidash_application::Error::upstream(
+				Service::Egress,
+				"call Egress gateway",
+				"pool timed out",
+			)),
+		}
+	}
+	async fn finish(&self, status: u16, times: RequestTimes, error: Option<&str>) -> Result<()> {
+		self.0.finish(status, times, error).await
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_wins_over_a_debit_that_was_given_up() {
+	let meter = Arc::new(RefusedUpload(Audit::default()));
+	let completion = completion(meter.clone(), Some(100));
+	completion.debits.count(Direction::Sent, 10);
+	completion.debits.count(Direction::Received, 100);
+	drop(completion);
+	tokio::time::sleep(SETTLE_BUDGET * 2).await;
+	assert_eq!(
+		*meter.0.finished_records.lock().unwrap(),
+		vec![(200, Some("egress_limit_exceeded".into()))]
+	);
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_incomplete_download_stays_interrupted_whatever_its_debit_did() {
 	let meter = FlakyMeter::failing(u64::MAX, 0);
@@ -2437,6 +3116,32 @@ async fn an_incomplete_download_stays_interrupted_whatever_its_debit_did() {
 	assert_eq!(
 		*meter.audit.finished_records.lock().unwrap(),
 		vec![(200, Some("stream_interrupted".into()))]
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_final_debit_that_fails_for_a_moment_does_not_cut_a_finished_response() {
+	let observed = Observed::start();
+	let meter = FlakyMeter::failing(2, 0);
+	let mut completion = completion(meter.clone(), None);
+	completion.debits.count(Direction::Received, 100);
+	assert!(
+		completion.finish(None).await.is_none(),
+		"the body is complete; only a decision stops it"
+	);
+	drop(completion);
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert_eq!(meter.audit.received.load(Ordering::Relaxed), 100);
+	assert_eq!(
+		*meter.audit.finished_records.lock().unwrap(),
+		vec![(200, None)]
+	);
+	// The failed attempt and the wait before the retry are part of settling.
+	let times = meter.audit.times.lock().unwrap().clone();
+	assert!(times[0].settle_ms >= 1_000, "{times:?}");
+	assert_eq!(
+		observed.count(r#"aidash_egress_settle_failures_total{stage="debit",outcome="retried"}"#),
+		2
 	);
 }
 
@@ -2459,6 +3164,39 @@ async fn a_download_survives_a_final_debit_that_the_store_drops() {
 		vec![(200, None)]
 	);
 	shutdown(tasks, stop).await;
+}
+
+#[test]
+fn only_what_could_hold_a_credential_is_taken_out_of_an_error() {
+	let cause = || "pool timed out admitting a path for a token".to_owned();
+	for short in ["", "a", "pa", "pat"] {
+		assert_eq!(without(cause(), short, "[x]"), cause(), "{short:?}");
+	}
+	assert_eq!(
+		without(cause(), "path", "[x]"),
+		"pool timed out admitting a [x] for a token"
+	);
+}
+
+#[tokio::test]
+async fn a_short_path_does_not_garble_the_logged_cause() {
+	let observed = Observed::start();
+	let (origin, gateway, stop) = gateway_with(Arc::new(UnavailableAuthority)).await;
+	// An empty path, and one a sandbox picked to match as many letters as it can.
+	for path in ["images", "images/a"] {
+		let response = service_get(&origin, path).await.unwrap();
+		assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+	}
+	let logs = observed.logs();
+	assert_eq!(
+		logs.matches("pool timed out while admitting [token] for")
+			.count(),
+		2,
+		"{logs}"
+	);
+	assert!(logs.contains("admitting [token] for a"), "{logs}");
+	assert!(!logs.contains("operation-token"), "{logs}");
+	shutdown(vec![gateway], stop).await;
 }
 
 struct GatewayTestScopes {

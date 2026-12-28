@@ -58,3 +58,30 @@ pub(crate) fn transaction_name() -> Option<SimpleExpr> {
 		vec![Expr::value(keep as i32).into(), Expr::value(label).into()],
 	))
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use reinhardt::query::{PostgresQueryBuilder, Query, QueryStatementBuilder};
+
+	#[test]
+	fn no_label_adds_nothing() {
+		assert!(transaction_name().is_none());
+	}
+
+	#[tokio::test]
+	async fn a_label_keeps_its_whole_work_part() {
+		let sql = work("memory:offload_extraction", async {
+			Query::select()
+				.expr(transaction_name().expect("label"))
+				.to_string(PostgresQueryBuilder)
+		})
+		.await;
+		assert!(sql.contains("'memory:offload_extraction'"), "{sql}");
+		// 63 bytes, less the label and its separator.
+		assert!(
+			sql.contains("current_setting('application_name'), 37)"),
+			"{sql}"
+		);
+	}
+}

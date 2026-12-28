@@ -148,6 +148,18 @@ fn delivery_is_decided_once_and_never_by_an_unsupported_route() {
 }
 
 #[test]
+fn a_run_with_model_turns_before_the_switch_stays_on_head_rebuild() {
+	let mut state = ExposureState::default();
+	state.decide_delivery(true, false);
+	assert_eq!(state.delivery, Some(ExposureDelivery::HeadRebuild));
+	state.decide_delivery(true, true);
+	assert!(
+		!state.in_history(),
+		"the mode fixed at Run start never flips later"
+	);
+}
+
+#[test]
 fn a_load_keeps_the_head_and_appends_one_entry() {
 	let catalog = [
 		eager("base", 100),
@@ -218,6 +230,18 @@ fn a_rewrite_puts_every_loaded_capability_into_the_head() {
 }
 
 #[test]
+fn companions_are_defined_once() {
+	let mut shell = capability("shell", CapabilityKind::Tool, 300);
+	shell.companions = vec!["shell_poll".into()];
+	shell.companion_bytes = vec![100];
+	let catalog = [eager("base", 100), shell];
+	let mut state = started(&catalog);
+	state.stage(loaded(&catalog[1], 1));
+	let plan = state.advance(&catalog).entry.unwrap();
+	assert_eq!(plan.tools, ["shell", "shell_poll"]);
+}
+
+#[test]
 fn head_rebuild_runs_activate_without_entries() {
 	let catalog = [
 		eager("base", 100),
@@ -244,6 +268,45 @@ fn fallback_rebuilds_the_head_for_good() {
 		!state.in_history(),
 		"a Run that fell back stays on head rebuild"
 	);
+}
+
+#[test]
+fn the_state_keeps_its_compact_bytes_without_in_history_fields() {
+	let mut state = ExposureState::default();
+	assert_eq!(serde_json::to_value(&state).unwrap(), json!({"loaded": []}));
+	state.decide_delivery(true, true);
+	let value = serde_json::to_value(&state).unwrap();
+	assert_eq!(value["delivery"], "in_history");
+	assert_eq!(
+		serde_json::from_value::<ExposureState>(value).unwrap(),
+		state
+	);
+}
+
+#[test]
+fn an_entry_renders_definitions_and_skill_bodies() {
+	let entry = ExposureEntry {
+		generation: 0,
+		tools: vec![ToolSpec {
+			name: "search".into(),
+			description: "Search".into(),
+			parameters: json!({"type": "object"}),
+		}],
+		skills: vec![EntrySkill {
+			alias: "notes".into(),
+			text: "\nSkill notes:\nBody\n".into(),
+		}],
+	};
+	let text = entry.chat_text();
+	assert!(text.starts_with("Capability update:"));
+	assert!(text.contains(r#""name":"search""#) && text.contains("Skill notes:"));
+	assert_eq!(text, entry.chat_text(), "the bytes are stable");
+	let empty = ExposureEntry {
+		tools: vec![],
+		skills: vec![],
+		..entry
+	};
+	assert!(empty.tools_text().is_empty() && empty.notice_text().is_empty());
 }
 
 fn wrapped(arguments: Value) -> ToolCall {
@@ -287,6 +350,20 @@ fn a_malformed_dispatch_stays_for_the_refusal(#[case] arguments: Value) {
 	);
 }
 
+#[test]
+fn other_calls_are_not_unwrapped() {
+	let mut call = ToolCall {
+		id: "c".into(),
+		name: "search".into(),
+		arguments: json!({"alias": "x"}),
+	};
+	assert!(!unwrap_capability_call(&mut call));
+	assert_eq!(call.name, "search");
+	let spec = capability_call_spec();
+	assert_eq!(spec.name, CAPABILITY_CALL);
+	assert_eq!(spec.parameters["required"], json!(["alias", "arguments"]));
+}
+
 /// A provider-owned tool reaches the upstream only through the request's own
 /// tool list, so loading one rewrites the head instead of appending an Entry
 /// that could not enable it (ADR 0188).
@@ -321,6 +398,27 @@ fn a_provider_owned_load_rewrites_the_head() {
 		!rebuild.rebase_for_provider_tools(provider_owned),
 		"head rebuild already sends it"
 	);
+}
+
+#[test]
+fn repeated_loads_preserve_the_head_without_budget_rebases() {
+	let catalog = [
+		eager("base", 400),
+		capability("one", CapabilityKind::Tool, 4_000),
+		capability("two", CapabilityKind::Tool, 4_000),
+		capability("big", CapabilityKind::Tool, 12_000),
+	];
+	let mut state = started(&catalog);
+	let head = state.head.clone();
+	for (step, item) in catalog.iter().skip(1).enumerate() {
+		state.stage(loaded(item, i32::try_from(step + 1).unwrap()));
+		let delta = state.advance(&catalog);
+		assert!(!delta.rebased);
+		assert_eq!(state.head, head);
+		assert!(delta.entry.is_some());
+	}
+	assert_eq!(state.head_generation, 0);
+	assert_eq!(select(&catalog, &state).tools.len(), 4);
 }
 
 #[test]

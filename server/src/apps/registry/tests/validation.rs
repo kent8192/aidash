@@ -269,6 +269,93 @@ async fn registry_nonblank_fields_follow_rust_unicode_whitespace(
 
 #[rstest]
 #[tokio::test]
+async fn model_registration_reports_the_incompatible_setting_and_allows_a_corrected_retry(
+	#[future] endpoint: EndpointFixture,
+	model_entry: Value,
+) {
+	let app = endpoint.await;
+	let registrar = crate::endpoint::tenant_subject(&app, "registrar").await;
+	for (fields, reason) in [
+		(
+			json!({"provider":"openrouter"}),
+			"requires provider_credential",
+		),
+		(
+			json!({"request_timeout_secs":0}),
+			"request_timeout_secs must be greater than zero",
+		),
+		(
+			json!({"stream_stall_timeout_secs":0}),
+			"stream_stall_timeout_secs must be greater than zero",
+		),
+		(
+			json!({"cache_mode":"explicit"}),
+			"cannot declare explicit prompt caching",
+		),
+		(
+			json!({"wire_api":"responses"}),
+			"declares wire_api without an OpenRouter Provider Credential",
+		),
+		(
+			json!({"provider":"chatgpt","plan_connection":"chatgpt","model_id":"gpt-fixture","streaming":false}),
+			"it must stream",
+		),
+		(
+			json!({"provider":"chatgpt","plan_connection":"chatgpt","model_id":"gpt-fixture","modalities":["text","audio"]}),
+			"it cannot accept audio input",
+		),
+		(
+			json!({"provider":"openrouter","provider_credential":"openrouter","request_timeout_secs":3601}),
+			"must be at most 3600",
+		),
+		(
+			json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"vendor/reasoner:nitro","endpoint":"https://openrouter.ai/api/v1"}),
+			"only :free is accepted",
+		),
+		(
+			json!({"estimate_diagnostics":{"calibrations":{"native":{"ratio_ppm":0,"samples":10}}}}),
+			"estimate_diagnostics",
+		),
+		(
+			json!({"provider":"openrouter","provider_credential":"openrouter","provider_route":{"tag":"vendor/../route","source":"catalog","verified_at":"2020-01-01T00:00:00Z","expires_at":"2099-01-01T00:00:00Z"}}),
+			"exact leaf-tag approval evidence",
+		),
+		(
+			json!({"provider":"openrouter","provider_credential":"openrouter","provider_route":{"tag":"vendor/route","source":"catalog","verified_at":"2020-01-01T00:00:00Z","expires_at":"2021-01-01T00:00:00Z"}}),
+			"exact leaf-tag approval evidence",
+		),
+	] {
+		let mut entry = model_entry.clone();
+		entry["config"]
+			.as_object_mut()
+			.unwrap()
+			.extend(fields.as_object().unwrap().clone());
+		let refused = assert_json(
+			registrar
+				.post("/api/registry", &entry, "json")
+				.await
+				.unwrap(),
+			400,
+		);
+		assert!(
+			refused["error"].as_str().unwrap().contains(reason),
+			"{fields}: {refused}"
+		);
+	}
+	let accepted = assert_json(
+		registrar
+			.post("/api/registry", &model_entry, "json")
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_eq!(accepted["id"], model_entry["id"]);
+	assert_eq!(accepted["version"], model_entry["version"]);
+	assert_eq!(accepted["config"]["provider"], "openai_compatible");
+}
+
+#[rstest]
+#[tokio::test]
 async fn model_registration_validates_and_round_trips_compaction_threshold(
 	#[future] endpoint: EndpointFixture,
 	model_entry: Value,

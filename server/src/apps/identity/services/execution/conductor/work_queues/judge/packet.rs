@@ -802,6 +802,60 @@ mod tests {
 	}
 
 	#[test]
+	fn checks_all_commands_including_ninth_while_capping_and_deduplicating_outputs() {
+		// The ninth newest command fails outside the eight visible output slots.
+		let mut requirements = Vec::new();
+		let mut commands = Vec::new();
+		let mut ord = Vec::new();
+		for idx in 0..10 {
+			let cmd = format!("cmd-{idx}");
+			requirements.push(cmd_req(&cmd, None));
+			let exit_code = if idx == 1 { Some(2) } else { Some(0) };
+			commands.push((
+				cmd.clone(),
+				Some(CommandResult::new(cmd, exit_code, &format!("out-{idx}"))),
+			));
+			ord.push(Some((ts(idx as i64 * 10), Uuid::new_v4())));
+		}
+		// The same command also has a participant-specific requirement.
+		requirements.push(cmd_req("cmd-9", Some("reader")));
+		commands.push((
+			"cmd-9".into(),
+			Some(CommandResult::new("cmd-9".into(), Some(0), "out-9")),
+		));
+		ord.push(Some((ts(90), Uuid::new_v4())));
+
+		let records = vec![(
+			"reader".to_owned(),
+			Evidence {
+				commands,
+				..Default::default()
+			},
+		)];
+
+		// Act
+		let packet = assemble(&records, &requirements, &[ord]).expect("assemble packet");
+
+		// Assert: all 11 command checks recorded advisably; failing cmd-1 visible in checks
+		// even though omitted from the 8 newest outputs; duplicate cmd-9 appears only once.
+		assert_eq!(packet.checks.len(), 11);
+		assert_eq!(packet.checks[1]["status"], "failed");
+		assert_eq!(packet.checks[1]["command"], "cmd-1");
+		let included = packet.commands.as_array().expect("commands array");
+		assert_eq!(included.len(), 8);
+		assert_eq!(included[0]["command"], "cmd-9");
+		assert_eq!(included[7]["command"], "cmd-2");
+		assert_eq!(
+			included
+				.iter()
+				.filter(|entry| entry["command"] == "cmd-9")
+				.count(),
+			1
+		);
+		assert_eq!(packet.omitted, 2);
+	}
+
+	#[test]
 	fn unresolved_publishes_check_all_destinations_and_records_without_confidential_text() {
 		// Arrange: reader fails destination A and destination B; reviewer later succeeds only A.
 		let records = vec![
@@ -1006,6 +1060,38 @@ mod tests {
 		assert_eq!(
 			cmds[0]["output"].as_str().expect("output string"),
 			format!("{head}{tail}")
+		);
+		assert_ne!(packet_a.digest, packet_b.digest);
+	}
+
+	#[test]
+	fn changed_paths_bound_to_16kib_and_mutate_full_digest() {
+		let make_changed = |delta: i64| Evidence {
+			changed_paths: (0..110)
+				.map(|i| aidash_domain::goal::evidence::ChangedPath {
+					path: format!("src/long/path/segment_{i}/mod.rs"),
+					change: aidash_domain::goal::evidence::PathChangeKind::Modified,
+					added_lines: None,
+					deleted_lines: None,
+					byte_delta: Some(delta),
+				})
+				.collect(),
+			omitted_changed_paths: 3,
+			..Default::default()
+		};
+		let records_a = vec![("worker".to_owned(), make_changed(10))];
+		let records_b = vec![("worker".to_owned(), make_changed(20))];
+
+		let packet_a = assemble(&records_a, &[], &[]).expect("assemble packet a");
+		let packet_b = assemble(&records_b, &[], &[]).expect("assemble packet b");
+		assert!(
+			serde_json::to_vec(&packet_a.deliverable).unwrap().len() <= DELIVERABLE_BLOCK_BYTES
+		);
+		let paths = packet_a.deliverable["changed_paths"].as_array().unwrap();
+		assert!(!paths.is_empty() && paths.len() < 110);
+		assert_eq!(
+			packet_a.deliverable["omitted_counts"]["changed_paths"],
+			113 - paths.len()
 		);
 		assert_ne!(packet_a.digest, packet_b.digest);
 	}

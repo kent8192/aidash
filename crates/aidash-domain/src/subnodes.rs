@@ -519,4 +519,23 @@ mod tests {
 	) {
 		assert_eq!(creator_removed(catalog, subject), removed);
 	}
+
+	#[test]
+	fn the_creator_removal_reason_is_stored_in_snake_case() {
+		assert_eq!(
+			serde_json::to_value(EndReason::CreatorAgentRemoved).unwrap(),
+			serde_json::json!("creator_agent_removed")
+		);
+	}
+
+	#[test]
+	fn coordination_tools_do_not_need_explicit_allowance() {
+		assert_eq!(
+			member_fits(
+				&allowance(&["task_delegate", "subnode_message"], &[]),
+				&Allowance::default()
+			),
+			Ok(())
+		);
+	}
 }

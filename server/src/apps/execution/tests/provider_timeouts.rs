@@ -3,7 +3,7 @@ use super::provider_fixtures::{CompletionFixture, delayed_server};
 use aidash_server::{
 	Error, Result,
 	provider::{ModelRequest, ModelResponse},
-	registry::ModelConfig,
+	registry::{Entry, ModelConfig, validate},
 };
 use rstest::fixture;
 use serde_json::{Value, json};
@@ -87,6 +87,20 @@ async fn infer_after(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn provider_timeout_above_120_seconds_allows_a_508_second_response(
+	#[future] delayed_server: CompletionFixture,
+	shared_client: reqwest::Client,
+) {
+	let (response, elapsed) =
+		infer_after(delayed_server.await, Some(900), 508, shared_client).await;
+	let response = response.unwrap();
+	assert_eq!(response.text, "Completed");
+	assert_eq!((response.input_tokens, response.output_tokens), (12, 7));
+	assert_eq!(elapsed.as_secs(), 508);
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn provider_timeout_is_not_capped_by_the_900_second_default(
 	#[future] delayed_server: CompletionFixture,
 	shared_client: reqwest::Client,
@@ -95,6 +109,16 @@ async fn provider_timeout_is_not_capped_by_the_900_second_default(
 		infer_after(delayed_server.await, Some(1200), 1000, shared_client).await;
 	assert_eq!(response.unwrap().text, "Completed");
 	assert_eq!(elapsed.as_secs(), 1000);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn omitted_provider_timeout_allows_a_508_second_response(
+	#[future] delayed_server: CompletionFixture,
+	shared_client: reqwest::Client,
+) {
+	let (response, _) = infer_after(delayed_server.await, None, 508, shared_client).await;
+	assert_eq!(response.unwrap().text, "Completed");
 }
 
 #[rstest::rstest]
@@ -123,6 +147,48 @@ async fn omitted_provider_timeout_expires_at_900_seconds(
 		(899..=901).contains(&elapsed.as_secs()),
 		"elapsed: {elapsed:?}"
 	);
+}
+
+#[rstest::rstest]
+fn registry_validates_provider_timeout_values() {
+	let mut entry: Entry = serde_json::from_value(json!({
+		"id":"timeout-model", "version":"1.0.0", "kind":"model",
+		"name":{"en":"Timeout model"}, "description":{"en":"Test model"},
+		"config":model_config("https://openrouter.ai/api/v1")
+	}))
+	.unwrap();
+	validate(&entry).unwrap();
+	for timeout in [json!(1), json!(30), json!(900), json!(1200), Value::Null] {
+		entry.config["request_timeout_secs"] = timeout;
+		validate(&entry).unwrap();
+	}
+	for timeout in [
+		json!(0),
+		json!(-1),
+		json!(1.5),
+		json!("900"),
+		json!(u64::MAX),
+	] {
+		entry.config["request_timeout_secs"] = timeout.clone();
+		assert!(validate(&entry).is_err(), "accepted timeout: {timeout}");
+	}
+}
+
+#[rstest::rstest]
+fn legacy_and_null_timeouts_remain_optional_when_serialized() {
+	let mut value = model_config("https://openrouter.ai/api/v1");
+	for explicit_null in [false, true] {
+		if explicit_null {
+			value["request_timeout_secs"] = Value::Null;
+		}
+		let config: ModelConfig = serde_json::from_value(value.clone()).unwrap();
+		assert!(
+			serde_json::to_value(config)
+				.unwrap()
+				.get("request_timeout_secs")
+				.is_none()
+		);
+	}
 }
 
 #[rstest::rstest]

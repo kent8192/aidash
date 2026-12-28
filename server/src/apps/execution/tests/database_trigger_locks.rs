@@ -121,6 +121,89 @@ async fn blocked_by_insert(inserting: &mut native::Transaction, updater: i32) {
 
 #[rstest]
 #[tokio::test]
+async fn a_new_task_and_a_save_that_keeps_its_edges_take_no_hierarchy_key(
+	#[future] database: DatabaseFixture,
+) {
+	// Arrange
+	let database = database.await;
+	let (store, scope) = store(&database).await;
+	let thread = store
+		.create_thread(&scope, "alice", "Hierarchy")
+		.await
+		.unwrap();
+	let first = store
+		.create_task(&scope, thread.id, &task(), "deployment_administrator", None)
+		.await
+		.unwrap();
+	let mut tx = database.begin_in(&scope).await;
+	// Act: a new Task, then a save that rewrites every edge column unchanged.
+	insert_copy(&mut tx, first.id, None, &[first.id]).await;
+	let inserted = hierarchy_keys(&mut tx).await;
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(first.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("parent_id"),
+					reinhardt::query::Expr::col("parent_id"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("dependencies"),
+					reinhardt::query::Expr::col("dependencies"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("thread_id"),
+					reinhardt::query::Expr::col("thread_id"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("title"),
+					reinhardt::query::Expr::col("title"),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(first.id)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	let unchanged = hierarchy_keys(&mut tx).await;
+	let second = store
+		.create_task(&scope, thread.id, &task(), "deployment_administrator", None)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(first.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("dependencies"),
+					reinhardt::query::Expr::cust(format!("ARRAY['{}']::uuid[]", second.id)),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(first.id)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	let changed = hierarchy_keys(&mut tx).await;
+	// Assert
+	assert_eq!(inserted, 0, "a parentless INSERT takes no hierarchy key");
+	assert_eq!(unchanged, 0, "an unchanged edge takes no hierarchy key");
+	assert_eq!(changed, 1, "a changed edge takes its Thread's key");
+	tx.rollback().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn hierarchy_keys_of_two_threads_do_not_wait_for_each_other(
 	#[future] database: DatabaseFixture,
 ) {
@@ -171,6 +254,50 @@ async fn hierarchy_keys_of_two_threads_do_not_wait_for_each_other(
 	// Assert: the second did not wait for the first's key.
 	second.commit().await.unwrap();
 	first.commit().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_edge_to_an_uncommitted_task_is_refused(#[future] database: DatabaseFixture) {
+	// Arrange: X committed; an uncommitted N depends on X.
+	let database = database.await;
+	let (store, scope) = store(&database).await;
+	let thread = store.create_thread(&scope, "alice", "Cycle").await.unwrap();
+	let x = store
+		.create_task(&scope, thread.id, &task(), "deployment_administrator", None)
+		.await
+		.unwrap();
+	let mut inserting = database.begin_in(&scope).await;
+	let n = insert_copy(&mut inserting, x.id, None, &[x.id]).await;
+	// Act: X starts to depend on N while N is uncommitted.
+	let mut updating = database.begin_in(&scope).await;
+	let edge = tokio::time::timeout(
+		Duration::from_secs(5),
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *updating,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(x.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						reinhardt::query::Alias::new("dependencies"),
+						reinhardt::query::Expr::cust(format!("ARRAY['{n}']::uuid[]")),
+					)
+					.and_where(
+						reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(x.id)),
+					);
+			},
+		),
+	)
+	.await
+	.expect("an edge to an uncommitted row does not wait");
+	// Assert: the foreign key does not see N, so no cycle can form.
+	let error = edge.expect_err("the edge must be refused");
+	assert!(error.to_string().contains("foreign key"), "{error}");
+	updating.rollback().await.unwrap();
+	inserting.commit().await.unwrap();
 }
 
 /// T1 adds P -> N -> D in one INSERT while T2 adds D -> P. Neither sees the

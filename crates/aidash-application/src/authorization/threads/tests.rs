@@ -193,6 +193,24 @@ impl RunInteractionScope for Scope {
 	}
 }
 #[rstest]
+#[case::ordinary(false, true)]
+#[case::inherited(true, false)]
+#[tokio::test]
+async fn thread_resource_retains_stored_owner_context_and_lock_mode(
+	mut scope: Scope,
+	#[case] inherited: bool,
+	#[case] lock: bool,
+) {
+	scope.inherited = inherited;
+	let id = Uuid::from_u128(1);
+	let resource = resource(&mut scope, id).await.unwrap();
+	assert_eq!(
+		resource.attributes,
+		json!({"owner":"stored-owner","thread_id":id,"created_by":"lease-default"})
+	);
+	assert_eq!(scope.owner_lookups, vec![(id, lock)]);
+}
+#[rstest]
 #[case::different(json!({"thread_id":Uuid::from_u128(2)}))]
 #[case::missing(json!({}))]
 #[case::malformed(json!({"thread_id":1}))]
@@ -230,6 +248,16 @@ async fn inherited_resource_reaches_only_what_a_read_recheck_opened_and_takes_no
 }
 #[rstest]
 #[tokio::test]
+async fn missing_thread_resource_is_a_denial(mut scope: Scope) {
+	scope.owner = None;
+	assert!(matches!(
+		resource(&mut scope, Uuid::from_u128(1)).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+	assert_eq!(scope.calls, vec!["owner"]);
+}
+#[rstest]
+#[tokio::test]
 async fn missing_ownership_overrides_allow_and_keeps_the_unavailable_audit(mut scope: Scope) {
 	scope.owner = None;
 	assert!(
@@ -245,6 +273,26 @@ async fn missing_ownership_overrides_allow_and_keeps_the_unavailable_audit(mut s
 	assert_eq!(decision.revision, 31);
 	assert_eq!(decision.matched_policies, vec!["read"]);
 	assert!(!decision.allowed);
+}
+#[rstest]
+#[tokio::test]
+async fn ownership_decision_uses_locked_identity_without_context_attribute_defaults(
+	mut scope: Scope,
+) {
+	assert!(
+		allowed(&mut scope, Uuid::from_u128(1), "thread.read")
+			.await
+			.unwrap()
+	);
+	let (input, decision) = &scope.records[0];
+	assert_eq!(input.subject, "reader");
+	assert_eq!(input.environment, json!({"transport":"worker"}));
+	assert_eq!(
+		input.resource.attributes,
+		json!({"owner":"stored-owner","thread_id":Uuid::from_u128(1)})
+	);
+	assert!(decision.allowed);
+	assert_eq!(decision.revision, 31);
 }
 #[rstest]
 #[tokio::test]
@@ -307,6 +355,31 @@ async fn selected_missing_thread_records_unavailability_without_disclosing_rows(
 	assert_eq!(scope.records[0].0.resource.attributes, json!({}));
 }
 #[rstest]
+#[tokio::test]
+async fn thread_requirement_keeps_the_public_denial_after_auditing(mut scope: Scope) {
+	assert!(matches!(
+		require(&mut scope, Uuid::from_u128(4), "thread.read").await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+	assert_eq!(scope.calls, vec!["owner", "audit"]);
+	assert!(!scope.records[0].1.allowed);
+}
+#[rstest]
+#[tokio::test]
+async fn interaction_sets_saved_thread_context_before_read_policy_and_run_provenance(
+	mut scope: Scope,
+) {
+	let result = run_for_interaction(&mut scope, Uuid::from_u128(9))
+		.await
+		.unwrap();
+	assert_eq!(result.id, Uuid::from_u128(9));
+	assert_eq!(
+		scope.calls,
+		vec!["run", "owner", "context", "require", "run_visible"]
+	);
+	assert_eq!(scope.context["owner"], "stored-owner");
+}
+#[rstest]
 #[case::run(0,vec!["run"])]
 #[case::thread(1,vec!["run","owner"])]
 #[case::read_policy(2,vec!["run","owner","context","require"])]
@@ -354,6 +427,87 @@ async fn an_admitted_run_whose_chain_no_longer_reads_is_refused(mut scope: Scope
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert_eq!(scope.calls, vec!["run", "admitted", "run_visible"]);
+}
+#[rstest]
+#[tokio::test]
+async fn a_run_without_an_admission_keeps_the_thread_interaction(mut scope: Scope) {
+	let result = run_for_action(&mut scope, Uuid::from_u128(9))
+		.await
+		.unwrap();
+	assert_eq!(result.id, Uuid::from_u128(9));
+	assert_eq!(
+		scope.calls,
+		vec![
+			"run",
+			"admitted",
+			"owner",
+			"context",
+			"require",
+			"run_visible"
+		]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn an_unknown_run_is_refused_before_any_admission_lookup(mut scope: Scope) {
+	scope.run = None;
+	assert!(matches!(
+		run_for_action(&mut scope, Uuid::from_u128(9)).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+	assert_eq!(scope.calls, vec!["run"]);
+}
+#[rstest]
+#[case::owner("owner")]
+#[case::audit("audit")]
+#[tokio::test]
+async fn ownership_errors_keep_their_opaque_identity(mut scope: Scope, #[case] fail: &'static str) {
+	scope.fail = Some(fail);
+	let Error::Port(error) = allowed(&mut scope, Uuid::from_u128(1), "thread.read")
+		.await
+		.unwrap_err()
+	else {
+		panic!("expected opaque adapter error");
+	};
+	assert!(error.is::<std::io::Error>());
+	assert_eq!(scope.calls.last().unwrap(), fail);
+}
+#[rstest]
+#[case::run("run")]
+#[case::owner("owner")]
+#[case::require("require")]
+#[case::provenance("run_visible")]
+#[tokio::test]
+async fn interaction_errors_keep_their_opaque_identity(
+	mut scope: Scope,
+	#[case] fail: &'static str,
+) {
+	scope.fail = Some(fail);
+	let Error::Port(error) = run_for_interaction(&mut scope, Uuid::from_u128(9))
+		.await
+		.unwrap_err()
+	else {
+		panic!("expected opaque adapter error");
+	};
+	assert!(error.is::<std::io::Error>());
+	assert_eq!(scope.calls.last().unwrap(), fail);
+}
+
+#[test]
+fn a_subnode_creator_reaches_its_own_and_the_subnode_threads_but_reads_only_the_latter() {
+	let own = Uuid::new_v4();
+	let subnode = Uuid::new_v4();
+	let other = Uuid::new_v4();
+	let context = json!({"thread_id":own,"subnode_read_threads":[subnode]});
+	assert!(super::thread_reachable(&context, own));
+	assert!(super::thread_reachable(&context, subnode));
+	assert!(!super::thread_reachable(&context, other));
+	assert!(!super::subnode_read_thread(&context, own));
+	assert!(super::subnode_read_thread(&context, subnode));
+	assert!(!super::subnode_read_thread(
+		&json!({"thread_id":own}),
+		subnode
+	));
 }
 
 fn bundle(policies: Value) -> aidash_domain::policy::PolicyBundle {
@@ -407,6 +561,30 @@ fn duty_policy(effect: &str, duty: Uuid) -> Value {
 
 #[rstest]
 #[tokio::test]
+async fn a_duty_thread_carries_its_duty_and_other_threads_carry_none(mut scope: Scope) {
+	let (duty_thread, duty) = (Uuid::from_u128(1), Uuid::from_u128(70));
+	scope.duties.insert(duty_thread, duty);
+	let read = resource(&mut scope, duty_thread).await.unwrap();
+	assert_eq!(
+		read.attributes,
+		json!({"owner":"stored-owner","thread_id":duty_thread,"duty_id":duty,"created_by":"lease-default"})
+	);
+	// The lease context of a Run in a Duty's Thread never lends that Duty to
+	// another Thread the Run reads.
+	scope.context = json!({"thread_id":duty_thread,"duty_id":duty});
+	let other = resource(&mut scope, Uuid::from_u128(2)).await.unwrap();
+	assert_eq!(
+		other.attributes,
+		json!({"owner":"stored-owner","thread_id":Uuid::from_u128(2)})
+	);
+	assert_eq!(
+		super::attributes(Uuid::from_u128(2), &ThreadOwner::person("someone")),
+		json!({"owner":"someone","thread_id":Uuid::from_u128(2)})
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_duty_condition_answers_the_same_on_a_read_a_list_and_events(mut scope: Scope) {
 	// Arrange: Threads 1 and 3 are Duty 70's and Duty 71's own Threads; the
 	// policy admits Duty 70 only.
@@ -447,6 +625,23 @@ async fn a_duty_condition_answers_the_same_on_a_read_a_list_and_events(mut scope
 			"{input:?}"
 		);
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_policy_denying_a_duty_thread_stops_its_node_administrator(mut scope: Scope) {
+	// Arrange: the reader administers the Node; a policy denies Duty 70's Thread.
+	let (thread, duty) = (Uuid::from_u128(4), Uuid::from_u128(70));
+	scope.duties.insert(thread, duty);
+	let administer = json!({"id":"administer","effect":"allow","subjects":{"ids":["reader"]},
+		"actions":["node.administer"],"resources":{"kinds":["node"],"ids":["home-node"]}});
+	scope.snapshot.bundle = bundle(json!([administer.clone()]));
+	assert!(allowed(&mut scope, thread, "thread.read").await.unwrap());
+	// Act + Assert: the Duty-wide deny wins over the Node, on a read and in a list.
+	scope.snapshot.bundle = bundle(json!([administer, duty_policy("deny", duty)]));
+	assert!(!allowed(&mut scope, thread, "thread.read").await.unwrap());
+	scope.rows = vec![(thread, "stored-owner".into())];
+	assert!(visible(&mut scope, "thread.read").await.unwrap().is_empty());
 }
 
 #[rstest]

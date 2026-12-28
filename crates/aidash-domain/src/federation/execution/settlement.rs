@@ -482,6 +482,19 @@ mod tests {
 	}
 
 	#[test]
+	fn a_saved_completion_without_abandonment_keeps_its_exact_shape() {
+		let raw = finalizing_run("Done.", vec![]);
+		let complete = |data: &Value| allows(&raw, &[], "run_message_complete", data);
+		assert!(complete(&completion("Done.", None)));
+		// An invented abandonment is refused when none was saved.
+		assert!(!complete(&completion(
+			"Done.",
+			Some(vec![Uuid::from_u128(5)])
+		)));
+		assert!(!complete(&completion("Done.", Some(vec![]))));
+	}
+
+	#[test]
 	fn a_saved_completion_with_abandonment_accepts_exactly_its_list_and_answer() {
 		let saved = vec![task(5), task(6)];
 		let raw = finalizing_run("Done.", saved.clone());
@@ -515,6 +528,15 @@ mod tests {
 		)));
 	}
 
+	#[test]
+	fn an_empty_saved_list_leaves_the_state_bytes_unchanged() {
+		let raw = finalizing_run("Done.", vec![]);
+		assert!(!raw.pending.to_string().contains("abandoning"));
+		let raw = finalizing_run("Done.", vec![task(5)]);
+		assert!(raw.pending.to_string().contains("abandoning"));
+		assert_eq!(raw.pending["requires"], json!(["unassigned_abandonment"]));
+	}
+
 	fn sample_settlement(
 		task_id: Uuid,
 		run_id: Uuid,
@@ -536,6 +558,18 @@ mod tests {
 			"2030-01-01T00:00:00Z".parse().unwrap(),
 		)
 		.unwrap()
+	}
+
+	#[rstest::rstest]
+	#[case::before_v3(json!({"protocol":2}), SettlementVersion::HomeOnly)]
+	#[case::same(json!({"protocol":2,"settlement_version":3}), SettlementVersion::Frozen)]
+	#[case::newer(json!({"protocol":2,"settlement_version":4}), SettlementVersion::Frozen)]
+	#[case::unreadable(json!({"protocol":2,"settlement_version":"3"}), SettlementVersion::HomeOnly)]
+	fn a_home_gets_the_frozen_settlement_only_when_it_advertised_it(
+		#[case] capability: Value,
+		#[case] expected: SettlementVersion,
+	) {
+		assert_eq!(SettlementVersion::advertised(&capability), expected);
 	}
 
 	#[test]

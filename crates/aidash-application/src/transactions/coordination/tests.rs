@@ -563,6 +563,27 @@ async fn authority_denial_prevents_participant_io(manifest: Manifest) {
 }
 
 #[rstest]
+#[case::before_settlement("coordinator.vote.before")]
+#[case::during_settlement("settle:RESERVED")]
+#[tokio::test]
+async fn failed_settlement_cannot_acknowledge_the_vote(manifest: Manifest, #[case] failure: &str) {
+	let adapter = Adapter::new(&manifest);
+	adapter.state.lock().unwrap().fail_event = Some(failure.into());
+	assert!(
+		matches!(crate::OutsideTx::test_root(async |outside| adapter.coordinator().advance(outside, manifest.id).await).await, Err(Error::Internal(message)) if message == failure)
+	);
+	assert_eq!(
+		adapter.state.lock().unwrap().votes[0].phase.as_str(),
+		"PENDING"
+	);
+	let log = adapter.log();
+	assert_eq!(
+		&log[log.len() - 2..],
+		&["connection.release", "lease.release"]
+	);
+}
+
+#[rstest]
 #[case::manifest("manifest", "participant acknowledged another manifest")]
 #[case::phase("phase", "participant returned an unexpected phase")]
 #[tokio::test]
@@ -664,6 +685,42 @@ async fn deadline_cannot_replace_a_durable_commit(
 
 #[rstest]
 #[tokio::test]
+async fn completed_transaction_does_not_touch_or_contact_participants(manifest: Manifest) {
+	let adapter = Adapter::new(&manifest);
+	adapter.state.lock().unwrap().status.complete = true;
+	crate::OutsideTx::test_root(async |outside| {
+		adapter.coordinator().advance(outside, manifest.id).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		adapter.log(),
+		vec![
+			"lease.acquire".into(),
+			format!("status:{}", manifest.id),
+			"lease.release".into()
+		]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn lease_release_failure_takes_priority_over_advance_failure(manifest: Manifest) {
+	let adapter = Adapter::new(&manifest);
+	adapter.state.lock().unwrap().fail_event = Some("lease.release".into());
+	let error = crate::OutsideTx::test_root(async |outside| {
+		adapter
+			.coordinator()
+			.advance(outside, Uuid::from_u128(99))
+			.await
+	})
+	.await
+	.unwrap_err();
+	assert!(matches!(error, Error::Internal(message) if message == "lease.release"));
+}
+
+#[rstest]
+#[tokio::test]
 async fn cancelling_peer_io_drops_connection_before_recovery_lease(manifest: Manifest) {
 	let adapter = Adapter::new(&manifest);
 	adapter.state.lock().unwrap().pause = true;
@@ -678,6 +735,28 @@ async fn cancelling_peer_io_drops_connection_before_recovery_lease(manifest: Man
 	let log = adapter.log();
 	assert_eq!(&log[log.len() - 2..], &["connection.drop", "lease.drop"]);
 	assert_eq!(adapter.state.lock().unwrap().status.decision, None);
+}
+
+#[rstest]
+#[tokio::test]
+async fn recovery_keeps_the_batch_alive_and_continues_after_a_failed_id(manifest: Manifest) {
+	let adapter = Adapter::new(&manifest);
+	crate::OutsideTx::test_root(async |outside| {
+		adapter.coordinator().recover_kind(outside, false).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		adapter.state.lock().unwrap().votes[0].phase.as_str(),
+		"RESERVED"
+	);
+	let log = adapter.log();
+	assert_eq!(log.first().map(String::as_str), Some("batch:false"));
+	assert_eq!(log.last().map(String::as_str), Some("batch.drop"));
+	assert_eq!(
+		log.iter().filter(|event| *event == "lease.release").count(),
+		2
+	);
 }
 
 #[rstest]
@@ -703,6 +782,32 @@ async fn decision_lookup_validates_the_same_manifest_for_local_and_remote_source
 		matches!(crate::OutsideTx::test_root(async |outside| adapter.coordinator().decision(outside, &share).await).await, Err(Error::Conflict(message)) if message == "coordinator decision does not match participant manifest")
 	);
 	assert_eq!(adapter.log().contains(&"remote.decision".into()), remote);
+}
+
+/// A participant's decision proof is the decision bound to the digest; the
+/// remote coordinator is asked with the participant's own share.
+#[rstest]
+#[tokio::test]
+async fn a_remote_decision_proof_is_a_decision_for_the_participants_share(mut manifest: Manifest) {
+	manifest.coordinator = PEER.into();
+	let adapter = Adapter::new(&manifest);
+	adapter.state.lock().unwrap().status.decision = Some("COMMIT".into());
+	let share = manifest.share(SEED, HOME).unwrap();
+	let proof: Decision = crate::OutsideTx::test_root(async |outside| {
+		adapter.coordinator().decision(outside, &share).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		proof,
+		Decision {
+			id: manifest.id,
+			digest: manifest.sealed_digest(SEED).unwrap(),
+			decision: Some("COMMIT".into()),
+			visible: false,
+		}
+	);
+	assert_eq!(adapter.state.lock().unwrap().asked, [share]);
 }
 
 /// A decision bound to another digest, such as one sealed with another

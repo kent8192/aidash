@@ -11005,9 +11005,27 @@ mod tests {
 		topology::{
 			self,
 			team::can_enqueue,
-			work_queue::{QueueItemStatus, execution::ItemParticipantKind},
+			work_queue::{
+				QueueItemStatus,
+				execution::{ItemParticipantKind, PinnedRevision},
+			},
 		},
 	};
+	use metrics_exporter_prometheus::PrometheusBuilder;
+
+	#[test]
+	fn replacement_separates_prior_feedback_from_current_evidence() {
+		let feedback = "You already read the image. Use the previous reading.";
+		let first = participant_request("Read once.".into(), feedback, false);
+		assert_eq!(first, format!("Read once.\n\nIncoming Work:\n{feedback}"));
+
+		let next = participant_request("Read once.".into(), feedback, true);
+		assert!(next.starts_with(&first));
+		assert!(next.ends_with("External effects of the previous Run already happened."));
+		assert!(next.contains("new Run"));
+		assert!(next.contains("A required read counts"));
+		assert!(next.contains("item limits"));
+	}
 
 	#[test]
 	fn an_ask_and_its_files_reach_an_external_agent_seat_under_the_hosts_request_key() {
@@ -11222,6 +11240,88 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn repeated_page_names_are_independent_across_cards() {
+		let first = Uuid::from_u128(1);
+		let second = Uuid::from_u128(2);
+		assert_eq!(
+			item_completion_key(first, 1),
+			format!("wq-item-complete:{first}:1")
+		);
+		assert_ne!(
+			item_completion_key(first, 1),
+			item_completion_key(second, 1)
+		);
+		assert_ne!(item_completion_key(first, 1), item_completion_key(first, 2));
+		let notice = |card, kind| item_notice_key(card, "pages", "page-1", kind, 0);
+		for kind in ["wq-item-fail", "queue", "queue-wave", "queue-cancel"] {
+			assert!(notice(first, kind).starts_with(aidash_domain::run_input::TEAM_NOTICE_PREFIX));
+			assert_eq!(
+				notice(first, kind),
+				format!("team-notice:{kind}:{first}:pages:page-1:0")
+			);
+			assert_ne!(notice(first, kind), notice(second, kind));
+		}
+		assert_ne!(notice(first, "queue"), notice(first, "queue-wave"));
+		assert_ne!(
+			notice(first, "queue"),
+			item_notice_key(first, "pages", "page-1", "queue", 1)
+		);
+	}
+
+	#[test]
+	fn candidates_share_the_file_name_and_drop_the_work_prefix() {
+		let paths = [
+			"work/threads/b/ocr_manifest.json",
+			"threads/a/ocr_manifest.json",
+			"work/threads/a/other.json",
+			"work/threads/b/ocr_manifest.json",
+		];
+		assert_eq!(
+			did_you_mean(paths.into_iter(), |n| n == "ocr_manifest.json"),
+			" Did you mean \"threads/a/ocr_manifest.json\", \"threads/b/ocr_manifest.json\"?"
+		);
+		assert_eq!(did_you_mean(paths.into_iter(), |n| n == "none"), "");
+		let name = compile_glob("**/*.json").unwrap();
+		assert_eq!(
+			candidate_paths(paths.into_iter(), |n| name.is_match(n)).len(),
+			3
+		);
+		let many: Vec<String> = (0..9).map(|i| format!("work/t{i}/m.json")).collect();
+		let found = candidate_paths(many.iter().map(String::as_str), |n| n == "m.json");
+		assert_eq!(found.len(), CANDIDATE_LIMIT);
+		assert_eq!(found[0], "t0/m.json");
+	}
+
+	/// A Feeder's own Layer lists `threads/…`; a Space Base may hold `work/…`.
+	#[test]
+	fn a_glob_makes_one_item_per_file_from_either_listing() {
+		let ids = |paths: &[&str], pattern: &str| {
+			glob_items(pattern, || paths.iter().copied())
+				.map(|items| items.into_iter().map(|i| i.instruction).collect::<Vec<_>>())
+				.map_err(|error| error.words())
+		};
+		let layer = ids(
+			&["shared/b.md", "shared/a.md", "notes.txt"],
+			"/work/shared/*.md",
+		);
+		assert_eq!(
+			layer,
+			ids(&["work/shared/a.md", "work/shared/b.md"], "shared/*.md")
+		);
+		assert_eq!(layer.unwrap().len(), 2);
+		let missing = ids(&["shared/a.md"], "threads/x/*.md").unwrap_err();
+		assert!(missing.contains("shared/a.md"), "{missing}");
+	}
+
+	#[test]
+	fn a_named_source_is_refused_unless_it_was_read_beforehand() {
+		let input = json!({"source": {"manifest_path": "shared/items.json"}});
+		assert!(parse_enqueue_specs(&input, None).is_err());
+		let read = manifest_items(br#"{"items":["Read page one."]}"#).unwrap();
+		assert_eq!(parse_enqueue_specs(&input, Some(read)).unwrap().len(), 1);
+	}
+
 	fn queued_doc() -> Topology {
 		let raw = json!({
 			"participants": [
@@ -11344,6 +11444,43 @@ mod tests {
 			))],
 			evidence_requirements: vec![],
 			completion_criteria: Some("Verified markdown deliverable".into()),
+		}
+	}
+
+	#[test]
+	fn legacy_items_recover_only_an_unambiguous_saved_receiver() {
+		let mut runtime = teams::Runtime::default();
+		sync_queues(&queued_doc(), &limits(Some(1)), &mut runtime).unwrap();
+		let q = runtime.queues.get_mut("sections").unwrap();
+		q.state
+			.enqueue_wave("worker", None, vec![spec("first"), spec("second")])
+			.unwrap();
+		assert_eq!(q.state.next_dispatch_batch(admit()), ["first"]);
+		let child = Uuid::new_v4();
+		q.state.bind_child_task("first", child, None);
+		let mut wire = serde_json::to_value(runtime).unwrap();
+		let item = wire["queues"]["sections"]["state"]["items"]["first"]
+			.as_object_mut()
+			.unwrap();
+		item.remove("entry");
+		item.remove("entries");
+		let restored: teams::Runtime = serde_json::from_value(wire.clone()).unwrap();
+		let items = &restored.queues["sections"].state.items;
+		assert_eq!(items["first"].entry, "worker");
+		assert_eq!(items["first"].child_task_id, Some(child));
+		assert_eq!(items["second"].entry, "worker");
+		let saved = serde_json::to_value(restored).unwrap();
+		assert_eq!(
+			saved["queues"]["sections"]["state"]["items"]["first"]["entry"],
+			"worker"
+		);
+
+		for entries in [
+			serde_json::json!([]),
+			serde_json::json!(["worker", "another"]),
+		] {
+			wire["queues"]["sections"]["slot"]["entries"] = entries;
+			assert!(serde_json::from_value::<teams::Runtime>(wire.clone()).is_err());
 		}
 	}
 
@@ -11715,6 +11852,37 @@ mod tests {
 	}
 
 	#[test]
+	fn prometheus_metrics_emit_queue_gauges_and_counters() {
+		let recorder = PrometheusBuilder::new().build_recorder();
+		let handle = recorder.handle();
+		metrics::with_local_recorder(&recorder, || {
+			let doc = queued_doc();
+			let caps = limits(Some(2));
+			let mut runtime = teams::Runtime::default();
+			sync_queues(&doc, &caps, &mut runtime).unwrap();
+			let q = runtime.queues.get_mut("sections").unwrap();
+			q.state
+				.enqueue_wave("worker", None, vec![spec("m1")])
+				.unwrap();
+			let _ = q.state.next_dispatch_batch(admit());
+			q.on_item_settled(
+				"m1",
+				ItemOutcome::TransientFailure {
+					error: "429 Too Many Requests".into(),
+				},
+				t0(),
+			);
+		});
+		let rendered = handle.render();
+		assert!(rendered.contains("aidash_work_queue_runnable_items{queue=\"sections\"}"));
+		assert!(rendered.contains("aidash_work_queue_active_concurrency{queue=\"sections\"}"));
+		assert!(
+			rendered
+				.contains("aidash_work_queue_items_total{queue=\"sections\",status=\"retried\"}")
+		);
+	}
+
+	#[test]
 	fn classification_reads_the_structured_outcome_not_the_prose() {
 		// A met item whose text talks about rate limits is a success.
 		let met = Completion::new(
@@ -11989,6 +12157,43 @@ mod tests {
 		assert_eq!(q.settled_trees.len(), 3);
 	}
 
+	#[test]
+	fn settling_items_never_moves_the_concurrency_limit() {
+		let mut runtime = teams::Runtime::default();
+		sync_queues(&queued_doc(), &limits(None), &mut runtime).unwrap();
+		let q = runtime.queues.get_mut("sections").unwrap();
+		let specs: Vec<_> = ["a", "b", "c", "d"].iter().map(|id| spec(id)).collect();
+		q.state.enqueue_wave("worker", None, specs).unwrap();
+		assert_eq!(q.state.next_dispatch_batch(admit()).len(), 4);
+		let before = q.state.scaler.clone();
+		for (id, outcome) in [
+			(
+				"a",
+				ItemOutcome::Completed {
+					summary: None,
+					fold_conflict: None,
+					acp: None,
+				},
+			),
+			(
+				"b",
+				ItemOutcome::LogicalFailure {
+					error: "bad input".into(),
+				},
+			),
+			(
+				"c",
+				ItemOutcome::TransientFailure {
+					error: "429 Too Many Requests".into(),
+				},
+			),
+		] {
+			q.on_item_settled(id, outcome, t0());
+			assert_eq!(q.state.scaler, before);
+		}
+		assert_eq!(q.state.scaler.current_limit, 4);
+	}
+
 	fn multi_member_queue_doc() -> Topology {
 		let raw = json!({
 			"participants": [
@@ -12092,6 +12297,107 @@ mod tests {
 			status_without_host_return(&exec, "reviewer"),
 			Some(ItemParticipantStatus::Completed)
 		);
+	}
+
+	#[test]
+	fn item_execution_round_trips_and_projects_manifest_history_and_participants() {
+		let doc = multi_member_queue_doc();
+		let mut runtime = teams::Runtime::default();
+		sync_queues(&doc, &limits(Some(2)), &mut runtime).unwrap();
+		let entries: BTreeSet<String> = ["reader".into(), "planner".into()].into_iter().collect();
+		let q = runtime.queues.get_mut("pages").unwrap();
+		let (wave_id, added) = q
+			.state
+			.enqueue_entries(entries.clone(), Some("BatchA".into()), vec![spec("p1")])
+			.unwrap();
+		q.wave_waiters.insert(wave_id, Some("feeder".into()));
+
+		let mut exec = ItemExecution::new("p1", entries);
+		fixtures::start(
+			&mut exec,
+			PinnedRevision {
+				revision: 3,
+				..fixtures::pin(&doc)
+			},
+		);
+		exec.phase = ItemPhase::Running;
+		let reader_task = Uuid::new_v4();
+		exec.participants.insert(
+			"reader".into(),
+			ItemParticipant {
+				name: "reader".into(),
+				kind: ItemParticipantKind::Agent,
+				task: reader_task,
+				run: Some(Uuid::new_v4()),
+				status: ItemParticipantStatus::Working,
+				attempts: 1,
+				wait_reason: Some("Waiting for answer from reviewer".into()),
+				role_prompt: None,
+				external_agent: None,
+			},
+		);
+		exec.push_event(
+			"ask",
+			Some("reader".into()),
+			Some("reviewer".into()),
+			Some("internal_review".into()),
+			Some(1),
+			Some("req-1".into()),
+			Some("Verify totals".into()),
+		);
+		q.executions.insert(added[0].clone(), exec);
+
+		let roundtrip: teams::Runtime =
+			serde_json::from_value(serde_json::to_value(&runtime).unwrap()).unwrap();
+		assert_eq!(
+			participant_for_task(&roundtrip, reader_task).as_deref(),
+			Some("reader")
+		);
+		assert_eq!(
+			participant_location(&roundtrip, reader_task),
+			Some(("pages".into(), "p1".into(), "reader".into()))
+		);
+		let summary = roundtrip.queues["pages"].summary();
+		assert_eq!(summary.items.len(), 1);
+		let item = &summary.items[0];
+		assert_eq!(item.wave_name.as_deref(), Some("BatchA"));
+		assert_eq!(item.revision, Some(3));
+		assert!(item.topology.is_some());
+		assert_eq!(item.participants.len(), 1);
+		assert_eq!(item.participants[0].id, "reader");
+		assert_eq!(item.participants[0].status, "running");
+		assert_eq!(
+			item.wait_reason.as_deref(),
+			Some("Waiting for answer from reviewer")
+		);
+		assert_eq!(item.history.len(), 1);
+		assert_eq!(item.history[0].operation, "ask");
+		assert_eq!(item.history[0].reason, None);
+		assert_eq!(item.history[0].request_id.as_deref(), Some("req-1"));
+	}
+
+	#[test]
+	fn same_name_waves_keep_unique_wave_ids_and_per_wave_waiters() {
+		let doc = multi_member_queue_doc();
+		let mut runtime = teams::Runtime::default();
+		sync_queues(&doc, &limits(Some(2)), &mut runtime).unwrap();
+		let entries: BTreeSet<String> = ["reader".into()].into_iter().collect();
+		let q = runtime.queues.get_mut("pages").unwrap();
+
+		let (w1, _) = q
+			.state
+			.enqueue_entries(entries.clone(), Some("SharedName".into()), vec![spec("a1")])
+			.unwrap();
+		q.wave_waiters.insert(w1.clone(), Some("feeder".into()));
+		let (w2, _) = q
+			.state
+			.enqueue_entries(entries, Some("SharedName".into()), vec![spec("b1")])
+			.unwrap();
+		q.wave_waiters.insert(w2.clone(), None);
+
+		assert_ne!(w1, w2);
+		assert_eq!(q.wave_waiters[&w1].as_deref(), Some("feeder"));
+		assert_eq!(q.wave_waiters[&w2], None);
 	}
 
 	#[test]
@@ -12355,6 +12661,137 @@ mod tests {
 	}
 
 	#[test]
+	fn mixed_pass_records_one_direction_per_thread_destination() {
+		let mut doc = queued_doc();
+		doc.threads[0]
+			.pass
+			.push(["worker".into(), "collector".into()]);
+		let mut exec =
+			ItemExecutionProgress::from_execution(&ItemExecution::new("item", BTreeSet::new()));
+		let destinations = BTreeMap::from([(
+			"dispatch".into(),
+			BTreeSet::from(["lead".into(), "collector".into()]),
+		)]);
+		record_pass_routes(&mut exec, &doc, "worker", &destinations).unwrap();
+		let routes: Vec<_> = exec
+			.history
+			.iter()
+			.map(|e| (e.thread.as_deref(), e.to.as_deref(), e.operation.as_str()))
+			.collect();
+		assert_eq!(
+			routes,
+			vec![
+				(Some("dispatch"), Some("collector"), "pass"),
+				(Some("dispatch"), Some("lead"), "back_pass")
+			]
+		);
+	}
+	#[test]
+	fn pass_instruction_matches_the_receiving_participants_back_pass() {
+		let ordinary = pass_instruction(&multi_member_queue_doc(), "reader");
+		assert!(ordinary.contains("the loop argument does not apply"));
+
+		let mut doc = queued_doc();
+		assert_eq!(pass_instruction(&doc, "worker"), ordinary);
+		doc.threads[0].back[0].control = Some(topology::LoopControl::BreakContinue);
+		doc.exit_points.push("worker".into());
+		assert_eq!(pass_instruction(&doc, "lead"), ordinary);
+		let closer = pass_instruction(&doc, "worker");
+		assert!(closer.contains("continue or break"));
+		assert!(!closer.contains("the loop argument does not apply"));
+	}
+
+	#[test]
+	fn missing_loop_choice_for_participant_detects_break_continue_only_when_needed() {
+		let mut doc = queued_doc();
+		doc.threads[0].back[0].control = Some(topology::LoopControl::BreakContinue);
+		doc.exit_points.push("worker".into());
+		let mut exec = ItemExecution::new("item-1", BTreeSet::from(["worker".to_owned()]));
+		exec.phase = ItemPhase::Running;
+		exec.work
+			.start_item(&doc, &BTreeSet::from(["worker".to_owned()]), "Check draft")
+			.unwrap();
+
+		let reason = missing_loop_choice_for_participant(&exec, &doc, "worker", 1)
+			.expect("loop choice should be required before finalizing");
+		assert!(reason.contains("loop"));
+
+		exec.work
+			.pass(&doc, "worker", "Done", Some(LoopChoice::Break), 1)
+			.unwrap();
+		assert!(missing_loop_choice_for_participant(&exec, &doc, "worker", 1).is_none());
+	}
+
+	#[test]
+	fn journal_outcome_conversion_preserves_all_variants() {
+		let profile = ExternalAcpProfileKey::new(
+			"acme",
+			"alice",
+			aidash_domain::external_agent::Harness::ClaudeCode,
+		)
+		.unwrap();
+		assert!(matches!(
+			JournalOutcome::from(ItemOutcome::Completed {
+				summary: Some("ok".into()),
+				fold_conflict: Some("conflict".into()),
+				acp: None,
+			}),
+			JournalOutcome::Conflict(detail) if detail == "conflict"
+		));
+		assert!(matches!(
+			JournalOutcome::from(ItemOutcome::Completed {
+				summary: Some("ok".into()),
+				fold_conflict: None,
+				acp: None,
+			}),
+			JournalOutcome::Completed { summary: Some(s), acp: None } if s == "ok"
+		));
+		assert!(matches!(
+			JournalOutcome::from(ItemOutcome::TransientFailure {
+				error: "pod lost".into(),
+			}),
+			JournalOutcome::Retry(err) if err == "pod lost"
+		));
+		assert!(matches!(
+			JournalOutcome::from(ItemOutcome::LogicalFailure {
+				error: "bad input".into(),
+			}),
+			JournalOutcome::Failed(err) if err == "bad input"
+		));
+		assert!(matches!(
+			JournalOutcome::from(ItemOutcome::AcpSignInRequired {
+				profile: profile.clone(),
+				credential_generation: 3,
+			}),
+			JournalOutcome::SignIn { request_id, .. } if request_id == "gen:3"
+		));
+		assert!(matches!(
+			JournalOutcome::from(ItemOutcome::AcpApiKeyRequired {
+				profile: profile.clone(),
+				reason: "missing".into(),
+			}),
+			JournalOutcome::Retry(err) if err == "missing"
+		));
+		assert!(matches!(
+			JournalOutcome::from(ItemOutcome::AcpAllowanceExhausted {
+				profile: profile.clone(),
+				resets_at: Some(DateTime::parse_from_rfc3339("2026-12-12T00:00:00Z").unwrap().into()),
+				reason: "quota".into(),
+			}),
+			JournalOutcome::Outage { reason, .. } if reason == "quota"
+		));
+		assert!(matches!(
+			JournalOutcome::from(ItemOutcome::AcpNeedsReconciliation {
+				profile,
+				exchange_id: Some(Uuid::from_u128(11)),
+				session_id: None,
+				detail: "disconnected".into(),
+			}),
+			JournalOutcome::Reconcile(detail) if detail == "disconnected"
+		));
+	}
+
+	#[test]
 	fn profile_hold_open_and_fenced_resolve_preserve_siblings_and_concurrency_cap() {
 		let mut q = WorkQueueState::new("pages", Some(1));
 		let _ = q
@@ -12473,5 +12910,12 @@ mod tests {
 			ItemPhase::WaitingForCorrection
 		);
 		assert_eq!(synced.executions["p1"].pending_notices.len(), 1);
+	}
+	#[test]
+	fn judge_owns_only_child_callbacks_during_fold() {
+		assert!(settlement_already_owned(ItemPhase::AwaitingFold, true));
+		assert!(!settlement_already_owned(ItemPhase::AwaitingFold, false));
+		assert!(!settlement_already_owned(ItemPhase::Running, true));
+		assert!(settlement_already_owned(ItemPhase::Completed, false));
 	}
 }

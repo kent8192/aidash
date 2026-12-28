@@ -41,6 +41,13 @@ async fn list(repository: &Repository, page: DraftPage) -> Result<Vec<Draft>> {
 	))
 	.await
 }
+async fn get(repository: &Repository, id: Uuid) -> Result<Draft> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::get(repository, outside, id).await,
+	))
+	.await
+}
 async fn duplicate(repository: &Repository, id: Uuid, input: RevisionInput) -> Result<Draft> {
 	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
@@ -55,10 +62,24 @@ async fn share(repository: &Repository, id: Uuid, input: ShareInput) -> Result<D
 	))
 	.await
 }
+async fn shares(repository: &Repository, id: Uuid) -> Result<Vec<DraftShare>> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::shares(repository, outside, id).await,
+	))
+	.await
+}
 async fn transfer(repository: &Repository, id: Uuid, input: TransferInput) -> Result<Draft> {
 	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async |outside| super::transfer(repository, outside, id, input).await,
+	))
+	.await
+}
+async fn archive(repository: &Repository, id: Uuid, input: ArchiveInput) -> Result<Draft> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::archive(repository, outside, id, input).await,
 	))
 	.await
 }
@@ -71,6 +92,18 @@ async fn pub_register(
 	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async |outside| publication::register(repository, outside, validation, id, input).await,
+	))
+	.await
+}
+async fn pub_validate(
+	repository: &Repository,
+	validation: &crate::registry::DefinitionValidation,
+	id: Uuid,
+	input: RevisionInput,
+) -> Result<aidash_domain::registry::workbench::Validation> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| publication::validate(repository, outside, validation, id, input).await,
 	))
 	.await
 }
@@ -440,6 +473,24 @@ async fn create_authorizes_enabled_owner_before_insert(draft: Draft, mut entry: 
 }
 #[rstest]
 #[tokio::test]
+async fn creation_rejects_existing_identity_before_transaction(draft: Draft, entry: Entry) {
+	let repository = Repository::new(draft);
+	let result = create(
+		&repository,
+		CreateDraft {
+			tenant: None,
+			owner: None,
+			entry,
+			documents: Vec::new(),
+			release_notes: String::new(),
+		},
+	)
+	.await;
+	assert!(matches!(result, Err(Error::Invalid(_))));
+	assert!(repository.logs().is_empty());
+}
+#[rstest]
+#[tokio::test]
 async fn edit_uses_locked_revision_and_commits_content(draft: Draft, entry: Entry) {
 	let repository = Repository::new(draft.clone());
 	let saved = save(
@@ -580,7 +631,93 @@ async fn stale_or_archived_edits_never_write(
 			.any(|step| step == "save" || step == "commit")
 	);
 }
+#[rstest]
+#[tokio::test]
+async fn credential_revocation_precedes_revision_checks(draft: Draft, entry: Entry) {
+	let mut repository = Repository::new(draft.clone());
+	repository.deny = true;
+	assert!(matches!(
+		save(
+			&repository,
+			draft.id,
+			SaveDraft {
+				expected_revision: 0,
+				entry,
+				documents: Vec::new(),
+				release_notes: String::new()
+			}
+		)
+		.await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	assert_eq!(repository.logs(), ["begin", "read:true", "identity"]);
+}
+#[rstest]
+#[tokio::test]
+async fn edits_cannot_rebind_managed_agent_identity(draft: Draft, mut entry: Entry) {
+	entry.id = "other".into();
+	let repository = Repository::new(draft.clone());
+	assert_eq!(
+		save(
+			&repository,
+			draft.id,
+			SaveDraft {
+				expected_revision: 3,
+				entry,
+				documents: Vec::new(),
+				release_notes: String::new()
+			}
+		)
+		.await
+		.unwrap_err()
+		.to_string(),
+		"managed agent identity cannot change"
+	);
+	assert!(
+		!repository
+			.logs()
+			.iter()
+			.any(|step| step == "save" || step == "commit")
+	);
+}
 
+#[rstest]
+#[tokio::test]
+async fn get_checks_current_sharing_in_read_scope(draft: Draft) {
+	let repository = Repository::new(draft.clone());
+	let saved = get(&repository, draft.id).await.unwrap();
+	assert_eq!(saved.id, draft.id);
+	assert_eq!(
+		repository.logs(),
+		[
+			"begin",
+			"read:false",
+			"identity",
+			"share",
+			"agent_draft.read",
+			"commit"
+		]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn incomplete_cursor_does_not_query_a_page(draft: Draft) {
+	let repository = Repository::new(draft.clone());
+	assert_eq!(
+		list(
+			&repository,
+			DraftPage {
+				before_updated_at: Some(draft.updated_at),
+				before_id: None
+			}
+		)
+		.await
+		.unwrap_err()
+		.to_string(),
+		"draft cursor requires both timestamp and ID"
+	);
+	assert!(repository.logs().is_empty());
+}
 #[rstest]
 #[tokio::test]
 async fn hidden_full_page_does_not_hide_later_visible_drafts(draft: Draft) {
@@ -653,6 +790,30 @@ async fn duplicate_binds_new_identity_and_records_original_provenance(
 	);
 	assert_eq!(logs.last().map(String::as_str), Some("commit"));
 }
+#[rstest]
+#[tokio::test]
+async fn duplicate_checks_revision_before_allocating_or_writing(draft: Draft) {
+	let repository = Repository::new(draft.clone());
+	assert_eq!(
+		duplicate(
+			&repository,
+			draft.id,
+			RevisionInput {
+				expected_revision: 2
+			}
+		)
+		.await
+		.unwrap_err()
+		.to_string(),
+		"draft revision changed"
+	);
+	assert!(
+		!repository
+			.logs()
+			.iter()
+			.any(|step| step == "insert" || step == "commit")
+	);
+}
 
 #[rstest]
 #[tokio::test]
@@ -707,6 +868,80 @@ async fn sharing_private_documents_requires_explicit_consent(mut draft: Draft) {
 }
 #[rstest]
 #[tokio::test]
+async fn owner_sharing_uses_live_authority_and_current_digest(draft: Draft) {
+	let repository = Repository::new(draft.clone());
+	share(
+		&repository,
+		draft.id,
+		ShareInput {
+			subject: "guest".into(),
+			can_edit: true,
+			enabled: true,
+			include_documents: true,
+		},
+	)
+	.await
+	.unwrap();
+	let logs = repository.logs();
+	assert_eq!(
+		&logs[..6],
+		[
+			"begin",
+			"read:true",
+			"identity",
+			"agent_draft.share",
+			"target",
+			"share-save:guest:true"
+		]
+	);
+	assert!(logs[6].starts_with("event:agent_draft.share_changed:"));
+	assert_eq!(logs[7], "commit");
+}
+#[rstest]
+#[tokio::test]
+async fn revocation_does_not_require_the_old_target_to_remain_enabled(draft: Draft) {
+	let repository = Repository::new(draft.clone());
+	share(
+		&repository,
+		draft.id,
+		ShareInput {
+			subject: "disabled".into(),
+			can_edit: false,
+			enabled: false,
+			include_documents: false,
+		},
+	)
+	.await
+	.unwrap();
+	assert!(repository.logs().contains(&"share-remove:disabled".into()));
+	assert!(!repository.logs().contains(&"target".into()));
+}
+#[rstest]
+#[tokio::test]
+async fn share_listing_labels_current_private_document_consent(draft: Draft) {
+	let repository = Repository::new(draft.clone());
+	let grants = shares(&repository, draft.id).await.unwrap();
+	assert_eq!(
+		grants
+			.iter()
+			.map(|row| (row.subject.as_str(), row.documents_current))
+			.collect::<Vec<_>>(),
+		[("current", true), ("stale", false)]
+	);
+	assert_eq!(
+		repository.logs(),
+		[
+			"begin",
+			"read:false",
+			"identity",
+			"agent_draft.share",
+			"shares",
+			"commit"
+		]
+	);
+}
+#[rstest]
+#[tokio::test]
 async fn nonowners_cannot_share_before_policy_checks(mut draft: Draft) {
 	draft.owner = "other".into();
 	let repository = Repository::new(draft.clone());
@@ -729,6 +964,38 @@ async fn nonowners_cannot_share_before_policy_checks(mut draft: Draft) {
 
 #[rstest]
 #[tokio::test]
+async fn transfer_removes_new_owner_share_before_changing_owner(draft: Draft) {
+	let repository = Repository::new(draft.clone());
+	let saved = transfer(
+		&repository,
+		draft.id,
+		TransferInput {
+			expected_revision: 3,
+			new_owner: "guest".into(),
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(saved.owner, "guest");
+	assert_eq!(saved.revision, 4);
+	let logs = repository.logs();
+	assert_eq!(
+		&logs[..7],
+		[
+			"begin",
+			"read:true",
+			"identity",
+			"agent_draft.transfer",
+			"target",
+			"share-remove:guest",
+			"transfer:guest"
+		]
+	);
+	assert!(logs[7].starts_with("event:agent_draft.owner_changed:"));
+	assert_eq!(&logs[8..], ["read:false", "commit"]);
+}
+#[rstest]
+#[tokio::test]
 async fn transfer_requires_current_revision_before_target_lookup(draft: Draft) {
 	let repository = Repository::new(draft.clone());
 	assert_eq!(
@@ -748,6 +1015,84 @@ async fn transfer_requires_current_revision_before_target_lookup(draft: Draft) {
 	assert_eq!(
 		repository.logs(),
 		["begin", "read:true", "identity", "agent_draft.transfer"]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn disabled_transfer_target_does_not_mutate_draft(draft: Draft) {
+	let repository = Repository::new(draft.clone());
+	assert_eq!(
+		transfer(
+			&repository,
+			draft.id,
+			TransferInput {
+				expected_revision: 3,
+				new_owner: "missing".into()
+			}
+		)
+		.await
+		.unwrap_err()
+		.to_string(),
+		"target subject must exist and be enabled in the same tenant"
+	);
+	assert!(
+		!repository
+			.logs()
+			.iter()
+			.any(|step| step.starts_with("transfer:")
+				|| step.starts_with("share-remove:")
+				|| step == "commit")
+	);
+}
+
+#[rstest]
+#[case(true)]
+#[case(false)]
+#[tokio::test]
+async fn archive_and_restore_retain_revision_fence(draft: Draft, #[case] archived: bool) {
+	let repository = Repository::new(draft.clone());
+	let saved = archive(
+		&repository,
+		draft.id,
+		ArchiveInput {
+			expected_revision: 3,
+			archived,
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(saved.archived, archived);
+	assert_eq!(saved.revision, 4);
+	let logs = repository.logs();
+	assert_eq!(
+		&logs[..4],
+		["begin", "read:true", "identity", "agent_draft.archive"]
+	);
+	assert_eq!(logs[4], format!("archive:{archived}"));
+	assert!(logs[5].starts_with("event:agent_draft.archived_changed:"));
+	assert_eq!(&logs[6..], ["read:false", "commit"]);
+}
+#[rstest]
+#[tokio::test]
+async fn stale_archive_does_not_write_or_commit(draft: Draft) {
+	let repository = Repository::new(draft.clone());
+	assert_eq!(
+		archive(
+			&repository,
+			draft.id,
+			ArchiveInput {
+				expected_revision: 2,
+				archived: true
+			}
+		)
+		.await
+		.unwrap_err()
+		.to_string(),
+		"draft revision changed"
+	);
+	assert_eq!(
+		repository.logs(),
+		["begin", "read:true", "identity", "agent_draft.archive"]
 	);
 }
 
@@ -883,6 +1228,41 @@ async fn publication_embeds_all_reference_images_before_writes(
 	}
 }
 #[rstest]
+#[tokio::test]
+async fn publication_checks_evidence_before_definition_and_event(mut draft: Draft, entry: Entry) {
+	draft.entry = serde_json::to_value(entry).unwrap();
+	let mut repository = Repository::new(draft.clone());
+	repository.completed = true;
+	let registered = pub_register(
+		&repository,
+		&validation(),
+		draft.id,
+		RevisionInput {
+			expected_revision: 3,
+		},
+	)
+	.await
+	.unwrap();
+	assert!(registered.behavioral_tested);
+	assert_eq!(registered.revision, 3);
+	let logs = repository.logs();
+	let prior = logs
+		.iter()
+		.position(|step| step == "prior-evidence")
+		.unwrap();
+	let insert = logs
+		.iter()
+		.position(|step| step.starts_with("definition-insert:"))
+		.unwrap();
+	assert!(prior < insert);
+	assert!(logs.iter().any(|step| step == "registration:owner:true"));
+	assert!(
+		logs.iter()
+			.any(|step| step.starts_with("event:registry.registered:"))
+	);
+	assert_eq!(logs.last().map(String::as_str), Some("commit"));
+}
+#[rstest]
 #[case::other_draft(2, 3)]
 #[case::other_revision(1, 2)]
 #[tokio::test]
@@ -964,6 +1344,74 @@ async fn repeat_registration_preserves_original_test_evidence(mut draft: Draft, 
 				|| step == "completed-test"
 				|| step.starts_with("event:registry.registered:"))
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn private_document_failure_prevents_registration_and_commit(mut draft: Draft, entry: Entry) {
+	draft.entry = serde_json::to_value(entry).unwrap();
+	draft.documents = json!([{"name":"note","media_type":"text/plain","text":"private"}]);
+	let mut repository = Repository::new(draft.clone());
+	repository.fail_documents = true;
+	assert_eq!(
+		pub_register(
+			&repository,
+			&validation(),
+			draft.id,
+			RevisionInput {
+				expected_revision: 3
+			}
+		)
+		.await
+		.unwrap_err()
+		.to_string(),
+		"private documents changed"
+	);
+	assert!(
+		!repository
+			.logs()
+			.iter()
+			.any(|step| step.starts_with("registration:") || step.starts_with("event:"))
+	);
+	assert_eq!(
+		repository
+			.logs()
+			.iter()
+			.filter(|step| *step == "commit")
+			.count(),
+		1
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn advisory_validation_reports_content_failure_after_read_commit(draft: Draft) {
+	let repository = Repository::new(draft.clone());
+	let checked = pub_validate(
+		&repository,
+		&validation(),
+		draft.id,
+		RevisionInput {
+			expected_revision: 3,
+		},
+	)
+	.await
+	.unwrap();
+	assert!(!checked.valid);
+	assert_eq!(checked.revision, 3);
+	assert_eq!(repository.logs().last().map(String::as_str), Some("commit"));
+}
+#[rstest]
+#[tokio::test]
+async fn version_history_includes_unregistered_adopted_source(mut draft: Draft, entry: Entry) {
+	draft.entry = serde_json::to_value(entry).unwrap();
+	draft.source_id = Some("managed".into());
+	draft.source_version = Some("0.9.0".into());
+	let repository = Repository::new(draft.clone());
+	let versions = pub_versions(&repository, draft.id).await.unwrap();
+	assert_eq!(versions.len(), 1);
+	assert_eq!(versions[0].entry.version, "0.9.0");
+	assert_eq!(versions[0].draft_revision, None);
+	assert_eq!(versions[0].behavioral_tested, None);
+	assert_eq!(repository.logs().last().map(String::as_str), Some("commit"));
 }
 
 #[rstest]

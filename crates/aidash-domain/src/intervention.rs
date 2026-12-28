@@ -170,6 +170,31 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn current_recovery_condition_controls_visibility() {
+		for kind in [Kind::AccountSuspended, Kind::IdentityStatusUnavailable] {
+			assert_eq!(
+				Recovery::identity(kind, false),
+				Recovery::NeedsDecision(kind)
+			);
+			assert_eq!(Recovery::identity(kind, true), Recovery::Automatic);
+		}
+		let allowance = |resets_at| {
+			RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
+				resets_at,
+				resume: Default::default(),
+			}))
+		};
+		assert_eq!(
+			Recovery::waiting(&allowance(None)),
+			Recovery::NeedsDecision(Kind::ExternalAgentAllowance)
+		);
+		assert_eq!(
+			Recovery::waiting(&allowance(Some(chrono::Utc::now()))),
+			Recovery::Automatic
+		);
+	}
+
+	#[test]
 	fn budget_origin_does_not_grant_a_conductor_control() {
 		let budget = Kind::BudgetStop.summary(Uuid::new_v4(), true);
 		assert_eq!(budget.origin, ControlSource::System);

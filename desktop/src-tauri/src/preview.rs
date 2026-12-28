@@ -157,6 +157,13 @@ mod tests {
 	const DOMAIN: &str = "preview.example";
 
 	#[test]
+	fn accepts_a_ticket_on_a_subdomain_of_the_preview_domain() {
+		let url = "https://abc123.preview.example/__aidash/ticket?t=secret";
+		assert_eq!(validate(url, DOMAIN).expect("ticket").as_str(), url);
+		assert!(validate(url, " Preview.Example. ").is_ok());
+	}
+
+	#[test]
 	fn rejects_other_schemes_hosts_paths_and_credentials() {
 		for url in [
 			"http://abc.preview.example/__aidash/ticket?t=secret",
@@ -169,6 +176,11 @@ mod tests {
 		] {
 			assert!(validate(url, DOMAIN).is_err(), "{url}");
 		}
+	}
+
+	#[test]
+	fn rejects_an_empty_preview_domain() {
+		assert!(validate("https://abc.preview.example/__aidash/ticket?t=secret", " ").is_err());
 	}
 
 	#[test]
@@ -190,5 +202,20 @@ mod tests {
 		] {
 			assert!(super::validate_for(&trusted, url).is_err(), "{url}");
 		}
+	}
+
+	#[test]
+	fn unavailable_availability_has_no_trusted_domain() {
+		let unavailable = super::Availability {
+			available: false,
+			preview_domain: Some(DOMAIN.into()),
+		};
+		assert!(
+			super::validate_for(
+				&unavailable,
+				"https://abc.preview.example/__aidash/ticket?t=secret"
+			)
+			.is_err()
+		);
 	}
 }

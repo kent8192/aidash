@@ -542,6 +542,129 @@ async fn ordinary_control_refuses_every_administrator_action(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn a_subject_keeps_its_contract_and_may_not_send_administrator_fields(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	for extra in [
+		json!({"action":"pause","reason":"x"}),
+		json!({"action":"pause","tenant":"acme"}),
+		json!({"action":"pause","expected_control_revision":0}),
+	] {
+		let (status, body) = w.post(&w.subject, w.run, None, extra).await;
+		assert_eq!(status, 400, "{body}");
+	}
+	assert_eq!(w.facts(w.run).await["control"], "ACTIVE");
+	let (status, body) = w
+		.post(&w.subject, w.run, None, json!({"action":"pause"}))
+		.await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["control"], "PAUSED");
+	let facts = w.facts(w.run).await;
+	assert_eq!(facts["control_source"], "tenant");
+	assert_eq!(w.count("SELECT count(*) FROM run_safety_stops").await, 0);
+	// An administrator who sends the Subject body is refused.
+	let (status, body) = w
+		.post(
+			w.administrator(),
+			w.run,
+			Some(&Uuid::new_v4().to_string()),
+			json!({"action":"pause"}),
+		)
+		.await;
+	assert_eq!(status, 400, "{body}");
+	// The persisted write keeps a Safety Stop: the Subject's weaker Pause
+	// changes neither the control source nor the open Intervention (ADR 0101).
+	let (status, body) = w.stop(w.run, Uuid::new_v4(), "pause", 1).await;
+	assert_eq!(status, 200, "{body}");
+	let stopped = w.facts(w.run).await;
+	assert_eq!(stopped["control_source"], "deployment_administrator");
+	let (status, body) = w
+		.post(&w.subject, w.run, None, json!({"action":"pause"}))
+		.await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(w.facts(w.run).await, stopped);
+	assert_eq!(
+		w.count(
+			"SELECT count(*) FROM run_interventions WHERE state = 'open' AND kind = 'safety_stop'"
+		)
+		.await,
+		1,
+		"the Safety Stop's Intervention stays open"
+	);
+	w.f.store.pool.clone().close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_identity_outage_pause_is_not_left_for_automatic_recovery(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	let paused: Uuid = {
+		use reinhardt::query::{Alias, Expr, ExprTrait as _, Order, Query};
+		let mut tx =
+			w.f.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+		let target: Uuid = aidash_server::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("task_executions"))
+				.order_by(Alias::new("id"), Order::Asc)
+				.limit(1)
+				.to_string(reinhardt::query::PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await
+		.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(target)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("control"), "PAUSED")
+					.value_expr(
+						Alias::new("causes"),
+						Expr::cust(
+							"jsonb_set(causes, '{current_wait}', jsonb_build_object('kind', 'identity_status', 'detail', 'identity status unavailable'), true)",
+						),
+					)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(target)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		target
+	};
+	// An unaware writer of `control` still moves the revision, as the system.
+	let facts = w.facts(paused).await;
+	assert_eq!(facts["control_revision"], 1);
+	assert_eq!(facts["control_source"], "system");
+	let (status, body) = w.stop(paused, Uuid::new_v4(), "pause", 1).await;
+	assert_eq!(status, 200, "{body}");
+	let marker: Option<String> = sqlx::query_scalar(
+		"SELECT causes->'current_wait'->>'kind' FROM task_executions WHERE id = $1",
+	)
+	.bind(paused)
+	.fetch_one(w.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		marker, None,
+		"recovery resumes only rows that carry the outage marker"
+	);
+	w.f.store.pool.clone().close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn a_failed_audit_write_rolls_the_stop_back(
 	#[future(awt)] fixture: common::ApplicationFixture,
 ) {

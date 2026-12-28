@@ -240,6 +240,9 @@ mod tests {
 	fn own() -> NodeName {
 		NodeName::derived("own")
 	}
+	fn other() -> NodeName {
+		NodeName::derived("other")
+	}
 	fn page(node: NodeName, list: &str, range: (usize, usize), total: usize) -> Row {
 		let source = AppSource::TaskPage {
 			list: list.into(),
@@ -274,5 +277,34 @@ mod tests {
 		assert!(seen.whole);
 		assert_eq!(seen.reads.len(), 1);
 		assert_eq!(seen.reads[0].complete, complete);
+	}
+
+	#[test]
+	fn each_read_keeps_the_place_it_came_from() {
+		let id = Uuid::nil();
+		let rows = vec![
+			(Some(other()), "records:read".into(), AppSource::Node),
+			(None, "settings".into(), AppSource::Viewer("ada".into())),
+			(None, "spend".into(), AppSource::Budget(id)),
+			(Some(own()), "spend".into(), AppSource::Budget(id)),
+		];
+		let seen = collect(&own(), rows).unwrap();
+		assert!(!seen.whole);
+		let spend = DeclaredEffect::Aidash(AidashDataKind::Spend);
+		let mut found: Vec<_> = seen.reads.into_iter().map(|r| (r.source, r.read)).collect();
+		found.sort();
+		let mut expected = vec![
+			(FlowSource::Node(other()), DeclaredEffect::RecordsRead),
+			(
+				FlowSource::Node(own()),
+				DeclaredEffect::Aidash(AidashDataKind::Settings),
+			),
+			(FlowSource::Tenant, spend.clone()),
+			(FlowSource::Node(own()), spend),
+		];
+		expected.sort();
+		assert_eq!(found, expected);
+		let unknown = vec![(Some(own()), "weather".into(), AppSource::Node)];
+		assert!(collect(&own(), unknown).is_err());
 	}
 }

@@ -310,6 +310,36 @@ mod tests {
 	}
 
 	#[test]
+	fn an_external_agent_sign_in_prompt_carries_only_routing_metadata() {
+		let run = Uuid::new_v4();
+		let facts = ExternalAgentSignInFacts {
+			reason: "Sign in to Antigravity using the account you want this Task to use.".into(),
+			run_id: run.to_string(),
+			harness: aidash_domain::external_agent::Harness::Antigravity,
+			external_agent_operation: Uuid::new_v4(),
+			external_agent_job: Uuid::new_v4(),
+		};
+		let prompt = serde_json::to_string(&facts).unwrap();
+		assert_eq!(external_agent_sign_in(&prompt).unwrap(), facts);
+		assert!(validate_request("EXTERNAL_AGENT_SIGN_IN", &prompt, run).is_ok());
+		assert!(validate_request("EXTERNAL_AGENT_SIGN_IN", &prompt, Uuid::new_v4()).is_err());
+	}
+
+	#[test]
+	fn a_handover_is_answered_with_done_only() {
+		assert!(valid_handover_answer(&json!({"done": true})));
+		assert!(valid_handover_answer(&json!({"done": false})));
+		for bad in [
+			json!({}),
+			json!({"done": "yes"}),
+			json!({"done": true, "x": 1}),
+			json!(true),
+		] {
+			assert!(!valid_handover_answer(&bad), "{bad}");
+		}
+	}
+
+	#[test]
 	fn a_handover_is_open_for_thirty_minutes_until_answered() {
 		let now = Utc::now();
 		assert!(handover_open(

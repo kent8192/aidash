@@ -232,6 +232,21 @@ async fn tenants_versions_and_packages_never_share_a_pod() {
 	assert!(pod_name(&path).is_err());
 }
 
+#[tokio::test]
+async fn an_app_that_ends_at_once_is_reported() {
+	let (cluster, runner) = runner();
+	let (_, key) = package("acme.board");
+	runner.ensure_app_pod(wanted(&key)).await.unwrap();
+	cluster.report(
+		&key,
+		json!({"phase": "Running", "containerStatuses": [
+		{"name": "app", "image": IMAGE, "imageID": IMAGE, "ready": false, "restartCount": 3,
+			"state": {"waiting": {"reason": "CrashLoopBackOff"}}}]}),
+	);
+	let state = runner.ensure_app_pod(wanted(&key)).await.unwrap();
+	assert!(matches!(state, AppPodState::Failed { .. }), "{state:?}");
+}
+
 /// The longest unused goes first, an app an admin keeps on goes last, and one in
 /// use stays (#1658 d18). One Pod ends for each request for room.
 #[tokio::test(start_paused = true)]
@@ -263,6 +278,22 @@ async fn room_is_taken_from_the_longest_unused_app() {
 		AppPodState::NoRoom
 	);
 	assert!(cluster.holds(open));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quota_also_takes_room_from_an_unused_app() {
+	let (cluster, runner) = runner();
+	let (old, new) = (package("old").1, package("new").1);
+	runner.ensure_app_pod(wanted(&old)).await.unwrap();
+	cluster.report(&old, running());
+	cluster.used(&old, 1_000, false);
+	*cluster.refuse_quota.lock().unwrap() = true;
+	assert_eq!(
+		runner.ensure_app_pod(wanted(&new)).await.unwrap(),
+		AppPodState::Starting
+	);
+	settle().await;
+	assert!(!cluster.holds(&old));
 }
 
 #[tokio::test]

@@ -124,6 +124,27 @@ fn durable_checks_reject_provenance_substitution(identity: ExternalIdentity, now
 	);
 }
 
+// A legacy unassigned origin must be checkable without allocating an Account.
+#[rstest]
+fn never_assigned_legacy_work_needs_no_account(mut identity: ExternalIdentity, now: DateTime<Utc>) {
+	identity.first_account = None;
+	identity.linked = false;
+	assert_eq!(
+		durable_validity(
+			&DurableOrigin {
+				source_disable_epoch: None,
+				suspension_epoch: None,
+				identity_id: identity.id,
+				account_id: None
+			},
+			None,
+			&identity,
+			now
+		),
+		Validity::Active
+	);
+}
+
 // Explicit stops override a positive upstream observation; stale status pauses.
 #[rstest]
 #[case(IdentityStatus::Enabled, 899, Validity::Active)]

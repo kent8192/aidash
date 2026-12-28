@@ -2009,6 +2009,64 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	child.kill().await.unwrap();
 }
 
+#[rstest]
+#[tokio::test]
+async fn makemigrations_writes_only_to_the_requested_directory(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange
+	let fixture = fresh_database.await;
+	let destination = fixture.directory.path().join("generated migrations");
+	let mut command = deployment_command(&fixture.url, fixture.directory.path());
+	let bin = fixture.directory.path().join("src/bin");
+	std::fs::create_dir_all(&bin).unwrap();
+	std::fs::copy(
+		PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/bin/manage.rs"),
+		bin.join("manage.rs"),
+	)
+	.unwrap();
+	command
+		.args([
+			"makemigrations",
+			"execution",
+			"--empty",
+			"--name",
+			"output_probe",
+			"--migration-dir",
+		])
+		.arg(&destination)
+		.stdin(Stdio::null());
+	// Act
+	let output = tokio::time::timeout(Duration::from_secs(35), command.output())
+		.await
+		.expect("empty migration generation must complete")
+		.unwrap();
+	// Assert
+	assert!(
+		output.status.success(),
+		"{}\n{}",
+		String::from_utf8_lossy(&output.stdout),
+		String::from_utf8_lossy(&output.stderr)
+	);
+	let generated = FilesystemSource::new(&destination)
+		.all_migrations()
+		.await
+		.unwrap();
+	assert_eq!(generated.len(), 1);
+	assert_eq!(generated[0].app_label, "execution");
+	assert_eq!(generated[0].name, "0001_output_probe");
+	assert!(generated[0].operations.is_empty());
+	let original = FilesystemSource::new(fixture.directory.path().join("migrations"))
+		.all_migrations()
+		.await
+		.unwrap();
+	assert!(
+		original
+			.iter()
+			.all(|migration| !migration.name.contains("output_probe"))
+	);
+}
+
 fn single_app_head(migrations: &[Migration], app: &str) -> String {
 	let key = |m: &Migration| (m.app_label.clone(), m.name.clone());
 	let by_key = migrations
@@ -2111,6 +2169,125 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 		vec![("execution".to_owned(), execution_head)]
 	);
 	assert!(generated.operations.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_before_goals(&[("execution", "0090_run_created_at")])
+		.await;
+	fixture.tenant_root("acme").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let workspace_id = Uuid::new_v4();
+	let scratch_space_id = fixture.scratch_space("acme").await;
+	// The history before #1008 still has the Workspace table and its goal.
+	let workspace = Query::insert()
+		.into_table(Alias::new("workspaces"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"node",
+				"title",
+				"goal",
+				"state",
+				"revision",
+				"scratch_space_id",
+				"created_by",
+			]
+			.map(Alias::new),
+		)
+		.values_panic::<_, reinhardt::query::Value>([
+			workspace_id.into(),
+			"acme".into(),
+			node.clone().into(),
+			"Migration".into(),
+			"Preserve creation time".into(),
+			json!({}).into(),
+			0_i64.into(),
+			scratch_space_id.into(),
+			"alice".into(),
+		])
+		.to_string(PostgresQueryBuilder);
+	fixture
+		.connection
+		.execute(&workspace, vec![])
+		.await
+		.unwrap();
+	let run_id = Uuid::new_v4();
+	let old_time = chrono::DateTime::parse_from_rfc3339("2020-02-03T04:05:06Z")
+		.unwrap()
+		.with_timezone(&chrono::Utc);
+	let insert = Query::insert()
+		.into_table(Alias::new("runs"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"task_id",
+				"workspace_id",
+				"node",
+				"home_node",
+				"agent_id",
+				"agent_version",
+				"updated_at",
+			]
+			.map(Alias::new),
+		)
+		.values_panic::<_, reinhardt::query::Value>([
+			run_id.into(),
+			"acme".into(),
+			Uuid::new_v4().into(),
+			workspace_id.into(),
+			node.clone().into(),
+			format!("aidash://migration/{node}").into(),
+			"agent".into(),
+			"1".into(),
+			old_time.into(),
+		])
+		.to_string(PostgresQueryBuilder);
+	fixture.connection.execute(&insert, vec![]).await.unwrap();
+	fixture.migrate().await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	// The full history renamed the table (#1009).
+	let select = Query::select()
+		.columns([Alias::new("created_at"), Alias::new("updated_at")])
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run_id)))
+		.to_string(PostgresQueryBuilder);
+	let (created, updated): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
+		sqlx::query_as(&select).fetch_one(&pool).await.unwrap();
+	assert_eq!((created, updated), (old_time, old_time));
+	let mut update_tx = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *update_tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(
+					Alias::new("updated_at"),
+					old_time + chrono::Duration::days(1),
+				)
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run_id)));
+		},
+	)
+	.await
+	.unwrap();
+	update_tx.commit().await.unwrap();
+	let (created, updated): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
+		sqlx::query_as(&select).fetch_one(&pool).await.unwrap();
+	assert_eq!(created, old_time);
+	assert_eq!(updated, old_time + chrono::Duration::days(1));
 }
 
 #[rstest]
@@ -2864,6 +3041,93 @@ fn direct_thread(scratch_space_id: Uuid, title: &str) -> Thread {
 
 #[rstest]
 #[tokio::test]
+async fn reply_room_rewrites_existing_model_output_limit_before_its_check(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange: stop before registry/0106 and seed the pre-#1210 model shape.
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("registry", "0106_reply_room")])
+		.await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	for (id, provider_maximum) in [
+		("legacy-model", None),
+		("catalog-model", Some(json!(8192))),
+		("null-maximum", Some(serde_json::Value::Null)),
+		("default-limit", None),
+	] {
+		let mut config = json!({
+			"provider": "openai_compatible",
+			"model_id": "fixture",
+			"endpoint": "http://127.0.0.1:1/v1",
+			"context_window": 32768,
+			"max_output_tokens": 4096,
+			"modalities": ["text"],
+			"cost": {},
+		});
+		if let Some(maximum) = provider_maximum {
+			config["provider_max_output_tokens"] = maximum;
+		}
+		if id == "default-limit" {
+			config.as_object_mut().unwrap().remove("max_output_tokens");
+		}
+		let model = json!({
+			"id": id,
+			"version": "1.0.0",
+			"kind": "model",
+			"name": {"en": "Existing model"},
+			"description": {"en": "Existing model"},
+			"config": config,
+		});
+		sqlx::query(
+			"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme',$1,'1.0.0','model',$2)",
+		)
+		.bind(id)
+		.bind(&model)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	// Act: apply registry/0106 over the existing rows.
+	fixture.migrate().await;
+
+	// Assert: the old cap became the provider maximum and the new check holds.
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	for (id, expected) in [
+		("legacy-model", 4096),
+		("catalog-model", 8192),
+		("null-maximum", 4096),
+		("default-limit", 4096),
+	] {
+		let config: serde_json::Value = sqlx::query_scalar(
+			"SELECT metadata->'config' FROM registry WHERE tenant='acme' AND id=$1",
+		)
+		.bind(id)
+		.fetch_one(&mut *tx)
+		.await
+		.unwrap();
+		assert_eq!(
+			config["provider_max_output_tokens"],
+			json!(expected),
+			"{id}"
+		);
+		assert!(config.get("max_output_tokens").is_none(), "{id}: {config}");
+		assert_eq!(config["context_window"], json!(32768), "{id}");
+		assert_eq!(config["modalities"], json!(["text"]), "{id}");
+	}
+	tx.rollback().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn native_migrations_build_a_fresh_schema_and_preserve_records_on_replay(
 	#[future] fresh_database: MigrationFixture,
 ) {
@@ -2983,6 +3247,234 @@ async fn assert_tenant_policies(pool: &PgPool, tables: &[&str]) {
 		let name: String = sqlx::query_scalar(&policy).fetch_one(pool).await.unwrap();
 		assert_eq!(name, "tenant_isolation");
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn budget_notice_delivery_preserves_sent_windows_on_upgrade_and_rollback(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	let name = "0113_budget_notice_delivery";
+	// Keep the dependent identity migrations out of both histories so 0113
+	// can be applied and reversed independently.
+	let backfill = ("identity", "0114_policy_revision_backfill");
+	fixture.migrate_before_goals(&[("identity", name)]).await;
+	fixture.tenant_root("notice-upgrade").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let id = Uuid::new_v4();
+	let sent_at = chrono::DateTime::from_timestamp(1_790_000_000, 0).unwrap();
+	let insert = Query::insert()
+		.into_table(Alias::new("budgets"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"scope_kind",
+				"scope_key",
+				"period",
+				"soft_limit_nanocredits",
+				"on_hard_limit",
+				"recipients",
+				"revision",
+				"created_at",
+				"created_by",
+				"updated_at",
+			]
+			.map(Alias::new),
+		)
+		.from_subquery(
+			Query::select()
+				.expr(Expr::value(id))
+				.expr(Expr::value("notice-upgrade"))
+				.expr(Expr::value("tenant"))
+				.expr(Expr::value(""))
+				.expr(Expr::value("monthly"))
+				.expr(Expr::value(10_i64))
+				.expr(Expr::value("stop"))
+				.expr(Expr::cust("ARRAY['ops@example.test']"))
+				.expr(Expr::value(1_i64))
+				.expr(Expr::value(sent_at))
+				.expr(Expr::value("alice"))
+				.expr(Expr::value(sent_at))
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&insert).execute(&pool).await.unwrap();
+	let old = Query::insert()
+		.into_table(Alias::new("budget_notices"))
+		.columns(["budget_id", "tenant", "window_start", "sent_at"].map(Alias::new))
+		.values_panic([
+			Expr::value(id),
+			Expr::value("notice-upgrade"),
+			Expr::value(sent_at),
+			Expr::value(sent_at),
+		])
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&old).execute(&pool).await.unwrap();
+	let notices = Query::select()
+		.column(Alias::new("sent_at"))
+		.from(Alias::new("budget_notices"))
+		.and_where(Expr::col("budget_id").eq(Expr::value(id)))
+		.order_by(Alias::new("window_start"), reinhardt::query::Order::Asc)
+		.to_string(PostgresQueryBuilder);
+	let read_notices = async || -> Vec<Option<chrono::DateTime<chrono::Utc>>> {
+		sqlx::query_scalar(&notices).fetch_all(&pool).await.unwrap()
+	};
+
+	fixture.migrate_before_goals(&[backfill]).await;
+	assert_eq!(read_notices().await, vec![Some(sent_at)]);
+	let pending = Query::insert()
+		.into_table(Alias::new("budget_notices"))
+		.columns(["budget_id", "tenant", "window_start", "spent_nanocredits"].map(Alias::new))
+		.values_panic([
+			Expr::value(id),
+			Expr::value("notice-upgrade"),
+			Expr::value(sent_at + chrono::Duration::days(31)),
+			Expr::value(12_i64),
+		])
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&pending).execute(&pool).await.unwrap();
+	assert_eq!(read_notices().await, vec![Some(sent_at), None]);
+
+	let source =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"));
+	let migration = source.get_migration("identity", name).await.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	executor.rollback_migrations(&[migration]).await.unwrap();
+	assert_eq!(read_notices().await, vec![Some(sent_at)]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn image_policy_migrations_reverse_safely(#[future] fresh_database: MigrationFixture) {
+	// Arrange: the actual migration graph installs all three policies.
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	assert_image_policies(&pool).await;
+	let source =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"));
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	// The retirement dropped tables that the reversals below read (#1981).
+	for name in [
+		"0092_declared_model_state",
+		"0091_drive_index_relations",
+		"0090_repair_retired_memory_provenance",
+		"0089_retire_legacy_hindsight_state",
+		"0088_retire_legacy_hindsight",
+		"0057_journal_proofs_without_research_state",
+		"0056_journal_proofs_without_research",
+	] {
+		let migration = source.get_migration("knowledge", name).await.unwrap();
+		executor.rollback_migrations(&[migration]).await.unwrap();
+	}
+	let attachment_images = source
+		.get_migration("knowledge", "0055_attachment_images")
+		.await
+		.unwrap();
+	executor
+		.rollback_migrations(&[attachment_images])
+		.await
+		.unwrap();
+	let state = source
+		.get_migration("knowledge", "0054_memory_constraint_state")
+		.await
+		.unwrap();
+	executor.rollback_migrations(&[state]).await.unwrap();
+	let proof = source
+		.get_migration("knowledge", "0053_memory_journal_proofs")
+		.await
+		.unwrap();
+	executor.rollback_migrations(&[proof]).await.unwrap();
+	let scope = source
+		.get_migration("knowledge", "0052_memory_sharing_scope")
+		.await
+		.unwrap();
+	executor.rollback_migrations(&[scope]).await.unwrap();
+	let memory = source
+		.get_migration("knowledge", "0051_recorded_memory")
+		.await
+		.unwrap();
+	executor.rollback_migrations(&[memory]).await.unwrap();
+	// Act: undo the knowledge template migration through the real executor.
+	let migration = source
+		.get_migration("knowledge", "0050_recovery_lifetime_merge")
+		.await
+		.unwrap();
+	executor.rollback_migrations(&[migration]).await.unwrap();
+	// The earlier knowledge policies are restored and the registry policy remains.
+	assert_image_policies(&pool).await;
+
+	// Undo the registry model state and its table-creating migration in order.
+	for name in ["0059_reference_image_byte_state", "0058_reference_images"] {
+		let migration = source.get_migration("registry", name).await.unwrap();
+		executor.rollback_migrations(&[migration]).await.unwrap();
+	}
+	let table: Option<String> =
+		sqlx::query_scalar("SELECT to_regclass('public.agent_knowledge_images')::text")
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert!(table.is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn reference_embedding_usage_blocks_rollback_until_usage_is_removed(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	sqlx::query("CREATE TABLE generation_embedding_usage (purpose text NOT NULL CONSTRAINT generation_embedding_usage_purpose_check CHECK (purpose IN ('query', 'index')))")
+		.execute(&pool).await.unwrap();
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|migration| {
+				migration.app_label == "execution"
+					&& migration.name == "0092_reference_embedding_usage"
+			})
+			.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO generation_embedding_usage (purpose) VALUES ('reference')")
+		.execute(&pool)
+		.await
+		.unwrap();
+	let error = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("reference embedding usage exists"),
+		"{error}"
+	);
+	let retained: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM generation_embedding_usage WHERE purpose = 'reference'",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(retained, 1);
+	sqlx::query("DELETE FROM generation_embedding_usage")
+		.execute(&pool)
+		.await
+		.unwrap();
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
 }
 
 fn migration_context(url: &str) -> reinhardt::commands::CommandContext {
@@ -3301,6 +3793,432 @@ async fn management_refuses_fake_baseline_rollback_without_changing_data_or_hist
 		.unwrap();
 	assert_eq!(retained.title, "Retained");
 	assert_eq!(retained.revision, 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn embedding_downgrade_cannot_remove_unresolved_dispatches(
+	#[future] fresh_database: MigrationFixture,
+) {
+	use aidash_server::apps::knowledge::models::EmbeddingAttempt;
+
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.get_migration("knowledge", "0075_embedding_attempts")
+			.await
+			.unwrap();
+	let id = Uuid::new_v4();
+	let insert = Query::insert()
+		.into_table(Alias::new("embedding_attempts"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"build",
+				"portion",
+				"source",
+				"source_id",
+				"source_revision",
+				"digest",
+				"ordinal",
+				"target",
+				"origin",
+				"head",
+				"state",
+				"started_at",
+			]
+			.map(Alias::new),
+		)
+		.from_subquery(
+			Query::select()
+				.expr(Expr::value(id))
+				.expr(Expr::value("acme"))
+				.expr(Expr::value("switch/4"))
+				.expr(Expr::value("portion"))
+				.expr(Expr::value("drive"))
+				.expr(Expr::value(Uuid::new_v4()))
+				.expr(Expr::value(1_i64))
+				.expr(Expr::value("digest"))
+				.expr(Expr::value(0_i64))
+				.expr(Expr::value("fixture@1.0.0"))
+				.expr(Expr::value(id))
+				.expr(Expr::value(true))
+				.expr(Expr::value("uncertain"))
+				.expr(Expr::cust("clock_timestamp()"))
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	fixture.connection.execute(&insert, vec![]).await.unwrap();
+	let before = recorded_keys(&fixture.connection).await;
+	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
+	// A decision settles permission to send again. It cannot establish the
+	// result of an earlier physical dispatch, even when the person declined.
+	for state in ["uncertain", "sending", "approved", "declined"] {
+		let transition = Query::update()
+			.table(Alias::new("embedding_attempts"))
+			.value_expr(Alias::new("state"), Expr::value(state))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder);
+		fixture
+			.connection
+			.execute(&transition, vec![])
+			.await
+			.unwrap();
+		let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+		let error = executor
+			.rollback_migrations(std::slice::from_ref(&migration))
+			.await
+			.unwrap_err();
+		assert!(
+			error
+				.to_string()
+				.contains("embedding_no_unresolved_downgrade"),
+			"{state}: {error}"
+		);
+		assert_eq!(recorded_keys(&fixture.connection).await, before);
+		// Read the original physical row through the model used for paid sends.
+		let retained = EmbeddingAttempt::objects()
+			.filter(EmbeddingAttempt::field_id().eq(id))
+			.get_with_db(&mut lease.handle())
+			.await
+			.unwrap();
+		assert_eq!(json!(retained.state), json!(state));
+		assert_eq!(
+			serde_json::to_value(&retained).unwrap()["build"],
+			"switch/4"
+		);
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn out_of_order_physical_reversal_keeps_the_native_ledger(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let before = recorded_keys(&fixture.connection).await;
+	let migrations =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let migration = migrations
+		.into_iter()
+		.find(|migration| migration.app_label == "registry" && migration.name == "0002_tables")
+		.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	// Act
+	let error = executor
+		.rollback_migrations(&[migration])
+		.await
+		.unwrap_err();
+	// Assert: PostgreSQL refuses dropping a referenced table and atomic rollback
+	// retains its ledger entry. The management graph must order dependents first.
+	assert!(error.to_string().contains("depend"), "{error}");
+	assert_eq!(recorded_keys(&fixture.connection).await, before);
+}
+
+#[rstest]
+#[tokio::test]
+async fn upload_downgrade_preserves_expired_transfers_until_reclamation(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.get_migration("execution", "0306_upload_transfer_leases")
+			.await
+			.unwrap();
+	let id = Uuid::new_v4();
+	let upload = Uuid::new_v4();
+	let insert = Query::insert()
+		.into_table(Alias::new("core_blob_uploads"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"size",
+				"tus_id",
+				"assembling",
+				"lease_until",
+				"purpose",
+			]
+			.map(Alias::new),
+		)
+		.values_panic([
+			Expr::value(id),
+			Expr::value("acme"),
+			Expr::value(3_i64),
+			Expr::value(upload),
+			Expr::value(true),
+			Expr::value(chrono::Utc::now() - chrono::Duration::seconds(2)),
+			Expr::value("tus"),
+		])
+		.to_string(PostgresQueryBuilder);
+	fixture.connection.execute(&insert, vec![]).await.unwrap();
+	let before = recorded_keys(&fixture.connection).await;
+
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	let error = executor
+		.rollback_migrations(&[migration])
+		.await
+		.unwrap_err();
+
+	assert!(
+		error.to_string().contains("upload_transfers_require_drain"),
+		"{error}"
+	);
+	assert_eq!(recorded_keys(&fixture.connection).await, before);
+	let stored = Query::select()
+		.column(Alias::new("tus_id"))
+		.from(Alias::new("core_blob_uploads"))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.to_string(PostgresQueryBuilder);
+	let rows = fixture.connection.fetch_all(&stored, vec![]).await.unwrap();
+	assert_eq!(rows[0].get::<Uuid>("tus_id").unwrap(), upload);
+}
+
+/// ADR 0255: 0328 makes staging reservations name their purpose, owner,
+/// lease and generation, records catalogued generations and keeps deleting
+/// markers. Reversal refuses undrained state (an older binary reads no
+/// generation keys and knows no markers) and otherwise round-trips, backfilling
+/// the purpose of reservations written meanwhile.
+#[rstest]
+#[tokio::test]
+async fn blob_deletion_fencing_round_trips_and_refuses_an_undrained_downgrade(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.get_migration("execution", "0328_blob_deletion_fencing")
+			.await
+			.unwrap();
+	let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+	let insert_upload = |purpose: Option<&'static str>, generation: Option<i64>, owner: bool| {
+		let pool = pool.clone();
+		async move {
+			sqlx::query(
+				"INSERT INTO core_blob_uploads \
+				 (id, tenant, size, digest, purpose, owner_id, storage_generation, lease_until) \
+				 VALUES ($1, 'acme', 3, $2, $3, $4, $5, clock_timestamp() + interval '1 hour')",
+			)
+			.bind(Uuid::new_v4())
+			.bind(digest)
+			.bind(purpose)
+			.bind(owner.then(Uuid::new_v4))
+			.bind(generation)
+			.execute(&pool)
+			.await
+		}
+	};
+
+	// Act + Assert: the constraints refuse malformed reservations.
+	let missing_generation = insert_upload(Some("snapshot"), None, true)
+		.await
+		.unwrap_err();
+	assert!(
+		missing_generation
+			.to_string()
+			.contains("core_blob_uploads_staging"),
+		"{missing_generation}"
+	);
+	let missing_owner = insert_upload(Some("fold"), Some(4), false)
+		.await
+		.unwrap_err();
+	assert!(
+		missing_owner
+			.to_string()
+			.contains("core_blob_uploads_staging"),
+		"{missing_owner}"
+	);
+	let owned_object = insert_upload(Some("object"), Some(4), true)
+		.await
+		.unwrap_err();
+	assert!(
+		owned_object
+			.to_string()
+			.contains("core_blob_uploads_staging"),
+		"{owned_object}"
+	);
+	let unbound = sqlx::query(
+		"INSERT INTO core_blob_uploads (id, tenant, size, purpose, storage_generation) \
+		 VALUES (gen_random_uuid(), 'acme', 3, 'object', 4)",
+	)
+	.execute(&pool)
+	.await
+	.unwrap_err();
+	assert!(
+		unbound.to_string().contains("core_blob_uploads_staging"),
+		"a generation comes with its digest: {unbound}"
+	);
+	let tus_without_transfer = insert_upload(Some("tus"), Some(4), false)
+		.await
+		.unwrap_err();
+	assert!(
+		tus_without_transfer
+			.to_string()
+			.contains("core_blob_uploads_tus_purpose"),
+		"{tus_without_transfer}"
+	);
+	let unknown = insert_upload(Some("other"), Some(4), true)
+		.await
+		.unwrap_err();
+	assert!(
+		unknown.to_string().contains("core_blob_uploads_purpose"),
+		"{unknown}"
+	);
+	let unnamed = insert_upload(None, None, false).await.unwrap_err();
+	assert!(unnamed.to_string().contains("purpose"), "{unnamed}");
+
+	// A live reservation bound to a generation, a deleting marker and a
+	// generation-keyed catalogue row each refuse the downgrade without
+	// changing anything.
+	let undrained = [
+		(
+			"INSERT INTO core_blob_uploads (id, tenant, size, digest, purpose, storage_generation) \
+			 VALUES (gen_random_uuid(), 'acme', 3, $1, 'object', 7)",
+			"DELETE FROM core_blob_uploads WHERE tenant = 'acme' AND digest = $1",
+			"blob_staging_requires_drain",
+		),
+		(
+			"INSERT INTO core_blob_uploads \
+			 (id, tenant, size, digest, purpose, owner_id, storage_generation, lease_until) \
+			 VALUES (gen_random_uuid(), 'acme', 3, $1, 'snapshot', gen_random_uuid(), 7, \
+			 clock_timestamp() + interval '1 hour')",
+			"DELETE FROM core_blob_uploads WHERE tenant = 'acme' AND digest = $1",
+			"blob_staging_requires_drain",
+		),
+		(
+			"INSERT INTO core_blob_deletions \
+			 (tenant, digest, deletion_generation, storage_generation, size, catalogued) \
+			 VALUES ('acme', $1, 9, 7, 3, false)",
+			"DELETE FROM core_blob_deletions WHERE tenant = 'acme' AND digest = $1",
+			"blob_deletions_require_drain",
+		),
+		(
+			"INSERT INTO core_blobs (tenant, digest, size, storage_generation) VALUES ('acme', $1, 3, 7)",
+			"DELETE FROM core_blobs WHERE tenant = 'acme' AND digest = $1",
+			"blob_generations_require_drain",
+		),
+	];
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	for (insert, delete, guard) in undrained {
+		sqlx::query(insert)
+			.bind(digest)
+			.execute(&pool)
+			.await
+			.unwrap();
+		let before = recorded_keys(&fixture.connection).await;
+		let error = executor
+			.rollback_migrations(std::slice::from_ref(&migration))
+			.await
+			.unwrap_err();
+		assert!(error.to_string().contains(guard), "{guard}: {error}");
+		assert_eq!(recorded_keys(&fixture.connection).await, before);
+		sqlx::query(delete)
+			.bind(digest)
+			.execute(&pool)
+			.await
+			.unwrap();
+	}
+
+	// Drained, the migration reverses: the columns and the table go.
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	let present = |table: &'static str, column: &'static str| {
+		let pool = pool.clone();
+		async move {
+			sqlx::query_scalar::<_, bool>(
+				"SELECT EXISTS (SELECT 1 FROM information_schema.columns \
+				 WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2)",
+			)
+			.bind(table)
+			.bind(column)
+			.fetch_one(&pool)
+			.await
+			.unwrap()
+		}
+	};
+	for (table, column) in [
+		("core_blob_uploads", "purpose"),
+		("core_blob_uploads", "owner_id"),
+		("core_blob_uploads", "storage_generation"),
+		("core_blobs", "storage_generation"),
+		("core_blob_deletions", "deletion_generation"),
+	] {
+		assert!(!present(table, column).await, "{table}.{column}");
+	}
+	// Reservations an older binary writes meanwhile get their purpose back.
+	let (object, tus) = (Uuid::new_v4(), Uuid::new_v4());
+	sqlx::query("INSERT INTO core_blob_uploads (id, tenant, size) VALUES ($1, 'acme', 3)")
+		.bind(object)
+		.execute(&pool)
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO core_blob_uploads (id, tenant, size, tus_id, assembling, lease_until) \
+		 VALUES ($1, 'acme', 3, $2, false, clock_timestamp() + interval '2 minutes')",
+	)
+	.bind(tus)
+	.bind(Uuid::new_v4())
+	.execute(&pool)
+	.await
+	.unwrap();
+	// A blob an earlier build stored has no generation, and no build reads its
+	// key any more: the upgrade refuses it instead of losing it.
+	sqlx::query("INSERT INTO core_blobs (tenant, digest, size) VALUES ('acme', $1, 3)")
+		.bind(digest)
+		.execute(&pool)
+		.await
+		.unwrap();
+	let before = recorded_keys(&fixture.connection).await;
+	let unsupported = executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		unsupported.to_string().contains("storage_generation"),
+		"{unsupported}"
+	);
+	assert_eq!(recorded_keys(&fixture.connection).await, before);
+	sqlx::query("DELETE FROM core_blobs WHERE tenant = 'acme' AND digest = $1")
+		.bind(digest)
+		.execute(&pool)
+		.await
+		.unwrap();
+	executor.apply_migrations(&[migration]).await.unwrap();
+	let purposes: Vec<(Uuid, String)> = sqlx::query_as(
+		"SELECT id, purpose FROM core_blob_uploads WHERE tenant = 'acme' ORDER BY purpose",
+	)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		purposes,
+		vec![(object, "object".to_owned()), (tus, "tus".to_owned())]
+	);
+	for (table, column) in [
+		("core_blob_uploads", "purpose"),
+		("core_blobs", "storage_generation"),
+		("core_blob_deletions", "deletion_generation"),
+	] {
+		assert!(present(table, column).await, "{table}.{column}");
+	}
 }
 
 /// ADR 0255: 0329 adds capture provenance, Checkpoint Tree outputs,
@@ -3963,6 +4881,75 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 	tx.rollback().await.unwrap();
 }
 
+#[rstest]
+#[tokio::test]
+async fn agent_default_removals_agree_with_rust(#[future] fresh_database: MigrationFixture) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	// registry/0136 rewrote every stored removal of a retired memory tool. Rust
+	// refuses a new one; the database alone still admits the old name (#1981).
+	for (removals, expected, stored) in [
+		(json!(["connection_request"]), true, true),
+		(json!(["connection_request", "memory_lookup"]), true, true),
+		(json!(["connection_request", "memory_recall"]), false, true),
+		(
+			json!(["connection_request", "connection_request"]),
+			false,
+			false,
+		),
+		(json!(["compaction"]), false, false),
+		(json!(["unknown"]), false, false),
+	] {
+		let config = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work","remove_default":removals});
+		let rust = serde_json::from_value::<aidash_domain::registry::bindings::AgentBindings>(
+			config.clone(),
+		)
+		.unwrap()
+		.validate()
+		.is_ok();
+		assert_eq!(rust, expected, "Rust: {config}");
+		assert_eq!(
+			contract_accepts(
+				&pool,
+				"aidash_agent_bindings_is_valid",
+				vec![config.clone()]
+			)
+			.await,
+			stored,
+			"SQL: {config}"
+		);
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn native_context_policy_sql_matches_rust(#[future] fresh_database: MigrationFixture) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	for policy in [
+		json!({"version":"context-recovery/1"}),
+		json!({"version":"context-recovery/1","offload_target":0.7,"protected_tail_fraction":0.25,"reread_immunity_steps":3,"reread_summary_threshold":3,"summary":{"max_tokens":512}}),
+		json!({"version":"context-recovery/1","offload_target":0.99}),
+		json!({"version":"context-recovery/1","reread_summary_threshold":1}),
+		json!({"version":"context-recovery/1","summary":{"model":{"id":"model","version":"1.0.0"}}}),
+	] {
+		let config = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work","context_policy":policy});
+		let rust = serde_json::from_value::<aidash_domain::registry::bindings::AgentBindings>(
+			config.clone(),
+		)
+		.is_ok_and(|value| value.validate().is_ok());
+		let sql = contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![config.clone()],
+		)
+		.await;
+		assert_eq!(rust, sql, "{config}");
+	}
+}
+
 /// Values the database admits and Rust refuses, as `(field, value, Issue)`. The
 /// migration that resolves the Issue deletes the entry; a stale one fails.
 const ADMITTED_ONLY_BY_SQL: &[(&str, &str, u32)] = &[("exposure", "legacy@1", 2137)];
@@ -4222,6 +5209,53 @@ async fn model_policies_admitted_by_sql_match_rust(#[future] fresh_database: Mig
 
 #[rstest]
 #[tokio::test]
+async fn attachment_tools_migration_admits_and_reverses_the_new_contract(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_before_goals(REGISTRY_PRUNING_MIGRATIONS)
+		.await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let descriptor = serde_json::to_value(
+		aidash_domain::tool::providers::core_descriptor("aidash://fixture", "attachment_copy")
+			.unwrap(),
+	)
+	.unwrap();
+	let agent = json!({"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Work", "remove_default":["attachment_copy"]});
+	for (function, value) in [
+		("aidash_descriptor_is_valid", descriptor.clone()),
+		("aidash_agent_bindings_is_valid", agent.clone()),
+	] {
+		assert!(contract_accepts(&pool, function, vec![value]).await);
+	}
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.get_migration("registry", "0056_attachment_tools")
+			.await
+			.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	for (function, value) in [
+		("aidash_descriptor_is_valid", descriptor.clone()),
+		("aidash_agent_bindings_is_valid", agent.clone()),
+	] {
+		assert!(!contract_accepts(&pool, function, vec![value]).await);
+	}
+	executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![descriptor]).await);
+	assert!(contract_accepts(&pool, "aidash_agent_bindings_is_valid", vec![agent]).await);
+}
+
+#[rstest]
+#[tokio::test]
 async fn prompt_cache_migration_admits_new_keys_and_reverses(
 	#[future] fresh_database: MigrationFixture,
 ) {
@@ -4357,6 +5391,557 @@ async fn prompt_cache_migration_admits_new_keys_and_reverses(
 	assert_eq!(
 		constraint_definition(&pool, "registry_model_config").await,
 		upgraded
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn tool_parallelism_migration_reverses_to_deferred_exposure_and_refuses_stored_fields(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture.migrate_before_tenant_registry().await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let agent = |extra: serde_json::Value| {
+		let mut config = json!({"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Work","projection_version":"ordered","prompt_cache":"explicit"});
+		config
+			.as_object_mut()
+			.unwrap()
+			.extend(extra.as_object().unwrap().clone());
+		config
+	};
+	let parallel = json!({"tool_parallelism":2});
+	let deferred = json!({"exposure":{"version":"deferred@1"}});
+	// The 0021 bodies keep the 0019 deferred exposure contract beside the ceiling.
+	assert!(
+		contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![agent(
+				json!({"tool_parallelism":2,"exposure":{"version":"deferred@1"}})
+			)]
+		)
+		.await
+	);
+	let query = Query::select()
+		.expr(Expr::cust(
+			"pg_get_functiondef('public.guard_installation_config()'::regprocedure)",
+		))
+		.to_string(PostgresQueryBuilder);
+	let upgraded: String = sqlx::query_scalar(&query).fetch_one(&pool).await.unwrap();
+	assert!(
+		upgraded.contains("'cluster','max_steps','exposure','tool_parallelism']::text[]"),
+		"{upgraded}"
+	);
+	let migrations =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let migration = migrations
+		.into_iter()
+		.find(|m| m.app_label == "registry" && m.name == "0021_tool_parallelism")
+		.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	// Act: reverse with no stored parallelism fields.
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	// Assert: the 0019_deferred_exposure Agent contract and guard are restored.
+	assert!(
+		contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![agent(deferred)]
+		)
+		.await
+	);
+	assert!(
+		!contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![agent(parallel.clone())]
+		)
+		.await
+	);
+	let restored: String = sqlx::query_scalar(&query).fetch_one(&pool).await.unwrap();
+	assert_eq!(restored, upgraded.replace(",'tool_parallelism'", ""));
+	executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	let reapplied: String = sqlx::query_scalar(&query).fetch_one(&pool).await.unwrap();
+	assert_eq!(reapplied, upgraded);
+	// Arrange: a registered Agent declaring a Tool Parallelism ceiling.
+	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
+	let mut connection = lease.handle();
+	let model = json!({"id":"model","version":"1.0.0","kind":"model",
+		"name":{"en":"Parallel fixture"},"description":{"en":"Migration test"},
+		"config":{"provider":"openrouter","model_id":"anthropic/model",
+			"endpoint":"http://127.0.0.1:1/v1","context_window":32768,"max_output_tokens":4096,
+			"modalities":["text"],"cost":{}}});
+	Definition::objects()
+		.create_with_conn(
+			&mut connection,
+			&Definition::build()
+				.tenant("acme")
+				.id("model")
+				.version("1.0.0")
+				.kind(DefinitionKind::Model)
+				.metadata(model.into())
+				.finish(),
+		)
+		.await
+		.unwrap();
+	// A missing optional restriction on an earlier Binding must not hide a
+	// later concurrency declaration. No Tool Parallelism ceiling is present,
+	// so these rollbacks exercise the nested restriction guard itself.
+	for concurrency in [None, Some("sequential"), Some("shared_read")] {
+		let id = format!("binding-{}", concurrency.unwrap_or("unrestricted"));
+		let target = |id: &str| json!({"registry_deployment":"aidash://migration","id":id,"version":"1.0.0"});
+		let mut config = agent(json!({"bindings":[
+			{"kind":"tool","target":target("first"),"alias":"first"},
+			{"kind":"tool","target":target("second"),"alias":"second","narrow":{}},
+			{"kind":"tool","target":target("third"),"alias":"third"}
+		]}));
+		if let Some(concurrency) = concurrency {
+			config["bindings"][2]["narrow"] = json!({"concurrency":concurrency});
+		}
+		let metadata = json!({"id":id,"version":"1.0.0","kind":"agent",
+			"name":{"en":"Binding guard"},"description":{"en":"Migration test"},
+			"config":config});
+		Definition::objects()
+			.create_with_conn(
+				&mut connection,
+				&Definition::build()
+					.tenant("acme")
+					.id(id.clone())
+					.version("1.0.0")
+					.kind(DefinitionKind::Agent)
+					.metadata(metadata.into())
+					.finish(),
+			)
+			.await
+			.unwrap();
+		let result = executor
+			.rollback_migrations(std::slice::from_ref(&migration))
+			.await;
+		if concurrency.is_some() {
+			let error = result.unwrap_err();
+			assert!(
+				error.to_string().contains(
+					"definitions, packages or installations declare tool_parallelism or narrow.concurrency"
+				),
+				"{error}"
+			);
+			assert!(
+				contract_accepts(
+					&pool,
+					"aidash_agent_bindings_is_valid",
+					vec![agent(parallel.clone())]
+				)
+				.await,
+				"the denied rollback must retain the upgraded contract"
+			);
+		} else {
+			result.unwrap();
+			executor
+				.apply_migrations(std::slice::from_ref(&migration))
+				.await
+				.unwrap();
+		}
+		Definition::objects()
+			.filter(Definition::field_id().eq(id))
+			.delete_with_conn(&mut connection)
+			.await
+			.unwrap();
+	}
+
+	let metadata = json!({"id":"parallel","version":"1.0.0","kind":"agent",
+		"name":{"en":"Parallel"},"description":{"en":"Migration test"},"config":agent(parallel.clone())});
+	Definition::objects()
+		.create_with_conn(
+			&mut connection,
+			&Definition::build()
+				.tenant("acme")
+				.id("parallel")
+				.version("1.0.0")
+				.kind(DefinitionKind::Agent)
+				.metadata(metadata.into())
+				.finish(),
+		)
+		.await
+		.unwrap();
+	// Act / Assert: the stored field refuses the rollback before any DDL runs.
+	let error = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("registry 0021_tool_parallelism cannot be reversed"),
+		"{error}"
+	);
+	assert!(
+		contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![agent(parallel)]
+		)
+		.await
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn context_policy_migration_validates_policies_and_refuses_rollback_while_stored(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture.migrate_before_tenant_registry().await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let agent = |policy: serde_json::Value| {
+		json!({"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Work",
+			"tool_parallelism":2,"exposure":{"version":"deferred@1"},"context_policy":policy})
+	};
+	let summarized = json!({"version":"context-recovery/1","preserve_recent":8,
+		"overflow_retries":4,"overflow_shrink":0.5,
+		"summary":{"model":{"id":"model","version":"1.0.0"},"max_tokens":256,"call_budget":64}});
+	// Assert: the contract mirrors ContextPolicy::validate, beside the 0021 keys.
+	for valid in [
+		summarized.clone(),
+		json!({"version":"context-recovery/1"}),
+		json!({"version":"context-recovery/1","overflow_retries":0,"overflow_shrink":0.9,"summary":null}),
+		json!(null),
+	] {
+		assert!(
+			contract_accepts(
+				&pool,
+				"aidash_agent_bindings_is_valid",
+				vec![agent(valid.clone())]
+			)
+			.await,
+			"{valid}"
+		);
+	}
+	let summary = |field: serde_json::Value| {
+		let mut policy = summarized.clone();
+		policy["summary"]
+			.as_object_mut()
+			.unwrap()
+			.extend(field.as_object().unwrap().clone());
+		policy
+	};
+	for invalid in [
+		json!("context-recovery/1"),
+		json!({"version":"context-recovery/2"}),
+		json!({"preserve_recent":8}),
+		json!({"version":"context-recovery/1","unknown":true}),
+		json!({"version":"context-recovery/1","preserve_recent":5}),
+		json!({"version":"context-recovery/1","preserve_recent":1001}),
+		json!({"version":"context-recovery/1","preserve_recent":6.5}),
+		json!({"version":"context-recovery/1","preserve_recent":null}),
+		json!({"version":"context-recovery/1","overflow_retries":5}),
+		json!({"version":"context-recovery/1","overflow_shrink":0.95}),
+		json!({"version":"context-recovery/1","overflow_shrink":0.4}),
+		json!({"version":"context-recovery/1","overflow_shrink":"0.75"}),
+		json!({"version":"context-recovery/1","summary":{"max_tokens":256}}),
+		summary(json!({"max_tokens":255})),
+		summary(json!({"max_tokens":4097})),
+		summary(json!({"call_budget":0})),
+		summary(json!({"call_budget":65})),
+		summary(json!({"model":{"id":"","version":"1.0.0"}})),
+		summary(json!({"fallback":true})),
+	] {
+		assert!(
+			!contract_accepts(
+				&pool,
+				"aidash_agent_bindings_is_valid",
+				vec![agent(invalid.clone())]
+			)
+			.await,
+			"{invalid}"
+		);
+	}
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|m| m.app_label == "registry" && m.name == "0022_context_policy")
+			.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	// Act / Assert: without stored policies the reverse restores the 0021 contract.
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	let mut plain = agent(json!(null));
+	plain.as_object_mut().unwrap().remove("context_policy");
+	assert!(contract_accepts(&pool, "aidash_agent_bindings_is_valid", vec![plain]).await);
+	assert!(
+		!contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![agent(summarized.clone())]
+		)
+		.await
+	);
+	executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	// Arrange: the registry write path admits a valid policy and rejects an invalid one.
+	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
+	let mut connection = lease.handle();
+	let model = json!({"id":"model","version":"1.0.0","kind":"model",
+		"name":{"en":"Context fixture"},"description":{"en":"Migration test"},
+		"config":{"provider":"openrouter","model_id":"anthropic/model",
+			"endpoint":"http://127.0.0.1:1/v1","context_window":32768,"max_output_tokens":4096,
+			"modalities":["text"],"cost":{}}});
+	Definition::objects()
+		.create_with_conn(
+			&mut connection,
+			&Definition::build()
+				.tenant("acme")
+				.id("model")
+				.version("1.0.0")
+				.kind(DefinitionKind::Model)
+				.metadata(model.into())
+				.finish(),
+		)
+		.await
+		.unwrap();
+	let definition = |id: &str, policy: serde_json::Value| {
+		Definition::build()
+			.tenant("acme")
+			.id(id)
+			.version("1.0.0")
+			.kind(DefinitionKind::Agent)
+			.metadata(
+				json!({"id":id,"version":"1.0.0","kind":"agent",
+					"name":{"en":"Context policy"},"description":{"en":"Migration test"},
+					"config":agent(policy)})
+				.into(),
+			)
+			.finish()
+	};
+	assert!(
+		Definition::objects()
+			.create_with_conn(
+				&mut connection,
+				&definition(
+					"unbounded",
+					json!({"version":"context-recovery/1","overflow_retries":5})
+				),
+			)
+			.await
+			.is_err(),
+		"the database contract must reject an invalid Context Policy"
+	);
+	Definition::objects()
+		.create_with_conn(
+			&mut connection,
+			&definition("recovering", summarized.clone()),
+		)
+		.await
+		.unwrap();
+	// Act / Assert: the stored policy refuses the rollback before any DDL runs.
+	let error = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		error.to_string().contains(
+			"registry 0022_context_policy cannot be reversed: definitions, packages or installations declare context_policy"
+		),
+		"{error}"
+	);
+	assert!(
+		contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![agent(summarized)]
+		)
+		.await,
+		"the denied rollback must retain the upgraded contract"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn completion_policy_migration_validates_policies_and_refuses_rollback_while_stored(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_before_goals(REGISTRY_PRUNING_MIGRATIONS)
+		.await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let agent = |policy: serde_json::Value| {
+		json!({"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Work",
+			"context_policy":{"version":"context-recovery/1"},"completion":policy})
+	};
+	let check = |field: serde_json::Value| {
+		let mut check = json!({"name":"tests","capability":"shell","command":"cargo test"});
+		check
+			.as_object_mut()
+			.unwrap()
+			.extend(field.as_object().unwrap().clone());
+		json!({"version":"checks/1","checks":[check]})
+	};
+	let full = json!({"version":"checks/1","repair_allowance":16,"verification_seconds":3600,
+		"exception":true,"checks":[
+			{"name":"build","capability":"shell","command":"make","timeout_seconds":600,"when":"always"},
+			{"name":"unit-tests_2","capability":"shell","command":"make test","timeout_seconds":null,"when":"content_changed"}]});
+	let many_checks = json!({"version":"checks/1","repair_allowance":17,
+		"checks":(0..9).map(|index| json!({
+			"name":format!("check-{index}"),"capability":"shell","command":"make test"
+		})).collect::<Vec<_>>()});
+	// Assert: the contract mirrors CompletionPolicy::validate beside the 0022 keys.
+	for valid in [full.clone(), many_checks, check(json!({})), json!(null)] {
+		assert!(
+			contract_accepts(
+				&pool,
+				"aidash_agent_bindings_is_valid",
+				vec![agent(valid.clone())]
+			)
+			.await,
+			"{valid}"
+		);
+	}
+	for invalid in [
+		json!("checks/1"),
+		json!({"version":"checks/2","checks":[{"name":"t","capability":"shell","command":"x"}]}),
+		json!({"version":"checks/1","checks":[]}),
+		json!({"version":"checks/1","checks":[{"name":"t","capability":"shell","command":"x"}],"repair_allowance":4294967296_u64}),
+		json!({"version":"checks/1","checks":[{"name":"t","capability":"shell","command":"x"}],"verification_seconds":0}),
+		json!({"version":"checks/1","checks":[{"name":"t","capability":"shell","command":"x"}],"exception":"yes"}),
+		// CompletionPolicy has no Option for these, so an explicit null is not
+		// an omission.
+		json!({"version":"checks/1","checks":[{"name":"t","capability":"shell","command":"x"}],"repair_allowance":null}),
+		json!({"version":"checks/1","checks":[{"name":"t","capability":"shell","command":"x"}],"verification_seconds":null}),
+		json!({"version":"checks/1","checks":[{"name":"t","capability":"shell","command":"x"}],"exception":null}),
+		json!({"version":"checks/1","checks":null}),
+		json!({"version":"checks/1","checks":[{"name":"t","capability":"shell","command":"x"}],"unknown":true}),
+		json!({"version":"checks/1","checks":[{"name":"t","capability":"shell","command":"x"},{"name":"t","capability":"shell","command":"y"}]}),
+		check(json!({"capability":"code_interpreter"})),
+		check(json!({"name":"Tests"})),
+		check(json!({"name":"-tests"})),
+		check(json!({"command":"  "})),
+		// Blank to Rust's `trim`, not just to one-argument `btrim`.
+		check(json!({"command":"\t\n\u{3000}"})),
+		check(json!({"command":"x".repeat(65_537)})),
+		check(json!({"timeout_seconds":0})),
+		check(json!({"timeout_seconds":601})),
+		check(json!({"when":"sometimes"})),
+		check(json!({"when":null})),
+		check(json!({"arguments":"chosen by the model"})),
+	] {
+		assert!(
+			!contract_accepts(
+				&pool,
+				"aidash_agent_bindings_is_valid",
+				vec![agent(invalid.clone())]
+			)
+			.await,
+			"{invalid}"
+		);
+	}
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|m| m.app_label == "registry" && m.name == "0029_completion_policy")
+			.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	// Act / Assert: without stored policies the reverse restores the 0022 contract.
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	let mut plain = agent(json!(null));
+	plain.as_object_mut().unwrap().remove("completion");
+	assert!(contract_accepts(&pool, "aidash_agent_bindings_is_valid", vec![plain]).await);
+	assert!(
+		!contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![agent(full.clone())]
+		)
+		.await
+	);
+	executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	// Arrange: the registry write path stores a valid policy.
+	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
+	let mut connection = lease.handle();
+	let model = json!({"id":"model","version":"1.0.0","kind":"model",
+		"name":{"en":"Completion fixture"},"description":{"en":"Migration test"},
+		"config":{"provider":"openrouter","model_id":"anthropic/model",
+			"endpoint":"http://127.0.0.1:1/v1","context_window":32768,"max_output_tokens":4096,
+			"modalities":["text"],"cost":{}}});
+	Definition::objects()
+		.create_with_conn(
+			&mut connection,
+			&Definition::build()
+				.tenant("acme")
+				.id("model")
+				.version("1.0.0")
+				.kind(DefinitionKind::Model)
+				.metadata(model.into())
+				.finish(),
+		)
+		.await
+		.unwrap();
+	Definition::objects()
+		.create_with_conn(
+			&mut connection,
+			&Definition::build()
+				.tenant("acme")
+				.id("verified")
+				.version("1.0.0")
+				.kind(DefinitionKind::Agent)
+				.metadata(
+					json!({"id":"verified","version":"1.0.0","kind":"agent",
+						"name":{"en":"Completion policy"},"description":{"en":"Migration test"},
+						"config":agent(full.clone())})
+					.into(),
+				)
+				.finish(),
+		)
+		.await
+		.unwrap();
+	// Act / Assert: the stored policy refuses the rollback before any DDL runs.
+	let error = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		error.to_string().contains(
+			"registry 0029_completion_policy cannot be reversed: Agent definitions declare completion"
+		),
+		"{error}"
+	);
+	assert!(
+		contract_accepts(&pool, "aidash_agent_bindings_is_valid", vec![agent(full)]).await,
+		"the denied rollback must retain the upgraded contract"
 	);
 }
 
@@ -4551,6 +6136,224 @@ async fn agent_plugins_migration_validates_references_and_refuses_rollback_while
 	);
 	assert!(
 		contract_accepts(&pool, "aidash_agent_bindings_is_valid", vec![referenced]).await,
+		"the denied rollback must retain the upgraded contract"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn agent_plugin_settings_migration_validates_the_key_and_refuses_rollback_while_stored(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_before_goals(REGISTRY_PRUNING_MIGRATIONS)
+		.await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let agent = |settings: serde_json::Value| {
+		json!({"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Work",
+			"agent_plugin_settings":settings})
+	};
+	let digest = format!("sha256:{}", "ab01".repeat(16));
+	// The current validator must accept both independently versioned contracts.
+	for version in ["legacy@1", "structured@3", "structured@4"] {
+		let mut combined = agent(json!({"acme":{"docs":{"tools":["search"]}}}));
+		combined["projection_version"] = json!("native");
+		combined["harness_contract"] = json!(version);
+		assert!(
+			contract_accepts(
+				&pool,
+				"aidash_agent_bindings_is_valid",
+				vec![combined.clone()]
+			)
+			.await,
+			"Harness Contract and Agent Plugin settings must coexist: {version}"
+		);
+		combined["harness_contract"] = json!("structured@99");
+		assert!(!contract_accepts(&pool, "aidash_agent_bindings_is_valid", vec![combined]).await);
+	}
+	// The compaction rebuild (#850) retired the implicit compaction default.
+	// Agent Plugin settings must not bring back a removal of it, with or
+	// without a Decider Binding.
+	let mut compaction = json!({"schema_version":1,"model":{"id":"model","version":"1.0.0"},
+		"instructions":"Work","remove_default":["compaction"]});
+	let mut deferred_compaction = compaction.clone();
+	deferred_compaction["exposure"] = json!({"version":"deferred@1"});
+	compaction["bindings"] = json!([{"kind":"decider",
+		"target":{"registry_deployment":"aidash://local","id":"decider","version":"1.0.0"},
+		"narrow":{"decision":{"threshold":"3fd0000000000000","preserve_recent":8,
+			"forbid_apply":true,"max_calls_per_run":2}}}]);
+	let compaction_agents = [deferred_compaction, compaction];
+	for config in &compaction_agents {
+		let mut with_settings = config.clone();
+		with_settings["agent_plugin_settings"] = json!({"acme":{"docs":{"tools":["search"]}}});
+		assert!(
+			!contract_accepts(&pool, "aidash_agent_bindings_is_valid", vec![with_settings]).await,
+			"Agent Plugin settings must not revive the compaction default: {config}"
+		);
+	}
+	// Assert: the contract mirrors PluginSettings' shape: plugin to server to settings.
+	for valid in [
+		json!({}),
+		json!({"acme":{}}),
+		json!({"acme":{"docs":{}}}),
+		json!({"acme":{"docs":{"tools":["search","fetch"]}}}),
+		json!({"acme":{"docs":{"tools":[]}}}),
+		json!({"acme":{"docs":{"tools":null,"exposure":null}}}),
+		json!({"acme":{"docs":{"exposure":"eager"},"wiki":{"exposure":"deferred"}}}),
+		json!({"acme":{"docs":{"read_only":[]}}}),
+		json!({"acme":{"docs":{"tools":["search"],"exposure":"eager",
+			"read_only":[{"name":"search","schema_digest":digest}]}}}),
+		json!({"acme":{"docs":{}},"globex":{"api":{"exposure":"eager"}}}),
+	] {
+		assert!(
+			contract_accepts(
+				&pool,
+				"aidash_agent_bindings_is_valid",
+				vec![agent(valid.clone())]
+			)
+			.await,
+			"{valid}"
+		);
+	}
+	for invalid in [
+		json!(null),
+		json!([]),
+		json!("settings"),
+		json!({"acme":null}),
+		json!({"acme":[]}),
+		json!({"acme":"docs"}),
+		json!({"acme":{"docs":null}}),
+		json!({"acme":{"docs":[]}}),
+		json!({"acme":{"docs":{"tool":["search"]}}}),
+		json!({"acme":{"docs":{"tools":"search"}}}),
+		json!({"acme":{"docs":{"tools":{}}}}),
+		json!({"acme":{"docs":{"tools":[1]}}}),
+		json!({"acme":{"docs":{"exposure":{"mode":"eager"}}}}),
+		json!({"acme":{"docs":{"exposure":"lazy"}}}),
+		json!({"acme":{"docs":{"exposure":true}}}),
+		json!({"acme":{"docs":{"read_only":null}}}),
+		json!({"acme":{"docs":{"read_only":{}}}}),
+		json!({"acme":{"docs":{"read_only":["search"]}}}),
+		json!({"acme":{"docs":{"read_only":[{"name":"search"}]}}}),
+		json!({"acme":{"docs":{"read_only":[{"schema_digest":digest}]}}}),
+		json!({"acme":{"docs":{"read_only":[{"name":1,"schema_digest":digest}]}}}),
+		json!({"acme":{"docs":{"read_only":[{"name":"search","schema_digest":7}]}}}),
+		json!({"acme":{"docs":{"read_only":[{"name":"search","schema_digest":digest,"note":"x"}]}}}),
+	] {
+		assert!(
+			!contract_accepts(
+				&pool,
+				"aidash_agent_bindings_is_valid",
+				vec![agent(invalid.clone())]
+			)
+			.await,
+			"{invalid}"
+		);
+	}
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|m| m.app_label == "registry" && m.name == "0045_agent_plugin_settings")
+			.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	// Act / Assert: without stored settings the reverse restores the 0042 contract.
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	for config in &compaction_agents {
+		assert!(
+			contract_accepts(
+				&pool,
+				"aidash_agent_bindings_is_valid",
+				vec![config.clone()]
+			)
+			.await,
+			"rollback must retain the compaction contract: {config}"
+		);
+	}
+	assert!(
+		!contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![agent(json!({"acme":{"docs":{}}}))]
+		)
+		.await
+	);
+	assert!(
+		contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![
+				json!({"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Work","agent_plugins":[]})
+			]
+		)
+		.await
+	);
+	executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	// Arrange: the registry write path stores a definition with settings.
+	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
+	let mut connection = lease.handle();
+	let model = json!({"id":"model","version":"1.0.0","kind":"model",
+		"name":{"en":"Plugin fixture"},"description":{"en":"Migration test"},
+		"config":{"provider":"openrouter","model_id":"anthropic/model",
+			"endpoint":"http://127.0.0.1:1/v1","context_window":32768,"max_output_tokens":4096,
+			"modalities":["text"],"cost":{}}});
+	Definition::objects()
+		.create_with_conn(
+			&mut connection,
+			&Definition::build()
+				.tenant("acme")
+				.id("model")
+				.version("1.0.0")
+				.kind(DefinitionKind::Model)
+				.metadata(model.into())
+				.finish(),
+		)
+		.await
+		.unwrap();
+	let stored = agent(json!({"acme":{"docs":{"tools":["search"]}}}));
+	Definition::objects()
+		.create_with_conn(
+			&mut connection,
+			&Definition::build()
+				.tenant("acme")
+				.id("tooled")
+				.version("1.0.0")
+				.kind(DefinitionKind::Agent)
+				.metadata(
+					json!({"id":"tooled","version":"1.0.0","kind":"agent",
+						"name":{"en":"Plugin agent"},"description":{"en":"Migration test"},
+						"config":stored.clone()})
+					.into(),
+				)
+				.finish(),
+		)
+		.await
+		.unwrap();
+	// Act / Assert: the stored settings refuse the rollback before any DDL runs.
+	let error = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		error.to_string().contains(
+			"registry 0045_agent_plugin_settings cannot be reversed: Agent definitions declare agent_plugin_settings"
+		),
+		"{error}"
+	);
+	assert!(
+		contract_accepts(&pool, "aidash_agent_bindings_is_valid", vec![stored]).await,
 		"the denied rollback must retain the upgraded contract"
 	);
 }
@@ -4826,6 +6629,441 @@ async fn harness_contract_rollback_refuses_stored_packages_and_snapshots(
 
 #[rstest]
 #[tokio::test]
+async fn removed_harness_contracts_refuse_the_upgrade_while_still_stored(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_before_goals(REGISTRY_PRUNING_MIGRATIONS)
+		.await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|m| {
+				m.app_label == "registry" && m.name == "0055_remove_structured_harness_contracts"
+			})
+			.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	let agent = |contract: &str| {
+		json!({"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Work",
+			"projection_version":"native","harness_contract":contract})
+	};
+	// The upgraded validator accepts only the kept versions.
+	for (contract, accepted) in [
+		("legacy@1", true),
+		("structured@1", false),
+		("structured@2", false),
+		("structured@3", true),
+	] {
+		assert_eq!(
+			contract_accepts(
+				&pool,
+				"aidash_agent_bindings_is_valid",
+				vec![agent(contract)]
+			)
+			.await,
+			accepted,
+			"{contract}"
+		);
+	}
+	// Rollback restores the 0054 validator.
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	assert!(
+		contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![agent("structured@1")]
+		)
+		.await
+	);
+	// Act / Assert: a package declaring a removed version refuses the upgrade.
+	// The fixture inserts directly, outside the Marketplace publication workflow.
+	sqlx::query("ALTER TABLE marketplace_versions DISABLE TRIGGER USER")
+		.execute(&pool)
+		.await
+		.unwrap();
+	let manifest =
+		json!({"entity":{"kind":"agent","config":{"harness_contract":"structured@1"}}}).to_string();
+	sqlx::query("INSERT INTO marketplace_versions (key, document, repository, owner, package_id, version, kind, source_id, source_version, source_content) VALUES ('fixture', $1, 'r', 'o', 'p', '1', 'agent', 'a', '1', '')")
+		.bind(json!({"manifest_source":manifest})).execute(&pool).await.unwrap();
+	let error = executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("packages declare structured@1 or structured@2"),
+		"{error}"
+	);
+	assert!(
+		contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![agent("structured@1")]
+		)
+		.await,
+		"the refused upgrade must keep the earlier validator"
+	);
+	sqlx::query("DELETE FROM marketplace_versions WHERE key = 'fixture'")
+		.execute(&pool)
+		.await
+		.unwrap();
+	// An Agent definition declaring a removed version refuses the upgrade.
+	fixture.tenant_root("acme").await;
+	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
+	let mut connection = lease.handle();
+	let model = json!({"id":"model","version":"1.0.0","kind":"model",
+		"name":{"en":"Model"},"description":{"en":"Migration test"},
+		"config":{"provider":"openrouter","model_id":"anthropic/model",
+			"endpoint":"http://127.0.0.1:1/v1","context_window":32768,"max_output_tokens":4096,
+			"modalities":["text"],"cost":{}}});
+	Definition::objects()
+		.create_with_conn(
+			&mut connection,
+			&Definition::build()
+				.tenant("acme")
+				.id("model")
+				.version("1.0.0")
+				.kind(DefinitionKind::Model)
+				.metadata(model.into())
+				.finish(),
+		)
+		.await
+		.unwrap();
+	let stored = Definition::build()
+		.tenant("acme")
+		.id("agent")
+		.version("1.0.0")
+		.kind(DefinitionKind::Agent)
+		.metadata(
+			json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},
+				"description":{"en":"Migration test"},"config":agent("structured@2")})
+			.into(),
+		)
+		.finish();
+	Definition::objects()
+		.create_with_conn(&mut connection, &stored)
+		.await
+		.unwrap();
+	let error = executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("Agent definitions declare structured@1 or structured@2"),
+		"{error}"
+	);
+	sqlx::query("DELETE FROM registry WHERE kind = 'agent'")
+		.execute(&pool)
+		.await
+		.unwrap();
+	// The guard reads the table under its name before #1009; a stand-in holds
+	// the Run snapshots, apart from the Task executions' lifecycle constraints.
+	sqlx::query("CREATE TABLE public.runs (context jsonb NOT NULL)")
+		.execute(&pool)
+		.await
+		.unwrap();
+	for snapshot in [
+		json!({"definitions":[{"definition":{"kind":"agent","config":{"harness_contract":"structured@1"}}}]}),
+		json!({"foreign_agents":[{"definitions":[{"definition":{"kind":"agent","config":{"harness_contract":"structured@2"}}}]}]}),
+	] {
+		sqlx::query("INSERT INTO public.runs (context) VALUES ($1)")
+			.bind(json!({"binding_snapshot":snapshot}))
+			.execute(&pool)
+			.await
+			.unwrap();
+		let error = executor
+			.apply_migrations(std::slice::from_ref(&migration))
+			.await
+			.unwrap_err();
+		assert!(
+			error
+				.to_string()
+				.contains("Runs pin Agent definitions declaring structured@1 or structured@2"),
+			"{error}"
+		);
+		sqlx::query("DELETE FROM public.runs")
+			.execute(&pool)
+			.await
+			.unwrap();
+	}
+	// With nothing stored, the upgrade applies and rejects the removed versions.
+	executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	assert!(
+		!contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![agent("structured@1")]
+		)
+		.await
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn agent_plugin_copies_key_by_tenant_and_digest_and_check_their_documents(
+	#[future] fresh_database: MigrationFixture,
+) {
+	use aidash_server::apps::registry::models::AgentPluginCopy;
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	fixture.tenant_root("globex").await;
+	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
+	let mut connection = lease.handle();
+	let digest = format!("sha256:{}", "cd23".repeat(16));
+	let copy = |tenant: &str, digest: &str, plugin: serde_json::Value, files: serde_json::Value| {
+		AgentPluginCopy::build()
+			.tenant(tenant)
+			.digest(digest)
+			.name("tools")
+			.source("https://github.com/acme/tools/tree/0123456789abcdef0123456789abcdef01234567")
+			.plugin(plugin.into())
+			.files(files.into())
+			.denied(json!([]).into())
+			.entitlement_expires_at(None)
+			.finish()
+	};
+	let plugin = json!({"digest":digest,"manifest":{"name":"tools"}});
+	// Act
+	let created = AgentPluginCopy::objects()
+		.create_with_conn(
+			&mut connection,
+			&copy("acme", &digest, plugin.clone(), json!([])),
+		)
+		.await;
+	let other_tenant = AgentPluginCopy::objects()
+		.create_with_conn(
+			&mut connection,
+			&copy("globex", &digest, plugin.clone(), json!([])),
+		)
+		.await;
+	let duplicate = AgentPluginCopy::objects()
+		.create_with_conn(
+			&mut connection,
+			&copy("acme", &digest, plugin.clone(), json!([])),
+		)
+		.await;
+	let unknown_tenant = AgentPluginCopy::objects()
+		.create_with_conn(
+			&mut connection,
+			&copy("initech", &digest, plugin.clone(), json!([])),
+		)
+		.await;
+	let bad_digest = AgentPluginCopy::objects()
+		.create_with_conn(
+			&mut connection,
+			&copy(
+				"acme",
+				"sha256:ABCD",
+				json!({"digest":"sha256:ABCD"}),
+				json!([]),
+			),
+		)
+		.await;
+	let other_digest = format!("sha256:{}", "ef45".repeat(16));
+	let mismatched = AgentPluginCopy::objects()
+		.create_with_conn(
+			&mut connection,
+			&copy("acme", &other_digest, plugin.clone(), json!([])),
+		)
+		.await;
+	let files_not_array = AgentPluginCopy::objects()
+		.create_with_conn(
+			&mut connection,
+			&copy(
+				"acme",
+				&other_digest,
+				json!({"digest":other_digest}),
+				json!({}),
+			),
+		)
+		.await;
+	// Assert
+	assert!(created.is_ok(), "{created:?}");
+	assert!(other_tenant.is_ok(), "{other_tenant:?}");
+	assert!(duplicate.is_err(), "a Tenant keeps one copy per digest");
+	assert!(
+		unknown_tenant.is_err(),
+		"the Tenant must have a root record"
+	);
+	assert!(
+		bad_digest.is_err(),
+		"the digest is sha256: and lowercase hex"
+	);
+	assert!(
+		mismatched.is_err(),
+		"the plugin document carries the key's digest"
+	);
+	assert!(files_not_array.is_err(), "files are an array");
+}
+
+#[rstest]
+#[tokio::test]
+async fn degraded_context_migration_admits_only_workspace_opt_ins_and_refuses_rollback_while_stored(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let source = |source: serde_json::Value| json!({"schema_version":1,"source":source});
+	let accepts = |config: serde_json::Value, kind: &'static str| {
+		let pool = pool.clone();
+		async move {
+			contract_accepts(&pool, "aidash_context_is_valid", vec![config, json!(kind)]).await
+		}
+	};
+	let degrade = source(json!({"adapter":"workspace_retrieval","on_unavailable":"degrade"}));
+	// Assert: only workspace_retrieval may declare pause or degrade (ADR 0059).
+	for valid in [
+		source(json!({"adapter":"workspace_retrieval"})),
+		source(json!({"adapter":"workspace_retrieval","on_unavailable":"pause"})),
+		degrade.clone(),
+	] {
+		assert!(accepts(valid.clone(), "source").await, "{valid}");
+	}
+	for (invalid, kind) in [
+		(
+			source(json!({"adapter":"workspace_retrieval","on_unavailable":"skip"})),
+			"source",
+		),
+		(
+			source(json!({"adapter":"workspace_retrieval","on_unavailable":null})),
+			"source",
+		),
+		(
+			source(json!({"adapter":"workspace_retrieval","on_unavailable":true})),
+			"source",
+		),
+		(
+			source(json!({"adapter":"semantic_memory","on_unavailable":"degrade"})),
+			"memory",
+		),
+	] {
+		assert!(!accepts(invalid.clone(), kind).await, "{invalid}");
+	}
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|m| m.app_label == "registry" && m.name == "0032_degraded_context")
+			.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	// Act / Assert: without stored opt-ins the reverse restores the 0011 validator.
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	assert!(accepts(source(json!({"adapter":"workspace_retrieval"})), "source").await);
+	assert!(!accepts(degrade.clone(), "source").await);
+	executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	// Arrange: the registry write path stores an opted-in source.
+	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
+	let mut connection = lease.handle();
+	Definition::objects()
+		.create_with_conn(
+			&mut connection,
+			&Definition::build()
+				.tenant("acme")
+				.id("workspace")
+				.version("1.0.0")
+				.kind(DefinitionKind::Source)
+				.metadata(
+					json!({"id":"workspace","version":"1.0.0","kind":"source",
+						"name":{"en":"Workspace"},"description":{"en":"Migration test"},
+						"config":degrade.clone()})
+					.into(),
+				)
+				.finish(),
+		)
+		.await
+		.unwrap();
+	// Act / Assert: the stored opt-in refuses the rollback before any DDL runs.
+	let error = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("registry 0032_degraded_context cannot be reversed: 1 Definitions"),
+		"{error}"
+	);
+	assert!(
+		accepts(degrade, "source").await,
+		"the denied rollback must retain the upgraded validator"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn model_streaming_migration_composes_with_deferred_exposure_guard(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture.migrate_before_tenant_registry().await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let query = Query::select()
+		.expr(Expr::cust(
+			"pg_get_functiondef('public.guard_installation_config()'::regprocedure)",
+		))
+		.to_string(PostgresQueryBuilder);
+	// The later 0021_tool_parallelism appends `tool_parallelism` to this allowlist.
+	let exposure = "'remove_default','cluster','max_steps','exposure','tool_parallelism']::text[]";
+	let upgraded: String = sqlx::query_scalar(&query).fetch_one(&pool).await.unwrap();
+	assert!(upgraded.contains(exposure), "{upgraded}");
+	assert!(
+		upgraded.contains("'streaming','stream_stall_timeout_secs'"),
+		"{upgraded}"
+	);
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|m| m.app_label == "registry" && m.name == "0020_model_streaming_config")
+			.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	// Act
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	// Assert: rollback withdraws only the streaming checks, keeping 0019's guard.
+	let restored: String = sqlx::query_scalar(&query).fetch_one(&pool).await.unwrap();
+	assert!(restored.contains(exposure), "{restored}");
+	assert!(!restored.contains("stream"), "{restored}");
+}
+
+#[rstest]
+#[tokio::test]
 async fn binding_memory_merge_preserves_native_packages_and_restores_legacy_descriptors(
 	#[future] fresh_database: MigrationFixture,
 ) {
@@ -4912,6 +7150,169 @@ async fn binding_memory_merge_preserves_native_packages_and_restores_legacy_desc
 	executor.apply_migrations(&[migration]).await.unwrap();
 	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![current]).await);
 	assert!(!contract_accepts(&pool, "aidash_descriptor_is_valid", vec![legacy]).await);
+}
+
+#[rstest]
+#[case::retention(
+	"0027_memory_retention_lookup",
+	"memory_unit_retention",
+	"idx_memory_unit_retention_bank_id_dormant_policy_pinned",
+	"USING btree (bank_id, dormant_policy, pinned)"
+)]
+#[case::run_reads_by_unit(
+	"0029_memory_run_read_lookup",
+	"memory_run_reads",
+	"idx_memory_run_reads_unit_id_run_id_revision",
+	"USING btree (unit_id, run_id, revision)"
+)]
+#[tokio::test]
+async fn memory_lookup_index_upgrades_and_reverses_without_rewriting_tables(
+	#[future] fresh_database: MigrationFixture,
+	#[case] name: &str,
+	#[case] table: &str,
+	#[case] index: &str,
+	#[case] definition: &str,
+) {
+	let fixture = fresh_database.await;
+	let migrations =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let lookup = migrations
+		.iter()
+		.find(|migration| migration.app_label == "knowledge" && migration.name == name)
+		.unwrap()
+		.clone();
+	// The baseline omits the lookup and every migration that depends on it, so
+	// later knowledge migrations never run ahead of their missing parent.
+	let mut excluded = vec![(lookup.app_label.to_string(), lookup.name.to_string())];
+	loop {
+		let descendants: Vec<_> = migrations
+			.iter()
+			.filter(|migration| {
+				let key = (migration.app_label.to_string(), migration.name.to_string());
+				!excluded.contains(&key)
+					&& migration
+						.dependencies
+						.iter()
+						.any(|(app, name)| excluded.contains(&(app.to_string(), name.to_string())))
+			})
+			.map(|migration| (migration.app_label.to_string(), migration.name.to_string()))
+			.collect();
+		if descendants.is_empty() {
+			break;
+		}
+		excluded.extend(descendants);
+	}
+	let baseline: Vec<_> = migrations
+		.into_iter()
+		.filter(|migration| {
+			!excluded.contains(&(migration.app_label.to_string(), migration.name.to_string()))
+		})
+		.collect();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	executor.apply_migrations(&baseline).await.unwrap();
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let query = Query::select()
+		.column(Alias::new("indexdef"))
+		.from((Alias::new("pg_catalog"), Alias::new("pg_indexes")))
+		.and_where(Expr::col("schemaname").eq("public"))
+		.and_where(Expr::col("tablename").eq(table))
+		.and_where(Expr::col("indexname").eq(index))
+		.to_string(PostgresQueryBuilder);
+	assert!(
+		sqlx::query_scalar::<_, String>(&query)
+			.fetch_all(&pool)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	executor
+		.apply_migrations(std::slice::from_ref(&lookup))
+		.await
+		.unwrap();
+	let created: Vec<String> = sqlx::query_scalar(&query).fetch_all(&pool).await.unwrap();
+	assert_eq!(created.len(), 1);
+	assert!(created[0].contains(definition), "{}", created[0]);
+	executor
+		.rollback_migrations(std::slice::from_ref(&lookup))
+		.await
+		.unwrap();
+	assert!(
+		sqlx::query_scalar::<_, String>(&query)
+			.fetch_all(&pool)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	executor.apply_migrations(&[lookup]).await.unwrap();
+	let reapplied: Vec<String> = sqlx::query_scalar(&query).fetch_all(&pool).await.unwrap();
+	assert_eq!(reapplied, created);
+}
+
+#[rstest]
+#[tokio::test]
+async fn deferred_exposure_contract_rejects_retired_budget_keys(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let agent = |exposure: serde_json::Value| json!({"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Assist.","exposure":exposure});
+	assert!(
+		contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![agent(json!({"version":"deferred@1"}))]
+		)
+		.await
+	);
+	for budget in ["metadata_bytes", "schema_bytes", "skill_bytes"] {
+		for value in [json!(4096), serde_json::Value::Null] {
+			let mut exposure = json!({"version":"deferred@1"});
+			exposure[budget] = value;
+			assert!(
+				!contract_accepts(
+					&pool,
+					"aidash_agent_bindings_is_valid",
+					vec![agent(exposure)]
+				)
+				.await,
+				"{budget}"
+			);
+		}
+	}
+	let descriptor = |operation: &str| {
+		json!({
+			"registry_deployment": "aidash://fixture",
+			"provider": "core.exposure@1",
+			"operation": operation,
+			"default_alias": operation,
+			"tier": "builtin",
+			"narrow": {},
+		})
+	};
+	assert!(
+		contract_accepts(
+			&pool,
+			"aidash_descriptor_is_valid",
+			vec![descriptor("capability_load")]
+		)
+		.await
+	);
+	// Historical `aidash.capability_unload@1.0.0` descriptors remain admissible in
+	// storage so Cell moves, shared refreshes, and backup restores never fail CHECK 23514;
+	// new Tool registration and execution refuse `capability_unload` at ingress (ADR 0272).
+	assert!(
+		contract_accepts(
+			&pool,
+			"aidash_descriptor_is_valid",
+			vec![descriptor("capability_unload")]
+		)
+		.await
+	);
 }
 
 #[rstest]
@@ -6401,6 +8802,115 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 	);
 }
 
+#[rstest]
+#[tokio::test]
+async fn deferred_exposure_rollback_is_refused_while_an_agent_uses_exposure(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture.migrate_before_tenant_registry().await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let deferred = json!({"schema_version":1,"model":{"id":"exposure-model","version":"1.0.0"},
+		"instructions":"Assist.","exposure":{"version":"deferred@1"}});
+	let migrations =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let registry = |name: &str| {
+		migrations
+			.iter()
+			.find(|m| m.app_label == "registry" && m.name == name)
+			.cloned()
+			.unwrap()
+	};
+	let migration = registry("0019_deferred_exposure");
+	// The later 0021_tool_parallelism migration rewrites the same contracts.
+	let later = registry("0021_tool_parallelism");
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	// Act / Assert: without exposure data the reverse restores the 0018 contract.
+	executor
+		.rollback_migrations(std::slice::from_ref(&later))
+		.await
+		.unwrap();
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	assert!(
+		!contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![deferred.clone()]
+		)
+		.await
+	);
+	executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	executor
+		.apply_migrations(std::slice::from_ref(&later))
+		.await
+		.unwrap();
+	assert!(
+		contract_accepts(
+			&pool,
+			"aidash_agent_bindings_is_valid",
+			vec![deferred.clone()]
+		)
+		.await
+	);
+	// Arrange: register an Agent with a deferred Exposure policy.
+	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
+	let mut connection = lease.handle();
+	let model = json!({"id":"exposure-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Exposure fixture"},"description":{"en":"Migration test"},
+		"config":{"provider":"openrouter","model_id":"anthropic/model",
+			"endpoint":"http://127.0.0.1:1/v1","context_window":32768,"max_output_tokens":4096,
+			"modalities":["text"],"cost":{},
+			"projection_versions":["legacy","ordered"],"cache_mode":"none"}});
+	let agent = json!({"id":"exposure-agent","version":"1.0.0","kind":"agent",
+		"name":{"en":"Exposure agent"},"description":{"en":"Migration test"},
+		"config":deferred.clone()});
+	for (id, kind, metadata) in [
+		("exposure-model", DefinitionKind::Model, model),
+		("exposure-agent", DefinitionKind::Agent, agent),
+	] {
+		let definition = Definition::build()
+			.tenant("acme")
+			.id(id)
+			.version("1.0.0")
+			.kind(kind)
+			.metadata(metadata.into())
+			.finish();
+		Definition::objects()
+			.create_with_conn(&mut connection, &definition)
+			.await
+			.unwrap();
+	}
+	// Act
+	executor
+		.rollback_migrations(std::slice::from_ref(&later))
+		.await
+		.unwrap();
+	let error = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	// Assert: the guard refuses before any contract is restored.
+	assert!(
+		error
+			.to_string()
+			.contains("registry 0019_deferred_exposure cannot be reversed: 1 Definitions"),
+		"{error}"
+	);
+	assert!(contract_accepts(&pool, "aidash_agent_bindings_is_valid", vec![deferred]).await);
+}
+
 /// PostgreSQL owns immutable grace deadlines and one open deletion per Node;
 /// a restored deletion remains historical and does not block a later deletion.
 #[rstest]
@@ -6679,6 +9189,76 @@ async fn node_deletion_schema_roundtrips_with_registered_model_state(
 	}
 }
 
+/// The audit target survives physical purge and cannot name another Tenant's
+/// Node. HTTP history assertions cannot establish these database constraints.
+#[rstest]
+#[tokio::test]
+async fn node_administration_audit_preserves_permanent_tenant_ownership(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	aidash_server::bootstrap::migrations::run(&migration_context(&fixture.url))
+		.await
+		.unwrap();
+	fixture.tenant_root("acme").await;
+	fixture.tenant_root("sibling").await;
+	let pool = PgPool::connect(&fixture.url).await.unwrap();
+	let name = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let insert = "INSERT INTO dashboard_administration_history (id,occurred_at,action,actor_kind,tenant,node) VALUES ($1,clock_timestamp(),'node.purge','deployment_administrator',$2,$3)";
+	let wrong_owner = sqlx::query(insert)
+		.bind(Uuid::new_v4())
+		.bind("sibling")
+		.bind(&name)
+		.execute(&pool)
+		.await
+		.unwrap_err();
+	assert_eq!(
+		wrong_owner.as_database_error().unwrap().code().as_deref(),
+		Some("23503")
+	);
+	let no_owner = sqlx::query(insert)
+		.bind(Uuid::new_v4())
+		.bind(Option::<String>::None)
+		.bind(&name)
+		.execute(&pool)
+		.await
+		.unwrap_err();
+	assert_eq!(
+		no_owner.as_database_error().unwrap().code().as_deref(),
+		Some("23514")
+	);
+	let id = Uuid::new_v4();
+	sqlx::query(insert)
+		.bind(id)
+		.bind("acme")
+		.bind(&name)
+		.execute(&pool)
+		.await
+		.unwrap();
+	purge_fixture_node(&pool, "acme", &name).await;
+	let retained: (String, String) =
+		sqlx::query_as("SELECT tenant,node FROM dashboard_administration_history WHERE id=$1")
+			.bind(id)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(retained, ("acme".to_owned(), name.clone()));
+	let permanent_claim = sqlx::query("DELETE FROM node_names WHERE name=$1")
+		.bind(name)
+		.execute(&pool)
+		.await
+		.unwrap_err();
+	assert_eq!(
+		permanent_claim
+			.as_database_error()
+			.unwrap()
+			.code()
+			.as_deref(),
+		Some("23503")
+	);
+	pool.close().await;
+}
+
 struct SourceLifetimeMigration {
 	app: &'static str,
 	physical: &'static str,
@@ -6796,6 +9376,274 @@ async fn node_purge_source_lifetime_migrations_round_trip_without_weakening_prov
 			}
 			_ => {}
 		}
+	}
+}
+
+/// HTTP proves physical persistence; this owns ORM-state drift and reversible
+/// receiver schema changes while preserving the existing Tenant RLS boundary.
+#[rstest]
+#[tokio::test]
+async fn node_purge_receiving_keysets_roundtrip_with_registered_model_state(
+	#[future] fresh_database: MigrationFixture,
+) {
+	use reinhardt::db::migrations::{ProjectState, executor::DatabaseMigrationExecutor};
+	let fixture = fresh_database.await;
+	let source =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"));
+	let migrations = source.all_migrations().await.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(migrations.clone());
+	executor.apply_migrations(&migrations).await.unwrap();
+	let before = recorded_keys(&fixture.connection).await;
+	let logical = build_state_from_files(&source).await.unwrap();
+	let registered = ProjectState::from_global_registry();
+	let tables = ["node_registrations", "node_registration_history"];
+	for table in tables {
+		for field in ["source_keys", "keys_revision"] {
+			let actual = &logical.find_model_by_table(table).unwrap().fields[field];
+			let expected = &registered.find_model_by_table(table).unwrap().fields[field];
+			assert_eq!(
+				reinhardt::db::migrations::ColumnDefinition::from_field_state(field, actual),
+				reinhardt::db::migrations::ColumnDefinition::from_field_state(field, expected),
+				"{table}.{field}"
+			);
+		}
+	}
+	// Rollback reverses its supplied list, so preserve a dependency-sorted
+	// transitive closure. Later recovery ownership/cancellation descendants must
+	// be reversed before their receiving-keyset prerequisites, too.
+	let mut plan = reinhardt::db::migrations::MigrationPlan::new();
+	for migration in &migrations {
+		plan = plan.with_migration(migration.clone());
+	}
+	plan.sort().unwrap();
+	let mut selected = BTreeSet::from([
+		("federation".to_owned(), "0016_receiving_keysets".to_owned()),
+		(
+			"federation".to_owned(),
+			"0017_receiving_keysets_state".to_owned(),
+		),
+		("identity".to_owned(), "0060_receiving_keysets".to_owned()),
+		(
+			"identity".to_owned(),
+			"0061_receiving_keysets_state".to_owned(),
+		),
+	]);
+	for migration in &plan.migrations {
+		if migration
+			.dependencies
+			.iter()
+			.any(|key| selected.contains(key))
+		{
+			selected.insert((migration.app_label.clone(), migration.name.clone()));
+		}
+	}
+	let receiving = plan
+		.migrations
+		.into_iter()
+		.filter(|migration| {
+			selected.contains(&(migration.app_label.clone(), migration.name.clone()))
+		})
+		.collect::<Vec<_>>();
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	for pass in 0..2 {
+		for table in tables {
+			let columns: Vec<(String,String,String)> = sqlx::query_as("SELECT column_name,data_type,is_nullable FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 AND column_name IN ('source_keys','keys_revision') ORDER BY column_name").bind(table).fetch_all(&pool).await.unwrap();
+			assert_eq!(
+				columns,
+				vec![
+					("keys_revision".into(), "bigint".into(), "NO".into()),
+					("source_keys".into(), "text".into(), "YES".into())
+				],
+				"{table}"
+			);
+			let rls: (bool, bool) = sqlx::query_as(
+				"SELECT relrowsecurity,relforcerowsecurity FROM pg_class WHERE oid=to_regclass($1)",
+			)
+			.bind(format!("public.{table}"))
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+			assert_eq!(rls, (true, true), "{table}");
+		}
+		if pass == 0 {
+			executor.rollback_migrations(&receiving).await.unwrap();
+			for table in tables {
+				let count: i64 = sqlx::query_scalar("SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 AND column_name IN ('source_keys','keys_revision')").bind(table).fetch_one(&pool).await.unwrap();
+				assert_eq!(count, 0, "{table}");
+			}
+			executor.apply_migrations(&receiving).await.unwrap();
+			assert_eq!(recorded_keys(&fixture.connection).await, before);
+		}
+	}
+}
+
+/// Scalar Node evidence belongs to permanent identity without making the
+/// catalog permanent or changing the ORM's physical-only FK contract.
+#[rstest]
+#[case::registration(
+	"federation",
+	"0020_node_registration_recovery_ownership",
+	None,
+	"node_registrations",
+	"node_registrations_node_fkey",
+	"node_registrations_tenant_root_fkey"
+)]
+#[case::event(
+	"execution",
+	"0103_session_area_lifetime",
+	Some("0104_session_area_lifetime_state"),
+	"events",
+	"events_node_fkey",
+	"events_tenant_root_fkey"
+)]
+#[tokio::test]
+async fn node_purge_registration_recovery_ownership_roundtrips_without_a_catalog_shell(
+	#[future] fresh_database: MigrationFixture,
+	#[case] app: &str,
+	#[case] physical: &str,
+	#[case] state: Option<&str>,
+	#[case] table: &str,
+	#[case] node_fk: &str,
+	#[case] tenant_fk: &str,
+) {
+	use reinhardt::db::migrations::{ProjectState, executor::DatabaseMigrationExecutor};
+	let fixture = fresh_database.await;
+	let source =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"));
+	let migrations = source.all_migrations().await.unwrap();
+	let mut group = migrations
+		.iter()
+		.filter(|migration| {
+			migration.app_label == app
+				&& (migration.name == physical || state == Some(migration.name.as_str()))
+		})
+		.cloned()
+		.collect::<Vec<_>>();
+	group.sort_by(|a, b| a.name.cmp(&b.name));
+	assert_eq!(group.len(), 1 + usize::from(state.is_some()));
+	assert!(
+		group
+			.iter()
+			.find(|m| m.name == physical)
+			.unwrap()
+			.database_only
+	);
+	for state in [
+		build_state_from_files(&source).await.unwrap(),
+		ProjectState::from_global_registry(),
+	] {
+		assert!(
+			!state
+				.find_model_by_table(table)
+				.unwrap()
+				.constraints
+				.iter()
+				.any(|constraint| constraint.name == node_fk)
+		);
+	}
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(migrations.clone());
+	executor.apply_migrations(&migrations).await.unwrap();
+	if table == "events" {
+		// The historical event migration also restores the Run-to-Area key.
+		// Restore the tables and columns that key names for this round trip.
+		let mut later = Vec::new();
+		for name in ["0200_detach_run_area_bindings", "0201_retire_area_holds"] {
+			later.push(source.get_migration("execution", name).await.unwrap());
+		}
+		executor.rollback_migrations(&later).await.unwrap();
+	}
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	for (pass, parent) in ["node_names", "nodes", "node_names"]
+		.into_iter()
+		.enumerate()
+	{
+		let actual: (String, String) = sqlx::query_as("SELECT confrelid::regclass::text, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=to_regclass($1) AND conname=$2").bind(table).bind(node_fk).fetch_one(&pool).await.unwrap();
+		assert_eq!(actual.0, parent);
+		assert!(
+			actual.1.contains(if parent == "node_names" {
+				"FOREIGN KEY (node, tenant) REFERENCES node_names(name, tenant)"
+			} else {
+				"FOREIGN KEY (tenant, node) REFERENCES nodes(tenant, name)"
+			}),
+			"{actual:?}"
+		);
+		let root: bool = sqlx::query_scalar(
+			"SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass($1) AND conname=$2)",
+		)
+		.bind(table)
+		.bind(tenant_fk)
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+		assert!(root);
+		let rls: (bool, bool) = sqlx::query_as(
+			"SELECT relrowsecurity,relforcerowsecurity FROM pg_class WHERE oid=to_regclass($1)",
+		)
+		.bind(table)
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+		assert_eq!(rls, (true, true));
+		match pass {
+			0 => {
+				executor.rollback_migrations(&group).await.unwrap();
+			}
+			1 => {
+				executor.apply_migrations(&group).await.unwrap();
+			}
+			_ => {}
+		}
+	}
+	if table == "events" {
+		fixture.tenant_root("event-owner").await;
+		fixture.tenant_root("event-other").await;
+		let node = aidash_domain::nodes::NodeName::derived("event-owner").to_string();
+		let id = Uuid::new_v4();
+		let insert = "INSERT INTO events(id,tenant,node,kind,data) VALUES ($1,$2,$3,'fixture.retained','{}')";
+		let foreign = sqlx::query(insert)
+			.bind(Uuid::new_v4())
+			.bind("event-other")
+			.bind(&node)
+			.execute(&pool)
+			.await
+			.unwrap_err();
+		assert_eq!(
+			foreign.as_database_error().unwrap().code().as_deref(),
+			Some("23503")
+		);
+		sqlx::query(insert)
+			.bind(id)
+			.bind("event-owner")
+			.bind(&node)
+			.execute(&pool)
+			.await
+			.unwrap();
+		sqlx::query(insert)
+			.bind(Uuid::new_v4())
+			.bind("event-owner")
+			.bind(Option::<String>::None)
+			.execute(&pool)
+			.await
+			.unwrap();
+		purge_fixture_node(&pool, "event-owner", &node).await;
+		let retained: (String, String) =
+			sqlx::query_as("SELECT tenant,node FROM events WHERE id=$1")
+				.bind(id)
+				.fetch_one(&pool)
+				.await
+				.unwrap();
+		assert_eq!(retained, ("event-owner".to_owned(), node.clone()));
+		let permanent = sqlx::query("DELETE FROM node_names WHERE name=$1")
+			.bind(node)
+			.execute(&pool)
+			.await
+			.unwrap_err();
+		assert_eq!(
+			permanent.as_database_error().unwrap().code().as_deref(),
+			Some("23503")
+		);
 	}
 }
 
@@ -6950,6 +9798,184 @@ async fn context_sources_migration_accepts_exact_native_policies_and_rejects_mis
 	let mut unknown = configured;
 	unknown["context_source"]["unknown"] = json!(true);
 	assert!(!accepts(unknown).await);
+}
+
+/// The retired Query Policy leaves the contract only once nothing stored still
+/// uses it, by name or by the omission that meant it. Built-in Memory is exempt,
+/// since every earlier local Run pins it.
+#[rstest]
+#[tokio::test]
+async fn the_retired_query_policy_refuses_the_upgrade_while_still_stored(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange: the contract as it was before the retirement.
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|m| m.app_label == "registry" && m.name == "0132_accepted_inputs_query_policy")
+			.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	let config = json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"},
+		"context_source":{"provider":"aidash.native-context/1","operation":"workspace_retrieval",
+			"tools":{"read":[],"write":[],"detail":null},"query":"task-inputs@1"}});
+	let with_query = |query: Option<&str>| {
+		let mut config = config.clone();
+		let declaration = config["context_source"].as_object_mut().unwrap();
+		match query {
+			Some(query) => declaration.insert("query".into(), json!(query)),
+			None => declaration.remove("query"),
+		};
+		config
+	};
+	let accepts = || {
+		contract_accepts(
+			&pool,
+			"aidash_context_is_valid",
+			vec![config.clone(), json!("source")],
+		)
+	};
+	assert!(accepts().await, "rollback restores the earlier contract");
+	let pinned = |id: &str, declaration: serde_json::Value| {
+		json!({"binding_snapshot":{"definitions":[{"definition":{"id":id,"kind":"memory","config":{
+			"context_source":declaration}}}]}})
+	};
+
+	// Act / Assert: a stored definition refuses the upgrade.
+	let undeclared = json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"}});
+	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
+	let mut connection = lease.handle();
+	for (id, config) in [
+		("named", config.clone()),
+		("omitted", with_query(None)),
+		("current", with_query(Some("accepted-inputs-first@1"))),
+		("undeclared", undeclared),
+	] {
+		let stored = Definition::build()
+			.tenant("acme")
+			.id(id)
+			.version("1.0.0")
+			.kind(DefinitionKind::Source)
+			.metadata(
+				json!({"id":id,"version":"1.0.0","kind":"source","name":{"en":"Recent"},
+					"description":{"en":"Migration test"},"config":config})
+				.into(),
+			)
+			.finish();
+		Definition::objects()
+			.create_with_conn(&mut connection, &stored)
+			.await
+			.unwrap();
+	}
+	let mut refused = async |reason: &str| {
+		let error = executor
+			.apply_migrations(std::slice::from_ref(&migration))
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains(reason), "{error}");
+	};
+	// The fixture writes directly, outside the workflows that own these tables.
+	sqlx::query("ALTER TABLE registry DISABLE TRIGGER USER")
+		.execute(&pool)
+		.await
+		.unwrap();
+	// Each of the two alone is enough.
+	for id in ["named", "omitted"] {
+		refused("definitions use task-inputs@1").await;
+		assert!(accepts().await, "a refused upgrade keeps the contract");
+		sqlx::query("DELETE FROM registry WHERE id = $1")
+			.bind(id)
+			.execute(&pool)
+			.await
+			.unwrap();
+	}
+	sqlx::query("ALTER TABLE registry ENABLE TRIGGER USER")
+		.execute(&pool)
+		.await
+		.unwrap();
+
+	// A published package that names the policy is immutable history. It stays
+	// and never blocks the upgrade, with its own triggers in force.
+	sqlx::query("ALTER TABLE marketplace_versions DISABLE TRIGGER USER")
+		.execute(&pool)
+		.await
+		.unwrap();
+	let manifest = json!({"entity":{"kind":"source","config":config}}).to_string();
+	sqlx::query("INSERT INTO marketplace_versions (key, document, repository, owner, package_id, version, kind, source_id, source_version, source_content) VALUES ('fixture', $1, 'r', 'o', 'p', '1', 'source', 'a', '1', '')")
+		.bind(json!({"manifest_source":manifest})).execute(&pool).await.unwrap();
+	sqlx::query("ALTER TABLE marketplace_versions ENABLE TRIGGER USER")
+		.execute(&pool)
+		.await
+		.unwrap();
+	sqlx::query("DELETE FROM marketplace_versions WHERE key = 'fixture'")
+		.execute(&pool)
+		.await
+		.expect_err("a published package cannot be deleted");
+
+	// A Run that pins such a definition does refuse it. A stand-in holds the snapshots, apart from the
+	// Task executions' lifecycle constraints.
+	sqlx::query("ALTER TABLE public.task_executions RENAME TO saved_task_executions")
+		.execute(&pool)
+		.await
+		.unwrap();
+	sqlx::query("CREATE TABLE public.task_executions (context jsonb NOT NULL)")
+		.execute(&pool)
+		.await
+		.unwrap();
+	for (id, declaration) in [
+		("aidash.memory", json!({"query":"task-inputs@1"})),
+		("tenant.current", json!({"query":"accepted-inputs-first@1"})),
+		("tenant.undeclared", serde_json::Value::Null),
+		("tenant.named", json!({"query":"task-inputs@1"})),
+		("tenant.omitted", json!({})),
+	] {
+		sqlx::query("INSERT INTO public.task_executions (context) VALUES ($1)")
+			.bind(pinned(id, declaration))
+			.execute(&pool)
+			.await
+			.unwrap();
+	}
+	for id in ["tenant.named", "tenant.omitted"] {
+		refused("Runs pin definitions that use task-inputs@1").await;
+		sqlx::query("DELETE FROM public.task_executions WHERE strpos(context::text, $1) > 0")
+			.bind(id)
+			.execute(&pool)
+			.await
+			.unwrap();
+	}
+
+	// What is left names the current policy, declares none, or is the built-in
+	// Memory of an earlier Run, so the upgrade applies and keeps every row.
+	executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	assert!(!accepts().await);
+	let kept: Vec<String> = sqlx::query_scalar(
+		"SELECT id FROM registry WHERE id IN ('named','omitted','current','undeclared') ORDER BY id",
+	)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(kept, ["current", "undeclared"]);
+	let packages: i64 =
+		sqlx::query_scalar("SELECT count(*) FROM marketplace_versions WHERE key = 'fixture'")
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(packages, 1);
 }
 
 #[rstest]
@@ -7409,6 +10435,85 @@ async fn scope_egress_rows_are_tenant_bound_and_purged_with_the_node(
 	}
 }
 
+#[rstest]
+#[tokio::test]
+async fn subnode_provider_migration_accepts_exact_builtin_descriptors_and_reverses(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let operations = [
+		"subnode_create",
+		"subnode_task",
+		"subnode_add_member",
+		"subnode_remove_member",
+		"delete_subnode",
+		"subnode_message",
+	];
+	for operation in operations {
+		let descriptor = serde_json::to_value(
+			aidash_domain::tool::providers::core_descriptor("aidash://fixture", operation).unwrap(),
+		)
+		.unwrap();
+		assert!(
+			contract_accepts(
+				&pool,
+				"aidash_descriptor_is_valid",
+				vec![descriptor.clone()]
+			)
+			.await,
+			"{operation}"
+		);
+		let mut wrong = descriptor;
+		wrong["provider"] = json!("core.tasks@1");
+		assert!(
+			!contract_accepts(&pool, "aidash_descriptor_is_valid", vec![wrong]).await,
+			"{operation}"
+		);
+	}
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.get_migration("registry", "0060_subnode_provider")
+			.await
+			.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	let connection = serde_json::to_value(
+		aidash_domain::tool::providers::core_descriptor("aidash://fixture", "connection_request")
+			.unwrap(),
+	)
+	.unwrap();
+	assert!(
+		contract_accepts(
+			&pool,
+			"aidash_descriptor_is_valid",
+			vec![connection.clone()]
+		)
+		.await
+	);
+	let descriptor = serde_json::to_value(
+		aidash_domain::tool::providers::core_descriptor("aidash://fixture", "subnode_create")
+			.unwrap(),
+	)
+	.unwrap();
+	assert!(
+		!contract_accepts(
+			&pool,
+			"aidash_descriptor_is_valid",
+			vec![descriptor.clone()]
+		)
+		.await
+	);
+	executor.apply_migrations(&[migration]).await.unwrap();
+	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![descriptor]).await);
+	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![connection]).await);
+}
+
 /// A stored descriptor of a Built-in Memory tool that #1981 retired. Its
 /// Registry row stays, so the validators must still accept it.
 fn retired_memory_descriptor(operation: &str) -> Value {
@@ -7422,6 +10527,324 @@ fn retired_memory_descriptor(operation: &str) -> Value {
 	})
 }
 
+/// Retiring the legacy memory engine (#1981) removes the stored work that
+/// nothing can read any more, keeps the Dreaming work beside it, and carries an
+/// Agent's removed memory tools over to their successors.
+#[rstest]
+#[tokio::test]
+async fn retiring_legacy_memory_keeps_dreaming_work_and_agent_choices(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[
+			("knowledge", "0088_retire_legacy_hindsight"),
+			("registry", "0136_retire_memory_tools"),
+		])
+		.await;
+	fixture.tenant_root("acme").await;
+	let pool = PgPool::connect(&fixture.url).await.unwrap();
+	// Only the administrator of the Testcontainer may skip the foreign keys of
+	// rows this test does not look at.
+	sqlx::raw_sql(RETIRED_MEMORY_ROWS)
+		.execute(&pool)
+		.await
+		.unwrap();
+	fixture.migrate().await;
+
+	let jobs: Vec<Value> =
+		sqlx::query_scalar("SELECT input FROM memory_engine_jobs ORDER BY input->>'kind'")
+			.fetch_all(&pool)
+			.await
+			.unwrap();
+	assert_eq!(
+		jobs,
+		[
+			json!({"kind":"closing_run","episode":{"kept":true}}),
+			json!({"kind":"versioned_source","episode":{"kept":true}}),
+		]
+	);
+	let entries: Vec<(String, bool, String, bool)> = sqlx::query_as(
+		"SELECT e.key, e.deleted, e.source->>'text', p.retired FROM semantic_entries e JOIN semantic_points p ON p.entry_id = e.id ORDER BY e.key",
+	)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		entries,
+		[
+			("memory-unit:1".to_owned(), true, String::new(), true),
+			("note".to_owned(), false, "keep".to_owned(), false),
+		]
+	);
+	let agent_meta: Value = sqlx::query_scalar("SELECT metadata FROM registry WHERE id = 'agent'")
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+	assert!(agent_meta.get("binding_normalization").is_none());
+	assert_eq!(
+		agent_meta["config"]["remove_default"],
+		json!(["memory_lookup", "task_create", "memory_edit"])
+	);
+	assert_eq!(
+		agent_meta["config"]["bindings"],
+		json!([{"kind": "source", "target": {"registry_deployment": "aidash://fixture", "id": "native-skill-source", "version": "1.0.0"}}])
+	);
+	let auto_ctx_meta: Value =
+		sqlx::query_scalar("SELECT metadata FROM registry WHERE id = 'agent-auto-ctx'")
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(
+		auto_ctx_meta["config"]["bindings"],
+		json!([{"kind": "memory", "target": {"registry_deployment": "aidash://fixture", "id": "native-conv-source", "version": "1.0.0"}}])
+	);
+	let mkt_meta: Value =
+		sqlx::query_scalar("SELECT metadata FROM registry WHERE id = 'mkt-agent'")
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(mkt_meta["config"]["remove_default"], json!(["memory_edit"]));
+	assert_eq!(mkt_meta["config"]["bindings"], json!([]));
+
+	// Verify real Agent admission succeeds on migrated regular + Marketplace Agents.
+	assert_migrated_agents_admit(
+		&pool,
+		&[
+			("agent", &agent_meta),
+			("agent-auto-ctx", &auto_ctx_meta),
+			("mkt-agent", &mkt_meta),
+		],
+	)
+	.await;
+	// The Conductor gave up only the retired tools. It still looks up documents.
+	let conductor: Value = sqlx::query_scalar(
+		"SELECT metadata #> '{config,remove_default}' FROM registry WHERE id = 'aidash.conductor' AND version = '0.1.0'",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(conductor, json!(["task_create"]));
+	// Pre-retirement Personal sources get restricted_threads backfilled (or stay unset to fail closed).
+	let ep_threads: Value = sqlx::query_scalar(
+		"SELECT metadata->'restricted_threads' FROM memory_sources WHERE id = '00000000-0000-0000-0000-000000000201'::uuid",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		ep_threads,
+		json!([
+			"00000000-0000-0000-0000-000000000103",
+			"00000000-0000-0000-0000-000000000104",
+			"00000000-0000-0000-0000-000000000105"
+		])
+	);
+	let open_threads: Value = sqlx::query_scalar(
+		"SELECT metadata->'restricted_threads' FROM memory_sources WHERE id = '00000000-0000-0000-0000-000000000202'::uuid",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(open_threads, Value::Null);
+	let edit_threads: Value = sqlx::query_scalar(
+		"SELECT metadata->'restricted_threads' FROM memory_sources WHERE id = '00000000-0000-0000-0000-000000000203'::uuid",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		edit_threads,
+		json!([
+			"00000000-0000-0000-0000-000000000105",
+			"00000000-0000-0000-0000-000000000106"
+		])
+	);
+	let unrecoverable_threads: Value = sqlx::query_scalar(
+		"SELECT metadata->'restricted_threads' FROM memory_sources WHERE id = '00000000-0000-0000-0000-000000000204'::uuid",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(unrecoverable_threads, json!([]));
+	let units: Option<String> = sqlx::query_scalar("SELECT to_regclass('memory_units')::text")
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+	assert_eq!(units, None);
+}
+
+/// Databases that already applied `registry/0136` and `knowledge/0088` (#2003)
+/// must receive the provider-retirement, fail-closed provenance backfill, and
+/// Drive-prefix edit repair through the new forward migrations `registry/0137`
+/// and `knowledge/0090` (applied once and idempotent on re-check).
+#[rstest]
+#[tokio::test]
+async fn retired_memory_closeout_upgrades_already_migrated_database_and_repairs_provenance(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[
+			("knowledge", "0090_repair_retired_memory_provenance"),
+			("registry", "0137_retire_memory_providers_and_normalization"),
+			("registry", "0145_deferred_exposure"),
+		])
+		.await;
+	fixture.tenant_root("acme").await;
+	let pool = PgPool::connect(&fixture.url).await.unwrap();
+
+	let home_thread = Uuid::parse_str("00000000-0000-0000-0000-000000000301").unwrap();
+	let read_thread = Uuid::parse_str("00000000-0000-0000-0000-000000000302").unwrap();
+	let drive_read_thread = Uuid::parse_str("00000000-0000-0000-0000-000000000309").unwrap();
+	let src_valid = Uuid::parse_str("00000000-0000-0000-0000-000000000311").unwrap();
+	let src_malformed_edit = Uuid::parse_str("00000000-0000-0000-0000-000000000312").unwrap();
+	let src_malformed_scope = Uuid::parse_str("00000000-0000-0000-0000-000000000313").unwrap();
+	let src_prefix_personal = Uuid::parse_str("00000000-0000-0000-0000-000000000314").unwrap();
+	let src_prefix_shared = Uuid::parse_str("00000000-0000-0000-0000-000000000315").unwrap();
+	let src_drive_read_shared = Uuid::parse_str("00000000-0000-0000-0000-000000000316").unwrap();
+	let src_clean_ancestor = Uuid::parse_str("00000000-0000-0000-0000-000000000317").unwrap();
+	let src_tainted_rev2 = Uuid::parse_str("00000000-0000-0000-0000-000000000318").unwrap();
+	let src_descendant_rev3 = Uuid::parse_str("00000000-0000-0000-0000-000000000319").unwrap();
+	let doc_shared = Uuid::parse_str("00000000-0000-0000-0000-000000000322").unwrap();
+	let doc_drive_read_shared = Uuid::parse_str("00000000-0000-0000-0000-000000000323").unwrap();
+	let doc_lineage = Uuid::parse_str("00000000-0000-0000-0000-000000000324").unwrap();
+	let doc_clean_consumer = Uuid::parse_str("00000000-0000-0000-0000-000000000325").unwrap();
+
+	sqlx::raw_sql(RETIRED_MEMORY_UPGRADE_ROWS)
+		.execute(&pool)
+		.await
+		.unwrap();
+
+	// Upgrade applies only the new forward repair migrations, and a second run is a no-op.
+	fixture.migrate().await;
+	fixture.migrate().await;
+
+	let applied_count: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM reinhardt_migrations WHERE (app, name) IN (('registry','0137_retire_memory_providers_and_normalization'),('knowledge','0090_repair_retired_memory_provenance'))",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(applied_count, 2);
+
+	// Retired provider binding and stale binding_normalization are cleared on upgraded Agent.
+	let agent_meta: Value =
+		sqlx::query_scalar("SELECT metadata FROM registry WHERE id = 'upgraded-agent'")
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert!(agent_meta.get("binding_normalization").is_none());
+	assert_eq!(agent_meta["config"]["bindings"], json!([]));
+	assert_migrated_agents_admit(&pool, &[("upgraded-agent", &agent_meta)]).await;
+
+	// Valid source records both home and read Threads; malformed provenance fails closed as `[]` (never a readable subset or null).
+	let valid_threads: Value = sqlx::query_scalar(
+		"SELECT metadata->'restricted_threads' FROM memory_sources WHERE id = $1",
+	)
+	.bind(src_valid)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		valid_threads,
+		json!([home_thread.to_string(), read_thread.to_string()])
+	);
+	for malformed_id in [src_malformed_edit, src_malformed_scope] {
+		let threads: Value = sqlx::query_scalar(
+			"SELECT metadata->'restricted_threads' FROM memory_sources WHERE id = $1",
+		)
+		.bind(malformed_id)
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+		assert_eq!(
+			threads,
+			json!([]),
+			"malformed provenance {malformed_id} must fail closed as []"
+		);
+	}
+
+	// Pre-cutover Drive-prefix Personal edit is reclassified as non-publishable with restricted_threads
+	// including Threads recorded in `drive_run_reads`.
+	let prefix_personal: Value =
+		sqlx::query_scalar("SELECT metadata FROM memory_sources WHERE id = $1")
+			.bind(src_prefix_personal)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(prefix_personal["publishable"], json!(false));
+	assert_eq!(
+		prefix_personal["restricted_threads"],
+		json!([home_thread.to_string(), drive_read_thread.to_string()])
+	);
+
+	// Pre-cutover Drive-prefix shared edit, edits whose Run consumed a tainted
+	// Drive file via `drive_run_reads`, and transitive descendant edits on the
+	// same document are withdrawn and their shared documents queued for rebuild.
+	for src_id in [
+		src_prefix_shared,
+		src_drive_read_shared,
+		src_tainted_rev2,
+		src_descendant_rev3,
+	] {
+		let (shared_status, shared_dnr): (String, bool) =
+			sqlx::query_as("SELECT status, do_not_relearn FROM memory_sources WHERE id = $1")
+				.bind(src_id)
+				.fetch_one(&pool)
+				.await
+				.unwrap();
+		assert_eq!(
+			(shared_status.as_str(), shared_dnr),
+			("revoked", true),
+			"tainted shared edit {src_id} must be revoked"
+		);
+	}
+	for doc_id in [doc_shared, doc_drive_read_shared, doc_lineage] {
+		let (doc_revoked, doc_rebuild): (bool, Option<bool>) = sqlx::query_as(
+			"SELECT revoked, (metadata->>'rebuild')::boolean FROM memory_documents WHERE id = $1",
+		)
+		.bind(doc_id)
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+		assert_eq!(
+			(doc_revoked, doc_rebuild),
+			(true, Some(true)),
+			"shared document {doc_id} must be revoked and queued for rebuild"
+		);
+	}
+
+	// An earlier clean shared edit on the same document (rev 1) must NOT be
+	// retroactively tainted by a later tainted edit (rev 2), and another shared
+	// document depending only on that clean edit must remain intact.
+	let (clean_status, clean_dnr): (String, bool) =
+		sqlx::query_as("SELECT status, do_not_relearn FROM memory_sources WHERE id = $1")
+			.bind(src_clean_ancestor)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!((clean_status.as_str(), clean_dnr), ("complete", false));
+	let clean_doc_revoked: bool =
+		sqlx::query_scalar("SELECT revoked FROM memory_documents WHERE id = $1")
+			.bind(doc_clean_consumer)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert!(!clean_doc_revoked);
+
+	// Deleting the read Thread (distinct from home Thread) matches the
+	// migrated `restricted_threads` containment predicate used by
+	// `phase2::fences::delete_inputs`.
+	let matched_by_read_thread: Vec<Uuid> = sqlx::query_scalar(
+		"SELECT id FROM memory_sources WHERE tenant = 'acme' AND metadata->'restricted_threads' @> jsonb_build_array($1::text)",
+	)
+	.bind(read_thread.to_string())
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(matched_by_read_thread, vec![src_valid]);
+}
 const RETIRED_MEMORY_ROWS: &str = include_str!("migrations/retired_memory_rows.sql");
 const RETIRED_MEMORY_UPGRADE_ROWS: &str =
 	include_str!("migrations/retired_memory_upgrade_rows.sql");
@@ -7563,6 +10986,73 @@ async fn assert_migrated_agents_admit(pool: &PgPool, agents: &[(&str, &Value)]) 
 			"{id} must not retain retired custom memory provider"
 		);
 	}
+}
+
+/// #1205 added `aidash.memory_repl` and `aidash.memory_semantic_search`. Their
+/// rows outlive the tools, so the descriptor validator must accept both, and
+/// reversing the migration must take the acceptance away again.
+#[rstest]
+#[tokio::test]
+async fn memory_query_descriptor_migration_accepts_both_tools_and_reverses(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let operations = ["memory_repl", "memory_semantic_search"];
+	for operation in operations {
+		let descriptor = retired_memory_descriptor(operation);
+		assert!(
+			contract_accepts(
+				&pool,
+				"aidash_descriptor_is_valid",
+				vec![descriptor.clone()]
+			)
+			.await,
+			"{operation}"
+		);
+		let mut wrong = descriptor;
+		wrong["provider"] = json!("core.files@1");
+		assert!(
+			!contract_accepts(&pool, "aidash_descriptor_is_valid", vec![wrong]).await,
+			"{operation}"
+		);
+	}
+	let recall = retired_memory_descriptor("memory_recall");
+	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![recall.clone()]).await);
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.get_migration("registry", "0108_memory_query_descriptors")
+			.await
+			.unwrap();
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	for operation in operations {
+		let descriptor = retired_memory_descriptor(operation);
+		assert!(
+			!contract_accepts(
+				&pool,
+				"aidash_descriptor_is_valid",
+				vec![descriptor.clone()]
+			)
+			.await,
+			"{operation} before its migration"
+		);
+	}
+	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![recall.clone()]).await);
+	executor.apply_migrations(&[migration]).await.unwrap();
+	for operation in operations {
+		let descriptor = retired_memory_descriptor(operation);
+		assert!(
+			contract_accepts(&pool, "aidash_descriptor_is_valid", vec![descriptor]).await,
+			"{operation} after re-applying its migration"
+		);
+	}
+	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![recall]).await);
 }
 
 #[rstest]
@@ -8097,6 +11587,76 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 	assert!(unkeyed.is_empty(), "{unkeyed:?}");
 }
 
+#[rstest]
+#[tokio::test]
+async fn thread_member_policy_names_thread_actions_kind_and_attribute(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange: a stored bundle from before #1008, with a custom condition.
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_before_goals(&[("identity", "0111_thread_member_policy")])
+		.await;
+	fixture.tenant_root("thread-policy").await;
+	let before = json!({
+		"tenant": "thread-policy",
+		"subjects": {"alice": {"kind": "user"}},
+		"policies": [{
+			"id": "members",
+			"effect": "allow",
+			"subjects": {"any": true},
+			"actions": [
+				"workspace.create", "workspace.events", "workspace.read",
+				"workspace.share", "workspace.update", "message.read"
+			],
+			"resources": {"kinds": ["workspace", "message"]},
+			"condition": {
+				"op": "exists",
+				"value": {"source": "resource", "path": "/workspace_id"}
+			}
+		}]
+	});
+	let insert = Query::insert()
+		.into_table(Alias::new("authorization_bundles"))
+		.columns(["tenant", "revision", "document"].map(Alias::new))
+		.values_panic::<_, reinhardt::query::Value>([
+			"thread-policy".into(),
+			1_i64.into(),
+			before.into(),
+		])
+		.to_string(PostgresQueryBuilder);
+	fixture.connection.execute(&insert, vec![]).await.unwrap();
+
+	// Act
+	fixture.migrate().await;
+
+	// Assert: every Workspace name became the Thread's, the rest stayed, and
+	// the bundle has a new revision.
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let (document, revision): (serde_json::Value, i64) = sqlx::query_as(
+		"SELECT document, revision FROM authorization_bundles WHERE tenant = 'thread-policy'",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(revision, 2);
+	let policy = &document["policies"][0];
+	assert_eq!(
+		policy["actions"],
+		json!([
+			"thread.create",
+			"thread.events",
+			"thread.read",
+			"thread.share",
+			"thread.update",
+			"message.read"
+		])
+	);
+	assert_eq!(policy["resources"]["kinds"], json!(["thread", "message"]));
+	assert_eq!(policy["condition"]["value"]["path"], "/thread_id");
+	assert!(!document.to_string().contains("workspace"), "{document}");
+}
+
 /// The default member policy exactly as the database stored it before
 /// `identity/0067_scratch_member_policy` (written out from 9a387f8372, not
 /// derived from today's default) gains every later default grant on the way to
@@ -8602,6 +12162,204 @@ async fn keyless_definitions_move_to_openai_compatible_and_reverse(
 	pool.close().await;
 }
 
+/// The new write contract is enforced by PostgreSQL, even outside the worker.
+#[rstest]
+#[tokio::test]
+async fn model_call_usage_requires_one_owner_after_upgrade(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_before_goals(&[("execution", "0155_model_calls")])
+		.await;
+	let tenant = "call-owner";
+	fixture.tenant_root(tenant).await;
+	let scratch = fixture.scratch_space(tenant).await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+	let (thread, run, historical) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	let mut seed_tx = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *seed_tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		aidash_server::database::lock_order::LockKey::Uuid(thread),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"node",
+					"title",
+					"revision",
+					"scratch_space_id",
+					"created_by",
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(thread))
+						.expr(Expr::value(tenant))
+						.expr(Expr::value(node.as_str()))
+						.expr(Expr::value("Pre-upgrade"))
+						.expr(Expr::value(0_i64))
+						.expr(Expr::value(scratch))
+						.expr(Expr::value("alice"))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *seed_tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"pending",
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(run))
+						.expr(Expr::value(tenant))
+						.expr(Expr::value(Uuid::new_v4()))
+						.expr(Expr::value(thread))
+						.expr(Expr::value(node.as_str()))
+						.expr(Expr::value(format!("aidash://migration/{node}")))
+						.expr(Expr::value("agent"))
+						.expr(Expr::value("1"))
+						.expr(Expr::value("WAITING"))
+						.expr(Expr::value("ACTIVE"))
+						.expr(Expr::value(
+							json!({"data":{"reason":"task_wait"},"state_version":1}),
+						))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	seed_tx.commit().await.unwrap();
+	sqlx::query(
+		"INSERT INTO inference_usage
+		 (attempt_id, tenant, run_id, lease_token, response_epoch, model_id, model_version,
+		  projection_version, harness_contract, estimator, estimator_version, estimated_tokens, estimate_confidence, purpose, outcome)
+		 VALUES ($1, $2, $3, $1, 0, 'fixture', '1', 3, 1, 'bytes', 1, 9, 'conservative', 'main', 'dispatched')",
+	).bind(historical).bind(tenant).bind(run).execute(&pool).await.unwrap();
+
+	fixture.migrate().await;
+	let updated = sqlx::query(
+		"UPDATE inference_usage SET outcome = 'unknown', completed_at = now()
+		 WHERE attempt_id = $1 AND stint_id IS NULL AND model_call_id IS NULL
+         AND estimated_tokens = 9 AND estimator = 'bytes' AND estimator_version = 1
+         AND estimate_confidence = 'conservative' AND calibration_sample IS FALSE",
+	)
+	.bind(historical)
+	.execute(&pool)
+	.await
+	.unwrap();
+	assert_eq!(updated.rows_affected(), 1);
+
+	let model_call = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO model_calls
+		 (id, tenant, node, purpose, model_id, model_version, request_digest, started_at)
+		 VALUES ($1, $2, $3, 'workbench_test', 'fixture', '1', $4, now())",
+	)
+	.bind(model_call)
+	.bind(tenant)
+	.bind(node)
+	.bind(format!("sha256:{}", "0".repeat(64)))
+	.execute(&pool)
+	.await
+	.unwrap();
+	let usage = |stint: Option<Uuid>, call: Option<Uuid>| {
+		sqlx::query(
+			"INSERT INTO inference_usage
+			 (attempt_id, tenant, lease_token, response_epoch, model_id, model_version, projection_version, harness_contract,
+			  purpose, outcome, stint_id, model_call_id)
+			 VALUES ($1, $2, $1, 0, 'fixture', '1', 3, 1, 'main', 'dispatched', $3, $4)",
+		)
+		.bind(Uuid::new_v4())
+		.bind(tenant)
+		.bind(stint)
+		.bind(call)
+	};
+	// A Stint link needs a Run id for its composite FK to check the owner.
+	for (stint, call) in [
+		(None, None),
+		(Some(Uuid::new_v4()), None),
+		(Some(Uuid::new_v4()), Some(model_call)),
+	] {
+		let error = usage(stint, call).execute(&pool).await.unwrap_err();
+		assert_eq!(
+			error.as_database_error().unwrap().code().as_deref(),
+			Some("23514")
+		);
+	}
+	usage(None, Some(model_call)).execute(&pool).await.unwrap();
+	let checked: (bool, bool) = sqlx::query_as(
+		"SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = 'model_calls'::regclass",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(checked, (true, true));
+
+	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let recovery = source
+		.get_migration("execution", "0164_model_call_recovery")
+		.await
+		.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	executor
+		.rollback_migrations(std::slice::from_ref(&recovery))
+		.await
+		.unwrap();
+	let mut usage = Query::select();
+	usage
+		.from("inference_usage")
+		.and_where(Expr::col("model_call_id").eq(Expr::value(model_call)));
+	let retained: Uuid = sqlx::query_scalar(
+		&usage
+			.clone()
+			.column("model_call_id")
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(retained, model_call);
+	executor.apply_migrations(&[recovery]).await.unwrap();
+	let pending: bool = sqlx::query_scalar(
+		&usage
+			.column("late_report_pending")
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert!(
+		!pending,
+		"upgraded reports start with no late settlement pending"
+	);
+}
+
 /// ADR 0245 (#1933): `0303_provider_usage` keeps every historical Request
 /// Estimate and lets new Usage Records omit one. Reversal refuses while such a
 /// record exists instead of synthesizing estimates or deleting billing rows,
@@ -8949,6 +12707,86 @@ async fn task_model_approval_migration_widens_only_within_the_tenant(
 	assert_eq!(changed, 2);
 }
 
+#[rstest]
+#[tokio::test]
+async fn card_numbers_follow_creation_order_and_continue_after_upgrade(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("identity", "0131_thread_card_defaults")])
+		.await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let tenant = "card-upgrade";
+	fixture.tenant_root(tenant).await;
+	let scratch = fixture.scratch_space(tenant).await;
+	let node = aidash_domain::nodes::NodeName::derived(tenant);
+	let insert_card = async |id: u128, at: f64| -> Result<(), aidash_server::Error> {
+		let card_id = Uuid::from_u128(id);
+		let mut tx = aidash_server::database::native::Pool::from(pool.clone())
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await?;
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			aidash_server::database::lock_order::LockKey::Uuid(card_id),
+			None,
+			|insert| {
+				insert
+					.columns([
+						"tenant",
+						"node",
+						"title",
+						"scratch_space_id",
+						"created_by",
+						"id",
+						"created_at",
+					])
+					.from_subquery(
+						Query::select()
+							.expr(Expr::value(tenant))
+							.expr(Expr::value(node.as_str()))
+							.expr(Expr::value("Card"))
+							.expr(Expr::value(scratch))
+							.expr(Expr::value("alice"))
+							.expr(Expr::value(card_id))
+							.expr(Expr::cust(format!("to_timestamp({at})")))
+							.to_owned(),
+					);
+			},
+		)
+		.await?;
+		tx.commit().await
+	};
+	for (id, at) in [(2, 1.0_f64), (3, 0.0), (1, 1.0)] {
+		insert_card(id, at).await.unwrap();
+	}
+	fixture.migrate().await;
+	let (first, second) = tokio::join!(insert_card(4, 0.0), insert_card(5, 0.0));
+	first.unwrap();
+	second.unwrap();
+	let cards: Vec<(Uuid, i64, bool)> = sqlx::query_as(
+		"SELECT id, card_number, conducted FROM threads WHERE tenant = $1 ORDER BY card_number",
+	)
+	.bind(tenant)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		cards[..3],
+		[(3, 1), (1, 2), (2, 3)].map(|(id, number)| (Uuid::from_u128(id), number, false))
+	);
+	let new = &cards[3..];
+	assert_eq!(new.iter().map(|row| row.1).collect::<Vec<_>>(), [4, 5]);
+	assert!(new.iter().all(|row| !row.2));
+	assert_eq!(
+		new.iter()
+			.map(|row| row.0.as_u128())
+			.collect::<BTreeSet<_>>(),
+		BTreeSet::from([4, 5])
+	);
+}
+
 /// Every migration except `removed` and those that come after them through
 /// their dependencies, in plan order.
 fn history_before(
@@ -8987,6 +12825,109 @@ fn history_before(
 		})
 		.cloned()
 		.collect()
+}
+
+/// ADR 0138: removing Research deletes its approvals, observation records and
+/// Approval Rules. Tool call and outbound approval data survives the upgrade.
+#[rstest]
+#[tokio::test]
+async fn removing_research_deletes_web_disclosure_approvals_and_their_rules_only(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange: the history just before the Research removal.
+	let fixture = fresh_database.await;
+	let mut plan = MigrationPlan::new();
+	plan.migrations =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	plan.sort().unwrap();
+	let baseline = history_before(
+		&plan,
+		&[
+			("execution", "0141_remove_research"),
+			("identity", "0085_remove_research_approvals"),
+		],
+	);
+	assert!(baseline.len() < plan.migrations.len());
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	executor.apply_migrations(&baseline).await.unwrap();
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let (disclosure, outbound) = (Uuid::new_v4(), Uuid::new_v4());
+	for (id, kind) in [(disclosure, "disclosure"), (outbound, "outbound")] {
+		sqlx::query("INSERT INTO core_records (id,tenant,owner,kind,state,revision,data) VALUES ($1,'acme','alice',$2,'pending',1,'{}'::jsonb)")
+			.bind(id)
+			.bind(kind)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+	}
+	let (page_population, tool_population) = (Uuid::new_v4(), Uuid::new_v4());
+	for (approval, kind) in [
+		(page_population, "page_reading"),
+		(tool_population, "tool_call"),
+	] {
+		sqlx::query("INSERT INTO approval_observation_population (approval,tenant,approval_type,kind,settlement,created_at) VALUES ($1,'acme','capability',$2,'pending',now())")
+			.bind(approval)
+			.bind(kind)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+	}
+	for approval in [disclosure, page_population, tool_population] {
+		sqlx::query("INSERT INTO approval_observations (id,tenant,approval,approval_type,workspace_id,credential_id,subject,frame,settlement,lease_revision,created_at) VALUES ($1,'acme',$2,'capability',$3,$4,'alice','{}'::jsonb,'pending',0,now())")
+			.bind(Uuid::new_v4())
+			.bind(approval)
+			.bind(Uuid::new_v4())
+			.bind(Uuid::new_v4())
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+	}
+	for kind in ["web_search", "page_reading", "tool_call"] {
+		sqlx::query("INSERT INTO identity_approval_rules (tenant,id,subject,kind,target,effect,created_at) VALUES ('acme',$1,'alice',$2,'\"every\"'::jsonb,'allow',now())")
+			.bind(Uuid::new_v4())
+			.bind(kind)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	// Act
+	executor.apply_migrations(&plan.migrations).await.unwrap();
+
+	// Assert
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let records: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM core_records")
+		.fetch_all(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(records, [outbound]);
+	let population: Vec<Uuid> =
+		sqlx::query_scalar("SELECT approval FROM approval_observation_population")
+			.fetch_all(&mut *tx)
+			.await
+			.unwrap();
+	assert_eq!(population, [tool_population]);
+	let observations: Vec<Uuid> = sqlx::query_scalar("SELECT approval FROM approval_observations")
+		.fetch_all(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(observations, [tool_population]);
+	let rules: Vec<String> = sqlx::query_scalar("SELECT kind FROM identity_approval_rules")
+		.fetch_all(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(rules, ["tool_call"]);
+	tx.rollback().await.unwrap();
 }
 
 /// execution 0246 (#1195): a call left `STARTED` on a Run that has ended becomes
@@ -9143,6 +13084,86 @@ async fn unrecorded_calls_backfill_only_ended_runs_and_reverse(
 
 	// Assert
 	assert_eq!(statuses(pool, keys).await, ["STARTED", "STARTED"]);
+}
+
+/// A Topology document whose Work Queue lacks the `completion_criteria` that
+/// #1403 made required is dropped; a current document is kept (#1428).
+#[rstest]
+#[tokio::test]
+async fn unreadable_topologies_are_dropped(#[future] fresh_database: MigrationFixture) {
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("workspaces", "0095_drop_unreadable_topologies")])
+		.await;
+	let tenant = "old-topology";
+	fixture.tenant_root(tenant).await;
+	let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+	let scratch = fixture.scratch_space(tenant).await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let document = |criteria: Option<&str>| {
+		let mut queue = json!({"queue": "sections", "why": "Items"});
+		if let Some(criteria) = criteria {
+			queue["completion_criteria"] = json!(criteria);
+		}
+		json!({"document": {"load_balancing": [queue]}, "revision": 1, "subnode": null, "key": "k"})
+	};
+	let (old, current) = (Uuid::new_v4(), Uuid::new_v4());
+	for (id, topology) in [(old, document(None)), (current, document(Some("Verified")))] {
+		let mut tx = aidash_server::database::native::Pool::from(pool.clone())
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			aidash_server::database::lock_order::LockKey::Uuid(id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"node",
+							"title",
+							"revision",
+							"scratch_space_id",
+							"created_by",
+							"topology",
+						]
+						.map(Alias::new),
+					)
+					.values_panic::<_, reinhardt::query::Value>([
+						id.into(),
+						tenant.into(),
+						node.clone().into(),
+						"Card".into(),
+						0_i64.into(),
+						scratch.into(),
+						"alice".into(),
+						topology.into(),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	// Act
+	fixture.migrate_excluding(&[]).await;
+
+	// Assert
+	let kept: Vec<(Uuid, bool)> =
+		sqlx::query_as("SELECT id, topology IS NOT NULL FROM threads WHERE id = ANY($1)")
+			.bind(vec![old, current])
+			.fetch_all(&pool)
+			.await
+			.unwrap();
+	let kept: BTreeMap<_, _> = kept.into_iter().collect();
+	assert!(!kept[&old], "the old document is dropped");
+	assert!(kept[&current], "a current document is kept");
 }
 
 /// A saved Topology row becomes a one-Task Playbook exactly as
@@ -9454,6 +13475,853 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 		);
 		assert!(error.to_string().contains(name), "{error}");
 		tx.rollback().await.unwrap();
+	}
+}
+
+/// Adaptive Task Layer storage (#1578, ADR 0210) adds the seven nullable
+/// fields and query indexes on `execution_task_layers`, keeps pre-upgrade rows
+/// intact with `NULL` values for the new columns, matches the registered
+/// `TaskLayer` ORM model state, and reverses cleanly.
+#[rstest]
+#[tokio::test]
+async fn task_layer_storage_migration_preserves_rows_and_roundtrips_columns_and_indexes(
+	#[future] fresh_database: MigrationFixture,
+) {
+	const TABLE: &str = "execution_task_layers";
+	use reinhardt::db::migrations::ProjectState;
+
+	// Arrange: migrate just before 0297_task_layer_storage and seed an
+	// existing TaskLayer row without the new columns.
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("execution", "0297_task_layer_storage")])
+		.await;
+	let tenant = "layer-storage";
+	fixture.tenant_root(tenant).await;
+	let space = fixture.scratch_space(tenant).await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let base_id = Uuid::new_v4();
+	let legacy_layer_id = Uuid::new_v4();
+	let legacy_task_id = Uuid::new_v4();
+	let legacy_storage_bytes = 21_474_836_480_i64;
+	{
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+			.await
+			.unwrap();
+		let base = Query::insert()
+			.into_table(Alias::new("execution_space_base_versions"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"scratch_space_id",
+					"digest",
+					"manifest_bytes",
+					"is_current",
+					"created_at",
+				]
+				.map(Alias::new),
+			)
+			.values_panic::<_, reinhardt::query::Value>([
+				base_id.into(),
+				tenant.into(),
+				space.into(),
+				format!("sha256:{}", "ab".repeat(32)).into(),
+				0_i64.into(),
+				true.into(),
+				chrono::Utc::now().into(),
+			])
+			.to_string(PostgresQueryBuilder);
+		let layer = Query::insert()
+			.into_table(Alias::new("execution_task_layers"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"scratch_space_id",
+					"task_id",
+					"task_generation",
+					"base_version_id",
+					"storage_bytes",
+					"last_active_at",
+				]
+				.map(Alias::new),
+			)
+			.values_panic::<_, reinhardt::query::Value>([
+				legacy_layer_id.into(),
+				tenant.into(),
+				space.into(),
+				legacy_task_id.into(),
+				1_i64.into(),
+				base_id.into(),
+				legacy_storage_bytes.into(),
+				chrono::Utc::now().into(),
+			])
+			.to_string(PostgresQueryBuilder);
+		for statement in [base, layer] {
+			sqlx::query(&statement).execute(&mut *tx).await.unwrap();
+		}
+		tx.commit().await.unwrap();
+	}
+
+	// Act: upgrade to head (applying 0297_task_layer_storage).
+	fixture.migrate().await;
+
+	// Assert: the migration-built logical state matches the registered TaskLayer
+	// ORM model schema, and query indexes exist for history_key and storage_pool.
+	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let all_migrations = source.all_migrations().await.unwrap();
+	let logical = build_state_from_files(&source).await.unwrap();
+	let registered = ProjectState::from_global_registry();
+	let columns = |model: &reinhardt::db::migrations::ModelState| {
+		model
+			.fields
+			.iter()
+			.map(|(name, field)| {
+				(
+					name.clone(),
+					reinhardt::db::migrations::ColumnDefinition::from_field_state(name, field),
+				)
+			})
+			.collect::<BTreeMap<_, _>>()
+	};
+	assert_eq!(
+		columns(logical.find_model_by_table(TABLE).unwrap()),
+		columns(registered.find_model_by_table(TABLE).unwrap()),
+		"generated logical migration state must match the registered TaskLayer schema"
+	);
+	let index_query = Query::select()
+		.column("indexdef")
+		.from(("pg_catalog", "pg_indexes"))
+		.and_where(Expr::col("schemaname").eq("public"))
+		.and_where(Expr::col("tablename").eq(TABLE))
+		.to_string(PostgresQueryBuilder);
+	let indexes: Vec<String> = sqlx::query_scalar(&index_query)
+		.fetch_all(&pool)
+		.await
+		.unwrap();
+	assert!(
+		indexes
+			.iter()
+			.any(|def| def.contains("(history_key)") && !def.starts_with("CREATE UNIQUE")),
+		"expected non-unique query index on history_key: {indexes:?}"
+	);
+	assert!(
+		indexes
+			.iter()
+			.any(|def| def.contains("(storage_pool)") && !def.starts_with("CREATE UNIQUE")),
+		"expected non-unique query index on storage_pool: {indexes:?}"
+	);
+
+	let expected = [
+		"history_key",
+		"pending_bytes",
+		"restore_bytes",
+		"storage_ceiling_bytes",
+		"storage_history",
+		"storage_pool",
+		"storage_state",
+	];
+	// The old allocation must survive with all seven adaptive fields unset.
+	{
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+			.await
+			.unwrap();
+		let mut legacy = Query::select();
+		legacy
+			.column("storage_bytes")
+			.from(TABLE)
+			.and_where(Expr::col("id").eq(Expr::value(legacy_layer_id)));
+		for field in expected {
+			legacy.and_where(Expr::col(field).is_null());
+		}
+		let kept: i64 = sqlx::query_scalar(&legacy.to_string(PostgresQueryBuilder))
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+		assert_eq!(kept, legacy_storage_bytes);
+		tx.rollback().await.unwrap();
+	}
+	// Act: roll back 0297_task_layer_storage and verify the new columns and
+	// indexes are removed without losing the pre-existing TaskLayer row, then
+	// reapply to confirm full round-trip idempotency.
+	let migration = source
+		.get_migration("execution", "0297_task_layer_storage")
+		.await
+		.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(all_migrations);
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+
+	let column_query = Query::select()
+		.expr(Expr::col("column_name").cast_as(Alias::new("text")))
+		.from(("information_schema", "columns"))
+		.and_where(Expr::col("table_schema").eq("public"))
+		.and_where(Expr::col("table_name").eq(TABLE))
+		.and_where(Expr::col("column_name").is_in(expected))
+		.order_by("column_name", reinhardt::query::Order::Asc)
+		.to_string(PostgresQueryBuilder);
+	let remaining_columns: Vec<String> = sqlx::query_scalar(&column_query)
+		.fetch_all(&pool)
+		.await
+		.unwrap();
+	assert!(
+		remaining_columns.is_empty(),
+		"rollback must drop all seven columns: {remaining_columns:?}"
+	);
+	let remaining_indexes: Vec<String> = sqlx::query_scalar(&index_query)
+		.fetch_all(&pool)
+		.await
+		.unwrap();
+	assert!(
+		remaining_indexes
+			.iter()
+			.all(|definition| !definition.contains("history_key")
+				&& !definition.contains("storage_pool")),
+		"rollback must drop storage_pool and history_key indexes: {remaining_indexes:?}"
+	);
+	{
+		let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+			.await
+			.unwrap();
+		let lookup = Query::select()
+			.column("storage_bytes")
+			.from(TABLE)
+			.and_where(Expr::col("id").eq(Expr::value(legacy_layer_id)))
+			.to_string(PostgresQueryBuilder);
+		let kept_bytes: i64 = sqlx::query_scalar(&lookup)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+		assert_eq!(kept_bytes, legacy_storage_bytes);
+		tx.rollback().await.unwrap();
+	}
+
+	executor.apply_migrations(&[migration]).await.unwrap();
+	let restored_columns: Vec<String> = sqlx::query_scalar(&column_query)
+		.fetch_all(&pool)
+		.await
+		.unwrap();
+	assert_eq!(restored_columns, expected);
+}
+
+/// Populated two-Tenant upgrade and rollback through `0139` and `0140`: keeps
+/// historical `duty_events`, migrates Watcher and completion `duty_pending_events`
+/// rows into ordered `pending` rows, drops `duty_pending_events`, and restores
+/// it with its policy and pending rows on rollback (#1656).
+#[rstest]
+#[tokio::test]
+async fn durable_event_intake_migrates_populated_pending_and_reverses(
+	#[future] fresh_database: MigrationFixture,
+) {
+	use reinhardt::db::orm::{QueryRow, execution::convert_values};
+	use reinhardt::query::IntoValue;
+
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("workspaces", "0139_durable_event_intake")])
+		.await;
+	let fixture_pool =
+		aidash_server::database::scope::test_fixture_driver(fixture.url.parse().unwrap(), 4);
+	let scoped_connection =
+		aidash_server::database::native::Pool::from(fixture_pool.clone()).connection();
+
+	struct SeededTenant {
+		tenant: &'static str,
+		target_duty: Uuid,
+		webhook_trigger: Uuid,
+		completed_trigger: Uuid,
+		legacy_id: Uuid,
+		watcher_pending_id: Uuid,
+		completion_pending_id: Uuid,
+		watcher_at: chrono::DateTime<chrono::Utc>,
+		completion_at: chrono::DateTime<chrono::Utc>,
+	}
+
+	let base = chrono::Utc::now();
+	let mut seeded = Vec::new();
+	for (offset_secs, tenant) in [(0_i64, "intake-a"), (1_i64, "intake-b")] {
+		fixture.tenant_root(tenant).await;
+		let scratch = fixture.scratch_space(tenant).await;
+		let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+		let now = base + chrono::TimeDelta::seconds(offset_secs * 20);
+		let thread_id = Uuid::now_v7();
+		let source_duty = Uuid::now_v7();
+		let target_duty = Uuid::now_v7();
+		let webhook_trigger = Uuid::now_v7();
+		let completed_trigger = Uuid::now_v7();
+		let legacy_id = Uuid::now_v7();
+		let watcher_pending_id = Uuid::now_v7();
+		let completion_pending_id = Uuid::now_v7();
+		let legacy_at = now - chrono::TimeDelta::seconds(10);
+		let watcher_at = now - chrono::TimeDelta::seconds(5);
+		let completion_at = now - chrono::TimeDelta::seconds(2);
+
+		let mut thread_tx = aidash_server::database::native::Pool::from(fixture_pool.clone())
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *thread_tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			aidash_server::database::lock_order::LockKey::Uuid(thread_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"node",
+							"scratch_space_id",
+							"title",
+							"created_by",
+							"created_at",
+							"revision",
+						]
+						.map(Alias::new),
+					)
+					.from_subquery(
+						Query::select()
+							.expr(Expr::value(thread_id))
+							.expr(Expr::value(tenant))
+							.expr(Expr::value(node.as_str()))
+							.expr(Expr::value(scratch))
+							.expr(Expr::value("Duty thread"))
+							.expr(Expr::value("alice"))
+							.expr(Expr::value(now))
+							.expr(Expr::value(0_i64))
+							.to_owned(),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		thread_tx.commit().await.unwrap();
+		let mut tx = scoped_connection.begin().await.unwrap();
+
+		for (duty_id, name) in [(source_duty, "Source"), (target_duty, "Target")] {
+			let (sql, args) = Query::insert()
+				.into_table(Alias::new("duties"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"origin_thread_id",
+						"requester",
+						"credential_id",
+						"title",
+						"mission",
+						"procedure",
+						"agent_id",
+						"agent_version",
+						"max_lateness_seconds",
+						"pause_after_failures",
+						"anchor",
+						"consecutive_failures",
+						"revision",
+						"created_at",
+						"updated_at",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					IntoValue::into_value(duty_id),
+					IntoValue::into_value(tenant),
+					IntoValue::into_value(thread_id),
+					IntoValue::into_value(Some(thread_id)),
+					IntoValue::into_value("alice"),
+					IntoValue::into_value(Uuid::now_v7()),
+					IntoValue::into_value(name),
+					IntoValue::into_value("Do work"),
+					IntoValue::into_value(""),
+					IntoValue::into_value(Some("reporter")),
+					IntoValue::into_value(Some("1.0.0")),
+					IntoValue::into_value(3600_i64),
+					IntoValue::into_value(3_i32),
+					IntoValue::into_value(now),
+					IntoValue::into_value(0_i32),
+					IntoValue::into_value(0_i64),
+					IntoValue::into_value(now),
+					IntoValue::into_value(now),
+				])
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(args)).await.unwrap();
+		}
+
+		for (trig_id, kind, source_id) in [
+			(webhook_trigger, "webhook", None),
+			(completed_trigger, "duty_completed", Some(source_duty)),
+		] {
+			let (sql, args) = Query::insert()
+				.into_table(Alias::new("duty_triggers"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"duty_id",
+						"kind",
+						"source_duty_id",
+						"created_at",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					IntoValue::into_value(trig_id),
+					IntoValue::into_value(tenant),
+					IntoValue::into_value(thread_id),
+					IntoValue::into_value(target_duty),
+					IntoValue::into_value(kind),
+					IntoValue::into_value(source_id),
+					IntoValue::into_value(now),
+					IntoValue::into_value("alice"),
+				])
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(args)).await.unwrap();
+		}
+
+		let (sql, args) = Query::insert()
+			.into_table(Alias::new("duty_events"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"thread_id",
+					"duty_id",
+					"trigger_id",
+					"received_at",
+					"payload",
+					"outcome",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				IntoValue::into_value(legacy_id),
+				IntoValue::into_value(tenant),
+				IntoValue::into_value(thread_id),
+				IntoValue::into_value(target_duty),
+				IntoValue::into_value(webhook_trigger),
+				IntoValue::into_value(legacy_at),
+				IntoValue::into_value(json!({"legacy": true})),
+				IntoValue::into_value("started"),
+			])
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(args)).await.unwrap();
+
+		for (ev_id, trig_id, received_at, payload) in [
+			(watcher_pending_id, None, watcher_at, json!({"watch": 1})),
+			(
+				completion_pending_id,
+				Some(completed_trigger),
+				completion_at,
+				json!({"done": 1}),
+			),
+		] {
+			let (sql, args) = Query::insert()
+				.into_table(Alias::new("duty_pending_events"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"duty_id",
+						"trigger_id",
+						"received_at",
+						"payload",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					IntoValue::into_value(ev_id),
+					IntoValue::into_value(tenant),
+					IntoValue::into_value(target_duty),
+					IntoValue::into_value(trig_id),
+					IntoValue::into_value(received_at),
+					IntoValue::into_value(payload),
+				])
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(args)).await.unwrap();
+		}
+		tx.commit().await.unwrap();
+
+		seeded.push(SeededTenant {
+			tenant,
+			target_duty,
+			webhook_trigger,
+			completed_trigger,
+			legacy_id,
+			watcher_pending_id,
+			completion_pending_id,
+			watcher_at,
+			completion_at,
+		});
+	}
+
+	// Upgrade through 0139 + 0140 and verify per-Tenant rows, sources, JSON, and chronology under Deployment Scope.
+	fixture.migrate_excluding(&[]).await;
+	let mut tx = scoped_connection.begin().await.unwrap();
+	let mut prev_seq = 0_i64;
+	for s in &seeded {
+		let (sql, args) = Query::select()
+			.columns(["id", "trigger_id", "seq", "source", "outcome", "payload"].map(Alias::new))
+			.from(Alias::new("duty_events"))
+			.and_where(Expr::col("tenant").eq(s.tenant))
+			.order_by(Alias::new("seq"), reinhardt::query::Order::Asc)
+			.build(PostgresQueryBuilder);
+		let rows: Vec<_> = tx
+			.fetch_all(&sql, convert_values(args))
+			.await
+			.unwrap()
+			.into_iter()
+			.map(QueryRow::from_backend_row)
+			.collect();
+		assert_eq!(rows.len(), 3, "expected 3 events for {}", s.tenant);
+		let seq0 = rows[0].get::<i64>("seq").unwrap();
+		let seq1 = rows[1].get::<i64>("seq").unwrap();
+		let seq2 = rows[2].get::<i64>("seq").unwrap();
+		assert!(prev_seq < seq0 && seq0 < seq1 && seq1 < seq2);
+		prev_seq = seq2;
+
+		assert_eq!(rows[0].get::<Uuid>("id").unwrap(), s.legacy_id);
+		assert_eq!(
+			rows[0].get::<Uuid>("trigger_id").unwrap(),
+			s.webhook_trigger
+		);
+		assert_eq!(rows[0].get::<String>("outcome").unwrap(), "started");
+		assert_eq!(rows[0].data["payload"], json!({"legacy": true}));
+
+		assert_eq!(rows[1].get::<Uuid>("id").unwrap(), s.watcher_pending_id);
+		assert_eq!(rows[1].get::<Uuid>("trigger_id").unwrap(), s.target_duty);
+		assert_eq!(rows[1].get::<String>("source").unwrap(), "watcher");
+		assert_eq!(rows[1].get::<String>("outcome").unwrap(), "pending");
+		assert_eq!(rows[1].data["payload"], json!({"watch": 1}));
+
+		assert_eq!(rows[2].get::<Uuid>("id").unwrap(), s.completion_pending_id);
+		assert_eq!(
+			rows[2].get::<Uuid>("trigger_id").unwrap(),
+			s.completed_trigger
+		);
+		assert_eq!(rows[2].get::<String>("source").unwrap(), "duty_completed");
+		assert_eq!(rows[2].get::<String>("outcome").unwrap(), "pending");
+		assert_eq!(rows[2].data["payload"], json!({"done": 1}));
+	}
+	tx.commit().await.unwrap();
+
+	// rollback_migrations iterates `migrations.iter().rev()`, so &[m0139, m0140] reverses 0140 then 0139.
+	let source =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"));
+	let mut executor =
+		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	let m0139 = source
+		.get_migration("workspaces", "0139_durable_event_intake")
+		.await
+		.unwrap();
+	let m0140 = source
+		.get_migration("workspaces", "0140_durable_event_intake_checks")
+		.await
+		.unwrap();
+	executor.rollback_migrations(&[m0139, m0140]).await.unwrap();
+
+	let mut tx = scoped_connection.begin().await.unwrap();
+	for s in &seeded {
+		let (pending_sql, pending_args) = Query::select()
+			.columns(["id", "duty_id", "trigger_id", "received_at", "payload"].map(Alias::new))
+			.from(Alias::new("duty_pending_events"))
+			.and_where(Expr::col("tenant").eq(s.tenant))
+			.order_by(Alias::new("received_at"), reinhardt::query::Order::Asc)
+			.build(PostgresQueryBuilder);
+		let pending_rows: Vec<_> = tx
+			.fetch_all(&pending_sql, convert_values(pending_args))
+			.await
+			.unwrap()
+			.into_iter()
+			.map(QueryRow::from_backend_row)
+			.collect();
+		assert_eq!(pending_rows.len(), 2, "restored pending for {}", s.tenant);
+		assert_eq!(
+			pending_rows[0].get::<Uuid>("id").unwrap(),
+			s.watcher_pending_id
+		);
+		assert_eq!(
+			pending_rows[0].get::<Uuid>("duty_id").unwrap(),
+			s.target_duty
+		);
+		assert!(pending_rows[0].data["trigger_id"].is_null());
+		assert_eq!(pending_rows[0].data["payload"], json!({"watch": 1}));
+		let restored_watcher_at: chrono::DateTime<chrono::Utc> =
+			pending_rows[0].get("received_at").unwrap();
+		assert_eq!(
+			restored_watcher_at.timestamp_micros(),
+			s.watcher_at.timestamp_micros()
+		);
+
+		assert_eq!(
+			pending_rows[1].get::<Uuid>("id").unwrap(),
+			s.completion_pending_id
+		);
+		assert_eq!(
+			pending_rows[1].get::<Uuid>("duty_id").unwrap(),
+			s.target_duty
+		);
+		assert_eq!(
+			pending_rows[1].get::<Uuid>("trigger_id").unwrap(),
+			s.completed_trigger
+		);
+		assert_eq!(pending_rows[1].data["payload"], json!({"done": 1}));
+		let restored_completion_at: chrono::DateTime<chrono::Utc> =
+			pending_rows[1].get("received_at").unwrap();
+		assert_eq!(
+			restored_completion_at.timestamp_micros(),
+			s.completion_at.timestamp_micros()
+		);
+
+		let (hist_sql, hist_args) = Query::select()
+			.columns(["id", "outcome", "payload"].map(Alias::new))
+			.from(Alias::new("duty_events"))
+			.and_where(Expr::col("tenant").eq(s.tenant))
+			.build(PostgresQueryBuilder);
+		let hist_rows: Vec<_> = tx
+			.fetch_all(&hist_sql, convert_values(hist_args))
+			.await
+			.unwrap()
+			.into_iter()
+			.map(QueryRow::from_backend_row)
+			.collect();
+		assert_eq!(hist_rows.len(), 1);
+		assert_eq!(hist_rows[0].get::<Uuid>("id").unwrap(), s.legacy_id);
+		assert_eq!(hist_rows[0].get::<String>("outcome").unwrap(), "started");
+		assert_eq!(hist_rows[0].data["payload"], json!({"legacy": true}));
+	}
+
+	// Verify restored forced RLS and tenant_isolation policy on duty_pending_events.
+	let (rls_sql, rls_args) = Query::select()
+		.columns(["relrowsecurity", "relforcerowsecurity"].map(Alias::new))
+		.from(Alias::new("pg_class"))
+		.and_where(Expr::col("relname").eq("duty_pending_events"))
+		.build(PostgresQueryBuilder);
+	let rls = QueryRow::from_backend_row(
+		tx.fetch_one(&rls_sql, convert_values(rls_args))
+			.await
+			.unwrap(),
+	)
+	.data;
+	assert_eq!(rls["relrowsecurity"], json!(true));
+	assert_eq!(rls["relforcerowsecurity"], json!(true));
+
+	let (pol_sql, pol_args) = Query::select()
+		.column(Alias::new("policyname"))
+		.from(Alias::new("pg_policies"))
+		.and_where(Expr::col("tablename").eq("duty_pending_events"))
+		.and_where(Expr::col("policyname").eq("tenant_isolation"))
+		.build(PostgresQueryBuilder);
+	let pol = tx
+		.fetch_all(&pol_sql, convert_values(pol_args))
+		.await
+		.unwrap();
+	assert_eq!(pol.len(), 1, "tenant_isolation policy must be restored");
+	tx.commit().await.unwrap();
+	fixture_pool.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn journal_lifecycle_migrates_existing_events_and_enforces_monotonicity(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("execution", "0303_context_journals")])
+		.await;
+	let tenant = "journal-upgrade";
+	fixture.tenant_root(tenant).await;
+	let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+	let scratch = fixture.scratch_space(tenant).await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let thread = Uuid::new_v4();
+	{
+		let mut tx = aidash_server::database::native::Pool::from(pool.clone())
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			aidash_server::database::lock_order::LockKey::Uuid(thread),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"node",
+							"title",
+							"revision",
+							"scratch_space_id",
+							"created_by",
+						]
+						.map(reinhardt::query::Alias::new),
+					)
+					.values_panic([
+						reinhardt::query::Expr::value(thread),
+						reinhardt::query::Expr::value(tenant),
+						reinhardt::query::Expr::value(node.as_str()),
+						reinhardt::query::Expr::value("Journal"),
+						reinhardt::query::Expr::value(0_i64),
+						reinhardt::query::Expr::value(scratch),
+						reinhardt::query::Expr::value("alice"),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let run = Uuid::new_v4();
+	let task = Uuid::new_v4();
+	{
+		let mut tx = aidash_server::database::native::Pool::from(pool.clone())
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			aidash_server::database::lock_order::LockKey::Uuid(task),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"thread_id",
+							"title",
+							"description",
+							"status",
+							"revision",
+							"created_by",
+						]
+						.map(reinhardt::query::Alias::new),
+					)
+					.values_panic([
+						reinhardt::query::Expr::value(task),
+						reinhardt::query::Expr::value(tenant),
+						reinhardt::query::Expr::value(thread),
+						reinhardt::query::Expr::value("Finished"),
+						reinhardt::query::Expr::value("Journal"),
+						reinhardt::query::Expr::value("COMPLETED"),
+						reinhardt::query::Expr::value(1_i64),
+						reinhardt::query::Expr::value("alice"),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	{
+		let mut tx = aidash_server::database::native::Pool::from(pool.clone())
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			aidash_server::database::lock_order::LockKey::Uuid(run),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"node",
+							"home_node",
+							"agent_id",
+							"agent_version",
+							"phase",
+							"pending",
+							"revision",
+						]
+						.map(reinhardt::query::Alias::new),
+					)
+					.values_panic([
+						reinhardt::query::Expr::value(run),
+						reinhardt::query::Expr::value(tenant),
+						reinhardt::query::Expr::value(task),
+						reinhardt::query::Expr::value(thread),
+						reinhardt::query::Expr::value(node.as_str()),
+						reinhardt::query::Expr::value(format!("aidash://migration/{node}")),
+						reinhardt::query::Expr::value("fixture"),
+						reinhardt::query::Expr::value("1.0.0"),
+						reinhardt::query::Expr::value("CANCELLED"),
+						reinhardt::query::Expr::value(json!({"data":{},"state_version":1})),
+						reinhardt::query::Expr::value(1_i64),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	sqlx::query("INSERT INTO run_context_events (run_id,tenant,seq,origin,event,digest) VALUES ($1,$2,4294967296,'appended','{}','fixture')")
+		.bind(run).bind(tenant).execute(&pool).await.unwrap();
+	fixture.migrate().await;
+	let metadata: (String, String, i64) = sqlx::query_as(
+		"SELECT journal_state,extraction_outcome,last_seq FROM run_context_journals WHERE run_id=$1",
+	)
+	.bind(run)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		metadata,
+		("Closed".into(), "not_applicable".into(), 4294967296)
+	);
+	let forced: bool = sqlx::query_scalar("SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid='run_context_journals'::regclass").fetch_one(&pool).await.unwrap();
+	assert!(forced);
+	sqlx::query("DELETE FROM run_context_events WHERE run_id=$1")
+		.bind(run)
+		.execute(&pool)
+		.await
+		.unwrap();
+	assert!(
+		sqlx::query("UPDATE run_context_journals SET last_seq=0 WHERE run_id=$1")
+			.bind(run)
+			.execute(&pool)
+			.await
+			.unwrap_err()
+			.to_string()
+			.contains("Invalid Context Journal transition")
+	);
+	for state in ["Archived", "Expired", "Erased"] {
+		assert_eq!(
+			sqlx::query("UPDATE run_context_journals SET journal_state=$2 WHERE run_id=$1")
+				.bind(run)
+				.bind(state)
+				.execute(&pool)
+				.await
+				.unwrap()
+				.rows_affected(),
+			1
+		);
+		assert!(
+			sqlx::query("UPDATE run_context_journals SET journal_state='Active' WHERE run_id=$1")
+				.bind(run)
+				.execute(&pool)
+				.await
+				.unwrap_err()
+				.to_string()
+				.contains("Invalid Context Journal transition")
+		);
 	}
 }
 
@@ -10574,6 +15442,264 @@ async fn populated_upgrade_preserves_checkpoints_and_blocks_unconfirmed_stops(
 
 #[rstest]
 #[tokio::test]
+async fn card_judge_requests_migration_applies_enforces_rls_uniqueness_and_rolls_back(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+
+	let (thread, task, run) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	let mut seed = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	seed.execute("SET LOCAL session_replication_role = replica", vec![])
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *seed,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		aidash_server::database::lock_order::LockKey::Uuid(task),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"thread_id",
+					"title",
+					"description",
+					"status",
+					"owner",
+					"revision",
+					"created_by",
+				])
+				.values_panic::<_, reinhardt::query::Value>([
+					task.into(),
+					"acme".into(),
+					thread.into(),
+					"Judge item".into(),
+					"Item task".into(),
+					"RUNNING".into(),
+					"agent".into(),
+					1_i64.into(),
+					"alice".into(),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *seed,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"control_source",
+					"pending",
+					"context",
+					"revision",
+				])
+				.values_panic::<_, reinhardt::query::Value>([
+					run.into(),
+					"acme".into(),
+					task.into(),
+					thread.into(),
+					"acme".into(),
+					"aidash://migration/acme".into(),
+					"agent".into(),
+					"1.0.0".into(),
+					"THINKING".into(),
+					"ACTIVE".into(),
+					"tenant".into(),
+					json!([]).into(),
+					json!({}).into(),
+					1_i64.into(),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	seed.commit().await.unwrap();
+
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	// RLS must be enabled and forced with the tenant_isolation policy.
+	let (rls, force_rls, policy_count): (bool, bool, i64) = sqlx::query_as(
+		"SELECT c.relrowsecurity, c.relforcerowsecurity, \
+		 (SELECT count(*) FROM pg_policies p WHERE p.schemaname = 'public' \
+		  AND p.tablename = 'card_judge_requests' AND p.policyname = 'tenant_isolation') \
+		 FROM pg_class c WHERE c.oid = 'public.card_judge_requests'::regclass",
+	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	assert!(rls && force_rls && policy_count == 1);
+
+	// `card_id` is a routing hint only: zero FKs may reference `card_heads`.
+	let card_head_fks: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM pg_constraint \
+		 WHERE conrelid = 'public.card_judge_requests'::regclass \
+		 AND contype = 'f' AND confrelid = 'public.card_heads'::regclass",
+	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(card_head_fks, 0);
+
+	// Tenant FK to `tenants(name)` must exist.
+	let tenant_fks: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM pg_constraint \
+		 WHERE conrelid = 'public.card_judge_requests'::regclass \
+		 AND contype = 'f' AND confrelid = 'public.tenants'::regclass",
+	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(tenant_fks, 1);
+
+	// Local no-receipt row with a deterministic non-empty logical ID succeeds.
+	let insert_sql = "INSERT INTO public.card_judge_requests (\
+		id, tenant, card_id, creator_run_id, queue_name, item_id, item_task_id, \
+		item_attempt_id, judge_generation, logical_judgment_id, is_paid, \
+		receipt_key, receipt_identity, snapshot_revision, snapshot_phase, \
+		candidate_snapshot, payload\
+		) VALUES ($1, 'acme', $2, $3, 'pages', 'p1', $4, 1, $5, $6, $7, $8, $9, 1, 'ready_to_judge', '{}'::jsonb, '{}'::jsonb)";
+	sqlx::query(insert_sql)
+		.bind(Uuid::new_v4())
+		.bind(Uuid::new_v4()) // unreferenced routing hint (no card_heads row)
+		.bind(run)
+		.bind(task)
+		.bind(0_i64)
+		.bind("wq-judge-local:1:a1:g0:r0:met")
+		.bind(false)
+		.bind(None::<&str>)
+		.bind(None::<&str>)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+
+	// Paid row succeeds with receipt fields, and duplicate (tenant, task, attempt, gen)
+	// fails with 23505 even when receipt_key differs.
+	sqlx::query(insert_sql)
+		.bind(Uuid::new_v4())
+		.bind(Uuid::new_v4())
+		.bind(run)
+		.bind(task)
+		.bind(1_i64)
+		.bind("wq-judge-paid:1:a1:g1")
+		.bind(true)
+		.bind(Some("rcpt-a"))
+		.bind(Some("ident-a"))
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query("SAVEPOINT dup_gen")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let dup = sqlx::query(insert_sql)
+		.bind(Uuid::new_v4())
+		.bind(Uuid::new_v4())
+		.bind(run)
+		.bind(task)
+		.bind(1_i64)
+		.bind("wq-judge-paid:1:a1:g1-other")
+		.bind(true)
+		.bind(Some("rcpt-b"))
+		.bind(Some("ident-b"))
+		.execute(&mut *tx)
+		.await
+		.unwrap_err();
+	assert_eq!(
+		dup.as_database_error().unwrap().code().as_deref(),
+		Some("23505")
+	);
+	sqlx::query("ROLLBACK TO SAVEPOINT dup_gen")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+
+	// Empty logical_judgment_id and paid row missing receipt_key both fail CHECK (23514).
+	for (sp, logical_id, is_paid, receipt_key, receipt_identity) in [
+		("bad_local", "   ", false, None::<&str>, None::<&str>),
+		("bad_paid", "wq-judge-paid:bad", true, None, None),
+	] {
+		sqlx::query(&format!("SAVEPOINT {sp}"))
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		let err = sqlx::query(insert_sql)
+			.bind(Uuid::new_v4())
+			.bind(Uuid::new_v4())
+			.bind(run)
+			.bind(task)
+			.bind(2_i64)
+			.bind(logical_id)
+			.bind(is_paid)
+			.bind(receipt_key)
+			.bind(receipt_identity)
+			.execute(&mut *tx)
+			.await
+			.unwrap_err();
+		assert_eq!(
+			err.as_database_error().unwrap().code().as_deref(),
+			Some("23514")
+		);
+		sqlx::query(&format!("ROLLBACK TO SAVEPOINT {sp}"))
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	let history =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(history.clone());
+	let target = [migration_in(
+		&history,
+		"execution",
+		"0332_card_judge_requests",
+	)];
+	executor.rollback_migrations(&target).await.unwrap();
+	assert!(
+		sqlx::query_scalar::<_, bool>("SELECT to_regclass('public.card_judge_requests') IS NULL")
+			.fetch_one(&pool)
+			.await
+			.unwrap()
+	);
+	executor.apply_migrations(&target).await.unwrap();
+	assert!(
+		sqlx::query_scalar::<_, bool>(
+			"SELECT to_regclass('public.card_judge_requests') IS NOT NULL"
+		)
+		.fetch_one(&pool)
+		.await
+		.unwrap()
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn settle_wait_migration_upgrades_in_flight_requests_and_rolls_back(
 	#[future] fresh_database: MigrationFixture,
 ) {
@@ -10719,4 +15845,708 @@ async fn settle_wait_migration_upgrades_in_flight_requests_and_rolls_back(
 	assert_eq!(restored_phase, "THINKING");
 	assert_eq!(restored_pending, legacy_thinking);
 	assert_eq!(restored_causes["current_wait"]["kind"], "settle");
+}
+
+#[rstest]
+#[tokio::test]
+async fn explicit_run_control_provenance_migration_enforces_monotonic_revision_and_rolls_back(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("execution", "0344_explicit_run_control_provenance")])
+		.await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let history =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(history.clone());
+	let target = migration_in(
+		&history,
+		"execution",
+		"0344_explicit_run_control_provenance",
+	);
+
+	let tenant = "acme";
+	fixture.tenant_root(tenant).await;
+	let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+	let home = format!("aidash://migration/{node}");
+	let scratch = fixture.scratch_space(tenant).await;
+	let card_id = Uuid::new_v4();
+	let task_id = Uuid::new_v4();
+	let run_id = Uuid::new_v4();
+	let native_pool = aidash_server::database::native::Pool::from(pool.clone());
+	{
+		let mut tx = native_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			aidash_server::database::lock_order::LockKey::Uuid(card_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"node",
+							"title",
+							"revision",
+							"scratch_space_id",
+							"created_by",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						Expr::value(card_id),
+						Expr::value(tenant),
+						Expr::value(node.clone()),
+						Expr::value("Control Guard Card"),
+						Expr::value(0_i64),
+						Expr::value(scratch),
+						Expr::value("alice"),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			aidash_server::database::lock_order::LockKey::Uuid(task_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"thread_id",
+							"title",
+							"description",
+							"status",
+							"owner",
+							"revision",
+							"created_by",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						Expr::value(task_id),
+						Expr::value(tenant),
+						Expr::value(card_id),
+						Expr::value("Control Guard Task"),
+						Expr::value("desc"),
+						Expr::value("RUNNING"),
+						Expr::value("alice"),
+						Expr::value(0_i64),
+						Expr::value("alice"),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			aidash_server::database::lock_order::LockKey::Uuid(run_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"node",
+							"home_node",
+							"agent_id",
+							"agent_version",
+							"phase",
+							"control",
+							"control_source",
+							"control_revision",
+							"context",
+							"pending",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						Expr::value(run_id),
+						Expr::value(tenant),
+						Expr::value(task_id),
+						Expr::value(card_id),
+						Expr::value(node.clone()),
+						Expr::value(home.clone()),
+						Expr::value("agent"),
+						Expr::value("1"),
+						Expr::value("READY"),
+						Expr::value("ACTIVE"),
+						Expr::value("tenant"),
+						Expr::value(2_i64),
+						Expr::value(json!([])),
+						Expr::value(json!({})),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	// Apply forward migration 0344.
+	fixture.migrate().await;
+
+	// Implicit control update without incrementing control_revision is rejected.
+	{
+		let mut tx = native_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		let implicit_err = aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("control"), "PAUSED")
+					.and_where(Expr::col("id").eq(Expr::value(run_id)));
+			},
+		)
+		.await
+		.unwrap_err();
+		assert!(
+			implicit_err.to_string().contains("control_revision"),
+			"expected check_violation for implicit control update: {implicit_err:?}"
+		);
+	}
+
+	// Decreasing control_revision is rejected.
+	{
+		let mut tx = native_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		let regress_err = aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("control_revision"), 1_i64)
+					.and_where(Expr::col("id").eq(Expr::value(run_id)));
+			},
+		)
+		.await
+		.unwrap_err();
+		assert!(
+			regress_err.to_string().contains("control_revision"),
+			"expected check_violation for non-monotonic control_revision: {regress_err:?}"
+		);
+	}
+
+	// Explicit control_source and incremented control_revision succeed.
+	{
+		let mut tx = native_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("control"), "PAUSED")
+					.value(Alias::new("control_source"), "system")
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::cust("control_revision + 1"),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(run_id)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let (control, source, rev): (String, String, i64) = sqlx::query_as(
+		"SELECT control::text, control_source::text, control_revision FROM task_executions WHERE id = $1",
+	)
+	.bind(run_id)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		(control.as_str(), source.as_str(), rev),
+		("PAUSED", "system", 3)
+	);
+
+	// Rollback restores 0076's legacy trigger behavior.
+	executor.rollback_migrations(&[target]).await.unwrap();
+	{
+		let mut tx = native_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("control"), "ACTIVE")
+					.and_where(Expr::col("id").eq(Expr::value(run_id)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let (restored_ctrl, restored_source, restored_rev): (String, String, i64) = sqlx::query_as(
+		"SELECT control::text, control_source::text, control_revision FROM task_executions WHERE id = $1",
+	)
+	.bind(run_id)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		(
+			restored_ctrl.as_str(),
+			restored_source.as_str(),
+			restored_rev
+		),
+		("ACTIVE", "system", 4)
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn queue_limit_reversal_drops_cleared_caps_and_keeps_the_others(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange: one cap in force and one a person cleared.
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("workspaces", "0157_task_updated_at")])
+		.await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let mut tx = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	// The rows name no real Thread.
+	aidash_server::database::native::query("SET LOCAL session_replication_role = replica")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let mut caps = Query::insert();
+	caps.into_table(Alias::new("thread_queue_limits")).columns(
+		[
+			"tenant",
+			"thread_id",
+			"queue",
+			"max_concurrency",
+			"why_limit",
+			"revision",
+			"updated_by",
+			"updated_at",
+			"cleared",
+		]
+		.map(Alias::new),
+	);
+	let thread = Uuid::new_v4();
+	for (queue, cleared) in [("kept", false), ("removed", true)] {
+		caps.values_panic([
+			Expr::value("acme"),
+			Expr::value(thread),
+			Expr::value(queue),
+			Expr::value(2_i64),
+			Expr::value("Renderer quota"),
+			Expr::value(3_i64),
+			Expr::value("alice"),
+			Expr::value(chrono::Utc::now()),
+			Expr::value(cleared),
+		]);
+	}
+	aidash_server::database::native::query(&caps.to_string(PostgresQueryBuilder))
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let migration = source
+		.get_migration("workspaces", "0156_queue_limit_tombstones")
+		.await
+		.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(source.all_migrations().await.unwrap());
+	let queues = Query::select()
+		.column(Alias::new("queue"))
+		.from(Alias::new("thread_queue_limits"))
+		.to_string(PostgresQueryBuilder);
+
+	// Act
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+
+	// Assert: the older schema must not read a cleared cap as one in force.
+	let left: Vec<String> = sqlx::query_scalar(&queues).fetch_all(&pool).await.unwrap();
+	assert_eq!(left, ["kept"]);
+
+	// Act / Assert: the upgrade keeps the remaining cap in force.
+	executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	let cleared: bool = sqlx::query_scalar("SELECT cleared FROM thread_queue_limits")
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+	assert!(!cleared);
+}
+
+#[rstest]
+#[tokio::test]
+async fn lineage_reversal_refuses_while_corrections_of_closed_threads_or_taints_exist(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange: a Task that corrects a closed Thread, and a confirmed taint.
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let task = Uuid::new_v4();
+	let mut tx = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::native::query("SET LOCAL session_replication_role = replica")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		aidash_server::database::lock_order::LockKey::Uuid(task),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"title",
+						"description",
+						"created_by",
+						"requirements",
+					]
+					.map(reinhardt::query::Alias::new),
+				)
+				.values_panic([
+					reinhardt::query::Expr::value(task),
+					reinhardt::query::Expr::value("acme"),
+					reinhardt::query::Expr::value(Uuid::new_v4()),
+					reinhardt::query::Expr::value("Correct"),
+					reinhardt::query::Expr::value("Fix row 12"),
+					reinhardt::query::Expr::value("alice"),
+					reinhardt::query::Expr::value(json!({"corrects_closed_root_deliverable": {
+						"root_thread_id": Uuid::new_v4(),
+						"deliverable_ids": [Uuid::new_v4()],
+						"reason": "Row 12 is wrong",
+					}})),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	sqlx::query(
+		"INSERT INTO workspace_deliverable_lineage_events
+		 (id, tenant, root_task_id, event_kind, source_event_id, deliverable_id, payload)
+		 VALUES ($1, 'acme', $2, 'taint', $3, $4, '{}'::jsonb)",
+	)
+	.bind(Uuid::new_v4())
+	.bind(Uuid::new_v4())
+	.bind(Uuid::new_v4())
+	.bind(Uuid::new_v4())
+	.execute(&pool)
+	.await
+	.unwrap();
+	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let migration = source
+		.get_migration("workspaces", "0155_deliverable_lineage_taint")
+		.await
+		.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(source.all_migrations().await.unwrap());
+	let upgraded = constraint_definition(&pool, "tasks_content").await;
+
+	// Act / Assert: each kind of record refuses by name and nothing changes.
+	for (reason, remove) in [
+		("Tasks correct a closed Thread", None),
+		(
+			"confirmed Deliverable Taints exist",
+			Some("DELETE FROM workspace_deliverable_lineage_events"),
+		),
+	] {
+		let error = executor
+			.rollback_migrations(std::slice::from_ref(&migration))
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains(reason), "{error}");
+		assert_eq!(
+			constraint_definition(&pool, "tasks_content").await,
+			upgraded
+		);
+		match remove {
+			Some(events) => {
+				sqlx::query(events).execute(&pool).await.unwrap();
+			}
+
+			None => {
+				let mut tx = aidash_server::database::native::Pool::from(pool.clone())
+					.begin(&aidash_application::tenancy::TEST_FIXTURE)
+					.await
+					.unwrap();
+				aidash_server::database::lock_order::execute_delete_for(
+					&mut *tx,
+					aidash_server::database::lock_order::LockResource::Tasks,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(task)],
+					true,
+					|delete| {
+						delete.and_where(
+							reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+								.eq(reinhardt::query::Expr::value(task)),
+						);
+					},
+				)
+				.await
+				.unwrap();
+				tx.commit().await.unwrap();
+			}
+		}
+	}
+
+	// Act / Assert: without them the reversal and the upgrade both run.
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	assert!(
+		!constraint_definition(&pool, "tasks_content")
+			.await
+			.contains("corrects_closed_root_deliverable")
+	);
+	executor
+		.apply_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	assert_eq!(
+		constraint_definition(&pool, "tasks_content").await,
+		upgraded
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn pod_heartbeats_physical_keys_and_rollback_preserve_timestamps(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let space = fixture.scratch_space("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+
+	// Physical unique key, composite FK, and forced RLS must all exist after apply.
+	let unique_key = constraint_definition(&pool, "execution_task_pods_heartbeat_key").await;
+	assert!(
+		unique_key.contains("UNIQUE (tenant, scratch_space_id, id)"),
+		"{unique_key}"
+	);
+	let pod_fk = constraint_definition(&pool, "execution_pod_heartbeats_pod_fk").await;
+	assert!(
+		pod_fk.contains("FOREIGN KEY (tenant, scratch_space_id, pod_id)"),
+		"{pod_fk}"
+	);
+	let rls: (bool, bool) = sqlx::query_as(
+		"SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = 'execution_pod_heartbeats'::regclass",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(rls, (true, true));
+
+	// Seed a running Pod attached to a Layer; the trigger prepares its heartbeat row.
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let (thread, task, base, layer, pod) = (
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+	);
+	let earlier = chrono::Utc::now() - chrono::Duration::seconds(60);
+	let renewed_observed = chrono::Utc::now() + chrono::Duration::seconds(30);
+	let renewed_lease = chrono::Utc::now() + chrono::Duration::seconds(90);
+	{
+		let mut tx = aidash_server::database::native::Pool::from(pool.clone())
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			aidash_server::database::lock_order::LockKey::Uuid(thread),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"node",
+							"title",
+							"revision",
+							"scratch_space_id",
+							"created_by",
+						]
+						.map(reinhardt::query::Alias::new),
+					)
+					.values_panic([
+						reinhardt::query::Expr::value(thread),
+						reinhardt::query::Expr::value("acme"),
+						reinhardt::query::Expr::value(node.as_str()),
+						reinhardt::query::Expr::value("HB"),
+						reinhardt::query::Expr::value(1_i64),
+						reinhardt::query::Expr::value(space),
+						reinhardt::query::Expr::value("alice"),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			aidash_server::database::lock_order::LockKey::Uuid(task),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"thread_id",
+							"title",
+							"description",
+							"status",
+							"owner",
+							"revision",
+							"created_by",
+						]
+						.map(reinhardt::query::Alias::new),
+					)
+					.values_panic([
+						reinhardt::query::Expr::value(task),
+						reinhardt::query::Expr::value("acme"),
+						reinhardt::query::Expr::value(thread),
+						reinhardt::query::Expr::value("HB"),
+						reinhardt::query::Expr::value("Fixture"),
+						reinhardt::query::Expr::value("RUNNING"),
+						reinhardt::query::Expr::value("agent"),
+						reinhardt::query::Expr::value(1_i64),
+						reinhardt::query::Expr::value("alice"),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		aidash_server::database::native::query("INSERT INTO execution_space_base_versions (id,tenant,scratch_space_id,digest,manifest_bytes,is_current,created_at) VALUES ($1,'acme',$2,$3,0,true,now())")
+			.bind(base).bind(space).bind(format!("sha256:{}", "ab".repeat(32))).execute(&mut *tx).await.unwrap();
+		aidash_server::database::native::query("INSERT INTO execution_task_layers (id,tenant,scratch_space_id,task_id,task_generation,base_version_id,storage_bytes,last_active_at) VALUES ($1,'acme',$2,$3,1,$4,21474836480,$5)")
+			.bind(layer).bind(space).bind(task).bind(base).bind(earlier).execute(&mut *tx).await.unwrap();
+		aidash_server::database::native::query("INSERT INTO execution_task_pods (id,tenant,scratch_space_id,layer_id,task_id,generation,state,image,cpu_millis,memory_bytes,storage_bytes,last_active_at,lease_expires_at) VALUES ($1,'acme',$2,$3,$4,1,'running','runner:test',1000,1073741824,21474836480,$5,$5)")
+			.bind(pod).bind(space).bind(layer).bind(task).bind(earlier).execute(&mut *tx).await.unwrap();
+		aidash_server::database::native::query(
+			"UPDATE execution_pod_heartbeats SET observed_at = $2, lease_expires_at = $3 WHERE pod_id = $1",
+		)
+		.bind(pod)
+		.bind(renewed_observed)
+		.bind(renewed_lease)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	// Roll back 0337_pod_heartbeats: timestamps must fold into execution_task_pods and
+	// execution_task_layers and the physical unique key must be dropped cleanly.
+	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let migration = source
+		.get_migration("execution", "0337_pod_heartbeats")
+		.await
+		.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(source.all_migrations().await.unwrap());
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+
+	let (pod_active, pod_lease): (
+		chrono::DateTime<chrono::Utc>,
+		Option<chrono::DateTime<chrono::Utc>>,
+	) = sqlx::query_as(
+		"SELECT last_active_at, lease_expires_at FROM execution_task_pods WHERE id = $1",
+	)
+	.bind(pod)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	let layer_active: chrono::DateTime<chrono::Utc> =
+		sqlx::query_scalar("SELECT last_active_at FROM execution_task_layers WHERE id = $1")
+			.bind(layer)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(pod_active.timestamp(), renewed_observed.timestamp());
+	assert_eq!(pod_lease.unwrap().timestamp(), renewed_lease.timestamp());
+	assert_eq!(layer_active.timestamp(), renewed_observed.timestamp());
+	let remaining_key: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM pg_constraint WHERE conname = 'execution_task_pods_heartbeat_key'",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(remaining_key, 0);
+
+	// Re-apply 0337_pod_heartbeats cleanly at the combined head.
+	executor.apply_migrations(&[migration]).await.unwrap();
+	assert!(
+		constraint_definition(&pool, "execution_task_pods_heartbeat_key")
+			.await
+			.contains("UNIQUE (tenant, scratch_space_id, id)")
+	);
 }

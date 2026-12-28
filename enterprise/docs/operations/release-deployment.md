@@ -431,6 +431,7 @@ Useful local verification commands, to run against the exact reviewed checkout:
 
 ```sh
 python3 -m unittest discover -s enterprise/infra/gcp/tests -v
+python3 -m unittest discover -s enterprise/infra/gcp/bootstrap/tests -v
 bash enterprise/infra/gcp/check.sh
 actionlint .github/workflows/release-pr.yml .github/workflows/gcp-environments.yml .github/workflows/gcp-production.yml .github/workflows/deployment-notifications.yml
 git diff --check

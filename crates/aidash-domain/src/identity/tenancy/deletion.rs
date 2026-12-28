@@ -157,6 +157,17 @@ impl PurgeStep {
 		self.next().map_or(Progress::Purged, Progress::Advance)
 	}
 }
+#[test]
+fn a_stalled_purge_retries_even_the_last_step() {
+	assert!(stalled(u32::MAX));
+	for step in PurgeStep::ALL {
+		assert_eq!(
+			step.after(Err("no proof")),
+			Progress::Retry(step, "no proof")
+		);
+	}
+	assert_eq!(PurgeStep::Finish.after(Ok::<_, ()>(())), Progress::Purged);
+}
 /// Whether a purge that failed `failures` times in a row has stalled.
 pub fn stalled(failures: u32) -> bool {
 	failures >= STALLED_AFTER_FAILURES

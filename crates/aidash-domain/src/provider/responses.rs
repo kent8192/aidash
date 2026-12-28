@@ -515,6 +515,14 @@ mod tests {
 	}
 
 	#[test]
+	fn plan_input_keeps_the_aidash_tool_namespace() {
+		let body = input_body(&request(), std::iter::empty()).unwrap();
+		assert_eq!(body["tools"][0]["type"], "namespace");
+		assert_eq!(body["tools"][0]["name"], TOOL_NAMESPACE);
+		assert_eq!(body["input"][1]["namespace"], TOOL_NAMESPACE);
+	}
+
+	#[test]
 	fn plan_tool_parameters_distinguish_nullable_options_from_legacy_options() {
 		let mut request = request();
 		let optional = json!({"anyOf":[{"type":"object"},{"type":"null"}]});
@@ -599,5 +607,18 @@ mod tests {
 		assert!(body["tools"][0].get("tools").is_none());
 		assert!(body["input"][1].get("namespace").is_none());
 		assert_eq!(body["input"][1]["type"], "function_call");
+	}
+
+	#[test]
+	fn cache_breakpoint_for_omits_ttl_on_5m_and_emits_1h_when_active() {
+		assert_eq!(cache_breakpoint_for(None), json!({"mode":"explicit"}));
+		assert_eq!(
+			cache_breakpoint_for(Some(cache::ResolvedCacheTtl::FiveMinutes)),
+			json!({"mode":"explicit"})
+		);
+		assert_eq!(
+			cache_breakpoint_for(Some(cache::ResolvedCacheTtl::OneHour)),
+			json!({"mode":"explicit","ttl":"1h"})
+		);
 	}
 }

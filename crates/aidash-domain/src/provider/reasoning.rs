@@ -158,6 +158,19 @@ impl Reasoning {
 mod tests {
 	use super::*;
 
+	/// The shapes OpenRouter returned for GPT, Claude and Gemini (#2139).
+	#[test]
+	fn every_observed_reasoning_item_is_closed() {
+		for item in [
+			json!({"type":"reasoning","id":"rs-1","status":"completed","summary":[],"encrypted_content":"opaque"}),
+			json!({"type":"reasoning","id":"rs-1","summary":[{"type":"summary_text","text":"short"}],"encrypted_content":null}),
+			json!({"type":"reasoning","id":"rs-1","status":"completed","signature":"opaque","content":[{"type":"reasoning_text","text":"think"}],"format":"anthropic-claude-v1"}),
+			json!({"type":"reasoning","id":"rs-1","status":"completed","content":null,"encrypted_content":"opaque"}),
+		] {
+			assert!(responses_item_is_closed(&item), "{item}");
+		}
+	}
+
 	#[test]
 	fn a_reasoning_item_carries_nothing_else() {
 		let valid = json!({"type":"reasoning","id":"rs-1"});
@@ -194,6 +207,25 @@ mod tests {
 	}
 
 	#[test]
+	fn chat_details_win_over_plain_text_and_keep_every_entry() {
+		let message = json!({
+			"reasoning": "plain",
+			"reasoning_details": [
+				{"type":"reasoning.text","text":"a","signature":null,"format":"unknown","index":0},
+				{"type":"reasoning.encrypted","data":"sig","id":"call-1","format":"google-gemini-v1","index":1},
+			],
+		});
+		let Some(Reasoning::ChatDetails { details }) = Reasoning::from_chat_message(&message)
+		else {
+			panic!("expected details");
+		};
+		assert_eq!(
+			details,
+			message["reasoning_details"].as_array().unwrap().clone()
+		);
+	}
+
+	#[test]
 	fn plain_text_keeps_the_key_it_arrived_under() {
 		let message = json!({"reasoning_content": "think", "reasoning_details": []});
 		let reasoning = Reasoning::from_chat_message(&message).unwrap();
@@ -211,5 +243,34 @@ mod tests {
 			json!({"role":"assistant","reasoning_content":"think"})
 		);
 		assert!(Reasoning::from_chat_message(&json!({"reasoning": ""})).is_none());
+	}
+
+	#[test]
+	fn responses_items_keep_their_order() {
+		let output = [
+			json!({"type":"reasoning","id":"rs_1","encrypted_content":"x","summary":[]}),
+			json!({"type":"message","content":[]}),
+			json!({"type":"reasoning","id":"rs_2","encrypted_content":"y","summary":[]}),
+		];
+		assert_eq!(
+			Reasoning::from_responses_output(&output),
+			Some(Reasoning::Responses {
+				items: vec![output[0].clone(), output[2].clone()],
+			})
+		);
+		assert!(Reasoning::from_responses_output(&output[1..2]).is_none());
+	}
+
+	#[test]
+	fn stored_reasoning_round_trips() {
+		let reasoning = Reasoning::ChatDetails {
+			details: vec![json!({"type":"reasoning.text","text":"a","index":0})],
+		};
+		let value = serde_json::to_value(&reasoning).unwrap();
+		assert_eq!(value["format"], "chat_details");
+		assert_eq!(
+			serde_json::from_value::<Reasoning>(value).unwrap(),
+			reasoning
+		);
 	}
 }

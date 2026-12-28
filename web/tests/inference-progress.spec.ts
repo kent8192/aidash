@@ -22,6 +22,123 @@ function row(seq: number, attempt: string, kind: string, item: object) {
   return `id: ${seq}\r\nevent: ${EVENTS[kind]}\r\ndata: ${envelope}\r\n\r\n`;
 }
 
+// Attempts: an interrupted draft, a discarded attempt whose text expired, and
+// the pending attempt now streaming.
+const body = [
+  ": keepalive\n\n",
+  row(1, "old", "started", { outcome: "pending" }),
+  row(2, "old", "text", { type: "text", text: "Old draft" }),
+  row(3, "old", "outcome", { outcome: "interrupted", reason: "stall" }),
+  row(4, "mid", "started", { outcome: "pending" }),
+  `event: gap\ndata: ${JSON.stringify({ attempt_id: "mid", outcome: "discarded", from: 5, to: 6 })}\n\n`,
+  row(7, "mid", "outcome", { outcome: "discarded" }),
+  row(8, "new", "started", { outcome: "pending" }),
+  row(9, "new", "text", { type: "text", text: "Tentative " }),
+  row(10, "new", "text", { type: "text", text: "answer" }),
+  row(11, "new", "tool_call", {
+    type: "tool_call",
+    index: 0,
+    id: "call-1",
+    name: "search",
+    argument_bytes: 128,
+  }),
+  "event: error\ndata: event stream interrupted\n\n",
+].join("");
+
+const COPY = {
+  "en-US": {
+    history: "Execution history",
+    pending: "Generating",
+    tool: "assembling arguments (128 bytes)",
+    interrupted: "Interrupted",
+    stall: "Stalled",
+    discarded: "Discarded by new input",
+    gap: "Some progress expired and is no longer available.",
+    started: "Generation started",
+  },
+  "ja-JP": {
+    history: "実行履歴",
+    pending: "生成中",
+    tool: "引数を組み立て中（128 バイト）",
+    interrupted: "中断",
+    stall: "応答停止",
+    discarded: "新しい入力で破棄",
+    gap: "一部の進捗は保持期間を過ぎたため表示できません。",
+    started: "生成を開始しました",
+  },
+} as const;
+
+for (const locale of ["en-US", "ja-JP"] as const) {
+  test(`run details show tentative inference progress in ${locale}`, async ({
+    page,
+  }) => {
+    const copy = COPY[locale];
+    const { errors } = await setup(page, { subject: true, locale });
+    const cursors: (string | null)[] = [];
+    await page.route("**/api/executions/*/inference/stream", (route) => {
+      cursors.push(route.request().headers()["last-event-id"] ?? null);
+      return route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        body,
+      });
+    });
+    await page.goto("/collaboration?channel=thread-one");
+    await page.getByRole("button", { name: copy.history, exact: true }).click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button")
+      .filter({ hasText: "Researcher" })
+      .click();
+    const dialog = page.getByRole("dialog");
+    const progress = dialog.locator(".inference-progress");
+
+    const pending = progress.locator(".inference-attempt.pending");
+    await expect(pending).toHaveCount(1);
+    await expect(pending.locator(".inference-phase")).toHaveText(copy.pending);
+    await expect(pending.locator(".inference-text")).toHaveText(
+      "Tentative answer",
+    );
+    await expect(pending.locator(".inference-tool")).toHaveText(
+      `search${copy.tool}`,
+    );
+
+    const ended = progress.locator("details.inference-attempt.ended");
+    await expect(ended).toHaveCount(2);
+    const interrupted = ended.first();
+    await expect(interrupted.locator("summary")).toContainText(
+      copy.interrupted,
+    );
+    await expect(interrupted.locator(".inference-reason")).toHaveText(
+      copy.stall,
+    );
+    await interrupted.locator("summary").click();
+    const struck = interrupted.locator("s.inference-text");
+    await expect(struck).toHaveText("Old draft");
+    await expect(struck).toHaveCSS("text-decoration-line", "line-through");
+    await expect(ended.nth(1).locator("summary")).toHaveText(copy.discarded);
+    await expect(progress.locator(".inference-gap")).toHaveText(copy.gap);
+    await expect(dialog.locator("p.sr-only[role=status]")).toHaveText(
+      copy.started,
+    );
+
+    // The finite body closes, so the reader resumes from its cursor and the
+    // replayed frames do not duplicate text.
+    await expect.poll(() => cursors.length).toBeGreaterThan(1);
+    expect(cursors[0]).toBeNull();
+    expect(cursors[1]).toBe("11");
+    await expect(pending.locator(".inference-text")).toHaveText(
+      "Tentative answer",
+    );
+    await expect(progress.locator(".inference-gap")).toHaveCount(1);
+    if (locale === "en-US")
+      await dialog.screenshot({
+        path: "test-results/inference-progress-pending-interrupted.png",
+      });
+    expect(errors).toEqual([]);
+  });
+}
+
 test("a pending attempt keeps streaming until its outcome after the Run ends", async ({
   page,
 }) => {
@@ -135,3 +252,37 @@ test("subjects never subscribe to a foreign-home run's inference stream", async 
 
 // A Deployment Administrator sees no Tenant content (ADR 0102), so both cases
 // are a person's Mapping.
+for (const { label, home } of [
+  { label: "other Node", home: "aidash://home/another-node" },
+  {
+    label: "foreign Deployment",
+    home: "aidash://another-deployment/another-node",
+  },
+]) {
+  test(`a subject's ${label} stays outside local execution history`, async ({
+    page,
+  }) => {
+    const { errors, revokeAgents } = await setup(page, {
+      subject: true,
+      foreignRun: home,
+      locale: "en-US",
+    });
+    revokeAgents();
+    let streams = 0;
+    await page.route("**/api/executions/*/inference/stream", (route) => {
+      streams += 1;
+      return route.abort();
+    });
+    await page.goto("/collaboration?channel=thread-one");
+    await page
+      .getByRole("button", { name: "Execution history", exact: true })
+      .click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await expect(
+      dialog.getByRole("button").filter({ hasText: "Unavailable item" }),
+    ).toHaveCount(0);
+    expect(streams).toBe(0);
+    expect(errors).toEqual([]);
+  });
+}

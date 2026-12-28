@@ -59,6 +59,15 @@ fn unmatched_hunks_reject_the_whole_update() {
 	assert_eq!(error.to_string(), "PATCH_HUNK: file.txt");
 }
 
+#[test]
+fn parse_delete_only_accepts_single_and_multiple_deletes() {
+	let deleted = parse_delete_only(
+		"*** Begin Patch\n*** Delete File: large.bin\n*** Delete File: tmp/old.log\n*** End Patch",
+	)
+	.unwrap();
+	assert_eq!(deleted, vec!["large.bin", "tmp/old.log"]);
+}
+
 #[rstest]
 #[case("*** Begin Patch\n*** Add File: new.txt\n+hi\n*** End Patch")]
 #[case("*** Begin Patch\n*** Update File: old.txt\n@@\n-a\n+b\n*** End Patch")]

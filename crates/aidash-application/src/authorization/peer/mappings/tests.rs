@@ -321,6 +321,31 @@ async fn writes_keep_lock_order_and_revocation_uses_control_scope(
 }
 #[rstest]
 #[tokio::test]
+async fn rejected_mapped_credential_is_forbidden_without_a_mutation(
+	mut repository: Repository,
+	input: PeerMappingInput,
+) {
+	repository.credential_denied = true;
+	let result =
+		test_root(async |outside| write(outside, &repository, "tenant", input).await).await;
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+	));
+	assert_eq!(
+		repository.calls(),
+		vec![
+			"begin-data",
+			"policy",
+			"credential-subject",
+			"enabled-registration",
+			"exportable",
+			"lock-credential"
+		]
+	);
+}
+#[rstest]
+#[tokio::test]
 async fn revocation_does_not_require_the_old_credential_to_remain_usable(
 	mut repository: Repository,
 	mut input: PeerMappingInput,
@@ -346,6 +371,59 @@ async fn revocation_does_not_require_the_old_credential_to_remain_usable(
 			"commit"
 		]
 	);
+}
+#[rstest]
+#[case(true)]
+#[case(false)]
+#[tokio::test]
+async fn a_credential_that_cannot_be_exported_is_refused_enabled_or_not(
+	mut repository: Repository,
+	mut input: PeerMappingInput,
+	#[case] enabled: bool,
+) {
+	repository.not_exportable = true;
+	input.enabled = enabled;
+	input.expected_revision = 7;
+	assert!(matches!(
+		test_root(async |outside| write(outside, &repository, "tenant", input).await).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
+	assert_eq!(repository.calls().last(), Some(&"exportable"));
+}
+#[rstest]
+#[tokio::test]
+async fn failed_history_prevents_commit(mut repository: Repository, input: PeerMappingInput) {
+	repository.history_failed = true;
+	assert!(matches!(
+		test_root(async |outside| write(outside, &repository, "tenant", input).await).await,
+		Err(Error::Internal(_))
+	));
+	assert_eq!(
+		repository.calls(),
+		vec![
+			"begin-data",
+			"policy",
+			"credential-subject",
+			"enabled-registration",
+			"exportable",
+			"lock-credential",
+			"insert",
+			"history"
+		]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn disabling_a_new_mapping_does_not_acquire_a_write_scope(
+	repository: Repository,
+	mut input: PeerMappingInput,
+) {
+	input.enabled = false;
+	assert!(matches!(
+		test_root(async |outside| write(outside, &repository, "tenant", input).await).await,
+		Err(Error::Domain(_))
+	));
+	assert!(repository.calls().is_empty());
 }
 #[rstest]
 #[tokio::test]
@@ -379,5 +457,103 @@ async fn credential_rebinding_before_the_lease_is_rejected(mut repository: Repos
 			"begin-authority",
 			"lease-mapping"
 		]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn unregistered_source_cannot_establish_mapped_authority(mut repository: Repository) {
+	repository.registered = false;
+	let tenant = tenant();
+	let receiver = receiver();
+	let source = source();
+	assert!(matches!(
+		test_root(async |outside| {
+			with_mapped(
+				outside,
+				&repository,
+				&tenant,
+				&receiver,
+				&source,
+				"alice",
+				true,
+				|_, _| Box::pin(async { Ok(()) }),
+			)
+			.await
+		})
+		.await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+	));
+	assert_eq!(
+		repository.calls(),
+		vec![
+			"resolve",
+			"resolve-credential",
+			"begin-authority",
+			"lease-mapping",
+			"lease-registration"
+		]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn unusable_credential_does_not_challenge_an_authenticated_peer(mut repository: Repository) {
+	repository.credential_denied = true;
+	let tenant = tenant();
+	let receiver = receiver();
+	let source = source();
+	assert!(matches!(
+		test_root(async |outside| {
+			with_mapped(
+				outside,
+				&repository,
+				&tenant,
+				&receiver,
+				&source,
+				"alice",
+				true,
+				|_, _| Box::pin(async { Ok(()) }),
+			)
+			.await
+		})
+		.await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+	));
+	assert_eq!(
+		repository.calls(),
+		vec!["resolve", "resolve-credential", "begin-authority"]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn admitted_context_retains_transport_facts_and_the_source_identity(repository: Repository) {
+	let tenant = tenant();
+	let receiver = receiver();
+	let source = source();
+	let (environment, context) = test_root(async |outside| {
+		with_mapped(
+			outside,
+			&repository,
+			&tenant,
+			&receiver,
+			&source,
+			"alice",
+			true,
+			|scope, _| {
+				let environment = scope.environment().clone();
+				let context = scope.context().clone();
+				Box::pin(async move { Ok((environment, context)) })
+			},
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		environment,
+		json!({"transport":"federation","source_node":SOURCE,"source_scope":"remote","trusted":"fact"})
+	);
+	assert_eq!(
+		context,
+		json!({"source_node":SOURCE,"source_subject":"alice"})
 	);
 }

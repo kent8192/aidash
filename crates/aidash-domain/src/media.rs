@@ -184,6 +184,31 @@ pub fn selected_attachment(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn a_page_image_round_trips_as_itself_and_needs_image_modality() {
+		let page = ModelMedia::PageImage(PageImageSelection {
+			visual: None,
+			page_image: "a".repeat(64),
+			page: 12,
+			origin: crate::media::PageImageOrigin::Reference {
+				path: "references/book.pdf".into(),
+			},
+			source_digest: "b".repeat(64),
+		});
+		let stored = serde_json::to_value(&page).unwrap();
+		assert_eq!(serde_json::from_value::<ModelMedia>(stored).unwrap(), page);
+		assert!(!page.supported_by(&["text".into()]));
+		assert!(page.supported_by(&["image".into()]));
+	}
+	#[test]
+	fn scratch_image_needs_image_modality() {
+		let image = ModelMedia::ScratchImage(ScratchImageSelection {
+			scratch_path: "shared/image.png".into(),
+			expected_digest: "digest".into(),
+		});
+		assert!(!image.supported_by(&["text".into()]));
+		assert!(image.supported_by(&["text".into(), "image".into()]));
+	}
 
 	fn tool(
 		arguments: serde_json::Value,
@@ -386,6 +411,51 @@ impl MediaLimits {
 #[cfg(test)]
 mod history_tests {
 	use super::*;
+
+	#[test]
+	fn omission_text_explains_the_cause_at_the_page() {
+		let page = MediaReference {
+			selection: ModelMedia::PageImage(
+				serde_json::from_value(serde_json::json!({
+					"page_image": "image-digest",
+					"page": 12,
+					"source_path": "books/x.pdf",
+					"source_digest": "pdf-digest",
+				}))
+				.unwrap(),
+			),
+			name: "Page 12 of books/x.pdf".into(),
+			audio: false,
+			unavailable: false,
+			format: None,
+		};
+		let scratch = MediaReference {
+			selection: ModelMedia::ScratchImage(ScratchImageSelection {
+				scratch_path: "plots/a.png".into(),
+				expected_digest: "digest".into(),
+			}),
+			name: "plots/a.png".into(),
+			audio: false,
+			unavailable: false,
+			format: None,
+		};
+		assert_eq!(
+			scratch.omission_text(MediaOmission::Limit),
+			"[plots/a.png: image left out of this request to fit the model's limits; read it again to see it]"
+		);
+		assert_eq!(
+			page.omission_text(MediaOmission::Unavailable),
+			"[Page 12 of books/x.pdf: image no longer available; its source was removed or your access to it ended]"
+		);
+		assert_eq!(
+			page.omission_text(MediaOmission::Limit),
+			"[Page 12 of books/x.pdf: image left out of this request to fit the model's limits; read the page again to see it]"
+		);
+		assert_eq!(
+			page.omission_text(MediaOmission::Unsupported),
+			"[Image omitted: the current model does not read images]"
+		);
+	}
 
 	#[test]
 	fn deferred_delivery_survives_an_eviction_past_its_anchor() {

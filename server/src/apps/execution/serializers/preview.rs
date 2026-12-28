@@ -175,6 +175,16 @@ mod tests {
 	}
 
 	#[test]
+	fn no_domain_means_no_previews() {
+		assert_eq!(
+			settings(None)
+				.configured("https://dashboard.example")
+				.unwrap(),
+			None
+		);
+	}
+
+	#[test]
 	fn a_preview_domain_must_be_registrable_and_separate() {
 		let configured = settings(Some("aidashusercontent.app"))
 			.configured("https://app.example.com")
@@ -188,6 +198,29 @@ mod tests {
 				.configured("https://app.example.com")
 				.is_err()
 		);
+	}
+
+	#[test]
+	fn a_local_preview_domain_uses_localhost() {
+		let configured = settings(Some("localhost"))
+			.configured("http://localhost:8080")
+			.unwrap()
+			.unwrap();
+		assert_eq!(configured.domain, "localhost");
+	}
+
+	#[test]
+	fn the_handover_port_defaults_and_stays_non_privileged() {
+		let configured = settings(Some("aidashusercontent.app"))
+			.configured("https://app.example.com")
+			.unwrap()
+			.unwrap();
+		assert_eq!(configured.handover_port, 6080);
+		let privileged = PreviewSettings {
+			handover_port: Some(80),
+			..settings(Some("aidashusercontent.app"))
+		};
+		assert!(privileged.configured("https://app.example.com").is_err());
 	}
 
 	#[test]

@@ -377,6 +377,27 @@ impl Script<'_> {
 		.await
 	}
 
+	/// Reads all Tasks of the Tenant in pages of `limit`, at most `pages` of them.
+	async fn read_everything(&self, limit: usize, pages: usize) -> Value {
+		let mut answer = Value::Null;
+		for page in 0..pages {
+			answer = self
+				.ask(
+					"query($limit: Int!, $offset: Int!) { \
+					 tasks(coverage: COMPLETE, limit: $limit, offset: $offset) { total items { id } } }",
+					json!({"limit": limit, "offset": page * limit}),
+				)
+				.await;
+			let Some(total) = answer["data"]["tasks"]["total"].as_u64() else {
+				return answer;
+			};
+			if (page + 1) * limit >= usize::try_from(total).unwrap() {
+				break;
+			}
+		}
+		answer
+	}
+
 	/// The outputs that go through now, of all the ways out there are.
 	async fn outputs(&self) -> Vec<&'static str> {
 		let world = self.world;
@@ -559,6 +580,81 @@ async fn an_output_needs_the_rights_the_person_has_now(#[from(database)] databas
 
 #[rstest]
 #[tokio::test]
+async fn a_measurement_is_about_every_task_of_the_tenant_or_nothing(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let world = World::new(database).await;
+	world.approve(&world.b, "collection:measurement").await;
+	// C is not approved. The refusal is the same as for anything else hidden.
+	let script = world.start().await;
+	let unapproved = script.read_everything(1000, 1).await;
+	assert_eq!(
+		unapproved["errors"][0]["extensions"]["code"],
+		"UNPROCESSABLE"
+	);
+	// Nothing was read, so the tool may note in its Node that it failed, but
+	// must not publish a measurement without a complete population read.
+	assert_eq!(
+		script.outputs().await,
+		ALL.into_iter()
+			.filter(|out| *out != "measurement")
+			.collect::<Vec<_>>()
+	);
+
+	world.approve(&world.c, "collection:measurement").await;
+	let whole = world.start().await;
+	let answer = whole.read_everything(1000, 1).await;
+	assert!(answer["errors"].is_null(), "{answer}");
+	let total = answer["data"]["tasks"]["total"].as_i64().unwrap();
+	assert_eq!(total, world.env.count("SELECT count(*) FROM tasks").await);
+	assert_eq!(whole.outputs().await, ["measurement"]);
+
+	// Page by page counts once the last page was read.
+	let paged = world.start().await;
+	paged.read_everything(2, 1).await;
+	assert_eq!(paged.outputs().await, Vec::<&str>::new());
+	let paged = world.start().await;
+	paged.read_everything(2, usize::MAX).await;
+	assert_eq!(paged.outputs().await, ["measurement"]);
+
+	let narrowed = world
+		.start()
+		.await
+		.ask(
+			"query($node: String!) { tasks(coverage: COMPLETE, node: $node) { total } }",
+			json!({"node": world.a}),
+		)
+		.await;
+	assert_eq!(narrowed["errors"][0]["extensions"]["code"], "INVALID");
+
+	// One hidden Thread stops the output of a Run that has read everything, and
+	// the next Run is told no more than that something is missing.
+	let hidden: Uuid = sqlx::query_scalar("SELECT id FROM threads WHERE node = $1")
+		.bind(&world.c)
+		.fetch_one(world.env.driver())
+		.await
+		.unwrap();
+	world
+		.env
+		.replace_policy(&world.auth, TENANT, policy(&[deny("thread", hidden)]))
+		.await;
+	assert_eq!(whole.outputs().await, Vec::<&str>::new());
+	let next = world.start().await;
+	assert_eq!(
+		next.read_everything(1000, 1).await["errors"],
+		unapproved["errors"]
+	);
+	// It read nothing either, so it may write all but the measurement.
+	assert_eq!(
+		next.outputs().await,
+		ALL.into_iter()
+			.filter(|out| *out != "measurement")
+			.collect::<Vec<_>>()
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_duty_from_an_app_reads_no_further_than_its_placement(
 	#[from(database)] database: DatabaseFuture,
 ) {
@@ -604,4 +700,129 @@ async fn a_duty_from_an_app_reads_no_further_than_its_placement(
 	assert!(status < 300, "{status} {answer}");
 	assert_eq!(bound.outputs().await, Vec::<&str>::new());
 	assert_eq!(world.start_as(("1.0.0", caller)).await.sees().await, ["a"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_screen_says_what_is_asked_for_and_who_would_read_it(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let world = World::new(database).await;
+	world.approve(&world.b, "collection:follow").await;
+	let path = format!("/api/registry/{TOOL}/1.0.0/script/data-flows");
+	let (status, shown) = call(&world.env, &world.bob, Method::GET, &path, json!({})).await;
+	assert_eq!(status, 200, "{shown}");
+	assert_eq!(shown["may_approve"], false);
+	assert_eq!(shown["node"], world.a.as_str());
+	let follow = shown["flows"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|flow| flow["to"] == "collection:follow")
+		.unwrap();
+	let readers: Vec<_> = follow["readers"]["people"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|person| person["subject"].as_str().unwrap())
+		.collect();
+	assert_eq!(readers, ["alice", "bob"]);
+	let approved: Vec<_> = follow["sources"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|source| {
+			(
+				source["label"].as_str().unwrap(),
+				source["approved"] == true,
+			)
+		})
+		.collect();
+	assert_eq!(approved, [("B", true), ("C", false)]);
+	assert_eq!(shown["flows"][0]["readers"], json!({"kind": "requester"}));
+
+	for (source, to, expected) in [
+		(world.b.as_str(), "collection:elsewhere", 400),
+		("calm-river-abcd1234", "bell", 404),
+		(world.a.as_str(), "bell", 404),
+		("tenant", "bell", 404),
+	] {
+		let (status, answer) = world.decide(&world.alice, source, to, true).await;
+		assert_eq!(status, expected, "{source} {to}: {answer}");
+	}
+	// Another Collection of the same name is another destination.
+	test_root(async |outside| {
+		service::delete_collection(
+			outside,
+			&world.env.federation,
+			&world.alice.identity,
+			&world.a,
+			world.follow,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let (_, shown) = call(&world.env, &world.alice, Method::GET, &path, json!({})).await;
+	let follow = &shown["flows"][1];
+	assert_eq!(follow["destination_exists"], false, "{shown}");
+	assert_eq!(follow["sources"][0]["approved"], false);
+	let (status, _) = world
+		.decide(&world.alice, &world.b, "collection:follow", true)
+		.await;
+	assert_eq!(status, 409);
+}
+
+#[rstest]
+#[tokio::test]
+async fn looking_for_a_budget_of_the_tenant_and_finding_none_is_a_read(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let world = World::new(database).await;
+	let tool = ("acme.spending", "1.0.0");
+	let read = ["aidash:spend", "aidash:settings"];
+	let flows = json!([
+		{"read": read, "to": "bell"},
+		{"read": read, "to": "collection:follow"},
+	]);
+	seed_tool(&world.env, tool, flows).await;
+	approve(&world.env, &world.a, tool, ("tenant", "bell"), None).await;
+	for query in [
+		"{ spend { total items { id } } }",
+		"{ spend(offset: 50) { items { id } } }",
+		"{ settings { budgets { id } } }",
+	] {
+		let (run, token) = command(&world.env, &world.alice, &world.a, tool, DUTY).await;
+		let script = Script {
+			world: &world,
+			run,
+			token,
+		};
+		assert_eq!(script.outputs().await, ALL, "{query}");
+		let answer = script.ask(query, json!({})).await;
+		assert!(answer["errors"].is_null(), "{query}: {answer}");
+		assert_eq!(script.outputs().await, ["bell"], "{query}");
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_administrator_withdraws_what_they_cannot_read(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let world = World::new(database).await;
+	world.approve(&world.b, "bell").await;
+	world
+		.env
+		.replace_policy(&world.auth, TENANT, policy(&[deny("node", &world.a)]))
+		.await;
+	let (status, answer) = world.decide(&world.alice, &world.b, "bell", false).await;
+	assert_eq!(status, 204, "{answer}");
+	assert_eq!(
+		world
+			.env
+			.count("SELECT count(*) FROM script_tool_flows WHERE withdrawn_at IS NULL")
+			.await,
+		0
+	);
 }

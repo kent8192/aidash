@@ -59,6 +59,8 @@ mod scoped_remote_execution;
 mod secret_readiness;
 #[path = "../src/apps/identity/tests/site_signins.rs"]
 mod site_signins;
+#[path = "../src/apps/identity/tests/state_latency.rs"]
+mod state_latency;
 #[path = "../src/apps/identity/tests/state_light_runs.rs"]
 mod state_light_runs;
 #[path = "../src/apps/identity/tests/state_statement_count.rs"]

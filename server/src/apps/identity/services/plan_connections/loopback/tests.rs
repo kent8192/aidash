@@ -1,4 +1,5 @@
 use super::*;
+use rstest::rstest;
 
 fn key(session: Uuid) -> Key {
 	Key {
@@ -18,6 +19,19 @@ async fn get(port: u16, target: &str) -> String {
 	let mut response = String::new();
 	stream.read_to_string(&mut response).await.unwrap();
 	response
+}
+
+#[rstest]
+#[case(
+	b"GET /auth/callback?state=s HTTP/1.1\r\n\r\n",
+	Some("/auth/callback?state=s")
+)]
+#[case(b"POST /auth/callback?state=s HTTP/1.1\r\n\r\n", None)]
+#[case(b"GET http://evil/ HTTP/1.1\r\n\r\n", None)]
+#[case(b"GET /a b HTTP/1.1\r\n\r\n", None)]
+#[case(b"GET /a SPDY/3\r\n\r\n", None)]
+fn request_lines_are_strict(#[case] request: &[u8], #[case] expected: Option<&str>) {
+	assert_eq!(parse_request_line(request).as_deref(), expected);
 }
 
 const ORIGIN: &str = "https://dashboard.example";
@@ -120,6 +134,20 @@ async fn a_late_close_or_poll_cannot_take_the_replacement() {
 }
 
 #[tokio::test]
+async fn an_occupied_port_falls_back_to_paste_and_returns_the_permit() {
+	let sockets = Arc::new(Semaphore::new(1));
+	let occupied = TcpListener::bind((LOOPBACK_HOST, 0)).await.unwrap();
+	let (port, bound) =
+		redirect(bind_on(sockets.clone(), occupied.local_addr().unwrap().port()).await);
+	assert_eq!(port, 1457);
+	assert!(bound.is_none());
+	assert!(bind_on(sockets, 0).await.is_some());
+	let (port, bound) = bind(Some(49123)).await;
+	assert_eq!(port, 49123);
+	assert!(bound.is_none());
+}
+
+#[tokio::test]
 async fn concurrent_starts_compete_for_the_last_socket_and_a_capture_releases_it() {
 	let sockets = Arc::new(Semaphore::new(64));
 	let _other = sockets.try_acquire_many(63).unwrap();
@@ -196,6 +224,18 @@ async fn a_delayed_reservation_only_gets_the_time_left_on_the_row() {
 }
 
 #[tokio::test]
+async fn a_capture_expires_at_the_listener_deadline() {
+	let key = key(Uuid::new_v4());
+	let port = listen(&key, "s").await;
+	let response = get(port, "/auth/callback?code=c&state=s").await;
+	let proof = receipt(&response);
+	assert!(captured(&key, &hex_digest("s"), proof).is_some());
+	tokio::time::pause();
+	tokio::time::advance(Duration::from_secs(901)).await;
+	assert_eq!(captured(&key, &hex_digest("s"), proof), None);
+}
+
+#[tokio::test]
 async fn replacement_on_another_replica_retires_a_retained_receipt() {
 	let key = key(Uuid::new_v4());
 	let (port, bound) = bind(None).await;
@@ -229,4 +269,17 @@ async fn replacement_on_another_replica_retires_a_retained_receipt() {
 		tokio::task::yield_now().await;
 	}
 	assert!(captured(&key, &hex_digest("first"), proof).is_none());
+}
+
+#[tokio::test]
+async fn disconnect_only_retires_attempts_deleted_by_its_transaction() {
+	let first = key(Uuid::new_v4());
+	let other = key(Uuid::new_v4());
+	let port = listen(&first, "deleted").await;
+	let retained = listen(&other, "unrelated").await;
+	disconnect(&HashSet::from([hex_digest("deleted")]));
+	wait_closed(port).await;
+	let response = get(retained, "/auth/callback?code=c&state=unrelated").await;
+	assert!(response.starts_with("HTTP/1.1 200"));
+	close(&other, &hex_digest("unrelated"));
 }

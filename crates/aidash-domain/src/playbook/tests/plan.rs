@@ -92,6 +92,40 @@ fn a_full_playbook_becomes_a_task_plan_the_host_can_append() {
 }
 
 #[test]
+fn a_seat_keeps_its_id_why_and_model_and_drops_what_the_team_does_not_need() {
+	let mut value = one_task();
+	value["tasks"][0]["topology"]["participants"][0] = json!({
+		"id": "worker",
+		"kind": "agent",
+		"ref": "book-skill-writer@2",
+		"harness": null,
+		"description": "Writes one Skill from one book.",
+		"why": "One book per Skill.",
+		"model": "some-model",
+		"instruction": "Keep page markers."
+	});
+	let playbook = decode(&value);
+	let plan = playbook.task_plan().expect("the seat is filled");
+	let participant = &plan.tasks[0]
+		.topology
+		.as_ref()
+		.expect("the team")
+		.participants[0];
+	assert_eq!(participant.id(), "worker");
+	assert_eq!(participant.why(), "One book per Skill.");
+	assert_eq!(participant.model(), Some("some-model"));
+	match participant {
+		crate::topology::Participant::Agent { agent, .. } => {
+			assert_eq!(
+				agent, "book-skill-writer@2",
+				"the version is copied as written"
+			)
+		}
+		other => panic!("expected an Agent seat, got {other:?}"),
+	}
+}
+
+#[test]
 fn single_topology_needs_one_unparented_task_without_dependencies_or_open_seats() {
 	let one = decode(&one_task());
 	let topology = one.single_topology().expect("one Task");
@@ -157,4 +191,41 @@ fn from_topology_round_trips_a_saved_team() {
 	);
 	let single = playbook.single_topology().expect("one Task");
 	assert_eq!(serde_json::to_value(&single).expect("a JSON team"), value);
+}
+
+#[test]
+fn from_topology_uses_the_teams_own_reason_when_the_description_is_blank() {
+	let topology: crate::topology::Topology =
+		serde_json::from_value(saved_team()).expect("the fixture is a Topology");
+	let playbook = Playbook::from_topology(&topology, "   ");
+	assert_eq!(
+		playbook.description,
+		"Work enters at the author and leaves after the review."
+	);
+	assert_eq!(
+		playbook.tasks[0].deliverable,
+		"Work enters at the author and leaves after the review."
+	);
+}
+
+#[test]
+fn from_topology_drops_a_saved_work_queue_source() {
+	let mut value = saved_team();
+	value["load_balancing"] = json!([{
+		"queue": "reports", "members": ["author", "reviewer"],
+		"source": {"items": ["one-report"]},
+		"scaling": {"mode": "dynamic"},
+		"completion_criteria": "Each report is reviewed.",
+		"why": "One item per report."
+	}]);
+	let topology: crate::topology::Topology =
+		serde_json::from_value(value).expect("the fixture is a Topology");
+	let playbook = Playbook::from_topology(&topology, "A saved team for writing reports.");
+	assert_eq!(
+		serde_json::to_value(&playbook.tasks[0].topology)
+			.expect("a JSON team")
+			.pointer("/load_balancing/0/source"),
+		None,
+		"a Playbook stores the declaration without its source"
+	);
 }

@@ -2620,6 +2620,13 @@ mod tests {
 	}
 
 	#[test]
+	fn canonical_sha256_ignores_object_key_order() {
+		let a = json!({"b": 2, "a": {"y": 1, "x": [1, 2]}});
+		let b = json!({"a": {"x": [1, 2], "y": 1}, "b": 2});
+		assert_eq!(canonical_sha256(&a), canonical_sha256(&b));
+	}
+
+	#[test]
 	fn deltas_deduplicate_topology_omit_summary_and_append_history_only() {
 		let mut known = BTreeSet::new();
 		let mut topologies = BTreeMap::new();
@@ -2720,6 +2727,82 @@ mod tests {
 			&mut new_topologies,
 		);
 		assert!(d2_unchanged.is_empty());
+	}
+
+	#[test]
+	fn profile_holds_replay_as_they_were_and_old_events_have_none() {
+		let hold = |kind, generation| ProfileHoldRecord {
+			hold_id: Uuid::from_u128(u128::from(generation)),
+			profile: aidash_domain::external_agent::AcpProfileKey::new(
+				"acme",
+				"alice",
+				aidash_domain::external_agent::Harness::ClaudeCode,
+			)
+			.unwrap(),
+			kind,
+			hold_generation: generation,
+			credential_generation: 1,
+			reason: "sign in".into(),
+			resets_at: None,
+			expired: false,
+		};
+		let both = vec![
+			hold(ProfileHoldKind::SignIn, 1),
+			hold(ProfileHoldKind::AllowanceOutage, 2),
+		];
+		let one = vec![both[1].clone()];
+		let mut state = LedgerState::default();
+		let mut step = |holds: Option<&Vec<ProfileHoldRecord>>| {
+			let before = state
+				.queues
+				.get("ocr")
+				.and_then(|queue| queue.profile_holds.clone());
+			let mut event = QueueLedgerEvent {
+				queues: vec![QueueDelta {
+					queue: "ocr".into(),
+					profile_holds: FieldChange::diff(before.as_ref(), holds),
+					..QueueDelta::default()
+				}],
+				..QueueLedgerEvent::default()
+			};
+			summarize_ledger_event(&mut event);
+			// What was stored is what replays.
+			let stored: QueueLedgerEvent =
+				serde_json::from_value(serde_json::to_value(&event).unwrap()).unwrap();
+			state.apply(&stored, true);
+			(event.summary, state.queues["ocr"].profile_holds.clone())
+		};
+		let (summary, replayed) = step(Some(&both));
+		assert_eq!(replayed.as_ref(), Some(&both));
+		assert!(summary.contains("sign-in required"), "{summary}");
+		assert!(summary.contains("allowance used up"), "{summary}");
+		// One release leaves the other hold.
+		assert_eq!(step(Some(&one)).1, Some(one));
+		assert_eq!(step(None).1, None);
+
+		let old: QueueLedgerEvent = serde_json::from_value(
+			json!({"summary": "", "queues": [{"queue": "old", "circuit_broken": true}]}),
+		)
+		.unwrap();
+		let mut state = LedgerState::default();
+		state.apply(&old, true);
+		assert_eq!(state.queues["old"].profile_holds, None);
+	}
+
+	#[test]
+	fn field_change_roundtrips_set_and_clear_unambiguously() {
+		let set = FieldChange::Set("waiting".to_owned());
+		let clear: FieldChange<String> = FieldChange::Clear;
+		let set_json = serde_json::to_value(&set).unwrap();
+		let clear_json = serde_json::to_value(&clear).unwrap();
+		assert_eq!(
+			serde_json::from_value::<FieldChange<String>>(set_json).unwrap(),
+			set
+		);
+		assert_eq!(
+			serde_json::from_value::<FieldChange<String>>(clear_json).unwrap(),
+			clear
+		);
 	}
 
 	#[test]

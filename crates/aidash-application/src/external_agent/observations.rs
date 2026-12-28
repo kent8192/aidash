@@ -302,6 +302,28 @@ mod tests {
 	}
 
 	#[test]
+	fn adapter_failure_code_preserves_known_and_unknown_tokens_losslessly() {
+		for wire in [
+			"authentication_required",
+			"allowance_exhausted",
+			"rate_limited",
+			"api_key_required",
+			"api_key_rejected",
+			"disconnected",
+			"cancelled_before_prompt",
+			"vendor_maintenance",
+		] {
+			let parsed: AdapterFailureCode = serde_json::from_value(json!(wire)).unwrap();
+			assert_eq!(parsed.as_str(), wire);
+			assert_eq!(serde_json::to_value(&parsed).unwrap(), json!(wire));
+		}
+		assert_eq!(
+			AdapterFailureCode::from_wire("vendor_maintenance"),
+			AdapterFailureCode::Unknown("vendor_maintenance".into())
+		);
+	}
+
+	#[test]
 	fn stale_credential_generation_fences_authentication_required() {
 		let obs = WireObservation {
 			credential_generation: Some(1),

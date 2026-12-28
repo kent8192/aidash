@@ -5,6 +5,7 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
+use std::sync::Mutex;
 use uuid::Uuid;
 
 struct Scope {
@@ -193,6 +194,68 @@ async fn revoked_remote_cancellation_finishes_without_reaching_home(mut scope: S
 
 #[rstest]
 #[tokio::test]
+async fn local_cancellation_still_requires_live_admission(mut scope: Scope) {
+	scope.metadata.control = RunControl::Cancelled;
+	scope.target = TaskStatus::Cancelled;
+	assert!(
+		!aidash_application::OutsideTx::test_root(async |outside| finish_cancelled(
+			outside, &mut scope
+		)
+		.await)
+		.await
+		.unwrap()
+	);
+	assert_eq!(scope.finished, None);
+	assert_eq!(scope.calls, ["grant"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn cancelled_receiver_declaration_does_not_reenter_delivery(mut scope: Scope) {
+	use aidash_domain::run_state::{TerminalCause, TerminalKind};
+	scope.metadata.control = RunControl::Cancelled;
+	scope.metadata.causes.end(TerminalCause::failed(
+		TerminalKind::CouldNot,
+		"instrument offline",
+	));
+	scope.cancelled_declaration = true;
+	assert!(
+		aidash_application::OutsideTx::test_root(async |outside| finish_cancelled(
+			outside, &mut scope
+		)
+		.await)
+		.await
+		.unwrap()
+	);
+	assert_eq!(scope.calls, ["declaration"]);
+	assert_eq!(scope.finished, Some(TaskStatus::Cancelled));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_declaration_without_a_receiver_stop_keeps_its_failed_target(mut scope: Scope) {
+	use aidash_domain::run_state::{TerminalCause, TerminalKind};
+	scope.metadata.control = RunControl::Cancelled;
+	scope.metadata.causes.end(TerminalCause::failed(
+		TerminalKind::CouldNot,
+		"instrument offline",
+	));
+	assert!(
+		!aidash_application::OutsideTx::test_root(async |outside| finish_cancelled(
+			outside, &mut scope
+		)
+		.await)
+		.await
+		.unwrap()
+	);
+	assert_eq!(scope.calls, ["declaration"]);
+	let result = deliver(&mut scope).await;
+	settle(&mut scope, result).await.unwrap();
+	assert_eq!(scope.finished, Some(TaskStatus::Failed));
+}
+
+#[rstest]
+#[tokio::test]
 async fn cancellation_does_not_replace_saved_failure_delivery(mut scope: Scope) {
 	scope.metadata.control = RunControl::Cancelled;
 	scope.grant = true;
@@ -230,6 +293,27 @@ async fn terminal_home_outcome_is_never_overwritten(
 		vec!["admit", "inputs", "task", "authority"]
 	};
 	assert_eq!(scope.calls, expected_calls);
+}
+
+#[rstest]
+#[tokio::test]
+async fn input_delivery_failure_finishes_authority_before_outbox_retry(mut scope: Scope) {
+	scope.input_failed = true;
+	assert!(
+		matches!(deliver(&mut scope).await, Err(Error::Unavailable(message)) if message == "Home unavailable")
+	);
+	assert_eq!(scope.calls, ["admit", "inputs", "authority"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn denied_background_delivery_has_no_remote_or_task_effects(mut scope: Scope) {
+	scope.denied = true;
+	let result = deliver(&mut scope).await;
+	settle(&mut scope, result).await.unwrap();
+	assert_eq!(scope.calls, ["admit", "pause"]);
+	assert_eq!(scope.paused, Some(unnamed_failure()));
+	assert_eq!(scope.finished, None);
 }
 
 #[rstest]
@@ -337,4 +421,61 @@ async fn lost_authority_pauses_instead_of_settling_failure(
 	assert_eq!(scope.paused, Some(expected));
 	assert_eq!(scope.finished, None);
 	assert_eq!(scope.calls, ["pause"]);
+}
+
+struct Repository {
+	run: RunMetadata,
+	calls: Mutex<Vec<&'static str>>,
+}
+#[async_trait]
+impl TerminalRepository for Repository {
+	async fn claim_failure(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+		_: i32,
+	) -> Result<Option<Box<dyn FailureScope>>> {
+		Ok(None)
+	}
+	async fn pending_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<RunMetadata>> {
+		Ok(Some(self.run.clone()))
+	}
+	async fn deliver_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<()> {
+		assert_eq!(run.id, self.run.id);
+		self.calls.lock().unwrap().push("deliver");
+		Err(Error::Unavailable("Home unavailable".into()))
+	}
+	async fn defer_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) -> Result<()> {
+		assert_eq!(run, self.run.id);
+		self.calls.lock().unwrap().push("defer");
+		Ok(())
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn deferred_terminal_input_does_not_starve_runnable_work() {
+	let repository = Repository {
+		run: metadata(),
+		calls: Mutex::new(vec![]),
+	};
+	assert!(
+		!aidash_application::OutsideTx::test_root(
+			async |outside| pending(outside, &repository).await
+		)
+		.await
+		.unwrap()
+	);
+	assert_eq!(*repository.calls.lock().unwrap(), ["deliver", "defer"]);
 }

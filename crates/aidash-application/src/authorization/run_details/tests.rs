@@ -376,6 +376,33 @@ async fn missing_or_invisible_runs_never_read_invocations_memory_or_routes(
 }
 #[rstest]
 #[tokio::test]
+async fn inspecting_a_run_hidden_by_its_reads_says_why_but_a_plain_check_does_not(
+	repository: Repository,
+) {
+	use aidash_domain::run_state::RunReadsBlock;
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.visible = false;
+		state.block = Some(RunReadsBlock::DefinitionNotApproved { definition: None });
+	}
+	assert!(matches!(
+		test_root(
+			async |outside| inspect(&repository, outside, id(1), InspectionPage::default()).await
+		)
+		.await,
+		Err(Error::RunHidden(RunReadsBlock::DefinitionNotApproved {
+			definition: None
+		}))
+	));
+	assert!(matches!(
+		test_root(async |outside| visible(&repository, outside, id(1)).await).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+	let state = repository.0.lock().unwrap();
+	assert!(!state.calls.contains(&"invocations".into()));
+}
+#[rstest]
+#[tokio::test]
 async fn revoked_thread_read_stops_before_run_disclosure(repository: Repository) {
 	repository.0.lock().unwrap().deny = true;
 	assert!(matches!(
@@ -389,6 +416,27 @@ async fn revoked_thread_read_stops_before_run_disclosure(repository: Repository)
 		repository.0.lock().unwrap().calls,
 		vec!["begin", "run", "thread", "thread.read", "rollback"]
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn corrupt_context_remains_a_diagnostic_after_current_disclosure_authorization(
+	repository: Repository,
+) {
+	repository.0.lock().unwrap().raw.as_mut().unwrap().context = Value::Null;
+	let details = test_root(async |outside| {
+		inspect(&repository, outside, id(1), InspectionPage::default()).await
+	})
+	.await
+	.unwrap();
+	assert!(details.run.context.is_none());
+	assert!(details.media_input_routes.is_empty());
+	assert_eq!(
+		details.run.state_error.as_deref(),
+		Some("invalid execution context")
+	);
+	let mut expected = expected(true);
+	expected.retain(|call| *call != "routes");
+	assert_eq!(repository.0.lock().unwrap().calls, expected);
 }
 #[rstest]
 #[case::begin("begin")]
@@ -455,5 +503,159 @@ async fn dropping_an_incomplete_projection_releases_its_disclosure_scope(reposit
 			.last()
 			.map(String::as_str),
 		Some("rollback")
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn visibility_alone_decides_like_inspection_without_reading_diagnostics(
+	repository: Repository,
+) {
+	let run = test_root(async |outside| visible(&repository, outside, id(1)).await)
+		.await
+		.unwrap();
+	assert_eq!(run.id, id(1));
+	assert_eq!(
+		repository.0.lock().unwrap().calls,
+		vec!["begin", "run", "thread", "thread.read", "visible", "commit"]
+	);
+}
+#[rstest]
+#[case::missing("missing")]
+#[case::invisible("invisible")]
+#[case::thread_denied("denied")]
+#[tokio::test]
+async fn visibility_alone_refuses_what_inspection_refuses(
+	repository: Repository,
+	#[case] reason: &str,
+) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		match reason {
+			"missing" => state.raw = None,
+			"invisible" => state.visible = false,
+			_ => state.deny = true,
+		}
+	}
+	assert!(matches!(
+		test_root(async |outside| visible(&repository, outside, id(1)).await).await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	let state = repository.0.lock().unwrap();
+	assert_eq!(state.calls.last().map(String::as_str), Some("rollback"));
+	assert!(!state.calls.contains(&"invocations".into()));
+}
+/// A scope for [`visible_many_counted_in`]: Runs come only from the batched read.
+struct Many {
+	raws: Vec<RawRun>,
+	denied: Uuid,
+	hidden: Uuid,
+	context: Option<Value>,
+	calls: Vec<String>,
+}
+#[async_trait]
+impl RunDetailsScope for Many {
+	fn node_id(&self) -> &str {
+		"aidash://local"
+	}
+	fn set_context(&mut self, context: Value) {
+		self.context = Some(context);
+	}
+	async fn run(&mut self, _: Uuid) -> Result<Option<RawRun>> {
+		unreachable!("the Runs are read together")
+	}
+	async fn runs(&mut self, ids: &[Uuid]) -> Result<Vec<RawRun>> {
+		self.calls.push("runs".into());
+		Ok(self
+			.raws
+			.iter()
+			.filter(|raw| ids.contains(&raw.metadata.id))
+			.cloned()
+			.collect())
+	}
+	async fn thread(&mut self, key: Uuid) -> Result<Resource> {
+		self.calls.push(format!("thread {}", key.as_u128()));
+		Ok(Resource {
+			tenant: "tenant".into(),
+			kind: "thread".into(),
+			id: key.to_string(),
+			attributes: json!({"thread": key}),
+		})
+	}
+	async fn require(&mut self, resource: &Resource, _: &str) -> Result<()> {
+		assert_eq!(self.context.as_ref(), Some(&resource.attributes));
+		if resource.id == self.denied.to_string() {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+		}
+		Ok(())
+	}
+	async fn prepare_visible(&mut self, runs: &[aidash_domain::RunInspection]) -> Result<()> {
+		let ids: Vec<_> = runs.iter().map(|run| run.id.as_u128()).collect();
+		self.calls.push(format!("prepare {ids:?}"));
+		Ok(())
+	}
+	async fn run_visible(&mut self, run: &aidash_domain::RunInspection) -> Result<bool> {
+		let expected = run
+			.is_local(self.node_id())
+			.then(|| json!({"thread": run.thread_id}));
+		assert_eq!(self.context, expected, "Run {}", run.id);
+		Ok(run.id != self.hidden)
+	}
+	async fn run_reads_block(
+		&mut self,
+		_: &aidash_domain::RunInspection,
+	) -> Result<Option<aidash_domain::run_state::RunReadsBlock>> {
+		Ok(None)
+	}
+	async fn invocations(&mut self, _: Uuid, _: u64) -> Result<Vec<InvocationSummary>> {
+		unreachable!()
+	}
+	async fn memory(&mut self, _: &RunMetadata) -> Result<Option<aidash_domain::memory::Binding>> {
+		unreachable!()
+	}
+}
+#[rstest]
+#[tokio::test]
+async fn many_runs_are_read_once_and_prepared_once_per_thread(repository: Repository) {
+	let template = repository.0.lock().unwrap().raw.clone().unwrap();
+	let raw = |run: u128, thread: u128, home: &str| {
+		let mut raw = template.clone();
+		raw.metadata.id = id(run);
+		raw.metadata.thread_id = id(thread);
+		raw.metadata.home_node = home.into();
+		raw
+	};
+	let local = "aidash://local/brave-otter-k3m9q2xa";
+	let mut scope = Many {
+		raws: vec![
+			raw(10, 100, local),
+			raw(11, 100, local),
+			raw(12, 101, local),
+			raw(13, 102, "aidash://home"),
+			raw(14, 100, local),
+		],
+		denied: id(101),
+		hidden: id(14),
+		context: None,
+		calls: vec![],
+	};
+	let ids = [10, 11, 12, 13, 14, 15].map(id);
+	let (visible, _) = visible_many_counted_in(&mut scope, &ids).await.unwrap();
+	let shown: Vec<_> = ids
+		.iter()
+		.map(|key| visible[key].as_ref().map(|run| run.id))
+		.collect();
+	assert_eq!(
+		shown,
+		vec![Some(id(10)), Some(id(11)), None, Some(id(13)), None, None]
+	);
+	assert_eq!(
+		scope.calls,
+		vec![
+			"runs",
+			"prepare [13]",
+			"thread 100",
+			"prepare [10, 11, 14]",
+			"thread 101",
+		]
 	);
 }

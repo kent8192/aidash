@@ -1,9 +1,10 @@
 use super::*;
 use aidash_domain::ForbiddenReason;
 use aidash_domain::{
-	Message, RecoveryState, RunState, Task, Thread,
+	Message, RecoveryState, RunControl, RunPhase, RunState, Task, Thread,
 	context::{Context, ContextUsage},
-	run_state::{RawRun, encode},
+	provider::ToolCall,
+	run_state::{RawRun, ToolCallState, encode},
 	transactions::{Isolation, Manifest, Participant, share::claim},
 };
 use async_trait::async_trait;
@@ -203,6 +204,39 @@ impl MutationScope for Scope {
 }
 
 #[rstest]
+#[case::stale_revision("revision", "task must be running at its expected revision", & ["task"])]
+#[case::unowned("owner", "task must be running at its expected revision", & ["task"])]
+#[case::children("children", "task still has unfinished children", & ["task", "children"])]
+#[tokio::test]
+async fn task_guards_precede_delegation_and_writes(
+	mut scope: Scope,
+	#[case] change: &str,
+	#[case] message: &str,
+	#[case] calls: &[&str],
+) {
+	match change {
+		"revision" => scope.task.revision += 1,
+		"owner" => scope.task.owner = None,
+		_ => scope.children = true,
+	}
+	let manifest = manifest(
+		"aidash://home/brave-otter-k3m9q2xa",
+		vec![completion()],
+		None,
+	);
+	let error = apply(
+		&mut scope,
+		"aidash://home/brave-otter-k3m9q2xa",
+		&sealed(&manifest, "aidash://home/brave-otter-k3m9q2xa"),
+	)
+	.await
+	.unwrap_err();
+	assert_eq!(error.to_string(), message);
+	assert_eq!(scope.calls, calls);
+	assert!(scope.events.is_empty());
+}
+
+#[rstest]
 #[case::missing_participant(
 	None,
 	"delegated completion requires its participant's execution finalization"
@@ -286,6 +320,120 @@ async fn task_completion_keeps_provenance_and_event_after_the_selective_write(mu
 }
 
 #[rstest]
+#[case::revision("revision")]
+#[case::phase("phase")]
+#[case::cancelled("cancelled")]
+#[case::lease("lease")]
+#[case::task("task")]
+#[tokio::test]
+async fn run_preconditions_take_precedence_over_corrupt_execution_state(
+	mut scope: Scope,
+	#[case] change: &str,
+) {
+	scope.run.pending = json!({"broken":true});
+	scope.run.context = Value::Null;
+	match change {
+		"revision" => scope.run.metadata.revision += 1,
+		"phase" => scope.run.metadata.phase = RunPhase::Thinking,
+		"cancelled" => scope.run.metadata.control = RunControl::Cancelled,
+		"lease" => scope.leased = true,
+		_ => scope.run.metadata.task_id = Uuid::from_u128(7),
+	}
+	let manifest = manifest(
+		"aidash://worker/brave-otter-k3m9q2xa",
+		vec![finalization()],
+		None,
+	);
+	assert!(
+		matches!(apply(&mut scope, "aidash://worker/brave-otter-k3m9q2xa", &sealed(&manifest, "aidash://worker/brave-otter-k3m9q2xa")).await, Err(Error::Domain(aidash_domain::Error::Conflict(message))) if message == "run must be quiescent at its expected tool-call revision")
+	);
+	assert_eq!(scope.calls, ["run"]);
+}
+
+#[rstest]
+#[case::corrupt("corrupt", "invalid pending envelope or state version")]
+#[case::pending_tools("tools", "run still has pending tools")]
+#[tokio::test]
+async fn execution_state_is_checked_before_home_pair_and_writes(
+	mut scope: Scope,
+	#[case] change: &str,
+	#[case] message: &str,
+) {
+	if change == "corrupt" {
+		scope.run.pending = Value::Null;
+	} else {
+		let state = ToolCallState {
+			response: aidash_domain::provider::ModelResponse {
+				tool_calls: vec![ToolCall {
+					id: "call".into(),
+					name: "echo".into(),
+					arguments: json!({}),
+				}],
+				..Default::default()
+			},
+			..Default::default()
+		};
+		scope.run.pending = encode(
+			&RunState::ToolCall(Box::new(state)),
+			&RecoveryState::default(),
+		)
+		.unwrap();
+	}
+	let manifest = manifest(
+		"aidash://worker/brave-otter-k3m9q2xa",
+		vec![finalization()],
+		None,
+	);
+	assert_eq!(
+		apply(
+			&mut scope,
+			"aidash://worker/brave-otter-k3m9q2xa",
+			&sealed(&manifest, "aidash://worker/brave-otter-k3m9q2xa")
+		)
+		.await
+		.unwrap_err()
+		.to_string(),
+		message
+	);
+	assert_eq!(scope.calls, ["run"]);
+}
+
+#[rstest]
+#[case::missing_home(
+	None,
+	"execution finalization requires the home task's atomic completion"
+)]
+#[case::missing_task(Some(vec![]), "execution finalization requires the home task's atomic completion")]
+#[tokio::test]
+async fn run_completion_requires_the_home_task_pair(
+	mut scope: Scope,
+	#[case] mutations: Option<Vec<Mutation>>,
+	#[case] message: &str,
+) {
+	let home = mutations.map(|mutations| Participant {
+		node_id: "aidash://home/brave-otter-k3m9q2xa".into(),
+		mutations,
+	});
+	let manifest = manifest(
+		"aidash://worker/brave-otter-k3m9q2xa",
+		vec![finalization()],
+		home,
+	);
+	assert_eq!(
+		apply(
+			&mut scope,
+			"aidash://worker/brave-otter-k3m9q2xa",
+			&sealed(&manifest, "aidash://worker/brave-otter-k3m9q2xa")
+		)
+		.await
+		.unwrap_err()
+		.to_string(),
+		message
+	);
+	assert_eq!(scope.calls, ["run"]);
+}
+
+#[rstest]
 #[case::local("aidash://home/brave-otter-k3m9q2xa", Some(Uuid::from_u128(2)))]
 #[case::foreign("aidash://worker/brave-otter-k3m9q2xa", None)]
 #[tokio::test]
@@ -318,6 +466,59 @@ async fn execution_event_preserves_raw_usage_and_home_visibility(
 		)
 	);
 	assert_eq!(&scope.calls[..3], &["run", "complete_run", "event"]);
+}
+
+#[rstest]
+#[case::source("source", & ["task", "children", "delegation", "source"])]
+#[case::publication("complete_task", & ["task", "children", "delegation", "source", "complete_task"])]
+#[tokio::test]
+async fn provenance_failures_stop_event_publication(
+	mut scope: Scope,
+	#[case] failure: &'static str,
+	#[case] calls: &[&str],
+) {
+	scope.source = Some(Uuid::from_u128(6));
+	scope.failure = Some(failure);
+	let manifest = manifest(
+		"aidash://home/brave-otter-k3m9q2xa",
+		vec![completion()],
+		None,
+	);
+	assert_eq!(
+		apply(
+			&mut scope,
+			"aidash://home/brave-otter-k3m9q2xa",
+			&sealed(&manifest, "aidash://home/brave-otter-k3m9q2xa")
+		)
+		.await
+		.unwrap_err()
+		.to_string(),
+		format!("fault:{failure}")
+	);
+	assert_eq!(scope.calls, calls);
+	assert!(scope.events.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_finished_runs_subnode_end_is_locked_before_any_event_of_the_manifest(mut scope: Scope) {
+	let manifest = manifest(
+		"aidash://home/brave-otter-k3m9q2xa",
+		vec![completion(), finalization()],
+		None,
+	);
+	apply(
+		&mut scope,
+		"aidash://home/brave-otter-k3m9q2xa",
+		&sealed(&manifest, "aidash://home/brave-otter-k3m9q2xa"),
+	)
+	.await
+	.unwrap();
+	assert_eq!(scope.end_locks, [(Uuid::from_u128(4), 0)]);
+	assert!(
+		scope.events.len() >= 2,
+		"the task and the Run events follow"
+	);
 }
 
 #[rstest]

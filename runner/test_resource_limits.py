@@ -1,8 +1,9 @@
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from probe import simultaneous_children
+from probe import PROTOCOL, simultaneous_children
 
 
 class ResourceLimitsTest(unittest.TestCase):
@@ -16,3 +17,6 @@ class ResourceLimitsTest(unittest.TestCase):
         with patch('probe.subprocess.Popen', side_effect=children):
             self.assertEqual(simultaneous_children(4), 3)
 
+    def test_probe_emits_the_protocol_the_runner_requires(self):
+        admission = Path(__file__).parent / 'crates/aidash-runner/src/admission.rs'
+        self.assertIn(f'report["protocol"] == "{PROTOCOL}"', admission.read_text())

@@ -338,6 +338,228 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn upgraded_control_updates_remain_available_while_a_legacy_worker_is_fenced(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Legacy worker", "Reply").await;
+	let old_worker = Uuid::new_v4();
+	{
+		let query_bind_1 = run.id;
+		let query_bind_2 = old_worker;
+		sqlx::query(
+			&reinhardt::query::Query::update()
+				.table(reinhardt::query::Alias::new("task_executions"))
+				.value_expr(
+					reinhardt::query::Alias::new("lease_owner"),
+					SimpleExpr::CustomWithExpr(
+						"(?)".to_owned(),
+						vec![Expr::value(query_bind_2.to_owned()).into()],
+					),
+				)
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(id = ?)".to_owned(),
+					vec![Expr::value(query_bind_1.to_owned()).into()],
+				))
+				.to_string(reinhardt::query::PostgresQueryBuilder),
+		)
+		.execute(f.store.pool.fixture_driver())
+		.await
+	}
+	.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
+	)
+	.await;
+	let mut tx = f.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query_scalar::<_, String>(
+		"SELECT set_config('aidash.input_ledger_worker', 'true', true)",
+	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO run_inputs (run_id, tenant, sender, content, idempotency_key) VALUES ($1, (SELECT tenant FROM task_executions WHERE id = $1), 'human', 'pause before continuing', $2)",
+	)
+	.bind(run.id)
+	.bind(format!("human:{}:{}", run.id, Uuid::new_v4()))
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let paused = f
+		.store
+		.control(
+			&TEST_FIXTURE,
+			run.id,
+			aidash_server::domain::RunControlAction::Pause,
+		)
+		.await
+		.unwrap();
+	assert_eq!(paused.control.as_str(), "PAUSED");
+	assert_eq!(paused.lease_owner, Some(old_worker));
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Legacy worker", "Reply").await;
+	let pending = common::tool_pending(json!({
+		"included_input_seq":1,
+		"response":{"text":"","tool_calls":[{"id":"stale-call","name":"unsafe","arguments":{"action":"write"}}],"input_tokens":0,"output_tokens":0},
+		"cursor":0
+	}));
+	{
+		let query_bind_1 = run.id;
+		let query_bind_2 = &pending;
+		sqlx::query(
+			&reinhardt::query::Query::update()
+				.table(reinhardt::query::Alias::new("task_executions"))
+				.value_expr(
+					reinhardt::query::Alias::new("phase"),
+					reinhardt::query::Expr::cust("'TOOL_CALL'"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("pending"),
+					SimpleExpr::CustomWithExpr(
+						"(?)".to_owned(),
+						vec![Expr::value(query_bind_2.to_owned()).into()],
+					),
+				)
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(id = ?)".to_owned(),
+					vec![Expr::value(query_bind_1.to_owned()).into()],
+				))
+				.to_string(reinhardt::query::PostgresQueryBuilder),
+		)
+		.execute(f.store.pool.fixture_driver())
+		.await
+	}
+	.unwrap();
+	let old_worker = Uuid::new_v4();
+	{
+		let query_bind_1 = run.id;
+		let query_bind_2 = old_worker;
+		sqlx::query(
+			&reinhardt::query::Query::update()
+				.table(reinhardt::query::Alias::new("task_executions"))
+				.value_expr(
+					reinhardt::query::Alias::new("lease_owner"),
+					SimpleExpr::CustomWithExpr(
+						"(?)".to_owned(),
+						vec![Expr::value(query_bind_2.to_owned()).into()],
+					),
+				)
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(id = ?)".to_owned(),
+					vec![Expr::value(query_bind_1.to_owned()).into()],
+				))
+				.to_string(reinhardt::query::PostgresQueryBuilder),
+		)
+		.execute(f.store.pool.fixture_driver())
+		.await
+	}
+	.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
+	)
+	.await;
+	let input_key = format!("human:{}:{}", run.id, Uuid::new_v4());
+	let mut backfill = f.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query_scalar::<_, String>(
+		&reinhardt::query::Query::select()
+			.expr(reinhardt::query::Expr::cust(
+				"set_config('aidash.input_ledger_worker', 'true', true)",
+			))
+			.to_string(reinhardt::query::PostgresQueryBuilder),
+	)
+	.fetch_one(&mut *backfill)
+	.await
+	.unwrap();
+	{
+		let query_bind_1 = run.id;
+		let query_bind_2 = "human";
+		let query_bind_3 = "recovered correction";
+		let query_bind_4 = input_key;
+		sqlx::query(
+			&reinhardt::query::Query::insert()
+				.into_table(reinhardt::query::Alias::new("run_inputs"))
+				.columns([
+					reinhardt::query::Alias::new("run_id"),
+					reinhardt::query::Alias::new("sender"),
+					reinhardt::query::Alias::new("content"),
+					reinhardt::query::Alias::new("idempotency_key"),
+					reinhardt::query::Alias::new("tenant"),
+				])
+				.from_subquery(
+					reinhardt::query::Query::select()
+						.expr(Expr::value(query_bind_1.to_owned()))
+						.expr(Expr::value(query_bind_2.to_owned()))
+						.expr(Expr::value(query_bind_3.to_owned()))
+						.expr(Expr::value(query_bind_4.to_owned()))
+						.expr(Expr::value("acme"))
+						.to_owned(),
+				)
+				.to_string(reinhardt::query::PostgresQueryBuilder),
+		)
+		.execute(&mut *backfill)
+		.await
+	}
+	.unwrap();
+	backfill.commit().await.unwrap();
+	let stale_run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
+	let error = f
+		.store
+		.invocation_start(
+			&TEST_FIXTURE,
+			&stale_run,
+			old_worker,
+			"stale-tool-invocation",
+			"unsafe",
+			&json!({"action":"write"}),
+			false,
+		)
+		.await
+		.unwrap_err();
+	assert!(error.to_string().contains("requires an upgraded worker"));
+	let invocation_count: i64 = {
+		let query_bind_1 = run.id;
+		sqlx::query_scalar(
+			&reinhardt::query::Query::select()
+				.expr(reinhardt::query::Expr::cust("COUNT(*)"))
+				.from(reinhardt::query::Alias::new("invocations"))
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(run_id = ?)".to_owned(),
+					vec![Expr::value(query_bind_1.to_owned()).into()],
+				))
+				.to_string(reinhardt::query::PostgresQueryBuilder),
+		)
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+	}
+	.unwrap();
+	assert_eq!(invocation_count, 0, "the stale tool effect must not start");
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn upgraded_worker_reclaims_an_expired_legacy_lease_after_input_backfill(
 	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
@@ -1441,6 +1663,93 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 }
 
 #[rstest::rstest]
+#[case::empty("", false)]
+#[case::oversized("summary that is too long", true)]
+#[tokio::test]
+async fn rejected_catchup_summary_consumes_one_step(
+	#[case] response_text: &str,
+	#[case] oversized: bool,
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Summary retry", "Reply").await;
+	assert!(
+		(Harness {
+			federation: f.clone()
+		})
+		.worker_once()
+		.await
+		.unwrap()
+	);
+	let worker = Uuid::new_v4();
+	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
+	let selected = json!({"file_id":Uuid::new_v4(),"expected_digest":"digest"});
+	let response_step = 3;
+	leased.step = response_step;
+
+	leased.context.media_inferred_seq = 7;
+	leased.observed_input_seq = 7;
+	leased.state = aidash_server::domain::RunState::ToolCall(Box::new(common::tool_call(json!({
+		"included_input_seq":0,
+		"media_inferred_seq_before_response":0,
+		"observed_input_seq_before_response":0,
+		"response":{"text":response_text,"tool_calls":[],"input_tokens":1,"output_tokens":1,"usage_complete":true},
+		"cursor":0,
+		"deferred_selected_media":[selected],
+		"required_run_message_reads":[],
+		"references_read_at_inference":true,
+		"run_message_catchup":true,
+		"run_message_summary_end_seq":7,
+		"run_message_summary_limit":8
+	}))));
+	f.store
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
+		.await
+		.unwrap();
+	assert!(
+		(Harness {
+			federation: f.clone()
+		})
+		.worker_once()
+		.await
+		.unwrap()
+	);
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(current.phase().as_str(), "THINKING");
+	assert_eq!(current.step, response_step + 1);
+	assert_eq!(json!(current.context)["run_message_summary_seq"], 0);
+	assert_eq!(json!(current.context)["run_message_summary"], "");
+	assert_eq!(json!(current.context)["media_inferred_seq"], 0);
+	assert_eq!(current.observed_input_seq, 0);
+	assert_eq!(
+		json!(current.state)["data"]["selected_media"],
+		json!([selected])
+	);
+	assert!(
+		json!(current.context)["history"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(
+				|entry| entry["event"]["kind"] == "run_message_summary_required"
+					&& (!oversized || entry["event"]["max_bytes"] == 8)
+			)
+	);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
 #[tokio::test]
 async fn empty_media_observation_consumes_a_step(
 	#[future(awt)] fixture: common::ApplicationFixture,
@@ -1756,6 +2065,50 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 		.release_lease(&TEST_FIXTURE, run.id, worker)
 		.await
 		.unwrap();
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn channel_messages_a_local_run_publishes_record_that_run(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	// Arrange
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let created =
+		common::start_research_handoff(&f, &token, "Channel provenance", "Publish", "Publish")
+			.await;
+	let run = created.agent_run;
+
+	// Act: the agent publishes through the channel, not as its response.
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Home::new(f.clone(), run.clone())
+			.message(
+				outside,
+				&format!("{}:channel-message", run.id),
+				"published through the channel",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
+
+	// Assert: its citations can bind to the publishing Run.
+	let messages = aidash_server::database::test_root(async |outside| {
+		f.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await
+	})
+	.await
+	.unwrap()
+	.messages;
+	let published = messages
+		.iter()
+		.find(|message| message.content == "published through the channel")
+		.unwrap();
+	assert_eq!(published.run_id, Some(run.id));
 	cleanup(f, &url, &schema).await;
 }
 

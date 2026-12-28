@@ -2,11 +2,12 @@ use super::{
 	pilot::{ActiveGateInput, QueueAdmissionInput, evaluate_queue_admission},
 	*,
 };
+use crate::{entities::TaskStatus, topology::work_queue::QueueItemStatus};
 use chrono::{Duration, Utc};
 use proptest::prelude::*;
 use rstest::rstest;
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 fn sample_digest(ch: char) -> Sha256Digest {
@@ -245,6 +246,58 @@ fn a_record_permits_a_resume_by_its_retry_class_once_its_calls_are_answered(
 			})
 		);
 	}
+}
+
+#[test]
+fn pre_start_termination_rejects_produced_deliverables_and_supports_abandoned() {
+	let task_id = Uuid::new_v4();
+	let now = Utc::now();
+	let bad_deliverable = ProducedDeliverable::new(
+		DeliverableId::new(),
+		AttemptId::new(),
+		"task-a",
+		DeliverableKind::TaskLayerOutput,
+		Some(sample_digest('a')),
+		Some(42),
+	)
+	.unwrap();
+
+	let err = SettlementRecord::new(
+		SettlementId::new(),
+		SettlementOutcome::PreStartTermination {
+			end: PreStartTermination::Task {
+				task_id,
+				disposition: PreStartDisposition::Abandoned {
+					reason: reason("Unassigned child abandoned"),
+				},
+			},
+		},
+		vec![bad_deliverable],
+		vec![],
+		vec![],
+		None,
+		now,
+	);
+	assert!(err.is_err());
+
+	let ok = SettlementRecord::new(
+		SettlementId::new(),
+		SettlementOutcome::PreStartTermination {
+			end: PreStartTermination::Task {
+				task_id,
+				disposition: PreStartDisposition::Abandoned {
+					reason: reason("Unassigned child abandoned"),
+				},
+			},
+		},
+		vec![],
+		vec![],
+		vec![],
+		None,
+		now,
+	)
+	.unwrap();
+	assert_eq!(ok.effective_retry_class(&[]), RetryClass::Never);
 }
 
 #[test]
@@ -666,6 +719,18 @@ fn verdict_for(attempt: AttemptId) -> AdoptedVerdictRef {
 	.unwrap()
 }
 
+#[test]
+fn adopted_verdict_ref_defaults_and_roundtrips_same_family_judge() {
+	let attempt = AttemptId::new();
+	let v = verdict_for(attempt).with_same_family_judge(true);
+	assert!(v.same_family_judge());
+	let mut raw = serde_json::to_value(&v).unwrap();
+	assert_eq!(raw["same_family_judge"], true);
+	raw.as_object_mut().unwrap().remove("same_family_judge");
+	let legacy: AdoptedVerdictRef = serde_json::from_value(raw).unwrap();
+	assert!(!legacy.same_family_judge());
+}
+
 fn completed_record() -> SettlementRecord {
 	let attempt_id = AttemptId::new();
 	SettlementRecord::new(
@@ -776,6 +841,27 @@ fn stored_payloads_cannot_bypass_the_constructors() {
 	assert_wire_refuses(&detailed, |payload| {
 		payload["retry_class"] = json!(RetryClass::SameGoalEligible);
 	});
+}
+
+#[test]
+fn a_verdict_of_another_attempt_settles_nothing() {
+	let result = SettlementRecord::new(
+		SettlementId::new(),
+		SettlementOutcome::QueueItemAttempt {
+			queue: "ocr".into(),
+			item_id: "page-1".into(),
+			attempt_id: AttemptId::new(),
+			disposition: QueueItemDisposition::GoalImpossible {
+				verdict_ref: verdict_for(AttemptId::new()),
+			},
+		},
+		vec![],
+		vec![],
+		vec![],
+		None,
+		Utc::now(),
+	);
+	assert!(result.is_err());
 }
 
 /// One Replace taints two inputs of the same consumer. The waiver of one leaves
@@ -971,6 +1057,15 @@ fn a_repeated_dispute_is_one_report_and_its_id_cannot_name_another() {
 	assert!(graph.record_dispute(other).is_err());
 }
 
+#[test]
+fn a_taint_reaches_what_was_made_from_its_deliverable_and_nothing_else() {
+	let (mut graph, [source, unrelated, derived]) = small_lineage();
+	let taint_id = taint(&mut graph, source);
+	assert!(graph.reaches(taint_id, source));
+	assert!(graph.reaches(taint_id, derived));
+	assert!(!graph.reaches(taint_id, unrelated));
+}
+
 /// One wrong source came in through two inputs, one of them passed to the item
 /// and one taken in by the Task Plan entry of its team.
 #[test]
@@ -1044,6 +1139,27 @@ fn a_taint_is_accepted_for_each_input_it_comes_in_through() {
 }
 
 #[test]
+fn a_waiver_needs_the_operation_that_holds_its_target() {
+	let (mut graph, [source, _, _]) = small_lineage();
+	let taint_id = taint(&mut graph, source);
+	assert!(
+		graph
+			.record_waiver(TaintWaiver {
+				taint_id,
+				target: TaintTarget::Task {
+					task_id: "task-b".into(),
+				},
+				operation: WaiverOperation::CompleteParent,
+				pinned_input: source,
+				reason: reason("The difference does not matter here"),
+				waived_by: "conductor".into(),
+				waived_at: Utc::now(),
+			})
+			.is_err()
+	);
+}
+
+#[test]
 fn a_settled_reference_shows_the_taint_of_its_source_until_its_reader_may_reuse_it() {
 	let (mut graph, [source, unrelated, derived]) = small_lineage();
 	let taint_id = taint(&mut graph, source);
@@ -1071,6 +1187,65 @@ fn a_settled_reference_shows_the_taint_of_its_source_until_its_reader_may_reuse_
 		.unwrap();
 	assert_eq!(tainted(&graph, Some("task-b")), [false, false]);
 	assert_eq!(tainted(&graph, Some("task-c")), [true, false]);
+}
+
+#[test]
+fn a_replace_with_an_unknown_target_taints_nothing() {
+	let known = produced(AttemptId::new(), 'a');
+	let id = known.id();
+	let mut graph = LineageGraph::new();
+	graph.record_produced(known).unwrap();
+	let result = graph.apply_replace(
+		"task-a",
+		&[id, DeliverableId::new()],
+		Uuid::new_v4(),
+		reason("Wrong source"),
+		Utc::now(),
+	);
+	assert!(result.is_err());
+	assert!(graph.taints().is_empty());
+}
+
+#[test]
+fn reporting_rollup_separates_current_state_from_historical_failed_attempts() {
+	let scope = ViewerProjectionScope {
+		viewer_id: "person-1".into(),
+		placement_scope: "node-a".into(),
+		policy_revision: 42,
+		silent_nodes: BTreeMap::from([("node-b".into(), 3)]),
+	};
+	// Item 1 failed once before succeeding on retry: completed=1, failed=0, historical_failed=1.
+	let projection = ScopedWorkProjection::new(
+		scope,
+		vec![
+			WorkItemRollupInput {
+				current_state: CurrentWorkState::Completed,
+				tainted: false,
+				historical_failed_attempts: 1,
+			},
+			WorkItemRollupInput {
+				current_state: CurrentWorkState::WaitingOnPerson,
+				tainted: true,
+				historical_failed_attempts: 0,
+			},
+			WorkItemRollupInput {
+				current_state: CurrentWorkState::Cancelled,
+				tainted: false,
+				historical_failed_attempts: 2,
+			},
+		],
+	)
+	.unwrap();
+
+	let rollup = build_rollup(&projection);
+	assert_eq!(rollup.total, 3);
+	assert_eq!(rollup.completed, 1);
+	assert_eq!(rollup.failed, 0);
+	assert_eq!(rollup.cancelled, 1);
+	assert_eq!(rollup.waiting_on_person, 1);
+	assert_eq!(rollup.tainted, 1);
+	assert_eq!(rollup.historical_failed_attempts, 3);
+	assert_eq!(rollup.silent_nodes.get("node-b"), Some(&3));
 }
 
 #[test]
@@ -1350,6 +1525,227 @@ fn batch_waivers_are_atomic_and_goal_rewrite_rejects_whitespace_only_change() {
 	assert_eq!(res, Err(ResumeDenied::InvalidGoalRewrite));
 }
 
+#[test]
+fn queue_outcome_counts_separate_failed_fold_conflict_and_cancelled() {
+	use crate::topology::work_queue::QueueItemStatus;
+
+	// #1902 acceptance check: 4 failed + 1 fold conflict + 1 cancelled = 6 done, 5 failed, 1 cancelled, 0 completed.
+	let counts = summarize_queue_items([
+		QueueItemStatus::Failed,
+		QueueItemStatus::Failed,
+		QueueItemStatus::Failed,
+		QueueItemStatus::Failed,
+		QueueItemStatus::FoldConflict,
+		QueueItemStatus::Cancelled,
+	]);
+	assert_eq!(
+		counts,
+		QueueOutcomeCounts {
+			done: 6,
+			completed: 0,
+			failed: 5,
+			cancelled: 1,
+			running: 0,
+			left: 0,
+		}
+	);
+	assert_eq!(
+		counts.done,
+		counts.completed + counts.failed + counts.cancelled
+	);
+
+	let mixed = summarize_queue_items([
+		QueueItemStatus::Completed,
+		QueueItemStatus::Failed,
+		QueueItemStatus::FoldConflict,
+		QueueItemStatus::Cancelled,
+		QueueItemStatus::Running,
+		QueueItemStatus::Pending,
+		QueueItemStatus::WaitingSignIn,
+		QueueItemStatus::WaitingApiKey,
+		QueueItemStatus::WaitingOutage,
+		QueueItemStatus::NeedsReconciliation,
+	]);
+	assert_eq!(
+		mixed,
+		QueueOutcomeCounts {
+			done: 4,
+			completed: 1,
+			failed: 2,
+			cancelled: 1,
+			running: 1,
+			left: 5,
+		}
+	);
+
+	// Legacy JSON payloads omitting completed/failed/cancelled still deserialize cleanly.
+	let legacy: QueueOutcomeCounts =
+		serde_json::from_str(r#"{"done": 2, "running": 1, "left": 3}"#).unwrap();
+	assert_eq!(legacy.done, 2);
+	assert_eq!(legacy.completed, 0);
+	assert_eq!(legacy.failed, 0);
+	assert_eq!(legacy.cancelled, 0);
+	assert_eq!(legacy.running, 1);
+	assert_eq!(legacy.left, 3);
+}
+
+#[test]
+fn task_and_queue_classifiers_preserve_retried_success_and_logical_failures() {
+	use crate::{entities::TaskStatus, topology::work_queue::QueueItemStatus};
+
+	let completed_outcome = SettlementOutcome::RunAttempt {
+		task_id: Uuid::new_v4(),
+		run_id: Uuid::new_v4(),
+		attempt_id: AttemptId::new(),
+		disposition: RunDisposition::Completed { verdict_ref: None },
+	};
+	let failed_auth_outcome = SettlementOutcome::RunAttempt {
+		task_id: Uuid::new_v4(),
+		run_id: Uuid::new_v4(),
+		attempt_id: AttemptId::new(),
+		disposition: RunDisposition::Failed {
+			failure: BoundaryFailure::Authority(ForbiddenReason::ReadRecheckFailed),
+		},
+	};
+	let could_not_outcome = SettlementOutcome::RunAttempt {
+		task_id: Uuid::new_v4(),
+		run_id: Uuid::new_v4(),
+		attempt_id: AttemptId::new(),
+		disposition: RunDisposition::CouldNot {
+			reason: reason("Missing prerequisite"),
+		},
+	};
+	let impossible_attempt = AttemptId::new();
+	let impossible_outcome = SettlementOutcome::RunAttempt {
+		task_id: Uuid::new_v4(),
+		run_id: Uuid::new_v4(),
+		attempt_id: impossible_attempt,
+		disposition: RunDisposition::GoalImpossible {
+			verdict_ref: verdict_for(impossible_attempt),
+		},
+	};
+	let cancelled_outcome = SettlementOutcome::RunAttempt {
+		task_id: Uuid::new_v4(),
+		run_id: Uuid::new_v4(),
+		attempt_id: AttemptId::new(),
+		disposition: RunDisposition::Cancelled {
+			reason: CancelReason::RequesterCancelled,
+		},
+	};
+
+	assert_eq!(
+		current_state_from_task_and_settlement(
+			TaskStatus::Completed,
+			false,
+			false,
+			Some(&completed_outcome)
+		),
+		CurrentWorkState::Completed
+	);
+	assert_eq!(
+		current_state_from_task_and_settlement(
+			TaskStatus::Running,
+			false,
+			false,
+			Some(&failed_auth_outcome)
+		),
+		CurrentWorkState::Running
+	);
+	assert_eq!(
+		current_state_from_task_and_settlement(TaskStatus::Running, true, true, None),
+		CurrentWorkState::WaitingOnPerson
+	);
+	assert_eq!(
+		current_state_from_task_and_settlement(TaskStatus::Running, false, true, None),
+		CurrentWorkState::WaitingOnSystem
+	);
+	assert_eq!(
+		current_state_from_task_and_settlement(TaskStatus::Blocked, false, false, None),
+		CurrentWorkState::WaitingOnSystem
+	);
+	assert_eq!(
+		current_state_from_task_and_settlement(
+			TaskStatus::Completed,
+			false,
+			false,
+			Some(&could_not_outcome)
+		),
+		CurrentWorkState::Failed
+	);
+	assert_eq!(
+		current_state_from_task_and_settlement(
+			TaskStatus::Completed,
+			false,
+			false,
+			Some(&impossible_outcome)
+		),
+		CurrentWorkState::Failed
+	);
+	assert_eq!(
+		current_state_from_task_and_settlement(
+			TaskStatus::Completed,
+			false,
+			false,
+			Some(&cancelled_outcome)
+		),
+		CurrentWorkState::Cancelled
+	);
+	assert_eq!(
+		current_state_from_task_and_settlement(TaskStatus::Abandoned, false, false, None),
+		CurrentWorkState::Abandoned
+	);
+
+	assert!(is_failed_settlement(&failed_auth_outcome));
+	assert!(is_failed_settlement(&could_not_outcome));
+	assert!(is_failed_settlement(&impossible_outcome));
+	assert!(!is_failed_settlement(&completed_outcome));
+	assert!(!is_failed_settlement(&cancelled_outcome));
+	assert_eq!(
+		settlement_failure_public_code(&failed_auth_outcome),
+		Some("authority.denied")
+	);
+	assert_eq!(settlement_failure_public_code(&could_not_outcome), None);
+	assert_eq!(settlement_failure_public_code(&completed_outcome), None);
+
+	assert_eq!(
+		current_state_from_queue_item(QueueItemStatus::FoldConflict),
+		CurrentWorkState::Failed
+	);
+	assert_eq!(
+		current_state_from_queue_item(QueueItemStatus::NeedsReconciliation),
+		CurrentWorkState::WaitingOnSystem
+	);
+	assert_eq!(
+		current_state_from_queue_item(QueueItemStatus::WaitingOutage),
+		CurrentWorkState::WaitingOnSystem
+	);
+	for held in [
+		QueueItemStatus::WaitingSignIn,
+		QueueItemStatus::WaitingApiKey,
+	] {
+		assert_eq!(
+			current_state_from_queue_item(held),
+			CurrentWorkState::WaitingOnPerson
+		);
+	}
+	assert_eq!(
+		current_state_from_queue_item(QueueItemStatus::Pending),
+		CurrentWorkState::WaitingOnSystem
+	);
+	assert_eq!(
+		current_state_from_queue_item(QueueItemStatus::Running),
+		CurrentWorkState::Running
+	);
+	assert_eq!(
+		current_state_from_queue_item(QueueItemStatus::Completed),
+		CurrentWorkState::Completed
+	);
+	assert_eq!(
+		current_state_from_queue_item(QueueItemStatus::Cancelled),
+		CurrentWorkState::Cancelled
+	);
+}
+
 #[rstest]
 #[case::one_call_open(1, RetryClass::RequiresHuman)]
 #[case::every_call_answered(2, RetryClass::SameGoalEligible)]
@@ -1400,6 +1796,138 @@ fn a_report_gives_the_retry_class_that_holds_now(
 		!text.contains("send") && !text.contains("Checked"),
 		"{text}"
 	);
+}
+
+#[test]
+fn settled_outcomes_tell_a_judged_completion_from_an_unjudged_one() {
+	let mut counts = SettledOutcomeCounts::default();
+	let mut facts = SettlementFacts::new(&completed_record(), &[]);
+	facts.judgment = Some(JudgmentRef {
+		verdict_id: Uuid::new_v4(),
+		goal_revision: 2,
+	});
+	counts.record(&facts);
+	facts.judgment = None;
+	counts.record(&facts);
+	facts.disposition = SettledDisposition::GoalImpossible;
+	counts.record(&facts);
+	assert_eq!(
+		counts,
+		SettledOutcomeCounts {
+			judged_complete: 1,
+			completed_unjudged: 1,
+			goal_impossible: 1,
+			..Default::default()
+		}
+	);
+}
+
+#[rstest]
+#[case::a_paused_retry_has_not_failed(true, TaskStatus::Failed, StopReason::Paused)]
+#[case::failed(false, TaskStatus::Failed, StopReason::Failed)]
+#[case::blocked(false, TaskStatus::Blocked, StopReason::Blocked)]
+fn a_stuck_card_names_what_holds_it(
+	#[case] paused: bool,
+	#[case] root: TaskStatus,
+	#[case] expected: StopReason,
+) {
+	assert_eq!(StopReason::of_stuck(paused, root), expected);
+}
+
+#[rstest]
+#[case(
+	QueueItemStatus::Running,
+	true,
+	true,
+	CurrentWorkState::WaitingOnPerson
+)]
+#[case(
+	QueueItemStatus::Running,
+	false,
+	true,
+	CurrentWorkState::WaitingOnSystem
+)]
+#[case(QueueItemStatus::Running, false, false, CurrentWorkState::Running)]
+#[case::an_ended_item_waits_for_nobody(
+	QueueItemStatus::Cancelled,
+	true,
+	true,
+	CurrentWorkState::Cancelled
+)]
+fn a_running_item_shows_what_holds_its_attempt(
+	#[case] status: QueueItemStatus,
+	#[case] person: bool,
+	#[case] paused: bool,
+	#[case] expected: CurrentWorkState,
+) {
+	assert_eq!(
+		current_state_of_running_item(status, person, paused),
+		expected
+	);
+}
+
+#[test]
+fn a_report_marks_exactly_the_work_a_taint_reaches() {
+	let (attempt, other) = (AttemptId::new(), AttemptId::new());
+	let made = |task: &str, attempt, digest| {
+		ProducedDeliverable::new(
+			DeliverableId::new(),
+			attempt,
+			task,
+			DeliverableKind::DriveFile,
+			Some(sample_digest(digest)),
+			Some(1),
+		)
+		.unwrap()
+	};
+	let source = made("source", attempt, 'a');
+	let sibling = made("sibling", other, 'b');
+	let derived = made("derived", AttemptId::new(), 'c');
+	let ids = [source.id(), sibling.id(), derived.id()];
+	let mut graph = LineageGraph::new();
+	for output in [source, sibling, derived] {
+		graph.record_produced(output).unwrap();
+	}
+	graph
+		.record_derivation(ids[2], BTreeSet::from([ids[0]]))
+		.unwrap();
+	for (consumer, input) in [("reads-derived", ids[2]), ("reads-sibling", ids[1])] {
+		graph
+			.record_consumption(ConsumedInput {
+				consumer_attempt: AttemptId::new(),
+				consumer_task: consumer.into(),
+				source: ConsumptionSource::WorkQueueCrossPass,
+				deliverables: BTreeSet::from([input]),
+			})
+			.unwrap();
+	}
+	assert!(graph.tainted_work().is_empty());
+
+	let taint_id = taint(&mut graph, ids[0]);
+	let marked = |names: &[&str]| -> BTreeSet<String> {
+		names.iter().map(|name| (*name).to_owned()).collect()
+	};
+	assert_eq!(
+		graph.tainted_work(),
+		marked(&["source", "derived", "reads-derived"])
+	);
+	assert!(graph.is_tainted(ids[2]) && !graph.is_tainted(ids[1]));
+
+	// A waiver frees the reader it names and nobody else.
+	graph
+		.record_waiver(TaintWaiver {
+			taint_id,
+			target: TaintTarget::Task {
+				task_id: "reads-derived".into(),
+			},
+			operation: WaiverOperation::Dispatch,
+			pinned_input: ids[2],
+			waived_by: "alice".into(),
+			reason: reason("The total is still right"),
+			waived_at: Utc::now(),
+		})
+		.unwrap();
+	assert_eq!(graph.tainted_work(), marked(&["source", "derived"]));
 }
 
 proptest! {
@@ -1640,6 +2168,21 @@ mod attempt_ends {
 	}
 
 	#[test]
+	fn a_cancel_reports_who_stopped_it_and_an_open_phase_settles_nothing() {
+		let evidence = AttemptEvidence {
+			cancelled: Some(CancelReason::ParentEnded),
+			..Default::default()
+		};
+		assert_eq!(
+			evidence.run(RunPhase::Cancelled).unwrap(),
+			RunDisposition::Cancelled {
+				reason: CancelReason::ParentEnded
+			}
+		);
+		assert!(evidence.run(RunPhase::Waiting).is_err());
+	}
+
+	#[test]
 	fn a_verdict_is_adopted_only_for_its_attempt_and_goal_revision() {
 		let run = Uuid::from_u128(3);
 		let attempt = AttemptId::for_run(run, 0);
@@ -1704,6 +2247,20 @@ mod attempt_ends {
 			.unwrap(),
 			RunDisposition::CouldNot { .. }
 		));
+	}
+
+	#[test]
+	fn a_queue_item_whose_fold_conflicts_does_not_settle_as_completed() {
+		let evidence = AttemptEvidence {
+			fold_conflict: true,
+			..Default::default()
+		};
+		assert_eq!(
+			evidence.queue_item(RunPhase::Completed).unwrap(),
+			QueueItemDisposition::Failed {
+				failure: BoundaryFailure::Fold(FoldFailureCode::Conflict)
+			}
+		);
 	}
 
 	#[test]

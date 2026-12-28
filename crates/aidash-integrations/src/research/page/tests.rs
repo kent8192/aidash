@@ -145,6 +145,28 @@ async fn redirects_never_leave_the_approved_destination_host() {
 }
 
 #[rstest]
+#[tokio::test]
+async fn a_redirect_fragment_is_dropped_from_the_fetched_page_address() {
+	let address = serve(vec![
+		http("302 Found", "Location: /next#section\r\n", ""),
+		http("200 OK", "Content-Type: text/plain\r\n", "Next page"),
+	])
+	.await;
+	let page = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			reader(address)
+				.fetch(outside, &Url::parse("http://example.com/").unwrap())
+				.await
+		},
+	))
+	.await
+	.unwrap();
+	assert_eq!(page.url, "http://example.com/next");
+	assert!(page.validate().is_ok());
+}
+
+#[rstest]
 fn extraction_is_linear_in_unclosed_skipped_elements() {
 	// Many unclosed skipped elements once made each one rescan the rest.
 	let body = "<script>".repeat(200_000) + "visible";
@@ -217,6 +239,24 @@ async fn unusable_responses_are_typed_failures(
 }
 
 #[rstest]
+#[tokio::test]
+async fn a_declared_charset_decodes_the_page() {
+	let mut response = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; Charset=\"windows-1252\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\n".to_vec();
+	response.extend_from_slice(b"caf\xe9");
+	let page = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			reader(serve(vec![response]).await)
+				.fetch(outside, &Url::parse("http://example.com/").unwrap())
+				.await
+		},
+	))
+	.await
+	.unwrap();
+	assert_eq!(page.lines[0].text, "café");
+}
+
+#[rstest]
 #[case::meta(None, "<meta charset=\"shift_jis\">", "日本語")]
 #[case::http_equiv(
 	None,
@@ -241,6 +281,39 @@ fn html_declarations_choose_the_encoding(
 	)
 	.unwrap();
 	assert!(page.lines[0].text.contains(expected), "{:?}", page.lines);
+}
+
+#[rstest]
+#[case::undeclared_utf8("text/plain", None, "café".as_bytes(), Ok("café"))]
+#[case::undeclared_legacy("text/plain", None, b"caf\xe9", Ok("café"))]
+#[case::byte_order_mark(
+	"text/plain",
+	Some("windows-1252"),
+	b"\xef\xbb\xbfcaf\xc3\xa9",
+	Ok("café")
+)]
+#[case::unknown_label(
+	"text/plain",
+	Some("x-unknown"),
+	b"cafe",
+	Err(Failure::UnsupportedMedia)
+)]
+#[case::replacement(
+	"text/html",
+	Some("iso-2022-kr"),
+	b"cafe",
+	Err(Failure::UnsupportedMedia)
+)]
+fn bodies_decode_in_their_web_encoding(
+	#[case] media_type: &str,
+	#[case] charset: Option<&str>,
+	#[case] bytes: &[u8],
+	#[case] expected: Result<&str, Failure>,
+) {
+	assert_eq!(
+		decode_body(media_type, charset, bytes),
+		expected.map(String::from)
+	);
 }
 
 #[rstest]
@@ -298,6 +371,18 @@ fn redirects_stay_on_the_approved_host_without_downgrading(
 		redirect_target(&Url::parse(current).unwrap(), location).map(String::from),
 		expected.map(String::from)
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_production_resolver_refuses_names_of_non_public_addresses() {
+	for host in ["localhost", "127.0.0.1", "::1"] {
+		assert_eq!(
+			PublicDns.resolve(host, 80).await,
+			Err(Failure::NonPublicDestination),
+			"{host}"
+		);
+	}
 }
 
 #[rstest]
@@ -429,6 +514,34 @@ async fn a_generic_binary_that_is_not_a_pdf_is_unsupported() {
 	assert_eq!(outcome, Err(Failure::UnsupportedMedia));
 }
 
+#[rstest]
+#[tokio::test]
+async fn pdfs_have_their_own_size_limit() {
+	let bytes = two_page_pdf();
+	let address = serve(vec![http_bytes(
+		"200 OK",
+		"Content-Type: application/pdf\r\n",
+		&bytes,
+	)])
+	.await;
+	let mut reader = pdf_reader(address);
+	reader.max_pdf_bytes = bytes.len() - 1;
+	let outcome =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				reader
+					.fetch(
+						outside,
+						&Url::parse("http://example.com/report.pdf").unwrap(),
+					)
+					.await
+			},
+		))
+		.await;
+	assert_eq!(outcome, Err(Failure::ResponseTooLarge));
+}
+
 /// An engine with a scripted outcome, standing in for the bounded child.
 struct Scripted(Result<(), Failure>, Duration);
 #[async_trait]
@@ -437,6 +550,35 @@ impl PdfEngine for Scripted {
 		tokio::time::sleep(self.1).await;
 		self.0.map(|()| unreachable!("scripted engines only fail"))
 	}
+}
+
+#[rstest]
+#[case::encrypted(Failure::EncryptedDocument)]
+#[case::forbidden(Failure::ExtractionNotPermitted)]
+#[case::child_failed(Failure::ExtractionFailed)]
+#[tokio::test]
+async fn pdf_engine_failures_reach_the_host(#[case] failure: Failure) {
+	let address = serve(vec![http_bytes(
+		"200 OK",
+		"Content-Type: application/pdf\r\n",
+		&two_page_pdf(),
+	)])
+	.await;
+	let outcome =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				reader(address)
+					.with_pdf_engine(Arc::new(Scripted(Err(failure), Duration::ZERO)))
+					.fetch(
+						outside,
+						&Url::parse("http://example.com/report.pdf").unwrap(),
+					)
+					.await
+			},
+		))
+		.await;
+	assert_eq!(outcome, Err(failure));
 }
 
 #[rstest]

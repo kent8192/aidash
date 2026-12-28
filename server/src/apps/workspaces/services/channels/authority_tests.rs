@@ -7,11 +7,19 @@ use crate::{
 	authorization::Authorization,
 	database::native,
 };
+use aidash_application::ports::blob_store::{BlobReader, BlobStore, PutResult};
+use aidash_domain::capabilities::Digest;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
-use std::{sync::Arc, time::Duration};
-use tokio::sync::oneshot;
+use std::{
+	sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	},
+	time::Duration,
+};
+use tokio::sync::{Notify, oneshot};
 
 #[path = "../../../execution/tests/support/tus.rs"]
 mod tus;
@@ -366,6 +374,23 @@ async fn a_different_blob_of_the_same_length_invalidates_the_decode(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn unavailable_authority_store_withholds_the_result(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let mut upload = Box::pin(Upload::new(&db, BROKEN)).await;
+	// A dedicated pool can disappear between checks without impairing
+	// independent observations of committed state on the fixture connection.
+	upload.channels.runtime.store.pool = db.pool().await;
+	let paused = upload.pause().await;
+	tokio::time::timeout(WAIT, upload.channels.runtime.store.pool.close())
+		.await
+		.unwrap();
+	let error = paused.resume().await.unwrap_err();
+	assert!(error.is_transient_database(), "{error:?}");
+	upload.assert_unpublished(&db).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn a_busy_upload_cannot_supply_a_version_check(#[future] database: DatabaseFixture) {
 	let db = database.await;
 	let upload = Box::pin(Upload::new(&db, PNG)).await;
@@ -468,6 +493,124 @@ async fn concurrent_claim_replays_the_committed_attachment_once(
 	upload.assert_published(&db, winner.id).await;
 }
 
+/// Intercept the actual BlobStore boundary after tus assembly. A full read
+/// can be remote even on the original Cell.
+struct ObservedBlobs {
+	inner: Arc<dyn BlobStore>,
+	calls: AtomicUsize,
+	reading: Notify,
+	resume: Notify,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for ObservedBlobs {
+	async fn get(
+		&self,
+		tenant: &str,
+		digest: Digest,
+		range: Option<std::ops::Range<u64>>,
+	) -> aidash_application::Result<Option<BlobReader>> {
+		let call = self.calls.fetch_add(1, Ordering::SeqCst);
+		if range.is_none() && call == 1 {
+			self.reading.notify_one();
+			self.resume.notified().await;
+		}
+		self.inner.get(tenant, digest, range).await
+	}
+
+	async fn put_if_absent(
+		&self,
+		tenant: &str,
+		digest: Digest,
+		size: u64,
+		input: BlobReader,
+	) -> aidash_application::Result<PutResult> {
+		self.calls.fetch_add(1, Ordering::SeqCst);
+		self.inner.put_if_absent(tenant, digest, size, input).await
+	}
+
+	async fn exists(&self, tenant: &str, digest: Digest) -> aidash_application::Result<bool> {
+		self.calls.fetch_add(1, Ordering::SeqCst);
+		self.inner.exists(tenant, digest).await
+	}
+
+	async fn delete(&self, tenant: &str, digest: Digest) -> aidash_application::Result<()> {
+		self.calls.fetch_add(1, Ordering::SeqCst);
+		self.inner.delete(tenant, digest).await
+	}
+
+	async fn delete_tenant(&self, tenant: &str) -> aidash_application::Result<()> {
+		self.calls.fetch_add(1, Ordering::SeqCst);
+		self.inner.delete_tenant(tenant).await
+	}
+	async fn put_if_absent_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		size: u64,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+		input: aidash_application::ports::blob_store::BlobReader,
+	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
+		self.inner
+			.put_if_absent_at(io, tenant, digest, size, generation, input)
+			.await
+	}
+	async fn get_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+		range: Option<std::ops::Range<u64>>,
+	) -> aidash_application::Result<Option<aidash_application::ports::blob_store::BlobReader>> {
+		self.inner
+			.get_at(io, tenant, digest, generation, range)
+			.await
+	}
+	async fn exists_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+	) -> aidash_application::Result<bool> {
+		self.inner.exists_at(io, tenant, digest, generation).await
+	}
+	async fn delete_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+	) -> aidash_application::Result<()> {
+		self.inner.delete_at(io, tenant, digest, generation).await
+	}
+	async fn stage_stream_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		tenant: &str,
+		input: aidash_application::ports::blob_store::BlobReader,
+	) -> aidash_application::Result<aidash_application::ports::blob_store::StagedBlob> {
+		self.inner.stage_stream_at(io, tenant, input).await
+	}
+	async fn publish_staged_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		staged: aidash_application::ports::blob_store::StagedBlob,
+		generation: aidash_application::ports::blob_store::StorageGeneration,
+	) -> aidash_application::Result<aidash_application::ports::blob_store::PutResult> {
+		self.inner.publish_staged_at(io, staged, generation).await
+	}
+	async fn abort_staged_at(
+		&self,
+		io: aidash_application::ports::blob_store::OutsideIo<'_>,
+		staged: aidash_application::ports::blob_store::StagedBlob,
+	) -> aidash_application::Result<()> {
+		self.inner.abort_staged_at(io, staged).await
+	}
+}
+
 async fn try_policy_lock(db: &DatabaseFixture) -> Result<i64> {
 	let mut tx = db.begin_fixture().await;
 	let result = crate::database::lock_order::scalar_one(
@@ -485,6 +628,44 @@ async fn try_policy_lock(db: &DatabaseFixture) -> Result<i64> {
 	.await;
 	tx.rollback().await.unwrap();
 	result
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn blob_io_is_protected_and_only_private_decoding_releases_the_policy(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let mut upload = Box::pin(Upload::new(&db, PNG)).await;
+	let caps = &mut upload.channels.runtime.store.capabilities;
+	let blobs = Arc::new(ObservedBlobs {
+		inner: caps.blob_store().await.unwrap(),
+		calls: AtomicUsize::new(0),
+		reading: Notify::new(),
+		resume: Notify::new(),
+	});
+	*caps = caps.clone().with_blob_store(blobs.clone());
+	let mut starting = Box::pin(upload.pause());
+	tokio::select! {
+		_ = &mut starting => panic!("worker started before the full read"),
+		entered = tokio::time::timeout(WAIT, blobs.reading.notified()) => entered.unwrap(),
+	}
+	let error = try_policy_lock(&db).await.unwrap_err();
+	assert!(error.has_database_code("55P03"), "{error:?}");
+	blobs.resume.notify_one();
+	let paused = starting.await;
+	assert_eq!(try_policy_lock(&db).await.unwrap(), 1);
+	assert_eq!(blobs.calls.load(Ordering::SeqCst), 2);
+	upload.assert_unpublished(&db).await;
+	let attachment = paused.resume().await.unwrap();
+	assert_eq!(attachment.description.as_deref(), Some("private image"));
+	assert_eq!(upload.attach().await.unwrap().id, attachment.id);
+	upload.assert_published(&db, attachment.id).await;
+	assert_eq!(
+		blobs.calls.load(Ordering::SeqCst),
+		2,
+		"only prefix and full read"
+	);
 }
 
 #[rstest::rstest]

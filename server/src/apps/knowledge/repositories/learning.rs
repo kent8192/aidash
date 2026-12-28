@@ -461,4 +461,13 @@ mod offload_part_tests {
 		}
 		assert_eq!(offset, text.len());
 	}
+
+	#[test]
+	fn a_range_within_one_extraction_stays_whole() {
+		let text = serde_json::to_string(&serde_json::json!([{"result": "short"}])).unwrap();
+		assert_eq!(
+			offload_parts(&text, builtin_bounds().max_input_bytes),
+			vec![text.as_str()]
+		);
+	}
 }

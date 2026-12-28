@@ -51,6 +51,19 @@ fn kinds(findings: &[Finding]) -> Vec<(Component, Outcome, Reason)> {
 		.collect()
 }
 
+#[test]
+fn a_plugin_without_mcp_json_has_no_servers_and_no_findings() {
+	let plugin = loaded(&[manifest_file("demo")]);
+	assert_eq!(plugin.servers, BTreeMap::new());
+	assert_eq!(plugin.findings, []);
+}
+
+#[test]
+fn an_empty_server_object_is_valid() {
+	let plugin = loaded(&tree_with(json!({})));
+	assert_eq!((plugin.servers, plugin.findings), (BTreeMap::new(), vec![]));
+}
+
 #[rstest]
 #[case::array(json!([]))]
 #[case::string(json!("mcp"))]
@@ -74,6 +87,23 @@ fn an_invalid_mcp_json_disables_mcp_but_not_skills(#[case] document: Value) {
 		[(Component::Mcp, Outcome::Skipped, Reason::McpInvalid)]
 	);
 	assert_eq!(plugin.skills.len(), 1);
+}
+
+#[test]
+fn unreadable_mcp_json_disables_mcp() {
+	for bytes in [b"{".as_slice(), b"\xff\xfe".as_slice(), b"".as_slice()] {
+		let files = [
+			manifest_file("demo"),
+			PluginFile {
+				path: "mcp.json".into(),
+				bytes: bytes.to_vec(),
+			},
+		];
+		let plugin = loaded(&files);
+		assert_eq!(plugin.servers, BTreeMap::new());
+		assert_eq!(plugin.findings.len(), 1);
+		assert_eq!(plugin.findings[0].reason, Reason::McpInvalid);
+	}
 }
 
 #[test]
@@ -116,6 +146,16 @@ fn a_key_that_is_not_a_server_name_skips_the_entry(#[case] key: &str) {
 			key
 		)]
 	);
+}
+
+#[rstest]
+#[case::mixed("Srv_1.a-b")]
+#[case::longest(&"a".repeat(64))]
+fn valid_server_names_load(#[case] key: &str) {
+	let plugin = loaded(&tree_with(
+		json!({ key: {"type": "stdio", "command": "node"} }),
+	));
+	assert_eq!(plugin.servers.keys().next().unwrap().as_str(), key);
 }
 
 #[rstest]

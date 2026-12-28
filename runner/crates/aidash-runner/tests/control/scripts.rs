@@ -210,6 +210,64 @@ async fn a_script_without_effects_gets_no_credential() {
 }
 
 #[tokio::test]
+async fn a_script_with_private_files_sees_only_its_own_folder() {
+	let rig = Rig::new().await;
+	let (path, mut body, operation) = call();
+	body["private_files"] = json!(true);
+	rig.end(&operation, exited(0, &frame(1)));
+	rig.ended(&path, &body).await;
+	let commands = supervised(&rig.cluster, &operation);
+	let folder = format!("/tmp/aidash-script-{operation}");
+	assert!(commands[0].ends_with(&["private-files".to_owned(), folder]));
+}
+
+#[tokio::test]
+async fn a_receipt_says_how_the_script_ended() {
+	let rig = Rig::new().await;
+	let stopped = json!({"status":"timed_out","exit_code":143,"stdout":"","stderr":""});
+	for (end, status, error) in [
+		(
+			exited(0, &frame(2)),
+			ScriptStatus::Failed,
+			"no such invoice",
+		),
+		(exited(124, &frame(5)), ScriptStatus::TimedOut, "time limit"),
+		(stopped, ScriptStatus::TimedOut, "time limit"),
+		(exited(2, ""), ScriptStatus::Failed, "could not be run"),
+		(exited(0, "{}"), ScriptStatus::Failed, "could not be run"),
+	] {
+		let (path, body, operation) = call();
+		rig.end(&operation, end);
+		let receipt = rig.ended(&path, &body).await;
+		assert_eq!(receipt.status, status);
+		assert!(
+			receipt.error.as_ref().unwrap().contains(error),
+			"{receipt:?}"
+		);
+	}
+}
+
+#[tokio::test]
+async fn a_script_has_ended_only_when_nothing_of_it_is_left() {
+	let rig = Rig::new().await;
+	let (path, body, operation) = call();
+	let left = format!("{operation}.left");
+	let mut end = exited(0, &frame(0));
+	end["left_running"] = json!(left);
+	rig.end(&operation, end);
+	assert_eq!(
+		rig.ended(&path, &body).await.status,
+		ScriptStatus::Completed
+	);
+	let commands = rig.cluster.commands.lock().unwrap();
+	assert!(
+		commands
+			.iter()
+			.any(|c| c.get(1).is_some_and(|s| s == "stop") && c.contains(&left))
+	);
+}
+
+#[tokio::test]
 async fn a_script_that_cannot_be_trusted_does_not_start() {
 	let rig = Rig::new().await;
 	let artifact = |b: &mut Value, key: &str, value: Value| {
@@ -374,6 +432,19 @@ async fn an_example_test_runs_once_in_an_isolated_pod() {
 }
 
 #[tokio::test]
+async fn an_example_test_ends_at_its_time_limit() {
+	let rig = Rig::new().await;
+	let (mut body, _) = example();
+	body["seconds"] = json!(2);
+	assert_eq!(
+		rig.receipt(TESTS, &body).await.status,
+		ScriptStatus::Running
+	);
+	assert_eq!(rig.ended(TESTS, &body).await.status, ScriptStatus::TimedOut);
+	assert_eq!(rig.cluster.examples.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn an_example_test_that_got_lost_has_no_receipt_and_may_run_again() {
 	let rig = Rig::new().await;
 	let (mut body, operation) = example();
@@ -418,4 +489,27 @@ async fn an_example_test_that_got_lost_has_no_receipt_and_may_run_again() {
 			.iter()
 			.all(|(pod, _)| pod.spec.as_ref().unwrap().containers[0].image == Some(image.clone()))
 	);
+}
+
+#[tokio::test]
+async fn an_example_test_is_checked_before_it_gets_a_pod() {
+	let rig = Rig::new().await;
+	let (body, _) = example();
+	let mut unpinned = body.clone();
+	unpinned["program"]["image"] = json!("tools/base:latest");
+	rig.refused(TESTS, &unpinned, 400, "invalid_request").await;
+	let mut foreign = body;
+	foreign["program"]["image"] = json!(format!("tools/base@sha256:{}", "e".repeat(64)));
+	rig.refused(TESTS, &foreign, 409, "settings_mismatch").await;
+	// 24 MiB arrive, and are refused for what they hold rather than their size.
+	let (mut large, _) = example();
+	large["program"]["artifacts"] = json!([{"ecosystem":"pypi","name":"big","version":"1",
+		"filename":"big.whl","size":1,"digest":"0".repeat(64),"data":"A".repeat(24 << 20)}]);
+	let mut answer = (200, Value::Null);
+	while answer.0 == 200 {
+		// Reading it may take a debug build longer than one request waits.
+		answer = rig.server.exchange(TESTS, Some(&large)).await;
+	}
+	assert_eq!(answer.0, 400, "{}", answer.1);
+	assert!(rig.cluster.examples.lock().unwrap().is_empty());
 }

@@ -381,6 +381,21 @@ mod tests {
 	use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, IsCa};
 
 	#[tokio::test]
+	async fn server_leaves_issuer_phase_once_the_ledger_matches() {
+		use super::super::migrations::LedgerStatus;
+		let mut reports = [
+			LedgerStatus::DatabaseUnavailable,
+			LedgerStatus::Pending(1),
+			LedgerStatus::Current,
+		]
+		.into_iter();
+		wait_for_ledger(|| std::future::ready(Ok(reports.next().unwrap())))
+			.await
+			.unwrap();
+		assert!(reports.next().is_none());
+	}
+
+	#[tokio::test]
 	async fn only_the_bound_cell_and_workload_can_enrol_before_database_startup() {
 		let root = tempfile::tempdir().unwrap();
 		let path = root.path();

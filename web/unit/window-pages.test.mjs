@@ -1,12 +1,33 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  continuation,
   emptyPages,
   landPage,
+  mergeEventWindow,
   mergeThreadTasks,
+  mergeWindow,
+  olderRows,
   rereadPages,
+  uniqueById,
 } from "../src/window-pages.ts";
 import { threadStatus } from "../src/shell/thread-status.ts";
+
+test("a fresh window keeps loaded older rows and wins for shared ids", () => {
+  const fresh = [
+    { id: "w3", title: "new" },
+    { id: "w2", title: "renamed" },
+  ];
+  const older = [
+    { id: "w2", title: "old" },
+    { id: "w1", title: "older" },
+  ];
+  assert.deepEqual(mergeWindow(fresh, older), [
+    { id: "w3", title: "new" },
+    { id: "w2", title: "renamed" },
+    { id: "w1", title: "older" },
+  ]);
+});
 
 test("a Thread snapshot adds only its own Tasks and keeps the newest revision", () => {
   const current = { id: "a", thread_id: "one", revision: 2 };
@@ -33,8 +54,46 @@ test("a Thread snapshot adds only its own Tasks and keeps the newest revision", 
   ]);
 });
 
+test("a Run repeated across pages is listed once, as last read", () => {
+  assert.deepEqual(
+    uniqueById([
+      { id: "r1", status: "RUNNING" },
+      { id: "r2", status: "RUNNING" },
+      { id: "r1", status: "COMPLETED" },
+    ]),
+    [
+      { id: "r1", status: "COMPLETED" },
+      { id: "r2", status: "RUNNING" },
+    ],
+  );
+});
+
+test("the advanced cursor survives a refresh until the window holds everything", () => {
+  const pages = { ...emptyPages("ctx:node"), read: 1, cursor: "page-2" };
+  assert.equal(continuation(emptyPages("ctx:node"), "window"), "window");
+  assert.equal(continuation(pages, "window-after-refresh"), "page-2");
+  assert.equal(continuation({ ...pages, cursor: null }, "window"), null);
+  assert.equal(continuation(pages, null), null);
+  const loaded = { ...pages, items: [{ id: "h1" }] };
+  assert.deepEqual(olderRows(loaded, "window"), [{ id: "h1" }]);
+  // A complete pending window no longer lists an answered request.
+  assert.equal(olderRows(loaded, null), null);
+});
+
 const task = (id, thread_id, status) => ({ id, thread_id, status });
 const request = (thread_id, response = null) => ({ thread_id, response });
+
+test("a complete Task window shows done, idle and counts", () => {
+  const complete = { moreTasks: false, moreRequests: false };
+  const tasks = [task("t1", "w1", "COMPLETED"), task("t2", "w1", "COMPLETED")];
+  assert.deepEqual(threadStatus(tasks, [], "w1", complete), {
+    tone: "done",
+    progress: { completed: 2, total: 2 },
+    pending: 0,
+    pendingMore: false,
+  });
+  assert.equal(threadStatus(tasks, [], "w2", complete).tone, "idle");
+});
 
 test("a truncated Task window claims neither done nor idle", () => {
   const truncated = { moreTasks: true, moreRequests: true };
@@ -67,6 +126,21 @@ function pageAfter(cursor) {
   };
 }
 
+test("a moved window boundary re-reads the loaded range without a gap", async () => {
+  // The window held w9..w8 and one page (w7, w6) was loaded. A new Thread
+  // w10 moves the boundary to w9: re-reading from it brings w8 back.
+  const result = await rereadPages(
+    async (cursor) => pageAfter(cursor),
+    "w9",
+    () => 1,
+  );
+  assert.deepEqual(result, {
+    items: [{ id: "w8" }, { id: "w7" }],
+    read: 1,
+    cursor: "w7",
+  });
+});
+
 test("a re-read covers a page asked for while it runs", async () => {
   let depth = 1;
   const result = await rereadPages(
@@ -83,6 +157,27 @@ test("a re-read covers a page asked for while it runs", async () => {
   assert.deepEqual(
     result.items.map((row) => row.id),
     ["w8", "w7", "w6", "w5"],
+  );
+});
+
+test("a re-read stops where the list ends", async () => {
+  const result = await rereadPages(
+    async (cursor) => pageAfter(cursor),
+    "w3",
+    () => 5,
+  );
+  assert.deepEqual(result, {
+    items: [{ id: "w2" }, { id: "w1" }],
+    read: 1,
+    cursor: null,
+  });
+  assert.deepEqual(
+    await rereadPages(
+      async () => assert.fail("no read"),
+      null,
+      () => 5,
+    ),
+    { items: [], read: 0, cursor: null },
   );
 });
 
@@ -118,4 +213,18 @@ test("a show-more page lands only on the pages it continued", () => {
   assert.equal(landPage(moved, "node-a", 1, "w7", page).items, moved.items);
   // Another Node's pages are left alone.
   assert.equal(landPage(pages, "node-b", 1, "w7", page), pages);
+});
+
+test("a fresh event wins overlaps and older pages precede it by sequence", () => {
+  const fresh = [{ id: "new", sequence: 8, kind: "fresh" }];
+  const older = [
+    { id: "new", sequence: 8, kind: "stale" },
+    { id: "oldest", sequence: 2, kind: "older" },
+    { id: "middle", sequence: 5, kind: "older" },
+  ];
+  assert.deepEqual(mergeEventWindow(fresh, older), [
+    older[1],
+    older[2],
+    fresh[0],
+  ]);
 });

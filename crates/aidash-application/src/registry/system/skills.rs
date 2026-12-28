@@ -206,6 +206,18 @@ mod tests {
 	use super::*;
 	use sha2::{Digest, Sha256};
 
+	#[test]
+	fn configuring_apps_and_scripts_body_fits_within_2048_bytes() {
+		let entry = configuring_apps_and_scripts().unwrap();
+		aidash_domain::registry::rules::validate_skill(&entry).unwrap();
+		let body = entry.config["instructions"].as_str().unwrap();
+		assert!(
+			body.len() <= 2048,
+			"SKILL.md is {} bytes, exceeding 2048 bytes",
+			body.len()
+		);
+	}
+
 	/// The Skill and the guide speak to the Configurator, so every tool they
 	/// name must be one it is really given.
 	#[test]

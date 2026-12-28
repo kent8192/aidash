@@ -659,6 +659,42 @@ async fn a_goal_judge_waits_for_a_shared_provider_outage_to_recover(
 	s.cleanup().await;
 }
 
+/// An `impossible` verdict records the Completion but fails the Run and its
+/// Task: the Completion keeps the judge's reason and no further model turn is
+/// asked.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_impossible_goal_fails_the_run_after_recording_the_completion(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let provider = provider(
+		|_| answer("I cannot do this."),
+		|_| verdict("impossible", "the required source does not exist"),
+	);
+	let s = Scenario::new(fixture, provider, Some("Quote the missing source")).await;
+	let run = s.drive().await;
+	assert_eq!(run.phase(), RunPhase::Failed, "{run:?}");
+	assert_eq!(s.working_calls(), 1, "{run:?}");
+	assert_eq!(s.judge_calls(), 1, "{run:?}");
+	let completion = run
+		.context
+		.final_completion
+		.as_ref()
+		.expect("the Completion is recorded");
+	assert_eq!(
+		completion.verdict.as_ref().map(|verdict| verdict.verdict),
+		Some(Verdict::Impossible),
+		"{run:?}"
+	);
+	let task = aidash_server::database::test_root(async |outside| {
+		s.f.store.task(outside, &TEST_FIXTURE, s.task).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(task.status, aidash_domain::TaskStatus::Failed);
+	s.cleanup().await;
+}
+
 /// What the model replies with as a final answer (`Answer` JSON).
 fn final_answer(attachments: Value) -> MockResponse {
 	answer(&json!({"text":"The report is done.","attachments":attachments}).to_string())

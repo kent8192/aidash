@@ -516,6 +516,96 @@ test("imports a GitHub Skill directory with reference files", async ({
   expect(errors).toEqual([]);
 });
 
+test("clears an imported Skill while choosing from another repository", async ({
+  page,
+}) => {
+  const errors = await setup(page);
+  const skill =
+    "---\nname: research\ndescription: Research sources\n---\nRead references/method.md.\n";
+  await page.route("**/api/skills/import", async (route) => {
+    const { url } = route.request().postDataJSON();
+    await route.fulfill({
+      json: url.endsWith("/first")
+        ? {
+            skills: ["SKILL.md"],
+            selected: {
+              path: "SKILL.md",
+              source: `${url}/blob/abc123/SKILL.md`,
+              instructions: skill,
+              files: [
+                { path: "references/method.md", content: "First repository." },
+              ],
+            },
+          }
+        : {
+            skills: ["skills/one/SKILL.md", "skills/two/SKILL.md"],
+            selected: null,
+          },
+    });
+  });
+  await page.goto("/registry");
+  await page
+    .getByRole("button", { name: "エンティティを登録", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("エンティティの種類").selectOption("skill");
+  await dialog
+    .getByLabel("Skillの取得元URL")
+    .fill("https://github.com/example/first");
+  await dialog.getByRole("button", { name: "URLからSkillを探す" }).click();
+  await expect(dialog.getByLabel("指示", { exact: true })).toHaveValue(skill);
+  await dialog
+    .getByLabel("Skillの取得元URL")
+    .fill("https://github.com/example/second");
+  await expect(dialog.getByLabel("指示", { exact: true })).toHaveValue("");
+  await expect(dialog.getByText("取り込んだファイル (1)")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "URLからSkillを探す" }).click();
+  await expect(dialog.getByLabel("リポジトリ内のSkill")).toBeVisible();
+  await expect(dialog.getByLabel("指示", { exact: true })).toHaveValue("");
+  expect(errors).toEqual([]);
+});
+
+test("imports a skills.sh registry page and its supporting files", async ({
+  page,
+}) => {
+  const errors = await setup(page);
+  const skill =
+    "---\nname: editor\ndescription: Edit copy\n---\nRead references/style.md.\n";
+  await page.route("**/api/skills/import", async (route) => {
+    expect(route.request().postDataJSON().url).toBe(
+      "https://skills.sh/example/skills/editor",
+    );
+    await route.fulfill({
+      json: {
+        skills: ["SKILL.md"],
+        selected: {
+          path: "SKILL.md",
+          source: "https://skills.sh/example/skills/editor",
+          instructions: skill,
+          files: [
+            { path: "references/style.md", content: "Use clear language." },
+          ],
+        },
+      },
+    });
+  });
+  await page.goto("/registry");
+  await page
+    .getByRole("button", { name: "エンティティを登録", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("エンティティの種類").selectOption("skill");
+  await dialog
+    .getByLabel("Skillの取得元URL")
+    .fill("https://skills.sh/example/skills/editor");
+  await dialog.getByRole("button", { name: "URLからSkillを探す" }).click();
+  await expect(dialog.getByLabel("指示", { exact: true })).toHaveValue(skill);
+  await dialog.getByText("取り込んだファイル (1)").click();
+  await dialog.getByText("references/style.md", { exact: true }).click();
+  await expect(dialog.getByText("Use clear language.")).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 for (const selected of [
   {
     source: "provider_credential:openrouter",
@@ -608,3 +698,38 @@ for (const selected of [
       version: "2.1.0",
     });
   });
+
+for (const [choice, expected] of [
+  ["", undefined],
+  ["off", "off"],
+] as const) {
+  test(`an Agent's prompt caching choice "${choice}" reaches registration`, async ({
+    page,
+  }) => {
+    await setup(page);
+    await page.goto("/registry");
+    await page
+      .getByRole("button", { name: "エンティティを登録", exact: true })
+      .click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("エンティティの種類").selectOption("agent");
+    await dialog.getByLabel("名前").fill("Cached agent");
+    await dialog.getByLabel("説明").fill("Reads its prompt from the cache");
+    await dialog.locator('[name="model"]').selectOption("model@1.0.0");
+    await dialog.locator('[name="instructions"]').fill("Do the task.");
+    await expect(
+      dialog.getByText("プロバイダー側の自動キャッシュは止まりません"),
+    ).toBeVisible();
+    await dialog.getByLabel("プロンプトキャッシュ").selectOption(choice);
+    const posted = page.waitForRequest(
+      (request) =>
+        new URL(request.url()).pathname === "/api/registry" &&
+        request.method() === "POST",
+    );
+    await dialog
+      .getByRole("button", { name: "エンティティを登録", exact: true })
+      .click();
+    // Omitted means on: the Run follows its model. "explicit" is never sent.
+    expect((await posted).postDataJSON().config.prompt_cache).toBe(expected);
+  });
+}

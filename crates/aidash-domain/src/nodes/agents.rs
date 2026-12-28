@@ -137,12 +137,47 @@ mod tests {
 		assert_eq!(decision.is_ok(), allowed);
 	}
 
+	#[rstest]
+	#[case("identity", true)]
+	#[case("deployment_administrator", true)]
+	#[case("host_access", true)]
+	#[case("agent", true)]
+	#[case("robot", false)]
+	fn stored_creator_kinds_are_read(#[case] kind: &str, #[case] known: bool) {
+		// Arrange
+		let task = Uuid::new_v4();
+		let run = Uuid::new_v4();
+		// Act
+		let creator =
+			NodeCreator::from_columns(kind, None, Some("alice".into()), Some(task), Some(run));
+		// Assert
+		assert_eq!(creator.is_ok(), known);
+		if kind == "agent" {
+			assert_eq!(
+				creator.unwrap(),
+				NodeCreator::Agent {
+					root_subject: "alice".into(),
+					task_id: task,
+					run_id: run
+				}
+			);
+		}
+	}
+
 	#[test]
 	fn an_agent_creator_without_its_task_is_refused() {
 		// Act
 		let creator = NodeCreator::from_columns("agent", None, Some("alice".into()), None, None);
 		// Assert
 		assert!(creator.is_err());
+	}
+
+	#[rstest]
+	#[case("", false)]
+	#[case("call-1", true)]
+	#[case("a\0b", false)]
+	fn creation_keys_are_bounded(#[case] key: &str, #[case] valid: bool) {
+		assert_eq!(creation_key(key).is_ok(), valid);
 	}
 
 	#[test]

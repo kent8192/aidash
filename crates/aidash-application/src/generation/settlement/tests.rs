@@ -1,5 +1,6 @@
 use super::*;
 use crate::{generation::test_support, ports::generation::settlement::GenerationSettlementScope};
+use aidash_domain::semantic::Failure;
 use aidash_domain::{
 	generation::{
 		remote::{Attempt, Purpose, ReservedCharge},
@@ -524,4 +525,18 @@ async fn cancellation_rolls_back_refunds_and_releases_owned_transaction(
 		)
 	);
 	assert!(state.attempt.result.is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn invalid_usage_is_rejected_before_starting_transaction(
+	repository: Repository,
+	mut usage: Usage,
+) {
+	usage.attempt_id = Uuid::nil();
+	assert!(matches!(
+		finalize(&repository, &usage, &Finalization::Aborted {}).await,
+		Err(Error::RemoteSemantic(Failure::ProviderContract))
+	));
+	assert_eq!(repository.calls(), Vec::<String>::new());
 }

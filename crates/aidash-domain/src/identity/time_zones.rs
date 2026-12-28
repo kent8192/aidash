@@ -34,3 +34,34 @@ pub fn tenant_default(stored: Option<&str>) -> &str {
 pub fn effective<'a>(own: Option<&'a str>, tenant_stored: Option<&'a str>) -> &'a str {
 	own.unwrap_or_else(|| tenant_default(tenant_stored))
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn parse_accepts_iana_names_and_trims() {
+		assert_eq!(
+			TimeZoneName::parse(" Asia/Tokyo ").unwrap().as_str(),
+			"Asia/Tokyo"
+		);
+		assert_eq!(TimeZoneName::parse("UTC").unwrap().as_str(), "UTC");
+	}
+
+	#[test]
+	fn parse_refuses_unknown_and_empty_names() {
+		assert!(TimeZoneName::parse("Mars/Olympus").is_err());
+		assert!(TimeZoneName::parse("").is_err());
+		assert!(TimeZoneName::parse("+09:00").is_err());
+	}
+
+	#[test]
+	fn effective_prefers_own_then_tenant_then_utc() {
+		assert_eq!(
+			effective(Some("Asia/Tokyo"), Some("Europe/Paris")),
+			"Asia/Tokyo"
+		);
+		assert_eq!(effective(None, Some("Europe/Paris")), "Europe/Paris");
+		assert_eq!(effective(None, None), "UTC");
+	}
+}

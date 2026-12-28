@@ -240,6 +240,73 @@ async fn builtins_that_need_no_approval_are_satisfied_and_omitted() {
 
 #[rstest]
 #[tokio::test]
+async fn a_marketplace_copy_needs_activation_and_carries_its_fence() {
+	let mut copy = entry("model", "copy", json!({}));
+	copy.installation = Some(Projection {
+		contract: 1,
+		tenant: "acme".into(),
+		installation: "package".into(),
+		revision: 2,
+	});
+	let mut fixture = Fixture::new(vec![agent("copy", &[]), copy]);
+	fixture.installed.insert(
+		key("package", "1.0.0"),
+		InstalledRevision {
+			installation: Installation {
+				id: "package".into(),
+				tenant: "acme".into(),
+				package_key: "package".into(),
+				latest_revision: 2,
+				active_revision: None,
+				activation_revision: 4,
+			},
+			revision: 2,
+			digest: "digest".into(),
+			activation_revision: 4,
+			active: false,
+		},
+	);
+	let review = review(&mut fixture, &reference("writer")).await.unwrap();
+	let copy = review
+		.items
+		.iter()
+		.find(|item| item.reference.id == "copy")
+		.unwrap();
+	assert_eq!(copy.status, ReviewStatus::NeedsMarketplaceActivation);
+	assert_eq!(
+		copy.installation.as_ref().unwrap(),
+		&ReviewInstallation {
+			installation: "package".into(),
+			revision: 2,
+			digest: "digest".into(),
+			expected_activation_revision: 4,
+			active_revision: None,
+		}
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn unreadable_dependencies_are_counted_and_never_named() {
+	let mut fixture = Fixture::new(vec![
+		agent("model", &[("tool", "secret")]),
+		entry("model", "model", json!({})),
+		tool("secret", "sandboxed"),
+	]);
+	fixture.unreadable.insert(key("secret", "1.0.0"));
+	let review = review(&mut fixture, &reference("writer")).await.unwrap();
+	assert_eq!(review.hidden, 1);
+	assert!(
+		review
+			.items
+			.iter()
+			.all(|item| item.reference.id != "secret")
+	);
+	assert!(!review.ready);
+}
+
+#[rstest]
+#[tokio::test]
 async fn missing_references_from_unreadable_definitions_are_anonymous() {
 	let bundle = entry(
 		"bundle",
@@ -296,6 +363,33 @@ async fn the_closure_digest_changes_with_an_exact_definition() {
 
 #[rstest]
 #[tokio::test]
+async fn an_agent_root_proposes_its_subject_on_dependencies_but_not_itself() {
+	let mut fixture = Fixture::new(vec![
+		agent("model", &[]),
+		entry("model", "model", json!({})),
+	]);
+	fixture.approve("model", None);
+	let review = review(&mut fixture, &reference("writer")).await.unwrap();
+	let root = review
+		.items
+		.iter()
+		.find(|item| item.reference.id == "writer")
+		.unwrap();
+	let model = review
+		.items
+		.iter()
+		.find(|item| item.reference.id == "model")
+		.unwrap();
+	assert_eq!(root.proposed_restriction, None);
+	assert_eq!(
+		model.proposed_restriction.as_ref().unwrap().subjects,
+		[aidash_domain::qualified_agent(&node(), "writer", "1.0.0")].into()
+	);
+	assert!(!model.widen);
+}
+
+#[rstest]
+#[tokio::test]
 async fn an_approved_dependency_restricted_to_others_is_marked_widen() {
 	let mut fixture = Fixture::new(vec![
 		agent("model", &[]),
@@ -323,6 +417,36 @@ async fn an_approved_dependency_restricted_to_others_is_marked_widen() {
 
 #[rstest]
 #[tokio::test]
+async fn provider_and_slot_blockers_are_reported_before_approval_readiness() {
+	let mut fixture = Fixture::new(vec![
+		agent("model", &[("tool", "remote"), ("tool", "slot")]),
+		tool("remote", "sandboxed"),
+		tool("slot", "sandboxed"),
+		entry("model", "model", json!({})),
+	]);
+	fixture.provider_missing.insert(key("remote", "1.0.0"));
+	fixture.slot_missing.insert(key("slot", "1.0.0"));
+	let review = review(&mut fixture, &reference("writer")).await.unwrap();
+	let status = |id: &str| {
+		review
+			.items
+			.iter()
+			.find(|item| item.reference.id == id)
+			.unwrap()
+			.status
+	};
+	assert_eq!(status("remote"), ReviewStatus::ProviderUnavailable);
+	assert_eq!(status("slot"), ReviewStatus::SecretOrConnectionMissing);
+	assert_eq!(status("model"), ReviewStatus::Approvable);
+	assert_eq!(item(&review, "writer").available_scope, None);
+	assert_eq!(
+		item(&review, "model").available_scope,
+		Some(ApprovalScope::Deployment)
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn review_limits_a_parent_to_the_scope_of_each_dependency() {
 	let mut fixture = Fixture::new(vec![
 		agent("model", &[("tool", "limited")]),
@@ -344,6 +468,19 @@ async fn review_limits_a_parent_to_the_scope_of_each_dependency() {
 		item(&blocked, "limited").available_scope,
 		Some(ApprovalScope::Node)
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_review_ready_requires_every_named_item_approved_without_widening() {
+	let mut fixture = Fixture::new(vec![
+		agent("model", &[]),
+		entry("model", "model", json!({})),
+	]);
+	fixture.approve("writer", None);
+	fixture.approve("model", None);
+	let review = review(&mut fixture, &reference("writer")).await.unwrap();
+	assert!(review.ready);
 }
 
 fn submission(review: &ApprovalReview, ids: &[&str]) -> ApprovalReviewSubmission {
@@ -418,6 +555,26 @@ async fn omitted_carry_options_keep_existing_values_and_default_new_approvals() 
 		new.scope,
 		aidash_domain::identity::catalog::ApprovalScope::Deployment
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn review_carries_exact_provider_warning_acknowledgment_to_approval() {
+	let mut fixture = Fixture::new(vec![tool("provider.openrouter.shell", "provider")]);
+	let review = review(&mut fixture, &reference("provider.openrouter.shell"))
+		.await
+		.unwrap();
+	assert!(
+		review.items[0]
+			.provider_warning
+			.as_deref()
+			.unwrap()
+			.contains("not deleted by Aidash")
+	);
+	let mut request = submission(&review, &["provider.openrouter.shell"]);
+	assert!(!plan(&review, &request).unwrap().approvals[0].provider_warning_acknowledged);
+	request.items[0].provider_warning_acknowledged = true;
+	assert!(plan(&review, &request).unwrap().approvals[0].provider_warning_acknowledged);
 }
 
 #[rstest]
@@ -697,6 +854,15 @@ async fn shared_model_unions_consumers_and_widens_existing_restriction() {
 }
 
 #[tokio::test]
+async fn non_agent_root_still_discovers_delegated_agent_consumers() {
+	let mut fixture = delegated(false);
+	let result = review(&mut fixture, &reference("t")).await.unwrap();
+	assert_eq!(item(&result, "t").proposed_restriction, None);
+	assert_eq!(item(&result, "b").proposed_restriction, None);
+	assert_eq!(item(&result, "m").consumers, vec![subject("b")]);
+}
+
+#[tokio::test]
 async fn cycle_to_root_widens_restricted_root_but_leaves_unrestricted_root_open() {
 	let mut fixture = delegated(false);
 	fixture
@@ -785,6 +951,40 @@ async fn group_restrictions_are_checked_for_each_consumer() {
 			.unwrap()
 			.subjects,
 		BTreeSet::from([subject("b")])
+	);
+}
+
+#[tokio::test]
+async fn consumers_reach_children_of_an_already_expanded_shared_bundle() {
+	let mut root = named_agent("a", "a-model", &[("bundle", "aa"), ("tool", "t")]);
+	root.config["instructions"] = json!("root");
+	let nested = named_agent("b", "m", &[("bundle", "aa")]);
+	let bundle = entry(
+		"bundle",
+		"aa",
+		json!({"members": [{"registry_deployment":"aidash://test-deployment", "id":"shared-tool", "version":"1.0.0"}]}),
+	);
+	let mut fixture = Fixture::new(vec![
+		root,
+		delegate("t", "b"),
+		nested,
+		bundle,
+		tool("shared-tool", "sandboxed"),
+		entry("model", "m", json!({})),
+		entry("model", "a-model", json!({})),
+	]);
+	let result = review(&mut fixture, &reference("a")).await.unwrap();
+	assert_eq!(
+		item(&result, "shared-tool").consumers,
+		vec![subject("a"), subject("b")]
+	);
+	assert_eq!(
+		item(&result, "shared-tool")
+			.proposed_restriction
+			.as_ref()
+			.unwrap()
+			.subjects,
+		BTreeSet::from([subject("a"), subject("b")])
 	);
 }
 
@@ -970,4 +1170,13 @@ async fn an_app_is_planned_only_with_every_agent_and_its_approval_keeps_the_dige
 	let after = review(&mut scope, &reference("invoices")).await.unwrap();
 	assert_eq!(after.closure_digest, before.closure_digest);
 	assert_eq!(after.items[0].digest, before.items[0].digest);
+}
+
+#[tokio::test]
+async fn only_an_app_takes_agents_from_its_approver() {
+	let mut fixture = Fixture::new(vec![entry("model", "model", json!({}))]);
+	let current = review(&mut fixture, &reference("model")).await.unwrap();
+	let mut submitted = submission(&current, &["model"]);
+	submitted.items[0].agents = [("check".into(), "checker".into())].into();
+	assert!(matches!(plan(&current, &submitted), Err(Error::Invalid(_))));
 }

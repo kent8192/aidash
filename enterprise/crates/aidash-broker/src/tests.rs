@@ -416,6 +416,21 @@ async fn memory_retention_discovery_returns_only_the_signed_model() {
 }
 
 #[tokio::test]
+async fn discovery_without_a_model_fails_closed_before_key_lookup() {
+	let f = Fixture::new().await;
+	let response = f
+		.request(&f.claims(), "GET", "/api/v1/models/endpoints", Value::Null)
+		.await;
+	assert_eq!(response.status(), 403);
+	assert_eq!(
+		json_body(response).await["error"]["code"],
+		"capability_model"
+	);
+	assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
+	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn chat_rejects_unsigned_tools_and_plugin_overrides_but_preserves_function_tools() {
 	let f = Fixture::new().await;
 	for (field, value) in [
@@ -508,6 +523,235 @@ async fn chat_requires_provider_parameter_enforcement_before_key_lookup() {
 		.await;
 	assert_eq!(response.status(), 200);
 	json_body(response).await;
+}
+
+#[tokio::test]
+async fn chat_rejects_legacy_x_search_activation_before_key_lookup() {
+	let f = Fixture::new().await;
+	for value in [
+		json!({"allowed_x_handles":["test"]}),
+		json!({}),
+		Value::Null,
+		json!(false),
+	] {
+		let mut body = chat();
+		body["x_search_filter"] = value;
+		let response = f
+			.request(&f.claims(), "POST", "/api/v1/chat/completions", body)
+			.await;
+		assert_eq!(response.status(), 403);
+		assert_eq!(
+			json_body(response).await["error"]["code"],
+			"capability_claim_violation"
+		);
+		assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
+		assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
+	}
+}
+
+#[tokio::test]
+async fn chat_rejects_server_side_presets_before_key_lookup() {
+	let f = Fixture::new().await;
+	for value in [
+		json!("@preset/search"),
+		json!("ignored-slug"),
+		json!(""),
+		Value::Null,
+		json!({}),
+	] {
+		let mut body = chat();
+		body["preset"] = value;
+		let response = f
+			.request(&f.claims(), "POST", "/api/v1/chat/completions", body)
+			.await;
+		assert_eq!(response.status(), 403);
+		assert_eq!(
+			json_body(response).await["error"]["code"],
+			"capability_claim_violation"
+		);
+		assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
+		assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
+	}
+}
+
+#[tokio::test]
+async fn chat_rejects_non_text_output_and_media_configuration_before_key_lookup() {
+	let f = Fixture::new().await;
+	for (field, value) in [
+		("modalities", json!(["image"])),
+		("modalities", json!(["text", "image"])),
+		("modalities", json!(["audio"])),
+		("modalities", json!(["text", "audio"])),
+		("modalities", json!(["unknown"])),
+		("modalities", json!([])),
+		("modalities", json!("text")),
+		("modalities", Value::Null),
+		("image_config", json!({"aspect_ratio":"1:1"})),
+		("image_config", Value::Null),
+		("audio", json!({"voice":"alloy","format":"wav"})),
+		("audio", Value::Null),
+	] {
+		let mut body = chat();
+		body[field] = value;
+		let response = f
+			.request(&f.claims(), "POST", "/api/v1/chat/completions", body)
+			.await;
+		assert_eq!(response.status(), 403, "unauthorized {field}");
+		assert_eq!(
+			json_body(response).await["error"]["code"],
+			"capability_claim_violation"
+		);
+		assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
+		assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
+	}
+	let mut body = chat();
+	body["modalities"] = json!(["text"]);
+	let response = f
+		.request(&f.claims(), "POST", "/api/v1/chat/completions", body)
+		.await;
+	assert_eq!(response.status(), 200);
+	json_body(response).await;
+	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn chat_allows_only_the_default_service_tier_before_key_lookup() {
+	let f = Fixture::new().await;
+	for tier in [
+		json!("priority"),
+		json!("scale"),
+		json!("fast"),
+		json!("ultrafast"),
+		json!("flex"),
+		json!("auto"),
+		Value::Null,
+		json!(5),
+	] {
+		let mut body = chat();
+		body["service_tier"] = tier;
+		let response = f
+			.request(&f.claims(), "POST", "/api/v1/chat/completions", body)
+			.await;
+		assert_eq!(response.status(), 403);
+		assert_eq!(
+			json_body(response).await["error"]["code"],
+			"capability_claim_violation"
+		);
+		assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
+		assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
+	}
+	let mut body = chat();
+	body["service_tier"] = json!("default");
+	let response = f
+		.request(&f.claims(), "POST", "/api/v1/chat/completions", body)
+		.await;
+	assert_eq!(response.status(), 200);
+	json_body(response).await;
+}
+
+#[tokio::test]
+async fn inference_rejects_speed_aliases_before_key_lookup() {
+	let f = Fixture::new().await;
+	for (path, base) in [
+		("/api/v1/chat/completions", chat()),
+		(
+			"/api/v1/embeddings",
+			json!({"model":"author/model", "input":"one", "provider":{"zdr":true}}),
+		),
+	] {
+		for speed in [json!("fast"), json!("standard"), Value::Null, json!(true)] {
+			let mut body = base.clone();
+			body["speed"] = speed;
+			let response = f.request(&f.claims(), "POST", path, body).await;
+			assert_eq!(response.status(), 403);
+			assert_eq!(
+				json_body(response).await["error"]["code"],
+				"capability_claim_violation"
+			);
+			assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
+			assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
+		}
+		let mut body = base;
+		body["service_tier"] = json!("priority");
+		let response = f.request(&f.claims(), "POST", path, body).await;
+		assert_eq!(response.status(), 403);
+		assert_eq!(
+			json_body(response).await["error"]["code"],
+			"capability_claim_violation"
+		);
+		assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
+		assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
+	}
+}
+
+#[tokio::test]
+async fn chat_rejects_native_web_search_before_key_lookup() {
+	let f = Fixture::new().await;
+	for options in [
+		json!({}),
+		json!({"search_context_size":"high"}),
+		Value::Null,
+		json!([]),
+		json!(true),
+	] {
+		let mut body = chat();
+		body["web_search_options"] = options;
+		let response = f
+			.request(&f.claims(), "POST", "/api/v1/chat/completions", body)
+			.await;
+		assert_eq!(response.status(), 403);
+		assert_eq!(
+			json_body(response).await["error"]["code"],
+			"capability_claim_violation"
+		);
+		assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
+		assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
+	}
+}
+
+#[tokio::test]
+async fn embeddings_authorize_one_string_input_before_key_lookup() {
+	let f = Fixture::new().await;
+	for input in [
+		json!(["one", "two"]),
+		json!(["one"]),
+		json!([]),
+		json!([1, 2]),
+		json!(5),
+		Value::Null,
+	] {
+		let body = json!({"model":"author/model", "provider":{"zdr":true}, "input":input});
+		let response = f
+			.request(&f.claims(), "POST", "/api/v1/embeddings", body)
+			.await;
+		assert_eq!(response.status(), 403);
+		assert_eq!(
+			json_body(response).await["error"]["code"],
+			"capability_claim_violation"
+		);
+		assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
+		assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
+	}
+	let body = json!({"model":"author/model", "provider":{"zdr":true}});
+	let response = f
+		.request(&f.claims(), "POST", "/api/v1/embeddings", body)
+		.await;
+	assert_eq!(response.status(), 403);
+	assert_eq!(
+		json_body(response).await["error"]["code"],
+		"capability_claim_violation"
+	);
+	assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
+	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
+	let body = json!({"model":"author/model", "provider":{"zdr":true}, "input":"one"});
+	let response = f
+		.request(&f.claims(), "POST", "/api/v1/embeddings", body)
+		.await;
+	assert_eq!(response.status(), 200);
+	assert_eq!(
+		json_body(response).await["data"].as_array().unwrap().len(),
+		1
+	);
 }
 
 #[tokio::test]
@@ -638,6 +882,80 @@ async fn chat_rejects_prompt_cache_directives_recursively_before_key_lookup() {
 		.await;
 	assert_eq!(response.status(), 200);
 	json_body(response).await;
+}
+
+#[rstest::rstest]
+#[case("openai/gpt-5.6")]
+#[case("openai/gpt-6")]
+fn chat_policy_accepts_the_previous_image_steps_text_breakpoint(#[case] model: &str) {
+	use aidash_domain::{
+		context::{Context, ContextEvent},
+		media::{MediaReference, ModelFileSelection, ModelMedia},
+		projection::native::native_context,
+		provider::{ContentPart, ModelContext, ModelRequest, ToolCall},
+	};
+	let config = serde_json::from_value(json!({
+		"provider":"openrouter","model_id":model,"cache_mode":"explicit",
+		"endpoint":"https://openrouter.ai/api/v1","context_window":128000,
+		"provider_max_output_tokens":1024,"modalities":["text","image"],"cost":{}
+	}))
+	.unwrap();
+	let mut context = Context::default();
+	for (epoch, id) in [(1, "image"), (2, "text")] {
+		context.push(ContextEvent::Assistant {
+			epoch,
+			calls: vec![id.into()],
+			text: String::new(),
+			provider_activity: vec![],
+			reasoning: None,
+		});
+		context.push(ContextEvent::Tool {
+			call: ToolCall {
+				id: id.into(),
+				name: "file_read".into(),
+				arguments: json!({}),
+			},
+			result: json!({"status":"completed"}),
+			media: (epoch == 1).then(|| {
+				Box::new(MediaReference {
+					selection: ModelMedia::File(ModelFileSelection {
+						file_id: uuid::Uuid::new_v4(),
+						expected_digest: "digest".into(),
+						thread_id: None,
+						area_id: None,
+					}),
+					name: "sample.png".into(),
+					audio: false,
+					unavailable: false,
+					format: None,
+				})
+			}),
+		});
+	}
+	let key = context.history[1].media().next().unwrap().key;
+	let request = ModelRequest {
+		context: ModelContext::Native(native_context(&context, &Value::Null)),
+		cache_breakpoints: true,
+		content_parts: vec![
+			ContentPart::Text("sample.png".into()),
+			ContentPart::from_media("image/png", b"\x89PNG\r\n\x1a\nfixture".to_vec()).unwrap(),
+		],
+		media_anchors: [(key, 0..2)].into(),
+		..Default::default()
+	};
+	let body = aidash_integrations::inference::chat_request_body(&config, &request);
+	assert_eq!(body["prompt_cache_options"]["mode"], "explicit");
+	policy::chat_input(&body, true, false).unwrap();
+	let messages = body["messages"].as_array().unwrap();
+	let last = messages
+		.iter()
+		.rposition(|m| m["role"] == "assistant")
+		.unwrap();
+	let parts = &messages[last - 1]["content"];
+	assert_eq!(parts[0]["type"], "text");
+	assert_eq!(parts[0]["cache_control"], json!({"type":"ephemeral"}));
+	assert_eq!(parts[1]["type"], "image_url");
+	assert!(parts[1].get("cache_control").is_none());
 }
 
 fn marked_text(text: &str) -> Value {
@@ -1610,6 +1928,23 @@ async fn cache_expiry_and_token_bucket_refill_are_bounded() {
 	assert_eq!(source.reads.load(Ordering::SeqCst), 2);
 }
 
+#[test]
+fn configuration_rejects_bursts_that_cannot_admit_one_media_flow() {
+	for burst in 0..3 {
+		let mut cfg = config();
+		cfg.burst = burst;
+		assert!(
+			Broker::new(
+				cfg,
+				PublicKeys::default(),
+				Arc::new(Source::default()),
+				Arc::new(Logs::default()),
+			)
+			.is_err()
+		);
+	}
+}
+
 fn decision_claims(f: &Fixture) -> Claims {
 	let mut claims = f.claims();
 	claims.ops = vec![Operation::Decision];
@@ -1979,6 +2314,25 @@ fn responses() -> Value {
 }
 
 #[tokio::test]
+async fn responses_uses_chat_authority_and_reaches_the_provider_path() {
+	let f = Fixture::new().await;
+	let response = f
+		.request(&f.claims(), "POST", "/api/v1/responses", responses())
+		.await;
+	assert_eq!(response.status(), 200);
+	json_body(response).await;
+	assert_eq!(
+		f.provider.paths.lock().unwrap().last(),
+		Some(&"/api/v1/responses".to_owned())
+	);
+	assert_eq!(
+		f.provider.bearer.lock().unwrap().last(),
+		Some(&format!("Bearer {CANARY}"))
+	);
+	assert_eq!(f.source.reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn responses_rejects_unbounded_or_provider_side_authority_before_key_lookup() {
 	let f = Fixture::new().await;
 	let png = "data:image/png;base64,iVBORw0KGgo=";
@@ -2138,6 +2492,42 @@ async fn responses_rejects_unbounded_or_provider_side_authority_before_key_looku
 	json_body(response).await;
 	assert_eq!(f.source.reads.load(Ordering::SeqCst), 1);
 	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn responses_admits_only_signed_text_part_breakpoints() {
+	let f = Fixture::new().await;
+	let mut granted = f.claims();
+	granted.cache_breakpoints = true;
+	let marked = |count: usize| {
+		let mut parts = vec![
+			json!({"type":"input_text","text":"cached","cache_control":{"type":"ephemeral"}});
+			count
+		];
+		parts.push(json!({"type":"input_text","text":"volatile"}));
+		let mut body = responses();
+		body["input"] = json!([{"role":"user","content":parts}]);
+		body
+	};
+	for count in 1..=4 {
+		let response = f
+			.request(&granted, "POST", "/api/v1/responses", marked(count))
+			.await;
+		assert_eq!(response.status(), 200, "{count} breakpoints");
+		json_body(response).await;
+	}
+	for count in [5] {
+		let response = f
+			.request(&granted, "POST", "/api/v1/responses", marked(count))
+			.await;
+		assert_eq!(response.status(), 403, "{count} breakpoints");
+		json_body(response).await;
+	}
+	let response = f
+		.request(&f.claims(), "POST", "/api/v1/responses", marked(1))
+		.await;
+	assert_eq!(response.status(), 403);
+	json_body(response).await;
 }
 
 /// The API reads a cache breakpoint on `input` blocks from this marker.
@@ -2513,6 +2903,19 @@ async fn responses_admits_only_validated_nested_audio() {
 	}
 }
 
+#[test]
+fn responses_stream_usage_is_audited_from_the_terminal_event() {
+	let usage = usage(&json!({
+		"type":"response.completed",
+		"response":{"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7,"cost":0.000002}}
+	}))
+	.unwrap();
+	assert_eq!(usage["input_tokens"], 3);
+	assert_eq!(usage["output_tokens"], 4);
+	assert_eq!(usage["total_tokens"], 7);
+	assert_eq!(usage["cost"], 0.000002);
+}
+
 #[tokio::test]
 async fn provider_tools_require_the_signed_parameters_and_spending_caps_on_both_apis() {
 	let f = Fixture::new().await;
@@ -2683,6 +3086,60 @@ async fn warning_shell_is_responses_only_and_binds_its_run_container() {
 	assert_eq!(response.status(), 200);
 	let response = f.request(&claims, "POST", "/api/v1/responses", body).await;
 	assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn warning_child_and_search_caps_are_checked_before_forwarding() {
+	let f = Fixture::new().await;
+	for kind in [
+		"openrouter:advisor",
+		"openrouter:subagent",
+		"openrouter:experimental__search_models",
+		"openrouter:tool_search",
+	] {
+		let tool = aidash_domain::tool::provider_tools::declaration(kind).unwrap();
+		let mut pinned = aidash_domain::tool::provider_tools::PinnedTool {
+			tool_type: kind.into(),
+			binding: tool.defaults(),
+		};
+		if matches!(kind, "openrouter:advisor" | "openrouter:subagent") {
+			pinned.binding.parameters["model"] = json!("vendor/pinned-child");
+		}
+		let mut claims = f.claims();
+		claims.ops = vec![Operation::Chat];
+		claims.provider_tools.push(aidash_capability::ProviderTool {
+			tool_type: kind.into(),
+			parameters_digest: pinned.digest(),
+			max_tool_calls: 3,
+		});
+		let mut body = chat();
+		claims.output_limit = Some(aidash_capability::OutputLimit::ModelDefault);
+		claims.max_output_tokens = None;
+		body.as_object_mut().unwrap().remove("max_tokens");
+		body["input"] = json!([]);
+		aidash_domain::tool::provider_tools::append(&mut body, &[pinned]);
+		let mut changed = body.clone();
+		let key = if matches!(kind, "openrouter:advisor" | "openrouter:subagent") {
+			"max_completion_tokens"
+		} else {
+			"max_results"
+		};
+		changed["tools"][0]["parameters"][key] = json!(1);
+		let before = f.provider.calls.load(Ordering::SeqCst);
+		assert_eq!(
+			f.request(&claims, "POST", "/api/v1/responses", changed)
+				.await
+				.status(),
+			403
+		);
+		assert_eq!(f.provider.calls.load(Ordering::SeqCst), before);
+		assert_eq!(
+			f.request(&claims, "POST", "/api/v1/responses", body)
+				.await
+				.status(),
+			200
+		);
+	}
 }
 
 #[tokio::test]

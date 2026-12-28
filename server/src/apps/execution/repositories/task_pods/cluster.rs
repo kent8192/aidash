@@ -132,3 +132,17 @@ pub(crate) fn refusal(free: Option<u64>, needed: u64) -> Option<String> {
 		)
 	})
 }
+
+#[cfg(test)]
+mod tests {
+	#[test]
+	fn refuses_only_what_the_cluster_cannot_hold() {
+		assert!(super::refusal(None, 20 << 30).is_none());
+		assert!(super::refusal(Some(30 << 30), 20 << 30).is_none());
+		assert!(
+			super::refusal(Some(14 << 30), 20 << 30)
+				.unwrap()
+				.contains("14.0 GiB")
+		);
+	}
+}

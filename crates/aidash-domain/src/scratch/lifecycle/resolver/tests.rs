@@ -308,6 +308,36 @@ fn growth_and_copy_progress_independently_then_recovery_checks_the_copy() {
 }
 
 #[test]
+fn warm_start_then_retirement() {
+	// Initial server insert_warm record. All subsequent changes go through Pod.
+	let warm = Pod {
+		state: PodState::Provisioning,
+		..Pod::new(Uuid::nil(), None)
+	};
+	let (pooled, _, _) = warm.next_warm(Some((Some(FIRST), &started(true))), NOW);
+	assert!(matches!(
+		pooled.activity(),
+		PodActivity::Suspended(R::PooledIdle {
+			generation: FIRST,
+			lease_expires_at: Some(_)
+		})
+	));
+	let (draining, _) = pooled.retire();
+	assert!(matches!(
+		draining.wait_resolver(),
+		Some(R::RunnerTermination { .. })
+	));
+	let (stopped, _, _) = draining.next_warm(
+		Some((
+			Some(FIRST),
+			&Seen::TerminationConfirmed { uid: "pod".into() },
+		)),
+		NOW,
+	);
+	assert_eq!(stopped.activity(), PodActivity::Quiet);
+}
+
+#[test]
 fn hold_requires_a_sample_and_unanswered_copy_is_reissued_on_tick() {
 	let mut slot = placed(true);
 	apply(

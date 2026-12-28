@@ -33,3 +33,20 @@ test("any other label asks, like the server", () => {
   );
   assert.equal(toolReplay(tool({ transport: "http" })), "unsafe");
 });
+
+test("definitions that are not Tenant HTTP or MCP tools declare nothing", () => {
+  assert.equal(toolReplay(tool({ transport: "agent", node_id: "n" })), null);
+  assert.equal(
+    toolReplay(tool({ transport: "native", operation: "echo" })),
+    null,
+  );
+  assert.equal(
+    toolReplay({
+      kind: "model",
+      config: { transport: { transport: "http", replay: "read_only" } },
+    }),
+    null,
+  );
+  for (const config of [null, "tool", {}, { transport: "http" }])
+    assert.equal(toolReplay({ kind: "tool", config }), null);
+});

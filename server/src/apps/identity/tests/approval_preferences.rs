@@ -24,6 +24,8 @@ const TENANT: &str = "alpha";
 const PREFERENCES: &str = "/api/tenants/alpha/approval-preferences/mine";
 const RULES: &str = "/api/tenants/alpha/approval-rules/mine";
 const DECIDER: &str = "/api/tenants/alpha/approval-decider";
+/// The built-in approval Decider every Tenant Registry holds.
+const BUILT_IN: &str = "aidash.approval-decider";
 /// The tool call a member's rule names.
 const TOOL: &str = "tool:crm#invoke";
 
@@ -707,6 +709,136 @@ async fn rules_are_the_owners_and_report_their_ceiling(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn an_every_allow_rule_is_effective_on_the_real_targets_the_policy_names(
+	#[future(awt)]
+	#[from(approval_application)]
+	application: common::ApplicationFixture,
+) {
+	// Arrange: members may approve only the real tool `crm`, not the
+	// representative id a wildcard rule used to be judged on alone.
+	let fixture = Fixture::new(application);
+	let people = people(&fixture).await;
+	amend(&fixture.f, |bundle| {
+		let approval = bundle["policies"]
+			.as_array_mut()
+			.unwrap()
+			.iter_mut()
+			.find(|policy| policy["id"] == "members-tool-call-approval")
+			.expect("members approve their tool calls");
+		approval["resources"]["ids"] = json!(["crm"]);
+	})
+	.await;
+
+	// Act
+	let created = send(
+		&fixture,
+		Person::Member,
+		&people.member,
+		"POST",
+		RULES,
+		json!({"kind": "tool_call", "target": "every", "effect": "allow"}),
+	)
+	.await;
+
+	// Assert: the rule applies to `crm`, so it is not reported disabled.
+	let body = json_body(&created);
+	assert_eq!(created.status(), 201, "{body}");
+	assert_eq!(body["effective"], true, "{body}");
+	fixture.cleanup().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_generation_allow_rule_never_takes_effect(
+	#[future(awt)]
+	#[from(approval_application)]
+	application: common::ApplicationFixture,
+) {
+	// Arrange: a Generation Policy and a member who may approve generation
+	// requests but not the definition it would generate.
+	let fixture = Fixture::new(application);
+	let people = people(&fixture).await;
+	let template = json!({
+		"id": "generated",
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "Generated"},
+		"description": {"en": "Generated from a policy"}
+	});
+	execute(
+		&fixture.f,
+		Query::insert()
+			.into_table(Alias::new("generation_policies"))
+			.columns(["tenant", "id", "revision", "spec"].map(Alias::new))
+			.from_subquery(
+				Query::select()
+					.expr(Expr::val(TENANT))
+					.expr(Expr::val("gen"))
+					.expr(Expr::val(1i64))
+					.expr(Expr::val(json!({"template": template})))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.await;
+	amend(&fixture.f, |bundle| {
+		bundle["policies"].as_array_mut().unwrap().push(policy(
+			"member-generation",
+			"allow",
+			json!({"ids": ["member"]}),
+			"generation.approve",
+			"generation",
+		));
+	})
+	.await;
+
+	// Act
+	let created = send(
+		&fixture,
+		Person::Member,
+		&people.member,
+		"POST",
+		RULES,
+		json!({"kind": "generation", "target": {"exact": "gen"}, "effect": "allow"}),
+	)
+	.await;
+
+	// Assert: generation admission also requires `catalog.approve` on the
+	// generated definition, so the rule does not yet take effect.
+	let body = json_body(&created);
+	assert_eq!(created.status(), 201, "{body}");
+	assert_eq!(body["effective"], false, "{body}");
+
+	// Even with catalog approval on that definition, an allow rule never
+	// approves a generated definition: a person makes that Catalog Approval
+	// (#1012, ADR 0143).
+	amend(&fixture.f, |bundle| {
+		bundle["policies"].as_array_mut().unwrap().push(policy(
+			"member-catalog",
+			"allow",
+			json!({"ids": ["member"]}),
+			"catalog.approve",
+			"registry",
+		));
+	})
+	.await;
+	let listed = json_body(
+		&send(
+			&fixture,
+			Person::Member,
+			&people.member,
+			"GET",
+			RULES,
+			Value::Null,
+		)
+		.await,
+	);
+	assert_eq!(listed["rules"][0]["effective"], false, "{listed}");
+	fixture.cleanup().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn subject_credentials_and_deployment_administrators_never_reach_them(
 	#[future(awt)]
 	#[from(approval_application)]
@@ -1139,6 +1271,45 @@ async fn a_thread_mode_is_the_callers_own_and_needs_read_access_to_the_thread(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn auto_is_offered_whenever_the_policy_names_it(
+	#[future(awt)]
+	#[from(approval_application)]
+	application: common::ApplicationFixture,
+) {
+	// Arrange
+	let fixture = Fixture::new(application);
+	let people = people(&fixture).await;
+	let read = async || {
+		let response = send(
+			&fixture,
+			Person::Member,
+			&people.member,
+			"GET",
+			PREFERENCES,
+			Value::Null,
+		)
+		.await;
+		assert_eq!(response.status(), 200);
+		json_body(&response)
+	};
+
+	// Act + Assert: Aidash's built-in judge needs no Catalog Approval
+	// (decision 46), so the policy alone offers Auto.
+	let body = read().await;
+	assert!(allowed(&body, "auto"), "{body}");
+	assert_eq!(reason(&body, "auto"), Value::Null);
+
+	// Bypass is the member's to choose once the policy names it, and takes
+	// effect after the person accepts its risk.
+	allow_bypass(&fixture.f).await;
+	let body = read().await;
+	assert!(allowed(&body, "bypass"));
+	assert_eq!(reason(&body, "bypass"), "not_accepted");
+	fixture.cleanup().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn auto_availability_follows_access_to_the_selected_node(
 	#[future(awt)]
 	#[from(approval_application)]
@@ -1209,5 +1380,54 @@ async fn auto_availability_follows_access_to_the_selected_node(
 		assert_eq!(denied.status(), 403, "{:?}", json_body(&denied));
 	}
 	check(&sibling).await;
+	fixture.cleanup().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_member_reads_the_built_in_approval_judge(
+	#[future(awt)]
+	#[from(approval_application)]
+	application: common::ApplicationFixture,
+) {
+	// Arrange
+	let fixture = Fixture::new(application);
+	let people = people(&fixture).await;
+	let read = async |person: Person, context: &str| {
+		send(&fixture, person, context, "GET", DECIDER, Value::Null).await
+	};
+
+	// Act
+	let fresh = read(Person::Member, &people.member).await;
+
+	// Assert: Auto approval always uses Aidash's built-in judge, which is not
+	// a Registry entry and needs no Catalog Approval (decision 46).
+	let body = json_body(&fresh);
+	assert_eq!(fresh.status(), 200, "{body}");
+	assert_eq!(fresh.headers()["cache-control"], "no-store");
+	assert_eq!(body["decider"], json!({"id": BUILT_IN, "version": "1.0.0"}));
+	assert_eq!(body["built_in"], true);
+	assert_eq!(body["registered"], false, "{body}");
+	assert_eq!(body["approved"], true);
+	assert_eq!(body["revision"], 0);
+	let other = read(Person::Other, &people.other).await;
+	assert_eq!(other.status(), 200);
+	assert_eq!(json_body(&other), body);
+
+	// Nobody can name another Decider: the write route is gone.
+	let put = send(
+		&fixture,
+		Person::Owner,
+		&people.owner,
+		"PUT",
+		DECIDER,
+		json!({"expected_revision": 0, "decider": null}),
+	)
+	.await;
+	assert!(
+		matches!(put.status().as_u16(), 404 | 405),
+		"{}",
+		put.status()
+	);
 	fixture.cleanup().await;
 }

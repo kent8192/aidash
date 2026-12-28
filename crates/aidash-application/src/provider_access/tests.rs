@@ -31,11 +31,46 @@ async fn private_address_literals_are_refused_without_a_permission(#[case] endpo
 }
 
 #[tokio::test]
+async fn a_permitted_private_origin_connects_directly() {
+	let access = resolve(
+		&permitting(&["http://127.0.0.1:11434"]),
+		"http://127.0.0.1:11434/v1",
+	)
+	.await
+	.unwrap();
+	assert_eq!(access.endpoint, "http://127.0.0.1:11434/v1");
+	assert_eq!(access.keyless, Some(Destination::Permitted));
+}
+
+#[tokio::test]
 async fn host_names_are_left_to_the_public_only_resolver() {
 	let access = resolve(&KeylessAccess::default(), "http://localhost:11434/v1")
 		.await
 		.unwrap();
 	assert_eq!(access.keyless, Some(Destination::PublicOnly));
+}
+
+#[tokio::test]
+async fn keyless_access_still_refuses_tenant_sources() {
+	assert!(matches!(
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				permitting(&["http://127.0.0.1:11434"])
+					.resolve(
+						outside,
+						&Context::default(),
+						"http://127.0.0.1:11434/v1",
+						&Source::Tenant {
+							provider: "openrouter".into(),
+						},
+					)
+					.await
+			}
+		))
+		.await,
+		Err(Error::Invalid(_))
+	));
 }
 
 #[tokio::test]

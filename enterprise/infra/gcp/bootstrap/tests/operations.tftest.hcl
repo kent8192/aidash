@@ -44,6 +44,32 @@ run "initial_bootstrap_does_not_start_operational_services" {
     error_message = "Initial bootstrap must not depend on a cluster, create backups/alerts, or produce a deployment config by default."
   }
 }
+run "complete_nonproduction_configuration" {
+  command   = apply
+  state_key = "nonproduction-configuration"
+  variables {
+    preview_tls_secret_id = "aidash-preview-wildcard-tls"
+    delivery_configuration = {
+      cloudflare_zone_id    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      release_app_bot_login = "aidash-release[bot]"
+      preview_tls_secret    = "aidash-preview-wildcard-tls"
+    }
+  }
+  assert {
+    condition = (
+      output.delivery_configuration.deployment_tier == "nonproduction" &&
+      output.delivery_configuration.state_bucket == "aidash-fixture-state" &&
+      output.delivery_configuration.notification_bucket == "aidash-fixture-notifications" &&
+      output.delivery_configuration.automation_branch == "develop/0.1.0" &&
+      output.delivery_configuration.trusted_branch == "main" &&
+      output.delivery_configuration.preview_tls_secret == "aidash-preview-wildcard-tls" &&
+      !output.delivery_configuration.release_flow_enabled &&
+      !output.delivery_configuration.gke_backup_enabled &&
+      output.delivery_configuration.node_count == tomap({ develop = 1, test = 1, pr = 1 })
+    )
+    error_message = "Generated nonproduction configuration must include exact identities, buckets and trusted flow inputs without enabling delivery."
+  }
+}
 run "production_backup_and_monitoring_are_scoped" {
   command   = apply
   state_key = "production-operations"
@@ -174,7 +200,22 @@ run "backup_requires_existing_enabled_agent" {
   }
   expect_failures = [google_gke_backup_backup_plan.production[0], google_gke_backup_backup_plan.pre_update[0]]
 }
-
+run "nonproduction_cannot_enable_production_operations" {
+  command = plan
+  variables {
+    production_backup_enabled     = true
+    production_monitoring_enabled = true
+  }
+  expect_failures = [var.production_backup_enabled, var.production_monitoring_enabled]
+}
+run "delete_lock_cannot_outlive_backup_retention" {
+  command = plan
+  variables {
+    production_backup_retain_days      = 7
+    production_backup_delete_lock_days = 8
+  }
+  expect_failures = [var.production_backup_delete_lock_days]
+}
 run "pre_update_delete_lock_cannot_outlive_retention" {
   command = plan
   variables {
@@ -182,6 +223,16 @@ run "pre_update_delete_lock_cannot_outlive_retention" {
     production_pre_update_backup_delete_lock_days = 3
   }
   expect_failures = [var.production_pre_update_backup_delete_lock_days]
+}
+run "delivery_cannot_publish_missing_preview_tls_secret" {
+  command = plan
+  variables {
+    delivery_configuration = {
+      cloudflare_zone_id    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      release_app_bot_login = "aidash-release[bot]"
+    }
+  }
+  expect_failures = [var.delivery_configuration]
 }
 
 run "production_agent_preparation_precedes_cluster_and_backup_plan" {
@@ -197,4 +248,9 @@ run "production_agent_preparation_precedes_cluster_and_backup_plan" {
     condition     = contains(keys(google_project_service.production_operations), "gkebackup.googleapis.com") && output.operations_configuration.gke_backup_enabled && length(data.google_container_cluster.production_operations) == 0 && length(google_gke_backup_backup_plan.production) == 0
     error_message = "Agent preparation must enable the API and transport flag without querying a missing cluster or creating a backup plan."
   }
+}
+run "nonproduction_cannot_prepare_production_backup_agent" {
+  command = plan
+  variables { production_backup_agent_enabled = true }
+  expect_failures = [var.production_backup_agent_enabled]
 }

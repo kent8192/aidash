@@ -1081,4 +1081,16 @@ mod tests {
 		assert!(valid_challenge(&digest));
 		assert!(!valid_challenge("short"));
 	}
+
+	#[rstest]
+	fn resource_urls_name_the_mcp_entrance() {
+		assert_eq!(
+			resource("https://aidash.example"),
+			"https://aidash.example/mcp"
+		);
+		assert_eq!(
+			resource_metadata("https://aidash.example"),
+			"https://aidash.example/.well-known/oauth-protected-resource/mcp"
+		);
+	}
 }

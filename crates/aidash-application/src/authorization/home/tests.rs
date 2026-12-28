@@ -707,6 +707,30 @@ async fn cancellation_fences_delivered_messages_and_task_revision_after_receiver
 }
 #[rstest]
 #[tokio::test]
+async fn resume_rechecks_semantic_authority_before_receiver_control() {
+	let repository = Repository::default();
+	repository.state.lock().unwrap().semantic = true;
+	crate::OutsideTx::test_root(async |outside| {
+		control(
+			outside,
+			&repository,
+			task().id,
+			Uuid::from_u128(4),
+			RemoteExecutionControl::Resume,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let calls = repository.calls();
+	let reset = calls.iter().position(|c| c == "resume_semantic").unwrap();
+	let rpc = calls.iter().position(|c| c.ends_with("/control")).unwrap();
+	assert!(reset < rpc);
+	assert_eq!(calls[reset + 1], "commit");
+	assert!(calls.contains(&"task.read".into()));
+}
+#[rstest]
+#[tokio::test]
 async fn changed_initial_task_binding_blocks_receiver_activation() {
 	let repository = Repository::default();
 	repository.state.lock().unwrap().binding_changed = true;
@@ -776,6 +800,38 @@ async fn an_unanswered_admission_tells_the_tool_outcome_is_uncertain_while_manag
 }
 
 #[rstest]
+#[case::before_effect(false)]
+#[case::after_effect(true)]
+#[tokio::test]
+async fn node_unreachable_during_admission_stays_an_outage_wait_for_reconciliation(
+	#[case] after_effect: bool,
+) {
+	let task_id = task().id;
+	let repository = Repository::default();
+	repository.state.lock().unwrap().rpc_error = Some((
+		"/scoped/execution/admissions",
+		Error::NodeUnreachable {
+			node: "aidash://target/node".into(),
+			after_effect,
+		},
+	));
+	let result = crate::OutsideTx::test_root(async |outside| {
+		activate_as(outside, &repository, task_id, Uuid::from_u128(4), true).await
+	})
+	.await;
+	assert!(
+		matches!(
+			&result,
+			Err(Error::NodeUnreachable {
+				node,
+				after_effect: observed,
+			}) if node == "aidash://target/node" && *observed == after_effect
+		),
+		"{result:?}"
+	);
+}
+
+#[rstest]
 #[case::not_found(Error::NotFound("the target Node did not find it".into()))]
 #[case::denied(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))]
 #[case::unauthorized(Error::Unauthorized)]
@@ -808,6 +864,27 @@ async fn a_refused_activation_after_admission_tells_the_tool_the_delegation_may_
 }
 
 #[rstest]
+#[case::policy(Refusal::PolicyAsk)]
+#[case::node_use(Refusal::NodeUseAsk)]
+#[tokio::test]
+async fn an_ask_after_admission_stays_an_authority_pause_for_the_tool(#[case] ask: Refusal) {
+	// Arrange: a person on the target Node can lift an ask, so ADR 0109 keeps it a pause.
+	let repository = Repository::default();
+	repository.state.lock().unwrap().rpc_error =
+		Some((ACTIVATE, Error::RemoteExecutionRefused(ask.clone())));
+	// Act
+	let result = crate::OutsideTx::test_root(async |outside| {
+		activate_as(outside, &repository, task().id, Uuid::from_u128(4), true).await
+	})
+	.await;
+	// Assert
+	assert!(
+		matches!(&result, Err(Error::RemoteExecutionRefused(reason)) if reason == &ask),
+		"{result:?}"
+	);
+}
+
+#[rstest]
 #[tokio::test]
 async fn a_denial_after_admission_names_the_targets_reason_to_the_tool() {
 	let repository = Repository::default();
@@ -830,6 +907,52 @@ async fn a_denial_after_admission_names_the_targets_reason_to_the_tool() {
 							&& words.contains("no Catalog Approval")
 				)
 		),
+		"{result:?}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn activation_reply_loss_never_claims_the_target_did_not_activate() {
+	let repository = Repository::default();
+	repository.state.lock().unwrap().rpc_error = Some((
+		ACTIVATE,
+		Error::upstream(
+			crate::upstream::Service::Federation,
+			"call receiver",
+			"remote execution authority unavailable",
+		),
+	));
+	let result = crate::OutsideTx::test_root(async |outside| {
+		activate_as(outside, &repository, task().id, Uuid::from_u128(4), true).await
+	})
+	.await;
+	assert!(
+		matches!(
+			&result,
+			Err(error)
+				if matches!(
+					refusal(error),
+					TaskRefusal::DelegationUnrecorded { words, .. }
+						if words == "the target Node admitted the task, and this Node could not confirm whether it activated it"
+							&& !words.contains("did not activate it")
+				)
+		),
+		"{result:?}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_pending_transaction_after_admission_keeps_its_retry_path() {
+	let repository = Repository::default();
+	repository.state.lock().unwrap().rpc_error = Some((ACTIVATE, Error::TransactionPending));
+	let result = crate::OutsideTx::test_root(async |outside| {
+		activate_as(outside, &repository, task().id, Uuid::from_u128(4), true).await
+	})
+	.await;
+	assert!(
+		matches!(result, Err(Error::TransactionPending)),
 		"{result:?}"
 	);
 }
@@ -869,6 +992,24 @@ async fn a_conflict_after_admission_still_fails_the_tools_run() {
 }
 
 #[rstest]
+#[case::not_found(Error::NotFound("the target Node did not find it".into()))]
+#[case::denied(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))]
+#[tokio::test]
+async fn the_management_endpoint_keeps_the_error_of_a_refused_activation(#[case] error: Error) {
+	// Arrange
+	let repository = Repository::default();
+	let expected = format!("{error:?}");
+	repository.state.lock().unwrap().rpc_error = Some((ACTIVATE, error));
+	// Act
+	let result = crate::OutsideTx::test_root(async |outside| {
+		activate(outside, &repository, task().id, Uuid::from_u128(4)).await
+	})
+	.await;
+	// Assert: a person is told what the target Node said, with no claim about a partial effect.
+	assert_eq!(format!("{:?}", result.unwrap_err()), expected);
+}
+
+#[rstest]
 #[tokio::test]
 async fn delegating_a_task_the_caller_cannot_read_says_it_is_not_found_or_not_visible() {
 	// Arrange
@@ -894,6 +1035,39 @@ async fn delegating_a_task_the_caller_cannot_read_says_it_is_not_found_or_not_vi
 	// Assert
 	assert!(
 		matches!(&result, Err(error) if *refusal(error) == TaskRefusal::NotVisible),
+		"{result:?}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_person_delegating_a_task_they_cannot_read_gets_the_plain_refusal() {
+	// Arrange
+	let repository = Repository::default();
+	repository.state.lock().unwrap().denied = Some("task.read");
+	let agent = EntityRef {
+		id: "agent".into(),
+		version: "1".into(),
+	};
+	// Act
+	let result = crate::OutsideTx::test_root(async |outside| {
+		delegate(
+			outside,
+			&repository,
+			task().id,
+			"aidash://receiver",
+			&agent,
+			false,
+		)
+		.await
+	})
+	.await;
+	// Assert: the API answers as it does for any read it refuses, in no Run's words.
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		),
 		"{result:?}"
 	);
 }
@@ -1151,6 +1325,39 @@ async fn unrelated_admission_is_rejected_before_creating_home_binding(#[case] fi
 	assert!(!repository.calls().contains(&"description".into()));
 }
 #[rstest]
+#[tokio::test]
+async fn follow_up_creates_independent_intent_with_durable_audit_key() {
+	let repository = Repository::default();
+	follow_up(
+		&repository,
+		task().id,
+		Uuid::from_u128(4),
+		FollowUpInput {
+			id: Uuid::from_u128(6),
+			title: "fresh title".into(),
+			description: "fresh intent".into(),
+			requirements: Default::default(),
+		},
+	)
+	.await
+	.unwrap();
+	let state = repository.state.lock().unwrap();
+	let (input, subject, key) = state.created.as_ref().unwrap();
+	assert_eq!(input.title, "fresh title");
+	assert_eq!(input.description, "fresh intent");
+	assert_eq!(input.dependencies, Vec::<Uuid>::new());
+	assert_eq!(input.parent_id, None);
+	assert_eq!(subject, "requester");
+	assert_eq!(
+		key,
+		&format!(
+			"remote-follow-up:{}:{}",
+			Uuid::from_u128(4),
+			Uuid::from_u128(6)
+		)
+	);
+}
+#[rstest]
 #[tokio::test(start_paused = true)]
 async fn status_fanout_is_bounded_and_preserves_grant_order() {
 	// The repository returns more than one page so an unbounded fan-out fails.
@@ -1179,6 +1386,75 @@ async fn status_fanout_is_bounded_and_preserves_grant_order() {
 	assert!(statuses.iter().all(|s| s.unavailable));
 	assert_eq!(repository.state.lock().unwrap().max_rpcs, EXPECTED_PEAK);
 	assert_eq!(repository.state.lock().unwrap().rpcs, 0);
+}
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn slow_peer_status_preserves_home_owned_human_continuations() {
+	let repository = Repository::default();
+	let request = aidash_domain::HumanRequest {
+		id: Uuid::from_u128(8),
+		run_id: Uuid::from_u128(5),
+		thread_id: task().thread_id,
+		kind: "APPROVAL_REQUIRED".into(),
+		prompt: "Approve the saved effect".into(),
+		response: None,
+		answered_by: None,
+		answer_by: None,
+		created_at: Utc.timestamp_opt(1, 0).unwrap(),
+	};
+	{
+		let mut state = repository.state.lock().unwrap();
+		state.delay_status = true;
+		state.human_requests = vec![request.clone()];
+	}
+	let start = tokio::time::Instant::now();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
+	assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
+	assert!(statuses[0].unavailable);
+	assert_eq!(statuses[0].human_requests.len(), 1);
+	assert_eq!(statuses[0].human_requests[0].id, request.id);
+	assert!(statuses[0].human_requests[0].response.is_none());
+	let calls = repository.calls();
+	assert!(
+		calls
+			.iter()
+			.position(|call| call == "human_requests")
+			.unwrap() < calls
+			.iter()
+			.position(|call| call == "rpc:/scoped/execution/status")
+			.unwrap()
+	);
+	assert_eq!(repository.state.lock().unwrap().scopes, 0);
+}
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn authority_recheck_uses_the_same_status_deadline() {
+	let repository = Repository::default();
+	{
+		let mut state = repository.state.lock().unwrap();
+		state.semantic = true;
+		state.delay_recheck = true;
+	}
+	let start = tokio::time::Instant::now();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
+	assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
+	assert!(statuses[0].unavailable);
+	assert_eq!(statuses[0].semantic.reason, Some(Failure::Unavailable));
+	assert_eq!(repository.state.lock().unwrap().scopes, 0);
 }
 #[rstest]
 #[case::wrong_admission(true, false, false)]
@@ -1233,6 +1509,55 @@ async fn ended_grant_cleanup_failure_is_isolated(
 	}
 }
 
+/// A cancelled or finished remote Run keeps its semantic cause visible but
+/// offers no recovery action, matching the local management view.
+#[rstest]
+#[case::cancelled(
+	RemoteExecutionPhase::Waiting,
+	RemoteExecutionControlState::Cancelled,
+	false
+)]
+#[case::finished(
+	RemoteExecutionPhase::Failed,
+	RemoteExecutionControlState::Inactive,
+	false
+)]
+#[case::paused(
+	RemoteExecutionPhase::Waiting,
+	RemoteExecutionControlState::Paused,
+	true
+)]
+#[tokio::test]
+async fn terminal_remote_run_reports_its_cause_without_recovery(
+	#[case] phase: RemoteExecutionPhase,
+	#[case] control: RemoteExecutionControlState,
+	#[case] recoverable: bool,
+) {
+	// Arrange
+	let repository = Repository::default();
+	{
+		let mut state = repository.state.lock().unwrap();
+		state.semantic = true;
+		let mut reply = activation();
+		reply["phase"] = json!(phase);
+		reply["control"] = json!(control);
+		reply["semantic_reason"] = json!(Failure::Unavailable);
+		state.replies = vec![reply];
+	}
+
+	// Act
+	let repository = Arc::new(repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repository, task().id).await,
+	))
+	.await
+	.unwrap();
+
+	// Assert
+	assert_eq!(statuses[0].semantic.reason, Some(Failure::Unavailable));
+	assert_eq!(statuses[0].semantic.recovery.is_some(), recoverable);
+}
 /// A paused remote Run claims no retry, so a retry the Home still holds for its
 /// semantic operation is not reported as scheduled, like a paused local Run.
 #[rstest]
@@ -1311,6 +1636,167 @@ async fn deployment_administrator_cannot_create_subject_remote_work() {
 
 mod source_grants;
 
+fn declined_reply() -> Value {
+	json!({"activation":activation(),"tool":"task_delegate","kind":"policy"})
+}
+#[rstest]
+#[case::single_call(false)]
+#[case::rest_of_run(true)]
+#[tokio::test]
+async fn the_requester_declines_under_what_resuming_needs_and_the_home_names_them(
+	#[case] rest_of_run: bool,
+) {
+	let repository = Repository::default();
+	repository.state.lock().unwrap().semantic = true;
+	repository.state.lock().unwrap().replies = vec![declined_reply()];
+	crate::OutsideTx::test_root(async |outside| {
+		decline_call(
+			outside,
+			&repository,
+			task().id,
+			Uuid::from_u128(4),
+			"run:7:0",
+			rest_of_run,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let calls = repository.calls();
+	// The same checks as resuming: the requester's `task.delegate`, then `run.control`.
+	assert!(calls.contains(&"task.delegate".into()));
+	assert!(calls.contains(&"run.control".into()));
+	assert!(!calls.contains(&"run.decline_call".into()));
+	let reset = calls.iter().position(|c| c == "resume_semantic").unwrap();
+	let rpc = calls
+		.iter()
+		.position(|c| c.ends_with("/declined-calls"))
+		.unwrap();
+	assert!(reset < rpc);
+	assert_eq!(
+		calls
+			.iter()
+			.filter(|c| c.as_str() == "call_declined")
+			.count(),
+		1
+	);
+	let state = repository.state.lock().unwrap();
+	let request = &state
+		.requests
+		.iter()
+		.find(|(path, _)| path.ends_with("/declined-calls"))
+		.unwrap()
+		.1;
+	assert_eq!(
+		request.get("rest_of_run"),
+		rest_of_run.then_some(&json!(true)),
+		"{request}"
+	);
+	let event = &state.declined[0];
+	assert_eq!(event["by"], "requester");
+	assert_eq!(event["tool"], "task_delegate");
+	assert_eq!(event["kind"], "policy");
+	assert_eq!(event["call"], "run:7:0");
+	assert!(event.get("action").is_none());
+}
+#[rstest]
+#[tokio::test]
+async fn someone_else_declines_under_run_decline_call_alone() {
+	let repository = Repository::default();
+	{
+		let mut state = repository.state.lock().unwrap();
+		state.grant_root = Some("other");
+		state.replies = vec![declined_reply()];
+	}
+	crate::OutsideTx::test_root(async |outside| {
+		decline_call(
+			outside,
+			&repository,
+			task().id,
+			Uuid::from_u128(4),
+			"run:7:0",
+			false,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let calls = repository.calls();
+	assert!(calls.contains(&"run.decline_call".into()));
+	// Neither the requester's task authority nor `run.control` stands in for it.
+	assert!(!calls.contains(&"task.delegate".into()));
+	assert!(!calls.contains(&"run.control".into()));
+	assert!(calls.contains(&"task.read".into()));
+}
+#[rstest]
+#[tokio::test]
+async fn a_tool_ask_is_declined_by_a_list_holder_without_the_runs_own_rights() {
+	let repository = Repository::default();
+	{
+		let mut state = repository.state.lock().unwrap();
+		// Neither the requester nor a holder of `run.decline_call`: only the caller's list
+		// permission, checked before this function, stands for the right.
+		state.grant_root = Some("other");
+		state.replies = vec![declined_reply()];
+	}
+	crate::OutsideTx::test_root(async |outside| {
+		decline_tool_ask(
+			outside,
+			&repository,
+			task().id,
+			Uuid::from_u128(4),
+			"run:7:0",
+			"file_read",
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let calls = repository.calls();
+	for held in ["run.decline_call", "run.control", "task.delegate"] {
+		assert!(!calls.contains(&held.into()), "{held}: {calls:?}");
+	}
+	assert!(calls.iter().any(|c| c.ends_with("/declined-calls")));
+	let state = repository.state.lock().unwrap();
+	assert_eq!(state.declined[0]["call"], "run:7:0");
+	assert_eq!(state.declined[0]["tool_ask"], true);
+}
+#[rstest]
+#[tokio::test]
+async fn an_answer_that_allows_the_tool_resumes_the_remote_run_without_the_runs_own_rights() {
+	let repository = Repository::default();
+	{
+		let mut state = repository.state.lock().unwrap();
+		state.grant_root = Some("other");
+		state.replies = vec![activation()];
+	}
+	crate::OutsideTx::test_root(async |outside| {
+		resume_after_tool_answer(
+			outside,
+			&repository,
+			task().id,
+			Uuid::from_u128(4),
+			&aidash_domain::federation::execution::admission::ToolAskTarget {
+				call: "run:7:0".into(),
+				key: "file_read".into(),
+			},
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let calls = repository.calls();
+	assert!(calls.iter().any(|c| c.ends_with("/control")), "{calls:?}");
+	assert!(!calls.contains(&"run.control".into()));
+	let state = repository.state.lock().unwrap();
+	let request = &state
+		.requests
+		.iter()
+		.find(|(path, _)| path.ends_with("/control"))
+		.unwrap()
+		.1;
+	assert_eq!(request["action"], "resume");
+}
 #[rstest]
 #[case::requester_without_run_control(None, "run.control")]
 #[case::requester_without_task_authority(None, "task.delegate")]
@@ -1427,6 +1913,90 @@ async fn holder_authority_rechecks_grant_liveness() {
 			.await
 			.unwrap()
 	);
+}
+
+#[tokio::test]
+async fn a_person_answers_a_sleeping_remote_run_after_its_grants_lifetime() {
+	// The fixture's grant expired long ago; its Task is still running, asleep
+	// on this question, so the answer reaches the Run's question (#1013).
+	let repository = Repository::default();
+	let _ = answer_human(
+		&repository,
+		task().id,
+		Uuid::from_u128(4),
+		Uuid::from_u128(6),
+		json!({"answer":"yes"}),
+	)
+	.await;
+	assert!(repository.calls().contains(&"answer_human".to_owned()));
+	// Once the Task has ended the grant has too, and the question is not open.
+	let repository = Repository::default();
+	repository.state.lock().unwrap().task_status = Some(TaskStatus::Cancelled);
+	let result = answer_human(
+		&repository,
+		task().id,
+		Uuid::from_u128(4),
+		Uuid::from_u128(6),
+		json!({"answer":"yes"}),
+	)
+	.await;
+	assert!(
+		matches!(result, Err(Error::ForbiddenBecause(_))),
+		"{result:?}"
+	);
+	assert!(!repository.calls().contains(&"answer_human".to_owned()));
+}
+
+#[rstest]
+#[tokio::test]
+async fn recompact_rechecks_semantic_authority_forwards_pause_id_and_preserves_exhaustion() {
+	let pause_id = Uuid::from_u128(88);
+	let exhaustion: aidash_domain::context::recovery::SummaryExhaustion =
+		serde_json::from_value(json!({
+			"pause_id": pause_id,
+			"scope": "until_accepted",
+			"used": 8,
+			"limit": 8,
+			"last_reduction_tokens": 900,
+			"needed_tokens": 3100
+		}))
+		.unwrap();
+	let repository = Repository::default();
+	{
+		let mut state = repository.state.lock().unwrap();
+		state.semantic = true;
+		state.replies.push(json!({
+			"grant_id": Uuid::from_u128(4),
+			"admission_id": Uuid::from_u128(5),
+			"run_id": Uuid::from_u128(5),
+			"phase": RemoteExecutionPhase::Thinking,
+			"control": RemoteExecutionControlState::Paused,
+			"error": null,
+			"context_reason": "summary_allowance_exhausted",
+			"summary_exhaustion": exhaustion
+		}));
+	}
+	let activation = crate::OutsideTx::test_root(async |outside| {
+		control(
+			outside,
+			&repository,
+			task().id,
+			Uuid::from_u128(4),
+			RemoteExecutionControl::Recompact { pause_id },
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(activation.summary_exhaustion, Some(exhaustion));
+	let calls = repository.calls();
+	let reset = calls.iter().position(|c| c == "resume_semantic").unwrap();
+	let rpc = calls.iter().position(|c| c.ends_with("/control")).unwrap();
+	assert!(reset < rpc);
+	assert!(calls.contains(&"task.read".into()));
+	let requests = repository.state.lock().unwrap().requests.clone();
+	let (_, body) = requests.last().unwrap();
+	assert_eq!(body["action"], json!({"recompact": {"pause_id": pause_id}}));
 }
 
 #[rstest]

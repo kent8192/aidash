@@ -1469,6 +1469,23 @@ fn the_budget_counts_live_and_retiring_incarnations() {
 	assert_eq!(used.storage_bytes, 4 * (20 << 30));
 }
 
+#[test]
+fn a_smaller_replacement_and_competitor_must_wait_for_a_retiring_incarnation() {
+	let mut lost = reservation_pod("lost", 500, 1 << 30);
+	lost.retiring =
+		reinhardt::db::orm::Json(serde_json::json!([{"generation": 1, "uid": null, "node": null}]));
+	let budget = PodCapacity {
+		cpu_millis: 1000,
+		memory_bytes: 1 << 30,
+		storage_bytes: 40 << 30,
+	};
+	let smaller = reservation(&reservation_pod("running", 250, 512 << 20));
+	assert!(!budget.can_place(occupied(std::slice::from_ref(&lost)), smaller));
+	// The proof that it stopped returns the room.
+	lost.retiring = reinhardt::db::orm::Json(serde_json::json!([]));
+	assert!(budget.can_place(occupied(&[lost]), smaller));
+}
+
 /// The Runner no longer counts an absent volume as wiped: a stored copy of
 /// the Layer may still hold the Thread's files, and a restore would bring
 /// them back. The server decides from the Layer's copies.
@@ -1539,6 +1556,15 @@ async fn insert_released(
 		.await
 		.unwrap();
 	layer
+}
+
+#[test]
+fn backoff_starts_at_ten_seconds_doubles_and_caps_at_five_minutes() {
+	assert_eq!(next_backoff(0), 10_000);
+	assert_eq!(next_backoff(10_000), 20_000);
+	assert_eq!(next_backoff(40_000), 80_000);
+	assert_eq!(next_backoff(200_000), 300_000);
+	assert_eq!(next_backoff(300_000), 300_000);
 }
 
 #[rstest::rstest]
@@ -1669,6 +1695,144 @@ async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
 	assert_eq!(resumed.layer_id, first.layer_id);
 	assert!(resumed.fence.pod_generation > first.fence.pod_generation);
 	assert_eq!(resumed.reservation, Some(reservation));
+	tx.rollback().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn capacity_wait_with_live_preserves_evicted_and_retires_queue_item(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	db.tenant("acme").await;
+	let mut store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://wait-live-kind").unwrap(),
+	)
+	.await
+	.unwrap();
+	let blobs = tempfile::tempdir().unwrap();
+	store.capabilities = store
+		.capabilities
+		.clone()
+		.with_blob_store(std::sync::Arc::new(
+			aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+		));
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let thread = store
+		.create_thread(&scope, "alice", "Live Blocker WaitKind")
+		.await
+		.unwrap();
+	let space = thread.scratch_space_id;
+	let holder = final_completion::running(&store, &scope, thread.id, None).await;
+	let waiter = final_completion::running(&store, &scope, thread.id, None).await;
+	let settings = ExecutionPodSettings {
+		fallback_images: Vec::new(),
+		command_slots: 8,
+		scratch_space_id: space.to_string(),
+		image: format!("host/image@sha256:{}", "a".repeat(64)),
+		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
+		task_reservation: Default::default(),
+		memory_bytes: 2 << 30,
+		capacity_bytes: 20 << 30,
+		docker_enabled: false,
+		tenant_id: Some("acme".into()),
+	};
+
+	test_root(async |outside| ensure_base(outside, &store, "acme", space).await).await;
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let _holder_pod = place(&store, &mut tx, "acme", space, holder.id, &settings)
+		.await
+		.unwrap()
+		.unwrap();
+	crate::apps::execution::repositories::work_queue_signals::mark_work_queue_item(
+		&mut tx, "acme", waiter.id,
+	)
+	.await
+	.unwrap();
+	let mut policy = crate::config::ScratchOperatorPolicy::default();
+	policy.task_pods.capacity_wait_minutes = Some(1);
+	let live_blocked = std::collections::HashSet::from([holder.id]);
+
+	let pending = capacity_wait_with_live(
+		&mut tx,
+		"acme",
+		space,
+		waiter.id,
+		&settings,
+		&policy,
+		PlacementWait::Budget,
+		&live_blocked,
+	)
+	.await
+	.unwrap();
+	assert!(matches!(
+		pending,
+		Error::TaskPodCapacityPending(ref p) if p.reason.contains("live process prevents release")
+	));
+
+	// An Evicted reason holds against a later Budget wait check.
+	waits::record_reported(
+		&mut tx,
+		"acme",
+		waiter.id,
+		waits::WaitKind::Evicted,
+		"The Task's Pod was evicted or ended under memory pressure.",
+	)
+	.await
+	.unwrap();
+	let held = capacity_wait_with_live(
+		&mut tx,
+		"acme",
+		space,
+		waiter.id,
+		&settings,
+		&policy,
+		PlacementWait::Budget,
+		&live_blocked,
+	)
+	.await
+	.unwrap();
+	assert!(matches!(
+		held,
+		Error::TaskPodCapacityPending(ref p) if p.reason.contains("evicted")
+	));
+
+	// Once the deadline expires, a queue item transitions to WaitKind::Returned.
+	crate::database::native::query(
+		&Query::update()
+			.table("execution_task_capacity_waits")
+			.value("since", Utc::now() - chrono::Duration::minutes(2))
+			.and_where(Expr::col("task_id").eq(Expr::value(waiter.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let exhausted = capacity_wait_with_live(
+		&mut tx,
+		"acme",
+		space,
+		waiter.id,
+		&settings,
+		&policy,
+		PlacementWait::Budget,
+		&live_blocked,
+	)
+	.await
+	.unwrap();
+	assert!(matches!(
+		exhausted,
+		Error::Conflict(ref message) if message.contains("TASK_CAPACITY_EXHAUSTED") && message.contains("returns to its Work Queue")
+	));
+	assert!(
+		waits::returned_reason(&mut tx, waiter.id)
+			.await
+			.unwrap()
+			.is_some()
+	);
 	tx.rollback().await.unwrap();
 }
 
@@ -2093,6 +2257,89 @@ async fn staging_claim_renew_uses_post_lock_clock_and_rejects_expired_row_under_
 			&rig.store,
 			&other,
 			Renew,
+			60,
+			std::time::Duration::from_secs(2),
+		)
+		.await
+		.unwrap()
+		.is_some()
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn staging_claim_lock_timeout_bounds_contended_take_renew_and_release(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::scratch::space_base::{StagingAction::*, StagingClaim};
+	let db = database.await;
+	let rig = machines::Rig::new(&db, None).await;
+	let first = StagingClaim {
+		tenant: "acme".into(),
+		space: rig.space,
+		endpoint: "https://runner".into(),
+		digest: Digest::from_bytes([3; 32]),
+		owner: Uuid::new_v4(),
+	};
+	let id = super::staging_claims::claim_id(&first).unwrap();
+	assert!(
+		super::staging_claims::apply_with(
+			&rig.store,
+			&first,
+			Take,
+			60,
+			std::time::Duration::from_secs(2),
+		)
+		.await
+		.unwrap()
+		.is_some()
+	);
+
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+	let mut locker = rig
+		.store
+		.control_pool
+		.begin(&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	// orm-query-exception: test locks a specific claim row via lock_order::scalar_one(LockMode::Update).
+	let mut lock_query = Query::select();
+	lock_query
+		.column(Alias::new("id"))
+		.from(Alias::new("execution_staging_claims"))
+		.and_where(Expr::col("id").eq(Expr::value(id.clone())));
+	let _: String = crate::database::lock_order::scalar_one(
+		&mut *locker,
+		crate::database::lock_order::LockResource::ExecutionStagingClaims,
+		vec![crate::database::lock_order::LockKey::Text(id.clone())],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		lock_query,
+	)
+	.await
+	.unwrap();
+
+	for action in [Take, Renew, Release] {
+		let started = std::time::Instant::now();
+		let res = super::staging_claims::apply_with(
+			&rig.store,
+			&first,
+			action,
+			60,
+			std::time::Duration::from_millis(120),
+		)
+		.await
+		.unwrap();
+		assert!(res.is_none());
+		assert!(started.elapsed() < std::time::Duration::from_secs(2));
+	}
+
+	locker.commit().await.unwrap();
+	assert!(
+		super::staging_claims::apply_with(
+			&rig.store,
+			&first,
+			Release,
 			60,
 			std::time::Duration::from_secs(2),
 		)

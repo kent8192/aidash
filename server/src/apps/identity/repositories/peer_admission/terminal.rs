@@ -465,3 +465,22 @@ pub(crate) async fn sources_in(
 		})
 		.collect()
 }
+
+#[cfg(test)]
+#[test]
+fn legacy_receipts_accept_only_the_original_redacted_projection() {
+	use serde_json::json;
+	let mut saved = json!({"grant_id":Uuid::nil(),"admission_id":Uuid::nil(),"run_id":Uuid::nil(),
+		"phase":"FAILED","control":"ACTIVE","semantic_reason":null,"error":null});
+	assert_eq!(decoded(saved.clone()).unwrap().causes, Default::default());
+	saved["error"] = json!(REMOTE_WAIT_SENTENCE);
+	assert_eq!(
+		decoded(saved.clone()).unwrap().causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::HarnessFailure)
+	);
+	saved["error"] = json!("private");
+	assert!(decoded(saved.clone()).is_err());
+	saved["error"] = Value::Null;
+	saved["causes"] = json!({});
+	assert!(decoded(saved).is_err());
+}

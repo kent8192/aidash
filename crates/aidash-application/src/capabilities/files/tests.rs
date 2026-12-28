@@ -5,8 +5,28 @@ use aidash_domain::ForbiddenReason;
 use aidash_domain::capabilities::faults::{PodCause, RunnerAnswer};
 use aidash_domain::tool::ReceiptRefusal;
 use aidash_domain::{policy::Resource, registry::Entry};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+#[test]
+fn stale_read_finishes_with_an_actionable_refusal() {
+	use crate::ports::capabilities::execution_pod::{ExecutionPodErrorCode, PodOutage};
+	let outage = |code| {
+		Error::Port(Box::new(PodOutage {
+			code,
+			message: "Runner cannot use the placement".into(),
+			may_have_run: true,
+		}))
+	};
+	let err = stale_read(outage(ExecutionPodErrorCode::StaleGeneration));
+	assert!(matches!(err, Error::StaleTaskPodRead));
+	assert!(err.to_string().contains("STALE_TASK_POD_READ"));
+	assert!(err.to_string().contains("published attachment"));
+	assert!(matches!(
+		stale_read(outage(ExecutionPodErrorCode::PodUnavailable)),
+		Error::Port(_)
+	));
+}
 
 async fn invoke(
 	scope: &mut Scope,
@@ -530,6 +550,80 @@ async fn an_offset_inside_a_character_snaps_back_and_never_discloses_corrupted_t
 	.unwrap_err();
 	assert_eq!(error.pod_fault(), Some(&PodFault::ReadBudget));
 }
+#[tokio::test]
+async fn metadata_does_not_open_file_contents() {
+	let (mut scope, area, file) = fixture(b"private");
+	let result = read(
+		&mut scope,
+		&area,
+		selection(&file, Representation::Metadata, None, None),
+	)
+	.await
+	.unwrap();
+	assert_eq!(result["metadata"]["file_id"], json!(file.file_id));
+	assert_eq!(result["digest"], "digest");
+	assert_eq!(result.get("content"), None);
+	assert_eq!(scope.opens, 0);
+}
+#[tokio::test]
+async fn a_changed_manifest_invalidates_search_before_any_file_is_opened() {
+	let (mut scope, area, _) = fixture(b"needle");
+	let hash = aidash_domain::registry::rules::digest(&json!([
+		"needle",
+		SearchMode::Literal,
+		FileScope::Working,
+		Option::<String>::None
+	]));
+	let cursor = Cursor {
+		area: area.id,
+		generation: area.generation,
+		revision: area.revision - 1,
+		query: hash,
+		file: 0,
+		line: 0,
+	};
+	let input = FileSearch {
+		query: "needle".into(),
+		mode: SearchMode::Literal,
+		scope: FileScope::Working,
+		path: None,
+		cursor: Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor).unwrap())),
+		limit: Some(1),
+	};
+	let error = search(&mut scope, &area, input).await.unwrap_err();
+	assert_eq!(error.pod_fault(), Some(&PodFault::StaleCursor));
+	assert_eq!(scope.opens, 0);
+}
+#[tokio::test]
+async fn search_reconnection_resumes_at_the_first_undelivered_match() {
+	let (mut scope, area, _) = fixture(b"needle one\nneedle two\n");
+	let input = FileSearch {
+		query: "needle".into(),
+		mode: SearchMode::Literal,
+		scope: FileScope::Working,
+		path: None,
+		cursor: None,
+		limit: Some(1),
+	};
+	let first = search(&mut scope, &area, input.clone()).await.unwrap();
+	let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+	let second = search(
+		&mut scope,
+		&area,
+		FileSearch {
+			cursor: Some(cursor),
+			..input
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(first["matches"].as_array().unwrap().len(), 1);
+	assert_eq!(first["matches"][0]["location"]["line"], 1);
+	assert_eq!(first["truncated"], true);
+	assert_eq!(second["matches"].as_array().unwrap().len(), 1);
+	assert_eq!(second["matches"][0]["location"]["line"], 2);
+	assert_eq!(second["next_cursor"], Value::Null);
+}
 
 #[rstest::rstest]
 #[case::references("references")]
@@ -649,6 +743,32 @@ async fn a_search_out_of_time_returns_what_it_found_and_how_to_continue() {
 			"c.md"
 		}
 	);
+}
+#[tokio::test]
+async fn one_very_long_line_does_not_stop_a_search_of_everything_else() {
+	let (mut scope, area, _) = fixture(&vec![b'x'; 70_000]);
+	let input = FileSearch {
+		query: "needle".into(),
+		mode: SearchMode::Literal,
+		scope: FileScope::Working,
+		path: None,
+		cursor: None,
+		limit: None,
+	};
+	let found = search(&mut scope, &area, input.clone()).await.unwrap();
+	assert_eq!(found["unavailable"][0]["error"], "SEARCH_LINE_LIMIT");
+	assert_eq!(found["truncated"], false);
+	let selected = search(
+		&mut scope,
+		&area,
+		FileSearch {
+			path: Some("notes.txt".into()),
+			..input
+		},
+	)
+	.await
+	.unwrap_err();
+	assert_eq!(selected.pod_fault(), Some(&PodFault::SearchLineLimit));
 }
 #[tokio::test]
 async fn a_full_page_is_returned_with_a_cursor_when_the_next_file_has_a_very_long_line() {
@@ -1031,6 +1151,35 @@ async fn message_files_are_bounded_snapshots_of_scratch_paths() {
 }
 
 #[tokio::test]
+async fn an_agent_attachment_takes_the_type_of_a_generated_html_file() {
+	let (mut scope, _run, _) = invoke_fixture("file_read", json!({}));
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("index.html", b"abcdefgh");
+	scope.pod = Some(context(runtime));
+
+	let attachments = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			snapshot_message_files(outside, scope.pod.clone().unwrap(), &["index.html".into()])
+				.await
+		},
+	))
+	.await
+	.unwrap();
+
+	assert_eq!(attachments.files[0].0.media_type, "text/html");
+	assert_eq!(
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| { attachments.part(outside, 0, 0).await }
+		))
+		.await
+		.unwrap(),
+		b"abcdefgh"
+	);
+}
+
+#[tokio::test]
 async fn committed_message_replay_never_reopens_a_changed_or_deleted_file() {
 	let (mut scope, run, file) = invoke_fixture("file_read", json!({}));
 	let runtime = Arc::new(Runtime::default());
@@ -1091,6 +1240,22 @@ async fn direct_invocations_reject_inputs_outside_admitted_binding_before_effect
 	assert_eq!(scope.opens, 0);
 	assert!(scope.cache_entry.lock().unwrap().is_none());
 }
+#[tokio::test]
+async fn direct_file_read_applies_the_admitted_limit_when_input_omits_it() {
+	let (mut scope, run, file) = invoke_fixture("file_read", json!({"limits":{"max_bytes":3}}));
+	let result = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"file_id":file.file_id,"representation":"text","expected_digest":file.digest}),
+		"request",
+	)
+	.await
+	.unwrap();
+	assert_eq!(result.result["content"], "abc");
+	assert_eq!(result.result["next_offset"], 3);
+	assert_eq!(scope.opens, 1);
+}
 
 #[rstest::rstest]
 #[case::read("file_read")]
@@ -1111,6 +1276,20 @@ async fn area_state_does_not_gate_reference_reads(#[case] operation: &str) {
 		assert_eq!(result.status, "completed");
 	}
 	assert_eq!(scope.opens, 2);
+}
+
+#[tokio::test]
+async fn reference_reads_reject_old_area_selectors() {
+	let (mut scope, run, file) = invoke_fixture("file_read", json!({}));
+	for field in ["thread_id", "area_id"] {
+		let mut input = json!({"file_id":file.file_id,"representation":"text"});
+		input[field] = json!(Uuid::new_v4());
+		assert!(matches!(
+			invoke(&mut scope, &run, "file_read", input, "request").await,
+			Err(error) if matches!(error.pod_fault(), Some(PodFault::InputUnreadable { .. }))
+		));
+	}
+	assert_eq!(scope.opens, 0);
 }
 
 #[rstest::rstest]
@@ -1151,6 +1330,49 @@ async fn direct_invocations_recheck_the_bound_definition_before_any_effect(
 	}
 	assert_eq!(scope.opens, 0);
 	assert!(scope.cache_entry.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn polling_preserves_the_runner_error_message_in_the_tool_result() {
+	let (mut scope, run, _) = invoke_fixture("shell_poll", json!({}));
+	scope.area.as_mut().unwrap().state = "running".into();
+	scope.control_result = Some(json!({"status":"uncertain","error":{
+		"code":"OUTPUT_LOST","message":"File changes were not saved."}}));
+	let response = invoke(
+		&mut scope,
+		&run,
+		"shell_poll",
+		json!({"operation_id":Uuid::new_v4()}),
+		"poll",
+	)
+	.await
+	.unwrap();
+	assert_eq!(response.status, "uncertain");
+	assert_eq!(
+		response.result["error"]["message"],
+		"File changes were not saved."
+	);
+}
+
+#[test]
+fn a_working_area_read_in_the_new_schema_reaches_the_strict_legacy_shape() {
+	let file = Uuid::new_v4();
+	let read = legacy_input(
+		"file_read",
+		json!({"file_id": file, "path": null, "area_id": null}),
+	);
+	let parsed: aidash_domain::capabilities::files::FileRead =
+		serde_json::from_value(read).unwrap();
+	assert_eq!(parsed.file_id, file);
+	assert!(matches!(
+		parsed.representation,
+		aidash_domain::capabilities::files::Representation::Text
+	));
+	let search = legacy_input(
+		"file_search",
+		json!({"query": "x", "mode": "literal", "scope": "working", "glob": null}),
+	);
+	serde_json::from_value::<aidash_domain::capabilities::files::FileSearch>(search).unwrap();
 }
 
 fn reference_document(path: &str, text: &str) -> FileEntry {
@@ -1199,6 +1421,23 @@ async fn a_reference_document_is_read_in_ranges_by_its_file_id() {
 	assert!(
 		matches!(&unknown, Err(error) if error.pod_fault() == Some(&PodFault::FileUnavailable)),
 		"{unknown:?}"
+	);
+}
+
+#[tokio::test]
+async fn a_reference_file_id_is_not_a_reference_document() {
+	let (mut scope, run, file) = invoke_fixture("file_read", json!({}));
+	let result = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"scope":"reference_documents","file_id":file.file_id,"representation":"text"}),
+		"request",
+	)
+	.await;
+	assert!(
+		matches!(&result, Err(error) if error.pod_fault() == Some(&PodFault::FileUnavailable)),
+		"{result:?}"
 	);
 }
 
@@ -1723,6 +1962,46 @@ async fn a_dispatch_that_finds_a_recorded_volume_counts_the_patch_as_sent() {
 	);
 }
 
+/// The retry names the volume the patch was first sent to, not the one the
+/// Scratch Space holds now, so the Runner can refuse it (#2188).
+#[tokio::test]
+async fn a_retried_patch_names_the_volume_it_was_sent_to() {
+	let runtime = Arc::new(Runtime::default());
+	*runtime.patch_refusal.lock().unwrap() = Some("layer_gone");
+	let (mut scope, run, _) = invoke_fixture("apply_patch", json!({}));
+	scope.pod = Some(context(runtime.clone()));
+	let key = Uuid::new_v4();
+	let patch = "*** Begin Patch\n*** Add File: a.txt\n+changed\n*** End Patch";
+	let digest = aidash_domain::registry::rules::digest(&json!(["scratch_patch", run.id, patch]));
+	let pending = PendingPatch {
+		claim: Uuid::new_v4(),
+		volume: Some(VolumeIdentity {
+			claim_uid: "volume-0".into(),
+			clears: 0,
+		}),
+	};
+	*scope.cache_entry.lock().unwrap() = Some((key, digest, pending.row()));
+	let Invocation::Pod(call) = super::invoke(
+		&mut scope,
+		&run,
+		"apply_patch",
+		json!({"idempotency_key": key, "patch": patch}),
+		"test",
+	)
+	.await
+	.unwrap() else {
+		panic!("expected Pod file operation");
+	};
+	let completed = run_outside(call, &run, &scope.cache_entry)
+		.await
+		.expect("a sent patch is answered with a receipt");
+	assert_eq!(
+		unsettled(&completed),
+		Some(&PodEnd::VolumeChangedAfterPatch)
+	);
+	assert_eq!(runtime.patches.lock().unwrap()[0].claim_uid, "volume-0");
+}
+
 /// What the Runner can no longer tell goes to the Agent, never into an Outage
 /// Wait (#2188).
 #[rstest::rstest]
@@ -1757,6 +2036,27 @@ async fn an_unanswerable_patch_is_returned_to_the_agent(
 		(Err(refused), Err(fault)) => assert_eq!(refused.pod_fault(), Some(&fault)),
 		(_, expected) => panic!("expected {expected:?}"),
 	}
+}
+
+#[tokio::test]
+async fn a_scratch_read_names_a_nonlocal_binding() {
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	scope.local_node = "aidash://other";
+	let refused = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"path":"notes.md"}),
+		"test",
+	)
+	.await
+	.expect_err("a nonlocal Binding is refused");
+	assert!(
+		refused
+			.to_string()
+			.starts_with("SCRATCH_ACCESS_DENIED: the Binding"),
+		"{refused:?}"
+	);
 }
 
 #[tokio::test]

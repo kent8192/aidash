@@ -160,6 +160,30 @@ async fn drive_job_releases_its_claim_connection_before_reading_the_run(database
 	assert_eq!(result["error_code"], "not_found");
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn drive_job_rechecks_due_time_after_another_worker_defers(database: DatabaseFuture) {
+	let database = database.await;
+	let store = worker(&database).await;
+	let candidate = enqueue(&database).await;
+	let id = candidate.id;
+	let mut tx = database.begin_fixture().await;
+	db::defer(tx.as_mut(), "drive_jobs", TENANT, id, 0)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	let outcome = process_test(&store, &candidate.tenant, id).await;
+	assert!(
+		matches!(outcome, Ok(None)),
+		"stale scan ran the job: {outcome:?}"
+	);
+	let job = saved(&database, id).await;
+	assert_eq!(job.state.as_str(), "pending");
+	assert!(job.result.is_none());
+	assert_eq!(job.attempts, 1);
+}
+
 async fn expire(database: &DatabaseFixture, id: Uuid) {
 	// Advance the durable queue without relying on a sleep or clock skew.
 	let mut tx = database.begin_fixture().await;
@@ -202,6 +226,53 @@ async fn expire_staging(database: &DatabaseFixture, staging_id: Uuid) {
 	tx.commit().await.unwrap();
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn drive_job_skips_contended_owners_and_revisits_after_release(database: DatabaseFuture) {
+	let database = database.await;
+	let store = worker(&database).await;
+	let busy = enqueue(&database).await.id;
+	let independent = enqueue(&database).await.id;
+	let mut held = database.begin_fixture().await;
+	// An old publisher still holds this original key across its whole copy.
+	let legacy = crate::database::lock_order::try_advisory_xact(
+		held.as_mut(),
+		crate::database::lock_order::LockResource::AdvisoryDriveJob,
+		crate::database::lock_order::LockKey::Uuid(busy),
+		vec![SimpleExpr::FunctionCall(
+			reinhardt::query::IntoIden::into_iden("hashtextextended"),
+			vec![
+				Expr::value(format!("drive-job:{busy}")).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
+	)
+	.await
+	.unwrap();
+	assert!(legacy);
+	tokio::time::timeout(Duration::from_secs(5), tick(&store))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(saved(&database, busy).await.state.as_str(), "pending");
+	assert_eq!(saved(&database, independent).await.state.as_str(), "failed");
+	held.rollback().await.unwrap();
+
+	let row = db::select("drive_jobs", TENANT)
+		.and_where(db::col("id").eq(Expr::value(busy)))
+		.to_owned();
+	let attempt = while_held(
+		&store,
+		row_lock(LockResource::DriveJobs, LockKey::Uuid(busy), row),
+		process_test(&store, TENANT, busy),
+	)
+	.await;
+	assert_eq!(attempt.unwrap(), None);
+	assert_eq!(saved(&database, busy).await.attempts, 0);
+	tick(&store).await.unwrap();
+	assert_eq!(saved(&database, busy).await.state.as_str(), "failed");
+}
+
 async fn heartbeat(store: &Store, owner: &mut Claim<'_>) -> Result<()> {
 	// Trigger a heartbeat without sleeping or advancing the database clock.
 	tokio::time::pause();
@@ -216,6 +287,57 @@ async fn heartbeat(store: &Store, owner: &mut Claim<'_>) -> Result<()> {
 			.await
 	})
 	.await
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn drive_job_renews_during_copy_and_yields_on_contention(database: DatabaseFuture) {
+	let database = database.await;
+	let f = Publication::new(&database).await;
+	let (job, token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let before = Claim::new(&job, token, until);
+	let mut active = Claim::new(&job, token, until);
+	heartbeat(&f.store, &mut active).await.unwrap();
+	assert_eq!(
+		with_outside(async |outside| before
+			.settle_error(
+				outside,
+				&f.store,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied)
+			)
+			.await)
+		.await
+		.unwrap(),
+		None
+	);
+	assert!(
+		with_outside(async |outside| ownership::claim(outside, &f.store, TENANT, f.id).await)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	let busy = with_outside(async |outside| {
+		active
+			.settle_error(outside, &f.store, Error::SweepBusy("Drive blob"))
+			.await
+	})
+	.await;
+	assert!(matches!(busy, Err(Error::SweepBusy(_))));
+	let (next, _, _) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	assert_eq!(next.attempts, 0);
+	assert!(next.result.is_none());
 }
 
 #[rstest::rstest]
@@ -1133,6 +1255,48 @@ async fn drive_job_cancel_stops_renewal_and_restart_cleans_staged_refs(database:
 
 #[rstest::rstest]
 #[tokio::test]
+async fn drive_job_control_change_fences_a_plan_without_dependencies(database: DatabaseFuture) {
+	let database = database.await;
+	let f = Publication::new(&database).await;
+	let (job, token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let mut owner = Claim::new(&job, token, until);
+	let staging = f.staging().await;
+	f.adopt(&staging, &owner).await.unwrap();
+	f.store
+		.control(
+			&TenancyScope::tenant(TENANT).unwrap(),
+			f.run.id,
+			aidash_domain::RunControlAction::Pause,
+		)
+		.await
+		.unwrap();
+	let error = f.publish(&staging, &mut owner).await.unwrap_err();
+	assert!(
+		matches!(&error,Error::Conflict(message) if message.contains("Run authority changed")),
+		"{error:?}"
+	);
+	let result = with_outside(async |outside| owner.settle_error(outside, &f.store, error).await)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(result["error_code"], "conflict");
+	assert_eq!(f.inspect().await, (0, vec![]));
+	assert_eq!(saved(&database, f.id).await.state.as_str(), "failed");
+	// The durable job already records this failure, so the Run must not count it again.
+	assert_eq!(result["job_id"], json!(f.id));
+	let receipt: aidash_domain::tool::receipts::PublishReceipt =
+		serde_json::from_value(result).unwrap();
+	assert!(receipt.immediate_failure().is_none());
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn drive_job_reconcile_recovers_uploaded_and_reclaims_interrupted_staging(
 	database: DatabaseFuture,
 ) {
@@ -1600,6 +1764,232 @@ async fn drive_job_fences_staging_and_finalization_on_claim_loss(database: Datab
 	assert!(f.staging_rows().await.is_empty());
 	assert!(f.upload_rows(new_res.id).await.is_empty());
 	assert_eq!(f.inspect().await, (1, vec![]));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn drive_job_upload_runs_without_an_open_db_transaction(database: DatabaseFuture) {
+	use crate::capabilities::Runtime;
+	use aidash_application::ports::blob_store::{
+		BlobReader, BlobStore, OutsideIo, PutResult, StagedBlob, StorageGeneration,
+	};
+	use aidash_domain::capabilities::Digest as BlobDigest;
+	use aidash_integrations::blob_store::LocalBlobStore;
+	use std::{
+		ops::Range,
+		sync::{
+			Arc,
+			atomic::{AtomicBool, Ordering},
+		},
+	};
+
+	struct CheckingBlobStore {
+		inner: Arc<LocalBlobStore>,
+		pool: crate::database::native::Pool,
+		observed: Arc<AtomicBool>,
+	}
+
+	impl CheckingBlobStore {
+		/// The upload I/O leaves the only connection of the pool free.
+		async fn check_connection(&self, tenant: &str) -> aidash_application::Result<()> {
+			crate::database::provider_io::require_no_transaction("drive staging put");
+			assert_eq!(crate::database::provider_io::open(), 0);
+			let scope = TenancyScope::tenant(tenant)?;
+			let probe = Query::select()
+				.expr(Expr::value(1_i32))
+				.to_string(PostgresQueryBuilder);
+			let row: i32 = tokio::time::timeout(
+				Duration::from_secs(5),
+				crate::database::native::query_scalar(&probe)
+					.scalar_one(self.pool.in_scope(&scope)),
+			)
+			.await
+			.expect("upload I/O held the single database connection open")
+			.map_err(|error| aidash_application::Error::Internal(error.to_string()))?;
+			assert_eq!(row, 1);
+			self.observed.store(true, Ordering::SeqCst);
+			Ok(())
+		}
+	}
+
+	#[async_trait::async_trait]
+	impl BlobStore for CheckingBlobStore {
+		async fn put_if_absent(
+			&self,
+			tenant: &str,
+			digest: BlobDigest,
+			size: u64,
+			input: BlobReader,
+		) -> aidash_application::Result<PutResult> {
+			self.inner.put_if_absent(tenant, digest, size, input).await
+		}
+
+		async fn get(
+			&self,
+			tenant: &str,
+			digest: BlobDigest,
+			range: Option<Range<u64>>,
+		) -> aidash_application::Result<Option<BlobReader>> {
+			self.inner.get(tenant, digest, range).await
+		}
+
+		async fn exists(
+			&self,
+			tenant: &str,
+			digest: BlobDigest,
+		) -> aidash_application::Result<bool> {
+			self.inner.exists(tenant, digest).await
+		}
+
+		async fn delete(&self, tenant: &str, digest: BlobDigest) -> aidash_application::Result<()> {
+			self.inner.delete(tenant, digest).await
+		}
+
+		async fn delete_tenant(&self, tenant: &str) -> aidash_application::Result<()> {
+			self.inner.delete_tenant(tenant).await
+		}
+
+		async fn put_if_absent_at(
+			&self,
+			io: OutsideIo<'_>,
+			tenant: &str,
+			digest: BlobDigest,
+			size: u64,
+			generation: StorageGeneration,
+			input: BlobReader,
+		) -> aidash_application::Result<PutResult> {
+			self.check_connection(tenant).await?;
+			self.inner
+				.put_if_absent_at(io, tenant, digest, size, generation, input)
+				.await
+		}
+
+		async fn get_at(
+			&self,
+			io: OutsideIo<'_>,
+			tenant: &str,
+			digest: BlobDigest,
+			generation: StorageGeneration,
+			range: Option<Range<u64>>,
+		) -> aidash_application::Result<Option<BlobReader>> {
+			self.inner
+				.get_at(io, tenant, digest, generation, range)
+				.await
+		}
+
+		async fn exists_at(
+			&self,
+			io: OutsideIo<'_>,
+			tenant: &str,
+			digest: BlobDigest,
+			generation: StorageGeneration,
+		) -> aidash_application::Result<bool> {
+			self.inner.exists_at(io, tenant, digest, generation).await
+		}
+
+		async fn delete_at(
+			&self,
+			io: OutsideIo<'_>,
+			tenant: &str,
+			digest: BlobDigest,
+			generation: StorageGeneration,
+		) -> aidash_application::Result<()> {
+			self.inner.delete_at(io, tenant, digest, generation).await
+		}
+
+		async fn stage_stream_at(
+			&self,
+			io: OutsideIo<'_>,
+			tenant: &str,
+			input: BlobReader,
+		) -> aidash_application::Result<StagedBlob> {
+			self.inner.stage_stream_at(io, tenant, input).await
+		}
+
+		async fn publish_staged_at(
+			&self,
+			io: OutsideIo<'_>,
+			staged: StagedBlob,
+			generation: StorageGeneration,
+		) -> aidash_application::Result<PutResult> {
+			self.inner.publish_staged_at(io, staged, generation).await
+		}
+
+		async fn abort_staged_at(
+			&self,
+			io: OutsideIo<'_>,
+			staged: StagedBlob,
+		) -> aidash_application::Result<()> {
+			self.inner.abort_staged_at(io, staged).await
+		}
+	}
+
+	let database = database.await;
+	let mut f = Publication::new(&database).await;
+	let single_pool: crate::database::native::Pool =
+		crate::database::runtime::connect(&database.url, 1)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap()
+			.into();
+	let observed = Arc::new(AtomicBool::new(false));
+	let checking = Arc::new(CheckingBlobStore {
+		inner: f.blobs.clone(),
+		pool: single_pool.clone(),
+		observed: Arc::clone(&observed),
+	});
+	f.store.pool = single_pool;
+	let mut profile = (*f.store.capabilities.0).clone();
+	profile.storage = f._directory.path().to_owned();
+	f.store.capabilities = Runtime::new(profile).unwrap().with_blob_store(checking);
+
+	let bytes = b"fresh blob outside tx".to_vec();
+	let size = bytes.len() as u64;
+	let digest = crate::apps::execution::repositories::capability_objects::digest(&bytes);
+	let (job, token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let mut owner = Claim::new(&job, token, until);
+	let staging = f.staging().await;
+	let res = with_outside(async |outside| {
+		staging
+			.reserve(outside, &owner, &[(digest.as_str(), size)], true)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap()
+	})
+	.await;
+	let key = owner.lease_key();
+	with_outside(async |outside| {
+		upload_bytes_reserved(outside, &f.store, &key, &res, bytes)
+			.await
+			.unwrap()
+	})
+	.await;
+	assert!(observed.load(Ordering::SeqCst));
+	with_outside(async |outside| {
+		staging
+			.adopt(
+				outside,
+				&owner,
+				&[digest.as_str()],
+				std::slice::from_ref(&res),
+			)
+			.await
+			.unwrap()
+	})
+	.await;
+	let receipt = f.publish(&staging, &mut owner).await.unwrap();
+	assert_eq!(receipt["status"], "published");
+	assert_eq!(f.inspect().await, (1, vec![]));
+	assert!(f.staging_rows().await.is_empty());
+	assert!(f.upload_rows(res.id).await.is_empty());
 }
 
 #[rstest::rstest]

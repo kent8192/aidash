@@ -4,8 +4,37 @@ use crate::database::fixture::PoolFixture as _;
 use aidash_application::tenancy::TEST_FIXTURE;
 use rstest::rstest;
 
+#[test]
+fn postgres_strength_is_a_total_order() {
+	use LockMode::*;
+	let modes = [KeyShare, Share, NoKeyUpdate, Update];
+	let expected = [
+		[true, false, false, false],
+		[true, true, false, false],
+		[true, true, true, false],
+		[true; 4],
+	];
+	for (mode, row) in modes.into_iter().zip(expected) {
+		for (required, allowed) in modes.into_iter().zip(row) {
+			assert_eq!(mode.covers(required), allowed);
+		}
+	}
+}
+
 fn ids(values: &[u128]) -> SortedIds<Uuid> {
 	values.iter().copied().map(Uuid::from_u128).collect()
+}
+
+#[test]
+fn keys_are_unique_and_sorted() {
+	assert_eq!(ids(&[3, 1, 3, 2]).0, [1, 2, 3].map(Uuid::from_u128));
+}
+
+#[test]
+#[should_panic(expected = "database lock order violation")]
+fn debug_violation_panics() {
+	let mut tracker = Tracker::default();
+	let _: Result<()> = tracker.reject(LockResource::Threads);
 }
 
 struct First;
@@ -307,6 +336,147 @@ fn every_purged_table_has_a_lock_resource() {
 		.filter(|table| LockResource::from_table(table).is_none())
 		.collect();
 	assert!(missing.is_empty(), "add a LockResource for {missing:?}");
+}
+
+#[test]
+fn reviewed_wait_paths_increase_strictly() {
+	use LockResource::*;
+	assert!(matches!(
+		LateGuard::EventKeys.targets(),
+		(
+			&[Tenants, NodeNames, Threads],
+			LockMode::KeyShare,
+			NonBlocking::Nowait
+		)
+	));
+	assert!(matches!(
+		LateGuard::AtomicGate.targets(),
+		(&[AtomicGate], LockMode::Share, NonBlocking::Nowait)
+	));
+	let paths: &[&[LockResource]] = &[
+		&[
+			AuthorizationBundles,
+			AdvisoryNodeCreation,
+			Tenants,
+			Nodes,
+			NodeDeletions,
+			TenantDeletions,
+		],
+		&[
+			CardHeads,
+			Threads,
+			Tasks,
+			TaskExecutions,
+			Subnodes,
+			SettleRequests,
+			CardEffects,
+			CardInterventionRequests,
+			CardJudgeRequests,
+		],
+		&[Threads, AuthorizationThreads, Duties],
+		// A delayed event that is created, replaced, cancelled or fired.
+		&[
+			Duties,
+			AdvisoryDutyDelayedEvent,
+			DutyDelayedEvents,
+			CoreQuotas,
+		],
+		// DataChange subscription fence: Record writes take it shared before
+		// watching Duties and Collections; trigger mutations take it exclusively
+		// before locking their Duty and its triggers.
+		&[
+			AuthorizationBundles,
+			AdvisoryDataChangeSubscription,
+			Duties,
+			DutyTriggers,
+		],
+		&[
+			AuthorizationBundles,
+			AdvisoryDataChangeSubscription,
+			Duties,
+			Collections,
+			CollectionRecords,
+		],
+		// A Deployment Administrator's policy write, by host token or session.
+		&[
+			AdvisoryAuthorityChange,
+			AuthorizationBundles,
+			DashboardIdentities,
+			DashboardDeploymentAdministratorGrants,
+			DeploymentAdministratorTokens,
+		],
+		// An administrator's change to a Node, a deletion, an Invitation or a
+		// registration: the policy, its targets, then who asks, then the audit.
+		&[
+			AdvisoryAuthorityChange,
+			AuthorizationBundles,
+			AdvisoryNodeCreation,
+			Tenants,
+			NodeNames,
+			Nodes,
+			NodeRegistrations,
+			NodeDeletions,
+			TenantDeletions,
+			DashboardIdentities,
+			AuthorizationCredentials,
+			DashboardMappings,
+			DashboardSessions,
+			TenantInvitations,
+			AdvisoryAuthorizationDecision,
+		],
+		&[DemoReservations, AdvisoryPlanConnection, PlanConnections],
+		// A change of an OAuth Client or a Tenant Secret, also as the answer to a Setting Request.
+		&[
+			AuthorizationCredentials,
+			DashboardSessions,
+			TenantSecretClaims,
+			TenantSecrets,
+			AdvisoryOauthClient,
+			OauthClients,
+			Threads,
+			HumanRequests,
+		],
+		&[PersonalTenants, AdvisoryInvitation, TenantInvitations],
+		// An admission of a Run, and a worker that opens its Run.
+		&[
+			AuthorizationBundles,
+			AdvisoryDistribution,
+			CardHeads,
+			Threads,
+			AuthorizationThreads,
+			Tasks,
+			TaskExecutions,
+			AdvisoryApprovalPreference,
+			Events,
+		],
+		&[Tenants, DashboardIdentities],
+		&[DashboardDeploymentAdministratorGrants, DashboardSessions],
+		&[TaskExecutions, CoreOperations, AdvisoryPlacementAdmission],
+		&[
+			Threads,
+			MemoryBanks,
+			MemoryRunBindings,
+			MemoryParticipants,
+			SemanticIndexes,
+			AdvisoryAttachmentImage,
+			SemanticEntries,
+			MemoryJournalProofs,
+			MemoryRemoteReadGates,
+			MemoryEngineJobs,
+		],
+		&[
+			Tenants,
+			NodeNames,
+			Threads,
+			RunInboxHeads,
+			AdvisoryEventPublicationSequence,
+		],
+	];
+	for path in paths {
+		for pair in path.windows(2) {
+			assert!(pair[0].rank() < pair[1].rank(), "{pair:?}");
+		}
+	}
 }
 
 #[test]

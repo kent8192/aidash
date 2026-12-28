@@ -15,6 +15,25 @@ fn plan_model(modalities: &[&str]) -> ModelConfig {
 	.unwrap()
 }
 
+/// A plan model has no OpenRouter routes; its declared image modality is
+/// still advertised so clients can offer image uploads, and audio never is.
+#[test]
+fn plan_models_advertise_their_declared_image_route() {
+	let routes = plan_model(&["text", "image"]).current_media_input_routes();
+	assert_eq!(routes.len(), 1);
+	assert!(
+		routes[0]
+			.iter()
+			.all(|media_type| media_type.starts_with("image/"))
+	);
+	assert!(routes[0].contains(&"image/png".to_owned()));
+	assert!(
+		plan_model(&["text"])
+			.current_media_input_routes()
+			.is_empty()
+	);
+}
+
 /// Native is a supported plan projection without relaxing the plan's stream,
 /// media or cache restrictions.
 #[test]
@@ -113,6 +132,15 @@ fn openrouter_model_ids_refuse_variant_suffixes(
 	}
 }
 
+#[rstest::rstest]
+fn omitted_observability_options_do_not_add_model_fields() {
+	let model = plan_model(&["text"]);
+	let value = serde_json::to_value(model).unwrap();
+	assert!(value.get("provider_route").is_none());
+	assert!(value.get("estimate_diagnostics").is_none());
+	assert!(value.get("wire_api").is_none());
+}
+
 fn openrouter_model(wire_api: Option<&str>) -> ModelConfig {
 	let mut value = json!({
 		"provider":"openrouter","model_id":"vendor/model",
@@ -125,6 +153,25 @@ fn openrouter_model(wire_api: Option<&str>) -> ModelConfig {
 		value["wire_api"] = json!(wire_api);
 	}
 	serde_json::from_value(value).unwrap()
+}
+
+#[rstest::rstest]
+#[case::omitted(None, true)]
+#[case::chat(Some("chat"), true)]
+#[case::responses(Some("responses"), true)]
+fn provider_credential_models_may_declare_the_wire_api(
+	#[case] wire_api: Option<&str>,
+	#[case] accepted: bool,
+) {
+	let model = openrouter_model(wire_api);
+	assert_eq!(model.validate_wire_api().is_ok(), accepted);
+	assert_eq!(
+		serde_json::to_value(&model)
+			.unwrap()
+			.get("wire_api")
+			.and_then(serde_json::Value::as_str),
+		wire_api
+	);
 }
 
 #[rstest::rstest]
@@ -204,6 +251,15 @@ fn a_media_route_responses_cannot_serve_keeps_chat(
 	assert_eq!(model.default_wire_api(), Some(expected));
 }
 
+#[test]
+fn only_an_openrouter_provider_credential_model_has_a_default_wire_api() {
+	let mut keyless = openrouter_model(None);
+	keyless.model_id = "openai/gpt-6.1-terra".into();
+	keyless.provider_credential = None;
+	assert_eq!(keyless.default_wire_api(), None);
+	assert_eq!(plan_model(&["text"]).default_wire_api(), None);
+}
+
 /// OpenRouter's Responses API answers these formats with HTTP 400, so an
 /// explicit choice is refused before any upload can reach it.
 #[rstest::rstest]
@@ -220,6 +276,39 @@ fn responses_refuses_a_media_route_with_an_unsupported_audio_format(#[case] form
 	);
 	model.wire_api = Some(WireApi::Chat);
 	model.validate_wire_api().unwrap();
+}
+
+#[test]
+fn input_formats_follow_the_model_wire_api() {
+	use crate::provider::InputFormat;
+	assert_eq!(
+		InputFormat::for_model(&openrouter_model(None)),
+		InputFormat::Chat
+	);
+	assert_eq!(
+		InputFormat::for_model(&openrouter_model(Some("responses"))),
+		InputFormat::Responses
+	);
+	assert_eq!(
+		InputFormat::for_model(&plan_model(&["text"])),
+		InputFormat::Responses
+	);
+}
+
+/// ADR 0251: the wire API decides neither modality nor Cache Mode. The slug
+/// allowlist still decides which models may declare explicit caching.
+#[test]
+fn responses_definitions_may_declare_audio_and_explicit_caching() {
+	let mut model = openrouter_model(Some("responses"));
+	model.modalities.push("audio".into());
+	model.model_id = "anthropic/claude-fixture".into();
+	model.cache_mode = Some(CacheMode::Explicit);
+	model.validate_wire_api().unwrap();
+	model.validate_cache_mode().unwrap();
+	assert!(model.accepts_cache_breakpoints());
+	model.model_id = "google/gemini-fixture".into();
+	assert!(!model.accepts_cache_breakpoints());
+	assert!(model.validate_cache_mode().is_err());
 }
 
 #[rstest::rstest]
@@ -351,6 +440,47 @@ fn only_checked_routes_accept_breakpoints_or_default_to_them(
 	);
 }
 
+#[rstest::rstest]
+#[case::keyless_endpoint(
+	"anthropic/claude-haiku-5.5",
+	"endpoint",
+	"http://127.0.0.1:11434/v1",
+	false
+)]
+#[case::chat_api("anthropic/claude-haiku-5.5", "wire_api", "chat", true)]
+#[case::probed_responses_api("anthropic/claude-haiku-5.5", "wire_api", "responses", true)]
+#[case::unprobed_responses_api("anthropic/unprobed-fixture", "wire_api", "responses", false)]
+#[case::unestablished_responses_api("anthropic/claude-sonnet-5.6", "wire_api", "responses", false)]
+#[case::unestablished_chat_api("anthropic/claude-sonnet-5.6", "wire_api", "chat", true)]
+fn only_a_checked_route_defaults_to_explicit_caching(
+	#[case] model_id: &str,
+	#[case] field: &str,
+	#[case] value: &str,
+	#[case] explicit: bool,
+) {
+	let mut config = serde_json::to_value(cached_model(model_id, None)).unwrap();
+	config[field] = serde_json::json!(value);
+	let config: ModelConfig = serde_json::from_value(config).unwrap();
+	assert_eq!(config.explicit_cache_by_default(), explicit);
+}
+
+#[rstest::rstest]
+#[case::explicit("openai/gpt-6.1-terra", Some("explicit"), true)]
+#[case::declared_off("openai/gpt-6.1-terra", Some("none"), true)]
+#[case::implicit_kept("openai/gpt-6.1-terra", Some("automatic"), false)]
+#[case::omitted_keeps_stored_bytes("openai/gpt-6.1-terra", None, false)]
+#[case::claude("anthropic/claude-haiku-5.5", Some("explicit"), false)]
+fn explicit_mode_follows_the_slug_and_the_declaration(
+	#[case] model_id: &str,
+	#[case] cache_mode: Option<&str>,
+	#[case] explicit_only: bool,
+) {
+	assert_eq!(
+		cached_model(model_id, cache_mode).explicit_cache_only(),
+		explicit_only
+	);
+}
+
 /// Every reason a Cache Diagnostic can give, and the same answer for an Agent
 /// that omits the field and one stored with `explicit` (ADR 0115).
 #[rstest::rstest]
@@ -392,6 +522,31 @@ fn prompt_caching_follows_the_effective_model(
 		model.resolve_prompt_cache(Some(PromptCache::Off)),
 		CacheResolution::Off
 	);
+}
+
+#[test]
+fn plan_and_keyless_routes_resolve_without_breakpoints() {
+	assert_eq!(
+		plan_model(&["text"]).resolve_prompt_cache(None),
+		CacheResolution::ProviderAutomatic
+	);
+	// Its ID names a listed prefix, but the endpoint may be anything.
+	let keyless = grant_model("openai_compatible", false, None);
+	assert_eq!(
+		keyless.resolve_prompt_cache(None),
+		CacheResolution::Unsupported
+	);
+}
+
+#[rstest::rstest]
+#[case("anthropic/claude-haiku-5.5", "anthropic")]
+#[case("openai/gpt-6.1-terra", "openai")]
+#[case("google/gemini-3.8-flash", "google")]
+#[case("deepseek/deepseek-v4.1-flash-1017", "deepseek")]
+#[case("tenant-chosen/anything", "other")]
+#[case("no-slash", "other")]
+fn metric_family_stays_bounded(#[case] model_id: &str, #[case] family: &str) {
+	assert_eq!(cached_model(model_id, None).metric_family(), family);
 }
 
 fn grant_model(provider: &str, credential: bool, cache_mode: Option<&str>) -> ModelConfig {
@@ -443,6 +598,17 @@ fn the_provider_names_its_grant(
 				.contains(reason)
 		),
 	}
+}
+
+#[test]
+fn keyless_routes_never_take_cache_breakpoints() {
+	assert!(grant_model("openrouter", true, Some("explicit")).accepts_cache_breakpoints());
+	let keyless = grant_model("openai_compatible", false, Some("explicit"));
+	assert!(!keyless.accepts_cache_breakpoints());
+	assert!(keyless.validate_cache_mode().is_err());
+	let mut gpt = grant_model("openai_compatible", false, Some("none"));
+	gpt.model_id = "openai/gpt-6".into();
+	assert!(!gpt.explicit_cache_only());
 }
 
 /// A Keyless model copied into a Binding snapshot before registry/0083 reads as
@@ -506,6 +672,50 @@ fn stored_models_keep_the_best_known_provider_maximum() {
 	}
 }
 
+/// Each wire route has its own Exposure Entry switch, and none is on until its
+/// live probe passes (ADR 0188).
+#[rstest::rstest]
+#[case::anthropic_chat(
+	"openrouter",
+	None,
+	"anthropic/claude-haiku-5.5",
+	Some(ExposureRoute::OpenRouterChatAnthropic)
+)]
+#[case::other_chat(
+	"openrouter",
+	None,
+	"openai/gpt-6.1-terra",
+	Some(ExposureRoute::OpenRouterChat)
+)]
+#[case::responses(
+	"openrouter",
+	Some("responses"),
+	"openai/gpt-6.1-terra",
+	Some(ExposureRoute::OpenRouterResponses)
+)]
+#[case::keyless("openai_compatible", None, "anthropic/claude-haiku-5.5", None)]
+fn exposure_routes_are_off_until_probed(
+	#[case] provider: &str,
+	#[case] wire_api: Option<&str>,
+	#[case] model_id: &str,
+	#[case] route: Option<ExposureRoute>,
+) {
+	let mut config = grant_model(provider, provider == "openrouter", None);
+	config.model_id = model_id.into();
+	if wire_api.is_some() {
+		config.wire_api = Some(WireApi::Responses);
+	}
+	assert_eq!(config.exposure_route(), route);
+	assert_eq!(
+		config.supports_in_history_exposure(),
+		route.is_some_and(|route| IN_HISTORY_EXPOSURE_ROUTES.contains(&route))
+	);
+	assert!(
+		IN_HISTORY_EXPOSURE_ROUTES.is_empty(),
+		"no route is enabled before its probe"
+	);
+}
+
 #[rstest::rstest]
 #[case::below_automatic_ceiling(272_000, None, 272_000)]
 #[case::at_automatic_ceiling(400_000, None, 400_000)]
@@ -566,6 +776,27 @@ fn compaction_threshold_rejects_zero_or_values_above_context_window(
 	}))
 	.unwrap();
 	assert!(model.validate_compaction_threshold().is_err());
+}
+
+#[rstest::rstest]
+#[case::automatic_string(json!("automatic"))]
+#[case::unknown_string(json!("custom"))]
+#[case::negative(json!(-1))]
+#[case::float(json!(272000.5))]
+#[case::boolean(json!(true))]
+#[case::numeric_string(json!("272000"))]
+fn compaction_threshold_rejects_invalid_wire_representations(#[case] threshold: Value) {
+	let raw = json!({
+		"provider": "openai_compatible",
+		"model_id": "fixture",
+		"endpoint": "https://example.test/v1",
+		"context_window": 272_000,
+		"provider_max_output_tokens": 4096,
+		"modalities": ["text"],
+		"cost": {},
+		"compaction_threshold": threshold,
+	});
+	assert!(serde_json::from_value::<ModelConfig>(raw).is_err());
 }
 
 #[rstest::rstest]

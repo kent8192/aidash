@@ -136,3 +136,126 @@ test("readiness without secret.manage asks an administrator to repair it", async
   ).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test("the Marketplace install plan shows Secret slot readiness", async ({
+  page,
+}) => {
+  await setup(page, { subject: true });
+  const entry = {
+    id: "source",
+    version: "1.0.0",
+    kind: "tool",
+    name: { en: "Image sync" },
+    description: { en: "Calls an image service" },
+    capabilities: [],
+    tags: [],
+    languages: ["en"],
+    skills: [],
+    schema: {},
+    config: {
+      transport: "http",
+      endpoint: "https://api.example.test/v1/",
+      secret: "image-key",
+    },
+  };
+  const summary = {
+    key: "package-a",
+    repository: "aidash://home",
+    owner_tenant: "acme",
+    package_id: "source",
+    version: "1.0.0",
+    kind: "tool",
+    name: entry.name,
+    description: entry.description,
+    author: "Author",
+    capabilities: [],
+    permissions: [],
+    languages: ["en"],
+    digest: "sha256:source",
+    actions: ["read", "install"],
+  };
+  await page.route("**/api/marketplace/packages**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/marketplace/packages")
+      return route.fulfill({ json: [summary] });
+    return route.fallback();
+  });
+  await page.route("**/api/marketplace/packages/package-a", (route) =>
+    route.fulfill({
+      json: {
+        summary,
+        manifest: {
+          entity: entry,
+          author: "Author",
+          permissions: [],
+          dependencies: [],
+          secrets: ["image-key"],
+        },
+        audience: { revision: 1, tenants: [] },
+      },
+    }),
+  );
+  await page.route(
+    "**/api/marketplace/packages/package-a/secret-readiness",
+    (route) =>
+      route.fulfill({
+        json: [
+          {
+            item: "image-key",
+            kind: "slot",
+            status: "secret_missing",
+            repair: "manage_secret",
+          },
+          {
+            item: "search-key",
+            kind: "slot",
+            status: "secret_hosts_mismatch",
+            repair: "ask_administrator",
+          },
+        ],
+      }),
+  );
+  await page.route("**/api/tenants/acme/secrets", (route) =>
+    route.fulfill({
+      json: [
+        {
+          name: "image-key",
+          hosts: ["api.example.test"],
+          fingerprint: "f".repeat(16),
+          last4: "1234",
+          revision: 2,
+        },
+      ],
+    }),
+  );
+  await page.goto("/settings?view=marketplace");
+  await page.getByRole("button", { name: "Details", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Review and install", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog", {
+    name: "Install for this tenant",
+    exact: true,
+  });
+  const panel = dialog.getByRole("region", {
+    name: "Tenant Secret readiness",
+    exact: true,
+  });
+  await expect(panel).toBeVisible();
+  await expect(panel.getByText("image-key", { exact: true })).toBeVisible();
+  await expect(
+    panel.getByText("Tenant Secret missing", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    panel.getByText("Hosts do not permit this destination", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    panel.getByRole("link", { name: "Manage Tenant Secrets", exact: true }),
+  ).toHaveAttribute("href", "/trust?view=authorization");
+  await expect(
+    panel.getByText(
+      "Ask an administrator who can manage this Tenant's secrets to fix it.",
+      { exact: true },
+    ),
+  ).toBeVisible();
+});

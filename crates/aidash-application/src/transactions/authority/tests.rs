@@ -196,6 +196,91 @@ impl TransactionAuthorityScope for Scope {
 }
 #[rstest]
 #[tokio::test]
+async fn all_origins_precede_mutation_checks_without_disclosure(
+	mut scope: Scope,
+	input: Preflight,
+) {
+	checks(
+		&mut scope,
+		&input,
+		&input.coordinator,
+		"transaction.prepare",
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		scope.calls,
+		vec![
+			"transaction.prepare",
+			"inherit_task",
+			"run",
+			"inherit_local_run",
+			"transaction.prepare",
+			"thread",
+			"thread.read",
+			"thread.update",
+			"task",
+			"task_resource",
+			"task.complete",
+			"run",
+			"run.read",
+			"run.finish"
+		]
+	);
+	assert_eq!(scope.subjects, vec!["root", "agent"]);
+}
+#[rstest]
+#[tokio::test]
+async fn read_checks_inherit_authority_without_mutation_or_disclosure_permissions(
+	mut scope: Scope,
+	input: Preflight,
+) {
+	checks(&mut scope, &input, &input.coordinator, "transaction.read")
+		.await
+		.unwrap();
+	assert_eq!(
+		scope.calls,
+		vec![
+			"transaction.read",
+			"inherit_task",
+			"run",
+			"inherit_local_run",
+			"transaction.read",
+			"thread",
+			"thread.read",
+			"task",
+			"task_resource",
+			"run",
+			"run.read"
+		]
+	);
+}
+#[rstest]
+#[case::initial("transaction.prepare")]
+#[case::origin("inherit_task")]
+#[case::run("run")]
+#[case::inherit("inherit_local_run")]
+#[case::thread("thread.update")]
+#[case::completion("task.complete")]
+#[tokio::test]
+async fn errors_stop_authority_checks_before_later_targets_and_preserve_error_identity(
+	mut scope: Scope,
+	input: Preflight,
+	#[case] failure: &str,
+) {
+	scope.failure = Some(failure.into());
+	let result = checks(
+		&mut scope,
+		&input,
+		&input.coordinator,
+		"transaction.prepare",
+	)
+	.await;
+	assert!(matches!(result,Err(Error::Internal(message)) if message==format!("fault:{failure}")));
+	assert_eq!(scope.calls.last().unwrap(), failure);
+}
+#[rstest]
+#[tokio::test]
 async fn a_run_cannot_inherit_authority_for_a_different_task(
 	mut scope: Scope,
 	mut input: Preflight,
@@ -254,6 +339,19 @@ async fn a_previous_delegation_chain_cannot_be_replaced_by_another_run(
 		inherit_run(&mut scope, &run, &input).await,
 		Err(Error::ForbiddenBecause(_))
 	));
+}
+#[rstest]
+#[tokio::test]
+async fn unknown_targets_fail_before_resource_reads(mut scope: Scope, mut input: Preflight) {
+	input.targets = vec![Target {
+		kind: "registry".into(),
+		id: Uuid::nil(),
+		task_id: None,
+	}];
+	assert!(
+		matches!(checks(&mut scope,&input,&input.coordinator,"transaction.prepare").await,Err(Error::Invalid(message)) if message=="unsupported transaction target")
+	);
+	assert_eq!(scope.calls, vec!["transaction.prepare"]);
 }
 const SEED: &str = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
 
@@ -344,4 +442,37 @@ fn source_manifest(input: &Preflight) -> Manifest {
 			},
 		],
 	}
+}
+#[rstest]
+#[case::read("transaction.read")]
+#[case::submit("transaction.submit")]
+#[tokio::test]
+async fn remote_resources_require_source_permission_without_disclosure(
+	mut scope: Scope,
+	input: Preflight,
+	#[case] action: &str,
+) {
+	let manifest = source_manifest(&input);
+	source_checks(&mut scope, &manifest, SEED, &input.origin, action)
+		.await
+		.unwrap();
+	let qualified = format!("{action}:thread:aidash://peer/airy-hawk-2lu4as22");
+	let start = scope
+		.calls
+		.iter()
+		.position(|call| call == &qualified)
+		.unwrap();
+	assert_eq!(scope.calls[start..], [qualified]);
+	assert!(!scope.calls.iter().any(|call| call.contains("disclose")));
+}
+#[rstest]
+#[tokio::test]
+async fn denied_source_permission_stops_source_checks(mut scope: Scope, input: Preflight) {
+	let manifest = source_manifest(&input);
+	let failure = "transaction.submit:thread:aidash://peer/airy-hawk-2lu4as22";
+	scope.failure = Some(failure.into());
+	assert!(
+		matches!(source_checks(&mut scope,&manifest,SEED,&input.origin,"transaction.submit").await,Err(Error::Internal(message)) if message==format!("fault:{failure}"))
+	);
+	assert_eq!(scope.calls.last().unwrap(), failure);
 }

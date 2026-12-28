@@ -213,6 +213,34 @@ impl RunVisibilityScope for Scope {
 
 #[rstest]
 #[tokio::test]
+async fn local_disclosure_keeps_task_policy_memory_provenance_and_content_gates(
+	run: RunMetadata,
+	mut scope: Scope,
+) {
+	assert!(run_visible(&mut scope, &run).await.unwrap());
+	assert_eq!(
+		scope.calls,
+		[
+			"thread",
+			"memory",
+			"task",
+			"task_visible",
+			"run.read",
+			"memory.read",
+			"humans",
+			"reads"
+		]
+	);
+	assert_eq!(scope.cache, Some(true));
+	assert_eq!(scope.decisions[0].id, run.id.to_string());
+	assert_eq!(
+		scope.decisions[1].attributes,
+		json!({"thread_id":run.thread_id,"owner":"root","created_by":aidash_domain::agent_subject(&run.home_node,&run.agent_id,&run.agent_version),"version":"1"})
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn memory_free_dependency_does_not_change_direct_run_disclosure(
 	run: RunMetadata,
 	mut scope: Scope,
@@ -326,6 +354,36 @@ async fn scoped_foreign_admission_cannot_fall_back_to_legacy_when_its_visibility
 	assert!(!scope.calls.contains(&"legacy"));
 	assert!(!scope.calls.contains(&"task"));
 	assert!(!scope.calls.contains(&"reads"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn scoped_foreign_run_is_hidden_after_core_file_authority_is_revoked(
+	mut run: RunMetadata,
+	mut scope: Scope,
+) {
+	run.home_node = "aidash://peer".into();
+	scope.admission = true;
+	scope.core_area_visible = false;
+	assert!(!run_visible(&mut scope, &run).await.unwrap());
+	assert_eq!(scope.calls, ["admission"]);
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn foreign_run_without_admission_requires_an_exact_legacy_grant(
+	mut run: RunMetadata,
+	mut scope: Scope,
+	#[case] legacy: bool,
+) {
+	run.home_node = "aidash://peer".into();
+	scope.legacy = legacy;
+	scope.cache = Some(true);
+	assert_eq!(run_visible(&mut scope, &run).await.unwrap(), legacy);
+	assert_eq!(&scope.calls[..2], ["admission", "legacy"]);
+	assert_eq!(scope.calls.contains(&"reads"), legacy);
 }
 
 #[rstest]
@@ -489,6 +547,28 @@ impl EventVisibilityScope for Events {
 }
 
 #[rstest]
+#[case("marketplace.installed",Some(false),vec!["marketplace"],true)]
+#[case("execution.created",Some(false),vec!["resource"],false)]
+#[case("execution.created",Some(true),vec!["resource"],true)]
+#[tokio::test]
+async fn explicit_event_readers_take_precedence_over_generic_run_lookup(
+	#[case] kind: &str,
+	#[case] resource: Option<bool>,
+	#[case] calls: Vec<&'static str>,
+	#[case] allowed: bool,
+) {
+	let mut scope = Events::new();
+	scope.resource = resource;
+	assert_eq!(
+		event_visible(&mut scope, &event(kind, json!({"run_id":"malformed"})))
+			.await
+			.unwrap(),
+		allowed
+	);
+	assert_eq!(scope.calls, calls);
+}
+
+#[rstest]
 #[case("thread.created",json!({}),true)]
 #[case("thread.updated",json!({}),true)]
 #[case("new.family",json!({}),false)]
@@ -510,6 +590,49 @@ async fn malformed_identifiers_and_unregistered_event_families_cannot_disclose_c
 		allowed
 	);
 	assert_eq!(scope.calls, vec!["resource"]);
+}
+
+#[rstest]
+#[case("execution.created", "id")]
+#[case("execution.updated", "run_id")]
+#[case("new.family", "run_id")]
+#[tokio::test]
+async fn generic_event_disclosure_uses_the_exact_thread_and_run_reader(
+	#[case] kind: &str,
+	#[case] key: &str,
+) {
+	let mut scope = Events::new();
+	let id = Uuid::from_u128(1);
+	let mut data = json!({});
+	data[key] = json!(id);
+	assert!(event_visible(&mut scope, &event(kind, data)).await.unwrap());
+	assert_eq!(scope.last_lookup, Some((id, Some(Uuid::from_u128(3)))));
+	assert_eq!(scope.calls, vec!["resource", "run", "run_visible"]);
+}
+
+#[rstest]
+#[case("generation.created", true, true)]
+#[case("generation.created", false, true)]
+#[case("generation.created", true, false)]
+#[case("conversation.created", true, true)]
+#[case("conversation.created", false, true)]
+#[case("conversation.created", true, false)]
+#[tokio::test]
+async fn dedicated_event_families_require_the_current_record_and_read_policy(
+	#[case] kind: &str,
+	#[case] present: bool,
+	#[case] allowed: bool,
+) {
+	let mut scope = Events::new();
+	scope.present = present;
+	scope.allowed = allowed;
+	assert_eq!(
+		event_visible(&mut scope, &event(kind, json!({"id":Uuid::from_u128(1)})))
+			.await
+			.unwrap(),
+		present && allowed
+	);
+	assert!(!scope.calls.contains(&"run"));
 }
 
 #[rstest]
@@ -539,8 +662,77 @@ async fn human_events_require_both_human_permission_and_complete_run_provenance(
 	assert_eq!(scope.calls.contains(&"run_visible"), human);
 }
 
+#[rstest]
+#[tokio::test]
+async fn a_visible_human_record_without_a_run_reference_still_does_not_disclose_an_event() {
+	let mut scope = Events::new();
+	assert!(
+		!event_visible(
+			&mut scope,
+			&event("human.answered", json!({"id":Uuid::from_u128(5)}))
+		)
+		.await
+		.unwrap()
+	);
+	assert_eq!(scope.calls, vec!["resource", "human", "human_visible"]);
+}
+
+#[rstest]
+#[case("resource", "execution.created")]
+#[case("marketplace", "marketplace.installed")]
+#[case("generation", "generation.created")]
+#[case("generation_visible", "generation.created")]
+#[case("conversation", "conversation.created")]
+#[case("conversation_resource", "conversation.created")]
+#[case("conversation.read", "conversation.created")]
+#[case("human", "human.created")]
+#[case("human_visible", "human.created")]
+#[case("run", "execution.created")]
+#[case("run_visible", "execution.created")]
+#[tokio::test]
+async fn event_read_failures_preserve_their_error_and_stop_following_lookups(
+	#[case] boundary: &'static str,
+	#[case] kind: &str,
+) {
+	let mut scope = Events::new();
+	scope.fail = Some(boundary);
+	let error = event_visible(
+		&mut scope,
+		&event(
+			kind,
+			json!({"id":Uuid::from_u128(1),"run_id":Uuid::from_u128(1)}),
+		),
+	)
+	.await
+	.unwrap_err();
+	assert!(matches!(error,Error::Port(ref error) if error.to_string()=="event adapter fault"));
+	assert_eq!(scope.calls.last(), Some(&boundary));
+}
+
 fn run_update() -> Event {
 	event("execution.updated", json!({"run_id":Uuid::from_u128(1)}))
+}
+
+#[rstest]
+#[case::visible(true)]
+#[case::hidden(false)]
+#[tokio::test]
+async fn one_scan_evaluates_each_run_once_for_all_of_its_events(#[case] allowed: bool) {
+	let mut scope = Events::new();
+	scope.allowed = allowed;
+	let mut runs = RunVerdicts::default();
+	for _ in 0..3 {
+		assert_eq!(
+			event_visible_in(&mut scope, &run_update(), &mut runs)
+				.await
+				.unwrap(),
+			allowed
+		);
+	}
+	assert_eq!(
+		scope.calls,
+		vec!["resource", "run", "run_visible", "resource", "resource"]
+	);
 }
 
 #[rstest]
@@ -669,4 +861,52 @@ async fn a_run_held_back_by_a_silent_task_check_counts_only_if_nothing_else_refu
 	assert_eq!(scope.take_row_silence().is_some(), counted);
 	// Whether the Task is visible is not known, so no verdict is kept.
 	assert_eq!(scope.cache, None);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_refused_task_check_without_silence_stays_a_plain_refusal_and_is_remembered(
+	mut scope: Scope,
+) {
+	scope.task_visible = false;
+	let run = run();
+	scope.begin_row();
+	assert!(!local_base_visible(&mut scope, &run).await.unwrap());
+	assert_eq!(scope.take_row_silence(), None);
+	assert_eq!(scope.cache, Some(false));
+	// Nothing else was asked of a Run the Task already hides.
+	assert!(!scope.calls.contains(&"run.read"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_run_with_a_silent_task_and_refused_reads_is_not_counted(mut scope: Scope) {
+	scope.silent_task = true;
+	scope.reads = false;
+	scope.begin_row();
+	assert!(!local_run_visible(&mut scope, &run()).await.unwrap());
+	assert_eq!(scope.take_row_silence(), None);
+}
+
+#[rstest]
+#[case::run_read_refused(Some("run.read"), true, false)]
+#[case::humans_refused(None, false, false)]
+#[case::nothing_else_refuses(None, true, true)]
+#[tokio::test]
+async fn a_memory_free_source_held_back_by_a_silent_task_counts_only_if_nothing_else_refuses_it(
+	mut scope: Scope,
+	#[case] denied: Option<&'static str>,
+	#[case] humans: bool,
+	#[case] counted: bool,
+) {
+	scope.silent_task = true;
+	scope.denied = denied;
+	scope.humans = humans;
+	scope.begin_row();
+	assert!(
+		!local_dependency_without_memory_visible(&mut scope, &run())
+			.await
+			.unwrap()
+	);
+	assert_eq!(scope.take_row_silence().is_some(), counted);
 }

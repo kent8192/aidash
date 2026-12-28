@@ -9,6 +9,16 @@ test("failed, blocked and cancelled tasks can be abandoned whatever ran", () => 
   }
 });
 
+test("an open task nobody has run can be abandoned", () => {
+  assert.equal(abandonable({ status: "OPEN" }, []), true);
+});
+
 test("an open task with a Run is left to the server, which refuses a Run under way", () => {
   assert.equal(abandonable({ status: "OPEN" }, [{}]), false);
+});
+
+test("claimed, running and finished tasks cannot be abandoned", () => {
+  for (const status of ["CLAIMED", "RUNNING", "COMPLETED", "ABANDONED"]) {
+    assert.equal(abandonable({ status }, []), false, status);
+  }
 });

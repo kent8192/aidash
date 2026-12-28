@@ -60,3 +60,19 @@ fn a_call_without_nul_is_unchanged() {
 			.is_none()
 	);
 }
+
+#[test]
+fn nested_array_paths_are_named() {
+	let mut response = ModelResponse {
+		tool_calls: vec![call(
+			"batch",
+			json!({"files": [{"path": "ok"}, {"path": "/a\0b"}]}),
+		)],
+		..Default::default()
+	};
+	assert_eq!(response.sanitize_for_storage(), 1);
+	assert_eq!(
+		response.tool_calls[0].arguments[NUL_ARGUMENTS_MARKER],
+		json!(["files[1].path"])
+	);
+}

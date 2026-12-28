@@ -390,6 +390,59 @@ async fn bundle_publication_names_builtin_members_but_never_ships_one(
 	}
 }
 
+#[tokio::test]
+async fn bundle_publication_accepts_portable_host_descriptors() {
+	let node = "aidash://publisher";
+	let mut scope = Fixture::new();
+	let mut host = entry("host-get");
+	host.kind = "tool".into();
+	host.config = serde_json::to_value(
+		aidash_domain::tool::providers::core_descriptor(node, "outbound_get").unwrap(),
+	)
+	.unwrap();
+	scope.entries.insert(host.id.clone(), host);
+	let root = scope.entries.get_mut("source").unwrap();
+	root.kind = "bundle".into();
+	root.config =
+		json!({"members":[{"registry_deployment":node,"id":"host-get","version":"1.0.0"}]});
+	let result = publish(&mut scope, &validation(), &command(), node)
+		.await
+		.unwrap();
+	let version = &scope.versions[result["key"].as_str().unwrap()];
+	assert_eq!(version.kind, "bundle");
+	assert_eq!(version.dependencies.len(), 1);
+	assert_eq!(version.dependencies[0].reference.id, "host-get");
+}
+#[rstest]
+#[tokio::test]
+async fn publication_event_failure_never_records_a_successful_replay() {
+	// Arrange
+	let mut scope = Fixture::new();
+	scope.denied = Some("event:marketplace.published".into());
+	// Act
+	let result = publish(&mut scope, &validation(), &command(), "node").await;
+	// Assert: the caller's transaction handles rollback of the staged version.
+	assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
+	assert_eq!(
+		scope.writes(),
+		vec!["insert_version", "event:marketplace.published"]
+	);
+	assert!(scope.replay.is_none());
+}
+#[rstest]
+#[tokio::test]
+async fn immutable_kind_collision_is_rejected_before_any_write() {
+	// Arrange
+	let mut scope = Fixture::new();
+	scope.kind = Some("agent".into());
+	// Act
+	let result = publish(&mut scope, &validation(), &command(), "node").await;
+	// Assert
+	assert!(
+		matches!(result, Err(Error::Conflict(ref message)) if message == "revision or immutable content changed")
+	);
+	assert!(scope.writes().is_empty());
+}
 #[rstest]
 #[case::visible(true)]
 #[case::revoked(false)]
@@ -643,6 +696,90 @@ async fn a_joining_audience_tenant_is_owed_events_that_the_owner_does_not_write(
 		]
 	);
 }
+#[rstest]
+#[tokio::test]
+async fn a_consent_change_owes_nothing_to_the_audience() {
+	// Arrange
+	let mut scope = Fixture::new();
+	let result = publish(&mut scope, &validation(), &command(), "node")
+		.await
+		.unwrap();
+	// Act
+	let shared = share(
+		&mut scope,
+		result["key"].as_str().unwrap(),
+		Some("redistributor"),
+		AudienceChange {
+			expected_revision: 0,
+			tenants: BTreeSet::from(["onward".to_owned()]),
+		},
+	)
+	.await
+	.unwrap();
+	// Assert
+	assert!(shared.announcements.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn audience_owner_insertion_cannot_exceed_the_recipient_limit() {
+	// Arrange
+	let mut scope = Fixture::new();
+	let result = publish(&mut scope, &validation(), &command(), "node")
+		.await
+		.unwrap();
+	scope.calls.clear();
+	let tenants = (0..128).map(|i| format!("recipient-{i}")).collect();
+	// Act
+	let result = share(
+		&mut scope,
+		result["key"].as_str().unwrap(),
+		None,
+		AudienceChange {
+			expected_revision: 1,
+			tenants,
+		},
+	)
+	.await;
+	// Assert
+	assert!(
+		matches!(result, Err(Error::Invalid(ref message)) if message == "audience exceeds 128 tenants")
+	);
+	assert!(scope.writes().is_empty());
+}
+
+#[rstest]
+#[case::retired_memory("memory", json!({"adapter":"conversation_memory"}), false)]
+#[case::source("source", json!({"adapter":"private_references","digest":"a".repeat(64)}), true)]
+#[tokio::test]
+async fn native_context_descriptors_publish_without_private_content(
+	#[case] kind: &str,
+	#[case] adapter: Value,
+	#[case] supported: bool,
+) {
+	let mut scope = Fixture::new();
+	let definition = scope.entries.get_mut("source").unwrap();
+	definition.kind = kind.into();
+	definition.config = json!({"schema_version":1,"source":adapter});
+	let result = publish(&mut scope, &validation(), &command(), "aidash://publisher").await;
+	if !supported {
+		assert!(
+			result
+				.unwrap_err()
+				.to_string()
+				.contains("unsupported Registry kind memory")
+		);
+		assert!(scope.writes().is_empty());
+		return;
+	}
+	let result = result.unwrap();
+	let frozen = &scope.versions[result["key"].as_str().unwrap()];
+	assert_eq!(frozen.kind, kind);
+	assert_eq!(
+		manifest(frozen).unwrap().entity.config["source"]["adapter"],
+		adapter["adapter"]
+	);
+	assert!(!frozen.manifest_source.contains("reference_documents"));
+}
 
 mod duty_templates {
 	//! Duty templates share the publication tail and the read checks of
@@ -712,6 +849,41 @@ mod duty_templates {
 
 	#[rstest]
 	#[tokio::test]
+	async fn a_published_template_reads_back_for_installing() {
+		// Arrange
+		let mut scope = Fixture::new();
+		// Act
+		let result = publish(&mut scope, &template(), &input(), "node", now())
+			.await
+			.unwrap();
+		let key = result["key"].as_str().unwrap().to_owned();
+		let digest = result["digest"].as_str().unwrap().to_owned();
+		let (version, read) = installable(&mut scope, &key, &digest, "node", now())
+			.await
+			.unwrap();
+		// Assert: an owner-only package of its own kind, with no Duty id.
+		assert_eq!(version.kind, KIND);
+		assert_eq!(version.source.id, "github-ci-duty");
+		assert!(version.dependencies.is_empty() && version.lineage.is_empty());
+		assert_eq!(
+			scope.audiences[&key].tenants,
+			BTreeSet::from(["owner".into()])
+		);
+		assert_eq!(read, template());
+		assert!(scope.calls.iter().any(|call| call == "marketplace.publish"));
+		assert!(scope.calls.iter().any(|call| call == "marketplace.install"));
+		assert_eq!(
+			scope.writes(),
+			vec![
+				"insert_version",
+				"event:marketplace.published",
+				"remember_publication"
+			]
+		);
+	}
+
+	#[rstest]
+	#[tokio::test]
 	async fn publishing_needs_marketplace_publish_and_writes_nothing_without_it() {
 		let mut scope = Fixture::new();
 		scope.denied = Some("marketplace.publish".into());
@@ -740,6 +912,15 @@ mod duty_templates {
 			"{result:?}"
 		);
 		assert!(scope.writes().is_empty());
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn a_package_id_used_by_another_kind_conflicts() {
+		let mut scope = Fixture::new();
+		scope.kind = Some("skill".into());
+		let result = publish(&mut scope, &template(), &input(), "node", now()).await;
+		assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
 	}
 
 	#[rstest]
@@ -854,7 +1035,7 @@ mod apps {
 		},
 		ports::marketplace::PlaybookRecall,
 	};
-	use aidash_domain::apps::{AppListing, ListingOrigin};
+	use aidash_domain::apps::{AppListing, ListingOrigin, REGISTRY_KIND};
 
 	fn listing() -> AppListing {
 		AppListing {
@@ -882,6 +1063,51 @@ mod apps {
 			result["key"].as_str().unwrap().to_owned(),
 			result["digest"].as_str().unwrap().to_owned(),
 		)
+	}
+
+	#[tokio::test]
+	async fn a_published_app_reads_back_for_its_own_tenant_only() {
+		let mut scope = Fixture::new();
+
+		let (key, digest) = published(&mut scope).await;
+		let (version, read) = installable(&mut scope, &key, Some(&digest), "node")
+			.await
+			.unwrap();
+
+		assert_eq!(version.kind, REGISTRY_KIND);
+		assert_eq!(version.package_id, "acme.board");
+		assert_eq!(read, listing());
+		assert_eq!(
+			scope.audiences[&key].tenants,
+			BTreeSet::from(["owner".into()])
+		);
+	}
+
+	#[tokio::test]
+	async fn publishing_an_app_needs_marketplace_publish() {
+		let mut scope = Fixture::new();
+		scope.denied = Some("marketplace.publish".into());
+
+		let result = publish(&mut scope, &listing(), "Acme", Uuid::nil(), "node").await;
+
+		assert!(
+			matches!(result, Err(Error::ForbiddenBecause(_))),
+			"{result:?}"
+		);
+		assert!(scope.writes().is_empty());
+	}
+
+	#[tokio::test]
+	async fn only_the_reviewed_app_is_taken_in() {
+		let mut scope = Fixture::new();
+		let (key, _) = published(&mut scope).await;
+
+		let changed = installable(&mut scope, &key, Some("sha256:other"), "node").await;
+		assert!(matches!(changed, Err(Error::Conflict(_))));
+
+		scope.denied = Some("marketplace.install".into());
+		let denied = installable(&mut scope, &key, None, "node").await;
+		assert!(matches!(denied, Err(Error::ForbiddenBecause(_))));
 	}
 
 	#[rstest]

@@ -1389,4 +1389,21 @@ mod authority_tests {
 			reinhardt::StatusCode::CONFLICT
 		);
 	}
+
+	#[test]
+	fn a_peers_404_reads_as_forbidden_and_nothing_else_changes() {
+		assert!(matches!(
+			fold_not_found::<()>(Err(crate::Error::NotFound(
+				"the target Node did not find it".into()
+			))),
+			Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible
+			))
+		));
+		assert!(matches!(
+			fold_not_found::<()>(Err(crate::Error::Conflict("changed".into()))),
+			Err(crate::Error::Conflict(_))
+		));
+		assert_eq!(fold_not_found(Ok(7)).unwrap(), 7);
+	}
 }

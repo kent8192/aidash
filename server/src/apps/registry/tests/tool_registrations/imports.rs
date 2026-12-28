@@ -102,6 +102,183 @@ async fn a_public_skill_is_pinned_to_its_commit_with_only_its_resource_files(
 
 #[rstest]
 #[tokio::test]
+async fn several_skills_are_offered_for_a_choice_that_must_be_one_of_them(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange
+	let fixture = endpoint.await;
+	let (owner, _) = tenant(&fixture).await;
+	let github = GitHub::start().await;
+	github.repo(
+		"acme",
+		"multi",
+		Repo::public()
+			.file("other/deep/nest/c/SKILL.md", SKILL)
+			.file("skills/b/SKILL.md", SKILL)
+			.file("skills/a/SKILL.md", SKILL)
+			.file("skills/a/notes.md", "A notes"),
+	);
+	let url = "https://github.com/acme/multi";
+	// Act
+	let (listed_status, listed) = import_skill(&owner, json!({"url":url})).await;
+	let downloads_after_listing = github.downloads().len();
+	let (chosen_status, chosen) =
+		import_skill(&owner, json!({"url":url,"skill_path":"skills/b/SKILL.md"})).await;
+	let unlisted = import_skill(&owner, json!({"url":url,"skill_path":"skills/z/SKILL.md"})).await;
+	let (tree_status, tree) = import_skill(
+		&owner,
+		json!({"url":"https://github.com/acme/multi/tree/main/skills/a"}),
+	)
+	.await;
+	// Assert
+	assert_eq!(listed_status, 200, "{listed}");
+	assert_eq!(
+		listed,
+		json!({"skills":["skills/a/SKILL.md","skills/b/SKILL.md","other/deep/nest/c/SKILL.md"],"selected":null}),
+		"conventional Skill directories come first, and nothing is chosen for the caller"
+	);
+	assert_eq!(downloads_after_listing, 0, "listing reads no file contents");
+	assert_eq!(chosen_status, 200, "{chosen}");
+	assert_eq!(chosen["selected"]["path"], "skills/b/SKILL.md");
+	assert_eq!(unlisted.0, 400, "{}", unlisted.1);
+	assert_eq!(tree_status, 200, "{tree}");
+	assert_eq!(
+		tree["selected"]["path"], "skills/a/SKILL.md",
+		"a tree URL selects the Skill of its directory after resolving the longest real reference"
+	);
+	assert_eq!(tree["selected"]["files"][0]["path"], "notes.md");
+	assert!(
+		github
+			.requested()
+			.iter()
+			.any(|url| url.ends_with("/commits/main%2Fskills%2Fa")),
+		"the longest reference candidate is tried first"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_raw_skill_url_imports_the_root_skill_with_its_conventional_resources(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange
+	let fixture = endpoint.await;
+	let (owner, _) = tenant(&fixture).await;
+	let github = GitHub::start().await;
+	github.repo(
+		"acme",
+		"rooted",
+		Repo::public()
+			.file("SKILL.md", SKILL)
+			.file("references/notes.md", "Notes")
+			.file("templates/form.md", "Form")
+			.file("docs/ignored.md", "Not a Skill resource"),
+	);
+	// Act
+	let (status, body) = import_skill(
+		&owner,
+		json!({"url":"https://raw.githubusercontent.com/acme/rooted/main/SKILL.md"}),
+	)
+	.await;
+	// Assert
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(
+		body["selected"]["source"],
+		format!("https://github.com/acme/rooted/blob/{SHA}/SKILL.md")
+	);
+	let paths: Vec<&str> = body["selected"]["files"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|file| file["path"].as_str().unwrap())
+		.collect();
+	assert_eq!(paths, ["references/notes.md", "templates/form.md"]);
+	assert!(github.downloads().iter().all(|url| !url.contains("docs/")));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_skills_sh_page_imports_its_snapshot_and_refuses_what_a_registry_skill_cannot_hold(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange
+	let fixture = endpoint.await;
+	let (owner, _) = tenant(&fixture).await;
+	let github = GitHub::start().await;
+	github.snapshot(
+		"acme/skills/alpha",
+		json!({"files":[{"path":"SKILL.md","contents":SKILL},{"path":"references/a.md","contents":"A"}]}),
+	);
+	github.snapshot(
+		"acme/skills/twice",
+		json!({"files":[{"path":"SKILL.md","contents":SKILL},{"path":"SKILL.md","contents":SKILL}]}),
+	);
+	github.snapshot(
+		"acme/skills/headless",
+		json!({"files":[{"path":"references/a.md","contents":"A"}]}),
+	);
+	github.repo("acme", "skills", Repo::public().file("SKILL.md", SKILL));
+	// Act
+	let (status, body) =
+		import_skill(&owner, json!({"url":"https://skills.sh/acme/skills/alpha"})).await;
+	let (repository_status, repository) =
+		import_skill(&owner, json!({"url":"https://www.skills.sh/acme/skills"})).await;
+	// Assert
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["skills"], json!(["SKILL.md"]));
+	assert_eq!(
+		body["selected"]["source"], "https://skills.sh/acme/skills/alpha",
+		"a registry snapshot keeps the page it came from"
+	);
+	assert_eq!(body["selected"]["files"][0]["path"], "references/a.md");
+	assert_eq!(repository_status, 200, "{repository}");
+	assert_eq!(
+		repository["selected"]["source"],
+		format!("https://github.com/acme/skills/blob/{SHA}/SKILL.md"),
+		"a skills.sh repository page imports from the GitHub repository it names"
+	);
+	refused(
+		import_skill(&owner, json!({"url":"https://skills.sh/acme/skills/twice"})).await,
+		"registry Skill has an invalid file path",
+	);
+	refused(
+		import_skill(
+			&owner,
+			json!({"url":"https://skills.sh/acme/skills/headless"}),
+		)
+		.await,
+		"registry Skill has no SKILL.md",
+	);
+	refused(
+		import_skill(
+			&owner,
+			json!({"url":"https://skills.sh/acme/skills/alpha","skill_path":"other/SKILL.md"}),
+		)
+		.await,
+		"selected Skill does not match this registry page",
+	);
+	let before = github.requested().len();
+	refused(
+		import_skill(&owner, json!({"url":"https://skills.sh/p/pack"})).await,
+		"skills.sh pack URLs are not supported yet",
+	);
+	refused(
+		import_skill(
+			&owner,
+			json!({"url":"https://skills.sh/acme/skills/alpha?x=1"}),
+		)
+		.await,
+		"use a public https://skills.sh/owner/repo/skill URL",
+	);
+	assert_eq!(
+		github.requested().len(),
+		before,
+		"a refused page URL is never fetched"
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_skill_import_refuses_hidden_private_oversized_and_misaimed_sources(
 	#[future] endpoint: EndpointFixture,
 ) {
@@ -326,6 +503,53 @@ async fn an_agent_plugin_copy_is_stored_once_with_its_links_resolved_and_forbidd
 		1,
 		"the same tree is kept as one immutable copy"
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn several_agent_plugins_are_offered_for_a_choice_before_anything_is_stored(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange
+	let fixture = endpoint.await;
+	let (owner, _) = tenant(&fixture).await;
+	let github = GitHub::start().await;
+	let repo = plugin(Repo::public(), "plugins/a", "plugin-a");
+	let repo = plugin(repo, "plugins/b", "plugin-b");
+	let repo = plugin(repo, "node_modules/x", "vendored");
+	github.repo("acme", "many", repo);
+	let url = "https://github.com/acme/many";
+	// Act
+	let (listed_status, listed) = import_plugin(&owner, json!({"url":url})).await;
+	let downloads_after_listing = github.downloads().len();
+	let copies_after_listing = copies(&fixture).await;
+	let (chosen_status, chosen) =
+		import_plugin(&owner, json!({"url":url,"plugin_path":"plugins/b/"})).await;
+	let missing = import_plugin(&owner, json!({"url":url,"plugin_path":"plugins/z"})).await;
+	let (blob_status, blob) = import_plugin(
+		&owner,
+		json!({"url":"https://github.com/acme/many/blob/main/plugins/a/plugin.json"}),
+	)
+	.await;
+	// Assert
+	assert_eq!(listed_status, 200, "{listed}");
+	assert_eq!(
+		listed,
+		json!({"plugins":["plugins/a","plugins/b"],"selected":null}),
+		"a plugin under node_modules is never offered"
+	);
+	assert_eq!(downloads_after_listing, 0);
+	assert_eq!(copies_after_listing, 0);
+	assert_eq!(chosen_status, 200, "{chosen}");
+	assert_eq!(chosen["plugins"], json!(["plugins/b"]));
+	assert_eq!(
+		chosen["selected"]["reference"]["source"],
+		format!("https://github.com/acme/many/tree/{SHA}/plugins/b")
+	);
+	refused(missing, "AGENT_PLUGIN_NOT_FOUND: plugins/z");
+	assert_eq!(blob_status, 200, "{blob}");
+	assert_eq!(blob["selected"]["reference"]["name"], "plugin-a");
+	assert_eq!(copies(&fixture).await, 2);
 }
 
 #[rstest]

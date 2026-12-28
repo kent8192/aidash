@@ -244,3 +244,10 @@ async fn learning_refuses_unauthorized_input_before_the_model_call() {
 		assert_eq!(calls, 0);
 	}
 }
+
+#[tokio::test]
+async fn learning_refuses_causal_links_between_unadmitted_facts() {
+	let (learned, calls) = learn(memory_defaults::MEMORY_ID, versioned(), true, true).await;
+	assert!(matches!(learned, Err(Error::Invalid(_))));
+	assert_eq!(calls, 1);
+}

@@ -45,3 +45,28 @@ run "production_workflow_is_main_only" {
     error_message = "Only the approved main production workflow may deploy the isolated production project."
   }
 }
+run "production_broker_cannot_live_in_nonproduction" {
+  command = plan
+  variables { byok_broker_environments = ["production"] }
+  expect_failures = [var.byok_broker_environments]
+}
+run "production_project_cannot_equal_nonproduction" {
+  command = plan
+  variables {
+    deployment_tier            = "production"
+    staging_release_bucket     = "aidash-nonproduction-releases"
+    nonproduction_project_id   = "aidash-fixture"
+    nonproduction_state_bucket = "aidash-nonproduction-state"
+  }
+  expect_failures = [var.nonproduction_project_id]
+}
+run "production_state_cannot_equal_nonproduction" {
+  command = plan
+  variables {
+    deployment_tier            = "production"
+    staging_release_bucket     = "aidash-nonproduction-releases"
+    nonproduction_project_id   = "aidash-nonproduction-fixture"
+    nonproduction_state_bucket = "aidash-fixture-state"
+  }
+  expect_failures = [var.nonproduction_state_bucket]
+}

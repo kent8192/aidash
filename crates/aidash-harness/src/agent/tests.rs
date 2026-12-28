@@ -28,7 +28,7 @@ use aidash_domain::registry::bindings::{
 };
 use aidash_domain::registry::{EntityRef, Entry, rules};
 use aidash_domain::run_input::RunInput;
-use aidash_domain::run_state::StateRequirements;
+use aidash_domain::run_state::{PersistedCapability, StateRequirements};
 use aidash_domain::tool::providers::core_descriptor;
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -266,6 +266,7 @@ struct State {
 	human_media_pending: bool,
 	media_resolver: Option<media::Resolver>,
 	refresh_media: Option<media::Resolver>,
+	scratch: Option<media::Scratch>,
 	prompt_cache: Option<PromptCache>,
 	prompt_cache_ttl: Option<PromptCacheTtl>,
 	/// The caching decision each provider request was witnessed with.
@@ -1715,13 +1716,17 @@ impl ExecutionAuthority for Backend {
 	}
 	async fn model_media(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		request: MediaRequest<'_>,
 	) -> Result<Vec<ContentPart>> {
 		if let Some(after) = self.0.refresh_media
 			&& !self.0.requests.lock().unwrap().is_empty()
 		{
 			return after(request.selections());
+		}
+		if let Some(mut scratch) = self.0.scratch {
+			return aidash_application::execution::media::selected(outside, &mut scratch, request)
+				.await;
 		}
 		self.0
 			.media_resolver
@@ -2787,6 +2792,7 @@ fn fixture() -> Fixture {
 		human_media_pending: false,
 		media_resolver: None,
 		refresh_media: None,
+		scratch: None,
 		prompt_cache: None,
 		prompt_cache_ttl: None,
 		cache_decisions: Mutex::new(vec![]),
@@ -2862,6 +2868,62 @@ fn error_words(result: &Value) -> Option<String> {
 		.as_str()
 		.or_else(|| error["message"].as_str())
 		.map(str::to_owned)
+}
+
+#[rstest]
+fn task_model_effort_reaches_the_provider_configuration(mut fixture: Fixture) {
+	use aidash_domain::model::ReasoningEffort;
+	let config = fixture.backend.entry("model").config;
+	let mut snapshot = DeferredSnapshot::default().snapshot();
+	snapshot.task_model = Some(aidash_domain::TaskModel {
+		model: reference("model").local(),
+		reasoning_effort: Some(ReasoningEffort::High),
+	});
+	fixture.run.context.binding_snapshot = Some(Box::new(snapshot));
+	assert_eq!(
+		run_model_config(&fixture.run, config)
+			.unwrap()
+			.reasoning_effort,
+		Some(ReasoningEffort::High)
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn refused_tool_call_is_a_model_correctable_result(fixture: Fixture) {
+	let result = aidash_application::OutsideTx::test_root(async |outside| {
+		Executor::tool_delivery_result(
+			outside,
+			&fixture.backend,
+			&fixture.run,
+			Uuid::nil(),
+			"refused-call",
+			DeliveredTool {
+				name: "task_delegate",
+				arguments: &Value::Null,
+				index: 0,
+				replay_safe: true,
+			},
+			(
+				Err(Error::Refused(
+					"member needs a tool outside the allowance".into(),
+				)),
+				None,
+			),
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let boundary::Outcome::Refused(refused) = result else {
+		panic!("the call is refused, not run");
+	};
+	let refused = serde_json::to_value(refused).unwrap();
+	assert_eq!(refused["status"], "rejected", "{refused}");
+	assert_eq!(
+		error_words(&refused).as_deref(),
+		Some("member needs a tool outside the allowance")
+	);
 }
 
 /// A moved Task Pod and a recipient without room are the model's to answer: the
@@ -3013,6 +3075,86 @@ async fn a_node_that_did_not_answer_after_the_effect_passes_through_without_a_re
 }
 
 #[rstest]
+#[tokio::test]
+async fn remote_human_poll_preserves_waiting_until_home_answers(mut fixture: Fixture) {
+	let id = Uuid::new_v4();
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.remote_home = true;
+	state.scoped = true;
+	*state.human.lock().unwrap() = Some(HumanRequest {
+		id,
+		thread_id: fixture.run.thread_id,
+		run_id: fixture.run.id,
+		kind: "QUESTION".into(),
+		prompt: "Continue?".into(),
+		response: None,
+		created_at: fixture.run.updated_at,
+		answered_by: None,
+		answer_by: None,
+	});
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::Human {
+		request_id: id,
+		answer_by: None,
+		resume: ResumeState::Ready(ReadyState::default()),
+	}));
+	assert_eq!(
+		fixture.run.recovery.home_poll.delay(),
+		chrono::Duration::seconds(2)
+	);
+	for expected in [4, 8, 16, 30, 30] {
+		advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token)
+			.await
+			.unwrap();
+		assert_eq!(
+			fixture.run.recovery.home_poll.delay(),
+			chrono::Duration::seconds(expected)
+		);
+		assert!(
+			matches!(&fixture.run.state, RunState::Waiting(wait) if wait.request_id() == Some(id))
+		);
+	}
+	assert!(
+		fixture
+			.backend
+			.0
+			.writes
+			.lock()
+			.unwrap()
+			.iter()
+			.all(|(event, run)| event == "execution.waiting" && run.phase() == RunPhase::Waiting)
+	);
+	fixture
+		.backend
+		.0
+		.human
+		.lock()
+		.unwrap()
+		.as_mut()
+		.unwrap()
+		.response = Some(json!({"answer":"Continue"}));
+	advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token)
+		.await
+		.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Ready);
+	assert_eq!(
+		fixture.run.recovery.home_poll.delay(),
+		chrono::Duration::seconds(2)
+	);
+	assert_eq!(
+		fixture.backend.0.writes.lock().unwrap().last().unwrap().0,
+		"execution.resumed"
+	);
+	let calls = fixture.backend.0.calls.lock().unwrap();
+	assert_eq!(
+		calls
+			.iter()
+			.filter(|call| **call == "authority.human_read")
+			.count(),
+		6
+	);
+	assert!(!calls.contains(&"provider.infer"));
+}
+#[rstest]
 #[case::service(ExecutionFailure::ServiceOutage("Native memory".into()), "Native memory", false)]
 #[case::legacy_service(ExecutionFailure::ServiceOutage("Native memory".into()), "Native memory", true)]
 #[case::semantic(
@@ -3157,6 +3299,103 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 }
 
 #[rstest]
+#[tokio::test]
+async fn outage_safety_net_wake_extends_without_resuming_or_recording_resumed(
+	mut fixture: Fixture,
+) {
+	use aidash_application::ports::activation::OutageTurn;
+	use aidash_domain::run_state::OutageCadence;
+	use chrono::{Duration, Utc};
+
+	let now = Utc::now();
+	let old_wake = now - Duration::seconds(5);
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::Outage {
+		service: "ChatGPT plan usage limit".into(),
+		started_at: now - Duration::hours(1),
+		wake_at: old_wake,
+		cadence: OutageCadence::PlanAllowance,
+		cause: Some("plan_allowance".into()),
+		asked: None,
+		outage_id: Some("outage-plan-1".into()),
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	*fixture.backend.0.outage_turn.lock().unwrap() = OutageTurn::Wait {
+		kind: "Provider".into(),
+	};
+	let token = fixture.backend.0.token;
+	advance_run(&fixture.backend, &mut fixture.run, token)
+		.await
+		.unwrap();
+
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.outage_waiting");
+	assert_eq!(saved.phase(), RunPhase::Waiting);
+	let RunState::Waiting(wait) = &saved.state else {
+		panic!("expected WaitingState::Outage");
+	};
+	let WaitingState::Outage {
+		wake_at, outage_id, ..
+	} = wait.as_ref()
+	else {
+		panic!("expected WaitingState::Outage");
+	};
+	assert!(*wake_at > old_wake + Duration::minutes(40));
+	assert_eq!(outage_id.as_deref(), Some("outage-plan-1"));
+	assert!(
+		!fixture
+			.backend
+			.0
+			.writes
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|(kind, _)| kind == "execution.outage_resumed")
+	);
+}
+
+#[rstest]
+#[case(TaskStatus::Completed, RunPhase::Completed)]
+#[case(TaskStatus::Failed, RunPhase::Failed)]
+#[case(TaskStatus::Cancelled, RunPhase::Cancelled)]
+#[case(TaskStatus::Abandoned, RunPhase::Cancelled)]
+#[case(TaskStatus::Running, RunPhase::Completed)]
+#[tokio::test]
+async fn terminal_home_status_is_reconciled_without_another_provider_call(
+	mut fixture: Fixture,
+	#[case] status: TaskStatus,
+	#[case] phase: RunPhase,
+) {
+	// Arrange
+	fixture.backend.0.task.lock().unwrap().status = status;
+	if status == TaskStatus::Running {
+		fixture.run.state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+			target: FailureTarget::Failed,
+			wake_at: fixture.run.updated_at,
+			last_delivery_error: None,
+		}));
+		fixture
+			.run
+			.causes
+			.end(aidash_domain::run_state::TerminalCause::new(
+				aidash_domain::run_state::TerminalKind::HarnessFailure,
+			));
+	}
+	// Act
+	advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token)
+		.await
+		.unwrap();
+	// Assert
+	assert_eq!(fixture.run.phase(), phase);
+	let mut expected = vec!["inputs.deliver", "home.task"];
+	if status == TaskStatus::Running {
+		expected.push("home.transition");
+		assert_eq!(fixture.run.causes.terminal_cause, None);
+	}
+	expected.push("save");
+	assert_eq!(*fixture.backend.0.calls.lock().unwrap(), expected);
+	assert_eq!(fixture.backend.0.writes.lock().unwrap().len(), 1);
+}
+#[rstest]
 #[case(TaskStatus::Open, false)]
 #[case(TaskStatus::Claimed, false)]
 #[case(TaskStatus::Running, false)]
@@ -3299,6 +3538,56 @@ async fn successful_inference_completes_its_usage_record(mut fixture: Fixture) {
 			..Default::default()
 		}))
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn incomplete_usage_keeps_missing_counts_unknown_in_the_durable_context(
+	mut fixture: Fixture,
+) {
+	// Arrange
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.omit_output_usage = true;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+	// Assert
+	let writes = fixture.backend.0.writes.lock().unwrap();
+	let usage = serde_json::to_value(&writes.last().unwrap().1.context).unwrap()["usage"].clone();
+	assert_eq!(usage["output_tokens"], Value::Null);
+	let recorded = fixture.backend.0.usage.lock().unwrap();
+	let [(_, Some(UsageOutcome::Completed(reported)))] = recorded.as_slice() else {
+		panic!("one completed Usage Record")
+	};
+	assert_eq!(reported.output_tokens, None);
+}
+#[rstest]
+#[case::cancelled(true, None, UsageOutcome::Unknown)]
+#[case::rejected(false, Some(503), UsageOutcome::Rejected { class: "provider_rejected".into() })]
+#[tokio::test]
+async fn failed_inference_records_an_outcome_without_counts(
+	mut fixture: Fixture,
+	#[case] cancel: bool,
+	#[case] status: Option<u16>,
+	#[case] expected: UsageOutcome,
+) {
+	// Arrange
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.cancel_inference = cancel;
+	state.provider_status = status;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	// Act
+	let result = advance_sources(&mut fixture).await;
+	// Assert
+	if cancel {
+		assert!(matches!(result, Err(Error::Conflict(_))));
+	} else {
+		assert!(matches!(result, Err(Error::ProviderRejected { .. })));
+	}
+	let usage = fixture.backend.0.usage.lock().unwrap();
+	assert_eq!(usage.len(), 1);
+	assert_eq!(usage[0].1, Some(expected));
+	assert_eq!(fixture.run.phase(), RunPhase::Thinking);
 }
 #[rstest]
 #[tokio::test]
@@ -3590,6 +3879,84 @@ async fn l0_documents_hydrate_through_l0_path_without_persisting_body(mut fixtur
 	);
 }
 
+/// Native memory never degrades: a Run-start recall failure fails the step and
+/// records no recall (#1450).
+#[rstest]
+#[case::transient(|| Error::TemporaryDatabase(Box::new(std::io::Error::other("pool timed out"))), true)]
+#[case::permanent(|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied), false)]
+#[tokio::test]
+async fn run_start_memory_failure_propagates_without_recording_a_recall(
+	mut fixture: Fixture,
+	#[case] error: fn() -> Error,
+	#[case] temporary: bool,
+) {
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.start_memory_error = Some(error);
+	let result = advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token).await;
+	assert_eq!(
+		matches!(result, Err(Error::TemporaryDatabase(_))),
+		temporary
+	);
+	assert!(result.is_err());
+	assert!(
+		!fixture
+			.run
+			.context
+			.events()
+			.any(|event| matches!(event, ContextEvent::MemoryRecall { .. }))
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn ready_inference_and_completion_use_the_same_durable_executor(mut fixture: Fixture) {
+	// Arrange / Act: separate invocations model separate durable worker steps.
+	for _ in 0..3 {
+		advance_run(&fixture.backend, &mut fixture.run, fixture.backend.0.token)
+			.await
+			.unwrap();
+	}
+	// Assert
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert_eq!(
+		fixture.backend.0.task.lock().unwrap().status,
+		TaskStatus::Completed
+	);
+	let writes = fixture.backend.0.writes.lock().unwrap();
+	assert_eq!(
+		writes
+			.iter()
+			.map(|(event, _)| event.as_str())
+			.collect::<Vec<_>>(),
+		[
+			"execution.started",
+			"execution.sources_observed",
+			"model.completed",
+			"execution.completed"
+		]
+	);
+	let calls = fixture.backend.0.calls.lock().unwrap();
+	assert_eq!(
+		calls
+			.iter()
+			.filter(|&&name| name == "provider.infer")
+			.count(),
+		1
+	);
+	assert_eq!(
+		calls.iter().filter(|&&name| name == "home.output").count(),
+		0
+	);
+	assert_eq!(
+		calls
+			.iter()
+			.filter(|&&name| name == "home.complete")
+			.count(),
+		1
+	);
+}
+
 #[async_trait]
 impl aidash_application::ports::bindings::BindingResolver for Backend {
 	async fn tools(&self, _outside: &mut aidash_application::OutsideTx, _: &Run) -> Result<Tools> {
@@ -3796,6 +4163,113 @@ fn summary_dependencies_keep_a_message_whose_read_result_jev_truncated() {
 	assert!(dependencies.tool_call_ids.contains("read"));
 }
 
+#[rstest]
+fn only_message_reads_among_thread_records_are_summarizable() {
+	let thread_id = Uuid::from_u128(3);
+	let mut tools = Tools::new();
+	tools.insert("renamed_reader".into(), Arc::new(RecordReader));
+	tools.insert("renamed_observer".into(), Arc::new(Observer));
+	let event = |name: &str, arguments: Value| {
+		ContextEvent::tool(
+			ToolCall {
+				id: "call".into(),
+				name: name.into(),
+				arguments,
+			},
+			json!({"view":"workspace_observation_v1"}),
+		)
+	};
+	let message = json!({"kind":"message","id":Uuid::from_u128(7)});
+	assert!(summarizable(
+		&event("renamed_reader", message),
+		&tools,
+		thread_id
+	));
+	// Each of these records is filtered on its own, and a summary rechecks
+	// only message sources, so the events stay verbatim.
+	for kind in ["task", "event", "thread"] {
+		let record = json!({"kind":kind,"id":Uuid::from_u128(8)});
+		assert!(
+			!summarizable(&event("renamed_reader", record), &tools, thread_id),
+			"{kind}"
+		);
+	}
+	assert!(!summarizable(
+		&event("renamed_observer", json!({"offset":0,"limit":20})),
+		&tools,
+		thread_id
+	));
+	assert!(summarizable(
+		&event("read", json!({"path":"a"})),
+		&tools,
+		thread_id
+	));
+}
+
+#[rstest]
+#[tokio::test]
+async fn recovery_reuses_observed_memory_until_the_retrieval_key_changes(mut fixture: Fixture) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.conversation_memory = true;
+	state.provider_status = Some(503);
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+
+	// The provider failure leaves the source read durable, before any model output.
+	assert!(advance_sources(&mut fixture).await.is_err());
+	let saved = fixture
+		.backend
+		.0
+		.writes
+		.lock()
+		.unwrap()
+		.last()
+		.unwrap()
+		.1
+		.clone();
+	assert!(saved.context.source_observation.is_some());
+	fixture.run = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+	*fixture.backend.0.memory_value.lock().unwrap() = json!({"fact":"changed"});
+	assert!(advance_sources(&mut fixture).await.is_err());
+	{
+		let requests = fixture.backend.0.requests.lock().unwrap();
+		assert_eq!(
+			serde_json::to_value(&requests[0].context).unwrap(),
+			serde_json::to_value(&requests[1].context).unwrap()
+		);
+	}
+	assert_eq!(
+		fixture
+			.backend
+			.0
+			.calls
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|c| **c == "source.memory")
+			.count(),
+		1
+	);
+	fixture.run.step += 1;
+	fixture.backend.0.retrieval.lock().unwrap().index_revision = Some(2);
+	assert!(advance_sources(&mut fixture).await.is_err());
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_ne!(
+		serde_json::to_value(&requests[1].context).unwrap(),
+		serde_json::to_value(&requests[2].context).unwrap()
+	);
+	assert_eq!(
+		fixture
+			.backend
+			.0
+			.calls
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|c| **c == "source.memory")
+			.count(),
+		2
+	);
+}
 #[rstest]
 #[tokio::test]
 async fn source_revocation_stops_recovered_observations_before_inference(mut fixture: Fixture) {
@@ -4332,6 +4806,32 @@ async fn provider_overflow_releases_its_reservation_before_the_reduced_retry(mut
 
 #[rstest]
 #[tokio::test]
+async fn default_policy_retries_overflow_but_not_unrelated_rejections(mut fixture: Fixture) {
+	*fixture.backend.0.overflows.lock().unwrap() = 1;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.context.recovery.rejected.len(), 1);
+	assert!(
+		fixture.backend.0.requests.lock().unwrap()[0]
+			.max_output_tokens
+			.is_none()
+	);
+
+	let mut rejected = fixture_with(|state| {
+		state.context_policy = Some(recovery_policy(false));
+		state.provider_status = Some(400);
+	});
+	rejected.run.state = RunState::Thinking(ThinkingState::default());
+	assert!(matches!(
+		advance_sources(&mut rejected).await,
+		Err(Error::ProviderRejected { status: 400, .. })
+	));
+	assert!(rejected.run.context.recovery.is_initial());
+	assert!(!events(&rejected).contains(&"execution.context_overflow".to_owned()));
+}
+
+#[rstest]
+#[tokio::test]
 async fn summary_stage_reduces_history_and_keeps_the_journal(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.context_policy = Some(recovery_policy(true));
@@ -4433,6 +4933,18 @@ async fn invalid_summary_leaves_the_saved_context_unchanged(mut fixture: Fixture
 	assert!(
 		matches!(&usage[0].1, Some(UsageOutcome::Completed(reported)) if reported.cost.unwrap().nanocredits == 123)
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn default_policy_uses_the_agents_model_for_summary(mut fixture: Fixture) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.context_policy = None;
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	thinking_with_history(&mut fixture, 40);
+	advance_sources(&mut fixture).await.unwrap();
+	let summary = fixture.run.context.execution_summary.as_ref().unwrap();
+	assert_eq!(summary.provider.model.id, "model");
 }
 
 fn valid_summary() -> String {
@@ -4740,6 +5252,232 @@ async fn a_source_revoked_while_the_summarizer_runs_is_never_adopted(mut fixture
 }
 
 #[rstest]
+#[tokio::test]
+async fn a_source_revoked_before_the_summarizer_call_is_never_disclosed(mut fixture: Fixture) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	state.context_policy = Some(recovery_policy(true));
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	// The source is already revoked before the reservation: nothing is
+	// charged and nothing is disclosed.
+	state.summary_checks_before_revocation = Some(0);
+	thinking_with_history(&mut fixture, 40);
+	let before = fixture.run.context.history.clone();
+
+	assert!(matches!(
+		advance_sources(&mut fixture).await,
+		Err(Error::AuthorityRefused(ref refusal)) if refusal.tool == "compaction"
+	));
+
+	let calls = calls(&fixture);
+	assert!(!calls.contains(&"summarizer.infer"), "{calls:?}");
+	assert!(!calls.contains(&"reservation.admit"), "{calls:?}");
+	assert!(fixture.run.context.execution_summary.is_none());
+	assert_history_preserved(&fixture.run.context.history, &before);
+	let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
+	assert_eq!(attempts.len(), 1);
+	assert_eq!(attempts[0].1, Some(Outcome::Unauthorized));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_source_revoked_while_the_reservation_holds_releases_it(mut fixture: Fixture) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	state.context_policy = Some(recovery_policy(true));
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	// The check before the reservation passes; the source is revoked while
+	// the reservation, which may wait on remote admission, is acquired.
+	state.summary_checks_before_revocation = Some(1);
+	thinking_with_history(&mut fixture, 40);
+	let before = fixture.run.context.history.clone();
+
+	assert!(matches!(
+		advance_sources(&mut fixture).await,
+		Err(Error::AuthorityRefused(ref refusal)) if refusal.tool == "compaction"
+	));
+
+	let calls = calls(&fixture);
+	assert!(!calls.contains(&"summarizer.infer"), "{calls:?}");
+	assert!(!calls.contains(&"reservation.settle"), "{calls:?}");
+	let position = |name| calls.iter().position(|call| *call == name).unwrap();
+	assert!(position("reservation.admit") < position("reservation.abort"));
+	assert_history_preserved(&fixture.run.context.history, &before);
+	let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
+	assert_eq!(attempts.len(), 1);
+	assert_eq!(attempts[0].1, Some(Outcome::Unauthorized));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_trusted_local_summary_rechecks_its_sources_after_the_call(mut fixture: Fixture) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.context_policy = Some(recovery_policy(true));
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	// No authority guard holds; the checks before the call pass and the
+	// source is deleted while the summarizer call is in flight.
+	state.summary_checks_before_revocation = Some(2);
+	thinking_with_history(&mut fixture, 40);
+	let before = fixture.run.context.history.clone();
+
+	assert!(matches!(
+		advance_sources(&mut fixture).await,
+		Err(Error::AuthorityRefused(ref refusal)) if refusal.tool == "compaction"
+	));
+
+	let calls = calls(&fixture);
+	assert!(!calls.contains(&"reservation.admit"), "{calls:?}");
+	let summarized = calls.iter().position(|call| *call == "summarizer.infer");
+	let last_check = calls
+		.iter()
+		.rposition(|call| *call == "summary.dependencies");
+	assert!(summarized.is_some() && summarized < last_check, "{calls:?}");
+	assert!(fixture.run.context.execution_summary.is_none());
+	assert_history_preserved(&fixture.run.context.history, &before);
+	assert!(!events(&fixture).contains(&"context.compacted".to_owned()));
+	let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
+	assert_eq!(attempts.len(), 1);
+	assert_eq!(attempts[0].1, Some(Outcome::Unauthorized));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_carried_source_revoked_while_the_summarizer_runs_is_never_readopted(
+	mut fixture: Fixture,
+) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	state.context_policy = Some(recovery_policy(true));
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	thinking_with_history(&mut fixture, 40);
+	advance_sources(&mut fixture).await.unwrap();
+	// The first summary read message `carried`; the next merge absorbs none.
+	let carried = Uuid::from_u128(9);
+	let summary = fixture.run.context.execution_summary.as_mut().unwrap();
+	summary.dependencies.message_ids.insert(carried);
+	let first = summary.digest.clone();
+	thinking_with_history(&mut fixture, 40);
+	fixture
+		.backend
+		.journal_context(&fixture.run, fixture.backend.0.token)
+		.await
+		.unwrap();
+	// The checks before and after the second
+	// reservation pass; `carried` is revoked while the summarizer call is in
+	// flight.
+	let checks = calls(&fixture)
+		.iter()
+		.filter(|call| **call == "summary.dependencies")
+		.count();
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.summary_checks_before_revocation = Some(checks + 4);
+	state.revoked_message = Some(carried);
+	let earlier = calls(&fixture).len();
+
+	assert!(matches!(
+		advance_sources(&mut fixture).await,
+		Err(Error::AuthorityRefused(ref refusal)) if refusal.tool == "compaction"
+	));
+
+	let step = &calls(&fixture)[earlier..];
+	assert!(step.contains(&"summarizer.infer"), "{step:?}");
+	assert_eq!(
+		fixture
+			.run
+			.context
+			.execution_summary
+			.as_ref()
+			.unwrap()
+			.digest,
+		first
+	);
+	let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
+	assert_eq!(attempts.last().unwrap().1, Some(Outcome::Unauthorized));
+}
+
+#[rstest]
+#[tokio::test]
+async fn imported_history_is_journaled_whole_before_summary(mut fixture: Fixture) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.context_policy = Some(recovery_policy(true));
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	thinking_with_history(&mut fixture, 40);
+	// A pre-journal Run stores bare events and no cursor; loading imports them.
+	let mut stored = serde_json::to_value(&fixture.run.context).unwrap();
+	stored["history"] = json!(fixture.run.context.events().collect::<Vec<_>>());
+	stored.as_object_mut().unwrap().remove("journal");
+	fixture.run.context = serde_json::from_value(stored).unwrap();
+	let originals = fixture.run.context.history.clone();
+	assert_eq!(
+		fixture.run.context.journal.imported_through,
+		originals.len() as u64
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_history_preserved(&fixture.run.context.history, &originals);
+	let journal = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture
+			.backend
+			.context_journal(outside, fixture.run.id, 1, u64::MAX >> 1)
+			.await
+	})
+	.await
+	.unwrap();
+	assert_history_preserved(&journal, &originals);
+	let calls = calls(&fixture);
+	assert!(calls.contains(&"journal"));
+	assert!(!calls.contains(&"summarizer.infer"));
+}
+
+#[rstest]
+#[case(512)]
+#[case(8192)]
+#[tokio::test]
+async fn summary_and_main_inference_omit_output_caps_regardless_of_provider_maximum(
+	mut fixture: Fixture,
+	#[case] expected: u32,
+) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	state.context_policy = Some(recovery_policy(true));
+	state.summarizer_output_tokens = expected;
+	state.summarizer_window = 82_000;
+	state.model_reasoning = true;
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	// Replaying the prefix would expose the memory recall. The summary uses
+	// its standalone request, with the output budget available to the summary.
+	fixture.run.context.push(ContextEvent::MemoryRecall {
+		sources: vec![],
+		documents: vec![],
+		content: None,
+		legacy_unavailable: Default::default(),
+	});
+	thinking_with_history(&mut fixture, 40);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(events(&fixture).last().unwrap(), "context.compacted");
+	{
+		let requests = fixture.backend.0.requests.lock().unwrap();
+		let summary = requests
+			.iter()
+			.find(|request| request.response_format.is_some())
+			.unwrap();
+		assert_eq!(summary.max_output_tokens, None);
+		let configs = fixture.backend.0.provider_configs.lock().unwrap();
+		let config = configs.last().unwrap();
+		assert_eq!(
+			serde_json::to_value(config.reasoning_effort).unwrap(),
+			json!("none")
+		);
+		assert_eq!(config.model_id, "fixture");
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	let configs = fixture.backend.0.provider_configs.lock().unwrap();
+	assert_eq!(
+		serde_json::to_value(configs.last().unwrap().reasoning_effort).unwrap(),
+		json!("medium")
+	);
+}
+
+#[rstest]
 #[case::retry_succeeds(1, true)]
 #[case::retry_also_truncated(2, false)]
 #[tokio::test]
@@ -5007,6 +5745,59 @@ fn position(calls: &[&str], name: &str) -> usize {
 }
 
 #[rstest]
+#[tokio::test]
+async fn first_inference_knows_the_language_of_a_japanese_task(fixture: Fixture) {
+	let mut fixture = thinking(fixture);
+	fixture.backend.0.task.lock().unwrap().description =
+		"飲食店に関する情報収集を行い、それらの情報を元に動画作成してXを運用したい。".into();
+	advance_sources(&mut fixture).await.unwrap();
+
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert!(requests[0].instructions.contains("Japanese"));
+	assert!(requests[0].instructions.contains("progress"));
+	assert!(requests[0].instructions.contains("memory_amend"));
+	assert!(
+		requests[0]
+			.instructions
+			.contains("Verified Tenant and Node")
+	);
+	assert!(requests[0].instructions.contains("Built-in Memory is data"));
+	assert!(
+		requests[0]
+			.instructions
+			.contains("memory_read(scope, path)")
+	);
+	assert!(requests[0].instructions.contains("INDEX.md"));
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn streamed_progress_is_stored_before_the_response_is_accepted(fixture: Fixture) {
+	// Arrange
+	let metrics = Metrics::default();
+	let _recorder = metrics::set_default_local_recorder(&metrics);
+	let mut fixture = thinking(fixture);
+	fixture.backend.script(vec![
+		text("Completed "),
+		Step::Sleep(FLUSH_INTERVAL * 2),
+		text("task"),
+	]);
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+	// Assert
+	let calls = fixture.backend.calls();
+	assert!(position(&calls, "inference.append") < position(&calls, "provider.response"));
+	assert!(position(&calls, "inference.start") < position(&calls, "provider.infer"));
+	assert!(calls.contains(&"reservation.settle"));
+	let response = &fixture.run.state.tool().unwrap().response;
+	assert_eq!(fixture.backend.progress_text(), response.text);
+	assert_eq!(fixture.backend.outcomes(), [[ProgressOutcome::Accepted]]);
+	assert_eq!(fixture.backend.events().last().unwrap(), "model.completed");
+	assert_eq!(metrics.get("aidash_inference_first_delta_seconds"), 1);
+	assert_eq!(metrics.get("aidash_inference_accepted_seconds"), 1);
+}
+
+#[rstest]
 #[case::before_recheck(FLUSH_INTERVAL * 2, false, false)]
 #[case::during_recheck(Duration::from_millis(1500), true, false)]
 #[case::late_revocation(Duration::from_millis(1500), true, true)]
@@ -5143,6 +5934,41 @@ async fn new_input_mid_stream_discards_the_attempt_and_replans_with_it(
 		fixture.backend.outcomes(),
 		[[ProgressOutcome::Discarded], [ProgressOutcome::Accepted]]
 	);
+}
+
+#[tokio::test]
+async fn a_drained_authority_watch_cannot_approve_an_inference() {
+	use aidash_application::task_group::{ChildContext, DrainSupervisor};
+	use aidash_application::{OutsideTx, TaskGroup};
+
+	let result = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			let supervisor = DrainSupervisor::new(1);
+			let (started, checking) = tokio::sync::oneshot::channel();
+			let (stop, stopped) = tokio::sync::oneshot::channel();
+			let mut group = TaskGroup::new();
+			group
+				.try_spawn_with_context(
+					outside,
+					ChildContext::new().abort_under(supervisor.clone()),
+					async move {
+						started.send(()).unwrap();
+						let _ = stopped.await;
+						None
+					},
+				)
+				.unwrap();
+			let watch = InferenceRecheck {
+				watch: Some((group, stop)),
+			};
+			checking.await.unwrap();
+			supervisor.abort_and_drain().await;
+			watch.finish().await
+		},
+	))
+	.await;
+	assert!(matches!(result, Err(Error::TransactionPending)));
 }
 
 #[rstest]
@@ -5567,6 +6393,24 @@ async fn native_thinking_advertises_the_bound_tools(
 	assert!(request.max_output_tokens.is_none());
 }
 
+#[rstest]
+#[tokio::test]
+async fn structured3_advertises_subnode_thread_reads(mut fixture: Fixture) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.tools = default_tools();
+	state.harness_contract = aidash_domain::harness_contract::HarnessContract::Structured3;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	advance_sources(&mut fixture).await.unwrap();
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let reader = requests[0]
+		.tools
+		.iter()
+		.find(|tool| tool.name == "thread_read")
+		.unwrap();
+	assert!(reader.parameters["properties"].get("thread_id").is_some());
+	assert!(reader.description.contains("Subnode"));
+}
+
 /// Request contents collected from the typed Native envelopes.
 fn step_state(request: &ModelRequest) -> Value {
 	use aidash_domain::projection::native::{NativeMessage, Source};
@@ -5719,6 +6563,34 @@ async fn subnode_results_reach_the_model_inside_a_data_envelope(mut fixture: Fix
 }
 
 #[rstest]
+#[tokio::test]
+async fn a_tail_summary_cannot_satisfy_a_required_human_read(mut fixture: Fixture) {
+	run_message_catch_up(&mut fixture);
+	fixture.run.context.native_revision = ProjectionVersion::NativeV4;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		fixture.backend.events().last().unwrap(),
+		"execution.message_read_required"
+	);
+	assert_eq!(fixture.run.context.run_message_summary_seq, 1);
+	assert_eq!(
+		fixture.run.context.run_message_summary,
+		"The user wants a release checklist."
+	);
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let body = requests[0].input_body();
+	assert!(body.to_string().contains("only input 2 is later"));
+	assert_eq!(
+		fixture.backend.0.usage.lock().unwrap()[0]
+			.0
+			.projection_version,
+		4
+	);
+}
+
+#[rstest]
 #[case::original(ProjectionVersion::Native)]
 #[case::new_run(ProjectionVersion::NativeV4)]
 #[tokio::test]
@@ -5780,6 +6652,29 @@ async fn summarized_subnode_results_remain_data_references(
 
 #[rstest]
 #[tokio::test]
+async fn subnode_results_taken_in_by_media_remain_data_references(mut fixture: Fixture) {
+	run_message(&mut fixture);
+	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	let input = backend.inputs.get_mut().unwrap().first_mut().unwrap();
+	let mut value = serde_json::to_value(&*input).unwrap();
+	value["is_data"] = json!(true);
+	*input = serde_json::from_value(value).unwrap();
+	fixture.run.state = RunState::Thinking(ThinkingState {
+		media_intake_through_seq: Some(2),
+		..ThinkingState::default()
+	});
+	advance_sources(&mut fixture).await.unwrap();
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let state = step_state(requests.last().unwrap());
+	assert_eq!(state["subnode_results"]["items"][0]["trust"], "data");
+	assert_eq!(
+		state["subnode_results"]["items"][0]["content"]["record"]["id"],
+		json!(Uuid::from_u128(0x20))
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn old_subnode_result_references_are_bounded_and_remain_discoverable(mut fixture: Fixture) {
 	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	backend.tools = vec!["thread_observe"];
@@ -5810,6 +6705,53 @@ async fn old_subnode_result_references_are_bounded_and_remain_discoverable(mut f
 	let instruction = results["instruction"].as_str().unwrap();
 	assert!(instruction.contains("renamed_reader"));
 	assert!(instruction.contains("thread_observe"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn url_intents_are_rendered_from_their_records_only_into_steps_that_carry_them(
+	mut fixture: Fixture,
+) {
+	// Arrange: the Task asks for one page and a run message for another;
+	// their text says nothing about pages.
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	run_message(&mut fixture);
+	Arc::get_mut(&mut fixture.backend.0).unwrap().url_intents = vec![
+		aidash_domain::research::intent::UrlIntent {
+			input_key: None,
+			pages: vec!["https://example.com/notes".into()],
+		},
+		aidash_domain::research::intent::UrlIntent {
+			input_key: Some("input-2".into()),
+			pages: vec!["https://example.org/rollback".into()],
+		},
+	];
+
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let state = step_state(requests.last().unwrap());
+	assert_eq!(
+		state["url_intents"],
+		json!({
+			"instruction": aidash_domain::research::intent::URL_INTENT_INSTRUCTION,
+			"pages": ["https://example.com/notes", "https://example.org/rollback"],
+		})
+	);
+	assert_eq!(
+		state["run_messages"][0]["read_pages"],
+		json!(["https://example.org/rollback"])
+	);
+	assert_eq!(
+		state["run_messages"][0]["content"], "Also include the rollback steps.",
+		"the person's text is never rewritten"
+	);
+	assert_eq!(
+		state["task"]["description"],
+		fixture.backend.0.task.lock().unwrap().description
+	);
 }
 
 #[rstest]
@@ -5901,6 +6843,38 @@ async fn url_intents_of_summarized_run_messages_are_carried_forward(mut fixture:
 	advance_sources(&mut fixture).await.unwrap();
 
 	// Assert
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let state = step_state(requests.last().unwrap());
+	assert!(state.get("run_messages").is_none(), "{state}");
+	assert_eq!(
+		state["url_intents"]["pages"],
+		json!(["https://example.org/rollback"])
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn url_intents_of_run_messages_taken_in_by_media_intake_are_carried_forward(
+	mut fixture: Fixture,
+) {
+	// Arrange: a media-intake turn, which offers no tools, already took in
+	// the run message that asked for a page; the summary does not cover it.
+	fixture.run.state = RunState::Thinking(ThinkingState {
+		media_intake_through_seq: Some(2),
+		..ThinkingState::default()
+	});
+	run_message(&mut fixture);
+	fixture.run.observed_input_seq = 2;
+	Arc::get_mut(&mut fixture.backend.0).unwrap().url_intents =
+		vec![aidash_domain::research::intent::UrlIntent {
+			input_key: Some("input-2".into()),
+			pages: vec!["https://example.org/rollback".into()],
+		}];
+
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert: the page is still requested in the next actionable step.
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	let state = step_state(requests.last().unwrap());
 	assert!(state.get("run_messages").is_none(), "{state}");
@@ -6484,6 +7458,39 @@ async fn a_running_shell_suspends_without_delivering_an_intermediate_tool_result
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
 
+/// A command past its deadline is still saving its files, and one that has not
+/// started has no deadline yet. Both wait, so polling them never spins the model.
+#[rstest]
+#[case::past_its_deadline("running", Some(-60))]
+#[case::not_started("submitted", None)]
+#[tokio::test]
+async fn an_active_shell_waits_whatever_its_deadline_says(
+	mut fixture: Fixture,
+	#[case] status: &str,
+	#[case] deadline_in_seconds: Option<i64>,
+) {
+	let shell = Scripted::object("shell", "Shell");
+	let operation = Uuid::new_v4();
+	let mut output = json!({"status":status, "operation_id":operation});
+	if let Some(seconds) = deadline_in_seconds {
+		output["operation_deadline"] =
+			json!(chrono::Utc::now() + chrono::Duration::seconds(seconds));
+	}
+	*shell.outputs.lock().unwrap() = [output].into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert("shell".into(), shell);
+	respond(
+		&mut fixture.run,
+		vec![call("call-1", "shell", json!({"command":"sleep 1"}))],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(
+		matches!(&fixture.run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Operation { operation_id, .. } if *operation_id == operation))
+	);
+}
+
 #[rstest]
 #[case::python_during_wait(Some(1), 0, "code_interpreter", "python_poll")]
 #[case::python_after_wake(Some(2), 1, "code_interpreter", "python_poll")]
@@ -6630,6 +7637,50 @@ async fn a_woken_document_operation_completes_through_document_poll(
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
 
+/// The delegated exchange is over. Whatever ends the wait, the Run goes on with its
+/// receipt and learns why, and nothing is sent again.
+#[rstest]
+#[case::shared_release(Some(ExternalAgentSeatHoldState::Released), None, "shared_release")]
+#[case::declined(
+	Some(ExternalAgentSeatHoldState::Declined { reason: "no".into() }),
+	Some(-1),
+	"declined"
+)]
+#[case::own_reset(None, Some(-1), "reported_reset")]
+#[case::new_input(None, Some(60), "new_input")]
+#[tokio::test]
+async fn an_allowance_wait_ends_with_its_receipt_and_the_reason(
+	mut fixture: Fixture,
+	#[case] ended: Option<ExternalAgentSeatHoldState>,
+	#[case] reset_in: Option<i64>,
+	#[case] reason: &str,
+) {
+	let operation = Uuid::new_v4();
+	*fixture.backend.0.allowance_ended.lock().unwrap() = Some((operation, ended));
+	respond(
+		&mut fixture.run,
+		vec![call("call-1", "external_agent", json!({}))],
+	);
+	let mut resume = Box::new(fixture.run.state.tool().unwrap().clone());
+	resume.wait_result = Some(json!({"status": "allowance_exhausted", "operation_id": operation}));
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
+		resets_at: reset_in.map(|seconds| chrono::Utc::now() + chrono::Duration::seconds(seconds)),
+		resume,
+	}));
+	advance_sources(&mut fixture).await.unwrap();
+	let receipt = fixture
+		.run
+		.state
+		.tool()
+		.unwrap()
+		.wait_result
+		.clone()
+		.unwrap();
+	assert_eq!(receipt["allowance_resume_reason"], reason);
+	assert_eq!(receipt["status"], "allowance_exhausted");
+	assert_eq!(last_write(&fixture).0, "execution.resumed");
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_woken_shell_can_finish_when_poll_is_not_model_visible(mut fixture: Fixture) {
@@ -6698,6 +7749,77 @@ async fn new_input_keeps_wait_changes_without_running_the_rest_of_the_turn(
 		done(json!({"reason":"thread_event","changes":changes,"has_more":true}))
 	);
 	assert!(results.next().is_none());
+}
+
+#[test]
+fn queue_wake_keeps_only_a_committed_final_wave() {
+	let identity = aidash_domain::tool::builtin_contract("queue_enqueue")
+		.unwrap()
+		.identity;
+	let wave = Uuid::new_v4();
+	let mut data = json!({"queue":"pages","wave":wave,"final":true,"private":"omit"});
+	ToolOutcome::TeamAction(TeamActionOutcome::Enqueued { final_wave: true })
+		.write_receipt(&mut data);
+	let mut invocation = InvocationOutcome {
+		status: InvocationState::Completed,
+		agent_refusal: false,
+		result: Some(json!({"status":"waiting","data":data})),
+		uncertain_reason: None,
+		retrying: false,
+		unexecuted: false,
+	};
+	assert_eq!(
+		super::team_action_receipt(&identity, &invocation),
+		Some(("wave", json!(wave)))
+	);
+	invocation.agent_refusal = true;
+	assert_eq!(super::team_action_receipt(&identity, &invocation), None);
+	invocation.agent_refusal = false;
+	invocation.status = InvocationState::Started;
+	assert_eq!(super::team_action_receipt(&identity, &invocation), None);
+	invocation.status = InvocationState::Completed;
+	for (field, value) in [
+		("wave", json!("display name")),
+		("wave", Value::Null),
+		("team_wait", json!(false)),
+		("final", json!(false)),
+		("queue", json!("")),
+	] {
+		let mut invalid = invocation.result.clone().unwrap();
+		invalid["data"][field] = value;
+		let original = invocation.result.replace(invalid);
+		assert_eq!(super::team_action_receipt(&identity, &invocation), None);
+		invocation.result = original;
+	}
+}
+
+#[rstest]
+#[case::missing("work_return", "COMPLETED", false, None)]
+#[case::unfinished("work_return", "STARTED", false, Some("returned"))]
+#[case::refused("work_return", "COMPLETED", true, Some("returned"))]
+#[case::wrong_action("work_return", "COMPLETED", false, Some("passed"))]
+#[case::ordinary_wait("workspace_wait", "COMPLETED", false, Some("returned"))]
+fn team_wait_never_infers_acceptance(
+	#[case] name: &str,
+	#[case] status: &str,
+	#[case] agent_refusal: bool,
+	#[case] action: Option<&str>,
+) {
+	let invocation = InvocationOutcome {
+		agent_refusal,
+		status: status.parse().unwrap(),
+		result: action.map(
+			|a| json!({"status":"waiting","data":{"team_wait":true, "wait_seconds":3600, "status":a}}),
+		),
+		uncertain_reason: None,
+		retrying: false,
+		unexecuted: false,
+	};
+	let contract = aidash_domain::tool::builtin_contract(name).unwrap();
+	assert_eq!(
+		super::team_action_receipt(&contract.identity, &invocation),
+		None
+	);
 }
 
 /// A cell that printed and then failed delivered Journal text, so it counts as a read both
@@ -7094,6 +8216,27 @@ async fn thread_wait_defaults_and_clamps_its_ceiling(
 	assert!(*wake_at <= chrono::Utc::now() + chrono::Duration::seconds(seconds));
 }
 
+#[rstest]
+#[tokio::test]
+async fn thread_wait_defaults_to_an_hour_for_an_unfinished_owned_nonchild_task(
+	mut fixture: Fixture,
+) {
+	let wait = Scripted::object("workspace_wait", "Wait");
+	*wait.outputs.lock().unwrap() = [json!({"wait_seconds":300})].into();
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.owned_tasks_pending.store(true, Ordering::Release);
+	state.custom.insert("workspace_wait".into(), wait);
+	respond(
+		&mut fixture.run,
+		vec![call("call-1", "workspace_wait", json!({}))],
+	);
+	let before = chrono::Utc::now();
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(
+		matches!(&fixture.run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::TaskWait { wake_at, .. } if *wake_at >= before + chrono::Duration::hours(1)))
+	);
+}
+
 /// A Run that answers while its Task has unfinished children sleeps. Only a
 /// Task it created or delegated wakes it early, so the hour applies only while
 /// it has one; a person's or an earlier Run's children get the five-minute
@@ -7134,6 +8277,42 @@ async fn an_answer_with_children_pending_sleeps_only_as_long_as_something_can_wa
 	assert!(*wake_at >= before + chrono::Duration::seconds(seconds));
 	assert!(*wake_at <= chrono::Utc::now() + chrono::Duration::seconds(seconds));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[case::a_task_of_its_own(true, 3600)]
+#[case::only_other_childrens_tasks(false, 300)]
+#[tokio::test]
+async fn a_completion_refused_for_children_sleeps_only_as_long_as_something_can_wake_it(
+	mut fixture: Fixture,
+	#[case] owned: bool,
+	#[case] seconds: i64,
+) {
+	// The children appear after the Run last looked, so only completing finds them.
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.owned_tasks_pending.store(owned, Ordering::Release);
+	let mut pending = ChildTaskSummary::default();
+	pending.include_task(Uuid::new_v4(), TaskStatus::Running, 1);
+	*state.late_children.lock().unwrap() = Some(pending);
+	fixture.run.state = RunState::ToolCall(Box::new(ToolCallState {
+		response: ModelResponse {
+			text: "Done.".into(),
+			usage_complete: true,
+			..Default::default()
+		},
+		..Default::default()
+	}));
+	let before = chrono::Utc::now();
+	advance_sources(&mut fixture).await.unwrap();
+	let RunState::Waiting(wait) = &fixture.run.state else {
+		panic!("Run did not wait: {:?}", fixture.run.state)
+	};
+	let WaitingState::TaskWait { wake_at, .. } = wait.as_ref() else {
+		panic!("wrong wait")
+	};
+	assert!(*wake_at >= before + chrono::Duration::seconds(seconds));
+	assert!(*wake_at <= chrono::Utc::now() + chrono::Duration::seconds(seconds));
+	assert!(fixture.run.context.final_completion.is_none());
 }
 
 /// A wake says what has settled under the names `task_plan_read` gives it (ADR
@@ -7355,6 +8534,48 @@ async fn remote_wait_result_reports_fingerprint_change_without_task_details(mut 
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if *result == done(json!({"reason":"thread_event","changes":[{"kind":"terminal_tasks_changed"}],"has_more":false,"open_tasks":0})))));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn remote_child_resuming_changes_the_fingerprint_and_wakes_the_waiter(mut fixture: Fixture) {
+	let id = Uuid::new_v4();
+	let mut before = ChildTaskSummary::default();
+	before.include_task(id, TaskStatus::Blocked, 1);
+	let mut running = ChildTaskSummary::default();
+	running.include_task(id, TaskStatus::Running, 2);
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.remote_home = true;
+	*state.child_summary.lock().unwrap() = Some(running);
+	fixture.run.recovery.remote_task_fingerprint = Some(before.fingerprint());
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+		cursor: 0,
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+}
+
+#[rstest]
+#[tokio::test]
+async fn remote_child_reentering_blocked_wakes_the_waiter(mut fixture: Fixture) {
+	let id = Uuid::new_v4();
+	let mut before = ChildTaskSummary::default();
+	before.include_task(id, TaskStatus::Blocked, 1);
+	let mut after = ChildTaskSummary::default();
+	after.include_task(id, TaskStatus::Blocked, 3);
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.remote_home = true;
+	*state.child_summary.lock().unwrap() = Some(after);
+	fixture.run.recovery.remote_task_fingerprint = Some(before.fingerprint());
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+		cursor: 0,
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
 }
 
 #[rstest]
@@ -7884,6 +9105,267 @@ async fn overflow_recovery_evicts_loaded_capabilities_before_final_retry_even_wh
 }
 
 #[rstest]
+#[tokio::test]
+async fn overflow_recovery_summary_continuation_overflow_falls_through_to_fifo_eviction(
+	mut fixture: Fixture,
+) {
+	// Arrange: deferred Run whose history has no offloadable payloads so recovery
+	// enters Summary Stage directly with `!recovery.permits(shape)`. Both the main
+	// provider and the cached-prefix summary continuation overflow while `tool_05`
+	// is loaded. SummaryInvalid must not bypass FIFO eviction of loaded capabilities.
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.context_policy = Some(
+		serde_json::from_value(json!({
+			"version": "context-recovery/1",
+			"overflow_retries": 1
+		}))
+		.unwrap(),
+	);
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	thinking_with_history(&mut fixture, 12);
+	// The helper normally asks for a proactive summary even before a provider
+	// rejection. This test must exercise history reduction within recovery.
+	fixture.run.context.offload_reads.summary_pending = false;
+	for entry in &mut fixture.run.context.history {
+		if let ContextEvent::Tool { result, .. } = &mut entry.event {
+			*result = json!("small");
+		}
+	}
+	deferred_agent(&mut fixture);
+	let catalog = deferred_catalog(&fixture).await;
+	let output = load_output(&catalog, &fixture.run, "tool_05");
+	let update: ExposureUpdate = serde_json::from_value(output["exposure_update"].clone()).unwrap();
+	fixture.run.context.exposure.apply(&update);
+	fixture.run.context.exposure.delivery = Some(exposure::ExposureDelivery::InHistory);
+	fixture.run.context.exposure.advance(&catalog);
+	assert_eq!(fixture.run.context.exposure.loaded.len(), 1);
+	let initial_generation = fixture.run.context.exposure.head_generation;
+
+	*fixture.backend.0.overflow_if_tool.lock().unwrap() = Some("tool_05");
+	*fixture.backend.0.summary_overflow_if_tool.lock().unwrap() = Some("tool_05");
+
+	// Tick 1: primary request overflows with `tool_05` loaded.
+	for _ in 0..4 {
+		advance_sources(&mut fixture).await.unwrap();
+		if !fixture.run.context.recovery.is_initial() {
+			break;
+		}
+	}
+	assert_eq!(fixture.run.context.recovery.rejected.len(), 1);
+	assert_eq!(fixture.run.context.recovery.retry_limit, 1);
+	assert_eq!(fixture.run.context.recovery.retries_left(), 1);
+	{
+		let requests = fixture.backend.0.requests.lock().unwrap();
+		assert_eq!(requests.len(), 1, "the first request must be primary");
+		assert!(requests[0].response_format.is_none());
+		assert!(tool_names(&requests[0]).contains(&"tool_05"));
+	}
+
+	// Tick 2: summary continuation overflows with `tool_05` in its shared prefix;
+	// instead of terminating on SummaryInvalid, recovery falls through to FIFO eviction.
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(
+		fixture.run.context.exposure.loaded.is_empty(),
+		"summary continuation overflow must fall through to FIFO eviction"
+	);
+
+	// Remaining ticks finish the single allowed main retry without `tool_05`.
+	for _ in 0..6 {
+		if fixture.run.phase() == RunPhase::Completed {
+			break;
+		}
+		advance_sources(&mut fixture).await.unwrap();
+	}
+
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert!(fixture.run.context.exposure.head_generation > initial_generation);
+	assert!(fixture.run.context.recovery.is_initial());
+	assert_eq!(fixture.run.context.recovery.retry_limit, 0);
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let main_requests: Vec<&ModelRequest> = requests
+		.iter()
+		.filter(|req| req.response_format.is_none())
+		.collect();
+	let summary_requests: Vec<&ModelRequest> = requests
+		.iter()
+		.filter(|req| req.response_format.is_some())
+		.collect();
+	assert_eq!(
+		main_requests.len(),
+		2,
+		"expected original + exactly 1 main retry"
+	);
+	assert!(!summary_requests.is_empty());
+	assert!(tool_names(summary_requests[0]).contains(&"tool_05"));
+	assert!(tool_names(main_requests[0]).contains(&"tool_05"));
+	assert!(!tool_names(main_requests[1]).contains(&"tool_05"));
+	assert!(tool_names(main_requests[1]).contains(&"eager_tool"));
+	assert!(tool_names(main_requests[1]).contains(&"thread_read"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn overflow_recovery_falls_through_to_fifo_eviction_when_summary_stage_is_exhausted(
+	mut fixture: Fixture,
+) {
+	// Arrange: deferred Run whose Summary Stage allowance is already exhausted
+	// and whose history has no offloadable payloads. After a primary overflow
+	// with `tool_05` loaded, SummaryExhausted must still fall through to FIFO
+	// eviction without granting any extra summary calls.
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.context_policy = Some(
+		serde_json::from_value(json!({
+			"version": "context-recovery/1",
+			"overflow_retries": 1
+		}))
+		.unwrap(),
+	);
+	{
+		let mut attempts = state.compaction_attempts.lock().unwrap();
+		for _ in 0..16 {
+			attempts.push((
+				Attempt {
+					id: Uuid::new_v4(),
+					run_id: fixture.run.id,
+					stage: aidash_domain::context::recovery::Stage::Summary,
+					policy_version: "context-recovery/1".into(),
+					provider: "model@1.0.0#digest".into(),
+					source_from_seq: 1,
+					source_through_seq: 1,
+					base_revision: 0,
+					observed_input_seq: 0,
+					before_tokens: 100,
+				},
+				Some(Outcome::Adopted),
+			));
+		}
+	}
+	thinking_with_history(&mut fixture, 12);
+	fixture.run.context.offload_reads.summary_pending = false;
+	for entry in &mut fixture.run.context.history {
+		if let ContextEvent::Tool { result, .. } = &mut entry.event {
+			*result = json!("small");
+		}
+	}
+	deferred_agent(&mut fixture);
+	let catalog = deferred_catalog(&fixture).await;
+	let output = load_output(&catalog, &fixture.run, "tool_05");
+	let update: ExposureUpdate = serde_json::from_value(output["exposure_update"].clone()).unwrap();
+	fixture.run.context.exposure.apply(&update);
+	fixture.run.context.exposure.delivery = Some(exposure::ExposureDelivery::InHistory);
+	fixture.run.context.exposure.advance(&catalog);
+	let initial_generation = fixture.run.context.exposure.head_generation;
+	*fixture.backend.0.overflow_if_tool.lock().unwrap() = Some("tool_05");
+
+	// Tick 1: primary request overflows with `tool_05` loaded.
+	for _ in 0..4 {
+		advance_sources(&mut fixture).await.unwrap();
+		if !fixture.run.context.recovery.is_initial() {
+			break;
+		}
+	}
+	assert_eq!(fixture.run.context.recovery.rejected.len(), 1);
+	assert_eq!(fixture.run.context.recovery.retries_left(), 1);
+
+	// Tick 2: Summary Stage hits SummaryExhausted before any provider call and
+	// falls through directly to FIFO eviction of `tool_05`.
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(fixture.run.context.exposure.loaded.is_empty());
+
+	// Tick 3: retry succeeds without `tool_05` and with zero summary calls.
+	for _ in 0..4 {
+		if fixture.run.phase() == RunPhase::Completed {
+			break;
+		}
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert!(fixture.run.context.exposure.head_generation > initial_generation);
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert!(
+		requests.iter().all(|req| req.response_format.is_none()),
+		"exhausted Summary Stage must not dispatch any extra summary call"
+	);
+	assert_eq!(requests.len(), 2);
+	assert!(tool_names(&requests[0]).contains(&"tool_05"));
+	assert!(!tool_names(&requests[1]).contains(&"tool_05"));
+	assert!(tool_names(&requests[1]).contains(&"eager_tool"));
+	assert!(tool_names(&requests[1]).contains(&"thread_read"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn deferred_run_message_catch_up_advertises_only_mandatory_and_eager_tools(
+	mut fixture: Fixture,
+) {
+	// Arrange
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	run_message_catch_up(&mut fixture);
+	deferred_agent(&mut fixture);
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+	// Assert
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let [request] = requests.as_slice() else {
+		panic!("expected one provider request, got {}", requests.len());
+	};
+	assert_eq!(tool_names(request), ["eager_tool", "thread_read"]);
+	// Usage measures only the tool definitions the catch-up request sent.
+	let usage = fixture.run.context.usage.clone().unwrap().exposure.unwrap();
+	assert_eq!(
+		usage.schema_bytes,
+		request
+			.tools
+			.iter()
+			.map(|tool| exposure::tool_bytes(tool).unwrap())
+			.sum::<usize>()
+	);
+	assert!(
+		usage.exposed.iter().all(|(alias, _)| alias == "thread_read"
+			|| alias == "eager_tool"
+			|| alias.starts_with("skill_")),
+		"{:?}",
+		usage.exposed
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn deferred_media_intake_reports_no_tool_exposure(mut fixture: Fixture) {
+	// Arrange: an ordinary request whose human media intake continues.
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	run_message(&mut fixture);
+	deferred_agent(&mut fixture);
+	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	backend.human_media_pending = true;
+	backend.scoped = true;
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+	// Assert: no tools were sent, so none are measured as exposed.
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let [request] = requests.as_slice() else {
+		panic!("expected one provider request, got {}", requests.len());
+	};
+	assert!(
+		step_state(request)["turn_instructions"]
+			.to_string()
+			.contains("Media intake is continuing")
+	);
+	assert!(request.tools.is_empty());
+	let usage = fixture.run.context.usage.clone().unwrap().exposure.unwrap();
+	assert_eq!(usage.schema_bytes, 0);
+	let tools = mandatory_tools();
+	assert!(
+		usage
+			.exposed
+			.iter()
+			.all(|(alias, _)| alias != "eager_tool" && !tools.contains(&alias.as_str())),
+		"{:?}",
+		usage.exposed
+	);
+}
+
+#[rstest]
 #[case::fits(100_000, "execution.tool_recorded")]
 #[case::deferred(4_000, "execution.description_deferred")]
 #[tokio::test]
@@ -8282,6 +9764,37 @@ async fn an_early_read_with_a_refusal_note_names_the_stopped_call(mut fixture: F
 }
 
 #[rstest]
+#[case("journal_search", json!({"query":"Correction", "run_id": Uuid::new_v4()}))]
+#[case("journal_read", json!({"from_seq":1, "through_seq":2, "run_id": Uuid::new_v4()}))]
+#[tokio::test]
+async fn journal_fitting_reports_a_missing_run_to_the_model(
+	mut fixture: Fixture,
+	#[case] name: &str,
+	#[case] arguments: Value,
+) {
+	let tool = Scripted::builtin(name);
+	tool.outputs.lock().unwrap().push_back(json!({}));
+	tool.invalid_errors.lock().unwrap().push_back(
+		"Journal run not found. Check run_id, or omit it to search this Run's Journal.".into(),
+	);
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert(name.into(), tool);
+	let request = call("call-missing-run", name, arguments);
+	respond(&mut fixture.run, vec![request.clone()]);
+	fixture.run.state.tool_mut().unwrap().request_window = 100_000;
+
+	advance_sources(&mut fixture).await.unwrap();
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.tool_recorded");
+	assert_eq!(saved.state.tool().unwrap().cursor, 1);
+	assert!(
+		matches!(saved.context.events().last(), Some(ContextEvent::Tool { call, result, .. }) if call == &request && error_words(result).is_some_and(|message| message.contains("Check run_id")))
+	);
+}
+
+#[rstest]
 #[case::whole(100_000, Some(16))]
 #[case::cut(4_000, None)]
 #[case::deferred(1, Some(0))]
@@ -8388,6 +9901,67 @@ async fn skill_asset_reads_fit_the_remaining_request_budget(mut fixture: Fixture
 	assert_eq!(result["budget_limited"], true);
 	assert_eq!(call.arguments["max_chars"], page);
 	assert!(saved.state.tool().unwrap().request_tokens <= window);
+}
+
+/// The fit measures the event the Run records, envelope included, not the tool's receipt.
+#[rstest]
+#[tokio::test]
+async fn a_read_cut_to_fit_is_the_largest_one_that_fits_as_recorded(mut fixture: Fixture) {
+	// Arrange
+	deferred_agent(&mut fixture);
+	let asset = Scripted::builtin(SKILL_ASSET_READ);
+	let content = "z".repeat(40_000);
+	*asset.outputs.lock().unwrap() = [json!({
+		"alias": "guide", "path": "guide.md", "offset": 0,
+		"content": content, "next_offset": null, "truncated": false,
+	})]
+	.into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert(SKILL_ASSET_READ.into(), asset);
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"call-0",
+			SKILL_ASSET_READ,
+			json!({"alias": "guide", "path": "guide.md"}),
+		)],
+	);
+	let window = 4_000;
+	let tool_state = fixture.run.state.tool_mut().unwrap();
+	tool_state.request_window = window;
+	let used = tool_state.request_tokens;
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+	// Assert: the recorded event fits, and the same event with one more character does not.
+	// Intake then puts so large a result behind a marker: the Journal holds what was recorded.
+	let (_, saved) = last_write(&fixture);
+	let mut before = saved.context.clone();
+	let seq = before.history.pop().expect("tool result").seq;
+	let recorded = fixture
+		.backend
+		.0
+		.journal
+		.lock()
+		.unwrap()
+		.iter()
+		.find(|(id, entry)| *id == saved.id && entry.seq == seq)
+		.expect("the recorded result in the Journal")
+		.1
+		.event
+		.clone();
+	let growth = |event: &ContextEvent| context::tool_event_growth(&before, event);
+	assert!(used + growth(&recorded) <= window, "{recorded:?}");
+	let mut longer = recorded;
+	let ContextEvent::Tool { call, result, .. } = &mut longer else {
+		panic!("expected a tool result");
+	};
+	let kept = result["data"]["content"].as_str().unwrap().len();
+	call.arguments["max_chars"] = json!(kept + 1);
+	result["data"]["content"] = json!("z".repeat(kept + 1));
+	result["data"]["next_offset"] = json!(kept + 1);
+	assert!(used + growth(&longer) > window, "{kept}");
 }
 
 mod answer_deadline;
@@ -8593,6 +10167,53 @@ async fn recovered_run_resumes_with_identical_request_bytes(mut canonical: Fixtu
 	assert_eq!(count(&canonical, "source.skill"), 1);
 }
 
+#[rstest]
+#[tokio::test]
+async fn changed_skill_record_revision_reloads_only_the_skill_context(mut canonical: Fixture) {
+	Arc::get_mut(&mut canonical.backend.0).unwrap().skill_tool = true;
+	assert!(advance_sources(&mut canonical).await.is_err());
+	*canonical.backend.0.skill_revision.lock().unwrap() = Some(2);
+	*canonical.backend.0.skill_text.lock().unwrap() = "\nPinned Skills: changed\n".into();
+	canonical.run.step += 1;
+	assert!(advance_sources(&mut canonical).await.is_err());
+
+	assert_eq!(count(&canonical, "source.skill"), 2);
+	assert_eq!(count(&canonical, "source.memory"), 1);
+	assert!(
+		canonical.backend.0.requests.lock().unwrap()[1]
+			.instructions
+			.contains("Pinned Skills: changed")
+	);
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 0);
+
+	// Refreshing source metadata can bump the revision without
+	// changing the prompt. The prefix must remain fully protected.
+	*canonical.backend.0.skill_revision.lock().unwrap() = Some(3);
+	canonical.run.step += 1;
+	assert!(advance_sources(&mut canonical).await.is_err());
+	assert_eq!(count(&canonical, "provider.infer"), 3);
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 0);
+}
+
+/// Fixed content that leaves less headroom than the Run-stable quota must
+/// truncate the task snapshot, not admit a request that cannot fit.
+#[rstest]
+#[tokio::test]
+async fn oversized_fixed_content_truncates_the_snapshot_to_fit(mut canonical: Fixture) {
+	Arc::get_mut(&mut canonical.backend.0).unwrap().instructions = "x".repeat(100_000);
+	// Smaller than the Run-stable quota, larger than the remaining headroom.
+	let quota = context::stable_snapshot_quota(128_000);
+	canonical.backend.0.task.lock().unwrap().description = "d".repeat(quota - 4096);
+	assert!(matches!(
+		advance_sources(&mut canonical).await,
+		Err(Error::ProviderRejected { .. })
+	));
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	let content = requests[0].input_body().to_string();
+	assert!(content.contains("snapshot_truncated"));
+	assert!(requests[0].projection_bytes() <= 128_000);
+}
+
 /// URL intents render beside the bounded snapshot, so the snapshot leaves
 /// room for them rather than fitting alone and overflowing the request.
 #[rstest]
@@ -8626,6 +10247,24 @@ async fn url_intents_are_reserved_before_the_snapshot_is_bounded(mut canonical: 
 	);
 }
 
+/// A semantic read that fills its whole budget must still fit beside fixed
+/// content that leaves less headroom than the Run-fixed semantic budget.
+#[rstest]
+#[tokio::test]
+async fn semantic_budget_never_exceeds_the_remaining_headroom(mut canonical: Fixture) {
+	let state = Arc::get_mut(&mut canonical.backend.0).unwrap();
+	state.fill_semantic_budget = true;
+	// Leaves less request headroom than semantic_retrieval_budget(128000, 4096).
+	state.instructions = "x".repeat(110_000);
+	assert!(matches!(
+		advance_sources(&mut canonical).await,
+		Err(Error::ProviderRejected { .. })
+	));
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	assert!(requests[0].projection_bytes() <= 128_000);
+	assert!(requests[0].input_body().to_string().contains("mmmm"));
+}
+
 /// One plain step, then a run-message catch-up step on the same Run.
 async fn catch_up_requests(mut fixture: Fixture) -> (ModelRequest, ModelRequest) {
 	assert!(advance_sources(&mut fixture).await.is_err());
@@ -8644,6 +10283,18 @@ async fn catch_up_requests(mut fixture: Fixture) -> (ModelRequest, ModelRequest)
 	assert!(advance_sources(&mut fixture).await.is_err());
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	(requests[0].clone(), requests[1].clone())
+}
+
+#[tokio::test]
+async fn catch_up_keeps_turn_instructions_in_the_harness_envelope() {
+	let (plain, catch_up) = catch_up_requests(canonical(fixture())).await;
+	assert_eq!(plain.instructions, catch_up.instructions);
+	assert!(step_state(&plain).get("turn_instructions").is_none());
+	assert!(
+		step_state(&catch_up)["turn_instructions"]
+			.to_string()
+			.contains("Run-message catch-up")
+	);
 }
 
 /// The Run's effective model is an `anthropic/` route that declares `explicit`.
@@ -8708,6 +10359,40 @@ async fn requests_carry_breakpoints_unless_the_agent_opts_out(
 	assert!(
 		volatile.is_string(),
 		"the volatile message has no cache breakpoint"
+	);
+}
+
+/// A person may choose any model for the Task, so a route without breakpoints
+/// runs plainly and says why, also for an Agent stored with `explicit`.
+#[rstest]
+#[case::keyless(false, CacheResolution::Unsupported)]
+#[case::plan(true, CacheResolution::ProviderAutomatic)]
+#[tokio::test]
+async fn other_routes_run_without_breakpoints_and_record_why(
+	mut canonical: Fixture,
+	#[case] plan: bool,
+	#[case] resolution: CacheResolution,
+	#[values(None, Some(PromptCache::Explicit))] prompt_cache: Option<PromptCache>,
+) {
+	// Arrange
+	let state = Arc::get_mut(&mut canonical.backend.0).unwrap();
+	state.prompt_cache = prompt_cache;
+	state.plan_connection = plan;
+
+	// Act
+	let _ = advance_sources(&mut canonical).await;
+
+	// Assert
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	assert!(!requests[0].cache_breakpoints);
+	assert_eq!(
+		*canonical.backend.0.cache_decisions.lock().unwrap(),
+		[CacheDecision {
+			resolution,
+			breakpoints: false,
+			cache_ttl: None,
+		}]
 	);
 }
 
@@ -9074,6 +10759,101 @@ async fn fetched_sources_gain_delivery_only_after_an_accepted_exact_request(
 	assert_ne!(receipt.accepted_inference, usage.first().unwrap().0.attempt);
 }
 
+#[rstest]
+#[tokio::test]
+async fn a_pre_2014_witness_rebuilds_the_run_skill_envelope_once_before_dispatch(
+	mut canonical: Fixture,
+) {
+	use aidash_domain::provider::cache::Snapshot;
+	let text = "Release Skill summary rendered from its persisted contribution";
+	let mut contribution =
+		context::source::SourceContribution::from(context::source::SourceCandidate {
+			identity: context::source::CandidateIdentity {
+				source: QualifiedRef::builtin("aidash://node", "aidash.pdf"),
+				item: "registry_skills/aidash.pdf".into(),
+				revision: "sha256:pinned-release".into(),
+				range: None,
+			},
+			content: json!(text),
+			preview: text.into(),
+			provenance: vec![],
+			dependencies: vec![],
+			completeness: context::source::Completeness::Complete,
+			detail: None,
+			mandatory: false,
+		});
+	contribution.placement = Some(context::source::SourcePlacement {
+		slot: "registry_skills".into(),
+		pointer: String::new(),
+		volatility: Some(context::source::Volatility::Run),
+	});
+	canonical
+		.run
+		.context
+		.source_contributions
+		.push(contribution);
+	// The accepted request before the upgrade sealed the pinned rendering.
+	*canonical.backend.0.previous_witness.lock().unwrap() = Some(Snapshot::default());
+	assert!(advance_sources(&mut canonical).await.is_err());
+	{
+		let requests = canonical.backend.0.requests.lock().unwrap();
+		let sent = serde_json::to_string(&requests[0].context).unwrap();
+		assert!(sent.contains(text));
+		assert!(!sent.contains("sha256:pinned-release"));
+	}
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
+	// Rollback boundary: before the provider saw the public envelope, the Run
+	// was saved requiring a Worker that renders it without pins.
+	assert_eq!(pinned_skill_rendering_saves(&canonical), 1);
+	let pending = canonical
+		.run
+		.worker_snapshot(aidash_domain::run_state::RunEventKind::SkillRenderingPinned)
+		.unwrap()
+		.pending;
+	let requires = StateRequirements::from_pending(&pending).unwrap();
+	assert_eq!(
+		requires.unmet(PINNED_SKILL_WORKER),
+		["public_skill_rendering"]
+	);
+	assert!(requires.unmet(PersistedCapability::supported()).is_empty());
+
+	// That request's witness records the public rendering.
+	assert!(
+		canonical
+			.run
+			.context
+			.source_contributions
+			.iter()
+			.any(|item| item.identity.item == "registry_skills/aidash.pdf")
+	);
+	*canonical.backend.0.previous_witness.lock().unwrap() = Some(Snapshot {
+		public_skill_sources: true,
+		..Default::default()
+	});
+	canonical.run.step += 1;
+	assert!(advance_sources(&mut canonical).await.is_err());
+	assert_eq!(count(&canonical, "provider.infer"), 2);
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
+	assert_eq!(pinned_skill_rendering_saves(&canonical), 1);
+	assert!(canonical.run.recovery.public_skill_rendering);
+}
+
+/// Every capability except the one Workers built before #2014 lack.
+const PINNED_SKILL_WORKER: &[PersistedCapability] = &[
+	PersistedCapability::PlacementWait,
+	PersistedCapability::ToolBatchState,
+	PersistedCapability::DegradedContext,
+	PersistedCapability::McpCallState,
+	PersistedCapability::McpSentRound,
+	PersistedCapability::ConnectionWait,
+	PersistedCapability::EventWait,
+	PersistedCapability::UnassignedAbandonment,
+	PersistedCapability::EarlyUnassignedAbandonment,
+	PersistedCapability::OutageWait,
+	PersistedCapability::OutageRetryState,
+	PersistedCapability::ExternalAgentAllowanceWait,
+];
+
 fn pinned_skill_rendering_saves(fixture: &Fixture) -> usize {
 	fixture
 		.backend
@@ -9287,6 +11067,26 @@ async fn provider_registered_sources_join_existing_lifecycle_phases(mut canonica
 
 mod connections;
 
+#[test]
+fn cited_file_versions_are_named_by_path_and_digest_prefix() {
+	let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+	let record = serde_json::json!({
+		"content": "please correct this",
+		"citations": [
+			{"file_id": "00000000-0000-0000-0000-000000000001", "path": "index.html", "digest": digest},
+			{"file_id": "00000000-0000-0000-0000-000000000002", "path": "no-digest"}
+		]
+	});
+	assert_eq!(
+		cited_versions(&record),
+		vec![
+			"index.html@0123456789ab (File version 00000000-0000-0000-0000-000000000001)"
+				.to_string()
+		]
+	);
+	assert!(cited_versions(&serde_json::json!({"content": "plain"})).is_empty());
+}
+
 #[rstest]
 #[tokio::test]
 async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fixture: Fixture) {
@@ -9419,6 +11219,34 @@ async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fi
 	}
 }
 
+#[tokio::test]
+async fn a_model_learns_only_how_many_reference_files_exist() {
+	let mut fixture = fixture_with(|state| state.reference_files = 89);
+	thinking_with_history(&mut fixture, 0);
+	let _ = advance_sources(&mut fixture).await;
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let request = &requests[0];
+	assert!(
+		request
+			.instructions
+			.contains("You have 89 Reference files."),
+		"{}",
+		request.instructions
+	);
+	let sent = serde_json::to_string(request).unwrap();
+	assert!(!sent.contains("references/"), "{sent}");
+	assert!(!sent.contains("extracted.txt"), "{sent}");
+}
+
+#[tokio::test]
+async fn an_agent_without_reference_files_hears_nothing_about_them() {
+	let mut fixture = fixture();
+	thinking_with_history(&mut fixture, 0);
+	let _ = advance_sources(&mut fixture).await;
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert!(!requests[0].instructions.contains("Reference files"));
+}
+
 #[rstest]
 #[tokio::test]
 async fn intake_keeps_parallel_results_in_the_journal_before_offloading(mut fixture: Fixture) {
@@ -9517,6 +11345,36 @@ fn service_line(id: &str, methods: &[&str], description: &str) -> ExternalServic
 		methods: methods.iter().map(|method| (*method).to_owned()).collect(),
 		description: description.into(),
 	}
+}
+
+#[test]
+fn a_run_without_usable_external_services_hears_nothing_about_them() {
+	assert_eq!(external_services_section(&[]), None);
+}
+
+#[test]
+fn starting_instructions_list_each_usable_external_service() {
+	let section = external_services_section(&[
+		service_line("weather", &["GET"], "Forecasts by city"),
+		service_line("tickets", &["GET", "POST"], ""),
+	])
+	.unwrap();
+	assert!(section.contains("plain HTTP"), "{section}");
+	assert!(
+		section.contains("names the services usable now"),
+		"{section}"
+	);
+	assert!(
+		section.contains(
+			"- weather: http://services.aidash.internal/weather/ (methods GET): Forecasts by city"
+		),
+		"{section}"
+	);
+	assert!(
+		section
+			.contains("- tickets: http://services.aidash.internal/tickets/ (methods GET, POST)\n"),
+		"{section}"
+	);
 }
 
 /// A tool a Run does not have answers a Run executing for another Home in the words a blocked or
@@ -10400,6 +12258,40 @@ async fn a_conductor_ending_its_turn_with_running_tasks_waits_for_its_team(mut f
 	assert_eq!(event, "execution.waiting_for_team");
 }
 
+/// #1418 decision 2: a Running Task that is only a Work Queue has no member Task to wait
+/// on, and the Conductor still waits instead of being judged.
+#[rstest]
+#[tokio::test]
+async fn a_conductor_with_only_a_running_queue_task_waits_without_a_judgment(mut fixture: Fixture) {
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	let mut activity = plan_activity(vec![], vec![]);
+	activity
+		.tasks
+		.push(aidash_application::ports::execution::PlanTaskActivity {
+			task: "T3INV".into(),
+			execution: "running".into(),
+			started_at: None,
+			started_seconds_ago: None,
+			last_change_at: None,
+			last_change_seconds_ago: None,
+			queue: None,
+		});
+	*fixture.backend.0.plan_activity.lock().unwrap() = Some(activity);
+	respond(&mut fixture.run, vec![]);
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert!(
+		matches!(&fixture.run.state, RunState::Waiting(_)),
+		"{:?}",
+		fixture.run.state
+	);
+	assert!(fixture.run.recovery.team_wait);
+	assert_eq!(fixture.backend.task_value().status, TaskStatus::Open);
+	let (event, _) = last_write(&fixture);
+	assert_eq!(event, "execution.waiting_for_team");
+}
+
 /// #1418 decision 8: Tasks that are ready but not started are named once, without a
 /// Goal judgment; the same state at the next tool-less end reaches the judge.
 #[rstest]
@@ -10662,6 +12554,42 @@ async fn wait_filter_drains_snapshot_across_restarts_with_input(mut fixture: Fix
 }
 
 #[rstest]
+#[case::bound(true, json!(["process_list"]))]
+#[case::not_bound(false, Value::Null)]
+fn a_result_offers_a_way_forward_only_when_the_run_has_the_tool(
+	fixture: Fixture,
+	#[case] bound: bool,
+	#[case] available: Value,
+) {
+	// Arrange
+	let mut tools: Tools = BTreeMap::new();
+	if bound {
+		tools.insert("process_list".into(), Advertised::builtin("process_list"));
+	}
+	let missing =
+		aidash_domain::capabilities::faults::PodFault::ProcessUnavailable { id: "p1".into() };
+	let outcome =
+		boundary::Outcome::Refused(aidash_domain::agent_result::AgentResult::rejected(&missing));
+	let tool = Advertised::builtin("process_log");
+
+	// Act
+	let envelope = outcome
+		.envelope(
+			tool.as_ref(),
+			true,
+			false,
+			Duration::ZERO,
+			&fixture.run,
+			&tools,
+			false,
+		)
+		.unwrap();
+
+	// Assert
+	assert_eq!(envelope["error"]["available"], available);
+}
+
+#[rstest]
 #[case::attachment("attachment_copy", Some(("thread_read", "thread_read")), json!(["thread_read"]))]
 #[case::pinned(
 	"attachment_copy",
@@ -10764,6 +12692,42 @@ async fn pre_dispatch_outage_blocks_main_inference_without_recording_usage_or_at
 	);
 	assert!(!calls.contains(&"provider.infer"), "{calls:?}");
 	assert!(!calls.contains(&"reservation.settle"), "{calls:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn pre_dispatch_outage_blocks_summary_stage_without_compaction_or_usage_dispatch(
+	mut fixture: Fixture,
+) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	state.context_policy = Some(recovery_policy(true));
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	thinking_with_history(&mut fixture, 40);
+	*fixture.backend.0.admit_wait.lock().unwrap() = Some(provider_wait());
+
+	let err = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(
+		matches!(&err, Error::Port(source) if source.is::<aidash_application::recovery::ProviderAdmissionWait>()),
+		"{err:?}"
+	);
+	assert!(
+		fixture
+			.backend
+			.0
+			.compaction_attempts
+			.lock()
+			.unwrap()
+			.is_empty()
+	);
+	assert!(fixture.backend.0.usage.lock().unwrap().is_empty());
+	assert!(fixture.backend.0.attempts.lock().unwrap().is_empty());
+	let calls = calls(&fixture);
+	assert!(calls.contains(&"provider.admit"), "{calls:?}");
+	assert!(!calls.contains(&"compaction.begin"), "{calls:?}");
+	assert!(!calls.contains(&"usage.dispatch"), "{calls:?}");
+	assert!(!calls.contains(&"reservation.admit"), "{calls:?}");
+	assert!(!calls.contains(&"summarizer.infer"), "{calls:?}");
 }
 
 #[rstest]

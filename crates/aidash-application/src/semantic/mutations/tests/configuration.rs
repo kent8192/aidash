@@ -210,6 +210,37 @@ async fn tenant_model_configures_new_indexes_and_preserves_installed_generations
 
 #[rstest]
 #[tokio::test]
+async fn configuring_commits_one_complete_immutable_generation() {
+	let repository = Repository(Configuration::default());
+	let result = configure(&repository, Uuid::from_u128(1), 0, spec())
+		.await
+		.unwrap();
+	assert_eq!(result.revision, 1);
+	assert_eq!(result.spec, serde_json::to_value(spec()).unwrap());
+	assert_eq!(
+		*repository.0.calls.lock().unwrap(),
+		[
+			"begin",
+			"authorize",
+			"validate",
+			"thread",
+			"tenant",
+			"index",
+			"counts",
+			"replace",
+			"retire",
+			"record",
+			"active",
+			"reconfigure",
+			"schedule",
+			"image_rebuild",
+			"history",
+			"commit"
+		]
+	);
+}
+#[rstest]
+#[tokio::test]
 async fn identical_config_replays_before_size_checks_or_point_retirement() {
 	let repository = Repository(
 		Configuration::default()
@@ -273,6 +304,51 @@ async fn failed_configuration_does_not_commit_partial_generations(#[case] failur
 	if failure != "commit" {
 		assert!(!calls.contains(&"commit"));
 	}
+}
+#[rstest]
+#[case::negative(-1)]
+#[case::overflow(i64::MAX)]
+#[tokio::test]
+async fn invalid_revision_never_opens_a_database_transaction(#[case] revision: i64) {
+	let repository = Repository(Configuration::default());
+	assert_eq!(
+		configure(&repository, Uuid::from_u128(1), revision, spec())
+			.await
+			.unwrap_err()
+			.to_string(),
+		"invalid index revision"
+	);
+	assert!(repository.0.calls.lock().unwrap().is_empty());
+}
+#[rstest]
+#[case::sources((9,0),"index limit is below the current source count")]
+#[case::bytes((0,129),"semantic index max_input_bytes is below existing memory text")]
+#[tokio::test]
+async fn shared_index_lock_fences_configuration_against_existing_sources(
+	#[case] counts: (i64, usize),
+	#[case] reason: &str,
+) {
+	let repository = Repository(Configuration::default().with_counts(counts));
+	assert_eq!(
+		configure(&repository, Uuid::from_u128(1), 0, spec())
+			.await
+			.unwrap_err()
+			.to_string(),
+		reason
+	);
+	assert_eq!(
+		*repository.0.calls.lock().unwrap(),
+		[
+			"begin",
+			"authorize",
+			"validate",
+			"thread",
+			"tenant",
+			"index",
+			"counts",
+			"rollback"
+		]
+	);
 }
 #[rstest]
 #[tokio::test]

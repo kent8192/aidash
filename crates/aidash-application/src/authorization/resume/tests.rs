@@ -140,6 +140,22 @@ impl WorkerResumeScope for Scope {
 	}
 }
 #[rstest]
+#[tokio::test]
+async fn successful_resume_rechecks_execution_and_inference_under_one_lease(
+	repository: Repository,
+) {
+	crate::OutsideTx::test_root(async |outside| resume(outside, &repository).await)
+		.await
+		.unwrap();
+	let state = repository.0.lock().unwrap();
+	assert_eq!(
+		state.calls,
+		vec!["lease", "refresh", "guard", "inference", "release"]
+	);
+	assert_eq!(state.active, 0);
+	assert!(state.delays.is_empty());
+}
+#[rstest]
 #[case::refresh("refresh")]
 #[case::guard("guard")]
 #[case::inference("inference")]
@@ -174,6 +190,36 @@ async fn a_transient_boundary_discards_failed_state_and_rechecks_every_stage_on_
 	assert_eq!(state.leases, 2);
 	assert_eq!(state.active, 0);
 	assert_eq!(state.delays, vec![Duration::from_millis(250)]);
+}
+#[rstest]
+#[tokio::test]
+async fn repeated_transient_failures_keep_the_existing_exponential_backoff_capped_at_two_seconds(
+	repository: Repository,
+) {
+	repository.0.lock().unwrap().attempts.extend(
+		[Failure {
+			stage: "refresh",
+			retry: true,
+		}; 6],
+	);
+	crate::OutsideTx::test_root(async |outside| resume(outside, &repository).await)
+		.await
+		.unwrap();
+	let state = repository.0.lock().unwrap();
+	assert_eq!(
+		state.delays,
+		[250, 500, 1000, 2000, 2000, 2000].map(Duration::from_millis)
+	);
+	assert_eq!(state.leases, 7);
+	assert_eq!(
+		state
+			.calls
+			.iter()
+			.filter(|s| s.as_str() == "discard")
+			.count(),
+		6
+	);
+	assert_eq!(state.active, 0);
 }
 #[rstest]
 #[case::refresh("refresh")]
@@ -243,6 +289,19 @@ async fn remote_resume_uses_current_admission_and_never_falls_back_to_local_scop
 	assert_eq!(state.leases, 0);
 	assert!(state.delays.is_empty());
 }
+#[rstest]
+#[tokio::test]
+async fn remote_resume_refuses_revoked_scratch_space(repository: Repository) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.remote = true;
+		state.remote_scratch_denied = true;
+	}
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| resume(outside, &repository).await).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
+	));
+}
 
 #[rstest]
 #[case::refresh("refresh")]
@@ -265,4 +324,30 @@ async fn cancelling_reacquisition_releases_the_current_authority_lease(
 	assert_eq!(state.active, 0);
 	assert_eq!(state.calls.last().map(String::as_str), Some("release"));
 	assert!(state.delays.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn cancellation_during_backoff_holds_no_authority_transaction(repository: Repository) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.pending = Some("wait");
+		state.attempts.push_back(Failure {
+			stage: "refresh",
+			retry: true,
+		});
+	}
+	assert!(
+		tokio::time::timeout(
+			Duration::from_millis(10),
+			crate::OutsideTx::test_root(async |outside| resume(outside, &repository).await)
+		)
+		.await
+		.is_err()
+	);
+	let state = repository.0.lock().unwrap();
+	assert_eq!(state.active, 0);
+	assert_eq!(
+		state.calls,
+		vec!["lease", "refresh", "discard", "release", "wait"]
+	);
 }

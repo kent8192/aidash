@@ -1,5 +1,6 @@
 use super::*;
 use rstest::rstest;
+use serde_json::json;
 fn reference() -> Reference {
 	Reference {
 		entry: EntityRef {
@@ -30,4 +31,20 @@ fn invalid_reference_retains_the_existing_error_boundary(#[case] field: &str, #[
 		_ => row.digest = value.into(),
 	};
 	assert!(matches!(validate(&[row]), Err(Error::Invalid(_))));
+}
+#[rstest]
+fn serialized_reference_retains_exact_fields_and_unknown_field_rejection() {
+	let row = reference();
+	let value = serde_json::to_value(&row).unwrap();
+	assert_eq!(
+		value,
+		json!({"entry":{"id":"agent","version":"1.0.0"},"digest":row.digest})
+	);
+	assert_eq!(
+		serde_json::from_value::<Reference>(value.clone()).unwrap(),
+		row
+	);
+	let mut unknown = value;
+	unknown["other"] = json!(true);
+	assert!(serde_json::from_value::<Reference>(unknown).is_err());
 }

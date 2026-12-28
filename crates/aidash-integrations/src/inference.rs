@@ -1224,6 +1224,15 @@ pub(crate) fn exposure_rejection_flag(
 		})
 }
 
+#[cfg(test)]
+pub(crate) fn exposure_rejection(
+	status: u16,
+	body: Option<&Value>,
+	request: &ModelRequest,
+) -> Option<Error> {
+	exposure_rejection_flag(status, body, request.in_history_exposure)
+}
+
 /// The Credential Broker sends only this classification across the trust
 /// boundary. Its own request-body limit is handled before upstream dispatch.
 pub fn input_rejection_code(status: u16, body: Option<&Value>) -> Option<&'static str> {

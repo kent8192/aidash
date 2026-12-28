@@ -4,13 +4,17 @@
 
 """Adoption, DNS conflict and one-time credential handoff contracts."""
 
+import io
 import json
 import os
+import ssl
 import subprocess
 import sys
 import unittest
+import urllib.request
 from copy import deepcopy
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -19,6 +23,7 @@ from cloudflare_setup import (
     ALIASES,
     CloudflareAPI,
     SetupError,
+    bootstrap_token,
     check_routing_dns,
     discover_existing,
     gh,
@@ -109,6 +114,12 @@ class AdoptionTests(unittest.TestCase):
             ]
             with self.assertRaises(SetupError):
                 discover_existing(api, ACCOUNT, ZONE, "private@example.net")
+
+    def test_malformed_zone_id_is_never_guessed_or_sent_to_api(self):
+        api = Mock()
+        with self.assertRaises(SetupError):
+            discover_existing(api, ACCOUNT, "malformed-zone-id", "private@example.net")
+        api.call.assert_not_called()
 
     def test_opt_in_dns_does_not_replace_external_mx_or_duplicate_spf(self):
         proposal = [
@@ -225,6 +236,61 @@ class TokenHandoffTests(unittest.TestCase):
         self.assertEqual(outcome["status"], "secret_installed")
         self.assertNotIn(SECRET_VALUE, json.dumps(receipts) + json.dumps(outcome))
 
+    def test_failed_handoff_revokes_new_token_and_records_only_cleanup_metadata(self):
+        api, receipts = self.api(), []
+        with (
+            patch(
+                "cloudflare_setup.gh",
+                side_effect=[b"[]", SetupError("private operation failed")],
+            ),
+            self.assertRaises(SetupError) as failure,
+        ):
+            provision_sending_token(api, ACCOUNT, apply=True, journal=receipts.append)
+        self.assertEqual(
+            api.call.call_args_list[-1].args,
+            ("DELETE", f"accounts/{ACCOUNT}/tokens/{TOKEN_ID}"),
+        )
+        self.assertEqual(
+            failure.exception.receipt["status"], "revoked_after_handoff_failure"
+        )
+        self.assertNotIn(SECRET_VALUE, json.dumps(receipts) + str(failure.exception))
+
+    def test_active_orphan_token_is_not_duplicated(self):
+        api = self.api()
+        api.call.side_effect = [
+            {
+                "result": [
+                    {
+                        "id": TOKEN_ID,
+                        "name": "aidash-deployment-notifications",
+                        "status": "active",
+                    }
+                ]
+            }
+        ]
+        with (
+            patch("cloudflare_setup.gh", return_value=b"[]"),
+            self.assertRaises(SetupError),
+        ):
+            provision_sending_token(api, ACCOUNT, apply=True)
+        self.assertTrue(all(call.args[0] == "GET" for call in api.call.call_args_list))
+
+    def test_broad_or_unselectable_permission_never_creates_a_token(self):
+        for changes in (
+            {"name": "DNS Write"},
+            {"scopes": ["com.cloudflare.api.account.zone"]},
+            {"is_selectable": False},
+        ):
+            api = self.api()
+            group = api.inventory.return_value[0]
+            group.update(changes)
+            with (
+                patch("cloudflare_setup.gh", return_value=b"[]"),
+                self.assertRaises(SetupError),
+            ):
+                provision_sending_token(api, ACCOUNT, apply=True)
+            api.call.assert_not_called()
+
 
 class InventoryPaginationTests(unittest.TestCase):
     PATH = f"accounts/{ACCOUNT}/email/routing/addresses"
@@ -248,6 +314,17 @@ class InventoryPaginationTests(unittest.TestCase):
             [("GET", self.PATH), ("GET", self.PATH + "?page=2&per_page=50")],
         )
 
+    def test_existing_query_is_kept_and_its_page_size_replaced(self):
+        path = f"zones/{ZONE}/dns_records?name=aidash.run&per_page=100"
+        api = self.api(self.page([{"id": "1"}], 2, 1), self.page([{"id": "2"}], 2, 1))
+        self.assertEqual(len(api.inventory(path)), 2)
+        self.assertEqual(api.call.call_args_list[1].args[1], f"zones/{ZONE}/dns_records?name=aidash.run&per_page=1&page=2")
+
+    def test_single_page_without_result_info_is_complete(self):
+        api = self.api({"success": True, "result": [{"id": "1"}]})
+        self.assertEqual(api.inventory(self.PATH), [{"id": "1"}])
+        api.call.assert_called_once()
+
     def test_repeated_empty_oversized_or_unpageable_inventories_are_refused(self):
         item = {"id": "1"}
         for pages in (
@@ -268,6 +345,32 @@ class InventoryPaginationTests(unittest.TestCase):
 
 
 class SecretTransportTests(unittest.TestCase):
+    def test_provider_tls_certificate_verification_and_redirect_rejection(self):
+        api = CloudflareAPI("bootstrap_token_private_value")
+        api.opener.open = Mock(return_value=io.BytesIO(b'{"success":true,"result":[]}'))
+        api.call("GET", f"accounts/{ACCOUNT}/tokens")
+        self.assertEqual(
+            api.opener.open.call_args.args[0].full_url,
+            f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT}/tokens",
+        )
+        tls = next(
+            item
+            for item in api.opener.handlers
+            if isinstance(
+                item,
+                urllib.request.HTTPSHandler,
+            )
+        )
+        self.assertEqual(tls._context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(tls._context.check_hostname)
+        redirect = next(
+            item for item in api.opener.handlers if hasattr(item, "redirect_request")
+        )
+        self.assertIsNone(
+            redirect.redirect_request(
+                None, None, 302, "redirect", {}, "https://attacker.example"
+            )
+        )
 
     def test_gh_receives_generated_value_only_on_stdin_and_no_bootstrap_environment(
         self,
@@ -290,6 +393,16 @@ class SecretTransportTests(unittest.TestCase):
         self.assertEqual(command.call_args.kwargs["input"], SECRET_VALUE.encode())
         self.assertNotIn("CLOUDFLARE_API_TOKEN", command.call_args.kwargs["env"])
         self.assertNotIn(SECRET_VALUE, command.call_args.args[0])
+
+    def test_bootstrap_file_requires_private_permissions(self):
+        with TemporaryDirectory() as temporary:
+            source = Path(temporary) / "bootstrap-token"
+            source.write_text("bootstrap_token_private_value")
+            source.chmod(0o644)
+            with self.assertRaises(SetupError):
+                bootstrap_token(source)
+            source.chmod(0o600)
+            self.assertEqual(bootstrap_token(source), "bootstrap_token_private_value")
 
 
 if __name__ == "__main__":

@@ -185,6 +185,29 @@ mod tests {
 	}
 
 	#[test]
+	fn entries_are_sorted_by_node_kind_and_thread() {
+		let mut tally = Tally::new();
+		tally.record("aidash://local/b", Kind::Run, Uuid::from_u128(2));
+		tally.record("aidash://local/a", Kind::Task, Uuid::from_u128(2));
+		tally.record("aidash://local/a", Kind::Task, Uuid::from_u128(1));
+		tally.record("aidash://local/a", Kind::Event, Uuid::from_u128(3));
+		let order: Vec<_> = tally
+			.into_entries()
+			.into_iter()
+			.map(|entry| (entry.node, entry.kind, entry.thread_id.as_u128()))
+			.collect();
+		assert_eq!(
+			order,
+			vec![
+				("aidash://local/a".to_owned(), Kind::Task, 1),
+				("aidash://local/a".to_owned(), Kind::Task, 2),
+				("aidash://local/a".to_owned(), Kind::Event, 3),
+				("aidash://local/b".to_owned(), Kind::Run, 2),
+			]
+		);
+	}
+
+	#[test]
 	fn a_tool_result_carries_the_field_and_its_note_only_when_something_was_left_out() {
 		let mut ordinary = serde_json::json!({"matches": [], "unconfirmed": []});
 		for_tool(&mut ordinary);
@@ -226,5 +249,17 @@ mod tests {
 		other.record(NODE, Kind::SemanticEntry, Uuid::from_u128(1));
 		tally.merge(other);
 		assert_eq!(tally.into_entries()[0].count, 4);
+	}
+
+	#[test]
+	fn kinds_serialize_in_snake_case() {
+		assert_eq!(
+			serde_json::to_value(Kind::HumanRequest).unwrap(),
+			serde_json::json!("human_request")
+		);
+		assert_eq!(
+			serde_json::to_value(Kind::SemanticEntry).unwrap(),
+			serde_json::json!("semantic_entry")
+		);
 	}
 }

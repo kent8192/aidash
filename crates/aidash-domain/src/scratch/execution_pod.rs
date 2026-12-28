@@ -560,6 +560,75 @@ mod tests {
 	}
 
 	#[test]
+	fn existing_small_ceiling_can_inherit_reservations_and_respects_configured_bounds() {
+		let mut policy = PodCapacityPolicy::default();
+		let tenant = PodCapacityOverride {
+			cpu_millis: Some(50),
+			memory_bytes: Some(128 << 20),
+			..Default::default()
+		};
+		policy.check_override("tenant", &tenant).unwrap();
+		assert_eq!(
+			policy.describe(&tenant).reservation,
+			TaskPodReservation {
+				start_cpu_millis: 50,
+				floor_cpu_millis: 50,
+				start_memory_bytes: 128 << 20,
+				floor_memory_bytes: 128 << 20,
+			}
+		);
+		policy.minimum.start_cpu_millis = Some(100);
+		policy.validate().unwrap();
+		assert!(
+			policy
+				.check_override("tenant", &tenant)
+				.unwrap_err()
+				.to_string()
+				.contains("start_cpu_millis")
+		);
+	}
+
+	#[test]
+	fn task_pod_reservation_resolves_built_in_then_deployment_then_tenant() {
+		let policy = PodCapacityPolicy::default();
+		let built_in = policy.describe(&PodCapacityOverride::default());
+		assert_eq!(built_in.reservation, TaskPodReservation::default());
+		assert_eq!(built_in.reservation_source, PodCapacitySource::BuiltIn);
+		assert_eq!(
+			serde_json::to_value(built_in.reservation).unwrap(),
+			serde_json::json!({
+				"start_cpu_millis": 250,
+				"floor_cpu_millis": 100,
+				"start_memory_bytes": 512 << 20,
+				"floor_memory_bytes": 256 << 20,
+			})
+		);
+
+		let mut deployment = PodCapacityPolicy::default();
+		deployment.defaults.start_memory_bytes = Some(768 << 20);
+		deployment.defaults.floor_memory_bytes = Some(384 << 20);
+		let from_deployment = deployment.describe(&PodCapacityOverride::default());
+		assert_eq!(from_deployment.reservation.start_memory_bytes, 768 << 20);
+		assert_eq!(from_deployment.reservation.floor_memory_bytes, 384 << 20);
+		assert_eq!(
+			from_deployment.reservation_source,
+			PodCapacitySource::Deployment
+		);
+
+		let tenant = PodCapacityOverride {
+			start_cpu_millis: Some(500),
+			floor_cpu_millis: Some(200),
+			..Default::default()
+		};
+		let from_tenant = deployment.describe(&tenant);
+		assert_eq!(from_tenant.reservation.start_cpu_millis, 500);
+		assert_eq!(from_tenant.reservation.floor_cpu_millis, 200);
+		// The Tenant set no memory value, so the Deployment's survives.
+		assert_eq!(from_tenant.reservation.start_memory_bytes, 768 << 20);
+		assert_eq!(from_tenant.reservation_source, PodCapacitySource::Tenant);
+	}
+
+	#[test]
 	fn task_pod_reservation_must_fit_between_its_floor_and_the_capacity() {
 		let policy = PodCapacityPolicy::default();
 		let inverted = PodCapacityOverride {
@@ -598,6 +667,67 @@ mod tests {
 			..Default::default()
 		};
 		assert!(policy.check_override("tenant", &fits).is_ok());
+	}
+
+	#[test]
+	fn adaptive_storage_resolves_built_in_then_deployment_then_tenant() {
+		let policy = PodCapacityPolicy::default();
+		let built_in = policy.describe(&PodCapacityOverride::default());
+		assert_eq!(built_in.capacity.storage_bytes, 20 << 30);
+		assert_eq!(built_in.start_storage_bytes, 2 << 30);
+		assert_eq!(built_in.floor_storage_bytes, 1 << 30);
+		assert!(built_in.adaptive_storage);
+		assert_eq!(built_in.start_storage_source, PodCapacitySource::BuiltIn);
+		assert_eq!(built_in.floor_storage_source, PodCapacitySource::BuiltIn);
+		assert_eq!(built_in.adaptive_storage_source, PodCapacitySource::BuiltIn);
+
+		let legacy: PodCapacityOverride =
+			serde_json::from_value(serde_json::json!({"storage_bytes": 8_u64 << 30})).unwrap();
+		assert_eq!(legacy.start_storage_bytes, None);
+		assert_eq!(legacy.floor_storage_bytes, None);
+		assert_eq!(legacy.adaptive_storage, None);
+
+		let mut deployment = PodCapacityPolicy::default();
+		deployment.defaults.start_storage_bytes = Some(4 << 30);
+		deployment.defaults.floor_storage_bytes = Some(2 << 30);
+		deployment.defaults.adaptive_storage = Some(false);
+		deployment.validate().unwrap();
+		let from_deployment = deployment.describe(&PodCapacityOverride::default());
+		assert_eq!(from_deployment.start_storage_bytes, 4 << 30);
+		assert_eq!(from_deployment.floor_storage_bytes, 2 << 30);
+		assert!(!from_deployment.adaptive_storage);
+		assert_eq!(
+			from_deployment.start_storage_source,
+			PodCapacitySource::Deployment
+		);
+		assert_eq!(
+			from_deployment.floor_storage_source,
+			PodCapacitySource::Deployment
+		);
+		assert_eq!(
+			from_deployment.adaptive_storage_source,
+			PodCapacitySource::Deployment
+		);
+
+		let tenant = PodCapacityOverride {
+			start_storage_bytes: Some(3 << 30),
+			adaptive_storage: Some(true),
+			..Default::default()
+		};
+		deployment.check_override("tenant", &tenant).unwrap();
+		let from_tenant = deployment.describe(&tenant);
+		assert_eq!(from_tenant.start_storage_bytes, 3 << 30);
+		assert_eq!(from_tenant.floor_storage_bytes, 2 << 30);
+		assert!(from_tenant.adaptive_storage);
+		assert_eq!(from_tenant.start_storage_source, PodCapacitySource::Tenant);
+		assert_eq!(
+			from_tenant.floor_storage_source,
+			PodCapacitySource::Deployment
+		);
+		assert_eq!(
+			from_tenant.adaptive_storage_source,
+			PodCapacitySource::Tenant
+		);
 	}
 
 	#[test]

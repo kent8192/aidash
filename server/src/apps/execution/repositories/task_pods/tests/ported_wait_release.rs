@@ -817,6 +817,78 @@ async fn a_live_volume_is_inspected_past_its_last_saved_tree(#[future] database:
 	assert_eq!(paths, ["/etc/recent.conf", "/etc/saved.conf"]);
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_late_unnamed_delete_cannot_substitute_the_successors_generation(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let calls = Arc::new(Mutex::new(0));
+	let endpoint = stow_runner(
+		Arc::new(Mutex::new(ReleaseBehavior::AlwaysOk)),
+		calls.clone(),
+		Vec::new(),
+	)
+	.await;
+	let rig = Rig::new(&db, Some(&endpoint)).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
+		.await;
+	rig.step(
+		layer,
+		observed(
+			&placed,
+			ObservationKind::TerminationConfirmed { uid: "old".into() },
+			now,
+		),
+		now,
+	)
+	.await;
+	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Releasing);
+	let successor = rig.task().await;
+	rig.step(layer, Event::HandedOver { task_id: successor }, now)
+		.await;
+	let (_, next) = rig.place(successor).await;
+	// The successor also releases without ever obtaining a claim. Only its
+	// command is due later. The old command must not reach the Runner now.
+	let later = now + chrono::Duration::hours(1);
+	rig.step(layer, Event::TaskEnded { stop_at: later }, later)
+		.await;
+	rig.step(
+		layer,
+		observed(
+			&next,
+			ObservationKind::TerminationConfirmed { uid: "new".into() },
+			later,
+		),
+		later,
+	)
+	.await;
+	assert_eq!(
+		rig.commands(layer)
+			.await
+			.iter()
+			.filter(|c| matches!(c, Command::DeleteVolume { claim_uid: None }))
+			.count(),
+		2
+	);
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
+	assert_eq!(*calls.lock().unwrap(), 0);
+	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Releasing);
+	assert_eq!(
+		rig.commands(layer)
+			.await
+			.iter()
+			.filter(|c| matches!(c, Command::DeleteVolume { claim_uid: None }))
+			.count(),
+		1
+	);
+}
+
 /// The volume deletions queued for `layer`, as stored.
 async fn deletions(rig: &Rig, layer: Uuid) -> Vec<TaskLayerCommand> {
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();

@@ -1,6 +1,6 @@
 use super::*;
-use crate::ports::registry::FetchedPlugin;
-use aidash_domain::agent_plugin::{MCP_SCHEMA, PLUGIN_SCHEMA};
+use crate::{Error, ports::registry::FetchedPlugin};
+use aidash_domain::agent_plugin::{Component, MCP_SCHEMA, Outcome, PLUGIN_SCHEMA};
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Mutex;
@@ -63,6 +63,23 @@ fn fetched(files: Vec<PluginFile>) -> PluginFetch {
 }
 
 #[tokio::test]
+async fn a_repository_with_several_plugins_returns_the_choice_untouched() {
+	let source = FakeSource::answering(Ok(PluginFetch::Choose(vec![
+		String::new(),
+		"plugins/review".into(),
+	])));
+	let result = AgentPluginImport::new(source.clone())
+		.import(request(None))
+		.await
+		.unwrap();
+	assert_eq!(
+		result,
+		PluginImport::Choose(vec![String::new(), "plugins/review".into()])
+	);
+	assert_eq!(source.requests.lock().unwrap().as_slice(), [request(None)]);
+}
+
+#[tokio::test]
 async fn a_valid_directory_is_loaded_and_its_provenance_passes_through() {
 	let files = vec![
 		manifest("review"),
@@ -107,4 +124,67 @@ async fn a_valid_directory_is_loaded_and_its_provenance_passes_through() {
 		source.requests.lock().unwrap().as_slice(),
 		[request(Some("plugins/review"))]
 	);
+}
+
+#[tokio::test]
+async fn a_skipped_part_is_reported_and_does_not_refuse_the_plugin() {
+	let files = vec![
+		manifest("review"),
+		file("skills/broken/SKILL.md", "no front matter"),
+	];
+	let result = AgentPluginImport::new(FakeSource::answering(Ok(fetched(files))))
+		.import(request(None))
+		.await
+		.unwrap();
+	let PluginImport::Loaded { plugin, .. } = result else {
+		panic!("the plugin loads");
+	};
+	assert!(plugin.skills.is_empty());
+	assert!(plugin.findings.iter().any(|finding| {
+		finding.component == Component::Skill("broken".into())
+			&& finding.outcome == Outcome::Skipped
+	}));
+}
+
+#[tokio::test]
+async fn an_invalid_manifest_is_refused_with_the_domain_code() {
+	let files = vec![file("plugin.json", "[]")];
+	let error = AgentPluginImport::new(FakeSource::answering(Ok(fetched(files))))
+		.import(request(None))
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(
+			&error,
+			Error::Domain(aidash_domain::Error::Invalid(message))
+				if message.starts_with("AGENT_PLUGIN_INVALID_MANIFEST")
+		),
+		"{error:?}"
+	);
+}
+
+#[tokio::test]
+async fn a_directory_without_a_manifest_is_refused() {
+	let files = vec![file("README.md", "docs")];
+	let error = AgentPluginImport::new(FakeSource::answering(Ok(fetched(files))))
+		.import(request(None))
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(
+			&error,
+			Error::Domain(aidash_domain::Error::Invalid(message)) if message == "AGENT_PLUGIN_NO_MANIFEST"
+		),
+		"{error:?}"
+	);
+}
+
+#[tokio::test]
+async fn a_source_failure_reaches_the_caller_unchanged() {
+	let source = FakeSource::answering(Err(Error::Invalid("AGENT_PLUGIN_NOT_FOUND".into())));
+	let error = AgentPluginImport::new(source)
+		.import(request(None))
+		.await
+		.unwrap_err();
+	assert!(matches!(error, Error::Invalid(message) if message == "AGENT_PLUGIN_NOT_FOUND"));
 }

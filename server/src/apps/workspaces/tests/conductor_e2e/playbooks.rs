@@ -156,6 +156,52 @@ async fn a_thread_started_as_written_runs_one_task_playbook(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn as_written_with_two_playbooks_is_refused(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let team = saved_team(&fixture).await;
+	let first = register_playbook(&team, "first-team", one_task_playbook(agent_seat())).await;
+	approve_playbook(&team, &first).await;
+	let second = register_playbook(&team, "second-team", one_task_playbook(agent_seat())).await;
+	approve_playbook(&team, &second).await;
+
+	let (status, body) = start_thread(&team, json!([first, second]), "as_written").await;
+
+	assert_eq!(status, 400, "{body}");
+	assert!(
+		body.to_string().contains("exactly one Playbook"),
+		"the refusal names the reason: {body}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn as_written_with_an_open_seat_is_refused_naming_each_seat(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let team = saved_team(&fixture).await;
+	let reference = register_playbook(&team, "open-team", one_task_playbook(open_seat())).await;
+	approve_playbook(&team, &reference).await;
+
+	let (status, body) = start_thread(&team, json!([reference]), "as_written").await;
+
+	assert_eq!(status, 400, "{body}");
+	let violations = body["violations"]
+		.as_array()
+		.unwrap_or_else(|| panic!("the refusal lists the Open Seat: {body}"));
+	assert!(
+		violations
+			.iter()
+			.any(|violation| violation["code"] == "open_seat"
+				&& violation["path"]
+					.as_str()
+					.is_some_and(|path| path.contains("main/topology/participants/worker"))),
+		"the seat is named: {body}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn as_written_with_an_unapproved_playbook_is_refused(
 	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
@@ -174,6 +220,36 @@ async fn as_written_with_an_unapproved_playbook_is_refused(
 }
 
 // ---------------------------------------------------------------- adapted
+
+/// Adapted records the choice on the Thread and leaves the Conductor free to
+/// design: a `topology_apply` of its own still commits.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_thread_started_adapted_records_its_playbooks_and_still_designs(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":document().to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+		],
+		Start::Adapted(document()),
+	)
+	.await;
+
+	scenario.advance_until(|run| run.recovery.team_wait).await;
+
+	let playbooks: Value = sqlx::query_scalar("SELECT playbooks FROM threads WHERE id = $1")
+		.bind(scenario.thread)
+		.fetch_one(scenario.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(playbooks["use"], "adapted");
+	assert_eq!(playbooks["items"][0]["id"], "report-team");
+}
 
 // -------------------------------------------------------------------- Duty
 
@@ -313,6 +389,28 @@ async fn recall_package(fixture: &common::ApplicationFixture, package: &Value, r
 
 #[rstest::rstest]
 #[tokio::test]
+async fn a_recalled_playbook_refuses_a_new_thread(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let team = saved_team(&fixture).await;
+	let reference = register_playbook(&team, "recalled-team", publishable_playbook()).await;
+	approve_playbook(&team, &reference).await;
+	let package = publish_source(&team.app, &team.token, "recalled-team", "recalled-package").await;
+	recall_package(&fixture, &package, "The team changed.").await;
+
+	for use_ in ["as_written", "adapted"] {
+		let (status, body) = start_thread(&team, json!([reference]), use_).await;
+		assert_eq!(status, 400, "{body}");
+		assert!(
+			body.to_string()
+				.contains("PLAYBOOK_RECALLED: recalled-team@1.0.0: The team changed."),
+			"{body}"
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn a_running_thread_continues_after_its_playbook_is_recalled(
 	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
@@ -435,6 +533,85 @@ async fn a_duty_is_halted_when_its_playbook_is_recalled(
 }
 
 // ------------------------------------------------- the plan view's wire
+
+#[rstest::rstest]
+#[tokio::test]
+async fn the_plan_view_and_kanban_card_pin_the_playbooks_object(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let mut open = one_seat_task(open_seat());
+	open["id"] = json!("open");
+	let mut playbook = two_task_playbook();
+	playbook["tasks"][0]["topology"]["participants"][0]["ref"] =
+		json!("aidash.writer-translator@1.0.0");
+	playbook["tasks"].as_array_mut().unwrap().push(open);
+
+	let make_apply = |reasons: Value| {
+		let operations = ["main", "open"].map(|id| {
+			let mut task = one_seat_task(agent_seat());
+			task["id"] = json!(id);
+			task["topology"]["participants"] = document()["participants"].clone();
+			json!({"operation":"append","task":task})
+		});
+		json!({"document":json!({"revision":0,"operations":operations}).to_string(),"departure_reasons":reasons})
+	};
+	let reason = "The requester approved the research Agent.";
+	let scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("task_plan_apply", make_apply(json!({}))),
+			call(
+				"task_plan_apply",
+				make_apply(json!({"seat_replaced:main/worker":reason})),
+			),
+		],
+		Start::Playbook(playbook, false),
+	)
+	.await;
+	let run = scenario.advance_until(|run| run.recovery.team_wait).await;
+	assert!(run.context.events().any(|event| {
+		matches!(event, aidash_domain::context::ContextEvent::Tool { call, result, .. }
+			if call.name == "task_plan_apply"
+				&& super::receipt(result)["violations"][0]["path"] == "/departure_reasons/seat_replaced:main/worker")
+	}));
+	let card = scenario.card().await;
+	assert_eq!(card["task_plan"]["plan"]["revision"], 1, "{card}");
+
+	let reference = json!({"id":"report-team","version":"1.0.0"});
+	let expected = json!({
+		"use":"adapted",
+		"items":[{"id":"report-team","version":"1.0.0","name":"Review"}],
+		"departures":[{
+			"key":"seat_replaced:main/worker", "playbook":reference,
+			"description":"Seat worker in Task main names another Agent or kind than the Playbook recommends.",
+			"reason":reason,
+		}],
+		"seat_filled":[{
+			"key":"seat_filled:open/worker", "playbook":reference,
+			"description":"The Open Seat worker in Task open is filled.",
+			"seat":{"kind":"agent","ref":"research@1.0.0"},
+		}],
+		"tasks":[{"playbook":reference,"task":"check","status":"not_started"}],
+	});
+	assert_eq!(card["task_plan"]["playbooks"], expected, "{card}");
+
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, kanban) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/nodes/{node}/kanban"),
+	)
+	.await;
+	assert_eq!(status, 200, "{kanban}");
+	let row = ["planning", "your_turn", "doing", "stuck", "ended"]
+		.into_iter()
+		.flat_map(|column| kanban[column]["cards"].as_array().into_iter().flatten())
+		.find(|entry| entry["thread_id"] == json!(scenario.thread))
+		.unwrap_or_else(|| panic!("the Card is listed: {kanban}"));
+	assert_eq!(row["playbooks"], expected, "{kanban}");
+}
 
 #[rstest::rstest]
 #[tokio::test]
@@ -880,6 +1057,73 @@ async fn an_adapted_playbook_arrives_in_an_envelope_and_a_departure_needs_a_reas
 		departures[0]["reason"], "The requester wants another deliverable.",
 		"{card}"
 	);
+}
+
+/// `playbook_search` returns at most five Playbooks and only approved ones.
+#[rstest::rstest]
+#[tokio::test]
+async fn playbook_search_returns_at_most_five_approved_playbooks(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::start(&fixture, false, vec![], Start::Design).await;
+	let team = SavedTeamAccess {
+		app: &scenario.app,
+		token: &scenario.token,
+	};
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	for index in 0..7 {
+		let id = format!("report-{index}");
+		let (status, body) = common::post(
+			team.app,
+			team.token,
+			"/api/registry",
+			json!({"id":id,"version":"1.0.0","kind":"playbook","name":{"en":id},
+				"description":{"en":"Check a report"},"config":one_task_playbook(agent_seat())}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+		if index != 0 {
+			let (status, approved) = common::post(
+				team.app,
+				team.token,
+				"/api/authorization/acme/catalog/approvals",
+				json!({"node":node,"approvals":[{"entry":{"id":id,"version":"1.0.0"},"expected_revision":0,"enabled":true}]}),
+			)
+			.await;
+			assert_eq!(status, 200, "{approved}");
+		}
+	}
+	scenario.responses.lock().unwrap().extend([
+		call("playbook_search", json!({"query":"report"})),
+		say("done"),
+	]);
+	let run = scenario
+		.advance_until(|run| {
+			run.context.events().any(|event| {
+				matches!(event, aidash_domain::context::ContextEvent::Tool { call, .. } if call.name == "playbook_search")
+			})
+		})
+		.await;
+	let result = super::root_tool_result(&run, "playbook_search").expect("the search ran");
+	let found = result["playbooks"].as_array().unwrap();
+	assert_eq!(found.len(), 5, "{result}");
+	assert!(
+		found
+			.iter()
+			.all(|entry| entry["note"].as_str().is_some_and(|note| note
+				.contains("Reference material")
+				&& note.contains("grants nothing"))),
+		"{result}"
+	);
+	assert!(
+		found.iter().all(|entry| entry["id"] != "report-0"),
+		"{result}"
+	);
+}
+
+struct SavedTeamAccess<'a> {
+	app: &'a common::TestApplication,
+	token: &'a str,
 }
 
 /// Wait for the handoff to finish so replacing the seat cannot strand work.

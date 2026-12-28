@@ -33,6 +33,22 @@ class SharedBudgetTest(unittest.TestCase):
         with self.assertRaisesRegex(campaign.CampaignRefusal, "fingerprint"):
             campaign.SharedBudget.from_document(self.budget.document(), "b" * 64, now=self.now)
 
+    def test_deadline_and_backwards_clock_never_release_headroom(self):
+        late = self.now + datetime.timedelta(seconds=61)
+        self.assertFalse(self.budget.can_fit_phase(1, 1, now=late))
+        with self.assertRaisesRegex(campaign.CampaignRefusal, "clock"):
+            self.budget.can_fit_phase(1, 1, now=self.now - datetime.timedelta(seconds=1))
+
+    def test_corrupt_or_nonfinite_accounting_is_refused(self):
+        for amount in (True, -1, float("nan"), float("inf")):
+            with self.subTest(amount=amount), self.assertRaises(campaign.CampaignRefusal):
+                self.budget.reserve("pilot", "automatic", amount, 1, "private/result.json", now=self.now)
+        document = self.budget.document()
+        document["reservations"] = [{"phase": "pilot", "route": "automatic", "nanocredits": 101,
+                                      "seconds": 1, "output": "x", "status": "reserved", "exit_code": None}]
+        with self.assertRaisesRegex(campaign.CampaignRefusal, "ceiling"):
+            campaign.SharedBudget.from_document(document, "a" * 64, now=self.now)
+
     def test_exclusive_state_lock_and_private_output(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "state.json"
@@ -46,6 +62,25 @@ class SharedBudgetTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 campaign.write_json(path, {}, exclusive=True)
 
+
+class ConfigurationTest(unittest.TestCase):
+    def test_frozen_config_has_exact_three_and_five_arms_and_shared_caps(self):
+        config = campaign.load_config()
+        self.assertEqual(config["routes"]["automatic"]["arms"], ["legacy", "ordered", "native"])
+        self.assertEqual(len(config["routes"]["explicit"]["arms"]), 5)
+        self.assertEqual(config["limits"]["max_spend_nanocredits"], 50_000_000_000)
+        self.assertEqual(config["limits"]["max_wall_seconds"], 14400)
+
+    def test_config_rejects_limit_changes_and_unmatched_arms(self):
+        config = campaign.load_config()
+        for update in ({"max_wall_seconds": float("nan")}, {"max_spend_nanocredits": 50_000_000_001}):
+            value = json.loads(json.dumps(config))
+            value["limits"].update(update)
+            with self.assertRaises(campaign.CampaignRefusal):
+                campaign.validate_config(value)
+        config["routes"]["automatic"]["arms"].append("native-explicit")
+        with self.assertRaisesRegex(campaign.CampaignRefusal, "arms"):
+            campaign.validate_config(config)
 
 
 class CampaignBoundaryTest(unittest.TestCase):
@@ -81,6 +116,70 @@ class CampaignBoundaryTest(unittest.TestCase):
                         corpus_path=campaign.evaluation.EVALUATION / "corpus.toml",
                         output_dir=directory, invoke_child=child, now=lambda: now)
             self.assertEqual(len(calls), 1)
+
+    def test_complete_phase_over_budget_or_deadline_never_starts_child(self):
+        for costs in ({route: {"nanocredits": campaign.MAX_NANOCREDITS, "seconds": 1}
+                       for route in campaign.ARMS},
+                      {route: {"nanocredits": 1, "seconds": campaign.MAX_SECONDS}
+                       for route in campaign.ARMS}):
+            with self.subTest(costs=costs), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.object(campaign, "check_execution", return_value=costs):
+                child = mock.Mock(side_effect=AssertionError("provider dispatch must not start"))
+                with self.assertRaisesRegex(campaign.CampaignRefusal, "complete phase cannot fit"):
+                    campaign.run_phase(self.plan, {}, state_path=Path(directory) / "state.json",
+                        corpus_path=campaign.evaluation.EVALUATION / "corpus.toml",
+                        output_dir=directory, invoke_child=child)
+                child.assert_not_called()
+
+    def test_source_and_complete_trial_population_cannot_be_relabelled(self):
+        plan = self.plan
+        route = "automatic"
+        variants = [dict(task=t["task"], comparison=plan["routes"][route]["comparison"], arm=t["arm"])
+                    for t in plan["routes"][route]["trials"] if t["repeat"] == 1]
+        manifest = {"experiment": {"corpus": plan["corpus"], "evaluator": plan["evaluator"],
+                    "aidash": dict(plan["source"], server_revision="a" * 40), "tier": "live",
+                    "repeat_count": 10, "variants": variants}}
+        campaign.validate_result_plan(manifest, plan, route)
+        for mutate, message in ((lambda e: e["aidash"].update(commit="b" * 40), "source"),
+                                (lambda e: e["variants"].pop(), "inventory"),
+                                (lambda e: e.update(repeat_count=9), "repeats"),
+                                (lambda e: e["aidash"].update(server_revision="b" * 40), "deployed")):
+            value = copy.deepcopy(manifest)
+            mutate(value["experiment"])
+            with self.subTest(message=message), self.assertRaisesRegex(campaign.CampaignRefusal, message):
+                campaign.validate_result_plan(value, plan, route)
+
+    def test_source_drift_refuses_before_manifest_admission(self):
+        with mock.patch.object(campaign.evaluation, "source_identity",
+                               return_value={"commit": "b" * 40, "dirty": False}):
+            with self.assertRaisesRegex(campaign.CampaignRefusal, "clean source"):
+                campaign.check_execution(self.plan, self.corpus, {})
+
+    def test_terminal_reservation_outcome_cannot_be_rewritten(self):
+        now = datetime.datetime(2026, 10, 23, tzinfo=datetime.timezone.utc)
+        budget = campaign.SharedBudget.create("a" * 64, 100, 60, now=now)
+        budget.reserve("pilot", "automatic", 20, 10, "output", now=now)
+        budget.finish("pilot", "automatic", exit_code=1, now=now)
+        with self.assertRaisesRegex(campaign.CampaignRefusal, "already terminal"):
+            budget.finish("pilot", "automatic", exit_code=0, now=now)
+
+    def test_elapsed_deadline_between_routes_never_starts_second_child(self):
+        current = datetime.datetime(2026, 10, 23, tzinfo=datetime.timezone.utc)
+        costs = {route: {"nanocredits": 1, "seconds": 10} for route in campaign.ARMS}
+        calls = []
+        def child(command, timeout):
+            nonlocal current
+            calls.append(command)
+            current += datetime.timedelta(seconds=campaign.MAX_SECONDS + 1)
+            return 0
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(campaign, "check_execution", return_value=costs), \
+                mock.patch.object(campaign, "execution_command", return_value=["unused"]):
+            with self.assertRaisesRegex(campaign.CampaignRefusal, "deadline"):
+                campaign.run_phase(self.plan, {}, state_path=Path(directory) / "state.json",
+                    corpus_path=campaign.evaluation.EVALUATION / "corpus.toml",
+                    output_dir=directory, invoke_child=child, now=lambda: current)
+        self.assertEqual(calls, [["unused"]])
 
     def test_actual_approval_and_ledger_bind_cost_bounds_before_analysis(self):
         with tempfile.TemporaryDirectory() as directory:

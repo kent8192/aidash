@@ -5,7 +5,7 @@ use crate::{
 		MediaKey, MediaOmission, MediaReference, ModelMedia, PageImageSelection,
 		ScratchImageSelection,
 	},
-	projection::native::native_context,
+	projection::native::{NativeContext, native_context},
 	provider::{ContentPart, ModelContext, ModelRequest, ToolCall},
 };
 use serde_json::json;
@@ -152,6 +152,47 @@ fn captures_only_real_images_keyed_by_media_anchors_in_native_history() {
 }
 
 #[test]
+fn ignores_sampling_requests_and_out_of_bounds_ranges() {
+	let mut context = Context::default();
+	let selection = page("docs/a.pdf", 1, "doc-1", "img-1");
+	let key = push_page_tool(&mut context, "c1", selection);
+
+	let out_of_bounds = ModelRequest {
+		context: ModelContext::Native(native_context(&context, &Value::Null)),
+		content_parts: vec![image_part()],
+		media_anchors: [(key, 0..5)].into(),
+		..Default::default()
+	};
+	assert!(delivered_page_images(&out_of_bounds).is_empty());
+
+	let sampling = ModelRequest {
+		context: ModelContext::Sampling(crate::provider::SamplingContext {
+			sampling_messages: vec![],
+		}),
+		content_parts: vec![image_part()],
+		media_anchors: [(key, 0..1)].into(),
+		..Default::default()
+	};
+	assert!(delivered_page_images(&sampling).is_empty());
+
+	let empty_native = ModelRequest {
+		context: ModelContext::Native(NativeContext {
+			standalone: false,
+			attachments: vec![],
+			history: vec![],
+			volatile: "{}".into(),
+			harness: None,
+			revision: Default::default(),
+			run_message_summary: None,
+		}),
+		content_parts: vec![image_part()],
+		media_anchors: [(key, 0..1)].into(),
+		..Default::default()
+	};
+	assert!(delivered_page_images(&empty_native).is_empty());
+}
+
+#[test]
 fn accepted_page_images_keep_distinct_versions_in_last_delivery_order() {
 	let mut context = Context::default();
 	let p1_v1 = page("docs/a.pdf", 1, "v1", "img-v1");
@@ -238,4 +279,34 @@ fn stale_response_skips_omitted_trailing_pages_but_keeps_deferrals_and_fresh_rea
 		]
 	);
 	assert!(!restored.media_replay.retains(key));
+}
+
+#[test]
+fn accepted_page_images_preserve_serde_defaults_round_trip_and_omit_from_inspection() {
+	let legacy_json = json!({
+		"summary": "",
+		"run_message_summary": "",
+		"run_message_summary_seq": 0,
+		"media_inferred_seq": 0,
+		"history": [],
+		"usage": null,
+		"compactions": 0,
+		"message_read_coverage": {},
+		"message_inference_coverage": {}
+	});
+	let mut context: Context = serde_json::from_value(legacy_json).unwrap();
+	assert!(context.accepted_page_images.is_empty());
+	let empty_saved = serde_json::to_value(&context).unwrap();
+	assert!(empty_saved.get("accepted_page_images").is_none());
+
+	let delivered = page("docs/secret.pdf", 3, "sha-src", "sha-img");
+	context.record_accepted_page_images(std::slice::from_ref(&delivered));
+
+	let saved = serde_json::to_value(&context).unwrap();
+	let reloaded: Context = serde_json::from_value(saved).unwrap();
+	assert_eq!(reloaded.accepted_page_images, vec![delivered]);
+
+	let inspected = serde_json::to_value(reloaded.inspection()).unwrap();
+	assert!(inspected.get("accepted_page_images").is_none());
+	assert!(!inspected.to_string().contains("docs/secret.pdf"));
 }

@@ -69,6 +69,22 @@ fn limits() -> Limits {
 	}
 }
 #[rstest]
+#[case::prepared("prepared", true)]
+#[case::submitted("submitted", true)]
+#[case::running("running", true)]
+#[case::cancelling("cancelling", true)]
+#[case::completed("completed", false)]
+#[case::withdrawn("withdrawn", false)]
+#[case::uncertain("uncertain", false)]
+fn reconciliation_only_drives_the_original_active_states(
+	mut operation: Snapshot,
+	#[case] state: &str,
+	#[case] active: bool,
+) {
+	operation.state = state.parse().unwrap();
+	assert_eq!(operation.active(), active);
+}
+#[rstest]
 #[case::same("same", true)]
 #[case::epoch("epoch", false)]
 #[case::generation("generation", false)]

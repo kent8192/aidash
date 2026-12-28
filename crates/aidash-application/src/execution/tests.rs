@@ -1,7 +1,7 @@
 use crate::Error;
 use aidash_domain::{
 	context::{ContextEvent, HistoryEntry},
-	tool::{ResultFitting, builtin_contract},
+	tool::{ResultFitting, ToolUseMode, builtin_contract},
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -238,6 +238,66 @@ fn selected_files_must_share_one_current_route() {
 
 #[rstest::rstest]
 
+fn selected_media_defers_thread_mutations_until_the_next_inference() {
+	let permitted = |name| {
+		builtin_contract(name)
+			.unwrap()
+			.behavior
+			.permits(ToolUseMode::MediaPending)
+	};
+	for name in [
+		"file_read",
+		"file_search",
+		"workspace_read",
+		"skill_asset_read",
+	] {
+		assert!(permitted(name), "{name}");
+	}
+	for name in [
+		"capability_load",
+		"apply_patch",
+		"shell",
+		"code_interpreter",
+	] {
+		assert!(!permitted(name), "{name}");
+	}
+	assert!(builtin_contract("plugin_0").is_none());
+}
+
+#[rstest::rstest]
+
+fn deferred_tool_transitions_keep_selected_media() {
+	let first = json!({"file_id":Uuid::new_v4(),"expected_digest":"first"});
+	let second = json!({"file_id":Uuid::new_v4(),"expected_digest":"second"});
+	let pending = pending(json!({
+		"deferred_selected_media":[first],
+		"selected_media":[second]
+	}));
+	assert_eq!(json!(pending.selected_media()), json!([first, second]));
+}
+
+#[rstest::rstest]
+
+fn selected_audio_does_not_require_local_token_headroom() {
+	let mut bytes = vec![0_u8; 8 * 1024 * 1024];
+	bytes[..12].copy_from_slice(b"RIFF\0\0\0\0WAVE");
+	let part = aidash_domain::provider::ContentPart::from_media("audio/wav", bytes).unwrap();
+	super::validate_selected_media(vec![part], &media_model()).unwrap();
+}
+
+#[rstest::rstest]
+
+fn discarded_response_keeps_a_fresh_effect_namespace_at_the_step_limit() {
+	let last_step = 63;
+	let old_response = super::response_epoch(20, last_step);
+	let revision_after_discard = 21;
+	let corrected_response = super::response_epoch(revision_after_discard, last_step);
+
+	assert!(corrected_response > old_response);
+}
+
+#[rstest::rstest]
+
 fn uninformed_responses_may_only_read_required_unread_messages() {
 	let id = Uuid::new_v4();
 	let unrelated_id = Uuid::new_v4();
@@ -310,6 +370,26 @@ fn uninformed_responses_may_only_read_required_unread_messages() {
 		&required,
 		&read_context
 	));
+}
+
+#[rstest::rstest]
+
+fn tight_windows_leave_room_for_the_pinned_thread_context() {
+	for snapshot_budget in [512, 1024, 2048] {
+		let mut pinned = serde_json::json!({
+			"identity":{"node_id":"node-1","agent_id":"agent-1","agent_version":"1"},
+			"task":{"id":"00000000-0000-0000-0000-000000000001","title":"task"},
+			"thread":{"thread":{"id":"00000000-0000-0000-0000-000000000002","title":"thread"}}
+		});
+		aidash_domain::context::bound_snapshot(&mut pinned, snapshot_budget).unwrap();
+		assert!(aidash_domain::context::estimated_tokens(&pinned.to_string()) <= snapshot_budget);
+		assert_eq!(pinned["identity"]["agent_id"], "agent-1");
+		assert_eq!(pinned["task"]["id"], "00000000-0000-0000-0000-000000000001");
+		assert_eq!(
+			pinned["thread"]["thread"]["id"],
+			"00000000-0000-0000-0000-000000000002"
+		);
+	}
 }
 
 #[rstest::rstest]
@@ -409,6 +489,47 @@ fn thread_read_chunks_fit_remaining_complete_request_budget() {
 
 #[rstest::rstest]
 
+fn thread_read_fit_uses_the_persisted_request_window() {
+	let call = aidash_domain::provider::ToolCall {
+		id: "read-1".into(),
+		name: "workspace_read".into(),
+		arguments: serde_json::json!({
+			"kind":"message",
+			"id":"00000000-0000-0000-0000-000000000001",
+			"offset":0,
+			"max_chars":16000
+		}),
+	};
+	let context = aidash_domain::context::Context::default();
+	let output = aidash_domain::context::observation::chunk_record(
+		serde_json::json!({"content":"界".repeat(20000)}),
+		"message",
+		"00000000-0000-0000-0000-000000000001",
+		0,
+		16000,
+	)
+	.unwrap();
+	let request_window = 24_000;
+	let request_tokens = request_window - 2_000;
+	let chars = fit_thread_read_chars(
+		&context,
+		&call,
+		&output,
+		super::ThreadReadFitBudget {
+			requested: 16_000,
+			offset: 0,
+			request_tokens,
+			request_window,
+			remaining_calls: 0,
+		},
+	)
+	.unwrap()
+	.expect("the persisted request quota is used without a duplicate reserve");
+	assert!(chars > 0);
+}
+
+#[rstest::rstest]
+
 fn workspace_observation_fit_includes_the_adjusted_call_and_following_events() {
 	let context = aidash_domain::context::Context::default();
 	let call = aidash_domain::provider::ToolCall {
@@ -479,6 +600,94 @@ fn cached_thread_read_plans_still_validate_the_original_call() {
 		super::tool_result_plan(&pending, ResultFitting::ThreadRecord, &call, 4, 0),
 		Err(crate::Error::Invalid(message)) if message.contains("16000")
 	));
+}
+
+#[rstest::rstest]
+fn prepared_result_views_share_fences_and_deferral() {
+	use aidash_domain::{ReadPlan, ToolCallState};
+	let call = aidash_domain::provider::ToolCall {
+		id: "read".into(),
+		name: "arbitrary_alias".into(),
+		arguments: json!({"offset":0, "max_chars":3}),
+	};
+	for fitting in [
+		ResultFitting::ThreadRecord,
+		ResultFitting::JournalText,
+		ResultFitting::JournalSearch,
+		ResultFitting::SkillAsset,
+		ResultFitting::CapabilityDescription,
+		ResultFitting::CapabilitySearch,
+		ResultFitting::Observation,
+	] {
+		let mut pending = ToolCallState::default();
+		*super::result_plan_mut(&mut pending, fitting) = Some(ReadPlan {
+			step: 4,
+			cursor: 2,
+			call: call.clone(),
+			result: json!({"content":"saved"}),
+		});
+		assert_eq!(
+			super::tool_result_plan(&pending, fitting, &call, 4, 2)
+				.unwrap()
+				.1,
+			Some(json!({"content":"saved"}))
+		);
+		assert_eq!(
+			super::tool_result_plan(&pending, fitting, &call, 5, 2)
+				.unwrap()
+				.1,
+			None
+		);
+		assert_eq!(
+			super::tool_result_plan(&pending, fitting, &call, 4, 3)
+				.unwrap()
+				.1,
+			None
+		);
+		let mut changed = call.clone();
+		changed.arguments["offset"] = json!(1);
+		assert_eq!(
+			super::tool_result_plan(&pending, fitting, &changed, 4, 2)
+				.unwrap()
+				.1,
+			None
+		);
+		let (next, event) = super::defer_result(fitting, &call, vec![]);
+		assert!(next.force_thread_read_compaction);
+		let (deferred, expected_event) = match fitting {
+			ResultFitting::ThreadRecord => (next.deferred_thread_read, "execution.read_deferred"),
+			ResultFitting::SkillAsset => {
+				(next.deferred_skill_read, "execution.skill_read_deferred")
+			}
+			ResultFitting::JournalText | ResultFitting::JournalSearch => {
+				(next.deferred_skill_read, "execution.journal_read_deferred")
+			}
+			ResultFitting::CapabilityDescription => {
+				(next.deferred_skill_read, "execution.description_deferred")
+			}
+			ResultFitting::CapabilitySearch => {
+				(next.deferred_skill_read, "execution.search_deferred")
+			}
+			ResultFitting::Observation => (
+				next.deferred_thread_observation,
+				"execution.observation_deferred",
+			),
+		};
+		assert_eq!(event.as_str(), expected_event);
+		assert_eq!(deferred.unwrap().call, call);
+	}
+}
+
+#[test]
+fn journal_read_fitting_uses_the_same_limit_as_the_tool() {
+	let mut call = aidash_domain::provider::ToolCall {
+		id: "read".into(),
+		name: "journal_read".into(),
+		arguments: json!({"from_seq":1,"through_seq":4}),
+	};
+	assert_eq!(super::journal_read_range(&call).unwrap().requested, 4000);
+	call.arguments["max_chars"] = json!(4001);
+	assert!(super::journal_read_range(&call).is_err());
 }
 
 #[rstest::rstest]

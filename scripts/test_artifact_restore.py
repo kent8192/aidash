@@ -71,6 +71,41 @@ class RestoreServerReleaseTests(unittest.TestCase):
         )
         (directory / "SHA256SUMS").write_text(sums)
 
+    def test_valid_release_artifact_verifies_and_sets_executable_bits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = Path(tmp) / "ci-server-release"
+            self.write_valid_release(artifact)
+            proc = subprocess.run(
+                ["bash", str(RESTORE_RELEASE), str(artifact), SHA_A],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(os.access(artifact / "aidash", os.X_OK))
+            self.assertTrue(os.access(artifact / "manage", os.X_OK))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux virtual-memory limits")
+    def test_large_release_verifies_with_bounded_memory_and_detects_tail_corruption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = Path(tmp) / "ci-server-release"
+            self.write_valid_release(artifact)
+            aidash = artifact / "aidash"
+            make_large_artifact(aidash)
+            (artifact / "SHA256SUMS").write_text(
+                f"{sha256_file(aidash)}  aidash\n"
+                f"{sha256_file(artifact / 'manage')}  manage\n"
+            )
+            proc = bounded_restore(RESTORE_RELEASE, str(artifact), SHA_A)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(os.access(aidash, os.X_OK))
+
+            with aidash.open("r+b") as stream:
+                stream.seek(-1, os.SEEK_END)
+                stream.write(b"y")
+            corrupt = bounded_restore(RESTORE_RELEASE, str(artifact), SHA_A)
+            self.assertNotEqual(corrupt.returncode, 0)
+            self.assertIn("SHA-256 mismatch for aidash", corrupt.stderr)
+
     @unittest.skipUnless(sys.platform == "linux", "requires Linux virtual-memory limits")
     def test_large_fallback_release_writes_manifest_with_bounded_memory(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -298,6 +333,60 @@ else:
                 self.assertEqual(reverify.returncode, 0, reverify.stderr)
 
 
+class TestPostgresArtifact(unittest.TestCase):
+    def test_only_absence_allows_a_local_build_at_the_matching_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "image"
+            log = root / "commands"
+            docker = root / "docker"
+            docker.write_text("""#!/bin/sh
+echo "$1 $2" >> "$COMMAND_LOG"
+case "$1 $2" in
+  "build --target"|"image inspect") exit 0 ;;
+  "image save") printf 'fixture layer' ;;
+  "image load") test "$(gzip -dc "$4")" = 'fixture layer' ;;
+  *) exit 2 ;;
+esac
+""")
+            docker.chmod(0o755)
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+            env = {**os.environ, "GITHUB_SHA": head, "COMMAND_LOG": str(log),
+                   "PATH": f"{root}{os.pathsep}{os.environ['PATH']}"}
+            env.pop("AIDASH_TEST_POSTGRES_ARCHIVE", None)
+            script = ROOT / "scripts/build-test-postgres.sh"
+            subprocess.run([script, "--export", archive], env=env, check=True)
+            self.assertEqual(log.read_text().splitlines(), ["build --target", "image save"])
+            env["AIDASH_TEST_POSTGRES_ARCHIVE"] = str(archive)
+            layer = archive / "image.tar.gz"
+            original = layer.read_bytes()
+            log.unlink()
+
+            def reject():
+                proc = subprocess.run([script], env=env, capture_output=True, text=True)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                self.assertFalse(log.exists(), "invalid transfers must never reach Docker")
+
+            layer.write_bytes(original[:-1])
+            reject()
+            layer.unlink()
+            reject()
+            layer.write_bytes(original)
+            (archive / "BUILD_SHA").write_text(SHA_B)
+            reject()
+            (archive / "BUILD_SHA").write_text(head)
+            subprocess.run([script], env=env, check=True)
+            self.assertEqual(log.read_text().splitlines(), ["image load", "image inspect"])
+            self.assertFalse(layer.exists())
+            log.unlink()
+
+            env["AIDASH_TEST_POSTGRES_ARCHIVE"] = str(root / "expired")
+            env["GITHUB_SHA"] = SHA_B
+            reject()
+            env["GITHUB_SHA"] = head
+            subprocess.run([script], env=env, check=True)
+            self.assertEqual(log.read_text().splitlines(), ["build --target"])
+
 
 class RestoreRustPartitionTests(unittest.TestCase):
     def write_partition_artifact(self, directory: Path, partition: str, sha: str = SHA_A, coverage: bool = True):
@@ -333,6 +422,34 @@ class RestoreRustPartitionTests(unittest.TestCase):
             self.assertTrue((work / "rust-tests-persistence.tar.gz").is_file())
             self.assertTrue(os.access(cargo_home / "bin" / "cargo-llvm-cov", os.X_OK))
             self.assertIn("AIDASH_ALLOW_ARCHIVE_REBUILD=0", gh_env.read_text())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux virtual-memory limits")
+    def test_large_partition_restores_with_bounded_memory(self):
+        for coverage in (True, False):
+            with self.subTest(coverage=coverage), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                dl = tmp_path / "dl"
+                work = tmp_path / "work"
+                work.mkdir()
+                cargo_home = tmp_path / "cargo"
+                gh_env = tmp_path / "gh_env"
+                self.write_partition_artifact(dl, "persistence", SHA_A, coverage=coverage)
+                archive = dl / "rust-tests-persistence.tar.gz"
+                make_large_artifact(archive)
+                digest = sha256_file(archive)
+                lines = [f"{digest}  {archive.name}"]
+                if coverage:
+                    lines.append(f"{sha256_file(dl / 'cargo-llvm-cov')}  cargo-llvm-cov")
+                (dl / "rust-tests-persistence.sha256").write_text("\n".join(lines) + "\n")
+                env = {**os.environ, "CARGO_HOME": str(cargo_home), "GITHUB_ENV": str(gh_env)}
+                proc = bounded_restore(
+                    RESTORE_PARTITION, str(dl), "persistence", SHA_A, str(coverage).lower(),
+                    cwd=work, env=env,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(sha256_file(work / archive.name), digest)
+                self.assertEqual((cargo_home / "bin" / "cargo-llvm-cov").exists(), coverage)
+                self.assertIn("AIDASH_ALLOW_ARCHIVE_REBUILD=0", gh_env.read_text())
 
     def test_rejects_truncated_manifest_omitting_archive_or_unexpected_files(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,17 +1,424 @@
 """Verify the Golden Path diagnostics and HTTP crash acceptance scenarios."""
+from contextlib import redirect_stdout
+import io
+import json
 import pathlib
 import socket
+import sqlite3
 import tempfile
 import threading
 import unittest
+import urllib.error
 from unittest.mock import call, patch
 
+import cluster_acceptance
+import cluster_fixture
 import golden_path
+import scoped_golden_path
 
 
+class RunCauseTests(unittest.TestCase):
+    def test_diagnose_shows_persisted_and_inspected_run_causes(self):
+        causes = {"current_wait": {"kind": "node", "detail": "Home unavailable"},
+                  "last_transient_error": "node", "terminal_cause": None}
+        # Exercise the diagnostic SELECT against the columns left by execution/0310.
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE task_executions (id, agent_id, phase, control, step, causes, "
+                   "pending_human_request_id, updated_at)")
+        db.execute("INSERT INTO task_executions VALUES ('r', 'a', 'THINKING', 'ACTIVE', 3, ?, NULL, 1)",
+                   (json.dumps(causes),))
+
+        def psql(database, query):
+            if "task_executions" in query:
+                return "|".join(str(value) for value in database.execute(query).fetchone())
+            return ""
+
+        replies = [
+            {"tasks": [{"id": "task"}]}, {"items": [], "next_cursor": None},
+            {"items": [{"id": "r"}], "next_cursor": None},
+            {"run": {"id": "r", "causes": causes}}, {},
+            [{"default": True, "name": "default", "address": "aidash://default"}], {}, [],
+        ]
+        output = io.StringIO()
+        with patch.object(golden_path, "api_request", side_effect=replies), redirect_stdout(output):
+            golden_path.diagnose("node", "token", "tenant", "thread", db, psql)
+        lines = dict(line.removeprefix("--- ").split(": ", 1) for line in output.getvalue().splitlines())
+        self.assertIn(json.dumps(causes), json.loads(lines["runs"])[0])
+        self.assertEqual(json.loads(lines["run r"])["causes"], causes)
+
+    def test_peer_recovery_requires_a_503_for_this_grant_and_a_current_node_wait(self):
+        home = scoped_golden_path.PeerProxy("http://unused.invalid", [])
+        self.addCleanup(home.close)
+        home.unavailable.set()
+
+        def reject(grant):
+            with self.assertRaises(urllib.error.HTTPError) as failure:
+                golden_path.api_request(home.url, "/federation/v0.1/scoped/execution/grants/describe",
+                                        {"grant_id": grant}, token="peer", headers={"x-aidash-protocol": "0.6"})
+            self.assertEqual(failure.exception.code, 503)
+            failure.exception.close()
+
+        reject("other")
+        rejected = []
+        snapshots = iter([
+            {"last_transient_error": "node", "current_wait": None},
+            {"last_transient_error": "node", "current_wait": {"kind": "person"}},
+            {"last_transient_error": "node", "current_wait": {"kind": "node"}},
+        ])
+
+        def poll(_):
+            if not rejected:
+                reject("selected")
+                rejected.append("selected")
+
+        def read_run():
+            self.assertEqual(rejected, ["selected"])
+            return {"causes": next(snapshots)}
+
+        with patch.object(golden_path.time, "sleep", side_effect=poll):
+            scoped_golden_path.wait_for_peer_outage(home, "selected", read_run)
+        self.assertEqual(list(snapshots), [])
 
 
+class ClusterResearchTests(unittest.TestCase):
+    def test_subject_registers_discovers_and_claims_the_default_nodes_root_task(self):
+        deployment = "aidash://ops-a"
+        node = "able-oak-abcd1234"
+        address = f"{deployment}/{node}"
+        researcher = {"id": "researcher", "version": "1.0.0"}
+        registered = {}
+        approvals = []
+        calls = []
 
+        def respond(request, timeout):
+            path = request.selector
+            body = json.loads(request.data) if request.data else None
+            self.assertEqual(request.get_header("Authorization"), "Bearer subject-token")
+            if path == "/api/tenants/research/nodes":
+                result = [{"name": "other", "default": False},
+                          {"name": node, "address": address, "default": True}]
+            elif path == "/api/registry":
+                registered[body["id"]] = body
+                result = {}
+            elif path == "/api/authorization/research/catalog/approvals":
+                self.assertEqual(body["node"], node)
+                approvals.extend(body["approvals"])
+                result = {}
+            elif path == "/api/discover":
+                calls.append((path, body))
+                self.assertEqual(len(approvals), 4)
+                result = {"agents": [{"node_id": address, "entity": researcher}]}
+            elif path == "/api/threads":
+                calls.append((path, body["target_kind"], body["target"]))
+                result = {"id": "thread", "task": {"id": "root", "revision": 7}}
+            elif path == "/api/tasks/root/claim":
+                calls.append((path, body["revision"], body["agent"]))
+                result = {"id": "run"}
+            else:
+                self.fail(f"Unexpected API path {path}")
+            return io.BytesIO(json.dumps(result).encode())
+
+        with patch.object(cluster_acceptance, "tenant_subject", return_value=("research", {"token": "subject-token"})), \
+                patch("urllib.request.urlopen", side_effect=respond):
+            token, name = cluster_acceptance.configure_research(
+                "http://server", deployment, "http://fixture:8000", None, "administrator-token")
+            thread = cluster_acceptance.start_research("http://server", token, name)
+
+        self.assertEqual({key: value["kind"] for key, value in registered.items()}, {
+            "fixture-model": "model", "research-http": "tool", "coordinator": "agent", "researcher": "agent",
+        })
+        self.assertCountEqual([item["entry"] for item in approvals if item["enabled"]],
+                              [{"id": identifier, "version": "1.0.0"} for identifier in registered])
+        self.assertEqual(registered["research-http"]["config"]["transport"]["replay"], "unsafe")
+        for name in ("coordinator", "researcher"):
+            config = registered[name]["config"]
+            self.assertEqual(set(config), {"model", "instructions", "bindings", "remove_default"})
+            self.assertEqual(config["bindings"][0]["target"], {
+                "registry_deployment": deployment, "id": "research-http", "version": "1.0.0",
+            })
+        self.assertEqual(calls, [
+            ("/api/discover", {"capability": "web.search", "language": "ja"}),
+            ("/api/threads", "node", {"id": node, "version": "1"}),
+            ("/api/tasks/root/claim", 7, {"id": "coordinator", "version": "1.0.0"}),
+        ])
+        self.assertEqual(thread, "thread")
+
+    def test_cluster_fixture_delegates_to_the_discovered_researcher_address(self):
+        address = "aidash://ops-a/able-oak-abcd1234"
+        task = {"id": "axum", "title": "Axum", "status": "OPEN", "parent_id": "root"}
+        context = {"identity": {"agent_id": "coordinator"}, "task": {"id": "root"},
+                   "thread": {"tasks": [task], "messages": []}}
+        researcher = {"id": "researcher", "version": "1.0.0"}
+        history = [
+            {"call": {"name": "agent_discover"}, "result": {"agents": [
+                {"node_id": "aidash://ops-a/other", "entity": {"id": "another", "version": "1.0.0"}},
+                {"node_id": address, "entity": researcher},
+            ]}},
+            {"call": {"name": "task_create"}, "result": task},
+        ]
+        with patch.object(golden_path, "native_run_context", return_value=(context, history)):
+            [call] = cluster_fixture.fixture.infer({"model": "fixture", "system": ""})["content"]
+        self.assertEqual(call["name"], "task_delegate")
+        self.assertEqual(call["input"], {"task_id": "axum", "node_id": address, "agent": researcher})
+
+    def test_discovery_must_identify_one_researcher_on_the_pinned_version(self):
+        researcher = {"id": "researcher", "version": "1.0.0"}
+        for agents in (
+            [{"node_id": "home", "entity": {"id": "researcher", "version": "2.0.0"}}],
+            [{"node_id": node, "entity": researcher} for node in ("home", "peer")],
+        ):
+            with self.subTest(agents=agents), self.assertRaises(AssertionError):
+                golden_path.researcher_address({"agents": agents})
+
+    def test_cluster_interruption_captures_original_run_and_siblings_before_worker_kill(self):
+        events = []
+        interrupted = False
+        effects = {
+            "axum-k": {"topic": "Axum", "finding": "axum"},
+            "rocket-k": {"topic": "Rocket", "finding": "rocket"},
+            "actix-k": {"topic": "Actix", "finding": "actix"},
+        }
+        requests = {"axum-k": 1, "rocket-k": 1, "actix-k": 1}
+        status_polls = [
+            {"remote_effect_started": False, "effects": {"axum-k": effects["axum-k"], "rocket-k": effects["rocket-k"]}, "requests": {"axum-k": 1, "rocket-k": 1}},
+            {"remote_effect_started": True, "effects": dict(effects), "requests": dict(requests)},
+        ]
+
+        def fixture_status():
+            if status_polls:
+                return status_polls.pop(0)
+            return {"remote_effect_started": True, "effects": dict(effects), "requests": dict(requests)}
+
+        def interrupt_worker():
+            nonlocal interrupted
+            events.append("interrupt_worker")
+            interrupted = True
+
+        def fake_api(base, path, body=None, token=None):
+            events.append((path, interrupted))
+            if path == "/api/threads/thread-1":
+                if not interrupted:
+                    return {"tasks": [
+                        {"id": "root", "title": "Root", "status": "RUNNING"},
+                        {"id": "axum", "title": "Axum", "status": "COMPLETED"},
+                        {"id": "rocket", "title": "Rocket", "status": "COMPLETED"},
+                        {"id": "actix", "title": "Actix", "status": "RUNNING"},
+                    ], "messages": []}
+                return {
+                    "tasks": [
+                        {"id": task_id, "title": title, "status": "COMPLETED"}
+                        for task_id, title in (("root", "Root"), ("axum", "Axum"), ("rocket", "Rocket"), ("actix", "Actix"))
+                    ],
+                    "messages": [{"id": f"m-{i}", "completion": {"task_id": t}} for i, t in enumerate(("root", "axum", "rocket", "actix"))],
+                }
+            if path == "/api/tasks/actix/executions":
+                return {"items": [{"id": "orig-actix-run"}], "next_cursor": None}
+            if path == "/api/executions/orig-actix-run":
+                return {"run": {"id": "orig-actix-run", "phase": "COMPLETED"}}
+            if path == "/api/events":
+                return {"events": [{"kind": "execution.recovered", "data": {"run_id": "orig-actix-run"}}]}
+            self.fail(f"Unexpected path {path}")
+
+        with patch.object(golden_path, "api_request", side_effect=fake_api), \
+                patch.object(cluster_acceptance, "api_request", side_effect=fake_api), \
+                patch.object(cluster_acceptance, "reconcile_uncertain_http", return_value="actix-k") as reconcile, \
+                patch.object(golden_path.time, "sleep"):
+            snapshot, recovered = cluster_acceptance.interrupt_and_recover_actix(
+                "http://server", "thread-1", "subject-token", fixture_status, interrupt_worker
+            )
+
+        self.assertEqual(recovered["id"], "orig-actix-run")
+        self.assertEqual(len(snapshot["tasks"]), 4)
+        reconcile.assert_called_once()
+        self.assertEqual(reconcile.call_args.args[1], "orig-actix-run")
+        kill_index = events.index("interrupt_worker")
+        self.assertEqual(events[:kill_index], [
+            ("/api/threads/thread-1", False),
+            ("/api/tasks/actix/executions", False),
+        ])
+
+    def test_cluster_interruption_rejects_replacement_run_or_incomplete_siblings(self):
+        effects = {
+            "axum-k": {"topic": "Axum"},
+            "rocket-k": {"topic": "Rocket"},
+            "actix-k": {"topic": "Actix"},
+        }
+        requests = {"axum-k": 1, "rocket-k": 1, "actix-k": 1}
+
+        with self.subTest("incomplete siblings before interruption"):
+            with patch.object(golden_path, "api_request", return_value={"tasks": [
+                {"id": "axum", "title": "Axum", "status": "COMPLETED"},
+                {"id": "rocket", "title": "Rocket", "status": "RUNNING"},
+                {"id": "actix", "title": "Actix", "status": "RUNNING"},
+            ]}):
+                with self.assertRaisesRegex(AssertionError, "Axum and Rocket completed"):
+                    golden_path.capture_pre_interruption_actix("http://server", "thread-1", effects, "tok")
+
+        with self.subTest("replacement execution created during interruption"):
+            def fake_api(_base, path, body=None, token=None):
+                if path == "/api/executions/orig-run":
+                    return {"run": {"id": "orig-run", "phase": "COMPLETED"}}
+                if path == "/api/tasks/actix/executions":
+                    return {"items": [{"id": "replacement-run"}, {"id": "orig-run"}], "next_cursor": None}
+                if path == "/api/events":
+                    return {"events": [{"kind": "execution.recovered", "data": {"run_id": "orig-run"}}]}
+                self.fail(f"Unexpected path {path}")
+
+            with patch.object(golden_path, "api_request", side_effect=fake_api):
+                with self.assertRaisesRegex(AssertionError, "replacement Actix execution"):
+                    golden_path.verify_actix_recovery(
+                        "http://server", "actix", "orig-run", "actix-k", "actix-k", effects, requests, "tok"
+                    )
+
+        with self.subTest("replayed external effect"):
+            def fake_api(_base, path, body=None, token=None):
+                if path == "/api/executions/orig-run":
+                    return {"run": {"id": "orig-run", "phase": "COMPLETED"}}
+                if path == "/api/tasks/actix/executions":
+                    return {"items": [{"id": "orig-run"}], "next_cursor": None}
+                if path == "/api/events":
+                    return {"events": [{"kind": "execution.recovered", "data": {"run_id": "orig-run"}}]}
+                self.fail(f"Unexpected path {path}")
+
+            with patch.object(golden_path, "api_request", side_effect=fake_api):
+                with self.assertRaisesRegex(AssertionError, "must not be replayed"):
+                    golden_path.verify_actix_recovery(
+                        "http://server", "actix", "orig-run", "actix-k", "actix-k",
+                        effects, {**requests, "actix-k": 2}, "tok",
+                    )
+
+
+class ResearchCrashFixtureTests(unittest.TestCase):
+    def test_delegates_actix_only_after_both_sibling_tasks_complete(self):
+        fixture = golden_path.Fixture("home", "peer")
+        tasks = [
+            {"id": topic.lower(), "title": topic, "status": "OPEN", "parent_id": "root"}
+            for topic in ("Axum", "Actix", "Rocket")
+        ]
+        context = {
+            "identity": {"agent_id": "coordinator"},
+            "task": {"id": "root", "title": "Research"},
+            "thread": {"tasks": tasks, "messages": []},
+        }
+        history = [{"call": {"name": "agent_discover"}, "result": {}}]
+        history.extend({"call": {"name": "task_create"}, "result": task} for task in tasks)
+
+        def calls():
+            with patch.object(golden_path, "native_run_context", return_value=(context, history)):
+                return [
+                    (item["name"], item["input"])
+                    for item in fixture.infer({"model": "fixture", "system": ""})["content"]
+                    if item["type"] == "tool_use"
+                ]
+
+        initial = calls()
+        self.assertEqual([(name, args["task_id"]) for name, args in initial],
+                         [("task_delegate", "axum"), ("task_delegate", "rocket")])
+        history.extend({"call": {"name": name, "arguments": args}, "result": {}} for name, args in initial)
+        tasks[0]["status"] = "COMPLETED"
+        self.assertEqual(calls(), [("task_wait", {"seconds": 2})])
+        tasks[2]["status"] = "COMPLETED"
+        [(name, args)] = calls()
+        self.assertEqual((name, args["task_id"], args["node_id"]), ("task_delegate", "actix", "peer"))
+
+
+class ReconciliationTests(unittest.TestCase):
+    def test_waits_for_the_exact_run_and_answers_with_its_external_receipt(self):
+        base = "http://receiver.invalid"
+        run_id = "remote-run"
+        key = "remote-run:4:0"
+        result = {"topic": "Actix", "finding": "Recorded external result"}
+        responses = [
+            {"run": {"phase": "TOOL_CALL", "state": {"data": {}}}},
+            {"run": {"phase": "WAITING", "state": {"data": {"reason": "timer"}}}},
+            {"run": {"phase": "WAITING", "state": {"data": {
+                "reason": "reconciliation", "key": key, "request_id": "confirmation"
+            }}}},
+            {"answered": True},
+        ]
+        with patch.object(golden_path, "api_request", side_effect=responses) as request:
+            reconciled = golden_path.reconcile_uncertain_http(base, run_id, lambda: {key: result}, "subject-token")
+
+        self.assertEqual(reconciled, key)
+        self.assertEqual(request.call_args_list, [
+            call(base, "/api/executions/remote-run", token="subject-token"),
+            call(base, "/api/executions/remote-run", token="subject-token"),
+            call(base, "/api/executions/remote-run", token="subject-token"),
+            call(base, "/api/human-requests/confirmation/answer", {"result": result}, token="subject-token"),
+        ])
+
+    def test_another_invocations_receipt_cannot_answer_the_confirmation(self):
+        response = {"run": {"phase": "WAITING", "state": {"data": {
+            "reason": "reconciliation", "key": "remote-run:4:0", "request_id": "confirmation"
+        }}}}
+        with patch.object(golden_path, "api_request", return_value=response) as request:
+            with self.assertRaisesRegex(AssertionError, "exact external invocation receipt"):
+                golden_path.reconcile_uncertain_http(
+                    "http://receiver.invalid", "remote-run", lambda: {"other-run:4:0": {"ok": True}}, "subject-token"
+                )
+        request.assert_called_once_with("http://receiver.invalid", "/api/executions/remote-run", token="subject-token")
+
+
+class FixtureApprovalTests(unittest.TestCase):
+    def test_task_run_lookup_and_completion_use_the_selected_run(self):
+        run = {"id": "run-1", "phase": "RUNNING"}
+        with patch.object(golden_path, "api_request", side_effect=[
+            {"items": [run], "next_cursor": None}, {"run": run},
+            {"run": {"id": "run-1", "phase": "COMPLETED"}},
+        ]) as request:
+            self.assertEqual(golden_path.latest_task_run(self.base, "task-1", "subject-token"), run)
+            self.assertIsNone(golden_path.completed_run(self.base, "run-1", "subject-token"))
+            self.assertEqual(golden_path.completed_run(self.base, "run-1", "subject-token")["phase"], "COMPLETED")
+        self.assertEqual(request.call_args_list, [
+            call(self.base, "/api/tasks/task-1/executions", token="subject-token"),
+            call(self.base, "/api/executions/run-1", token="subject-token"),
+            call(self.base, "/api/executions/run-1", token="subject-token"),
+        ])
+
+    def test_external_requests_follow_a_short_page(self):
+        prompt = "Approve this exact external tool action once? Tool: research-http@1.0.0; call: {}"
+        responses = [{"items": [], "next_cursor": "hidden"},
+                     {"items": [{"id": "h1", "kind": "APPROVAL_REQUIRED", "prompt": prompt}], "next_cursor": None}, {}]
+        with patch.object(golden_path, "api_request", side_effect=responses) as request:
+            golden_path.approve_fixture_external_requests(self.base, "subject-token")
+        self.assertEqual(request.call_args_list, [
+            call(self.base, "/api/human-requests", token="subject-token"),
+            call(self.base, "/api/human-requests?cursor=hidden", token="subject-token"),
+            call(self.base, "/api/human-requests/h1/answer", {"approved": True}, token="subject-token"),
+        ])
+
+    base = "http://node.invalid"
+
+    def card(self, identifier, tool, **overrides):
+        return {"id": identifier, "kind": "tool_call", "run_id": "run", "revision": 1, "tool": tool, **overrides}
+
+    def test_a_run_on_this_node_is_allowed_once_for_owned_fixture_tools_only(self):
+        page = {"items": [self.card("own", "research-http"), self.card("foreign", "production-payments"),
+                          self.card("outbound", "research-http", kind="outbound")], "next_cursor": None}
+        sent = []
+
+        def request(base, path, body=None, token=None):
+            if body is None:
+                return page
+            sent.append((path, body["choice"], token))
+            return {"state": "approved"}
+        with patch.object(golden_path, "api_request", side_effect=request):
+            golden_path.approve_fixture_tool_calls(self.base, "subject-token")
+        self.assertEqual(sent, [("/api/capabilities/approvals/own/decide", "allow_once", "subject-token")])
+
+    def test_a_run_executing_for_another_node_is_answered_through_its_human_request(self):
+        prompt = "Approve this exact external tool action once? Tool: research-http@1.0.0; call: {}"
+        requests = [{"id": "h1", "kind": "APPROVAL_REQUIRED", "prompt": prompt},
+                    {"id": "h2", "kind": "APPROVAL_REQUIRED", "prompt": prompt.replace("research-http", "payments")},
+                    {"id": "h3", "kind": "APPROVAL_REQUIRED", "prompt": prompt, "response": {"approved": False}}]
+        responses = [{"items": requests, "next_cursor": None}, {}]
+        with patch.object(golden_path, "api_request", side_effect=responses) as request:
+            golden_path.approve_fixture_external_requests(self.base, "subject-token")
+        self.assertEqual(request.call_args_list, [
+            call(self.base, "/api/human-requests", token="subject-token"),
+            call(self.base, "/api/human-requests/h1/answer", {"approved": True}, token="subject-token"),
+        ])
 
 
 class KeylessFixtureProxyTests(unittest.TestCase):
@@ -47,43 +454,6 @@ class KeylessFixtureProxyTests(unittest.TestCase):
         self.proxy.start()
         with socket.create_connection(("127.0.0.1", self.reserved_port), timeout=5) as client:
             self.assertEqual(client.recv(1024), b"")
-
-
-
-
-class ReconciliationTests(unittest.TestCase):
-    def test_another_invocations_receipt_cannot_answer_the_confirmation(self):
-        response = {"run": {"phase": "WAITING", "state": {"data": {
-            "reason": "reconciliation", "key": "remote-run:4:0", "request_id": "confirmation"
-        }}}}
-        with patch.object(golden_path, "api_request", return_value=response) as request:
-            with self.assertRaisesRegex(AssertionError, "exact external invocation receipt"):
-                golden_path.reconcile_uncertain_http(
-                    "http://receiver.invalid", "remote-run", lambda: {"other-run:4:0": {"ok": True}}, "subject-token"
-                )
-        request.assert_called_once_with("http://receiver.invalid", "/api/executions/remote-run", token="subject-token")
-
-
-
-
-class FixtureApprovalTests(unittest.TestCase):
-    base = "http://node.invalid"
-
-    def card(self, identifier, tool, **overrides):
-        return {"id": identifier, "kind": "tool_call", "run_id": "run", "revision": 1, "tool": tool, **overrides}
-
-    def test_a_run_executing_for_another_node_is_answered_through_its_human_request(self):
-        prompt = "Approve this exact external tool action once? Tool: research-http@1.0.0; call: {}"
-        requests = [{"id": "h1", "kind": "APPROVAL_REQUIRED", "prompt": prompt},
-                    {"id": "h2", "kind": "APPROVAL_REQUIRED", "prompt": prompt.replace("research-http", "payments")},
-                    {"id": "h3", "kind": "APPROVAL_REQUIRED", "prompt": prompt, "response": {"approved": False}}]
-        responses = [{"items": requests, "next_cursor": None}, {}]
-        with patch.object(golden_path, "api_request", side_effect=responses) as request:
-            golden_path.approve_fixture_external_requests(self.base, "subject-token")
-        self.assertEqual(request.call_args_list, [
-            call(self.base, "/api/human-requests", token="subject-token"),
-            call(self.base, "/api/human-requests/h1/answer", {"approved": True}, token="subject-token"),
-        ])
 
 
 if __name__ == "__main__":

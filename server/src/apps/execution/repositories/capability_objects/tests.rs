@@ -575,6 +575,18 @@ async fn a_transfer_stops_before_its_last_confirmed_lease_ends() {
 	assert!(beats > 4, "a refused beat is repeated: {beats}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_renewed_transfer_outlives_several_leases() {
+	use super::transfer::keep_alive;
+	let confirmed = std::sync::Mutex::new(tokio::time::Instant::now());
+	let result = keep_alive(&confirmed, || async { Ok(true) }, async {
+		tokio::time::sleep(Duration::from_secs(600)).await;
+		Ok(7)
+	})
+	.await;
+	assert_eq!(result.unwrap(), 7);
+}
+
 /// A task that was not scheduled past the end of its lease must not touch the
 /// store again, although its transfer and its timers are all ready by then.
 #[tokio::test(start_paused = true)]

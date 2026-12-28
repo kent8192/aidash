@@ -93,3 +93,10 @@ fn consumed_inputs_are_positive_ordered_and_within_the_boundary(
 		Err(ContractError::Domain(crate::Error::Invalid(_)))
 	));
 }
+
+#[rstest]
+fn unknown_fields_remain_rejected(operation: Operation) {
+	let mut wire = serde_json::to_value(operation).unwrap();
+	wire["unbound_authority"] = serde_json::json!(true);
+	assert!(serde_json::from_value::<Operation>(wire).is_err());
+}

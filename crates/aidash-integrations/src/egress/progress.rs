@@ -205,6 +205,26 @@ mod tests {
 	use super::Progress;
 
 	#[test]
+	fn skips_empty_lines_before_the_request() {
+		let mut progress = Progress::default();
+		progress.read(b"\r\n\r\nPOST / HTTP/1.1\r\nhost: gateway\r\ncontent-length: 4\r\n\r\nab");
+		progress.note(Some(4), true);
+		assert!(progress.incomplete());
+		progress.read(b"cd");
+		assert!(!progress.incomplete());
+	}
+
+	#[test]
+	fn tracks_a_body_after_a_bare_lf_request_head() {
+		let mut progress = Progress::default();
+		progress.read(b"POST / HTTP/1.1\nhost: gateway\ncontent-length: 4\n\nab");
+		progress.note(Some(4), true);
+		assert!(progress.incomplete());
+		progress.read(b"cd");
+		assert!(!progress.incomplete());
+	}
+
+	#[test]
 	fn tracks_a_chunked_upload_before_a_pipelined_fixed_upload() {
 		let mut progress = Progress::default();
 		progress.read(b"POST /first HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n3\r\nab");

@@ -34,3 +34,28 @@ fn the_default_offering_is_refused() {
 	assert!(!output.status.success());
 	assert!(stderr.contains(REFUSAL), "{stderr}");
 }
+
+#[test]
+fn the_self_hosted_offering_is_refused() {
+	let output = serve("self-hosted", "[deployment]\noffering = \"self-hosted\"\n");
+	let stderr = String::from_utf8_lossy(&output.stderr);
+	assert!(!output.status.success());
+	assert!(stderr.contains(REFUSAL), "{stderr}");
+}
+
+#[test]
+fn the_cloud_and_dedicated_offerings_pass_the_build_check() {
+	for offering in ["cloud", "dedicated"] {
+		let output = serve(
+			offering,
+			&format!("[deployment]\noffering = \"{offering}\"\nforbid_plan_connections = true\n"),
+		);
+		let stderr = String::from_utf8_lossy(&output.stderr);
+		// The empty settings fail only at the next step, resolving `[core]`.
+		assert!(!stderr.contains("does not run"), "{offering}: {stderr}");
+		assert!(
+			stderr.contains("missing required field `secret_key`"),
+			"{offering}: {stderr}"
+		);
+	}
+}

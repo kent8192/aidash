@@ -251,6 +251,94 @@ mod tests {
 	}
 
 	#[rstest]
+	fn a_shorter_prompt_cannot_recover_the_whole_previous_input_even_with_missing_reads() {
+		let mut totals = Totals::default();
+		let evidence = Evidence {
+			previous: Some(Uuid::nil()),
+			previous_input_tokens: Some(10_000),
+			cause: Cause::Compaction,
+			..Default::default()
+		};
+		totals.observe(Some(4_000), None, Some(&evidence), None);
+		let prior = totals.breakdown().previous_input;
+		assert_eq!(prior.rate, None);
+		assert_eq!(prior.upper_bound, Some(0.4));
+		assert_eq!(prior.verdict, Verdict::Miss);
+	}
+
+	#[rstest]
+	fn previous_input_threshold_uses_counts_before_rounding() {
+		let mut totals = Totals::default();
+		let mut evidence = Evidence {
+			previous: Some(Uuid::nil()),
+			previous_input_tokens: Some(10_000),
+			cause: Cause::NewInput,
+			..Default::default()
+		};
+		totals.observe(Some(11_000), Some(9_999), Some(&evidence), None);
+		assert_eq!(
+			totals.clone().breakdown().previous_input.verdict,
+			Verdict::Pass
+		);
+		evidence.previous_input_tokens = Some(9_999);
+		totals.observe(Some(15_000), Some(9_998), Some(&evidence), None);
+		assert_eq!(
+			totals.clone().breakdown().previous_input.verdict,
+			Verdict::Miss
+		);
+		totals.observe(None, None, None, None);
+		assert_eq!(
+			totals.breakdown().previous_input.verdict,
+			Verdict::Insufficient
+		);
+	}
+
+	#[rstest]
+	fn a_missing_snapshot_or_prior_output_is_not_an_observed_zero() {
+		let build = |extra: Option<Evidence>, summary: Option<u64>| {
+			let mut builder = Builder::default();
+			for (evidence, bytes) in [
+				(
+					Some(Evidence {
+						cause: Cause::Initial,
+						..Default::default()
+					}),
+					Some(0),
+				),
+				(extra, summary),
+			] {
+				builder.add(
+					serde_json::from_value(json!({
+						"run_id": Uuid::nil(), "agent_id":"a", "purpose":"main",
+						"model_id":"m", "model_version":"1", "input_tokens":50,
+						"evidence":evidence, "summary_bytes":bytes
+					}))
+					.unwrap(),
+				);
+			}
+			serde_json::to_value(builder.finish().overall).unwrap()
+		};
+		let gap = build(None, None);
+		assert_eq!(gap["uncertain_output_tokens"], Value::Null);
+		assert_eq!(gap["summary_bytes"], Value::Null);
+		let mut evidence = Evidence {
+			cause: Cause::NewInput,
+			..Default::default()
+		};
+		let missing = build(Some(evidence.clone()), Some(12));
+		assert_eq!(missing["uncertain_output_tokens"], Value::Null);
+		assert_eq!(missing["summary_bytes"], 12);
+		evidence.uncertain_output_tokens = Some(0);
+		let zero = build(Some(evidence.clone()), Some(0));
+		assert_eq!(zero["uncertain_output_tokens"], 0);
+		assert_eq!(zero["summary_bytes"], 0);
+		evidence.uncertain_output_tokens = Some(33);
+		let measured = build(Some(evidence), None);
+		assert_eq!(measured["uncertain_output_tokens"], 33);
+		assert_eq!(measured["summary_bytes"], Value::Null);
+	}
+
+	#[rstest]
 	fn tenant_totals_include_node_scoped_calls_without_inventing_a_run_or_agent() {
 		let mut report = Builder::default();
 		for (run_id, agent_id, purpose, input, reads) in [
@@ -353,5 +441,26 @@ mod tests {
 		assert_eq!(group.hit.unknown, 1);
 		assert_eq!(group.hit.lower_bound, None);
 		assert_eq!(group.hit.verdict, Verdict::Insufficient);
+	}
+
+	#[rstest]
+	fn a_local_rejection_needs_no_wire_witness_but_a_provider_refusal_is_not_free_evidence() {
+		let mut builder = Builder::default();
+		let mut row = json!({"run_id":Uuid::nil(),"agent_id":"a","model_id":"m","model_version":"1","purpose":"main",
+            "outcome":"rejected","rejection_class":"not_dispatched"});
+		builder.add(serde_json::from_value(row.clone()).unwrap());
+		row["rejection_class"] = json!("provider_rejected");
+		builder.add(serde_json::from_value(row).unwrap());
+		let group = builder.finish().overall;
+		assert_eq!(
+			(
+				group.attempts,
+				group.pre_dispatch_rejections,
+				group.diagnostics
+			),
+			(2, 1, 0)
+		);
+		assert_eq!(group.hit.unknown, 1);
+		assert_eq!(group.preservation.unknown, 1);
 	}
 }

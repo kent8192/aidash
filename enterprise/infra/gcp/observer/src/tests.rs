@@ -24,6 +24,25 @@ fn only_explicit_human_waits_can_idle() {
 	assert!(!human_wait("FUTURE_PHASE", &json!({})));
 }
 
+/// The pinned Reinhardt revision of a manifest's `rev = "…"` entries.
+fn revisions(manifest: &str) -> HashSet<&str> {
+	manifest
+		.lines()
+		.filter(|line| line.contains("kent8192/reinhardt-web"))
+		.filter_map(|line| line.split("rev = \"").nth(1)?.split('"').next())
+		.collect()
+}
+
+/// The observer speaks the server's tenancy contract by hand, so it must be
+/// built against the Reinhardt revision the server uses.
+#[test]
+fn reinhardt_is_pinned_to_the_server_revision() {
+	let server = revisions(include_str!("../../../../../Cargo.toml"));
+	let observer = revisions(include_str!("../Cargo.toml"));
+	assert_eq!(server.len(), 1, "{server:?}");
+	assert_eq!(observer, server);
+}
+
 async fn run(
 	database: &DatabaseConnection,
 	statement: &impl QueryStatementBuilder,
@@ -403,4 +422,13 @@ fn lease_policy() -> &'static str {
 		.find("ALTER TABLE public.run_leases ENABLE")
 		.unwrap();
 	migration[start..].split_once("INSERT INTO ").unwrap().0
+}
+
+#[test]
+fn the_observer_fixture_extracts_only_the_lease_policy() {
+	let policy = lease_policy();
+	assert!(policy.contains("FORCE ROW LEVEL SECURITY"));
+	assert!(policy.contains("CREATE POLICY tenant_isolation ON public.run_leases"));
+	assert!(!policy.contains("INSERT INTO"));
+	assert!(!policy.contains("task_executions"));
 }

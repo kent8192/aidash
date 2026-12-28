@@ -93,6 +93,19 @@ impl StreamAuthorityStore for Authority {
 		}))
 	}
 }
+#[rstest]
+#[case::global(None)]
+#[case::thread(Some(Uuid::from_u128(1)))]
+#[tokio::test]
+async fn idle_authority_uses_one_snapshot_and_the_saved_owner_environment(
+	authority_store: Authority,
+	#[case] thread: Option<Uuid>,
+) {
+	crate::OutsideTx::test_root(async |outside| authority(outside, &authority_store, thread).await)
+		.await
+		.unwrap();
+	assert_eq!(authority_store.reads.load(Ordering::SeqCst), 1);
+}
 /// An idle stream on a Duty's Thread evaluates the same `duty_id` a read of
 /// that Thread does (#1008): a policy that admits only that Duty's Thread
 /// admits the stream, and refuses it for another Duty's.
@@ -235,6 +248,17 @@ async fn idle_provider_status_retains_the_unavailable_contract_and_google_rule(
 	}
 }
 #[rstest]
+#[tokio::test]
+async fn mappings_absent_from_the_snapshot_do_not_require_dashboard_status(
+	mut authority_store: Authority,
+) {
+	authority_store.issuer = None;
+	authority_store.validated = None;
+	crate::OutsideTx::test_root(async |outside| authority(outside, &authority_store, None).await)
+		.await
+		.unwrap();
+}
+#[rstest]
 #[case::disabled_subject(0)]
 #[case::disabled_parent(1)]
 #[case::missing_subject(2)]
@@ -308,6 +332,31 @@ async fn absent_ownership_denies_selected_streams_but_does_not_expand_global_idl
 	crate::OutsideTx::test_root(async |outside| authority(outside, &authority_store, None).await)
 		.await
 		.unwrap();
+}
+#[rstest]
+#[tokio::test]
+async fn malformed_snapshot_json_keeps_its_error_identity(mut authority_store: Authority) {
+	authority_store.document = json!("invalid");
+	assert!(matches!(
+		crate::OutsideTx::test_root(
+			async |outside| authority(outside, &authority_store, None).await
+		)
+		.await,
+		Err(Error::Json(_))
+	));
+}
+#[rstest]
+#[tokio::test]
+async fn snapshot_adapter_failure_keeps_its_opaque_identity(mut authority_store: Authority) {
+	authority_store.fail = true;
+	let Error::Port(error) = crate::OutsideTx::test_root(async |outside| {
+		authority(outside, &authority_store, None).await
+	})
+	.await
+	.unwrap_err() else {
+		panic!("expected opaque error");
+	};
+	assert!(error.is::<std::io::Error>());
 }
 struct Session {
 	events: Vec<Event>,
@@ -507,6 +556,23 @@ async fn replay_continues_past_hidden_pages_and_returns_the_last_scanned_event(
 }
 #[rstest]
 #[tokio::test]
+async fn one_stream_page_shares_its_run_verdicts(mut session: Session) {
+	session.events = (1..=5).map(|seq| event(seq, true)).collect();
+	stream_page(&mut session, 0, None, || {}).await.unwrap();
+	assert_eq!(session.verdicts_seen, (0..5).collect::<Vec<_>>());
+}
+#[rstest]
+#[tokio::test]
+async fn one_replay_scan_shares_its_run_verdicts_across_pages(mut session: Session) {
+	session.events = (1..=1100).map(|seq| event(seq, seq >= 1050)).collect();
+	read_events(&mut session, -9, Some(Uuid::from_u128(1)), 2)
+		.await
+		.unwrap();
+	assert_eq!(session.queries.len(), 3);
+	assert_eq!(session.verdicts_seen, (0..1051).collect::<Vec<_>>());
+}
+#[rstest]
+#[tokio::test]
 async fn replay_scan_budget_includes_hidden_rows_and_keeps_an_advancing_resume_cursor(
 	mut session: Session,
 ) {
@@ -598,6 +664,24 @@ async fn each_buffered_frame_requires_current_thread_and_event_authority(
 			_ => vec!["event_threads", "event_visible"],
 		}
 	);
+}
+#[rstest]
+#[case::global_ownership("visible")]
+#[case::global_policy("allowed")]
+#[case::rows("read_rows")]
+#[case::event_policy("event_visible")]
+#[tokio::test]
+async fn replay_adapter_failures_keep_their_opaque_identity(
+	mut session: Session,
+	#[case] fail: &'static str,
+) {
+	session.events = vec![event(1, true)];
+	session.fail = Some(fail);
+	let Error::Port(error) = read_events(&mut session, 0, None, 1).await.unwrap_err() else {
+		panic!("expected opaque error");
+	};
+	assert!(error.is::<std::io::Error>());
+	assert_eq!(session.calls.last().unwrap(), fail);
 }
 
 #[rstest]

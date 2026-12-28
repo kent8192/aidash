@@ -38,6 +38,33 @@ exit 42
         env.start()
         self.addCleanup(env.stop)
 
+    def test_refuses_redirect_before_compiling(self):
+        os.environ["REDIRECT"] = "/unexpected"
+        with self.assertRaisesRegex(RuntimeError, "build_directory"):
+            build(self.root, self.root, 1, "fixture")
+        self.assertFalse((self.root / "target.started").exists())
+
+    def test_refuses_low_capacity_before_compiling(self):
+        with self.assertRaisesRegex(RuntimeError, "journal"):
+            build(self.root, self.root, 2**62, "fixture")
+        self.assertFalse((self.root / "target.started").exists())
+
+    def test_failed_cache_leaves_child_but_other_job_survives(self):
+        with subprocess.Popen(["sleep", "20"]) as other:
+            try:
+                with self.assertRaisesRegex(RuntimeError, "42.*still has work"):
+                    build(self.root, self.root, 1, "fixture")
+                self.assertIsNone(other.poll())
+            finally:
+                other.terminate()
+
+    def test_terminating_monitor_reaps_private_build_group(self):
+        self.terminate_monitor(HOLD="1")
+
+    def test_terminating_monitor_reaps_stalled_metadata_without_building(self):
+        self.terminate_monitor(HOLD_METADATA="1")
+        self.assertFalse((self.root / "target.started").exists())
+
     def terminate_monitor(self, **env):
         child = self.root / "target.child"
         with subprocess.Popen(
@@ -87,10 +114,6 @@ exit 42
         state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
                                capture_output=True, text=True).stdout.strip()
         self.assertIn(state[:1], ("", "Z"))
-
-    def test_terminating_monitor_reaps_stalled_metadata_without_building(self):
-        self.terminate_monitor(HOLD_METADATA="1")
-        self.assertFalse((self.root / "target.started").exists())
 
 
 @unittest.skipUnless(shutil.which("cargo"), "requires Cargo")

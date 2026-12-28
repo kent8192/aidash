@@ -32,6 +32,60 @@ fn scope_with(model: Value) -> Scope {
 	scope
 }
 
+#[rstest]
+#[case::legacy("projection_version", "legacy")]
+#[case::ordered("projection_version", "ordered")]
+#[case::old_contract("harness_contract", "legacy@1")]
+#[tokio::test]
+async fn registration_rejects_retired_agent_pins(
+	validation: DefinitionValidation,
+	#[case] field: &str,
+	#[case] version: &str,
+) {
+	let mut scope = scope_with(model_config());
+	let mut config = agent_config(None);
+	config[field] = json!(version);
+	let agent = definition("agent", "agent", config);
+	let error = register_definition(&mut scope, &validation, &agent, NODE)
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(&error, Error::Invalid(message)
+		if message.contains(field) && message.contains(version) && message.contains("retired")),
+		"{error:?}"
+	);
+	assert!(!scope.entries.contains_key("agent@1.0.0"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn new_agents_require_canonical_model_configuration(validation: DefinitionValidation) {
+	let mut config = model_config();
+	config["projection_versions"] = json!(["legacy", "ordered"]);
+	let model = definition("model", "model", config.clone());
+	let mut scope = scope_with(config.clone());
+	let agent = definition("agent", "agent", agent_config(None));
+	let error = register_definition(&mut scope, &validation, &agent, NODE)
+		.await
+		.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("unknown field `projection_versions`")
+	);
+	assert!(!scope.entries.contains_key("agent@1.0.0"));
+	assert_eq!(scope.entries["model@1.0.0"].config, config);
+	let error = register_definition(&mut Scope::default(), &validation, &model, NODE)
+		.await
+		.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("projection_versions has been removed"),
+		"{error}"
+	);
+}
+
 /// Current serializations with no Projection Version selected.
 const LEGACY_AGENT: &str = r#"{"model":{"id":"model","version":"1.0.0"},"instructions":"execute","bindings":[],"remove_default":[]}"#;
 const LEGACY_MODEL: &str = r#"{"provider":"openai_compatible","model_id":"vendor/model","endpoint":"https://model.example.test","reasoning_effort":null,"context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"media_routes":[],"cost":{}}"#;
@@ -120,6 +174,24 @@ fn explicit_agent() -> Entry {
 	definition("agent", "agent", config)
 }
 
+#[rstest]
+#[tokio::test]
+async fn registration_refuses_a_new_explicit_prompt_cache(validation: DefinitionValidation) {
+	// Arrange: even on a model that takes breakpoints.
+	let mut scope = scope_with(cache_model("anthropic/claude-fixture", Some("explicit")));
+	// Act
+	let error = register_definition(&mut scope, &validation, &explicit_agent(), NODE)
+		.await
+		.unwrap_err();
+	// Assert
+	assert!(
+		matches!(&error, Error::Invalid(message) if message.contains("omit prompt_cache")),
+		"{error:?}"
+	);
+	assert!(!scope.entries.contains_key("agent@1.0.0"));
+	assert!(!scope.trace.iter().any(|step| step == "insert"));
+}
+
 /// Agents registered before #2133 were stored with `explicit`, written by the
 /// caller or by registration. Replaying either request changes nothing.
 #[rstest]
@@ -198,6 +270,72 @@ fn model_definitions_reject_request_estimator_overrides(
 	let model = definition("model", "model", config);
 	let result = validation.validate_in(&model, false);
 	assert_eq!(result.is_ok(), accepted, "{result:?}");
+}
+
+#[rstest]
+fn definitions_without_cache_fields_keep_their_bytes() {
+	let model: ModelConfig = serde_json::from_str(LEGACY_MODEL).unwrap();
+	let agent: AgentBindings = serde_json::from_str(LEGACY_AGENT).unwrap();
+	assert_eq!(model.cache_mode, None);
+	assert_eq!(agent.prompt_cache, None);
+	assert_eq!(serde_json::to_string(&model).unwrap(), LEGACY_MODEL);
+	assert_eq!(serde_json::to_string(&agent).unwrap(), LEGACY_AGENT);
+}
+
+#[rstest]
+#[tokio::test]
+async fn registration_accepts_structured_harness_contracts_on_native(
+	validation: DefinitionValidation,
+) {
+	// Arrange
+	let contract = "structured@3";
+	let mut scope = scope_with(model_config());
+	let mut config = agent_config(Some("native"));
+	config["harness_contract"] = json!(contract);
+	let agent = definition("agent", "agent", config);
+	// Act
+	let inserted = register_definition(&mut scope, &validation, &agent, NODE)
+		.await
+		.unwrap();
+	// Assert
+	assert!(inserted);
+	let stored: AgentBindings =
+		serde_json::from_value(scope.entries["agent@1.0.0"].config.clone()).unwrap();
+	assert_eq!(
+		aidash_domain::registry::execution_contract(
+			stored.projection_version,
+			stored.harness_contract
+		)
+		.unwrap(),
+		HarnessContract::Structured3
+	);
+}
+
+/// `structured@1` and `structured@2` lost the #532 comparison and were removed.
+#[rstest]
+#[case::structured1("harness_contract", "structured@1", "structured@3, structured@4")]
+#[case::structured2("harness_contract", "structured@2", "structured@3, structured@4")]
+#[case::unknown_harness("harness_contract", "future@1", "structured@3, structured@4")]
+#[case::unknown_projection("projection_version", "future", "native")]
+#[tokio::test]
+async fn registration_names_the_supported_values_for_removed_or_unknown_pins(
+	validation: DefinitionValidation,
+	#[case] field: &str,
+	#[case] version: &str,
+	#[case] allowed: &str,
+) {
+	// Arrange
+	let mut scope = scope_with(model_config());
+	let mut config = agent_config(Some("native"));
+	config[field] = json!(version);
+	let agent = definition("agent", "agent", config);
+	// Act
+	let error = register_definition(&mut scope, &validation, &agent, NODE)
+		.await
+		.unwrap_err();
+	assert!(matches!(error, Error::Invalid(message)
+		if message.contains(field) && message.contains(version) && message.contains(allowed)));
+	assert!(!scope.entries.contains_key("agent@1.0.0"));
 }
 
 #[rstest]
@@ -413,4 +551,21 @@ async fn replaying_a_definition_stored_without_defaults_is_idempotent(
 	// Assert
 	assert!(!inserted);
 	assert_eq!(scope.entries["agent@1.0.0"], before);
+}
+
+/// The registration response describes the Agent as stored, defaults included.
+#[rstest]
+#[tokio::test]
+async fn registration_returns_the_defaulted_definition(validation: DefinitionValidation) {
+	// Arrange
+	let mut scope = scope_with(model_config());
+	let agent = definition("agent", "agent", agent_config(None));
+	// Act
+	let returned = register(&mut scope, &validation, agent, None, true, NODE)
+		.await
+		.unwrap();
+	// Assert
+	assert_eq!(returned.config["projection_version"], json!("native"));
+	assert_eq!(returned.config["harness_contract"], json!("structured@4"));
+	assert_eq!(returned, scope.entries["agent@1.0.0"]);
 }

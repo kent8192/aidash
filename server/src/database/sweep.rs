@@ -219,4 +219,26 @@ mod tests {
 			Some(Report::Skip)
 		);
 	}
+
+	#[test]
+	fn sweep_oldest_follows_the_remaining_subject_and_silence_breaks_a_streak() {
+		let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+		let mut stage = Stage::default();
+		let now = Instant::now();
+		let later = now + Duration::from_secs(20);
+		assert_eq!(stage.update(a, true, now), Some(Report::Skip));
+		assert_eq!(stage.update(b, true, later), Some(Report::Skip));
+		assert_eq!(stage.oldest.first(), Some(&(now, a)));
+		assert_eq!(
+			stage.update(a, false, later),
+			Some(Report::Recovered(1, Duration::from_secs(20)))
+		);
+		assert_eq!(stage.oldest.first(), Some(&(later, b)));
+		let resumed = later + MINUTE + Duration::from_secs(1);
+		assert_eq!(stage.update(b, true, resumed), Some(Report::Skip));
+		assert_eq!(stage.oldest.first(), Some(&(resumed, b)));
+		assert_eq!(stage.update(a, false, resumed + EXPIRE), None);
+		assert!(stage.oldest.is_empty());
+		assert!(stage.waits.is_empty());
+	}
 }

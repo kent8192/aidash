@@ -10,6 +10,67 @@ fn manifest_with(fields: Value) -> Vec<PluginFile> {
 }
 
 #[test]
+fn every_metadata_field_is_read() {
+	let files = manifest_with(json!({
+		"version": "1.2.3",
+		"description": "Does things",
+		"author": {"name": "Ada", "email": "ada@example.com", "url": "https://example.com/ada"},
+		"homepage": "https://example.com",
+		"repository": "https://github.com/example/demo",
+		"license": "Apache-2.0",
+		"keywords": ["one", "two"],
+	}));
+	let plugin = loaded(&files);
+	assert_eq!(
+		plugin.manifest,
+		Manifest {
+			name: plugin_name("demo"),
+			version: Some("1.2.3".into()),
+			description: Some("Does things".into()),
+			author: Some(Author {
+				name: Some("Ada".into()),
+				email: Some("ada@example.com".into()),
+				url: Some("https://example.com/ada".into()),
+			}),
+			homepage: Some("https://example.com".into()),
+			repository: Some("https://github.com/example/demo".into()),
+			license: Some("Apache-2.0".into()),
+			keywords: vec!["one".into(), "two".into()],
+		}
+	);
+	assert_eq!(plugin.findings, []);
+}
+
+#[test]
+fn only_the_name_and_schema_are_required() {
+	let plugin = loaded(&[manifest_file("demo")]);
+	assert_eq!(
+		plugin.manifest,
+		Manifest {
+			name: plugin_name("demo"),
+			version: None,
+			description: None,
+			author: None,
+			homepage: None,
+			repository: None,
+			license: None,
+			keywords: Vec::new(),
+		}
+	);
+	let author = loaded(&manifest_with(json!({"author": {}})))
+		.manifest
+		.author;
+	assert_eq!(
+		author,
+		Some(Author {
+			name: None,
+			email: None,
+			url: None
+		})
+	);
+}
+
+#[test]
 fn a_missing_manifest_refuses_the_plugin() {
 	assert_eq!(load(&[file("README.md", "hi")]), Err(Rejection::NoManifest));
 	assert_eq!(
@@ -103,6 +164,17 @@ fn valid_names_load(#[case] name: &str) {
 	assert_eq!(loaded(&[manifest_file(name)]).manifest.name.as_str(), name);
 }
 
+#[test]
+fn a_missing_or_non_string_name_refuses_the_plugin() {
+	for object in [
+		json!({"$schema": PLUGIN_SCHEMA}),
+		json!({"$schema": PLUGIN_SCHEMA, "name": 7}),
+	] {
+		let files = [file("plugin.json", &object.to_string())];
+		assert_eq!(load(&files), Err(Rejection::SchemaViolation("name".into())));
+	}
+}
+
 #[rstest]
 #[case::version("version", json!(1), "version")]
 #[case::description("description", json!(["x"]), "description")]
@@ -152,6 +224,13 @@ fn extensions_members_must_be_objects() {
 		load(&files),
 		Err(Rejection::SchemaViolation("extensions".into()))
 	);
+}
+
+#[test]
+fn valid_extensions_are_accepted_without_a_finding() {
+	let files =
+		manifest_with(json!({"extensions": {"com.example": {"any": [1, 2]}, "org.other": {}}}));
+	assert_eq!(loaded(&files).findings, []);
 }
 
 #[test]

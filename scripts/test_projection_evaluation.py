@@ -5,6 +5,7 @@ exercise the importer/report public boundary, rather than copying its schemas or
 asserting helper implementations. No provider, Docker or credentials are used.
 """
 import copy
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -14,7 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import projection_evaluation as projection
-from test_fixed_task_evaluation import cli, corpus, full_result, observation
+from test_fixed_task_evaluation import cli, corpus, full_result, observation, runner
 
 
 def example():
@@ -148,6 +149,65 @@ class EvidenceImportTest(unittest.TestCase):
                 with self.assertRaises(projection.EvidenceError):
                     projection.load_evidence(self.manifest, export)
 
+    def test_import_accepts_historical_structured_contracts(self):
+        for contract, version in (("structured@1", 2), ("structured@2", 3)):
+            with self.subTest(contract=contract):
+                manifest, export = copy.deepcopy(self.manifest), copy.deepcopy(self.export)
+                historical_corpus = corpus()
+                for comparison in historical_corpus["comparisons"]:
+                    for arm in ("baseline", "candidate"):
+                        if arm in comparison:
+                            comparison[arm]["agent"]["harness_contract"] = contract
+                for variant in manifest["experiment"]["variants"]:
+                    variant["agent_fields"]["harness_contract"] = contract
+                for row in export["inference_usage"]:
+                    if row["purpose"] == "main":
+                        row["harness_contract"] = version
+                export["manifest_sha256"] = projection.canonical_sha256(manifest)
+                imported = projection.load_evidence(manifest, export, corpus=historical_corpus)
+                self.assertEqual(len(imported["runs"]), len(manifest["runs"]))
+
+    def test_import_uses_the_contract_registered_for_an_omitted_arm_field(self):
+        manifest, export = copy.deepcopy(self.manifest), copy.deepcopy(self.export)
+        variants = manifest["experiment"]["variants"]
+        value = corpus()
+        planned = projection.evaluation.plan(value, [variants[0]["task"]], [variants[0]["comparison"]])
+        arm = variants[0]["arm"]
+        item = next(run for run in planned if run["arm"] == arm)
+        experiment = mock.Mock(prefix="evaluation")
+        experiment.register.return_value = variants[0]["agent"]
+        model = variants[0]["model"]
+        registered, errors = runner.register_variants(experiment, value, [item], {item["model"]: model}, "http://fixture")
+        self.assertEqual(errors, {})
+        variants[0]["agent_defaults"] = registered[0]["agent_defaults"]
+        run_ids = {run["run_id"] for run in manifest["runs"] if run["arm"] == arm}
+        for row in export["inference_usage"]:
+            if row["run_id"] in run_ids and row["purpose"] == "main":
+                row.update(harness_contract=5, projection_version=3)
+        export["manifest_sha256"] = projection.canonical_sha256(manifest)
+        imported = projection.load_evidence(manifest, export)
+        self.assertEqual({run["harness_contract"] for run in imported["runs"] if run["arm"] == arm}, {5})
+        self.assertEqual({run["harness_contract"] for run in imported["runs"] if run["arm"] != arm}, {1})
+
+        # The same Agent defaults on a new admission use revision 4. Never
+        # pool these observations with revision 3 under the Native family.
+        native = [row for row in export["inference_usage"]
+                  if row["run_id"] in run_ids and row["purpose"] == "main"]
+        self.assertGreater(len(native), 1)
+        for row in native:
+            row["projection_version"] = 4
+        projection.load_evidence(manifest, export)
+        native[0]["projection_version"] = 3
+        with self.assertRaisesRegex(projection.EvidenceError, "Projection Version"):
+            projection.load_evidence(manifest, export)
+
+    def test_harness_contract_arm_field_is_numeric_with_a_legacy_default(self):
+        for value, expected in ((None, 1), ("legacy@1", 1), ("structured@3", 4), (1, 1), (2, 2), (3, 3), (4, 4), ("2", 2)):
+            variant = {"agent_fields": {} if value is None else {"harness_contract": value}}
+            self.assertEqual(projection._variant_harness_contract(variant), expected)
+        with self.assertRaises(projection.EvidenceError):
+            projection._variant_harness_contract({"agent_fields": {"harness_contract": True}})
+
     def test_raw_json_duplicate_keys_and_nonfinite_manifest_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "evidence.json"
@@ -158,6 +218,12 @@ class EvidenceImportTest(unittest.TestCase):
         manifest["runs"][0]["wall_ms"] = float("inf")
         with self.assertRaisesRegex(projection.EvidenceError, "finite"):
             projection.load_evidence(manifest)
+
+    def test_legacy_unowned_memory_record_cannot_claim_complete_run_scope(self):
+        export = copy.deepcopy(self.export)
+        export["memory_model_attempts"] = [{"attempt_id": "legacy-memory", "source_run_ids": None, "provider_usage": None}]
+        with self.assertRaisesRegex(projection.EvidenceError, "missing or out-of-scope"):
+            projection.load_evidence(self.manifest, export)
 
     def test_summary_without_dispatch_needs_durable_false_journal_evidence(self):
         export = copy.deepcopy(self.export)
@@ -209,6 +275,31 @@ class AccountingReportTest(unittest.TestCase):
         self.assertEqual(total["cost_per_success_denominator"], total["successes"])
         self.assertEqual(total["distinct_provider_work"], 3 * count)
         self.assertTrue(all(r["overflow"]["summary_adopted"] == 1 for r in report["runs"]))
+
+    def test_cache_identity_unknown_and_first_hits_remain_distinct_from_cold_or_history(self):
+        report = self.analyze()
+        legacy = next(r for r in report["runs"] if r["projection"] == "legacy")
+        ordered = next(r for r in report["runs"] if r["projection"] == "ordered")
+        self.assertEqual(legacy["cache"]["identity_status"], "not-applicable")
+        self.assertIsNone(legacy["cache"]["identity_transitions"])
+        self.assertEqual(ordered["cache"]["identity_transitions"], 1)
+        self.assertIsNone(ordered["cache"]["history_prefix_transitions"])
+        self.assertIsNone(ordered["cache"]["first_is_cold"])
+        self.assertEqual(ordered["cache"]["first_attempt"]["cache_read_tokens"]["total"], 10)
+        self.assertEqual(ordered["cache"]["later_attempts"]["cache_read_tokens"]["total"], 20)
+        export = copy.deepcopy(self.export)
+        export["inference_usage"][1]["created_at"] = export["inference_usage"][0]["created_at"]
+        ambiguous = self.analyze(export)["runs"][0]["cache"]
+        self.assertEqual(ambiguous["attempt_order"], "ambiguous-or-unavailable")
+        self.assertIsNone(ambiguous["first_attempt"]["cache_read_tokens"]["total"])
+
+    def test_shadow_errors_compare_input_side_and_preserve_estimator_identities(self):
+        run = self.analyze()["runs"][0]
+        self.assertEqual(run["estimator_errors"]["bytes"][0]["signed_input_error"], 30)
+        self.assertEqual(run["estimator_errors"]["calibrated"][0]["signed_input_error"], -10)
+        self.assertTrue(run["estimator_errors"]["calibrated"][0]["underestimated"])
+        self.assertFalse(run["estimator_errors"]["calibrated"][0]["selected"])
+        self.assertEqual(run["estimator_errors"]["calibrated"][0]["version"], 2)
 
     def test_execution_shadow_counts_each_attempt_once_in_estimator_statistics(self):
         for estimator, version, confidence in (("bytes", 1, "conservative"), ("calibrated", 2, "calibrated"),
@@ -288,6 +379,43 @@ class AccountingReportTest(unittest.TestCase):
         with self.assertRaisesRegex(projection.EvidenceError, "incompatible duplicate provider-work charge"):
             self.analyze(export)
 
+    def test_incompatible_units_are_preserved_and_cannot_pass_the_cost_gate(self):
+        export = copy.deepcopy(self.export)
+        entry = export["run_inventory"][0]
+        entry["attempt_ids"]["decision_attempts"] = ["usd-call"]
+        export["decision_attempts"] = [{"attempt_id": "usd-call", "run_id": entry["run_id"], "cost_amount": .5, "cost_unit": "USD"}]
+        report = self.analyze(export)
+        self.assertEqual(report["campaign_all_work"]["cost_units"]["USD"]["total"], .5)
+        self.assertIsNone(report["campaign_all_work"]["total_cost_nanocredits"]["total"])
+        self.assertTrue(report["decision"]["keep_legacy"])
+
+    def test_embedding_reservation_is_unpriced_evidence_not_a_provider_charge(self):
+        export = copy.deepcopy(self.export)
+        entry = export["run_inventory"][0]
+        entry["attempt_ids"]["generation_embedding_usage"] = ["embed-request/embedding"]
+        export["generation_embedding_usage"] = [{"attempt_id": "embedding", "run_id": entry["run_id"],
+            "request_id": "embed-request", "reported_tokens": 20,
+            "cost_nanocredits": None, "accounting_kind": "reservation", "provider_work_unpriced": True}]
+        report = self.analyze(export)
+        self.assertEqual(report["campaign_all_work"]["embedding_reservations"], 1)
+        self.assertEqual(report["campaign_all_work"]["unpriced_embedding_work"], 1)
+        self.assertEqual(report["campaign_all_work"]["distinct_provider_work"], 3 * len(self.manifest["runs"]))
+        self.assertIsNone(report["campaign_all_work"]["total_cost_nanocredits"]["total"])
+
+    def test_fixtures_incomplete_primary_population_and_report_are_reproducible_and_non_adopting(self):
+        report = self.analyze()
+        self.assertEqual(report["decision"]["status"], "inconclusive")
+        self.assertTrue(report["decision"]["keep_legacy"])
+        self.assertFalse(report["routes"]["automatic"]["primary_candidate"]["fixed_weight"]["complete_primary_population"])
+        self.assertEqual([s["weight"] for s in report["pilot_statistics"]["routes"][0]["strata"]], [.125, .125, .25, .25, .25])
+        encoded = json.dumps(report, sort_keys=True, allow_nan=False)
+        markdown = projection.render_report(report)
+        self.assertEqual(markdown, projection.render_report(json.loads(encoded)))
+        self.assertIn("Keep Legacy", markdown)
+        self.assertLess(len(markdown), 30000)
+        self.assertNotIn("final_answer", encoded)
+        self.assertNotIn("PRICING", encoded)
+
     def test_duplicate_experiments_or_reused_run_identity_cannot_reuse_pilot_as_confirmation(self):
         evidence = projection.load_evidence(self.manifest, self.export)
         with self.assertRaisesRegex(projection.EvidenceError, "duplicate campaign"):
@@ -296,6 +424,15 @@ class AccountingReportTest(unittest.TestCase):
         other["experiment"]["experiment_id"] = "fte-ffffffffffff"
         with self.assertRaisesRegex(projection.EvidenceError, "reused"):
             projection.analyze_campaign([evidence, other], configuration(self.manifest))
+
+    def test_manifest_without_evidence_export_retains_unknown_measurements_and_failed_runs(self):
+        evidence = projection.load_evidence(self.manifest)
+        report = projection.analyze_campaign([evidence], configuration(self.manifest))
+        self.assertEqual(report["campaign_all_work"]["attempted_runs"], len(self.manifest["runs"]))
+        self.assertIsNone(report["campaign_all_work"]["total_cost_nanocredits"]["total"])
+        self.assertIsNone(report["runs"][0]["overflow"]["provider_rejections"])
+        self.assertEqual(report["campaign_all_work"]["estimator_errors"]["tokenized"]["status"], "unknown-not-reported")
+        self.assertEqual(report["decision"]["status"], "inconclusive")
 
 
 def gate_campaign():
@@ -438,6 +575,14 @@ class AdoptionPrerequisiteTest(unittest.TestCase):
                 self.assertTrue(report["decision"]["keep_legacy"])
                 self.assertTrue(report["routes"]["automatic"]["phase_completeness"][phase])
 
+    def test_deployment_attempts_must_verify_the_frozen_estimator(self):
+        imports = copy.deepcopy(self.imports)
+        deployment = next(e for e in imports if self.config["experiments"][e["experiment"]["experiment_id"]]["phase"] == "deployment-mode")
+        deployment["runs"][0]["inference_usage"][0].update(estimator="bytes", estimator_version=1, estimate_confidence="conservative")
+        report = self.analyze(imports)
+        self.assertEqual(report["decision"]["status"], "inconclusive")
+        self.assertIn("Deployment-mode attempts do not verify the frozen deployment estimator.", report["routes"]["automatic"]["reasons"])
+
     def test_controls_must_cover_each_arm_and_each_frozen_repetition(self):
         for missing_arm in ("legacy", "native"):
             with self.subTest(arm=missing_arm):
@@ -500,6 +645,29 @@ class AdoptionPrerequisiteTest(unittest.TestCase):
                 report = self.analyze(imports)
                 self.assertEqual(report["decision"]["status"], "fail")
                 self.assertTrue(any(guard in reason and "pilot/primary" in reason for reason in report["routes"]["automatic"]["guard_failures"]))
+
+    def test_retained_warm_cache_regression_and_unpaired_deployment_loss_cannot_be_ignored(self):
+        imports, config = copy.deepcopy(self.imports), copy.deepcopy(self.config)
+        warm = copy.deepcopy(imports[0])
+        warm["experiment"].update(experiment_id="fte-000000000099", repeat_count=1)
+        warm["experiment"]["variants"] = [{"task": "long-conversation-corrections", "arm": arm} for arm in ("legacy", "native")]
+        warm["runs"] = [r for r in warm["runs"] if r["task"] == "long-conversation-corrections" and r["arm"] in ("legacy", "native") and r["repeat"] == 1]
+        for row in warm["runs"]:
+            row["run_id"] = "warm/" + row["run_id"]
+            row["inference_usage"][0]["attempt_id"] = "warm/" + row["inference_usage"][0]["attempt_id"]
+            row["inference_usage"][0]["run_id"] = row["run_id"]
+            if row["arm"] == "native":
+                row.update(outcome="false_completion", oracle_passed=False)
+        config["experiments"][warm["experiment"]["experiment_id"]] = {"route": "automatic", "phase": "pilot", "condition": "cross-run-warm"}
+        report = self.analyze(imports + [warm], config)
+        self.assertEqual(report["decision"]["status"], "fail")
+        self.assertTrue(any("pilot/cross-run-warm" in reason for reason in report["routes"]["automatic"]["guard_failures"]))
+        imports = copy.deepcopy(self.imports)
+        row = next(r for r in imports[2]["runs"] if r["task"] == "long-conversation-corrections")
+        row["constraint_retention"] = False
+        report = self.analyze(imports)
+        self.assertTrue(report["decision"]["keep_legacy"])
+        self.assertTrue(any("no unambiguous matched Legacy" in reason for reason in report["routes"]["automatic"]["reasons"]))
 
 
 if __name__ == "__main__":

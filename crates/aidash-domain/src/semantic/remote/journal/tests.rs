@@ -20,6 +20,14 @@ fn record(state: &str) -> Record {
 	}
 }
 #[rstest::rstest]
+fn retry_schedule_does_not_reset_persisted_failures() {
+	assert_eq!(
+		(0..=6).map(retry_delay).collect::<Vec<_>>(),
+		vec![None, Some(2), Some(4), Some(8), Some(16), Some(32), None]
+	);
+	assert_eq!(retry_delay(i32::MAX), None);
+}
+#[rstest::rstest]
 fn dispatched_lease_expiry_creates_backoff_instead_of_a_new_attempt() {
 	let now = Utc::now();
 	let mut r = record("ACTIVE");
@@ -39,6 +47,54 @@ fn dispatched_lease_expiry_creates_backoff_instead_of_a_new_attempt() {
 			delay: None
 		}
 	));
+}
+#[rstest::rstest]
+#[case("PENDING")]
+#[case("ACTIVE")]
+fn an_unexpired_fence_is_not_claimable(#[case] state: &str) {
+	let now = Utc::now();
+	let mut r = record(state);
+	r.lease_until = Some(now + Duration::seconds(1));
+	assert!(matches!(
+		claim_plan(&r, now),
+		ClaimPlan::Rejected(Failure::Pending)
+	));
+}
+#[rstest::rstest]
+#[case("INVALIDATED", Failure::Invalidated)]
+#[case("CANCELLED", Failure::Authority)]
+#[case("PAUSED", Failure::Unavailable)]
+fn terminal_authority_or_failure_blocks_claims(#[case] state: &str, #[case] reason: Failure) {
+	assert!(
+		matches!(claim_plan(&record(state),Utc::now()),ClaimPlan::Rejected(failure) if failure==reason)
+	);
+}
+#[rstest::rstest]
+fn ready_receipts_are_reused_without_reserving_an_attempt() {
+	assert!(matches!(
+		claim_plan(&record("READY"), Utc::now()),
+		ClaimPlan::Ready
+	));
+}
+#[rstest::rstest]
+fn a_pending_operation_can_start_its_first_attempt() {
+	assert!(matches!(
+		claim_plan(&record("PENDING"), Utc::now()),
+		ClaimPlan::Fresh
+	));
+}
+#[rstest::rstest]
+fn transient_exhaustion_is_durable_and_permanent_failures_do_not_consume_retries() {
+	let r = retry(&failed(5, None), Failure::Unavailable);
+	assert_eq!(r.failure, Failure::RetriesExhausted);
+	assert_eq!(r.state, OperationState::Failed);
+	assert_eq!(r.failures, 6);
+	assert!(r.delay.is_none());
+	let r = retry(&failed(3, None), Failure::Invalidated);
+	assert_eq!(r.failure, Failure::Invalidated);
+	assert_eq!(r.state, OperationState::Invalidated);
+	assert_eq!(r.failures, 3);
+	assert!(r.delay.is_none());
 }
 /// An operation that last failed with `error`, after `failures` outage retries.
 fn failed(failures: i32, error: Option<&str>) -> Record {

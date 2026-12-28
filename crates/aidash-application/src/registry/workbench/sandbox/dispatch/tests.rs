@@ -639,6 +639,35 @@ async fn changed_authority_after_marker_records_denial_without_sending(
 }
 
 #[tokio::test]
+async fn revoked_test_approval_before_dispatch_never_sends_the_call() {
+	use crate::ports::registry::workbench::sandbox::execution::TestApproval;
+	let mut repository = Repository::new();
+	repository.failure = Some((2, "test_approval"));
+	let approval = TestApproval {
+		call: call(),
+		resource: aidash_domain::policy::Resource {
+			tenant: "tenant".into(),
+			kind: "tool".into(),
+			id: "tool".into(),
+			attributes: json!({}),
+		},
+		action: "tool.call_unapproved",
+		requires_approval: true,
+	};
+	let dispatch = Dispatch {
+		approval: Some(&approval),
+		..repository.dispatch()
+	};
+	assert!(
+		invoke(&dispatch, session().id, &pin(), &rule(), &call())
+			.await
+			.is_err()
+	);
+	let state = repository.state.lock().unwrap();
+	assert_eq!(state.sent, 0);
+	assert_eq!(state.calls.as_ref().unwrap()[1]["outcome"], "denied");
+}
+#[tokio::test]
 async fn transport_error_preserves_unknown_durable_outcome() {
 	let mut repository = Repository::new();
 	repository.response = "network_error";
@@ -697,6 +726,52 @@ async fn result_never_overwrites_a_changed_or_lost_marker(#[case] response: &'st
 	} else {
 		assert_eq!(state.calls, None);
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_rule_that_names_a_tenant_secret_resolves_it_for_each_request_it_prepares() {
+	let mut repository = Repository::new();
+	repository.secret_rule = true;
+	let mut pin = pin();
+	pin.rules = vec![secret_rule()];
+	invoke(
+		&repository.dispatch(),
+		session().id,
+		&pin,
+		&secret_rule(),
+		&call(),
+	)
+	.await
+	.unwrap();
+	let state = repository.state.lock().unwrap();
+	// Both preparations (the one before the pending marker and the one that sends) resolve it.
+	assert_eq!(
+		state.order.iter().filter(|o| *o == "tenant_secret").count(),
+		2
+	);
+	assert_eq!(
+		state.secrets,
+		[
+			Some("tenant-secret-value".to_owned()),
+			Some("tenant-secret-value".to_owned())
+		]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn a_rule_without_a_tenant_secret_sends_none() {
+	let repository = Repository::new();
+	invoke(
+		&repository.dispatch(),
+		session().id,
+		&pin(),
+		&rule(),
+		&call(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(repository.state.lock().unwrap().secrets, [None, None]);
 }
 
 #[rstest]

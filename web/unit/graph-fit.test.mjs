@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fitGraph, unionBounds, unobscuredViewport } from "../src/graph-fit.ts";
+import {
+  fitGraph,
+  fitPadding,
+  unionBounds,
+  unobscuredViewport,
+  zoomFloor,
+} from "../src/graph-fit.ts";
 
 const viewport = { x1: 25, y1: 40, x2: 925, y2: 740 };
 for (const [name, bounds] of [
@@ -76,6 +82,15 @@ test("empty, invalid or unavailable geometry does not yield a partial camera", (
   );
 });
 
+test("compact and extremely small positive viewports keep a positive interior", () => {
+  for (const size of [300, 40, 0.5]) {
+    const viewport = { x1: 0, y1: 0, x2: size, y2: size };
+    assert.equal(fitPadding(viewport), size < 64 ? size / 4 : 16);
+    const camera = fitGraph({ x1: 0, y1: 0, x2: 100, y2: 100 }, viewport);
+    assert.ok(camera && Number.isFinite(camera.zoom) && camera.zoom > 0);
+  }
+});
+
 test("panels and controls leave the largest deterministic usable rectangle", () => {
   const canvas = { x1: 0, y1: 0, x2: 1000, y2: 800 };
   const blockers = [
@@ -93,4 +108,11 @@ test("panels and controls leave the largest deterministic usable rectangle", () 
     unobscuredViewport(canvas, [{ x1: 1500, y1: 0, x2: 2000, y2: 800 }]),
     canvas,
   );
+});
+
+test("zoom limit updates permit an overview and preserve a lower current camera", () => {
+  assert.ok(zoomFloor(0.12, 0.003, 0.5) > 0);
+  assert.ok(zoomFloor(0.12, 0.003, 0.5) < 0.003);
+  assert.equal(zoomFloor(0.12, 0.4, 0.003), 0.003);
+  assert.equal(zoomFloor(0.12, undefined, 0.05), 0.05);
 });

@@ -555,6 +555,46 @@ mod tests {
 	}
 
 	#[test]
+	fn facts_beyond_the_closing_bound_are_dropped() {
+		let facts = (0..Answer::MAX_FACTS + 1)
+			.map(|index| fact(&format!("fact {index}"), json!([]), &[(1, 1)]))
+			.collect();
+		let admitted = admit(facts);
+		assert_eq!(admitted.facts.len(), Answer::MAX_FACTS);
+		assert_eq!(
+			admitted.dropped(),
+			[Dropped {
+				index: Answer::MAX_FACTS,
+				reason: DropReason::FactBoundExceeded
+			}]
+		);
+	}
+
+	/// `max_evidence` is 2, so repeated citations must not count against it.
+	#[test]
+	fn only_exactly_repeated_citations_are_removed() {
+		let ranges = |ranges: &[(u64, u64)]| {
+			admit(vec![fact("a fact", json!([]), ranges)])
+				.facts
+				.remove(0)
+				.evidence
+				.into_iter()
+				.map(|evidence| match evidence {
+					Evidence::JournalRange {
+						from_seq,
+						through_seq,
+						..
+					} => (from_seq, through_seq),
+					other => panic!("unexpected evidence {other:?}"),
+				})
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(ranges(&[(3, 4), (1, 2), (3, 4), (1, 2)]), [(3, 4), (1, 2)]);
+		assert_eq!(ranges(&[(1, 3), (2, 4)]), [(1, 3), (2, 4)]);
+		assert_eq!(ranges(&[(1, 2), (3, 4)]), [(1, 2), (3, 4)]);
+	}
+
+	#[test]
 	fn mcp_error_results_cannot_support_memory() {
 		let entries = [
 			tool(
@@ -670,5 +710,116 @@ mod tests {
 		original["transforms"] = json!([]);
 		original["plugins"] = json!([{"id":"context-compression","enabled":false}]);
 		assert_eq!(appended, original);
+	}
+
+	/// A request with cache breakpoints sends a result as one text part; it
+	/// still counts as the result the Journal cites.
+	#[test]
+	fn marked_results_stay_replayable_on_both_wires() {
+		use crate::model::WireApi;
+		for (wire, part) in [
+			(
+				WireApi::Responses,
+				json!({"type":"input_text","text":"data","prompt_cache_breakpoint":{"mode":"explicit"}}),
+			),
+			(
+				WireApi::Chat,
+				json!({"type":"text","text":"data","cache_control":{"type":"ephemeral"}}),
+			),
+		] {
+			let stored = |output: serde_json::Value| WireRequest {
+				provider: "openrouter".into(),
+				wire,
+				body: match wire {
+					WireApi::Responses => json!({"model":"example","input":[
+						{"type":"function_call_output","call_id":"read","output":output}
+					]}),
+					WireApi::Chat => json!({"model":"example","messages":[
+						{"role":"tool","tool_call_id":"read","content":output}
+					]}),
+				}
+				.to_string(),
+				session: None,
+			};
+			let mut empty = part.clone();
+			empty["text"] = json!("");
+			assert!(stored(json!([part])).has_tool_results(&["read"]));
+			assert!(!stored(json!([part, part])).has_tool_results(&["read"]));
+			assert!(!stored(json!([])).has_tool_results(&["read"]));
+			assert!(!stored(json!([empty])).has_tool_results(&["read"]));
+		}
+	}
+
+	/// Claude and Gemini return reasoning items whose parts are not message
+	/// text. They replay as they are; anything outside their shape does not.
+	#[test]
+	fn replayed_reasoning_items_keep_the_prefix_and_carry_no_media() {
+		use crate::model::WireApi;
+		let stored = |reasoning: &serde_json::Value| WireRequest {
+			provider: "openrouter".into(),
+			wire: WireApi::Responses,
+			body: json!({"model":"example","input":[
+				reasoning,
+				{"type":"function_call","call_id":"read","name":"file_read","arguments":"{}"},
+				{"type":"function_call_output","call_id":"read","output":"data"}
+			]})
+			.to_string(),
+			session: None,
+		};
+		for reasoning in [
+			json!({"type":"reasoning","id":"rs_1","summary":[],"content":[{"type":"reasoning_text","text":"thought"}],"signature":"sig","format":"anthropic-claude-v1"}),
+			json!({"type":"reasoning","id":"rs_2","summary":[{"type":"summary_text","text":"summary"}],"encrypted_content":"opaque","format":"google-gemini-v1"}),
+		] {
+			let wire = stored(&reasoning);
+			assert!(wire.has_tool_results(&["read"]), "{reasoning}");
+			let replay = wire
+				.append_user(WireApi::Responses, "openrouter", "example", "extract")
+				.unwrap()
+				.unwrap();
+			assert_eq!(replay["input"][0], reasoning);
+		}
+		for (field, value) in [
+			(
+				"content",
+				json!([{"type":"input_image","image_url":"data:image/png;base64,AA=="}]),
+			),
+			("image_url", json!("data:image/png;base64,AA==")),
+		] {
+			let mut open = json!({"type":"reasoning","id":"rs_1","summary":[]});
+			open[field] = value;
+			assert!(!stored(&open).has_tool_results(&["read"]), "{open}");
+		}
+	}
+
+	#[test]
+	fn legacy_responses_replay_preserves_reasoning_and_drops_the_output_cap() {
+		use crate::model::WireApi;
+		for provider in ["openrouter", "chatgpt"] {
+			let captured = json!({
+				"model":"example", "input":[{"role":"developer","content":"original"}],
+				"max_output_tokens": 8192, "reasoning":{"effort":"high"}
+			});
+			let wire: WireRequest = serde_json::from_value(json!({
+				"provider":provider, "wire":"responses", "body":captured.to_string(), "session":"saved"
+			}))
+			.unwrap();
+			let replay = wire
+				.append_user(WireApi::Responses, provider, "example", "extract facts")
+				.unwrap()
+				.unwrap();
+			assert!(replay.get("max_output_tokens").is_none());
+			assert_eq!(replay["input"][0], captured["input"][0]);
+			assert_eq!(replay["input"][1]["content"][0]["text"], "extract facts");
+			assert_eq!(replay["reasoning"], captured["reasoning"]);
+			if provider == "openrouter" {
+				assert_eq!(replay["truncation"], "disabled");
+				assert_eq!(
+					replay["plugins"],
+					json!([{"id":"context-compression","enabled":false}])
+				);
+			} else {
+				assert!(replay.get("plugins").is_none() && replay.get("truncation").is_none());
+			}
+		}
 	}
 }

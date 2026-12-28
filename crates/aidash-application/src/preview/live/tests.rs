@@ -72,6 +72,59 @@ fn request(command: &str, port: u16) -> Start {
 }
 
 #[tokio::test]
+async fn a_deployment_without_a_preview_domain_starts_nothing() {
+	let mut scope = Fake::new();
+	scope.domain = None;
+	let error = start(&mut scope, &request("python3 -m http.server 3000", 3000))
+		.await
+		.unwrap_err();
+	assert_eq!(
+		error.pod_fault(),
+		Some(&aidash_domain::capabilities::faults::PodFault::PreviewUnavailable),
+		"{error}"
+	);
+}
+
+#[tokio::test]
+async fn a_tenant_lowers_the_limits_and_a_start_uses_them() {
+	let mut scope = Fake::new();
+	scope.tenant = Some(Limits::new(300, 1800).unwrap());
+	let preview = start(&mut scope, &request("python3 -m http.server 3000", 3000))
+		.await
+		.unwrap();
+	assert_eq!(preview.limits, Limits::new(300, 1800).unwrap());
+	assert_eq!(
+		preview.expires_at,
+		preview.started_at + chrono::TimeDelta::seconds(1800)
+	);
+}
+
+#[tokio::test]
+async fn a_started_preview_reports_where_it_serves_but_never_the_address() {
+	let mut scope = Fake::new();
+	let preview = start(&mut scope, &request("python3 -m http.server 3000", 3000))
+		.await
+		.unwrap();
+	let started = serving(
+		&mut scope,
+		preview,
+		"10.0.0.7",
+		"listening on 3000",
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(started.status.state, State::Running);
+	assert_eq!(
+		serde_json::to_value(&started.status)
+			.unwrap()
+			.get("pod_host"),
+		None
+	);
+	assert_eq!(started.startup_log, "listening on 3000");
+}
+
+#[tokio::test]
 async fn the_idle_limit_stops_it_and_waits_for_termination_proof() {
 	let mut scope = Fake::new();
 	scope.ceilings = Limits::new(60, 600).unwrap();

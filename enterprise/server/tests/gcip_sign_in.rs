@@ -246,6 +246,14 @@ fn signed_token(pool: &str, uid: &str, name: &str, auth_time: i64, provider: &st
 	header.kid = Some("fixture".into());
 	encode(&header, &json!({"iss":"https://securetoken.google.com/fixture-project","aud":"fixture-project","sub":uid,"iat":now,"exp":now+3600,"auth_time":auth_time,"firebase":{"tenant":pool,"sign_in_provider":provider},"email_verified":true,"email":format!("{uid}@example.test"),"name":name,"deployment_administrator":true}), &EncodingKey::from_rsa_pem(include_bytes!("../../crates/aidash-gcp/src/gcip/signing-test-only.pem")).unwrap()).unwrap()
 }
+/// A token as GCIP issues it after a TOTP challenge: the first factor's provider
+/// plus `sign_in_second_factor`. Aidash never reads these claims as authority.
+fn second_factor_token(pool: &str, uid: &str, name: &str, auth_time: i64) -> String {
+	let now = Utc::now().timestamp();
+	let mut header = Header::new(Algorithm::RS256);
+	header.kid = Some("fixture".into());
+	encode(&header, &json!({"iss":"https://securetoken.google.com/fixture-project","aud":"fixture-project","sub":uid,"iat":now,"exp":now+3600,"auth_time":auth_time,"firebase":{"tenant":pool,"sign_in_provider":"password","sign_in_second_factor":"totp","second_factor_identifier":"enrollment-id"},"email_verified":true,"email":format!("{uid}@example.test"),"name":name,"deployment_administrator":true}), &EncodingKey::from_rsa_pem(include_bytes!("../../crates/aidash-gcp/src/gcip/signing-test-only.pem")).unwrap()).unwrap()
+}
 /// Begin a sign-in through `pool` with an address in a Sign-in Domain routed
 /// to it, or in no Sign-in Domain for the Shared Pool.
 async fn transaction(app: &common::TestApplication, pool: &str) -> (String, String) {
@@ -1109,6 +1117,104 @@ async fn a_pending_request_is_not_reused_once_its_pool_is_bound_to_another_tenan
 }
 
 #[rstest::rstest]
+#[tokio::test]
+async fn removing_binding_disables_a_fresh_identity_at_its_next_boundary(
+	#[future(awt)]
+	#[from(gcip_runtime)]
+	gcip: GcipFixture,
+) {
+	let GcipFixture {
+		runtime, _admin, ..
+	} = gcip;
+	let (mut f, url, schema) = runtime.parts();
+	let app = common::application(f.clone()).await;
+	let (cookie, _) = sign_in(&app, "pool-a", "Person").await;
+	// Settings validation removes a pool's Sign-in Domains with its Binding.
+	reconfigure(&mut f, |gcip| {
+		gcip.tenant_bindings.remove("pool-a");
+		gcip.sign_in_domains.retain(|_, pool| pool != "pool-a");
+	});
+	let changed = common::application(f.clone()).await;
+	assert_eq!(
+		browser()
+			.get(changed.url("/auth/session"))
+			.header("cookie", cookie)
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		403
+	);
+	let identities: Value = browser()
+		.get(changed.url("/api/dashboard/identities"))
+		.bearer_auth(&fixture_administrator(&f).await.token)
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	let identities = signed_in_identities(&identities);
+	assert_eq!(identities.len(), 1);
+	assert!(!identities[0]["disabled_at"].is_null());
+	common::cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_identity_remembers_the_pool_status_it_was_first_admitted_under(
+	#[future(awt)]
+	#[from(gcip_runtime)]
+	gcip: GcipFixture,
+) {
+	let GcipFixture {
+		runtime, _admin, ..
+	} = gcip;
+	let (mut f, url, schema) = runtime.parts();
+	let admissions = async |f: &Federation| -> Vec<(String, Option<String>)> {
+		sqlx::query_as("SELECT gcip_tenant, tenant FROM gcip_admissions")
+			.fetch_all(f.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	};
+	let app = common::application(f.clone()).await;
+	sign_in(&app, "pool-a", "Person").await;
+	assert_eq!(
+		admissions(&f).await,
+		[("pool-a".to_owned(), Some("acme".to_owned()))]
+	);
+	let again = common::application(f.clone()).await;
+	sign_in(&again, "pool-a", "Person").await;
+	assert_eq!(
+		admissions(&f).await,
+		[("pool-a".to_owned(), Some("acme".to_owned()))],
+		"a later sign-in keeps the first admission"
+	);
+	// A Binding moved to another Tenant is a new status: the identity waits
+	// for a restore, and the record names the Tenant it will be admitted to.
+	common::tenant_root(&f, "third").await;
+	reconfigure(&mut f, |gcip| {
+		gcip.tenant_bindings.insert("pool-a".into(), "third".into());
+	});
+	test_root(async |outside| {
+		f.config
+			.sign_in
+			.as_ref()
+			.unwrap()
+			.reconcile(outside, &f)
+			.await
+	})
+	.await
+	.unwrap();
+	assert!(identity_disabled(&f, "person").await);
+	assert_eq!(
+		admissions(&f).await,
+		[("pool-a".to_owned(), Some("third".to_owned()))]
+	);
+	common::cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
 #[case::login("login")]
 #[case::refresh("refresh")]
 #[case::install("install")]
@@ -1472,6 +1578,110 @@ async fn approved_mapping_cannot_cross_the_bound_tenant_at_a_request_boundary(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn replacement_registration_keeps_freshly_authenticated_display_attributes(
+	#[future(awt)]
+	#[from(gcip_runtime)]
+	gcip: GcipFixture,
+) {
+	let GcipFixture {
+		runtime, _admin, ..
+	} = gcip;
+	let (f, url, schema) = runtime.parts();
+	let app = common::application(f.clone()).await;
+	let (cookie, csrf) = sign_in(&app, "pool-a", "Original").await;
+	let previous: Value = browser()
+		.post(app.url("/auth/registration"))
+		.header("cookie", cookie)
+		.header("origin", "https://127.0.0.1:8080")
+		.header("x-aidash-csrf", csrf)
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	// A request expires no earlier than its creation, after the sign-in that made it.
+	let expire = Query::update()
+		.table(Alias::new("dashboard_registration_requests"))
+		.value_expr(
+			Alias::new("expires_at"),
+			Expr::col(Alias::new("created_at")),
+		)
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&expire)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let (cookie, csrf) = sign_in(&app, "pool-a", "Freshly authenticated").await;
+	// The UI reads status before showing the replacement submission action.
+	let previous_status: Value = browser()
+		.get(app.url("/auth/registration"))
+		.header("cookie", &cookie)
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(previous_status["status"], "expired");
+	let replacement = browser()
+		.post(app.url("/auth/registration"))
+		.header("cookie", &cookie)
+		.header("origin", "https://127.0.0.1:8080")
+		.header("x-aidash-csrf", csrf)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(replacement.status(), 200);
+	let replacement: Value = replacement.json().await.unwrap();
+	assert_eq!(replacement["status"], "pending");
+	assert_ne!(replacement["id"], previous["id"]);
+	assert_eq!(replacement["identity_id"], previous["identity_id"]);
+	let path = format!(
+		"/api/dashboard/identities/{}",
+		replacement["identity_id"].as_str().unwrap()
+	);
+	let view: Value = browser()
+		.get(app.url(&path))
+		.bearer_auth(&fixture_administrator(&f).await.token)
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(view["display_name"], "Freshly authenticated");
+	assert_eq!(view["verified_email"], "person@example.test");
+	// Expiry without another replacement still erases unmapped display data.
+	sqlx::query(&expire)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let expired: Value = browser()
+		.get(app.url("/auth/registration"))
+		.header("cookie", cookie)
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(expired["status"], "expired");
+	let view: Value = browser()
+		.get(app.url(path))
+		.bearer_auth(&fixture_administrator(&f).await.token)
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert!(view["display_name"].is_null() && view["verified_email"].is_null());
+	common::cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn expired_registration_clears_unmapped_display_attributes(
 	#[future(awt)]
 	#[from(gcip_runtime)]
@@ -1577,6 +1787,58 @@ async fn only_identity_path(app: &common::TestApplication, f: &Federation) -> St
 		"/api/dashboard/identities/{}",
 		identity["id"].as_str().unwrap()
 	)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn abandoned_sign_in_keeps_display_attributes_only_while_its_session_lives(
+	#[future(awt)]
+	#[from(gcip_runtime)]
+	gcip: GcipFixture,
+) {
+	let GcipFixture {
+		runtime, _admin, ..
+	} = gcip;
+	let (f, url, schema) = runtime.parts();
+	let app = common::application(f.clone()).await;
+	// The applicant signs in and leaves without submitting a Registration Request.
+	sign_in(&app, "pool-a", "Abandoned").await;
+	let path = only_identity_path(&app, &f).await;
+	age(
+		&f,
+		"dashboard_identities",
+		"display_observed_at",
+		"11 minutes",
+	)
+	.await;
+	sweep(&f).await;
+	let view = deployment_administrator_get(&app, &f, &path).await;
+	assert_eq!(
+		view["display_name"], "Abandoned",
+		"the live session retains them"
+	);
+	assert_eq!(view["verified_email"], "person@example.test");
+	// The idle limit is 7 days; the abandoned session no longer counts.
+	age(
+		&f,
+		"dashboard_sessions",
+		"last_activity_at",
+		"7 days 1 minute",
+	)
+	.await;
+	sweep(&f).await;
+	let view = deployment_administrator_get(&app, &f, &path).await;
+	assert!(view["display_name"].is_null() && view["verified_email"].is_null());
+	assert!(
+		view["display_erased_at"].is_null(),
+		"retention clearing is not a Display Erasure"
+	);
+	sign_in(&app, "pool-a", "Returned").await;
+	assert_eq!(
+		deployment_administrator_get(&app, &f, &path).await["display_name"],
+		"Returned"
+	);
+	common::cleanup(f, &url, &schema).await;
 }
 
 #[rstest::rstest]
@@ -1811,6 +2073,76 @@ async fn display_erasure_is_permanent_and_keeps_the_identity_authority(
 			.status(),
 		404
 	);
+	common::cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn rejected_sign_in_of_a_disabled_identity_records_no_display_attributes(
+	#[future(awt)]
+	#[from(gcip_runtime)]
+	gcip: GcipFixture,
+) {
+	let GcipFixture {
+		runtime, _admin, ..
+	} = gcip;
+	let (f, url, schema) = runtime.parts();
+	let app = common::application(f.clone()).await;
+	sign_in(&app, "pool-a", "Person").await;
+	let path = only_identity_path(&app, &f).await;
+	age(&f, "dashboard_identities", "disabled_at", "0 seconds").await;
+	sweep(&f).await;
+	let view = deployment_administrator_get(&app, &f, &path).await;
+	assert!(view["display_name"].is_null() && view["verified_email"].is_null());
+	// The provider still verifies the person, but the local identity stays disabled.
+	let (state, cookie) = transaction(&app, "pool-a").await;
+	let rejected = exchange(
+		&app,
+		&state,
+		&cookie,
+		&token("pool-a", "Again", Utc::now().timestamp()),
+		"https://127.0.0.1:8080",
+	)
+	.await;
+	assert_eq!(rejected.status(), 403);
+	let view = deployment_administrator_get(&app, &f, &path).await;
+	assert!(
+		view["display_name"].is_null() && view["verified_email"].is_null(),
+		"a rejected sign-in must not restore Display Attributes: {view}"
+	);
+	common::cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn display_retention_runs_after_dashboard_sign_in_is_unconfigured(
+	#[future(awt)]
+	#[from(gcip_runtime)]
+	gcip: GcipFixture,
+) {
+	let GcipFixture {
+		runtime, _admin, ..
+	} = gcip;
+	let (f, url, schema) = runtime.parts();
+	let app = common::application(f.clone()).await;
+	sign_in(&app, "pool-a", "Person").await;
+	let path = only_identity_path(&app, &f).await;
+	// The deployment restarts without its optional sign-in configuration. Neither
+	// the still-live session nor the sign-in from moments ago retains anything,
+	// because no session is usable or can still finish starting.
+	let mut unconfigured = f.clone();
+	unconfigured.config.sign_in = None;
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	stop.send(true).unwrap();
+	test_root(async |outside| {
+		aidash_server::dashboard_auth::enforce_display_retention(outside, unconfigured, stopping)
+			.await
+	})
+	.await
+	.unwrap();
+	let view = deployment_administrator_get(&app, &f, &path).await;
+	assert!(view["display_name"].is_null() && view["verified_email"].is_null());
+	assert!(view["display_erased_at"].is_null());
 	common::cleanup(f, &url, &schema).await;
 }
 
@@ -2701,6 +3033,146 @@ async fn tenant_administrators_disabling_each_other_are_serialized(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn the_mfa_requirement_is_only_a_sign_in_hint_and_second_factor_claims_are_not_authority(
+	#[future(awt)]
+	#[from(gcip_runtime)]
+	gcip: GcipFixture,
+) {
+	let GcipFixture {
+		runtime, _admin, ..
+	} = gcip;
+	let (f, url, schema) = runtime.parts();
+	let app = common::application(f.clone()).await;
+	// The transaction tells the sign-in page which pools must enroll a factor.
+	for (pool, mandatory) in [("pool-a", false), ("pool-b", true)] {
+		let (state, cookie) = transaction(&app, pool).await;
+		let configuration: Value = browser()
+			.get(app.url(format!("/auth/gcip/transaction?state={state}")))
+			.header("cookie", &cookie)
+			.send()
+			.await
+			.unwrap()
+			.json()
+			.await
+			.unwrap();
+		assert_eq!(configuration["mfa_mandatory"], mandatory, "{pool}");
+	}
+	// Presence or absence of the second-factor claims maps to the same authority.
+	let now = Utc::now().timestamp();
+	let mut sessions = Vec::new();
+	for token in [
+		signed_token("pool-a", "person", "Person", now, "password"),
+		second_factor_token("pool-a", "person", "Person", now),
+	] {
+		let (state, cookie) = transaction(&app, "pool-a").await;
+		let response = exchange(&app, &state, &cookie, &token, "https://127.0.0.1:8080").await;
+		assert_eq!(response.status(), 200);
+		let session = response
+			.headers()
+			.get_all("set-cookie")
+			.iter()
+			.next()
+			.unwrap();
+		let session = session
+			.to_str()
+			.unwrap()
+			.split(';')
+			.next()
+			.unwrap()
+			.to_owned();
+		let info = browser()
+			.get(app.url("/auth/session"))
+			.header("cookie", &session)
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(info.status(), 200);
+		sessions.push(info.json::<Value>().await.unwrap());
+	}
+	assert_eq!(
+		sessions[0]["deployment_administrator"],
+		sessions[1]["deployment_administrator"]
+	);
+	assert_eq!(sessions[0]["mappings"], sessions[1]["mappings"]);
+	assert_ne!(sessions[0]["id"], sessions[1]["id"]);
+	common::cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn signing_in_again_from_a_session_reenters_through_its_own_gcip_tenant(
+	#[future(awt)]
+	#[from(gcip_runtime)]
+	gcip: GcipFixture,
+) {
+	let GcipFixture {
+		runtime, _admin, ..
+	} = gcip;
+	let (f, url, schema) = runtime.parts();
+	let app = common::application(f.clone()).await;
+	let (session, _) = sign_in(&app, "pool-b", "Person").await;
+	// Act: second-factor enrollment starts this way, with no Tenant name.
+	let response = browser()
+		.get(app.url("/auth/login?return_to=%2Fsettings"))
+		.header("cookie", &session)
+		.send()
+		.await
+		.unwrap();
+	// Assert
+	assert_eq!(response.status(), 303);
+	let state = response.headers()["location"]
+		.to_str()
+		.unwrap()
+		.strip_prefix("/sign-in?state=")
+		.unwrap()
+		.to_owned();
+	let cookie = response.headers()["set-cookie"]
+		.to_str()
+		.unwrap()
+		.split(';')
+		.next()
+		.unwrap()
+		.to_owned();
+	let client: Value = browser()
+		.get(app.url(format!("/auth/gcip/transaction?state={state}")))
+		.header("cookie", &cookie)
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(client["tenant_id"], "pool-b");
+	let now = Utc::now().timestamp();
+	let other = token("pool-a", "Person", now);
+	assert_eq!(
+		exchange(&app, &state, &cookie, &other, "https://127.0.0.1:8080")
+			.await
+			.status(),
+		401
+	);
+	let same = token("pool-b", "Person", now);
+	assert_eq!(
+		exchange(&app, &state, &cookie, &same, "https://127.0.0.1:8080")
+			.await
+			.status(),
+		200
+	);
+	// Without a session the same request only shows the sign-in page.
+	let anonymous = browser()
+		.get(app.url("/auth/login?return_to=%2Fsettings"))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(
+		anonymous.headers()["location"],
+		"/sign-in?return_to=%2Fsettings"
+	);
+	common::cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn removing_the_gcip_sign_in_refuses_its_identities_durable_credentials(
 	#[future(awt)]
 	#[from(gcip_runtime)]
@@ -2950,6 +3422,57 @@ async fn an_identity_whose_pool_changes_between_shared_and_bound_waits_for_a_res
 	)
 	.await;
 	assert_eq!(recorded.as_deref(), Some("third"));
+	common::cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_gcip_tenant_neither_shared_nor_bound_admits_nobody(
+	#[future(awt)]
+	#[from(gcip_runtime)]
+	gcip: GcipFixture,
+) {
+	let GcipFixture {
+		runtime, _admin, ..
+	} = gcip;
+	let (mut f, url, schema) = runtime.parts();
+	share(&mut f);
+	let app = common::application(f.clone()).await;
+	let (state, cookie) = transaction(&app, "pool-s").await;
+	sign_in_as(&app, "pool-s", "shared", "Shared").await;
+	// Act: the Deployment stops naming a Shared Pool.
+	reconfigure(&mut f, |gcip| gcip.shared_pool = None);
+	let unshared = common::application(f.clone()).await;
+	// Assert
+	assert_eq!(
+		discover(
+			&unshared,
+			"email=alice%40unmapped.example",
+			Some("https://127.0.0.1:8080")
+		)
+		.await
+		.headers()["location"],
+		"/sign-in?error=not_found&return_to=%2F"
+	);
+	assert_eq!(
+		exchange(
+			&unshared,
+			&state,
+			&cookie,
+			&signed_token(
+				"pool-s",
+				"shared",
+				"Shared",
+				Utc::now().timestamp(),
+				"password"
+			),
+			"https://127.0.0.1:8080"
+		)
+		.await
+		.status(),
+		403
+	);
+	assert!(identity_disabled(&f, "shared").await);
 	common::cleanup(f, &url, &schema).await;
 }
 

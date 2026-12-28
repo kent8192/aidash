@@ -19,6 +19,33 @@ fn access(keyless: Option<Destination>) -> Access {
 	}
 }
 
+#[test]
+fn each_destination_selects_its_client() {
+	let clients = clients();
+	assert!(std::ptr::eq(
+		clients.select(&access(None)).unwrap(),
+		&clients.direct
+	));
+	assert!(std::ptr::eq(
+		clients
+			.select(&access(Some(Destination::Permitted)))
+			.unwrap(),
+		&clients.permitted
+	));
+	assert!(std::ptr::eq(
+		clients
+			.select(&access(Some(Destination::PublicOnly)))
+			.unwrap(),
+		&clients.public
+	));
+	assert!(matches!(
+		clients.select(&access(Some(Destination::Forbidden))),
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
+}
+
 #[tokio::test]
 async fn a_name_resolving_to_loopback_is_refused_before_connecting() {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -39,6 +66,19 @@ async fn a_name_resolving_to_loopback_is_refused_before_connecting() {
 			.is_err(),
 		"no connection may reach the loopback listener"
 	);
+}
+
+#[tokio::test]
+async fn ordinary_transport_failures_stay_external() {
+	// An address literal skips the resolver; `provider_access` refuses private
+	// ones before this client is chosen, so only the transport can fail here.
+	let error = reqwest::Client::new()
+		.get("http://127.0.0.1:9/")
+		.timeout(Duration::from_secs(2))
+		.send()
+		.await
+		.unwrap_err();
+	assert!(matches!(send_error(error), Error::Upstream(_)));
 }
 
 /// A permitted origin cannot redirect a request to another origin.

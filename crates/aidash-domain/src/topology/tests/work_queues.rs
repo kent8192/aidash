@@ -1,6 +1,40 @@
+use super::work_queue::{MAX_LIMIT_REASON, QueueLimit};
 use super::*;
 use crate::agent_result::NoticeText;
 use serde_json::json;
+
+#[test]
+fn slim_participants_reject_conductor_overrides_and_drafts() {
+	for bad_field in [
+		("role", json!("Override role")),
+		("tools", json!(["file_read"])),
+		("secrets", json!(["API_KEY"])),
+	] {
+		let mut doc = one();
+		doc["participants"][0][bad_field.0] = bad_field.1;
+		assert!(decode(&doc.to_string()).is_err(), "{}", bad_field.0);
+	}
+	// An Agent seat may name a model for an Agent without one (ADR 0192); the
+	// host checks the Agent's own model. No other kind of seat may name one.
+	let mut agent_model = one();
+	agent_model["participants"][0]["model"] = json!("gpt@1.0.0");
+	assert!(parse(&agent_model.to_string(), &ALL_PARTICIPANTS).is_ok());
+	let mut node_model = one();
+	node_model["participants"][0] =
+		json!({"id": "a", "node": "aidash://peer/acme", "model": "gpt@1.0.0", "why": "standard"});
+	let violations = validate(&decode(&node_model.to_string()).unwrap(), &ALL_PARTICIPANTS);
+	assert!(
+		violations.iter().any(|v| v.code == "model_not_applicable"),
+		"{violations:?}"
+	);
+	let mut draft_doc = one();
+	draft_doc["participants"][0] = json!({
+		"id": "a",
+		"draft": {"policy": "default", "instructions": "do work"},
+		"why": "standard"
+	});
+	assert!(decode(&draft_doc.to_string()).is_err());
+}
 
 fn queue_document() -> serde_json::Value {
 	let doc = flow(
@@ -48,6 +82,45 @@ fn queue_members_determine_entries_exits_and_upstream() {
 		assert!(team::tools(&doc, id).contains(&"task_outcome"));
 		assert!(team::tools(&doc, id).contains(&"report_invalid_input"));
 	}
+}
+
+#[test]
+fn every_entry_point_has_exactly_one_kind() {
+	let mut raw = queue_document();
+	raw["participants"].as_array_mut().unwrap().push(
+		json!({"id":"remote","node":"aidash://peer/brave-otter-k3m9q2xa","why":"Check remotely."}),
+	);
+	raw["threads"].as_array_mut().unwrap().push(json!({
+		"id":"lead-remote","participants":["lead","remote"],"writers":["lead","remote"],
+		"ask":[],"pass":[["lead","remote"]],"why":"Hand the check over."
+	}));
+	raw["exit_points"] = json!(["finish", "remote"]);
+	raw["entry_points"] = json!(["a", "remote", "lead"]);
+	let doc = parse(&raw.to_string(), &ALL_PARTICIPANTS).unwrap();
+	assert_eq!(
+		doc.classified_entry_points(),
+		[
+			EntryPoint::Queued {
+				id: "a",
+				queue: "docs"
+			},
+			EntryPoint::Node { id: "remote" },
+			EntryPoint::Persistent { id: "lead" },
+		]
+	);
+}
+
+#[test]
+fn a_node_cannot_work_inside_a_work_queue() {
+	let mut raw = queue_document();
+	raw["participants"][1] =
+		json!({"id":"a","node":"aidash://peer/brave-otter-k3m9q2xa","why":"Read remotely."});
+	has(
+		&errors(&raw),
+		Rule::WorkQueues,
+		"node_queue_member",
+		"/load_balancing/0/members/0",
+	);
 }
 
 #[test]
@@ -105,6 +178,105 @@ fn invalid_work_queue_members_and_boundaries_are_refused() {
 		"queue_boundary_board",
 		"/threads/3",
 	);
+}
+
+#[test]
+fn a_document_carrying_the_person_limit_is_refused_with_the_rule() {
+	for (field, value) in [
+		("max_concurrency", json!(4)),
+		("why_limit", json!("Protect the renderer quota")),
+	] {
+		let mut raw = queue_document();
+		raw["load_balancing"][0]["scaling"][field] = value;
+		let err = parse(&raw.to_string(), &ALL_PARTICIPANTS).unwrap_err();
+		has(
+			&err,
+			Rule::WorkQueues,
+			"person_sets_max_concurrency",
+			&format!("/load_balancing/0/scaling/{field}"),
+		);
+	}
+}
+
+#[test]
+fn the_person_limit_rule_covers_concurrency_and_reason() {
+	assert_eq!(
+		QueueLimit {
+			max_concurrency: 0,
+			why_limit: "Protect the quota".into()
+		}
+		.validate(),
+		Err("max_concurrency must be at least 1.".into())
+	);
+	for why in ["", "   ", &"x".repeat(MAX_LIMIT_REASON + 1)] {
+		assert!(
+			QueueLimit {
+				max_concurrency: 3,
+				why_limit: why.into()
+			}
+			.validate()
+			.is_err(),
+			"{why:?}"
+		);
+	}
+	assert!(
+		QueueLimit {
+			max_concurrency: 3,
+			why_limit: "Protect the deck renderer quota".into()
+		}
+		.validate()
+		.is_ok()
+	);
+}
+
+#[test]
+fn load_balancing_requires_queue_completion_criteria() {
+	let mut missing = queue_document();
+	missing["load_balancing"][0]
+		.as_object_mut()
+		.unwrap()
+		.remove("completion_criteria");
+	// Act / Assert: absent field is refused at decode.
+	assert!(decode(&missing.to_string()).is_err());
+	// A blank one is refused by validation.
+	let mut blank = missing.clone();
+	blank["load_balancing"][0]["completion_criteria"] = json!("  ");
+	let err = validate(&decode(&blank.to_string()).unwrap(), &ALL_PARTICIPANTS);
+	has(
+		&err,
+		Rule::WorkQueues,
+		"completion_criteria_length",
+		"/load_balancing/0/completion_criteria",
+	);
+}
+
+#[test]
+fn item_criteria_override_the_queue_criteria() {
+	// Arrange
+	let lb = LoadBalancing {
+		acceptance: None,
+		queue: "docs".into(),
+		members: vec!["a".into()],
+		source: None,
+		scaling: None,
+		completion_criteria: "queue rule".into(),
+		evidence_requirements: vec![],
+		fold_verification: None,
+		why: "standard".into(),
+	};
+	let mut item = QueueItemSpec {
+		item_id: "a".into(),
+		instruction: "do".into(),
+		inputs: vec![],
+		completion_criteria: Some("own rule".into()),
+		evidence_requirements: vec![],
+	};
+	// Act / Assert
+	assert_eq!(lb.effective_criteria(&item), "own rule");
+	item.completion_criteria = Some("  ".into());
+	assert_eq!(lb.effective_criteria(&item), "queue rule");
+	item.completion_criteria = None;
+	assert_eq!(lb.effective_criteria(&item), "queue rule");
 }
 
 fn completed_item(
@@ -505,4 +677,42 @@ fn admission_retires_proof_fields_without_breaking_pinned_pass_only_queues() {
 	let errors = parse(&raw.to_string(), &ALL_PARTICIPANTS).unwrap_err();
 	assert!(errors.iter().any(|v| v.code == "require_evidence_retired"
 		&& v.path == "/load_balancing/0/acceptance/require_evidence"));
+}
+
+#[test]
+fn load_balancing_validates_fold_verification_policy() {
+	let mut doc = flow(
+		&["feeder", "worker", "collector"],
+		&["feeder"],
+		&["collector"],
+		&[],
+		&[("feeder", "worker"), ("worker", "collector")],
+	);
+	doc.load_balancing = vec![LoadBalancing {
+		acceptance: None,
+		queue: "ocr".into(),
+		members: vec!["worker".into()],
+		source: None,
+		scaling: None,
+		completion_criteria: "Process item.".into(),
+		evidence_requirements: vec![],
+		fold_verification: Some(crate::scratch::FoldVerificationPolicy {
+			command: None,
+			integration_criteria: Some("   ".into()),
+		}),
+		why: "Parallel OCR".into(),
+	}];
+	let violations = validate(&doc, &ALL_PARTICIPANTS);
+	assert!(
+		violations.iter().any(|v| {
+			v.code == "invalid_fold_verification" && v.path == "/load_balancing/0/fold_verification"
+		}),
+		"{violations:?}"
+	);
+
+	doc.load_balancing[0].fold_verification = Some(crate::scratch::FoldVerificationPolicy {
+		command: Some("pytest -q".into()),
+		integration_criteria: Some("Terms match glossary.".into()),
+	});
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
 }

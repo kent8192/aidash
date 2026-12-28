@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -1033,6 +1034,22 @@ class ScriptSdkTest(unittest.TestCase):
         env.update(extra)
         return env
 
+    def test_help_topics_and_unknown_topic(self) -> None:
+        expected = ("data", "records", "events", "tools", "model", "agent", "notify", "me", "log", "effects", "examples")
+        self.assertIn("aidash", aidash.help())
+        for topic in expected:
+            text = aidash.help(topic)
+            self.assertTrue(text.strip(), f"empty help topic {topic}")
+        with self.assertRaises(KeyError):
+            aidash.help("nonexistent")
+
+        proc = subprocess.run([str(SDK_BIN), "help", "effects"], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("records:read", proc.stdout)
+        self.assertIn("model:<name>", proc.stdout)
+        bad = subprocess.run([str(SDK_BIN), "help", "nope"], capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+
     def test_python_sdk_graphql_and_drive_content(self) -> None:
         with patch.dict(os.environ, self._env(), clear=False):
             os.environ.pop("AIDASH_SDK_MOCK_MODELS", None)
@@ -1287,6 +1304,17 @@ class ScriptSdkTest(unittest.TestCase):
         )
         with self.assertRaises(aidash.SchemaValidationError):
             validate_json_schema(6, {"oneOf": [{"multipleOf": 2}, {"multipleOf": 3}]})
+
+    def test_log_writes_json_to_stderr_only(self) -> None:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with patch.object(sys, "stdout", out_buf), patch.object(sys, "stderr", err_buf):
+            aidash.log.info("processed batch", count=3)
+        self.assertEqual(out_buf.getvalue(), "")
+        entry = json.loads(err_buf.getvalue().strip())
+        self.assertEqual(entry["level"], "info")
+        self.assertEqual(entry["message"], "processed batch")
+        self.assertEqual(entry["count"], 3)
 
     def test_cli_end_to_end_against_loopback_api(self) -> None:
         base_env = {**os.environ, **self._env()}
@@ -1547,6 +1575,148 @@ class ScriptSdkTest(unittest.TestCase):
         self.assertEqual(payload["startKey"], "ek-1")
         self.assertTrue(payload["logRecorded"])
 
+    def test_skill_examples_execute_against_mock_graphql_server(self) -> None:
+        blocks = _extract_example_blocks(SKILL_EXAMPLES_MD)
+        self.assertEqual(
+            [lang for lang, _ in blocks],
+            ["python", "ts", "python", "ts", "python", "ts"],
+            "expected Examples 1-6 (alternating python/ts) in examples.md",
+        )
+        base_env = {**os.environ, **self._env()}
+        base_env["PYTHONPATH"] = str(SDK_PYTHON_DIR)
+        base_env.pop("AIDASH_SDK_MOCK_MODELS", None)
+        mock_models = json.dumps(
+            {"classifier-model": [{"output": {"category": "billing", "urgent": True}}]}
+        )
+        expected_ops = {
+            "scriptTool",
+            "callScriptTool",
+            "generateWithModel",
+            "runAgent",
+            "startAgent",
+            "emitEvent",
+            "cancelEvent",
+            "writeLog",
+        }
+        expected_live = {
+            "toolInfoId": "normalize-invoice",
+            "toolOutput": {"invoice_id": "INV-42"},
+            "classification": {"category": "billing", "ok": True},
+            "runStatus": "completed",
+            "startEventKey": "review-job-1",
+            "eventId": "ev-1",
+            "delayed": True,
+            "cancelled": True,
+            "logRecorded": True,
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # Example 1: pure Python
+            ex1 = tmp / "ex1.py"
+            ex1.write_text(blocks[0][1], encoding="utf-8")
+            r1 = subprocess.run(
+                [sys.executable, str(ex1)],
+                input=json.dumps({"raw": " inv / 2026_0042 "}),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(json.loads(r1.stdout), {"invoice_id": "INV-2026-0042"})
+
+            # Example 3: mocked Python model.generate
+            ex3 = tmp / "ex3.py"
+            ex3.write_text(blocks[2][1], encoding="utf-8")
+            r3 = subprocess.run(
+                [sys.executable, str(ex3)],
+                input=json.dumps({"model": "classifier-model", "text": "Duplicate charge on invoice 42"}),
+                env={**base_env, "AIDASH_SDK_MOCK_MODELS": mock_models},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertEqual(json.loads(r3.stdout), {"category": "billing", "urgent": True})
+
+            # Example 5: live App API GraphQL operations (Python)
+            self.api.seen_operations.clear()
+            ex5 = tmp / "ex5.py"
+            ex5.write_text(blocks[4][1], encoding="utf-8")
+            r5 = subprocess.run(
+                [sys.executable, str(ex5)],
+                input=json.dumps({"node": "node-alpha", "raw": "inv 42", "model": "classifier-model@1.0.0"}),
+                env=base_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r5.returncode, 0, r5.stderr)
+            self.assertEqual(json.loads(r5.stdout), expected_live)
+            self.assertTrue(expected_ops.issubset(set(self.api.seen_operations)), self.api.seen_operations)
+
+            if HAS_DENO:
+                # Example 2: pure TypeScript / Deno (zero --allow-* flags)
+                ex2 = tmp / "ex2.ts"
+                ex2.write_text(blocks[1][1], encoding="utf-8")
+                r2 = subprocess.run(
+                    ["deno", "run", "--no-remote", "--no-prompt", "--cached-only", str(ex2)],
+                    input=json.dumps({"values": [2.0, 4.0, 6.0]}),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                self.assertEqual(
+                    json.loads(r2.stdout),
+                    {"count": 3, "min": 2, "max": 6, "sum": 12, "mean": 4},
+                )
+
+                # Example 4: mocked TypeScript model.generate
+                ex4 = tmp / "ex4.ts"
+                ex4.write_text(blocks[3][1], encoding="utf-8")
+                r4 = subprocess.run(
+                    [
+                        "deno",
+                        "run",
+                        "--no-remote",
+                        "--no-prompt",
+                        "--cached-only",
+                        "--allow-env=AIDASH_SDK_MOCK_MODELS",
+                        "--import-map",
+                        str(SDK_TS_MAP),
+                        str(ex4),
+                    ],
+                    input=json.dumps({"model": "classifier-model", "text": "Duplicate charge on invoice 42"}),
+                    env={**base_env, "AIDASH_SDK_MOCK_MODELS": mock_models},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r4.returncode, 0, r4.stderr)
+                self.assertEqual(json.loads(r4.stdout), {"category": "billing", "urgent": True})
+
+                # Example 6: live App API GraphQL operations (TypeScript / Deno)
+                self.api.seen_operations.clear()
+                ex6 = tmp / "ex6.ts"
+                ex6.write_text(blocks[5][1], encoding="utf-8")
+                r6 = subprocess.run(
+                    [
+                        "deno",
+                        "run",
+                        "--no-remote",
+                        "--no-prompt",
+                        "--cached-only",
+                        "--allow-net=127.0.0.1",
+                        "--allow-env=AIDASH_API_URL,AIDASH_APP_TOKEN,AIDASH_NODE,AIDASH_SDK_MOCK_MODELS",
+                        "--import-map",
+                        str(SDK_TS_MAP),
+                        str(ex6),
+                    ],
+                    input=json.dumps({"node": "node-alpha", "raw": "inv 42", "model": "classifier-model@1.0.0"}),
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r6.returncode, 0, r6.stderr)
+                self.assertEqual(json.loads(r6.stdout), expected_live)
+                self.assertTrue(expected_ops.issubset(set(self.api.seen_operations)), self.api.seen_operations)
+
 
 
 class SkillRouterTests(unittest.TestCase):
@@ -1593,6 +1763,29 @@ class SkillRouterTests(unittest.TestCase):
     def decide(self, event: dict[str, Any], kind: str = "watcher") -> dict[str, Any]:
         return self.router["decide"](event, kind)
 
+    def test_a_fourth_piece_of_work_does_not_start_and_a_person_is_told_once(self) -> None:
+        mismatch = {"item": "INV-42", "episode": 1, "expected": 100, "observed": 90}
+        for attempt in range(3):
+            action = self.decide(mismatch)
+            self.assertEqual(action["action"], "task")
+            self.assertEqual(action["key"], "INV-42")
+            goal = action["conductor"]["goal"]
+            self.assertTrue(goal.startswith(self.router["GOAL"]))
+            # The same result may come again; it is still one try.
+            for _ in range(2):
+                self.decide(
+                    {
+                        "key": "INV-42",
+                        "task_id": f"t{attempt}",
+                        "goal": goal,
+                        "status": "completed",
+                    },
+                    "conductor_result",
+                )
+        self.assertEqual(self.decide(mismatch), {"action": "act"})
+        self.assertEqual(self.decide(mismatch), {"action": "act"})
+        self.assertEqual(len(self.notices), 1)
+
     def test_an_observation_that_waited_starts_no_work_for_what_changed_since(self) -> None:
         waited = {"item": "INV-42", "episode": 1, "expected": 100, "observed": 90}
         for changed in (
@@ -1605,6 +1798,27 @@ class SkillRouterTests(unittest.TestCase):
                 self.assertEqual(self.decide(waited), {"action": "drop"})
         self.assertEqual(self.notices, [])
         self.assertEqual(self.decide({**waited, "episode": 2})["action"], "task")
+
+    def test_a_result_after_the_item_is_fine_counts_no_try(self) -> None:
+        self.record["data"]["state"] = "fine"
+        self.decide({"key": "INV-42", "task_id": "t1", "goal": None}, "conductor_result")
+        self.assertNotIn("tried", self.record["data"])
+
+    def test_a_result_of_an_earlier_episode_counts_no_try(self) -> None:
+        mismatch = {"item": "INV-42", "episode": 1, "expected": 100, "observed": 90}
+        earlier = self.decide(mismatch)["conductor"]["goal"]
+        self.record["data"]["episode"] = 2
+        for attempt in range(3):
+            self.decide(
+                {"key": "INV-42", "task_id": f"t{attempt}", "goal": earlier}, "conductor_result"
+            )
+        self.assertNotIn("tried", self.record["data"])
+        current = self.decide({**mismatch, "episode": 2})
+        self.assertEqual(current["action"], "task")
+        # A Goal somebody edited still counts, so the tries cannot go on for ever.
+        for task, goal in (("t3", current["conductor"]["goal"]), ("t4", "Edited by a person.")):
+            self.decide({"key": "INV-42", "task_id": task, "goal": goal}, "conductor_result")
+        self.assertEqual(self.record["data"]["tried"], {"episode": 2, "tasks": ["t3", "t4"]})
 
     def test_another_expected_value_starts_with_three_tries_and_a_new_notice(self) -> None:
         # The item never became fine: the check only counted the episode up.

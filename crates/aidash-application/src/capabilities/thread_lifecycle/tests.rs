@@ -62,6 +62,19 @@ async fn only_the_owner_or_a_node_administrator_deletes_a_thread(
 	assert_eq!(permitted, expected);
 }
 
+#[tokio::test]
+async fn a_reader_holding_thread_delete_is_never_asked_for_it() {
+	// Arrange: Bob reads Alice's Thread and holds `thread.delete` broadly.
+	let mut scope = fake(&["thread:thread.delete", "thread:thread.read"]);
+	// Act
+	let permitted = may_delete(&mut scope, "bob", &thread("alice"), Uuid::nil())
+		.await
+		.unwrap();
+	// Assert: only the Node administration decision counts for a non-owner.
+	assert!(!permitted);
+	assert_eq!(scope.asked, ["node:node.administer"]);
+}
+
 /// A whole deletion transaction that records each step it is asked for. A
 /// step the deletions below must never reach panics.
 struct Deletion {
@@ -197,4 +210,41 @@ async fn a_refused_deletion_touches_nothing_of_the_thread(
 		scope.calls
 	);
 	assert_eq!(scope.calls.last().unwrap(), "decide:node:node.administer");
+}
+
+#[rstest]
+#[case::owner("alice", &["thread:thread.read", "thread:thread.delete"])]
+#[case::node_administrator("bob", &["thread:thread.read", "node:node.administer"])]
+#[tokio::test]
+async fn a_permitted_deletion_marks_the_thread_before_its_tombstone(
+	#[case] principal: &'static str,
+	#[case] allowed: &[&str],
+) {
+	// Arrange
+	let mut scope = Deletion::new(principal, allowed);
+	// Act
+	let result = delete(&mut scope, Uuid::nil(), request()).await.unwrap();
+	// Assert: authority first, then the locked Thread is marked deleted in
+	// the same transaction as its Duties, attachments and tombstone.
+	assert_eq!(result["state"], "deleted");
+	let position = |name: &str| scope.calls.iter().position(|call| call == name).unwrap();
+	assert_eq!(
+		scope.calls[..4],
+		[
+			"serialize",
+			"cached",
+			"thread",
+			"require:thread:thread.read"
+		]
+	);
+	assert!(position("lock_for_deletion") > position("require:thread:thread.read"));
+	assert!(position("delete_attachments") > position("lock_for_deletion"));
+	assert!(position("stop_schedules") > position("lock_for_deletion"));
+	assert!(position("mark_deleted") > position("stop_schedules"));
+	// Everyone's work in the Thread stops with it, not only the deleter's.
+	// A Conductor's stop writes the Journal of a Card that is still live.
+	assert!(position("stop_work") > position("lock_for_deletion"));
+	assert!(position("mark_deleted") > position("stop_work"));
+	assert!(position("create:thread_tombstone") > position("mark_deleted"));
+	assert!(position("event:thread.deleted") > position("create:thread_tombstone"));
 }

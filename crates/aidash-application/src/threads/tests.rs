@@ -242,3 +242,25 @@ async fn non_node_target_is_rejected_before_any_effect(#[case] kind: &str) {
 	);
 	assert!(scope.operations.is_empty());
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_node_target_does_not_require_agent_index_authority() {
+	let reference = EntityRef {
+		id: "brave-otter-k3m9q2xa".into(),
+		version: String::new(),
+	};
+	let mut scope = Fixture::new();
+	scope.denied = Some("semantic.index.manage");
+	let result = conversation(&mut scope, request(&reference, "node"))
+		.await
+		.unwrap();
+	assert_eq!(result.task.status, TaskStatus::Open);
+	assert!(result.delegation.is_none());
+	assert!(
+		!scope
+			.operations
+			.iter()
+			.any(|op| op == "semantic.index.manage")
+	);
+}

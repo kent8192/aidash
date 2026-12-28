@@ -109,3 +109,23 @@ async fn withdrawal_stops_the_old_heap_before_the_next_cell_can_use_a_fresh_one(
 	};
 	assert_eq!(session_id, resumed);
 }
+
+#[tokio::test]
+async fn another_run_does_not_reuse_the_first_runs_heap() {
+	let mut scope = Sessions {
+		rows: BTreeMap::new(),
+		stopped: vec![],
+		confirm: true,
+	};
+	let one = authority(Uuid::new_v4(), "same");
+	let two = authority(Uuid::new_v4(), "same");
+	let OpenSession::Ready { session_id: first } = run_open(&mut scope, &one).await.unwrap() else {
+		panic!()
+	};
+	let OpenSession::Ready { session_id: second } = run_open(&mut scope, &two).await.unwrap()
+	else {
+		panic!()
+	};
+	assert_ne!(first, second);
+	assert!(scope.stopped.is_empty());
+}

@@ -114,7 +114,7 @@ fn regular(path: &Path) -> Result<File> {
 	ensure!(f.metadata()?.is_file(), "expected regular file");
 	Ok(f)
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 fn read(path: &Path) -> Result<Vec<u8>> {
 	let mut data = vec![];
 	regular(path)?.read_to_end(&mut data)?;
@@ -289,6 +289,14 @@ fn main() -> std::process::ExitCode {
 			std::process::ExitCode::FAILURE
 		}
 	}
+}
+#[test]
+fn reports_core() {
+	cli::check_commands(
+		"aidash-pod-helper",
+		r#"{"capabilities":["bootstrap","checkpoint","files","files_v2","guest-exec","guest_exec","manifest","mcp_session","network-canary","network_canary","prepare","probe","rlimit_nproc_lock","sandbox_v2","stop","stop-command","supervise","system_changes","task_layer_v2"],"protocol_version":"2.1.0"}"#,
+		true,
+	)
 }
 
 #[test]

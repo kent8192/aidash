@@ -16,6 +16,20 @@ async fn event_thread(app: &EndpointFixture, title: &str) -> String {
 
 #[rstest]
 #[tokio::test]
+async fn public_health_and_openapi_use_the_registered_routes(#[future] endpoint: EndpointFixture) {
+	// Arrange
+	let app = endpoint.await;
+	// Act
+	let health = app.anonymous.get("/health").await.unwrap();
+	let schema = app.anonymous.get("/api/openapi.json").await.unwrap();
+	// Assert
+	assert_eq!(assert_json(health, 200)["status"], "ok");
+	let schema = assert_json(schema, 200);
+	assert!(schema["paths"]["/api/threads"].is_object());
+}
+
+#[rstest]
+#[tokio::test]
 async fn model_picker_coalesces_refresh_and_recovers_from_a_catalog_outage(
 	#[future] endpoint: EndpointFixture,
 ) {

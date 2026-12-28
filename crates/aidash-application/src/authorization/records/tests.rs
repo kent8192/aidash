@@ -314,6 +314,23 @@ async fn a_record_returns_the_original_serialized_value_after_exact_membership_t
 		assert_eq!(scope.reads, vec![(Uuid::from_u128(1), Uuid::from_u128(id))]);
 	}
 }
+#[rstest]
+#[case::task("task")]
+#[case::message("message")]
+#[case::event("event")]
+#[tokio::test]
+async fn missing_records_are_denied_without_a_membership_commit(
+	mut scope: Scope,
+	#[case] kind: &str,
+) {
+	scope.found = false;
+	assert!(matches!(
+		record(&mut scope, Uuid::from_u128(1), kind, Uuid::from_u128(20)).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+	assert!(scope.tracked.is_empty());
+	assert_eq!(scope.calls.last(), Some(&kind));
+}
 fn record_id(kind: &str) -> Uuid {
 	Uuid::from_u128(match kind {
 		"task" => 11,
@@ -339,6 +356,46 @@ async fn current_record_visibility_precedes_disclosure_and_tracking(
 	));
 	assert!(scope.tracked.is_empty());
 	assert_eq!(scope.calls.last(), Some(&last));
+}
+#[rstest]
+#[tokio::test]
+async fn event_read_permission_is_checked_before_the_event_row(mut scope: Scope) {
+	scope.events_allowed = false;
+	assert!(matches!(
+		record(&mut scope, Uuid::from_u128(1), "event", Uuid::from_u128(14)).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
+	assert_eq!(
+		scope.calls,
+		vec!["thread", "require", "thread_row", "decide"]
+	);
+	assert!(scope.reads.is_empty());
+	assert!(scope.tracked.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn full_thread_read_requires_the_selected_thread_identity(mut scope: Scope) {
+	assert!(matches!(
+		record(&mut scope, Uuid::from_u128(1), "thread", Uuid::from_u128(2)).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+	assert_eq!(scope.calls, vec!["thread", "require", "thread_row"]);
+	assert!(scope.tracked.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn unknown_record_kind_keeps_validation_after_thread_authority(mut scope: Scope) {
+	let error = record(
+		&mut scope,
+		Uuid::from_u128(1),
+		"unknown",
+		Uuid::from_u128(2),
+	)
+	.await
+	.unwrap_err();
+	assert!(matches!(error,Error::Invalid(ref message) if message=="unknown thread record kind"));
+	assert_eq!(scope.calls, vec!["thread", "require", "thread_row"]);
+	assert!(scope.tracked.is_empty());
 }
 #[rstest]
 #[tokio::test]
@@ -477,6 +534,49 @@ async fn child_summary_advances_over_hidden_pages_and_tracks_each_visible_page(m
 		]
 	);
 }
+#[rstest]
+#[case::empty(0,vec![None])]
+#[case::full(100,vec![None,Some(Uuid::from_u128(100))])]
+#[tokio::test]
+async fn child_summary_keeps_empty_and_exact_full_page_exhaustion(
+	mut scope: Scope,
+	#[case] rows: u128,
+	#[case] cursors: Vec<Option<Uuid>>,
+) {
+	scope.children = (1..=rows)
+		.map(|id| (Uuid::from_u128(id), "visible".into(), TaskStatus::Completed))
+		.collect();
+	let summary = children(&mut scope, Uuid::from_u128(1), Uuid::from_u128(99))
+		.await
+		.unwrap();
+	assert!(!summary.has_pending);
+	assert!(!summary.has_failed);
+	assert_eq!(scope.cursors, cursors);
+	assert!(scope.task_reads.last().unwrap().is_empty());
+}
+#[rstest]
+#[case::ownership("thread")]
+#[case::permission("require")]
+#[case::rows("children")]
+#[case::policy("summary_visible")]
+#[case::journal("task_track")]
+#[tokio::test]
+async fn child_summary_errors_preserve_their_opaque_identity(
+	mut scope: Scope,
+	#[case] fail: &'static str,
+) {
+	scope.children = vec![(Uuid::from_u128(2), "visible".into(), TaskStatus::Failed)];
+	scope.fail = Some(fail);
+	let Error::Port(error) = children(&mut scope, Uuid::from_u128(1), Uuid::from_u128(99))
+		.await
+		.unwrap_err()
+	else {
+		panic!("expected opaque error");
+	};
+	assert!(error.is::<std::io::Error>());
+	assert_eq!(scope.calls.last(), Some(&fail));
+	assert!(scope.task_reads.is_empty());
+}
 
 #[rstest]
 #[case("readable")]
@@ -501,6 +601,37 @@ async fn summary_dependencies_recheck_messages_without_tracking(
 	assert_eq!(readable, state == "readable");
 	assert!(scope.tracked.is_empty(), "a recheck records no new read");
 	assert!(!scope.calls.contains(&"track"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn message_record_includes_authorized_attachment_metadata(mut scope: Scope) {
+	scope
+		.attachments
+		.push(aidash_domain::media::MessageAttachment {
+			message_id: scope.message.id,
+			attachment: aidash_domain::media::ThreadAttachment {
+				id: Uuid::from_u128(99),
+				filename: "sample.wav".into(),
+				media_type: "audio/wav".into(),
+				size_bytes: 45,
+				width: None,
+				height: None,
+				duration_ms: Some(1000),
+				description: None,
+			},
+		});
+	let id = scope.message.id;
+	let result = record(&mut scope, Uuid::from_u128(1), "message", id)
+		.await
+		.unwrap();
+	assert_eq!(result["attachments"][0]["duration_ms"], 1000);
+	assert!(result["attachments"][0].get("content").is_none());
+	scope.visible = false;
+	assert!(matches!(
+		record(&mut scope, Uuid::from_u128(1), "message", id).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
 }
 
 #[rstest]

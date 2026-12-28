@@ -10,6 +10,51 @@ use rstest::rstest;
 
 #[rstest]
 #[tokio::test]
+async fn denied_sources_consume_the_scan_budget_and_empty_pages_keep_progress() {
+	// Arrange: 300 candidates are currently unavailable to this subject.
+	let mut scope = published();
+	scope.source_refs = (0..300)
+		.map(|n| EntityRef {
+			id: format!("source-{n}"),
+			version: "1.0.0".into(),
+		})
+		.collect();
+	scope
+		.hidden
+		.extend(scope.source_refs.iter().map(|r| r.id.clone()));
+	// Act
+	let first = sources(
+		&mut scope,
+		&SourceQuery {
+			offset: 0,
+			limit: 50,
+		},
+		"node",
+	)
+	.await
+	.unwrap();
+	let second = sources(
+		&mut scope,
+		&SourceQuery {
+			offset: first.next_offset.unwrap(),
+			limit: 50,
+		},
+		"node",
+	)
+	.await
+	.unwrap();
+	// Assert
+	assert_eq!(first.entries.len(), 0);
+	assert_eq!(first.next_offset, Some(256));
+	assert_eq!(second.entries.len(), 0);
+	assert_eq!(second.next_offset, None);
+	assert_eq!(
+		scope.source_pages,
+		vec![(0, 64), (64, 64), (128, 64), (192, 64), (256, 64)]
+	);
+}
+#[rstest]
+#[tokio::test]
 async fn visible_sources_resume_after_the_last_scanned_candidate() {
 	// Arrange: denied entries before and after the first authorized source.
 	let mut scope = published();
@@ -106,6 +151,23 @@ async fn browse_searches_only_public_summaries_after_current_authority_checks(
 	assert_eq!(
 		page.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
 		expected
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn missing_consent_reports_zero_revision_with_authority_evidence() {
+	let mut scope = published();
+	let result = read_consent(&mut scope, "package", "recipient")
+		.await
+		.unwrap();
+	assert_eq!(result.revision, 0);
+	assert_eq!(result.tenants.len(), 0);
+	assert_eq!(
+		scope.authority,
+		vec![(
+			format!("marketplace_consents:{}", key(&("package", "recipient"))),
+			0
+		)]
 	);
 }
 #[rstest]

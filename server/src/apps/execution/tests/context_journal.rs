@@ -126,6 +126,11 @@ fn lifetime(limit: u32) -> SummaryAllowance {
 	}
 }
 
+const DEFAULT: SummaryAllowance = SummaryAllowance {
+	scope: SummaryScope::UntilAccepted,
+	limit: 8,
+};
+
 fn attempt(run: &Run, from: u64, through: u64) -> Attempt {
 	Attempt {
 		id: Uuid::new_v4(),
@@ -1035,6 +1040,65 @@ async fn provider_warning_approval_persists_its_exact_disclosure(
 			"1.0.0"
 		)
 	);
+	f.store
+		.release_lease(&TEST_FIXTURE, run.id, worker)
+		.await
+		.unwrap();
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn default_summary_allowance_releases_proven_pre_dispatch_failures(
+	#[future(awt)]
+	#[from(native_application)]
+	fixture: ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application.clone();
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let (mut run, worker) = leased(&f, &app, &token).await;
+	project(&mut run, 3, 0);
+	f.store
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
+		.await
+		.unwrap();
+	let store = f.store.for_run(TEST_FIXTURE);
+	// All eight reservations close before dispatch. No new lease or acceptance intervenes.
+	for _ in 0..8 {
+		let next = attempt(&run, 1, 3);
+		store
+			.begin_compaction(&run, worker, &next, DEFAULT)
+			.await
+			.unwrap();
+		store
+			.settle_compaction(
+				&run,
+				worker,
+				next.id,
+				&Settlement {
+					outcome: Outcome::Unavailable,
+					reason: None,
+					candidate_digest: None,
+					after_tokens: None,
+				},
+			)
+			.await
+			.unwrap();
+	}
+	let ninth = attempt(&run, 1, 3);
+	store
+		.begin_compaction(&run, worker, &ninth, DEFAULT)
+		.await
+		.unwrap();
+	let recorded = outcomes(&f.store, run.id).await;
+	assert_eq!(recorded.len(), 9);
+	assert!(recorded.contains(&(ninth.id, None, false)));
 	f.store
 		.release_lease(&TEST_FIXTURE, run.id, worker)
 		.await

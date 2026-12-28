@@ -1,6 +1,7 @@
 //! Tool orchestration tests use portable identities and recording effect ports.
 use super::*;
 use crate::tenant_secrets::{CallSecret, SecretRecord};
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{
 	HumanRequest, NewTask, ReadyState, RecoveryState, Run, RunControl, RunState, StateVersion,
 	Task, context::Context, registry::SkillFile,
@@ -550,6 +551,18 @@ async fn subnode_task_rejects_a_reversed_journal_range(fixture: Fixture) {
 	}), "reversed").await.is_err());
 }
 
+#[test]
+fn journal_tool_selection_uses_the_deployment_runner_configuration() {
+	assert_eq!(
+		crate::registry::system::journal_tools(true),
+		&["journal_query"]
+	);
+	assert_eq!(
+		crate::registry::system::journal_tools(false),
+		&["journal_search", "journal_read"]
+	);
+}
+
 #[rstest]
 #[case::ascii_at_limit("x".repeat(2048), Some(0))]
 #[case::ascii_too_long("x".repeat(2049), None)]
@@ -775,6 +788,54 @@ fn plugin(config: ToolConfig, schema: Value) -> Plugin {
 	}
 }
 
+#[rstest]
+#[case(json!({"on_trigger":null,"seconds":null}))]
+#[case(json!({"on_trigger":"00000000-0000-0000-0000-000000000000"}))]
+#[tokio::test]
+async fn strict_task_wait_with_no_trigger_waits_for_own_tasks(
+	fixture: Fixture,
+	#[case] input: Value,
+) {
+	let wait = builtins().remove("task_wait").unwrap();
+	super::check_call_arguments("test", &wait.specification().parameters, &input).unwrap();
+	let ctx = fixture.context();
+	assert_eq!(
+		invoke_builtin(&wait, &ctx, input, "wait").await.unwrap(),
+		json!({"wait_seconds":300})
+	);
+}
+
+#[rstest]
+#[case("", None)]
+#[case("review", Some("review"))]
+#[tokio::test]
+async fn agent_discovery_ignores_blank_filters(
+	fixture: Fixture,
+	#[case] query: &str,
+	#[case] expected_query: Option<&str>,
+) {
+	let tool = builtins().remove("agent_discover").unwrap();
+	let input =
+		json!({"query":query,"capability":"","language":"","tag":" ","model":"","skill":" "});
+	let context = fixture.context();
+	let search: Search = serde_json::from_value(
+		invoke_builtin(&tool, &context, input, "discover")
+			.await
+			.unwrap(),
+	)
+	.unwrap();
+	assert_eq!(search.query.as_deref(), expected_query);
+	assert!(search.capability.is_none());
+	assert!(search.language.is_none());
+	assert!(search.tag.is_none());
+	assert!(search.model.is_none());
+	assert!(search.skill.is_none());
+	assert_eq!(
+		*fixture.operations.calls.lock().unwrap(),
+		["agent.discover"]
+	);
+}
+
 #[test]
 fn conducted_discovery_offers_filters_that_registry_search_accepts() {
 	let tool = builtins().remove("agent_discover").unwrap();
@@ -790,6 +851,107 @@ fn conducted_discovery_offers_filters_that_registry_search_accepts() {
 			serde_json::from_value::<aidash_domain::registry::Search>(input).unwrap();
 		}
 	}
+}
+
+#[test]
+fn conducted_goal_can_omit_playbooks_but_cannot_name_an_empty_one() {
+	let tool = builtins().remove("goal_propose").unwrap();
+	let schema = tool.declaration().parameters;
+	for input in [
+		json!({"goal":"Publish the report"}),
+		json!({"goal":"Publish the report","playbooks":[]}),
+		json!({"goal":"Publish the report","playbooks":[{"id":"report-team","version":"1.0.0"}]}),
+	] {
+		super::check_call_arguments("test", &schema, &input).unwrap();
+	}
+	for input in [
+		json!({"goal":"Publish the report","playbooks":[{"id":"","version":""}]}),
+		json!({"goal":"Publish the report","playbooks":[{"version":"1.0.0"}]}),
+		json!({"goal":"Publish the report","playbooks":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"}]}),
+	] {
+		assert!(matches!(
+			super::check_call_arguments("test", &schema, &input),
+			Err(Error::Invalid(_))
+		));
+	}
+}
+
+#[rstest::rstest]
+#[case::omitted("writer", Some("latest"))]
+#[case::latest("writer@latest", Some("latest"))]
+#[case::exact("writer@2.0.0-rc.1", Some("2.0.0-rc.1"))]
+#[case::empty_version("writer@", None)]
+#[case::no_id("@1.0.0", None)]
+fn subnode_tools_read_an_agent_reference(#[case] text: &str, #[case] version: Option<&str>) {
+	let reference = super::agent_reference(text);
+	match version {
+		Some(version) => {
+			let reference = reference.unwrap();
+			assert_eq!(
+				(reference.id.as_str(), reference.version.as_str()),
+				("writer", version)
+			);
+		}
+		None => assert!(matches!(reference, Err(Error::ToolRefused(_)))),
+	}
+}
+
+#[test]
+fn playbook_read_and_goal_propose_accept_implicit_latest_and_exact_versions() {
+	let tools = builtins();
+	let read = &tools["playbook_read"].schema;
+	let propose = &tools["goal_propose"].schema;
+	for (reference, valid) in [
+		(json!({"id":"report-team"}), true),
+		(json!({"id":"report-team","version":"latest"}), true),
+		(
+			json!({"id":"report-team","version":"2.0.0-rc.1+build.7"}),
+			true,
+		),
+		(json!({"id":"report-team","version":"2.x"}), false),
+		(json!({"id":""}), false),
+	] {
+		let input = json!({"goal":"Publish the report","playbooks":[reference]});
+		assert_eq!(
+			super::check_call_arguments("test", read, &reference).is_ok(),
+			valid,
+			"{reference}"
+		);
+		assert_eq!(
+			super::check_call_arguments("test", propose, &input).is_ok(),
+			valid,
+			"{input}"
+		);
+	}
+}
+
+#[test]
+fn legacy_goal_propose_1_1_0_uses_strict_nullable_saved_topology_in_responses() {
+	let spec: aidash_domain::provider::ToolSpec = serde_json::from_str(include_str!(
+		"../registry/system/legacy/goal_propose_1_1_0.json"
+	))
+	.unwrap();
+	let request = aidash_domain::provider::ModelRequest {
+		instructions: "Propose a Goal.".into(),
+		tools: vec![spec],
+		..Default::default()
+	};
+	let body =
+		aidash_domain::provider::responses::input_body(&request, std::iter::empty()).unwrap();
+	let tool = &body["tools"][0]["tools"][0];
+	assert_eq!(tool["name"], "goal_propose");
+	assert_eq!(tool["strict"], true);
+	assert_eq!(
+		tool["parameters"]["required"],
+		json!(["goal", "saved_topology"])
+	);
+	let alternatives = tool["parameters"]["properties"]["saved_topology"]["anyOf"]
+		.as_array()
+		.expect("saved_topology must use anyOf with null");
+	assert!(
+		alternatives.iter().any(|branch| branch["type"] == "null"),
+		"{alternatives:?}"
+	);
 }
 
 #[rstest]
@@ -996,6 +1158,15 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"; 10]);
 }
 
+#[test]
+fn scratch_configuration_preserves_the_explicit_default_image() {
+	let mut input = json!({"execution_image":null,"scratch_space_id":null,"expected_revision":3});
+	let tool = &builtins()["scratch_space_configure"];
+	arguments::omit_optional_placeholders(&tool.schema, &mut input);
+	validate_arguments(&tool.schema, &input).unwrap();
+	assert_eq!(input, json!({"execution_image":null,"expected_revision":3}));
+}
+
 #[rstest]
 #[case::thread_read_omitted("thread_read", "thread_id", "message", None, "current")]
 #[case::thread_read_null("thread_read", "thread_id", "message", Some(Value::Null), "current")]
@@ -1059,6 +1230,35 @@ async fn thread_read_and_alias_route_current_empty_omitted_and_subnode_selectors
 	}
 }
 
+#[rstest]
+#[case("thread_read", "thread_id")]
+#[case("workspace_read", "workspace_id")]
+#[tokio::test]
+async fn thread_read_and_alias_reject_non_uuid_selectors(
+	fixture: Fixture,
+	#[case] tool_name: &str,
+	#[case] selector_key: &str,
+) {
+	let tool = builtins().remove(tool_name).unwrap();
+	let ctx = fixture.context();
+	let err = invoke_builtin(
+		&tool,
+		&ctx,
+		json!({"kind": "message", "id": Uuid::new_v4(), selector_key: "not-a-uuid"}),
+		"bad-key",
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		matches!(
+			err,
+			Error::ToolRefused(ref refusal) if *refusal == CallRefusal::ThreadIdInvalid.refused()
+		),
+		"{err:?}"
+	);
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+}
+
 /// A schema mismatch names the field and what the schema expects, never the value.
 #[rstest]
 #[case::null(json!({"kind":"thread","id":null}), "invalid arguments: /id: expected string, got null")]
@@ -1074,6 +1274,31 @@ fn schema_mismatch_names_the_field_without_its_value(#[case] input: Value, #[cas
 	};
 	assert_eq!(message, expected);
 	assert!(!message.contains("secret-value"));
+}
+
+/// NUL cannot enter `jsonb` or a process argument: the sanitized marker is a
+/// Rejected Call that names the fields, so the model corrects it and the Task
+/// survives (#1373).
+#[test]
+fn a_nul_argument_is_a_correctable_rejected_call() {
+	let input = json!({
+		aidash_domain::provider::NUL_ARGUMENTS_MARKER: ["command", "path", "body"],
+	});
+	let result = super::check_call_arguments("test", &json!({"type":"object"}), &input);
+	let Err(Error::Invalid(message)) = result else {
+		panic!("expected a Rejected Call, got {result:?}");
+	};
+	assert!(message.contains("command, path, body"), "{message}");
+	assert!(message.contains("NUL character (U+0000)"), "{message}");
+	assert!(message.contains("\\0"), "{message}");
+}
+
+/// A schema that does not compile is left to the tool's own check.
+#[rstest]
+fn an_uncompilable_schema_does_not_reject_a_call() {
+	assert!(
+		super::check_call_arguments("test", &json!({"type":"no-such-type"}), &json!({})).is_ok()
+	);
 }
 
 #[rstest]
@@ -1356,6 +1581,32 @@ async fn the_child_writer_can_change_a_goal_without_delegating_again(fixture: Fi
 }
 
 #[rstest]
+#[tokio::test]
+async fn a_refused_delegation_after_the_goal_is_set_says_the_goal_was_kept(mut fixture: Fixture) {
+	// Arrange
+	fixture.operations.refuse_delegation = true;
+	let task_id = fixture.operations.task.id;
+	let tool = builtins().remove("task_delegate").unwrap();
+	// Act
+	let output = invoke_builtin(
+		&tool,
+		&fixture.context(),
+		json!({"task_id": task_id, "goal": "Check the receipts.",
+			"node_id": "aidash://remote", "agent": {"id": "worker", "version": "1.0.0"}}),
+		"goal-then-delegate",
+	)
+	.await
+	.unwrap();
+	// Assert
+	assert_eq!(output["status"], "refused", "{output}");
+	assert_eq!(output["part_committed"], true, "{output}");
+	assert_eq!(
+		output["refusal"]["coordination"]["goal_set_not_delegated"]["task"],
+		json!(task_id)
+	);
+}
+
+#[rstest]
 #[case::create_then_delegate(
 	"task_create",
 	json!({"title":"Child","description":"Do the child task",
@@ -1471,6 +1722,23 @@ async fn a_tool_that_names_a_tenant_secret_sends_its_value_to_its_own_endpoint(f
 		fixture.run.id.to_string()
 	);
 	assert_eq!(fixture.operations.inputs.lock().unwrap()[0].1["key"], "key");
+}
+#[rstest]
+#[tokio::test]
+async fn a_tool_without_a_tenant_secret_resolves_none(fixture: Fixture) {
+	let result = invoke_tool(
+		&secret_tool(None),
+		&fixture.context(),
+		&fixture.operations,
+		json!({}),
+		"key",
+	)
+	.await;
+	assert!(result.is_ok());
+	assert_eq!(
+		*fixture.operations.calls.lock().unwrap(),
+		["transport.invoke"]
+	);
 }
 #[rstest]
 #[tokio::test]
@@ -1727,6 +1995,31 @@ async fn a_home_personal_call_returns_its_result_before_any_local_secret_or_tran
 }
 
 #[rstest]
+#[case::fallback(json!({"outcome":"not_personal"}))]
+#[case::connection(json!({"error":"connection_required","resource":"https://mcp.example/tools"}))]
+#[case::scope(json!({"error":"connection_scope_insufficient","resource":"https://mcp.example/tools"}))]
+#[case::null(Value::Null)]
+fn connection_envelopes_preserve_every_literal_tool_result(#[case] result: Value) {
+	assert_eq!(
+		connection_outcome(json!({"outcome":"result","result":result}), false).unwrap(),
+		Some(result)
+	);
+}
+#[test]
+fn typed_connection_envelopes_restore_the_error_provenance() {
+	let cause = aidash_domain::agent_plugin::ConnectionCause::ConnectionRequired {
+		resource: "https://mcp.example/tools".into(),
+	};
+	assert!(
+		matches!(connection_outcome(json!({"outcome":"connection","cause":cause}), false), Err(Error::Connection(received)) if received == cause)
+	);
+	assert_eq!(
+		connection_outcome(json!({"outcome":"not_personal"}), false).unwrap(),
+		None
+	);
+}
+
+#[rstest]
 #[tokio::test]
 async fn connection_request_canonicalizes_consent_and_refuses_without_a_person(
 	mut fixture: Fixture,
@@ -1912,6 +2205,19 @@ fn selector_rules_reject_a_call_without_a_selector(
 }
 
 #[rstest]
+fn the_file_read_selector_rule_rejects_a_call_without_a_selector() {
+	let mut schema = json!({"type":"object","properties":{"path":{"type":"string"},"drive":{"type":"object"},"file_id":{"type":"string"},"offset":{"type":"integer"}},"additionalProperties":false});
+	super::with_selector_rule("file_read", &mut schema);
+	// `attachment_id` is not declared here, so the rule leaves it out.
+	selector_rule_rejects_and_accepts(
+		"file_read",
+		&schema,
+		json!({"path":"a.txt"}),
+		"one of path, drive or file_id",
+	);
+}
+
+#[rstest]
 #[case::scope("scope", "drive")]
 #[case::path("path", "local.pdf")]
 #[case::file("file_id", "reference")]
@@ -1955,6 +2261,32 @@ fn selector_rule_rejects_and_accepts(name: &str, schema: &Value, valid: Value, n
 	super::check_call_arguments(name, schema, &valid).unwrap();
 }
 
+#[rstest]
+#[case("thread_search")]
+#[case("workspace_search")]
+fn a_search_with_both_a_query_and_an_image_is_rejected(#[case] name: &str) {
+	let schema = builtins().remove(name).unwrap().specification().parameters;
+	let input = json!({"query":"x","image":{"expected_digest":"d"}});
+	assert!(matches!(
+		super::check_call_arguments(name, &schema, &input),
+		Err(Error::Invalid(m)) if m == format!("invalid arguments: {name} needs exactly one of query or image; the call had both")
+	));
+}
+
+#[test]
+fn an_incomplete_attachment_upload_says_what_it_had() {
+	let schema = builtins()
+		.remove("reference_upload")
+		.unwrap()
+		.specification()
+		.parameters;
+	let input = json!({"thread":"t","filename":"a.txt"});
+	assert!(matches!(
+		super::check_call_arguments("reference_upload", &schema, &input),
+		Err(Error::Invalid(m)) if m.ends_with("the call had only thread and filename")
+	));
+}
+
 /// Conductors from 0.1.17 bind human_request 1.2.0 with `uncertain_call` (ADR 0240).
 #[rstest]
 fn only_conductors_with_requests_can_name_a_lost_call(mut fixture: Fixture) {
@@ -1985,6 +2317,121 @@ fn only_conductors_with_requests_can_name_a_lost_call(mut fixture: Fixture) {
 			allowed,
 			"{agent}@{version}"
 		);
+	}
+}
+
+#[test]
+fn a_blank_or_null_participant_asks_the_requester() {
+	use serde_json::json;
+	for omitted in [
+		json!({}),
+		json!({"participant": null}),
+		json!({"participant": ""}),
+		json!({"participant": "  "}),
+	] {
+		assert_eq!(
+			super::named_participant(&omitted).unwrap(),
+			None,
+			"{omitted}"
+		);
+	}
+	assert_eq!(
+		super::named_participant(&json!({"participant": "reviewer"})).unwrap(),
+		Some("reviewer")
+	);
+	assert!(super::named_participant(&json!({"participant": 7})).is_err());
+	// A question about a lost call names exactly one call.
+	assert_eq!(super::uncertain_call(&json!({})).unwrap(), None);
+	assert_eq!(
+		super::uncertain_call(&json!({"uncertain_call": " "})).unwrap(),
+		None
+	);
+	assert_eq!(
+		super::uncertain_call(&json!({"uncertain_call": "run:1:0"})).unwrap(),
+		Some("run:1:0")
+	);
+	assert!(super::uncertain_call(&json!({"uncertain_call": ["k1", "k2"]})).is_err());
+}
+
+#[test]
+fn queue_enqueue_distinguishes_admission_from_manifest_delivery() {
+	let tool = builtins().remove("queue_enqueue").unwrap();
+	let declaration = tool.declaration();
+	assert_eq!(
+		declaration.description,
+		"Enqueue a wave of structured Task items into a named Work Queue you feed and wait for its aggregated manifest. Set final to true to hand off held work on admission instead of keeping it for another wave (default false). Not available inside a Work Queue Item."
+	);
+	let description = tool.specification().description;
+	for guidance in [
+		"final=false (default), you keep your work and continue immediately",
+		"final=true, you hand off your work on admission and wait for a team notice",
+		"manifest arrives separately when all items finish",
+		"Other notices can wake you sooner",
+		"wave input is a display name",
+		"receipt's host-assigned wave ID for queue_wave_read",
+		"Not available inside a Work Queue Item",
+	] {
+		assert!(description.contains(guidance), "missing {guidance:?}");
+	}
+}
+
+#[test]
+fn queue_enqueue_renders_guidance_without_rewriting_the_saved_binding() {
+	use crate::registry::bindings::execution::bound_specification;
+	use aidash_domain::registry::{
+		bindings::{BindingOrigin, QualifiedRef, ResolvedBinding},
+		rules::digest,
+	};
+
+	let tool = builtins().remove("queue_enqueue").unwrap();
+	// The Feeder normally receives the intrinsic tool. Also exercise the
+	// saved-definition rendering path independently of today's seed list.
+	let legacy: std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> =
+		serde_json::from_str(include_str!(
+			"../registry/system/legacy/conducted_tool_specs.json"
+		))
+		.unwrap();
+	for version in ["1.0.0", "1.1.0", "1.2.0"] {
+		let mut identity = QualifiedRef::builtin("aidash://local", "queue_enqueue");
+		identity.version = version.into();
+		let mut definition =
+			crate::test_support::entry(&identity.id, "tool", json!({"operation":"queue_enqueue"}));
+		definition.version = version.into();
+		let mut spec = tool.declaration();
+		if version == "1.0.0" {
+			spec = legacy["queue_enqueue"].clone();
+		} else if version == "1.1.0" {
+			spec.parameters["properties"]["items"]["items"]["oneOf"][1]["properties"]["inputs"]["items"] =
+				json!({"type":"string"});
+		}
+		definition
+			.description
+			.insert("en".into(), spec.description.clone());
+		definition.schema = spec.parameters.clone();
+		let saved = ResolvedBinding {
+			identity,
+			digest: digest(&json!(definition)),
+			definition,
+			origin: BindingOrigin::Explicit,
+			alias: Some("queue_enqueue".into()),
+			narrow: Default::default(),
+			installation: None,
+			provider_contract_digest: None,
+			provider_implementation: None,
+			excluded_reason: None,
+		};
+		let binding: ResolvedBinding = serde_json::from_value(json!(saved)).unwrap();
+		let rendered = bound_specification(&binding, tool.specification());
+		assert_eq!(rendered.parameters, spec.parameters);
+		assert_eq!(digest(&json!(binding.definition)), saved.digest);
+		assert_eq!(binding, saved);
+		if version == "1.0.0" {
+			assert_eq!(rendered.description, spec.description);
+		} else {
+			assert_eq!(rendered.description, tool.specification().description);
+			assert!(rendered.description.contains("final=false"));
+			assert!(rendered.description.contains("host-assigned wave ID"));
+		}
 	}
 }
 
@@ -2020,6 +2467,25 @@ async fn queue_enqueue_accepts_optional_final_default_false(
 	assert_eq!(inputs[0].0, "enqueue-key");
 	assert_eq!(inputs[0].1["operation"], "queue_enqueue");
 	assert_eq!(inputs[0].1["input"], forwarded);
+}
+
+#[rstest]
+#[case::string_final(json!({"queue": "pages", "items": ["p1"], "final": "true"}))]
+#[case::integer_final(json!({"queue": "pages", "items": ["p1"], "final": 1}))]
+#[tokio::test]
+async fn queue_enqueue_rejects_non_boolean_final(fixture: Fixture, #[case] input: Value) {
+	let tool = builtins().remove("queue_enqueue").unwrap();
+	let spec = tool.specification().parameters;
+	assert!(matches!(
+		super::check_call_arguments("queue_enqueue", &spec, &input),
+		Err(Error::Invalid(_))
+	));
+	let ctx = fixture.context();
+	assert!(matches!(
+		invoke_builtin(&tool, &ctx, input, "enqueue-key").await,
+		Err(Error::Invalid(_))
+	));
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 }
 
 #[rstest]
@@ -2115,6 +2581,34 @@ async fn work_return_accepts_optional_request_id(
 	assert_eq!(inputs[0].0, "return-key");
 	assert_eq!(inputs[0].1["operation"], "work_return");
 	assert_eq!(inputs[0].1["input"], forwarded);
+}
+
+#[rstest]
+#[case::empty_request_id(json!({"content": "Reviewed.", "request_id": ""}))]
+#[case::non_string(json!({"content": "Reviewed.", "request_id": 42}))]
+#[tokio::test]
+async fn work_return_rejects_invalid_request_id(fixture: Fixture, #[case] input: Value) {
+	let tool = builtins().remove("work_return").unwrap();
+	let spec = tool.specification().parameters;
+	assert!(matches!(
+		super::check_call_arguments("work_return", &spec, &input),
+		Err(Error::Invalid(_))
+	));
+	let ctx = fixture.context();
+	assert!(matches!(
+		invoke_builtin(&tool, &ctx, input, "return-key").await,
+		Err(Error::Invalid(_) | Error::ToolRefused(_))
+	));
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn ask_description_forbids_outside_ask_into_a_work_queue() {
+	let tool = builtins().remove("ask").unwrap();
+	assert!(
+		tool.description
+			.contains("outside Ask into a Work Queue is forbidden")
+	);
 }
 
 #[rstest]
@@ -2221,6 +2715,27 @@ async fn queue_delivery_decide_validates_wire_contract_and_uses_call_key(
 		invoke_builtin(&tool, &conductor_ctx, input, "decide-cond-key").await,
 		Err(Error::ForbiddenBecause(_))
 	));
+}
+
+#[rstest]
+#[case::negative_version(json!({"delivery_ref": "11111111-1111-4111-8111-111111111111", "expected_version": -1, "decision": "accept"}))]
+#[case::bad_decision(json!({"delivery_ref": "11111111-1111-4111-8111-111111111111", "expected_version": 0, "decision": "approve"}))]
+#[case::bad_reason(json!({"delivery_ref": "11111111-1111-4111-8111-111111111111", "expected_version": 0, "decision": "hold", "reason": "unknown"}))]
+#[case::long_explanation(json!({"delivery_ref": "11111111-1111-4111-8111-111111111111", "expected_version": 0, "decision": "hold", "explanation": "x".repeat(1025)}))]
+#[tokio::test]
+async fn queue_delivery_decide_rejects_invalid_inputs(fixture: Fixture, #[case] input: Value) {
+	let tool = builtins().remove("queue_delivery_decide").unwrap();
+	let spec = tool.specification().parameters;
+	assert!(matches!(
+		super::check_call_arguments("queue_delivery_decide", &spec, &input),
+		Err(Error::Invalid(_))
+	));
+	let ctx = fixture.context();
+	assert!(matches!(
+		invoke_builtin(&tool, &ctx, input, "decide-bad-key").await,
+		Err(Error::Invalid(_))
+	));
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 }
 
 #[rstest]
@@ -2365,6 +2880,88 @@ async fn topology_tools_validate_and_forward_optional_migration(
 
 #[rstest]
 #[tokio::test]
+async fn topology_migration_rejects_invalid_or_approval_fields_and_is_absent_from_task_plan_apply(
+	mut fixture: Fixture,
+) {
+	use aidash_domain::tool::conductor::{ID, VERSION};
+
+	fixture.run.agent_id = ID.into();
+	fixture.run.agent_version = VERSION.into();
+	let ctx = fixture.context();
+
+	for name in ["topology_check", "topology_apply"] {
+		let tool = builtins().remove(name).unwrap();
+		let spec = tool.specification().parameters;
+		for invalid in [
+			json!({"document": "{}", "migration": {"id": "", "reason": "r", "evidence": "e", "mappings": []}}),
+			json!({"document": "{}", "migration": {"id": "m1", "reason": "r", "mappings": []}}),
+			json!({"document": "{}", "migration": {"id": "m1", "reason": "r", "evidence": "e", "mappings": [], "approve_migration": true}}),
+			json!({"document": "{}", "migration": {"id": "m1", "reason": "r", "evidence": "e", "mappings": [{"sources": "piece-1", "destinations": []}]}}),
+		] {
+			assert!(matches!(
+				super::check_call_arguments(name, &spec, &invalid),
+				Err(Error::Invalid(_))
+			));
+			assert!(matches!(
+				invoke_builtin(&tool, &ctx, invalid, "bad-mig").await,
+				Err(Error::Invalid(_))
+			));
+		}
+	}
+
+	let plan_apply = builtins().remove("task_plan_apply").unwrap();
+	let plan_spec = plan_apply.specification().parameters;
+	assert!(plan_apply.schema["properties"].get("migration").is_none());
+	let disallowed = json!({
+		"document": "{}",
+		"migration": {"id": "m1", "reason": "r", "evidence": "e", "mappings": []}
+	});
+	assert!(matches!(
+		super::check_call_arguments("task_plan_apply", &plan_spec, &disallowed),
+		Err(Error::Invalid(_))
+	));
+	assert!(matches!(
+		invoke_builtin(&plan_apply, &ctx, disallowed, "plan-mig").await,
+		Err(Error::Invalid(_))
+	));
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[case("topology_check")]
+#[case("topology_apply")]
+#[tokio::test]
+async fn prior_conductors_reject_migration_while_accepting_legacy_calls(
+	mut fixture: Fixture,
+	#[case] name: &str,
+) {
+	use aidash_domain::tool::conductor::{ASK_VERIFICATION_VERSION, ID, WORK_QUEUE_ITEMS_VERSION};
+
+	fixture.run.agent_id = ID.into();
+	let tool = builtins().remove(name).unwrap();
+	for version in [ASK_VERIFICATION_VERSION, WORK_QUEUE_ITEMS_VERSION] {
+		fixture.run.agent_version = version.into();
+		let ctx = fixture.context();
+		let with_migration = json!({
+			"document": "{}",
+			"migration": {"id": "m1", "reason": "r", "evidence": "e", "mappings": []}
+		});
+		assert!(matches!(
+			invoke_builtin(&tool, &ctx, with_migration, "legacy-mig").await,
+			Err(Error::Invalid(_))
+		));
+		invoke_builtin(&tool, &ctx, json!({"document": "{}"}), "legacy-ok")
+			.await
+			.unwrap();
+	}
+	assert_eq!(
+		*fixture.operations.calls.lock().unwrap(),
+		["conduct", "conduct"]
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn memory_lookup_redacts_failures_and_rechecks_a_loaded_agents_exclusion(
 	mut fixture: Fixture,
 ) {
@@ -2412,6 +3009,20 @@ async fn memory_lookup_redacts_failures_and_rechecks_a_loaded_agents_exclusion(
 		));
 	}
 	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["lookup"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_typed_memory_refusal_keeps_its_reason(fixture: Fixture) {
+	let ctx = fixture.context();
+	let result = invoke_builtin(
+		&builtins()["memory_list"],
+		&ctx,
+		json!({"scope":"tenant","cursor":"stale"}),
+		"stale-cursor",
+	)
+	.await;
+	assert!(matches!(result, Err(Error::ToolRefused(_))), "{result:?}");
 }
 
 #[rstest]
@@ -2468,6 +3079,41 @@ async fn memory_amend_refuses_model_verification_conductor_and_background_duty(
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 }
 
+/// The schema check runs before the tool, so it too names the item and the field (#2190).
+#[rstest]
+fn a_queue_item_the_schema_refuses_names_its_index_and_field() {
+	let spec = builtins()["queue_enqueue"].specification().parameters;
+	let input = json!({"queue":"pages","items":["page-1",{"item_id":"b","instruction":"Read.","priority":1}]});
+
+	let error = super::check_call_arguments("queue_enqueue", &spec, &input)
+		.unwrap_err()
+		.to_string();
+
+	assert!(error.contains("/items/1"), "{error}");
+	assert!(error.contains("priority"), "{error}");
+}
+
+#[test]
+fn a_delegation_the_target_may_hold_is_uncertain_not_refused() {
+	// Arrange
+	let task = uuid::Uuid::from_u128(7);
+	let refused = Error::ToolRefused(
+		aidash_domain::coordination::task::TaskRefusal::DelegationUnrecorded {
+			task: None,
+			words: "not recorded".into(),
+		}
+		.refused(),
+	);
+	// Act
+	let receipt = super::after_remote_effect(task, Err(refused)).unwrap();
+	// Assert
+	assert_eq!(receipt["status"], "uncertain");
+	assert_eq!(
+		receipt["refusal"]["coordination"]["task"]["delegation_unrecorded"]["task"],
+		serde_json::json!(task)
+	);
+}
+
 #[test]
 fn an_unanswered_delegation_is_uncertain_not_refused() {
 	// Arrange
@@ -2479,6 +3125,49 @@ fn an_unanswered_delegation_is_uncertain_not_refused() {
 	let receipt = super::after_remote_effect(task, Err(refused)).unwrap();
 	// Assert
 	assert_eq!(receipt["status"], "uncertain");
+}
+
+#[rstest]
+fn a_refused_delegation_after_task_create_says_the_task_exists() {
+	use aidash_domain::coordination;
+
+	let task = Uuid::new_v4();
+	let refused = Err(Error::ToolRefused(CallRefusal::TaskIdInvalid.refused()));
+
+	let receipt = super::after_kept_step(refused, |words| {
+		coordination::Refusal::TaskCreatedNotDelegated { task, words }
+	})
+	.unwrap();
+
+	assert_eq!(receipt["status"], "refused", "{receipt}");
+	assert_eq!(receipt[aidash_domain::agent_result::PART_COMMITTED], true);
+}
+
+#[rstest]
+fn a_target_refusal_after_task_create_keeps_the_task_and_the_reason() {
+	use aidash_domain::coordination::{self, task::TaskRefusal};
+
+	let task = Uuid::new_v4();
+	let refused = super::after_remote_effect(
+		task,
+		Err(Error::ToolRefused(
+			TaskRefusal::TargetRefused(
+				aidash_domain::federation::execution::Refusal::CatalogApproval,
+			)
+			.refused(),
+		)),
+	);
+
+	let receipt = super::after_kept_step(refused, |words| {
+		coordination::Refusal::TaskCreatedNotDelegated { task, words }
+	})
+	.unwrap();
+
+	assert_eq!(receipt[aidash_domain::agent_result::PART_COMMITTED], true);
+	assert!(
+		receipt.to_string().contains("Catalog Approval"),
+		"{receipt}"
+	);
 }
 
 #[rstest]

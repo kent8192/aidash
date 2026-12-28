@@ -35,6 +35,22 @@ class ControlImageTest(unittest.TestCase):
         self.assertIn('expected only x86_64/gvisor.tar.bz2', self.check('amd64', self.image('aarch64'))[0])
         self.assertIn('differs from the pin', self.check('amd64', self.image('x86_64', b'other'))[0])
 
+    def test_a_missing_or_foreign_binary_fails(self):
+        root = self.image('x86_64')
+        (root / 'opt/aidash/aidash-runner').write_text('#!/bin/sh\n')
+        (root / 'opt/aidash/aidash-node-guard').unlink()
+        self.assertEqual(self.check('amd64', root), [
+            'amd64: /opt/aidash/aidash-node-guard is not a x86_64 ELF binary',
+            'amd64: /opt/aidash/aidash-runner is not a x86_64 ELF binary',
+        ])
+        self.assertEqual(len([e for e in self.check('arm64', self.image('x86_64')) if 'aarch64 ELF' in e]), 2)
+
+    def test_another_python_module_fails(self):
+        root = self.image('x86_64')
+        (root / 'opt/aidash/control.py').write_text('import json\n')
+        self.assertEqual(self.check('amd64', root), [
+            "amd64: expected only the Python modules ['workload_enrol'], found ['control', 'workload_enrol']"])
+
     def test_a_lazy_import_of_an_unshipped_runner_module_fails(self):
         source = 'def start():\n    from journal_client import send\n'
         self.assertEqual(self.check('amd64', self.image('x86_64', module=source)),

@@ -158,6 +158,29 @@ async fn request_planning_splits_only_under_provider_capacity_and_preserves_all_
 			.is_err()
 	);
 }
+#[tokio::test]
+async fn requests_exceed_legacy_size_and_question_caps_without_truncation() {
+	let client = provider("https://example.test", None);
+	let state = json!({"goal":"x".repeat(1_100_000)});
+	let questions = questions(1100);
+	let plan = client.plan(0, &state, &questions).unwrap();
+	assert_eq!(plan.len(), 1);
+	assert!(plan[0].body.len() > 1_048_576);
+	assert_eq!(plan[0].questions.len(), 1100);
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| client.prepare(outside, 0, &plan[0], Uuid::now_v7()).await,
+	))
+	.await
+	.unwrap();
+	let payload: Value = serde_json::from_slice(&plan[0].body).unwrap();
+	assert_eq!(payload["state"], state);
+	assert!(
+		!String::from_utf8(plan[0].body.clone())
+			.unwrap()
+			.contains("fixture-secret")
+	);
+}
 #[test]
 fn responses_require_exact_models_question_coverage_types_and_probabilities() {
 	let questions = questions(1);
@@ -463,6 +486,124 @@ async fn redirects_and_failures_do_not_create_unreserved_requests() {
 	assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn successful_http_with_invalid_answers_is_a_contract_violation() {
+	for body in [
+		json!({"model":"typesafe/jev-1.13","answers":{}}),
+		json!({"model":"typesafe/jev-1.14","answers":{"q0":{"noul":0.5}}}),
+	] {
+		let router = Router::new().route(
+			"/systemone",
+			post(move || {
+				let body = body.clone();
+				async move { Json(body) }
+			}),
+		);
+		let (endpoint, _server) = server(router).await;
+		let client = provider(&endpoint, None);
+		let request = client.plan(0, &json!({}), &questions(1)).unwrap().remove(0);
+		assert!(matches!(
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					let prepared = client.prepare(outside, 0, &request, Uuid::now_v7()).await?;
+					prepared.dispatch(outside).await
+				}
+			))
+			.await,
+			Err(DispatchError::InvalidAnswers)
+		));
+	}
+}
+#[tokio::test]
+async fn prepared_body_cannot_change_the_model_or_question_map() {
+	let client = provider("https://example.test", None);
+	let mut request = client.plan(0, &json!({}), &questions(1)).unwrap().remove(0);
+	let mut body: Value = serde_json::from_slice(&request.body).unwrap();
+	body["model"] = "jev-latest".into();
+	request.body = serde_json::to_vec(&body).unwrap();
+	assert!(
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| client.prepare(outside, 0, &request, Uuid::now_v7()).await
+		))
+		.await
+		.is_err()
+	);
+}
+#[test]
+fn answered_responses_report_the_served_model_and_numeric_usage_for_the_attempt_trace() {
+	let questions = questions(1);
+	let answers = json!({"q0":{"type":"noul","noul":0.5}});
+	let answered = validate_response(
+		&jev(),
+		&questions,
+		&serde_json::to_vec(&json!({
+			"model":"typesafe/jev-1.13-20260917","answers":answers,
+			"usage":{"input_tokens":12,"cost":0.000002}
+		}))
+		.unwrap(),
+	)
+	.unwrap();
+	assert_eq!(
+		(
+			answered.served.as_str(),
+			answered.input_tokens,
+			answered.cost_usd
+		),
+		("typesafe/jev-1.13-20260917", Some(12), Some(0.000002))
+	);
+	// Malformed or missing usage never rejects otherwise valid answers.
+	for usage in [
+		json!(null),
+		json!("free"),
+		json!({"input_tokens":"12","cost":[]}),
+	] {
+		let answered = validate_response(
+			&jev(),
+			&questions,
+			&serde_json::to_vec(
+				&json!({"model":"typesafe/jev-1.13","answers":answers,"usage":usage}),
+			)
+			.unwrap(),
+		)
+		.unwrap();
+		assert_eq!((answered.input_tokens, answered.cost_usd), (None, None));
+	}
+}
+
+#[test]
+fn the_byte_budget_keeps_requests_in_the_mode_their_state_allows() {
+	let route = jev();
+	let capacity = ByteBudget;
+	let questions = Questions::new();
+	let state = |bytes: usize| json!("s".repeat(bytes - 2));
+	let small = state(1_000);
+	assert!(
+		capacity
+			.fits(&route, &small, &questions, &[0; 32_000])
+			.unwrap()
+	);
+	assert!(
+		!capacity
+			.fits(&route, &small, &questions, &[0; 32_001])
+			.unwrap()
+	);
+	// A state beyond the default mode travels in the long-context mode.
+	let large = state(30_000);
+	assert!(
+		capacity
+			.fits(&route, &large, &questions, &[0; 40_000])
+			.unwrap()
+	);
+	let too_large = state(560_001);
+	assert!(
+		!capacity
+			.fits(&route, &too_large, &questions, &[0; 1])
+			.unwrap()
+	);
+}
+
 fn clef() -> DeciderRoute {
 	DeciderRoute {
 		provider_contract: DECISIONS.into(),
@@ -594,6 +735,21 @@ async fn refusals_are_told_apart_from_a_route_being_unavailable() {
 			other => panic!("{code}: {other:?}"),
 		}
 	}
+}
+#[test]
+fn the_decisions_api_is_the_alpha_endpoint_beside_the_v1_base() {
+	assert_eq!(
+		route_url("https://openrouter.ai/api/v1/", DECISIONS).unwrap(),
+		"https://openrouter.ai/api/alpha/decisions"
+	);
+	assert_eq!(
+		route_url("https://broker.example/api/v1", PROVIDER).unwrap(),
+		"https://broker.example/api/v1/systemone"
+	);
+	assert!(route_url("https://openrouter.ai/api", DECISIONS).is_err());
+	assert!(named_host(&["primeintellect".into()], "PrimeIntellect"));
+	assert!(!named_host(&["deepinfra".into()], ""));
+	assert!(!named_host(&["deepinfra".into()], "Cloudflare"));
 }
 
 /// The built-in approval Decider's requests, from the state a pending call

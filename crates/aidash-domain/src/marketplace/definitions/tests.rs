@@ -44,6 +44,47 @@ fn frozen_manifest_rejects_content_tampering_and_kind_mismatch() {
 	wrong_kind.kind = "agent".into();
 	assert!(matches!(manifest(&wrong_kind), Err(Error::Conflict(_))));
 }
+#[rstest]
+fn content_identity_excludes_local_alias_and_installation_projection() {
+	let original = entry();
+	let mut local = original.clone();
+	local.id = "alias".into();
+	local.version = "2.0.0".into();
+	local.installation = Some(crate::registry::Projection {
+		contract: 1,
+		tenant: "tenant".into(),
+		installation: "installed".into(),
+		revision: 1,
+	});
+	assert_eq!(content(&original), content(&local));
+	local.config["transport"]["node_id"] = json!("other");
+	assert_ne!(content(&original), content(&local));
+}
+#[rstest]
+fn executable_reference_rewrite_preserves_other_configuration() {
+	let mut entity = entry();
+	let original_node = entity.config["transport"]["node_id"].clone();
+	rewrite(
+		&mut entity,
+		&[DependencyBinding {
+			source: EntityRef {
+				id: "agent".into(),
+				version: "1.0.0".into(),
+			},
+			target: EntityRef {
+				id: "installed-agent".into(),
+				version: "4.0.0".into(),
+			},
+		}],
+		"aidash://local",
+	)
+	.unwrap();
+	assert_eq!(
+		entity.config["transport"]["agent"],
+		json!({"id":"installed-agent","version":"4.0.0"})
+	);
+	assert_eq!(entity.config["transport"]["node_id"], original_node);
+}
 
 #[test]
 fn bundle_substitutions_requalify_only_verified_members_to_the_receiving_node() {

@@ -71,7 +71,7 @@ pub fn read_chunk(state: &Path, mut offset: u64, size: u64) -> Result<()> {
 	);
 	Ok(())
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 pub fn event(active: &[(String, String)], changes: Option<Value>) -> Value {
 	let mut ops = active.iter().map(|v| &v.0).collect::<Vec<_>>();
 	ops.sort();
@@ -95,7 +95,7 @@ pub fn event(active: &[(String, String)], changes: Option<Value>) -> Value {
 	}
 	result
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 pub fn log(state: &Path, mut row: Value) -> Result<()> {
 	row["recorded_at"] = json!(now());
 	row["pod_uid"] = json!(env::var("AIDASH_POD_UID").ok());
@@ -142,4 +142,26 @@ pub fn log(state: &Path, mut row: Value) -> Result<()> {
 		}
 		r => r,
 	}
+}
+#[test]
+fn attribution_and_gap() -> Result<()> {
+	let state = tempfile::tempdir()?;
+	let active = [("op".into(), "run".into())];
+	log(
+		state.path(),
+		event(
+			&active,
+			Some(json!({"added":["etc/new"],"modified":[],"removed":[]})),
+		),
+	)?;
+	log(state.path(), event(&active, None))?;
+	let rows = fs::read_to_string(state.path().join("changes.jsonl"))?
+		.lines()
+		.map(serde_json::from_str::<Value>)
+		.collect::<serde_json::Result<Vec<_>>>()?;
+	assert_eq!(rows[0]["run_id"], "run");
+	assert_eq!(rows[0]["changes"]["added"][0], "etc/new");
+	assert_eq!(rows[1]["gap"], "inotify overflow");
+	assert_eq!(rows[1]["operation_ids"], json!(["op"]));
+	Ok(())
 }

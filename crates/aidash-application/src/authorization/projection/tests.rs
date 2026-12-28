@@ -293,6 +293,20 @@ async fn hidden_tasks_advance_offsets_until_five_hundred_visible_rows(mut scope:
 }
 #[rstest]
 #[tokio::test]
+async fn an_entire_hidden_task_page_does_not_hide_later_visible_rows(mut scope: Scope) {
+	scope.tasks = (0..501).map(|id| task(id, id == 500)).collect();
+	let page = task_page(&mut scope, &[Uuid::from_u128(1)], 0)
+		.await
+		.unwrap();
+	assert_eq!(
+		page.tasks.iter().map(|t| t.id).collect::<Vec<_>>(),
+		vec![Uuid::from_u128(500)]
+	);
+	assert_eq!(page.next_offset, None);
+	assert_eq!(scope.task_offsets, vec![0, 500]);
+}
+#[rstest]
+#[tokio::test]
 async fn latest_events_are_disclosed_oldest_first_after_hidden_rows(mut scope: Scope) {
 	scope.events = (1..=500).rev().map(|seq| event(seq, seq <= 250)).collect();
 	let rows = latest_visible_events(&mut scope, &[Uuid::from_u128(1)], true)
@@ -311,6 +325,16 @@ async fn latest_events_are_disclosed_oldest_first_after_hidden_rows(mut scope: S
 			(201, 100, true)
 		]
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn one_event_scan_shares_its_run_verdicts_across_pages(mut scope: Scope) {
+	scope.events = (1..=500).rev().map(|seq| event(seq, seq <= 250)).collect();
+	latest_visible_events(&mut scope, &[Uuid::from_u128(1)], true)
+		.await
+		.unwrap();
+	assert_eq!(scope.event_pages.len(), 4);
+	assert_eq!(scope.verdicts_seen, (0..350).collect::<Vec<_>>());
 }
 #[rstest]
 #[tokio::test]
@@ -378,6 +402,28 @@ async fn latest_messages_cross_hidden_full_pages_and_keep_oldest_first_output(mu
 		(150..250).rev().map(Uuid::from_u128).collect::<Vec<_>>()
 	);
 	assert_eq!(scope.message_offsets, vec![0, 100, 200]);
+}
+#[rstest]
+#[case::empty(0)]
+#[case::short(99)]
+#[case::full(100)]
+#[case::hidden_tail(201)]
+#[tokio::test]
+async fn hidden_message_rows_are_scanned_until_repository_exhaustion(
+	mut scope: Scope,
+	#[case] count: usize,
+) {
+	scope.messages = (0..count).map(|id| message(id, false)).collect();
+	let (messages, _) = latest_visible_messages_counted(&mut scope, Uuid::from_u128(1))
+		.await
+		.unwrap();
+	assert!(messages.is_empty());
+	assert_eq!(
+		scope.message_offsets,
+		(0..=count / 100)
+			.map(|page| (page * 100) as u64)
+			.collect::<Vec<_>>()
+	);
 }
 #[rstest]
 #[tokio::test]
@@ -489,6 +535,31 @@ async fn fitted_observation_tracks_only_the_selected_page_from_each_collection(m
 			.collect::<Vec<_>>(),
 		vec![Uuid::from_u128(4), Uuid::from_u128(3)]
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn an_unfittable_observation_does_not_publish_discarded_membership(mut scope: Scope) {
+	scope.tasks = vec![task(1, true)];
+	assert!(
+		observation_fitted(&mut scope, Uuid::from_u128(1), 0, 2, |_, _| Ok(false))
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert!(scope.tracked.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn fitting_failure_preserves_the_opaque_error_without_tracking(mut scope: Scope) {
+	let Error::Port(error) = observation_fitted(&mut scope, Uuid::from_u128(1), 0, 2, |_, _| {
+		Err(Error::Port(Box::new(std::io::Error::other("fit"))))
+	})
+	.await
+	.unwrap_err() else {
+		panic!("expected opaque error");
+	};
+	assert!(error.is::<std::io::Error>());
+	assert!(scope.tracked.is_empty());
 }
 #[rstest]
 #[case::ownership("thread")]
@@ -616,6 +687,19 @@ async fn three_unconfirmed_tasks_and_five_refusals_report_three(mut scope: Scope
 			thread_id: Uuid::from_u128(1),
 			count: 3,
 		}]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn a_page_with_nothing_left_out_says_so_with_an_empty_list(mut scope: Scope) {
+	scope.tasks = (0..4).map(|id| task(id, true)).collect();
+	let page = task_page(&mut scope, &[Uuid::from_u128(1)], 0)
+		.await
+		.unwrap();
+	assert!(page.unconfirmed.is_empty());
+	assert_eq!(
+		serde_json::to_value(&page).unwrap()["unconfirmed"],
+		json!([])
 	);
 }
 #[rstest]

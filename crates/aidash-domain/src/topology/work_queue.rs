@@ -2477,8 +2477,8 @@ mod tests {
 	use crate::settlement::{
 		AttemptEnd, AttemptId, CheckFinding, DeliverableBinding, DeliverableId, GateOperator,
 		GateOperatorKind, NonEmptyReason, PilotDelivery, PilotEndpoints, PilotGateConfig,
-		PilotInterventionReason, PilotVerificationOutcome, Sha256Digest, UnverifiableReason,
-		VerificationAuthority,
+		PilotGateStatus, PilotInterventionReason, PilotVerificationOutcome, Sha256Digest,
+		UnverifiableReason, VerificationAuthority,
 	};
 
 	fn spec(id: &str) -> QueueItemSpec {
@@ -2519,6 +2519,47 @@ mod tests {
 				.as_deref(),
 			Some("Judgment Hold")
 		);
+	}
+
+	#[test]
+	fn corrective_wait_releases_its_slot_without_completing_the_wave() {
+		let mut queue = WorkQueueState::new("review", Some(1));
+		let (wave, _) = queue
+			.enqueue_wave("reviewer", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		assert_eq!(queue.next_dispatch_batch(admit(t(0))), ["a"]);
+		let item = queue.items.get_mut("a").unwrap();
+		item.status = QueueItemStatus::Pending;
+		item.awaiting_correction = true;
+		let mut restored: WorkQueueState =
+			serde_json::from_value(serde_json::to_value(&queue).unwrap()).unwrap();
+		assert_eq!(restored.running_count(), 0);
+		assert_eq!(restored.runnable_count(), 1);
+		assert_eq!(restored.next_dispatch_batch(admit(t(1))), ["b"]);
+		restored.record_success("b", Some("verified".into()), None);
+		assert!(!restored.wave_complete(&wave));
+		assert!(restored.next_dispatch_batch(admit(t(2))).is_empty());
+		restored.items.get_mut("a").unwrap().awaiting_correction = false;
+		assert_eq!(restored.next_dispatch_batch(admit(t(3))), ["a"]);
+	}
+
+	#[test]
+	fn enqueued_items_remember_the_task_whose_layer_they_start_from() {
+		// Arrange
+		let mut q = WorkQueueState::new("issue-deep-dive", None);
+		let (_, added) = q
+			.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		let (_, sourced) = q.enqueue_wave("worker", None, vec![spec("c")]).unwrap();
+		let hub = uuid::Uuid::new_v4();
+		// Act
+		q.set_source_task(&sourced, hub);
+		// Assert
+		assert_eq!(q.items["c"].source_task_id, Some(hub));
+		assert!(added.iter().all(|id| q.items[id].source_task_id.is_none()));
+		let saved = serde_json::to_value(&q).unwrap();
+		let restored: WorkQueueState = serde_json::from_value(saved).unwrap();
+		assert_eq!(restored.items["c"].source_task_id, Some(hub));
 	}
 
 	#[test]
@@ -2585,6 +2626,38 @@ mod tests {
 	}
 
 	#[test]
+	fn scaler_starts_at_four_and_clamps_to_the_cap() {
+		assert_eq!(AimdScaler::from_limit(None).effective_limit(), 4);
+		assert_eq!(AimdScaler::from_limit(Some(2)).effective_limit(), 2);
+		assert_eq!(AimdScaler::from_limit(Some(100)).effective_limit(), 4);
+		assert_eq!(AimdScaler::from_limit(None).ssthresh, None);
+		let mut scaler = AimdScaler::from_limit(None);
+		scaler.set_max_concurrency(Some(1));
+		assert_eq!(scaler.effective_limit(), 1);
+	}
+
+	#[test]
+	fn scaler_doubles_once_per_evaluation_however_many_responses_arrive() {
+		let mut scaler = AimdScaler::from_limit(None);
+		let change = scaler.evaluate(full(100), t(0));
+		assert_eq!(
+			change,
+			ScalingChange::Increased {
+				from: 4,
+				to: 8,
+				slow_start: true
+			}
+		);
+		assert_eq!(scaler.current_limit, 8);
+		// Excess responses are dropped, not carried into the next round.
+		assert_eq!(scaler.responses_in_round, 0);
+		scaler.evaluate(full(3), t(1));
+		assert_eq!(scaler.current_limit, 8);
+		scaler.evaluate(full(5), t(2));
+		assert_eq!(scaler.current_limit, 16);
+	}
+
+	#[test]
 	fn scaler_grows_by_one_after_the_first_congestion() {
 		let mut scaler = AimdScaler::from_limit(None);
 		scaler.evaluate(full(4), t(0));
@@ -2634,6 +2707,125 @@ mod tests {
 	}
 
 	#[test]
+	fn dispatch_is_held_until_retry_after_even_inside_the_holdoff() {
+		let mut q = WorkQueueState::new("q", None);
+		// Four runnable items keep the start at 4, so one Throttle halves it to 2.
+		q.enqueue_wave(
+			"worker",
+			None,
+			vec![spec("a"), spec("b"), spec("c"), spec("d")],
+		)
+		.unwrap();
+		q.evaluate(congested(Some(t(120))), t(0));
+		assert!(q.next_dispatch_batch(admit(t(119))).is_empty());
+		assert_eq!(q.next_dispatch_batch(admit(t(120))).len(), 2);
+		// A second signal inside the holdoff still extends the dispatch hold.
+		q.evaluate(congested(Some(t(300))), t(10));
+		assert_eq!(q.scaler.dispatch_hold_until, Some(t(300)));
+		assert_eq!(q.scaler.current_limit, 2);
+	}
+
+	#[test]
+	fn scaler_does_not_grow_while_the_window_is_not_full() {
+		let mut scaler = AimdScaler::from_limit(None);
+		let quiet = ScalingSignals {
+			responses: 50,
+			congestion: None,
+			window_full: false,
+		};
+		for i in 0..5 {
+			assert_eq!(scaler.evaluate(quiet, t(i * 100)), ScalingChange::Unchanged);
+		}
+		assert_eq!(scaler.current_limit, 4);
+		assert_eq!(scaler.responses_in_round, 0);
+		let mut q = WorkQueueState::new("q", None);
+		q.enqueue_wave(
+			"worker",
+			None,
+			(0..6).map(|i| spec(&format!("i{i}"))).collect(),
+		)
+		.unwrap();
+		assert!(!q.window_full());
+		q.next_dispatch_batch(admit(t(0)));
+		assert!(q.window_full());
+	}
+
+	#[test]
+	fn a_missed_evaluation_gap_is_not_a_quiet_round() {
+		// Arrange: a round opened at t(0); passes failed until t(1260).
+		let gap = chrono::Duration::seconds(15);
+		let mut scaler = AimdScaler::from_limit(None);
+		scaler.evaluate(full(0), t(0));
+		// Act
+		scaler.restart_round_after_gap(Some(t(5)), gap, t(1260));
+		let change = scaler.evaluate(full(0), t(1260));
+		// Assert
+		assert_eq!(change, ScalingChange::Unchanged);
+		assert_eq!(scaler.current_limit, 4);
+		// An observed quiet round after the restart still grows.
+		scaler.restart_round_after_gap(Some(t(1315)), gap, t(1320));
+		scaler.evaluate(full(0), t(1320));
+		assert_eq!(scaler.current_limit, 8);
+	}
+
+	#[test]
+	fn a_short_gap_keeps_the_round_and_congestion_after_a_gap_still_halves() {
+		// Arrange
+		let gap = chrono::Duration::seconds(15);
+		let mut scaler = AimdScaler::from_limit(None);
+		scaler.evaluate(full(0), t(0));
+		// Act / Assert: within the gap the round is kept and grows.
+		scaler.restart_round_after_gap(Some(t(55)), gap, t(60));
+		scaler.evaluate(full(0), t(60));
+		assert_eq!(scaler.current_limit, 8);
+		// Congestion after a long gap still halves.
+		scaler.restart_round_after_gap(Some(t(60)), gap, t(1000));
+		let change = scaler.evaluate(congested(None), t(1000));
+		assert_eq!(
+			change,
+			ScalingChange::Decreased {
+				from: 8,
+				to: 4,
+				kind: CongestionKind::Throttle
+			}
+		);
+		assert_eq!(scaler.current_limit, 4);
+	}
+
+	#[test]
+	fn a_quiet_full_round_completes_after_sixty_seconds() {
+		let mut scaler = AimdScaler::from_limit(None);
+		scaler.evaluate(full(1), t(0));
+		assert_eq!(scaler.current_limit, 4);
+		scaler.evaluate(full(0), t(59));
+		assert_eq!(scaler.current_limit, 4);
+		scaler.evaluate(full(0), t(60));
+		assert_eq!(scaler.current_limit, 8);
+	}
+
+	#[test]
+	fn growth_never_passes_the_persons_cap() {
+		let mut scaler = AimdScaler::from_limit(Some(6));
+		scaler.evaluate(full(4), t(0));
+		assert_eq!(scaler.current_limit, 6);
+		scaler.evaluate(full(6), t(1));
+		assert_eq!(scaler.current_limit, 6);
+	}
+
+	#[test]
+	fn capacity_wait_and_budget_refusal_block_dispatch() {
+		let mut q = WorkQueueState::new("q", None);
+		q.enqueue_wave("worker", None, vec![spec("a")]).unwrap();
+		let mut admission = admit(t(0));
+		admission.capacity_waiting = true;
+		assert!(q.next_dispatch_batch(admission).is_empty());
+		admission.capacity_waiting = false;
+		admission.budget_refused = true;
+		assert!(q.next_dispatch_batch(admission).is_empty());
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), vec!["a"]);
+	}
+
+	#[test]
 	fn a_capacity_return_requeues_without_a_retry_or_a_circuit_break() {
 		let mut q = WorkQueueState::new("q", None);
 		q.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
@@ -2660,6 +2852,63 @@ mod tests {
 			assert_eq!(q.items["a"].attempts, 1);
 		}
 		assert_eq!(q.items["b"].status, QueueItemStatus::Running);
+	}
+
+	#[test]
+	fn item_outcomes_leave_the_concurrency_limit_alone() {
+		let mut q = WorkQueueState::new("q", None);
+		q.enqueue_wave(
+			"worker",
+			None,
+			(0..4).map(|i| spec(&format!("i{i}"))).collect(),
+		)
+		.unwrap();
+		let batch = q.next_dispatch_batch(admit(t(0)));
+		assert_eq!(batch.len(), 4);
+		q.record_success("i0", None, None);
+		q.record_success("i1", None, None);
+		q.record_transient_failure("i2", "429".into());
+		assert_eq!(q.scaler.current_limit, 4);
+		assert_eq!(q.items["i2"].status, QueueItemStatus::Pending);
+		assert_eq!(q.circuit_breaker.successes, 2);
+	}
+
+	#[test]
+	fn identical_wave_names_do_not_merge_submissions_after_restore() {
+		let mut q = WorkQueueState::new("ocr", None);
+		let entries = BTreeSet::from(["left".to_string(), "right".to_string()]);
+		let name = Some("proof".to_string());
+		let (first, _) = q
+			.enqueue_entries(entries.clone(), name.clone(), vec![spec("p1")])
+			.unwrap();
+		let (second, _) = q
+			.enqueue_entries(entries.clone(), name, vec![spec("p2")])
+			.unwrap();
+		let mut restored: WorkQueueState =
+			serde_json::from_value(serde_json::to_value(q).unwrap()).unwrap();
+		restored.next_dispatch_batch(admit(t(0)));
+		restored.record_success("p2", Some("second page".into()), None);
+		assert!(restored.wave_complete(&second));
+		assert!(!restored.wave_complete(&first));
+		assert_eq!(restored.items["p2"].entries, entries);
+		let result = restored.manifest(&second);
+		assert_eq!(result.total, 1);
+		assert_eq!(result.items[0].item_id, "p2");
+		assert_eq!(result.items[0].wave_name.as_deref(), Some("proof"));
+	}
+
+	#[test]
+	fn duplicate_in_batch_does_not_consume_the_first_submission() {
+		let mut q = WorkQueueState::new("ocr", None);
+		assert!(
+			q.enqueue_wave("reader", None, vec![spec("p1"), spec("p1")])
+				.is_err()
+		);
+		assert_eq!(q.summary().total, 0);
+		assert!(q.current_wave.is_none());
+		q.enqueue_wave("reader", None, vec![spec("p1"), spec("p2")])
+			.unwrap();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))).len(), 2);
 	}
 
 	#[test]
@@ -2828,6 +3077,43 @@ mod tests {
 	}
 
 	#[test]
+	fn a_success_makes_earlier_initial_failures_final() {
+		let mut q = WorkQueueState::new("pages", None);
+		q.enqueue_wave(
+			"reader",
+			None,
+			vec![spec("p-01"), spec("p-02"), spec("p-03")],
+		)
+		.unwrap();
+		fail(&mut q, "p-01");
+		q.items.get_mut("p-02").unwrap().status = QueueItemStatus::Running;
+		q.record_success("p-02", None, None);
+		assert!(!q.held("p-01"));
+		assert_eq!(q.items["p-01"].status, QueueItemStatus::Failed);
+		fail(&mut q, "p-03");
+		assert!(q.held_items().is_empty());
+	}
+
+	#[test]
+	fn closing_a_held_queue_makes_its_failures_final() {
+		let mut q = held_queue();
+		let wave = q.current_wave.clone().unwrap();
+		q.close("Closed by a person");
+		assert!(q.wave_complete(&wave));
+		let manifest = q.manifest(&wave);
+		assert_eq!((manifest.failed, manifest.cancelled), (5, 3));
+		// The manifest still reports the hold; the queue no longer shows one.
+		assert!(manifest.circuit_broken);
+		let summary = q.summary();
+		assert!(!summary.circuit_broken);
+		assert!(summary.breaker_hold.is_none());
+		assert_eq!(
+			q.resume_breaker(BreakerResumer::Person),
+			Err(ResumeRefusal::NotHeld)
+		);
+	}
+
+	#[test]
 	fn acp_sign_in_coalesces_and_allowance_parks_without_tripping_breaker() {
 		let mut q = WorkQueueState::new("slide-sections", None);
 		let items = (1..=6).map(|i| spec(&format!("ch-{i:02}"))).collect();
@@ -2900,6 +3186,16 @@ mod tests {
 		assert!(q.next_dispatch_batch(admit(t(0))).is_empty());
 		assert_eq!(q.runnable_count(), 0);
 		assert!(q.enqueue_wave("worker", None, vec![spec("ch-04")]).is_err());
+	}
+	#[test]
+	fn the_start_is_lowered_to_the_runnable_count_of_the_first_wave() {
+		let mut q = WorkQueueState::new("q", None);
+		q.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		assert_eq!(q.scaler.effective_limit(), 2);
+		q.enqueue_wave("worker", None, vec![spec("c"), spec("d"), spec("e")])
+			.unwrap();
+		assert_eq!(q.scaler.effective_limit(), 2, "only the start is lowered");
 	}
 
 	#[test]
@@ -3053,6 +3349,77 @@ mod tests {
 	}
 
 	#[test]
+	fn sign_in_and_scoped_outage_holds_never_cross_reset_items() {
+		let mut q = WorkQueueState::new("acp", Some(3));
+		q.enqueue_wave("worker", None, vec![spec("a"), spec("b"), spec("c")])
+			.unwrap();
+		q.next_dispatch_batch(admit(t(0)));
+		let alice = AcpProfileKey {
+			requester: "alice".into(),
+			harness: "claude_code".into(),
+		};
+		let bob = AcpProfileKey {
+			requester: "bob".into(),
+			harness: "codex".into(),
+		};
+		let h_sign_in = uuid::Uuid::from_u128(501);
+		assert!(q.open_profile_hold(
+			ProfileHoldRecord {
+				hold_id: h_sign_in,
+				profile: ext_profile("alice", crate::external_agent::Harness::ClaudeCode),
+				kind: ProfileHoldKind::SignIn,
+				hold_generation: 1,
+				credential_generation: 0,
+				reason: "sign-in needed".into(),
+				resets_at: None,
+				expired: false,
+			},
+			Some("a"),
+		));
+		q.record_acp_allowance_exhausted("b", &alice, None, "alice quota".into());
+		let alice_gen = q.outage_hold.as_ref().unwrap().generation;
+		q.record_acp_allowance_exhausted("c", &bob, None, "bob quota".into());
+		let bob_gen = q.outage_hold.as_ref().unwrap().generation;
+		assert_ne!(alice_gen, bob_gen);
+
+		// Releasing sign-in only resets item a, leaving allowance-exhausted b and c intact.
+		let sign_in_release = q.resolve_profile_hold(
+			h_sign_in,
+			1,
+			&ProfileHoldResolution::Released {
+				credential_generation: 1,
+			},
+		);
+		assert!(sign_in_release.applied);
+		assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
+		assert_eq!(q.items["b"].status, QueueItemStatus::WaitingOutage);
+		assert_eq!(q.items["c"].status, QueueItemStatus::WaitingOutage);
+
+		// Wrong scope/generation fails without resetting b or c.
+		assert!(
+			q.resume_after_outage_scoped(
+				"acp:alice:claude_code",
+				"b",
+				1,
+				bob_gen,
+				OutageContinuation::Reset,
+			)
+			.is_err()
+		);
+		q.resume_after_outage_scoped(
+			"acp:alice:claude_code",
+			"b",
+			1,
+			alice_gen,
+			OutageContinuation::Reset,
+		)
+		.unwrap();
+		assert_eq!(q.items["b"].status, QueueItemStatus::Pending);
+		assert_eq!(q.items["c"].status, QueueItemStatus::WaitingOutage);
+		assert!(q.outage_hold.is_some());
+	}
+
+	#[test]
 	fn reopening_same_attempt_outage_while_sibling_held_mints_new_generation() {
 		let mut q = WorkQueueState::new("q", Some(2));
 		q.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
@@ -3163,11 +3530,230 @@ mod tests {
 		assert_eq!(q.next_runnable(|_| false, t(1)), Some("a"));
 	}
 
+	#[test]
+	fn superseding_intervention_updates_already_parked_item_without_reallocating_slot() {
+		let mut q = WorkQueueState::new("q", Some(1));
+		q.enqueue_wave("worker", None, vec![spec("a")]).unwrap();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), ["a"]);
+		let first_id = uuid::Uuid::new_v4();
+		let second_id = uuid::Uuid::new_v4();
+		let safe = SlotParkingSafety {
+			attempt_uniquely_identified: true,
+			writer_fenced: true,
+			side_effects_settled_or_fenced: true,
+			cannot_double_count: true,
+		};
+		assert!(
+			q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::ContextUnreducible,
+				first_id,
+				1,
+				"first".into(),
+				safe,
+			)
+			.unwrap()
+		);
+		assert!(q.items["a"].slot_parked);
+		assert_eq!(q.running_count(), 0);
+
+		let unsafe_safety = SlotParkingSafety {
+			attempt_uniquely_identified: true,
+			writer_fenced: false,
+			side_effects_settled_or_fenced: false,
+			cannot_double_count: false,
+		};
+		// A superseding Intervention (e.g. Safety Stop) on the already-parked item
+		// updates its identity without reallocating the slot or tripping resume.
+		assert!(
+			q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::SafetyStop,
+				second_id,
+				2,
+				"safety stop".into(),
+				unsafe_safety,
+			)
+			.unwrap()
+		);
+		assert!(q.items["a"].slot_parked);
+		assert!(!q.items["a"].resume_authorized);
+		assert_eq!(q.items["a"].parked_intervention_id, Some(second_id));
+		assert_eq!(q.items["a"].parked_intervention_generation, Some(2));
+		assert_eq!(q.running_count(), 0);
+
+		// Old superseded Intervention cannot authorize resume; new one can.
+		assert_eq!(
+			q.authorize_parked_resume("a", first_id, 1),
+			Err("stale_holder")
+		);
+		q.authorize_parked_resume("a", second_id, 2).unwrap();
+		assert!(q.items["a"].resume_authorized);
+		// Duplicate open of the same already-parked Intervention preserves resume_authorized.
+		assert!(
+			q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::SafetyStop,
+				second_id,
+				2,
+				"safety stop".into(),
+				unsafe_safety,
+			)
+			.unwrap()
+		);
+		assert!(q.items["a"].resume_authorized);
+	}
+
+	#[test]
+	fn reevaluating_same_intervention_parks_once_safe_without_double_counting() {
+		let mut q = WorkQueueState::new("q", Some(1));
+		q.enqueue_wave("worker", None, vec![spec("a")]).unwrap();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), ["a"]);
+		let id = uuid::Uuid::new_v4();
+		let unsafe_safety = SlotParkingSafety {
+			attempt_uniquely_identified: true,
+			writer_fenced: false,
+			side_effects_settled_or_fenced: true,
+			cannot_double_count: true,
+		};
+		let safe_safety = SlotParkingSafety {
+			attempt_uniquely_identified: true,
+			writer_fenced: true,
+			side_effects_settled_or_fenced: true,
+			cannot_double_count: true,
+		};
+		assert!(
+			!q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::ContextUnreducible,
+				id,
+				1,
+				"paused".into(),
+				unsafe_safety,
+			)
+			.unwrap()
+		);
+		assert_eq!(q.intervention_hold.consecutive_system_interventions, 1);
+		assert!(!q.items["a"].slot_parked);
+
+		// Reevaluating the same Intervention once safe returns the slot without double-counting.
+		assert!(
+			q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::ContextUnreducible,
+				id,
+				1,
+				"paused".into(),
+				safe_safety,
+			)
+			.unwrap()
+		);
+		assert_eq!(q.intervention_hold.consecutive_system_interventions, 1);
+		assert!(q.items["a"].slot_parked);
+		assert_eq!(q.running_count(), 0);
+	}
+
 	fn ext_profile(
 		subject: &str,
 		harness: crate::external_agent::Harness,
 	) -> crate::external_agent::AcpProfileKey {
 		crate::external_agent::AcpProfileKey::new("tenant-a", subject, harness).unwrap()
+	}
+
+	#[test]
+	fn profile_holds_round_trip_in_json_and_isolate_profiles_and_kinds() {
+		let mut q = WorkQueueState::new("q", Some(4));
+		q.enqueue_wave(
+			"worker",
+			None,
+			vec![spec("a"), spec("b"), spec("c"), spec("d")],
+		)
+		.unwrap();
+		q.next_dispatch_batch(admit(t(0)));
+
+		let alice_claude = ext_profile("alice", crate::external_agent::Harness::ClaudeCode);
+		let bob_codex = ext_profile("bob", crate::external_agent::Harness::Codex);
+		let h_sign_in = uuid::Uuid::from_u128(1);
+		let h_outage = uuid::Uuid::from_u128(2);
+		let h_bob = uuid::Uuid::from_u128(3);
+
+		assert!(q.open_profile_hold(
+			ProfileHoldRecord {
+				hold_id: h_sign_in,
+				profile: alice_claude.clone(),
+				kind: ProfileHoldKind::SignIn,
+				hold_generation: 1,
+				credential_generation: 0,
+				reason: "Sign in required".into(),
+				resets_at: None,
+				expired: false,
+			},
+			Some("a"),
+		));
+		// Simultaneous AllowanceOutage hold on the SAME profile.
+		assert!(q.open_profile_hold(
+			ProfileHoldRecord {
+				hold_id: h_outage,
+				profile: alice_claude,
+				kind: ProfileHoldKind::AllowanceOutage,
+				hold_generation: 1,
+				credential_generation: 0,
+				reason: "Quota exhausted".into(),
+				resets_at: Some(t(3600)),
+				expired: false,
+			},
+			Some("b"),
+		));
+		// Third hold on a distinct profile.
+		assert!(q.open_profile_hold(
+			ProfileHoldRecord {
+				hold_id: h_bob,
+				profile: bob_codex,
+				kind: ProfileHoldKind::ApiKey,
+				hold_generation: 1,
+				credential_generation: 0,
+				reason: "API key missing".into(),
+				resets_at: None,
+				expired: false,
+			},
+			Some("c"),
+		));
+		// Healthy sibling remains Running.
+		assert_eq!(q.items["d"].status, QueueItemStatus::Running);
+		assert_eq!(q.items["a"].status, QueueItemStatus::WaitingSignIn);
+		assert_eq!(q.items["b"].status, QueueItemStatus::WaitingOutage);
+		assert_eq!(q.items["c"].status, QueueItemStatus::WaitingApiKey);
+
+		// Non-empty profile_holds serializes cleanly via serde_json::to_value.
+		let value = serde_json::to_value(&q).unwrap();
+		let mut restored: WorkQueueState = serde_json::from_value(value).unwrap();
+		assert_eq!(restored.profile_holds.len(), 3);
+
+		// Releasing SignIn releases ONLY item "a" and preserves both other holds.
+		let effect = restored.resolve_profile_hold(
+			h_sign_in,
+			1,
+			&ProfileHoldResolution::Released {
+				credential_generation: 1,
+			},
+		);
+		assert!(effect.applied);
+		assert_eq!(effect.released_items, vec!["a"]);
+		assert_eq!(restored.items["a"].status, QueueItemStatus::Pending);
+		assert!(restored.items["a"].held_by_hold_ids.is_empty());
+		assert_eq!(restored.items["b"].status, QueueItemStatus::WaitingOutage);
+		assert_eq!(
+			restored.items["b"].held_by_hold_ids,
+			BTreeSet::from([h_outage])
+		);
+		assert_eq!(restored.items["c"].status, QueueItemStatus::WaitingApiKey);
+		assert_eq!(restored.items["d"].status, QueueItemStatus::Running);
+		// The two remaining holds block only their own items.
+		assert_eq!(restored.runnable_count(), 1);
+		assert_eq!(
+			restored.next_dispatch_item(admit(t(0))).as_deref(),
+			Some("a")
+		);
 	}
 
 	#[test]
@@ -3638,6 +4224,22 @@ mod tests {
 		});
 
 	#[test]
+	fn a_queue_without_gate_events_admits_what_the_queue_itself_admits() {
+		let mut q = WorkQueueState::new("bulk-ocr", Some(4));
+		let ids: Vec<_> = (1..=20).map(|i| format!("item-{i:02}")).collect();
+		q.enqueue_wave("worker", None, ids.iter().map(|id| spec(id)).collect())
+			.unwrap();
+		assert_eq!(q.pilot_admission("item-02", t(0)), None);
+		assert!(q.item_admitted("item-02", t(0)));
+		assert!(
+			!serde_json::to_string(&q).unwrap().contains("pilot_gate"),
+			"older snapshots stay byte for byte what they were"
+		);
+		q.circuit_breaker.hold = Some(breaker_hold());
+		assert!(!q.item_admitted("item-02", t(0)));
+	}
+
+	#[test]
 	fn pilot_gate_948_items_admits_pilot_and_verifier_without_wave_manifest_deadlock() {
 		let mut q = WorkQueueState::new("bulk-ocr", Some(4));
 		activate(&mut q, PilotGateConfig::default());
@@ -3901,6 +4503,104 @@ mod tests {
 			Some(QueueAdmissionDecision::HeldByBreaker)
 		);
 		assert_eq!(q.next_dispatch_item(admit(t(62))), None);
+	}
+
+	/// While nothing has succeeded, no failure is final yet (ADR 0244), so a new
+	/// round tries the failed samples again before any fresh item.
+	#[test]
+	fn a_pilot_retry_reopens_the_failures_that_are_not_final() {
+		let mut q = WorkQueueState::new("q", Some(4));
+		activate(
+			&mut q,
+			PilotGateConfig {
+				bulk_threshold: 1,
+				max_repair_attempts: 2,
+				..PilotGateConfig::default()
+			},
+		);
+		accept_wave(&mut q, &["a", "b", "c"].map(String::from), t(0));
+		let view = |q: &WorkQueueState| q.pilot_gate.as_ref().and_then(PilotGate::view).unwrap();
+		assert_eq!(view(&q).status, PilotGateStatus::Sampling);
+		for sample in ["a", "b"] {
+			assert_eq!(q.next_dispatch_batch(admit(t(0))), vec![sample]);
+			let attempt_id = start_attempt(&mut q, sample, t(0));
+			let reason = NonEmptyReason::parse("no result").unwrap();
+			end_attempt(
+				&mut q,
+				sample,
+				attempt_id,
+				AttemptEnd::Failed { reason },
+				t(0),
+			);
+		}
+		let open = view(&q);
+		assert_eq!(open.status, PilotGateStatus::Intervention);
+		assert_eq!(
+			open.intervention,
+			Some(PilotInterventionReason::RepairBudgetExhausted)
+		);
+		assert_eq!(open.reason.as_deref(), Some("no result"));
+
+		operator(&mut q, PilotExit::Retry, t(1));
+		assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
+		assert_eq!(q.items["b"].status, QueueItemStatus::Pending);
+		let retried = view(&q);
+		assert_eq!(retried.status, PilotGateStatus::Sampling);
+		assert_eq!(retried.repair_attempts_used, 0);
+		assert!(retried.epoch > open.epoch);
+		assert!(q.is_pilot_item("a"));
+		assert_eq!(q.next_dispatch_batch(admit(t(1))), vec!["a"]);
+	}
+
+	/// A tainted item steps aside for the rest, whichever path asks.
+	#[test]
+	fn a_taint_holds_only_its_own_unstarted_item() {
+		let mut q = WorkQueueState::new("q", Some(4));
+		q.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		q.taint_held = BTreeSet::from(["a".into()]);
+		assert!(!q.item_admitted("a", t(0)));
+		assert_eq!(q.next_runnable(|_| false, t(0)), Some("b"));
+		assert_eq!(q.runnable_count(), 1);
+		assert!(q.can_start(admit(t(0))));
+		assert_eq!(
+			q.summary().items[0].wait_reason.as_deref(),
+			Some("Held by a Deliverable Taint on its input")
+		);
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), vec!["b"]);
+		assert!(!q.can_start(admit(t(0))), "only the held item is left");
+		q.taint_held.clear();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), vec!["a"]);
+	}
+
+	/// The sample cannot be an item that may not start.
+	#[test]
+	fn a_taint_on_the_waiting_sample_moves_the_gate_to_the_next_item() {
+		let mut q = WorkQueueState::new("q", Some(4));
+		activate(
+			&mut q,
+			PilotGateConfig {
+				bulk_threshold: 1,
+				..PilotGateConfig::default()
+			},
+		);
+		accept_wave(&mut q, &["a", "b", "c"].map(String::from), t(0));
+		assert!(q.is_pilot_item("a"));
+		q.taint_held = BTreeSet::from(["a".into()]);
+		pilot(&mut q, PilotGateInput::QueueChanged, t(1));
+		assert!(q.is_pilot_item("b"));
+		assert_eq!(q.next_dispatch_batch(admit(t(1))), vec!["b"]);
+	}
+
+	/// A correction whose reply is here takes a slot although nothing else waits.
+	#[test]
+	fn a_ready_correction_can_start() {
+		let mut q = WorkQueueState::new("q", Some(4));
+		q.enqueue_wave("worker", None, vec![spec("a")]).unwrap();
+		q.items.get_mut("a").unwrap().awaiting_correction = true;
+		assert!(!q.can_start(admit(t(0))));
+		assert!(q.can_start_with_corrections(admit(t(0)), |id| id == "a"));
+		assert_eq!(q.next_runnable(|id| id == "a", t(0)), Some("a"));
 	}
 
 	/// The state survives storage and a replay of the same events.

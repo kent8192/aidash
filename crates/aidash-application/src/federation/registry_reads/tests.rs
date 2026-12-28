@@ -292,6 +292,17 @@ async fn metadata_identity_kind_and_digest_must_match_before_any_policy(
 	assert!(transport.calls.lock().unwrap().is_empty());
 }
 #[rstest]
+#[tokio::test]
+async fn malformed_saved_metadata_is_an_error_and_is_not_cached(mut scope: Scope) {
+	scope.rows[0].4 = json!({"bad":true});
+	assert!(matches!(
+		reads_visible(&mut scope, &Transport::default(), Uuid::from_u128(1)).await,
+		Err(Error::Json(_))
+	));
+	assert_eq!(scope.calls, vec!["dependencies"]);
+	assert!(scope.cache.is_empty());
+}
+#[rstest]
 #[case::registry("registry.read",vec!["dependencies","registry.read","remember:false"])]
 #[case::discover("federation.discover",vec!["dependencies","registry.read","federation.discover","remember:false"])]
 #[tokio::test]
@@ -348,6 +359,33 @@ async fn frontier_appends_each_edge_without_peer_io_or_a_final_cache(
 	assert!(transport.calls.lock().unwrap().is_empty());
 }
 #[rstest]
+#[tokio::test]
+async fn frontier_rechecks_local_authority_after_a_previous_success(mut scope: Scope) {
+	scope.frontier = Some(vec![]);
+	let run = Uuid::from_u128(1);
+	let transport = Transport::default();
+	assert!(reads_visible(&mut scope, &transport, run).await.unwrap());
+	scope.denied = Some("registry.read");
+	scope.calls.clear();
+	assert!(!reads_visible(&mut scope, &transport, run).await.unwrap());
+	assert_eq!(scope.calls, vec!["dependencies", "registry.read"]);
+	assert!(scope.cache.is_empty());
+}
+#[rstest]
+#[case::missing(true)]
+#[tokio::test]
+async fn a_missing_route_denies_before_rpc(mut scope: Scope, #[case] missing: bool) {
+	scope.missing_peer = missing;
+	let transport = Transport::default();
+	assert!(
+		!reads_visible(&mut scope, &transport, Uuid::from_u128(1))
+			.await
+			.unwrap()
+	);
+	assert!(transport.calls.lock().unwrap().is_empty());
+	assert!(scope.unavailable.is_empty());
+}
+#[rstest]
 #[case::denied(Verification::Rejected, false)]
 #[case::transport(Verification::Unavailable, true)]
 #[case::not_asked(Verification::NotAsked, false)]
@@ -368,6 +406,79 @@ async fn transport_unavailability_is_distinct_from_a_negative_proof(
 	);
 	assert_eq!(scope.unavailable.contains("aidash://leaf"), unavailable);
 	assert_eq!(transport.calls.lock().unwrap().len(), 1);
+}
+#[rstest]
+#[case::refused(Verification::Rejected, 1)]
+#[case::confirmed(Verification::Verified, 1)]
+#[case::silent(Verification::Unavailable, 0)]
+#[tokio::test]
+async fn only_a_node_that_answered_is_reported_as_answering(
+	mut scope: Scope,
+	#[case] reply: Verification,
+	#[case] answers: usize,
+) {
+	let transport = Transport {
+		replies: vec![reply],
+		..Default::default()
+	};
+	let _ = reads_visible(&mut scope, &transport, Uuid::from_u128(1)).await;
+	assert_eq!(scope.answered.len(), answers);
+	assert!(scope.skipped.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn a_node_already_known_silent_is_reported_as_the_one_the_check_stopped_at(mut scope: Scope) {
+	scope.unavailable.insert("aidash://leaf".into());
+	let transport = Transport::default();
+	assert!(
+		!reads_visible(&mut scope, &transport, Uuid::from_u128(1))
+			.await
+			.unwrap()
+	);
+	assert_eq!(scope.skipped, ["aidash://leaf"]);
+	assert!(transport.calls.lock().unwrap().is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn unavailable_peer_still_requires_saved_metadata_policy(mut scope: Scope) {
+	scope.unavailable.insert("aidash://leaf".into());
+	let transport = Transport::default();
+	assert!(
+		!reads_visible(&mut scope, &transport, Uuid::from_u128(1))
+			.await
+			.unwrap()
+	);
+	assert_eq!(
+		scope.calls,
+		vec![
+			"dependencies",
+			"registry.read",
+			"federation.discover",
+			"peer",
+			"aidash://leaf",
+			"skipped:aidash://leaf",
+			"remember:false"
+		]
+	);
+	assert!(transport.calls.lock().unwrap().is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn a_mark_does_not_stand_in_for_this_readers_discover_right(mut scope: Scope) {
+	scope.unavailable.insert("aidash://leaf".into());
+	scope.denied = Some("federation.discover");
+	let transport = Transport::default();
+	assert!(
+		!reads_visible(&mut scope, &transport, Uuid::from_u128(1))
+			.await
+			.unwrap()
+	);
+	assert_eq!(
+		scope.calls.last().map(String::as_str),
+		Some("remember:false")
+	);
+	assert!(scope.calls.iter().any(|call| call == "federation.discover"));
+	assert!(transport.calls.lock().unwrap().is_empty());
 }
 #[rstest]
 #[tokio::test]
@@ -415,6 +526,52 @@ async fn large_remote_journal_keeps_128_reference_batches_and_checks_every_batch
 	);
 	assert_eq!(calls[1].3[0].entry.id, "agent128");
 }
+#[rstest]
+#[tokio::test]
+async fn node_order_is_deterministic_and_the_first_denial_stops_later_rpc(mut scope: Scope) {
+	scope.rows = vec![row("aidash://z", "agent"), row("aidash://a", "agent")];
+	let transport = Transport {
+		replies: vec![Verification::Rejected],
+		..Default::default()
+	};
+	assert!(
+		!reads_visible(&mut scope, &transport, Uuid::from_u128(1))
+			.await
+			.unwrap()
+	);
+	let calls = transport.calls.lock().unwrap();
+	assert_eq!(calls.len(), 1);
+	assert_eq!(calls[0].0, "aidash://a");
+	assert_eq!(
+		scope
+			.decisions
+			.iter()
+			.filter(|(_, action)| action == "registry.read")
+			.count(),
+		2
+	);
+}
+#[rstest]
+#[case::journal("dependencies")]
+#[case::registry("registry.read")]
+#[case::discover("federation.discover")]
+#[case::peer("peer")]
+#[tokio::test]
+async fn repository_or_policy_errors_keep_their_identity_without_cache(
+	mut scope: Scope,
+	#[case] fail: &'static str,
+) {
+	scope.fail = Some(fail);
+	let Error::Port(error) = reads_visible(&mut scope, &Transport::default(), Uuid::from_u128(1))
+		.await
+		.unwrap_err()
+	else {
+		panic!("expected opaque adapter error");
+	};
+	assert!(error.is::<std::io::Error>());
+	assert!(scope.cache.is_empty());
+	assert_eq!(scope.calls.last().unwrap(), fail);
+}
 fn references(scope: &Scope) -> Vec<Reference> {
 	scope
 		.rows
@@ -440,6 +597,16 @@ async fn inbound_proof_requires_discovery_then_exact_current_definition_without_
 	assert_eq!(scope.decisions[0].1, "federation.discover");
 }
 #[rstest]
+#[case::forbidden("forbidden")]
+#[case::missing("missing")]
+#[tokio::test]
+async fn inbound_catalog_denials_return_false(mut scope: Scope, #[case] error: &'static str) {
+	scope.entry_error = Some(error);
+	let references = references(&scope);
+	assert!(!verify(&mut scope, &references).await.unwrap());
+	assert_eq!(scope.calls, vec!["require", "entry"]);
+}
+#[rstest]
 #[case::kind(true)]
 #[case::digest(false)]
 #[tokio::test]
@@ -463,6 +630,17 @@ async fn inbound_discovery_denial_is_an_outer_error_and_execution_is_not_asked(m
 		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(scope.calls, vec!["require"]);
+}
+#[rstest]
+#[tokio::test]
+async fn inbound_adapter_error_is_not_converted_to_a_missing_definition(mut scope: Scope) {
+	scope.entry_error = Some("opaque");
+	let references = references(&scope);
+	let Error::Port(error) = verify(&mut scope, &references).await.unwrap_err() else {
+		panic!("expected opaque adapter error");
+	};
+	assert!(error.is::<std::io::Error>());
+	assert_eq!(scope.calls, vec!["require", "entry"]);
 }
 
 #[rstest]
@@ -507,7 +685,24 @@ async fn a_same_tenant_node_is_decided_by_policy_alone_and_nobody_is_asked(mut s
 		("node", "aidash://sibling")
 	);
 }
-
+#[rstest]
+#[tokio::test]
+async fn a_same_tenant_node_that_has_no_route_or_does_not_answer_hides_nothing(mut scope: Scope) {
+	scope.rows = vec![tenant_row("aidash://sibling", "agent")];
+	scope.missing_peer = true;
+	scope.unavailable.insert("aidash://sibling".into());
+	let transport = Transport {
+		replies: vec![Verification::Unavailable],
+		..Default::default()
+	};
+	assert!(
+		reads_visible(&mut scope, &transport, Uuid::from_u128(1))
+			.await
+			.unwrap()
+	);
+	assert!(!scope.calls.contains(&"peer".into()));
+	assert!(transport.calls.lock().unwrap().is_empty());
+}
 #[rstest]
 #[case::registry("registry.read", vec!["dependencies", "registry.read", "remember:false"])]
 #[case::discover("federation.discover", vec!["dependencies", "registry.read", "federation.discover", "remember:false"])]
@@ -592,6 +787,16 @@ async fn another_tenant_refusal_and_a_same_tenant_node_refusal_stay_unconfirmed(
 		);
 	}
 }
+#[test]
+fn only_another_tenant_agent_is_named_by_its_node() {
+	let local = Scope::resource_for("agent", "agent", json!({"version":"1.0.0"}));
+	let own = remote_agent_resource(local.clone(), "aidash://sibling", "1.0.0", true);
+	let foreign = remote_agent_resource(local, "aidash://leaf", "1.0.0", false);
+	assert_eq!(own.id, "agent");
+	assert_eq!(foreign.id, "aidash://leaf/agents/agent@1.0.0");
+	assert_eq!(own.attributes["remote_node"], "aidash://sibling");
+	assert_eq!(foreign.attributes["remote_node"], "aidash://leaf");
+}
 #[rstest]
 #[tokio::test]
 async fn a_same_tenant_node_adds_nothing_to_the_frontier(mut scope: Scope) {
@@ -610,6 +815,17 @@ async fn a_same_tenant_node_adds_nothing_to_the_frontier(mut scope: Scope) {
 	assert_eq!(frontier.len(), 1);
 	assert!(
 		matches!(&frontier[0], Dependency::Registry { node_id, .. } if node_id == "aidash://leaf")
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn a_withdrawn_approval_is_invisible_to_the_remote_read_check(mut scope: Scope) {
+	// Nothing in the check asks for a Catalog Approval or for `agent.execute`.
+	scope.denied = Some("agent.execute");
+	assert!(
+		reads_visible(&mut scope, &Transport::default(), Uuid::from_u128(1))
+			.await
+			.unwrap()
 	);
 }
 

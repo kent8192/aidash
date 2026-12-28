@@ -147,6 +147,58 @@ pub fn orphan_deadline(orphan: OrphanKind, first_seen: DateTime<Utc>) -> DateTim
 mod tests {
 	use super::*;
 
+	#[test]
+	fn every_kind_has_a_listed_code_and_round_trips() {
+		let id = Uuid::nil();
+		let kinds = [
+			ObservationKind::PodStarted {
+				uid: "u".into(),
+				node: "n".into(),
+				ready: true,
+				claim_uid: "c".into(),
+			},
+			ObservationKind::PodGone {
+				uid: "u".into(),
+				reason: PodEndReason::Oom,
+			},
+			ObservationKind::TerminationConfirmed { uid: "u".into() },
+			ObservationKind::VolumeGone { claim_uid: None },
+			ObservationKind::SnapshotUploaded {
+				checkpoint: CheckpointKey::Stint(id),
+				digest: "d".into(),
+				bytes: 1,
+			},
+			ObservationKind::VolumeResized { bytes: 1 },
+			ObservationKind::NodeGone {
+				node: "n".into(),
+				uid: Some("u".into()),
+				boot_id: None,
+			},
+			ObservationKind::OrphanObserved {
+				orphan: OrphanKind::Volume,
+				name: "x".into(),
+			},
+		];
+		assert_eq!(kinds.len(), OBSERVATION_KINDS.len());
+		for kind in kinds {
+			assert!(OBSERVATION_KINDS.contains(&kind.code()));
+			let observation = Observation {
+				pod_id: Some(id),
+				task_layer_id: None,
+				pod_generation: NonZeroU64::new(3),
+				task_generation: None,
+				observed_at: DateTime::UNIX_EPOCH,
+				kind,
+			};
+			let json = serde_json::to_value(&observation).unwrap();
+			assert_eq!(json["kind"], observation.kind.code());
+			assert_eq!(
+				serde_json::from_value::<Observation>(json).unwrap(),
+				observation
+			);
+		}
+	}
+
 	/// The fixture the Runner's tests also read: the shared wire contract.
 	#[test]
 	fn the_shared_fixture_covers_every_kind() {
@@ -162,5 +214,15 @@ mod tests {
 		for (value, observation) in raw.into_iter().zip(&observations) {
 			assert_eq!(serde_json::to_value(observation).unwrap(), value);
 		}
+	}
+
+	#[test]
+	fn orphan_pods_go_at_once_and_volumes_after_a_day() {
+		let seen = DateTime::UNIX_EPOCH;
+		assert_eq!(orphan_deadline(OrphanKind::Pod, seen), seen);
+		assert_eq!(
+			orphan_deadline(OrphanKind::Volume, seen),
+			seen + chrono::Duration::hours(24)
+		);
 	}
 }

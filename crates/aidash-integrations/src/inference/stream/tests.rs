@@ -232,6 +232,37 @@ fn invalid_streams_fail_like_non_streamed_responses(
 	same_outcome(response, json!({"choices":[choice]}));
 }
 
+/// Broken argument text in a complete response is a Rejected Call, not a
+/// failed model call, and streaming does not change that (#1193).
+#[rstest::rstest]
+#[case::arguments_are_not_an_object("[1]", "invalid arguments: expected a JSON object, got array")]
+#[case::arguments_are_not_json("{\"a\":", "invalid arguments: not valid JSON (")]
+fn broken_arguments_stream_like_non_streamed_responses(
+	#[case] arguments: &str,
+	#[case] error: &str,
+) {
+	// Arrange
+	let chunks = [
+		delta(
+			json!({"tool_calls":[{"index":0,"id":"one","function":{"name":"a","arguments":arguments}}]}),
+		),
+		finish("tool_calls"),
+	];
+
+	// Act
+	let (response, _) = assemble(&sse(&chunks, true), 4096, 1_048_576);
+
+	// Assert
+	let call = &response.as_ref().unwrap().tool_calls[0];
+	assert!(call.unparsed_arguments().unwrap().starts_with(error));
+	same_outcome(
+		response,
+		json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[
+			{"id":"one","function":{"name":"a","arguments":arguments}}
+		]}}]}),
+	);
+}
+
 #[rstest::rstest]
 #[case::context_length(400, "maximum context length exceeded", true)]
 #[case::context_code(400, "context_length_exceeded", true)]
@@ -259,6 +290,33 @@ fn streamed_rejections_require_context_evidence_for_recovery(
 		assert!(
 			matches!(result, Err(Error::ProviderRejected { status: actual, .. }) if actual == status)
 		);
+	}
+}
+
+/// OpenRouter's canonical `error_type` alone separates an input context
+/// refusal and a payload refusal from other failures, whatever the message.
+#[rstest::rstest]
+#[case::context(400, "context_length_exceeded", Some(true))]
+#[case::payload(400, "payload_too_large", Some(false))]
+#[case::other(400, "invalid_request", None)]
+fn streamed_typed_rejections_need_no_provider_prose(
+	#[case] status: u16,
+	#[case] kind: &str,
+	#[case] overflow: Option<bool>,
+) {
+	let error = json!({"error": {"code": status, "message": "Provider returned error",
+		"metadata": {"error_type": kind}}});
+	let (result, _) = assemble(&sse(&[error], true), 4096, 1_048_576);
+	match overflow {
+		Some(true) => assert!(matches!(result, Err(Error::ContextOverflow)), "{result:?}"),
+		Some(false) => assert!(
+			matches!(result, Err(Error::ProviderInputTooLarge { .. })),
+			"{result:?}"
+		),
+		None => assert!(
+			matches!(result, Err(Error::ProviderRejected { .. })),
+			"{result:?}"
+		),
 	}
 }
 
@@ -314,6 +372,69 @@ fn oversized_streams_fail_like_oversized_bodies() {
 			matches!(result, Err(Error::Upstream(message)) if message.to_string() == "response exceeds 64 bytes")
 		);
 	}
+}
+
+#[rstest::rstest]
+#[case::empty_reasoning(json!({"choices":[{"delta":{"reasoning":""}}]}))]
+#[case::unknown_field(json!({"padding":"0123456789012345678901234567"}))]
+fn events_without_assembled_text_count_toward_the_stream_cap(#[case] event: Value) {
+	// Arrange: each event fits the 64-byte line bound and adds nothing assembled.
+	let events = vec![event; 8192 / 40 + 1];
+	let body = sse(&events, true);
+
+	// Act
+	let (result, _) = assemble(&body, 4096, 64);
+
+	// Assert
+	assert!(
+		matches!(result, Err(Error::Upstream(message)) if message.to_string() == "response stream exceeds 8192 bytes")
+	);
+}
+
+#[rstest::rstest]
+#[case::both_unindexed(
+	json!([{"delta":{"content":"one"}},{"delta":{"content":"two"}}]),
+	"provider stream returned ambiguous unindexed choices"
+)]
+#[case::one_unindexed(
+	json!([{"index":0,"delta":{"content":"one"}},{"delta":{"content":"two"}}]),
+	"provider stream returned ambiguous unindexed choices"
+)]
+#[case::duplicate_zero(
+	json!([{"index":0,"delta":{"content":"one"}},{"index":0,"delta":{"content":"two"}}]),
+	"provider stream returned duplicate choice 0"
+)]
+fn ambiguous_choice_zero_is_rejected(#[case] choices: Value, #[case] expected: &str) {
+	// Arrange
+	let body = sse(&[json!({"choices":choices}), finish("stop")], true);
+
+	// Act
+	let (result, _) = assemble(&body, 4096, 1_048_576);
+
+	// Assert
+	assert!(matches!(result, Err(Error::Upstream(message)) if message.to_string() == expected));
+}
+
+#[rstest::rstest]
+fn bare_cr_line_endings_match_lf(#[values(1, 7, 4096)] split: usize) {
+	// Arrange
+	let chunks = [delta(json!({"content":"Done"})), finish("stop"), usage()];
+	let lf = sse(&chunks, true);
+	let cr: Vec<u8> = String::from_utf8(lf.clone())
+		.unwrap()
+		.replace("\r\n", "\n")
+		.replace('\n', "\r")
+		.into_bytes();
+
+	// Act
+	let (from_cr, _) = assemble(&cr, split, 1_048_576);
+	let (from_lf, _) = assemble(&lf, split, 1_048_576);
+
+	// Assert
+	assert_eq!(
+		serde_json::to_value(from_cr.unwrap()).unwrap(),
+		serde_json::to_value(from_lf.unwrap()).unwrap()
+	);
 }
 
 #[rstest::rstest]
@@ -409,6 +530,26 @@ fn choice_output_after_the_finish_reason_is_rejected(#[case] late: Value) {
 	);
 }
 
+#[rstest::rstest]
+fn usage_and_empty_deltas_after_the_finish_reason_are_accepted() {
+	// Arrange
+	let body = sse(
+		&[
+			delta(json!({"content":"Done"})),
+			finish("stop"),
+			delta(json!({"content":""})),
+			usage(),
+		],
+		true,
+	);
+
+	// Act
+	let (result, _) = assemble(&body, 4096, 1_048_576);
+
+	// Assert
+	assert_eq!(result.unwrap().text, "Done");
+}
+
 /// A parsed `Value` would round the cost to the nearest `f64` before the
 /// nanocredit conversion, unlike the raw decimal of a non-streamed body.
 #[rstest::rstest]
@@ -439,6 +580,57 @@ fn streamed_cost_keeps_the_raw_decimal(#[values(1, 7, 4096)] split: usize) {
 }
 
 #[rstest::rstest]
+#[case::consistent(false)]
+#[case::conflicting_route(true)]
+fn streamed_identity_merges_explicit_fields_and_keeps_conflicts_unknown(
+	#[case] conflicting: bool,
+	#[values(1, 13, 4096)] split: usize,
+) {
+	let mut first = delta(json!({"content":"done"}));
+	first["model"] = json!("actual/model");
+	first["provider"] = json!("Actual Provider");
+	first["id"] = json!("generation-1");
+	first["provider_route"] = json!("actual/region");
+	let second = json!({"choices":[], "provider_route": if conflicting { "other/region" } else { "actual/region" }, "metadata":{"prompt":"must not persist"}});
+	let last = json!({"choices":[], "provider_route":"actual/region", "usage":{"prompt_tokens":12,"completion_tokens":7}});
+	let body = sse(&[first, second, finish("stop"), last], true);
+	let (result, _) = assemble(&body, split, 1_048_576);
+	let identity = result.unwrap().reported.provider_identity.unwrap();
+	assert_eq!(identity.reported_model.as_deref(), Some("actual/model"));
+	assert_eq!(
+		identity.reported_provider.as_deref(),
+		Some("Actual Provider")
+	);
+	assert_eq!(
+		identity.provider_request_id.as_deref(),
+		Some("generation-1")
+	);
+	assert_eq!(
+		identity.reported_route.as_deref(),
+		(!conflicting).then_some("actual/region")
+	);
+}
+
+#[rstest::rstest]
+fn a_sole_unindexed_choice_is_choice_zero() {
+	// Arrange
+	let body = sse(
+		&[
+			json!({"choices":[{"delta":{"content":"only"}}]}),
+			json!({"choices":[{"index":1,"delta":{"content":"other"}}]}),
+			finish("stop"),
+		],
+		true,
+	);
+
+	// Act
+	let (result, _) = assemble(&body, 4096, 1_048_576);
+
+	// Assert
+	assert_eq!(result.unwrap().text, "only");
+}
+
+#[rstest::rstest]
 fn comments_count_as_liveness_only_before_output() {
 	// Arrange
 	let (recorder, received) = recorder();
@@ -458,6 +650,57 @@ fn comments_count_as_liveness_only_before_output() {
 	assert!(comment && reasoning);
 	assert!(!blank && !empty && !partial && !after_output);
 	assert!(received.try_recv().is_err());
+}
+
+#[rstest::rstest]
+fn large_text_deltas_are_offered_within_the_item_bound() {
+	// Arrange
+	let text = "é".repeat(MAX_PROGRESS_ITEM_BYTES);
+	let body = sse(&[delta(json!({"content":text})), finish("stop")], true);
+
+	// Act
+	let (response, progress) = assemble(&body, 4096, 1_048_576);
+
+	// Assert
+	assert_eq!(response.unwrap().text, text);
+	assert!(
+		progress
+			.iter()
+			.all(|item| item.weight() <= MAX_PROGRESS_ITEM_BYTES / 2)
+	);
+	let offered: String = progress
+		.into_iter()
+		.map(|item| match item {
+			InferenceProgress::Text { text } => text,
+			other => panic!("unexpected progress {other:?}"),
+		})
+		.collect();
+	assert_eq!(offered, text);
+}
+
+#[rstest::rstest]
+#[case::explicit(json!([
+	{"index":0,"id":"call-1","function":{"name":"run","arguments":"{\"a\":"}},
+	{"index":0,"function":{"arguments":"1}"}}
+]))]
+#[case::explicit_one(json!([
+	{"index":1,"id":"call-2","function":{"name":"run","arguments":"{}"}},
+	{"index":1,"function":{"arguments":""}}
+]))]
+fn repeated_tool_call_indices_in_one_delta_are_rejected(#[case] calls: Value) {
+	// Arrange
+	let body = sse(
+		&[delta(json!({"tool_calls":calls})), finish("tool_calls")],
+		true,
+	);
+
+	// Act
+	let (result, _) = assemble(&body, 4096, 1_048_576);
+
+	// Assert
+	assert!(
+		matches!(result, Err(Error::Upstream(message)) if message.to_string() == "provider stream repeated a tool call index in one delta")
+	);
 }
 
 #[rstest::rstest]
@@ -541,6 +784,28 @@ fn each_new_tool_call_is_charged_its_structure() {
 	);
 }
 
+#[test]
+fn provider_tools_streamed_annotations_are_retained_with_reported_usage() {
+	let bytes = sse(
+		&[
+			delta(
+				json!({"content":"Reported source","annotations":[{"type":"url_citation","url_citation":{"url":"https://example.com"}}]}),
+			),
+			finish("stop"),
+			json!({"choices":[{"index":0,"delta":{"annotations":[{"type":"url_citation","url_citation":{"url":"https://example.com"}}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":7,"server_tool_use":{"web_search_requests":1},"cost":0.007}}),
+		],
+		true,
+	);
+	let (response, _) = assemble(&bytes, 13, 4096);
+	let response = response.unwrap();
+	assert_eq!(
+		response.provider_activity[0]["url_citation"]["url"],
+		"https://example.com"
+	);
+	assert_eq!(response.reported.server_tool_use["web_search_requests"], 1);
+	assert_eq!(response.reported.cost.unwrap().nanocredits, 7_000_000);
+}
+
 /// Streamed `reasoning_details` fragments assemble into the entries a
 /// non-streamed message carries (#942): fragments of one `index` concatenate
 /// their text, a signature arriving last joins its entry, and Gemini-style
@@ -596,6 +861,54 @@ fn streamed_reasoning_details_match_the_non_streamed_message(#[values(1, 11, 409
 	assert!(!format!("{progress:?}").contains("signature"));
 }
 
+/// A route that streams only plain reasoning text keeps it under the key it
+/// used, so it goes back the way it came.
+#[test]
+fn streamed_plain_reasoning_content_is_kept_under_its_key() {
+	let body = sse(
+		&[
+			delta(json!({"reasoning_content":"first "})),
+			delta(json!({"reasoning_content":"second"})),
+			delta(json!({"content":"Done."})),
+			finish("stop"),
+			usage(),
+		],
+		true,
+	);
+	let (response, _) = assemble(&body, 4096, 1_048_576);
+	assert_eq!(
+		response.unwrap().reasoning,
+		Some(aidash_domain::provider::reasoning::Reasoning::ChatText {
+			field: aidash_domain::provider::reasoning::ChatTextField::ReasoningContent,
+			text: "first second".into(),
+		})
+	);
+}
+
+/// Assembled reasoning counts toward the response limit like text does.
+#[test]
+fn streamed_reasoning_counts_toward_the_assembled_limit() {
+	let body = sse(
+		&[
+			delta(
+				json!({"reasoning_details":[{"type":"reasoning.text","text":"x".repeat(200),"index":0}]}),
+			),
+			delta(
+				json!({"reasoning_details":[{"type":"reasoning.text","text":"x".repeat(200),"index":0}]}),
+			),
+			delta(json!({"content":"Done."})),
+			finish("stop"),
+		],
+		true,
+	);
+	// Each line fits; only the assembled entry, 200 + 200 bytes of text plus
+	// its fields, passes the limit.
+	let (result, _) = assemble(&body, 4096, 400);
+	assert!(
+		matches!(result, Err(Error::Upstream(message)) if message.to_string() == "response exceeds 400 bytes")
+	);
+}
+
 /// A reused `index` with another type starts a new entry instead of
 /// overwriting the signed one before it.
 #[test]
@@ -625,6 +938,14 @@ fn a_reused_reasoning_index_with_another_type_is_a_new_entry() {
 				json!({"type":"reasoning.encrypted","data":"enc-more","index":0}),
 			],
 		})
+	);
+}
+#[test]
+fn a_size_refusal_inside_a_stream_is_kept_for_the_provider_to_name() {
+	let error = rejected(&json!({"message":"Image file size exceeds the maximum allowed size"}));
+	assert!(
+		matches!(&error, Error::ProviderInputTooLarge { reason, .. } if reason=="Image file size exceeds the maximum allowed size"),
+		"{error:?}"
 	);
 }
 

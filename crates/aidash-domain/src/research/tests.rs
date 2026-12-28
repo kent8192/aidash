@@ -2,6 +2,28 @@ use super::*;
 use crate::agent_result::AgentStatus;
 use rstest::rstest;
 
+#[rstest]
+#[case(Failure::Timeout, true)]
+#[case(Failure::RateLimited, true)]
+#[case(Failure::NoSuchPart, false)]
+#[case(Failure::Refused, false)]
+fn failures_are_typed_recoverable_results(#[case] failure: Failure, #[case] retryable: bool) {
+	let result = super::failure(Operation::Fetch, failure);
+	assert_eq!(result["operation"], "fetch");
+	assert_eq!(result["status"], "error");
+	assert_eq!(result["error"]["code"], failure.code());
+	assert_eq!(result["error"]["retryable"], retryable);
+	assert!(result.get("data").is_none());
+}
+
+#[test]
+fn only_fetch_remains() {
+	assert_eq!(Operation::parse("fetch"), Some(Operation::Fetch));
+	for removed in ["search", "find", "view"] {
+		assert_eq!(Operation::parse(removed), None);
+	}
+}
+
 #[test]
 fn parts_break_at_lines_and_never_exceed_the_bound() {
 	// Each line break takes two bytes once encoded.
@@ -164,4 +186,13 @@ fn an_unread_page_is_named_by_its_failure(
 	let explanation = read.explanation().unwrap();
 	assert_eq!(explanation.code().as_str(), code);
 	assert_eq!(explanation.message().as_str(), message);
+}
+
+#[test]
+fn a_page_that_was_read_is_done() {
+	let receipt = envelope(Operation::Fetch, "ok", json!({"content":"text"}), false);
+	assert_eq!(
+		super::result(receipt.clone()),
+		AgentResult::Done { data: receipt }
+	);
 }

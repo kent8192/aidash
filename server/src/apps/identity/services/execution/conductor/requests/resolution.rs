@@ -793,6 +793,27 @@ mod tests {
 	}
 
 	#[test]
+	fn an_unknown_request_among_several_is_named_in_the_refusal() {
+		let mut known = ledger();
+		let first = item_request(&mut known, "a", "page-1", 1);
+		let unknown = item_request(&mut ledger(), "z", "page-1", 1);
+		let resolution = Resolution {
+			card: CARD,
+			by_change: vec![first, unknown],
+			migrate: Vec::new(),
+			justifies: true,
+			request_is_id: false,
+		};
+
+		let refused = resolution.dry_run(&known).unwrap_err();
+
+		assert!(
+			matches!(&refused, Error::ToolRefused(refusal) if refusal.words().contains(&unknown.to_string())),
+			"{refused:?}"
+		);
+	}
+
+	#[test]
 	fn an_item_migration_names_every_open_request_of_its_attempt() {
 		let mut ledger = ledger();
 		let first = item_request(&mut ledger, "a", "page-1", 1);

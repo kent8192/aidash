@@ -2,8 +2,10 @@
 //! Scratch Space available. Placement and Stint start only queue Runner work.
 use super::machines::{Gate, Rig, observed, started};
 use super::*;
+use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use crate::database::test_root;
 use crate::{apps::execution::models::task_pods::TaskLayerCommand, database::sweep};
+use aidash_domain::agent_result::Notify;
 use aidash_domain::scratch::lifecycle::{Command, Outcome};
 use bytes::Bytes;
 use futures_util::{StreamExt as _, stream};
@@ -166,6 +168,25 @@ async fn place_during_call(rig: &Rig, first_layer: Uuid, gate: &Gate) {
 		.unwrap();
 }
 
+async fn advance_base(rig: &Rig, expected: &str) {
+	let digest =
+		fixtures::store_blobs(&rig.store, "acme", [b"folded by another Task".to_vec()]).await[0];
+	let next = SpaceBaseManifest::new([("dir/file".to_string(), digest)].into()).unwrap();
+	test_root(async |outside| {
+		rig.store
+			.publish(
+				outside,
+				"acme",
+				rig.space,
+				Some(expected.parse().unwrap()),
+				&next,
+			)
+			.await
+	})
+	.await
+	.unwrap();
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn second_task_places_and_starts_stint_while_snapshot_stream_and_delete_block_on_runner(
@@ -240,6 +261,175 @@ async fn second_task_places_and_starts_stint_while_snapshot_stream_and_delete_bl
 	assert!(
 		rig.commands(first_layer).await.is_empty(),
 		"all completed outbox commands for the first Layer must be forgotten"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn child_task_placement_waits_for_parent_take_snapshot_then_places_from_saved_digest(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let file_bytes = b"written in parent upper";
+	let payload = tar(&[("work/shared/from-parent.txt", file_bytes)]);
+	let expected = Digest::from_bytes(sha2::Sha256::digest(&payload).into());
+	let (rig, control, _server) = barrier_runner(&db, payload, false).await;
+
+	let parent = rig.task().await;
+	let (parent_layer, parent_placed) = rig.place(parent).await;
+	let now = lifecycle::clock(Utc::now());
+	rig.step(
+		parent_layer,
+		observed(&parent_placed, started("claim-parent"), now),
+		now,
+	)
+	.await;
+	assert!(
+		rig.slot(parent_layer).await.newest_saved().is_none(),
+		"parent must start with no saved copy"
+	);
+
+	let child = super::final_completion::running(&rig.store, &rig.scope, rig.thread, Some(parent))
+		.await
+		.id;
+
+	// Target Q5 A: child placement without a parent saved copy returns a wait
+	// and records TakeSnapshot on the parent Layer without calling the Runner.
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let waited = try_place(
+			&rig.store,
+			&mut tx,
+			"acme",
+			rig.space,
+			child,
+			&rig.settings,
+			None,
+		)
+		.await
+		.unwrap();
+		assert!(
+			matches!(waited, Err(PlacementWait::Checkpoint(Some(_)))),
+			"child placement when parent has no saved copy must return PlacementWait::Checkpoint"
+		);
+		tx.commit().await.unwrap();
+	}
+	assert!(
+		control.calls().is_empty(),
+		"child placement wait must not call the Runner under lock: {:?}",
+		control.calls()
+	);
+	assert!(
+		rig.commands(parent_layer)
+			.await
+			.iter()
+			.any(|c| matches!(c, Command::TakeSnapshot { .. })),
+		"child placement wait must record TakeSnapshot on the parent Layer"
+	);
+
+	// Outbox saves the parent's copy; retrying placement succeeds from the
+	// saved copy's digest without calling the Runner again.
+	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, parent_layer).await)
+		.await
+		.unwrap();
+	let calls = control.calls();
+	assert!(
+		matches!(calls.as_slice(), [path] if path.ends_with("/layer/checkpoint")),
+		"{calls:?}"
+	);
+	let saved = rig.slot(parent_layer).await;
+	assert_eq!(
+		saved.newest_saved().and_then(|c| c.digest.as_deref()),
+		Some(expected.to_string().as_str())
+	);
+	let blobs = rig.store.capabilities.blob_store().await.unwrap();
+	assert!(blobs.exists("acme", expected).await.unwrap());
+
+	settle_trees(&rig.store).await;
+	let (_, placed_child) = rig.place(child).await;
+	assert_eq!(control.calls(), calls, "retry must use the saved copy");
+	let manifest = aidash_application::scratch::space_base::read_manifest(
+		blobs.as_ref(),
+		"acme",
+		placed_child.base_manifest.parse().unwrap(),
+		placed_child.manifest_bytes,
+	)
+	.await
+	.unwrap();
+	let expected_file = Digest::from_bytes(sha2::Sha256::digest(file_bytes).into());
+	assert_eq!(
+		manifest
+			.files()
+			.find(|(path, _)| *path == "shared/from-parent.txt")
+			.map(|(_, digest)| digest),
+		Some(expected_file),
+		"child placement base manifest must come from parent's saved copy"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn stint_start_when_space_base_moved_pins_and_records_idle_stop_and_take_snapshot(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (rig, control, _server) = barrier_runner(&db, tar(&[]), false).await;
+
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	rig.step(layer, observed(&placed, started("claim-1"), now), now)
+		.await;
+	let before = rig.rows(layer).await.layer;
+	advance_base(&rig, &placed.base_manifest).await;
+
+	let stint_id = rig.stint(task).await;
+	let notices = timeout(
+		CONCURRENT_TIMEOUT,
+		test_root(async |outside| {
+			stint::start_task(outside, &rig.store, task, "acme", stint_id).await
+		}),
+	)
+	.await
+	.expect("Stint starts without waiting for a snapshot")
+	.unwrap();
+
+	assert!(
+		control.calls().is_empty(),
+		"stint::start_task must not call the Runner under the Space lock: {:?}",
+		control.calls()
+	);
+	assert!(
+		notices.iter().any(|n| n
+			.notice()
+			.render()
+			.contains("pinned to its previous Space Base")),
+		"expected pin notice when Space Base moved, got {notices:?}"
+	);
+	let after = rig.rows(layer).await.layer;
+	assert_eq!(
+		after.base_version_id, before.base_version_id,
+		"Stint must start pinned to the previous Space Base"
+	);
+	assert_eq!(after.space_ancestor_id, before.space_ancestor_id);
+
+	assert_eq!(after.last_stint_id, Some(stint_id));
+	let commands = rig.commands(layer).await;
+	// IdleStop is introduced in the parallel lifecycle lane. Check its exact
+	// persisted variant and generation, since a forced StopPod is unsafe here.
+	let idle = json!({"IdleStop": {"pod_generation": placed.fence.pod_generation}});
+	assert!(
+		commands
+			.iter()
+			.any(|cmd| serde_json::to_value(cmd).unwrap() == idle),
+		"{commands:?}"
+	);
+	assert!(
+		commands.iter().any(
+			|cmd| matches!(cmd, Command::TakeSnapshot {task_generation, ..}
+		if *task_generation == placed.fence.task_generation)
+		),
+		"{commands:?}"
 	);
 }
 

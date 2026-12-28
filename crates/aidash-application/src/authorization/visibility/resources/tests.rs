@@ -163,6 +163,17 @@ fn event(kind: &str, data: Value) -> Event {
 }
 
 #[rstest]
+#[tokio::test]
+async fn message_authorship_and_sender_are_taken_from_the_saved_row(mut scope: Scope) {
+	let m = message(4, "stored-sender");
+	assert!(message_visible(&mut scope, &m).await.unwrap());
+	assert_eq!(
+		scope.decisions[0].attributes,
+		json!({"thread_id":m.thread_id,"owner":"stored-owner","created_by":"stored-sender","sender":"stored-sender"})
+	);
+}
+
+#[rstest]
 #[case("message.read")]
 #[case("output")]
 #[tokio::test]
@@ -221,6 +232,19 @@ async fn replay_rechecks_new_human_membership_while_reusing_immutable_request_de
 	);
 	assert_eq!(scope.cache.get(&Uuid::from_u128(5)), Some(&true));
 	assert_eq!(scope.cache.get(&Uuid::from_u128(6)), Some(&false));
+}
+
+#[rstest]
+#[case(true)]
+#[case(false)]
+#[tokio::test]
+async fn cached_human_allow_and_deny_decisions_skip_only_immutable_attribute_reads(
+	mut scope: Scope,
+	#[case] allowed: bool,
+) {
+	scope.cache.insert(Uuid::from_u128(5), allowed);
+	assert_eq!(human_visible(&mut scope, &human(5)).await.unwrap(), allowed);
+	assert!(scope.calls.is_empty());
 }
 
 #[rstest]
@@ -387,4 +411,44 @@ async fn explicit_message_event_ids_do_not_fall_back_to_same_content_rows(mut sc
 		)]
 	);
 	assert!(scope.legacy.is_none());
+}
+
+#[rstest]
+#[case("event_task", "task.created")]
+#[case("messages_id", "message.created")]
+#[case("messages_legacy", "message.created")]
+#[tokio::test]
+async fn event_membership_errors_stop_disclosure(
+	mut scope: Scope,
+	#[case] boundary: &'static str,
+	#[case] kind: &str,
+) {
+	scope.fail = Some(boundary);
+	let data = if boundary == "messages_legacy" {
+		json!({"sender":"sender","content":"same content"})
+	} else {
+		json!({"id":Uuid::from_u128(1)})
+	};
+	let error = event_visible(&mut scope, &event(kind, data))
+		.await
+		.unwrap_err();
+	assert!(matches!(error,Error::Port(ref e) if e.to_string()=="resource adapter fault"));
+	assert_eq!(scope.calls.last().map(String::as_str), Some(boundary));
+}
+
+#[rstest]
+#[case::message("message.created", json!({"id":Uuid::from_u128(4),"run_id":Uuid::from_u128(9)}))]
+#[case::completion("task.completed", json!({"task_id":Uuid::from_u128(1),"message_id":Uuid::from_u128(4),"run_id":Uuid::from_u128(9)}))]
+#[tokio::test]
+async fn a_publishing_run_in_an_output_event_never_hands_its_disclosure_to_that_run(
+	mut scope: Scope,
+	#[case] kind: &str,
+	#[case] data: Value,
+) {
+	// The output's own reader decides, so the generic `run_id` lookup that would
+	// demand Run visibility from a channel reader is never reached.
+	assert_eq!(
+		event_visible(&mut scope, &event(kind, data)).await.unwrap(),
+		Some(true)
+	);
 }

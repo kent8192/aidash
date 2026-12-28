@@ -1,6 +1,6 @@
 use super::*;
 use aidash_domain::approval_rules::{APPROVAL_ADVANCE, MODE_BYPASS, RuleEffect};
-use aidash_domain::identity::tenancy::{MEMBERS, OWNER, initial_policy};
+use aidash_domain::identity::tenancy::{MEMBER_TOOL_APPROVAL, MEMBERS, OWNER, initial_policy};
 use aidash_domain::policy::{
 	Condition, Effect, Operand, Policy, ResourceSelector, Subject, SubjectKind, SubjectSelector,
 };
@@ -124,6 +124,15 @@ fn auto_needs_a_decider_that_can_judge_and_says_why_it_is_unavailable() {
 		assert!(allowed(&offered, ApprovalMode::Manual));
 		assert_eq!(reason(&offered, ApprovalMode::Manual), None);
 	}
+}
+
+#[test]
+fn a_mode_the_policy_withholds_says_policy_whatever_the_node_offers() {
+	let offered = modes(&bundle(), "alice", Availability::Missing, false, false);
+	assert_eq!(
+		reason(&offered, ApprovalMode::Bypass),
+		Some(ModeReason::Policy)
+	);
 }
 
 #[test]
@@ -256,6 +265,31 @@ fn a_generation_allow_rule_is_never_effective() {
 }
 
 #[test]
+fn a_rule_for_every_target_applies_to_the_real_ids_the_policy_names() {
+	// Arrange: members may approve only the real tool `crm`, not the
+	// representative id alone.
+	let mut bundle = bundle();
+	let approval = bundle
+		.policies
+		.iter_mut()
+		.find(|policy| policy.id == MEMBER_TOOL_APPROVAL)
+		.expect("members approve their tool calls");
+	approval.resources.ids = ["crm".to_owned()].into();
+	approval.condition = Some(Condition::Eq {
+		left: Operand::Resource {
+			path: "/operation".into(),
+		},
+		right: Operand::Literal {
+			value: json!("invoke"),
+		},
+	});
+	let every = rule(ApprovalKind::ToolCall, RuleTarget::Every);
+
+	// Act + Assert
+	assert!(effective(&bundle, "alice", &every, &[]));
+}
+
+#[test]
 fn a_rule_loses_its_effect_when_the_ceiling_is_lowered() {
 	// Arrange
 	let mut bundle = bundle();
@@ -312,4 +346,10 @@ fn a_deny_or_ask_rule_holds_whatever_the_ceiling() {
 		&origin(RuleEffect::Deny),
 		&[]
 	));
+}
+
+#[test]
+fn a_subject_the_policy_does_not_list_has_no_effective_rule() {
+	let tool = rule(ApprovalKind::ToolCall, RuleTarget::Every);
+	assert!(!effective(&bundle(), "mallory", &tool, &[]));
 }

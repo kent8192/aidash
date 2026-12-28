@@ -76,6 +76,27 @@ async fn a_minted_token_verifies_against_its_own_request() {
 	assert_eq!(FederationClaims::unverified(&token).unwrap(), minted);
 }
 
+#[tokio::test]
+async fn the_header_names_the_type_and_the_key_id() {
+	let token = signed(&claims()).await;
+	let header: Header = jws::decode(token.split('.').next().unwrap()).unwrap();
+	assert_eq!(
+		(
+			header.alg.as_str(),
+			header.typ.as_str(),
+			header.kid.as_str()
+		),
+		("EdDSA", "aidash-federation+jwt", KID)
+	);
+}
+
+#[tokio::test]
+async fn a_token_is_minted_only_for_the_signing_key() {
+	let mut other = claims();
+	other.kid = "another-key-id".into();
+	assert!(other.mint(&signer()).await.is_err());
+}
+
 #[rstest]
 #[case::body_changed(
 	b"{\"query\":\"y\"}",
@@ -128,6 +149,19 @@ async fn a_token_serves_only_the_request_it_was_minted_for(
 	);
 }
 
+#[tokio::test]
+async fn another_protocol_version_is_refused() {
+	let token = signed(&claims()).await;
+	let other = RequestBinding {
+		protocol: "0.3",
+		..request()
+	};
+	assert_eq!(
+		FederationClaims::verify(&token, &keys(), NOW, &other).unwrap_err(),
+		FederationFailure::Protocol
+	);
+}
+
 #[rstest]
 #[case::expires_now(|c: &mut FederationClaims| c.exp = NOW, FederationFailure::Expired)]
 #[case::expired(|c: &mut FederationClaims| { c.iat = NOW - 120; c.exp = NOW - 60 }, FederationFailure::Expired)]
@@ -150,6 +184,36 @@ async fn the_time_window_and_the_jti_are_checked(
 	);
 }
 
+#[rstest]
+#[case::now(0)]
+#[case::twenty_seconds_ahead(20)]
+#[case::the_whole_leeway(IAT_LEEWAY_SECS)]
+#[tokio::test]
+async fn a_sender_whose_clock_is_ahead_by_the_leeway_or_less_is_accepted(#[case] ahead: u64) {
+	let mut early = claims();
+	early.iat = NOW + ahead;
+	early.exp = NOW + ahead + 60;
+	let token = signed(&early).await;
+	FederationClaims::verify(&token, &keys(), NOW, &request()).unwrap();
+}
+
+#[tokio::test]
+async fn a_token_lives_for_exactly_the_ttl_and_not_a_second_longer() {
+	let mut limit = claims();
+	limit.iat = NOW - 60 + 1;
+	limit.exp = NOW + 1;
+	let token = signed(&limit).await;
+	FederationClaims::verify(&token, &keys(), NOW, &request()).unwrap();
+	let mut longer = claims();
+	longer.iat = NOW - 60;
+	longer.exp = NOW + 1;
+	let token = signed(&longer).await;
+	assert_eq!(
+		FederationClaims::verify(&token, &keys(), NOW, &request()).unwrap_err(),
+		FederationFailure::ClaimViolation
+	);
+}
+
 #[tokio::test]
 async fn an_unknown_key_and_a_wrong_key_are_different_failures() {
 	let token = signed(&claims()).await;
@@ -169,6 +233,19 @@ async fn an_unknown_key_and_a_wrong_key_are_different_failures() {
 }
 
 #[tokio::test]
+async fn a_tampered_payload_fails_its_signature() {
+	let token = signed(&claims()).await;
+	let mut parts: Vec<_> = token.split('.').map(str::to_owned).collect();
+	let mut payload: serde_json::Value = jws::decode(&parts[1]).unwrap();
+	payload["subject"] = "oidc:someone-else".into();
+	parts[1] = encode(&payload).unwrap();
+	assert_eq!(
+		FederationClaims::verify(&parts.join("."), &keys(), NOW, &request()).unwrap_err(),
+		FederationFailure::InvalidSignature
+	);
+}
+
+#[tokio::test]
 async fn the_header_and_claim_key_ids_must_agree() {
 	let mut payload = claims();
 	payload.kid = "another-key-id".into();
@@ -176,6 +253,17 @@ async fn the_header_and_claim_key_ids_must_agree() {
 	assert_eq!(
 		FederationClaims::verify(&token, &keys(), NOW, &request()).unwrap_err(),
 		FederationFailure::ClaimViolation
+	);
+}
+
+#[tokio::test]
+async fn a_payload_with_an_unknown_claim_is_refused_even_when_signed() {
+	let mut payload = serde_json::to_value(claims()).unwrap();
+	payload["admin"] = true.into();
+	let token = forged(KID, &payload).await;
+	assert_eq!(
+		FederationClaims::verify(&token, &keys(), NOW, &request()).unwrap_err(),
+		FederationFailure::Malformed
 	);
 }
 
@@ -256,4 +344,11 @@ async fn a_token_over_8192_bytes_is_refused_before_it_is_read() {
 		FederationClaims::verify(&token, &keys(), NOW, &request()).unwrap_err(),
 		FederationFailure::Malformed
 	);
+}
+
+#[test]
+fn the_body_digest_is_43_url_safe_characters() {
+	let digest = body_digest(b"");
+	assert_eq!(digest, "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU");
+	assert_eq!(digest.len(), 43);
 }

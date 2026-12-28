@@ -178,8 +178,8 @@ impl WorkQueueState {
 mod tests {
 	use super::*;
 	use crate::settlement::{
-		CheckFinding, DeliverableId, PilotDelivery, QueueAdmissionDecision, Sha256Digest,
-		VerificationAuthority,
+		CheckFinding, DeliverableId, PilotDelivery, PilotGateStatus, QueueAdmissionDecision,
+		Sha256Digest, UnverifiableReason, VerificationAuthority,
 	};
 	use crate::topology::QueueItemSpec;
 	use chrono::TimeZone as _;
@@ -441,6 +441,27 @@ mod tests {
 	}
 
 	#[rstest]
+	#[case(QueueItemStatus::Failed)]
+	#[case(QueueItemStatus::FoldConflict)]
+	#[case(QueueItemStatus::Cancelled)]
+	fn failed_samples_rotate_until_the_budget_ends(#[case] status: QueueItemStatus) {
+		let mut queue = bulk();
+		for n in 1..=3 {
+			assert_eq!(gate(&queue).sample_item(), Some(id(n).as_str()));
+			set(&mut queue, n, QueueItemStatus::Running);
+			observe(&mut queue, MOVED, "collector", t(n as i64));
+			set(&mut queue, n, status);
+			observe(&mut queue, MOVED, "collector", t(n as i64));
+			assert_eq!(gate(&queue).repair_attempts_used(), Some(n as u32));
+		}
+		assert_eq!(
+			gate(&queue).view().unwrap().status,
+			PilotGateStatus::Intervention
+		);
+		assert!((4..=11).all(|n| !queue.item_admitted(&id(n), t(9))));
+	}
+
+	#[rstest]
 	#[case(QueueItemStatus::WaitingOutage)]
 	#[case(QueueItemStatus::WaitingSignIn)]
 	#[case(QueueItemStatus::WaitingApiKey)]
@@ -455,6 +476,62 @@ mod tests {
 		assert_eq!(gate(&queue).repair_attempts_used(), Some(0));
 		assert_eq!(gate(&queue).sample_item(), Some(id(1).as_str()));
 		assert!(queue.item_admitted(&id(1), t(3)));
+	}
+
+	#[test]
+	fn the_deadline_passes_without_any_change_of_the_queue() {
+		let mut queue = bulk();
+		set(&mut queue, 1, QueueItemStatus::Completed);
+		observe(&mut queue, MOVED, "collector", t(0));
+		for input in [
+			PilotGateInput::DeliveryRecorded(PilotDelivery {
+				item_id: id(1),
+				attempt_id: AttemptId::for_queue_item(task(1)),
+				deliverable_id: DeliverableId::new(),
+				delivery_version: 0,
+				digest: Sha256Digest::parse(&"b".repeat(64)).unwrap(),
+			}),
+			PilotGateInput::StartCheck,
+		] {
+			tell(&mut queue, &input, t(0));
+		}
+		let conclude = PilotGateInput::ConcludeCheck {
+			check: Box::new(gate(&queue).pending_check().unwrap().clone()),
+			finding: CheckFinding::Unverifiable {
+				reason: UnverifiableReason::PermissionPending,
+			},
+		};
+		tell(&mut queue, &conclude, t(0));
+
+		assert!(observe(&mut queue, MOVED, "collector", t(899)).is_empty());
+		// A host that restarts long after the deadline settles it on its first pass.
+		let mut restarted: WorkQueueState =
+			serde_json::from_value(serde_json::to_value(&queue).unwrap()).unwrap();
+		assert!(!observe(&mut restarted, MOVED, "collector", t(5_000)).is_empty());
+		assert!(observe(&mut restarted, MOVED, "collector", t(5001)).is_empty());
+		assert_eq!(
+			gate(&restarted).view().unwrap().status,
+			PilotGateStatus::Intervention
+		);
+	}
+
+	#[test]
+	fn another_queue_or_a_stopped_one_is_not_observed() {
+		let mut queue = bulk();
+		let other = QueueId::new("acme", Uuid::from_u128(8), "ocr").unwrap();
+		let look = |queue: &WorkQueueState, id: &QueueId| {
+			queue.observe_pilot(
+				id,
+				PilotGateConfig::default(),
+				&endpoints("collector"),
+				MOVED,
+				|_| true,
+				t(1),
+			)
+		};
+		assert_eq!(look(&queue, &other), Err(GateRefusal::Conflict));
+		queue.stopped = true;
+		assert_eq!(look(&queue, &queue_id()), Ok(Vec::new()));
 	}
 }
 

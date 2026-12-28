@@ -19,3 +19,13 @@ fn egress_open_files(limits: Option<(u64, u64)>) -> serde_json::Value {
 		None => serde_json::Value::Null,
 	}
 }
+
+#[cfg(test)]
+#[test]
+fn warns_only_when_the_hard_limit_is_below_the_recommendation() {
+	assert_eq!(
+		egress_open_files(Some((1024, 65535)))["warning"],
+		"Raise the node's LimitNOFILE"
+	);
+	assert!(egress_open_files(Some((1024, 65536)))["warning"].is_null());
+}

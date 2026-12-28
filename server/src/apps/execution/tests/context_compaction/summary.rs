@@ -107,6 +107,47 @@ async fn history_offloading_cannot_fit_is_summarized_on_the_agents_own_model(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn an_invalid_automatic_summary_falls_through_to_inference(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+) {
+	// Arrange: the history needs a summary, and every summary answer is not JSON.
+	// A history rewrite invalidates the provider anchor. The retained
+	// assistant text must also exceed the soft fallback threshold.
+	let l = LongRun::new(runtime, json!({"compaction_threshold":12_000})).await;
+	let run = l.delegate().await;
+	talkative(&l, 10);
+	for _ in 0..8 {
+		l.summaries
+			.lock()
+			.unwrap()
+			.push_back(json!("not a summary"));
+	}
+
+	// Act
+	l.reply(json!({"role":"assistant","content":"Finished"}), 1);
+	let done = l.complete(run.id).await;
+
+	// Assert: the projection stays unsummarized and the attempt is recorded as invalid.
+	assert!(done.context.execution_summary.is_none());
+	let attempts = attempts(&l, run.id).await;
+	assert!(
+		attempts
+			.iter()
+			.any(|(_, outcome, _, _)| outcome.as_deref() == Some("invalid")),
+		"{attempts:?}"
+	);
+	assert!(
+		!l.events(run.id)
+			.await
+			.contains(&"context.compacted".to_owned())
+	);
+	l.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn reading_one_journal_range_repeatedly_requests_a_summary_while_the_request_fits(
 	#[future(awt)]
 	#[from(common::runtime)]
@@ -177,6 +218,65 @@ async fn reading_one_journal_range_repeatedly_requests_a_summary_while_the_reque
 			.filter(|u| u.purpose == "main")
 			.all(|u| u.estimated_tokens.is_none())
 	);
+	assert!(!done.context.offload_reads.summary_pending);
+	l.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn searching_the_journal_and_reading_distinct_pages_does_not_request_a_summary(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+) {
+	let l = LongRun::new(runtime, json!({})).await;
+	let run = l.delegate().await;
+	let needle = "ORIGINAL-JOURNAL-TEXT";
+	l.call("big", "plugin_0", json!({}), None);
+	l.tool_result(json!({"body": format!("{}{needle}{}", "東".repeat(500), "z".repeat(18_000))}));
+	let offloaded = l
+		.step_until(run.id, 16, |current| {
+			tool_results(current)
+				.iter()
+				.any(|(id, result)| id == "big" && result["journal"]["from_seq"].is_u64())
+		})
+		.await;
+	let results = tool_results(&offloaded);
+	let marker = &results.iter().find(|(id, _)| id == "big").unwrap().1;
+	let seq = marker["journal"]["from_seq"].as_u64().unwrap();
+	assert!(!marker.to_string().contains(needle));
+
+	l.call(
+		"search",
+		"journal_search",
+		json!({"query":needle.to_lowercase(),"from_seq":seq,"through_seq":seq}),
+		None,
+	);
+	for offset in [0, 200, 400] {
+		l.call(
+			&format!("page-{offset}"),
+			"journal_read",
+			json!({"from_seq":seq,"through_seq":seq,"offset":offset,"max_chars":200}),
+			None,
+		);
+	}
+	l.reply(json!({"role":"assistant","content":"Finished"}), 1);
+	let done = l.complete(run.id).await;
+
+	let results = tool_results(&done);
+	let search = &results.iter().find(|(id, _)| id == "search").unwrap().1;
+	let hits = search["results"].as_array().unwrap();
+	assert_eq!(hits.len(), 1);
+	assert_eq!(hits[0]["seq"], seq);
+	assert!(hits[0]["snippet"].as_str().unwrap().contains(needle));
+	for offset in [0, 200, 400] {
+		let id = format!("page-{offset}");
+		let page = &results.iter().find(|(call, _)| call == &id).unwrap().1;
+		assert_eq!(page["offset"], offset);
+		assert_eq!(page["next_offset"], offset + 200);
+		assert_eq!(page["text"].as_str().unwrap().chars().count(), 200);
+	}
+	assert!(l.summary_calls().is_empty());
 	assert!(!done.context.offload_reads.summary_pending);
 	l.close().await;
 }
@@ -397,6 +497,88 @@ async fn open_provider_outage_does_not_record_dispatch_or_consume_summary_allowa
 	.unwrap();
 	assert_eq!(dispatched_after, 1);
 
+	l.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn manual_recompaction_resumes_the_same_run_after_eight_failed_dispatches(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+) {
+	let l = LongRun::new(runtime, json!({})).await;
+	let run = l.delegate().await;
+	let control = format!("/api/executions/{}/control", run.id);
+	talkative(&l, 8);
+	// A real rejection starts recovery. Each manual Resume may re-run
+	// the Summary but cannot resend the rejected main projection.
+	l.reject(400, overflow_body());
+	// A second rejection after the eligible old step states are offloaded
+	// requires a Summary to reduce the protected assistant text.
+	l.reject(400, overflow_body());
+	l.reply(json!({"role":"assistant","content":"Finished"}), 1);
+	for _ in 0..8 {
+		l.summaries
+			.lock()
+			.unwrap()
+			.push_back(json!("invalid summary"));
+	}
+	for count in 1..=8 {
+		l.context_paused(run.id, Failure::SummaryInvalid).await;
+		assert_eq!(l.summary_calls().len(), count);
+		let (status, body) =
+			common::post(&l.app, &l.token, &control, json!({"action":"resume"})).await;
+		assert_eq!(status, 200, "{body}");
+	}
+	let paused = l
+		.context_paused(run.id, Failure::SummaryAllowanceExhausted)
+		.await;
+	let details = paused.recovery.summary_exhaustion.unwrap();
+	assert_eq!(details.used, 8);
+	assert_eq!(details.limit, 8);
+	assert!(details.needed_tokens > 0);
+	assert_eq!(l.summary_calls().len(), 8);
+	assert_eq!(attempts(&l, run.id).await.len(), 8);
+	let journal = l.journal(run.id).await;
+	let request = json!({"action":"resume", "manual_recompaction":details.pause_id});
+	let (first, duplicate) = tokio::join!(
+		common::post(&l.app, &l.token, &control, request.clone()),
+		common::post(&l.app, &l.token, &control, request),
+	);
+	assert!(
+		matches!((first.0, duplicate.0), (200, 409) | (409, 200)),
+		"{first:?} {duplicate:?}"
+	);
+	let resumed = l.run(run.id).await;
+	assert_eq!(resumed.control, RunControl::Active);
+	assert_eq!(resumed.recovery.manual_summary, Some(details));
+	assert_eq!(
+		resumed.context.binding_snapshot,
+		paused.context.binding_snapshot
+	);
+	let done = l.complete(run.id).await;
+	assert!(done.recovery.manual_summary.is_none());
+	assert!(done.context.execution_summary.is_some());
+	assert!(l.journal(run.id).await.starts_with(&journal));
+	let events = l.events(run.id).await;
+	assert_eq!(
+		events
+			.iter()
+			.filter(|e| *e == "execution.manual_recompaction")
+			.count(),
+		1
+	);
+	let summaries = l.summary_calls().len();
+	assert!(summaries >= 9);
+	assert_eq!(
+		summaries,
+		l.usage(run.id)
+			.await
+			.iter()
+			.filter(|row| row.purpose == "summary")
+			.count()
+	);
 	l.close().await;
 }
 

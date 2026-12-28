@@ -5,12 +5,16 @@ import {
   FAVORITES_TAB,
   OTHER_TAB,
   effortOptions,
+  favoritesKey,
+  initialTab,
   modelsForTab,
   parseFavorites,
   railTabs,
   readFavorites,
   searchModels,
   toggleFavorite,
+  vendorMark,
+  vendorOf,
   vendorRail,
   writeFavorites,
 } from "../src/model-picker-catalog.ts";
@@ -68,6 +72,26 @@ test("the rail ranks the ten largest vendors by count and puts the rest in Other
   );
 });
 
+test("a vendor named other never shares the Other tab id", () => {
+  const models = [model("other/model"), model("vendor/fixture")];
+  const rail = vendorRail(models);
+  assert.equal(rail.other, false);
+  assert.deepEqual(railTabs(rail), [FAVORITES_TAB, "other", "vendor"]);
+  assert.deepEqual(
+    modelsForTab(models, "other", rail, []).map((m) => m.id),
+    ["other/model"],
+  );
+});
+
+test("vendors come from the slug prefix, with alias tildes folded in", () => {
+  assert.equal(vendorOf("anthropic/claude"), "anthropic");
+  assert.equal(vendorOf("~openai/gpt-latest"), "openai");
+  assert.equal(vendorOf("no-slash"), null);
+  assert.equal(vendorOf("/leading"), null);
+  assert.equal(vendorMark("~openai"), "O");
+  assert.equal(vendorMark("z-ai"), "Z");
+});
+
 test("search spans every vendor and matches every word in name or slug", () => {
   const models = [
     model("openai/gpt-5", "GPT-5"),
@@ -89,6 +113,19 @@ test("search spans every vendor and matches every word in name or slug", () => {
   assert.deepEqual(searchModels(models, "pro sonnet"), []);
 });
 
+test("the picker opens on favorites when one is listed, else the largest vendor", () => {
+  const models = catalog({ openai: 2, anthropic: 1 });
+  const rail = vendorRail(models);
+  assert.equal(initialTab(models, rail, []), "openai");
+  // A favorite the catalog no longer lists does not count.
+  assert.equal(initialTab(models, rail, ["gone/model"]), "openai");
+  assert.equal(initialTab(models, rail, ["anthropic/m0"]), FAVORITES_TAB);
+  assert.deepEqual(
+    modelsForTab(models, FAVORITES_TAB, rail, ["anthropic/m0", "gone/model"]),
+    [model("anthropic/m0")],
+  );
+});
+
 test("efforts follow the canonical order and only what the catalog supports", () => {
   assert.deepEqual(
     effortOptions({
@@ -98,6 +135,37 @@ test("efforts follow the canonical order and only what the catalog supports", ()
     }),
     ["none", "minimal", "low", "xhigh", "max"],
   );
+});
+
+test("mandatory reasoning offers no None, and no reasoning offers no efforts", () => {
+  assert.deepEqual(
+    effortOptions({
+      supported_efforts: ["high", "low", "none"],
+      mandatory: true,
+      default_effort: "low",
+    }),
+    ["low", "high"],
+  );
+  assert.deepEqual(effortOptions(null), []);
+  assert.deepEqual(effortOptions(undefined), []);
+  assert.deepEqual(
+    effortOptions({
+      supported_efforts: null,
+      mandatory: false,
+      default_effort: null,
+    }),
+    [],
+  );
+});
+
+test("favorites are keyed per Tenant and Subject", () => {
+  assert.equal(favoritesKey(), "aidash-model-favorites");
+  assert.equal(favoritesKey("acme"), "aidash-model-favorites:acme");
+  assert.equal(
+    favoritesKey("acme", "user:a@b"),
+    "aidash-model-favorites:acme:user%3Aa%40b",
+  );
+  assert.notEqual(favoritesKey("acme", "a"), favoritesKey("acme", "b"));
 });
 
 test("malformed favorites storage reads as an empty or cleaned list", () => {

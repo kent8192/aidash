@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { groupDepartures } from "../src/topology/playbook-plan.ts";
+import {
+  departureTask,
+  groupDepartures,
+} from "../src/topology/playbook-plan.ts";
 
 const books = { id: "books", version: "1.0.0" };
 const consulting = { id: "consulting", version: "2.0.0" };
@@ -72,5 +75,68 @@ test("several Playbooks group by Playbook first", () => {
       ["books", "write"],
       ["consulting", "review"],
     ],
+  );
+});
+
+test("seat_filled entries are answered apart and need no reason", () => {
+  const plan = {
+    use: "adapted",
+    items: [{ ...books, name: "Books to Skills" }],
+    departures: [],
+    seat_filled: [
+      {
+        key: "seat_filled:write/checker",
+        playbook: books,
+        description: "checker filled by researcher.",
+        seat: { kind: "agent", ref: "researcher" },
+      },
+    ],
+    tasks: [],
+  };
+  const [group] = groupDepartures(plan);
+  assert.equal(group.changes.length, 0);
+  assert.equal(group.filled.length, 1);
+});
+
+test("Task status also groups a Task that has no departures", () => {
+  const plan = {
+    use: "as_written",
+    items: [{ ...books, name: "Books to Skills" }],
+    departures: [],
+    seat_filled: [],
+    tasks: [
+      { playbook: books, task: "write", status: "not_started" },
+      { playbook: books, task: "themes", status: "left_out" },
+    ],
+  };
+  const groups = groupDepartures(plan);
+  assert.deepEqual(
+    groups.map((group) => [
+      group.task,
+      group.statuses.map(({ status }) => status),
+    ]),
+    [
+      ["write", ["not_started"]],
+      ["themes", ["left_out"]],
+    ],
+  );
+});
+
+test("a task_removed key names the Task without its Playbook prefix", () => {
+  assert.equal(
+    departureTask({
+      key: "task_removed:books.write",
+      playbook: books,
+      description: "",
+    }),
+    "write",
+  );
+  assert.equal(
+    departureTask({
+      key: "left_as_written",
+      playbook: books,
+      description: "",
+    }),
+    null,
   );
 });

@@ -153,3 +153,23 @@ run "deploy_boundary" {
     error_message = "Log-match alerts need a rate limit and a recipient."
   }
 }
+run "alerts_need_a_recipient" {
+  command = plan
+  variables {
+    byok_broker_environments = ["test"]
+    security_alert_emails    = []
+  }
+  expect_failures = [var.security_alert_emails]
+}
+run "alerts_reject_malformed_recipient" {
+  command = plan
+  variables { security_alert_emails = ["not-an-email"] }
+  expect_failures = [var.security_alert_emails]
+}
+run "no_boundary_without_brokers" {
+  command = plan
+  assert {
+    condition     = length(google_iam_deny_policy.deploy_broker_boundary) == 0 && length(google_tags_tag_key.broker) == 0 && length(google_tags_tag_binding.broker) == 0 && length(google_tags_tag_binding.tenant_secret_broker) == 0
+    error_message = "A deployment without broker accounts creates no tag or deny policy."
+  }
+}

@@ -136,6 +136,40 @@ fn expected() -> Vec<&'static str> {
 	]
 }
 #[rstest]
+#[case::unspecified(None)]
+#[case::allowed(Some(true))]
+#[case::denied(Some(false))]
+#[tokio::test]
+async fn memory_reads_require_explicit_opt_in(
+	mut scope: Scope,
+	run: RunMetadata,
+	mut agent: AgentConfig,
+	#[case] setting: Option<bool>,
+) {
+	agent.conversation_memory = setting == Some(true);
+	authorize(&mut scope, &run, &agent).await.unwrap();
+	assert_eq!(
+		scope.calls,
+		if setting != Some(true) {
+			expected()[..5].to_vec()
+		} else {
+			expected()
+		}
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn disabled_core_capabilities_skip_only_context_authority(
+	mut scope: Scope,
+	run: RunMetadata,
+	mut agent: AgentConfig,
+) {
+	agent.core_capabilities.files = false;
+
+	authorize(&mut scope, &run, &agent).await.unwrap();
+	assert_eq!(scope.calls, expected()[1..]);
+}
+#[rstest]
 #[case::core_enabled(true)]
 #[case::core_disabled(false)]
 #[tokio::test]
@@ -172,6 +206,29 @@ async fn remote_inference_checks_model_and_skills_without_local_context_lineage_
 	assert_eq!(scope.calls, expected()[2..5]);
 }
 #[rstest]
+#[tokio::test]
+async fn repeated_skill_dependencies_keep_their_order_and_every_current_decision(
+	mut scope: Scope,
+	run: RunMetadata,
+	mut agent: AgentConfig,
+) {
+	agent.skills = vec![reference("second"), reference("first"), reference("second")];
+	authorize(&mut scope, &run, &agent).await.unwrap();
+	assert_eq!(
+		scope.calls,
+		vec![
+			"context",
+			"live",
+			"model:model.infer",
+			"second:skill.use",
+			"first:skill.use",
+			"second:skill.use",
+			"memory",
+			"memory.read"
+		]
+	);
+}
+#[rstest]
 #[case::model("model:model.infer")]
 #[case::skill("first:skill.use")]
 #[case::memory("memory.read")]
@@ -189,5 +246,32 @@ async fn revocation_at_any_current_resource_prevents_inference(
 	));
 	let expected = expected();
 	let last = expected.iter().position(|name| *name == action).unwrap();
+	assert_eq!(scope.calls, expected[..=last]);
+}
+#[rstest]
+#[case::context("context")]
+#[case::lineage("live")]
+#[case::model("model:model.infer")]
+#[case::first_skill("first:skill.use")]
+#[case::second_skill("second:skill.use")]
+#[case::memory_resource("memory")]
+#[case::memory_read("memory.read")]
+#[tokio::test]
+async fn adapter_faults_preserve_the_boundary_without_reading_later_resources(
+	mut scope: Scope,
+	run: RunMetadata,
+	agent: AgentConfig,
+	#[case] boundary: &'static str,
+) {
+	scope.fail = Some(boundary);
+	let Error::Port(error) = authorize(&mut scope, &run, &agent).await.err().unwrap() else {
+		panic!("expected inference authority fault")
+	};
+	assert_eq!(
+		error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+		format!("{boundary} fault")
+	);
+	let expected = expected();
+	let last = expected.iter().position(|name| *name == boundary).unwrap();
 	assert_eq!(scope.calls, expected[..=last]);
 }

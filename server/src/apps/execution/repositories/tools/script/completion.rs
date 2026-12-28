@@ -178,3 +178,34 @@ fn may_receive<'a>(
 		found.value
 	})
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use rstest::rstest;
+
+	fn schema() -> Value {
+		json!({"type":"object","required":["total"],"properties":{"total":{"type":"integer"}}})
+	}
+
+	#[rstest]
+	fn an_answer_without_a_schema_is_its_text() {
+		assert_eq!(answer("done", None), Ok(json!("done")));
+	}
+
+	#[rstest]
+	fn an_answer_with_a_schema_is_its_json() {
+		assert_eq!(
+			answer(r#"{"total":3}"#, Some(&schema())),
+			Ok(json!({"total":3}))
+		);
+	}
+
+	#[rstest]
+	#[case::not_json("COMPLETED")]
+	#[case::wrong_shape(r#"{"total":"three"}"#)]
+	fn a_wrong_answer_names_what_to_correct(#[case] text: &str) {
+		let reason = answer(text, Some(&schema())).unwrap_err();
+		assert!(reason.contains("schema"), "{reason}");
+	}
+}

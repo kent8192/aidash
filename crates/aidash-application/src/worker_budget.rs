@@ -1214,6 +1214,74 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn reassigning_a_permit_keeps_global_usage_and_releases_once() {
+		let budget = WorkingMemoryBudget::new(1024);
+		let mut permit = budget.try_acquire("__worker_slot__", 1024, "step").unwrap();
+		permit.assign_tenant("tenant-a".into());
+		let snapshot = budget.snapshot();
+		assert_eq!(snapshot.used_bytes, 1024);
+		assert_eq!(snapshot.per_tenant_used.get("tenant-a"), Some(&1024));
+		assert!(!snapshot.per_tenant_used.contains_key("__worker_slot__"));
+		assert!(matches!(
+			budget.try_acquire("tenant-b", 1, "step"),
+			Err(BudgetRefusal::Exhausted { .. })
+		));
+		drop(permit);
+		let snapshot = budget.snapshot();
+		assert_eq!(snapshot.used_bytes, 0);
+		assert!(snapshot.per_tenant_used.is_empty());
+	}
+
+	#[tokio::test]
+	async fn oversized_single_operation_fails_fast() {
+		let budget = WorkingMemoryBudget::new(1024);
+		let err = budget.acquire("tenant-a", 2048, "step").await.unwrap_err();
+		assert!(matches!(
+			err,
+			BudgetRefusal::ExceedsCeiling {
+				requested: 2048,
+				ceiling: 1024,
+				..
+			}
+		));
+	}
+
+	#[tokio::test]
+	async fn holding_lock_never_waits_and_requests_release_and_readmit() {
+		let budget = WorkingMemoryBudget::new(1024);
+		let _held = budget.acquire("tenant-a", 1024, "step").await.unwrap();
+		let err = with_held_lock(budget.acquire("tenant-a", 128, "escalate"))
+			.await
+			.unwrap_err();
+		assert!(matches!(
+			err,
+			BudgetRefusal::NeedsReleaseAndReadmit {
+				requested: 128,
+				used: 1024,
+				ceiling: 1024,
+				reason: "escalate",
+				..
+			}
+		));
+		drop(_held);
+		let grown = budget.acquire("tenant-a", 128, "escalate").await.unwrap();
+		assert_eq!(grown.total_bytes(), 128);
+	}
+
+	#[tokio::test]
+	async fn sub_allocation_prevents_double_permitting_and_releases_on_drop() {
+		let budget = WorkingMemoryBudget::new(1024);
+		let permit = budget.acquire("tenant-a", 512, "step").await.unwrap();
+		let child = permit.try_sub_allocate(256).expect("covered by step");
+		assert!(permit.try_sub_allocate(300).is_none());
+		assert_eq!(budget.snapshot().used_bytes, 512);
+		drop(child);
+		assert!(permit.try_sub_allocate(512).is_some());
+		drop(permit);
+		assert_eq!(budget.snapshot().used_bytes, 0);
+	}
+
+	#[tokio::test]
 	async fn cancelled_waiter_does_not_leak_permits_or_block_others() {
 		let budget = WorkingMemoryBudget::new(100);
 		let first = budget.acquire("t1", 100, "step").await.unwrap();
@@ -1258,6 +1326,32 @@ mod tests {
 		assert_eq!(content, "hello world!");
 		assert!(!path.exists());
 		assert_eq!(spool.snapshot().used_bytes, 0);
+	}
+
+	#[test]
+	fn spool_exhaustion_and_ttl_expiry_behave_as_specified() {
+		let dir = TestDir::new();
+		let spool = WorkerSpool::new(dir.path().to_path_buf(), 10).unwrap();
+		let _held = SpoolCapture::open(&spool, "t1", 8).unwrap();
+		let err = SpoolCapture::open(&spool, "t2", 4).err().unwrap();
+		assert!(matches!(err, BudgetRefusal::Exhausted { .. }));
+
+		let file = spool.try_create("t3", 2, "closing_capture").unwrap();
+		fs::write(file.path(), b"ok").unwrap();
+		let captured = CapturedSpoolRequest {
+			provider: "openrouter".into(),
+			wire: aidash_domain::model::WireApi::Chat,
+			session: None,
+			captured_at: Instant::now() - CapturedSpoolRequest::TTL,
+			file,
+		};
+		assert!(captured.is_expired(Instant::now()));
+		assert!(
+			captured
+				.into_wire_request(Instant::now())
+				.unwrap()
+				.is_none()
+		);
 	}
 
 	#[tokio::test]

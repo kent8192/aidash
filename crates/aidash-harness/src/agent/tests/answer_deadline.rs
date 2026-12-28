@@ -102,6 +102,45 @@ async fn a_question_of_a_person_with_a_deadline_wakes_the_run_that_many_seconds_
 
 #[rstest]
 #[tokio::test]
+async fn a_person_without_a_deadline_is_waited_for(mut fixture: Fixture) {
+	// Arrange
+	asks(&mut fixture, None);
+
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert
+	assert_eq!(answer_by(&fixture.run), None);
+	assert!(
+		fixture
+			.backend
+			.calls()
+			.contains(&"authority.answer_deadline")
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn another_nodes_person_has_no_deadline_here(mut fixture: Fixture) {
+	// Arrange
+	asks(&mut fixture, Some(120));
+	Arc::get_mut(&mut fixture.backend.0).unwrap().remote_home = true;
+
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert
+	assert_eq!(answer_by(&fixture.run), None);
+	assert!(
+		!fixture
+			.backend
+			.calls()
+			.contains(&"authority.answer_deadline")
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_failed_subtask_intervention_waits_for_its_answer_whatever_the_deadline(
 	mut fixture: Fixture,
 ) {
@@ -167,6 +206,28 @@ async fn the_system_answers_a_question_nobody_answered_by_the_deadline(mut fixtu
 			.is_some_and(|message| message.contains("continue on your own judgment")),
 		"the model is told to go on: {heard}"
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_answer_that_came_before_the_deadline_wins(mut fixture: Fixture) {
+	// Arrange
+	let request = Uuid::from_u128(0x413);
+	let answer = json!({"answer":"the second"});
+	journal(&fixture, request, "QUESTION", Some(answer.clone()));
+	waits(
+		&mut fixture,
+		request,
+		Some(Utc::now() - Duration::seconds(1)),
+	);
+
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert
+	assert_eq!(closed(&fixture), 0);
+	assert_eq!(heard(&fixture.run), answer);
+	assert_eq!(fixture.run.phase(), RunPhase::Thinking);
 }
 
 #[rstest]

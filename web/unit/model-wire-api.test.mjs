@@ -19,9 +19,41 @@ const model = {
   cost: {},
 };
 
+test("an explicit wire API is stored and the server default is omitted", () => {
+  for (const wireApi of ["chat", "responses"])
+    assert.equal(
+      modelDefinitionConfig("openrouter", model, wireApi).wire_api,
+      wireApi,
+    );
+  assert.ok(!("wire_api" in modelDefinitionConfig("openrouter", model, "")));
+  assert.ok(!("wire_api" in modelDefinitionConfig("openrouter", model)));
+});
+
 test("only an OpenRouter definition declares a wire API", () => {
   for (const source of ["chatgpt", "keyless"])
     assert.ok(
       !("wire_api" in modelDefinitionConfig(source, model, "responses")),
+    );
+});
+
+test("only a Keyless definition carries an optional model_family when non-empty", () => {
+  assert.equal(
+    modelDefinitionConfig("keyless", { ...model, model_family: " qwen " })
+      .model_family,
+    "qwen",
+  );
+  assert.ok(!("model_family" in modelDefinitionConfig("keyless", model)));
+  assert.ok(
+    !(
+      "model_family" in
+      modelDefinitionConfig("keyless", { ...model, model_family: "   " })
+    ),
+  );
+  for (const source of ["openrouter", "chatgpt"])
+    assert.ok(
+      !(
+        "model_family" in
+        modelDefinitionConfig(source, { ...model, model_family: "qwen" })
+      ),
     );
 });

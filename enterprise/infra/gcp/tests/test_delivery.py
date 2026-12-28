@@ -101,6 +101,12 @@ class ProductionAuthorizationTests(unittest.TestCase):
     def authorize(self, config=None):
         return delivery.authorize_production(config or CONFIG, MAIN, lambda config, sha: self.ci.append(sha))
 
+    def test_human_merge_preserves_original_bundle_and_records_actual_main(self):
+        candidate = self.authorize()
+        self.assertEqual((candidate["sha"], candidate["main_sha"]), (SOURCE, MAIN))
+        self.assertEqual(candidate["release"], {"source_sha": SOURCE, "trusted_sha": SOURCE, "images": IMAGES})
+        self.assertEqual(self.ci, [MAIN, SOURCE])
+
     def test_bundle_built_from_another_commit_is_refused_even_when_it_is_a_main_ancestor(self):
         self.store.objects[f"deployments/develop/{SOURCE}.json"] = (dict(self.receipt, trusted_sha=TRUSTED), 1)
         with self.assertRaises(Refused):
@@ -128,11 +134,24 @@ class ProductionAuthorizationTests(unittest.TestCase):
                 self.authorize(dict(CONFIG, **change))
         self.assertEqual(self.ci, [])
 
+    def test_main_hotfix_or_changed_merge_tree_requires_new_staging_validation(self):
+        key = "repos/kent8192/aidash/git/commits/" + MAIN
+        for commit in [{"tree": {"sha": "changed"}, "parents": [{"sha": BASE}]}, {"tree": {"sha": "tree"}, "parents": []}]:
+            self.api[key] = commit
+            with self.assertRaises(Refused):
+                self.authorize()
+
     def test_forged_release_metadata_or_bot_merge_cannot_authorize(self):
         original = deepcopy(self.pr)
         for change in [{"user": {"login": "attacker"}}, {"merged_by": {"login": "automation", "type": "Bot"}}, {"merge_commit_sha": BASE}, {"body": "ordinary PR"}]:
             self.pr.clear()
             self.pr.update(deepcopy(original) | change)
+            with self.subTest(change=change), self.assertRaises(Refused):
+                self.authorize()
+
+    def test_failed_stale_or_mutable_staging_evidence_cannot_deploy(self):
+        for change in [{"status": "failed"}, {"source_sha": BASE}, {"occurred_at": -1000000}, {"images": dict(IMAGES, app="app:latest")}]:
+            self.store.objects[f"deployments/develop/{SOURCE}.json"] = (dict(self.receipt, **change), 1)
             with self.subTest(change=change), self.assertRaises(Refused):
                 self.authorize()
 
@@ -165,6 +184,38 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual((latest["generation"], latest["run_id"]), (2, 124))
         self.assertEqual(len(self.receipts.objects), 3)
 
+    def test_failed_receipt_is_retried_after_automatic_stop(self):
+        entry = self.lifecycle.state["environments"]["develop"]
+        entry.update(status="failed", failed_deployment_generation=1)
+        with patch.object(self.notifications, "write", side_effect=RuntimeError("unavailable")), self.assertRaises(RuntimeError):
+            delivery.flush_outcomes(self.config, self.lifecycle)
+        self.lifecycle.state["environments"]["develop"]["status"] = "stopped"
+        delivery.flush_outcomes(self.config, self.lifecycle)
+        self.assertEqual(self.lifecycle.state["environments"]["develop"].get("outcome_published"), "failed")
+        self.assertEqual(next(iter(self.notifications.objects.values()))[0]["status"], "failed")
+
+    def test_retained_legacy_hosts_defer_publication_without_failing_the_run(self):
+        environments = self.lifecycle.state["environments"]
+        # The unchanged-running path stamps outcome_at on a retained legacy host.
+        environments["pr-7"] = dict(environments["develop"], kind="pr", hostname_token=None)
+        del environments["develop"]["hostname_token"]
+        delivery.flush_outcomes(self.config, self.lifecycle)
+        self.assertEqual(self.notifications.objects, {})
+        self.assertEqual(self.receipts.objects, {})
+        self.assertNotIn("outcome_published", environments["develop"])
+        # Its next verified deployment issues a token and publishes normally.
+        environments["develop"]["hostname_token"] = "f" * 32
+        delivery.flush_outcomes(self.config, self.lifecycle)
+        self.assertEqual(len(self.notifications.objects), 1)
+
+    def test_evidence_storage_failure_keeps_deployment_ready_for_outbox_retry(self):
+        with patch.object(self.notifications, "write", side_effect=RuntimeError("unavailable")), self.assertRaises(RuntimeError):
+            delivery.flush_outcomes(self.config, self.lifecycle)
+        self.assertEqual(self.lifecycle.state["environments"]["develop"]["status"], "ready")
+        self.assertFalse(self.lifecycle.state["environments"]["develop"].get("outcome_published", False))
+        delivery.flush_outcomes(self.config, self.lifecycle)
+        self.assertEqual(len(self.notifications.objects), 1)
+
     def test_later_trusted_revalidation_recovers_evidence_without_redeploy_or_duplicate_mail(self):
         with patch.object(self.notifications, "write", side_effect=RuntimeError("unavailable")), self.assertRaises(RuntimeError):
             delivery.flush_outcomes(self.config, self.lifecycle)
@@ -180,6 +231,54 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(notice["run_id"], "123")
         self.assertEqual(len(self.notifications.objects), 1)
         verify.assert_called_once()
+
+    def test_failed_artifact_upload_recovers_even_after_the_mail_outcome_was_acknowledged(self):
+        delivery.flush_outcomes(self.config, self.lifecycle)
+        self.assertEqual(self.lifecycle.state["environments"]["develop"]["outcome_published"], "ready")
+        prefix = "repos/kent8192/aidash"
+        replies = {prefix + "/actions/runs/123": {"workflow_id": 1, "status": "completed", "conclusion": "success", "head_branch": "develop/0.1.0"},
+                   prefix + "/actions/workflows/gcp-environments.yml": {"id": 1},
+                   prefix + "/actions/runs/123/artifacts?per_page=100": {"artifacts": []}}
+        with TemporaryDirectory() as directory, patch.dict(os.environ, {"GITHUB_RUN_ID": "124", "RUNNER_TEMP": directory}), patch.object(delivery, "github", side_effect=lambda key: replies[key]), patch.object(controller, "verify_source"), patch.object(controller.kube, "health", return_value=SOURCE), patch.object(controller, "public_health"):
+            terraform = unittest.mock.Mock()
+            terraform.outputs.return_value = {"develop": {}}
+            controller.validate_staging_publication(self.config, self.lifecycle, terraform)
+            delivery.flush_outcomes(self.config, self.lifecycle)
+            self.assertTrue(delivery.export_staging_receipt(self.config, self.lifecycle))
+        self.assertEqual(len(self.notifications.objects), 1)
+        receipt, _ = self.receipts.read(f"deployments/develop/{SOURCE}.json")
+        self.assertEqual(receipt["run_id"], 124)
+
+    def test_outbox_keeps_the_original_controller_sha_across_partial_publication_retry(self):
+        with patch.object(self.receipts, "write", side_effect=RuntimeError("unavailable")), self.assertRaises(RuntimeError):
+            delivery.flush_outcomes(self.config, self.lifecycle)
+        with patch.object(delivery, "trusted_revision", return_value=BASE):
+            delivery.flush_outcomes(self.config, self.lifecycle)
+        self.assertEqual(len(self.notifications.objects), 1)
+        notice = next(iter(self.notifications.objects.values()))[0]
+        self.assertEqual(notice["trusted_sha"], TRUSTED)
+        self.assertEqual(self.lifecycle.state["environments"]["develop"]["outcome_published"], "ready")
+
+    def test_public_artifact_omits_private_hostname_and_uses_exact_schema(self):
+        delivery.flush_outcomes(self.config, self.lifecycle)
+        with TemporaryDirectory() as directory, patch.dict(os.environ, {"RUNNER_TEMP": directory}):
+            self.assertTrue(delivery.export_staging_receipt(self.config, self.lifecycle))
+            artifact = json.loads((Path(directory) / "staging-receipt.json").read_text())
+        self.assertEqual(set(artifact), {"protocol", "source_sha", "trusted_sha", "generation", "status", "images", "run_id"})
+        self.assertIs(type(artifact["run_id"]), int)
+        self.assertNotIn("preview.aidash.run", json.dumps(artifact))
+
+    def test_recovered_failure_publishes_ready_in_the_same_generation(self):
+        entry = self.lifecycle.state["environments"]["develop"]
+        entry["status"] = "failed"
+        delivery.flush_outcomes(self.config, self.lifecycle)
+        with patch.object(controller.time, "time", return_value=200):
+            controller.update_entry(self.lifecycle, "develop", 1, status="ready")
+        delivery.flush_outcomes(self.config, self.lifecycle)
+        notices = [value[0]["status"] for value in self.notifications.objects.values()]
+        self.assertEqual(sorted(notices), ["failed", "ready"])
+        receipt, _ = self.receipts.read(f"deployments/develop/{SOURCE}.json")
+        self.assertEqual(receipt["status"], "ready")
 
     def test_recurring_ready_outcome_does_not_collide_with_previous_ready(self):
         delivery.flush_outcomes(self.config, self.lifecycle)
@@ -281,6 +380,14 @@ class AutomaticStagingTests(unittest.TestCase):
             replies[prefix + f"/actions/workflows/gcp-production.yml/runs?event=workflow_dispatch&head_sha={MAIN}&per_page=100"]["workflow_runs"] = [{"status": "in_progress"}]
             self.assertFalse(delivery.dispatch_production(CONFIG, {"workflow_run": completed}))
             effects.assert_not_called()
+
+    def test_main_ci_gate_requires_push_on_the_main_branch(self):
+        completed = {"head_sha": MAIN, "status": "completed", "conclusion": "success", "event": "pull_request", "head_branch": "release/candidate"}
+        with patch.object(controller, "github", return_value={"workflow_runs": [completed]}):
+            with self.assertRaises(Refused):
+                controller.ci_success(dict(CONFIG, required_ci_branch="main"), MAIN)
+            completed.update(event="push", head_branch="main")
+            controller.ci_success(dict(CONFIG, required_ci_branch="main"), MAIN)
 
     def test_exact_develop_push_creates_staging_but_a_superseded_sha_does_not(self):
         config = {"repository": "kent8192/aidash", "develop_branch": "develop/0.1.0", "release_flow_enabled": True}

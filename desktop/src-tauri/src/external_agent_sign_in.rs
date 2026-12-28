@@ -459,6 +459,24 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn reports_port_in_use_when_local_port_is_occupied() {
+		let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let port = occupied.local_addr().unwrap().port();
+		let auth_url = format!(
+			"https://auth.openai.com/oauth/authorize?response_type=code&state=s&redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2Fauth%2Fcallback"
+		);
+		let relay = Relay::default();
+		assert_eq!(
+			relay
+				.prepare("req-busy", "codex", &auth_url)
+				.await
+				.err()
+				.as_deref(),
+			Some(PORT_IN_USE)
+		);
+	}
+
+	#[tokio::test]
 	async fn rejects_untrusted_authorization_origins() {
 		let relay = Relay::default();
 		assert!(

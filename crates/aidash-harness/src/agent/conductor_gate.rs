@@ -274,3 +274,23 @@ pub(super) async fn participant_reply_wake(
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_handoff_awaits_the_tasks_it_narrows_to() {
+		let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+		let team = ToolContinuation::AwaitTeam(TeamWaitCause::Handoff {
+			tasks: vec![a, b],
+			wait_tasks: Some(vec![b]),
+		});
+		assert_eq!(awaited_tasks(&team), vec![b]);
+		assert_eq!(
+			awaited_tasks(&ToolContinuation::AwaitSingleHandoff { task_id: a }),
+			vec![a]
+		);
+		assert!(awaited_tasks(&ToolContinuation::Continue).is_empty());
+	}
+}

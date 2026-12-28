@@ -58,3 +58,30 @@ fn publication_ignores_other_scopes_and_does_not_readmit_unchanged_images() {
 		matches!(&changes[0], ImageChange::Removed { file_id, .. } if *file_id == Uuid::from_u128(2))
 	);
 }
+
+#[test]
+fn received_images_are_current_files_of_the_receiving_working_area() {
+	let current = vec![file(
+		7,
+		"transfer/image.png",
+		"image/png",
+		FileScope::Received,
+	)];
+	let changes = image_changes(&[], &current);
+	assert!(
+		matches!(&changes[..], [ImageChange::Published { file_id, .. }] if *file_id == Uuid::from_u128(7))
+	);
+}
+
+#[test]
+fn removing_a_generic_file_retires_any_pending_legacy_candidate() {
+	let previous = vec![file(
+		8,
+		"unknown",
+		"application/octet-stream",
+		FileScope::Working,
+	)];
+	assert!(
+		matches!(&image_changes(&previous, &[])[..], [ImageChange::Removed { file_id, .. }] if *file_id == Uuid::from_u128(8))
+	);
+}

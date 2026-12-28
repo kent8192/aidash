@@ -117,3 +117,52 @@ fn another_node_sees_kinds_and_codes_only() {
 		})
 	);
 }
+
+#[rstest]
+fn what_failed_stays_in_the_run_details() {
+	// Arrange: the database refused the Run's save for good.
+	let mut causes = RunCauses::default();
+	causes.wait(WaitKind::Database, "busy", Some(TransientError::Database));
+
+	// Act
+	causes.end(TerminalCause::failed(
+		TerminalKind::DatabaseError,
+		"duplicate key value violates unique constraint \"tasks_pkey\"",
+	));
+
+	// Assert: the details keep the text, a list shows the kind only.
+	assert_eq!(
+		causes.end_detail(),
+		Some("duplicate key value violates unique constraint \"tasks_pkey\"")
+	);
+	assert_eq!(
+		serde_json::to_value(causes.listed()).unwrap()["terminal_cause"],
+		serde_json::json!({"kind": "database_error"})
+	);
+}
+
+#[rstest]
+#[case::could_not(TaskOutcome::CouldNot, Some(TerminalKind::CouldNot))]
+#[case::done(TaskOutcome::Done, None)]
+fn only_a_declared_could_not_ends_the_run_before_its_completion(
+	#[case] outcome: TaskOutcome,
+	#[case] expected: Option<TerminalKind>,
+) {
+	// Arrange
+	let declaration = crate::goal::OutcomeDeclaration {
+		outcome,
+		reason: Some("the source files are encrypted".into()),
+	};
+
+	// Act
+	let cause = TerminalCause::declared(Some(&declaration));
+
+	// Assert: the declared reason travels with the cause.
+	assert_eq!(cause.as_ref().map(|cause| cause.kind), expected);
+	if expected.is_some() {
+		assert_eq!(
+			cause.and_then(|cause| cause.detail).as_deref(),
+			Some("the source files are encrypted")
+		);
+	}
+}

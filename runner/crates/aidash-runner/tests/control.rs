@@ -14,6 +14,7 @@ mod task_pods;
 #[path = "control/thread_wipe.rs"]
 mod thread_wipe;
 use aidash_runner::{Auth, Controller, serve};
+use aidash_runner_protocol::{CommandResult, control::Refusal};
 use cluster::{Cluster, Hold};
 use serde_json::{Value, json};
 use std::{
@@ -1824,6 +1825,27 @@ async fn incompatible_live_peer_refuses_new_work() {
 	}
 }
 
+#[test]
+fn terminal_response_fixtures_preserve_wire_fields() {
+	let cases = responses();
+	let results: Vec<_> = cases
+		.iter()
+		.filter(|case| case["path"].as_str().unwrap().ends_with("/commands/result"))
+		.collect();
+	assert!(!results.is_empty());
+	for case in results {
+		let original = wire(case);
+		let encoded = match case["status"].as_u64().unwrap() {
+			200 => json!(serde_json::from_value::<CommandResult>(original.clone()).unwrap()),
+			409 => json!(serde_json::from_value::<Refusal>(original.clone()).unwrap()),
+			status => panic!("unexpected command result status {status}"),
+		};
+		for (key, value) in original.as_object().unwrap() {
+			assert_eq!(encoded.get(key), Some(value));
+		}
+	}
+}
+
 #[tokio::test]
 async fn document_cancel_intent_before_submit_and_restart() {
 	use aidash_runner_protocol::isolated::{
@@ -2439,6 +2461,37 @@ async fn document_staging_budget_allows_large_original_and_refuses_overflow_chun
 			.count(),
 		1
 	);
+}
+
+/// Work the Runner has no record of is told apart from a route it does not
+/// serve. The server's client is tested with the same examples (#2197).
+#[tokio::test]
+async fn work_without_a_record_is_refused_as_the_shared_examples_say() {
+	let root = tempfile::tempdir().unwrap();
+	let server = Server::start(&Cluster::default(), root.path()).await;
+	for (name, body) in [
+		("document_job_unknown", None),
+		("document_job_cancel_unknown", Some(json!({}))),
+		(
+			"document_job_ack_unknown",
+			Some(json!({"result_digest": "a".repeat(64)})),
+		),
+		(
+			"journal_session_unknown",
+			Some(json!({"run_id": Uuid::new_v4(), "instance": Uuid::new_v4()})),
+		),
+		("external_agent_job_unknown", None),
+		("route_unknown", None),
+	] {
+		let case = refusal_case(name);
+		let path = case["path"].as_str().unwrap();
+		let (status, reply) = server.exchange(path, body.as_ref()).await;
+		assert_eq!(
+			(json!(status), &reply),
+			(case["status"].clone(), &case["body"]),
+			"{name}"
+		);
+	}
 }
 
 #[tokio::test]

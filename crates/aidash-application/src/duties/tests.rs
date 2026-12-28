@@ -305,6 +305,22 @@ fn alice_in(thread: Uuid) -> Fake {
 
 #[rstest]
 #[tokio::test]
+async fn no_duty_is_staffed_by_the_tenant_configurator() {
+	// Arrange
+	let thread = Uuid::new_v4();
+	let mut scope = alice_in(thread);
+	let mut on_configurator = definition();
+	on_configurator.agent.as_mut().unwrap().id =
+		aidash_domain::identity::tenant_administration::CONFIGURATOR_ID.into();
+	// Act
+	let refused = register(&mut scope, thread, on_configurator, Origin::Person).await;
+	// Assert: recurring work runs on a dedicated Agent, whoever sets it up.
+	assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+	assert!(scope.duties.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_registered_duty_acts_as_its_requester_and_knows_its_next_time() {
 	// Arrange
 	let thread = Uuid::new_v4();
@@ -322,6 +338,25 @@ async fn a_registered_duty_acts_as_its_requester_and_knows_its_next_time() {
 	);
 	assert_eq!(duty.halt, None);
 	assert!(scope.duties.contains_key(&duty.id));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_duty_opens_its_own_thread_beside_the_one_it_was_registered_from() {
+	// Arrange
+	let thread = Uuid::new_v4();
+	let mut scope = alice_in(thread);
+	// Act
+	let duty = register(&mut scope, thread, definition(), Origin::Person)
+		.await
+		.unwrap();
+	let again = register(&mut scope, thread, definition(), Origin::Person)
+		.await
+		.unwrap();
+	// Assert: each Duty owns a Thread of its own (#1008, ADR 0140).
+	assert_ne!(duty.thread_id, thread);
+	assert_ne!(duty.thread_id, again.thread_id);
+	assert!(scope.threads.contains(&duty.thread_id));
 }
 
 #[rstest]
@@ -344,6 +379,20 @@ async fn registering_needs_duty_create_and_task_create_in_the_thread() {
 		);
 		assert!(scope.duties.is_empty());
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn only_a_person_registers_a_duty() {
+	// Arrange: a service subject holding every action in the Thread.
+	let thread = Uuid::new_v4();
+	let mut scope = Fake::new("nightly-service");
+	scope.threads.insert(thread);
+	// Act
+	let result = register(&mut scope, thread, definition(), Origin::Person).await;
+	// Assert
+	assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
+	assert!(scope.duties.is_empty());
 }
 
 #[rstest]
@@ -395,6 +444,30 @@ async fn any_frequency_and_any_number_of_duties_unless_a_plan_caps_them() {
 	assert!(
 		matches!(over_plan, Err(Error::Domain(aidash_domain::Error::Conflict(message))) if message.starts_with("DUTY_LIMIT"))
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_agent_registers_for_the_person_at_its_root_and_the_run_is_kept() {
+	// Arrange
+	let thread = Uuid::new_v4();
+	let run_id = Uuid::new_v4();
+	let mut scope = alice_in(thread);
+	// Act
+	let duty = register(
+		&mut scope,
+		thread,
+		definition(),
+		Origin::Agent {
+			run_id,
+			key: "call-1".into(),
+		},
+	)
+	.await
+	.unwrap();
+	// Assert
+	assert_eq!(duty.requester, "alice");
+	assert_eq!(duty.created_by_run_id, Some(run_id));
 }
 
 #[rstest]
@@ -511,6 +584,29 @@ async fn a_successor_takes_a_departed_requesters_duty_over_then_resumes_it() {
 
 #[rstest]
 #[tokio::test]
+async fn the_named_successor_sees_the_duty_without_its_thread() {
+	// Arrange: Alice left, and Carol, who cannot see the Thread, is named.
+	let thread = Uuid::new_v4();
+	let mut alice = alice_in(thread);
+	let mut duty = register(&mut alice, thread, definition(), Origin::Person)
+		.await
+		.unwrap();
+	duty.stop(Halt::RequesterLeft, alice.now);
+	duty.successor = Some("carol".into());
+	let mut carol = Fake::new("carol");
+	carol.duties.insert(duty.id, duty.clone());
+	let mut bob = Fake::new("bob");
+	bob.duties = carol.duties.clone();
+	// Act
+	let shown = detail(&mut carol, duty.id).await.unwrap();
+	let hidden = detail(&mut bob, duty.id).await;
+	// Assert: she may take it over; nobody else outside the Thread sees it.
+	assert!(!shown.may_edit);
+	assert!(matches!(hidden, Err(Error::NotFound(_))));
+}
+
+#[rstest]
+#[tokio::test]
 async fn others_see_a_duty_only_through_its_thread() {
 	// Arrange
 	let thread = Uuid::new_v4();
@@ -607,6 +703,32 @@ async fn a_watcher_runs_at_the_next_pass_once_set_and_never_once_removed() {
 	assert_eq!(switched.watcher_next_at, Some(fake.now));
 }
 
+/// The Conductor needs a model before the first tick, not at it (#1659).
+#[rstest]
+#[tokio::test]
+async fn a_duty_for_the_conductor_needs_a_model_it_can_run_on() {
+	// Arrange
+	let thread = Uuid::new_v4();
+	let mut fake = alice_in(thread);
+	let mut handed = definition();
+	handed.agent = None;
+	handed.conductor = true;
+	handed.goal = Some("Every invoice matches.".into());
+	// Act
+	let refused = register(&mut fake, thread, handed.clone(), Origin::Person).await;
+	handed.task_model = Some(aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	});
+	let duty = register(&mut fake, thread, handed, Origin::Person).await;
+	// Assert
+	assert!(matches!(refused, Err(Error::TaskModel(_))), "{refused:?}");
+	assert!(duty.unwrap().definition.conductor);
+}
+
 mod templates {
 	//! Duties set up from Marketplace templates (#1011 D4).
 	use super::*;
@@ -644,6 +766,27 @@ mod templates {
 			true,
 		)
 		.unwrap()
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn the_person_who_installs_a_template_is_its_requester() {
+		// Arrange: bob installs a template alice's Duty became.
+		let thread = Uuid::new_v4();
+		let mut scope = Fake::new("bob");
+		scope.threads.insert(thread);
+		// Act
+		let duty = install_template(&mut scope, thread, &template(), None, None, source("1.0.0"))
+			.await
+			.unwrap();
+		// Assert: bob's Duty, with the suggested Agent and the time trigger.
+		assert_eq!(duty.requester, "bob");
+		assert_eq!(duty.credential_id, scope.credential);
+		assert_eq!(duty.definition.agent, definition().agent);
+		assert_eq!(duty.definition.trigger, definition().trigger);
+		assert!(duty.next_scheduled_at.is_some());
+		assert_eq!(duty.template, Some(source("1.0.0")));
+		assert_eq!(duty.created_by_run_id, None);
 	}
 
 	#[rstest]
@@ -688,6 +831,28 @@ mod templates {
 
 	#[rstest]
 	#[tokio::test]
+	async fn installing_needs_what_setting_up_any_duty_needs() {
+		for action in [duties::CREATE, "task.create", "thread.read"] {
+			let thread = Uuid::new_v4();
+			let mut scope = Fake::new("bob");
+			scope.threads.insert(thread);
+			scope.refused.insert(action);
+			let result =
+				install_template(&mut scope, thread, &template(), None, None, source("1.0.0"))
+					.await;
+			assert!(
+				matches!(
+					result,
+					Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+				),
+				"{action}"
+			);
+			assert!(scope.duties.is_empty());
+		}
+	}
+
+	#[rstest]
+	#[tokio::test]
 	async fn a_later_version_updates_the_work_only_when_the_requester_applies_it() {
 		// Arrange
 		let thread = Uuid::new_v4();
@@ -727,6 +892,23 @@ mod templates {
 		let result = update_from_template(&mut alice, duty.id, &next, source("2.0.0")).await;
 		assert!(result.is_err());
 	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn only_its_requester_publishes_a_duty() {
+		let thread = Uuid::new_v4();
+		let mut scope = alice_in(thread);
+		let duty = register(&mut scope, thread, definition(), Origin::Person)
+			.await
+			.unwrap();
+		assert_eq!(own(&mut scope, duty.id).await.unwrap().id, duty.id);
+		let mut bob = scope.acting_as("bob");
+		bob.threads.insert(thread);
+		assert!(matches!(
+			own(&mut bob, duty.id).await,
+			Err(Error::Invalid(_))
+		));
+	}
 }
 
 /// Taking a Duty over makes its own Thread the successor's, so a policy that
@@ -761,6 +943,22 @@ async fn a_successor_takes_over_the_dutys_own_thread() {
 	);
 }
 
+/// So does a Duty an app's template registered from no Thread (#1658).
+#[tokio::test]
+async fn a_successor_takes_over_the_thread_of_a_duty_registered_in_a_node() {
+	let mut alice = alice_in(Uuid::new_v4());
+	let node = NodeName::parse("calm-river-abcd1234").unwrap();
+	let mut duty = register_in(&mut alice, &node, definition()).await.unwrap();
+	duty.stop(Halt::RequesterLeft, alice.now);
+	duty.successor = Some("carol".into());
+	let mut carol = alice_in(Uuid::new_v4()).acting_as("carol");
+	carol.duties.insert(duty.id, duty.clone());
+	// Act
+	take_over(&mut carol, duty.id).await.unwrap();
+	// Assert
+	assert!(carol.threads.contains(&duty.thread_id));
+}
+
 /// A Duty whose own Thread was deleted gets a new one when its Requester
 /// resumes it, in place of the deleted one, whatever stopped it (#991,
 /// ADR 0145).
@@ -790,6 +988,125 @@ async fn resuming_a_duty_whose_thread_was_deleted_opens_a_new_one(#[case] halt: 
 		alice.reopened,
 		vec![(old, resumed.thread_id, definition().title)]
 	);
+	assert_eq!(resumed.origin_thread_id, Some(thread));
+}
+
+/// An edit is the Requester's own action too: it opens the new Thread with
+/// the edited title and leaves the Duty stopped.
+#[rstest]
+#[tokio::test]
+async fn editing_a_duty_whose_thread_was_deleted_opens_a_new_one_and_keeps_it_stopped() {
+	// Arrange
+	let thread = Uuid::new_v4();
+	let mut alice = alice_in(thread);
+	let mut duty = register(&mut alice, thread, definition(), Origin::Person)
+		.await
+		.unwrap();
+	let old = duty.thread_id;
+	duty.stop(Halt::ThreadDeleted, alice.now);
+	alice.duties.insert(duty.id, duty.clone());
+	alice.deleted.insert(old, alice.now);
+	alice.threads.remove(&old);
+	// Act
+	let edited = update(
+		&mut alice,
+		duty.id,
+		Patch {
+			title: Some("Daily dependency check".into()),
+			..Patch::default()
+		},
+	)
+	.await
+	.unwrap();
+	// Assert
+	assert_eq!(edited.halt, Some(Halt::ThreadDeleted));
+	assert_ne!(edited.thread_id, old);
+	assert_eq!(alice.reopened.len(), 1);
+	assert_eq!(alice.reopened[0].2, "Daily dependency check");
+	// A later resume keeps the new Thread.
+	let resumed = resume(&mut alice, duty.id).await.unwrap();
+	assert_eq!(resumed.thread_id, edited.thread_id);
+	assert_eq!(alice.reopened.len(), 1);
+}
+
+/// The issue #991 reported: the Requester left and the Duty's Thread was
+/// deleted. The successor takes it over and resumes it in a new Thread.
+#[rstest]
+#[tokio::test]
+async fn a_successor_recovers_a_duty_whose_thread_was_deleted() {
+	// Arrange
+	let thread = Uuid::new_v4();
+	let mut alice = alice_in(thread);
+	let mut duty = register(&mut alice, thread, definition(), Origin::Person)
+		.await
+		.unwrap();
+	let old = duty.thread_id;
+	duty.stop(Halt::RequesterLeft, alice.now);
+	duty.successor = Some("carol".into());
+	let mut carol = alice_in(thread).acting_as("carol");
+	carol.duties.insert(duty.id, duty.clone());
+	carol.deleted.insert(old, alice.now);
+	// Act
+	let taken = take_over(&mut carol, duty.id).await.unwrap();
+	let resumed = resume(&mut carol, duty.id).await.unwrap();
+	// Assert
+	assert!(
+		!carol.threads.contains(&old),
+		"a deleted Thread is not handed over"
+	);
+	assert_eq!(taken.thread_id, old);
+	assert_eq!(resumed.requester, "carol");
+	assert_eq!(resumed.halt, None);
+	assert_ne!(resumed.thread_id, old);
+	assert!(carol.threads.contains(&resumed.thread_id));
+}
+
+/// The new Thread opens only where the deleted one was: when that Scratch
+/// Space is gone, resuming refuses and the Duty stays as it was.
+#[rstest]
+#[tokio::test]
+async fn a_duty_is_never_moved_to_another_scratch_space() {
+	// Arrange
+	let thread = Uuid::new_v4();
+	let mut alice = alice_in(thread);
+	let mut duty = register(&mut alice, thread, definition(), Origin::Person)
+		.await
+		.unwrap();
+	let old = duty.thread_id;
+	duty.stop(Halt::ThreadDeleted, alice.now);
+	alice.duties.insert(duty.id, duty.clone());
+	alice.deleted.insert(old, alice.now);
+	alice.scratch_gone = true;
+	// Act
+	let refused = resume(&mut alice, duty.id).await;
+	// Assert
+	assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+	let kept = &alice.duties[&duty.id];
+	assert_eq!(kept.thread_id, old);
+	assert_eq!(kept.halt, Some(Halt::ThreadDeleted));
+}
+
+/// A Duty from before #1008 worked in the Thread it was registered in. Its
+/// new Thread is its own, so that Thread becomes its origin and a later
+/// takeover hands the new one over.
+#[rstest]
+#[tokio::test]
+async fn a_duty_from_before_own_threads_gets_one_when_its_thread_goes() {
+	// Arrange
+	let thread = Uuid::new_v4();
+	let mut alice = alice_in(thread);
+	let mut duty = register(&mut alice, thread, definition(), Origin::Person)
+		.await
+		.unwrap();
+	duty.thread_id = thread;
+	duty.origin_thread_id = None;
+	duty.stop(Halt::ThreadDeleted, alice.now);
+	alice.duties.insert(duty.id, duty.clone());
+	alice.deleted.insert(thread, alice.now);
+	// Act
+	let resumed = resume(&mut alice, duty.id).await.unwrap();
+	// Assert
+	assert_ne!(resumed.thread_id, thread);
 	assert_eq!(resumed.origin_thread_id, Some(thread));
 }
 
@@ -827,6 +1144,64 @@ async fn deleting_a_duty_never_lifts_a_budget_someone_else_set() {
 	assert!(delete_by_agent(&mut alice, duty.id).await.is_err());
 	delete(&mut alice, duty.id).await.unwrap();
 	assert!(!alice.duties.contains_key(&duty.id));
+}
+
+/// `budget.manage` lets a person delete a Duty whatever Budgets target it.
+#[rstest]
+#[tokio::test]
+async fn budget_manage_deletes_a_duty_with_anyones_budget() {
+	// Arrange
+	let thread = Uuid::new_v4();
+	let mut alice = alice_in(thread);
+	let duty = register(&mut alice, thread, definition(), Origin::Person)
+		.await
+		.unwrap();
+	alice.budgets.insert(duty.id, vec!["admin".into()]);
+	alice.manages_budgets = true;
+	// Act
+	delete(&mut alice, duty.id).await.unwrap();
+	// Assert
+	assert!(!alice.duties.contains_key(&duty.id));
+}
+
+/// A Duty stopped because its named Scratch Space went resumes only once the
+/// Requester can use a space again, and says which space it was (#1377).
+#[rstest]
+#[tokio::test]
+async fn resuming_refuses_while_the_named_scratch_space_is_unusable() {
+	// Arrange
+	let thread = Uuid::new_v4();
+	let space = Uuid::new_v4();
+	let mut alice = alice_in(thread);
+	let mut duty = register(&mut alice, thread, definition(), Origin::Person)
+		.await
+		.unwrap();
+	duty.definition.scratch_space_id = Some(space);
+	duty.stop_because(
+		Halt::ScratchSpaceUnusable,
+		Some("the Duty's Scratch Space \"Reports\" was deleted".into()),
+		alice.now,
+	);
+	alice.duties.insert(duty.id, duty.clone());
+	alice.unusable_spaces.insert(
+		space,
+		"the Duty's Scratch Space \"Reports\" was deleted".into(),
+	);
+	// Act
+	let refused = resume(&mut alice, duty.id).await;
+	// Assert
+	match refused {
+		Err(Error::Invalid(reason)) => assert!(reason.contains("\"Reports\" was deleted")),
+		other => panic!("expected a refusal naming the space, got {other:?}"),
+	}
+	assert_eq!(
+		alice.duties[&duty.id].halt,
+		Some(Halt::ScratchSpaceUnusable)
+	);
+	// Once the space can be used again, as after being added back, it resumes.
+	alice.unusable_spaces.clear();
+	let resumed = resume(&mut alice, duty.id).await.unwrap();
+	assert_eq!(resumed.halt, None);
 }
 
 /// The delete confirmation lists only the Duties the person could open (#1377).

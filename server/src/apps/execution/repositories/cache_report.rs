@@ -284,3 +284,53 @@ pub(crate) fn evaluation_usage(single_run: bool) -> SelectStatement {
 	}
 	row.to_owned()
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use rstest::rstest;
+
+	#[rstest]
+	fn cache_report_filters_are_shared_and_witnesses_stay_local() {
+		let now = Utc::now();
+		let run = Uuid::new_v4();
+		let filters = Filters {
+			model: Some("luna".into()),
+			version: Some("1".into()),
+			agent: Some("reader".into()),
+			run: Some(run),
+			purpose: Some("summary".into()),
+			from: Some(now.date_naive()),
+			through: Some(now.date_naive()),
+		};
+		let cli = filters.sql(None, now).unwrap();
+		let api = filters.sql(Some("acme"), now).unwrap();
+		assert!(cli.contains("aidash_scope_tenant"));
+		assert!(api.contains("'acme'"));
+		for sql in [&cli, &api] {
+			for selector in ["luna", "reader", "summary", &run.to_string()] {
+				assert!(sql.contains(selector));
+			}
+			for secret in [
+				"lease_token",
+				"cache_identity",
+				"routing_run",
+				"instructions",
+				"tool_calls",
+				"provider_identity",
+				"api_key",
+			] {
+				assert!(!sql.contains(secret));
+			}
+			assert!(sql.contains("UNION ALL") && sql.contains("LEFT JOIN"));
+		}
+		assert!(
+			Filters {
+				from: Some(now.date_naive() - Duration::days(181)),
+				..Default::default()
+			}
+			.sql(None, now)
+			.is_err()
+		);
+	}
+}

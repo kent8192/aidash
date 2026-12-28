@@ -48,6 +48,14 @@ test("account settings starts GCIP enrollment through the session's own sign-in"
   ).not.toBeNull();
 });
 
+test("the setup entry is offered only to GCIP sessions", async ({ page }) => {
+  await openAccount(page, "oidc");
+  await expect(
+    page.getByRole("button", { name: "Log out on this device" }),
+  ).toBeVisible();
+  await expect(setup(page)).toHaveCount(0);
+});
+
 test("a bearer Deployment Administrator authority has no GCIP session to enroll through", async ({
   page,
 }) => {

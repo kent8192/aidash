@@ -572,6 +572,54 @@ async fn a_policy_with_earlier_exposure_tools_still_activates_its_requests(
 }
 
 #[rstest]
+#[tokio::test]
+async fn activation_checks_read_and_use_authority_for_every_pinned_component(
+	repository: Repository,
+	validation: DefinitionValidation,
+) {
+	// Arrange: each optional component must receive both current catalog checks.
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.spec.template.config["bindings"] = json!([
+			crate::test_support::binding("tool", "aidash://local", "tool"),
+			crate::test_support::binding("skill", "aidash://local", "skill")
+		]);
+		state.spec.embedding = Some(aidash_domain::generation::policy::Embedding {
+			provider: EntityRef {
+				id: "embed".into(),
+				version: "1.0.0".into(),
+			},
+			calls_per_agent: 1,
+			call_budget: 2,
+		});
+	}
+	let job = repository.0.lock().unwrap().job.clone();
+	// Act
+	activate(&repository, &job, &validation).await.unwrap();
+	// Assert
+	let state = repository.0.lock().unwrap();
+	let calls: Vec<&str> = state
+		.calls
+		.iter()
+		.filter(|call| call.starts_with("catalog:") && !call.starts_with("catalog:aidash."))
+		.map(String::as_str)
+		.collect();
+	assert_eq!(
+		calls,
+		[
+			"catalog:model:registry.read",
+			"catalog:model:model.infer",
+			"catalog:skill:registry.read",
+			"catalog:skill:skill.use",
+			"catalog:tool:registry.read",
+			"catalog:tool:tool.invoke",
+			"catalog:embed:registry.read",
+			"catalog:embed:embedding.invoke"
+		]
+	);
+}
+
+#[rstest]
 #[case::already_active("ACTIVE", 2000, true, true, None)]
 #[case::expired("QUEUED", 1500, true, true, Some("generation request expired"))]
 #[case::hidden("QUEUED", 2000, false, true, Some("generated agent admission denied"))]
@@ -792,6 +840,35 @@ async fn reconciliation_records_only_admission_failures_and_preserves_retry_erro
 }
 
 #[rstest]
+#[case("dispatch")]
+#[case("foreign")]
+#[case("scan")]
+#[tokio::test]
+async fn recovery_failure_releases_visibility_without_notifying_or_starting_local_work(
+	repository: Repository,
+	validation: DefinitionValidation,
+	#[case] at: &'static str,
+) {
+	repository.0.lock().unwrap().fail = Some((at, Failure::External));
+	assert_eq!(
+		reconcile(&repository, &validation)
+			.await
+			.unwrap_err()
+			.to_string(),
+		"database unavailable"
+	);
+	let state = repository.0.lock().unwrap();
+	assert_eq!(state.visibility, 0);
+	assert!(state.committed.is_empty());
+	assert!(
+		!state
+			.calls
+			.iter()
+			.any(|call| call == "activation_begin" || call == "notify")
+	);
+}
+
+#[rstest]
 #[tokio::test]
 async fn a_pending_request_whose_task_ended_is_withdrawn_as_stopped(
 	repository: Repository,
@@ -808,6 +885,20 @@ async fn a_pending_request_whose_task_ended_is_withdrawn_as_stopped(
 
 #[rstest]
 #[tokio::test]
+async fn empty_scan_keeps_remote_order_and_never_notifies(
+	repository: Repository,
+	validation: DefinitionValidation,
+) {
+	repository.0.lock().unwrap().scan.clear();
+	assert_eq!(reconcile(&repository, &validation).await.unwrap(), 0);
+	assert_eq!(
+		repository.0.lock().unwrap().calls,
+		["dispatch", "foreign", "read_begin", "scan", "read_drop"]
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_busy_tenant_leaves_its_job_for_the_next_pass(
 	repository: Repository,
 	validation: DefinitionValidation,
@@ -818,6 +909,47 @@ async fn a_busy_tenant_leaves_its_job_for_the_next_pass(
 	assert_eq!(state.job.status.as_str(), "QUEUED");
 	assert!(state.committed.is_empty());
 	assert!(!state.calls.iter().any(|call| call == "terminal_begin"));
+}
+
+#[rstest]
+#[case("dispatch")]
+#[case("foreign")]
+#[tokio::test]
+async fn a_busy_tenant_does_not_stop_the_local_jobs(
+	repository: Repository,
+	validation: DefinitionValidation,
+	#[case] at: &'static str,
+) {
+	repository.0.lock().unwrap().fail = Some((at, Failure::Busy));
+	assert_eq!(reconcile(&repository, &validation).await.unwrap(), 1);
+	assert!(
+		repository
+			.0
+			.lock()
+			.unwrap()
+			.calls
+			.iter()
+			.any(|call| call == "scan")
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_refusal_under_the_shared_lease_is_the_admission_denial_before_any_exclusive_scope(
+	repository: Repository,
+	validation: DefinitionValidation,
+) {
+	let job = repository.0.lock().unwrap().job.clone();
+	repository.0.lock().unwrap().shared_visible = false;
+	assert_eq!(
+		activate(&repository, &job, &validation)
+			.await
+			.unwrap_err()
+			.to_string(),
+		"generated agent admission denied"
+	);
+	let state = repository.0.lock().unwrap();
+	assert!(!state.calls.iter().any(|call| call == "activation_begin"));
 }
 
 #[rstest]

@@ -71,6 +71,13 @@ fn message() -> Purpose {
 
 #[rstest]
 #[tokio::test]
+async fn an_admitted_delivery_checks_the_binding_then_the_tool_then_the_task(mut scope: Scope) {
+	let task = verify(&mut scope, &who(1), "thread_message").await.unwrap();
+	assert_eq!(task.id, Uuid::from_u128(2));
+	assert_eq!(scope.calls, ["binding", "builtin:thread_message", "task"]);
+}
+#[rstest]
+#[tokio::test]
 async fn a_grant_without_a_live_binding_is_refused_before_anything_else(mut scope: Scope) {
 	scope.binding = None;
 	assert!(matches!(
@@ -129,7 +136,25 @@ fn a_message_manifest_is_bounded_by_storage_not_by_a_share_cap() {
 	);
 	assert!(check_manifest(&message(), &[file("a", 1), file("a", 1)]).is_err());
 }
-
+#[rstest]
+fn only_the_home_may_receive() {
+	assert!(require_home("aidash://home/node", "aidash://home/node").is_ok());
+	assert!(matches!(
+		require_home("aidash://home/node", "aidash://other/node"),
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+	));
+	assert!(matches!(
+		require_home("aidash://home/node", "aidash://home/another"),
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+	));
+}
+fn requesting(tools: &[&str]) -> FederationToolRequest {
+	use aidash_domain::federation::tool_lists::{ToolList, ToolPattern};
+	FederationToolRequest {
+		tools: ToolList::new(tools.iter().map(|tool| ToolPattern::new(*tool).unwrap())).unwrap(),
+		hosts: vec![],
+	}
+}
 #[rstest]
 #[tokio::test]
 async fn a_delivery_the_homes_own_request_does_not_name_is_refused_before_the_binding(
@@ -143,13 +168,6 @@ async fn a_delivery_the_homes_own_request_does_not_name_is_refused_before_the_bi
 		Err(Error::Invalid(message)) if message == aidash_domain::federation::tool_lists::UNAVAILABLE_TOOL
 	));
 	assert_eq!(scope.calls, ["binding"], "neither Binding nor task is read");
-}
-fn requesting(tools: &[&str]) -> FederationToolRequest {
-	use aidash_domain::federation::tool_lists::{ToolList, ToolPattern};
-	FederationToolRequest {
-		tools: ToolList::new(tools.iter().map(|tool| ToolPattern::new(*tool).unwrap())).unwrap(),
-		hosts: vec![],
-	}
 }
 #[rstest]
 #[tokio::test]
@@ -187,7 +205,6 @@ async fn a_message_delivery_needs_the_files_key_in_the_homes_request(
 	let result = verify(&mut scope, &identity, message().tool()).await;
 	assert_eq!(result.is_ok(), admitted, "{result:?}");
 }
-
 #[rstest]
 #[tokio::test]
 async fn a_delivery_named_by_a_pinned_workspace_tool_is_checked_as_its_thread_tool(
@@ -214,6 +231,15 @@ async fn a_delivery_named_by_a_pinned_workspace_tool_is_checked_as_its_thread_to
 
 #[rstest]
 #[tokio::test]
+async fn a_retired_file_share_cannot_stage_a_delivery(mut scope: Scope) {
+	assert!(matches!(
+		verify(&mut scope, &who(1), "file_share").await,
+		Err(Error::Invalid(_))
+	));
+	assert!(scope.calls.is_empty());
+}
+#[rstest]
+#[tokio::test]
 async fn completion_attachments_are_admitted_without_a_requested_tool(mut scope: Scope) {
 	// The Home's request names no delivery tool, but a Completion Message needs none (#1019).
 	let request = requesting(&["task_create"]);
@@ -225,7 +251,15 @@ async fn completion_attachments_are_admitted_without_a_requested_tool(mut scope:
 	assert_eq!(task.id, Uuid::from_u128(2));
 	assert_eq!(scope.calls, ["binding", "task"]);
 }
-
+#[rstest]
+#[tokio::test]
+async fn an_unknown_delivery_tool_is_refused_before_the_binding(mut scope: Scope) {
+	assert!(matches!(
+		verify(&mut scope, &who(1), "task_create").await,
+		Err(Error::Invalid(message)) if message == "unknown delivery tool"
+	));
+	assert!(scope.calls.is_empty());
+}
 #[rstest]
 #[tokio::test]
 async fn completion_attachments_need_the_runs_live_binding(mut scope: Scope) {
@@ -236,7 +270,6 @@ async fn completion_attachments_need_the_runs_live_binding(mut scope: Scope) {
 	));
 	assert_eq!(scope.calls, ["binding"]);
 }
-
 #[rstest]
 #[tokio::test]
 async fn completion_attachments_from_another_admission_are_refused(mut scope: Scope) {
@@ -246,7 +279,6 @@ async fn completion_attachments_from_another_admission_are_refused(mut scope: Sc
 	));
 	assert_eq!(scope.calls, ["binding"], "the Task is never read");
 }
-
 #[rstest]
 #[tokio::test]
 async fn completion_attachments_for_another_agents_task_are_refused(mut scope: Scope) {
@@ -256,7 +288,6 @@ async fn completion_attachments_for_another_agents_task_are_refused(mut scope: S
 		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 }
-
 #[rstest]
 #[tokio::test]
 async fn completion_attachments_for_a_finished_task_are_refused(mut scope: Scope) {

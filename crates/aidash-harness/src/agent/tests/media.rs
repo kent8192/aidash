@@ -1,7 +1,7 @@
 use super::*;
 use aidash_application::execution::media::route_selected_renditions;
 use aidash_domain::{
-	media::{MediaReference, ThreadAttachmentSelection},
+	media::{MediaReference, ScratchImageSelection, ThreadAttachmentSelection},
 	projection::native::{native_context, record_evidence_with_media},
 };
 
@@ -170,6 +170,38 @@ fn after_read<'a>(body: &'a Value, id: &str) -> &'a [Value] {
 	messages[read + 1]["content"].as_array().unwrap()
 }
 
+#[tokio::test]
+async fn correction_after_a_second_read_gives_the_new_image_priority() {
+	let mut model = model();
+	model.max_images_per_request = Some(1);
+	let mut context = Context::default();
+	read(&mut context, attachment(2));
+	let first = inference(&mut context, &model, &[attachment(2)], resolve)
+		.await
+		.unwrap();
+	let first_image = &after_read(&first, "read-1")[1];
+	assert_eq!(first_image["type"], "image_url");
+	read(&mut context, attachment(3));
+	let pending = ToolCallState {
+		inferred_selected_media: vec![attachment(2)],
+		selected_media: vec![attachment(3)],
+		..Default::default()
+	};
+	let next = pending.stale(&mut context, &mut 0);
+	let messages = inference(&mut context, &model, &next.selected_media, resolve)
+		.await
+		.unwrap();
+	assert!(
+		after_read(&messages, "read-1")[0]["text"]
+			.as_str()
+			.unwrap()
+			.contains("read it again to see it")
+	);
+	assert_eq!(after_read(&messages, "read-1").len(), 1);
+	assert_eq!(after_read(&messages, "read-3")[1]["type"], "image_url");
+	assert_ne!(&after_read(&messages, "read-3")[1], first_image);
+}
+
 #[rstest]
 #[case::audio_first(&[1, 2], model())]
 #[case::image_first(&[2, 1], model())]
@@ -256,6 +288,104 @@ async fn retained_audio_is_replayed_over_either_api(
 		body.to_string().matches(r#""type":"input_audio""#).count(),
 		1
 	);
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Scratch {
+	Version(&'static str),
+	Interrupted,
+}
+
+#[async_trait]
+impl aidash_application::ports::execution::media::SelectedMediaScope for Scratch {
+	async fn scratch_snapshot(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		path: &str,
+		_: u64,
+	) -> Result<(String, Vec<u8>)> {
+		assert_eq!(path, "plot.png");
+		let Scratch::Version(version) = self else {
+			return Err(Error::Conflict("FILE_CHANGED".into()));
+		};
+		Ok((
+			(*version).into(),
+			[b"\x89PNG\r\n\x1a\n".as_slice(), version.as_bytes()].concat(),
+		))
+	}
+
+	async fn current_files(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<aidash_domain::media::SelectedFile>> {
+		unreachable!()
+	}
+	async fn read(&mut self, _: Uuid) -> Result<Vec<u8>> {
+		unreachable!()
+	}
+	async fn thread_attachment(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &ThreadAttachmentSelection,
+	) -> Result<Option<(String, String, Vec<u8>)>> {
+		unreachable!()
+	}
+}
+
+#[tokio::test]
+async fn overwritten_scratch_image_keeps_only_the_new_pixels_at_the_new_read() {
+	let image = |version: &str| {
+		ModelMedia::ScratchImage(ScratchImageSelection {
+			scratch_path: "plot.png".into(),
+			expected_digest: version.into(),
+		})
+	};
+	let backend = |snapshot| fixture_with(|state| state.scratch = Some(snapshot)).backend;
+	let model = model();
+	let mut context = Context::default();
+	read(&mut context, image("A"));
+	let first = infer_with_backend(
+		&mut context,
+		&model,
+		&[image("A")],
+		backend(Scratch::Version("A")),
+	)
+	.await
+	.unwrap();
+	let original = &after_read(&first, "read-1")[1]["image_url"]["url"];
+	assert_eq!(original, "data:image/png;base64,iVBORw0KGgpB");
+	for (pending, snapshot) in [
+		(vec![image("A")], Scratch::Version("B")),
+		(vec![], Scratch::Interrupted),
+	] {
+		assert!(
+			matches!(infer_with_backend(&mut context, &model, &pending, backend(snapshot)).await, Err(Error::Conflict(reason)) if reason == "FILE_CHANGED")
+		);
+	}
+	read(&mut context, image("B"));
+	let next = infer_with_backend(
+		&mut context,
+		&model,
+		&[image("B")],
+		backend(Scratch::Version("B")),
+	)
+	.await
+	.unwrap();
+	let old = after_read(&next, "read-1");
+	assert_eq!(old.len(), 1);
+	assert!(
+		old[0]["text"]
+			.as_str()
+			.unwrap()
+			.contains("plot.png: image no longer available")
+	);
+	let new = after_read(&next, "read-3");
+	assert_eq!(new.len(), 2);
+	assert_eq!(
+		new[1]["image_url"]["url"],
+		"data:image/png;base64,iVBORw0KGgpC"
+	);
+	assert!(!next.to_string().contains(original.as_str().unwrap()));
 }
 
 #[tokio::test]
@@ -775,6 +905,41 @@ async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_
 			.unwrap()
 			.contains("no longer available")
 	);
+}
+
+#[tokio::test]
+async fn a_missing_image_source_changes_the_authorization_boundary() {
+	let mut context = Context::default();
+	read(&mut context, attachment(2));
+	let backend = fixture_with(|state| {
+		state.media_resolver = Some(|_| Err(Error::NotFound("expired version".into())));
+	})
+	.backend;
+	let mut request = ModelRequest {
+		context: ModelContext::Native(native_context(&context, &Value::Null)),
+		..Default::default()
+	};
+	let route = model();
+	let report =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				media_history::replay(
+					outside,
+					&context,
+					Some(&backend),
+					&route,
+					&Default::default(),
+					&mut request,
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap();
+	assert!(!request.input_body().to_string().contains("base64,"));
+	assert_eq!(report.omissions.unavailable.len(), 1);
+	assert!(report.omissions.unsupported.is_empty());
 }
 
 fn remote_image(items: &[ModelMedia]) -> Result<Vec<ContentPart>> {

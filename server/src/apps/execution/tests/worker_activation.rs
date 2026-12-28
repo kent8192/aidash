@@ -1666,6 +1666,42 @@ fn assert_embedded_worker_child_output(output: &std::process::Output) -> Result<
 	Ok(())
 }
 
+#[test]
+fn embedded_worker_child_selector_matches_inventory_and_rejects_bad_filter() {
+	let exe = std::env::current_exe().unwrap();
+	let expected = embedded_worker_child_test_name();
+	let list = std::process::Command::new(&exe)
+		.args(["--ignored", "--list"])
+		.output()
+		.unwrap();
+	assert!(list.status.success());
+	let listed = String::from_utf8_lossy(&list.stdout);
+	assert!(
+		listed
+			.lines()
+			.any(|line| line.trim() == format!("{expected}: test")),
+		"expected `{expected}: test` in ignored inventory, got:\n{listed}"
+	);
+
+	// A bare/wrong `--exact` filter exits 0 with `0 passed`; the parent helper must reject it.
+	let bad = std::process::Command::new(&exe)
+		.args([
+			"--exact",
+			"__deliberately_nonexistent_embedded_worker_child__",
+			"--ignored",
+			"--nocapture",
+		])
+		.output()
+		.unwrap();
+	assert!(bad.status.success());
+	let err = assert_embedded_worker_child_output(&bad)
+		.expect_err("zero-test child run must be rejected");
+	assert!(
+		err.contains("did not execute exactly one test case"),
+		"{err}"
+	);
+}
+
 #[rstest::rstest]
 #[case::explicit_shutdown(true)]
 #[case::continuous_worker(false)]

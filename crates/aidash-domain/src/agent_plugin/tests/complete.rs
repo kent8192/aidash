@@ -138,11 +138,43 @@ fn the_result_does_not_depend_on_the_order_of_the_files() {
 }
 
 #[test]
+fn a_loaded_plugin_survives_storage() {
+	let plugin = loaded(&complete_files());
+	let stored = serde_json::to_value(&plugin).unwrap();
+	assert_eq!(stored["manifest"]["name"], "acme-tools");
+	assert_eq!(
+		stored["servers"]["docs"]["remote"]["url"],
+		"https://docs.example.com/mcp"
+	);
+	assert_eq!(
+		serde_json::from_value::<LoadedPlugin>(stored).unwrap(),
+		plugin
+	);
+}
+
+#[test]
 fn stored_names_are_validated_when_read_back() {
 	assert!(serde_json::from_value::<PluginName>(json!("Bad Name")).is_err());
 	assert!(serde_json::from_value::<ServerName>(json!("bad name")).is_err());
 	assert_eq!(
 		serde_json::from_value::<ServerName>(json!("ok.name")).unwrap(),
 		server_name("ok.name")
+	);
+}
+
+#[test]
+fn the_complete_documents_conform_to_the_vendored_schemas() {
+	let files = complete_files();
+	let document = |path: &str| -> Value {
+		let file = files.iter().find(|file| file.path == path).unwrap();
+		serde_json::from_slice(&file.bytes).unwrap()
+	};
+	let mcp = document("mcp.json");
+	let mcp_schema: Value =
+		serde_json::from_str(include_str!("../schemas/1.0.0/mcp.schema.json")).unwrap();
+	assert!(
+		jsonschema::validator_for(&mcp_schema)
+			.unwrap()
+			.is_valid(&mcp)
 	);
 }

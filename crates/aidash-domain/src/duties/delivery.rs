@@ -130,3 +130,24 @@ fn cancellation_or_start_ends_automatic_delivery() {
 		}
 	}
 }
+
+#[test]
+fn only_the_first_delivery_per_receiver_can_become_pending() {
+	let limit = super::events::MAX_CHAIN_DEPTH;
+	assert_eq!(
+		Intake::observe(false, limit),
+		Intake::Record {
+			outcome: Outcome::Pending,
+			reason: None
+		}
+	);
+	assert_eq!(Intake::observe(true, limit), Intake::Duplicate);
+	assert_eq!(
+		Intake::observe(false, limit + 1),
+		Intake::Record {
+			outcome: Outcome::Skipped,
+			reason: Some(super::skip::CHAIN_TOO_DEEP.into())
+		}
+	);
+	assert_eq!(Intake::observe(true, limit + 1), Intake::Duplicate);
+}

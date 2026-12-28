@@ -176,6 +176,29 @@ async fn a_header_never_carries_a_broker_or_forwarding_prefix() {
 	}
 }
 
+#[tokio::test]
+async fn accepts_canonical_https_origins_and_root_prefixes() {
+	let signer = signer();
+	let keys = keys(&signer);
+	for (origin, path_prefix) in [
+		("https://api.example.com:8443", "/"),
+		("https://127.0.0.1", "/v1/"),
+		("https://api.example.com:443", "/a/b/"),
+	] {
+		let mut value = claims();
+		value.destination = Destination {
+			origin: origin.into(),
+			path_prefix: path_prefix.into(),
+		};
+		let token = mint_secret(&value, &signer).await.unwrap();
+		assert!(
+			keys.verify_secret(token.expose_secret(), &issuers(), AUD, 100)
+				.is_ok(),
+			"{origin}"
+		);
+	}
+}
+
 fn apply(value: &mut SecretClaims, case: usize) {
 	match case {
 		0 => value.tenant.clear(),
@@ -458,6 +481,44 @@ async fn a_token_with_an_unknown_claim_is_refused() {
 			.unwrap_err(),
 		Failure::InvalidSignature
 	);
+}
+
+#[tokio::test]
+async fn a_subject_with_an_unknown_member_is_refused() {
+	let signer = signer();
+	let keys = keys(&signer);
+	let mut value = serde_json::to_value(claims()).unwrap();
+	value["sub"]["extra"] = json!(true);
+	let header = Header {
+		alg: "EdDSA".into(),
+		typ: SECRET_TOKEN_TYPE.into(),
+		kid: KID.into(),
+	};
+	let input = format!("{}.{}", encode(&header).unwrap(), encode(&value).unwrap());
+	let signature = signer.sign(input.as_bytes()).await.unwrap();
+	let token = format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature));
+	assert_eq!(
+		keys.verify_secret(&token, &issuers(), AUD, 100)
+			.unwrap_err(),
+		Failure::InvalidSignature
+	);
+}
+
+#[tokio::test]
+async fn a_token_without_the_optional_response_bound_still_verifies() {
+	let signer = signer();
+	let keys = keys(&signer);
+	let mut value = claims();
+	value.max_response_bytes = None;
+	let token = mint_secret(&value, &signer).await.unwrap();
+	let verified = keys
+		.verify_secret(token.expose_secret(), &issuers(), AUD, 100)
+		.unwrap();
+	assert_eq!(verified.max_response_bytes, None);
+	let payload = token.expose_secret().split('.').nth(1).unwrap();
+	let payload: serde_json::Value =
+		serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+	assert!(payload.get("max_response_bytes").is_none());
 }
 
 #[test]

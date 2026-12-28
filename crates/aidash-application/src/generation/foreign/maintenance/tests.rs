@@ -181,6 +181,17 @@ impl ForeignGenerationMaintenance for Repository {
 		self.0.lock().unwrap().notifications += 1;
 	}
 }
+async fn terminate(
+	repository: &dyn ForeignGenerationMaintenance,
+	requested: &Request,
+	status: GenerationStatus,
+) -> Result<()> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::terminate(outside, repository, requested, status).await,
+	))
+	.await
+}
 async fn cancel_at(
 	repository: &dyn ForeignGenerationMaintenance,
 	source: &str,
@@ -239,6 +250,28 @@ impl GenerationTerminalScope for Terminal {
 }
 #[rstest]
 #[tokio::test]
+async fn cancellation_claims_before_rpc_and_records_only_acknowledged_delivery(
+	repository: Repository,
+) {
+	crate::OutsideTx::test_root(async |outside| {
+		deliver_cancel(
+			outside,
+			&repository,
+			Uuid::from_u128(4),
+			"aidash://executor",
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let w = repository.0.lock().unwrap();
+	assert_eq!(w.events, vec!["visibility", "reserve", "send", "delivered"]);
+	assert!(w.claimed);
+	assert!(w.delivered);
+	assert_eq!(w.visibility, 0);
+}
+#[rstest]
+#[tokio::test]
 async fn rejected_acknowledgement_keeps_the_durable_retry_slot(repository: Repository) {
 	repository.0.lock().unwrap().acknowledged = false;
 	assert!(
@@ -247,6 +280,26 @@ async fn rejected_acknowledgement_keeps_the_durable_retry_slot(repository: Repos
 	let w = repository.0.lock().unwrap();
 	assert!(w.claimed);
 	assert!(!w.delivered);
+}
+#[rstest]
+#[case("visibility", false)]
+#[case("reserve", false)]
+#[case("send", true)]
+#[case("delivered", true)]
+#[tokio::test]
+async fn cancellation_failure_preserves_exact_error_and_durable_claim(
+	repository: Repository,
+	#[case] operation: &'static str,
+	#[case] claimed: bool,
+) {
+	repository.0.lock().unwrap().failure = Some(operation);
+	assert!(
+		matches!(crate::OutsideTx::test_root(async |outside| deliver_cancel(outside, &repository,Uuid::from_u128(4),"aidash://executor").await).await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
+	);
+	let w = repository.0.lock().unwrap();
+	assert_eq!(w.claimed, claimed);
+	assert!(!w.delivered);
+	assert_eq!(w.visibility, 0);
 }
 #[rstest]
 #[tokio::test]
@@ -334,6 +387,21 @@ async fn reconciliation_preserves_terminal_phase_mapping(
 	assert_eq!(w.notifications, 1);
 }
 #[rstest]
+#[tokio::test]
+async fn expiry_does_not_decode_the_admission_run(repository: Repository) {
+	{
+		let mut w = repository.0.lock().unwrap();
+		let mut job = test_support::request(9);
+		job.admission_id = Some(Uuid::from_u128(5));
+		w.jobs = vec![job];
+		w.failure = Some("phase");
+	}
+	reconcile(&repository).await.unwrap();
+	let w = repository.0.lock().unwrap();
+	assert_eq!(w.transitions, vec![(Uuid::from_u128(9), "EXPIRED".into())]);
+	assert!(!w.events.contains(&"phase"));
+}
+#[rstest]
 #[case(false)]
 #[case(true)]
 #[tokio::test]
@@ -356,4 +424,34 @@ async fn peer_cancellation_is_idempotent_even_after_terminal_transition(
 	let w = repository.0.lock().unwrap();
 	assert!(w.transitions.is_empty());
 	assert_eq!(w.notifications, usize::from(exists));
+}
+#[rstest]
+#[case("writer")]
+#[case("load")]
+#[case("transition")]
+#[case("commit")]
+#[tokio::test]
+async fn terminal_failure_does_not_commit_or_notify(
+	repository: Repository,
+	#[case] operation: &'static str,
+) {
+	repository.0.lock().unwrap().failure = Some(operation);
+	assert!(
+		matches!(terminate(&repository,&test_support::request(9),GenerationStatus::Stopped).await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
+	);
+	let w = repository.0.lock().unwrap();
+	assert_eq!(w.commits, 0);
+	assert_eq!(w.notifications, 0);
+}
+#[rstest]
+#[tokio::test]
+async fn malformed_saved_intent_aborts_the_scan_without_network_or_local_transitions(
+	repository: Repository,
+) {
+	repository.0.lock().unwrap().pending = vec![(Uuid::from_u128(4), json!({"invalid":true}))];
+	assert!(matches!(reconcile(&repository).await, Err(Error::Json(_))));
+	let w = repository.0.lock().unwrap();
+	assert_eq!(w.visibility, 0);
+	assert!(!w.events.contains(&"send"));
+	assert!(!w.events.contains(&"jobs"));
 }

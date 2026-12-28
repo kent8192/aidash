@@ -144,6 +144,33 @@ impl PromptSources for Scope {
 
 #[rstest]
 #[tokio::test]
+async fn deferred_budgets_reserve_headroom_after_definition_and_knowledge_reads(
+	scope: Scope,
+	run: RunMetadata,
+) {
+	assert!(request(&scope, &run).await.unwrap() > 0);
+	assert_eq!(
+		*scope.trace.lock().unwrap(),
+		["snapshot", "documents", "contracts"]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn disabled_skills_skip_pinned_contents_and_cap_corrections(
+	mut scope: Scope,
+	run: RunMetadata,
+) {
+	scope.skills = false;
+	assert_eq!(message_limit(&scope, &run).await.unwrap(), 16_384);
+	assert_eq!(
+		*scope.trace.lock().unwrap(),
+		["snapshot", "documents", "contracts"]
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn deferred_runs_do_not_subtract_the_pinned_skill_reserve(
 	mut scope: Scope,
 	run: RunMetadata,
@@ -154,6 +181,31 @@ async fn deferred_runs_do_not_subtract_the_pinned_skill_reserve(
 		*scope.trace.lock().unwrap(),
 		["snapshot", "documents", "contracts"]
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn failed_private_read_precedes_capability_profile_resolution(
+	mut scope: Scope,
+	run: RunMetadata,
+) {
+	scope.document_error = true;
+	match request(&scope, &run).await {
+		Err(Error::Internal(message)) => assert_eq!(message, "private contents unavailable"),
+		other => panic!("unexpected private read outcome: {other:?}"),
+	}
+	assert_eq!(*scope.trace.lock().unwrap(), ["snapshot", "documents"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn remote_media_routes_do_not_read_local_definitions(scope: Scope, mut run: RunMetadata) {
+	run.home_node = "remote".into();
+	assert_eq!(
+		media_routes(&scope, &run).await.unwrap(),
+		Vec::<Vec<String>>::new()
+	);
+	assert_eq!(*scope.trace.lock().unwrap(), Vec::<String>::new());
 }
 
 /// A seat has no Binding snapshot (ADR 0252), so nothing may ask for one.
@@ -170,6 +222,28 @@ async fn an_external_agent_seat_is_sized_without_a_binding_snapshot(
 		Vec::<Vec<String>>::new()
 	);
 	assert_eq!(*scope.trace.lock().unwrap(), Vec::<String>::new());
+}
+
+#[rstest]
+#[tokio::test]
+async fn multiple_private_sources_share_one_flat_prompt_document_list(
+	mut scope: Scope,
+	run: RunMetadata,
+) {
+	scope.skills = false;
+	scope.private_sources = 2;
+	let snapshot = scope.snapshot(&run).await.unwrap();
+	let context = json!({"reference_documents":["private instruction from references-0", "private instruction from references-1"]});
+	let expected = scope
+		.validation()
+		.bound_prompt_headroom(&snapshot, &context)
+		.unwrap();
+	scope.trace.lock().unwrap().clear();
+	assert_eq!(request(&scope, &run).await.unwrap(), expected);
+	assert_eq!(
+		*scope.trace.lock().unwrap(),
+		["snapshot", "documents", "contracts"]
+	);
 }
 
 /// Pinned Tenant and Node Instructions are part of the system text, so they

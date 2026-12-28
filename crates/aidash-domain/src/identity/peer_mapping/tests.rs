@@ -44,6 +44,19 @@ fn another_node_of_this_deployment_is_a_valid_source(mut input: PeerMappingInput
 	assert!(input.validate("tenant", &local()).is_ok());
 }
 #[rstest]
+#[case("tenant")]
+#[case("source_subject")]
+fn empty_identity_fields_fail_before_admission(mut input: PeerMappingInput, #[case] field: &str) {
+	let tenant = if field == "tenant" { "" } else { "tenant" };
+	if field == "source_subject" {
+		input.source_subject.clear();
+	}
+	assert!(matches!(
+		input.validate(tenant, &local()),
+		Err(Error::Invalid(_))
+	));
+}
+#[rstest]
 fn revocation_requires_an_existing_revision(mut input: PeerMappingInput) {
 	input.enabled = false;
 	assert!(

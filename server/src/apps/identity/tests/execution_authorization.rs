@@ -2229,6 +2229,75 @@ async fn the_state_run_window_stops_at_denied_runs_and_stream_cursor_skips_denie
 	cleanup(f, &url, &schema).await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn malformed_scoped_delegation_arguments_remain_model_correctable(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (claim_status, claim_body) = app
+		.post_as(
+			&token,
+			&format!("/api/tasks/{task}/claim"),
+			json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
+		)
+		.await;
+	assert_eq!(claim_status, 200, "{claim_body}");
+
+	let harness = Harness {
+		federation: f.clone(),
+	};
+	harness.worker_once().await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
+	let response = aidash_server::provider::ModelResponse {
+		tool_calls: vec![aidash_server::provider::ToolCall {
+			id: "bad-id".into(),
+			name: "task_delegate".into(),
+			arguments: json!({"task_id":"not-a-uuid","node_id":f.config.deployment,"agent":{"id":"research","version":"1.0.0"}}),
+		}],
+		..Default::default()
+	};
+	seed_tool_call(
+		&f.store.pool,
+		run.id,
+		common::tool_pending(json!({"response":response,"cursor":0})),
+	)
+	.await;
+	harness.worker_once().await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(run.phase().as_str(), "TOOL_CALL");
+	assert_eq!(json!(run.state)["data"]["cursor"], 1);
+	let history = json!(run.context)["history"].as_array().unwrap().clone();
+	let result = history
+		.iter()
+		.find(|entry| entry["event"]["call"]["id"] == "bad-id")
+		.expect("the malformed call is recorded");
+	assert_eq!(result["event"]["result"]["status"], "rejected", "{result}");
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, task)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
+		"RUNNING"
+	);
+	cleanup(f, &url, &schema).await;
+}
+
 /// Claim `task` for the `research` agent, run its first step, and put `call` pending in the
 /// Run's `TOOL_CALL` phase as the model's response would; `paused` also stores the pause the
 /// Run showed before Rejected Calls existed.
@@ -2312,6 +2381,69 @@ async fn run_with_pending_call(
 		.await
 		.unwrap();
 	run
+}
+
+#[rstest::rstest]
+#[case::missing(false)]
+#[case::unapproved(true)]
+#[tokio::test]
+async fn delegation_distinguishes_missing_and_unapproved_agents(
+	#[future(awt)] fixture: common::ApplicationFixture,
+	#[case] registered: bool,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	if registered {
+		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+		let mut agent =
+			crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
+		agent.id = "missing-agent".into();
+		agent.binding_normalization = None;
+		crate::common::register_entry(&f.registry, &tenant, agent).await;
+	}
+	let harness = Harness {
+		federation: f.clone(),
+	};
+	let run = run_with_pending_call(
+		&f, &app, &token, task, &harness,
+		aidash_server::provider::ToolCall {
+			id: "missing-agent".into(),
+			name: "task_delegate".into(),
+			arguments: json!({"task_id":task,"node_id":f.config.deployment,"agent":{"id":"missing-agent","version":"1.0.0"}}),
+		}, false,
+	).await;
+	harness.worker_once().await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
+	if registered {
+		assert_eq!(run.control.as_str(), "PAUSED", "{:?}", run.causes);
+		assert!(
+			run.causes
+				.wait_detail()
+				.unwrap_or_default()
+				.contains("Catalog Approval"),
+			"{:?}",
+			run.causes
+		);
+		cleanup(f, &url, &schema).await;
+		return;
+	}
+	assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
+	assert_eq!(run.phase().as_str(), "TOOL_CALL");
+	assert_eq!(json!(run.state)["data"]["cursor"], 1);
+	// Built-in Memory's Run-start recall may come first, so find the delegation by its call id.
+	let history = json!(run.context)["history"].as_array().unwrap().clone();
+	let result = history
+		.iter()
+		.find(|entry| entry["event"]["call"]["id"] == "missing-agent")
+		.expect("the delegation is recorded");
+	let error = result["event"]["result"]["error"].to_string();
+	assert!(error.contains("not found"), "{error}");
+	cleanup(f, &url, &schema).await;
 }
 
 #[rstest::rstest]
@@ -3895,6 +4027,38 @@ mod approval_modes {
 		json!({"exact": TOOL})
 	}
 
+	/// Stores alice's Approval Mode for one Thread.
+	async fn thread_mode(f: &aidash_server::federation::Federation, thread: Uuid, mode: &str) {
+		execute(
+			f,
+			Query::insert()
+				.into_table(Alias::new("identity_thread_approval_modes"))
+				.columns(
+					[
+						"tenant",
+						"thread_id",
+						"subject",
+						"mode",
+						"revision",
+						"updated_at",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::val("acme"))
+						.expr(Expr::val(thread))
+						.expr(Expr::val("alice"))
+						.expr(Expr::val(mode))
+						.expr(Expr::val(1_i64))
+						.expr(Expr::cust("clock_timestamp()"))
+						.to_owned(),
+				)
+				.to_string(PostgresQueryBuilder),
+		)
+		.await;
+	}
+
 	/// Changes the Tenant's policy the way a Tenant Administrator would.
 	async fn amend(f: &aidash_server::federation::Federation, change: impl FnOnce(&mut Value)) {
 		let authorization = aidash_server::authorization::Authorization {
@@ -3916,6 +4080,20 @@ mod approval_modes {
 			)
 			.await
 			.expect("the Tenant policy is amended");
+	}
+
+	/// Lets alice use Bypass: the Tenant's policy names it.
+	async fn allow_bypass(f: &aidash_server::federation::Federation) {
+		amend(f, |bundle| {
+			bundle["policies"].as_array_mut().unwrap().push(json!({
+				"id": "alice-bypass",
+				"effect": "allow",
+				"subjects": {"ids": ["alice"]},
+				"actions": ["approval.mode.bypass"],
+				"resources": {"kinds": ["approval_mode"]}
+			}));
+		})
+		.await;
 	}
 
 	/// The data of every Tool call approval record, in the order of their ids.
@@ -3972,6 +4150,37 @@ mod approval_modes {
 
 	#[rstest::rstest]
 	#[tokio::test]
+	async fn an_allow_rule_lets_its_tool_call_run_without_a_wait_and_the_record_names_the_rule(
+		#[future(awt)] tool_call_approvals: ToolCallApprovals,
+	) {
+		// Arrange
+		let t = tool_call_approvals;
+		let (f, url, schema) = t.application.runtime.parts();
+		let (token, run) = claimed_run(&t, &f, |_| {}).await;
+		let allow = rule(&f, "allow", exact()).await;
+
+		// Act
+		run_through(&f, run.id).await;
+
+		// Assert
+		assert_eq!(t.effects.load(Ordering::SeqCst), 1);
+		assert_eq!(
+			t.inferences.load(Ordering::SeqCst),
+			2,
+			"the call runs as asked"
+		);
+		let cards = approval_cards(&t.application.application, &token, "").await;
+		assert_eq!(cards.len(), 1, "{cards:?}");
+		assert_eq!(cards[0]["state"], "consumed");
+		assert_eq!(cards[0]["given_by"], json!({"rule": allow}));
+		assert_eq!(cards[0]["decided_by"], "alice", "recorded under her name");
+		assert_eq!(cards[0]["allow_always"], false);
+		drop(t.server);
+		cleanup(f, &url, &schema).await;
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
 	async fn a_deny_rule_refuses_the_call_and_the_run_continues(
 		#[future(awt)] tool_call_approvals: ToolCallApprovals,
 	) {
@@ -3999,6 +4208,42 @@ mod approval_modes {
 		assert_eq!(records[0].1, "denied");
 		assert_eq!(records[0].2["refused_by"], json!({"rule": deny}));
 		assert_eq!(records[0].2["decided_by"], "alice");
+		drop(t.server);
+		cleanup(f, &url, &schema).await;
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn an_ask_rule_asks_even_in_bypass(
+		#[future(awt)] tool_call_approvals: ToolCallApprovals,
+	) {
+		// Arrange
+		let t = tool_call_approvals;
+		let (f, url, schema) = t.application.runtime.parts();
+		let (token, run) = claimed_run(&t, &f, |_| {}).await;
+		allow_bypass(&f).await;
+		prefer(&f, "bypass", true).await;
+		rule(&f, "ask", exact()).await;
+		let harness = Harness {
+			federation: f.clone(),
+		};
+
+		// Act
+		let waiting =
+			step_until(&harness, &f, run.id, |run| awaited_tool_call(run).is_some()).await;
+
+		// Assert
+		let (approval, _) = awaited_tool_call(&waiting).unwrap();
+		let (status, decided) =
+			decide_tool_call(&t.application.application, &token, approval, "allow_once").await;
+		assert_eq!(status, 200, "{decided}");
+		step_until(&harness, &f, run.id, |run| {
+			run.phase().as_str() == "COMPLETED"
+		})
+		.await;
+		assert_eq!(t.effects.load(Ordering::SeqCst), 1);
+		let records = records(&f).await;
+		assert!(records[0].2.get("given_by").is_none(), "{records:?}");
 		drop(t.server);
 		cleanup(f, &url, &schema).await;
 	}
@@ -4264,6 +4509,90 @@ mod approval_modes {
 	}
 
 	#[rstest::rstest]
+	#[case::no_preferences_saved(None)]
+	#[case::preferences_without_a_deadline(Some(None))]
+	#[tokio::test]
+	async fn without_an_answer_deadline_the_question_waits_for_its_answer(
+		#[future(awt)] tool_call_approvals: ToolCallApprovals,
+		#[case] preferences: Option<Option<i64>>,
+	) {
+		// Arrange
+		let t = tool_call_approvals;
+		t.question.store(true, Ordering::SeqCst);
+		let (f, url, schema) = t.application.runtime.parts();
+		let (token, run) = claimed_run(&t, &f, |_| {}).await;
+		if let Some(deadline) = preferences {
+			prefer_waiting(&f, "manual", false, deadline).await;
+		}
+		let harness = Harness {
+			federation: f.clone(),
+		};
+
+		// Act
+		let waiting = step_until(&harness, &f, run.id, |run| waiting_question(run).is_some()).await;
+
+		// Assert
+		let (question, by) = waiting_question(&waiting).unwrap();
+		assert_eq!(by, None);
+		let (_, state) = t.application.application.get_as(&token, "/api/state").await;
+		let shown = &state["human_requests"][0];
+		assert_eq!(shown["id"], json!(question));
+		assert!(shown.get("answer_by").is_none_or(Value::is_null), "{shown}");
+		drop(t.server);
+		cleanup(f, &url, &schema).await;
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn bypass_approves_within_the_ceiling_and_the_record_says_so(
+		#[future(awt)] tool_call_approvals: ToolCallApprovals,
+	) {
+		// Arrange
+		let t = tool_call_approvals;
+		let (f, url, schema) = t.application.runtime.parts();
+		let (token, run) = claimed_run(&t, &f, |_| {}).await;
+		allow_bypass(&f).await;
+		prefer(&f, "bypass", true).await;
+
+		// Act
+		run_through(&f, run.id).await;
+
+		// Assert
+		assert_eq!(t.effects.load(Ordering::SeqCst), 1);
+		let cards = approval_cards(&t.application.application, &token, "").await;
+		assert_eq!(cards.len(), 1, "{cards:?}");
+		assert_eq!(cards[0]["given_by"], json!({"mode": "bypass"}));
+		assert_eq!(cards[0]["decided_by"], "alice");
+		drop(t.server);
+		cleanup(f, &url, &schema).await;
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn bypass_the_policy_does_not_name_or_the_person_never_accepted_asks_as_manual(
+		#[future(awt)] tool_call_approvals: ToolCallApprovals,
+	) {
+		// Arrange: Bypass is the default, yet the policy never names it.
+		let t = tool_call_approvals;
+		let (f, url, schema) = t.application.runtime.parts();
+		let (_, run) = claimed_run(&t, &f, |_| {}).await;
+		prefer(&f, "bypass", true).await;
+		let harness = Harness {
+			federation: f.clone(),
+		};
+
+		// Act
+		let waiting =
+			step_until(&harness, &f, run.id, |run| awaited_tool_call(run).is_some()).await;
+
+		// Assert
+		assert!(awaited_tool_call(&waiting).is_some());
+		assert_eq!(t.effects.load(Ordering::SeqCst), 0);
+		drop(t.server);
+		cleanup(f, &url, &schema).await;
+	}
+
+	#[rstest::rstest]
 	#[tokio::test]
 	async fn a_rule_beyond_a_lowered_ceiling_has_no_effect(
 		#[future(awt)] tool_call_approvals: ToolCallApprovals,
@@ -4294,6 +4623,72 @@ mod approval_modes {
 		// Assert
 		assert!(awaited_tool_call(&waiting).is_some());
 		assert_eq!(t.effects.load(Ordering::SeqCst), 0);
+		drop(t.server);
+		cleanup(f, &url, &schema).await;
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn a_thread_mode_applies_to_a_running_run_at_its_next_approval(
+		#[future(awt)] tool_call_approvals: ToolCallApprovals,
+	) {
+		// Arrange: two calls, the first approved by hand.
+		let t = tool_call_approvals;
+		t.script.store(2, Ordering::SeqCst);
+		let (f, url, schema) = t.application.runtime.parts();
+		let (token, run) = claimed_run(&t, &f, |_| {}).await;
+		// A Task's Approval Mode is its own Thread's (#1008).
+		let thread = run.thread_id;
+		let harness = Harness {
+			federation: f.clone(),
+		};
+		let waiting =
+			step_until(&harness, &f, run.id, |run| awaited_tool_call(run).is_some()).await;
+		let (approval, _) = awaited_tool_call(&waiting).unwrap();
+		let (status, decided) =
+			decide_tool_call(&t.application.application, &token, approval, "allow_once").await;
+		assert_eq!(status, 200, "{decided}");
+
+		// Act: alice asks not to be asked in this Thread, while her Run is running.
+		thread_mode(&f, thread, "dont_ask").await;
+		let finished = run_through(&f, run.id).await;
+
+		// Assert
+		assert_eq!(
+			t.effects.load(Ordering::SeqCst),
+			1,
+			"only the first call ran"
+		);
+		let results = tool_results(&finished);
+		assert_eq!(results.len(), 2, "{results:?}");
+		assert!(results[1].contains("asked not to be asked"), "{results:?}");
+		drop(t.server);
+		cleanup(f, &url, &schema).await;
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn a_thread_mode_wins_over_the_default(
+		#[future(awt)] tool_call_approvals: ToolCallApprovals,
+	) {
+		// Arrange: the default asks nobody, yet this Thread is Manual again.
+		let t = tool_call_approvals;
+		let (f, url, schema) = t.application.runtime.parts();
+		let (_, run) = claimed_run(&t, &f, |_| {}).await;
+		// A Task's Approval Mode is its own Thread's (#1008).
+		let thread = run.thread_id;
+		prefer(&f, "dont_ask", false).await;
+		thread_mode(&f, thread, "manual").await;
+		let harness = Harness {
+			federation: f.clone(),
+		};
+
+		// Act
+		let waiting =
+			step_until(&harness, &f, run.id, |run| awaited_tool_call(run).is_some()).await;
+
+		// Assert
+		assert!(awaited_tool_call(&waiting).is_some());
 		drop(t.server);
 		cleanup(f, &url, &schema).await;
 	}
@@ -4658,6 +5053,81 @@ mod approval_modes {
 		})
 		.await;
 		assert_eq!(t.effects.load(Ordering::SeqCst), 1);
+		drop(t.server);
+		cleanup(f, &url, &schema).await;
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn always_allow_reuses_an_equal_rule_and_records_the_rule_it_holds(
+		#[future(awt)] tool_call_approvals: ToolCallApprovals,
+	) {
+		// Arrange: two approvals for the same target are pending at once, as
+		// two Runs' cards can be. The second also receives "Always allow".
+		let t = tool_call_approvals;
+		let (f, url, schema) = t.application.runtime.parts();
+		let (token, run) = claimed_run(&t, &f, |_| {}).await;
+		let app = &t.application.application;
+		let harness = Harness {
+			federation: f.clone(),
+		};
+		let waiting =
+			step_until(&harness, &f, run.id, |run| awaited_tool_call(run).is_some()).await;
+		let (approval, _) = awaited_tool_call(&waiting).unwrap();
+		// Copy the pending record under a new id: the same target, judged by
+		// the same rule.
+		let duplicate: Uuid = sqlx::query_scalar(
+			"INSERT INTO core_records (id, tenant, owner, area_id, kind, state, revision, data, expires_at) \
+			 SELECT gen_random_uuid(), tenant, owner, area_id, kind, state, revision, data, expires_at \
+			 FROM core_records WHERE id = $1 RETURNING id",
+		)
+		.bind(approval)
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+		// Fill the owner's rule list to one below the cap. The first decision
+		// stores rule 500; the second must still find its equal, not the cap.
+		sqlx::query(
+			"INSERT INTO identity_approval_rules (tenant, id, subject, kind, target, effect, created_at) \
+			 SELECT 'acme', gen_random_uuid(), 'alice', 'tool_call', \
+			        jsonb_build_object('exact', 'tool:dummy-' || n || '#invoke'), 'allow', clock_timestamp() \
+			 FROM generate_series(1, 499) AS n",
+		)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+		// Act: the first decision stores a rule, the second finds it equal.
+		let (first, decided) = decide_tool_call(app, &token, approval, "allow_always").await;
+		let (second, again) = decide_tool_call(app, &token, duplicate, "allow_always").await;
+
+		// Assert: both records name the one rule that exists.
+		assert_eq!(first, 200, "{decided}");
+		assert_eq!(second, 200, "{again}");
+		let records = records(&f).await;
+		let rule_id = |id: Uuid| {
+			records
+				.iter()
+				.find(|record| record.0 == id)
+				.unwrap_or_else(|| panic!("approval {id} is recorded: {records:?}"))
+				.clone()
+				.2["rule_id"]
+				.clone()
+		};
+		let stored = rule_id(approval);
+		assert!(
+			stored.is_string(),
+			"the decision records its rule: {stored}"
+		);
+		assert_eq!(rule_id(duplicate), stored);
+		let rules: i64 = sqlx::query_scalar(
+			"SELECT count(*) FROM identity_approval_rules WHERE tenant = 'acme'",
+		)
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		assert_eq!(rules, 500, "the equal rule is stored once at the cap");
 		drop(t.server);
 		cleanup(f, &url, &schema).await;
 	}
@@ -5294,6 +5764,54 @@ async fn approval_review_reports_readiness_and_hides_unreadable_dependencies(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn approval_review_creates_root_agent_with_selected_groups(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (mut policy, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let admin = common::administrator_token(&f.store.pool).await;
+	policy["groups"] = json!({"members":{"assignable":true}, "operators":{"assignable":true}});
+	let (status, body) = app
+		.post_as(
+			&admin,
+			"/api/authorization/acme",
+			json!({"expected_revision":1,"bundle":policy}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let entry = json!({"id":"review-groups","version":"1.0.0","kind":"agent","name":{"en":"Review groups"},"description":{"en":"fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Write","bindings":[],"remove_default":[]}});
+	let (status, body) = app.post_as(&alice, "/api/registry", entry).await;
+	assert_eq!(status, 200, "{body}");
+	let path = format!(
+		"/api/authorization/acme/catalog/review?node={node}&entry=agent/review-groups@1.0.0"
+	);
+	let (status, review) = app.get_as(&alice, &path).await;
+	assert_eq!(status, 200, "{review}");
+	let root = review["items"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|item| item["reference"]["id"] == "review-groups")
+		.unwrap();
+	let input = json!({"node":node,"root":root["reference"],"closure_digest":review["closure_digest"],"root_groups":["operators"],"items":[{"reference":root["reference"],"digest":root["digest"],"expected_revision":root["expected_revision"]}]});
+	let (status, body) = app
+		.post_as(&alice, "/api/authorization/acme/catalog/review", input)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let (status, snapshot) = app.get_as(&admin, "/api/authorization/acme").await;
+	assert_eq!(status, 200, "{snapshot}");
+	let subject = qualified_agent(&f.config.deployment.node(node), "review-groups", "1.0.0");
+	assert_eq!(
+		snapshot["bundle"]["subjects"][subject]["groups"],
+		json!(["operators"])
+	);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn approval_review_approves_a_delegated_model_first_and_the_delegator_then_starts(
 	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
@@ -5712,6 +6230,81 @@ async fn approval_review_approves_local_items_and_activates_marketplace_on_a_non
 			.unwrap()["approved"],
 		true
 	);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn approval_review_submission_rejects_a_dependency_changed_after_the_review(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let model = json!({"id":"model","version":"1.0.0"});
+	assert_eq!(
+		app.post_as(
+			&alice,
+			"/api/authorization/acme/catalog",
+			json!({"node":node,"entry":model,"enabled":false,"expected_revision":1}),
+		)
+		.await
+		.0,
+		200
+	);
+	let path =
+		format!("/api/authorization/acme/catalog/review?node={node}&entry=agent/research@1.0.0");
+	let (_, review) = app.get_as(&alice, &path).await;
+	let model_item = review["items"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|item| item["reference"]["id"] == "model")
+		.unwrap()
+		.clone();
+	assert_eq!(model_item["expected_revision"], 2);
+	// The dependency changes between the review and the submission.
+	assert_eq!(
+		app.post_as(
+			&alice,
+			"/api/authorization/acme/catalog",
+			json!({"node":node,"entry":model,"enabled":true,"expected_revision":2}),
+		)
+		.await
+		.0,
+		200
+	);
+	let submission = json!({
+		"node":node,
+		"root":{"id":"research","version":"1.0.0"},
+		"closure_digest":review["closure_digest"],
+		"items":[{
+			"reference":model_item["reference"],
+			"digest":model_item["digest"],
+			"expected_revision":model_item["expected_revision"],
+		}],
+	});
+	let (status, body) = app
+		.post_as(&alice, "/api/authorization/acme/catalog/review", submission)
+		.await;
+	assert_eq!(status, 409, "{body}");
+	assert!(body.to_string().contains("APPROVAL_REVIEW_STALE"));
+	// The refusal left the later revision in place; no partial write happened.
+	let (_, catalog) = app
+		.get_as(
+			&alice,
+			&format!("/api/authorization/acme/catalog?node={node}"),
+		)
+		.await;
+	let model = catalog
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|binding| binding["entry_id"] == "model")
+		.unwrap();
+	assert_eq!(model["enabled"], true);
+	assert_eq!(model["revision"], 3);
 	cleanup(f, &url, &schema).await;
 }
 
@@ -6284,6 +6877,293 @@ async fn catalog_request_is_fulfilled_by_the_review_and_grants_nothing_before_it
 		.unwrap();
 	assert_eq!(request_view["state"], "fulfilled");
 	assert_eq!(request_view["next_action"], "fulfilled");
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn catalog_request_fulfilled_by_an_ordinary_approval_stays_final(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let catalog = "/api/authorization/acme/catalog";
+	let set_model = |enabled: bool, expected_revision: u64| {
+		json!({"node":node,"entry":{"id":"model","version":"1.0.0"},
+			"enabled":enabled,"expected_revision":expected_revision})
+	};
+	let (status, body) = app.post_as(&alice, catalog, set_model(false, 1)).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, review) = app
+		.get_as(
+			&alice,
+			&format!(
+				"/api/authorization/acme/catalog/review?node={node}&entry=agent/research@1.0.0"
+			),
+		)
+		.await;
+	assert_eq!(status, 200, "{review}");
+	assert_eq!(review["ready"], false, "{review}");
+	// Requests are planted with Reinhardt Query: the HTTP submission refuses an
+	// unreviewable root, so the API cannot create the unrelated request below.
+	let open_request = |id: Uuid, root: &str, digest: &str| {
+		use reinhardt::query::{Alias, IntoValue, PostgresQueryBuilder, Query};
+		Query::insert()
+			.into_table(Alias::new("catalog_approval_requests"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"node",
+					"root_id",
+					"root_version",
+					"requester",
+					"reason",
+					"closure_digest",
+					"state",
+					"created_at",
+					"updated_at",
+					"revision",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				IntoValue::into_value(id),
+				IntoValue::into_value("acme"),
+				IntoValue::into_value(node.as_str().to_owned()),
+				IntoValue::into_value(root.to_owned()),
+				IntoValue::into_value("1.0.0"),
+				IntoValue::into_value("bob"),
+				IntoValue::into_value("Please"),
+				IntoValue::into_value(digest.to_owned()),
+				IntoValue::into_value("open"),
+				IntoValue::into_value(chrono::Utc::now()),
+				IntoValue::into_value(chrono::Utc::now()),
+				IntoValue::into_value(1_i64),
+			])
+			.to_string(PostgresQueryBuilder)
+	};
+	let request_state = |id: Uuid| {
+		use reinhardt::query::{Alias, IntoValue, PostgresQueryBuilder, Query};
+		Query::select()
+			.column(Alias::new("state"))
+			.from(Alias::new("catalog_approval_requests"))
+			.and_where(Expr::col("id").eq(IntoValue::into_value(id)))
+			.to_string(PostgresQueryBuilder)
+	};
+	let id = Uuid::new_v4();
+	sqlx::query(&open_request(
+		id,
+		"research",
+		review["closure_digest"].as_str().unwrap(),
+	))
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	// An unrelated open request whose root cannot be reviewed at all (its
+	// Agent binds one target twice, which review refuses as invalid) must not
+	// roll back the approval below. Fault injection only: such a row predates
+	// the config constraint, so the table owner drops it to plant the row.
+	// Raw DDL because Reinhardt Query has no constraint-drop statement.
+	let owner = common::owner_pool(f.store.pool.fixture_driver()).await;
+	sqlx::query("ALTER TABLE registry DROP CONSTRAINT registry_agent_config")
+		.execute(&owner)
+		.await
+		.unwrap();
+	let deployment = f.config.deployment.clone();
+	let twice = json!({"kind":"tool","target":{"registry_deployment":deployment,
+		"id":"later","version":"1.0.0"},"narrow":{}});
+	let unreviewable = json!({"id":"unreviewable","version":"1.0.0","kind":"agent",
+		"name":{"en":"Unreviewable"},"description":{"en":"Invalid bindings"},
+		"config":{"model":{"id":"model","version":"1.0.0"},
+			"instructions":"Wait","bindings":[twice.clone(),twice],"remove_default":[]}});
+	{
+		use reinhardt::query::{Alias, IntoValue, PostgresQueryBuilder, Query};
+		sqlx::query(
+			&Query::insert()
+				.into_table(Alias::new("registry"))
+				.columns(["tenant", "id", "version", "kind", "metadata"].map(Alias::new))
+				.values_panic([
+					IntoValue::into_value("acme"),
+					IntoValue::into_value("unreviewable"),
+					IntoValue::into_value("1.0.0"),
+					IntoValue::into_value("agent"),
+					IntoValue::into_value(unreviewable),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	}
+	let unrelated = Uuid::new_v4();
+	sqlx::query(&open_request(
+		unrelated,
+		"unreviewable",
+		"sha256:unreviewable",
+	))
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+
+	// The ordinary approval endpoint completes the closure, then the approval
+	// is withdrawn again. The request was fulfilled at that write and stays so.
+	let (status, body) = app.post_as(&alice, catalog, set_model(true, 2)).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = app.post_as(&alice, catalog, set_model(false, 3)).await;
+	assert_eq!(status, 200, "{body}");
+
+	let state: String = sqlx::query_scalar(&request_state(id))
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(state, "fulfilled");
+	let unrelated_state: String = sqlx::query_scalar(&request_state(unrelated))
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(unrelated_state, "open");
+	// Nor does it fail the approver's queue read.
+	let (status, pending) = app
+		.get_as(
+			&alice,
+			&format!("/api/authorization/acme/catalog/requests/pending?node={node}"),
+		)
+		.await;
+	assert_eq!(status, 200, "{pending}");
+	assert!(
+		pending["requests"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|request| request["id"] != id.to_string()),
+		"{pending}"
+	);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn catalog_request_turns_stale_after_a_missing_dependency_is_registered(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let deployment = f.config.deployment.clone();
+	// A root that names a dependency the Tenant has not registered yet.
+	let broken = json!({"id":"broken","version":"1.0.0","kind":"agent",
+		"name":{"en":"Broken"},"description":{"en":"Missing dependency"},
+		"config":{"model":{"id":"model","version":"1.0.0"},
+			"instructions":"Wait","bindings":[{"kind":"tool","target":{
+				"registry_deployment":deployment,"id":"later","version":"1.0.0"},
+				"narrow":{}}],"remove_default":[]}});
+	let metadata = serde_json::to_string(&broken).unwrap();
+	sqlx::query("INSERT INTO registry (tenant, id, version, kind, metadata) VALUES ('acme','broken','1.0.0','agent',$1::jsonb)")
+		.bind(metadata)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let (status, created) = request_create(
+		&app,
+		&alice,
+		&json!({"node":node,"root":{"id":"broken","version":"1.0.0"},"reason":"Missing tool"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{created}");
+	let id = created["id"].as_str().unwrap();
+	let digest = created["closure_digest"].as_str().unwrap().to_owned();
+	assert_eq!(
+		created["review"]["hidden"].as_u64().unwrap(),
+		0,
+		"the missing item is named, not hidden"
+	);
+
+	// Registering the dependency changes the closure digest.
+	let later = json!({"id":"later","version":"1.0.0","kind":"tool",
+		"name":{"en":"Later"},"description":{"en":"Arrived"},
+		"config":{"registry_deployment":deployment,"provider":"integration.http@1",
+			"operation":"invoke","default_alias":"later","tier":"integration","narrow":{},
+			"transport":{"transport":"http","endpoint":"https://tools.example/later",
+				"replay":"read_only"}}});
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		serde_json::from_value(later).unwrap(),
+	)
+	.await;
+
+	// Approving through the stale request is refused before any write.
+	let stale_submission = json!({
+		"node":node,
+		"root":{"id":"broken","version":"1.0.0"},
+		"closure_digest":digest,
+		"request":id,
+	});
+	let (status, body) = app
+		.post_as(
+			&alice,
+			"/api/authorization/acme/catalog/review",
+			stale_submission,
+		)
+		.await;
+	assert_eq!(status, 409, "{body}");
+	assert!(body.to_string().contains("APPROVAL_REQUEST_STALE"));
+
+	// A lazy read records the stale state.
+	let (status, mine) = app
+		.get_as(
+			&alice,
+			&format!("/api/authorization/acme/catalog/requests/mine?node={node}"),
+		)
+		.await;
+	assert_eq!(status, 200, "{mine}");
+	let request_view = mine["requests"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|request| request["id"] == id)
+		.unwrap();
+	assert_eq!(request_view["state"], "stale");
+	// A declined-but-stale write is refused without persisting stale; the row
+	// is still open, so the requester can withdraw it. That write is what
+	// persists the final state.
+	let (status, body) = app
+		.post_as(
+			&alice,
+			&format!("/api/authorization/acme/catalog/requests/{id}/decline"),
+			json!({"reason":"Too late"}),
+		)
+		.await;
+	assert_eq!(status, 409, "{body}");
+	assert!(body.to_string().contains("CATALOG_APPROVAL_REQUEST_STALE"));
+	let (status, withdrawn) = app
+		.post_as(
+			&alice,
+			&format!("/api/authorization/acme/catalog/requests/{id}/withdraw"),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{withdrawn}");
+	assert_eq!(withdrawn["state"], "withdrawn");
+	let (_, after) = app
+		.get_as(
+			&alice,
+			&format!("/api/authorization/acme/catalog/requests/mine?node={node}"),
+		)
+		.await;
+	assert_eq!(
+		after["requests"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|request| request["id"] == id)
+			.unwrap()["state"],
+		"withdrawn"
+	);
 	cleanup(f, &url, &schema).await;
 }
 
@@ -7001,6 +7881,96 @@ async fn a_task_delegate_of_the_subnodes_task_reaches_the_model_as_not_visible(
 		);
 	};
 	assert_eq!(delegated["error"]["code"], "not_found", "{delegated}");
+	cleanup(f, &url, &schema).await;
+}
+
+/// A Task the Run created reaches the model with a specific read refusal.
+#[rstest::rstest]
+#[tokio::test]
+async fn task_delegate_explains_a_policy_denial_for_the_runs_own_task(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let rig = SubnodeRig::new(&f, &fixture.application, &["delegate-target"], true).await;
+	let creator = rig.creator_run;
+	let task = rig.create_task(creator, "Review", &[]).await;
+	// Exercise the tool's refusal when the Task has a creation origin and its read
+	// is absent from the Run's journal. A recorded read would instead stop the
+	// Run at its own Read Recheck before it reached the tool.
+	assert_eq!(
+		sqlx::query(
+			"DELETE FROM authorization_run_reads WHERE run_id = $1 AND resource_kind = 'task' AND resource_id = $2"
+		)
+		.bind(creator)
+		.bind(task)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap()
+		.rows_affected(),
+		1,
+	);
+	let mut policy = rig.policy.clone();
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"deny-own-task-read",
+		"effect":"deny",
+		"subjects":{"any":true},
+		"actions":["task.read"],
+		"resources":{"kinds":["task"],"ids":[task.to_string()]}
+	}));
+	let (status, body) = fixture
+		.application
+		.post_as(
+			&common::administrator_token(&f.store.pool).await,
+			"/api/authorization/acme",
+			json!({"expected_revision":2,"bundle":policy}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, creator).await
+	})
+	.await
+	.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::services::execution::Step::begin(outside, &f, &run).await
+	})
+	.await
+	.expect("the Run still has authority for its own work")
+	.commit()
+	.await
+	.unwrap();
+
+	let call = "delegate-own-task";
+	assert!(
+		rig.script(
+			creator,
+			"task_delegate",
+			json!({"task_id":task,"node_id":rig.node.to_string(),"agent":{"id":"delegate-target","version":"1.0.0"}}),
+			call,
+		)
+		.await
+	);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, creator).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		run.control,
+		aidash_domain::RunControl::Active,
+		"{:?}",
+		run.causes
+	);
+	let result = rig
+		.result_of(creator, call)
+		.await
+		.expect("rejected call result");
+	assert_eq!(result["error"]["code"], "own_task_unreadable", "{result}");
+	assert_eq!(
+		result["error"]["quotes"][0]["text"].as_str(),
+		Some(format!("the task.read policy refuses task {task}").as_str()),
+		"{result}"
+	);
 	cleanup(f, &url, &schema).await;
 }
 

@@ -71,6 +71,22 @@ fn model() -> ModelConfig {
 }
 
 #[rstest]
+fn attachment_selection_checks_modality_routes_and_wav_fallback(mut model: ModelConfig) {
+	assert!(!thread_attachment_wav(&model, "image/png").unwrap());
+	model.media_routes = vec![routes(vec!["wav".into()])];
+	assert!(thread_attachment_wav(&model, "audio/mpeg").unwrap());
+	model.media_routes[0].expires_at = Utc::now() - Duration::seconds(1);
+	assert!(
+		matches!(thread_attachment_wav(&model, "audio/mpeg"), Err(Error::Invalid(message)) if message.contains("audio/mpeg") && message.contains("current route"))
+	);
+	model.modalities = vec!["text".into()];
+	let error = thread_attachment_wav(&model, "audio/ogg").unwrap_err();
+	assert!(
+		matches!(error, Error::Invalid(message) if message == "this model cannot read audio/ogg through any current route")
+	);
+}
+
+#[rstest]
 fn selected_audio_uses_wav_when_only_a_shared_route_accepts_it(mut model: ModelConfig) {
 	model.media_routes = vec![
 		routes(vec!["mp3".into()]),
@@ -249,6 +265,33 @@ async fn later_message_denial_prevents_reading_any_attachment_bytes(
 	);
 }
 #[rstest]
+#[tokio::test]
+async fn empty_message_lists_have_no_reads_or_cursor(mut scope: Scope, model: ModelConfig) {
+	let output = authorized(&mut scope, id(10), &[], &model).await.unwrap();
+	assert!(output.parts.is_empty());
+	assert_eq!(output.through_seq, None);
+	assert!(!output.has_more);
+	assert!(scope.calls.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn messages_without_media_still_advance_the_last_complete_sequence(
+	mut scope: Scope,
+	model: ModelConfig,
+) {
+	scope.rows.clear();
+	let output = load(&mut scope, id(10), &[(3, id(1)), (8, id(2))], &model)
+		.await
+		.unwrap();
+	assert!(output.parts.is_empty());
+	assert_eq!(output.through_seq, Some(8));
+	assert!(!output.has_more);
+	assert_eq!(
+		scope.calls,
+		vec![("attachments", id(1)), ("attachments", id(2))]
+	);
+}
+#[rstest]
 #[case::length(true)]
 #[case::digest(false)]
 #[tokio::test]
@@ -277,6 +320,31 @@ async fn immutable_attachment_integrity_is_required_even_after_a_complete_messag
 		assert!(matches!(error,Error::Conflict(ref message) if message=="OBJECT_INTEGRITY"));
 	}
 	assert_eq!(scope.calls.last(), Some(&("attachments", id(2))));
+}
+#[rstest]
+#[case::shown(true)]
+#[case::not_shown(false)]
+#[tokio::test]
+async fn a_bad_signature_keeps_the_domain_error(
+	mut scope: Scope,
+	mut model: ModelConfig,
+	#[case] shown: bool,
+) {
+	if !shown {
+		model.modalities = vec!["text".into()];
+	}
+	scope.rows.insert(
+		id(1),
+		vec![attachment("saved", "image/png", b"not an image".to_vec())],
+	);
+	let error = load(&mut scope, id(10), &[(1, id(1))], &model)
+		.await
+		.err()
+		.unwrap();
+	assert!(matches!(
+		error,
+		Error::Domain(aidash_domain::Error::Invalid(_))
+	));
 }
 #[rstest]
 #[tokio::test]
@@ -368,6 +436,26 @@ async fn even_deferred_messages_keep_the_original_authorization_preflight(
 		]
 	);
 }
+#[rstest]
+#[tokio::test]
+async fn attachment_read_faults_retain_their_identity_without_partial_output(
+	mut scope: Scope,
+	model: ModelConfig,
+) {
+	scope.fail = Some(id(2));
+	let Error::Port(error) = load(&mut scope, id(10), &[(1, id(1)), (2, id(2))], &model)
+		.await
+		.err()
+		.unwrap()
+	else {
+		panic!("expected adapter fault")
+	};
+	assert_eq!(
+		error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+		"attachment fault"
+	);
+	assert_eq!(scope.calls.last(), Some(&("attachments", id(2))));
+}
 use crate::ports::execution::media::SelectedMediaScope;
 use aidash_domain::media::{ModelFileSelection as Selection, SelectedFile};
 
@@ -426,6 +514,21 @@ fn selection(scope: &FileScope, file_id: Uuid) -> ModelMedia {
 			.digest
 			.clone(),
 	})
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_legacy_subnode_selection_does_not_open_any_file(mut file_scope: FileScope) {
+	let ModelMedia::File(mut selected_file) = selection(&file_scope, id(1)) else {
+		unreachable!();
+	};
+	selected_file.thread_id = Some(id(100));
+	selected_file.area_id = Some(id(101));
+	assert!(matches!(
+		selected(&mut file_scope, &[ModelMedia::File(selected_file)]).await,
+		Err(Error::NotFound(_))
+	));
+	assert!(file_scope.calls.is_empty());
 }
 
 #[async_trait]
@@ -518,6 +621,13 @@ async fn selected_files_preserve_input_order_duplicates_labels_and_bytes(
 }
 #[rstest]
 #[tokio::test]
+async fn selected_empty_inputs_still_require_the_current_file_authority(mut file_scope: FileScope) {
+	let output = selected(&mut file_scope, &[]).await.unwrap();
+	assert!(output.is_empty());
+	assert_eq!(file_scope.calls, vec![("snapshot", Uuid::nil())]);
+}
+#[rstest]
+#[tokio::test]
 async fn selected_denial_never_reads_file_bytes(mut file_scope: FileScope) {
 	let selections = [selection(&file_scope, id(1))];
 	file_scope.denied = true;
@@ -526,6 +636,32 @@ async fn selected_denial_never_reads_file_bytes(mut file_scope: FileScope) {
 		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(file_scope.calls, vec![("snapshot", Uuid::nil())]);
+}
+#[rstest]
+#[case::first(false)]
+#[case::after_valid_reference(true)]
+#[tokio::test]
+async fn selected_missing_file_keeps_order_and_the_original_not_found(
+	mut file_scope: FileScope,
+	#[case] after_valid: bool,
+) {
+	let mut selections = vec![];
+	if after_valid {
+		selections.push(selection(&file_scope, id(1)));
+	}
+	selections.push(ModelMedia::File(Selection {
+		file_id: id(99),
+		thread_id: None,
+		area_id: None,
+		expected_digest: "unavailable".into(),
+	}));
+	let error = selected(&mut file_scope, &selections).await.err().unwrap();
+	assert!(matches!(error,Error::NotFound(ref message) if message == "file unavailable"));
+	let mut expected = vec![("snapshot", Uuid::nil())];
+	if after_valid {
+		expected.push(("read", id(1)));
+	}
+	assert_eq!(file_scope.calls, expected);
 }
 #[rstest]
 #[case::first(false)]
@@ -552,6 +688,63 @@ async fn selected_changed_digest_is_rejected_before_reading_that_file(
 		expected.push(("read", id(1)));
 	}
 	assert_eq!(file_scope.calls, expected);
+}
+#[rstest]
+#[tokio::test]
+async fn selected_duplicate_metadata_uses_the_first_matching_saved_file(mut file_scope: FileScope) {
+	let mut duplicate = file_scope.files[0].clone();
+	duplicate.digest = "later duplicate digest".into();
+	file_scope.files.push(duplicate);
+	let selections = [ModelMedia::File(Selection {
+		file_id: id(1),
+		thread_id: None,
+		area_id: None,
+		expected_digest: "later duplicate digest".into(),
+	})];
+	assert!(
+		matches!(selected(&mut file_scope,&selections).await,Err(Error::Conflict(ref message)) if message == "FILE_CHANGED")
+	);
+	assert_eq!(file_scope.calls, vec![("snapshot", Uuid::nil())]);
+}
+#[rstest]
+#[tokio::test]
+async fn selected_read_faults_keep_the_adapter_error_identity(mut file_scope: FileScope) {
+	let selections = [selection(&file_scope, id(1)), selection(&file_scope, id(2))];
+	file_scope.read_fault = Some(id(2));
+	let Error::Port(error) = selected(&mut file_scope, &selections).await.err().unwrap() else {
+		panic!("expected working file fault")
+	};
+	assert_eq!(
+		error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+		"working file fault"
+	);
+	assert_eq!(
+		file_scope.calls,
+		vec![("snapshot", Uuid::nil()), ("read", id(1)), ("read", id(2))]
+	);
+}
+#[rstest]
+#[case::unsupported(true)]
+#[case::invalid_signature(false)]
+#[tokio::test]
+async fn selected_media_rejection_keeps_the_domain_error(
+	mut file_scope: FileScope,
+	#[case] unsupported: bool,
+) {
+	let selections = [selection(&file_scope, id(1))];
+	if unsupported {
+		file_scope.files[0].media_type = "image/unsupported".into();
+	} else {
+		file_scope.content.insert(id(1), b"not an image".to_vec());
+	}
+	assert!(matches!(
+		selected(&mut file_scope, &selections).await,
+		Err(Error::Domain(aidash_domain::Error::Invalid(_)))
+	));
+	assert_eq!(
+		file_scope.calls,
+		vec![("snapshot", Uuid::nil()), ("read", id(1))]
+	);
 }
 
 /// A 1x1 grayscale PNG.
@@ -632,6 +825,84 @@ async fn chooses_a_common_route_and_only_renders_when_needed(
 	assert!(!scope.calls.iter().any(|(action, _)| *action == "wav"));
 }
 
+#[rstest]
+#[tokio::test]
+async fn does_not_combine_individually_supported_formats_from_different_routes(
+	mut scope: Scope,
+	mut model: ModelConfig,
+) {
+	model.media_routes = vec![routes(vec!["image/png".into()]), routes(vec!["wav".into()])];
+	let batch = load(&mut scope, id(10), &[(7, id(1))], &model)
+		.await
+		.unwrap();
+	// One route takes the image. The audio, which only the other takes, is
+	// named without its content.
+	let [ContentPart::Text(_), shown, ContentPart::Text(_)] = &batch.parts[..] else {
+		panic!("{:?}", parts(&batch.parts));
+	};
+	assert!(!matches!(
+		shown,
+		ContentPart::Text(_) | ContentPart::Audio { .. }
+	));
+	assert!(!scope.calls.iter().any(|(action, _)| *action == "wav"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn selected_thread_attachment_reaches_model_input(mut file_scope: FileScope) {
+	file_scope.thread_attachments.insert(
+		id(99),
+		("picture.png".into(), "image/png".into(), image().content),
+	);
+	let selection = ModelMedia::ThreadAttachment(aidash_domain::media::ThreadAttachmentSelection {
+		attachment_id: id(99),
+		message_id: id(33),
+		expected_digest: "digest".into(),
+		wav: false,
+	});
+	let output = selected(&mut file_scope, &[selection]).await.unwrap();
+	assert_eq!(
+		parts(&output),
+		vec![
+			json!({"text":"Selected Thread Attachment: picture.png"}),
+			json!({"image":"image/png", "bytes":image().content})
+		]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn deleted_thread_attachment_yields_unavailable_notice(mut file_scope: FileScope) {
+	let selection = ModelMedia::ThreadAttachment(aidash_domain::media::ThreadAttachmentSelection {
+		attachment_id: id(99),
+		message_id: id(33),
+		expected_digest: "digest".into(),
+		wav: false,
+	});
+	let result = selected(&mut file_scope, &[selection]).await.unwrap();
+	assert!(
+		matches!(&result[..], [ContentPart::Text(notice)] if notice.contains("Thread Attachment unavailable") && notice.contains(&id(99).to_string()))
+	);
+	assert_eq!(file_scope.calls, vec![("thread_attachment", id(99))]);
+}
+
+#[rstest]
+fn a_text_only_model_gets_the_description_of_an_image_not_an_error(mut model: ModelConfig) {
+	// Arrange
+	let reader = model.clone();
+	model.modalities = vec!["text".into()];
+
+	// Act
+	let text_only = describes_instead(&model, "image/png");
+	let image_capable = describes_instead(&reader, "image/png");
+	let audio = describes_instead(&model, "audio/mpeg");
+
+	// Assert
+	assert!(text_only);
+	assert!(!image_capable);
+	assert!(!audio, "audio keeps its explicit tool error");
+}
+
 fn page(source_digest: String) -> ModelMedia {
 	ModelMedia::PageImage(aidash_domain::media::PageImageSelection {
 		visual: None,
@@ -642,6 +913,21 @@ fn page(source_digest: String) -> ModelMedia {
 		},
 		source_digest,
 	})
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_page_image_of_a_bound_reference_is_sent_as_a_labelled_png(mut file_scope: FileScope) {
+	let source = file_scope.files[0].digest.clone();
+	file_scope.files[0].path = "references/book.pdf".into();
+	let output = selected(&mut file_scope, &[page(source)]).await.unwrap();
+	assert_eq!(
+		parts(&output),
+		vec![
+			json!({"text":"Page 3 of references/book.pdf (drawn at 150 dpi)"}),
+			json!({"image":"image/png","bytes":image().content}),
+		]
+	);
 }
 
 #[rstest]
@@ -685,6 +971,55 @@ async fn a_reference_document_page_is_sent_only_to_runs_of_its_agent_version(
 			.len(),
 		2
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_page_image_whose_reference_is_no_longer_bound_is_not_sent(mut file_scope: FileScope) {
+	let error = selected(&mut file_scope, &[page("d".repeat(64))])
+		.await
+		.unwrap_err();
+	assert!(matches!(error, Error::NotFound(_)), "{error:?}");
+	assert!(
+		!file_scope
+			.calls
+			.iter()
+			.any(|(call, _)| *call == "page_image")
+	);
+}
+#[test]
+fn conversion_plans_choose_among_formats_not_files() {
+	// Seventy files of one format and one of another give four plans, not 2^71.
+	let formats = std::iter::repeat_n("audio/mpeg", 70).chain(std::iter::once("audio/ogg"));
+	let plans = conversion_plans(formats).unwrap();
+	assert_eq!(plans.len(), 4);
+	assert!(plans[0].is_empty());
+	assert_eq!(plans[1], std::collections::BTreeSet::from(["audio/ogg"]));
+	assert_eq!(
+		plans[3],
+		std::collections::BTreeSet::from(["audio/mpeg", "audio/ogg"])
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn registered_image_cap_defers_whole_run_messages(mut scope: Scope, mut model: ModelConfig) {
+	model.max_images_per_request = Some(1);
+	scope.rows.insert(id(2), vec![image()]);
+	let batch = load(&mut scope, id(10), &[(1, id(1)), (2, id(2))], &model)
+		.await
+		.unwrap();
+	assert_eq!(batch.through_seq, Some(1));
+	assert!(batch.has_more);
+	assert_eq!(batch.references.len(), 2);
+	for (seq, reference) in &batch.references {
+		assert_eq!(*seq, 1);
+		assert!(matches!(
+			&reference.selection,
+			ModelMedia::ThreadAttachment(selection) if selection.message_id == id(1)
+		));
+	}
+	assert_eq!(batch.parts.iter().filter(|part| part.is_image()).count(), 1);
 }
 
 /// How the metadata path finds an attachment's bytes.

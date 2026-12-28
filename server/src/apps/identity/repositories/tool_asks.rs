@@ -446,3 +446,89 @@ pub(crate) async fn allow_run_only_on_home(
 	)
 	.await
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn source() -> NodeAddress {
+		NodeAddress::parse("aidash://calm-heron/able-oak-abcd1234").unwrap()
+	}
+
+	/// The rendered statement keeps the predicate the raw SQL had (`pending #> '{recovery,
+	/// paused_call}'`, `control = 'PAUSED'`, `id IN (SELECT id FROM authorization_remote_admissions
+	/// WHERE tenant = ? AND node = ? AND source_node = ? AND NOT cancelled)`) and adds the control
+	/// source, so a Run another pause holds is not listed.
+	#[test]
+	fn receiver_asks_are_built_without_raw_sql() {
+		let sql =
+			receiver_asks_query("acme", "default", &source(), None).to_string(PostgresQueryBuilder);
+		assert_eq!(
+			sql,
+			"SELECT \"id\", \"created_at\", \"updated_at\", \"pending\" -> 'recovery' -> 'paused_call' AS \"paused_call\" \
+			FROM \"task_executions\" WHERE \"control\" = 'PAUSED' AND \"control_source\" = 'system' \
+			AND \"pending\" -> 'recovery' -> 'paused_call' -> 'ask' -> 'lacking' ->> 'receiver' = 'true' \
+			AND \"id\" IN (SELECT \"id\" FROM \"authorization_remote_admissions\" \
+			WHERE \"tenant\" = 'acme' AND \"node\" = 'default' \
+			AND \"source_node\" = 'aidash://calm-heron/able-oak-abcd1234' AND NOT \"cancelled\") \
+			ORDER BY \"created_at\" DESC, \"id\" DESC LIMIT 26"
+		);
+	}
+
+	#[test]
+	fn receiver_continuation_seeks_below_the_immutable_creation_key() {
+		let at = "2026-11-27T00:00:00.123456Z".parse().unwrap();
+		let id = Uuid::from_u128(7);
+		let sql = receiver_asks_query("acme", "default", &source(), Some((at, id)))
+			.to_string(PostgresQueryBuilder);
+		assert!(sql.contains(r#") AND ("created_at" < "#), "{sql}");
+		assert!(sql.contains(r#" OR "created_at" = "#), "{sql}");
+		assert!(sql.contains(&format!(r#" AND "id" < '{id}')"#)), "{sql}");
+		assert_eq!(sql.matches("00:00:00.123456").count(), 2, "{sql}");
+		assert!(
+			sql.ends_with(r#"ORDER BY "created_at" DESC, "id" DESC LIMIT 26"#),
+			"{sql}"
+		);
+	}
+
+	/// `tenant = ? AND node = ? AND node_id = ?`, the Home's one liveness rule
+	/// (`live_condition`) instead of the lifetime alone. An activated Run
+	/// must already hold its Task to be considered for the Tool Ask page.
+	#[test]
+	fn home_grants_are_built_without_raw_sql_and_only_of_live_runs() {
+		let sql = home_grants_query("acme", "default", &source(), Some(Uuid::nil()))
+			.to_string(PostgresQueryBuilder);
+		assert_eq!(
+			sql,
+			"SELECT \"id\", \"expires_at\", \"task_id\", (SELECT \"title\" FROM \"tasks\" WHERE \"tasks\".\"id\" = \"authorization_remote_grants\".\"task_id\") AS \"task_title\" \
+			FROM \"authorization_remote_grants\" \
+			WHERE \"tenant\" = 'acme' AND \"node\" = 'default' \
+			AND \"node_id\" = 'aidash://calm-heron/able-oak-abcd1234' \
+			AND NOT \"authorization_remote_grants\".\"revoked\" \
+			AND (\"authorization_remote_grants\".\"expires_at\" > CLOCK_TIMESTAMP() \
+			OR EXISTS (SELECT TRUE FROM \"authorization_remote_execution\" AS \"live_binding\" \
+			INNER JOIN \"tasks\" AS \"live_task\" ON \"live_task\".\"id\" = \"live_binding\".\"task_id\" \
+			AND \"live_task\".\"tenant\" = \"live_binding\".\"tenant\" \
+			WHERE \"live_binding\".\"grant_id\" = \"authorization_remote_grants\".\"id\" \
+			AND \"live_binding\".\"task_id\" = \"authorization_remote_grants\".\"task_id\" \
+			AND \"live_binding\".\"activated_at\" IS NOT NULL \
+			AND (array_length(\"authorization_remote_grants\".\"subject_chain\", 1) \
+			= ANY(array_positions(\"authorization_remote_grants\".\"subject_chain\", \"live_task\".\"owner\")) \
+			AND \"live_task\".\"status\" NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'ABANDONED') \
+			OR \"live_task\".\"status\" = 'OPEN' AND \"live_task\".\"owner\" IS NULL \
+			AND \"live_task\".\"revision\" = \"authorization_remote_grants\".\"task_revision\" \
+			AND \"live_task\".\"revision\" = \"live_binding\".\"task_revision\"))) \
+			AND EXISTS (SELECT TRUE FROM \"authorization_remote_execution\" AS \"b\" \
+			INNER JOIN \"tasks\" AS \"t\" ON \"t\".\"id\" = \"b\".\"task_id\" \
+			AND \"t\".\"revision\" = \"b\".\"task_revision\" \
+			WHERE \"b\".\"grant_id\" = \"authorization_remote_grants\".\"id\" \
+			AND \"b\".\"activated_at\" IS NOT NULL \
+			AND array_length(\"authorization_remote_grants\".\"subject_chain\", 1) \
+			= ANY(array_positions(\"authorization_remote_grants\".\"subject_chain\", \"t\".\"owner\")) \
+			AND \"t\".\"status\" NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'ABANDONED') \
+			AND \"t\".\"status\" <> 'OPEN') \
+			AND \"id\" = '00000000-0000-0000-0000-000000000000' \
+			ORDER BY \"expires_at\" ASC, \"id\" ASC"
+		);
+	}
+}

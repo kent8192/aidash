@@ -78,6 +78,63 @@ async fn signed_token_is_scoped_to_transaction_tenant_and_ignores_authority_clai
 		Err(Error::Unauthorized)
 	));
 }
+// GCIP enforces the MFA Requirement; the claims it adds after a second factor
+// are never authority (ADR 0003), so they must not change what a sign-in is.
+#[rstest]
+#[case::absent(None)]
+#[case::totp(Some(("totp", "enrollment-id")))]
+#[case::phone(Some(("phone", "enrollment-id")))]
+#[tokio::test]
+async fn second_factor_claims_never_change_the_verified_sign_in(
+	#[case] second_factor: Option<(&str, &str)>,
+) {
+	let verifier = TokenVerifier {
+		project: "fixture-project".into(),
+		keys: Arc::new(Keys),
+	};
+	let mut claims = claims();
+	if let Some((factor, identifier)) = second_factor {
+		claims["firebase"]["sign_in_second_factor"] = json!(factor);
+		claims["firebase"]["second_factor_identifier"] = json!(identifier);
+	}
+	let (sign_in, method) = verifier
+		.verify(&token(&claims), "pool-a", Utc::now())
+		.await
+		.unwrap();
+	assert_eq!(sign_in.subject, "person");
+	assert_eq!(
+		sign_in.issuer,
+		"https://securetoken.google.com/fixture-project/tenants/pool-a"
+	);
+	assert_eq!(method, "password");
+	assert_eq!(
+		sign_in.verified_email.as_deref(),
+		Some("person@example.test")
+	);
+	assert_eq!(sign_in.display_name.as_deref(), Some("Person"));
+	assert_eq!(sign_in.auth_time.timestamp(), claims["auth_time"]);
+}
+#[tokio::test]
+async fn tampered_signature_and_unsigned_tokens_are_rejected() {
+	let verifier = TokenVerifier {
+		project: "fixture-project".into(),
+		keys: Arc::new(Keys),
+	};
+	let token = token(&claims());
+	let (prefix, signature) = token.rsplit_once('.').unwrap();
+	let first = if signature.starts_with('A') { 'B' } else { 'A' };
+	let tampered = format!("{prefix}.{first}{}", &signature[1..]);
+	assert!(matches!(
+		verifier.verify(&tampered, "pool-a", Utc::now()).await,
+		Err(Error::Unauthorized)
+	));
+	assert!(matches!(
+		verifier
+			.verify("eyJhbGciOiJub25lIn0.e30.", "pool-a", Utc::now())
+			.await,
+		Err(Error::Unauthorized)
+	));
+}
 #[tokio::test]
 async fn federated_unverified_email_is_never_saved_as_verified() {
 	let verifier = TokenVerifier {

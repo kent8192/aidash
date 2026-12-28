@@ -192,6 +192,97 @@ async fn worker_cancellation_retires_provisioning_and_keeps_the_layer(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn reclaim_does_not_quiesce_while_a_task_transition_is_pending(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	rig.insert_run(task.id, "reader", "WAITING", None).await;
+	let placed = rig.place_task(task.id).await.unwrap();
+	rig.start_pod(&placed).await;
+	let waiter = Uuid::new_v4();
+	let release = || {
+		test_root(async |outside| {
+			super::super::super::wait_release::reclaim_storage(
+				outside, &rig.store, "acme", rig.space, waiter,
+			)
+			.await
+		})
+	};
+	let other = hold(&rig, "tasks", task.id, LockMode::Update).await;
+	let busy = timeout(LIMIT, release()).await.unwrap().unwrap_err();
+	assert!(crate::database::sweep::busy(&busy), "{busy}");
+	assert!(busy.has_database_code("55P03"));
+	assert!(
+		!rig.runner
+			.lock()
+			.unwrap()
+			.calls
+			.iter()
+			.any(|route| route.contains("/layer/"))
+	);
+	other.rollback().await.unwrap();
+	assert!(release().await.unwrap());
+	rig.assert_stowing(task.id).await;
+	assert!(rig.runner.lock().unwrap().calls.is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn prepared_cancellation_blocks_a_new_stint_and_retains_the_old_layer(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let binding = rig.place_task(task.id).await.unwrap();
+	let first = Uuid::new_v4();
+	test_root(async |outside| stint::start_task(outside, &rig.store, task.id, "acme", first).await)
+		.await
+		.unwrap();
+	let mut ending = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	rig.store
+		.transition_in(
+			&mut ending,
+			task.id,
+			task.revision,
+			"alice",
+			TaskStatus::Cancelled,
+			&crate::apps::execution::repositories::settlement::terminal::Ending::default(),
+		)
+		.await
+		.unwrap();
+	let next = Uuid::new_v4();
+	// On a task of its own: this one holds the ending.
+	let start = || {
+		let store = rig.store.clone();
+		tokio::spawn(test_root(async move |outside| {
+			stint::start_task(outside, &store, task.id, "acme", next).await
+		}))
+	};
+	let busy = timeout(LIMIT, start()).await.unwrap().unwrap().unwrap_err();
+	assert!(busy.has_database_code("55P03"), "{busy:?}");
+	ending.commit().await.unwrap();
+	assert!(start().await.unwrap().unwrap().is_empty());
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let retained = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(binding.layer_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert_eq!(retained.last_stint_id, Some(first));
+	assert_eq!(retained.task_generation, 1);
+	assert_eq!(retained.state, "saving");
+	assert!(retained.discarded_at.is_none());
+	tx.commit().await.unwrap();
+	assert!(rig.runner.lock().unwrap().calls.is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn purge_reserves_checkpoint_cascade_before_removing_the_volume(
 	#[future] database: DatabaseFixture,
 ) {
@@ -286,6 +377,88 @@ async fn purge_reserves_checkpoint_cascade_before_removing_the_volume(
 			.count(),
 		1
 	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn delegated_task_yields_to_the_activation_trigger_and_wakes_once(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::database::native;
+	use reinhardt::query::SimpleExpr;
+
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let source = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let run = rig.insert_run(source.id, "reader", "WAITING", None).await;
+	let task = running(&rig.store, &rig.scope, rig.thread_id, Some(source.id)).await;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	Store::insert_output_in_to(
+		&mut tx,
+		run,
+		rig.thread_id,
+		"delegated_task",
+		task.id,
+		aidash_domain::provenance::Audience::Thread(rig.thread_id),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let mut other = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	lock_order::advisory_xact(
+		&mut *other,
+		LockResource::AdvisoryThreadWait,
+		LockKey::Uuid(run),
+		vec![SimpleExpr::FunctionCall(
+			reinhardt::query::IntoIden::into_iden("hashtextextended"),
+			vec![
+				Expr::value(format!("aidash:thread-wait:{run}")).into(),
+				Expr::value(71_500_644_i64).into(),
+			],
+		)],
+	)
+	.await
+	.unwrap();
+	let cancel = || {
+		rig.store.transition(
+			&rig.scope,
+			task.id,
+			task.revision,
+			"alice",
+			TaskStatus::Cancelled,
+		)
+	};
+	assert!(matches!(
+		timeout(LIMIT, cancel()).await.unwrap(),
+		Err(Error::TransactionPending)
+	));
+	other.rollback().await.unwrap();
+	assert_eq!(
+		crate::database::test_root(async |outside| rig
+			.store
+			.task(outside, &rig.scope, task.id)
+			.await)
+		.await
+		.unwrap(),
+		task
+	);
+	let ended = cancel().await.unwrap();
+	assert_eq!(ended.status, TaskStatus::Cancelled);
+	assert_eq!(cancel().await.unwrap(), ended);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let wakes = native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("run_id")
+			.from("run_activations")
+			.and_where(Expr::col("reason").eq(format!("thread_task:{}:CANCELLED", task.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(wakes, vec![run]);
+	tx.commit().await.unwrap();
 }
 
 #[rstest::rstest]

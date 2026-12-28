@@ -106,6 +106,15 @@ mod tests {
 	}
 
 	#[test]
+	fn a_changed_open_set_starts_the_count_over() {
+		let mut slot = None;
+		assert!(!ConductorRefusals::record(&mut slot, vec![id(1)]));
+		assert!(!ConductorRefusals::record(&mut slot, vec![id(1), id(2)]));
+		assert_eq!(slot.as_ref().unwrap().count, 1);
+		assert!(ConductorRefusals::record(&mut slot, vec![id(1), id(2)]));
+	}
+
+	#[test]
 	fn a_refusal_without_an_open_request_never_counts() {
 		let mut slot = None;
 		assert!(!ConductorRefusals::record(&mut slot, vec![]));
@@ -115,5 +124,21 @@ mod tests {
 		assert!(!ConductorRefusals::record(&mut slot, vec![id(1)]));
 		assert!(!ConductorRefusals::record(&mut slot, vec![]));
 		assert!(!ConductorRefusals::record(&mut slot, vec![id(1)]));
+	}
+
+	#[test]
+	fn the_gate_names_its_resolver() {
+		let mut gate = ConductorRequestGate::awaiting_decision(id(1));
+		assert_eq!(
+			gate.resolver(),
+			WaitResolver::AwaitingConductorDecision { request_id: id(1) }
+		);
+		gate.pending_delivery = true;
+		assert_eq!(
+			gate.resolver(),
+			WaitResolver::PendingConductorDelivery { request_id: id(1) }
+		);
+		let json = serde_json::to_value(ConductorRequestGate::awaiting_decision(id(1))).unwrap();
+		assert!(json.get("pending_delivery").is_none(), "{json}");
 	}
 }

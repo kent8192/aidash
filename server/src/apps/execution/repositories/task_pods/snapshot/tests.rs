@@ -1,7 +1,7 @@
 //! The blocking archive engine: one spool per archive, positioned range reads,
 //! hardlink dedup and budget ownership across cancellation (ADR 0255 section 4).
 use super::budget::{ArchiveBudget, BudgetLease, GrowthTurn, SemaphoreBudget};
-use super::offload::offload;
+use super::offload::{offload, probe};
 use super::{Entry, SpoolPermit, VerifiedSpool, restore_bytes};
 use crate::Error;
 use aidash_domain::capabilities::Digest;
@@ -69,6 +69,28 @@ fn linked_archive() -> Vec<u8> {
 
 async fn spooled(budget: &Arc<SemaphoreBudget>, bytes: &[u8]) -> crate::Result<VerifiedSpool> {
 	VerifiedSpool::fill(budget.clone(), bytes, Some(sha(bytes))).await
+}
+
+#[tokio::test]
+async fn one_spool_parses_members_and_shares_hardlinked_ranges() {
+	// Arrange
+	let budget = budget(1 << 20, 2);
+	let archive = linked_archive();
+	// Act
+	let spool = spooled(&budget, &archive).await.unwrap();
+	let members = spool.members().await.unwrap();
+	// Assert
+	assert_eq!(spool.len(), archive.len() as u64);
+	let file = Entry::File {
+		offset: 512,
+		size: 5,
+	};
+	assert_eq!(members["work/a.txt"].entry, file);
+	assert_eq!(members["work/link"].entry, file);
+	assert_eq!(members["work/link"].metadata["hardlink"], "work/a.txt");
+	assert_eq!(members["work/dir"].entry, Entry::Directory);
+	assert_eq!(members["work/gone"].entry, Entry::Deleted);
+	assert_eq!(members.len(), 5);
 }
 
 #[tokio::test]
@@ -151,6 +173,18 @@ async fn a_tampered_archive_is_a_conflict() {
 		.err()
 		.unwrap();
 	assert!(matches!(error, Error::Conflict(_)), "{error}");
+	assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[tokio::test]
+async fn an_archive_larger_than_the_budget_is_refused_at_once() {
+	let archive = linked_archive();
+	let budget = budget(archive.len() as u64 - 1, 1);
+	let error = spooled(&budget, &archive).await.err().unwrap();
+	assert!(
+		matches!(&error, Error::Unavailable(message) if message.contains("exceeds")),
+		"{error}"
+	);
 	assert_eq!(budget.reserved_bytes(), 0);
 }
 
@@ -399,6 +433,17 @@ async fn a_file_being_created_counts_after_its_caller_is_gone() {
 	})
 	.await
 	.expect("the budget returns once the file was created and dropped");
+}
+
+#[tokio::test]
+async fn a_missing_spool_directory_fails_the_start_probe() {
+	let root = tempfile::tempdir().unwrap();
+	let at = |dir: std::path::PathBuf| {
+		Arc::new(SemaphoreBudget::new(1 << 20, 1, Duration::from_millis(50)).in_dir(Some(dir)))
+	};
+	probe(at(root.path().into())).await.unwrap();
+	let error = probe(at(root.path().join("absent"))).await.unwrap_err();
+	assert!(matches!(error, Error::Io(_)), "{error}");
 }
 
 #[tokio::test]

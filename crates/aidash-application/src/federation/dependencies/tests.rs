@@ -21,6 +21,7 @@ enum Fault {
 	Unauthorized,
 	Missing,
 	Semantic,
+	Database,
 }
 impl Fault {
 	fn error(self) -> Error {
@@ -29,9 +30,13 @@ impl Fault {
 			Self::Unauthorized => Error::Unauthorized,
 			Self::Missing => Error::NotFound("admission".into()),
 			Self::Semantic => Error::RemoteSemantic(aidash_domain::semantic::Failure::Unavailable),
+			Self::Database => Error::Port(Box::new(DatabaseFailure)),
 		}
 	}
 }
+#[derive(Debug, thiserror::Error)]
+#[error("database lock failed")]
+struct DatabaseFailure;
 struct Scope {
 	calls: Vec<String>,
 	started: Instant,
@@ -305,6 +310,47 @@ async fn deadline_expiration_prevents_the_next_authority_call(
 }
 
 #[rstest]
+#[tokio::test]
+async fn the_deadline_names_no_node_to_a_reader_who_may_not_discover_it(
+	mut scope: Scope,
+	transport: Transport,
+) {
+	scope.latency = Duration::from_secs(20);
+	scope.decision = false;
+	scope
+		.edges
+		.insert(Uuid::from_u128(1), vec![grant("aidash://foreign", 2)]);
+	assert!(
+		!verify_all(&mut scope, &transport, vec![grant("aidash://local", 1)])
+			.await
+			.unwrap()
+	);
+	assert!(scope.marked.is_empty());
+	assert!(transport.calls.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_mark_does_not_stand_in_for_this_readers_discover_right(
+	mut scope: Scope,
+	transport: Transport,
+) {
+	// The mark may come from another identity of the same authority.
+	scope.marked.insert("aidash://foreign".into());
+	scope.decision = false;
+	assert!(
+		!verify_all(&mut scope, &transport, vec![grant("aidash://foreign", 1)])
+			.await
+			.unwrap()
+	);
+	assert_eq!(
+		scope.calls,
+		vec!["decide:federation.discover:aidash://foreign"]
+	);
+	assert!(transport.calls.lock().unwrap().is_empty());
+}
+
+#[rstest]
 #[case(LIMIT, true, LIMIT)]
 #[case(LIMIT+1,false,LIMIT)]
 #[case(LIMIT+2,false,0)]
@@ -324,6 +370,33 @@ async fn unique_graph_size_and_pending_bounds_are_retained(
 		visible
 	);
 	assert_eq!(scope.calls.len(), calls);
+}
+
+#[rstest]
+#[case(false, 1)]
+#[case(true,LIMIT+1)]
+#[tokio::test]
+async fn rejected_or_oversized_peer_frontiers_prevent_followup_calls(
+	mut scope: Scope,
+	transport: Transport,
+	#[case] visible: bool,
+	#[case] count: usize,
+) {
+	transport
+		.replies
+		.lock()
+		.unwrap()
+		.push_back(Check::Confirmed(Checked {
+			visible,
+			pending: vec![grant("aidash://local", 1); count],
+		}));
+	assert!(
+		!verify_all(&mut scope, &transport, vec![grant("aidash://foreign", 1)])
+			.await
+			.unwrap()
+	);
+	assert_eq!(scope.calls.len(), 2);
+	assert_eq!(transport.calls.lock().unwrap().len(), 1);
 }
 
 #[rstest]
@@ -365,6 +438,132 @@ async fn a_node_that_did_not_answer_is_marked_and_not_asked_again(
 }
 
 #[rstest]
+#[tokio::test]
+async fn a_node_that_answers_is_reported_as_answering_even_when_it_refuses(
+	mut scope: Scope,
+	transport: Transport,
+) {
+	transport.replies.lock().unwrap().push_back(Check::Refused);
+	assert!(
+		!verify_all(&mut scope, &transport, vec![grant("aidash://foreign", 1)])
+			.await
+			.unwrap()
+	);
+	assert_eq!(scope.answered, ["aidash://foreign"]);
+	assert!(scope.skipped.is_empty());
+}
+
+#[rstest]
+#[case::refused(Check::Refused)]
+#[case::not_asked(Check::NotAsked)]
+#[tokio::test]
+async fn a_refusal_or_a_node_nobody_asked_is_not_marked(
+	mut scope: Scope,
+	transport: Transport,
+	#[case] reply: Check,
+) {
+	transport.replies.lock().unwrap().push_back(reply);
+	assert!(
+		!verify_all(&mut scope, &transport, vec![grant("aidash://foreign", 1)])
+			.await
+			.unwrap()
+	);
+	assert!(scope.marked.is_empty());
+	// A refusal is asked about again: nothing remembers it.
+	transport.replies.lock().unwrap().push_back(Check::Refused);
+	assert!(
+		!verify_all(&mut scope, &transport, vec![grant("aidash://foreign", 2)])
+			.await
+			.unwrap()
+	);
+	assert_eq!(transport.calls.lock().unwrap().len(), 2);
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_deadline_names_the_node_whose_reference_was_left_unchecked(
+	mut scope: Scope,
+	transport: Transport,
+) {
+	// Arrange: the local grant uses the whole budget and discloses a reference
+	// on another Node, then a local one.
+	scope.latency = Duration::from_secs(20);
+	scope.edges.insert(
+		Uuid::from_u128(1),
+		vec![grant("aidash://local", 3), grant("aidash://foreign", 2)],
+	);
+	// Act
+	assert!(
+		!verify_all(&mut scope, &transport, vec![grant("aidash://local", 1)])
+			.await
+			.unwrap()
+	);
+	// Assert: the reference popped first is the foreign one.
+	assert!(scope.marked.contains("aidash://foreign"));
+	assert!(transport.calls.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_deadline_on_this_node_marks_the_last_node_asked(
+	mut scope: Scope,
+	transport: Transport,
+) {
+	// The slow answer from the foreign Node used the time; the next reference
+	// is on this Node, so the Node that was slow is the one to name.
+	transport
+		.replies
+		.lock()
+		.unwrap()
+		.push_back(Check::Confirmed(Checked {
+			visible: true,
+			pending: vec![grant("aidash://local", 3)],
+		}));
+	scope.latency_on_peer = Duration::from_secs(20);
+	assert!(
+		!verify_all(&mut scope, &transport, vec![grant("aidash://foreign", 1)])
+			.await
+			.unwrap()
+	);
+	assert!(scope.marked.contains("aidash://foreign"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_deadline_on_this_node_with_no_node_asked_marks_nothing(
+	mut scope: Scope,
+	transport: Transport,
+) {
+	scope.latency = Duration::from_secs(20);
+	scope.edges.insert(
+		Uuid::from_u128(1),
+		vec![grant("aidash://local", 3), grant("aidash://local", 4)],
+	);
+	assert!(
+		!verify_all(&mut scope, &transport, vec![grant("aidash://local", 1)])
+			.await
+			.unwrap()
+	);
+	assert!(scope.marked.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_deadline_names_no_node_that_has_no_route(mut scope: Scope, transport: Transport) {
+	scope.latency = Duration::from_secs(20);
+	scope.peer = None;
+	scope
+		.edges
+		.insert(Uuid::from_u128(1), vec![grant("aidash://foreign", 2)]);
+	assert!(
+		!verify_all(&mut scope, &transport, vec![grant("aidash://local", 1)])
+			.await
+			.unwrap()
+	);
+	assert!(scope.marked.is_empty());
+}
+
+#[rstest]
 #[case(Fault::Forbidden)]
 #[case(Fault::Unauthorized)]
 #[case(Fault::Missing)]
@@ -383,6 +582,19 @@ async fn unavailable_local_grant_authority_discloses_no_pending_edges(
 		.unwrap();
 	assert!(!result.visible);
 	assert!(result.pending.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn adapter_failures_keep_their_identity_for_recovery(mut scope: Scope) {
+	scope.fault = Some(Fault::Database);
+	let Error::Port(error) = check_local(&mut scope, &grant("aidash://local", 1))
+		.await
+		.unwrap_err()
+	else {
+		panic!("database failure was reclassified")
+	};
+	assert!(error.downcast_ref::<DatabaseFailure>().is_some());
 }
 
 #[rstest]
@@ -430,6 +642,23 @@ async fn registry_dependency_keeps_kind_and_digest_gates_without_asking_for_exec
 			.iter()
 			.any(|call| call.contains("agent.execute"))
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn registry_catalog_denial_keeps_the_existing_error_boundary(mut scope: Scope) {
+	scope.fault = Some(Fault::Forbidden);
+	let reference = Reference::Registry {
+		node_id: "aidash://local".into(),
+		id: "agent".into(),
+		version: "1.0.0".into(),
+		digest: "approved".into(),
+	};
+	assert!(matches!(
+		check_local(&mut scope, &reference).await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	assert_eq!(scope.calls.len(), 2);
 }
 
 #[rstest]
@@ -509,4 +738,71 @@ fn a_peer_that_answered_refuses_and_one_that_could_not_is_unavailable(
 		refused,
 		"{status}"
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_silent_dependency_does_not_hide_a_refusal_on_another_node(
+	mut scope: Scope,
+	transport: Transport,
+) {
+	transport
+		.replies
+		.lock()
+		.unwrap()
+		.extend([Check::Unavailable, Check::Refused]);
+	let result = verify_all(
+		&mut scope,
+		&transport,
+		vec![grant("aidash://second", 1), grant("aidash://foreign", 2)],
+	)
+	.await
+	.unwrap();
+	assert!(!result);
+	assert_eq!(scope.row_silence, None);
+	assert_eq!(transport.calls.lock().unwrap().len(), 2);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_silent_node_does_not_hide_discovery_denial_at_the_walk_deadline(
+	mut scope: Scope,
+	transport: Transport,
+) {
+	scope.latency_on_peer = Duration::from_secs(20);
+	scope.denied_node = Some("aidash://second".into());
+	transport
+		.replies
+		.lock()
+		.unwrap()
+		.push_back(Check::Unavailable);
+	assert!(
+		!verify_all(
+			&mut scope,
+			&transport,
+			vec![grant("aidash://second", 1), grant("aidash://foreign", 2)]
+		)
+		.await
+		.unwrap()
+	);
+	assert_eq!(scope.row_silence, None);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_node_remembered_silent_without_a_route_stays_a_refusal(
+	mut scope: Scope,
+	transport: Transport,
+) {
+	// The Node did not answer, then its registration was disabled.
+	scope.marked.insert("aidash://foreign".into());
+	scope.peer = None;
+	assert!(
+		!verify_all(&mut scope, &transport, vec![grant("aidash://foreign", 1)])
+			.await
+			.unwrap()
+	);
+	assert!(scope.skipped.is_empty());
+	assert_eq!(scope.row_silence, None);
+	assert!(transport.calls.lock().unwrap().is_empty());
 }

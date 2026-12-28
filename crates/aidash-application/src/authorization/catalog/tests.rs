@@ -202,6 +202,25 @@ async fn inherited_lease_cannot_expand_its_approved_definition_frontier() {
 }
 #[rstest]
 #[tokio::test]
+async fn inherited_exact_read_reuses_its_outer_lock_and_rechecks_current_policy() {
+	let mut scope = Fixture::new();
+	scope.inherited = true;
+	scope.approved.insert(("first".into(), "1.0.0".into()));
+	let entry = entry(&mut scope, &reference("first"), "registry.read")
+		.await
+		.unwrap();
+	assert_eq!(entry.id, "first");
+	assert_eq!(
+		scope.calls,
+		vec![
+			"document:first",
+			"require:first:registry.read",
+			"remember:first"
+		]
+	);
+}
+#[rstest]
+#[tokio::test]
 async fn an_ended_lease_still_confines_the_catalog_but_holds_no_lock() {
 	let mut scope = Fixture::new();
 	scope.inherited = true;
@@ -224,6 +243,24 @@ async fn an_ended_lease_still_confines_the_catalog_but_holds_no_lock() {
 		result,
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
+}
+#[rstest]
+#[tokio::test]
+async fn ordinary_exact_read_locks_distribution_before_catalog_and_policy() {
+	let mut scope = Fixture::new();
+	let result = entry(&mut scope, &reference("first"), "registry.export")
+		.await
+		.unwrap();
+	assert_eq!(result.id, "first");
+	assert_eq!(
+		scope.calls,
+		vec![
+			"lock",
+			"document:first",
+			"require:first:registry.export",
+			"remember:first"
+		]
+	);
 }
 
 #[tokio::test]
@@ -251,6 +288,39 @@ async fn peer_catalog_read_refuses_missing_and_unapproved_definitions_alike() {
 }
 
 #[tokio::test]
+async fn missing_definition_is_a_correctable_call_error() {
+	let mut scope = Fixture::new();
+	let result = tool_entry(
+		&mut scope,
+		&reference("missing"),
+		"agent.execute",
+		"task_delegate",
+	)
+	.await;
+	assert!(
+		matches!(&result, Err(Error::NotFound(message)) if message.contains("not found")),
+		"{result:?}"
+	);
+}
+
+#[tokio::test]
+async fn unapproved_definition_remains_an_authority_refusal() {
+	let mut scope = Fixture::new();
+	scope.unapproved.insert("first".into());
+	let result = tool_entry(
+		&mut scope,
+		&reference("first"),
+		"agent.execute",
+		"task_delegate",
+	)
+	.await;
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+}
+
+#[tokio::test]
 async fn inherited_scope_does_not_disclose_a_missing_definition() {
 	let mut scope = Fixture::new();
 	scope.inherited = true;
@@ -266,6 +336,33 @@ async fn inherited_scope_does_not_disclose_a_missing_definition() {
 		result,
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
+}
+#[rstest]
+#[tokio::test]
+async fn repeated_exact_read_reuses_its_admission_and_decides_other_actions() {
+	let mut scope = Fixture::new();
+	entry(&mut scope, &reference("first"), "registry.read")
+		.await
+		.unwrap();
+	scope.calls.clear();
+	let again = entry(&mut scope, &reference("first"), "registry.read")
+		.await
+		.unwrap();
+	assert_eq!(again.id, "first");
+	assert_eq!(scope.calls, vec!["remember:first"]);
+	scope.calls.clear();
+	entry(&mut scope, &reference("first"), "registry.export")
+		.await
+		.unwrap();
+	assert_eq!(
+		scope.calls,
+		vec![
+			"lock",
+			"document:first",
+			"require:first:registry.export",
+			"remember:first"
+		]
+	);
 }
 #[rstest]
 #[tokio::test]
@@ -330,6 +427,85 @@ async fn invalid_projected_definition_cannot_gain_policy_or_cached_authority(
 }
 #[rstest]
 #[tokio::test]
+async fn denied_exact_read_is_not_added_to_the_inherited_approval_cache() {
+	let mut scope = Fixture::new();
+	scope.denied = Some("registry.read".into());
+	let result = entry(&mut scope, &reference("first"), "registry.read").await;
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
+	assert_eq!(scope.approved.len(), 0);
+}
+#[rstest]
+#[tokio::test]
+async fn inherited_discovery_excludes_unapproved_candidates_before_activation_checks() {
+	let mut scope = Fixture::new();
+	scope.inherited = true;
+	scope.approved.insert(("second".into(), "1.0.0".into()));
+	let entries = list(&mut scope, &Search::default()).await.unwrap();
+	assert_eq!(
+		entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+		vec!["second"]
+	);
+	assert_eq!(
+		scope.calls,
+		vec![
+			"documents",
+			"active:second",
+			"decide:second:registry.read",
+			"remember:second",
+			"pinned:second"
+		]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn inactive_definition_is_excluded_before_search_and_policy_evaluation() {
+	let mut scope = Fixture::new();
+	scope.inactive.insert("first".into());
+	let entries = list(&mut scope, &Search::default()).await.unwrap();
+	assert_eq!(
+		entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+		vec!["second"]
+	);
+	assert!(
+		!scope
+			.calls
+			.iter()
+			.any(|c| c == "decide:first:registry.read")
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn search_exclusion_does_not_cache_or_evaluate_policy_for_nonmatches() {
+	let mut scope = Fixture::new();
+	let entries = list(
+		&mut scope,
+		&Search {
+			query: Some("SECOND".into()),
+			..Default::default()
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+		vec!["second"]
+	);
+	assert_eq!(
+		scope.approved,
+		BTreeSet::from([("second".into(), "1.0.0".into())])
+	);
+	assert!(
+		!scope
+			.calls
+			.iter()
+			.any(|c| c == "decide:first:registry.read")
+	);
+}
+#[rstest]
+#[tokio::test]
 async fn discovery_requires_current_policy_and_pinned_dependency_authority() {
 	let mut scope = Fixture::new();
 	scope.denied = Some("pinned".into());
@@ -337,6 +513,16 @@ async fn discovery_requires_current_policy_and_pinned_dependency_authority() {
 	assert_eq!(entries.len(), 0);
 	// The exact root grant remains valid; rejected dependencies are never returned.
 	assert_eq!(scope.approved.len(), 2);
+}
+#[rstest]
+#[tokio::test]
+async fn dependency_connection_failure_retains_the_external_retry_error() {
+	let mut scope = Fixture::new();
+	scope.denied = Some("external".into());
+	let result = get(&mut scope, &reference("first")).await;
+	assert!(
+		matches!(result,Err(Error::Internal(message)) if message=="fixture dependency read failed")
+	);
 }
 
 #[rstest]
@@ -354,6 +540,90 @@ async fn a_restricted_out_direct_user_is_refused_like_an_unapproved_version() {
 		vec!["lock"],
 		"a refused restriction records no catalog read, policy decision or admission"
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn discovery_never_offers_a_definition_its_restriction_excludes() {
+	let mut scope = Fixture::new();
+	scope.restricted_ids.insert("first".into());
+	let listed = list(&mut scope, &Search::default()).await.unwrap();
+	assert_eq!(
+		listed
+			.iter()
+			.map(|entry| entry.id.as_str())
+			.collect::<Vec<_>>(),
+		["second"],
+		"a restricted-out definition is not offered by discovery"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_delegated_closure_definition_is_restricted_to_its_nearest_agents() {
+	// The executing agent pins a model only the delegated agent `b` uses.
+	let mut scope = Fixture::new();
+	scope.restricted_ids.insert("first".into());
+	scope.restriction_admits.insert("agent:b".into());
+	let refused = entry(&mut scope, &reference("first"), "registry.read").await;
+	assert!(matches!(
+		refused,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+	assert_eq!(scope.restriction_checks, ["first:user-of:first"]);
+	scope.calls.clear();
+	let admitted = closure_entry(
+		&mut scope,
+		&reference("first"),
+		"registry.read",
+		&[reference("b")],
+	)
+	.await
+	.unwrap();
+	assert_eq!(admitted.id, "first");
+	assert!(
+		scope.restriction_checks.last() == Some(&"first:agent:b".into())
+			&& scope.calls.contains(&"remember:first".into()),
+		"{:?} {:?}",
+		scope.restriction_checks,
+		scope.calls
+	);
+	// A cached preflight does not survive withdrawal of the child's approval.
+	scope.restriction_admits.clear();
+	let denied = resolve_for(
+		&mut scope,
+		&reference("first"),
+		&admitted.kind,
+		"registry.read",
+		&[reference("b")],
+	)
+	.await;
+	assert!(matches!(
+		denied,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+	scope.restriction_admits.insert("agent:b".into());
+	// Every nearest agent must be admitted.
+	let refused = closure_entry(
+		&mut scope,
+		&reference("second"),
+		"registry.read",
+		&[reference("b"), reference("c")],
+	)
+	.await;
+	assert!(refused.is_ok(), "second is unrestricted");
+	scope.restricted_ids.insert("second".into());
+	let refused = closure_entry(
+		&mut scope,
+		&reference("second"),
+		"registry.read",
+		&[reference("b"), reference("c")],
+	)
+	.await;
+	assert!(matches!(
+		refused,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
 }
 
 #[rstest]
@@ -392,6 +662,77 @@ async fn a_child_can_use_its_restricted_dependency_without_offering_it_to_its_pa
 	));
 	let offered = list(&mut scope, &Search::default()).await.unwrap();
 	assert!(offered.iter().all(|entry| entry.id != dependency.id));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_delegation_pin_does_not_enlarge_an_inherited_catalog() {
+	let mut scope = Fixture::new();
+	scope.inherited = true;
+	scope.restricted_ids.insert("first".into());
+	scope.restriction_admits.insert("agent:child".into());
+
+	pin_for_delegation(&mut scope).await.unwrap();
+
+	assert!(scope.approved.is_empty());
+	assert!(matches!(
+		closure_entry(
+			&mut scope,
+			&reference("first"),
+			"registry.read",
+			&[reference("child")]
+		)
+		.await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+}
+
+#[rstest]
+#[case::policy(Some("registry.read"), false)]
+#[case::pinned_dependency(Some("pinned"), false)]
+#[case::inactive(None, true)]
+#[tokio::test]
+async fn a_delegation_pin_respects_policy_and_activation(
+	#[case] denied: Option<&str>,
+	#[case] inactive: bool,
+) {
+	let mut scope = Fixture::new();
+	scope.denied = denied.map(str::to_owned);
+	scope.restricted_ids.insert("first".into());
+	scope.restriction_admits.insert("agent:child".into());
+	if inactive {
+		scope.inactive.insert("first".into());
+	}
+
+	pin_for_delegation(&mut scope).await.unwrap();
+
+	assert!(!scope.approved(&reference("first")));
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_child_still_needs_the_current_approval_after_a_delegation_pin() {
+	let mut scope = Fixture::new();
+	scope.restricted_ids.insert("first".into());
+	scope.restriction_admits.insert("agent:child".into());
+	pin_for_delegation(&mut scope).await.unwrap();
+	assert!(scope.approved(&reference("first")));
+	scope.inherited = true;
+	scope.lease_ended = true;
+	scope.unapproved.insert("first".into());
+
+	let result = closure_entry(
+		&mut scope,
+		&reference("first"),
+		"registry.read",
+		&[reference("child")],
+	)
+	.await;
+
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
 }
 
 /// A conducted seat's tools are used by its exact Agent on that Node. A

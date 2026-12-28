@@ -281,6 +281,24 @@ class ReleaseLifecycleTests(unittest.TestCase):
         self.assertEqual(self.github.writes, writes)
         self.assertEqual(self.github.checks[0]["conclusion"], "success")
 
+    def test_failure_before_candidate_and_lost_completion_are_replayed(self):
+        for create_first in (False, True):
+            with self.subTest(create_first=create_first):
+                self.github = GitHubTransport()
+                with patch.object(releases, "run", self.github):
+                    if create_first:
+                        self.reconcile(event(self.github.runs[100]))
+                    self.github.add_attempt()
+                    self.github.artifacts.append(dict(self.github.artifacts[0], id=301, name="staging-receipt",
+                                                      created_at=(datetime.now(timezone.utc) - timedelta(days=8)).strftime("%Y-%m-%dT%H:%M:%SZ")))
+                    if create_first:
+                        self.reconcile({"repository": {"full_name": REPOSITORY}}, "workflow_dispatch")
+                    else:
+                        self.reconcile(event(self.github.runs[200]))
+                        self.reconcile(event(self.github.runs[100]))
+                self.assertEqual(self.github.checks[0]["conclusion"], "failure")
+                self.assertTrue(self.github.prs[0]["draft"])
+
     def test_newer_pending_or_deferred_attempt_does_not_replay_an_older_failure(self):
         for status in ("in_progress", "completed"):
             with self.subTest(status=status):
@@ -300,6 +318,36 @@ class ReleaseLifecycleTests(unittest.TestCase):
                     self.reconcile(event(self.github.runs[100]))
                     self.reconcile(event(self.github.runs[200]))
                 self.assertEqual(self.github.checks[0]["status"], "in_progress")
+
+    def test_cli_creates_exact_draft_and_retry_preserves_candidate_and_unrelated_pr(self):
+        unrelated = self.github.managed_pr(number=9)
+        unrelated["user"] = {"login": "human", "type": "User"}
+        self.github.prs.append(unrelated)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "event.json"
+            path.write_text(json.dumps(event(self.github.runs[100])))
+            environment = {"AIDASH_GCP_CONFIG": json.dumps(CONFIG), "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_EVENT_NAME": "workflow_run", "GITHUB_EVENT_PATH": str(path)}
+            with patch.dict(os.environ, environment), patch.object(sys, "argv", ["releases.py", "candidate"]):
+                releases.main()
+                releases.main()
+        candidates = [value for value in self.github.prs if value["user"]["login"] == BOT]
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["head"]["sha"], SOURCE)
+        self.assertTrue(candidates[0]["draft"])
+        self.assertTrue(candidates[0]["body"].endswith(releases.ATTRIBUTION))
+        self.assertEqual(unrelated["state"], "open")
+        self.assertEqual(len(self.github.checks), 1)
+        self.assertEqual(self.github.checks[0]["status"], "in_progress")
+
+    def test_new_candidate_closes_only_owned_older_pr_without_changing_its_ref(self):
+        self.github.prs.append(self.github.managed_pr())
+        self.github.refs["refs/heads/" + self.github.prs[0]["head"]["ref"]] = SOURCE
+        self.github.branches[CONFIG["develop_branch"]]["commit"]["sha"] = NEXT
+        self.github.runs[101] = workflow_run(101, sha=NEXT)
+        releases.create_candidate(CONFIG, event(self.github.runs[101]))
+        self.assertEqual([value["state"] for value in self.github.prs], ["closed", "open"])
+        self.assertEqual(self.github.prs[1]["head"]["sha"], NEXT)
+        self.assertEqual(self.github.refs["refs/heads/" + self.github.prs[0]["head"]["ref"]], SOURCE)
 
     def test_untrusted_or_stale_ci_cannot_create_release_or_close_old_pr(self):
         changes = [lambda gh: gh.runs[100].update(event="pull_request"),
@@ -344,6 +392,24 @@ class ReleaseLifecycleTests(unittest.TestCase):
         self.assertFalse(self.github.prs[0]["draft"])
         self.assertEqual(self.github.checks[0]["conclusion"], "success")
 
+    def test_replay_ignores_receipts_older_than_staging_evidence_lifetime(self):
+        self.github.add_staging(age=timedelta(days=8))
+        releases.create_candidate(CONFIG, event(self.github.runs[100]))
+        self.assertTrue(self.github.prs[0]["draft"])
+        self.assertEqual(self.github.checks[0]["status"], "in_progress")
+
+    def test_environment_run_without_staging_receipt_is_a_no_op(self):
+        self.github.prs.append(self.github.managed_pr())
+        self.github.runs[201] = workflow_run(201, "GCP environments", MAIN, "schedule")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "event.json"
+            path.write_text(json.dumps(event(self.github.runs[201])))
+            environment = {"AIDASH_GCP_CONFIG": json.dumps(CONFIG), "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_EVENT_NAME": "workflow_run", "GITHUB_EVENT_PATH": str(path)}
+            with patch.dict(os.environ, environment), patch.object(sys, "argv", ["releases.py", "staging"]):
+                releases.main()
+        self.assertEqual(self.github.writes, [])
+        self.assertTrue(self.github.prs[0]["draft"])
+
     def test_forged_or_stale_receipts_do_not_publish_success_or_ready_pr(self):
         changes = [lambda value, gh: value.update(run_id=999),
                    lambda value, gh: value.update(status="pending"),
@@ -369,6 +435,36 @@ class ReleaseLifecycleTests(unittest.TestCase):
                     releases.accept_staging(CONFIG, event(gh.runs[200]), value)
                 self.assertEqual(gh.writes, [])
                 self.assertTrue(gh.prs[0]["draft"])
+
+    def test_receipt_from_a_controller_other_than_the_release_source_is_refused_even_when_it_is_a_main_ancestor(self):
+        self.github.prs.append(self.github.managed_pr())
+        value = receipt(trusted=MAIN)
+        self.github.add_staging(value)
+        with self.assertRaises(Refused):
+            releases.accept_staging(CONFIG, event(self.github.runs[200]), value)
+        self.assertEqual(self.github.writes, [])
+        self.assertTrue(self.github.prs[0]["draft"])
+
+    def test_fabricated_valid_shape_receipt_does_not_match_original_artifact(self):
+        self.github.prs.append(self.github.managed_pr())
+        self.github.add_staging()
+        value = receipt()
+        value["images"]["app"] = value["images"]["app"].replace("d" * 64, "e" * 64)
+        with self.assertRaises(Refused):
+            releases.accept_staging(CONFIG, event(self.github.runs[200]), value)
+        self.assertEqual(self.github.writes, [])
+
+    def test_changed_candidate_head_and_archive_path_are_refused(self):
+        for changed_head in (False, True):
+            with self.subTest(changed_head=changed_head):
+                gh = GitHubTransport()
+                gh.prs.append(gh.managed_pr())
+                gh.add_staging(filename="../../staging-receipt.json" if not changed_head else "staging-receipt.json")
+                if changed_head:
+                    gh.prs[0]["head"]["sha"] = NEXT
+                with patch.object(releases, "run", gh), self.assertRaises(Refused):
+                    releases.accept_staging(CONFIG, event(gh.runs[200]), receipt())
+                self.assertEqual(gh.writes, [])
 
 
 if __name__ == "__main__":
