@@ -851,6 +851,28 @@ class RunnerDockerManifestTests(unittest.TestCase):
                     )
 
 
+class ServerImageAppsTests(unittest.TestCase):
+    def setUp(self):
+        self.tree = Tree()
+        self.addCleanup(self.tree.cleanup)
+        for name in static_checks.SERVER_DOCKERFILES:
+            self.tree.write(name, (static_checks.ROOT / name).read_text())
+
+    def test_the_current_images_pass(self):
+        self.assertEqual(static_checks.check_server_image_apps(self.tree.root), [])
+
+    def test_every_image_that_starts_the_server_carries_the_apps(self):
+        for name, stages in (("Dockerfile", ("dev-backend", "runtime")), ("enterprise/Dockerfile", ("runtime",))):
+            with self.subTest(name=name):
+                text = (static_checks.ROOT / name).read_text()
+                self.tree.write(name, text.replace("COPY apps /app/apps\n", ""))
+                errors = static_checks.check_server_image_apps(self.tree.root)
+                self.tree.write(name, text)
+                self.assertEqual(len(errors), len(stages))
+                for stage, error in zip(stages, errors):
+                    self.assertIn(f"{name}: `FROM debian:bookworm-slim AS {stage}` starts the server", error)
+
+
 class RunnerImageSourceTests(unittest.TestCase):
     CONTROL = "runner/control.Dockerfile"
 
