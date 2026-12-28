@@ -2316,6 +2316,9 @@ def _deferred_task_arg_spans(body, call_pattern):
         open_paren = call.end() - 1
         close_paren = _matching_paren(body, open_paren)
         for arg_start, arg_end in _split_top_level_args(body, open_paren, close_paren):
+            if body[arg_start:arg_end].lstrip().startswith("{"):
+                # The block runs before the spawn. Only the future it ends with is handed over.
+                arg_start, arg_end = _last_expression(body, body.index("{", arg_start) + 1)
             s = arg_start
             while s < arg_end and body[s].isspace():
                 s += 1
@@ -3708,6 +3711,106 @@ def _nested_test_roots(clean):
     ]
 
 
+# A fixture call that opens a transaction on the task of its caller. SQLx's own `begin()`
+# takes no argument and is not counted. `begin_elsewhere` counts for another task.
+OUTSIDE_TX_FIXTURE_OPENER = (
+    r"\.\s*begin(?:_serializable|_read_only)?\s*\(\s*(?=[^\s)])|\bAccess\s*::\s*begin\w*\s*\("
+)
+# Helpers of the test database that return the open transaction itself.
+OUTSIDE_TX_FIXTURE_HELPERS = frozenset({"begin_in", "begin_fixture"})
+OUTSIDE_TX_BINDING = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;{}]*)?=(?!=)")
+OUTSIDE_TX_OPEN_RESULT = re.compile(r"(?<![&\w])(?:Transaction|ReadOnlyTx|Access)\b")
+OUTSIDE_TX_REFUSED = re.compile(r"\.\s*(?:err|unwrap_err|expect_err|is_err)\s*\(")
+OUTSIDE_TX_UNWRAPPED = re.compile(r"(?:\?|\.\s*(?:unwrap|expect)\s*\()")
+RUST_BRACKET_OR_END = re.compile(r"[()\[\]{};]")
+
+
+def _statement_end(text, start):
+    """Offset of the `;` that ends a statement, or of the bracket that closes its block."""
+    depth = 0
+    for match in RUST_BRACKET_OR_END.finditer(text, start):
+        if match.group() in "([{":
+            depth += 1
+        elif match.group() in ")]}":
+            if depth == 0:
+                return match.start()
+            depth -= 1
+        elif depth == 0:
+            return match.start()
+    return len(text)
+
+
+def _last_expression(text, start):
+    """`(start, end)` of the expression that ends the block around `start`."""
+    end = _statement_end(text, start)
+    while end < len(text) and text[end] == ";":
+        start = end + 1
+        end = _statement_end(text, start)
+    return start, end
+
+
+def _outer_match(pattern, value):
+    """The first match that no bracket of `value` encloses."""
+    for match in pattern.finditer(value):
+        before = value[: match.start()]
+        if all(before.count(a) <= before.count(b) for a, b in ("()", "[]", "{}")):
+            return match
+    return None
+
+
+def _test_roots_beside_transactions(clean):
+    """`(root, binding)` offsets where a task enters `test_root` with its transaction open.
+
+    Reads one function at a time: a transaction bound by a pattern, kept in a struct or
+    returned by a helper of another file stays unseen.
+    """
+    roots = [
+        m.start() for m in OUTSIDE_TX_TEST_ROOT.finditer(clean) if clean[m.end() :].lstrip()[:1] == "("
+    ]
+    if not roots:
+        return []
+
+    def opener(helpers):
+        named = "|".join(map(re.escape, sorted(helpers)))
+        return re.compile(rf"{OUTSIDE_TX_FIXTURE_OPENER}|(?<!fn )\b({named})\s*\(")
+
+    opens = opener(OUTSIDE_TX_FIXTURE_HELPERS)
+    helpers = set(OUTSIDE_TX_FIXTURE_HELPERS)
+    for name, start, end in _function_spans(clean):
+        _, arrow, returned = clean[clean.rfind("fn", 0, start) : start].rpartition("->")
+        if arrow and OUTSIDE_TX_OPEN_RESULT.search(returned) and opens.search(clean, start, end):
+            helpers.add(name)
+    opens = opener(helpers)
+    elsewhere = list(_deferred_task_arg_spans(clean, OUTSIDE_TX_OTHER_TASK))
+    found = []
+    for binding in OUTSIDE_TX_BINDING.finditer(clean):
+        end = _statement_end(clean, binding.end())
+        value = clean[binding.end() : end]
+        opened = _outer_match(opens, value)
+        if opened is None or _outer_match(OUTSIDE_TX_REFUSED, value):
+            continue
+        name, block = binding.group(1), _last_expression(clean, end)[1]
+        # A `Result` that nothing unwraps is the refusal that the test expects.
+        if not (
+            opened.group(1)
+            or OUTSIDE_TX_UNWRAPPED.search(value, opened.end())
+            or re.compile(rf"\b{name}\s*{OUTSIDE_TX_UNWRAPPED.pattern}").search(clean, end, block)
+        ):
+            continue
+        ended = re.compile(
+            rf"\b{name}\b(?:\s*\.\s*(?:unwrap|expect)\s*\([^()]*\))?"
+            r"\s*\.\s*(?:commit|rollback|finish|close|into_)\w*\s*\("
+            rf"|(?:[({{,]|(?<!:):)\s*{name}\s*[,)}}]"
+        ).search(clean, end, block)
+        held = ended.start() if ended else block
+        found.extend(
+            (call, binding.start())
+            for call in roots
+            if end < call < held and not any(end < s <= call < e for s, e in elsewhere)
+        )
+    return found
+
+
 def check_outside_tx_roots(
     root,
     *,
@@ -3746,6 +3849,13 @@ def check_outside_tx_roots(
                 errors.append(
                     f"{rel}:{line}: this task already holds an OutsideTx, so a second root panics; "
                     "use the lent token (ADR 0234)"
+                )
+            for offset, opened in _test_roots_beside_transactions(lexed):
+                line = lexed.count("\n", 0, offset) + 1
+                errors.append(
+                    f"{rel}:{line}: this task still holds the transaction of line "
+                    f"{lexed.count(chr(10), 0, opened) + 1}, so the root panics; end it first or open "
+                    "it with begin_elsewhere (ADR 0234)"
                 )
         if is_test_rs(rel):
             continue

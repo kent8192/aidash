@@ -3179,6 +3179,43 @@ class OutsideTxRootsTests(unittest.TestCase):
             errors,
         )
 
+    def test_a_test_root_beside_the_open_transaction_of_its_task_is_refused(self):
+        root = "test_root(async |outside| read(outside).await).await;"
+        opened = "let mut tx = pool.begin(&scope).await.unwrap();"
+        refused = (
+            f"{opened} {root} tx.commit().await.unwrap();",
+            f"{opened} {{ {root} }} tx.commit().await.unwrap();",
+            f"let mut tx = db.begin_in(&scope).await; {root}",
+            f"let access = Access::begin(&store, &reader).await?; {root} access.finish(Ok(())).await?;",
+            f"let held = hold(&pool).await; {root} drop(held);",
+            f"let result = pool.begin(&scope).await; {root} result.unwrap().commit().await.unwrap();",
+            f"{opened} tokio::spawn({{ {root} async move {{}} }}); tx.commit().await.unwrap();",
+        )
+        allowed = (
+            f"{opened} tx.commit().await.unwrap(); {root}",
+            f"{{ {opened} }} {root}",
+            f"{opened} let rival = Rival {{ tx: tx }}; drop(rival); {root}",
+            f"{opened} let owner = tx.into_owner().unwrap(); owner.finish().await.unwrap(); {root}",
+            f"let tx = pool.begin_elsewhere(&scope).await.unwrap(); {root} tx.commit().await.unwrap();",
+            f"let tx = driver.begin().await.unwrap(); {root} tx.commit().await.unwrap();",
+            f"{opened} tokio::spawn(async move {{ {root} }}); tx.commit().await.unwrap();",
+            f"{opened} tokio::spawn({{ let id = id; async move {{ {root} }} }}); tx.commit().await.unwrap();",
+            f"let stale = Access::begin_change(&store, &reader).await; {root} assert!(matches!(stale, Err(_)));",
+            f"let error = pool.begin(&scope).await.unwrap_err(); {root}",
+        )
+        for body in refused + allowed:
+            with self.subTest(body=body):
+                tree = self.base_tree()
+                tree.write(
+                    "server/src/apps/worker/tests.rs",
+                    "async fn hold(pool: &Pool) -> Transaction { pool.begin(&SCOPE).await.unwrap() }\n"
+                    f"async fn case() {{ {body} }}\n",
+                )
+                errors = static_checks.check_outside_tx_roots(tree.root, run_root_sites={})
+                self.assertEqual(len(errors), int(body in refused), errors)
+                if errors:
+                    self.assertIn("tests.rs:2: this task still holds the transaction of line 2", errors[0])
+
     def test_a_test_root_is_refused_outside_tests_and_fixtures(self):
         tree = self.base_tree()
         call = "async fn f() { crate::database::test_root(async |_| {}).await; }\n"
