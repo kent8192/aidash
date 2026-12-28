@@ -11,6 +11,7 @@ use aidash_server::{
 	federation::Federation,
 	harness::Harness,
 };
+use common::native_application as fixture;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
@@ -190,9 +191,7 @@ impl Scenario {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_worker_without_the_pinned_salt_cannot_start_an_attempt(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_domain::projection::rollout::{Features, Route};
 	use aidash_integrations::inference::{CacheSaltKey, CacheSaltKeys};
@@ -280,9 +279,7 @@ async fn a_worker_without_the_pinned_salt_cannot_start_an_attempt(
 #[tokio::test]
 async fn retryable_provider_failures_back_off_five_times_then_fail_the_run(
 	#[case] failure: Answer,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = Scenario::new(fixture, failure).await;
 	for attempt in 1..=5_u32 {
@@ -347,9 +344,7 @@ async fn a_shared_provider_outage_retries_until_the_bound(
 	#[case] failure: Answer,
 	#[case] reason: &str,
 	#[case] minimum_seconds: i64,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = Scenario::new(fixture, failure).await;
 	for attempt in 1..=6_u32 {
@@ -408,9 +403,7 @@ async fn a_shared_provider_outage_retries_until_the_bound(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_local_provider_wait_does_not_count_as_a_dispatch(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = Scenario::new(fixture, Answer::Limited).await;
 	let first = s.step_to(1).await;
@@ -476,9 +469,7 @@ async fn a_local_provider_wait_does_not_count_as_a_dispatch(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_provider_that_recovers_within_the_retries_completes_the_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = Scenario::new(fixture, Answer::Status(502)).await;
 	for attempt in 1..=2 {
@@ -519,9 +510,7 @@ async fn a_provider_that_recovers_within_the_retries_completes_the_run(
 #[tokio::test]
 async fn a_provider_rejection_fails_the_run_without_retrying(
 	#[case] status: u16,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = Scenario::new(fixture, Answer::Status(status)).await;
 	let run = s.settle().await;
@@ -618,9 +607,7 @@ async fn finish(f: &Federation, worker: &Harness) -> Vec<Run> {
 #[rstest::rstest]
 #[tokio::test]
 async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let server = MockServiceWorker::new();
 	server.start().await;
@@ -801,9 +788,7 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_task_model_run_records_how_its_prompt_cache_was_resolved(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let server = MockServiceWorker::new();
 	server.start().await;
@@ -1003,9 +988,7 @@ async fn a_task_model_run_records_how_its_prompt_cache_was_resolved(
 #[case::not_promoted("deepseek/deepseek-v4", None, "/v1/chat/completions", "messages")]
 #[tokio::test]
 async fn a_run_uses_the_wire_api_its_registration_pinned(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] model_id: &str,
 	#[case] wire_api: Option<&str>,
 	#[case] path: &str,
@@ -1073,9 +1056,7 @@ async fn a_run_uses_the_wire_api_its_registration_pinned(
 #[rstest::rstest]
 #[tokio::test]
 async fn provider_credential_calls_follow_the_tenants_data_protection_level(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let server = MockServiceWorker::new();
 	server.start().await;
@@ -1233,9 +1214,7 @@ async fn provider_credential_calls_follow_the_tenants_data_protection_level(
 #[rstest::rstest]
 #[tokio::test]
 async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let answer = Arc::new(Mutex::new(Answer::Limited));
 	let provider = provider(answer.clone()).await;

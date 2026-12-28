@@ -1,6 +1,7 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::database::test_root;
+use common::native_application as application_fixture;
 use common::upstream_fixtures as upstream;
 use http::Method;
 use reinhardt::ServerRouter as Router;
@@ -42,9 +43,7 @@ async fn register_keyed(
 #[rstest::rstest]
 #[tokio::test]
 async fn registry_server_ids_survive_retries_and_concurrent_requests(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let token = tenant_token(&f.store, "acme").await;
@@ -138,9 +137,7 @@ async fn registry_server_ids_survive_retries_and_concurrent_requests(
 #[rstest::rstest]
 #[tokio::test]
 async fn registration_refuses_a_tool_endpoint_at_a_private_address_unless_its_origin_is_permitted(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let token = tenant_token(&f.store, "acme").await;
@@ -186,9 +183,7 @@ async fn registration_refuses_a_tool_endpoint_at_a_private_address_unless_its_or
 #[rstest::rstest]
 #[tokio::test]
 async fn registry_assigns_uuid_v7_to_blank_ids_and_preserves_explicit_ids(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let token = tenant_token(&f.store, "acme").await;
@@ -229,9 +224,7 @@ async fn registry_assigns_uuid_v7_to_blank_ids_and_preserves_explicit_ids(
 #[rstest::rstest]
 #[tokio::test]
 async fn ancestor_dependencies_and_invalid_local_executor_are_rejected(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let token = tenant_token(&f.store, "acme").await;
@@ -328,9 +321,7 @@ async fn ancestor_dependencies_and_invalid_local_executor_are_rejected(
 #[rstest::rstest]
 #[tokio::test]
 async fn visible_messages_and_events_survive_a_denied_burst(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
@@ -407,9 +398,7 @@ async fn visible_messages_and_events_survive_a_denied_burst(
 #[rstest::rstest]
 #[tokio::test]
 async fn run_message_retries_have_one_durable_effect(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
@@ -460,9 +449,7 @@ async fn run_message_retries_have_one_durable_effect(
 #[rstest::rstest]
 #[tokio::test]
 async fn scoped_run_details_keep_memory_home_namespace(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
@@ -509,9 +496,7 @@ fn agent_versions_fit_the_authorization_identity_limit() {
 #[rstest::rstest]
 #[tokio::test]
 async fn large_agent_context_does_not_gate_registration(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
@@ -659,9 +644,7 @@ async fn malformed_broker_messages_do_not_stop_valid_delivery(
 #[rstest::rstest]
 #[tokio::test]
 async fn registry_replays_emit_once(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
@@ -686,9 +669,7 @@ async fn registry_replays_emit_once(
 #[rstest::rstest]
 #[tokio::test]
 async fn thread_messages_deduplicate_retries_and_isolate_actor_and_thread_keys(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
@@ -809,9 +790,7 @@ async fn thread_messages_deduplicate_retries_and_isolate_actor_and_thread_keys(
 #[rstest::rstest]
 #[tokio::test]
 async fn subject_conversation_returns_the_committed_task_revision(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
@@ -831,9 +810,7 @@ async fn subject_conversation_returns_the_committed_task_revision(
 #[rstest::rstest]
 #[tokio::test]
 async fn plugin_control_shaped_data_does_not_suspend_execution(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 
 	#[future(awt)]
 	#[from(plugin_control_shaped_data_does_not_suspend_execution_provider)]

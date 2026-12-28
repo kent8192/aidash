@@ -2,6 +2,7 @@
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
+use common::native_application as fixture;
 use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
@@ -55,9 +56,7 @@ async fn reconcile_twice(
 #[rstest::rstest]
 #[tokio::test]
 async fn generation_policy_is_revisioned_and_requests_reserve_deduplicated_quota(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -227,9 +226,7 @@ async fn missing_task_on_node(
 #[rstest::rstest]
 #[tokio::test]
 async fn approval_activation_and_stop_are_atomic_and_audited(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -488,9 +485,7 @@ async fn index_drive_path(store: &aidash_server::store::Store, path: &str) {
 #[rstest::rstest]
 #[tokio::test]
 async fn unpinned_drive_search_returns_paths_twice_without_spending_the_embedding_budget(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 
@@ -1061,9 +1056,7 @@ async fn a_generated_agent_serves_its_persons_chains_and_retires_when_none_uses_
 #[rstest::rstest]
 #[tokio::test]
 async fn concurrent_requests_obey_quota_and_denial_releases_it_once(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -1272,9 +1265,7 @@ async fn agent_created_tasks_keep_generation_depth_when_requested_by_root(
 #[rstest::rstest]
 #[tokio::test]
 async fn revoked_requester_cannot_activate_and_failed_admission_leaves_no_agent(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -1558,9 +1549,7 @@ async fn worker_can_request_nested_generation_without_dropping_parent_authority(
 #[rstest::rstest]
 #[tokio::test]
 async fn generation_reads_and_events_respect_denial_and_tenant_boundaries(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -1723,9 +1712,7 @@ async fn generation_reads_and_events_respect_denial_and_tenant_boundaries(
 #[rstest::rstest]
 #[tokio::test]
 async fn expiration_cancels_generated_run_before_any_provider_call(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2094,9 +2081,7 @@ async fn atomic_commit_discards_generated_output_but_settles_its_usage(
 #[rstest::rstest]
 #[tokio::test]
 async fn matching_ordinary_agent_is_reused_without_generation_or_quota(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2192,9 +2177,7 @@ async fn matching_ordinary_agent_is_reused_without_generation_or_quota(
 #[rstest::rstest]
 #[tokio::test]
 async fn disabling_an_existing_policy_remains_possible_after_component_revocation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2254,9 +2237,7 @@ async fn disabling_an_existing_policy_remains_possible_after_component_revocatio
 #[rstest::rstest]
 #[tokio::test]
 async fn policy_history_constraint_failure_rolls_back_revision_and_preserves_retry(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -2375,9 +2356,7 @@ async fn policy_history_constraint_failure_rolls_back_revision_and_preserves_ret
 #[case("max_concurrent")]
 #[tokio::test]
 async fn count_and_concurrency_limits_are_independent(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] limit: &str,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
@@ -2606,9 +2585,7 @@ async fn generated_permission_attributes_deny_tools_without_losing_the_pending_c
 #[rstest::rstest]
 #[tokio::test]
 async fn generation_visibility_paginates_and_cannot_override_later_event_ownership(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -3289,9 +3266,7 @@ fn provider_7(
 #[tokio::test]
 async fn node_deletion_settles_generation_once_after_restore(
 	#[case] active: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -3511,9 +3486,7 @@ async fn node_deletion_settles_generation_once_after_restore(
 #[case::browser_context(true)]
 #[tokio::test]
 async fn deployment_administrators_cannot_read_write_or_control_agent_generation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] browser: bool,
 ) {
 	// Arrange: a Tenant Subject has saved one Generation policy.
@@ -3622,9 +3595,7 @@ async fn deployment_administrators_cannot_read_write_or_control_agent_generation
 #[rstest::rstest]
 #[tokio::test]
 async fn generated_agent_policy_accepts_and_discards_legacy_reservation_limits(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;

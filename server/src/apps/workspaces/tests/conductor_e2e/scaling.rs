@@ -9,6 +9,7 @@
 use super::*;
 use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
 use aidash_server::database::test_root;
+use common::native_application as fixture;
 use reinhardt::query::{Alias, Expr, Query};
 use std::collections::BTreeMap;
 
@@ -494,9 +495,7 @@ async fn put_limit(s: &Scenario, body: Value) -> (u16, Value) {
 #[tokio::test]
 async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
 	#[case] pass_to_participant: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plan = Plan::default();
 	// The collector closes the Task after a successful Pass. An impossible
@@ -591,9 +590,7 @@ async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_queue_starts_with_four_items_in_flight_and_the_rest_pending(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (s, _) = open_queue(&fixture, 10, None).await;
 	let q = queue(&s).await;
@@ -670,9 +667,7 @@ async fn a_queue_starts_with_four_items_in_flight_and_the_rest_pending(
 #[rstest::rstest]
 #[tokio::test]
 async fn the_start_is_lowered_to_the_runnable_count_when_smaller(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (s, _) = open_queue(&fixture, 2, None).await;
 	let q = queue(&s).await;
@@ -687,9 +682,7 @@ async fn the_start_is_lowered_to_the_runnable_count_when_smaller(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_person_limit_lowers_the_start_and_an_edit_applies_from_the_next_slot(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (s, _) = open_queue(&fixture, 10, Some(2)).await;
 	let q = queue(&s).await;
@@ -748,9 +741,7 @@ async fn a_person_limit_lowers_the_start_and_an_edit_applies_from_the_next_slot(
 #[rstest::rstest]
 #[tokio::test]
 async fn slow_start_doubles_once_per_evaluation_after_a_full_round_of_responses(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (s, _) = open_queue(&fixture, 16, None).await;
 	let mut now = folded_queue(&s).await.last_evaluated_at.unwrap();
@@ -809,9 +800,7 @@ async fn slow_start_doubles_once_per_evaluation_after_a_full_round_of_responses(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_person_limit_is_a_ceiling_for_growth_and_dispatch(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (s, _) = open_queue(&fixture, 10, Some(3)).await;
 	for done in 1..=5 {
@@ -829,9 +818,7 @@ async fn a_person_limit_is_a_ceiling_for_growth_and_dispatch(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_unfilled_window_does_not_count_a_round(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Five items: after four settle, one runs in a window of four.
 	let (s, _) = open_queue(&fixture, 5, None).await;
@@ -850,9 +837,7 @@ async fn an_unfilled_window_does_not_count_a_round(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_full_window_with_no_responses_grows_after_a_quiet_minute(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (s, _) = open_queue(&fixture, 32, None).await;
 	// Four items run and nobody ticks them: a long command gives no responses.
@@ -914,9 +899,7 @@ async fn a_full_window_with_no_responses_grows_after_a_quiet_minute(
 #[rstest::rstest]
 #[tokio::test]
 async fn responses_given_before_the_first_pass_still_count(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// B8: a never-evaluated queue read only the last 5 s, so the responses its
 	// items gave since they started were dropped when the first pass came late.
@@ -954,9 +937,7 @@ async fn responses_given_before_the_first_pass_still_count(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_throttle_halves_the_queue_holds_dispatch_and_makes_the_item_wait_without_spending_an_attempt(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plan = Plan::default();
 	plan.work.insert(
@@ -1084,9 +1065,7 @@ async fn a_throttle_halves_the_queue_holds_dispatch_and_makes_the_item_wait_with
 #[rstest::rstest]
 #[tokio::test]
 async fn a_503_without_retry_after_is_not_congestion(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plan = Plan::default();
 	plan.work
@@ -1122,9 +1101,7 @@ async fn a_503_without_retry_after_is_not_congestion(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_ordinary_run_that_is_throttled_waits_in_a_shared_outage(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// The contrast of #1403 decisions 7 and 10: a queue item's Throttle is no
 	// outage, an ordinary Run's is, and it parks the Run behind the Shared
@@ -1171,9 +1148,7 @@ async fn an_ordinary_run_that_is_throttled_waits_in_a_shared_outage(
 #[tokio::test]
 async fn an_item_waiting_for_pod_capacity_halves_the_queue_and_stops_new_starts(
 	#[case] kind: &str,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (s, _) = open_queue(&fixture, 12, None).await;
 	let q = queue(&s).await;
@@ -1230,9 +1205,7 @@ async fn an_item_waiting_for_pod_capacity_halves_the_queue_and_stops_new_starts(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_pod_capacity_return_requeues_the_item_with_a_fresh_child(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (s, _) = open_queue(&fixture, 1, None).await;
 	let prior = queue(&s).await;
@@ -1277,9 +1250,7 @@ async fn a_pod_capacity_return_requeues_the_item_with_a_fresh_child(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_item_run_due_for_ten_seconds_without_a_worker_halves_the_queue_once_per_holdoff(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (s, _) = open_queue(&fixture, 12, None).await;
 	let q = queue(&s).await;
@@ -1440,9 +1411,7 @@ async fn resume_as_conductor(s: &Scenario, key: &str) -> Value {
 #[rstest::rstest]
 #[tokio::test]
 async fn five_impossible_items_with_no_success_hold_the_queue_until_a_person_resumes_it(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plan = Plan::default();
 	for id in 1..=12 {
@@ -1520,9 +1489,7 @@ async fn five_impossible_items_with_no_success_hold_the_queue_until_a_person_res
 #[rstest::rstest]
 #[tokio::test]
 async fn the_conductor_resumes_a_breaker_hold_and_the_held_items_run_first(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plan = Plan::default();
 	for id in 1..=6 {
@@ -1577,9 +1544,7 @@ async fn the_conductor_resumes_a_breaker_hold_and_the_held_items_run_first(
 #[rstest::rstest]
 #[tokio::test]
 async fn the_third_breaker_hold_waits_for_a_person(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plan = Plan::default();
 	for id in 1..=5 {
@@ -1631,9 +1596,7 @@ async fn the_third_breaker_hold_waits_for_a_person(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_conductor_pinned_before_queue_resume_leaves_its_first_hold_to_a_person(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plan = Plan::default();
 	for id in 1..=5 {
@@ -1681,9 +1644,7 @@ async fn a_conductor_pinned_before_queue_resume_leaves_its_first_hold_to_a_perso
 #[rstest::rstest]
 #[tokio::test]
 async fn a_success_during_a_breaker_hold_resumes_the_queue(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plan = Plan::default();
 	for id in 1..=5 {
@@ -1777,9 +1738,7 @@ async fn a_success_during_a_breaker_hold_resumes_the_queue(
 #[rstest::rstest]
 #[tokio::test]
 async fn one_confirmed_success_keeps_the_breaker_closed_through_five_failures(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plan = Plan::default();
 	for id in 2..=6 {
@@ -1806,9 +1765,7 @@ async fn one_confirmed_success_keeps_the_breaker_closed_through_five_failures(
 #[rstest::rstest]
 #[tokio::test]
 async fn stopping_the_flow_cancels_every_item_and_nothing_revives_or_starts(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (s, _) = open_queue(&fixture, 6, None).await;
 	let q = queue(&s).await;
@@ -1868,9 +1825,7 @@ async fn stopping_the_flow_cancels_every_item_and_nothing_revives_or_starts(
 #[rstest::rstest]
 #[tokio::test]
 async fn the_limit_control_refuses_a_zero_limit_and_a_missing_or_long_reason(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (s, _) = open_queue(&fixture, 3, None).await;
 	for body in [
@@ -1893,9 +1848,7 @@ async fn the_limit_control_refuses_a_zero_limit_and_a_missing_or_long_reason(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_document_that_carries_a_limit_is_refused_with_the_rule(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut doc = queue_document(3);
 	doc["load_balancing"][0]["scaling"] =
@@ -1955,9 +1908,7 @@ async fn a_document_that_carries_a_limit_is_refused_with_the_rule(
 #[rstest::rstest]
 #[tokio::test]
 async fn sweep_evaluation_revisits_a_busy_card_without_consuming_its_round(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use reinhardt::query::{Expr, ExprTrait as _, Query};
 
@@ -2062,11 +2013,7 @@ async fn sweep_evaluation_revisits_a_busy_card_without_consuming_its_round(
 #[rstest::rstest]
 #[tokio::test]
 #[ignore = "paired performance run on an idle host, see scripts/transaction_trials.py"]
-async fn measure_queue_and_unrelated_tenant(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
+async fn measure_queue_and_unrelated_tenant(#[future(awt)] fixture: common::ApplicationFixture) {
 	use std::time::{Duration, Instant};
 
 	let (s, plan) = open_queue(&fixture, 32, Some(8)).await;
@@ -2168,9 +2115,7 @@ async fn committed_changes(
 #[rstest::rstest]
 #[tokio::test]
 async fn two_plan_queues_share_one_start_then_fill_without_an_evaluation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_domain::topology::journal::Change;
 	use aidash_server::authorization::services::execution::StepAuthority;
@@ -2332,9 +2277,7 @@ async fn hold_reader(s: &Scenario, reader: Uuid) -> aidash_server::database::nat
 #[tokio::test]
 async fn a_final_wave_replays_its_own_receipt_after_resuming_an_earlier_page(
 	#[case] lower: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_domain::topology::journal::Change;
 	use aidash_server::authorization::services::execution::{
@@ -2464,9 +2407,7 @@ async fn a_final_wave_replays_its_own_receipt_after_resuming_an_earlier_page(
 #[rstest::rstest]
 #[tokio::test]
 async fn growth_survives_a_busy_first_reader_and_rechecks_the_limit_after_two_starts(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_domain::topology::journal::Change;
 	use aidash_server::authorization::services::execution::{
@@ -2617,9 +2558,7 @@ async fn growth_survives_a_busy_first_reader_and_rechecks_the_limit_after_two_st
 #[rstest::rstest]
 #[tokio::test]
 async fn an_interrupted_handoff_recovers_both_source_queues_until_team_stop(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_domain::topology::journal::{Change, fold};
 	use aidash_server::authorization::services::execution::StepAuthority;
@@ -2748,9 +2687,7 @@ async fn an_interrupted_handoff_recovers_both_source_queues_until_team_stop(
 async fn enqueue_rechecks_live_capacity_without_reclaiming_an_existing_slot(
 	#[case] kind: &str,
 	#[case] may_start: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_domain::topology::journal::Change;
 	use aidash_server::authorization::services::execution::StepAuthority;

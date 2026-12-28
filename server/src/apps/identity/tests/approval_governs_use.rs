@@ -9,6 +9,7 @@ use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::registry::EntityRef;
 use aidash_server::database::test_root;
 use aidash_server::{authorization::identity::Actor, federation::Federation, harness::Harness};
+use common::native_application as fixture;
 use serde_json::{Value, json};
 use uuid::Uuid;
 #[path = "../../execution/tests/support/fixtures.rs"]
@@ -136,9 +137,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 #[rstest::rstest]
 #[tokio::test]
 async fn losing_thread_event_access_hides_only_runs_with_that_read_in_their_provenance(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	// This is the historical read the Journal adapter records for a workspace event page.
@@ -245,9 +244,7 @@ impl World {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_withdrawal_stops_only_the_run_using_the_version_and_hides_nothing(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -285,9 +282,7 @@ async fn a_withdrawal_stops_only_the_run_using_the_version_and_hides_nothing(
 #[rstest::rstest]
 #[tokio::test]
 async fn results_of_a_withdrawn_version_are_readable_only_with_registry_read(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -314,9 +309,7 @@ async fn results_of_a_withdrawn_version_are_readable_only_with_registry_read(
 #[rstest::rstest]
 #[tokio::test]
 async fn denying_registry_read_on_one_version_hides_its_outputs_and_stops_its_runs(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -357,9 +350,7 @@ async fn denying_registry_read_on_one_version_hides_its_outputs_and_stops_its_ru
 #[rstest::rstest]
 #[tokio::test]
 async fn narrowing_a_restriction_does_not_hide_outputs_but_still_refuses_a_start(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -431,9 +422,7 @@ async fn narrowing_a_restriction_does_not_hide_outputs_but_still_refuses_a_start
 #[rstest::rstest]
 #[tokio::test]
 async fn a_worker_pauses_a_run_whose_binding_names_a_withdrawn_version_and_resume_does_not_bounce(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -605,9 +594,7 @@ fn is_forbidden(result: Result<(), aidash_server::Error>) -> bool {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_running_operations_access_keeps_a_healthy_run_and_stops_one_that_cannot_use_its_binding(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let node = common::default_node(&w.f.store, "acme").await;
@@ -644,9 +631,7 @@ async fn a_running_operations_access_keeps_a_healthy_run_and_stops_one_that_cann
 #[rstest::rstest]
 #[tokio::test]
 async fn resume_checks_the_run_as_its_own_subject_chain(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -705,9 +690,7 @@ async fn resume_checks_the_run_as_its_own_subject_chain(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_read_adds_to_the_retained_set_only_under_the_runs_own_authority(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let authorization = aidash_server::authorization::Authorization {
@@ -754,9 +737,7 @@ async fn a_read_adds_to_the_retained_set_only_under_the_runs_own_authority(
 #[rstest::rstest]
 #[tokio::test]
 async fn the_use_recheck_follows_the_node_the_run_executes_on(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -862,9 +843,7 @@ async fn the_use_recheck_follows_the_node_the_run_executes_on(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_its_boundary(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;

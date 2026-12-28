@@ -2,6 +2,7 @@
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
+use common::native_application as application_fixture;
 use futures_util::FutureExt;
 #[path = "../../execution/tests/support/catalog_wait.rs"]
 mod catalog_wait;
@@ -189,9 +190,7 @@ fn deny(mut value: Value, actions: Value) -> Value {
 #[case("service")]
 #[tokio::test]
 async fn tenant_publication_pending_installation_and_revisions(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 	#[case] kind: &str,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
@@ -507,9 +506,7 @@ async fn tenant_publication_pending_installation_and_revisions(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn node_resources_do_not_acquire_subject_credentials(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -559,9 +556,7 @@ async fn node_resources_do_not_acquire_subject_credentials(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn hidden_typed_dependency_and_denial_leave_no_installation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -700,9 +695,7 @@ async fn hidden_typed_dependency_and_denial_leave_no_installation(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn browse_pages_hidden_versions_before_returning_a_visible_package(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 	let _fixture = FIXTURE_LOCK.lock().await;
@@ -816,9 +809,7 @@ async fn browse_pages_hidden_versions_before_returning_a_visible_package(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn live_redistribution_consent_retains_local_copies_and_export_bytes(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -1118,9 +1109,7 @@ async fn wait_for_lock(f: &Federation, schema: &str, pattern: &str) {
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn audience_revocation_and_install_commit_have_a_durable_order(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 	let _fixture = FIXTURE_LOCK.lock().await;
@@ -1348,9 +1337,7 @@ async fn audience_revocation_and_install_commit_have_a_durable_order(
 #[case("policy")]
 #[tokio::test]
 async fn revoked_authority_cannot_commit_a_waiting_installation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 	#[case] authority: &str,
 ) {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
@@ -1436,9 +1423,7 @@ async fn revoked_authority_cannot_commit_a_waiting_installation(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_reference(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (mut f, url, schema) = application_fixture.runtime.parts();
@@ -1717,9 +1702,7 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn policy_conditions_delegation_and_denies_apply_to_marketplace_boundaries(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -1834,9 +1817,7 @@ async fn policy_conditions_delegation_and_denies_apply_to_marketplace_boundaries
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_revisions(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -2062,9 +2043,7 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_replay(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	use futures_util::StreamExt;
 	use http::Request;
@@ -2277,9 +2256,7 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn each_audience_tenant_reads_its_own_copy_of_the_events_and_no_other_tenant_reads_one(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	use aidash_application::tenancy::TenancyScope;
 	let _fixture = FIXTURE_LOCK.lock().await;
@@ -2403,9 +2380,7 @@ async fn each_audience_tenant_reads_its_own_copy_of_the_events_and_no_other_tena
 #[case("consent", true)]
 #[tokio::test]
 async fn live_dependency_and_consent_leases_order_installation_with_revocation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 	#[case] boundary: &str,
 	#[case] installation_wins: bool,
 ) {
@@ -2657,9 +2632,7 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn immutable_versions_replays_and_recovery_keep_their_authority_boundaries(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 	let _fixture = FIXTURE_LOCK.lock().await;
@@ -2913,9 +2886,7 @@ async fn immutable_versions_replays_and_recovery_keep_their_authority_boundaries
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -3519,9 +3490,7 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn global_event_cursors_bound_thread_and_marketplace_candidates(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	use futures_util::StreamExt;
 	use http::Request;
@@ -3642,9 +3611,7 @@ async fn global_event_cursors_bound_thread_and_marketplace_candidates(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn transitive_bindings_cannot_claim_to_rewrite_immutable_dependencies(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -3730,9 +3697,7 @@ async fn transitive_bindings_cannot_claim_to_rewrite_immutable_dependencies(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn installation_rejects_missing_private_knowledge(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 	use sha2::{Digest, Sha256};
@@ -3826,9 +3791,7 @@ async fn installation_rejects_missing_private_knowledge(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn source_and_administration_pages_preserve_candidate_progress(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -3917,9 +3880,7 @@ async fn source_and_administration_pages_preserve_candidate_progress(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn approval_sets_activate_only_the_exact_reviewed_tenant_revision(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -3984,9 +3945,7 @@ async fn approval_sets_activate_only_the_exact_reviewed_tenant_revision(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn owner_can_reload_and_restore_a_withdrawn_audience(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -4185,9 +4144,7 @@ async fn a_playbook_publication_refusal_carries_the_seat_violation(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -4325,9 +4282,7 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn a_recalled_playbook_version_is_shown_and_its_install_is_refused(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -4412,9 +4367,7 @@ async fn a_recalled_playbook_version_is_shown_and_its_install_is_refused(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn a_recall_does_not_reach_another_tenants_playbook_with_the_same_reference(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	use aidash_application::ports::marketplace::PlaybookRecallScope;
 	let _fixture = FIXTURE_LOCK.lock().await;

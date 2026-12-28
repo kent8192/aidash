@@ -1,6 +1,7 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::database::fixture::PoolFixture as _;
+use common::native_application as application_fixture;
 use common::upstream_fixtures as upstream;
 use reinhardt::ServerRouter as Router;
 use rstest::fixture;
@@ -1291,9 +1292,7 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 	#[from(embeddings_router)]
 	#[with(fault.clone())]
 	_router: Arc<Router>,
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 	#[future(awt)]
 	#[with(_router.clone())]
 	embeddings: std::sync::Arc<reinhardt::test::fixtures::server::TestServerGuard>,
@@ -1635,9 +1634,7 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 #[tokio::test]
 async fn semantic_lifecycle_is_durable_revisioned_and_not_keyword_search(
 	#[case] provider: &str,
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 
 	#[future(awt)] embeddings: std::sync::Arc<reinhardt::test::fixtures::server::TestServerGuard>,
 ) {
@@ -1813,9 +1810,7 @@ async fn semantic_lifecycle_is_durable_revisioned_and_not_keyword_search(
 #[rstest::rstest]
 #[tokio::test]
 async fn semantic_access_is_checked_before_search_and_jobs_retain_revocation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 
 	#[future(awt)] embeddings: std::sync::Arc<reinhardt::test::fixtures::server::TestServerGuard>,
 ) {
@@ -1922,9 +1917,7 @@ async fn semantic_access_is_checked_before_search_and_jobs_retain_revocation(
 #[rstest::rstest]
 #[tokio::test]
 async fn semantic_outage_and_input_bounds_are_visible_and_retriable(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 
 	#[future(awt)] embeddings: std::sync::Arc<reinhardt::test::fixtures::server::TestServerGuard>,
 ) {
@@ -1994,9 +1987,7 @@ async fn semantic_outage_and_input_bounds_are_visible_and_retriable(
 #[rstest::rstest]
 #[tokio::test]
 async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 
 	#[future(awt)]
 	#[from(semantic_context_is_provenanced_and_revocation_hides_run_journals_provider)]
@@ -2180,9 +2171,7 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
 #[rstest::rstest]
 #[tokio::test]
 async fn linked_sources_and_agent_metadata_filters_respect_original_authority(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 
 	#[future(awt)] embeddings: std::sync::Arc<reinhardt::test::fixtures::server::TestServerGuard>,
 ) {
@@ -2627,9 +2616,7 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals_provi
 #[rstest::rstest]
 #[tokio::test]
 async fn deployment_and_other_tenant_authority_never_reaches_semantic_index_or_knowledge(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 
 	#[future(awt)] embeddings: std::sync::Arc<reinhardt::test::fixtures::server::TestServerGuard>,
 ) {
