@@ -549,7 +549,8 @@ async fn collect_run_drive_text_coverage(
 		let matching: Vec<ByteRange> = reads
 			.iter()
 			.filter(|r| {
-				r.path.trim_matches('/') == path.trim_matches('/')
+				r.node == node
+					&& r.path.trim_matches('/') == path.trim_matches('/')
 					&& r.version == version
 					&& r.digest == digest
 					&& r.bytes == bytes
