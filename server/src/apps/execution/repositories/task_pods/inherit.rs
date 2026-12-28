@@ -151,6 +151,10 @@ pub(super) enum Lower {
 	Stored(SpaceBaseVersion),
 }
 
+// Keep the recovered payload out of every placement variant.
+#[cfg(test)]
+const _: () = assert!(std::mem::size_of::<Lower>() < 256);
+
 #[derive(Clone, Debug)]
 pub(super) struct RecoveredLower {
 	base: SpaceBaseVersion,
@@ -747,12 +751,4 @@ pub(super) async fn stowed_work(
 	let lower = draft.files(base).await?;
 	let upper = read::upper_manifest(draft.blobs(), tenant, tree).await?;
 	fold::effective_work(&draft, &lower, inherited, &upper, patch).await
-}
-
-#[cfg(test)]
-mod layout_tests {
-	#[test]
-	fn recovered_lower_does_not_enlarge_all_placement_variants() {
-		assert!(std::mem::size_of::<super::Lower>() < 256);
-	}
 }
