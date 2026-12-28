@@ -493,10 +493,7 @@ async fn start_plan_worker(fixture: &Fixture, model_id: &str) -> aidash_server::
 			"projection_version":"native","instructions":"Answer","bindings":[],
 			"remove_default":["file_search","file_read"]}
 	});
-	common::expose_every_tool(
-		&fixture.f.config.deployment.to_string(),
-		&mut agent["config"],
-	);
+	common::expose_every_tool(fixture.f.config.deployment.as_str(), &mut agent["config"]);
 	let agent: aidash_server::registry::Entry = serde_json::from_value(agent).unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("alpha").unwrap();
 	for entry in [model, agent.clone()] {
