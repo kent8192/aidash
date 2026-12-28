@@ -1,22 +1,12 @@
-use super::otlp::OtlpReceiver;
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server_test_support::otlp::OtlpReceiver;
 use std::{
 	path::{Path, PathBuf},
 	process::{Child, Command},
 };
 use tokio::sync::{mpsc, watch};
-#[path = "benchmark.rs"]
-mod benchmark;
 
-fn directory(label: &str, schema: &str) -> PathBuf {
-	let root = std::env::var_os("AIDASH_SSE_EVIDENCE_DIR")
-		.map(PathBuf::from)
-		.unwrap_or_else(|| std::env::temp_dir().join("aidash-sse-evidence"));
-	let dir = root.join(format!("{label}-{schema}"));
-	std::fs::create_dir_all(&dir).unwrap();
-	dir
-}
 fn free_port() -> u16 {
 	// Child binaries bind their own HTTP listener; reserve a released port for each lifecycle Act.
 	std::net::TcpListener::bind("127.0.0.1:0")

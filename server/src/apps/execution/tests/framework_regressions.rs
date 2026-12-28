@@ -1,23 +1,17 @@
 //! Consumer regressions for the framework fixes required by this migration.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use reinhardt::db::associations::ForeignKeyField;
-use reinhardt::db::migrations::{FilesystemSource, MigrationSource};
+use reinhardt::db::migrations::MigrationSource;
 use reinhardt::model;
 use reinhardt::query::{
-	Alias, ColumnDef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SimpleExpr,
+	ColumnDef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
-use reinhardt::test::fixtures::temp_dir;
 use rstest::{fixture, rstest};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use tempfile::TempDir;
 use uuid::Uuid;
 
 #[allow(unused_imports)]
 use aidash_server_test_support::framework_serializers as serializers;
-use reinhardt::rest::openapi::ToSchema;
-use serializers::Metadata;
 
 #[model(app_label = "upgrade_probe", table_name = "upgrade_parents")]
 #[derive(Serialize, Deserialize)]

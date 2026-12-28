@@ -203,11 +203,6 @@ impl GitHub {
 			.insert((owner.into(), name.into()), repo);
 	}
 
-	/// A skills.sh snapshot answer for `owner/repo/skill`.
-	pub fn snapshot(&self, page: &str, snapshot: Value) {
-		self.snapshots.lock().unwrap().insert(page.into(), snapshot);
-	}
-
 	/// The paths requested so far, in order.
 	pub fn requested(&self) -> Vec<String> {
 		self.worker

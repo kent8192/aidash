@@ -3,7 +3,6 @@ use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::authorization::identity::Actor;
 use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
-use aidash_server::registry::Registry;
 #[allow(unused_imports)]
 use aidash_server_test_support::fixtures as common;
 #[allow(unused_imports)]

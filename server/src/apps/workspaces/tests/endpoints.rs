@@ -1,5 +1,5 @@
 use crate::endpoint::{EndpointFixture, assert_json, endpoint, thread};
-use aidash_server::apps::workspaces::models::{Task, TaskDependency, Thread};
+use aidash_server::apps::workspaces::models::{Task, Thread};
 use http::Method;
 use reinhardt::db::orm::Model;
 use rstest::rstest;

@@ -120,7 +120,3 @@ pub(crate) async fn frame(
 	output.apply_refusal_note();
 	output.value
 }
-
-#[cfg(test)]
-#[path = "../tests/events.rs"]
-mod tests;

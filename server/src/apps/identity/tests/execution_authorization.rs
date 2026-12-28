@@ -3895,38 +3895,6 @@ mod approval_modes {
 		json!({"exact": TOOL})
 	}
 
-	/// Stores alice's Approval Mode for one Thread.
-	async fn thread_mode(f: &aidash_server::federation::Federation, thread: Uuid, mode: &str) {
-		execute(
-			f,
-			Query::insert()
-				.into_table(Alias::new("identity_thread_approval_modes"))
-				.columns(
-					[
-						"tenant",
-						"thread_id",
-						"subject",
-						"mode",
-						"revision",
-						"updated_at",
-					]
-					.map(Alias::new),
-				)
-				.from_subquery(
-					Query::select()
-						.expr(Expr::val("acme"))
-						.expr(Expr::val(thread))
-						.expr(Expr::val("alice"))
-						.expr(Expr::val(mode))
-						.expr(Expr::val(1_i64))
-						.expr(Expr::cust("clock_timestamp()"))
-						.to_owned(),
-				)
-				.to_string(PostgresQueryBuilder),
-		)
-		.await;
-	}
-
 	/// Changes the Tenant's policy the way a Tenant Administrator would.
 	async fn amend(f: &aidash_server::federation::Federation, change: impl FnOnce(&mut Value)) {
 		let authorization = aidash_server::authorization::Authorization {
@@ -3948,20 +3916,6 @@ mod approval_modes {
 			)
 			.await
 			.expect("the Tenant policy is amended");
-	}
-
-	/// Lets alice use Bypass: the Tenant's policy names it.
-	async fn allow_bypass(f: &aidash_server::federation::Federation) {
-		amend(f, |bundle| {
-			bundle["policies"].as_array_mut().unwrap().push(json!({
-				"id": "alice-bypass",
-				"effect": "allow",
-				"subjects": {"ids": ["alice"]},
-				"actions": ["approval.mode.bypass"],
-				"resources": {"kinds": ["approval_mode"]}
-			}));
-		})
-		.await;
 	}
 
 	/// The data of every Tool call approval record, in the order of their ids.

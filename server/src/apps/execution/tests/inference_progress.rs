@@ -12,7 +12,6 @@ use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::provider::progress::{
 	InferenceAttemptId, InferenceProgress, InterruptionReason, ProgressOutcome,
 };
-use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{
 	domain::{Run, RunState, TerminalState},

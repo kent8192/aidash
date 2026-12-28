@@ -3,7 +3,7 @@ use super::provider_fixtures::{CompletionFixture, delayed_server};
 use aidash_server::{
 	Error, Result,
 	provider::{ModelRequest, ModelResponse},
-	registry::{Entry, ModelConfig, validate},
+	registry::{ModelConfig, validate},
 };
 use rstest::fixture;
 use serde_json::{Value, json};

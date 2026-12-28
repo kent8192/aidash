@@ -281,20 +281,6 @@ impl World {
 		tx.commit().await.unwrap();
 	}
 
-	async fn journal(&self, status: &str) {
-		sqlx::query(
-			"INSERT INTO invocations (idempotency_key, run_id, tool, input, status, replay_safe, tenant) \
-			 VALUES ($1, $2, 'task_delegate', $3, $4, true, 'acme')",
-		)
-		.bind(self.key())
-		.bind(self.run)
-		.bind(json!({"task_id": Uuid::nil()}))
-		.bind(status)
-		.execute(self.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-	}
-
 	async fn decline(&self, token: &str, call: &str) -> (u16, Value) {
 		common::request(
 			&self.app,

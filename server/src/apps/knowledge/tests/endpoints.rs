@@ -1,7 +1,7 @@
 use crate::endpoint::{EndpointFixture, assert_json, assert_json_rejection, endpoint, thread};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::knowledge::models::{
-	SemanticCollection, SemanticEntry, SemanticHistory, SemanticIndexe, SemanticPoint,
+	SemanticCollection, SemanticEntry, SemanticHistory, SemanticPoint,
 };
 use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;

@@ -6,7 +6,6 @@ use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::identity::services::node_purge;
 use aidash_server::authorization::Authorization;
 use aidash_server::database::authority_change;
-use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::native::{Pool, Transaction};
 use aidash_server::database::test_root;
 #[allow(unused_imports)]

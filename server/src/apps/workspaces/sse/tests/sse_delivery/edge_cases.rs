@@ -1,6 +1,5 @@
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
-use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::query::Expr;
 use sha2::{Digest, Sha256};
 

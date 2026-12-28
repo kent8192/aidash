@@ -24,8 +24,6 @@ const TENANT: &str = "alpha";
 const PREFERENCES: &str = "/api/tenants/alpha/approval-preferences/mine";
 const RULES: &str = "/api/tenants/alpha/approval-rules/mine";
 const DECIDER: &str = "/api/tenants/alpha/approval-decider";
-/// The built-in approval Decider every Tenant Registry holds.
-const BUILT_IN: &str = "aidash.approval-decider";
 /// The tool call a member's rule names.
 const TOOL: &str = "tool:crm#invoke";
 

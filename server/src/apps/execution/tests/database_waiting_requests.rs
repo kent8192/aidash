@@ -1,4 +1,4 @@
-use super::run_fixtures::{approval_pending, human_pending, pending, run};
+use super::run_fixtures::{human_pending, pending, run};
 use crate::native_database::{DatabaseFixture, database};
 use aidash_server::apps::execution::models::{
 	HumanRequest, Run,

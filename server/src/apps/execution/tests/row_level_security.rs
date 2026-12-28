@@ -214,31 +214,6 @@ async fn work_without_a_usable_scope_cannot_reach_tenant_owned_rows(
 	probe.drop().await;
 }
 
-fn rule(tenant: &str) -> TenantDataProtection {
-	TenantDataProtection {
-		tenant: tenant.to_owned(),
-		level: "no_training".to_owned(),
-		forbid_plan_connections: false,
-		forbid_keyless_endpoints: false,
-		updated_at: Utc::now(),
-		updated_by: "deployment_administrator".to_owned(),
-	}
-}
-
-async fn rules(pool: &native::Pool, scope: &TenancyScope) -> aidash_server::Result<Vec<String>> {
-	pool.atomic(scope, async |tx| {
-		Ok(TenantDataProtection::objects()
-			.all()
-			.all_with_executor(tx)
-			.await
-			.map_err(reinhardt::core::exception::Error::from)?
-			.into_iter()
-			.map(|rule| rule.tenant)
-			.collect())
-	})
-	.await
-}
-
 /// A row of each Tenant in a table that gained its `tenant` column in #265. The
 /// superuser writes them with foreign keys off, so a row needs none of its
 /// parents; what the test asks is how the policy treats the row.
@@ -339,12 +314,4 @@ async fn tables_that_gained_a_tenant_hide_other_tenants_and_refuse_their_values(
 	let error = written.unwrap_err().to_string();
 	assert!(error.contains(CHECK_FAILED), "{table}: {error}");
 	admin.close().await;
-}
-
-/// Every plan node of a JSON `EXPLAIN`, depth first.
-fn nodes(plan: &Value, found: &mut Vec<Value>) {
-	found.push(plan.clone());
-	for child in plan["Plans"].as_array().into_iter().flatten() {
-		nodes(child, found);
-	}
 }

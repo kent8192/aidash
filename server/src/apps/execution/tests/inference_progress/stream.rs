@@ -1,7 +1,7 @@
 //! `GET /api/executions/{run}/inference/stream` delivery, replay and closure.
 use super::{Conversation, common};
 use aidash_application::tenancy::TEST_FIXTURE;
-use aidash_domain::provider::progress::{InferenceProgress, InterruptionReason, ProgressOutcome};
+use aidash_domain::provider::progress::{InterruptionReason, ProgressOutcome};
 use aidash_server::sse;
 use common::request;
 use futures_util::{StreamExt, stream::BoxStream};

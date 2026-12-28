@@ -2,7 +2,6 @@
 //! Tenant" and a Tier's limit, and who may list, create and relabel them
 //! (#241), over HTTP and PostgreSQL.
 use super::*;
-use aidash_application::ports::nodes::TierLimits;
 
 impl Deployment {
 	pub(super) async fn node_tenant(&self, person: &Person, label: &str) -> (String, String) {

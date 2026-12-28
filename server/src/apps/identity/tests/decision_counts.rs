@@ -3,7 +3,6 @@
 //! The counts are the same on the commit before #769: a definition is decided once per
 //! transaction however many Runs of a walk name it.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::harness::Harness;
 #[allow(unused_imports)]

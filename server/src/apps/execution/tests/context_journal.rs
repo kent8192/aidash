@@ -126,11 +126,6 @@ fn lifetime(limit: u32) -> SummaryAllowance {
 	}
 }
 
-const DEFAULT: SummaryAllowance = SummaryAllowance {
-	scope: SummaryScope::UntilAccepted,
-	limit: 8,
-};
-
 fn attempt(run: &Run, from: u64, through: u64) -> Attempt {
 	Attempt {
 		id: Uuid::new_v4(),

@@ -2,16 +2,7 @@ use crate::endpoint::{EndpointFuture, assert_json, endpoint};
 use aidash_application::federation::key::DeploymentKey;
 use aidash_integrations::federation::key::FileDeploymentKey;
 use rstest::rstest;
-use std::{collections::BTreeSet, sync::Arc};
-
-fn fields(identity: &serde_json::Value) -> BTreeSet<&str> {
-	identity
-		.as_object()
-		.unwrap()
-		.keys()
-		.map(String::as_str)
-		.collect()
-}
+use std::collections::BTreeSet;
 
 #[rstest]
 #[tokio::test]

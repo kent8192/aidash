@@ -22,7 +22,7 @@ use super::work_queue_items::{
 };
 use super::*;
 use aidash_application::ports::{
-	capabilities::reconciliation::{SignInEnd, SignInStart, SignInWait},
+	capabilities::reconciliation::{SignInEnd, SignInStart},
 	execution::ExternalAgentSeatHoldState,
 };
 use aidash_domain::external_agent::{

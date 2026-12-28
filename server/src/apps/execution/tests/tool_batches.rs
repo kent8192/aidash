@@ -22,7 +22,7 @@ use common::{
 	upstream_fixtures::{self, reply},
 };
 use reinhardt::ServerRouter as Router;
-use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+use reinhardt::query::{Expr, ExprTrait as _, Query};
 use reinhardt::test::fixtures::server::TestServerGuard;
 use serde_json::{Value, json};
 use std::{
@@ -1424,21 +1424,6 @@ async fn rejected_batch_admission_writes_nothing(
 		None
 	);
 	b.close().await;
-}
-
-fn percentile(samples: &mut [Duration], percentile: usize) -> Duration {
-	samples.sort();
-	samples[((samples.len() - 1) * percentile) / 100]
-}
-
-fn report(label: &str, samples: &mut [Duration]) {
-	let (p50, p95) = (percentile(samples, 50), percentile(samples, 95));
-	println!(
-		"{label:<44} n={:<3} p50={:>8.2}ms p95={:>8.2}ms",
-		samples.len(),
-		p50.as_secs_f64() * 1e3,
-		p95.as_secs_f64() * 1e3
-	);
 }
 
 #[rstest::rstest]

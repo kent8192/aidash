@@ -1141,28 +1141,6 @@ async fn claim_task(app: &EndpointFixture, task: &aidash_server::domain::Task) -
 	owner
 }
 
-/// Claim and start a Task through the fixture Agent.
-async fn start_task(app: &EndpointFixture, task: &aidash_server::domain::Task) {
-	let store = &app.runtime.store;
-	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let owner = claim_task(app, task).await;
-	let claimed = aidash_server::database::test_root(async |outside| {
-		store.task(outside, &scope, task.id).await
-	})
-	.await
-	.unwrap();
-	store
-		.transition(
-			&scope,
-			task.id,
-			claimed.revision,
-			&owner,
-			aidash_domain::TaskStatus::Running,
-		)
-		.await
-		.unwrap();
-}
-
 async fn task_node(
 	store: &aidash_server::store::Store,
 	thread: uuid::Uuid,
