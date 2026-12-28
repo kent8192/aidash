@@ -184,7 +184,9 @@ fn deferred_remote_inspection(release: Release, with_budgets: bool) -> Inspectio
 		for item in &mut normalized {
 			let target = &mut item.binding.target;
 			match target.id.as_str() {
-				"aidash.capability_search" => target.version = "1.0.0".into(),
+				"aidash.capability_search" | "aidash.skill_asset_read" => {
+					target.version = "1.0.0".into();
+				}
 				"aidash.capability_describe" | "aidash.capability_load" => {
 					target.version = if pre_0138 { "1.0.0" } else { "1.1.0" }.into();
 				}
@@ -429,7 +431,17 @@ fn continuing_remote_grant_pinned_by_reconciles_migration_0138_exposure_upgrade(
 			.unwrap()
 			.provider_contract_digest = Some(digest);
 	};
-	for id in ["aidash.capability_load", "aidash.capability_describe"] {
+	for id in [
+		"aidash.capability_search",
+		"aidash.capability_describe",
+		"aidash.capability_load",
+		"aidash.skill_asset_read",
+	] {
+		if contract(&saved, id) == contract(&fresh, id) {
+			// The receiver has not moved this tool since the grant.
+			assert!(receiver == Release::After0138, "{id}");
+			continue;
+		}
 		let mut forged = fresh.clone();
 		replace_contract(&mut forged, id, contract(&saved, id));
 		assert!(!forged.pinned_by(&saved).satisfies(&saved), "{id}");
