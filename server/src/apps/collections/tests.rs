@@ -2356,7 +2356,7 @@ async fn a_repeated_record_write_under_one_key_happens_once(
 		maintenance::sweep_at(
 			outside,
 			&env.federation.store,
-			Utc::now() + Duration::days(31),
+			Utc::now() + Duration::days(aidash_domain::collections::RECORD_RESTORE_DAYS + 1),
 		)
 		.await
 	})
