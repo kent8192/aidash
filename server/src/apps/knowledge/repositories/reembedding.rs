@@ -103,9 +103,13 @@ impl PreparedSwitch {
 		store: &Store,
 	) -> Result<()> {
 		let scope = TenancyScope::tenant(&self.claim.tenant)?;
+		let checks =
+			crate::authorization::identity::OriginChecks::credentials(outside, &store.pool, &scope)
+				.await?;
 		store
 			.pool
 			.scoped_with(outside, &scope, async |tx| {
+				tx.origins = checks;
 				Box::pin(activate(store, tx, &self.claim, self.generations)).await
 			})
 			.await

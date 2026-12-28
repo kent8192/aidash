@@ -225,8 +225,10 @@ impl NativeRepository {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 		let tenant = tenant.to_owned();
 		let value = value.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Lock order: DashboardIdentities -> tenant_secret_claims -> TenantSecrets ->
 				// what the check reads.
 				if let Some(authority) = &authority {
@@ -279,8 +281,10 @@ impl NativeRepository {
 		let event = event.to_owned();
 		let actor = actor.to_owned();
 		let setting_request = setting_request.map(|(id, name)| (id, name.to_owned()));
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				if let Some(authority) = &authority {
 					authority
 						.require_with(tx, Some(hold_change(&tenant, Some(value.id))))

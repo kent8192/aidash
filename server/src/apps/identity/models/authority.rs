@@ -478,7 +478,7 @@ impl AuthorizationCredential {
 		tenant: &str,
 		subject: &str,
 		policy: Option<&aidash_application::ports::authorization::dashboard::AccountPolicy>,
-	) -> Result<()> {
+	) -> Result<Option<(Uuid, Uuid, i64)>> {
 		// Discover parent and mapped identity unlocked first so locks follow
 		// canonical order: DashboardIdentities (510) -> AuthorizationCredentials
 		// (520, ascending UUID) -> DashboardMappings (530) (ADR 0256).
@@ -594,7 +594,7 @@ impl AuthorizationCredential {
 		let issued_through: Option<Uuid> =
 			serde_json::from_value(credential["mapping_id"].clone())?;
 		let actual_parent: Option<Uuid> = serde_json::from_value(credential["parent_id"].clone())?;
-		if actual_parent != preview_parent {
+		if actual_parent != preview_parent || issued_through != preview_mapping {
 			return Err(Error::Unauthorized);
 		}
 		if let Some(parent) = actual_parent {
@@ -620,16 +620,17 @@ impl AuthorizationCredential {
 			None => crate::database::lock_order::GatewayLock::CredentialMapping(id),
 		};
 		if !crate::database::lock_order::gateway_found_late(tx, mapping_lock).await? {
-			return if issued_through.is_some() {
+			return if issued_through.is_some() || preview_identity.is_some() {
 				Err(Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::AuthorityChanged,
 				))
 			} else {
-				Ok(())
+				Ok(None)
 			};
 		}
+		// orm-query-exception: read the gateway-locked projection through the transaction executor.
 		let (sql, values) = Query::select()
-			.columns(["identity_id", "enabled", "tenant"].map(Alias::new))
+			.columns(["id", "revision", "identity_id", "enabled", "tenant"].map(Alias::new))
 			.from(Alias::new(DashboardMapping::table_name()))
 			.and_where(match issued_through {
 				Some(mapping) => Expr::col("id").eq(Expr::value(mapping)),
@@ -652,7 +653,7 @@ impl AuthorizationCredential {
 				));
 			}
 			let identity: Uuid = mapping.get("identity_id").map_err(FrameworkError::from)?;
-			let identity = if preview_identity == Some(identity) {
+			let locked = if preview_identity == Some(identity) {
 				locked_identity.ok_or(Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::AuthorityChanged,
 				))?
@@ -661,12 +662,12 @@ impl AuthorizationCredential {
 					aidash_domain::ForbiddenReason::AuthorityChanged,
 				));
 			};
-			let identity = QueryRow::from_backend_row(identity).data;
+			let identity_row = QueryRow::from_backend_row(locked).data;
 			let disabled: Option<DateTime<Utc>> =
-				serde_json::from_value(identity["disabled_at"].clone())?;
+				serde_json::from_value(identity_row["disabled_at"].clone())?;
 			let valid: Option<DateTime<Utc>> =
-				serde_json::from_value(identity["last_valid_at"].clone())?;
-			let issuer: String = serde_json::from_value(identity["issuer"].clone())?;
+				serde_json::from_value(identity_row["last_valid_at"].clone())?;
+			let issuer: String = serde_json::from_value(identity_row["issuer"].clone())?;
 			crate::authorization::identity::require_dashboard_mapping(
 				policy,
 				&issuer,
@@ -676,8 +677,15 @@ impl AuthorizationCredential {
 				policy,
 				Some((issuer, valid, disabled)),
 			)?;
+			return Ok(Some((
+				identity,
+				mapping.get("id").map_err(FrameworkError::from)?,
+				mapping.get("revision").map_err(FrameworkError::from)?,
+			)));
 		}
-		Ok(())
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		))
 	}
 }
 

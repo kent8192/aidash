@@ -7,6 +7,7 @@ use crate::{
 		identity::repositories::execution::Grant,
 		workspaces::repositories::{fold_policy, outcome},
 	},
+	authorization::identity::OriginChecks,
 	database::{
 		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
 		native::Transaction,
@@ -254,6 +255,33 @@ pub(crate) async fn withdraw(
 		}
 	}
 	Ok(())
+}
+
+/// Check the publisher's sign-in online before [`publish`] locks its saved
+/// authority, which never asks from its transaction. A Run without a grant is
+/// left for [`publish`] to refuse.
+pub(crate) async fn preflight(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	scope: &aidash_application::tenancy::TenancyScope,
+	run: Uuid,
+) -> Result<Option<std::sync::Arc<OriginChecks>>> {
+	let common = store.pool.dashboard_policy();
+	if common.is_none_or(|policy| policy.authority.is_none()) {
+		return Ok(None);
+	}
+	let grant = store
+		.pool
+		.scoped_with(outside, scope, async |tx| {
+			Grant::lookup(&mut **tx, run).await
+		})
+		.await?;
+	match grant {
+		Some(grant) => {
+			OriginChecks::for_run_with(outside, &store.pool, &grant.identity(), run).await
+		}
+		None => Ok(None),
+	}
 }
 
 pub(crate) async fn publish(

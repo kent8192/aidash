@@ -259,9 +259,11 @@ impl StatusRecovery for Recovery {
 				else {
 					return Ok::<_, crate::Error>(false);
 				};
+				let checked = DashboardExecutionOrigin::prepare_resume(
+					outside, pool, &identity_status(), run, identity,
+				).await?;
 				let resumed =
 					Access::scoped_if_available(outside, &federation.store, &subject, async |access| {
-						let policy = pool.dashboard_policy();
 						// A suspension requires a separate, explicit administrator authorization.
 						// Recheck the owner before locking the paused Run, in the manual resume's lock order.
 						{
@@ -288,16 +290,9 @@ impl StatusRecovery for Recovery {
 									return Ok(false);
 								};
 								let revision = paused_run.revision;
-								if !DashboardExecutionOrigin::suspension_resumable(
-									&mut **access.tx,
-									run,
-									epoch,
-									policy.as_ref(),
-								)
-								.await?
-								{
+								let Some(checked) = checked.as_ref().filter(|answer| answer.matches(epoch, revision)) else {
 									return Ok(false);
-								}
+								};
 								let allowed = super::execution::control::recheck_resume(
 									&federation,
 									access,
@@ -365,8 +360,7 @@ impl StatusRecovery for Recovery {
 								if !DashboardExecutionOrigin::rebind_suspended(
 									&mut **access.tx,
 									run,
-									epoch,
-									policy.as_ref(),
+									checked,
 								)
 								.await?
 								{
@@ -406,12 +400,7 @@ impl StatusRecovery for Recovery {
 								return Ok(true);
 							}
 						}
-						match DashboardExecutionOrigin::require_current(
-							&mut **access.tx,
-							run,
-							policy.as_ref(),
-							aidash_application::ports::accounts::Recheck::Online,
-						)
+						match DashboardExecutionOrigin::require_current(&mut access.tx, run)
 						.await
 						{
 							Ok(()) => {}

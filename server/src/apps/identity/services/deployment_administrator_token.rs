@@ -94,12 +94,12 @@ pub(crate) async fn origin(
 			}
 			super::identity::validate_local_status(policy.as_ref(), Some(status))?;
 			current(tx, &hash, row.identity_id, revision, false).await?;
-			if let Some(authority) = policy.as_ref().and_then(|policy| policy.authority.as_ref()) {
-				authority.validate_origin(row.identity_id).await?;
-			}
 			Ok(row.identity_id)
 		})
 		.await?;
+	if let Some(authority) = policy.and_then(|policy| policy.authority) {
+		super::identity::check_origin_online(authority, identity_id).await?;
+	}
 	Ok(BrowserOrigin::host_token(identity_id, hash))
 }
 
