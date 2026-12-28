@@ -92,22 +92,25 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	let scope = database.tenant("acme").await;
 	let pool = database.pool().await;
 	let policy = serde_json::from_value(
-		serde_json::json!({"tenant":"acme","subjects":{"alice":{"kind":"user"}},"policies":[]}),
+		serde_json::json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[]}),
 	)
 	.unwrap();
 	crate::authorization::Authorization { pool: pool.clone() }
 		.replace("acme", 0, policy, "deployment_administrator")
 		.await
 		.unwrap();
-	let credential = crate::database::test_root(async |outside| {
-		crate::authorization::Authorization { pool: pool.clone() }
-			.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
-			.await
-	})
-	.await
-	.unwrap()
-	.credential
-	.id;
+	let issue = async |subject: &str| {
+		crate::database::test_root(async |outside| {
+			crate::authorization::Authorization { pool: pool.clone() }
+				.issue_credential(outside, "acme", subject, 3600, "deployment_administrator")
+				.await
+		})
+		.await
+		.unwrap()
+		.credential
+		.id
+	};
+	let (credential, bob) = (issue("alice").await, issue("bob").await);
 	let source = Uuid::new_v4();
 	let mapping = Uuid::new_v4();
 	let run = Uuid::new_v4();
@@ -629,6 +632,106 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	assert_eq!(restored.disabled_at, None);
 	assert_eq!(online.current.lock().unwrap().suspension_epoch, Some(1));
 	assert_eq!(online.current.lock().unwrap().source_disable_epoch, Some(1));
+
+	// Another person may ask the Conductor for a Playbook draft. Completing it
+	// enters their saved authority, so their mapping is checked in advance for
+	// the Run that writes it and for no other.
+	let (requester, requested_by) = (Uuid::new_v4(), Uuid::new_v4());
+	database
+		.fixture(async |tx| {
+			let identity = DashboardIdentity::build()
+				.id(requester)
+				.issuer("upstream")
+				.subject("requester")
+				.valid_since(None)
+				.verified_email(None)
+				.display_name(None)
+				.last_valid_at(Some(now))
+				.disabled_at(None)
+				.approval_request_mail(true)
+				.display_observed_at(None)
+				.display_erased_at(None)
+				.display_erased_by(None)
+				.time_zone(None)
+				.finish();
+			DashboardIdentity::objects()
+				.create_with_conn(tx, &identity)
+				.await?;
+			let mapping = DashboardMapping::build()
+				.id(requested_by)
+				.identity(requester)
+				.tenant("acme")
+				.subject("bob")
+				.credential(bob)
+				.enabled(true)
+				.revision(1)
+				.finish();
+			DashboardMapping::objects()
+				.create_with_conn(tx, &mapping)
+				.await?;
+			Ok(())
+		})
+		.await;
+	let driver = pool.fixture_driver();
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let scratch = crate::apps::execution::test_database::fixture_scratch_space(
+		driver, "acme", &node, "alice",
+	)
+	.await;
+	let draft = serde_json::json!({"draft": {"run": outage, "requester": "bob"}});
+	let mut tx = database.begin_in(&scope).await;
+	crate::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(shared_thread)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"node",
+						"title",
+						"revision",
+						"scratch_space_id",
+						"created_by",
+						"task_plan",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(shared_thread),
+					Expr::value("acme"),
+					Expr::value(node.as_str()),
+					Expr::value("Draft"),
+					Expr::value(1_i64),
+					Expr::value(scratch),
+					Expr::value("alice"),
+					Expr::value(draft),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	for (id, asked) in [(outage, true), (run, false)] {
+		let refreshed = opened(async |opening| {
+			OriginChecks::for_worker(opening, &pool, &scope, "alice", id).await
+		})
+		.await
+		.unwrap()
+		.unwrap();
+		let focused = opened(async |opening| {
+			OriginChecks::for_run(opening, &pool, &scope, "alice", id, None).await
+		})
+		.await
+		.unwrap()
+		.unwrap();
+		assert_eq!(refreshed.was_mapped(bob), asked);
+		assert_eq!(focused.was_mapped(bob), asked);
+	}
 }
 
 #[rstest]

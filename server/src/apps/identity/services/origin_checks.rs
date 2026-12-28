@@ -2,6 +2,7 @@
 //! Never look up an authority remotely from a transaction, even on a miss.
 use super::SubjectIdentity;
 use crate::apps::identity::models::{DashboardExecutionOrigin, DashboardMapping};
+use crate::authorization::execution::conductor::plan::authoring;
 use crate::database::native::{Opening, Pool, ended, with_disposal_fence};
 use crate::{Error, Result};
 use aidash_application::{OutsideTx, ports::accounts::Authority, tenancy::TenancyScope};
@@ -266,7 +267,10 @@ impl OriginChecks {
 				};
 				let mut mappings = enabled();
 				if let Some(subject) = subject {
-					let subjects = Self::candidate_subjects(db, tenant, subject).await?;
+					let mut subjects = Self::candidate_subjects(db, tenant, subject).await?;
+					if let Boundary::Run(run, _) | Boundary::Refresh(run) = boundary {
+						subjects.extend(authoring::pending_requester(db, tenant, run).await?);
+					}
 					mappings = mappings.filter(DashboardMapping::field_subject().is_in(subjects));
 				}
 				let mut rows = mappings.all_with_db(db).await?;
