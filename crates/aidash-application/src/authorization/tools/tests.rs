@@ -358,7 +358,6 @@ struct Journal {
 #[derive(Clone, Copy)]
 enum Outcome {
 	Forbidden,
-	Unauthorized,
 	Missing,
 	Fault,
 }
@@ -543,7 +542,6 @@ impl AgentToolScope for Scope<'_> {
 		}
 		match self.0.outcomes.get(&(resource.id.clone(), action.into())) {
 			Some(Outcome::Forbidden) => Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)),
-			Some(Outcome::Unauthorized) => Err(Error::Unauthorized),
 			Some(Outcome::Missing) => Err(Error::NotFound("saved tool".into())),
 			Some(Outcome::Fault) => Err(Error::Port(Box::new(std::io::Error::other(
 				"require fault",
@@ -555,7 +553,6 @@ impl AgentToolScope for Scope<'_> {
 		self.0.record(format!("denied:{}:{action}", resource.id));
 		match self.0.outcomes.get(&(resource.id.clone(), action.into())) {
 			Some(Outcome::Forbidden) => Ok(true),
-			Some(Outcome::Unauthorized) => Err(Error::Unauthorized),
 			Some(Outcome::Missing) => Err(Error::NotFound("saved tool".into())),
 			Some(Outcome::Fault) => Err(Error::Port(Box::new(std::io::Error::other("deny fault")))),
 			None => Ok(false),

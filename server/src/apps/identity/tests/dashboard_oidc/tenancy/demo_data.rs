@@ -495,20 +495,6 @@ impl Deployment {
 			.unwrap();
 	}
 
-	/// Changes subject `name` of `tenant`'s policy, as a Tenant Administrator
-	/// replacing the policy would.
-	async fn change_subject(
-		&self,
-		tenant: &str,
-		name: &str,
-		change: impl FnOnce(&mut aidash_domain::policy::Subject),
-	) {
-		self.change_policy(tenant, |bundle| {
-			change(bundle.subjects.get_mut(name).unwrap())
-		})
-		.await;
-	}
-
 	async fn subject(&self, tenant: &str, name: &str) -> Option<aidash_domain::policy::Subject> {
 		aidash_server::database::test_root(async |outside| {
 			aidash_server::authorization::Authorization {

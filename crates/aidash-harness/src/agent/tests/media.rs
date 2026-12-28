@@ -258,48 +258,6 @@ async fn retained_audio_is_replayed_over_either_api(
 	);
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Scratch {
-	Version(&'static str),
-	Interrupted,
-}
-
-#[async_trait]
-impl aidash_application::ports::execution::media::SelectedMediaScope for Scratch {
-	async fn scratch_snapshot(
-		&mut self,
-		_outside: &mut aidash_application::OutsideTx,
-		path: &str,
-		_: u64,
-	) -> Result<(String, Vec<u8>)> {
-		assert_eq!(path, "plot.png");
-		let Scratch::Version(version) = self else {
-			return Err(Error::Conflict("FILE_CHANGED".into()));
-		};
-		Ok((
-			(*version).into(),
-			[b"\x89PNG\r\n\x1a\n".as_slice(), version.as_bytes()].concat(),
-		))
-	}
-
-	async fn current_files(
-		&mut self,
-		_outside: &mut aidash_application::OutsideTx,
-	) -> Result<Vec<aidash_domain::media::SelectedFile>> {
-		unreachable!()
-	}
-	async fn read(&mut self, _: Uuid) -> Result<Vec<u8>> {
-		unreachable!()
-	}
-	async fn thread_attachment(
-		&mut self,
-		_outside: &mut aidash_application::OutsideTx,
-		_: &ThreadAttachmentSelection,
-	) -> Result<Option<(String, String, Vec<u8>)>> {
-		unreachable!()
-	}
-}
-
 #[tokio::test]
 async fn only_lost_access_and_missing_sources_become_unavailable() {
 	let mut context = Context::default();

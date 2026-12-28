@@ -13,8 +13,6 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Copy)]
 enum Fetch {
 	Ready,
-	Limit,
-	Rejected,
 	Pending,
 	/// Answers after a second, long enough for the authority monitor to run several times.
 	Slow,
@@ -233,12 +231,6 @@ impl OutboundTransport for Repository {
 			Fetch::Ready | Fetch::Slow => {
 				Ok((201, b"hello".to_vec(), "https://example.com/final".into()))
 			}
-			Fetch::Limit => Err(Error::Invalid("OUTBOUND_RESPONSE_LIMIT".into())),
-			Fetch::Rejected => Err(Error::upstream(
-				crate::upstream::Service::Web,
-				"fetch outbound document",
-				"transport rejected",
-			)),
 			Fetch::Pending => std::future::pending().await,
 		}
 	}

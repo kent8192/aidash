@@ -132,7 +132,6 @@ fn remove_state(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::sync::atomic::Ordering;
 
 	fn state(pki_dir: PathBuf) -> State {
 		State {

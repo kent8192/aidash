@@ -584,12 +584,3 @@ impl Explain for CallError {
 		}
 	}
 }
-
-#[cfg(test)]
-mod tests {
-
-	fn stored(receipt: Value) -> Value {
-		let result = aidash_domain::tool::builtin_result("journal_query", receipt, true);
-		sealed(result, false, Duration::ZERO).unwrap()
-	}
-}

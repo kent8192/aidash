@@ -40,25 +40,6 @@ fn child_id() -> Uuid {
 	Uuid::from_u128(1)
 }
 
-#[fixture]
-fn long_migration(temp_dir: TempDir) -> TempDir {
-	let directory = temp_dir.path().join("probe");
-	std::fs::create_dir(&directory).unwrap();
-	let mut source = String::from(
-		"// reinhardt-migration-source: 1\nuse reinhardt::db::migrations::prelude::*;\n\
-		 pub fn migration() -> Migration { Migration::new(\"0001_initial\", \"probe\")",
-	);
-	for _ in 0..256 {
-		// These statements are parsed, never applied to a database.
-		source.push_str(
-			".add_operation(Operation::RunSQL { sql: \"SELECT 1\".to_string(), reverse_sql: None })",
-		);
-	}
-	source.push_str(".atomic(true).with_initial(None).state_only(false).database_only(false) }");
-	std::fs::write(directory.join("0001_initial.rs"), source).unwrap();
-	temp_dir
-}
-
 use reinhardt::test::fixtures::postgres_container;
 use reinhardt::test::testcontainers::{ContainerAsync, GenericImage};
 use sqlx::PgPool;

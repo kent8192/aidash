@@ -8,8 +8,6 @@ use std::{collections::BTreeSet, sync::Mutex};
 #[derive(Clone, Copy)]
 enum ProviderResult {
 	Enabled,
-	Revoked,
-	Disabled,
 	Offline,
 }
 struct State {
@@ -106,14 +104,6 @@ impl AccountStatus for Scope {
 			ProviderResult::Enabled => Ok(aidash_domain::identity::dashboard::AccountState {
 				disabled: false,
 				valid_since: self.valid_since,
-			}),
-			ProviderResult::Disabled => Ok(aidash_domain::identity::dashboard::AccountState {
-				disabled: true,
-				valid_since: self.valid_since,
-			}),
-			ProviderResult::Revoked => Ok(aidash_domain::identity::dashboard::AccountState {
-				disabled: false,
-				valid_since: Some(state.now - Duration::seconds(60)),
 			}),
 			ProviderResult::Offline => Err(Error::Internal("provider unavailable".into())),
 		}

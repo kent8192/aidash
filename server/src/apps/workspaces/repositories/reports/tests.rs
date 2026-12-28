@@ -563,18 +563,6 @@ async fn report_for(env: &FixtureEnv, viewer: &SubjectIdentity) -> ReportSnapsho
 	access.finish(report).await.unwrap()
 }
 
-/// The report of `viewer` with what an App Run would keep of its read.
-async fn report_with_sources(
-	env: &FixtureEnv,
-	viewer: &SubjectIdentity,
-) -> (ReportSnapshot, Sources) {
-	let mut access = Access::begin(&env.store, viewer).await.unwrap();
-	access.lists = true;
-	access.use_node(env.node.clone()).await.unwrap();
-	let read = report(&mut access, env.node.clone()).await;
-	access.finish(read).await.unwrap()
-}
-
 /// Read the board and the report as `viewer` and check that they agree.
 async fn report_matching_board(env: &FixtureEnv, viewer: &SubjectIdentity) -> ReportSnapshot {
 	let mut access = Access::begin(&env.store, viewer).await.unwrap();

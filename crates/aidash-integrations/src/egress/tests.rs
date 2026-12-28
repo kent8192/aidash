@@ -2092,8 +2092,6 @@ fn completion(meter: Arc<dyn Meter>, expected: Option<u64>) -> Completion {
 	}
 }
 
-const DEBIT: Duration = Duration::from_secs(3);
-
 #[tokio::test(start_paused = true)]
 async fn a_complete_download_settles_after_a_storage_stall() {
 	let observed = Observed::start();

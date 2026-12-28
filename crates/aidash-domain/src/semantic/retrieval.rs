@@ -71,20 +71,3 @@ pub fn provenance(source: &Value) -> Value {
 		source.clone()
 	}
 }
-
-#[cfg(test)]
-mod tests {
-
-	fn result(unconfirmed: Vec<crate::unconfirmed::Unconfirmed>) -> SearchResult {
-		SearchResult {
-			thread_id: Uuid::from_u128(1),
-			index_revision: 1,
-			model: "embedding".into(),
-			model_version: "1".into(),
-			matches: vec![],
-			estimated_tokens: 0,
-			truncated: false,
-			unconfirmed,
-		}
-	}
-}

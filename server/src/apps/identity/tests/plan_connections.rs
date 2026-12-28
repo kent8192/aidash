@@ -361,13 +361,6 @@ fn parts() -> Parts {
 	Parts::default()
 }
 #[rstest::fixture]
-fn storeless_parts() -> Parts {
-	Parts {
-		postgres: false,
-		..Parts::default()
-	}
-}
-#[rstest::fixture]
 fn disabled_parts() -> Parts {
 	Parts {
 		deployment_forbids: true,

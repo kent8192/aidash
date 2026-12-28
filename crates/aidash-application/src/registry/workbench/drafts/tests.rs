@@ -41,13 +41,6 @@ async fn list(repository: &Repository, page: DraftPage) -> Result<Vec<Draft>> {
 	))
 	.await
 }
-async fn get(repository: &Repository, id: Uuid) -> Result<Draft> {
-	OutsideTx::with_owner(OutsideTx::with_root(
-		|_| {},
-		async |outside| super::get(repository, outside, id).await,
-	))
-	.await
-}
 async fn duplicate(repository: &Repository, id: Uuid, input: RevisionInput) -> Result<Draft> {
 	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
@@ -62,24 +55,10 @@ async fn share(repository: &Repository, id: Uuid, input: ShareInput) -> Result<D
 	))
 	.await
 }
-async fn shares(repository: &Repository, id: Uuid) -> Result<Vec<DraftShare>> {
-	OutsideTx::with_owner(OutsideTx::with_root(
-		|_| {},
-		async |outside| super::shares(repository, outside, id).await,
-	))
-	.await
-}
 async fn transfer(repository: &Repository, id: Uuid, input: TransferInput) -> Result<Draft> {
 	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async |outside| super::transfer(repository, outside, id, input).await,
-	))
-	.await
-}
-async fn archive(repository: &Repository, id: Uuid, input: ArchiveInput) -> Result<Draft> {
-	OutsideTx::with_owner(OutsideTx::with_root(
-		|_| {},
-		async |outside| super::archive(repository, outside, id, input).await,
 	))
 	.await
 }
@@ -92,18 +71,6 @@ async fn pub_register(
 	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async |outside| publication::register(repository, outside, validation, id, input).await,
-	))
-	.await
-}
-async fn pub_validate(
-	repository: &Repository,
-	validation: &crate::registry::DefinitionValidation,
-	id: Uuid,
-	input: RevisionInput,
-) -> Result<aidash_domain::registry::workbench::Validation> {
-	OutsideTx::with_owner(OutsideTx::with_root(
-		|_| {},
-		async |outside| publication::validate(repository, outside, validation, id, input).await,
 	))
 	.await
 }

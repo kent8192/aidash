@@ -1441,22 +1441,6 @@ fn report(label: &str, samples: &mut [Duration]) {
 	);
 }
 
-/// Wall time of the worker steps that executed one model response's calls.
-fn tool_phase(steps: &[Step]) -> (Duration, usize) {
-	let tool_steps = steps
-		.iter()
-		.filter(|step| step.before.phase() == RunPhase::ToolCall)
-		.filter(|step| {
-			let before = step.before.state.tool().unwrap();
-			before.cursor < before.response.tool_calls.len()
-		})
-		.collect::<Vec<_>>();
-	(
-		tool_steps.iter().map(|step| step.elapsed).sum(),
-		tool_steps.len(),
-	)
-}
-
 #[rstest::rstest]
 #[tokio::test]
 async fn tool_parallelism_rollback_refuses_unfinished_runs_pinning_shared_read_tools(

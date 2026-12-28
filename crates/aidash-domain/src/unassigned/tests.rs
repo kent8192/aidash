@@ -16,11 +16,6 @@ fn child(n: u128, status: TaskStatus) -> PendingChild {
 	}
 }
 
-fn started(mut child: PendingChild) -> PendingChild {
-	child.started = true;
-	child
-}
-
 fn after(mut child: PendingChild, dependency: u128) -> PendingChild {
 	child.dependencies.push(id(dependency));
 	child

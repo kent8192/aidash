@@ -22,7 +22,6 @@ enum Fault {
 	Forbidden,
 	Unauthorized,
 	Missing,
-	Storage,
 }
 impl Fault {
 	fn error(self) -> Error {
@@ -30,7 +29,6 @@ impl Fault {
 			Self::Forbidden => Error::ForbiddenBecause(ForbiddenReason::PolicyDenied),
 			Self::Unauthorized => Error::Unauthorized,
 			Self::Missing => Error::NotFound("definition".into()),
-			Self::Storage => Error::Internal("storage failed".into()),
 		}
 	}
 }

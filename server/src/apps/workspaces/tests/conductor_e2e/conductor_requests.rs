@@ -3453,45 +3453,6 @@ async fn pause_run_on_media_route(s: &Scenario, run_id: Uuid) {
 	tx.commit().await.unwrap();
 }
 
-async fn insert_core_operation(s: &Scenario, run_id: Uuid, state: &str) -> Uuid {
-	let op_id = Uuid::new_v4();
-	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	sqlx::query(
-		"INSERT INTO core_operations (id, area_id, run_id, credential_id, tenant, principal, request_key, digest, kind, state, epoch, generation, revision, policy_revision, subjects, input, result) \
-		 VALUES ($1, $2, $3, $4, 'acme', 'agent', $5, 'fixture', 'shell', $6, 1, 1, 1, 1, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb)",
-	)
-	.bind(op_id)
-	.bind(Uuid::new_v4())
-	.bind(run_id)
-	.bind(Uuid::new_v4())
-	.bind(op_id.to_string())
-	.bind(state)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
-	op_id
-}
-
-async fn complete_core_operation(s: &Scenario, op_id: Uuid) {
-	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	let changed = sqlx::query("UPDATE core_operations SET state = 'completed' WHERE id = $1")
-		.bind(op_id)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	assert_eq!(changed.rows_affected(), 1);
-	tx.commit().await.unwrap();
-}
-
 async fn reader_run_for_seat(s: &Scenario, seat: &str) -> Option<Run> {
 	let suffix = format!("/{seat}");
 	for candidate in test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
@@ -3557,16 +3518,6 @@ fn independent_readers(pages: &[u32]) -> (Value, Script) {
 	two_reader_script(
 		"Reviewer passes the compared page to collector",
 		requirements,
-	)
-}
-
-fn image_readers() -> (Value, Script) {
-	two_reader_script(
-		"Reviewer passes the reviewed page to collector",
-		json!([
-			{"kind":"page_image","source":book_source(),"page":1,"participant":"reader"},
-			{"kind":"page_image","source":book_source(),"page":1,"participant":"reviewer"}
-		]),
 	)
 }
 
@@ -6302,109 +6253,6 @@ async fn show_reference_path_pages(
 		.collect();
 	let mut context = current.context.clone();
 	context.record_accepted_page_images(&images);
-	update_run_context(s, run_id, &context).await;
-}
-
-async fn seed_drive_entry(s: &Scenario, path: &str, digest_hex_char: char) -> (String, Uuid) {
-	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	let node: String = sqlx::query_scalar(
-		"SELECT name FROM nodes WHERE tenant = 'acme' AND is_default = true LIMIT 1",
-	)
-	.fetch_one(&mut *tx)
-	.await
-	.unwrap();
-	let existing: Option<(Uuid, i64)> =
-		sqlx::query_as("SELECT id, head FROM drives WHERE tenant = 'acme' AND node = $1 LIMIT 1")
-			.bind(&node)
-			.fetch_optional(&mut *tx)
-			.await
-			.unwrap();
-	let (drive_id, version) = match existing {
-		Some((id, head)) => {
-			let next = head + 1;
-			sqlx::query("UPDATE drives SET closed = false, head = $2 WHERE id = $1")
-				.bind(id)
-				.bind(next)
-				.execute(&mut *tx)
-				.await
-				.unwrap();
-			(id, next)
-		}
-		None => {
-			let id = Uuid::new_v4();
-			sqlx::query(
-				"INSERT INTO drives (id,tenant,node,closed,head) VALUES ($1,'acme',$2,false,1)",
-			)
-			.bind(id)
-			.bind(&node)
-			.execute(&mut *tx)
-			.await
-			.unwrap();
-			(id, 1)
-		}
-	};
-	sqlx::query(
-		"INSERT INTO drive_versions (id,tenant,drive_id,version,author,created_at,change_count) \
-		 VALUES ($1,'acme',$2,$3,'person:owner',clock_timestamp(),1)",
-	)
-	.bind(Uuid::new_v4())
-	.bind(drive_id)
-	.bind(version)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	let digest: String = std::iter::repeat_n(digest_hex_char, 64).collect();
-	sqlx::query(
-		"INSERT INTO core_blobs (tenant,digest,size,storage_generation) VALUES ('acme',$1,4,1) ON CONFLICT DO NOTHING",
-	)
-	.bind(&digest)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	let entry_id = Uuid::new_v4();
-	sqlx::query(
-		"INSERT INTO drive_entries \
-		 (id,tenant,drive_id,path,digest,size,media_type,added_in_version,indexed) \
-		 VALUES ($1,'acme',$2,$3,$4,4,'application/pdf',$5,false)",
-	)
-	.bind(entry_id)
-	.bind(drive_id)
-	.bind(path)
-	.bind(&digest)
-	.bind(version)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
-	(node, entry_id)
-}
-
-async fn show_drive_page(
-	s: &Scenario,
-	run_id: Uuid,
-	node: &str,
-	path: &str,
-	entry_id: Uuid,
-	page: u32,
-	version: &str,
-) {
-	let current = run(s, run_id).await;
-	let mut context = current.context.clone();
-	context.record_accepted_page_images(&[PageImageSelection {
-		visual: None,
-		origin: PageImageOrigin::Drive {
-			node: node.into(),
-			path: path.into(),
-			entry_id,
-		},
-		page_image: format!("png-{path}-{page}-{version}"),
-		page,
-		source_digest: version.into(),
-	}]);
 	update_run_context(s, run_id, &context).await;
 }
 

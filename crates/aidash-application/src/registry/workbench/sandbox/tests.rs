@@ -36,13 +36,6 @@ async fn set_limits(
 	))
 	.await
 }
-async fn sessions(repository: &Repository, id: Uuid) -> Result<Vec<TestSession>> {
-	OutsideTx::with_owner(OutsideTx::with_root(
-		|_| {},
-		async |outside| super::sessions(repository, outside, id).await,
-	))
-	.await
-}
 async fn stop(repository: &Repository, id: Uuid) -> Result<TestSession> {
 	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},

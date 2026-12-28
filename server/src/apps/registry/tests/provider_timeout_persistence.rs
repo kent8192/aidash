@@ -183,17 +183,6 @@ async fn invalid_timeouts_and_unknown_fields_leave_no_registration(
 	);
 }
 
-fn assert_constraint(error: reinhardt::core::exception::Error, constraint: &str) {
-	let database = error.database_error().expect("database constraint error");
-	assert_eq!(
-		database.kind(),
-		DatabaseErrorKind::CheckViolation,
-		"{error}"
-	);
-	assert_eq!(database.code(), Some("23514"), "{error}");
-	assert_eq!(database.constraint(), Some(constraint), "{error}");
-}
-
 /// The model the dashboard's registration form sends (`web/src/forms.tsx`),
 /// without its Provider Credential: this Node has no Secret Store.
 #[fixture]
@@ -263,12 +252,4 @@ async fn projection_measurement_options_round_trip_without_changing_defaults(
 	);
 	assert_eq!(stored["config"], entry["config"]);
 	assert!(stored["config"].get("projection_versions").is_none());
-}
-
-fn agent_on(id: &str, model: &str, version: &str) -> Value {
-	json!({"id":id,"version":"1.0.0","kind":"agent",
-		"name":{"en":"Projection fixture"},"description":{"en":"Persistence test"},
-		"config":{"model":{"id":model,"version":"1.0.0"},
-			"instructions":"Use the pinned projection","bindings":[],"remove_default":[],
-			"projection_version":version}})
 }

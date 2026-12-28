@@ -1344,15 +1344,3 @@ async fn a_client_secret_write_excludes_other_changes_and_needs_the_current_auth
 		"the refused version is destroyed"
 	);
 }
-
-struct AnyKey;
-#[async_trait::async_trait]
-impl aidash_application::provider_credentials::KeyValidator for AnyKey {
-	async fn validate(
-		&self,
-		_: aidash_domain::provider_credentials::Provider,
-		_: &secrecy::SecretString,
-	) -> StoreResult<aidash_application::provider_credentials::Validation> {
-		Ok(aidash_application::provider_credentials::Validation { warnings: vec![] })
-	}
-}

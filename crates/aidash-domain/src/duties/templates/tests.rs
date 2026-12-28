@@ -216,23 +216,3 @@ fn an_update_changes_the_work_and_keeps_the_requesters_choices() {
 	assert_eq!(updated.agent, installed.agent);
 	assert_eq!(updated.trigger, installed.trigger);
 }
-
-fn version(package_id: &str, version: &str) -> crate::marketplace::Version {
-	crate::marketplace::Version {
-		key: format!("{package_id}@{version}"),
-		repository: "aidash://deployment/node".into(),
-		owner_tenant: "acme".into(),
-		package_id: package_id.into(),
-		version: version.into(),
-		kind: KIND.into(),
-		publisher: "alice".into(),
-		source: EntityRef {
-			id: package_id.into(),
-			version: version.into(),
-		},
-		manifest_source: String::new(),
-		digest: String::new(),
-		dependencies: vec![],
-		lineage: Default::default(),
-	}
-}

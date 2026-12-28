@@ -4,19 +4,6 @@
 use super::*;
 use aidash_application::ports::nodes::TierLimits;
 
-/// A Tier that allows one Node, like the Free Tier #242 describes.
-struct OneNode;
-
-#[async_trait::async_trait]
-impl TierLimits for OneNode {
-	async fn nodes(
-		&self,
-		_: &aidash_domain::tenancy::TenantName,
-	) -> aidash_application::Result<Option<u32>> {
-		Ok(Some(1))
-	}
-}
-
 impl Deployment {
 	pub(super) async fn node_tenant(&self, person: &Person, label: &str) -> (String, String) {
 		let (status, created) = self

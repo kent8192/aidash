@@ -579,17 +579,6 @@ async fn comment_only_keepalives_keep_the_stream_alive(
 	assert_eq!(result.unwrap().text, "Done");
 }
 
-/// Keepalives before any output remain live beyond the stall window.
-#[fixture]
-fn pre_output_keepalive_steps() -> Vec<Step> {
-	let mut steps = vec![delta(json!({"role":"assistant","content":""}))];
-	for _ in 0..15 {
-		steps.extend([keepalive(), Step::Sleep(Duration::from_millis(100))]);
-	}
-	steps.extend([delta(json!({"content":"Done"})), finish("stop"), done()]);
-	steps
-}
-
 #[rstest::rstest]
 #[case::after_text(Some(delta(json!({"content":"Hi"}))), false)]
 #[case::after_reasoning(Some(delta(json!({"reasoning":"thinking"}))), false)]

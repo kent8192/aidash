@@ -246,14 +246,6 @@ fn signed_token(pool: &str, uid: &str, name: &str, auth_time: i64, provider: &st
 	header.kid = Some("fixture".into());
 	encode(&header, &json!({"iss":"https://securetoken.google.com/fixture-project","aud":"fixture-project","sub":uid,"iat":now,"exp":now+3600,"auth_time":auth_time,"firebase":{"tenant":pool,"sign_in_provider":provider},"email_verified":true,"email":format!("{uid}@example.test"),"name":name,"deployment_administrator":true}), &EncodingKey::from_rsa_pem(include_bytes!("../../crates/aidash-gcp/src/gcip/signing-test-only.pem")).unwrap()).unwrap()
 }
-/// A token as GCIP issues it after a TOTP challenge: the first factor's provider
-/// plus `sign_in_second_factor`. Aidash never reads these claims as authority.
-fn second_factor_token(pool: &str, uid: &str, name: &str, auth_time: i64) -> String {
-	let now = Utc::now().timestamp();
-	let mut header = Header::new(Algorithm::RS256);
-	header.kid = Some("fixture".into());
-	encode(&header, &json!({"iss":"https://securetoken.google.com/fixture-project","aud":"fixture-project","sub":uid,"iat":now,"exp":now+3600,"auth_time":auth_time,"firebase":{"tenant":pool,"sign_in_provider":"password","sign_in_second_factor":"totp","second_factor_identifier":"enrollment-id"},"email_verified":true,"email":format!("{uid}@example.test"),"name":name,"deployment_administrator":true}), &EncodingKey::from_rsa_pem(include_bytes!("../../crates/aidash-gcp/src/gcip/signing-test-only.pem")).unwrap()).unwrap()
-}
 /// Begin a sign-in through `pool` with an address in a Sign-in Domain routed
 /// to it, or in no Sign-in Domain for the Shared Pool.
 async fn transaction(app: &common::TestApplication, pool: &str) -> (String, String) {

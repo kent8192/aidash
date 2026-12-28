@@ -1307,18 +1307,6 @@ mod tests {
 		}
 	}
 
-	fn tool_record_at(
-		seq: u64,
-		name: &str,
-		arguments: Value,
-		result: Value,
-		at: DateTime<Utc>,
-	) -> JournalRecord {
-		let mut record = tool_record(seq, name, arguments, result);
-		record.created_at = Some(at);
-		record
-	}
-
 	fn assistant_record(seq: u64, text: &str) -> JournalRecord {
 		JournalRecord {
 			seq,

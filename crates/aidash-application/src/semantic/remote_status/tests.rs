@@ -7,7 +7,7 @@ use aidash_domain::{
 	policy::Resource,
 	registry::EntityRef,
 	semantic::{
-		remote::{Provider, journal::Record, status::Allowance},
+		remote::{Provider, status::Allowance},
 		results::SearchResult,
 	},
 };
@@ -15,7 +15,6 @@ use async_trait::async_trait;
 use chrono::DateTime;
 use rstest::{fixture, rstest};
 use serde_json::json;
-use std::sync::atomic::Ordering;
 
 fn owner(node: &str, tenant: &str, id: u128) -> Ancestor {
 	Ancestor {

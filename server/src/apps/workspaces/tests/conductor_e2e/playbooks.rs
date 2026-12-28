@@ -882,11 +882,6 @@ async fn an_adapted_playbook_arrives_in_an_envelope_and_a_departure_needs_a_reas
 	);
 }
 
-struct SavedTeamAccess<'a> {
-	app: &'a common::TestApplication,
-	token: &'a str,
-}
-
 /// Wait for the handoff to finish so replacing the seat cannot strand work.
 async fn request_writer(scenario: &Scenario, mut team: Value) -> Value {
 	// Only a planned Task can return a named result. This is the Thread's own team.

@@ -3545,31 +3545,6 @@ mod tests {
 		assert_eq!(deleted.rows_affected, 1);
 	}
 
-	/// `run` has the text of one result as an input, and `author` is its producer.
-	async fn assert_resent(
-		tx: &mut dyn TransactionExecutor,
-		run: Uuid,
-		message: Uuid,
-		author: Uuid,
-		result: Uuid,
-		text: &str,
-	) {
-		let content: String = native::query_scalar(
-			&Query::select()
-				.column("content")
-				.from(Alias::new("run_inputs"))
-				.and_where(Expr::col("run_id").eq(Expr::value(run)))
-				.and_where(Expr::col("message_id").eq(Expr::value(message)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(&mut *tx)
-		.await
-		.unwrap();
-		assert_eq!(content, referenced(result, text).render());
-		let (_, publication, _) = Message::published(tx, message).await.unwrap().unwrap();
-		assert_eq!(publication.producer, Some(author));
-	}
-
 	/// Deliver through the real ledger before the Collector places the result on hold.
 	async fn held_result(fx: &OutboxFixture) -> (Saved, Uuid, Uuid, Uuid) {
 		use aidash_domain::topology::work_queue::delivery::{Action, Decision, Reason};

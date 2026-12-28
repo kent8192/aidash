@@ -111,17 +111,6 @@ impl FakeStore {
 				},
 			);
 	}
-	fn disable_version(&self, resource: &str, version: &str) {
-		if let Some(entry) = self
-			.versions
-			.lock()
-			.unwrap()
-			.get_mut(resource)
-			.and_then(|versions| versions.get_mut(&format!("{resource}/versions/{version}")))
-		{
-			entry.enabled = false;
-		}
-	}
 	fn reads(&self) -> usize {
 		self.reads.load(Ordering::SeqCst)
 	}

@@ -29,14 +29,14 @@ mod world;
 
 use super::{ActiveGateInput, QueueAdmissionInput, evaluate_queue_admission};
 use crate::settlement::{
-	ConsumerReceipt, DispatchRole, GateOperatorKind, PilotGateConfig, PilotInterventionReason,
+	ConsumerReceipt, DispatchRole, PilotGateConfig, PilotInterventionReason,
 	PilotVerificationOutcome, QueueAdmissionDecision, QueueConditions,
 };
 use proptest::{prelude::*, strategy::Union, test_runner::Config};
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
-use queue::{End, Phase};
+use queue::End;
 use reference::{DEADLINE, Exit, Finding, Reference, Setup, Step};
-use view::{Check, ItemView, Verdict, View, ensure};
+use view::{Check, Verdict, View, ensure};
 use world::{Ending, World, at, drain, endpoints, item_id, queue_id};
 
 /// The gate and the reference model see the same, and what they see is sound.
@@ -247,25 +247,6 @@ fn conclude(finding: Finding) -> Step {
 	Step::Conclude { side: 0, finding }
 }
 
-fn person(exit: Exit) -> Step {
-	Step::Operate {
-		side: 0,
-		by: GateOperatorKind::Person,
-		authority: true,
-		fresh: true,
-		exit,
-	}
-}
-
-/// The defaults of production on one slot.
-const PRODUCTION: Setup = Setup {
-	threshold: 10,
-	max_repairs: 3,
-	breaker_threshold: 5,
-	slots: 1,
-	max_items: 948,
-};
-
 const SMALL: Setup = Setup {
 	threshold: 1,
 	max_repairs: 2,
@@ -279,41 +260,6 @@ fn started(setup: Setup, waves: &[usize]) -> Rig {
 	rig.accept([Step::Activate { side: 0 }]);
 	rig.accept(waves.iter().map(|&items| Step::Wave { side: 0, items }));
 	rig
-}
-
-fn waiting(verdict: Verdict) -> ItemView {
-	ItemView {
-		phase: Phase::Waiting,
-		input_tainted: false,
-		verdict,
-	}
-}
-
-/// Three items over a threshold of one, with item 0 as the running sample.
-fn sound_view() -> View {
-	View {
-		active: true,
-		closed: false,
-		held: false,
-		threshold: 1,
-		items: vec![
-			ItemView {
-				phase: Phase::Running,
-				input_tainted: false,
-				verdict: Verdict::NotWaiting,
-			},
-			waiting(Verdict::AwaitPilot),
-			waiting(Verdict::AwaitPilot),
-		],
-		sample: Some(0),
-		verifier: None,
-		checking: false,
-		cleared: false,
-		repair_attempts_used: 0,
-		check_sequence: 0,
-		window: None,
-		pick: None,
-	}
 }
 
 /// Two queues with the same name in different Root Threads: the check and the

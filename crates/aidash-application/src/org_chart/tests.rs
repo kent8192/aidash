@@ -19,8 +19,6 @@ struct Fixture {
 	rows: Rows,
 	flow_root: Uuid,
 	creating_task: Uuid,
-	/// The Thread bob's Duty works in.
-	bobs_thread: Uuid,
 }
 
 /// Two Nodes: `research`, which alice's chain created, with a Duty of alice and
@@ -94,7 +92,6 @@ fn fixture() -> Fixture {
 		rows,
 		flow_root,
 		creating_task,
-		bobs_thread,
 	}
 }
 

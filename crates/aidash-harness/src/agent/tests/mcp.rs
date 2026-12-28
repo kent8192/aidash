@@ -20,7 +20,6 @@ enum Reply {
 	Sample,
 	LiveThenModern,
 	InvalidInput,
-	Refused,
 	Outage,
 }
 
@@ -86,7 +85,6 @@ impl ExecutionTool for Remote {
 		inputs: Option<Arc<dyn PluginInputs>>,
 	) -> Result<ToolRound> {
 		match self.0 {
-			Reply::Refused => Err(Error::Refused("the plugin tool refused the call".into())),
 			Reply::Outage => Err(Error::Port(Box::new(
 				aidash_application::recovery::DependencyWait {
 					service: "MCP endpoint".into(),

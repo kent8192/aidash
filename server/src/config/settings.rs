@@ -554,42 +554,6 @@ mod tests {
 		assert!(scoped.has_path(&["dashboard", "oidc"]));
 	}
 
-	#[rstest::fixture]
-	fn profile_files(temp_dir: tempfile::TempDir) -> tempfile::TempDir {
-		let directory = temp_dir;
-		let source = include_str!("../../settings/base.example.toml").replace(
-			"[core]\n",
-			"[core]\nsecret_key = \"isolated-settings-test-secret-0123456789\"\n",
-		);
-		std::fs::write(directory.path().join("base.toml"), source).unwrap();
-		std::fs::write(
-			directory.path().join("local.toml"),
-			"[core]\ndebug = true\n[deployment]\nworker_count = 2\n",
-		)
-		.unwrap();
-		std::fs::write(
-			directory.path().join("development.toml"),
-			"[deployment]\nworker_count = 9\n",
-		)
-		.unwrap();
-		directory
-	}
-
-	#[rstest::fixture]
-	fn oidc_files(temp_dir: tempfile::TempDir) -> tempfile::TempDir {
-		let directory = temp_dir;
-		std::fs::write(
-			directory.path().join("base.toml"),
-			concat!(
-				"[dashboard.oidc]\n",
-				"client_id = 'configured-client'\n",
-				"client_secret = '${AIDASH_UNSELECTED_OIDC_REGRESSION_SECRET}'\n",
-			),
-		)
-		.unwrap();
-		directory
-	}
-
 	#[rstest::rstest]
 	fn cache_salt_keys_load_from_interpolated_toml() {
 		// Arrange: the documented example plus one interpolated Cache Salt Key.

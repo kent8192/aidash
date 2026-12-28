@@ -3,10 +3,7 @@ use crate::ports::registry::*;
 use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	model::ModelConfig,
-	registry::{
-		AgentConfig,
-		rules::{digest, overlay_config},
-	},
+	registry::rules::{digest, overlay_config},
 };
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -693,24 +690,6 @@ fn run_media_routes_follow_current_evidence_and_model_modalities() {
 
 fn entry() -> Entry {
 	serde_json::from_value(json!({"id":"research","version":"1.0.0","kind":"skill","name":{"en":"Research","ja":"調査"},"description":{"en":"Research"},"capabilities":["web.search"],"languages":["ja","en"],"config":{"instructions":"Research carefully"}})).unwrap()
-}
-#[rstest::fixture]
-fn behavior_config(
-	#[default(None)] creation: Option<bool>,
-	#[default(None)] delegation: Option<bool>,
-) -> AgentConfig {
-	{
-		let mut entry = crate::test_support::agent("fixture");
-		let mut removed = vec![];
-		if creation == Some(false) {
-			removed.push("task_create");
-		}
-		if delegation == Some(false) {
-			removed.push("task_delegate");
-		}
-		entry.config["remove_default"] = json!(removed);
-		serde_json::from_value(entry.config).unwrap()
-	}
 }
 #[rstest::rstest]
 fn conjunctive_search_and_localization() {

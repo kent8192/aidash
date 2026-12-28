@@ -1062,9 +1062,7 @@ impl KeyMaterialReader for FakeStore {
 enum RefreshMode {
 	Ok,
 	Terminal,
-	Unavailable,
 	Ambiguous,
-	WithoutPlanScope,
 }
 struct Calls {
 	exchanges: usize,
@@ -1161,21 +1159,12 @@ impl Authorization for FakeAuthorization {
 				&format!("refresh-r{n}"),
 				None,
 			)),
-			RefreshMode::WithoutPlanScope => Ok(issued(
-				"access-x",
-				"refresh-x",
-				Some("openid offline_access"),
-			)),
 			RefreshMode::Terminal => Err(RefreshFailure::Terminal),
 			RefreshMode::Ambiguous => Err(RefreshFailure::Ambiguous(Error::upstream(
 				crate::upstream::Service::OAuth,
 				"refresh token",
 				"lost refresh response",
 			))),
-			RefreshMode::Unavailable => Err(RefreshFailure::Unavailable(Error::ProviderRejected {
-				status: 503,
-				reason: "unavailable".into(),
-			})),
 		}
 	}
 	async fn revoke(&self, _: &str, refresh_token: &SecretString) -> Result<()> {

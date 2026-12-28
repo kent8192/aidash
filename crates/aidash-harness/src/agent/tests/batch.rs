@@ -2704,11 +2704,6 @@ async fn a_noted_refusal_pauses_naming_the_check_and_refuses_the_invocation() {
 	assert_eq!(bench.status(&key(&run, 0)).0, "REFUSED");
 }
 
-/// The fields of every event logged since `capture_logs` first ran. The subscriber is global
-/// because a thread-local one misses events when parallel tests register the same call site first:
-/// tracing then caches it as disabled for threads that set their own subscriber later.
-static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
 #[tokio::test]
 async fn resuming_a_refused_invocation_runs_the_call_again() {
 	let lab = Lab::new(|_, call| {

@@ -91,9 +91,6 @@ fn every_kind(rig: &Rig) -> Vec<u8> {
 	finish(out)
 }
 
-/// The bytes [`every_kind`] restores, its hardlinked file counted once.
-const EVERY_KIND_BYTES: i64 = 5 + 3 + 7 + 4;
-
 /// The eligible files [`every_kind`] leaves over [`seeded`].
 fn eligible(rig: &Rig) -> Files {
 	let dir = home(rig);

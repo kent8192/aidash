@@ -380,28 +380,6 @@ impl Scope {
 		error
 	}
 }
-async fn lease(
-	repository: &dyn HomeGenerationRepository,
-	source: &str,
-	id: Uuid,
-	exclusive: bool,
-) -> Result<Intent> {
-	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			with_lease(
-				outside,
-				repository,
-				source,
-				id,
-				exclusive,
-				|_, intent, _| Box::pin(async move { Ok(intent.clone()) }),
-			)
-			.await
-		},
-	))
-	.await
-}
 async fn request(
 	repository: &dyn HomeGenerationRepository,
 	task_id: Uuid,

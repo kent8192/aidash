@@ -76,19 +76,6 @@ mod tests {
 	use reinhardt::{Request, Response};
 	use std::sync::Arc;
 
-	struct NoRunnerReply;
-
-	#[async_trait::async_trait]
-	impl Handler for NoRunnerReply {
-		async fn handle(&self, _request: Request) -> ViewResult<Response> {
-			let error = aidash_application::Error::Port(Box::new(RunnerTimeout {
-				route: "/v2/previews/start".into(),
-				seconds: 75,
-			}));
-			Ok(crate::Error::from(error).http_response())
-		}
-	}
-
 	struct RefusedCall;
 
 	#[async_trait::async_trait]

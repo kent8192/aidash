@@ -209,9 +209,6 @@ impl SecretFixture {
 	async fn without_origin_override() -> Self {
 		Self::build(|_| {}, Some(None)).await
 	}
-	async fn with_dead_origin() -> Self {
-		Self::build(|_| {}, Some(Some("http://127.0.0.1:1".into()))).await
-	}
 	async fn build(
 		configure: impl FnOnce(&mut TenantSecretConfig),
 		origin: Option<Option<String>>,

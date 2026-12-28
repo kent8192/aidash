@@ -1737,10 +1737,6 @@ async fn deleting_the_delegated_node_hides_nothing_the_home_decides(
 	world.close().await;
 }
 
-async fn world_post(world: &World, path: &str, body: Value) -> (u16, Value) {
-	common::post(&world.app, &world.token, path, body).await
-}
-
 /// #751 made the Node a reader asked run inside the reader's shared hold of the
 /// distribution lock without requesting it again (decision 13). Since #769 the
 /// read takes no catalog admission, so a writer holding that lock does not hold

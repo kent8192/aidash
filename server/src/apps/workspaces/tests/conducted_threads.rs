@@ -1110,25 +1110,6 @@ async fn fail_and_idle(app: &EndpointFixture, thread: uuid::Uuid, days: i32) {
 	idle_for(app, thread, days).await;
 }
 
-/// An unanswered question bound to a Run that is no longer waiting for it and
-/// that names no participant: nobody can resume the Run to answer it.
-async fn orphaned_question(app: &EndpointFixture, thread: uuid::Uuid, run: uuid::Uuid) {
-	let pool = app.runtime.store.pool.fixture_driver();
-	let mut tx = begin_fixture_deployment(pool).await.unwrap();
-	sqlx::query(
-		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key)
-         SELECT $1, tenant, id, $2, 'QUESTION', 'Which edition?', $3 FROM threads WHERE id = $4",
-	)
-	.bind(uuid::Uuid::new_v4())
-	.bind(run)
-	.bind(uuid::Uuid::new_v4().to_string())
-	.bind(thread)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
-}
-
 /// Claim a Task through the fixture Agent, returning the owner it was claimed
 /// for. A Run now exists for it.
 async fn claim_task(app: &EndpointFixture, task: &aidash_server::domain::Task) -> String {

@@ -20,16 +20,6 @@ enum Mode {
 	Modern,
 	Callbacks,
 	UnsupportedRevision,
-	/// Every page lists one tool and offers another page.
-	Endless {
-		schema_bytes: usize,
-	},
-	/// `initialize` answers with a JSON-RPC error.
-	RejectInitialize,
-	/// `initialize` answers with HTTP 500.
-	BreakInitialize,
-	/// `tools/list` answers with something that is not MCP.
-	GarbageList,
 	/// `tools/call` fails after the server received it.
 	BreakCall,
 	RateCall,
@@ -136,17 +126,6 @@ impl Fake {
 	}
 
 	fn page(&self, cursor: &Value) -> Value {
-		let mode = *self.mode.lock().unwrap();
-		if let Mode::Endless { schema_bytes } = mode {
-			let n: usize = cursor.as_str().map_or(0, |cursor| cursor.parse().unwrap());
-			return json!({
-				"tools": [{
-					"name": format!("tool{n}"),
-					"inputSchema": {"type": "object", "description": "x".repeat(schema_bytes)}
-				}],
-				"nextCursor": (n + 1).to_string()
-			});
-		}
 		let tools = self.tools.lock().unwrap().clone();
 		if cursor.is_null() {
 			json!({"tools": tools[..1], "nextCursor": "second"})
@@ -156,25 +135,14 @@ impl Fake {
 	}
 
 	fn initialize(&self, id: Value, body: &Value) -> Response {
-		match *self.mode.lock().unwrap() {
-			Mode::RejectInitialize => Json(json!({
-				"jsonrpc": "2.0",
-				"id": id,
-				"error": {"code": -32603, "message": "initialize refused"}
-			}))
-			.into_response(),
-			Mode::BreakInitialize => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-			_ => {
-				let session = format!("s{}", self.issued.fetch_add(1, SeqCst) + 1);
-				self.live.lock().unwrap().insert(session.clone());
-				let result = json!({
-					"protocolVersion": body["params"]["protocolVersion"],
-					"capabilities": {"tools": {}},
-					"serverInfo": {"name": "fake", "version": "1.0.0"}
-				});
-				([("mcp-session-id", session)], reply(id, result)).into_response()
-			}
-		}
+		let session = format!("s{}", self.issued.fetch_add(1, SeqCst) + 1);
+		self.live.lock().unwrap().insert(session.clone());
+		let result = json!({
+			"protocolVersion": body["params"]["protocolVersion"],
+			"capabilities": {"tools": {}},
+			"serverInfo": {"name": "fake", "version": "1.0.0"}
+		});
+		([("mcp-session-id", session)], reply(id, result)).into_response()
 	}
 }
 
@@ -294,9 +262,6 @@ async fn rpc(
 	}
 
 	match method.as_str() {
-		"tools/list" if matches!(*fake.mode.lock().unwrap(), Mode::GarbageList) => {
-			([("content-type", "text/plain")], "not MCP").into_response()
-		}
 		"tools/list" => reply(id, fake.page(&body["params"]["cursor"])),
 		"tools/call" if matches!(*fake.mode.lock().unwrap(), Mode::BreakCall) => {
 			StatusCode::INTERNAL_SERVER_ERROR.into_response()

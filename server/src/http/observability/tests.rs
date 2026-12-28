@@ -98,15 +98,3 @@ async fn pending_owns_unpolled_and_completed_stream_lifetimes() {
 	drop(response);
 	pending(&handle, 0);
 }
-
-#[derive(Clone)]
-struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-impl Write for LogBuffer {
-	fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-		self.0.lock().unwrap().extend_from_slice(bytes);
-		Ok(bytes.len())
-	}
-	fn flush(&mut self) -> std::io::Result<()> {
-		Ok(())
-	}
-}

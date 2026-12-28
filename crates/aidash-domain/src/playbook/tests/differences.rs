@@ -55,21 +55,6 @@ fn declared(keys: &[&str]) -> BTreeSet<String> {
 	keys.iter().map(|key| (*key).to_owned()).collect()
 }
 
-fn agent<'a>(active: &'a mut ActivePlan, task: &str, id: &str) -> &'a mut Participant {
-	active
-		.entries
-		.get_mut(task)
-		.expect("the plan Task")
-		.task
-		.topology
-		.as_mut()
-		.expect("the Task's team")
-		.participants
-		.iter_mut()
-		.find(|participant| participant.id() == id)
-		.expect("the participant")
-}
-
 #[test]
 fn a_plan_task_that_no_playbook_task_names_is_added() {
 	let playbook = decode(&full_playbook());

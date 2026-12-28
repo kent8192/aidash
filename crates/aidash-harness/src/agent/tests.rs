@@ -266,7 +266,6 @@ struct State {
 	human_media_pending: bool,
 	media_resolver: Option<media::Resolver>,
 	refresh_media: Option<media::Resolver>,
-	scratch: Option<media::Scratch>,
 	prompt_cache: Option<PromptCache>,
 	prompt_cache_ttl: Option<PromptCacheTtl>,
 	/// The caching decision each provider request was witnessed with.
@@ -1716,17 +1715,13 @@ impl ExecutionAuthority for Backend {
 	}
 	async fn model_media(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		_outside: &mut aidash_application::OutsideTx,
 		request: MediaRequest<'_>,
 	) -> Result<Vec<ContentPart>> {
 		if let Some(after) = self.0.refresh_media
 			&& !self.0.requests.lock().unwrap().is_empty()
 		{
 			return after(request.selections());
-		}
-		if let Some(mut scratch) = self.0.scratch {
-			return aidash_application::execution::media::selected(outside, &mut scratch, request)
-				.await;
 		}
 		self.0
 			.media_resolver
@@ -2792,7 +2787,6 @@ fn fixture() -> Fixture {
 		human_media_pending: false,
 		media_resolver: None,
 		refresh_media: None,
-		scratch: None,
 		prompt_cache: None,
 		prompt_cache_ttl: None,
 		cache_decisions: Mutex::new(vec![]),

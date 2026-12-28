@@ -35,13 +35,6 @@ async fn get(repository: &Repository, id: Uuid) -> Result<Incident> {
 	))
 	.await
 }
-async fn events(repository: &Repository, id: Uuid) -> Result<Vec<IncidentEvent>> {
-	OutsideTx::with_owner(OutsideTx::with_root(
-		|_| {},
-		async |outside| super::events(repository, outside, id).await,
-	))
-	.await
-}
 async fn update(repository: &Repository, id: Uuid, input: UpdateIncident) -> Result<Incident> {
 	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},

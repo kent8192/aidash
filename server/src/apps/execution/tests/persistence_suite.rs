@@ -63,16 +63,6 @@ struct NullableIdentity {
 	disabled_at: Option<DateTime<Utc>>,
 }
 
-#[fixture]
-fn nullable_identity() -> NullableIdentity {
-	NullableIdentity::build()
-		.issuer("fixture")
-		.subject("alice")
-		.last_valid_at(None)
-		.disabled_at(None)
-		.finish()
-}
-
 #[path = "database_area_queue.rs"]
 mod area_queue;
 #[path = "database_leases.rs"]

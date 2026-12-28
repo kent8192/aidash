@@ -178,20 +178,6 @@ async fn a_duty_script_retries_only_completion_after_child_intervention(mut fixt
 	assert_eq!(poll.invocations(), 1);
 }
 
-/// The input the bound `code_interpreter` accepts, as the server's `Python`
-/// contract reads it: `code` is required and any other field is refused.
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-#[allow(dead_code)]
-struct PythonInput {
-	idempotency_key: Uuid,
-	code: String,
-	expected_revision: i64,
-	expected_session_id: Option<Uuid>,
-	timeout_seconds: Option<u64>,
-	wait_seconds: Option<u64>,
-}
-
 /// A script Run part way through its calls whose script went with its Duty
 /// fails rather than run the rest as a model's calls, whether its Task still
 /// shows it was a script Task or not (#1011).

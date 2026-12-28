@@ -375,14 +375,6 @@ async fn without_a_build_sign_in_an_org_query_does_not_open_a_second_login_budge
 	drop(app);
 	common::cleanup(federation, &url, &schema).await;
 }
-struct MalformedJson;
-
-#[async_trait::async_trait]
-impl reinhardt::Handler for MalformedJson {
-	async fn handle(&self, _request: reinhardt::Request) -> reinhardt::Result<reinhardt::Response> {
-		Ok(reinhardt::Response::ok().with_body(b"not JSON".to_vec()))
-	}
-}
 
 #[rstest::fixture]
 fn discovery_settings() -> Settings {
@@ -417,10 +409,6 @@ fn stream_settings() -> Settings {
 		..Default::default()
 	}
 }
-#[rstest::fixture]
-fn broken_routes() -> common::RouterTransform {
-	Arc::new(|router| router.handler("/broken", MalformedJson))
-}
 
 #[derive(Clone)]
 struct ProtectionSettings {
@@ -439,21 +427,4 @@ fn protection_settings(
 		_actor_settings,
 		_stream_settings,
 	}
-}
-
-#[rstest::fixture]
-fn malformed_json_router() -> reinhardt::ServerRouter {
-	reinhardt::ServerRouter::new().handler("/broken", MalformedJson)
-}
-
-#[rstest::fixture]
-async fn malformed_json_server(
-	malformed_json_router: reinhardt::ServerRouter,
-) -> (
-	reinhardt::test::fixtures::server::TestServerGuard,
-	reinhardt::test::APIClient,
-) {
-	let server = reinhardt::test::fixtures::server::test_server_guard(malformed_json_router).await;
-	let client = reinhardt::test::fixtures::api_client_from_url(&server.url);
-	(server, client)
 }

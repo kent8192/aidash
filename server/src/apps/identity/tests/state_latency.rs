@@ -23,10 +23,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const THREADS: i64 = 665;
 const RUNS: i64 = 670;
-const WARM_UP: usize = 5;
-const TIMED: usize = 30;
 
 // Group object keys across Runs (and, recursively, their array elements). The
 // byte counts are value-only compact JSON, so children exclude keys and framing.
@@ -79,25 +76,6 @@ fn breakdown(path: &str, values: &[&Value], depth: usize) {
 			breakdown(&format!("{path}.{key}"), &items, depth + 1);
 		}
 	}
-}
-
-fn report_runs(state: &Value) {
-	let runs = state["runs"].as_array().expect("runs array");
-	assert_eq!(runs.len(), 50);
-	let mut sizes: Vec<_> = runs
-		.iter()
-		.map(|run| (serde_json::to_vec(run).unwrap().len(), run))
-		.collect();
-	sizes.sort_by_key(|(bytes, _)| *bytes);
-	let median = (sizes[24].0 + sizes[25].0) as f64 / 2.0;
-	println!(
-		"RUN_SIZES n={} min={} median={median} max={}",
-		sizes.len(),
-		sizes[0].0,
-		sizes[49].0
-	);
-	breakdown("runs", &runs.iter().collect::<Vec<_>>(), 0);
-	breakdown("largest_run", &[sizes[49].1], 0);
 }
 
 fn percentile(sorted: &[Duration], p: f64) -> Duration {

@@ -1,10 +1,6 @@
 use super::*;
 use serde_json::json;
 
-fn model() -> Entry {
-	serde_json::from_value(json!({"id":"example","version":"1.0.0","kind":"model","name":{},"description":{},"config":{"provider":"p","model_id":"m","endpoint":"https://example.com/v1","context_window":100,"provider_max_output_tokens": 1024,"modalities":[],"cost":{}}})).unwrap()
-}
-
 fn entry(kind: &str, config: serde_json::Value) -> Entry {
 	serde_json::from_value(
 		json!({"id":"example","version":"1.0.0","kind":kind,"name":{},"description":{},"config":config}),

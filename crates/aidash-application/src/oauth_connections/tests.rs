@@ -37,9 +37,6 @@ struct Repo {
 	lose_answer: Arc<AtomicBool>,
 	/// Reads of the connections to answer before one fails.
 	opens_before_failure: StdMutex<Option<usize>>,
-	/// A registration whose transaction ends only while the next caller waits
-	/// for the registration lock.
-	ending_registration: StdMutex<Option<DynamicClient>>,
 	unsettled_registrations: AtomicBool,
 	/// Another call commits a refresh just before the next claim.
 	overtake_claim: AtomicBool,
@@ -48,8 +45,6 @@ struct Repo {
 enum Registration {
 	Unanswered,
 	Refused,
-	/// Its commit is still under way when the caller gives up.
-	Ending,
 }
 
 #[async_trait]
@@ -457,18 +452,8 @@ impl Repository for Repo {
 	}
 	async fn cache_client(&self, c: &DynamicClient) -> Result<DynamicClient> {
 		let failing = self.failing_registrations.lock().unwrap().pop();
-		match failing {
-			Some(Registration::Refused) => {
-				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
-			}
-			Some(Registration::Ending) => {
-				self.ending_registration
-					.lock()
-					.unwrap()
-					.get_or_insert_with(|| c.clone());
-				return Err(unavailable());
-			}
-			_ => {}
+		if let Some(Registration::Refused) = failing {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		let mut clients = self.clients.lock().unwrap();
 		let stored = clients.iter().find(|row| {
@@ -486,9 +471,6 @@ impl Repository for Repo {
 	async fn settled_client(&self, c: &DynamicClient) -> Result<Option<DynamicClient>> {
 		if self.unsettled_registrations.load(Ordering::SeqCst) {
 			return Err(unavailable());
-		}
-		if let Some(ending) = self.ending_registration.lock().unwrap().take() {
-			self.clients.lock().unwrap().push(ending);
 		}
 		self.dynamic_client(&c.tenant, &c.issuer, &c.redirect_uri)
 			.await
@@ -519,44 +501,6 @@ type SecretVersions = BTreeMap<String, String>;
 type SecretResources = BTreeMap<String, (String, SecretVersions)>;
 #[derive(Default)]
 struct Secrets(StdMutex<SecretResources>, AtomicUsize, AtomicBool);
-/// A pre-Connection Store retains its existing operations and inherits the
-/// port's refusal for the new namespace.
-struct LegacyStore(Arc<Secrets>);
-#[async_trait]
-impl Store for LegacyStore {
-	fn resource(&self, id: Uuid) -> String {
-		self.0.resource(id)
-	}
-	async fn create(&self, outside: &mut crate::OutsideTx, t: &str, id: Uuid) -> Result<()> {
-		self.0.create(outside, t, id).await
-	}
-	async fn add_version(
-		&self,
-		outside: &mut crate::OutsideTx,
-		t: &str,
-		r: &str,
-		k: &SecretString,
-	) -> Result<String> {
-		self.0.add_version(outside, t, r, k).await
-	}
-	async fn versions(
-		&self,
-		outside: &mut crate::OutsideTx,
-		t: &str,
-		r: &str,
-	) -> Result<Vec<String>> {
-		self.0.versions(outside, t, r).await
-	}
-	async fn disable(&self, outside: &mut crate::OutsideTx, t: &str, v: &str) -> Result<()> {
-		self.0.disable(outside, t, v).await
-	}
-	async fn destroy(&self, outside: &mut crate::OutsideTx, t: &str, v: &str) -> Result<()> {
-		self.0.destroy(outside, t, v).await
-	}
-	async fn delete(&self, outside: &mut crate::OutsideTx, t: &str, r: &str) -> Result<()> {
-		self.0.delete(outside, t, r).await
-	}
-}
 #[async_trait]
 impl Store for Secrets {
 	fn resource(&self, id: Uuid) -> String {

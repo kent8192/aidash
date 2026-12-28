@@ -367,27 +367,6 @@ impl Script<'_> {
 		.await
 	}
 
-	/// Reads all Tasks of the Tenant in pages of `limit`, at most `pages` of them.
-	async fn read_everything(&self, limit: usize, pages: usize) -> Value {
-		let mut answer = Value::Null;
-		for page in 0..pages {
-			answer = self
-				.ask(
-					"query($limit: Int!, $offset: Int!) { \
-					 tasks(coverage: COMPLETE, limit: $limit, offset: $offset) { total items { id } } }",
-					json!({"limit": limit, "offset": page * limit}),
-				)
-				.await;
-			let Some(total) = answer["data"]["tasks"]["total"].as_u64() else {
-				return answer;
-			};
-			if (page + 1) * limit >= usize::try_from(total).unwrap() {
-				break;
-			}
-		}
-		answer
-	}
-
 	/// The outputs that go through now, of all the ways out there are.
 	async fn outputs(&self) -> Vec<&'static str> {
 		let world = self.world;

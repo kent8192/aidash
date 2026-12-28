@@ -138,57 +138,6 @@ async fn github_mock_response(
 		.unwrap()
 }
 
-#[rstest::fixture]
-fn skills_sh_snapshot() -> (&'static str, SkillsShSnapshot) {
-	(
-		"https://skills.sh/vercel-labs/skills/find-skills",
-		SkillsShSnapshot {
-			files: vec![
-				SkillsShFile {
-					path: "SKILL.md".into(),
-					contents:
-						"---\nname: find-skills\ndescription: Find reusable skills\n---\nBody"
-							.into(),
-				},
-				SkillsShFile {
-					path: "references/catalog.md".into(),
-					contents: "Catalog fixture".into(),
-				},
-			],
-		},
-	)
-}
-
-#[rstest::fixture]
-fn github_skill_tree() -> Tree {
-	Tree {
-		truncated: false,
-		tree: vec![
-			TreeEntry {
-				path: "skills/.curated/aspnet-core/SKILL.md".into(),
-				kind: "blob".into(),
-				sha: "skill".into(),
-				mode: None,
-				size: None,
-			},
-			TreeEntry {
-				path: "skills/.curated/aspnet-core/references/stack-selection.md".into(),
-				kind: "blob".into(),
-				sha: "reference".into(),
-				mode: None,
-				size: None,
-			},
-			TreeEntry {
-				path: "skills/.curated/aspnet-core/assets/icon.png".into(),
-				kind: "blob".into(),
-				sha: "binary".into(),
-				mode: None,
-				size: None,
-			},
-		],
-	}
-}
-
 #[rstest::rstest]
 #[tokio::test]
 async fn github_import_fetches_commits_tree_files_and_enforces_total_size(

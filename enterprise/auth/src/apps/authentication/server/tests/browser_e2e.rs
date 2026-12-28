@@ -51,21 +51,6 @@ export async function createClient() {{
 fn assets() -> PathBuf {
 	PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dist")
 }
-async fn product_fixture() -> Fixture {
-	assert!(
-		assets().join("index.html").is_file(),
-		"build Auth and Marketplace Pages first"
-	);
-	fixture(|auth| {
-		Arc::make_mut(&mut auth.config).assets_dir = Some(assets());
-		auth.verifier = Arc::new(aidash_gcp::gcip::TokenVerifier {
-			project: "fixture-project".into(),
-			keys: Arc::new(upstream_flow::FixtureKeys),
-		});
-		auth.upstream = Arc::new(upstream_flow::EnabledSource);
-	})
-	.await
-}
 async fn text(browser: &BrowserClient, selector: &str, expected: &str) {
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
 	loop {
@@ -112,23 +97,4 @@ async fn password(browser: &BrowserClient, email: &str) {
 		.click("form button[type=submit]:not([disabled])")
 		.await
 		.unwrap();
-}
-async fn no_product_tokens(browser: &BrowserClient) {
-	let visible = browser
-		.execute_js(
-			"return {local: {...localStorage}, session: {...sessionStorage}, cookie:document.cookie}",
-			vec![],
-		)
-		.await
-		.unwrap()
-		.to_string();
-	assert!(
-		!visible.contains("access_token")
-			&& !visible.contains("refresh_token")
-			&& !visible.contains("id_token")
-	);
-	assert!(
-		!visible.contains("marketplace-session=") && !visible.contains("aidash-auth="),
-		"opaque session cookies must remain HttpOnly"
-	);
 }

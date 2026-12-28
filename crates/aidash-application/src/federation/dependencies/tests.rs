@@ -21,7 +21,6 @@ enum Fault {
 	Unauthorized,
 	Missing,
 	Semantic,
-	Database,
 }
 impl Fault {
 	fn error(self) -> Error {
@@ -30,13 +29,9 @@ impl Fault {
 			Self::Unauthorized => Error::Unauthorized,
 			Self::Missing => Error::NotFound("admission".into()),
 			Self::Semantic => Error::RemoteSemantic(aidash_domain::semantic::Failure::Unavailable),
-			Self::Database => Error::Port(Box::new(DatabaseFailure)),
 		}
 	}
 }
-#[derive(Debug, thiserror::Error)]
-#[error("database lock failed")]
-struct DatabaseFailure;
 struct Scope {
 	calls: Vec<String>,
 	started: Instant,

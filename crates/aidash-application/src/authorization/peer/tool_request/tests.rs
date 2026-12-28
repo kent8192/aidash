@@ -1,13 +1,6 @@
 use super::*;
 use aidash_domain::federation::tool_lists::{ToolList, ToolPattern};
 
-fn request() -> FederationToolRequest {
-	FederationToolRequest {
-		tools: ToolList::new([ToolPattern::new("file_*").unwrap()]).unwrap(),
-		hosts: vec![HostPattern::new("*.example.com").unwrap()],
-	}
-}
-
 fn asking(tools: &[&str]) -> FederationToolRequest {
 	FederationToolRequest {
 		tools: ToolList::new(tools.iter().map(|tool| ToolPattern::new(*tool).unwrap())).unwrap(),
