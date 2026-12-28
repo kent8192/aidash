@@ -411,26 +411,23 @@ async fn open_encrypted_blob_stream(
 	wait: Duration,
 ) -> Result<Option<(u64, ZeroizingBodyStream)>> {
 	// Peak memory is 1x the ciphertext decrypted in place into `Zeroizing<Vec<u8>>`
-	// plus the 128 KiB streaming chunk. Acquire before reading the blob and hold
-	// the permit inside the returned stream until sent or dropped.
-	let permit = match tokio::time::timeout(
-		wait,
-		store
-			.step_admission
-			.memory()
-			.acquire(tenant, reference.bytes, "acp_bundle_get"),
-	)
-	.await
-	{
-		Ok(Ok(permit)) => permit,
-		Ok(Err(refusal)) => return Err(Error::from(aidash_application::Error::from(refusal))),
-		Err(_) => {
-			return Err(Error::Unavailable(format!(
-				"ACP {kind} download busy: memory budget exhausted for {} bytes",
-				reference.bytes
-			)));
-		}
-	};
+	// plus the 128 KiB streaming chunk. Cap at the budget ceiling so a single
+	// max-size download runs alone rather than returning 503 forever. Acquire
+	// before reading the blob and hold the permit inside the returned stream
+	// until sent or dropped.
+	let memory = store.step_admission.memory();
+	let cost = reference.bytes.min(memory.ceiling_bytes());
+	let permit =
+		match tokio::time::timeout(wait, memory.acquire(tenant, cost, "acp_bundle_get")).await {
+			Ok(Ok(permit)) => permit,
+			Ok(Err(refusal)) => return Err(Error::from(aidash_application::Error::from(refusal))),
+			Err(_) => {
+				return Err(Error::Unavailable(format!(
+					"ACP {kind} download busy: memory budget exhausted for {} bytes",
+					reference.bytes
+				)));
+			}
+		};
 	let Some(plaintext) =
 		get_encrypted_blob(outside, store, seed_key, tenant, kind, owner, reference).await?
 	else {

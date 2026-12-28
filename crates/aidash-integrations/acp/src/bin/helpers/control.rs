@@ -44,6 +44,21 @@ const MAX_ERROR_BODY_BYTES: usize = 4096;
 const TOLERATED_PROMPT_PROFILE_CONFLICTS: &[&str] =
 	&["PROFILE_GENERATION_STALE", "PROFILE_CHECKOUT_LEASE_HELD"];
 const PERMISSION_RESERVE: Duration = Duration::from_secs(30);
+/// Grace window for post-job uploads (session, profile, outputs) inside the
+/// Runner Pod's `activeDeadlineSeconds` (`timeout + 180`) and token/lease
+/// lifetime (`timeout + 300`).
+const FINISH_UPLOAD_GRACE: Duration = Duration::from_secs(120);
+const POD_DEADLINE_MARGIN_SECONDS: u64 = 150;
+
+/// Compute the deadline for post-job uploads without shortening retries when
+/// the agent itself used up `timeout_seconds`, while staying inside the Pod's
+/// `activeDeadlineSeconds` (`timeout + 180`).
+fn compute_finish_deadline(now: Instant, started_at: Instant, timeout_seconds: u64) -> Instant {
+	let grace_deadline = now + FINISH_UPLOAD_GRACE;
+	let pod_deadline = started_at
+		+ Duration::from_secs(timeout_seconds.saturating_add(POD_DEADLINE_MARGIN_SECONDS));
+	grace_deadline.min(pod_deadline)
+}
 
 /// Extract only allowlisted profile conflict codes returned by `Error::Conflict`
 /// (`{"error": "<code>"}`), without exposing raw body text or credentials.
@@ -603,18 +618,20 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		}
 	}
 
+	let started_at = Instant::now();
 	let manifest = control.fetch_manifest().await?;
-	let deadline = Instant::now() + Duration::from_secs(manifest.job.timeout_seconds);
+	let startup_deadline =
+		Instant::now() + Duration::from_secs(manifest.job.timeout_seconds.min(180));
 	if manifest.has_profile
 		&& let Some(bytes) = control
-			.download_optional("/profile", PROFILE_ARCHIVE_MAX_BYTES, deadline)
+			.download_optional("/profile", PROFILE_ARCHIVE_MAX_BYTES, startup_deadline)
 			.await?
 	{
 		archive::unpack_directory(&profile, &bytes, PROFILE_ARCHIVE_MAX_BYTES)?;
 	}
 	if manifest.has_session
 		&& let Some(bytes) = control
-			.download_optional("/session", SESSION_ARCHIVE_MAX_BYTES, deadline)
+			.download_optional("/session", SESSION_ARCHIVE_MAX_BYTES, startup_deadline)
 			.await?
 	{
 		archive::unpack_directory(&session, &bytes, SESSION_ARCHIVE_MAX_BYTES)?;
@@ -628,6 +645,10 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 
 	let is_auth = matches!(manifest.job.request, JobRequest::Authenticate);
 	let is_prompt = matches!(manifest.job.request, JobRequest::Prompt { .. });
+	let timeout_seconds = manifest.job.timeout_seconds;
+	// Start the agent and permission deadline after downloads finish, matching
+	// the pre-Round-47 behavior.
+	let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
 	let permission_wait = manifest.job.permission_wait();
 	let cancel = CancellationToken::new();
 
@@ -818,8 +839,11 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		let _ = fs::remove_dir_all(dir);
 	}
 
+	// Use a dedicated post-job finish deadline so a job that consumed all of
+	// `timeout_seconds` still retries 503 uploads within the Pod grace window.
+	let finish_deadline = compute_finish_deadline(Instant::now(), started_at, timeout_seconds);
 	let (artifacts, artifacts_state) = if is_prompt {
-		upload_changed_outputs(&control, &work, &manifest.files, &reply, deadline).await
+		upload_changed_outputs(&control, &work, &manifest.files, &reply, finish_deadline).await
 	} else {
 		(Vec::new(), "absent")
 	};
@@ -828,7 +852,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		stage_home_sessions(harness, &profile, &session)?;
 		let packed = archive::pack_directory(&session, SESSION_ARCHIVE_MAX_BYTES)?;
 		control
-			.upload_bytes("/session", packed, "application/gzip", deadline)
+			.upload_bytes("/session", packed, "application/gzip", finish_deadline)
 			.await?;
 	}
 	let authenticated = matches!(reply.outcome, JobOutcome::Authenticated);
@@ -838,7 +862,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		remove_home_sessions(harness, &profile)?;
 		let packed = archive::pack_directory(&profile, PROFILE_ARCHIVE_MAX_BYTES)?;
 		let (status, conflict_body) = control
-			.upload_profile_bytes(packed, !is_auth, deadline)
+			.upload_profile_bytes(packed, !is_auth, finish_deadline)
 			.await?;
 		if !is_auth
 			&& status == StatusCode::CONFLICT
@@ -1035,21 +1059,8 @@ mod tests {
 		assert_eq!(tolerated_prompt_profile_conflict(b""), None);
 	}
 
-	async fn serve_once(status: &str, body: Vec<u8>) -> String {
-		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let addr = listener.local_addr().unwrap();
-		tokio::spawn(async move {
-			let (mut stream, _) = listener.accept().await.unwrap();
-			let mut buf = [0u8; 4096];
-			let _ = stream.read(&mut buf).await;
-			let header = format!(
-				"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-				body.len()
-			);
-			let _ = stream.write_all(header.as_bytes()).await;
-			let _ = stream.write_all(&body).await;
-		});
-		format!("http://{addr}")
+	async fn serve_once(status: &'static str, body: Vec<u8>) -> String {
+		serve_sequence(vec![(status, body)]).await
 	}
 
 	#[tokio::test]
@@ -1194,5 +1205,34 @@ mod tests {
 			.await
 			.unwrap();
 		assert_eq!(status, StatusCode::OK);
+	}
+
+	#[tokio::test]
+	async fn upload_after_job_deadline_still_retries_503() {
+		// Simulate a 10s job that started 12s ago (its job deadline already passed).
+		let started_at = Instant::now() - Duration::from_secs(12);
+		let finish_deadline = compute_finish_deadline(Instant::now(), started_at, 10);
+		assert!(finish_deadline > Instant::now());
+		assert!(finish_deadline <= started_at + Duration::from_secs(10 + 150));
+
+		let base = serve_sequence(vec![
+			("503 Service Unavailable", b"busy".to_vec()),
+			("200 OK", b"{}".to_vec()),
+		])
+		.await;
+		let client = ControlClient {
+			client: Client::new(),
+			base_url: base,
+			token: "test-token".into(),
+		};
+		client
+			.upload_bytes(
+				"/session",
+				b"late-session-gz".to_vec(),
+				"application/gzip",
+				finish_deadline,
+			)
+			.await
+			.unwrap();
 	}
 }

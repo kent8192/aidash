@@ -403,7 +403,7 @@ async fn large_acp_put_admits_by_memory_budget_before_body_and_releases_on_drop(
 	};
 
 	let first = protection.admit(head).await.expect("first 30 MiB PUT fits");
-	assert_eq!(budget.snapshot().used_bytes, 30 * 1024 * 1024 + 16);
+	assert_eq!(budget.snapshot().used_bytes, budget.ceiling_bytes());
 
 	let head2 = RequestHead {
 		method: &Method::PUT,
@@ -440,5 +440,39 @@ async fn large_acp_put_admits_by_memory_budget_before_body_and_releases_on_drop(
 		.await
 		.expect("third 30 MiB PUT fits after first drops");
 	drop(third);
+	assert_eq!(budget.snapshot().used_bytes, 0);
+}
+
+#[tokio::test]
+async fn large_acp_put_cost_above_ceiling_is_capped_and_admitted_when_idle() {
+	use aidash_application::worker_budget::WorkingMemoryBudget;
+	use http::{Method, Uri};
+
+	// 128 MiB budget vs 100 MiB PUT (2x cost = 200 MiB > 128 MiB ceiling).
+	let ceiling = 128 * 1024 * 1024;
+	let budget = WorkingMemoryBudget::new(ceiling);
+	let protection = Protection::with_memory_budget(Settings::default(), budget.clone())
+		.with_memory_wait(Duration::from_millis(30));
+	let uri: Uri = "/internal/acp/v1/jobs/00000000-0000-0000-0000-000000000001/session"
+		.parse()
+		.unwrap();
+	let mut headers = http::HeaderMap::new();
+	headers.insert(
+		header::CONTENT_LENGTH,
+		HeaderValue::from_static("104857600"), // 100 MiB
+	);
+	let head = RequestHead {
+		method: &Method::PUT,
+		uri: &uri,
+		headers: &headers,
+		remote_addr: None,
+	};
+
+	let admitted = protection
+		.admit(head)
+		.await
+		.expect("cost above ceiling must be capped and admitted when idle");
+	assert_eq!(budget.snapshot().used_bytes, ceiling);
+	drop(admitted);
 	assert_eq!(budget.snapshot().used_bytes, 0);
 }

@@ -513,9 +513,12 @@ impl RequestAdmission for Protection {
 			));
 		};
 		// Reserve from the process-wide `WorkingMemoryBudget` before buffering
-		// any route whose limit exceeds the 16 MiB basis. After dropping
-		// `to_vec()` and encrypting in place with `AeadInPlace`, peak RAM is
-		// 1x the body plus the 16-byte GCM tag.
+		// any route whose limit exceeds the 16 MiB basis. Reinhardt's
+		// `collect_request_body` calls `http_body_util::Limited::collect().to_bytes()`,
+		// which holds received chunks while allocating one contiguous output
+		// buffer, so peak RAM during collection is up to 2x the body (plus the
+		// 16-byte GCM tag for in-place encryption). Cap at the budget ceiling so
+		// a single max-size request runs alone rather than returning 503 forever.
 		let memory_permit = if limit > LARGE_BODY_BASIS {
 			let content_length = head
 				.headers
@@ -527,7 +530,10 @@ impl RequestAdmission for Protection {
 				None
 			} else {
 				let expected = content_length.unwrap_or(limit as u64);
-				let cost = expected.saturating_add(LARGE_BODY_AEAD_OVERHEAD);
+				let cost = expected
+					.saturating_mul(2)
+					.saturating_add(LARGE_BODY_AEAD_OVERHEAD)
+					.min(self.memory.ceiling_bytes());
 				match tokio::time::timeout(
 					self.memory_wait,
 					self.memory
