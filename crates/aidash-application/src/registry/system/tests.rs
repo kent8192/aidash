@@ -1218,6 +1218,18 @@ impl DefinitionWriter for ImmutableWriter {
 	}
 }
 
+#[tokio::test]
+async fn a_writer_that_serves_tenant_registration_refuses_to_replace_bytes() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let entry = entries(&validation, NODE).unwrap().remove(0);
+	let mut scope = ImmutableWriter(Writer::default());
+
+	assert!(matches!(
+		scope.replace_system_definition(&entry).await,
+		Err(crate::Error::Conflict(_))
+	));
+}
+
 #[rstest::rstest]
 #[case::topology_release(false)]
 #[case::playbook_checkpoint(true)]

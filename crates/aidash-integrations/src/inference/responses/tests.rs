@@ -1,9 +1,8 @@
 use super::*;
 use aidash_application::{OutsideTx, provider_access::Access};
 use aidash_domain::{
-	agent_plugin::interaction::SamplingMessage,
 	projection::native::{Envelope, NativeContext, NativeMessage, Source as NativeSource, Trust},
-	provider::{ModelContext, SamplingContext},
+	provider::ModelContext,
 };
 use axum::{
 	Json, Router,
@@ -1045,7 +1044,7 @@ async fn usage_limits_fail_without_a_retry_and_ineligible_plans_are_reported() {
 mod openrouter {
 	use super::*;
 	use aidash_application::provider_access::ProviderAccess;
-	use aidash_domain::model::{ProviderRouteEvidence, WireApi};
+	use aidash_domain::model::ProviderRouteEvidence;
 	use axum::routing::get;
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
