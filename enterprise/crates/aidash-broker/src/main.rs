@@ -146,9 +146,3 @@ async fn serve(router: axum::Router) -> Result<(), Box<dyn std::error::Error>> {
 		.await?;
 	Ok(())
 }
-
-#[cfg(all(test, unix))]
-mod tests {
-	use super::*;
-	use tokio::io::{AsyncBufReadExt, BufReader};
-}

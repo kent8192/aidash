@@ -981,8 +981,3 @@ fn describe_with_live(
 		}
 	)
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-}

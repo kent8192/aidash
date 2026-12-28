@@ -325,11 +325,6 @@ pub(crate) fn live_condition(grant: &str) -> SimpleExpr {
 	)
 }
 
-#[cfg(test)]
-mod live_condition_tests {
-	use reinhardt::query::{Alias, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
-}
-
 pub(crate) mod authority;
 
 pub(crate) mod persistence;

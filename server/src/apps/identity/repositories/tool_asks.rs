@@ -446,8 +446,3 @@ pub(crate) async fn allow_run_only_on_home(
 	)
 	.await
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-}

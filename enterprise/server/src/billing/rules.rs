@@ -142,7 +142,6 @@ pub fn tier_change_refusal(
 mod tests {
 	use super::super::settings::sandbox_defaults;
 	use super::*;
-	use chrono::Duration;
 	use rstest::{fixture, rstest};
 
 	#[fixture]

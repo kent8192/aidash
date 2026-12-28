@@ -43,3 +43,23 @@ async fn every_table_is_classified_and_matches_its_policies(#[future] database: 
 	)
 	.await;
 }
+
+#[tokio::test]
+async fn enterprise_policy_migrations_run_the_template_and_write_no_tenant_owned_rows() {
+	// Arrange
+	let migrations =
+		policy_checks::migrations(&Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations")).await;
+	// Act + Assert: Enterprise's migrations enable exactly Enterprise's
+	// Tenant-owned tables, and write no Tenant-owned row of either workspace.
+	policy_checks::assert_policy_migrations_run_the_rendered_template(
+		&migrations,
+		&policy_checks::tenant_owned(TABLES),
+		&[],
+		&[],
+	);
+	policy_checks::assert_no_migration_writes_tenant_owned_rows(
+		&migrations,
+		&policy_checks::tenant_owned(&every_table()),
+		&[],
+	);
+}

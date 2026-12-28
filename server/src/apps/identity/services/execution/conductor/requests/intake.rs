@@ -379,8 +379,3 @@ async fn relay_item_request(
 	ToolOutcome::TeamAction(TeamActionOutcome::TopologyRequested).write_receipt(&mut output);
 	Ok(output)
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-}

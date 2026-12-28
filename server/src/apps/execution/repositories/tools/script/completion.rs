@@ -178,8 +178,3 @@ fn may_receive<'a>(
 		found.value
 	})
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-}
