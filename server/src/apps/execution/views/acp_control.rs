@@ -507,11 +507,11 @@ mod tests {
 			writer,
 			status_tx,
 			Duration::from_secs(5),
-			async |writer| {
+			async move |writer| {
 				// First write fills the tiny duplex buffer; the second stalls
 				// until the absolute deadline fires because nobody reads.
-				writer.write_all(&vec![0x5Au8; 16]).await.unwrap();
-				writer.write_all(&vec![0x5Au8; 1008]).await.unwrap();
+				writer.write_all(&[0x5Au8; 16]).await.unwrap();
+				writer.write_all(&[0x5Au8; 1008]).await.unwrap();
 				Ok(total)
 			},
 		));

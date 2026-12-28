@@ -1290,12 +1290,12 @@ async fn a_staged_object_outlives_every_sweep_until_it_is_published(
 			let mut pending = runtime.stage_object(outside, pool, "acme", object).await?;
 			pending.write_block(&bytes[..8]).await?;
 			runtime
-				.reap_transfers(pool, None, Duration::from_secs(10))
+				.reap_transfers(outside, pool, None, Duration::from_secs(10))
 				.await?;
 			pending.write_block(&bytes[8..]).await?;
 			let sealed = pending.seal(outside, Some(&hash_of(bytes))).await?;
 			runtime
-				.reap_transfers(pool, None, Duration::from_secs(10))
+				.reap_transfers(outside, pool, None, Duration::from_secs(10))
 				.await?;
 			crate::Result::Ok(sealed)
 		})

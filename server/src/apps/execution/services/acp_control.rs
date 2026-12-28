@@ -3311,7 +3311,7 @@ mod tests {
 
 	async fn count_chunk_refs(store: &Store, tenant: &str, chunk_prefix: &str) -> i64 {
 		use reinhardt::query::{
-			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+			Alias, Expr, ExprTrait, Func, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
 		let scope = TenancyScope::tenant(tenant).unwrap();
 		crate::database::test_root(async |outside| {
@@ -3320,7 +3320,7 @@ mod tests {
 				.scoped_with(outside, &scope, async |tx| {
 					let count: i64 = crate::database::native::query_scalar(
 						&Query::select()
-							.expr(Expr::col(Alias::new("id")).count())
+							.expr(Func::count(Expr::col(Alias::new("id")).into()))
 							.from(Alias::new("core_blob_references"))
 							.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
 							.and_where(Expr::col(Alias::new("holder_kind")).eq("acp_output_chunk"))
@@ -3531,9 +3531,7 @@ mod tests {
 		use crate::apps::execution::capabilities::services::core::Runtime;
 		use aidash_application::ports::blob_store::memory::MemoryBlobStore;
 		use aidash_domain::nodes::DeploymentId;
-		use reinhardt::query::{
-			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-		};
+		use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 
 		let db = database.await;
 		let tenant = "acp-profile-quota";
@@ -3554,7 +3552,7 @@ mod tests {
 		set_retained_limit(&store, tenant, 100).await;
 
 		let seed = [7u8; 32];
-		let profile = AcpProfileKey::new(tenant.into(), "alice".into(), Harness::Codex).unwrap();
+		let profile = AcpProfileKey::new(tenant, "alice", Harness::Codex).unwrap();
 		let owner = profile.scope_key();
 		let op1 = Uuid::new_v4();
 		let op2 = Uuid::new_v4();
@@ -3702,7 +3700,7 @@ mod tests {
 		use aidash_application::ports::blob_store::{FencedBlobs as _, memory::MemoryBlobStore};
 		use aidash_domain::nodes::DeploymentId;
 		use reinhardt::query::{
-			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+			Alias, Expr, ExprTrait, Func, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
 
 		let db = database.await;
@@ -3842,7 +3840,7 @@ mod tests {
 				.pool
 				.scoped_with(outside, &scope, async |tx| {
 					let sql = Query::select()
-						.expr(Expr::col(Alias::new("id")).count())
+						.expr(Func::count(Expr::col(Alias::new("id")).into()))
 						.from(Alias::new("core_blob_uploads"))
 						.and_where(Expr::col(Alias::new("id")).eq(Expr::value(res_id)))
 						.to_string(PostgresQueryBuilder);
@@ -3945,8 +3943,7 @@ mod tests {
 		set_retained_limit(&store, tenant, 4096).await;
 
 		let seed = [9u8; 32];
-		let profile =
-			AcpProfileKey::new(tenant.into(), "alice".into(), Harness::ClaudeCode).unwrap();
+		let profile = AcpProfileKey::new(tenant, "alice", Harness::ClaudeCode).unwrap();
 		let owner = profile.scope_key();
 		let now = Utc::now();
 		crate::database::test_root(async |outside| {
@@ -4018,8 +4015,12 @@ mod tests {
 	#[rstest::rstest]
 	#[tokio::test]
 	async fn stale_profile_generation_is_refused_and_sign_in_retry_stays_idempotent(
-		#[future] database: crate::database::fixture::Database,
+		#[future] database: crate::apps::execution::test_database::DatabaseFixture,
 	) {
+		use crate::apps::execution::capabilities::services::core::Runtime;
+		use aidash_application::ports::blob_store::memory::MemoryBlobStore;
+		use aidash_domain::nodes::DeploymentId;
+
 		let db = database.await;
 		let tenant = "acp-profile-gen-fence";
 		let _scope = db.tenant(tenant).await;
@@ -4037,7 +4038,7 @@ mod tests {
 		set_retained_limit(&store, tenant, 4096).await;
 
 		let seed = [11u8; 32];
-		let profile = AcpProfileKey::new(tenant.into(), "alice".into(), Harness::Codex).unwrap();
+		let profile = AcpProfileKey::new(tenant, "alice", Harness::Codex).unwrap();
 		let owner = profile.scope_key();
 		let scope = TenancyScope::tenant(tenant).unwrap();
 		let now = Utc::now();
@@ -4165,6 +4166,9 @@ mod tests {
 	async fn get_encrypted_blob_stream_holds_memory_permit_until_consumed_or_dropped(
 		#[future] database: crate::apps::execution::test_database::DatabaseFixture,
 	) {
+		use crate::apps::execution::capabilities::services::core::Runtime;
+		use aidash_application::ports::blob_store::memory::MemoryBlobStore;
+		use aidash_domain::nodes::DeploymentId;
 		use futures_util::StreamExt as _;
 
 		let db = database.await;
@@ -4388,7 +4392,7 @@ mod tests {
 		store.capabilities = Runtime::new(cfg).unwrap().with_blob_store(blobs);
 		set_retained_limit(&store, tenant, 4096).await;
 
-		let profile = AcpProfileKey::new(tenant.into(), "alice".into(), Harness::Codex).unwrap();
+		let profile = AcpProfileKey::new(tenant, "alice", Harness::Codex).unwrap();
 		let scope = TenancyScope::tenant(tenant).unwrap();
 		let now = Utc::now();
 		let job_id = Uuid::new_v4();
@@ -4882,7 +4886,7 @@ mod tests {
 		// Uploaded manifest and input blob references are cleaned up.
 		let count_refs = || async {
 			use reinhardt::query::{
-				Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+				Alias, Expr, ExprTrait, Func, PostgresQueryBuilder, Query, QueryStatementBuilder,
 			};
 			crate::database::test_root(async |outside| {
 				store
@@ -4890,7 +4894,7 @@ mod tests {
 					.scoped_with(outside, &scope, async |tx| {
 						// orm-query-exception: aggregate count of remaining ACP manifest/input blob references in test.
 						let sql = Query::select()
-							.expr(Expr::col(Alias::new("id")).count())
+							.expr(Func::count(Expr::col(Alias::new("id")).into()))
 							.from(Alias::new("core_blob_references"))
 							.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
 							.and_where(

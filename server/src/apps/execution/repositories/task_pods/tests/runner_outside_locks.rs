@@ -242,7 +242,7 @@ async fn second_task_places_and_starts_stint_while_snapshot_stream_and_delete_bl
 	);
 
 	// Stop the Pod before confirming its ephemeral volume is gone.
-	outbox::run_layer_now(&rig.store, first_layer)
+	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, first_layer).await)
 		.await
 		.unwrap();
 	assert!(

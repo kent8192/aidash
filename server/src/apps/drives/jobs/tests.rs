@@ -1549,11 +1549,19 @@ async fn drive_job_active_staging_reservation_protects_blob_from_gc(database: Da
 
 	assert!(!f.collect(&digest).await, "a live reservation keeps it");
 
-	f.store
-		.capabilities
-		.reap_transfers(&f.store.pool, None, std::time::Duration::from_secs(10))
-		.await
-		.unwrap();
+	with_outside(async |outside| {
+		f.store
+			.capabilities
+			.reap_transfers(
+				outside,
+				&f.store.pool,
+				None,
+				std::time::Duration::from_secs(10),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(f.upload_rows(res.id).await.len(), 1);
 	assert!(
 		f.blobs

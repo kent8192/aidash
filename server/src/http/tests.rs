@@ -434,7 +434,9 @@ async fn large_acp_put_admits_by_memory_budget_before_body_and_releases_on_drop(
 		remote_addr: None,
 	};
 
-	let first = protection.admit(head).await.expect("first 30 MiB PUT fits");
+	let first = RequestAdmission::admit(&protection, head)
+		.await
+		.expect("first 30 MiB PUT fits");
 	assert_eq!(http_budget.snapshot().used_bytes, expected_half);
 	assert_eq!(budget.snapshot().used_bytes, expected_half);
 	assert_eq!(
@@ -479,8 +481,7 @@ async fn large_acp_put_admits_by_memory_budget_before_body_and_releases_on_drop(
 		headers: &headers,
 		remote_addr: None,
 	};
-	let refused = protection
-		.admit(head2)
+	let refused = RequestAdmission::admit(&protection, head2)
 		.await
 		.err()
 		.expect("second 30 MiB PUT must be refused before body collection");
@@ -505,8 +506,7 @@ async fn large_acp_put_admits_by_memory_budget_before_body_and_releases_on_drop(
 		headers: &headers,
 		remote_addr: None,
 	};
-	let third = protection
-		.admit(head3)
+	let third = RequestAdmission::admit(&protection, head3)
 		.await
 		.expect("third 30 MiB PUT fits after first drops");
 	drop(third);
@@ -554,8 +554,7 @@ async fn large_acp_put_cost_above_ceiling_is_capped_and_admitted_when_idle() {
 		remote_addr: None,
 	};
 
-	let admitted = protection
-		.admit(head)
+	let admitted = RequestAdmission::admit(&protection, head)
 		.await
 		.expect("cost above half ceiling must be capped and admitted when idle");
 	assert_eq!(http_budget.snapshot().used_bytes, half);
@@ -614,16 +613,18 @@ async fn large_acp_put_rejects_unauthenticated_and_unconfigured_requests_without
 				HeaderValue::from_str(&value).unwrap(),
 			);
 		}
-		let response = protection
-			.admit(RequestHead {
+		let response = RequestAdmission::admit(
+			&protection,
+			RequestHead {
 				method: &Method::PUT,
 				uri: &uri,
 				headers: &headers,
 				remote_addr: None,
-			})
-			.await
-			.err()
-			.expect("invalid token must be refused before reserving");
+			},
+		)
+		.await
+		.err()
+		.expect("invalid token must be refused before reserving");
 		assert_eq!(response.status, expected_status);
 		assert!(response.headers.get(header::RETRY_AFTER).is_none());
 		assert_eq!(
@@ -649,16 +650,18 @@ async fn large_acp_put_rejects_unauthenticated_and_unconfigured_requests_without
 		header::AUTHORIZATION,
 		HeaderValue::from_str(&format!("Bearer {valid}")).unwrap(),
 	);
-	let response = unconfigured
-		.admit(RequestHead {
+	let response = RequestAdmission::admit(
+		&unconfigured,
+		RequestHead {
 			method: &Method::PUT,
 			uri: &uri,
 			headers: &headers,
 			remote_addr: None,
-		})
-		.await
-		.err()
-		.expect("missing verifier must refuse large ACP body");
+		},
+	)
+	.await
+	.err()
+	.expect("missing verifier must refuse large ACP body");
 	assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
 	assert_eq!(unconfigured.http_memory().snapshot().used_bytes, 0);
 	assert_eq!(budget.snapshot().used_bytes, 0);

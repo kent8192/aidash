@@ -255,6 +255,7 @@ pub(super) async fn open_for_test(
 	let options =
 		limits::with_server_keepalive(super::workload::options_with_credentials(url).await?);
 	let session_auth = super::workload::current_session_auth(&options)?;
+	let session_auth_mode = session_auth.mode;
 	let pool = sqlx::postgres::PgPoolOptions::new()
 		.max_connections(max_connections)
 		.min_connections(0)
@@ -272,7 +273,7 @@ pub(super) async fn open_for_test(
 		})
 		.connect_with(options)
 		.await?;
-	super::workload::spawn_cloud_sql_token_refresher(pool.clone(), base_options, session_auth.mode);
+	super::workload::spawn_cloud_sql_token_refresher(pool.clone(), base_options, session_auth_mode);
 	Ok(Pool::new(pool, None, false))
 }
 
