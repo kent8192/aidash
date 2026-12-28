@@ -374,6 +374,8 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
+	let modular_guide_conductor =
+		conductor::definitions_for_version(NODE, conductor::MODULAR_GUIDE_VERSION).unwrap();
 	let requests_conductor =
 		conductor::definitions_for_version(NODE, conductor::REQUESTS_VERSION).unwrap();
 	let decisions_conductor =
@@ -416,6 +418,7 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
+		modular_guide_conductor.as_slice(),
 		requests_conductor.as_slice(),
 		decisions_conductor.as_slice(),
 		breaker_hold_conductor.as_slice(),
@@ -1028,7 +1031,6 @@ async fn seeding_repairs_conflicting_historical_tool_pins_on_upgrade_and_restart
 		("aidash.duty_create", "1.0.0"),
 		("aidash.duty_update", "1.0.0"),
 		("aidash.file_search", "1.0.0"),
-		("aidash.skill_read", "1.0.0"),
 		("aidash.shell", "1.0.0"),
 		("aidash.code_interpreter", "1.0.0"),
 		("aidash.process_list", "1.0.0"),

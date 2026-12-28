@@ -181,7 +181,7 @@ mod tests {
 	/// name must be one it is really given.
 	#[test]
 	fn the_configurator_has_every_tool_its_skill_and_guide_name() {
-		use aidash_domain::registry::bindings::{DEFAULT_TOOLS, REQUIRED_TOOLS};
+		use aidash_domain::registry::bindings::{DEFAULT_TOOLS, EXPOSURE_TOOLS, REQUIRED_TOOLS};
 		use aidash_domain::tool::configurator::SANDBOX;
 		use std::collections::BTreeSet;
 
@@ -190,6 +190,7 @@ mod tests {
 		let bound = configurator.config["bindings"].as_array().unwrap();
 		let given: BTreeSet<&str> = REQUIRED_TOOLS
 			.iter()
+			.chain(EXPOSURE_TOOLS)
 			.chain(DEFAULT_TOOLS)
 			.copied()
 			.chain(

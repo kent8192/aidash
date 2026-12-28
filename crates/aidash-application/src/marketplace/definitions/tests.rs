@@ -980,14 +980,15 @@ async fn private_context_and_frozen_package_resolution_handle_pre_0138_deferred_
 	};
 	let seed_builtins = |node: &str, model: Entry| {
 		let mut entries = BTreeMap::from([("model".into(), model)]);
-		for builtin in crate::test_support::builtin_entries(node) {
-			if !matches!(
+		for mut builtin in crate::test_support::builtin_entries(node) {
+			// The receiver still declares the version a pre-0138 pin moves to.
+			if matches!(
 				builtin.id.as_str(),
 				"aidash.capability_describe" | "aidash.capability_load"
-			) || builtin.version == "1.1.0"
-			{
-				entries.entry(builtin.id.clone()).or_insert(builtin);
+			) {
+				builtin.version = "1.1.0".into();
 			}
+			entries.entry(builtin.id.clone()).or_insert(builtin);
 		}
 		for op in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
 			let mut tool = entry(

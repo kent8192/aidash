@@ -109,15 +109,17 @@ fn deferred_remote_inspection(pre_0138: bool, with_budgets: bool) -> Inspection 
 		.unwrap()
 		.normalize(node)
 		.unwrap();
-	if pre_0138 {
-		for item in &mut normalized {
-			if matches!(
-				item.binding.target.id.as_str(),
-				"aidash.capability_describe" | "aidash.capability_load"
-			) {
-				item.binding.target.version = "1.0.0".into();
+	// Migration 0138 moved describe and load to 1.1.0 and left search alone.
+	for item in &mut normalized {
+		match item.binding.target.id.as_str() {
+			"aidash.capability_search" => item.binding.target.version = "1.0.0".into(),
+			"aidash.capability_describe" | "aidash.capability_load" => {
+				item.binding.target.version = if pre_0138 { "1.0.0" } else { "1.1.0" }.into();
 			}
+			_ => {}
 		}
+	}
+	if pre_0138 {
 		let load_idx = normalized
 			.iter()
 			.position(|item| item.binding.target.id == "aidash.capability_load")

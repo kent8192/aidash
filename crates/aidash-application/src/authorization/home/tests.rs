@@ -288,13 +288,17 @@ impl HomeRepository for Repository {
 			if !state.replies.is_empty() {
 				state.replies.remove(0)
 			} else if path.ends_with("/admissions") {
-				json!({"id":Uuid::from_u128(5),"source_node":"aidash://home/airy-hawk-2lu4as22","grant_id":Uuid::from_u128(4),"task_id":task().id,"expires_at":grant(false).expires_at})
+				json!({"id":Uuid::from_u128(5),"source_node":"aidash://home/airy-hawk-2lu4as22","grant_id":input["grant_id"],"task_id":task().id,"expires_at":grant(false).expires_at})
 			} else if path.ends_with("/messages") {
 				json!({"id":input["message"]["id"],"run_id":Uuid::from_u128(5),"accepted":true})
 			} else if path.ends_with("/status") {
 				Value::Null
 			} else {
-				activation()
+				let mut activated = activation();
+				if let Some(grant) = input.get("grant_id") {
+					activated["grant_id"] = grant.clone();
+				}
+				activated
 			}
 		};
 		serde_json::from_value(value).map_err(Into::into)

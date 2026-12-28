@@ -302,6 +302,9 @@ async fn previously_normalized_agent_resolves_without_rewriting_its_builtin_bind
 				| "aidash.file_read"
 				| "aidash.file_search"
 				| "aidash.skill_asset_read"
+				| "aidash.capability_search"
+				| "aidash.capability_describe"
+				| "aidash.capability_load"
 				| "aidash.agent_discover"
 				| "aidash.workspace_wait"
 		) {
