@@ -546,6 +546,15 @@ sys.exit(101)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Failed test binaries: first", result.stderr)
 
+    def test_workflows_run_every_test_binary_after_one_fails(self):
+        # Selecting one binary with --test or --lib leaves nothing to hide.
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for number, line in enumerate(workflow.read_text().splitlines(), 1):
+                command = line.partition("cargo test ")[2]
+                if not command or {"--test", "--lib"} & set(command.split()):
+                    continue
+                self.assertIn("--no-fail-fast", command, f"{workflow.name}:{number}")
+
     def test_optional_serial_prefixes_run_alone_without_hiding_failures(self):
         with tempfile.TemporaryDirectory() as temporary:
             binary = Path(temporary) / "collaboration-1234"
