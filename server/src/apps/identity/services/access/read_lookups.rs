@@ -1854,13 +1854,22 @@ impl Access {
 
 	async fn prepare_drive_sources(&mut self, sources: &[RecordedRead]) -> Result<()> {
 		let files = &self.walk_sources().drive_files;
-		let wanted: BTreeSet<_> = sources
+		let mut wanted: BTreeSet<_> = sources
 			.iter()
 			.filter(|(_, kind, id)| kind == "drive_file" && !files.asked.contains(id))
 			.map(|(_, _, id)| *id)
 			.collect();
+		// A Task Plan read walks once per Participant and shares these rows
+		// between the walks (ADR 0116).
+		if let Some(plan) = self.plan_sources() {
+			wanted.retain(|id| !plan.files.contains_key(id));
+		}
 		for chunk in wanted.into_iter().collect::<Vec<_>>().chunks(512) {
 			let loaded = load_sources(self.tx.as_mut(), &self.identity.tenant, chunk).await?;
+			if let Some(plan) = self.plan_sources() {
+				plan.files
+					.extend(loaded.iter().map(|entry| (entry.id, entry.clone())));
+			}
 			let files = &mut self.walk_sources().drive_files;
 			files.asked.extend(chunk.iter().copied());
 			files
