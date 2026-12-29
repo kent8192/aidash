@@ -275,6 +275,8 @@ impl Controller {
 		let spec = pod.spec.as_ref();
 		let serving = condition(pod, "Ready", "True", None);
 		let base = self.base_observation(pod, uid, &identity, serving)?;
+		let body = json!({"placement":identity.placement()});
+		let idle_seconds = self.execution_scope(&body)?.idle_seconds(&body, uid)?;
 		let requests = json!(spec.and_then(|s| s.resources.as_ref()));
 		Ok(SnapshotPod {
 			pod_id: identity.pod_id,
@@ -304,6 +306,7 @@ impl Controller {
 				unschedulable(pod).then(|| "unschedulable".into())
 			},
 			base,
+			idle_seconds,
 		})
 	}
 

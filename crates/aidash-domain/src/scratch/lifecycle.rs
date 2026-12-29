@@ -51,6 +51,8 @@ use uuid::Uuid;
 /// A state that waits for an outside report this long is reported once per
 /// Layer (#1731 R2-Q4).
 pub const WAIT_WARNING: Duration = Duration::minutes(10);
+/// How long a Pod runs no command before it stops (ADR 0181).
+pub const IDLE_STOP: Duration = Duration::minutes(5);
 
 /// One Task Layer with everything whose state depends on it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
