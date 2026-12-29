@@ -338,8 +338,7 @@ impl Executor<'_> {
 						break;
 					}
 					Err(Error::ContextOverflow) if investigating => {
-						hold_reason =
-							Some("The required evidence could not fit the judge window.".into());
+						hold_reason = Some("The required evidence could not fit the judge window.");
 						break;
 					}
 					// The provider answered this attempt with an error. Like a reply

@@ -2283,7 +2283,7 @@ impl ExecutionEnvironment for Backend {
 	) -> Result<Option<Vec<aidash_domain::context::HistoryEntry>>> {
 		self.recheck_judgment(outside, run, model).await?;
 		self.store()
-			.context_journal(run.id, query.from, query.through)
+			.context_journal(outside, run.id, query.from, query.through)
 			.await
 			.map(Some)
 	}
