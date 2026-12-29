@@ -529,6 +529,8 @@ struct Readers {
 	store: Store,
 	scope: TenancyScope,
 	card: Uuid,
+	/// The Root Task, which `conductor` works on.
+	root: Uuid,
 	conductor: Uuid,
 	readers: Vec<(crate::domain::Run, Uuid)>,
 }
@@ -641,6 +643,7 @@ impl Readers {
 			store,
 			scope,
 			card,
+			root: root.id,
 			conductor: record.id,
 			readers,
 		}
@@ -1202,6 +1205,37 @@ async fn intervention_admission_retries_then_hands_over_once(
 	let notices = rig.notices().await;
 	assert_eq!(notices.len(), 1);
 	assert_eq!(notices[0].matches("manual_pause").count(), 2);
+}
+
+/// The task that the pause itself starts tells the Conductor. No other Card turn runs
+/// here, so the notice is missing when that task cannot enter its root (#2704).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_pause_reaches_the_conductor_without_another_card_turn(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	let rig = Readers::new(database, 1).await;
+	rig.store
+		.control(
+			&rig.scope,
+			rig.readers[0].0.id,
+			aidash_domain::RunControlAction::Pause,
+		)
+		.await
+		.unwrap();
+	let notices = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		loop {
+			let notices = rig.notices().await;
+			if !notices.is_empty() {
+				return notices;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the pause must tell the Conductor by itself");
+	assert_eq!(notices.len(), 1);
+	assert!(notices[0].contains("manual_pause"), "{notices:?}");
 }
 
 /// ADR 0227 §1: entering `WaitingState::Settle` preserves the pre-settle
@@ -1814,7 +1848,7 @@ async fn card_writer_fair_dispatch_settles_request_despite_blocked_intervention(
 		.unwrap();
 
 	// Also queue a valid SettleRequest on the exact same Card.
-	let task = running(&rig.store, &rig.scope, rig.card, None).await;
+	let task = running(&rig.store, &rig.scope, rig.card, Some(rig.root)).await;
 	let request_id = Uuid::new_v4();
 	let settle_state =
 		aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::Settle {
@@ -2010,8 +2044,8 @@ async fn non_cyclic_wait_graph_detects_unowned_participant_on_reconcile(
 		"why_entry_exit": "Lead owns output"
 	});
 	let doc = topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS).unwrap();
-	let lead_task = running(&rig.store, &rig.scope, rig.card, None).await;
-	let worker_task = running(&rig.store, &rig.scope, rig.card, None).await;
+	let lead_task = running(&rig.store, &rig.scope, rig.card, Some(rig.root)).await;
+	let worker_task = running(&rig.store, &rig.scope, rig.card, Some(rig.root)).await;
 	let worker_run_id = rig.readers[0].0.id;
 	let node = rig.readers[0].0.node.to_string();
 	let binding = ParticipantBinding {
