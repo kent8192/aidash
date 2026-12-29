@@ -37,6 +37,24 @@ fn only_exclusive_access_to_the_same_resource_conflicts(
 	assert!(!claim(Resource::PinnedSkills, first).conflicts(&claim(Resource::WorkingArea, second)));
 }
 
+#[rstest]
+#[case("file_read", json!({"path": "notes.txt"}), true)]
+#[case("file_read", json!({"file_id": uuid::Uuid::nil()}), false)]
+#[case("file_search", json!({"scope": "scratch"}), true)]
+#[case("file_search", json!({"scope": "thread"}), false)]
+#[case("apply_patch", json!({}), true)]
+#[case("process_list", json!({}), true)]
+#[case("process_log", json!({"operation_id": "p1"}), true)]
+#[case("process_stop", json!({"operation_id": "p1"}), true)]
+#[case("shell", json!({}), false)]
+fn only_tools_that_wait_on_the_pod_release_the_authority(
+	#[case] operation: &str,
+	#[case] input: serde_json::Value,
+	#[case] waits: bool,
+) {
+	assert_eq!(pod_file_call(operation, &input), waits);
+}
+
 #[test]
 fn only_provider_verified_reads_declare_shared_read() {
 	let mut shared = Vec::new();

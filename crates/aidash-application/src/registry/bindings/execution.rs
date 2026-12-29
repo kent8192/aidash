@@ -17,7 +17,10 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+	collections::{BTreeMap, VecDeque},
+	sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 pub struct PinnedResolver {
 	pub providers: Arc<dyn ProviderSet>,
@@ -34,7 +37,7 @@ impl BindingResolver for PinnedResolver {
 			.binding_snapshot
 			.as_ref()
 			.ok_or_else(|| Error::Invalid("Run has no admitted Binding snapshot".into()))?;
-		snapshot.validate()?;
+		let snapshot_digest = proven_digest(snapshot)?;
 		if snapshot.remote == run.is_local(&snapshot.agent.registry_deployment)
 			|| snapshot.agent.id != run.agent_id
 			|| snapshot.agent.version != run.agent_version
@@ -49,37 +52,19 @@ impl BindingResolver for PinnedResolver {
 			.find(|d| d.identity == snapshot.agent)
 			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?;
 		let config: AgentBindings = AgentBindings::from_stored(agent.definition.config.clone())?;
-		let snapshot_digest = digest(&serde_json::to_value(snapshot)?);
 		self.authority.refresh(outside, run).await?;
+		let demands = snapshot
+			.bindings
+			.iter()
+			.filter(|binding| {
+				binding.excluded_reason.is_none()
+					&& !config.excludes_memory_tool(&snapshot.agent, &binding.identity.id)
+					&& !is_retired_capability_unload(&binding.definition)
+			})
+			.map(|binding| (binding, demand(&snapshot.agent, binding)))
+			.collect();
 		let mut tools = Tools::new();
-		for binding in &snapshot.bindings {
-			if binding.excluded_reason.is_some()
-				|| config.excludes_memory_tool(&snapshot.agent, &binding.identity.id)
-				|| is_retired_capability_unload(&binding.definition)
-			{
-				continue;
-			}
-			if aidash_domain::registry::bindings::sources::is_selection_decider(&binding.definition)
-			{
-				self.authority.check_metadata(outside, run, binding).await?;
-				continue;
-			}
-			if optional_tool(&snapshot.agent, &binding.identity)
-				|| super::super::system::switchable(&binding.definition)
-			{
-				// A disabled page reader or unapproved Runner tool stays out of
-				// the model's tools. Check availability again at the next step.
-				let (check, _) = crate::authorization::refusal_note::scoped(
-					self.authority.check(outside, run, binding),
-				)
-				.await;
-				match check {
-					Err(Error::ForbiddenBecause(_)) => continue,
-					result => result?,
-				}
-			} else {
-				self.authority.check(outside, run, binding).await?;
-			}
+		for binding in self.authority.available(outside, run, demands).await? {
 			let Some(alias) = &binding.alias else {
 				continue;
 			};
@@ -132,6 +117,74 @@ impl BindingResolver for PinnedResolver {
 		Ok(tools)
 	}
 }
+
+/// What `agent`'s step needs of `binding` before the model may see it.
+pub(super) fn demand(agent: &QualifiedRef, binding: &ResolvedBinding) -> BindingDemand {
+	if sources::is_selection_decider(&binding.definition) {
+		BindingDemand::Metadata
+	} else if optional_tool(agent, &binding.identity)
+		|| super::super::system::switchable(&binding.definition)
+	{
+		// A disabled page reader or unapproved Runner tool stays out of
+		// the model's tools. Check availability again at the next step.
+		BindingDemand::Optional
+	} else {
+		BindingDemand::Required
+	}
+}
+
+/// The digest of a Run's snapshot, once `BindingSnapshot::validate` accepts it.
+fn proven_digest(snapshot: &BindingSnapshot) -> Result<String> {
+	static PROVEN: ProvenSnapshots = ProvenSnapshots::new();
+	PROVEN.digest(snapshot, |snapshot| {
+		snapshot.validate()?;
+		Ok(digest(&serde_json::to_value(snapshot)?))
+	})
+}
+
+type ProvenSnapshot = (Arc<BindingSnapshot>, String);
+
+/// Snapshots that were proven, with their digests. A Run pins its snapshot for good,
+/// yet every step and every tool call loads it anew. Finding it equal to a proven one
+/// costs far less than serializing and hashing each pinned definition again (#2777).
+pub(super) struct ProvenSnapshots(Mutex<VecDeque<ProvenSnapshot>>);
+
+impl ProvenSnapshots {
+	/// Runs of one Agent mostly pin equal snapshots, of 3 MB at most.
+	pub(super) const KEPT: usize = 16;
+
+	pub(super) const fn new() -> Self {
+		Self(Mutex::new(VecDeque::new()))
+	}
+
+	/// The digest of `snapshot`. Only content that is not kept here is given to
+	/// `prove`, whose refusal is not kept either.
+	pub(super) fn digest(
+		&self,
+		snapshot: &BindingSnapshot,
+		prove: impl FnOnce(&BindingSnapshot) -> Result<String>,
+	) -> Result<String> {
+		// Other steps do not wait for this comparison.
+		let kept = self.lock().clone();
+		if let Some((_, digest)) = kept.iter().find(|(proven, _)| **proven == *snapshot) {
+			return Ok(digest.clone());
+		}
+		let digest = prove(snapshot)?;
+		let mut kept = self.lock();
+		if kept.iter().all(|(_, known)| *known != digest) {
+			if kept.len() == Self::KEPT {
+				kept.pop_front();
+			}
+			kept.push_back((Arc::new(snapshot.clone()), digest.clone()));
+		}
+		Ok(digest)
+	}
+
+	fn lock(&self) -> MutexGuard<'_, VecDeque<ProvenSnapshot>> {
+		self.0.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+}
+
 struct BoundTool {
 	spec: ToolSpec,
 	inner: Arc<dyn ExecutionTool>,
@@ -223,8 +276,7 @@ impl ExecutionTool for BoundTool {
 				.binding_snapshot
 				.as_ref()
 				.is_none_or(|snapshot| {
-					serde_json::to_value(snapshot)
-						.map_or(true, |value| digest(&value) != self.snapshot_digest)
+					proven_digest(snapshot).map_or(true, |digest| digest != self.snapshot_digest)
 				}) {
 			return Err(Error::Conflict(
 				"tool dispatch belongs to a different admitted Run".into(),

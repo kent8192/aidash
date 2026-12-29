@@ -215,7 +215,7 @@ PY_ENV
       if [[ "$partition" == server-unit ]]; then
         env_flags+=(--no-nats)
       fi
-      env_exports=$(LLVM_PROFILE_FILE="$test_env_profraw" "$test_env_bin" "${env_flags[@]}")
+      env_exports=$(AIDASH_TEST_ENV_OWNER_PID=$$ LLVM_PROFILE_FILE="$test_env_profraw" "$test_env_bin" "${env_flags[@]}")
       eval "$env_exports"
     fi
   fi

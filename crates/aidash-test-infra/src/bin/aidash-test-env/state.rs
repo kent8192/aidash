@@ -66,7 +66,7 @@ pub(super) fn persist_ownership<P, N>(
 
 fn remove_container(docker: &OsStr, id: &str) -> Result<(), String> {
 	let output = Command::new(docker)
-		.args(["rm", "-f", id])
+		.args(["rm", "-fv", id])
 		.output()
 		.map_err(|error| format!("remove container {id}: {error}"))?;
 	let stderr = String::from_utf8_lossy(&output.stderr);
@@ -216,7 +216,7 @@ mod tests {
 		let docker = directory.path().join("docker");
 		fs::write(
 			&docker,
-			"#!/bin/sh\nset -eu\n[ \"$1\" = rm ] && [ \"$2\" = -f ]\ncd -- \"$(dirname -- \"$0\")\"\nprintf '%s\\n' \"$3\" >> attempts\nif [ \"$3\" = nats ] && [ ! -e allow ]; then\n  echo 'temporary Docker error' >&2\n  exit 1\nfi\n",
+			"#!/bin/sh\nset -eu\n[ \"$1\" = rm ] && [ \"$2\" = -fv ]\ncd -- \"$(dirname -- \"$0\")\"\nprintf '%s\\n' \"$3\" >> attempts\nif [ \"$3\" = nats ] && [ ! -e allow ]; then\n  echo 'temporary Docker error' >&2\n  exit 1\nfi\n",
 		)
 		.unwrap();
 		fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();

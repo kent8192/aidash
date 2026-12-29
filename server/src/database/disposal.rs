@@ -1897,7 +1897,10 @@ mod tests {
 		for name in ["ca.pem", "tls.key", "tls.crt"] {
 			image = image.with_copy_to(format!("/tmp/{name}"), files.join(name));
 		}
-		let container = image.start().await.unwrap();
+		let container = aidash_test_infra::container_owner::owned_image(image)
+			.start()
+			.await
+			.unwrap();
 		let primary_port = container.get_host_port_ipv4(5432).await.unwrap();
 		let standby_port = container.get_host_port_ipv4(5433).await.unwrap();
 		let primary_admin_url = cert_url_for(primary_port, certificates.path(), "aidash");

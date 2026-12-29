@@ -7,7 +7,6 @@ use reinhardt::test::testcontainers::{
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use tokio::sync::OnceCell;
 
 #[derive(Debug)]
@@ -51,7 +50,10 @@ impl CertifiedNats {
 			let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
 			image = image.with_mapped_port(listener.local_addr().unwrap().port(), 4222.tcp());
 		}
-		let container = image.start().await.unwrap();
+		let container = crate::container_owner::owned_image(image)
+			.start()
+			.await
+			.unwrap();
 		let port = container.get_host_port_ipv4(4222).await.unwrap();
 		Self {
 			container,
@@ -139,11 +141,11 @@ pub async fn certified_nats(#[default(false)] keep_port: bool) -> CertifiedNats 
 	CertifiedNats::start(CertifiedNats::default_config(), keep_port).await
 }
 
-static SHARED_NATS: OnceCell<Arc<String>> = OnceCell::const_new();
+static SHARED_NATS: OnceCell<CertifiedNats> = OnceCell::const_new();
 
 /// Return the shared NATS server URL, reusing an externally injected broker
 /// when `AIDASH_TEST_NATS_URL` is set, or holding one process-owned container
-/// until exit via `#[ctor::dtor]`.
+/// until the owner watcher removes it on exit.
 pub async fn shared_nats_url() -> String {
 	if let Ok(url) = std::env::var(crate::ENV_NATS_URL)
 		&& !url.trim().is_empty()
@@ -155,16 +157,8 @@ pub async fn shared_nats_url() -> String {
 			let pki = pki::provision();
 			let pki_dir = pki.keep();
 			crate::register_owned_dir(pki_dir.clone());
-			let server =
-				CertifiedNats::start_in(CertifiedNats::default_config(), false, pki_dir).await;
-			let url = server.url("server");
-			crate::register_owned_container(server.container_id());
-			// Ownership transfers to `#[ctor::dtor]` so the container stays alive
-			// across sequential tests and is always removed when the test process exits.
-			std::mem::forget(server);
-			Arc::new(url)
+			CertifiedNats::start_in(CertifiedNats::default_config(), false, pki_dir).await
 		})
 		.await
-		.as_ref()
-		.clone()
+		.url("server")
 }

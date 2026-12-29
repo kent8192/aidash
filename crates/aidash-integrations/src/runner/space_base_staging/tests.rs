@@ -1,15 +1,29 @@
 use super::*;
-use aidash_application::ports::blob_store::memory::MemoryBlobStore;
+use crate::runner::{RunnerHttp, fixture};
+use aidash_application::{
+	OutsideTx,
+	ports::{
+		blob_store::memory::MemoryBlobStore,
+		capabilities::{
+			execution_pod::{ExecutionPodError, ExecutionPodErrorCode, ExecutionPodRuntime as _},
+			runner::ensure_pod,
+		},
+	},
+};
 use axum::{
-	Router,
+	Json, Router,
 	body::Bytes,
 	extract::{Path, State},
 	http::{HeaderMap, HeaderValue, StatusCode},
 	response::{IntoResponse, Response},
-	routing::head,
+	routing::{head, post},
 };
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::{
+	num::NonZeroU64,
+	sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+};
 
 #[derive(Default)]
 struct Blob {
@@ -187,6 +201,35 @@ async fn receive_patch(
 	tus(response)
 }
 
+/// `pods/ensure` as the Runner answers it: the Pod takes every staged file, and
+/// a missing one gets the refusal that the Runner's own test reproduces.
+async fn place_pod(State(runner): State<Arc<Runner>>, Json(body): Json<Value>) -> Response {
+	let blobs = runner.blobs.lock().unwrap();
+	let staged = |digest: &str| {
+		blobs
+			.get(digest)
+			.filter(|blob| blob.length == Some(blob.data.len() as u64))
+	};
+	let version = body["placement"]["base_manifest"].as_str().unwrap();
+	let complete = staged(version).is_some_and(|manifest| {
+		let files: HashMap<String, String> = serde_json::from_slice(&manifest.data).unwrap();
+		files.values().all(|digest| staged(digest).is_some())
+	});
+	if !complete {
+		let case = crate::runner::tests::shared_refusals()
+			.into_iter()
+			.find(|case| case["scenario"] == "pod_ensure_space_base_missing")
+			.unwrap();
+		let status = StatusCode::from_u16(case["status"].as_u64().unwrap() as u16).unwrap();
+		return (status, Json(case["body"].clone())).into_response();
+	}
+	Json(json!({
+		"protocol":"aidash-runner/3", "pod":"scratch-1",
+		"claim":"scratch-1-scratch", "claim_uid":"claim-1"
+	}))
+	.into_response()
+}
+
 fn hex(bytes: &[u8]) -> String {
 	bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -226,6 +269,8 @@ struct Leases(
 	AtomicUsize,
 	Mutex<HashMap<String, (Uuid, Instant)>>,
 	Mutex<ClaimBehavior>,
+	/// The Task Layer claim, known once the Runner answered the first ensure.
+	Mutex<Option<String>>,
 );
 
 #[async_trait::async_trait]
@@ -323,7 +368,8 @@ impl TaskPodDirectory for Leases {
 		_: &aidash_application::scratch::space_base::TaskPlacement,
 		_: bool,
 	) -> Result<(i64, Option<String>)> {
-		unreachable!()
+		let expires = chrono::Utc::now().timestamp() + 30;
+		Ok((expires, self.3.lock().unwrap().clone()))
 	}
 	async fn placements(
 		&self,
@@ -355,6 +401,76 @@ impl Drop for Rig {
 	}
 }
 
+/// Who asks the Runner for the Pod.
+#[derive(Clone, Copy, Debug)]
+enum Caller {
+	/// A command that waits for its Pod. It asks about once a second.
+	Command,
+	/// The server's outbox. It asks again after 5 to 40 s, and only it may
+	/// create the Pod's first volume.
+	Outbox,
+}
+
+impl Rig {
+	/// One ensure of a Task Pod that starts from this Space Base, and the code
+	/// of its refusal. All clients of a process share [`global`], where this
+	/// rig's endpoint keeps its jobs apart.
+	async fn ensure(
+		&self,
+		outside: &mut OutsideTx,
+		caller: Caller,
+	) -> Option<ExecutionPodErrorCode> {
+		let mut pod = fixture::task_pod(self.target.space);
+		pod.tenant = self.target.tenant.clone();
+		pod.blobs = self.target.blobs.clone();
+		pod.placement.base_manifest = self.versions[0].digest.clone();
+		pod.placement.manifest_bytes = self.versions[0].size;
+		let runner = RunnerHttp {
+			directory: self.target.directory.clone(),
+			placement: Some(pod),
+			endpoint: self.target.endpoint.clone(),
+			tls: self.target.tls.clone(),
+		};
+		let settings = json!({
+			"scratch_space_id":self.target.space,
+			"image":format!("test/image@sha256:{}","a".repeat(64)),
+			"command_slots":2, "cpu":1, "memory_bytes":2147483648_u64,
+			"capacity_bytes":10737418240_u64, "docker_enabled":false
+		});
+		let one = NonZeroU64::MIN;
+		let answer = match caller {
+			Caller::Command => {
+				let settings = serde_json::from_value(settings).unwrap();
+				runner.try_ensure(outside, &settings).await.map(drop)
+			}
+			Caller::Outbox => {
+				let body = ensure_pod(settings, one, one, None, None, true).unwrap();
+				runner.ensure_at_placement(outside, &body).await.map(drop)
+			}
+		};
+		match answer {
+			Ok(()) => None,
+			Err(ExecutionPodError::Remote { code, .. }) => Some(code),
+			Err(other) => panic!("{other}"),
+		}
+	}
+
+	/// The first answer that is not a wait for the transfer.
+	async fn ensure_once_staged(
+		&self,
+		outside: &mut OutsideTx,
+		caller: Caller,
+	) -> Option<ExecutionPodErrorCode> {
+		loop {
+			let answer = self.ensure(outside, caller).await;
+			if answer != Some(ExecutionPodErrorCode::SpaceBaseStaging) {
+				return answer;
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	}
+}
+
 fn fast() -> StagingConfig {
 	StagingConfig {
 		segment_bytes: 16,
@@ -365,6 +481,7 @@ fn fast() -> StagingConfig {
 		start_grace: Duration::from_millis(1),
 		claim_release_timeout: Duration::from_millis(80),
 		claim_safety_margin: Duration::from_millis(20),
+		finished_ttl: Duration::from_secs(600),
 	}
 }
 
@@ -380,6 +497,7 @@ async fn rig_with_files(files: Vec<Vec<u8>>) -> Rig {
 			"/v3/spaces/{space}/base/blobs/{digest}",
 			head(head_blob).patch(patch_blob),
 		)
+		.route("/v3/tasks/{task}/pods/ensure", post(place_pod))
 		.with_state(runner.clone());
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let endpoint = format!("http://{}/", listener.local_addr().unwrap());
@@ -461,7 +579,7 @@ async fn staging_sends_every_blob_in_segments_declaring_the_length_on_the_last_p
 		mine.iter().map(|p| (p.1, p.2, p.3)).collect::<Vec<_>>(),
 		vec![(0, 16, false), (16, 16, false), (32, 8, true)]
 	);
-	assert_eq!(staging.running_jobs(), 0, "a complete job is forgotten");
+	assert_eq!(staging.running_jobs(), 0);
 }
 
 #[tokio::test]
@@ -613,6 +731,121 @@ async fn the_same_versions_share_one_job() {
 	};
 	staging.status(&other, &rig.versions).await.unwrap();
 	assert_eq!(staging.running_jobs(), 2, "another Space is another job");
+}
+
+#[tokio::test]
+async fn a_finished_job_is_reported_to_every_reader() {
+	let rig = rig().await;
+	let staging = Staging::new(StagingConfig {
+		start_grace: Duration::ZERO,
+		..fast()
+	});
+	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
+	let events = Arc::new(Mutex::new(Vec::new()));
+	*rig.runner.events.lock().unwrap() = Some(events.clone());
+	for reader in 1..=5 {
+		assert_eq!(
+			staging.status(&rig.target, &rig.versions).await.unwrap(),
+			Status::Complete,
+			"reader {reader} after the first"
+		);
+	}
+	assert!(events.lock().unwrap().is_empty(), "{events:?}");
+}
+
+/// Reads must not keep an outcome: the Runner drops the files of an unused
+/// Space in the end (#2794).
+#[tokio::test]
+async fn a_finished_job_expires_after_its_end_however_often_it_is_read() {
+	let rig = rig().await;
+	let staging = Staging::new(StagingConfig {
+		finished_ttl: Duration::from_millis(300),
+		..fast()
+	});
+	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
+	rig.runner.blobs.lock().unwrap().clear();
+	let lost = Instant::now();
+	while rig.runner.blobs.lock().unwrap().len() < 3 {
+		assert!(lost.elapsed() < Duration::from_secs(20), "never expired");
+		staging.status(&rig.target, &rig.versions).await.unwrap();
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+}
+
+#[tokio::test]
+async fn invalidating_reruns_a_finished_job_and_leaves_a_running_one_alone() {
+	let rig = rig().await;
+	let staging = Staging::new(fast());
+	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
+	rig.runner.blobs.lock().unwrap().clear();
+	rig.runner.failing.store(true, Ordering::SeqCst);
+	staging.invalidate(&rig.target, &rig.versions);
+	let again = staging.status(&rig.target, &rig.versions).await.unwrap();
+	assert_eq!(again, Status::Running);
+	staging.invalidate(&rig.target, &rig.versions);
+	assert_eq!(staging.running_jobs(), 1);
+	rig.runner.failing.store(false, Ordering::SeqCst);
+	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
+	assert_eq!(rig.runner.blobs.lock().unwrap().len(), 3);
+}
+
+/// The waiting command learns the claim of its volume only after the outbox
+/// placed the Pod, so its polls must leave the finished transfer to the outbox
+/// (#2794).
+#[tokio::test]
+async fn a_command_waiting_for_its_claim_leaves_the_staged_base_to_the_outbox() {
+	let rig = rig().await;
+	let unclaimed = Some(ExecutionPodErrorCode::UnconfirmedLayerVolume);
+	OutsideTx::test_root(async |outside| {
+		let answer = rig.ensure_once_staged(outside, Caller::Command).await;
+		assert_eq!(answer, unclaimed);
+		// From here a second pass over the blobs takes longer than the grace of
+		// a fresh job, as it does for a Space Base with many files.
+		let events = Arc::new(Mutex::new(Vec::new()));
+		*rig.runner.events.lock().unwrap() = Some(events.clone());
+		for digest in rig.runner.blobs.lock().unwrap().keys() {
+			let slow = [Duration::from_millis(1500); 2].into();
+			let mut delays = rig.runner.head_delays.lock().unwrap();
+			delays.insert(digest.clone(), slow);
+		}
+		let mut polls = Vec::new();
+		for _ in 0..3 {
+			polls.push(rig.ensure(outside, Caller::Command).await);
+		}
+		assert_eq!(
+			rig.ensure(outside, Caller::Outbox).await,
+			None,
+			"the outbox places the Pod after the polls {polls:?}"
+		);
+		assert_eq!(polls, vec![unclaimed; 3]);
+		assert!(events.lock().unwrap().is_empty(), "{events:?}");
+		// The answer names the claim, and the command goes on.
+		*rig.leases.3.lock().unwrap() = Some("claim-1".into());
+		assert_eq!(rig.ensure(outside, Caller::Command).await, None);
+	})
+	.await;
+}
+
+/// Nobody asks the Runner about the files again while a finished job counts, so
+/// the Runner's own refusal has to bring back the ones it lost (#2794).
+#[tokio::test]
+async fn an_ensure_refused_for_lost_files_makes_the_next_one_send_them_again() {
+	let rig = rig().await;
+	*rig.leases.3.lock().unwrap() = Some("claim-1".into());
+	OutsideTx::test_root(async |outside| {
+		for caller in [Caller::Command, Caller::Outbox] {
+			assert_eq!(rig.ensure_once_staged(outside, caller).await, None);
+			rig.runner.blobs.lock().unwrap().clear();
+			assert_eq!(
+				rig.ensure(outside, caller).await,
+				Some(ExecutionPodErrorCode::PodUnavailable),
+				"{caller:?}"
+			);
+			assert_eq!(rig.ensure_once_staged(outside, caller).await, None);
+			assert_eq!(rig.runner.blobs.lock().unwrap().len(), 3, "{caller:?}");
+		}
+	})
+	.await;
 }
 
 #[tokio::test]

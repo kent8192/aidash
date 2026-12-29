@@ -446,7 +446,7 @@ jobs:
           context: .
           file: deploy/postgres/Dockerfile
           target: test
-          tags: aidash-orm-test-postgres:17-pg-jsonschema-0.3.4
+          tags: aidash-orm-test-postgres:17-pgvector-0.8.7
           load: true
           cache-from: type=gha,scope=aidash-test-postgres
           cache-to: type=gha,mode=max,scope=aidash-test-postgres
@@ -626,9 +626,23 @@ jobs:
           cache-to: type=gha,mode=max,scope=aidash-test-postgres
       - name: Verify swap and disk reserve after Docker cache restore
         run: scripts/setup-ci-swap.sh --verify
+      - name: Build the Enterprise server and its tests
+        run: mold -run scripts/measure-server-rustc.py cargo test --locked --no-run --manifest-path enterprise/Cargo.toml --workspace
+      # Enterprise web needs only this file, so it does not build the server again (ADR 0264).
+      - name: Export the Enterprise API contract
+        run: |
+          mkdir -p openapi
+          enterprise/target/debug/aidash openapi > openapi/aidash.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: enterprise-api-contract
+          path: openapi/aidash.json
+          retention-days: 5
+          overwrite: true
+          if-no-files-found: error
       # The GCIP sign-in tests run the Community server's PostgreSQL fixtures,
       # with the environment scripts/test-rust.sh gives Community's.
-      - name: Build and test the Enterprise build
+      - name: Test the Enterprise build
         env:
           AIDASH_TEST_POSTGRES_PREBUILT: "1"
         run: |
@@ -642,8 +656,10 @@ jobs:
           mold -run scripts/measure-server-rustc.py cargo test --locked --no-fail-fast --manifest-path enterprise/Cargo.toml --workspace
   enterprise-web:
     name: Enterprise web
-    needs: scope
-    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_enterprise_web == 'true'
+    needs: [scope, enterprise]
+    # Enterprise workspace is skipped when only the web changed, and its tests can fail after it
+    # has exported the contract. Neither stops this job.
+    if: ${{ !cancelled() && (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_enterprise_web == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
@@ -676,7 +692,16 @@ jobs:
           workspaces: "enterprise -> target"
       - name: Verify swap and disk reserve after cache restore
         run: scripts/setup-ci-swap.sh --verify
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        if: needs.enterprise.result != 'skipped'
+        with:
+          name: enterprise-api-contract
+          path: openapi
+      - name: Generate the client from the exported Enterprise API contract
+        if: needs.enterprise.result != 'skipped'
+        run: npm run generate:api --prefix web
       - name: Export the Enterprise API contract and generate its client
+        if: needs.enterprise.result == 'skipped'
         run: mold -run scripts/measure-server-rustc.py npm run generate:api --prefix enterprise/web
       - name: Build the Enterprise dashboard with source maps
         run: npm run build --prefix enterprise/web -- --sourcemap

@@ -1674,6 +1674,68 @@ async fn recovery_serves_workers_behind_a_future_wait(
 }
 
 #[rstest]
+#[case::run(true)]
+#[case::obligation(false)]
+#[tokio::test]
+async fn notification_lock_contention_preserves_the_delivery_without_aborting_sql(
+	#[future] database: DatabaseFixture,
+	#[case] lock_run: bool,
+) {
+	use crate::bootstrap::activation_scheduling_scope;
+	use aidash_application::{Error, ports::activation::ClaimScope};
+
+	let db = database.await;
+	let (store, _, thread, task, node) = setup_store(&db).await;
+	let run = insert_run(
+		&store,
+		thread,
+		task,
+		&node,
+		"READY",
+		"ACTIVE",
+		encode(&RunState::default(), &Default::default()).unwrap(),
+		valid_ctx(false),
+		Utc::now(),
+	)
+	.await;
+	let mut tx = db.begin_fixture().await;
+	let activation =
+		crate::apps::execution::activation::repositories::durable::request_in(&mut tx, run)
+			.await
+			.unwrap();
+	tx.commit().await.unwrap();
+
+	let mut holder = db.begin_fixture().await;
+	let mut owner = activation_scheduling_scope(holder.as_mut(), false);
+	let mut tx = store.pool.begin_elsewhere(&TEST_FIXTURE).await.unwrap();
+	let mut claim = activation_scheduling_scope(tx.as_mut(), false);
+	if lock_run {
+		owner.lock_run(run).await.unwrap().unwrap();
+		assert!(matches!(
+			claim.lock_run(run).await,
+			Err(Error::RunLockContended)
+		));
+		assert!(claim.lock_run(Uuid::new_v4()).await.unwrap().is_none());
+	} else {
+		owner.lock_obligation(activation).await.unwrap().unwrap();
+		claim.lock_run(run).await.unwrap().unwrap();
+		assert!(matches!(
+			claim.lock_obligation(activation).await,
+			Err(Error::ActivationObligationBusy)
+		));
+		assert!(
+			claim
+				.lock_obligation(Uuid::new_v4())
+				.await
+				.unwrap()
+				.is_none()
+		);
+	}
+	tx.rollback().await.unwrap();
+	holder.rollback().await.unwrap();
+}
+
+#[rstest]
 #[tokio::test]
 async fn phase1_readonly_never_blocks_on_locked_rows_and_ranks_after_prefilter(
 	#[future] database: DatabaseFixture,

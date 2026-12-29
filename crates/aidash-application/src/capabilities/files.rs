@@ -189,23 +189,17 @@ pub async fn invoke(
 			return Ok(Invocation::Complete(envelope(scope, &area, key, value)?));
 		}
 	}
-	let pod = if scratch || POD_TOOLS.contains(&name) {
-		scope.pod(run).await.map_err(scratch_check(
+	if aidash_domain::tool::concurrency::pod_file_call(name, &input) {
+		let Some(pod) = scope.pod(run).await.map_err(scratch_check(
 			scratch_run,
 			"Execution Pod access was denied",
 		))?
-	} else {
-		None
-	};
-	if pod.is_none() && (scratch || POD_TOOLS.contains(&name)) {
-		return Err(PodFault::RuntimeUnavailable {
-			gap: RuntimeGap::NoExecutionPods,
-		}
-		.into());
-	}
-	if let Some(pod) = pod.as_ref()
-		&& aidash_domain::tool::concurrency::pod_file_call(name, &input)
-	{
+		else {
+			return Err(PodFault::RuntimeUnavailable {
+				gap: RuntimeGap::NoExecutionPods,
+			}
+			.into());
+		};
 		let prepared = prepare_pod_file(scope, run, &area, name, &input).await?;
 		return match prepared {
 			Prepared::Replay(value) => {
@@ -215,7 +209,7 @@ pub async fn invoke(
 				operation,
 				access: PodFileAccess {
 					area,
-					pod: pod.clone(),
+					pod,
 					run_id: run.id,
 					policy_revision: scope.policy_revision(),
 				},
@@ -223,55 +217,14 @@ pub async fn invoke(
 			}))),
 		};
 	}
-	let result = match (name, pod.as_ref()) {
-		("process_list", Some(pod)) => {
-			return Ok(Invocation::Pod(Box::new(DeferredPodFile {
-				operation: PodFile::ProcessList,
-				access: PodFileAccess {
-					area,
-					pod: pod.clone(),
-					run_id: run.id,
-					policy_revision: scope.policy_revision(),
-				},
-				input,
-			})));
-		}
-		("process_log", Some(pod)) => {
-			let log_input = parse(input.clone())?;
-			return Ok(Invocation::Pod(Box::new(DeferredPodFile {
-				operation: PodFile::ProcessLog(log_input),
-				access: PodFileAccess {
-					area,
-					pod: pod.clone(),
-					run_id: run.id,
-					policy_revision: scope.policy_revision(),
-				},
-				input,
-			})));
-		}
-		("process_stop", Some(pod)) => {
-			let stop_input = parse(input.clone())?;
-			return Ok(Invocation::Pod(Box::new(DeferredPodFile {
-				operation: PodFile::ProcessStop(stop_input),
-				access: PodFileAccess {
-					area,
-					pod: pod.clone(),
-					run_id: run.id,
-					policy_revision: scope.policy_revision(),
-				},
-				input,
-			})));
-		}
-		_ => match dispatch(scope, run, name, &mut area, legacy_input(name, input), key).await? {
-			Dispatched::Done(result) => result,
-			Dispatched::DrawPage => return Ok(Invocation::DrawPage),
-			Dispatched::Read(query) => return Ok(Invocation::Read(query)),
-		},
+	let result = match dispatch(scope, run, name, &mut area, legacy_input(name, input), key).await?
+	{
+		Dispatched::Done(result) => result,
+		Dispatched::DrawPage => return Ok(Invocation::DrawPage),
+		Dispatched::Read(query) => return Ok(Invocation::Read(query)),
 	};
 	Ok(Invocation::Complete(envelope(scope, &area, key, result)?))
 }
-/// Tools that exist only with Execution Pods (#745).
-const POD_TOOLS: &[&str] = &["apply_patch", "process_list", "process_log", "process_stop"];
 /// The fields a caller left null are absent.
 fn without_nulls(mut input: Value) -> Value {
 	if let Some(object) = input.as_object_mut() {
@@ -510,7 +463,10 @@ async fn prepare_pod_file(
 				held,
 			}
 		}
-		_ => unreachable!("Scratch Space file tool"),
+		"process_list" => PodFile::ProcessList,
+		"process_log" => PodFile::ProcessLog(parse(input.clone())?),
+		"process_stop" => PodFile::ProcessStop(parse(input.clone())?),
+		_ => unreachable!("Execution Pod tool"),
 	}))
 }
 

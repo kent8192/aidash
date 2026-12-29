@@ -302,7 +302,7 @@ pub(super) async fn reconcile(
 		next: None,
 	};
 	// Phase 2: lock one candidate Run at a time in a short transaction so we
-	// never hold a batch of `KEY SHARE` locks against `lock_run` (`NOWAIT`).
+	// never hold a batch of `KEY SHARE` locks against notification claims.
 	for row in rows {
 		let id: Uuid = row.get("id").map_err(FrameworkError::from)?;
 		let revision: i64 = row.get("revision").map_err(FrameworkError::from)?;
