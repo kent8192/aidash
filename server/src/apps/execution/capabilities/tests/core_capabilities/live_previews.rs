@@ -348,6 +348,10 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 	let case = "M6 Live preview start racing the cancel";
 	let note =
 		|what: &str, value: &dyn std::fmt::Debug| eprintln!("#781 {case} | {what} | {value:?}");
+	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
+		super::scratch_patch::with_runner_profile().await;
+		return;
+	}
 	let c = preview_fixture.await;
 	let run = admit(&c).await;
 	let run = aidash_server::database::test_root(async |outside| {
@@ -883,6 +887,10 @@ async fn wait_for_preview_stop(
 async fn a_live_preview_reaches_its_pod_only_through_the_gateway_and_stops_when_idle(
 	#[future] preview_fixture: CoreFixture,
 ) {
+	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
+		super::scratch_patch::with_runner_profile().await;
+		return;
+	}
 	let c = preview_fixture.await;
 	let run = admit(&c).await;
 	let run = aidash_server::database::test_root(async |outside| {
@@ -1048,6 +1056,10 @@ async fn a_live_preview_reaches_its_pod_only_through_the_gateway_and_stops_when_
 async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_settles_each(
 	#[future] preview_fixture: CoreFixture,
 ) {
+	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
+		super::scratch_patch::with_runner_profile().await;
+		return;
+	}
 	let c = preview_fixture.await;
 	let run = admit(&c).await;
 	let run = aidash_server::database::test_root(async |outside| {
@@ -1150,6 +1162,10 @@ async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_sett
 async fn a_viewer_who_loses_read_stops_the_live_preview_at_the_next_request(
 	#[future] preview_fixture: CoreFixture,
 ) {
+	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
+		super::scratch_patch::with_runner_profile().await;
+		return;
+	}
 	let mut c = preview_fixture.await;
 	let run = admit(&c).await;
 	let run = aidash_server::database::test_root(async |outside| {
@@ -1266,6 +1282,10 @@ async fn a_hot_reload_socket_is_tunnelled_and_keeps_its_preview_slot_until_it_cl
 	#[future] preview_fixture: CoreFixture,
 ) {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
+		super::scratch_patch::with_runner_profile().await;
+		return;
+	}
 	let c = preview_fixture.await;
 	let run = admit(&c).await;
 	let run = aidash_server::database::test_root(async |outside| {
@@ -1370,6 +1390,10 @@ async fn connection_slots_bound_unsigned_clients_and_each_preview(
 ) {
 	use super::preview_tests::on_connection;
 	use aidash_domain::preview::PreviewLabel;
+	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
+		super::scratch_patch::with_runner_profile().await;
+		return;
+	}
 	let c = preview_fixture.await;
 	let pod = pod_web_server().await;
 	let port = port_of(&pod);

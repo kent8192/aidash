@@ -9,16 +9,18 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use crate::agent_result::{
-	AgentCode, AgentResult, AgentStatus, Explain, Explanation, PART_COMMITTED, Quote, QuoteAuthor,
-	Recorded, SameCall, Statement, ToolName,
+	AgentCode, AgentResult, AgentStatus, Explain, Explanation, Notify as _, PART_COMMITTED,
+	PodNotice, Quote, QuoteAuthor, Recorded, SameCall, Statement, ToolName,
 };
 use crate::capabilities::errors::{BACKGROUND_LIMIT_PREFIX, COMMAND_TIMED_OUT, CapabilityError};
 use crate::capabilities::operations::withdrawal::AUTHORITY_WITHDRAWN;
 use crate::tool::{BuiltinTool, ReceiptRefusal};
 use crate::{agent_code, statement};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
+use uuid::Uuid;
 
 const VOLUME_CHANGED: AgentCode = agent_code!("scratch_volume_changed");
 
@@ -389,6 +391,21 @@ pub enum PodFault {
 	ScratchSpaceUnavailable,
 	SpaceBaseStagingStalled,
 	ExecutionPathRemoved,
+	// The saved tree of a Task Layer that this Run may read.
+	/// A person discarded the Layer, and no copy of it exists (#1402 decision 10).
+	TaskLayerDiscarded {
+		task: Uuid,
+		by: String,
+		at: DateTime<Utc>,
+	},
+	NoTaskLayer {
+		task: Uuid,
+	},
+	/// The volume is gone and nothing saved before can be read.
+	NoSavedTree {
+		task: Uuid,
+		reason: String,
+	},
 	/// The Runner did not admit a Pod for the command.
 	PodAdmissionFailed {
 		words: String,
@@ -554,6 +571,9 @@ impl PodFault {
 			| Self::InvalidLogLimit { .. }
 			| Self::ScratchSpaceUnavailable
 			| Self::ExecutionPathRemoved
+			| Self::TaskLayerDiscarded { .. }
+			| Self::NoTaskLayer { .. }
+			| Self::NoSavedTree { .. }
 			| Self::SessionReset { .. }
 			| Self::PatchGrammar
 			| Self::DuplicatePatchPath { .. }
@@ -1370,6 +1390,48 @@ impl PodFault {
 				FailsAgain,
 			)
 			.quoting(QuoteAuthor::Node, words),
+			Self::TaskLayerDiscarded { task, by, at } => {
+				let notice = PodNotice::Discarded {
+					task: *task,
+					by: by.clone(),
+					at: *at,
+				}
+				.notice();
+				let row = Row::new(
+					NotFound,
+					notice.render(),
+					notice.code(),
+					notice.message().clone(),
+					FailsAgain,
+				);
+				Row {
+					quote: notice.quotes().first().cloned(),
+					..row
+				}
+			}
+			Self::NoTaskLayer { task } => Row::new(
+				NotFound,
+				format!(
+					"Task {task} has no Task Layer in this Scratch Space; it has written nothing here."
+				),
+				agent_code!("no_task_layer"),
+				statement!(
+					"Task {task} has no Task Layer in this Scratch Space. It has written nothing here so far.",
+					task = *task
+				),
+				MaySucceed,
+			),
+			Self::NoSavedTree { task, reason } => Row::new(
+				NotFound,
+				format!("{reason} No saved tree is readable for Task {task}."),
+				agent_code!("no_saved_tree"),
+				statement!(
+					"No saved tree of Task {task} is readable. What happened to its volume is quoted.",
+					task = *task
+				),
+				FailsAgain,
+			)
+			.quoting(QuoteAuthor::Node, reason),
 			Self::NotFoundElsewhere { words } => Row::new(
 				NotFound,
 				words.clone(),

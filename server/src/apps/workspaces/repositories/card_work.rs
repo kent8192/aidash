@@ -9,7 +9,7 @@ use crate::{
 };
 use aidash_domain::{HumanRequest, RunMetadata, Task};
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -79,13 +79,6 @@ impl Silence {
 			Ok(true) => access.task_visible(task).await,
 			refused => refused,
 		};
-		Ok(self.shows(task.id, access.classify_row(outcome).await?))
-	}
-
-	/// [`Self::task`] where the caller has just checked the Thread for many Tasks.
-	async fn task_of_readable_thread(&mut self, access: &mut Access, task: &Task) -> Result<bool> {
-		access.begin_row();
-		let outcome = access.task_visible(task).await;
 		Ok(self.shows(task.id, access.classify_row(outcome).await?))
 	}
 
@@ -199,17 +192,67 @@ impl CardWork {
 			}
 		}
 		let mut seen = BTreeSet::new();
+		let mut unconfirmed = BTreeMap::new();
 		while let Some(task) = queue.pop() {
 			if !seen.insert(task.id) {
 				continue;
 			}
 			queue.extend(children.remove(&Some(task.id)).unwrap_or_default());
-			if task.id == root.id || work.silence.task_of_readable_thread(access, &task).await? {
-				work.tasks.insert(task.id, task);
+			if task.id != root.id {
+				access.begin_row();
+				let outcome = access.task_visible(&task).await;
+				match access.classify_row(outcome).await? {
+					RowVisibility::Visible => {}
+					RowVisibility::Hidden => continue,
+					RowVisibility::Unconfirmed(node) => {
+						unconfirmed.insert(task.id, node);
+						continue;
+					}
+				}
 			}
+			work.tasks.insert(task.id, task);
+		}
+		// A viewer who may not see the Run learns nothing of the Task it works on,
+		// so not that a Node is silent about it either (ADR 0116).
+		let ids: Vec<Uuid> = unconfirmed.keys().copied().collect();
+		for run in latest_runs(access, &ids).await? {
+			access.begin_row();
+			let outcome = access.run_visible(&run).await;
+			if access.classify_row(outcome).await? == RowVisibility::Hidden {
+				unconfirmed.remove(&run.task_id);
+			}
+		}
+		for (task, node) in unconfirmed {
+			work.silence.note(task, node);
 		}
 		Ok(work)
 	}
+}
+
+/// The latest Run of each of `tasks`.
+pub(super) async fn latest_runs(access: &mut Access, tasks: &[Uuid]) -> Result<Vec<RunMetadata>> {
+	if tasks.is_empty() {
+		return Ok(Vec::new());
+	}
+	crate::database::query_as(
+		&Query::select()
+			.distinct_on([Alias::new("task_id")])
+			.columns(
+				crate::database::RUN_METADATA_COLUMNS
+					.iter()
+					.copied()
+					.map(Alias::new),
+			)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+			.and_where(Expr::col("task_id").is_in(tasks.iter().copied().map(Expr::value)))
+			.order_by(Alias::new("task_id"), Order::Asc)
+			.order_by(Alias::new("created_at"), Order::Desc)
+			.order_by(Alias::new("id"), Order::Desc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await
 }
 
 struct PendingRequest {

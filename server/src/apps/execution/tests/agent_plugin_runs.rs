@@ -275,7 +275,7 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 
 	let lookup_digest = schema_digest(&mcp::schema());
 	let mut server_settings =
-		json!({"read_only":[{"name":"lookup","schema_digest":lookup_digest}]});
+		json!({"read_only":[{"name":"lookup","schema_digest":lookup_digest}],"exposure":"eager"});
 	if let Some(secret) = secret {
 		server_settings["secret"] = secret;
 	}

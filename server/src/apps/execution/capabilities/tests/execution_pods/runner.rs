@@ -67,6 +67,9 @@ pub struct State {
 	pub next_manifest_error: Option<(u16, Value)>,
 	/// Signal a read after the worker has obtained its placement lease.
 	pub read_started: Option<tokio::sync::oneshot::Sender<()>>,
+	/// Keep back the reply to the next read until this fires. Only
+	/// [`FakeRunner::with_staging`] honours it.
+	pub read_held: Option<tokio::sync::oneshot::Receiver<()>>,
 	/// The manifest says more files exist than it lists.
 	pub manifest_truncated: bool,
 	/// Entries the manifest lists after the real ones; a later entry for a
@@ -842,7 +845,8 @@ impl Drop for FakeRunner {
 }
 
 /// MSW has no HEAD handler. Serve the small, single-segment Space Base
-/// uploads here and forward the rest of this fixture's traffic to MSW.
+/// uploads here and forward the rest of this fixture's traffic to MSW. A read
+/// reply is held here because MSW answers under a lock all requests share.
 async fn staging_endpoint(
 	upstream: String,
 	state: Arc<Mutex<State>>,
@@ -897,6 +901,7 @@ async fn staging_endpoint(
 							response.body(Full::new(Bytes::new())).unwrap(),
 						);
 					}
+					let read = parts.uri.path().ends_with("/files/read");
 					let reply = client
 						.request(parts.method, format!("{upstream}{}", parts.uri))
 						.headers(parts.headers)
@@ -905,7 +910,17 @@ async fn staging_endpoint(
 						.await?;
 					let mut response = Response::builder().status(reply.status());
 					*response.headers_mut().unwrap() = reply.headers().clone();
-					Ok(response.body(Full::new(reply.bytes().await?)).unwrap())
+					let bytes = reply.bytes().await?;
+					let held = if read {
+						state.lock().unwrap().read_held.take()
+					} else {
+						None
+					};
+					if let Some(held) = held {
+						// A test that ends early drops the sender, which ends the hold.
+						let _ = held.await;
+					}
+					Ok(response.body(Full::new(bytes)).unwrap())
 				}
 			});
 			tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(stream), service));

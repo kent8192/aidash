@@ -13,7 +13,7 @@ use crate::apps::execution::repositories::tools::script::{
 };
 use crate::apps::registry::repositories::script_tools::{self, AgentCall, hold_running};
 use crate::apps::registry::services::script_calls::{
-	is_subnode_thread, run_metadata, thread_scratch_space,
+	act_under_run_credential, is_subnode_thread, run_metadata, thread_scratch_space,
 };
 use crate::apps::tenant_apps::agents::agent_of_place;
 use crate::apps::workspaces::models::Task as TaskRecord;
@@ -322,6 +322,7 @@ async fn create(
 	input: &ScriptAgentCallInput,
 	(node, target, output_schema, event_key): (&NodeName, Target, Option<Value>, Option<String>),
 ) -> Result<AgentCall> {
+	act_under_run_credential(access, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let resource = access.node_resource(node).await?;
@@ -395,6 +396,12 @@ async fn create(
 					"{}@{} already works above this call, so running it again is a cycle",
 					agent.id, agent.version
 				)));
+			}
+			// A person starts the Tenant Configurator, never a script for them.
+			if agent.id == aidash_application::registry::system::configurator::ID {
+				return Err(Error::Invalid(
+					"tenant_configurator_administrator_required".into(),
+				));
 			}
 			delegate_in(f, access, task.id, &agent).await?;
 			Some(run_of_task(access, task.id).await?.id)

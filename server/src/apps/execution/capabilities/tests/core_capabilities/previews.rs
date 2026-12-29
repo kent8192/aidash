@@ -537,11 +537,16 @@ fn drive_usage_runner() -> Shared<BoxFuture<'static, Arc<reinhardt_test::msw::Mo
 
 	async {
 		let runner = MockServiceWorker::new();
+		let pod = ObservedPod::new("volume-1");
+		let observed = pod.clone();
 		runner.handle(
-			rest::post("/v3/tasks/:task/pods/ensure").respond(MockResponse::json(json!({
-				"protocol":"aidash-runner/3", "pod":"pod", "claim":"claim",
-				"claim_uid":"volume-1",
-			}))),
+			rest::get("/v3/task-pods/observations")
+				.respond_with(move |_| MockResponse::json(observed.observations())),
+		);
+		runner.handle(
+			rest::post("/v3/tasks/:task/pods/ensure").respond_with(move |request| {
+				MockResponse::json(pod.ensure(&request.body_json().unwrap()))
+			}),
 		);
 		runner.handle(
 			rest::post("/v3/tasks/:task/files/patch")
@@ -573,6 +578,7 @@ async fn drive_browse_preserves_the_catalog_and_upload_access_when_usage_is_slow
 	#[from(capability_fixture)]
 	#[with("aidash://drive-usage", super::deferred_exposure_tests::msw_endpoint(runner.clone()), FixtureRunner::Stub(super::deferred_exposure_tests::msw_endpoint(runner.clone())))]
 	core: CoreFuture,
+	worker_control: WorkerControl,
 ) {
 	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
 		super::scratch_patch::with_runner_profile().await;
@@ -580,6 +586,7 @@ async fn drive_browse_preserves_the_catalog_and_upload_access_when_usage_is_slow
 	}
 	let c = core.await;
 	let run = admit(&c).await;
+	let _worker = start_capability_worker(&c.f.store, worker_control);
 	// A Scratch write places the Task Pod that will answer usage requests.
 	let (status, patched) = c
 		.app

@@ -1469,6 +1469,24 @@ impl Home {
 		let snapshot = self.snapshot(outside).await?;
 		crate::context::observation::fit_projection(&snapshot, offset, limit, fits)
 	}
+	/// See `ExecutionHome::prerequisite_status`. A Home answers for the Tasks of
+	/// its Thread under the grant of the remote Run.
+	pub(crate) async fn prerequisite_status(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<TaskStatus> {
+		if self.local()
+			&& let Some(authority) = &self.authority
+		{
+			return authority
+				.prerequisite_status(outside, self.run.thread_id, id)
+				.await;
+		}
+		let task: Task =
+			serde_json::from_value(self.read_record(outside, "task", &id.to_string()).await?)?;
+		Ok(task.status)
+	}
 	pub async fn read_record(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

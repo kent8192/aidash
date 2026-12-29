@@ -789,10 +789,12 @@ async fn load_signals(s: &Scenario) -> Vec<String> {
 /// Seat both External Agents in their queues. The Feeder submits `p1`, `p2` and
 /// `n1`, and the Collector takes each finished item.
 async fn start_two_queues(s: &Scenario) {
+	// The first wave hands nothing off, or the Feeder would wait for its results.
 	let wave = |queue: &str, items: Value| {
 		call(
 			"queue_enqueue",
-			json!({"queue": queue, "wave": format!("{queue}-wave"), "final": true, "items": items}),
+			json!({"queue": queue, "wave": format!("{queue}-wave"),
+				"final": queue == NOTES_QUEUE, "items": items}),
 		)
 	};
 	start_two_queues_with(
@@ -1149,7 +1151,7 @@ async fn a_feeder_submits_the_files_in_its_own_layer(
 	let wave = |queue: &str, source: Value| {
 		call(
 			"queue_enqueue",
-			json!({"queue": queue, "final": true, "source": source}),
+			json!({"queue": queue, "final": queue == NOTES_QUEUE, "source": source}),
 		)
 	};
 	start_two_queues_with(

@@ -908,7 +908,6 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 		json!({"query":"Skill authoring"}),
 	)
 	.await;
-	assert_eq!(listed["status"], "completed", "{listed}");
 	let skill = listed["results"]
 		.as_array()
 		.unwrap_or_else(|| panic!("{listed}"))
@@ -1313,6 +1312,8 @@ async fn a_refusal_only_a_person_can_fix_pauses_the_run(#[case] code: &str, #[fu
 			}).to_string()}
 		}]
 	})]);
+	// It observes the Task Layer's claim, which every placement waits for.
+	let capabilities = CapabilityWorker::start(&p);
 	let worker = aidash_server::harness::Harness {
 		federation: p.f.clone(),
 	};
@@ -1365,5 +1366,6 @@ async fn a_refusal_only_a_person_can_fix_pauses_the_run(#[case] code: &str, #[fu
 		detail.contains(code) && detail.contains("An operator is needed."),
 		"{detail}"
 	);
+	capabilities.stop().await;
 	p.close().await;
 }

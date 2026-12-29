@@ -187,11 +187,18 @@ async fn initial_selects_approved_chatgpt_agent_using_entry_id(
 			native::query(
 				&Query::insert()
 					.into_table("dashboard_identities")
-					.columns(["id", "issuer", "subject", "approval_request_mail"])
+					.columns([
+						"id",
+						"issuer",
+						"subject",
+						"last_valid_at",
+						"approval_request_mail",
+					])
 					.values_panic([
 						Expr::value(identity_id),
 						Expr::value("https://issuer.example"),
 						Expr::value("alice-external"),
+						Expr::value(now),
 						Expr::value(true),
 					])
 					.to_string(PostgresQueryBuilder),
@@ -271,6 +278,9 @@ async fn initial_selects_approved_chatgpt_agent_using_entry_id(
 	let registry = crate::registry::Registry::new(pool.clone(), &deployment)
 		.unwrap()
 		.with_plan_connections(true);
+	test_root(async |outside| registry.seed_system(outside).await)
+		.await
+		.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let node = NodeName::derived("acme");
 	let model: crate::registry::Entry = serde_json::from_value(json!({

@@ -437,10 +437,10 @@ impl ExecutionEnvironment for HarnessBackend {
 	fn agent(&self, _: &Entry) -> Result<ExecutionAgent> {
 		Ok(ExecutionAgent {
 			reference_files: 0,
-			model: EntityRef {
+			model: Some(EntityRef {
 				id: "model".into(),
 				version: "1.0.0".into(),
-			},
+			}),
 			instructions: "Do the task".into(),
 			knowledge_digest: None,
 			tools: vec![],

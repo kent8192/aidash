@@ -1153,7 +1153,11 @@ async fn a_conductor_woken_by_a_members_return_is_not_system_paused(
 async fn three_not_yet_verdicts_ask_the_requester_for_guidance(
 	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
-	let not_yet = || say(r#"{"verdict":"not_yet","reason":"Read the report first."}"#);
+	let not_yet = || {
+		say(
+			r#"{"verdict":"not_yet","reason":"Read the report first.","unmet_criterion":"The report is explained","correction":"Read the report"}"#,
+		)
+	};
 	let scenario = Scenario::open(
 		&fixture,
 		false,

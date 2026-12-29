@@ -37,6 +37,10 @@ pub(crate) const OUTCOME: &str = "outcome";
 const PRUNE_BATCH: u64 = 64;
 /// Runs whose orphaned attempts are closed per maintenance pass.
 const ORPHAN_BATCH: u64 = 64;
+/// How long one append of progress waits for the Run row. It is well inside
+/// `APPEND_TIMEOUT`, so an append its attempt no longer wants leaves PostgreSQL
+/// before that limit, whoever holds the row.
+const PROGRESS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The database renders stored JSON with separators the compact encoder omits.
 const STORAGE_MARGIN: usize = 64;
 
@@ -814,6 +818,14 @@ impl crate::store::Store {
 				store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
+						// A closed attempt drops this append. PostgreSQL keeps a
+						// backend that waits for a lock until the wait ends, so
+						// the wait ends on the server too.
+						crate::database::authority_change::limit_locks(
+							tx.as_mut(),
+							PROGRESS_LOCK_WAIT,
+						)
+						.await?;
 						fence(tx.as_mut(), run, token).await?;
 						append(tx.as_mut(), run, attempt, &batch).await
 					})

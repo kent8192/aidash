@@ -14,7 +14,7 @@ use aidash_application::{
 	tenancy::TEST_FIXTURE,
 };
 use aidash_domain::{
-	Run, RunPhase, RunState, WaitingState,
+	Run, RunControl, RunPhase, RunState, WaitingState,
 	plan_connections::{PlanModel, SCOPES},
 	run_state::OutageCadence,
 };
@@ -690,9 +690,10 @@ async fn twenty_members_through_one_hour_plan_allowance_outage_have_bounded_even
 			"run {} emitted {resumed_events} outage_resumed events",
 			r.id
 		);
+		// Twelve writes with one outage wait; a second wait adds its own pair.
 		assert!(
-			r.revision <= 12,
-			"run {} revision inflated to {}",
+			r.revision <= 10 + 2 * waiting_events,
+			"run {} revision inflated to {} with {waiting_events} outage waits",
 			r.id,
 			r.revision
 		);
@@ -838,6 +839,35 @@ async fn worker_restart_while_cohort_is_calling_still_completes_all_members(
 	tokio::time::sleep(Duration::from_secs(11)).await;
 
 	let (stop2, handle2) = start_worker_pool(&f, &schema, 4, 200).await;
+	// A call the crash cut off may have been billed, so its Run waits for a
+	// person instead of asking the provider again.
+	let settled = wait_for_runs(&f, 7, |runs| {
+		runs.iter()
+			.all(|r| r.phase() == RunPhase::Completed || r.control == RunControl::Paused)
+	})
+	.await;
+	let held = settled
+		.iter()
+		.filter(|r| r.phase() != RunPhase::Completed)
+		.collect::<Vec<_>>();
+	assert!(
+		held.len() <= cohort_entered.load(Ordering::SeqCst),
+		"only a Run cut off mid-call waits for a person: {held:?}"
+	);
+	for run in held {
+		let detail = &run.causes.current_wait.as_ref().unwrap().detail;
+		assert!(detail.contains("no saved response"), "{detail}");
+		common::expect(
+			common::post(
+				&app,
+				&token,
+				&format!("/api/executions/{}/control", run.id),
+				json!({"action":"resume"}),
+			)
+			.await,
+			200,
+		);
+	}
 	let completed = wait_for_runs(&f, 7, |runs| {
 		runs.iter().all(|r| r.phase() == RunPhase::Completed)
 	})

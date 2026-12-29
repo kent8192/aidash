@@ -344,6 +344,9 @@ async fn sibling_item_ordinary_update_stays_out_of_first_item_snapshot_and_cause
 				"prompt": "Hold Conductor until sibling isolation check finishes."
 			}),
 		),
+		// An answer while the team still works does not complete the Card (ADR 0195), so
+		// the Conductor may have to give it again.
+		say("Both items completed without cross-item snapshot leaks."),
 		say("Both items completed without cross-item snapshot leaks."),
 	]);
 	plan.members.insert(

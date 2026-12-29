@@ -22,6 +22,20 @@ fn words() -> String {
 
 #[rstest]
 #[case(
+	PodFault::NoTaskLayer { task: Uuid::nil() },
+	FaultKind::NotFound, "no_task_layer",
+	"Task 00000000-0000-0000-0000-000000000000 has no Task Layer in this Scratch Space; it has written nothing here.",
+	"Task 00000000-0000-0000-0000-000000000000 has no Task Layer in this Scratch Space. It has written nothing here so far.",
+	MAY
+)]
+#[case(
+	PodFault::NoSavedTree { task: Uuid::nil(), reason: "The volume is missing.".into() },
+	FaultKind::NotFound, "no_saved_tree",
+	"The volume is missing. No saved tree is readable for Task 00000000-0000-0000-0000-000000000000.",
+	"No saved tree of Task 00000000-0000-0000-0000-000000000000 is readable. What happened to its volume is quoted.",
+	FAILS
+)]
+#[case(
 	PodFault::ReferenceUnavailable { path: "a.md".into() },
 	FaultKind::NotFound, "reference_unavailable", "reference unavailable: a.md",
 	"The Reference record behind this file can no longer be used.", FAILS
@@ -793,6 +807,12 @@ fn a_moved_context_keeps_the_advice_people_read(#[case] tool: &str, #[case] advi
 #[case(PodFault::CapabilityRequestRefused { words: words() }, QuoteAuthor::Node, "words")]
 #[case(PodFault::AccessRefused { words: words() }, QuoteAuthor::Node, "words")]
 #[case(PodFault::NotFoundElsewhere { words: words() }, QuoteAuthor::Node, "words")]
+#[case(PodFault::NoSavedTree { task: Uuid::nil(), reason: words() }, QuoteAuthor::Node, "words")]
+#[case(
+	PodFault::TaskLayerDiscarded { task: Uuid::nil(), by: "bob".into(), at: DateTime::UNIX_EPOCH },
+	QuoteAuthor::Node,
+	r#"{"discarded_at":"1970-01-01T00:00:00Z","discarded_by":"bob"}"#
+)]
 #[case(PodFault::ConflictElsewhere { words: words() }, QuoteAuthor::Node, "words")]
 #[case(PodFault::InvalidElsewhere { words: words() }, QuoteAuthor::Node, "words")]
 #[case(PodFault::Unclassified { words: words() }, QuoteAuthor::Node, "words")]
@@ -1403,4 +1423,26 @@ fn every_tool_of_this_family_has_its_receipts_read_here() {
 fn a_way_forward_is_offered_by_operation(#[case] code: AgentCode, #[case] operations: &[&str]) {
 	let names: Vec<_> = ways(code, None).iter().map(|tool| tool.name()).collect();
 	assert_eq!(names, operations);
+}
+
+#[test]
+fn a_read_of_a_discarded_layer_names_who_and_when() {
+	// Act
+	let fault = PodFault::TaskLayerDiscarded {
+		task: Uuid::nil(),
+		by: "bob".into(),
+		at: DateTime::UNIX_EPOCH,
+	};
+
+	// Assert: a person reads it too, so the words carry the name and the time.
+	assert_eq!(fault.kind(), FaultKind::NotFound);
+	assert_eq!(fault.explain().code().as_str(), "task_layer_discarded");
+	assert_eq!(fault.explain().same_call(), FAILS);
+	let words = fault.to_string();
+	assert!(words.contains("was discarded"), "{words}");
+	assert!(words.contains(r#""discarded_by":"bob""#), "{words}");
+	assert!(
+		words.contains(r#""discarded_at":"1970-01-01T00:00:00Z""#),
+		"{words}"
+	);
 }

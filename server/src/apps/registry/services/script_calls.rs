@@ -7,6 +7,7 @@ use super::super::repositories::script_tools::{
 use super::script_deps::{ValidatedDependencyLock, validate_dependencies};
 use crate::apps::execution::capabilities::services::endpoints::run_of_task;
 use crate::apps::execution::repositories::tools::script::completion::matches_schema;
+use crate::apps::identity::repositories::execution::Grant;
 use crate::apps::workspaces::models::DutyRecord;
 use crate::authorization::{access::Access, catalog, execution::delegate_in};
 use crate::domain::RunMetadata;
@@ -216,6 +217,31 @@ pub(crate) fn check_cycle(above: &[EntityRef], tool: &EntityRef) -> Result<()> {
 	Ok(())
 }
 
+/// A script's token names its person but no credential, and a Run cannot exist
+/// without one. What a script starts acts under the credential its own Run has,
+/// so whatever ends that credential ends both.
+pub(crate) async fn act_under_run_credential(
+	access: &mut Access,
+	scope: &AppCallerScope,
+) -> Result<()> {
+	let Some(run) = scope.run_id else {
+		return Ok(());
+	};
+	if !access.identity.credential_id.is_nil() {
+		return Ok(());
+	}
+	let grant = Grant::lookup(&mut **access.tx, run)
+		.await?
+		.filter(|grant| {
+			grant.tenant == access.identity.tenant && grant.root_subject == access.identity.subject
+		})
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))?;
+	access.identity.credential_id = grant.credential_id;
+	Ok(())
+}
+
 /// Starts `tool`, or finds the call `key` already names, in the caller's
 /// transaction. The person behind the caller decides what it may do.
 pub(crate) async fn start(
@@ -228,6 +254,7 @@ pub(crate) async fn start(
 	key: Option<&str>,
 ) -> Result<Call> {
 	scope.require_node(node)?;
+	act_under_run_credential(access, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let resource = access.node_resource(node).await?;

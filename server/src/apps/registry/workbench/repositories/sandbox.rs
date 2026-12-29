@@ -4,7 +4,10 @@ use crate::{authorization::identity::Actor, store::Store};
 use aidash_application::{
 	OutsideTx, Result,
 	outside_tx::Within,
-	ports::registry::workbench::sandbox::{Approver, SandboxRepository, SandboxScope},
+	ports::registry::workbench::{
+		DraftAuthority,
+		sandbox::{Approver, SandboxRepository, SandboxScope},
+	},
 };
 use aidash_domain::{
 	identity::Principal,
@@ -102,6 +105,14 @@ impl SandboxRepository for Repository {
 #[async_trait]
 impl SandboxScope for Scope<'_> {
 	async fn draft(&mut self, id: Uuid, lock: bool) -> Result<Draft> {
+		// The policy, credential and browser session before the draft row, the
+		// order an edit of the same draft takes (ADR 0256).
+		if lock {
+			let policy = self.tx.pool().dashboard_policy();
+			crate::bootstrap::draft_authority_scope(self.tx, &self.actor, policy)
+				.lock_identity()
+				.await?;
+		}
 		Ok(AgentDraft::read(self.tx, id, lock).await?.into())
 	}
 	async fn authorize_draft(&mut self, draft: &Draft, action: &str, shares: bool) -> Result<()> {

@@ -124,7 +124,7 @@ async fn admit_pinned(
 		.await?;
 	let snapshot = scope.bindings(task.task_model.as_ref(), &entry).await?;
 	let config = AgentConfig::from_snapshot(&snapshot)?;
-	config.required_model()?;
+	config.run_model(&entry.id, &entry.version)?;
 	// The existing thread/tombstone lock precedes claim's event lock.
 	let thread = scope.prepare_thread(&task, &config, &agent.id).await?;
 	let claimed = scope

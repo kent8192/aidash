@@ -82,6 +82,13 @@ impl ExecutionHome for PageHome {
 		task.status = next;
 		Ok(task.clone())
 	}
+	async fn prerequisite_status(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<TaskStatus> {
+		unreachable!("the page fixture's Task depends on no other")
+	}
 	async fn read_record(
 		&self,
 		_: &mut aidash_application::OutsideTx,

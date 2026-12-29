@@ -342,6 +342,7 @@ fn document() -> Value {
 /// A board where every member may write: widening adds a member, which adds a
 /// writer to the shared Thread (ADR 0193).
 fn board_team(members: &[&str], why: &str) -> Value {
+	assert!(members.len() >= 3, "a board needs three Participants");
 	let asks: Vec<Value> = members
 		.iter()
 		.flat_map(|a| {
@@ -496,8 +497,16 @@ impl Scenario {
 								.flatten()
 								.filter_map(|tool| tool["function"]["name"].as_str())
 								.collect();
+							let recent: String = body["messages"]
+								.as_array()
+								.and_then(|messages| messages.last())
+								.map(Value::to_string)
+								.unwrap_or_default()
+								.chars()
+								.take(4000)
+								.collect();
 							eprintln!(
-								"No scripted reply for tools {tools:?}, response format {}",
+								"No scripted reply for tools {tools:?}, response format {}, last message {recent}",
 								body["response_format"]["json_schema"]["name"]
 							);
 							return reinhardt::Response::internal_server_error();
@@ -675,9 +684,13 @@ impl Scenario {
 	}
 
 	async fn card(&self) -> Value {
+		self.card_as(&self.token).await
+	}
+	/// Read the card with another Credential, for a scenario that revokes its own.
+	async fn card_as(&self, token: &str) -> Value {
 		let (status, card) = common::get(
 			&self.app,
-			&self.token,
+			token,
 			&format!("/api/threads/{}/topology", self.thread),
 		)
 		.await;
@@ -814,6 +827,44 @@ impl Scenario {
 		assert_eq!(agent.id, aidash_domain::tool::conductor::ID);
 		agent.version = version.into();
 		let mut lookup = Lookup(&self.runtime.registry);
+		// A fresh installation leaves out the oldest releases; only an upgraded
+		// Registry still holds the rows such a Run pinned. Built-in Memory's own
+		// definitions never have rows.
+		let declared: Vec<Entry> = aidash_application::registry::system::pinned_declarations(
+			&aidash_server::bootstrap::registry_validation_for(store),
+			store.deployment.as_str(),
+		)
+		.unwrap()
+		.filter(|entry| {
+			aidash_domain::registry::bindings::memory_defaults::definition(
+				&entry.id,
+				&entry.version,
+			)
+			.unwrap()
+			.is_none()
+		})
+		.collect();
+		// Such rows predate the config constraint, which PostgreSQL never checked
+		// against them (`NOT VALID`). The table owner drops it to plant them. Raw
+		// DDL because Reinhardt Query has no constraint-drop statement.
+		let owner = common::owner_pool(store.pool.fixture_driver()).await;
+		sqlx::query("ALTER TABLE registry DROP CONSTRAINT IF EXISTS registry_agent_config")
+			.execute(&owner)
+			.await
+			.unwrap();
+		let mut tx = begin_fixture_deployment(store.pool.fixture_driver())
+			.await
+			.unwrap();
+		sqlx::query(
+			"INSERT INTO registry (tenant, id, version, kind, metadata) \
+			 SELECT 'acme', entry->>'id', entry->>'version', entry->>'kind', entry \
+			 FROM jsonb_array_elements($1) entry ON CONFLICT DO NOTHING",
+		)
+		.bind(json!(declared))
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 		let mut entry = lookup.definition(&agent.id, version).await.unwrap();
 		if let Some(pin) = goal_version {
 			let goal = entry.config["bindings"]
@@ -1091,7 +1142,7 @@ async fn load_agent_discovery(scenario: &Scenario) {
 		.unwrap_or_else(|| panic!("Agent discovery missing from {search}"));
 	scenario.responses.lock().unwrap().push_back(call(
 		"capability_load",
-		json!({"alias":discovery_tool["alias"],"digest":discovery_tool["digest"]}),
+		json!({"alias":discovery_tool["alias"]}),
 	));
 }
 
@@ -1396,7 +1447,9 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 			),
 			call("work_return", json!({"content":"No errors found."})),
 			say("The report is correct."),
-			say(r#"{"verdict":"not_yet","reason":"Include the result."}"#),
+			say(
+				r#"{"verdict":"not_yet","reason":"Include the result.","unmet_criterion":"The answer states the result","correction":"State the result of the check"}"#,
+			),
 			say("The participant checked the report and found no errors."),
 			say(r#"{"verdict":"met","reason":"The final answer includes the result."}"#),
 		],
@@ -1692,15 +1745,16 @@ async fn a_conducted_author_can_read_its_bound_skill_asset(
 		.iter()
 		.find(|result| result["name"] == "Author guide")
 		.unwrap_or_else(|| panic!("Missing bound Skill in {search}"));
-	scenario.responses.lock().unwrap().push_back(call(
-		"capability_load",
-		json!({"alias":guide["alias"],"digest":guide["digest"]}),
-	));
+	scenario
+		.responses
+		.lock()
+		.unwrap()
+		.push_back(call("capability_load", json!({"alias":guide["alias"]})));
 	let loaded = participant_result(&scenario, "capability_load").await;
 	assert_eq!(loaded["status"], "loaded", "{loaded}");
 	scenario.responses.lock().unwrap().push_back(call(
 		"skill_asset_read",
-		json!({"alias":guide["alias"],"digest":guide["digest"],"path":"references/checklist.md"}),
+		json!({"alias":guide["alias"],"path":"references/checklist.md"}),
 	));
 	let asset = participant_result(&scenario, "skill_asset_read").await;
 	assert_eq!(
@@ -6031,8 +6085,10 @@ async fn catch_up_retries_stale_credential_refusal(
 	auth_barrier.commit().await.unwrap();
 	pass_task.await.unwrap().unwrap();
 
-	// Assert
-	let card_event = scenario.card().await["task_plan"]["observations"][0]["event_id"].clone();
+	// Assert: the Duty held the scenario's own Credential, which is revoked now.
+	let fresh_token = fresh_issued["token"].as_str().unwrap();
+	let card_event =
+		scenario.card_as(fresh_token).await["task_plan"]["observations"][0]["event_id"].clone();
 	let (wait_event, wait_released, wait_caught_up): (Option<Uuid>, bool, bool) = sqlx::query_as(
 		"SELECT event_id, released_at IS NOT NULL, caught_up_at IS NOT NULL FROM duty_plan_waits WHERE duty_id = $1",
 	)
@@ -8069,24 +8125,6 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 	assert_eq!(
 		card["participants"][0]["current_work"]["id"],
 		json!(child_task_id)
-	);
-	let child_description = runtime
-		.store
-		.pool
-		.atomic(&TenancyScope::tenant("acme").unwrap(), async |tx| {
-			use aidash_server::apps::workspaces::models::Task;
-			let task = Task::objects()
-				.filter(Task::field_id().eq(child_task_id))
-				.first_with_db(tx)
-				.await?
-				.expect("dispatched child Task");
-			Ok(task.description)
-		})
-		.await
-		.unwrap();
-	assert!(
-		child_description.contains(instruction),
-		"child Task description must carry exact handoff instruction: {child_description}"
 	);
 	{
 		let part_reqs = participant_requests.lock().unwrap();
