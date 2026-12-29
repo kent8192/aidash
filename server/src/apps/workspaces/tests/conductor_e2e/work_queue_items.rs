@@ -1641,6 +1641,12 @@ async fn current_auth_checks_gate_card_and_replay_after_revision(
 		);
 	}
 
+	// The Collector and the Feeder still work after the revision, for more turns
+	// than the short single-Run budget of `until`.
+	tick_until_card(&scenario, "the Conductor finished", 250, |card| {
+		card["conductor"]["state"] == "completed"
+	})
+	.await;
 	let completed_a = scenario.until(RunPhase::Completed).await;
 	assert!(
 		completed_a.causes.current_wait.is_none(),

@@ -767,7 +767,9 @@ impl Store {
 		// derived runtimes. They do not run the execution worker.
 		store.process_recovery_pool = Some(store.pool.clone());
 		store.standalone_gateway = true;
-		Ok(store)
+		// A gateway serves untrusted traffic, and its role may not read the
+		// placement of a Node (#2829).
+		Ok(store.with_journal_cache(std::sync::Arc::new(crate::cache::JournalCache::off())))
 	}
 
 	async fn from_pools(

@@ -114,15 +114,19 @@ impl Run {
 		expected_node: Option<&str>,
 		expected_thread: Option<Uuid>,
 	) -> Result<Option<serde_json::Value>> {
+		// Only a cache key needs the placement, and only a role that keeps a
+		// cache may read it.
+		let placement = if cache.is_off() {
+			"''::text"
+		} else {
+			"public.aidash_cache_placement(te.tenant, te.node)"
+		};
 		let mut verify = Query::select();
 		verify
 			.column((Alias::new("te"), Alias::new("tenant")))
 			.column((Alias::new("te"), Alias::new("node")))
 			.column((Alias::new("te"), Alias::new("thread_id")))
-			.expr_as(
-				Expr::cust("public.aidash_cache_placement(te.tenant, te.node)"),
-				Alias::new("placement"),
-			)
+			.expr_as(Expr::cust(placement), Alias::new("placement"))
 			.expr_as(
 				crate::database::native::committed_row(Some("te")),
 				Alias::new("committed"),
@@ -146,7 +150,7 @@ impl Run {
 			return Ok(None);
 		}
 		let placement: String = row.try_get("placement")?;
-		let committed: bool = row.try_get("committed")?;
+		let cacheable = row.try_get::<bool>("committed")? && !cache.is_off();
 		let identity = crate::cache::BindingIdentity {
 			deployment: deployment.to_owned(),
 			placement,
@@ -155,7 +159,7 @@ impl Run {
 			thread_id,
 			run_id: id,
 		};
-		if committed && let Some(snapshot) = cache.get_binding_snapshot(&identity).await {
+		if cacheable && let Some(snapshot) = cache.get_binding_snapshot(&identity).await {
 			return Ok(Some(snapshot));
 		}
 		let snapshot: Option<serde_json::Value> = crate::database::native::query_scalar(
@@ -170,7 +174,7 @@ impl Run {
 		let Some(snapshot) = snapshot.filter(|value| !value.is_null()) else {
 			return Ok(None);
 		};
-		if committed {
+		if cacheable {
 			cache
 				.publish_binding_snapshot(&identity, snapshot.clone())
 				.await;

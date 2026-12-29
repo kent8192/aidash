@@ -2011,11 +2011,6 @@ the `FOR KEY SHARE` lock on `node_names` during Node purge without table-level
 `UPDATE` privileges on Directory-owned `node_names`. Reversal drops only the
 function.
 
-`identity/0208_preview_cache_placement` (after `identity/0207_read_recheck_indexes`,
-#2829) lets `aidash_preview` execute `public.aidash_cache_placement(text, text)`.
-The preview gateway needs the placement to read its tenant cache, and it is not a
-member of the role the other processes use. Reversal takes the grant away again.
-
 `execution/0349_first_pod_refusals` (after `execution/0348_drive_reads_by_run`,
 #2824) adds the nullable `execution_task_layer_commands.refusal`. An `EnsurePod`
 command keeps the Runner refusal there that only a person can end, so that a
