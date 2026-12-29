@@ -911,6 +911,7 @@ impl Store {
 	pub fn with_journal_cache(mut self, cache: std::sync::Arc<crate::cache::JournalCache>) -> Self {
 		self.pool = self.pool.with_journal_cache(cache.clone());
 		self.control_pool = self.control_pool.with_journal_cache(cache.clone());
+		self.restoration_pool = self.restoration_pool.with_journal_cache(cache.clone());
 		self.process_recovery_pool = self
 			.process_recovery_pool
 			.map(|pool| pool.with_journal_cache(cache.clone()));
