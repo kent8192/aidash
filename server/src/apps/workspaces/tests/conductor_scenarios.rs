@@ -675,9 +675,13 @@ impl Scenario {
 	}
 
 	async fn card(&self) -> Value {
+		self.card_as(&self.token).await
+	}
+	/// Read the card with another Credential, for a scenario that revokes its own.
+	async fn card_as(&self, token: &str) -> Value {
 		let (status, card) = common::get(
 			&self.app,
-			&self.token,
+			token,
 			&format!("/api/threads/{}/topology", self.thread),
 		)
 		.await;
@@ -6031,8 +6035,10 @@ async fn catch_up_retries_stale_credential_refusal(
 	auth_barrier.commit().await.unwrap();
 	pass_task.await.unwrap().unwrap();
 
-	// Assert
-	let card_event = scenario.card().await["task_plan"]["observations"][0]["event_id"].clone();
+	// Assert: the Duty held the scenario's own Credential, which is revoked now.
+	let fresh_token = fresh_issued["token"].as_str().unwrap();
+	let card_event =
+		scenario.card_as(fresh_token).await["task_plan"]["observations"][0]["event_id"].clone();
 	let (wait_event, wait_released, wait_caught_up): (Option<Uuid>, bool, bool) = sqlx::query_as(
 		"SELECT event_id, released_at IS NOT NULL, caught_up_at IS NOT NULL FROM duty_plan_waits WHERE duty_id = $1",
 	)
