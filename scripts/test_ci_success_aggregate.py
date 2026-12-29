@@ -1,4 +1,5 @@
 """Verify CI Success aggregate rules and ADR 0264 workflow invariants."""
+import fnmatch
 import importlib.util
 import json
 import os
@@ -21,6 +22,24 @@ SCRIPT = textwrap.dedent(re.search(r"<<'PY'\n(.*?)\n\s*PY\n", JOB, re.DOTALL).gr
 _SCOPE_SPEC = importlib.util.spec_from_file_location("ci_scope", ROOT / "scripts" / "ci_scope.py")
 ci_scope = importlib.util.module_from_spec(_SCOPE_SPEC)
 _SCOPE_SPEC.loader.exec_module(ci_scope)
+
+# Tests of local rigs and one-off tools. No workflow runs them; add new test files to ci.yml instead.
+LOCAL_ONLY_TESTS = {
+    "test_administrator_fixture.py",
+    "test_capability_exposure.py",
+    "test_compose_workloads.py",
+    "test_context_recovery_optimizer.py",
+    "test_home_ledger_drill.py",
+    "test_migration_schema_test.py",
+    "test_provider_tools_schema.py",
+    "test_repair_build.py",
+    "test_rig_monitor.py",
+    "test_rig_preflight.py",
+    "test_rig_report.py",
+    "test_rig_routes.py",
+    "test_stripe_sandbox_spike.py",
+    "test_workload_rotation.py",
+}
 
 
 def run_aggregate(results, *, mode="full", required_jobs=None, develop_desktop_ci="true"):
@@ -497,6 +516,17 @@ else:
                         f"{wf_name}:{job_id} must verify post-cache reserve before compiling",
                     )
             self.assertGreater(checked, 0, wf_name)
+
+    def test_every_script_test_runs_in_ci(self):
+        """A test file which no step or script names never fails, so nobody notices that it stopped running."""
+        callers = [*WORKFLOWS.glob("*.yml"), *(ROOT / "scripts").glob("*.sh")]
+        named = set(re.findall(r"test_[\w*]+\.py", "".join(path.read_text() for path in callers)))
+        idle = {
+            path.name
+            for path in (ROOT / "scripts").glob("test_*.py")
+            if not any(fnmatch.fnmatchcase(path.name, pattern) for pattern in named)
+        }
+        self.assertEqual(idle, LOCAL_ONLY_TESTS)
 
     def test_all_external_action_pins_use_full_40_hex_commit_shas(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):

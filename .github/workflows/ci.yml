@@ -968,6 +968,7 @@ jobs:
         with:
           version: v4.1.4
       - run: python3 -m pip install PyYAML==6.0.3
+      - run: python3 -m unittest discover -s scripts -p test_local_activation.py
       - run: python3 -m unittest discover -s scripts -p test_helm_execution.py
       - run: python3 -m unittest discover -s scripts -p test_standalone_deployment.py
   licensing:
