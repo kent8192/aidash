@@ -12,6 +12,7 @@ use crate::apps::registry::services::script_deps::ValidatedDependencyLock;
 use crate::database::visibility::VisibilityEpoch;
 use crate::{Error, Result, domain::Run, store::Store};
 use aidash_application::ports::capabilities::pod_operations::PodContext;
+use aidash_application::registry::system::can_admit_without_catalog_approval;
 use aidash_domain::{registry::EntityRef, tool::script::ScriptToolConfig};
 use serde_json::Value;
 use uuid::Uuid;
@@ -207,19 +208,23 @@ async fn allowed(
 			"this Script tool call belongs to another Node".into(),
 		));
 	}
-	catalog_approvals::require_current(&mut access.tx, &record.tenant, &node, &tool)
-		.await
-		.map_err(|error| {
-			if error.is_forbidden() {
-				Error::Invalid(format!(
+	let approved =
+		catalog_approvals::require_current(&mut access.tx, &record.tenant, &node, &tool).await;
+	let definition = catalog_approvals::definition(&mut access.tx, &tool).await?;
+	match approved {
+		Ok(()) => {}
+		// A built-in app's tool needs no approval, so it has none to hold.
+		Err(error) if error.is_forbidden() => {
+			if !can_admit_without_catalog_approval(&definition) {
+				return Err(Error::Invalid(format!(
 					"{}@{} is no longer approved on this Node",
 					tool.id, tool.version
-				))
-			} else {
-				error
+				)));
 			}
-		})?;
-	let config = script_config(&catalog_approvals::definition(&mut access.tx, &tool).await?)?;
+		}
+		Err(error) => return Err(error),
+	}
+	let config = script_config(&definition)?;
 	let bundles = runnable(&mut **access.tx, &record.tenant, &tool, &config).await?;
 	Ok((config, bundles))
 }

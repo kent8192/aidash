@@ -33,6 +33,8 @@ pub(super) async fn with_runner_profile() {
 	let output = tokio::process::Command::new(std::env::current_exe().unwrap())
 		.args(["--exact", test])
 		.env("AIDASH_CAPABILITY_PROFILE", profile)
+		// The Registry offers Live previews only with a preview domain.
+		.env("AIDASH_PREVIEW_DOMAIN", "preview-fixture.example")
 		.env("AIDASH_SCRATCH_PATCH_TEST_CHILD", "1")
 		.env("AIDASH_POLICY_WAIT_SECONDS", "10")
 		.env(
@@ -54,17 +56,26 @@ pub(super) async fn with_runner_profile() {
 fn patch_runner(patch_dispatch: PatchDispatch) -> Arc<reinhardt::ServerRouter> {
 	let PatchDispatch { entered, release } = patch_dispatch;
 	let receipt = std::sync::Mutex::new(None);
+	let pod = ObservedPod::new("volume-1");
+	let observed = pod.clone();
 	Arc::new(
 		reinhardt::test::stub::StubRouter::new()
 			// The patch is claimed for the volume this receipt names.
-			.post("/v3/tasks/{task}/pods/ensure", |_| async {
-				Ok(reinhardt::Response::ok()
-					.with_json(&json!({
-						"protocol":"aidash-runner/3", "pod":"pod", "claim":"claim",
-						"claim_uid":"volume-1",
-					}))
-					.unwrap())
+			.get("/v3/task-pods/observations", move |_| {
+				let observations = observed.observations();
+				async move {
+					Ok(reinhardt::Response::ok()
+						.with_json(&observations)
+						.unwrap())
+				}
 			})
+			.post(
+				"/v3/tasks/{task}/pods/ensure",
+				move |request: reinhardt::Request| {
+					let accepted = pod.ensure(&request.json::<Value>().unwrap());
+					async move { Ok(reinhardt::Response::ok().with_json(&accepted).unwrap()) }
+				},
+			)
 			.post(
 				"/v3/tasks/{task}/files/patch",
 				move |request: reinhardt::Request| {
@@ -124,6 +135,7 @@ async fn scratch_patch_claim_survives_runner_reply_loss(
 	#[from(capability_fixture)]
 	#[with("aidash://execution-test",_endpoint.clone(),FixtureRunner::Stub(_endpoint.clone()))]
 	core: CoreFuture,
+	worker_control: WorkerControl,
 ) {
 	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
 		with_runner_profile().await;
@@ -131,6 +143,7 @@ async fn scratch_patch_claim_survives_runner_reply_loss(
 	}
 	let c = core.await;
 	let run = admit(&c).await;
+	let _worker = start_capability_worker(&c.f.store, worker_control);
 	let path = format!("/api/executions/{}/patch", run.id);
 	let input = json!({
 		"idempotency_key":Uuid::new_v4(),

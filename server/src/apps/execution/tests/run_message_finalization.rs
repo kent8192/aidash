@@ -1264,6 +1264,13 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+	sqlx::query("INSERT INTO authorization_run_outputs (run_id, tenant, thread_id, resource_kind, resource_id) VALUES ($1, 'acme', $2, 'delegated_task', $3)")
+		.bind(run.id)
+		.bind(run.thread_id)
+		.bind(child.id)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
 	let abandoning = vec![aidash_domain::unassigned::UnassignedTask {
 		id: child.id,
 		title: child.title.clone(),

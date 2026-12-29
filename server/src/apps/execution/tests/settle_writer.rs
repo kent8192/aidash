@@ -649,6 +649,13 @@ impl Readers {
 		}
 	}
 
+	/// Keep the Card's turn, so that only the test itself delivers notices. A
+	/// control change otherwise starts a delivery of its own (#2704), which may
+	/// run between any two steps of the test.
+	fn hold_turn(&self) -> settle::Turn {
+		settle::Turn::take(self.card).expect("no other turn runs on this Card yet")
+	}
+
 	async fn notices(&self) -> Vec<String> {
 		sqlx::query_scalar(
 			"SELECT content FROM run_inputs WHERE run_id=$1 AND idempotency_key LIKE 'team-notice:%'",
@@ -1567,6 +1574,7 @@ async fn for_update_vs_run_inbox_heads_fk_respects_leaf_rule(
 	let rig = Readers::new(database, 1).await;
 	let pool = rig.store.pool.fixture_driver();
 	let child_id = rig.readers[0].0.id;
+	let _turn = rig.hold_turn();
 	rig.store
 		.control(&rig.scope, child_id, aidash_domain::RunControlAction::Pause)
 		.await
@@ -1648,6 +1656,7 @@ async fn reverse_order_open_resume_reopen_delivers_only_latest_generation(
 	let rig = Readers::new(database, 1).await;
 	let run = rig.readers[0].0.id;
 	let pool = rig.store.pool.fixture_driver();
+	let _turn = rig.hold_turn();
 
 	// Open gen 1 (manual_pause) -> resolve gen 1 (resume) -> reopen gen 2 (safety_stop).
 	rig.store
@@ -1717,6 +1726,7 @@ async fn tenant_deletion_sets_explicit_provenance_and_blocks_intervention_delive
 	let rig = Readers::new(database, 1).await;
 	let run = rig.readers[0].0.id;
 	let pool = rig.store.pool.fixture_driver();
+	let _turn = rig.hold_turn();
 	let before_rev: i64 =
 		sqlx::query_scalar("SELECT control_revision FROM task_executions WHERE id = $1")
 			.bind(run)
@@ -1736,6 +1746,33 @@ async fn tenant_deletion_sets_explicit_provenance_and_blocks_intervention_delive
 			.await
 			.unwrap();
 	assert_eq!(after_pause_rev, before_rev + 1);
+
+	// A deletion stops the Runs that hold an authority, as every admitted Run does.
+	let authorization = crate::authorization::Authorization {
+		pool: rig.store.pool.clone(),
+	};
+	let credential = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap()
+	.credential
+	.id;
+	for id in [run, rig.conductor] {
+		sqlx::query(
+			"INSERT INTO authorization_execution \
+			 (run_id, task_id, thread_id, tenant, credential_id, root_subject, subject_chain) \
+			 SELECT id, task_id, thread_id, tenant, $2, 'alice', ARRAY['alice', 'fixture'] \
+			 FROM task_executions WHERE id = $1",
+		)
+		.bind(id)
+		.bind(credential)
+		.execute(pool)
+		.await
+		.unwrap();
+	}
 
 	// Record Tenant Deletion directly in a Tenant-scoped transaction.
 	let mut del_tx = rig.store.pool.begin(&rig.scope).await.unwrap();
@@ -1841,6 +1878,24 @@ async fn card_writer_fair_dispatch_settles_request_despite_blocked_intervention(
 ) {
 	let rig = Readers::new(database, 1).await;
 	let child_id = rig.readers[0].0.id;
+
+	// Block Intervention delivery by holding an exclusive row lock on the Conductor row.
+	// It is held before the pause, whose own task delivers the notice otherwise (#2704).
+	let mut blocker = rig.store.pool.begin_elsewhere(&rig.scope).await.unwrap();
+	crate::database::lock_order::scalar_one::<Uuid>(
+		blocker.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(rig.conductor)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column("id")
+			.from("task_executions")
+			.and_where(Expr::col("id").eq(Expr::value(rig.conductor)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	rig.store
 		.control(&rig.scope, child_id, aidash_domain::RunControlAction::Pause)
 		.await
@@ -1894,23 +1949,6 @@ async fn card_writer_fair_dispatch_settles_request_despite_blocked_intervention(
 		)
 		.await
 		.unwrap();
-
-	// Block Intervention delivery by holding an exclusive row lock on the Conductor row.
-	let mut blocker = rig.store.pool.begin_elsewhere(&rig.scope).await.unwrap();
-	crate::database::lock_order::scalar_one::<Uuid>(
-		blocker.as_mut(),
-		crate::database::lock_order::LockResource::TaskExecutions,
-		vec![crate::database::lock_order::LockKey::Uuid(rig.conductor)],
-		crate::database::lock_order::LockMode::Update,
-		None,
-		Query::select()
-			.column("id")
-			.from("task_executions")
-			.and_where(Expr::col("id").eq(Expr::value(rig.conductor)))
-			.to_owned(),
-	)
-	.await
-	.unwrap();
 
 	let threads = tokio::time::timeout(
 		std::time::Duration::from_secs(10),

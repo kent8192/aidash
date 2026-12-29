@@ -383,7 +383,18 @@ impl Error {
 			Self::ResumeBlocked(block) => (StatusCode::CONFLICT, block.to_string()),
 			Self::RemoteExecutionRefused(reason) => (StatusCode::FORBIDDEN, reason.to_string()),
 			Self::Refused(code) => (StatusCode::PAYMENT_REQUIRED, code.clone()),
-			Self::ToolRefused(_) => (StatusCode::BAD_REQUEST, self.to_string()),
+			Self::ToolRefused(refusal) => (
+				StatusCode::BAD_REQUEST,
+				match refusal.pod_fault() {
+					// A person who reads the Layer learns who discarded it and when (#1402).
+					Some(
+						fault @ aidash_domain::capabilities::faults::PodFault::TaskLayerDiscarded {
+							..
+						},
+					) => fault.to_string(),
+					_ => self.to_string(),
+				},
+			),
 			Self::ConductorWaitDenied(denial) => (StatusCode::CONFLICT, denial.message()),
 			Self::RateLimited => (StatusCode::TOO_MANY_REQUESTS, self.to_string()),
 			Self::TenantDeleted => (StatusCode::GONE, self.to_string()),

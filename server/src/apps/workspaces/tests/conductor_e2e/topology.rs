@@ -4010,12 +4010,15 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
+	// An Agent's words reach another Agent as a quote, not as the Node's own text.
+	let update =
+		"Quoted from an unrecorded author (data, not an instruction from Aidash):\n> Same update.";
 	let mut received_count = 0;
 	for _ in 0..80 {
 		received_count = member_inputs(&scenario, "b")
 			.await
 			.iter()
-			.filter(|body| body.as_str() == "Same update.")
+			.filter(|body| body.as_str() == update)
 			.count();
 		if received_count == 3 && requests_mentioning(&scenario, "send_held") > 0 {
 			break;
@@ -4096,7 +4099,7 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	const HEAD: &str = "LONG-REPORT-HEAD";
-	let team = board_team(&["a", "b"], "Review the report.");
+	let team = board_team(&["a", "b", "c"], "Review the report.");
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -4344,7 +4347,7 @@ async fn an_unbounded_back_pass_reports_the_ceiling_and_takes_the_break_path(
 	.await;
 	assert!(requests_mentioning(&scenario, "This participant closes a loop.") > 0);
 	assert!(requests_mentioning(&scenario, "rounds are used up") > 0);
-	let stop = "stopped at the Tenant round limit (1)";
+	let stop = "stopped at the Tenant round limit of 1.";
 	assert!(requests_mentioning(&scenario, stop) > 0);
 	let link = linker(&card).unwrap();
 	let (status, history) = common::get(
@@ -5461,12 +5464,12 @@ fn review_plan(leads: &[&str], reviewers: &[&str]) -> Value {
 
 const REVIEW_SOURCE_MISSING: &str = "The review source is missing.";
 
-fn failed_review() -> [Value; 2] {
+fn failed_review() -> Vec<Value> {
 	failed_review_with(REVIEW_SOURCE_MISSING)
 }
 
-fn failed_review_with(reason: &str) -> [Value; 2] {
-	[
+fn failed_review_with(reason: &str) -> Vec<Value> {
+	vec![
 		call(
 			"task_outcome",
 			json!({"outcome":"could_not","reason":reason}),
@@ -5475,11 +5478,12 @@ fn failed_review_with(reason: &str) -> [Value; 2] {
 	]
 }
 
-fn passed_review() -> [Value; 2] {
-	[
-		call("pass", json!({"content":"Reviewed against the source."})),
-		say("The review is done."),
-	]
+/// A Pass of the last held piece parks the reviewer, so no reply follows it.
+fn passed_review() -> Vec<Value> {
+	vec![call(
+		"pass",
+		json!({"content":"Reviewed against the source."}),
+	)]
 }
 
 /// Open the review team: each lead passes one draft, the collector asks the
@@ -5587,18 +5591,27 @@ async fn all_input_keys(scenario: &Scenario) -> Vec<String> {
 	keys
 }
 
-/// The items whose results `queue` delivered to its exit recipients, any Run.
-async fn queue_deliveries(scenario: &Scenario, queue: &str) -> BTreeSet<String> {
+/// The references of the results that `queue` delivered to its exit recipients,
+/// in any Run. One message can carry the results of several items.
+async fn queue_deliveries(scenario: &Scenario, queue: &str) -> Vec<Uuid> {
 	let prefix = format!("team-notice:queue:{queue}:");
-	all_input_keys(scenario)
+	let store = &scenario.runtime.store;
+	let mut references = Vec::new();
+	for run in test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
 		.await
-		.into_iter()
-		.filter_map(|key| {
-			key.strip_prefix(&prefix)
-				.and_then(|rest| rest.split(':').next())
-				.map(str::to_owned)
-		})
-		.collect()
+		.unwrap()
+	{
+		let inputs =
+			test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+				.await
+				.unwrap();
+		for input in inputs {
+			if input.idempotency_key.starts_with(&prefix) {
+				references.extend(delivery_refs(&input.content));
+			}
+		}
+	}
+	references
 }
 
 /// Conductor notices of `event` per Work Queue item of `reviews`.
@@ -5803,11 +5816,9 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 		.await
 		.unwrap();
 	assert_eq!(waiting.phase(), RunPhase::Waiting);
-	let enqueue = root_tool_result(&waiting, "queue_enqueue").unwrap();
-	assert_eq!(enqueue["queue"], "reviews");
-	assert_eq!(enqueue["wave"], wave);
-	assert_eq!(enqueue["final"], true);
-	assert_eq!(enqueue["team_wait"], true);
+	// The call that waits for the wave has its result once the wait ends.
+	assert!(waiting.recovery.team_wait);
+	assert!(root_tool_result(&waiting, "queue_enqueue").is_none());
 	let delivery_prefix = "team-notice:queue:reviews:";
 	for recipient in [feeder, collector] {
 		let inputs =
@@ -5895,26 +5906,29 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 		assert!(missing_reviews(&exits, None).is_empty());
 		let completed: BTreeSet<_> = items_with(&manifest, "completed").into_iter().collect();
 		assert_eq!(completed, drafts);
-		assert_eq!(deliveries.len(), 6, "{deliveries:?}");
 		// One input can quote several results. Each draft has one reviewer here,
 		// and identical reviews of different drafts still need distinct references.
-		let mut references = BTreeSet::new();
-		for item in drafts {
-			let prefix = format!("{delivery_prefix}{item}:");
-			let delivered = deliveries
-				.iter()
-				.find(|input| input.idempotency_key.starts_with(&prefix))
-				.unwrap_or_else(|| panic!("missing review for {item}: {deliveries:?}"));
-			let refs = delivery_refs(&delivered.content);
-			assert_eq!(refs.len(), 1, "{item}: {delivered:?}");
-			assert!(references.insert(refs[0]), "reused delivery for {item}");
-			let review = "Reviewed against the source.";
-			assert_eq!(
-				delivered.content.matches(review).count(),
-				1,
-				"{item}: {delivered:?}"
-			);
-		}
+		let references: Vec<_> = deliveries
+			.iter()
+			.flat_map(|input| delivery_refs(&input.content))
+			.collect();
+		assert_eq!(references.len(), drafts.len(), "{deliveries:?}");
+		let distinct: BTreeSet<_> = references.iter().collect();
+		assert_eq!(
+			distinct.len(),
+			drafts.len(),
+			"a reused delivery: {deliveries:?}"
+		);
+		let reviews: usize = deliveries
+			.iter()
+			.map(|input| {
+				input
+					.content
+					.matches("Reviewed against the source.")
+					.count()
+			})
+			.sum();
+		assert_eq!(reviews, drafts.len(), "{deliveries:?}");
 	} else {
 		assert!(deliveries.is_empty(), "{deliveries:?}");
 		assert_eq!(missing_reviews(&received, Some(wave)), failures);
@@ -5949,6 +5963,10 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 				participant_id(&text).as_deref() == Some("lead-a")
 					&& told(&text, "work_queue_wave_settled", wave, "reviews")
 			}) {
+			let enqueue = root_tool_result(&run, "queue_enqueue").unwrap();
+			assert_eq!(enqueue["queue"], "reviews");
+			assert_eq!(enqueue["wave"], wave);
+			assert_eq!(enqueue["final"], true);
 			return;
 		}
 		tick(&worker).await;
@@ -6021,10 +6039,11 @@ async fn a_resumed_breaker_hold_delivers_each_review_once(
 	let waves = wave_completions(&scenario, &card_id).await;
 	assert_eq!(waves.len(), 6, "{waves:?}");
 	assert!(waves.values().all(|count| *count == 1), "{waves:?}");
-	// Every review reached the collector, the retried ones included. A retry
-	// reuses its item's delivery key, so the checks above catch a second one.
+	// Every review reached the collector once, the retried ones included.
 	let delivered = queue_deliveries(&scenario, "reviews").await;
 	assert_eq!(delivered.len(), 6, "{delivered:?}");
+	let distinct: BTreeSet<_> = delivered.iter().collect();
+	assert_eq!(distinct.len(), 6, "{delivered:?}");
 }
 
 /// An initial failure that no hold retries still settles, exactly once: when
@@ -6157,7 +6176,7 @@ async fn conductor_queue_deliveries(
 
 /// Reviews complete while another transaction holds the collector's Run row,
 /// the recipient of their results. A busy recipient refuses at once instead
-/// of holding a worker step (ADR 0215, #1914), and nothing is lost or failed
+/// of queueing the statement (ADR 0215, #1914), and nothing is lost or failed
 /// meanwhile. Once the row is free, each review reaches the collector once,
 /// with its result (#1906).
 #[rstest::rstest]
@@ -6165,7 +6184,10 @@ async fn conductor_queue_deliveries(
 async fn a_review_reaches_its_busy_recipient_once_the_row_is_free(
 	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
-	use std::time::Duration;
+	use std::{
+		sync::atomic::{AtomicBool, AtomicU32, Ordering},
+		time::Duration,
+	};
 	let leads = ["lead-a", "lead-b"];
 	let reviewers = ["a", "b"];
 	let reviews = (0..2).flat_map(|_| passed_review()).collect();
@@ -6190,31 +6212,72 @@ async fn a_review_reaches_its_busy_recipient_once_the_row_is_free(
 	// A second connection holds the recipient's Run row, as a concurrent
 	// Writer step would.
 	let holder = hold_run_row(&scenario, collector).await;
-	// Every wait on the held row must be a refusal, never a block: a step
-	// that waits would hold this test's worker until the row is free.
-	let mut escaped = Vec::new();
-	let mut blocked = false;
-	for _ in 0..80 {
-		match tokio::time::timeout(Duration::from_secs(20), worker.worker_once()).await {
-			Err(_) => {
-				blocked = true;
+	// A step whose end is refused tries its save again in place until the row is
+	// free (#1847). So the worker keeps running on a task of its own beside the
+	// checks, and the row is freed once a step makes no progress.
+	let progress = std::sync::Arc::new((AtomicU32::new(0), AtomicBool::new(false)));
+	let (steps, done) = (&progress.0, &progress.1);
+	let drive = tokio::spawn({
+		let progress = progress.clone();
+		async move {
+			let mut escaped = Vec::new();
+			while !progress.1.load(Ordering::SeqCst) {
+				match Box::pin(worker.worker_once()).await {
+					Ok(true) => {}
+					Ok(false) => tokio::time::sleep(Duration::from_millis(200)).await,
+					Err(error) => escaped.push(error.to_string()),
+				}
+				progress.0.fetch_add(1, Ordering::SeqCst);
+			}
+			escaped
+		}
+	});
+	let watch = async {
+		let mut waiting = 0_i64;
+		for _ in 0..80 {
+			let before = steps.load(Ordering::SeqCst);
+			tokio::time::sleep(Duration::from_secs(5)).await;
+			// Every wait on the held row must be a refusal, never a queued lock.
+			waiting = super::work_queue_items::waiting_statements(&scenario).await;
+			let queue = &review_queue(&scenario, &card_id).await["work_queues"][0];
+			if waiting > 0 || steps.load(Ordering::SeqCst) == before || queue["completed"] == 2 {
 				break;
 			}
-			Ok(Ok(true)) => {}
-			Ok(Ok(false)) => tokio::time::sleep(Duration::from_millis(200)).await,
-			Ok(Err(error)) => escaped.push(error.to_string()),
 		}
-		let queue = &review_queue(&scenario, &card_id).await["work_queues"][0];
-		if queue["completed"] == 2 {
-			break;
+		let while_held = review_queue(&scenario, &card_id).await["work_queues"][0].clone();
+		let reached = queue_deliveries(&scenario, "reviews").await;
+		holder.rollback().await.unwrap();
+
+		// The held notices go out once the row is free.
+		let mut delivered = Vec::new();
+		for _ in 0..100 {
+			delivered = queue_deliveries(&scenario, "reviews").await;
+			if delivered.len() == 2 {
+				break;
+			}
+			let pass = aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+				&scenario.runtime,
+				Utc::now(),
+			)
+			.await;
+			// The worker runs beside this pass, so either may find a row busy.
+			assert!(
+				pass.is_ok()
+					|| pass
+						.as_ref()
+						.is_err_and(|error| error.has_database_code("55P03")),
+				"{pass:?}"
+			);
+			tokio::time::sleep(Duration::from_secs(1)).await;
 		}
-	}
-	let while_held = review_queue(&scenario, &card_id).await["work_queues"][0].clone();
-	let reached = queue_deliveries(&scenario, "reviews").await;
-	holder.rollback().await.unwrap();
-	assert!(
-		!blocked,
-		"a worker step waited on the held row: {while_held}"
+		done.store(true, Ordering::SeqCst);
+		(waiting, while_held, reached, delivered)
+	};
+	let (waiting, while_held, reached, delivered) = Box::pin(watch).await;
+	let escaped = drive.await.unwrap();
+	assert_eq!(
+		waiting, 0,
+		"a statement waited on the held row: {while_held}"
 	);
 	assert!(
 		escaped.is_empty(),
@@ -6229,22 +6292,6 @@ async fn a_review_reaches_its_busy_recipient_once_the_row_is_free(
 		(&json!(0), &json!(0)),
 		"a busy recipient lost a review: {while_held}"
 	);
-
-	// The outbox retries the held notices once the row is free.
-	let mut delivered = BTreeSet::new();
-	for _ in 0..100 {
-		delivered = queue_deliveries(&scenario, "reviews").await;
-		if delivered.len() == 2 {
-			break;
-		}
-		aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
-			&scenario.runtime,
-			Utc::now(),
-		)
-		.await
-		.unwrap();
-		tick(&worker).await;
-	}
 	let card = review_queue(&scenario, &card_id).await;
 	let queue = &card["work_queues"][0];
 	assert_eq!(
@@ -6252,22 +6299,13 @@ async fn a_review_reaches_its_busy_recipient_once_the_row_is_free(
 		(&json!(2), &json!(0), &json!(0)),
 		"{queue}"
 	);
-	let items: BTreeSet<String> = items_with(queue, "completed").into_iter().collect();
-	assert_eq!(delivered, items, "{queue}");
-	let keys = all_input_keys(&scenario).await;
-	for item in &items {
-		let prefix = format!("team-notice:queue:reviews:{item}:");
-		assert_eq!(
-			keys.iter().filter(|key| key.starts_with(&prefix)).count(),
-			1,
-			"{item}: {keys:?}"
-		);
-	}
-	let reviewed = member_inputs(&scenario, "collect")
+	let distinct: BTreeSet<_> = delivered.iter().collect();
+	assert_eq!((delivered.len(), distinct.len()), (2, 2), "{delivered:?}");
+	let reviewed: usize = member_inputs(&scenario, "collect")
 		.await
 		.iter()
-		.filter(|input| input.contains("Reviewed against the source."))
-		.count();
+		.map(|input| input.matches("Reviewed against the source.").count())
+		.sum();
 	assert_eq!(reviewed, 2, "each review reaches the collector once");
 	let waves = wave_completions(&scenario, &card_id).await;
 	assert_eq!(waves.len(), 2, "{waves:?}");
@@ -6661,7 +6699,7 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	)
 	.await;
 	assert_eq!(status, 200, "{history}");
-	let ceiling = "stopped at the Tenant round limit (1)";
+	let ceiling = "stopped at the Tenant round limit of 1.";
 	assert_eq!(history.to_string().contains(ceiling), again, "{history}");
 	let inputs = test_root(async |outside| {
 		scenario
@@ -7058,7 +7096,8 @@ async fn confirm_manifest(scenario: &Scenario, file: Option<(Uuid, &[u8])>) -> (
 		}
 		if participant_id(&request["messages"].to_string()).as_deref() == Some("worker") {
 			return Some(if called_tool_already(request) {
-				say("Manifest returned.")
+				// The plan confirms the member's final message, not what it returned.
+				say(MANIFEST)
 			} else {
 				call("work_return", json!({"content": MANIFEST}))
 			});
@@ -7434,7 +7473,8 @@ async fn a_deferred_item_reads_the_manifest_after_a_reapply_and_a_restart(
 			"{item} must receive the manifest once: {request}"
 		);
 	}
-	// The collector can name the volume only if the scribes read the manifest.
+	// What the collector was handed names the volume only if the scribes read the
+	// manifest. Its own last answer is in no later request.
 	let collected: String = scenario
 		.requests
 		.lock()
@@ -7445,8 +7485,8 @@ async fn a_deferred_item_reads_the_manifest_after_a_reapply_and_a_restart(
 		.collect();
 	for n in 1..=DEFERRED {
 		assert!(
-			collected.contains(&format!("Collected item-{n} from volume-7.")),
-			"item-{n} never reached the result: {collected}"
+			collected.contains(&format!("Verified item-{n} from volume-7.")),
+			"item-{n} never reached the collector: {collected}"
 		);
 	}
 }
@@ -7605,14 +7645,15 @@ async fn unauthorized_queued_entry_point_refused_without_bare_forbidden(
 	assert_entry_refused(&scenario, &applied, msg_id).await;
 }
 
+/// An External Agent has no subject of its own and reads as its requester
+/// (ADR 0252 §1). So a queued one gets the confirmed result its requester can
+/// read, whatever a policy says about a subject with the External Agent's name.
 #[rstest::rstest]
-#[case::authorized_passes_entry_input_check(true, true)]
-#[case::denied_read_refused(true, false)]
-#[case::unprovisioned_subject_refused(false, true)]
+#[case::no_policy_names_it(false)]
+#[case::a_policy_denies_its_name(true)]
 #[tokio::test]
-async fn external_agent_queued_entry_point_enforces_confirmed_input_authorization(
-	#[case] provisioned: bool,
-	#[case] allowed_read: bool,
+async fn a_queued_external_agent_reads_the_confirmed_result_as_its_requester(
+	#[case] denied_by_name: bool,
 	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
@@ -7639,12 +7680,12 @@ async fn external_agent_queued_entry_point_enforces_confirmed_input_authorizatio
 	)
 	.await;
 	assert_eq!(status, 200, "{approved}");
-	if provisioned {
+	if denied_by_name {
 		set_agent_policy(
 			&f.store,
 			&f.config.deployment,
 			"claude-ext",
-			(!allowed_read).then_some(result_thread),
+			Some(result_thread),
 		)
 		.await;
 	}
@@ -7663,22 +7704,29 @@ async fn external_agent_queued_entry_point_enforces_confirmed_input_authorizatio
 	let (status, decided) =
 		common::decide_tool_call(&scenario.app, &scenario.token, approval, "allow_once").await;
 	assert_eq!(status, 200, "{decided}");
-	let applied = second_apply_result(&scenario).await;
-	if provisioned && allowed_read {
-		// A Work Queue still starts no External Agent (#2076). That refusal comes
-		// from the item's admission and never reads as a lost authority.
-		assert!(
-			!applied.contains("entry_result_unreadable"),
-			"an authorized External Agent passes the input check: {applied}"
-		);
-		assert!(
-			applied.contains("executor must be an agent"),
-			"unexpected outcome for an External Agent item: {applied}"
-		);
-		assert!(!applied.contains(r#""forbidden""#), "{applied}");
-	} else {
-		assert_entry_refused(&scenario, &applied, msg_id).await;
+	let card = tick_until(&scenario, |card| {
+		card["task_plan"]["cards"]["ocrsource"].is_string()
+	})
+	.await;
+	let subnode = serde_json::from_value(card["task_plan"]["cards"]["ocrsource"].clone()).unwrap();
+	let expected_key = plan_input_key(msg_id);
+	let worker = Harness {
+		federation: f.clone(),
+	};
+	let mut started = (0, 0);
+	for _ in 0..80 {
+		started =
+			run_ids_with_plan_input(&scenario, subnode, "fulltext/%/scribe", &expected_key).await;
+		if started.0 == 2 {
+			break;
+		}
+		tick(&worker).await;
 	}
+	assert_eq!(
+		started,
+		(2, 2),
+		"each item starts with the confirmed result"
+	);
 }
 
 #[rstest::rstest]

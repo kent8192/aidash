@@ -51,7 +51,8 @@ pub struct WaitEvents {
 
 /// Validated projection of the registered agent configuration used by execution.
 pub struct ExecutionAgent {
-	pub model: EntityRef,
+	/// `None` only for Script Runner, whose Run never reaches a model step.
+	pub model: Option<EntityRef>,
 	pub instructions: String,
 	pub knowledge_digest: Option<String>,
 	/// How many Reference files this version binds; the model is told only this.
@@ -72,6 +73,15 @@ pub struct ExecutionAgent {
 	/// As pinned through the Run's Binding snapshot; `None` means `auto`
 	/// (ADR 0267).
 	pub prompt_cache_ttl: Option<aidash_domain::projection::PromptCacheTtl>,
+}
+
+impl ExecutionAgent {
+	/// The model a step that calls one uses.
+	pub fn required_model(&self) -> Result<&EntityRef> {
+		self.model
+			.as_ref()
+			.ok_or_else(|| crate::Error::Invalid("task_model_required".into()))
+	}
 }
 /// One External service a Run's Scratch Space can use now (#738), as its
 /// starting instructions describe it.
@@ -1001,6 +1011,14 @@ pub trait ExecutionHome: Send + Sync {
 		agent: &Entry,
 	) -> Result<Task>;
 	async fn transition(&self, outside: &mut crate::OutsideTx, next: TaskStatus) -> Result<Task>;
+	/// Where `id`, a Task that must finish before this Run's Task, stands. Only
+	/// the state: what that Task says reaches this Run as a Run Input or not at
+	/// all (ADR 0221), so it is no read of the Run.
+	async fn prerequisite_status(
+		&self,
+		outside: &mut crate::OutsideTx,
+		id: Uuid,
+	) -> Result<TaskStatus>;
 	async fn read_record(
 		&self,
 		outside: &mut crate::OutsideTx,

@@ -28,7 +28,7 @@ async fn fixture_only_call_needs_no_identifiable_starter(#[future(awt)] workbenc
 	)
 	.await;
 	let mut entry = wb.draft["entry"].clone();
-	entry["config"]["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":wb.f.config.deployment,"id":"simulated-unsafe","version":"1.0.0"},"alias":"approval_tool","narrow":{}}]);
+	entry["config"]["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":wb.f.config.deployment,"id":"simulated-unsafe","version":"1.0.0"},"alias":"approval_tool","exposure":"eager","narrow":{}}]);
 	wb.draft = wb
 		.call(
 			"PUT",
@@ -77,7 +77,7 @@ async fn test_approval_belongs_to_its_starter_and_current_policy(
 	)
 	.await;
 	let mut entry = wb.draft["entry"].clone();
-	entry["config"]["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":wb.f.config.deployment,"id":"approval-test-tool","version":"1.0.0"},"alias":"approval_tool","narrow":{}}]);
+	entry["config"]["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":wb.f.config.deployment,"id":"approval-test-tool","version":"1.0.0"},"alias":"approval_tool","exposure":"eager","narrow":{}}]);
 	wb.draft = wb
 		.call(
 			"PUT",
@@ -399,7 +399,7 @@ async fn a_call_needing_approval_without_a_starter_is_denied_unasked(
 	)
 	.await;
 	let mut entry = wb.draft["entry"].clone();
-	entry["config"]["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":wb.f.config.deployment,"id":"approval-test-tool","version":"1.0.0"},"alias":"approval_tool","narrow":{}}]);
+	entry["config"]["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":wb.f.config.deployment,"id":"approval-test-tool","version":"1.0.0"},"alias":"approval_tool","exposure":"eager","narrow":{}}]);
 	wb.draft = wb
 		.call(
 			"PUT",

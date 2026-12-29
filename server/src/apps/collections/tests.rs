@@ -111,7 +111,8 @@ async fn build_server(
 	let deployment = DeploymentId::parse(DEPLOYMENT_ID).unwrap();
 	let mut store = Store::from_pool(pool.fixture_driver().clone(), deployment.clone())
 		.await
-		.unwrap();
+		.unwrap()
+		.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
 	store.capabilities = store.capabilities.clone().with_blob_store(Arc::new(
 		aidash_integrations::blob_store::LocalBlobStore::new(blob_dir).unwrap(),
 	));

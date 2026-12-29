@@ -853,10 +853,7 @@ async fn provider_container_pin_survives_recovery_and_terminal_state(
 		tenancy::TenancyScope,
 	};
 	use aidash_server::apps::{
-		execution::models::{
-			Run as Record,
-			states::{RunControl, RunPhase},
-		},
+		execution::models::Run as Record,
 		identity::repositories::provider_credentials::AdmittedAccess,
 	};
 	use reinhardt::db::orm::Model;
@@ -936,25 +933,17 @@ async fn provider_container_pin_survives_recovery_and_terminal_state(
 		.contains("NETWORK_CHANGED")
 	);
 	let scope = TenancyScope::tenant("acme").unwrap();
-	for (phase, control) in [
-		(RunPhase::Failed, RunControl::Active),
-		(RunPhase::Cancelled, RunControl::Cancelled),
-	] {
-		f.store
-			.control_pool
-			.atomic(&scope, async |tx| {
-				Record::objects()
-					.filter(Record::field_id().eq(run.id))
-					.update_fields_with_conn(tx, [(Record::field_phase(), phase)])
-					.await?;
-				Record::objects()
-					.filter(Record::field_id().eq(run.id))
-					.update_fields_with_conn(tx, [(Record::field_control(), control)])
-					.await?;
-				Ok(())
-			})
-			.await
-			.unwrap();
+	for (phase, control) in [("FAILED", "ACTIVE"), ("CANCELLED", "CANCELLED")] {
+		set(&f.store, LockResource::TaskExecutions, run.id, |update| {
+			update.value("phase", phase).value("control", control);
+			if control == "CANCELLED" {
+				update.value("control_source", "system").value_expr(
+					Alias::new("control_revision"),
+					Expr::cust("control_revision + 1"),
+				);
+			}
+		})
+		.await;
 		assert!(
 			aidash_server::database::run_owner(aidash_server::database::run_root(
 				async |outside| {
@@ -1106,9 +1095,6 @@ async fn default_summary_allowance_releases_proven_pre_dispatch_failures(
 	cleanup(f, &url, &schema).await;
 }
 
-#[allow(unused_imports)]
-use aidash_server_test_support::late_subnode;
-
 async fn released(store: &Store, run: Uuid) -> bool {
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let released = Store::journal_evidence_released(&mut tx, run)
@@ -1212,8 +1198,10 @@ async fn journal_lifecycle_preserves_sequence_and_refuses_late_saves(
 			Value::Null,
 		)
 		.await;
-		assert_eq!(status, 410, "{details}");
-		assert_eq!(details["code"], "journal_expired");
+		// Inspection stays available and names the state (docs/protocol.md).
+		assert_eq!(status, 200, "{details}");
+		assert_eq!(details["journal_state"], state);
+		assert!(details.get("provider_tool_activity").is_none(), "{details}");
 	}
 	cleanup(f, &url, &schema).await;
 }
@@ -1375,7 +1363,19 @@ async fn journal_lifecycle_requires_released_ranges_and_settled_item_proofs(
 		tx.commit().await.unwrap();
 	}
 	assert!(released(&f.store, run.id).await);
-	let subnode = late_subnode::seed_subnode(&f, run.id, &[]).await;
+	// The Run works in its team's Subnode; make it the creator, whose journal
+	// the range names.
+	let subnode: Uuid = sqlx::query_scalar("SELECT id FROM subnodes WHERE thread_id = $1")
+		.bind(run.thread_id)
+		.fetch_one(pool)
+		.await
+		.unwrap();
+	set(&f.store, LockResource::Subnodes, subnode, |update| {
+		update
+			.value("creator_run_id", run.id)
+			.value("creator_task_id", run.task_id);
+	})
+	.await;
 	{
 		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 		aidash_server::database::lock_order::execute_update_for_mode(

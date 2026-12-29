@@ -786,10 +786,11 @@ impl Executor<'_> {
 		run: &Run,
 		agent: &ExecutionAgent,
 	) -> Result<JudgeSelection> {
+		let working_model = agent.required_model()?;
 		let working_entry = self
 			.environment
 			.catalog()
-			.get_for_run(run, &agent.model.id, &agent.model.version)
+			.get_for_run(run, &working_model.id, &working_model.version)
 			.await?;
 		let working_candidate = JudgeCandidateModel {
 			reference: EntityRef {

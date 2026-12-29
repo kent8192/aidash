@@ -1305,6 +1305,33 @@ async fn refuse_unsent(
 	}
 }
 
+/// End the commands in `ids` that still wait for their first Pod, because the
+/// Runner refused to admit it. Such a Pod makes no volume, so a worker that
+/// waits for the volume's claim never sees this answer itself (#2810). The
+/// commands never reached the Runner and end without effects.
+pub async fn refuse_waiting(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn PodOperationRepository,
+	ids: Vec<Uuid>,
+	code: ExecutionPodErrorCode,
+	message: &str,
+) -> Result<()> {
+	for id in ids {
+		let operation = repository.load(outside, id).await?;
+		if operation.state == OperationState::Prepared {
+			repository
+				.save_attempt(
+					outside,
+					&operation,
+					OperationState::Failed,
+					&refused(&operation, &code.to_string(), message),
+				)
+				.await?;
+		}
+	}
+	Ok(())
+}
+
 /// One pass over active Pod operations. A failing operation never holds up
 /// another.
 pub async fn sweep(

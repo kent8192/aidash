@@ -38,6 +38,27 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// Whether `task` still waits for a Task it depends on. One that ended without
+/// a result never lets it start.
+async fn waits_for_prerequisites(
+	home: &dyn ExecutionHome,
+	outside: &mut aidash_application::OutsideTx,
+	task: &Task,
+) -> Result<bool> {
+	let mut waiting = false;
+	for id in &task.dependencies {
+		let status = home.prerequisite_status(outside, *id).await?;
+		if matches!(
+			status,
+			TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Abandoned
+		) {
+			return Err(Error::Invalid(format!("dependency {id} is {status}")));
+		}
+		waiting |= status != TaskStatus::Completed;
+	}
+	Ok(waiting)
+}
+
 fn descriptor_config<'a>(context: &'a Context, identity: &QualifiedRef) -> Option<&'a Value> {
 	let snapshot = context.binding_snapshot.as_ref()?;
 	snapshot
@@ -2563,34 +2584,14 @@ impl<'a> Executor<'a> {
 		match run.state.clone() {
 			RunState::Ready(_) => {
 				let task = home.task(outside).await?;
-				if !task.dependencies.is_empty() {
-					let mut waiting = false;
-					for id in &task.dependencies {
-						let dependency: Task = serde_json::from_value(
-							home.read_record(outside, "task", &id.to_string()).await?,
-						)?;
-						if matches!(
-							dependency.status,
-							aidash_domain::TaskStatus::Failed
-								| aidash_domain::TaskStatus::Cancelled
-								| aidash_domain::TaskStatus::Abandoned
-						) {
-							return Err(Error::Invalid(format!(
-								"dependency {} is {}",
-								dependency.id, dependency.status
-							)));
-						}
-						waiting |= dependency.status != aidash_domain::TaskStatus::Completed;
-					}
-					if waiting {
-						run.state = RunState::Waiting(Box::new(WaitingState::Dependencies {
-							wake_at: chrono::Utc::now() + chrono::Duration::seconds(2),
-							resume: ReadyState {},
-						}));
-						timings::outcome("waiting_for_dependencies");
-						store.save_run(run, token, RunEventKind::Waiting).await?;
-						return Ok(());
-					}
+				if waits_for_prerequisites(&*home, outside, &task).await? {
+					run.state = RunState::Waiting(Box::new(WaitingState::Dependencies {
+						wake_at: chrono::Utc::now() + chrono::Duration::seconds(2),
+						resume: ReadyState {},
+					}));
+					timings::outcome("waiting_for_dependencies");
+					store.save_run(run, token, RunEventKind::Waiting).await?;
+					return Ok(());
 				}
 				home.claim(outside,&task, &entry).await?;
 				home.transition(outside, aidash_domain::TaskStatus::Running).await?;
@@ -2665,6 +2666,7 @@ impl<'a> Executor<'a> {
 				// An accepted remote correction is durable even if its first home
 				// delivery failed. Deliver it before building any inference request.
 				self.environment.deliver_run_messages(outside,run).await?;
+				let working_model = agent.required_model()?;
 				let force_read_compaction = thinking.force_thread_read_compaction;
 				if let Some(guard) = guard {
 					guard.inference(outside).await?;
@@ -2672,7 +2674,7 @@ impl<'a> Executor<'a> {
 				let building = timings::context();
 				let model_entry = self
 					.environment
-					.catalog().get_for_run(&*run, &agent.model.id, &agent.model.version)
+					.catalog().get_for_run(&*run, &working_model.id, &working_model.version)
 					.await?;
 				let model_cfg = run_model_config(run,model_entry.config)?;
 				// The person may have chosen the model, so caching is decided here
@@ -3735,7 +3737,7 @@ impl<'a> Executor<'a> {
 								})
                                 .ok_or_else(|| { Error::Conflict("human Journal event is missing".into())
 								})?;
-						} match Box::pin(self.summarize(outside, run, token, guard, visibility, home.as_ref(), &fitting, &agent.model, agent.harness_contract, *plan, &tools, None, prompt_cache,)).await {
+						} match Box::pin(self.summarize(outside, run, token, guard, visibility, home.as_ref(), &fitting, working_model, agent.harness_contract, *plan, &tools, None, prompt_cache,)).await {
                             Err(Error::Context(context::recovery::Failure::SummaryInvalid))
 								if rejected.is_some()
 									&& planning.shape.media.is_empty()
@@ -3897,8 +3899,8 @@ impl<'a> Executor<'a> {
 								attempt: attempt.0,
 								lease: token,
 								response_epoch: response_epoch(run.revision, run.step),
-								model_id: agent.model.id.clone(),
-								model_version: agent.model.version.clone(),
+								model_id: working_model.id.clone(),
+								model_version: working_model.version.clone(),
 								projection_version: request.context.projection_version().number(),
 								harness_contract: agent.harness_contract.number(),
 								upstream_model: model_cfg.model_id.clone(),
@@ -5777,8 +5779,9 @@ impl<'a> Executor<'a> {
 				let mut anchor = None;
 				let mut selection = contract.behavior.model_media_selection(&call.arguments, outcome.data().unwrap_or(&Value::Null))?;
 				if matches!(selection, Some(aidash_domain::media::ModelMedia::ScratchImage(_))) {
+					let working_model = agent.required_model()?;
 					let entry = self.environment.catalog()
-						.get_for_run(&*run, &agent.model.id, &agent.model.version).await?;
+						.get_for_run(&*run, &working_model.id, &working_model.version).await?;
 					let model = run_model_config(run,entry.config)?;
 					if !selection.as_ref().expect("image selection").supported_by(&model.modalities) {
 						selection = None;
@@ -5824,7 +5827,8 @@ impl<'a> Executor<'a> {
 						Box::pin(guard.model_media(outside, MediaRequest::Selected(std::slice::from_ref(&selected_item)))),
 						unfinished_key
 					);
-					let model_entry = self.environment.catalog().get_for_run(&*run, &agent.model.id, &agent.model.version).await?;
+					let working_model = agent.required_model()?;
+					let model_entry = self.environment.catalog().get_for_run(&*run, &working_model.id, &working_model.version).await?;
 					let model = run_model_config(run,model_entry.config)?;
 					if let Some(adjusted) = aidash_application::execution::media::route_selected_renditions(&model,
 						std::slice::from_ref(&selected_item),

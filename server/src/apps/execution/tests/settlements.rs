@@ -314,11 +314,14 @@ async fn outside_versions_home_scope(
 		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
 		if index == 1 {
 			let next = OutsideVersion {
 				version: "next".into(),
 				..foreign.clone()
 			};
+			// Each note has a transaction of its own.
+			let mut tx = store.pool.begin(&acme).await.unwrap();
 			deliverables::record(
 				&store,
 				tx.as_mut(),
@@ -328,8 +331,8 @@ async fn outside_versions_home_scope(
 			)
 			.await
 			.unwrap();
+			tx.commit().await.unwrap();
 		}
-		tx.commit().await.unwrap();
 		let mut completion = aidash_domain::deliverable::Completion::new(
 			task.id,
 			&remote.completion_key(),

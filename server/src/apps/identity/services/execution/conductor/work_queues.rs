@@ -3819,8 +3819,10 @@ async fn maybe_finish_card_in_tx(
 	if !root_thread_id.is_nil()
 		&& can_report_finished(state)
 		&& let Some(conductor) = state.runtime.conductor
-		&& let Some(name) = plan::subnode_name(&mut **tx, conductor, root_thread_id).await?
 	{
+		let Some(name) = plan::subnode_name(&mut **tx, conductor, root_thread_id).await? else {
+			return wake_root_conductor(store, tx, root_thread_id, state, conductor).await;
+		};
 		teams::complete_returned_members(store, tx, state, None).await?;
 		if state.runtime.members.is_empty() && state.runtime.draining_members.is_empty() {
 			notify_run_caused(
@@ -3841,6 +3843,40 @@ async fn maybe_finish_card_in_tx(
 		}
 	}
 	Ok(())
+}
+
+/// Wake the Conductor that waits for a root team once the team has settled. A
+/// root team has no plan Task whose end tells the Conductor, and its last step
+/// may send it nothing (#2813). A Conductor that is not waiting for the team, or
+/// has something unread, sees the settled team at its next turn end.
+async fn wake_root_conductor(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	root_thread_id: Uuid,
+	state: &Saved,
+	conductor: Uuid,
+) -> Result<()> {
+	let run = RunInput::read_run(&mut **tx, conductor).await?;
+	let waits = run.recovery.team_wait
+		&& matches!(&run.state, aidash_domain::RunState::Waiting(wait)
+			if matches!(**wait, aidash_domain::WaitingState::TaskWait { .. }));
+	if !waits || super::requests::unread_input(&mut **tx, &run).await? {
+		return Ok(());
+	}
+	notify_run_caused(
+		store,
+		tx,
+		conductor,
+		&[TeamNotice::RootTeamFinished.into()],
+		// A team that got more work settles again, at a later sequence.
+		format!(
+			"{}root-team:{root_thread_id}:{}:finished",
+			aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+			state.state.sequence
+		),
+		state.cause(),
+	)
+	.await
 }
 
 /// Return a failed or cancelled item's bound parent work to its asker and

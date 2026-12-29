@@ -711,7 +711,7 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	const UPDATE: &str = "Second scan margin checked.";
 	let mut reply = call(
 		"work_return",
-		json!({"content":"Page-2 review approved (200).","question":null,"request_id":null}),
+		json!({"content":"Page-2 review approved (200).","request_id":null}),
 	);
 	reply["content"] = json!(UPDATE);
 	plan.item_seats.insert(
@@ -735,7 +735,7 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 			),
 			call(
 				"work_return",
-				json!({"content":"Stale Ask address","question":null,"request_id":"req-old"}),
+				json!({"content":"Stale Ask address","request_id":"req-old"}),
 			),
 			reply,
 		]),
@@ -1040,10 +1040,22 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	assert!(p1_reader_second.contains("Page-1 review approved (100)."));
 	assert!(!p1_reader_second.contains("Page-2 review approved (200)."));
 	let reviewer = &guard.seen_prompts[&("reviewer".into(), Some("page-2".into()))];
-	assert!(reviewer[1].contains("question = null"));
-	assert!(reviewer[2].contains("Choose one reply address"));
-	assert!(reviewer[3].contains("current Ask header [request_id: ...]"));
-	assert!(!p2_reader_second.contains("Conflicting addresses"));
+	assert_eq!(reviewer.len(), 4, "one turn for each reply address");
+	for turns in reviewer.windows(2) {
+		let rejected = |prompt: &String| prompt.matches("rejected").count();
+		assert!(
+			rejected(&turns[1]) > rejected(&turns[0]),
+			"a wrong address was accepted: {}",
+			turns[1]
+		);
+	}
+	for wrong in [
+		"Wrong Node address",
+		"Conflicting addresses",
+		"Stale Ask address",
+	] {
+		assert!(!p2_reader_second.contains(wrong), "{wrong}");
+	}
 	assert!(!p2_reader_second.contains("Wrong Node address"));
 	assert!(!p2_reader_second.contains("Stale Ask address"));
 	assert!(p2_reader_second.contains("Page-2 review approved (200)."));
@@ -1706,6 +1718,9 @@ async fn mid_item_revocation_prevents_review_and_delivery(
 			json!({"document": revoked_doc.to_string()}),
 		),
 		call("work_handoff", json!({"instruction": "Run auth-revoked."})),
+		// An answer while the team still works does not complete the Card (ADR 0195), so
+		// the Conductor may have to give it again.
+		say("Revoked reviewer blocked item completion."),
 		say("Revoked reviewer blocked item completion."),
 	]);
 	plan_b.members.insert(
@@ -1779,6 +1794,37 @@ async fn mid_item_revocation_prevents_review_and_delivery(
 		.await
 		.unwrap();
 	answer_human(&scenario_b, req, "Ask now").await;
+
+	// The refused Ask pauses the reader until a person declines it.
+	let paused = Mutex::new(None);
+	tick_until_pred(
+		&scenario_b,
+		"the refused Ask waits for a person",
+		250,
+		|| async {
+			let (_, runs) = item_runs_and_tasks(&scenario_b, PAGES_QUEUE, "auth-revoked").await;
+			for run in runs {
+				let path = format!("/api/executions/{}", run.id);
+				let (status, view) = common::get(&scenario_b.app, &scenario_b.token, &path).await;
+				assert_eq!(status, 200, "{view}");
+				if let Some(call) = view["declinable_call"]["call"].as_str() {
+					*paused.lock().unwrap() = Some((path, call.to_owned()));
+					return true;
+				}
+			}
+			false
+		},
+	)
+	.await;
+	let (path, refused) = paused.into_inner().unwrap().unwrap();
+	let (status, declined) = common::post(
+		&scenario_b.app,
+		&scenario_b.token,
+		&format!("{path}/declined-calls"),
+		json!({"call": refused}),
+	)
+	.await;
+	assert_eq!(status, 200, "{declined}");
 
 	let card_b = tick_until_card(
 		&scenario_b,
@@ -2354,8 +2400,20 @@ async fn first_page_receipts(s: &Scenario) -> Vec<Uuid> {
 		.unwrap()
 }
 
-/// A real provider has already answered. Fail Apply first, then fail the
-/// following start at a different lock. Neither retry may re-infer c1.
+/// How many statements of this test's database wait for another transaction.
+pub(super) async fn waiting_statements(s: &Scenario) -> i64 {
+	sqlx::query_scalar(
+		"SELECT count(*) FROM pg_stat_activity
+		 WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0",
+	)
+	.fetch_one(s.runtime.store.pool.fixture_driver())
+	.await
+	.unwrap()
+}
+
+/// A real provider has already answered. Stop the worker while its Apply waits
+/// for the Card, then fail the following start at a different lock. Neither
+/// retry may re-infer c1.
 async fn recover_after_missed_wake(
 	s: &Scenario,
 	router: &SharedPlan,
@@ -2365,30 +2423,42 @@ async fn recover_after_missed_wake(
 	use tokio::time::timeout;
 
 	let worker = harness(s);
-	let mut card_lock = None;
-	for _ in 0..200 {
-		// Limit each pass, not the way to the verdict: a pass that waits for the
-		// Card is the failure, a slow host is not.
-		timeout(Duration::from_secs(30), async {
+	let drive = async {
+		loop {
 			if !Box::pin(worker.worker_once()).await.unwrap() {
 				Box::pin(work_queue_evaluation_pass(&s.runtime, Utc::now()))
 					.await
 					.unwrap();
 				tokio::time::sleep(Duration::from_millis(100)).await;
 			}
-		})
-		.await
-		.expect("settlement waited on the Card");
-		if router.lock().unwrap().item_judge_calls.contains_key("c1") {
-			card_lock = Some(
-				locked
-					.await
-					.expect("provider did not install the Card lock"),
-			);
-			break;
 		}
-	}
-	let card_lock = card_lock.expect("the first verdict never reached the provider");
+	};
+	// A paid verdict waits its turn on the Card instead of failing (ADR 0222).
+	let apply_waits = async {
+		let card_lock = locked
+			.await
+			.expect("provider did not install the Card lock");
+		let mut seen = 0;
+		while seen < 3 {
+			tokio::time::sleep(Duration::from_millis(500)).await;
+			let judged = router.lock().unwrap().item_judge_calls.contains_key("c1");
+			seen = if judged && waiting_statements(s).await > 0 {
+				seen + 1
+			} else {
+				0
+			};
+		}
+		card_lock
+	};
+	// Leaving the select drops the waiting step, as a stopped worker would.
+	let card_lock = timeout(Duration::from_secs(600), async {
+		tokio::select! {
+			() = Box::pin(drive) => unreachable!("the worker loop has no end"),
+			card_lock = Box::pin(apply_waits) => card_lock,
+		}
+	})
+	.await
+	.expect("no Apply of the first verdict waited for the Card");
 	drop(worker);
 	card_lock.rollback().await.unwrap();
 	let pending = s.card().await;
@@ -2425,17 +2495,28 @@ async fn recover_after_missed_wake(
 	.unwrap();
 	assert_eq!(nodes.len(), 1);
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let error = timeout(
-		Duration::from_secs(10),
-		Box::pin(work_queue_settle_ready_items(
+	// The paid verdict outlived its worker, so any later pass applies it. None may
+	// wait for the Subnode: the start of c2 is refused at once, or left for later.
+	let mut committed = Value::Null;
+	for _ in 0..60 {
+		let settle = Box::pin(work_queue_settle_ready_items(
 			&s.runtime, &scope, s.thread, false,
-		)),
-	)
-	.await
-	.expect("next start waited on the Subnode")
-	.unwrap_err();
-	assert!(error.has_database_code("55P03"), "{error:?}");
-	let committed = s.card().await;
+		));
+		let evaluate = Box::pin(work_queue_evaluation_pass(&s.runtime, Utc::now()));
+		for pass in [
+			timeout(Duration::from_secs(10), settle).await,
+			timeout(Duration::from_secs(10), evaluate).await,
+		] {
+			if let Err(error) = pass.expect("the next start waited on the Subnode") {
+				assert!(error.has_database_code("55P03"), "{error:?}");
+			}
+		}
+		committed = s.card().await;
+		if item_record(&committed, PAGES_QUEUE, "c1")["status"] == "completed" {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(500)).await;
+	}
 	let first = item_record(&committed, PAGES_QUEUE, "c1");
 	assert_eq!(first["status"], "completed", "{first}");
 	assert_eq!(
@@ -2504,13 +2585,6 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 		),
 		say("Both concurrency-1 items finished."),
 	]);
-	if revoke {
-		// The hold notification can wake the Conductor once before the
-		// completed wave arrives. Answer that extra turn as well.
-		plan_a
-			.conductor
-			.push_back(say("Access restored and both pages collected."));
-	}
 	plan_a.members.insert(
 		"feeder".into(),
 		VecDeque::from([
@@ -2560,6 +2634,8 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	install_router(&scenario_a, shared_a.clone());
 	let runtime = scenario_a.runtime.clone();
 	let mut revoke_once = revoke;
+	let withdrawn = Arc::new(Mutex::new(None::<Uuid>));
+	let withdrawing = withdrawn.clone();
 	let card = scenario_a.thread;
 	let (lock_sender, locked) = tokio::sync::oneshot::channel();
 	let mut lock_once = interrupt.then_some(lock_sender);
@@ -2605,6 +2681,7 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 		let run: Uuid =
 			serde_json::from_value(request["aidash_item_evidence"]["sources"][0]["run_id"].clone())
 				.unwrap();
+		*withdrawing.lock().unwrap() = Some(run);
 		let sql = Query::insert()
 			.into_table(Alias::new("egress_run_revocations"))
 			.columns(["run_id", "tenant", "revoked_at", "reason"].map(Alias::new))
@@ -2670,22 +2747,12 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 		Box::pin(recover_after_missed_wake(&scenario_a, &shared_a, locked)).await;
 	}
 	if revoke {
-		let card = tick_until_card(
-			&scenario_a,
-			"healthy sibling delivered during hold",
-			350,
-			|c| item_record(c, PAGES_QUEUE, "c2")["status"] == "completed",
-		)
+		// The verdict that read the withdrawn source is discarded, and the judge
+		// answers again without it. Nothing waits for a person (ADR 0274).
+		tick_until_card(&scenario_a, "c1 judged without the source", 350, |c| {
+			item_record(c, PAGES_QUEUE, "c1")["status"] == "completed"
+		})
 		.await;
-		let held = item_record(&card, PAGES_QUEUE, "c1");
-		assert_eq!(held["wait_reason"], "Judgment Hold", "{held}");
-		assert!(
-			!held["history"]
-				.as_array()
-				.unwrap()
-				.iter()
-				.any(|ev| ev["operation"] == "deliver")
-		);
 		let sql = Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("model_calls"))
@@ -2702,12 +2769,7 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 			2,
 			"the creator accounts for both calls, including the discarded verdict"
 		);
-		let run: Uuid = serde_json::from_value(
-			shared_a.lock().unwrap().item_judge_inputs["c1"]["aidash_item_evidence"]["sources"][0]
-				["run_id"]
-				.clone(),
-		)
-		.unwrap();
+		let run = withdrawn.lock().unwrap().unwrap();
 		let sql = Query::delete()
 			.from_table(Alias::new("egress_run_revocations"))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
@@ -2717,7 +2779,7 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 			.await
 			.unwrap();
 	}
-	// The healthy case runs c1 then c2. After a hold, recheck c1 without redoing the Ask.
+	// c1 runs before c2 in every case, and no Ask is repeated.
 	let done_a = tick_until_card(&scenario_a, "c1 and c2 completed", 350, |c| {
 		queue_summary(c, PAGES_QUEUE)["completed"] == 2
 	})
@@ -2759,18 +2821,29 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	if revoke {
 		let guard = shared_a.lock().unwrap();
 		assert_eq!(guard.item_judge_calls["c1"], 2);
-		assert_eq!(
-			guard.item_judge_inputs["c1"]["aidash_item_evidence"]["round"],
-			0
+		let evidence = &guard.item_judge_inputs["c1"]["aidash_item_evidence"];
+		assert_eq!(evidence["round"], 0);
+		let run = withdrawn.lock().unwrap().unwrap().to_string();
+		assert!(
+			evidence["sources"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.all(|source| source["run_id"] != run.as_str()),
+			"the second judgment read the withdrawn source: {evidence}"
 		);
 		let history = item_record(&done_a, PAGES_QUEUE, "c1")["history"]
 			.as_array()
 			.unwrap();
-		for op in ["judgment_hold", "judgment_resumed", "deliver"] {
+		for (op, times) in [
+			("judgment_hold", 0),
+			("judgment_discarded", 1),
+			("deliver", 1),
+		] {
 			assert_eq!(
 				history.iter().filter(|e| e["operation"] == op).count(),
-				1,
-				"{history:?}"
+				times,
+				"{op}: {history:?}"
 			);
 		}
 	}
@@ -2797,12 +2870,6 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	);
 	{
 		let guard_a = shared_a.lock().unwrap();
-		if revoke {
-			assert!(guard_a.conductor_prompts.iter().any(|p| {
-				let p = unquoted(p);
-				p.contains("Aidash notice [judgment_hold]") && p.contains(r#""item":"c1""#)
-			}));
-		}
 		for id in ["c1", "c2"] {
 			assert_eq!(guard_a.calls[&("reader".into(), Some(id.into()))], 2);
 			assert_eq!(guard_a.calls[&("reviewer".into(), Some(id.into()))], 1);
@@ -3355,6 +3422,8 @@ async fn same_name_waves_keep_distinct_wave_ids(
 			"human_request",
 			json!({"kind": "QUESTION", "prompt": "Wait for wave 2 before closing."}),
 		),
+		// As above: the first answer may come while the Collector still works.
+		say("Both waves collected."),
 		say("Both waves collected."),
 	]);
 	plan_a.members.insert(
@@ -4166,13 +4235,10 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 	);
 	plan.item_seats.insert(
 		("judge-err-1".into(), "reviewer".into()),
-		VecDeque::from([
-			call(
-				"human_request",
-				json!({"kind": "QUESTION", "prompt": "Ready for judge-err-1 judgment?"}),
-			),
-			call("work_return", json!({"content": "judge-err-1 approved."})),
-		]),
+		VecDeque::from([call(
+			"work_return",
+			json!({"content": "judge-err-1 approved."}),
+		)]),
 	);
 	let judge_replies = match case {
 		JudgeOutcomeCase::ProviderThrottle => {
@@ -4192,139 +4258,39 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 	let scenario = Box::pin(Scenario::open(&fixture, false, Vec::new())).await;
 	install_router(&scenario, shared.clone());
 
-	Box::pin(tick_until_pred(
-		&scenario,
-		"reviewer pauses before work_return",
-		200,
+	let judge_failure =
 		|| async {
-			pending_human_request_matching(&scenario, "Ready for judge-err-1 judgment?")
-				.await
-				.is_some()
-		},
-	))
-	.await;
-
-	// Temporarily revoke the reviewer Run so the initial `pass` parks the item in
-	// Judgment Hold with zero judge provider calls and `judge_until == None`. A
-	// revoked Run starts nothing new in its Pod, so revoke it once it has returned:
-	// while the reader, which has its answer, is about to pass.
-	let card = scenario.card().await;
-	let reviewer_task: Uuid = serde_json::from_value(
-		item_record(&card, PAGES_QUEUE, "judge-err-1")["participants"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.find(|p| p["id"] == "reviewer")
-			.unwrap()["task_id"]
-			.clone(),
-	)
-	.unwrap();
-	let reviewer_run = aidash_server::database::test_root(async |outside| {
-		scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
-	})
-	.await
-	.unwrap()
-	.into_iter()
-	.find(|run| run.task_id == reviewer_task)
-	.expect("reviewer run")
-	.id;
-	let revoke_sql = Query::insert()
-		.into_table(Alias::new("egress_run_revocations"))
-		.columns(["run_id", "tenant", "revoked_at", "reason"].map(Alias::new))
-		.values_panic([
-			Expr::value(reviewer_run),
-			Expr::value("acme"),
-			Expr::value(Utc::now()),
-			Expr::value("hold_before_judge_test"),
-		])
-		.to_string(PostgresQueryBuilder);
-	let runtime = scenario.runtime.clone();
-	let mut revoke = Some(revoke_sql);
-	scenario.before_reply(move |body| {
-		let answered = extract_messages(body).0.contains("judge-err-1 approved.");
-		let sql = revoke
-			.take_if(|_| answered && !goal_judge_request(body) && !tool_names(body).is_empty())?;
-		let runtime = runtime.clone();
-		Some(Box::pin(async move {
-			query(&sql)
-				.execute(runtime.store.pool.in_scope(&TEST_FIXTURE))
+			let sql = Query::select()
+				.expr(Expr::col("event").cast_as(Alias::new("text")))
+				.from(Alias::new("subnode_journal_events"))
+				.and_where(Expr::col("card").eq(Expr::value(scenario.thread)))
+				.order_by(Alias::new("sequence"), Order::Desc)
+				.to_string(PostgresQueryBuilder);
+			let events: Vec<String> = query_scalar(&sql)
+				.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
 				.await
 				.unwrap();
-		}))
-	});
-
-	let ready_req = pending_human_request_matching(&scenario, "Ready for judge-err-1 judgment?")
-		.await
-		.unwrap();
-	answer_human(&scenario, ready_req, "Proceed").await;
-
-	let held_card = Box::pin(tick_until_card(
+			events
+				.iter()
+				.filter_map(|raw| {
+					serde_json::from_str::<aidash_domain::topology::journal::Event>(raw).ok()
+				})
+				.find_map(|event| match event.change {
+					aidash_domain::topology::journal::Change::JudgeFailed {
+						item, error, ..
+					} if item == "judge-err-1" => Some(error),
+					_ => None,
+				})
+		};
+	// The error is recorded for its item and fails no pass of the evaluator.
+	Box::pin(tick_until_pred(
 		&scenario,
-		"judge-err-1 parked in Judgment Hold",
-		200,
-		|c| item_record(c, PAGES_QUEUE, "judge-err-1")["wait_reason"] == "Judgment Hold",
+		"the judge's error is recorded",
+		300,
+		|| async { judge_failure().await.is_some() },
 	))
 	.await;
-	assert_eq!(
-		shared
-			.lock()
-			.unwrap()
-			.item_judge_calls
-			.get("judge-err-1")
-			.copied()
-			.unwrap_or(0),
-		0,
-		"revoked source must hold before calling the Goal judge provider"
-	);
-	let prior_holds = item_record(&held_card, PAGES_QUEUE, "judge-err-1")["history"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.filter(|e| e["operation"] == "judgment_hold")
-		.count();
-	assert_eq!(prior_holds, 1, "{held_card}");
-
-	// Restore read authority and exercise `settle_ready_items` directly.
-	let unrevoke_sql = Query::delete()
-		.from_table(Alias::new("egress_run_revocations"))
-		.and_where(Expr::col("run_id").eq(Expr::value(reviewer_run)))
-		.to_string(PostgresQueryBuilder);
-	query(&unrevoke_sql)
-		.execute(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
-		.await
-		.unwrap();
-
-	Box::pin(work_queue_settle_ready_items(
-		&scenario.runtime,
-		&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
-		scenario.thread,
-		false,
-	))
-	.await
-	.expect("Goal judge error must be recorded per item without failing the pass");
-
-	let events_sql = Query::select()
-		.expr(Expr::col("event").cast_as(Alias::new("text")))
-		.from(Alias::new("subnode_journal_events"))
-		.and_where(Expr::col("card").eq(Expr::value(scenario.thread)))
-		.order_by(Alias::new("sequence"), Order::Desc)
-		.to_string(PostgresQueryBuilder);
-	let raw_events: Vec<String> = query_scalar(&events_sql)
-		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
-		.await
-		.unwrap();
-	let judge_error = raw_events
-		.iter()
-		.filter_map(|raw| serde_json::from_str::<aidash_domain::topology::journal::Event>(raw).ok())
-		.find_map(|event| match event.change {
-			aidash_domain::topology::journal::Change::JudgeFailed { item, error, .. }
-				if item == "judge-err-1" =>
-			{
-				Some(error)
-			}
-			_ => None,
-		})
-		.expect("JudgeFailed event must record the provider/parse error");
+	let judge_error = judge_failure().await.unwrap();
 
 	let calls_sql = Query::select()
 		.column(Alias::new("id"))
@@ -4367,7 +4333,7 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 		.filter(|e| e["operation"] == "judgment_hold")
 		.count();
 	assert_eq!(
-		after_holds, prior_holds,
+		after_holds, 0,
 		"provider or JSON failures must not emit a spurious Judgment Hold: {after_card}"
 	);
 

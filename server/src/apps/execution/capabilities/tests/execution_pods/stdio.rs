@@ -145,6 +145,7 @@ async fn a_run_reuses_its_stdio_session_and_stops_it_at_completion(#[future] pod
 		"lookup",
 	);
 	p.runner.script([
+		call("capability_load", json!({"alias": alias})),
 		call(&alias, json!({"q":"first note"})),
 		call(&alias, json!({"q":"second note"})),
 	]);
@@ -545,6 +546,7 @@ async fn session_teardown_ends_step_lease_before_runner_stop_and_exports_browser
 	seed_plugin_data(&p, run1.id);
 	p.runner.script([
 		call("browser_snapshot", json!({})),
+		call("capability_load", json!({"alias": alias})),
 		call(&alias, json!({"q": "session note"})),
 		json!({"role": "assistant", "content": "Finished with browser and stdio."}),
 	]);
@@ -693,6 +695,7 @@ async fn session_teardown_ends_step_lease_before_runner_stop_and_exports_browser
 	.expect("Run 2");
 	p.runner.script([
 		call("browser_snapshot", json!({})),
+		call("capability_load", json!({"alias": alias})),
 		call(&alias, json!({"q": "second note"})),
 		json!({"role": "assistant", "content": "Attempt completion after revoke."}),
 	]);
