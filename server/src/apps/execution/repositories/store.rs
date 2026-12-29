@@ -2270,7 +2270,7 @@ impl Store {
 				));
 			};
 			let config = aidash_domain::registry::AgentConfig::from_snapshot(&snapshot)?;
-			config.required_model()?;
+			config.run_model(&agent.id, &agent.version)?;
 			self.require_run_projection(&snapshot)?;
 			let tenant: String = crate::database::native::query_scalar(
 				&Query::select()

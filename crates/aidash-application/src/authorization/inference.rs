@@ -10,10 +10,11 @@ pub async fn authorize(
 	run: &RunMetadata,
 	agent: &AgentConfig,
 ) -> Result<()> {
+	let model = agent.run_model(&run.agent_id, &run.agent_version)?;
 	if scope.remote() {
-		scope
-			.catalog(agent.required_model()?, "model.infer")
-			.await?;
+		if let Some(model) = model {
+			scope.catalog(model, "model.infer").await?;
+		}
 		for skill in &agent.skills {
 			scope.catalog(skill, "skill.use").await?;
 		}
@@ -36,9 +37,9 @@ pub async fn authorize(
 			},
 		)
 		.await?;
-	scope
-		.catalog(agent.required_model()?, "model.infer")
-		.await?;
+	if let Some(model) = model {
+		scope.catalog(model, "model.infer").await?;
+	}
 	for skill in &agent.skills {
 		scope.catalog(skill, "skill.use").await?;
 	}

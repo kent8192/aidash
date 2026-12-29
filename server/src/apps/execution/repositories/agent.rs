@@ -2560,7 +2560,6 @@ impl ExecutionEnvironment for Environment<'_> {
 		Box::new(NativeHome(Arc::new(self.native_home()), Default::default()))
 	}
 	fn agent(&self, entry: &Entry) -> Result<ExecutionAgent> {
-		let _ = entry;
 		let snapshot = self
 			.step_run
 			.context
@@ -2571,7 +2570,7 @@ impl ExecutionEnvironment for Environment<'_> {
 			})?;
 		let config = AgentConfig::from_snapshot(snapshot)?;
 		Ok(ExecutionAgent {
-			model: config.required_model()?.clone(),
+			model: config.run_model(&entry.id, &entry.version)?.cloned(),
 			instructions: config.instructions,
 			knowledge_digest: config.knowledge_digest,
 			reference_files: config.reference_attachments.len(),

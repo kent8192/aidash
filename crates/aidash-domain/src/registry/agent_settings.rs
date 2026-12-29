@@ -10,6 +10,14 @@ impl AgentConfig {
 			.as_ref()
 			.ok_or_else(|| crate::Error::Invalid("task_model_required".into()))
 	}
+	/// The model a Run of the Agent `id@version` calls: none for Script Runner,
+	/// and required for every other Agent.
+	pub fn run_model(&self, id: &str, version: &str) -> Result<Option<&super::EntityRef>> {
+		if self.model.is_none() && builtin_agents::runs_without_model(id, version) {
+			return Ok(None);
+		}
+		self.required_model().map(Some)
+	}
 	pub fn definition(&self) -> AgentBindings {
 		AgentBindings {
 			model: self.model.clone(),

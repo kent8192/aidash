@@ -5,6 +5,12 @@ pub const VERSION: &str = "1.0.0";
 /// Model-less Built-in agent that runs direct Script tool invocations (#1657 d9).
 pub const SCRIPT_RUNNER_ID: &str = "aidash.script-runner";
 pub const SCRIPT_RUNNER_VERSION: &str = "1.0.0";
+
+/// Whether this exact Agent version runs without a model, so nothing asks its
+/// Task for one. Only Script Runner does (ADR 0266).
+pub fn runs_without_model(id: &str, version: &str) -> bool {
+	id == SCRIPT_RUNNER_ID && version == SCRIPT_RUNNER_VERSION
+}
 pub const IDS: [&str; 8] = [
 	"aidash.general-assistant",
 	"aidash.researcher",
