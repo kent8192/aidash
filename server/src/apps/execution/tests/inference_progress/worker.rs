@@ -329,14 +329,18 @@ async fn a_streamed_reply_is_shown_live_and_never_dispatched_twice(
 			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 			.and_where(Expr::col("owner").eq(Expr::value(replacement)))
 			.to_string(PostgresQueryBuilder);
+		let mut fixture = aidash_server::database::scope::begin_fixture_deployment(owner)
+			.await
+			.unwrap();
 		assert_eq!(
 			sqlx::query(&expiry)
-				.execute(owner)
+				.execute(&mut *fixture)
 				.await
 				.unwrap()
 				.rows_affected(),
 			1
 		);
+		fixture.commit().await.unwrap();
 		f.store.close_orphaned_inference().await.unwrap();
 		let restarted = Harness {
 			federation: f.clone(),

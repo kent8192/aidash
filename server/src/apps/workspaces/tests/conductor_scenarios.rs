@@ -1400,7 +1400,9 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 			),
 			call("work_return", json!({"content":"No errors found."})),
 			say("The report is correct."),
-			say(r#"{"verdict":"not_yet","reason":"Include the result."}"#),
+			say(
+				r#"{"verdict":"not_yet","reason":"Include the result.","unmet_criterion":"The answer states the result","correction":"State the result of the check"}"#,
+			),
 			say("The participant checked the report and found no errors."),
 			say(r#"{"verdict":"met","reason":"The final answer includes the result."}"#),
 		],

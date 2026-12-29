@@ -110,7 +110,9 @@ fn serve(plan: Shared) -> impl FnMut(&Value) -> Option<Value> + Send + 'static {
 				return Some(turn);
 			}
 			return Some(if text.contains("You judge whether a task") {
-				say(r#"{"verdict":"not_yet","reason":"The items are still running."}"#)
+				say(
+					r#"{"verdict":"not_yet","reason":"The items are still running.","unmet_criterion":"Every item has a result","correction":"Wait for the items"}"#,
+				)
 			} else {
 				say("Waiting for the items.")
 			});
