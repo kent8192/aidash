@@ -70,6 +70,10 @@ pub(crate) const MAX_COMPLETE_BYTES: usize =
 	crate::apps::execution::serializers::external_agent_history::MAX_REPORT_BYTES
 		+ COMPLETE_ENVELOPE_BYTES;
 const MAX_SESSION_ARCHIVES_PER_PROFILE: usize = 64;
+/// Extra lifetime beyond `timeout_seconds` for single-Operation tokens and
+/// profile checkout leases: covers 300 s startup/staging + 120 s finish grace
+/// + 30 s Pod termination slack (450 s) plus 90 s scheduling/image-pull headroom.
+const TOKEN_AND_LEASE_MARGIN_SECONDS: i64 = 540;
 const PERMISSION_POLL_SLICE: Duration = Duration::from_secs(15);
 const CALLBACK_POLL_SLICE: Duration = Duration::from_secs(10);
 const DB_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -1267,7 +1271,8 @@ pub(crate) async fn prepare_job(
 		.control_pool
 		.scoped_with(outside, &scope, async |tx| {
 			if needs_exclusive_lease {
-				let ttl_seconds = i64::try_from(timeout_seconds).unwrap_or(600) + 300;
+				let ttl_seconds =
+					i64::try_from(timeout_seconds).unwrap_or(600) + TOKEN_AND_LEASE_MARGIN_SECONDS;
 				let _ = external_agent_profiles::acquire_profile_checkout_lease(
 					tx.as_mut(),
 					profile,
@@ -1351,7 +1356,9 @@ pub(crate) async fn prepare_job(
 		credential_generation,
 		allow_profile_write,
 		allow_session_write,
-		exp: now.timestamp() + i64::try_from(timeout_seconds).unwrap_or(600) + 300,
+		exp: now.timestamp()
+			+ i64::try_from(timeout_seconds).unwrap_or(600)
+			+ TOKEN_AND_LEASE_MARGIN_SECONDS,
 	};
 	mint_token(seed_key, &claims)
 }
@@ -1526,7 +1533,9 @@ pub(crate) async fn refresh_job_token(
 		credential_generation,
 		allow_profile_write: stored.profile_writable,
 		allow_session_write: stored.session_writable,
-		exp: now.timestamp() + i64::try_from(timeout_seconds).unwrap_or(600) + 300,
+		exp: now.timestamp()
+			+ i64::try_from(timeout_seconds).unwrap_or(600)
+			+ TOKEN_AND_LEASE_MARGIN_SECONDS,
 	};
 	mint_token(seed_key, &claims).map(Some)
 }

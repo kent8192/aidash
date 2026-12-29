@@ -44,9 +44,15 @@ const MAX_ERROR_BODY_BYTES: usize = 4096;
 const TOLERATED_PROMPT_PROFILE_CONFLICTS: &[&str] =
 	&["PROFILE_GENERATION_STALE", "PROFILE_CHECKOUT_LEASE_HELD"];
 const PERMISSION_RESERVE: Duration = Duration::from_secs(30);
+/// Combined budget for startup fetches (manifest, profile, session) and all
+/// workspace input downloads together, counted from job start (`started_at`)
+/// so slow inputs cannot starve the agent timeout or post-job uploads.
+const STARTUP_STAGING_BUDGET: Duration = Duration::from_secs(300);
+/// Upper bound for the initial manifest fetch inside `STARTUP_STAGING_BUDGET`.
+const MANIFEST_FETCH_BUDGET: Duration = Duration::from_secs(120);
 /// Grace window for post-job uploads (session, profile, outputs) and final
 /// `/complete` commit inside the Runner Pod's `activeDeadlineSeconds`
-/// (`timeout + 180`) and token/lease lifetime (`timeout + 300`).
+/// (`timeout + 450`) and token/lease lifetime (`timeout + 540`).
 const FINISH_UPLOAD_GRACE: Duration = Duration::from_secs(120);
 /// Time reserved inside `finish_deadline` so earlier uploads cannot consume
 /// the whole window and starve the final `/complete` commit.
@@ -54,11 +60,14 @@ const COMPLETE_RESERVE: Duration = Duration::from_secs(30);
 /// Time kept for each session or profile write-back still to come, so slow
 /// output uploads cannot use it up.
 const WRITE_BACK_RESERVE: Duration = Duration::from_secs(15);
-const POD_DEADLINE_MARGIN_SECONDS: u64 = 150;
+/// `STARTUP_STAGING_BUDGET` (300 s) + `FINISH_UPLOAD_GRACE` (120 s), leaving
+/// 30 s termination slack inside the Runner Pod's `activeDeadlineSeconds`
+/// (`timeout + 450`).
+const POD_DEADLINE_MARGIN_SECONDS: u64 = 420;
 
 /// Compute the deadline for post-job uploads and `/complete` without shortening
 /// retries when the agent itself used up `timeout_seconds`, while staying
-/// inside the Pod's `activeDeadlineSeconds` (`timeout + 180`).
+/// inside the Pod's `activeDeadlineSeconds` (`timeout + 450`).
 fn compute_finish_deadline(now: Instant, started_at: Instant, timeout_seconds: u64) -> Instant {
 	let grace_deadline = now + FINISH_UPLOAD_GRACE;
 	let pod_deadline = started_at
@@ -859,32 +868,29 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	}
 
 	let started_at = Instant::now();
-	let manifest_deadline = started_at + Duration::from_secs(120);
+	let staging_deadline = started_at + STARTUP_STAGING_BUDGET;
+	let manifest_deadline = staging_deadline.min(started_at + MANIFEST_FETCH_BUDGET);
 	let manifest = control.fetch_manifest(manifest_deadline).await?;
-	let startup_deadline =
-		Instant::now() + Duration::from_secs(manifest.job.timeout_seconds.min(180));
 	if manifest.has_profile {
 		let bytes = control
-			.fetch_advertised_bundle("/profile", PROFILE_ARCHIVE_MAX_BYTES, startup_deadline)
+			.fetch_advertised_bundle("/profile", PROFILE_ARCHIVE_MAX_BYTES, staging_deadline)
 			.await?;
 		archive::unpack_directory(&profile, &bytes, PROFILE_ARCHIVE_MAX_BYTES)?;
 	}
 	if manifest.has_session {
 		let bytes = control
-			.fetch_advertised_bundle("/session", SESSION_ARCHIVE_MAX_BYTES, startup_deadline)
+			.fetch_advertised_bundle("/session", SESSION_ARCHIVE_MAX_BYTES, staging_deadline)
 			.await?;
 		archive::unpack_directory(&session, &bytes, SESSION_ARCHIVE_MAX_BYTES)?;
 		restore_home_sessions(manifest.job.harness, &session, &profile)?;
 	}
 	for input in &manifest.files {
-		let input_deadline =
-			Instant::now() + Duration::from_secs(manifest.job.timeout_seconds.min(300));
 		control
 			.download_input_to_workspace(
 				&format!("/inputs/{}", input.id),
 				&work,
 				input,
-				input_deadline,
+				staging_deadline,
 			)
 			.await?;
 	}
@@ -1497,7 +1503,9 @@ mod tests {
 		let started_at = Instant::now() - Duration::from_secs(12);
 		let finish_deadline = compute_finish_deadline(Instant::now(), started_at, 10);
 		assert!(finish_deadline > Instant::now());
-		assert!(finish_deadline <= started_at + Duration::from_secs(10 + 150));
+		assert!(
+			finish_deadline <= started_at + Duration::from_secs(10 + POD_DEADLINE_MARGIN_SECONDS)
+		);
 
 		let base = serve_sequence(vec![
 			("503 Service Unavailable", b"busy".to_vec()),
@@ -1671,6 +1679,28 @@ mod tests {
 				"unexpected error for {suffix}: {err}"
 			);
 			assert_eq!(hits.load(Ordering::Acquire), 1);
+		}
+	}
+
+	#[test]
+	fn slow_staging_preserves_agent_and_finish_budgets_inside_pod_deadline() {
+		let started_at = Instant::now();
+		let runner_pod_margin = Duration::from_secs(450);
+		for (timeout_seconds, staging_elapsed) in [(600, 200), (600, 300), (10, 300)] {
+			assert!(Duration::from_secs(staging_elapsed) <= STARTUP_STAGING_BUDGET);
+			let agent_end = started_at + Duration::from_secs(staging_elapsed + timeout_seconds);
+			let finish_deadline = compute_finish_deadline(agent_end, started_at, timeout_seconds);
+			assert_eq!(
+				finish_deadline.duration_since(agent_end),
+				FINISH_UPLOAD_GRACE,
+				"timeout={timeout_seconds} staging={staging_elapsed}"
+			);
+			let runner_deadline =
+				started_at + Duration::from_secs(timeout_seconds) + runner_pod_margin;
+			assert!(
+				runner_deadline.duration_since(finish_deadline) >= Duration::from_secs(30),
+				"timeout={timeout_seconds} staging={staging_elapsed}"
+			);
 		}
 	}
 }

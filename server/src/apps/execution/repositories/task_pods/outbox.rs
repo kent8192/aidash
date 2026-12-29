@@ -106,6 +106,13 @@ enum Answer {
 	Ensured(Uuid, NonZeroU64, NonZeroU64, Option<String>),
 	WarmEnsured(Uuid, NonZeroU64),
 	Layer(Uuid, Event),
+	/// Idle-stop quiesce answer fenced to the exact Pod and Task generations
+	/// checked before calling the Runner (ADR 0278).
+	IdleStopped {
+		layer: Uuid,
+		pod_generation: NonZeroU64,
+		task_generation: NonZeroU64,
+	},
 	Warm(Uuid, Option<NonZeroU64>, ObservationKind),
 	Snapshot {
 		layer: Uuid,
@@ -588,6 +595,27 @@ async fn answer_with(
 				materialize: materializes(&applied),
 			});
 		}
+		Answer::IdleStopped {
+			layer,
+			pod_generation,
+			task_generation,
+		} => {
+			let Some(rows) = lifecycle::load(tx, layer).await? else {
+				return Ok(Answered::default());
+			};
+			let slot = lifecycle::slot_of(&rows)?;
+			if slot.layer.task_generation != task_generation || !slot.can_stop_idle(pod_generation)
+			{
+				return Ok(Answered::default());
+			}
+			let applied = lifecycle::apply_rows(tx, rows, &Event::Wait, now).await?;
+			return Ok(Answered {
+				released: applied.step.commands.contains(&Command::ReturnReservation),
+				fold: false,
+				promoted: false,
+				materialize: materializes(&applied),
+			});
+		}
 		Answer::Warm(pod, generation, kind) => {
 			lifecycle::apply_warm(tx, pod, Some((generation, &kind)), now).await?;
 		}
@@ -912,6 +940,7 @@ async fn run_layer_with_outside(
 			if !slot.can_stop_idle(*pod_generation) {
 				return Ok(Outcome::Obsolete);
 			}
+			let task_generation = slot.layer.task_generation;
 			let Some(placement) = placement(&current, Some(*pod_generation))? else {
 				return Ok(Outcome::Obsolete);
 			};
@@ -921,11 +950,14 @@ async fn run_layer_with_outside(
 				// live Pod without deleting its ephemeral volume. Transitioning
 				// to Wait drives the pre-stop checkpoint guard (Final snapshot
 				// from the live Pod -> StopPod -> DeleteVolume -> Stowed) so the
-				// next Stint rebases from the saved Checkpoint Tree.
-				Ok(true) => Ok(Outcome::Answered(Some(Answer::Layer(
-					layer_id,
-					Event::Wait,
-				)))),
+				// next Stint rebases from the saved Checkpoint Tree. Fence the
+				// answer to the checked Pod and Task generations so a successor
+				// started during the call is never stowed.
+				Ok(true) => Ok(Outcome::Answered(Some(Answer::IdleStopped {
+					layer: layer_id,
+					pod_generation: *pod_generation,
+					task_generation,
+				}))),
 				Ok(false) => Ok(Outcome::Answered(None)),
 				Err(error) if refused(&error, ExecutionPodErrorCode::StaleGeneration) => {
 					Ok(Outcome::Obsolete)

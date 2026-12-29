@@ -800,6 +800,11 @@ impl Jobs {
 			.map_err(io)
 	}
 
+	/// Shared startup/staging (300 s) + finish grace (120 s) + Kubernetes
+	/// termination slack (30 s) added to `timeout_seconds` for Pod
+	/// `activeDeadlineSeconds` and Runner dispatch waits (ADR 0279).
+	const POD_DEADLINE_MARGIN_SECONDS: u64 = 450;
+
 	fn build_pod(&self, r: &Value, control: Option<&AcpControl>) -> Reply<Pod> {
 		let c = &self.controller.config["external_agent_jobs"];
 		let image = r["image"].as_str().ok_or_else(unavailable)?;
@@ -813,7 +818,7 @@ impl Jobs {
 			.as_u64()
 			.filter(|n| (1..=3600).contains(n))
 			.ok_or_else(unavailable)?;
-		let deadline = timeout + 180;
+		let deadline = timeout + Self::POD_DEADLINE_MARGIN_SECONDS;
 		let pod_name = name(r)?;
 		let op_id = Uuid::parse_str(r["operation_id"].as_str().ok_or_else(bad)?).map_err(io)?;
 		let settings = Settings::parse(c)?;
@@ -952,7 +957,8 @@ impl Jobs {
 		let uid = created.metadata.uid.clone().ok_or_else(unavailable)?;
 		let _ = self.controller.register_allocation(&created).await;
 
-		let timeout = r["job"]["timeout_seconds"].as_u64().unwrap_or(60) + 180;
+		let timeout =
+			r["job"]["timeout_seconds"].as_u64().unwrap_or(60) + Self::POD_DEADLINE_MARGIN_SECONDS;
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
 		loop {
 			{
