@@ -4339,9 +4339,9 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 
 	match case {
 		JudgeOutcomeCase::ProviderThrottle => {
-			assert!(
-				judge_error.starts_with("Provider throttled the request (HTTP 429):"),
-				"expected ProviderThrottle in JudgeFailed error, got {judge_error}"
+			assert_eq!(
+				judge_error, "The judge provider could not complete the assessment.",
+				"expected sanitized ProviderThrottle failure in JudgeFailed error"
 			);
 			assert_eq!(
 				provider_calls, 1,
@@ -4354,9 +4354,9 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 			);
 		}
 		JudgeOutcomeCase::ProviderRejected503 => {
-			assert!(
-				judge_error.starts_with("OpenRouter returned 503:"),
-				"expected ProviderRejected(503) in JudgeFailed error, got {judge_error}"
+			assert_eq!(
+				judge_error, "The judge provider could not complete the assessment.",
+				"expected sanitized ProviderRejected(503) failure in JudgeFailed error"
 			);
 			assert_eq!(provider_calls, 1, "must not run index=1 retry on 503");
 			assert_eq!(
