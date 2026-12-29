@@ -366,3 +366,70 @@ async fn initial_selects_approved_chatgpt_agent_using_entry_id(
 	);
 	assert_eq!(daily_calls, DEFAULT_DAILY_CALLS);
 }
+
+/// #2747: a refused job sleeps until the allowance renews. A limit that a person
+/// raised while the job was being settled lets it ask again soon.
+#[rstest::rstest]
+#[case::used_up(1, 0, true)]
+#[case::raised_since(2, 0, false)]
+#[case::used_up_yesterday(1, 1, false)]
+#[tokio::test]
+async fn a_used_up_allowance_renews_at_the_next_day(
+	#[from(native_database::database)] database: native_database::DatabaseFuture,
+	#[case] daily_calls: i64,
+	#[case] days_ago: i64,
+	#[case] waits: bool,
+) {
+	use crate::apps::knowledge::models::memory_documents::{
+		MemoryDreamingRoutes, MemoryDreamingUsage,
+	};
+	use reinhardt::db::orm::Model;
+	// Arrange
+	let database = database.await;
+	let tenancy = database.tenant("acme").await;
+	let pool = database.pool().await;
+	let owner = "subject:alice";
+	let mut tx = pool.begin(&tenancy).await.unwrap();
+	MemoryDreamingRoutes::objects()
+		.insert_with_executor(
+			&mut *tx,
+			&MemoryDreamingRoutes {
+				id: Uuid::new_v4(),
+				tenant: "acme".into(),
+				owner: owner.into(),
+				revision: 1,
+				enabled: true,
+				selection: None,
+				payer: None,
+				daily_calls,
+				deferral: None,
+				configured_by: None,
+				configured_node: None,
+				reconciliation_mode: "enforce".into(),
+				next_reconciliation: None,
+			},
+		)
+		.await
+		.unwrap();
+	MemoryDreamingUsage::objects()
+		.insert_with_executor(
+			&mut *tx,
+			&MemoryDreamingUsage {
+				id: Uuid::new_v4(),
+				tenant: "acme".into(),
+				owner: owner.into(),
+				day_number: day() - days_ago,
+				calls: 1,
+			},
+		)
+		.await
+		.unwrap();
+
+	// Act
+	let renews = renewal(tx.as_mut(), "acme", owner).await.unwrap();
+	tx.rollback().await.unwrap();
+
+	// Assert
+	let next_day = DateTime::from_timestamp((day() + 1) * 86400, 0);
+	assert_eq!(renews, next_day.filter(|_| waits));
+}
