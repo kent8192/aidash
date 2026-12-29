@@ -250,7 +250,8 @@ pub(super) async fn reconcile(
 pub(super) struct NewPatch {
 	version: NewVersion,
 	/// What installing it writes: each path gets a file of its own, although
-	/// the version holds equal contents once.
+	/// the version holds equal contents once. Only the names that a resumed copy
+	/// had for one file share it, and the size of that copy counts it.
 	restore_bytes: i64,
 }
 

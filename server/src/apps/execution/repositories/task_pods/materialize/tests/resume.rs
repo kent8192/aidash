@@ -208,8 +208,10 @@ fn rearranged(rig: &Rig) -> Vec<u8> {
 }
 
 /// A Layer placed again after a Stow gets all its copy recorded: the Task's own
-/// work files as the patch its Pod writes, everything else, and each file's
-/// mode, in the layout under the volume. Placement waits for the copy's tree.
+/// work files as the patch its Pod writes, and in the layout under the volume
+/// everything else, with what the Pod needs to write those files as they were:
+/// their modes, their links and what was deleted. Placement waits for the
+/// copy's tree.
 #[rstest::rstest]
 #[tokio::test]
 async fn a_stowed_layer_gets_everything_its_copy_recorded(#[future] database: DatabaseFixture) {
@@ -258,6 +260,11 @@ async fn a_stowed_layer_gets_everything_its_copy_recorded(#[future] database: Da
 	);
 	let layout = layout_of(&rig, inherited.id).await;
 	assert_eq!(layout[&format!("work/{dir}/run.sh")]["mode"], 0o755);
+	assert_eq!(
+		layout[&format!("work/{dir}/link")]["hardlink"],
+		format!("work/{dir}/a.txt")
+	);
+	assert_eq!(layout[&format!("work/{dir}/gone")]["kind"], "deleted");
 	assert_eq!(layout["etc/app.conf"]["digest"], sha(b"conf").to_string());
 	assert_eq!(layout["etc/removed"]["kind"], "deleted");
 

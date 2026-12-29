@@ -310,6 +310,9 @@ archive across all eight consumers:
    copy's upper holds and every other path that differs from the Layer's Space
    Base. The next Pod writes that patch before the first command, so the new
    volume holds these files as the Task's own changes and a Fold publishes them.
+   Until a command ran there, the Pod gives each of them the metadata the layout
+   recorded, links the names that the copy had for one file, and removes a folder
+   that the copy did not show together with the files it has in the base.
 
 **Which copies hold the Layer's boot patch.** A Pod writes the whole patch before
 it reports ready, and the server marks the patch installed once it sees that Pod
@@ -317,9 +320,8 @@ running. A copy taken under that mark holds the patch, and any other copy lacks
 some of it. Where such a copy stands for the Layer's current files, every
 consumer lays the whole patch over it, as the next Pod will. Only a copy that
 is older than the patch of a volume in use is read as it was taken. A patch
-never removes a folder or a link: where another member took the place of a file
-it deletes, that member stays. `boot_patch.rs` holds this rule for all
-consumers.
+deletes files: where a folder or a link took the place of one, that member stays.
+`boot_patch.rs` holds this rule for all consumers.
 
 ### 3. Orthogonal state machine transitions, dedicated outbox execution, wake & failure contracts
 
