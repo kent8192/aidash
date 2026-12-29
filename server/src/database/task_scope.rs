@@ -4,32 +4,27 @@
 //! Kept, because the child stands in for the caller:
 //! - the fair share: the caller may hold a connection while it waits, so the
 //!   child continues the caller's admission and never queues behind it;
-//! - the audit of the worker step, the work label of its transactions, and the
-//!   operation that names them in lock reports;
+//! - the work label of the caller's transactions, and the operation that names
+//!   them in lock reports;
 //! - the lock limit of a sweep, so its child does not wait without one;
-//! - the deadline of a settlement attempt, so that no part of it outlives it;
-//! - the cover of the caller's distribution lock. Asking for the lock again
-//!   would queue behind a writer that waits for the caller.
+//! - the deadline of a settlement attempt, so that no part of it outlives it.
 //!
 //! Not kept here:
 //! - transaction ownership: the child has no transaction to borrow, and a
 //!   relaxation is never handed on;
-//! - the exemption from the Visibility Epoch and the lifted statement limit:
-//!   each covers one read or one statement, not a child;
-//! - the epoch, the refusal note, the disposal hold and a caller's
-//!   restriction: `aidash_application::task_group` hands those on itself.
-use super::{contention, fair_share, labels, leased_settlement, native::distribution, sweep};
+//! - the lifted statement limit: it covers one statement, not a child;
+//! - the refusal note, the disposal hold and a caller's restriction:
+//!   `aidash_application::task_group` hands those on itself.
+use super::{contention, fair_share, labels, leased_settlement, sweep};
 use std::{future::Future, pin::Pin};
 
 #[derive(Clone)]
 pub(crate) struct CapturedTaskScope {
 	operation: fair_share::OperationScope,
-	audit: crate::authorization::access::StepHandle,
 	label: Option<&'static str>,
 	contention: Option<&'static str>,
 	bounded: bool,
 	settlement: Option<leased_settlement::SettlementDeadline>,
-	distribution: bool,
 }
 
 impl CapturedTaskScope {
@@ -37,12 +32,10 @@ impl CapturedTaskScope {
 	pub(crate) fn capture() -> Self {
 		Self {
 			operation: fair_share::capture_operation(),
-			audit: crate::authorization::access::StepHandle::capture(),
 			label: labels::capture(),
 			contention: contention::capture(),
 			bounded: sweep::active(),
 			settlement: leased_settlement::active(),
-			distribution: distribution::caller_holds(),
 		}
 	}
 
@@ -60,9 +53,6 @@ impl CapturedTaskScope {
 		mut work: Pin<Box<dyn Future<Output = T> + Send + 'a>>,
 	) -> T {
 		// Boxed, so that a layer the caller did not have leaves no trace.
-		if self.distribution {
-			work = Box::pin(distribution::covered(work));
-		}
 		if self.bounded {
 			work = Box::pin(sweep::bounded(work));
 		}
@@ -75,7 +65,7 @@ impl CapturedTaskScope {
 		if let Some(operation) = self.contention {
 			work = Box::pin(contention::operation(operation, work));
 		}
-		self.operation.scope(self.audit.scope(work)).await
+		self.operation.scope(work).await
 	}
 }
 
@@ -106,7 +96,6 @@ mod tests {
 				contention::capture(),
 				sweep::active(),
 				leased_settlement::active().map(|deadline| deadline.deadline()),
-				distribution::caller_holds(),
 			)
 		};
 		let work = async {
@@ -131,16 +120,13 @@ mod tests {
 		let settlement =
 			leased_settlement::SettlementDeadline::from_budget(std::time::Duration::from_secs(5));
 		let deadline = Some(settlement.deadline());
-		let work = leased_settlement::within(settlement, distribution::covered(work));
+		let work = leased_settlement::within(settlement, work);
 		let work = contention::operation("sweep", sweep::bounded(work));
 		let found = labels::work("step", work).await;
-		assert_eq!(
-			found,
-			[(Some("step"), Some("sweep"), true, deadline, true); 6]
-		);
+		assert_eq!(found, [(Some("step"), Some("sweep"), true, deadline); 6]);
 		assert_eq!(
 			try_isolated_task(seen()).await.unwrap(),
-			(None, None, false, None, false)
+			(None, None, false, None)
 		);
 	}
 }

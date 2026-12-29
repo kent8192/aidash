@@ -220,14 +220,14 @@ pub(crate) fn current_auth_policy() -> Result<WorkloadAuthPolicy> {
 	Ok(WorkloadAuthPolicy::default())
 }
 
-/// Cell-bound processes have one endpoint, named default in their own settings.
+/// A process works on one database, named `default` in its settings.
 pub(crate) fn require_single_database(
 	settings: &crate::config::settings::ProjectSettings,
 ) -> Result<()> {
 	let databases = &settings.core.databases;
 	if databases.len() != 1 || !databases.contains_key("default") {
 		return Err(Error::Invalid(
-			"a Cell-bound Workload requires exactly its own core.databases.default".into(),
+			"Aidash uses one database: set core.databases.default and no other".into(),
 		));
 	}
 	Ok(())

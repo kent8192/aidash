@@ -149,15 +149,15 @@ async fn a_commit_is_unknown_only_after_its_own_limit(
 	#[case] reply: Duration,
 	#[case] answered: bool,
 ) {
-	use crate::apps::execution::models::event_records::publication::Publication;
 	use crate::database::leased_settlement::{DEFAULT_POLICY, SettlementError, retry_settlement};
 	// Arrange
 	let sent = Arc::new(AtomicUsize::new(0));
 	let started = tokio::time::Instant::now();
 	// Act
 	let result = retry_settlement("late_commit", DEFAULT_POLICY, |_| {
-		let tx = slow_commit(reply, &sent);
-		async move { crate::Result::Ok(Publication::default().committed(tx.commit().await)?) }
+		let tx: Box<dyn TransactionExecutor> =
+			Box::new(Remembering::new(slow_commit(reply, &sent)));
+		async move { crate::Result::Ok(tx.commit().await?) }
 	})
 	.await;
 	// Assert: the COMMIT was sent once, whatever its answer.
@@ -256,34 +256,6 @@ fn a_refused_connection_keeps_its_sqlstate_and_opened_nothing(#[case] code: &str
 	assert!(error.is_database_unreachable());
 }
 
-/// A child that inherited an expected Visibility Epoch cannot read rows that
-/// were never compared with it, in any build. Nothing is sent to the database.
-#[tokio::test]
-async fn a_checked_child_cannot_open_an_autocommit_stream() {
-	use aidash_application::task_group::visibility::{
-		ExpectedVisibilityEpoch, scope_expected_epoch,
-	};
-	let backend = pool_backend_with_deadline(
-		sqlx::postgres::PgPoolOptions::new()
-			.connect_lazy("postgres://unused@127.0.0.1:1/unused")
-			.unwrap(),
-		None,
-		None,
-		crate::apps::execution::models::event_records::publication::Mode::Commit,
-		None,
-	);
-	let open = || {
-		DatabaseBackend::fetch_stream(backend.as_ref(), "SELECT 1".into(), vec![], 1).map(|_| ())
-	};
-	let (outcome, _) = scope_expected_epoch(ExpectedVisibilityEpoch(7), async { open() }).await;
-	let refused = outcome.expect_err("a checked child opens a transaction instead");
-	assert_eq!(
-		refused.database_error().unwrap().kind(),
-		DatabaseErrorKind::Unsupported
-	);
-	open().expect("an unchecked caller may stream");
-}
-
 struct HangingTx;
 
 #[async_trait]
@@ -324,9 +296,6 @@ impl TransactionExecutor for HangingTx {
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn unanswered_rollback_reports_unconfirmed_disposal_and_stays_transient() {
-	use crate::apps::execution::repositories::worker::classify_failure;
-	use aidash_application::recovery::ExecutionFailure;
-
 	let mut tx = Box::new(BoundedTransaction {
 		inner: Box::new(HangingTx),
 		deadline: Some(Duration::from_secs(1)),
@@ -342,27 +311,16 @@ async fn unanswered_rollback_reports_unconfirmed_disposal_and_stays_transient() 
 	let rollback_error = crate::Error::from(tx.rollback().await.unwrap_err());
 	assert!(rollback_error.has_database_code(UNCONFIRMED_ROLLBACK_CODE));
 	assert!(rollback_error.is_transient_database());
-	assert!(matches!(
-		classify_failure(&rollback_error),
-		ExecutionFailure::DatabaseUnavailable
-	));
 }
 
 #[rstest]
 fn unconfirmed_rollback_preserves_outage_and_transient_classification() {
-	use crate::apps::execution::repositories::worker::classify_failure;
-	use aidash_application::recovery::ExecutionFailure;
-
 	let connection_drop: reinhardt::core::exception::Error =
 		DatabaseError::new(DatabaseErrorKind::Connection, "connection reset").into();
 	let wrapped = crate::Error::from(unconfirmed_rollback(connection_drop));
 	assert!(wrapped.has_database_code(UNCONFIRMED_ROLLBACK_CODE));
 	assert!(wrapped.is_transient_database());
 	assert!(wrapped.is_database_unreachable());
-	assert!(matches!(
-		classify_failure(&wrapped),
-		ExecutionFailure::DatabaseUnavailable
-	));
 
 	// Re-wrapping keeps the single wrapper and preserves classification.
 	let rewrapped = match wrapped {
@@ -374,7 +332,7 @@ fn unconfirmed_rollback_preserves_outage_and_transient_classification() {
 	assert!(rewrapped.is_database_unreachable());
 
 	// Non-transient preparation error followed by a connection failure on rollback
-	// must still classify as DatabaseUnavailable.
+	// must still say that the database is unreachable.
 	let cause = crate::Error::Invalid("preparation aborted".into());
 	let rollback_drop: reinhardt::core::exception::Error =
 		DatabaseError::new(DatabaseErrorKind::Connection, "lost during rollback").into();
@@ -382,10 +340,6 @@ fn unconfirmed_rollback_preserves_outage_and_transient_classification() {
 	assert!(combined.has_database_code(UNCONFIRMED_ROLLBACK_CODE));
 	assert!(combined.is_transient_database());
 	assert!(combined.is_database_unreachable());
-	assert!(matches!(
-		classify_failure(&combined),
-		ExecutionFailure::DatabaseUnavailable
-	));
 
 	// Retryable SQLSTATE cause wrapped alongside a non-connection rollback error
 	// remains transient via source inspection.
@@ -400,10 +354,6 @@ fn unconfirmed_rollback_preserves_outage_and_transient_classification() {
 	assert!(retryable.has_database_code(UNCONFIRMED_ROLLBACK_CODE));
 	assert!(retryable.is_transient_database());
 	assert!(!retryable.is_database_unreachable());
-	assert!(matches!(
-		classify_failure(&retryable),
-		ExecutionFailure::DatabaseUnavailable
-	));
 
 	// Truly non-transient errors stay non-transient while keeping the marker.
 	let bad_data = crate::Error::Framework(
@@ -417,27 +367,4 @@ fn unconfirmed_rollback_preserves_outage_and_transient_classification() {
 	assert!(terminal.has_database_code(UNCONFIRMED_ROLLBACK_CODE));
 	assert!(!terminal.is_transient_database());
 	assert!(!terminal.is_database_unreachable());
-	assert!(matches!(
-		classify_failure(&terminal),
-		ExecutionFailure::Database(_)
-	));
-}
-
-#[test]
-fn worker_recovery_uses_only_observed_database_codes() {
-	use crate::apps::execution::repositories::worker::recovery_sqlstate;
-	use aidash_application::Error;
-	for code in ["40P01", "55P03", "40001"] {
-		let native = crate::Error::Framework(
-			DatabaseError::new(DatabaseErrorKind::Transaction, "redacted")
-				.with_code(code)
-				.into(),
-		);
-		assert_eq!(recovery_sqlstate(&native.into()).as_deref(), Some(code));
-	}
-	assert_eq!(
-		recovery_sqlstate(&Error::Conflict("worker lease lost".into())),
-		None
-	);
-	assert_eq!(recovery_sqlstate(&Error::TransactionPending), None);
 }

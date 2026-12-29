@@ -1,6 +1,6 @@
 //! Who was refused a lock and who held it (#1847).
 //!
-//! Every transaction opened in a Tenant or No-Tenant scope carries
+//! Every transaction but a system scan carries
 //! `application_name = aidash:<operation>@<file>:<line>`. The operation is the
 //! innermost [`operation`] label of the task, and the location is the caller of
 //! `Pool::begin_with`. A refused statement (SQLSTATE 55P03, or 40P01 for a deadlock
@@ -14,13 +14,12 @@ use std::panic::Location;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use aidash_application::tenancy::TenancyScope;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder as _, TableRef,
 };
 use uuid::Uuid;
 
-use super::native::Pool;
+use super::{native::Pool, scope::DatabaseScope};
 
 tokio::task_local! {
 	static OPERATION: &'static str;
@@ -94,7 +93,7 @@ pub(crate) fn application_name(site: Option<&'static Location<'static>>) -> Stri
 }
 
 /// The relation named by a lock refusal, as in
-/// `could not obtain lock on row in relation "threads"`.
+/// `could not obtain lock on row in relation "tasks"`.
 fn relation_of(message: &str) -> &str {
 	message
 		.split_once("relation \"")
@@ -125,8 +124,8 @@ pub(crate) fn refused(sqlstate: &str, message: &str, transaction: &str) {
 	);
 }
 
-/// Count a refusal that Aidash raised itself instead of PostgreSQL, such as a
-/// busy event publication. `source` names the lock that was busy.
+/// Count a refusal that Aidash raised itself instead of PostgreSQL. `source`
+/// names the lock that was busy.
 pub(crate) fn refused_by_aidash(source: &'static str) {
 	metrics::counter!(
 		"aidash_lock_refusals_total",
@@ -201,12 +200,12 @@ fn allow_sample(table: &'static str) -> bool {
 /// Runs on its own task and connection, so the refused transaction neither
 /// waits for it nor holds anything it reads. At most one sample per table per
 /// second.
-pub(crate) fn sample_holder(pool: &Pool, scope: &TenancyScope, table: &'static str, row: Uuid) {
+pub(crate) fn sample_holder(pool: &Pool, scope: &DatabaseScope, table: &'static str, row: Uuid) {
 	if !allow_sample(table) {
 		return;
 	}
 	let pool = pool.clone();
-	let scope = scope.clone();
+	let scope = *scope;
 	let refused_operation = current();
 	tokio::spawn(operation("contention_sample", async move {
 		let sampled = super::run_owner(super::run_root(async |outside| {
@@ -236,17 +235,10 @@ pub(crate) fn sample_holder(pool: &Pool, scope: &TenancyScope, table: &'static s
 	}));
 }
 
-fn key_column(table: &'static str) -> &'static str {
-	match table {
-		"card_heads" => "card_id",
-		_ => "id",
-	}
-}
-
 async fn holders(
 	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
-	scope: &TenancyScope,
+	scope: &DatabaseScope,
 	table: &'static str,
 	row: Uuid,
 ) -> crate::Result<Vec<Holder>> {
@@ -255,7 +247,7 @@ async fn holders(
 		&Query::select()
 			.expr(Expr::cust("xmax::text"))
 			.from(Alias::new(table))
-			.and_where(Expr::col(Alias::new(key_column(table))).eq(Expr::value(row)))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(row)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut *tx)

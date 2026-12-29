@@ -1,7 +1,7 @@
 use super::*;
-use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::database::fixture::PoolFixture as _;
 use crate::database::native;
+use crate::database::test_database::{DatabaseFixture, database, with_login};
 use rstest::rstest;
 
 #[rstest]
@@ -34,7 +34,7 @@ async fn keeps_an_application_name_within_the_postgresql_limit() {
 }
 
 #[rstest]
-#[case(r#"could not obtain lock on row in relation "threads""#, "threads")]
+#[case(r#"could not obtain lock on row in relation "tasks""#, "tasks")]
 #[case("deadlock detected", "unknown")]
 fn reads_the_relation_of_a_refusal(#[case] message: &str, #[case] relation: &str) {
 	assert_eq!(relation_of(message), relation);
@@ -57,7 +57,7 @@ async fn a_refused_row_lock_names_its_holders(
 	// Arrange
 	let database = database.await;
 	let server = database.pool().await;
-	let url = crate::apps::execution::test_database::with_login(&database.url, "aidash_worker");
+	let url = with_login(&database.url, "aidash_worker");
 	let worker = native::Pool::from(
 		crate::database::runtime::connect(&url, 4)
 			.await
@@ -85,7 +85,7 @@ async fn a_refused_row_lock_names_its_holders(
 			.await
 			.unwrap();
 	}
-	let scope = TenancyScope::NoTenant;
+	let scope = DatabaseScope::Global;
 	let mut held = Vec::new();
 	for _ in 0..holders {
 		let mut holder = operation("holder", holding.begin(&scope)).await.unwrap();

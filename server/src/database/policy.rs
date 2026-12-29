@@ -1,23 +1,22 @@
-//! The row-level policy of every Tenant-owned table (#223, #264).
+//! The row-level policy of every Workspace-owned table (ADR 0281).
 //!
 //! Migrations hold the policy statements as literal SQL assets, because the
 //! migration source reads assets without running Rust. This module renders
 //! them, and a test checks every asset against its rendering, so all tables
 //! keep one template.
 
-/// The name of the policy every Tenant-owned table carries.
-pub const POLICY: &str = "tenant_isolation";
+/// The name of the policy every Workspace-owned table carries.
+pub const POLICY: &str = "workspace_isolation";
 
-/// The rows a transaction may read and write: every row in a Deployment
-/// Scope, and the scope's Tenant's rows in a Tenant scope. Each function call
-/// is a sub-select, so PostgreSQL evaluates it once per statement as an
-/// InitPlan instead of once per row.
-pub const EXPRESSION: &str =
-	"(SELECT public.aidash_deployment_scope()) OR tenant = (SELECT public.aidash_scope_tenant())";
+/// The rows a transaction may read and write: its own Workspace's rows, or
+/// every Workspace's during a declared [scan](super::scope::SystemScan). Each
+/// function call is a sub-select, so PostgreSQL evaluates it once per statement
+/// as an InitPlan instead of once per row.
+pub const EXPRESSION: &str = "(SELECT public.aidash_system_scope()) OR workspace_id = (SELECT public.aidash_scope_workspace())";
 
 /// The SQLSTATE the policy functions raise when a transaction carries no
-/// usable tenancy scope. It belongs to no PostgreSQL class.
-pub const SCOPE_MISSING: &str = "TS001";
+/// usable scope. It belongs to no PostgreSQL class.
+pub const SCOPE_MISSING: &str = "WS001";
 
 /// Statements that enable and force the policy on `table`, a schema-qualified
 /// name.

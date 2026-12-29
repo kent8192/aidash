@@ -5,10 +5,10 @@ use self::harness::{
 	lock_row_with_deadline,
 };
 use super::*;
-use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::database::fixture::PoolFixture as _;
 use crate::database::lock_order::{LockMode, LockResource};
-use aidash_application::tenancy::TenancyScope;
+use crate::database::scope::DatabaseScope;
+use crate::database::test_database::{DatabaseFixture, database};
 use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
 use rstest::rstest;
 use std::collections::BTreeSet;
@@ -19,9 +19,11 @@ fn db_error(code: &str, kind: DatabaseErrorKind, message: &str) -> Error {
 	Error::Framework(DatabaseError::new(kind, message).with_code(code).into())
 }
 
+const WORKSPACE: Uuid = Uuid::from_u128(1);
+
 fn sample_fence(subject_id: Uuid, generation: u64) -> AttemptFence {
 	AttemptFence::new(
-		"acme",
+		WORKSPACE,
 		subject_id,
 		format!("op:{subject_id}:g{generation}"),
 		generation,
@@ -161,7 +163,7 @@ async fn receipt_absence_alone_cannot_produce_safe_to_release() {
 			AttemptState::ReservedNeverDispatched,
 			|passed| async move {
 				assert_eq!(passed.generation(), 1);
-				assert_eq!(passed.tenant(), "acme");
+				assert_eq!(passed.workspace(), WORKSPACE);
 				assert_eq!(passed.subject_id(), subject);
 				assert!(passed.attempt_key().contains(":g1"));
 				Ok(decision)
@@ -406,7 +408,7 @@ async fn retry_settlement_stops_on_lost_commit_reply_and_non_retryable_errors() 
 	let rollback_err =
 		retry_settlement::<(), _, _>("rollback_unconfirmed", DEFAULT_POLICY, |_| async {
 			Err(db_error(
-				"event_rollback_unconfirmed",
+				crate::database::limits::UNCONFIRMED_ROLLBACK_CODE,
 				DatabaseErrorKind::Transaction,
 				"rollback unconfirmed",
 			))
@@ -664,11 +666,10 @@ async fn postgres_staged_lock_contention_recomputes_timeout_and_recovers(
 ) {
 	let db = database.await;
 	let pool = db.pool().await;
-	let scope = TenancyScope::NoTenant;
-	let head_id = Uuid::now_v7();
-	let thread_id = Uuid::now_v7();
-	let table =
-		ProbeTable::create(&db, "leased_settlement_staged_probe", &[head_id, thread_id]).await;
+	let scope = DatabaseScope::Global;
+	let task_id = Uuid::now_v7();
+	let run_id = Uuid::now_v7();
+	let table = ProbeTable::create(&db, "leased_settlement_staged_probe", &[task_id, run_id]).await;
 
 	// Staged two-lock contention: recomputes lock_timeout from remaining budget
 	// between lock 1 and lock 2, failing lock 2 with 55P03 while lock 2 stays held.
@@ -676,8 +677,8 @@ async fn postgres_staged_lock_contention_recomputes_timeout_and_recovers(
 		&pool,
 		&scope,
 		&table,
-		LockResource::Threads,
-		thread_id,
+		LockResource::TaskRuns,
+		run_id,
 		LockMode::NoKeyUpdate,
 	)
 	.await;
@@ -694,18 +695,18 @@ async fn postgres_staged_lock_contention_recomputes_timeout_and_recovers(
 		}),
 		"staged_probe",
 		LockTarget {
-			resource: LockResource::CardHeads,
+			resource: LockResource::Tasks,
 			table: table.name(),
 			key_column: "id",
-			id: head_id,
+			id: task_id,
 			mode: LockMode::NoKeyUpdate,
 		},
 		|| tokio::time::sleep(Duration::from_millis(90)),
 		LockTarget {
-			resource: LockResource::Threads,
+			resource: LockResource::TaskRuns,
 			table: table.name(),
 			key_column: "id",
-			id: thread_id,
+			id: run_id,
 			mode: LockMode::NoKeyUpdate,
 		},
 	)
@@ -725,8 +726,8 @@ async fn postgres_staged_lock_contention_recomputes_timeout_and_recovers(
 		&pool,
 		&scope,
 		&table,
-		LockResource::CardHeads,
-		head_id,
+		LockResource::Tasks,
+		task_id,
 		LockMode::NoKeyUpdate,
 	)
 	.await;
@@ -746,7 +747,6 @@ async fn postgres_staged_lock_contention_recomputes_timeout_and_recovers(
 	retry_settlement("recover_probe", retry_policy, |deadline| {
 		let refused = refused.clone();
 		let pool = pool.clone();
-		let scope = scope.clone();
 		let table_name = table.name();
 		let attempts = &attempts;
 		async move {
@@ -756,10 +756,10 @@ async fn postgres_staged_lock_contention_recomputes_timeout_and_recovers(
 				&mut *tx,
 				&deadline,
 				"recover_probe",
-				LockResource::CardHeads,
+				LockResource::Tasks,
 				table_name,
 				"id",
-				head_id,
+				task_id,
 				LockMode::NoKeyUpdate,
 				&mut None,
 			)
@@ -796,7 +796,7 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 ) {
 	let db = database.await;
 	let pool = db.pool().await;
-	let scope = TenancyScope::NoTenant;
+	let scope = DatabaseScope::Global;
 	let releasable = Uuid::now_v7();
 	let newer_gen = Uuid::now_v7();
 	let dispatched = Uuid::now_v7();
@@ -851,7 +851,6 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 
 	let apply_fenced_release = |id: Uuid, proof: PreDispatchProof, deadline: SettlementDeadline| {
 		let pool = pool.clone();
-		let scope = scope.clone();
 		let table = &table;
 		async move {
 			let mut tx = pool.begin(&scope).await?;
@@ -860,7 +859,7 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 					&mut *tx,
 					&deadline,
 					"fence_probe",
-					LockResource::Threads,
+					LockResource::TaskRuns,
 					table.name(),
 					"id",
 					id,
@@ -903,7 +902,6 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 	// call persisted, and only then report that the attempt never left.
 	let revoke = |id: Uuid, deadline: SettlementDeadline| {
 		let pool = pool.clone();
-		let scope = scope.clone();
 		let (table, revocations, decisions) = (&table, &revocations, &decisions);
 		async move {
 			let mut tx = pool.begin(&scope).await?;
@@ -911,7 +909,7 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 				&mut *tx,
 				&deadline,
 				"fence_probe",
-				LockResource::Threads,
+				LockResource::TaskRuns,
 				revocations.name(),
 				"id",
 				id,
@@ -944,7 +942,7 @@ async fn postgres_reconcile_releases_only_fenced_never_dispatched_row(
 		&pool,
 		&scope,
 		&table,
-		LockResource::Threads,
+		LockResource::TaskRuns,
 		releasable,
 		LockMode::Update,
 	)
@@ -1077,14 +1075,14 @@ async fn an_attempt_that_ignores_its_deadline_still_ends_with_it(
 ) {
 	let db = database.await;
 	let pool = db.pool().await;
-	let scope = TenancyScope::NoTenant;
+	let scope = DatabaseScope::Global;
 	let id = Uuid::now_v7();
 	let table = ProbeTable::create(&db, "leased_settlement_ambient_probe", &[id]).await;
 	let holder = RowLockHolder::hold_probe(
 		&pool,
 		&scope,
 		&table,
-		LockResource::Threads,
+		LockResource::TaskRuns,
 		id,
 		LockMode::Update,
 	)

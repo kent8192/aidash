@@ -1,8 +1,8 @@
 //! The comparison between a build's classification list and its migrated
-//! database (#223, #266).
+//! database (ADR 0281).
 //!
 //! This file is test source, not part of the library. Each test crate that
-//! runs the comparison compiles it with `#[path]`: Community's `startup` test
+//! runs the comparison compiles it with `#[path]`: this library's unit tests
 //! with Community's list, and the Enterprise build's tests with the list
 //! [`Build::tables`](aidash_server::bootstrap::build::Build::tables) returns.
 //! The rules therefore live here once, and Community names nothing of
@@ -14,7 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// One table as the database sees it.
 #[derive(Debug)]
 pub struct Observed {
-	pub tenant_column: bool,
+	pub workspace_column: bool,
+	/// Whether deleting a Workspace deletes the table's rows of it: a foreign
+	/// key of `workspace_id` alone that cascades, or `workspaces` itself.
+	pub workspace_reference: bool,
 	pub row_security: bool,
 	pub forced: bool,
 	pub policies: i64,
@@ -25,10 +28,15 @@ pub struct Observed {
 
 async fn observe(pool: &sqlx::PgPool) -> BTreeMap<String, Observed> {
 	// Catalog introspection that Reinhardt Query has no builder for.
-	let rows: Vec<(String, bool, bool, bool, i64)> = sqlx::query_as(
+	let rows: Vec<(String, bool, bool, bool, bool, i64)> = sqlx::query_as(
 		"SELECT c.relname::text, \
 		 EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid \
-		 AND a.attname = 'tenant' AND NOT a.attisdropped), \
+		 AND a.attname = 'workspace_id' AND a.attnotnull AND NOT a.attisdropped), \
+		 c.oid = to_regclass('public.workspaces') OR EXISTS (SELECT 1 FROM pg_constraint r \
+		 JOIN pg_attribute a ON a.attrelid = r.conrelid AND a.attname = 'workspace_id' \
+		 WHERE r.conrelid = c.oid AND r.contype = 'f' AND r.convalidated \
+		 AND r.confrelid = to_regclass('public.workspaces') \
+		 AND r.conkey = ARRAY[a.attnum] AND r.confdeltype = 'c'), \
 		 c.relrowsecurity, c.relforcerowsecurity, \
 		 (SELECT count(*) FROM pg_policy p WHERE p.polrelid = c.oid) \
 		 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -47,43 +55,40 @@ async fn observe(pool: &sqlx::PgPool) -> BTreeMap<String, Observed> {
 	.await
 	.unwrap();
 	rows.into_iter()
-		.map(|(name, tenant_column, row_security, forced, count)| {
-			let mut own = policies.iter().filter(|policy| policy.0 == name);
-			let policy = match (own.next(), own.next()) {
-				(Some((_, policy, command, roles, using, check)), None) => Some((
-					policy.clone(),
-					command.clone(),
-					roles.clone(),
-					using.clone(),
-					check.clone(),
-				)),
-				_ => None,
-			};
-			(
-				name,
-				Observed {
-					tenant_column,
-					row_security,
-					forced,
-					policies: count,
-					policy,
-				},
-			)
-		})
+		.map(
+			|(name, workspace_column, workspace_reference, row_security, forced, count)| {
+				let mut own = policies.iter().filter(|policy| policy.0 == name);
+				let policy = match (own.next(), own.next()) {
+					(Some((_, policy, command, roles, using, check)), None) => Some((
+						policy.clone(),
+						command.clone(),
+						roles.clone(),
+						using.clone(),
+						check.clone(),
+					)),
+					_ => None,
+				};
+				(
+					name,
+					Observed {
+						workspace_column,
+						workspace_reference,
+						row_security,
+						forced,
+						policies: count,
+						policy,
+					},
+				)
+			},
+		)
 		.collect()
 }
 
 /// Compare `tables`, every table of the build under test, with the database
 /// `pool` reaches. `list_file` is where the list that failed lives, named in
 /// the failure.
-#[allow(dead_code)] // Unit tests of the comparison use `compare` alone.
 pub async fn check(pool: &sqlx::PgPool, tables: &[Table], list_file: &str) {
 	compare(&observe(pool).await, tables, list_file);
-	for table in tables {
-		if table.classification != Classification::DeploymentWide {
-			aidash_server::database::classification::node::ownership(table.name).unwrap();
-		}
-	}
 }
 
 /// Panic unless `tables` and `observed` name the same tables, once each, and
@@ -102,7 +107,7 @@ pub fn compare(observed: &BTreeMap<String, Observed>, tables: &[Table], list_fil
 		 unlisted: {unlisted:?}\nmissing from the database: {missing:?}\n{}",
 		observed
 			.iter()
-			.map(|(name, table)| format!("{name} tenant={}", table.tenant_column))
+			.map(|(name, table)| format!("{name} workspace_id={}", table.workspace_column))
 			.collect::<Vec<_>>()
 			.join("\n")
 	);
@@ -113,9 +118,18 @@ pub fn compare(observed: &BTreeMap<String, Observed>, tables: &[Table], list_fil
 		let actual = &observed[table.name];
 		let enforced = actual.row_security && actual.forced && actual.policies > 0;
 		match table.classification {
-			Classification::TenantOwned => {
-				assert!(actual.tenant_column, "{} has no tenant column", table.name);
+			Classification::WorkspaceOwned => {
+				assert!(
+					actual.workspace_column,
+					"{} has no required workspace_id",
+					table.name
+				);
 				assert!(enforced, "{}: {actual:?}", table.name);
+				assert!(
+					actual.workspace_reference,
+					"{} does not follow its Workspace's deletion: {actual:?}",
+					table.name
+				);
 				assert_eq!(actual.policies, 1, "{}: {actual:?}", table.name);
 				let (name, command, roles, using, check) = actual
 					.policy
@@ -126,17 +140,17 @@ pub fn compare(observed: &BTreeMap<String, Observed>, tables: &[Table], list_fil
 				assert_eq!(roles, ["public"], "{}", table.name);
 				assert_eq!(using, check, "{}", table.name);
 				assert!(
-					using.contains("aidash_deployment_scope()")
-						&& using.contains("aidash_scope_tenant()"),
+					using.contains("aidash_system_scope()")
+						&& using.contains("aidash_scope_workspace()"),
 					"{}: {using}",
 					table.name
 				);
 				let expected = template.get_or_insert_with(|| using.clone());
 				assert_eq!(&using, expected, "{} departs from the template", table.name);
 			}
-			Classification::DeploymentWide => assert!(
+			Classification::GlobalIdentityOrSystem => assert!(
 				!actual.row_security && actual.policies == 0,
-				"{} is Deployment-wide but has row-level security: {actual:?}",
+				"{} is global but has row-level security: {actual:?}",
 				table.name
 			),
 		}

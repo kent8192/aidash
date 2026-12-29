@@ -1,19 +1,17 @@
 use super::*;
-use aidash_application::tenancy::DeploymentScopeReason;
+use crate::database::{
+	fixture::PoolFixture as _,
+	native::{Pool, Transaction, query, query_as, query_scalar},
+	policy::SCOPE_MISSING,
+	test_database::{DatabaseFixture, database, identity, member, with_login},
+};
+use rstest::rstest;
 use std::path::{Path, PathBuf};
 
-#[test]
-fn every_scope_has_its_own_setting_value() {
-	assert_eq!(
-		scope_value(&TenancyScope::tenant("acme").unwrap()),
-		"tenant"
-	);
-	assert_eq!(
-		scope_value(&TenancyScope::Deployment(DeploymentScopeReason::Retention)),
-		"deployment"
-	);
-	assert_eq!(scope_value(&TenancyScope::NoTenant), "none");
-}
+/// PostgreSQL's refusal of a row that a policy's `WITH CHECK` excludes.
+const POLICY_REFUSED: &str = "42501";
+/// PostgreSQL's refusal of a write in a read-only transaction.
+const READ_ONLY: &str = "25006";
 
 fn sources(directory: &Path, found: &mut Vec<PathBuf>) {
 	for entry in std::fs::read_dir(directory).unwrap() {
@@ -29,68 +27,31 @@ fn sources(directory: &Path, found: &mut Vec<PathBuf>) {
 	}
 }
 
-#[test]
-fn fold_and_review_migrations_preserve_tenant_scope() {
-	let forward = include_str!(
-		"../../../migrations/execution/sql/forward/0341_fold_verification_and_completion_reviews.sql"
-	);
-	let backward = include_str!(
-		"../../../migrations/execution/sql/backward/0341_fold_verification_and_completion_reviews.sql"
-	);
-	for table in [
-		"execution_fold_verifications",
-		"execution_completion_reviews",
-	] {
-		assert!(forward.contains(&format!(
-			"ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY;"
-		)));
-		assert!(forward.contains(&format!(
-			"CREATE POLICY tenant_isolation ON public.{table} "
-		)));
-		assert!(backward.contains(&format!("DROP POLICY tenant_isolation ON public.{table};")));
-	}
-}
-
 /// Only the code that opens transactions writes the scope settings, so no
-/// statement can widen or switch a transaction's scope after it began.
+/// statement can widen or switch a transaction's scope after it began. The two
+/// lookup functions are the exception: they answer before a Workspace is chosen,
+/// and put the caller's scope back.
 #[test]
 fn only_the_transaction_opener_writes_the_scope_settings() {
 	let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-	let opener = root.join("src/database/scope.rs");
 	let mut files = Vec::new();
 	for directory in ["src", "migrations", "tests"] {
 		if root.join(directory).is_dir() {
 			sources(&root.join(directory), &mut files);
 		}
 	}
-	let needles = [
-		format!("{SCOPE_SETTING:?}"),
-		format!("{TENANT_SETTING:?}"),
-		format!("'{SCOPE_SETTING}'"),
-		format!("'{TENANT_SETTING}'"),
-	];
-	let writers = files
+	let mut writers = files
 		.iter()
-		.filter(|path| **path != opener && !path.starts_with(root.join("src/database/scope")))
 		.filter(|path| {
 			let text = std::fs::read_to_string(path).unwrap();
-			text.lines().any(|line| {
-				line.contains("set_config") && needles.iter().any(|needle| line.contains(needle))
-			}) || needles[..2]
-				.iter()
-				.any(|needle| text.contains(needle.as_str()))
-		})
-		.collect::<Vec<_>>();
-	assert!(writers.is_empty(), "{writers:?}");
-	// These owner-only atomic migrations open their Deployment Scope before
-	// touching rows. No other SQL asset may change it later in a transaction.
-	let mut migration_openers = files
-		.iter()
-		.filter(|path| path.extension().is_some_and(|extension| extension == "sql"))
-		.filter(|path| {
-			std::fs::read_to_string(path)
-				.unwrap()
-				.contains("SET LOCAL aidash.scope")
+			[MODE_SETTING, WORKSPACE_SETTING].iter().any(|setting| {
+				text.contains(&format!("{setting:?}"))
+					|| text.contains(&format!("SET LOCAL {setting}"))
+					|| text.contains(&format!("SET {setting}"))
+					|| text.lines().any(|line| {
+						line.contains("set_config") && line.contains(&format!("'{setting}'"))
+					})
+			})
 		})
 		.map(|path| {
 			path.strip_prefix(root)
@@ -99,149 +60,395 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 				.into_owned()
 		})
 		.collect::<Vec<_>>();
-	migration_openers.sort();
+	writers.sort();
 	assert_eq!(
-		migration_openers,
+		writers,
 		[
-			"migrations/execution/sql/backward/0113_content_object_references_triggers.sql",
-			"migrations/execution/sql/backward/0150_execution_events.sql",
-			"migrations/execution/sql/backward/0196_drive_tool_contract.sql",
-			"migrations/execution/sql/backward/0198_unordered_run_bindings.sql",
-			"migrations/execution/sql/backward/0199_unpin_live_previews.sql",
-			"migrations/execution/sql/backward/0200_detach_run_area_bindings.sql",
-			"migrations/execution/sql/backward/0204_drive_copy_contract.sql",
-			"migrations/execution/sql/backward/0250_invocation_unrecorded.sql",
-			"migrations/execution/sql/backward/0303_provider_usage.sql",
-			"migrations/execution/sql/backward/0310_run_causes_backfill.sql",
-			"migrations/execution/sql/backward/0311_run_leases.sql",
-			"migrations/execution/sql/backward/0316_card_effects.sql",
-			"migrations/execution/sql/backward/0317_run_interventions.sql",
-			"migrations/execution/sql/backward/0326_settle_wait_state.sql",
-			"migrations/execution/sql/backward/0327_conductor_request_ledgers.sql",
-			"migrations/execution/sql/backward/0332_card_judge_requests.sql",
-			"migrations/execution/sql/backward/0336_cancelled_failure_delivery_backoff.sql",
-			"migrations/execution/sql/backward/0337_pod_heartbeats.sql",
-			"migrations/execution/sql/forward/0089_remove_agent_cluster.sql",
-			"migrations/execution/sql/forward/0090_run_created_at.sql",
-			"migrations/execution/sql/forward/0113_content_object_references_legacy.sql",
-			"migrations/execution/sql/forward/0141_remove_research_records.sql",
-			"migrations/execution/sql/forward/0148_duplicate_areas.sql",
-			"migrations/execution/sql/forward/0150_execution_events.sql",
-			"migrations/execution/sql/forward/0153_area_queue_sleep_backfill.sql",
-			"migrations/execution/sql/forward/0190_goal_backfill.sql",
-			"migrations/execution/sql/forward/0192_node_drives.sql",
-			"migrations/execution/sql/forward/0200_detach_run_area_bindings.sql",
-			"migrations/execution/sql/forward/0201_retire_area_manifests.sql",
-			"migrations/execution/sql/forward/0250_invocation_unrecorded.sql",
-			"migrations/execution/sql/forward/0274_execution_cell_keys.sql",
-			"migrations/execution/sql/forward/0296_tenant_references.sql",
-			"migrations/execution/sql/forward/0303_journal_backfill.sql",
-			"migrations/execution/sql/forward/0310_run_causes_backfill.sql",
-			"migrations/execution/sql/forward/0311_run_leases.sql",
-			"migrations/execution/sql/forward/0316_card_effects.sql",
-			"migrations/execution/sql/forward/0317_run_interventions.sql",
-			"migrations/execution/sql/forward/0326_settle_wait_state.sql",
-			"migrations/execution/sql/forward/0327_conductor_request_ledgers.sql",
-			"migrations/execution/sql/forward/0328_blob_deletion_fencing.sql",
-			"migrations/execution/sql/forward/0331_activation_wake_schedule.sql",
-			"migrations/execution/sql/forward/0332_card_judge_requests.sql",
-			"migrations/execution/sql/forward/0336_cancelled_failure_delivery_backoff.sql",
-			"migrations/federation/sql/forward/0033_retire_artifact_reads.sql",
-			"migrations/federation/sql/forward/0034_completion_settlement_v2.sql",
-			"migrations/identity/sql/backward/0083_data_protection_switches.sql",
-			"migrations/identity/sql/backward/0098_duty_member_policy.sql",
-			"migrations/identity/sql/backward/0111_thread_member_policy.sql",
-			"migrations/identity/sql/backward/0113_budget_notice_delivery.sql",
-			"migrations/identity/sql/forward/0067_scratch_member_policy.sql",
-			"migrations/identity/sql/forward/0080_schedule_member_policy.sql",
-			"migrations/identity/sql/forward/0082_remove_package_index_approvals.sql",
-			"migrations/identity/sql/forward/0083_data_protection_switches.sql",
-			"migrations/identity/sql/forward/0085_remove_research_approvals.sql",
-			"migrations/identity/sql/forward/0098_duty_member_policy.sql",
-			"migrations/identity/sql/forward/0110_reply_thread_modes.sql",
-			"migrations/identity/sql/forward/0111_thread_member_policy.sql",
-			"migrations/identity/sql/forward/0114_policy_revision_backfill.sql",
-			"migrations/identity/sql/forward/0119_model_approval_scope.sql",
-			"migrations/knowledge/sql/backward/0061_keyless_openai_compatible.sql",
-			"migrations/knowledge/sql/forward/0061_keyless_openai_compatible.sql",
-			"migrations/knowledge/sql/forward/0088_retire_legacy_hindsight.sql",
-			"migrations/knowledge/sql/forward/0090_repair_retired_memory_provenance.sql",
-			"migrations/registry/sql/backward/0083_keyless_openai_compatible.sql",
-			"migrations/registry/sql/backward/0096_model_config_keys.sql",
-			"migrations/registry/sql/backward/0106_reply_room_model_config.sql",
-			"migrations/registry/sql/backward/0109_model_compaction_threshold.sql",
-			// Saved Topologies become one-Task Playbooks in every Tenant, and back.
-			"migrations/registry/sql/backward/0119_playbooks.sql",
-			"migrations/registry/sql/backward/0121_playbook_tools.sql",
-			"migrations/registry/sql/backward/0122_model_image_cap.sql",
-			"migrations/registry/sql/backward/0123_playbook_draft_tool.sql",
-			"migrations/registry/sql/backward/0124_event_emit_tools.sql",
-			"migrations/registry/sql/backward/0126_queue_wave_read.sql",
-			"migrations/registry/sql/backward/0129_internal_preinstalled_tools.sql",
-			"migrations/registry/sql/backward/0129_keyless_output.sql",
-			"migrations/registry/sql/backward/0129_queue_resume_tool.sql",
-			"migrations/registry/sql/backward/0130_collection_tools.sql",
-			"migrations/registry/sql/backward/0133_conductor_decision_tools.sql",
-			"migrations/registry/sql/backward/0134_request_reply.sql",
-			"migrations/registry/sql/backward/0138_retire_exposure_budgets_and_unload.sql",
-			"migrations/registry/sql/backward/0139_prompt_cache_ttl.sql",
-			"migrations/registry/sql/backward/0140_script_tools_descriptor.sql",
-			"migrations/registry/sql/backward/0144_model_family.sql",
-			"migrations/registry/sql/backward/0146_app_kind_and_tools.sql",
-			"migrations/registry/sql/forward/0054_remove_agent_cluster.sql",
-			"migrations/registry/sql/forward/0055_remove_structured_harness_contracts.sql",
-			"migrations/registry/sql/forward/0070_remove_package_index_draft_bindings.sql",
-			"migrations/registry/sql/forward/0072_remove_agent_external_service_draft_bindings.sql",
-			"migrations/registry/sql/forward/0074_remove_research_providers.sql",
-			"migrations/registry/sql/forward/0083_keyless_openai_compatible.sql",
-			"migrations/registry/sql/forward/0098_prune_definition_fields.sql",
-			"migrations/registry/sql/forward/0099_thread_target_kinds.sql",
-			"migrations/registry/sql/forward/0106_reply_room_model_config.sql",
-			"migrations/registry/sql/forward/0119_playbooks.sql",
-			"migrations/registry/sql/forward/0132_accepted_inputs_query_policy.sql",
-			"migrations/registry/sql/forward/0136_retire_memory_tools.sql",
-			"migrations/registry/sql/forward/0137_retire_memory_providers_and_normalization.sql",
-			"migrations/registry/sql/forward/0138_retire_exposure_budgets_and_unload.sql",
-			"migrations/registry/sql/forward/0145_deferred_exposure.sql",
-			"migrations/workspaces/sql/backward/0033_duty_halts.sql",
-			"migrations/workspaces/sql/backward/0049_workspace_goal.sql",
-			"migrations/workspaces/sql/backward/0067_task_duty_start.sql",
-			// Every Thread's saved Topology reference becomes its Playbook record, and back.
-			"migrations/workspaces/sql/backward/0097_playbooks.sql",
-			"migrations/workspaces/sql/backward/0140_durable_event_intake_move.sql",
-			"migrations/workspaces/sql/backward/0146_scratch_space_heartbeats.sql",
-			"migrations/workspaces/sql/backward/0155_deliverable_lineage_taint_preflight.sql",
-			// Reversal drops every Tenant's cleared queue caps.
-			"migrations/workspaces/sql/backward/0156_queue_limit_tombstones.sql",
-			"migrations/workspaces/sql/forward/0021_conversation_scratch_space.sql",
-			"migrations/workspaces/sql/forward/0024_workspace_scratch_space.sql",
-			"migrations/workspaces/sql/forward/0033_duty_halts.sql",
-			"migrations/workspaces/sql/forward/0067_task_duty_start.sql",
-			"migrations/workspaces/sql/forward/0071_node_scratch_spaces.sql",
-			// The Card-number backfill ranks and writes every Tenant's Threads
-			// and Nodes; it opens Deployment Scope in one atomic migration.
-			"migrations/workspaces/sql/forward/0074_card_number_backfill.sql",
-			// Nested Threads take their parent Card's owner and state in one pass.
-			"migrations/workspaces/sql/forward/0077_existing_card_links.sql",
-			// The Root-failure backfill reads every Tenant's failed conducted
-			// Threads and opens Deployment Scope for the same reason.
-			"migrations/workspaces/sql/forward/0083_root_failed_at_backfill.sql",
-			// Unreadable Topology documents are dropped in every Tenant at once.
-			"migrations/workspaces/sql/forward/0095_drop_unreadable_topologies.sql",
-			"migrations/workspaces/sql/forward/0097_playbooks.sql",
-			"migrations/workspaces/sql/forward/0139_durable_event_intake_backfill.sql",
-			"migrations/workspaces/sql/forward/0140_durable_event_intake_move.sql",
-			"migrations/workspaces/sql/forward/0141_tenant_references.sql",
-			"migrations/workspaces/sql/forward/0146_scratch_space_heartbeats.sql",
+			"migrations/workspaces/sql/forward/0003_workspace_lookups.sql",
+			"src/database/scope.rs",
 		]
 	);
-	for path in migration_openers {
-		let text = std::fs::read_to_string(root.join(path)).unwrap();
-		assert_eq!(text.matches("SET LOCAL aidash.scope").count(), 1);
-		let first = text
-			.lines()
-			.find(|line| !line.trim().is_empty() && !line.trim_start().starts_with("--"))
+}
+
+/// A Collection of one Workspace, as a row to look for.
+async fn collection(tx: &mut Transaction, workspace: Uuid, name: &str) -> crate::Result<Uuid> {
+	let id = Uuid::new_v4();
+	query(
+		"INSERT INTO collections (id, workspace_id, slug, label, created_by) \
+		 VALUES ($1, $2, $3, $3, 'test')",
+	)
+	.bind(id)
+	.bind(workspace)
+	.bind(name)
+	.execute(&mut **tx)
+	.await?;
+	Ok(id)
+}
+
+async fn labels(pool: &Pool, scope: &DatabaseScope) -> crate::Result<Vec<String>> {
+	query_scalar("SELECT label FROM collections ORDER BY label")
+		.scalar_all(pool.in_scope(scope))
+		.await
+}
+
+/// The server and its Workers are separate logins, and the policy binds both.
+#[rstest]
+#[case::server("aidash_server")]
+#[case::worker("aidash_worker")]
+#[tokio::test]
+async fn a_workspace_scope_reaches_only_its_own_rows(
+	#[future] database: DatabaseFixture,
+	#[case] login: &str,
+) {
+	// Arrange: one Collection in each of two Workspaces.
+	let db = database.await;
+	let (acme, globex) = (db.workspace("acme").await, db.workspace("globex").await);
+	let mut seed = db.begin_fixture().await;
+	collection(&mut seed, acme.workspace().unwrap(), "ours")
+		.await
+		.unwrap();
+	let theirs = collection(&mut seed, globex.workspace().unwrap(), "theirs")
+		.await
+		.unwrap();
+	seed.commit().await.unwrap();
+	let pool = Pool::from(
+		crate::database::runtime::connect(&with_login(&db.url, login), 2)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap(),
+	);
+
+	// Act + Assert: reads see the scope's own rows.
+	assert_eq!(labels(&pool, &acme).await.unwrap(), ["ours"]);
+	assert_eq!(labels(&pool, &globex).await.unwrap(), ["theirs"]);
+	// Naming the other Workspace's row changes nothing about who may reach it.
+	for statement in [
+		"UPDATE collections SET label = 'taken' WHERE id = $1",
+		"DELETE FROM collections WHERE id = $1",
+	] {
+		let changed = query(statement)
+			.bind(theirs)
+			.execute(pool.in_scope(&acme))
+			.await
 			.unwrap();
-		assert_eq!(first, "SET LOCAL aidash.scope = 'deployment';");
+		assert_eq!(changed.rows_affected(), 0, "{statement}");
 	}
+	// A row can neither be written into the other Workspace nor moved there.
+	let mut tx = pool.begin(&acme).await.unwrap();
+	let planted = collection(&mut tx, globex.workspace().unwrap(), "planted").await;
+	assert!(planted.unwrap_err().has_database_code(POLICY_REFUSED));
+	tx.rollback().await.unwrap();
+	let moved = query("UPDATE collections SET workspace_id = $1")
+		.bind(globex.workspace().unwrap())
+		.execute(pool.in_scope(&acme))
+		.await;
+	assert!(moved.unwrap_err().has_database_code(POLICY_REFUSED));
+	assert_eq!(labels(&pool, &acme).await.unwrap(), ["ours"]);
+	assert_eq!(labels(&pool, &globex).await.unwrap(), ["theirs"]);
+	pool.close().await;
+}
+
+/// A missing scope is an error, never an empty Workspace. PostgreSQL evaluates a
+/// policy for the rows a statement scans, so there has to be one.
+#[rstest]
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // The statement without a transaction is the case.
+async fn work_without_a_usable_scope_cannot_reach_workspace_owned_rows(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let acme = db.workspace("acme").await;
+	let mut seed = db.begin_fixture().await;
+	collection(&mut seed, acme.workspace().unwrap(), "ours")
+		.await
+		.unwrap();
+	seed.commit().await.unwrap();
+	let pool = db.pool().await;
+	let missing = |error: crate::Error| {
+		assert!(error.has_database_code(SCOPE_MISSING), "{error}");
+	};
+
+	// A global transaction reaches the global tables alone.
+	let mut tx = pool.begin(&DatabaseScope::Global).await.unwrap();
+	let people: i64 = query_scalar("SELECT count(*) FROM identities")
+		.scalar_one(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(people, 1);
+	missing(
+		collection(&mut tx, acme.workspace().unwrap(), "unscoped")
+			.await
+			.unwrap_err(),
+	);
+	tx.rollback().await.unwrap();
+	missing(labels(&pool, &DatabaseScope::Global).await.unwrap_err());
+
+	// So does a statement outside any transaction this module opened.
+	let bare = sqlx::query("SELECT label FROM collections")
+		.fetch_all(pool.driver())
+		.await
+		.unwrap_err();
+	assert_eq!(
+		bare.as_database_error().unwrap().code().unwrap(),
+		SCOPE_MISSING
+	);
+
+	// A mode without a usable Workspace id is no scope either.
+	for (mode, workspace) in [
+		("workspace", ""),
+		("workspace", "acme"),
+		("workspace", "00000000-0000-0000-0000-00000000000G"),
+		("tenant", "00000000-0000-0000-0000-000000000000"),
+		("", "00000000-0000-0000-0000-000000000000"),
+	] {
+		let mut tx = pool.driver().begin().await.unwrap();
+		sqlx::query("SELECT set_config($1, $2, true), set_config($3, $4, true)")
+			.bind(MODE_SETTING)
+			.bind(mode)
+			.bind(WORKSPACE_SETTING)
+			.bind(workspace)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		let refused = sqlx::query("SELECT label FROM collections")
+			.fetch_all(&mut *tx)
+			.await
+			.unwrap_err();
+		assert_eq!(
+			refused.as_database_error().unwrap().code().unwrap(),
+			SCOPE_MISSING,
+			"{mode:?} {workspace:?}"
+		);
+		tx.rollback().await.unwrap();
+	}
+	pool.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_scan_reads_every_workspace_and_writes_none(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let (acme, globex) = (db.workspace("acme").await, db.workspace("globex").await);
+	let mut seed = db.begin_fixture().await;
+	for (scope, name) in [(acme, "ours"), (globex, "theirs")] {
+		collection(&mut seed, scope.workspace().unwrap(), name)
+			.await
+			.unwrap();
+	}
+	seed.commit().await.unwrap();
+	let pool = db.pool().await;
+	let scan = DatabaseScope::System(SystemScan::WorkerDemand);
+
+	assert_eq!(labels(&pool, &scan).await.unwrap(), ["ours", "theirs"]);
+	let name: String = query_scalar("SELECT current_setting('application_name')")
+		.scalar_one(pool.in_scope(&scan))
+		.await
+		.unwrap();
+	assert!(name.ends_with("|system:worker-demand"), "{name}");
+	for statement in [
+		"UPDATE collections SET label = 'taken'",
+		"DELETE FROM collections",
+	] {
+		let refused = query(statement).execute(pool.in_scope(&scan)).await;
+		assert!(
+			refused.unwrap_err().has_database_code(READ_ONLY),
+			"{statement}"
+		);
+	}
+	pool.close().await;
+}
+
+/// A pool of one connection, so every borrower gets the same session.
+#[rstest]
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // A borrower that leaves settings behind is the case.
+async fn a_pooled_connection_never_carries_a_previous_scope(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let acme = db.workspace("acme").await;
+	let mut seed = db.begin_fixture().await;
+	collection(&mut seed, acme.workspace().unwrap(), "ours")
+		.await
+		.unwrap();
+	seed.commit().await.unwrap();
+	// The login's own defaults name a scope, as a mistaken `ALTER ROLE` would.
+	let admin = sqlx::PgPool::connect(&db.admin_url).await.unwrap();
+	let database: String = sqlx::query_scalar("SELECT current_database()")
+		.fetch_one(&admin)
+		.await
+		.unwrap();
+	for setting in [
+		format!("{MODE_SETTING} = 'system'"),
+		format!("{WORKSPACE_SETTING} = '{}'", acme.workspace().unwrap()),
+	] {
+		sqlx::raw_sql(&format!(
+			"ALTER ROLE aidash_server IN DATABASE {database} SET {setting}"
+		))
+		.execute(&admin)
+		.await
+		.unwrap();
+	}
+	admin.close().await;
+	let pool = Pool::from(
+		crate::database::runtime::connect(&db.url, 1)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap(),
+	);
+	let bare = async || {
+		let (backend, mode, workspace): (i32, String, String) = sqlx::query_as(
+			"SELECT pg_backend_pid(), current_setting('aidash.scope_mode'), \
+			 current_setting('aidash.workspace_id')",
+		)
+		.fetch_one(pool.driver())
+		.await
+		.unwrap();
+		assert_eq!((mode.as_str(), workspace.as_str()), ("", ""));
+		let error = sqlx::query("SELECT label FROM collections")
+			.fetch_all(pool.driver())
+			.await
+			.unwrap_err();
+		assert_eq!(
+			error.as_database_error().unwrap().code().unwrap(),
+			SCOPE_MISSING
+		);
+		backend
+	};
+
+	// Before any scope, after a committed one and after a rolled back one.
+	let session = bare().await;
+	assert_eq!(labels(&pool, &acme).await.unwrap(), ["ours"]);
+	assert_eq!(bare().await, session);
+	let tx = pool.begin(&acme).await.unwrap();
+	tx.rollback().await.unwrap();
+	assert_eq!(bare().await, session);
+	// After a borrower that set a scope for the whole session.
+	let mut borrowed = pool.driver().acquire().await.unwrap();
+	sqlx::query("SELECT set_config($1, 'system', false)")
+		.bind(MODE_SETTING)
+		.execute(&mut *borrowed)
+		.await
+		.unwrap();
+	drop(borrowed);
+	assert_eq!(bare().await, session);
+	pool.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_person_finds_their_workspaces_before_choosing_one(#[future] database: DatabaseFixture) {
+	// Arrange: a person with a Personal Workspace who joined one of two others.
+	let db = database.await;
+	let (acme, _) = (db.workspace("acme").await, db.workspace("globex").await);
+	let mut seed = db.begin_fixture().await;
+	let person = identity(&mut seed, "ada").await;
+	let personal = Uuid::new_v4();
+	query(
+		"INSERT INTO workspaces (id, slug, label, kind, owner_identity_id, dreaming_enabled) \
+		 VALUES ($1, 'ada', 'Ada', 'personal', $2, true)",
+	)
+	.bind(personal)
+	.bind(person)
+	.execute(&mut *seed)
+	.await
+	.unwrap();
+	query(
+		"INSERT INTO workspace_members (workspace_id, identity_id, workspace_kind, role) \
+		 VALUES ($1, $2, 'personal', 'owner')",
+	)
+	.bind(personal)
+	.bind(person)
+	.execute(&mut *seed)
+	.await
+	.unwrap();
+	member(&mut seed, acme.workspace().unwrap(), person, "member").await;
+	seed.commit().await.unwrap();
+	let pool = db.pool().await;
+
+	// Act: the question comes from a transaction with no Workspace.
+	let mut tx = pool.begin(&DatabaseScope::Global).await.unwrap();
+	let found = identity_workspaces(&mut *tx, person).await.unwrap();
+	let stranger = identity_workspaces(&mut *tx, Uuid::new_v4()).await.unwrap();
+
+	// Assert: exactly theirs, and the transaction still has no scope.
+	let found = found
+		.iter()
+		.map(|found| {
+			(
+				found.slug.as_str(),
+				found.kind.as_str(),
+				found.role.as_str(),
+			)
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(
+		found,
+		[("ada", "personal", "owner"), ("acme", "shared", "member")]
+	);
+	assert!(stranger.is_empty());
+	let error = query("SELECT slug FROM workspaces")
+		.fetch_all(&mut *tx)
+		.await
+		.err()
+		.expect("a lookup leaves no scope behind");
+	assert!(error.has_database_code(SCOPE_MISSING), "{error}");
+	tx.rollback().await.unwrap();
+	// Inside a Workspace the answer is the same, and the scope stays as it was.
+	let mut tx = pool.begin(&acme).await.unwrap();
+	assert_eq!(
+		identity_workspaces(&mut *tx, person).await.unwrap().len(),
+		2
+	);
+	let own: Vec<(String,)> = query_as("SELECT slug FROM workspaces")
+		.columns(&["slug"])
+		.fetch_all(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(own, [("acme".to_owned(),)]);
+	tx.rollback().await.unwrap();
+	pool.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_invitation_token_names_its_workspace_and_nothing_else(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let acme = db.workspace("acme").await;
+	let token = vec![7_u8; 32];
+	let mut seed = db.begin_fixture().await;
+	query(
+		"INSERT INTO workspace_invitations (id, workspace_id, invited_by, invitee_email_or_subject, \
+		 token_hash, owner_history_disclosure_accepted, expires_at) \
+		 SELECT $1, id, owner_identity_id, 'ada@example.test', $2, true, now() + interval '1 day' \
+		 FROM workspaces WHERE id = $3",
+	)
+	.bind(Uuid::new_v4())
+	.bind(token.clone())
+	.bind(acme.workspace().unwrap())
+	.execute(&mut *seed)
+	.await
+	.unwrap();
+	seed.commit().await.unwrap();
+	let pool = db.pool().await;
+
+	let mut tx = pool.begin(&DatabaseScope::Global).await.unwrap();
+	assert_eq!(
+		invitation_workspace(&mut *tx, &token).await.unwrap(),
+		acme.workspace()
+	);
+	assert_eq!(
+		invitation_workspace(&mut *tx, &[8_u8; 32]).await.unwrap(),
+		None
+	);
+	let error = query("SELECT id FROM workspace_invitations")
+		.fetch_all(&mut *tx)
+		.await
+		.err()
+		.expect("a lookup leaves no scope behind");
+	assert!(error.has_database_code(SCOPE_MISSING), "{error}");
+	tx.rollback().await.unwrap();
+	pool.close().await;
 }

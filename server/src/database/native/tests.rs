@@ -89,19 +89,22 @@ fn byte_projections_remain_bytes_at_the_domain_boundary() {
 	assert_eq!(actual, vec![0, 255, 10, 42]);
 }
 
+#[derive(Debug, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+	Ready,
+	WaitingForMessage,
+}
+
 #[rstest]
-#[case::open("OPEN", aidash_domain::TaskStatus::Open)]
-#[case::completed("COMPLETED", aidash_domain::TaskStatus::Completed)]
-#[case::abandoned("ABANDONED", aidash_domain::TaskStatus::Abandoned)]
-fn task_status_projections_retain_the_serialized_domain_enum(
-	#[case] status: &str,
-	#[case] expected: aidash_domain::TaskStatus,
-) {
+#[case::one_word("ready", Phase::Ready)]
+#[case::several_words("waiting_for_message", Phase::WaitingForMessage)]
+fn a_text_column_reads_as_its_serialized_enum(#[case] phase: &str, #[case] expected: Phase) {
 	// Arrange
 	let mut row = reinhardt::db::backends::Row::new();
-	row.insert("status".into(), QueryValue::String(status.into()));
+	row.insert("phase".into(), QueryValue::String(phase.into()));
 	// Act
-	let actual: aidash_domain::TaskStatus = Row(row).try_get("status").unwrap();
+	let actual: Phase = Row(row).try_get("phase").unwrap();
 	// Assert
 	assert_eq!(actual, expected);
 }
