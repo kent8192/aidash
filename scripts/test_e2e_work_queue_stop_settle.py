@@ -56,6 +56,26 @@ class ReleaseWorkerStackTests(unittest.TestCase):
         rows += "09000000-0b001000 rw-p 00000000 00:00 0\n"
         self.assertEqual(stack.stack_allocations(rows, stack.OVERRIDE), 2)
 
+    def test_linux_merged_guard_vma_measures_individual_thread_stacks(self):
+        # Ubuntu 26.04 (Linux 6.13+ / glibc 2.42+) uses MADV_GUARD_INSTALL, merging
+        # two 8 MiB worker stacks and a 2 MiB thread into one ~18.188 MiB rw-p VMA.
+        merged_8m = "ffff88533000-ffff89763000 rw-p 00000000 00:00 0\n"
+        sps_8m = [0xFFFF887408A0, 0xFFFF88F508A0, 0xFFFF89760870]
+        self.assertEqual(stack.stack_allocations(merged_8m, 8 * 1024 * 1024), 0)
+        self.assertEqual(stack.stack_allocations(merged_8m, 8 * 1024 * 1024, sps_8m), 2)
+        # 8 MiB stacks must never pass the 32 MiB override check.
+        self.assertEqual(stack.stack_allocations(merged_8m, stack.OVERRIDE, sps_8m), 0)
+        # If the 2 MiB thread below exited and left its cached stack in the VMA,
+        # the two 8 MiB workers still verify while 32 MiB still fails.
+        sps_8m_after_exit = [0xFFFF88F508A0, 0xFFFF89760870]
+        self.assertEqual(stack.stack_allocations(merged_8m, 8 * 1024 * 1024, sps_8m_after_exit), 2)
+        self.assertEqual(stack.stack_allocations(merged_8m, stack.OVERRIDE, sps_8m_after_exit), 0)
+        # Two merged 32 MiB override stacks pass the 32 MiB check and fail 8 MiB.
+        merged_32m = "ffff77fe0000-ffff7c000000 rw-p 00000000 00:00 0\n"
+        sps_32m = [0xFFFF79FED8A0, 0xFFFF7BFFD8A0]
+        self.assertEqual(stack.stack_allocations(merged_32m, stack.OVERRIDE, sps_32m), 2)
+        self.assertEqual(stack.stack_allocations(merged_32m, 8 * 1024 * 1024, sps_32m), 0)
+
     def test_delegation_uses_created_child_and_waits_for_its_completion(self):
         fixture = stack.StackFixture(None)
         fixture.node_a = "aidash://fixture"
