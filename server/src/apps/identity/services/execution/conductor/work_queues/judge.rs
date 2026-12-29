@@ -5542,7 +5542,6 @@ async fn apply_judgment_in_tx(
 		.unwrap_or_else(|| creator_run.executor_subject(f.config.deployment.as_str()));
 
 	let mut should_complete_item = false;
-	let mut abandon_children = Vec::new();
 
 	match judgment.verdict {
 		Verdict::Met => {
@@ -5579,12 +5578,13 @@ async fn apply_judgment_in_tx(
 			)
 			.await?;
 			persist_state_in_tx(&mut **access.tx, root_thread_id, state).await?;
-			abandon_children = complete_item_participants_in_tx(
+			complete_item_participants_in_tx(
 				&f.store,
 				access.tx.native_mut(),
 				state,
 				&candidate.queue_name,
 				&candidate.item_id,
+				&owner,
 			)
 			.await?;
 			if let Some(goal) = &item_task.goal {
@@ -5822,7 +5822,7 @@ async fn apply_judgment_in_tx(
 				&completion,
 				Publication::by(candidate.creator_run_id, false),
 				None,
-				&abandon_children,
+				&[],
 			)
 			.await?;
 		// The Fold and its downstream Journal items are still private
@@ -8026,13 +8026,25 @@ mod tests {
 		);
 	}
 
-	async fn bind_live_reader_participant(
+	/// How far the seat of an item's reader has come.
+	#[derive(Clone, Copy)]
+	enum Seat {
+		/// Nobody has its Task yet, as while another Node has not claimed it.
+		Unclaimed,
+		/// A Run has its Task and has not begun.
+		Claimed,
+		/// Its Run has begun, as that of any Participant which worked on the item.
+		Started,
+	}
+
+	async fn bind_reader_participant(
 		fed: &Federation,
 		scope: &TenancyScope,
 		card: Uuid,
 		creator: Uuid,
 		item_task_id: Uuid,
 		saved: &mut Saved,
+		seat: Seat,
 	) -> JudgeCandidate {
 		let reader_task = fed
 			.store
@@ -8060,24 +8072,31 @@ mod tests {
 			"1.0.0",
 		)
 		.await;
-		let reader_run =
-			crate::tenant_roots::local_run(&fed.store, scope, &reader_task, &agent).await;
-		// Its Run has begun, as that of any Participant which worked on the item.
-		let claimed = crate::database::test_root(async |outside| {
-			fed.store.task(outside, scope, reader_task.id).await
-		})
-		.await
-		.unwrap();
-		fed.store
-			.transition(
-				scope,
-				claimed.id,
-				claimed.revision,
-				claimed.owner.as_deref().unwrap(),
-				TaskStatus::Running,
-			)
+		let reader_run = match seat {
+			Seat::Unclaimed => None,
+			Seat::Claimed | Seat::Started => Some(
+				crate::tenant_roots::local_run(&fed.store, scope, &reader_task, &agent)
+					.await
+					.id,
+			),
+		};
+		if matches!(seat, Seat::Started) {
+			let claimed = crate::database::test_root(async |outside| {
+				fed.store.task(outside, scope, reader_task.id).await
+			})
 			.await
 			.unwrap();
+			fed.store
+				.transition(
+					scope,
+					claimed.id,
+					claimed.revision,
+					claimed.owner.as_deref().unwrap(),
+					TaskStatus::Running,
+				)
+				.await
+				.unwrap();
+		}
 		let mut tx = fed.store.pool.begin(scope).await.unwrap();
 		let now = Utc::now();
 		let (appended, _) = saved
@@ -8090,7 +8109,7 @@ mod tests {
 					attempt: 1,
 					participant: "reader".into(),
 					task: reader_task.id,
-					run: Some(reader_run.id),
+					run: reader_run,
 					external_agent: None,
 				},
 				"bind-reader-p1".into(),

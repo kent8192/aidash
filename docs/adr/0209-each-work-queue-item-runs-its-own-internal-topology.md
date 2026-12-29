@@ -66,7 +66,7 @@ Apply [Host Return](https://github.com/kent8192/aidash/issues/1524) inside the i
 
 During work, Participants on the same Node exchange selected files as [Thread Attachments](0191-exchange-files-in-threads-and-retain-copies-in-node-drive.md). The recipient can import the exact bytes into its own Task Layer. Node Drive retains a copy under the existing access and publication rules. The Reviewer has no direct write access to the Reader's layer.
 
-Completed Participant Tasks Fold into the Item Task. Apply the ordinary Fold rules to concurrent changes to the same path. If they cannot merge, preserve both versions, record `fold_conflict` on the item and let siblings continue.
+When the item meets its Goal, the host completes every Participant Task that is still held, including one whose Run has not begun, because that Task may hold the files of the seat's former one. It abandons a Participant Task that nobody has taken. Completed Participant Tasks Fold into the Item Task. Apply the ordinary Fold rules to concurrent changes to the same path. If they cannot merge, preserve both versions, record `fold_conflict` on the item and let siblings continue.
 
 ## Results and waves
 
