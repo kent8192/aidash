@@ -411,7 +411,7 @@ fn page_results(run: &Run) -> Vec<Value> {
 }
 
 fn error_code(result: &Value) -> &str {
-	assert_eq!(result["status"], "error", "{result}");
+	assert_eq!(result["status"], "failed", "{result}");
 	result["error"]["code"].as_str().unwrap()
 }
 

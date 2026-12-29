@@ -2727,7 +2727,6 @@ impl WorkerAuthority {
 		outside
 			.require_disposed("WorkerAuthority::web_request")
 			.map_err(crate::database::limits::refused_after_unconfirmed)?;
-		outside.assert_current_task("WorkerAuthority::web_request");
 		use crate::apps::execution::repositories::scope_egress::post_web_traffic;
 		use crate::apps::identity::repositories::{budgets, catalog_approvals};
 		use aidash_application::egress::Direction;
@@ -2749,7 +2748,9 @@ impl WorkerAuthority {
 				)
 			})?;
 		let tenant = self.meta().await.identity.tenant;
+		// The step calls this under its lease, so nothing is closed until here.
 		let held = self.release().await?;
+		outside.assert_current_task("WorkerAuthority::web_request");
 		let budget_scope = aidash_domain::egress::ScopeId {
 			tenant: tenant.clone(),
 			node: run.node.as_str().into(),
@@ -3208,7 +3209,6 @@ impl WorkerAuthority {
 		outside
 			.require_disposed("WorkerAuthority::external_agent")
 			.map_err(crate::database::limits::refused_after_unconfirmed)?;
-		outside.assert_current_task("WorkerAuthority::external_agent");
 		use aidash_domain::external_agent::{POLL, TOOL};
 		if !run.is_local(store.deployment.as_str()) || !matches!(name, TOOL | POLL) {
 			return Err(Error::ForbiddenBecause(
