@@ -766,6 +766,20 @@ async fn claim_next(
 ) -> Result<Option<Claimed>> {
 	let lease = chrono::Duration::seconds(LEASE_SECONDS);
 	loop {
+		// Keep an empty poll outside the short settlement deadline. The locked
+		// claim checks eligibility again, including after a competing claim.
+		let due = store
+			.pool
+			.read_only_with(outside, &MAINTENANCE, async |tx| {
+				extraction_records::has_due_extraction(tx).await
+			})
+			.await?;
+		outside
+			.require_disposed("claiming a Reference Document")
+			.map_err(aidash_application::Error::from)?;
+		if !due {
+			return Ok(None);
+		}
 		let claim_id = uuid::Uuid::now_v7();
 		let asked = std::sync::Mutex::new(None::<Claimed>);
 		let asked_ref = &asked;
@@ -792,6 +806,9 @@ async fn claim_next(
 			Ok(extraction_records::Next::Lapsed) => {}
 			Ok(extraction_records::Next::None) => return Ok(None),
 			Err(SettlementError::AmbiguousCommit { error, .. }) => {
+				if !outside.is_usable() {
+					return Err(error);
+				}
 				let asked = asked
 					.into_inner()
 					.unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -802,7 +819,13 @@ async fn claim_next(
 				let root = tokio::sync::Mutex::new(&mut *outside);
 				let confirmed = confirm_claim(|| async {
 					let mut held = root.lock().await;
-					try_renew(&mut held, store, &claimed).await
+					let action = try_renew(&mut held, store, &claimed).await;
+					match held.require_disposed("confirming a Reference Document claim") {
+						Ok(()) => action,
+						Err(error) => {
+							RenewAction::StopError(aidash_application::Error::from(error).into())
+						}
+					}
 				})
 				.await?;
 				if let Some(until) = confirmed {
@@ -825,13 +848,14 @@ where
 {
 	let mut pause = STORE_PAUSE;
 	loop {
+		// Even the first inquiry follows a failed settlement.
+		tokio::time::sleep(pause).await;
 		match renew().await {
 			RenewAction::Continue(Some(until)) => return Ok(Some(until)),
 			RenewAction::StopClaimLost => return Ok(None),
 			RenewAction::StopError(error) => return Err(error),
 			RenewAction::Continue(None) => {}
 		}
-		tokio::time::sleep(pause).await;
 		pause = pause.saturating_mul(2).min(STORE_PAUSE_MAX);
 	}
 }
@@ -1054,21 +1078,34 @@ pub(crate) async fn run(
 	store: Store,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
+	const POLL: Duration = Duration::from_secs(2);
+	let mut retry = POLL;
 	while !*stopping.borrow() {
-		loop {
-			match work_once_extracted(outside, &store).await {
-				Ok(true) if !*stopping.borrow() => continue,
-				Ok(_) => break,
-				Err(error) => {
-					tracing::warn!(%error, "Reference Document extraction will retry");
-					break;
+		let delay = match work_once_extracted(outside, &store).await {
+			Ok(worked) => {
+				retry = POLL;
+				if worked && outside.is_usable() {
+					continue;
 				}
+				POLL
 			}
-		}
+			Err(error) => {
+				tracing::warn!(%error, ?retry, "Reference Document extraction will retry");
+				let delay = retry;
+				retry = retry.saturating_mul(2).min(STORE_PAUSE_MAX);
+				delay
+			}
+		};
+		// A poisoned root returns to the supervisor only after the retry pause.
+		let stopped = tokio::time::timeout(delay, stopping.wait_for(|stop| *stop))
+			.await
+			.is_ok();
 		outside
 			.require_disposed("the next pass")
 			.map_err(aidash_application::Error::from)?;
-		let _ = tokio::time::timeout(Duration::from_secs(2), stopping.changed()).await;
+		if stopped {
+			break;
+		}
 	}
 	Ok(())
 }
@@ -1076,3 +1113,65 @@ pub(crate) async fn run(
 #[cfg(test)]
 #[path = "reference_documents/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod claim_tests {
+	use super::*;
+	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::test_root;
+	use crate::egress_tests::statements::recorded;
+	use rstest::rstest;
+
+	async fn store(database: &DatabaseFixture) -> Store {
+		Store::from_pool(
+			database.connection.clone().into_postgres().unwrap(),
+			aidash_domain::nodes::DeploymentId::parse("aidash://extractions").unwrap(),
+		)
+		.await
+		.unwrap()
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn empty_extraction_queue_takes_no_write_locks(#[future] database: DatabaseFixture) {
+		let database = database.await;
+		let store = store(&database).await;
+		let (worked, statements) = test_root(async |outside| {
+			recorded(work_once(outside, &store, async |_| panic!("empty queue"))).await
+		})
+		.await;
+		assert!(!worked.unwrap());
+		let reads = statements
+			.iter()
+			.filter(|sql| sql.contains("agent_knowledge_extractions"))
+			.count();
+		assert_eq!(reads, 1, "{statements:#?}");
+		assert!(
+			statements.iter().any(|sql| sql.contains("READ ONLY")),
+			"{statements:#?}"
+		);
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn unconfirmed_extraction_cleanup_delays_restart_and_retires_the_root(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		let store = store(&database).await;
+		let (_stop, stopping) = tokio::sync::watch::channel(false);
+		tokio::time::pause();
+		test_root(async |outside| {
+			outside
+				.exclusive_disposing("lost rollback", async || ((), false))
+				.await;
+			let started = tokio::time::Instant::now();
+			run(outside, store, stopping).await.unwrap_err();
+			assert!(!outside.is_usable());
+			assert!(
+				(Duration::from_secs(2)..=Duration::from_secs(10)).contains(&started.elapsed())
+			);
+		})
+		.await;
+	}
+}

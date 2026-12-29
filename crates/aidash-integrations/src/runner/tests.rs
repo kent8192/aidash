@@ -203,7 +203,7 @@ async fn payload_bearer_header_and_per_request_credential_rotation_are_preserved
 mod legacy_reference;
 
 /// The refusals the Runner's own tests reproduce, in `runner/fixtures/`.
-fn shared_refusals() -> Vec<Value> {
+pub(super) fn shared_refusals() -> Vec<Value> {
 	serde_json::from_str(include_str!(concat!(
 		env!("CARGO_MANIFEST_DIR"),
 		"/../../runner/fixtures/runner-refusals.json"

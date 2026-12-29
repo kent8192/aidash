@@ -312,6 +312,38 @@ fn decode_claim(row: &Value) -> Result<Option<Uuid>> {
 		.map_err(|_| Error::Invalid("invalid Reference Document extraction".into()))
 }
 
+/// Use the same eligibility predicates for discovery and the locked recheck.
+fn due_extractions(now: chrono::DateTime<chrono::Utc>) -> SelectStatement {
+	// orm-query-exception: ReadOnlyTx and the SKIP LOCKED claim share this selection.
+	Query::select()
+		.from(table())
+		.and_where(Expr::col("state").eq(ExtractionState::Extracting.as_str()))
+		.and_where(
+			Expr::col("claimed_until")
+				.is_null()
+				.or(Expr::col("claimed_until").lt(Expr::value(now))),
+		)
+		.and_where(
+			Expr::col("retry_at")
+				.is_null()
+				.or(Expr::col("retry_at").lte(Expr::value(now))),
+		)
+		.limit(1)
+		.to_owned()
+}
+
+pub(crate) async fn has_due_extraction(
+	tx: &mut crate::database::native::ReadOnlyTx,
+) -> Result<bool> {
+	let (sql, values) = due_extractions(pg_now())
+		.column(Alias::new("document_index"))
+		.build(PostgresQueryBuilder);
+	Ok(tx
+		.fetch_optional(&sql, convert_values(values))
+		.await?
+		.is_some())
+}
+
 /// Take the next extraction no worker holds, across Tenants, for `lease`,
 /// as `claim_id`, bounding the row-lock wait to `deadline`. After [`Next::Lapsed`] the caller
 /// commits and asks again: a backlog of lapsed claims never shares, or rolls
@@ -330,7 +362,7 @@ pub(crate) async fn claim_with_deadline(
 	lease: chrono::Duration,
 ) -> Result<Next> {
 	let now = pg_now();
-	let selection = Query::select()
+	let selection = due_extractions(now)
 		.columns(
 			[
 				"tenant",
@@ -345,20 +377,7 @@ pub(crate) async fn claim_with_deadline(
 			]
 			.map(Alias::new),
 		)
-		.from(table())
-		.and_where(Expr::col("state").eq(ExtractionState::Extracting.as_str()))
-		.and_where(
-			Expr::col("claimed_until")
-				.is_null()
-				.or(Expr::col("claimed_until").lt(Expr::value(now))),
-		)
-		.and_where(
-			Expr::col("retry_at")
-				.is_null()
-				.or(Expr::col("retry_at").lte(Expr::value(now))),
-		)
 		.order_by(Alias::new("updated_at"), reinhardt::query::Order::Asc)
-		.limit(1)
 		.to_owned();
 	let guard = deadline
 		.begin_lock("refdoc_extract_claim", &mut *tx)

@@ -27,16 +27,12 @@ use aidash_domain::topology::task_plan::{
 	ActivePlan, Confirmation, Execution, PlanEntry, PlannedTask,
 };
 use aidash_domain::{RunMetadata, nodes::NodeName};
+use aidash_test_infra::redis::start_redis;
 use async_trait::async_trait;
 use chrono::Utc;
 use reinhardt::core::exception::{Error as FrameworkError, Result as FrameworkResult};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
-use reinhardt::test::testcontainers::{
-	ContainerAsync, GenericImage,
-	core::{IntoContainerPort, WaitFor},
-	runners::AsyncRunner,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -93,20 +89,6 @@ impl DynamicL2Cache for FaultyL2 {
 	async fn clear_raw(&self) -> FrameworkResult<()> {
 		Ok(())
 	}
-}
-
-async fn start_redis() -> (ContainerAsync<GenericImage>, String) {
-	let container = GenericImage::new("redis", "8.0.0")
-		.with_exposed_port(6379.tcp())
-		.with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
-		.start()
-		.await
-		.expect("start local redis:8.0.0 container");
-	let port = container
-		.get_host_port_ipv4(6379)
-		.await
-		.expect("redis host port");
-	(container, format!("redis://127.0.0.1:{port}"))
 }
 
 struct PlanFixture {

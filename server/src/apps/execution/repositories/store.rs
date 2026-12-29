@@ -15,7 +15,7 @@ use crate::apps::workspaces::models::{
 use crate::apps::workspaces::serializers::tasks::TaskPage;
 use crate::apps::workspaces::services::snapshots;
 use crate::authorization::execution::conductor::settlement;
-use crate::database::leased_settlement::{DEFAULT_POLICY, SettlementPolicy, SettlingPrepared};
+use crate::database::leased_settlement::{self, DEFAULT_POLICY, SettlementPolicy};
 use crate::database::native::Pool;
 use crate::{
 	Error, Result,
@@ -41,9 +41,9 @@ use serde_json::{Value, json};
 use std::{future::Future, ops::ControlFlow};
 use uuid::Uuid;
 
-// A complete provider response can carry a large Context. Use the same
-// bounded retry window as for an already obtained Judge receipt.
-const RESPONSE_SAVE_POLICY: SettlementPolicy = SettlementPolicy {
+// Keep the model response budget for all completed steps. The first write
+// uses its ordinary deadline. Only retries share the short settlement window.
+const STEP_SAVE_POLICY: SettlementPolicy = SettlementPolicy {
 	retry: crate::database::retry::Bounded {
 		max_attempts: 8,
 		first: std::time::Duration::from_millis(25),
@@ -5194,11 +5194,11 @@ impl Store {
 	async fn prepare_step_in(
 		&self,
 		tx: &mut crate::database::native::Transaction,
-		run: &mut Run,
-		save: RunSave,
+		run: &mut std::borrow::Cow<'_, Run>,
+		save: &RunSave,
 	) -> Result<Option<aidash_domain::run_state::RunEventKind>> {
 		match save {
-			RunSave::Standalone(kind) | RunSave::ExecutorStep(kind) => Ok(Some(kind)),
+			RunSave::Standalone(kind) | RunSave::ExecutorStep(kind) => Ok(Some(*kind)),
 			RunSave::LocalGoal { revision, prompt } => {
 				use crate::apps::workspaces::repositories::goals;
 				if !run.is_local(self.deployment.as_str()) {
@@ -5215,7 +5215,7 @@ impl Store {
 					));
 				}
 				let (_, current) = goals::judgment_target(tx.as_mut(), task.id).await?;
-				if current != revision {
+				if current != *revision {
 					return Ok(None);
 				}
 				let request = if let Some(prompt) = prompt {
@@ -5235,7 +5235,7 @@ impl Store {
 							tx.as_mut(),
 							run,
 							"INFORMATION_REQUEST",
-							&prompt,
+							prompt,
 							&format!("{}:{epoch}:goal", run.id),
 						)
 						.await?
@@ -5246,11 +5246,43 @@ impl Store {
 				};
 				Ok(Some(
 					aidash_application::ports::execution::completion::advance_goal_progress(
-						run, request,
+						run.to_mut(),
+						request,
 					),
 				))
 			}
 		}
+	}
+
+	/// Stop before replaying preparation if the worker lost its lease while
+	/// backing off. This unlocked check leaves the Task before the Run in lock
+	/// order. The fenced write still decides whether the save may commit.
+	async fn check_step_retry(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		worker: Uuid,
+	) -> Result<()> {
+		// orm-query-exception: correlate the Run's owner with its live lease clock.
+		let live = Query::select()
+			.column("id")
+			.from("task_executions")
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
+			.and_where(Expr::col("control").ne(RunControl::Cancelled.as_str()))
+			.and_where(crate::apps::execution::models::RunLease::live_now(
+				"task_executions",
+			))
+			.to_string(PostgresQueryBuilder);
+		if crate::database::native::query_scalar::<Uuid>(&live)
+			.scalar_optional(tx)
+			.await?
+			.is_none()
+		{
+			return Err(Error::Conflict(
+				"worker lease or Run control changed".into(),
+			));
+		}
+		Ok(())
 	}
 
 	pub(crate) async fn save_step(
@@ -5263,72 +5295,76 @@ impl Store {
 		let close_sessions_after_commit = !matches!(&save, RunSave::ExecutorStep(_));
 		let store = self.clone();
 		let scope = scope.clone();
-		let mut run_cloned = run.clone();
+		let original = run.clone();
 		let result = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
-				let mut attempt = async |outside: &mut aidash_application::OutsideTx,
-				                         save: RunSave| {
+				let attempt = async |outside: &mut aidash_application::OutsideTx, retry: bool| {
 					store
 						.pool
 						.scoped_with(outside, &scope, async |tx| {
+							if retry {
+								Self::check_step_retry(tx.as_mut(), original.id, worker).await?;
+							}
 							crate::authorization::execution::conductor::requests::observe_replies(
-								&store,
-								&mut **tx,
-								&run_cloned,
+								&store, &mut **tx, &original,
 							)
 							.await?;
+							// Only Goal adoption mutates its candidate. A rolled-back
+							// request ID must never reach the next attempt.
+							let mut candidate = std::borrow::Cow::Borrowed(&original);
 							let Some(kind) =
-								store.prepare_step_in(tx, &mut run_cloned, save).await?
+								store.prepare_step_in(tx, &mut candidate, &save).await?
 							else {
 								return Ok(None);
 							};
 							store
-								.save_run_in(tx, &run_cloned, worker, kind)
+								.save_run_in(tx, &candidate, worker, kind)
 								.await
 								.map(Some)
 						})
 						.await
 				};
 				use aidash_domain::run_state::RunEventKind::ModelCompleted;
-				let result = if matches!(save, RunSave::ExecutorStep(ModelCompleted)) {
-					// Usage is already recorded. Retry only a rolled-back save of this
-					// reply. Each fresh transaction checks the lease and inbox again.
-					let mut pass =
-						SettlingPrepared::new("model_response_save", RESPONSE_SAVE_POLICY);
-					let mut first = true;
-					loop {
-						let clock = pass.next();
-						// The first save keeps its ordinary database deadline.
-						// Only retries share the short window after a refusal.
-						let write = attempt(outside, RunSave::ExecutorStep(ModelCompleted));
-						let result = if first {
-							first = false;
-							write.await
-						} else {
-							clock.start();
-							clock.cover(write).await
-						};
-						match result {
-							Err(error)
-								if error.has_database_code("55P03") && outside.is_usable() =>
-							{
-								if let Some(end) = pass.failed(&clock, error).await {
-									break Err(end.into_error());
-								}
-							}
-							Err(error) => break Err(error),
-							Ok(saved) => break Ok(pass.settled(saved)),
-						}
-					}
+				let stage = if matches!(save, RunSave::ExecutorStep(ModelCompleted)) {
+					"model_response_save"
 				} else {
-					attempt(outside, save).await
+					"run_step_save"
+				};
+				let mut pass = leased_settlement::Settling::new(stage, STEP_SAVE_POLICY);
+				let mut first = Some(attempt(outside, false).await);
+				let result = loop {
+					let (clock, _) = pass.next()?;
+					let result = match first.take() {
+						Some(result) => result,
+						None => clock.cover(attempt(outside, true)).await,
+					};
+					// scoped_with has disposed of the transaction before backoff.
+					// Never repeat the inference or Tool call that supplied this step.
+					match result {
+						Err(error)
+							if error.has_database_code("55P03")
+								&& outside.is_usable() && !outside.deadline_passed()
+								&& original.control != RunControl::Cancelled =>
+						{
+							if let Some(end) = pass.failed(error).await {
+								break Err(end.into_error());
+							}
+							if outside.deadline_passed() {
+								break Err(Error::Unavailable(
+									"worker step deadline passed".into(),
+								));
+							}
+						}
+						Err(error) => break Err(error),
+						Ok(saved) => break Ok(pass.settled(saved)),
+					}
 				};
 				match result {
 					// The stale response's attempt closes as discarded once the save
 					// that would have accepted it is rolled back.
 					Err(Error::StaleInference) => {
 						store
-							.discard_stale_inference(outside, &scope, run_cloned.id, worker)
+							.discard_stale_inference(outside, &scope, original.id, worker)
 							.await;
 						Err(Error::StaleInference)
 					}
@@ -9748,6 +9784,166 @@ mod team_wait_events;
 #[cfg(test)]
 #[path = "../tests/lease_races.rs"]
 mod lease_races;
+
+#[cfg(test)]
+mod save_step_contention {
+	use super::targeted_leases::run_fixtures::{insert_run, run};
+	use super::{Error, Store, event_records};
+	use crate::apps::execution::{
+		models::{Event, Run as Record},
+		tests::native_database::{DatabaseFixture, database},
+	};
+	use aidash_application::tenancy::TEST_FIXTURE;
+	use aidash_domain::run_state::RunEventKind;
+	use reinhardt::db::orm::Model;
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	use rstest::rstest;
+	use std::time::Duration;
+	use uuid::Uuid;
+
+	enum AfterRefusal {
+		Release,
+		KeepBusy,
+		LoseLease,
+		ExpireLease,
+	}
+
+	#[rstest]
+	#[case::tool_result(RunEventKind::ToolRecorded, AfterRefusal::Release)]
+	#[case::model_response(RunEventKind::ModelCompleted, AfterRefusal::Release)]
+	#[case::checkpoint(RunEventKind::GoalCheckpoint, AfterRefusal::Release)]
+	#[case::persistent(RunEventKind::ToolRecorded, AfterRefusal::KeepBusy)]
+	#[case::lost(RunEventKind::ToolRecorded, AfterRefusal::LoseLease)]
+	#[case::expired(RunEventKind::ToolRecorded, AfterRefusal::ExpireLease)]
+	#[tokio::test]
+	async fn publication_refusal_rechecks_the_original_save(
+		#[future] database: DatabaseFixture,
+		run: Record,
+		#[case] kind: RunEventKind,
+		#[case] action: AfterRefusal,
+	) {
+		let db = database.await;
+		db.tenant("acme").await;
+		let store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			aidash_domain::nodes::DeploymentId::parse("aidash://save-retry").unwrap(),
+		)
+		.await
+		.unwrap();
+		insert_run(&store.pool, &run).await;
+		let worker = Uuid::new_v4();
+		let mut run = store.lease_run(worker, 60).await.unwrap().unwrap();
+		run.step += 1;
+
+		// A fixture-only statement trigger counts rolled-back attempts and updates
+		// matching no rows. Wait for an actual retry before releasing the key.
+		let owner = db.owner_connection.clone().into_postgres().unwrap();
+		for ddl in [
+			"CREATE SEQUENCE step_writes",
+			"CREATE FUNCTION count_step_writes() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+			 BEGIN PERFORM nextval('step_writes'); RETURN NULL; END $$",
+			"CREATE TRIGGER count_step_writes BEFORE UPDATE OF step ON task_executions
+			 FOR EACH STATEMENT EXECUTE FUNCTION count_step_writes()",
+		] {
+			sqlx::query(ddl).execute(&owner).await.unwrap();
+		}
+		let count = Query::select()
+			.column("last_value")
+			.from("step_writes")
+			.to_string(PostgresQueryBuilder);
+		let writes = async || {
+			sqlx::query_scalar::<_, i64>(&count)
+				.fetch_one(&owner)
+				.await
+				.unwrap()
+		};
+		let mut holder = db.begin_fixture().await;
+		event_records::hold_sequence(&mut *holder).await;
+		let save = async {
+			if kind == RunEventKind::ToolRecorded {
+				store.save_step_run(&TEST_FIXTURE, &run, worker, kind).await
+			} else {
+				store.save_run(&TEST_FIXTURE, &run, worker, kind).await
+			}
+		};
+		let result = tokio::time::timeout(Duration::from_secs(10), async {
+			tokio::pin!(save);
+			tokio::select! {
+				early = &mut save => panic!("step returned before retry: {early:?}"),
+				_ = async {
+					while writes().await < 2 {
+						tokio::time::sleep(Duration::from_millis(5)).await;
+					}
+				} => {}
+			}
+			match action {
+				AfterRefusal::Release => {
+					holder.rollback().await.unwrap();
+					return save.await;
+				}
+				AfterRefusal::KeepBusy => {}
+				AfterRefusal::LoseLease => store
+					.release_lease(&TEST_FIXTURE, run.id, worker)
+					.await
+					.unwrap(),
+				AfterRefusal::ExpireLease => {
+					// orm-query-exception: expire only this worker's lease by the database clock.
+					let expire = Query::update()
+						.table("run_leases")
+						.value_expr(Alias::new("until"), Expr::current_timestamp())
+						.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+						.and_where(Expr::col("owner").eq(Expr::value(worker)))
+						.to_string(PostgresQueryBuilder);
+					assert_eq!(
+						sqlx::query(&expire)
+							.execute(&owner)
+							.await
+							.unwrap()
+							.rows_affected(),
+						1
+					);
+				}
+			}
+			let result = save.await;
+			holder.rollback().await.unwrap();
+			result
+		})
+		.await
+		.expect("the worker must yield and retry locally");
+		let events = Event::objects()
+			.filter(Event::field_kind().eq(kind.as_str()))
+			.all_with_db(&mut db.lease.handle())
+			.await
+			.unwrap();
+		if !matches!(action, AfterRefusal::Release) {
+			if matches!(action, AfterRefusal::KeepBusy) {
+				assert!(
+					result.as_ref().is_err_and(event_records::yielded),
+					"{result:?}"
+				);
+				assert!((2..=8).contains(&writes().await));
+			} else {
+				assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+			}
+			assert!(events.is_empty());
+			return;
+		}
+		let saved = result.unwrap();
+		assert_eq!(saved.revision, run.revision + 1);
+		assert_eq!(saved.step, run.step);
+		assert_eq!(events.len(), 1);
+		assert_eq!(events[0].data.0["run_id"], run.id.to_string());
+		if kind == RunEventKind::GoalCheckpoint {
+			assert_eq!(saved.lease_owner, Some(worker));
+			let before = writes().await;
+			let stale = store.save_run(&TEST_FIXTURE, &run, worker, kind).await;
+			assert!(matches!(stale, Err(Error::Conflict(_))), "{stale:?}");
+			assert_eq!(writes().await, before + 1, "never retry a stale revision");
+		}
+	}
+}
 
 #[cfg(test)]
 #[path = "../tests/inbox_races.rs"]
