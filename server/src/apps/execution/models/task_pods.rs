@@ -456,6 +456,10 @@ pub struct TaskLayerCommand {
 	pub claim_token: Option<Uuid>,
 	#[field(null = true)]
 	pub claim_expires_at: Option<DateTime<Utc>>,
+	/// The Runner's last answer to an `EnsurePod`, when only a person can end
+	/// it (#2824). A worker that waits for the first volume claim reads it here.
+	#[field(null = true)]
+	pub refusal: Option<Json<Value>>,
 }
 
 /// A Stint that ended and is waiting to become a `StintEnded` event (#1731).

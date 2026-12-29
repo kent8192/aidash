@@ -1132,6 +1132,18 @@ impl aidash_application::scratch::space_base::TaskPodDirectory for Store {
 			.map_err(Into::into)
 	}
 
+	async fn first_start_refusal(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		placement: &TaskPlacement,
+	) -> aidash_application::Result<
+		Option<aidash_application::ports::capabilities::execution_pod::RunnerRefusal>,
+	> {
+		outbox::first_start_refusal(outside, self, placement)
+			.await
+			.map_err(Into::into)
+	}
+
 	async fn placements(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
