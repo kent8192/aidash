@@ -1,5 +1,28 @@
 use super::testing::{KeyMaterialWritePort as _, NoExchange};
 use super::*;
+const ALPHA: WorkspaceId = WorkspaceId::new(Uuid::from_u128(1));
+const BETA: WorkspaceId = WorkspaceId::new(Uuid::from_u128(2));
+fn owner(workspace_id: WorkspaceId) -> Access {
+	let workspace = aidash_domain::Workspace::new(
+		workspace_id,
+		aidash_domain::WorkspaceKind::Shared,
+		Uuid::from_u128(100).into(),
+		aidash_domain::workspace::WorkspaceSlug::parse("example").unwrap(),
+		"Example",
+		Utc::now(),
+	)
+	.unwrap();
+	Access::read(&workspace, Some(&workspace.owner_membership())).unwrap()
+}
+fn authority(workspace_id: WorkspaceId) -> aidash_domain::RunAuthority {
+	aidash_domain::RunAuthority {
+		workspace_id,
+		task_id: Uuid::new_v4().into(),
+		run_id: Uuid::new_v4().into(),
+		generation: 1.try_into().unwrap(),
+	}
+}
+
 use std::collections::BTreeMap;
 use tokio::sync::Mutex;
 #[derive(Clone, Default)]
@@ -19,19 +42,27 @@ struct Data {
 struct Repo(Arc<Mutex<Data>>, Arc<std::sync::atomic::AtomicBool>);
 #[async_trait]
 impl Repository for Repo {
-	async fn get(&self, tenant: &str, id: Uuid) -> Result<ProviderCredential> {
+	async fn check_run(&self, authority: aidash_domain::RunAuthority) -> Result<()> {
+		if authority.generation.get() != 1 {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
+		}
+		Ok(())
+	}
+	async fn get(&self, workspace_id: WorkspaceId, id: Uuid) -> Result<ProviderCredential> {
 		self.0
 			.lock()
 			.await
 			.rows
 			.get(&id)
-			.filter(|r| r.tenant == tenant)
+			.filter(|r| r.workspace_id == workspace_id)
 			.cloned()
 			.ok_or_else(|| Error::NotFound("Provider Credential".into()))
 	}
 	async fn list(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		offset: usize,
 		limit: usize,
 	) -> Result<Vec<ProviderCredential>> {
@@ -41,34 +72,38 @@ impl Repository for Repo {
 			.await
 			.rows
 			.values()
-			.filter(|r| r.tenant == tenant)
+			.filter(|r| r.workspace_id == workspace_id)
 			.skip(offset)
 			.take(limit)
 			.cloned()
 			.collect())
 	}
-	async fn count(&self, tenant: &str) -> Result<usize> {
+	async fn count(&self, workspace_id: WorkspaceId) -> Result<usize> {
 		Ok(self
 			.0
 			.lock()
 			.await
 			.rows
 			.values()
-			.filter(|r| r.tenant == tenant && r.state != State::Deleted)
+			.filter(|r| r.workspace_id == workspace_id && r.state != State::Deleted)
 			.count())
 	}
-	async fn bindings(&self, tenant: &str) -> Result<Vec<Binding>> {
+	async fn bindings(&self, workspace_id: WorkspaceId) -> Result<Vec<Binding>> {
 		Ok(self
 			.0
 			.lock()
 			.await
 			.bindings
 			.values()
-			.filter(|b| b.tenant == tenant)
+			.filter(|b| b.workspace_id == workspace_id)
 			.cloned()
 			.collect())
 	}
-	async fn acquire_claim(&self, _tenant: &str, _lease_seconds: i64) -> Result<ClaimOutcome> {
+	async fn acquire_claim(
+		&self,
+		_workspace_id: WorkspaceId,
+		_lease_seconds: i64,
+	) -> Result<ClaimOutcome> {
 		if self.0.lock().await.claim_busy {
 			return Ok(ClaimOutcome::Busy);
 		}
@@ -77,37 +112,41 @@ impl Repository for Repo {
 			generation: 1,
 		}))
 	}
-	async fn release_claim(&self, _tenant: &str, _claim: Claim) -> Result<()> {
+	async fn release_claim(&self, _workspace_id: WorkspaceId, _claim: Claim) -> Result<()> {
 		Ok(())
 	}
 	async fn get_fenced(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		_claim: Claim,
 		id: Uuid,
 	) -> Result<ProviderCredential> {
 		if self.0.lock().await.claim_lost {
 			return Err(Error::Conflict("claim lost".into()));
 		}
-		self.get(tenant, id).await
+		self.get(workspace_id, id).await
 	}
-	async fn bindings_fenced(&self, tenant: &str, _claim: Claim) -> Result<Vec<Binding>> {
-		self.bindings(tenant).await
+	async fn bindings_fenced(
+		&self,
+		workspace_id: WorkspaceId,
+		_claim: Claim,
+	) -> Result<Vec<Binding>> {
+		self.bindings(workspace_id).await
 	}
 	async fn insert_fenced(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		_claim: Claim,
-		max_per_tenant: usize,
+		max_per_workspace: usize,
 		row: &ProviderCredential,
 	) -> Result<()> {
 		let mut data = self.0.lock().await;
 		let count = data
 			.rows
 			.values()
-			.filter(|r| r.tenant == tenant && r.state != State::Deleted)
+			.filter(|r| r.workspace_id == workspace_id && r.state != State::Deleted)
 			.count();
-		if count >= max_per_tenant {
+		if count >= max_per_workspace {
 			return Err(Error::Conflict("Provider Credential quota reached".into()));
 		}
 		assert!(!data.rows.contains_key(&row.id));
@@ -116,14 +155,14 @@ impl Repository for Repo {
 	}
 	async fn save_fenced(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		_claim: Claim,
 		expected_revision: i64,
 		row: &ProviderCredential,
 		event: &str,
 		_actor: &str,
 	) -> Result<()> {
-		assert_eq!(row.tenant, tenant);
+		assert_eq!(row.workspace_id, workspace_id);
 		let mut data = self.0.lock().await;
 		if data.commit_failure || self.1.load(std::sync::atomic::Ordering::SeqCst) {
 			return Err(Error::Internal("database commit failed".into()));
@@ -131,7 +170,7 @@ impl Repository for Repo {
 		let existing = data
 			.rows
 			.get(&row.id)
-			.filter(|r| r.tenant == tenant)
+			.filter(|r| r.workspace_id == workspace_id)
 			.ok_or_else(|| Error::NotFound("Provider Credential".into()))?;
 		if existing.revision != expected_revision {
 			return Err(Error::Conflict("stale Provider Credential revision".into()));
@@ -145,29 +184,29 @@ impl Repository for Repo {
 	}
 	async fn bind_fenced(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		_claim: Claim,
 		expected_revision: i64,
 		b: &Binding,
 		_actor: &str,
 	) -> Result<()> {
-		assert_eq!(b.tenant, tenant);
+		assert_eq!(b.workspace_id, workspace_id);
 		let mut data = self.0.lock().await;
-		let current = data
-			.bindings
-			.values()
-			.find(|existing| existing.tenant == tenant && existing.provider == b.provider);
+		let current = data.bindings.values().find(|existing| {
+			existing.workspace_id == workspace_id && existing.provider == b.provider
+		});
 		if current.map_or(0, |existing| existing.revision) != expected_revision {
 			return Err(Error::Conflict(
 				"stale Provider Credential Binding revision".into(),
 			));
 		}
 		data.bindings
-			.insert(format!("{}:{}", b.tenant, b.provider.id()), b.clone());
+			.insert(format!("{}:{}", b.workspace_id, b.provider.id()), b.clone());
 		Ok(())
 	}
 	async fn reconciliation_candidates(
 		&self,
+		workspace_id: WorkspaceId,
 		after: Option<Uuid>,
 		limit: usize,
 	) -> Result<Vec<ProviderCredential>> {
@@ -178,7 +217,8 @@ impl Repository for Repo {
 			.rows
 			.values()
 			.filter(|row| {
-				(row.state != State::Deleted || row.pinned_version.is_some())
+				row.workspace_id == workspace_id
+					&& (row.state != State::Deleted || row.pinned_version.is_some())
 					&& after.is_none_or(|id| row.id > id)
 			})
 			.take(limit.clamp(1, RECONCILIATION_BATCH_SIZE))
@@ -205,7 +245,12 @@ impl Store for FakeStore {
 	fn resource(&self, id: Uuid) -> String {
 		format!("fake/{id}")
 	}
-	async fn create(&self, _outside: &mut crate::OutsideTx, _tenant: &str, id: Uuid) -> Result<()> {
+	async fn create(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_workspace_id: WorkspaceId,
+		id: Uuid,
+	) -> Result<()> {
 		self.state
 			.lock()
 			.await
@@ -215,7 +260,7 @@ impl Store for FakeStore {
 	async fn add_version(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_tenant: &str,
+		_workspace_id: WorkspaceId,
 		resource: &str,
 		key: &SecretString,
 	) -> Result<String> {
@@ -228,13 +273,13 @@ impl Store for FakeStore {
 	async fn versions(
 		&self,
 		outside: &mut crate::OutsideTx,
-		_tenant: &str,
+		_workspace_id: WorkspaceId,
 		resource: &str,
 	) -> Result<Vec<String>> {
 		self.version_lists.lock().await.push(resource.into());
 		if let Some(repo) = self.overtaking.lock().await.take() {
 			let value = SecretString::from("newest-secret-value".to_owned());
-			let version = self.add_version(outside, "alpha", resource, &value).await?;
+			let version = self.add_version(outside, ALPHA, resource, &value).await?;
 			let mut data = repo.0.lock().await;
 			data.claim_lost = true;
 			for row in data.rows.values_mut() {
@@ -255,7 +300,7 @@ impl Store for FakeStore {
 	async fn disable(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_tenant: &str,
+		_workspace_id: WorkspaceId,
 		version: &str,
 	) -> Result<()> {
 		if let Some(error) = self.disable_failure.lock().await.as_ref() {
@@ -277,7 +322,7 @@ impl Store for FakeStore {
 	async fn destroy(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_tenant: &str,
+		_workspace_id: WorkspaceId,
 		version: &str,
 	) -> Result<()> {
 		if self.destroy_failure.lock().await.as_deref() == Some(version) {
@@ -300,7 +345,7 @@ impl Store for FakeStore {
 	async fn delete(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_tenant: &str,
+		_workspace_id: WorkspaceId,
 		resource: &str,
 	) -> Result<()> {
 		if *self.delete_failure.lock().await {
@@ -339,16 +384,16 @@ fn service() -> (Service, Repo, FakeStore) {
 			validator: Arc::new(Validator),
 			exchange: Arc::new(NoExchange),
 			fingerprint_key: "test-fingerprint-root-key".into(),
-			max_per_tenant: 2,
+			max_per_workspace: 2,
 			supplied_keys: false,
 		},
 		repo,
 		store,
 	)
 }
-async fn create(s: &Service, tenant: &str) -> Validated {
+async fn create(s: &Service, workspace_id: WorkspaceId) -> Validated {
 	s.create(
-		tenant,
+		workspace_id,
 		Uuid::now_v7(),
 		Provider::Openrouter,
 		"valid-provider-key-1234".into(),
@@ -360,12 +405,12 @@ async fn create(s: &Service, tenant: &str) -> Validated {
 #[tokio::test]
 async fn lifecycle_rotates_disables_revokes_irreversibly_and_keeps_tombstone() {
 	let (s, repo, store) = service();
-	let first = create(&s, "alpha").await;
+	let first = create(&s, ALPHA).await;
 	let id = first.provider_credential.id;
 	assert_eq!(first.warnings.len(), 1);
 	assert_eq!(first.provider_credential.last4, "1234");
 	let rotated = s
-		.rotate("alpha", id, 2, "replacement-key-5678".into(), "actor")
+		.rotate(ALPHA, id, 2, "replacement-key-5678".into(), "actor")
 		.await
 		.unwrap();
 	assert_eq!(rotated.provider_credential.revision, 3);
@@ -376,23 +421,23 @@ async fn lifecycle_rotates_disables_revokes_irreversibly_and_keeps_tombstone() {
 	assert_eq!(versions[&format!("fake/{id}/versions/2")].1, "enabled");
 	drop(state);
 	assert!(matches!(
-		s.rotate("alpha", id, 2, "replacement-key-9999".into(), "actor")
+		s.rotate(ALPHA, id, 2, "replacement-key-9999".into(), "actor")
 			.await,
 		Err(Error::Domain(aidash_domain::Error::Conflict(_)))
 	));
 	let revoked = crate::OutsideTx::test_root(async |outside| {
-		s.revoke(outside, "alpha", id, 3, "actor").await
+		s.revoke(outside, ALPHA, id, 3, owner(ALPHA)).await
 	})
 	.await
 	.unwrap();
 	assert_eq!(revoked.state, State::Revoked);
 	assert!(
-		s.rotate("alpha", id, 4, "replacement-key-9999".into(), "actor")
+		s.rotate(ALPHA, id, 4, "replacement-key-9999".into(), "actor")
 			.await
 			.is_err()
 	);
 	let deleted = crate::OutsideTx::test_root(async |outside| {
-		s.delete(outside, "alpha", id, 4, "actor").await
+		s.delete(outside, ALPHA, id, 4, owner(ALPHA)).await
 	})
 	.await
 	.unwrap();
@@ -406,7 +451,7 @@ async fn invalid_key_is_never_stored_and_metadata_never_serializes_secret_refere
 	let id = Uuid::now_v7();
 	assert!(
 		s.create(
-			"alpha",
+			ALPHA,
 			id,
 			Provider::Openrouter,
 			"invalid-key".into(),
@@ -417,17 +462,17 @@ async fn invalid_key_is_never_stored_and_metadata_never_serializes_secret_refere
 	);
 	assert!(store.state.lock().await.is_empty());
 	assert_eq!(repo.0.lock().await.rows[&id].state, State::Deleted);
-	let v = create(&s, "alpha").await;
+	let v = create(&s, ALPHA).await;
 	let json = serde_json::to_string(&v).unwrap();
 	assert!(!json.contains("secret_resource"));
 	assert!(!json.contains("pinned_version"));
 	assert!(!json.contains("valid-provider-key"));
 }
 #[tokio::test]
-async fn tenant_fingerprints_and_quota_are_isolated_and_bindings_require_active_local_rows() {
+async fn workspace_fingerprints_and_quota_are_isolated_and_bindings_require_active_local_rows() {
 	let (s, _, _) = service();
-	let a = create(&s, "alpha").await;
-	let b = create(&s, "beta").await;
+	let a = create(&s, ALPHA).await;
+	let b = create(&s, BETA).await;
 	assert_ne!(
 		a.provider_credential.fingerprint,
 		b.provider_credential.fingerprint
@@ -435,65 +480,65 @@ async fn tenant_fingerprints_and_quota_are_isolated_and_bindings_require_active_
 	assert_eq!(a.provider_credential.fingerprint.len(), 16);
 	assert!(
 		s.bind(
-			"alpha",
+			ALPHA,
 			Provider::Openrouter,
 			b.provider_credential.id,
 			0,
-			"actor"
+			owner(ALPHA)
 		)
 		.await
 		.is_err()
 	);
 	let binding = s
 		.bind(
-			"alpha",
+			ALPHA,
 			Provider::Openrouter,
 			a.provider_credential.id,
 			0,
-			"actor",
+			owner(ALPHA),
 		)
 		.await
 		.unwrap();
 	assert_eq!(binding.revision, 1);
 	assert!(
 		s.bind(
-			"alpha",
+			ALPHA,
 			Provider::Openrouter,
 			a.provider_credential.id,
 			0,
-			"actor"
+			owner(ALPHA)
 		)
 		.await
 		.is_err()
 	);
 	assert!(matches!(
 		crate::OutsideTx::test_root(async |outside| s
-			.delete(outside, "alpha", a.provider_credential.id, 2, "actor")
+			.delete(outside, ALPHA, a.provider_credential.id, 2, owner(ALPHA))
 			.await)
 		.await,
 		Err(Error::Conflict(_))
 	));
 	crate::OutsideTx::test_root(async |outside| {
-		s.revoke(outside, "alpha", a.provider_credential.id, 2, "actor")
+		s.revoke(outside, ALPHA, a.provider_credential.id, 2, owner(ALPHA))
 			.await
 	})
 	.await
 	.unwrap();
 	assert!(
 		s.bind(
-			"alpha",
+			ALPHA,
 			Provider::Openrouter,
 			a.provider_credential.id,
 			1,
-			"actor"
+			owner(ALPHA)
 		)
 		.await
 		.is_err()
 	);
-	create(&s, "alpha").await;
+	create(&s, ALPHA).await;
 	assert!(matches!(
 		s.create(
-			"alpha",
+			ALPHA,
 			Uuid::now_v7(),
 			Provider::Openrouter,
 			"valid-provider-key".into(),
@@ -506,7 +551,7 @@ async fn tenant_fingerprints_and_quota_are_isolated_and_bindings_require_active_
 #[tokio::test]
 async fn pending_reconciliation_uses_rows_and_cleans_only_expired_pending_resources() {
 	let (s, repo, store) = service();
-	let active = create(&s, "alpha").await;
+	let active = create(&s, ALPHA).await;
 	let active_id = active.provider_credential.id;
 	let mut pending = repo.0.lock().await.rows[&active_id].clone();
 	pending.id = Uuid::now_v7();
@@ -515,11 +560,11 @@ async fn pending_reconciliation_uses_rows_and_cleans_only_expired_pending_resour
 	pending.created_at = Utc::now() - Duration::minutes(6);
 	let id = pending.id;
 	repo.0.lock().await.rows.insert(id, pending);
-	crate::OutsideTx::test_root(async |outside| store.create(outside, "alpha", id).await)
+	crate::OutsideTx::test_root(async |outside| store.create(outside, ALPHA, id).await)
 		.await
 		.unwrap();
 	assert_eq!(
-		crate::OutsideTx::test_root(async |outside| s.reconcile(outside).await)
+		crate::OutsideTx::test_root(async |outside| s.reconcile(outside, ALPHA).await)
 			.await
 			.unwrap(),
 		1
@@ -535,27 +580,25 @@ async fn pending_reconciliation_uses_rows_and_cleans_only_expired_pending_resour
 }
 
 #[tokio::test]
-async fn access_uses_the_admitted_tenant_id_and_never_falls_back_to_environment() {
-	use crate::provider_access::{Context, KeylessAccess, Source, TenantAccess};
+async fn access_uses_the_admitted_workspace_credential_and_never_falls_back_to_environment() {
+	use crate::provider_access::{Context, KeylessAccess, Source, WorkspaceAccess};
 	let (s, repo, _) = service();
-	let a = create(&s, "alpha").await;
-	let b = create(&s, "beta").await;
-	let access = TenantAccess {
+	let a = create(&s, ALPHA).await;
+	let b = create(&s, BETA).await;
+	let access = WorkspaceAccess {
 		keyless: KeylessAccess::default(),
 		repository: Arc::new(repo),
 		reader: None,
 		issuer: None,
 	};
-	let source = Source::Tenant {
+	let source = Source::Workspace {
 		provider: "openrouter".into(),
 	};
 	let mut context = Context {
 		data_protection: Default::default(),
-		asked_by: None,
-		tenant: "beta".into(),
-		run: Some(Uuid::now_v7()),
+		workspace_id: BETA,
+		run: Some(authority(BETA)),
 		maintenance: None,
-		observation: None,
 		provider_credential_id: Some(a.provider_credential.id),
 		inference: None,
 	};
@@ -563,32 +606,33 @@ async fn access_uses_the_admitted_tenant_id_and_never_falls_back_to_environment(
 		run_resolve(&access, &context, Provider::Openrouter.base_url(), &source).await,
 		Err(Error::NotFound(_))
 	));
-	context.tenant = "alpha".into();
+	context.workspace_id = ALPHA;
+	context.run = Some(authority(ALPHA));
 	let error = run_resolve(&access, &context, Provider::Openrouter.base_url(), &source)
 		.await
 		.unwrap_err();
 	assert_eq!(error.to_string(), "credential broker not configured");
 	s.bind(
-		"alpha",
+		ALPHA,
 		Provider::Openrouter,
 		a.provider_credential.id,
 		0,
-		"actor",
+		owner(ALPHA),
 	)
 	.await
 	.unwrap();
-	let other = create(&s, "alpha").await;
+	let other = create(&s, ALPHA).await;
 	s.bind(
-		"alpha",
+		ALPHA,
 		Provider::Openrouter,
 		other.provider_credential.id,
 		1,
-		"actor",
+		owner(ALPHA),
 	)
 	.await
 	.unwrap();
 	crate::OutsideTx::test_root(async |outside| {
-		s.revoke(outside, "alpha", a.provider_credential.id, 2, "actor")
+		s.revoke(outside, ALPHA, a.provider_credential.id, 2, owner(ALPHA))
 			.await
 	})
 	.await
@@ -600,10 +644,11 @@ async fn access_uses_the_admitted_tenant_id_and_never_falls_back_to_environment(
 			.to_string()
 			.contains("not active")
 	);
-	context.tenant = "beta".into();
+	context.workspace_id = BETA;
+	context.run = Some(authority(BETA));
 	context.provider_credential_id = Some(b.provider_credential.id);
 	s.rotate(
-		"beta",
+		BETA,
 		b.provider_credential.id,
 		2,
 		"rotated-provider-key-4321".into(),
@@ -636,24 +681,24 @@ async fn run_resolve(
 #[tokio::test]
 async fn unbind_preserves_revision_and_allows_deleting_the_last_credential() {
 	let (s, _, _) = service();
-	let row = create(&s, "alpha").await.provider_credential;
-	s.bind("alpha", Provider::Openrouter, row.id, 0, "actor")
+	let row = create(&s, ALPHA).await.provider_credential;
+	s.bind(ALPHA, Provider::Openrouter, row.id, 0, owner(ALPHA))
 		.await
 		.unwrap();
 	assert!(matches!(
-		s.bind("alpha", Provider::Openrouter, None, 0, "actor")
+		s.bind(ALPHA, Provider::Openrouter, None, 0, owner(ALPHA))
 			.await,
 		Err(Error::Conflict(_))
 	));
 	let unbound = s
-		.bind("alpha", Provider::Openrouter, None, 1, "actor")
+		.bind(ALPHA, Provider::Openrouter, None, 1, owner(ALPHA))
 		.await
 		.unwrap();
 	assert_eq!(unbound.revision, 2);
 	assert_eq!(unbound.provider_credential_id, None);
 	assert_eq!(
 		crate::OutsideTx::test_root(async |outside| s
-			.delete(outside, "alpha", row.id, row.revision, "actor")
+			.delete(outside, ALPHA, row.id, row.revision, owner(ALPHA))
 			.await)
 		.await
 		.unwrap()
@@ -666,7 +711,7 @@ async fn unbind_preserves_revision_and_allows_deleting_the_last_credential() {
 async fn bindings_refuse_plan_only_providers() {
 	let (s, repo, _) = service();
 	assert!(
-		s.bind("alpha", Provider::Chatgpt, None, 0, "actor")
+		s.bind(ALPHA, Provider::Chatgpt, None, 0, owner(ALPHA))
 			.await
 			.is_err()
 	);
@@ -675,13 +720,13 @@ async fn bindings_refuse_plan_only_providers() {
 #[tokio::test]
 async fn reconciler_destroys_the_version_a_rotation_crash_left_unpinned() {
 	let (s, repo, store) = service();
-	let row = create(&s, "alpha").await.provider_credential;
+	let row = create(&s, ALPHA).await.provider_credential;
 	let metadata = repo.0.lock().await.rows[&row.id].clone();
 	let abandoned = crate::OutsideTx::test_root(async |outside| {
 		store
 			.add_version(
 				outside,
-				"alpha",
+				ALPHA,
 				&metadata.secret_resource,
 				&SecretString::from("uncommitted-key-1234"),
 			)
@@ -689,7 +734,7 @@ async fn reconciler_destroys_the_version_a_rotation_crash_left_unpinned() {
 	})
 	.await
 	.unwrap();
-	crate::OutsideTx::test_root(async |outside| s.reconcile(outside).await)
+	crate::OutsideTx::test_root(async |outside| s.reconcile(outside, ALPHA).await)
 		.await
 		.unwrap();
 	let states = store.state.lock().await;
@@ -705,13 +750,18 @@ impl crate::provider_access::KeyMaterialReader for FakeStore {
 	async fn read(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		resource: &str,
 		version: &str,
 	) -> Result<SecretString> {
-		self.read_isolated(tenant, resource, version).await
+		self.read_isolated(workspace_id, resource, version).await
 	}
-	async fn read_isolated(&self, _: &str, resource: &str, version: &str) -> Result<SecretString> {
+	async fn read_isolated(
+		&self,
+		_: WorkspaceId,
+		resource: &str,
+		version: &str,
+	) -> Result<SecretString> {
 		let state = self.state.lock().await;
 		let (key, status) = state.get(resource).and_then(|v| v.get(version)).unwrap();
 		if *status != "enabled" {
@@ -722,10 +772,10 @@ impl crate::provider_access::KeyMaterialReader for FakeStore {
 }
 #[tokio::test]
 async fn reader_resolves_current_pin_after_metadata_checks() {
-	use crate::provider_access::{Context, KeylessAccess, Source, TenantAccess};
+	use crate::provider_access::{Context, KeylessAccess, Source, WorkspaceAccess};
 	let (s, repo, store) = service();
-	let row = create(&s, "alpha").await.provider_credential;
-	let access = TenantAccess {
+	let row = create(&s, ALPHA).await.provider_credential;
+	let access = WorkspaceAccess {
 		keyless: KeylessAccess::default(),
 		repository: Arc::new(repo),
 		reader: Some(Arc::new(store)),
@@ -733,16 +783,23 @@ async fn reader_resolves_current_pin_after_metadata_checks() {
 	};
 	let mut context = Context {
 		data_protection: Default::default(),
-		asked_by: None,
-		tenant: "alpha".into(),
-		run: Some(Uuid::now_v7()),
+		workspace_id: ALPHA,
+		run: Some(authority(ALPHA)),
 		provider_credential_id: Some(row.id),
 		..Default::default()
 	};
-	let source = Source::Tenant {
+	let source = Source::Workspace {
 		provider: "openrouter".into(),
 	};
 	let endpoint = Provider::Openrouter.base_url();
+	context.run.as_mut().unwrap().generation = 2.try_into().unwrap();
+	assert!(matches!(
+		run_resolve(&access, &context, endpoint, &source).await,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged
+		))
+	));
+	context.run = Some(authority(ALPHA));
 	assert_eq!(
 		run_resolve(&access, &context, endpoint, &source)
 			.await
@@ -752,7 +809,7 @@ async fn reader_resolves_current_pin_after_metadata_checks() {
 		"valid-provider-key-1234"
 	);
 	s.rotate(
-		"alpha",
+		ALPHA,
 		row.id,
 		2,
 		"replacement-provider-key-5678".into(),
@@ -773,15 +830,17 @@ async fn reader_resolves_current_pin_after_metadata_checks() {
 			.await
 			.is_err()
 	);
-	context.tenant = "beta".into();
+	context.workspace_id = BETA;
+	context.run = Some(authority(BETA));
 	assert!(
 		run_resolve(&access, &context, endpoint, &source)
 			.await
 			.is_err()
 	);
-	context.tenant = "alpha".into();
+	context.workspace_id = ALPHA;
+	context.run = Some(authority(ALPHA));
 	crate::OutsideTx::test_root(async |outside| {
-		s.revoke(outside, "alpha", row.id, 3, "actor").await
+		s.revoke(outside, ALPHA, row.id, 3, owner(ALPHA)).await
 	})
 	.await
 	.unwrap();
@@ -804,7 +863,7 @@ async fn a_failed_rotation_destroys_only_what_it_did_not_pin(
 	#[case] destroy_fails: bool,
 ) {
 	let (s, repo, store) = service();
-	let first = create(&s, "alpha").await.provider_credential;
+	let first = create(&s, ALPHA).await.provider_credential;
 	let resource = store.resource(first.id);
 	let old = format!("{resource}/versions/1");
 	let new = format!("{resource}/versions/2");
@@ -818,7 +877,7 @@ async fn a_failed_rotation_destroys_only_what_it_did_not_pin(
 	}
 	assert!(
 		s.rotate(
-			"alpha",
+			ALPHA,
 			first.id,
 			first.revision,
 			"replacement-key-5678".into(),
@@ -832,7 +891,7 @@ async fn a_failed_rotation_destroys_only_what_it_did_not_pin(
 		assert_eq!(store.state.lock().await[&resource][&new].1, "enabled");
 		*store.destroy_failure.lock().await = None;
 	}
-	crate::OutsideTx::test_root(async |outside| s.reconcile(outside).await)
+	crate::OutsideTx::test_root(async |outside| s.reconcile(outside, ALPHA).await)
 		.await
 		.unwrap();
 	let pinned = repo.0.lock().await.rows[&first.id]
@@ -856,20 +915,20 @@ async fn a_failed_rotation_destroys_only_what_it_did_not_pin(
 #[tokio::test]
 async fn a_refused_version_is_destroyed_after_a_later_rotation() {
 	let (s, repo, store) = service();
-	let first = create(&s, "alpha").await.provider_credential;
+	let first = create(&s, ALPHA).await.provider_credential;
 	let resource = store.resource(first.id);
 	let mut refused = repo.0.lock().await.rows[&first.id].clone();
 	refused.pinned_version = Some(
 		crate::OutsideTx::test_root(async |outside| {
 			store
-				.add_version(outside, "alpha", &resource, &"refused-key-5678".into())
+				.add_version(outside, ALPHA, &resource, &"refused-key-5678".into())
 				.await
 		})
 		.await
 		.unwrap(),
 	);
 	s.rotate(
-		"alpha",
+		ALPHA,
 		first.id,
 		first.revision,
 		"replacement-key-5678".into(),
@@ -879,7 +938,7 @@ async fn a_refused_version_is_destroyed_after_a_later_rotation() {
 	.unwrap();
 	let ClaimOutcome::Acquired(claim) = s
 		.repository
-		.acquire_claim("alpha", CLAIM_LEASE_SECONDS)
+		.acquire_claim(ALPHA, CLAIM_LEASE_SECONDS)
 		.await
 		.unwrap()
 	else {
@@ -899,12 +958,12 @@ async fn a_refused_version_is_destroyed_after_a_later_rotation() {
 #[tokio::test]
 async fn committed_rotation_returns_metadata_and_reconciles_failed_old_version_cleanup() {
 	let (s, repo, store) = service();
-	let first = create(&s, "alpha").await.provider_credential;
+	let first = create(&s, ALPHA).await.provider_credential;
 	let original = repo.0.lock().await.rows[&first.id].clone();
 	*store.disable_failure.lock().await = Some("rotation-cleanup-error-canary".into());
 	let rotated = s
 		.rotate(
-			"alpha",
+			ALPHA,
 			first.id,
 			first.revision,
 			"replacement-key-5678".into(),
@@ -936,7 +995,7 @@ async fn committed_rotation_returns_metadata_and_reconciles_failed_old_version_c
 	let old = original.pinned_version.unwrap();
 	let new = committed.pinned_version.unwrap();
 	assert!(
-		crate::OutsideTx::test_root(async |outside| s.reconcile(outside).await)
+		crate::OutsideTx::test_root(async |outside| s.reconcile(outside, ALPHA).await)
 			.await
 			.is_err()
 	);
@@ -946,7 +1005,7 @@ async fn committed_rotation_returns_metadata_and_reconciles_failed_old_version_c
 		assert_eq!(versions[&committed.secret_resource][&new].1, "enabled");
 	}
 	*store.disable_failure.lock().await = None;
-	crate::OutsideTx::test_root(async |outside| s.reconcile(outside).await)
+	crate::OutsideTx::test_root(async |outside| s.reconcile(outside, ALPHA).await)
 		.await
 		.unwrap();
 	let versions = store.state.lock().await;
@@ -959,15 +1018,14 @@ async fn committed_rotation_returns_metadata_and_reconciles_failed_old_version_c
 }
 
 #[tokio::test]
-async fn reconciliation_pages_bound_work_and_reach_later_tenants_after_failures() {
+async fn reconciliation_pages_bound_work_and_reach_later_credentials_after_failures() {
 	let (mut s, repo, store) = service();
-	s.max_per_tenant = 100;
+	s.max_per_workspace = 100;
 	let mut rows = Vec::new();
-	for tenant in ["tenant-a", "tenant-b"] {
-		for _ in 0..16 {
-			rows.push(create(&s, tenant).await.provider_credential.id);
-		}
+	for _ in 0..32 {
+		rows.push(create(&s, ALPHA).await.provider_credential.id);
 	}
+	create(&s, BETA).await;
 	rows.sort();
 	// Leave an unpinned version on the first candidate, and simulate an outage.
 	let first = repo.0.lock().await.rows[&rows[0]].clone();
@@ -975,7 +1033,7 @@ async fn reconciliation_pages_bound_work_and_reach_later_tenants_after_failures(
 		store
 			.add_version(
 				outside,
-				&first.tenant,
+				first.workspace_id,
 				&first.secret_resource,
 				&"uncommitted-version-key".into(),
 			)
@@ -986,7 +1044,7 @@ async fn reconciliation_pages_bound_work_and_reach_later_tenants_after_failures(
 	// It follows the pinned version, so it is destroyed rather than disabled.
 	*store.destroy_failure.lock().await = Some(uncommitted);
 	let first_page =
-		crate::OutsideTx::test_root(async |outside| s.reconcile_page(outside, None).await)
+		crate::OutsideTx::test_root(async |outside| s.reconcile_page(outside, ALPHA, None).await)
 			.await
 			.unwrap();
 	assert_eq!(first_page.cleaned, 0);
@@ -994,7 +1052,7 @@ async fn reconciliation_pages_bound_work_and_reach_later_tenants_after_failures(
 	assert_eq!(first_page.next, Some(rows[24]));
 	assert_eq!(store.version_lists.lock().await.len(), 25);
 	let second_page = crate::OutsideTx::test_root(async |outside| {
-		s.reconcile_page(outside, first_page.next).await
+		s.reconcile_page(outside, ALPHA, first_page.next).await
 	})
 	.await
 	.unwrap();
@@ -1011,7 +1069,7 @@ async fn reconciliation_pages_bound_work_and_reach_later_tenants_after_failures(
 	);
 	*store.destroy_failure.lock().await = None;
 	assert_eq!(
-		crate::OutsideTx::test_root(async |outside| s.reconcile_page(outside, None).await)
+		crate::OutsideTx::test_root(async |outside| s.reconcile_page(outside, ALPHA, None).await)
 			.await
 			.unwrap()
 			.failed,
@@ -1021,15 +1079,15 @@ async fn reconciliation_pages_bound_work_and_reach_later_tenants_after_failures(
 
 #[tokio::test]
 async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_is_recoverable() {
-	use crate::provider_access::{Context, KeylessAccess, Source, TenantAccess};
+	use crate::provider_access::{Context, KeylessAccess, Source, WorkspaceAccess};
 	let (s, repo, store) = service();
-	let first = create(&s, "alpha").await.provider_credential;
+	let first = create(&s, ALPHA).await.provider_credential;
 	let original = repo.0.lock().await.rows[&first.id].clone();
 	crate::OutsideTx::test_root(async |outside| {
 		store
 			.add_version(
 				outside,
-				&original.tenant,
+				original.workspace_id,
 				&original.secret_resource,
 				&"unpinned-key-5678".into(),
 			)
@@ -1040,7 +1098,7 @@ async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_
 	repo.0.lock().await.commit_failure = true;
 	assert!(
 		crate::OutsideTx::test_root(async |outside| s
-			.revoke(outside, "alpha", first.id, first.revision, "actor")
+			.revoke(outside, ALPHA, first.id, first.revision, owner(ALPHA))
 			.await)
 		.await
 		.is_err()
@@ -1060,7 +1118,7 @@ async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_
 	repo.0.lock().await.commit_failure = false;
 	*store.disable_failure.lock().await = Some("cleanup-error-canary".into());
 	let revoked = crate::OutsideTx::test_root(async |outside| {
-		s.revoke(outside, "alpha", first.id, first.revision, "actor")
+		s.revoke(outside, ALPHA, first.id, first.revision, owner(ALPHA))
 			.await
 	})
 	.await
@@ -1073,7 +1131,7 @@ async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_
 			.unwrap()
 			.contains("cleanup-error-canary")
 	);
-	let access = TenantAccess {
+	let access = WorkspaceAccess {
 		keyless: KeylessAccess::default(),
 		repository: Arc::new(repo.clone()),
 		reader: Some(Arc::new(store.clone())),
@@ -1083,16 +1141,14 @@ async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_
 		&access,
 		&Context {
 			data_protection: Default::default(),
-			asked_by: None,
-			tenant: "alpha".into(),
-			run: Some(Uuid::now_v7()),
+			workspace_id: ALPHA,
+			run: Some(authority(ALPHA)),
 			provider_credential_id: Some(first.id),
 			maintenance: None,
-			observation: None,
 			inference: None,
 		},
 		Provider::Openrouter.base_url(),
-		&Source::Tenant {
+		&Source::Workspace {
 			provider: "openrouter".into(),
 		},
 	)
@@ -1100,7 +1156,7 @@ async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_
 	.unwrap_err();
 	assert!(error.to_string().contains("not active"));
 	assert_eq!(
-		crate::OutsideTx::test_root(async |outside| s.reconcile_page(outside, None).await)
+		crate::OutsideTx::test_root(async |outside| s.reconcile_page(outside, ALPHA, None).await)
 			.await
 			.unwrap()
 			.failed,
@@ -1108,7 +1164,7 @@ async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_
 	);
 	*store.disable_failure.lock().await = None;
 	assert_eq!(
-		crate::OutsideTx::test_root(async |outside| s.reconcile_page(outside, None).await)
+		crate::OutsideTx::test_root(async |outside| s.reconcile_page(outside, ALPHA, None).await)
 			.await
 			.unwrap()
 			.failed,
@@ -1128,12 +1184,12 @@ async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_
 #[tokio::test]
 async fn deletion_commit_failure_preserves_metadata_and_key_material() {
 	let (s, repo, store) = service();
-	let first = create(&s, "alpha").await.provider_credential;
+	let first = create(&s, ALPHA).await.provider_credential;
 	let original = repo.0.lock().await.rows[&first.id].clone();
 	repo.0.lock().await.commit_failure = true;
 	assert!(
 		crate::OutsideTx::test_root(async |outside| s
-			.delete(outside, "alpha", first.id, first.revision, "actor")
+			.delete(outside, ALPHA, first.id, first.revision, owner(ALPHA))
 			.await)
 		.await
 		.is_err()
@@ -1160,13 +1216,13 @@ async fn deleted_intent_recovers_partial_destruction_secret_deletion_and_final_c
 	use std::sync::atomic::Ordering;
 	for failure in ["destroy", "delete", "commit"] {
 		let (s, repo, store) = service();
-		let first = create(&s, "alpha").await.provider_credential;
+		let first = create(&s, ALPHA).await.provider_credential;
 		let original = repo.0.lock().await.rows[&first.id].clone();
 		let extra = crate::OutsideTx::test_root(async |outside| {
 			store
 				.add_version(
 					outside,
-					&original.tenant,
+					original.workspace_id,
 					&original.secret_resource,
 					&"extra-key-5678".into(),
 				)
@@ -1181,7 +1237,7 @@ async fn deleted_intent_recovers_partial_destruction_secret_deletion_and_final_c
 			_ => unreachable!(),
 		}
 		let deleted = crate::OutsideTx::test_root(async |outside| {
-			s.delete(outside, "alpha", first.id, first.revision, "actor")
+			s.delete(outside, ALPHA, first.id, first.revision, owner(ALPHA))
 				.await
 		})
 		.await
@@ -1247,11 +1303,11 @@ async fn deleted_intent_recovers_partial_destruction_secret_deletion_and_final_c
 			validator: Arc::new(Validator),
 			exchange: Arc::new(NoExchange),
 			fingerprint_key: "test-fingerprint-root-key".into(),
-			max_per_tenant: 2,
+			max_per_workspace: 2,
 			supplied_keys: false,
 		};
 		let page = crate::OutsideTx::test_root(async |outside| {
-			restarted.reconcile_page(outside, None).await
+			restarted.reconcile_page(outside, ALPHA, None).await
 		})
 		.await
 		.unwrap();
@@ -1284,14 +1340,14 @@ async fn deleted_intent_recovers_partial_destruction_secret_deletion_and_final_c
 		);
 		drop(data);
 		assert!(
-			repo.reconciliation_candidates(None, 25)
+			repo.reconciliation_candidates(ALPHA, None, 25)
 				.await
 				.unwrap()
 				.is_empty()
 		);
 		assert_eq!(
 			crate::OutsideTx::test_root(async |outside| restarted
-				.reconcile_page(outside, None)
+				.reconcile_page(outside, ALPHA, None)
 				.await)
 			.await
 			.unwrap()
@@ -1359,12 +1415,12 @@ async fn authorization_connects_and_reconnects_with_a_deep_link_digest() {
 	let connected = crate::OutsideTx::test_root(async |outside| {
 		s.authorize(
 			outside,
-			"alpha",
+			ALPHA,
 			Provider::Openrouter,
 			Target::Connect { id },
 			"first-code",
 			&verifier,
-			"actor",
+			owner(ALPHA),
 		)
 		.await
 	})
@@ -1381,7 +1437,7 @@ async fn authorization_connects_and_reconnects_with_a_deep_link_digest() {
 	let reconnected = crate::OutsideTx::test_root(async |outside| {
 		s.authorize(
 			outside,
-			"alpha",
+			ALPHA,
 			Provider::Openrouter,
 			Target::Reconnect {
 				id,
@@ -1389,7 +1445,7 @@ async fn authorization_connects_and_reconnects_with_a_deep_link_digest() {
 			},
 			"second-code",
 			&verifier,
-			"actor",
+			owner(ALPHA),
 		)
 		.await
 	})
@@ -1421,12 +1477,12 @@ async fn rejected_or_replayed_codes_and_wrong_verifiers_store_nothing() {
 	let failure = crate::OutsideTx::test_root(async |outside| {
 		s.authorize(
 			outside,
-			"alpha",
+			ALPHA,
 			Provider::Openrouter,
 			Target::Connect { id: Uuid::now_v7() },
 			"only-code",
 			&wrong,
-			"actor",
+			owner(ALPHA),
 		)
 		.await
 	})
@@ -1437,12 +1493,12 @@ async fn rejected_or_replayed_codes_and_wrong_verifiers_store_nothing() {
 	let failure = crate::OutsideTx::test_root(async |outside| {
 		s.authorize(
 			outside,
-			"alpha",
+			ALPHA,
 			Provider::Openrouter,
 			Target::Connect { id: Uuid::now_v7() },
 			"expired-code",
 			&"fixture-verifier".into(),
-			"actor",
+			owner(ALPHA),
 		)
 		.await
 	})
@@ -1459,12 +1515,12 @@ async fn failures_after_the_exchange_report_the_issued_key_settings_page() {
 	let failure = crate::OutsideTx::test_root(async |outside| {
 		s.authorize(
 			outside,
-			"alpha",
+			ALPHA,
 			Provider::Openrouter,
 			Target::Connect { id: Uuid::now_v7() },
 			"code",
 			&"fixture-verifier".into(),
-			"actor",
+			owner(ALPHA),
 		)
 		.await
 	})
@@ -1482,20 +1538,20 @@ async fn failures_after_the_exchange_report_the_issued_key_settings_page() {
 #[tokio::test]
 async fn refusals_that_the_write_would_make_happen_before_a_key_is_issued() {
 	let (s, _, _, exchange) = authorizing(&[]);
-	create(&s, "alpha").await;
-	let existing = create(&s, "alpha").await.provider_credential;
+	create(&s, ALPHA).await;
+	let existing = create(&s, ALPHA).await.provider_credential;
 	let verifier = SecretString::from("fixture-verifier");
-	// Quota reached (max_per_tenant = 2).
+	// Quota reached (max_per_workspace = 2).
 	assert!(matches!(
 		crate::OutsideTx::test_root(async |outside| s
 			.authorize(
 				outside,
-				"alpha",
+				ALPHA,
 				Provider::Openrouter,
 				Target::Connect { id: Uuid::now_v7() },
 				"code",
 				&verifier,
-				"actor",
+				owner(ALPHA),
 			)
 			.await)
 		.await,
@@ -1509,7 +1565,7 @@ async fn refusals_that_the_write_would_make_happen_before_a_key_is_issued() {
 		crate::OutsideTx::test_root(async |outside| s
 			.authorize(
 				outside,
-				"alpha",
+				ALPHA,
 				Provider::Openrouter,
 				Target::Reconnect {
 					id: existing.id,
@@ -1517,7 +1573,7 @@ async fn refusals_that_the_write_would_make_happen_before_a_key_is_issued() {
 				},
 				"code",
 				&verifier,
-				"actor",
+				owner(ALPHA),
 			)
 			.await)
 		.await
@@ -1527,20 +1583,20 @@ async fn refusals_that_the_write_would_make_happen_before_a_key_is_issued() {
 }
 
 #[tokio::test]
-async fn purge_ends_every_credential_of_one_tenant_bound_or_not_and_resumes_after_a_failure() {
+async fn purge_ends_every_credential_of_one_workspace_bound_or_not_and_resumes_after_a_failure() {
 	// Arrange: a bound credential, a revoked one and a pending one in alpha, one in beta.
 	let (s, repo, store) = service();
 	let (mut alpha, mut beta) = (None, None);
-	for (tenant, slot) in [("alpha", &mut alpha), ("beta", &mut beta)] {
-		*slot = Some(create(&s, tenant).await.provider_credential.id);
+	for (workspace_id, slot) in [(ALPHA, &mut alpha), (BETA, &mut beta)] {
+		*slot = Some(create(&s, workspace_id).await.provider_credential.id);
 	}
 	let (alpha, beta) = (alpha.unwrap(), beta.unwrap());
-	s.bind("alpha", Provider::Openrouter, alpha, 0, "actor")
+	s.bind(ALPHA, Provider::Openrouter, alpha, 0, owner(ALPHA))
 		.await
 		.unwrap();
-	let revoked = create(&s, "alpha").await.provider_credential.id;
+	let revoked = create(&s, ALPHA).await.provider_credential.id;
 	crate::OutsideTx::test_root(async |outside| {
-		s.revoke(outside, "alpha", revoked, 2, "actor").await
+		s.revoke(outside, ALPHA, revoked, 2, owner(ALPHA)).await
 	})
 	.await
 	.unwrap();
@@ -1551,22 +1607,24 @@ async fn purge_ends_every_credential_of_one_tenant_bound_or_not_and_resumes_afte
 	row.pinned_version = None;
 	row.secret_resource = store.resource(pending);
 	repo.0.lock().await.rows.insert(pending, row);
-	crate::OutsideTx::test_root(async |outside| store.create(outside, "alpha", pending).await)
+	crate::OutsideTx::test_root(async |outside| store.create(outside, ALPHA, pending).await)
 		.await
 		.unwrap();
 	// Act: the first attempt cannot delete the secrets.
 	*store.delete_failure.lock().await = true;
 	assert!(
 		crate::OutsideTx::test_root(async |outside| s
-			.purge_tenant(outside, "alpha", "purge")
+			.purge_workspace(outside, ALPHA, owner(ALPHA))
 			.await)
 		.await
 		.is_err()
 	);
 	*store.delete_failure.lock().await = false;
-	crate::OutsideTx::test_root(async |outside| s.purge_tenant(outside, "alpha", "purge").await)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		s.purge_workspace(outside, ALPHA, owner(ALPHA)).await
+	})
+	.await
+	.unwrap();
 	// Assert: every alpha credential is deleted with no secret left, beta's is untouched.
 	let data = repo.0.lock().await;
 	for id in [alpha, revoked, pending] {
@@ -1581,7 +1639,7 @@ async fn purge_ends_every_credential_of_one_tenant_bound_or_not_and_resumes_afte
 async fn a_purge_fails_while_another_worker_holds_the_claim_of_a_deleted_credential() {
 	// Arrange: the credential is marked Deleted, its Key Material is still stored.
 	let (s, repo, store) = service();
-	let id = create(&s, "alpha").await.provider_credential.id;
+	let id = create(&s, ALPHA).await.provider_credential.id;
 	{
 		let mut data = repo.0.lock().await;
 		let row = data.rows.get_mut(&id).unwrap();
@@ -1593,7 +1651,7 @@ async fn a_purge_fails_while_another_worker_holds_the_claim_of_a_deleted_credent
 	// Act and assert: the purge does not report success over the stored key.
 	assert!(matches!(
 		crate::OutsideTx::test_root(async |outside| s
-			.purge_tenant(outside, "alpha", "purge")
+			.purge_workspace(outside, ALPHA, owner(ALPHA))
 			.await)
 		.await,
 		Err(Error::Conflict(_))
@@ -1601,9 +1659,11 @@ async fn a_purge_fails_while_another_worker_holds_the_claim_of_a_deleted_credent
 	assert!(store.state.lock().await.contains_key(&store.resource(id)));
 	// The next purge finishes the work.
 	repo.0.lock().await.claim_busy = false;
-	crate::OutsideTx::test_root(async |outside| s.purge_tenant(outside, "alpha", "purge").await)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		s.purge_workspace(outside, ALPHA, owner(ALPHA)).await
+	})
+	.await
+	.unwrap();
 	assert!(repo.0.lock().await.rows[&id].pinned_version.is_none());
 	assert!(!store.state.lock().await.contains_key(&store.resource(id)));
 }
@@ -1613,12 +1673,12 @@ async fn supplied_keys_are_refused_unless_the_deployment_accepts_them() {
 	let refused = crate::OutsideTx::test_root(async |outside| {
 		s.supply(
 			outside,
-			"alpha",
+			ALPHA,
 			Provider::Openrouter,
 			Target::Connect { id: Uuid::now_v7() },
 			"pasted-provider-key-1234".into(),
 			KeyOrigin::Pasted,
-			"actor",
+			owner(ALPHA),
 		)
 		.await
 	})
@@ -1638,12 +1698,12 @@ async fn supplied_keys_record_their_origin_and_keep_no_digest() {
 	let pasted = crate::OutsideTx::test_root(async |outside| {
 		s.supply(
 			outside,
-			"alpha",
+			ALPHA,
 			Provider::Openrouter,
 			Target::Connect { id },
 			"pasted-provider-key-1234".into(),
 			KeyOrigin::Pasted,
-			"alice",
+			owner(ALPHA),
 		)
 		.await
 	})
@@ -1657,7 +1717,7 @@ async fn supplied_keys_record_their_origin_and_keep_no_digest() {
 	let replaced = crate::OutsideTx::test_root(async |outside| {
 		s.supply(
 			outside,
-			"alpha",
+			ALPHA,
 			Provider::Openrouter,
 			Target::Reconnect {
 				id,
@@ -1665,7 +1725,7 @@ async fn supplied_keys_record_their_origin_and_keep_no_digest() {
 			},
 			"host-provider-key-5678".into(),
 			KeyOrigin::HostAccess,
-			"host_access",
+			owner(ALPHA),
 		)
 		.await
 	})
@@ -1686,12 +1746,12 @@ async fn supplied_keys_record_their_origin_and_keep_no_digest() {
 			crate::OutsideTx::test_root(async |outside| s
 				.supply(
 					outside,
-					"alpha",
+					ALPHA,
 					provider,
 					Target::Connect { id: Uuid::now_v7() },
 					"another-provider-key".into(),
 					origin,
-					"alice",
+					owner(ALPHA),
 				)
 				.await)
 			.await
@@ -1709,13 +1769,14 @@ async fn supplied_keys_record_their_origin_and_keep_no_digest() {
 async fn a_cleanup_whose_claim_expired_keeps_the_rotated_key() {
 	// Arrange
 	let (service, repo, store) = service();
-	let id = create(&service, "alpha").await.provider_credential.id;
+	let id = create(&service, ALPHA).await.provider_credential.id;
 	*store.overtaking.lock().await = Some(repo.clone());
 	// Act
-	let result =
-		crate::OutsideTx::test_root(async |outside| service.reconcile_page(outside, None).await)
-			.await
-			.unwrap();
+	let result = crate::OutsideTx::test_root(async |outside| {
+		service.reconcile_page(outside, ALPHA, None).await
+	})
+	.await
+	.unwrap();
 	// Assert
 	assert_eq!(result.failed, 1);
 	let pinned = repo.0.lock().await.rows[&id].pinned_version.clone();
@@ -1723,4 +1784,66 @@ async fn a_cleanup_whose_claim_expired_keeps_the_rotated_key() {
 	let versions = &state[&store.resource(id)];
 	assert_eq!(versions.len(), 2);
 	assert_eq!(versions[&pinned.unwrap()].1, "enabled");
+}
+
+#[test]
+fn secret_store_aad_binds_utf8_workspace_resource_and_big_endian_version() {
+	assert_eq!(version_aad(ALPHA, "blob", 42),
+        b"aidash-provider-credential-store/v1\0\0\0\0\0\0\0\x2400000000-0000-0000-0000-000000000001\0\0\0\0\0\0\0\x04blob\0\0\0\0\0\0\0\x08\0\0\0\0\0\0\0\x2a");
+	assert_eq!(
+		check_aad("id"),
+		b"aidash-provider-credential-store/key-check/v1\0\0\0\0\0\0\0\x02id"
+	);
+}
+
+#[tokio::test]
+async fn a_repeated_key_registration_authenticates_the_stored_check_and_never_replaces_it() {
+	#[derive(Default)]
+	struct Checks(Mutex<BTreeMap<String, KeyCheck>>);
+	#[async_trait]
+	impl KeyCheckRepository for Checks {
+		async fn register_or_load(&self, _: &mut OutsideTx, row: KeyCheck) -> Result<KeyCheck> {
+			Ok(self
+				.0
+				.lock()
+				.await
+				.entry(row.key_id.clone())
+				.or_insert(row)
+				.clone())
+		}
+		async fn registered(&self, _: &mut OutsideTx) -> Result<Vec<KeyCheck>> {
+			Ok(self.0.lock().await.values().cloned().collect())
+		}
+	}
+	let checks = Checks::default();
+	let row = KeyCheck {
+		key_id: "key".into(),
+		check_nonce: [7; 12],
+		check_ciphertext: vec![9; 64],
+		created_at: Utc::now(),
+	};
+	OutsideTx::test_root(async |outside| {
+		register_key(outside, &checks, row.clone(), |nonce, bytes, aad| {
+			assert_eq!(nonce, &row.check_nonce);
+			assert_eq!(bytes, row.check_ciphertext);
+			assert_eq!(aad, check_aad("key"));
+			Ok(())
+		})
+		.await
+		.unwrap();
+		let conflicting = KeyCheck {
+			check_nonce: [3; 12],
+			check_ciphertext: vec![8; 64],
+			..row.clone()
+		};
+		let result = register_key(outside, &checks, conflicting, |nonce, bytes, _| {
+			assert_eq!(nonce, &row.check_nonce);
+			assert_eq!(bytes, row.check_ciphertext);
+			Err(Error::Invalid("wrong key".into()))
+		})
+		.await;
+		assert!(matches!(result, Err(Error::Invalid(_))));
+		assert_eq!(checks.registered(outside).await.unwrap().len(), 1);
+	})
+	.await;
 }

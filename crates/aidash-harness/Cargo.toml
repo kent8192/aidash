@@ -25,6 +25,7 @@ metrics.workspace = true
 whatlang = "0.18"
 
 [dev-dependencies]
+aidash-application = { workspace = true, features = ["test-support"] }
 aidash-domain.workspace = true
 rstest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

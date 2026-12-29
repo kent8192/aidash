@@ -8,7 +8,7 @@
 //! finishes consuming any response stream before the loan ends.
 use std::{num::NonZeroUsize, ops::Range, sync::Arc};
 
-use aidash_domain::capabilities::Digest;
+use aidash_domain::{WorkspaceId, capabilities::Digest};
 use async_trait::async_trait;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -63,7 +63,7 @@ pub trait FencedBlobs: BlobStore {
 	async fn put_generation(
 		&self,
 		outside: &mut OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		size: u64,
 		generation: StorageGeneration,
@@ -76,7 +76,7 @@ pub trait FencedBlobs: BlobStore {
 	async fn read_generation(
 		&self,
 		outside: &mut OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		generation: StorageGeneration,
 		range: Option<Range<u64>>,
@@ -88,7 +88,7 @@ pub trait FencedBlobs: BlobStore {
 	async fn verify_generation(
 		&self,
 		outside: &mut OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		generation: StorageGeneration,
 		size: u64,
@@ -97,7 +97,7 @@ pub trait FencedBlobs: BlobStore {
 	async fn exists_generation(
 		&self,
 		outside: &mut OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		generation: StorageGeneration,
 	) -> Result<bool>;
@@ -107,7 +107,7 @@ pub trait FencedBlobs: BlobStore {
 	async fn delete_generation(
 		&self,
 		outside: &mut OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		generation: StorageGeneration,
 	) -> Result<()>;
@@ -117,7 +117,7 @@ pub trait FencedBlobs: BlobStore {
 	async fn stage_stream(
 		&self,
 		outside: &mut OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		input: BlobReader,
 	) -> Result<StagedBlob>;
 
@@ -157,12 +157,15 @@ async fn hashes_to(mut reader: BlobReader, digest: Digest, size: u64) -> Result<
 async fn verify_at<S: BlobStore + ?Sized>(
 	store: &S,
 	io: OutsideIo<'_>,
-	tenant: &str,
+	workspace_id: WorkspaceId,
 	digest: Digest,
 	generation: StorageGeneration,
 	size: u64,
 ) -> Result<bool> {
-	let Some(reader) = store.get_at(io, tenant, digest, generation, None).await? else {
+	let Some(reader) = store
+		.get_at(io, workspace_id, digest, generation, None)
+		.await?
+	else {
 		return Ok(false);
 	};
 	if hashes_to(reader, digest, size).await? {
@@ -177,28 +180,31 @@ impl<T: BlobStore + ?Sized> FencedBlobs for T {
 	async fn put_generation(
 		&self,
 		outside: &mut OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		size: u64,
 		generation: StorageGeneration,
 		input: BlobReader,
 	) -> Result<PutResult> {
 		let io = OutsideIo::lend(outside, "BlobStore::put_generation")?;
-		self.put_if_absent_at(io, tenant, digest, size, generation, input)
+		self.put_if_absent_at(io, workspace_id, digest, size, generation, input)
 			.await
 	}
 
 	async fn read_generation(
 		&self,
 		outside: &mut OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		generation: StorageGeneration,
 		range: Option<Range<u64>>,
 		sink: &mut (dyn AsyncWrite + Send + Unpin),
 	) -> Result<Option<u64>> {
 		let io = OutsideIo::lend(outside, "BlobStore::read_generation")?;
-		let Some(mut reader) = self.get_at(io, tenant, digest, generation, range).await? else {
+		let Some(mut reader) = self
+			.get_at(io, workspace_id, digest, generation, range)
+			.await?
+		else {
 			return Ok(None);
 		};
 		let copied = tokio::io::copy(&mut reader, sink)
@@ -211,45 +217,45 @@ impl<T: BlobStore + ?Sized> FencedBlobs for T {
 	async fn verify_generation(
 		&self,
 		outside: &mut OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		generation: StorageGeneration,
 		size: u64,
 	) -> Result<bool> {
 		let io = OutsideIo::lend(outside, "BlobStore::verify_generation")?;
-		verify_at(self, io, tenant, digest, generation, size).await
+		verify_at(self, io, workspace_id, digest, generation, size).await
 	}
 
 	async fn exists_generation(
 		&self,
 		outside: &mut OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		generation: StorageGeneration,
 	) -> Result<bool> {
 		let io = OutsideIo::lend(outside, "BlobStore::exists_generation")?;
-		self.exists_at(io, tenant, digest, generation).await
+		self.exists_at(io, workspace_id, digest, generation).await
 	}
 
 	async fn delete_generation(
 		&self,
 		outside: &mut OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		generation: StorageGeneration,
 	) -> Result<()> {
 		let io = OutsideIo::lend(outside, "BlobStore::delete_generation")?;
-		self.delete_at(io, tenant, digest, generation).await
+		self.delete_at(io, workspace_id, digest, generation).await
 	}
 
 	async fn stage_stream(
 		&self,
 		outside: &mut OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		input: BlobReader,
 	) -> Result<StagedBlob> {
 		let io = OutsideIo::lend(outside, "BlobStore::stage_stream")?;
-		self.stage_stream_at(io, tenant, input).await
+		self.stage_stream_at(io, workspace_id, input).await
 	}
 
 	async fn publish_staged(
@@ -273,7 +279,7 @@ impl<T: BlobStore + ?Sized> FencedBlobs for T {
 async fn upload_one(
 	blobs: &dyn BlobStore,
 	outside: &mut OutsideTx,
-	tenant: &str,
+	workspace_id: WorkspaceId,
 	planned: PlannedUpload,
 	source: &dyn BlobSource,
 ) -> Result<UploadOutcome> {
@@ -281,7 +287,7 @@ async fn upload_one(
 	let put = blobs
 		.put_generation(
 			outside,
-			tenant,
+			workspace_id,
 			planned.digest,
 			planned.size,
 			planned.generation,
@@ -292,7 +298,7 @@ async fn upload_one(
 		&& !blobs
 			.verify_generation(
 				outside,
-				tenant,
+				workspace_id,
 				planned.digest,
 				planned.generation,
 				planned.size,
@@ -322,7 +328,7 @@ async fn upload_one(
 pub async fn upload_missing(
 	blobs: Arc<dyn BlobStore>,
 	outside: &mut OutsideTx,
-	tenant: &str,
+	workspace_id: WorkspaceId,
 	plan: &[PlannedUpload],
 	source: Arc<dyn BlobSource>,
 	concurrency: NonZeroUsize,
@@ -332,7 +338,14 @@ pub async fn upload_missing(
 	if concurrency.get() == 1 {
 		for planned in plan {
 			outcomes.push(
-				upload_one(blobs.as_ref(), outside, tenant, *planned, source.as_ref()).await?,
+				upload_one(
+					blobs.as_ref(),
+					outside,
+					workspace_id,
+					*planned,
+					source.as_ref(),
+				)
+				.await?,
 			);
 		}
 		return Ok(outcomes);
@@ -342,10 +355,17 @@ pub async fn upload_missing(
 		for planned in batch.iter().copied() {
 			let blobs = blobs.clone();
 			let source = source.clone();
-			let tenant = tenant.to_owned();
+
 			group.spawn_root(outside, move |child| {
 				Box::pin(async move {
-					upload_one(blobs.as_ref(), child, &tenant, planned, source.as_ref()).await
+					upload_one(
+						blobs.as_ref(),
+						child,
+						workspace_id,
+						planned,
+						source.as_ref(),
+					)
+					.await
 				})
 			});
 		}
@@ -365,6 +385,9 @@ pub async fn upload_missing(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	const ONE: WorkspaceId = WorkspaceId::new(uuid::Uuid::from_u128(1));
+	const TWO: WorkspaceId = WorkspaceId::new(uuid::Uuid::from_u128(2));
 	use crate::ports::blob_store::memory::MemoryBlobStore;
 	use std::{
 		collections::HashMap,
@@ -438,7 +461,7 @@ mod tests {
 			let (g1, input) = put(generation(1));
 			assert_eq!(
 				store
-					.put_generation(outside, "one", digest, 3, g1, input)
+					.put_generation(outside, ONE, digest, 3, g1, input)
 					.await
 					.unwrap(),
 				PutResult::Inserted
@@ -446,32 +469,32 @@ mod tests {
 			let (g2, input) = put(generation(2));
 			assert_eq!(
 				store
-					.put_generation(outside, "one", digest, 3, g2, input)
+					.put_generation(outside, ONE, digest, 3, g2, input)
 					.await
 					.unwrap(),
 				PutResult::Inserted
 			);
 			// A delayed delete of generation 1 leaves generation 2 intact.
 			store
-				.delete_generation(outside, "one", digest, generation(1))
+				.delete_generation(outside, ONE, digest, generation(1))
 				.await
 				.unwrap();
 			assert!(
 				!store
-					.exists_generation(outside, "one", digest, generation(1))
+					.exists_generation(outside, ONE, digest, generation(1))
 					.await
 					.unwrap()
 			);
 			assert!(
 				store
-					.verify_generation(outside, "one", digest, generation(2), 3)
+					.verify_generation(outside, ONE, digest, generation(2), 3)
 					.await
 					.unwrap()
 			);
 			// A digest-only read answers from the surviving generation.
 			let mut read = Vec::new();
 			store
-				.get("one", digest, None)
+				.get(ONE, digest, None)
 				.await
 				.unwrap()
 				.unwrap()
@@ -479,11 +502,11 @@ mod tests {
 				.await
 				.unwrap();
 			assert_eq!(read, bytes);
-			assert!(!store.exists("two", digest).await.unwrap());
+			assert!(!store.exists(TWO, digest).await.unwrap());
 			let mut sink = Vec::new();
 			assert_eq!(
 				store
-					.read_generation(outside, "one", digest, generation(2), Some(1..3), &mut sink)
+					.read_generation(outside, ONE, digest, generation(2), Some(1..3), &mut sink)
 					.await
 					.unwrap(),
 				Some(2)
@@ -494,7 +517,7 @@ mod tests {
 			assert_eq!(
 				store
 					.put_if_absent(
-						"one",
+						ONE,
 						digest,
 						3,
 						Box::pin(std::io::Cursor::new(bytes.to_vec()))
@@ -505,7 +528,7 @@ mod tests {
 			);
 			assert!(
 				store
-					.exists_generation(outside, "one", digest, StorageGeneration::UNFENCED)
+					.exists_generation(outside, ONE, digest, StorageGeneration::UNFENCED)
 					.await
 					.unwrap()
 			);
@@ -520,19 +543,31 @@ mod tests {
 		let digest = digest_of(bytes);
 		with_token(async |outside| {
 			let staged = store
-				.stage_stream(
-					outside,
-					"one",
-					Box::pin(std::io::Cursor::new(bytes.to_vec())),
-				)
+				.stage_stream(outside, ONE, Box::pin(std::io::Cursor::new(bytes.to_vec())))
 				.await
 				.unwrap();
 			assert_eq!(
 				(staged.digest(), staged.size()),
 				(digest, bytes.len() as u64)
 			);
-			// Staging exposes no final key.
-			assert!(!store.exists("one", digest).await.unwrap());
+			let foreign = || {
+				StagedBlob::new_for_test(
+					TWO,
+					staged.handle().to_owned(),
+					staged.digest(),
+					staged.size(),
+				)
+			};
+			assert!(
+				store
+					.publish_staged(outside, foreign(), generation(5))
+					.await
+					.is_err()
+			);
+			store.abort_staged(outside, foreign()).await.unwrap();
+			// Staging exposes no final key. The other Workspace cannot publish
+			// or discard the original, even given its temporary handle.
+			assert!(!store.exists(ONE, digest).await.unwrap());
 			assert_eq!(store.staged_count(), 1);
 			assert_eq!(
 				store
@@ -544,16 +579,12 @@ mod tests {
 			assert_eq!(store.staged_count(), 0);
 			assert!(
 				store
-					.verify_generation(outside, "one", digest, generation(5), 16)
+					.verify_generation(outside, ONE, digest, generation(5), 16)
 					.await
 					.unwrap()
 			);
 			let again = store
-				.stage_stream(
-					outside,
-					"one",
-					Box::pin(std::io::Cursor::new(bytes.to_vec())),
-				)
+				.stage_stream(outside, ONE, Box::pin(std::io::Cursor::new(bytes.to_vec())))
 				.await
 				.unwrap();
 			assert_eq!(
@@ -564,11 +595,7 @@ mod tests {
 				PutResult::AlreadyPresent
 			);
 			let refused = store
-				.stage_stream(
-					outside,
-					"one",
-					Box::pin(std::io::Cursor::new(bytes.to_vec())),
-				)
+				.stage_stream(outside, ONE, Box::pin(std::io::Cursor::new(bytes.to_vec())))
 				.await
 				.unwrap();
 			store.abort_staged(outside, refused).await.unwrap();
@@ -604,7 +631,7 @@ mod tests {
 			store
 				.put_generation(
 					outside,
-					"one",
+					ONE,
 					first.digest,
 					first.size,
 					first.generation,
@@ -615,7 +642,7 @@ mod tests {
 			let outcomes = upload_missing(
 				store.clone(),
 				outside,
-				"one",
+				ONE,
 				&plan,
 				files.clone(),
 				NonZeroUsize::new(2).unwrap(),
@@ -634,7 +661,7 @@ mod tests {
 					store
 						.verify_generation(
 							outside,
-							"one",
+							ONE,
 							planned.digest,
 							planned.generation,
 							planned.size,
@@ -653,7 +680,7 @@ mod tests {
 		let store = Arc::new(MemoryBlobStore::default());
 		let content = b"expected".to_vec();
 		let digest = digest_of(&content);
-		store.corrupt_for_test("one", digest, generation(3), b"tampered".to_vec());
+		store.corrupt_for_test(ONE, digest, generation(3), b"tampered".to_vec());
 		let files = Arc::new(Files {
 			bytes: HashMap::from([(digest, content.clone())]),
 			open: AtomicUsize::new(0),
@@ -664,7 +691,7 @@ mod tests {
 			upload_missing(
 				store.clone(),
 				outside,
-				"one",
+				ONE,
 				&[PlannedUpload {
 					digest,
 					size: content.len() as u64,
@@ -693,7 +720,7 @@ mod tests {
 			open_transaction,
 			async |outside| {
 				store
-					.delete_generation(outside, "one", digest, generation(1))
+					.delete_generation(outside, ONE, digest, generation(1))
 					.await
 			},
 		)))

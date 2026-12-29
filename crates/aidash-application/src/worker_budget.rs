@@ -8,7 +8,7 @@
 //! - [`WorkerSpool`] manages a dedicated disk-backed spool directory
 //!   (`AIDASH_WORKER_SPOOL_DIR`, `AIDASH_WORKER_SPOOL_MAX_BYTES`) for pre-egress
 //!   verification of mutable/inline/transcoded media, disk-backed audio transcoding,
-//!   and zero-RAM in-flight Closing Extraction captures.
+//!   and zero-RAM in-flight request captures.
 use crate::{Error, Result};
 use std::{
 	collections::{BTreeMap, VecDeque},
@@ -130,13 +130,13 @@ pub struct BudgetSnapshot {
 	pub ceiling_bytes: u64,
 	pub waiting_count: usize,
 	pub waiters_by_reason: BTreeMap<String, usize>,
-	pub per_tenant_used: BTreeMap<String, u64>,
+	pub per_workspace_used: BTreeMap<String, u64>,
 }
 
 #[derive(Debug)]
 struct Waiter {
 	id: u64,
-	tenant: String,
+	workspace: String,
 	requested: u64,
 	reason: &'static str,
 	granted: bool,
@@ -145,7 +145,7 @@ struct Waiter {
 #[derive(Debug, Default)]
 struct BudgetState {
 	used_bytes: u64,
-	per_tenant_used: BTreeMap<String, u64>,
+	per_workspace_used: BTreeMap<String, u64>,
 	waiters: VecDeque<Waiter>,
 	next_waiter_id: u64,
 }
@@ -163,11 +163,11 @@ impl BudgetState {
 			ceiling_bytes,
 			waiting_count: waiters_by_reason.values().sum(),
 			waiters_by_reason,
-			per_tenant_used: self.per_tenant_used.clone(),
+			per_workspace_used: self.per_workspace_used.clone(),
 		}
 	}
 
-	fn try_grant(&mut self, ceiling: u64, tenant: &str, bytes: u64) -> bool {
+	fn try_grant(&mut self, ceiling: u64, workspace: &str, bytes: u64) -> bool {
 		let Some(next) = self.used_bytes.checked_add(bytes) else {
 			return false;
 		};
@@ -175,29 +175,32 @@ impl BudgetState {
 			return false;
 		}
 		self.used_bytes = next;
-		*self.per_tenant_used.entry(tenant.to_owned()).or_default() += bytes;
+		*self
+			.per_workspace_used
+			.entry(workspace.to_owned())
+			.or_default() += bytes;
 		true
 	}
 
-	fn release(&mut self, tenant: &str, bytes: u64) {
+	fn release(&mut self, workspace: &str, bytes: u64) {
 		self.used_bytes = self.used_bytes.saturating_sub(bytes);
-		if let Some(entry) = self.per_tenant_used.get_mut(tenant) {
+		if let Some(entry) = self.per_workspace_used.get_mut(workspace) {
 			*entry = entry.saturating_sub(bytes);
 			if *entry == 0 {
-				self.per_tenant_used.remove(tenant);
+				self.per_workspace_used.remove(workspace);
 			}
 		}
 	}
 
-	/// Reassign held bytes between Tenants without changing global usage.
+	/// Reassign held bytes between Workspaces without changing global usage.
 	fn transfer(&mut self, from: &str, to: &str, bytes: u64) {
 		let used = self.used_bytes;
 		self.release(from, bytes);
 		self.used_bytes = used;
-		*self.per_tenant_used.entry(to.to_owned()).or_default() += bytes;
+		*self.per_workspace_used.entry(to.to_owned()).or_default() += bytes;
 	}
 
-	/// Wake waiting operations fairly by preferring the Tenant currently holding
+	/// Wake waiting operations fairly by preferring the Workspace currently holding
 	/// the fewest bytes (anti-starvation), breaking ties in FIFO arrival order.
 	fn wake_eligible(&mut self, ceiling: u64) -> bool {
 		let mut woke = false;
@@ -213,13 +216,13 @@ impl BudgetState {
 					.checked_add(waiter.requested)
 					.is_some_and(|next| next <= ceiling)
 				{
-					let tenant_used = self
-						.per_tenant_used
-						.get(&waiter.tenant)
+					let workspace_used = self
+						.per_workspace_used
+						.get(&waiter.workspace)
 						.copied()
 						.unwrap_or(0);
-					if tenant_used < best_used {
-						best_used = tenant_used;
+					if workspace_used < best_used {
+						best_used = workspace_used;
 						best_idx = Some(idx);
 					}
 				}
@@ -227,12 +230,12 @@ impl BudgetState {
 			let Some(idx) = best_idx else {
 				break;
 			};
-			let (tenant, requested) = {
+			let (workspace, requested) = {
 				let waiter = &mut self.waiters[idx];
 				waiter.granted = true;
-				(waiter.tenant.clone(), waiter.requested)
+				(waiter.workspace.clone(), waiter.requested)
 			};
-			let granted = self.try_grant(ceiling, &tenant, requested);
+			let granted = self.try_grant(ceiling, &workspace, requested);
 			debug_assert!(granted);
 			woke = true;
 		}
@@ -316,11 +319,11 @@ impl WorkingMemoryBudget {
 	/// or authority locks. Never waits.
 	pub fn try_acquire(
 		self: &Arc<Self>,
-		tenant: &str,
+		workspace: &str,
 		bytes: u64,
 		reason: &'static str,
 	) -> std::result::Result<MemoryPermit, BudgetRefusal> {
-		self.try_acquire_inner(tenant, bytes, reason, true)
+		self.try_acquire_inner(workspace, bytes, reason, true)
 	}
 
 	/// Non-blocking acquire probe for multi-resource admission (`StepAdmission`).
@@ -330,16 +333,16 @@ impl WorkingMemoryBudget {
 	/// caller falls back to fair waiting in [`Self::acquire`].
 	pub fn try_acquire_probe(
 		self: &Arc<Self>,
-		tenant: &str,
+		workspace: &str,
 		bytes: u64,
 		reason: &'static str,
 	) -> std::result::Result<MemoryPermit, BudgetRefusal> {
-		self.try_acquire_inner(tenant, bytes, reason, false)
+		self.try_acquire_inner(workspace, bytes, reason, false)
 	}
 
 	fn try_acquire_inner(
 		self: &Arc<Self>,
-		tenant: &str,
+		workspace: &str,
 		bytes: u64,
 		reason: &'static str,
 		record_exhausted_metric: bool,
@@ -357,22 +360,30 @@ impl WorkingMemoryBudget {
 		}
 		let mut state = self.lock();
 		// If no lower-usage waiter is blocked, allow immediate fast-path grant.
-		let my_used = state.per_tenant_used.get(tenant).copied().unwrap_or(0);
+		let my_used = state
+			.per_workspace_used
+			.get(workspace)
+			.copied()
+			.unwrap_or(0);
 		let fairness_block = state.waiters.iter().any(|w| {
 			!w.granted
-				&& state.per_tenant_used.get(&w.tenant).copied().unwrap_or(0) <= my_used
+				&& state
+					.per_workspace_used
+					.get(&w.workspace)
+					.copied()
+					.unwrap_or(0) <= my_used
 				&& state
 					.used_bytes
 					.checked_add(w.requested)
 					.is_some_and(|next| next <= self.ceiling_bytes)
 		});
-		if !fairness_block && state.try_grant(self.ceiling_bytes, tenant, bytes) {
+		if !fairness_block && state.try_grant(self.ceiling_bytes, workspace, bytes) {
 			let used = state.used_bytes;
 			drop(state);
 			if self.report_metrics {
 				metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
 			}
-			return Ok(MemoryPermit::new(self.clone(), tenant.to_owned(), bytes));
+			return Ok(MemoryPermit::new(self.clone(), workspace.to_owned(), bytes));
 		}
 		let used = state.used_bytes;
 		drop(state);
@@ -409,7 +420,7 @@ impl WorkingMemoryBudget {
 	/// DB connection or authority lock ([`with_held_lock`]).
 	pub async fn acquire(
 		self: &Arc<Self>,
-		tenant: &str,
+		workspace: &str,
 		bytes: u64,
 		reason: &'static str,
 	) -> std::result::Result<MemoryPermit, BudgetRefusal> {
@@ -425,16 +436,25 @@ impl WorkingMemoryBudget {
 			});
 		}
 		if is_holding_lock() {
-			return self.try_acquire(tenant, bytes, reason);
+			return self.try_acquire(workspace, bytes, reason);
 		}
 		let started = Instant::now();
 		let waiter_id = {
 			let mut state = self.lock();
-			let my_used = state.per_tenant_used.get(tenant).copied().unwrap_or(0);
+			let my_used = state
+				.per_workspace_used
+				.get(workspace)
+				.copied()
+				.unwrap_or(0);
 			let has_waiting = state.waiters.iter().any(|w| {
-				!w.granted && state.per_tenant_used.get(&w.tenant).copied().unwrap_or(0) <= my_used
+				!w.granted
+					&& state
+						.per_workspace_used
+						.get(&w.workspace)
+						.copied()
+						.unwrap_or(0) <= my_used
 			});
-			if !has_waiting && state.try_grant(self.ceiling_bytes, tenant, bytes) {
+			if !has_waiting && state.try_grant(self.ceiling_bytes, workspace, bytes) {
 				let used = state.used_bytes;
 				drop(state);
 				if self.report_metrics {
@@ -442,13 +462,13 @@ impl WorkingMemoryBudget {
 					metrics::histogram!("aidash_worker_memory_wait_seconds", "reason" => reason)
 						.record(started.elapsed().as_secs_f64());
 				}
-				return Ok(MemoryPermit::new(self.clone(), tenant.to_owned(), bytes));
+				return Ok(MemoryPermit::new(self.clone(), workspace.to_owned(), bytes));
 			}
 			let id = state.next_waiter_id;
 			state.next_waiter_id = id.wrapping_add(1);
 			state.waiters.push_back(Waiter {
 				id,
-				tenant: tenant.to_owned(),
+				workspace: workspace.to_owned(),
 				requested: bytes,
 				reason,
 				granted: false,
@@ -461,7 +481,7 @@ impl WorkingMemoryBudget {
 		struct WaiterGuard<'a> {
 			budget: &'a Arc<WorkingMemoryBudget>,
 			waiter_id: u64,
-			tenant: String,
+			workspace: String,
 			bytes: u64,
 			taken: bool,
 		}
@@ -474,7 +494,7 @@ impl WorkingMemoryBudget {
 				if let Some(pos) = state.waiters.iter().position(|w| w.id == self.waiter_id) {
 					let removed = state.waiters.remove(pos).expect("position exists");
 					if removed.granted {
-						state.release(&self.tenant, self.bytes);
+						state.release(&self.workspace, self.bytes);
 					}
 					let woke = state.wake_eligible(self.budget.ceiling_bytes);
 					let used = state.used_bytes;
@@ -492,7 +512,7 @@ impl WorkingMemoryBudget {
 		let mut guard = WaiterGuard {
 			budget: self,
 			waiter_id,
-			tenant: tenant.to_owned(),
+			workspace: workspace.to_owned(),
 			bytes,
 			taken: false,
 		};
@@ -517,7 +537,7 @@ impl WorkingMemoryBudget {
 						metrics::histogram!("aidash_worker_memory_wait_seconds", "reason" => reason)
 							.record(started.elapsed().as_secs_f64());
 					}
-					return Ok(MemoryPermit::new(self.clone(), tenant.to_owned(), bytes));
+					return Ok(MemoryPermit::new(self.clone(), workspace.to_owned(), bytes));
 				}
 			}
 			notified.await;
@@ -548,14 +568,14 @@ impl WorkingMemoryBudget {
 			});
 		}
 		let delta = target_bytes - current;
-		let extra = self.try_acquire(&permit.tenant, delta, reason)?;
+		let extra = self.try_acquire(&permit.workspace, delta, reason)?;
 		permit.absorb(extra);
 		Ok(())
 	}
 
-	fn release(&self, tenant: &str, bytes: u64) {
+	fn release(&self, workspace: &str, bytes: u64) {
 		let mut state = self.lock();
-		state.release(tenant, bytes);
+		state.release(workspace, bytes);
 		let woke = state.wake_eligible(self.ceiling_bytes);
 		let used = state.used_bytes;
 		drop(state);
@@ -577,17 +597,17 @@ impl WorkingMemoryBudget {
 #[derive(Debug)]
 pub struct MemoryPermit {
 	budget: Arc<WorkingMemoryBudget>,
-	tenant: String,
+	workspace: String,
 	bytes: u64,
 	sub_allocated: Arc<AtomicU64>,
 	released: bool,
 }
 
 impl MemoryPermit {
-	fn new(budget: Arc<WorkingMemoryBudget>, tenant: String, bytes: u64) -> Self {
+	fn new(budget: Arc<WorkingMemoryBudget>, workspace: String, bytes: u64) -> Self {
 		Self {
 			budget,
-			tenant,
+			workspace,
 			bytes,
 			sub_allocated: Arc::new(AtomicU64::new(0)),
 			released: false,
@@ -598,8 +618,8 @@ impl MemoryPermit {
 		self.bytes
 	}
 
-	pub fn tenant(&self) -> &str {
-		&self.tenant
+	pub fn workspace(&self) -> &str {
+		&self.workspace
 	}
 
 	/// Borrow `amount` bytes from this permit's existing reservation (preventing
@@ -630,28 +650,28 @@ impl MemoryPermit {
 
 	/// Absorb an additional non-blocking permit delta into this permit.
 	pub fn absorb(&mut self, mut extra: MemoryPermit) {
-		debug_assert_eq!(self.tenant, extra.tenant);
+		debug_assert_eq!(self.workspace, extra.workspace);
 		self.bytes = self.bytes.saturating_add(extra.bytes);
 		extra.released = true;
 	}
 
-	/// Reassign permit accounting from the pre-claim slot label to the claimed Tenant.
-	pub fn assign_tenant(&mut self, tenant: String) {
-		if self.tenant == tenant {
+	/// Reassign permit accounting from the pre-claim slot label to the claimed Workspace.
+	pub fn assign_workspace(&mut self, workspace: String) {
+		if self.workspace == workspace {
 			return;
 		}
 		let mut state = self.budget.lock();
-		// Move only the per-Tenant share: the bytes stay held, so global usage
+		// Move only the per-Workspace share: the bytes stay held, so global usage
 		// must not change (the eventual drop releases them exactly once).
-		state.transfer(&self.tenant, &tenant, self.bytes);
-		self.tenant = tenant;
+		state.transfer(&self.workspace, &workspace, self.bytes);
+		self.workspace = workspace;
 	}
 }
 
 impl Drop for MemoryPermit {
 	fn drop(&mut self) {
 		if !self.released && self.bytes > 0 {
-			self.budget.release(&self.tenant, self.bytes);
+			self.budget.release(&self.workspace, self.bytes);
 		}
 	}
 }
@@ -699,7 +719,7 @@ pub struct WorkerSpool {
 }
 
 impl WorkerSpool {
-	/// Create a disabled spool (Closing Extraction falls back to Journal;
+	/// Create a disabled spool (request falls back to Journal;
 	/// sources requiring pre-egress verification fail closed).
 	pub fn disabled() -> Arc<Self> {
 		metrics::gauge!("aidash_worker_spool_limit_bytes").set(0.0);
@@ -777,11 +797,11 @@ impl WorkerSpool {
 		self.lock().snapshot(self.ceiling_bytes)
 	}
 
-	/// Non-blocking spool file reservation. Safe for Closing Extraction capture
+	/// Non-blocking spool file reservation. Safe for request capture
 	/// (never fails ordinary inference) and while holding DB/authority locks.
 	pub fn try_create(
 		self: &Arc<Self>,
-		tenant: &str,
+		workspace: &str,
 		reserved_bytes: u64,
 		purpose: &'static str,
 	) -> std::result::Result<SpoolFile, BudgetRefusal> {
@@ -800,7 +820,7 @@ impl WorkerSpool {
 			});
 		}
 		let mut state = self.lock();
-		if !state.try_grant(self.ceiling_bytes, tenant, reserved_bytes) {
+		if !state.try_grant(self.ceiling_bytes, workspace, reserved_bytes) {
 			let used = state.used_bytes;
 			drop(state);
 			metrics::counter!("aidash_worker_spool_refusals_total", "reason" => purpose)
@@ -826,14 +846,14 @@ impl WorkerSpool {
 		let used = state.used_bytes;
 		drop(state);
 		metrics::gauge!("aidash_worker_spool_used_bytes").set(used as f64);
-		Ok(self.granted_file(dir, tenant, reserved_bytes, purpose))
+		Ok(self.granted_file(dir, workspace, reserved_bytes, purpose))
 	}
 
-	/// A spool file for bytes this budget has already granted to `tenant`.
+	/// A spool file for bytes this budget has already granted to `workspace`.
 	fn granted_file(
 		self: &Arc<Self>,
 		dir: &Path,
-		tenant: &str,
+		workspace: &str,
 		reserved_bytes: u64,
 		purpose: &'static str,
 	) -> SpoolFile {
@@ -841,7 +861,7 @@ impl WorkerSpool {
 		SpoolFile {
 			spool: self.clone(),
 			path,
-			tenant: tenant.to_owned(),
+			workspace: workspace.to_owned(),
 			reserved_bytes,
 			written_bytes: 0,
 			cleaned: Arc::new(AtomicBool::new(false)),
@@ -855,7 +875,7 @@ impl WorkerSpool {
 	/// take turns instead of deadlocking on partial reservations.
 	pub async fn reserve(
 		self: &Arc<Self>,
-		tenant: &str,
+		workspace: &str,
 		bytes: u64,
 		purpose: &'static str,
 	) -> std::result::Result<SpoolReservation, BudgetRefusal> {
@@ -868,20 +888,20 @@ impl WorkerSpool {
 			return Ok(SpoolReservation {
 				spool: self.clone(),
 				dir,
-				tenant: tenant.to_owned(),
+				workspace: workspace.to_owned(),
 				remaining: 0,
 			});
 		}
 		// Take the grant through the fair waiting path, then hand its bytes to
 		// the reservation: marking the never-created placeholder cleaned makes
 		// its drop release nothing.
-		let placeholder = self.create(tenant, bytes, purpose).await?;
+		let placeholder = self.create(workspace, bytes, purpose).await?;
 		placeholder.cleaned.store(true, Ordering::Release);
 		drop(placeholder);
 		Ok(SpoolReservation {
 			spool: self.clone(),
 			dir,
-			tenant: tenant.to_owned(),
+			workspace: workspace.to_owned(),
 			remaining: bytes,
 		})
 	}
@@ -890,7 +910,7 @@ impl WorkerSpool {
 	/// disabled, oversized, or called while holding DB/authority locks).
 	pub async fn create(
 		self: &Arc<Self>,
-		tenant: &str,
+		workspace: &str,
 		reserved_bytes: u64,
 		purpose: &'static str,
 	) -> std::result::Result<SpoolFile, BudgetRefusal> {
@@ -909,7 +929,7 @@ impl WorkerSpool {
 			});
 		}
 		if is_holding_lock() {
-			return self.try_create(tenant, reserved_bytes, purpose);
+			return self.try_create(workspace, reserved_bytes, purpose);
 		}
 		let started = Instant::now();
 		loop {
@@ -918,7 +938,7 @@ impl WorkerSpool {
 			// Register before `try_create` so a concurrent `release()` cannot
 			// fire `notify_waiters()` between state check and `.await`.
 			notified.as_mut().enable();
-			match self.try_create(tenant, reserved_bytes, purpose) {
+			match self.try_create(workspace, reserved_bytes, purpose) {
 				Ok(file) => {
 					metrics::histogram!("aidash_worker_spool_wait_seconds", "reason" => purpose)
 						.record(started.elapsed().as_secs_f64());
@@ -932,9 +952,9 @@ impl WorkerSpool {
 		}
 	}
 
-	fn release(&self, tenant: &str, bytes: u64) {
+	fn release(&self, workspace: &str, bytes: u64) {
 		let mut state = self.lock();
-		state.release(tenant, bytes);
+		state.release(workspace, bytes);
 		let used = state.used_bytes;
 		drop(state);
 		metrics::gauge!("aidash_worker_spool_used_bytes").set(used as f64);
@@ -970,7 +990,7 @@ pub fn is_enospc(error: &io::Error) -> bool {
 pub struct SpoolReservation {
 	spool: Arc<WorkerSpool>,
 	dir: PathBuf,
-	tenant: String,
+	workspace: String,
 	remaining: u64,
 }
 
@@ -991,14 +1011,14 @@ impl SpoolReservation {
 		self.remaining -= bytes;
 		Ok(self
 			.spool
-			.granted_file(&self.dir, &self.tenant, bytes, purpose))
+			.granted_file(&self.dir, &self.workspace, bytes, purpose))
 	}
 }
 
 impl Drop for SpoolReservation {
 	fn drop(&mut self) {
 		if self.remaining > 0 {
-			self.spool.release(&self.tenant, self.remaining);
+			self.spool.release(&self.workspace, self.remaining);
 		}
 	}
 }
@@ -1009,7 +1029,7 @@ impl Drop for SpoolReservation {
 pub struct SpoolFile {
 	spool: Arc<WorkerSpool>,
 	path: PathBuf,
-	tenant: String,
+	workspace: String,
 	reserved_bytes: u64,
 	written_bytes: u64,
 	cleaned: Arc<AtomicBool>,
@@ -1059,7 +1079,7 @@ impl SpoolFile {
 			});
 		}
 		let mut state = self.spool.lock();
-		if !state.try_grant(self.spool.ceiling_bytes, &self.tenant, additional) {
+		if !state.try_grant(self.spool.ceiling_bytes, &self.workspace, additional) {
 			let used = state.used_bytes;
 			drop(state);
 			metrics::counter!("aidash_worker_spool_refusals_total", "reason" => "spool_grow")
@@ -1124,12 +1144,12 @@ impl Drop for SpoolFile {
 	fn drop(&mut self) {
 		if !self.cleaned.swap(true, Ordering::AcqRel) {
 			let _ = fs::remove_file(&self.path);
-			self.spool.release(&self.tenant, self.reserved_bytes);
+			self.spool.release(&self.workspace, self.reserved_bytes);
 		}
 	}
 }
 
-/// Disk-backed Closing Extraction capture written incrementally during HTTP send
+/// Disk-backed request capture written incrementally during HTTP send
 /// (zero RAM retention of the up-to-16 MiB wire body; deleted on completion,
 /// abort, expiry, or drop).
 ///
@@ -1145,10 +1165,10 @@ pub struct SpoolCapture {
 impl SpoolCapture {
 	pub fn open(
 		spool: &Arc<WorkerSpool>,
-		tenant: &str,
+		workspace: &str,
 		expected_bytes: u64,
 	) -> std::result::Result<Self, BudgetRefusal> {
-		let spool_file = spool.try_create(tenant, expected_bytes, "closing_capture")?;
+		let spool_file = spool.try_create(workspace, expected_bytes, "request_capture")?;
 		let file = fs::OpenOptions::new()
 			.write(true)
 			.create_new(true)
@@ -1166,7 +1186,7 @@ impl SpoolCapture {
 						requested: expected_bytes,
 						used: 0,
 						ceiling: spool.ceiling_bytes(),
-						reason: "closing_capture_open_failed",
+						reason: "request_capture_open_failed",
 					}
 				}
 			})?;
@@ -1181,16 +1201,16 @@ impl SpoolCapture {
 		let next = self
 			.written
 			.checked_add(bytes.len() as u64)
-			.ok_or_else(|| Error::Invalid("closing capture byte count overflow".into()))?;
+			.ok_or_else(|| Error::Invalid("request capture byte count overflow".into()))?;
 		if next > self.spool_file.reserved_bytes() {
 			return Err(Error::Invalid(
-				"closing capture exceeded reserved spool capacity".into(),
+				"request capture exceeded reserved spool capacity".into(),
 			));
 		}
 		let writer = self
 			.writer
 			.as_mut()
-			.ok_or_else(|| Error::Invalid("closing capture already closed".into()))?;
+			.ok_or_else(|| Error::Invalid("request capture already closed".into()))?;
 		writer
 			.write_all(bytes)
 			.map_err(|e| self.spool_file.map_io_error(e))?;
@@ -1209,7 +1229,7 @@ impl SpoolCapture {
 	}
 }
 
-/// Handle to a completed disk-backed Closing Extraction capture awaiting
+/// Handle to a completed disk-backed request capture awaiting
 /// accepted-attempt persistence (15-minute expiry; auto-deleted on drop).
 pub struct CapturedSpoolRequest {
 	pub provider: String,
@@ -1220,31 +1240,11 @@ pub struct CapturedSpoolRequest {
 }
 
 impl CapturedSpoolRequest {
-	/// Cross-worker Closing Extraction prefix lifetime (ADR 0126 / ADR 0246).
+	/// Cross-worker request prefix lifetime (ADR 0126 / ADR 0246).
 	pub const TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 	pub fn is_expired(&self, now: Instant) -> bool {
 		now.saturating_duration_since(self.captured_at) >= Self::TTL
-	}
-
-	/// Materialize into `WireRequest` right before DB persistence, immediately
-	/// deleting the spool file on return (or drop). Returns `None` if expired.
-	pub fn into_wire_request(
-		self,
-		now: Instant,
-	) -> Result<Option<aidash_domain::memory::closing::WireRequest>> {
-		if self.is_expired(now) {
-			return Ok(None);
-		}
-		let body = self.file.read_to_string_and_remove(
-			aidash_domain::memory::closing::MAX_WIRE_REQUEST_BYTES as u64,
-		)?;
-		Ok(Some(aidash_domain::memory::closing::WireRequest {
-			provider: self.provider,
-			wire: self.wire,
-			body,
-			session: self.session,
-		}))
 	}
 }
 
@@ -1279,17 +1279,17 @@ mod tests {
 		// Two 60-byte files of one request exceed the spool together: refused
 		// at once, holding nothing.
 		assert!(matches!(
-			spool.reserve("tenant-a", 120, "batch").await,
+			spool.reserve("workspace-a", 120, "batch").await,
 			Err(BudgetRefusal::ExceedsCeiling { .. })
 		));
 		assert_eq!(spool.snapshot().used_bytes, 0);
 		// Two requests that each fit alone take turns.
-		let mut first = spool.reserve("tenant-a", 60, "batch").await.unwrap();
+		let mut first = spool.reserve("workspace-a", 60, "batch").await.unwrap();
 		let file = first.file(60, "blob_verify").unwrap();
 		assert!(first.file(1, "blob_verify").is_err());
 		let second = {
 			let spool = spool.clone();
-			tokio::spawn(async move { spool.reserve("tenant-b", 60, "batch").await })
+			tokio::spawn(async move { spool.reserve("workspace-b", 60, "batch").await })
 		};
 		tokio::task::yield_now().await;
 		assert!(!second.is_finished());
@@ -1310,25 +1310,28 @@ mod tests {
 	async fn reassigning_a_permit_keeps_global_usage_and_releases_once() {
 		let budget = WorkingMemoryBudget::new(1024);
 		let mut permit = budget.try_acquire("__worker_slot__", 1024, "step").unwrap();
-		permit.assign_tenant("tenant-a".into());
+		permit.assign_workspace("workspace-a".into());
 		let snapshot = budget.snapshot();
 		assert_eq!(snapshot.used_bytes, 1024);
-		assert_eq!(snapshot.per_tenant_used.get("tenant-a"), Some(&1024));
-		assert!(!snapshot.per_tenant_used.contains_key("__worker_slot__"));
+		assert_eq!(snapshot.per_workspace_used.get("workspace-a"), Some(&1024));
+		assert!(!snapshot.per_workspace_used.contains_key("__worker_slot__"));
 		assert!(matches!(
-			budget.try_acquire("tenant-b", 1, "step"),
+			budget.try_acquire("workspace-b", 1, "step"),
 			Err(BudgetRefusal::Exhausted { .. })
 		));
 		drop(permit);
 		let snapshot = budget.snapshot();
 		assert_eq!(snapshot.used_bytes, 0);
-		assert!(snapshot.per_tenant_used.is_empty());
+		assert!(snapshot.per_workspace_used.is_empty());
 	}
 
 	#[tokio::test]
 	async fn oversized_single_operation_fails_fast() {
 		let budget = WorkingMemoryBudget::new(1024);
-		let err = budget.acquire("tenant-a", 2048, "step").await.unwrap_err();
+		let err = budget
+			.acquire("workspace-a", 2048, "step")
+			.await
+			.unwrap_err();
 		assert!(matches!(
 			err,
 			BudgetRefusal::ExceedsCeiling {
@@ -1342,8 +1345,8 @@ mod tests {
 	#[tokio::test]
 	async fn holding_lock_never_waits_and_requests_release_and_readmit() {
 		let budget = WorkingMemoryBudget::new(1024);
-		let _held = budget.acquire("tenant-a", 1024, "step").await.unwrap();
-		let err = with_held_lock(budget.acquire("tenant-a", 128, "escalate"))
+		let _held = budget.acquire("workspace-a", 1024, "step").await.unwrap();
+		let err = with_held_lock(budget.acquire("workspace-a", 128, "escalate"))
 			.await
 			.unwrap_err();
 		assert!(matches!(
@@ -1357,14 +1360,17 @@ mod tests {
 			}
 		));
 		drop(_held);
-		let grown = budget.acquire("tenant-a", 128, "escalate").await.unwrap();
+		let grown = budget
+			.acquire("workspace-a", 128, "escalate")
+			.await
+			.unwrap();
 		assert_eq!(grown.total_bytes(), 128);
 	}
 
 	#[tokio::test]
 	async fn sub_allocation_prevents_double_permitting_and_releases_on_drop() {
 		let budget = WorkingMemoryBudget::new(1024);
-		let permit = budget.acquire("tenant-a", 512, "step").await.unwrap();
+		let permit = budget.acquire("workspace-a", 512, "step").await.unwrap();
 		let child = permit.try_sub_allocate(256).expect("covered by step");
 		assert!(permit.try_sub_allocate(300).is_none());
 		assert_eq!(budget.snapshot().used_bytes, 512);
@@ -1408,7 +1414,7 @@ mod tests {
 		let spool = WorkerSpool::new(dir.path().to_path_buf(), 1024).unwrap();
 		assert!(!stale.exists());
 
-		let mut capture = SpoolCapture::open(&spool, "tenant-a", 16).unwrap();
+		let mut capture = SpoolCapture::open(&spool, "workspace-a", 16).unwrap();
 		let path = capture.spool_file.path().to_path_buf();
 		capture.write_chunk(b"hello ").unwrap();
 		capture.write_chunk(b"world!").unwrap();
@@ -1425,8 +1431,8 @@ mod tests {
 	fn spool_try_reserve_more_grows_non_blockingly_and_releases_all_bytes_on_drop() {
 		let dir = TestDir::new();
 		let spool = WorkerSpool::new(dir.path().to_path_buf(), 100).unwrap();
-		let mut growing = spool.try_create("tenant-a", 10, "web_download").unwrap();
-		let other = spool.try_create("tenant-b", 60, "other").unwrap();
+		let mut growing = spool.try_create("workspace-a", 10, "web_download").unwrap();
+		let other = spool.try_create("workspace-b", 60, "other").unwrap();
 
 		growing.try_reserve_more(0).unwrap();
 		growing.try_reserve_more(25).unwrap();
@@ -1467,7 +1473,7 @@ mod tests {
 		let err = SpoolCapture::open(&spool, "t2", 4).err().unwrap();
 		assert!(matches!(err, BudgetRefusal::Exhausted { .. }));
 
-		let file = spool.try_create("t3", 2, "closing_capture").unwrap();
+		let file = spool.try_create("t3", 2, "request_capture").unwrap();
 		fs::write(file.path(), b"ok").unwrap();
 		let captured = CapturedSpoolRequest {
 			provider: "openrouter".into(),
@@ -1477,16 +1483,13 @@ mod tests {
 			file,
 		};
 		assert!(captured.is_expired(Instant::now()));
-		assert!(
-			captured
-				.into_wire_request(Instant::now())
-				.unwrap()
-				.is_none()
-		);
+		let path = captured.file.path().to_owned();
+		drop(captured);
+		assert!(!path.exists());
 	}
 
 	#[tokio::test]
-	async fn tenant_fair_wakeup_prevents_starvation() {
+	async fn workspace_fair_wakeup_prevents_starvation() {
 		let budget = WorkingMemoryBudget::new(100);
 		let p1 = budget.acquire("heavy", 50, "step").await.unwrap();
 		let p2 = budget.acquire("heavy", 50, "step").await.unwrap();

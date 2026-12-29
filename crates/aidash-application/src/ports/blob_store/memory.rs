@@ -5,7 +5,7 @@ use std::{
 	sync::{Mutex, MutexGuard},
 };
 
-use aidash_domain::capabilities::Digest;
+use aidash_domain::{WorkspaceId, capabilities::Digest};
 use async_trait::async_trait;
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt;
@@ -13,12 +13,13 @@ use tokio::io::AsyncReadExt;
 use super::{BlobReader, BlobStore, OutsideIo, PutResult, StagedBlob, StorageGeneration};
 use crate::{Error, Result};
 
-type Key = (String, Digest, StorageGeneration);
+type Key = (WorkspaceId, Digest, StorageGeneration);
+type Staging = HashMap<(WorkspaceId, String), Vec<u8>>;
 
 #[derive(Default)]
 pub struct MemoryBlobStore {
 	objects: Mutex<HashMap<Key, Vec<u8>>>,
-	staged: Mutex<HashMap<String, (String, Vec<u8>)>>,
+	staged: Mutex<Staging>,
 }
 
 fn poisoned<T>(_: T) -> Error {
@@ -45,11 +46,11 @@ impl MemoryBlobStore {
 	}
 
 	/// Any stored copy of the digest: the highest generation.
-	fn any_copy(&self, tenant: &str, digest: Digest) -> Result<Option<Vec<u8>>> {
+	fn any_copy(&self, workspace_id: WorkspaceId, digest: Digest) -> Result<Option<Vec<u8>>> {
 		Ok(self
 			.objects()?
 			.iter()
-			.filter(|((owner, stored, _), _)| owner == tenant && *stored == digest)
+			.filter(|((owner, stored, _), _)| *owner == workspace_id && *stored == digest)
 			.max_by_key(|((_, _, generation), _)| *generation)
 			.map(|(_, bytes)| bytes.clone()))
 	}
@@ -94,24 +95,24 @@ impl MemoryBlobStore {
 	/// damaged or unregistered copy.
 	pub fn corrupt_for_test(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		generation: StorageGeneration,
 		bytes: Vec<u8>,
 	) {
 		if let Ok(mut objects) = self.objects() {
-			objects.insert((tenant.to_owned(), digest, generation), bytes);
+			objects.insert((workspace_id, digest, generation), bytes);
 		}
 	}
 
 	/// Every generation stored for the digest.
-	pub fn generations(&self, tenant: &str, digest: Digest) -> Vec<StorageGeneration> {
+	pub fn generations(&self, workspace_id: WorkspaceId, digest: Digest) -> Vec<StorageGeneration> {
 		let mut found: Vec<_> = self
 			.objects()
 			.map(|objects| {
 				objects
 					.keys()
-					.filter(|(owner, stored, _)| owner == tenant && *stored == digest)
+					.filter(|(owner, stored, _)| *owner == workspace_id && *stored == digest)
 					.map(|(_, _, generation)| *generation)
 					.collect()
 			})
@@ -125,54 +126,55 @@ impl MemoryBlobStore {
 impl BlobStore for MemoryBlobStore {
 	async fn put_if_absent(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		size: u64,
 		input: BlobReader,
 	) -> Result<PutResult> {
-		let key = (tenant.to_owned(), digest, StorageGeneration::UNFENCED);
+		let key = (workspace_id, digest, StorageGeneration::UNFENCED);
 		let existing = self.objects()?.get(&key).map(Vec::len);
 		self.insert(key, size, existing, input).await
 	}
 
 	async fn get(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		range: Option<Range<u64>>,
 	) -> Result<Option<BlobReader>> {
-		let Some(bytes) = self.any_copy(tenant, digest)? else {
+		let Some(bytes) = self.any_copy(workspace_id, digest)? else {
 			return Ok(None);
 		};
 		Ok(Some(Box::pin(std::io::Cursor::new(slice(&bytes, range)?))))
 	}
-	async fn exists(&self, tenant: &str, digest: Digest) -> Result<bool> {
-		Ok(self.any_copy(tenant, digest)?.is_some())
+	async fn exists(&self, workspace_id: WorkspaceId, digest: Digest) -> Result<bool> {
+		Ok(self.any_copy(workspace_id, digest)?.is_some())
 	}
-	async fn delete(&self, tenant: &str, digest: Digest) -> Result<()> {
+	async fn delete(&self, workspace_id: WorkspaceId, digest: Digest) -> Result<()> {
 		self.objects()?
-			.retain(|(owner, stored, _), _| !(owner == tenant && *stored == digest));
+			.retain(|(owner, stored, _), _| !(*owner == workspace_id && *stored == digest));
 		Ok(())
 	}
-	async fn delete_tenant(&self, tenant: &str) -> Result<()> {
-		self.objects()?.retain(|(owner, _, _), _| owner != tenant);
+	async fn delete_workspace(&self, workspace_id: WorkspaceId) -> Result<()> {
+		self.objects()?
+			.retain(|(owner, _, _), _| *owner != workspace_id);
 		self.staged
 			.lock()
 			.map_err(poisoned)?
-			.retain(|_, (owner, _)| owner != tenant);
+			.retain(|(owner, _), _| *owner != workspace_id);
 		Ok(())
 	}
 
 	async fn put_if_absent_at(
 		&self,
 		_io: OutsideIo<'_>,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		size: u64,
 		generation: StorageGeneration,
 		input: BlobReader,
 	) -> Result<PutResult> {
-		let key = (tenant.to_owned(), digest, generation);
+		let key = (workspace_id, digest, generation);
 		let existing = self.objects()?.get(&key).map(Vec::len);
 		self.insert(key, size, existing, input).await
 	}
@@ -180,14 +182,14 @@ impl BlobStore for MemoryBlobStore {
 	async fn get_at(
 		&self,
 		_io: OutsideIo<'_>,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		generation: StorageGeneration,
 		range: Option<Range<u64>>,
 	) -> Result<Option<BlobReader>> {
 		let bytes = self
 			.objects()?
-			.get(&(tenant.to_owned(), digest, generation))
+			.get(&(workspace_id, digest, generation))
 			.cloned();
 		let Some(bytes) = bytes else {
 			return Ok(None);
@@ -198,31 +200,30 @@ impl BlobStore for MemoryBlobStore {
 	async fn exists_at(
 		&self,
 		_io: OutsideIo<'_>,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		generation: StorageGeneration,
 	) -> Result<bool> {
 		Ok(self
 			.objects()?
-			.contains_key(&(tenant.to_owned(), digest, generation)))
+			.contains_key(&(workspace_id, digest, generation)))
 	}
 
 	async fn delete_at(
 		&self,
 		_io: OutsideIo<'_>,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		generation: StorageGeneration,
 	) -> Result<()> {
-		self.objects()?
-			.remove(&(tenant.to_owned(), digest, generation));
+		self.objects()?.remove(&(workspace_id, digest, generation));
 		Ok(())
 	}
 
 	async fn stage_stream_at(
 		&self,
 		io: OutsideIo<'_>,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		mut input: BlobReader,
 	) -> Result<StagedBlob> {
 		let mut bytes = Vec::new();
@@ -239,8 +240,8 @@ impl BlobStore for MemoryBlobStore {
 		self.staged
 			.lock()
 			.map_err(poisoned)?
-			.insert(handle.clone(), (tenant.to_owned(), bytes));
-		Ok(StagedBlob::new(io, tenant, handle, digest, size))
+			.insert((workspace_id, handle.clone()), bytes);
+		Ok(StagedBlob::new(io, workspace_id, handle, digest, size))
 	}
 
 	async fn publish_staged_at(
@@ -253,15 +254,14 @@ impl BlobStore for MemoryBlobStore {
 			.staged
 			.lock()
 			.map_err(poisoned)?
-			.get(staged.handle())
-			.filter(|(owner, _)| owner == staged.tenant())
-			.map(|(_, bytes)| bytes.clone())
+			.get(&(staged.workspace_id(), staged.handle().to_owned()))
+			.cloned()
 			.ok_or_else(|| Error::Conflict("the staged blob disappeared".into()))?;
-		let size = bytes.len() as u64;
+		let size = staged.size();
 		let result = self
 			.put_if_absent_at(
 				io,
-				staged.tenant(),
+				staged.workspace_id(),
 				staged.digest(),
 				size,
 				generation,
@@ -271,7 +271,7 @@ impl BlobStore for MemoryBlobStore {
 		self.staged
 			.lock()
 			.map_err(poisoned)?
-			.remove(staged.handle());
+			.remove(&(staged.workspace_id(), staged.handle().to_owned()));
 		result
 	}
 
@@ -279,7 +279,7 @@ impl BlobStore for MemoryBlobStore {
 		self.staged
 			.lock()
 			.map_err(poisoned)?
-			.remove(staged.handle());
+			.remove(&(staged.workspace_id(), staged.handle().to_owned()));
 		Ok(())
 	}
 	fn guarantees_immutable_read_integrity(&self) -> bool {
@@ -292,6 +292,9 @@ impl BlobStore for MemoryBlobStore {
 mod tests {
 	use super::*;
 
+	const ONE: WorkspaceId = WorkspaceId::new(uuid::Uuid::from_u128(1));
+	const TWO: WorkspaceId = WorkspaceId::new(uuid::Uuid::from_u128(2));
+
 	#[tokio::test]
 	async fn existing_blob_is_reused_without_consuming_the_input() {
 		let store = MemoryBlobStore::default();
@@ -299,53 +302,53 @@ mod tests {
 			.parse()
 			.unwrap();
 		store
-			.put_if_absent("one", digest, 3, Box::pin(std::io::Cursor::new(b"abc")))
+			.put_if_absent(ONE, digest, 3, Box::pin(std::io::Cursor::new(b"abc")))
 			.await
 			.unwrap();
 		let result = store
-			.put_if_absent("one", digest, 3, Box::pin(std::io::Cursor::new(b"bad")))
+			.put_if_absent(ONE, digest, 3, Box::pin(std::io::Cursor::new(b"bad")))
 			.await
 			.unwrap();
 		assert_eq!(result, PutResult::AlreadyPresent);
 		assert!(
 			store
-				.put_if_absent("one", digest, 4, Box::pin(std::io::Cursor::new(b"")))
+				.put_if_absent(ONE, digest, 4, Box::pin(std::io::Cursor::new(b"")))
 				.await
 				.is_err()
 		);
 	}
 
 	#[tokio::test]
-	async fn isolates_tenants_and_rejects_incorrect_content() {
+	async fn isolates_workspaces_and_rejects_incorrect_content() {
 		let store = MemoryBlobStore::default();
 		let digest: Digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 			.parse()
 			.unwrap();
 		assert!(
 			store
-				.put_if_absent("one", digest, 3, Box::pin(std::io::Cursor::new(b"bad")))
+				.put_if_absent(ONE, digest, 3, Box::pin(std::io::Cursor::new(b"bad")))
 				.await
 				.is_err()
 		);
-		assert!(!store.exists("one", digest).await.unwrap());
+		assert!(!store.exists(ONE, digest).await.unwrap());
 		assert_eq!(
 			store
-				.put_if_absent("one", digest, 3, Box::pin(std::io::Cursor::new(b"abc")))
+				.put_if_absent(ONE, digest, 3, Box::pin(std::io::Cursor::new(b"abc")))
 				.await
 				.unwrap(),
 			PutResult::Inserted
 		);
-		assert!(!store.exists("two", digest).await.unwrap());
-		let mut reader = store.get("one", digest, Some(1..3)).await.unwrap().unwrap();
+		assert!(!store.exists(TWO, digest).await.unwrap());
+		let mut reader = store.get(ONE, digest, Some(1..3)).await.unwrap().unwrap();
 		let mut data = Vec::new();
 		reader.read_to_end(&mut data).await.unwrap();
 		assert_eq!(data, b"bc");
-		store.delete("one", digest).await.unwrap();
-		assert!(!store.exists("one", digest).await.unwrap());
+		store.delete(ONE, digest).await.unwrap();
+		assert!(!store.exists(ONE, digest).await.unwrap());
 	}
 
 	#[tokio::test]
-	async fn tenant_purge_removes_generation_keys_and_staged_streams() {
+	async fn workspace_purge_removes_generation_keys_and_staged_streams() {
 		use crate::{OutsideTx, ports::blob_store::FencedBlobs as _};
 		let store = MemoryBlobStore::default();
 		let digest: Digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -355,11 +358,11 @@ mod tests {
 		OutsideTx::with_owner(OutsideTx::with_root(
 			|_| {},
 			async |outside: &mut OutsideTx| {
-				for tenant in ["one", "two"] {
+				for workspace_id in [ONE, TWO] {
 					store
 						.put_generation(
 							outside,
-							tenant,
+							workspace_id,
 							digest,
 							3,
 							StorageGeneration::new(7).unwrap(),
@@ -367,18 +370,21 @@ mod tests {
 						)
 						.await
 						.unwrap();
-					// Left staged on purpose: deleting the Tenant removes it.
-					let _ = store.stage_stream(outside, tenant, input()).await.unwrap();
+					// Left staged on purpose: deleting the Workspace removes it.
+					let _ = store
+						.stage_stream(outside, workspace_id, input())
+						.await
+						.unwrap();
 				}
 			},
 		))
 		.await;
 		assert_eq!(store.staged_count(), 2);
 
-		store.delete_tenant("one").await.unwrap();
-		assert!(store.generations("one", digest).is_empty());
+		store.delete_workspace(ONE).await.unwrap();
+		assert!(store.generations(ONE, digest).is_empty());
 		assert_eq!(
-			store.generations("two", digest),
+			store.generations(TWO, digest),
 			vec![StorageGeneration::new(7).unwrap()]
 		);
 		assert_eq!(store.staged_count(), 1);

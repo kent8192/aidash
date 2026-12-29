@@ -1,253 +1,193 @@
 use super::*;
-use aidash_domain::registry::bindings::memory_defaults;
-use async_trait::async_trait;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use uuid::Uuid;
+use crate::{test_support::participants, workspaces::Settings};
+use aidash_domain::{
+	budgets::{NewReservation, Purpose, Reserved},
+	memory::dreaming::ReadNote,
+	task::Leave,
+};
+use chrono::Duration;
+use serde_json::json;
 
-fn policy() -> Policy {
-	let model = EntityRef {
-		id: "fixture".into(),
-		version: "1.0.0".into(),
-	};
-	Policy {
-		extraction: RoleModel::Entry(model.clone()),
-		derivation: RoleModel::Entry(model.clone()),
-		reflection: RoleModel::Entry(model.clone()),
-		embedding: Some(model.clone()),
-		reranker: model.clone(),
-		tokenizer: model,
-		semantic_link_min_similarity_millionths: 700_000,
-		decay: None,
-		diversity_lambda_millionths: None,
-		retention: Retention {
-			unit_max_age_days: None,
-			candidate_days: 7,
-			history_days: 30,
-			history_versions: 16,
-			model_result_days: 7,
-			backup_days: 7,
-			purge_after_seconds: 60,
-			purge_batch: 32,
-			max_unit_records: 128,
-			max_model_operations: 1024,
-		},
-		prices: Prices {
-			extraction: Rate {
-				input_per_million: 0,
-				output_per_million: 0,
-			},
-			derivation: Rate {
-				input_per_million: 0,
-				output_per_million: 0,
-			},
-			reflection: Rate {
-				input_per_million: 0,
-				output_per_million: 0,
-			},
-			embedding: Rate {
-				input_per_million: 0,
-				output_per_million: 0,
-			},
-			reranker: Rate {
-				input_per_million: 0,
-				output_per_million: 0,
-			},
-		},
-		bounds: Bounds {
-			max_unit_bytes: 1024,
-			max_input_bytes: 4096,
-			max_units: 32,
-			max_candidates: 8,
-			max_entities: 4,
-			max_evidence: 8,
-			max_links: 4,
-			max_graph_hops: 2,
-			max_graph_visits: 8,
-			max_results: 4,
-			max_context_tokens: 4096,
-			max_model_calls: 4,
-			max_retries: 2,
-			max_call_seconds: 30,
-		},
-		learn_from_runs: true,
-		maintain_observations: false,
-		refresh_mental_models: false,
-		thread_index_embedding: false,
+fn content(text: &str) -> NoteContent {
+	NoteContent {
+		title: "Suggestion".into(),
+		body: text.into(),
+		tags: Default::default(),
 	}
 }
 
-/// Runs one learning call. `authorized` and `causal` select the case; the
-/// second value counts the model calls.
-async fn learn(
-	provider: &str,
-	source: Evidence,
-	authorized: bool,
-	causal: bool,
-) -> (Result<Learned>, usize) {
-	struct Sources(bool);
-	#[async_trait]
-	impl LearningSources for Sources {
-		async fn authorize(
-			&mut self,
-			_: &mut crate::OutsideTx,
-			_: &Bank,
-			_: &EntityRef,
-			_: &Evidence,
-		) -> Result<()> {
-			if self.0 {
-				Ok(())
-			} else {
-				Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::PolicyDenied,
-				))
-			}
-		}
-	}
-	struct Models {
-		causal: bool,
-		calls: AtomicUsize,
-	}
-	#[async_trait]
-	impl MemoryModels for Models {
-		async fn extract(
-			&self,
-			_: &mut crate::OutsideTx,
-			_: &EntityRef,
-			_: &str,
-			_: &[Evidence],
-			mode: extraction::Mode,
-			_: &Bounds,
-			hints: &[aidash_domain::memory::dreaming::TopicHint],
-			_: Allowance,
-		) -> Result<Produced<extraction::Extraction>> {
-			assert!(matches!(mode, extraction::Mode::VersionedSource));
-			assert!(hints.is_empty());
-			self.calls.fetch_add(1, Ordering::SeqCst);
-			let fact = |text: &str, evidence| extraction::ExtractedFact {
-				text: text.into(),
-				kind: extraction::ExtractedKind::World,
-				learning: Learning::Fact,
-				occurred: None,
-				entities: vec![],
-				evidence,
-			};
-			Ok(Produced {
-				output: extraction::Extraction {
-					facts: vec![
-						fact("Alice works in Tokyo / 東京", vec![0]),
-						fact("Bob works in Osaka / 大阪", vec![0]),
-						fact("cites evidence that was not supplied", vec![9]),
-					],
-					causal: if self.causal {
-						vec![extraction::CausalRelation {
-							cause: 0,
-							effect: 1,
-							weight: 0.5,
-						}]
-					} else {
-						vec![]
-					},
-					topic_slug: Some("people".into()),
-					title: Some("People".into()),
-					summary: None,
-				},
-				usage: Usage {
-					tokens: 1,
-					cost_micros: 0,
-				},
-			})
-		}
-	}
-	let provider = EntityRef {
-		id: provider.into(),
-		version: memory_defaults::VERSION.into(),
-	};
-	let bank = Bank {
-		home: "home".into(),
-		tenant: "tenant".into(),
-		thread: Uuid::from_u128(100),
-		participant: Some(Uuid::from_u128(101)),
-	};
-	let policy = policy();
-	let models = Models {
-		causal,
-		calls: AtomicUsize::new(0),
-	};
-	let learned = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Engine {
-				provider: &provider,
-				policy: &policy,
-				models: &models,
-			}
-			.learn(
-				outside,
-				&mut Sources(authorized),
-				&bank,
-				&source,
-				"Alice and Bob",
-				&[],
-			)
-			.await
-		},
-	))
-	.await;
-	(learned, models.calls.into_inner())
-}
-
-fn versioned() -> Evidence {
-	Evidence::Message {
-		id: Uuid::from_u128(1),
-		revision: 1,
-		digest: "digest".into(),
-	}
-}
-
-#[tokio::test]
-async fn learning_keeps_admissible_facts_and_counts_the_dropped_ones() {
-	let (learned, calls) = learn(memory_defaults::MEMORY_ID, versioned(), true, false).await;
-	let learned = learned.unwrap();
-	assert_eq!(calls, 1);
-	assert_eq!(learned.dropped, 1);
+#[test]
+fn dreaming_defers_then_bills_only_the_workspace_and_saves_only_supplied_facts() {
+	let now = DateTime::UNIX_EPOCH;
+	let (mut state, runs) = participants(1, now);
+	let owner = state.workspace.owner_identity_id;
+	let task = runs[0].task_id;
+	let agent = state.tasks[&task].agents[0].clone();
+	state.stop_task(task, owner, now).unwrap();
+	let outcome = state.tasks[&task].outcome().unwrap();
 	assert_eq!(
-		learned
-			.facts
-			.iter()
-			.map(|fact| fact.text.as_str())
-			.collect::<Vec<_>>(),
-		["Alice works in Tokyo / 東京", "Bob works in Osaka / 大阪"]
+		state
+			.start_dreaming(task, agent.clone(), true, 8, now)
+			.unwrap(),
+		Dreaming::DisabledOrOpen
+	);
+	state
+		.change_settings(
+			owner,
+			Settings {
+				monthly_budget_nanocredits: Some(Some(7)),
+				dreaming_enabled: Some(true),
+				..Default::default()
+			},
+			now,
+		)
+		.unwrap();
+	assert_eq!(
+		state
+			.start_dreaming(task, agent.clone(), true, 8, now)
+			.unwrap(),
+		Dreaming::Deferred(Deferral::Budget)
+	);
+	assert_eq!(
+		state
+			.start_dreaming(task, agent.clone(), false, 7, now)
+			.unwrap(),
+		Dreaming::Deferred(Deferral::Model)
+	);
+	assert!(state.reservations.is_empty());
+	let Dreaming::Started(run) = state
+		.start_dreaming(task, agent.clone(), true, 7, now)
+		.unwrap()
+	else {
+		panic!("Dreaming expected")
+	};
+	assert_eq!(
+		state.start_dreaming(task, agent, true, 7, now).unwrap(),
+		Dreaming::AlreadyScheduled(run)
+	);
+	let auth = state
+		.acquire(task, run, "learner", Duration::minutes(1), now)
+		.unwrap();
+	let (sources, _): (Vec<_>, Vec<_>) = state
+		.dreaming_inputs(auth, now)
+		.unwrap()
+		.into_iter()
+		.unzip();
+	let attempt_id = Uuid::new_v4().into();
+	let new = NewReservation {
+		attempt_id,
+		authority: auth,
+		purpose: Purpose::Dreaming,
+		request_digest: "0".repeat(64),
+		estimate_nanocredits: 7,
+	};
+	assert!(matches!(
+		state.reserve(new, now).unwrap(),
+		Reserved::Fresh(_)
+	));
+	assert_eq!(state.allowance(now).reserved_nanocredits, 7);
+	assert!(state.settle(attempt_id, 4, now).unwrap());
+	assert_eq!(
+		state
+			.task_allowance(&state.tasks[&task].task)
+			.spent_nanocredits,
+		0
+	);
+	assert_eq!(state.allowance(now).spent_nanocredits, 4);
+	let extracted: Extraction = serde_json::from_value(json!({"facts":[
+		{"title":"Tools","text":"Compare pages","kind":"experience","learning":"procedure","source":0},
+		{"title":"Unbound","text":"Skip","kind":"world","learning":"fact","source":99}
+	]}))
+	.unwrap();
+	let ids = state
+		.save_extraction(auth, &sources, extracted.clone(), now)
+		.unwrap();
+	assert_eq!(ids.len(), 1);
+	assert_eq!(
+		state.memory[&ids[0]].source,
+		Some(SourceItem::of_task(task))
+	);
+	state.delete_note(owner, ids[0], 1, now).unwrap();
+	assert!(
+		state
+			.save_extraction(auth, &sources, extracted, now)
+			.unwrap()
+			.is_empty()
 	);
 	assert!(
-		learned
-			.facts
-			.iter()
-			.all(|fact| fact.evidence == [versioned()])
+		state
+			.memory_lookup(Principal::Person(owner), &Lookup::default(), now)
+			.unwrap()
+			.notes
+			.is_empty()
 	);
-	assert_eq!(learned.topic_slug.as_deref(), Some("people"));
+	state.leave(auth, Leave::Done, now).unwrap();
+	assert_eq!(state.tasks[&task].outcome(), Some(outcome));
+	assert!(
+		state
+			.memory_lookup(Principal::Run(auth), &Lookup::default(), now)
+			.is_err()
+	);
 }
 
-#[tokio::test]
-async fn learning_refuses_unauthorized_input_before_the_model_call() {
-	let run = Evidence::Run {
-		id: Uuid::from_u128(1),
-		revision: 1,
-		digest: "digest".into(),
+#[test]
+fn concurrent_edits_and_distinct_sources_are_fenced_at_synthesis() {
+	let now = DateTime::UNIX_EPOCH;
+	let (mut state, runs) = participants(1, now);
+	let owner = state.workspace.owner_identity_id;
+	let source = runs[0].task_id;
+	let agent = state.tasks[&source].agents[0].clone();
+	let one = state
+		.create_note(Principal::Run(runs[0]), content("first"), None, now)
+		.unwrap();
+	let two = state
+		.create_note(Principal::Run(runs[0]), content("second"), None, now)
+		.unwrap();
+	let manual = state
+		.create_note(Principal::Person(owner), content("independent"), None, now)
+		.unwrap();
+	state.stop_task(source, owner, now).unwrap();
+	state
+		.change_settings(
+			owner,
+			Settings {
+				dreaming_enabled: Some(true),
+				..Default::default()
+			},
+			now,
+		)
+		.unwrap();
+	let Dreaming::Started(run) = state.start_dreaming(source, agent, true, 1, now).unwrap() else {
+		panic!("Dreaming expected")
 	};
-	for (provider, source, authorized) in [
-		(memory_defaults::MEMORY_ID, versioned(), false),
-		("another/provider", versioned(), true),
-		(memory_defaults::MEMORY_ID, run, true),
-	] {
-		let (learned, calls) = learn(provider, source, authorized, false).await;
-		assert!(matches!(learned, Err(Error::ForbiddenBecause(_))));
-		assert_eq!(calls, 0);
-	}
-}
-
-#[tokio::test]
-async fn learning_refuses_causal_links_between_unadmitted_facts() {
-	let (learned, calls) = learn(memory_defaults::MEMORY_ID, versioned(), true, true).await;
-	assert!(matches!(learned, Err(Error::Invalid(_))));
-	assert_eq!(calls, 1);
+	let auth = state
+		.acquire(source, run, "worker", Duration::minutes(1), now)
+		.unwrap();
+	let combine = |other, revision| Combination {
+		read: vec![
+			ReadNote { id: one, revision },
+			ReadNote {
+				id: other,
+				revision: 1,
+			},
+		],
+		content: content("merged"),
+	};
+	assert!(state.combine_notes(auth, combine(manual, 1), now).is_err());
+	let cached = state
+		.memory_lookup(Principal::Run(auth), &Lookup::default(), now)
+		.unwrap();
+	state
+		.edit_note(owner, one, 1, content("corrected"), now)
+		.unwrap();
+	assert!(state.combine_notes(auth, combine(two, 1), now).is_err());
+	state.delete_note(owner, two, 1, now).unwrap();
+	assert!(state.combine_notes(auth, combine(two, 2), now).is_err());
+	let current = state
+		.recheck_lookup(Principal::Run(auth), cached, now)
+		.unwrap();
+	assert_eq!(current.notes.len(), 1);
+	assert_eq!(current.notes[0].id, manual);
+	assert_eq!(state.memory[&one].content.body, "corrected");
+	assert!(state.memory[&two].deleted_at.is_some());
 }

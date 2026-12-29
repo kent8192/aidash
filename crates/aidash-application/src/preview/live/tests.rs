@@ -6,52 +6,70 @@ use std::collections::BTreeMap;
 struct Fake {
 	domain: Option<String>,
 	ceilings: Limits,
-	tenant: Option<Limits>,
-	current: Option<LivePreview>,
+	workspace: Option<Limits>,
+	current: Option<Uuid>,
+	run: Option<RunAuthority>,
+	pinned: BTreeMap<Uuid, RunAuthority>,
 	rows: BTreeMap<Uuid, LivePreview>,
 }
 
 impl Fake {
 	fn new() -> Self {
-		Self {
+		let mut scope = Self {
 			domain: Some("aidashusercontent.app".into()),
 			ceilings: Limits::default(),
 			..Self::default()
-		}
+		};
+		scope.run = Some(RunAuthority {
+			workspace_id: scope.workspace_id(),
+			run_id: Uuid::new_v4().into(),
+			task_id: Uuid::new_v4().into(),
+			generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),
+		});
+		scope
 	}
 }
 
 #[async_trait]
 impl Scope for Fake {
+	fn workspace_id(&self) -> WorkspaceId {
+		Uuid::from_u128(1).into()
+	}
 	fn domain(&self) -> Option<&str> {
 		self.domain.as_deref()
 	}
 	fn ceilings(&self) -> Limits {
 		self.ceilings.clone()
 	}
-	async fn tenant_limits(&mut self, _tenant: &str) -> Result<Option<Limits>> {
-		Ok(self.tenant.clone())
+	async fn workspace_limits(&mut self, _workspace: WorkspaceId) -> Result<Option<Limits>> {
+		Ok(self.workspace.clone())
 	}
-	async fn run(&mut self) -> Result<RunFacts> {
-		Ok(RunFacts {
-			id: Uuid::now_v7(),
-			tenant: "acme".into(),
-		})
+	async fn run(&mut self) -> Result<RunAuthority> {
+		self.run.ok_or(Error::Unauthorized)
 	}
-	async fn current(&mut self, _run: Uuid) -> Result<Option<LivePreview>> {
-		Ok(self.current.clone())
+	async fn current(&mut self, _run: RunId) -> Result<Option<LivePreview>> {
+		Ok(self.current.and_then(|id| self.rows.get(&id).cloned()))
 	}
 	async fn by_id(&mut self, id: Uuid) -> Result<Option<LivePreview>> {
 		Ok(self.rows.get(&id).cloned())
 	}
-	async fn insert(&mut self, preview: &LivePreview) -> Result<()> {
+	async fn insert(&mut self, preview: &LivePreview, authority: &RunAuthority) -> Result<()> {
+		if self.run.as_ref() != Some(authority) {
+			return Err(Error::Unauthorized);
+		}
+		self.pinned.insert(preview.id, *authority);
 		self.rows.insert(preview.id, preview.clone());
-		self.current = Some(preview.clone());
+		self.current = Some(preview.id);
 		Ok(())
+	}
+	async fn authorized(&mut self, id: Uuid) -> Result<bool> {
+		Ok(self
+			.pinned
+			.get(&id)
+			.is_some_and(|authority| Some(authority) == self.run.as_ref()))
 	}
 	async fn save(&mut self, preview: &LivePreview) -> Result<()> {
 		self.rows.insert(preview.id, preview.clone());
-		self.current = Some(preview.clone());
 		Ok(())
 	}
 	async fn unsettled(&mut self) -> Result<Vec<LivePreview>> {
@@ -62,6 +80,46 @@ impl Scope for Fake {
 			.cloned()
 			.collect())
 	}
+}
+
+#[tokio::test]
+async fn replacing_a_start_and_losing_the_lease_end_access_even_on_an_idle_socket() {
+	let mut scope = Fake::new();
+	let first = start(&mut scope, &request("server", 3000)).await.unwrap();
+	let next = start(&mut scope, &request("server", 3001)).await.unwrap();
+	let now = Utc::now();
+	let old = serving(&mut scope, first, "10.0.0.2", "", now)
+		.await
+		.unwrap();
+	assert_eq!(old.status.stop_reason, Some(StopReason::Replaced));
+	let id = next.id;
+	serving(&mut scope, next, "10.0.0.3", "", now)
+		.await
+		.unwrap();
+	let later = now + chrono::Duration::seconds(1);
+	let response = admit_request(&mut scope, id, false, later)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(response.last_request_at, now);
+	let response = admit_request(&mut scope, id, true, later)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(response.last_request_at, later);
+	let run = scope.run.as_mut().unwrap();
+	run.generation = run.generation.next().unwrap();
+	assert!(
+		admit_request(&mut scope, id, false, later)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert_eq!(
+		scope.rows[&id].stop_reason(),
+		Some(StopReason::RunAuthorityRevoked)
+	);
+	assert_eq!(sweep(&mut scope, later).await.unwrap().terminate.len(), 2);
 }
 
 fn request(command: &str, port: u16) -> Start {
@@ -86,9 +144,9 @@ async fn a_deployment_without_a_preview_domain_starts_nothing() {
 }
 
 #[tokio::test]
-async fn a_tenant_lowers_the_limits_and_a_start_uses_them() {
+async fn a_workspace_lowers_the_limits_and_a_start_uses_them() {
 	let mut scope = Fake::new();
-	scope.tenant = Some(Limits::new(300, 1800).unwrap());
+	scope.workspace = Some(Limits::new(300, 1800).unwrap());
 	let preview = start(&mut scope, &request("python3 -m http.server 3000", 3000))
 		.await
 		.unwrap();
@@ -183,4 +241,25 @@ async fn stopping_is_idempotent_and_keeps_the_first_reason() {
 		.await
 		.unwrap();
 	assert_eq!(again.stop_reason(), Some(StopReason::RunCancelled));
+}
+
+#[tokio::test]
+async fn a_late_start_reply_leaves_the_stopped_process_to_be_reaped() {
+	let mut scope = Fake::new();
+	let preview = start(&mut scope, &request("server", 3000)).await.unwrap();
+	stop(&mut scope, preview.id, StopReason::RunAuthorityRevoked)
+		.await
+		.unwrap();
+	settled(&mut scope, preview.id).await.unwrap();
+	let reply = serving(&mut scope, preview, "10.0.0.7", "", Utc::now())
+		.await
+		.unwrap();
+	assert_eq!(
+		reply.status.stop_reason,
+		Some(StopReason::RunAuthorityRevoked)
+	);
+	assert_eq!(
+		sweep(&mut scope, Utc::now()).await.unwrap().terminate.len(),
+		1
+	);
 }

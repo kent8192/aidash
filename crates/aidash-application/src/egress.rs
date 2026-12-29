@@ -1,15 +1,38 @@
 //! Ports for the internal streaming gateway; authority and counters stay durable.
-use crate::{Result, tenant_secrets::SecretRoute};
-use aidash_domain::ForbiddenReason;
-use aidash_domain::egress::ExternalService;
+use crate::{Error, Result, workspace_secrets::SecretRoute};
+use aidash_domain::{
+	ExecutionGeneration, ForbiddenReason, RunAuthority, RunPhase, TaskRun,
+	egress::{EgressGrant, ExternalService, ScopeId},
+	external_operations::DispatchPermit,
+};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use secrecy::SecretString;
 use std::sync::Arc;
 use uuid::Uuid;
 
+mod live;
+pub use live::Transfer;
+
+/// Apply the same transition as the task_runs_revoke_egress trigger when
+/// saving a Run. Preserve revocation timestamps across replays. In particular
+/// the new worker cannot carry forward the old worker's open connections.
+pub fn revoke_stale(grants: &mut [EgressGrant], run: &TaskRun, now: DateTime<Utc>) {
+	for grant in grants {
+		if grant.workspace_id == run.workspace_id
+			&& grant.run_id == run.id
+			&& (grant.execution_generation != run.execution_generation
+				|| run.phase != RunPhase::Running)
+		{
+			grant.revoked_at.get_or_insert(now);
+		}
+	}
+}
+
 /// One admitted request from a Scratch Space to an External service.
 pub struct Admission {
+	/// Spend the single-use permit by sending its own arguments.
+	pub permit: DispatchPermit,
 	pub destination: aidash_domain::keyless::Destination,
 	pub request: Uuid,
 	pub service: String,
@@ -19,7 +42,7 @@ pub struct Admission {
 	/// The value a self-hosted gateway attaches itself. A brokered request
 	/// never carries it (ADR 0095).
 	pub credential: Option<SecretString>,
-	/// Where a request for a secret-bearing External service goes when a Tenant
+	/// Where a request for a secret-bearing External service goes when a Workspace
 	/// Secret broker is configured. The broker attaches the value.
 	pub route: Option<SecretRoute>,
 	pub meter: Arc<dyn Meter>,
@@ -42,51 +65,6 @@ pub enum ExternalAdmission {
 	Refused(ServiceRefusal),
 }
 
-/// One admitted request from an Execution Pod (or App Pod) to the App API
-/// (`http://api.aidash.internal/...`) through the Egress gateway (#1657).
-#[derive(Clone, PartialEq, Eq)]
-pub struct AppApiAdmission {
-	pub tenant: String,
-	pub node: String,
-	pub run_id: Option<Uuid>,
-	pub operation_id: Option<Uuid>,
-	pub tool: Option<aidash_domain::registry::EntityRef>,
-	pub declared_effects: aidash_domain::app_api::DeclaredEffects,
-	pub bearer_token: String,
-	pub expires_at: DateTime<Utc>,
-}
-
-impl std::fmt::Debug for AppApiAdmission {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("AppApiAdmission")
-			.field("tenant", &self.tenant)
-			.field("node", &self.node)
-			.field("run_id", &self.run_id)
-			.field("operation_id", &self.operation_id)
-			.field("tool", &self.tool)
-			.field("declared_effects", &self.declared_effects)
-			.field("bearer_token", &"<redacted>")
-			.field("expires_at", &self.expires_at)
-			.finish()
-	}
-}
-
-/// One admitted request from an External Agent Pod to the Anthropic API gateway.
-pub struct ExternalAgentGatewayAdmission {
-	pub operation_id: Uuid,
-	pub tenant: String,
-	pub destination: aidash_domain::keyless::Destination,
-	/// When the gateway request must have finished.
-	pub expires_at: DateTime<Utc>,
-	/// The secret value a self-hosted or test gateway attaches itself. A brokered
-	/// request never carries it (ADR 0095).
-	pub credential: Option<SecretString>,
-	/// How `credential` is attached when calling upstream directly.
-	pub attach: aidash_capability::tenant_secret::Attach,
-	/// Where a brokered request goes (`<broker>/v1/forward`) with a fresh `< 60s` JWT.
-	pub route: Option<SecretRoute>,
-}
-
 /// A debit committed its bytes and decided that the stream must stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DebitRefusal {
@@ -104,7 +82,6 @@ pub enum DebitRefusal {
 impl DebitRefusal {
 	/// A store failure is not a decision: the caller must retry its bytes.
 	pub fn of(error: &crate::Error) -> Option<Self> {
-		use crate::Error;
 		match error {
 			Error::Conflict(code) if code == aidash_domain::egress::LIMIT_EXCEEDED => {
 				Some(Self::Limit)
@@ -116,15 +93,13 @@ impl DebitRefusal {
 				Some(Self::Inactive)
 			}
 			Error::Refused(code) if code == "egress_budget_exhausted" => Some(Self::ScopeBudget),
-			Error::ForbiddenBecause(_) | Error::Unauthorized | Error::AuthorityRefused(_) => {
-				Some(Self::Forbidden)
-			}
+			Error::ForbiddenBecause(_) | Error::Unauthorized => Some(Self::Forbidden),
 			_ => None,
 		}
 	}
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Direction {
 	Sent,
 	Received,
@@ -152,9 +127,7 @@ pub struct RequestTimes {
 #[async_trait]
 pub trait Meter: Send + Sync {
 	/// Recheck authority even when no body bytes are flowing.
-	async fn check_active(&self) -> Result<()> {
-		Ok(())
-	}
+	async fn check_active(&self) -> Result<()>;
 	/// Atomically adds body bytes the gateway has streamed, in batches, to the
 	/// request record. The bytes are always committed, even past a limit.
 	/// Afterwards the call reports why the stream must stop, for example
@@ -207,12 +180,12 @@ impl Default for TunnelLimits {
 /// Settings resolved from a revocable Execution Pod proxy credential.
 #[derive(Clone, Debug)]
 pub struct ScopeSettings {
-	/// Run associated with a process credential; preparation has no Run.
-	pub run_id: Option<Uuid>,
+	/// Immutable credential generation. Accounting stays with the same Run across takeovers.
+	pub execution_generation: ExecutionGeneration,
 	/// The only External services this credential may use: a Script tool's
 	/// declared ones (#1657). `None` leaves the Scratch Space's own set.
 	pub services: Option<std::collections::BTreeSet<String>>,
-	pub id: aidash_domain::egress::ScopeId,
+	pub id: ScopeId,
 	pub allowed_hosts: aidash_domain::egress::AllowedHosts,
 	pub budget: aidash_domain::egress::DailyBudget,
 	pub anomaly: aidash_domain::egress::AnomalyRule,
@@ -221,6 +194,26 @@ pub struct ScopeSettings {
 }
 
 impl ScopeSettings {
+	/// Check the original credential against the live grant and Run. Never
+	/// replace the credential's generation with the latest one on a retry.
+	pub fn check_grant(
+		&self,
+		grant: &EgressGrant,
+		run: &TaskRun,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		let authority = RunAuthority {
+			workspace_id: self.id.workspace_id,
+			run_id: self.id.run_id,
+			task_id: run.task_id,
+			generation: self.execution_generation,
+		};
+		grant
+			.admit(run, &authority, now)
+			.map_err(|_| Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))?;
+		Ok(())
+	}
+
 	/// Whether this credential may ask for `service` at all.
 	pub fn permits_service(&self, service: &str) -> bool {
 		self.services
@@ -232,12 +225,12 @@ impl ScopeSettings {
 /// Metadata for a completed connection; URL paths and bodies are never recorded.
 #[derive(Clone, Debug)]
 pub struct ConnectionRecord {
-	pub run_id: Option<Uuid>,
+	pub execution_generation: ExecutionGeneration,
 	pub admission_ms: Option<u64>,
 	pub settle_ms: Option<u64>,
 	/// Stable identity permits retries and updates to the same live record.
 	pub id: Uuid,
-	pub scope: aidash_domain::egress::ScopeId,
+	pub scope: ScopeId,
 	pub host: String,
 	pub port: u16,
 	pub sent_bytes: u64,
@@ -250,32 +243,22 @@ pub struct ConnectionRecord {
 	pub wait_ms: Option<u64>,
 }
 
-/// Supplies live Scratch Space authority to the durable egress adapter.
-/// Implementations verify credential authenticity, expiry and revocation, bind
-/// it to the Tenant and Node, compare opaque credentials using `credentials_match`
-/// (or a constant-time cryptographic verification), and reload the active Space and current Tenant
-/// policy for an already authenticated scope. Host settings must be narrowed
-/// by the current Tenant allowlist and the operator's Offering decision.
+/// Authenticate opaque credentials using [`credentials_match`] or a signature.
+/// Re-read the original generation's grant, the Run and Workspace policy on
+/// every check, including for an idle stream. A credential never upgrades
+/// to the replacement worker's access.
 #[async_trait]
 pub trait ScopeAuthority: Send + Sync {
 	async fn authenticate(&self, credential: &str) -> Result<ScopeSettings>;
-	async fn current(&self, scope: &aidash_domain::egress::ScopeId) -> Result<ScopeSettings>;
-	/// Admits one request from an authenticated scope to an External service
-	/// made available to its Scratch Space, attaching its Tenant Secret. The
-	/// returned meter records request metadata and bytes, and its
-	/// `check_active` rechecks that the service is still on the Scratch Space
-	/// and still approved; scope budgets are charged by the durable adapter,
-	/// not by the authority's meter. A scope without a Run is refused. So is a
-	/// scope whose daily allowance or the service's own daily share is spent
-	/// (`Refused("egress_budget_exhausted")`), before any secret is attached or
-	/// request record written, so that a refused request leaves no record.
+	async fn current(&self, scope: &ScopeSettings) -> Result<ScopeSettings>;
+	/// Call [`Transfer::admit`] before attaching any secret.
+	/// The meter must interrupt open responses on revocation of either
+	/// the grant or the Connection, and settle bytes already forwarded.
 	async fn admit_external(
 		&self,
 		scope: &ScopeSettings,
 		service: &str,
-		method: &str,
-		path: &str,
-		query_digest: &str,
+		permit: DispatchPermit,
 	) -> Result<ExternalAdmission>;
 }
 
@@ -294,9 +277,7 @@ pub trait EgressScopes: Send + Sync {
 		&self,
 		credential: &str,
 		service: &str,
-		method: &str,
-		path: &str,
-		query_digest: &str,
+		permit: DispatchPermit,
 	) -> Result<ExternalAdmission>;
 	/// Refuses a new connection once the scope's daily budget is spent. It reads
 	/// and writes nothing else. The gateway records a connection after admission.
@@ -318,14 +299,12 @@ pub trait EgressScopes: Send + Sync {
 	/// cumulative report can be retried without charging for those bytes again.
 	async fn report_forwarded(
 		&self,
-		_scope: &ScopeSettings,
-		_connection: Uuid,
-		_direction: Direction,
-		_cumulative: u64,
-		_day: chrono::NaiveDate,
-	) -> Result<()> {
-		Ok(())
-	}
+		scope: &ScopeSettings,
+		connection: Uuid,
+		direction: Direction,
+		cumulative: u64,
+		day: chrono::NaiveDate,
+	) -> Result<()>;
 	async fn refund(
 		&self,
 		scope: &ScopeSettings,
@@ -340,56 +319,15 @@ pub trait EgressScopes: Send + Sync {
 	async fn record_refusals(&self, tallies: Vec<RefusalTally>) -> Result<()>;
 	/// Tells the operator that a scope allowed to reach any host reached more
 	/// distinct hosts in a minute than its anomaly rule expects. Nothing stops.
-	async fn notify_many_hosts(
-		&self,
-		scope: &aidash_domain::egress::ScopeId,
-		hosts: usize,
-	) -> Result<()>;
-	/// Admit one request from an External Agent Pod on `/v3/external-agent-gateway/{operation_id}`.
-	/// Implementations verify the HMAC gateway token, confirm `operation_id` is an active
-	/// (`running`) `external_agent_delegate` operation, and mint a fresh Tenant Secret route.
-	async fn admit_external_agent_gateway(
-		&self,
-		_operation_id: Uuid,
-		_token: &str,
-		_method: &str,
-		_path: &str,
-	) -> Result<ExternalAgentGatewayAdmission> {
-		Err(crate::Error::ForbiddenBecause(ForbiddenReason::NotGranted))
-	}
-	/// Recheck whether the `external_agent_delegate` operation is still active during a stream.
-	async fn external_agent_gateway_active(
-		&self,
-		_operation_id: Uuid,
-		_tenant: &str,
-	) -> Result<()> {
-		Ok(())
-	}
-	/// Admit one request from a Pod command to `http://api.aidash.internal/...` (#1657).
-	async fn admit_app_api(
-		&self,
-		_credential: &str,
-		_method: &str,
-		_path: &str,
-	) -> Result<AppApiAdmission> {
-		Err(crate::Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied,
-		))
-	}
-	/// Recheck during a stream whether the command behind `credential` may
-	/// still call the App API.
-	async fn app_api_active(&self, _credential: &str) -> Result<()> {
-		Err(crate::Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied,
-		))
-	}
+	async fn notify_many_hosts(&self, scope: &ScopeId, hosts: usize) -> Result<()>;
 }
 
 /// How many connections of one scope to one host ended for one reason, before
 /// they held a Host connection limit, within one minute (#845).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefusalTally {
-	pub scope: aidash_domain::egress::ScopeId,
+	pub execution_generation: ExecutionGeneration,
+	pub scope: ScopeId,
 	/// The start of the minute the connections ended in.
 	pub minute: chrono::DateTime<chrono::Utc>,
 	/// Empty for the hosts beyond a minute's cap, counted together.

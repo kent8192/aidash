@@ -1,18 +1,11 @@
-//! Tenant-isolated, immutable content-addressed blob storage.
+//! Workspace-isolated, immutable content-addressed blob storage.
 //!
-//! Two families of operations share one trait (ADR 0255 §1a, §1d):
-//!
-//! - The digest-only methods (`put_if_absent`, `get`, `exists`, `delete`,
-//!   `put_stream`, `delete_tenant`) keep their callers compiling until the
-//!   final `OutsideTx` enforcement (#2015 PR 8). Reads answer from any stored
-//!   generation, because the bytes of a digest are the same in each. Writes go
-//!   to the one fixed [`StorageGeneration::UNFENCED`]; only fixtures use them.
-//! - The generation-scoped primitives (`*_at`) take an [`OutsideIo`] proof
-//!   that only [`FencedBlobs`] can mint from a lent `&mut OutsideTx`, so new
-//!   code cannot reach them while it holds a database transaction.
+//! Scope every key to a Workspace. Digest-only reads can select any stored
+//! generation of that digest. For publication and collection, use the exact
+//! generation and an [`OutsideIo`] loan from [`FencedBlobs`] (ADR 0255).
 use std::{marker::PhantomData, ops::Range, pin::Pin};
 
-use aidash_domain::capabilities::Digest;
+use aidash_domain::{WorkspaceId, capabilities::Digest};
 use async_trait::async_trait;
 use tokio::io::AsyncRead;
 
@@ -102,12 +95,12 @@ impl<'a> OutsideIo<'a> {
 ///
 /// The final key is not exposed until [`FencedBlobs::publish_staged`] copies
 /// it to a generation-scoped key; [`FencedBlobs::abort_staged`] removes it
-/// otherwise. A store keeps temporary objects under the Tenant's temporary
-/// namespace, which `delete_tenant` and lifecycle cleanup sweep.
+/// otherwise. A store keeps temporary objects under the Workspace's temporary
+/// namespace, which `delete_workspace` and lifecycle cleanup sweep.
 #[derive(Debug)]
 #[must_use = "publish or abort a staged blob so its temporary object is removed"]
 pub struct StagedBlob {
-	tenant: String,
+	workspace_id: WorkspaceId,
 	handle: String,
 	digest: Digest,
 	size: u64,
@@ -117,13 +110,13 @@ impl StagedBlob {
 	/// A store records what it staged inside a lent operation.
 	pub fn new(
 		_io: OutsideIo<'_>,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		handle: String,
 		digest: Digest,
 		size: u64,
 	) -> Self {
 		Self {
-			tenant: tenant.to_owned(),
+			workspace_id,
 			handle,
 			digest,
 			size,
@@ -133,17 +126,22 @@ impl StagedBlob {
 	/// A staged blob that no store produced, to test how a store refuses a
 	/// forged or foreign handle.
 	#[cfg(any(test, feature = "test-support"))]
-	pub fn new_for_test(tenant: &str, handle: String, digest: Digest, size: u64) -> Self {
+	pub fn new_for_test(
+		workspace_id: WorkspaceId,
+		handle: String,
+		digest: Digest,
+		size: u64,
+	) -> Self {
 		Self {
-			tenant: tenant.to_owned(),
+			workspace_id,
 			handle,
 			digest,
 			size,
 		}
 	}
 
-	pub fn tenant(&self) -> &str {
-		&self.tenant
+	pub fn workspace_id(&self) -> WorkspaceId {
+		self.workspace_id
 	}
 
 	/// The store-specific temporary object name.
@@ -171,7 +169,7 @@ pub trait BlobStore: Send + Sync {
 	/// generation may be collected without regard to it (ADR 0255 §1a).
 	async fn put_if_absent(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		size: u64,
 		input: BlobReader,
@@ -181,7 +179,11 @@ pub trait BlobStore: Send + Sync {
 	/// have. Returns that digest and the size. An object store writes the
 	/// stream to a temporary object, never to local disk; this default holds
 	/// it in memory and suits only small test stores.
-	async fn put_stream(&self, tenant: &str, mut input: BlobReader) -> Result<StreamedBlob> {
+	async fn put_stream(
+		&self,
+		workspace_id: WorkspaceId,
+		mut input: BlobReader,
+	) -> Result<StreamedBlob> {
 		use sha2::{Digest as _, Sha256};
 		use tokio::io::AsyncReadExt as _;
 		let mut bytes = Vec::new();
@@ -195,7 +197,12 @@ pub trait BlobStore: Send + Sync {
 		let digest = Digest::from_bytes(Sha256::digest(&bytes).into());
 		let size = bytes.len() as u64;
 		let put = self
-			.put_if_absent(tenant, digest, size, Box::pin(std::io::Cursor::new(bytes)))
+			.put_if_absent(
+				workspace_id,
+				digest,
+				size,
+				Box::pin(std::io::Cursor::new(bytes)),
+			)
 			.await?;
 		Ok(StreamedBlob { digest, size, put })
 	}
@@ -203,22 +210,22 @@ pub trait BlobStore: Send + Sync {
 	/// one particular generation is stored.
 	async fn get(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		range: Option<Range<u64>>,
 	) -> Result<Option<BlobReader>>;
 	/// Whether any generation of the digest exists, with the same caveat as
 	/// [`BlobStore::get`].
-	async fn exists(&self, tenant: &str, digest: Digest) -> Result<bool>;
+	async fn exists(&self, workspace_id: WorkspaceId, digest: Digest) -> Result<bool>;
 	/// Remove every generation of the digest, including those of other Cells
 	/// that share the object storage and of writers that have not published
-	/// yet. Collection and Node purge therefore use
-	/// [`FencedBlobs::delete_generation`], and Tenant purge uses
-	/// [`BlobStore::delete_tenant`].
-	async fn delete(&self, tenant: &str, digest: Digest) -> Result<()>;
-	/// Remove all committed and temporary objects belonging to a Tenant.
-	async fn delete_tenant(&self, tenant: &str) -> Result<()>;
-	/// Whether `get()` guarantees immutable object version, Tenant scope,
+	/// yet. Garbage collection therefore uses
+	/// [`FencedBlobs::delete_generation`], and Workspace purge uses
+	/// [`BlobStore::delete_workspace`].
+	async fn delete(&self, workspace_id: WorkspaceId, digest: Digest) -> Result<()>;
+	/// Remove all committed and temporary objects belonging to a Workspace.
+	async fn delete_workspace(&self, workspace_id: WorkspaceId) -> Result<()>;
+	/// Whether `get()` guarantees immutable object version, Workspace scope,
 	/// exact byte length, and verified SHA-256 without pre-egress spooling
 	/// (ADR 0246). Defaults to `false` (fail-closed: spool and verify first).
 	fn guarantees_immutable_read_integrity(&self) -> bool {
@@ -229,7 +236,7 @@ pub trait BlobStore: Send + Sync {
 	async fn put_if_absent_at(
 		&self,
 		io: OutsideIo<'_>,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		size: u64,
 		generation: StorageGeneration,
@@ -240,7 +247,7 @@ pub trait BlobStore: Send + Sync {
 	async fn get_at(
 		&self,
 		io: OutsideIo<'_>,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		generation: StorageGeneration,
 		range: Option<Range<u64>>,
@@ -249,7 +256,7 @@ pub trait BlobStore: Send + Sync {
 	async fn exists_at(
 		&self,
 		io: OutsideIo<'_>,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		generation: StorageGeneration,
 	) -> Result<bool>;
@@ -257,7 +264,7 @@ pub trait BlobStore: Send + Sync {
 	async fn delete_at(
 		&self,
 		io: OutsideIo<'_>,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		digest: Digest,
 		generation: StorageGeneration,
 	) -> Result<()>;
@@ -265,7 +272,7 @@ pub trait BlobStore: Send + Sync {
 	async fn stage_stream_at(
 		&self,
 		io: OutsideIo<'_>,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		input: BlobReader,
 	) -> Result<StagedBlob>;
 	/// Conditionally copy a staged object to `generation`'s key, then remove

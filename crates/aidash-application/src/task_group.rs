@@ -56,7 +56,8 @@ pub use visibility::{
 	scope_expected_epoch,
 };
 
-use crate::{OutsideTx, authorization::refusal_note};
+pub mod refusal_note;
+use crate::OutsideTx;
 use std::{any::Any, future::Future, pin::Pin};
 use tokio::{
 	sync::watch,
