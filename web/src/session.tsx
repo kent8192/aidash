@@ -1,4 +1,8 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useQuery,
+  useQueryClient,
+  type UseQueryResult,
+} from "@tanstack/react-query";
 import {
   createContext,
   Suspense,
@@ -14,6 +18,7 @@ import { signInMethods } from "@slots/sign-in";
 import { queries } from "./api/queries";
 import { messageOf } from "./api/errors";
 import type { Session } from "./api/types";
+import type { SignInMethod } from "./slots/types";
 import { Alert, Loading } from "./components/patterns";
 import { Button } from "./components/ui/button";
 import { desktopAvailable } from "./desktop";
@@ -66,10 +71,11 @@ export function useSession(): SessionValue {
 }
 
 /** Only a build with its own sign-in methods has to ask which one applies. */
-function useSignInProvider(): string | null {
-  const configuration = useQuery({
+const asksProvider = Object.keys(signInMethods).length > 0;
+function useSignInConfiguration() {
+  return useQuery({
     queryKey: ["sign-in-configuration"],
-    enabled: Object.keys(signInMethods).length > 0,
+    enabled: asksProvider,
     queryFn: async () => {
       const response = await sessionFetch("/auth/config", {
         cache: "no-store",
@@ -79,7 +85,22 @@ function useSignInProvider(): string | null {
     },
     staleTime: Infinity,
   });
-  return configuration.data?.provider ?? null;
+}
+
+/** The card while the server has not said what to show. */
+function Asking({ query }: { query: UseQueryResult }) {
+  const text = useCopy(copy);
+  return (
+    <AuthCard title="Aidash">
+      {query.isError ? (
+        <Alert retry={() => void query.refetch()}>
+          {text.unavailable} {messageOf(query.error)}
+        </Alert>
+      ) : (
+        <Loading />
+      )}
+    </AuthCard>
+  );
 }
 
 /** Shows its children to a signed-in person and the sign-in card to others. */
@@ -87,7 +108,8 @@ export function SessionGate({ children }: { children: ReactNode }) {
   const client = useQueryClient();
   const text = useCopy(copy);
   const session = useQuery(queries.session());
-  const provider = useSignInProvider();
+  const configuration = useSignInConfiguration();
+  const provider = configuration.data?.provider ?? null;
   const [ended, setEnded] = useState(false);
   const leave = useCallback(() => {
     endRequests();
@@ -130,23 +152,12 @@ export function SessionGate({ children }: { children: ReactNode }) {
     [session.data, provider, leave],
   );
   if (value) return <SessionContext value={value}>{children}</SessionContext>;
-  if (session.isPending)
-    return (
-      <AuthCard title="Aidash">
-        <Loading />
-      </AuthCard>
-    );
-  if (session.isError)
-    return (
-      <AuthCard title="Aidash">
-        <Alert retry={() => void session.refetch()}>
-          {text.unavailable} {messageOf(session.error)}
-        </Alert>
-      </AuthCard>
-    );
+  if (!session.isSuccess) return <Asking query={session} />;
+  if (asksProvider && !configuration.isSuccess)
+    return <Asking query={configuration} />;
   return (
     <SignInCard
-      label={provider ? signInMethods[provider]?.label : undefined}
+      method={provider ? signInMethods[provider] : undefined}
       notice={ended ? text.expired : text.intro}
       signedIn={() => {
         setEnded(false);
@@ -157,11 +168,12 @@ export function SessionGate({ children }: { children: ReactNode }) {
 }
 
 function SignInCard({
-  label,
+  method,
   notice,
   signedIn,
 }: {
-  label?: Record<"en-US" | "ja-JP", string>;
+  /** The build's own method, whose page at `/sign-in` takes over. */
+  method?: SignInMethod;
   notice: string;
   /** The desktop app stays on this page, so it reads its new session here. */
   signedIn: () => Promise<void>;
@@ -171,11 +183,17 @@ function SignInCard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const start = async () => {
+    const { pathname, search } = window.location;
+    const returnTo = pathname === "/sign-in" ? "/" : pathname + search;
+    if (method) {
+      const query = new URLSearchParams({ return_to: returnTo });
+      window.location.assign(`/sign-in?${query}`);
+      return;
+    }
     setBusy(true);
     setError("");
     try {
-      const { pathname, search } = window.location;
-      await signIn(pathname === "/sign-in" ? "/" : pathname + search);
+      await signIn(returnTo);
       if (desktopAvailable()) await signedIn();
     } catch (reason) {
       setError(messageOf(reason));
@@ -205,7 +223,7 @@ function SignInCard({
         disabled={busy}
         onClick={() => void start()}
       >
-        {busy ? text.signingIn : (label?.[locale] ?? text.signIn)}
+        {busy ? text.signingIn : (method?.label[locale] ?? text.signIn)}
       </Button>
     </AuthCard>
   );
@@ -214,8 +232,10 @@ function SignInCard({
 /** `/sign-in`: the page of a build whose provider signs in on this origin. */
 export function SignInPage() {
   const { locale, setLocale } = usePreferences();
-  const provider = useSignInProvider();
-  const method = provider ? signInMethods[provider] : undefined;
+  const configuration = useSignInConfiguration();
+  if (asksProvider && !configuration.isSuccess)
+    return <Asking query={configuration} />;
+  const method = signInMethods[configuration.data?.provider ?? ""];
   if (!method)
     return (
       <SignInCard

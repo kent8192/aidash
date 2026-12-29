@@ -8,8 +8,8 @@ import { Input } from "../components/ui/input";
 import { NativeSelect } from "../components/ui/native-select";
 import { Field, localized, Modal, useCopy } from "../ui";
 import { useWorkspace } from "../workspaces/context";
-import { offersPlanConnection } from "../workspaces/model";
 import { NAME_MAX, workingConnections } from "./model";
+import { usePlanOffer } from "./use-plan-offer";
 
 const text = localized(
   {
@@ -39,7 +39,8 @@ const PLAN = "chatgpt_plan";
 export function ModelDialog({ close }: { close: () => void }) {
   const copy = useCopy(text);
   const client = useQueryClient();
-  const { workspace, identity } = useWorkspace();
+  const { workspace } = useWorkspace();
+  const plan = usePlanOffer();
   const connections = useQuery(queries.connections(workspace.id));
   const add = useMutation({
     mutationFn: (form: FormData) => {
@@ -71,9 +72,7 @@ export function ModelDialog({ close }: { close: () => void }) {
             <Field label={copy.source}>
               <NativeSelect name="source" required defaultValue="">
                 <option value="">{copy.choose}</option>
-                {offersPlanConnection(workspace, identity) && (
-                  <option value={PLAN}>{copy.plan}</option>
-                )}
+                {plan && <option value={PLAN}>{copy.plan}</option>}
                 {workingConnections(all).map((connection) => (
                   <option key={connection.id} value={connection.id}>
                     {connection.name}

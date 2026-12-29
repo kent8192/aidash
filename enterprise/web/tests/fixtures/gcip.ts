@@ -2,15 +2,11 @@
 // SPDX-License-Identifier: BUSL-1.1
 // See enterprise/LICENSE.
 
-import { readFileSync } from "node:fs";
-import { createSign, createVerify } from "node:crypto";
+import { createSign, createVerify, generateKeyPairSync } from "node:crypto";
 import { expect, type Page } from "@playwright/test";
-const privateKey = readFileSync(
-  new URL(
-    "../../../../server/src/apps/execution/tests/fixtures/oidc/signing-test-only.pem",
-    import.meta.url,
-  ),
-);
+const { privateKey, publicKey } = generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+});
 export function signedToken(emailVerified = true, provider = "google.com") {
   const now = Math.floor(Date.now() / 1000);
   const header = Buffer.from(
@@ -121,7 +117,7 @@ export function createClient(config, options = {}) {
         project_id: "fixture-project",
         api_key: "public-key",
         auth_domain: "fixture-project.firebaseapp.com",
-        tenant_id: "pool-a",
+        pool_id: "pool-a",
         providers: ["google.com", "oidc.company", "saml.company", "password"],
         password_sign_up: signUp,
         mfa_mandatory: mfaMandatory,
@@ -153,7 +149,7 @@ export function createClient(config, options = {}) {
     expect(
       createVerify("RSA-SHA256")
         .update(`${header}.${payload}`)
-        .verify(privateKey, Buffer.from(signature, "base64url")),
+        .verify(publicKey, Buffer.from(signature, "base64url")),
     ).toBe(true);
     expect(
       JSON.parse(Buffer.from(payload, "base64url").toString()).firebase.tenant,

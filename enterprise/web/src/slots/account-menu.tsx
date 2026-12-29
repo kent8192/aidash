@@ -13,14 +13,13 @@ const setUp = {
   "en-US": "Set up two-step verification",
 };
 
-export function AccountEntries({ provider, mappings }: AccountEntriesProps) {
+export function AccountEntries({ provider }: AccountEntriesProps) {
   const { locale } = useI18n();
-  // Enrollment signs in again through the GCIP Tenant of this browser
-  // session's External Identity, which the server reads from the session. The
-  // desktop app signs in through the system browser, so it enrolls there too;
-  // only the web page can start it from here.
-  if (provider !== "gcip" || desktopAvailable() || mappings.length === 0)
-    return null;
+  // Enrollment signs in again through the GCIP pool of this browser session,
+  // which the server reads from the session. The desktop app signs in through
+  // the system browser, so it enrolls there too; only the web page can start
+  // it from here.
+  if (provider !== "gcip" || desktopAvailable()) return null;
   return (
     <div className="grid gap-px border-t border-border pt-1.5">
       <button
