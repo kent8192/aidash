@@ -421,6 +421,11 @@ jobs:
             echo "Concurrent attachment copies, pass $attempt"
             cargo test --locked --test identity execution_authorization::subnode_end_waits_for_a_call_in_progress -- --test-threads=4
           done
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        # core_capabilities runs the shipped Reports app and its Script tools.
+        with:
+          # The version the App Pod image runs.
+          deno-version: 2.9.8
       - name: Run capability tests against an admitted kind Runner
         if: ${{ !cancelled() }}
         run: scripts/measure-server-rustc.py scripts/test-capability-cluster.sh --core-capabilities
