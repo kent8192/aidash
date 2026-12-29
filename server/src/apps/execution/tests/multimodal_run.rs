@@ -2191,7 +2191,7 @@ async fn a_file_the_model_cannot_take_is_refused_with_the_copy_tool_as_a_way_for
 	#[future(awt)] fixture: common::ApplicationFixture,
 	#[from(selected_thread_requests)] _requests: SelectedThreadRequests,
 	#[from(selected_thread_router)]
-	#[with(_requests)]
+	#[with(_requests.clone())]
 	_router: Arc<Router>,
 	#[future(awt)]
 	#[from(upstream)]
