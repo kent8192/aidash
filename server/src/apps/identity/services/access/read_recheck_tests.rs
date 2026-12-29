@@ -5717,6 +5717,95 @@ async fn drive_history(fixture: &Fixture, count: usize) -> Vec<Uuid> {
 
 #[rstest]
 #[tokio::test]
+async fn read_recheck_preload_uses_indexes(#[future] database: DatabaseFixture) {
+	let fx = fixture(database.await, 0).await;
+	let files = drive_history(&fx, 1).await;
+	let run = test_root(async |outside| fx.store.run(outside, &acme_scope(), fx.run).await)
+		.await
+		.unwrap()
+		.metadata();
+
+	// A selective lookup among another Run's inputs and Drive reads, with
+	// ordinary planner settings and fresh statistics on both hot tables.
+	let other = finished_run(&fx).await;
+	let mut tx = fx.store.pool.begin(&acme_scope()).await.unwrap();
+	crate::apps::drives::repository::record_entry_reads(
+		&mut *tx,
+		"acme",
+		fx.thread,
+		other,
+		(0..2048).map(|_| Uuid::new_v4()),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	fx._database
+		.owner_connection
+		.execute("ANALYZE authorization_run_inputs, drive_run_reads", vec![])
+		.await
+		.unwrap();
+
+	// The worker loads the same rows by Run ID alone. Compare within one
+	// transaction since this pooled backend may still hold earlier counters.
+	let mut tx = fx.store.pool.begin(&acme_scope()).await.unwrap();
+	let scans = Query::select()
+		.column("seq_scan")
+		.from("pg_stat_xact_user_tables")
+		.and_where(Expr::col("relname").is_in(["authorization_run_inputs", "drive_run_reads"]))
+		.order_by("relname", reinhardt::query::Order::Asc)
+		.to_string(PostgresQueryBuilder);
+	let seq_scans = || crate::database::native::query_scalar::<i64>(&scans);
+	let before = seq_scans().scalar_all(&mut *tx).await.unwrap();
+	let sources = crate::apps::identity::models::AuthorizationRunRead::for_run(&mut *tx, fx.run)
+		.await
+		.unwrap();
+	let ledger = crate::apps::identity::services::run_inputs::ledger(&mut *tx, fx.run)
+		.await
+		.unwrap();
+	let after = seq_scans().scalar_all(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+
+	let mut access = fx.access().await;
+	access
+		.prepare_state_runs(std::slice::from_ref(&run))
+		.await
+		.unwrap();
+	assert!(sources.contains(&(fx.thread, "drive_file".into(), files[0])));
+	assert_eq!(access.state_sources(fx.run), Some(sources));
+	assert_eq!(access.state_ledger(fx.run), Some(ledger));
+	assert!(access.run_reads_visible(fx.run).await.unwrap());
+	let (batch, _) = access.state_run_query(
+		&[fx.run],
+		&[fx.task],
+		&BTreeSet::from([("fixture".into(), "1.0.0".into())]),
+	);
+	access.finish(Ok(())).await.unwrap();
+	fx.set_policy(1, Some(("reader", "message.read"))).await;
+	let mut denied = fx.access().await;
+	denied.prepare_state_runs(&[run]).await.unwrap();
+	assert!(!denied.run_reads_visible(fx.run).await.unwrap());
+	denied.finish(Ok(())).await.unwrap();
+
+	let explain = format!("EXPLAIN {}", batch.to_string(PostgresQueryBuilder));
+	let plan = sqlx::query_scalar::<_, String>(&explain)
+		.fetch_all(fx.driver())
+		.await
+		.unwrap()
+		.join("\n");
+	assert!(!plan.contains("Seq Scan"), "{plan}");
+	for table in ["authorization_run_inputs", "drive_run_reads"] {
+		assert!(
+			plan.lines()
+				.any(|line| line.contains("Index") && line.contains(table)),
+			"{plan}"
+		);
+	}
+	assert_eq!(before.len(), 2);
+	assert_eq!(after, before, "a worker lookup scanned a whole table");
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_worker_rechecks_360_drive_entries_with_one_administrator_denial(
 	#[future] database: DatabaseFixture,
 ) {

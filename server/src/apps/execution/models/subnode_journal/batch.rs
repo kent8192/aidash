@@ -163,16 +163,18 @@ async fn cursor(tx: &mut dyn TransactionExecutor) -> Result<Option<usize>> {
 		})
 		.transpose()
 }
-pub(crate) async fn pending(
+/// The staged events of `streams`, up to the current savepoint cursor.
+pub(super) async fn pending(
 	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	subnodes: &BTreeSet<Uuid>,
+	streams: &[Stream],
 ) -> Result<Vec<JournalEvent>> {
 	let Some(count) = cursor(tx).await? else {
 		return Ok(Vec::new());
 	};
 	proposals(count, |row| {
-		row.tenant == tenant && subnodes.contains(&row.subnode)
+		streams
+			.iter()
+			.any(|stream| (stream.subnode, &stream.tenant) == (row.subnode, &row.tenant))
 	})
 }
 pub(super) async fn stage(tx: &mut dyn TransactionExecutor, row: &JournalEvent) -> Result<bool> {
@@ -211,21 +213,15 @@ pub(crate) async fn flush(tx: &mut dyn TransactionExecutor) -> Result<()> {
 			card: first.card,
 			subnode: id,
 		};
-		let history = stream.decode(stream.committed(tx).await?)?;
-		let before = journal::fold(&history)
-			.map_err(|why| Error::Internal(format!("Invalid Subnode Journal: {why}")))?;
-		if i64::try_from(before.sequence + 1).ok() != Some(first.sequence) {
-			return Err(conflict());
+		let before = folds::stored(tx, std::slice::from_ref(&stream))
+			.await?
+			.remove(&id)
+			.unwrap_or_default();
+		let after = before.clone().with_staged(&stream, rows.clone())?;
+		for row in &rows {
+			insert(tx, row).await?;
 		}
-		let mut after = before.clone();
-		for row in rows {
-			let event: Event = serde_json::from_value(row.event.0.clone())?;
-			after = after
-				.appended(&event)
-				.map_err(|why| Error::Internal(format!("Invalid pending event: {why}")))?;
-			insert(tx, &row).await?;
-		}
-		stream.project(tx, &before, &after).await?;
+		stream.project(tx, &before.state, &after.state).await?;
 	}
 	set_cursor(tx, 0).await
 }

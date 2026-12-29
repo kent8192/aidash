@@ -1498,12 +1498,14 @@ async fn verify_terminal_stow(rig: &Rig, placed: &TaskPlacement, requester: Uuid
 	rig.start_pod(&next).await;
 	rig.finish_stow(requester).await;
 
-	let resumed = rig
-		.place_task(holder)
-		.await
-		.expect("resume the stowed holder");
+	let resumed = resume(&rig.store, &rig.scope, rig.space, holder, &rig.settings).await;
 	assert_eq!(resumed.layer_id, layer);
 	assert!(resumed.fence.pod_generation > placed.fence.pod_generation);
+	assert_eq!(
+		patched(&rig.store, &resumed).await.get("shared/source.txt"),
+		Some(&Some(canary.to_vec())),
+		"the new volume gets the saved file"
+	);
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	let commands = TaskLayerCommand::objects()
 		.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)))

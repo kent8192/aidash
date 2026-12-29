@@ -100,6 +100,10 @@ pub(crate) enum GatewayLock {
 		run: Uuid,
 		limit: i64,
 	},
+	NodeName {
+		tenant: String,
+		node: String,
+	},
 }
 
 /// A gateway lock and whether its caller may have found the row late.
@@ -136,6 +140,11 @@ impl GatewayLock {
 				AuthorizationBundles,
 				LockKey::Text(tenant.clone()),
 				LockMode::Share,
+			)],
+			Self::NodeName { node, .. } => vec![entry(
+				NodeNames,
+				LockKey::Text(node.clone()),
+				LockMode::KeyShare,
 			)],
 			Self::Credential { id, .. } => vec![entry(
 				AuthorizationCredentials,
@@ -465,6 +474,13 @@ impl GatewayLock {
 				"public.aidash_lock_invocation_statuses(?, ?)",
 				vec![Expr::value(*run).into(), Expr::value(*limit).into()],
 			),
+			Self::NodeName { tenant, node } => (
+				"public.aidash_lock_node_name(?, ?)",
+				vec![
+					Expr::value(tenant.as_str()).into(),
+					Expr::value(node.as_str()).into(),
+				],
+			),
 		}
 	}
 }
@@ -535,6 +551,15 @@ fn entry_vec(resource: LockResource, keys: Vec<LockKey>, mode: LockMode) -> Vec<
 			mode,
 		})
 		.collect()
+}
+
+/// Run a boolean `public.aidash_lock_*` gateway check inside the rank tracker
+/// with a blocking row lock.
+pub(crate) async fn gateway_found(
+	tx: &mut dyn TransactionExecutor,
+	lock: GatewayLock,
+) -> Result<bool> {
+	found(tx, lock, true).await
 }
 
 /// Run a boolean `public.aidash_lock_*` gateway check inside the rank tracker,

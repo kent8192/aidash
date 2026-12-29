@@ -88,10 +88,13 @@ fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 }
 
 pub(crate) mod batch;
+mod folds;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone)]
+pub(crate) use folds::{Folded, origin_of};
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Stream {
 	pub tenant: String,
 	pub node: String,
@@ -111,9 +114,33 @@ pub(crate) enum EffectPolicy {
 }
 
 impl Stream {
+	/// The state after every event that this transaction sees or has staged.
+	pub(crate) async fn folded(&self, tx: &mut dyn TransactionExecutor) -> Result<Folded> {
+		let mut folded = Self::folded_all(tx, std::slice::from_ref(self)).await?;
+		Ok(folded.remove(&self.subnode).unwrap_or_default())
+	}
+	/// [`Self::folded`] for several streams, in one statement.
+	pub(crate) async fn folded_all(
+		tx: &mut dyn TransactionExecutor,
+		streams: &[Self],
+	) -> Result<BTreeMap<Uuid, Folded>> {
+		let mut folded = folds::stored(tx, streams).await?;
+		let mut staged = BTreeMap::<Uuid, Vec<JournalEvent>>::new();
+		for row in batch::pending(tx, streams).await? {
+			staged.entry(row.subnode).or_default().push(row);
+		}
+		for stream in streams {
+			if let Some(rows) = staged.remove(&stream.subnode) {
+				let stored = folded.remove(&stream.subnode).unwrap_or_default();
+				folded.insert(stream.subnode, stored.with_staged(stream, rows)?);
+			}
+		}
+		Ok(folded)
+	}
+	/// Every event that this transaction sees or has staged.
 	pub(crate) async fn rows(&self, tx: &mut dyn TransactionExecutor) -> Result<Vec<JournalEvent>> {
 		let mut committed = self.committed(tx).await?;
-		let pending = batch::pending(tx, &self.tenant, &BTreeSet::from([self.subnode])).await?;
+		let pending = batch::pending(tx, std::slice::from_ref(self)).await?;
 		if let Some(first) = pending.first()
 			&& first.sequence != committed.last().map_or(1, |r| r.sequence + 1)
 		{
@@ -208,7 +235,7 @@ impl Stream {
 		} else {
 			Vec::new()
 		};
-		let pending = batch::pending(tx, &self.tenant, &BTreeSet::from([self.subnode])).await?;
+		let pending = batch::pending(tx, std::slice::from_ref(self)).await?;
 		if let Some(first) = pending.first() {
 			let expected = rows
 				.last()
@@ -221,23 +248,7 @@ impl Stream {
 		Ok(rows)
 	}
 
-	/// Fetch one tenant's streams in sequence order. The pending suffix belongs
-	/// only to this transaction, up to its current savepoint cursor.
-	pub(crate) async fn rows_for(
-		tx: &mut dyn TransactionExecutor,
-		tenant: &str,
-		subnodes: &BTreeSet<Uuid>,
-	) -> Result<BTreeMap<Uuid, Vec<JournalEvent>>> {
-		let mut by_stream = Self::stored_rows_for(tx, tenant, subnodes).await?;
-		for row in batch::pending(tx, tenant, subnodes).await? {
-			let rows = by_stream.entry(row.subnode).or_default();
-			if row.sequence != rows.last().map_or(1, |r| r.sequence + 1) {
-				return Err(batch::conflict());
-			}
-			rows.push(row);
-		}
-		Ok(by_stream)
-	}
+	/// Fetch one tenant's streams in sequence order, without staged events.
 	pub(crate) async fn stored_rows_for(
 		tx: &mut dyn TransactionExecutor,
 		tenant: &str,
@@ -319,13 +330,11 @@ impl Stream {
 		policy: EffectPolicy,
 		admission: journal::AdmissionPolicy,
 	) -> Result<Append> {
-		let events = self.decode(self.rows(tx).await?)?;
-		let before = journal::fold(&events)
-			.map_err(|reason| Error::Internal(format!("Invalid Subnode Journal: {reason}")))?;
+		let before = self.folded(tx).await?.state;
 		if command.trace_id != self.card {
 			return Err(Error::Invalid("Expected the Card trace".into()));
 		}
-		let prior = before.seen.get(&command.dedup_key);
+		let prior = before.seen.get(&command.dedup_key).copied();
 		if before.sequence != command.expected_sequence && prior.is_none() {
 			return Err(batch::conflict());
 		}
@@ -340,18 +349,13 @@ impl Stream {
 					effects,
 				} => (event, notices, effects, *state),
 				Decision::Refused { event, .. } => {
-					let mut after = before.clone();
-					after.apply(&event).map_err(|reason| {
+					let after = State::clone(&before).appended(&event).map_err(|reason| {
 						Error::Internal(format!("Invalid decided event: {reason}"))
 					})?;
 					(event, vec![], vec![], after)
 				}
 				Decision::Duplicate => {
-					return events
-						.into_iter()
-						.find(|e| Some(&e.sequence) == prior)
-						.map(Append::Replay)
-						.ok_or_else(|| Error::Internal("Missing Journal receipt".into()));
+					return self.receipt(tx, prior).await.map(Append::Replay);
 				}
 			};
 		// A caller may handle this error and commit other work. A staged or
@@ -378,6 +382,30 @@ impl Stream {
 			self.project(tx, &before, &after).await?;
 		}
 		Ok(Append::Written(event, notices, effects))
+	}
+
+	/// The event that an earlier command with the same key left at `sequence`.
+	async fn receipt(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		sequence: Option<u64>,
+	) -> Result<Event> {
+		let missing = || Error::Internal("Missing Journal receipt".into());
+		let sequence = sequence
+			.and_then(|sequence| i64::try_from(sequence).ok())
+			.ok_or_else(missing)?;
+		let mut rows = batch::pending(tx, std::slice::from_ref(self)).await?;
+		rows.retain(|row| row.sequence == sequence);
+		if rows.is_empty() {
+			rows = JournalEvent::objects()
+				.filter(JournalEvent::field_tenant().eq(self.tenant.clone()))
+				.filter(JournalEvent::field_subnode().eq(self.subnode))
+				.filter(JournalEvent::field_sequence().eq(sequence))
+				.all_with_executor(tx)
+				.await
+				.map_err(framework)?;
+		}
+		self.decode(rows)?.pop().ok_or_else(missing)
 	}
 
 	async fn project(
@@ -548,7 +576,8 @@ impl Stream {
 	}
 
 	/// Rewrite the texts of stored events, and the rows that are projected from
-	/// them. The caller holds the Card, so no event is appended meanwhile.
+	/// them. The caller holds the Card, so no event is appended meanwhile. Every
+	/// process that has folded the old texts reads the whole Journal again.
 	pub(crate) async fn rewrite(
 		&self,
 		tx: &mut dyn TransactionExecutor,
@@ -558,14 +587,22 @@ impl Stream {
 		let before = self.decode(self.rows(tx).await?)?;
 		let mut after = before.clone();
 		rewrite(&mut after);
-		let mut changed = false;
+		let mut changed = BTreeMap::new();
 		for (old, new) in before.iter().zip(&after) {
 			let event = serde_json::to_value(new)?;
-			if serde_json::to_value(old)? == event {
-				continue;
+			if serde_json::to_value(old)? != event {
+				changed.insert(new.sequence, event);
 			}
-			changed = true;
-			let sequence = i64::try_from(new.sequence)
+		}
+		let Some(first) = after.first().filter(|_| !changed.is_empty()) else {
+			return Ok(());
+		};
+		// Write the first event even if its own text stays. Its `xmin` tells other
+		// processes that their folds are of another history (see `origin_of`).
+		let opening = serde_json::to_value(first)?;
+		changed.entry(first.sequence).or_insert(opening);
+		for (sequence, event) in changed {
+			let sequence = i64::try_from(sequence)
 				.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?;
 			lock_order::execute_update_for_mode(
 				tx,
@@ -581,9 +618,6 @@ impl Stream {
 				},
 			)
 			.await?;
-		}
-		if !changed {
-			return Ok(());
 		}
 		let fold = |events: &[Event]| {
 			journal::fold(events)

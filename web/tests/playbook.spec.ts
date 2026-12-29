@@ -1058,7 +1058,7 @@ test("the Task plan reveals exact dependencies and submits a structural draft", 
   await plan.getByLabel("Completion criteria").fill("Cites the ledger");
   await plan.getByRole("button", { name: "Draft Task" }).click();
   await plan.getByLabel("Reason").fill("The source material is ready.");
-  const editor = plan.locator("textarea");
+  const editor = plan.getByRole("textbox", { name: "Plan changes (JSON)" });
   const draft = await editor.inputValue();
   const legacy = JSON.parse(draft);
   legacy[0].task.topology = { shape: "one" };

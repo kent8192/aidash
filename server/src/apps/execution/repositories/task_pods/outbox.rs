@@ -631,6 +631,17 @@ async fn answer_with(
 			let Some(rows) = lifecycle::load(tx, layer).await? else {
 				return Ok(Answered::default());
 			};
+			if capture.overtaken(&rows) {
+				// Its provenance would have a consumer lay the patch over newer
+				// writes. The next copy is asked against the inputs of this Pod.
+				let event = Event::SaveFailed {
+					task_generation,
+					checkpoint,
+					counted: false,
+				};
+				lifecycle::apply_rows(tx, rows, &event, now).await?;
+				return Ok(Answered::default());
+			}
 			let hash = digest.to_string();
 			let observation = Observation {
 				pod_id: rows.pod.as_ref().map(|p| p.id),

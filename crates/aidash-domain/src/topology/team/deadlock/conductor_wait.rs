@@ -6,9 +6,13 @@
 //! any owner at all, so a seat the Conductor will dispatch counts there. Here
 //! the Conductor is the one going to sleep, so anything only the Conductor
 //! moves cannot prove progress, and a generic watch or the 1-hour ceiling
-//! proves nothing either.
+//! proves nothing either. A Work Queue that goes on carries along the seats
+//! that its results still reach.
 use super::{ProgressOwner, WaitEdge, WaitGraph, WaitKind, WaitNode};
-use crate::run_state::{TimerWaitKind, WaitResolverSummary};
+use crate::{
+	run_state::{TimerWaitKind, WaitResolverSummary},
+	topology::work_queue::QueueOutlook,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Why a dependency cannot prove progress while the Conductor sleeps.
@@ -84,6 +88,8 @@ enum Standing {
 	Settles,
 	/// Makes progress itself, unless something it waits on cannot.
 	Proves,
+	/// As [`Self::Proves`], but its Run is closing and takes no more input.
+	Closes,
 	/// Already ended: it needs nothing and proves nothing.
 	Done,
 	/// Progresses only through what it waits on.
@@ -115,7 +121,7 @@ fn owner_standing(owner: &ProgressOwner) -> Standing {
 pub(super) fn moves_by_itself(owner: &ProgressOwner) -> bool {
 	matches!(
 		owner_standing(owner),
-		Standing::Settles | Standing::Proves | Standing::Done
+		Standing::Settles | Standing::Proves | Standing::Closes | Standing::Done
 	)
 }
 
@@ -124,17 +130,16 @@ fn resolver_standing(summary: &WaitResolverSummary) -> Standing {
 		WaitResolverSummary::Timer { timer, .. } => match timer {
 			TimerWaitKind::Outage
 			| TimerWaitKind::Timer
-			| TimerWaitKind::FailureDelivery(_)
 			| TimerWaitKind::ExternalAgentAllowance
 			| TimerWaitKind::Retry
 			| TimerWaitKind::PlacementCapacity => Standing::Proves,
+			TimerWaitKind::FailureDelivery(_) => Standing::Closes,
 		},
+		WaitResolverSummary::CompletionReview | WaitResolverSummary::CardSettle => Standing::Closes,
 		WaitResolverSummary::HumanRequest { .. }
-		| WaitResolverSummary::CompletionReview
 		| WaitResolverSummary::CapabilityApproval
 		| WaitResolverSummary::Operation { .. }
 		| WaitResolverSummary::DutyObservation { .. }
-		| WaitResolverSummary::CardSettle
 		| WaitResolverSummary::Intervention { .. }
 		| WaitResolverSummary::IdentityAutoRecovery { .. }
 		| WaitResolverSummary::TenantDeletion
@@ -172,6 +177,16 @@ impl WaitGraph {
 		}
 	}
 
+	/// Whether the seat's Run sleeps until its next input or the wait ceiling.
+	fn sleeps(&self, seat: &WaitNode) -> bool {
+		matches!(
+			self.owner(seat),
+			Some(ProgressOwner::Resolver(
+				WaitResolverSummary::ActivationWatch { .. }
+			))
+		)
+	}
+
 	/// The gap of a node that waits on nothing and cannot progress alone.
 	fn leaf_gap(&self, node: &WaitNode) -> ProgressGap {
 		match self.owner(node) {
@@ -201,8 +216,12 @@ impl WaitGraph {
 
 	/// The least fixpoint of independent progress over every node: a node
 	/// proves progress only once everything it waits on is known to. A node
-	/// still unknown at the end waits in a cycle.
-	fn conductor_wait_status(&self) -> BTreeMap<&WaitNode, Status> {
+	/// still unknown at the end waits in a cycle. `beside` has the standing of
+	/// each node that a Work Queue decides about.
+	fn conductor_wait_status(
+		&self,
+		beside: &BTreeMap<&WaitNode, Standing>,
+	) -> BTreeMap<&WaitNode, Status> {
 		let mut out: BTreeMap<&WaitNode, Vec<usize>> = BTreeMap::new();
 		let mut nodes: BTreeSet<&WaitNode> = self.nodes.keys().collect();
 		for (index, edge) in self.edges.iter().enumerate() {
@@ -216,7 +235,8 @@ impl WaitGraph {
 		let mut status: BTreeMap<&WaitNode, Status> = BTreeMap::new();
 		let mut open = Vec::new();
 		for &node in &nodes {
-			match self.standing(node) {
+			let beside = beside.get(node).copied();
+			match beside.unwrap_or_else(|| self.standing(node)) {
 				Standing::Settles => {
 					status.insert(node, Status::Live);
 				}
@@ -241,7 +261,9 @@ impl WaitGraph {
 						},
 					);
 				}
-				standing @ (Standing::Proves | Standing::Follows) => open.push((node, standing)),
+				standing @ (Standing::Proves | Standing::Closes | Standing::Follows) => {
+					open.push((node, standing));
+				}
 			}
 		}
 		let empty = Vec::new();
@@ -269,7 +291,7 @@ impl WaitGraph {
 						.iter()
 						.any(|&edge| status.get(&self.edges[edge].blocker) == Some(&Status::Live));
 					Some(match standing {
-						Standing::Proves => Status::Live,
+						Standing::Proves | Standing::Closes => Status::Live,
 						_ if edges.is_empty() => Status::Dead {
 							gap: self.leaf_gap(node),
 							via: None,
@@ -310,6 +332,63 @@ impl WaitGraph {
 		status
 	}
 
+	/// The status of every node beside `queues`, and those `queues` that go on
+	/// without the Conductor. Such a queue starts an item itself, has one under way
+	/// that goes on, or would start the result that reaches it.
+	///
+	/// A result reaches whom such a queue passes to. It goes further only through a
+	/// seat that goes on and still takes input: not one whose Run ended or is
+	/// closing, nor one that waits for the Conductor. Each step can prove another
+	/// queue or seat, so this repeats until nothing is added.
+	fn status_beside<'a>(
+		&'a self,
+		queues: &'a [QueueOutlook],
+	) -> (BTreeMap<&'a WaitNode, Status>, Vec<&'a QueueOutlook>) {
+		let mut going: Vec<&QueueOutlook> = Vec::new();
+		let mut reached: BTreeSet<&WaitNode> = BTreeSet::new();
+		loop {
+			let mut beside = BTreeMap::new();
+			for queue in queues {
+				let at_gate = queue.waiting.iter().chain(&queue.held);
+				if going.contains(&queue) {
+					// It settles each item or takes it to the Conductor.
+					let items = at_gate.chain(&queue.under_way);
+					beside.extend(items.map(|item| (item, Standing::Settles)));
+				} else {
+					beside.extend(at_gate.map(|item| (item, Standing::ConductorOnly)));
+				}
+			}
+			// The next result wakes a seat that sleeps.
+			let sleeping = reached.iter().filter(|seat| self.sleeps(seat));
+			beside.extend(sleeping.map(|&seat| (seat, Standing::Proves)));
+
+			let status = self.conductor_wait_status(&beside);
+			let live = |node: &WaitNode| status.get(node) == Some(&Status::Live);
+			let goes_on = |queue: &&QueueOutlook| {
+				queue.starts
+					|| queue.under_way.iter().any(live)
+					|| (queue.takes_more && queue.members.iter().any(|seat| reached.contains(seat)))
+			};
+			let now_going: Vec<_> = queues.iter().filter(goes_on).collect();
+			let hands_on = |seat: &WaitNode| {
+				let takes_input =
+					matches!(self.standing(seat), Standing::Proves | Standing::Follows);
+				now_going.iter().any(|queue| queue.members.contains(seat))
+					|| (reached.contains(seat) && live(seat) && takes_input)
+			};
+			let now_reached: BTreeSet<_> = queues
+				.iter()
+				.flat_map(|queue| &queue.passes)
+				.filter(|[from, _]| hands_on(from))
+				.map(|[_, to]| to)
+				.collect();
+			if now_going == going && now_reached == reached {
+				return (status, going);
+			}
+			(going, reached) = (now_going, now_reached);
+		}
+	}
+
 	/// Follow the dead witness edges from `node` to the node lacking progress.
 	fn unproven(&self, status: &BTreeMap<&WaitNode, Status>, node: &WaitNode) -> UnprovenWait {
 		let mut path = Vec::new();
@@ -341,7 +420,40 @@ impl WaitGraph {
 	/// dependency must actually be moving. It borrows the graph and changes
 	/// nothing, so it never feeds destructive cycle handling.
 	pub fn find_unresolvable_for_conductor_wait(&self, awaits: &[WaitNode]) -> ConductorWaitGaps {
-		let status = self.conductor_wait_status();
+		self.find_unresolvable_beside_queues(awaits, &[])
+	}
+
+	/// [`Self::find_unresolvable_for_conductor_wait`] beside the Card's Work Queues.
+	/// An awaited queue that goes on without the Conductor backs its wait, whatever
+	/// other items stand still. Any queue that goes on also keeps the seats going
+	/// that only wait for it. When nothing backs the wait, the awaited items that
+	/// stand still are missing progress too.
+	pub(crate) fn find_unresolvable_beside_queues(
+		&self,
+		awaits: &[WaitNode],
+		queues: &[QueueOutlook],
+	) -> ConductorWaitGaps {
+		let (status, going) = self.status_beside(queues);
+		let mut gaps = self.gaps(&status, awaits);
+		gaps.progress_proven |= going.iter().any(|queue| queue.awaited);
+		if !gaps.progress_proven {
+			for queue in queues.iter().filter(|queue| queue.awaited) {
+				let under_way = self.gaps(&status, &queue.under_way).missing_progress;
+				let held = queue.held.iter().map(|item| UnprovenWait {
+					node: item.clone(),
+					terminal_blocker: item.clone(),
+					path: Vec::new(),
+					gap: ProgressGap::ConductorOnly,
+				});
+				gaps.missing_progress.extend(under_way);
+				gaps.missing_progress.extend(held);
+			}
+		}
+		gaps
+	}
+
+	/// What `status` leaves unproven of a wait on `awaits`.
+	fn gaps(&self, status: &BTreeMap<&WaitNode, Status>, awaits: &[WaitNode]) -> ConductorWaitGaps {
 		let mut gaps = ConductorWaitGaps::default();
 		let mut reported = BTreeSet::new();
 		for node in awaits {
@@ -352,7 +464,7 @@ impl WaitGraph {
 				Some(Status::Live) => gaps.progress_proven = true,
 				Some(Status::Done) => {}
 				Some(Status::Dead { .. }) => {
-					gaps.missing_progress.push(self.unproven(&status, node));
+					gaps.missing_progress.push(self.unproven(status, node));
 				}
 				// Nothing on the graph names it: the Conductor itself, or an
 				// unregistered leaf.
@@ -372,13 +484,13 @@ impl WaitGraph {
 			if edge.kind != WaitKind::Join {
 				continue;
 			}
-			let Some(gap) = self.edge_gap(&status, edge) else {
+			let Some(gap) = self.edge_gap(status, edge) else {
 				continue;
 			};
 			if !joins.insert((&edge.waiter, &edge.blocker)) {
 				continue;
 			}
-			let branch = self.unproven(&status, &edge.blocker);
+			let branch = self.unproven(status, &edge.blocker);
 			let mut path = vec![edge.clone()];
 			path.extend(branch.path);
 			gaps.missing_join_branches.push(UnprovenWait {

@@ -640,6 +640,15 @@ async fn place_locked(
 		waits::clear_placement_wait(tx, task).await?;
 		return Ok(Ok(to_binding(pod, &found.layer, version)?));
 	}
+	// A new volume starts from the tree of the Layer's saved copy. It is asked
+	// for before anything else can hold the placement back.
+	let restored = match &rows {
+		Some(found) if !has_volume => match inherit::restored(locked.tx(), &found.layer).await? {
+			Ok(tree) => tree,
+			Err(wait) => return Ok(Err(wait)),
+		},
+		_ => None,
+	};
 	let mut size = settings.task_capacity.unwrap_or_default();
 	let mut sizing = None;
 	let mut warm = size;
@@ -772,6 +781,11 @@ async fn place_locked(
 				found.layer.last_active_at = now;
 				found.layer.storage_bytes = size.storage_bytes as i64;
 				storage::restoring(&mut found.layer)?;
+				if let Err(wait) =
+					inherit::resume(locked, tenant, space, &mut found.layer, restored).await?
+				{
+					return Ok(Err(wait));
+				}
 			}
 			found
 		}
@@ -1335,6 +1349,7 @@ pub(crate) async fn volume_placement(
 }
 
 mod bases;
+mod boot_patch;
 pub(crate) mod cluster;
 pub(crate) mod events;
 pub(crate) mod fold;
@@ -1664,11 +1679,7 @@ fn new_layer(
 		.task_generation(1)
 		.base_version(version.id)
 		.inherited_version_id(inherited.map(|v| v.id))
-		.inherited_snapshot(inherited.map(|v| {
-			reinhardt::db::orm::Json(
-				serde_json::json!({"id":v.id,"digest":v.digest,"manifest_bytes":v.manifest_bytes}),
-			)
-		}))
+		.inherited_snapshot(inherited.map(inherit::inherited_snapshot))
 		.space_ancestor_id(Some(space_ancestor.id))
 		.space_ancestor_seq(space_ancestor.seq)
 		.result_version_id(None)

@@ -228,6 +228,14 @@ impl PinnedDefinitions {
 				.iter()
 				.map(|(r, _)| (r.id.clone(), r.version.clone())),
 		);
+		Self::read(access, asked).await
+	}
+
+	/// Lock `asked` and read them, in one statement.
+	pub(crate) async fn read(
+		access: &mut Access,
+		mut asked: std::collections::BTreeSet<(String, String)>,
+	) -> Result<Self> {
 		access.exclude_preloaded_definitions(&mut asked);
 		let found = crate::apps::registry::models::Definition::pinned_in(
 			access.tx.native_mut(),
@@ -238,7 +246,13 @@ impl PinnedDefinitions {
 		Ok(Self { asked, found })
 	}
 
-	fn get(&self, reference: &EntityRef) -> Option<Result<Entry>> {
+	/// Whether this definition is registered and held.
+	pub(crate) fn holds(&self, reference: &EntityRef) -> bool {
+		self.found
+			.contains_key(&(reference.id.clone(), reference.version.clone()))
+	}
+
+	pub(crate) fn get(&self, reference: &EntityRef) -> Option<Result<Entry>> {
 		let key = (reference.id.clone(), reference.version.clone());
 		self.asked.contains(&key).then(|| {
 			let value = self.found.get(&key).ok_or_else(|| {

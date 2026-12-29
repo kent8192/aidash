@@ -130,6 +130,8 @@ fn snapshot_and_exclusive_prune() {
 	assert_eq!(*kind, EntryType::Link);
 	assert_eq!(link["linkpath"], "./work/a");
 	assert_eq!(link["AIDASH.file_size"], "3");
+	// Every name tells all about its file, whichever one a reader starts with.
+	assert_eq!(link["AIDASH.xattr.user.test"], "dmFsdWU=");
 	let offset = link["AIDASH.file_offset"].parse::<usize>().unwrap();
 	assert_eq!(&fs::read(&file).unwrap()[offset..offset + 3], b"abc");
 	fs::write(work.join("a"), "changed").unwrap();

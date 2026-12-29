@@ -142,9 +142,15 @@ pub fn scratch_file_read(operation: &str, input: &Value) -> bool {
 	}
 }
 
-/// File tools that may wait on Runner I/O.
+/// File and process tools that may wait on Runner I/O. Each caller releases the
+/// Run's authority around the Runner call, so a tool missing here never reaches
+/// the Execution Pod.
 pub fn pod_file_call(operation: &str, input: &Value) -> bool {
-	scratch_file_read(operation, input) || operation == "apply_patch"
+	scratch_file_read(operation, input)
+		|| matches!(
+			operation,
+			"apply_patch" | "process_list" | "process_log" | "process_stop"
+		)
 }
 
 /// Derive claims and output bounds for core operations from validated

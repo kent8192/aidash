@@ -734,9 +734,19 @@ test("an app sets up a Duty only after the person read it and chose an Agent", a
   const agent = { id: "clerk", version: "1.0.0" };
   expect(mutations.map((entry) => entry.body)).toEqual([
     draft,
-    { draft, digest: "sha256:stale", agent },
+    {
+      draft,
+      digest: "sha256:stale",
+      agent,
+      idempotency_key: expect.any(String),
+    },
     draft,
-    { draft, digest: "sha256:shown", agent },
+    {
+      draft,
+      digest: "sha256:shown",
+      agent,
+      idempotency_key: expect.any(String),
+    },
   ]);
 });
 

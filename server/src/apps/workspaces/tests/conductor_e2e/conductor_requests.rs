@@ -2775,6 +2775,14 @@ async fn a_waiting_item_request_never_fails_the_item(
 		)
 		.await
 		.unwrap();
+	// The item goes on, so the Conductor may wait for its team again.
+	let tasks = conductor(&s).await.recovery.team_tasks;
+	assert_eq!(
+		testing::conductor_wait(&s.runtime, s.run, Some(AbandoningWait::TeamWait), &tasks)
+			.await
+			.unwrap(),
+		None
+	);
 	drive(&s, "the item seat resumes with the answer", || async {
 		prompts(&shared, "reader/page-1").len() >= 2
 	})

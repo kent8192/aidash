@@ -255,7 +255,7 @@ test("Agent capability retries reuse keys only for the same Agent", async ({
   expect(calls[2].key).not.toBe(calls[0].key);
 });
 
-test("Agent settings follow the pinned Skill exposure policy", async ({
+test("Agent settings offer the deferred Skill tool under every exposure policy", async ({
   page,
 }) => {
   const panel = await openAgentSettings(page);
@@ -263,11 +263,8 @@ test("Agent settings follow the pinned Skill exposure policy", async ({
   const tool = (name: string) =>
     panel.getByRole("checkbox", { name, exact: true });
   await source.selectOption("alpha@1.0.0");
-  await expect(tool("skill_list")).toBeEnabled();
-  await expect(tool("skill_asset_read")).toHaveCount(0);
+  await expect(tool("skill_asset_read")).toBeEnabled();
   await source.selectOption("deferred@1.0.0");
-  for (const name of ["skill_list", "skill_load", "skill_read"])
-    await expect(tool(name)).toHaveCount(0);
   const asset = tool("skill_asset_read");
   await asset.uncheck();
   const saved: Record<string, unknown>[] = [];

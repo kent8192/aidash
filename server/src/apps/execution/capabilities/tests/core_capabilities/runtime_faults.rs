@@ -391,8 +391,15 @@ async fn disabled_admission_refuses_new_work_and_draining_preserves_saved_files(
 		c.f.store.clone(),
 		rx,
 	));
-	let (status,reset)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"expected_session_id":first["session_id"],"code":"raise RuntimeError('stale code ran')"})).await;
-	assert_eq!(status, 200, "{reset}");
+	// The new volume starts from the tree of the saved copy, which the worker
+	// builds once this asks for it (ADR 0255 §2c).
+	let reset = super::task_layer_lifecycle_tests::submit_once_placed(
+		&c,
+		run.id,
+		"python",
+		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"expected_session_id":first["session_id"],"code":"raise RuntimeError('stale code ran')"}),
+	)
+	.await;
 	let reset = operation_until(&c, run.id, "python", &reset["operation_id"], &["failed"]).await;
 	assert_eq!(reset["error"]["code"], "SESSION_RESET");
 	assert_eq!(reset["effects_may_have_occurred"], false);
