@@ -1,0 +1,3 @@
+DROP TRIGGER judgment_attempts_keep_their_verdict ON public.judgment_attempts;
+DROP TRIGGER completion_candidates_stay_settled ON public.completion_candidates;
+DROP TRIGGER completion_candidates_keep_their_submission ON public.completion_candidates;

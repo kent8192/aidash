@@ -1,0 +1,12 @@
+DROP POLICY workspace_isolation ON public.workspace_connections;
+ALTER TABLE public.workspace_connections NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.workspace_connections DISABLE ROW LEVEL SECURITY;
+DROP POLICY workspace_isolation ON public.plan_connections;
+ALTER TABLE public.plan_connections NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.plan_connections DISABLE ROW LEVEL SECURITY;
+DROP POLICY workspace_isolation ON public.credential_store_versions;
+ALTER TABLE public.credential_store_versions NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.credential_store_versions DISABLE ROW LEVEL SECURITY;
+DROP POLICY workspace_isolation ON public.credential_store_resources;
+ALTER TABLE public.credential_store_resources NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.credential_store_resources DISABLE ROW LEVEL SECURITY;

@@ -1,0 +1,1 @@
+DROP TRIGGER workspace_files_versions_are_immutable ON public.workspace_files;

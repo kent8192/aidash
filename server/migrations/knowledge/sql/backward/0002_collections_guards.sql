@@ -1,0 +1,1 @@
+DROP TRIGGER collection_record_versions_are_immutable ON public.collection_record_versions;

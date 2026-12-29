@@ -1,0 +1,2 @@
+DROP TRIGGER plugins_packages_are_immutable ON public.plugins;
+DROP TRIGGER workspace_agents_versions_are_immutable ON public.workspace_agents;
