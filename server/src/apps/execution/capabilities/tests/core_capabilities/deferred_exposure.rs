@@ -1420,14 +1420,19 @@ async fn goal_feedback_precedes_the_single_judged_completion(
 	assert_eq!(status, 200, "{body}");
 	let mut judgments = 0;
 	d.script(move |request, _| {
-		if request["tools"]
-			.as_array()
-			.is_some_and(|tools| !tools.is_empty())
-		{
+		let is_judge = request["messages"][0]["content"]
+			.to_string()
+			.contains("You judge whether a task's Goal has been met");
+		if !is_judge {
 			if judgments == 0 {
 				return Reply::Text("First draft.");
 			}
-			assert!(request.to_string().contains("Check the missing chart"));
+			let text = request.to_string();
+			assert!(
+				text.contains("the Goal is not yet met")
+					&& text.contains("falls short of the Goal"),
+				"{text}"
+			);
 			return Reply::Text("Reviewed the chart status.");
 		}
 		judgments += 1;
