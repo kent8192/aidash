@@ -2,8 +2,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0207_judgment_settings", "identity")
-		.add_dependency("identity", "0206_node_name_row_lock")
+	Migration::new("0208_judgment_settings", "identity")
+		.add_dependency("identity", "0207_read_recheck_indexes")
         .atomic(true)
         .add_operation(Operation::AddColumn {
             table: "tenants".into(),

@@ -74,30 +74,45 @@ pub trait BindingResolver: Send + Sync {
 	) -> Result<super::execution::Tools>;
 }
 
+/// What a Run needs of one of its Bindings to go on with its step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingDemand {
+	/// Current metadata policy and the exact digest. This grants no invocation and
+	/// does not require a dormant Decider's Catalog Approval.
+	Metadata,
+	/// Current authority. A refusal leaves the Binding out of the step.
+	Optional,
+	/// Current authority. A refusal fails the step.
+	Required,
+}
+
 /// Resource policy and retained installation approval are evaluated live. An
 /// active pointer is required at admission, but never replaces a retained Run
 /// revision or revokes it by itself.
+///
+/// Bindings come from a snapshot that `BindingSnapshot::validate` accepted, so
+/// each one's digest is known to be that of its definition.
 #[async_trait]
 pub trait BindingAuthority: Send + Sync {
 	/// Acquire current authority once per assembly or invocation boundary.
 	async fn refresh(&self, _outside: &mut crate::OutsideTx, _run: &Run) -> Result<()> {
 		Ok(())
 	}
+	/// Current authority for one invocation of `binding`.
 	async fn check(
 		&self,
 		outside: &mut crate::OutsideTx,
 		run: &Run,
 		binding: &ResolvedBinding,
 	) -> Result<()>;
-	/// Current metadata policy and exact digest, without granting invocation or
-	/// requiring a dormant Decider's Catalog Approval. Adapters that cannot
-	/// separate these authorities retain their stricter full check.
-	async fn check_metadata(
+	/// Check the Bindings of one step together and return those it may use, in
+	/// the order given. Only a [`BindingDemand::Optional`] one can be missing.
+	/// An adapter proves the Run's authority once for all of them, not once per
+	/// Binding (#2777).
+	async fn available<'a>(
 		&self,
 		outside: &mut crate::OutsideTx,
 		run: &Run,
-		binding: &ResolvedBinding,
-	) -> Result<()> {
-		self.check(outside, run, binding).await
-	}
+		bindings: Vec<(&'a ResolvedBinding, BindingDemand)>,
+	) -> Result<Vec<&'a ResolvedBinding>>;
 }

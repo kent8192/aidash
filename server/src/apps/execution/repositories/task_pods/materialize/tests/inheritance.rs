@@ -1011,8 +1011,10 @@ async fn judgment_layer_inherits_only_the_named_checkpoint_and_cannot_fold(
 				inherit::Attempt::Done(result)
 			}
 		};
-		if let std::ops::ControlFlow::Break(outcome) =
-			attempts.settle(&rig.store, Ok(attempt)).await
+		if let std::ops::ControlFlow::Break(outcome) = crate::database::test_root(async |outside| {
+			attempts.settle(outside, &rig.store, Ok(attempt)).await
+		})
+		.await
 		{
 			break outcome.unwrap().unwrap();
 		}

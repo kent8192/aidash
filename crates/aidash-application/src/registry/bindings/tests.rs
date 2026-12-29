@@ -787,6 +787,7 @@ async fn recovered_remote_snapshots_preserve_exclusions_and_provider_evidence_at
 	let tools = resolve_tools(&resolver, &run).await.unwrap();
 	// A Never tool stays out; a listable one stays a candidate (ADR 0139).
 	assert!(!tools.contains_key("duty_list"));
+	assert!(!live.steps.lock().unwrap()[0].contains_key("aidash.duty_list"));
 	// A remote Run hands work on through its Home, so these stay candidates (#1013).
 	assert!(tools.contains_key("agent_discover"));
 	assert!(tools.contains_key("task_delegate"));
@@ -943,7 +944,7 @@ async fn bundle_selections_reject_undeclared_ids_with_complete_defaults() {
 }
 
 use crate::ports::{
-	bindings::{BindingAuthority, BindingResolver, ProviderSet},
+	bindings::{BindingAuthority, BindingDemand, BindingResolver, ProviderSet},
 	execution::ExecutionTool,
 };
 
@@ -1376,6 +1377,10 @@ struct Live {
 	available: AtomicBool,
 	authorized: AtomicBool,
 	invocations: Arc<AtomicUsize>,
+	/// The Bindings of each step it was asked about, by ID.
+	steps: std::sync::Mutex<Vec<BTreeMap<String, BindingDemand>>>,
+	/// How often it was asked about one invocation.
+	checks: AtomicUsize,
 }
 impl Live {
 	fn new() -> Self {
@@ -1384,6 +1389,22 @@ impl Live {
 			available: AtomicBool::new(true),
 			authorized: AtomicBool::new(true),
 			invocations: Arc::new(AtomicUsize::new(0)),
+			steps: Default::default(),
+			checks: AtomicUsize::new(0),
+		}
+	}
+	fn authorize(&self, binding: &ResolvedBinding) -> Result<()> {
+		if self.disable_lookup.load(Ordering::SeqCst)
+			&& aidash_domain::tool::preinstalled::disabled(
+				&binding.identity.id,
+				&["aidash.memory_lookup".into()],
+			) {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+		}
+		if self.authorized.load(Ordering::SeqCst) {
+			Ok(())
+		} else {
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		}
 	}
 }
@@ -1420,18 +1441,32 @@ impl BindingAuthority for Live {
 		_: &Run,
 		binding: &ResolvedBinding,
 	) -> Result<()> {
-		if self.disable_lookup.load(Ordering::SeqCst)
-			&& aidash_domain::tool::preinstalled::disabled(
-				&binding.identity.id,
-				&["aidash.memory_lookup".into()],
-			) {
-			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+		self.checks.fetch_add(1, Ordering::SeqCst);
+		self.authorize(binding)
+	}
+	async fn available<'a>(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Run,
+		bindings: Vec<(&'a ResolvedBinding, BindingDemand)>,
+	) -> Result<Vec<&'a ResolvedBinding>> {
+		self.steps.lock().unwrap().push(
+			bindings
+				.iter()
+				.map(|(binding, demand)| (binding.identity.id.clone(), *demand))
+				.collect(),
+		);
+		let mut available = vec![];
+		for (binding, demand) in bindings {
+			match self.authorize(binding) {
+				Err(Error::ForbiddenBecause(_)) if demand == BindingDemand::Optional => {}
+				authorized => {
+					authorized?;
+					available.push(binding);
+				}
+			}
 		}
-		if self.authorized.load(Ordering::SeqCst) {
-			Ok(())
-		} else {
-			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
-		}
+		Ok(available)
 	}
 }
 struct Echo {
@@ -2146,6 +2181,14 @@ impl BindingAuthority for CurrentProviders {
 		_: &ResolvedBinding,
 	) -> Result<()> {
 		Ok(())
+	}
+	async fn available<'a>(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Run,
+		bindings: Vec<(&'a ResolvedBinding, BindingDemand)>,
+	) -> Result<Vec<&'a ResolvedBinding>> {
+		Ok(bindings.into_iter().map(|(binding, _)| binding).collect())
 	}
 }
 /// Provider code that always derives a batchable call, so only the Binding decides.
@@ -3062,4 +3105,152 @@ async fn preinstalled_lookup_disappears_from_discovery_and_loaded_aliases_stop_d
 		cap.alias.as_str(),
 		"notes_read" | "memory_list" | "memory_grep"
 	)));
+}
+
+/// An authority proves the Run again for each question, so a step asks one
+/// question about all its Bindings (#2777).
+#[tokio::test]
+async fn a_step_asks_its_authority_about_all_its_bindings_at_once() {
+	let mut catalog = Catalog::new();
+	for op in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
+		catalog.core(op);
+	}
+	let run = snapshot_run(
+		snapshot(&mut catalog, &agent_config(), false)
+			.await
+			.unwrap(),
+	);
+	let bindings = &run.context.binding_snapshot.as_ref().unwrap().bindings;
+	let live = Arc::new(Live::new());
+	live.disable_lookup.store(true, Ordering::SeqCst);
+	let resolver = execution::PinnedResolver {
+		providers: live.clone(),
+		authority: live.clone(),
+		sessions: None,
+	};
+
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
+
+	let steps = live.steps.lock().unwrap().clone();
+	let [asked] = steps.as_slice() else {
+		panic!("a step asks once, not {} times", steps.len());
+	};
+	assert_eq!(live.checks.load(Ordering::SeqCst), 0);
+	assert_eq!(asked.len(), bindings.len());
+	assert_eq!(asked["aidash.thread_read"], BindingDemand::Required);
+	assert_eq!(asked["aidash.memory_read"], BindingDemand::Optional);
+	assert!(tools.contains_key("thread_read"));
+	assert!(tools.contains_key("memory_amend"));
+	assert!(
+		!tools.contains_key("memory_read"),
+		"a refused optional tool stays out of the step"
+	);
+
+	live.authorized.store(false, Ordering::SeqCst);
+	assert!(
+		matches!(
+			resolve_tools(&resolver, &run).await,
+			Err(Error::ForbiddenBecause(_))
+		),
+		"a refused required Binding fails the step"
+	);
+}
+
+/// No Agent can bind a Decider any more, but a Run that pins one for its context
+/// sources needs only the metadata.
+#[test]
+fn a_context_selection_decider_is_asked_for_its_metadata_only() {
+	let mut definition = crate::registry::system::approval_decider().unwrap();
+	let binding = |definition: &Entry| ResolvedBinding {
+		identity: reference("decider"),
+		digest: aidash_domain::registry::rules::digest(&serde_json::to_value(definition).unwrap()),
+		installation: None,
+		definition: definition.clone(),
+		origin: BindingOrigin::Explicit,
+		alias: None,
+		narrow: Default::default(),
+		provider_contract_digest: Some("contract".into()),
+		provider_implementation: Some("implementation".into()),
+		excluded_reason: None,
+	};
+	let agent = reference("agent");
+	assert_eq!(
+		execution::demand(&agent, &binding(&definition)),
+		BindingDemand::Required
+	);
+	definition.config["hook"] =
+		serde_json::to_value(aidash_domain::decision::Hook::ContextSelection).unwrap();
+	assert_eq!(
+		execution::demand(&agent, &binding(&definition)),
+		BindingDemand::Metadata
+	);
+}
+
+/// Every step loads the same snapshot anew (#2777).
+#[tokio::test]
+async fn a_snapshot_is_proven_once_and_a_changed_one_again() {
+	let saved = snapshot(&mut Catalog::new(), &agent_config(), false)
+		.await
+		.unwrap();
+	let mut changed = saved.clone();
+	let definition = &mut changed.bindings[0].definition;
+	definition.description.insert("en".into(), "changed".into());
+	let proven = execution::ProvenSnapshots::new();
+	let proofs = std::cell::Cell::new(0);
+	let digest = |snapshot: &BindingSnapshot| {
+		proven.digest(snapshot, |snapshot| {
+			proofs.set(proofs.get() + 1);
+			snapshot.validate()?;
+			Ok("saved".into())
+		})
+	};
+
+	for _ in 0..2 {
+		assert_eq!(digest(&saved.clone()).unwrap(), "saved");
+	}
+	assert_eq!(proofs.get(), 1);
+
+	for _ in 0..2 {
+		assert!(digest(&changed).is_err());
+	}
+	assert_eq!(proofs.get(), 3, "a refusal is not kept");
+
+	let mut other = saved.clone();
+	for version in 0..execution::ProvenSnapshots::KEPT {
+		other.agent.version = version.to_string();
+		proven.digest(&other, |_| Ok(version.to_string())).unwrap();
+	}
+	assert_eq!(digest(&saved).unwrap(), "saved");
+	assert_eq!(proofs.get(), 4, "only the latest are kept");
+}
+
+#[tokio::test]
+async fn a_step_refuses_a_changed_snapshot_after_it_accepted_the_admitted_one() {
+	let live = Arc::new(Live::new());
+	let resolver = execution::PinnedResolver {
+		providers: live.clone(),
+		authority: live,
+		sessions: None,
+	};
+	let mut run = snapshot_run(
+		snapshot(&mut Catalog::new(), &agent_config(), false)
+			.await
+			.unwrap(),
+	);
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
+	let (_, tool) = tools.first_key_value().unwrap();
+
+	let bindings = &mut run.context.binding_snapshot.as_mut().unwrap().bindings;
+	let definition = &mut bindings[0].definition;
+	definition.description.insert("en".into(), "changed".into());
+
+	assert!(matches!(
+		resolve_tools(&resolver, &run).await,
+		Err(Error::Domain(aidash_domain::Error::Invalid(_)))
+	));
+	let admitted = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| tool.admit(outside, &run, json!({})).await,
+	));
+	assert!(matches!(admitted.await, Err(Error::Conflict(_))));
 }

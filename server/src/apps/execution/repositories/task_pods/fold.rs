@@ -1975,7 +1975,7 @@ pub(super) async fn judgment_base(
 		if selected.as_ref().map(|r| r.id) != pin.checkpoint || selected.is_none() {
 			return Err(Error::TransactionPending);
 		}
-		return match inherit::from_layer(locked, tenant, space, task, &layer).await? {
+		return match inherit::from_layer(locked, tenant, space, task, &layer, None).await? {
 			inherit::Inherited::Adopted {
 				work,
 				inherited,

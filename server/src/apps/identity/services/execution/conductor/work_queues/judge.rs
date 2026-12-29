@@ -3247,7 +3247,12 @@ async fn release_legacy_proof_holds(
 		else {
 			continue;
 		};
-		if candidate.unknown_hold_recorded(&mut **access.tx).await? {
+		let durable = durable_judge_attempts(&mut **access.tx, &candidate, creator_run_id).await?;
+		let attempt_id = latest_judge_attempt_id(&candidate, &durable);
+		if candidate
+			.unknown_hold_recorded(attempt_id, &mut **access.tx)
+			.await?
+		{
 			continue;
 		}
 		state
@@ -3380,7 +3385,9 @@ async fn reconcile_expired_started_judge(
 			"Judge generation {generation} (attempt {attempt_id}) was dispatched without a recorded receipt before its lease expired; automatic re-dispatch is blocked to prevent duplicate provider calls or debits. Reconcile the outcome or explicitly authorize a fresh attempt."
 		);
 		if candidate.exec.phase == ItemPhase::ReadyToJudge {
-			let attempt_index = durable.last().map_or(0, |a| a.attempt_index);
+			let attempt_index = durable
+				.last()
+				.map_or(0, |a| u8::try_from(a.attempt_index).unwrap_or(u8::MAX));
 			state
 				.change_in(
 					&f.store,
@@ -3896,7 +3903,7 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 				&mut **access.tx,
 				&candidate.tenant,
 				creator_run_id,
-				&candidate.attempt_meta_key(latest.attempt_index),
+				&candidate.attempt_meta_key(u8::try_from(latest.attempt_index).unwrap_or(u8::MAX)),
 				&candidate.receipt_identity(),
 			)
 			.await?
@@ -5908,9 +5915,7 @@ async fn apply_judgment_in_tx(
 			if let Some(event) = prog.history.last_mut() {
 				event.judgment_run = progress.as_ref().map(|p| {
 					let mut activity = p.state.activity();
-					if let AppliedDecision::Verdict(judgment) = &decision {
-						activity.judgment = Some((**judgment).clone());
-					}
+					activity.judgment = Some(judgment.clone());
 					activity
 				});
 			}

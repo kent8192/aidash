@@ -270,7 +270,9 @@ async fn place(
 			(other, _) => other,
 		};
 		wake_checkpoint_work();
-		if let std::ops::ControlFlow::Break(outcome) = attempts.settle(store, attempt).await {
+		if let std::ops::ControlFlow::Break(outcome) =
+			attempts.settle(outside, store, attempt).await
+		{
 			match outcome? {
 				Ok(binding) => return Ok(binding),
 				Err(PlacementWait::Checkpoint(_)) => {

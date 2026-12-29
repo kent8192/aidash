@@ -32,7 +32,7 @@ impl Default for Limits {
 	}
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(rename = "JudgmentSettings")]
 pub struct Settings {
