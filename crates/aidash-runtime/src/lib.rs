@@ -1,5 +1,5 @@
 //! Process supervision and bounded drain, independent of HTTP and persistence.
-use aidash_application::{Error, Result, lifecycle::StopToken};
+use aidash_application::{Error, Result};
 use std::{collections::HashMap, future::Future, time::Duration};
 use tokio::{
 	sync::watch,
@@ -44,12 +44,9 @@ impl Supervisor {
 		}
 	}
 
+	/// Supply this receiver to the harness Worker and each maintenance loop.
 	pub fn stop_receiver(&self) -> watch::Receiver<bool> {
 		self.stop.subscribe()
-	}
-
-	pub fn stop_token(&self) -> StopToken {
-		StopToken::new(self.stop.subscribe())
 	}
 
 	// Hand Tokio a pointer for both kinds of task. Moving a large inline
@@ -78,10 +75,17 @@ impl Supervisor {
 	pub async fn shutdown(mut self) -> Result<()> {
 		self.stop.send_replace(true);
 		let drained = tokio::time::timeout(self.drain_timeout, async {
-			while let Some(result) = self.workers.join_next().await {
-				result.map_err(|error| Error::Unavailable(format!("worker failed: {error}")))??;
+			// A sibling's failure cannot cancel another Slot's checkpoint.
+			let mut outcome = Ok(());
+			while let Some(result) = self.workers.join_next_with_id().await {
+				if !matches!(&result, Ok((_, Ok(())))) {
+					let failure = stopped("worker", &self.names, Some(result));
+					if outcome.is_ok() {
+						outcome = Err(failure);
+					}
+				}
 			}
-			Ok(())
+			outcome
 		})
 		.await;
 		self.workers.shutdown().await;
@@ -93,10 +97,31 @@ impl Supervisor {
 		self.run_with_shutdown(shutdown, || {}).await
 	}
 
+	/// Stop on SIGTERM (including Kubernetes scale-in) or Ctrl+C. A signal
+	/// registration failure also closes admission and drains accepted work.
+	pub async fn run_until_signal(self, close_admission: impl FnOnce()) -> Result<()> {
+		self.supervise(shutdown_signal(), close_admission).await
+	}
+
 	/// Close inbound admission before draining any already accepted worker steps.
 	pub async fn run_with_shutdown(
-		mut self,
+		self,
 		shutdown: impl Future<Output = ()>,
+		close_admission: impl FnOnce(),
+	) -> Result<()> {
+		self.supervise(
+			async {
+				shutdown.await;
+				Ok(())
+			},
+			close_admission,
+		)
+		.await
+	}
+
+	async fn supervise(
+		mut self,
+		shutdown: impl Future<Output = std::io::Result<()>>,
 		close_admission: impl FnOnce(),
 	) -> Result<()> {
 		// allow-same-task-mux: top-level process supervisor watches OS shutdown signal and JoinSet exits; no DB tx, provider, or Runner work
@@ -104,7 +129,7 @@ impl Supervisor {
 			// A service may finish after observing the same shutdown signal.
 			// Prefer the ready shutdown branch before treating that exit as failure.
 			biased;
-			_ = shutdown => None,
+			signal = shutdown => signal.err().map(|error| Error::Unavailable(format!("shutdown signal: {error}"))),
 			result = self.workers.join_next_with_id(), if !self.workers.is_empty() => {
 				Some(stopped("worker", &self.names, result))
 			},
@@ -119,6 +144,21 @@ impl Supervisor {
 			None => drained,
 		}
 	}
+}
+
+async fn shutdown_signal() -> std::io::Result<()> {
+	#[cfg(unix)]
+	{
+		use tokio::signal::unix::{SignalKind, signal};
+		let mut terminate = signal(SignalKind::terminate())?;
+		// allow-same-task-mux: only process signals, no application work
+		tokio::select! {
+			_ = terminate.recv() => Ok(()),
+			result = tokio::signal::ctrl_c() => result,
+		}
+	}
+	#[cfg(not(unix))]
+	tokio::signal::ctrl_c().await
 }
 
 /// Name what ended, because it ends the whole process.
@@ -148,26 +188,8 @@ impl Drop for Supervisor {
 	}
 }
 
-pub mod app_pods;
 pub mod background;
-
-pub mod generation;
-
-pub mod semantic;
-
-pub mod capabilities;
-
-pub mod outbound;
-
-pub mod references;
-
-pub mod reclamation;
-
-pub mod sandbox;
-pub mod transactions;
-
 pub mod child;
-
-pub mod dashboard;
-
+pub mod maintenance;
 pub mod open_files;
+pub mod sandbox;

@@ -6,9 +6,8 @@ import type {
 import { spreadsheetErrorCode } from "./spreadsheet-types.ts";
 
 /**
- * Parses CSV and XLSX File versions off the main thread. ExcelJS is large, so
- * this Worker is created only when a spreadsheet File preview opens and is
- * terminated when the preview closes.
+ * Parses CSV and XLSX off the main thread. ExcelJS is large, so this Worker is
+ * created only when a spreadsheet opens and ends when its preview closes.
  */
 interface WorkerScope {
   onmessage: ((event: MessageEvent<SpreadsheetWorkerRequest>) => void) | null;

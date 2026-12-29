@@ -41,7 +41,7 @@ fn each_destination_selects_its_client() {
 	assert!(matches!(
 		clients.select(&access(Some(Destination::Forbidden))),
 		Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied
+			aidash_domain::ForbiddenReason::NotGranted
 		))
 	));
 }
@@ -58,7 +58,7 @@ async fn a_name_resolving_to_loopback_is_refused_before_connecting() {
 		.unwrap_err();
 	assert!(matches!(
 		send_error(error),
-		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted)
 	));
 	assert!(
 		tokio::time::timeout(Duration::from_millis(200), listener.accept())

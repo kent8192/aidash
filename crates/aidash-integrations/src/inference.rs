@@ -22,46 +22,134 @@ use std::sync::Arc;
 mod cache;
 pub mod cache_salt;
 pub use cache_salt::{CacheSaltKey, CacheSaltKeys};
+mod issuer;
+pub use issuer::CapabilityIssuer;
 mod provider_activity;
 pub mod responses;
 pub(crate) mod streaming_body;
+pub use streaming_body::{MediaOpener, OpenedMedia};
+
+const MAX_CAPTURE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub struct OpenRouterProvider {
-	pub clients: crate::keyless::Clients,
-	pub config: ModelConfig,
-	pub access: Arc<dyn ProviderAccess>,
-	pub context: Context,
-	/// This node's Cache Salt Keys; `None` rejects every salted request.
-	pub cache_salt: Option<CacheSaltKeys>,
+	clients: crate::keyless::Clients,
+	config: ModelConfig,
+	access: Arc<dyn ProviderAccess>,
+	context: Context,
+	/// This deployment's Cache Salt Keys; `None` rejects every salted request.
+	cache_salt: Option<CacheSaltKeys>,
 	/// Optional opener for streaming [`aidash_domain::media::MediaHandle`] parts (ADR 0246).
-	pub media_opener: Option<Arc<dyn aidash_application::ports::execution::media::MediaOpener>>,
+	media_opener: Option<Arc<dyn MediaOpener>>,
 }
 
-impl OpenRouterProvider {
-	fn call_context(
-		&self,
-		operation: Operation,
-		max_output_tokens: Option<u32>,
-		cache_breakpoints: bool,
-		extended_cache_ttl: bool,
-		provider_tools: Vec<aidash_domain::tool::provider_tools::PinnedTool>,
-	) -> Context {
-		let mut context = self.context.clone();
-		context.inference = Some(Inference {
-			provider_tools,
-			model: self.config.model_id.clone(),
-			operations: vec![operation],
-			max_output_tokens,
-			cache_breakpoints,
-			extended_cache_ttl,
-			call: None,
-			hosts: vec![],
-		});
-		context
+/// The broker authenticates this exact subject and checks the current lease.
+/// A refreshed or rotated credential never changes the originating Run.
+pub fn run_subject(context: &Context) -> Result<aidash_capability::RunSubject> {
+	let refused = || Error::ForbiddenBecause(aidash_domain::ForbiddenReason::WrongScope);
+	let run = context.run.ok_or_else(refused)?;
+	let call = context
+		.inference
+		.as_ref()
+		.and_then(|scope| scope.call)
+		.ok_or_else(refused)?;
+	if context.workspace_id != run.workspace_id
+		|| context.maintenance.is_some()
+		|| run.workspace_id.get().is_nil()
+		|| run.task_id.get().is_nil()
+		|| run.run_id.get().is_nil()
+		|| run.generation.get() <= 0
+		|| call.is_nil()
+	{
+		return Err(refused());
 	}
+	Ok(aidash_capability::RunSubject {
+		workspace_id: run.workspace_id.get(),
+		task_id: run.task_id.get(),
+		run_id: run.run_id.get(),
+		execution_generation: run.generation.get(),
+		call,
+	})
 }
 
-/// Evaluate current catalog evidence and the Tenant requirement for either wire API.
+/// Bind a Worker reservation to its lease and admitted model. No operation
+/// can be minted until the transport sets the exact request bounds.
+pub fn run_context(
+	run: aidash_domain::RunAuthority,
+	attempt: aidash_domain::ids::AttemptId,
+	credential_id: Option<uuid::Uuid>,
+	data_protection: aidash_domain::data_protection::DataProtection,
+	model: &str,
+) -> Result<Context> {
+	let context = Context {
+		workspace_id: run.workspace_id,
+		run: Some(run),
+		maintenance: None,
+		provider_credential_id: credential_id,
+		data_protection,
+		inference: Some(Inference {
+			provider_tools: vec![],
+			model: model.to_owned(),
+			operations: vec![],
+			max_output_tokens: None,
+			cache_breakpoints: false,
+			extended_cache_ttl: false,
+			call: Some(attempt.get()),
+		}),
+	};
+	run_subject(&context)?;
+	Ok(context)
+}
+
+/// Discovery and inference keep the same attempt ID. Never replace a missing
+/// reservation with a newly generated ID.
+fn scoped_context(base: &Context, mut scope: Inference) -> Result<Context> {
+	let mut context = base.clone();
+	if base.run.is_some() {
+		let subject = run_subject(base)?;
+		if base
+			.inference
+			.as_ref()
+			.is_some_and(|admitted| admitted.model != scope.model)
+		{
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
+		}
+		scope.call = Some(subject.call);
+	}
+	context.inference = Some(scope);
+	Ok(context)
+}
+
+fn call_context(base: &Context, config: &ModelConfig, request: &ModelRequest) -> Result<Context> {
+	if request.cache_scope.as_ref().is_some_and(|scope| {
+		!base.workspace_id.get().is_nil() && scope.workspace_id != base.workspace_id
+	}) || base.run.is_some_and(|authority| {
+		request
+			.routing_run
+			.is_some_and(|run| run != authority.run_id.get())
+	}) {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
+	}
+	scoped_context(
+		base,
+		Inference {
+			provider_tools: request.provider_tools.clone(),
+			model: config.model_id.clone(),
+			operations: vec![Operation::Chat],
+			max_output_tokens: request.max_output_tokens,
+			cache_breakpoints: request.cache_breakpoints,
+			extended_cache_ttl: request.cache_breakpoints
+				&& request.cache_ttl
+					== Some(aidash_domain::provider::cache::ResolvedCacheTtl::OneHour),
+			call: None,
+		},
+	)
+}
+
+/// Evaluate current catalog evidence and the Workspace requirement for either wire API.
 pub(crate) async fn verified_routes(
 	outside: &mut aidash_application::OutsideTx,
 	clients: &crate::keyless::Clients,
@@ -70,9 +158,13 @@ pub(crate) async fn verified_routes(
 	context: &Context,
 	request: &ModelRequest,
 ) -> Result<Vec<String>> {
-	let mut media_routes =
+	let media_routes =
 		verified_media_routes(outside, clients, config, access, context, request).await?;
-	let routes = crate::data_protection::zdr_routes(
+	if !media_routes.is_empty() {
+		// Both endpoint and retention evidence were verified together just now.
+		return Ok(media_routes);
+	}
+	crate::data_protection::zdr_routes(
 		outside,
 		access,
 		context,
@@ -81,29 +173,7 @@ pub(crate) async fn verified_routes(
 		&Source::configured(&config.provider_credential, &None),
 		&config.model_id,
 	)
-	.await?;
-	if !routes.is_empty() {
-		if config
-			.provider_route
-			.as_ref()
-			.is_some_and(|route| !routes.contains(&route.tag))
-		{
-			return Err(Error::Invalid(
-				"Zero Data Retention: pinned route is unavailable".into(),
-			));
-		}
-		if media_routes.is_empty() {
-			media_routes = routes;
-		} else {
-			media_routes.retain(|tag| routes.contains(tag));
-			if media_routes.is_empty() {
-				return Err(Error::Invalid(
-					"Zero Data Retention: no approved media route".into(),
-				));
-			}
-		}
-	}
-	Ok(media_routes)
+	.await
 }
 
 /// Judges every candidate's approval evidence at `now`. Discovery can take
@@ -231,18 +301,12 @@ async fn verified_media_routes(
 	}
 	// Reject expired evidence before spending a catalog round trip.
 	evidence_candidates(config, &formats, chrono::Utc::now())?;
-	let protection =
-		crate::data_protection::context(outside, access, &discovery_context(context, config))
-			.await?;
-	let access = access
-		.resolve(
-			outside,
-			&protection,
-			&config.endpoint,
-			&Source::configured(&config.provider_credential, &None),
-		)
+	let discovery = discovery_context(context, &config.model_id)?;
+	let source = Source::configured(&config.provider_credential, &None);
+	let grant = access
+		.resolve(outside, &discovery, &config.endpoint, &source)
 		.await?;
-	let mut url = reqwest::Url::parse(&access.endpoint)
+	let mut url = reqwest::Url::parse(&grant.endpoint)
 		.map_err(|_| Error::Invalid("invalid OpenRouter endpoint".into()))?;
 	{
 		let mut segments = url
@@ -257,28 +321,14 @@ async fn verified_media_routes(
 		}
 		segments.push("endpoints");
 	}
-	let client = clients.select(&access)?;
+	let client = clients.select(&grant)?;
 	let mut endpoints = client.get(url).timeout(std::time::Duration::from_secs(15));
-	let requirement = context.data_protection.requirement();
-	let mut zdr = requirement.checks_routes().then(|| {
-		client
-			.get(format!(
-				"{}/endpoints/zdr",
-				access.endpoint.trim_end_matches('/')
-			))
-			.timeout(std::time::Duration::from_secs(15))
-	});
-	if !access.bearer.expose_secret().is_empty() {
-		endpoints = endpoints.bearer_auth(access.bearer.expose_secret());
-		zdr = zdr.map(|request| request.bearer_auth(access.bearer.expose_secret()));
+	if !grant.bearer.expose_secret().is_empty() {
+		endpoints = endpoints.bearer_auth(grant.bearer.expose_secret());
 	}
-	let (endpoints, zdr) = outside
+	let endpoints = outside
 		.exclusive(async || {
 			let endpoints = endpoints.send().await.map_err(crate::keyless::send_error)?;
-			let zdr = match zdr {
-				Some(request) => Some(request.send().await.map_err(crate::keyless::send_error)?),
-				None => None,
-			};
 			if !endpoints.status().is_success() {
 				return Err(crate::response::provider_rejection(
 					endpoints,
@@ -286,22 +336,25 @@ async fn verified_media_routes(
 				)
 				.await);
 			}
-			let zdr = if let Some(response) = zdr {
-				if !response.status().is_success() {
-					return Err(crate::response::provider_rejection(
-						response,
-						config.provider_credential.is_some(),
-					)
-					.await);
-				}
-				Some(crate::response::json::<Value>(response, 8 * 1024 * 1024).await?)
-			} else {
-				None
-			};
-			let endpoints = crate::response::json::<Value>(endpoints, 2 * 1024 * 1024).await?;
-			Ok::<_, Error>((endpoints, zdr))
+			crate::response::json::<Value>(endpoints, 2 * 1024 * 1024).await
 		})
 		.await?;
+	let requirement = context.data_protection.requirement();
+	let zdr = if requirement.checks_routes() {
+		Some(
+			crate::data_protection::zdr_catalog(
+				outside,
+				access,
+				&discovery,
+				clients,
+				&config.endpoint,
+				&source,
+			)
+			.await?,
+		)
+	} else {
+		None
+	};
 	let modalities = endpoints
 		.pointer("/data/architecture/input_modalities")
 		.and_then(Value::as_array)
@@ -338,21 +391,7 @@ async fn verified_media_routes(
 				"OpenRouter endpoint list unavailable",
 			)
 		})?;
-	let zdr = zdr
-		.as_ref()
-		.map(|body| {
-			body.get("data")
-				.and_then(Value::as_array)
-				.map(Vec::as_slice)
-				.ok_or_else(|| {
-					Error::upstream(
-						Service::ModelProvider,
-						"call model provider",
-						"OpenRouter ZDR endpoint list unavailable",
-					)
-				})
-		})
-		.transpose()?;
+	let zdr = zdr.as_deref();
 	// Evidence may have expired while the catalog requests were in flight.
 	let mut candidates = evidence_candidates(config, &formats, chrono::Utc::now())?;
 	let mut eligible = Vec::new();
@@ -388,19 +427,19 @@ async fn verified_media_routes(
 	Ok(eligible)
 }
 
-fn discovery_context(context: &Context, config: &ModelConfig) -> Context {
-	let mut context = context.clone();
-	context.inference = Some(Inference {
-		provider_tools: vec![],
-		model: config.model_id.clone(),
-		operations: vec![Operation::Discovery],
-		max_output_tokens: Some(1),
-		cache_breakpoints: false,
-		extended_cache_ttl: false,
-		call: None,
-		hosts: vec![],
-	});
-	context
+pub(crate) fn discovery_context(context: &Context, model: &str) -> Result<Context> {
+	scoped_context(
+		context,
+		Inference {
+			provider_tools: vec![],
+			model: model.into(),
+			operations: vec![Operation::Discovery],
+			max_output_tokens: Some(1),
+			cache_breakpoints: false,
+			extended_cache_ttl: false,
+			call: None,
+		},
+	)
 }
 
 /// OpenRouter data requirements and route controls shared by both transports.
@@ -451,10 +490,17 @@ fn eligible_route(
 	if matches.is_empty() {
 		reasons.push(RouteReason::EndpointMissing);
 	}
-	if let Some(reason) = zdr.and_then(|catalog| {
-		crate::data_protection::pinned_route_refusal(catalog, model, tag, requirement)
-	}) {
-		reasons.push(reason);
+	if let Some(catalog) = zdr {
+		if let Some(reason) =
+			crate::data_protection::pinned_route_refusal(catalog, model, tag, requirement)
+		{
+			reasons.push(reason);
+		} else if !aidash_domain::data_protection::admitted_routes(catalog, model, requirement)
+			.is_ok_and(|routes| routes.iter().any(|route| route == tag))
+		{
+			// provider.only would also admit a safety-retention child of this tag.
+			reasons.push(RouteReason::SafetyRetentionOnly);
+		}
 	}
 	reasons
 }
@@ -470,7 +516,7 @@ pub fn provider(
 	salted_provider(clients, config, access, context, None)
 }
 
-/// A provider that salts requests carrying a Cache Scope with this node's keys.
+/// A provider that salts requests carrying a Cache Scope with this deployment's keys.
 pub fn salted_provider(
 	clients: crate::keyless::Clients,
 	config: ModelConfig,
@@ -488,7 +534,7 @@ pub fn salted_provider_with_media(
 	access: Arc<dyn ProviderAccess>,
 	context: Context,
 	cache_salt: Option<CacheSaltKeys>,
-	media_opener: Option<Arc<dyn aidash_application::ports::execution::media::MediaOpener>>,
+	media_opener: Option<Arc<dyn MediaOpener>>,
 ) -> Result<Arc<dyn ModelProvider>> {
 	config.validate_provider_route_structure()?;
 	config.validate_model_variant()?;
@@ -545,22 +591,57 @@ pub fn salted_provider_with_media(
 				media_opener,
 			}))
 		}
-		// ChatGPT plan usage reaches only the Responses API (ADR 0007).
-		"chatgpt" if config.uses_plan_connection() => {
-			config.request_timeout()?;
-			config.stream_stall_timeout()?;
-			config.validate_plan_usage()?;
-			Ok(Arc::new(responses::ResponsesProvider {
-				clients,
-				config,
-				access,
-				context,
-				cache_salt,
-				media_opener,
-			}))
-		}
+		"chatgpt" => Err(Error::Plan(
+			aidash_domain::plan_connections::Failure::PersonalWorkspaceOnly,
+		)),
 		_ => Err(Error::Invalid("unsupported model provider".into())),
 	}
+}
+
+/// Build the Responses transport for one Personal Workspace Run. The server
+/// supplies the owner's Scope and PlanAccess (or its policy-reloading wrapper).
+/// The generic provider constructors cannot authorize a plan.
+pub fn plan_provider(
+	clients: crate::keyless::Clients,
+	config: ModelConfig,
+	access: Arc<dyn ProviderAccess>,
+	scope: aidash_domain::plan_connections::Scope,
+	context: Context,
+	cache_salt: Option<CacheSaltKeys>,
+	media_opener: Option<Arc<dyn MediaOpener>>,
+) -> Result<Arc<dyn ModelProvider>> {
+	use aidash_domain::plan_connections::Failure;
+	if context.workspace_id != scope.workspace_id()
+		|| context
+			.run
+			.is_none_or(|run| run.workspace_id != scope.workspace_id())
+		|| context.maintenance.is_some()
+		|| context.provider_credential_id.is_some()
+	{
+		return Err(Error::Plan(Failure::PersonalWorkspaceOnly));
+	}
+	if !config.uses_plan_connection() {
+		return Err(Error::Plan(Failure::Misconfigured));
+	}
+	config.validate_plan_usage()?;
+	config.validate_wire_api()?;
+	config.validate_model_variant()?;
+	aidash_domain::provider_credentials::validate_grants(
+		&config.endpoint,
+		&config.provider,
+		config.provider_credential.as_deref(),
+		config.plan_connection.as_deref(),
+	)?;
+	config.request_timeout()?;
+	config.stream_stall_timeout()?;
+	Ok(Arc::new(responses::ResponsesProvider {
+		clients,
+		config,
+		access,
+		context,
+		cache_salt,
+		media_opener,
+	}))
 }
 
 #[async_trait]
@@ -596,7 +677,7 @@ impl ModelProvider for OpenRouterProvider {
 					)));
 				}
 
-				// Derive the salt before any provider traffic: a node without the
+				// Derive the salt before any provider traffic: a deployment without the
 				// requested key version sends nothing rather than an unsalted request.
 				let salt = request
 					.cache_scope
@@ -606,7 +687,7 @@ impl ModelProvider for OpenRouterProvider {
 							.as_ref()
 							.ok_or_else(|| {
 								Error::Invalid(format!(
-									"Cache Salt Key v{} is not configured on this node",
+									"Cache Salt Key v{} is not configured on this deployment",
 									scope.key_version
 								))
 							})?
@@ -633,18 +714,10 @@ impl ModelProvider for OpenRouterProvider {
 						)));
 					}
 				}
-				let mut context = crate::data_protection::context(
+				let context = crate::data_protection::context(
 					outside,
 					self.access.as_ref(),
-					&self.call_context(
-						Operation::Chat,
-						request.max_output_tokens,
-						request.cache_breakpoints,
-						request.cache_breakpoints
-							&& request.cache_ttl
-								== Some(aidash_domain::provider::cache::ResolvedCacheTtl::OneHour),
-						request.provider_tools.clone(),
-					),
+					&call_context(&self.context, &self.config, &request)?,
 				)
 				.await?;
 				aidash_application::provider_tools::admit_request(
@@ -671,62 +744,29 @@ impl ModelProvider for OpenRouterProvider {
 				let controls_envelope =
 					chat_controls_envelope(&self.config, &request, preferences.as_ref(), streaming);
 				validate_provider_tools_slice(&controls_envelope, &request.provider_tools)?;
-				let replayed = closing_replay_opt(
-					&self.config,
-					aidash_domain::model::WireApi::Chat,
-					&controls_envelope,
-					session.clone(),
+				let wire_body = aidash_domain::provider::wire::build_chat_wire_body(
+					&request,
+					&aidash_domain::provider::wire::ChatWireControls {
+						model: &self.config.model_id,
+						salt: salt.as_deref(),
+						is_openrouter: self.config.is_openrouter(),
+						reasoning_effort: self.config.reasoning_effort,
+						provider_preferences: preferences.as_ref(),
+						session_id: session.as_deref(),
+						explicit_cache_only: self.config.explicit_cache_only(),
+						streaming,
+					},
+				)?;
+				cache::observe_wire_body(
+					&wire_body,
+					&request.content_parts,
+					&request,
+					&self.config.provider,
+					session.as_deref(),
+					self.cache_salt.as_ref(),
 					progress,
 				)?;
-				let (wire_body, session, parts_for_stream) = match replayed {
-					Some((body, replay_session)) => {
-						// A captured prefix keeps the markers it was sent with, so
-						// this call needs the authority to send them again. It is only
-						// replayed when this model accepts them.
-						let inference = context.inference.as_mut().expect("inference context");
-						inference.cache_breakpoints |=
-							aidash_domain::provider::has_breakpoints(&body);
-						inference.extended_cache_ttl |=
-							aidash_domain::provider::has_extended_cache_ttl(&body);
-						let wire_body =
-							aidash_domain::provider::wire::WireBody::from_json_value(&body)?;
-						cache::observe_wire_body(
-							&wire_body,
-							&[],
-							&request,
-							&self.config.provider,
-							replay_session.as_deref(),
-							self.cache_salt.as_ref(),
-							progress,
-						)?;
-						(wire_body, replay_session, Vec::new())
-					}
-					None => {
-						let wire_body = aidash_domain::provider::wire::build_chat_wire_body(
-							&request,
-							&aidash_domain::provider::wire::ChatWireControls {
-								model: &self.config.model_id,
-								salt: salt.as_deref(),
-								is_openrouter: self.config.is_openrouter(),
-								reasoning_effort: self.config.reasoning_effort,
-								provider_preferences: preferences.as_ref(),
-								session_id: session.as_deref(),
-								explicit_cache_only: self.config.explicit_cache_only(),
-								streaming,
-							},
-						)?;
-						cache::observe_wire_body(
-							&wire_body,
-							&request.content_parts,
-							&request,
-							&self.config.provider,
-							session.as_deref(),
-							self.cache_salt.as_ref(),
-							progress,
-						)?;
-						(wire_body, session, request.content_parts)
-					}
-				};
+				let parts_for_stream = request.content_parts;
 				let content_length = wire_body.content_length(&parts_for_stream)?;
 				let prepared_media = streaming_body::prepare_media(
 					outside,
@@ -735,19 +775,17 @@ impl ModelProvider for OpenRouterProvider {
 					self.media_opener.as_deref(),
 				)
 				.await?;
-				let capture_sink = if wire_body.is_text_only()
-					&& content_length
-						<= aidash_domain::memory::closing::MAX_WIRE_REQUEST_BYTES as u64
-				{
-					progress.begin_request_capture(
-						aidash_domain::model::WireApi::Chat,
-						&self.config.provider,
-						session.as_deref(),
-						content_length,
-					)
-				} else {
-					None
-				};
+				let capture_sink =
+					if wire_body.is_text_only() && content_length <= MAX_CAPTURE_BYTES {
+						progress.begin_request_capture(
+							aidash_domain::model::WireApi::Chat,
+							&self.config.provider,
+							session.as_deref(),
+							content_length,
+						)
+					} else {
+						None
+					};
 				let access = self
 					.access
 					.resolve(
@@ -856,7 +894,7 @@ fn billed_usage(result: &Result<ModelResponse>) -> Option<&ModelResponse> {
 
 /// The sticky-routing id every Run step sends (ADR 0115), on the
 /// Chat and the Responses transport alike. Absent without a Cache Scope, a Run
-/// or the node's Cache Salt Keys, so standalone Model Calls send none.
+/// or the deployment's Cache Salt Keys, so standalone Model Calls send none.
 pub(crate) fn routing_session(
 	keys: Option<&CacheSaltKeys>,
 	request: &ModelRequest,
@@ -869,20 +907,15 @@ pub(crate) fn routing_session(
 
 /// OpenRouter compression is disabled on every request. Delivery evidence
 /// requires the provider to receive the entire projection.
-/// A salted request's Tenant Cache Salt line starts `system`; it never enters
+/// A salted request's Workspace Cache Salt line starts `system`; it never enters
 /// request metadata or accounting, and a Keyless endpoint gets it too, since it
-/// still separates Tenants on a shared endpoint.
+/// still separates Workspaces on a shared endpoint.
 ///
 /// `provider`, `session_id`, `transforms`, `prompt_cache_options` and
 /// `reasoning` go only to OpenRouter. A Keyless (`openai_compatible`) endpoint
 /// receives only Chat Completions fields, with reasoning effort as the
 /// standard `reasoning_effort` (#1169).
-/// Reuse a Closing Extraction prefix only when routing, disclosure, and
-/// reasoning settings match the Duty's request. Otherwise send the request
-/// rebuilt from the Journal, and fall back to the ordinary provider path only
-/// when no rebuild is available (#1205 decisions 3 and the reasoning question).
-/// Lightweight control-only JSON envelope for `provider_tools::authorize` and
-/// Closing Extraction compatibility checks (excludes messages/input and media bytes).
+/// The authorization envelope excludes messages and media bytes.
 fn chat_controls_envelope(
 	config: &ModelConfig,
 	request: &ModelRequest,
@@ -937,178 +970,12 @@ fn chat_controls_envelope(
 	body
 }
 
-/// Whether a stored request caches exactly as `config` declares. The Run's model
-/// and the extraction model may share a slug and still declare different Cache
-/// Modes, and only the extraction model's own mode may cause a cache write
-/// (ADR 0019, ADR 0115).
-fn caches_as_declared(
-	config: &ModelConfig,
-	wire: aidash_domain::model::WireApi,
-	stored: &Value,
-) -> bool {
-	let (marked, extended_ttl) = match wire {
-		aidash_domain::model::WireApi::Chat => (
-			aidash_domain::provider::has_breakpoints(stored),
-			aidash_domain::provider::has_extended_cache_ttl(stored),
-		),
-		aidash_domain::model::WireApi::Responses => (
-			aidash_domain::provider::responses::has_breakpoints(stored),
-			aidash_domain::provider::responses::has_extended_cache_ttl(stored),
-		),
-	};
-	let options = config
-		.explicit_cache_only()
-		.then(|| json!({"mode": "explicit"}));
-	(!marked || config.accepts_cache_breakpoints())
-		&& (!extended_ttl || config.supports_extended_cache_ttl())
-		&& stored.get("prompt_cache_options") == options.as_ref()
-}
-
-/// Returns `Some((body, session))` only when Closing Extraction reuses a stored
-/// prefix or rebuilds from the Journal; returns `None` for ordinary streaming sends.
-fn closing_replay_opt(
-	config: &ModelConfig,
-	wire: aidash_domain::model::WireApi,
-	fallback: &Value,
-	_session: Option<String>,
-	progress: &dyn InferenceProgressSink,
-) -> Result<Option<(Value, Option<String>)>> {
-	let Some(replay) = progress.replay_request(wire, &config.provider, &config.model_id)? else {
-		return match progress.rebuilt_request(wire, &config.provider, &config.model_id)? {
-			Some(rebuilt) => Ok(Some((rebuilt_body(rebuilt.body, fallback), None))),
-			None => Ok(None),
-		};
-	};
-	let same_requirements = [
-		"provider",
-		"transforms",
-		"truncation",
-		"plugins",
-		"reasoning",
-		"reasoning_effort",
-		"stream",
-		"stream_options",
-		"store",
-	]
-	.into_iter()
-	.all(|field| replay.body[field] == fallback[field]);
-	let local_tools = replay.body.get("tools").is_none_or(|value| {
-		value.as_array().is_some_and(|tools| {
-			tools
-				.iter()
-				.all(|tool| tool["type"].as_str() == Some("function"))
-		})
-	});
-	let same_limit = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
-		.into_iter()
-		.all(|key| replay.body.get(key) == fallback.get(key));
-	if !same_requirements
-		|| !local_tools
-		|| !same_limit
-		|| !caches_as_declared(config, wire, &replay.body)
-	{
-		return match progress.rebuilt_request(wire, &config.provider, &config.model_id)? {
-			Some(rebuilt) => Ok(Some((rebuilt_body(rebuilt.body, fallback), None))),
-			None => Ok(None),
-		};
-	}
-	Ok(Some((replay.body, replay.session)))
-}
-
-#[allow(dead_code)]
-fn closing_replay(
-	config: &ModelConfig,
-	wire: aidash_domain::model::WireApi,
-	fallback: Value,
-	session: Option<String>,
-	progress: &dyn InferenceProgressSink,
-) -> Result<(Value, Option<String>)> {
-	Ok(
-		closing_replay_opt(config, wire, &fallback, session.clone(), progress)?
-			.unwrap_or((fallback, session)),
-	)
-}
-
-/// A request rebuilt from the retained Journal. It carries the original
-/// system prompt, tool definitions, messages and structured output, but no
-/// salt and no prompt-cache session, so it is sent without a cache hit
-/// (#1205 decision 3). Route controls still come from the request built for
-/// this call, which the provider requires.
-fn rebuilt_body(mut rebuilt: Value, fallback: &Value) -> Value {
-	for field in [
-		"model",
-		"max_tokens",
-		"max_completion_tokens",
-		"max_output_tokens",
-		"provider",
-		"transforms",
-		"truncation",
-		"plugins",
-		"reasoning",
-		"reasoning_effort",
-		"stream",
-		"stream_options",
-		"store",
-	] {
-		if let Some(value) = fallback.get(field) {
-			rebuilt[field] = value.clone();
-		} else if let Some(object) = rebuilt.as_object_mut() {
-			object.remove(field);
-		}
-	}
-	rebuilt
-}
-
-/// Render the Closing Extraction request rebuilt from the Run's Journal. The
-/// returned body is complete: it holds the system prompt and its salt-free
-/// system text, every tool definition, the Journal messages and the appended
-/// extraction instruction. The caller sends it without a cache session.
-pub fn rebuilt_closing_body(
-	config: &ModelConfig,
-	request: &ModelRequest,
-	instruction: &str,
-) -> Result<Value> {
-	let mut body = match aidash_domain::provider::InputFormat::for_model(config) {
-		aidash_domain::provider::InputFormat::Chat => request_body(
-			config,
-			request,
-			vec![],
-			None,
-			None,
-			aidash_domain::data_protection::Requirement::None,
-		),
-		aidash_domain::provider::InputFormat::Responses if config.uses_plan_connection() => {
-			responses::request_body(config, request, None, None)?
-		}
-		aidash_domain::provider::InputFormat::Responses => responses::openrouter_request_body(
-			config,
-			request,
-			None,
-			None,
-			vec![],
-			aidash_domain::data_protection::Requirement::None,
-		)?,
-	};
-	let (field, appended) = if body["messages"].is_array() {
-		("messages", json!({"role":"user","content":instruction}))
-	} else {
-		(
-			"input",
-			json!({"role":"user","content":[{"type":"input_text","text":instruction}]}),
-		)
-	};
-	let items = body[field]
-		.as_array_mut()
-		.ok_or_else(|| Error::Invalid("rebuilt request has no messages".into()))?;
-	items.push(appended);
-	Ok(body)
-}
-
 #[cfg(feature = "test-support")]
 pub fn chat_request_body(config: &ModelConfig, request: &ModelRequest) -> Value {
 	request_body(config, request, vec![], None, None, Default::default())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn request_body(
 	config: &ModelConfig,
 	request: &ModelRequest,
@@ -1120,7 +987,7 @@ fn request_body(
 	let mut body = request.input_body();
 	if let Some(salt) = salt {
 		// With a cache breakpoint, `system` is one marked text block; the
-		// salt starts its text, so cached prefixes stay per Tenant.
+		// salt starts its text, so cached prefixes stay per Workspace.
 		let system = match &mut body["messages"][0]["content"] {
 			Value::Array(blocks) => &mut blocks[0]["text"],
 			text => text,
@@ -1166,6 +1033,7 @@ fn request_body(
 /// entry the previous step wrote is read only if its position is marked again:
 /// the last message with content before the last Model Turn, which is where
 /// the history breakpoint sat on that step (ADR 0115).
+#[cfg(any(test, feature = "test-support"))]
 fn mark_previous_step(messages: &mut [Value]) {
 	let Some(assistant) = messages
 		.iter()
@@ -1727,7 +1595,7 @@ fn offer_text(progress: &dyn InferenceProgressSink, mut text: &str) {
 mod stream;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 fn validate_provider_tools_slice(
 	body: &Value,

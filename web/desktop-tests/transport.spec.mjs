@@ -27,7 +27,7 @@ test("Web cookies/CSRF and bodyless responses retain their contract", async ({
       });
       return new Response(null, { status: 204 });
     };
-    const response = await transport.sessionFetch("/auth/activity", {
+    const response = await transport.sessionFetch("/auth/logout", {
       method: "POST",
     });
     return { calls, status: response.status, body: await response.text() };
@@ -35,7 +35,7 @@ test("Web cookies/CSRF and bodyless responses retain their contract", async ({
   expect(result).toEqual({
     calls: [
       {
-        url: "/auth/activity",
+        url: "/auth/logout",
         credentials: "same-origin",
         csrf: "browser-csrf",
         bearer: null,
@@ -62,7 +62,6 @@ test("desktop requests bind credentials to the connection and reject stale JSON 
       name: "One",
       origin: "https://one.example",
     });
-    transport.selectDashboardContext("deployment_administrator");
     document.cookie = "aidash-csrf=browser-csrf";
     const calls = [];
     let body;
@@ -73,7 +72,6 @@ test("desktop requests bind credentials to the connection and reject stale JSON 
         redirect: options.redirect,
         csrf: options.headers.get("x-aidash-csrf"),
         bearer: options.headers.get("authorization"),
-        context: options.headers.get("x-aidash-context"),
       });
       return new Response(
         new ReadableStream({
@@ -84,7 +82,7 @@ test("desktop requests bind credentials to the connection and reject stale JSON 
         { headers: { "content-type": "application/json" } },
       );
     };
-    const response = await transport.sessionFetch("/api/state", {
+    const response = await transport.sessionFetch("/api/workspaces", {
       headers: {
         "x-aidash-csrf": "must-remove",
         authorization: "must-replace",
@@ -99,40 +97,44 @@ test("desktop requests bind credentials to the connection and reject stale JSON 
       name: "Two",
       origin: "https://two.example",
     });
-    body.enqueue(new TextEncoder().encode('{"private":"old authority"}'));
+    body.enqueue(new TextEncoder().encode('{"private":"old server"}'));
     body.close();
     const stale = await pending;
-    const invalid = await transport
-      .sessionFetch("https://evil.example/api/state")
-      .then(
-        () => "allowed",
-        () => "rejected",
-      );
-    return { calls, stale, invalid, context: transport.dashboardContext() };
+    const elsewhere = await Promise.all(
+      [
+        "https://evil.example/api/workspaces",
+        "//evil.example/api/workspaces",
+        "/\\evil.example/api/workspaces",
+        "/other/workspaces",
+      ].map((path) =>
+        transport.sessionFetch(path).then(
+          () => "allowed",
+          () => "rejected",
+        ),
+      ),
+    );
+    return { calls, stale, elsewhere };
   });
   expect(result).toEqual({
     calls: [
       {
-        url: "https://one.example/api/state",
+        url: "https://one.example/api/workspaces",
         credentials: "omit",
         redirect: "error",
         csrf: null,
         bearer: "Bearer aidash_desktop_fixture",
-        context: "deployment_administrator",
       },
     ],
     stale: "rejected",
-    invalid: "rejected",
-    context: null,
+    elsewhere: ["rejected", "rejected", "rejected", "rejected"],
   });
 });
 
-test("authority switching fences late response headers and authentication failures", async ({
+test("a session that ended fences late answers and their authentication failures", async ({
   page,
 }) => {
   const result = await page.evaluate(async () => {
     const transport = await import("/src/transport.ts");
-    transport.selectDashboardContext("mapping:old");
     let release;
     let expired = false;
     window.addEventListener(transport.AUTHENTICATION_EXPIRED, () => {
@@ -142,112 +144,21 @@ test("authority switching fences late response headers and authentication failur
       new Promise((resolve) => {
         release = resolve;
       });
-    const pending = transport.apiFetch("/api/state").then(
+    const pending = transport.apiFetch("/api/workspaces").then(
       () => "leaked",
       () => "rejected",
     );
     await Promise.resolve();
-    transport.selectDashboardContext("mapping:new");
+    transport.endRequests();
     release(
       new Response('{"error":"expired old identity"}', {
         status: 401,
         headers: { "content-type": "application/json" },
       }),
     );
-    return {
-      result: await pending,
-      expired,
-      context: transport.dashboardContext(),
-    };
+    return { result: await pending, expired };
   });
-  expect(result).toEqual({
-    result: "rejected",
-    expired: false,
-    context: "mapping:new",
-  });
-});
-
-test("SSE reconnect sends Last-Event-ID and a new authority starts without the old cursor", async ({
-  page,
-}) => {
-  const result = await page.evaluate(async () => {
-    const transport = await import("/src/transport.ts");
-    const { subscribe } = await import("/src/event-stream.ts");
-    const calls = [];
-    let signal = new AbortController();
-    let events = 0;
-    window.fetch = async (_url, options) => {
-      calls.push(options.headers.get("Last-Event-ID"));
-      return new Response(`id: ${calls.length * 41}\ndata: {}\n\n`, {
-        headers: { "content-type": "text/event-stream" },
-      });
-    };
-    const pending = subscribe(
-      signal.signal,
-      () => {
-        if (++events === 4) signal.abort();
-      },
-      () => {},
-    );
-    await pending;
-    transport.selectDashboardContext("mapping:another");
-    signal = new AbortController();
-    const restarted = subscribe(
-      signal.signal,
-      () => {
-        signal.abort();
-      },
-      () => {},
-    );
-    await restarted;
-    return calls;
-  });
-  expect(result).toEqual(["-1", "41", "-1"]);
-});
-
-test("SSE skips an oversized frame without retaining its text and resumes after its id", async ({
-  page,
-}) => {
-  const result = await page.evaluate(async () => {
-    const { subscribe } = await import("/src/event-stream.ts");
-    const signal = new AbortController();
-    const calls = [];
-    const statuses = [];
-    window.fetch = async (_url, options) => {
-      calls.push(options.headers.get("Last-Event-ID"));
-      return new Response(
-        new ReadableStream({
-          start(controller) {
-            const encoder = new TextEncoder();
-            // The first connection streams a 300,000-character frame in
-            // delimiter-free chunks, then closes; the reconnect must resume
-            // after that frame's id instead of replaying it.
-            if (calls.length === 1) {
-              controller.enqueue(encoder.encode("id: 41\ndata: "));
-              for (let chunk = 0; chunk < 5; chunk++)
-                controller.enqueue(encoder.encode("x".repeat(60_000)));
-              controller.enqueue(encoder.encode("\n\n"));
-            }
-            controller.close();
-          },
-        }),
-        { headers: { "content-type": "text/event-stream" } },
-      );
-    };
-    await subscribe(
-      signal.signal,
-      () => {},
-      (status) => {
-        statuses.push(status);
-        if (calls.length === 2 && status === "reconnecting") signal.abort();
-      },
-    );
-    return { calls, statuses };
-  });
-  expect(result).toEqual({
-    calls: ["-1", "41"],
-    statuses: ["live", "reconnecting", "live", "reconnecting"],
-  });
+  expect(result).toEqual({ result: "rejected", expired: false });
 });
 
 test("a revoked access token refreshes once and mutations are never retried after network failure", async ({
@@ -272,15 +183,15 @@ test("a revoked access token refreshes once and mutations are never retried afte
     });
     let sent = 0;
     window.fetch = async () =>
-      new Response("{}", { status: ++sent === 1 ? 401 : 200 });
-    await transport.apiFetch("/api/state");
+      new Response("[]", { status: ++sent === 1 ? 401 : 200 });
+    await transport.apiFetch("/api/workspaces");
     let mutations = 0;
     window.fetch = async () => {
       mutations++;
       throw new TypeError("network lost");
     };
     await transport
-      .sessionFetch("/api/tasks", { method: "POST" })
+      .sessionFetch("/api/workspaces", { method: "POST" })
       .catch(() => {});
     return {
       sent,

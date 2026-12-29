@@ -6,7 +6,7 @@ use super::{
 		authentication_validity_server::{AuthenticationValidity, AuthenticationValidityServer},
 	},
 };
-use aidash_application::{Error, ports::accounts::Authority};
+use aidash_application::Error;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 use reinhardt::grpc::{
 	GrpcServerTlsConfig,

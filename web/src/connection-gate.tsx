@@ -3,6 +3,7 @@ import { Input } from "./components/ui/input";
 import { NativeSelect } from "./components/ui/native-select";
 import { useEffect, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
 import { Plug, RotateCw, Trash2 } from "lucide-react";
 import { desktop, desktopAvailable, type DesktopSettings } from "./desktop";
 import { selectConnection } from "./transport";
@@ -18,6 +19,7 @@ export function ConnectionGate({
   english: boolean;
 }) {
   const client = useQueryClient();
+  const navigate = useNavigate();
   const [settings, setSettings] = useState<DesktopSettings | null>(null);
   const [active, setActive] = useState<string | null>(null);
   const [generation, setGeneration] = useState(0);
@@ -49,7 +51,7 @@ export function ConnectionGate({
   const change = async (id: string | null) => {
     setBusy(true);
     setError("");
-    // Immediately fence the old renderer and streams before awaiting native work.
+    // Immediately fence the old renderer and requests before awaiting native work.
     setActive(null);
     selectConnection(null);
     await client.cancelQueries();
@@ -60,6 +62,8 @@ export function ConnectionGate({
       setSettings(value);
       const profile = value.profiles.find((p) => p.id === id);
       selectConnection(profile ?? null);
+      // The open address names a Workspace of the server that was left.
+      if (id !== active) await navigate({ to: "/", replace: true });
       setActive(profile?.id ?? null);
       setGeneration((value) => value + 1);
     } catch (reason) {

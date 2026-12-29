@@ -1,39 +1,69 @@
 //! Runner HTTP uses the current Workload key, leaf chain and Deployment trust bundle.
+mod execution_pod;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixture;
+mod stdio;
 mod tls;
-use aidash_application::upstream::Service;
-use aidash_application::{
-	Error, Result,
-	ports::capabilities::{
-		execution_pod::{ExecutionPodErrorCode, RunnerCall, RunnerRefusal},
-		runner::RunnerTransport,
-	},
-};
-use aidash_runner_protocol::app_pod;
-use async_trait::async_trait;
+
+use aidash_application::{Error, OutsideTx, Result, upstream::Service};
+use aidash_runner_protocol::ExecutionPodErrorCode;
+pub use execution_pod::{ExecutionPod, PodLease, RunnerTimeout, SnapshotStream};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
+pub use stdio::{PluginAccess, PluginAction, StdioHost};
 pub use tls::RunnerTls;
-pub struct BoundTaskPod {
-	pub placement: aidash_application::scratch::space_base::TaskPlacement,
-	pub tenant: String,
-	pub blobs: Arc<dyn aidash_application::ports::blob_store::BlobStore>,
-}
+
 pub struct RunnerHttp {
-	pub directory: Option<Arc<dyn aidash_application::scratch::space_base::TaskPodDirectory>>,
-	pub placement: Option<BoundTaskPod>,
 	pub endpoint: String,
 	pub tls: RunnerTls,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("Runner {status} {code}: {message}")]
+pub struct RunnerRefusal {
+	pub route: String,
+	pub status: u16,
+	pub code: ExecutionPodErrorCode,
+	pub message: String,
+	pub detail: Option<Value>,
+	pub trace_id: Option<String>,
+}
+
+impl RunnerRefusal {
+	pub fn of(error: &Error) -> Option<&Self> {
+		match error {
+			Error::Port(source) => source.downcast_ref(),
+			_ => None,
+		}
+	}
+	/// An HTTP error alone cannot tell us whether a process has started.
+	pub(crate) fn before_dispatch(error: &Error) -> Option<&Self> {
+		use ExecutionPodErrorCode as Code;
+		Self::of(error).filter(|refusal| {
+			(400..500).contains(&refusal.status)
+				&& refusal.status != 408
+				&& matches!(
+					refusal.code,
+					Code::InvalidRequest
+						| Code::RequestRejected
+						| Code::CommandRefused
+						| Code::RequestTooLarge
+						| Code::SettingsMismatch
+						| Code::AdmissionUnverified
+						| Code::StaleGeneration
+						| Code::McpBusy
+				)
+		})
+	}
+}
+
 const MAX_RUNNER_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 fn request_timeout(path: &str, body: Option<&Value>) -> Duration {
 	use aidash_domain::capabilities::extraction::{BUDGET_MARGIN_SECONDS, DOCUMENT_START_SECONDS};
 
 	// A submission can run the entire operation before replying. Match the
 	// isolated Pod lifetime, including startup and output collection (#2198).
-	if (path == "/v2/document-jobs"
-		|| (path.starts_with("/v2/journal-eval/sessions/") && path.ends_with("/query")))
+	if path == "/v2/document-jobs"
 		&& let Some(body) = body
 		&& body["chunk"].is_object()
 		&& let Some(seconds) = body["seconds"].as_u64().and_then(|s| u32::try_from(s).ok())
@@ -48,59 +78,9 @@ fn request_timeout(path: &str, body: Option<&Value>) -> Duration {
 		30
 	} else if matches!(path, "/v3/task-pool/reconcile" | "/v3/task-pods/expand") {
 		60
-	} else if path == app_pod::TOOL_PATH
-		|| (path.starts_with(app_pod::APP_PODS_PATH) && path.ends_with("/package"))
-	{
-		u64::from(app_pod::TOOL_SECONDS) + 20
 	} else {
 		10
 	})
-}
-enum Body<'a> {
-	Json(&'a Value),
-	Archive(Arc<[u8]>),
-}
-impl RunnerHttp {
-	async fn raw_request(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		method: &str,
-		path: &str,
-		body: Option<Body<'_>>,
-		trace: Option<&crate::telemetry::TraceParent>,
-	) -> Result<(reqwest::StatusCode, Value)> {
-		let client = self.tls.client(&self.endpoint).await?;
-		let json_body = match &body {
-			Some(Body::Json(value)) => Some(*value),
-			_ => None,
-		};
-		let timeout = request_timeout(path, json_body);
-		let method = reqwest::Method::from_bytes(method.as_bytes())
-			.map_err(|_| Error::Invalid("invalid runner method".into()))?;
-		let mut request = client
-			.request(
-				method,
-				format!("{}{path}", self.endpoint.trim_end_matches('/')),
-			)
-			.timeout(timeout);
-		if let Some(trace) = trace {
-			request = request.header("traceparent", &trace.header);
-		}
-		request = match body {
-			Some(Body::Json(body)) => request.json(body),
-			Some(Body::Archive(body)) => request.body(bytes::Bytes::from_owner(body)),
-			None => request,
-		};
-		outside
-			.exclusive(async || {
-				let response = request.send().await.map_err(crate::http_error)?;
-				let status = response.status();
-				let value: Value =
-					crate::response::json(response, MAX_RUNNER_RESPONSE_BYTES).await?;
-				Ok((status, value))
-			})
-			.await
-	}
 }
 /// Whether `operation_not_found` on this route is an observation the caller
 /// settles, rather than an error of the call.
@@ -135,41 +115,85 @@ fn refusal(
 			format!("runner {status}: the reply has no refusal code"),
 		);
 	};
-	Error::Runner(Box::new(RunnerRefusal {
+	Error::Port(Box::new(RunnerRefusal {
 		code: code.into(),
 		message: value["message"].as_str().unwrap_or_default().into(),
-		call: Some(Box::new(RunnerCall {
-			route: path.into(),
-			status,
-			detail: value.get("detail").filter(|d| !d.is_null()).cloned(),
-			trace_id: trace.map(|trace| trace.trace_id),
-			..RunnerCall::default()
-		})),
+		route: path.into(),
+		status,
+		detail: value.get("detail").filter(|d| !d.is_null()).cloned(),
+		trace_id: trace.map(|trace| trace.trace_id),
 	}))
 }
 
-#[async_trait]
-impl RunnerTransport for RunnerHttp {
-	async fn request(
+impl RunnerHttp {
+	/// Health, allocation, isolated job and script example requests.
+	/// Pod commands use the typed, lease-bound ExecutionPod client.
+	pub async fn request(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		outside: &mut OutsideTx,
 		method: &str,
 		path: &str,
 		body: Option<&Value>,
 	) -> Result<Value> {
-		// Reject retired paths even when the peer still serves the old API.
-		if path.starts_with("/v1/")
-			&& matches!(
-				path.split(['/', '?']).nth(2),
-				Some("operations" | "sessions")
+		// Task routes are only accessible through a lease-bound ExecutionPod.
+		let route = path.split('?').next().unwrap_or_default();
+		if route.contains(['%', '#', '\\'])
+			|| route.split('/').any(|s| matches!(s, "." | ".."))
+			|| !matches!(
+				route.split('/').collect::<Vec<_>>().as_slice(),
+				["", "v1", "health" | "activity" | "allocations", ..]
+					| [
+						"",
+						"v2",
+						"allocations"
+							| "capacity-metrics" | "document-jobs"
+							| "journal-eval" | "script-tests"
+							| "storage-capacity",
+						..
+					] | ["", "v2", "pods", "health"]
+					| [
+						"",
+						"v3",
+						"external-agent-jobs" | "task-pods" | "task-pool",
+						..
+					]
 			) {
-			return Err(Error::Internal(
-				"a retired Runner API path was requested".into(),
-			));
+			return Err(Error::Internal("unavailable Runner control route".into()));
 		}
+		self.transport(outside, method, path, body).await
+	}
+
+	async fn transport(
+		&self,
+		outside: &mut OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<&Value>,
+	) -> Result<Value> {
 		let trace = crate::telemetry::traceparent();
-		let (status, value) = self
-			.raw_request(outside, method, path, body.map(Body::Json), trace.as_ref())
+		let method_wire = reqwest::Method::from_bytes(method.as_bytes())
+			.map_err(|_| Error::Invalid("invalid runner method".into()))?;
+		let (status, value) = outside
+			.exclusive(async || {
+				let client = self.tls.client(&self.endpoint).await?;
+				let mut request = client
+					.request(
+						method_wire,
+						format!("{}{path}", self.endpoint.trim_end_matches('/')),
+					)
+					.timeout(request_timeout(path, body));
+				if let Some(trace) = &trace {
+					request = request.header("traceparent", &trace.header);
+				}
+				if let Some(body) = body {
+					request = request.json(body);
+				}
+				let response = request.send().await.map_err(crate::http_error)?;
+				Ok::<_, Error>((
+					response.status(),
+					crate::response::json::<Value>(response, MAX_RUNNER_RESPONSE_BYTES).await?,
+				))
+			})
 			.await?;
 		if status.is_success() {
 			// "absent" is a local observation derived only from a typed refusal
@@ -184,7 +208,8 @@ impl RunnerTransport for RunnerHttp {
 			return Ok(value);
 		}
 		let refused = refusal(path, status.as_u16(), &value, trace);
-		if refused.runner_code() == Some(&ExecutionPodErrorCode::OperationNotFound)
+		if RunnerRefusal::of(&refused).map(|r| &r.code)
+			== Some(&ExecutionPodErrorCode::OperationNotFound)
 			&& observes_a_job(method, path)
 		{
 			return Ok(json!({"status":"absent"}));
@@ -192,13 +217,5 @@ impl RunnerTransport for RunnerHttp {
 		Err(refused)
 	}
 }
-mod app_pods;
-mod execution_pod;
-pub use aidash_runner_protocol::task::{
-	ThreadWipePrecondition, ThreadWipeProbe, ThreadWipeStatus, VolumePresence,
-};
-pub use execution_pod::SnapshotStream;
-
-mod space_base_staging;
 #[cfg(test)]
 mod tests;

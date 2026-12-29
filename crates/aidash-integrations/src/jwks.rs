@@ -96,8 +96,31 @@ impl SigningKeys for HttpSigningKeys {
 		result
 	}
 }
-fn key_from_set(keys: &JwkSet, kid: &str) -> Result<DecodingKey> {
-	let key = keys.find(kid).ok_or(Error::Unauthorized)?;
+pub(crate) fn key_from_set(keys: &JwkSet, kid: &str) -> Result<DecodingKey> {
+	use jsonwebtoken::jwk::{AlgorithmParameters, KeyOperations, PublicKeyUse};
+	if kid.is_empty() || kid.len() > 256 {
+		return Err(Error::Unauthorized);
+	}
+	let mut matching = keys
+		.keys
+		.iter()
+		.filter(|key| key.common.key_id.as_deref() == Some(kid));
+	let key = matching.next().ok_or(Error::Unauthorized)?;
+	if matching.next().is_some()
+		|| !matches!(key.algorithm, AlgorithmParameters::RSA(_))
+		|| key
+			.common
+			.public_key_use
+			.as_ref()
+			.is_some_and(|usage| usage != &PublicKeyUse::Signature)
+		|| key
+			.common
+			.key_operations
+			.as_ref()
+			.is_some_and(|ops| !ops.contains(&KeyOperations::Verify))
+	{
+		return Err(Error::Unauthorized);
+	}
 	if key
 		.common
 		.key_algorithm
@@ -108,7 +131,7 @@ fn key_from_set(keys: &JwkSet, kid: &str) -> Result<DecodingKey> {
 	}
 	DecodingKey::from_jwk(key).map_err(|_| Error::Unauthorized)
 }
-async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
+pub(crate) async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
 	let mut bytes = Vec::new();
 	while let Some(chunk) = response.chunk().await.map_err(|_| {
 		Error::upstream(

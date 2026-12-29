@@ -6,9 +6,20 @@ export type Theme = "dark" | "light";
 const STORAGE_KEY = "aidash-theme";
 const query = "(prefers-color-scheme: dark)";
 
-export function storedThemePreference(): ThemePreference {
+function storedThemePreference(): ThemePreference {
   const value = localStorage.getItem(STORAGE_KEY);
   return value === "light" || value === "system" ? value : "dark";
+}
+const systemPrefersDark = () => window.matchMedia(query).matches;
+function resolveTheme(preference: ThemePreference, systemDark: boolean): Theme {
+  if (preference === "system") return systemDark ? "dark" : "light";
+  return preference;
+}
+export function applyStoredTheme(): void {
+  document.documentElement.dataset.theme = resolveTheme(
+    storedThemePreference(),
+    systemPrefersDark(),
+  );
 }
 
 function subscribeSystemTheme(onChange: () => void) {
@@ -22,10 +33,9 @@ export function useTheme() {
   const [preference, setPreference] = useState(storedThemePreference);
   const systemDark = useSyncExternalStore(
     subscribeSystemTheme,
-    () => window.matchMedia(query).matches,
+    systemPrefersDark,
   );
-  const theme: Theme =
-    preference === "system" ? (systemDark ? "dark" : "light") : preference;
+  const theme = resolveTheme(preference, systemDark);
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, preference);
   }, [preference]);

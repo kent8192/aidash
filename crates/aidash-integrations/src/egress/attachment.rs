@@ -1,7 +1,6 @@
 //! The internal self-hosted hop and the server's streaming upstream transport.
 use super::*;
-use aidash_capability::tenant_secret::Attach;
-use aidash_domain::external_agent::GATEWAY_HEADER;
+use aidash_capability::workspace_secret::Attach;
 use std::path::PathBuf;
 
 pub const SERVER_NAME: &str = "server.workload.aidash.internal";
@@ -32,7 +31,7 @@ pub(super) struct Hop {
 }
 
 pub(super) enum Attacher<'a> {
-	Broker(&'a aidash_application::tenant_secrets::SecretRoute),
+	Broker(&'a aidash_application::workspace_secrets::SecretRoute),
 	Server {
 		address: &'a ServerAddress,
 		path: String,
@@ -145,6 +144,9 @@ impl Forwarder {
 		request: Request<hyper::body::Incoming>,
 		call: AuthorizedCall,
 	) -> Response<StreamBody> {
+		if !aidash_domain::workspace_secrets::header_valid(call.attach.header()) {
+			return refused(StatusCode::FORBIDDEN, "secret_destination_refused");
+		}
 		let client = match call.destination {
 			aidash_domain::keyless::Destination::Permitted => &self.permitted,
 			aidash_domain::keyless::Destination::PublicOnly => &self.public,
@@ -193,7 +195,7 @@ impl Forwarder {
 	}
 }
 
-fn filtered(headers: &hyper::HeaderMap, attach: &str) -> hyper::HeaderMap {
+pub(super) fn filtered(headers: &hyper::HeaderMap, attach: &str) -> hyper::HeaderMap {
 	let connection = headers
 		.get_all("connection")
 		.iter()
@@ -204,12 +206,7 @@ fn filtered(headers: &hyper::HeaderMap, attach: &str) -> hyper::HeaderMap {
 	let mut result = hyper::HeaderMap::new();
 	for (name, value) in headers {
 		let lower = name.as_str();
-		if forwarded_header(lower, &connection)
-			&& !lower.eq_ignore_ascii_case(attach)
-			&& !matches!(
-				lower,
-				SECRET_CALL | BROKER_ERROR | GATEWAY_HEADER | "x-api-key"
-			) {
+		if forwarded_header(lower, &connection) && !lower.eq_ignore_ascii_case(attach) {
 			result.append(name.clone(), value.clone());
 		}
 	}

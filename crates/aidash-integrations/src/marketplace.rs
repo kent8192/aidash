@@ -1,13 +1,14 @@
 //! Marketplace distribution uses only the configured Deployment endpoint and
 //! Connection. Neither a source URI nor a caller supplies transport credentials.
 use crate::{Error, Result};
-use aidash_application::ports::registry::{
-	AgentPluginSource, FetchedPlugin, PluginFetch, PluginImportRequest,
-};
 use aidash_application::upstream::Service;
+use aidash_application::{OutsideTx, plugins::Package};
 use aidash_domain::{
-	agent_plugin::PluginFile,
+	ArtifactVersionRef, ForbiddenReason, PluginSource, WorkspaceId,
+	agent_plugin::{self, PluginFile},
+	ids::IdentityId,
 	marketplace::distribution::{Artifact, Recall},
+	task::Actor,
 };
 use async_trait::async_trait;
 use std::path::PathBuf;
@@ -16,7 +17,10 @@ use uuid::Uuid;
 pub struct Connection {
 	pub connection_id: Uuid,
 	pub owner_account_id: Uuid,
-	pub owner_tenant_id: Option<String>,
+	pub workspace_id: WorkspaceId,
+	/// A personal library requires that person's local identity, verified
+	/// against the account by the server. Otherwise use the Workspace library.
+	pub personal_owner: Option<IdentityId>,
 	pub secret_file: PathBuf,
 }
 #[derive(Clone)]
@@ -41,6 +45,7 @@ impl Client {
 			.timeout(std::time::Duration::from_secs(30))
 			.connect_timeout(std::time::Duration::from_secs(5))
 			.redirect(reqwest::redirect::Policy::none())
+			.no_proxy()
 			.user_agent(crate::USER_AGENT)
 			.build()
 			.map_err(crate::http_error)?;
@@ -129,20 +134,39 @@ async fn bounded(mut response: reqwest::Response) -> Result<Vec<u8>> {
 	}
 	Ok(bytes)
 }
-#[async_trait]
-impl AgentPluginSource for Client {
-	async fn fetch(&self, request: PluginImportRequest) -> Result<PluginFetch> {
-		use aidash_domain::agent_plugin::MarketplaceSource;
+/// The receipt belongs to this acquisition and is separate from the immutable package.
+#[derive(Debug)]
+pub struct Acquisition {
+	pub entitlement_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+	pub files: Vec<PluginFile>,
+}
+
+impl Client {
+	pub async fn download(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		by: Actor<'_>,
+		source: &PluginSource,
+	) -> Result<Acquisition> {
+		by.within(workspace, chrono::Utc::now())?;
+		if workspace != self.connection.workspace_id || self.connection.personal_owner.is_some_and(|owner| {
+			!matches!(by, Actor::Person(person) if person.is_owner() && person.identity_id() == owner)
+		}) {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+		}
+		source.validate()?;
+		let PluginSource::Marketplace { plugin_id, version } = source else {
+			return Err(Error::Invalid("expected a Marketplace source".into()));
+		};
+		outside
+			.exclusive(async || self.acquire(*plugin_id, version).await)
+			.await
+	}
+
+	async fn acquire(&self, plugin_id: Uuid, version: &str) -> Result<Acquisition> {
 		use base64::Engine;
 		use secrecy::ExposeSecret;
-		let source = MarketplaceSource::parse(&request.url).ok_or_else(|| {
-			Error::Invalid("AGENT_PLUGIN_SOURCE: expected marketplace://UUID/semver".into())
-		})?;
-		if request.plugin_path.is_some() {
-			return Err(Error::Invalid(
-				"Marketplace artifacts select one immutable plugin".into(),
-			));
-		}
 		#[derive(serde::Serialize)]
 		struct Download<'a> {
 			connection_id: Uuid,
@@ -150,7 +174,7 @@ impl AgentPluginSource for Client {
 			plugin_id: Uuid,
 			version: &'a str,
 			#[serde(skip_serializing_if = "Option::is_none")]
-			owner_tenant_id: Option<&'a str>,
+			owner_workspace_id: Option<WorkspaceId>,
 		}
 		let secret = self.secret().await?;
 		let response = self
@@ -160,9 +184,13 @@ impl AgentPluginSource for Client {
 			.json(&Download {
 				connection_id: self.connection.connection_id,
 				owner_account_id: self.connection.owner_account_id,
-				plugin_id: source.plugin_id,
-				version: &source.version,
-				owner_tenant_id: self.connection.owner_tenant_id.as_deref(),
+				plugin_id,
+				version,
+				owner_workspace_id: self
+					.connection
+					.personal_owner
+					.is_none()
+					.then_some(self.connection.workspace_id),
 			})
 			.send()
 			.await
@@ -170,10 +198,16 @@ impl AgentPluginSource for Client {
 		let bytes = bounded(response).await?;
 		let artifact: Artifact = serde_json::from_slice(&bytes)
 			.map_err(|_| Error::Invalid("invalid Marketplace artifact response".into()))?;
-		if artifact.plugin_id != source.plugin_id || artifact.version != source.version {
+		if artifact.plugin_id != plugin_id || artifact.version != version {
 			return Err(Error::Invalid(
 				"Marketplace artifact binding mismatch".into(),
 			));
+		}
+		if artifact
+			.entitlement_expires_at
+			.is_some_and(|end| end <= chrono::Utc::now())
+		{
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 		}
 		artifact
 			.validate()
@@ -188,49 +222,81 @@ impl AgentPluginSource for Client {
 					.map_err(|_| Error::Invalid("invalid artifact base64".into()))
 			})
 			.collect::<Result<_>>()?;
-		let plugin =
-			aidash_domain::agent_plugin::load(&files).map_err(aidash_domain::Error::from)?;
-		if plugin
-			.manifest
-			.version
-			.as_deref()
-			.is_some_and(|version| version != source.version)
-		{
-			return Err(Error::Invalid(
-				"Marketplace manifest version mismatch".into(),
-			));
-		}
-		Ok(PluginFetch::Fetched(FetchedPlugin {
-			source: request.url,
+		Ok(Acquisition {
 			entitlement_expires_at: artifact.entitlement_expires_at,
-			root: String::new(),
 			files,
-			denied: vec![],
-		}))
+		})
 	}
 }
-#[cfg(test)]
-mod tests;
 
-/// URI selects a product source, never an arbitrary network endpoint.
+/// Read a live published version under current Workspace access. No URL or
+/// path submitted by a Plugin is used to locate its source files.
+#[async_trait]
+pub trait ArtifactFiles: Send + Sync {
+	async fn published(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		by: Actor<'_>,
+		version: ArtifactVersionRef,
+	) -> Result<(aidash_domain::Artifact, Vec<PluginFile>)>;
+}
+
+/// Implements the source side of `PluginRepository::package`. The repository
+/// retains the pinned files and rechecks the actor before inserting the pin.
 pub struct Sources {
 	pub marketplace: Option<Client>,
+	pub artifacts: std::sync::Arc<dyn ArtifactFiles>,
 }
-#[async_trait]
-impl AgentPluginSource for Sources {
-	async fn fetch(&self, request: PluginImportRequest) -> Result<PluginFetch> {
-		if request.url.starts_with("marketplace://") {
-			self.marketplace
-				.as_ref()
-				.ok_or(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::NotGranted,
-				))?
-				.fetch(request)
-				.await
-		} else {
-			crate::agent_plugin_import::PublicAgentPluginSource
-				.fetch(request)
-				.await
-		}
+
+impl Sources {
+	pub async fn package(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		by: Actor<'_>,
+		source: &PluginSource,
+	) -> Result<Package> {
+		by.within(workspace, chrono::Utc::now())?;
+		source.validate()?;
+		let mut artifact = None;
+		let files = match source {
+			PluginSource::Github { url } => {
+				crate::agent_plugin_import::PublicAgentPluginSource
+					.pinned(outside, url)
+					.await?
+			}
+			PluginSource::Marketplace { .. } => {
+				self.marketplace
+					.as_ref()
+					.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?
+					.download(outside, workspace, by, source)
+					.await?
+					.files
+			}
+			PluginSource::Artifact {
+				artifact_id,
+				version,
+			} => {
+				let version = ArtifactVersionRef {
+					artifact_id: *artifact_id,
+					version: *version,
+				};
+				let (published, files) = self
+					.artifacts
+					.published(outside, workspace, by, version)
+					.await?;
+				if PluginSource::of_artifact(workspace, &published, &files)? != *source {
+					return Err(Error::Conflict("wrong Plugin Artifact version".into()));
+				}
+				artifact = Some(published);
+				files
+			}
+		};
+		agent_plugin::load(&files).map_err(aidash_domain::Error::from)?;
+		Ok(Package { files, artifact })
 	}
 }
+
+#[cfg(test)]
+mod tests;

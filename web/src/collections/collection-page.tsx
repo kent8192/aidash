@@ -1,0 +1,267 @@
+import { useQuery } from "@tanstack/react-query";
+import { useParams } from "@tanstack/react-router";
+import { Plus } from "lucide-react";
+import { useState } from "react";
+import { queries } from "../api/queries";
+import type { Collection, CollectionRecord, RuleKind } from "../api/types";
+import { Loaded } from "../components/form";
+import {
+  Disclosure,
+  EmptyState,
+  Facts,
+  Hint,
+  MainColumn,
+  ScreenHeader,
+} from "../components/patterns";
+import { SearchInput } from "../components/search-input";
+import { Button } from "../components/ui/button";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "../components/ui/table";
+import { formatDateTime, shortId } from "../format";
+import { usePeople } from "../people";
+import { localized, useCopy, useI18n } from "../ui";
+import { useWorkspace } from "../workspaces/context";
+import { ruleWords } from "./copy";
+import { cellText, findRecords, recordFields } from "./model";
+import { RecordDialog } from "./record-dialog";
+
+const COLUMNS = 6;
+/** Rows drawn at once; a search narrows down to the others. */
+const SHOWN = 200;
+
+const text = localized(
+  {
+    title: "Collections",
+    missing: "This Collection does not exist",
+    missingBody: "It was deleted, or the address is wrong.",
+    add: "New Record",
+    rules: "Rules",
+    search: "Find a Record",
+    empty: "No Records yet",
+    emptyBody: "People, Agents and Scripts can all add them.",
+    none: "No Record matches.",
+    version: "Version",
+    updated: "Changed",
+    by: "Changed by",
+    open: "Open",
+    more: (count: number) => `${count} more. Search to see them.`,
+  },
+  {
+    title: "コレクション",
+    missing: "コレクションが見つかりません",
+    missingBody: "削除されたか、アドレスが間違っています。",
+    add: "新しいレコード",
+    rules: "ルール",
+    search: "レコードを探す",
+    empty: "レコードはまだありません",
+    emptyBody: "人・エージェント・スクリプトのどれからでも追加できます。",
+    none: "一致するレコードがありません。",
+    version: "版",
+    updated: "更新日時",
+    by: "更新者",
+    open: "開く",
+    more: (count) => `ほかに ${count} 件あります。検索すると表示できます。`,
+  },
+);
+
+export function CollectionPage() {
+  const copy = useCopy(text);
+  const { ws, slug } = useParams({
+    from: "/signed-in/w/$ws/collections/$slug",
+  });
+  const collections = useQuery(queries.collections(ws));
+  return (
+    <Loaded query={collections}>
+      {(all) => {
+        const collection = all.find((entry) => entry.slug === slug);
+        return collection ? (
+          <Records key={collection.id} collection={collection} />
+        ) : (
+          <>
+            <ScreenHeader title={copy.title} />
+            <MainColumn>
+              <EmptyState title={copy.missing}>{copy.missingBody}</EmptyState>
+            </MainColumn>
+          </>
+        );
+      }}
+    </Loaded>
+  );
+}
+
+function Records({ collection }: { collection: Collection }) {
+  const copy = useCopy(text);
+  const { workspace } = useWorkspace();
+  const records = useQuery(queries.records(workspace.id, collection.slug));
+  const [query, setQuery] = useState("");
+  const [editing, setEditing] = useState<CollectionRecord | "new">();
+  const add = (
+    <Button type="button" size="sm" onClick={() => setEditing("new")}>
+      <Plus aria-hidden />
+      {copy.add}
+    </Button>
+  );
+  return (
+    <>
+      <ScreenHeader
+        title={copy.title}
+        section={collection.label}
+        meta={collection.slug}
+        actions={add}
+      />
+      <MainColumn wide>
+        <div className="grid gap-2">
+          {collection.rules.length > 0 && (
+            <Disclosure summary={`${copy.rules} (${collection.rules.length})`}>
+              <Rules collection={collection} />
+            </Disclosure>
+          )}
+        </div>
+        <Loaded query={records}>
+          {(all) => {
+            if (all.length === 0)
+              return (
+                <EmptyState title={copy.empty} action={add}>
+                  {copy.emptyBody}
+                </EmptyState>
+              );
+            const found = findRecords(all, query);
+            return (
+              <div className="grid min-w-0 gap-3">
+                <SearchInput
+                  label={copy.search}
+                  value={query}
+                  className="max-w-sm"
+                  onChange={(event) => setQuery(event.target.value)}
+                />
+                {found.length === 0 ? (
+                  <Hint>{copy.none}</Hint>
+                ) : (
+                  <RecordTable
+                    label={collection.label}
+                    fields={recordFields(
+                      collection.rules,
+                      all.map((record) => record.data),
+                      COLUMNS,
+                    )}
+                    records={found.slice(0, SHOWN)}
+                    open={setEditing}
+                  />
+                )}
+                {found.length > SHOWN && (
+                  <Hint>{copy.more(found.length - SHOWN)}</Hint>
+                )}
+              </div>
+            );
+          }}
+        </Loaded>
+      </MainColumn>
+      {editing && (
+        <RecordDialog
+          collection={collection}
+          record={editing === "new" ? null : editing}
+          close={() => setEditing(undefined)}
+        />
+      )}
+    </>
+  );
+}
+
+function Rules({ collection }: { collection: Collection }) {
+  const words = useCopy(ruleWords);
+  const { workspace } = useWorkspace();
+  const collections = useQuery(queries.collections(workspace.id)).data;
+  const describe = (kind: RuleKind): string => {
+    if (kind === "required") return words.required;
+    if (kind === "unique") return words.unique;
+    if ("type" in kind) return words.types[kind.type];
+    const { target_collection_id: id } = kind.reference;
+    const target = collections?.find((entry) => entry.id === id);
+    return `${words.reference}: ${target?.label ?? shortId(id)}`;
+  };
+  return (
+    <Facts
+      items={collection.rules.map(
+        (rule) =>
+          [
+            <code key="field">{rule.field_path}</code>,
+            describe(rule.kind),
+          ] as const,
+      )}
+    />
+  );
+}
+
+function RecordTable({
+  label,
+  fields,
+  records,
+  open,
+}: {
+  label: string;
+  fields: string[];
+  records: CollectionRecord[];
+  open: (record: CollectionRecord) => void;
+}) {
+  const copy = useCopy(text);
+  const { locale } = useI18n();
+  const { isMember, nameOf } = usePeople();
+  return (
+    <Table aria-label={label}>
+      <TableHeader>
+        <TableRow>
+          {fields.map((field) => (
+            <TableHead key={field} className="font-mono">
+              {field}
+            </TableHead>
+          ))}
+          <TableHead className="text-right">{copy.version}</TableHead>
+          <TableHead>{copy.updated}</TableHead>
+          <TableHead>{copy.by}</TableHead>
+          <TableHead>
+            <span className="sr-only">{copy.open}</span>
+          </TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {records.map((record) => (
+          <TableRow key={record.id}>
+            {fields.map((field) => (
+              <TableCell key={field} className="max-w-64 truncate">
+                {cellText(record.data[field])}
+              </TableCell>
+            ))}
+            <TableCell className="text-right font-mono text-xs">
+              {record.version}
+            </TableCell>
+            <TableCell className="whitespace-nowrap font-mono text-xs text-muted-foreground">
+              {formatDateTime(record.updated_at, locale)}
+            </TableCell>
+            <TableCell className="max-w-40 truncate text-xs text-muted-foreground">
+              {isMember(record.updated_by)
+                ? nameOf(record.updated_by)
+                : shortId(record.updated_by)}
+            </TableCell>
+            <TableCell className="text-right">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-label={`${copy.open}: ${cellText(record.data[fields[0]]) || shortId(record.id)}`}
+                onClick={() => open(record)}
+              >
+                {copy.open}
+              </Button>
+            </TableCell>
+          </TableRow>
+        ))}
+      </TableBody>
+    </Table>
+  );
+}

@@ -76,6 +76,35 @@ fn monorepo() -> Repository {
 }
 
 #[tokio::test]
+async fn pinned_github_import_requires_the_exact_commit_and_complete_directory() {
+	let pin = format!("{REPOSITORY}/tree/{COMMIT}/plugins/review");
+	let served = Served::start(monorepo()).await;
+	let other = pin.replace(COMMIT, &"a".repeat(40));
+	assert!(
+		pinned_with_endpoints(&other, &served.endpoints)
+			.await
+			.is_err()
+	);
+	assert!(served.downloads().is_empty());
+
+	let files = pinned_with_endpoints(&pin, &served.endpoints)
+		.await
+		.unwrap();
+	let loaded = agent_plugin::load(&files).unwrap();
+	assert_eq!(loaded.manifest.name.as_str(), "review");
+	assert_eq!(loaded.skills.len(), 1);
+	assert_eq!(files.len(), 2);
+
+	let incomplete =
+		Served::start(monorepo().link("plugins/review/link", "../triage/plugin.json")).await;
+	assert!(
+		pinned_with_endpoints(&pin, &incomplete.endpoints)
+			.await
+			.is_err()
+	);
+}
+
+#[tokio::test]
 async fn a_repository_with_one_plugin_at_its_root_is_fetched_at_the_resolved_commit() {
 	let repository = with_plugin(Repository::default(), "", "review")
 		.executable("scripts/run.sh", "echo hi")
@@ -84,7 +113,7 @@ async fn a_repository_with_one_plugin_at_its_root_is_fetched_at_the_resolved_com
 	let plugin = fetched(result);
 	assert_eq!(plugin.root, "");
 	assert_eq!(
-		plugin.source,
+		plugin.source.to_string(),
 		format!("https://github.com/acme/plugins/tree/{COMMIT}")
 	);
 	assert_eq!(
@@ -159,7 +188,7 @@ async fn a_chosen_plugin_is_fetched_with_paths_relative_to_its_root(
 	} else {
 		format!("https://github.com/acme/plugins/tree/{COMMIT}/{root}")
 	};
-	assert_eq!(plugin.source, expected_source);
+	assert_eq!(plugin.source.to_string(), expected_source);
 	let paths: Vec<&str> = plugin.files.iter().map(|file| file.path.as_str()).collect();
 	if root.is_empty() {
 		assert_eq!(

@@ -1,4 +1,4 @@
-//! Bounded decoded validation of media supplied as Thread Attachments.
+//! Bounded decoded validation of media supplied as Workspace files.
 use std::io::Cursor;
 use symphonia::core::{
 	audio::SampleBuffer,

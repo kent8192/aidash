@@ -40,6 +40,9 @@ pub async fn exchange_source(
 	code: String,
 	authority: &Client,
 ) -> Result<SourceLogin> {
+	if metadata.issuer().as_str() != config.issuer {
+		return Err(Error::Unauthorized);
+	}
 	let endpoint = metadata
 		.userinfo_endpoint()
 		.ok_or(Error::Unauthorized)?
@@ -124,7 +127,7 @@ pub async fn exchange_source(
 		sign_in: SignIn {
 			issuer: info.source_issuer,
 			subject: info.source_subject,
-			auth_time: chrono::Utc::now(),
+			auth_time: claims.auth_time().unwrap_or_else(|| claims.issue_time()),
 			verified_email: info
 				.email
 				.filter(|email| info.email_verified && !email.is_empty() && email.len() <= 320),

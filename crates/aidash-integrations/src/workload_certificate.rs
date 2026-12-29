@@ -64,6 +64,7 @@ pub(crate) async fn http_client(
 	let mut builder = reqwest::Client::builder()
 		.no_proxy()
 		.https_only(true)
+		.retry(reqwest::retry::never())
 		.redirect(reqwest::redirect::Policy::none())
 		.tls_certs_only(reqwest::Certificate::from_pem_bundle(&trust).map_err(crate::http_error)?)
 		.identity(reqwest::Identity::from_pem(&pem).map_err(crate::http_error)?);
