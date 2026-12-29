@@ -77,13 +77,19 @@ impl AgentToolRepository for AgentTools<'_> {
 			return Ok(false);
 		};
 		let home = crate::federation::Home::new(federation.clone(), self.run.clone());
-		let answer: Value = home
-			.command(
-				outside,
-				"created_task",
-				serde_json::json!({"task_id": task}),
-			)
-			.await?;
+		// The refresh before this call took the step's lease again. The Home must
+		// not be asked while its transaction is open (ADR 0224).
+		let answer: Value = self
+			.authority
+			.outside_transaction(outside, async |outside| {
+				home.command(
+					outside,
+					"created_task",
+					serde_json::json!({"task_id": task}),
+				)
+				.await
+			})
+			.await??;
 		Ok(answer["created"] == Value::Bool(true))
 	}
 }
@@ -1595,8 +1601,7 @@ mod tests {
 		let mut saved: Saved = serde_json::from_value(json!({
 			"document": after_item,
 			"revision": 2,
-			"subnode": null,
-			"runtime": {"members": {}, "links": {}, "work": {}}
+			"subnode": null
 		}))
 		.unwrap();
 		saved.runtime.queues.insert("items".into(), q_rt);

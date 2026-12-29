@@ -55,8 +55,38 @@ pub(super) fn same_incarnation(a: &V, b: &V) -> bool {
 		.all(|k| !a[k].is_null() && a[k] == b[k])
 }
 
-pub(super) fn claim_name(layer: &str) -> String {
-	format!("task-layer-{layer}")
+pub(super) fn claim_name(pod_name: &str) -> String {
+	format!("{pod_name}-scratch")
+}
+
+/// Whether `pod` mounts its Task Layer on a disk `emptyDir` fallback rather
+/// than a CSI Generic Ephemeral Volume (ADR 0278).
+pub(super) fn uses_empty_dir(pod: &Pod) -> bool {
+	pod.spec
+		.as_ref()
+		.and_then(|spec| spec.volumes.as_ref())
+		.and_then(|volumes| volumes.iter().find(|v| v.name == "scratch"))
+		.is_some_and(|v| v.empty_dir.is_some())
+}
+
+/// The durable volume identifier reported for `pod`: its CSI Generic Ephemeral
+/// PVC UID when provisioned by CSI, or `ephemeral-<pod-uid>` when running on
+/// the size-bounded disk `emptyDir` fallback (ADR 0278).
+pub(super) fn ephemeral_claim_uid(
+	pod: &Pod,
+	claim: Option<&PersistentVolumeClaim>,
+) -> Option<String> {
+	if let Some(uid) = claim.and_then(|c| c.metadata.uid.clone()) {
+		return Some(uid);
+	}
+	if uses_empty_dir(pod) {
+		return pod
+			.metadata
+			.uid
+			.as_deref()
+			.map(|uid| format!("ephemeral-{uid}"));
+	}
+	None
 }
 
 /// The storage a claim requests, in bytes.
@@ -65,13 +95,24 @@ pub(super) fn requested_storage(claim: &PersistentVolumeClaim) -> Option<u64> {
 	memory_bytes(&requests.get("storage")?.0)
 }
 
-/// The Pod mounts this claim.
+/// The Pod mounts this claim (either a CSI Generic Ephemeral Volume
+/// `<pod-name>-scratch` or a legacy standalone PVC reference).
 pub(super) fn mounts(pod: &Pod, claim: &str) -> bool {
+	let pod_ephemeral = pod
+		.metadata
+		.name
+		.as_deref()
+		.is_some_and(|pod_name| claim_name(pod_name) == claim);
 	pod.spec
 		.iter()
 		.flat_map(|spec| spec.volumes.iter().flatten())
-		.filter_map(|volume| volume.persistent_volume_claim.as_ref())
-		.any(|source| source.claim_name == claim)
+		.any(|volume| {
+			volume
+				.persistent_volume_claim
+				.as_ref()
+				.is_some_and(|source| source.claim_name == claim)
+				|| (pod_ephemeral && volume.name == "scratch" && volume.ephemeral.is_some())
+		})
 }
 
 pub(super) fn layer_gone() -> Failure {
@@ -131,6 +172,20 @@ impl Volume {
 			_ => Ok(()),
 		}
 	}
+
+	/// Admit an `emptyDir` Pod-owned ephemeral volume (`ephemeral-<pod-uid>`).
+	pub(crate) fn admit_ephemeral(&self, pod: Option<&Pod>) -> Reply<()> {
+		match (self, pod) {
+			(Self::New, _) => Ok(()),
+			(Self::Named(uid), Some(pod))
+				if pod.metadata.deletion_timestamp.is_none()
+					&& ephemeral_claim_uid(pod, None).as_deref() == Some(uid.as_str()) =>
+			{
+				Ok(())
+			}
+			(Self::Named(_), _) => Err(layer_gone()),
+		}
+	}
 }
 
 /// A Task Pod in Kubernetes, with the placement it carries.
@@ -140,9 +195,11 @@ pub(crate) struct Placed {
 }
 
 impl Controller {
-	/// The Pod of one incarnation and the claim of its Task Layer.
+	/// The Pod of one incarnation and its Pod-owned CSI ephemeral claim
+	/// (`<pod-name>-scratch`), when CSI provisioning is active (ADR 0278).
 	pub(super) async fn held(&self, p: &V) -> Reply<(Option<Pod>, Option<PersistentVolumeClaim>)> {
-		let (pod, claim) = (name(p), claim_name(id(&p["layer_id"])?));
+		let pod = name(p);
+		let claim = claim_name(&pod);
 		tokio::try_join!(self.kube.get(&pod), self.kube.get_claim(&claim))
 			.map_err(|_| unavailable())
 	}

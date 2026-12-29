@@ -3,114 +3,87 @@
 # See enterprise/LICENSE.
 
 {{- $name := include "environment.name" . -}}
-{{- $memory := .Values.postgres.resources.limits.memory | toString -}}
-{{- if not (regexMatch "^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+|[KMGTPE]i|[numkMGTPE])?$" $memory) -}}
-  {{- fail "postgres.resources.limits.memory must be a positive Kubernetes memory quantity" -}}
-{{- end -}}
-{{- /* PostgreSQL's MB settings use MiB. Convert both binary and decimal Kubernetes units. */ -}}
-{{- $unit := regexFind "([KMGTPE]i|[numkMGTPE])$" $memory -}}
-{{- $scales := dict "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 "Pi" 1125899906842624 "Ei" 1152921504606846976 "n" 0.000000001 "u" 0.000001 "m" 0.001 "k" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000 "P" 1000000000000000 "E" 1000000000000000000 -}}
-{{- $bytes := mulf (trimSuffix $unit $memory | float64) (get $scales $unit | default 1) -}}
-{{- $memoryMiB := divf $bytes 1048576 -}}
-{{- $sharedMiB := int .Values.postgres.sharedBuffersMiB -}}
-{{- $backendMiB := int .Values.postgres.activeBackendMiB -}}
-{{- if or (lt $sharedMiB 1) (lt $backendMiB 1) -}}
-  {{- fail "postgres.sharedBuffersMiB and postgres.activeBackendMiB must be positive" -}}
-{{- end -}}
-{{- /* Leave 25% of the memory limit for PostgreSQL and workload variance. */ -}}
-{{- $maxConnections := divf (subf (mulf $memoryMiB 0.75) $sharedMiB) $backendMiB | int -}}
-{{- if lt $maxConnections 1 -}}
-  {{- fail "PostgreSQL memory limit leaves no connections after shared_buffers and 25% headroom" -}}
-{{- end -}}
-{{- range $role := list "postgres" "nats" }}
-{{- $settings := index $.Values $role }}
-{{- if not (regexMatch "@sha256:[0-9a-f]{64}$" (toString $settings.image)) -}}{{ fail (printf "%s.image must be pinned by digest: it runs with the retained %s volume" $role $role) }}{{- end }}
+{{- $nats := .Values.nats -}}
+{{- $replicas := 1 -}}
+{{- if and (hasKey $nats "replicas") (not (kindIs "invalid" $nats.replicas)) -}}{{- $replicas = int $nats.replicas -}}{{- end -}}
+{{- if lt $replicas 1 -}}{{ fail "nats.replicas must be at least 1" }}{{- end -}}
+{{- if not (regexMatch "@sha256:[0-9a-f]{64}$" (toString $nats.image)) -}}{{ fail "nats.image must be pinned by digest" }}{{- end -}}
 ---
 apiVersion: v1
 kind: ServiceAccount
-metadata: { name: {{ $name }}-{{ $role }} }
+metadata: { name: {{ $name }}-nats }
 automountServiceAccountToken: false
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ $name }}-{{ $role }}
+  name: {{ $name }}-nats
 spec:
   clusterIP: None
-  selector: { aidash.run/dependency: {{ $role }}, app.kubernetes.io/instance: {{ $.Release.Name | quote }} }
+  publishNotReadyAddresses: true
+  selector: { aidash.run/dependency: nats, app.kubernetes.io/instance: {{ .Release.Name | quote }} }
   ports:
-    - { name: client, port: {{ ternary 5432 4222 (eq $role "postgres") }}, targetPort: client }
+    - { name: client, port: 4222, targetPort: client }
+    - { name: cluster, port: 6222, targetPort: cluster }
 ---
+# Stateless NATS Memory JetStream Deployment (ADR 0276): zero persistent volume claims.
+# PostgreSQL runs in Cloud SQL over Private IP (ADR 0277), so no in-cluster database renders here.
 apiVersion: apps/v1
-kind: StatefulSet
+kind: Deployment
 metadata:
-  name: {{ $name }}-{{ $role }}
+  name: {{ $name }}-nats
 spec:
-  replicas: 1
-  serviceName: {{ $name }}-{{ $role }}
-  persistentVolumeClaimRetentionPolicy: { whenDeleted: Retain, whenScaled: Retain }
-  selector: { matchLabels: { aidash.run/dependency: {{ $role }}, app.kubernetes.io/instance: {{ $.Release.Name | quote }} } }
+  replicas: {{ $replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector: { matchLabels: { aidash.run/dependency: nats, app.kubernetes.io/instance: {{ .Release.Name | quote }} } }
   template:
     metadata:
-      labels: { aidash.run/dependency: {{ $role }}, app.kubernetes.io/instance: {{ $.Release.Name | quote }} }
+      labels: { aidash.run/dependency: nats, app.kubernetes.io/instance: {{ .Release.Name | quote }} }
     spec:
-      serviceAccountName: {{ $name }}-{{ $role }}
+      serviceAccountName: {{ $name }}-nats
       securityContext: { fsGroup: 10001 }
       volumes:
         - { name: workload, emptyDir: { medium: Memory } }
         - { name: workload-trust, configMap: { name: app-workload-trust } }
+        - { name: tmp, emptyDir: { sizeLimit: 64Mi } }
         - name: enrolment
           projected:
             sources:
-              - serviceAccountToken: { path: token, audience: {{ printf "aidash-workload-issuer:%s:app" $.Release.Namespace | quote }}, expirationSeconds: 600 }
+              - serviceAccountToken: { path: token, audience: {{ printf "aidash-workload-issuer:%s:app" .Release.Namespace | quote }}, expirationSeconds: 600 }
       hostNetwork: false
       automountServiceAccountToken: false
-      nodeSelector: {{ toYaml $.Values.nodeSelector | nindent 8 }}
-      tolerations: {{ toYaml $.Values.tolerations | nindent 8 }}
+      nodeSelector: {{ toYaml .Values.nodeSelector | nindent 8 }}
+      tolerations: {{ toYaml .Values.tolerations | nindent 8 }}
       terminationGracePeriodSeconds: 30
       containers:
-        - name: {{ $role }}
-          image: {{ $settings.image | quote }}
-          ports: [{ name: client, containerPort: {{ ternary 5432 4222 (eq $role "postgres") }} }]
-          resources: {{ toYaml $settings.resources | nindent 12 }}
+        - name: nats
+          image: {{ $nats.image | quote }}
+          ports:
+            - { name: client, containerPort: 4222 }
+            - { name: cluster, containerPort: 6222 }
+          resources: {{ toYaml $nats.resources | nindent 12 }}
           volumeMounts:
             - { name: workload, mountPath: /run/aidash/workload }
             - { name: workload-trust, mountPath: /run/aidash/trust, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
             - { name: enrolment, mountPath: /run/aidash/enrolment, readOnly: true }
-            - { name: data, mountPath: {{ ternary "/var/lib/postgresql/data" "/data" (eq $role "postgres") }} }
           env:
             - { name: AIDASH_ISSUER_HOST, value: app-workload-issuer }
-            - { name: AIDASH_DEPLOYMENT_ID, value: {{ $.Values.deploymentId | quote }} }
-            {{- if eq $role "postgres" }}
-            - { name: POSTGRES_USER, value: aidash }
-            - { name: POSTGRES_DB, value: aidash_a }
-            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+            - { name: AIDASH_DEPLOYMENT_ID, value: {{ .Values.deploymentId | quote }} }
+            {{- if gt $replicas 1 }}
+            - name: AIDASH_NATS_SERVER_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - { name: AIDASH_NATS_CLUSTER_NAME, value: {{ printf "%s-nats" $name | quote }} }
+            - { name: AIDASH_NATS_CLUSTER_PORT, value: "6222" }
+            - { name: AIDASH_NATS_CLUSTER_ROUTES, value: {{ printf "nats://%s-nats.%s.svc:6222" $name .Release.Namespace | quote }} }
             {{- end }}
-          {{- if eq $role "postgres" }}
-          args:
-            - "-c"
-            - {{ printf "shared_buffers=%dMB" $sharedMiB | quote }}
-            - "-c"
-            - {{ printf "max_connections=%d" $maxConnections | quote }}
-          readinessProbe:
-            exec: { command: [sh, -ec, 'python3 -I /opt/aidash/workload_enrol.py --ready && pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'] }
-            periodSeconds: 5
-          {{- else }}
           readinessProbe:
             exec: { command: [python3, -I, /opt/aidash/workload_enrol.py, --ready, "4222"] }
             periodSeconds: 5
-          {{- end }}
-  volumeClaimTemplates:
-    - metadata:
-        name: data
-        annotations: { helm.sh/resource-policy: keep }
-      spec:
-        accessModes: [ReadWriteOnce]
-        storageClassName: {{ $.Values.storage.className | quote }}
-        resources: { requests: { storage: {{ $settings.size }} } }
-{{- end }}
 ---
-# Namespace isolation for the retained dependencies; no cross-Environment ingress.
+# Namespace isolation for NATS; no cross-Environment ingress.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -123,26 +96,10 @@ spec:
         # The controller's one-shot migration Job runs the app image as `migration`.
         - podSelector: { matchExpressions: [{ key: app.kubernetes.io/component, operator: In, values: [server, worker, migration] }] }
       ports:
-        - { protocol: TCP, port: 5432 }
         - { protocol: TCP, port: 4222 }
+    {{- if gt $replicas 1 }}
     - from:
-        - podSelector: { matchLabels: { app.kubernetes.io/component: egress } }
+        - podSelector: { matchLabels: { aidash.run/dependency: nats, app.kubernetes.io/instance: {{ .Release.Name | quote }} } }
       ports:
-        - { protocol: TCP, port: 5432 }
-    # The activity observer reads PostgreSQL only; unauthenticated NATS stays
-    # limited to the application, so a compromised observer cannot touch JetStream.
-    - from:
-        - podSelector: { matchLabels: { aidash.run/activity: {{ .Release.Name | quote }} } }
-      ports:
-        - { protocol: TCP, port: 5432 }
-    # Recovery Jobs use their read-only login and never connect to NATS.
-    - from:
-        - podSelector: { matchExpressions: [{ key: app.kubernetes.io/component, operator: In, values: [memory-backup, memory-prune] }] }
-      ports:
-        - { protocol: TCP, port: 5432 }
-{{- if (include "environment.workloadKind" $ | eq "StatefulSet") | and $.Values.highAvailability.enabled }}
-{{- range $role := list "postgres" "nats" "edge" }}
----
-{{ include "environment.highAvailability" (dict "name" (printf "%s-%s" $name $role) "seconds" $.Values.highAvailability.afterNodeUnreachableSeconds) }}
-{{- end }}
-{{- end }}
+        - { protocol: TCP, port: 6222 }
+    {{- end }}

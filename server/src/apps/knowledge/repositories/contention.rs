@@ -65,8 +65,7 @@ pub(super) async fn waiter(store: &Store, holder: i32) -> i32 {
 async fn lookup_home(database: &DatabaseFixture) -> (Store, Uuid) {
 	let (store, registry, thread) =
 		fixture::setup_endpoint(database, "http://127.0.0.1:9/v1", "alice").await;
-	let mut agent = fixture::agent("researcher");
-	agent.config["exposure"] = json!({"version": "deferred@1"});
+	let agent = fixture::agent("researcher");
 	let mut restricted = agent.clone();
 	restricted.id = "node-only-reader".into();
 	restricted.config["bindings"] = json!([{
@@ -82,7 +81,7 @@ async fn lookup_home(database: &DatabaseFixture) -> (Store, Uuid) {
 
 #[rstest]
 #[tokio::test]
-async fn home_memory_binding_requires_installed_lookup_and_rechecks_the_tenant_switch(
+async fn home_memory_binding_requires_unrestricted_lookup_and_rechecks_the_tenant_switch(
 	#[future] database: DatabaseFixture,
 ) {
 	use crate::apps::identity::models::TenantExecutionSettings;
@@ -117,7 +116,6 @@ async fn home_memory_binding_requires_installed_lookup_and_rechecks_the_tenant_s
 		}))
 		.await
 	};
-	assert!(matches!(bind("a").await, Err(Error::Conflict(_))));
 	assert!(matches!(
 		bind("node-only-reader").await,
 		Err(Error::Conflict(_))

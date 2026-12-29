@@ -87,10 +87,21 @@ async fn runner(behavior: Arc<Mutex<Behavior>>) -> (String, Calls) {
 						"application/json",
 						json!({"quiescent":true}).to_string().into_bytes(),
 					),
-
-					(Behavior::Answers, "layer/checkpoint") => {
-						(200, "application/x-tar", tar(&[("work/shared/saved.txt", b"saved")]))
-					}
+					(Behavior::Answers, "layer/checkpoint") => (
+						200,
+						"application/x-tar",
+						tar(&[("work/shared/saved.txt", b"saved")]),
+					),
+					(Behavior::Answers, "pods/stop") => (
+						200,
+						"application/json",
+						json!({"stopped":true,"gone":true}).to_string().into_bytes(),
+					),
+					(Behavior::Answers, "layer/release") => (
+						200,
+						"application/json",
+						json!({"released":true}).to_string().into_bytes(),
+					),
 					(_, other) => panic!("unexpected Runner route {other}"),
 				};
 				let head = format!(
@@ -177,17 +188,14 @@ impl Rig {
 	}
 
 	async fn dispatch(&self) {
-		// The first pass may claim the snapshot while the stop is still in flight.
-		{
+		// Under ADR 0278, an idle rebase runs IdleStop -> TakeSnapshot(Final) ->
+		// StopPod -> DeleteVolume in sequence across outbox passes.
+		for _ in 0..4 {
 			let before = self.layer().await.id;
 			test_root(async |outside| outbox::run_layer_now(outside, &self.store, before).await)
 				.await
+				.unwrap();
 		}
-		.unwrap();
-		let before = self.layer().await.id;
-		test_root(async |outside| outbox::run_layer_now(outside, &self.store, before).await)
-			.await
-			.unwrap();
 	}
 
 	async fn place(&self) -> TaskPlacement {
@@ -235,20 +243,6 @@ impl Rig {
 		)
 		.await;
 		assert_eq!(pod_row(&mut tx, placed.fence.pod_id).await.state, "running");
-		tx.commit().await.unwrap();
-	}
-
-	/// The Runner reported the Pod gone, lost: it is Lost.
-	async fn lose(&self, placed: &TaskPlacement) {
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		let generation = placed.fence.pod_generation.get();
-		ingest(
-			&mut tx,
-			placed,
-			&pod_report(placed, generation, gone(PodEndReason::Lost)),
-		)
-		.await;
-		assert_eq!(pod_row(&mut tx, placed.fence.pod_id).await.state, "lost");
 		tx.commit().await.unwrap();
 	}
 
@@ -421,16 +415,24 @@ async fn rebase_pins_until_the_outbox_stops_the_idle_pod_and_saves_a_copy(
 	assert_ne!(layer.space_ancestor_id, before.space_ancestor_id);
 	let calls = calls.lock().unwrap().clone();
 	let routes: Vec<_> = calls.iter().map(|c| c.0.as_str()).collect();
-	assert_eq!(routes, ["layer/quiesce", "layer/checkpoint"]);
-	// The quiesce ended the incarnation, so the read names the next one.
+	assert_eq!(
+		routes,
+		[
+			"layer/quiesce",
+			"layer/checkpoint",
+			"pods/stop",
+			"layer/release"
+		]
+	);
+	// Under ADR 0278, quiesce freezes the live Pod without deleting it, so
+	// checkpoint and stop run against the same Pod generation before release.
 	let generation = first.fence.pod_generation.get() as i64;
 	assert_eq!(calls[0].1, generation);
-	assert!(calls[1].1 > generation);
+	assert_eq!(calls[1].1, generation);
+	assert_eq!(calls[2].1, generation);
 	let pod = rig.pod().await;
-	assert_eq!(
-		(pod.state.as_str(), pod.generation),
-		("stopped", calls[1].1)
-	);
+	assert_eq!(pod.state.as_str(), "stopped");
+	assert_eq!(rig.layer().await.state, "stowed");
 }
 
 #[rstest::rstest]
@@ -458,35 +460,16 @@ async fn a_runner_refusal_pins_the_stint_and_the_next_stint_retries(
 	assert_eq!(rig.start(stint).await, [PodNotice::RunnerPin]);
 	assert_eq!(calls.lock().unwrap().len(), attempted);
 
-	rig.lose(&first).await;
+	// Under ADR 0278, the live Pod stays running after a Runner refusal so the
+	// next Stint can retry IdleStop -> pre-stop Final snapshot -> Stow -> rebase.
 	assert_eq!(rig.start(Uuid::new_v4()).await, [PodNotice::RunnerPin]);
 	assert_eq!(
 		rig.layer().await.space_ancestor_id,
 		before.space_ancestor_id
 	);
 	*behavior.lock().unwrap() = Behavior::Answers;
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	lifecycle::apply(
-		&mut tx,
-		first.layer_id,
-		&Event::Tick,
-		Utc::now() + chrono::Duration::minutes(1),
-	)
-	.await
-	.unwrap();
-	// Make the command queued by the advanced clock due to the outbox.
-	crate::database::native::query(
-		&Query::update()
-			.table("execution_task_layer_commands")
-			.value_expr("next_attempt_at", Expr::value(Utc::now()))
-			.and_where(Expr::col("layer_id").eq(Expr::value(first.layer_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
 	rig.dispatch().await;
+	assert_eq!(rig.start(Uuid::new_v4()).await, [PodNotice::TreePin]);
 	super::settle_trees(&rig.store).await;
 	let notices = rig.start(Uuid::new_v4()).await;
 	assert!(notices.is_empty(), "{notices:?}");

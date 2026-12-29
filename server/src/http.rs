@@ -282,6 +282,10 @@ use tokio::sync::Semaphore;
 
 // Protect API memory: 128 concurrent requests × 16 MiB largest override = the 2 GiB API memory limit.
 pub const BODY_LIMIT: usize = 1024 * 1024;
+const LARGE_BODY_BASIS: usize = 16 * 1024 * 1024;
+/// AES-256-GCM tag overhead added by in-place encryption on large ACP PUT bodies.
+const LARGE_BODY_AEAD_OVERHEAD: u64 = 16;
+const LARGE_BODY_WAIT: Duration = Duration::from_secs(5);
 
 fn request_body_limit(method: &http::Method, path: &str) -> usize {
 	let draft = path
@@ -313,6 +317,35 @@ fn request_body_limit(method: &http::Method, path: &str) -> usize {
 		|| path.contains("/scoped/files/")
 	{
 		6 * 1024 * 1024
+	} else if let Some(rest) = path.strip_prefix("/internal/acp/v1/jobs/")
+		&& let Some((id, suffix)) = rest.split_once('/')
+		&& uuid::Uuid::parse_str(id).is_ok()
+	{
+		if method == http::Method::PUT && suffix == "profile" {
+			128 * 1024 * 1024
+		} else if method == http::Method::PUT && suffix == "session" {
+			256 * 1024 * 1024
+		} else if method == http::Method::PUT
+			&& suffix
+				.strip_prefix("outputs/")
+				.is_some_and(|file_id| uuid::Uuid::parse_str(file_id).is_ok())
+		{
+			64 * 1024 * 1024
+		} else if method == http::Method::PUT
+			&& suffix.strip_prefix("outputs/").is_some_and(|rest| {
+				rest.split_once("/chunks/")
+					.is_some_and(|(file_id, offset)| {
+						uuid::Uuid::parse_str(file_id).is_ok() && offset.parse::<u64>().is_ok()
+					})
+			}) {
+			16 * 1024 * 1024
+		} else if method == http::Method::POST && suffix == "history" {
+			crate::apps::execution::serializers::external_agent_history::MAX_REPORT_BYTES
+		} else if method == http::Method::POST && suffix == "complete" {
+			crate::apps::execution::services::acp_control::MAX_COMPLETE_BYTES
+		} else {
+			BODY_LIMIT
+		}
 	} else {
 		BODY_LIMIT
 	}
@@ -340,6 +373,10 @@ pub struct Protection {
 	waiting: waiting::Places,
 	sse: SseSlots,
 	buckets: Arc<Mutex<RateBuckets>>,
+	memory: Arc<aidash_application::worker_budget::WorkingMemoryBudget>,
+	http_memory: Arc<aidash_application::worker_budget::WorkingMemoryBudget>,
+	acp_token_key: Option<Arc<zeroize::Zeroizing<[u8; 32]>>>,
+	memory_wait: Duration,
 }
 struct RateBucket {
 	tokens: f64,
@@ -354,13 +391,53 @@ struct RateBuckets {
 }
 impl Protection {
 	pub fn new(settings: Settings) -> Self {
+		let memory = aidash_application::worker_budget::WorkingMemoryBudget::new(
+			aidash_application::worker_budget::DEFAULT_WORKING_MEMORY_BYTES,
+		);
+		Self::with_memory_budget(settings, memory)
+	}
+	pub fn with_memory_budget(
+		settings: Settings,
+		memory: Arc<aidash_application::worker_budget::WorkingMemoryBudget>,
+	) -> Self {
+		let http_memory = aidash_application::worker_budget::WorkingMemoryBudget::new_sub_budget(
+			(memory.ceiling_bytes() / 2).max(1),
+		);
+		Self::with_memory_budgets(settings, memory, http_memory, None)
+	}
+	pub fn with_memory_budgets(
+		settings: Settings,
+		memory: Arc<aidash_application::worker_budget::WorkingMemoryBudget>,
+		http_memory: Arc<aidash_application::worker_budget::WorkingMemoryBudget>,
+		acp_token_key: Option<[u8; 32]>,
+	) -> Self {
 		Self {
 			permits: Arc::new(Semaphore::new(settings.concurrency)),
 			waiting: waiting::Places::new(settings.concurrency),
 			sse: SseSlots(Arc::new(Semaphore::new(settings.sse_connections))),
 			settings,
 			buckets: Arc::new(Mutex::new(RateBuckets::default())),
+			memory,
+			http_memory,
+			acp_token_key: acp_token_key.map(|key| Arc::new(zeroize::Zeroizing::new(key))),
+			memory_wait: LARGE_BODY_WAIT,
 		}
+	}
+	#[cfg(test)]
+	pub(crate) fn with_acp_token_key(mut self, seed_key: [u8; 32]) -> Self {
+		self.acp_token_key = Some(Arc::new(zeroize::Zeroizing::new(seed_key)));
+		self
+	}
+	#[cfg(test)]
+	pub(crate) fn http_memory(
+		&self,
+	) -> &Arc<aidash_application::worker_budget::WorkingMemoryBudget> {
+		&self.http_memory
+	}
+	#[cfg(test)]
+	pub(crate) fn with_memory_wait(mut self, wait: Duration) -> Self {
+		self.memory_wait = wait;
+		self
 	}
 	fn admit(&self, key: String, burst: u32, period: Duration) -> bool {
 		let now = Instant::now();
@@ -450,29 +527,118 @@ impl RequestAdmission for Protection {
 		let Ok(permit) = self.permits.clone().try_acquire_owned() else {
 			// Overload is answered before `Gateway` runs, so finalize it here
 			// with the same request ID, private headers and HTTP metrics.
-			let id = request_id(head.headers);
-			let observation = observability::Observation::start(head.method, head.uri);
-			return Err(observation.finish(
-				private_response(
-					rejection(StatusCode::SERVICE_UNAVAILABLE, "server overloaded"),
-					&id,
-					private_route(path),
-				),
-				&id,
+			return Err(reject_request(
+				&head,
+				rejection(StatusCode::SERVICE_UNAVAILABLE, "server overloaded"),
 			));
+		};
+		// Reserve from the HTTP half-ceiling budget and the shared
+		// `WorkingMemoryBudget` (in that fixed order) before buffering any
+		// route whose limit exceeds the 16 MiB basis. Reinhardt's
+		// `collect_request_body` calls `http_body_util::Limited::collect().to_bytes()`,
+		// which holds received chunks while allocating one contiguous output
+		// buffer, so peak RAM during collection is up to 2x the body (plus the
+		// 16-byte GCM tag for in-place encryption). Cap at the HTTP half ceiling
+		// so a single max-size request runs alone while Steps keep the other half.
+		let memory_permit = if limit > LARGE_BODY_BASIS {
+			let acp_operation =
+				crate::apps::execution::services::acp_control::path_operation_id(path);
+			let tenant = if let Some(expected_operation) = acp_operation {
+				// Authenticate before reserving any memory on ACP routes because
+				// untrusted agent code runs inside ACP Pods with port 8080 access.
+				let Some(seed_key) = self.acp_token_key.as_deref() else {
+					drop(permit);
+					return Err(reject_request(
+						&head,
+						crate::Error::Unavailable(
+							"ACP control token verification is unavailable".into(),
+						)
+						.http_response(),
+					));
+				};
+				let verified = (|| -> crate::Result<String> {
+					let token = crate::apps::identity::services::http_auth::bearer(head.headers)
+						.ok_or(crate::Error::Unauthorized)?;
+					if !crate::apps::execution::services::acp_control::recognizes(token) {
+						return Err(crate::Error::Unauthorized);
+					}
+					let claims = crate::apps::execution::services::acp_control::verify_token(
+						seed_key,
+						token,
+						expected_operation,
+						chrono::Utc::now().timestamp(),
+					)?;
+					Ok(claims.tenant)
+				})();
+				match verified {
+					Ok(tenant) => tenant,
+					Err(error) => {
+						drop(permit);
+						return Err(reject_request(&head, error.http_response()));
+					}
+				}
+			} else {
+				"http_large_body".to_owned()
+			};
+			let content_length = head
+				.headers
+				.get(header::CONTENT_LENGTH)
+				.and_then(|v| v.to_str().ok())
+				.and_then(|v| v.trim().parse::<u64>().ok());
+			if content_length.is_some_and(|len| len > limit as u64) {
+				// Let the server return 413 without consuming memory budget.
+				None
+			} else {
+				let expected = content_length.unwrap_or(limit as u64);
+				let cost = expected
+					.saturating_mul(2)
+					.saturating_add(LARGE_BODY_AEAD_OVERHEAD)
+					.min(self.http_memory.ceiling_bytes());
+				match crate::database::admission::acquire_http_memory(
+					&self.http_memory,
+					&self.memory,
+					&tenant,
+					cost,
+					self.memory_wait,
+					"acp_large_body",
+				)
+				.await
+				{
+					Ok(mem) => Some(mem),
+					Err(_) => {
+						drop(permit);
+						return Err(reject_request(
+							&head,
+							rejection(StatusCode::SERVICE_UNAVAILABLE, "server memory budget busy"),
+						));
+					}
+				}
+			}
+		} else {
+			None
 		};
 		Ok(AdmittedRequest::new(
 			limit as u64,
 			self.settings.timeout,
-			permit,
+			(permit, memory_permit),
 		))
 	}
 }
+fn reject_request(head: &RequestHead<'_>, response: Response) -> Response {
+	let id = request_id(head.headers);
+	let observation = observability::Observation::start(head.method, head.uri);
+	observation.finish(
+		private_response(response, &id, private_route(head.uri.path())),
+		&id,
+	)
+}
 #[injectable(scope = "singleton")]
 pub async fn provide_protection() -> DiResult<Protection> {
-	Settings::from_env()
-		.map(Protection::new)
-		.map_err(|e| reinhardt::di::DiError::ProviderError(e.to_string()))
+	let settings =
+		Settings::from_env().map_err(|e| reinhardt::di::DiError::ProviderError(e.to_string()))?;
+	let memory = aidash_application::worker_budget::WorkingMemoryBudget::from_env()
+		.map_err(|e| reinhardt::di::DiError::ProviderError(e.to_string()))?;
+	Ok(Protection::with_memory_budget(settings, memory))
 }
 fn rejection(status: StatusCode, text: &str) -> Response {
 	Response::new(status)

@@ -604,8 +604,7 @@ impl DashboardExecutionOrigin {
 				else {
 					return Ok(None);
 				};
-				let Some(epoch) = paused.pending.0["recovery"]["account_suspension_epoch"].as_u64()
-				else {
+				let Some(epoch) = paused.suspension_epoch() else {
 					return Ok(None);
 				};
 				let Some(row) = Self::objects()

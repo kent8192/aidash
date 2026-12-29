@@ -106,6 +106,13 @@ enum Answer {
 	Ensured(Uuid, NonZeroU64, NonZeroU64, Option<String>),
 	WarmEnsured(Uuid, NonZeroU64),
 	Layer(Uuid, Event),
+	/// Idle-stop quiesce answer fenced to the exact Pod and Task generations
+	/// checked before calling the Runner (ADR 0278).
+	IdleStopped {
+		layer: Uuid,
+		pod_generation: NonZeroU64,
+		task_generation: NonZeroU64,
+	},
 	Warm(Uuid, Option<NonZeroU64>, ObservationKind),
 	Snapshot {
 		layer: Uuid,
@@ -267,6 +274,21 @@ async fn snapshot_head(tx: &mut dyn TransactionExecutor, slot: &Slot) -> Result<
 		{
 			// A timed-out request can be queued twice for the same key.
 			outstanding.entry(checkpoint).or_insert(peer.id);
+		}
+	}
+	if slot.layer.state == LayerState::Saving {
+		let final_key = CheckpointKey::Final(slot.layer.task_generation);
+		if let Some(id) = slot
+			.checkpoints
+			.iter()
+			.find(|c| {
+				c.key == final_key
+					&& c.requested && c.state
+					== aidash_domain::scratch::lifecycle::CheckpointState::Pending
+			})
+			.and_then(|c| outstanding.get(&c.key).copied())
+		{
+			return Ok(Some(id));
 		}
 	}
 	Ok(slot
@@ -478,6 +500,7 @@ async fn settle(
 	}
 	let Some(mut current) = owned(&mut **tx, row).await? else {
 		// A late answer must not complete another worker's delivery.
+		tx.rollback().await?;
 		return Ok(settled);
 	};
 	match outcome {
@@ -565,6 +588,27 @@ async fn answer_with(
 			let Some(applied) = lifecycle::apply(tx, layer, &event, now).await? else {
 				return Ok(Answered::default());
 			};
+			return Ok(Answered {
+				released: applied.step.commands.contains(&Command::ReturnReservation),
+				fold: false,
+				promoted: false,
+				materialize: materializes(&applied),
+			});
+		}
+		Answer::IdleStopped {
+			layer,
+			pod_generation,
+			task_generation,
+		} => {
+			let Some(rows) = lifecycle::load(tx, layer).await? else {
+				return Ok(Answered::default());
+			};
+			let slot = lifecycle::slot_of(&rows)?;
+			if slot.layer.task_generation != task_generation || !slot.can_stop_idle(pod_generation)
+			{
+				return Ok(Answered::default());
+			}
+			let applied = lifecycle::apply_rows(tx, rows, &Event::Wait, now).await?;
 			return Ok(Answered {
 				released: applied.step.commands.contains(&Command::ReturnReservation),
 				fold: false,
@@ -896,25 +940,24 @@ async fn run_layer_with_outside(
 			if !slot.can_stop_idle(*pod_generation) {
 				return Ok(Outcome::Obsolete);
 			}
+			let task_generation = slot.layer.task_generation;
 			let Some(placement) = placement(&current, Some(*pod_generation))? else {
 				return Ok(Outcome::Obsolete);
 			};
 			let runner = crate::bootstrap::operation_runner(store)?;
 			match runner.quiesce_layer(outside, &placement).await {
-				Ok(true) => Ok(Outcome::Answered(Some(Answer::Layer(
-					layer_id,
-					Event::Observed(Observation {
-						pod_id: pod.map(|p| p.id),
-						task_layer_id: Some(layer_id),
-						pod_generation: Some(*pod_generation),
-						task_generation: Some(slot.layer.task_generation),
-						observed_at: Utc::now(),
-						kind: ObservationKind::PodGone {
-							uid: pod.and_then(|p| p.uid.clone()).unwrap_or_default(),
-							reason: PodEndReason::Stopped,
-						},
-					}),
-				)))),
+				// Under ADR 0278, quiescing freezes command admission on the idle
+				// live Pod without deleting its ephemeral volume. Transitioning
+				// to Wait drives the pre-stop checkpoint guard (Final snapshot
+				// from the live Pod -> StopPod -> DeleteVolume -> Stowed) so the
+				// next Stint rebases from the saved Checkpoint Tree. Fence the
+				// answer to the checked Pod and Task generations so a successor
+				// started during the call is never stowed.
+				Ok(true) => Ok(Outcome::Answered(Some(Answer::IdleStopped {
+					layer: layer_id,
+					pod_generation: *pod_generation,
+					task_generation,
+				}))),
 				Ok(false) => Ok(Outcome::Answered(None)),
 				Err(error) if refused(&error, ExecutionPodErrorCode::StaleGeneration) => {
 					Ok(Outcome::Obsolete)

@@ -225,6 +225,8 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		mark_work_queue_item(&mut tx, "acme", task).await.unwrap();
+		tx.commit().await.unwrap();
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		let waited = try_place(
 			&rig.store,
 			&mut tx,
@@ -238,6 +240,8 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 		.unwrap();
 		assert!(matches!(waited, Err(PlacementWait::Checkpoint(None))));
 
+		tx.commit().await.unwrap();
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		let err = capacity_wait_with_live(
 			&mut tx,
 			"acme",
@@ -281,6 +285,10 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		stow(&rig.store, &mut tx, layer, &[("work/resumed.txt", b"ok")]).await;
+		tx.commit().await.unwrap();
+	}
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		let Ok(resumed) = try_place(
 			&rig.store,
 			&mut tx,
@@ -367,14 +375,19 @@ async fn asynchronous_stow_retries_volume_delete_before_waiter_places_and_folds_
 		PodState::Draining
 	);
 
-	// Outbox pass 1: StopPod -> PodGone(Stopped) -> Saving + TakeSnapshot.
+	// Outbox pass 1: TakeSnapshot streams tar from live Draining Pod -> Releasing + StopPod.
 	test_root(async |outside| outbox::run(outside, &rig.store).await)
 		.await
 		.unwrap();
-	assert_eq!(rig.slot(holder_layer).await.layer.state, LayerState::Saving);
 	assert_eq!(
-		rig.slot(holder_layer).await.pod.unwrap().state,
-		PodState::Stopped
+		rig.slot(holder_layer).await.layer.state,
+		LayerState::Releasing
+	);
+	assert!(
+		rig.commands(holder_layer)
+			.await
+			.iter()
+			.any(|c| matches!(c, Command::StopPod { .. }))
 	);
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
@@ -393,13 +406,17 @@ async fn asynchronous_stow_retries_volume_delete_before_waiter_places_and_folds_
 		tx.commit().await.unwrap();
 	}
 
-	// Outbox pass 2: TakeSnapshot streams tar and registers blob -> Releasing + DeleteVolume.
+	// Outbox pass 2: StopPod -> PodGone(Stopped) -> DeleteVolume queued.
 	test_root(async |outside| outbox::run(outside, &rig.store).await)
 		.await
 		.unwrap();
 	assert_eq!(
 		rig.slot(holder_layer).await.layer.state,
 		LayerState::Releasing
+	);
+	assert_eq!(
+		rig.slot(holder_layer).await.pod.unwrap().state,
+		PodState::Stopped
 	);
 	assert!(
 		rig.commands(holder_layer)
@@ -568,7 +585,7 @@ async fn stowed_layer_with_saved_copy_rebases_cleanly_and_restores_on_resume(
 	)
 	.await;
 	rig.step(layer, Event::Wait, now).await;
-	// Drive StopPod -> TakeSnapshot -> DeleteVolume via outbox into Stowed.
+	// Drive TakeSnapshot -> StopPod -> DeleteVolume via outbox into Stowed.
 	for _ in 0..3 {
 		test_root(async |outside| outbox::run(outside, &rig.store).await)
 			.await

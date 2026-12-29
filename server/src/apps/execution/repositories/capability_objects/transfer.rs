@@ -19,9 +19,150 @@ use reinhardt::query::{
 	Expr, ExprTrait, IntoIden, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	SimpleExpr,
 };
-use std::{sync::Mutex, task::Poll, time::Duration};
-use tokio::time::Instant;
+use std::{
+	pin::Pin,
+	sync::Mutex,
+	task::{Context, Poll},
+	time::Duration,
+};
+use tokio::{
+	io::{AsyncRead, AsyncSeek, AsyncSeekExt as _, AsyncWriteExt as _, ReadBuf},
+	time::Instant,
+};
 use uuid::Uuid;
+
+/// How [`Runtime::upload_spool`] handles a temporarily full [`aidash_application::worker_budget::WorkerSpool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpoolWait {
+	/// Outside any DB transaction: wait fairly up to [`SPOOL_WAIT_TIMEOUT`].
+	Wait,
+	/// Inside a DB transaction or lock scope: refuse immediately rather than waiting.
+	NoWait,
+}
+
+const SPOOL_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Owns a staging file and its [`aidash_application::worker_budget::SpoolFile`]
+/// reservation (when running on a remote blob backend with
+/// `AIDASH_WORKER_SPOOL_DIR` configured).
+///
+/// Rust drops struct fields in declaration order: `file` is declared before
+/// `_guard` so the file descriptor closes before `SpoolFile::drop` unlinks
+/// the path and returns its reserved bytes to the budget.
+pub(crate) struct UploadSpool {
+	file: tokio::fs::File,
+	_guard: Option<aidash_application::worker_budget::SpoolFile>,
+	reserved: Option<u64>,
+	written: u64,
+}
+
+impl UploadSpool {
+	/// Adopt an already-reserved, already-written [`SpoolFile`] and its opened
+	/// handle without taking a second reservation or copying its bytes.
+	pub(crate) fn from_existing(
+		guard: aidash_application::worker_budget::SpoolFile,
+		file: tokio::fs::File,
+		written: u64,
+	) -> Self {
+		let reserved = Some(guard.reserved_bytes());
+		Self {
+			_guard: Some(guard),
+			file,
+			reserved,
+			written,
+		}
+	}
+
+	pub(crate) fn map_io_error(&self, error: std::io::Error) -> Error {
+		match &self._guard {
+			Some(guard) => Error::from(guard.map_io_error(error)),
+			None => Error::from(error),
+		}
+	}
+
+	/// Non-blocking growth of the spool reservation before writing `next_total`
+	/// bytes on a streaming upload whose final size was unknown at open time.
+	pub(crate) async fn grow_for(&mut self, next_total: u64) -> Result<()> {
+		if let Some(guard) = &mut self._guard {
+			let current = guard.reserved_bytes();
+			if next_total > current {
+				guard
+					.try_reserve_more(next_total - current)
+					.map_err(|refusal| Error::from(aidash_application::Error::from(refusal)))?;
+				self.reserved = Some(guard.reserved_bytes());
+			}
+		}
+		Ok(())
+	}
+
+	/// Write `bytes` without ever exceeding the reserved byte count.
+	pub(crate) async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+		let next = self
+			.written
+			.checked_add(bytes.len() as u64)
+			.ok_or_else(|| Error::Internal("the written byte count overflowed".into()))?;
+		if let Some(limit) = self.reserved
+			&& next > limit
+		{
+			return Err(Error::Invalid(format!(
+				"upload spool write exceeded reserved {limit} bytes"
+			)));
+		}
+		self.file
+			.write_all(bytes)
+			.await
+			.map_err(|error| self.map_io_error(error))?;
+		self.written = next;
+		Ok(())
+	}
+
+	pub(crate) async fn flush(&mut self) -> Result<()> {
+		self.file
+			.flush()
+			.await
+			.map_err(|error| self.map_io_error(error))
+	}
+
+	pub(crate) async fn sync_all(&mut self) -> Result<()> {
+		self.file
+			.sync_all()
+			.await
+			.map_err(|error| self.map_io_error(error))
+	}
+
+	pub(crate) async fn rewind(&mut self) -> Result<()> {
+		self.file
+			.rewind()
+			.await
+			.map_err(|error| self.map_io_error(error))?;
+		Ok(())
+	}
+
+	#[cfg(test)]
+	pub(crate) fn reserved_bytes(&self) -> Option<u64> {
+		self.reserved
+	}
+}
+
+impl AsyncRead for UploadSpool {
+	fn poll_read(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		buf: &mut ReadBuf<'_>,
+	) -> Poll<std::io::Result<()>> {
+		Pin::new(&mut self.file).poll_read(cx, buf)
+	}
+}
+
+impl AsyncSeek for UploadSpool {
+	fn start_seek(mut self: Pin<&mut Self>, position: std::io::SeekFrom) -> std::io::Result<()> {
+		Pin::new(&mut self.file).start_seek(position)
+	}
+
+	fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<u64>> {
+		Pin::new(&mut self.file).poll_complete(cx)
+	}
+}
 
 const TABLE: &str = "core_blob_uploads";
 
@@ -58,7 +199,9 @@ pub(crate) fn active() -> SimpleExpr {
 }
 
 pub(super) fn expired() -> SimpleExpr {
-	Expr::col("lease_until").lte(now())
+	Expr::col("lease_until")
+		.is_null()
+		.or(Expr::col("lease_until").lte(now()))
 }
 
 pub(crate) fn busy() -> Error {
@@ -190,21 +333,174 @@ impl Runtime {
 		})
 	}
 
-	/// Check the local volume without holding an upload or quota row.
+	/// Refuse a remote-backend upload larger than the enabled [`WorkerSpool`]
+	/// ceiling before accepting parts or creating DB reservations.
+	pub(crate) fn check_spool_ceiling(&self, bytes: u64) -> Result<()> {
+		use crate::apps::execution::capabilities::serializers::core::BlobStorage;
+		let spool = self.worker_spool();
+		if !matches!(self.0.blob_storage, BlobStorage::Local)
+			&& spool.directory().is_some()
+			&& bytes > spool.ceiling_bytes()
+		{
+			return Err(Error::Invalid(
+				aidash_application::worker_budget::BudgetRefusal::ExceedsCeiling {
+					resource: "worker_spool",
+					requested: bytes,
+					ceiling: spool.ceiling_bytes(),
+				}
+				.to_string(),
+			));
+		}
+		Ok(())
+	}
+
+	/// Check the local volume (or remote spool ceiling) without holding an upload
+	/// or quota row.
 	pub(crate) async fn check_part_volume(&self, bytes: i64) -> Result<()> {
-		self.prepare_storage().await?;
+		if let Ok(unsigned) = u64::try_from(bytes) {
+			self.check_spool_ceiling(unsigned)?;
+		}
+		let _ = self.spool_directory().await?;
 		self.check_object_volume(bytes)
 	}
 
-	/// Staging files have no durable name. The DB reservation replaces the
-	/// local intent for tus and is recoverable even after losing the replica.
-	pub(crate) async fn upload_spool(&self) -> Result<tokio::fs::File> {
-		self.prepare_storage().await?;
-		let path = self.0.storage.clone();
-		let file = tokio::task::spawn_blocking(move || tempfile::tempfile_in(path))
-			.await
-			.map_err(|error| Error::Internal(error.to_string()))??;
-		Ok(tokio::fs::File::from_std(file))
+	/// Staging files have no durable name. The DB reservation replaces local
+	/// intent files and is recoverable even after losing the replica (ADR 0276).
+	///
+	/// On `Local` backends, files live in the object storage directory with no
+	/// `WorkerSpool` reservation. On remote backends (`S3`/`Gcs`) with
+	/// `AIDASH_WORKER_SPOOL_DIR` configured, `expected_bytes` are reserved from
+	/// the process-wide `WorkerSpool` before opening the file and released only
+	/// when the returned [`UploadSpool`] drops. When `AIDASH_WORKER_SPOOL_DIR`
+	/// is unset (local development), falls back to an unnamed temp file with the
+	/// same write bound.
+	pub(crate) async fn upload_spool(
+		&self,
+		tenant: &str,
+		expected_bytes: u64,
+		purpose: &'static str,
+		wait: SpoolWait,
+	) -> Result<UploadSpool> {
+		use crate::apps::execution::capabilities::serializers::core::BlobStorage;
+		if matches!(self.0.blob_storage, BlobStorage::Local) {
+			let path = self.spool_directory().await?;
+			let file = tokio::task::spawn_blocking(move || tempfile::tempfile_in(path))
+				.await
+				.map_err(|error| Error::Internal(error.to_string()))??;
+			return Ok(UploadSpool {
+				_guard: None,
+				file: tokio::fs::File::from_std(file),
+				reserved: Some(expected_bytes),
+				written: 0,
+			});
+		}
+		let spool = self.worker_spool();
+		if spool.directory().is_some() {
+			let guard = match wait {
+				SpoolWait::NoWait => spool
+					.try_create(tenant, expected_bytes, purpose)
+					.map_err(|refusal| Error::from(aidash_application::Error::from(refusal)))?,
+				SpoolWait::Wait => {
+					match tokio::time::timeout(
+						SPOOL_WAIT_TIMEOUT,
+						spool.create(tenant, expected_bytes, purpose),
+					)
+					.await
+					{
+						Ok(Ok(file)) => file,
+						Ok(Err(refusal)) => {
+							return Err(Error::from(aidash_application::Error::from(refusal)));
+						}
+						Err(_) => {
+							return Err(Error::Unavailable(format!(
+								"{purpose}: worker spool busy for {expected_bytes} bytes"
+							)));
+						}
+					}
+				}
+			};
+			let path = guard.path().to_owned();
+			let file = tokio::fs::OpenOptions::new()
+				.read(true)
+				.write(true)
+				.create_new(true)
+				.open(&path)
+				.await
+				.map_err(|error| Error::from(guard.map_io_error(error)))?;
+			Ok(UploadSpool {
+				_guard: Some(guard),
+				file,
+				reserved: Some(expected_bytes),
+				written: 0,
+			})
+		} else {
+			let file = tokio::task::spawn_blocking(tempfile::tempfile)
+				.await
+				.map_err(|error| {
+					Error::Internal(format!("{purpose} spool task failed: {error}"))
+				})??;
+			Ok(UploadSpool {
+				_guard: None,
+				file: tokio::fs::File::from_std(file),
+				reserved: Some(expected_bytes),
+				written: 0,
+			})
+		}
+	}
+
+	/// Open a staging file for a streaming download whose final length is not
+	/// known up front. Call [`UploadSpool::grow_for`] before each write so the
+	/// remote `WorkerSpool` reservation grows non-blockingly and never deadlocks.
+	pub(crate) async fn open_growing_upload_spool(
+		&self,
+		tenant: &str,
+		purpose: &'static str,
+	) -> Result<UploadSpool> {
+		use crate::apps::execution::capabilities::serializers::core::BlobStorage;
+		if matches!(self.0.blob_storage, BlobStorage::Local) {
+			let path = self.spool_directory().await?;
+			let file = tokio::task::spawn_blocking(move || tempfile::tempfile_in(path))
+				.await
+				.map_err(|error| Error::Internal(error.to_string()))??;
+			return Ok(UploadSpool {
+				_guard: None,
+				file: tokio::fs::File::from_std(file),
+				reserved: None,
+				written: 0,
+			});
+		}
+		let spool = self.worker_spool();
+		if spool.directory().is_some() {
+			let guard = spool
+				.try_create(tenant, 0, purpose)
+				.map_err(|refusal| Error::from(aidash_application::Error::from(refusal)))?;
+			let path = guard.path().to_owned();
+			let file = tokio::fs::OpenOptions::new()
+				.read(true)
+				.write(true)
+				.create_new(true)
+				.open(&path)
+				.await
+				.map_err(|error| Error::from(guard.map_io_error(error)))?;
+			Ok(UploadSpool {
+				_guard: Some(guard),
+				file,
+				reserved: Some(0),
+				written: 0,
+			})
+		} else {
+			let file = tokio::task::spawn_blocking(tempfile::tempfile)
+				.await
+				.map_err(|error| {
+					Error::Internal(format!("{purpose} spool task failed: {error}"))
+				})??;
+			Ok(UploadSpool {
+				_guard: None,
+				file: tokio::fs::File::from_std(file),
+				reserved: None,
+				written: 0,
+			})
+		}
 	}
 
 	/// Release one page of expired transfers and staging reservations. Returns
@@ -256,9 +552,6 @@ impl Runtime {
 				match self.release_row(pool, &tenant, id, Release::Expired).await {
 					Ok(Some(released)) => {
 						marked.extend(released.marked);
-						if let Err(error) = self.remove_upload_files(id).await {
-							tracing::warn!(%error, %id, "expired blob transfer files remain");
-						}
 					}
 					Ok(None) => held.push((tenant, id)),
 					Err(error) => {

@@ -389,36 +389,20 @@ class ExtensionBootstrapTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.cluster = object.__new__(Cluster)
         self.cluster.directory = pathlib.Path(self.directory.name)
-        self.cluster.queries = {"pgroonga_ready": "generated readiness query"}
+        self.cluster.queries = {}
 
-    def test_preparing_is_retried_on_a_fresh_psql_backend(self):
-        self.cluster.kube = Mock(side_effect=[
-            subprocess.CompletedProcess([], 1, "", "ERROR: pgroonga_crash_safer is preparing"),
-            subprocess.CompletedProcess([], 0, "CREATE EXTENSION", ""),
-            subprocess.CompletedProcess([], 0, "ready", ""),
-        ])
-        with patch("transaction_cluster_acceptance.time.sleep") as sleep:
-            self.cluster.install_extensions(6)
-        self.assertEqual(self.cluster.kube.call_count, 3)
-        self.assertTrue(all(not call.kwargs["check"] for call in self.cluster.kube.call_args_list))
-        sleep.assert_called_once_with(0.1)
-        self.assertEqual(self.cluster.kube.call_args_list[-1].args[-1], "generated readiness query")
-        self.assertIn("pgroonga_crash_safer is preparing",
-                      (self.cluster.directory / "extension-bootstrap.log").read_text())
+    def test_extensions_install_in_one_psql_call(self):
+        self.cluster.kube = Mock(return_value=subprocess.CompletedProcess([], 0, "CREATE EXTENSION", ""))
+        self.cluster.install_extensions(6)
+        self.cluster.kube.assert_called_once()
+        self.assertIn("pg_trgm", self.cluster.kube.call_args.args[-1])
+        self.assertIn("vector", self.cluster.kube.call_args.args[-1])
+        self.assertNotIn("pgroonga", self.cluster.kube.call_args.args[-1])
 
     def test_permanent_extension_errors_surface_with_diagnostics(self):
         self.cluster.kube = Mock(return_value=subprocess.CompletedProcess([], 1, "", "ERROR: extension is not available"))
-        with patch("transaction_cluster_acceptance.time.sleep") as sleep:
-            with self.assertRaisesRegex(RuntimeError, "extension is not available"):
-                self.cluster.install_extensions(6)
-        sleep.assert_not_called()
-        self.cluster.kube.assert_called_once()
-
-    def test_preparing_retry_is_bounded(self):
-        self.cluster.kube = Mock(return_value=subprocess.CompletedProcess([], 1, "", "ERROR: pgroonga_crash_safer is preparing"))
-        with patch("transaction_cluster_acceptance.time.monotonic", side_effect=[0, 31]):
-            with self.assertRaisesRegex(RuntimeError, "pgroonga_crash_safer is preparing"):
-                self.cluster.install_extensions(6)
+        with self.assertRaisesRegex(RuntimeError, "extension is not available"):
+            self.cluster.install_extensions(6)
         self.cluster.kube.assert_called_once()
 
 
@@ -684,12 +668,11 @@ class PostgresEntrypointTests(unittest.TestCase):
         return dict(argument.split("=", 1) for index, argument in enumerate(arguments)
                     if index and arguments[index - 1] == "-c")
 
-    def test_server_always_applies_recovery_profile_with_default_worker_capacity(self):
+    def test_server_always_applies_default_worker_capacity(self):
         arguments = self.invocation(["postgres"])
         self.assertEqual(arguments[0], "postgres")
         self.assertEqual(self.settings(arguments), {
-            "max_worker_processes": "96", "shared_preload_libraries": "pgroonga_crash_safer",
-            "pgroonga.enable_crash_safe": "on",
+            "max_worker_processes": "96",
         })
 
     def test_explicit_worker_and_network_settings_survive_flags_only_start(self):
@@ -697,7 +680,6 @@ class PostgresEntrypointTests(unittest.TestCase):
         self.assertEqual(arguments[0], "postgres")
         self.assertEqual(self.settings(arguments)["max_worker_processes"], "256")
         self.assertEqual(self.settings(arguments)["listen_addresses"], "127.0.0.1")
-        self.assertEqual(self.settings(arguments)["pgroonga.enable_crash_safe"], "on")
 
     def test_administrative_commands_are_forwarded_unchanged(self):
         arguments = ["psql", "--version"]

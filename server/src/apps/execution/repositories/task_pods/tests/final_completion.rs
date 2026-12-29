@@ -744,7 +744,10 @@ fn the_fold_of_an_items_task_waits_for_the_card_without_the_space(database: Data
 		let path = format!("threads/{}/file", f.thread.id);
 		f.child(b"first", &[&path], 100).await;
 		f.child(b"second", &[&path], 200).await;
-		f.complete(task).await;
+		// Completing it as its Run does would fold it at once.
+		let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
+		f.complete_in(&mut tx, task).await;
+		tx.commit().await.unwrap();
 		assert_eq!(status().await, QueueItemStatus::Running);
 		let layer = f.layer(task).await.unwrap();
 		assert!(layer.fold_pending);
@@ -1024,10 +1027,12 @@ async fn an_unfolded_child_holds_back_the_results_that_completed_after_it(
 	let slow_result = f.layer(slow).await.unwrap().result_version_id;
 	let hold = async |pending: bool, result: Option<Uuid>| {
 		sqlx::query(
-			"UPDATE execution_task_layers SET fold_pending = $1, result_version_id = $2 WHERE task_id = $3",
+			// A version that no Layer names is collected, so the held one stays named.
+			"UPDATE execution_task_layers SET fold_pending = $1, result_version_id = $2, retained_version_id = $3 WHERE task_id = $4",
 		)
 		.bind(pending)
 		.bind(result)
+		.bind(slow_result.filter(|_| result.is_none()))
 		.bind(slow)
 		.execute(f.store.pool.fixture_driver())
 		.await

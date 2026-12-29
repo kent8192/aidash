@@ -152,6 +152,7 @@ struct StateRows {
 	received: BTreeMap<Uuid, Option<(String, Uuid, String)>>,
 	binding_runs: BTreeSet<Uuid>,
 	memory_reads: BTreeSet<Uuid>,
+	app_reads: BTreeSet<Uuid>,
 	semantic_reads: BTreeMap<Uuid, Vec<(Uuid, i64)>>,
 	core_execution_scopes: BTreeMap<
 		Uuid,
@@ -471,6 +472,7 @@ enum StateBatchRow {
 	Received(StateReceived),
 	Core(StateCoreRun),
 	Memory(StateRunId),
+	App(StateRunId),
 	Binding(StateRunId),
 	Semantic(StateSemanticRead),
 }
@@ -817,6 +819,7 @@ impl Access {
 			received: BTreeMap::new(),
 			binding_runs: BTreeSet::new(),
 			memory_reads: BTreeSet::new(),
+			app_reads: BTreeSet::new(),
 			semantic_reads: BTreeMap::new(),
 			core_execution_scopes: BTreeMap::new(),
 			humans: BTreeMap::new(),
@@ -1160,6 +1163,12 @@ impl Access {
 		rows.metadata(run)?;
 		Some(rows.memory_reads.contains(&run))
 	}
+	/// Whether the Run has read data through an App or a Script tool.
+	pub(crate) fn state_app_reads(&mut self, run: Uuid) -> Option<bool> {
+		let rows = self.current_state_rows()?;
+		rows.metadata(run)?;
+		Some(rows.app_reads.contains(&run))
+	}
 	pub(crate) fn state_semantic_reads(&mut self, run: Uuid) -> Option<Vec<(Uuid, i64)>> {
 		self.current_state_rows()?.semantic_reads.get(&run).cloned()
 	}
@@ -1439,21 +1448,30 @@ impl Access {
 			)
 			.and_where(mode.eq(Expr::value("required_home")));
 		query.union_all(received_query);
-		let mut memory_ids = Query::select();
-		memory_ids
-			.distinct()
-			.column(Alias::new("run_id"))
-			.from(Alias::new("memory_document_reads"))
-			.and_where(Expr::col("run_id").is_in(run_ids.iter().copied().map(Expr::value)));
-		let mut memory_query = Query::select();
-		memory_query
-			.expr_as(Expr::value("memory").cast_as("text"), Alias::new("kind"))
-			.expr_as(
-				SimpleExpr::FunctionCall("to_jsonb".into_iden(), vec![Expr::col("item").into()]),
-				Alias::new("row"),
-			)
-			.from_subquery(memory_ids, Alias::new("item"));
-		query.union_all(memory_query);
+		// Whether a Run has any of these; the reads themselves load only then.
+		for (table, kind) in [
+			("memory_document_reads", "memory"),
+			("app_run_reads", "app"),
+		] {
+			let mut readers = Query::select();
+			readers
+				.distinct()
+				.column(Alias::new("run_id"))
+				.from(Alias::new(table))
+				.and_where(Expr::col("run_id").is_in(run_ids.iter().copied().map(Expr::value)));
+			let mut present = Query::select();
+			present
+				.expr_as(Expr::value(kind).cast_as("text"), Alias::new("kind"))
+				.expr_as(
+					SimpleExpr::FunctionCall(
+						"to_jsonb".into_iden(),
+						vec![Expr::col("item").into()],
+					),
+					Alias::new("row"),
+				)
+				.from_subquery(readers, Alias::new("item"));
+			query.union_all(present);
+		}
 		// Referenced locking CTEs hold the same shared row locks through the
 		// enclosing transaction; order Registry (1300) before MemoryRunBindings (2720).
 		let mut cte_entries = Vec::new();
@@ -1549,9 +1567,11 @@ impl Access {
 			mut received,
 			mut core_runs,
 			mut memory,
+			mut app_readers,
 			mut bindings,
 			mut semantic,
 		) = (
+			Vec::new(),
 			Vec::new(),
 			Vec::new(),
 			Vec::new(),
@@ -1597,6 +1617,7 @@ impl Access {
 				StateBatchRow::Received(row) => received.push(row),
 				StateBatchRow::Core(row) => core_runs.push(row),
 				StateBatchRow::Memory(row) => memory.push(row),
+				StateBatchRow::App(row) => app_readers.push(row),
 				StateBatchRow::Binding(row) => bindings.push(row),
 				StateBatchRow::Semantic(row) => semantic.push(row),
 			}
@@ -1729,6 +1750,7 @@ impl Access {
 			remote_reads: runs.iter().map(|run| (run.id, Vec::new())).collect(),
 			binding_runs: bindings.into_iter().map(|row| row.run_id).collect(),
 			memory_reads: memory.into_iter().map(|row| row.run_id).collect(),
+			app_reads: app_readers.into_iter().map(|row| row.run_id).collect(),
 			semantic_reads: runs.iter().map(|run| (run.id, Vec::new())).collect(),
 			received: runs.iter().map(|run| (run.id, None)).collect(),
 			core_execution_scopes: runs.iter().map(|run| (run.id, None)).collect(),

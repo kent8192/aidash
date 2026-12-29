@@ -341,6 +341,7 @@ async fn deployment_administrators_create_tenants_under_assigned_names(
 			json!(["members"]),
 		),
 		(conductor::ID, conductor::VERSION, json!([])),
+		(conductor::ID, conductor::MODULAR_GUIDE_VERSION, json!([])),
 		(conductor::ID, conductor::REQUESTS_VERSION, json!([])),
 		(conductor::ID, conductor::DECISIONS_VERSION, json!([])),
 		(conductor::ID, conductor::BREAKER_HOLD_VERSION, json!([])),
@@ -363,7 +364,6 @@ async fn deployment_administrators_create_tenants_under_assigned_names(
 		(conductor::ID, conductor::THREADS_VERSION, json!([])),
 		(conductor::ID, conductor::QUEUE_SIZING_VERSION, json!([])),
 		(conductor::ID, conductor::INTAKE_VERSION, json!([])),
-		(conductor::ID, conductor::TOPOLOGY_VERSION, json!([])),
 	];
 	let members = builtin_agents::IDS.map(|id| (id, builtin_agents::VERSION, json!(["members"])));
 	assert_eq!(

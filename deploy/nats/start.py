@@ -33,20 +33,34 @@ def configuration(cell, deployment, namespace, directory):
                 f"$JS.ACK.{stream}.{consumer}.>"]
 
     events_access = [event, *create(events, "execution", event), *pull(events, "execution")]
-    publish = [subject, f"{api}.STREAM.INFO.{activation}"]
+    activation_manage = create(activation, "workers-v1", subject) + [f"{api}.STREAM.UPDATE.{activation}"]
+    publish = [subject, f"{api}.STREAM.INFO.{activation}", *activation_manage]
     permissions = {
         "server.workload.aidash.internal": (events_access + publish, [event]),
         f"worker.{cell}.workload.aidash.internal": (events_access + publish + pull(activation, "workers-v1"), []),
-        "migration.workload.aidash.internal": (create(activation, "workers-v1", subject) +
-                                              [f"{api}.STREAM.UPDATE.{activation}"], []),
+        "migration.workload.aidash.internal": (activation_manage, []),
     }
-    return {"port": 4222, "http_port": 8222, "jetstream": {"store_dir": "/data"},
-            "tls": {"cert_file": str(directory / "tls.crt"), "key_file": str(directory / "tls.key"),
-                    "ca_file": str(directory / "ca.pem"), "verify_and_map": True},
-            "authorization": {"users": [
-                {"user": name, "permissions": {"publish": sorted(set(pubs + ["$SYS.REQ.USER.INFO"])),
-                                               "subscribe": subs + [f"_INBOX.{name}.>"]}}
-                for name, (pubs, subs) in permissions.items()]}}
+    store_dir = os.environ.get("AIDASH_NATS_STORE_DIR", str(directory / "jetstream"))
+    config = {"port": 4222, "http_port": 8222, "jetstream": {"store_dir": store_dir},
+              "tls": {"cert_file": str(directory / "tls.crt"), "key_file": str(directory / "tls.key"),
+                      "ca_file": str(directory / "ca.pem"), "verify_and_map": True},
+              "authorization": {"users": [
+                  {"user": name, "permissions": {"publish": sorted(set(pubs + ["$SYS.REQ.USER.INFO"])),
+                                                 "subscribe": subs + [f"_INBOX.{name}.>"]}}
+                  for name, (pubs, subs) in permissions.items()]}}
+    server_name = os.environ.get("AIDASH_NATS_SERVER_NAME", "").strip()
+    if server_name:
+        config["server_name"] = server_name
+    routes_raw = os.environ.get("AIDASH_NATS_CLUSTER_ROUTES", "").strip()
+    if routes_raw:
+        routes = [route.strip() for route in routes_raw.split(",") if route.strip()]
+        if routes:
+            config["cluster"] = {
+                "name": os.environ.get("AIDASH_NATS_CLUSTER_NAME", f"aidash-{cell}"),
+                "port": int(os.environ.get("AIDASH_NATS_CLUSTER_PORT", "6222")),
+                "routes": routes,
+            }
+    return config
 
 
 if __name__ == "__main__":
@@ -55,6 +69,7 @@ if __name__ == "__main__":
     cell = os.environ.get("AIDASH_CELL", "default")
     config = configuration(cell, os.environ["AIDASH_DEPLOYMENT_ID"],
                            os.environ.get("AIDASH_ACTIVATION_NAMESPACE", "default"), directory)
+    Path(config["jetstream"]["store_dir"]).mkdir(parents=True, exist_ok=True)
     path = directory / "nats.conf"
     path.write_text(json.dumps(config))
     raise SystemExit(run({"material": str(directory), "trust": "/run/aidash/trust/ca.pem",

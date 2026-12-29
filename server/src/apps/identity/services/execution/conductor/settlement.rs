@@ -731,7 +731,8 @@ mod tests {
 		assert!(stopped.state.node_tasks.is_empty());
 		let notices = RunInput::for_run(&mut *tx, conductor.id).await.unwrap();
 		assert!(notices.iter().any(|notice| notice.wakes_team()
-			&& notice.content.contains("peer ended while holding work")
+			&& notice.content.contains("task_orphaned")
+			&& notice.content.contains("peer")
 			&& notice.content.contains(&delegated.id.to_string())));
 		tx.commit().await.unwrap();
 	}

@@ -125,8 +125,6 @@ async fn recovering_an_orphan_preserves_another_writers_uncatalogued_bytes(
 		.await
 		.unwrap();
 	tokio::fs::write(&path, bytes).await.unwrap();
-	let intents = c.root.join(".intents");
-	tokio::fs::create_dir_all(&intents).await.unwrap();
 	let live = Uuid::new_v4();
 	let dead = Uuid::new_v4();
 	let mut owner =
@@ -172,22 +170,26 @@ async fn recovering_an_orphan_preserves_another_writers_uncatalogued_bytes(
 		.execute(pool)
 		.await
 		.unwrap();
-		tokio::fs::write(
-			intents.join(id.to_string()),
-			json!({"tenant":"acme","id":id,"digest":hash}).to_string(),
-		)
-		.await
-		.unwrap();
 	}
 	let worker = tokio::spawn(aidash_server::capabilities::reclamation::run(
 		c.f.store.clone(),
 		worker_control.receiver,
 	));
 	let swept = tokio::time::timeout(std::time::Duration::from_secs(12), async {
-		while tokio::fs::try_exists(intents.join(dead.to_string()))
+		loop {
+			let dead_exists: Option<Uuid> = sqlx::query_scalar(
+				&Query::select()
+					.column("id")
+					.from("core_blob_uploads")
+					.and_where(Expr::col("id").eq(Expr::value(dead)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(pool)
 			.await
-			.unwrap()
-		{
+			.unwrap();
+			if dead_exists.is_none() {
+				break;
+			}
 			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 		}
 	})

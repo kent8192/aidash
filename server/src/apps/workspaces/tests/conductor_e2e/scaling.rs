@@ -2060,7 +2060,13 @@ async fn sweep_evaluation_revisits_a_busy_card_without_consuming_its_round(
 	let (first, other) = (original.min(s.thread), original.max(s.thread));
 	s.thread = first;
 	let before = folded_queue(&s).await.last_evaluated_at;
-	let mut holder = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut holder = s
+		.runtime
+		.store
+		.pool
+		.begin_elsewhere(&TEST_FIXTURE)
+		.await
+		.unwrap();
 	aidash_server::database::lock_order::query_one(
 		&mut *holder,
 		aidash_server::database::lock_order::LockResource::Threads,
@@ -2340,7 +2346,7 @@ async fn open_reader_queue(
 async fn hold_reader(s: &Scenario, reader: Uuid) -> aidash_server::database::native::Transaction {
 	use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let mut holder = s.runtime.store.pool.begin(&scope).await.unwrap();
+	let mut holder = s.runtime.store.pool.begin_elsewhere(&scope).await.unwrap();
 	aidash_server::database::lock_order::query_one(
 		&mut *holder,
 		aidash_server::database::lock_order::LockResource::TaskExecutions,

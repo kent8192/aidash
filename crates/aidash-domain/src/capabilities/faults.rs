@@ -285,6 +285,10 @@ pub enum PodFault {
 	},
 	AttachmentSelectorNotAlone,
 	AttachmentNeedsPageImage,
+	/// The model of the Run takes no file of this type as input.
+	AttachmentNotModelInput {
+		media_type: String,
+	},
 	ReferenceDocumentAsModelInput,
 	SearchStalled {
 		source: SearchSource,
@@ -496,6 +500,7 @@ impl PodFault {
 			| Self::NoScratchTree { .. }
 			| Self::AttachmentSelectorNotAlone
 			| Self::AttachmentNeedsPageImage
+			| Self::AttachmentNotModelInput { .. }
 			| Self::ReferenceDocumentAsModelInput
 			| Self::UnsupportedSearchScope
 			| Self::NoRunModel
@@ -671,6 +676,16 @@ impl PodFault {
 				),
 				FailsAgain,
 			),
+			Self::AttachmentNotModelInput { media_type } => Row::new(
+				Invalid,
+				format!("this model cannot read {media_type} through any current route"),
+				agent_code!("attachment_not_model_input"),
+				statement!(
+					"The model of this Run does not take a file of this type as input. The file's type is quoted."
+				),
+				FailsAgain,
+			)
+			.quoting(QuoteAuthor::Node, media_type),
 			Self::ReferenceDocumentAsModelInput => Row::new(
 				Invalid,
 				"REPRESENTATION_UNAVAILABLE: a Reference Document is read as text, metadata or a page image",
@@ -1889,6 +1904,9 @@ pub fn ways(code: AgentCode, source: Option<BuiltinTool>) -> &'static [BuiltinTo
 		"command_conflict" => &[BuiltinTool::ShellPoll],
 		"retired_tool" => &[BuiltinTool::Shell, BuiltinTool::ApplyPatch],
 		"scratch_disk_full" | "python_unavailable" => &[BuiltinTool::Shell],
+		"attachment_needs_page_image" | "attachment_not_model_input" => {
+			&[BuiltinTool::AttachmentCopy]
+		}
 		"copy_would_disclose" if source == Some(BuiltinTool::AttachmentCopy) => {
 			&[BuiltinTool::ThreadRead]
 		}

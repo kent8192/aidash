@@ -287,6 +287,14 @@ impl WorkerAuthority {
 		}
 	}
 
+	/// Make the current task the owner of a lease that another task prepared. The
+	/// task that takes a lease drains it, and its caller must not count it.
+	pub(super) async fn belong_here(&self) {
+		let mut lease = self.lease.write().await;
+		debug_assert!(!lease.is_held(), "a held lease keeps its owner");
+		lease.owner = crate::database::provider_io::LeaseOwner::current();
+	}
+
 	pub(crate) fn remote(&self) -> Option<&Federation> {
 		self.remote.as_ref()
 	}
@@ -402,7 +410,7 @@ impl WorkerAuthority {
 					Err(error) => Err(access.discard_failed_execution_refresh(error).await),
 				};
 			}
-			let mut access = Access::open(opening, &self.store, &meta.identity).await?;
+			let mut access = Access::open_saved(opening, &self.store, &meta.identity).await?;
 			access.conductor_requests = self.store.conductor_requests.clone();
 			let held = async {
 				meta.restore_node(&mut access);

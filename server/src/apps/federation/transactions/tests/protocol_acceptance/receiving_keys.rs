@@ -342,7 +342,7 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 	let mut barrier =
 		b.f.store
 			.pool
-			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.begin_elsewhere(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
 			.unwrap();
 	let blocker: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")

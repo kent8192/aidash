@@ -94,7 +94,7 @@ def database(args, name):
         checked(
             in_database,
             input=(
-                "CREATE EXTENSION pg_jsonschema WITH SCHEMA public; CREATE EXTENSION vector; "
+                "CREATE EXTENSION pg_trgm WITH SCHEMA public; CREATE EXTENSION vector; "
                 "ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner "
                 "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_server; "
                 "ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner "
@@ -102,24 +102,6 @@ def database(args, name):
             ).encode(),
             cwd=ROOT,
         )
-        # PGroonga's crash-safe worker starts asynchronously; retry only its
-        # preparing state, each time on a fresh backend.
-        deadline = time.monotonic() + 30
-        for statement in (
-            "CREATE EXTENSION IF NOT EXISTS pgroonga;",
-            "SELECT pgroonga_command('io_flush');",
-        ):
-            while True:
-                try:
-                    checked(in_database, input=statement.encode(), cwd=ROOT)
-                    break
-                except subprocess.CalledProcessError as error:
-                    if (
-                        b"pgroonga_crash_safer is preparing" not in error.stderr
-                        or time.monotonic() >= deadline
-                    ):
-                        raise
-                    time.sleep(0.1)
         yield
     finally:
         checked(

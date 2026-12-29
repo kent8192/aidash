@@ -7,12 +7,10 @@ pub(crate) mod reconcile;
 
 use super::*;
 use crate::apps::execution::models::subnode_journal::{Append, EffectPolicy, JournalEvent, Stream};
-use crate::apps::workspaces::models::Publisher;
 use crate::cache::{
 	CachedSubnodeJournal, JournalCache, JournalIdentity, SUBNODE_JOURNAL_FORMAT_VERSION,
 	event_digest,
 };
-use aidash_domain::agent_result::render_texts;
 use aidash_domain::settlement::{PilotGate, PilotGateConfig, QueueId};
 use aidash_domain::topology::{
 	journal::{self, Change, Command, Effect, Event, State},
@@ -1375,23 +1373,17 @@ pub(crate) async fn record_spend(
 		let conductor = RunInput::read_run(tx, id).await?;
 		let key = format!("team-notice:send-hold:{thread}:{}:{index}", event.sequence);
 		let cause = state.cause_at(event.sequence);
-		let content = render_texts(&notice.messages);
 		if crate::apps::execution::services::input_ledger::closing(&conductor) {
 			// A late provider report still contributes spend. The notice remains
 			// on the Thread if the original Conductor Run has already ended.
-			let source =
-				work_queues::notice_thread(tx, store.deployment.as_str(), &conductor).await?;
-			crate::apps::workspaces::models::Message::publish_message(
-				&mut *tx,
-				crate::apps::workspaces::models::NewMessage {
-					thread: source,
-					sender: "system",
-					content: &content,
-					key: Some(&key),
-					publisher: Publisher::System,
-					cause,
-				},
-				aidash_domain::provenance::Audience::Thread(source),
+			work_queues::leave_notice_in(
+				store,
+				tx,
+				&conductor,
+				&notice.messages,
+				&key,
+				None,
+				cause,
 			)
 			.await?;
 		} else {

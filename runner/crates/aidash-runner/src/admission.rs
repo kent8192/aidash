@@ -356,7 +356,11 @@ fn verify_isolation(report: &V, e: &Resources) -> Result<()> {
 
 impl Controller {
 	pub(crate) async fn prove_admission(&self) -> Result<()> {
-		ensure!(self.probe.get().is_none(), "already admitted");
+		// Reuse a successful process-lifetime admission proof when leadership
+		// returns to this Runner (matching `resolve_image_source`).
+		if self.probe.get().is_some() {
+			return Ok(());
+		}
 		let policy = serde_json::from_value(json!({
 			"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy",
 			"metadata":{"name":"aidash-isolated-deny-all"},
@@ -367,9 +371,8 @@ impl Controller {
 			self.ephemeral(Uuid::new_v4(), Profile::Admission, None, None, None)
 				.await?,
 		)?;
-		self.probe
-			.set(Probe { resources })
-			.map_err(|_| anyhow::anyhow!("duplicate proof"))
+		let _ = self.probe.set(Probe { resources });
+		Ok(())
 	}
 	/// Run one profile in a Pod of its own. `origin` names whom its time is
 	/// charged to; the admission proof is nobody's.

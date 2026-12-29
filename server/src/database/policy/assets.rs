@@ -1,5 +1,5 @@
 //! Check the exact policy templates in both the schema and coverage tests.
-use aidash_server::database::policy::{disable, enable};
+use aidash_server::database::policy::{POLICY, disable, enable};
 
 pub fn assert_template(label: &str, tables: &[&str], sql: &str, reverse_sql: Option<&str>) {
 	let (forward, backward) = if label == "identity.0179_cell_node_copies" {
@@ -29,6 +29,31 @@ $$;
 	} else {
 		(enable(tables), disable(tables))
 	};
-	assert_eq!(sql, forward, "{label}");
-	assert_eq!(reverse_sql, Some(backward.as_str()), "{label} reversed");
+	if sql == forward && reverse_sql == Some(backward.as_str()) {
+		return;
+	}
+	// A schema migration carries its tables' policies among other DDL. Each
+	// table still gets the exact template and no other policy; its reversal
+	// drops the policy, and the table itself when the migration made it.
+	let (sql, reverse_sql) = (words(sql), words(reverse_sql.unwrap_or_default()));
+	assert_eq!(
+		sql.matches("CREATE POLICY ").count(),
+		tables.len(),
+		"{label} creates another policy"
+	);
+	for table in tables {
+		assert!(
+			sql.contains(&words(&enable(&[table]))),
+			"{label} does not run the template for {table}: {sql}"
+		);
+		assert!(
+			reverse_sql.contains(&format!("DROP POLICY {POLICY} ON public.{table};")),
+			"{label} reversed keeps the policy of {table}: {reverse_sql}"
+		);
+	}
+}
+
+/// `sql` with every run of white space as one space.
+fn words(sql: &str) -> String {
+	sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }

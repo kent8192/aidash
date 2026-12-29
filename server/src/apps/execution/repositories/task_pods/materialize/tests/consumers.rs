@@ -1212,33 +1212,19 @@ async fn a_fold_whose_files_are_gone_is_refused_and_told_to_the_parent(
 	let (parent_message, _) = complete(&rig.store, &rig, parent).await;
 	assert!(rig.rows(layer).await.layer.fold_pending);
 
-	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
+	let saving = rig
+		.step(layer, Event::TaskEnded { stop_at: now }, now)
 		.await;
-	rig.step(layer, Event::Tick, now).await;
-	let stopped = rig
-		.step(
-			layer,
-			observed(
-				&placed,
-				ObservationKind::PodGone {
-					uid: "uid-1".into(),
-					reason: PodEndReason::Stopped,
-				},
-				now,
-			),
-			now,
-		)
-		.await;
-	let generation = stopped.step.slot.layer.task_generation;
+	let generation = saving.step.slot.layer.task_generation;
 	if discarded {
-		let copy = stopped
+		let copy = saving
 			.step
 			.slot
 			.checkpoints
 			.iter()
 			.map(|copy| copy.key)
 			.find(|key| matches!(key, CheckpointKey::Final(_)))
-			.expect("the final copy is taken once no sandbox writes");
+			.expect("the final copy is taken from the live Draining Pod");
 		for _ in 0..SAVE_ATTEMPTS {
 			let failed = Event::SaveFailed {
 				task_generation: generation,
@@ -1259,6 +1245,33 @@ async fn a_fold_whose_files_are_gone_is_refused_and_told_to_the_parent(
 			"it can still be saved again"
 		);
 		rig.step(layer, Event::Discard, now).await;
+		let gone = rig
+			.step(
+				layer,
+				observed(
+					&placed,
+					ObservationKind::PodGone {
+						uid: "uid-1".into(),
+						reason: PodEndReason::Stopped,
+					},
+					now,
+				),
+				now,
+			)
+			.await;
+		let generation = gone.step.slot.layer.task_generation;
+		rig.step(
+			layer,
+			layer_report(
+				layer,
+				generation,
+				ObservationKind::VolumeGone {
+					claim_uid: Some("claim-1".into()),
+				},
+			),
+			now,
+		)
+		.await;
 	} else {
 		let gone = ObservationKind::VolumeGone {
 			claim_uid: Some("claim-1".into()),
@@ -1655,6 +1668,7 @@ async fn an_ensured_volume_without_a_claim_waits_for_observation_before_folding(
 ) {
 	let db = database.await;
 	let rig = Rig::new(&db, None).await;
+	let dir = home(&rig);
 	seed(&rig).await;
 	let task = rig.task().await;
 	let (layer, placed) = rig.place(task).await;
@@ -1742,7 +1756,10 @@ async fn an_ensured_volume_without_a_claim_waits_for_observation_before_folding(
 
 	assert_eq!(
 		folded(&rig, task, message_id).await,
-		Some(FoldResult::Published)
+		Some(FoldResult::Conflict(format!(
+			"{dir}/pipe (unsupported_file_type); {dir}/sym (unsupported_file_type)"
+		))),
+		"only the special files are left out"
 	);
 	assert_eq!(current_files(&rig).await, eligible(&rig));
 }

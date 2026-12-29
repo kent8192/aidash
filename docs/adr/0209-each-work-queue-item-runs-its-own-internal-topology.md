@@ -60,7 +60,7 @@ Participants use the ordinary team operations. `ask` waits for an answer. `work_
 
 Each Ask has its own return address. When an expert holds multiple requests, the expert must identify the request being answered. Never apply one implicit reply to all of them. This narrows the general return rule in ADR 0175 for requests involving Work Queue Items. For example, an answer about page 2 can arrive first without waking the Reader of page 1.
 
-Apply [Host Return](https://github.com/kent8192/aidash/issues/1524) inside the item when a Participant finishes successfully with a nonempty final answer but still holds work after the usual reminders. Return an unambiguous answer to its asker or use the sole eligible handoff route. Record that the host made the handoff. If the host would have to choose a recipient or route, fail the item. Never invent a submission or bypass a required review.
+Apply [Host Return](https://github.com/kent8192/aidash/issues/1524) inside the item when a Participant finishes successfully with a nonempty final answer but still holds work after the usual reminders. Return an unambiguous answer to its asker or use the sole eligible handoff route. Record that the host made the handoff. If the host would have to choose a recipient or route, fail the item. Never invent a submission or bypass a required review. A Participant that has already handed over all its work keeps the returned result as its output, and a final answer that adds to it is recorded with it, so the judge reads both (#2773).
 
 ## Files and conflicts
 

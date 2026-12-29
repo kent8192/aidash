@@ -36,8 +36,11 @@ async fn prepare(
 	call: &ToolCall,
 	consume: bool,
 ) -> Result<(TestSession, Box<dyn PreparedRealRequest>, ToolCall)> {
-	// Identity and Tenant policy before the session, as every test path locks.
+	// Identity and Tenant policy, then the draft, then the session, as every
+	// test path locks (ADR 0256). A session never changes its draft.
 	scope.lock_identity().await?;
+	let draft = scope.session(session_id, false).await?.draft_id;
+	let draft = scope.draft(draft, true).await?;
 	let session = scope.session(session_id, true).await?;
 	if session.status != "running" {
 		return Err(Error::Conflict("test was stopped".into()));
@@ -45,7 +48,6 @@ async fn prepare(
 	if let Some(approval) = dispatch.approval {
 		super::approval::recheck(&mut *scope, session_id, approval, consume).await?;
 	}
-	let draft = scope.draft(session.draft_id, true).await?;
 	if draft.archived || draft.revision != session.revision {
 		return Err(Error::Conflict(
 			"draft revision changed or is archived".into(),

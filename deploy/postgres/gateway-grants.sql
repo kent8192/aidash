@@ -46,7 +46,8 @@ BEGIN
     SELECT c.oid::regclass AS relation, c.relkind,
            string_agg(a.privilege_type, ', ' ORDER BY a.privilege_type) AS privileges
     FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
-    WHERE c.relnamespace = 'public'::regnamespace AND c.relowner = 'aidash_owner'::regrole
+    WHERE c.relnamespace = 'public'::regnamespace
+      AND (c.relowner = 'aidash_owner'::regrole OR pg_has_role(c.relowner, 'aidash_owner'::regrole, 'MEMBER'))
       AND c.relkind IN ('r','p','S') AND a.grantee = 'aidash_server'::regrole
       AND c.relname NOT IN ('tenants', 'node_names', 'cell_directory_cells', 'cell_node_copies', 'cell_home_revisions', 'deployment_administrator_tokens')
       AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'USAGE')
@@ -95,6 +96,12 @@ BEGIN
     ('aidash_preview', 'SELECT, UPDATE (disabled_at)', ARRAY['dashboard_identities']),
     ('aidash_preview', 'SELECT, UPDATE (revoked_at)', ARRAY['dashboard_sessions']),
     ('aidash_preview', 'SELECT, UPDATE (causes)', ARRAY['task_executions']),
+    -- What the read check of a Run asks for every Run (#2748). static_checks.py
+    -- `gateway-grants` compares these relations with the queries of the check.
+    ('aidash_preview', 'SELECT', ARRAY['tenant_execution_settings','authorization_run_inputs','authorization_publications','authorization_remote_grant_reads','authorization_task_origins','app_run_reads','memory_document_reads']),
+    ('aidash_preview', 'SELECT (tenant, run_id, message_id, idempotency_key)', ARRAY['run_inputs']),
+    ('aidash_preview', 'SELECT (id, tenant, node, thread_id, creator_run_id, state)', ARRAY['subnodes']),
+    ('aidash_preview', 'SELECT', ARRAY['semantic_entries','semantic_points']),
     ('aidash_preview', 'SELECT (tenant, coalesced, run_id, remote_grant_id, subject, action, resource_kind, resource_id, revision)', ARRAY['authorization_decisions']),
     ('aidash_preview', 'INSERT', ARRAY['authorization_decisions'])
   ) AS acl(role_name, privileges, relations)
@@ -122,5 +129,19 @@ BEGIN
     END IF;
     EXECUTE format('GRANT %s ON TABLE public.%I TO %I', g.privileges, g.rel, g.role_name);
   END LOOP;
+  -- Least-privilege access for aidash-runner restricted strictly to schema runner
+  -- (ADR 0278): zero grants on public or tenant tables.
+  IF to_regnamespace('runner') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aidash_runner') THEN
+    REVOKE ALL ON SCHEMA runner FROM PUBLIC;
+    GRANT USAGE ON SCHEMA runner TO aidash_runner;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA runner TO aidash_runner;
+  END IF;
+  -- Allow memory-recovery maintenance Jobs to run require_migrated() before
+  -- verifying the Object Storage revocation ledger (ADR 0276).
+  IF to_regclass('public.reinhardt_migrations') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aidash_memory_recovery') THEN
+    GRANT SELECT ON TABLE public.reinhardt_migrations TO aidash_memory_recovery;
+  END IF;
 END
 $grants$;

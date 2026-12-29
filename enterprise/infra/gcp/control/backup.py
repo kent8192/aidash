@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 
 from cloud import DEADLINE, bounded_timeout, run
-from policy import Refused
+from policy import Refused, application_scope as _policy_application_scope, validate_backup_metadata
 
 API = "https://gkebackup.googleapis.com/v1/"
 PLAN = re.compile(r"projects/[a-z][a-z0-9-]{4,28}[a-z0-9]/locations/[a-z0-9-]+/backupPlans/[a-z][a-z0-9-]{0,62}")
@@ -29,13 +29,7 @@ NOT_FOUND_GRACE = 60
 
 def application_scope(backup):
     """The completed Backup selected exactly the protected application."""
-    return (
-        backup.get("selectedApplications", {}).get("namespacedNames") == APPLICATION
-        and not any(
-            field in backup
-            for field in ("selectedNamespaces", "excludedNamespaces", "allNamespaces")
-        )
-    )
+    return _policy_application_scope(backup, namespace=APPLICATION[0]["namespace"])
 
 
 def call(method, resource, body=None):
@@ -94,25 +88,12 @@ def take(plan, generation, sha, cluster):
             backup = {}
         state = backup.get("state")
         if state == "SUCCEEDED":
-            # A scope that selected nothing also succeeds; that is no backup.
-            if not backup.get("containsVolumeData") or not backup.get("resourceCount") or not backup.get("volumeCount"):
-                raise Refused("The Pre-update Backup contains no volume data")
-            # Permissive mode relaxes the plan for the backup and needs extra
-            # restore setup; a backup taken that way is not the supported point.
-            if backup.get("permissiveMode", False):
-                raise Refused("The Pre-update Backup was created in permissive mode")
-            # Without Secrets the restore cannot recreate the runtime
-            # configuration the application needs, so it is not a restore point.
-            if not backup.get("containsSecrets"):
-                raise Refused("The Pre-update Backup contains no Secrets")
-            # A plan that drifted to another application or namespace scope
-            # would still produce a SUCCEEDED backup; it is not ours to restore.
-            if not application_scope(backup):
-                raise Refused("The Pre-update Backup does not select the protected application")
-            # A deleted and recreated plan can point at another cluster while
-            # the application scope and volume counts still match.
-            if backup.get("clusterMetadata", {}).get("cluster") != cluster:
-                raise Refused("The Pre-update Backup came from another cluster")
+            validate_backup_metadata(
+                backup,
+                namespace=APPLICATION[0]["namespace"],
+                cluster=cluster,
+                error_cls=Refused,
+            )
             return name
         if state in {"FAILED", "DELETING"}:
             raise Refused(f"The Pre-update Backup ended {state}")

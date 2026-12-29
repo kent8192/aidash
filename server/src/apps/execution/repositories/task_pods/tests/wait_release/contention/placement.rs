@@ -59,23 +59,39 @@ impl Queue {
 		.scalar_one(store.control_pool.in_scope(&self.rig.scope))
 		.await
 		.unwrap();
+		let calls = self.rig.runner.lock().unwrap().calls.clone();
+		let (result, pids) =
+			crate::database::test_root(async |outside| self.race_dispatch(outside).await).await;
+		assert_released(&self.observer, &pids).await;
+		assert_eq!(self.sibling_status().await, TaskStatus::Completed);
+		eprintln!("control_statement_timeout={limit}");
+		let result = result.expect("#1746: Tool awaited the busy Space instead of yielding it");
+		let Err(error) = result else {
+			panic!("placement must yield the busy Space")
+		};
+		self.assert_placement_contention(error);
+		assert_eq!(
+			self.rig.runner.lock().unwrap().calls,
+			calls,
+			"a protected Tool contacted the Runner"
+		);
+	}
+
+	/// Let the Tool place its Pod in the Space that dispatch holds. Returns what
+	/// the Tool got, or nothing when it waited for the Space, and every backend
+	/// that took part.
+	async fn race_dispatch(&self, outside: &mut OutsideTx) -> (Option<PodUse>, Vec<i32>) {
 		let mut tool = self.tool().await;
 		let parent = pid(&mut tool).await;
-		let calls = self.rig.runner.lock().unwrap().calls.clone();
-		let mut placement = Box::pin(self.use_pod(tool, async || {}));
+		let mut placement = Box::pin(self.use_pod_from(outside, tool, async || {}));
 
 		let mut dispatch = self.complete().await;
 		let writer = pid(&mut dispatch).await;
 		let mut pids = vec![parent, writer];
 		let result;
 		{
-			let mut lock = std::pin::pin!(self.dispatch_lock(&mut dispatch));
-			tokio::select! {
-				result = &mut lock => panic!("expected dispatch to reach the guarded Subnode: {result:?}"),
-				() = row_wait(&self.observer, writer, parent, "subnodes") => {}
-			}
 			let event = holds_event_lock(&self.observer, writer).await;
-			eprintln!("dispatch={writer} holds_event={event} control_statement_timeout={limit}");
+			eprintln!("dispatch={writer} holds_event={event}");
 			let start = std::time::Instant::now();
 			let mut watch = self.space_wait(writer);
 			let outcome = tokio::select! {
@@ -95,25 +111,16 @@ impl Queue {
 			// Dropping the call rolls back the authority it still holds.
 			drop(placement);
 			result = outcome;
-			lock.await.expect("the Tool's parent still blocks dispatch");
+			self.dispatch_lock(&mut dispatch)
+				.await
+				.expect("the Tool's parent still blocks dispatch");
 			eprintln!(
 				"dispatch={writer} acquired Subnode after parent release, elapsed={:?}",
 				start.elapsed()
 			);
 		}
 		dispatch.finish(Ok(())).await.unwrap();
-		assert_released(&self.observer, &pids).await;
-		assert_eq!(self.sibling_status().await, TaskStatus::Completed);
-		let result = result.expect("#1746: Tool awaited the busy Space instead of yielding it");
-		let Err(error) = result else {
-			panic!("placement must yield the busy Space")
-		};
-		self.assert_placement_contention(error);
-		assert_eq!(
-			self.rig.runner.lock().unwrap().calls,
-			calls,
-			"a protected Tool contacted the Runner"
-		);
+		(result, pids)
 	}
 
 	fn assert_placement_contention(&self, error: Error) {
@@ -192,8 +199,7 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 				early = &mut stale => panic!("expected an in-flight CSI read: {early:?}"),
 				reply = refresh => reply.unwrap(),
 			};
-			super::super::stopped(rig, placed).await;
-			for _ in 0..3 {
+			for _ in 0..4 {
 				test_root(async |outside| {
 					task_pods::outbox::run_layer_now(outside, &rig.store, placed.layer_id).await
 				})
@@ -245,11 +251,7 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 		let calls = rig.runner.lock().unwrap().calls.clone();
 		let mut expected = existing;
 		for _ in 0..2 {
-			let pod = queue
-				.use_pod(queue.tool().await, async || {})
-				.await
-				.unwrap()
-				.unwrap();
+			let pod = queue.use_pod(async || {}).await.unwrap().unwrap();
 			let fence = pod.runtime.execution_fence().unwrap();
 			assert_eq!(fence.task_id, task);
 			assert_eq!(*expected.get_or_insert(fence), fence);
@@ -388,9 +390,7 @@ impl Queue {
 			assert_eq!(refresh_capacity(&self.rig.store).await, Some(0));
 		}
 		let before = self.rig.runner.lock().unwrap().calls.clone();
-		let mut tool = self.tool().await;
-		let parent = pid(&mut tool).await;
-		let result = self.use_pod(tool, async || {}).await;
+		let (parent, result) = self.use_pod_observed().await;
 		assert!(
 			matches!(result, Err(Error::TaskPodCapacityPending(_))),
 			"expected a confirmed shortage, got {:?}",
@@ -468,7 +468,6 @@ async fn a_slow_reclaim_does_not_hold_tool_authority(
 			.await
 			.unwrap();
 		rig.assert_stowing(idle.id).await;
-		super::super::stopped(rig, &placed).await;
 		let mut maintenance = std::pin::pin!(test_root(async |outside| {
 			task_pods::outbox::run_layer_now(outside, &rig.store, placed.layer_id).await
 		}));
@@ -569,11 +568,7 @@ async fn recovered_cluster_capacity_spares_the_idle_holder(
 				.iter()
 				.any(|route| route.contains("/layer/"))
 		);
-		let pod = queue
-			.use_pod(queue.tool().await, async || {})
-			.await
-			.unwrap()
-			.unwrap();
+		let pod = queue.use_pod(async || {}).await.unwrap().unwrap();
 		assert_eq!(
 			queue.fence(queue.reader.task_id).await,
 			pod.runtime.execution_fence()

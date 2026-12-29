@@ -393,13 +393,14 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 			p.b.store.tool_clients.clone(),
 		),
 	};
+	let body = aidash_domain::agent_result::outside_body;
 	for (shape, expected) in [
-		("fallback", json!({"outcome":"not_personal"})),
-		("null", Value::Null),
+		("fallback", body(json!({"outcome":"not_personal"}))),
+		("null", body(Value::Null)),
 		("failure", call_failed()),
 		(
 			"connection",
-			json!({"error":"connection_required","resource":"tool-owned-json"}),
+			body(json!({"error":"connection_required","resource":"tool-owned-json"})),
 		),
 	] {
 		let key = format!("http-{shape}");

@@ -157,9 +157,9 @@ impl Authorization {
 			}
 			None => CrossCellPrepared::empty(),
 		};
-		let credential = self
-			.pool
-			.atomic_with(outside, &scope, async |tx| {
+		let credential = cells
+			.home()
+			.atomic(outside, &self.pool, &scope, async |tx| {
 				let snapshot = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
 				if !enabled(&snapshot, subject) {
 					return Err(Error::Invalid(

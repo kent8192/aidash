@@ -275,17 +275,11 @@ async fn one_worker_boundary_writes_the_registry_read_rows_it_wrote_before(
 		.collect();
 	let total: i64 = written.iter().map(|(_, count)| count).sum();
 	println!("BOUNDARY_DECISIONS={total} PER_RESOURCE={written:?}");
-	// 48 on the commit before #769 (46 after: the Decider is decided once, not twice).
-	// 54 with the Schedule tools (#557): 46 plus four default tools, two rows each.
-	// 56 with Node Drives (#1019): drive_search and deliverable_note replace the
-	// artifact tool, one more default tool.
-	// 58 with drive_copy (#1176), one more default tool.
-	// 60 with task_outcome (#1190), the required outcome declaration.
-	// 84 with the twelve built-in Skills (#1355): each seeded Skill adds one
-	// resource read twice per boundary, like every other definition.
+	// Each bound definition is read twice per boundary (#769), so the total grows
+	// only with the number of default tools and built-in Skills.
 	assert!(
-		total <= 84,
-		"a boundary writes no more than before: {total} {written:?}"
+		written.iter().all(|(_, count)| *count <= 2),
+		"a boundary reads each definition at most twice: {written:?}"
 	);
 	assert!(total > 0, "the boundary decided nothing");
 	common::cleanup(f, &url, &schema).await;

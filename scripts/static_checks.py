@@ -114,6 +114,38 @@ def check_migrations(root):
     errors += check_tenant_references(root)
     errors += check_migration_sql_comments(root)
     errors += check_migration_sources_are_literal(root)
+    errors += check_migration_retired_extensions(root)
+    return errors
+
+
+RETIRED_POSTGRES_EXTENSION_TOKEN = re.compile(
+    r"\b(?:pg_jsonschema|jsonschema_is_valid|jsonb_matches_schema|json_matches_schema|jsonschema_validation_errors|pgroonga(?:_\w+)?)\b",
+    re.IGNORECASE,
+)
+
+
+def check_migration_retired_extensions(root):
+    """Reject retired custom PostgreSQL extensions in migrations and SQL assets (ADR 0277)."""
+    errors = []
+    migrations = root / "server" / "migrations"
+    for path in sorted(migrations.glob("*/*.rs")):
+        code = _scan_rust_lex(path.read_text())[1]
+        for number, line in enumerate(code.splitlines(), 1):
+            match = RETIRED_POSTGRES_EXTENSION_TOKEN.search(line)
+            if match:
+                errors.append(
+                    f"{path.relative_to(root)}:{number}: retired PostgreSQL extension token "
+                    f"`{match.group(0)}` is forbidden on Cloud SQL PostgreSQL 17 (ADR 0277)"
+                )
+    for path in sorted(migrations.glob("*/sql/**/*.sql")):
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            stripped = line.split("--", 1)[0]
+            match = RETIRED_POSTGRES_EXTENSION_TOKEN.search(stripped)
+            if match:
+                errors.append(
+                    f"{path.relative_to(root)}:{number}: retired PostgreSQL extension token "
+                    f"`{match.group(0)}` is forbidden on Cloud SQL PostgreSQL 17 (ADR 0277)"
+                )
     return errors
 
 
@@ -1454,7 +1486,7 @@ PROTOCOLS = {
     "identity/services/identity.rs": {"lock_on_copy": {"begin_in_cell", "in_other_cell"}},
     "marketplace/services/management.rs": {"record_denial": {"begin_audit"}},
     "identity/services/node_purge/copy.rs": {"check": {"serializable_in_cell", "begin_in_cell", "in_other_cell"}},
-    "identity/services/node_purge/copy/shared.rs": {"subscribe": {"begin_in_cell"}, "refresh": {"serializable_in_cell"}},
+    "identity/services/node_purge/copy/shared.rs": {"subscribe": {"begin_in_cell"}, "refresh_in": {"serializable_in_cell"}, "refresh_under_claim": {"serializable_in_cell"}},
     "execution/repositories/egress/attachment.rs": {"authorize": {"begin_in_cell"}},
 }
 NON_CODE = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|r(#+)"[\s\S]*?"\1|"(?:[^"\\]|\\.)*"|\'[{}]\'')
@@ -2986,6 +3018,7 @@ OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
     "server/src/database.rs": 1,
 }
 OUTSIDE_TX_RUN_ROOT_SITES = {
+    ("server/src/apps/execution/views/acp_control.rs", "run_outside"): 1,
     ("server/src/apps/tenant_apps/pod_runtime.rs", "run"): 1,
     ("server/src/apps/collections/app_api_script/model.rs", "generate_with_model"): 1,
     ("server/src/apps/execution/repositories/scope_egress.rs", "admit_app_api"): 1,
@@ -4120,7 +4153,7 @@ HELD_BLOB_IO_SITES = {
     "between the writes of one transaction (#2267)": {
         ("server/src/apps/execution/repositories/capability_objects.rs", "begin_object", "begin_object_converting"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "put", "begin_object"): 1,
-        ("server/src/apps/execution/repositories/capability_objects.rs", "seal_in", "store_verified_held"): 1,
+        ("server/src/apps/execution/repositories/capability_objects.rs", "seal_verified_in", "store_verified_held"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "store_verified_held", "blob_io_beside_siblings"): 1,
         ("server/src/apps/execution/repositories/capability_objects/transfer.rs", "put_held", "store_verified_held"): 1,
         ("server/src/apps/execution/repositories/transfer.rs", "put_staging", "begin_object_converting"): 1,
@@ -8243,6 +8276,65 @@ def check_orm_queries(root):
     return errors
 
 
+# The queries of a Run's read check. The Preview gateway runs it for every
+# request, under a database role that reads only what it is granted (#2748).
+PREVIEW_READ_CHECK = (
+    "server/src/apps/collections/aidash_audit.rs",
+    "server/src/apps/identity/repositories/execution_settings.rs",
+    "server/src/apps/identity/repositories/visibility.rs",
+    "server/src/apps/identity/repositories/visibility",
+    "server/src/apps/identity/services/access.rs",
+    "server/src/apps/identity/services/access",
+    "server/src/apps/identity/services/resources.rs",
+    "server/src/apps/identity/services/run_inputs.rs",
+    "server/src/apps/identity/services/visibility.rs",
+)
+# Named in those files by code that no gateway request reaches.
+PREVIEW_READ_CHECK_EXEMPT = {
+    "app_read_audit": "written when an App reads data",
+    "marketplace_audiences": "read for the event page",
+    "marketplace_installations": "batch of a page of Runs",
+    "marketplace_revisions": "batch of a page of Runs",
+}
+
+
+def _preview_read_check_errors(root, grants, sql):
+    """The tables that the read check names and `aidash_preview` cannot read."""
+    granted = {
+        table
+        for relations in re.findall(
+            r"\('aidash_preview',\s*'SELECT\b[^']*',\s*ARRAY\s*\[([^\]]*)\]", sql
+        )
+        for table in re.findall(r"'([a-z0-9_]+)'", relations)
+    }
+    # The Tenant's columns are classified on their own below.
+    granted.add("tenants")
+    models = {
+        struct: table
+        for path in (root / "server/src/apps").rglob("*.rs")
+        if "table_name" in (raw := path.read_text())
+        for struct, (table, _) in _orm_models([(str(path), raw, *_scan_rust_lex(raw))]).items()
+    }
+    tables, errors = set(models.values()), []
+    for source in PREVIEW_READ_CHECK:
+        for path in (root / source).rglob("*.rs") if (root / source).is_dir() else [root / source]:
+            if not path.is_file() or "tests" in path.name or any("tests" in p for p in path.parts):
+                continue
+            text, _ = _scan_rust_lex(path.read_text())
+            named = set(re.findall(r'"([a-z0-9_]+)"', text)) & tables
+            named |= {
+                models[name]
+                for name in re.findall(r"\b([A-Z]\w+)::(?:objects|table_name|field_)", text)
+                if name in models
+            }
+            errors.extend(
+                f"{path.relative_to(root)}: the read check names `{table}`, which `{grants}` "
+                "does not let `aidash_preview` read"
+                for table in sorted(named - granted - set(PREVIEW_READ_CHECK_EXEMPT))
+            )
+    return errors
+
+
 def check_gateway_grants(root):
     """Classify every Tenant ORM field before workers load the full model (#2285).
 
@@ -8267,7 +8359,7 @@ def check_gateway_grants(root):
         errors.append(f"{grants}: duplicate Tenant column classification")
     for name in sorted(set(fields.values()) ^ set(columns)):
         errors.append(f"{grants}: Tenant projection and column policy disagree on {name}")
-    return errors
+    return errors + _preview_read_check_errors(root, grants, sql)
 
 
 def _brace_block(lexed, start_brace):

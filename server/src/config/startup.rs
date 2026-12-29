@@ -46,6 +46,11 @@ pub fn load_settings() -> Result<ProjectSettings> {
 	settings
 		.validate(&Profile::parse(&profile))
 		.map_err(|error| crate::Error::Invalid(error.to_string()))?;
+	crate::database::workload::set_process_auth(
+		settings.workload.database_auth_mode,
+		(!settings.workload.expected_database_role.trim().is_empty())
+			.then(|| settings.workload.expected_database_role.clone()),
+	);
 	Ok(settings)
 }
 

@@ -239,19 +239,37 @@ fn job_profile_modes_round_trip_and_older_runners_omit_them() {
 	assert_eq!(round_trip::<JobRequest>(&request), request);
 	request["profile_mode"] = json!("ephemeral_snapshot");
 	request["credential_generation"] = json!(4);
+	request["control"] = json!({
+		"url": "https://aidash-backend.aidash.svc:8443/internal/acp/v1/jobs/00000000-0000-0000-0000-000000000000",
+		"token": "aidash-acp-op-v1.secret-token",
+		"egress_ip": "10.96.0.10",
+		"egress_port": 8443,
+	});
 	assert_eq!(round_trip::<JobRequest>(&request), request);
+	let parsed: JobRequest = serde_json::from_value(request).unwrap();
+	assert!(!format!("{:?}", parsed.control.unwrap()).contains("secret-token"));
 
 	let mut health =
 		json!({"protocol": "aidash-external-agent-jobs/1", "verified": true, "sign_in": true});
 	assert_eq!(round_trip::<JobHealth>(&health), health);
 	health["capabilities"] = json!({
-		"profile_modes": ["master_serialized"],
-		"snapshot_strategy": "snapshotter_pod",
+		"profile_modes": ["master_serialized", "ephemeral_snapshot"],
+		"snapshot_strategy": "external_storage",
 		"structured_failures": true,
 		"credential_generation": true,
-		"gateway_ephemeral_profile": false,
+		"gateway_ephemeral_profile": true,
+		"direct_control": true,
 	});
 	assert_eq!(round_trip::<JobHealth>(&health), health);
+	// Retired CSI clone and snapshotter Pod strategies are no longer accepted.
+	for retired in ["csi_clone", "snapshotter_pod"] {
+		let mut old = health.clone();
+		old["capabilities"]["snapshot_strategy"] = json!(retired);
+		assert!(
+			serde_json::from_value::<JobHealth>(old).is_err(),
+			"{retired}"
+		);
+	}
 }
 
 #[test]

@@ -15,9 +15,6 @@
 {{- if gt (len .Values.activation.namespace) 128 -}}
 {{- fail "activation.namespace must be at most 128 UTF-8 bytes" -}}
 {{- end -}}
-{{- if and .Values.memoryRecovery.existingClaim (not (hasPrefix "/" .Values.memoryRecovery.directory)) -}}
-{{- fail "memoryRecovery.directory must be absolute" -}}
-{{- end -}}
 {{- with .Values.release.sourceSha -}}
 {{- if not (regexMatch "^[0-9a-f]{40}$" (toString .)) -}}{{ fail "release.sourceSha must be a 40-character lowercase commit SHA" }}{{- end -}}
 {{- end -}}
@@ -28,8 +25,7 @@
 {{- with .Values.image.digest -}}{{- $image = printf "%s@%s" $.Values.image.repository . -}}{{- end -}}
 {{- $databaseBudget := include "aidash.databaseConnectionBudget" . -}}
 {{- $runner := .Values.execution.runner -}}
-{{- $profile := "" -}}
-{{- if $runner.enabled -}}{{- $profile = include "aidash.capabilityProfile" . -}}{{- end -}}
+{{- $profile := include "aidash.capabilityProfile" . -}}
 {{- $providerCredentials := "" -}}
 {{- if not (kindIs "invalid" .Values.providerCredentials.settings) -}}{{- $providerCredentials = include "aidash.providerCredentials" . -}}{{- end -}}
 {{- $deploymentSettings := "" -}}
@@ -57,9 +53,6 @@
 {{- if not (kindIs "invalid" .Values.gcip.settings) -}}{{- $gcip = include "aidash.gcip" . -}}{{- end -}}
 {{- $commonAuth := .Values.commonAuth.existingSecret -}}
 {{- if and $commonAuth $gcip -}}{{ fail "commonAuth and direct gcip sign-in are mutually exclusive" }}{{- end -}}
-{{- /* Server and worker share each RWO claim, so they must stay on one Cluster Node. */ -}}
-{{- $colocated := or .Values.memoryRecovery.existingClaim .Values.capabilities.storage.existingClaim -}}
-{{- $kind := include "aidash.workloadKind" . -}}
 {{- /* The root filesystem is read-only. A build with several migration roots
 stages them under the temp directory, and the migration Job copies this template. */ -}}
 {{- $tmpMiB := 64 -}}
@@ -71,16 +64,6 @@ stages them under the temp directory, and the migration Job copies this template
 {{- $mounts = append $mounts (dict "name" "common-auth" "mountPath" "/run/auth-tls" "readOnly" true) -}}
 {{- $mounts = append $mounts (dict "name" "common-auth" "mountPath" "/app/server/settings/managed-common-auth.toml" "subPath" "settings.toml" "readOnly" true) -}}
 {{- $volumes = append $volumes (dict "name" "common-auth" "secret" (dict "secretName" $commonAuth)) -}}
-{{- end -}}
-{{- with .Values.memoryRecovery.existingClaim -}}
-{{- $mount := dict "name" "memory-recovery" "mountPath" $.Values.memoryRecovery.directory -}}
-{{- with $.Values.memoryRecovery.subPath -}}{{- $_ := set $mount "subPath" . -}}{{- end -}}
-{{- $mounts = append $mounts $mount -}}
-{{- $volumes = append $volumes (dict "name" "memory-recovery" "persistentVolumeClaim" (dict "claimName" .)) -}}
-{{- end -}}
-{{- with .Values.capabilities.storage.existingClaim -}}
-{{- $mounts = append $mounts (dict "name" "capabilities" "mountPath" (include "aidash.capabilityDirectory" $)) -}}
-{{- $volumes = append $volumes (dict "name" "capabilities" "persistentVolumeClaim" (dict "claimName" .)) -}}
 {{- end -}}
 {{- range $setting := list (dict "name" "capability-profile" "content" $profile) (dict "name" "provider-credentials" "content" $providerCredentials) (dict "name" "gcip" "content" $gcip) (dict "name" "deployment-settings" "content" $deploymentSettings) -}}
 {{- if $setting.content -}}
@@ -144,7 +127,7 @@ Closing Extraction, the server for WAV renditions made while admitting a Run mes
 {{- $exportInterval := $.Values.telemetry.metricExportIntervalMs | default (ternary 15000 "" (and (eq $role "worker") $.Values.worker.autoscaling.enabled)) }}
 ---
 apiVersion: apps/v1
-kind: {{ $kind }}
+kind: Deployment
 metadata:
   name: {{ $name }}-{{ $role }}
   labels:
@@ -161,8 +144,10 @@ spec:
   {{- end }}
   revisionHistoryLimit: 3
   minReadySeconds: 2
-  {{- $deployment := ternary "progressDeadlineSeconds: 300\nstrategy: { type: Recreate }" "progressDeadlineSeconds: 300\nstrategy:\n  type: RollingUpdate\n  rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }" (not (not $colocated)) }}
-  {{- include "aidash.workloadRollout" (dict "kind" $kind "name" (printf "%s-%s" $name $role) "deployment" $deployment) | nindent 2 }}
+  progressDeadlineSeconds: 300
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
   selector:
     matchLabels:
       app.kubernetes.io/instance: {{ $.Release.Name }}
@@ -183,9 +168,6 @@ spec:
         {{- end }}
         # The only Pods the metadata-server egress policy leaves alone (see README).
         aidash.run/metadata-server: allowed
-        {{- if $colocated }}
-        aidash.run/co-located: "true"
-        {{- end }}
     spec:
       hostNetwork: false
       serviceAccountName: {{ $name }}-{{ $role }}
@@ -206,7 +188,9 @@ spec:
       {{- with concat $.Values.tolerations $.Values.environment.tolerations }}
       tolerations: {{ toYaml . | nindent 8 }}
       {{- end }}
-      affinity: {{ include "aidash.affinity" $ | nindent 8 }}
+      {{- with $.Values.affinity }}
+      affinity: {{ toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: aidash
           image: {{ $image | quote }}
@@ -227,13 +211,14 @@ spec:
             - { name: AIDASH_DEPLOYMENT_ID, value: {{ $id | quote }} }
             - { name: NATS_URL, value: {{ include "aidash.workloadNatsURL" $ | quote }} }
             - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $ "role" (printf "aidash_%s" $role)) | quote }} }
+            {{- include "aidash.databaseAuthEnv" (dict "root" $ "role" (printf "aidash_%s" $role)) | nindent 12 }}
             - { name: AIDASH_SHARED_TASK_PODS_ALLOWED, value: {{ $.Values.execution.pods.allowSharedTaskPods | quote }} }
             {{- if $.Values.memoryRecovery.protection.required }}
             - { name: AIDASH_MEMORY_RECOVERY_REQUIRED, value: "true" }
             - { name: AIDASH_MEMORY_RECOVERY_HISTORY_BUCKET, value: {{ $.Values.memoryRecovery.protection.historyBucket | quote }} }
             {{- end }}
-            {{- if $.Values.memoryRecovery.existingClaim }}
-            - { name: AIDASH_MEMORY_RECOVERY_DIR, value: {{ $.Values.memoryRecovery.directory | quote }} }
+            {{- with (include "aidash.memoryRecoveryEnv" $) }}
+            {{- . | nindent 12 }}
             {{- end }}
             - { name: AIDASH_DATABASE_CONNECTION_BUDGET, value: {{ $databaseBudget | quote }} }
             - { name: AIDASH_DATABASE_CONNECTION_REPLICAS, value: {{ add $.Values.server.replicas (include "aidash.workerMaxReplicas" $ | int) | max 1 | toString | quote }} }
@@ -266,7 +251,9 @@ spec:
             {{- end }}
             {{- if $profile }}
             - { name: AIDASH_CAPABILITY_PROFILE, value: /etc/aidash/capability-profile/profile.json }
+            {{- if $runner.enabled }}
             - { name: AIDASH_RUNNER_CONNECT_HOST, value: {{ $.Release.Name }}-execution-runner }
+            {{- end }}
             {{- end }}
             {{- if $providerCredentials }}
             - { name: AIDASH_PROVIDER_CREDENTIAL_SETTINGS, value: /etc/aidash/provider-credentials/settings.json }
@@ -331,13 +318,11 @@ spec:
 {{- if .Values.worker.autoscaling.enabled }}
 ---
 {{- /*
-Opt-in HorizontalPodAutoscaler for worker Pods (ADR 0193, #1428). The Pods
-metric comes from a Prometheus Adapter reading the OpenTelemetry Collector's
-Prometheus exporter; see worker.autoscaling in values.yaml.
-When memoryRecovery.existingClaim or capabilities.storage.existingClaim (shared
-ReadWriteOnce claim) is set, required Pod affinity (_scheduling.tpl) co-locates
-server and worker Pods on a single Cluster Node, bounding worker scaling to that
-Node's capacity. Deployments without shared RWO claims scale across Cluster Nodes.
+Opt-in HorizontalPodAutoscaler for worker Pods (ADR 0193, ADR 0276, #1428).
+The Pods metric comes from a Prometheus Adapter reading the OpenTelemetry
+Collector's Prometheus exporter; see worker.autoscaling in values.yaml.
+Because standing workloads mount no shared ReadWriteOnce claims, worker Pods
+scale horizontally across Cluster Nodes.
 */}}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
@@ -350,7 +335,7 @@ metadata:
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
-    kind: {{ $kind }}
+    kind: Deployment
     name: {{ $name }}-worker
   minReplicas: {{ .Values.worker.autoscaling.minReplicas | int }}
   maxReplicas: {{ .Values.worker.autoscaling.maxReplicas | int }}
@@ -378,10 +363,9 @@ spec:
       port: 8080
       targetPort: http
     - { name: attachment, port: 8444, targetPort: 8444 }
-{{- with .Values.backendIngress.podSelectors }}
+{{- if or .Values.backendIngress.podSelectors $.Values.execution.egress.enabled (and .Values.execution.runner.enabled .Values.execution.runner.externalAgentJobs.enabled) }}
 ---
-# Only the listed same-namespace Pods (and this release's frontend and Egress gateway)
-# reach the API.
+# Only the listed same-namespace Pods, this release's frontend, Egress gateway, and trusted ACP Pods (ADR 0279) reach the API.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -394,11 +378,18 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
-        {{- range . }}
+        {{- range .Values.backendIngress.podSelectors }}
         - podSelector: { matchLabels: {{ toJson . }} }
         {{- end }}
         {{- if $.Values.frontend.enabled }}
         - podSelector: { matchLabels: { app.kubernetes.io/instance: {{ $.Release.Name | quote }}, app.kubernetes.io/component: frontend } }
+        {{- end }}
+        {{- if and $.Values.execution.runner.enabled $.Values.execution.runner.externalAgentJobs.enabled }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ include "aidash.sandboxNamespace" $ | quote }}
+          podSelector:
+            matchLabels: { aidash-external-agent: "true" }
         {{- end }}
         {{- if $.Values.execution.egress.enabled }}
         - podSelector: { matchLabels: {{ include "aidash.egressSelector" $ }} }

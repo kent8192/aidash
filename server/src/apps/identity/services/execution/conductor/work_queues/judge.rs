@@ -1386,10 +1386,31 @@ impl JudgeCandidate {
 		let key = self.parse_key();
 		let ready = serde_json::to_value(ParseRetry::Ready(fingerprint.into()))?;
 		let next = serde_json::to_value(next)?;
+		let keys = vec![LockKey::Text(format!("{}:{key}", self.creator_run_id))];
+		// A retry comes here after its authority wrote to the audit log, which
+		// ranks later. If the other consumer has the row, this one starts over.
+		let held: Option<String> = lock_order::late::scalar_optional(
+			&mut *tx,
+			LockResource::SubnodeOperationReceipts,
+			keys.clone(),
+			LockMode::NoKeyUpdate,
+			// orm-query-exception: `lock_order` adds the row lock to this query
+			Query::select()
+				.column(Alias::new("call_key"))
+				.from(Alias::new("subnode_operation_receipts"))
+				.and_where(Expr::col("tenant").eq(Expr::value(self.tenant.clone())))
+				.and_where(Expr::col("run_id").eq(Expr::value(self.creator_run_id)))
+				.and_where(Expr::col("call_key").eq(Expr::value(key.clone())))
+				.to_owned(),
+		)
+		.await?;
+		if held.is_none() {
+			return Ok(false);
+		}
 		let updated = lock_order::execute_update_for_mode(
 			tx,
 			LockResource::SubnodeOperationReceipts,
-			vec![LockKey::Text(format!("{}:{key}", self.creator_run_id))],
+			keys,
 			LockMode::NoKeyUpdate,
 			true,
 			|update| {
@@ -8037,17 +8058,14 @@ mod tests {
 		Started,
 	}
 
-	async fn bind_reader_participant(
+	/// The Task of `p1`'s reader, under the item's own.
+	async fn seed_reader_task(
 		fed: &Federation,
 		scope: &TenancyScope,
 		card: Uuid,
-		creator: Uuid,
 		item_task_id: Uuid,
-		saved: &mut Saved,
-		seat: Seat,
-	) -> JudgeCandidate {
-		let reader_task = fed
-			.store
+	) -> crate::domain::Task {
+		fed.store
 			.create_task(
 				scope,
 				card,
@@ -8064,7 +8082,19 @@ mod tests {
 				Some("judge-nowait-reader"),
 			)
 			.await
-			.unwrap();
+			.unwrap()
+	}
+
+	async fn bind_reader_participant(
+		fed: &Federation,
+		scope: &TenancyScope,
+		card: Uuid,
+		creator: Uuid,
+		item_task_id: Uuid,
+		saved: &mut Saved,
+		seat: Seat,
+	) -> JudgeCandidate {
+		let reader_task = seed_reader_task(fed, scope, card, item_task_id).await;
 		let agent = crate::tenant_roots::registry_entry(
 			&fed.registry,
 			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
@@ -8097,6 +8127,26 @@ mod tests {
 				.await
 				.unwrap();
 		}
+		bind_reader(
+			fed,
+			scope,
+			card,
+			creator,
+			(reader_task.id, reader_run),
+			saved,
+		)
+		.await
+	}
+
+	/// Bind the reader to `p1` by its Task and its Run, and lease the item.
+	async fn bind_reader(
+		fed: &Federation,
+		scope: &TenancyScope,
+		card: Uuid,
+		creator: Uuid,
+		(task, run): (Uuid, Option<Uuid>),
+		saved: &mut Saved,
+	) -> JudgeCandidate {
 		let mut tx = fed.store.pool.begin(scope).await.unwrap();
 		let now = Utc::now();
 		let (appended, _) = saved
@@ -8108,8 +8158,8 @@ mod tests {
 					item: "p1".into(),
 					attempt: 1,
 					participant: "reader".into(),
-					task: reader_task.id,
-					run: reader_run,
+					task,
+					run,
 					external_agent: None,
 				},
 				"bind-reader-p1".into(),

@@ -588,7 +588,7 @@ async fn closing_extraction_statement_count_is_independent_of_registry_pins(
 			let entry = json!({
 				"id":id, "version":"1.0.0", "kind":"agent",
 				"name":{"en":"Fixture"}, "description":{"en":"Fixture"},
-				"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[]}
+				"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[],"exposure":{"version":"deferred@1"}}
 			});
 			sqlx::query(
 				"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme',$1,'1.0.0','agent',$2)",
@@ -2850,7 +2850,7 @@ async fn memory_maintenance_skips_a_completed_run_whose_identity_was_disabled(
 		(
 			"fixture",
 			"agent",
-			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[]}),
+			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[],"exposure":{"version":"deferred@1"}}),
 		),
 	] {
 		sqlx::query(
@@ -3005,6 +3005,8 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 		deployment: fixture.store.deployment.clone(),
 		endpoint: String::new(),
 		database_url: fixture._database.url.clone(),
+		database_auth_mode: aidash_domain::workload::DatabaseAuthMode::Local,
+		expected_database_role: None,
 		nats_url: String::new(),
 
 		web_dir: String::new(),
@@ -3156,7 +3158,7 @@ async fn a_sweep_pass_that_only_repeats_adds_no_rows_for_a_running_command(
 	let entry: crate::registry::Entry = serde_json::from_value(json!({
 		"id":"fixture", "version":"1.0.0", "kind":"agent",
 		"name":{"en":"Fixture"}, "description":{"en":"Fixture"},
-		"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[]}
+		"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[],"exposure":{"version":"deferred@1"}}
 	})).unwrap();
 	sqlx::query(
 		"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme',$1,$2,'agent',$3)",
@@ -6248,9 +6250,14 @@ async fn a_blocked_audit_prevents_the_effect_and_retries_the_frozen_delta(
 		assert_eq!(saved.len(), 1);
 		assert_eq!(saved[0]["counts"]["total_reuses"], 0);
 		assert_eq!(fixture.rows("action = 'node.use'").await, 0);
+		// Without its evidence, the owner of the walk cannot go on.
 		let tool = access.resource("tool", "search", json!({}));
+		assert!(access.require(&tool, "tool.invoke").await.is_err());
+		assert!(access.finish(Ok(())).await.is_err());
+		// The step keeps the delta, and its next owner writes it first.
+		let mut access = fixture.worker_access().await;
 		access.require(&tool, "tool.invoke").await?;
-		assert_eq!(fixture.rows("action = 'node.use' AND coalesced").await, 1);
+		assert_eq!(fixture.rows("action = 'node.use'").await, 0);
 		let checkpoint = fixture.counted(0).await;
 		assert_eq!(checkpoint.len(), 2);
 		assert_eq!(checkpoint[1]["counts"]["total_reuses"], 1);
@@ -6589,7 +6596,8 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 		.execute(f.driver())
 		.await
 		.unwrap();
-	let binding = json!({"binding_snapshot": {
+	let mut context = serde_json::to_value(aidash_domain::context::Context::default()).unwrap();
+	context["binding_snapshot"] = json!({
 		"schema_version": 1,
 		"agent": {
 			"registry_deployment": DEPLOYMENT,
@@ -6600,7 +6608,7 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 		"bindings": [],
 		"definitions": [],
 		"agent_plugins": []
-	}});
+	});
 	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	crate::database::lock_order::execute_update_for_mode(
 		tx.as_mut(),
@@ -6610,7 +6618,7 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 		true,
 		|update| {
 			update
-				.value(Alias::new("context"), binding)
+				.value(Alias::new("context"), context)
 				.and_where(Expr::col("id").eq(Expr::value(f.run)));
 		},
 	)
