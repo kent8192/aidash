@@ -295,7 +295,17 @@ async fn exposure_record(
 	}
 	scope.context_authority(run).await?;
 	let resource = scope.resource("tool", &support, json!({}));
-	scope.require(&resource, "tool.invoke").await?;
+	// The model call prepares this record before any tool runs, so the refusal
+	// names the tool itself (#530).
+	scope
+		.require(&resource, "tool.invoke")
+		.await
+		.map_err(|error| match error {
+			Error::ForbiddenBecause(_) => {
+				crate::authorization::catalog::policy_refusal(SKILL_ASSET_READ, "tool.invoke")
+			}
+			error => error,
+		})?;
 	let record = match scope.skill_record(run.id).await {
 		Ok(record) => record,
 		Err(Error::NotFound(_)) => return Ok(None),
