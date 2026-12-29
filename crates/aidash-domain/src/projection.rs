@@ -108,7 +108,7 @@ impl std::fmt::Display for RetiredProjection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptCache {
-	/// Aidash places no cache breakpoints. The Tenant Cache Salt, the
+	/// Aidash places no cache breakpoints. The Workspace Cache Salt, the
 	/// Sticky-routing id and the provider's own automatic caching stay.
 	Off,
 	/// Reads the same as omitting the field. Only stored definitions carry it;
@@ -117,7 +117,7 @@ pub enum PromptCache {
 }
 
 /// Explicit prompt-cache TTL preference on an Agent definition (ADR 0267).
-/// Omitted means `auto`, which selects `1h` for Stint roles with cross-Stint
+/// Omitted means `auto`, which selects `1h` for Run roles with cross-Run
 /// waits on routes that support it, and `5m` elsewhere.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum PromptCacheTtl {
@@ -130,14 +130,14 @@ pub enum PromptCacheTtl {
 	OneHour,
 }
 
-/// The Cache Scope of one request: the Tenant whose keyed salt starts
+/// The Cache Scope of one request: the Workspace whose keyed salt starts
 /// `system`, and the Cache Salt Key version that derives it. The salt itself
 /// is computed only by the transport adapter and never enters the request
 /// metadata, compaction state or diagnostics (ADR 0016).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CacheScope {
-	pub tenant: String,
+	pub workspace_id: crate::ids::WorkspaceId,
 	pub key_version: u32,
 }
 

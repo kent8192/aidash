@@ -1,55 +1,4 @@
 use super::*;
-#[test]
-fn reference_matches_are_ranked_and_limited_across_sources() {
-	use crate::registry::bindings::QualifiedRef;
-	let source = |id: &str| QualifiedRef {
-		registry_deployment: "node".into(),
-		id: id.into(),
-		version: "1.0.0".into(),
-	};
-	let item = |document_index, score| ImageMatch {
-		document_index,
-		score,
-		name: "image".into(),
-		media_type: "image/png".into(),
-		size: 1,
-		digest: "digest".into(),
-	};
-	let ranked = rank_matches(
-		vec![
-			(source("b"), item(0, 0.9)),
-			(source("a"), item(2, 0.9)),
-			(source("a"), item(1, 0.9)),
-			(source("a"), item(0, 0.5)),
-		],
-		2,
-	);
-	assert_eq!(
-		ranked
-			.iter()
-			.map(|(source, item)| (source.id.as_str(), item.document_index))
-			.collect::<Vec<_>>(),
-		vec![("a", 1), ("a", 2)]
-	);
-}
-
-#[test]
-fn reference_matches_use_only_tokens_remaining_after_thread_results() {
-	let first = serde_json::json!({"name":"first.png"});
-	let second = serde_json::json!({"name":"second.png"});
-	let one_cost = crate::context::estimated_tokens(
-		&serde_json::json!({"reference_matches":[first.clone()],"reference_truncated":false})
-			.to_string(),
-	);
-	let (kept, truncated) = fit_reference_matches(vec![first.clone(), second], 100, 100 + one_cost);
-	assert_eq!(kept, vec![first]);
-	assert!(truncated);
-	assert!(
-		fit_reference_matches(vec![serde_json::json!({"name":"x"})], 100, 100)
-			.0
-			.is_empty()
-	);
-}
 #[rstest::rstest]
 fn documents_are_validated_without_size_or_count_caps() {
 	let mut docs: Vec<ReferenceDocument> = serde_json::from_value(serde_json::json!([
@@ -103,7 +52,7 @@ fn stored_text_metadata_is_read_only_and_text_is_kept_apart() {
 	assert_eq!(canonical[0].text_size, Some(8));
 	assert_eq!(
 		canonical[0].text_digest.as_deref(),
-		Some(crate::semantic::indexing::content_digest_bytes(b"Evidence").as_str())
+		Some("03867aea70acaf4c5dce37a76cf5a04dab1716d6ff70bf03761c439daa8be984")
 	);
 	assert!(
 		validate(&canonical)
@@ -178,7 +127,7 @@ fn reference_images_require_valid_original_bytes_and_no_extracted_text() {
 }
 
 #[test]
-fn reference_set_validates_every_image_before_it_can_be_embedded() {
+fn reference_set_validates_every_image_before_it_can_be_stored() {
 	use base64::{Engine as _, engine::general_purpose::STANDARD};
 	let png = STANDARD.encode(b"\x89PNG\r\n\x1a\nimage");
 	let mut docs: Vec<ReferenceDocument> = serde_json::from_value(serde_json::json!([
@@ -194,7 +143,7 @@ fn reference_set_validates_every_image_before_it_can_be_embedded() {
 }
 
 #[test]
-fn automatic_reference_context_lists_images_by_name_without_their_bytes() {
+fn visible_references_list_images_by_name_without_their_bytes() {
 	let documents: Vec<ReferenceDocument> = serde_json::from_value(serde_json::json!([
 		{"name":"notes.txt","media_type":"text/plain","text":"Evidence"},
 		{"name":"photo.png","media_type":"image/png","data_base64":"c2VjcmV0"}
@@ -207,7 +156,7 @@ fn automatic_reference_context_lists_images_by_name_without_their_bytes() {
 }
 
 #[test]
-fn private_image_collection_ranks_only_its_own_vectors_and_never_contains_bytes() {
+fn image_bytes_are_kept_separate_from_the_reference_metadata() {
 	use base64::{Engine as _, engine::general_purpose::STANDARD};
 	let png = b"\x89PNG\r\n\x1a\nprivate-image-bytes";
 	let documents: Vec<ReferenceDocument> = serde_json::from_value(serde_json::json!([
@@ -215,28 +164,6 @@ fn private_image_collection_ranks_only_its_own_vectors_and_never_contains_bytes(
 		{"name":"second.png","media_type":"image/png","data_base64":STANDARD.encode(png)}
 	]))
 	.unwrap();
-	let embedding: crate::registry::Entry = serde_json::from_value(serde_json::json!({
-		"id":"embed","version":"1.0.0","kind":"embedding","name":{"en":"Embed"},"description":{"en":"Embed"},
-		"config":{"provider":"openai_compatible","endpoint":"https://example.com","model":"test","model_version":"1","dimensions":2,"inputs":["text","image"]}
-	})).unwrap();
-	let index = ImageCollection::new(
-		"agent",
-		"1.0.0",
-		embedding,
-		&documents,
-		vec![vec![1.0, 0.0], vec![0.0, 1.0]],
-	)
-	.unwrap();
-	let matches = index.search("agent", "1.0.0", &[0.0, 1.0], 2).unwrap();
-	assert_eq!(
-		matches
-			.iter()
-			.map(|item| item.name.as_str())
-			.collect::<Vec<_>>(),
-		["second.png", "first.png"]
-	);
-	assert!(index.search("other", "1.0.0", &[0.0, 1.0], 2).is_err());
-	assert!(index.search("agent", "2.0.0", &[0.0, 1.0], 2).is_err());
 	let (metadata, bytes) = canonical_documents(&documents).unwrap();
 	assert!(metadata.iter().all(|doc| doc.data_base64.is_none()));
 	assert_eq!(bytes[0]["data_base64"], STANDARD.encode(png));
@@ -244,21 +171,10 @@ fn private_image_collection_ranks_only_its_own_vectors_and_never_contains_bytes(
 	assert_eq!(bytes[0]["size"], png.len());
 	assert_eq!(
 		bytes[0]["sha256"],
-		crate::semantic::indexing::content_digest_bytes(png)
+		"963901f0df514bf3c0a03ab9d1de8adfd70ad53f86bf0ef246ac6edcc64d0561"
 	);
-	assert!(
-		index
-			.verify("agent", "1.0.0", &index.embedding, &metadata)
-			.is_ok()
+	assert_eq!(
+		metadata[0].image_digest.as_deref(),
+		bytes[0]["sha256"].as_str()
 	);
-	let mut changed = metadata;
-	changed[0].name = "renamed.png".into();
-	assert!(
-		index
-			.verify("agent", "1.0.0", &index.embedding, &changed)
-			.is_err()
-	);
-	let encoded = serde_json::to_string(&index).unwrap();
-	assert!(!encoded.contains("private-image-bytes"));
-	assert!(!encoded.contains(&STANDARD.encode(png)));
 }

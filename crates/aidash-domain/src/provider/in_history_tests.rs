@@ -46,7 +46,7 @@ fn request(in_history: bool) -> ModelRequest {
 		}),
 		in_history_exposure: in_history,
 		cache_scope: Some(CacheScope {
-			tenant: "tenant-a".into(),
+			workspace_id: uuid::Uuid::from_u128(1).into(),
 			key_version: 1,
 		}),
 		..Default::default()

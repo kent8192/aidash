@@ -25,7 +25,7 @@ pub enum SignInFlow {
 }
 
 /// The live vendor OAuth challenge captured inside the isolated sign-in Pod
-/// and returned exclusively to the Run's requester.
+/// and returned exclusively to the Workspace Owner.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Challenge {
@@ -142,7 +142,7 @@ pub fn validate_challenge(expected: Harness, challenge: &Challenge) -> Result<St
 	Ok(state)
 }
 
-/// Validate a single-use loopback callback URL submitted by the requester
+/// Validate a single-use loopback callback URL submitted by the Owner
 /// against the live sign-in challenge before relaying it to the sign-in Pod.
 pub fn validate_callback_url(challenge: &Challenge, callback_url: &str) -> Result<()> {
 	let invalid = || Error::Invalid("invalid External Agent sign-in callback URL".into());

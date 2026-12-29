@@ -1,8 +1,7 @@
-//! A person's time zone and a Tenant's default time zone (#1867).
+//! A person's time zone (#1867).
 use crate::Result;
 
-/// The zone of a Tenant whose default nobody has set and whose creator's
-/// zone is not known.
+/// The zone of a person who has not chosen one.
 pub const FALLBACK: &str = "UTC";
 
 /// An IANA time zone name, such as `Asia/Tokyo`, checked against the same
@@ -25,14 +24,9 @@ impl TimeZoneName {
 	}
 }
 
-/// A Tenant's default zone: the one stored, else [`FALLBACK`].
-pub fn tenant_default(stored: Option<&str>) -> &str {
-	stored.unwrap_or(FALLBACK)
-}
-
-/// A person's effective zone: their own, else the Tenant's default.
-pub fn effective<'a>(own: Option<&'a str>, tenant_stored: Option<&'a str>) -> &'a str {
-	own.unwrap_or_else(|| tenant_default(tenant_stored))
+/// A person's effective zone: their own, else [`FALLBACK`].
+pub fn effective(own: Option<&str>) -> &str {
+	own.unwrap_or(FALLBACK)
 }
 
 #[cfg(test)]
@@ -56,12 +50,8 @@ mod tests {
 	}
 
 	#[test]
-	fn effective_prefers_own_then_tenant_then_utc() {
-		assert_eq!(
-			effective(Some("Asia/Tokyo"), Some("Europe/Paris")),
-			"Asia/Tokyo"
-		);
-		assert_eq!(effective(None, Some("Europe/Paris")), "Europe/Paris");
-		assert_eq!(effective(None, None), "UTC");
+	fn a_person_without_a_zone_reads_utc() {
+		assert_eq!(effective(Some("Asia/Tokyo")), "Asia/Tokyo");
+		assert_eq!(effective(None), "UTC");
 	}
 }

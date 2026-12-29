@@ -15,10 +15,10 @@ fn only_a_known_changed_identity_proves_the_old_runner_journal_lost(
 }
 #[rstest]
 #[case::storage("STORAGE_QUOTA", true)]
-#[case::storage_detail("STORAGE_QUOTA: tenant", true)]
+#[case::storage_detail("STORAGE_QUOTA: the volume is full", true)]
 #[case::files("runner file quota", true)]
 #[case::output("runner output quota", true)]
-#[case::other_conflict("AREA_BUSY", false)]
+#[case::other_conflict("COMMAND_FAILED", false)]
 #[case::similar_text("runner file quota extra", false)]
 fn blocked_publication_uses_only_the_existing_retryable_quota_messages(
 	#[case] message: &str,

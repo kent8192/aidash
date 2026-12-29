@@ -1,4 +1,4 @@
-//! Deployment choices are evaluated once, on the executing Node. The graph
+//! Deployment choices are evaluated once, at Run admission. The graph
 //! pins an immutable model revision and its route, including provider pins.
 use super::ProjectionVersion;
 use crate::{context::Context, registry::EntityRef};
@@ -96,14 +96,18 @@ impl Context {
 		{
 			return;
 		}
-		let Some(selected) = self
-			.binding_snapshot
-			.as_deref()
-			.and_then(|s| s.inherited_model().ok())
-		else {
+		let Some(selected) = self.binding_snapshot.as_deref().and_then(|s| {
+			s.definitions
+				.iter()
+				.find(|d| d.identity == s.agent)
+				.and_then(|d| {
+					serde_json::from_value::<EntityRef>(d.definition.config.get("model")?.clone())
+						.ok()
+				})
+		}) else {
 			return;
 		};
-		let mut matched = routes.iter().filter(|r| r.model == selected.model);
+		let mut matched = routes.iter().filter(|r| r.model == selected);
 		let Some(route) = matched.next() else {
 			return;
 		};
@@ -200,19 +204,17 @@ mod tests {
 	fn admit(model: EntityRef, routes: &[Route]) -> Context {
 		use crate::registry::bindings::{BINDING_SCHEMA, BindingSnapshot, QualifiedRef};
 		let snapshot = BindingSnapshot {
-			task_model: Some(crate::TaskModel {
-				model,
-				reasoning_effort: None,
-			}),
 			schema_version: BINDING_SCHEMA,
 			agent: QualifiedRef {
-				registry_deployment: String::new(),
+
 				id: "reader".into(),
 				version: "1.0.0".into(),
 			},
-			remote: false,
+			workspace_id: uuid::Uuid::from_u128(1).into(),
 			bindings: vec![],
-			definitions: vec![],
+			definitions: vec![crate::registry::bindings::ResolvedDefinition::new(
+ QualifiedRef { id:"reader".into(), version:"1.0.0".into() },
+ serde_json::from_value(serde_json::json!({"id":"reader","version":"1.0.0","kind":"agent","name":{"en":"Reader"},"description":{"en":"Research"},"config":{"model":model}})).unwrap()).unwrap()],
 			agent_plugins: vec![],
 		};
 		let mut context = Context::admitted(snapshot, Default::default());

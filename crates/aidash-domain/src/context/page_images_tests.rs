@@ -10,15 +10,7 @@ use crate::{
 };
 use serde_json::json;
 
-fn page(path: &str, page: u32, source_digest: &str, page_image: &str) -> PageImageSelection {
-	PageImageSelection {
-		visual: None,
-		page_image: page_image.into(),
-		page,
-		origin: crate::media::PageImageOrigin::Reference { path: path.into() },
-		source_digest: source_digest.into(),
-	}
-}
+use crate::media::fixtures::page_image as page;
 
 fn push_page_tool(context: &mut Context, call_id: &str, selection: PageImageSelection) -> MediaKey {
 	context.push(ContextEvent::Assistant {
@@ -28,16 +20,12 @@ fn push_page_tool(context: &mut Context, call_id: &str, selection: PageImageSele
 		calls: vec![call_id.into()],
 		reasoning: None,
 	});
-	let name = format!(
-		"Page {} of {}",
-		selection.page,
-		selection.origin.source_ref()
-	);
+	let name = format!("Page {} of {}", selection.page, selection.source);
 	context.push(ContextEvent::Tool {
 		call: ToolCall {
 			id: call_id.into(),
 			name: "file_read".into(),
-			arguments: json!({"path": selection.origin.source_ref(), "page": selection.page, "representation": "page_image"}),
+			arguments: json!({"path": selection.source, "page": selection.page, "representation": "page_image"}),
 		},
 		result: json!({"status": "completed"}),
 		media: Some(Box::new(MediaReference {
@@ -108,7 +96,7 @@ fn captures_only_real_images_keyed_by_media_anchors_in_native_history() {
 	});
 	let k5 = context.history.last().unwrap().media().next().unwrap().key;
 
-	// An anchor absent from native.history (e.g. folded/offloaded) must not count.
+	// An anchor absent from native.history (e.g. compacted or offloaded) must not count.
 	let orphan_key = MediaKey { seq: 999, index: 0 };
 
 	let request = ModelRequest {
@@ -211,7 +199,7 @@ fn accepted_page_images_keep_distinct_versions_in_last_delivery_order() {
 }
 
 #[test]
-fn later_deliveries_and_omissions_do_not_displace_work_queue_evidence() {
+fn later_deliveries_and_omissions_do_not_displace_earlier_page_evidence() {
 	let mut context = Context::default();
 	let first = page("docs/a.pdf", 1, "v1", "img-v1");
 	let key = push_page_tool(&mut context, "original", first.clone());
@@ -245,7 +233,7 @@ fn stale_response_skips_omitted_trailing_pages_but_keeps_deferrals_and_fresh_rea
 	let delivered = page("docs/a.pdf", 1, "v1", "img-1");
 	let omitted = page("docs/a.pdf", 2, "v1", "img-2");
 	let deferred = page("docs/a.pdf", 3, "v1", "img-3");
-	push_page_tool(&mut context, "delivered", delivered.clone());
+	push_page_tool(&mut context, "delivered", delivered);
 	let key = push_page_tool(&mut context, "omitted", omitted.clone());
 	push_page_tool(&mut context, "deferred", deferred.clone());
 	context
@@ -256,23 +244,15 @@ fn stale_response_skips_omitted_trailing_pages_but_keeps_deferrals_and_fresh_rea
 
 	// The saved selection still names a trailing item which the projection
 	// omitted. A correction must not convert that omission into a deferral.
-	let pending = crate::run_state::ToolCallState {
-		inferred_selected_media: vec![ModelMedia::PageImage(delivered)],
-		deferred_selected_media: vec![ModelMedia::PageImage(deferred.clone())],
-		selected_media: vec![ModelMedia::PageImage(omitted.clone())],
-		..Default::default()
-	};
-	let retry = pending.stale(&mut restored, &mut 0);
-	assert_eq!(
-		retry.selected_media,
-		[ModelMedia::PageImage(deferred.clone())]
-	);
+	let selected = [ModelMedia::PageImage(omitted.clone())];
+	let waiting = [ModelMedia::PageImage(deferred.clone())];
+	assert_eq!(restored.pending_media(&waiting, &selected), waiting);
 
 	// Reading the same immutable source again creates a distinct anchor.
 	push_page_tool(&mut restored, "reread", omitted.clone());
-	let retry = pending.stale(&mut restored, &mut 0);
+	let retry = restored.pending_media(&waiting, &selected);
 	assert_eq!(
-		retry.selected_media,
+		retry,
 		[
 			ModelMedia::PageImage(deferred),
 			ModelMedia::PageImage(omitted)
@@ -283,18 +263,7 @@ fn stale_response_skips_omitted_trailing_pages_but_keeps_deferrals_and_fresh_rea
 
 #[test]
 fn accepted_page_images_preserve_serde_defaults_round_trip_and_omit_from_inspection() {
-	let legacy_json = json!({
-		"summary": "",
-		"run_message_summary": "",
-		"run_message_summary_seq": 0,
-		"media_inferred_seq": 0,
-		"history": [],
-		"usage": null,
-		"compactions": 0,
-		"message_read_coverage": {},
-		"message_inference_coverage": {}
-	});
-	let mut context: Context = serde_json::from_value(legacy_json).unwrap();
+	let mut context = Context::default();
 	assert!(context.accepted_page_images.is_empty());
 	let empty_saved = serde_json::to_value(&context).unwrap();
 	assert!(empty_saved.get("accepted_page_images").is_none());

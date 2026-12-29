@@ -259,6 +259,40 @@ fn only_tool_events_are_absorbable() {
 }
 
 #[test]
+fn a_lookup_cannot_verify_an_outcome_resolve_work_or_prove_an_artifact() {
+	let mut lookup = tool_with(
+		2,
+		json!({"query":"parser"}),
+		json!({"notes":[{"title":"src/parser.rs","body":"cargo test passed"}]}),
+	);
+	let ContextEvent::Tool { call, .. } = &mut lookup.event else {
+		unreachable!();
+	};
+	call.name = "memory_lookup".into();
+	let entries = [lookup];
+	let draft = json!({"retained":[],"labels":[],"prose":""}).to_string();
+	let summary = SummaryContent::from_draft(&draft, "Ship the parser", None, &entries).unwrap();
+	assert!(summary.verification.is_empty());
+	let parse = |summary: &Value| SummaryContent::parse(&summary.to_string(), None, &entries, 4096);
+	let mut purported: Value =
+		serde_json::from_str(&content(&[], &[], &[("u1", "call_2")])).unwrap();
+	assert_eq!(
+		parse(&purported),
+		Err(Rejection::UnprovenResolution("u1".into()))
+	);
+	purported["resolved"] = json!([]);
+	assert_eq!(
+		parse(&purported),
+		Err(Rejection::UnprovenVerification("call_2".into()))
+	);
+	purported["verification"] = json!([]);
+	assert_eq!(
+		parse(&purported),
+		Err(Rejection::UnprovenArtifact("src/parser.rs".into()))
+	);
+}
+
+#[test]
 fn resolutions_and_verification_need_tool_call_evidence() {
 	let first = adopted(
 		&content(

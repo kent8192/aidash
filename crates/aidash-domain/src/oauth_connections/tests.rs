@@ -23,7 +23,7 @@ fn canonical_resources_keep_only_their_semantic_parts(#[case] input: &str, #[cas
 }
 
 #[rstest]
-#[case::query("https://mcp.example.com/mcp?tenant=acme")]
+#[case::query("https://mcp.example.com/mcp?team=acme")]
 #[case::empty_query("https://mcp.example.com/mcp?")]
 #[case::fragment("https://mcp.example.com/mcp#section")]
 #[case::empty_fragment("https://mcp.example.com/mcp#")]
@@ -113,45 +113,12 @@ fn an_empty_request_admits_nothing() {
 }
 
 #[test]
-fn the_owner_s_client_wins_over_the_tenant_s() {
-	let person = OAuthClient {
-		provider: None,
-		id: Uuid::from_u128(1),
-		tenant: "acme".into(),
-		owner: Some("alice".into()),
-		issuer: "https://auth.example.com".into(),
-		client_id: "person".into(),
-		secret_resource: None,
-		pinned_version: None,
-		created_at: Utc::now(),
-		updated_at: Utc::now(),
-		revision: 1,
-	};
-	let tenant = OAuthClient {
-		id: Uuid::from_u128(2),
-		owner: None,
-		client_id: "tenant".into(),
-		..person.clone()
-	};
-	assert_eq!(
-		pick_client(Some(&person), Some(&tenant)).map(|client| client.client_id.as_str()),
-		Some("person")
-	);
-	assert_eq!(
-		pick_client(None, Some(&tenant)).map(|client| client.client_id.as_str()),
-		Some("tenant")
-	);
-	assert!(pick_client(None, None).is_none());
-}
-
-#[test]
 fn a_client_is_bound_to_its_issuer_host() {
 	let client = OAuthClient {
 		provider: None,
 		id: Uuid::from_u128(1),
-		tenant: "acme".into(),
-		owner: None,
-		issuer: "https://auth.example.com:8443/tenant".into(),
+		workspace_id: WorkspaceId::new(Uuid::from_u128(2)),
+		issuer: "https://auth.example.com:8443/issuer".into(),
 		client_id: "client".into(),
 		secret_resource: None,
 		pinned_version: None,

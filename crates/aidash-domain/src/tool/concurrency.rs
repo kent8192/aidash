@@ -19,8 +19,6 @@ pub enum Concurrency {
 	Sequential,
 	/// Read-only calls whose provider derives Resource Claims and an output bound.
 	SharedRead,
-	/// Idempotent edits with a provider-derived exclusive document claim.
-	MemoryEdit,
 }
 impl Concurrency {
 	pub fn is_sequential(&self) -> bool {
@@ -35,14 +33,10 @@ impl Concurrency {
 /// Resources are scoped to the calling Run; calls of different Runs never share a batch.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum Resource {
-	/// The Run's current Working Area, including its manifest revision.
-	WorkingArea,
+	/// The Run's current Workspace files, including its manifest revision.
+	WorkspaceFiles,
 	/// The Run's pinned Skill record, including its per-Skill loaded markers.
 	PinnedSkills,
-	MemoryDocument {
-		scope: String,
-		path: String,
-	},
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum ResourceAccess {
@@ -55,14 +49,6 @@ pub struct ResourceClaim {
 	pub access: ResourceAccess,
 }
 impl ResourceClaim {
-	/// ADR 0241 serializes amendments only within a single document.
-	pub fn memory_amend(scope: &str, path: &str) -> Self {
-		Self::exclusive(Resource::MemoryDocument {
-			scope: scope.into(),
-			path: path.into(),
-		})
-	}
-
 	pub fn shared(resource: Resource) -> Self {
 		Self {
 			resource,
@@ -114,22 +100,20 @@ impl ConcurrentCall {
 /// to choose concurrency; adopted results are charged at their actual size.
 pub const RESULT_ENVELOPE_BYTES: usize = 2048;
 
-/// The Node's lowered content ceilings for core read results.
+/// Configured content ceilings for core read results.
 #[derive(Clone, Copy, Debug)]
 pub struct ReadCeilings {
 	pub read_bytes: usize,
 	pub search_bytes: usize,
 }
 
-/// Only provider-declared reads and idempotent, path-locked edits can share a batch.
+/// Only provider-declared reads can share a batch.
 pub fn batchable(behavior: &ToolBehavior) -> bool {
 	matches!(
 		(behavior.concurrency, behavior.effect),
 		(Concurrency::SharedRead, ToolEffect::ReadOnly)
-			| (Concurrency::MemoryEdit, ToolEffect::Idempotent(_))
 	) && behavior.fitting.is_none()
 		&& behavior.continuation == Continuation::Ordinary
-		&& !behavior.tool_call_approval
 }
 
 /// Whether a file read or search selects Scratch Space paths.
@@ -149,7 +133,14 @@ pub fn pod_file_call(operation: &str, input: &Value) -> bool {
 	scratch_file_read(operation, input)
 		|| matches!(
 			operation,
-			"apply_patch" | "process_list" | "process_log" | "process_stop"
+			"apply_patch"
+				| "file_import"
+				| "file_save"
+				| "file_remove"
+				| "file_copy"
+				| "process_list"
+				| "process_log"
+				| "process_stop"
 		)
 }
 
@@ -160,30 +151,15 @@ pub fn core_call(operation: &str, input: &Value, ceilings: ReadCeilings) -> Opti
 		return None;
 	}
 	match operation {
-		super::preinstalled::MEMORY_AMEND => {
-			if input["operation"] == "propose_verification" {
-				return None;
-			}
-			let scope = input["scope"].as_str()?;
-			let path = input["path"].as_str()?;
-			if !matches!(scope, "tenant" | "node" | "personal") || path.is_empty() {
-				return None;
-			}
+		"memory_lookup" => {
+			let query = crate::memory::lookup::Lookup::deserialize(input).ok()?;
+			query.validate().ok()?;
 			Some(ConcurrentCall {
-				claims: vec![ResourceClaim::memory_amend(scope, path)],
-				output_bytes: ceilings.read_bytes,
+				claims: vec![],
+				output_bytes: crate::memory::lookup::MAX_RESULT_BYTES,
 				output: OutputKind::Json,
 			})
 		}
-		op if super::preinstalled::MEMORY_LOOKUP.contains(&op) => Some(ConcurrentCall {
-			claims: vec![],
-			output_bytes: if op == "memory_read" {
-				ceilings.read_bytes
-			} else {
-				ceilings.search_bytes
-			},
-			output: OutputKind::Json,
-		}),
 		"file_read" => {
 			let read = FileRead::deserialize(input).ok()?;
 			let output_bytes = match read.representation {
@@ -196,7 +172,7 @@ pub fn core_call(operation: &str, input: &Value, ceilings: ReadCeilings) -> Opti
 				Representation::ModelInput | Representation::PageImage => return None,
 			};
 			Some(ConcurrentCall {
-				claims: vec![ResourceClaim::shared(Resource::WorkingArea)],
+				claims: vec![ResourceClaim::shared(Resource::WorkspaceFiles)],
 				output_bytes,
 				output: OutputKind::Text,
 			})
@@ -204,7 +180,7 @@ pub fn core_call(operation: &str, input: &Value, ceilings: ReadCeilings) -> Opti
 		"file_search" => {
 			FileSearch::deserialize(input).ok()?;
 			Some(ConcurrentCall {
-				claims: vec![ResourceClaim::shared(Resource::WorkingArea)],
+				claims: vec![ResourceClaim::shared(Resource::WorkspaceFiles)],
 				output_bytes: ceilings.search_bytes,
 				output: OutputKind::Json,
 			})

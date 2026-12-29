@@ -543,7 +543,7 @@ fn plan_and_keyless_routes_resolve_without_breakpoints() {
 #[case("openai/gpt-6.1-terra", "openai")]
 #[case("google/gemini-3.8-flash", "google")]
 #[case("deepseek/deepseek-v4.1-flash-1017", "deepseek")]
-#[case("tenant-chosen/anything", "other")]
+#[case("workspace-chosen/anything", "other")]
 #[case("no-slash", "other")]
 fn metric_family_stays_bounded(#[case] model_id: &str, #[case] family: &str) {
 	assert_eq!(cached_model(model_id, None).metric_family(), family);

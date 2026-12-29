@@ -1,4 +1,4 @@
-//! Delegated identity and provider freshness rules are independent of transport.
+//! How long a sign-in provider's word about an account stays good.
 use chrono::{DateTime, Duration, Utc};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DashboardStatusFailure {
@@ -20,22 +20,6 @@ pub fn dashboard_status(
 		return Err(DashboardStatusFailure::Unavailable);
 	}
 	Ok(())
-}
-pub fn enabled(bundle: &crate::policy::PolicyBundle, subject: &str) -> bool {
-	if bundle.validate().is_err() {
-		return false;
-	}
-	let mut current = Some(subject);
-	while let Some(id) = current {
-		let Some(subject) = bundle.subjects.get(id) else {
-			return false;
-		};
-		if !subject.enabled {
-			return false;
-		}
-		current = subject.delegated_by.as_deref();
-	}
-	true
 }
 #[cfg(test)]
 mod tests;

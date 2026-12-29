@@ -73,7 +73,7 @@ struct CallLabel {
 	label: String,
 }
 
-/// Exact Context Journal range folded into the summary.
+/// Exact Context Journal range included in the summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SummarySource {
@@ -94,7 +94,7 @@ pub struct SummaryLink {
 }
 
 impl SummarySource {
-	/// Whether the journal entry at `seq` was folded into the summary.
+	/// Whether the journal entry at `seq` was included in the summary.
 	pub fn absorbs(&self, seq: u64) -> bool {
 		self.absorbed
 			.iter()
@@ -106,7 +106,7 @@ impl SummarySource {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SummaryDependencies {
-	pub message_ids: BTreeSet<uuid::Uuid>,
+	pub message_ids: BTreeSet<crate::ids::MessageId>,
 	pub tool_call_ids: BTreeSet<String>,
 }
 
@@ -288,7 +288,7 @@ impl SummaryContent {
 						});
 					}
 				}
-				ContextEvent::Tool { call, result, .. } => {
+				ContextEvent::Tool { call, result, .. } if can_support_summary(call) => {
 					if let Some(label) = draft.labels.iter().find(|item| {
 						item.call_id == call.id
 							&& !item.label.trim().is_empty()
@@ -402,7 +402,9 @@ impl SummaryContent {
 		let evidence: BTreeMap<&str, &Value> = absorbed
 			.iter()
 			.filter_map(|entry| match &entry.event {
-				ContextEvent::Tool { call, result, .. } => Some((call.id.as_str(), result)),
+				ContextEvent::Tool { call, result, .. } if can_support_summary(call) => {
+					Some((call.id.as_str(), result))
+				}
 				_ => None,
 			})
 			.collect();
@@ -571,6 +573,12 @@ pub fn absorbable(event: &ContextEvent) -> bool {
 	)
 }
 
+/// A successful Memory Lookup proves only that the Run read suggestions.
+/// Copying one into a summary must never turn it into evidence (ADR 0282).
+fn can_support_summary(call: &crate::provider::ToolCall) -> bool {
+	call.name != crate::tool::BuiltinTool::MemoryLookup.name()
+}
+
 /// A call that did not succeed: its stored result holds no `data`.
 fn failed_result(result: &Value) -> bool {
 	Recorded::read(result).and_then(Recorded::data).is_none()
@@ -585,7 +593,7 @@ fn states(event: &ContextEvent, artifact: &ArtifactRef) -> bool {
 	let ContextEvent::Tool { call, result, .. } = event else {
 		return false;
 	};
-	if failed_result(result) {
+	if !can_support_summary(call) || failed_result(result) {
 		return false;
 	}
 	let stated = |value: &str| holds(&call.arguments, value) || holds(payload(result), value);

@@ -1,62 +1,23 @@
 use super::*;
 use rstest::rstest;
 
-fn limits(retained: Option<u64>, scratch: Option<u64>) -> CapacityLimits {
-	CapacityLimits {
-		retained_bytes: retained,
-		scratch_capacity_bytes: scratch,
-		..Default::default()
-	}
-}
-
 #[rstest]
-#[case::tenant_wins(
-	limits(Some(1), Some(2)),
-	limits(Some(10), Some(20)),
-	None,
-	limits(Some(1), Some(2))
-)]
-#[case::deployment_row(
-	limits(None, None),
-	limits(Some(10), Some(20)),
-	Some(30),
-	limits(Some(10), Some(20))
-)]
-#[case::deployment_file_last(
-	limits(None, None),
-	limits(None, None),
-	Some(30),
-	limits(None, Some(30))
-)]
-#[case::unset_is_no_limit(limits(None, None), limits(None, None), None, limits(None, None))]
-fn a_tenant_override_comes_first_and_unset_means_no_limit(
-	#[case] tenant: CapacityLimits,
-	#[case] deployment: CapacityLimits,
-	#[case] file: Option<u64>,
-	#[case] expected: CapacityLimits,
+#[case(Some(0), None, false)]
+#[case(None, Some(0), false)]
+#[case(Some(i64::MAX as u64 + 1), None, false)]
+#[case(Some(1 << 40), Some(10 << 40), true)]
+#[case(None, None, true)]
+fn a_set_limit_is_positive_and_an_unset_one_is_no_limit(
+	#[case] retained_bytes: Option<u64>,
+	#[case] scratch_capacity_bytes: Option<u64>,
+	#[case] valid: bool,
 ) {
-	let fallback = DeploymentCapacity {
-		scratch_capacity_bytes: file,
+	let capacity = DeploymentCapacity {
+		retained_bytes,
+		scratch_capacity_bytes,
 		..Default::default()
 	};
-	assert_eq!(
-		CapacityLimits::effective(&tenant, &deployment, &fallback),
-		CapacityLimits {
-			completion_attachment_files: Some(DEFAULT_COMPLETION_ATTACHMENT_FILES),
-			completion_attachment_bytes: Some(DEFAULT_COMPLETION_ATTACHMENT_BYTES),
-			..expected
-		}
-	);
-}
-
-#[rstest]
-#[case(limits(Some(0), None), false)]
-#[case(limits(None, Some(0)), false)]
-#[case(limits(Some(i64::MAX as u64 + 1), None), false)]
-#[case(limits(Some(1 << 40), Some(10 << 40)), true)]
-#[case(limits(None, None), true)]
-fn a_set_limit_is_positive(#[case] value: CapacityLimits, #[case] valid: bool) {
-	assert_eq!(value.validate().is_ok(), valid);
+	assert_eq!(capacity.validate().is_ok(), valid);
 }
 
 #[rstest]
@@ -97,24 +58,4 @@ fn a_write_is_measured_against_the_volume_percentage(
 		passes_percent(total, available, additional, percent),
 		passes
 	);
-}
-
-#[test]
-fn completion_attachment_refusals_name_the_setting() {
-	let limits = CapacityLimits {
-		completion_attachment_files: Some(2),
-		completion_attachment_bytes: Some(10),
-		..Default::default()
-	};
-	let files = limits.check_completion_attachments(3, 0).unwrap_err();
-	assert!(
-		files.to_string().contains("completion_attachment_files"),
-		"{files}"
-	);
-	let bytes = limits.check_completion_attachments(1, 11).unwrap_err();
-	assert!(
-		bytes.to_string().contains("completion_attachment_bytes"),
-		"{bytes}"
-	);
-	assert!(limits.check_completion_attachments(2, 10).is_ok());
 }

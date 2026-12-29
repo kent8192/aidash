@@ -1,9 +1,22 @@
-//! Declared agent capabilities and immutable knowledge attachments.
+//! What an Agent may do with files, programs and Skills, and the rules of the tools that
+//! do it.
 use crate::registry::SkillFile;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub mod errors;
+pub mod extraction;
+/// Why a file or Execution Pod tool call did not succeed, as closed types (#2199).
+pub mod faults;
+pub mod files;
+pub mod operations;
+pub mod outbound;
+pub mod patch;
+pub mod python;
+pub mod skills;
+
+/// The groups of built-in tools an Agent definition turns on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CoreCapabilities {
 	pub outbound: bool,
@@ -12,30 +25,23 @@ pub struct CoreCapabilities {
 	pub python: bool,
 	pub patch: bool,
 	pub skills: bool,
-	pub sharing: bool,
-	#[serde(skip_serializing_if = "std::ops::Not::not")]
-	pub external_agent: bool,
 }
 
 impl CoreCapabilities {
 	pub fn enabled(&self) -> bool {
-		self.files
-			|| self.shell
-			|| self.python
-			|| self.patch
-			|| self.skills
-			|| self.sharing
-			|| self.outbound
-			|| self.external_agent
+		self.files || self.shell || self.python || self.patch || self.skills || self.outbound
 	}
 
+	/// Whether the definition turned on the group the built-in tool `name` belongs to. A tool
+	/// that belongs to none, or that does not exist, is not something a group permits.
 	pub fn permits(&self, name: &str) -> bool {
 		crate::tool::builtin_contract(name)
-			.and_then(|contract| contract.authorization.core)
+			.and_then(|contract| contract.core)
 			.is_some_and(|permission| permission.permitted(self))
 	}
 }
 
+/// A Skill package as one immutable value: its instructions, its files and their digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SkillAttachment {
@@ -45,46 +51,6 @@ pub struct SkillAttachment {
 	pub instructions: String,
 	pub files: Vec<SkillFile>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "Attachment")]
-pub struct ReferenceAttachment {
-	pub reference_id: Uuid,
-	pub digest: String,
-	/// Where an Agent sees this file, relative to its Reference set.
-	pub path: String,
-}
-
-pub mod extraction;
-/// Why a file or Pod tool call did not succeed, as closed types (#2199).
-pub mod faults;
-pub mod references;
-pub mod skills;
-
-pub mod operations;
-
-pub mod outbound;
-pub mod records;
-
-pub mod approvals;
-
-pub mod reclamation;
-
-pub mod sessions;
-
-pub mod python;
-
-pub mod errors;
-pub mod files;
-
-pub mod configuration;
-pub mod patch;
-
-pub mod thread_lifecycle;
-
-pub mod sharing;
-
-pub mod transfer;
 
 /// Canonical SHA-256 identity. Parsing rejects alternate encodings and paths.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

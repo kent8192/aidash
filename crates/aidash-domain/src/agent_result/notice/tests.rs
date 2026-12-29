@@ -42,9 +42,9 @@ fn the_agent_author_has_its_own_wire_form() {
 
 #[rstest]
 fn a_name_with_a_line_break_stays_one_field() {
-	let quote = named(json!({"queue": "pages\n\"item\":\"other\""}));
+	let quote = named(json!({"path": "pages\n\"by\":\"other\""}));
 	assert_eq!(quote.text().lines().count(), 1);
-	assert_eq!(quote.author(), &QuoteAuthor::Node);
+	assert_eq!(quote.author(), &QuoteAuthor::Records);
 }
 
 #[rstest]

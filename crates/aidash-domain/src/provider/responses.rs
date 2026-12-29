@@ -1,7 +1,7 @@
 //! Pure Responses input serialization shared by transport and request budgets.
 //!
 //! This contains only model-visible input: adapters add model selection,
-//! transport controls and the Tenant Cache Salt. The Native IR keeps complete
+//! transport controls and the Workspace Cache Salt. The Native IR keeps complete
 //! observable turns, and each turn's recorded reasoning items are replayed
 //! unchanged before its output (#942, amending ADR 0083).
 use super::{ContentPart, ModelRequest, cache};
@@ -324,18 +324,7 @@ fn tool_list(specs: &[super::ToolSpec], namespaced: bool) -> Value {
 		}
 		if has_omit_only_argument(&tool.parameters) {
 			definition["strict"] = json!(false);
-			return definition;
-		}
-		let nullable = match tool.name.as_str() {
-			"goal_propose" => "saved_topology",
-			"work_handoff" => "question",
-			_ => return definition,
-		};
-		if tool.parameters["properties"].get(nullable).is_some()
-			&& let Some(required) = definition["parameters"]["required"].as_array_mut()
-		{
-			required.push(json!(nullable));
-			definition["strict"] = json!(true);
+
 		}
 		definition
 	}).collect::<Vec<_>>();
@@ -528,8 +517,8 @@ mod tests {
 		let optional = json!({"anyOf":[{"type":"object"},{"type":"null"}]});
 		request.tools.extend([
 			ToolSpec {
-				name: "work_handoff".into(),
-				description: "Hand work to the Entry Point".into(),
+				name: "message_post".into(),
+				description: "Post a Message".into(),
 				parameters: json!({
 					"type":"object",
 					"required":["instruction"],
@@ -543,7 +532,7 @@ mod tests {
 				parameters: json!({
 					"type":"object",
 					"required":["goal"],
-					"properties":{"goal":{"type":"string"},"playbooks":{"type":"array"}},
+					"properties":{"goal":{"type":"string"},"conditions":{"type":"array"}},
 					"additionalProperties":false
 				}),
 			},
@@ -551,11 +540,8 @@ mod tests {
 		let body = input_body(&request, std::iter::empty()).unwrap();
 		let tools = body["tools"][0]["tools"].as_array().unwrap();
 		assert!(tools[0].get("strict").is_none());
-		assert_eq!(tools[1]["strict"], true);
-		assert_eq!(
-			tools[1]["parameters"]["required"],
-			json!(["instruction", "question"])
-		);
+		assert!(tools[1].get("strict").is_none());
+		assert_eq!(tools[1]["parameters"]["required"], json!(["instruction"]));
 		assert_eq!(tools[1]["parameters"]["properties"]["question"], optional);
 		assert_eq!(tools[2]["strict"], false);
 		assert_eq!(tools[2]["parameters"], request.tools[2].parameters);

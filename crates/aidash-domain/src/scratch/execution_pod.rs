@@ -1,4 +1,5 @@
-//! Placement and fencing of Task-affine Execution Pods.
+//! Placement and fencing of Run-private Execution Pods.
+use crate::task::RunAuthority;
 use chrono::Duration;
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
@@ -6,14 +7,12 @@ use uuid::Uuid;
 
 pub const RENEW_INTERVAL: Duration = Duration::seconds(10);
 pub const LEASE_DURATION: Duration = Duration::seconds(30);
-pub const ACTIVE_SPACE_WINDOW: Duration = Duration::minutes(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionFence {
 	pub pod_id: Uuid,
 	pub pod_generation: NonZeroU64,
-	pub task_id: Uuid,
-	pub task_generation: NonZeroU64,
+	pub authority: RunAuthority,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -33,19 +32,19 @@ impl Default for PodCapacity {
 	}
 }
 
-/// The CPU and memory a Task Pod's requests start at, and the floor it may
+/// The CPU and memory an Execution Pod's requests start at, and the floor it may
 /// shrink to while its Runner follows what the Pod actually uses (#1503).
 ///
-/// The Task Pod capacity stays the ceiling: the reservation never exceeds it.
+/// The Execution Pod capacity stays the ceiling: the reservation never exceeds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct TaskPodReservation {
+pub struct PodReservation {
 	pub start_cpu_millis: u32,
 	pub floor_cpu_millis: u32,
 	pub start_memory_bytes: u64,
 	pub floor_memory_bytes: u64,
 }
 
-impl Default for TaskPodReservation {
+impl Default for PodReservation {
 	fn default() -> Self {
 		Self {
 			start_cpu_millis: 250,
@@ -56,8 +55,8 @@ impl Default for TaskPodReservation {
 	}
 }
 
-impl TaskPodReservation {
-	/// Fit the requests within the limits of a retained Task Pod.
+impl PodReservation {
+	/// Fit the requests within the limits of a retained Execution Pod.
 	pub fn within(self, capacity: PodCapacity) -> Self {
 		let start_cpu_millis = self.start_cpu_millis.min(capacity.cpu_millis);
 		let start_memory_bytes = self.start_memory_bytes.min(capacity.memory_bytes);
@@ -94,8 +93,8 @@ impl PodCapacityOverride {
 		}
 	}
 
-	fn resolve_reservation(&self, inherited: TaskPodReservation) -> TaskPodReservation {
-		TaskPodReservation {
+	fn resolve_reservation(&self, inherited: PodReservation) -> PodReservation {
+		PodReservation {
 			start_cpu_millis: self.start_cpu_millis.unwrap_or(inherited.start_cpu_millis),
 			floor_cpu_millis: self.floor_cpu_millis.unwrap_or(inherited.floor_cpu_millis),
 			start_memory_bytes: self
@@ -128,7 +127,7 @@ pub struct PodCapacityPolicy {
 	pub defaults: PodCapacityOverride,
 	pub minimum: PodCapacityOverride,
 	pub maximum: PodCapacityOverride,
-	/// How long a tool call may wait for room for its Task Pod before it ends
+	/// How long a tool call may wait for room for its Execution Pod before it ends
 	/// with `TASK_CAPACITY_EXHAUSTED` (#1384 decision 11). Unset is
 	/// [`Self::DEFAULT_CAPACITY_WAIT_MINUTES`]; 1 to 60.
 	pub capacity_wait_minutes: Option<u32>,
@@ -139,25 +138,25 @@ pub struct PodCapacityPolicy {
 pub enum PodCapacitySource {
 	BuiltIn,
 	Deployment,
-	Tenant,
+	Workspace,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EffectivePodCapacity {
 	pub capacity: PodCapacity,
 	/// What the Pod's requests start at and may shrink to, inside `capacity`.
-	pub reservation: TaskPodReservation,
-	/// Initial Task Layer storage allocation in adaptive mode, inside `capacity.storage_bytes`.
+	pub reservation: PodReservation,
+	/// Initial Scratch Space storage allocation in adaptive mode, inside `capacity.storage_bytes`.
 	pub start_storage_bytes: u64,
-	/// Minimum Task Layer storage allocation in adaptive mode, at most `start_storage_bytes`.
+	/// Minimum Scratch Space storage allocation in adaptive mode, at most `start_storage_bytes`.
 	pub floor_storage_bytes: u64,
-	/// Whether fresh Task Layer volumes start small and grow with use (ADR 0210).
+	/// Whether fresh Scratch Space volumes start small and grow with use (ADR 0210).
 	pub adaptive_storage: bool,
 	pub cpu_source: PodCapacitySource,
 	pub memory_source: PodCapacitySource,
 	pub storage_source: PodCapacitySource,
 	/// The highest scope that set any part of the reservation: built-in,
-	/// Deployment or Tenant.
+	/// Deployment or Workspace.
 	pub reservation_source: PodCapacitySource,
 	pub start_storage_source: PodCapacitySource,
 	pub floor_storage_source: PodCapacitySource,
@@ -165,26 +164,26 @@ pub struct EffectivePodCapacity {
 }
 
 impl PodCapacityPolicy {
-	/// Default initial storage allocation for a fresh Task Layer volume in
+	/// Default initial storage allocation for a fresh Scratch Space volume in
 	/// adaptive mode (2 GiB, ADR 0210).
 	pub const DEFAULT_START_STORAGE_BYTES: u64 = 2 << 30;
-	/// Default minimum storage allocation for a fresh Task Layer volume in
+	/// Default minimum storage allocation for a fresh Scratch Space volume in
 	/// adaptive mode (1 GiB, ADR 0210).
 	pub const DEFAULT_FLOOR_STORAGE_BYTES: u64 = 1 << 30;
-	/// Whether adaptive Task Layer storage is enabled by default (ADR 0210).
+	/// Whether adaptive Scratch Space storage is enabled by default (ADR 0210).
 	pub const DEFAULT_ADAPTIVE_STORAGE: bool = true;
 
 	pub fn describe(&self, overrides: &PodCapacityOverride) -> EffectivePodCapacity {
-		fn source(tenant: bool, deployment: bool) -> PodCapacitySource {
-			match (tenant, deployment) {
-				(true, _) => PodCapacitySource::Tenant,
+		fn source(workspace: bool, deployment: bool) -> PodCapacitySource {
+			match (workspace, deployment) {
+				(true, _) => PodCapacitySource::Workspace,
 				(false, true) => PodCapacitySource::Deployment,
 				(false, false) => PodCapacitySource::BuiltIn,
 			}
 		}
 		let capacity = overrides.resolve(self.defaults.resolve(PodCapacity::default()));
 		// Existing policies with smaller limits can inherit reservations.
-		let built_in = TaskPodReservation::default().within(capacity);
+		let built_in = PodReservation::default().within(capacity);
 		let built_in_start_storage = Self::DEFAULT_START_STORAGE_BYTES.min(capacity.storage_bytes);
 		let built_in_floor_storage = Self::DEFAULT_FLOOR_STORAGE_BYTES.min(built_in_start_storage);
 		let (deployment_start_storage, deployment_floor_storage) = self
@@ -197,7 +196,7 @@ impl PodCapacityPolicy {
 			self.defaults.adaptive_storage,
 			self.maximum.adaptive_storage,
 		) {
-			(Some(value), _, _) => (value, PodCapacitySource::Tenant),
+			(Some(value), _, _) => (value, PodCapacitySource::Workspace),
 			(None, Some(value), _) => (value, PodCapacitySource::Deployment),
 			(None, None, Some(false)) => (false, PodCapacitySource::Deployment),
 			(None, None, _) => (Self::DEFAULT_ADAPTIVE_STORAGE, PodCapacitySource::BuiltIn),
@@ -238,7 +237,7 @@ impl PodCapacityPolicy {
 
 	pub const DEFAULT_CAPACITY_WAIT_MINUTES: u32 = 10;
 
-	/// How long a tool call waits for Task Pod room before it gives up.
+	/// How long a tool call waits for Execution Pod room before it gives up.
 	pub fn capacity_wait(&self) -> std::time::Duration {
 		std::time::Duration::from_secs(
 			u64::from(
@@ -254,7 +253,7 @@ impl PodCapacityPolicy {
 			.is_some_and(|minutes| !(1..=60).contains(&minutes))
 		{
 			return Err(crate::Error::Invalid(
-				"task_pods.capacity_wait_minutes must be 1 to 60".into(),
+				"execution_pods.capacity_wait_minutes must be 1 to 60".into(),
 			));
 		}
 		let minimum = self.minimum.resolve(Self::MINIMUM);
@@ -264,16 +263,16 @@ impl PodCapacityPolicy {
 			|| !Self::MAXIMUM.contains(maximum)
 		{
 			return Err(crate::Error::Invalid(
-				"Invalid Deployment Task Pod capacity bounds".into(),
+				"Invalid Deployment Execution Pod capacity bounds".into(),
 			));
 		}
-		let min_res = self.minimum.resolve_reservation(TaskPodReservation {
+		let min_res = self.minimum.resolve_reservation(PodReservation {
 			start_cpu_millis: 1,
 			floor_cpu_millis: 1,
 			start_memory_bytes: 1,
 			floor_memory_bytes: 1,
 		});
-		let max_res = self.maximum.resolve_reservation(TaskPodReservation {
+		let max_res = self.maximum.resolve_reservation(PodReservation {
 			start_cpu_millis: Self::MAXIMUM.cpu_millis,
 			floor_cpu_millis: Self::MAXIMUM.cpu_millis,
 			start_memory_bytes: Self::MAXIMUM.memory_bytes,
@@ -319,7 +318,7 @@ impl PodCapacityPolicy {
 		let max_adaptive = self.maximum.adaptive_storage.unwrap_or(true);
 		if !valid_bounds || (min_adaptive && !max_adaptive) {
 			return Err(crate::Error::Invalid(
-				"Invalid Deployment Task Pod capacity bounds".into(),
+				"Invalid Deployment Execution Pod capacity bounds".into(),
 			));
 		}
 		self.check_override("Deployment defaults", &PodCapacityOverride::default())
@@ -367,18 +366,18 @@ impl PodCapacityPolicy {
 		] {
 			if !(min..=max).contains(&value) {
 				return Err(crate::Error::Invalid(format!(
-					"Task Pod {name} for {scope} is {value}; expected {min} through {max}"
+					"Execution Pod {name} for {scope} is {value}; expected {min} through {max}"
 				)));
 			}
 		}
 		Self::check_reservation(scope, effective.reservation, capacity)?;
-		let min = self.minimum.resolve_reservation(TaskPodReservation {
+		let min = self.minimum.resolve_reservation(PodReservation {
 			start_cpu_millis: 1,
 			floor_cpu_millis: 1,
 			start_memory_bytes: 1,
 			floor_memory_bytes: 1,
 		});
-		let max = self.maximum.resolve_reservation(TaskPodReservation {
+		let max = self.maximum.resolve_reservation(PodReservation {
 			start_cpu_millis: Self::MAXIMUM.cpu_millis,
 			floor_cpu_millis: Self::MAXIMUM.cpu_millis,
 			start_memory_bytes: Self::MAXIMUM.memory_bytes,
@@ -413,7 +412,7 @@ impl PodCapacityPolicy {
 		] {
 			if !(min..=max).contains(&value) {
 				return Err(crate::Error::Invalid(format!(
-					"Task Pod reservation {name} for {scope} is {value}; allowed range is {min} to {max}"
+					"Execution Pod reservation {name} for {scope} is {value}; allowed range is {min} to {max}"
 				)));
 			}
 		}
@@ -422,7 +421,7 @@ impl PodCapacityPolicy {
 			|| effective.start_storage_bytes > capacity.storage_bytes
 		{
 			return Err(crate::Error::Invalid(format!(
-				"Task Pod storage reservation for {scope} is floor {}, start {}, capacity {}; expected 1 <= floor <= start <= capacity",
+				"Execution Pod storage reservation for {scope} is floor {}, start {}, capacity {}; expected 1 <= floor <= start <= capacity",
 				effective.floor_storage_bytes,
 				effective.start_storage_bytes,
 				capacity.storage_bytes
@@ -448,7 +447,7 @@ impl PodCapacityPolicy {
 		] {
 			if !(min..=max).contains(&value) {
 				return Err(crate::Error::Invalid(format!(
-					"Task Pod {name} for {scope} is {value}; expected {min} through {max}"
+					"Execution Pod {name} for {scope} is {value}; expected {min} through {max}"
 				)));
 			}
 		}
@@ -456,12 +455,12 @@ impl PodCapacityPolicy {
 		let max_adaptive = self.maximum.adaptive_storage.unwrap_or(true);
 		if effective.adaptive_storage && !max_adaptive {
 			return Err(crate::Error::Invalid(format!(
-				"Task Pod adaptive_storage for {scope} cannot be enabled when Deployment disables it"
+				"Execution Pod adaptive_storage for {scope} cannot be enabled when Deployment disables it"
 			)));
 		}
 		if !effective.adaptive_storage && min_adaptive {
 			return Err(crate::Error::Invalid(format!(
-				"Task Pod adaptive_storage for {scope} cannot be disabled when Deployment requires it"
+				"Execution Pod adaptive_storage for {scope} cannot be disabled when Deployment requires it"
 			)));
 		}
 		Ok(())
@@ -471,7 +470,7 @@ impl PodCapacityPolicy {
 	/// capacity that stays the Pod's ceiling (#1503 decision 7).
 	fn check_reservation(
 		scope: &str,
-		reservation: TaskPodReservation,
+		reservation: PodReservation,
 		capacity: PodCapacity,
 	) -> crate::Result<()> {
 		for (name, floor, start, ceiling) in [
@@ -490,7 +489,7 @@ impl PodCapacityPolicy {
 		] {
 			if floor == 0 || floor > start || start > ceiling {
 				return Err(crate::Error::Invalid(format!(
-					"Task Pod reservation {name} for {scope} is floor {floor}, start {start}, capacity {ceiling}; expected 1 <= floor <= start <= capacity"
+					"Execution Pod reservation {name} for {scope} is floor {floor}, start {start}, capacity {ceiling}; expected 1 <= floor <= start <= capacity"
 				)));
 			}
 		}
@@ -527,19 +526,19 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn task_pod_settings_report_each_source_and_fit_an_eight_gib_space() {
+	fn execution_pod_settings_report_each_source_and_fit_an_eight_gib_space() {
 		let mut policy = PodCapacityPolicy::default();
 		let defaults = policy.describe(&PodCapacityOverride::default());
 		assert_eq!(defaults.capacity, PodCapacity::default());
 		assert_eq!(defaults.storage_source, PodCapacitySource::BuiltIn);
 
 		policy.defaults.storage_bytes = Some(8 << 30);
-		let tenant = PodCapacityOverride {
+		let workspace = PodCapacityOverride {
 			cpu_millis: Some(750),
 			..Default::default()
 		};
-		let size = policy.describe(&tenant);
-		assert_eq!(size.cpu_source, PodCapacitySource::Tenant);
+		let size = policy.describe(&workspace);
+		assert_eq!(size.cpu_source, PodCapacitySource::Workspace);
 		assert_eq!(size.memory_source, PodCapacitySource::BuiltIn);
 		assert_eq!(size.storage_source, PodCapacitySource::Deployment);
 		let empty = PodCapacity {
@@ -554,23 +553,27 @@ mod tests {
 			cpu_millis: Some(1500),
 			..Default::default()
 		};
-		assert!(policy.check_override("tenant", &tenant).is_ok());
-		let error = policy.check_override("tenant", &invalid).unwrap_err();
-		assert!(error.to_string().contains("cpu_millis for tenant is 1500"));
+		assert!(policy.check_override("workspace", &workspace).is_ok());
+		let error = policy.check_override("workspace", &invalid).unwrap_err();
+		assert!(
+			error
+				.to_string()
+				.contains("cpu_millis for workspace is 1500")
+		);
 	}
 
 	#[test]
 	fn existing_small_ceiling_can_inherit_reservations_and_respects_configured_bounds() {
 		let mut policy = PodCapacityPolicy::default();
-		let tenant = PodCapacityOverride {
+		let workspace = PodCapacityOverride {
 			cpu_millis: Some(50),
 			memory_bytes: Some(128 << 20),
 			..Default::default()
 		};
-		policy.check_override("tenant", &tenant).unwrap();
+		policy.check_override("workspace", &workspace).unwrap();
 		assert_eq!(
-			policy.describe(&tenant).reservation,
-			TaskPodReservation {
+			policy.describe(&workspace).reservation,
+			PodReservation {
 				start_cpu_millis: 50,
 				floor_cpu_millis: 50,
 				start_memory_bytes: 128 << 20,
@@ -581,7 +584,7 @@ mod tests {
 		policy.validate().unwrap();
 		assert!(
 			policy
-				.check_override("tenant", &tenant)
+				.check_override("workspace", &workspace)
 				.unwrap_err()
 				.to_string()
 				.contains("start_cpu_millis")
@@ -589,10 +592,10 @@ mod tests {
 	}
 
 	#[test]
-	fn task_pod_reservation_resolves_built_in_then_deployment_then_tenant() {
+	fn execution_pod_reservation_resolves_built_in_then_deployment_then_workspace() {
 		let policy = PodCapacityPolicy::default();
 		let built_in = policy.describe(&PodCapacityOverride::default());
-		assert_eq!(built_in.reservation, TaskPodReservation::default());
+		assert_eq!(built_in.reservation, PodReservation::default());
 		assert_eq!(built_in.reservation_source, PodCapacitySource::BuiltIn);
 		assert_eq!(
 			serde_json::to_value(built_in.reservation).unwrap(),
@@ -615,29 +618,32 @@ mod tests {
 			PodCapacitySource::Deployment
 		);
 
-		let tenant = PodCapacityOverride {
+		let workspace = PodCapacityOverride {
 			start_cpu_millis: Some(500),
 			floor_cpu_millis: Some(200),
 			..Default::default()
 		};
-		let from_tenant = deployment.describe(&tenant);
-		assert_eq!(from_tenant.reservation.start_cpu_millis, 500);
-		assert_eq!(from_tenant.reservation.floor_cpu_millis, 200);
-		// The Tenant set no memory value, so the Deployment's survives.
-		assert_eq!(from_tenant.reservation.start_memory_bytes, 768 << 20);
-		assert_eq!(from_tenant.reservation_source, PodCapacitySource::Tenant);
+		let from_workspace = deployment.describe(&workspace);
+		assert_eq!(from_workspace.reservation.start_cpu_millis, 500);
+		assert_eq!(from_workspace.reservation.floor_cpu_millis, 200);
+		// The Workspace set no memory value, so the Deployment's survives.
+		assert_eq!(from_workspace.reservation.start_memory_bytes, 768 << 20);
+		assert_eq!(
+			from_workspace.reservation_source,
+			PodCapacitySource::Workspace
+		);
 	}
 
 	#[test]
-	fn task_pod_reservation_must_fit_between_its_floor_and_the_capacity() {
+	fn execution_pod_reservation_must_fit_between_its_floor_and_the_capacity() {
 		let policy = PodCapacityPolicy::default();
 		let inverted = PodCapacityOverride {
 			start_cpu_millis: Some(100),
 			floor_cpu_millis: Some(200),
 			..Default::default()
 		};
-		let error = policy.check_override("tenant", &inverted).unwrap_err();
-		assert!(error.to_string().contains("reservation CPU for tenant"));
+		let error = policy.check_override("workspace", &inverted).unwrap_err();
+		assert!(error.to_string().contains("reservation CPU for workspace"));
 		assert!(
 			error
 				.to_string()
@@ -649,15 +655,19 @@ mod tests {
 			..Default::default()
 		};
 		let error = policy
-			.check_override("tenant", &above_capacity)
+			.check_override("workspace", &above_capacity)
 			.unwrap_err();
-		assert!(error.to_string().contains("reservation memory for tenant"));
+		assert!(
+			error
+				.to_string()
+				.contains("reservation memory for workspace")
+		);
 
 		let zero_floor = PodCapacityOverride {
 			floor_cpu_millis: Some(0),
 			..Default::default()
 		};
-		assert!(policy.check_override("tenant", &zero_floor).is_err());
+		assert!(policy.check_override("workspace", &zero_floor).is_err());
 
 		let fits = PodCapacityOverride {
 			start_cpu_millis: Some(400),
@@ -666,11 +676,11 @@ mod tests {
 			floor_memory_bytes: Some(256 << 20),
 			..Default::default()
 		};
-		assert!(policy.check_override("tenant", &fits).is_ok());
+		assert!(policy.check_override("workspace", &fits).is_ok());
 	}
 
 	#[test]
-	fn adaptive_storage_resolves_built_in_then_deployment_then_tenant() {
+	fn adaptive_storage_resolves_built_in_then_deployment_then_workspace() {
 		let policy = PodCapacityPolicy::default();
 		let built_in = policy.describe(&PodCapacityOverride::default());
 		assert_eq!(built_in.capacity.storage_bytes, 20 << 30);
@@ -709,24 +719,27 @@ mod tests {
 			PodCapacitySource::Deployment
 		);
 
-		let tenant = PodCapacityOverride {
+		let workspace = PodCapacityOverride {
 			start_storage_bytes: Some(3 << 30),
 			adaptive_storage: Some(true),
 			..Default::default()
 		};
-		deployment.check_override("tenant", &tenant).unwrap();
-		let from_tenant = deployment.describe(&tenant);
-		assert_eq!(from_tenant.start_storage_bytes, 3 << 30);
-		assert_eq!(from_tenant.floor_storage_bytes, 2 << 30);
-		assert!(from_tenant.adaptive_storage);
-		assert_eq!(from_tenant.start_storage_source, PodCapacitySource::Tenant);
+		deployment.check_override("workspace", &workspace).unwrap();
+		let from_workspace = deployment.describe(&workspace);
+		assert_eq!(from_workspace.start_storage_bytes, 3 << 30);
+		assert_eq!(from_workspace.floor_storage_bytes, 2 << 30);
+		assert!(from_workspace.adaptive_storage);
 		assert_eq!(
-			from_tenant.floor_storage_source,
+			from_workspace.start_storage_source,
+			PodCapacitySource::Workspace
+		);
+		assert_eq!(
+			from_workspace.floor_storage_source,
 			PodCapacitySource::Deployment
 		);
 		assert_eq!(
-			from_tenant.adaptive_storage_source,
-			PodCapacitySource::Tenant
+			from_workspace.adaptive_storage_source,
+			PodCapacitySource::Workspace
 		);
 	}
 
@@ -737,7 +750,7 @@ mod tests {
 			storage_bytes: Some(512 << 20),
 			..Default::default()
 		};
-		policy.check_override("tenant", &small_ceiling).unwrap();
+		policy.check_override("workspace", &small_ceiling).unwrap();
 		let effective_small = policy.describe(&small_ceiling);
 		assert_eq!(effective_small.capacity.storage_bytes, 512 << 20);
 		assert_eq!(effective_small.start_storage_bytes, 512 << 20);
@@ -758,10 +771,10 @@ mod tests {
 		};
 		assert!(
 			policy
-				.check_override("tenant", &inverted)
+				.check_override("workspace", &inverted)
 				.unwrap_err()
 				.to_string()
-				.contains("storage reservation for tenant")
+				.contains("storage reservation for workspace")
 		);
 
 		let above_ceiling = PodCapacityOverride {
@@ -769,15 +782,15 @@ mod tests {
 			start_storage_bytes: Some(5 << 30),
 			..Default::default()
 		};
-		assert!(policy.check_override("tenant", &above_ceiling).is_err());
+		assert!(policy.check_override("workspace", &above_ceiling).is_err());
 
 		let zero_floor = PodCapacityOverride {
 			floor_storage_bytes: Some(0),
 			..Default::default()
 		};
-		assert!(policy.check_override("tenant", &zero_floor).is_err());
+		assert!(policy.check_override("workspace", &zero_floor).is_err());
 
-		// Deployment disabling adaptive storage disallows Tenant enable.
+		// Deployment disabling adaptive storage disallows Workspace enable.
 		policy.maximum.adaptive_storage = Some(false);
 		policy.validate().unwrap();
 		let defaults = policy.describe(&PodCapacityOverride::default());
@@ -786,22 +799,24 @@ mod tests {
 			defaults.adaptive_storage_source,
 			PodCapacitySource::Deployment
 		);
-		let enable_tenant = PodCapacityOverride {
+		let enable_workspace = PodCapacityOverride {
 			adaptive_storage: Some(true),
 			..Default::default()
 		};
 		assert!(
 			policy
-				.check_override("tenant", &enable_tenant)
+				.check_override("workspace", &enable_workspace)
 				.unwrap_err()
 				.to_string()
 				.contains("adaptive_storage")
 		);
-		let disable_tenant = PodCapacityOverride {
+		let disable_workspace = PodCapacityOverride {
 			adaptive_storage: Some(false),
 			..Default::default()
 		};
-		policy.check_override("tenant", &disable_tenant).unwrap();
+		policy
+			.check_override("workspace", &disable_workspace)
+			.unwrap();
 
 		// Deployment bounds reject contradictory defaults or bounds.
 		let mut contradicting_default = PodCapacityPolicy::default();
@@ -819,7 +834,7 @@ mod tests {
 		required_adaptive.validate().unwrap();
 		assert!(
 			required_adaptive
-				.check_override("tenant", &disable_tenant)
+				.check_override("workspace", &disable_workspace)
 				.unwrap_err()
 				.to_string()
 				.contains("cannot be disabled")
@@ -830,7 +845,7 @@ mod tests {
 		min_floor.validate().unwrap();
 		assert!(
 			min_floor
-				.check_override("tenant", &small_ceiling)
+				.check_override("workspace", &small_ceiling)
 				.unwrap_err()
 				.to_string()
 				.contains("start_storage_bytes")

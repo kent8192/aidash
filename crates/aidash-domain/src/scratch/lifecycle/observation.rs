@@ -1,7 +1,8 @@
 //! What the Runner saw, reported to the server (#1731).
 //!
-//! A Runner observation never decides a transition. The server's reducer
-//! (`lifecycle::next`) reads it together with the stored state and decides.
+//! Pod reports carry an incarnation. Run-specific reports also carry the lease that
+//! requested the operation.
+use crate::task::RunAuthority;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
@@ -19,20 +20,6 @@ pub enum PodEndReason {
 	Oom,
 	/// Kubernetes evicted the Pod.
 	Evicted,
-}
-
-/// Which checkpoint a snapshot belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(tag = "of", content = "id", rename_all = "snake_case")]
-pub enum CheckpointKey {
-	/// Captured at the end of a Stint.
-	Stint(Uuid),
-	/// Captured on demand: for a child Task or Stint rebase (#1735), or for the
-	/// Fold of a completing Task, then named after its Completion Message (#2710).
-	Copy(Uuid),
-	/// Captured from the last Pod of a Task generation once it takes no more
-	/// commands, before the Pod and its volume may go (ADR 0278).
-	Final(NonZeroU64),
 }
 
 /// A Kubernetes object that carries Aidash labels but no server row.
@@ -60,11 +47,12 @@ pub enum ObservationKind {
 	PodGone { uid: String, reason: PodEndReason },
 	/// The node guard proved that this incarnation's sandbox stopped.
 	TerminationConfirmed { uid: String },
-	/// The Task Layer's volume claim no longer exists.
+	/// The Scratch Space's volume claim no longer exists.
 	VolumeGone { claim_uid: Option<String> },
-	/// A snapshot of the Task Layer reached the blob store.
+	/// A snapshot of the Scratch Space reached the blob store.
 	SnapshotUploaded {
-		checkpoint: CheckpointKey,
+		checkpoint: Uuid,
+		through_step: u64,
 		digest: String,
 		bytes: u64,
 	},
@@ -73,8 +61,8 @@ pub enum ObservationKind {
 	/// A node is gone; every sandbox on it counts as stopped. The reducer
 	/// matches `node` against the node a Pod recorded.
 	///
-	/// The Runner names the Node and the incarnation that went away: `uid`
-	/// alone when the Node object was deleted or replaced, so every boot of
+	/// The Runner names the Kubernetes node and the incarnation that went away: `uid`
+	/// alone when the node object was deleted or replaced, so every boot of
 	/// it ended, and `boot_id` too when only that boot ended. The server
 	/// resolves these to the recorded nodes they prove stopped and never to
 	/// a later boot. A report without them is about a bare node name.
@@ -116,17 +104,14 @@ impl ObservationKind {
 	}
 }
 
-/// One report from the Runner. It names the Pod incarnation and Task
-/// generation it is about; the reducer drops reports about older ones.
+/// One report from the Runner about a Pod incarnation and Run lease.
 /// The ids come from the object's labels; a node or orphan report has none.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observation {
 	/// The Execution Pod row.
 	pub pod_id: Option<Uuid>,
-	/// The Task Layer.
-	pub task_layer_id: Option<Uuid>,
+	pub authority: Option<RunAuthority>,
 	pub pod_generation: Option<NonZeroU64>,
-	pub task_generation: Option<NonZeroU64>,
 	pub observed_at: DateTime<Utc>,
 	#[serde(flatten)]
 	pub kind: ObservationKind,
@@ -147,58 +132,6 @@ pub fn orphan_deadline(orphan: OrphanKind, first_seen: DateTime<Utc>) -> DateTim
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[test]
-	fn every_kind_has_a_listed_code_and_round_trips() {
-		let id = Uuid::nil();
-		let kinds = [
-			ObservationKind::PodStarted {
-				uid: "u".into(),
-				node: "n".into(),
-				ready: true,
-				claim_uid: "c".into(),
-			},
-			ObservationKind::PodGone {
-				uid: "u".into(),
-				reason: PodEndReason::Oom,
-			},
-			ObservationKind::TerminationConfirmed { uid: "u".into() },
-			ObservationKind::VolumeGone { claim_uid: None },
-			ObservationKind::SnapshotUploaded {
-				checkpoint: CheckpointKey::Stint(id),
-				digest: "d".into(),
-				bytes: 1,
-			},
-			ObservationKind::VolumeResized { bytes: 1 },
-			ObservationKind::NodeGone {
-				node: "n".into(),
-				uid: Some("u".into()),
-				boot_id: None,
-			},
-			ObservationKind::OrphanObserved {
-				orphan: OrphanKind::Volume,
-				name: "x".into(),
-			},
-		];
-		assert_eq!(kinds.len(), OBSERVATION_KINDS.len());
-		for kind in kinds {
-			assert!(OBSERVATION_KINDS.contains(&kind.code()));
-			let observation = Observation {
-				pod_id: Some(id),
-				task_layer_id: None,
-				pod_generation: NonZeroU64::new(3),
-				task_generation: None,
-				observed_at: DateTime::UNIX_EPOCH,
-				kind,
-			};
-			let json = serde_json::to_value(&observation).unwrap();
-			assert_eq!(json["kind"], observation.kind.code());
-			assert_eq!(
-				serde_json::from_value::<Observation>(json).unwrap(),
-				observation
-			);
-		}
-	}
 
 	/// The fixture the Runner's tests also read: the shared wire contract.
 	#[test]

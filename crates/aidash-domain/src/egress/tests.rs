@@ -89,7 +89,6 @@ fn scratch_scope_host_allowlist_respects_dns_label_boundaries() {
 	let hosts = AllowedHosts {
 		hosts: vec!["registry.npmjs.org".into(), "*.example.com".into()],
 		allow_all: false,
-		home_ceiling: None,
 	};
 	for host in ["REGISTRY.NPMJS.ORG", "a.example.com", "a.b.example.com"] {
 		assert!(hosts.permits(host, false), "{host}");
@@ -100,46 +99,101 @@ fn scratch_scope_host_allowlist_respects_dns_label_boundaries() {
 	let all = AllowedHosts {
 		hosts: vec![],
 		allow_all: true,
-		home_ceiling: None,
 	};
 	assert!(!all.permits("other.example", false));
 	assert!(all.permits("other.example", true));
 }
 
 #[test]
-fn a_remote_runs_hosts_must_pass_both_the_space_and_the_homes_request() {
-	use crate::federation::tool_lists::HostPattern;
-	let pattern = |text: &str| HostPattern::new(text).unwrap();
-	let both = |hosts: &[&str], allow_all: bool, ceiling: Option<Vec<HostPattern>>| AllowedHosts {
-		hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
-		allow_all,
-		home_ceiling: ceiling,
+fn official_package_hosts_are_reachable_by_default_without_opening_other_hosts() {
+	let hosts = AllowedHosts::default();
+	for host in [
+		"registry.npmjs.org",
+		"PYPI.ORG",
+		"static.crates.io",
+		"proxy.golang.org",
+		"ghcr.io",
+	] {
+		assert!(hosts.permits(host, false), "{host}");
+	}
+	for host in [
+		"pypi.org.example",
+		"private.example",
+		"unknown.github.com",
+		"localhost",
+	] {
+		assert!(!hosts.permits(host, true), "{host}");
+	}
+}
+
+#[test]
+fn takeover_or_revocation_stops_open_streams_without_resetting_the_run_budget() {
+	use crate::task::{AgentRef, GoalText, NewTask, RunKind, Task};
+	use chrono::Duration;
+	use uuid::Uuid;
+
+	let now = DateTime::<Utc>::UNIX_EPOCH;
+	let (task, _) = Task::start(
+		NewTask {
+			id: Uuid::from_u128(1).into(),
+			workspace_id: Uuid::from_u128(2).into(),
+			requester: Uuid::from_u128(3).into(),
+			title: "Fetch data".into(),
+			goal: GoalText::parse("Read an existing record").unwrap(),
+			limits: Default::default(),
+			duty_event_id: None,
+		},
+		now,
+	)
+	.unwrap();
+	let mut run = TaskRun::ready(
+		Uuid::from_u128(4).into(),
+		&task,
+		RunKind::Participant,
+		AgentRef {
+			agent_id: "reader".into(),
+			agent_version: "1.0.0".into(),
+		},
+		now,
+	);
+	assert!(EgressGrant::issue(&run, &run.authority(), now).is_err());
+	let lease = Duration::minutes(1);
+	let first = run.acquire("first", lease, now).unwrap();
+	let grant = EgressGrant::issue(&run, &first, now).unwrap();
+	let mut connection = ConnectionScope {
+		workspace_id: task.workspace_id,
+		connection_id: Uuid::from_u128(5).into(),
+		destinations: BTreeSet::from(["api.example".into()]),
+		operations: BTreeSet::from(["read".into()]),
+		revoked_at: None,
 	};
-	let space = both(
-		&["registry.npmjs.org", "*.example.com"],
-		false,
-		Some(vec![pattern("registry.npmjs.org"), pattern("api.*.com")]),
-	);
-	// In the Space and named by the Home.
-	assert!(space.permits("registry.npmjs.org", false));
-	// Named by the Home but not in the Space.
-	assert!(!space.permits("api.other.com", false));
-	// In the Space but not named by the Home.
-	assert!(!space.permits("a.example.com", false));
-	// In both through a pattern on each side.
-	let wide = both(
-		&["*.example.com"],
-		false,
-		Some(vec![pattern("*.example.com")]),
-	);
-	assert!(wide.permits("a.example.com", false));
-	// A Space open to every host is still cut down to the Home's hosts.
-	let open = both(&[], true, Some(vec![pattern("pypi.org")]));
-	assert!(open.permits("pypi.org", true));
-	assert!(!open.permits("other.example", true));
-	// A Home that names no host leaves nothing reachable, and no Home leaves the Space alone.
-	assert!(!both(&["pypi.org"], false, Some(Vec::new())).permits("pypi.org", false));
-	assert!(both(&["pypi.org"], false, None).permits("pypi.org", false));
+	let call = ExactCall::new(
+		connection.connection_id,
+		"api.example",
+		"read",
+		"items/1",
+		&json!({}),
+	)
+	.unwrap();
+	let scope = grant
+		.admit_transfer(&run, &first, &connection, &call, now)
+		.unwrap();
+	let now = now + lease;
+	assert!(grant.admit(&run, &first, now).is_err());
+	let next = run.acquire("next", lease, now).unwrap();
+	assert!(grant.admit(&run, &next, now).is_err());
+	assert!(grant.admit(&run, &first, now).is_err());
+	let mut renewed = EgressGrant::issue(&run, &next, now).unwrap();
+	let transfer =
+		|connection: &ConnectionScope| renewed.admit_transfer(&run, &next, connection, &call, now);
+	assert_eq!(transfer(&connection).unwrap(), scope);
+	connection.workspace_id = Uuid::from_u128(6).into();
+	assert!(transfer(&connection).is_err());
+	connection.workspace_id = task.workspace_id;
+	connection.revoked_at = Some(now);
+	assert!(transfer(&connection).is_err());
+	renewed.revoked_at = Some(now);
+	assert!(renewed.admit(&run, &next, now).is_err());
 }
 
 #[test]

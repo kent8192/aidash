@@ -115,7 +115,26 @@ fn a_large_set_lists_each_document_on_one_line() {
 		)
 	);
 	assert!(lines[1].as_str().unwrap().contains("Notes.pdf | 10 pages"));
-	assert!(value["instruction"].as_str().unwrap().contains("file_read"));
+	let example = value["instruction"]
+		.as_str()
+		.unwrap()
+		.split_once("file_read ")
+		.unwrap()
+		.1
+		.split_whitespace()
+		.next()
+		.unwrap()
+		.replace("<file_id>", &listed[0].file_id().to_string());
+	let read: crate::capabilities::files::FileRead = serde_json::from_str(&example).unwrap();
+	assert_eq!(read.file_id, listed[0].file_id());
+	assert_eq!(
+		read.scope,
+		crate::capabilities::operations::FileScope::ReferenceDocuments
+	);
+	assert_eq!(
+		read.representation,
+		crate::capabilities::files::Representation::Text
+	);
 	// The same set renders the same bytes on every step.
 	assert_eq!(
 		render(&listed, &budget).unwrap().to_string(),

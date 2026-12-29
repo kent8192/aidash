@@ -2,8 +2,24 @@ use super::*;
 use rstest::rstest;
 
 const REDIRECT: &str = "http://127.0.0.1:43123/auth/callback";
-const OWNER: Uuid = Uuid::from_u128(0xa);
-const OTHER: Uuid = Uuid::from_u128(0xb);
+const OWNER: IdentityId = IdentityId::new(Uuid::from_u128(0xa));
+const OTHER: IdentityId = IdentityId::new(Uuid::from_u128(0xb));
+
+fn workspace(kind: WorkspaceKind) -> Workspace {
+	Workspace::new(
+		WorkspaceId::new(Uuid::from_u128(0xc)),
+		kind,
+		OWNER,
+		crate::workspace::WorkspaceSlug::parse("home").unwrap(),
+		"Home",
+		Utc::now(),
+	)
+	.unwrap()
+}
+
+fn scope() -> Scope {
+	Scope::of(&workspace(WorkspaceKind::Personal), OWNER).unwrap()
+}
 
 #[test]
 fn unavailable_reasons_read_as_guidance_and_keep_their_codes() {
@@ -34,9 +50,8 @@ fn connection(state: State) -> PlanConnection {
 	let now = Utc::now();
 	PlanConnection {
 		id: Uuid::now_v7(),
-		tenant: "brave-otter-k3m9q2xa".into(),
-		subject: "alice".into(),
-		identity_id: OWNER,
+		workspace_id: scope().workspace_id(),
+		owner_identity_id: OWNER,
 		provider: Provider::Chatgpt,
 		client_id: "oaiapp_fixture".into(),
 		account: "user-fixture".into(),
@@ -270,24 +285,27 @@ fn only_active_connections_with_live_refresh_tokens_serve_calls() {
 	let now = Utc::now();
 	let active = connection(State::Active);
 	assert_eq!(
-		active.require_usable(now).unwrap(),
+		active.require_usable(scope(), now).unwrap(),
 		"aidash-store/plan-connections/fixture/versions/1"
 	);
 	let mut idle = connection(State::Active);
 	idle.refresh_expires_at = now - Duration::seconds(1);
-	assert_eq!(idle.require_usable(now), Err(Failure::NeedsReconnection));
+	assert_eq!(
+		idle.require_usable(scope(), now),
+		Err(Failure::NeedsReconnection)
+	);
 	let mut unpinned = connection(State::Active);
 	unpinned.pinned_version = None;
 	assert_eq!(
-		unpinned.require_usable(now),
+		unpinned.require_usable(scope(), now),
 		Err(Failure::NeedsReconnection)
 	);
 	assert_eq!(
-		connection(State::NeedsReconnection).require_usable(now),
+		connection(State::NeedsReconnection).require_usable(scope(), now),
 		Err(Failure::NeedsReconnection)
 	);
 	assert_eq!(
-		connection(State::Ineligible).require_usable(now),
+		connection(State::Ineligible).require_usable(scope(), now),
 		Err(Failure::Ineligible)
 	);
 }
@@ -328,50 +346,37 @@ fn revisions_detect_stale_writers() {
 	assert!(value.check_revision(0).is_err());
 }
 
-fn mapped(id: Uuid, disabled: bool) -> MappedIdentity {
-	MappedIdentity { id, disabled }
-}
-
-/// A connection serves only while the identity that connected it is the one
-/// active identity mapped to its subject (#315).
+/// A plan never pays for a Shared Workspace, not even for its Owner's own Runs there, and never for
+/// anybody but the person who connected it (ADR 0282).
 #[test]
-fn connections_serve_only_the_identity_that_connected_them() {
-	let value = connection(State::Active);
-	assert!(value.serves(&[mapped(OWNER, false)]));
-	// A disabled identity mapped alongside it changes nothing.
-	assert!(value.serves(&[mapped(OWNER, false), mapped(OTHER, true)]));
-	// Identity Disablement pauses the connection.
-	assert!(!value.serves(&[mapped(OWNER, true)]));
-	// A shared subject has no sole identity.
-	assert!(!value.serves(&[mapped(OWNER, false), mapped(OTHER, false)]));
-	// Another identity restored while the owner is disabled is the only
-	// active one, but never inherits the owner's plan.
-	assert!(!value.serves(&[mapped(OWNER, true), mapped(OTHER, false)]));
-	assert!(!value.serves(&[]));
+fn a_plan_serves_only_its_owners_personal_workspace() {
 	assert_eq!(
-		sole_identity(&[mapped(OWNER, true), mapped(OTHER, false)]),
-		Some(OTHER)
+		Scope::of(&workspace(WorkspaceKind::Shared), OWNER),
+		Err(Failure::PersonalWorkspaceOnly)
 	);
-	assert_eq!(sole_identity(&[mapped(OWNER, true)]), None);
+	assert_eq!(
+		Scope::of(&workspace(WorkspaceKind::Personal), OTHER),
+		Err(Failure::PersonalWorkspaceOnly)
+	);
+
+	// A row of another Workspace gives nothing to this scope.
+	let mut elsewhere = connection(State::Active);
+	elsewhere.workspace_id = WorkspaceId::new(Uuid::from_u128(0xd));
+	assert_eq!(
+		elsewhere.require_usable(scope(), Utc::now()),
+		Err(Failure::NotConnected)
+	);
 }
 
 #[test]
-fn a_disabled_owner_still_holds_its_mapping() {
-	let value = connection(State::Active);
-	assert!(value.owner_mapped(&[mapped(OWNER, true)]));
-	assert!(!value.owner_mapped(&[mapped(OTHER, false)]));
-	assert!(!value.owner_mapped(&[]));
-}
-
-#[test]
-fn pins_hold_only_the_identity_they_were_admitted_for() {
+fn pins_hold_only_the_account_they_were_admitted_for() {
 	let mut value = connection(State::Active);
 	let pin = value.pin();
-	assert!(value.holds(pin));
-	// A reconnection by another identity keeps the connection's id, but not
-	// the pins admitted before it.
-	value.identity_id = OTHER;
-	assert!(!value.holds(pin));
-	assert!(value.holds(value.pin()));
-	assert!(!connection(State::Active).holds(pin));
+	assert!(value.holds(&pin));
+	// A reconnection to another ChatGPT account keeps the connection's id, but not the pins
+	// admitted before it.
+	value.account = "another-user".into();
+	assert!(!value.holds(&pin));
+	assert!(value.holds(&value.pin()));
+	assert!(!connection(State::Active).holds(&pin));
 }

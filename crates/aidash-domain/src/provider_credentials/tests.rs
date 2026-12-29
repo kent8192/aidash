@@ -17,7 +17,7 @@ fn model_ids_match_capability_bounds_and_catalog_paths() {
 #[case("https://openrouter.ai/api/v1/", "openrouter", false)]
 #[case("https://attacker.test/api/v1", "openrouter", false)]
 #[case("https://openrouter.ai/api/v1", "other", false)]
-fn tenant_source_is_closed_to_the_catalog_entry(
+fn a_credentialed_source_is_closed_to_the_catalog_entry(
 	#[case] endpoint: &str,
 	#[case] provider: &str,
 	#[case] valid: bool,
@@ -36,7 +36,7 @@ fn catalog_id_rejects_record_ids_and_unknown_providers() {
 	assert!(validate_source("http://localhost:8000/v1", "openrouter", None).is_ok());
 }
 #[test]
-fn model_and_embedding_configurations_reject_environment_keys() {
+fn model_configurations_reject_environment_keys() {
 	// ADR 0006: no model-provider configuration can name an environment key.
 	let model = serde_json::json!({
 		"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1",
@@ -46,11 +46,6 @@ fn model_and_embedding_configurations_reject_environment_keys() {
 	let mut keyless = model;
 	keyless.as_object_mut().unwrap().remove("credential_env");
 	assert!(serde_json::from_value::<crate::model::ModelConfig>(keyless).is_ok());
-	let embedding = serde_json::json!({
-		"provider":"openai","endpoint":"http://localhost:8000/v1","credential_env":null,
-		"model":"fixture","model_version":"1","dimensions":3
-	});
-	assert!(serde_json::from_value::<crate::semantic::EmbeddingConfig>(embedding).is_err());
 }
 
 #[test]

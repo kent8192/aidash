@@ -1,57 +1,48 @@
-//! External monotone fences prevent a canonical snapshot from reviving withdrawn content.
-use super::{Bank, Unit};
+//! A record outside the database of what each note had become, so that restoring an older copy of
+//! the database cannot bring back what was edited away, deleted or withdrawn.
+use super::{Note, SourceItem};
+use crate::ids::{NoteId, WorkspaceId};
+use crate::registry::digest;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-pub mod history;
-
+/// How far one note had come. It holds no text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fence {
-	pub bank: Bank,
+	pub workspace_id: WorkspaceId,
 	pub revision: i64,
 	pub deleted: bool,
 	pub digest: String,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ledger {
 	pub format: u32,
+	/// The Deployment whose database it guards.
 	pub home: String,
+	/// Which life of that database.
 	pub epoch: Uuid,
+	/// Set while a restored database is compared with it.
 	pub restoring: bool,
-	pub units: BTreeMap<Uuid, Fence>,
-	/// Indexed by globally unique source ID. A restored database must reproduce
-	/// the complete ordered prefix, including the exact grant or subject.
-	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-	pub withdrawals: BTreeMap<Uuid, Vec<super::documents::SourceRevocationKind>>,
+	pub notes: BTreeMap<NoteId, Fence>,
+	/// Shared items that were deleted or withdrawn. None of them becomes available again.
+	pub withdrawn: BTreeSet<SourceItem>,
 }
 
-pub fn digest(unit: &Unit) -> Result<String> {
-	// Canonical writes truncate timestamps to PostgreSQL's microsecond precision
-	// before its input parser can round them. Hash the same canonical values.
-	let mut content = unit.content.clone();
-	let learned_at = chrono::DateTime::from_timestamp_micros(unit.learned_at.timestamp_micros())
-		.ok_or_else(|| Error::Invalid("invalid learning timestamp".into()))?;
-	if let Some(range) = content.occurred.as_mut() {
-		range.start = chrono::DateTime::from_timestamp_micros(range.start.timestamp_micros())
-			.ok_or_else(|| Error::Invalid("invalid occurrence timestamp".into()))?;
-		range.end = chrono::DateTime::from_timestamp_micros(range.end.timestamp_micros())
-			.ok_or_else(|| Error::Invalid("invalid occurrence timestamp".into()))?;
-	}
-	Ok(crate::semantic::indexing::content_digest(
-		&serde_json::to_string(&(
-			&unit.bank,
-			unit.revision,
-			unit.deleted,
-			unit.stale,
-			learned_at,
-			&content,
-		))?,
-	))
+fn digest_of(note: &Note) -> Result<String> {
+	Ok(digest(&serde_json::to_value((
+		note.workspace_id,
+		note.revision,
+		note.deleted_at.is_some(),
+		note.source,
+		&note.content,
+	))?))
 }
+
 impl Ledger {
 	pub fn new(home: String) -> Self {
 		Self {
@@ -59,131 +50,75 @@ impl Ledger {
 			home,
 			epoch: Uuid::new_v4(),
 			restoring: false,
-			units: BTreeMap::new(),
-			withdrawals: BTreeMap::new(),
+			notes: BTreeMap::new(),
+			withdrawn: BTreeSet::new(),
 		}
 	}
+
 	pub fn validate(&self, home: &str) -> Result<()> {
-		use super::documents::SourceRevocationKind;
-		let invalid_withdrawal = self.withdrawals.iter().any(|(id, log)| {
-			id.is_nil()
-				|| log.iter().any(|kind| match kind {
-					SourceRevocationKind::Unshare { grant_id } => grant_id.is_nil(),
-					SourceRevocationKind::AccessLoss { subject } => subject.is_empty(),
-					SourceRevocationKind::Deletion | SourceRevocationKind::Erasure => false,
-				})
-		});
-		if self.format != 1
-			|| self.home != home
-			|| self.epoch.is_nil()
-			|| invalid_withdrawal
-			|| self.units.iter().any(|(id, fence)| {
-				id.is_nil()
-					|| crate::nodes::deployment_of(&fence.bank.home) != home
-					|| fence.bank.validate().is_err()
-					|| fence.revision < 1
-					|| fence.digest.is_empty()
-			}) {
-			return Err(Error::Invalid(
+		let is_valid = self.format == 1
+			&& self.home == home
+			&& !self.epoch.is_nil()
+			&& self
+				.notes
+				.values()
+				.all(|fence| fence.revision >= 1 && !fence.digest.is_empty());
+		if is_valid {
+			Ok(())
+		} else {
+			Err(Error::Invalid(
 				"invalid external memory recovery ledger".into(),
-			));
+			))
 		}
-		Ok(())
 	}
-	/// Persist before the database write. Uncertain or rolled-back writes may
-	/// conservatively withhold a restore; a snapshot may never lower this floor.
-	pub fn observe(&mut self, unit: &Unit) -> Result<()> {
-		if crate::nodes::deployment_of(&unit.bank.home) != self.home
-			|| unit.id.is_nil()
-			|| unit.revision < 1
-		{
-			return Err(Error::Invalid(
-				"invalid memory recovery identity or revision".into(),
-			));
+
+	/// Record a note before the database write. If that write fails, a later restore may hold the
+	/// note back; a copy can never lower what is recorded here.
+	pub fn observe(&mut self, note: &Note) -> Result<()> {
+		if note.revision < 1 {
+			return Err(Error::Invalid("a note's revision starts at 1".into()));
 		}
-		unit.bank.validate()?;
-		if let Some(previous) = self.units.get(&unit.id)
-			&& (previous.bank != unit.bank
-				|| previous.revision > unit.revision
-				|| (previous.deleted && !unit.deleted)
-				|| (previous.revision == unit.revision
-					&& unit.visible()
-					&& previous.digest != digest(unit)?))
+		let fence = Fence {
+			workspace_id: note.workspace_id,
+			revision: note.revision,
+			deleted: note.deleted_at.is_some(),
+			digest: digest_of(note)?,
+		};
+		if let Some(previous) = self.notes.get(&note.id)
+			&& (previous.workspace_id != fence.workspace_id
+				|| previous.revision > fence.revision
+				|| (previous.deleted && !fence.deleted)
+				|| (previous.revision == fence.revision && previous.digest != fence.digest))
 		{
 			return Err(Error::Conflict(
-				"external memory revision or deletion fence changed".into(),
+				"the external record holds a newer revision or a deletion of this note".into(),
 			));
 		}
-		self.units.insert(
-			unit.id,
-			Fence {
-				bank: unit.bank.clone(),
-				revision: unit.revision,
-				deleted: unit.deleted,
-				digest: digest(unit)?,
-			},
-		);
+		self.notes.insert(note.id, fence);
 		Ok(())
 	}
-	/// Unknown identities are not authorized by an archive, even if its body is
-	/// otherwise valid. The independently retained ledger must know every unit.
-	pub fn current(&self, unit: &Unit) -> Result<bool> {
-		Ok(!unit.deleted && self.matches(unit)?)
+
+	pub fn withdraw(&mut self, source: SourceItem) {
+		self.withdrawn.insert(source);
 	}
-	/// Negative identities are checked too, without making them readable facts.
-	pub fn matches(&self, unit: &Unit) -> Result<bool> {
-		self.validate(crate::nodes::deployment_of(&unit.bank.home))?;
-		Ok(self.units.get(&unit.id).is_some_and(|fence| {
-			fence.bank == unit.bank
-				&& fence.revision == unit.revision
-				&& fence.deleted == unit.deleted
-				&& digest(unit).is_ok_and(|value| value == fence.digest)
+
+	/// Whether a restored note may be read. One this record does not know may not: a copy of the
+	/// database does not vouch for itself.
+	pub fn current(&self, note: &Note) -> Result<bool> {
+		let is_withdrawn = note
+			.source
+			.is_some_and(|source| self.withdrawn.contains(&source));
+		Ok(note.deleted_at.is_none() && !is_withdrawn && self.matches(note)?)
+	}
+
+	/// Whether a restored row is the newest one, a deleted one included.
+	pub fn matches(&self, note: &Note) -> Result<bool> {
+		let digest = digest_of(note)?;
+		Ok(self.notes.get(&note.id).is_some_and(|fence| {
+			fence.workspace_id == note.workspace_id
+				&& fence.revision == note.revision
+				&& fence.deleted == note.deleted_at.is_some()
+				&& fence.digest == digest
 		}))
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::memory::documents::SourceRevocationKind;
-
-	#[test]
-	fn validate_rejects_malformed_source_withdrawals() {
-		let mut ledger = Ledger::new("home".into());
-		let source = Uuid::new_v4();
-		ledger.withdrawals.insert(
-			source,
-			vec![
-				SourceRevocationKind::Unshare {
-					grant_id: Uuid::new_v4(),
-				},
-				SourceRevocationKind::AccessLoss {
-					subject: "bob".into(),
-				},
-				SourceRevocationKind::Deletion,
-				SourceRevocationKind::Erasure,
-			],
-		);
-		assert!(ledger.validate("home").is_ok());
-
-		for (id, kind) in [
-			(Uuid::nil(), SourceRevocationKind::Deletion),
-			(
-				source,
-				SourceRevocationKind::Unshare {
-					grant_id: Uuid::nil(),
-				},
-			),
-			(
-				source,
-				SourceRevocationKind::AccessLoss {
-					subject: String::new(),
-				},
-			),
-		] {
-			let mut bad = Ledger::new("home".into());
-			bad.withdrawals.insert(id, vec![kind]);
-			assert!(bad.validate("home").is_err());
-		}
 	}
 }

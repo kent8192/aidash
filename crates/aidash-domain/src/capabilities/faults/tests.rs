@@ -22,22 +22,12 @@ fn words() -> String {
 
 #[rstest]
 #[case(
-	PodFault::ReferenceUnavailable { path: "a.md".into() },
-	FaultKind::NotFound, "reference_unavailable", "reference unavailable: a.md",
-	"The Reference record behind this file can no longer be used.", FAILS
-)]
-#[case(
 	PodFault::FileUnavailable,
 	FaultKind::NotFound,
 	"file_unavailable",
 	"file unavailable",
 	"No file this call can read has that file_id.",
 	FAILS
-)]
-#[case(
-	PodFault::RetiredFileTool { name: "file_write".into() },
-	FaultKind::NotFound, "retired_tool", "retired file tool: file_write",
-	"This file tool is retired.", FAILS
 )]
 #[case(
 	PodFault::BindingChanged,
@@ -97,30 +87,9 @@ fn words() -> String {
 	FAILS
 )]
 #[case(
-	PodFault::NoScratchTree { name: "file_read".into() },
-	FaultKind::Invalid, "no_scratch_tree", "file_read reads no Scratch Space tree",
-	"This tool reads no Scratch Space tree.", FAILS
-)]
-#[case(
-	PodFault::AttachmentSelectorNotAlone,
+	PodFault::FileNotModelInput { media_type: "application/json".into() },
 	FaultKind::Invalid,
-	"attachment_selector_not_alone",
-	"provide only the attachment_id selector",
-	"A call with attachment_id takes no file_id, scope, path or drive.",
-	FAILS
-)]
-#[case(
-	PodFault::AttachmentNeedsPageImage,
-	FaultKind::Invalid,
-	"attachment_needs_page_image",
-	"use page_image to open an attachment by location",
-	"A file named by attachment_id opens only with representation page_image.",
-	FAILS
-)]
-#[case(
-	PodFault::AttachmentNotModelInput { media_type: "application/json".into() },
-	FaultKind::Invalid,
-	"attachment_not_model_input",
+	"file_not_model_input",
 	"this model cannot read application/json through any current route",
 	"The model of this Run does not take a file of this type as input. The file's type is quoted.",
 	FAILS
@@ -140,17 +109,23 @@ fn words() -> String {
 	"A stored file did not answer within 30 s, so no results were returned.", MAY
 )]
 #[case(
-	PodFault::SearchStalled { source: SearchSource::ReferenceFile, seconds: 30 },
+	PodFault::SearchStalled { source: SearchSource::WorkspaceFile, seconds: 30 },
 	FaultKind::Invalid, "search_stalled",
-	"SEARCH_STALLED: a Reference file did not answer within 30 s; retry",
+	"SEARCH_STALLED: a Workspace file did not answer within 30 s; retry",
+	"A stored file did not answer within 30 s, so no results were returned.", MAY
+)]
+#[case(
+	PodFault::SearchStalled { source: SearchSource::Artifact, seconds: 30 },
+	FaultKind::Invalid, "search_stalled",
+	"SEARCH_STALLED: an Artifact did not answer within 30 s; retry",
 	"A stored file did not answer within 30 s, so no results were returned.", MAY
 )]
 #[case(
 	PodFault::UnsupportedSearchScope,
 	FaultKind::Invalid,
 	"unsupported_search_scope",
-	"Unsupported search scope. Use scratch, references or reference_documents. For example, {\"scope\":\"scratch\",\"mode\":\"path\",\"query\":\"\"}.",
-	"file_search takes the scopes scratch, references, reference_documents and drive.",
+	"Unsupported search scope. Use scratch, reference_documents, workspace_files or artifacts. For example, {\"scope\":\"scratch\",\"mode\":\"path\",\"query\":\"\"}.",
+	"file_search takes the scopes scratch, reference_documents, workspace_files and artifacts.",
 	FAILS
 )]
 #[case(
@@ -186,19 +161,19 @@ fn words() -> String {
 	FAILS
 )]
 #[case(
-	PodFault::PageImageFromOtherSource,
+	PodFault::PageImageOfOtherType,
 	FaultKind::Invalid,
 	"page_image_unsupported",
-	"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Reference files",
-	"No page image is drawn from this file. PDF, DOCX, PPTX and XLSX Reference files have them.",
+	"PAGE_IMAGE_UNSUPPORTED: page images are drawn from PDF, DOCX, PPTX and XLSX files",
+	"No page image is drawn from this file. PDF, DOCX, PPTX and XLSX files have them.",
 	FAILS
 )]
 #[case(
 	PodFault::ScratchPageImage,
 	FaultKind::Invalid,
 	"page_image_unsupported",
-	"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Thread Attachments, Drive Files, Reference files and Reference Documents",
-	"A Scratch Space file has no page images. Thread Attachments, Drive Files, Reference files and Reference Documents have them.",
+	"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Reference Documents, Workspace files and Artifacts",
+	"A Scratch Space file has no page images. Reference Documents, Workspace files and Artifacts have them.",
 	FAILS
 )]
 #[case(
@@ -316,14 +291,6 @@ fn words() -> String {
 	FAILS
 )]
 #[case(
-	PodFault::MessageFileIndex,
-	FaultKind::Invalid,
-	"message_file_index",
-	"message file index out of range",
-	"The message names no attached file at that position.",
-	FAILS
-)]
-#[case(
 	PodFault::RunNotActive,
 	FaultKind::Conflict,
 	"run_not_active",
@@ -332,17 +299,17 @@ fn words() -> String {
 	FAILS
 )]
 #[case(
-	PodFault::PlacementContextChanged { what: "the wipe generation".into() },
+	PodFault::PlacementContextChanged { what: "the execution generation".into() },
 	FaultKind::Conflict, "scratch_context_changed",
-	"SCRATCH_CONTEXT_CHANGED: the wipe generation changed while the Task Pod was placed. Call the tool again.",
-	"The Run's placement changed while the Task Pod was placed.", MAY
+	"SCRATCH_CONTEXT_CHANGED: the execution generation changed while the Execution Pod was placed. Call the tool again.",
+	"The Run's placement changed while the Execution Pod was placed.", MAY
 )]
 #[case(
 	PodFault::SpaceChangedBeforePlacement,
 	FaultKind::Conflict,
 	"scratch_context_changed",
-	"SCRATCH_CONTEXT_CHANGED: the Run's Scratch Space or its wipe generation changed before the Task Pod was placed. Call the tool again.",
-	"The Run's Scratch Space or its wipe generation changed before the Task Pod was placed.",
+	"SCRATCH_CONTEXT_CHANGED: the Run's Scratch Space was replaced before the Execution Pod was placed. Call the tool again.",
+	"The Run's Scratch Space was replaced before the Execution Pod was placed.",
 	MAY
 )]
 #[case(
@@ -367,43 +334,11 @@ fn words() -> String {
 	FAILS
 )]
 #[case(
-	PodFault::CopyWouldDisclose,
-	FaultKind::Conflict,
-	"copy_would_disclose",
-	"copy_would_disclose",
-	"The attachment was not copied because some Scratch Space readers may lack access to it. In a Thread read, kind=attachment and representation=metadata select only the metadata for the given id.",
-	FAILS
-)]
-#[case(
-	PodFault::AttachmentIdInvalid,
-	FaultKind::Invalid,
-	"invalid_attachment_id",
-	"invalid attachment id",
-	"id is not an attachment UUID.",
-	FAILS
-)]
-#[case(
-	PodFault::AttachmentCopyKeyNotUuid,
+	PodFault::ImportKeyNotUuid,
 	FaultKind::Invalid,
 	"invalid_idempotency_key",
 	"Invalid idempotency_key: use a UUID and keep it for retries of this copy. Example format: 2f402ea2-6d6f-487b-a135-6b1fec5398b0.",
 	"idempotency_key is not a UUID. A UUID looks like 2f402ea2-6d6f-487b-a135-6b1fec5398b0, and one key identifies one copy across its retries.",
-	FAILS
-)]
-#[case(
-	PodFault::AttachmentFilenameMissing,
-	FaultKind::Invalid,
-	"attachment_filename_missing",
-	"attachment filename is required",
-	"The attachment has no filename, and the call gives no path.",
-	FAILS
-)]
-#[case(
-	PodFault::CopyOutsideTaskLayer { directory: "threads/t/".into() },
-	FaultKind::Invalid,
-	"copy_outside_task_layer",
-	"Import team files below the receiving Task Layer's Thread directory.",
-	"A team file is copied only below the receiving Task Layer's Thread directory, which is quoted. path is outside it.",
 	FAILS
 )]
 #[case(
@@ -415,11 +350,11 @@ fn words() -> String {
 	FAILS
 )]
 #[case(
-	PodFault::AttachmentDigestMismatch { actual: "a".into(), expected: "b".into() },
+	PodFault::DigestMismatch { actual: "a".into(), expected: "b".into() },
 	FaultKind::Invalid,
-	"attachment_digest_mismatch",
-	"ATTACHMENT_DIGEST_MISMATCH: the attachment is a, not b",
-	"The attachment's SHA-256 digest differs from expected_sha256, so it was not copied.",
+	"digest_mismatch",
+	"DIGEST_MISMATCH: the file is a, not b",
+	"The file's SHA-256 digest differs from expected_sha256, so it was not copied.",
 	FAILS
 )]
 #[case(
@@ -455,19 +390,19 @@ fn words() -> String {
 	FAILS
 )]
 #[case(
-	PodFault::TaskPodPlacementChanged,
+	PodFault::PodPlacementChanged,
 	FaultKind::Invalid,
-	"task_pod_placement_changed",
-	"TASK_POD_PLACEMENT_CHANGED: the Task Pod was replaced while this call was sent, and the call did not run. Send the same call again.",
-	"The Task Pod was replaced while this call was sent, and the call did not run.",
+	"pod_placement_changed",
+	"POD_PLACEMENT_CHANGED: the Execution Pod was replaced while this call was sent, and the call did not run. Send the same call again.",
+	"The Execution Pod was replaced while this call was sent, and the call did not run.",
 	MAY
 )]
 #[case(
-	PodFault::TaskPodStopped,
+	PodFault::PodStopped,
 	FaultKind::Invalid,
-	"task_pod_stopped",
-	"TASK_POD_UNAVAILABLE: the Task Pod stopped before the read. Send a new read to use its current placement.",
-	"The Task Pod stopped before the read, so nothing was read.",
+	"pod_stopped",
+	"POD_UNAVAILABLE: the Execution Pod stopped before the read. Send a new read to use its current placement.",
+	"The Execution Pod stopped before the read, so nothing was read.",
 	MAY
 )]
 #[case(
@@ -555,11 +490,11 @@ fn words() -> String {
 	"limit is between 1 and 100.", FAILS
 )]
 #[case(
-	PodFault::TaskCapacityExhausted,
+	PodFault::PodCapacityExhausted,
 	FaultKind::Conflict,
-	"task_capacity_exhausted",
-	"TASK_CAPACITY_EXHAUSTED",
-	"No room for this Task's Pod became free within the Deployment's limit, so the command did not run.",
+	"pod_capacity_exhausted",
+	"POD_CAPACITY_EXHAUSTED",
+	"No room for this Run's Execution Pod became free within the Deployment's limit, so the command did not run.",
 	MAY
 )]
 #[case(
@@ -569,22 +504,6 @@ fn words() -> String {
 	"SCRATCH_SPACE_UNAVAILABLE",
 	"The Run's Scratch Space cannot run commands now, or the Run's authority was revoked. The command did not run.",
 	UNKNOWN
-)]
-#[case(
-	PodFault::SpaceBaseStagingStalled,
-	FaultKind::Conflict,
-	"space_base_staging_stalled",
-	"SPACE_BASE_STAGING_STALLED",
-	"The Space Base did not reach the Runner, so the command did not run.",
-	MAY
-)]
-#[case(
-	PodFault::ExecutionPathRemoved,
-	FaultKind::Conflict,
-	"execution_path_removed",
-	"EXECUTION_PATH_REMOVED",
-	"The way this command was run no longer exists in this Deployment.",
-	FAILS
 )]
 #[case(
 	PodFault::PodAdmissionFailed { words: words() }, FaultKind::Conflict, "admission_failed",
@@ -646,37 +565,6 @@ fn words() -> String {
 	FAILS
 )]
 #[case(
-	PodFault::CapabilityLoadedThisResponse { alias: "shell".into() },
-	FaultKind::Invalid, "capability_not_loaded_yet",
-	"capability shell was loaded in this response; call it after the next model request",
-	"The capability shell was loaded in this response; it can be called after the next model request.",
-	MAY
-)]
-#[case(
-	PodFault::CapabilityLoadedThisResponse { alias: "not a name".into() },
-	FaultKind::Invalid, "capability_not_loaded_yet",
-	"capability not a name was loaded in this response; call it after the next model request",
-	"The capability was loaded in this response; it can be called after the next model request.",
-	MAY
-)]
-#[case(
-	PodFault::CapabilityNotLoaded { alias: "shell".into() },
-	FaultKind::Invalid, "capability_not_loaded",
-	"capability shell is not loaded; use capability_load",
-	"The capability shell is not loaded.", MAY
-)]
-#[case(
-	PodFault::CapabilityNotLoaded { alias: "not a name".into() },
-	FaultKind::Invalid, "capability_not_loaded",
-	"capability not a name is not loaded; use capability_load",
-	"The capability is not loaded.", MAY
-)]
-#[case(
-	PodFault::CapabilityRequestRefused { words: words() },
-	FaultKind::Invalid, "capability_request_refused", "words",
-	"The capability request was not accepted. The reason is quoted.", FAILS
-)]
-#[case(
 	PodFault::AccessRefused { words: words() }, FaultKind::Forbidden, "access_refused", "words",
 	"The Run does not have the authority this call needs.", FAILS
 )]
@@ -717,7 +605,11 @@ fn a_fault_keeps_its_code_and_words(
 }
 
 #[rstest]
-#[case(Moved::TenantPolicy, "the Tenant policy", "The Tenant policy")]
+#[case(
+	Moved::WorkspaceAccess,
+	"what the Workspace allows",
+	"What the Workspace allows"
+)]
 #[case(
 	Moved::ExecutionPod,
 	"the Run's Execution Pod",
@@ -733,7 +625,6 @@ fn a_fault_keeps_its_code_and_words(
 	"the Execution Pod credential",
 	"The Execution Pod credential"
 )]
-#[case(Moved::WorkingArea, "the Working Area", "The Working Area")]
 fn a_moved_context_names_what_moved(
 	#[case] moved: Moved,
 	#[case] subject: &str,
@@ -772,30 +663,31 @@ fn a_moved_context_names_what_moved(
 #[case("file_read", "No content was returned. Submit the read again.")]
 fn a_moved_context_keeps_the_advice_people_read(#[case] tool: &str, #[case] advice: &str) {
 	let fault = PodFault::ScratchContextChanged {
-		moved: Moved::WorkingArea,
+		moved: Moved::WorkspaceAccess,
 		tool: tool.into(),
 	};
 	assert_eq!(
 		fault.to_string(),
-		format!("SCRATCH_CONTEXT_CHANGED: the Working Area changed while {tool} ran. {advice}")
+		format!(
+			"SCRATCH_CONTEXT_CHANGED: what the Workspace allows changed while {tool} ran. {advice}"
+		)
 	);
 }
 
 #[rstest]
 #[case(PodFault::InputUnreadable { words: words() }, QuoteAuthor::InputDecoder, "words")]
-#[case(PodFault::AttachmentNotModelInput { media_type: words() }, QuoteAuthor::Node, "words")]
+#[case(PodFault::FileNotModelInput { media_type: words() }, QuoteAuthor::Records, "words")]
 #[case(PodFault::PodAdmissionFailed { words: words() }, QuoteAuthor::Service, "words")]
 #[case(PodFault::SessionReset { words: words() }, QuoteAuthor::Service, "words")]
-#[case(PodFault::ScratchAccessDenied { check: words() }, QuoteAuthor::Node, "words")]
-#[case(PodFault::DuplicatePatchPath { path: "a.md".into() }, QuoteAuthor::Node, "a.md")]
-#[case(PodFault::PatchDeleteOnlyRequired { path: "a.md".into() }, QuoteAuthor::Node, "a.md")]
+#[case(PodFault::ScratchAccessDenied { check: words() }, QuoteAuthor::Records, "words")]
+#[case(PodFault::DuplicatePatchPath { path: "a.md".into() }, QuoteAuthor::Records, "a.md")]
+#[case(PodFault::PatchDeleteOnlyRequired { path: "a.md".into() }, QuoteAuthor::Records, "a.md")]
 #[case(PodFault::BrowserRequestInvalid { words: words() }, QuoteAuthor::Service, "words")]
-#[case(PodFault::CapabilityRequestRefused { words: words() }, QuoteAuthor::Node, "words")]
-#[case(PodFault::AccessRefused { words: words() }, QuoteAuthor::Node, "words")]
-#[case(PodFault::NotFoundElsewhere { words: words() }, QuoteAuthor::Node, "words")]
-#[case(PodFault::ConflictElsewhere { words: words() }, QuoteAuthor::Node, "words")]
-#[case(PodFault::InvalidElsewhere { words: words() }, QuoteAuthor::Node, "words")]
-#[case(PodFault::Unclassified { words: words() }, QuoteAuthor::Node, "words")]
+#[case(PodFault::AccessRefused { words: words() }, QuoteAuthor::Records, "words")]
+#[case(PodFault::NotFoundElsewhere { words: words() }, QuoteAuthor::Records, "words")]
+#[case(PodFault::ConflictElsewhere { words: words() }, QuoteAuthor::Records, "words")]
+#[case(PodFault::InvalidElsewhere { words: words() }, QuoteAuthor::Records, "words")]
+#[case(PodFault::Unclassified { words: words() }, QuoteAuthor::Records, "words")]
 fn run_time_words_of_a_fault_are_quoted(
 	#[case] fault: PodFault,
 	#[case] author: QuoteAuthor,
@@ -875,7 +767,7 @@ fn run_time_words_of_a_fault_are_quoted(
 	FaultKind::Invalid,
 	MAY,
 	false,
-	"The Task Pod is at its process limit. A command that starts fewer processes at once fits it."
+	"The Execution Pod is at its process limit. A command that starts fewer processes at once fits it."
 )]
 #[case(
 	RunnerAnswer::PythonUnavailable,
@@ -1054,7 +946,7 @@ fn every_runner_answer_is_found_by_its_own_code() {
 	EndStatus::Uncertain,
 	UNKNOWN,
 	"POD_INTERRUPTED",
-	"The Task Pod was replaced while the command was in flight, so its effects are unknown."
+	"The Execution Pod was replaced while the command was in flight, so its effects are unknown."
 )]
 #[case(
 	PodEnd::CommandCancelled,
@@ -1192,11 +1084,9 @@ fn a_raised_fault_is_a_typed_refusal_that_survives_storage() {
 #[case("PYTHON_RESULT_INVALID", "python_result_invalid")]
 #[case("RUN_NOT_ACTIVE", "run_not_active")]
 #[case("CAPABILITIES_DISABLED", "capabilities_disabled")]
-#[case("TASK_CAPACITY_EXHAUSTED", "task_capacity_exhausted")]
-#[case("TASK_POD_PLACEMENT_CHANGED", "task_pod_placement_changed")]
+#[case("POD_CAPACITY_EXHAUSTED", "pod_capacity_exhausted")]
+#[case("POD_PLACEMENT_CHANGED", "pod_placement_changed")]
 #[case("SCRATCH_SPACE_UNAVAILABLE", "scratch_space_unavailable")]
-#[case("SPACE_BASE_STAGING_STALLED", "space_base_staging_stalled")]
-#[case("EXECUTION_PATH_REMOVED", "execution_path_removed")]
 #[case("SCRATCH_ACCESS_DENIED", "scratch_access_denied")]
 #[case("FORBIDDEN", "access_refused")]
 #[case("NOT_FOUND", "not_found")]
@@ -1220,7 +1110,7 @@ fn a_stored_code_reads_as_its_cause(#[case] stored: &str, #[case] code: &str) {
 #[case::running(json!({"status": "running"}), false)]
 fn a_receipt_without_an_error_is_done(#[case] receipt: Value, #[case] replay_safe: bool) {
 	// Act
-	let result = result_of("shell", receipt.clone(), replay_safe);
+	let result = result_of(BuiltinTool::Shell, receipt.clone(), replay_safe);
 
 	// Assert
 	assert_eq!(result, AgentResult::Done { data: receipt });
@@ -1229,8 +1119,8 @@ fn a_receipt_without_an_error_is_done(#[case] receipt: Value, #[case] replay_saf
 #[rstest]
 #[case::nothing_ran(
 	json!({"status": "failed", "effects_may_have_occurred": false,
-		"error": {"code": "TASK_CAPACITY_EXHAUSTED", "message": "full"}}),
-	false, AgentStatus::Rejected, "task_capacity_exhausted"
+		"error": {"code": "POD_CAPACITY_EXHAUSTED", "message": "full"}}),
+	false, AgentStatus::Rejected, "pod_capacity_exhausted"
 )]
 #[case::it_ran(
 	json!({"status": "failed", "effects_may_have_occurred": true,
@@ -1275,7 +1165,7 @@ fn a_receipt_with_an_error_states_whether_anything_ran(
 	#[case] code: &str,
 ) {
 	// Act
-	let result = result_of("shell_poll", receipt, replay_safe);
+	let result = result_of(BuiltinTool::ShellPoll, receipt, replay_safe);
 
 	// Assert
 	assert_eq!(result.status(), status);
@@ -1294,7 +1184,7 @@ fn a_receipt_keeps_its_output_as_a_quote_of_the_tool() {
 	});
 
 	// Act
-	let result = result_of("code_interpreter", receipt, false);
+	let result = result_of(BuiltinTool::CodeInterpreter, receipt, false);
 
 	// Assert
 	let quotes = quoted(result.explanation().expect("an error result"));
@@ -1313,16 +1203,16 @@ fn a_named_refusal_in_a_receipt_wins_over_its_error() {
 	let receipt = json!({
 		"status": "refused",
 		"error": {"code": "CONFLICT", "message": "other words"},
-		"refusal": PodFault::CopyWouldDisclose.refusal(),
+		"refusal": PodFault::FileUnavailable.refusal(),
 	});
 
 	// Act
-	let result = result_of("file_read", receipt, true);
+	let result = result_of(BuiltinTool::FileRead, receipt, true);
 
 	// Assert
 	assert_eq!(result.status(), AgentStatus::Rejected);
 	let error = result.explanation().expect("an error result");
-	assert_eq!(error.code().as_str(), "copy_would_disclose");
+	assert_eq!(error.code().as_str(), "file_unavailable");
 }
 
 #[rstest]
@@ -1342,45 +1232,52 @@ fn a_patch_that_did_not_succeed_after_it_was_sent_leaves_files_in_doubt(
 }
 
 #[rstest]
-#[case("shell", true)]
-#[case("shell_poll", true)]
-#[case("shell_cancel", true)]
-#[case("code_interpreter", true)]
-#[case("python_poll", true)]
-#[case("python_cancel", true)]
-#[case("process_list", true)]
-#[case("process_log", true)]
-#[case("process_stop", true)]
-#[case("file_read", true)]
-#[case("file_search", true)]
-#[case("apply_patch", true)]
-#[case("live_preview_start", true)]
-#[case("live_preview_stop", true)]
-#[case("browser_navigate", true)]
-#[case("memory_search", false)]
-#[case("team_send", false)]
-fn only_receipts_of_this_family_are_read_here(#[case] name: &str, #[case] covered: bool) {
-	assert_eq!(covers(name), covered);
+#[case(BuiltinTool::Shell)]
+#[case(BuiltinTool::ShellPoll)]
+#[case(BuiltinTool::ShellCancel)]
+#[case(BuiltinTool::CodeInterpreter)]
+#[case(BuiltinTool::PythonPoll)]
+#[case(BuiltinTool::PythonCancel)]
+#[case(BuiltinTool::ProcessList)]
+#[case(BuiltinTool::ProcessLog)]
+#[case(BuiltinTool::ProcessStop)]
+#[case(BuiltinTool::FileRead)]
+#[case(BuiltinTool::FileSearch)]
+#[case(BuiltinTool::FileImport)]
+#[case(BuiltinTool::ApplyPatch)]
+#[case(BuiltinTool::LivePreviewStart)]
+#[case(BuiltinTool::LivePreviewStop)]
+fn a_pod_receipt_reports_the_runs_lost_authority(#[case] tool: BuiltinTool) {
+	let receipt = json!({
+		"status": "refused",
+		"error": {"code": "RUN_NOT_ACTIVE", "message": "ended"}
+	});
+	assert!(covers(tool));
+	let result = result_of(tool, receipt, false);
+	assert_eq!(result.status(), AgentStatus::Rejected);
+	assert_eq!(
+		result.explanation().unwrap().code().as_str(),
+		"run_not_active"
+	);
 }
 
-/// A tool of this family that `covers` does not name would have its receipts read without its own cases.
-/// `attachment_copy` is not here: the shared builtin adapter reads its refusals. The tools of
-/// `core.scratch@1` are retired and are only ever refused.
 #[test]
-fn every_tool_of_this_family_has_its_receipts_read_here() {
-	let family = [
-		"core.files@1",
-		"core.sandbox@1",
-		"core.processes@1",
-		"core.preview@1",
-		crate::browser::PROVIDER,
-	];
-	for name in crate::tool::ALL_BUILTINS.iter().copied() {
-		let ours = crate::tool::providers::core_provider(name)
-			.is_some_and(|provider| family.contains(&provider));
-		if ours && name != "attachment_copy" {
-			assert!(covers(name), "{name}");
-		}
+fn only_forwarded_browser_calls_take_browser_receipts() {
+	for name in crate::browser::FORWARDED_TOOLS {
+		let tool = BuiltinTool::parse(name).unwrap();
+		assert!(covers(tool), "{name}");
+		let result = result_of(tool, json!({"isError": true}), false);
+		assert_eq!(
+			result.explanation().unwrap().code().as_str(),
+			"browser_tool_error"
+		);
+	}
+	for tool in [
+		BuiltinTool::BrowserHandover,
+		BuiltinTool::MemoryLookup,
+		BuiltinTool::MessagePost,
+	] {
+		assert!(!covers(tool), "{tool}");
 	}
 }
 
@@ -1389,18 +1286,15 @@ fn every_tool_of_this_family_has_its_receipts_read_here() {
 #[case(RunnerAnswer::NotBackground.code(), &["process_list"])]
 #[case(PodFault::ProcessUnavailable { id: "p1".into() }.explain().code(), &["process_list"])]
 #[case(RunnerAnswer::CommandConflict.code(), &["shell_poll"])]
-#[case(PodFault::RetiredFileTool { name: words() }.explain().code(), &["shell", "apply_patch"])]
 #[case(RunnerAnswer::ScratchDiskFull.code(), &["shell"])]
 #[case(PodEnd::PatchDiskFull { words: words() }.explain().code(), &["shell"])]
 #[case(RunnerAnswer::PythonUnavailable.code(), &["shell"])]
-#[case(PodFault::AttachmentNeedsPageImage.explain().code(), &["attachment_copy"])]
 #[case(
-	PodFault::AttachmentNotModelInput { media_type: words() }.explain().code(),
-	&["attachment_copy"]
+	PodFault::FileNotModelInput { media_type: words() }.explain().code(),
+	&["file_import"]
 )]
-#[case(PodFault::CopyWouldDisclose.explain().code(), &[])]
 #[case(RunnerAnswer::InvalidPath.code(), &[])]
 fn a_way_forward_is_offered_by_operation(#[case] code: AgentCode, #[case] operations: &[&str]) {
-	let names: Vec<_> = ways(code, None).iter().map(|tool| tool.name()).collect();
+	let names: Vec<_> = ways(code).iter().map(|tool| tool.name()).collect();
 	assert_eq!(names, operations);
 }

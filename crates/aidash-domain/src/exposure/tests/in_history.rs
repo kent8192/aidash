@@ -87,13 +87,13 @@ fn journal_intrinsics_append_once_after_offload_without_rebasing() {
 
 #[test]
 fn mandatory_coordination_tool_changes_rebase_the_head() {
-	let mut work_return = Capability {
+	let mut candidate_submit = Capability {
 		mandatory: true,
-		..capability("work_return", CapabilityKind::Tool, 600)
+		..capability("candidate_submit", CapabilityKind::Tool, 600)
 	};
 	let mut catalog = vec![
 		eager("base", 100),
-		work_return.clone(),
+		candidate_submit.clone(),
 		capability("search", CapabilityKind::Tool, 200),
 	];
 	let mut state = started(&catalog);
@@ -102,38 +102,35 @@ fn mandatory_coordination_tool_changes_rebase_the_head() {
 	assert!(!first.rebased && first.entry.is_some());
 	assert_eq!(state.head_generation, 0);
 
-	// Topology Migration changes work_return's projected schema digest (e.g., adds request_id).
-	work_return.digest = "sha256:work_return_v2".into();
-	catalog[1] = work_return;
+	// A changed tool schema replaces the definition in the head.
+	candidate_submit.digest = "sha256:candidate_submit_v2".into();
+	catalog[1] = candidate_submit;
 	let changed = state.advance(&catalog);
 	assert!(changed.rebased && changed.entry.is_none());
 	assert_eq!(state.head_generation, 1);
 	assert!(state.appended.is_empty());
 	assert!(state.head_view().unwrap().tools.contains("search"));
-	assert!(
-		state
-			.head_view()
-			.unwrap()
-			.exposed
-			.contains(&("work_return".into(), "sha256:work_return_v2".into()))
-	);
+	assert!(state.head_view().unwrap().exposed.contains(&(
+		"candidate_submit".into(),
+		"sha256:candidate_submit_v2".into()
+	)));
 
-	// Topology Migration adds `pass` to the Participant.
+	// Adding a mandatory tool also replaces the head.
 	catalog.push(Capability {
 		mandatory: true,
-		..capability("pass", CapabilityKind::Tool, 300)
+		..capability("retire", CapabilityKind::Tool, 300)
 	});
 	let added = state.advance(&catalog);
 	assert!(added.rebased && added.entry.is_none());
 	assert_eq!(state.head_generation, 2);
-	assert!(state.head_view().unwrap().tools.contains("pass"));
+	assert!(state.head_view().unwrap().tools.contains("retire"));
 
-	// Topology Migration removes `pass` from the Participant.
+	// Removing it leaves no stale definition in the next request.
 	catalog.pop();
 	let removed = state.advance(&catalog);
 	assert!(removed.rebased && removed.entry.is_none());
 	assert_eq!(state.head_generation, 3);
-	assert!(!state.head_view().unwrap().tools.contains("pass"));
+	assert!(!state.head_view().unwrap().tools.contains("retire"));
 }
 
 #[test]
@@ -422,9 +419,7 @@ fn repeated_loads_preserve_the_head_without_budget_rebases() {
 }
 
 #[test]
-fn eager_intrinsic_conductor_binding_does_not_rebase_unchanged_advances() {
-	// Mirrors a deferred Conductor whose `queue_wave_read` is bound explicitly Eager
-	// (mandatory = false) even though `is_intrinsic("queue_wave_read")` is true.
+fn an_eager_peer_tool_does_not_rebase_unchanged_advances() {
 	let mut catalog = vec![
 		Capability {
 			mandatory: true,
@@ -440,21 +435,21 @@ fn eager_intrinsic_conductor_binding_does_not_rebase_unchanged_advances() {
 		},
 		Capability {
 			mandatory: true,
-			..capability("thread_read", CapabilityKind::Tool, 200)
+			..capability("message_read", CapabilityKind::Tool, 200)
 		},
-		eager("queue_wave_read", 300),
-		capability("topology_apply", CapabilityKind::Tool, 400),
+		eager("message_search", 300),
+		capability("work_claim", CapabilityKind::Tool, 400),
 	];
 	let mut state = started(&catalog);
 	let initial_head = state.head.clone();
-	assert!(state.head_view().unwrap().tools.contains("queue_wave_read"));
+	assert!(state.head_view().unwrap().tools.contains("message_search"));
 
 	// Two successive unchanged advances must NOT rebase.
 	for _ in 0..2 {
 		let unchanged = state.advance(&catalog);
 		assert!(
 			!unchanged.rebased,
-			"eager queue_wave_read must not trigger rebase"
+			"eager message_search must not trigger rebase"
 		);
 		assert!(unchanged.entry.is_none());
 		assert_eq!(state.head_generation, 0);
@@ -462,7 +457,7 @@ fn eager_intrinsic_conductor_binding_does_not_rebase_unchanged_advances() {
 	}
 
 	// Changing a Mandatory tool digest causes exactly one rebase.
-	catalog[3].digest = "sha256:thread_read_v2".into();
+	catalog[3].digest = "sha256:message_read_v2".into();
 	let updated = state.advance(&catalog);
 	assert!(updated.rebased);
 	assert_eq!(state.head_generation, 1);
@@ -480,24 +475,24 @@ fn eager_intrinsic_conductor_binding_does_not_rebase_unchanged_advances() {
 	assert_eq!(journal.entry.unwrap().tools, ["journal_read"]);
 	assert_eq!(state.head_generation, 1);
 
-	// A pre-0138 HeadSnapshot still listing retired `capability_unload` rebases once, then stabilizes.
-	let mut legacy_state = state.clone();
-	legacy_state
+	// A tool that the current request no longer exposes leaves the head in one rewrite.
+	let mut stale_state = state.clone();
+	stale_state
 		.head
 		.as_mut()
 		.unwrap()
 		.tools
-		.insert("capability_unload".into());
-	let migrated = legacy_state.advance(&catalog);
+		.insert("artifact_publish".into());
+	let migrated = stale_state.advance(&catalog);
 	assert!(migrated.rebased);
 	assert!(
-		!legacy_state
+		!stale_state
 			.head_view()
 			.unwrap()
 			.tools
-			.contains("capability_unload")
+			.contains("artifact_publish")
 	);
-	assert!(!legacy_state.advance(&catalog).rebased);
+	assert!(!stale_state.advance(&catalog).rebased);
 }
 
 #[test]
@@ -508,7 +503,7 @@ fn stable_eager_lifecycle_tool_with_folded_companions_does_not_rebase_until_comp
 	let mut catalog = vec![
 		Capability {
 			mandatory: true,
-			..capability("thread_read", CapabilityKind::Tool, 200)
+			..capability("message_read", CapabilityKind::Tool, 200)
 		},
 		shell,
 	];

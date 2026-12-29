@@ -135,7 +135,7 @@ fn warning_pins_bound_child_models_and_forbid_inherited_authority() {
 			("max_completion_tokens", json!(8193)),
 			("tools", json!([{"type":"openrouter:shell"}])),
 			("inherit_functions", json!(true)),
-			("inherited_function_names", json!(["tenant_secret_read"])),
+			("inherited_function_names", json!(["workspace_secret_read"])),
 		] {
 			let mut invalid = pin.clone();
 			invalid.parameters[key] = value;

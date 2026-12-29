@@ -23,9 +23,7 @@ fn accepts_empty_text() {
 #[test]
 fn blank_texts_are_empty() {
 	let standing = StandingInstructions {
-		tenant: "  \n".into(),
-		node: String::new(),
-		duty: String::new(),
+		workspace: "  \n".into(),
 	};
 	assert!(standing.is_empty());
 }

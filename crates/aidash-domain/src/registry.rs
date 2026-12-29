@@ -1,15 +1,31 @@
-//! Portable catalog definitions and immutable installation provenance.
-use crate::entities::empty_object;
+//! Versioned Workspace definitions and immutable Marketplace installation provenance.
+use crate::ids::WorkspaceId;
+pub use rules::digest;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// File stores use bare SHA-256 hex. Canonical JSON identities include the
+/// algorithm prefix and use [`rules::valid_digest`] when the prefix is required.
+pub fn valid_digest(value: &str) -> bool {
+	value
+		.strip_prefix("sha256:")
+		.unwrap_or(value)
+		.parse::<crate::capabilities::Digest>()
+		.is_ok()
+}
+
+fn empty_object() -> Value {
+	Value::Object(Default::default())
+}
+
 pub type Localized = std::collections::BTreeMap<String, String>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "MarketplaceProjection")]
 #[serde(deny_unknown_fields)]
 pub struct Projection {
 	pub contract: u8,
-	pub tenant: String,
+	pub workspace_id: WorkspaceId,
 	pub installation: String,
 	pub revision: i64,
 }
@@ -58,6 +74,7 @@ impl Entry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct EntityRef {
 	pub id: String,
 	/// Omit to select the newest stable version usable at the admission boundary.
@@ -76,7 +93,7 @@ impl EntityRef {
 		self.version == LATEST
 	}
 
-	/// The short form used in a Topology: `id`, `id@latest`, or `id@version`.
+	/// A reference in short form: `id`, `id@latest`, or `id@version`.
 	pub fn parse_short(text: &str) -> Option<Self> {
 		let (id, version) = text.split_once('@').unwrap_or((text, LATEST));
 		(!id.is_empty() && (version == LATEST || semver::Version::parse(version).is_ok())).then(
@@ -160,13 +177,6 @@ impl SkillFile {
 	}
 }
 
-fn playbook_description_matches(value: &Value, query: &str) -> bool {
-	value
-		.get("description")
-		.and_then(Value::as_str)
-		.is_some_and(|description| description.to_lowercase().contains(query))
-}
-
 impl Search {
 	pub fn matches(&self, e: &Entry) -> bool {
 		self.kind.as_ref().is_none_or(|s| &e.kind == s)
@@ -193,7 +203,6 @@ impl Search {
 			}) && self.query.as_ref().is_none_or(|s| {
 			let s = s.to_lowercase();
 			e.id.to_lowercase().contains(&s)
-				|| (e.kind == "playbook" && playbook_description_matches(&e.config, &s))
 				|| e.name
 					.values()
 					.chain(e.description.values())
@@ -207,24 +216,15 @@ impl Search {
 /// fields, and never select the model-visible tool set.
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
-	pub memory: Option<EntityRef>,
-	pub sources: Vec<EntityRef>,
-	pub conversation_memory: bool,
-	pub semantic_memory: bool,
-	pub thread_context: bool,
-	/// Every source of optional Thread semantic context opted into
-	/// `on_unavailable: degrade` (ADR 0059).
-	pub thread_degrades: bool,
 	pub bindings: Vec<bindings::Binding>,
 	pub remove_default: Vec<String>,
 	pub model: Option<EntityRef>,
-	pub reference_embedding: Option<EntityRef>,
 	pub instructions: String,
 	/// As written in the definition; `None` or `"legacy@1"` is retired.
 	pub exposure: Option<crate::exposure::ExposurePin>,
 	/// As written in the definition; `None` renders as Native.
 	pub projection_version: Option<crate::projection::ProjectionPin>,
-	/// As written in the definition; `None` means `structured@4`.
+	/// As written in the definition; `None` means `structured@5`.
 	pub harness_contract: Option<crate::harness_contract::HarnessContractPin>,
 	/// As written in the definition; `None` means enabled (ADR 0115).
 	pub prompt_cache: Option<crate::projection::PromptCache>,
@@ -235,18 +235,12 @@ pub struct AgentConfig {
 	pub core_capabilities: crate::capabilities::CoreCapabilities,
 	pub skill_attachments: Vec<crate::capabilities::SkillAttachment>,
 	pub skill_roots: Vec<String>,
-	pub reference_attachments: Vec<crate::capabilities::ReferenceAttachment>,
-	pub knowledge_digest: Option<String>,
 	pub tools: Vec<EntityRef>,
 	/// Builtin operations admitted by the Binding snapshot.
 	pub operations: std::collections::BTreeSet<String>,
 	pub skills: Vec<EntityRef>,
 }
 impl AgentConfig {
-	/// Decode an already-stored or snapshotted Agent configuration, ignoring
-	/// only the deferred exposure byte-cap keys retired in ADR 0272 while still
-	/// validating the rest of the definition. New registrations must use strict
-	/// `serde_json::from_value::<AgentConfig>`.
 	pub fn from_stored(value: Value) -> crate::Result<Self> {
 		let input = bindings::AgentBindings::from_stored(value)?;
 		input.validate()?;
@@ -288,11 +282,8 @@ pub use contracts::*;
 
 pub mod knowledge;
 
-pub mod skill_import;
-
-pub mod workbench;
-
 pub mod bindings;
+pub mod skill_import;
 
 /// Resolve the effective Exposure policy while keeping historical pins readable.
 /// Registration, admission and dispatch reject retired or omitted exposure.
@@ -328,7 +319,7 @@ pub fn execution_contract(
 	match contract {
 		Some(HarnessContractPin::Active(contract)) => Ok(contract),
 		Some(HarnessContractPin::Retired(contract)) => Err(format!(
-			"Harness Contract {contract} has been retired. Use structured@4."
+			"Harness Contract {contract} has been retired. Use structured@5."
 		)),
 		None => Ok(crate::harness_contract::HarnessContract::from_omitted()),
 	}

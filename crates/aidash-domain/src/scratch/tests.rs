@@ -2,51 +2,6 @@ use super::*;
 use std::collections::BTreeSet;
 
 #[test]
-fn shared_pod_selection_requires_qualified_isolation_and_excludes_docker() {
-	let mut settings = ScratchSettings::default();
-	let mut legacy = serde_json::to_value(&settings).unwrap();
-	legacy.as_object_mut().unwrap().remove("shared_pod");
-	assert!(
-		!serde_json::from_value::<ScratchSettings>(legacy)
-			.unwrap()
-			.shared_pod
-	);
-	let mut ceilings = ScratchCeilings::default();
-	assert!(settings.shared_pod_refusal(&ceilings).is_none());
-	settings.shared_pod = true;
-	for (operator, docker, expected) in [
-		(
-			SharedPodRefusal::DeploymentDisabled,
-			false,
-			SharedPodRefusal::DeploymentDisabled,
-		),
-		(
-			SharedPodRefusal::IsolationUnverified,
-			false,
-			SharedPodRefusal::IsolationUnverified,
-		),
-		(
-			SharedPodRefusal::IsolationUnverified,
-			true,
-			SharedPodRefusal::DockerMode,
-		),
-	] {
-		ceilings.shared_pod_refusal = operator;
-		ceilings.docker_allowed = true;
-		settings.docker_enabled = docker;
-		let Err(Error::ScratchSettings(refusal)) =
-			settings.validate(&ceilings, &HostAllowlist::All)
-		else {
-			panic!("shared Task Pod selection must be refused");
-		};
-		assert_eq!(
-			refusal.violations,
-			vec![ScratchSettingsViolation::SharedPodUnavailable { reason: expected }]
-		);
-	}
-}
-
-#[test]
 fn daily_budgets_have_bounded_positive_values() {
 	let limits = ScratchCeilings::default();
 	let hosts = HostAllowlist::All;
@@ -79,121 +34,32 @@ fn daily_budgets_have_bounded_positive_values() {
 #[test]
 fn default_policy_starts_with_public_registries_and_allows_widening_hosts() {
 	let ceilings = ScratchCeilings::default();
-	let tenant = HostAllowlist::All;
-	let mut settings = ScratchSettings::for_policy(&ceilings, &tenant);
+	let workspace = HostAllowlist::All;
+	let mut settings = ScratchSettings::for_policy(&ceilings, &workspace);
 	assert_eq!(
 		settings.allowed_hosts,
 		HostAllowlist::Hosts(default_public_hosts())
 	);
 	settings.allowed_hosts = HostAllowlist::Hosts(BTreeSet::from(["api.x.com".into()]));
-	assert!(settings.validate(&ceilings, &tenant).is_ok());
+	assert!(settings.validate(&ceilings, &workspace).is_ok());
 	settings.allowed_hosts = HostAllowlist::All;
-	assert!(settings.validate(&ceilings, &tenant).is_ok());
+	assert!(settings.validate(&ceilings, &workspace).is_ok());
 }
 
 #[test]
-fn settings_cannot_expand_tenant_hosts_or_enable_disallowed_docker() {
+fn settings_cannot_expand_workspace_hosts_or_enable_disallowed_docker() {
 	let ceiling = ScratchCeilings::default();
-	let tenant = HostAllowlist::Hosts(BTreeSet::from(["example.com".to_owned()]));
+	let workspace = HostAllowlist::Hosts(BTreeSet::from(["example.com".to_owned()]));
 	let mut settings = ScratchSettings {
 		allowed_hosts: HostAllowlist::Hosts(BTreeSet::from(["other.com".to_owned()])),
 		..ScratchSettings::default()
 	};
-	assert!(settings.validate(&ceiling, &tenant).is_err());
-	settings.allowed_hosts = tenant.clone();
+	assert!(settings.validate(&ceiling, &workspace).is_err());
+	settings.allowed_hosts = workspace.clone();
 	settings.docker_enabled = true;
-	assert!(settings.validate(&ceiling, &tenant).is_err());
+	assert!(settings.validate(&ceiling, &workspace).is_err());
 	settings.docker_enabled = false;
-	assert!(settings.validate(&ceiling, &tenant).is_ok());
-}
-
-#[test]
-fn named_space_checks_membership_and_refuses_access_after_deletion() {
-	use chrono::{TimeZone, Utc};
-	let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-	let mut space = ScratchSpace {
-		is_default: false,
-		id: uuid::Uuid::nil(),
-		node: crate::nodes::NodeName::derived("scratch-test"),
-		name: "Example".into(),
-		creator: "alice".into(),
-		members: BTreeSet::from(["bob".into()]),
-		state: ScratchState::Active,
-		revision: 0,
-		wipe_generation: 0,
-		wipe_completed_generation: 0,
-		settings: ScratchSettings::default(),
-		created_at: now,
-		last_used_at: now,
-	};
-	assert!(space.may_use("bob"));
-	assert!(!space.may_use("eve"));
-	space.tombstone();
-	assert_eq!(space.state, ScratchState::Deleted);
-	assert!(!space.may_use("alice"));
-}
-
-#[test]
-fn a_duty_refusal_names_the_space_and_why() {
-	use chrono::{TimeZone, Utc};
-	let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-	let mut space = ScratchSpace {
-		is_default: false,
-		id: uuid::Uuid::nil(),
-		node: crate::nodes::NodeName::derived("scratch-test"),
-		name: "Reports".into(),
-		creator: "alice".into(),
-		members: BTreeSet::from(["bob".into()]),
-		state: ScratchState::Active,
-		revision: 0,
-		wipe_generation: 0,
-		wipe_completed_generation: 0,
-		settings: ScratchSettings::default(),
-		created_at: now,
-		last_used_at: now,
-	};
-	assert_eq!(space.duty_refusal("alice"), None);
-	assert_eq!(space.duty_refusal("bob"), None);
-	assert_eq!(
-		space.duty_refusal("eve").as_deref(),
-		Some("the Requester is no longer a member of the Duty's Scratch Space \"Reports\"")
-	);
-	space.state = ScratchState::Cleared;
-	assert_eq!(
-		space.duty_refusal("alice").as_deref(),
-		Some("the Duty's Scratch Space \"Reports\" was cleared and can no longer be used")
-	);
-	space.tombstone();
-	assert_eq!(
-		space.duty_refusal("alice").as_deref(),
-		Some("the Duty's Scratch Space \"Reports\" was deleted")
-	);
-}
-
-#[test]
-fn a_cleared_space_is_not_a_deleted_one() {
-	// An automatic wipe leaves the space `cleared`; only `tombstone` marks a
-	// deletion, so decision 6 refuses writing only after that (#724).
-	assert_eq!(
-		serde_json::to_value(ScratchState::Cleared).unwrap(),
-		serde_json::json!("cleared")
-	);
-	assert_eq!(
-		serde_json::to_value(ScratchState::Deleted).unwrap(),
-		serde_json::json!("deleted")
-	);
-}
-
-#[test]
-fn external_service_registry_ids_round_trip_in_settings() {
-	let mut settings = ScratchSettings::default();
-	settings.external_services.insert("weather.forecast".into());
-	let json = serde_json::to_string(&settings).unwrap();
-	let decoded: ScratchSettings = serde_json::from_str(&json).unwrap();
-	assert_eq!(
-		decoded.external_services,
-		BTreeSet::from(["weather.forecast".into()])
-	);
+	assert!(settings.validate(&ceiling, &workspace).is_ok());
 }
 
 #[test]
@@ -209,14 +75,14 @@ fn ceilings_and_operator_control_bound_settings() {
 	ceilings.all_hosts_allowed = true;
 	let restricted = HostAllowlist::Hosts(default_public_hosts());
 	let Err(Error::ScratchSettings(refusal)) = settings.validate(&ceilings, &restricted) else {
-		panic!("an all-hosts Deployment switch cannot override the Tenant's host list");
+		panic!("an all-hosts Deployment switch cannot override the Workspace's host list");
 	};
 	assert!(!refusal.all_hosts_allowed);
 	assert_eq!(
 		refusal.violations,
 		vec![ScratchSettingsViolation::AllHostsNotAllowed {
 			deployment_all_hosts_allowed: true,
-			tenant_policy_allows_all_hosts: false,
+			workspace_policy_allows_all_hosts: false,
 		}]
 	);
 	assert!(settings.validate(&ceilings, &hosts).is_ok());
@@ -357,18 +223,18 @@ fn execution_image_must_be_pinned_by_digest() {
 }
 
 #[test]
-fn tenant_defaults_never_expand_the_tenant_hosts() {
-	let tenant = HostAllowlist::Hosts(BTreeSet::from([
+fn workspace_defaults_never_expand_the_workspace_hosts() {
+	let workspace = HostAllowlist::Hosts(BTreeSet::from([
 		"pypi.org".to_owned(),
 		"internal.example".to_owned(),
 	]));
-	let settings = ScratchSettings::for_tenant(&tenant);
+	let settings = ScratchSettings::for_workspace(&workspace);
 	assert_eq!(
 		settings.allowed_hosts,
 		HostAllowlist::Hosts(BTreeSet::from(["pypi.org".to_owned()]))
 	);
 	settings
-		.validate(&ScratchCeilings::default(), &tenant)
+		.validate(&ScratchCeilings::default(), &workspace)
 		.unwrap();
 }
 
@@ -395,66 +261,4 @@ fn a_new_space_starts_at_the_default_or_a_lower_ceiling() {
 	};
 	assert!(existing.validate(&low, &hosts).is_err());
 	assert!(existing.validate_existing(&low, &hosts).is_ok());
-}
-
-#[test]
-fn fold_verification_requires_nonempty_policy_and_is_refused_on_default_space() {
-	let ceilings = ScratchCeilings::default();
-	let hosts = HostAllowlist::All;
-	let empty = FoldVerificationPolicy {
-		command: Some("   ".into()),
-		integration_criteria: None,
-	};
-	assert!(!empty.is_valid());
-	assert!(empty.normalized().is_none());
-
-	let both_valid = FoldVerificationPolicy {
-		command: Some("  cargo test  ".into()),
-		integration_criteria: Some("  Keep terminology consistent.  ".into()),
-	};
-	assert!(both_valid.is_valid());
-	assert_eq!(
-		both_valid.normalized(),
-		Some(FoldVerificationPolicy {
-			command: Some("cargo test".into()),
-			integration_criteria: Some("Keep terminology consistent.".into()),
-		})
-	);
-
-	let settings = ScratchSettings {
-		fold_verification: Some(both_valid),
-		completion_review: true,
-		..ScratchSettings::default()
-	};
-	assert!(
-		settings
-			.validate_for_space(false, &ceilings, &hosts)
-			.is_ok()
-	);
-
-	let Err(Error::ScratchSettings(refusal)) = settings.validate_for_space(true, &ceilings, &hosts)
-	else {
-		panic!("Default Scratch Space must reject fold_verification");
-	};
-	assert_eq!(
-		refusal.violations,
-		vec![ScratchSettingsViolation::FoldVerificationOnDefaultSpace]
-	);
-
-	let invalid_settings = ScratchSettings {
-		fold_verification: Some(empty),
-		..ScratchSettings::default()
-	};
-	let Err(Error::ScratchSettings(refusal)) =
-		invalid_settings.validate_for_space(false, &ceilings, &hosts)
-	else {
-		panic!("Empty fold_verification policy must be rejected");
-	};
-	assert_eq!(
-		refusal.violations,
-		vec![ScratchSettingsViolation::InvalidFoldVerification]
-	);
-
-	assert_eq!(ScratchSettings::for_node().fold_verification, None);
-	assert!(!ScratchSettings::for_node().completion_review);
 }

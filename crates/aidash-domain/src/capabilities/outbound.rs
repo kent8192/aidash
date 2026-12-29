@@ -1,14 +1,10 @@
-//! Approved HTTPS targets and durable outbound state transitions contain no I/O.
-use super::approvals::ApprovalEvent;
-use super::{
-	operations::{FileScope, MountedFile},
-	records::Record,
-};
+//! Which addresses a request from Aidash itself may reach. No I/O happens here.
 use crate::{Error, Result};
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::net::IpAddr;
-use uuid::Uuid;
+
+/// The parsed URL and its origin, when the URL is plain HTTPS and its origin is one the call may
+/// reach.
 pub fn permitted_origin(url: &str, origins: &[String]) -> Result<(url::Url, String)> {
 	let parsed = url::Url::parse(url).map_err(|_| Error::Invalid("INVALID_OUTBOUND_URL".into()))?;
 	if url.len() > 4096
@@ -28,6 +24,7 @@ pub fn permitted_origin(url: &str, origins: &[String]) -> Result<(url::Url, Stri
 	}
 	Ok((parsed, origin))
 }
+
 pub fn public_ip(ip: IpAddr) -> bool {
 	match ip {
 		IpAddr::V4(ip) => {
@@ -55,37 +52,10 @@ pub fn public_ip(ip: IpAddr) -> bool {
 		}
 	}
 }
-pub fn attempted(record: &mut Record, at: DateTime<Utc>, deadline: DateTime<Utc>) -> Result<()> {
-	record.apply_approval(ApprovalEvent::Attempt)?;
-	record.data["attempted_at"] = json!(at);
-	record.data["attempt_deadline"] = json!(deadline);
-	Ok(())
-}
-pub fn completed(
-	record: &mut Record,
-	file_id: Uuid,
-	digest: String,
-	status: u16,
-	bytes: &[u8],
-	final_url: &str,
-) -> Result<()> {
-	let entry = MountedFile {
-		file_id,
-		path: format!("outbound-{}.bin", record.id),
-		digest,
-		size: bytes.len() as u64,
-		media_type: "application/octet-stream".into(),
-		scope: FileScope::Working,
-		provenance: json!({"kind":"outbound","operation_id":record.id}),
-	};
-	record.apply_approval(ApprovalEvent::Complete)?;
-	record.data["output_file"] = json!(entry);
-	record.data["http_status"] = json!(status);
-	record.data["final_url"] = json!(final_url);
-	Ok(())
-}
+
 pub fn failure_disclosure(code: &str) -> Value {
 	json!({"error":{"code":code,"message":"Outbound execution stopped; earlier effects may have occurred.","retryable":false}})
 }
+
 #[cfg(test)]
 mod tests;

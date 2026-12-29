@@ -130,7 +130,7 @@ impl Explain for McpFailure {
 			),
 			Self::SamplingExpired => (
 				agent_code!("mcp_sampling_expired"),
-				statement!("The approval for the MCP server's sampling request expired."),
+				statement!("Nobody answered the MCP server's sampling request in time."),
 			),
 			Self::SamplingRefused => (
 				agent_code!("mcp_sampling_refused"),

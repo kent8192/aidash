@@ -57,11 +57,11 @@ pub enum RuntimeGap {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Moved {
-	TenantPolicy,
+	/// The connections, hosts or members the Workspace allows.
+	WorkspaceAccess,
 	ExecutionPod,
 	PodSettings,
 	PodCredential,
-	WorkingArea,
 }
 
 /// The stored files a search stopped answering on.
@@ -69,7 +69,8 @@ pub enum Moved {
 #[serde(rename_all = "snake_case")]
 pub enum SearchSource {
 	ReferenceDocument,
-	ReferenceFile,
+	WorkspaceFile,
+	Artifact,
 }
 
 /// The result that did not fit one search page.
@@ -175,7 +176,7 @@ impl RunnerAnswer {
 				"The Runner did not accept the command. A command runs only while the Run is active."
 			),
 			Self::PodProcessLimit => statement!(
-				"The Task Pod is at its process limit. A command that starts fewer processes at once fits it."
+				"The Execution Pod is at its process limit. A command that starts fewer processes at once fits it."
 			),
 			Self::PythonUnavailable => {
 				statement!("This Scratch Space has no interpreter for code_interpreter.")
@@ -263,14 +264,8 @@ impl RunnerAnswer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PodFault {
-	// Files, references and search.
-	ReferenceUnavailable {
-		path: String,
-	},
+	// Files and search.
 	FileUnavailable,
-	RetiredFileTool {
-		name: String,
-	},
 	BindingChanged,
 	RuntimeUnavailable {
 		gap: RuntimeGap,
@@ -280,13 +275,8 @@ pub enum PodFault {
 	},
 	IdempotencyKeyNotUuid,
 	PatchNotText,
-	NoScratchTree {
-		name: String,
-	},
-	AttachmentSelectorNotAlone,
-	AttachmentNeedsPageImage,
 	/// The model of the Run takes no file of this type as input.
-	AttachmentNotModelInput {
+	FileNotModelInput {
 		media_type: String,
 	},
 	ReferenceDocumentAsModelInput,
@@ -299,7 +289,7 @@ pub enum PodFault {
 	PageImageWithByteRange,
 	FileChanged,
 	ModelInputNeedsDigest,
-	PageImageFromOtherSource,
+	PageImageOfOtherType,
 	ScratchPageImage,
 	InvalidReadRange,
 	ReadTimeLimit,
@@ -316,7 +306,6 @@ pub enum PodFault {
 	},
 	SearchedFileNotUtf8,
 	SearchLineLimit,
-	MessageFileIndex,
 	RunNotActive,
 	ScratchContextChanged {
 		moved: Moved,
@@ -331,16 +320,9 @@ pub enum PodFault {
 	},
 	ScratchImageWithRange,
 	UnsupportedScratchImage,
-	CopyWouldDisclose,
-	// `attachment_copy`'s own arguments.
-	AttachmentIdInvalid,
-	AttachmentCopyKeyNotUuid,
-	AttachmentFilenameMissing,
-	CopyOutsideTaskLayer {
-		directory: String,
-	},
+	ImportKeyNotUuid,
 	ExpectedDigestInvalid,
-	AttachmentDigestMismatch {
+	DigestMismatch {
 		actual: String,
 		expected: String,
 	},
@@ -351,9 +333,9 @@ pub enum PodFault {
 	PreviewPortNotAllowed {
 		port: u16,
 	},
-	// The Task Pod and the Scratch Space volume.
-	TaskPodPlacementChanged,
-	TaskPodStopped,
+	// The Execution Pod and the Scratch Space volume.
+	PodPlacementChanged,
+	PodStopped,
 	/// The file helper stopped during a call that only reads.
 	FileReadFailed {
 		words: String,
@@ -385,10 +367,8 @@ pub enum PodFault {
 	InvalidLogLimit {
 		maximum: u64,
 	},
-	TaskCapacityExhausted,
+	PodCapacityExhausted,
 	ScratchSpaceUnavailable,
-	SpaceBaseStagingStalled,
-	ExecutionPathRemoved,
 	/// The Runner did not admit a Pod for the command.
 	PodAdmissionFailed {
 		words: String,
@@ -412,16 +392,6 @@ pub enum PodFault {
 	},
 	BrowserArgumentsNotObject,
 	BrowserRequestInvalid {
-		words: String,
-	},
-	// The Workbench sandbox's own answers about capabilities.
-	CapabilityLoadedThisResponse {
-		alias: String,
-	},
-	CapabilityNotLoaded {
-		alias: String,
-	},
-	CapabilityRequestRefused {
 		words: String,
 	},
 	// An answer built by a part of Aidash that does not name a fault of this family.
@@ -482,32 +452,26 @@ impl PodFault {
 	fn outage(&self) -> bool {
 		match self {
 			Self::SearchStalled { .. }
-			| Self::TaskPodPlacementChanged
-			| Self::TaskPodStopped
+			| Self::PodPlacementChanged
+			| Self::PodStopped
 			| Self::FileReadFailed { .. }
 			| Self::CapabilitiesDisabled
-			| Self::TaskCapacityExhausted
-			| Self::SpaceBaseStagingStalled
+			| Self::PodCapacityExhausted
 			| Self::PodAdmissionFailed { .. } => true,
-			Self::ReferenceUnavailable { .. }
-			| Self::FileUnavailable
-			| Self::RetiredFileTool { .. }
+			Self::FileUnavailable
 			| Self::BindingChanged
 			| Self::RuntimeUnavailable { .. }
 			| Self::InputUnreadable { .. }
 			| Self::IdempotencyKeyNotUuid
 			| Self::PatchNotText
-			| Self::NoScratchTree { .. }
-			| Self::AttachmentSelectorNotAlone
-			| Self::AttachmentNeedsPageImage
-			| Self::AttachmentNotModelInput { .. }
+			| Self::FileNotModelInput { .. }
 			| Self::ReferenceDocumentAsModelInput
 			| Self::UnsupportedSearchScope
 			| Self::NoRunModel
 			| Self::PageImageWithByteRange
 			| Self::FileChanged
 			| Self::ModelInputNeedsDigest
-			| Self::PageImageFromOtherSource
+			| Self::PageImageOfOtherType
 			| Self::ScratchPageImage
 			| Self::InvalidReadRange
 			| Self::ReadTimeLimit
@@ -522,7 +486,6 @@ impl PodFault {
 			| Self::SearchResultTooLarge { .. }
 			| Self::SearchedFileNotUtf8
 			| Self::SearchLineLimit
-			| Self::MessageFileIndex
 			| Self::RunNotActive
 			| Self::ScratchContextChanged { .. }
 			| Self::PlacementContextChanged { .. }
@@ -530,13 +493,9 @@ impl PodFault {
 			| Self::ScratchAccessDenied { .. }
 			| Self::ScratchImageWithRange
 			| Self::UnsupportedScratchImage
-			| Self::CopyWouldDisclose
-			| Self::AttachmentIdInvalid
-			| Self::AttachmentCopyKeyNotUuid
-			| Self::AttachmentFilenameMissing
-			| Self::CopyOutsideTaskLayer { .. }
+			| Self::ImportKeyNotUuid
 			| Self::ExpectedDigestInvalid
-			| Self::AttachmentDigestMismatch { .. }
+			| Self::DigestMismatch { .. }
 			| Self::PreviewUnavailable
 			| Self::PreviewCommandEmpty
 			| Self::PreviewPortPrivileged
@@ -553,7 +512,6 @@ impl PodFault {
 			| Self::InvalidLogStream
 			| Self::InvalidLogLimit { .. }
 			| Self::ScratchSpaceUnavailable
-			| Self::ExecutionPathRemoved
 			| Self::SessionReset { .. }
 			| Self::PatchGrammar
 			| Self::DuplicatePatchPath { .. }
@@ -562,9 +520,6 @@ impl PodFault {
 			| Self::NotABrowserTool { .. }
 			| Self::BrowserArgumentsNotObject
 			| Self::BrowserRequestInvalid { .. }
-			| Self::CapabilityLoadedThisResponse { .. }
-			| Self::CapabilityNotLoaded { .. }
-			| Self::CapabilityRequestRefused { .. }
 			| Self::AccessRefused { .. }
 			| Self::NotFoundElsewhere { .. }
 			| Self::ConflictElsewhere { .. }
@@ -577,27 +532,11 @@ impl PodFault {
 		use FaultKind::{Conflict, Forbidden, Invalid, NotFound};
 		use SameCall::{FailsAgain, MaySucceed, Unknown};
 		match self {
-			Self::ReferenceUnavailable { path } => Row::new(
-				NotFound,
-				format!("reference unavailable: {path}"),
-				agent_code!("reference_unavailable"),
-				statement!("The Reference record behind this file can no longer be used."),
-				FailsAgain,
-			),
 			Self::FileUnavailable => Row::new(
 				NotFound,
 				"file unavailable",
 				agent_code!("file_unavailable"),
 				statement!("No file this call can read has that file_id."),
-				FailsAgain,
-			),
-			Self::RetiredFileTool { name } => Row::new(
-				NotFound,
-				format!("retired file tool: {name}"),
-				agent_code!("retired_tool"),
-				statement!(
-					"This file tool is retired."
-				),
 				FailsAgain,
 			),
 			Self::BindingChanged => Row::new(
@@ -653,39 +592,16 @@ impl PodFault {
 				statement!("patch is not a string."),
 				FailsAgain,
 			),
-			Self::NoScratchTree { name } => Row::new(
-				Invalid,
-				format!("{name} reads no Scratch Space tree"),
-				agent_code!("no_scratch_tree"),
-				statement!("This tool reads no Scratch Space tree."),
-				FailsAgain,
-			),
-			Self::AttachmentSelectorNotAlone => Row::new(
-				Invalid,
-				"provide only the attachment_id selector",
-				agent_code!("attachment_selector_not_alone"),
-				statement!("A call with attachment_id takes no file_id, scope, path or drive."),
-				FailsAgain,
-			),
-			Self::AttachmentNeedsPageImage => Row::new(
-				Invalid,
-				"use page_image to open an attachment by location",
-				agent_code!("attachment_needs_page_image"),
-				statement!(
-					"A file named by attachment_id opens only with representation page_image."
-				),
-				FailsAgain,
-			),
-			Self::AttachmentNotModelInput { media_type } => Row::new(
+			Self::FileNotModelInput { media_type } => Row::new(
 				Invalid,
 				format!("this model cannot read {media_type} through any current route"),
-				agent_code!("attachment_not_model_input"),
+				agent_code!("file_not_model_input"),
 				statement!(
 					"The model of this Run does not take a file of this type as input. The file's type is quoted."
 				),
 				FailsAgain,
 			)
-			.quoting(QuoteAuthor::Node, media_type),
+			.quoting(QuoteAuthor::Records, media_type),
 			Self::ReferenceDocumentAsModelInput => Row::new(
 				Invalid,
 				"REPRESENTATION_UNAVAILABLE: a Reference Document is read as text, metadata or a page image",
@@ -700,8 +616,11 @@ impl PodFault {
 					SearchSource::ReferenceDocument => format!(
 						"SEARCH_STALLED: a Reference Document did not answer within {seconds} s; retry"
 					),
-					SearchSource::ReferenceFile => format!(
-						"SEARCH_STALLED: a Reference file did not answer within {seconds} s; retry"
+					SearchSource::WorkspaceFile => format!(
+						"SEARCH_STALLED: a Workspace file did not answer within {seconds} s; retry"
+					),
+					SearchSource::Artifact => format!(
+						"SEARCH_STALLED: an Artifact did not answer within {seconds} s; retry"
 					),
 				};
 				Row::new(
@@ -717,10 +636,10 @@ impl PodFault {
 			}
 			Self::UnsupportedSearchScope => Row::new(
 				Invalid,
-				"Unsupported search scope. Use scratch, references or reference_documents. For example, {\"scope\":\"scratch\",\"mode\":\"path\",\"query\":\"\"}.",
+				"Unsupported search scope. Use scratch, reference_documents, workspace_files or artifacts. For example, {\"scope\":\"scratch\",\"mode\":\"path\",\"query\":\"\"}.",
 				agent_code!("unsupported_search_scope"),
 				statement!(
-					"file_search takes the scopes scratch, references, reference_documents and drive."
+					"file_search takes the scopes scratch, reference_documents, workspace_files and artifacts."
 				),
 				FailsAgain,
 			),
@@ -754,21 +673,21 @@ impl PodFault {
 				),
 				FailsAgain,
 			),
-			Self::PageImageFromOtherSource => Row::new(
+			Self::PageImageOfOtherType => Row::new(
 				Invalid,
-				"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Reference files",
+				"PAGE_IMAGE_UNSUPPORTED: page images are drawn from PDF, DOCX, PPTX and XLSX files",
 				agent_code!("page_image_unsupported"),
 				statement!(
-					"No page image is drawn from this file. PDF, DOCX, PPTX and XLSX Reference files have them."
+					"No page image is drawn from this file. PDF, DOCX, PPTX and XLSX files have them."
 				),
 				FailsAgain,
 			),
 			Self::ScratchPageImage => Row::new(
 				Invalid,
-				"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Thread Attachments, Drive Files, Reference files and Reference Documents",
+				"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Reference Documents, Workspace files and Artifacts",
 				agent_code!("page_image_unsupported"),
 				statement!(
-					"A Scratch Space file has no page images. Thread Attachments, Drive Files, Reference files and Reference Documents have them."
+					"A Scratch Space file has no page images. Reference Documents, Workspace files and Artifacts have them."
 				),
 				FailsAgain,
 			),
@@ -890,13 +809,6 @@ impl PodFault {
 				),
 				FailsAgain,
 			),
-			Self::MessageFileIndex => Row::new(
-				Invalid,
-				"message file index out of range",
-				agent_code!("message_file_index"),
-				statement!("The message names no attached file at that position."),
-				FailsAgain,
-			),
 			Self::RunNotActive => Row::new(
 				Conflict,
 				"RUN_NOT_ACTIVE",
@@ -906,11 +818,10 @@ impl PodFault {
 			),
 			Self::ScratchContextChanged { moved, tool } => {
 				let subject = match moved {
-					Moved::TenantPolicy => "the Tenant policy",
+					Moved::WorkspaceAccess => "what the Workspace allows",
 					Moved::ExecutionPod => "the Run's Execution Pod",
 					Moved::PodSettings => "the Execution Pod settings",
 					Moved::PodCredential => "the Execution Pod credential",
-					Moved::WorkingArea => "the Working Area",
 				};
 				let advice = match tool.as_str() {
 					"apply_patch" => {
@@ -920,8 +831,8 @@ impl PodFault {
 					_ => "No content was returned. Submit the read again.",
 				};
 				let message = match moved {
-					Moved::TenantPolicy => statement!(
-						"The Tenant policy changed while the call ran, so its result was withheld."
+					Moved::WorkspaceAccess => statement!(
+						"What the Workspace allows changed while the call ran, so its result was withheld."
 					),
 					Moved::ExecutionPod => statement!(
 						"The Run's Execution Pod changed while the call ran, so its result was withheld."
@@ -931,9 +842,6 @@ impl PodFault {
 					),
 					Moved::PodCredential => statement!(
 						"The Execution Pod credential changed while the call ran, so its result was withheld."
-					),
-					Moved::WorkingArea => statement!(
-						"The Working Area changed while the call ran, so its result was withheld."
 					),
 				};
 				Row::new(
@@ -949,18 +857,18 @@ impl PodFault {
 			Self::PlacementContextChanged { what } => Row::new(
 				Conflict,
 				format!(
-					"SCRATCH_CONTEXT_CHANGED: {what} changed while the Task Pod was placed. Call the tool again."
+					"SCRATCH_CONTEXT_CHANGED: {what} changed while the Execution Pod was placed. Call the tool again."
 				),
 				agent_code!("scratch_context_changed"),
-				statement!("The Run's placement changed while the Task Pod was placed."),
+				statement!("The Run's placement changed while the Execution Pod was placed."),
 				MaySucceed,
 			),
 			Self::SpaceChangedBeforePlacement => Row::new(
 				Conflict,
-				"SCRATCH_CONTEXT_CHANGED: the Run's Scratch Space or its wipe generation changed before the Task Pod was placed. Call the tool again.",
+				"SCRATCH_CONTEXT_CHANGED: the Run's Scratch Space was replaced before the Execution Pod was placed. Call the tool again.",
 				agent_code!("scratch_context_changed"),
 				statement!(
-					"The Run's Scratch Space or its wipe generation changed before the Task Pod was placed."
+					"The Run's Scratch Space was replaced before the Execution Pod was placed."
 				),
 				MaySucceed,
 			),
@@ -971,7 +879,7 @@ impl PodFault {
 				statement!("The Run has no access to its Scratch Space for this call."),
 				FailsAgain,
 			)
-			.quoting(QuoteAuthor::Node, check),
+			.quoting(QuoteAuthor::Records, check),
 			Self::ScratchImageWithRange => Row::new(
 				Invalid,
 				"Scratch Space image reads do not accept text ranges",
@@ -986,23 +894,7 @@ impl PodFault {
 				statement!("The file is not a supported image."),
 				FailsAgain,
 			),
-			Self::CopyWouldDisclose => Row::new(
-				Conflict,
-				"copy_would_disclose",
-				agent_code!("copy_would_disclose"),
-				statement!(
-					"The attachment was not copied because some Scratch Space readers may lack access to it. In a Thread read, kind=attachment and representation=metadata select only the metadata for the given id."
-				),
-				FailsAgain,
-			),
-			Self::AttachmentIdInvalid => Row::new(
-				Invalid,
-				"invalid attachment id",
-				agent_code!("invalid_attachment_id"),
-				statement!("id is not an attachment UUID."),
-				FailsAgain,
-			),
-			Self::AttachmentCopyKeyNotUuid => Row::new(
+			Self::ImportKeyNotUuid => Row::new(
 				Invalid,
 				"Invalid idempotency_key: use a UUID and keep it for retries of this copy. Example format: 2f402ea2-6d6f-487b-a135-6b1fec5398b0.",
 				agent_code!("invalid_idempotency_key"),
@@ -1011,23 +903,6 @@ impl PodFault {
 				),
 				FailsAgain,
 			),
-			Self::AttachmentFilenameMissing => Row::new(
-				Invalid,
-				"attachment filename is required",
-				agent_code!("attachment_filename_missing"),
-				statement!("The attachment has no filename, and the call gives no path."),
-				FailsAgain,
-			),
-			Self::CopyOutsideTaskLayer { directory } => Row::new(
-				Invalid,
-				"Import team files below the receiving Task Layer's Thread directory.",
-				agent_code!("copy_outside_task_layer"),
-				statement!(
-					"A team file is copied only below the receiving Task Layer's Thread directory, which is quoted. path is outside it."
-				),
-				FailsAgain,
-			)
-			.quoting(QuoteAuthor::Node, directory),
 			Self::ExpectedDigestInvalid => Row::new(
 				Invalid,
 				"expected_sha256 must be a SHA-256 digest in hexadecimal",
@@ -1035,19 +910,19 @@ impl PodFault {
 				statement!("expected_sha256 is not a SHA-256 digest in hexadecimal."),
 				FailsAgain,
 			),
-			Self::AttachmentDigestMismatch { actual, expected } => {
+			Self::DigestMismatch { actual, expected } => {
 				let words =
-					format!("ATTACHMENT_DIGEST_MISMATCH: the attachment is {actual}, not {expected}");
+					format!("DIGEST_MISMATCH: the file is {actual}, not {expected}");
 				Row::new(
 					Invalid,
 					words.clone(),
-					agent_code!("attachment_digest_mismatch"),
+					agent_code!("digest_mismatch"),
 					statement!(
-						"The attachment's SHA-256 digest differs from expected_sha256, so it was not copied."
+						"The file's SHA-256 digest differs from expected_sha256, so it was not copied."
 					),
 					FailsAgain,
 				)
-				.quoting(QuoteAuthor::Node, &words)
+				.quoting(QuoteAuthor::Records, &words)
 			}
 			Self::PreviewUnavailable => Row::new(
 				Conflict,
@@ -1081,21 +956,21 @@ impl PodFault {
 				),
 				FailsAgain,
 			)
-			.quoting(QuoteAuthor::Node, &port.to_string()),
-			Self::TaskPodPlacementChanged => Row::new(
+			.quoting(QuoteAuthor::Records, &port.to_string()),
+			Self::PodPlacementChanged => Row::new(
 				Invalid,
-				"TASK_POD_PLACEMENT_CHANGED: the Task Pod was replaced while this call was sent, and the call did not run. Send the same call again.",
-				agent_code!("task_pod_placement_changed"),
+				"POD_PLACEMENT_CHANGED: the Execution Pod was replaced while this call was sent, and the call did not run. Send the same call again.",
+				agent_code!("pod_placement_changed"),
 				statement!(
-					"The Task Pod was replaced while this call was sent, and the call did not run."
+					"The Execution Pod was replaced while this call was sent, and the call did not run."
 				),
 				MaySucceed,
 			),
-			Self::TaskPodStopped => Row::new(
+			Self::PodStopped => Row::new(
 				Invalid,
-				"TASK_POD_UNAVAILABLE: the Task Pod stopped before the read. Send a new read to use its current placement.",
-				agent_code!("task_pod_stopped"),
-				statement!("The Task Pod stopped before the read, so nothing was read."),
+				"POD_UNAVAILABLE: the Execution Pod stopped before the read. Send a new read to use its current placement.",
+				agent_code!("pod_stopped"),
+				statement!("The Execution Pod stopped before the read, so nothing was read."),
 				MaySucceed,
 			),
 			Self::FileReadFailed { words } => Row::new(
@@ -1208,12 +1083,12 @@ impl PodFault {
 				statement!("limit is between 1 and {maximum}.", maximum = *maximum),
 				FailsAgain,
 			),
-			Self::TaskCapacityExhausted => Row::new(
+			Self::PodCapacityExhausted => Row::new(
 				Conflict,
-				"TASK_CAPACITY_EXHAUSTED",
-				agent_code!("task_capacity_exhausted"),
+				"POD_CAPACITY_EXHAUSTED",
+				agent_code!("pod_capacity_exhausted"),
 				statement!(
-					"No room for this Task's Pod became free within the Deployment's limit, so the command did not run."
+					"No room for this Run's Execution Pod became free within the Deployment's limit, so the command did not run."
 				),
 				MaySucceed,
 			),
@@ -1225,20 +1100,6 @@ impl PodFault {
 					"The Run's Scratch Space cannot run commands now, or the Run's authority was revoked. The command did not run."
 				),
 				Unknown,
-			),
-			Self::SpaceBaseStagingStalled => Row::new(
-				Conflict,
-				"SPACE_BASE_STAGING_STALLED",
-				agent_code!("space_base_staging_stalled"),
-				statement!("The Space Base did not reach the Runner, so the command did not run."),
-				MaySucceed,
-			),
-			Self::ExecutionPathRemoved => Row::new(
-				Conflict,
-				"EXECUTION_PATH_REMOVED",
-				agent_code!("execution_path_removed"),
-				statement!("The way this command was run no longer exists in this Deployment."),
-				FailsAgain,
 			),
 			Self::PodAdmissionFailed { words } => Row::new(
 				Conflict,
@@ -1276,7 +1137,7 @@ impl PodFault {
 				),
 				FailsAgain,
 			)
-			.quoting(QuoteAuthor::Node, path),
+			.quoting(QuoteAuthor::Records, path),
 			Self::PatchDeleteOnlyRequired { path } => Row::new(
 				Invalid,
 				format!(
@@ -1288,7 +1149,7 @@ impl PodFault {
 				),
 				MaySucceed,
 			)
-			.quoting(QuoteAuthor::Node, path),
+			.quoting(QuoteAuthor::Records, path),
 			Self::BrowserUnavailable => Row::new(
 				Conflict,
 				"BROWSER_UNAVAILABLE: this Deployment gives Runs no browser credential",
@@ -1322,46 +1183,6 @@ impl PodFault {
 				FailsAgain,
 			)
 			.quoting(QuoteAuthor::Service, words),
-			Self::CapabilityLoadedThisResponse { alias } => Row::new(
-				Invalid,
-				format!(
-					"capability {alias} was loaded in this response; call it after the next model request"
-				),
-				agent_code!("capability_not_loaded_yet"),
-				match ToolName::parse(alias) {
-					Some(tool) => statement!(
-						"The capability {tool} was loaded in this response; it can be called after the next model request.",
-						tool = tool
-					),
-					None => statement!(
-						"The capability was loaded in this response; it can be called after the next model request."
-					),
-				},
-				MaySucceed,
-			),
-			Self::CapabilityNotLoaded { alias } => Row::new(
-				Invalid,
-				format!("capability {alias} is not loaded; use capability_load"),
-				agent_code!("capability_not_loaded"),
-				match ToolName::parse(alias) {
-					Some(tool) => statement!(
-						"The capability {tool} is not loaded.",
-						tool = tool
-					),
-					None => statement!(
-						"The capability is not loaded."
-					),
-				},
-				MaySucceed,
-			),
-			Self::CapabilityRequestRefused { words } => Row::new(
-				Invalid,
-				words.clone(),
-				agent_code!("capability_request_refused"),
-				statement!("The capability request was not accepted. The reason is quoted."),
-				FailsAgain,
-			)
-			.quoting(QuoteAuthor::Node, words),
 			Self::AccessRefused { words } => Row::new(
 				Forbidden,
 				words.clone(),
@@ -1369,7 +1190,7 @@ impl PodFault {
 				statement!("The Run does not have the authority this call needs."),
 				FailsAgain,
 			)
-			.quoting(QuoteAuthor::Node, words),
+			.quoting(QuoteAuthor::Records, words),
 			Self::NotFoundElsewhere { words } => Row::new(
 				NotFound,
 				words.clone(),
@@ -1379,7 +1200,7 @@ impl PodFault {
 				),
 				FailsAgain,
 			)
-			.quoting(QuoteAuthor::Node, words),
+			.quoting(QuoteAuthor::Records, words),
 			Self::ConflictElsewhere { words } => Row::new(
 				Conflict,
 				words.clone(),
@@ -1387,7 +1208,7 @@ impl PodFault {
 				statement!("The call did not fit the current state. The reason is quoted."),
 				Unknown,
 			)
-			.quoting(QuoteAuthor::Node, words),
+			.quoting(QuoteAuthor::Records, words),
 			Self::InvalidElsewhere { words } => Row::new(
 				Invalid,
 				words.clone(),
@@ -1395,7 +1216,7 @@ impl PodFault {
 				statement!("The arguments were not accepted. The reason is quoted."),
 				FailsAgain,
 			)
-			.quoting(QuoteAuthor::Node, words),
+			.quoting(QuoteAuthor::Records, words),
 			Self::Unclassified { words } => Row::new(
 				Conflict,
 				words.clone(),
@@ -1403,7 +1224,7 @@ impl PodFault {
 				statement!("The call did not succeed. The reason given is quoted."),
 				Unknown,
 			)
-			.quoting(QuoteAuthor::Node, words),
+			.quoting(QuoteAuthor::Records, words),
 		}
 	}
 
@@ -1561,7 +1382,7 @@ impl PodEnd {
 				"POD_INTERRUPTED",
 				agent_code!("pod_interrupted"),
 				statement!(
-					"The Task Pod was replaced while the command was in flight, so its effects are unknown."
+					"The Execution Pod was replaced while the command was in flight, so its effects are unknown."
 				),
 				Unknown,
 			),
@@ -1657,7 +1478,7 @@ impl PodEnd {
 				),
 				Unknown,
 			)
-			.quoting(QuoteAuthor::Node, words),
+			.quoting(QuoteAuthor::Records, words),
 			Self::PythonSessionError { words } => Row::new(
 				Invalid,
 				words.clone(),
@@ -1760,13 +1581,11 @@ impl PodCause {
 				return Self::Refused(match other {
 					"RUN_NOT_ACTIVE" => PodFault::RunNotActive,
 					"CAPABILITIES_DISABLED" => PodFault::CapabilitiesDisabled,
-					"TASK_CAPACITY_EXHAUSTED" => PodFault::TaskCapacityExhausted,
+					"POD_CAPACITY_EXHAUSTED" => PodFault::PodCapacityExhausted,
 					"SCRATCH_SPACE_UNAVAILABLE" => PodFault::ScratchSpaceUnavailable,
-					"SPACE_BASE_STAGING_STALLED" => PodFault::SpaceBaseStagingStalled,
-					"EXECUTION_PATH_REMOVED" => PodFault::ExecutionPathRemoved,
 					"ADMISSION_FAILED" => PodFault::PodAdmissionFailed { words },
 					"SESSION_RESET" => PodFault::SessionReset { words },
-					"TASK_POD_PLACEMENT_CHANGED" => PodFault::TaskPodPlacementChanged,
+					"POD_PLACEMENT_CHANGED" => PodFault::PodPlacementChanged,
 					"SCRATCH_ACCESS_DENIED" => PodFault::ScratchAccessDenied { check: words },
 					"FORBIDDEN" => PodFault::AccessRefused { words },
 					"NOT_FOUND" => PodFault::NotFoundElsewhere { words },
@@ -1823,11 +1642,12 @@ impl ReceiptRefusal {
 		match self {
 			Self::Pod(PodCause::Refused(fault)) => Some(fault),
 			Self::Pod(PodCause::Ended(_))
-			| Self::Team(_)
-			| Self::Data(_)
-			| Self::Coordination(_)
+			| Self::Work(_)
+			| Self::Collections(_)
 			| Self::Knowledge(_)
-			| Self::Outside(_) => None,
+			| Self::Outside(_)
+			| Self::Admission(_)
+			| Self::Arguments(_) => None,
 		}
 	}
 }
@@ -1873,44 +1693,53 @@ pub fn files_may_differ(result: &Value) -> bool {
 	}
 }
 
-/// Whether [`result_of`] reads the receipts of the tool `name`.
-pub fn covers(name: &str) -> bool {
+/// Whether [`result_of`] reads the receipts of `tool`.
+pub const fn covers(tool: BuiltinTool) -> bool {
 	matches!(
-		name,
-		"shell"
-			| "shell_poll"
-			| "shell_cancel"
-			| "code_interpreter"
-			| "python_poll"
-			| "python_cancel"
-			| "process_list"
-			| "process_log"
-			| "process_stop"
-			| "file_read"
-			| "file_search"
-			| "apply_patch"
-			| "live_preview_start"
-			| "live_preview_stop"
-	) || crate::browser::is_browser_tool(name)
+		tool,
+		BuiltinTool::Shell
+			| BuiltinTool::ShellPoll
+			| BuiltinTool::ShellCancel
+			| BuiltinTool::CodeInterpreter
+			| BuiltinTool::PythonPoll
+			| BuiltinTool::PythonCancel
+			| BuiltinTool::ProcessList
+			| BuiltinTool::ProcessLog
+			| BuiltinTool::ProcessStop
+			| BuiltinTool::FileRead
+			| BuiltinTool::FileSearch
+			| BuiltinTool::FileImport
+			| BuiltinTool::ApplyPatch
+			| BuiltinTool::LivePreviewStart
+			| BuiltinTool::LivePreviewStop
+			| BuiltinTool::BrowserNavigate
+			| BuiltinTool::BrowserNavigateBack
+			| BuiltinTool::BrowserSnapshot
+			| BuiltinTool::BrowserClick
+			| BuiltinTool::BrowserType
+			| BuiltinTool::BrowserFillForm
+			| BuiltinTool::BrowserPressKey
+			| BuiltinTool::BrowserSelectOption
+			| BuiltinTool::BrowserHover
+			| BuiltinTool::BrowserDrag
+			| BuiltinTool::BrowserFileUpload
+			| BuiltinTool::BrowserHandleDialog
+			| BuiltinTool::BrowserWaitFor
+			| BuiltinTool::BrowserTabs
+			| BuiltinTool::BrowserTakeScreenshot
+			| BuiltinTool::BrowserClose
+	)
 }
 
-/// The host operations that are a way forward from `code`. The two copy operations share
-/// a refusal code but need different readers. Only tools the Run has appear in `available`.
-pub fn ways(code: AgentCode, source: Option<BuiltinTool>) -> &'static [BuiltinTool] {
+/// The built-in tools that are a way forward from `code`. A Run is told only of those it has.
+pub fn ways(code: AgentCode) -> &'static [BuiltinTool] {
 	match code.as_str() {
 		"command_not_found" | "not_background" | "process_unavailable" => {
 			&[BuiltinTool::ProcessList]
 		}
 		"command_conflict" => &[BuiltinTool::ShellPoll],
-		"retired_tool" => &[BuiltinTool::Shell, BuiltinTool::ApplyPatch],
 		"scratch_disk_full" | "python_unavailable" => &[BuiltinTool::Shell],
-		"attachment_needs_page_image" | "attachment_not_model_input" => {
-			&[BuiltinTool::AttachmentCopy]
-		}
-		"copy_would_disclose" if source == Some(BuiltinTool::AttachmentCopy) => {
-			&[BuiltinTool::ThreadRead]
-		}
-		"copy_would_disclose" if source == Some(BuiltinTool::DriveCopy) => &[BuiltinTool::FileRead],
+		"file_not_model_input" => &[BuiltinTool::FileImport],
 		_ => &[],
 	}
 }
@@ -1923,11 +1752,11 @@ enum Ran {
 	Unknown,
 }
 
-/// The result an Agent reads for a receipt of the tool `name`.
+/// The result an Agent reads for a receipt of `tool`.
 ///
 /// An operation's stored error names a closed code, which gives its cause. The rest of
 /// the receipt, such as a command's output, is quoted so that it is not lost.
-pub fn result_of(name: &str, receipt: Value, replay_safe: bool) -> AgentResult {
+pub fn result_of(tool: BuiltinTool, receipt: Value, replay_safe: bool) -> AgentResult {
 	if let Some(result) = ReceiptRefusal::result(&receipt) {
 		return result;
 	}
@@ -1981,7 +1810,8 @@ pub fn result_of(name: &str, receipt: Value, replay_safe: bool) -> AgentResult {
 	if let Some(fields) = data.as_object_mut() {
 		fields.remove("error");
 	}
-	let author = ToolName::parse(name).map_or(QuoteAuthor::Node, |name| QuoteAuthor::Tool { name });
+	let author = ToolName::parse(tool.name())
+		.map_or(QuoteAuthor::Records, |name| QuoteAuthor::Tool { name });
 	let explanation = cause
 		.explain()
 		.quoting(Quote::new(author, data.to_string()));

@@ -1,4 +1,4 @@
-//! One reducer for a Tenant-authorized diagnostic export and the HTTP read.
+//! One reducer for a Workspace-authorized diagnostic export and the HTTP read.
 //! The Usage Record is authoritative for hit counts including late settlement.
 //! Each expired measurement group fills its own day and purpose only.
 use super::{Cause, Counter, Evidence, Rate, Totals};
@@ -339,7 +339,7 @@ mod tests {
 	}
 
 	#[rstest]
-	fn tenant_totals_include_node_scoped_calls_without_inventing_a_run_or_agent() {
+	fn workspace_totals_include_workspace_scoped_calls_without_inventing_a_run_or_agent() {
 		let mut report = Builder::default();
 		for (run_id, agent_id, purpose, input, reads) in [
 			(

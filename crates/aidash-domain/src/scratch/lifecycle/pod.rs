@@ -4,13 +4,13 @@
 //! late request or report from the old incarnation no longer matches. An
 //! incarnation that ended without proof that it stopped stays in `retiring`
 //! until such proof arrives: its sandbox may still write to the volume.
-//! Several may retire at once, such as a handed-over incarnation and the
-//! next one whose lease lapsed before the first was deleted.
+//! No other Run inherits that Pod or its volume.
 use super::{
 	Command, Ignored,
-	observation::{ObservationKind, PodEndReason},
+	observation::{Observation, ObservationKind, PodEndReason},
 };
-use crate::scratch::execution_pod::LEASE_DURATION;
+use crate::scratch::execution_pod::{ExecutionFence, LEASE_DURATION};
+use crate::task::{RunAuthority, TaskRun};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
@@ -21,9 +21,9 @@ use uuid::Uuid;
 pub enum PodState {
 	/// Requested from the Runner; not reported ready yet.
 	Provisioning,
-	/// A Warm Pod ready for the next Task.
+	/// A Warm Pod ready for its first Run.
 	Pooled,
-	/// Runs its Task. A Pod that stops answering stays `Running`; readiness
+	/// Executes a Run. A Pod that stops answering stays `Running`; readiness
 	/// is data (`Pod::ready`).
 	Running,
 	/// Asked to stop; waiting for proof that it stopped.
@@ -68,7 +68,7 @@ impl PodState {
 	}
 }
 
-/// One Kubernetes Pod of a Task Pod row.
+/// One Kubernetes Pod in an execution slot.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Incarnation {
 	pub generation: NonZeroU64,
@@ -82,13 +82,12 @@ pub struct Pod {
 	/// The fence. Requests and reports must carry it.
 	pub generation: NonZeroU64,
 	pub state: PodState,
-	pub task_id: Option<Uuid>,
+	pub authority: Option<RunAuthority>,
 	pub uid: Option<String>,
 	pub node: Option<String>,
 	pub ready: bool,
 	pub lease_expires_at: Option<DateTime<Utc>>,
-	/// When a Task that ended stops its Pod: the latest remaining Live
-	/// preview or time-limited Background process limit (ADR 0181).
+	/// The deadline at which the host needs the Pod to stop.
 	pub stop_at: Option<DateTime<Utc>>,
 	/// Ended incarnations whose sandboxes have not been proved stopped.
 	pub retiring: Vec<Incarnation>,
@@ -96,21 +95,21 @@ pub struct Pod {
 
 /// What a Pod-level change produced.
 #[derive(Debug, Default)]
-pub(super) struct PodEffects {
+pub struct PodEffects {
 	pub commands: Vec<Command>,
 	pub ignored: Option<Ignored>,
-	/// The incarnation ended, so the Task generation advances too.
+	/// The incarnation ended. A replacement needs a fresh execution lease.
 	pub ended: bool,
 }
 
 impl Pod {
-	/// A new Task Pod row. Its first incarnation is requested by `place`.
-	pub fn new(id: Uuid, task_id: Option<Uuid>) -> Self {
+	/// Provision a Warm Pod without access to any Run.
+	pub fn new(id: Uuid) -> Self {
 		Self {
 			id,
 			generation: NonZeroU64::MIN,
-			state: PodState::Stopped,
-			task_id,
+			state: PodState::Provisioning,
+			authority: None,
 			uid: None,
 			node: None,
 			ready: false,
@@ -135,7 +134,7 @@ impl Pod {
 
 	/// End the current incarnation. Without proof that it stopped it moves to
 	/// `retiring`, and the Runner is told to delete it.
-	pub(super) fn end(&mut self, state: PodState, proved: bool, effects: &mut PodEffects) {
+	fn end(&mut self, state: PodState, proved: bool, effects: &mut PodEffects) {
 		debug_assert!(matches!(state, PodState::Stopped | PodState::Lost));
 		if !proved {
 			effects.commands.push(Command::DeletePod {
@@ -153,48 +152,51 @@ impl Pod {
 		effects.ended = true;
 	}
 
-	/// Request a new incarnation for `task_id`.
-	pub(super) fn place(&mut self, task_id: Uuid) -> Result<(), PodState> {
-		match self.state {
-			PodState::Pooled | PodState::Stopped | PodState::Lost => {
-				self.state = PodState::Provisioning;
-				self.task_id = Some(task_id);
-				self.stop_at = None;
-				Ok(())
+	/// Bind a Warm Pod, or start another incarnation for the same Run. Never transfer its volume.
+	pub fn place(
+		&mut self,
+		run: &TaskRun,
+		authority: &RunAuthority,
+		now: DateTime<Utc>,
+	) -> crate::Result<ExecutionFence> {
+		run.admits(authority, now)?;
+		if let Some(previous) = self.authority {
+			if previous.workspace_id != run.workspace_id
+				|| previous.task_id != run.task_id
+				|| previous.run_id != run.id
+			{
+				return Err(crate::Error::ForbiddenBecause(
+					crate::ForbiddenReason::WrongScope,
+				));
 			}
-			state => Err(state),
+			if previous.generation >= authority.generation {
+				return Err(crate::task::RunRefusal::Superseded.into());
+			}
 		}
-	}
-
-	/// Hold a live incarnation in `Draining` so no new commands or Stints start
-	/// while the server captures its pre-stop checkpoint (ADR 0278). Does not
-	/// delete the Pod yet, because deleting the Pod deletes its ephemeral volume.
-	pub(super) fn quiesce(&mut self) {
-		if matches!(
-			self.state,
-			PodState::Provisioning | PodState::Pooled | PodState::Running
-		) {
-			self.state = PodState::Draining;
+		let warm = self.state == PodState::Pooled
+			&& self.ready
+			&& self.lease_expires_at.is_some_and(|end| now < end)
+			&& self.stop_at.is_none();
+		if !(warm || self.quiet()) || self.generation.get() == u64::MAX {
+			return Err(crate::Error::Conflict("Execution Pod unavailable".into()));
 		}
+		self.state = PodState::Provisioning;
+		self.ready = false;
+		self.authority = Some(*authority);
+		self.stop_at = None;
+		Ok(ExecutionFence {
+			pod_id: self.id,
+			pod_generation: self.generation,
+			authority: *authority,
+		})
 	}
 
 	/// Ask a live incarnation to stop.
-	pub(super) fn drain(&mut self, effects: &mut PodEffects) {
+	fn drain(&mut self, effects: &mut PodEffects) {
 		if matches!(
 			self.state,
 			PodState::Provisioning | PodState::Pooled | PodState::Running
 		) {
-			self.state = PodState::Draining;
-			effects.commands.push(Command::StopPod {
-				pod_generation: self.generation,
-			});
-		}
-	}
-
-	/// Delete any live incarnation, including one already held in `Draining`
-	/// for pre-stop checkpoint capture (ADR 0278).
-	pub(super) fn force_drain(&mut self, effects: &mut PodEffects) {
-		if self.state.live() {
 			self.state = PodState::Draining;
 			effects.commands.push(Command::StopPod {
 				pod_generation: self.generation,
@@ -204,11 +206,7 @@ impl Pod {
 
 	/// Record a base-update stop deadline without extending an earlier one.
 	/// Returns whether the deadline is due now.
-	pub(super) fn record_stop_deadline(
-		&mut self,
-		stop_at: DateTime<Utc>,
-		now: DateTime<Utc>,
-	) -> bool {
+	fn record_stop_deadline(&mut self, stop_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
 		if !self.state.live() {
 			return false;
 		}
@@ -221,7 +219,7 @@ impl Pod {
 
 	/// Bind a base-update stop deadline to the live incarnation without ever
 	/// extending an earlier deadline, and drain immediately when due.
-	pub(super) fn schedule_stop(
+	fn schedule_stop(
 		&mut self,
 		stop_at: DateTime<Utc>,
 		now: DateTime<Utc>,
@@ -233,7 +231,7 @@ impl Pod {
 	}
 
 	/// Server clock: expire lapsed leases and report whether a stop deadline is due.
-	pub(super) fn tick_lease(&mut self, now: DateTime<Utc>, effects: &mut PodEffects) -> bool {
+	fn tick_lease(&mut self, now: DateTime<Utc>, effects: &mut PodEffects) -> bool {
 		if self.state.live() && self.lease_expires_at.is_some_and(|at| at <= now) {
 			self.end(PodState::Lost, false, effects);
 			return false;
@@ -241,8 +239,8 @@ impl Pod {
 		self.state.live() && self.stop_at.is_some_and(|at| at <= now)
 	}
 
-	/// Server clock: lease expiry and the stop time of an ended Task.
-	pub(super) fn tick(&mut self, now: DateTime<Utc>, effects: &mut PodEffects) {
+	/// Server clock: lease expiry and a planned drain.
+	fn tick(&mut self, now: DateTime<Utc>, effects: &mut PodEffects) {
 		if self.tick_lease(now, effects) {
 			self.drain(effects);
 		}
@@ -250,7 +248,7 @@ impl Pod {
 
 	/// Apply a report about this row. `generation` is the incarnation it is
 	/// about.
-	pub(super) fn observe(
+	fn observe(
 		&mut self,
 		generation: Option<NonZeroU64>,
 		kind: &ObservationKind,
@@ -336,7 +334,7 @@ impl Pod {
 				self.ready = *ready;
 				self.lease_expires_at = Some(now + LEASE_DURATION);
 				if self.state == PodState::Provisioning && *ready {
-					self.state = if self.task_id.is_some() {
+					self.state = if self.authority.is_some() {
 						PodState::Running
 					} else {
 						PodState::Pooled
@@ -365,52 +363,53 @@ impl Pod {
 		}
 	}
 
-	/// Retire a Warm Pod that has no Task.
-	pub fn retire(&self) -> (Self, Vec<Command>) {
-		let mut pod = self.clone();
+	/// A graceful drain lets the host checkpoint private files before stopping the Pod.
+	pub fn schedule_drain(&mut self, stop_at: DateTime<Utc>, now: DateTime<Utc>) -> PodEffects {
 		let mut effects = PodEffects::default();
-		if pod.task_id.is_none() {
-			pod.drain(&mut effects);
-		}
-		(pod, effects.commands)
+		self.schedule_stop(stop_at, now, &mut effects);
+		effects
 	}
 
-	/// Schedule or immediately start a base-update drain for a Warm Pod.
-	pub fn schedule_warm_stop(
-		&self,
-		stop_at: DateTime<Utc>,
+	/// Check the whole fence before applying a report. A Kubernetes node loss applies to
+	/// all incarnations on the lost host. A tick without a report still checks deadlines.
+	pub fn advance(
+		&mut self,
+		run: Option<&TaskRun>,
+		observation: Option<&Observation>,
 		now: DateTime<Utc>,
-	) -> (Self, Vec<Command>) {
-		let mut pod = self.clone();
+	) -> PodEffects {
 		let mut effects = PodEffects::default();
-		if pod.task_id.is_none() {
-			pod.schedule_stop(stop_at, now, &mut effects);
+		// A delayed heartbeat must never extend the lifetime of a superseded writer.
+		if self.state.live()
+			&& self
+				.authority
+				.is_some_and(|authority| run.is_none_or(|run| run.admits(&authority, now).is_err()))
+		{
+			self.end(PodState::Lost, false, &mut effects);
 		}
-		(pod, effects.commands)
-	}
-
-	/// The lifecycle of a Warm Pod, which has no Task Layer: a report or a
-	/// clock tick. A Warm Pod row is forgotten once it is quiet.
-	pub fn next_warm(
-		&self,
-		observation: Option<(Option<NonZeroU64>, &ObservationKind)>,
-		now: DateTime<Utc>,
-	) -> (Self, Vec<Command>, Option<Ignored>) {
-		let mut pod = self.clone();
-		let mut effects = PodEffects::default();
 		match observation {
-			Some((generation, kind)) => pod.observe(generation, kind, now, &mut effects),
-			None => pod.tick(now, &mut effects),
+			Some(report) if matches!(report.kind, ObservationKind::NodeGone { .. }) => {
+				self.observe(None, &report.kind, now, &mut effects)
+			}
+			Some(report) if report.pod_id != Some(self.id) => {
+				effects.ignored = Some(Ignored::Unrelated)
+			}
+			Some(report) if report.authority != self.authority => {
+				effects.ignored = Some(Ignored::Stale)
+			}
+			Some(report) => self.observe(report.pod_generation, &report.kind, now, &mut effects),
+			None => self.tick(now, &mut effects),
 		}
-		if pod.task_id.is_none() && pod.quiet() {
+		if self.authority.is_none() && self.quiet() {
 			effects.commands.push(Command::ForgetPod);
 		}
-		(pod, effects.commands, effects.ignored)
+		effects
 	}
 }
 
 #[cfg(test)]
 mod tests {
+	use super::super::tests::running_run;
 	use super::*;
 	use chrono::Duration;
 
@@ -424,8 +423,19 @@ mod tests {
 	}
 
 	fn running() -> Pod {
-		let mut pod = Pod::new(Uuid::nil(), Some(Uuid::nil()));
-		pod.place(Uuid::nil()).unwrap();
+		let mut pod = Pod::new(Uuid::nil());
+		let run = running_run(1);
+		let report = Observation {
+			pod_id: Some(pod.id),
+			authority: None,
+			pod_generation: Some(pod.generation),
+			observed_at: DateTime::UNIX_EPOCH,
+			kind: started(true),
+		};
+		pod.advance(None, Some(&report), report.observed_at);
+		assert_eq!(pod.state, PodState::Pooled);
+		pod.place(&run, &run.authority(), DateTime::UNIX_EPOCH)
+			.unwrap();
 		let mut effects = PodEffects::default();
 		pod.observe(
 			Some(pod.generation),
@@ -435,6 +445,37 @@ mod tests {
 		);
 		assert_eq!(pod.state, PodState::Running);
 		pod
+	}
+
+	#[test]
+	fn the_old_pods_heartbeat_cannot_renew_after_a_run_lease_changes() {
+		let mut pod = running();
+		let mut run = running_run(1);
+		let now = DateTime::UNIX_EPOCH + Duration::seconds(1);
+		let old = run.authority();
+		let report = Observation {
+			pod_id: Some(pod.id),
+			authority: Some(old),
+			pod_generation: Some(pod.generation),
+			observed_at: now,
+			kind: started(true),
+		};
+		run.leave(&old, crate::task::Leave::Yield, now).unwrap();
+		let next = run.acquire("next", LEASE_DURATION, now).unwrap();
+		let effects = pod.advance(Some(&run), Some(&report), now);
+		assert_eq!(effects.ignored, Some(Ignored::Stale));
+		assert!(matches!(effects.commands[..], [Command::DeletePod { .. }]));
+		assert_eq!(pod.lease_expires_at, None);
+		assert!(pod.place(&run, &next, now).is_err());
+
+		let proof = Observation {
+			kind: ObservationKind::TerminationConfirmed { uid: "u1".into() },
+			..report
+		};
+		pod.advance(Some(&run), Some(&proof), now);
+		let fence = pod.place(&run, &next, now).unwrap();
+		assert_eq!(fence.authority, next);
+		assert!(fence.pod_generation > proof.pod_generation.unwrap());
 	}
 
 	#[test]
@@ -472,7 +513,7 @@ mod tests {
 	}
 
 	#[test]
-	fn a_lost_node_proves_both_incarnations_stopped() {
+	fn a_lost_kubernetes_node_proves_its_retiring_pod_stopped() {
 		let mut pod = running();
 		let mut effects = PodEffects::default();
 		pod.tick(DateTime::UNIX_EPOCH + Duration::seconds(31), &mut effects);
@@ -516,18 +557,20 @@ mod tests {
 
 	#[test]
 	fn a_retired_warm_pod_is_forgotten_after_it_stops() {
-		let mut pod = Pod::new(Uuid::nil(), None);
+		let mut pod = Pod::new(Uuid::nil());
 		pod.state = PodState::Pooled;
-		let (pod, commands) = pod.retire();
+		let now = DateTime::UNIX_EPOCH;
+		let commands = pod.schedule_drain(now, now).commands;
 		assert_eq!(pod.state, PodState::Draining);
 		assert!(matches!(commands[..], [Command::StopPod { .. }]));
-		let (pod, commands, _) = pod.next_warm(
-			Some((
-				Some(pod.generation),
-				&ObservationKind::TerminationConfirmed { uid: "u".into() },
-			)),
-			DateTime::UNIX_EPOCH,
-		);
+		let report = Observation {
+			pod_id: Some(pod.id),
+			pod_generation: Some(pod.generation),
+			authority: None,
+			observed_at: now,
+			kind: ObservationKind::TerminationConfirmed { uid: "u".into() },
+		};
+		let commands = pod.advance(None, Some(&report), now).commands;
 		assert_eq!(pod.state, PodState::Stopped);
 		assert!(matches!(commands[..], [Command::ForgetPod]));
 	}
@@ -564,7 +607,9 @@ mod tests {
 			[Command::StopPod { pod_generation }] if pod_generation == NonZeroU64::MIN
 		));
 		assert!(!pod.quiet());
-		assert!(pod.place(Uuid::nil()).is_err());
+		let mut run = running_run(1);
+		let authority = run.acquire("next", Duration::minutes(2), deadline).unwrap();
+		assert!(pod.place(&run, &authority, deadline).is_err());
 
 		// Only confirmed termination completes the stop and allows replacement.
 		let mut effects = PodEffects::default();
@@ -578,7 +623,13 @@ mod tests {
 		assert_eq!(pod.stop_at, None);
 		assert!(pod.quiet());
 		assert_eq!(pod.generation.get(), 2);
-		assert!(pod.place(Uuid::nil()).is_ok());
+		let other = running_run(2);
+		assert!(
+			pod.place(&other, &other.authority(), start)
+				.unwrap_err()
+				.is_forbidden()
+		);
+		assert!(pod.place(&run, &authority, deadline).is_ok());
 		assert_eq!(pod.state, PodState::Provisioning);
 	}
 }

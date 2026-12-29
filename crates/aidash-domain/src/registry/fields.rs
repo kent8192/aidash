@@ -1,17 +1,9 @@
-//! How registration, Marketplace installation and the builders of system
-//! definitions treat every field of an Agent, a Model and a Context Source
-//! declaration (ADR 0249).
-//!
-//! Each table destructures its struct without `..`, so a new field does not
-//! compile until every boundary says what it does with it. No builder declares a
-//! Model, and those of Source declarations fill the whole struct, so only an
-//! Agent has a table for them.
+//! How registration, Marketplace installation and system definitions treat
+//! every Agent and Model field. Each table destructures its struct without
+//! `..` so adding a field requires classifying it at every boundary.
 use super::bindings::AgentBindings;
 use crate::{
-	context::source::{QueryPolicy, RefreshPolicy, SourceDeclaration},
-	exposure::ExposurePolicy,
-	harness_contract::HarnessContract,
-	model::ModelConfig,
+	exposure::ExposurePolicy, harness_contract::HarnessContract, model::ModelConfig,
 	projection::ProjectionFamily,
 };
 use serde_json::{Value, json};
@@ -61,7 +53,6 @@ macro_rules! classify {
 
 pub const AGENT_REGISTRATION: &[(&str, OnRegister)] = classify!(AgentBindings {
 	model: OnRegister::Derived,
-	reference_embedding: OnRegister::Authored,
 	instructions: OnRegister::Authored,
 	bindings: OnRegister::Authored,
 	remove_default: OnRegister::Authored,
@@ -76,7 +67,6 @@ pub const AGENT_REGISTRATION: &[(&str, OnRegister)] = classify!(AgentBindings {
 
 pub const AGENT_SYSTEM: &[(&str, OnSystem)] = classify!(AgentBindings {
 	model: OnSystem::Omitted,
-	reference_embedding: OnSystem::Omitted,
 	instructions: OnSystem::Chosen,
 	bindings: OnSystem::Chosen,
 	remove_default: OnSystem::Chosen,
@@ -113,23 +103,8 @@ pub const MODEL_REGISTRATION: &[(&str, OnRegister)] = classify!(ModelConfig {
 	model_family: OnRegister::Authored,
 });
 
-/// Fields of the `context_source` declaration a Source or a Memory may carry. One
-/// without one keeps its adapter's own bounded behavior and gains none here.
-pub const SOURCE_REGISTRATION: &[(&str, OnRegister)] = classify!(SourceDeclaration {
-	provider: OnRegister::Authored,
-	operation: OnRegister::Authored,
-	tools: OnRegister::Authored,
-	pin: OnRegister::Authored,
-	volatility: OnRegister::Authored,
-	query: OnRegister::Pinned(|| json!(QueryPolicy::latest())),
-	refresh: OnRegister::Pinned(|| json!(RefreshPolicy::latest())),
-	disclosure: OnRegister::Authored,
-	required_home: OnRegister::Authored,
-});
-
 pub const AGENT_INSTALLATION: &[(&str, OnInstall)] = classify!(AgentBindings {
 	model: OnInstall::Dependency,
-	reference_embedding: OnInstall::Protected,
 	instructions: OnInstall::Overridable,
 	bindings: OnInstall::Dependency,
 	remove_default: OnInstall::Protected,
@@ -143,7 +118,7 @@ pub const AGENT_INSTALLATION: &[(&str, OnInstall)] = classify!(AgentBindings {
 });
 
 /// A Model references no other definition, so an installer may fit all of it
-/// to the receiving Tenant. The result is validated like a new Model.
+/// to the receiving Workspace. The result is validated like a new Model.
 pub const MODEL_INSTALLATION: &[(&str, OnInstall)] = classify!(ModelConfig {
 	provider: OnInstall::Overridable,
 	model_id: OnInstall::Overridable,
@@ -166,22 +141,6 @@ pub const MODEL_INSTALLATION: &[(&str, OnInstall)] = classify!(ModelConfig {
 	cost: OnInstall::Overridable,
 	cache_mode: OnInstall::Overridable,
 	model_family: OnInstall::Overridable,
-});
-
-/// The `context_source` declaration of a Source or a Memory. An installer may
-/// set all of it, as before this table: validation holds `provider` and
-/// `operation` to the adapter, which stays as published, and `tools` names
-/// definitions of the receiving Tenant that admission checks.
-pub const SOURCE_INSTALLATION: &[(&str, OnInstall)] = classify!(SourceDeclaration {
-	provider: OnInstall::Overridable,
-	operation: OnInstall::Overridable,
-	tools: OnInstall::Overridable,
-	pin: OnInstall::Overridable,
-	volatility: OnInstall::Overridable,
-	query: OnInstall::Overridable,
-	refresh: OnInstall::Overridable,
-	disclosure: OnInstall::Overridable,
-	required_home: OnInstall::Overridable,
 });
 
 #[cfg(test)]

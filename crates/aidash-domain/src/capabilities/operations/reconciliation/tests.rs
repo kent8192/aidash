@@ -1,68 +1,54 @@
 use super::*;
-use crate::RunPhase;
+use crate::task::{AgentRef, GoalText, Leave, NewTask, RunKind, Task};
+use chrono::{Duration, Utc};
 use rstest::{fixture, rstest};
 use serde_json::json;
+
 #[fixture]
 fn operation() -> Snapshot {
 	Snapshot {
 		id: Uuid::from_u128(1),
-		area_id: Uuid::from_u128(2),
-		run_id: Uuid::from_u128(3),
-		tenant: "tenant".into(),
-		principal: "owner".into(),
-		credential_id: Uuid::from_u128(4),
-		subjects: json!(["owner"]),
+		workspace_id: Uuid::from_u128(2).into(),
+		run_id: Uuid::from_u128(3).into(),
 		digest: "digest".into(),
 		kind: "shell".into(),
 		state: OperationState::Submitted,
-		epoch: 5,
-		generation: 6,
-		revision: 7,
-		policy_revision: 8,
 		input: json!({"command":"echo fixture","seconds":1}),
 		result: json!({}),
 		runner_instance: Some("runner".into()),
 	}
 }
 #[fixture]
-fn run() -> RunMetadata {
-	RunMetadata {
-		id: Uuid::from_u128(3),
-		task_id: Uuid::from_u128(9),
-		thread_id: Uuid::from_u128(10),
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
-		home_node: "aidash://local".into(),
-		agent_id: "agent".into(),
-		agent_version: "1".into(),
-		phase: RunPhase::Ready,
-		control: RunControl::Active,
-		step: 0,
-		revision: 1,
-		observed_input_seq: 0,
-		ledger_worker_ready: true,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at: chrono::Utc::now(),
-	}
-}
-#[fixture]
-fn area() -> Area {
-	Area {
-		id: Uuid::from_u128(2),
-		thread_id: Uuid::from_u128(10),
-		generation: 6,
-		revision: 7,
-		epoch: 5,
-		manifest: json!([]),
-	}
+fn run() -> TaskRun {
+	let now = chrono::DateTime::<Utc>::UNIX_EPOCH;
+	let (task, _) = Task::start(
+		NewTask {
+			id: Uuid::from_u128(9).into(),
+			workspace_id: Uuid::from_u128(2).into(),
+			requester: Uuid::from_u128(4).into(),
+			title: "Run a command".into(),
+			goal: GoalText::parse("Display the fixture").unwrap(),
+			limits: Default::default(),
+			duty_event_id: None,
+		},
+		now,
+	)
+	.unwrap();
+	TaskRun::ready(
+		Uuid::from_u128(3).into(),
+		&task,
+		RunKind::Participant,
+		AgentRef {
+			agent_id: "agent".into(),
+			agent_version: "1.0.0".into(),
+		},
+		now,
+	)
 }
 #[fixture]
 fn limits() -> Limits {
 	Limits {
 		admission: true,
-		working_bytes: 1024,
 		output_bytes: 1024,
 		read_bytes: 8,
 		maximum_seconds: 600,
@@ -74,6 +60,8 @@ fn limits() -> Limits {
 #[case::running("running", true)]
 #[case::cancelling("cancelling", true)]
 #[case::completed("completed", false)]
+#[case::failed("failed", false)]
+#[case::cancelled("cancelled", false)]
 #[case::withdrawn("withdrawn", false)]
 #[case::uncertain("uncertain", false)]
 fn reconciliation_only_drives_the_original_active_states(
@@ -83,25 +71,6 @@ fn reconciliation_only_drives_the_original_active_states(
 ) {
 	operation.state = state.parse().unwrap();
 	assert_eq!(operation.active(), active);
-}
-#[rstest]
-#[case::same("same", true)]
-#[case::epoch("epoch", false)]
-#[case::generation("generation", false)]
-#[case::revision("revision", false)]
-fn a_writer_must_match_every_area_fence(
-	operation: Snapshot,
-	mut area: Area,
-	#[case] change: &str,
-	#[case] allowed: bool,
-) {
-	match change {
-		"epoch" => area.epoch += 1,
-		"generation" => area.generation += 1,
-		"revision" => area.revision += 1,
-		_ => {}
-	}
-	assert_eq!(operation.writer_matches(&area), allowed);
 }
 #[rstest]
 #[case::first_submission(None, false, false)]
@@ -120,23 +89,51 @@ fn cancellation_needs_positive_runner_identity_instead_of_first_submission_seman
 }
 #[rstest]
 #[case::active("active", false)]
+#[case::taken_up_by_another_worker("moved", false)]
+#[case::waiting_for_the_command("waiting", false)]
+#[case::waiting_for_a_person("human", false)]
+#[case::retired("retired", true)]
+#[case::failed("failed", true)]
 #[case::profile_disabled("disabled", true)]
 #[case::cancel_request("operation", true)]
-#[case::run_cancelled("control", true)]
-#[case::run_terminal("terminal", true)]
-fn narrowing_authority_switches_to_cancellation(
+#[case::run_stopped("stopped", true)]
+#[case::run_completed("completed", true)]
+fn a_command_is_stopped_only_when_asked_or_when_its_run_ended(
 	mut operation: Snapshot,
-	mut run: RunMetadata,
+	mut run: TaskRun,
 	mut limits: Limits,
 	#[case] change: &str,
 	#[case] cancelling: bool,
 ) {
+	let now = run.last_progress_at;
+	let lease = Duration::seconds(30);
+	let authority = run.acquire("first", lease, now).unwrap();
 	match change {
+		"active" => {}
+		"moved" => {
+			run.acquire("next", lease, now + lease).unwrap();
+		}
+		"waiting" => run.leave(&authority, Leave::ForOperation, now).unwrap(),
+		"human" => run.leave(&authority, Leave::ForHuman, now).unwrap(),
+		"retired" => run.leave(&authority, Leave::Retire, now).unwrap(),
+		"failed" => run.leave(&authority, Leave::Failed, now).unwrap(),
 		"disabled" => limits.admission = false,
 		"operation" => operation.state = OperationState::Cancelling,
-		"control" => run.control = RunControl::Cancelled,
-		"terminal" => run.phase = RunPhase::Completed,
-		_ => {}
+		"stopped" => run.stop(),
+		"completed" => run.wind_down(),
+		other => panic!("unexpected transition {other}"),
 	}
 	assert_eq!(operation.cancelling(limits, &run), cancelling);
+}
+
+#[rstest]
+fn what_a_worker_learned_is_written_only_over_the_operation_it_read(operation: Snapshot) {
+	assert!(state_matches(&operation, &operation, false, false));
+	assert!(!state_matches(&operation, &operation, true, false));
+	let mut moved = operation.clone();
+	moved.result = json!({"preview":"more output"});
+	assert!(!state_matches(&moved, &operation, false, false));
+	let mut ended = operation.clone();
+	ended.state = OperationState::Completed;
+	assert!(!state_matches(&ended, &ended, false, false));
 }
