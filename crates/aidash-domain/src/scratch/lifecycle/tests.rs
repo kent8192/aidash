@@ -116,6 +116,46 @@ impl Script {
 	fn final_key(&self) -> CheckpointKey {
 		CheckpointKey::Final(self.slot.layer.task_generation)
 	}
+
+	fn saved(&mut self, checkpoint: CheckpointKey, digest: &str, now: i64) {
+		self.see(
+			ObservationKind::SnapshotUploaded {
+				checkpoint,
+				digest: digest.into(),
+				bytes: 10,
+			},
+			now,
+		);
+	}
+
+	/// The copy that is read for the copy `asked`.
+	fn since(&self, asked: Uuid) -> Option<&str> {
+		self.slot
+			.copy_since(asked)
+			.and_then(|copy| copy.digest.as_deref())
+	}
+
+	/// The copy that holds all the Layer holds.
+	fn resting(&self) -> Option<&str> {
+		self.slot
+			.resting_copy()
+			.and_then(|copy| copy.digest.as_deref())
+	}
+
+	/// Resume the stowed Layer in a second Pod, up to its first report.
+	fn resume(&mut self, now: i64) {
+		self.run(Event::Place { pod_id: POD }, now);
+		self.see(
+			ObservationKind::PodStarted {
+				uid: "u2".into(),
+				node: "n1".into(),
+				ready: true,
+				claim_uid: "c2".into(),
+			},
+			now + 1,
+		);
+		assert_eq!(self.slot.pod.as_ref().unwrap().state, PodState::Running);
+	}
 }
 
 #[test]
@@ -902,6 +942,166 @@ fn copy_needed_requests_and_saves_a_copy_checkpoint() {
 	);
 	assert_eq!(script.slot.checkpoints[0].state, CheckpointState::Saved);
 	assert_eq!(script.slot.checkpoints[0].digest.as_deref(), Some("copy-1"));
+}
+
+#[test]
+fn a_fresh_copy_is_taken_beside_a_capture_already_asked_for() {
+	let mut script = Script::running();
+	let (child, completion) = (Uuid::from_u128(11), Uuid::from_u128(12));
+	script.run(Event::CopyNeeded { id: child }, 2);
+	script.run(Event::FreshCopyNeeded { id: completion }, 3);
+	assert_eq!(
+		script.commands,
+		[Command::TakeSnapshot {
+			checkpoint: CheckpointKey::Copy(completion),
+			task_generation: NonZeroU64::MIN,
+		}]
+	);
+	assert_eq!(
+		script.run(Event::FreshCopyNeeded { id: completion }, 3),
+		Some(Ignored::Duplicate)
+	);
+	assert!(script.commands.is_empty());
+
+	script.saved(CheckpointKey::Copy(child), "before", 4);
+	assert_eq!(script.since(completion), None);
+	script.saved(CheckpointKey::Copy(completion), "completed", 5);
+	assert_eq!(script.since(completion), Some("completed"));
+}
+
+/// #2710: the copy of an earlier Stint does not hold what the last one wrote.
+#[test]
+fn an_earlier_copy_is_never_read_for_a_fresh_one() {
+	let mut script = Script::running();
+	let stint = |n| CheckpointKey::Stint(Uuid::from_u128(n));
+	let completion = Uuid::from_u128(12);
+	script.run(
+		Event::StintEnded {
+			stint_id: Uuid::from_u128(1),
+		},
+		2,
+	);
+	script.saved(stint(1), "first Stint", 3);
+	script.run(Event::FreshCopyNeeded { id: completion }, 4);
+	assert_eq!(script.since(completion), None);
+
+	// The end of the last Stint is delivered after the completion.
+	script.run(
+		Event::StintEnded {
+			stint_id: Uuid::from_u128(2),
+		},
+		5,
+	);
+	script.saved(stint(2), "last Stint", 6);
+	assert_eq!(script.since(completion), Some("last Stint"));
+}
+
+#[test]
+fn the_final_copy_is_read_for_a_layer_that_was_being_saved_already() {
+	let mut script = Script::running();
+	let completion = Uuid::from_u128(12);
+	script.run(
+		Event::StintEnded {
+			stint_id: Uuid::from_u128(1),
+		},
+		2,
+	);
+	script.saved(CheckpointKey::Stint(Uuid::from_u128(1)), "first Stint", 3);
+	script.run(Event::Wait, 4);
+	assert_eq!(
+		script.run(Event::FreshCopyNeeded { id: completion }, 5),
+		Some(Ignored::Unexpected)
+	);
+	assert_eq!(script.since(completion), None, "the final copy is to come");
+	script.saved(script.final_key(), "final", 6);
+	assert_eq!(script.slot.layer.state, LayerState::Releasing);
+	assert_eq!(script.since(completion), Some("final"));
+	script.stopped(7);
+	assert_eq!(script.since(completion), Some("final"));
+
+	script.see(ObservationKind::VolumeGone { claim_uid: None }, 8);
+	assert_eq!(script.slot.layer.state, LayerState::Stowed);
+	assert_eq!(script.since(completion), Some("final"));
+
+	// Once a sandbox mounted the next volume, the final copy of the last one is
+	// no longer the newest state.
+	script.resume(9);
+	assert_eq!(script.since(completion), None);
+}
+
+/// A look at a Layer that others still write to asks what it holds now. A named
+/// copy answers what it held when the name was first asked for, so after a
+/// resume the same name gives the copy from before it.
+#[test]
+fn a_resumed_layer_rests_only_on_the_final_copy_of_its_last_pod() {
+	let mut script = Script::running();
+	let look = Uuid::from_u128(12);
+	script.run(Event::FreshCopyNeeded { id: look }, 2);
+	script.saved(CheckpointKey::Copy(look), "running", 3);
+	assert_eq!(script.resting(), None, "a sandbox may still write");
+
+	script.run(Event::Wait, 4);
+	assert_eq!(script.resting(), None, "the final copy is to come");
+	script.saved(script.final_key(), "first", 5);
+	assert_eq!(script.slot.layer.state, LayerState::Releasing);
+	assert_eq!(script.resting(), Some("first"));
+	script.stopped(6);
+	assert_eq!(script.resting(), Some("first"));
+	script.see(ObservationKind::VolumeGone { claim_uid: None }, 7);
+	assert_eq!(script.slot.layer.state, LayerState::Stowed);
+	assert_eq!(script.resting(), Some("first"));
+
+	script.resume(8);
+	assert_eq!(
+		script.run(Event::FreshCopyNeeded { id: look }, 10),
+		Some(Ignored::Duplicate)
+	);
+	assert_eq!(script.since(look), Some("first"), "the name is spent");
+	assert_eq!(script.resting(), None, "a sandbox writes again");
+
+	script.run(Event::Wait, 11);
+	assert_eq!(script.resting(), None);
+	script.saved(script.final_key(), "second", 12);
+	assert_eq!(script.resting(), Some("second"));
+	script.see(
+		ObservationKind::TerminationConfirmed { uid: "u2".into() },
+		13,
+	);
+	script.see(ObservationKind::VolumeGone { claim_uid: None }, 14);
+	assert_eq!(script.slot.layer.state, LayerState::Stowed);
+	assert_eq!(script.resting(), Some("second"));
+}
+
+/// Until a lost Pod is proved stopped, its sandbox may still write, and what it
+/// wrote may never be saved. The Layer gives no copy before that is settled.
+#[test]
+fn a_layer_whose_pod_was_lost_rests_once_the_loss_is_settled() {
+	let mut script = Script::running();
+	script.run(
+		Event::StintEnded {
+			stint_id: Uuid::from_u128(1),
+		},
+		2,
+	);
+	script.saved(CheckpointKey::Stint(Uuid::from_u128(1)), "first Stint", 3);
+	let pod = script.slot.pod.clone().unwrap();
+	let lapse = pod.lease_expires_at.unwrap().timestamp();
+	script.run(Event::Tick, lapse);
+	assert_eq!(script.slot.pod.as_ref().unwrap().state, PodState::Lost);
+	assert_eq!(script.slot.layer.state, LayerState::Active);
+	assert_eq!(script.resting(), None);
+
+	let task_generation = script.slot.layer.task_generation;
+	script.run(
+		observed_about(
+			Some(pod.generation),
+			task_generation,
+			ObservationKind::TerminationConfirmed { uid: "u1".into() },
+		),
+		lapse + 1,
+	);
+	assert_eq!(script.slot.layer.state, LayerState::Recovering);
+	assert_eq!(script.resting(), Some("first Stint"));
 }
 
 #[test]

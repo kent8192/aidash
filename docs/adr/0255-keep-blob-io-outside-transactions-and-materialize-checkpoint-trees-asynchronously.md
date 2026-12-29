@@ -270,7 +270,8 @@ archive across all seven consumers:
    Queue logical Item Layer input sharing (`fold.rs:941–974`).
 2. **Retry inheritance (`fold::RetrySource::Layer`)**: Preserves
    `require_complete`, previous-attempt provenance and retained/result fallback.
-3. **Fold (`fold.rs`)**: Reads Upper manifest + consumer patch semantics to
+3. **Fold (`fold.rs`)**: Reads the copy its Task's completion asked for, or a
+   later one (ADR 0219 decision 4): Upper manifest + consumer patch semantics to
    preserve upper-only filtering, ignore rules, plugin validation, child merges
    and cleanup receipts. Defers via `TaskLayer.fold_pending` and updates
    `events.rs` selection predicates so `Pending` materializations do not spin

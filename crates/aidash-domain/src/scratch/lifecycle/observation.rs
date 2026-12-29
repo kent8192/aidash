@@ -27,10 +27,11 @@ pub enum PodEndReason {
 pub enum CheckpointKey {
 	/// Captured at the end of a Stint.
 	Stint(Uuid),
-	/// Captured on demand for a child Task or Stint rebase (#1735).
+	/// Captured on demand: for a child Task or Stint rebase (#1735), or for the
+	/// Fold of a completing Task, then named after its Completion Message (#2710).
 	Copy(Uuid),
-	/// Captured after the last Pod of a Task generation stopped, before the
-	/// volume may go.
+	/// Captured from the last Pod of a Task generation once it takes no more
+	/// commands, before the Pod and its volume may go (ADR 0278).
 	Final(NonZeroU64),
 }
 
