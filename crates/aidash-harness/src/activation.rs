@@ -693,15 +693,12 @@ impl Runtime {
 			} else {
 				next_scan.min(Duration::from_millis(400))
 			};
-			let capped_for_scan = !scan_in_flight && !audit_in_flight && pull_budget == next_scan;
 			let mut stage = "fetch";
 			let delivery = tokio::time::timeout(pull_budget, broker.fetch())
 				.await
 				.unwrap_or_else(|_| {
-					if capped_for_scan
-						|| self.recovery_window(cadence).0.is_zero()
-						|| self.audit_window().0.is_zero()
-					{
+					// The slot's time budget bounds a pull, not the broker's health.
+					if broker.connected() && !broker.disconnected() {
 						Ok(None)
 					} else {
 						stage = "pull_timeout";

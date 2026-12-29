@@ -100,6 +100,11 @@ async fn main() -> ExitCode {
 				return ExitCode::FAILURE;
 			}
 
+			if let Err(error) = aidash_test_infra::container_owner::transfer_to_runner() {
+				eprintln!("aidash-test-env: transfer ownership: {error}");
+				return ExitCode::FAILURE;
+			}
+
 			println!("export {ENV_POSTGRES_URL}={}", shell_quote(&database_url));
 			println!(
 				"export {ENV_PKI_DIR}={}",

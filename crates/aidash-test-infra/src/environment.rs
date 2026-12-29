@@ -29,7 +29,7 @@ pub const TEST_BOUND: Duration = Duration::from_secs(600);
 /// Disposable service endpoints arranged for integration tests.
 ///
 /// Shared environments keep containers alive for the entire process (cleaned up
-/// by `#[ctor::dtor]`) or reuse externally injected services from `aidash-test-env`.
+/// by an independent watcher) or reuse externally injected services from `aidash-test-env`.
 /// Isolated environments own dedicated durable containers dropped with the fixture.
 #[derive(Debug)]
 pub struct TestEnvironment {
@@ -194,7 +194,7 @@ static SHARED_ENVIRONMENT: OnceCell<Arc<TestEnvironment>> = OnceCell::const_new(
 ///
 /// Reuses externally injected `AIDASH_TEST_POSTGRES_URL` / `AIDASH_TEST_NATS_URL`
 /// when present; otherwise starts each service once per test process and removes
-/// it on process exit via `#[ctor::dtor]`.
+/// it on process exit via the owner watcher.
 #[rstest::fixture]
 pub fn test_environment() -> EnvironmentFuture {
 	async move {

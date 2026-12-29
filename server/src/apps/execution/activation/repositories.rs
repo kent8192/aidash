@@ -1,4 +1,5 @@
 //! PostgreSQL adapters share worker pools, Visibility Epochs and authorized execution.
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::{Error, Result, database::visibility::VisibilityEpoch, harness::Harness};
 use aidash_application::ports::activation::*;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
@@ -244,6 +245,43 @@ impl VisibilityScope for Visibility {
 	}
 }
 
+/// A notification names an exact row. Only absence can settle it as gone or
+/// invalid. On a miss, distinguish a skipped row with an unlocked snapshot
+/// read, so the broker can redeliver without a failed SQL statement.
+async fn notification_row(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	id: Uuid,
+) -> Result<Option<crate::database::native::Row>> {
+	let target = || {
+		Query::select()
+			.from(Alias::new(resource.name()))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_owned()
+	};
+	let locked = lock_order::query_optional(
+		tx,
+		resource,
+		vec![LockKey::Uuid(id)],
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
+		target().column(ColumnRef::Asterisk).to_owned(),
+		None,
+	)
+	.await?;
+	if locked.is_none() {
+		let (sql, values) = target().column("id").build(PostgresQueryBuilder);
+		if tx
+			.fetch_optional(&sql, convert_values(values))
+			.await?
+			.is_some()
+		{
+			return Err(Error::SweepBusy(resource.name()));
+		}
+	}
+	Ok(locked)
+}
+
 #[async_trait]
 impl ClaimScope for scheduling::Scope<&mut dyn TransactionExecutor> {
 	async fn read_run(&mut self, id: Uuid) -> aidash_application::Result<RawRun> {
@@ -261,51 +299,24 @@ impl ClaimScope for scheduling::Scope<&mut dyn TransactionExecutor> {
 		.map_err(error)
 	}
 	async fn lock_run(&mut self, id: Uuid) -> aidash_application::Result<Option<RawRun>> {
-		let mut query = Query::select();
-		query
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(id)));
-		crate::database::lock_order::query_optional(
-			&mut *self.tx,
-			crate::database::lock_order::LockResource::TaskExecutions,
-			vec![crate::database::lock_order::LockKey::Uuid(id)],
-			crate::database::lock_order::LockMode::Update,
-			Some(crate::database::lock_order::NonBlocking::Nowait),
-			query,
-			None,
-		)
-		.await
-		.map_err(|e| {
-			if e.has_database_code("55P03") {
-				aidash_application::Error::RunLockContended
-			} else {
-				error(e)
-			}
-		})?
-		.map(|row| scheduling::raw(row.into_inner()))
-		.transpose()
-		.map_err(error)
+		notification_row(self.tx, LockResource::TaskExecutions, id)
+			.await
+			.map_err(|e| {
+				if crate::database::sweep::busy(&e) {
+					aidash_application::Error::RunLockContended
+				} else {
+					error(e)
+				}
+			})?
+			.map(|row| scheduling::raw(row.into_inner()))
+			.transpose()
+			.map_err(error)
 	}
 	async fn lock_obligation(
 		&mut self,
 		id: Uuid,
 	) -> aidash_application::Result<Option<Obligation>> {
-		let mut query = Query::select();
-		query
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("run_activations"))
-			.and_where(Expr::col("id").eq(Expr::value(id)));
-		let result = crate::database::lock_order::query_optional(
-			&mut *self.tx,
-			crate::database::lock_order::LockResource::RunActivations,
-			vec![crate::database::lock_order::LockKey::Uuid(id)],
-			crate::database::lock_order::LockMode::Update,
-			Some(crate::database::lock_order::NonBlocking::Nowait),
-			query,
-			None,
-		)
-		.await;
+		let result = notification_row(self.tx, LockResource::RunActivations, id).await;
 		crate::database::sweep::record("activation_obligation", id, &result);
 		if result.as_ref().is_err_and(crate::database::sweep::busy) {
 			return Err(aidash_application::Error::ActivationObligationBusy);

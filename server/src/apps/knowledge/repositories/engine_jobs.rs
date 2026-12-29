@@ -787,7 +787,7 @@ where
 
 /// Run a settlement write through `LeasedSettlement`.
 /// - Each pass enforces one absolute wall-clock deadline across retries and locks.
-/// - `08007` / unconfirmed rollback halts immediately without retrying.
+/// - An ambiguous outcome ends the pass and delays the handoff to a fenced save.
 /// - Lock contention (`55P03` / `40P01` / `40001`) stops once `policy` expires.
 /// - Connection/pool outages keep waiting in fresh bounded passes under claim fencing (#728).
 async fn settle_while_claimed_with_deadline<Write, Fut>(
@@ -804,8 +804,13 @@ where
 	loop {
 		match settle_claim_once(policy, &mut write).await {
 			Ok(()) => return Ok(()),
-			Err(SettlementError::AmbiguousCommit { error, .. })
-			| Err(SettlementError::NonRetryable { error, .. }) => return Err(error),
+			Err(SettlementError::AmbiguousCommit { error, .. }) => {
+				// persist_result spaces its retries, but starts its first write
+				// immediately on a fresh root. Pace that handoff too.
+				tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+				return Err(error);
+			}
+			Err(SettlementError::NonRetryable { error, .. }) => return Err(error),
 			Err(SettlementError::RetryExhausted { error, .. }) if is_outage_error(&error) => {
 				let now = tokio::time::Instant::now();
 				if now.duration_since(reported) >= std::time::Duration::from_secs(60) {
@@ -824,7 +829,7 @@ where
 					);
 				}
 				let fraction = (Uuid::new_v4().as_u128() % 1_000_001) as f64 / 1_000_000.0;
-				tokio::time::sleep(ceiling.mul_f64(fraction)).await;
+				tokio::time::sleep(ceiling.mul_f64(0.5 + fraction / 2.0)).await;
 				ceiling = ceiling
 					.saturating_mul(2)
 					.min(std::time::Duration::from_secs(2));
@@ -842,6 +847,35 @@ where
 	Fut: std::future::Future<Output = Result<()>>,
 {
 	settle_while_claimed_with_deadline(SETTLE_POLICY, |_| write()).await
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn ambiguous_engine_settlement_waits_before_the_next_fenced_save() {
+	use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
+	use std::time::Duration;
+
+	for code in ["08007", "transaction_rollback_unconfirmed"] {
+		let started = tokio::time::Instant::now();
+		let mut attempts = 0;
+		let mut policy = SETTLE_POLICY;
+		policy.retry.max_attempts = 1;
+		let error = settle_while_claimed_with_deadline(policy, |_| {
+			attempts += 1;
+			async {
+				Err(Error::Framework(
+					DatabaseError::new(DatabaseErrorKind::Connection, "no answer")
+						.with_code(code)
+						.into(),
+				))
+			}
+		})
+		.await
+		.unwrap_err();
+		assert!(error.has_database_code(code) && is_unsettled(&error));
+		assert_eq!(attempts, 1);
+		assert!((Duration::from_millis(100)..=Duration::from_secs(2)).contains(&started.elapsed()));
+	}
 }
 
 /// The most bytes of an error's text a job keeps in `last_error_detail`.

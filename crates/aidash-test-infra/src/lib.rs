@@ -5,6 +5,7 @@
 //! `enterprise/server` integration tests all share one implementation without
 //! cyclic `dev-dependencies` (ADR 0269).
 
+pub mod container_owner;
 pub mod default_scratch;
 pub mod environment;
 pub mod isolated;
@@ -12,6 +13,7 @@ pub mod migrations;
 pub mod nats;
 pub mod postgres;
 pub mod process_authority;
+pub mod redis;
 pub mod workload_pki;
 
 pub use workload_pki as pki;
@@ -26,15 +28,7 @@ pub const ENV_NATS_URL: &str = "AIDASH_TEST_NATS_URL";
 /// Environment variable supplying the PKI root directory of externally managed fixtures.
 pub const ENV_PKI_DIR: &str = "AIDASH_TEST_PKI_DIR";
 
-static OWNED_CONTAINERS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(Default::default);
 static OWNED_DIRS: LazyLock<Mutex<Vec<PathBuf>>> = LazyLock::new(Default::default);
-
-/// Register a Docker container ID owned by this process for removal on exit.
-pub(crate) fn register_owned_container(id: impl Into<String>) {
-	if let Ok(mut guard) = OWNED_CONTAINERS.lock() {
-		guard.push(id.into());
-	}
-}
 
 /// Register a temporary directory owned by this process for removal on exit.
 pub(crate) fn register_owned_dir(path: PathBuf) {
@@ -49,18 +43,13 @@ pub(crate) fn register_owned_dir(path: PathBuf) {
 /// are never registered here; their lifecycle belongs to the outer runner (`aidash-test-env`).
 #[ctor::dtor]
 fn cleanup_owned_resources() {
-	if let Ok(mut containers) = OWNED_CONTAINERS.lock() {
-		for id in containers.drain(..) {
-			let _ = std::process::Command::new("docker")
-				.args(["rm", "-f", &id])
-				.stdout(std::process::Stdio::null())
-				.stderr(std::process::Stdio::null())
-				.status();
-		}
-	}
+	container_owner::finish();
 	if let Ok(mut dirs) = OWNED_DIRS.lock() {
 		for dir in dirs.drain(..) {
 			let _ = std::fs::remove_dir_all(dir);
 		}
 	}
 }
+
+#[cfg(test)]
+mod cleanup_tests;
