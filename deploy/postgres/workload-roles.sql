@@ -17,14 +17,14 @@ BEGIN
     ELSE
       -- Managed PostgreSQL (e.g. Cloud SQL cloudsqlsuperuser) rejects
       -- NOSUPERUSER/NOREPLICATION/NOBYPASSRLS in ALTER ROLE even when false.
-      IF EXISTS (
-        SELECT FROM pg_roles
-        WHERE rolname = r AND (rolsuper OR rolreplication OR rolbypassrls)
-      ) THEN
-        RAISE EXCEPTION 'managed role bootstrap refused: existing role % holds forbidden privileged attributes', r;
-      END IF;
       EXECUTE format('ALTER ROLE %I %s NOCREATEDB NOCREATEROLE INHERIT PASSWORD NULL',
                      r, is_login);
+    END IF;
+    IF EXISTS (
+      SELECT FROM pg_roles
+      WHERE rolname = r AND (rolsuper OR rolreplication OR rolbypassrls)
+    ) THEN
+      RAISE EXCEPTION 'role bootstrap refused: % must be NOSUPERUSER NOREPLICATION NOBYPASSRLS', r;
     END IF;
   END LOOP;
   IF NOT is_super AND NOT pg_has_role(current_user, 'aidash_owner', 'MEMBER') THEN

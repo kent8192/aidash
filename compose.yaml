@@ -1,10 +1,9 @@
 # Cloud development stack. Independent Auth/Marketplace profiles live in
 # enterprise/compose.yaml; see enterprise/deploy/local/README.md.
-name: ${COMPOSE_PROJECT_NAME:-aidash-dev}
+name: ${COMPOSE_PROJECT_NAME:-aidash-workspace-dev}
 services:
   postgres:
     image: aidash-postgres:17-pgvector-0.8.7
-    # Two Nodes run separate server/worker and framework/store pools.
     # Lock waits over one second reach the log, naming the holder (#1823).
     command:
       [
@@ -20,7 +19,7 @@ services:
       dockerfile: deploy/postgres/Dockerfile
     environment:
       POSTGRES_USER: aidash
-      POSTGRES_DB: aidash_a
+      POSTGRES_DB: aidash_workspace
       AIDASH_ISSUER_HOST: backend
       AIDASH_ENROLMENT: compose
     ports:
@@ -30,7 +29,8 @@ services:
       - postgres-enrolment:/run/aidash/enrolment
       - workload-trust:/run/aidash/trust:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U aidash -d aidash_a"]
+      test:
+        ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U aidash -d aidash_workspace"]
       interval: 2s
       timeout: 5s
       retries: 30
@@ -44,9 +44,9 @@ services:
         required: false
     environment:
       AIDASH_WORKLOAD_ISSUER_FILE: /run/aidash/issuer.json
-      AIDASH_DEPLOYMENT_ID: ${AIDASH_DEPLOYMENT_ID:-aidash://node-a}
+      AIDASH_DEPLOYMENT_ID: ${AIDASH_DEPLOYMENT_ID:-aidash://workspace-local}
       REINHARDT_SECRET_KEY: ${REINHARDT_SECRET_KEY:-development-framework-key-only}
-      DATABASE_URL: postgres://aidash_owner@postgres:5432/aidash_a?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key
+      DATABASE_URL: postgres://aidash_owner@postgres:5432/aidash_workspace?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key
       NATS_URL: tls://nats:4222
       AIDASH_ACTIVATION_NAMESPACE: ${AIDASH_ACTIVATION_NAMESPACE:-default}
     configs:
@@ -58,7 +58,7 @@ services:
     entrypoint: [sh, -ec]
     command:
       - |
-        for db in aidash_a aidash_b aidash_test; do
+        for db in aidash_workspace aidash_test; do
           local-dev-db "postgres://aidash_owner@postgres:5432/$$db?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key"
         done
         aidash activation-provision
@@ -72,7 +72,7 @@ services:
       AIDASH_ENROLMENT: compose
       AIDASH_ISSUER_HOST: backend
       AIDASH_ACTIVATION_NAMESPACE: ${AIDASH_ACTIVATION_NAMESPACE:-default}
-      AIDASH_DEPLOYMENT_ID: ${AIDASH_DEPLOYMENT_ID:-aidash://node-a}
+      AIDASH_DEPLOYMENT_ID: ${AIDASH_DEPLOYMENT_ID:-aidash://workspace-local}
     ports:
       - "127.0.0.1:${AIDASH_NATS_PORT:-42270}:4222"
     volumes:
@@ -146,13 +146,13 @@ services:
       - path: .env
         required: false
     environment:
-      DATABASE_URL: postgres://aidash_server@postgres:5432/aidash_a?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key
+      DATABASE_URL: postgres://aidash_server@postgres:5432/aidash_workspace?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key
       NATS_URL: tls://nats:4222
       AIDASH_ACTIVATION_NAMESPACE: ${AIDASH_ACTIVATION_NAMESPACE:-default}
       AIDASH_WORKLOAD_ISSUER_FILE: /run/aidash/issuer.json
       AIDASH_SSE_RECONCILE_INTERVAL_MS: ${AIDASH_SSE_RECONCILE_INTERVAL_MS:-5000}
       AIDASH_SSE_BACKPRESSURE_TIMEOUT_SECONDS: ${AIDASH_SSE_BACKPRESSURE_TIMEOUT_SECONDS:-30}
-      AIDASH_DEPLOYMENT_ID: ${AIDASH_DEPLOYMENT_ID:-aidash://node-a}
+      AIDASH_DEPLOYMENT_ID: ${AIDASH_DEPLOYMENT_ID:-aidash://workspace-local}
       AIDASH_ENDPOINT: ${AIDASH_ENDPOINT:-http://127.0.0.1:${AIDASH_BACKEND_PORT:-18080}}
       AIDASH_LISTEN: 0.0.0.0:8080
       OTEL_SERVICE_NAME: aidash-server
@@ -215,10 +215,10 @@ services:
       - path: .env
         required: false
     environment:
-      DATABASE_URL: postgres://aidash_worker@postgres:5432/aidash_a?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key
+      DATABASE_URL: postgres://aidash_worker@postgres:5432/aidash_workspace?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key
       NATS_URL: tls://nats:4222
       AIDASH_ACTIVATION_NAMESPACE: ${AIDASH_ACTIVATION_NAMESPACE:-default}
-      AIDASH_DEPLOYMENT_ID: ${AIDASH_DEPLOYMENT_ID:-aidash://node-a}
+      AIDASH_DEPLOYMENT_ID: ${AIDASH_DEPLOYMENT_ID:-aidash://workspace-local}
       AIDASH_ENDPOINT: ${AIDASH_ENDPOINT:-http://127.0.0.1:${AIDASH_BACKEND_PORT:-18080}}
       OTEL_SERVICE_NAME: aidash-worker
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-lgtm:4318
@@ -320,20 +320,15 @@ configs:
         "fingerprint_key": {"file": "/var/lib/aidash/provider-credentials/fingerprint-key"},
         "store": {"kind": "postgres", "master_key": {"file": "/var/lib/aidash/provider-credentials/master-key"}}
       }}
-  # Without a profile the Node admits no core work, so every Goal for an Agent
+  # Without a profile the server admits no core work, so every Goal for an Agent
   # with core capabilities fails with CAPABILITIES_DISABLED. The dev stack
   # admits it with the default limits and working storage in a volume. It has
   # no isolated Runner, so Sandboxed tools stay unavailable.
   capability-profile:
     content: |
       {"admission": true, "storage": "/var/lib/aidash/capabilities"}
-  # The Self-hosted Tenancy Rules leave Personal Tenants off. The dev stack turns
-  # them on, so a first Google sign-in works without a Deployment Administrator.
   local-settings:
     content: |
-      [tenancy]
-      personal_tenants = true
-
       [demo_data]
       enabled = true
 volumes:
