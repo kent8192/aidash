@@ -15,7 +15,7 @@ use crate::apps::workspaces::models::{
 use crate::apps::workspaces::serializers::tasks::TaskPage;
 use crate::apps::workspaces::services::snapshots;
 use crate::authorization::execution::conductor::settlement;
-use crate::database::leased_settlement::{DEFAULT_POLICY, SettlementPolicy, Settling};
+use crate::database::leased_settlement::{self, DEFAULT_POLICY, SettlementPolicy};
 use crate::database::native::Pool;
 use crate::{
 	Error, Result,
@@ -5326,7 +5326,7 @@ impl Store {
 				} else {
 					"run_step_save"
 				};
-				let mut pass = Settling::new(stage, STEP_SAVE_POLICY);
+				let mut pass = leased_settlement::Settling::new(stage, STEP_SAVE_POLICY);
 				let mut first = Some(attempt(outside, false).await);
 				let result = loop {
 					let (clock, _) = pass.next()?;
