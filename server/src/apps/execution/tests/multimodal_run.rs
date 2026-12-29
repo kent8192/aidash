@@ -2189,9 +2189,9 @@ async fn stored_result(
 #[tokio::test]
 async fn a_file_the_model_cannot_take_is_refused_with_the_copy_tool_as_a_way_forward(
 	#[future(awt)] fixture: common::ApplicationFixture,
-	selected_thread_requests: SelectedThreadRequests,
+	#[from(selected_thread_requests)] _requests: SelectedThreadRequests,
 	#[from(selected_thread_router)]
-	#[with(selected_thread_requests)]
+	#[with(_requests)]
 	_router: Arc<Router>,
 	#[future(awt)]
 	#[from(upstream)]

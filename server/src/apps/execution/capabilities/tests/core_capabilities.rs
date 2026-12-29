@@ -379,8 +379,8 @@ impl ObservedPod {
 			.collect();
 		json!({
 			"boot": Uuid::from_u128(1), "next": 0,
-			"observed_at": Utc::now().timestamp(),
-			"settled_at": Utc::now().timestamp(), "complete": true,
+			"observed_at": chrono::Utc::now().timestamp(),
+			"settled_at": chrono::Utc::now().timestamp(), "complete": true,
 			"snapshot": {"pods": pods, "volumes": volumes,
 				"nodes": [{"name": "stub-node", "uid": "n", "boot_id": "b"}]},
 			"observations": [],
