@@ -1155,7 +1155,7 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 		crate::database::test_root(async |outside| store.run(outside, &scope, reader_id).await)
 			.await
 			.unwrap();
-	start(reader.task_id).await;
+	let reader_task = start(reader.task_id).await;
 	if settle_via_evaluator {
 		// Commit the return without the dispatch that follows it in a worker, so
 		// that the evaluator finds the item ready for judgment.
@@ -1186,6 +1186,18 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 		})
 		.await;
 		assert_eq!(returned["status"], "returned");
+		// The reader's Run ends with words of its own, which the judge needs too.
+		let key = reader.completion_key();
+		store
+			.complete(
+				&scope,
+				reader_task.id,
+				reader_task.owner.as_deref().unwrap(),
+				&key,
+				&Completion::new(reader_task.id, &key, "No line is missing".into(), None),
+			)
+			.await
+			.unwrap();
 
 		let federation = f.clone();
 		let mut pass = tokio::spawn(async move { evaluation_pass(&federation).await });
@@ -1198,7 +1210,9 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 				},
 				Some((body, release)) = requests.recv() => {
 					judged += 1;
-					assert!(body.to_string().contains("Page one transcribed"), "{body}");
+					for words in ["Page one transcribed", "No line is missing"] {
+						assert!(body.to_string().contains(words), "{words}: {body}");
+					}
 					release.send(()).unwrap();
 				}
 			}

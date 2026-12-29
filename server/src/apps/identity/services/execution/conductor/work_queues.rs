@@ -8280,6 +8280,17 @@ async fn settle_in_tx_inner(
 					part_update = Some((ItemParticipantStatus::RetryPending, None));
 				} else if let Some(status) = status_without_host_return(&exec_ro, &participant_name)
 				{
+					if status == ItemParticipantStatus::Completed
+						&& let Some(queue) = state.runtime.queues.get_mut(&queue_name)
+					{
+						let source = exec_ro
+							.participants
+							.get(&participant_name)
+							.and_then(ItemParticipant::source);
+						queue.update_progress(&item_id, |prog| {
+							prog.record_closing_words(source, &participant_name, &completion.text);
+						});
+					}
 					let wait_reason = (status != ItemParticipantStatus::Completed)
 						.then(|| {
 							exec_ro
