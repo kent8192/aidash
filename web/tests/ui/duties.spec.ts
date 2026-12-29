@@ -86,6 +86,11 @@ test("a Duty is drafted, checked and only then enabled", async ({
     place.getByRole("textbox", { name });
   await expect(field(sender, "Webhook address")).toHaveValue(address);
   await expect(field(sender, "Signing secret")).toHaveValue(/^secret-/);
+  const body = await field(sender, "Body of each request").inputValue();
+  expect(JSON.parse(body)).toEqual({
+    external_event_key: "event-1",
+    payload: {},
+  });
   await sender.getByRole("button", { name: "Done" }).click();
   await expect(row).toContainText("Enabled");
   await row.getByText("What it does").click();

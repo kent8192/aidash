@@ -48,7 +48,7 @@ const copy = {
       "Enter the 6-digit code from your authenticator app to finish signing in.",
     enrollTitle: "Set up two-step verification",
     enrollHint:
-      "Your organization requires a second step. Add this key to an authenticator app, then enter the 6-digit code it shows.",
+      "This sign-in requires a second step. Add this key to an authenticator app, then enter the 6-digit code it shows.",
     enrollOptional:
       "Add this key to an authenticator app, then enter the 6-digit code it shows.",
     secret: "Setup key",
@@ -65,7 +65,7 @@ const copy = {
     unsupportedFactor:
       "Your account has a second step this page can't complete. Contact your administrator.",
     notEnabled:
-      "Two-step verification isn't enabled for your organization. Contact your administrator.",
+      "Two-step verification isn't enabled for this sign-in. Contact your administrator.",
     codeFailed: "Verification failed. Please try again.",
   },
   "ja-JP": {
@@ -93,7 +93,7 @@ const copy = {
       "認証アプリに表示される 6 桁のコードを入力して、サインインを完了してください。",
     enrollTitle: "2 段階認証を設定",
     enrollHint:
-      "組織で 2 段階認証が必須です。このキーを認証アプリに追加し、表示される 6 桁のコードを入力してください。",
+      "このサインインには 2 段階認証が必要です。このキーを認証アプリに追加し、表示される 6 桁のコードを入力してください。",
     enrollOptional:
       "このキーを認証アプリに追加し、表示される 6 桁のコードを入力してください。",
     secret: "設定キー",
@@ -111,7 +111,7 @@ const copy = {
     unsupportedFactor:
       "このアカウントには、このページで完了できない認証手段があります。管理者に連絡してください。",
     notEnabled:
-      "組織で 2 段階認証が有効になっていません。管理者に連絡してください。",
+      "このサインインでは 2 段階認証が有効になっていません。管理者に連絡してください。",
     codeFailed: "確認できませんでした。もう一度お試しください。",
   },
 } as const;

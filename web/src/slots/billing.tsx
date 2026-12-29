@@ -1,4 +1,4 @@
-/** The dashboard banner for a Billing Account's grace period or suspension. */
+/** The banner that says when the open Workspace's subscription is in trouble. */
 export function BillingNotice() {
   return null;
 }

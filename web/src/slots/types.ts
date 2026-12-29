@@ -17,13 +17,11 @@ export type SignInMethod = {
   Page:
     | ComponentType<SignInPageProps>
     | LazyExoticComponent<ComponentType<SignInPageProps>>;
-  /** The button label on the dashboard's connection card. */
+  /** The button on the card that opens `Page` to a signed-out person. */
   label: Record<Locale, string>;
 };
 
 export type AccountEntriesProps = {
   /** The `provider` that `/auth/config` reported. */
   provider: string;
-  /** The authorities of this sign-in; empty for a bearer credential. */
-  mappings: readonly { id: string }[];
 };

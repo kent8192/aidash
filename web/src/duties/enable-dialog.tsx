@@ -26,6 +26,9 @@ const text = localized(
     sender: "Set up the sender",
     senderHelp:
       "The Duty is enabled. The service that sends its events has to sign the body of each request with this secret (HMAC-SHA256, in hex) and send the header X-Hub-Signature-256: sha256=<signature>.",
+    body: "Body of each request",
+    bodyHelp:
+      "Give every event its own key. Sending the same key again starts nothing new, so a delivery can be repeated safely. The payload is what the Task gets to read.",
     secret: "Signing secret",
     once: "The secret is shown only here. Enabling the Duty again makes a new one.",
     done: "Done",
@@ -42,11 +45,17 @@ const text = localized(
     sender: "送信側を設定する",
     senderHelp:
       "職務は有効になりました。イベントを送るサービスでは、リクエストの本文にこの秘密の値で署名し（HMAC-SHA256、16 進数）、X-Hub-Signature-256: sha256=<署名> ヘッダーを付けて送ります。",
+    body: "リクエストの本文",
+    bodyHelp:
+      "イベントごとに別のキーを付けてください。同じキーを送り直しても新しいタスクは始まらないため、再送しても問題ありません。payload の内容はタスクに渡されます。",
     secret: "署名用の秘密の値",
     once: "秘密の値は、この画面でしか表示しません。職務を有効にし直すと、新しい値が発行されます。",
     done: "閉じる",
   },
 );
+
+/** The server refuses a body with any other field. */
+const EVENT_BODY = '{"external_event_key": "event-1", "payload": {}}';
 
 /**
  * The Requester reads what a Duty does before it runs unattended. They enable
@@ -87,6 +96,8 @@ export function EnableDialog({
         {enable.data.webhook_url && (
           <CopyField label={words.webhookUrl} value={enable.data.webhook_url} />
         )}
+        <CopyField label={copy.body} value={EVENT_BODY} />
+        <Hint>{copy.bodyHelp}</Hint>
         <CopyField label={copy.secret} value={enable.data.webhook_secret} />
         <Notice tone="warning">{copy.once}</Notice>
         <Button type="button" className="justify-self-end" onClick={close}>

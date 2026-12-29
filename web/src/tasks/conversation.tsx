@@ -73,11 +73,9 @@ const text = localized(
 /** Everything said in the Task, oldest first, and the box to add to it. */
 export function ConversationView({
   active,
-  composer,
 }: {
   /** Whether the person looks at it; it reads nothing otherwise. */
   active: boolean;
-  composer: RefObject<HTMLTextAreaElement | null>;
 }) {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
@@ -89,6 +87,7 @@ export function ConversationView({
   const [replyTo, setReplyTo] = useState<Message>();
   const [atEnd, setAtEnd] = useState(true);
   const scroller = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
   const messages = query.data;
   const byId = useMemo(
     () => new Map(messages?.map((message) => [message.id, message])),
@@ -102,13 +101,10 @@ export function ConversationView({
   useLayoutEffect(() => {
     if (active && atEnd) toEnd();
   }, [active, atEnd, messages]);
-  const reply = useCallback(
-    (message: Message) => {
-      setReplyTo(message);
-      composer.current?.focus();
-    },
-    [composer],
-  );
+  const reply = useCallback((message: Message) => {
+    setReplyTo(message);
+    composer.current?.focus();
+  }, []);
   return (
     <>
       <div className="relative flex min-h-0 flex-1 flex-col">

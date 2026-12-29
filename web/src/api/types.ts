@@ -345,6 +345,18 @@ export type Message = Author & {
   claim_id: string | null;
   created_at: string;
 };
+/**
+ * What a Message settles while its Task waits for a person. The Requester and
+ * the Owner can settle something; from anyone else it is refused.
+ */
+export type TaskResponse =
+  /** Answers the Goal judge, who then examines the submission again. */
+  | { kind: "preference" | "information"; candidate_id: string }
+  /** `allow` adds to the limits of the Task; what was used stays used. */
+  | {
+      kind: "continue";
+      allow: { judgment_attempts?: number; review_rounds?: number };
+    };
 export type NewMessage = {
   body: string;
   reply_to_id?: string;
@@ -353,6 +365,7 @@ export type NewMessage = {
     BoardEntryKind,
     "claim" | "candidate_submitted" | "judge_defect" | "goal_revised"
   >;
+  response?: TaskResponse;
 };
 
 /** `?view=board`: a Message with what is true now about what it names. */

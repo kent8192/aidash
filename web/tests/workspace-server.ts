@@ -159,6 +159,10 @@ function refuse(status: number, error: string, detail = {}): never {
 }
 const found = <T>(item: T | undefined): T => item ?? refuse(404, "NOT_FOUND");
 
+/** The name of a Task that came without one: its request on a single line. */
+const titleOf = (request: string) =>
+  [...request.trim().split(/\s+/).join(" ")].slice(0, 200).join("");
+
 /** An answer that is not plain JSON. */
 class Reply {
   status: number;
@@ -257,6 +261,30 @@ function post(
   shelf.messages.push(message);
   return message;
 }
+/** A Message that settles what its Task waits for. */
+function settle(
+  call: Call,
+  response: Api.TaskResponse,
+  said: Omit<Api.NewMessage, "response">,
+) {
+  const { workspace, shelf, task } = openTask(call);
+  mayDecide(call, task, workspace);
+  if (response.kind === "continue") {
+    if (task.status !== "waiting_for_human") refuse(422, "TASK_NOT_WAITING");
+    const { judgment_attempts = 0, review_rounds = 0 } = response.allow;
+    task.max_judgment_attempts += judgment_attempts;
+    task.max_all_retired_review_rounds += review_rounds;
+  } else {
+    if (said.reply_to_id || said.board_kind) refuse(422, "NOT_A_PLAIN_MESSAGE");
+    const asked = shelf.candidates.find(
+      ({ id, status }) =>
+        id === response.candidate_id && status === "needs_human_decision",
+    );
+    if (!asked) refuse(422, "CANDIDATE_ASKS_NOTHING");
+    asked.status = "pending_judgment";
+  }
+  task.status = "active";
+}
 /** Repeats the first answer for a key that was used before. */
 function once<T>({ world, body }: Call, act: () => T): T {
   const key = (body as { idempotency_key: string }).idempotency_key;
@@ -287,7 +315,7 @@ function keepRules(
       ? [{ rule_id: rule.id, field_path: field, message: broken }]
       : [];
   });
-  if (violations.length > 0) refuse(409, "RULE_VIOLATED", { violations });
+  if (violations.length > 0) refuse(422, "RULE_VIOLATED", { violations });
 }
 /** RFC 7396, written apart from the code under test. */
 function merge(target: Api.JsonObject, patch: Api.JsonObject): Api.JsonObject {
@@ -525,7 +553,7 @@ const routes: Record<string, (call: Call) => unknown> = {
   "POST /api/invitations/:token/accept": ({ world, me, params, body }) => {
     disclosed(body);
     const id = world.invitations[params.token];
-    if (!id) refuse(410, "INVITATION_GONE");
+    if (!id) refuse(409, "INVITATION_CLOSED");
     delete world.invitations[params.token];
     world.shelves[id].members.push(memberOf(world.people[me], "member"));
     return found(world.workspaces.find((entry) => entry.id === id));
@@ -765,12 +793,14 @@ const routes: Record<string, (call: Call) => unknown> = {
       call.body as Api.NewTask;
     for (const id of input_file_ids ?? [])
       found(shelf.files.find((file) => file.id === id));
+    if (shelf.agents.length === 0)
+      refuse(422, "a Task needs an Agent to work on it");
     const place = { id: newId(world), workspace_id: params.ws };
     const at = stamp(world);
     const made = data.detail({
       ...place,
       ...limits,
-      title: title ?? request.split("\n")[0].slice(0, 80),
+      title: title ?? titleOf(request),
       requester_identity_id: me,
       goals: [data.goal({ text: request, agreed_by: me, created_at: at })],
       runs: Array.from({ length: limits.initial_participants }, () =>
@@ -778,7 +808,7 @@ const routes: Record<string, (call: Call) => unknown> = {
           id: newId(world),
           workspace_id: params.ws,
           task_id: place.id,
-          agent_id: shelf.agents[0]?.id,
+          agent_id: shelf.agents[0].id,
           last_progress_at: at,
         }),
       ),
@@ -794,7 +824,7 @@ const routes: Record<string, (call: Call) => unknown> = {
     const { text, expected_revision } = call.body as Api.NewGoal;
     if (task.requester_identity_id !== call.me) refuse(403, "REQUESTER_ONLY");
     if (expected_revision !== task.current_goal_revision)
-      refuse(409, "GOAL_MOVED");
+      refuse(422, "GOAL_MOVED");
     const revision = expected_revision + 1;
     const { created_at } = post(call, shelf, {
       from: call.me,
@@ -863,11 +893,9 @@ const routes: Record<string, (call: Call) => unknown> = {
       });
   },
   [`POST ${task}/messages`]: (call) => {
-    const { shelf } = openTask(call);
-    return post(call, shelf, {
-      from: call.me,
-      ...(call.body as Api.NewMessage),
-    });
+    const { response, ...said } = call.body as Api.NewMessage;
+    if (response) settle(call, response, said);
+    return post(call, openTask(call).shelf, { from: call.me, ...said });
   },
   [`GET ${task}/claims`]: ofTask("claims"),
   [`GET ${task}/candidates`]: ofTask("candidates"),
@@ -1103,7 +1131,10 @@ const routes: Record<string, (call: Call) => unknown> = {
     available: false,
     preview_domain: null,
   }),
-  "GET /api/executions/:run/live-preview": () => refuse(404, "NOT_FOUND"),
+  "GET /api/executions/:run/live-preview": () => ({
+    live_preview: null,
+    may_stop: true,
+  }),
 
   "GET /auth/config": () => ({ enabled: true }),
   "POST /auth/oidc/start": () => ({

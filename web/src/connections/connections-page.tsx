@@ -21,12 +21,13 @@ import { Button } from "../components/ui/button";
 import { formatDate, nameIn } from "../format";
 import { localized, useCopy, useI18n } from "../ui";
 import { useWorkspace } from "../workspaces/context";
-import { offersPlanConnection, usableModels } from "../workspaces/model";
+import { usableModels } from "../workspaces/model";
 import { ConnectionDialog } from "./connection-dialog";
 import { connectionTone } from "./model";
 import { ModelDialog } from "./model-dialog";
 import { PlanSection } from "./plan-section";
 import { ProviderMark } from "./provider-mark";
+import { usePlanOffer } from "./use-plan-offer";
 
 const text = localized<{
   title: string;
@@ -132,7 +133,8 @@ const text = localized<{
 
 export function ConnectionsPage() {
   const copy = useCopy(text);
-  const { workspace, identity, owner } = useWorkspace();
+  const { workspace, owner } = useWorkspace();
+  const plan = usePlanOffer();
   const connections = useQuery(queries.connections(workspace.id));
   const [dialog, setDialog] = useState<"connection" | "model">();
   const [removing, setRemoving] = useState<Connection>();
@@ -154,9 +156,7 @@ export function ConnectionsPage() {
       <MainColumn>
         {!owner && <Notice>{copy.ownerOnly}</Notice>}
         {workspace.kind === "shared" && <Hint>{copy.shared}</Hint>}
-        {offersPlanConnection(workspace, identity) && (
-          <PlanSection workspace={workspace} />
-        )}
+        {plan && <PlanSection workspace={workspace} />}
         <Section
           title={copy.connections}
           description={copy.connectionsBody}

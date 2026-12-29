@@ -13,10 +13,6 @@ test("email routing and popup exchange keep GCIP tokens out of browser storage",
     route.fulfill({ contentType: "text/html", body: "<h1>Signed in</h1>" }),
   );
   await page.goto("/sign-in?return_to=%2Fsettings");
-  // No Tenant name selects a sign-in: the address alone routes it.
-  await expect(
-    page.getByRole("button", { name: "Use your organization ID instead" }),
-  ).toHaveCount(0);
   await page.getByLabel("Email", { exact: true }).fill("person@acme.test");
   const login = page.waitForRequest(
     (request) =>
@@ -130,7 +126,7 @@ test("an expired transaction on redirect return clears Firebase state", async ({
 }) => {
   const token = await mockGcip(page);
   await page.route("**/auth/gcip/transaction?**", (route) =>
-    route.fulfill({ status: 410, body: "" }),
+    route.fulfill({ status: 401, json: { error: "Unauthorized" } }),
   );
   await page.addInitScript(() => {
     sessionStorage.setItem(
@@ -249,9 +245,10 @@ test("password signup waits for email verification and respects per-pool setting
         project_id: "fixture-project",
         api_key: "public",
         auth_domain: "fixture-project.firebaseapp.com",
-        tenant_id: "pool-a",
+        pool_id: "pool-a",
         providers: ["password"],
         password_sign_up: false,
+        mfa_mandatory: false,
       },
     }),
   );
@@ -268,7 +265,9 @@ test("self-hosted OIDC never requests the GCIP SDK", async ({ page }) => {
     route.fulfill({ json: { enabled: true, provider: "oidc" } }),
   );
   await page.goto("/sign-in");
-  await expect(page.getByRole("status")).toContainText("OIDC");
+  await expect(
+    page.getByRole("button", { name: "サインイン", exact: true }),
+  ).toBeVisible();
   expect(modules.some((url) => /gcip-sdk|firebase/.test(url))).toBe(false);
 });
 
@@ -750,7 +749,7 @@ test("a challenge that surfaces after the redirect fallback is answered on retur
   ]);
 });
 
-test("a mandatory tenant leads a user without a factor through enrollment before the exchange", async ({
+test("a pool that requires a second factor enrolls a user without one before the exchange", async ({
   page,
 }) => {
   const exchanges = exchangesOf(page);
@@ -761,7 +760,7 @@ test("a mandatory tenant leads a user without a factor through enrollment before
   await expect(
     page.getByRole("heading", { name: "Set up two-step verification" }),
   ).toBeVisible();
-  await expect(page.getByText("Your organization requires")).toBeVisible();
+  await expect(page.getByText("This sign-in requires")).toBeVisible();
   await expect(page.getByTestId("totp-secret")).toHaveText("JBSWY3DPEHPK3PXP");
   await expect(
     page.getByRole("link", { name: "Open in authenticator app" }),
@@ -784,7 +783,7 @@ test("a mandatory tenant leads a user without a factor through enrollment before
   ]);
 });
 
-test("an optional enrollment started from settings does not claim the tenant requires it", async ({
+test("an optional enrollment started from settings does not claim the pool requires it", async ({
   page,
 }) => {
   await mockGcip(page);
@@ -804,7 +803,7 @@ test("an optional enrollment started from settings does not claim the tenant req
   await expect(
     page.getByRole("heading", { name: "Set up two-step verification" }),
   ).toBeVisible();
-  await expect(page.getByText("Your organization requires")).toHaveCount(0);
+  await expect(page.getByText("This sign-in requires")).toHaveCount(0);
   expect(await calls(page)).toContain("intent:enroll");
   await page.getByLabel("Verification code").fill("123456");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
@@ -1031,7 +1030,7 @@ test("the SDK adapter turns GCIP's multi-factor error into a TOTP challenge", as
   ]);
 });
 
-test("the SDK adapter enrolls a TOTP factor for a mandatory tenant before the exchange", async ({
+test("the SDK adapter enrolls a TOTP factor the pool requires before the exchange", async ({
   page,
 }) => {
   const { requests, exchanges } = await realSdk(page, { mfaMandatory: true });
@@ -1079,7 +1078,7 @@ test("the SDK adapter enrolls a new factor after the challenge when settings ask
   expect(paths).toContain("mfaEnrollment:finalize");
 });
 
-test("the SDK adapter signs a tenant without a mandatory requirement straight in", async ({
+test("the SDK adapter signs in without a second factor when the pool requires none", async ({
   page,
 }) => {
   const { requests, exchanges } = await realSdk(page, {});

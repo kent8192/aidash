@@ -323,7 +323,7 @@ test("an Agent is a peer with a model, Skills, Plugins and tools", async ({
   await form.getByLabel("cite-sources").check();
   await form.getByLabel(/^book-skills/).check();
   await form.getByText("Default tools").first().click();
-  await form.getByRole("checkbox", { name: /drive_copy/ }).uncheck();
+  await form.getByRole("checkbox", { name: /plugin_check/ }).uncheck();
   await form.getByRole("button", { name: "Create Agent" }).click();
   await expect(form).toBeHidden();
   await expect(section(page, "Agents")).toContainText("Critic");
@@ -337,7 +337,7 @@ test("an Agent is a peer with a model, Skills, Plugins and tools", async ({
         model_id: uuid(45),
         skill_ids: [uuid(55)],
         plugin_ids: [shelf.plugins[0].id],
-        removed_default_tools: ["drive_copy"],
+        removed_default_tools: ["plugin_check"],
       },
     },
   ]);

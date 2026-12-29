@@ -6,7 +6,7 @@ import { api } from "./client";
 import { statusOf } from "./errors";
 import type { Session } from "./types";
 
-/** The API has no event stream, so open screens ask again at these paces. */
+/** How often open screens ask again; the event stream carries Messages only. */
 const LIVE_MS = 3_000;
 const LIST_MS = 10_000;
 const SLOW_MS = 60_000;
@@ -169,7 +169,7 @@ export const queries = {
       queryKey: [...workspaceKey(ws), "live-preview", run],
       queryFn: ({ signal }) => api.livePreview.status(run, { signal }),
       retry: false,
-      // 404 says this server or this Run has no Live preview to follow.
+      // 404 says that this Run is not open to this person any more.
       refetchInterval: ({ state }) => statusOf(state.error) !== 404 && LIVE_MS,
     }),
   previewAvailability: () =>

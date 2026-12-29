@@ -10,12 +10,14 @@ import type {
 } from "../api/types.ts";
 import { parseCredits } from "../format.ts";
 import type { StatusTone } from "../ui.tsx";
+import type { JudgeQuestion } from "./candidates-model.ts";
 
 export const DEFAULT_PARTICIPANTS = 3;
 /** Runs of one Task that may work at the same time, at the most. */
 export const MAX_PARTICIPANTS = 64;
 export const DEFAULT_JUDGMENT_ATTEMPTS = 5;
 export const MAX_JUDGMENT_ATTEMPTS = 100;
+export const DEFAULT_REVIEW_ROUNDS = 3;
 export const TITLE_MAX = 200;
 export const MESSAGE_MAX = 32_000;
 
@@ -85,7 +87,8 @@ export function newTask(form: FormData, input_file_ids: string[]): NewTask {
 export function mayReviseGoal(task: Task, identity: string): boolean {
   return isOpen(task) && task.requester_identity_id === identity;
 }
-export function mayStop(
+/** The Requester and the Owner stop a Task, or say how a waiting one goes on. */
+export function mayDecide(
   task: Task,
   workspace: Workspace,
   identity: string,
@@ -158,17 +161,28 @@ export function runNames(
 /** Why a Task waits for a person, the most specific reasons first. */
 type Attention =
   | { kind: "approvals"; count: number }
-  | { kind: "judge_question"; question: string; reason: string }
+  | ({ kind: "judge_question" } & JudgeQuestion)
+  /** The Task as a whole waits, perhaps because it used up a limit. */
+  | ({ kind: "paused" } & UsedLimits);
+export type UsedLimits = {
   /** No judgment can start any more, so no submission can finish the Task. */
-  | { kind: "judgments_used" }
-  /** Every participant left, and the fresh ones found nothing more to do. */
-  | { kind: "reviews_used" }
-  | { kind: "waiting" };
+  judgments: boolean;
+  /** Every participant left, and no fresh ones start to look again. */
+  reviews: boolean;
+};
+export function usedLimits(task: Task): UsedLimits {
+  return {
+    judgments: task.started_judgment_attempts >= task.max_judgment_attempts,
+    reviews:
+      task.all_retired_review_rounds >= task.max_all_retired_review_rounds,
+  };
+}
 export function attentionOf(
   task: Task,
   waits: {
     approvals: number;
-    question: { question: string; reason: string } | null;
+    /** `undefined` until the judge's verdicts are read. */
+    question: JudgeQuestion | null | undefined;
   },
 ): Attention[] {
   if (!isOpen(task)) return [];
@@ -178,9 +192,8 @@ export function attentionOf(
   if (waits.question)
     reasons.push({ kind: "judge_question", ...waits.question });
   if (task.status !== "waiting_for_human") return reasons;
-  if (task.started_judgment_attempts >= task.max_judgment_attempts)
-    reasons.push({ kind: "judgments_used" });
-  if (task.all_retired_review_rounds >= task.max_all_retired_review_rounds)
-    reasons.push({ kind: "reviews_used" });
-  return reasons.length > 0 ? reasons : [{ kind: "waiting" }];
+  const used = usedLimits(task);
+  if (used.judgments || used.reviews || waits.question === null)
+    reasons.push({ kind: "paused", ...used });
+  return reasons;
 }

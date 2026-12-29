@@ -119,10 +119,7 @@ export function AccountPanel() {
           ))}
         </fieldset>
       </Group>
-      <AccountEntries
-        provider={provider ?? ""}
-        mappings={[{ id: session.identity_id }]}
-      />
+      <AccountEntries provider={provider ?? ""} />
       <div className="grid gap-px border-t border-border pt-1.5">
         {failed && (
           <p role="alert" className="px-2 py-1 text-xs text-destructive">

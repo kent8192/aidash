@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { PanelRight, Square, Target } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import { queries, taskKey } from "../api/queries";
 import type { ArtifactRef, TaskDetail, TaskRun } from "../api/types";
@@ -36,8 +36,8 @@ import { GoalDialog } from "./goal-dialog";
 import { TaskInspector } from "./inspector";
 import {
   isOpen,
+  mayDecide,
   mayReviseGoal,
-  mayStop,
   runNames,
   taskTone,
   taskViews,
@@ -169,7 +169,6 @@ function TaskFrame() {
   });
   const navigate = useNavigate({ from: "/w/$ws/tasks/$task" });
   const [overview, setOverview] = useState(false);
-  const composer = useRef<HTMLTextAreaElement>(null);
   const show = (next: TaskView) =>
     navigate({
       search: next === "conversation" ? {} : { view: next },
@@ -207,16 +206,11 @@ function TaskFrame() {
                 {copy.revise}
               </Button>
             )}
-            {mayStop(task, workspace, identity) && <StopButton />}
+            {mayDecide(task, workspace, identity) && <StopButton />}
           </>
         }
       />
-      <AttentionList
-        answer={async () => {
-          await show("conversation");
-          composer.current?.focus();
-        }}
-      />
+      <AttentionList />
       <div className="min-h-0 flex-1 max-lg:flex lg:grid lg:grid-cols-[minmax(0,1fr)_340px]">
         <Tabs
           value={view}
@@ -236,10 +230,7 @@ function TaskFrame() {
             forceMount
             className="flex flex-1 flex-col data-[state=inactive]:hidden"
           >
-            <ConversationView
-              active={view === "conversation"}
-              composer={composer}
-            />
+            <ConversationView active={view === "conversation"} />
           </TabsContent>
           {(
             [

@@ -38,7 +38,8 @@ export type GcipClientConfig = {
   project_id: string;
   api_key: string;
   auth_domain: string;
-  tenant_id: string;
+  /** The pool that signs this person in. Firebase calls it a tenant. */
+  pool_id: string;
   providers: string[];
   password_sign_up: boolean;
   /** A hint only: GCIP enforces the MFA Requirement, Aidash never reads its claims. */
@@ -123,14 +124,14 @@ export function createClient(
     APP_NAME,
   );
   const auth = initializeAuth(app, { persistence: inMemoryPersistence });
-  auth.tenantId = config.tenant_id;
+  auth.tenantId = config.pool_id;
   let closed = false;
   // The sign-in a second factor is still owed on; at most one is pending.
   let challenge: MultiFactorResolver | undefined;
   let enrolling: { user: User; secret?: TotpSecret } | undefined;
   const complete = async (user: User) => {
     // GCIP challenges every user who holds a factor, so a user with none is
-    // here only when the tenant is mandatory or settings asked to enroll.
+    // here only when the pool requires one or settings asked to enroll.
     if (
       multiFactor(user).enrolledFactors.length === 0 &&
       (config.mfa_mandatory || options.enroll)

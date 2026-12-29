@@ -2,116 +2,194 @@
 // SPDX-License-Identifier: BUSL-1.1
 // See enterprise/LICENSE.
 
-import { useQuery } from "@tanstack/react-query";
-import { Download } from "lucide-react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
+import { FormFooter, Loaded, onSubmit } from "@/components/form";
 import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import { Alert } from "@/components/patterns";
-import { authenticatedFetch, apiFetch } from "@/transport";
-import { Empty, Panel, useI18n } from "@/ui";
+  Facts,
+  Hint,
+  Section,
+  StateBadge,
+  type Fact,
+} from "@/components/patterns";
+import { Input } from "@/components/ui/input";
+import { formatDateTime } from "@/format";
+import { Field, localized, useCopy, useI18n, type StatusTone } from "@/ui";
+import { useWorkspace } from "@/workspaces/context";
+import { billingQuery, saveSlotLimit, type WorkspaceBilling } from "../billing";
 
-type UsageRow = {
-  tenant: string;
-  date: string;
-  pod_seconds: number;
-  storage_bytes: number | null;
-};
-type UsageReport = { from: string; to: string; rows: UsageRow[] };
+type Status = NonNullable<WorkspaceBilling["status"]>;
 
-const copy = {
-  "ja-JP": {
-    title: "使用量",
-    tenant: "Tenant",
-    date: "日付 (UTC)",
-    pod: "Execution Pod 時間 (秒)",
-    storage: "保存バイト数",
-    csv: "CSV をダウンロード",
-    unavailable: "使用量を読み込めません。",
+const text = localized<{
+  title: string;
+  help: string;
+  inUse: string;
+  of: (used: number, all: number) => string;
+  unlimited: (used: number) => string;
+  subscription: string;
+  state: string;
+  states: Record<Status, string>;
+  included: string;
+  until: string;
+  limit: string;
+  noLimit: string;
+  field: string;
+  hint: string;
+  save: string;
+  saved: string;
+  ownerOnly: string;
+}>(
+  {
+    title: "Slots",
+    help: "A Run at work takes one Slot. A Run that waits for a person, a service or more Budget takes none.",
+    inUse: "In use",
+    of: (used, all) => `${used} of ${all}`,
+    unlimited: (used) => `${used}, no limit`,
+    subscription: "Subscription",
+    state: "State",
+    states: {
+      active: "Active",
+      past_due: "Payment overdue",
+      suspended: "Suspended",
+      canceled: "Ended",
+    },
+    included: "Slots included",
+    until: "Grace period ends",
+    limit: "Set by the Owner",
+    noLimit: "No limit",
+    field: "Slots to use at most",
+    hint: "Leave it empty for no limit of your own. It cannot add Slots to the subscription.",
+    save: "Save Slots",
+    saved: "Saved",
+    ownerOnly: "Only the Owner can limit the Slots.",
   },
-  "en-US": {
-    title: "Usage",
-    tenant: "Tenant",
-    date: "Date (UTC)",
-    pod: "Execution Pod seconds",
-    storage: "Stored bytes",
-    csv: "Download CSV",
-    unavailable: "Usage could not be loaded.",
+  {
+    title: "スロット",
+    help: "作業中の Run は、1 つにつきスロットを 1 つ使います。人、外部サービス、予算の追加を待つ Run は使いません。",
+    inUse: "使用中",
+    of: (used, all) => `${used} / ${all}`,
+    unlimited: (used) => `${used}（上限なし）`,
+    subscription: "サブスクリプション",
+    state: "状態",
+    states: {
+      active: "有効",
+      past_due: "支払い遅延",
+      suspended: "一時停止",
+      canceled: "終了",
+    },
+    included: "含まれるスロット",
+    until: "猶予期間の終わり",
+    limit: "オーナーが決めた上限",
+    noLimit: "上限なし",
+    field: "使うスロットの上限",
+    hint: "空のままにすると、独自の上限はなくなります。サブスクリプションのスロットは増やせません。",
+    save: "スロットを保存",
+    saved: "保存しました",
+    ownerOnly: "スロットの上限を変更できるのはオーナーだけです。",
   },
+);
+const tones: Record<Status, StatusTone> = {
+  active: "success",
+  past_due: "warning",
+  suspended: "danger",
+  canceled: "danger",
 };
+/** The largest number the server takes. */
+const SLOTS_MAX = 65_535;
 
-/** The report of this month so far, as the CSV export serves it. */
+/** The Slots and the subscription of the open Workspace. */
 export function UsagePanel() {
-  const { locale } = useI18n();
-  const text = copy[locale];
-  const report = useQuery({
-    queryKey: ["usage"],
-    queryFn: () => apiFetch<UsageReport>("/api/usage"),
-  });
-  const download = async () => {
-    const response = await authenticatedFetch("/api/usage.csv");
-    const url = URL.createObjectURL(await response.blob());
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "usage.csv";
-    link.click();
-    URL.revokeObjectURL(url);
-  };
+  const copy = useCopy(text);
+  const { workspace, owner } = useWorkspace();
+  const billing = useQuery(billingQuery(workspace.id));
   return (
-    <Panel
-      title={text.title}
-      action={
-        <button
-          type="button"
-          onClick={() => void download()}
-          className="flex h-8 items-center gap-2 rounded-md px-2 text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground"
-        >
-          <Download aria-hidden className="size-3.5" />
-          {text.csv}
-        </button>
-      }
+    <Section title={copy.title} description={copy.help}>
+      <Loaded query={billing}>
+        {(data) => (
+          <>
+            <Statement billing={data} />
+            {owner ? (
+              <SlotLimit key={data.slot_limit} initial={data.slot_limit} />
+            ) : (
+              <Hint>{copy.ownerOnly}</Hint>
+            )}
+          </>
+        )}
+      </Loaded>
+    </Section>
+  );
+}
+
+function Statement({ billing }: { billing: WorkspaceBilling }) {
+  const copy = useCopy(text);
+  const { locale } = useI18n();
+  const { active_slots, effective_slots, slot_limit } = billing;
+  const facts: Fact[] = [
+    [
+      copy.inUse,
+      effective_slots === null
+        ? copy.unlimited(active_slots)
+        : copy.of(active_slots, effective_slots),
+      true,
+    ],
+    [copy.limit, slot_limit ?? copy.noLimit, true],
+  ];
+  if (billing.status !== null)
+    facts.push(
+      [copy.subscription, billing.tier],
+      [
+        copy.state,
+        <StateBadge tone={tones[billing.status]}>
+          {copy.states[billing.status]}
+        </StateBadge>,
+      ],
+      [copy.included, billing.subscription_slots, true],
+    );
+  if (billing.status === "past_due")
+    facts.push([
+      copy.until,
+      <time dateTime={billing.grace_ends_at}>
+        {formatDateTime(billing.grace_ends_at, locale)}
+      </time>,
+    ]);
+  return <Facts items={facts} />;
+}
+
+/** The Owner's own ceiling, below what the subscription includes. */
+function SlotLimit({ initial }: { initial: number | null }) {
+  const copy = useCopy(text);
+  const client = useQueryClient();
+  const { workspace } = useWorkspace();
+  const save = useMutation({
+    mutationFn: (limit: number | null) => saveSlotLimit(workspace.id, limit),
+    onSuccess(saved) {
+      client.setQueryData(billingQuery(workspace.id).queryKey, saved);
+      toast.success(copy.saved);
+    },
+  });
+  return (
+    <form
+      className="grid gap-3"
+      onSubmit={onSubmit((form) => {
+        const limit = String(form.get("slots"));
+        save.mutate(limit ? Number(limit) : null);
+      })}
     >
-      {report.isError ? (
-        <Alert retry={() => void report.refetch()}>{text.unavailable}</Alert>
-      ) : !report.data?.rows.length ? (
-        <Empty />
-      ) : (
-        <div className="min-w-0 rounded-md border border-border bg-surface">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{text.tenant}</TableHead>
-                <TableHead>{text.date}</TableHead>
-                <TableHead className="text-right">{text.pod}</TableHead>
-                <TableHead className="text-right">{text.storage}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {report.data.rows.map((row) => (
-                <TableRow key={`${row.tenant}:${row.date}`}>
-                  <TableCell className="font-mono text-xs">
-                    {row.tenant}
-                  </TableCell>
-                  <TableCell className="font-mono text-xs">
-                    {row.date}
-                  </TableCell>
-                  <TableCell className="text-right font-mono">
-                    {row.pod_seconds}
-                  </TableCell>
-                  <TableCell className="text-right font-mono">
-                    {row.storage_bytes ?? ""}
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </div>
-      )}
-    </Panel>
+      <Field label={copy.field} hint={copy.hint}>
+        <Input
+          name="slots"
+          type="number"
+          inputMode="numeric"
+          min={1}
+          max={SLOTS_MAX}
+          defaultValue={initial ?? ""}
+        />
+      </Field>
+      <FormFooter
+        label={copy.save}
+        pending={save.isPending}
+        error={save.error}
+      />
+    </form>
   );
 }
