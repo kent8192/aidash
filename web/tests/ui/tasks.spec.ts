@@ -14,6 +14,7 @@ import {
   member,
   message,
   minutes,
+  owner,
   run,
   secondRun,
   sharedId,
@@ -53,7 +54,11 @@ test("one request becomes the Goal and starts three equal Agents", async ({
   await form.getByLabel("Spending limit in credits").fill("4");
   await start.click();
   await expect(
-    page.getByRole("heading", { name: "Compare three papers", level: 1 }),
+    page.getByRole("heading", {
+      name: "Compare three papers Name the best evidence.",
+      exact: true,
+      level: 1,
+    }),
   ).toBeVisible();
   expect(world.requests).toEqual([
     {
@@ -92,6 +97,29 @@ test("a request survives a dialog closed by accident", async ({ page }) => {
   await expect(request).toBeHidden();
   await page.getByRole("link", { name: "New Task" }).click();
   await expect(request).toHaveValue("A long request");
+});
+
+test("a Task cannot start before a model and an Agent exist", async ({
+  page,
+  world,
+}) => {
+  const shelf = world.shelves[sharedId];
+  const { models } = shelf;
+  Object.assign(shelf, { models: [], agents: [] });
+  await page.goto(`${tasks}?new=true`);
+  const form = page.getByRole("dialog", { name: "New Task" });
+  await expect(form).toContainText("No model can run here yet.");
+  // An Agent runs on a model, so nothing asks for one until a model is there.
+  await expect(form).not.toContainText("No Agent is saved here yet");
+  shelf.models = models;
+  await page.reload();
+  await expect(form).toContainText("No Agent is saved here yet");
+  await expect(form).not.toContainText("No model can run here yet.");
+  await form.getByLabel("What should be done?").fill("Compare three papers");
+  await form.getByRole("button", { name: "Start Task" }).click();
+  await expect(form.getByRole("alert")).toContainText("needs an Agent");
+  await form.getByRole("link", { name: "Open Agents and Skills" }).click();
+  await expect(page.getByText("No Agents yet")).toBeVisible();
 });
 
 test("people and Agents share one conversation", async ({ page, world }) => {
@@ -338,14 +366,95 @@ test("the judge's question waits for the Requester, who cannot certify", async (
     .filter({ hasText: "The Goal judge needs an answer" });
   await expect(question).toContainText("Does a preprint count as a paper?");
   await expect(question).toContainText(
-    "The Requester's answer settles the question, not the Goal",
+    "The answer settles the question, not the Goal",
   );
   await expect(question.getByRole("button")).toHaveText([
     "Answer",
     "Revise Goal",
   ]);
+  // Talking about the question does not settle it.
+  const conversation = page.getByRole("log", { name: "Conversation" });
+  await page.getByLabel("Message", { exact: true }).fill("Let me think.");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(conversation).toContainText("Let me think.");
+  await catchUp(page);
+  await expect(question).toBeVisible();
+
   await question.getByRole("button", { name: "Answer" }).click();
-  await expect(page.getByLabel("Message", { exact: true })).toBeFocused();
+  const dialog = page.getByRole("dialog", { name: "Answer the Goal judge" });
+  await expect(dialog).toContainText("Does a preprint count as a paper?");
+  await dialog
+    .getByLabel("Your answer is")
+    .selectOption("A choice of mine that the Goal leaves open");
+  await dialog.getByLabel("Answer", { exact: true }).fill("Yes, count them.");
+  await dialog.getByRole("button", { name: "Send answer" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(question).toBeHidden();
+  await expect(conversation).toContainText("Yes, count them.");
+  expect(world.requests.at(-1)).toEqual({
+    route: "POST /api/workspaces/:ws/tasks/:task/messages",
+    body: {
+      body: "Yes, count them.",
+      response: { kind: "preference", candidate_id: uuid(300) },
+    },
+  });
+  // The judge takes the submission up again; the answer completed nothing.
+  await tab(page, "Candidates").click();
+  await expect(under(page, "Being judged")).toContainText(
+    "Only Reader 1 can replace this submission while it is judged.",
+  );
+});
+
+test("a Task that used up its limits goes on once more are allowed", async ({
+  page,
+  world,
+}) => {
+  world.shelves[sharedId].tasks.push(
+    detail({
+      status: "waiting_for_human",
+      started_judgment_attempts: 5,
+      all_retired_review_rounds: 3,
+    }),
+  );
+  const paused = page
+    .getByRole("status")
+    .filter({ hasText: "This Task has used all 5 of its judgments." });
+  const go = page.getByRole("button", { name: "Continue Task" });
+  world.session = world.people[member];
+  await page.goto(openTask);
+  await expect(paused).toContainText("Every Agent left the Task");
+  await expect(paused).toContainText(
+    "Only the Requester or the Owner can continue it.",
+  );
+  await expect(go).toHaveCount(0);
+
+  world.session = world.people[owner];
+  await page.reload();
+  await go.click();
+  const dialog = page.getByRole("dialog", { name: "Continue the Task" });
+  await expect(dialog.getByLabel("More look-again rounds")).toHaveValue("3");
+  await dialog
+    .getByLabel("What should happen next?")
+    .fill("Check the appendix as well.");
+  await dialog.getByLabel("More judgments").fill("2");
+  await dialog.getByRole("button", { name: "Continue Task" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(paused).toBeHidden();
+  await expect(page.getByRole("complementary")).toContainText("5 / 7");
+  // Every Agent hears of it, so it goes on the Board.
+  expect(world.requests).toEqual([
+    {
+      route: "POST /api/workspaces/:ws/tasks/:task/messages",
+      body: {
+        body: "Check the appendix as well.",
+        board_kind: "announcement",
+        response: {
+          kind: "continue",
+          allow: { judgment_attempts: 2, review_rounds: 3 },
+        },
+      },
+    },
+  ]);
 });
 
 test("a new Goal takes effect only when the Requester approves it", async ({

@@ -7,8 +7,8 @@ import {
   deliverableOf,
   filterTasks,
   isWorking,
+  mayDecide,
   mayReviseGoal,
-  mayStop,
   newTask,
   runNames,
   scratchState,
@@ -62,16 +62,16 @@ test("a new Task asks for three peers and leaves out what was left empty", () =>
   );
 });
 
-test("only the Requester revises the Goal; the Owner may stop the Task", () => {
+test("only the Requester revises the Goal; the Owner may decide on the Task", () => {
   const theirs = task({ requester_identity_id: member });
   assert.equal(mayReviseGoal(theirs, member), true);
   assert.equal(mayReviseGoal(theirs, owner), false);
-  assert.equal(mayStop(theirs, workspace(), member), true);
-  assert.equal(mayStop(theirs, workspace(), owner), true);
-  assert.equal(mayStop(theirs, workspace(), uuid(3)), false);
+  assert.equal(mayDecide(theirs, workspace(), member), true);
+  assert.equal(mayDecide(theirs, workspace(), owner), true);
+  assert.equal(mayDecide(theirs, workspace(), uuid(3)), false);
   const done = task({ status: "completed" });
   assert.equal(mayReviseGoal(done, owner), false);
-  assert.equal(mayStop(done, workspace(), owner), false);
+  assert.equal(mayDecide(done, workspace(), owner), false);
 });
 
 test("the current Goal and the Deliverable are the ones the Task names", () => {
@@ -135,13 +135,28 @@ test("Runs of one Agent are told apart by a number", () => {
 
 test("a waiting Task says what it waits for", () => {
   const nothing = { approvals: 0, question: null };
-  const question = { question: "Which year?", reason: "The Goal names none." };
+  const question = {
+    candidate_id: uuid(300),
+    question: "Which year?",
+    reason: "The Goal names none.",
+  };
+  const paused = { kind: "paused", judgments: false, reviews: false };
   const waiting = task({ status: "waiting_for_human" });
   assert.deepEqual(attentionOf(task(), nothing), []);
-  assert.deepEqual(attentionOf(waiting, nothing), [{ kind: "waiting" }]);
-  // Consent can be due while the peers still work on something else.
-  assert.deepEqual(attentionOf(task(), { approvals: 2, question: null }), [
+  assert.deepEqual(attentionOf(waiting, nothing), [paused]);
+  // Before the verdicts are read, nobody knows what it waits for.
+  assert.deepEqual(
+    attentionOf(waiting, { approvals: 0, question: undefined }),
+    [],
+  );
+  // Consent can be due while the peers still work on something else, and so
+  // can an answer while the judge takes up another submission.
+  assert.deepEqual(attentionOf(task(), { approvals: 2, question }), [
     { kind: "approvals", count: 2 },
+    { kind: "judge_question", ...question },
+  ]);
+  assert.deepEqual(attentionOf(waiting, { approvals: 0, question }), [
+    { kind: "judge_question", ...question },
   ]);
   assert.deepEqual(
     attentionOf(
@@ -154,8 +169,7 @@ test("a waiting Task says what it waits for", () => {
     ),
     [
       { kind: "judge_question", ...question },
-      { kind: "judgments_used" },
-      { kind: "reviews_used" },
+      { ...paused, judgments: true, reviews: true },
     ],
   );
   assert.deepEqual(

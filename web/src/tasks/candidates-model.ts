@@ -87,16 +87,25 @@ export function judgmentsOf(
     .filter((judgment) => judgment.candidate_id === candidate.id)
     .sort((left, right) => right.number - left.number);
 }
-/** What the judge needs a person to settle before the Task can go on. */
+/** What the judge needs a person to settle about one submission. */
+export type JudgeQuestion = {
+  candidate_id: string;
+  question: string;
+  reason: string;
+};
 export function openQuestion(
   candidates: CompletionCandidate[],
   judgments: Judgment[],
-): { question: string; reason: string } | null {
+): JudgeQuestion | null {
   for (const candidate of candidates) {
     if (candidate.status !== "needs_human_decision") continue;
     for (const { state, verdict } of judgmentsOf(candidate, judgments))
       if (state === "adopted" && verdict?.verdict === "needs_human_decision")
-        return { question: verdict.question, reason: verdict.reason };
+        return {
+          candidate_id: candidate.id,
+          question: verdict.question,
+          reason: verdict.reason,
+        };
   }
   return null;
 }

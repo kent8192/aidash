@@ -49,6 +49,9 @@ const text = localized(
     noModelPersonal:
       "No model can run here yet. Connect your ChatGPT Plan or add a Connection and a model.",
     toConnections: "Open Connections and models",
+    noAgent:
+      "No Agent is saved here yet, and a Task needs at least one to work on it.",
+    toAgents: "Open Agents and Skills",
   },
   {
     title: "新しいタスク",
@@ -72,11 +75,40 @@ const text = localized(
     noModelPersonal:
       "このワークスペースで使えるモデルがまだありません。ChatGPT Plan を接続するか、接続とモデルを追加してください。",
     toConnections: "接続とモデルを開く",
+    noAgent:
+      "このワークスペースにはエージェントがまだありません。タスクを始めるには 1 つ以上必要です。",
+    toAgents: "エージェントとスキルを開く",
   },
 );
 
 type TaskDraft = { request: string; files: string[] };
 export const emptyDraft: TaskDraft = { request: "", files: [] };
+
+/** What has to exist before any Task can start here. */
+function MissingSetup() {
+  const copy = useCopy(text);
+  const { workspace } = useWorkspace();
+  const models = useQuery(queries.models(workspace.id)).data;
+  const agents = useQuery(queries.agents(workspace.id)).data;
+  if (!models) return null;
+  // An Agent runs on a model, so the model comes first.
+  const noModel = usableModels(workspace, models).length === 0;
+  if (!noModel && agents?.length !== 0) return null;
+  const noModelHere =
+    workspace.kind === "shared" ? copy.noModelShared : copy.noModelPersonal;
+  return (
+    <Notice tone="warning">
+      {noModel ? noModelHere : copy.noAgent}{" "}
+      <Link
+        to={noModel ? "/w/$ws/connections" : "/w/$ws/agents"}
+        params={{ ws: workspace.id }}
+        className="underline underline-offset-2"
+      >
+        {noModel ? copy.toConnections : copy.toAgents}
+      </Link>
+    </Notice>
+  );
+}
 
 /** The request that becomes the Goal, with what limits the work on it. */
 export function NewTaskDialog({
@@ -93,7 +125,6 @@ export function NewTaskDialog({
   const client = useQueryClient();
   const navigate = useNavigate();
   const { workspace } = useWorkspace();
-  const models = useQuery(queries.models(workspace.id)).data;
   const create = useMutation({
     mutationFn: (form: FormData) =>
       api.tasks.create(workspace.id, newTask(form, draft.files)),
@@ -111,20 +142,7 @@ export function NewTaskDialog({
         className={formClass}
         onSubmit={onSubmit((form) => create.mutate(form))}
       >
-        {models && usableModels(workspace, models).length === 0 && (
-          <Notice tone="warning">
-            {workspace.kind === "shared"
-              ? copy.noModelShared
-              : copy.noModelPersonal}{" "}
-            <Link
-              to="/w/$ws/connections"
-              params={{ ws: workspace.id }}
-              className="underline underline-offset-2"
-            >
-              {copy.toConnections}
-            </Link>
-          </Notice>
-        )}
+        <MissingSetup />
         <Field label={copy.request} hint={copy.requestHint}>
           <Textarea
             name="request"

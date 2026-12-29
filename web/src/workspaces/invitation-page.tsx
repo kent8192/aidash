@@ -28,7 +28,8 @@ export function InvitationPage() {
       await navigate({ to: "/w/$ws/tasks", params: { ws: workspace.id } });
     },
   });
-  const gone = [404, 410].includes(statusOf(accept.error) ?? 0);
+  // 404 for a link nobody issued to this person, 409 for one that was used.
+  const gone = [404, 409].includes(statusOf(accept.error) ?? 0);
   return (
     <AuthCard title={copy.inviteTitleAccept}>
       <form

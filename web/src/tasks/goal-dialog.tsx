@@ -1,7 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api/client";
-import { statusOf } from "../api/errors";
 import { taskKey } from "../api/queries";
 import { FormFooter, onSubmit } from "../components/form";
 import { formClass, Hint, Notice } from "../components/patterns";
@@ -51,21 +50,16 @@ export function GoalDialog({
   // The revision the person had in front of them, whatever happens meanwhile.
   const [reviewed] = useState(task.current_goal_revision);
   const [value, setValue] = useState(draft ?? goal);
-  const reload = () =>
-    client.invalidateQueries({ queryKey: taskKey(workspace.id, task.id) });
   const revise = useMutation({
     mutationFn: () =>
       api.tasks.reviseGoal(workspace.id, task.id, {
         text: value.trim(),
         expected_revision: reviewed,
       }),
-    onSuccess: async () => {
-      close();
-      await reload();
-    },
-    onError: (error) => {
-      if (statusOf(error) === 409) void reload();
-    },
+    onSuccess: close,
+    // A refusal can mean that somebody else revised it first.
+    onSettled: () =>
+      client.invalidateQueries({ queryKey: taskKey(workspace.id, task.id) }),
   });
   const moved = task.current_goal_revision !== reviewed;
   return (
