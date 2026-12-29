@@ -647,6 +647,11 @@ async fn isolated_profiles_and_external_jobs() {
 	let limits = server.call(&format!("{docs}/limits"), None).await;
 	assert_eq!(limits["disk_bytes"], 32_u64 << 20);
 	let doc_op = Uuid::new_v4();
+	let mut retired = extraction(doc_op, b"data");
+	retired["operation"] = json!({"kind": "verify_fold"});
+	let (status, refusal) = server.exchange(docs, Some(&retired)).await;
+	assert_eq!(status, 400);
+	assert_eq!(refusal["code"], "invalid_request");
 	let total_bytes: usize = (16 << 20) + 1024;
 	let payload = vec![b'x'; total_bytes];
 	let doc_digest = hex::encode(Sha256::digest(&payload));

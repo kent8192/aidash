@@ -255,7 +255,7 @@ fn run(args: &[&str]) -> Result<()> {
 		["supervise", a @ ..] => supervise::run(a),
 		[
 			"command-result" | "result" | "results" | "output" | "log" | "running" | "claim"
-			| "forget" | "stop" | "stop-command" | "foldscope" | "room" | "python-check",
+			| "forget" | "stop" | "stop-command" | "room" | "python-check",
 			..,
 		] => operations::run(args),
 		["prepare", rest @ ..] => prepare(rest),

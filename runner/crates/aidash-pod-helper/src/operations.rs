@@ -2,7 +2,6 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
 	io::{Seek, SeekFrom},
-	os::unix::fs::FileTypeExt,
 	process::{Command, Stdio},
 };
 pub fn base() -> PathBuf {
@@ -153,19 +152,6 @@ fn batch(uid: &str, mut remaining: u64) -> Result<Value> {
 	}
 	Ok(out)
 }
-fn names(p: &Path) -> Result<Value> {
-	directory(p)?;
-	let mut entries = vec![];
-	for entry in fs::read_dir(p)?.take(4096).flatten() {
-		if let Ok(t) = entry.file_type()
-			&& !t.is_char_device()
-		{
-			entries.push((entry.file_name().to_string_lossy().into_owned(), t.is_dir()))
-		}
-	}
-	entries.sort();
-	Ok(json!(entries))
-}
 fn python(mode: &str, uid: &str) -> Result<Value> {
 	pod(uid)?;
 	let mut child = Command::new(env::current_exe()?)
@@ -215,13 +201,6 @@ pub fn run(args: &[&str]) -> Result<()> {
 						.contains(&(now() - v["sampled_at"].as_f64().context("sample time")?)),
 				"no current sample for this allocation"
 			);
-			v
-		}
-		["foldscope"] => {
-			let mut v = json!({});
-			for (k, s) in [("root", ""), ("threads", "threads"), ("duties", "duties")] {
-				v[k] = names(&base().join("upper/work").join(s)).unwrap_or(json!([]))
-			}
 			v
 		}
 		["python-check", mode, uid] => python(mode, uid)?,

@@ -38,8 +38,6 @@ MAX_ENTRIES = 20_000
 MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
 TIMED_OUT = 124
 _CHUNK_BYTES = 64 * 1024
-_KEPT_ENV = ("PATH", "HOME", "LANG", "DENO_DIR")
-_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY")
 _DEFAULT_DENO_DIR = "/opt/aidash/deno-cache"
 _NPM_REGISTRY = "registry.npmjs.org"
 _JSR_REGISTRY = "npm.jsr.io"
@@ -373,14 +371,6 @@ def read_payload(source: BinaryIO, digest: str) -> dict[str, Any]:
     return payload
 
 
-def child_environment(environ: Mapping[str, str], effects: list[str]) -> dict[str, str]:
-    """What the script may see. A pure script gets no way to the network."""
-    names = _KEPT_ENV + (_PROXY_ENV if effects else ())
-    env = {name: environ[name] for name in names if environ.get(name)}
-    env.setdefault("DENO_DIR", _DEFAULT_DENO_DIR)
-    return env
-
-
 def launch(workdir: Path, digest: str, source: BinaryIO, script_exec: ModuleType) -> int:
     started = time.monotonic()
     payload = read_payload(source, digest)
@@ -391,10 +381,9 @@ def launch(workdir: Path, digest: str, source: BinaryIO, script_exec: ModuleType
         "language": payload["language"],
         "source": payload["source"],
         "effects": effects,
-        "bundled_app": payload["bundled_app"],
         "input": payload["input"],
     }
-    for name in ("node", "mock_models"):
+    for name in ("workspace_id", "operation_id", "run_id"):
         if payload.get(name) is not None:
             request[name] = payload[name]
     if payload["artifacts"]:
@@ -410,7 +399,7 @@ def launch(workdir: Path, digest: str, source: BinaryIO, script_exec: ModuleType
     request["timeout_seconds"] = left
     # The script's own files go where the Runner removes everything.
     tempfile.tempdir = str(workdir)
-    code = script_exec.run_sandbox_request(request, child_environment(os.environ, effects))
+    code = script_exec.run_sandbox_request(request, {"DENO_DIR": _DEFAULT_DENO_DIR, **os.environ})
     # A script may exit with 124 itself, before its time is over.
     return TIMED_OUT if code == TIMED_OUT and time.monotonic() - started >= seconds else 0
 

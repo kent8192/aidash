@@ -8,8 +8,7 @@ Runs Python (`python3 -I`), shell (`/bin/sh`), and TypeScript/Deno scripts with:
 - JSON validation on stdin and stdout,
 - zero runtime downloads,
 - zero Deno permissions when `effects` is empty (`pure`), and minimal
-  `--allow-net` / `--allow-env` flags when non-empty,
-- explicit rejection of `shell` for app-bundled Script tools.
+  `--allow-net` / `--allow-env` flags when non-empty.
 """
 
 from __future__ import annotations
@@ -33,13 +32,15 @@ MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 600.0
 STDERR_TAIL_BYTES = 2000
 DEFAULT_API_HOST = "api.aidash.internal"
+_KEPT_ENV = ("PATH", "HOME", "LANG", "DENO_DIR")
+_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY")
 ALLOWED_DENO_ENV_VARS = (
     "HTTP_PROXY",
     "NO_PROXY",
     "AIDASH_API_URL",
-    "AIDASH_APP_TOKEN",
-    "AIDASH_NODE",
-    "AIDASH_SDK_MOCK_MODELS",
+    "AIDASH_WORKSPACE_ID",
+    "AIDASH_OPERATION_ID",
+    "AIDASH_RUN_ID",
 )
 SUPPORTED_LANGUAGES = frozenset({"python", "shell", "typescript"})
 _READ_CHUNK_BYTES = 64 * 1024
@@ -195,25 +196,20 @@ def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
 def _build_child_env(
     *,
     language: str,
-    base_env: Mapping[str, str] | None,
+    base_env: Mapping[str, str],
+    effects: Sequence[str],
     api_url: str | None,
-    app_token: str | None,
-    node: str | None,
+    workspace_id: str | None,
+    operation_id: str | None,
+    run_id: str | None,
     proxy_url: str | None,
     no_proxy: str | None,
-    mock_models_raw: str | None,
-    mock_state_file: str | None,
     deno_dir: str | None,
     deps_dir: str | None,
     sdk_python_dir: str | None,
 ) -> dict[str, str]:
-    env: dict[str, str] = {}
-    if base_env is not None:
-        env.update({str(k): str(v) for k, v in base_env.items()})
-    else:
-        for key in ("PATH", "HOME", "LANG", "DENO_DIR"):
-            if key in os.environ:
-                env[key] = os.environ[key]
+    names = _KEPT_ENV + (_PROXY_ENV if effects else ())
+    env = {name: base_env[name] for name in names if name in base_env}
 
     # Ensure `aidash` CLI is reachable inside shell scripts.
     path_parts = [str(SDK_BIN_DIR)]
@@ -237,20 +233,20 @@ def _build_child_env(
         if candidate.is_dir():
             env["DENO_DIR"] = str(candidate)
 
+    if not effects:
+        return env
     if api_url:
         env["AIDASH_API_URL"] = api_url
-    if app_token:
-        env["AIDASH_APP_TOKEN"] = app_token
-    if node:
-        env["AIDASH_NODE"] = node
+    if workspace_id:
+        env["AIDASH_WORKSPACE_ID"] = workspace_id
+    if operation_id:
+        env["AIDASH_OPERATION_ID"] = operation_id
+    if run_id:
+        env["AIDASH_RUN_ID"] = run_id
     if proxy_url:
         env["HTTP_PROXY"] = proxy_url
     if no_proxy:
         env["NO_PROXY"] = no_proxy
-    if mock_models_raw is not None:
-        env["AIDASH_SDK_MOCK_MODELS"] = mock_models_raw
-    if mock_state_file:
-        env["AIDASH_SDK_MOCK_STATE_FILE"] = mock_state_file
     return env
 
 
@@ -320,25 +316,20 @@ def execute_script(
     source: str,
     stdin_text: str,
     effects: Sequence[str] = (),
-    bundled_app: bool = False,
     deps_dir: str | Path | None = None,
     deno_dir: str | Path | None = None,
-    mock_models: Any = None,
     timeout_seconds: float | None = None,
     base_env: Mapping[str, str] | None = None,
     api_url: str | None = None,
-    app_token: str | None = None,
-    node: str | None = None,
+    workspace_id: str | None = None,
+    operation_id: str | None = None,
+    run_id: str | None = None,
     proxy_url: str | None = None,
     no_proxy: str | None = None,
 ) -> ScriptResult:
     """Execute one Script tool invocation and return a framed `ScriptResult`."""
     if language not in SUPPORTED_LANGUAGES:
         return _error_result(f"unsupported script language: {language!r}")
-    if bundled_app and language == "shell":
-        return _error_result(
-            "shell scripts are not allowed for bundled apps; use python or typescript"
-        )
     if not isinstance(source, str) or not source.strip():
         return _error_result("script source must be non-empty")
     if "\0" in source:
@@ -362,18 +353,6 @@ def execute_script(
         return _error_result("timeout_seconds must be positive")
 
     effective_effects = tuple(str(e) for e in effects if str(e).strip())
-    effective_proxy = proxy_url or (
-        base_env.get("HTTP_PROXY") if base_env is not None else os.environ.get("HTTP_PROXY")
-    )
-    effective_no_proxy = no_proxy or (
-        base_env.get("NO_PROXY") if base_env is not None else os.environ.get("NO_PROXY")
-    )
-    mock_models_raw: str | None = None
-    if mock_models is not None:
-        mock_models_raw = (
-            mock_models if isinstance(mock_models, str) else json.dumps(mock_models)
-        )
-
     sdk_py = str(SDK_PYTHON_DIR) if SDK_PYTHON_DIR.is_dir() else None
     suffix = {"python": ".py", "shell": ".sh", "typescript": ".ts"}[language]
 
@@ -382,20 +361,16 @@ def execute_script(
         script_file = tmp_path / f"script{suffix}"
         script_file.write_text(source, encoding="utf-8")
 
-        mock_state_file: str | None = None
-        if mock_models_raw is not None:
-            mock_state_file = str(tmp_path / "mock_state.json")
-
         child_env = _build_child_env(
             language=language,
-            base_env=base_env,
+            base_env=os.environ if base_env is None else base_env,
+            effects=effective_effects,
             api_url=api_url,
-            app_token=app_token,
-            node=node,
-            proxy_url=effective_proxy,
-            no_proxy=effective_no_proxy,
-            mock_models_raw=mock_models_raw,
-            mock_state_file=mock_state_file,
+            workspace_id=workspace_id,
+            operation_id=operation_id,
+            run_id=run_id,
+            proxy_url=proxy_url,
+            no_proxy=no_proxy,
             deno_dir=str(deno_dir) if deno_dir is not None else None,
             deps_dir=resolved_deps,
             sdk_python_dir=sdk_py,
@@ -422,7 +397,7 @@ def execute_script(
                 str(script_file),
                 effective_effects,
                 deno_executable=deno_bin,
-                proxy_url=effective_proxy,
+                proxy_url=child_env.get("HTTP_PROXY") or child_env.get("http_proxy"),
                 import_map=import_map,
             )
 
@@ -544,15 +519,14 @@ def run_sandbox_request(request: Mapping[str, Any], base_env: Mapping[str, str])
         source=str(request.get("source", request.get("code", ""))),
         stdin_text=stdin_text,
         effects=request.get("effects") or (),
-        bundled_app=bool(request.get("bundled_app", False)),
         deps_dir=request.get("deps_dir"),
         deno_dir=request.get("deno_dir"),
-        mock_models=request.get("mock_models"),
         timeout_seconds=request.get("timeout_seconds"),
         base_env=base_env,
         api_url=request.get("api_url") or req_env.get("AIDASH_API_URL"),
-        app_token=request.get("app_token") or req_env.get("AIDASH_APP_TOKEN"),
-        node=request.get("node") or req_env.get("AIDASH_NODE"),
+        workspace_id=request.get("workspace_id"),
+        operation_id=request.get("operation_id"),
+        run_id=request.get("run_id"),
         proxy_url=request.get("proxy_url") or req_env.get("HTTP_PROXY"),
         no_proxy=request.get("no_proxy") or req_env.get("NO_PROXY"),
     )

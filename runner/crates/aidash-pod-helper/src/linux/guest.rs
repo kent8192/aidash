@@ -196,7 +196,6 @@ pub(super) fn enter(args: &[&str]) -> Result<Command> {
 	env::set_current_dir("/")?;
 	let work = Path::new("/work");
 	directory(work)?;
-	mkdir(&work.join("shared"))?;
 	if let Some((kind, id)) = cwd.split_once('/')
 		&& matches!(kind, "threads" | "duties")
 		&& uuid::Uuid::parse_str(id).is_ok_and(|n| n.to_string() == id)

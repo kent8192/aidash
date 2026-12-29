@@ -40,8 +40,6 @@ pub struct Controller {
 	pub(crate) execution_lock: Lock,
 	pub(crate) allocation_lock: Lock,
 	pub(crate) isolated_lock: Lock,
-	/// When an App Pod last ended to make room for another one.
-	pub(crate) app_room: Arc<Mutex<Option<tokio::time::Instant>>>,
 	pub(crate) scripts: Arc<script::Works>,
 	pub(crate) isolated_disk_wait: Arc<std::sync::Mutex<HashMap<Uuid, ScopedDiskWait>>>,
 	pub(crate) resolved_image_source: Arc<OnceLock<String>>,
@@ -97,7 +95,6 @@ impl Controller {
 			execution_lock: Default::default(),
 			allocation_lock: Default::default(),
 			isolated_lock: Default::default(),
-			app_room: Default::default(),
 			scripts: Default::default(),
 			isolated_disk_wait: Default::default(),
 			resolved_image_source,
@@ -845,7 +842,6 @@ pub fn runner_manifest() -> RunnerManifest {
 			"external_agent_jobs",
 			"journal_eval",
 			"document_jobs",
-			"app_pods",
 		]
 		.map(String::from)
 		.into(),

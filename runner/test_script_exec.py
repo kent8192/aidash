@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -78,18 +79,14 @@ class ScriptExecTest(unittest.TestCase):
     @unittest.skipUnless(HAS_DENO, "deno is not installed locally")
     def test_lab_measurement_summary_typescript_pure(self) -> None:
         source = (
-            "import { help } from 'aidash';\n"
-            "const input = JSON.parse(await new Response(Deno.stdin.readable).text());\n"
-            "const values: number[] = input.values;\n"
-            "const sum = values.reduce((a, b) => a + b, 0);\n"
-            "const hasHelp = help('effects').includes('pure');\n"
-            "console.log(JSON.stringify({\n"
-            "  count: values.length,\n"
-            "  min: Math.min(...values),\n"
-            "  max: Math.max(...values),\n"
-            "  mean: sum / values.length,\n"
-            "  hasHelp,\n"
-            "}));\n"
+            "import { runScript } from 'aidash';\n"
+            "await runScript((input) => {\n"
+            "  if (!input || typeof input !== 'object' || !('values' in input) || !Array.isArray(input.values)) throw TypeError();\n"
+            "  const values = input.values.map(Number);\n"
+            "  const sum = values.reduce((a, b) => a + b, 0);\n"
+            "  return {count: values.length, min: Math.min(...values),\n"
+            "          max: Math.max(...values), mean: sum / values.length};\n"
+            "});\n"
         )
         result = script_exec.execute_script(
             language="typescript",
@@ -100,7 +97,7 @@ class ScriptExecTest(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.error)
         self.assertEqual(
             result.output,
-            {"count": 4, "min": 2, "max": 8, "mean": 5, "hasHelp": True},
+            {"count": 4, "min": 2, "max": 8, "mean": 5},
         )
 
     @unittest.skipUnless(HAS_DENO, "deno is not installed locally")
@@ -130,103 +127,65 @@ class ScriptExecTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
-    def test_bundled_app_rejects_shell(self) -> None:
-        result = script_exec.execute_script(
-            language="shell",
-            source='echo \'{"ok":true}\'',
-            stdin_text="{}",
-            bundled_app=True,
-        )
-        self.assertNotEqual(result.exit_code, 0)
-        self.assertIn("shell", (result.error or "").lower())
-        self.assertIn(script_exec.ERROR_MARK.encode("utf-8"), result.framed)
-
-    def test_tenant_shell_runs_with_aidash_cli(self) -> None:
-        source = (
-            "aidash help effects >/dev/null\n"
-            'r1=$(aidash model generate --model m1 --input "first" --schema \'{"type":"object","required":["code"],"properties":{"code":{"type":"string"}}}\')\n'
-            'r2=$(aidash model generate --model m1 --input "second" --schema \'{"type":"object","required":["code"],"properties":{"code":{"type":"string"}}}\')\n'
-            'printf \'{"first":%s,"second":%s}\\n\' "$r1" "$r2"\n'
-        )
-        result = script_exec.execute_script(
-            language="shell",
-            source=source,
-            stdin_text="{}",
-            effects=("model:m1",),
-            bundled_app=False,
-            api_url="http://127.0.0.1:1/",
-            mock_models=[{"code": "INV-1"}, {"code": "INV-2"}],
-        )
-        self.assertEqual(result.exit_code, 0, result.error)
-        self.assertEqual(
-            result.output,
-            {"first": {"code": "INV-1"}, "second": {"code": "INV-2"}},
-        )
-
-    def test_python_mock_model_zero_network_and_failures(self) -> None:
-        source = (
-            "import json, sys, aidash\n"
-            "req = json.load(sys.stdin)\n"
-            "out = aidash.model.generate(req['model'], req['prompt'], schema=req['schema'])\n"
-            "print(json.dumps(out))\n"
-        )
-        schema = {
-            "type": "object",
-            "required": ["label"],
-            "properties": {"label": {"type": "string"}},
-            "additionalProperties": False,
+    def test_invocation_scope_for_effectful_scripts_only(self) -> None:
+        context = {"workspace_id": "ws", "operation_id": "op", "run_id": "run"}
+        scripts = {
+            "shell": "aidash context",
+            "python": "import aidash, dataclasses; aidash.run_script(lambda _: dataclasses.asdict(aidash.script_context()))",
+            "typescript": "import { runScript, scriptContext } from 'aidash'; await runScript(scriptContext);",
         }
-        ok = script_exec.execute_script(
-            language="python",
-            source=source,
-            stdin_text=json.dumps({"model": "test-m", "prompt": "hi", "schema": schema}),
-            effects=("model:test-m",),
-            api_url="http://127.0.0.1:1/",
-            mock_models=[{"label": "approved"}],
-        )
-        self.assertEqual(ok.exit_code, 0, ok.error)
-        self.assertEqual(ok.output, {"label": "approved"})
+        for language, source in scripts.items():
+            if language == "typescript" and not HAS_DENO:
+                continue
+            with self.subTest(language=language):
+                args = dict(language=language, source=source, stdin_text='{"workspace_id":"other"}', **context)
+                allowed = script_exec.execute_script(**args, effects=["records:read"])
+                self.assertEqual(allowed.exit_code, 0, allowed.error)
+                self.assertEqual(allowed.output, context)
+                pure = script_exec.execute_script(**args, base_env={
+                    "PATH": os.environ["PATH"],
+                    "AIDASH_WORKSPACE_ID": "ambient",
+                    "HTTP_PROXY": "http://127.0.0.1:9",
+                })
+                self.assertNotEqual(pure.exit_code, 0)
+                self.assertIn("AIDASH_WORKSPACE_ID", pure.error)
 
-        mismatch = script_exec.execute_script(
-            language="python",
-            source=source,
-            stdin_text=json.dumps({"model": "test-m", "prompt": "hi", "schema": schema}),
-            effects=("model:test-m",),
-            api_url="http://127.0.0.1:1/",
-            mock_models=[{"label": 123}],
-        )
-        self.assertNotEqual(mismatch.exit_code, 0)
-        self.assertIn("SCHEMA", mismatch.framed.decode("utf-8", errors="replace").upper() + (mismatch.error or "").upper())
-
-        exhausted = script_exec.execute_script(
-            language="python",
-            source=source,
-            stdin_text=json.dumps({"model": "test-m", "prompt": "hi", "schema": schema}),
-            effects=("model:test-m",),
-            api_url="http://127.0.0.1:1/",
-            mock_models=[],
-        )
-        self.assertNotEqual(exhausted.exit_code, 0)
-        self.assertIn("exhausted", (exhausted.error or "").lower())
-
-    @unittest.skipUnless(HAS_DENO, "deno is not installed locally")
-    def test_typescript_mock_model_zero_network(self) -> None:
-        source = (
-            "import { model } from 'aidash';\n"
-            "const schema = { type: 'object', required: ['invoice_id'], properties: { invoice_id: { type: 'string' } } };\n"
-            "const out = await model.generate('test-m', 'normalize inv 9', schema);\n"
-            "console.log(JSON.stringify(out));\n"
-        )
-        result = script_exec.execute_script(
-            language="typescript",
-            source=source,
-            stdin_text="{}",
-            effects=("model:test-m",),
-            api_url="http://127.0.0.1:1/",
-            mock_models=[{"model": "test-m", "output": {"invoice_id": "INV-9"}}],
-        )
-        self.assertEqual(result.exit_code, 0, result.error)
-        self.assertEqual(result.output, {"invoice_id": "INV-9"})
+    def test_model_free_duty_poll_and_filter(self) -> None:
+        programs = {
+            "python": (
+                "import aidash; aidash.duty_poll(lambda cursor: {"
+                "'events': [{'external_event_key': key, 'payload': i, 'requester': 'other'} "
+                "for i, key in enumerate(['first', 'second'])], 'cursor': cursor + 1})",
+                "import aidash; aidash.duty_filter(lambda payload: payload == 1)",
+            ),
+            "typescript": (
+                "import { dutyPoll } from 'aidash'; await dutyPoll(cursor => ({"
+                "events: ['first', 'second'].map((external_event_key, payload) => "
+                "({external_event_key, payload, requester: 'other'})), cursor: Number(cursor) + 1}));",
+                "import { dutyFilter } from 'aidash'; await dutyFilter(payload => payload === 1);",
+            ),
+        }
+        events = [
+            {"external_event_key": "first", "payload": 0},
+            {"external_event_key": "second", "payload": 1},
+        ]
+        for language, (poll, decide) in programs.items():
+            if language == "typescript" and not HAS_DENO:
+                continue
+            with self.subTest(language=language):
+                result = script_exec.execute_script(language=language, source=poll, stdin_text='{"cursor":5}')
+                self.assertEqual(result.exit_code, 0, result.error)
+                self.assertEqual(result.output, {"events": events, "cursor": 6})
+                for event, expected in zip(result.output["events"], (False, True)):
+                    decision = script_exec.execute_script(
+                        language=language, source=decide, stdin_text=json.dumps(event),
+                    )
+                    self.assertIs(decision.output, expected, decision.error)
+                invalid = script_exec.execute_script(
+                    language=language, source=decide, stdin_text='{"payload":1}',
+                )
+                self.assertNotEqual(invalid.exit_code, 0)
+                self.assertIn("external_event_key", invalid.error)
 
     def test_framing_invalid_stdin_stdout_and_nonzero_exit(self) -> None:
         bad_in = script_exec.execute_script(
@@ -315,7 +274,7 @@ class ScriptExecTest(unittest.TestCase):
         )
         self.assertIn("--allow-net=api.aidash.internal,proxy.internal:3128", with_effects)
         self.assertIn(
-            "--allow-env=HTTP_PROXY,NO_PROXY,AIDASH_API_URL,AIDASH_APP_TOKEN,AIDASH_NODE,AIDASH_SDK_MOCK_MODELS",
+            "--allow-env=HTTP_PROXY,NO_PROXY,AIDASH_API_URL,AIDASH_WORKSPACE_ID,AIDASH_OPERATION_ID,AIDASH_RUN_ID",
             with_effects,
         )
 

@@ -3,8 +3,8 @@ pub mod kube_transport;
 mod listener;
 pub mod telemetry;
 pub use api::{
-	AppPodControl, BaseBlobControl, CapacityControl, ExecutionPodControl, ExternalAgentControl,
-	GuestControl, IsolatedControl, RunnerApi, ScriptControl, TaskLayerControl, TaskPodControl,
+	BaseBlobControl, CapacityControl, ExecutionPodControl, ExternalAgentControl, GuestControl,
+	IsolatedControl, RunnerApi, ScriptControl, TaskLayerControl, TaskPodControl,
 };
 pub use journal::postgres::{DbAuthMode, PostgresJournal, PostgresJournalConfig};
 pub use listener::{Auth, serve};
@@ -114,7 +114,6 @@ fn routes(p: Arc<dyn RunnerApi>) -> Router {
 		.merge(api::base_blobs(p.clone()))
 		.merge(api::isolated(p.clone()))
 		.merge(api::scripts(p.clone()))
-		.merge(api::app_pods(p.clone()))
 		.merge(api::capacity(p))
 		.layer(DefaultBodyLimit::max(2 << 20))
 		.fallback(|| async { missing_route() })
@@ -195,7 +194,6 @@ async fn boundary(
 mod admission;
 mod allocation;
 mod api;
-mod app_pod;
 mod base_transfer;
 mod controller;
 mod execution_pod;

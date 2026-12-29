@@ -84,10 +84,10 @@ def payload(source: str, **changes: Any) -> dict[str, Any]:
         "language": "python",
         "source": source,
         "effects": [],
-        "bundled_app": False,
-        "node": None,
+        "workspace_id": None,
+        "operation_id": "test",
+        "run_id": None,
         "input": {},
-        "mock_models": None,
         "seconds": 30,
         "artifacts": [],
     } | changes
@@ -166,15 +166,14 @@ class LaunchTest(unittest.TestCase):
         seen = self.output(payload(source, effects=["records:read"]), env={"SECRET": "x"})
         self.assertEqual(seen, ["HTTPS_PROXY", "HTTP_PROXY"])
 
-    def test_the_node_and_mocked_models_reach_the_sdk(self) -> None:
+    def test_context_comes_from_the_launcher_and_not_the_input(self) -> None:
         source = (
-            "import aidash, json, os\n"
-            "print(json.dumps([os.environ['AIDASH_NODE'], aidash.model.generate('m@1', 'x'), aidash.model.generate('m@1', 'y')]))"
+            "import aidash, dataclasses\n"
+            "aidash.run_script(lambda _: dataclasses.asdict(aidash.script_context()))"
         )
-        body = payload(
-            source, node="calm-river", effects=["model:m@1"], mock_models={"m@1": ["first", {"n": 2}]}
-        )
-        self.assertEqual(self.output(body), ["calm-river", "first", {"n": 2}])
+        context = {"workspace_id": "ws", "operation_id": "op", "run_id": "run"}
+        body = payload(source, **context, effects=["records:read"], input={"workspace_id": "other"})
+        self.assertEqual(self.output(body), context)
 
     def test_wheels_are_importable_and_removed_afterwards(self) -> None:
         body = payload(
@@ -310,7 +309,7 @@ class LaunchTest(unittest.TestCase):
             )),
         ]
         source = (
-            "import { help } from 'aidash';\n"
+            "import { runScript } from 'aidash';\n"
             "import { a } from 'esm-a';\n"
             "import { s } from 'esm-a/sub';\n"
             "import b from 'npm:cjs-b@2.0.1';\n"
@@ -319,10 +318,10 @@ class LaunchTest(unittest.TestCase):
             "import { c as c2 } from 'jsr:@std/calc@0.5.0';\n"
             "import { q } from 'jsr:@std/calc/sub';\n"
             "import { q as q2 } from 'jsr:@std/calc@0.5.0/sub';\n"
-            "console.log(JSON.stringify([a, s, b.b, thing, c, c2, q, q2, help('effects').length > 3]));\n"
+            "await runScript(() => [a, s, b.b, thing, c, c2, q, q2]);\n"
         )
         body = payload(source, language="typescript", artifacts=artifacts)
-        self.assertEqual(self.output(body), ["a+bH", 5, "bH", 9, "c", "c", 3, 3, True])
+        self.assertEqual(self.output(body), ["a+bH", 5, "bH", 9, "c", "c", 3, 3])
 
     @unittest.skipUnless(HAS_DENO, "deno is not installed locally")
     def test_typescript_needs_every_package_declared(self) -> None:

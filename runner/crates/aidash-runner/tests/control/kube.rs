@@ -126,8 +126,6 @@ pub struct Cluster {
 	/// match against the latest admitted `v2_limits` identity on `terminate` (like real NodeGuard).
 	pub strict_guard_identity: Arc<AtomicBool>,
 	admitted_guards: Arc<Mutex<HashMap<String, Value>>>,
-	/// What the helper returns for `aidash-pod-helper foldscope`.
-	pub foldscope: Arc<Mutex<Option<Value>>>,
 	/// Exit codes for completed operations instead of the default `stopped` (143).
 	completed_exit_codes: Arc<Mutex<HashMap<String, i32>>>,
 	/// Override the helper manifest returned by `aidash-pod-helper manifest`.
@@ -1216,12 +1214,6 @@ impl KubeTransport for Cluster {
 			json!(true)
 		} else if cmd.contains("usage-layer") {
 			json!({"bytes":4096})
-		} else if cmd.contains("foldscope") {
-			self.foldscope
-				.lock()
-				.unwrap()
-				.clone()
-				.unwrap_or_else(|| json!({"threads":[],"duties":[],"root":[]}))
 		} else if cmd.contains("aidash-acp") {
 			json!({"status":"stopped","reason":"cancelled"})
 		} else if r

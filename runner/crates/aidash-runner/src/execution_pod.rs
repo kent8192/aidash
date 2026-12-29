@@ -680,11 +680,6 @@ impl Controller {
 			Some(session) if aborted => self.stop_interpreter(session).await.is_ok(),
 			_ => true,
 		};
-		// Look::Ended proves the command ended. Even a failed or interrupted
-		// shell may have written outside the Fold Scope before it exited.
-		if ended["background"] == false && ended["kind"] == "shell" {
-			self.fold_notice(&mut ended).await;
-		}
 		if ended["status"] != "completed"
 			&& let Some(folder) = ended["staged"].as_str()
 		{
@@ -1218,9 +1213,6 @@ impl Controller {
 		let proof = token();
 		let docker = state["docker_enabled"] == true;
 		let mut r = json!({"operation_id":id,"scratch_space_id":req.scratch_space_id,"run_id":req.run_id,"status":"running","background":req.background,"pod":name,"pod_uid":uid,"docker_enabled":docker,"kind":kind,"code":req.code,"cwd":cwd,"timeout_seconds":timeout,"request_digest":digest,"result_proof_key":proof,"accepted_at":now(),"running_at":now(),"time_limited":req.background&&kind=="shell","notify_on_exit":req.notify_on_exit,"persistent_stop":true,"command_slots":slots});
-		if let Some(thread) = req.duty_thread_id {
-			r["duty_thread_id"] = json!(thread);
-		}
 		if r["time_limited"] == true {
 			// A base update waits for this process until then.
 			r["deadline"] = json!(now() + f64::from(timeout));

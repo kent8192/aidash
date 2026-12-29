@@ -308,17 +308,7 @@ fn document_command(operation: &DocumentOperation) -> Reply<(Vec<String>, Vec<St
 			.ok_or_else(bad)
 	};
 	Ok(match operation {
-		DocumentOperation::VerifyFold {} => (
-			vec![
-				"python3".into(),
-				"-I".into(),
-				"-c".into(),
-				include_str!("isolated/verify_fold.py").into(),
-				"/references/original".into(),
-				"/work".into(),
-			],
-			vec![],
-		),
+		DocumentOperation::VerifyFold {} => return Err(bad()),
 		DocumentOperation::Extract { mode } => {
 			let mut cmd = python("/opt/aidash/extract.py");
 			match mode {

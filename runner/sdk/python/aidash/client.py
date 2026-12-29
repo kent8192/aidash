@@ -1,287 +1,164 @@
-"""Thin stdlib HTTP client for the Aidash App API (`/api/app`)."""
+"""Workspace requests run under the command's Egress identity."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
-from typing import Any, Mapping
+import re
+from typing import Any, BinaryIO
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.parse import quote
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-DEFAULT_API_URL = "http://api.aidash.internal/"
-DEFAULT_TIMEOUT_SECONDS = 60.0
-# A Script tool or an Agent answers within 600 s. The client waits longer, so the
-# server's own answer arrives before the connection is given up.
-WAIT_TIMEOUT_SECONDS = 660.0
-_STREAM_CHUNK_BYTES = 64 * 1024
+_DEFAULT_API = "http://api.aidash.internal"
+PRODUCT_DATA = ("tasks", "files", "members", "agents", "duties", "usage")
 
 
 class AidashError(RuntimeError):
-    """Error raised when an Aidash App API or SDK call fails."""
+    """HTTP failures retain the status and response, including version conflicts."""
 
-    def __init__(
-        self,
-        message: str,
-        *,
-        code: str | None = None,
-        details: Any = None,
-        status: int | None = None,
-    ) -> None:
+    def __init__(self, message: str, *, status: int | None = None, details: Any = None):
         super().__init__(message)
-        self.code = code
-        self.details = details
         self.status = status
+        self.details = details
 
 
-class GraphQLError(AidashError):
-    """Error raised when the App API GraphQL response contains errors."""
-
-    def __init__(self, errors: list[dict[str, Any]], *, status: int = 200) -> None:
-        first = errors[0] if errors else {}
-        message = str(first.get("message") or "GraphQL request failed")
-        extensions = first.get("extensions") or {}
-        code = extensions.get("code")
-        details = extensions.get("details")
-        super().__init__(
-            message,
-            code=str(code) if code is not None else None,
-            details=details,
-            status=status,
-        )
-        self.errors = errors
+def _required(value: str, field: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError(f"{field} is required")
+    return value
 
 
-class SchemaValidationError(AidashError):
-    """Error raised when a value does not conform to its JSON Schema."""
-
-    def __init__(self, message: str, *, path: str = "$") -> None:
-        super().__init__(f"{path}: {message}", code="SCHEMA_VALIDATION_FAILED")
-        self.path = path
+def _version(value: int) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError("version must be a positive integer")
+    return value
 
 
-def _env_first(*names: str) -> str | None:
-    for name in names:
-        value = os.environ.get(name)
-        if value:
-            return value
-    return None
+def _segment(value: str) -> str:
+    _required(value, "path segment")
+    if value in (".", "..") or any(c in value for c in "/\\%"):
+        raise ValueError("expected one path segment")
+    return quote(value, safe="")
 
 
-def _build_proxy_handler(proxy_url: str | None) -> ProxyHandler:
-    if proxy_url:
-        return ProxyHandler({"http": proxy_url, "https": proxy_url})
-    env_proxies: dict[str, str] = {}
-    http_proxy = _env_first("HTTP_PROXY", "http_proxy")
-    https_proxy = _env_first("HTTPS_PROXY", "https_proxy")
-    if http_proxy:
-        env_proxies["http"] = http_proxy
-    if https_proxy:
-        env_proxies["https"] = https_proxy
-    # Passing an explicit empty dict prevents urllib from querying OS proxy settings
-    # when no proxy environment variable is configured.
-    return ProxyHandler(env_proxies)
+@dataclass(frozen=True)
+class ScriptContext:
+    workspace_id: str
+    operation_id: str | None
+    run_id: str | None
 
 
-class AppClient:
-    """Thin stdlib HTTP client for Aidash GraphQL and Drive content endpoints."""
+def script_context() -> ScriptContext:
+    """Read runner metadata separately from the untrusted JSON on stdin."""
+    return ScriptContext(
+        _required(os.getenv("AIDASH_WORKSPACE_ID", ""), "AIDASH_WORKSPACE_ID"),
+        os.getenv("AIDASH_OPERATION_ID"),
+        os.getenv("AIDASH_RUN_ID"),
+    )
 
-    def __init__(
-        self,
-        *,
-        api_url: str | None = None,
-        token: str | None = None,
-        node: str | None = None,
-        proxy_url: str | None = None,
-        timeout: float = DEFAULT_TIMEOUT_SECONDS,
-    ) -> None:
-        self._api_url = api_url
-        self._token = token
-        self._node = node
-        self._proxy_url = proxy_url
-        self._timeout = timeout
 
-    @property
-    def api_url(self) -> str:
-        raw = self._api_url if self._api_url is not None else os.environ.get("AIDASH_API_URL")
-        return (raw or DEFAULT_API_URL).rstrip("/")
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args: Any) -> None:
+        return None
 
-    @property
-    def token(self) -> str | None:
-        if self._token is not None:
-            return self._token or None
-        raw = os.environ.get("AIDASH_APP_TOKEN")
-        return raw or None
 
-    @property
-    def default_node(self) -> str | None:
-        if self._node is not None:
-            return self._node or None
-        raw = os.environ.get("AIDASH_NODE")
-        return raw or None
+class WorkspaceClient:
+    """One invocation, one Workspace. Retry writes with the same key and payload."""
 
-    def resolve_node(self, node: str | None, *, required: bool = True) -> str | None:
-        resolved = node if node is not None else self.default_node
-        if required and not resolved:
-            raise AidashError(
-                "node is required (pass node=... or set AIDASH_NODE)",
-                code="INVALID",
-            )
-        return resolved
+    def __init__(self) -> None:
+        self.context = script_context()
+        origin = os.getenv("AIDASH_API_URL", _DEFAULT_API).rstrip("/")
+        if origin != _DEFAULT_API and not re.fullmatch(
+            r"https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?", origin
+        ):
+            raise ValueError("expected the internal API or a loopback origin")
+        self._base = f"{origin}/api/workspaces/{_segment(self.context.workspace_id)}"
+        proxies = {
+            scheme: proxy
+            for scheme in ("http", "https")
+            if (proxy := os.getenv(f"{scheme.upper()}_PROXY") or os.getenv(f"{scheme}_proxy"))
+        }
+        self._opener = build_opener(ProxyHandler(proxies), _NoRedirect())
 
-    def _headers(
-        self,
-        *,
-        extra: Mapping[str, str] | None = None,
-    ) -> dict[str, str]:
-        headers: dict[str, str] = {}
-        token = self.token
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        if extra:
-            headers.update(extra)
-        return headers
-
-    def _open(self, request: Request, *, timeout: float | None = None) -> Any:
-        opener = build_opener(_build_proxy_handler(self._proxy_url))
+    def _open(self, request: Request, *, timeout: int = 60) -> BinaryIO:
         try:
-            return opener.open(request, timeout=max(self._timeout, timeout or 0.0))
-        except HTTPError as err:
-            raw_body = err.read().decode("utf-8", errors="replace")
-            message = f"HTTP {err.code} from {request.full_url}"
-            code = None
-            details = None
-            if raw_body:
-                try:
-                    parsed = json.loads(raw_body)
-                except ValueError:
-                    message = f"{message}: {raw_body[:500]}"
-                else:
-                    if isinstance(parsed, dict):
-                        if isinstance(parsed.get("errors"), list) and parsed["errors"]:
-                            raise GraphQLError(parsed["errors"], status=err.code) from err
-                        if parsed.get("error"):
-                            message = f"{message}: {parsed['error']}"
-                        code = parsed.get("code")
-                        details = parsed.get("details")
-                    else:
-                        message = f"{message}: {raw_body[:500]}"
-            raise AidashError(
-                message,
-                code=str(code) if code is not None else None,
-                details=details,
-                status=err.code,
-            ) from err
-        except TimeoutError as err:
-            raise AidashError(
-                f"no answer from {request.full_url} in time",
-                code="NETWORK_ERROR",
-            ) from err
-        except URLError as err:
-            raise AidashError(
-                f"network error calling {request.full_url}: {err.reason}",
-                code="NETWORK_ERROR",
-            ) from err
+            return self._opener.open(request, timeout=timeout)
+        except HTTPError as error:
+            with error:
+                raw = error.read()
+            try:
+                details = json.loads(raw)
+            except ValueError:
+                details = raw[:500].decode(errors="replace")
+            raise AidashError(f"HTTP {error.code}", status=error.code, details=details) from error
+        except (URLError, TimeoutError, ValueError) as error:
+            raise AidashError(str(error)) from error
 
-    def graphql(
-        self,
-        query: str,
-        variables: Mapping[str, Any] | None = None,
-        *,
-        timeout: float | None = None,
-        keep_nulls: tuple[str, ...] = (),
-    ) -> dict[str, Any]:
-        """Execute a GraphQL query or mutation against `POST /api/app`.
-
-        `timeout` raises the client's own limit for a call the server holds open.
-        Variable names in `keep_nulls` are sent explicitly even when `None`.
-        """
-        payload: dict[str, Any] = {"query": query}
-        if variables is not None:
-            payload["variables"] = {
-                k: v for k, v in variables.items() if v is not None or k in keep_nulls
-            }
-        body = json.dumps(payload).encode("utf-8")
-        request = Request(
-            f"{self.api_url}/api/app",
-            data=body,
-            method="POST",
-            headers=self._headers(
-                extra={"Content-Type": "application/json", "Accept": "application/json"},
-            ),
-        )
+    def _request(
+        self, method: str, path: str, body: dict[str, Any] | None = None, *, timeout: int = 60
+    ) -> Any:
+        request = Request(self._base + path, method=method, headers={"Accept": "application/json"})
+        if body is not None:
+            request.add_header("Content-Type", "application/json")
+            request.data = json.dumps(body, allow_nan=False).encode()
         with self._open(request, timeout=timeout) as response:
-            raw = response.read().decode("utf-8")
-            status = getattr(response, "status", 200)
-        try:
-            decoded = json.loads(raw)
-        except ValueError as err:
-            raise AidashError(
-                f"invalid JSON in App API response: {err}",
-                code="INVALID_RESPONSE",
-                status=status,
-            ) from err
-        if not isinstance(decoded, dict):
-            raise AidashError(
-                "App API GraphQL response must be a JSON object",
-                code="INVALID_RESPONSE",
-                status=status,
-            )
-        errors = decoded.get("errors")
-        if isinstance(errors, list) and errors:
-            raise GraphQLError(errors, status=status)
-        data = decoded.get("data")
+            return json.load(response)
+
+    def read_product(self, kind: str) -> Any:
+        if kind not in PRODUCT_DATA:
+            raise ValueError("unsupported product data")
+        return self._request("GET", f"/{kind}")
+
+    def task(self, task_id: str) -> Any:
+        return self._request("GET", f"/tasks/{_segment(task_id)}")
+
+    def artifacts(self, task_id: str) -> Any:
+        return self._request("GET", f"/tasks/{_segment(task_id)}/artifacts")
+
+    def artifact_content(self, artifact_id: str, version: int) -> BinaryIO:
+        """Use as a context manager to stream an immutable version."""
+        path = f"/artifacts/{_segment(artifact_id)}/versions/{_version(version)}/content"
+        return self._open(Request(self._base + path))
+
+    def collections(self) -> Any:
+        return self._request("GET", "/collections")
+
+    def records(self, slug: str) -> Any:
+        return self._request("GET", f"/collections/{_segment(slug)}/records")
+
+    def create_record(self, slug: str, data: dict[str, Any], *, idempotency_key: str) -> Any:
+        """Version zero means that the Record must not yet exist."""
         if not isinstance(data, dict):
-            raise AidashError(
-                "App API GraphQL response is missing a data object",
-                code="INVALID_RESPONSE",
-                status=status,
-            )
-        return data
+            raise ValueError("data must be an object")
+        return self._request("POST", f"/collections/{_segment(slug)}/records", {
+            "data": data,
+            "expected_version": 0,
+            "idempotency_key": _required(idempotency_key, "idempotency_key"),
+        })
 
-    def get_content(
-        self,
-        path: str,
-        *,
-        params: Mapping[str, Any] | None = None,
-        dest: str | Path | None = None,
-    ) -> bytes | dict[str, Any]:
-        """Stream bytes from a read-only App API content endpoint.
+    def update_record(
+        self, slug: str, record_id: str, patch: dict[str, Any], *,
+        expected_version: int, idempotency_key: str,
+    ) -> Any:
+        """Merge only at the observed version. Never advance it on retry."""
+        if not isinstance(patch, dict):
+            raise ValueError("patch must be an object")
+        return self._request("PATCH", f"/collections/{_segment(slug)}/records/{_segment(record_id)}", {
+            "patch": patch,
+            "expected_version": _version(expected_version),
+            "idempotency_key": _required(idempotency_key, "idempotency_key"),
+        })
 
-        When `dest` is provided, writes the response directly to disk in chunks
-        (supporting files larger than 16 MiB) and returns metadata dict.
-        """
-        normalized = path if path.startswith("/") else f"/{path}"
-        url = f"{self.api_url}{normalized}"
-        if params:
-            filtered = {k: v for k, v in params.items() if v is not None}
-            if filtered:
-                url = f"{url}?{urlencode(filtered)}"
-        request = Request(url, method="GET", headers=self._headers())
-        with self._open(request) as response:
-            status = getattr(response, "status", 200)
-            content_type = response.headers.get("Content-Type") if response.headers else None
-            if dest is None:
-                return response.read()
-            target = Path(dest)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            total = 0
-            with target.open("wb") as handle:
-                while True:
-                    chunk = response.read(_STREAM_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    handle.write(chunk)
-                    total += len(chunk)
-            return {
-                "path": str(target),
-                "bytes": total,
-                "content_type": content_type,
-                "status": status,
-            }
+    def scripts(self) -> Any:
+        return self._request("GET", "/scripts")
 
-
-def get_client() -> AppClient:
-    """Create an `AppClient` bound to the current environment variables."""
-    return AppClient()
+    def invoke_script(
+        self, script_id: str, input: Any, *, version: str, idempotency_key: str,
+    ) -> Any:
+        return self._request("POST", f"/scripts/{_segment(script_id)}/invoke", {
+            "version": _required(version, "version"),
+            "input": input,
+            "idempotency_key": _required(idempotency_key, "idempotency_key"),
+        }, timeout=660)

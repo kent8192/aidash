@@ -109,10 +109,10 @@ fn prepare(run: &ScriptRun) -> Reply<Payload> {
 		language: run.program.language,
 		source: &run.program.source,
 		effects: &run.program.effects,
-		bundled_app: run.program.bundled_app,
-		node: Some(&run.node),
+		workspace_id: Some(&run.node),
+		operation_id: run.operation_id,
+		run_id: Some(run.run_id),
 		input: &run.input,
-		mock_models: None,
 		seconds: run.seconds.get(),
 		artifacts: &run.program.artifacts,
 	}

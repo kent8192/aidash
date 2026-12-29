@@ -6,15 +6,15 @@ fn golden() -> Value {
 	serde_json::from_str(include_str!("../../../../fixtures/script-launch.json")).unwrap()
 }
 
-fn launch(program: &ScriptProgram) -> Launch<'_> {
+fn launch(program: &ScriptProgram, operation_id: Uuid) -> Launch<'_> {
 	Launch {
 		language: program.language,
 		source: &program.source,
 		effects: &program.effects,
-		bundled_app: program.bundled_app,
-		node: None,
+		workspace_id: None,
+		operation_id,
+		run_id: None,
 		input: &Value::Null,
-		mock_models: None,
 		seconds: 1,
 		artifacts: &program.artifacts,
 	}
@@ -29,10 +29,11 @@ fn the_launcher_gets_the_payload_it_is_tested_with() -> anyhow::Result<()> {
 	for (payload, expected) in [
 		(
 			Launch {
-				node: Some(&run.node),
+				workspace_id: Some(&run.node),
+				run_id: Some(run.run_id),
 				input: &run.input,
 				seconds: run.seconds.get(),
-				..launch(&run.program)
+				..launch(&run.program, run.operation_id)
 			}
 			.payload(),
 			&golden["run_payload"],
@@ -40,9 +41,8 @@ fn the_launcher_gets_the_payload_it_is_tested_with() -> anyhow::Result<()> {
 		(
 			Launch {
 				input: &test.input,
-				mock_models: Some(&test.mock_models),
 				seconds: test.seconds.get(),
-				..launch(&test.program)
+				..launch(&test.program, test.operation_id)
 			}
 			.payload(),
 			&golden["test_payload"],
@@ -111,12 +111,10 @@ fn dependencies_are_checked_against_their_digest() -> anyhow::Result<()> {
 			"change {index}"
 		);
 	}
-	let mut bundled = run.program;
-	bundled.artifacts.clear();
-	bundled.language = ScriptRunLanguage::Shell;
-	assert!(verify(&bundled).is_ok());
-	bundled.bundled_app = true;
-	assert!(verify(&bundled).is_err());
+	let mut shell = run.program;
+	shell.artifacts.clear();
+	shell.language = ScriptRunLanguage::Shell;
+	assert!(verify(&shell).is_ok());
 	Ok(())
 }
 
