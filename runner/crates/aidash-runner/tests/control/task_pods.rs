@@ -1194,3 +1194,41 @@ async fn locked_space_transfer_only_streams_on_demand_before_claim_task() {
 		server.shutdown().await;
 	}
 }
+
+/// The server trusts a finished transfer until it reads exactly this refusal.
+/// Then it sends the missing files again and repeats the ensure (#2794).
+#[tokio::test]
+async fn a_pod_whose_staged_files_are_gone_starts_once_they_are_back() {
+	use sha2::{Digest, Sha256};
+	let expected = refusal_case("pod_ensure_space_base_missing");
+	let blob = b"saved".to_vec();
+	let digest = hex::encode(Sha256::digest(&blob));
+	let manifest = serde_json::to_vec(&json!({"input":digest})).unwrap();
+	let version = hex::encode(Sha256::digest(&manifest));
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	*cluster.cache_decision.lock().unwrap() = "send\n".into();
+	let server = Server::start(&cluster, root.path()).await;
+	let mut case = request("pod_ensure");
+	assert_eq!(case["path"], expected["path"]);
+	let placement = &mut case["body"]["placement"];
+	placement["base_manifest"] = json!(version);
+	placement["manifest_bytes"] = json!(manifest.len());
+	let folder = root
+		.path()
+		.join("task-pods/base-transfer")
+		.join(placement["scratch_space_id"].as_str().unwrap());
+	// Nothing is there at first, as after the folder expired. Then a file still is not.
+	for (name, bytes) in [(&version, &manifest), (&digest, &blob)] {
+		let (status, reply) = send(&server, &case).await;
+		assert_eq!(
+			(json!(status), &reply),
+			(expected["status"].clone(), &expected["body"]),
+			"without {name}"
+		);
+		fs::create_dir_all(&folder).unwrap();
+		fs::write(folder.join(name), bytes).unwrap();
+	}
+	accepted(&server, &case).await;
+	server.shutdown().await;
+}

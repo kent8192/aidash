@@ -24,8 +24,6 @@ use uuid::Uuid;
 
 const TUS_VERSION: &str = "1.0.0";
 const OFFSET_STREAM: &str = "application/offset+octet-stream";
-/// A finished or failed job nobody asked about for this long is forgotten.
-const UNCLAIMED_TTL: Duration = Duration::from_secs(600);
 
 /// Timings of one staging job. Tests shorten them.
 #[derive(Clone, Copy, Debug)]
@@ -48,6 +46,10 @@ pub(super) struct StagingConfig {
 	/// Safety margin kept between a PATCH request bound and conservative local
 	/// claim expiry so no competing replica can take over mid-PATCH.
 	pub claim_safety_margin: Duration,
+	/// How long a job's outcome counts after the job ended (600 s). The outbox
+	/// asks at least once a minute. The Runner drops the files of an unused
+	/// Space after 3600 s, more than this and the 1900 s an ensure may take.
+	pub finished_ttl: Duration,
 }
 
 impl Default for StagingConfig {
@@ -61,6 +63,7 @@ impl Default for StagingConfig {
 			start_grace: Duration::from_secs(1),
 			claim_release_timeout: Duration::from_secs(2),
 			claim_safety_margin: Duration::from_secs(2),
+			finished_ttl: Duration::from_secs(600),
 		}
 	}
 }
@@ -90,32 +93,37 @@ pub(super) enum Status {
 	Stalled,
 }
 
-#[derive(Clone, Debug)]
-enum State {
-	Running,
-	Complete,
-	Stalled,
-	Failed(String),
-}
-
 /// Why a job ended without staging everything.
+#[derive(Clone, Debug)]
 enum Stop {
 	LostClaim,
 	Stalled,
 	Failed(String),
 }
 
+/// How a job ended, and when.
+#[derive(Clone, Debug)]
+struct Ended {
+	at: Instant,
+	result: std::result::Result<(), Stop>,
+}
+
+/// The Runner, Tenant, Space and set of versions of one job.
 type Key = (String, String, Uuid, BTreeSet<String>);
 
-struct Entry {
-	state: watch::Receiver<State>,
-	task: tokio::task::AbortHandle,
-	touched: Instant,
+fn key(target: &Target, versions: &[Version]) -> Key {
+	(
+		target.endpoint.trim_end_matches('/').to_owned(),
+		target.tenant.clone(),
+		target.space,
+		versions.iter().map(|v| v.digest.clone()).collect(),
+	)
 }
 
 pub(super) struct Staging {
 	config: StagingConfig,
-	jobs: Mutex<HashMap<Key, Entry>>,
+	/// `None` while the job runs.
+	jobs: Mutex<HashMap<Key, watch::Receiver<Option<Ended>>>>,
 }
 
 /// The process-wide registry: every Runner client of this process shares it.
@@ -132,81 +140,83 @@ impl Staging {
 		}
 	}
 
-	/// Start the job for these versions if none runs, and report its state. A
-	/// `Complete`, `Stalled` or failed job is forgotten as it is reported, so the
-	/// next call starts a fresh one.
+	/// Start the job for these versions if none runs, and report its state.
+	///
+	/// A `Complete` job answers every reader until `finished_ttl` after its end.
+	/// The command that waits for its Pod asks far more often than the outbox,
+	/// which has to place that Pod first (#2794). A `Stalled` or failed job is
+	/// forgotten as it is reported, so the next call starts a fresh one.
 	pub(super) async fn status(&self, target: &Target, versions: &[Version]) -> Result<Status> {
-		let base = target.endpoint.trim_end_matches('/').to_owned();
 		target.tls.client(&target.endpoint).await?;
-		let key: Key = (
-			base.clone(),
-			target.tenant.clone(),
-			target.space,
-			versions.iter().map(|v| v.digest.clone()).collect(),
-		);
-		let (mut state, fresh) = {
+		let key = key(target, versions);
+		let (mut job, fresh) = {
 			let mut jobs = self.jobs.lock().expect("staging registry");
-			jobs.retain(|_, entry| {
-				entry.touched.elapsed() < UNCLAIMED_TTL
-					|| matches!(*entry.state.borrow(), State::Running)
+			jobs.retain(|_, job| {
+				job.borrow()
+					.as_ref()
+					.is_none_or(|ended| ended.at.elapsed() < self.config.finished_ttl)
 			});
-			if let Some(entry) = jobs.get_mut(&key) {
-				entry.touched = Instant::now();
-				(entry.state.clone(), false)
+			if let Some(job) = jobs.get(&key) {
+				(job.clone(), false)
 			} else {
-				let (sender, receiver) = watch::channel(State::Running);
-				let worker = Worker::new(self.config, target.clone(), base, versions.to_vec());
-				let task = tokio::spawn(async move {
-					let result = worker.run().await;
-					let _ = sender.send(match result {
-						Ok(()) => State::Complete,
-						Err(Stop::Stalled | Stop::LostClaim) => State::Stalled,
-						Err(Stop::Failed(message)) => State::Failed(message),
-					});
-				});
-				jobs.insert(
-					key.clone(),
-					Entry {
-						state: receiver.clone(),
-						task: task.abort_handle(),
-						touched: Instant::now(),
-					},
+				let (sender, job) = watch::channel(None);
+				let worker = Worker::new(
+					self.config,
+					target.clone(),
+					key.0.clone(),
+					versions.to_vec(),
 				);
-				(receiver, true)
+				tokio::spawn(async move {
+					let result = worker.run().await;
+					let _ = sender.send(Some(Ended {
+						at: Instant::now(),
+						result,
+					}));
+				});
+				jobs.insert(key.clone(), job.clone());
+				(job, true)
 			}
 		};
 		if fresh {
-			let _ = tokio::time::timeout(
-				self.config.start_grace,
-				state.wait_for(|s| !matches!(s, State::Running)),
-			)
-			.await;
+			let _ =
+				tokio::time::timeout(self.config.start_grace, job.wait_for(Option::is_some)).await;
 		}
-		let current = state.borrow().clone();
-		let outcome = match current {
-			State::Running => return Ok(Status::Running),
-			State::Complete => Ok(Status::Complete),
-			State::Stalled => Ok(Status::Stalled),
-			State::Failed(message) => Err(Error::upstream(
+		let Some(ended) = job.borrow().clone() else {
+			return Ok(Status::Running);
+		};
+		let outcome = match ended.result {
+			Ok(()) => return Ok(Status::Complete),
+			Err(Stop::Stalled | Stop::LostClaim) => Ok(Status::Stalled),
+			Err(Stop::Failed(message)) => Err(Error::upstream(
 				aidash_application::upstream::Service::Runner,
 				"stage Space Base",
 				message,
 			)),
 		};
 		let mut jobs = self.jobs.lock().expect("staging registry");
-		if jobs
-			.get(&key)
-			.is_some_and(|job| job.state.same_channel(&state))
-			&& let Some(entry) = jobs.remove(&key)
-		{
-			entry.task.abort();
+		if jobs.get(&key).is_some_and(|known| known.same_channel(&job)) {
+			jobs.remove(&key);
 		}
 		outcome
 	}
 
+	/// Forget a `Complete` job, because the Runner may no longer hold its files:
+	/// the next call checks every blob again. Any other job stays.
+	pub(super) fn invalidate(&self, target: &Target, versions: &[Version]) {
+		let key = key(target, versions);
+		let mut jobs = self.jobs.lock().expect("staging registry");
+		if jobs
+			.get(&key)
+			.is_some_and(|job| job.borrow().as_ref().is_some_and(|end| end.result.is_ok()))
+		{
+			jobs.remove(&key);
+		}
+	}
+
 	#[cfg(test)]
 	pub(super) fn running_jobs(&self) -> usize {
-		self.jobs.lock().expect("staging registry").len()
+		let jobs = self.jobs.lock().expect("staging registry");
+		jobs.values().filter(|job| job.borrow().is_none()).count()
 	}
 }
 

@@ -108,5 +108,15 @@
       "code": "route_not_found",
       "message": "The Runner does not serve this route"
     }
+  },
+  {
+    "scenario": "pod_ensure_space_base_missing",
+    "method": "POST",
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/ensure",
+    "status": 503,
+    "body": {
+      "code": "pod_unavailable",
+      "message": "Runner evidence unavailable"
+    }
   }
 ]
