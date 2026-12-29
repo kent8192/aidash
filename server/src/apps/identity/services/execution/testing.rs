@@ -1260,7 +1260,7 @@ pub async fn check_journal_query(store: &super::Store, run: &Run) -> Result<()> 
 }
 
 /// Transaction-local uncommitted suffix inserted by [`probe_conducted_targets`]
-/// to verify `native::committed_row(None)` and the `direct` suffix probe.
+/// to verify `native::committed_row` and the `has_direct_appends` probe.
 #[doc(hidden)]
 pub struct ConductedSuffix {
 	pub tenant: String,

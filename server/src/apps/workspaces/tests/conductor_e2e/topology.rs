@@ -2194,39 +2194,22 @@ fn script_is_consumed(scenario: &Scenario) -> bool {
 /// Seed the pre-upgrade reduction of the actual forwarded Pass, preserving
 /// its committed anchor and all fields except the old eligibility flag.
 async fn check_pass_cache_upgrade(scenario: &Scenario, worker: &Harness, sender: Uuid) {
+	use aidash_server::authorization::services::execution::testing::probe_conducted_targets;
 	use aidash_server::cache::{
-		CachedSubnodeJournal, JournalIdentity, LatestJournalPointer,
-		SUBNODE_JOURNAL_FORMAT_VERSION as CURRENT, journal_latest_key, journal_versioned_key,
+		CachedSubnodeJournal, LatestJournalPointer, SUBNODE_JOURNAL_FORMAT_VERSION as CURRENT,
+		journal_latest_key, journal_versioned_key,
 	};
-	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 	let card = scenario.card().await;
 	let subnode: Uuid =
 		serde_json::from_value(card["task_plan"]["cards"]["review"].clone()).unwrap();
 	let store = &scenario.runtime.store;
-	let mut tx =
-		aidash_server::database::scope::begin_fixture_deployment(store.pool.fixture_driver())
-			.await
-			.unwrap();
-	// orm-query-exception: project the local stream's placement and Card trace with the same database functions as the cache reader.
-	let sql = Query::select()
-		.column(Alias::new("tenant"))
-		.column(Alias::new("node"))
-		.expr(Expr::cust("COALESCE(card_thread_id, id)"))
-		.expr(Expr::cust("public.aidash_cache_placement(tenant, node)"))
-		.from(Alias::new("threads"))
-		.and_where(Expr::col("id").eq(Expr::value(subnode)))
-		.to_string(PostgresQueryBuilder);
-	let (tenant, node, card_trace, placement): (String, String, Uuid, String) =
-		sqlx::query_as(&sql).fetch_one(&mut *tx).await.unwrap();
-	tx.commit().await.unwrap();
-	let identity = JournalIdentity {
-		deployment: scenario.runtime.config.deployment.as_str().to_owned(),
-		tenant,
-		node,
-		card_trace,
-		placement,
-		subnode,
-	};
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let deployment = scenario.runtime.config.deployment.as_str();
+	let (target, _) = probe_conducted_targets(&mut tx, deployment, subnode, None, None)
+		.await
+		.unwrap();
+	tx.rollback().await.unwrap();
+	let identity = target.expect("the Pass stream has a Thread").identity;
 	let cache = store.journal_cache();
 	let generation = cache.history_generation();
 	let latest = journal_latest_key(&identity, generation, CURRENT);
