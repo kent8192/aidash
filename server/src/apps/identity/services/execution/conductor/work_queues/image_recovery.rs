@@ -11,8 +11,9 @@ use crate::apps::{
 	workspaces::repositories::topology_requests,
 };
 use aidash_domain::{
-	ControlSource, RunControl, RunState, WaitingState, conductor_request::ItemScope,
-	intervention::Kind as InterventionKind, topology::migration::Mode,
+	ControlSource, RunControl, RunState, WaitingState, capabilities::operations::OperationState,
+	conductor_request::ItemScope, intervention::Kind as InterventionKind,
+	topology::migration::Mode,
 };
 
 fn notified(exec: &ItemExecution, conductor: Uuid) -> bool {
@@ -82,13 +83,10 @@ async fn has_pending_external_operations(
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?;
-	if ops.iter().any(|op| {
-		matches!(
-			op.state.as_str(),
-			"prepared" | "submitted" | "running" | "cancelling"
-		)
-	}) {
-		return Ok(true);
+	for op in ops {
+		if op.state.parse::<OperationState>()?.active() {
+			return Ok(true);
+		}
 	}
 	let gens = GenerationRequest::objects()
 		.filter(GenerationRequest::field_task_id().eq(task_id))
@@ -206,7 +204,7 @@ pub(super) async fn hold_one(
 	f: &Federation,
 	state: &mut Saved,
 ) -> Result<Option<(String, String)>> {
-	if !f.store.image_hold_recovery_enabled() {
+	if !f.store.image_hold_recovery_enabled() || state.state.evidence_cutover.is_some() {
 		return Ok(None);
 	}
 	for (queue, rt) in &state.runtime.queues {
@@ -254,6 +252,9 @@ pub(super) async fn hold_one(
 					.current_attempt(queue, item)
 					.is_none_or(|record| record.judge_dispatch_state.is_some())
 			{
+				continue;
+			}
+			if state.state.evidence_cutover.is_some() || exec.evidence_gates_retired {
 				continue;
 			}
 			let Some(pin) = exec.pinned() else { continue };
@@ -352,6 +353,7 @@ pub(super) async fn hold(
 	let policy = aidash_domain::topology::journal::AdmissionPolicy {
 		conductor_requests: f.store.conductor_requests_enabled(),
 		image_hold_recovery: true,
+		journal_outer_edges: f.store.journal_outer_edges_enabled(),
 	};
 	let reason = message(name);
 	if !fence.pause_runs.is_empty() {
@@ -422,6 +424,7 @@ pub(super) async fn hold(
 				item: item.into(),
 				task,
 				held: true,
+				cause: None,
 			},
 			format!("image-capability-hold:{task}"),
 			policy,

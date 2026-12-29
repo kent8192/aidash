@@ -24,6 +24,7 @@ fn declared_effect_parses_and_rejects_invalid_entries() {
 		("records:read", DeclaredEffect::RecordsRead),
 		("records:write", DeclaredEffect::RecordsWrite),
 		("notify", DeclaredEffect::Notify),
+		("events:emit", DeclaredEffect::EventsEmit),
 		(
 			"aidash:tasks",
 			DeclaredEffect::Aidash(AidashDataKind::Tasks),
@@ -62,6 +63,8 @@ fn declared_effect_parses_and_rejects_invalid_entries() {
 		"model:bad space",
 		"agent:\nfoo",
 		"records:admin",
+		"events:",
+		"events:read",
 	] {
 		assert!(
 			DeclaredEffect::parse(bad).is_err(),
@@ -106,14 +109,22 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 	assert!(browser.require_records_read().is_ok());
 	assert!(browser.require_records_write().is_ok());
 	assert!(browser.require_notify().is_ok());
+	assert!(browser.require_events_emit().is_ok());
 	for kind in AidashDataKind::ALL {
 		assert!(browser.require_aidash(kind).is_ok());
 	}
 
-	let inline = AppCallerScope::inline_script(Uuid::now_v7(), None, None);
+	let inline = AppCallerScope::inline_script(
+		NodeName::parse("calm-river-abcd1234").unwrap(),
+		Uuid::now_v7(),
+		None,
+		None,
+	);
+	assert!(!inline.allows_node(&NodeName::parse("bold-maple-efgh5678").unwrap()));
 	assert!(inline.require_records_read().is_ok());
 	assert!(inline.require_records_write().is_err());
 	assert!(inline.require_notify().is_err());
+	assert!(inline.require_events_emit().is_err());
 	for kind in AidashDataKind::ALL {
 		assert!(inline.require_aidash(kind).is_err());
 	}
@@ -124,35 +135,46 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 		subject: "alice".into(),
 		caller_kind: AppCallerKind::InlineScript,
 		app_version_id: None,
+		app: None,
 		placement: None,
 		placement_settings: json!({}),
+		node: None,
 		declared_effects: DeclaredEffects::new([
 			DeclaredEffect::RecordsWrite,
 			DeclaredEffect::Aidash(AidashDataKind::Tasks),
 			DeclaredEffect::Notify,
+			DeclaredEffect::EventsEmit,
 		]),
 		run_id: Some(Uuid::now_v7()),
 		run_task_id: None,
 		duty_id: None,
 		script_tool_version: None,
+		invocation_id: None,
 		exp: 4_000_000_000,
 	}
 	.into_scope();
 	assert!(forged.require_aidash(AidashDataKind::Tasks).is_err());
 	assert!(forged.require_notify().is_err());
+	assert!(forged.require_events_emit().is_err());
 	assert!(forged.require_records_read().is_ok());
 	assert!(forged.require_records_write().is_err());
 
+	let board = crate::registry::EntityRef {
+		id: "board".into(),
+		version: "1.0.0".into(),
+	};
 	let scoped = AppTokenClaims {
 		tenant: "acme".into(),
 		subject: "alice".into(),
 		caller_kind: AppCallerKind::ViewerToken,
 		app_version_id: Some(Uuid::now_v7()),
+		app: Some(board.clone()),
 		placement: Some(PlacementScope::Node {
 			placement_id: Some(Uuid::now_v7()),
 			node: NodeName::parse("calm-river-abcd1234").unwrap(),
 		}),
 		placement_settings: json!({"view": "board"}),
+		node: None,
 		declared_effects: DeclaredEffects::new([
 			DeclaredEffect::Aidash(AidashDataKind::Tasks),
 			DeclaredEffect::Notify,
@@ -161,6 +183,7 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 		run_task_id: None,
 		duty_id: None,
 		script_tool_version: None,
+		invocation_id: None,
 		exp: 4_000_000_000,
 	}
 	.into_scope();
@@ -178,6 +201,65 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 			.require_node(&NodeName::parse("bold-maple-efgh5678").unwrap())
 			.is_err()
 	);
+
+	// An app calls only what its own version brings; others go by approval.
+	let newer = crate::registry::EntityRef {
+		version: "1.1.0".into(),
+		..board.clone()
+	};
+	assert!(scoped.require_bundled_app(Some(&board)).is_ok());
+	assert!(scoped.require_bundled_app(Some(&newer)).is_err());
+	assert!(scoped.require_bundled_app(None).is_err());
+	assert!(browser.require_bundled_app(Some(&board)).is_ok());
+}
+
+#[test]
+fn a_script_tool_reads_past_its_own_node_only_what_a_flow_names() {
+	use super::flows::{ApprovedFlow, FlowCoverage, FlowDestination, FlowSource};
+	const TASKS: DeclaredEffect = DeclaredEffect::Aidash(AidashDataKind::Tasks);
+	const SPEND: DeclaredEffect = DeclaredEffect::Aidash(AidashDataKind::Spend);
+	let own = NodeName::derived("own");
+	let other = NodeName::derived("other");
+	let flow = |source, read| ApprovedFlow {
+		source,
+		read,
+		destination: FlowDestination::RequesterBell,
+		coverage: FlowCoverage::Visible,
+	};
+	let script = |app: Option<&str>, caller_kind, data_flows| AppCallerScope {
+		caller_kind,
+		app: app.map(|id| crate::registry::EntityRef {
+			id: id.into(),
+			version: "1.0.0".into(),
+		}),
+		data_flows,
+		..AppCallerScope::inline_script(own.clone(), Uuid::now_v7(), None, None)
+	};
+	let approved = vec![
+		flow(FlowSource::Node(other.clone()), TASKS),
+		flow(FlowSource::Tenant, SPEND),
+	];
+
+	let approved_tool = script(None, AppCallerKind::ScriptRun, approved.clone());
+	assert!(approved_tool.reads_node(&own, &SPEND));
+	assert!(approved_tool.require_node_read(&other, &TASKS).is_ok());
+	assert!(approved_tool.require_node_read(&other, &SPEND).is_err());
+	assert!(approved_tool.reads_one_node(&TASKS));
+	assert!(!approved_tool.reads_one_node(&SPEND));
+	// What it changes stays in its own Node.
+	assert!(approved_tool.require_node(&other).is_err());
+
+	for walled in [
+		script(None, AppCallerKind::ScriptRun, vec![]),
+		// A built-in app's tool is no exception.
+		script(Some("aidash.reports"), AppCallerKind::ScriptRun, vec![]),
+		// Code without a version has nothing anyone could approve.
+		script(None, AppCallerKind::InlineScript, approved),
+	] {
+		assert!(walled.require_node_read(&own, &TASKS).is_ok());
+		assert!(walled.require_node_read(&other, &TASKS).is_err());
+		assert!(walled.reads_one_node(&SPEND));
+	}
 }
 
 #[test]
@@ -212,5 +294,36 @@ fn notification_validators_accept_safe_relative_links_and_reject_unsafe_ones() {
 			validate_notification_link(bad).is_err(),
 			"expected error for {bad:?}"
 		);
+	}
+}
+
+#[test]
+fn the_shipped_apps_know_every_error_code() {
+	for (app, source) in [
+		(
+			"template",
+			include_str!("../../../../apps/template/lib/app_api.ts"),
+		),
+		(
+			"collection-view",
+			include_str!("../../../../apps/builtin/collection-view/lib/app_api.ts"),
+		),
+		(
+			"reports",
+			include_str!("../../../../apps/builtin/reports/lib/app_api.ts"),
+		),
+	] {
+		let mapping = source
+			.split("function statusForErrorCode(")
+			.nth(1)
+			.and_then(|rest| rest.split("\n}").next())
+			.unwrap();
+		for code in super::AppApiErrorCode::ALL {
+			assert!(
+				mapping.contains(&format!("case \"{}\":", code.as_str())),
+				"{app} does not map {}",
+				code.as_str()
+			);
+		}
 	}
 }

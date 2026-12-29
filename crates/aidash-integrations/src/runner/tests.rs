@@ -1062,3 +1062,43 @@ fn runner_request_timeouts_match_route_budgets() {
 		);
 	}
 }
+
+#[tokio::test]
+async fn a_layer_release_requires_a_positive_receipt() {
+	use aidash_application::ports::capabilities::runner::layer_release;
+	let binding = fixture::task_pod(SPACE).placement;
+	let body = layer_release(SPACE, Some("claim-a"), binding.fence.task_generation);
+	for (reply, confirmed) in [
+		(json!({"gone":true}), true),
+		(json!({"released":true}), true),
+		(json!({"released":false}), false),
+		(json!({"deleted":true}), false),
+		(json!({"gone":true,"released":true}), false),
+	] {
+		let app = Router::new().route(
+			&task_route("layer/release"),
+			post({
+				let reply = reply.clone();
+				move |Json(request): Json<Value>| async move {
+					assert_eq!(
+						asked(request),
+						json!({"scratch_space_id":SPACE,"task_generation":1,"claim_uid":"claim-a"})
+					);
+					Json(reply)
+				}
+			}),
+		);
+		let (_server, client, _keys) = serve(app).await;
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					client
+						.lifecycle_call(outside, "/v2/layer/release", &body, &binding)
+						.await
+				},
+			))
+			.await;
+		assert_eq!(result.is_ok(), confirmed, "{reply}: {result:?}");
+	}
+}

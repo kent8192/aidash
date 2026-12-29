@@ -252,11 +252,6 @@ pub(crate) fn is_created(tx: &mut Transaction, resource: LockResource, key: &Loc
 		.contains(&(resource, key.clone()))
 }
 
-#[cfg(test)]
-pub(crate) fn set_production(tx: &mut Transaction, production: bool) {
-	tx.lock_tracker().production = production;
-}
-
 /// Read-only inspection of whether `resource` is strictly below the current
 /// transaction's high-water mark (so a late-discovered row must use `NOWAIT`).
 pub(crate) fn below_high_water(
@@ -572,8 +567,31 @@ async fn acquire<'tx, E: Entity, M: Mode>(
 		.collect())
 }
 
+/// Retain the acquisition span even when disposal runs outside the request.
+/// A savepoint clones the history, so rolling back to it ends only the
+/// identity lock interval that began after that savepoint.
+struct IdentityLock {
+	span: tracing::Span,
+	mode: LockMode,
+	wait: std::time::Duration,
+	acquired: std::time::Instant,
+}
+
+impl Drop for IdentityLock {
+	fn drop(&mut self) {
+		tracing::debug!(
+			parent: &self.span,
+			mode = ?self.mode,
+			wait_us = self.wait.as_micros() as u64,
+			held_us = self.acquired.elapsed().as_micros() as u64,
+			"dashboard identity lock interval ended"
+		);
+	}
+}
+
 #[derive(Clone, Default)]
 pub(super) struct History {
+	identity_lock: Option<Arc<IdentityLock>>,
 	held: Arc<BTreeMap<(LockResource, LockKey), LockMode>>,
 	created: Arc<BTreeSet<(LockResource, LockKey)>>,
 }
@@ -629,6 +647,7 @@ impl History {
 pub(crate) const VIOLATION_CODE: &str = "aidash_lock_order_violation";
 pub(super) static VIOLATIONS: AtomicU64 = AtomicU64::new(0);
 pub(super) struct Tracker {
+	identity_wait: Option<(LockMode, std::time::Instant)>,
 	id: u64,
 	pub(super) history: History,
 	poisoned: bool,
@@ -641,6 +660,7 @@ impl Default for Tracker {
 		static NEXT: AtomicU64 = AtomicU64::new(1);
 		Self {
 			id: NEXT.fetch_add(1, Ordering::Relaxed),
+			identity_wait: None,
 			history: History::default(),
 			poisoned: false,
 			#[cfg(test)]
@@ -668,7 +688,11 @@ impl Tracker {
 		let panic = !self.production;
 		#[cfg(not(test))]
 		let panic = cfg!(debug_assertions);
-		assert!(!panic, "database lock order violation at {resource:?}");
+		assert!(
+			!panic,
+			"database lock order violation at {resource:?} after {:?}",
+			self.history.last_committed().map(|(held, _)| held)
+		);
 		Err(Error::LockOrderViolation)
 	}
 
@@ -724,7 +748,31 @@ impl Tracker {
 				high = Some(key);
 			}
 		}
+		// Time the first identity lock through transaction disposal. The wait
+		// includes the database round trip. Never emit the row key or SQL.
+		self.identity_wait = None;
+		if self.history.identity_lock.is_none()
+			&& tracing::enabled!(tracing::Level::DEBUG)
+			&& let Some(entry) = request
+				.entries
+				.iter()
+				.find(|entry| entry.resource == LockResource::DashboardIdentities)
+		{
+			self.identity_wait = Some((entry.mode, std::time::Instant::now()));
+		}
 		Ok(())
+	}
+
+	fn record_identity_lock(&mut self) {
+		if let Some((mode, started)) = self.identity_wait.take() {
+			let acquired = std::time::Instant::now();
+			self.history.identity_lock = Some(Arc::new(IdentityLock {
+				span: tracing::Span::current(),
+				mode,
+				wait: acquired.duration_since(started),
+				acquired,
+			}));
+		}
 	}
 
 	pub(super) fn record(
@@ -746,6 +794,9 @@ impl Tracker {
 				}));
 				return Ok(());
 			}
+		}
+		if !rows.is_empty() && request.fresh_insert.is_none() {
+			self.record_identity_lock();
 		}
 		let mut ids = Vec::new();
 		if let Some(col) = request.proof_column {
@@ -832,6 +883,9 @@ impl Tracker {
 		affected: u64,
 		mark: SavepointMark,
 	) -> Result<()> {
+		if affected > 0 && request.fresh_insert.is_none() {
+			self.record_identity_lock();
+		}
 		if !request.record_if_affected || affected > 0 {
 			if request.fresh_insert.is_some() {
 				for entry in request.entries {

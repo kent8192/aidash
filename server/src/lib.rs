@@ -7,8 +7,10 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))] // Unit-test fixtures reach the database outside a tenancy scope.
 extern crate self as aidash_server;
 
+// One file serves the unit tests and `aidash-server-test-support`, so a changed
+// signature cannot leave one of them behind.
 #[cfg(test)]
-#[path = "apps/execution/tests/support/tenant_roots.rs"]
+#[path = "../../crates/aidash-server-test-support/src/tenant_roots.rs"]
 mod tenant_roots;
 
 pub mod apps;

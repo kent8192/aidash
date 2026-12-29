@@ -35,8 +35,17 @@ pub(crate) async fn require_writable(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	thread: Uuid,
 ) -> NativeResult<()> {
+	require_writable_subnode(tx, thread).await.map(|_| ())
+}
+
+/// Like [`require_writable`], returning the active Subnode's ID while the
+/// caller's transaction holds its `FOR SHARE` row lock.
+pub(crate) async fn require_writable_subnode(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	thread: Uuid,
+) -> NativeResult<Option<Uuid>> {
 	let Some(subnode) = of_thread(&mut *tx, thread).await? else {
-		return Ok(());
+		return Ok(None);
 	};
 	// orm-query-exception: `lock_order` adds the row lock to this query
 	let mut query = Query::select();
@@ -63,8 +72,49 @@ pub(crate) async fn require_writable(
 				aidash_domain::ForbiddenReason::AuthorityChanged,
 			));
 		}
+		return Ok(Some(subnode));
 	}
-	Ok(())
+	Ok(None)
+}
+
+/// Wait for any admitted Subnode Runner write whose database transaction was
+/// released around external I/O to finish and settle before ending `subnode`
+/// (ADR 0110, ADR 0234).
+pub(crate) async fn wait_in_flight_writes(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	subnode: Uuid,
+) -> NativeResult<()> {
+	let args = vec![crate::database::authority_change::subnode_in_flight_flag(
+		subnode,
+	)];
+	if crate::database::sweep::active() {
+		if !lock_order::try_advisory_xact(
+			tx,
+			LockResource::AdvisorySubnodeInFlight,
+			LockKey::Uuid(subnode),
+			args,
+		)
+		.await?
+		{
+			use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
+			return Err(crate::Error::Framework(
+				DatabaseError::new(
+					DatabaseErrorKind::Transaction,
+					"Subnode has an in-flight Runner write",
+				)
+				.with_code("55P03")
+				.into(),
+			));
+		}
+		return Ok(());
+	}
+	lock_order::advisory_xact_late(
+		tx,
+		LockResource::AdvisorySubnodeInFlight,
+		LockKey::Uuid(subnode),
+		args,
+	)
+	.await
 }
 
 /// Everything an end locks before it appends its first event: the creating
@@ -110,7 +160,7 @@ pub(crate) async fn lock_active(
 		.and_where(Expr::col("id").is_in(ids.iter().map(|id| Expr::value(*id))))
 		.and_where(Expr::col("state").eq("active"))
 		.order_by(Alias::new("id"), Order::Asc);
-	lock_order::late::query_all(
+	let active: Vec<(SubnodeId, Uuid)> = lock_order::late::query_all(
 		tx,
 		LockResource::Subnodes,
 		ids.into_iter().map(LockKey::Uuid).collect(),
@@ -121,7 +171,11 @@ pub(crate) async fn lock_active(
 	.await?
 	.into_iter()
 	.map(|row| Ok((SubnodeId(row.try_get("id")?), row.try_get("thread_id")?)))
-	.collect()
+	.collect::<NativeResult<_>>()?;
+	for (id, _) in &active {
+		wait_in_flight_writes(tx, id.0).await?;
+	}
+	Ok(active)
 }
 
 async fn lock_control(
@@ -162,6 +216,8 @@ pub(crate) async fn safety_paused(
 		}))
 }
 
+/// Whether a cancellation by `source` that cascades from the parent leaves this
+/// child paused for the authority that paused it (ADR 0227).
 pub(super) async fn protected_child(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run: Uuid,
@@ -170,7 +226,9 @@ pub(super) async fn protected_child(
 	let Some((control, origin)) = lock_control(tx, run, LockMode::NoKeyUpdate).await? else {
 		return Ok(false);
 	};
-	if control != RunControl::Paused.as_str() {
+	// No pause outranks a Safety Stop, so its cancellation ends every member
+	// (ADR 0101, ADR 0110). A weaker caller leaves a stronger pause in place.
+	if control != RunControl::Paused.as_str() || source == ControlSource::DeploymentAdministrator {
 		return Ok(false);
 	}
 	let human_parent = source == ControlSource::Tenant;

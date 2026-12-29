@@ -3,7 +3,14 @@ pub const ID: &str = "aidash.conductor";
 /// The calls that leave a call record in the transaction of their change, so that a
 /// stopped worker reads there whether anything was committed (ADR 0258).
 pub const RECORDED_CALLS: [&str; 2] = ["goal_propose", "topology_apply"];
-pub const VERSION: &str = "0.1.17";
+pub const VERSION: &str = "0.1.19";
+/// Fold Verification (ADR 0271) and the modular Conducting guide with deferred
+/// rare schemas (ADR 0268), before a Topology could hold Duties (#1659, ADR 0266)
+/// and before retiring mandatory evidence gates (ADR 0274).
+pub const MODULAR_GUIDE_VERSION: &str = "0.1.18";
+/// Conductor Requests (ADR 0240), before Fold Verification (ADR 0271) and the
+/// modular Conducting guide with deferred rare schemas (ADR 0268).
+pub const REQUESTS_VERSION: &str = "0.1.17";
 /// Decisions about Deliverable Taints and Pilot Gates (ADR 0253), before
 /// Conductor Requests (ADR 0240) added `request_reply` and `resolves`.
 pub const DECISIONS_VERSION: &str = "0.1.16";
@@ -48,8 +55,10 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
-pub const SUPPORTED_VERSIONS: [&str; 18] = [
+pub const SUPPORTED_VERSIONS: [&str; 20] = [
 	VERSION,
+	MODULAR_GUIDE_VERSION,
+	REQUESTS_VERSION,
 	DECISIONS_VERSION,
 	BREAKER_HOLD_VERSION,
 	MEDIA_EVIDENCE_VERSION,
@@ -80,6 +89,8 @@ pub fn uses_playbooks(version: &str) -> bool {
 	matches!(
 		version,
 		VERSION
+			| MODULAR_GUIDE_VERSION
+			| REQUESTS_VERSION
 			| DECISIONS_VERSION
 			| BREAKER_HOLD_VERSION
 			| MEDIA_EVIDENCE_VERSION
@@ -97,6 +108,8 @@ pub fn is_intake_version(version: &str) -> bool {
 	matches!(
 		version,
 		VERSION
+			| MODULAR_GUIDE_VERSION
+			| REQUESTS_VERSION
 			| DECISIONS_VERSION
 			| BREAKER_HOLD_VERSION
 			| MEDIA_EVIDENCE_VERSION
@@ -113,7 +126,7 @@ pub fn is_intake_version(version: &str) -> bool {
 	)
 }
 
-/// The Conductor Request tools (ADR 0240) only the current version binds.
+/// The Conductor Request tools (ADR 0240) introduced in 0.1.17.
 pub const REQUEST_TOOLS: &[&str] = &["request_reply"];
 
 /// The `human_request` a Conductor with Conductor Requests binds. It adds
@@ -121,12 +134,18 @@ pub const REQUEST_TOOLS: &[&str] = &["request_reply"];
 /// Every other Agent keeps 1.1.0, the version all Agents require.
 pub const LOST_CALL_HUMAN_REQUEST: &str = "1.2.0";
 
+/// Whether a Conductor of `version` uses the modular Conducting guide and
+/// deferred rare tools (ADR 0268, ADR 0271).
+pub fn uses_modular_guide(version: &str) -> bool {
+	matches!(version, VERSION | MODULAR_GUIDE_VERSION)
+}
+
 /// Whether a Conductor of `version` takes part in Conductor Requests (ADR
 /// 0240): it binds `request_reply`, so its Participants may ask with
 /// `conductor_ask` and a request blocks its waits until it is decided. A Card
 /// whose Conductor binding predates it keeps the earlier contract.
 pub fn supports_conductor_requests(version: &str) -> bool {
-	version == VERSION
+	matches!(version, VERSION | MODULAR_GUIDE_VERSION | REQUESTS_VERSION)
 }
 
 /// The tools the current Conductor version binds. `playbook_search` and
@@ -163,11 +182,19 @@ pub fn tools_for(version: &str) -> &'static [&'static str] {
 /// Operations a peer must consent to for a receiving team.
 pub const TEAM_TOOLS: &[&str] = &["topology_check", "topology_apply", "work_handoff"];
 
-pub fn allows(operation: &str) -> bool {
+/// The operations with which a Conductor leads its Card. One that received its
+/// work from another Node has only [`TEAM_TOOLS`] of them.
+fn leads_card(operation: &str) -> bool {
 	TOOLS.contains(&operation)
 		|| LEGACY_TOOLS.contains(&operation)
 		|| TASK_PLAN_TOOLS.contains(&operation)
 		|| REQUEST_TOOLS.contains(&operation)
+		|| DECISION_TOOLS.contains(&operation)
+		|| matches!(operation, "queue_wave_read" | BREAKER_RESUME)
+}
+
+pub fn allows(operation: &str) -> bool {
+	leads_card(operation)
 		|| matches!(
 			operation,
 			"thread_read"
@@ -176,16 +203,11 @@ pub fn allows(operation: &str) -> bool {
 				| "thread_observe"
 				| "thread_search"
 				| "thread_message"
-				| "skill_list"
-				| "skill_load"
-				| "skill_read"
 				| "file_search"
 				| "file_read"
 				| "drive_search"
 				| "agent_discover"
-				| "queue_wave_read"
-				| BREAKER_RESUME
-		) || DECISION_TOOLS.contains(&operation)
+		)
 }
 
 /// The Conductor resumes its own Work Queue's Breaker Hold. Versions before
@@ -210,23 +232,28 @@ pub fn resumes_breaker(version: &str) -> bool {
 
 /// Whether `version` decides about Deliverable Taints and Pilot Gates.
 pub fn decides_on_results(version: &str) -> bool {
-	matches!(version, VERSION | DECISIONS_VERSION)
+	matches!(
+		version,
+		VERSION | MODULAR_GUIDE_VERSION | REQUESTS_VERSION | DECISIONS_VERSION
+	)
 }
 
 /// Conductor operations unavailable to a receiving team with an agreed Goal.
 pub fn remote_exclusion(operation: &str) -> Option<&'static str> {
 	match operation {
+		_ if TEAM_TOOLS.contains(&operation) || !leads_card(operation) => None,
 		"goal_propose" => Some("The receiving Conductor keeps the agreed Goal."),
 		"topology_search" | "playbook_search" | "playbook_read" => {
 			Some("The receiving Conductor designs its own team.")
 		}
 		"playbook_draft" => Some("A draft belongs to the Thread's home Registry."),
-		_ => None,
+		_ => Some("The receiving Conductor leads its team with topology_apply and work_handoff."),
 	}
 }
 
-/// A document that names no external Node or External Agent can be applied
-/// without requesting an additional grant approval. Agent tools and Secrets
+/// A document that names no external Node, External Agent or Duty can be applied
+/// without requesting an additional grant approval. A Duty acts as the person the
+/// Thread works for, so it needs what `duty_create` needs (#1659). Agent tools and Secrets
 /// belong exclusively to Registry definitions (ADR 0193).
 ///
 /// A document that does not pass `decode` grants nothing either: `topology_apply`
@@ -234,13 +261,14 @@ pub fn remote_exclusion(operation: &str) -> Option<&'static str> {
 /// would only park the Conductor in front of a call that cannot succeed (#1439).
 pub fn grants_nothing(document: &str) -> bool {
 	crate::topology::decode(document).map_or(true, |doc| {
-		doc.participants.iter().all(|p| {
-			matches!(
-				p,
-				crate::topology::Participant::Agent { .. }
-					| crate::topology::Participant::Person { .. }
-			)
-		})
+		doc.duties.is_empty()
+			&& doc.participants.iter().all(|p| {
+				matches!(
+					p,
+					crate::topology::Participant::Agent { .. }
+						| crate::topology::Participant::Person { .. }
+				)
+			})
 	})
 }
 
@@ -289,19 +317,20 @@ pub fn person_assignments(document: &str, planned: bool) -> Vec<PersonAssignment
 	people
 }
 
-/// A planned Node or External Agent seat uses the same exact-call approval as
-/// a Topology seat (ADR 0193).
+/// A planned Node or External Agent seat, or a planned Duty, uses the same
+/// exact-call approval as in a Topology (ADR 0193, #1659).
 pub fn plan_names_grants(document: &str) -> bool {
 	planned_tasks(document)
 		.filter_map(|task| task.topology)
 		.any(|topology| {
-			topology.participants.iter().any(|seat| {
-				matches!(
-					seat,
-					crate::topology::Participant::Node { .. }
-						| crate::topology::Participant::ExternalAgent { .. }
-				)
-			})
+			!topology.duties.is_empty()
+				|| topology.participants.iter().any(|seat| {
+					matches!(
+						seat,
+						crate::topology::Participant::Node { .. }
+							| crate::topology::Participant::ExternalAgent { .. }
+					)
+				})
 		})
 }
 
@@ -313,6 +342,7 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 	let mut nodes = std::collections::BTreeSet::new();
 	let mut external_agents = std::collections::BTreeSet::new();
 	let mut writers = std::collections::BTreeMap::new();
+	let mut duties = Vec::new();
 	let mut inputs = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
 	if let Some(document) = arguments["document"].as_str() {
 		let plans =
@@ -326,6 +356,8 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 			for thread in &topology.threads {
 				writers.insert(thread.id.clone(), thread.writers.clone());
 			}
+			// A Duty acts as the requester on its own, so they see all of it.
+			duties.extend(topology.duties);
 			for participant in topology.participants {
 				match participant {
 					Participant::Node { id, node, .. } => {
@@ -350,8 +382,8 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 	}
 	inputs.retain(|_, versions| !versions.is_empty());
 	format!(
-		"Approve this receiving team's grants and writing rights once? {}",
-		serde_json::json!({"people":people,"nodes":nodes,"external_agents":external_agents,"writers":writers,"confirmed_messages":inputs,"call_digest":crate::registry::rules::digest(arguments)})
+		"Approve this receiving team's grants, writing rights and Duties once? {}",
+		serde_json::json!({"people":people,"nodes":nodes,"external_agents":external_agents,"writers":writers,"duties":duties,"confirmed_messages":inputs,"call_digest":crate::registry::rules::digest(arguments)})
 	)
 }
 
@@ -369,6 +401,8 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 				&& (matches!(
 					version,
 					VERSION
+						| MODULAR_GUIDE_VERSION
+						| REQUESTS_VERSION
 						| DECISIONS_VERSION
 						| BREAKER_HOLD_VERSION
 						| MEDIA_EVIDENCE_VERSION
@@ -731,6 +765,46 @@ mod tests {
 	}
 
 	#[test]
+	fn a_written_duty_requires_the_exact_call_to_be_approved() {
+		let topology = |duties: serde_json::Value| {
+			serde_json::json!({
+				"participants":[{"id":"seat","agent":"audit@1.0.0","why":"It audits."}],
+				"threads":[],"entry_points":["seat"],"exit_points":["seat"],
+				"why_entry_exit":"Own the audit","duties":duties
+			})
+		};
+		let change = |topology: serde_json::Value| {
+			serde_json::json!({"revision":0,"operations":[{"operation":"append","task":{
+				"id":"audit","deliverable":"The audit","completion_criteria":"Signed result",
+				"topology":topology
+			}}]})
+			.to_string()
+		};
+		let seat = serde_json::json!([{
+			"kind":"seat","id":"watch","why":"The archive appears later.",
+			"duty":{"title":"Archive watch","mission":"Report the archive.","conductor":true,"goal":"The archive is filed."}
+		}]);
+		let standing = serde_json::json!([{
+			"kind":"standing","id":"ledger","why":"It files results.",
+			"duty":uuid::Uuid::from_u128(7),"send_result":true
+		}]);
+		let none = topology(serde_json::json!([]));
+		assert!(grants_nothing(&none.to_string()));
+		assert!(!plan_names_grants(&change(none)));
+		for duties in [seat, standing] {
+			let document = topology(duties);
+			assert!(!grants_nothing(&document.to_string()));
+			assert!(plan_names_grants(&change(document.clone())));
+			let summary = approval_summary(&serde_json::json!({"document":change(document)}));
+			assert!(
+				summary.contains("The archive appears later.")
+					|| summary.contains(&uuid::Uuid::from_u128(7).to_string()),
+				"{summary}"
+			);
+		}
+	}
+
+	#[test]
 	fn only_read_only_preinstalled_tools_can_be_bound_to_the_new_conductor() {
 		use crate::tool::{
 			ToolEffect,
@@ -768,8 +842,31 @@ mod tests {
 	}
 
 	#[test]
+	fn a_receiving_conductor_leads_its_team_with_the_tools_a_peer_consents_to() {
+		for operation in TOOLS
+			.iter()
+			.chain(LEGACY_TOOLS)
+			.chain(TASK_PLAN_TOOLS)
+			.chain(REQUEST_TOOLS)
+			.chain(DECISION_TOOLS)
+			.chain(&["queue_wave_read", BREAKER_RESUME])
+		{
+			assert_eq!(
+				remote_exclusion(operation).is_none(),
+				TEAM_TOOLS.contains(operation),
+				"{operation}"
+			);
+		}
+		for operation in ["thread_read", "human_request", "file_read"] {
+			assert_eq!(remote_exclusion(operation), None, "{operation}");
+		}
+	}
+
+	#[test]
 	fn work_queue_items_version_keeps_pinned_playbooks_and_threads_versions_supported() {
-		assert_eq!(VERSION, "0.1.17");
+		assert_eq!(VERSION, "0.1.19");
+		assert_eq!(MODULAR_GUIDE_VERSION, "0.1.18");
+		assert_eq!(REQUESTS_VERSION, "0.1.17");
 		assert_eq!(DECISIONS_VERSION, "0.1.16");
 		assert_eq!(BREAKER_HOLD_VERSION, "0.1.15");
 		assert_eq!(MEDIA_EVIDENCE_VERSION, "0.1.14");
@@ -783,6 +880,8 @@ mod tests {
 		assert_eq!(THREADS_VERSION, "0.1.6");
 		for version in [
 			VERSION,
+			MODULAR_GUIDE_VERSION,
+			REQUESTS_VERSION,
 			DECISIONS_VERSION,
 			BREAKER_HOLD_VERSION,
 			MEDIA_EVIDENCE_VERSION,
@@ -800,6 +899,8 @@ mod tests {
 		}
 		for version in [
 			VERSION,
+			MODULAR_GUIDE_VERSION,
+			REQUESTS_VERSION,
 			DECISIONS_VERSION,
 			BREAKER_HOLD_VERSION,
 			MEDIA_EVIDENCE_VERSION,
@@ -821,7 +922,8 @@ mod tests {
 				matches!(
 					version,
 					VERSION
-						| DECISIONS_VERSION
+						| MODULAR_GUIDE_VERSION
+						| REQUESTS_VERSION | DECISIONS_VERSION
 						| BREAKER_HOLD_VERSION
 						| MEDIA_EVIDENCE_VERSION
 						| SETTLEMENT_VERSION
@@ -829,21 +931,33 @@ mod tests {
 						| ASK_VERIFICATION_VERSION
 				)
 			);
-			// Only the current Conductor answers Conductor Requests (ADR 0240).
+			// Conductors from 0.1.17 answer Conductor Requests (ADR 0240).
 			assert_eq!(
 				permits(ID, version, "request_reply"),
-				version == VERSION,
+				supports_conductor_requests(version),
 				"{version}"
 			);
-			assert_eq!(supports_conductor_requests(version), version == VERSION);
+			assert_eq!(
+				supports_conductor_requests(version),
+				matches!(version, VERSION | MODULAR_GUIDE_VERSION | REQUESTS_VERSION)
+			);
 			assert_eq!(
 				permits(ID, version, BREAKER_RESUME),
-				matches!(version, VERSION | DECISIONS_VERSION | BREAKER_HOLD_VERSION)
+				matches!(
+					version,
+					VERSION
+						| MODULAR_GUIDE_VERSION
+						| REQUESTS_VERSION | DECISIONS_VERSION
+						| BREAKER_HOLD_VERSION
+				)
 			);
 			for op in DECISION_TOOLS {
 				assert_eq!(
 					permits(ID, version, op),
-					matches!(version, VERSION | DECISIONS_VERSION),
+					matches!(
+						version,
+						VERSION | MODULAR_GUIDE_VERSION | REQUESTS_VERSION | DECISIONS_VERSION
+					),
 					"{version}: {op}"
 				);
 				assert!(!permits("worker", version, op), "{op}");
@@ -852,6 +966,7 @@ mod tests {
 		assert!(!permits("worker", VERSION, "request_reply"));
 		for op in [
 			"queue_delivery_read",
+			"queue_delivery_ask",
 			"queue_delivery_decide",
 			"report_invalid_input",
 		] {

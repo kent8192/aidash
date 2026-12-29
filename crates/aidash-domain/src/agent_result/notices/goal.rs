@@ -17,6 +17,10 @@ pub enum GoalNotice {
 	AnswerInvalid {
 		error: String,
 	},
+	/// The Task asks for a form the final answer does not have (#1657 d21).
+	AnswerFormRefused {
+		reason: String,
+	},
 	HoldingWork {
 		tools: Vec<String>,
 	},
@@ -49,6 +53,14 @@ pub enum GoalNotice {
 	TasksUnassigned {
 		tasks: Vec<ToldTask>,
 	},
+	/// Serial Fold Verification failed; Task Layer files remain intact for reconciliation.
+	FoldVerificationFailed {
+		details: String,
+	},
+	/// A person requested changes at Completion Review; Task Layer files remain intact.
+	CompletionReviewChangesRequested {
+		feedback: String,
+	},
 }
 
 fn offered(tools: &[String]) -> Vec<Means> {
@@ -69,6 +81,13 @@ impl Notify for GoalNotice {
 				),
 			)
 			.quoting(Quote::new(QuoteAuthor::InputDecoder, error)),
+			Self::AnswerFormRefused { reason } => AgentNotice::new(
+				agent_code!("answer_form_refused"),
+				statement!(
+					"The final answer was not published because it does not have the form its Task asks for; the check is quoted here. An answer that holds only the corrected final answer is published."
+				),
+			)
+			.quoting(Quote::new(QuoteAuthor::InputDecoder, reason)),
 			Self::HoldingWork { tools } => AgentNotice::new(
 				agent_code!("work_still_held"),
 				statement!(
@@ -136,6 +155,20 @@ impl Notify for GoalNotice {
 				.iter()
 				.map(|task| json!({"id": task.id, "title": task.title}))
 				.collect::<Vec<_>>()}))),
+			Self::FoldVerificationFailed { details } => AgentNotice::new(
+				agent_code!("fold_verification_failed"),
+				statement!(
+					"The completion is held: serial Fold Verification failed against the target layer. All Task Layer files remain intact; reconcile the deliverables against the updated base and try again. Failure details are quoted here."
+				),
+			)
+			.quoting(Quote::new(QuoteAuthor::Service, details)),
+			Self::CompletionReviewChangesRequested { feedback } => AgentNotice::new(
+				agent_code!("completion_review_changes_requested"),
+				statement!(
+					"The completion was returned from Completion Review with requested changes. All Task Layer files remain intact; address the feedback quoted here."
+				),
+			)
+			.quoting(Quote::new(QuoteAuthor::Person, feedback)),
 		}
 	}
 }

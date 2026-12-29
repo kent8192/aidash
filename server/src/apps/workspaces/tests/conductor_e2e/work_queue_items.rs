@@ -14,6 +14,7 @@ use aidash_server::authorization::services::execution::testing::{
 	work_queue_evaluation_pass, work_queue_settle_ready_items,
 };
 use aidash_server::database::native::{query, query_scalar};
+use common::native_application as fixture;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
@@ -463,7 +464,7 @@ async fn register_and_approve_agent(s: &Scenario, agent_id: &str) -> u64 {
 		json!({"kind": "agent", "node": address.node});
 	common::replace_policy(&f.store, "acme", policy).await;
 
-	let mut entry = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let mut entry = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	entry.id = agent_id.into();
 	entry.binding_normalization = None;
 	let (status, registered) = common::post(&s.app, &s.token, "/api/registry", json!(entry)).await;
@@ -563,17 +564,22 @@ pub(super) async fn item_runs_and_tasks(
 		.unwrap();
 	let mut tasks = Vec::with_capacity(task_ids.len());
 	for id in &task_ids {
-		tasks.push(s.runtime.store.task(&TEST_FIXTURE, *id).await.unwrap());
+		tasks.push(
+			aidash_server::database::test_root(async |outside| {
+				s.runtime.store.task(outside, &TEST_FIXTURE, *id).await
+			})
+			.await
+			.unwrap(),
+		);
 	}
-	let runs = s
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|r| task_ids.contains(&r.task_id))
-		.collect();
+	let runs = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter(|r| task_ids.contains(&r.task_id))
+	.collect();
 	(tasks, runs)
 }
 
@@ -584,9 +590,7 @@ pub(super) async fn item_runs_and_tasks(
 #[rstest::rstest]
 #[tokio::test]
 async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collector_without_ghost_items(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	let mut plan = RouterPlan::new(
@@ -1033,9 +1037,7 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 #[rstest::rstest]
 #[tokio::test]
 async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Part A: Validation must refuse an outside Ask targeting a queue member.
 	let mut inbound_entry = ocr_topology();
@@ -1299,9 +1301,7 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 #[tokio::test]
 async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_routes_by_request_id(
 	#[case] conductor_requests: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = consult_topology("Consult expert and pass reviewed output to collector.");
 	let mut plan = RouterPlan::new(&["reader"], &["feeder", "reader", "expert", "collector"]);
@@ -1475,9 +1475,7 @@ async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_
 #[rstest::rstest]
 #[tokio::test]
 async fn current_auth_checks_gate_card_and_replay_after_revision(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// A Node-readable Card does not grant access to the owner's Conductor Run.
 	let (runtime, _, _) = fixture.runtime.parts();
@@ -1639,9 +1637,7 @@ async fn current_auth_checks_gate_card_and_replay_after_revision(
 #[rstest::rstest]
 #[tokio::test]
 async fn mid_item_revocation_prevents_review_and_delivery(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut revoked_doc = ocr_topology();
 	revoked_doc["participants"][2]["agent"] = json!("revoked-reviewer@1.0.0");
@@ -1833,9 +1829,7 @@ async fn wait_collector_and_feeder(
 #[rstest::rstest]
 #[tokio::test]
 async fn recoverable_run_retry_retains_reader_work_after_reviewer_503(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Part A: Run-level recovery (503 with Retry-After) on reviewer recovers without re-running reader.
 	let mut plan = ocr_wave_plan(
@@ -1926,12 +1920,24 @@ async fn recoverable_run_retry_retains_reader_work_after_reviewer_503(
 	}
 }
 
+/// A replacement Participant starts another Task within the original item attempt.
+fn assert_participant_retries(item: &Value, participant: &str, retries: usize) {
+	assert_eq!(item["attempts"], 1, "{item}");
+	let history = item["history"].as_array().expect("item history");
+	for (operation, endpoint) in [("retry_scheduled", "from"), ("retry", "to")] {
+		let seats: Vec<_> = history
+			.iter()
+			.filter(|event| event["operation"] == operation)
+			.map(|event| event[endpoint].as_str().expect("retry Participant"))
+			.collect();
+		assert_eq!(seats, vec![participant; retries], "{operation}: {item}");
+	}
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn participant_retry_retains_reader_work_after_reviewer_failure(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Part B: Item-level Participant retry (`retry_participant_in_item`) retries only reviewer
 	// when reviewer's Run ends via FailureDelivery, retaining reader's completed transcription.
@@ -2000,22 +2006,29 @@ async fn participant_retry_retains_reader_work_after_reviewer_failure(
 	);
 
 	let retry_part_rec = item_record(&done, PAGES_QUEUE, "retry-part");
-	assert_eq!(retry_part_rec["attempts"], 2, "{retry_part_rec}");
-	let retry_ops: Vec<&str> = retry_part_rec["history"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.filter_map(|e| e["operation"].as_str())
-		.collect();
-	assert!(retry_ops.contains(&"retry_scheduled"), "{retry_ops:?}");
-	assert!(retry_ops.contains(&"retry"), "{retry_ops:?}");
+	assert_participant_retries(retry_part_rec, "reviewer", 1);
+	let history = retry_part_rec["history"].as_array().unwrap();
+	let asks: Vec<_> = history.iter().filter(|e| e["operation"] == "ask").collect();
+	assert_eq!(asks.len(), 1, "{retry_part_rec}");
+	assert_eq!(asks[0]["from"], "reader");
+	assert_eq!(asks[0]["to"], "reviewer");
+	let request_id = ask_request_id(retry_part_rec).expect("the reader's original Ask");
+	assert!(
+		history
+			.iter()
+			.any(|event| event["operation"] == "work_return"
+				&& event["from"] == "reviewer"
+				&& event["to"] == "reader"
+				&& event["request_id"] == request_id),
+		"{retry_part_rec}"
+	);
 	{
 		let guard = shared.lock().unwrap();
 		let prompts = &guard.seen_prompts[&("reviewer".into(), Some("retry-part".into()))];
 		assert_eq!(prompts.len(), 2);
 		assert!(!prompts[0].contains("Replacement Participant:"));
 		assert!(prompts[1].contains("Replacement Participant:"));
-		assert!(prompts[1].contains("this is retry attempt 2"));
+		assert!(prompts[1].contains("This is retry attempt 2"));
 		assert!(prompts[1].contains("A required read counts"));
 		assert_eq!(
 			guard.calls[&("reader".into(), Some("retry-part".into()))],
@@ -2032,9 +2045,7 @@ async fn participant_retry_retains_reader_work_after_reviewer_failure(
 #[rstest::rstest]
 #[tokio::test]
 async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_sibling(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Part C: Repeated failures hit the 3-attempt ceiling while sibling completes.
 	let mut plan = ocr_wave_plan(
@@ -2066,7 +2077,7 @@ async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_s
 		("good-page".into(), "reviewer".into()),
 		VecDeque::from([call("work_return", json!({"content": "Good-page OK."}))]),
 	);
-	// Exactly 3 item attempts allowed; supply 4 failures to prove it stops at attempt 3.
+	// Supply four failures to prove the reader stops after three attempts.
 	plan.item_seats.insert(
 		("bad-page".into(), "reader".into()),
 		VecDeque::from([
@@ -2096,23 +2107,17 @@ async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_s
 	assert_eq!(q_c["total"], 2, "{q_c}");
 	assert_eq!(q_c["circuit_broken"], false, "{q_c}");
 	let bad_rec = item_record(&settled, PAGES_QUEUE, "bad-page");
+	assert_participant_retries(bad_rec, "reader", 2);
 	assert_eq!(
-		bad_rec["attempts"], 3,
-		"bad-page must exhaust all 3 attempts before failing: {bad_rec}"
+		bad_rec["history"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|event| event["operation"] == "fail")
+			.count(),
+		1,
+		"{bad_rec}"
 	);
-	let bad_ops: Vec<&str> = bad_rec["history"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.filter_map(|e| e["operation"].as_str())
-		.collect();
-	for (operation, count) in [("retry_scheduled", 2), ("retry", 2), ("fail", 1)] {
-		assert_eq!(
-			bad_ops.iter().filter(|op| **op == operation).count(),
-			count,
-			"{bad_ops:?}"
-		);
-	}
 	let (_, attempts) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "bad-page").await;
 	assert_eq!(attempts.len(), 3);
 	for run in attempts {
@@ -2148,9 +2153,7 @@ async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_s
 #[rstest::rstest]
 #[tokio::test]
 async fn unrecoverable_participant_failure_isolates_item_cancels_siblings_inside_item_and_notifies_downstream(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plan = ocr_wave_plan(
 		"Handle failed item without stalling ok-page.",
@@ -2343,7 +2346,13 @@ async fn recover_after_missed_wake(
 
 	// Only admission requires the writable Subnode. NO KEY UPDATE permits
 	// concurrent FK checks by the committing completion transaction.
-	let mut holder = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut holder = s
+		.runtime
+		.store
+		.pool
+		.begin_elsewhere(&TEST_FIXTURE)
+		.await
+		.unwrap();
 	let nodes: Vec<Uuid> = aidash_server::database::lock_order::scalar_all(
 		&mut *holder,
 		aidash_server::database::lock_order::LockResource::Subnodes,
@@ -2417,9 +2426,7 @@ async fn recover_after_missed_wake(
 async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	#[case] revoke: bool,
 	#[case] interrupt: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	let mut plan_a = RouterPlan::new(
@@ -2513,7 +2520,12 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 		if let Some(sender) = lock_once.take() {
 			let runtime = runtime.clone();
 			return Some(Box::pin(async move {
-				let mut holder = runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+				let mut holder = runtime
+					.store
+					.pool
+					.begin_elsewhere(&TEST_FIXTURE)
+					.await
+					.unwrap();
 				let rows: Vec<Uuid> = aidash_server::database::lock_order::scalar_all(
 					&mut *holder,
 					aidash_server::database::lock_order::LockResource::Threads,
@@ -2749,9 +2761,7 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 #[rstest::rstest]
 #[tokio::test]
 async fn delayed_reply_with_single_pod_allows_unaffected_progress(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	// A delayed reply and a single available Pod block pending dispatch,
@@ -3110,9 +3120,7 @@ async fn parked_queue_for_cancellation(
 #[case::conductor_cancel(true)]
 #[tokio::test]
 async fn stopping_a_queue_ends_item_tasks_and_participant_runs(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] cancel_parent: bool,
 ) {
 	let (scenario, shared, _) = parked_queue_for_cancellation(&fixture).await;
@@ -3171,9 +3179,7 @@ async fn stopping_a_queue_ends_item_tasks_and_participant_runs(
 #[rstest::rstest]
 #[tokio::test]
 async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_preserves_siblings(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (scenario, shared, parked_card) = parked_queue_for_cancellation(&fixture).await;
 	let cancel_req_id =
@@ -3276,9 +3282,7 @@ async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_pre
 #[rstest::rstest]
 #[tokio::test]
 async fn same_name_waves_keep_distinct_wave_ids(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Two waves with identical display name `daily-ocr` (`final: false` then `final: true`).
 	let doc = ocr_topology();
@@ -3408,9 +3412,7 @@ async fn same_name_waves_keep_distinct_wave_ids(
 #[rstest::rstest]
 #[tokio::test]
 async fn direct_upstream_pass_enters_queue_and_reaches_collector(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	// Direct upstream `pass` into queue runs the same internal ask/pass flow.
@@ -3502,9 +3504,7 @@ async fn direct_upstream_pass_enters_queue_and_reaches_collector(
 #[rstest::rstest]
 #[tokio::test]
 async fn host_return_resumes_a_saved_ask_once_after_worker_replacement(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plan = ocr_wave_plan(
 		"Verify one transcription.",
@@ -3642,9 +3642,7 @@ fn ocr_wave_plan_with_doc(
 #[rstest::rstest]
 #[tokio::test]
 async fn queue_file_evidence_survives_item_prose_override_and_fails_without_model_call(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut doc = ocr_topology();
 	doc["load_balancing"][0]["evidence_requirements"] = json!([
@@ -3858,9 +3856,7 @@ async fn queue_file_evidence_survives_item_prose_override_and_fails_without_mode
 #[rstest::rstest]
 #[tokio::test]
 async fn handoff_evidence_requirements_succeed_on_reverse_return_and_reach_judge_input(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut doc = ocr_topology();
 	doc["load_balancing"][0]["evidence_requirements"] = json!([
@@ -4086,9 +4082,7 @@ enum JudgeOutcomeCase {
 #[tokio::test]
 async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_json(
 	#[case] case: JudgeOutcomeCase,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	let mut plan = ocr_wave_plan_with_doc(
@@ -4171,16 +4165,15 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 			.clone(),
 	)
 	.unwrap();
-	let reviewer_run = scenario
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == reviewer_task)
-		.expect("reviewer run")
-		.id;
+	let reviewer_run = aidash_server::database::test_root(async |outside| {
+		scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == reviewer_task)
+	.expect("reviewer run")
+	.id;
 	let revoke_sql = Query::insert()
 		.into_table(Alias::new("egress_run_revocations"))
 		.columns(["run_id", "tenant", "revoked_at", "reason"].map(Alias::new))
@@ -4369,9 +4362,7 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 #[rstest::rstest]
 #[tokio::test]
 async fn joined_aidash_queue_seat_isolates_same_text_authors_and_enforces_read_recheck(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Real joined Work Queue topology with Aidash Agent seats (`left`, `right`, `join`):
 	// two distinct authors pass identical canary text into `join`, proving zero canary
@@ -4635,15 +4626,14 @@ async fn joined_aidash_queue_seat_isolates_same_text_authors_and_enforces_read_r
 		for _ in 0..25 {
 			let _ = worker.worker_once().await;
 		}
-		let updated = scenario
-			.runtime
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|r| r.id == join_run.id)
-			.expect("join run after recheck");
+		let updated = aidash_server::database::test_root(async |outside| {
+			scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.id == join_run.id)
+		.expect("join run after recheck");
 		assert_ne!(
 			updated.phase(),
 			RunPhase::Completed,

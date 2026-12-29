@@ -90,19 +90,8 @@ fn repository() -> Repository {
 		thread_id: Uuid::from_u128(2),
 		title: "Task".into(),
 		description: "Work".into(),
-		status: TaskStatus::Open,
-		goal: None,
-		outcome: None,
-		outcome_reason: None,
-		requirements: json!({}),
-		owner: None,
-		created_by: "root".into(),
-		dependencies: vec![],
-		parent_id: None,
-		task_model: None,
-		started_by_duty: None,
 		revision: 7,
-		created_at: now,
+		..crate::test_support::open_task("root".into(), now)
 	};
 	let bundle:PolicyBundle=serde_json::from_value(json!({"tenant":"tenant","subjects":{"root":{"kind":"user","delegated_by":null},"parent":{"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme"),"delegated_by":"root"}}})).unwrap();
 	let prepared = json!({"intent_id":Uuid::from_u128(4),"node_id":"aidash://executor","request_id":Uuid::from_u128(5),"agent":{"id":"agent","version":"1.0.0"},"status":"QUEUED","prepared":true,"expires_at":DateTime::<Utc>::from_timestamp(2000,0).unwrap()});
@@ -172,7 +161,7 @@ impl HomeGenerationRepository for Repository {
 	fn now(&self) -> DateTime<Utc> {
 		self.now
 	}
-	async fn load(&self, id: Uuid) -> Result<Record> {
+	async fn load(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<Record> {
 		assert_eq!(id, input().id);
 		point(&self.world, "load").await?;
 		self.world
@@ -606,7 +595,8 @@ async fn pending_approval_does_not_register_executor(repository: Repository) {
 		request(&repository, Uuid::from_u128(1), input())
 			.await
 			.unwrap()
-			.status,
+			.status
+			.as_str(),
 		"PENDING_APPROVAL"
 	);
 	let w = repository.world.lock().unwrap();

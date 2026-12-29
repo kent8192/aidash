@@ -5,9 +5,12 @@
 //! waiting on a person's question), so the Conductor sleeps in a team wait and
 //! nothing else moves until the test acts.
 use super::conductor_requests::quoted_fields;
+use super::work_queue_external_recovery::exhaust_run_lease_recovery;
 use super::*;
 use aidash_domain::{RunState, WaitingState, context::ContextEvent};
 use aidash_server::authorization::services::execution::StepAuthority;
+use aidash_server::database::test_root;
+use common::native_application as fixture;
 use std::future::Future;
 
 fn worker(s: &Scenario) -> Harness {
@@ -28,7 +31,11 @@ fn results(run: &Run, name: &str) -> Vec<Value> {
 }
 
 async fn conductor(s: &Scenario) -> Run {
-	s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap()
+	aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+	})
+	.await
+	.unwrap()
 }
 
 /// The approval mode a Thread holds, if any.
@@ -41,14 +48,21 @@ async fn mode_of(s: &Scenario, thread: Uuid) -> Option<String> {
 }
 
 async fn run_of(s: &Scenario, task: Uuid) -> Run {
-	s.runtime
-		.store
-		.runs(&TEST_FIXTURE)
+	aidash_server::database::test_root(async |outside| {
+		s.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == task)
+	.expect("the Task has a Run")
+}
+
+async fn status_of(s: &Scenario, task: Uuid) -> aidash_domain::TaskStatus {
+	test_root(async |outside| s.runtime.store.task(outside, &TEST_FIXTURE, task).await)
 		.await
 		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == task)
-		.expect("the Task has a Run")
+		.status
 }
 
 /// Tick the worker until `done` holds.
@@ -69,10 +83,9 @@ where
 
 /// A transaction that reads every Tenant's rows.
 async fn deployment(s: &Scenario) -> sqlx::Transaction<'static, sqlx::Postgres> {
-	let mut tx = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
+	begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
 		.await
-		.unwrap();
-	tx
+		.unwrap()
 }
 
 /// `run_activations` rows of `run`: one per wake or recovery claim.
@@ -255,9 +268,7 @@ async fn parked_conductor(fixture: &common::ApplicationFixture) -> (Scenario, Ru
 #[rstest::rstest]
 #[tokio::test]
 async fn team_stop_ends_the_team_and_a_stopped_team_takes_no_new_work(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (scenario, child) = handed_over(
 		&fixture,
@@ -301,12 +312,15 @@ async fn team_stop_ends_the_team_and_a_stopped_team_takes_no_new_work(
 		run_of(probe, child).await.phase() == RunPhase::Cancelled
 	})
 	.await;
-	let task = scenario
-		.runtime
-		.store
-		.task(&TEST_FIXTURE, child)
-		.await
-		.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, child)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(task.status.is_terminal(), "{:?}", task.status);
 }
 
@@ -315,15 +329,14 @@ async fn team_stop_ends_the_team_and_a_stopped_team_takes_no_new_work(
 #[rstest::rstest]
 #[tokio::test]
 async fn team_stop_on_a_thread_without_a_team_discards_nothing(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(
 		&fixture,
 		false,
 		vec![
 			call("goal_propose", json!({"goal":"Check the report."})),
+			call("capability_load", json!({"alias": "team_stop"})),
 			call("team_stop", json!({"reason":"Nothing was started."})),
 			call(
 				"human_request",
@@ -347,9 +360,7 @@ async fn team_stop_on_a_thread_without_a_team_discards_nothing(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_task_plan_waits_for_the_roots_own_team_to_stop(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// The stop wakes the Conductor, which has nothing to do but ask.
 	let (scenario, child) = handed_over(
@@ -361,9 +372,10 @@ async fn a_task_plan_waits_for_the_roots_own_team_to_stop(
 	)
 	.await;
 	let root = conductor(&scenario).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let plan = source_plan();
 	let refused = authority
 		.task_plan_call(
@@ -415,9 +427,7 @@ async fn a_task_plan_waits_for_the_roots_own_team_to_stop(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	enable_duty_webhooks(&fixture.application).await;
 	let scenario = Scenario::open_in_named_space(&fixture, parked_script()).await;
@@ -431,9 +441,10 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 		)
 		.await;
 	assert_eq!(status, 200, "{mode}");
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let applied = authority
 		.task_plan_call(
 			&scenario.runtime,
@@ -482,15 +493,14 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 	assert_eq!(status, 200, "{trigger}");
 	let hook = trigger;
 	let trigger: Uuid = serde_json::from_value(hook["id"].clone()).unwrap();
-	let worker = scenario
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| members.contains(&r.thread_id))
-		.unwrap();
+	let worker = aidash_server::database::test_root(async |outside| {
+		scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| members.contains(&r.thread_id))
+	.unwrap();
 	common::duty_tools::book(&scenario.runtime.store, &worker, trigger)
 		.await
 		.unwrap();
@@ -534,7 +544,7 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 		}
 	};
 	let wake = format!("duty_event:{}", delivered["event_id"].as_str().unwrap());
-	assert_eq!(wakes(root.id).await, [wake.clone()]);
+	assert_eq!(wakes(root.id).await, std::slice::from_ref(&wake));
 	assert!(wakes(worker.id).await.is_empty());
 	// The booking is spent: the same event sent again reaches neither.
 	let (status, again) = deliver().await;
@@ -556,14 +566,13 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_active_task_plan_refuses_team_work_and_a_local_stop_ends_its_member(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (scenario, root) = parked_conductor(&fixture).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let applied = authority
 		.task_plan_call(
 			&scenario.runtime,
@@ -667,9 +676,7 @@ async fn an_active_task_plan_refuses_team_work_and_a_local_stop_ends_its_member(
 #[case::handoff_then_team(true)]
 #[tokio::test]
 async fn team_wait_events_wake_the_conductor_once_past_the_window(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] with_handoff: bool,
 ) {
 	use aidash_server::database::native::query_scalar;
@@ -791,9 +798,7 @@ async fn team_wait_events_wake_the_conductor_once_past_the_window(
 #[rstest::rstest]
 #[tokio::test]
 async fn older_member_survives_a_handoff_burst_and_both_deliver_once(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_server::database::native::query_scalar;
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
@@ -903,9 +908,7 @@ async fn older_member_survives_a_handoff_burst_and_both_deliver_once(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_waiting_conductor_is_not_reactivated_without_news(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (scenario, _child) = handed_over(&fixture, vec![]).await;
 	let worker = worker(&scenario);
@@ -943,9 +946,7 @@ async fn a_waiting_conductor_is_not_reactivated_without_news(
 #[rstest::rstest]
 #[tokio::test]
 async fn the_goal_judge_does_not_run_while_a_queue_only_plan_task_runs(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(
 		&fixture,
@@ -1043,9 +1044,7 @@ fn star_script() -> Vec<Value> {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_member_that_returned_its_work_stays_running_while_the_team_still_works(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let script = star_script();
 	let total = script.len();
@@ -1080,9 +1079,7 @@ async fn a_member_that_returned_its_work_stays_running_while_the_team_still_work
 #[rstest::rstest]
 #[tokio::test]
 async fn a_settled_root_team_leaves_no_running_member(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(&fixture, false, star_script()).await;
 	scenario.until(RunPhase::Completed).await;
@@ -1103,9 +1100,7 @@ async fn a_settled_root_team_leaves_no_running_member(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_conductor_woken_by_a_members_return_is_not_system_paused(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(
 		&fixture,
@@ -1156,9 +1151,7 @@ async fn a_conductor_woken_by_a_members_return_is_not_system_paused(
 #[rstest::rstest]
 #[tokio::test]
 async fn three_not_yet_verdicts_ask_the_requester_for_guidance(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let not_yet = || say(r#"{"verdict":"not_yet","reason":"Read the report first."}"#);
 	let scenario = Scenario::open(
@@ -1198,9 +1191,7 @@ async fn three_not_yet_verdicts_ask_the_requester_for_guidance(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_conductor_recovered_after_a_lost_lease_keeps_its_team_wait(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (scenario, child) = handed_over(
 		&fixture,
@@ -1262,9 +1253,7 @@ async fn a_conductor_recovered_after_a_lost_lease_keeps_its_team_wait(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_conductor_waits_out_a_provider_outage_without_losing_its_team(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (scenario, child) = handed_over(
 		&fixture,
@@ -1402,9 +1391,7 @@ async fn cancel_member(scenario: &Scenario, task: Uuid) {
 #[rstest::rstest]
 #[tokio::test]
 async fn cancelling_the_only_holder_restarts_work_through_the_plan(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(
 		&fixture,
@@ -1448,9 +1435,7 @@ async fn cancelling_the_only_holder_restarts_work_through_the_plan(
 #[rstest::rstest]
 #[tokio::test]
 async fn restarting_before_the_first_ask_keeps_only_undelivered_seat_instructions(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use super::topology::member_inputs;
 
@@ -1562,9 +1547,7 @@ async fn restarting_before_the_first_ask_keeps_only_undelivered_seat_instruction
 #[rstest::rstest]
 #[tokio::test]
 async fn a_fresh_restart_replaces_the_stopped_worker_with_a_new_task(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = document();
 	let scenario = Scenario::open(
@@ -1600,12 +1583,15 @@ async fn a_fresh_restart_replaces_the_stopped_worker_with_a_new_task(
 		.await;
 	let new_task = second.recovery.team_tasks[0];
 	assert_ne!(new_task, old_task);
-	let old = scenario
-		.runtime
-		.store
-		.task(&TEST_FIXTURE, old_task)
-		.await
-		.unwrap();
+	let old = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, old_task)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(old.status, aidash_domain::TaskStatus::Cancelled);
 	let applied = results(&second, "topology_apply");
 	assert!(
@@ -1652,9 +1638,7 @@ fn ocr_pipeline() -> Value {
 async fn orphaned_work_and_host_return_wake_the_conductor(
 	#[case] pipeline: bool,
 	#[case] corrected: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plan = source_plan();
 	let task = &mut plan["operations"][0]["task"];
@@ -1744,25 +1728,28 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 			"{}host-return:",
 			aidash_domain::run_input::TEAM_NOTICE_PREFIX
 		);
-		scenario
-			.runtime
-			.store
-			.run_inputs(&TEST_FIXTURE, scenario.run)
-			.await
-			.unwrap()
-			.into_iter()
-			.filter(|input| input.idempotency_key.starts_with(&prefix))
-			.map(|input| {
-				assert!(
-					input
-						.content
-						.contains("Ended without work_return; the host returned its last message."),
-					"{}",
-					input.content
-				);
-				quoted_fields(&input.content, "host_returned").unwrap()
-			})
-			.collect::<Vec<_>>()
+		test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+				.await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|input| input.idempotency_key.starts_with(&prefix))
+		.map(|input| {
+			assert!(
+				input
+					.content
+					.contains("Ended without work_return; the host returned its last message."),
+				"{}",
+				input.content
+			);
+			quoted_fields(&input.content, "host_returned").unwrap()
+		})
+		.collect::<Vec<_>>()
 	};
 	if corrected {
 		assert_eq!(
@@ -1831,10 +1818,17 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		message.to_string().contains("file_read was refused"),
 		"{message}"
 	);
-	scenario.responses.lock().unwrap().push_front(call(
-		"task_plan_confirm",
-		json!({"task":"verified-ocr", "result":"read-error", "message":completion}),
-	));
+	{
+		let mut responses = scenario.responses.lock().unwrap();
+		responses.push_front(call(
+			"task_plan_confirm",
+			json!({"task":"verified-ocr", "result":"read-error", "message":completion}),
+		));
+		responses.push_front(call(
+			"capability_load",
+			json!({"alias": "task_plan_confirm"}),
+		));
+	}
 	let root = scenario
 		.advance_until(|r| root_tool_result(r, "task_plan_confirm").is_some())
 		.await;
@@ -1844,12 +1838,99 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 	);
 }
 
+/// The Run of a Conductor can fail while a seat of its plan is still at work. An ended
+/// Run takes no input, so what the seat returns stays on the Conductor's Thread, and
+/// the seat completes.
+#[rstest::rstest]
+#[case::returned(
+	call("work_return", json!({"content":"Report checked."})),
+	"Report checked."
+)]
+#[case::host_returned(
+	say("Report checked."),
+	"Ended without work_return; the host returned its last message."
+)]
+#[tokio::test]
+async fn a_member_returns_its_work_after_its_conductor_has_failed(
+	#[case] reply: Value,
+	#[case] told: &str,
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	// Arrange: the member waits for a person when the Conductor's Run fails.
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the scanned report."})),
+			call(
+				"task_plan_apply",
+				json!({"document":source_plan().to_string()}),
+			),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Which edition?"}),
+			),
+		],
+	)
+	.await;
+	let s = &scenario;
+	let waiting = s.advance_until(|r| r.recovery.team_wait).await;
+	let member = waiting.recovery.team_tasks[0];
+	ticks_until(s, "the member's open question", move || async move {
+		matches!(
+			&run_of(s, member).await.state,
+			RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Human { .. })
+		)
+	})
+	.await;
+	s.followup("Is there any news?").await;
+	exhaust_run_lease_recovery(s, s.run).await;
+
+	// Act
+	s.respond_with(move |request| from_member(request).then(|| reply.clone()));
+	answer_question(s, member).await;
+	ticks_until(s, "the member's Task to end", move || async move {
+		status_of(s, member).await.is_terminal()
+	})
+	.await;
+
+	// Assert
+	assert_eq!(
+		status_of(s, member).await,
+		aidash_domain::TaskStatus::Completed
+	);
+	let mut tx = deployment(s).await;
+	// What this Run may read when a person lets it go on.
+	let left: Vec<String> = sqlx::query_scalar(
+		"SELECT m.content FROM messages m JOIN authorization_run_inputs i \
+		   ON i.resource_kind = 'message' AND i.resource_id = m.id \
+		 WHERE m.thread_id = $1 AND i.run_id = $2",
+	)
+	.bind(s.thread)
+	.bind(s.run)
+	.fetch_all(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert!(
+		left.iter().any(|content| content.contains(told)),
+		"{left:?}"
+	);
+	let inputs = test_root(async |outside| {
+		s.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, s.run)
+			.await
+	})
+	.await
+	.unwrap();
+	assert!(!inputs.iter().any(|input| input.content.contains(told)));
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn cancelling_a_holder_records_orphaned_work_without_host_return(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(
 		&fixture,
@@ -1892,12 +1973,101 @@ async fn cancelling_a_holder_records_orphaned_work_without_host_return(
 	assert_eq!(read["results"], json!([]));
 }
 
+/// A team Aidash stops because its holder ended lets go of its Duties as one the
+/// Conductor stops does, while the Root Task goes on (#1659, ADR 0266).
 #[rstest::rstest]
 #[tokio::test]
-async fn orphaned_work_with_an_empty_answer_overrides_a_done_declaration(
+async fn a_team_that_loses_its_holder_ends_its_duty_seats(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
+) {
+	// Arrange: a team that waits for the Watcher of its own Duty.
+	let (scenario, root) = parked_conductor(&fixture).await;
+	let mut plan = source_plan();
+	plan["operations"][0]["task"]["topology"]["duties"] = json!([{
+		"kind":"seat","id":"arrivals","why":"It watches for the report.","duty":{
+			"title":"Report watch","mission":"Watch for the report.",
+			"agent":{"id":"research","version":"1.0.0"},
+			"watcher":{"script":{"language":"python","source":"print('{}')"},"every_seconds":3600}},
+		"wait":{"condition":"The report arrived.","matches":{"state":"arrived"}},
+	}]);
+	let applied =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap()
+			.task_plan_call(
+				&scenario.runtime,
+				&root,
+				"task_plan_apply",
+				json!({"document":plan.to_string()}),
+				"plan-with-a-duty",
+			)
+			.await
+			.unwrap();
+	assert_eq!(applied["violations"], json!([]), "{applied}");
+	let card = scenario.card().await;
+	let wait = &card["task_plan"]["observations"][0];
+	assert_eq!(wait["released"], false, "{card}");
+	let duty = wait["duty_id"].as_str().unwrap().to_owned();
+
+	// Act: the holder ends without returning its work.
+	let holder: Uuid = serde_json::from_value(applied["team_tasks"][0].clone()).unwrap();
+	let holder = run_of(&scenario, holder).await;
+	let (status, stopped) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/executions/{}/control", holder.id),
+		json!({"action":"cancel"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{stopped}");
+	let harness = worker(&scenario);
+	for _ in 0..50 {
+		let card = scenario.card().await;
+		if card["task_plan"]["plan"]["entries"]["source"]["execution"] == "failed" {
+			break;
+		}
+		tick(&harness).await;
+	}
+	test_root(async |outside| pass(outside, &scenario.runtime, Utc::now()).await)
+		.await
+		.unwrap();
+
+	// Assert
+	let card = scenario.card().await;
+	assert_eq!(
+		card["task_plan"]["plan"]["entries"]["source"]["execution"], "failed",
+		"{card}"
+	);
+	assert_eq!(
+		card["task_plan"]["observations"][0]["released"], true,
+		"{card}"
+	);
+	let (status, ended) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/duties/{duty}"),
+	)
+	.await;
+	assert_eq!(status, 200, "{ended}");
+	assert_eq!(ended["duty"]["halt"], "thread_ended", "{ended}");
+	let task = test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, root.task_id)
+			.await
+	})
+	.await
+	.unwrap();
+	assert!(!task.status.is_terminal(), "{:?}", task.status);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn orphaned_work_with_an_empty_answer_overrides_a_done_declaration(
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(
 		&fixture,
@@ -1945,9 +2115,7 @@ async fn orphaned_work_with_an_empty_answer_overrides_a_done_declaration(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_stopped_workers_goal_proposal_is_settled_from_aidashs_record(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange: the write that finishes the journal row does not return.
 	let scenario = Scenario::open(

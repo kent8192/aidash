@@ -43,14 +43,13 @@ async fn add_files(
 	for (path, text) in files {
 		let name = path.rsplit('/').next().unwrap();
 		let upload_id = common::tus_upload(app, token, name, "text/plain", text.as_bytes()).await;
-		let (status, body) = request(
-			app,
-			token,
-			"POST",
-			"/api/references",
-			json!({"upload_id": upload_id, "path": path}),
-		)
-		.await;
+		let (status, body) = app
+			.post_as(
+				token,
+				"/api/references",
+				json!({"upload_id": upload_id, "path": path}),
+			)
+			.await;
 		assert_eq!(status, 200, "{body}");
 		added.push(body["attachment"].clone());
 	}
@@ -95,10 +94,8 @@ async fn register_source(p: &Pair, id: &str, source: &Value) -> EntityRef {
 		id: id.into(),
 		version: "1.0.0".into(),
 	};
-	let (status, saved) = request(
-		&p.ba,
+	let (status, saved) = p.ba.post_as(
 		&p.receiver_token,
-		"POST",
 		"/api/registry",
 		json!({"id":source_id.id,"version":source_id.version,"kind":"source","name":{"en":"Receiver material"},"description":{"en":"Receiver-only content"},"schema":{},"config":{"schema_version":1,"source":source}}),
 	)
@@ -120,10 +117,7 @@ async fn bind_source(p: &Pair, source: &Value) -> (EntityRef, EntityRef) {
 async fn receiver_agent(p: &Pair) -> aidash_domain::registry::Entry {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let mut entry =
-		p.b.registry
-			.get(&tenant, "research", "1.0.0")
-			.await
-			.unwrap();
+		crate::common::registry_entry(&p.b.registry, &tenant, "research", "1.0.0").await;
 	entry.id = "receiver-research".into();
 	entry.binding_normalization = None;
 	entry.config["remove_default"] = json!([]);
@@ -135,14 +129,9 @@ async fn register_agent(p: &Pair, entry: aidash_domain::registry::Entry) -> Enti
 		id: entry.id.clone(),
 		version: entry.version.clone(),
 	};
-	let (status, saved) = request(
-		&p.ba,
-		&p.receiver_token,
-		"POST",
-		"/api/registry",
-		json!(entry),
-	)
-	.await;
+	let (status, saved) =
+		p.ba.post_as(&p.receiver_token, "/api/registry", json!(entry))
+			.await;
 	assert_eq!(status, 200, "{saved}");
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let executor = aidash_domain::agent_subject(&node_of(&p.b), &agent.id, &agent.version);
@@ -161,10 +150,8 @@ async fn register_agent(p: &Pair, entry: aidash_domain::registry::Entry) -> Enti
 }
 
 async fn prepare(p: &Pair, agent: &EntityRef) -> (u16, Value) {
-	request(
-		&p.aa,
+	p.aa.post_as(
 		&p.token,
-		"POST",
 		&format!("/api/tasks/{}/remote-grants", p.task),
 		json!({"id":p.grant,"node_id":node_of(&p.b),"agent":agent,"ttl_seconds":3600,"semantic":{"mode":"disabled"}}),
 	)
@@ -172,7 +159,7 @@ async fn prepare(p: &Pair, agent: &EntityRef) -> (u16, Value) {
 }
 
 async fn activate(p: &mut Pair) {
-	let (status, activated) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	let (status, activated) = p.aa.post_as(&p.token, &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{activated}");
 	p.admission = serde_json::from_value(activated["admission_id"].clone()).unwrap();
 }
@@ -271,18 +258,17 @@ async fn remote_librarian_reads_only_its_pinned_references_and_stops_on_withdraw
 	)
 	.await;
 	common::tenant_root(&p.b, "other").await;
-	let (status, policy) = request(
-		&p.ba,
-		&common::administrator_token(&p.b.store.pool).await,
-		"POST",
-		"/api/authorization/other",
-		json!({"expected_revision":0,"bundle":{
-			"tenant":"other","subjects":{"alice":{"kind":"user"}},
-			"policies":[{"id":"references","effect":"allow","subjects":{"any":true},
-				"actions":["reference.upload"],"resources":{"kinds":["reference"]}}]
-		}}),
-	)
-	.await;
+	let (status, policy) =
+		p.ba.post_as(
+			&common::administrator_token(&p.b.store.pool).await,
+			"/api/authorization/other",
+			json!({"expected_revision":0,"bundle":{
+				"tenant":"other","subjects":{"alice":{"kind":"user"}},
+				"policies":[{"id":"references","effect":"allow","subjects":{"any":true},
+					"actions":["reference.upload"],"resources":{"kinds":["reference"]}}]
+			}}),
+		)
+		.await;
 	assert_eq!(status, 200, "{policy}");
 	let other_token = common::subject_credential(&p.b.store, "other", "alice").await;
 	let foreign = add_files(
@@ -344,7 +330,9 @@ async fn remote_librarian_reads_only_its_pinned_references_and_stops_on_withdraw
 		),
 	]);
 	let found = read_result(&p, 1).await;
-	let matches = found["matches"].as_array().unwrap();
+	let matches = found["matches"]
+		.as_array()
+		.unwrap_or_else(|| panic!("the search did not answer: {found}"));
 	assert_eq!(matches.len(), 1, "{found}");
 	assert_eq!(matches[0]["path"], "references/catalog.md");
 	assert_eq!(matches[0]["file_id"], json!(files[0].1));
@@ -364,7 +352,7 @@ async fn remote_librarian_reads_only_its_pinned_references_and_stops_on_withdraw
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_remote_legacy_run_lists_and_loads_only_its_bound_skill(
+async fn a_remote_run_discovers_and_loads_only_its_bound_skill(
 	#[future(awt)]
 	#[with(false, false, true)]
 	scoped_pair: Pair,
@@ -394,41 +382,31 @@ async fn a_remote_legacy_run_lists_and_loads_only_its_bound_skill(
 	)
 	.await;
 	let mut tools = DEFAULT_TOOLS.to_vec();
-	tools.extend(["skill_list", "skill_load"]);
+	tools.extend(["capability_search", "capability_load"]);
 	set_lists(&p.a, &p.b, &tools, 1).await;
 	set_lists(&p.b, &p.a, &tools, 1).await;
 	let (status, grant) = prepare(&p, &agent).await;
 	assert_eq!(status, 200, "{grant}");
 	activate(&mut p).await;
 	p.model.material_calls.lock().await.extend([
-		("skill_list".into(), json!({})),
-		(
-			"skill_load".into(),
-			json!({"skill_id":skill.skill_id,"expected_digest":skill.digest}),
-		),
-		(
-			"skill_load".into(),
-			json!({"skill_id":unbound.skill_id,"expected_digest":unbound.digest}),
-		),
-	]);
+        ("capability_search".into(),json!({"query":"remote-skill"})),
+        ("capability_load".into(), json!({"alias":aidash_domain::exposure::skill_alias("remote-skill",&aidash_domain::exposure::CapabilityIdentity::DirectSkill {skill_id:skill.skill_id,origin:skill.origin.clone()})})),
+        ("capability_load".into(), json!({"alias":aidash_domain::exposure::skill_alias("unbound-skill",&aidash_domain::exposure::CapabilityIdentity::DirectSkill {skill_id:unbound.skill_id,origin:unbound.origin.clone()})})),
+    ]);
 	let listed = read_result(&p, 1).await;
-	// Every Agent also lists the built-in Skills (#1349 decision 15); of the
-	// Source Skills, only the bound one is listed.
-	let sourced: Vec<&Value> = listed["skills"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.filter(|listed| {
-			!listed["origin"]
-				.as_str()
-				.is_some_and(|origin| origin.contains("/tools/aidash."))
-		})
-		.collect();
-	assert_eq!(sourced.len(), 1, "{listed}");
-	assert_eq!(sourced[0]["skill_id"], json!(skill.skill_id));
-	let loaded = read_result(&p, 2).await;
-	assert_eq!(loaded["content"], skill.instructions);
-	assert_unavailable(&read_result(&p, 3).await);
+	assert!(
+		listed["results"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|item| item["name"] == "remote-skill")
+	);
+	assert!(!listed.to_string().contains("unbound-skill"));
+	assert_eq!(read_result(&p, 2).await["status"], "loaded");
+	assert_eq!(
+		read_result(&p, 3).await["error"]["code"],
+		"capability_unknown"
+	);
 	p.close().await;
 }
 
@@ -441,10 +419,8 @@ async fn an_explicit_never_remote_tool_is_refused_with_its_public_name(
 ) {
 	let p = scoped_pair;
 	let inspect = async |agent: Value| {
-		request(
-			&p.aa,
+		p.aa.post_as(
 			&p.token,
-			"POST",
 			&format!("/api/tasks/{}/remote-grants/inspect", p.task),
 			json!({"node_id":node_of(&p.b),"agent":agent}),
 		)
@@ -673,12 +649,18 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 	}
 	let run = p.run().await;
 	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.causes);
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
-	let snapshot =
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.thread_id)
+			.snapshot(outside, &TEST_FIXTURE, task.thread_id)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let delivered = snapshot
 		.messages
 		.iter()
@@ -757,12 +739,12 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 	let home = p.a.store.pool.fixture_driver();
 	let recipient = receiving_card.then(Uuid::new_v4);
 	if let Some(run) = recipient {
-		let thread =
-			p.a.store
-				.task(&TEST_FIXTURE, p.task)
-				.await
-				.unwrap()
-				.thread_id;
+		let thread = aidash_server::database::test_root(async |outside| {
+			p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+		})
+		.await
+		.unwrap()
+		.thread_id;
 		let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 		aidash_server::database::lock_order::execute_update_for_mode(
 			tx.as_mut(),
@@ -883,7 +865,11 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 			.await
 			.unwrap();
 	assert!(!exists, "reclamation must erase the provisional object");
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	let thread = task.thread_id;
 	let (status, history) = common::get(
 		&p.aa,
@@ -985,14 +971,13 @@ async fn completion_attachment_retries_keep_one_planned_file_for_the_admitted_me
 	let (status, replayed) = send("commit", open.clone()).await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed["receipt"], stored["receipt"]);
-	let (status, revoked) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
-		json!({}),
-	)
-	.await;
+	let (status, revoked) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
+			json!({}),
+		)
+		.await;
 	assert_eq!(status, 200, "{revoked}");
 	let (status, denied) = send("commit", open).await;
 	assert_eq!(status, 403, "{denied}");
@@ -1053,7 +1038,11 @@ async fn remote_run_thread_read_normalizes_empty_and_current_selectors_while_ref
 ) {
 	let p = scoped_pair;
 	let run = p.run().await;
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	let unrelated_thread = Uuid::new_v4();
 	{
 		let mut calls = p.model.material_calls.lock().await;

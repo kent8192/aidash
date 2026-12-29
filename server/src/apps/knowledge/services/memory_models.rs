@@ -13,7 +13,7 @@ use crate::{
 };
 use aidash_application::{OutsideTx, ports::memory::*};
 use aidash_domain::{
-	memory::{synthesis::Sources, *},
+	memory::{pipeline::ModelAttempt, synthesis::Sources, *},
 	model::ModelConfig,
 	provider::{InputFormat, ModelContext, ModelRequest, cache::MemoryRole},
 	registry::EntityRef,
@@ -171,7 +171,11 @@ impl aidash_application::ports::InferenceProgressSink for ClosingReplay<'_> {
 impl Models {
 	/// When each evidence entry was written, in the order of `evidence`. Sources
 	/// without a stored time get none, so that the model does not date them.
-	async fn source_times(&self, evidence: &[Evidence]) -> Result<Vec<Option<DateTime<Utc>>>> {
+	async fn source_times(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		evidence: &[Evidence],
+	) -> Result<Vec<Option<DateTime<Utc>>>> {
 		let source = |evidence: &Evidence| match evidence {
 			Evidence::Message { id, .. } | Evidence::Deliverable { id, .. } => {
 				Some(("messages", *id))
@@ -202,7 +206,7 @@ impl Models {
 					.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
 					.to_string(PostgresQueryBuilder),
 			)
-			.fetch_all(self.store.pool.in_scope(&scope))
+			.fetch_all(self.store.pool.in_scope_with(outside, &scope))
 			.await?
 			{
 				times.insert(row.try_get("id")?, row.try_get("at")?);
@@ -216,7 +220,7 @@ impl Models {
 					from_seq,
 					through_seq,
 				} => {
-					self.range_time(&scope, *run_id, *from_seq, *through_seq)
+					self.range_time(outside, &scope, *run_id, *from_seq, *through_seq)
 						.await?
 				}
 				evidence => source(evidence).and_then(|(_, id)| times.get(&id).copied()),
@@ -229,6 +233,7 @@ impl Models {
 	/// single date, so its relative dates have to stay as they are.
 	async fn range_time(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &aidash_application::tenancy::TenancyScope,
 		run: Uuid,
 		from: u64,
@@ -244,7 +249,7 @@ impl Models {
 				.and_where(Expr::col("seq").lte(through as i64))
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_one(self.store.pool.in_scope(scope))
+		.fetch_one(self.store.pool.in_scope_with(outside, scope))
 		.await?;
 		Ok(one_day(ends.try_get("first")?, ends.try_get("last")?))
 	}
@@ -328,6 +333,7 @@ impl Models {
 	/// and durable call and token budgets.
 	async fn admit_reserved<T>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		reservation: &Reservation,
 		on_admitted: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction, budgets::Charge) -> Result<T>,
 	) -> Result<T> {
@@ -336,7 +342,7 @@ impl Models {
 		let result = self
 			.store
 			.control_pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				let duty = &self.duty;
 				let charge = duty.charge.clone();
 				let (gate, covering) = budgets::gate_for(tx, &charge, Utc::now()).await?;
@@ -364,20 +370,25 @@ impl Models {
 		match result {
 			Ok(admitted) => Ok(admitted),
 			Err(refused) => {
-				self.release_reserved(reservation).await?;
+				self.release_reserved(outside, reservation).await?;
 				Err(refused)
 			}
 		}
 	}
 
 	/// Release the reservation for a call rejected before provider dispatch.
-	async fn release_reserved(&self, reservation: &Reservation) -> Result<()> {
+	async fn release_reserved(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		reservation: &Reservation,
+	) -> Result<()> {
 		let mut tx = self
 			.store
 			.control_pool
-			.begin(&aidash_application::tenancy::TenancyScope::tenant(
-				&self.bank.tenant,
-			)?)
+			.begin_with(
+				outside,
+				&aidash_application::tenancy::TenancyScope::tenant(&self.bank.tenant)?,
+			)
 			.await?;
 		// The lock order of `prepare`: the bank's ledger gate, then the rows.
 		let gate = i64::from_be_bytes(self.bank_id.as_bytes()[..8].try_into().unwrap()) ^ 125_0015;
@@ -396,7 +407,7 @@ impl Models {
 				.and_where(Expr::col("state").eq("pending"))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(&mut *tx)
+		.execute(&mut **tx)
 		.await?
 		.rows_affected();
 		if removed == 1 {
@@ -410,7 +421,7 @@ impl Models {
 					.and_where(Expr::col("id").eq(Expr::value(self.operation)))
 					.to_string(PostgresQueryBuilder),
 			)
-			.execute(&mut *tx)
+			.execute(&mut **tx)
 			.await?;
 		}
 		tx.commit().await?;
@@ -437,6 +448,7 @@ impl Models {
 	/// Persist the attempt and call count before dispatch so a retry can identify prior work.
 	async fn prepare<T: DeserializeOwned>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		request: &Value,
 		allowance: Allowance,
 	) -> Result<Prepared<T>> {
@@ -455,9 +467,10 @@ impl Models {
 		let mut tx = self
 			.store
 			.control_pool
-			.begin(&aidash_application::tenancy::TenancyScope::tenant(
-				&self.bank.tenant,
-			)?)
+			.begin_with(
+				outside,
+				&aidash_application::tenancy::TenancyScope::tenant(&self.bank.tenant)?,
+			)
 			.await?;
 		// A ledger gate is independent of source row leases, preventing a nested
 		// lock upgrade while serializing the per-bank storage capacity check.
@@ -476,7 +489,7 @@ impl Models {
 				.and_where(Expr::col("id").eq(Expr::value(self.operation)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_optional(&mut *tx)
+		.fetch_optional(&mut **tx)
 		.await?
 		.is_some();
 		if !exists {
@@ -487,7 +500,7 @@ impl Models {
 					.and_where(Expr::col("bank_id").eq(Expr::value(self.bank_id)))
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_one(&mut *tx)
+			.scalar_one(&mut **tx)
 			.await?;
 			if count >= self.policy.retention.max_model_operations as i64 {
 				return Ok(Prepared::AtCapacity);
@@ -532,7 +545,7 @@ impl Models {
 				.on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned())
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(&mut *tx)
+		.execute(&mut **tx)
 		.await?;
 		let mut op_query = Query::select();
 		op_query
@@ -566,7 +579,7 @@ impl Models {
 				.order_by(Alias::new("created_at"), Order::Desc)
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(&mut *tx)
+		.fetch_all(&mut **tx)
 		.await?;
 		let now = Utc::now();
 		let (audience, shown) = {
@@ -600,8 +613,8 @@ impl Models {
 					"memory model request changed during replay".into(),
 				));
 			}
-			let state = attempt.try_get::<String>("state")?;
-			if state == "purged"
+			let state = attempt.try_get::<ModelAttempt>("state")?;
+			if state == ModelAttempt::Purged
 				|| op.try_get::<chrono::DateTime<Utc>>("created_at")?
 					+ Duration::days(i64::from(self.policy.retention.model_result_days))
 					<= now
@@ -610,7 +623,11 @@ impl Models {
 					"memory model result expired or was purged; use a new operation".into(),
 				));
 			}
-			if state == "pending"
+			// At most one live call. An expired attempt remains fully charged.
+			// Until its deadline passes the attempt may still answer, so a Run
+			// replaying it waits as `Pending`, which spends none of its outage
+			// retries (#233); only the next failed attempt counts as one.
+			if state == ModelAttempt::Pending
 				&& attempt.try_get::<chrono::DateTime<Utc>>("created_at")?
 					+ Duration::seconds(i64::from(self.policy.bounds.max_call_seconds) + 1)
 					> now
@@ -619,13 +636,13 @@ impl Models {
 					crate::semantic::remote::Failure::Pending,
 				));
 			}
-			if withdrawn && state == "complete" {
+			if withdrawn && state == ModelAttempt::Complete {
 				withdrawn_answers.push(attempt.try_get::<Uuid>("id")?);
 			}
 			if !withdrawn {
 				// Only the same request can reopen its logical model call or reuse its answer.
 				prior_attempts.push(attempt.try_get("id")?);
-				if state == "complete" && cached.is_none() {
+				if state == ModelAttempt::Complete && cached.is_none() {
 					cached = Some((attempt.try_get::<Value>("output")?, saw));
 				}
 			}
@@ -677,7 +694,7 @@ impl Models {
 				.and_where(Expr::col("id").eq(Expr::value(self.operation)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(&mut *tx)
+		.execute(&mut **tx)
 		.await?;
 		let id = Uuid::now_v7();
 		native::query(
@@ -721,7 +738,7 @@ impl Models {
 				)
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(&mut *tx)
+		.execute(&mut **tx)
 		.await?;
 		tx.commit().await?;
 		self.hint_use().seen.extend(shown);
@@ -731,28 +748,30 @@ impl Models {
 	/// because a lost answer would be asked, and paid for, again (ADR 0233 §1).
 	pub async fn settle<T: Serialize>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		reservation: Reservation,
 		output: &Produced<T>,
 	) -> Result<()> {
-		leased_settlement::persist_result(
+		leased_settlement::persist!(
 			"memory_model_settlement",
 			leased_settlement::DEFAULT_POLICY,
 			SAVE_WINDOW,
-			|_| self.settle_once(reservation.id, output),
+			|_deadline| self.settle_once(outside, reservation.id, output),
 		)
-		.await
 	}
 	async fn settle_once<T: Serialize>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		reservation: Uuid,
 		output: &Produced<T>,
 	) -> Result<()> {
 		let mut tx = self
 			.store
 			.control_pool
-			.begin(&aidash_application::tenancy::TenancyScope::tenant(
-				&self.bank.tenant,
-			)?)
+			.begin_with(
+				outside,
+				&aidash_application::tenancy::TenancyScope::tenant(&self.bank.tenant)?,
+			)
 			.await?;
 		// Keep lock order identical to prepare. Only a known successful response
 		// releases unused allowance; incomplete and crashed attempts stay charged.
@@ -786,13 +805,13 @@ impl Models {
 		)
 		.await?;
 		let encoded = serde_json::to_value(output)?;
-		if attempt.try_get::<String>("state")? == "complete" {
+		if attempt.try_get::<ModelAttempt>("state")? == ModelAttempt::Complete {
 			if attempt.try_get::<Value>("output")? != encoded {
 				return Err(Error::Conflict("memory attempt settlement changed".into()));
 			}
 			return tx.commit().await;
 		}
-		if attempt.try_get::<String>("state")? != "pending" {
+		if !attempt.try_get::<ModelAttempt>("state")?.accepts_receipt() {
 			return Err(Error::Conflict("memory attempt reservation changed".into()));
 		}
 		let tokens = op
@@ -817,7 +836,7 @@ impl Models {
 				.and_where(Expr::col("id").eq(Expr::value(self.operation)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(&mut *tx)
+		.execute(&mut **tx)
 		.await?;
 		native::query(
 			&Query::update()
@@ -845,7 +864,7 @@ impl Models {
 				.and_where(Expr::col("state").eq("pending"))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(&mut *tx)
+		.execute(&mut **tx)
 		.await?;
 		tx.commit().await
 	}
@@ -960,13 +979,13 @@ impl Models {
 		identity["duty"] = json!(self.duty.charge.duty);
 		identity["payer"] = serde_json::to_value(&self.duty.payer)?;
 		let replay_key = aidash_domain::registry::rules::digest(&identity);
-		let reservation = match self.prepare::<T>(&identity, allowance).await? {
+		let reservation = match self.prepare::<T>(outside, &identity, allowance).await? {
 			Prepared::Cached(output) => return Ok(output),
 			Prepared::Reserved(reservation) => reservation,
 			Prepared::AtCapacity => return Err(model_operation_capacity()),
 		};
 		let (owner, billing) = self
-			.admit_reserved(&reservation, async |_, charge| {
+			.admit_reserved(outside, &reservation, async |_, charge| {
 				let owner =
 					model_calls::Attribution::node(charge.tenant.clone(), charge.node.clone());
 				Ok((owner, charge))
@@ -979,7 +998,7 @@ impl Models {
 		let mut model_call = self
 			.store
 			.control_pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				model_calls::start_auxiliary(
 					tx,
 					&owner,
@@ -1098,7 +1117,7 @@ impl Models {
 			})?,
 			usage,
 		};
-		self.settle(reservation, &output).await?;
+		self.settle(outside, reservation, &output).await?;
 		Ok(output)
 	}
 }
@@ -1133,7 +1152,7 @@ impl MemoryModels for Models {
 			std::borrow::Cow::Borrowed(EXTRACTION_INSTRUCTION)
 		};
 		let times = self
-			.source_times(evidence)
+			.source_times(outside, evidence)
 			.await
 			.map_err(aidash_application::Error::from)?;
 		self.model(

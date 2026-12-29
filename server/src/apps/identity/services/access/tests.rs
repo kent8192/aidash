@@ -1,4 +1,7 @@
 use super::*;
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
+use crate::database::test_root;
 
 use crate::apps::execution::test_database as native_database;
 
@@ -21,10 +24,13 @@ async fn a_catalog_admission_does_not_cross_nodes_in_one_transaction(
 		.replace("acme", 0, bundle, "fixture")
 		.await
 		.unwrap();
-	let issued = authorization
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap();
+	let issued = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let identity = SubjectIdentity {
 		http_session: None,
 		tenant: "acme".into(),
@@ -34,14 +40,20 @@ async fn a_catalog_admission_does_not_cross_nodes_in_one_transaction(
 	let entry: crate::registry::Entry = serde_json::from_value(json!({"id":"first","version":"1.0.0","kind":"skill","name":{"en":"First"},"description":{"en":"Fixture"},"config":{"instructions":"Frozen"}})).unwrap();
 	let registry = crate::registry::Registry::new(pool.clone(), &deployment).unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	registry.seed(&tenant).await.unwrap();
-	registry.register(&tenant, entry.clone()).await.unwrap();
 	let mut restricted = entry.clone();
 	restricted.version = "2.0.0".into();
-	registry
-		.register(&tenant, restricted.clone())
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		registry.seed(outside, &tenant).await.unwrap();
+		registry
+			.register(outside, &tenant, entry.clone())
+			.await
+			.unwrap();
+		registry
+			.register(outside, &tenant, restricted.clone())
+			.await
+			.unwrap();
+	})
+	.await;
 	let reference = crate::registry::EntityRef {
 		id: entry.id.clone(),
 		version: entry.version.clone(),
@@ -189,17 +201,23 @@ async fn a_change_decided_on_a_policy_that_has_since_granted_it_is_refused_as_st
 		)
 		.await
 		.unwrap();
-	let issued = authorization
-		.issue_credential("acme", "member", 3600, "fixture")
-		.await
-		.unwrap();
+	let issued = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "member", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let identity = SubjectIdentity {
 		http_session: None,
 		tenant: "acme".into(),
 		subject: "member".into(),
 		credential_id: issued.credential.id,
 	};
-	let read = authorization.snapshot("acme").await.unwrap();
+	let read =
+		crate::database::test_root(async |outside| authorization.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
 	// Act: a change grants the member the permission before the member's lock.
 	document["subjects"]["member"]["groups"] = json!(["administrators"]);
 	authorization
@@ -211,12 +229,12 @@ async fn a_change_decided_on_a_policy_that_has_since_granted_it_is_refused_as_st
 		)
 		.await
 		.unwrap();
-	let stale =
-		Access::begin_change_deciding_on(&store, &identity, &["policy.update"], &read.bundle).await;
-	let current = authorization.snapshot("acme").await.unwrap();
-	let fresh =
-		Access::begin_change_deciding_on(&store, &identity, &["policy.update"], &current.bundle)
-			.await;
+	let stale = Access::begin_change(&store, &identity, &["policy.update"], &read.bundle).await;
+	let current =
+		crate::database::test_root(async |outside| authorization.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
+	let fresh = Access::begin_change(&store, &identity, &["policy.update"], &current.bundle).await;
 
 	// Assert: the shared lock the stale decision took is not used to change the
 	// policy, while a decision on the current policy takes the exclusive lock.
@@ -260,7 +278,6 @@ fn access() -> Access {
 		node: None,
 		node_address: None,
 		marketplace_audit: None,
-		core_gc_complete: false,
 		remote_read_cache: Default::default(),
 		unavailable_peers: Default::default(),
 		row_silence: None,
@@ -850,8 +867,10 @@ async fn finishing_a_compound_check_bounds_audit_round_trips(
 				last_insert_id: None,
 			})
 		}
+		// The cursor's advisory lock is taken by a query. Nothing reads its row.
 		async fn fetch_one(&mut self, _: &str, _: Vec<QueryValue>) -> DbResult<Row> {
-			unreachable!("audit writes return no rows")
+			self.0.fetch_add(1, Ordering::Relaxed);
+			Ok(Row::new())
 		}
 		async fn fetch_all(&mut self, _: &str, _: Vec<QueryValue>) -> DbResult<Vec<Row>> {
 			unreachable!("audit writes return no rows")
@@ -1083,10 +1102,12 @@ async fn audited_owner(
 	}))
 	.unwrap();
 	auth.replace("acme", 0, policy, "fixture").await.unwrap();
-	let credential = auth
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap();
+	let credential = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let identity = SubjectIdentity {
 		http_session: None,
 		tenant: "acme".into(),

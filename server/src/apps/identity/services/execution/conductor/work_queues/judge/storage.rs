@@ -20,6 +20,7 @@ use aidash_application::ports::capabilities::execution_pod::{
 };
 use aidash_domain::agent_result::{AgentStatus, Recorded, payload};
 use aidash_domain::capabilities::faults::files_may_differ;
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::{
 	Run,
 	capabilities::Digest,
@@ -92,6 +93,12 @@ pub(in super::super) enum FileTarget {
 	},
 	/// The tree of a saved copy that has to be built before it can be read.
 	Request(TreeRequest),
+	/// Observed Task Layer diff against its baseline Space Base version.
+	Diff {
+		run_id: Uuid,
+		proof: task_pods::view::LayerDiffKey,
+		plan: Box<task_pods::view::LayerDiffPlan>,
+	},
 }
 
 // This is read-only evidence, never a Task Layer transition. A new placement
@@ -123,11 +130,22 @@ impl ManifestKey {
 
 /// The files read outside the judge's transaction.
 #[derive(Default)]
-pub(in super::super::super) struct FetchedFiles {
+pub(crate) struct FetchedFiles {
 	pods: BTreeMap<ManifestKey, StorageProbe>,
 	/// The digest of each path read from a saved tree, `None` when the tree
 	/// has no such file. The whole tree is `None` when it is not readable.
 	saved: BTreeMap<SavedTreeKey, Option<BTreeMap<String, Option<Digest>>>>,
+	/// Observed Task Layer diffs keyed by `(run_id, proof)` so adoption
+	/// rejects stale or replaced placements/saved trees.
+	diffs: BTreeMap<(Uuid, task_pods::view::LayerDiffKey), task_pods::view::LayerDiff>,
+}
+
+/// Outcome of revalidating an observed Task Layer diff at evidence adoption.
+pub(super) enum DiffCheck {
+	Found(task_pods::view::LayerDiff),
+	Empty,
+	Unavailable,
+	Stale,
 }
 
 /// What a saved tree holds at a path.
@@ -166,6 +184,10 @@ impl FetchedFiles {
 			},
 		}
 	}
+
+	fn has_diff(&self, run_id: Uuid) -> bool {
+		self.diffs.keys().any(|(id, _)| *id == run_id)
+	}
 }
 
 #[derive(Debug, Clone)]
@@ -177,7 +199,7 @@ struct JournalRecord {
 
 #[derive(Debug, Clone)]
 struct WriteOperationInfo {
-	state: String,
+	state: OperationState,
 	updated_at: DateTime<Utc>,
 }
 
@@ -308,9 +330,11 @@ async fn verify_access(f: &Federation, access: &mut Access, run: &Run) -> Result
 	let mut services = scratch::NativeScratchServices {
 		policy: &f.config.scratch_policy,
 	};
-	let (space_id, starter) = services
-		.run_binding_metadata(access, &run.metadata())
-		.await?;
+	let (space_id, starter) = match services.run_binding_metadata(access, &run.metadata()).await {
+		Ok(binding) => binding,
+		Err(aidash_application::Error::ForbiddenBecause(_)) => return Ok(None),
+		Err(error) => return Err(error.into()),
+	};
 	let Some(space) = scratch::hold_for_use(&mut **access.tx, &tenant, space_id).await? else {
 		return Ok(None);
 	};
@@ -379,6 +403,79 @@ fn draining(pod: Option<&TaskPod>, layer: &TaskLayer) -> bool {
 		&& layer.state != LayerState::Unsaved.as_str()
 		&& layer.result_version_id.is_none()
 		&& layer.retained_version_id.is_none()
+}
+
+pub(super) async fn plan_run_diff(
+	f: &Federation,
+	access: &mut Access,
+	run: &Run,
+) -> Result<Option<FileTarget>> {
+	let Some(space_id) = verify_access(f, access, run).await? else {
+		return Ok(None);
+	};
+	let tenant = access.identity.tenant.clone();
+	Ok(
+		match task_pods::view::plan_layer_diff(
+			access.tx.native_mut(),
+			&f.store,
+			&tenant,
+			space_id,
+			run.task_id,
+		)
+		.await?
+		{
+			Some(task_pods::view::PlannedLayerDiff::Diff(plan)) => Some(FileTarget::Diff {
+				run_id: run.id,
+				proof: plan.proof(),
+				plan: Box::new(plan),
+			}),
+			Some(task_pods::view::PlannedLayerDiff::Request(request)) => {
+				Some(FileTarget::Request(request))
+			}
+			None => None,
+		},
+	)
+}
+
+/// Revalidate Scratch membership, Run visibility, and exact Task Layer proof
+/// under the current `access` before adopting a prefetched diff.
+pub(super) async fn check_run_diff(
+	f: &Federation,
+	access: &mut Access,
+	run: &Run,
+	files: &FetchedFiles,
+) -> Result<DiffCheck> {
+	let had_diff = files.has_diff(run.id);
+	let Some(space_id) = verify_access(f, access, run).await? else {
+		return Ok(if had_diff {
+			DiffCheck::Unavailable
+		} else {
+			DiffCheck::Empty
+		});
+	};
+	let tenant = access.identity.tenant.clone();
+	match task_pods::view::plan_layer_diff(
+		access.tx.native_mut(),
+		&f.store,
+		&tenant,
+		space_id,
+		run.task_id,
+	)
+	.await?
+	{
+		Some(task_pods::view::PlannedLayerDiff::Diff(plan)) => {
+			let key = (run.id, plan.proof());
+			Ok(match files.diffs.get(&key) {
+				Some(diff) => DiffCheck::Found(diff.clone()),
+				None => DiffCheck::Stale,
+			})
+		}
+		Some(task_pods::view::PlannedLayerDiff::Request(_)) | None => Ok(if had_diff {
+			DiffCheck::Stale
+		} else {
+			DiffCheck::Empty
+		}),
+	}
 }
 
 /// Name the files a judgment reads, using the database alone.
@@ -484,7 +581,15 @@ pub(in super::super) async fn fetch_files(
 				}
 			}
 			FileTarget::Saved { tree, paths } => saved.push((tree.key(), tree, paths)),
-			FileTarget::Request(request) => request.ask(&f.store).await?,
+			FileTarget::Request(request) => request.ask(outside, &f.store).await?,
+			FileTarget::Diff {
+				run_id,
+				proof,
+				plan,
+			} => {
+				let diff = task_pods::view::compute_layer_diff(outside, &f.store, *plan).await?;
+				fetched.diffs.insert((run_id, proof), diff);
+			}
 		}
 	}
 	for (key, (tree, paths)) in by_tree(saved) {
@@ -736,19 +841,20 @@ async fn load_write_operations(access: &mut Access, run: &Run) -> Result<Vec<Wri
 		.all_with_executor(&mut **access.tx)
 		.await
 		.map_err(err)?;
-	Ok(rows
-		.into_iter()
+	rows.into_iter()
 		.filter(|op| {
 			matches!(
 				op.kind.as_str(),
 				"shell" | "code_interpreter" | "document_create"
 			)
 		})
-		.map(|op| WriteOperationInfo {
-			state: op.state,
-			updated_at: op.updated_at,
+		.map(|op| {
+			Ok(WriteOperationInfo {
+				state: op.state.parse()?,
+				updated_at: op.updated_at,
+			})
 		})
-		.collect())
+		.collect()
 }
 
 fn verify_participant_read_back(
@@ -837,12 +943,15 @@ fn has_concurrent_or_later_write(
 ) -> bool {
 	ops.iter().any(|op| {
 		if matches!(
-			op.state.as_str(),
-			"submitted" | "running" | "cancelling" | "uncertain"
+			op.state,
+			OperationState::Submitted
+				| OperationState::Running
+				| OperationState::Cancelling
+				| OperationState::Uncertain
 		) {
 			return true;
 		}
-		if op.state == "prepared" {
+		if op.state == OperationState::Prepared {
 			return false;
 		}
 		last_read_at.is_some_and(|read_at| op.updated_at > read_at)
@@ -1610,7 +1719,7 @@ mod tests {
 			read_time,
 		)];
 		let later_op = vec![WriteOperationInfo {
-			state: "completed".into(),
+			state: OperationState::Completed,
 			updated_at: read_time + chrono::Duration::seconds(1),
 		}];
 		assert!(
@@ -1618,7 +1727,7 @@ mod tests {
 				.is_none()
 		);
 		let active_op = vec![WriteOperationInfo {
-			state: "running".into(),
+			state: OperationState::Running,
 			updated_at: read_time - chrono::Duration::seconds(5),
 		}];
 		assert!(

@@ -71,23 +71,24 @@ impl ThreadWipe<'_> {
 
 	async fn finish(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		cleared: Option<(bases::Current, Vec<WipeCandidate>)>,
 	) -> Result<()> {
 		let mut tx = store
 			.control_pool
-			.begin(&TenancyScope::tenant(self.tenant)?)
+			.begin_with(outside, &TenancyScope::tenant(self.tenant)?)
 			.await?;
-		self.lock(&mut *tx, cleared.is_some()).await?;
+		self.lock(&mut **tx, cleared.is_some()).await?;
 		if let Some((current, receipts)) = cleared {
-			locks::space(&mut *tx, self.tenant, self.space).await?;
-			if bases::current(&mut *tx, self.space).await? != current {
+			locks::space(&mut **tx, self.tenant, self.space).await?;
+			if bases::current(&mut **tx, self.space).await? != current {
 				return Err(Error::TransactionPending);
 			}
 			// Placement may have changed while issuing a different Layer's
 			// command. Every remaining incarnation needs its own receipt.
 			locks::space_rows(
-				&mut *tx,
+				&mut **tx,
 				self.space,
 				&["execution_task_pods", "execution_task_layers"],
 			)
@@ -99,7 +100,7 @@ impl ThreadWipe<'_> {
 			}
 		}
 		let updated = crate::database::lock_order::execute_update_for_mode(
-			&mut *tx,
+			&mut **tx,
 			crate::database::lock_order::LockResource::Threads,
 			vec![crate::database::lock_order::LockKey::Uuid(self.thread)],
 			crate::database::lock_order::LockMode::NoKeyUpdate,
@@ -180,12 +181,13 @@ pub(super) fn wipe_need(
 /// Resume each retained layer through ordinary placement. Receipts let a wipe
 /// progress across more stopped layers than the Space can run at once.
 pub(crate) async fn wipe_thread(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	wipe: &ThreadWipe<'_>,
 	budget: Option<&ExecutionPodSettings>,
 ) -> Result<()> {
 	let Some(budget) = budget else {
-		return wipe.finish(store, None).await;
+		return wipe.finish(outside, store, None).await;
 	};
 	let ThreadWipe {
 		tenant,
@@ -196,9 +198,9 @@ pub(crate) async fn wipe_thread(
 		..
 	} = *wipe;
 	if deleted {
-		discard_deleted(store, wipe).await?;
+		discard_deleted(outside, store, wipe).await?;
 	}
-	let current = bases::remove_thread(store, wipe).await?;
+	let current = bases::remove_thread(outside, store, wipe).await?;
 	let reader = crate::bootstrap::operation_runner(store)?;
 	let external =
 		|error: aidash_application::ports::capabilities::execution_pod::ExecutionPodError| {
@@ -206,168 +208,169 @@ pub(crate) async fn wipe_thread(
 		};
 	// Every Layer that holds a volume or a copy is checked, whatever its
 	// state; one that cannot be cleared now keeps the wipe from completing.
-	let (receipts, blocked) = crate::database::provider_io::run_owner(
-		crate::database::provider_io::run_root(
-			async |outside| -> Result<(Vec<WipeCandidate>, Option<Error>)> {
-				let mut receipts = Vec::new();
-				let mut blocked = None;
-				for candidate in wipe_candidates(store, tenant, space).await? {
-					let status = match &candidate.placement {
-						Some(placement) => {
-							let probe = reader
-								.thread_wipe_probe(outside, placement, thread, ticket)
-								.await
-								.map_err(external)?;
-							if probe.status.wiped {
-								candidate.confirm(&probe, ticket)?;
-							}
-							probe.status
-						}
-			// Nothing to ask: a volume without a Pod row counts as present
-			// and unwiped, and a Layer without one answers like an absent claim.
-			None => aidash_integrations::runner::ThreadWipeStatus {
-				wiped: false,
-				volume: if candidate.volume {
-					aidash_integrations::runner::VolumePresence::Present
-				} else {
-					aidash_integrations::runner::VolumePresence::Absent
+	let (receipts, blocked) = async {
+		let mut receipts = Vec::new();
+		let mut blocked = None;
+		for candidate in wipe_candidates(outside, store, tenant, space).await? {
+			let status = match &candidate.placement {
+				Some(placement) => {
+					let probe = reader
+						.thread_wipe_probe(outside, placement, thread, ticket)
+						.await
+						.map_err(external)?;
+					if probe.status.wiped {
+						candidate.confirm(&probe, ticket)?;
+					}
+					probe.status
+				}
+				// Nothing to ask: a volume without a Pod row counts as present
+				// and unwiped, and a Layer without one answers like an absent claim.
+				None => aidash_integrations::runner::ThreadWipeStatus {
+					wiped: false,
+					volume: if candidate.volume {
+						aidash_integrations::runner::VolumePresence::Present
+					} else {
+						aidash_integrations::runner::VolumePresence::Absent
+					},
 				},
-			},
-		};
-		let mut tx = store
-			.control_pool
-			.begin(&TenancyScope::tenant(tenant)?)
-			.await?;
-		wipe.lock(&mut *tx, true).await?;
-		locks::space(&mut *tx, tenant, space).await?;
-		let Some(rows) = lifecycle::load(&mut tx, candidate.layer).await? else {
-			// The Layer is gone, and its copies with it.
-			tx.commit().await?;
-			continue;
-		};
-		let slot = lifecycle::wipe_receipt_slot(&rows)?;
-		if candidate.slot != slot {
-			return Err(Error::TransactionPending);
-		}
-		let need = wipe_need(status, &slot);
-		let prior = match (need, &candidate.placement) {
-			(WipeNeed::Done, _) => {
-				receipts.push(candidate.clone());
+			};
+			let mut tx = store
+				.control_pool
+				.begin_with(outside, &TenancyScope::tenant(tenant)?)
+				.await?;
+			wipe.lock(&mut **tx, true).await?;
+			locks::space(&mut **tx, tenant, space).await?;
+			let Some(rows) = lifecycle::load(&mut **tx, candidate.layer).await? else {
+				// The Layer is gone, and its copies with it.
 				tx.commit().await?;
 				continue;
+			};
+			let slot = lifecycle::wipe_receipt_slot(&rows)?;
+			if candidate.slot != slot {
+				return Err(Error::TransactionPending);
 			}
-			(WipeNeed::StoredCopy, _) => {
-				tx.commit().await?;
-				// Fail closed: no path clears the Thread's files from a stored
-				// copy, and restoring the copy would bring them back.
-				blocked.get_or_insert(Error::Conflict(format!(
+			let need = wipe_need(status, &slot);
+			let prior = match (need, &candidate.placement) {
+				(WipeNeed::Done, _) => {
+					receipts.push(candidate.clone());
+					tx.commit().await?;
+					continue;
+				}
+				(WipeNeed::StoredCopy, _) => {
+					tx.commit().await?;
+					// Fail closed: no path clears the Thread's files from a stored
+					// copy, and restoring the copy would bring them back.
+					blocked.get_or_insert(Error::Conflict(format!(
 					"Task Layer {} has no volume, but a stored copy of it may still hold the Thread's files; the wipe waits.",
 					candidate.layer
 				)));
-				continue;
-			}
-			(WipeNeed::Wipe, Some(placement)) if slot.layer.state == LayerState::Active => {
-				placement.clone()
-			}
-			(WipeNeed::Wipe, _) => {
+					continue;
+				}
+				(WipeNeed::Wipe, Some(placement)) if slot.layer.state == LayerState::Active => {
+					placement.clone()
+				}
+				(WipeNeed::Wipe, _) => {
+					tx.commit().await?;
+					// Only an Active Layer has a sandbox to clear its volume; this
+					// one is being saved, released or recovered (#1731).
+					blocked.get_or_insert(Error::Conflict(format!(
+						"Task Layer {} is {} with its volume; the wipe waits until it is active again or released.",
+						candidate.layer,
+						slot.layer.state.as_str()
+					)));
+					continue;
+				}
+			};
+			let policy = &store
+				.in_process
+				.get()
+				.ok_or_else(|| Error::Conflict("no execution policy".into()))?
+				.config
+				.scratch_policy
+				.task_pods;
+			let mut settings = budget.clone();
+			let Some(binding) =
+				place_for_wipe(store, &mut tx, tenant, &prior, &mut settings, policy).await?
+			else {
+				// Clearing a deleted Thread is not a tool call: it waits as long as
+				// it takes, and says why (#1384 decision 10).
+				let wait = waits::record(
+					&mut tx,
+					tenant,
+					space,
+					prior.fence.task_id,
+					&settings,
+					None,
+					waits::WaitKind::Budget,
+				)
+				.await?;
 				tx.commit().await?;
-				// Only an Active Layer has a sandbox to clear its volume; this
-				// one is being saved, released or recovered (#1731).
-				blocked.get_or_insert(Error::Conflict(format!(
-					"Task Layer {} is {} with its volume; the wipe waits until it is active again or released.",
-					candidate.layer,
-					slot.layer.state.as_str()
-				)));
-				continue;
-			}
-		};
-		let policy = &store
-			.in_process
-			.get()
-			.ok_or_else(|| Error::Conflict("no execution policy".into()))?
-			.config
-			.scratch_policy
-			.task_pods;
-		let mut settings = budget.clone();
-		let Some(binding) =
-			place_for_wipe(store, &mut tx, tenant, &prior, &mut settings, policy).await?
-		else {
-			// Clearing a deleted Thread is not a tool call: it waits as long as
-			// it takes, and says why (#1384 decision 10).
-			let wait = waits::record(
-				&mut tx,
-				tenant,
-				space,
-				prior.fence.task_id,
-				&settings,
-				None,
-				waits::WaitKind::Budget,
-			)
-			.await?;
+				return Err(Error::TaskPodCapacityPending(
+					aidash_application::CapacityPending {
+						reason: wait.reason,
+						waited_seconds: (Utc::now() - wait.since).num_seconds().max(0) as u64,
+					},
+				));
+			};
+			settings.task_capacity = None;
+			settings.use_task_placement(&binding);
 			tx.commit().await?;
-			return Err(Error::TaskPodCapacityPending(
-				aidash_application::CapacityPending {
-					reason: wait.reason,
-					waited_seconds: (Utc::now() - wait.since).num_seconds().max(0) as u64,
-				},
-			));
-		};
-		settings.task_capacity = None;
-		settings.use_task_placement(&binding);
-		tx.commit().await?;
-		await_running(outside, store, &binding).await?;
-		let writer = bound_runner(store, tenant, binding.clone()).await?;
-		aidash_application::capabilities::pod::try_ensure_staged(outside, &writer, &settings)
-			.await
-			.map_err(external)?;
-		// Every remote phase runs without a database owner. A superseded
-		// ticket, generation or replacement volume cannot acknowledge this wipe.
-		// Read the prior receipt before rechecking the database ticket.
-		// A later wipe between this check and dispatch changes the receipt,
-		// so the Runner must compare it again under its placement lock.
-		let probe = reader
-			.thread_wipe_probe(outside, &binding, thread, ticket)
-			.await
-			.map_err(external)?;
-		let target = wipe.target(store, &binding).await?;
-		let expected = target.confirm(&probe, ticket)?;
-		if !probe.status.wiped {
-			writer
-				.wipe_thread_layer(outside, &settings, thread, ticket, expected)
+			await_running(outside, store, &binding).await?;
+			let writer = bound_runner(store, tenant, binding.clone()).await?;
+			aidash_application::capabilities::pod::try_ensure_staged(outside, &writer, &settings)
 				.await
 				.map_err(external)?;
-			let after = reader
+			// Every remote phase runs without a database owner. A superseded
+			// ticket, generation or replacement volume cannot acknowledge this wipe.
+			// Read the prior receipt before rechecking the database ticket.
+			// A later wipe between this check and dispatch changes the receipt,
+			// so the Runner must compare it again under its placement lock.
+			let probe = reader
 				.thread_wipe_probe(outside, &binding, thread, ticket)
 				.await
 				.map_err(external)?;
-			target.confirm(&after, ticket)?;
-			if !after.status.wiped {
-				return Err(Error::TransactionPending);
+			let target = wipe.target(outside, store, &binding).await?;
+			let expected = target.confirm(&probe, ticket)?;
+			if !probe.status.wiped {
+				writer
+					.wipe_thread_layer(outside, &settings, thread, ticket, expected)
+					.await
+					.map_err(external)?;
+				let after = reader
+					.thread_wipe_probe(outside, &binding, thread, ticket)
+					.await
+					.map_err(external)?;
+				target.confirm(&after, ticket)?;
+				if !after.status.wiped {
+					return Err(Error::TransactionPending);
+				}
 			}
+			receipts.push(target);
 		}
-		receipts.push(target);
+		Ok::<(Vec<WipeCandidate>, Option<Error>), Error>((receipts, blocked))
 	}
-				Ok((receipts, blocked))
-			},
-		),
-	)
 	.await?;
 	if let Some(error) = blocked {
 		return Err(error);
 	}
-	wipe.finish(store, Some((current, receipts))).await
+	wipe.finish(outside, store, Some((current, receipts))).await
 }
 
 impl ThreadWipe<'_> {
-	async fn target(&self, store: &Store, binding: &TaskPlacement) -> Result<WipeCandidate> {
+	async fn target(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		binding: &TaskPlacement,
+	) -> Result<WipeCandidate> {
 		let mut tx = store
 			.control_pool
-			.begin(&TenancyScope::tenant(self.tenant)?)
+			.begin_with(outside, &TenancyScope::tenant(self.tenant)?)
 			.await?;
-		self.lock(&mut *tx, true).await?;
-		locks::space(&mut *tx, self.tenant, self.space).await?;
-		lock_generation(&mut *tx, self.tenant, binding.fence).await?;
-		let rows = lifecycle::load(&mut tx, binding.layer_id)
+		self.lock(&mut **tx, true).await?;
+		locks::space(&mut **tx, self.tenant, self.space).await?;
+		lock_generation(&mut **tx, self.tenant, binding.fence).await?;
+		let rows = lifecycle::load(&mut **tx, binding.layer_id)
 			.await?
 			.ok_or(Error::TransactionPending)?;
 		let slot = lifecycle::wipe_receipt_slot(&rows)?;
@@ -375,7 +378,7 @@ impl ThreadWipe<'_> {
 			|| !slot.layer.has_volume
 			|| rows.layer.scratch_space_id != self.space
 			|| pinned_placement(
-				&mut *tx,
+				&mut **tx,
 				rows.pod.as_ref().ok_or(Error::TransactionPending)?,
 			)
 			.await? != *binding
@@ -425,13 +428,18 @@ impl WipeCandidate {
 
 /// Every Task Layer of the Space that holds a volume or a stored copy (a
 /// restore copy or a saved checkpoint), in any state.
-async fn wipe_candidates(store: &Store, tenant: &str, space: Uuid) -> Result<Vec<WipeCandidate>> {
+async fn wipe_candidates(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+	space: Uuid,
+) -> Result<Vec<WipeCandidate>> {
 	use aidash_application::tenancy::TenancyScope;
 	let mut tx = store
 		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
+		.begin_with(outside, &TenancyScope::tenant(tenant)?)
 		.await?;
-	locks::space(&mut *tx, tenant, space).await?;
+	locks::space(&mut **tx, tenant, space).await?;
 	let result = candidates(&mut tx, space).await?;
 	tx.commit().await?;
 	Ok(result)
@@ -470,7 +478,11 @@ async fn candidates(
 	Ok(candidates)
 }
 
-async fn discard_deleted(store: &Store, wipe: &ThreadWipe<'_>) -> Result<()> {
+async fn discard_deleted(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	wipe: &ThreadWipe<'_>,
+) -> Result<()> {
 	let ThreadWipe {
 		thread,
 		tenant,
@@ -479,8 +491,8 @@ async fn discard_deleted(store: &Store, wipe: &ThreadWipe<'_>) -> Result<()> {
 	} = *wipe;
 	let scope = TenancyScope::tenant(tenant)?;
 
-	let mut tx = store.control_pool.begin(&scope).await?;
-	wipe.lock(&mut *tx, true).await?;
+	let mut tx = store.control_pool.begin_with(outside, &scope).await?;
+	wipe.lock(&mut **tx, true).await?;
 	let tasks = Query::select()
 		.column("id")
 		.from("tasks")
@@ -488,7 +500,7 @@ async fn discard_deleted(store: &Store, wipe: &ThreadWipe<'_>) -> Result<()> {
 		.order_by("id", Order::Asc)
 		.to_owned();
 	crate::database::lock_order::scalar_all::<Uuid>(
-		&mut *tx,
+		&mut **tx,
 		crate::database::lock_order::LockResource::Tasks,
 		vec![crate::database::lock_order::LockKey::All],
 		crate::database::lock_order::LockMode::Update,
@@ -496,8 +508,8 @@ async fn discard_deleted(store: &Store, wipe: &ThreadWipe<'_>) -> Result<()> {
 		tasks,
 	)
 	.await?;
-	locks::space(&mut *tx, tenant, space).await?;
-	locks::deletion_set(&mut *tx, space).await?;
+	locks::space(&mut **tx, tenant, space).await?;
+	locks::deletion_set(&mut **tx, space).await?;
 	let tasks = Query::select()
 		.column("id")
 		.from("tasks")
@@ -512,7 +524,7 @@ async fn discard_deleted(store: &Store, wipe: &ThreadWipe<'_>) -> Result<()> {
 			.and_where(Expr::col("task_id").in_subquery(tasks))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_all(&mut *tx)
+	.scalar_all(&mut **tx)
 	.await?;
 	// The Layer machine discards each Layer, deletes its volume once no
 	// sandbox can write and then forgets it (ADR 0217).

@@ -6,8 +6,9 @@ use aidash_server::database::native;
 use reinhardt::query::{Expr, IntoIden, SimpleExpr};
 use tokio::time::{sleep, timeout};
 
+/// A rival's transaction: the worker steps of these tests run on the test's own task.
 async fn hold_space(p: &Pod, space: Uuid) -> native::Transaction {
-	let mut holder = p.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut holder = p.f.store.pool.begin_elsewhere(&TEST_FIXTURE).await.unwrap();
 	aidash_server::database::lock_order::advisory_xact(
 		&mut *holder,
 		aidash_server::database::lock_order::LockResource::AdvisoryScratchSpace,
@@ -33,7 +34,11 @@ async fn next_step(p: &Pod, run: Uuid) -> Run {
 		while !worker.worker_once().await.unwrap() {
 			sleep(Duration::from_millis(50)).await;
 		}
-		p.f.store.run(&TEST_FIXTURE, run).await.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			p.f.store.run(outside, &TEST_FIXTURE, run).await
+		})
+		.await
+		.unwrap()
 	})
 	.await
 	.expect("the worker must yield even with the Space lock held")
@@ -173,7 +178,11 @@ async fn placement_resume_rechecks_effective_scratch_membership(#[future] pod: P
 		.await,
 		200,
 	);
-	let current = p.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		p.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	let resumed = if current.control == RunControl::Active && !current.phase().is_terminal() {
 		next_step(&p, run.id).await
 	} else {

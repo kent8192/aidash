@@ -9,6 +9,7 @@
 use super::bindings::AgentBindings;
 use crate::{
 	context::source::{QueryPolicy, RefreshPolicy, SourceDeclaration},
+	exposure::ExposurePolicy,
 	harness_contract::HarnessContract,
 	model::ModelConfig,
 	projection::ProjectionFamily,
@@ -64,7 +65,7 @@ pub const AGENT_REGISTRATION: &[(&str, OnRegister)] = classify!(AgentBindings {
 	instructions: OnRegister::Authored,
 	bindings: OnRegister::Authored,
 	remove_default: OnRegister::Authored,
-	exposure: OnRegister::Unpinned,
+	exposure: OnRegister::Pinned(|| json!(ExposurePolicy::latest())),
 	projection_version: OnRegister::Pinned(|| json!(ProjectionFamily::latest())),
 	harness_contract: OnRegister::Pinned(|| json!(HarnessContract::latest())),
 	prompt_cache: OnRegister::Derived,
@@ -109,6 +110,7 @@ pub const MODEL_REGISTRATION: &[(&str, OnRegister)] = classify!(ModelConfig {
 	provider_route: OnRegister::Authored,
 	cost: OnRegister::Authored,
 	cache_mode: OnRegister::Derived,
+	model_family: OnRegister::Authored,
 });
 
 /// Fields of the `context_source` declaration a Source or a Memory may carry. One
@@ -163,6 +165,7 @@ pub const MODEL_INSTALLATION: &[(&str, OnInstall)] = classify!(ModelConfig {
 	provider_route: OnInstall::Overridable,
 	cost: OnInstall::Overridable,
 	cache_mode: OnInstall::Overridable,
+	model_family: OnInstall::Overridable,
 });
 
 /// The `context_source` declaration of a Source or a Memory. An installer may

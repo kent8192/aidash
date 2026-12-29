@@ -130,10 +130,16 @@ class ProviderCredentialIamTests(unittest.TestCase):
                             self.assertNotIn('roles/secretmanager.', body)
                             byok_grants.append((path.relative_to(ROOT).as_posix(), name))
                         if kind.startswith("google_secret_manager_secret_iam_"):
-                            self.assertEqual((path.relative_to(ROOT).as_posix(), name), ("bootstrap/tls_renewal.tf", "tls_renewer"))
                             self.assertRegex(body, r'project\s*=\s*var\.project_id')
-                            self.assertIn("google_service_account.tls_renewer[0].email", body)
                             self.assertNotIn("byok", body)
+                            if (path.relative_to(ROOT).as_posix(), name) == ("bootstrap/tls_renewal.tf", "tls_renewer"):
+                                self.assertIn("google_service_account.tls_renewer[0].email", body)
+                            elif (path.relative_to(ROOT).as_posix(), name) == ("bootstrap/tls_renewal.tf", "deploy_edge_tls"):
+                                self.assertIn('google_service_account.automation["deploy"].email', body)
+                                self.assertIn("google_secret_manager_secret.edge_tls[0].secret_id", body)
+                                self.assertIn('"roles/secretmanager.secretAccessor"', body)
+                            else:
+                                self.fail(f"unexpected secret IAM binding: {(path.relative_to(ROOT).as_posix(), name)}")
         self.assertEqual(set(readers), {
             ("bootstrap/provider_credentials.tf", "byok_broker_read"),
             ("bootstrap/provider_credentials.tf", "byok_tenant_secret_broker_read"),

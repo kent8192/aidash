@@ -18,6 +18,7 @@ import {
 } from "./catalog-approval";
 import { approvalState } from "./catalog-approval-model";
 import { ModelSource } from "./model-source";
+import { ScriptToolPanel } from "./script-tool-panel";
 import { toolReplay } from "./tool-declaration";
 import { ReferenceRevocations } from "./capabilities/reference-revoke";
 import { registrySourceRevocations } from "./generated/aidash";
@@ -168,6 +169,18 @@ export function EntityDetails({
           access={data.access}
         />
       )}
+      {current.kind === "tool" &&
+        typeof current.config === "object" &&
+        current.config !== null &&
+        (current.config as { transport?: { transport?: unknown } }).transport
+          ?.transport === "script" && (
+          <ScriptToolPanel
+            key={`script-tool-${current.id}@${current.version}`}
+            toolId={current.id}
+            version={current.version}
+            defaultNode={node?.name ?? ""}
+          />
+        )}
       {current.kind === "agent" && (
         <AgentRelationshipGraph
           key={JSON.stringify([data.node.id, current.id, current.version])}

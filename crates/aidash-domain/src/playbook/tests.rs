@@ -808,30 +808,12 @@ fn playbook_keeps_reusable_evidence_checks_and_refuses_concrete_input_pages() {
 			{"kind": "handoff", "from": "reader", "to": "reviewer", "operation": "ask"}
 		]
 	}]);
-	assert!(errors(&value).is_empty(), "{:#?}", errors(&value));
-
-	// Concrete input page checks cannot be hardcoded in a Playbook.
-	for concrete in [
-		json!({"kind": "page_image", "source": "books/secret.pdf", "page": 1, "participant": "reader"}),
-		json!({"kind": "independent_reading", "source": "books/secret.pdf", "page": 1, "participants": ["reader", "reviewer"]}),
-	] {
-		let mut bad = value.clone();
-		bad["tasks"][0]["topology"]["load_balancing"][0]["evidence_requirements"]
-			.as_array_mut()
-			.unwrap()
-			.push(concrete);
-		let violations = errors(&bad);
-		has(
-			&violations,
-			Rule::WorkQueues,
-			"playbook_concrete_evidence_input",
-			"/tasks/main/topology/load_balancing/0/evidence_requirements/4",
-		);
-		assert!(
-			decode(&bad)
-				.publication_violations(|_| true, &[])
-				.iter()
-				.any(|v| v.code == "playbook_concrete_evidence_input")
-		);
-	}
+	has(
+		&errors(&value),
+		Rule::WorkQueues,
+		"evidence_requirements_retired",
+		"/tasks/main/topology/load_balancing/0/evidence_requirements",
+	);
+	let legacy = decode(&value);
+	assert!(serde_json::to_value(legacy).unwrap()["tasks"][0]["topology"]["load_balancing"][0]["evidence_requirements"].is_array());
 }

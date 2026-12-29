@@ -11,10 +11,10 @@ use aidash_application::{
 use aidash_domain::{
 	deliverable::DriveVersionRef,
 	settlement::{
-		AttemptId, ConfirmedResult, ConsumedInput, ConsumptionSource, DeliverableBinding,
-		DeliverableId, LineageGraph, NonEmptyReason, ProducedDeliverable, SettledDeliverableRef,
-		Sha256Digest, TaintDispute, TaintEvaluation, TaintEvent, TaintRecord, TaintTarget,
-		TaintTrigger, TaintWaiver, WaiverOperation, WorkInputs,
+		AttemptId, ConfirmedResult, ConsumedInput, ConsumptionSource, CorrectiveLink,
+		DeliverableBinding, DeliverableId, LineageGraph, NonEmptyReason, ProducedDeliverable,
+		SettledDeliverableRef, Sha256Digest, TaintDispute, TaintEvaluation, TaintEvent,
+		TaintRecord, TaintTarget, TaintTrigger, TaintWaiver, WaiverOperation, WorkInputs,
 	},
 };
 use async_trait::async_trait;
@@ -36,6 +36,7 @@ const KIND_HANDED_OVER: &str = "handed_over";
 const KIND_CONFIRMED_RESULT: &str = "confirmed_result";
 const KIND_CONSUMED_INPUT: &str = "consumed_input";
 const KIND_DERIVATION: &str = "derivation";
+const KIND_CORRECTIVE_LINK: &str = "corrective_link";
 const KIND_DISPUTE: &str = "dispute";
 const KIND_TAINT: &str = "taint";
 const KIND_WAIVER: &str = "waiver";
@@ -430,6 +431,10 @@ pub(crate) async fn load_graph_in(
 				let derivation: DerivationPayload = serde_json::from_value(payload)?;
 				graph.record_derivation(derivation.derived, derivation.inputs)?;
 			}
+			KIND_CORRECTIVE_LINK => {
+				let link: CorrectiveLink = serde_json::from_value(payload)?;
+				graph.record_corrective_link(link)?;
+			}
 			KIND_DISPUTE => {
 				let dispute: TaintDispute = serde_json::from_value(payload)?;
 				graph.record_dispute(dispute)?;
@@ -466,6 +471,21 @@ pub async fn record_produced_in(
 ) -> Result<()> {
 	let id = deliverable.id();
 	let event = LineageEvent::new(KIND_PRODUCED, id.as_uuid(), Some(id), deliverable)?;
+	append_event_in(tx, tenant, root_task_id, event).await?;
+	Ok(())
+}
+
+/// Persist an immutable `CorrectiveLink` connecting an independent follow-up
+/// amendment `DeliverableId` to the original `DeliverableId` (ADR 0253 & ADR 0274).
+pub(crate) async fn record_corrective_link_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	root_task_id: Uuid,
+	link: &CorrectiveLink,
+) -> Result<()> {
+	let mut graph = load_graph_in(tx, tenant, root_task_id).await?;
+	graph.record_corrective_link(link.clone())?;
+	let event = LineageEvent::of_content(KIND_CORRECTIVE_LINK, Some(link.amendment), link)?;
 	append_event_in(tx, tenant, root_task_id, event).await?;
 	Ok(())
 }
@@ -1119,6 +1139,7 @@ pub struct LineageRepository {
 impl LineageRepositoryPort for LineageRepository {
 	async fn load_graph(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 	) -> aidash_application::Result<LineageGraph> {
@@ -1127,7 +1148,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		let graph = load_graph_in(tx.as_mut(), tenant.as_str(), root_task_id).await?;
 		tx.commit().await?;
 		Ok(graph)
@@ -1135,6 +1156,7 @@ impl LineageRepositoryPort for LineageRepository {
 
 	async fn record_produced(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 		deliverable: &ProducedDeliverable,
@@ -1144,7 +1166,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		record_produced_in(tx.as_mut(), tenant.as_str(), root_task_id, deliverable).await?;
 		tx.commit().await?;
 		Ok(())
@@ -1152,6 +1174,7 @@ impl LineageRepositoryPort for LineageRepository {
 
 	async fn apply_replace(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 		replaced_task_id: &str,
@@ -1165,7 +1188,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		let records = apply_replace_in(
 			tx.as_mut(),
 			tenant.as_str(),
@@ -1183,6 +1206,7 @@ impl LineageRepositoryPort for LineageRepository {
 
 	async fn roots_with_confirmed_taints(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_ids: &[Uuid],
 	) -> aidash_application::Result<BTreeSet<Uuid>> {
@@ -1191,7 +1215,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		let tainted =
 			roots_with_confirmed_taints_in(tx.as_mut(), tenant.as_str(), root_task_ids).await?;
 		tx.commit().await?;

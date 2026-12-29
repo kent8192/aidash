@@ -782,7 +782,9 @@ async fn write_manifest(
 				drive.id.into(),
 				version.into(),
 				provenance.requester.to_owned().into(),
-				"pending".into(),
+				aidash_domain::drive::pipeline::IndexState::Pending
+					.as_str()
+					.into(),
 			],
 		)
 		.await?;
@@ -1278,19 +1280,27 @@ pub(crate) async fn record_reads(
 	run: &aidash_domain::Run,
 	entries: impl IntoIterator<Item = Uuid>,
 ) -> Result<()> {
-	use reinhardt::query::OnConflict;
 	let tenant = access.identity.tenant.clone();
+	record_entry_reads(access.tx.as_mut(), &tenant, run.thread_id, run.id, entries).await
+}
+
+/// Deliver the entries to `run` as Run Inputs and record that it read them.
+/// A read without its Run Input hides the Run from everyone (ADR 0221).
+pub(crate) async fn record_entry_reads(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	thread: Uuid,
+	run: Uuid,
+	entries: impl IntoIterator<Item = Uuid>,
+) -> Result<()> {
+	use reinhardt::query::OnConflict;
 	let entries: Vec<_> = entries
 		.into_iter()
 		.collect::<BTreeSet<_>>()
 		.into_iter()
 		.collect();
 	crate::apps::identity::services::run_inputs::publish_drive_files(
-		access.tx.as_mut(),
-		&tenant,
-		run.thread_id,
-		run.id,
-		&entries,
+		&mut *tx, tenant, thread, run, &entries,
 	)
 	.await?;
 	for chunk in entries.chunks(1000) {
@@ -1306,18 +1316,14 @@ pub(crate) async fn record_reads(
 		for &entry in chunk {
 			query.values_panic::<_, Value>([
 				Uuid::new_v4().into(),
-				tenant.clone().into(),
-				run.thread_id.into(),
-				run.id.into(),
+				tenant.into(),
+				thread.into(),
+				run.into(),
 				entry.into(),
 			]);
 		}
 		let (sql, values) = query.build(PostgresQueryBuilder);
-		access
-			.tx
-			.as_mut()
-			.execute(&sql, convert_values(values))
-			.await?;
+		tx.execute(&sql, convert_values(values)).await?;
 	}
 	Ok(())
 }
@@ -1333,13 +1339,14 @@ pub(crate) struct Deliverables<'a> {
 impl aidash_application::deliverables::DeliverablePort for Deliverables<'_> {
 	async fn published_versions(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		task: Uuid,
 	) -> aidash_application::Result<Vec<aidash_application::deliverables::DriveVersionRef>> {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(self.tenant)?;
 		Ok(self
 			.store
 			.pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				published_versions(tx, self.tenant, task).await
 			})
 			.await?
@@ -1463,10 +1470,11 @@ pub(crate) async fn publish_test_files_of(
 		insert(
 			access.tx.as_mut(),
 			"core_blobs",
-			["tenant", "digest", "size"],
+			["tenant", "digest", "size", "storage_generation"],
 			[
 				grant.tenant.clone().into(),
 				digest.clone().into(),
+				1_i64.into(),
 				1_i64.into(),
 			],
 		)

@@ -101,6 +101,7 @@ function usePolicyPresentation(policies: readonly GenerationPolicy[]) {
 }
 type AgentFields = {
   model?: EntityRef | null;
+  exposure?: BindingConfiguration["exposure"];
   bindings?: Binding[];
   remove_default?: string[];
   instructions?: string;
@@ -449,6 +450,7 @@ function PolicyEditor({
   const initial = policy?.spec;
   const config = initial?.template.config as AgentFields | undefined;
   const [bindings, setBindings] = useState<BindingConfiguration>({
+    ...(config?.exposure ? { exposure: config.exposure } : {}),
     bindings: config?.bindings ?? [],
     remove_default: config?.remove_default ?? [],
   });

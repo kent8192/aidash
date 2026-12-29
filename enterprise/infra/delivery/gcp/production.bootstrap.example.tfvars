@@ -9,11 +9,13 @@ nonproduction_project_id   = "your-aidash-project"
 nonproduction_state_bucket = "your-aidash-project-tfstate"
 staging_release_bucket     = "your-aidash-project-releases"
 gcip_enabled               = true
+edge_tls_secret_id         = "aidash-edge-tls"
 byok_broker_environments   = ["production"]
 security_alert_emails      = ["security@example.com"] # Credential Broker misuse alerts (#151)
 delivery_configuration = {
   cloudflare_zone_id    = "00000000000000000000000000000000"
   release_app_bot_login = "your-release-app[bot]"
+  edge_tls_secret       = "aidash-edge-tls"
   release_flow_enabled  = false
 }
 # Bootstrap precedes the cluster; these remain false for that first apply.

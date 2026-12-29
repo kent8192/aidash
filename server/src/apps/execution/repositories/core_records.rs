@@ -133,7 +133,7 @@ async fn locked(
 	kind: &str,
 	behavior: Option<crate::database::lock_order::NonBlocking>,
 ) -> Result<Record> {
-	// Shared reads such as batched skill_list calls must not exclude each other.
+	// Shared reads such as batched file_search calls must not exclude each other.
 	let mode = if access.shared_area {
 		crate::database::lock_order::LockMode::Share
 	} else {

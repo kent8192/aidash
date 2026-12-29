@@ -15,6 +15,9 @@ use aidash_application::{
 	TaskGroup,
 	task_group::{ChildContext, DrainSupervisor},
 };
+use aidash_domain::drive::pipeline::{
+	PublicationOutcome, PublicationStep, publication as transition,
+};
 use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use reinhardt::{
@@ -563,9 +566,20 @@ impl<'a> Claim<'a> {
 		publication: db::Publication,
 	) -> Result<Value> {
 		// Conflict evidence can still refer to the staged proposal.
-		let release = matches!(publication, db::Publication::Published { .. });
+		let outcome = if matches!(publication, db::Publication::Published { .. }) {
+			PublicationOutcome::Published
+		} else {
+			PublicationOutcome::Conflict
+		};
+		let PublicationStep::Finish {
+			state,
+			release_blobs,
+		} = transition(outcome, self.job.attempts)
+		else {
+			return Err(Error::Conflict("missing Drive publication result".into()));
+		};
 		let result = serde_json::to_value(publication)?;
-		self.finish(tx.as_mut(), "finished", &result, release)
+		self.finish(tx.as_mut(), state, &result, release_blobs)
 			.await?;
 		reconcile::expire_job_staging_in(
 			store,
@@ -580,16 +594,16 @@ impl<'a> Claim<'a> {
 
 	/// The caller holds this claim in the same transaction as its manifest
 	/// or failure notice. Refuse expiry even during a large manifest write.
-	async fn finish(
+	pub(super) async fn finish(
 		&self,
 		tx: &mut dyn TransactionExecutor,
-		state: &str,
+		state: PublicationState,
 		result: &Value,
 		release_blobs: bool,
 	) -> Result<()> {
 		let (sql, values) = Query::update()
 			.table("drive_jobs")
-			.value("state", state)
+			.value("state", state.as_str())
 			.value("result", result.to_string())
 			.value_expr("retry_at", Expr::null())
 			.value_expr("owner_token", Expr::null())
@@ -637,42 +651,57 @@ impl<'a> Claim<'a> {
 				if !self.lock(tx.as_mut()).await? {
 					return Ok(Settled::Lost);
 				}
-				if permanent_failure(&error) {
-					report_exchange_issue(store.deployment.as_str(), tx.as_mut(), job).await?;
-					let result = failed_publication(job.id, &error);
-					self.finish(tx.as_mut(), "failed", &result, true).await?;
-					reconcile::expire_job_staging_in(
-						store,
-						tx,
-						&job.tenant,
-						job.id,
-						self.owner_token,
-					)
-					.await?;
-					return Ok(Settled::Failed(result));
-				}
-				if crate::database::sweep::busy(&error)
+				let outcome = if permanent_failure(&error) {
+					PublicationOutcome::PermanentFailure
+				} else if crate::database::sweep::busy(&error)
 					|| matches!(error, Error::PlacementContention(_))
 				{
-					// The next pass re-evaluates the job without consuming backoff.
-					db::update(
-						tx.as_mut(),
-						"drive_jobs",
-						&job.tenant,
-						job.id,
-						[("retry_at", clock()), ("owner_token", Expr::null().into())],
-					)
-					.await?;
+					PublicationOutcome::Contention
 				} else {
-					db::defer(tx.as_mut(), "drive_jobs", &job.tenant, job.id, job.attempts).await?;
-					db::update(
-						tx.as_mut(),
-						"drive_jobs",
-						&job.tenant,
-						job.id,
-						[("owner_token", Expr::null().into())],
-					)
-					.await?;
+					PublicationOutcome::TransientFailure
+				};
+				match transition(outcome, job.attempts) {
+					PublicationStep::Finish {
+						state,
+						release_blobs,
+					} => {
+						report_exchange_issue(store.deployment.as_str(), tx.as_mut(), job).await?;
+						let result = failed_publication(job.id, &error);
+						self.finish(tx.as_mut(), state, &result, release_blobs)
+							.await?;
+						reconcile::expire_job_staging_in(
+							store,
+							tx,
+							&job.tenant,
+							job.id,
+							self.owner_token,
+						)
+						.await?;
+						return Ok(Settled::Failed(result));
+					}
+					PublicationStep::Yield => {
+						// The next pass re-evaluates the job without consuming backoff.
+						db::update(
+							tx.as_mut(),
+							"drive_jobs",
+							&job.tenant,
+							job.id,
+							[("retry_at", clock()), ("owner_token", Expr::null().into())],
+						)
+						.await?;
+					}
+					PublicationStep::Retry => {
+						db::defer(tx.as_mut(), "drive_jobs", &job.tenant, job.id, job.attempts)
+							.await?;
+						db::update(
+							tx.as_mut(),
+							"drive_jobs",
+							&job.tenant,
+							job.id,
+							[("owner_token", Expr::null().into())],
+						)
+						.await?;
+					}
 				}
 				reconcile::expire_job_staging_in(store, tx, &job.tenant, job.id, self.owner_token)
 					.await?;

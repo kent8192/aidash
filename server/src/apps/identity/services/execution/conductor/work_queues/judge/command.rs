@@ -147,8 +147,20 @@ impl reinhardt::commands::CapabilityCommand for Command {
 					.arg(
 						clap::Arg::new("verdict")
 							.long("verdict")
-							.value_parser(["met", "not_yet", "impossible"])
+							.value_parser(["met", "not_yet", "observation_gap", "impossible"])
 							.help("Reconciled Goal Judge verdict"),
+					)
+					.arg(
+						clap::Arg::new("unmet-criterion")
+							.long("unmet-criterion")
+							.value_name("TEXT")
+							.help("Concrete unmet criterion when --verdict not_yet"),
+					)
+					.arg(
+						clap::Arg::new("correction")
+							.long("correction")
+							.value_name("TEXT")
+							.help("Actionable correction when --verdict not_yet"),
 					)
 					.arg(
 						clap::Arg::new("reason")
@@ -185,28 +197,33 @@ impl reinhardt::commands::CapabilityCommand for Command {
 		matches: &clap::ArgMatches,
 		_: &reinhardt::commands::CapabilityContext,
 	) -> reinhardt::commands::CommandResult<()> {
-		let result: Result<()> = async {
-			let cell = match matches.subcommand() {
-				Some((_, sub)) => sub
-					.get_one::<String>("cell")
-					.map_or("default", String::as_str),
-				None => "default",
-			};
-			let settings = crate::config::startup::load_settings()?;
-			crate::bootstrap::require_migrated(&settings).await?;
-			let config = crate::config::Config::from_settings(&settings)?;
-			let url = crate::database::cells::endpoint(&settings, &config.database_url, cell)?;
-			let database = crate::database::runtime::connect_command(&url, 8).await?;
-			let pg_pool = database.into_postgres().ok_or_else(|| {
-				Error::Internal("the command's database connection is not PostgreSQL".into())
-			})?;
-			let store = Store::from_pool(pg_pool, config.deployment).await?;
-			let output = run_matches(&store, matches, Utc::now()).await?;
-			println!("{}", serde_json::to_string(&output)?);
-			Ok(())
-		}
-		.await;
-		result.map_err(|error| reinhardt::commands::CommandError::ExecutionError(error.to_string()))
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let result: Result<()> = async {
+				let cell = match matches.subcommand() {
+					Some((_, sub)) => sub
+						.get_one::<String>("cell")
+						.map_or("default", String::as_str),
+					None => "default",
+				};
+				let settings = crate::config::startup::load_settings()?;
+				crate::bootstrap::require_migrated(&settings).await?;
+				let config = crate::config::Config::from_settings(&settings)?;
+				let url = crate::database::cells::endpoint(&settings, &config.database_url, cell)?;
+				let database = crate::database::runtime::connect_command(&url, 8).await?;
+				let pg_pool = database.into_postgres().ok_or_else(|| {
+					Error::Internal("the command's database connection is not PostgreSQL".into())
+				})?;
+				let store = Store::from_pool(pg_pool, config.deployment).await?;
+				let output = run_matches(outside, &store, matches, Utc::now()).await?;
+				println!("{}", serde_json::to_string(&output)?);
+				Ok(())
+			}
+			.await;
+			result.map_err(|error| {
+				reinhardt::commands::CommandError::ExecutionError(error.to_string())
+			})
+		}))
+		.await
 	}
 }
 
@@ -214,13 +231,14 @@ impl reinhardt::commands::CapabilityCommand for Command {
 /// `Store`. Used by [`Command::execute`] and exercised directly by recovery
 /// tests through the registered `management_commands()` CLI definition.
 pub(crate) async fn run_matches(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	matches: &clap::ArgMatches,
 	now: DateTime<Utc>,
 ) -> Result<Value> {
 	match matches.subcommand() {
-		Some(("list", sub)) => run_list(store, sub, now).await,
-		Some(("resolve", sub)) => run_resolve(store, sub, now).await,
+		Some(("list", sub)) => run_list(outside, store, sub, now).await,
+		Some(("resolve", sub)) => run_resolve(outside, store, sub, now).await,
 		_ => Err(Error::Invalid(
 			"judge-dispatch-recovery requires subcommand 'list' or 'resolve'".into(),
 		)),
@@ -228,13 +246,14 @@ pub(crate) async fn run_matches(
 }
 
 async fn authenticate_operator(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	token: &str,
 ) -> Result<crate::authorization::identity::SubjectIdentity> {
 	let auth = Authorization {
 		pool: store.pool.clone(),
 	};
-	match auth.authenticate(token).await? {
+	match auth.authenticate(outside, token).await? {
 		Actor::Subject(identity) => Ok(identity),
 		_ => Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::ActorNotAllowed,
@@ -242,7 +261,12 @@ async fn authenticate_operator(
 	}
 }
 
-async fn run_list(store: &Store, sub: &clap::ArgMatches, now: DateTime<Utc>) -> Result<Value> {
+async fn run_list(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	sub: &clap::ArgMatches,
+	now: DateTime<Utc>,
+) -> Result<Value> {
 	let token = sub
 		.get_one::<String>("token")
 		.ok_or_else(|| Error::Invalid("judge-dispatch-recovery list requires --token".into()))?;
@@ -251,8 +275,11 @@ async fn run_list(store: &Store, sub: &clap::ArgMatches, now: DateTime<Utc>) -> 
 		.ok_or_else(|| Error::Invalid("judge-dispatch-recovery list requires --card".into()))?
 		.copied()
 		.collect();
-	let identity = authenticate_operator(store, token).await?;
-	let mut access = Access::begin(store, &identity).await?;
+	let identity = authenticate_operator(outside, store, token).await?;
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		Access::open(&opening, store, &identity).await
+	})
+	.await?;
 	let result: Result<Vec<UnknownJudgeDispatch>> = async {
 		let mut seen = BTreeSet::new();
 		let mut dispatches = Vec::new();
@@ -277,7 +304,12 @@ async fn run_list(store: &Store, sub: &clap::ArgMatches, now: DateTime<Utc>) -> 
 	Ok(json!({ "unknown_dispatches": dispatches }))
 }
 
-async fn run_resolve(store: &Store, sub: &clap::ArgMatches, now: DateTime<Utc>) -> Result<Value> {
+async fn run_resolve(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	sub: &clap::ArgMatches,
+	now: DateTime<Utc>,
+) -> Result<Value> {
 	let token = sub
 		.get_one::<String>("token")
 		.ok_or_else(|| Error::Invalid("judge-dispatch-recovery resolve requires --token".into()))?;
@@ -331,6 +363,7 @@ async fn run_resolve(store: &Store, sub: &clap::ArgMatches, now: DateTime<Utc>) 
 				let verdict = match sub.get_one::<String>("verdict").map(String::as_str) {
 					Some("met") => Verdict::Met,
 					Some("not_yet") => Verdict::NotYet,
+					Some("observation_gap") => Verdict::ObservationGap,
 					Some("impossible") => Verdict::Impossible,
 					_ => {
 						return Err(Error::Invalid(
@@ -346,7 +379,31 @@ async fn run_resolve(store: &Store, sub: &clap::ArgMatches, now: DateTime<Utc>) 
 					.filter(|s| !s.is_empty())
 					.ok_or_else(|| Error::Invalid("reconcile verdict requires --reason".into()))?
 					.to_owned();
-				RecordedOutcome::Verdict(Judgment { verdict, reason })
+				let (unmet_criterion, correction) = if verdict == Verdict::NotYet {
+					let criterion = sub
+						.get_one::<String>("unmet-criterion")
+						.map(String::as_str)
+						.map(str::trim)
+						.filter(|s| !s.is_empty())
+						.unwrap_or(reason.as_str())
+						.to_owned();
+					let fix = sub
+						.get_one::<String>("correction")
+						.map(String::as_str)
+						.map(str::trim)
+						.filter(|s| !s.is_empty())
+						.unwrap_or(reason.as_str())
+						.to_owned();
+					(Some(criterion), Some(fix))
+				} else {
+					(None, None)
+				};
+				RecordedOutcome::Verdict(Judgment {
+					verdict,
+					reason,
+					unmet_criterion,
+					correction,
+				})
 			};
 			UnknownJudgeResolution::Reconcile {
 				request_digest,
@@ -368,9 +425,12 @@ async fn run_resolve(store: &Store, sub: &clap::ArgMatches, now: DateTime<Utc>) 
 			));
 		}
 	};
-	let identity = authenticate_operator(store, token).await?;
+	let identity = authenticate_operator(outside, store, token).await?;
 	batch::retry!(async {
-		let mut access = Access::begin(store, &identity).await?;
+		let mut access = crate::database::native::Open::with(outside, async |opening| {
+			Access::open(&opening, store, &identity).await
+		})
+		.await?;
 		batch::begin(&mut **access.tx).await?;
 		let result =
 			resolve_unknown_judge_dispatch(&mut access, &target, resolution.clone(), now).await;

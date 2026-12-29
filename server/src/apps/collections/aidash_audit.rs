@@ -84,8 +84,21 @@ pub async fn record_run_aidash_read(
 #[serde(rename_all = "snake_case")]
 pub(super) enum AppSource {
 	Node,
+	/// Items `from..to` of a list of all Tasks of the Tenant, `total` long and
+	/// named by its content. Nothing was withheld from it when it was read.
+	TaskPage {
+		list: String,
+		from: usize,
+		to: usize,
+		total: usize,
+	},
 	NodeAdminister,
 	Thread(Uuid),
+	/// A Task returned from a list, rechecked with both thread and task provenance.
+	Task {
+		id: Uuid,
+		thread: Uuid,
+	},
 	/// A question or approval a Run waits on, by its own reading rule.
 	HumanRequest(Uuid),
 	Viewer(String),
@@ -151,6 +164,10 @@ pub(super) async fn record_source(
 
 /// Re-checks every Aidash data read recorded under `run` against the current reader (#1866 d4, d14).
 pub(crate) async fn app_reads_visible(access: &mut Access, run_id: Uuid) -> Result<bool> {
+	// A page of Runs has already learned which of them read any.
+	if access.state_app_reads(run_id) == Some(false) {
+		return Ok(true);
+	}
 	let tenant = access.identity.tenant.clone();
 	let (sql, values) = Query::select()
 		.columns(["node", "source"].map(Alias::new))
@@ -181,7 +198,8 @@ pub(crate) async fn app_reads_visible(access: &mut Access, run_id: Uuid) -> Resu
 		else {
 			return Ok(false);
 		};
-		if source != AppSource::Node {
+		// The Threads and Tasks of a page are recorded beside it.
+		if !matches!(source, AppSource::Node | AppSource::TaskPage { .. }) {
 			sources.insert((node, source));
 		}
 	}

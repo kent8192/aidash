@@ -314,7 +314,10 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Scratch
 		))
 	}
 
-	async fn current_files(&mut self) -> Result<Vec<aidash_domain::media::SelectedFile>> {
+	async fn current_files(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<aidash_domain::media::SelectedFile>> {
 		unreachable!()
 	}
 	async fn read(&mut self, _: Uuid) -> Result<Vec<u8>> {
@@ -322,6 +325,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Scratch
 	}
 	async fn thread_attachment(
 		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &ThreadAttachmentSelection,
 	) -> Result<Option<(String, String, Vec<u8>)>> {
 		unreachable!()

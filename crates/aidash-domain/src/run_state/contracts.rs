@@ -97,6 +97,9 @@ pub enum ActivationTrigger {
 	Reconciliation {
 		request_id: Uuid,
 	},
+	CompletionReview {
+		review_id: Uuid,
+	},
 }
 
 /// 3. Input admission: accept, defer, or refuse new `RunInput`
@@ -475,6 +478,11 @@ pub fn derive_scheduling(
 			WaitingState::Settle { request_id, .. } => SchedulingContract::CardWriter {
 				request_id: *request_id,
 			},
+			WaitingState::CompletionReview { review_id, .. } => {
+				SchedulingContract::Activation(ActivationTrigger::CompletionReview {
+					review_id: *review_id,
+				})
+			}
 		},
 		_ => match &recovery.retry {
 			Some(retry) => SchedulingContract::Deadline { wake_at: retry.at },
@@ -508,7 +516,9 @@ pub fn derive_input_admission(
 		}
 		ExecutionLifecycle::Active => {}
 	}
-	if matches!(state, RunState::ToolCall(tool) if tool.finalizing) {
+	if matches!(state, RunState::ToolCall(tool) if tool.finalizing)
+		|| matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::CompletionReview { .. }))
+	{
 		return InputAdmission::Refuse(InputRefusal::Finalizing);
 	}
 	if !ledger_ready && leased {
@@ -694,6 +704,7 @@ pub fn derive_handoff_readiness(
 				WaitingState::Operation { .. }
 					| WaitingState::Reconciliation { .. }
 					| WaitingState::Approval { .. }
+					| WaitingState::CompletionReview { .. }
 			)
 	) {
 		return HandoffReadiness::Blocked(HandoffBlock::UnsupportedWaitState);

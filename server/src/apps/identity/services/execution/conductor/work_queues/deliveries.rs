@@ -5,16 +5,65 @@ use crate::apps::workspaces::repositories::topology_history::filter_current_queu
 use aidash_domain::agent_result::{BlockCause, DeliveryUpdate, QueueNotice, UpdateStatus};
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::topology::work_queue::delivery::{
-	Counts, Decision, DecisionState, Delivery, Destination, Evidence, EvidenceStatus,
+	Counts, Decision, DecisionState, Delivery, DeliveryProducer, Destination, Evidence,
+	EvidenceStatus,
 };
+use aidash_domain::topology::work_queue::execution::{DownstreamStatus, RecipientStatus};
 
-pub(super) fn label(prog: &mut aidash_domain::topology::journal::ItemExecutionProgress) {
-	prog.held_outside.label_results(|recipient, requests| {
+fn producer_for_delivery(
+	exec: &ItemExecution,
+	prog: &aidash_domain::topology::journal::ItemExecutionProgress,
+	recipient: &str,
+) -> Option<DeliveryProducer> {
+	let pin = exec.pinned()?;
+	let participant = prog
+		.last_exit_participant
+		.as_ref()
+		.or(exec.last_exit_participant.as_ref())
+		.or_else(|| {
+			prog.history
+				.iter()
+				.rev()
+				.find(|e| e.operation == "pass" && e.to.as_deref() == Some(recipient))
+				.and_then(|e| e.from.as_ref())
+		})?;
+	let source = exec.output_sources.get(participant).cloned().or_else(|| {
+		exec.participants
+			.get(participant)
+			.and_then(ItemParticipant::source)
+	})?;
+	let binding = &pin.bindings.get(participant)?.agent;
+	if binding.is_latest() {
+		return None;
+	}
+	let attempt_id = aidash_domain::settlement::AttemptId::for_queue_item(pin.item_task_id);
+	let deliverable_id =
+		crate::apps::workspaces::repositories::lineage::outputs::item_result_id(pin.item_task_id);
+	Some(DeliveryProducer {
+		participant: participant.clone(),
+		task_id: source.task,
+		run_id: source.run,
+		attempt_id,
+		agent_binding: binding.clone(),
+		deliverable_id,
+	})
+}
+
+pub(super) fn label(
+	exec: &ItemExecution,
+	prog: &mut aidash_domain::topology::journal::ItemExecutionProgress,
+) {
+	let mut staged = std::mem::take(&mut prog.held_outside);
+	staged.label_results(|recipient, requests| {
 		let id = Uuid::new_v4();
-		prog.deliveries
-			.insert(id, Delivery::new(recipient.to_owned(), requests.cloned()));
+		let delivery = match producer_for_delivery(exec, prog, recipient) {
+			Some(producer) => Delivery::new(recipient.to_owned(), requests.cloned(), producer),
+			None => Delivery::legacy(recipient.to_owned(), requests.cloned()),
+		};
+		prog.deliveries.insert(id, delivery);
 		id
 	});
+	prog.held_outside = staged;
 }
 
 fn bind(runtime: &mut teams::Runtime, who: &str, only: Option<&[u64]>, destination: Destination) {
@@ -551,7 +600,7 @@ async fn legacy(
 						aidash_domain::ForbiddenReason::NotVisible,
 					));
 				}
-				let d = Delivery::new(who.to_owned(), legacy_requests(exec, who));
+				let d = Delivery::legacy(who.to_owned(), legacy_requests(exec, who));
 				return Ok(response(
 					id,
 					q,
@@ -670,6 +719,25 @@ pub(crate) async fn apply_decision(
 	input: &Value,
 ) -> Result<Value> {
 	let id = reference(input)?;
+	if state.stream.is_some() && state.state.evidence_cutover.is_none() {
+		let subnode = state
+			.stream
+			.as_ref()
+			.map(|s| s.subnode)
+			.unwrap_or_else(Uuid::nil);
+		state
+			.change_in(
+				&f.store,
+				&mut **access.tx,
+				super::JournalChange::EvidenceGatesRetired,
+				format!("evidence-gates-retired:{subnode}"),
+			)
+			.await?;
+		let names: Vec<String> = state.runtime.queues.keys().cloned().collect();
+		for name in names {
+			super::sync_queue(state, &name)?;
+		}
+	}
 	let (queue, item, d) = locate(&state.runtime, id).ok_or(Error::ForbiddenBecause(
 		aidash_domain::ForbiddenReason::NotVisible,
 	))?;
@@ -684,9 +752,13 @@ pub(crate) async fn apply_decision(
 	let required = q.executions[item]
 		.requirement(queue)
 		.filter(|r| r.recipients.contains(who));
-	let requires_proof =
-		required.is_some_and(|r| r.require_evidence) && updated.state() == DecisionState::Accepted;
-	if updated.waiting_for_evidence || requires_proof {
+	let retired = state.state.evidence_cutover.is_some();
+	let requires_proof = !retired
+		&& required.is_some_and(|r| r.require_evidence)
+		&& updated.state() == DecisionState::Accepted;
+	if retired {
+		updated.waiting_for_evidence = false;
+	} else if updated.waiting_for_evidence || requires_proof {
 		let status = match mapped {
 			Some(peer) => remote_evidence(access, peer, q, item, d).await?,
 			None => evidence(access, q, item, d).await?,
@@ -697,7 +769,8 @@ pub(crate) async fn apply_decision(
 	}
 	let blocked = required.is_some()
 		&& (updated.state() == DecisionState::Rejected
-			|| (requires_proof
+			|| (!retired
+				&& requires_proof
 				&& !updated.verified_at_acceptance
 				&& !updated.waiting_for_evidence));
 	updated.reported_block = blocked;
@@ -942,11 +1015,132 @@ pub(super) async fn recheck(
 	retire: &mut BTreeSet<Uuid>,
 	state: &mut Saved,
 ) -> Result<()> {
-	prelock_recheck_threads(&mut **access.tx, &state.runtime, &[]).await?;
+	let retired = state.state.evidence_cutover.is_some();
+	if !retired {
+		prelock_recheck_threads(&mut **access.tx, &state.runtime, &[]).await?;
+	}
+	let now = chrono::Utc::now();
 	let mut notices = BTreeMap::<Uuid, Vec<DeliveryUpdate>>::new();
 	let mut changes = Vec::new();
+	let mut wait_starts = Vec::new();
+	let mut wait_spends = Vec::new();
 	for (name, q) in &state.runtime.queues {
 		for (item, exec) in &q.executions {
+			if retired {
+				if exec.phase != ItemPhase::Completed || exec.acceptance_met(name) {
+					continue;
+				}
+				let Some(req) = exec.requirement(name) else {
+					continue;
+				};
+				let mut seat_status = BTreeMap::<String, RecipientStatus>::new();
+				for seat in &req.recipients {
+					let deliveries_for_seat: Vec<_> = exec
+						.deliveries
+						.iter()
+						.filter(|(_, d)| d.recipient == *seat && d.delivered())
+						.collect();
+					if deliveries_for_seat.is_empty() {
+						seat_status.insert(seat.clone(), RecipientStatus::Live);
+						continue;
+					}
+					let mut ended = false;
+					let mut hold_unresolvable = false;
+					for (did, d) in deliveries_for_seat {
+						if matches!(d.destination, Destination::Node { .. }) {
+							// Remote recipients run on another Node and cannot be
+							// probed via local `current_run`; keep them live until
+							// a remote decision arrives or the acceptance wait expires.
+							continue;
+						}
+						let Some(run_id) = current_run(&state.runtime, d) else {
+							ended = true;
+							break;
+						};
+						let run = RunInput::read_run(&mut **access.tx, run_id).await?;
+						if run.phase().is_terminal() {
+							ended = true;
+							break;
+						}
+						if d.state() == DecisionState::OnHold
+							&& !state.state.follow_ups.has_live_for_delivery(*did, now)
+						{
+							let unresolvable = d.producer.as_ref().is_none_or(|p| {
+								state
+									.state
+									.follow_ups
+									.is_budget_exhausted(p.attempt_id, now)
+							});
+							if unresolvable {
+								hold_unresolvable = true;
+							}
+						}
+					}
+					let status = if ended {
+						RecipientStatus::Ended
+					} else if hold_unresolvable {
+						RecipientStatus::HoldUnresolvable
+					} else {
+						RecipientStatus::Live
+					};
+					seat_status.insert(seat.clone(), status);
+				}
+				let downstream = exec.downstream_status(name, now, |seat| {
+					seat_status
+						.get(seat)
+						.copied()
+						.unwrap_or(RecipientStatus::Live)
+				});
+				match downstream {
+					DownstreamStatus::Satisfied | DownstreamStatus::Waiting { .. } => {}
+					DownstreamStatus::NeedsBudget => {
+						if state.stream.is_some() {
+							wait_starts.push((name.clone(), item.clone()));
+						}
+					}
+					DownstreamStatus::ReferConductor => {
+						if state.stream.is_some() && exec.acceptance_wait.is_some() {
+							wait_spends.push((name.clone(), item.clone()));
+						}
+						for (id, d) in &exec.deliveries {
+							if !d.delivered()
+								|| !req.recipients.contains(&d.recipient)
+								|| d.reported_block || d.state() == DecisionState::Accepted
+							{
+								continue;
+							}
+							let reason = match seat_status.get(&d.recipient).copied() {
+								Some(RecipientStatus::Ended) => BlockCause::RecipientEnded,
+								Some(RecipientStatus::HoldUnresolvable) => {
+									BlockCause::DeliveryHoldUnresolvable
+								}
+								_ => BlockCause::AcceptanceWaitExpired,
+							};
+							let mut changed = d.clone();
+							changed.waiting_for_evidence = false;
+							changed.reported_block = true;
+							let mut targets = BTreeSet::new();
+							targets.extend(state.runtime.conductor);
+							targets.extend(submitter(&state.runtime, name, item));
+							for target in targets {
+								notices
+									.entry(target)
+									.or_default()
+									.push(DeliveryUpdate::Blocked {
+										queue: name.to_string(),
+										wave: q.state.items[item].wave.clone(),
+										item_id: item.to_string(),
+										recipient: d.recipient.clone(),
+										plan_change_required: true,
+										reason,
+									});
+							}
+							changes.push((name.clone(), item.clone(), *id, changed));
+						}
+					}
+				}
+				continue;
+			}
 			if !exec.needs_follow_up(name) {
 				continue;
 			}
@@ -1031,6 +1225,37 @@ pub(super) async fn recheck(
 				changes.push((name.clone(), item.clone(), *id, changed));
 			}
 		}
+	}
+	for (name, item) in wait_starts {
+		let deadline = now + aidash_domain::BoundedWaitSeconds::TEAM_CEILING.duration();
+		let _ = state
+			.change_in(
+				&f.store,
+				&mut **access.tx,
+				super::JournalChange::AcceptanceWaitStarted {
+					queue: name.clone(),
+					item: item.clone(),
+					deadline,
+					budget: 1,
+				},
+				format!("acceptance-wait-start:{name}:{item}"),
+			)
+			.await?;
+		super::sync_queue(state, &name)?;
+	}
+	for (name, item) in wait_spends {
+		let _ = state
+			.change_in(
+				&f.store,
+				&mut **access.tx,
+				super::JournalChange::AcceptanceWaitSpent {
+					queue: name.clone(),
+					item: item.clone(),
+				},
+				format!("acceptance-wait-spent:{name}:{item}"),
+			)
+			.await?;
+		super::sync_queue(state, &name)?;
 	}
 	for (name, item, id, d) in changes {
 		state
@@ -1175,7 +1400,7 @@ mod tests {
 			});
 		}
 		let status = |item: &ItemExecution| {
-			Delivery::new("collector".into(), legacy_requests(item, "collector"))
+			Delivery::legacy("collector".into(), legacy_requests(item, "collector"))
 				.evidence(&item.history)
 				.status
 		};
@@ -1208,7 +1433,7 @@ mod tests {
 		let delivery_id = Uuid::new_v4();
 		let mut exec = ItemExecution::new("p1", BTreeSet::from(["worker".into()]));
 		exec.phase = ItemPhase::Completed;
-		let mut delivery = Delivery::new("remote_collector".into(), None);
+		let mut delivery = Delivery::legacy("remote_collector".into(), None);
 		delivery.destination = Destination::Node {
 			key: "node-key-1".into(),
 			task: None,

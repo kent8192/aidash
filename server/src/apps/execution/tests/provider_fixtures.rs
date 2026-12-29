@@ -1,11 +1,11 @@
 //! Native HTTP provider fixtures shared by adapter and execution regressions.
+#[allow(unused_imports)]
+pub(crate) use aidash_server_test_support::upstream as upstream_fixtures;
 use async_trait::async_trait;
 use reinhardt::di::{DiError, DiResult, Injectable};
 use reinhardt::http::ViewResult;
 use reinhardt::test::fixtures::injection_context;
 use reinhardt::test::fixtures::server::TestServerGuard;
-#[path = "support/upstream.rs"]
-pub(crate) mod upstream_fixtures;
 use reinhardt::{InjectionContext, Json, Response, ServerRouter, StatusCode, post};
 use rstest::fixture;
 use serde_json::{Value, json};

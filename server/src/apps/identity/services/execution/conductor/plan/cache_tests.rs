@@ -14,6 +14,9 @@ use crate::cache::{
 	JournalCache, LatestJournalPointer, SUBNODE_JOURNAL_FORMAT_VERSION, binding_snapshot_key,
 	journal_latest_key, journal_versioned_key,
 };
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
+use crate::database::test_root;
 use aidash_application::ports::authorization::guard::UseRecheckScope;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::registry::bindings::BindingSnapshot;
@@ -265,14 +268,18 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 	auth.replace("acme", 0, full_bundle, "fixture")
 		.await
 		.unwrap();
-	let alice_cred = auth
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap();
-	let bob_cred = auth
-		.issue_credential("acme", "bob", 3600, "fixture")
-		.await
-		.unwrap();
+	let alice_cred = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
+	let bob_cred = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "bob", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let alice = SubjectIdentity {
 		http_session: None,
 		tenant: "acme".into(),
@@ -477,9 +484,9 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 							completion_criteria: "Done A".into(),
 							required_byproducts: vec![],
 							approvals: vec![],
-							duty_observation: None,
 							topology: Some(queue_topology_doc()),
 							dependencies: vec![],
+							fold_verification: None,
 						},
 						execution: Execution::Running,
 						stop_reason: None,
@@ -499,9 +506,9 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 							completion_criteria: "Done B".into(),
 							required_byproducts: vec![],
 							approvals: vec![],
-							duty_observation: None,
 							topology: Some(simple_topology_doc()),
 							dependencies: vec![],
+							fold_verification: None,
 						},
 						execution: Execution::Running,
 						stop_reason: None,
@@ -1847,7 +1854,10 @@ async fn task_plan_reads_open_interventions_even_on_a_warm_journal(
 			.iter()
 			.all(|m| m["intervention"].is_null())
 	);
-	let mut run = fx.store.run(&fx.scope, id).await.unwrap();
+	let mut run =
+		crate::database::test_root(async |outside| fx.store.run(outside, &fx.scope, id).await)
+			.await
+			.unwrap();
 	if allowance {
 		run.state = aidash_domain::RunState::Waiting(Box::new(
 			aidash_domain::WaitingState::ExternalAgentAllowance {

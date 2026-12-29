@@ -280,6 +280,8 @@ pub struct AdoptedVerdictRef {
 	attempt_id: AttemptId,
 	goal_revision: u64,
 	evidence_fingerprint: EvidenceFingerprint,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	same_family_judge: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -289,18 +291,21 @@ struct AdoptedVerdictRefWire {
 	attempt_id: AttemptId,
 	goal_revision: u64,
 	evidence_fingerprint: EvidenceFingerprint,
+	#[serde(default)]
+	same_family_judge: bool,
 }
 
 impl TryFrom<AdoptedVerdictRefWire> for AdoptedVerdictRef {
 	type Error = Error;
 
 	fn try_from(wire: AdoptedVerdictRefWire) -> Result<Self> {
-		Self::new(
+		Ok(Self::new(
 			wire.verdict_id,
 			wire.attempt_id,
 			wire.goal_revision,
 			wire.evidence_fingerprint,
-		)
+		)?
+		.with_same_family_judge(wire.same_family_judge))
 	}
 }
 
@@ -321,7 +326,17 @@ impl AdoptedVerdictRef {
 			attempt_id,
 			goal_revision,
 			evidence_fingerprint,
+			same_family_judge: false,
 		})
+	}
+
+	pub fn with_same_family_judge(mut self, same_family_judge: bool) -> Self {
+		self.same_family_judge = same_family_judge;
+		self
+	}
+
+	pub fn same_family_judge(&self) -> bool {
+		self.same_family_judge
 	}
 
 	pub fn verdict_id(&self) -> Uuid {

@@ -1,12 +1,14 @@
 import importlib.util
 import json
 import os
-import sys
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 import urllib.request
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 SPEC = importlib.util.spec_from_file_location(
     "evaluate_capability_exposure", Path(__file__).with_name("evaluate-capability-exposure.py")
@@ -95,8 +97,8 @@ max_steps = 7
             self.assertEqual(len(answered), 2)
             self.assertEqual(answered[0], {"answer": exposure.NO_HUMAN})
             variants = report["cases"][0]["variants"]
-            self.assertEqual(variants["legacy"]["phase"], "COMPLETED")
-            self.assertIsNone(variants["legacy"]["error"])
+            self.assertEqual(variants["default"]["phase"], "COMPLETED")
+            self.assertIsNone(variants["default"]["error"])
             self.assertEqual(variants["deferred"]["error"], "could_not")
 
 

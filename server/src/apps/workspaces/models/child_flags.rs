@@ -106,3 +106,27 @@ pub(crate) fn unstarted_open() -> SimpleExpr {
 pub(crate) fn open_or_claimed() -> SimpleExpr {
 	Expr::col((Alias::new("tasks"), Alias::new("status"))).is_in(["OPEN", "CLAIMED"])
 }
+
+/// A Script tool or an app started the Task. Its caller waits for it, or its
+/// result arrives as an event, so it is no open work of its parent (#1657 d20).
+pub(crate) fn script_made() -> SimpleExpr {
+	let agent = Query::select()
+		.expr(Expr::value(1_i64))
+		.from(Alias::new("script_tool_agent_calls"))
+		.and_where(
+			Expr::col((Alias::new("script_tool_agent_calls"), Alias::new("task_id")))
+				.equals(this_task()),
+		)
+		.to_owned();
+	let invocations = Alias::new("script_tool_invocations");
+	let command = Query::select()
+		.expr(Expr::value(1_i64))
+		.from(invocations.clone())
+		.and_where(Expr::col((invocations.clone(), Alias::new("task_id"))).equals(this_task()))
+		.and_where(
+			Expr::col((invocations, Alias::new("caller_kind")))
+				.ne(crate::apps::registry::repositories::script_tools::AGENT_CALLER),
+		)
+		.to_owned();
+	Expr::exists(agent).or(Expr::exists(command))
+}

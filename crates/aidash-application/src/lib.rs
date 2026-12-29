@@ -1,5 +1,6 @@
 //! Authorized use cases and the external capabilities they require.
 pub mod accounts;
+pub mod apps;
 pub mod authorization;
 pub mod browser;
 pub mod catalog;
@@ -25,7 +26,7 @@ pub mod nodes;
 pub mod oauth_connections;
 pub mod org_chart;
 pub mod outside_tx;
-pub use outside_tx::OutsideTx;
+pub use outside_tx::{Held, OutsideTx};
 pub mod task_group;
 pub use task_group::{TaskGroup, spawn_isolated};
 pub mod plan_connections;
@@ -43,6 +44,7 @@ pub mod research;
 pub mod route_refusal;
 pub mod safety_stop;
 pub mod scratch;
+pub mod script_tools;
 pub mod settlement_mappers;
 pub mod site_signins;
 pub mod subnode_journal;
@@ -88,6 +90,7 @@ impl From<aidash_domain::Error> for Error {
 	fn from(error: aidash_domain::Error) -> Self {
 		match error {
 			aidash_domain::Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
+			aidash_domain::Error::ExposureRetired(reason) => Self::ExposureRetired(reason),
 			aidash_domain::Error::ToolRefused(refusal) => Self::ToolRefused(refusal),
 			error => Self::Domain(error),
 		}
@@ -323,6 +326,9 @@ pub enum Error {
 	/// A stored Binding snapshot pins a retired Projection Version or Harness Contract.
 	#[error("PROJECTION_RETIRED: {0}")]
 	ProjectionRetired(String),
+	/// A stored Agent definition or Binding snapshot pins a retired or omitted Exposure policy.
+	#[error("EXPOSURE_RETIRED: {0}")]
+	ExposureRetired(String),
 	#[error("atomic transaction visibility pending; retry after recovery")]
 	TransactionPending,
 	/// An Atomic Transaction committed while the work was in progress: it
@@ -423,6 +429,7 @@ impl Error {
 				| aidash_domain::Error::ToolRefused(_) => true,
 				aidash_domain::Error::ScratchSettings(_)
 				| aidash_domain::Error::Conflict(_)
+				| aidash_domain::Error::ExposureRetired(_)
 				| aidash_domain::Error::UnsupportedState(_) => false,
 			},
 			Self::InvalidDocument(_)
@@ -473,6 +480,7 @@ impl Error {
 			| Self::BrokerRequestBodyTooLarge
 			| Self::ProviderInputTooLarge { .. }
 			| Self::ProjectionRetired(_)
+			| Self::ExposureRetired(_)
 			| Self::TransactionPending
 			| Self::VisibilityChanged
 			| Self::PolicyBusy { .. }
@@ -599,6 +607,12 @@ impl Error {
 		matches!(self, Self::Port(source) if source.is::<recovery::ProviderAdmissionWait>()
 			|| source.is::<ports::execution::media::RemoteAttachmentChanged>()
 			|| source.is::<ports::cache::PrefixViolation>())
+	}
+
+	/// The provider answered a sent request with a failure that opened or joined
+	/// a shared outage, so a later attempt may ask again. Its cost stays unknown.
+	pub fn provider_outage(&self) -> bool {
+		matches!(self, Self::Port(source) if source.is::<recovery::DependencyWait>())
 	}
 
 	/// The provider's refusal to take the request now (#1403).

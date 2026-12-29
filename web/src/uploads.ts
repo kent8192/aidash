@@ -91,6 +91,15 @@ class SessionRequest implements HttpRequest {
       body,
       signal: this.controller.signal,
     });
+    // tus-js-client falls back to POST on a failed HEAD. Only a missing
+    // upload warrants a new transfer. Retry transport failures on this URL.
+    if (
+      this.method === "HEAD" &&
+      !response.ok &&
+      response.status !== 404 &&
+      response.status !== 410
+    )
+      throw new ApiError("Cannot resume upload", response.status, true);
     const text =
       this.method === "HEAD" ? "" : await response.text().catch(() => "");
     return new SessionResponse(response, text);
@@ -176,18 +185,25 @@ export async function uploadFile(
   file: File,
   onProgress?: UploadProgress,
 ): Promise<string> {
-  const id = await sendFile(file, onProgress);
+  const upload = await sendFile(file, onProgress);
+  const id = uploadId(upload.url);
   await whenAssembled(id, file.size);
+  // tus considers a full HEAD offset successful even while the server is
+  // assembling. Keep the resume URL through that wait and forget only this URL.
+  for (const previous of await upload.findPreviousUploads()) {
+    if (previous.uploadUrl === upload.url)
+      await upload.options.urlStorage?.removeUpload(previous.urlStorageKey);
+  }
   return id;
 }
 
-/** Sends every byte of `file` (tus 1.0) and resolves with its upload id. */
+/** Sends every byte of `file` (tus 1.0) and returns the transfer for assembly. */
 async function sendFile(
   file: File,
   onProgress?: UploadProgress,
-): Promise<string> {
+): Promise<Upload> {
   const digest = await hashUpload(file);
-  return new Promise<string>((resolve, reject) => {
+  return new Promise<Upload>((resolve, reject) => {
     const upload = new Upload(file, {
       endpoint: new URL("/api/uploads", window.location.origin).toString(),
       chunkSize: PART_BYTES,
@@ -197,13 +213,17 @@ async function sendFile(
       fingerprint: async () =>
         `aidash-upload:${dashboardContext() ?? ""}:${digest}:${file.size}:${file.name}`,
       storeFingerprintForResuming: true,
-      removeFingerprintOnSuccess: true,
+      removeFingerprintOnSuccess: false,
       httpStack: new SessionStack(),
       // A refused rate (429) clears with time, so it is retried like a
       // dropped connection; other client errors are not.
       onShouldRetry: (error) => {
         const response = error.originalResponse;
-        const status = response?.getStatus() ?? 0;
+        const status =
+          response?.getStatus() ??
+          (error.causingError instanceof ApiError
+            ? error.causingError.status
+            : 0);
         if (status === 409) {
           return (
             PASSING_CONFLICT.test(response?.getBody() ?? "") ||
@@ -216,13 +236,7 @@ async function sendFile(
       },
       onProgress: onProgress ?? null,
       onError: reject,
-      onSuccess: () => {
-        try {
-          resolve(uploadId(upload.url));
-        } catch (error) {
-          reject(error);
-        }
-      },
+      onSuccess: () => resolve(upload),
     });
     upload.findPreviousUploads().then((previous) => {
       if (previous.length) upload.resumeFromPreviousUpload(previous[0]);

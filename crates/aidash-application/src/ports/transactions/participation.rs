@@ -48,10 +48,15 @@ pub trait ParticipantRepository: Send + Sync {
 		None
 	}
 	/// Open a native SERIALIZABLE transaction with physical connection affinity.
-	async fn begin(&self) -> Result<Box<dyn ParticipantScope>>;
+	/// The scope keeps `outside` until it ends or drops.
+	async fn begin<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+	) -> Result<Box<dyn ParticipantScope + 'o>>;
 	/// Retain current authority locks inside a closure-scoped transaction.
 	async fn with_admission(
 		&self,
+		outside: &mut crate::OutsideTx,
 		caller: &str,
 		share: &Share,
 		work: Box<
@@ -59,7 +64,8 @@ pub trait ParticipantRepository: Send + Sync {
 				+ Send,
 		>,
 	) -> Result<Option<LocalStatus>>;
-	async fn pending(&self) -> Result<Box<dyn PendingParticipants>>;
+	async fn pending(&self, outside: &mut crate::OutsideTx)
+	-> Result<Box<dyn PendingParticipants>>;
 	async fn fault(&self, id: Uuid, point: &str) -> Result<()>;
 	fn wake(&self);
 }

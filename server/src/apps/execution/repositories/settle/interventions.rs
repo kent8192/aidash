@@ -3,8 +3,11 @@
 //! also the receipt and remains discoverable for a successor Conductor.
 use super::super::interventions;
 use super::{CardHead, Store, TenancyScope, native};
+use crate::apps::execution::models::CardInterventionRequest;
+use crate::authorization::execution::conductor::work_queues;
 use crate::{Error, Result};
 use aidash_domain::agent_result::{NoticeText, TeamNotice};
+use reinhardt::db::orm::Model;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
@@ -29,27 +32,18 @@ pub(super) fn recipient_run(
 		.to_owned()
 }
 
-pub(super) async fn turn(
+pub(crate) async fn turn(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
-	outside: Option<&mut aidash_application::OutsideTx>,
 	scope: &TenancyScope,
 	card: Uuid,
-) -> Result<()> {
-	match outside {
-		Some(outside) => {
-			store
-				.pool
-				.scoped_with(outside, scope, async |tx| {
-					turn_in(store, tx, scope, card).await
-				})
-				.await
-		}
-		None => {
-			let mut tx = store.pool.begin(scope).await?;
-			turn_in(store, &mut tx, scope, card).await?;
-			tx.commit().await
-		}
-	}
+) -> Result<bool> {
+	store
+		.pool
+		.scoped_with(outside, scope, async |tx| {
+			turn_in(store, tx, scope, card).await
+		})
+		.await
 }
 
 async fn turn_in(
@@ -57,7 +51,7 @@ async fn turn_in(
 	tx: &mut native::Transaction,
 	scope: &TenancyScope,
 	card: Uuid,
-) -> Result<()> {
+) -> Result<bool> {
 	let Some(tenant) = scope.tenant_name() else {
 		return Err(Error::Internal(
 			"a settling Card has no Tenant scope".into(),
@@ -84,6 +78,44 @@ async fn turn_in(
 		)
 		.await?
 		.unwrap_or(false);
+	if open && store.journal_outer_edges_enabled() {
+		// Read candidate rows without locking `card_intervention_requests` so
+		// `sync_card_interventions_in_tx` acquires `TaskExecutions` (1720) and
+		// `SubnodeJournalEvents` (1790) strictly before `CardInterventionRequests` (1820).
+		let candidates = CardInterventionRequest::objects()
+			.filter(CardInterventionRequest::field_card_id().eq(Some(card)))
+			.filter(CardInterventionRequest::field_obsolete().eq(false))
+			.all_with_executor(&mut **tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?;
+		if !candidates.is_empty() {
+			let run_ids: Vec<_> = candidates.iter().map(|row| row.run_id).collect();
+			let open_summaries = interventions::summaries(&mut **tx, &run_ids).await?;
+			let mut transitions = Vec::with_capacity(candidates.len());
+			for row in candidates {
+				let intervention_id = row.intervention_id;
+				let kind = open_summaries
+					.get(&row.run_id)
+					.filter(|s| s.intervention_id == intervention_id)
+					.map(|s| s.kind);
+				let reason = match kind {
+					Some(k) => format!("Intervention {intervention_id} ({k:?})"),
+					None => format!("Intervention {intervention_id} ({})", row.change_kind),
+				};
+				transitions.push(work_queues::CardInterventionTransition {
+					run_id: row.run_id,
+					intervention_id,
+					generation: row.generation,
+					kind,
+					change_kind: row.change_kind,
+					reason,
+				});
+			}
+			transitions.sort_by_key(|tr| (tr.run_id, tr.generation, tr.change_kind != "open"));
+			work_queues::sync_card_interventions_in_tx(store, &mut **tx, card, &transitions)
+				.await?;
+		}
+	}
 	let rows = crate::database::lock_order::query_all(
 		&mut **tx,
 		crate::database::lock_order::LockResource::CardInterventionRequests,
@@ -114,7 +146,7 @@ async fn turn_in(
 	)
 	.await?;
 	if rows.is_empty() {
-		return Ok(());
+		return Ok(false);
 	}
 	let mut obsolete = Vec::new();
 	let mut latest = BTreeMap::new();
@@ -154,6 +186,7 @@ async fn turn_in(
 	let current = interventions::summaries(&mut **tx, &ids).await?;
 	let mut batch = Vec::new();
 	let mut receipts = Vec::new();
+	let mut rerouted = false;
 	for (run, ((_, terminal), id, intervention, delivered)) in latest {
 		if terminal || (delivered.is_some() && delivered == recipient) {
 			continue;
@@ -178,6 +211,7 @@ async fn turn_in(
 			)
 			.execute(&mut **tx)
 			.await?;
+			rerouted = true;
 			continue;
 		}
 		if !child || recipient == Some(run) {
@@ -189,6 +223,7 @@ async fn turn_in(
 			receipts.push(id);
 		}
 	}
+	let progressed = !obsolete.is_empty() || !receipts.is_empty() || rerouted;
 	if !obsolete.is_empty() {
 		native::query(
 			&Query::update()
@@ -233,10 +268,8 @@ async fn turn_in(
 			TeamNotice::InterventionsOpen.into(),
 			NoticeText::records(serde_json::to_string(&batch)?),
 		];
-		crate::authorization::execution::conductor::work_queues::deliver_notice_in(
-			store, &mut **tx, recipient, &content, key, None, None,
-		)
-		.await?;
+		work_queues::deliver_notice_in(store, &mut **tx, recipient, &content, key, None, None)
+			.await?;
 	}
-	Ok(())
+	Ok(progressed)
 }

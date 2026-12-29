@@ -113,7 +113,7 @@ pub struct ReconcilePage {
 }
 
 pub struct Approval {
-	pub state: String,
+	pub state: aidash_domain::capabilities::approvals::ApprovalState,
 	pub expires_at: Option<DateTime<Utc>>,
 }
 
@@ -177,6 +177,7 @@ pub trait DiscoveryScope: Send {
 			"placement ordering unavailable".into(),
 		))
 	}
+	async fn completion_review_decided(&mut self, id: Uuid) -> Result<bool>;
 	async fn human_answered(&mut self, id: Uuid) -> Result<bool>;
 	/// See [`SchedulingScope::input_after`].
 	async fn input_after(
@@ -266,6 +267,7 @@ pub trait SchedulingScope: Send {
 	/// while re-checking eligibility and `revision`. Returns `Ok(None)` when the
 	/// row is busy, changed, or no longer eligible.
 	async fn lock_candidate(&mut self, candidate: &RawRun) -> Result<Option<RawRun>>;
+	async fn completion_review_decided(&mut self, id: Uuid) -> Result<bool>;
 	async fn human_answered(&mut self, id: Uuid) -> Result<bool>;
 	/// Whether the Run accepted an input after sequence `seq`.
 	async fn input_after(
@@ -364,6 +366,14 @@ pub trait ClaimScope: SchedulingScope {
 	async fn settle(&mut self, id: Uuid, reason: &str) -> Result<()>;
 	async fn record_claim(&mut self, id: Uuid, run: &Run, token: Uuid, seconds: i32) -> Result<()>;
 	async fn defer(&mut self, id: Uuid, due: Option<DateTime<Utc>>) -> Result<()>;
+	async fn defer_with_reason(
+		&mut self,
+		id: Uuid,
+		due: Option<DateTime<Utc>>,
+		_reason: aidash_domain::activation::DeferReason,
+	) -> Result<()> {
+		self.defer(id, due).await
+	}
 }
 
 #[async_trait]
@@ -387,7 +397,7 @@ pub trait ActivationRepository: Send + Sync {
 	fn publication_pool_size(&self) -> usize;
 	fn node_id(&self) -> &str;
 	fn lease_seconds(&self) -> i32;
-	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>>;
+	async fn visibility(&self, outside: &mut crate::OutsideTx) -> Result<Box<dyn VisibilityScope>>;
 	async fn claim_envelope(
 		&self,
 		outside: &mut OutsideTx,

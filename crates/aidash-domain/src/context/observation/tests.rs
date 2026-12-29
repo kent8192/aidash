@@ -15,6 +15,7 @@ fn snapshot(rows: usize) -> ThreadSnapshot {
 			node: "brave-otter-k3m9q2xa".parse().unwrap(),
 			title: "\0".repeat(256),
 			created_by: "subject".into(),
+			completion_review: None,
 			revision: 1,
 			created_at: now,
 		},

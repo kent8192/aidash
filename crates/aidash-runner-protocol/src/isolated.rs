@@ -179,6 +179,9 @@ type Options = serde_json::Map<String, serde_json::Value>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DocumentOperation {
+	/// ADR 0271. A disposable, networkless Fold check. Only the staged
+	/// original supplies the policy and files, never the job's arguments.
+	VerifyFold {},
 	Extract {
 		mode: ExtractMode,
 	},

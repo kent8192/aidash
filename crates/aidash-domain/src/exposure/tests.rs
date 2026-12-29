@@ -325,10 +325,7 @@ fn search_scores_orders_and_pages() {
 	let item = &found["results"][0];
 	assert_eq!(item["kind"], "tool");
 	assert_eq!(item["loaded"], false);
-	assert_eq!(
-		item["digest"],
-		capability(&catalog, "weather_lookup").digest
-	);
+	assert!(item.get("digest").is_none());
 	let mandatory = search(&catalog, &state, "thread_read", None).unwrap();
 	assert_eq!(mandatory["results"][0]["loaded"], true);
 
@@ -362,27 +359,35 @@ fn load_rejects_unknown_and_changed_capabilities_and_loads_without_byte_caps() {
 	let catalog = run.catalog();
 	let state = ExposureState::default();
 	assert_eq!(
-		load(&catalog, &state, "missing", "sha256:x", 1),
+		load(&catalog, &state, "missing", Some("sha256:x"), 1),
 		Err(Error::ToolRefused(
 			KnowledgeRefusal::CapabilityUnknown.boxed()
 		))
 	);
 	assert_eq!(
-		load(&catalog, &state, "first", "sha256:stale", 1),
+		load(&catalog, &state, "missing", None, 1),
+		Err(Error::ToolRefused(
+			KnowledgeRefusal::CapabilityUnknown.boxed()
+		))
+	);
+	assert_eq!(
+		load(&catalog, &state, "first", Some("sha256:stale"), 1),
 		Err(Error::ToolRefused(
 			KnowledgeRefusal::CapabilityChanged.boxed()
 		))
 	);
-	let digest = capability(&catalog, "first").digest.clone();
-	let loaded = load(&catalog, &state, "first", &digest, 3).unwrap();
+	// Omitting digest resolves against the catalog entry by alias alone;
+	// supplying the matching digest also succeeds and hides digest in results.
+	let loaded = load(&catalog, &state, "first", None, 3).unwrap();
 	assert_eq!(loaded["status"], "loaded");
 	assert_eq!(loaded["alias"], "first");
+	assert!(loaded.get("digest").is_none());
 	assert_eq!(loaded["exposure_update"]["load"]["step"], 3);
 	let state = applied(&state, &loaded);
 	assert!(select(&catalog, &state).tools.contains("first"));
 
 	let second = capability(&catalog, "second");
-	let loaded_second = load(&catalog, &state, "second", &second.digest, 4).unwrap();
+	let loaded_second = load(&catalog, &state, "second", Some(&second.digest), 4).unwrap();
 	assert_eq!(loaded_second["status"], "loaded");
 	let state = applied(&state, &loaded_second);
 	let selection = select(&catalog, &state);
@@ -399,24 +404,25 @@ fn already_exposed_capabilities_return_identity_without_body_or_update() {
 	let catalog = run.catalog();
 	let state = ExposureState::default();
 	let required = capability(&catalog, "thread_read");
-	let output = load(&catalog, &state, "thread_read", &required.digest, 1).unwrap();
+	let output = load(&catalog, &state, "thread_read", Some(&required.digest), 1).unwrap();
 	assert_eq!(
 		output,
-		json!({"status":"already_loaded","identity":required.identity,"digest":required.digest})
+		json!({"status":"already_loaded","identity":required.identity})
 	);
 	let skill = catalog
 		.iter()
 		.find(|c| c.kind == CapabilityKind::Skill)
 		.unwrap();
-	let loaded = load(&catalog, &state, &skill.alias, &skill.digest, 1).unwrap();
+	let loaded = load(&catalog, &state, &skill.alias, None, 1).unwrap();
 	assert_eq!(loaded["status"], "loaded");
+	assert!(loaded.get("digest").is_none());
 	assert!(!loaded.to_string().contains("SECRET BODY TEXT"));
 	let state = applied(&state, &loaded);
 	assert_eq!(
 		select(&catalog, &state).skills,
 		std::slice::from_ref(&skill.alias)
 	);
-	let again = load(&catalog, &state, &skill.alias, &skill.digest, 2).unwrap();
+	let again = load(&catalog, &state, &skill.alias, None, 2).unwrap();
 	assert_eq!(again["status"], "already_loaded");
 	assert!(again.get("exposure_update").is_none());
 	assert!(!again.to_string().contains("SECRET BODY TEXT"));
@@ -438,7 +444,7 @@ fn eager_capabilities_are_exposed_and_evict_loaded_drops_only_dynamic_loads_fifo
 	state.advance(&catalog);
 	for (step, alias) in [(1, "first"), (2, "second"), (3, "third")] {
 		let digest = capability(&catalog, alias).digest.clone();
-		let output = load(&catalog, &state, alias, &digest, step).unwrap();
+		let output = load(&catalog, &state, alias, Some(&digest), step).unwrap();
 		state = applied(&state, &output);
 	}
 	assert_eq!(state.loaded.len(), 3);
@@ -464,7 +470,7 @@ fn eager_capabilities_are_exposed_and_evict_loaded_drops_only_dynamic_loads_fifo
 		..Default::default()
 	};
 	let digest = capability(&catalog, "first").digest.clone();
-	let output = load(&catalog, &rebuild_state, "first", &digest, 1).unwrap();
+	let output = load(&catalog, &rebuild_state, "first", Some(&digest), 1).unwrap();
 	rebuild_state = applied(&rebuild_state, &output);
 	assert_eq!(rebuild_state.head_generation, 0);
 	assert_eq!(rebuild_state.evict_loaded(1), 1);
@@ -520,14 +526,7 @@ fn lifecycle_companions_fold_into_their_parent() {
 	);
 	let state = applied(
 		&ExposureState::default(),
-		&load(
-			&catalog,
-			&ExposureState::default(),
-			"shell",
-			&shell.digest,
-			1,
-		)
-		.unwrap(),
+		&load(&catalog, &ExposureState::default(), "shell", None, 1).unwrap(),
 	);
 	let tools = select(&catalog, &state).tools;
 	for alias in ["shell", "shell_poll", "shell_cancel"] {
@@ -558,7 +557,10 @@ fn shared_lifecycle_companions_are_counted_once() {
 	let mut state = ExposureState::default();
 	for alias in ["code_interpreter", "another_python"] {
 		let digest = capability(&catalog, alias).digest.clone();
-		state = applied(&state, &load(&catalog, &state, alias, &digest, 1).unwrap());
+		state = applied(
+			&state,
+			&load(&catalog, &state, alias, Some(&digest), 1).unwrap(),
+		);
 	}
 	// Act
 	let selection = select(&catalog, &state);
@@ -670,9 +672,10 @@ fn skill_aliases_are_deterministic_unique_and_valid() {
 		))
 	);
 	assert_eq!(registry.detail["files"][0]["size"], 5);
+	assert!(registry.detail["files"][0].get("digest").is_none());
 	assert!(resident_block(registry, "BODY").starts_with(&format!(
-		"\nSkill {} ({NODE}/Data.Tool@1.0.0; digest {}; origin registry):\nBODY\n",
-		registry.alias, registry.digest
+		"\nSkill {} ({NODE}/Data.Tool@1.0.0; origin registry):\nBODY\n",
+		registry.alias
 	)));
 
 	// A tool aliased like a Skill is a conflict, never a silent shadow.
@@ -724,7 +727,7 @@ fn staged_updates_leave_the_current_request_unchanged_until_activation() {
 	let catalog = run.catalog();
 	let mut state = ExposureState::default();
 	let lookup = capability(&catalog, "lookup");
-	let output = load(&catalog, &state, "lookup", &lookup.digest, 1).unwrap();
+	let output = load(&catalog, &state, "lookup", Some(&lookup.digest), 1).unwrap();
 	// Act
 	state.stage(serde_json::from_value(output["exposure_update"].clone()).unwrap());
 	// Assert: the response's own request never gains the loaded tool.
@@ -736,7 +739,7 @@ fn staged_updates_leave_the_current_request_unchanged_until_activation() {
 			.contains("lookup")
 	);
 	assert_eq!(
-		load(&catalog, &state.effective(), "lookup", &lookup.digest, 1).unwrap()["status"],
+		load(&catalog, &state.effective(), "lookup", None, 1).unwrap()["status"],
 		"already_loaded"
 	);
 	let encoded: ExposureState =
@@ -776,10 +779,8 @@ fn renamed_skill_asset_read_stays_mandatory_and_is_named_in_skill_guidance() {
 	assert!(capability(&catalog, "read_asset").mandatory);
 	assert!(selection.tools.contains("read_asset"));
 	assert!(body.starts_with("Follow the notes.\n\n"));
-	assert!(body.contains(&format!(
-		"through read_asset with alias {} and digest {}",
-		skill.alias, skill.digest
-	)));
+	assert!(body.contains(&format!("through read_asset with alias {}", skill.alias)));
+	assert!(!body.contains(&skill.digest));
 	assert!(body.ends_with("\n- notes.md\n"));
 	assert!(!body.contains("skill_read"));
 	assert_eq!(
@@ -825,6 +826,7 @@ fn describe_returns_detail_and_measured_bytes_without_budget() {
 		described["detail"],
 		serde_json::to_value(&run.specs["lookup"]).unwrap()
 	);
+	assert!(described.get("digest").is_none());
 	assert_eq!(described["bytes"], lookup.definition_bytes);
 	assert!(described.get("budget").is_none());
 	assert_eq!(described["identity"]["registry"]["id"], "lookup");

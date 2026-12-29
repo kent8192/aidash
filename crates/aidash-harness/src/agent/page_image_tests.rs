@@ -139,7 +139,11 @@ impl HarnessBackend {
 }
 
 /// One step of the Run from its own task root.
-async fn advance(backend: &HarnessBackend, run: &mut Run, token: Uuid) -> Result<()> {
+pub(super) async fn advance(
+	backend: &dyn ExecutionEnvironment,
+	run: &mut Run,
+	token: Uuid,
+) -> Result<()> {
 	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 		|_| {},
 		async |outside| {
@@ -153,7 +157,7 @@ async fn advance(backend: &HarnessBackend, run: &mut Run, token: Uuid) -> Result
 
 #[async_trait]
 impl BindingResolver for HarnessBackend {
-	async fn tools(&self, _: &Run) -> Result<Tools> {
+	async fn tools(&self, _outside: &mut aidash_application::OutsideTx, _: &Run) -> Result<Tools> {
 		Ok(self.0.tools_map.lock().unwrap().clone())
 	}
 }
@@ -187,13 +191,18 @@ page_store!(HarnessBackend {
 		self.0.usages.lock().unwrap().push(usage.clone());
 		Ok(())
 	}
-	async fn run_message_has_media(&self, messages: &[Uuid]) -> Result<bool> {
+	async fn run_message_has_media(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		messages: &[Uuid],
+	) -> Result<bool> {
 		Ok(messages
 			.iter()
 			.any(|id| self.0.human_images.lock().unwrap().contains_key(id)))
 	}
 	async fn context_journal(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		from: u64,
 		through: u64,
@@ -230,20 +239,36 @@ impl ExecutionAuthority for HarnessBackend {
 	fn is_remote(&self) -> bool {
 		false
 	}
-	async fn action(&self, _: &str, _: &str, _: Uuid) -> Result<()> {
+	async fn action(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: &str,
+		_: Uuid,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn inference(&self) -> Result<()> {
+	async fn inference(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		Ok(())
 	}
-	async fn tool(&self, _: &ToolCall, _: &aidash_domain::tool::ToolContract) -> Result<()> {
+	async fn tool(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &ToolCall,
+		_: &aidash_domain::tool::ToolContract,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn human_read(&self, _: Uuid) -> Result<()> {
+	async fn human_read(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn tool_call_approval(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: aidash_application::ports::capabilities::approvals::ToolCallRequest,
 	) -> Result<aidash_application::ports::capabilities::approvals::ToolCallApproval> {
@@ -251,15 +276,21 @@ impl ExecutionAuthority for HarnessBackend {
 	}
 	async fn approval_mode(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 	) -> Result<Option<aidash_domain::approval_rules::ApprovalMode>> {
 		Ok(None)
 	}
-	async fn answer_deadline(&self, _: &Run) -> Result<Option<i64>> {
+	async fn answer_deadline(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<Option<i64>> {
 		Ok(None)
 	}
 	async fn approval_judgement(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: Uuid,
 	) -> Result<Option<aidash_application::ports::capabilities::approvals::JudgeRequest>> {
@@ -267,6 +298,7 @@ impl ExecutionAuthority for HarnessBackend {
 	}
 	async fn settle_judgement(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: Uuid,
 		_: aidash_application::capabilities::approvals::Settlement,
@@ -336,6 +368,7 @@ impl ExecutionAuthority for HarnessBackend {
 	}
 	async fn admit_inference(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 		_: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>> {
@@ -347,7 +380,7 @@ impl ExecutionAuthority for HarnessBackend {
 	async fn recheck_inference(&self) -> Result<()> {
 		Ok(())
 	}
-	async fn resume(&self) -> Result<()> {
+	async fn resume(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		if *self.0.deny_resume.lock().unwrap() {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::AuthorityChanged,
@@ -444,7 +477,12 @@ impl ExecutionEnvironment for HarnessBackend {
 	) -> SemanticContextRead {
 		unreachable!()
 	}
-	async fn recheck_source_observation(&self, _: &Run, _: &Value) -> Result<()> {
+	async fn recheck_source_observation(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: &Value,
+	) -> Result<()> {
 		if *self.0.deny_source_after_dispatch.lock().unwrap() {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::ReadRecheckFailed,
@@ -452,22 +490,45 @@ impl ExecutionEnvironment for HarnessBackend {
 		}
 		Ok(())
 	}
-	async fn direct_skills(&self, _: &Run) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
+	async fn direct_skills(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
 		Ok(vec![])
 	}
-	async fn direct_skill_body(&self, _: &Run, _: Uuid, _: &str) -> Result<Option<String>> {
+	async fn direct_skill_body(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: Uuid,
+		_: &str,
+	) -> Result<Option<String>> {
 		Ok(None)
 	}
-	async fn source_revision(&self, _: &ContextSourceHandle, _: &Run) -> Result<Option<i64>> {
+	async fn source_revision(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &ContextSourceHandle,
+		_: &Run,
+	) -> Result<Option<i64>> {
 		Ok(None)
 	}
-	async fn cache_scope(&self, _: &Run) -> Result<aidash_domain::projection::CacheScope> {
+	async fn cache_scope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<aidash_domain::projection::CacheScope> {
 		Ok(aidash_domain::projection::CacheScope {
 			tenant: "tenant-a".into(),
 			key_version: 1,
 		})
 	}
-	async fn retrieval_scope(&self, _: &Run) -> Result<RetrievalScope> {
+	async fn retrieval_scope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<RetrievalScope> {
 		Ok(RetrievalScope {
 			tenant: "tenant-a".into(),
 			subject: "alice".into(),
@@ -479,29 +540,55 @@ impl ExecutionEnvironment for HarnessBackend {
 	}
 	async fn source_retrieval_key(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: &str,
 		_: ContextSourceFrame<'_>,
 	) -> Result<RetrievalKey> {
 		unreachable!()
 	}
-	async fn run_message_limit(&self, _: &Run) -> Result<usize> {
+	async fn run_message_limit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<usize> {
 		Ok(16_000)
 	}
-	async fn url_intents(&self, _: &Run) -> Result<Vec<UrlIntent>> {
+	async fn url_intents(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<Vec<UrlIntent>> {
 		Ok(self.0.url_intents.clone())
 	}
-	async fn deliver_run_messages(&self, _: &Run) -> Result<()> {
+	async fn deliver_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn reconcile_run_messages(&self, _: &Run) -> Result<()> {
+	async fn reconcile_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn require_terminal_safe_delivery(&self, _: &Run) -> Result<()> {
+	async fn require_terminal_safe_delivery(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn transition_terminal_run_messages(&self, _: &Run, _: TaskStatus) -> Result<()> {
-		Ok(())
+	async fn transition_terminal_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		status: TaskStatus,
+	) -> Result<TaskStatus> {
+		Ok(status)
 	}
 	async fn wait_for_inference_interruption(
 		&self,
@@ -521,6 +608,7 @@ impl ExecutionEnvironment for HarnessBackend {
 	}
 	async fn summary_dependencies_current(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: &aidash_domain::context::summary::SummaryDependencies,
 	) -> Result<bool> {
@@ -568,16 +656,7 @@ async fn accepted_inference_persists_actual_page_image_and_deduplicates_replays(
 	push_page_read(&mut run.context, &p1);
 	let token = run.lease_owner.unwrap();
 
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 
 	assert_eq!(run.context.accepted_page_images, vec![p1.clone()]);
 	let saved = backend.0.writes.lock().unwrap().last().unwrap().clone();
@@ -591,16 +670,7 @@ async fn accepted_inference_persists_actual_page_image_and_deduplicates_replays(
 		selected_media: vec![ModelMedia::PageImage(p2.clone())],
 		..Default::default()
 	});
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 
 	assert_eq!(run.context.accepted_page_images, vec![p1, p2]);
 }
@@ -614,16 +684,7 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 	push_page_read(&mut run.context, &p1);
 	*backend.0.media_outcome.lock().unwrap() = MediaOutcome::TextOnlyOmission;
 	let token = run.lease_owner.unwrap();
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert!(run.context.accepted_page_images.is_empty());
 
 	// Replay on a text-only model emits MediaOmission::Unsupported text, not an image.
@@ -631,16 +692,7 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 	push_page_read(&mut run.context, &p1);
 	*backend.0.modalities.lock().unwrap() = vec!["text"];
 	let token = run.lease_owner.unwrap();
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert!(run.context.accepted_page_images.is_empty());
 
 	// Limit eviction during replay leaves out older pages (`MediaOmission::Limit`): only delivered pages count.
@@ -650,16 +702,7 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 	push_page_read(&mut run.context, &p2);
 	*backend.0.max_images_per_request.lock().unwrap() = Some(1);
 	let token = run.lease_owner.unwrap();
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert_eq!(run.context.accepted_page_images, vec![p2]);
 
 	// Run-message catch-up defers selected media without recording; next turn delivers and records.
@@ -680,16 +723,7 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 	run.context.run_message_summary_seq = 1;
 	backend.0.home.inputs.lock().unwrap()[0].seq = 2;
 	let token = run.lease_owner.unwrap();
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert!(run.context.accepted_page_images.is_empty());
 }
 
@@ -699,16 +733,7 @@ async fn compaction_and_recovery_preserve_accepted_page_images() {
 	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(p1.clone())]);
 	push_page_read(&mut run.context, &p1);
 	let token = run.lease_owner.unwrap();
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert_eq!(run.context.accepted_page_images, vec![p1.clone()]);
 
 	// Offload tool results and round-trip through RawRun-like JSON recovery.
@@ -736,28 +761,10 @@ async fn failed_inferences_authority_revocations_and_failed_saves_never_record_p
 			status: 503,
 			reason: "temporary outage".into(),
 		}));
-	assert!(
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		))
-		.await
-		.is_err()
-	);
+	assert!(advance(&backend, &mut run, token).await.is_err());
 	assert!(run.context.accepted_page_images.is_empty());
 
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert_eq!(run.context.accepted_page_images, vec![p1.clone()]);
 
 	// 2. Post-inference authority revocation (guard.resume fails).
@@ -765,16 +772,7 @@ async fn failed_inferences_authority_revocations_and_failed_saves_never_record_p
 	push_page_read(&mut run.context, &p1);
 	*backend.0.deny_resume.lock().unwrap() = true;
 	let token = run.lease_owner.unwrap();
-	assert!(
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		))
-		.await
-		.is_err()
-	);
+	assert!(advance(&backend, &mut run, token).await.is_err());
 	assert!(run.context.accepted_page_images.is_empty());
 
 	// 3. Post-inference source recheck failure.
@@ -782,16 +780,7 @@ async fn failed_inferences_authority_revocations_and_failed_saves_never_record_p
 	push_page_read(&mut run.context, &p1);
 	*backend.0.deny_source_after_dispatch.lock().unwrap() = true;
 	let token = run.lease_owner.unwrap();
-	assert!(
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		))
-		.await
-		.is_err()
-	);
+	assert!(advance(&backend, &mut run, token).await.is_err());
 	assert!(run.context.accepted_page_images.is_empty());
 
 	// 4. Uncommitted model.completed Run save rolls back accepted_page_images.
@@ -799,16 +788,7 @@ async fn failed_inferences_authority_revocations_and_failed_saves_never_record_p
 	push_page_read(&mut run.context, &p1);
 	*backend.0.fail_save_event.lock().unwrap() = Some("model.completed");
 	let token = run.lease_owner.unwrap();
-	assert!(
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		))
-		.await
-		.is_err()
-	);
+	assert!(advance(&backend, &mut run, token).await.is_err());
 	assert!(run.context.accepted_page_images.is_empty());
 	assert!(
 		!backend

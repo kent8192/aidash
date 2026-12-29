@@ -58,10 +58,18 @@ pub type RunControlScopeWork<'o> = Box<
 		+ 'o,
 >;
 
+/// Only a control that can adopt a credential prepares a fresh login binding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ControlPurpose {
+	Inspect,
+	MayRenew,
+}
+
 pub trait RunControlRepository: Send + Sync {
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
+		purpose: ControlPurpose,
 		work: RunControlScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 	fn committed(&self, _run: &RunInspection) {}

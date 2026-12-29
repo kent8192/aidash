@@ -30,6 +30,9 @@ pub(crate) struct CatalogInput {
 	/// (ADR 0095). Absent keeps an existing restriction.
 	#[serde(default)]
 	pub(crate) restriction: Option<aidash_domain::identity::catalog::CatalogRestriction>,
+	/// The Agents for the places an app version leaves open, by place.
+	#[serde(default)]
+	pub(crate) agents: aidash_domain::apps::ChosenAgents,
 }
 /// The Node whose Catalog Approvals are read.
 #[derive(Deserialize, JsonSchema)]
@@ -167,6 +170,9 @@ pub(crate) struct CatalogApprovalInput {
 	pub groups: Option<std::collections::BTreeSet<String>>,
 	#[serde(default)]
 	pub restriction: Option<aidash_domain::identity::catalog::CatalogRestriction>,
+	/// The Agents for the places an app version leaves open, by place.
+	#[serde(default)]
+	pub agents: aidash_domain::apps::ChosenAgents,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

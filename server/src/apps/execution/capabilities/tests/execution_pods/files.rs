@@ -4,6 +4,7 @@
 //! `file_remove` and `file_copy` tools were retired with the Working Area
 //! (#1176).
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 
 /// Wait until the server's row for the Pod of `placement` satisfies `done`,
 /// given its state and generation. The observation poll moves it (#1731).
@@ -65,7 +66,7 @@ async fn drive_copy_withholds_its_committed_receipt_when_the_step_loses_authorit
 		let (f, run, input) = (p.f.clone(), run.clone(), arguments.clone());
 		tokio::spawn(aidash_server::database::run_owner(
 			aidash_server::database::run_root(async move |outside| {
-				let step = Step::begin(&f, &run).await.unwrap();
+				let step = Step::begin(outside, &f, &run).await.unwrap();
 				step.drive_copy(outside, &f.store, input, async move {
 					committed.send(()).unwrap();
 					revoked.await.unwrap();
@@ -107,7 +108,7 @@ async fn drive_copy_withholds_its_committed_receipt_when_the_step_loses_authorit
 	);
 	let replay = async || {
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-			let step = Step::begin(&p.f, &run).await?;
+			let step = Step::begin(outside, &p.f, &run).await?;
 			let result = step
 				.drive_copy(
 					outside,
@@ -579,7 +580,11 @@ async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 	for (recipient, filename, text) in files {
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 		let deliveries = 'wait: loop {
-			let runs = store.runs(&TEST_FIXTURE).await.unwrap();
+			let runs = aidash_server::database::test_root(async |outside| {
+				store.runs(outside, &TEST_FIXTURE).await
+			})
+			.await
+			.unwrap();
 			for run in &runs {
 				assert_ne!(
 					run.phase(),
@@ -587,11 +592,19 @@ async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 					"{:?}",
 					run.causes
 				);
-				let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+				let task = aidash_server::database::test_root(async |outside| {
+					store.task(outside, &TEST_FIXTURE, run.task_id).await
+				})
+				.await
+				.unwrap();
 				if task.title != recipient {
 					continue;
 				}
-				let inputs = store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+				let inputs = aidash_server::database::test_root(async |outside| {
+					store.run_inputs(outside, &TEST_FIXTURE, run.id).await
+				})
+				.await
+				.unwrap();
 				let delivered: Vec<_> = inputs
 					.into_iter()
 					.filter(|i| i.is_thread_record() && i.content.contains(filename))
@@ -637,6 +650,7 @@ async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 	capabilities.stop().await;
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let jobs = DriveJobsRow::objects()
+		.all()
 		.all_with_executor(&mut *tx)
 		.await
 		.unwrap();
@@ -658,9 +672,7 @@ async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_refused_reply_leaves_no_attachment_when_the_reader_answers_in_text(
-	#[future] pod: Pod,
-) {
+async fn a_refused_reply_leaves_no_attachment_when_the_reader_answers_in_text(#[future] pod: Pod) {
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
@@ -701,9 +713,15 @@ async fn a_refused_reply_leaves_no_attachment_when_the_reader_answers_in_text(
 		federation: p.f.clone(),
 	};
 	p.runner.script([
-		call("goal_propose", json!({"goal":"Find the instrument reading."})),
+		call(
+			"goal_propose",
+			json!({"goal":"Find the instrument reading."}),
+		),
 		call("topology_apply", json!({"document":doc.to_string()})),
-		call("work_handoff", json!({"instruction":"Ask for the reading."})),
+		call(
+			"work_handoff",
+			json!({"instruction":"Ask for the reading."}),
+		),
 	]);
 	p.runner.script_for(
 		"hub",
@@ -739,7 +757,11 @@ async fn a_refused_reply_leaves_no_attachment_when_the_reader_answers_in_text(
 			tokio::time::sleep(Duration::from_millis(30)).await;
 		}
 	}
-	let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let runs = aidash_server::database::test_root(async |outside| {
+		p.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	assert!(runs.iter().any(|run| {
 		tool_results(run).iter().any(|(name, result)| {
 			name == "work_return" && result["error"]["code"] == "reply_cannot_attach_files"
@@ -898,7 +920,11 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		async move {
 			let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 			loop {
-				let runs = store.runs(&TEST_FIXTURE).await.unwrap();
+				let runs = aidash_server::database::test_root(async |outside| {
+					store.runs(outside, &TEST_FIXTURE).await
+				})
+				.await
+				.unwrap();
 				if test(&runs) {
 					return;
 				}
@@ -928,14 +954,14 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			.any(|run| run.recovery.team_wait && run.agent_id == aidash_domain::tool::conductor::ID)
 	})
 	.await;
-	let conductor =
-		p.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.thread_id == root && run.agent_id == aidash_domain::tool::conductor::ID)
-			.expect("root Conductor");
+	let conductor = aidash_server::database::test_root(async |outside| {
+		p.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.thread_id == root && run.agent_id == aidash_domain::tool::conductor::ID)
+	.expect("root Conductor");
 	let discovered: i64 = sqlx::query_scalar(
 		"SELECT count(*) FROM authorization_run_remote_reads WHERE run_id = $1 AND same_tenant",
 	)
@@ -1007,7 +1033,11 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 				deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 			}
 			if tokio::time::Instant::now() >= deadline {
-				let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+				let runs = aidash_server::database::test_root(async |outside| {
+					p.f.store.runs(outside, &TEST_FIXTURE).await
+				})
+				.await
+				.unwrap();
 				panic!(
 					"The hub did not receive {filename} ({pending} replies left): {:?}",
 					runs.iter()
@@ -1055,7 +1085,11 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		);
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 		let metadata = loop {
-			let hub = p.f.store.run(&TEST_FIXTURE, hub_run).await.unwrap();
+			let hub = aidash_server::database::test_root(async |outside| {
+				p.f.store.run(outside, &TEST_FIXTURE, hub_run).await
+			})
+			.await
+			.unwrap();
 			if let Some((_, read)) = tool_results(&hub).into_iter().find(|(name, result)| {
 				name == "thread_read" && result["metadata"]["id"] == json!(attachment)
 			}) {
@@ -1084,7 +1118,11 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 		while !p.runner.lock().files.contains_key(&path) {
 			if tokio::time::Instant::now() >= deadline {
-				let run = p.f.store.run(&TEST_FIXTURE, hub_run).await.unwrap();
+				let run = aidash_server::database::test_root(async |outside| {
+					p.f.store.run(outside, &TEST_FIXTURE, hub_run).await
+				})
+				.await
+				.unwrap();
 				panic!(
 					"The hub did not import {filename}. Phase: {:?}. Tools: {:?}",
 					run.phase(),
@@ -1136,7 +1174,11 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		revoked, 0,
 		"the compatible worker's Shell was revoked after the handoff"
 	);
-	let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let runs = aidash_server::database::test_root(async |outside| {
+		p.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	let root = runs
 		.iter()
 		.find(|run| run.thread_id == root)
@@ -1270,7 +1312,11 @@ async fn a_conductor_completes_from_the_published_file_when_its_last_search_meet
 	let placement = p.runner.bodies("/v2/files/read").pop().unwrap()["placement"].clone();
 	wait_until_running(&p, &placement).await;
 	capabilities.stop().await;
-	let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let runs = aidash_server::database::test_root(async |outside| {
+		p.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	let lead = runs
 		.iter()
 		.find(|run| run.thread_id == root && run.agent_id == conductor)
@@ -1362,7 +1408,7 @@ async fn a_conductor_completes_from_the_published_file_when_its_last_search_meet
 	// Stopping the capability worker also stopped Drive publication. The
 	// Conductor can finish with its Thread Attachment alone (ADR 0191).
 	let archive = {
-		use aidash_server::apps::drives::models::DriveJobsRow;
+		use aidash_server::apps::drives::models::{DriveJobsRow, PublicationState};
 		use reinhardt::db::orm::Model;
 
 		let mut tx = p.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
@@ -1375,7 +1421,7 @@ async fn a_conductor_completes_from_the_published_file_when_its_last_search_meet
 		let [job] = jobs.as_slice() else {
 			panic!("Expected one exchange job, found {}", jobs.len());
 		};
-		assert_eq!(job.state, "pending");
+		assert_eq!(job.state, PublicationState::Pending);
 		json!(job.plan)
 	};
 	p.runner.script([
@@ -1416,7 +1462,11 @@ async fn participant_tool_result(
 ) -> Value {
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 	loop {
-		let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+		let runs = aidash_server::database::test_root(async |outside| {
+			p.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		if let Some(run) = runs.iter().find(|run| run.agent_id == agent)
 			&& let Some((_, result)) = tool_results(run)
 				.into_iter()
@@ -1556,10 +1606,7 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 	let guide = skill("author-guide", "Author guide");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let mut author =
-		p.f.registry
-			.get(&tenant, "research", "1.0.0")
-			.await
-			.unwrap();
+		crate::common::registry_entry(&p.f.registry, &tenant, "research", "1.0.0").await;
 	author.id = "skill-author".into();
 	author.version = "1.0.0".into();
 	author.binding_normalization = None;
@@ -1643,7 +1690,11 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 	};
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 	loop {
-		let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+		let runs = aidash_server::database::test_root(async |outside| {
+			p.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		if runs
 			.iter()
 			.any(|run| run.agent_id == aidash_domain::tool::conductor::ID && run.recovery.team_wait)
@@ -1831,13 +1882,14 @@ async fn goal_evidence_skips_attachment_snapshots_without_a_goal_and_preserves_s
 			)
 			.await;
 		assert_eq!(status, 200, "{delegated}");
-		p.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == task_id)
-			.expect("delegated Run")
+		aidash_server::database::test_root(async |outside| {
+			p.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task_id)
+		.expect("delegated Run")
 	};
 
 	// 1. goal=None with >configured file count reaches explicit staging capacity

@@ -8,7 +8,7 @@ fn record(state: &str) -> Record {
 		admission_id: Uuid::new_v4(),
 		digest: "digest".into(),
 		binding: Value::Null,
-		state: state.into(),
+		state: serde_json::from_value(json!(state)).unwrap(),
 		cycle: 2,
 		failures: 0,
 		attempt_id: Some(Uuid::new_v4()),
@@ -97,12 +97,12 @@ fn a_pending_operation_can_start_its_first_attempt() {
 fn transient_exhaustion_is_durable_and_permanent_failures_do_not_consume_retries() {
 	let r = retry(&failed(5, None), Failure::Unavailable);
 	assert_eq!(r.failure, Failure::RetriesExhausted);
-	assert_eq!(r.state, "PAUSED");
+	assert_eq!(r.state, OperationState::Failed);
 	assert_eq!(r.failures, 6);
 	assert!(r.delay.is_none());
 	let r = retry(&failed(3, None), Failure::Invalidated);
 	assert_eq!(r.failure, Failure::Invalidated);
-	assert_eq!(r.state, "INVALIDATED");
+	assert_eq!(r.state, OperationState::Invalidated);
 	assert_eq!(r.failures, 3);
 	assert!(r.delay.is_none());
 }
@@ -129,10 +129,10 @@ fn a_pending_failure_waits_without_consuming_an_outage_retry(
 	let r = retry(&failed(5, previous), Failure::Pending);
 	// Assert
 	assert_eq!(r.failure, Failure::Pending);
-	assert_eq!(r.state, "WAITING");
+	assert_eq!(r.state, OperationState::Waiting);
 	assert_eq!(r.failures, 5);
 	assert_eq!(r.delay, Some(seconds));
-	let mut waiting = record(r.state);
+	let mut waiting = record(r.state.as_str());
 	waiting.failures = r.failures;
 	waiting.next_attempt = Some(now + Duration::seconds(seconds));
 	assert!(matches!(
@@ -143,4 +143,21 @@ fn a_pending_failure_waits_without_consuming_an_outage_retry(
 		claim_plan(&waiting, now + Duration::seconds(seconds)),
 		ClaimPlan::Fresh
 	));
+}
+
+#[test]
+fn lost_dispatch_never_becomes_an_unsent_reservation() {
+	assert_eq!(
+		RemoteAttempt::Reserving.interrupted(),
+		RemoteAttempt::Aborted
+	);
+	assert_eq!(
+		RemoteAttempt::Dispatched.interrupted(),
+		RemoteAttempt::Uncertain
+	);
+	assert_eq!(
+		RemoteAttempt::Uncertain.interrupted(),
+		RemoteAttempt::Uncertain
+	);
+	assert!(OperationState::Failed.can_retry());
 }

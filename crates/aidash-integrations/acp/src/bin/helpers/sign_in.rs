@@ -16,27 +16,27 @@ use std::{
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 #[derive(Deserialize)]
-struct Challenge {
+pub(crate) struct Challenge {
 	#[serde(flatten)]
-	public: Public,
+	pub(crate) public: Public,
 	state: String,
 }
 
 #[derive(Deserialize, serde::Serialize)]
-struct Public {
-	flow: String,
-	harness: String,
-	authorization_url: String,
-	callback_host: String,
-	callback_port: u16,
-	callback_path: String,
+pub(crate) struct Public {
+	pub(crate) flow: String,
+	pub(crate) harness: String,
+	pub(crate) authorization_url: String,
+	pub(crate) callback_host: String,
+	pub(crate) callback_port: u16,
+	pub(crate) callback_path: String,
 }
 
 fn loopback(host: &str) -> bool {
 	matches!(host, "localhost" | "127.0.0.1")
 }
 
-fn load(dir: &Path) -> Option<Challenge> {
+pub(crate) fn load(dir: &Path) -> Option<Challenge> {
 	let file = OpenOptions::new()
 		.read(true)
 		.custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
@@ -84,7 +84,7 @@ fn target(url: &str, port: u16, host: Option<&str>) -> Option<String> {
 	(path.starts_with('/') && !path.starts_with("//")).then(|| path.to_owned())
 }
 
-fn validate(c: &Challenge, url: &str) -> Option<String> {
+pub(crate) fn validate(c: &Challenge, url: &str) -> Option<String> {
 	let p = &c.public;
 	let request = target(url, p.callback_port, Some(&p.callback_host))?;
 	let (path, query) = request.split_once('?')?;
@@ -114,7 +114,7 @@ fn validate(c: &Challenge, url: &str) -> Option<String> {
 	Some(request)
 }
 
-async fn deliver(p: &Public, mut request: String) -> Result<(), reqwest::Error> {
+pub(crate) async fn deliver(p: &Public, mut request: String) -> Result<(), reqwest::Error> {
 	let client = reqwest::Client::builder()
 		.no_proxy()
 		.redirect(reqwest::redirect::Policy::none())

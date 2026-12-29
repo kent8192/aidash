@@ -2,20 +2,19 @@
 //! Production settlement and admission have separate owners.
 //! The tests exercise those primitives without a model response or a live queue.
 use super::{Completion, DatabaseFixture, Rig, StubState, database, running};
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
 use crate::{
 	Error, Result,
 	apps::{
 		execution::repositories::{operations::pods, subnodes::require_writable, task_pods},
-		identity::repositories::subnodes::{Creation, Management},
+		identity::repositories::subnodes::{Creation, lock_for_queue},
 	},
 	authorization::{access::Access, identity::SubjectIdentity},
 	database::native::{self, Pool, Transaction},
-	federation::Federation,
 };
 use aidash_application::{
-	ports::subnodes::{CreateScope, ManageScope},
-	subnodes::Create,
-	tenancy::TEST_FIXTURE,
+	OutsideTx, ports::subnodes::CreateScope, subnodes::Create, tenancy::TEST_FIXTURE,
 };
 use aidash_domain::{
 	RunMetadata, TaskStatus,
@@ -123,7 +122,6 @@ async fn row_wait(observer: &Pool, waiter: i32, holder: i32, table: &str) {
 struct Queue {
 	root_task: Uuid,
 	rig: Rig,
-	federation: Federation,
 	observer: Pool,
 	/// Who the reader's Run acts for: a real credential and grant, which
 	/// placement checks again in its own transaction and when the Tool's comes
@@ -136,6 +134,8 @@ struct Queue {
 	sibling: Uuid,
 }
 
+type PodUse = Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>>;
+
 impl Queue {
 	async fn new(db: &DatabaseFixture, stub: StubState) -> Self {
 		// Use the server connection settings, including the normal statement
@@ -147,7 +147,12 @@ impl Queue {
 		let creator = rig
 			.insert_run(root.id, aidash_domain::tool::conductor::ID, "WAITING", None)
 			.await;
-		let creator = rig.store.run(&rig.scope, creator).await.unwrap().metadata();
+		let creator = crate::database::test_root(async |outside| {
+			rig.store.run(outside, &rig.scope, creator).await
+		})
+		.await
+		.unwrap()
+		.metadata();
 		// Inserting a synthetic Conductor Run skips the Card transition that
 		// lets a nested Thread inherit its parent through inherit_card_thread.
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
@@ -206,14 +211,18 @@ impl Queue {
 		let run = rig
 			.insert_run_in(thread, task.id, "reader", "TOOL_CALL", Some(Uuid::new_v4()))
 			.await;
-		let reader = rig.store.run(&rig.scope, run).await.unwrap().metadata();
+		let reader = crate::database::test_root(async |outside| {
+			rig.store.run(outside, &rig.scope, run).await
+		})
+		.await
+		.unwrap()
+		.metadata();
 		let sibling = running(&rig.store, &rig.scope, thread, None).await.id;
 		let (identity, subjects) = super::super::machines::grant(&rig.store, &reader).await;
 		Self {
 			identity,
 			subjects,
 			rig,
-			federation,
 			observer: db.pool().await,
 			subnode: subnode.id,
 			creator: creator.id,
@@ -223,10 +232,16 @@ impl Queue {
 		}
 	}
 
+	/// The authority of another session, begun as in [`Queue::other_session`].
 	async fn access(&self) -> Access {
-		Access::begin_subject(&self.rig.store, "acme", "alice", false)
-			.await
-			.unwrap()
+		let store = self.rig.store.clone();
+		tokio::spawn(async move {
+			Access::begin_subject(&store, "acme", "alice", false)
+				.await
+				.unwrap()
+		})
+		.await
+		.unwrap()
 	}
 
 	/// A transaction of another session. Placement refuses to run while its
@@ -259,48 +274,57 @@ impl Queue {
 	/// The Tool's use of its Task Pod, with the phases of its owners: phase 1
 	/// in `tool`, which ends there, then the placement and `meanwhile` with
 	/// nothing open, then phase 3 in a transaction of its own (ADR 0255 §4).
-	async fn use_pod(
+	/// As in a worker step, `tool` begins under the root of `outside`.
+	async fn use_pod_from(
 		&self,
-		tool: Access,
+		outside: &mut OutsideTx,
+		mut tool: Access,
 		meanwhile: impl AsyncFnOnce(),
-	) -> Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>> {
-		use crate::database::provider_io::{open, run_owner, run_root};
+	) -> PodUse {
+		use crate::database::provider_io::open;
 		use std::ops::ControlFlow;
 
 		let store = &self.rig.store;
-		run_owner(run_root(async move |outside| {
-			let mut tool = tool;
-			let mut meanwhile = Some(meanwhile);
-			let mut rounds = pods::Rounds::default();
-			loop {
-				let result = pods::tool_context(store, &mut tool, &self.reader, rounds.placed())
-					.await
-					.map_err(Error::from);
-				let result = tool.finish(result).await;
-				assert_eq!(open(), 0, "the Pod is placed under the Tool's transaction");
-				if let ControlFlow::Break(result) = rounds.settle(outside, store, result).await {
-					return result;
-				}
-				if let Some(meanwhile) = meanwhile.take() {
-					meanwhile().await;
-				}
-				tool = self.tool().await;
+		let mut meanwhile = Some(meanwhile);
+		let mut rounds = pods::Rounds::default();
+		loop {
+			let result = pods::tool_context(store, &mut tool, &self.reader, rounds.placed())
+				.await
+				.map_err(Error::from);
+			let result = tool.finish(result).await;
+			assert_eq!(open(), 0, "the Pod is placed under the Tool's transaction");
+			if let ControlFlow::Break(result) = rounds.settle(outside, store, result).await {
+				return result;
 			}
-		}))
+			if let Some(meanwhile) = meanwhile.take() {
+				meanwhile().await;
+			}
+			tool = self.tool().await;
+		}
+	}
+
+	/// [`Queue::use_pod_from`] under a root of its own.
+	async fn use_pod(&self, meanwhile: impl AsyncFnOnce()) -> PodUse {
+		crate::database::test_root(async move |outside| {
+			let tool = self.tool().await;
+			self.use_pod_from(outside, tool, meanwhile).await
+		})
+		.await
+	}
+
+	/// [`Queue::use_pod`] with the backend that ran the Tool's first phase.
+	async fn use_pod_observed(&self) -> (i32, PodUse) {
+		crate::database::test_root(async |outside| {
+			let mut tool = self.tool().await;
+			let backend = pid(&mut tool).await;
+			(backend, self.use_pod_from(outside, tool, async || {}).await)
+		})
 		.await
 	}
 
 	// Fold obtains task-pods:<tenant>:<space> even when this Item has no Pod.
-	// Dispatch is another session, as in `other_session`.
 	async fn complete(&self) -> Access {
-		let store = self.rig.store.clone();
-		let mut access = tokio::spawn(async move {
-			Access::begin_subject(&store, "acme", "alice", false)
-				.await
-				.unwrap()
-		})
-		.await
-		.unwrap();
+		let mut access = self.access().await;
 		let key = "finish-sibling";
 		self.rig
 			.store
@@ -319,20 +343,11 @@ impl Queue {
 		access
 	}
 
+	/// Dispatch never waits for the Subnode: a busy one ends its attempt.
 	async fn dispatch_lock(&self, access: &mut Access) -> Result<()> {
-		let locked = Management {
-			access,
-			federation: &self.federation,
-			creator_authority: Allowance::default(),
-			candidate_authority: Some(Allowance::default()),
-			message_limit: 0,
-		}
-		.lock(self.subnode)
-		.await?;
-		assert_eq!(
-			locked.expect("live queue Subnode").thread_id,
-			self.reader.thread_id
-		);
+		let tenant = access.identity.tenant.clone();
+		let locked = lock_for_queue(&mut **access.tx, &tenant, self.subnode).await?;
+		assert_eq!(locked.thread_id, self.reader.thread_id);
 		Ok(())
 	}
 
@@ -349,13 +364,19 @@ impl Queue {
 		.unwrap()
 	}
 
+	/// Read on a task of its own, as another session would: a caller may hold
+	/// the Tool's transaction.
 	async fn sibling_status(&self) -> TaskStatus {
-		self.rig
-			.store
-			.task(&self.rig.scope, self.sibling)
-			.await
-			.unwrap()
-			.status
+		let (store, scope) = (self.rig.store.clone(), self.rig.scope.clone());
+		let sibling = self.sibling;
+		tokio::spawn(async move {
+			crate::database::test_root(async |outside| store.task(outside, &scope, sibling).await)
+				.await
+		})
+		.await
+		.unwrap()
+		.unwrap()
+		.status
 	}
 }
 
@@ -371,30 +392,21 @@ async fn file_settlement_reads_the_same_fence_while_dispatch_waits_for_the_tool(
 	timeout(WATCHDOG, async {
 		let mut tool = queue.tool().await;
 		let mut dispatch = queue.complete().await;
-		let parent = pid(&mut tool).await;
-		let writer = pid(&mut dispatch).await;
-		{
-			let mut lock = std::pin::pin!(queue.dispatch_lock(&mut dispatch));
-			tokio::select! {
-				result = &mut lock => panic!("dispatch bypassed the Subnode guard: {result:?}"),
-				() = row_wait(&queue.observer, writer, parent, "subnodes") => {}
-			}
-			assert_eq!(queue.sibling_status().await, TaskStatus::Running);
-			// Settlement (allocate=false) must not request placement or
-			// depend on the Space writer that is waiting for our shared row.
-			let pod = pods::settle_file_context(
-				&queue.rig.store,
-				&mut tool,
-				&queue.reader,
-				pods::space_refused,
-			)
-			.await
-			.unwrap()
-			.unwrap();
-			assert_eq!(pod.runtime.execution_fence(), Some(placed.fence));
-			tool.finish(Ok(())).await.unwrap();
-			lock.await.unwrap();
-		}
+		assert_eq!(queue.sibling_status().await, TaskStatus::Running);
+		// Settlement (allocate=false) must not request placement or depend on
+		// the Space that dispatch holds.
+		let pod = pods::settle_file_context(
+			&queue.rig.store,
+			&mut tool,
+			&queue.reader,
+			pods::space_refused,
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		assert_eq!(pod.runtime.execution_fence(), Some(placed.fence));
+		tool.finish(Ok(())).await.unwrap();
+		queue.dispatch_lock(&mut dispatch).await.unwrap();
 		dispatch.finish(Ok(())).await.unwrap();
 		assert_eq!(queue.sibling_status().await, TaskStatus::Completed);
 		assert_eq!(queue.capacity_wait().await, None);
@@ -421,7 +433,7 @@ async fn confirmed_cluster_shortage_records_a_wait_without_allocating(
 	timeout(WATCHDOG, async {
 		// This is a detached poll. Tool placement can only use its result.
 		assert_eq!(refresh_capacity(&queue.rig.store).await, Some(0));
-		let result = queue.use_pod(queue.tool().await, async || {}).await;
+		let result = queue.use_pod(async || {}).await;
 		assert!(
 			matches!(result, Err(Error::TaskPodCapacityPending(_))),
 			"expected capacity refusal, got {:?}",
@@ -509,13 +521,8 @@ async fn assert_released(observer: &Pool, pids: &[i32]) {
 
 /// Place the reader's Task Pod through the tool path, running `meanwhile`
 /// after placement and before the tool's transaction comes back.
-async fn place_meanwhile(
-	queue: &Queue,
-	meanwhile: impl AsyncFnOnce(&Queue),
-) -> Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>> {
-	queue
-		.use_pod(queue.tool().await, async || meanwhile(queue).await)
-		.await
+async fn place_meanwhile(queue: &Queue, meanwhile: impl AsyncFnOnce(&Queue)) -> PodUse {
+	queue.use_pod(async || meanwhile(queue).await).await
 }
 
 /// An administrator lowers the Space's budget after the call was admitted and
@@ -544,7 +551,7 @@ async fn placement_judges_the_budget_the_space_has_when_it_places(
 		.await
 		.unwrap();
 
-		let refused = admitted.place(store).await.map(drop);
+		let refused = crate::database::test_root(async |outside| admitted.place(outside, store).await).await.map(drop);
 
 		assert!(
 			matches!(&refused, Err(Error::Invalid(reason)) if reason.contains("cannot fit one Task Pod")),

@@ -93,7 +93,10 @@ impl ActivationRepository for Repository {
 	fn lease_seconds(&self) -> i32 {
 		30
 	}
-	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>> {
+	async fn visibility(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Box<dyn VisibilityScope>> {
 		self.0.visibility.fetch_add(1, Ordering::AcqRel);
 		Ok(Box::new(Visibility(self.0.clone())))
 	}
@@ -400,18 +403,26 @@ fn a_delivery_that_went_through_ends_the_contention() {
 }
 
 #[rstest]
-fn a_delayed_pull_failure_cannot_retire_a_replacement(repository: Repository) {
+#[tokio::test]
+async fn a_delayed_pull_failure_cannot_retire_a_replacement(repository: Repository) {
 	let runtime = driver(&repository);
-	let transport =
-		|| -> Arc<dyn ActivationTransport> { Arc::new(Transport(repository.0.clone())) };
-	let first = transport();
-	let replacement = transport();
+	let transport = |first| -> Arc<dyn ActivationTransport> {
+		Arc::new(RotatingTransport {
+			first,
+			read: AtomicBool::new(false),
+			fail_status: false,
+		})
+	};
+	let first = transport(true);
+	let replacement = transport(false);
 	runtime.install(first.clone());
 	assert!(runtime.first_failure(&first));
 	assert!(!runtime.first_failure(&first));
 	runtime.install(replacement.clone());
 	assert!(!runtime.first_failure(&first));
 	assert!(!runtime.failed.load(Ordering::Acquire));
+	let current = runtime.broker.borrow().clone().unwrap();
+	assert_eq!(current.status().await.unwrap().position.first_sequence, 1);
 	assert!(runtime.first_failure(&replacement));
 }
 
@@ -727,6 +738,9 @@ impl SchedulingScope for WakeClaimScope {
 	) -> Result<Option<aidash_domain::run_state::RawRun>> {
 		Ok(Some(self.0.raw_run()))
 	}
+	async fn completion_review_decided(&mut self, _: Uuid) -> Result<bool> {
+		Ok(false)
+	}
 	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 		Ok(false)
 	}
@@ -855,7 +869,10 @@ impl ActivationRepository for WakeRepo {
 	fn lease_seconds(&self) -> i32 {
 		30
 	}
-	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>> {
+	async fn visibility(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Box<dyn VisibilityScope>> {
 		Ok(Box::new(WakeVisibility(self.0.clone())))
 	}
 	async fn claim_envelope(
@@ -1371,6 +1388,7 @@ async fn the_time_a_scan_took_is_not_added_to_a_known_deadline() {
 }
 
 struct Rotation {
+	block_replacement: bool,
 	connections: AtomicUsize,
 	fail_status: bool,
 }
@@ -1378,8 +1396,12 @@ struct Rotation {
 #[async_trait]
 impl ActivationConnector for Rotation {
 	async fn connect(&self) -> Result<Arc<dyn ActivationTransport>> {
+		let first = self.connections.fetch_add(1, Ordering::AcqRel) == 0;
+		if !first && self.block_replacement {
+			std::future::pending::<()>().await;
+		}
 		Ok(Arc::new(RotatingTransport {
-			first: self.connections.fetch_add(1, Ordering::AcqRel) == 0,
+			first,
 			read: AtomicBool::new(false),
 			fail_status: self.fail_status,
 		}))
@@ -1434,19 +1456,23 @@ impl ActivationTransport for RotatingTransport {
 }
 
 #[rstest]
-#[case(false, Some(1))]
-#[case(true, None)]
+#[case::recreated(false, false, Some(1))]
+#[case::no_position(true, false, None)]
+#[case::stalled_replacement(false, true, None)]
 #[tokio::test(start_paused = true)]
-async fn rotation_reads_the_replacement_stream_before_publication(
+async fn rotation_refreshes_position_and_never_blocks_shutdown(
 	repository: Repository,
 	#[case] fail_status: bool,
+	#[case] block_replacement: bool,
 	#[case] expected: Option<u64>,
 ) {
 	let mut runtime = driver(&repository);
-	Arc::get_mut(&mut runtime).unwrap().connector = Arc::new(Rotation {
+	let rotation = Arc::new(Rotation {
+		block_replacement,
 		connections: AtomicUsize::new(0),
 		fail_status,
 	});
+	Arc::get_mut(&mut runtime).unwrap().connector = rotation.clone();
 	let drains = Arc::new(aidash_application::task_group::RunDrains::new());
 	let slot = drains.service_slot("activation");
 	let (stop, stopping) = watch::channel(false);
@@ -1465,8 +1491,17 @@ async fn rotation_reads_the_replacement_stream_before_publication(
 		tokio::time::sleep(Duration::from_secs(1)).await;
 		stop.send_replace(true);
 	};
-	tokio::join!(publisher, observe);
+	tokio::time::timeout(Duration::from_secs(2), async {
+		tokio::join!(publisher, observe);
+	})
+	.await
+	.expect("shutdown must cancel a stalled certificate replacement");
+	assert_eq!(rotation.connections.load(Ordering::Acquire), 2);
 	let positions = repository.0.positions.lock().unwrap();
 	assert_eq!(positions[0].map(|p| p.first_sequence), Some(80));
-	assert_eq!(positions[1].map(|p| p.first_sequence), expected);
+	if block_replacement {
+		assert_eq!(positions.len(), 1);
+	} else {
+		assert_eq!(positions[1].map(|p| p.first_sequence), expected);
+	}
 }

@@ -269,8 +269,8 @@ def fence_change(change, retiring, starting):
         )
     if kind == "google_container_cluster" and "delete" in actions:
         raise RuntimeError("plan would delete the shared cluster")
-    if kind == "google_compute_disk" and "delete" in actions:
-        raise RuntimeError("plan would delete the retained preview TLS disk")
+    if kind == "google_sql_database_instance" and "delete" in actions:
+        raise RuntimeError("plan would delete the Cloud SQL database instance")
     if kind != "google_container_node_pool":
         return
     match = NODE_POOL.match(change.get("address", ""))
@@ -480,9 +480,9 @@ class Terraform:
         )
 
     def shared_outputs(self):
-        """Cluster connection and preview disk; empty before the first apply."""
+        """Cluster connection and shared Cloud SQL instance; empty before the first apply."""
         value = json.loads(run("terraform", f"-chdir={self.root}", "output", "-json"))
         return {
             key: (value.get(key) or {}).get("value")
-            for key in ("cluster", "preview_tls_volume_handle")
+            for key in ("cluster", "cloudsql")
         }

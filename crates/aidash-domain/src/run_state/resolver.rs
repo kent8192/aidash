@@ -202,6 +202,11 @@ pub enum WaitResolver {
 		hold_generation: u64,
 		hold: ProfileHoldKind,
 	},
+	/// An authorized person must approve or request changes before committing
+	/// the Fold into Space Base and publishing Drive deliverables (ADR 0271).
+	CompletionReview {
+		review_id: Uuid,
+	},
 }
 
 /// Content-free resolver projection safe for lists, WaitGraph and cross-Node views.
@@ -244,6 +249,7 @@ pub enum WaitResolverSummary {
 	ProfileHold {
 		hold: ProfileHoldKind,
 	},
+	CompletionReview,
 }
 
 impl From<&ProfileWaitSubscription> for WaitResolver {
@@ -348,6 +354,9 @@ impl WaitResolver {
 			WaitingState::Settle { request_id, .. } => Self::CardSettle {
 				request_id: Some(*request_id),
 			},
+			WaitingState::CompletionReview { review_id, .. } => Self::CompletionReview {
+				review_id: *review_id,
+			},
 		}
 	}
 
@@ -380,6 +389,7 @@ impl WaitResolver {
 			| Self::HumanRequest { .. }
 			| Self::CapabilityApproval { .. }
 			| Self::AwaitingConductorDecision { .. }
+			| Self::CompletionReview { .. }
 			| Self::ProfileHold {
 				hold: ProfileHoldKind::SignIn | ProfileHoldKind::ApiKey,
 				..
@@ -460,6 +470,7 @@ impl WaitResolver {
 			}
 			Self::PendingConductorDelivery { .. } => WaitResolverSummary::PendingConductorDelivery,
 			Self::ProfileHold { hold, .. } => WaitResolverSummary::ProfileHold { hold: *hold },
+			Self::CompletionReview { .. } => WaitResolverSummary::CompletionReview,
 		}
 	}
 }
@@ -482,9 +493,9 @@ impl RunActivity {
 		match self {
 			Self::Runnable | Self::Terminal { .. } => false,
 			Self::Suspended(resolver) => match resolver {
-				WaitResolver::HumanRequest { .. } | WaitResolver::CapabilityApproval { .. } => {
-					false
-				}
+				WaitResolver::HumanRequest { .. }
+				| WaitResolver::CapabilityApproval { .. }
+				| WaitResolver::CompletionReview { .. } => false,
 				// Another job can end it as well: a sign-in, a new key or a reset allowance.
 				WaitResolver::ProfileHold { .. }
 				| WaitResolver::Timer { .. }

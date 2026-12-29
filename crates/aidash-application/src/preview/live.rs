@@ -34,8 +34,8 @@ impl Status {
 	pub fn of(preview: &LivePreview) -> Self {
 		Self {
 			id: preview.id,
-			state: preview.state,
-			stop_reason: preview.stop_reason,
+			state: preview.state(),
+			stop_reason: preview.stop_reason(),
 			port: preview.port,
 			limits: preview.limits.clone(),
 			started_at: preview.started_at,
@@ -148,7 +148,7 @@ pub async fn stop(scope: &mut dyn Scope, id: Uuid, reason: StopReason) -> Result
 		.by_id(id)
 		.await?
 		.ok_or_else(|| Error::NotFound("live preview unavailable".into()))?;
-	if preview.state.is_stopped() {
+	if preview.state().is_stopped() {
 		return Ok(preview);
 	}
 	preview.stopping(reason);
@@ -161,11 +161,11 @@ pub async fn settled(scope: &mut dyn Scope, id: Uuid) -> Result<Option<LivePrevi
 	let Some(mut preview) = scope.by_id(id).await? else {
 		return Ok(None);
 	};
-	if !preview.state.is_stopped() {
+	if !preview.state().is_stopped() {
 		return Ok(Some(preview));
 	}
 	if !preview.termination_confirmed {
-		preview.termination_confirmed = true;
+		preview.confirm_termination();
 		scope.save(&preview).await?;
 	}
 	Ok(Some(preview))
@@ -181,20 +181,13 @@ pub struct Sweep {
 pub async fn sweep(scope: &mut dyn Scope, now: DateTime<Utc>) -> Result<Sweep> {
 	let mut sweep = Sweep::default();
 	for mut preview in scope.unsettled().await? {
-		if preview.state.is_stopped() {
+		if preview.state().is_stopped() {
 			if preview.needs_termination() {
 				sweep.terminate.push(preview);
 			}
 			continue;
 		}
-		if let Some(reason) = preview.expired(now) {
-			preview.stopping(reason);
-			scope.save(&preview).await?;
-			sweep.terminate.push(preview);
-			continue;
-		}
-		if preview.start_expired(now) {
-			preview.stopping(StopReason::StartFailed);
+		if preview.tick(now) {
 			scope.save(&preview).await?;
 			sweep.terminate.push(preview);
 			continue;

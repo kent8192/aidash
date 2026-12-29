@@ -11,7 +11,7 @@ def fixture_runtime(apply, name):
     """
     root = "/etc/aidash/acceptance"
     storage = "/var/lib/aidash/acceptance"
-    keys = ("AIDASH_PROVIDER_FINGERPRINT_KEY", "AIDASH_PROVIDER_STORE_MASTER_KEY")
+    keys = ("AIDASH_APP_API_TOKEN_KEY", "AIDASH_PROVIDER_FINGERPRINT_KEY", "AIDASH_PROVIDER_STORE_MASTER_KEY")
     apply({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": name},
            "stringData": {key: secrets.token_hex(32) for key in keys}})
     apply({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name}, "data": {

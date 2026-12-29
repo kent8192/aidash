@@ -8,7 +8,7 @@ use super::{CallerTask, DurableScopes};
 use aidash_application::{
 	Error, Result,
 	egress::{
-		ConnectionRecord, Direction, EgressScopes, ExternalAdmission,
+		AppApiAdmission, ConnectionRecord, Direction, EgressScopes, ExternalAdmission,
 		ExternalAgentGatewayAdmission, RefusalTally, ScopeSettings,
 	},
 };
@@ -142,5 +142,19 @@ impl EgressScopes for DurableScopes {
 				.await
 		})
 		.await
+	}
+	async fn admit_app_api(
+		&self,
+		credential: &str,
+		method: &str,
+		path: &str,
+	) -> Result<AppApiAdmission> {
+		let scopes = CallerTask(self.clone());
+		let [credential, method, path] = [credential, method, path].map(str::to_owned);
+		on_own_task(async move { scopes.admit_app_api(&credential, &method, &path).await }).await
+	}
+	async fn app_api_active(&self, credential: &str) -> Result<()> {
+		let (scopes, credential) = (CallerTask(self.clone()), credential.to_owned());
+		on_own_task(async move { scopes.app_api_active(&credential).await }).await
 	}
 }

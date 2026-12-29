@@ -53,6 +53,8 @@ pub struct DutyRecord {
 	/// space (#1274).
 	#[field(null = true)]
 	pub scratch_space_id: Option<Uuid>,
+	#[field(null = true)]
+	pub completion_review: Option<bool>,
 	/// The time trigger; None for a Duty that wakes only otherwise.
 	#[field(null = true)]
 	pub trigger: Option<Json<Value>>,
@@ -104,6 +106,21 @@ pub struct DutyRecord {
 	/// (#1011 D4).
 	#[field(null = true)]
 	pub template: Option<Json<Value>>,
+	/// The exact Script tool version that is its Router (#1657).
+	#[field(field_type = "text", null = true)]
+	pub router_tool: Option<String>,
+	/// The exact Script tool version its Watcher runs.
+	#[field(field_type = "text", null = true)]
+	pub watcher_tool: Option<String>,
+	/// The exact Script tool versions an inline Router or Watcher may call.
+	#[field]
+	pub allowed_script_tools: Json<Value>,
+	/// The Conductor carries it out, in place of an Agent or a Playbook (#1659).
+	#[field(default = false)]
+	pub conductor: bool,
+	/// The app Placement a person created it from, if they did. It may be gone.
+	#[field(null = true)]
+	pub app_placement_id: Option<Uuid>,
 }
 
 #[model(app_label = "workspaces", table_name = "duty_ticks")]
@@ -146,6 +163,9 @@ pub struct DutyTickRecord {
 	pub started_by: Option<String>,
 	#[field(null = true)]
 	pub settled_at: Option<DateTime<Utc>>,
+	/// Its Task was handed to the Conductor (#1659).
+	#[field(default = false)]
+	pub conductor: bool,
 }
 
 /// A Duty Trigger other than the clock (#1011): a webhook, another Duty's
@@ -293,6 +313,14 @@ pub struct DutyEventRecord {
 	/// What the Duty's Router decided about it (#1011 D3).
 	#[field(null = true)]
 	pub router: Option<Json<Value>>,
+	/// When it started its Task or was delivered to it. Events do not reach a Task
+	/// in the order of `seq`: results are routed first (#1659).
+	#[field(null = true)]
+	pub delivered_at: Option<DateTime<Utc>>,
+	/// When it was offered to the plans that wait for one of the Duty's events. A wait
+	/// that was still being written then takes it later (#1659).
+	#[field(null = true)]
+	pub observed_at: Option<DateTime<Utc>>,
 }
 
 /// A Task's booking of the next event of a trigger (#1011): the event wakes
@@ -351,11 +379,11 @@ pub struct DutyScriptVersionRecord {
 	/// `router` or `watcher`.
 	#[field(field_type = "text")]
 	pub role: String,
-	/// `python` or `shell`.
-	#[field(field_type = "text")]
-	pub language: String,
-	#[field(field_type = "text")]
-	pub source: String,
+	/// `python`, `shell` or `typescript`. None when it named a Script tool.
+	#[field(field_type = "text", null = true)]
+	pub language: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub source: Option<String>,
 	/// A Watcher's interval when this version was saved.
 	#[field(null = true)]
 	pub every_seconds: Option<i64>,
@@ -363,6 +391,9 @@ pub struct DutyScriptVersionRecord {
 	pub author: String,
 	#[field]
 	pub created_at: DateTime<Utc>,
+	/// The exact Script tool version it named, in place of code (#1657).
+	#[field(field_type = "text", null = true)]
+	pub tool: Option<String>,
 }
 
 /// A Task a Duty started to run its Router or Watcher without a model
@@ -390,17 +421,21 @@ pub struct DutyScriptRunRecord {
 	/// The event a Router decides about.
 	#[field(null = true)]
 	pub event_id: Option<Uuid>,
-	#[field(field_type = "text")]
-	pub language: String,
-	#[field(field_type = "text")]
-	pub source: String,
-	#[field(field_type = "text")]
-	pub stdin: String,
+	/// None when the Task runs a Script tool: its invocation holds the input.
+	#[field(field_type = "text", null = true)]
+	pub language: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub source: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub stdin: Option<String>,
 	#[field]
 	pub created_at: DateTime<Utc>,
 	/// When the Duty applied what the script decided or reported.
 	#[field(null = true)]
 	pub settled_at: Option<DateTime<Utc>>,
+	/// The exact Script tool version it runs, in place of code (#1657).
+	#[field(field_type = "text", null = true)]
+	pub tool: Option<String>,
 }
 
 /// A scheduled future event keyed per `(tenant, node, topic, event_key)` (#1656).

@@ -1,0 +1,1576 @@
+/* Built-in Reports stylesheet aligned with Night Ops tokens and daisyUI CSS
+ * custom property conventions from Collection View. Consumes /_aidash/theme.css
+ * inside the dashboard gateway, with local dark/light fallbacks. */
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --background: #0d0f12;
+  --foreground: #e7e9ec;
+  --surface: #14171c;
+  --raised: #1b1f26;
+  --card: #14171c;
+  --card-foreground: #e7e9ec;
+  --popover: #1b1f26;
+  --popover-foreground: #e7e9ec;
+  --primary: #b5e655;
+  --primary-hover: #c4ef6e;
+  --primary-foreground: #0d0f12;
+  --brand: #b5e655;
+  --brand-soft: rgb(181 230 85 / 0.1);
+  --brand-line: rgb(181 230 85 / 0.38);
+  --secondary: #1b1f26;
+  --secondary-foreground: #e7e9ec;
+  --muted: #1b1f26;
+  --muted-foreground: #8b93a1;
+  --faint: #636b78;
+  --accent: rgb(231 233 236 / 0.06);
+  --destructive: #e5675e;
+  --destructive-foreground: #0d0f12;
+  --destructive-soft: rgb(229 103 94 / 0.12);
+  --warning: #e0a54a;
+  --warning-soft: rgb(224 165 74 / 0.12);
+  --success: #6fbf8f;
+  --success-soft: rgb(111 191 143 / 0.12);
+  --neutral-soft: rgb(139 147 161 / 0.12);
+  --border: #262b33;
+  --border-strong: #323843;
+  --input: #323843;
+  --ring: #b5e655;
+  --radius: 10px;
+  --overlay-shadow: 0 24px 60px rgb(0 0 0 / 0.55), 0 2px 6px rgb(0 0 0 / 0.3);
+  --scrim: rgb(5 6 8 / 0.6);
+  --meter-fill: var(--brand);
+  --meter-neutral: #7d8696;
+
+  --b1: var(--background);
+  --b2: var(--surface);
+  --b3: var(--raised);
+  --bc: var(--foreground);
+  --p: var(--primary);
+  --pc: var(--primary-foreground);
+  --s: var(--secondary);
+  --sc: var(--secondary-foreground);
+  --er: var(--destructive);
+  --erc: var(--destructive-foreground);
+  --wa: var(--warning);
+  --wac: var(--background);
+  --su: var(--success);
+  --suc: var(--background);
+  --in: var(--brand);
+  --inc: var(--primary-foreground);
+  --rounded-box: var(--radius);
+  --rounded-btn: 6px;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --background: #f3f5f7;
+  --foreground: #12161b;
+  --surface: #ffffff;
+  --raised: #eceff3;
+  --card: #ffffff;
+  --card-foreground: #12161b;
+  --popover: #ffffff;
+  --popover-foreground: #12161b;
+  --primary: #b5e655;
+  --primary-hover: #a6dc3f;
+  --primary-foreground: #12161b;
+  --brand: #4a7309;
+  --brand-soft: rgb(122 170 20 / 0.12);
+  --brand-line: rgb(122 170 20 / 0.45);
+  --secondary: #eceff3;
+  --secondary-foreground: #12161b;
+  --muted: #eceff3;
+  --muted-foreground: #556070;
+  --faint: #7a8494;
+  --accent: rgb(18 22 27 / 0.045);
+  --destructive: #c23a32;
+  --destructive-foreground: #ffffff;
+  --destructive-soft: rgb(194 58 50 / 0.1);
+  --warning: #9a5f0a;
+  --warning-soft: rgb(154 95 10 / 0.1);
+  --success: #267a4b;
+  --success-soft: rgb(38 122 75 / 0.1);
+  --neutral-soft: rgb(85 96 112 / 0.1);
+  --border: #dfe3e8;
+  --border-strong: #cdd3db;
+  --input: #cdd3db;
+  --ring: #6a9c12;
+  --overlay-shadow:
+    0 16px 40px rgb(28 38 56 / 0.14), 0 2px 6px rgb(28 38 56 / 0.06);
+  --scrim: rgb(18 22 27 / 0.32);
+  --meter-fill: var(--brand);
+  --meter-neutral: #6b7686;
+
+  --b1: var(--background);
+  --b2: var(--surface);
+  --b3: var(--raised);
+  --bc: var(--foreground);
+  --p: var(--primary);
+  --pc: var(--primary-foreground);
+  --s: var(--secondary);
+  --sc: var(--secondary-foreground);
+  --er: var(--destructive);
+  --erc: var(--destructive-foreground);
+  --wa: var(--warning);
+  --wac: #ffffff;
+  --su: var(--success);
+  --suc: #ffffff;
+  --in: var(--brand);
+  --inc: #ffffff;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  border-color: var(--border);
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--b1);
+  color: var(--bc);
+  font-family:
+    "IBM Plex Sans", "IBM Plex Sans JP", ui-sans-serif, system-ui, sans-serif;
+  font-size: 13px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+html {
+  scroll-behavior: smooth;
+  /* A control's edge has to be seen against its ground (3:1). */
+  --control-border: color-mix(
+    in srgb,
+    var(--muted-foreground) 75%,
+    transparent
+  );
+}
+
+code,
+pre,
+.rp-mono {
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+/* Something to say only once there is something in it. */
+[data-aidash-notice]:empty {
+  display: none;
+}
+
+/* The page that could not load says why instead of looking busy. */
+.rp-frame:has(> #app-notice:not(:empty)) .rp-skeleton {
+  display: none;
+}
+
+/* Fields that apply only to one choice (`When` in views/fields.ts). */
+form:not(:has([name="scope"] [value="node"]:checked)) [data-when="scope-node"],
+form:not(:has([name="period"] [value="cumulative"]:checked))
+  [data-when="period-cumulative"],
+form:not(
+    :has([name="measurement_method"] [value="certified_script"]:checked),
+    :has([name="measurement_method"] [value="aidash_records"]:checked)
+  )
+  [data-when="method-script"],
+form:not(
+    :has([name="measurement_method"] [value="marketplace_measurement"]:checked)
+  )
+  [data-when="method-marketplace"],
+form:not(:has([name="mode"][value="selected"]:checked))
+  [data-when="mode-selected"],
+form:not(:has([name="mode"][value="all_followed"]:checked))
+  [data-when="mode-all"] {
+  display: none;
+}
+
+.rp-frame {
+  min-height: 100vh;
+  padding: 16px 20px 32px;
+}
+
+.rp-main {
+  max-width: 1180px;
+  margin: 0 auto;
+}
+
+.rp-root {
+  display: grid;
+  gap: 10px;
+}
+
+.rp-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.rp-icon circle[r="1.1"],
+.rp-icon circle[r="2.4"] {
+  fill: currentColor;
+  stroke: none;
+}
+
+/* Header: a title line, not a box. */
+.rp-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 2px 2px 4px;
+}
+
+.rp-header-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.rp-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.rp-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--bc);
+}
+
+.rp-tenant {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+
+.rp-subtitle {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+/* The three answers. */
+.rp-glance {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.rp-glance-tile {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  grid-template-areas: "value label" "value detail";
+  align-items: center;
+  column-gap: 12px;
+  padding: 12px 14px;
+  background: var(--b2);
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: var(--rounded-box);
+  color: var(--bc);
+  text-decoration: none;
+  min-width: 0;
+}
+
+.rp-glance-tile:hover {
+  background: var(--b3);
+}
+
+.rp-glance-value {
+  grid-area: value;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 30px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.rp-glance-value .rp-icon {
+  width: 18px;
+  height: 18px;
+}
+
+.rp-glance-label {
+  grid-area: label;
+  font-size: 13px;
+  font-weight: 600;
+  align-self: end;
+}
+
+.rp-glance-detail {
+  grid-area: detail;
+  font-size: 12px;
+  color: var(--muted-foreground);
+  align-self: start;
+  overflow-wrap: anywhere;
+}
+
+.rp-glance-warn {
+  border-left-color: var(--warning);
+}
+
+.rp-glance-warn .rp-glance-value .rp-icon {
+  color: var(--warning);
+}
+
+.rp-glance-ok {
+  border-left-color: var(--success);
+}
+
+.rp-glance-ok .rp-glance-value {
+  color: var(--muted-foreground);
+}
+
+.rp-glance-ok .rp-glance-value .rp-icon {
+  color: var(--success);
+}
+
+.rp-glance-muted .rp-glance-value {
+  color: var(--muted-foreground);
+}
+
+/* Sections. The two that never fold are open ground; the rest are rows. */
+[id^="section-"] {
+  scroll-margin-top: 12px;
+}
+
+/* Inside its section, below a header that has to stay in view. */
+.rp-section-body[id] {
+  scroll-margin-top: 64px;
+}
+
+.rp-section {
+  background: var(--b2);
+  border: 1px solid var(--border);
+  border-radius: var(--rounded-box);
+}
+
+section.rp-section {
+  margin-top: 4px;
+}
+
+.rp-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+}
+
+details.rp-section > summary.rp-section-header {
+  cursor: pointer;
+  list-style: none;
+  border-radius: var(--rounded-box);
+}
+
+details.rp-section > summary.rp-section-header:hover {
+  background: var(--accent);
+}
+
+details.rp-section > summary.rp-section-header::-webkit-details-marker {
+  display: none;
+}
+
+.rp-section-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+section.rp-section .rp-section-title {
+  font-size: 15px;
+}
+
+.rp-section-header.is-empty {
+  padding-block: 7px;
+}
+
+.rp-section-header.is-empty .rp-section-title {
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+
+.rp-section-none {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.rp-section-body {
+  padding: 2px 14px 14px;
+  display: grid;
+  gap: 10px;
+}
+
+.rp-caret {
+  color: var(--muted-foreground);
+  font-size: 11px;
+  width: 10px;
+}
+
+details[open] > summary .rp-caret::before {
+  content: "▾";
+}
+
+details:not([open]) > summary .rp-caret::before {
+  content: "▸";
+}
+
+.rp-caret-down::before {
+  content: "▾";
+  font-size: 10px;
+  color: var(--muted-foreground);
+}
+
+/* Labels and states */
+.rp-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+
+.rp-badge-brand {
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
+  color: var(--brand);
+}
+
+/* Labels keep the text ink; the tone is in the border and the fill. */
+.rp-badge-warning {
+  border-color: var(--warning);
+  background: var(--warning-soft);
+  color: var(--bc);
+}
+
+.rp-badge-success {
+  border-color: var(--success);
+  background: var(--success-soft);
+  color: var(--bc);
+}
+
+.rp-badge-danger {
+  border-color: var(--destructive);
+  background: var(--destructive-soft);
+  color: var(--bc);
+}
+
+/* A number a model wrote: dashed, so it reads as a claim. */
+.rp-badge-self {
+  border-style: dashed;
+  border-color: var(--warning);
+  color: var(--bc);
+  background: transparent;
+}
+
+.rp-badge-self .rp-icon {
+  color: var(--warning);
+}
+
+.rp-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--bc);
+}
+
+.rp-status-ok .rp-icon {
+  color: var(--success);
+}
+
+.rp-status-warn .rp-icon {
+  color: var(--warning);
+}
+
+.rp-status-bad .rp-icon {
+  color: var(--destructive);
+}
+
+.rp-status-muted {
+  color: var(--muted-foreground);
+  font-weight: 500;
+}
+
+/* Buttons */
+.rp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  min-height: 32px;
+  border-radius: var(--rounded-btn);
+  border: 1px solid var(--control-border);
+  background: var(--b3);
+  color: var(--bc);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.rp-btn:hover {
+  background: var(--accent);
+  border-color: var(--muted-foreground);
+}
+
+.rp-btn-primary {
+  background: var(--p);
+  border-color: var(--p);
+  color: var(--pc);
+}
+
+.rp-btn-primary:hover {
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
+}
+
+/* The one thing to do on a row: outlined in the brand colour, not filled. */
+.rp-btn-strong {
+  border-color: var(--brand);
+  color: var(--bc);
+  font-weight: 600;
+}
+
+.rp-btn-danger {
+  border-color: var(--destructive);
+  color: var(--destructive);
+}
+
+.rp-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted-foreground);
+}
+
+.rp-btn-ghost:hover {
+  background: var(--accent);
+  color: var(--bc);
+  border-color: transparent;
+}
+
+.rp-btn-sm {
+  padding: 3px 10px;
+  min-height: 28px;
+  font-size: 12px;
+}
+
+.rp-btn-icon {
+  padding: 0;
+  width: 28px;
+  min-height: 28px;
+}
+
+.htmx-request.rp-btn {
+  opacity: 0.7;
+  cursor: progress;
+}
+
+/* Menus: rare actions behind one control. */
+.rp-menu-list {
+  min-width: 200px;
+  padding: 6px;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--rounded-btn);
+  box-shadow: var(--overlay-shadow);
+}
+
+/* Below the button that opens it; in the middle where that is not supported. */
+@supports (position-area: bottom) {
+  .rp-menu-list {
+    inset: auto;
+    margin: 4px 0;
+    position-area: bottom span-left;
+    position-try-fallbacks: flip-block;
+  }
+}
+
+.rp-menu-list:popover-open {
+  display: grid;
+  gap: 2px;
+}
+
+.rp-menu-item,
+.rp-menu-list .rp-menu-item {
+  justify-content: flex-start;
+  width: 100%;
+  border-color: transparent;
+  background: transparent;
+  min-height: 30px;
+}
+
+.rp-menu-item:hover {
+  background: var(--accent);
+  border-color: transparent;
+}
+
+.rp-confirm > summary {
+  list-style: none;
+}
+
+.rp-confirm > summary::-webkit-details-marker {
+  display: none;
+}
+
+.rp-confirm[open] {
+  display: grid;
+  gap: 6px;
+  padding: 0 0 4px;
+}
+
+.rp-confirm[open] > .rp-note {
+  padding: 0 10px;
+  max-width: 260px;
+  white-space: normal;
+}
+
+.rp-confirm[open] > .rp-btn:not(summary) {
+  margin: 0 10px;
+}
+
+.rp-confirm-inline[open] {
+  flex-basis: 100%;
+}
+
+/* Alerts */
+.rp-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  border-radius: var(--rounded-box);
+  border: 1px solid var(--destructive);
+  background: var(--destructive-soft);
+  color: var(--bc);
+}
+
+.rp-alert-text {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rp-alert-text .rp-icon {
+  margin-top: 3px;
+  color: var(--destructive);
+}
+
+.rp-alert-warning {
+  border-color: var(--warning);
+  background: var(--warning-soft);
+}
+
+.rp-alert-warning .rp-icon {
+  color: var(--warning);
+}
+
+.rp-alert-success {
+  border-color: var(--success);
+  background: var(--success-soft);
+}
+
+.rp-alert-success .rp-icon {
+  color: var(--success);
+}
+
+.rp-alert-info {
+  border-color: var(--border-strong);
+  background: var(--b2);
+}
+
+.rp-alert-info .rp-icon {
+  color: var(--muted-foreground);
+}
+
+/* First run */
+.rp-setup {
+  padding: 14px 16px;
+  background: var(--b2);
+  border: 1px solid var(--brand-line);
+  border-radius: var(--rounded-box);
+  display: grid;
+  gap: 10px;
+}
+
+.rp-setup-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.rp-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+  display: grid;
+  gap: 8px;
+}
+
+.rp-steps > li {
+  counter-increment: step;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-left: 34px;
+  position: relative;
+  min-height: 26px;
+  color: var(--muted-foreground);
+}
+
+.rp-steps > li::before {
+  content: counter(step);
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.rp-steps > li.is-current {
+  color: var(--bc);
+}
+
+.rp-steps > li.is-current::before {
+  border-color: var(--brand);
+  color: var(--brand);
+}
+
+.rp-steps > li > div:first-child {
+  display: grid;
+}
+
+.rp-empty-guide {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  padding: 14px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--rounded-btn);
+}
+
+.rp-empty-title {
+  margin: 0;
+  font-weight: 600;
+}
+
+/* Cards */
+.rp-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 10px;
+}
+
+.rp-grid-kgi {
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+}
+
+.rp-card {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  padding: 12px 14px;
+  background: var(--b3);
+  border: 1px solid var(--border);
+  border-radius: var(--rounded-btn);
+  scroll-margin-top: 12px;
+  min-width: 0;
+}
+
+.rp-card:target,
+.rp-card:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.rp-kgi.is-attention {
+  border-color: var(--warning);
+}
+
+.rp-kpi.is-self-reported .rp-metric-value {
+  color: var(--muted-foreground);
+}
+
+.rp-card-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rp-card-heading {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.rp-card-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--bc);
+  overflow-wrap: anywhere;
+}
+
+.rp-scope {
+  font-size: 12px;
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+}
+
+.rp-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 12px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.rp-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.rp-card-tags:empty {
+  display: none;
+}
+
+.rp-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+.rp-metric-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 10px;
+}
+
+.rp-metric-value {
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--bc);
+}
+
+.rp-kpi .rp-metric-value {
+  font-size: 18px;
+}
+
+.rp-metric-value small {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+
+.rp-metric-target {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.rp-legend-target::before {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 10px;
+  margin-right: 5px;
+  vertical-align: -1px;
+  background: var(--muted-foreground);
+}
+
+.rp-legend-expected::before {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 10px;
+  margin-right: 5px;
+  vertical-align: -1px;
+  background: var(--bc);
+}
+
+/* Meters */
+.rp-meter {
+  display: block;
+  width: 100%;
+  height: 12px;
+}
+
+.rp-meter-thin {
+  height: 8px;
+}
+
+.rp-meter-track {
+  fill: var(--b1);
+  stroke: var(--border-strong);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.rp-meter-fill {
+  fill: var(--meter-fill);
+}
+
+.rp-meter-fill.is-warn {
+  fill: var(--warning);
+}
+
+.rp-meter-fill.is-under {
+  fill: var(--meter-neutral);
+}
+
+.rp-meter-fill.is-over {
+  fill: var(--destructive);
+}
+
+.rp-meter-target,
+.rp-meter-expected {
+  fill: var(--bc);
+}
+
+/* A dark edge keeps a marker visible on a fill as well as on the track. */
+.rp-meter-halo {
+  fill: var(--b1);
+}
+
+/* Lists */
+.rp-list {
+  display: grid;
+  gap: 6px;
+}
+
+.rp-list-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 8px 12px;
+  background: var(--b3);
+  border: 1px solid var(--border);
+  border-radius: var(--rounded-btn);
+}
+
+.rp-item-main {
+  flex: 1 1 240px;
+  min-width: 0;
+  display: grid;
+  gap: 1px;
+}
+
+.rp-item-main > strong {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.rp-item-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.rp-item-action:empty {
+  display: none;
+}
+
+.rp-item-action > .rp-note {
+  max-width: 240px;
+  text-align: right;
+}
+
+.rp-wait {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+
+.rp-wait.is-long {
+  color: var(--bc);
+  font-weight: 600;
+}
+
+.rp-wait.is-long .rp-icon {
+  color: var(--warning);
+}
+
+.rp-more > summary {
+  cursor: pointer;
+  padding: 6px 2px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.rp-more[open] > summary {
+  margin-bottom: 4px;
+}
+
+.rp-goal-summary {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+}
+
+/* Tables */
+.rp-table-wrap {
+  overflow-x: auto;
+}
+
+.rp-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 13px;
+}
+
+.rp-table thead th {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-strong);
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.rp-table tbody th {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.rp-table tbody td,
+.rp-table tbody th {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.rp-table tbody tr:last-child td,
+.rp-table tbody tr:last-child th {
+  border-bottom: none;
+}
+
+.rp-num {
+  text-align: right;
+}
+
+.rp-use {
+  min-width: 150px;
+}
+
+.rp-use > span {
+  display: block;
+}
+
+.rp-use > .rp-meter {
+  margin: 2px 0;
+  max-width: 260px;
+}
+
+.rp-empty {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+
+.rp-empty-ok {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  color: var(--bc);
+}
+
+.rp-empty-ok .rp-icon {
+  color: var(--success);
+  width: 16px;
+  height: 16px;
+}
+
+.rp-note {
+  font-size: 12px;
+  color: var(--muted-foreground);
+  margin: 0;
+}
+
+.rp-note-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--bc);
+}
+
+.rp-note-warn .rp-icon {
+  margin-top: 2px;
+  color: var(--warning);
+}
+
+.rp-proposed-box {
+  border-top: 1px dashed var(--border-strong);
+  padding-top: 10px;
+  display: grid;
+  gap: 6px;
+}
+
+.rp-about {
+  font-size: 12px;
+  color: var(--muted-foreground);
+  padding: 2px;
+}
+
+.rp-about > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  list-style: none;
+  padding: 4px 0;
+}
+
+.rp-about > summary::-webkit-details-marker {
+  display: none;
+}
+
+.rp-about ul {
+  margin: 4px 0 0;
+  padding-left: 22px;
+}
+
+/* Drawer */
+.rp-drawer {
+  position: fixed;
+  inset: 0 0 0 auto;
+  width: min(520px, 100vw);
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  overflow-y: auto;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  border: 0;
+  border-left: 1px solid var(--border-strong);
+  box-shadow: var(--overlay-shadow);
+  padding: 0 18px 18px;
+}
+
+.rp-drawer::backdrop {
+  background: var(--scrim);
+}
+
+/* What it showed last stays out of sight until the new content is there. */
+.rp-drawer.htmx-request > * {
+  visibility: hidden;
+}
+
+.rp-drawer-content {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+}
+
+.rp-drawer-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--popover);
+  border-bottom: 1px solid var(--border);
+  padding: 14px 0 10px;
+}
+
+.rp-drawer-subtitle {
+  margin: 4px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.rp-form {
+  display: grid;
+  gap: 14px;
+}
+
+.rp-group {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--rounded-btn);
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.rp-group > legend,
+.rp-advanced > summary {
+  padding: 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted-foreground);
+}
+
+.rp-advanced > summary {
+  cursor: pointer;
+  padding: 0;
+}
+
+.rp-advanced:not([open]) {
+  gap: 0;
+}
+
+.rp-field {
+  align-content: start;
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.rp-field-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.rp-label {
+  padding: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--bc);
+}
+
+.rp-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.rp-hint-warn {
+  color: var(--bc);
+  padding-left: 8px;
+  border-left: 2px solid var(--warning);
+}
+
+.rp-input,
+.rp-select,
+.rp-textarea {
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  background: var(--b1);
+  color: var(--bc);
+  border: 1px solid var(--control-border);
+  border-radius: var(--rounded-btn);
+  font: inherit;
+  font-size: 13px;
+}
+
+.rp-radios {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+
+.rp-radios > legend {
+  margin-bottom: 4px;
+}
+
+.rp-checks {
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.rp-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+}
+
+.rp-checkbox-row input {
+  accent-color: var(--brand);
+}
+
+.rp-form-actions {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 10px 0 0;
+  background: var(--popover);
+  border-top: 1px solid var(--border);
+}
+
+fieldset.rp-field {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+/* Loading and failure */
+.rp-skeleton {
+  display: grid;
+  gap: 10px;
+}
+
+.rp-skeleton-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.rp-skeleton-surface {
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+  background: var(--b2);
+  border: 1px solid var(--border);
+  border-radius: var(--rounded-box);
+}
+
+.rp-skel-bar {
+  height: 14px;
+  border-radius: 6px;
+  background: linear-gradient(
+    90deg,
+    var(--b3) 25%,
+    var(--border) 50%,
+    var(--b3) 75%
+  );
+  background-size: 200% 100%;
+  animation: rp-shimmer 1.4s ease-in-out infinite;
+}
+
+.rp-skel-title {
+  width: 140px;
+  height: 18px;
+}
+
+.rp-skel-big {
+  width: 40%;
+  height: 30px;
+}
+
+.rp-skel-row {
+  width: 100%;
+}
+
+.rp-skel-short {
+  width: 65%;
+}
+
+.rp-skeleton-caption {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.rp-failure {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  padding: 18px;
+  background: var(--b2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--rounded-box);
+}
+
+.rp-failure h2 {
+  margin: 0;
+  font-size: 15px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rp-failure .rp-icon {
+  color: var(--destructive);
+  width: 16px;
+  height: 16px;
+}
+
+.rp-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@keyframes rp-shimmer {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .rp-skel-bar {
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .rp-meter-fill,
+  .rp-meter-target,
+  .rp-meter-expected {
+    fill: CanvasText;
+  }
+
+  .rp-meter-fill.is-over {
+    fill: Highlight;
+  }
+}
+
+@media (max-width: 640px) {
+  .rp-frame {
+    padding: 10px 10px 24px;
+  }
+
+  .rp-glance {
+    gap: 6px;
+  }
+
+  .rp-glance-tile {
+    grid-template-columns: 1fr;
+    grid-template-areas: "value" "label" "detail";
+    row-gap: 2px;
+    padding: 10px;
+  }
+
+  .rp-glance-value {
+    font-size: 24px;
+  }
+
+  .rp-glance-label {
+    font-size: 12px;
+  }
+
+  .rp-glance-detail {
+    font-size: 11px;
+  }
+
+  .rp-grid,
+  .rp-grid-kgi {
+    grid-template-columns: 1fr;
+  }
+
+  .rp-section-header {
+    padding-inline: 12px;
+  }
+
+  .rp-section-body {
+    padding: 2px 12px 12px;
+  }
+
+  .rp-btn,
+  .rp-btn-sm {
+    min-height: 36px;
+  }
+
+  .rp-btn-icon {
+    width: 36px;
+  }
+
+  .rp-table thead th,
+  .rp-table tbody td,
+  .rp-table tbody th {
+    padding-inline: 6px;
+  }
+
+  .rp-decision {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "main action" "wait action";
+    align-items: center;
+  }
+
+  .rp-decision > .rp-item-main {
+    grid-area: main;
+  }
+
+  .rp-decision > .rp-wait {
+    grid-area: wait;
+  }
+
+  .rp-decision > .rp-item-action {
+    grid-area: action;
+  }
+
+  .rp-item-action > .rp-note {
+    max-width: 130px;
+  }
+
+  .rp-stopped > .rp-item-action > .rp-note {
+    text-align: left;
+    max-width: none;
+  }
+}

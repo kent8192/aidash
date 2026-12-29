@@ -1,3 +1,4 @@
+import { foldVerification } from "../scratch-settings";
 import { useState } from "react";
 import { useI18n } from "../ui";
 import {
@@ -863,6 +864,35 @@ export function StructureFields({
                 saveLoadBalancing({ ...q, completion_criteria })
               }
             />
+            {(["command", "integration_criteria"] as const).map((key) => {
+              const value = q.fold_verification?.[key] ?? "";
+              return (
+                <label key={key}>
+                  {t(key === "command" ? "foldCommand" : "foldCriteria")}
+                  <textarea
+                    className={inputStyle}
+                    key={value}
+                    defaultValue={value}
+                    maxLength={key === "command" ? 2000 : 4000}
+                    onBlur={(event) => {
+                      if (event.target.value === value) return;
+                      const policy = {
+                        ...q.fold_verification,
+                        [key]: event.target.value,
+                      };
+                      saveLoadBalancing({
+                        ...q,
+                        fold_verification: foldVerification(
+                          false,
+                          policy.command ?? "",
+                          policy.integration_criteria ?? "",
+                        ),
+                      });
+                    }}
+                  />
+                </label>
+              );
+            })}
             {limit ? (
               <QueueLimitFields queue={q.queue} editor={limit} why={q.why} />
             ) : (

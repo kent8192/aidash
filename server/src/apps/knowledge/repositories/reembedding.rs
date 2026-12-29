@@ -19,7 +19,7 @@ use crate::{
 	store::Store,
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-use aidash_domain::semantic::indexing::IndexingSpec;
+use aidash_domain::semantic::indexing::{EntryState, IndexingSpec, SwitchReadiness};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -28,7 +28,10 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-pub(crate) async fn sweep(store: &Store) -> Result<()> {
+pub(crate) async fn sweep(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::SemanticMaintenance);
 	let sql = Query::select()
 		.columns(["tenant", "revision"].map(Alias::new))
@@ -41,7 +44,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<()> {
 		.to_string(PostgresQueryBuilder);
 	let tenants: Vec<(String, i64)> = native::query_as(&sql)
 		.columns(&["tenant", "revision"])
-		.fetch_all(store.pool.in_scope(&scope))
+		.fetch_all(store.pool.in_scope_with(outside, &scope))
 		.await?;
 	// Claim inside each slot on its own isolated task so concurrent Tenants
 	// never share an OutsideTx root or hold up local activations behind a slow reply.
@@ -67,7 +70,10 @@ fn rebuild<'a>(
 ) -> futures_util::future::BoxFuture<'a, Result<()>> {
 	Box::pin(async move {
 		if let Some(build) = prepare(store, tenant, revision).await? {
-			build.activate(store).await?;
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async move |outside| build.activate(outside, store).await,
+			))
+			.await?;
 		}
 		Ok(())
 	})
@@ -80,7 +86,7 @@ async fn rebuild_with_outside(
 	revision: i64,
 ) -> Result<()> {
 	if let Some(build) = prepare_with_outside(store, outside, tenant, revision).await? {
-		build.activate(store).await?;
+		build.activate(outside, store).await?;
 	}
 	Ok(())
 }
@@ -91,11 +97,19 @@ struct PreparedSwitch {
 }
 
 impl PreparedSwitch {
-	async fn activate(self, store: &Store) -> Result<()> {
+	async fn activate(
+		self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+	) -> Result<()> {
 		let scope = TenancyScope::tenant(&self.claim.tenant)?;
+		let checks =
+			crate::authorization::identity::OriginChecks::credentials(outside, &store.pool, &scope)
+				.await?;
 		store
 			.pool
-			.scoped(&scope, async |tx| {
+			.scoped_with(outside, &scope, async |tx| {
+				tx.origins = checks;
 				Box::pin(activate(store, tx, &self.claim, self.generations)).await
 			})
 			.await
@@ -121,7 +135,7 @@ async fn prepare_with_outside(
 	// registry, a blocked build and cancellation while awaiting a provider.
 	let Some(mut claim) = store
 		.pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			embedding_settings::claim(tx, tenant, revision).await
 		})
 		.await?
@@ -131,7 +145,7 @@ async fn prepare_with_outside(
 	let mut renewed = Instant::now();
 	let Some((embedding, indexes)) = store
 		.pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			claim.require(tx, false).await?;
 			if !ready(tx, &claim).await? {
 				return Ok(None);
@@ -151,7 +165,7 @@ async fn prepare_with_outside(
 		mutations::validate_index(store, &spec)?;
 		let entries = store
 			.pool
-			.atomic(&scope, async |tx| sources(tx, &index, false).await)
+			.atomic_with(outside, &scope, async |tx| sources(tx, &index, false).await)
 			.await?;
 		let mut points = Vec::with_capacity(entries.len());
 		for source in entries {
@@ -160,7 +174,7 @@ async fn prepare_with_outside(
 			if renewed.elapsed() >= Duration::from_secs(60) {
 				claim = store
 					.pool
-					.atomic(&scope, async |tx| claim.renew(tx).await)
+					.atomic_with(outside, &scope, async |tx| claim.renew(tx).await)
 					.await?;
 				renewed = Instant::now();
 			}
@@ -194,15 +208,14 @@ async fn prepare_with_outside(
 }
 
 async fn ready(tx: &mut dyn TransactionExecutor, claim: &SwitchClaim) -> Result<bool> {
-	Ok(
-		!paid::blocked(tx, &claim.tenant, paid::Build::Switch(claim.revision)).await?
-			&& embedding_settings::drive_reembedding_ready(tx, &claim.tenant, &claim.target)
-				.await?,
-	)
+	let blocked = paid::blocked(tx, &claim.tenant, paid::Build::Switch(claim.revision)).await?;
+	let drives_ready = !blocked
+		&& embedding_settings::drive_reembedding_ready(tx, &claim.tenant, &claim.target).await?;
+	Ok(SwitchReadiness::observe(blocked, drives_ready) == SwitchReadiness::Ready)
 }
 
 fn needs_vector(spec: &IndexingSpec, source: &SwitchSource) -> Result<bool> {
-	if !spec.enabled || source.entry.state != "READY" {
+	if !spec.enabled || EntryState::parse(&source.entry.state)? != EntryState::Ready {
 		return Ok(false);
 	}
 	let input: aidash_domain::semantic::Source =
@@ -464,12 +477,12 @@ async fn publish(tx: &mut dyn TransactionExecutor, plan: Generation) -> Result<(
 	for Point { source, id, digest } in plan.points {
 		let mut entry = source.entry;
 		entry.point_id = id;
-		let state = if digest.is_some() { "READY" } else { "PENDING" };
+		let state = EntryState::reembedded(digest.is_some());
 		let sql = Query::update()
 			.table(Alias::new("semantic_entries"))
 			.value_expr(Alias::new("point_id"), Expr::value(id))
 			.value_expr(Alias::new("index_revision"), Expr::value(plan.revision))
-			.value_expr(Alias::new("state"), Expr::value(state))
+			.value_expr(Alias::new("state"), Expr::value(state.as_str()))
 			.value_expr(Alias::new("attempts"), Expr::value(0))
 			.value_expr(Alias::new("next_attempt"), Expr::cust("clock_timestamp()"))
 			.value_expr(Alias::new("updated_at"), Expr::cust("clock_timestamp()"))

@@ -2,6 +2,96 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DatabaseAuthMode {
+	#[default]
+	WorkloadCertificate,
+	CloudSqlIam,
+	Local,
+}
+
+impl DatabaseAuthMode {
+	pub fn parse(value: &str) -> crate::Result<Self> {
+		match value.trim() {
+			"workload_certificate" => Ok(Self::WorkloadCertificate),
+			"cloud_sql_iam" => Ok(Self::CloudSqlIam),
+			"local" => Ok(Self::Local),
+			_ => Err(crate::Error::Invalid(
+				"invalid database_auth_mode; expected workload_certificate, cloud_sql_iam, or local"
+					.into(),
+			)),
+		}
+	}
+
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::WorkloadCertificate => "workload_certificate",
+			Self::CloudSqlIam => "cloud_sql_iam",
+			Self::Local => "local",
+		}
+	}
+}
+
+pub const KNOWN_DATABASE_ROLES: &[&str] = &[
+	"aidash_owner",
+	"aidash_server",
+	"aidash_worker",
+	"aidash_egress",
+	"aidash_preview",
+	"aidash_runner",
+	"aidash_memory_recovery",
+];
+
+pub fn resolve_aidash_database_role(
+	username: &str,
+	configured_role: Option<&str>,
+) -> crate::Result<String> {
+	if let Some(role) = configured_role
+		.map(str::trim)
+		.filter(|role| !role.is_empty())
+	{
+		if KNOWN_DATABASE_ROLES.contains(&role) {
+			return Ok(role.to_owned());
+		}
+		return Err(crate::Error::Invalid(format!(
+			"unknown Aidash database role '{role}'"
+		)));
+	}
+	if KNOWN_DATABASE_ROLES.contains(&username) {
+		return Ok(username.to_owned());
+	}
+	let local_part = username.split('@').next().unwrap_or(username);
+	for (prefix, role) in [
+		("aidash-memory-recovery", "aidash_memory_recovery"),
+		("aidash_memory_recovery", "aidash_memory_recovery"),
+		("aidash-owner", "aidash_owner"),
+		("aidash_owner", "aidash_owner"),
+		("aidash-migration", "aidash_owner"),
+		("aidash-server", "aidash_server"),
+		("aidash_server", "aidash_server"),
+		("aidash-worker", "aidash_worker"),
+		("aidash_worker", "aidash_worker"),
+		("aidash-egress", "aidash_egress"),
+		("aidash_egress", "aidash_egress"),
+		("aidash-preview", "aidash_preview"),
+		("aidash_preview", "aidash_preview"),
+		("aidash-runner", "aidash_runner"),
+		("aidash_runner", "aidash_runner"),
+	] {
+		if local_part == prefix
+			|| local_part
+				.strip_prefix(prefix)
+				.is_some_and(|rest| rest.starts_with('-') || rest.starts_with('_'))
+		{
+			return Ok(role.to_owned());
+		}
+	}
+	Err(crate::Error::Invalid(
+		"Cloud SQL IAM authentication requires workload.expected_database_role or a role-bound service account username".into(),
+	))
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Workload {
@@ -174,5 +264,39 @@ mod tests {
 		let worker = Workload::Worker.validity().chain(now, cell_end).unwrap();
 		assert_eq!(worker.renew_at, now + TimeDelta::minutes(40));
 		assert_eq!(worker.expires_at, now + TimeDelta::hours(1));
+	}
+
+	#[test]
+	fn database_auth_modes_and_iam_role_resolution_fail_closed() {
+		assert_eq!(
+			DatabaseAuthMode::default(),
+			DatabaseAuthMode::WorkloadCertificate
+		);
+		for (text, mode) in [
+			(
+				"workload_certificate",
+				DatabaseAuthMode::WorkloadCertificate,
+			),
+			("cloud_sql_iam", DatabaseAuthMode::CloudSqlIam),
+			("local", DatabaseAuthMode::Local),
+		] {
+			assert_eq!(DatabaseAuthMode::parse(text).unwrap(), mode);
+			assert_eq!(mode.as_str(), text);
+		}
+		assert!(DatabaseAuthMode::parse("password").is_err());
+		assert_eq!(
+			resolve_aidash_database_role("aidash-server@aidash-prod.iam", None).unwrap(),
+			"aidash_server"
+		);
+		assert_eq!(
+			resolve_aidash_database_role("aidash-worker-pr-42@aidash-nonprod.iam", None).unwrap(),
+			"aidash_worker"
+		);
+		assert_eq!(
+			resolve_aidash_database_role("custom-sa@project.iam", Some("aidash_runner")).unwrap(),
+			"aidash_runner"
+		);
+		assert!(resolve_aidash_database_role("custom-sa@project.iam", None).is_err());
+		assert!(resolve_aidash_database_role("aidash_server", Some("postgres")).is_err());
 	}
 }

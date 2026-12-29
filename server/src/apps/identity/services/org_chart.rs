@@ -238,7 +238,7 @@ impl TenantAdministrations {
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 	) -> Result<OrgChart> {
-		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		let since = chart::month_start(Utc::now());
 		let (threads, duty_administrator) = duty_visibility(
 			outside,
@@ -330,6 +330,7 @@ impl TenantAdministrations {
 							requester: duty.requester.clone(),
 							agent: duty.definition.agent.clone(),
 							playbook: duty.definition.playbook.clone(),
+							conductor: duty.definition.conductor,
 							created_by_task: creating.get(&duty.id).copied(),
 						})
 					})

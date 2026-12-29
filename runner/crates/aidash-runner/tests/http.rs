@@ -1,5 +1,7 @@
 use aidash_runner::*;
-use aidash_runner_protocol::{control::*, isolated::*, job::*, task::*, version::*, *};
+use aidash_runner_protocol::{
+	app_pod::*, control::*, isolated::*, job::*, script::*, task::*, version::*, *,
+};
 use axum::{
 	body::{Body, Bytes},
 	http::request::Parts,
@@ -31,6 +33,7 @@ struct Controller {
 	done: Notify,
 	chunks: std::sync::Mutex<std::collections::HashMap<Uuid, Vec<u8>>>,
 	polls: std::sync::Mutex<Vec<(Option<Uuid>, u64)>>,
+	standby: std::sync::atomic::AtomicBool,
 }
 fn stale() -> Failure {
 	Failure::new(
@@ -205,6 +208,34 @@ task_calls!(GuestControl {
 	start_preview(PreviewStartRequest) -> PreviewTarget = {"operation_id":"","address":"10.0.0.2:1"};
 	stop_preview(OperationRequest) -> CommandResult = {"operation_id":"preview-stop","status":"cancelled"};
 });
+task_calls!(ScriptControl {
+	run_script(ScriptRun) -> ScriptReceipt = {"operation_id":Uuid::nil(),"status":"running","ok":false,"termination_confirmed":false};
+	stop_script(ScriptStop) -> ScriptReceipt = {"operation_id":Uuid::max(),"status":"running","ok":false,"termination_confirmed":false};
+}
+	async fn test_script(&self, test: ScriptTest) -> Reply<ScriptReceipt> {
+		Ok(serde_json::from_value(json!({"operation_id":test.operation_id,"status":"running","ok":false,"termination_confirmed":false})).unwrap())
+	}
+);
+#[async_trait::async_trait]
+impl AppPodControl for Controller {
+	async fn ensure_app_pod(&self, _: EnsureAppPod) -> Reply<AppPodState> {
+		Ok(AppPodState::Starting)
+	}
+	async fn receive_app_package(&self, _: &str, package: Bytes) -> Reply<AppPackageReceived> {
+		Ok(AppPackageReceived {
+			received: package.len() > 2 << 20,
+		})
+	}
+	async fn stop_app_pods(&self, _: StopAppPods) -> Reply<AppPodsStopped> {
+		Ok(AppPodsStopped { ending: 1 })
+	}
+	async fn list_app_pods(&self) -> Reply<Vec<AppPodSummary>> {
+		Ok(vec![])
+	}
+	async fn call_app_tool(&self, _: CallAppTool) -> Reply<AppToolReply> {
+		Ok(AppToolReply::Succeeded { output: json!(1) })
+	}
+}
 /// How a route answers a body it does not accept: a size over its own limit
 /// names itself, so that nobody looks for a fault in the content (#2197).
 fn refused_body(size: usize, limit: usize) -> (u16, &'static str) {
@@ -406,6 +437,9 @@ impl CapacityControl for Controller {
 }
 #[async_trait::async_trait]
 impl ControlPlane for Controller {
+	fn is_leader(&self) -> bool {
+		!self.standby.load(std::sync::atomic::Ordering::Acquire)
+	}
 	async fn health(&self) -> Reply<RunnerHealth> {
 		Ok(RunnerHealth {
 			protocol: "aidash-runner/1".into(),
@@ -697,6 +731,34 @@ async fn task_layer_routes_take_their_own_requests_only() {
 	let (status, _, refusal) = call(route, "").await;
 	assert_eq!(status, 400);
 	assert!(refusal.contains("invalid_request"), "{refusal}");
+}
+
+/// Active-Standby Runner gating (ADR 0278): standby replicas continue answering
+/// liveness probes (`/v1/health`, `/v3/health`) while rejecting mutating and
+/// control traffic with 503 `runner_unavailable`.
+#[tokio::test]
+async fn standby_runner_allows_health_and_refuses_control_routes_with_503() {
+	let (addr, plane) = start(Auth::Loopback).await;
+	plane
+		.standby
+		.store(true, std::sync::atomic::Ordering::Release);
+	for health in ["GET /v1/health", "GET /v3/health"] {
+		let (status, _) = exchange(addr, health, "").await;
+		assert_eq!(status, 200, "{health}");
+	}
+	let ensure = sent("pod_ensure").to_string();
+	for (route, body) in [
+		("GET /v3/task-pods/observations", ""),
+		("GET /v1/allocations/receipts", ""),
+		(
+			"POST /v3/tasks/00000000-0000-0000-0000-000000000004/pods/ensure",
+			ensure.as_str(),
+		),
+	] {
+		let (status, refusal) = exchange(addr, route, body).await;
+		assert_eq!(status, 503, "{route}: {refusal}");
+		assert!(refusal.contains("runner_unavailable"), "{route}: {refusal}");
+	}
 }
 
 /// One request, and its status and body.
@@ -1419,6 +1481,9 @@ async fn workload_authorization_and_rotation() {
 			("activity", "blue", "/v3/external-agent-jobs", 403),
 			("activity", "blue", "/v2/pods/health", 403),
 			("activity", "blue", "/v3/tasks/t/commands/submit", 403),
+			("server", "", "/v3/app-pods", 200),
+			("preview-gateway", "blue", "/v3/app-pods", 403),
+			("preview-gateway", "blue", "/v3/health", 403),
 		] {
 			let (cert, key) = leaf(issuer, role, cell);
 			let mut roots = RootCertStore::empty();
@@ -1456,6 +1521,32 @@ async fn workload_authorization_and_rotation() {
 				}
 			}
 		}
+	}
+}
+
+#[tokio::test]
+async fn app_pods_have_routes_of_their_own() {
+	let (addr, _) = start(Auth::Loopback).await;
+	let key = json!({"tenant":"acme","app":"acme.board","version":"1.0.0","package":"0"});
+	// A package is larger than the limit of other requests.
+	let package = "x".repeat(3 << 20);
+	let mut call = key.clone();
+	call["tool"] = json!("clock");
+	call["input"] = json!({});
+	call["token"] = json!("t");
+	call["seconds"] = json!(1);
+	for (path, body, answer) in [
+		("/ensure", key.to_string(), r#"{"state":"starting"}"#),
+		("/app-1/package", package, r#"{"received":true}"#),
+		("/stop", key.to_string(), r#"{"ending":1}"#),
+		(
+			"/tools/call",
+			call.to_string(),
+			r#"{"outcome":"succeeded","output":1}"#,
+		),
+	] {
+		let route = format!("POST /v3/app-pods{path}");
+		assert_eq!(exchange(addr, &route, &body).await, (200, answer.into()));
 	}
 }
 

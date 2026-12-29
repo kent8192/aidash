@@ -59,7 +59,10 @@ fn claimable(query: &mut reinhardt::query::SelectStatement) {
 /// claiming it, so the worker can reserve its spool first. The size is 0 for
 /// a checkpoint without a recorded one: it predates provenance and fails
 /// without reading its archive.
-pub(super) async fn peek(store: &Store) -> Result<Option<(Uuid, u64)>> {
+pub(super) async fn peek(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<Option<(Uuid, u64)>> {
 	let mut next = Query::select();
 	next.expr_as(Expr::col((COMMANDS, "id")), "command")
 		.expr_as(
@@ -74,9 +77,9 @@ pub(super) async fn peek(store: &Store) -> Result<Option<(Uuid, u64)>> {
 	claimable(&mut next);
 	next.order_by((COMMANDS, "next_attempt_at"), Order::Asc)
 		.limit(1);
-	let mut tx = store.control_pool.begin(&scope()).await?;
+	let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
 	let row = query(&next.to_string(PostgresQueryBuilder))
-		.fetch_optional(&mut *tx)
+		.fetch_optional(&mut **tx)
 		.await?;
 	tx.commit().await?;
 	row.map(|row| {
@@ -103,16 +106,21 @@ pub(super) struct Claimed {
 /// Claim `command`, whose spool the worker prepared for. `None` when another
 /// worker took it, or holds its row, since [`peek`]. The worker's reservation
 /// was sized for this command alone, so it never claims another instead.
-pub(super) async fn claim(store: &Store, command: Uuid, timing: Timing) -> Result<Option<Claimed>> {
+pub(super) async fn claim(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	command: Uuid,
+	timing: Timing,
+) -> Result<Option<Claimed>> {
 	let mut next = Query::select();
 	next.column((COMMANDS, "id"))
 		.from(COMMANDS)
 		.and_where(Expr::col((COMMANDS, "id")).eq(Expr::value(command)));
 	claimable(&mut next);
 	let token = Uuid::new_v4();
-	let mut tx = store.control_pool.begin(&scope()).await?;
+	let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
 	let Some(id) = lock_order::scalar_optional::<Uuid>(
-		&mut *tx,
+		&mut **tx,
 		LockResource::MaterializeClaims,
 		vec![LockKey::Uuid(command)],
 		LockMode::Update,
@@ -137,7 +145,7 @@ pub(super) async fn claim(store: &Store, command: Uuid, timing: Timing) -> Resul
 			.returning(["tenant", "scratch_space_id", "layer_id", "checkpoint_id"].map(Alias::new))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut *tx)
+	.fetch_one(&mut **tx)
 	.await?;
 	tx.commit().await?;
 	let layer: Option<Uuid> = row.try_get("layer_id")?;
@@ -268,7 +276,11 @@ impl Drop for Heartbeat {
 
 /// Extend every claim this process holds. A claim that already lapsed, or
 /// that another worker took over, is marked lost and not extended.
-pub(super) async fn renew(store: &Store, timing: Timing) -> Result<()> {
+pub(super) async fn renew(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	timing: Timing,
+) -> Result<()> {
 	let held: Vec<(Uuid, Uuid, Arc<AtomicBool>)> = HELD
 		.lock()
 		.unwrap_or_else(PoisonError::into_inner)
@@ -279,7 +291,7 @@ pub(super) async fn renew(store: &Store, timing: Timing) -> Result<()> {
 		if lost.load(Ordering::Acquire) {
 			continue;
 		}
-		let mut tx = store.control_pool.begin(&scope()).await?;
+		let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
 		let renewed = query(
 			&Query::update()
 				.table(Alias::new(COMMANDS))
@@ -289,7 +301,7 @@ pub(super) async fn renew(store: &Store, timing: Timing) -> Result<()> {
 				.and_where(Expr::col("claim_expires_at").gt(clock()))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(&mut *tx)
+		.execute(&mut **tx)
 		.await?
 		.rows_affected();
 		tx.commit().await?;

@@ -216,11 +216,9 @@ async fn connect_replaces_client_credentials_and_relays_both_directions() {
 #[tokio::test]
 async fn an_unavailable_gateway_returns_bad_gateway() {
 	timeout(Duration::from_secs(10), async {
-		// Keep this endpoint bound but never listen. Dropping a listener here
-		// lets another CLI fixture claim the port before the proxy dials it.
-		let reserved = tokio::net::TcpSocket::new_v4().unwrap();
-		reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-		let (proxy, port) = start_proxy(reserved.local_addr().unwrap()).await;
+		// No listener can own port zero. A released port can be reused by
+		// another fixture, and a bound non-listener can time out on macOS.
+		let (proxy, port) = start_proxy("127.0.0.1:0".parse().unwrap()).await;
 		let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
 		client
 			.write_all(b"CONNECT example.org:443 HTTP/1.1\r\n\r\n")
@@ -232,7 +230,6 @@ async fn an_unavailable_gateway_returns_bad_gateway() {
 				.starts_with("HTTP/1.1 502")
 		);
 		stop_proxy(proxy).await;
-		drop(reserved);
 	})
 	.await
 	.unwrap();

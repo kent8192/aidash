@@ -6,6 +6,9 @@ use aidash_domain::scratch::{HostAllowlist, ScratchState};
 use async_trait::async_trait;
 use uuid::Uuid;
 
+use crate::apps::execution::repositories::tools::script::{
+	INLINE_SCRIPT, SCRIPT_COMMAND, active_command,
+};
 use crate::apps::execution::repositories::{
 	egress::ServiceSecrets, egress_credentials as credentials,
 };
@@ -55,10 +58,12 @@ impl RunCredentials {
 	}
 }
 
-pub(crate) fn is_browser_credential(credential: &str) -> bool {
+/// Whether the credential's own hosts replace the Scratch Space's: the Agent
+/// Browser's wider choice (ADR 0163), or none for a Script tool (#1657).
+pub(crate) fn decides_hosts(credential: &str) -> bool {
 	credential
 		.split_once('.')
-		.is_some_and(|(kind, _)| kind == credentials::BROWSER)
+		.is_some_and(|(kind, _)| kind == credentials::BROWSER || kind == SCRIPT_COMMAND)
 }
 
 /// Applies a Scratch Space's current settings under the operator's and Tenant's
@@ -79,6 +84,7 @@ impl ScratchAuthority {
 
 	async fn issue(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		kind: &'static str,
 		tenant: &str,
 		space: Uuid,
@@ -91,13 +97,14 @@ impl ScratchAuthority {
 		// ADR 0234).
 		self.store
 			.control_pool
-			.scoped(&scope, async |tx| {
+			.scoped_with(outside, &scope, async |tx| {
 				credentials::Owner {
 					kind,
 					tenant,
 					space: Some(space),
 					run: (kind != credentials::PREPARATION).then_some(owner),
 					id: owner,
+					invocation: None,
 					subject: None,
 					key_owner: None,
 					expires: None,
@@ -110,6 +117,7 @@ impl ScratchAuthority {
 	/// The Run's credential this process holds, or a new one (#1822).
 	async fn reuse(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		kind: &'static str,
 		tenant: &str,
 		space: Uuid,
@@ -120,27 +128,48 @@ impl ScratchAuthority {
 		if let Some(credential) = cache.cached(&key, std::time::Instant::now()) {
 			return Ok(credential);
 		}
-		let credential = self.issue(kind, tenant, space, run).await?;
+		let credential = self.issue(outside, kind, tenant, space, run).await?;
 		Ok(cache.keep(key, credential, std::time::Instant::now()))
 	}
-	pub async fn credential(&self, tenant: &str, space: Uuid, run: Uuid) -> crate::Result<String> {
-		self.reuse(credentials::RUN, tenant, space, run).await
-	}
-	pub async fn browser_credential(
+	pub async fn credential(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		space: Uuid,
 		run: Uuid,
 	) -> crate::Result<String> {
-		self.reuse(credentials::BROWSER, tenant, space, run).await
+		self.reuse(outside, credentials::RUN, tenant, space, run)
+			.await
+	}
+	pub async fn browser_credential(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		space: Uuid,
+		run: Uuid,
+	) -> crate::Result<String> {
+		self.reuse(outside, credentials::BROWSER, tenant, space, run)
+			.await
+	}
+	/// The credential of a Duty's inline Router or Watcher script. The App API
+	/// answers it with Records only; hosts and services stay the Run's (#1657).
+	pub async fn inline_script_credential(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		space: Uuid,
+		run: Uuid,
+	) -> crate::Result<String> {
+		self.reuse(outside, INLINE_SCRIPT, tenant, space, run).await
 	}
 	pub async fn preparation_credential(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		space: Uuid,
 		operation: Uuid,
 	) -> crate::Result<String> {
-		self.issue(credentials::PREPARATION, tenant, space, operation)
+		self.issue(outside, credentials::PREPARATION, tenant, space, operation)
 			.await
 	}
 
@@ -195,6 +224,7 @@ impl ScratchAuthority {
 		};
 		Ok(Some(ScopeSettings {
 			run_id: None,
+			services: None,
 			id: ScopeId {
 				tenant: tenant.to_owned(),
 				node: found.node.to_string(),
@@ -223,14 +253,16 @@ impl ScopeAuthority for ScratchAuthority {
 					.ok_or(aidash_application::Error::Unauthorized)?;
 				let tenant = record.tenant;
 				let run = record.owner_id;
+				let invocation = record.invocation_id;
 				let kind = record.kind;
 				let preparation = kind == credentials::PREPARATION;
 				let mut home_ceiling = None;
+				let mut services = None;
 				if !preparation {
 					use crate::apps::execution::capabilities::models::egress::RunRevocation;
 					use reinhardt::db::orm::Model;
 					let scope = TenancyScope::tenant(&tenant)?;
-					let (revoked_empty, ceiling) = self
+					let (revoked_empty, ceiling, command) = self
 						.store
 						.pool
 						.scoped_with(outside, &scope, async |tx| {
@@ -251,13 +283,26 @@ impl ScopeAuthority for ScratchAuthority {
 									run,
 								)
 								.await;
-							Ok((revoked.is_empty(), ceiling))
+							let command = if kind == SCRIPT_COMMAND {
+								Some(active_command(&mut **tx, &tenant, run, invocation).await)
+							} else {
+								None
+							};
+							Ok((revoked.is_empty(), ceiling, command))
 						})
 						.await?;
 					if !revoked_empty {
 						return Err(aidash_application::Error::ForbiddenBecause(
 							aidash_domain::ForbiddenReason::AuthorityChanged,
 						));
+					}
+					// A Script tool reaches only the External services it declares.
+					if let Some(command) = command {
+						services = Some(
+							command
+								.map_err(aidash_application::Error::from)?
+								.external_services(),
+						);
 					}
 					home_ceiling = ceiling.map_err(aidash_application::Error::from)?;
 				}
@@ -267,6 +312,12 @@ impl ScopeAuthority for ScratchAuthority {
 					.ok_or(aidash_application::Error::Unauthorized)?;
 				settings.run_id = if preparation { None } else { Some(run) };
 				settings.allowed_hosts.home_ceiling = home_ceiling;
+				settings.services = services;
+				if kind == SCRIPT_COMMAND {
+					// No Declared Effect names a host, so a Script tool opens none.
+					settings.allowed_hosts.allow_all = false;
+					settings.allowed_hosts.hosts = vec![];
+				}
 				if kind == credentials::BROWSER {
 					// Any host the Agent Browser asks for, held to the Deployment's
 					// off-switch and the Tenant's explicit host list through

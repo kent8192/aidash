@@ -286,6 +286,7 @@ struct Worker {
 	versions: Vec<Version>,
 
 	last_progress: Instant,
+	furthest_offset: Option<u64>,
 	last_extend: Option<Instant>,
 }
 
@@ -297,6 +298,7 @@ impl Worker {
 			base,
 			versions,
 			last_progress: Instant::now(),
+			furthest_offset: None,
 			last_extend: None,
 		}
 	}
@@ -442,7 +444,19 @@ impl Worker {
 		self.check_stall()
 	}
 
+	/// HEAD can confirm a PATCH whose reply was lost. Keep the greatest
+	/// confirmed offset across retries and claim changes so replaying a
+	/// discarded prefix after a checksum failure cannot mask a stall.
+	fn observe_offset(&mut self, offset: u64, complete: bool) {
+		let furthest = self.furthest_offset.get_or_insert(offset);
+		if complete || offset > *furthest {
+			self.last_progress = Instant::now();
+			*furthest = offset;
+		}
+	}
+
 	async fn upload(&mut self, digest: Digest) -> std::result::Result<(), Stop> {
+		self.furthest_offset = None;
 		let Some(directory) = self.target.directory.clone() else {
 			return self.send_blob(digest, None).await;
 		};
@@ -453,20 +467,15 @@ impl Worker {
 			digest,
 			owner: Uuid::new_v4(),
 		};
-		let mut previous = None;
 		loop {
 			self.check_stall()?;
 			// Another replica may already have finished, or may still be
 			// making progress. A follower never opens its own source reader.
 			if let Some(head) = self.head(digest).await {
+				self.observe_offset(head.offset, head.length == Some(head.offset));
 				if head.length == Some(head.offset) {
-					self.last_progress = Instant::now();
 					return Ok(());
 				}
-				if previous.is_some_and(|at| head.offset > at) {
-					self.last_progress = Instant::now();
-				}
-				previous = Some(head.offset);
 			}
 			let Some(remaining) = self
 				.claim_action(&*directory, &claim, StagingAction::Take)
@@ -508,8 +517,8 @@ impl Worker {
 				self.retry_later().await?;
 				continue;
 			};
-			if head.length.is_some_and(|l| l == head.offset) {
-				self.last_progress = Instant::now();
+			self.observe_offset(head.offset, head.length == Some(head.offset));
+			if head.length == Some(head.offset) {
 				return Ok(());
 			}
 			if source.as_ref().is_none_or(|s| s.position != head.offset) {
@@ -529,7 +538,8 @@ impl Worker {
 			}
 			// The length is declared once the end of the blob is seen.
 			let declared = head.length.or(end.then(|| head.offset + body.len() as u64));
-			let finished = declared.is_some_and(|l| l == head.offset + body.len() as u64);
+			let next_offset = head.offset + body.len() as u64;
+			let finished = declared == Some(next_offset);
 			// Prepare the TLS client before verifying the final lease budget so
 			// client setup cannot consume the verified PATCH window.
 			self.check_stall()?;
@@ -579,14 +589,14 @@ impl Worker {
 						self.retry_later().await?;
 						continue;
 					};
-					if fresh_head.length.is_some_and(|l| l == fresh_head.offset) {
-						self.last_progress = Instant::now();
+					self.observe_offset(
+						fresh_head.offset,
+						fresh_head.length == Some(fresh_head.offset),
+					);
+					if fresh_head.length == Some(fresh_head.offset) {
 						return Ok(());
 					}
 					if fresh_head.offset != patch_head.offset {
-						if fresh_head.offset > patch_head.offset {
-							self.last_progress = Instant::now();
-						}
 						source = None;
 						continue;
 					}
@@ -627,7 +637,7 @@ impl Worker {
 				.await
 			{
 				Some(204) => {
-					self.last_progress = Instant::now();
+					self.observe_offset(next_offset, finished);
 					self.extend_leases().await;
 					if finished {
 						return Ok(());

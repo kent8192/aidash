@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Admit and activate swap space on GitHub-hosted Linux runners so aidash_server
 # codegen does not trigger the host OOM killer or drop the runner agent
-# (ADR 0264, #1865).
+# (ADR 0269, ADR 0264, #1865).
 #
 # Admission contract:
 # - Target usable swap:  AIDASH_CI_SWAP_GIB (default 16 GiB)
 # - Minimum usable swap: AIDASH_CI_SWAP_MIN_GIB (default 8 GiB; fails closed below minimum)
-# - Disk reserve: AIDASH_CI_SWAP_RESERVE_GIB (default 12 GiB kept free on /)
+# - Disk reserve:        AIDASH_CI_SWAP_RESERVE_GIB (default 12 GiB kept free on /)
+# - `--verify` re-checks active swap and the root disk reserve after cache restore.
 # - Idempotent path verifies active swap size meets the minimum and recreates
 #   any undersized swapfile instead of silently accepting it.
 set -euo pipefail

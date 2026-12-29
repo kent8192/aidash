@@ -152,7 +152,7 @@ impl ProviderAccess for DutyAccess {
 			.await?;
 		if matches!(source, Source::Plan { .. }) {
 			let (service, pin) = self.plan()?;
-			return service.usable_with(outside, pin).await;
+			return service.usable(outside, pin).await;
 		}
 		self.inner.check(outside, &pinned, endpoint, source).await
 	}
@@ -171,7 +171,7 @@ impl ProviderAccess for DutyAccess {
 			let (service, pin) = self.plan()?;
 			return Ok(Access {
 				endpoint: endpoint.to_owned(),
-				bearer: service.bearer_with(outside, pin).await?,
+				bearer: service.bearer(outside, pin).await?,
 				keyless: None,
 			});
 		}
@@ -191,11 +191,10 @@ impl ProviderAccess for DutyAccess {
 			.permits(Destination::PlanConnection)?;
 		let (service, pin) = self.plan()?;
 		match disposition {
-			Disposition::RefreshThenReconnect => service.refresh_rejected_with(outside, pin).await,
-			Disposition::MarkIneligible => service
-				.mark_ineligible_with(outside, pin)
-				.await
-				.map(|()| false),
+			Disposition::RefreshThenReconnect => service.refresh_rejected(outside, pin).await,
+			Disposition::MarkIneligible => {
+				service.mark_ineligible(outside, pin).await.map(|()| false)
+			}
 			Disposition::Fail(_) | Disposition::Transient => Ok(false),
 		}
 	}

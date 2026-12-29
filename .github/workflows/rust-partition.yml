@@ -58,13 +58,21 @@ jobs:
             '${{ inputs.partition }}' \
             '${{ github.sha }}' \
             '${{ inputs.coverage }}'
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        # core_capabilities runs the shipped Reports app and its Script tools.
+        if: inputs.partition == 'execution'
+        with:
+          # The version the App Pod image runs.
+          deno-version: 2.9.8
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         if: inputs.partition != 'foundation'
         with:
           pattern: rust-test-postgres
           merge-multiple: true
           path: ${{ runner.temp }}/test-postgres
-      - name: Test the selected partition with disposable services
+      - name: Verify swap and disk reserve after archive downloads
+        run: scripts/setup-ci-swap.sh --verify
+      - name: Test the selected partition with shared disposable services
         env:
           AIDASH_TEST_POSTGRES_ARCHIVE: ${{ runner.temp }}/test-postgres
         # A retry whose archive expired builds here.

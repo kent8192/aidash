@@ -282,16 +282,29 @@ impl VectorIndex for Transport {
 		point: Uuid,
 	) -> aidash_application::Result<()> {
 		provider(config)?;
-		native::query(
-			&Query::delete()
-				.from_table(Alias::new("semantic_vectors"))
-				.and_where(Expr::col(Alias::new("collection")).eq(collection))
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(point)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(self.pool.in_scope(&CLEANUP))
-		.await?;
-		Ok(())
+		let pool = self.pool.clone();
+		let collection = collection.to_owned();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &CLEANUP, async |tx| {
+					native::query(
+						&Query::delete()
+							.from_table(Alias::new("semantic_vectors"))
+							.and_where(Expr::col(Alias::new("collection")).eq(collection.as_str()))
+							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(point)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut **tx)
+					.await?;
+					Ok(())
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value.map_err(Into::into)
 	}
 	async fn delete_collection(
 		&self,
@@ -332,6 +345,7 @@ impl VectorIndex for Transport {
 	}
 	async fn query(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		config: &VectorConfig,
 		collection: &str,
 		values: &[f32],
@@ -369,12 +383,10 @@ impl VectorIndex for Transport {
 			.limit(limit as u64)
 			.to_string(PostgresQueryBuilder);
 		let rows = native::query(&sql)
-			.fetch_all(
-				self.pool
-					.in_scope(&aidash_application::tenancy::TenancyScope::tenant(
-						filter.tenant,
-					)?),
-			)
+			.fetch_all(self.pool.in_scope_with(
+				outside,
+				&aidash_application::tenancy::TenancyScope::tenant(filter.tenant)?,
+			))
 			.await
 			.map_err(lookup_failure)?;
 		rows.iter()
@@ -390,6 +402,7 @@ impl VectorIndex for Transport {
 	}
 	async fn present(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		config: &VectorConfig,
 		collection: &str,
 		tenant: &str,
@@ -408,10 +421,10 @@ impl VectorIndex for Transport {
 				.and_where(Expr::col(Alias::new("id")).is_in(ids.iter().copied().map(Expr::value)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_one(
-			self.pool
-				.in_scope(&aidash_application::tenancy::TenancyScope::tenant(tenant)?),
-		)
+		.scalar_one(self.pool.in_scope_with(
+			outside,
+			&aidash_application::tenancy::TenancyScope::tenant(tenant)?,
+		))
 		.await
 		.map_err(lookup_failure)?;
 		Ok(count as usize == ids.iter().collect::<std::collections::BTreeSet<_>>().len())
@@ -421,6 +434,7 @@ impl VectorIndex for Transport {
 #[cfg(test)]
 mod database_failure_tests {
 	use super::*;
+	use crate::database::fixture::PoolFixture as _;
 
 	#[tokio::test]
 	async fn pool_timeout_reaches_database_unavailable_recovery() {

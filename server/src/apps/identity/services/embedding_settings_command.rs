@@ -19,8 +19,13 @@ use aidash_application::{embedding::EmbeddingRef, tenancy::TenancyScope};
 
 /// Confirms `embedding` as `tenant`'s embedding at the current settings
 /// revision and returns the settings after the change.
-pub async fn set(pool: &Pool, tenant: &str, embedding: EmbeddingRef) -> Result<Settings> {
-	pool.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+pub async fn set(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	tenant: &str,
+	embedding: EmbeddingRef,
+) -> Result<Settings> {
+	pool.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
 		let current = repository::read(tx, tenant).await?;
 		repository::change(
 			tx,
@@ -50,7 +55,11 @@ fn reference(value: &str) -> Result<EmbeddingRef> {
 	})
 }
 
-async fn run(tenant: &str, embedding: EmbeddingRef) -> Result<Settings> {
+async fn run(
+	outside: &mut aidash_application::OutsideTx,
+	tenant: &str,
+	embedding: EmbeddingRef,
+) -> Result<Settings> {
 	let settings = crate::config::startup::load_settings()?;
 	crate::bootstrap::require_migrated(&settings).await?;
 	let config = Config::from_settings(&settings)?;
@@ -58,7 +67,7 @@ async fn run(tenant: &str, embedding: EmbeddingRef) -> Result<Settings> {
 	let pool = Pool::from(database.into_postgres().ok_or_else(|| {
 		Error::Internal("the command's database connection is not PostgreSQL".into())
 	})?);
-	let changed = set(&pool, tenant, embedding).await;
+	let changed = set(outside, &pool, tenant, embedding).await;
 	pool.close().await;
 	changed
 }
@@ -94,18 +103,28 @@ impl reinhardt::commands::CapabilityCommand for Command {
 		matches: &clap::ArgMatches,
 		_: &reinhardt::commands::CapabilityContext,
 	) -> reinhardt::commands::CommandResult<()> {
-		let result: Result<()> = async {
-			let required = |name: &str| {
-				matches.get_one::<String>(name).ok_or_else(|| {
-					Error::Invalid(format!("set-tenant-embedding requires --{name}"))
-				})
-			};
-			let changed = run(required("tenant")?, reference(required("embedding")?)?).await?;
-			println!("{}", serde_json::to_string(&changed)?);
-			Ok(())
-		}
-		.await;
-		result.map_err(|error| reinhardt::commands::CommandError::ExecutionError(error.to_string()))
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let result: Result<()> = async {
+				let required = |name: &str| {
+					matches.get_one::<String>(name).ok_or_else(|| {
+						Error::Invalid(format!("set-tenant-embedding requires --{name}"))
+					})
+				};
+				let changed = run(
+					outside,
+					required("tenant")?,
+					reference(required("embedding")?)?,
+				)
+				.await?;
+				println!("{}", serde_json::to_string(&changed)?);
+				Ok(())
+			}
+			.await;
+			result.map_err(|error| {
+				reinhardt::commands::CommandError::ExecutionError(error.to_string())
+			})
+		}))
+		.await
 	}
 }
 

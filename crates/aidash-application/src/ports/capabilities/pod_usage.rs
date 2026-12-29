@@ -18,7 +18,11 @@ pub trait PodUsageRepository: Send + Sync {
 		outside: &mut crate::OutsideTx,
 		after: Option<Uuid>,
 	) -> Result<AllocationPage>;
-	async fn deliver_allocation(&self, event: PodTime) -> Result<()>;
+	async fn deliver_allocation(
+		&self,
+		outside: &mut crate::OutsideTx,
+		event: PodTime,
+	) -> Result<()>;
 	async fn acknowledge_allocation(
 		&self,
 		outside: &mut crate::OutsideTx,

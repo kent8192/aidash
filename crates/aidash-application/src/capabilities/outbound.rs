@@ -4,6 +4,7 @@ use crate::{
 	ports::capabilities::outbound::{OutboundRepository, OutboundTransport},
 };
 use aidash_domain::ForbiddenReason;
+use aidash_domain::capabilities::approvals::ApprovalState;
 use aidash_domain::capabilities::records::Record;
 use chrono::{Duration, Utc};
 use std::{sync::Arc, time::Duration as StdDuration};
@@ -41,9 +42,11 @@ pub async fn drive(
 	transport: Arc<dyn OutboundTransport>,
 	id: Uuid,
 ) -> Result<()> {
-	let snapshot = repository.snapshot(id).await?;
-	if snapshot.state == "attempted" {
-		return repository.fail(id, "OUTBOUND_EFFECT_UNCERTAIN").await;
+	let snapshot = repository.snapshot(outside, id).await?;
+	if snapshot.approval_state()? == ApprovalState::Attempted {
+		return repository
+			.fail(outside, id, "OUTBOUND_EFFECT_UNCERTAIN")
+			.await;
 	}
 	let Some(record) = repository
 		.admit_attempt(
@@ -104,9 +107,9 @@ pub async fn drive(
 	let (status, bytes, final_url) = match outcome {
 		Ok(result) => result,
 		Err(Error::Invalid(code)) if code == "OUTBOUND_RESPONSE_LIMIT" => {
-			return repository.fail(id, &code).await;
+			return repository.fail(outside, id, &code).await;
 		}
-		Err(_) => return repository.fail(id, "OUTBOUND_STOPPED").await,
+		Err(_) => return repository.fail(outside, id, "OUTBOUND_STOPPED").await,
 	};
 	repository
 		.complete_attempt(outside, &record, status, &bytes, &final_url)
@@ -128,6 +131,7 @@ pub async fn reconcile(
 		tracing::warn!(%id,%error,"outbound operation stopped");
 		let _ = repository
 			.fail(
+				outside,
 				id,
 				aidash_domain::capabilities::operations::withdrawal::AUTHORITY_WITHDRAWN,
 			)

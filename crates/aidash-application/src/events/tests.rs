@@ -37,7 +37,7 @@ impl Drop for Batch {
 }
 #[async_trait]
 impl EventOutbox for Outbox {
-	async fn claim(&self) -> Result<Box<dyn EventOutboxBatch>> {
+	async fn claim(&self, _outside: &mut crate::OutsideTx) -> Result<Box<dyn EventOutboxBatch>> {
 		self.state.held.store(true, Ordering::SeqCst);
 		Ok(Box::new(Batch {
 			events: self.events.clone(),
@@ -56,7 +56,12 @@ impl EventOutboxBatch for Batch {
 	fn expected_epoch(&self) -> Option<ExpectedVisibilityEpoch> {
 		Some(ExpectedVisibilityEpoch(CLAIMED))
 	}
-	async fn finish(&self, id: Uuid, error: Option<String>) -> Result<bool> {
+	async fn finish(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		id: Uuid,
+		error: Option<String>,
+	) -> Result<bool> {
 		assert!(self.state.held.load(Ordering::SeqCst));
 		// As a database transaction does, on whichever task it runs.
 		if check_expected_epoch(self.state.moved_to.unwrap_or(CLAIMED)).is_err() {
@@ -241,7 +246,7 @@ impl EventSubscription for Subscription {
 }
 #[async_trait]
 impl EventInbox for Receiver {
-	async fn receive(&self, _id: Uuid) -> Result<bool> {
+	async fn receive(&self, _outside: &mut crate::OutsideTx, _id: Uuid) -> Result<bool> {
 		self.calls.lock().unwrap().push("commit");
 		if self.fail {
 			Err(Error::Internal("inbox unavailable".into()))
@@ -272,9 +277,11 @@ async fn inbox_commit_precedes_wakeup_and_acknowledgement(
 		id: Some(Uuid::new_v4()),
 		calls: receiver.calls.clone(),
 	}));
-	receive(&receiver, &mut subscription, &receiver)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		receive(outside, &receiver, &mut subscription, &receiver).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(*receiver.calls.lock().unwrap(), expected);
 }
 #[rstest]
@@ -289,9 +296,11 @@ async fn malformed_envelopes_are_discarded_without_an_inbox_write() {
 		id: None,
 		calls: receiver.calls.clone(),
 	}));
-	receive(&receiver, &mut subscription, &receiver)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		receive(outside, &receiver, &mut subscription, &receiver).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(*receiver.calls.lock().unwrap(), ["discard"]);
 }
 #[rstest]
@@ -307,7 +316,14 @@ async fn an_uncommitted_inbox_never_wakes_or_acknowledges() {
 		calls: receiver.calls.clone(),
 	}));
 	assert!(matches!(
-		receive(&receiver, &mut subscription, &receiver).await,
+		crate::OutsideTx::test_root(async |outside| receive(
+			outside,
+			&receiver,
+			&mut subscription,
+			&receiver
+		)
+		.await)
+		.await,
 		Err(Error::Internal(_))
 	));
 	assert_eq!(*receiver.calls.lock().unwrap(), ["commit"]);

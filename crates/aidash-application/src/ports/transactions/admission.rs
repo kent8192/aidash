@@ -47,7 +47,11 @@ pub trait OwnedAdmissionScope: Send {
 
 #[async_trait]
 pub trait AdmissionRepository: Send + Sync {
-	async fn begin(&self) -> Result<Box<dyn OwnedAdmissionScope>>;
+	/// The scope keeps `outside` until it commits or drops.
+	async fn begin<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+	) -> Result<Box<dyn OwnedAdmissionScope + 'o>>;
 	async fn fault(&self, id: Uuid, point: &str) -> Result<()>;
 	fn wake(&self);
 }

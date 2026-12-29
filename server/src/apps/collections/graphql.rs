@@ -10,20 +10,30 @@ use super::aidash_data::{
 	AidashSettingsResult, AidashSettingsTenant, AidashSettingsViewer, AidashTaskItem,
 	AppNotificationView, TypedPage,
 };
+use super::app_api_script::{
+	self,
+	agents::{ScriptAgentCallInput, ScriptAgentResultObject},
+	events::{CancelEventResultObject, EmitEventResultObject},
+	logs::{WriteLogInput, WriteLogResultObject},
+	model::{GenerateWithModelInput, GenerateWithModelResultObject},
+	tools::{ScriptCallResultObject, ScriptToolInfoObject},
+};
 use super::query_builder::AggregateRowResult;
 use super::repository::{
 	AggregateParams, BatchOp, BatchOpOutcome, CollectionRef, CollectionRuleSpec,
 	CollectionRuleView, CollectionView, CollectionsError, CollectionsErrorCode, RecordQueryParams,
 	RecordRuleViolationView, RecordVersionView, RecordView,
 };
+use super::scope_token;
 use super::service::{self, CallContext, RecordsCaller, open_app_access};
 use crate::{
 	Error,
+	apps::tenant_apps::agents::{AppAgentObject, app_agents},
 	authorization::identity::{Actor, SubjectIdentity},
 	federation::Federation,
 	store::Store,
 };
-use aidash_domain::app_api::AppCallerScope;
+use aidash_domain::app_api::{AppApiErrorCode, AppCallerScope, DeclaredEffect};
 use aidash_domain::collections::{
 	AggregateOp, AggregateSpec, ChangeKind, CollectionRuleKind, EvidenceRef, FieldPath,
 	FieldValueType, FilterExpr, GroupBySpec, MAX_VALUE_BYTES, SortDirection, SortSpec,
@@ -36,7 +46,8 @@ use async_graphql::{
 use reinhardt::{Request, Response, StatusCode, http::ViewResult, post};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 /// Per-request context injected into every GraphQL execution.
@@ -48,81 +59,110 @@ pub struct GraphqlContext {
 	pub scope: AppCallerScope,
 	pub call_context: CallContext,
 	pub request_locale: Option<String>,
+	/// Resolvers of one request run side by side on one task, which has one
+	/// `OutsideTx` at a time.
+	turn: Arc<Mutex<()>>,
 }
 
-fn map_app_error(err: Error) -> async_graphql::Error {
-	let code = match err {
-		Error::ForbiddenBecause(_) => "FORBIDDEN",
-		Error::Unauthorized => "UNAUTHORIZED",
-		Error::NotFound(_) => "NOT_FOUND",
-		Error::Conflict(_) => "CONFLICT",
-		Error::Invalid(_) => "INVALID",
-		_ => "INTERNAL",
-	};
-	async_graphql::Error::new(err.to_string()).extend_with(|_, e| {
-		e.set("code", code);
-	})
-}
-
-async fn audit_records_denial(gql: &GraphqlContext, kind: &str, node: &str, reason: &str) {
-	let policy_revision = match open_app_access(&gql.store, &gql.identity).await {
-		Ok(access) => {
-			let rev = access.snapshot.revision;
-			let _ = access.finish(Ok(())).await;
-			rev
+impl GraphqlContext {
+	pub(crate) fn new(
+		federation: Federation,
+		identity: SubjectIdentity,
+		scope: AppCallerScope,
+		request_locale: Option<String>,
+	) -> Self {
+		let call_context = CallContext {
+			run_id: scope.run_id,
+			run_task_id: scope.run_task_id,
+			app_version_id: scope.app_version_id,
+			script_tool_version: scope.script_tool_version.clone(),
+			cause_event_id: None,
+			write_key: None,
+		};
+		Self {
+			store: federation.store.clone(),
+			federation,
+			identity,
+			scope,
+			call_context,
+			request_locale,
+			turn: Arc::new(Mutex::new(())),
 		}
-		Err(_) => 0,
-	};
-	aidash_data::audit_denial(
+	}
+
+	/// Run `work` when no other resolver of this request uses the database.
+	/// A resolver must not resolve another one inside `work`.
+	async fn turn<T>(&self, work: impl AsyncFnOnce(&mut aidash_application::OutsideTx) -> T) -> T {
+		let _turn = self.turn.lock().await;
+		crate::database::run_owner(crate::database::run_root(work)).await
+	}
+}
+async fn audit_records_denial(
+	outside: &mut aidash_application::OutsideTx,
+	gql: &GraphqlContext,
+	kind: &str,
+	node: &str,
+	reason: &str,
+) {
+	aidash_data::audit_refusal(
+		outside,
 		&gql.store,
-		&gql.identity.tenant,
-		policy_revision,
-		&gql.identity.subject,
+		&gql.identity,
 		gql.scope.app_version_id,
-		kind,
-		node,
+		(kind, node),
 		reason,
 	)
 	.await;
 }
 
 async fn enforce_records_read<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	gql: &'a GraphqlContext,
 	node: &str,
 ) -> async_graphql::Result<RecordsCaller<'a>> {
 	if gql.scope.require_records_read().is_err() {
-		audit_records_denial(gql, "records:read", node, "undeclared_effect").await;
-		return Err(map_app_error(Error::ForbiddenBecause(
+		audit_records_denial(outside, gql, "records:read", node, "undeclared_effect").await;
+		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
 		)));
 	}
 	let node_name = aidash_domain::nodes::NodeName::parse(node)
 		.map_err(|err| invalid_error(err.to_string()))?;
-	if gql.scope.require_node(&node_name).is_err() {
-		audit_records_denial(gql, "records:read", node, "placement_scope").await;
-		return Err(map_app_error(Error::ForbiddenBecause(
+	if gql
+		.scope
+		.require_node_read(&node_name, &DeclaredEffect::RecordsRead)
+		.is_err()
+	{
+		audit_records_denial(outside, gql, "records:read", node, "placement_scope").await;
+		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
 		)));
 	}
-	Ok(RecordsCaller::app(&gql.identity, &gql.call_context, true))
+	Ok(RecordsCaller::app(
+		&gql.identity,
+		&gql.call_context,
+		Some(&gql.scope),
+		true,
+	))
 }
 
 async fn enforce_records_write<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	ctx: &Context<'_>,
 	gql: &'a GraphqlContext,
 	node: &str,
 ) -> async_graphql::Result<RecordsCaller<'a>> {
 	if gql.scope.require_records_write().is_err() {
-		audit_records_denial(gql, "records:write", node, "undeclared_effect").await;
-		return Err(map_app_error(Error::ForbiddenBecause(
+		audit_records_denial(outside, gql, "records:write", node, "undeclared_effect").await;
+		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
 		)));
 	}
 	let node_name = aidash_domain::nodes::NodeName::parse(node)
 		.map_err(|err| invalid_error(err.to_string()))?;
 	if gql.scope.require_node(&node_name).is_err() {
-		audit_records_denial(gql, "records:write", node, "placement_scope").await;
-		return Err(map_app_error(Error::ForbiddenBecause(
+		audit_records_denial(outside, gql, "records:write", node, "placement_scope").await;
+		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
 		)));
 	}
@@ -137,14 +177,50 @@ async fn enforce_records_write<'a>(
 		"rules" => true,
 		"changedFields" => selection.name() == "updateRecord",
 		"name" | "retentionDays" | "createdAt" | "createdBy" | "deletedAt" | "deletedBy"
-		| "purgeAfter" => matches!(selection.name(), "deleteCollection" | "restoreCollection"),
+		| "purgeAfter" => matches!(
+			selection.name(),
+			"deleteCollection" | "restoreCollection" | "updateCollectionRetention"
+		),
 		_ => false,
 	});
 	if reads_existing {
-		enforce_records_read(gql, node).await
+		enforce_records_read(outside, gql, node).await
 	} else {
-		Ok(RecordsCaller::app(&gql.identity, &gql.call_context, false))
+		Ok(RecordsCaller::app(
+			&gql.identity,
+			&gql.call_context,
+			Some(&gql.scope),
+			false,
+		))
 	}
+}
+
+fn write_context(
+	gql: &GraphqlContext,
+	operation: &str,
+	node: &str,
+	collection_id: Uuid,
+	idempotency_key: Option<&str>,
+	request: &Value,
+) -> async_graphql::Result<CallContext> {
+	let write_key = idempotency_key
+		.map(|key| {
+			app_api_script::record_write_key(
+				&gql.scope,
+				&gql.identity,
+				operation,
+				node,
+				collection_id,
+				key,
+				request,
+			)
+		})
+		.transpose()
+		.map_err(app_api_script::gql_error)?;
+	Ok(CallContext {
+		write_key,
+		..gql.call_context.clone()
+	})
 }
 
 fn parse_accept_language(header: Option<&http::HeaderValue>) -> Option<String> {
@@ -186,6 +262,7 @@ fn parse_aidash_params(
 	Ok(AidashQueryParams {
 		include_total: ctx.look_ahead().field("total").exists(),
 		include_items: ctx.look_ahead().field("items").exists(),
+		complete: false,
 		node,
 		filter: parse_filter(filter)?,
 		sort: parse_sort_specs(sort)?,
@@ -208,6 +285,13 @@ pub struct AidashTaskObject {
 	pub assigned_agent: Option<String>,
 	pub created_by: String,
 	pub started_by_duty: Option<ID>,
+	/// Only a script ran here: a Duty's Router or Watcher, or a called Script
+	/// tool. Leave these out when you count finished work.
+	pub runs_script: bool,
+	/// `met`, `not_yet` or `impossible`; null while nothing judged its Goal.
+	pub goal_judgment: Option<String>,
+	/// When it was completed; null while it is not.
+	pub completed_at: Option<String>,
 	pub deadline: Option<String>,
 	pub created_at: String,
 	pub updated_at: String,
@@ -228,6 +312,11 @@ impl From<AidashTaskItem> for AidashTaskObject {
 			assigned_agent: item.assigned_agent,
 			created_by: item.created_by,
 			started_by_duty: item.started_by_duty.map(|id| ID(id.to_string())),
+			runs_script: item.runs_script,
+			goal_judgment: item
+				.goal_judgment
+				.map(|verdict| verdict.as_str().to_owned()),
+			completed_at: item.completed_at,
 			deadline: item.deadline,
 			created_at: item.created_at,
 			updated_at: item.updated_at,
@@ -773,6 +862,15 @@ pub struct AppNotificationObject {
 	pub read_at: Option<String>,
 }
 
+/// Which notice `notify` left in the bell. `deduplicated` when its key had sent
+/// that one before; what it says is not told again.
+#[derive(Debug, Clone, SimpleObject)]
+pub struct NoticeReceiptObject {
+	pub id: ID,
+	pub created_at: String,
+	pub deduplicated: bool,
+}
+
 impl From<AppNotificationView> for AppNotificationObject {
 	fn from(view: AppNotificationView) -> Self {
 		Self {
@@ -805,11 +903,13 @@ fn invalid_error(message: impl Into<String>) -> async_graphql::Error {
 }
 
 fn map_error(err: CollectionsError) -> async_graphql::Error {
-	let message = err.to_string();
-	let code = match err.code() {
-		Some(code) => code.as_str(),
-		None => "INTERNAL",
+	let code = err.code();
+	let err = match err {
+		CollectionsError::Server(err) if code.is_none() => return app_api_script::gql_error(err),
+		err => err,
 	};
+	let message = err.to_string();
+	let code = code.map_or(AppApiErrorCode::Internal.as_str(), |code| code.as_str());
 	let details = err.details().cloned();
 	async_graphql::Error::new(message).extend_with(|_, e| {
 		e.set("code", code);
@@ -871,6 +971,7 @@ fn parse_evidence(evidence: Option<Json<Value>>) -> async_graphql::Result<Vec<Ev
 }
 
 async fn resolve_collection_ref_to_id(
+	outside: &mut aidash_application::OutsideTx,
 	gql: &GraphqlContext,
 	caller: RecordsCaller<'_>,
 	node: &str,
@@ -880,10 +981,15 @@ async fn resolve_collection_ref_to_id(
 	match (collection_id, collection_name) {
 		(Some(id), None) => parse_uuid(&id, "collectionId"),
 		(None, Some(name)) => {
-			let col =
-				service::get_collection(&gql.federation, caller, node, &CollectionRef::Name(name))
-					.await
-					.map_err(map_error)?;
+			let col = service::get_collection(
+				outside,
+				&gql.federation,
+				caller,
+				node,
+				&CollectionRef::Name(name),
+			)
+			.await
+			.map_err(map_error)?;
 			Ok(col.id)
 		}
 		(Some(_), Some(_)) => Err(invalid_error(
@@ -905,6 +1011,7 @@ fn sorted_top_level_keys(value: &Value) -> Vec<String> {
 }
 
 async fn latest_changed_fields(
+	outside: &mut aidash_application::OutsideTx,
 	gql: &GraphqlContext,
 	node: &str,
 	collection_id: Uuid,
@@ -913,6 +1020,7 @@ async fn latest_changed_fields(
 	fallback: Vec<String>,
 ) -> Vec<String> {
 	match service::get_record_version(
+		outside,
 		&gql.federation,
 		&gql.identity,
 		node,
@@ -967,6 +1075,17 @@ pub enum RuleKindGql {
 	Required,
 	Type,
 	Reference,
+}
+
+/// Which Tasks a list is about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Enum)]
+#[graphql(name = "TaskCoverage")]
+pub enum TaskCoverageGql {
+	/// Those the viewer can read.
+	#[default]
+	Visible,
+	/// Every Task of the Tenant. Refused when one of them cannot be read.
+	Complete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
@@ -1049,6 +1168,10 @@ pub struct AggregateSpecInput {
 pub struct MeObject {
 	pub tenant: String,
 	pub subject: String,
+	/// A key only this app gets, and only while it acts for this person: what it
+	/// seals with it, other readers of its Records cannot open. Null unless a
+	/// built-in app asks.
+	pub app_key: Option<String>,
 }
 
 #[derive(Debug, Clone, SimpleObject)]
@@ -1068,16 +1191,20 @@ pub struct CollectionObject {
 #[ComplexObject]
 impl CollectionObject {
 	async fn rules(&self, ctx: &Context<'_>) -> async_graphql::Result<Vec<CollectionRuleObject>> {
-		if self.deleted_at.is_some() {
-			return Ok(Vec::new());
-		}
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_read(gql, &self.node).await?;
-		let id = parse_uuid(&self.id, "collection id")?;
-		let rules = service::list_rules(&gql.federation, caller, &self.node, id)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				if self.deleted_at.is_some() {
+					return Ok(Vec::new());
+				}
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_read(outside, gql, &self.node).await?;
+				let id = parse_uuid(&self.id, "collection id")?;
+				let rules = service::list_rules(outside, &gql.federation, caller, &self.node, id)
+					.await
+					.map_err(map_error)?;
+				Ok(rules.into_iter().map(CollectionRuleObject::from).collect())
+			})
 			.await
-			.map_err(map_error)?;
-		Ok(rules.into_iter().map(CollectionRuleObject::from).collect())
 	}
 }
 
@@ -1237,15 +1364,24 @@ pub struct RecordVersionObject {
 impl RecordVersionObject {
 	/// Typed link to the Run recorded in provenance, if declared and readable (#1866 d11).
 	async fn run(&self, ctx: &Context<'_>) -> async_graphql::Result<Option<AidashRunObject>> {
-		let Some(run_id) = self.run_uuid else {
-			return Ok(None);
-		};
-		let gql = ctx.data::<GraphqlContext>()?;
-		let value =
-			aidash_data::load_run_for_version(&gql.federation, &gql.identity, &gql.scope, run_id)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let Some(run_id) = self.run_uuid else {
+					return Ok(None);
+				};
+				let gql = ctx.data::<GraphqlContext>()?;
+				let value = aidash_data::load_run_for_version(
+					outside,
+					&gql.federation,
+					&gql.identity,
+					&gql.scope,
+					run_id,
+				)
 				.await
-				.map_err(map_app_error)?;
-		Ok(value.map(Into::into))
+				.map_err(app_api_script::gql_error)?;
+				Ok(value.map(Into::into))
+			})
+			.await
 	}
 
 	/// Typed links to Drive Versions cited in evidence, if declared and readable (#1866 d11).
@@ -1253,17 +1389,22 @@ impl RecordVersionObject {
 		&self,
 		ctx: &Context<'_>,
 	) -> async_graphql::Result<Vec<AidashDriveVersionObject>> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let items = aidash_data::load_evidence_drive_versions(
-			&gql.federation,
-			&gql.identity,
-			&gql.scope,
-			&self.node,
-			&self.parsed_evidence,
-		)
-		.await
-		.map_err(map_app_error)?;
-		Ok(items.into_iter().map(Into::into).collect())
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let items = aidash_data::load_evidence_drive_versions(
+					outside,
+					&gql.federation,
+					&gql.identity,
+					&gql.scope,
+					&self.node,
+					&self.parsed_evidence,
+				)
+				.await
+				.map_err(app_api_script::gql_error)?;
+				Ok(items.into_iter().map(Into::into).collect())
+			})
+			.await
 	}
 }
 
@@ -1339,23 +1480,126 @@ impl From<BatchOpOutcome> for BatchOpOutcomeObject {
 	}
 }
 
+#[derive(Debug, Clone, SimpleObject)]
+pub struct PlacementSettingsObject {
+	pub placement_id: Option<ID>,
+	pub node: Option<String>,
+	pub name: String,
+	pub settings: Json<Value>,
+}
+
 pub struct QueryRoot;
 
-#[Object]
+// Sibling root fields run serially on the request's Tokio task so multi-alias
+// queries never open concurrent database transactions on one task (#1853).
+#[Object(serial)]
 impl QueryRoot {
 	async fn me(&self, ctx: &Context<'_>) -> async_graphql::Result<MeObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
 		Ok(MeObject {
 			tenant: gql.identity.tenant.clone(),
 			subject: gql.identity.subject.clone(),
+			app_key: gql
+				.scope
+				.builtin_app()
+				.map(|app| scope_token::person_key(&gql.federation, &gql.identity, app))
+				.transpose()
+				.map_err(app_api_script::gql_error)?,
 		})
 	}
 
-	async fn placement_settings(&self, ctx: &Context<'_>) -> async_graphql::Result<Json<Value>> {
+	/// The settings of the page's own Placement. A Script tool has none, so one
+	/// of a built-in app names a Placement of that app by its `id`, and reads it
+	/// only when this person may open it.
+	async fn placement_settings(
+		&self,
+		ctx: &Context<'_>,
+		id: Option<ID>,
+	) -> async_graphql::Result<Option<PlacementSettingsObject>> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		Ok(Json(gql.scope.placement_settings.clone()))
+		let named = id.map(|id| parse_uuid(&id, "placement id")).transpose()?;
+		let own = gql.scope.placement.as_ref();
+		let own_id = own.and_then(|placement| placement.placement_id());
+		if own.is_some() && named.is_some() && named != own_id {
+			return Ok(None);
+		}
+		let app = gql.scope.builtin_app();
+		if let Some(placement_id) = own_id.or(named.filter(|_| own.is_none() && app.is_some())) {
+			return gql
+				.turn(async |outside| {
+					let mut access =
+						crate::database::native::Open::with(outside, async |opening| {
+							open_app_access(&opening, &gql.store, &gql.identity, &gql.scope).await
+						})
+						.await
+						.map_err(app_api_script::gql_error)?;
+					let spec = match (own, app) {
+						(None, Some(app)) => {
+							crate::apps::tenant_apps::reach::spec_shown(
+								&mut access,
+								&app.id,
+								placement_id,
+							)
+							.await
+						}
+						_ => {
+							crate::apps::tenant_apps::trials::spec_of_place(
+								&mut **access.tx,
+								&gql.identity.tenant,
+								&gql.identity.subject,
+								placement_id,
+							)
+							.await
+						}
+					};
+					let spec = access
+						.finish(spec)
+						.await
+						.map_err(app_api_script::gql_error)?;
+					Ok(spec.map(|spec| PlacementSettingsObject {
+						placement_id: Some(ID(spec.id.to_string())),
+						node: spec.node.map(|node| node.to_string()),
+						name: spec.name,
+						settings: Json(spec.settings),
+					}))
+				})
+				.await;
+		}
+		let Some(placement) = own else {
+			return Ok(None);
+		};
+		let node = match placement {
+			aidash_domain::app_api::PlacementScope::Node { node, .. } => Some(node.to_string()),
+			aidash_domain::app_api::PlacementScope::Tenant { .. } => None,
+		};
+		Ok(Some(PlacementSettingsObject {
+			placement_id: placement.placement_id().map(|id| ID(id.to_string())),
+			node,
+			name: String::new(),
+			settings: Json(gql.scope.placement_settings.clone()),
+		}))
 	}
 
+	/// The Agents the calling app asks, and whether this person can use each on
+	/// `node`. A button of an unavailable one is disabled (#1658 d46).
+	async fn app_agents(
+		&self,
+		ctx: &Context<'_>,
+		node: String,
+	) -> async_graphql::Result<Vec<AppAgentObject>> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		gql.turn(async |outside| {
+			let listed = async {
+				let node = app_api_script::node_of(&gql.scope, &node)?;
+				app_agents(outside, &gql.store, &gql.identity, &gql.scope, &node).await
+			}
+			.await;
+			listed.map_err(app_api_script::gql_error)
+		})
+		.await
+	}
+
+	#[allow(clippy::too_many_arguments)]
 	async fn tasks(
 		&self,
 		ctx: &Context<'_>,
@@ -1364,13 +1608,25 @@ impl QueryRoot {
 		sort: Option<Vec<SortSpecInput>>,
 		limit: Option<i32>,
 		offset: Option<i32>,
+		#[graphql(default)] coverage: TaskCoverageGql,
 	) -> async_graphql::Result<AidashTaskPageObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
-		let page = aidash_data::list_tasks(&gql.federation, &gql.identity, &gql.scope, &params)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let mut params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
+				params.complete = coverage == TaskCoverageGql::Complete;
+				let page = aidash_data::list_tasks(
+					outside,
+					&gql.federation,
+					&gql.identity,
+					&gql.scope,
+					&params,
+				)
+				.await
+				.map_err(app_api_script::gql_error)?;
+				Ok(AidashTaskPageObject::from(page))
+			})
 			.await
-			.map_err(map_app_error)?;
-		Ok(AidashTaskPageObject::from(page))
 	}
 
 	async fn runs(
@@ -1382,12 +1638,22 @@ impl QueryRoot {
 		limit: Option<i32>,
 		offset: Option<i32>,
 	) -> async_graphql::Result<AidashRunPageObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
-		let page = aidash_data::list_runs(&gql.federation, &gql.identity, &gql.scope, &params)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
+				let page = aidash_data::list_runs(
+					outside,
+					&gql.federation,
+					&gql.identity,
+					&gql.scope,
+					&params,
+				)
+				.await
+				.map_err(app_api_script::gql_error)?;
+				Ok(AidashRunPageObject::from(page))
+			})
 			.await
-			.map_err(map_app_error)?;
-		Ok(AidashRunPageObject::from(page))
 	}
 
 	/// How the work on a Node stands for the viewer: current states, how attempts
@@ -1398,11 +1664,21 @@ impl QueryRoot {
 		ctx: &Context<'_>,
 		node: String,
 	) -> async_graphql::Result<Json<ReportSnapshot>> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let report = aidash_data::work_report(&gql.federation, &gql.identity, &gql.scope, &node)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let report = aidash_data::work_report(
+					outside,
+					&gql.federation,
+					&gql.identity,
+					&gql.scope,
+					&node,
+				)
+				.await
+				.map_err(app_api_script::gql_error)?;
+				Ok(Json(report))
+			})
 			.await
-			.map_err(map_app_error)?;
-		Ok(Json(report))
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -1416,23 +1692,28 @@ impl QueryRoot {
 		limit: Option<i32>,
 		offset: Option<i32>,
 	) -> async_graphql::Result<AidashDriveObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
-		let value = aidash_data::list_drive(
-			&gql.federation,
-			&gql.identity,
-			&gql.scope,
-			&params,
-			version,
-			aidash_data::DriveSelection {
-				files: ctx.look_ahead().field("files").exists(),
-				versions: ctx.look_ahead().field("versions").exists(),
-				total: ctx.look_ahead().field("total").exists(),
-			},
-		)
-		.await
-		.map_err(map_app_error)?;
-		Ok(AidashDriveObject::from(value))
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
+				let value = aidash_data::list_drive(
+					outside,
+					&gql.federation,
+					&gql.identity,
+					&gql.scope,
+					&params,
+					version,
+					aidash_data::DriveSelection {
+						files: ctx.look_ahead().field("files").exists(),
+						versions: ctx.look_ahead().field("versions").exists(),
+						total: ctx.look_ahead().field("total").exists(),
+					},
+				)
+				.await
+				.map_err(app_api_script::gql_error)?;
+				Ok(AidashDriveObject::from(value))
+			})
+			.await
 	}
 
 	async fn people(
@@ -1444,18 +1725,23 @@ impl QueryRoot {
 		limit: Option<i32>,
 		offset: Option<i32>,
 	) -> async_graphql::Result<AidashPeopleObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
-		let value = aidash_data::list_people(
-			&gql.federation,
-			&gql.identity,
-			&gql.scope,
-			&params,
-			ctx.look_ahead().field("agents").exists(),
-		)
-		.await
-		.map_err(map_app_error)?;
-		Ok(AidashPeopleObject::from(value))
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
+				let value = aidash_data::list_people(
+					outside,
+					&gql.federation,
+					&gql.identity,
+					&gql.scope,
+					&params,
+					ctx.look_ahead().field("agents").exists(),
+				)
+				.await
+				.map_err(app_api_script::gql_error)?;
+				Ok(AidashPeopleObject::from(value))
+			})
+			.await
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -1470,19 +1756,24 @@ impl QueryRoot {
 		firing_limit: Option<i32>,
 		firing_offset: Option<i32>,
 	) -> async_graphql::Result<AidashDutyPageObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
-		let page = aidash_data::list_duties(
-			&gql.federation,
-			&gql.identity,
-			&gql.scope,
-			&params,
-			parse_non_negative(firing_limit, "firingLimit")?,
-			parse_non_negative(firing_offset, "firingOffset")?,
-		)
-		.await
-		.map_err(map_app_error)?;
-		Ok(AidashDutyPageObject::from(page))
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
+				let page = aidash_data::list_duties(
+					outside,
+					&gql.federation,
+					&gql.identity,
+					&gql.scope,
+					&params,
+					parse_non_negative(firing_limit, "firingLimit")?,
+					parse_non_negative(firing_offset, "firingOffset")?,
+				)
+				.await
+				.map_err(app_api_script::gql_error)?;
+				Ok(AidashDutyPageObject::from(page))
+			})
+			.await
 	}
 
 	async fn decisions(
@@ -1494,12 +1785,22 @@ impl QueryRoot {
 		limit: Option<i32>,
 		offset: Option<i32>,
 	) -> async_graphql::Result<AidashDecisionPageObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
-		let page = aidash_data::list_decisions(&gql.federation, &gql.identity, &gql.scope, &params)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
+				let page = aidash_data::list_decisions(
+					outside,
+					&gql.federation,
+					&gql.identity,
+					&gql.scope,
+					&params,
+				)
+				.await
+				.map_err(app_api_script::gql_error)?;
+				Ok(AidashDecisionPageObject::from(page))
+			})
 			.await
-			.map_err(map_app_error)?;
-		Ok(AidashDecisionPageObject::from(page))
 	}
 
 	async fn spend(
@@ -1511,12 +1812,22 @@ impl QueryRoot {
 		limit: Option<i32>,
 		offset: Option<i32>,
 	) -> async_graphql::Result<AidashSpendPageObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
-		let page = aidash_data::list_spend(&gql.federation, &gql.identity, &gql.scope, &params)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
+				let page = aidash_data::list_spend(
+					outside,
+					&gql.federation,
+					&gql.identity,
+					&gql.scope,
+					&params,
+				)
+				.await
+				.map_err(app_api_script::gql_error)?;
+				Ok(AidashSpendPageObject::from(page))
+			})
 			.await
-			.map_err(map_app_error)?;
-		Ok(AidashSpendPageObject::from(page))
 	}
 
 	async fn settings(
@@ -1524,21 +1835,26 @@ impl QueryRoot {
 		ctx: &Context<'_>,
 		node: Option<String>,
 	) -> async_graphql::Result<AidashSettingsObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let value = aidash_data::get_settings(
-			&gql.federation,
-			&gql.identity,
-			&gql.scope,
-			node.as_deref(),
-			gql.request_locale.as_deref(),
-			aidash_data::SettingsSelection {
-				viewer: ctx.look_ahead().field("viewer").exists(),
-				budgets: ctx.look_ahead().field("budgets").exists(),
-			},
-		)
-		.await
-		.map_err(map_app_error)?;
-		Ok(AidashSettingsObject::from(value))
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let value = aidash_data::get_settings(
+					outside,
+					&gql.federation,
+					&gql.identity,
+					&gql.scope,
+					node.as_deref(),
+					gql.request_locale.as_deref(),
+					aidash_data::SettingsSelection {
+						viewer: ctx.look_ahead().field("viewer").exists(),
+						budgets: ctx.look_ahead().field("budgets").exists(),
+					},
+				)
+				.await
+				.map_err(app_api_script::gql_error)?;
+				Ok(AidashSettingsObject::from(value))
+			})
+			.await
 	}
 
 	async fn my_notifications(
@@ -1546,17 +1862,22 @@ impl QueryRoot {
 		ctx: &Context<'_>,
 		limit: Option<i32>,
 	) -> async_graphql::Result<Vec<AppNotificationObject>> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let parsed_limit = parse_non_negative(limit, "limit")?;
-		let items = aidash_data::list_my_notifications(
-			&gql.federation,
-			&gql.identity,
-			&gql.scope,
-			parsed_limit,
-		)
-		.await
-		.map_err(map_app_error)?;
-		Ok(items.into_iter().map(AppNotificationObject::from).collect())
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let parsed_limit = parse_non_negative(limit, "limit")?;
+				let items = aidash_data::list_my_notifications(
+					outside,
+					&gql.federation,
+					&gql.identity,
+					&gql.scope,
+					parsed_limit,
+				)
+				.await
+				.map_err(app_api_script::gql_error)?;
+				Ok(items.into_iter().map(AppNotificationObject::from).collect())
+			})
+			.await
 	}
 
 	async fn collections(
@@ -1565,12 +1886,22 @@ impl QueryRoot {
 		node: String,
 		#[graphql(default = false)] include_deleted: bool,
 	) -> async_graphql::Result<Vec<CollectionObject>> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_read(gql, &node).await?;
-		let list = service::list_collections(&gql.federation, caller, &node, include_deleted)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_read(outside, gql, &node).await?;
+				let list = service::list_collections(
+					outside,
+					&gql.federation,
+					caller,
+					&node,
+					include_deleted,
+				)
+				.await
+				.map_err(map_error)?;
+				Ok(list.into_iter().map(CollectionObject::from).collect())
+			})
 			.await
-			.map_err(map_error)?;
-		Ok(list.into_iter().map(CollectionObject::from).collect())
 	}
 
 	async fn collection(
@@ -1580,21 +1911,27 @@ impl QueryRoot {
 		id: Option<ID>,
 		name: Option<String>,
 	) -> async_graphql::Result<Option<CollectionObject>> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_read(gql, &node).await?;
-		let col_ref = match (id, name) {
-			(Some(id), None) => CollectionRef::Id(parse_uuid(&id, "id")?),
-			(None, Some(name)) => CollectionRef::Name(name),
-			(Some(_), Some(_)) => {
-				return Err(invalid_error("specify either id or name, not both"));
-			}
-			(None, None) => return Err(invalid_error("either id or name is required")),
-		};
-		match service::get_collection(&gql.federation, caller, &node, &col_ref).await {
-			Ok(col) => Ok(Some(CollectionObject::from(col))),
-			Err(err) if is_not_found(&err) => Ok(None),
-			Err(err) => Err(map_error(err)),
-		}
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_read(outside, gql, &node).await?;
+				let col_ref = match (id, name) {
+					(Some(id), None) => CollectionRef::Id(parse_uuid(&id, "id")?),
+					(None, Some(name)) => CollectionRef::Name(name),
+					(Some(_), Some(_)) => {
+						return Err(invalid_error("specify either id or name, not both"));
+					}
+					(None, None) => return Err(invalid_error("either id or name is required")),
+				};
+				match service::get_collection(outside, &gql.federation, caller, &node, &col_ref)
+					.await
+				{
+					Ok(col) => Ok(Some(CollectionObject::from(col))),
+					Err(err) if is_not_found(&err) => Ok(None),
+					Err(err) => Err(map_error(err)),
+				}
+			})
+			.await
 	}
 
 	async fn collection_rule_violations(
@@ -1604,19 +1941,35 @@ impl QueryRoot {
 		collection_id: Option<ID>,
 		collection_name: Option<String>,
 	) -> async_graphql::Result<Vec<RuleViolationObject>> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_read(gql, &node).await?;
-		let col_id =
-			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_read(outside, gql, &node).await?;
+				let col_id = resolve_collection_ref_to_id(
+					outside,
+					gql,
+					caller,
+					&node,
+					collection_id,
+					collection_name,
+				)
 				.await?;
-		let violations =
-			service::list_rule_violations(&gql.federation, caller, &node, col_id, None)
+				let violations = service::list_rule_violations(
+					outside,
+					&gql.federation,
+					caller,
+					&node,
+					col_id,
+					None,
+				)
 				.await
 				.map_err(map_error)?;
-		Ok(violations
-			.into_iter()
-			.map(RuleViolationObject::from)
-			.collect())
+				Ok(violations
+					.into_iter()
+					.map(RuleViolationObject::from)
+					.collect())
+			})
+			.await
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -1633,43 +1986,60 @@ impl QueryRoot {
 		#[graphql(default = false)] include_deleted: bool,
 		include_references: Option<Vec<String>>,
 	) -> async_graphql::Result<RecordPageObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_read(gql, &node).await?;
-		let col_id =
-			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_read(outside, gql, &node).await?;
+				let col_id = resolve_collection_ref_to_id(
+					outside,
+					gql,
+					caller,
+					&node,
+					collection_id,
+					collection_name,
+				)
 				.await?;
-		let parsed_filter = parse_filter(filter)?;
-		let parsed_sort = sort
-			.unwrap_or_default()
-			.into_iter()
-			.map(|spec| {
-				Ok(SortSpec {
-					field: parse_field_path(&spec.field)?,
-					value_type: spec.value_type.into(),
-					direction: spec.direction.into(),
+				let parsed_filter = parse_filter(filter)?;
+				let parsed_sort = sort
+					.unwrap_or_default()
+					.into_iter()
+					.map(|spec| {
+						Ok(SortSpec {
+							field: parse_field_path(&spec.field)?,
+							value_type: spec.value_type.into(),
+							direction: spec.direction.into(),
+						})
+					})
+					.collect::<async_graphql::Result<Vec<_>>>()?;
+				let params = RecordQueryParams {
+					filter: parsed_filter,
+					sort: parsed_sort,
+					limit: parse_non_negative(limit, "limit")?,
+					offset: parse_non_negative(offset, "offset")?,
+					include_deleted,
+					include_references: include_references.unwrap_or_default(),
+				};
+				let page = service::query_records(
+					outside,
+					&gql.federation,
+					caller,
+					&node,
+					col_id,
+					&params,
+				)
+				.await
+				.map_err(map_error)?;
+				let references = serde_json::to_value(page.references)
+					.map_err(|err| async_graphql::Error::new(err.to_string()))?;
+				Ok(RecordPageObject {
+					records: page.records.into_iter().map(RecordObject::from).collect(),
+					total: i64::try_from(page.total).unwrap_or(i64::MAX),
+					limit: i64::try_from(page.limit).unwrap_or(i64::MAX),
+					offset: i64::try_from(page.offset).unwrap_or(i64::MAX),
+					references: Json(references),
 				})
 			})
-			.collect::<async_graphql::Result<Vec<_>>>()?;
-		let params = RecordQueryParams {
-			filter: parsed_filter,
-			sort: parsed_sort,
-			limit: parse_non_negative(limit, "limit")?,
-			offset: parse_non_negative(offset, "offset")?,
-			include_deleted,
-			include_references: include_references.unwrap_or_default(),
-		};
-		let page = service::query_records(&gql.federation, caller, &node, col_id, &params)
 			.await
-			.map_err(map_error)?;
-		let references = serde_json::to_value(page.references)
-			.map_err(|err| async_graphql::Error::new(err.to_string()))?;
-		Ok(RecordPageObject {
-			records: page.records.into_iter().map(RecordObject::from).collect(),
-			total: i64::try_from(page.total).unwrap_or(i64::MAX),
-			limit: i64::try_from(page.limit).unwrap_or(i64::MAX),
-			offset: i64::try_from(page.offset).unwrap_or(i64::MAX),
-			references: Json(references),
-		})
 	}
 
 	async fn record(
@@ -1681,26 +2051,37 @@ impl QueryRoot {
 		id: ID,
 		#[graphql(default = false)] include_deleted: bool,
 	) -> async_graphql::Result<Option<RecordObject>> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_read(gql, &node).await?;
-		let col_id =
-			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_read(outside, gql, &node).await?;
+				let col_id = resolve_collection_ref_to_id(
+					outside,
+					gql,
+					caller,
+					&node,
+					collection_id,
+					collection_name,
+				)
 				.await?;
-		let record_id = parse_uuid(&id, "id")?;
-		match service::get_record(
-			&gql.federation,
-			caller,
-			&node,
-			col_id,
-			record_id,
-			include_deleted,
-		)
-		.await
-		{
-			Ok(record) => Ok(Some(RecordObject::from(record))),
-			Err(err) if is_not_found(&err) => Ok(None),
-			Err(err) => Err(map_error(err)),
-		}
+				let record_id = parse_uuid(&id, "id")?;
+				match service::get_record(
+					outside,
+					&gql.federation,
+					caller,
+					&node,
+					col_id,
+					record_id,
+					include_deleted,
+				)
+				.await
+				{
+					Ok(record) => Ok(Some(RecordObject::from(record))),
+					Err(err) if is_not_found(&err) => Ok(None),
+					Err(err) => Err(map_error(err)),
+				}
+			})
+			.await
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -1714,27 +2095,38 @@ impl QueryRoot {
 		limit: Option<i32>,
 		offset: Option<i32>,
 	) -> async_graphql::Result<Vec<RecordVersionObject>> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_read(gql, &node).await?;
-		let col_id =
-			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_read(outside, gql, &node).await?;
+				let col_id = resolve_collection_ref_to_id(
+					outside,
+					gql,
+					caller,
+					&node,
+					collection_id,
+					collection_name,
+				)
 				.await?;
-		let parsed_record_id = parse_uuid(&record_id, "recordId")?;
-		let versions = service::list_record_versions(
-			&gql.federation,
-			caller,
-			&node,
-			col_id,
-			parsed_record_id,
-			parse_non_negative(limit, "limit")?,
-			parse_non_negative(offset, "offset")?,
-		)
-		.await
-		.map_err(map_error)?;
-		versions
-			.into_iter()
-			.map(|v| RecordVersionObject::from_view(node.clone(), v))
-			.collect()
+				let parsed_record_id = parse_uuid(&record_id, "recordId")?;
+				let versions = service::list_record_versions(
+					outside,
+					&gql.federation,
+					caller,
+					&node,
+					col_id,
+					parsed_record_id,
+					parse_non_negative(limit, "limit")?,
+					parse_non_negative(offset, "offset")?,
+				)
+				.await
+				.map_err(map_error)?;
+				versions
+					.into_iter()
+					.map(|v| RecordVersionObject::from_view(node.clone(), v))
+					.collect()
+			})
+			.await
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -1748,48 +2140,89 @@ impl QueryRoot {
 		group_by: Option<Vec<GroupBySpecInput>>,
 		aggregates: Vec<AggregateSpecInput>,
 	) -> async_graphql::Result<Vec<AggregateRowObject>> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_read(gql, &node).await?;
-		let col_id =
-			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_read(outside, gql, &node).await?;
+				let col_id = resolve_collection_ref_to_id(
+					outside,
+					gql,
+					caller,
+					&node,
+					collection_id,
+					collection_name,
+				)
 				.await?;
-		let parsed_filter = parse_filter(filter)?;
-		let parsed_group_by = group_by
-			.unwrap_or_default()
-			.into_iter()
-			.map(|spec| {
-				Ok(GroupBySpec {
-					field: parse_field_path(&spec.field)?,
-					value_type: spec.value_type.into(),
-				})
-			})
-			.collect::<async_graphql::Result<Vec<_>>>()?;
-		let parsed_aggregates = aggregates
-			.into_iter()
-			.map(|spec| {
-				let field = spec.field.as_deref().map(parse_field_path).transpose()?;
-				let agg = AggregateSpec {
-					name: spec.name,
-					op: spec.op.into(),
-					field,
-					value_type: spec.value_type.map(Into::into),
+				let parsed_filter = parse_filter(filter)?;
+				let parsed_group_by = group_by
+					.unwrap_or_default()
+					.into_iter()
+					.map(|spec| {
+						Ok(GroupBySpec {
+							field: parse_field_path(&spec.field)?,
+							value_type: spec.value_type.into(),
+						})
+					})
+					.collect::<async_graphql::Result<Vec<_>>>()?;
+				let parsed_aggregates = aggregates
+					.into_iter()
+					.map(|spec| {
+						let field = spec.field.as_deref().map(parse_field_path).transpose()?;
+						let agg = AggregateSpec {
+							name: spec.name,
+							op: spec.op.into(),
+							field,
+							value_type: spec.value_type.map(Into::into),
+						};
+						agg.validate().map_err(|err| map_error(err.into()))?;
+						Ok(agg)
+					})
+					.collect::<async_graphql::Result<Vec<_>>>()?;
+				let params = AggregateParams {
+					filter: parsed_filter,
+					group_by: parsed_group_by,
+					aggregates: parsed_aggregates,
+					include_deleted: false,
 				};
-				agg.validate().map_err(|err| map_error(err.into()))?;
-				Ok(agg)
+				let rows = service::aggregate_records(
+					outside,
+					&gql.federation,
+					caller,
+					&node,
+					col_id,
+					&params,
+				)
+				.await
+				.map_err(map_error)?;
+				rows.into_iter()
+					.map(AggregateRowObject::from_result)
+					.collect()
 			})
-			.collect::<async_graphql::Result<Vec<_>>>()?;
-		let params = AggregateParams {
-			filter: parsed_filter,
-			group_by: parsed_group_by,
-			aggregates: parsed_aggregates,
-			include_deleted: false,
-		};
-		let rows = service::aggregate_records(&gql.federation, caller, &node, col_id, &params)
 			.await
-			.map_err(map_error)?;
-		rows.into_iter()
-			.map(AggregateRowObject::from_result)
-			.collect()
+	}
+
+	async fn script_tool(
+		&self,
+		ctx: &Context<'_>,
+		node: String,
+		id: String,
+		version: String,
+	) -> async_graphql::Result<ScriptToolInfoObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		gql.turn(async |outside| {
+			app_api_script::tools::script_tool(
+				outside,
+				&gql.federation,
+				&gql.identity,
+				&gql.scope,
+				&node,
+				&id,
+				&version,
+			)
+			.await
+			.map_err(app_api_script::gql_error)
+		})
+		.await
 	}
 }
 
@@ -1798,25 +2231,38 @@ pub struct MutationRoot;
 #[Object]
 impl MutationRoot {
 	/// Sends a notice strictly to the acting person's bell (no recipient argument; #1866 d13).
+	/// A repeat with the same `idempotencyKey` sends nothing and returns the ID and time of the
+	/// first notice. The key belongs to the person and to the Duty or app that sends.
 	async fn notify(
 		&self,
 		ctx: &Context<'_>,
 		title: String,
 		body: String,
 		link: Option<String>,
-	) -> async_graphql::Result<AppNotificationObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let notice = aidash_data::send_notification(
-			&gql.federation,
-			&gql.identity,
-			&gql.scope,
-			&title,
-			&body,
-			link.as_deref(),
-		)
-		.await
-		.map_err(map_app_error)?;
-		Ok(AppNotificationObject::from(notice))
+		idempotency_key: Option<String>,
+	) -> async_graphql::Result<NoticeReceiptObject> {
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let receipt = aidash_data::send_notification(
+					outside,
+					&gql.federation,
+					&gql.identity,
+					&gql.scope,
+					&title,
+					&body,
+					link.as_deref(),
+					idempotency_key.as_deref(),
+				)
+				.await
+				.map_err(app_api_script::gql_error)?;
+				Ok(NoticeReceiptObject {
+					id: ID(receipt.id.to_string()),
+					created_at: receipt.created_at.to_rfc3339(),
+					deduplicated: receipt.deduplicated,
+				})
+			})
+			.await
 	}
 
 	/// Marks one of the acting person's notifications as read.
@@ -1825,11 +2271,21 @@ impl MutationRoot {
 		ctx: &Context<'_>,
 		id: ID,
 	) -> async_graphql::Result<bool> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let notice_id = parse_uuid(&id, "id")?;
-		aidash_data::mark_notification_read(&gql.federation, &gql.identity, &gql.scope, notice_id)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let notice_id = parse_uuid(&id, "id")?;
+				aidash_data::mark_notification_read(
+					outside,
+					&gql.federation,
+					&gql.identity,
+					&gql.scope,
+					notice_id,
+				)
+				.await
+				.map_err(app_api_script::gql_error)
+			})
 			.await
-			.map_err(map_app_error)
 	}
 
 	async fn create_collection(
@@ -1839,13 +2295,23 @@ impl MutationRoot {
 		name: String,
 		retention_days: Option<i32>,
 	) -> async_graphql::Result<CollectionObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_write(ctx, gql, &node).await?;
-		let created =
-			service::create_collection(&gql.federation, caller, &node, &name, retention_days)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_write(outside, ctx, gql, &node).await?;
+				let created = service::create_collection(
+					outside,
+					&gql.federation,
+					caller,
+					&node,
+					&name,
+					retention_days,
+				)
 				.await
 				.map_err(map_error)?;
-		Ok(CollectionObject::from(created))
+				Ok(CollectionObject::from(created))
+			})
+			.await
 	}
 
 	async fn delete_collection(
@@ -1855,13 +2321,19 @@ impl MutationRoot {
 		id: Option<ID>,
 		name: Option<String>,
 	) -> async_graphql::Result<CollectionObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_write(ctx, gql, &node).await?;
-		let col_id = resolve_collection_ref_to_id(gql, caller, &node, id, name).await?;
-		let deleted = service::delete_collection(&gql.federation, caller, &node, col_id)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_write(outside, ctx, gql, &node).await?;
+				let col_id =
+					resolve_collection_ref_to_id(outside, gql, caller, &node, id, name).await?;
+				let deleted =
+					service::delete_collection(outside, &gql.federation, caller, &node, col_id)
+						.await
+						.map_err(map_error)?;
+				Ok(CollectionObject::from(deleted))
+			})
 			.await
-			.map_err(map_error)?;
-		Ok(CollectionObject::from(deleted))
 	}
 
 	async fn restore_collection(
@@ -1870,13 +2342,47 @@ impl MutationRoot {
 		node: String,
 		id: ID,
 	) -> async_graphql::Result<CollectionObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_write(ctx, gql, &node).await?;
-		let col_id = parse_uuid(&id, "id")?;
-		let restored = service::restore_collection(&gql.federation, caller, &node, col_id)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_write(outside, ctx, gql, &node).await?;
+				let col_id = parse_uuid(&id, "id")?;
+				let restored =
+					service::restore_collection(outside, &gql.federation, caller, &node, col_id)
+						.await
+						.map_err(map_error)?;
+				Ok(CollectionObject::from(restored))
+			})
 			.await
-			.map_err(map_error)?;
-		Ok(CollectionObject::from(restored))
+	}
+
+	async fn update_collection_retention(
+		&self,
+		ctx: &Context<'_>,
+		node: String,
+		id: Option<ID>,
+		name: Option<String>,
+		retention_days: Option<i32>,
+	) -> async_graphql::Result<CollectionObject> {
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_write(outside, ctx, gql, &node).await?;
+				let col_id =
+					resolve_collection_ref_to_id(outside, gql, caller, &node, id, name).await?;
+				let updated = service::update_collection_retention(
+					outside,
+					&gql.federation,
+					caller,
+					&node,
+					col_id,
+					retention_days,
+				)
+				.await
+				.map_err(map_error)?;
+				Ok(CollectionObject::from(updated))
+			})
+			.await
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -1892,70 +2398,91 @@ impl MutationRoot {
 		target_collection_id: Option<ID>,
 		target_collection_name: Option<String>,
 	) -> async_graphql::Result<CollectionRuleObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_write(ctx, gql, &node).await?;
-		let col_id =
-			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_write(outside, ctx, gql, &node).await?;
+				let col_id = resolve_collection_ref_to_id(
+					outside,
+					gql,
+					caller,
+					&node,
+					collection_id,
+					collection_name,
+				)
 				.await?;
-		let spec = match rule_kind {
-			RuleKindGql::Unique => {
-				if value_type.is_some()
-					|| target_collection_id.is_some()
-					|| target_collection_name.is_some()
-				{
-					return Err(invalid_error(
-						"UNIQUE rule does not accept valueType or targetCollection arguments",
-					));
-				}
-				CollectionRuleSpec::Unique
-			}
-			RuleKindGql::Required => {
-				if value_type.is_some()
-					|| target_collection_id.is_some()
-					|| target_collection_name.is_some()
-				{
-					return Err(invalid_error(
-						"REQUIRED rule does not accept valueType or targetCollection arguments",
-					));
-				}
-				CollectionRuleSpec::Required
-			}
-			RuleKindGql::Type => {
-				if target_collection_id.is_some() || target_collection_name.is_some() {
-					return Err(invalid_error(
-						"TYPE rule does not accept targetCollection arguments",
-					));
-				}
-				let Some(vt) = value_type else {
-					return Err(invalid_error("TYPE rule requires valueType"));
-				};
-				CollectionRuleSpec::Type(vt.into())
-			}
-			RuleKindGql::Reference => {
-				if value_type.is_some() {
-					return Err(invalid_error("REFERENCE rule does not accept valueType"));
-				}
-				let target_collection = match (target_collection_id, target_collection_name) {
-					(Some(id), None) => CollectionRef::Id(parse_uuid(&id, "targetCollectionId")?),
-					(None, Some(name)) => CollectionRef::Name(name),
-					(Some(_), Some(_)) => {
-						return Err(invalid_error(
-							"specify either targetCollectionId or targetCollectionName, not both",
-						));
+				let spec = match rule_kind {
+					RuleKindGql::Unique => {
+						if value_type.is_some()
+							|| target_collection_id.is_some()
+							|| target_collection_name.is_some()
+						{
+							return Err(invalid_error(
+								"UNIQUE rule does not accept valueType or targetCollection arguments",
+							));
+						}
+						CollectionRuleSpec::Unique
 					}
-					(None, None) => {
-						return Err(invalid_error(
-							"REFERENCE rule requires targetCollectionId or targetCollectionName",
-						));
+					RuleKindGql::Required => {
+						if value_type.is_some()
+							|| target_collection_id.is_some()
+							|| target_collection_name.is_some()
+						{
+							return Err(invalid_error(
+								"REQUIRED rule does not accept valueType or targetCollection arguments",
+							));
+						}
+						CollectionRuleSpec::Required
+					}
+					RuleKindGql::Type => {
+						if target_collection_id.is_some() || target_collection_name.is_some() {
+							return Err(invalid_error(
+								"TYPE rule does not accept targetCollection arguments",
+							));
+						}
+						let Some(vt) = value_type else {
+							return Err(invalid_error("TYPE rule requires valueType"));
+						};
+						CollectionRuleSpec::Type(vt.into())
+					}
+					RuleKindGql::Reference => {
+						if value_type.is_some() {
+							return Err(invalid_error("REFERENCE rule does not accept valueType"));
+						}
+						let target_collection = match (target_collection_id, target_collection_name)
+						{
+							(Some(id), None) => {
+								CollectionRef::Id(parse_uuid(&id, "targetCollectionId")?)
+							}
+							(None, Some(name)) => CollectionRef::Name(name),
+							(Some(_), Some(_)) => {
+								return Err(invalid_error(
+									"specify either targetCollectionId or targetCollectionName, not both",
+								));
+							}
+							(None, None) => {
+								return Err(invalid_error(
+									"REFERENCE rule requires targetCollectionId or targetCollectionName",
+								));
+							}
+						};
+						CollectionRuleSpec::Reference { target_collection }
 					}
 				};
-				CollectionRuleSpec::Reference { target_collection }
-			}
-		};
-		let rule = service::set_rule(&gql.federation, caller, &node, col_id, &field_path, &spec)
+				let rule = service::set_rule(
+					outside,
+					&gql.federation,
+					caller,
+					&node,
+					col_id,
+					&field_path,
+					&spec,
+				)
+				.await
+				.map_err(map_error)?;
+				Ok(CollectionRuleObject::from(rule))
+			})
 			.await
-			.map_err(map_error)?;
-		Ok(CollectionRuleObject::from(rule))
 	}
 
 	async fn remove_collection_rule(
@@ -1966,16 +2493,33 @@ impl MutationRoot {
 		collection_name: Option<String>,
 		rule_id: ID,
 	) -> async_graphql::Result<bool> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_write(ctx, gql, &node).await?;
-		let col_id =
-			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_write(outside, ctx, gql, &node).await?;
+				let col_id = resolve_collection_ref_to_id(
+					outside,
+					gql,
+					caller,
+					&node,
+					collection_id,
+					collection_name,
+				)
 				.await?;
-		let parsed_rule_id = parse_uuid(&rule_id, "ruleId")?;
-		service::remove_rule(&gql.federation, caller, &node, col_id, parsed_rule_id)
+				let parsed_rule_id = parse_uuid(&rule_id, "ruleId")?;
+				service::remove_rule(
+					outside,
+					&gql.federation,
+					caller,
+					&node,
+					col_id,
+					parsed_rule_id,
+				)
+				.await
+				.map_err(map_error)?;
+				Ok(true)
+			})
 			.await
-			.map_err(map_error)?;
-		Ok(true)
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -1987,32 +2531,52 @@ impl MutationRoot {
 		collection_name: Option<String>,
 		data: Json<Value>,
 		evidence: Option<Json<Value>>,
+		idempotency_key: Option<String>,
 	) -> async_graphql::Result<RecordWriteResultObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_write(ctx, gql, &node).await?;
-		let col_id =
-			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_write(outside, ctx, gql, &node).await?;
+				let col_id = resolve_collection_ref_to_id(
+					outside,
+					gql,
+					caller,
+					&node,
+					collection_id,
+					collection_name,
+				)
 				.await?;
-		let parsed_evidence = parse_evidence(evidence)?;
-		let changed_fields = sorted_top_level_keys(&data.0);
-		let record = service::insert_record(
-			&gql.federation,
-			caller,
-			&node,
-			col_id,
-			None,
-			&data.0,
-			parsed_evidence,
-			&gql.call_context,
-		)
-		.await
-		.map_err(map_error)?;
-		let version = record.version;
-		Ok(RecordWriteResultObject {
-			record: RecordObject::from(record),
-			version,
-			changed_fields,
-		})
+				let call_context = write_context(
+					gql,
+					"insert",
+					&node,
+					col_id,
+					idempotency_key.as_deref(),
+					&json!({ "data": data.0, "evidence": evidence.as_ref().map(|given| &given.0) }),
+				)?;
+				let parsed_evidence = parse_evidence(evidence)?;
+				let changed_fields = sorted_top_level_keys(&data.0);
+				let record = service::insert_record(
+					outside,
+					&gql.federation,
+					caller,
+					&node,
+					col_id,
+					None,
+					&data.0,
+					parsed_evidence,
+					&call_context,
+				)
+				.await
+				.map_err(map_error)?;
+				let version = record.version;
+				Ok(RecordWriteResultObject {
+					record: RecordObject::from(record),
+					version,
+					changed_fields,
+				})
+			})
+			.await
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -2026,47 +2590,67 @@ impl MutationRoot {
 		expected_version: i64,
 		patch: Json<Value>,
 		evidence: Option<Json<Value>>,
+		idempotency_key: Option<String>,
 	) -> async_graphql::Result<RecordWriteResultObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_write(ctx, gql, &node).await?;
-		let col_id =
-			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_write(outside, ctx, gql, &node).await?;
+				let col_id = resolve_collection_ref_to_id(
+					outside,
+					gql,
+					caller,
+					&node,
+					collection_id,
+					collection_name,
+				)
 				.await?;
-		let record_id = parse_uuid(&id, "id")?;
-		let parsed_evidence = parse_evidence(evidence)?;
-
-		let record = service::update_record(
-			&gql.federation,
-			caller,
-			&node,
-			col_id,
-			record_id,
-			expected_version,
-			&patch.0,
-			parsed_evidence,
-			&gql.call_context,
-		)
-		.await
-		.map_err(map_error)?;
-		let version = record.version;
-		let changed_fields = if ctx.look_ahead().field("changedFields").exists() {
-			latest_changed_fields(
-				gql,
-				&node,
-				col_id,
-				record.id,
-				version,
-				sorted_top_level_keys(&patch.0),
-			)
+				let call_context = write_context(
+					gql,
+					"update",
+					&node,
+					col_id,
+					idempotency_key.as_deref(),
+					&json!({ "id": id.as_str(), "expected_version": expected_version, "patch": patch.0, "evidence": evidence.as_ref().map(|given| &given.0) }),
+				)?;
+				let record_id = parse_uuid(&id, "id")?;
+				let parsed_evidence = parse_evidence(evidence)?;
+				let record = service::update_record(
+					outside,
+					&gql.federation,
+					caller,
+					&node,
+					col_id,
+					record_id,
+					expected_version,
+					&patch.0,
+					parsed_evidence,
+					&call_context,
+				)
+				.await
+				.map_err(map_error)?;
+				let version = record.version;
+				let changed_fields = if ctx.look_ahead().field("changedFields").exists() {
+					latest_changed_fields(
+						outside,
+						gql,
+						&node,
+						col_id,
+						record.id,
+						version,
+						sorted_top_level_keys(&patch.0),
+					)
+					.await
+				} else {
+					Vec::new()
+				};
+				Ok(RecordWriteResultObject {
+					record: RecordObject::from(record),
+					version,
+					changed_fields,
+				})
+			})
 			.await
-		} else {
-			Vec::new()
-		};
-		Ok(RecordWriteResultObject {
-			record: RecordObject::from(record),
-			version,
-			changed_fields,
-		})
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -2079,32 +2663,52 @@ impl MutationRoot {
 		id: ID,
 		expected_version: i64,
 		evidence: Option<Json<Value>>,
+		idempotency_key: Option<String>,
 	) -> async_graphql::Result<RecordWriteResultObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_write(ctx, gql, &node).await?;
-		let col_id =
-			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_write(outside, ctx, gql, &node).await?;
+				let col_id = resolve_collection_ref_to_id(
+					outside,
+					gql,
+					caller,
+					&node,
+					collection_id,
+					collection_name,
+				)
 				.await?;
-		let record_id = parse_uuid(&id, "id")?;
-		let parsed_evidence = parse_evidence(evidence)?;
-		let record = service::delete_record(
-			&gql.federation,
-			caller,
-			&node,
-			col_id,
-			record_id,
-			expected_version,
-			parsed_evidence,
-			&gql.call_context,
-		)
-		.await
-		.map_err(map_error)?;
-		let version = record.version;
-		Ok(RecordWriteResultObject {
-			record: RecordObject::from(record),
-			version,
-			changed_fields: Vec::new(),
-		})
+				let call_context = write_context(
+					gql,
+					"delete",
+					&node,
+					col_id,
+					idempotency_key.as_deref(),
+					&json!({ "id": id.as_str(), "expected_version": expected_version, "evidence": evidence.as_ref().map(|given| &given.0) }),
+				)?;
+				let record_id = parse_uuid(&id, "id")?;
+				let parsed_evidence = parse_evidence(evidence)?;
+				let record = service::delete_record(
+					outside,
+					&gql.federation,
+					caller,
+					&node,
+					col_id,
+					record_id,
+					expected_version,
+					parsed_evidence,
+					&call_context,
+				)
+				.await
+				.map_err(map_error)?;
+				let version = record.version;
+				Ok(RecordWriteResultObject {
+					record: RecordObject::from(record),
+					version,
+					changed_fields: Vec::new(),
+				})
+			})
+			.await
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -2116,31 +2720,51 @@ impl MutationRoot {
 		collection_name: Option<String>,
 		id: ID,
 		evidence: Option<Json<Value>>,
+		idempotency_key: Option<String>,
 	) -> async_graphql::Result<RecordWriteResultObject> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_write(ctx, gql, &node).await?;
-		let col_id =
-			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_write(outside, ctx, gql, &node).await?;
+				let col_id = resolve_collection_ref_to_id(
+					outside,
+					gql,
+					caller,
+					&node,
+					collection_id,
+					collection_name,
+				)
 				.await?;
-		let record_id = parse_uuid(&id, "id")?;
-		let parsed_evidence = parse_evidence(evidence)?;
-		let record = service::restore_record(
-			&gql.federation,
-			caller,
-			&node,
-			col_id,
-			record_id,
-			parsed_evidence,
-			&gql.call_context,
-		)
-		.await
-		.map_err(map_error)?;
-		let version = record.version;
-		Ok(RecordWriteResultObject {
-			record: RecordObject::from(record),
-			version,
-			changed_fields: Vec::new(),
-		})
+				let call_context = write_context(
+					gql,
+					"restore",
+					&node,
+					col_id,
+					idempotency_key.as_deref(),
+					&json!({ "id": id.as_str(), "evidence": evidence.as_ref().map(|given| &given.0) }),
+				)?;
+				let record_id = parse_uuid(&id, "id")?;
+				let parsed_evidence = parse_evidence(evidence)?;
+				let record = service::restore_record(
+					outside,
+					&gql.federation,
+					caller,
+					&node,
+					col_id,
+					record_id,
+					parsed_evidence,
+					&call_context,
+				)
+				.await
+				.map_err(map_error)?;
+				let version = record.version;
+				Ok(RecordWriteResultObject {
+					record: RecordObject::from(record),
+					version,
+					changed_fields: Vec::new(),
+				})
+			})
+			.await
 	}
 
 	async fn batch_write_records(
@@ -2150,28 +2774,227 @@ impl MutationRoot {
 		collection_id: Option<ID>,
 		collection_name: Option<String>,
 		operations: Json<Value>,
+		idempotency_key: Option<String>,
 	) -> async_graphql::Result<Vec<BatchOpOutcomeObject>> {
-		let gql = ctx.data::<GraphqlContext>()?;
-		let caller = enforce_records_write(ctx, gql, &node).await?;
-		let col_id =
-			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
+		ctx.data::<GraphqlContext>()?
+			.turn(async |outside| {
+				let gql = ctx.data::<GraphqlContext>()?;
+				let caller = enforce_records_write(outside, ctx, gql, &node).await?;
+				let col_id = resolve_collection_ref_to_id(
+					outside,
+					gql,
+					caller,
+					&node,
+					collection_id,
+					collection_name,
+				)
 				.await?;
-		let ops: Vec<BatchOp> = parse_json_value(operations, "operations")?;
-		let outcomes = service::batch_write(
-			&gql.federation,
-			caller,
-			&node,
-			col_id,
-			&ops,
-			Vec::new(),
-			&gql.call_context,
-		)
+				let call_context = write_context(
+					gql,
+					"batch",
+					&node,
+					col_id,
+					idempotency_key.as_deref(),
+					&operations.0,
+				)?;
+				let ops: Vec<BatchOp> = parse_json_value(operations, "operations")?;
+				let outcomes = service::batch_write(
+					outside,
+					&gql.federation,
+					caller,
+					&node,
+					col_id,
+					&ops,
+					Vec::new(),
+					&call_context,
+				)
+				.await
+				.map_err(map_error)?;
+				Ok(outcomes
+					.into_iter()
+					.map(BatchOpOutcomeObject::from)
+					.collect())
+			})
+			.await
+	}
+
+	async fn call_script_tool(
+		&self,
+		ctx: &Context<'_>,
+		node: String,
+		tool_ref: String,
+		input: Option<Json<Value>>,
+		idempotency_key: Option<String>,
+	) -> async_graphql::Result<ScriptCallResultObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		gql.turn(async |outside| {
+			app_api_script::tools::call_script_tool(
+				outside,
+				&gql.federation,
+				&gql.identity,
+				&gql.scope,
+				&node,
+				&tool_ref,
+				input.map_or(Value::Null, |Json(value)| value),
+				idempotency_key.as_deref(),
+			)
+			.await
+			.map_err(app_api_script::gql_error)
+		})
 		.await
-		.map_err(map_error)?;
-		Ok(outcomes
-			.into_iter()
-			.map(BatchOpOutcomeObject::from)
-			.collect())
+	}
+
+	// GraphQL ABI requires flat named arguments on the resolver method.
+	#[allow(clippy::too_many_arguments)]
+	async fn emit_event(
+		&self,
+		ctx: &Context<'_>,
+		node: String,
+		topic: String,
+		payload: Json<Value>,
+		key: Option<String>,
+		idempotency_key: Option<String>,
+		deliver_at: Option<String>,
+	) -> async_graphql::Result<EmitEventResultObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let deliver_at = match deliver_at {
+			Some(raw) => Some(
+				chrono::DateTime::parse_from_rfc3339(&raw)
+					.map(|dt| dt.with_timezone(&chrono::Utc))
+					.map_err(|err| {
+						app_api_script::gql_error(Error::Invalid(format!(
+							"invalid RFC 3339 deliverAt timestamp: {err}"
+						)))
+					})?,
+			),
+			None => None,
+		};
+		gql.turn(async |outside| {
+			app_api_script::events::emit_event(
+				outside,
+				&gql.federation,
+				&gql.identity,
+				&gql.scope,
+				&node,
+				app_api_script::events::Emission {
+					topic,
+					payload: payload.0,
+					key,
+					idempotency_key,
+					deliver_at,
+				},
+			)
+			.await
+			.map_err(app_api_script::gql_error)
+		})
+		.await
+	}
+
+	async fn cancel_event(
+		&self,
+		ctx: &Context<'_>,
+		node: String,
+		topic: String,
+		key: String,
+	) -> async_graphql::Result<CancelEventResultObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		gql.turn(async |outside| {
+			app_api_script::events::cancel_event(
+				outside,
+				&gql.federation,
+				&gql.identity,
+				&gql.scope,
+				&node,
+				&topic,
+				&key,
+			)
+			.await
+			.map_err(app_api_script::gql_error)
+		})
+		.await
+	}
+
+	async fn generate_with_model(
+		&self,
+		ctx: &Context<'_>,
+		input: GenerateWithModelInput,
+	) -> async_graphql::Result<GenerateWithModelResultObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		gql.turn(async |outside| {
+			app_api_script::model::generate_with_model(
+				outside,
+				&gql.federation,
+				&gql.identity,
+				&gql.scope,
+				input,
+			)
+			.await
+			.map_err(app_api_script::gql_error)
+		})
+		.await
+	}
+
+	async fn start_agent(
+		&self,
+		ctx: &Context<'_>,
+		input: ScriptAgentCallInput,
+	) -> async_graphql::Result<ScriptAgentResultObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		gql.turn(async |outside| {
+			app_api_script::agents::start_agent(
+				outside,
+				&gql.federation,
+				&gql.identity,
+				&gql.scope,
+				input,
+			)
+			.await
+			.map_err(app_api_script::gql_error)
+		})
+		.await
+	}
+
+	async fn run_agent(
+		&self,
+		ctx: &Context<'_>,
+		input: ScriptAgentCallInput,
+		timeout_secs: Option<i64>,
+	) -> async_graphql::Result<ScriptAgentResultObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let secs = timeout_secs.unwrap_or(600).clamp(1, 600) as u64;
+		gql.turn(async |outside| {
+			app_api_script::agents::run_agent(
+				outside,
+				&gql.federation,
+				&gql.identity,
+				&gql.scope,
+				input,
+				std::time::Duration::from_secs(secs),
+			)
+			.await
+			.map_err(app_api_script::gql_error)
+		})
+		.await
+	}
+
+	async fn write_log(
+		&self,
+		ctx: &Context<'_>,
+		input: WriteLogInput,
+	) -> async_graphql::Result<WriteLogResultObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		gql.turn(async |outside| {
+			app_api_script::logs::write_log(
+				outside,
+				&gql.federation,
+				&gql.identity,
+				&gql.scope,
+				input,
+			)
+			.await
+			.map_err(app_api_script::gql_error)
+		})
+		.await
 	}
 }
 
@@ -2248,21 +3071,7 @@ pub async fn graphql(
 		.get::<AppCallerScope>()
 		.unwrap_or_else(AppCallerScope::browser_session);
 	let request_locale = parse_accept_language(request.headers.get("accept-language"));
-	let call_context = CallContext {
-		run_id: scope.run_id,
-		run_task_id: scope.run_task_id,
-		app_version_id: scope.app_version_id,
-		script_tool_version: scope.script_tool_version.clone(),
-		cause_event_id: None,
-	};
-	let gql_ctx = GraphqlContext {
-		store: f.store.clone(),
-		federation: f,
-		identity,
-		scope,
-		call_context,
-		request_locale,
-	};
+	let gql_ctx = GraphqlContext::new(f, identity, scope, request_locale);
 	let is_mutation =
 		graphql_operation_is_mutation(&gql_request.query, gql_request.operation_name.as_deref());
 	let response = SCHEMA.execute(gql_request.data(gql_ctx)).await;
@@ -2273,7 +3082,7 @@ pub async fn graphql(
 				"data": null,
 				"errors": [{
 					"message": format!("failed to serialize GraphQL response: {err}"),
-					"extensions": { "code": "INTERNAL" }
+					"extensions": { "code": AppApiErrorCode::Internal.as_str() }
 				}]
 			});
 			return Ok(Response::ok()

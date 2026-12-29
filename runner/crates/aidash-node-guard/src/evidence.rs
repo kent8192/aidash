@@ -325,6 +325,11 @@ mod tests {
 
 	#[test]
 	fn task_budget_accounts_for_ancestors_and_runtime_overhead() -> Result<()> {
+		// One node can yield guest ceilings on either side of 4096.
+		let on_node = |gib: u64, cap| derived(gib << 30, 8 << 30, 65_660, 100_000, cap);
+		assert_eq!(on_node(1, u64::MAX)?, (7_386, 2_440));
+		assert_eq!(on_node(2, u64::MAX)?, (14_773, 4_903));
+		assert_eq!(on_node(2, 512)?, (512, 149));
 		assert_eq!(derived(100, 200, 1000, 800, 1000)?, (360, 98));
 		assert_eq!(derived(100, 200, 1000, 800, 67)?, (67, 1));
 		assert!(derived(100, 200, 1000, 800, 66).is_err());

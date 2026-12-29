@@ -7,6 +7,8 @@ use crate::apps::execution::{
 	models::task_pods::TaskLayerCommand, repositories::operations::pods::RunAuthority,
 };
 use crate::authorization::{Authorization, access::Access, identity::SubjectIdentity};
+use crate::database::fixture::AccessFixture as _;
+use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::scratch::lifecycle::{
 	CheckpointKey, Command, Observation, ObservationKind, Outcome, PodEndReason, Slot,
@@ -46,7 +48,10 @@ pub(in super::super) async fn grant(
 	let authorization = Authorization {
 		pool: store.pool.clone(),
 	};
-	let snapshot = authorization.snapshot("acme").await.unwrap();
+	let snapshot =
+		crate::database::test_root(async |outside| authorization.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
 	let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
 	if bundle["subjects"].get(&agent).is_none() {
 		bundle["subjects"][&agent] = json!({"kind": "agent", "node": run.node});
@@ -60,12 +65,15 @@ pub(in super::super) async fn grant(
 			.await
 			.unwrap();
 	}
-	let credential = authorization
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap()
-		.credential
-		.id;
+	let credential = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap()
+	.credential
+	.id;
 	let chain = vec!["alice".to_owned(), agent];
 	sqlx::query(
 		"INSERT INTO authorization_execution (run_id, task_id, thread_id, tenant, credential_id, root_subject, subject_chain)
@@ -269,7 +277,9 @@ impl Rig {
 	/// the slot locked goes back uncharged for a later pass.
 	pub(in super::super) async fn settle_outbox(&self, layer: Uuid) {
 		for _ in 0..16 {
-			outbox::run(&self.store).await.unwrap();
+			test_root(async |outside| outbox::run(outside, &self.store).await)
+				.await
+				.unwrap();
 			let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 			let untried = TaskLayerCommand::objects()
 				.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)))
@@ -420,7 +430,11 @@ impl Rig {
 		let authorization = Authorization {
 			pool: self.store.pool.clone(),
 		};
-		let snapshot = authorization.snapshot("acme").await.unwrap();
+		let snapshot = crate::database::test_root(async |outside| {
+			authorization.snapshot(outside, "acme").await
+		})
+		.await
+		.unwrap();
 		let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
 		let agents: Vec<_> = bundle["subjects"]
 			.as_object()
@@ -612,12 +626,48 @@ async fn task_end_drains_the_pod_at_its_stop_time_and_every_step_round_trips(
 	.await;
 	let at = rig.step(layer, Event::Tick, stop_at).await;
 	assert_eq!(at.step.slot.pod.as_ref().unwrap().state, PodState::Draining);
+	assert_eq!(at.step.slot.layer.state, LayerState::Saving);
+	assert!(
+		!rig.commands(layer)
+			.await
+			.iter()
+			.any(|c| matches!(c, Command::StopPod { .. })),
+		"pre-stop checkpoint guard holds the live Pod until Final saves (ADR 0278)"
+	);
+	let key = at
+		.step
+		.commands
+		.iter()
+		.find_map(|c| match c {
+			Command::TakeSnapshot { checkpoint, .. } => Some(*checkpoint),
+			_ => None,
+		})
+		.expect("the final copy is taken from the live Draining Pod");
+	let saved = rig
+		.step(
+			layer,
+			Event::Observed(Observation {
+				pod_id: None,
+				task_layer_id: Some(layer),
+				pod_generation: None,
+				task_generation: Some(at.step.slot.layer.task_generation),
+				observed_at: stop_at,
+				kind: ObservationKind::SnapshotUploaded {
+					checkpoint: key,
+					digest: Digest::from_bytes([3; 32]).to_string(),
+					bytes: 10,
+				},
+			}),
+			stop_at,
+		)
+		.await;
+	assert_eq!(saved.step.slot.layer.state, LayerState::Releasing);
 	assert!(
 		rig.commands(layer)
 			.await
 			.iter()
 			.any(|c| matches!(c, Command::StopPod { .. })),
-		"the drain stops the Pod from the outbox"
+		"StopPod fires once the final checkpoint is saved"
 	);
 	let gone = rig
 		.step(
@@ -633,35 +683,6 @@ async fn task_end_drains_the_pod_at_its_stop_time_and_every_step_round_trips(
 			stop_at,
 		)
 		.await;
-	assert_eq!(gone.step.slot.layer.state, LayerState::Saving);
-	let key = gone
-		.step
-		.commands
-		.iter()
-		.find_map(|c| match c {
-			Command::TakeSnapshot { checkpoint, .. } => Some(*checkpoint),
-			_ => None,
-		})
-		.expect("the final copy is taken once no sandbox writes");
-	let saved = rig
-		.step(
-			layer,
-			Event::Observed(Observation {
-				pod_id: None,
-				task_layer_id: Some(layer),
-				pod_generation: None,
-				task_generation: Some(gone.step.slot.layer.task_generation),
-				observed_at: stop_at,
-				kind: ObservationKind::SnapshotUploaded {
-					checkpoint: key,
-					digest: Digest::from_bytes([3; 32]).to_string(),
-					bytes: 10,
-				},
-			}),
-			stop_at,
-		)
-		.await;
-	assert_eq!(saved.step.slot.layer.state, LayerState::Releasing);
 	let released = rig
 		.step(
 			layer,
@@ -669,7 +690,7 @@ async fn task_end_drains_the_pod_at_its_stop_time_and_every_step_round_trips(
 				pod_id: None,
 				task_layer_id: Some(layer),
 				pod_generation: None,
-				task_generation: Some(saved.step.slot.layer.task_generation),
+				task_generation: Some(gone.step.slot.layer.task_generation),
 				observed_at: stop_at,
 				kind: ObservationKind::VolumeGone {
 					claim_uid: Some("claim-1".into()),
@@ -700,7 +721,9 @@ async fn an_ended_task_with_a_missing_claim_releases_and_returns_its_reservation
 		.await;
 	assert!(occupied(&rig.pods().await).storage_bytes > 0);
 	rig.end_task(task).await;
-	events::deliver(&rig.store).await.unwrap();
+	test_root(async |outside| events::deliver(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let slot = rig.slot(layer).await;
 	assert!(slot.layer.task_ended, "the Task end feed reached the Layer");
 	assert_eq!(slot.pod.as_ref().unwrap().state, PodState::Draining);
@@ -944,13 +967,13 @@ async fn a_new_runner_boot_with_a_complete_snapshot_reaches_the_same_slot(
 		})
 	};
 	*reply.lock().unwrap() = snapshot(Uuid::new_v4(), 7);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	let before = rig.slot(layer).await;
 	assert_eq!(before.pod.as_ref().unwrap().state, PodState::Running);
 	assert_eq!(before.layer.claim_uid.as_deref(), Some("claim-1"));
 	// The Runner restarts: a new boot, a cursor from zero, the same objects.
 	*reply.lock().unwrap() = snapshot(Uuid::new_v4(), 1);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	let after = rig.slot(layer).await;
 	assert_eq!(after.layer, before.layer);
 	assert_eq!(after.checkpoints, before.checkpoints);
@@ -1111,7 +1134,10 @@ async fn a_placement_in_the_space_proceeds_while_a_copy_is_verified(
 	.await;
 	catalogue(&rig.store, Digest::from_bytes([5; 32])).await;
 	let store = rig.store.clone();
-	let verifying = tokio::spawn(async move { outbox::run(&store).await });
+	let verifying =
+		tokio::spawn(
+			async move { test_root(async |outside| outbox::run(outside, &store).await).await },
+		);
 	gate.entered.notified().await;
 	// The copy is being checked now. Another Task of the Space is placed.
 	let other = rig.task().await;
@@ -1308,10 +1334,12 @@ async fn a_thread_wipe_waits_for_a_saving_volume_and_a_stowed_copy(
 		deleted: false,
 	};
 	let wipe = async || {
-		wipe_thread(&rig.store, &request, Some(&rig.settings))
-			.await
-			.expect_err("the wipe must not complete")
-			.to_string()
+		test_root(async |outside| {
+			wipe_thread(outside, &rig.store, &request, Some(&rig.settings)).await
+		})
+		.await
+		.expect_err("the wipe must not complete")
+		.to_string()
 	};
 	let task = rig.task().await;
 	let (layer, placed) = rig.place(task).await;
@@ -1324,6 +1352,33 @@ async fn a_thread_wipe_waits_for_a_saving_volume_and_a_stowed_copy(
 	let error = wipe().await;
 	assert!(error.contains("is saving with its volume"), "{error}");
 
+	let key = saving
+		.step
+		.commands
+		.iter()
+		.find_map(|c| match c {
+			Command::TakeSnapshot { checkpoint, .. } => Some(*checkpoint),
+			_ => None,
+		})
+		.expect("the stow copy is taken from the live Draining Pod");
+	let saved = rig
+		.step(
+			layer,
+			Event::Observed(Observation {
+				pod_id: None,
+				task_layer_id: Some(layer),
+				pod_generation: None,
+				task_generation: Some(saving.step.slot.layer.task_generation),
+				observed_at: now,
+				kind: ObservationKind::SnapshotUploaded {
+					checkpoint: key,
+					digest: Digest::from_bytes([4; 32]).to_string(),
+					bytes: 10,
+				},
+			}),
+			now,
+		)
+		.await;
 	let gone = rig
 		.step(
 			layer,
@@ -1338,36 +1393,10 @@ async fn a_thread_wipe_waits_for_a_saving_volume_and_a_stowed_copy(
 			now,
 		)
 		.await;
-	let key = gone
-		.step
-		.commands
-		.iter()
-		.find_map(|c| match c {
-			Command::TakeSnapshot { checkpoint, .. } => Some(*checkpoint),
-			_ => None,
-		})
-		.expect("the stow copy is taken once no sandbox writes");
-	let stowed = rig
-		.step(
-			layer,
-			Event::Observed(Observation {
-				pod_id: None,
-				task_layer_id: Some(layer),
-				pod_generation: None,
-				task_generation: Some(gone.step.slot.layer.task_generation),
-				observed_at: now,
-				kind: ObservationKind::SnapshotUploaded {
-					checkpoint: key,
-					digest: Digest::from_bytes([4; 32]).to_string(),
-					bytes: 10,
-				},
-			}),
-			now,
-		)
-		.await;
-	// The volume goes once the copy is saved; the copy stays.
-	let stowed = if stowed.step.slot.layer.state == LayerState::Stowed {
-		stowed
+	// The volume goes once the copy is saved and the Pod stops; the copy stays.
+	let _ = saved;
+	let stowed = if gone.step.slot.layer.state == LayerState::Stowed {
+		gone
 	} else {
 		rig.step(
 			layer,
@@ -1375,7 +1404,7 @@ async fn a_thread_wipe_waits_for_a_saving_volume_and_a_stowed_copy(
 				pod_id: None,
 				task_layer_id: Some(layer),
 				pod_generation: None,
-				task_generation: Some(stowed.step.slot.layer.task_generation),
+				task_generation: Some(gone.step.slot.layer.task_generation),
 				observed_at: now,
 				kind: ObservationKind::VolumeGone {
 					claim_uid: Some("claim-1".into()),
@@ -1440,16 +1469,20 @@ async fn place_leased(
 	space: &aidash_domain::scratch::ScratchSpace,
 	task: Uuid,
 ) -> Result<TaskPlacement> {
-	crate::apps::execution::repositories::operations::pods::place(
-		&rig.store,
-		leased.claim.authority(),
-		&Default::default(),
-		space,
-		"acme",
-		task,
-		&rig.settings.image,
-		&mut rig.settings.clone(),
-	)
+	test_root(async |outside| {
+		crate::apps::execution::repositories::operations::pods::place(
+			outside,
+			&rig.store,
+			leased.claim.authority(),
+			&Default::default(),
+			space,
+			"acme",
+			task,
+			&rig.settings.image,
+			&mut rig.settings.clone(),
+		)
+		.await
+	})
 	.await
 }
 
@@ -1487,7 +1520,10 @@ async fn a_run_without_authority_is_neither_placed_nor_mounted(
 	rig.lose(&mount, lost).await;
 	rig.lose(&placer, lost).await;
 
-	let mounted = stint::mounted(&rig.store, "acme", &staged, Some(&mount.claim)).await;
+	let mounted = test_root(async |outside| {
+		stint::mounted(outside, &rig.store, "acme", &staged, Some(&mount.claim)).await
+	})
+	.await;
 	assert!(
 		matches!(&mounted, Err(error) if error.is_forbidden()),
 		"{mounted:?}"
@@ -1508,7 +1544,9 @@ async fn a_run_without_authority_is_neither_placed_nor_mounted(
 #[rstest::rstest]
 #[case::taken_over("UPDATE task_executions SET lease_owner = gen_random_uuid() WHERE id = $1")]
 #[case::expired("UPDATE run_leases SET until = now() - interval '1 second' WHERE run_id = $1")]
-#[case::stopped("UPDATE task_executions SET control = 'PAUSED' WHERE id = $1")]
+#[case::stopped(
+	"UPDATE task_executions SET control = 'PAUSED', control_source = 'system', control_revision = CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END WHERE id = $1"
+)]
 #[case::stint_ended("UPDATE stints SET ended_at = now(), end_reason = 'stopped' WHERE run_id = $1")]
 #[tokio::test]
 async fn a_worker_that_lost_its_run_neither_places_nor_mounts(
@@ -1531,7 +1569,10 @@ async fn a_worker_that_lost_its_run_neither_places_nor_mounts(
 		assert_eq!(changed.rows_affected(), 1);
 	}
 
-	let mounted = stint::mounted(&rig.store, "acme", &staged, Some(&mount.claim)).await;
+	let mounted = test_root(async |outside| {
+		stint::mounted(outside, &rig.store, "acme", &staged, Some(&mount.claim)).await
+	})
+	.await;
 	let placed = place_leased(&rig, &placer, &space, placing).await;
 
 	for refused in [mounted, placed.map(drop)] {

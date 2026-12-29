@@ -70,9 +70,14 @@ pub(crate) async fn run_scope(
 
 impl NativeRepository {
 	/// Reads one Tenant's clients as they are, without waiting for a writer.
-	pub(crate) async fn read_clients(&self, tenant: &str) -> Result<Vec<OAuthClient>> {
+	pub(crate) async fn read_clients(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+	) -> Result<Vec<OAuthClient>> {
 		self.pool
-			.scoped(
+			.scoped_with(
+				outside,
 				&aidash_application::tenancy::TenancyScope::tenant(tenant)?,
 				async |tx| {
 					let mut scope = NativeScope {
@@ -124,11 +129,13 @@ impl NativeRepository {
 
 	pub(crate) async fn read_ceiling(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		resource: &str,
 	) -> Result<Option<ScopeCeiling>> {
 		self.pool
-			.scoped(
+			.scoped_with(
+				outside,
 				&aidash_application::tenancy::TenancyScope::tenant(tenant)?,
 				async |tx| {
 					let mut scope = NativeScope {

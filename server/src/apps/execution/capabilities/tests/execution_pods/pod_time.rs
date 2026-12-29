@@ -49,7 +49,7 @@ enum Receipt {
 #[case::a_valid_receipt_is_acknowledged(Receipt::Valid)]
 #[case::a_tampered_receipt_is_not(Receipt::Tampered)]
 #[case::a_receipt_from_another_journal_is_not(Receipt::OtherJournal)]
-#[case::a_restarted_runners_new_journal_is_not_accepted(Receipt::RestartedRunner)]
+#[case::a_replaced_runner_instance_is_accepted_under_adr_0278(Receipt::RestartedRunner)]
 #[tokio::test]
 async fn a_pod_time_receipt_is_acknowledged_only_when_it_checks_out(
 	#[case] kind: Receipt,
@@ -106,7 +106,7 @@ async fn a_pod_time_receipt_is_acknowledged_only_when_it_checks_out(
 		);
 		tokio::time::sleep(Duration::from_millis(50)).await;
 	}
-	if matches!(kind, Receipt::Valid) {
+	if matches!(kind, Receipt::Valid | Receipt::RestartedRunner) {
 		while ack_count() < 1 {
 			assert!(
 				tokio::time::Instant::now() < deadline,
@@ -135,7 +135,7 @@ async fn a_pod_time_receipt_is_acknowledged_only_when_it_checks_out(
 	.await
 	.unwrap_or(-1);
 	match kind {
-		Receipt::Valid => {
+		Receipt::Valid | Receipt::RestartedRunner => {
 			assert_eq!(acks.len(), 1, "{acks:?}");
 			assert_eq!(
 				acks[0].url,
@@ -150,15 +150,15 @@ async fn a_pod_time_receipt_is_acknowledged_only_when_it_checks_out(
 				json!({"instance":instance,"digest":allocation["digest"]})
 			);
 			assert!(p.runner.lock().allocations.is_empty());
-			assert_eq!(confirmed, 1, "the journal identity is recorded");
+			assert_eq!(confirmed, 1, "the active Runner instance is recorded");
 		}
 		Receipt::Tampered => {
 			assert!(acks.is_empty(), "{acks:?}");
 			assert_eq!(p.runner.lock().allocations.len(), 1);
 		}
-		Receipt::OtherJournal | Receipt::RestartedRunner => {
+		Receipt::OtherJournal => {
 			assert!(acks.is_empty(), "{acks:?}");
-			assert_eq!(confirmed, 0, "a different journal is never pinned");
+			assert_eq!(confirmed, 0, "a mismatched page instance is never recorded");
 			assert_eq!(p.runner.lock().allocations.len(), 1);
 		}
 	}

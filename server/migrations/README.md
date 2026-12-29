@@ -1,5 +1,36 @@
 # Aidash native migration history
 
+For ADR 0278, `execution/0347_runner_journal_schema` (after
+`execution/0346_card_effects_card_relation`) creates the dedicated `runner`
+schema, revokes public schema access, and creates `runner.leader_leases`,
+`runner.journal_entries`, and `runner.allocation_receipts` with partial indexes
+for pending and active receipts. The step uses raw SQL because Reinhardt has no
+typed operation for creating a schema outside `public` or revoking `PUBLIC`
+schema privileges. Reversal drops the indexes, tables, and `runner` schema.
+
+For #1856 and #2137 (ADR 0268), `registry/0145_deferred_exposure` follows
+`registry/0144_model_family`. It removes retired Skill defaults from saved
+definitions, requests and drafts, and wraps PostgreSQL validators to require
+deferred exposure and an instructional bootstrap. Rolling back restores
+validation only.
+
+For ADR 0270, `registry/0144_model_family` (after `registry/0143_script_tools_state`)
+extends the `registry_model_config` key allowlist with `model_family` and adds
+the `registry_model_family` CHECK constraint allowing optional lowercase family
+identifiers on `openai_compatible` Keyless models. It is database-only raw SQL
+because Reinhardt migrations cannot edit catalog-derived JSONB CHECK
+constraints. Reversal refuses while any Definition carries `model_family`, drops
+`registry_model_family`, and removes `model_family` from `registry_model_config`.
+For mixed-version rollout/rollback compatibility of `tenants.goal_judge_model`,
+empty policies store `NULL`, single-model non-strict policies keep the legacy
+`EntityRef` JSON object, and the extended `{models, require_distinct_judge_family}`
+object is written only for multi-model or `require_distinct_judge_family = true`
+policies. Do not roll back to pre-ADR-0270 readers while any Tenant row holds
+that extended object. `AdoptedVerdictRef.same_family_judge` omits `false` on the
+wire so ordinary verdicts remain compatible with strict `deny_unknown_fields`
+readers; mixed-version Homes must retain `same_family_judge: true` before
+enabling fallback judgment on remote Workers.
+
 For ADR 0267, `registry/0139_prompt_cache_ttl` (after
 `registry/0138_retire_exposure_budgets_and_unload`) wraps `public.aidash_agent_bindings_is_valid(jsonb)`
 to admit optional `prompt_cache_ttl` (`"auto"`, `"5m"`, `"1h"`, or `null`) on
@@ -618,7 +649,7 @@ sequence reversal order. Reverse scripts drop triggers/functions in reverse orde
 remove identity configuration, detach/drop explicit sequences, and delete only
 baseline seed rows.
 Transaction-local settings have no persistent inverse; their backward files use
-an explicit no-op DO block. The initial native migration creates `pg_jsonschema`
+an explicit no-op DO block. The initial native migration creates `pg_trgm`
 using a conditional procedural operation with an explicit ownership marker. An
 administrator may provision this extension in an empty database before the
 application migrates using its scoped role. Reversal preserves borrowed
@@ -682,7 +713,7 @@ PostgreSQL sequence/identity operations
 [#6506](https://github.com/kent8192/reinhardt-web/issues/6506), column-default
 restoration, and typed extension reversal
 [#6516](https://github.com/kent8192/reinhardt-web/issues/6516). The physical baseline preserves the legacy schema. Its environment migration
-creates and comments `pg_jsonschema` only when absent. A preprovisioned extension
+creates and comments `pg_trgm` only when absent. A preprovisioned extension
 retains its owner and comment; reversal drops only an extension carrying this
 history's ownership marker. This conditional ownership lifecycle is procedural
 DDL because native `CreateExtension { if_not_exists: true }` intentionally cannot
@@ -736,8 +767,7 @@ from `server/`, where the native command requires `src/bin/manage.rs`. Pass
 `--migration-dir /absolute/path/to/migrations` when selecting a different history. Inspect
 the generated app migration, and retain any procedural DDL required by the business
 invariants. Use one history throughout; do not run the retired SeaORM migrator.
-`temporary-db` is inappropriate for this baseline because a generic PostgreSQL
-image does not provide its required `pg_jsonschema` extension.
+`temporary-db` requires a PostgreSQL image that provides the `vector` extension alongside `pg_trgm`.
 
 ## Tenancy scope settings
 
@@ -932,8 +962,8 @@ The forward and backward SQL assets from `registry/0008_provider_descriptors` to
 
 1. Stop new writes and request graceful shutdown of every old server and worker.
    Wait for drain, then back up their database and retain the old binaries.
-2. Provision a separate empty PostgreSQL 17 database with the `pg_jsonschema` 0.3.4
-   library available. Apply the local administration steps in
+2. Provision a separate empty PostgreSQL 17 database with `pg_trgm` and `vector`
+   available. Apply the local administration steps in
    `deploy/postgres/init-roles.sh` and `deploy/postgres/workload-roles.sql` to set up
    the owner, the server/worker DML group, the gateway roles and the extensions.
    Configure the full-DN certificate map for this Cell. The migration Job receives
@@ -979,7 +1009,7 @@ python3 scripts/test-migration-schema.py \
 The verifier repeats `manage migrate` and runs
 `makemigrations --state-source files --dry-run --check`. It compares all public
 tables, columns, constraints, indexes, triggers, functions, aggregates, sequences, and the
-`pg_jsonschema`, `vector`, and `pgroonga` extensions. Names, types, defaults,
+`pg_trgm` and `vector` extensions. Names, types, defaults,
 generated columns, key definitions, deferred/validated flags, index predicates,
 trigger enablement/function bodies, and sequence ownership/settings must match
 verbatim. Counts alone never establish parity. The script removes only its own
@@ -1900,6 +1930,8 @@ and the `cell_notice_tenant_settings` trigger so changes to the five replicated
 `tenants` setting columns advance `cell_home_revisions` for replica refresh
 (ADR 0198). Reversing it drops those triggers and functions.
 
+`registry/0140_script_tools_descriptor` extends the PostgreSQL descriptor validator for `transport = "script"` (#1657); validation function bodies have no typed Reinhardt operation. `registry/0141_script_tools`, `registry/0142_script_tools_rls`, and `registry/0143_script_tools_state` add Script tool dependency, test receipt, invocation, and Agent call tables with Row-Level Security policies (`sql/{forward,backward}/0142_script_tools_rls.sql`), and record which Script command an egress credential belongs to. `execution/0340_script_tool_model_calls` records Script tool model-call attribution. `workspaces/0158_duty_script_tools` lets a Duty, a saved script version and a script run name an exact Script tool version instead of code, and `workspaces/0159_duty_script_tools_state` records those columns in the ORM state. `workspaces/0160_record_write_digest` adds `app_request_keys` with its Row-Level Security policy (`sql/{forward,backward}/0160_app_request_keys_rls.sql`), which keeps the digest of every keyed request, so that a repeat is known after retention pruned what the request wrote. Roll back only after no Duty, version or run names a Script tool: the older columns require code.
+
 `identity/0203_decision_counts_state` and `knowledge/0091_drive_index_relations`
 reconcile logical state with the registered models (#1922, #2262). Decision
 counts use the decision stream's sequence and keep their physical guards from 0182. The Drive staging models declare both composite foreign keys installed by 0077. Neither checkpoint changes PostgreSQL tables on apply or rollback.
@@ -1938,3 +1970,37 @@ and `registry/0125_playbook_definition_lock`, #2298) adds a tenant-scoped
 gateway function to lock and return exact Registry pins in key order. The
 existing single-definition function remains available. Reversal drops only
 the batch function.
+
+`workspaces/0161_completion_review_overrides` (after
+`workspaces/0160_record_write_digest`) adds nullable Completion Review
+overrides to Threads and Duties. Existing records inherit the Scratch Space
+default. Reversing it drops both overrides.
+
+`execution/0341_fold_verification_and_completion_reviews` (after
+`execution/0340_script_tool_model_calls` and `workspaces/0161_completion_review_overrides`)
+stores verification attempts per Fold target and decisions per Card (ADR 0271).
+PostgreSQL DDL enforces tenant isolation, references, and partial unique indexes
+for one verification per target and one open review per Thread. Reversal drops
+both tables and their history. Drain pending verifications and reviews first.
+
+`registry/0146_app_kind_and_tools` admits the `app` Registry kind and App Configurator tools (`app_find`, `app_request`, `app_place`, `app_scaffold`, `app_validate`, `app_register`, #1658), and the `data_flows` of a Script tool (#1657 d7), using PostgreSQL validation SQL (`sql/{forward,backward}/0146_app_kind_and_tools.sql`) because validator function bodies have no typed Reinhardt operation. `registry/0147_app_kind_state` records the matching `registry_kind_model_enum_check` model enum state (`app`). `registry/0148_script_tool_flows`, `registry/0149_script_tool_flows_rls`, and `registry/0150_script_tool_flows_state` add `script_tool_flows` with its partial unique index and Row-Level Security policy (`sql/{forward,backward}/0149_script_tool_flows_rls.sql`). `execution/0342_app_previews` and `execution/0343_app_previews_state` add `placement_id` on `core_previews` for per-Placement app origins. `workspaces/0162_tenant_apps`, `workspaces/0163_tenant_apps_row_level_security`, and `workspaces/0164_tenant_apps_state` add `app_serving_versions`, `app_placements`, `app_placement_changes`, `app_pins`, and `app_recent_opens` with Row-Level Security policies (`sql/{forward,backward}/0163_tenant_apps_row_level_security.sql`). `workspaces/0165_app_trials` adds `app_trials`, one person's read-only trial of an app version that is not in service; its tenant foreign key, its key on person and version, and its Row-Level Security policy are in `sql/{forward,backward}/0165_app_trials.sql`, because they stay outside the model state. `workspaces/0166_duty_app_placement` adds nullable `app_placement_id` on `duties`. `marketplace/0014_app_packages` adds `marketplace_app_packages`, the files of published app versions by `marketplace_versions` key, so browsing the Marketplace does not read them; it is Deployment-wide like `marketplace_versions` and outside the model state.
+
+`workspaces/0167_duty_conductor` adds `duties.conductor` and `duty_ticks.conductor` (#1659): a Duty hands its work to the Conductor instead of an Agent or a Playbook, and a tick remembers that it did, so that the result comes back as an event. `duties_conductor_check` keeps such a Duty free of an Agent and a Playbook and gives it a Goal, and `duty_events_source_check` admits `conductor_result`. `duty_events.delivered_at` keeps when an event started its Task or reached it, because results are routed before older events. `workspaces/0168_duty_conductor_state` records the columns in the ORM state. Roll back only after no Duty names the Conductor and no `conductor_result` event is stored: the older constraints refuse both.
+
+`workspaces/0169_duty_seats` adds `duty_seats` (#1659, ADR 0266): one row for each Duty a Topology document holds, naming the team's Thread and Task, the Duty, whether it is a standing one, and the event the Conductor waits for. `duty_plan_waits.after_seq` is the last event recorded before a document wrote its wait, so that only a later one answers it, and `duty_plan_waits.caught_up_at` with `duty_events.observed_at` lets the scheduler replay events that were delivered while the wait was being written. `workspaces/0170_duty_seats_rules` adds what the framework cannot express: the Tenant foreign key, the partial indexes, the row-level security policy, `thread_ended` in `duties_halt_check` and `thread_result` in `duty_events_source_check`. Rolling it back fails while a Duty or an event still holds one of the new values.
+
+`execution/0344_explicit_run_control_provenance` (after
+`execution/0343_app_previews_state`, #1934) rejects decreasing control revisions and
+control changes that omit the revision increment. Upgrade all Run writers to
+supply the source and increment the revision before applying this migration.
+Rollback restores the implicit revision increment and system attribution of 0076. It leaves recorded control decisions unchanged.
+
+`execution/0345`, `federation/0035`, `identity/0205`, `knowledge/0092`,
+`workspaces/0171` and, in the Enterprise build, `billing/0009` (all named
+`declared_model_state`, #2262) bring the ORM state in line with the registered
+models. They are state-only: PostgreSQL keeps every index, foreign key and check
+that the models leave undeclared, and gets no new check for the typed state
+columns.
+
+`execution/0346` records the foreign key `card_effects_threads_fkey` of 0316 in
+the ORM state. It is state-only and changes nothing in PostgreSQL.

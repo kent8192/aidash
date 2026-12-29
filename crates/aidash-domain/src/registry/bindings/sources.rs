@@ -199,7 +199,7 @@ impl NativeContext {
 				vec!["file_read"]
 			}
 			NativeSource::SkillAttachments { .. } | NativeSource::SkillRoots { .. } => {
-				vec!["skill_read"]
+				vec!["skill_asset_read"]
 			}
 		};
 		SourceDeclaration {

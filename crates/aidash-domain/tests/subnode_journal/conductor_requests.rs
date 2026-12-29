@@ -4,15 +4,24 @@ use aidash_domain::RunPhase;
 use aidash_domain::conductor_request::{
 	ConductorRequestId, ConductorRequestKind, ItemScope, RequestStage,
 };
+use aidash_domain::media::{MediaSourceRef, PageImageOrigin, PageImageSelection};
 use aidash_domain::topology::team::Notice;
+use topology::{
+	EvidenceRequirement, EvidenceSource,
+	work_queue::execution::{
+		FirstReading, ItemExecution, ItemParticipantStatus, ItemSource, PreservedOrigins,
+	},
+};
 
 const ACTIVE: AdmissionPolicy = AdmissionPolicy {
 	conductor_requests: true,
 	image_hold_recovery: true,
+	journal_outer_edges: false,
 };
 const PHASE_ONE: AdmissionPolicy = AdmissionPolicy {
 	conductor_requests: false,
 	image_hold_recovery: false,
+	journal_outer_edges: false,
 };
 
 fn rid(key: &str) -> ConductorRequestId {
@@ -737,6 +746,29 @@ fn a_held_participant_keeps_its_requests_open_and_opens_no_more() {
 	replays(&events, &state);
 }
 
+fn item_progress(revision: u64, exec: &ItemExecution) -> Change {
+	Change::ItemsAdvanced(Box::new(ItemProgress {
+		revision,
+		queues: BTreeMap::from([(
+			"q".into(),
+			QueueProgress {
+				executions: BTreeMap::from([(
+					"0".into(),
+					ItemExecutionProgress::from_execution(exec),
+				)]),
+				..Default::default()
+			},
+		)]),
+		work: None,
+		draining: None,
+	}))
+}
+
+fn reapply_topology(state: &mut State, events: &mut Vec<Event>) {
+	let applied = state.topology.as_deref().unwrap().clone();
+	events.push(accept(state, Change::TopologyApplied(Box::new(applied))));
+}
+
 fn migrate(attempt: u32, task: Uuid) -> Change {
 	Change::ItemMigrated {
 		queue: "q".into(),
@@ -749,9 +781,7 @@ fn migrate(attempt: u32, task: Uuid) -> Change {
 
 #[test]
 fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
-	use topology::work_queue::execution::{
-		ItemExecution, ItemParticipantStatus, OpenRequest, OpenRequestKind,
-	};
+	use topology::work_queue::execution::{OpenRequest, OpenRequestKind};
 	let (mut state, mut events) = setup(1);
 	events.push(accept(&mut state, dispatch(0)));
 	let seat_task = Uuid::from_u128(0xd0);
@@ -772,25 +802,7 @@ fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
 		files: None,
 	});
 	let revision = state.revision;
-	admitted(
-		&mut state,
-		&mut events,
-		Change::ItemsAdvanced(Box::new(ItemProgress {
-			revision,
-			queues: BTreeMap::from([(
-				"q".into(),
-				QueueProgress {
-					executions: BTreeMap::from([(
-						"0".into(),
-						ItemExecutionProgress::from_execution(&exec),
-					)]),
-					..Default::default()
-				},
-			)]),
-			work: None,
-			draining: None,
-		})),
-	);
+	admitted(&mut state, &mut events, item_progress(revision, &exec));
 	let (event, _, refusal) = send(
 		&mut state,
 		ask_in("d", "q1", item(1)),
@@ -800,11 +812,7 @@ fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
 	assert_eq!(refusal, None);
 	events.push(event);
 	// The running item keeps the revision it started on.
-	let applied = state.topology.as_deref().unwrap().clone();
-	events.push(accept(
-		&mut state,
-		Change::TopologyApplied(Box::new(applied)),
-	));
+	reapply_topology(&mut state, &mut events);
 	let pin = state.queues["q"].executions["0"].pinned().unwrap();
 	assert_eq!((pin.item_task_id, pin.revision), (task(0, 1), revision));
 	let successor = Uuid::from_u128(0x5ec);
@@ -919,7 +927,6 @@ fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
 
 #[test]
 fn a_rebound_item_seat_keeps_its_requests_under_the_new_task() {
-	use topology::work_queue::execution::ItemParticipantStatus;
 	let (mut state, mut events) = setup(1);
 	events.push(accept(&mut state, dispatch(0)));
 	let mut current = Uuid::from_u128(0xd0);
@@ -1030,68 +1037,225 @@ fn a_send_hold_inside_one_item_leaves_the_same_seat_of_another_item_free() {
 	replays(&events, &state);
 }
 
-#[test]
-fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
-	use aidash_domain::{goal::machine::HoldCause, media::MediaSourceRef};
-	use topology::{EvidenceRequirement, EvidenceSource};
-	let (mut state, mut events) = setup(0);
-	let mut add = enqueue(0, 1);
+/// Reproduce old item requirements from the stored stream. The current
+/// writer must reject those exact same documents on new admission.
+fn replay_before_retirement(state: &mut State, change: Change) -> Event {
+	let cmd = command(state, change);
+	assert!(matches!(
+		decide(state, command(state, cmd.change.clone())).unwrap(),
+		Decision::Refused {
+			reason: Refusal::Invalid(_),
+			..
+		}
+	));
+	let event = Event {
+		sender_task: cmd.sender_task,
+		sequence: state.sequence + 1,
+		cause: cmd.cause,
+		dedup_key: cmd.dedup_key,
+		trace_id: cmd.trace_id,
+		at: cmd.at,
+		change: cmd.change,
+		send_hold: None,
+		additional_send_holds: vec![],
+	};
+	state.apply(&event).unwrap();
+	event
+}
+
+/// A queue with two readers. Both must park before an image hold can free the slot.
+fn reading_team() -> (State, Vec<Event>) {
+	let members = &["a", "b", "c", "d"];
+	let mut topology = queue_topology(members, "d");
+	topology["load_balancing"][0]["members"] = json!(["b", "d"]);
+	topology["threads"] = json!([
+		{"id":"a-c","participants":["a","c"],"writers":["a","c"],"ask":[["a","c"]],"pass":[],"why":"review"},
+		{"id":"a-d","participants":["a","d"],"writers":["a","d"],"ask":[],"pass":[["a","d"]],"why":"entry"},
+		{"id":"d-b","participants":["d","b"],"writers":["d","b"],"ask":[],"pass":[["d","b"]],"why":"review"},
+		{"id":"b-c","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"exit"}
+	]);
+	start_team(topology, members)
+}
+
+fn independent_reading(page: u32) -> EvidenceRequirement {
+	EvidenceRequirement::IndependentReading {
+		source: EvidenceSource::Bound(
+			MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap(),
+		),
+		page,
+		participants: vec!["b".into(), "d".into()],
+	}
+}
+
+fn page_requirement(path: &str, participant: &str) -> EvidenceRequirement {
+	EvidenceRequirement::PageImage {
+		source: EvidenceSource::Bound(MediaSourceRef::drive("able-oak-abcd1234", path).unwrap()),
+		page: 1,
+		participant: participant.into(),
+	}
+}
+
+fn enqueue_with_evidence(count: usize, requirements: Vec<EvidenceRequirement>) -> Change {
+	let mut add = enqueue(0, count);
 	let Change::Enqueued { items, .. } = &mut add else {
 		unreachable!()
 	};
-	items[0]
-		.evidence_requirements
-		.push(EvidenceRequirement::PageImage {
-			source: EvidenceSource::Bound(
-				MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap(),
-			),
-			page: 1,
-			participant: "d".into(),
-		});
-	events.push(accept(&mut state, add));
+	items[0].evidence_requirements.extend(requirements);
+	add
+}
+
+fn start_reading(
+	requirements: Vec<EvidenceRequirement>,
+	(b_task, b_run): (u128, u128),
+	(d_task, d_run): (u128, u128),
+) -> (State, Vec<Event>, ItemSource) {
+	let (mut state, mut events) = reading_team();
+	events.push(replay_before_retirement(
+		&mut state,
+		enqueue_with_evidence(1, requirements),
+	));
 	events.push(accept(&mut state, dispatch(0)));
-	let mut exec = state.queues["q"].executions["0"].clone();
+	let origin = ItemSource {
+		task: Uuid::from_u128(b_task),
+		run: Uuid::from_u128(b_run),
+		attempt: 1,
+	};
+	events.push(accept(&mut state, bind_seat("b", origin.task, origin.run)));
+	events.push(accept(
+		&mut state,
+		bind_seat("d", Uuid::from_u128(d_task), Uuid::from_u128(d_run)),
+	));
+	(state, events, origin)
+}
+
+fn bind_second_attempt(
+	state: &mut State,
+	events: &mut Vec<Event>,
+	b: (u128, u128),
+	d: (u128, u128),
+) -> ItemSource {
+	for (participant, (task, run)) in [("b", b), ("d", d)] {
+		events.push(accept(
+			state,
+			Change::ItemParticipantBound {
+				queue: "q".into(),
+				item: "0".into(),
+				attempt: 2,
+				participant: participant.into(),
+				task: Uuid::from_u128(task),
+				run: Some(Uuid::from_u128(run)),
+				external_agent: None,
+			},
+		));
+	}
+	state.queues["q"].executions["0"].participants["b"]
+		.source()
+		.unwrap()
+}
+
+fn book_reading(
+	origin: &ItemSource,
+	page: u32,
+	version: &str,
+	text: impl Into<String>,
+) -> FirstReading {
+	FirstReading {
+		participant: "b".into(),
+		origin: origin.clone(),
+		image: PageImageSelection {
+			origin: PageImageOrigin::Drive {
+				node: "able-oak-abcd1234".into(),
+				path: "book.pdf".into(),
+				entry_id: Uuid::nil(),
+			},
+			source_digest: version.into(),
+			page_image: format!("png-{page}-{version}"),
+			visual: None,
+			page,
+		},
+		text: text.into(),
+	}
+}
+
+fn image_mismatch_progress(
+	revision: u64,
+	mut exec: ItemExecution,
+	attempt: u32,
+	reason: Option<String>,
+) -> Change {
 	exec.push_event(
 		"page_image_mismatch",
 		Some("d".into()),
 		None,
 		None,
 		None,
-		Some(task(0, 1).to_string()),
-		None,
+		Some(task(0, attempt).to_string()),
+		reason,
 	);
-	let revision = state.revision;
-	admitted(
-		&mut state,
-		&mut events,
-		Change::ItemsAdvanced(Box::new(ItemProgress {
-			revision,
-			queues: BTreeMap::from([(
-				"q".into(),
-				QueueProgress {
-					executions: BTreeMap::from([(
-						"0".into(),
-						ItemExecutionProgress::from_execution(&exec),
-					)]),
-					..Default::default()
-				},
-			)]),
-			work: None,
-			draining: None,
-		})),
-	);
-	let hold = |held| Change::JudgmentHold {
+	item_progress(revision, &exec)
+}
+
+fn park_readers(state: &mut State, events: &mut Vec<Event>, attempt: u32) {
+	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
+		events.push(accept(
+			state,
+			Change::ItemParticipantUpdated {
+				queue: "q".into(),
+				item: "0".into(),
+				attempt,
+				participant: participant.into(),
+				status: ItemParticipantStatus::Waiting,
+				wait_reason,
+			},
+		));
+	}
+}
+
+fn judgment_hold(attempt: u32, held: bool) -> Change {
+	Change::JudgmentHold {
 		queue: "q".into(),
 		item: "0".into(),
-		task: task(0, 1),
+		task: task(0, attempt),
 		held,
-	};
+		cause: None,
+	}
+}
+
+/// Record the mismatch and both waits before the hold. A still-working
+/// sibling changes slot accounting, so that case drives each step itself.
+fn hold_for_image_mismatch(
+	state: &mut State,
+	events: &mut Vec<Event>,
+	attempt: u32,
+	exec: ItemExecution,
+	reason: Option<String>,
+) {
+	let progress = image_mismatch_progress(state.revision, exec, attempt, reason);
+	admitted(state, events, progress);
+	park_readers(state, events, attempt);
+	admitted(state, events, judgment_hold(attempt, true));
+}
+
+#[test]
+fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
+	let (mut state, mut events) = setup(0);
+	let add = enqueue_with_evidence(1, vec![page_requirement("book.pdf", "d")]);
+	events.push(replay_before_retirement(&mut state, add));
+	events.push(accept(&mut state, dispatch(0)));
+	let exec = state.queues["q"].executions["0"].clone();
+	let progress = image_mismatch_progress(state.revision, exec, 1, None);
+	admitted(&mut state, &mut events, progress);
+	let hold = |held| judgment_hold(1, held);
 	admitted(&mut state, &mut events, hold(true));
 	let q = &state.queues["q"];
-	assert_eq!(
-		q.executions["0"].hold_cause(),
-		Some(HoldCause::CapabilityMismatch)
-	);
+	assert_eq!(q.executions["0"].held_image_reader.as_deref(), Some("d"));
+	let mut cutover = state.clone();
+	accept(&mut cutover, Change::EvidenceGatesRetired);
+	let after = &cutover.queues["q"];
+	assert!(!after.state.items["0"].judgment_hold);
+	assert!(after.executions["0"].held_image_reader.is_none());
+	assert!(after.executions["0"].evidence_requirements().is_empty());
+	assert_eq!(after.executions["0"].judge_not_yet_attempts, 0);
 	assert_eq!(q.state.running_count(), 0);
 	assert_eq!(q.state.circuit_breaker.consecutive_logical_failures, 0);
 	assert_eq!(
@@ -1103,36 +1267,20 @@ fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
 		refused(&mut state, &mut events, migrate(1, successor)),
 		Refusal::StaleHolder
 	);
-	let applied = state.topology.as_deref().unwrap().clone();
-	events.push(accept(
-		&mut state,
-		Change::TopologyApplied(Box::new(applied)),
-	));
+	reapply_topology(&mut state, &mut events);
 	admitted(&mut state, &mut events, migrate(1, successor));
 	let q = &state.queues["q"];
 	assert_eq!(q.state.running_count(), 1);
 	assert_eq!(q.state.items["0"].child_task_id, Some(successor));
 	assert!(!q.state.items["0"].judgment_hold);
-	assert_eq!(q.executions["0"].hold_cause(), None);
+	assert_eq!(q.executions["0"].judgment_hold_cause, None);
 	assert_eq!(q.state.circuit_breaker.consecutive_logical_failures, 0);
 	replays(&events, &state);
 }
 
 #[test]
 fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() {
-	use aidash_domain::media::MediaSourceRef;
-	use topology::{
-		EvidenceRequirement, EvidenceSource, work_queue::execution::ItemParticipantStatus,
-	};
-	let mut topology = queue_topology(&["a", "b", "c", "d"], "d");
-	topology["load_balancing"][0]["members"] = json!(["b", "d"]);
-	topology["threads"] = json!([
-		{"id":"a-c","participants":["a","c"],"writers":["a","c"],"ask":[["a","c"]],"pass":[],"why":"review"},
-		{"id":"a-d","participants":["a","d"],"writers":["a","d"],"ask":[],"pass":[["a","d"]],"why":"entry"},
-		{"id":"d-b","participants":["d","b"],"writers":["d","b"],"ask":[],"pass":[["d","b"]],"why":"review"},
-		{"id":"b-c","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"exit"}
-	]);
-	let (mut state, mut events) = start_team(topology, &["a", "b", "c", "d"]);
+	let (mut state, mut events) = reading_team();
 	events.push(accept(
 		&mut state,
 		Change::LimitChanged {
@@ -1140,20 +1288,8 @@ fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() 
 			limit: Some(1),
 		},
 	));
-	let mut add = enqueue(0, 2);
-	let Change::Enqueued { items, .. } = &mut add else {
-		unreachable!()
-	};
-	items[0]
-		.evidence_requirements
-		.push(EvidenceRequirement::IndependentReading {
-			source: EvidenceSource::Bound(
-				MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap(),
-			),
-			page: 1,
-			participants: vec!["b".into(), "d".into()],
-		});
-	events.push(accept(&mut state, add));
+	let add = enqueue_with_evidence(2, vec![independent_reading(1)]);
+	events.push(replay_before_retirement(&mut state, add));
 	events.push(accept(&mut state, dispatch(0)));
 	let sibling_task = Uuid::from_u128(0xa10);
 	let sibling_run = Uuid::from_u128(0xa11);
@@ -1175,46 +1311,10 @@ fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() 
 			wait_reason: Some("page image mismatch".into()),
 		},
 	));
-	let mut exec = state.queues["q"].executions["0"].clone();
-	exec.push_event(
-		"page_image_mismatch",
-		Some("d".into()),
-		None,
-		None,
-		None,
-		Some(task(0, 1).to_string()),
-		None,
-	);
-	let revision = state.revision;
-	admitted(
-		&mut state,
-		&mut events,
-		Change::ItemsAdvanced(Box::new(ItemProgress {
-			revision,
-			queues: BTreeMap::from([(
-				"q".into(),
-				QueueProgress {
-					executions: BTreeMap::from([(
-						"0".into(),
-						ItemExecutionProgress::from_execution(&exec),
-					)]),
-					..Default::default()
-				},
-			)]),
-			work: None,
-			draining: None,
-		})),
-	);
-	admitted(
-		&mut state,
-		&mut events,
-		Change::JudgmentHold {
-			queue: "q".into(),
-			item: "0".into(),
-			task: task(0, 1),
-			held: true,
-		},
-	);
+	let exec = state.queues["q"].executions["0"].clone();
+	let progress = image_mismatch_progress(state.revision, exec, 1, None);
+	admitted(&mut state, &mut events, progress);
+	admitted(&mut state, &mut events, judgment_hold(1, true));
 	// Sibling "b" is still Working, so item "0" keeps its slot and item "1" cannot start.
 	let q = &state.queues["q"];
 	assert!(q.state.items["0"].keeps_slot);
@@ -1243,11 +1343,7 @@ fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() 
 	assert_eq!(state.queues["q"].state.running_count(), 1);
 
 	// While item "1" occupies the single slot, migrating held item "0" cannot double-admit.
-	let applied = state.topology.as_deref().unwrap().clone();
-	events.push(accept(
-		&mut state,
-		Change::TopologyApplied(Box::new(applied)),
-	));
+	reapply_topology(&mut state, &mut events);
 	let successor = task(0, 2);
 	assert_eq!(
 		refused(&mut state, &mut events, migrate(1, successor)),
@@ -1268,128 +1364,25 @@ fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() 
 
 #[test]
 fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
-	use aidash_domain::media::{MediaSourceRef, PageImageOrigin, PageImageSelection};
-	use topology::{
-		EvidenceRequirement, EvidenceSource,
-		work_queue::execution::{
-			FirstReading, ItemParticipantStatus, ItemSource, PreservedOrigins,
-		},
-	};
-	let mut topology = queue_topology(&["a", "b", "c", "d"], "d");
-	topology["load_balancing"][0]["members"] = json!(["b", "d"]);
-	topology["threads"] = json!([
-		{"id":"a-c","participants":["a","c"],"writers":["a","c"],"ask":[["a","c"]],"pass":[],"why":"review"},
-		{"id":"a-d","participants":["a","d"],"writers":["a","d"],"ask":[],"pass":[["a","d"]],"why":"entry"},
-		{"id":"d-b","participants":["d","b"],"writers":["d","b"],"ask":[],"pass":[["d","b"]],"why":"review"},
-		{"id":"b-c","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"exit"}
-	]);
-	let (mut state, mut events) = start_team(topology, &["a", "b", "c", "d"]);
-	let drive_ref = MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap();
-	let mut add = enqueue(0, 1);
-	let Change::Enqueued { items, .. } = &mut add else {
-		unreachable!()
-	};
-	for page in [1, 2] {
-		items[0]
-			.evidence_requirements
-			.push(EvidenceRequirement::IndependentReading {
-				source: EvidenceSource::Bound(drive_ref.clone()),
-				page,
-				participants: vec!["b".into(), "d".into()],
-			});
-	}
-	events.push(accept(&mut state, add));
-	events.push(accept(&mut state, dispatch(0)));
-	let orig_b_task = Uuid::from_u128(0xb10);
-	let orig_b_run = Uuid::from_u128(0xb11);
-	let orig_d_task = Uuid::from_u128(0xd10);
-	let orig_d_run = Uuid::from_u128(0xd11);
-	events.push(accept(&mut state, bind_seat("b", orig_b_task, orig_b_run)));
-	events.push(accept(&mut state, bind_seat("d", orig_d_task, orig_d_run)));
-	let orig_b = ItemSource {
-		task: orig_b_task,
-		run: orig_b_run,
-		attempt: 1,
-	};
-	let page_image = |page: u32, version: &str| PageImageSelection {
-		origin: PageImageOrigin::Drive {
-			node: "able-oak-abcd1234".into(),
-			path: "book.pdf".into(),
-			entry_id: Uuid::nil(),
-		},
-		source_digest: version.into(),
-		page_image: format!("png-{page}-{version}"),
-		visual: None,
-		page,
-	};
+	let first_b = (0xb10, 0xb11);
+	let (mut state, mut events, orig_b) = start_reading(
+		vec![independent_reading(1), independent_reading(2)],
+		first_b,
+		(0xd10, 0xd11),
+	);
 	// Attempt 1: seat "b" commits v1 pages 1 and 2, while seat "d" hits a MediaRoute hold.
 	let mut exec = state.queues["q"].executions["0"].clone();
 	for page in [1, 2] {
-		exec.readings.push(FirstReading {
-			participant: "b".into(),
-			origin: orig_b.clone(),
-			image: page_image(page, "v1"),
-			text: format!("b v1 page {page}"),
-		});
-	}
-	exec.push_event(
-		"page_image_mismatch",
-		Some("d".into()),
-		None,
-		None,
-		None,
-		Some(task(0, 1).to_string()),
-		None,
-	);
-	let revision = state.revision;
-	admitted(
-		&mut state,
-		&mut events,
-		Change::ItemsAdvanced(Box::new(ItemProgress {
-			revision,
-			queues: BTreeMap::from([(
-				"q".into(),
-				QueueProgress {
-					executions: BTreeMap::from([(
-						"0".into(),
-						ItemExecutionProgress::from_execution(&exec),
-					)]),
-					..Default::default()
-				},
-			)]),
-			work: None,
-			draining: None,
-		})),
-	);
-	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
-		events.push(accept(
-			&mut state,
-			Change::ItemParticipantUpdated {
-				queue: "q".into(),
-				item: "0".into(),
-				attempt: 1,
-				participant: participant.into(),
-				status: ItemParticipantStatus::Waiting,
-				wait_reason,
-			},
+		exec.readings.push(book_reading(
+			&orig_b,
+			page,
+			"v1",
+			format!("b v1 page {page}"),
 		));
 	}
-	admitted(
-		&mut state,
-		&mut events,
-		Change::JudgmentHold {
-			queue: "q".into(),
-			item: "0".into(),
-			task: task(0, 1),
-			held: true,
-		},
-	);
+	hold_for_image_mismatch(&mut state, &mut events, 1, exec, None);
 	// First image recovery: attempt 1 -> attempt 2 preserves (task(0, 1), orig_b).
-	let applied = state.topology.as_deref().unwrap().clone();
-	events.push(accept(
-		&mut state,
-		Change::TopologyApplied(Box::new(applied)),
-	));
+	reapply_topology(&mut state, &mut events);
 	admitted(&mut state, &mut events, migrate(1, task(0, 2)));
 	assert!(
 		state.queues["q"].executions["0"].preserved_readers["b"].contains_source(&orig_b),
@@ -1398,97 +1391,16 @@ fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
 
 	// Attempt 2: page 1 is withdrawn and re-read on succ_b while orig_b's page 2 stays;
 	// then seat "d" hits a second MediaRoute hold.
-	let succ_b_task = Uuid::from_u128(0xb20);
-	let succ_b_run = Uuid::from_u128(0xb21);
-	let succ_d_task = Uuid::from_u128(0xd20);
-	let succ_d_run = Uuid::from_u128(0xd21);
-	for (participant, seat_task, seat_run) in [
-		("b", succ_b_task, succ_b_run),
-		("d", succ_d_task, succ_d_run),
-	] {
-		events.push(accept(
-			&mut state,
-			Change::ItemParticipantBound {
-				queue: "q".into(),
-				item: "0".into(),
-				attempt: 2,
-				participant: participant.into(),
-				task: seat_task,
-				run: Some(seat_run),
-				external_agent: None,
-			},
-		));
-	}
-	let succ_b = state.queues["q"].executions["0"].participants["b"]
-		.source()
-		.unwrap();
+	let second_b = (0xb20, 0xb21);
+	let succ_b = bind_second_attempt(&mut state, &mut events, second_b, (0xd20, 0xd21));
 	let mut exec = state.queues["q"].executions["0"].clone();
 	exec.readings
 		.retain(|r| !(r.participant == "b" && r.image.page == 1));
-	exec.readings.push(FirstReading {
-		participant: "b".into(),
-		origin: succ_b.clone(),
-		image: page_image(1, "v2"),
-		text: "b v2 page 1".into(),
-	});
-	exec.push_event(
-		"page_image_mismatch",
-		Some("d".into()),
-		None,
-		None,
-		None,
-		Some(task(0, 2).to_string()),
-		None,
-	);
-	let revision = state.revision;
-	admitted(
-		&mut state,
-		&mut events,
-		Change::ItemsAdvanced(Box::new(ItemProgress {
-			revision,
-			queues: BTreeMap::from([(
-				"q".into(),
-				QueueProgress {
-					executions: BTreeMap::from([(
-						"0".into(),
-						ItemExecutionProgress::from_execution(&exec),
-					)]),
-					..Default::default()
-				},
-			)]),
-			work: None,
-			draining: None,
-		})),
-	);
-	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
-		events.push(accept(
-			&mut state,
-			Change::ItemParticipantUpdated {
-				queue: "q".into(),
-				item: "0".into(),
-				attempt: 2,
-				participant: participant.into(),
-				status: ItemParticipantStatus::Waiting,
-				wait_reason,
-			},
-		));
-	}
-	admitted(
-		&mut state,
-		&mut events,
-		Change::JudgmentHold {
-			queue: "q".into(),
-			item: "0".into(),
-			task: task(0, 2),
-			held: true,
-		},
-	);
+	exec.readings
+		.push(book_reading(&succ_b, 1, "v2", "b v2 page 1"));
+	hold_for_image_mismatch(&mut state, &mut events, 2, exec, None);
 	// Second image recovery: attempt 2 -> attempt 3 must retain BOTH orig_b and succ_b.
-	let applied = state.topology.as_deref().unwrap().clone();
-	events.push(accept(
-		&mut state,
-		Change::TopologyApplied(Box::new(applied)),
-	));
+	reapply_topology(&mut state, &mut events);
 	admitted(&mut state, &mut events, migrate(2, task(0, 3)));
 	let exec = &state.queues["q"].executions["0"];
 	let origins = &exec.preserved_readers["b"];
@@ -1499,6 +1411,8 @@ fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
 	);
 	assert!(origins.contains_source(&orig_b));
 	assert!(origins.contains_source(&succ_b));
+	let orig_b_run = Uuid::from_u128(first_b.1);
+	let succ_b_run = Uuid::from_u128(second_b.1);
 	assert!(origins.contains_run(orig_b_run));
 	assert!(origins.contains_run(succ_b_run));
 	assert!(exec.reading_source("b", &orig_b));
@@ -1514,126 +1428,20 @@ fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
 
 #[test]
 fn image_recovery_adding_new_page_requirement_preserves_prior_receipts() {
-	use aidash_domain::media::{MediaSourceRef, PageImageOrigin, PageImageSelection};
-	use topology::{
-		EvidenceRequirement, EvidenceSource,
-		work_queue::execution::{FirstReading, ItemParticipantStatus, ItemSource},
-	};
-	let mut topology = queue_topology(&["a", "b", "c", "d"], "d");
-	topology["load_balancing"][0]["members"] = json!(["b", "d"]);
-	topology["threads"] = json!([
-		{"id":"a-c","participants":["a","c"],"writers":["a","c"],"ask":[["a","c"]],"pass":[],"why":"review"},
-		{"id":"a-d","participants":["a","d"],"writers":["a","d"],"ask":[],"pass":[["a","d"]],"why":"entry"},
-		{"id":"d-b","participants":["d","b"],"writers":["d","b"],"ask":[],"pass":[["d","b"]],"why":"review"},
-		{"id":"b-c","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"exit"}
-	]);
-	let (mut state, mut events) = start_team(topology, &["a", "b", "c", "d"]);
-	let drive_ref = MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap();
-	let mut add = enqueue(0, 1);
-	let Change::Enqueued { items, .. } = &mut add else {
-		unreachable!()
-	};
-	items[0]
-		.evidence_requirements
-		.push(EvidenceRequirement::IndependentReading {
-			source: EvidenceSource::Bound(drive_ref.clone()),
-			page: 1,
-			participants: vec!["b".into(), "d".into()],
-		});
-	events.push(accept(&mut state, add));
-	events.push(accept(&mut state, dispatch(0)));
-	let orig_b_task = Uuid::from_u128(0xb30);
-	let orig_b_run = Uuid::from_u128(0xb31);
-	let orig_d_task = Uuid::from_u128(0xd30);
-	let orig_d_run = Uuid::from_u128(0xd31);
-	events.push(accept(&mut state, bind_seat("b", orig_b_task, orig_b_run)));
-	events.push(accept(&mut state, bind_seat("d", orig_d_task, orig_d_run)));
-	let orig_b = ItemSource {
-		task: orig_b_task,
-		run: orig_b_run,
-		attempt: 1,
-	};
+	let (mut state, mut events, orig_b) =
+		start_reading(vec![independent_reading(1)], (0xb30, 0xb31), (0xd30, 0xd31));
 	let mut exec = state.queues["q"].executions["0"].clone();
-	exec.readings.push(FirstReading {
-		participant: "b".into(),
-		origin: orig_b.clone(),
-		image: PageImageSelection {
-			origin: PageImageOrigin::Drive {
-				node: "able-oak-abcd1234".into(),
-				path: "book.pdf".into(),
-				entry_id: Uuid::nil(),
-			},
-			source_digest: "v1".into(),
-			page_image: "png-1-v1".into(),
-			visual: None,
-			page: 1,
-		},
-		text: "b v1 page 1".into(),
-	});
-	exec.push_event(
-		"page_image_mismatch",
-		Some("d".into()),
-		None,
-		None,
-		None,
-		Some(task(0, 1).to_string()),
-		None,
-	);
-	let revision = state.revision;
-	admitted(
-		&mut state,
-		&mut events,
-		Change::ItemsAdvanced(Box::new(ItemProgress {
-			revision,
-			queues: BTreeMap::from([(
-				"q".into(),
-				QueueProgress {
-					executions: BTreeMap::from([(
-						"0".into(),
-						ItemExecutionProgress::from_execution(&exec),
-					)]),
-					..Default::default()
-				},
-			)]),
-			work: None,
-			draining: None,
-		})),
-	);
-	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
-		events.push(accept(
-			&mut state,
-			Change::ItemParticipantUpdated {
-				queue: "q".into(),
-				item: "0".into(),
-				attempt: 1,
-				participant: participant.into(),
-				status: ItemParticipantStatus::Waiting,
-				wait_reason,
-			},
-		));
-	}
-	admitted(
-		&mut state,
-		&mut events,
-		Change::JudgmentHold {
-			queue: "q".into(),
-			item: "0".into(),
-			task: task(0, 1),
-			held: true,
-		},
-	);
+	exec.readings
+		.push(book_reading(&orig_b, 1, "v1", "b v1 page 1"));
+	hold_for_image_mismatch(&mut state, &mut events, 1, exec, None);
 	// Successor revision adds a second IndependentReading page for ["b", "d"].
 	// "b" already satisfied attempt 1's requirements, so its page-1 receipt and
 	// provenance must be preserved instead of wiped by prepare_image_recovery.
 	let mut applied = state.topology.as_deref().unwrap().clone();
 	applied.document.load_balancing[0]
 		.evidence_requirements
-		.push(EvidenceRequirement::IndependentReading {
-			source: EvidenceSource::Bound(drive_ref),
-			page: 2,
-			participants: vec!["b".into(), "d".into()],
-		});
-	events.push(accept(
+		.push(independent_reading(2));
+	events.push(replay_before_retirement(
 		&mut state,
 		Change::TopologyApplied(Box::new(applied)),
 	));
@@ -1649,98 +1457,19 @@ fn image_recovery_adding_new_page_requirement_preserves_prior_receipts() {
 
 #[test]
 fn image_recovery_preserves_provenance_for_newly_added_successor_page_image_requirement() {
-	use aidash_domain::media::MediaSourceRef;
-	use topology::{
-		EvidenceRequirement, EvidenceSource,
-		work_queue::execution::{ItemParticipantStatus, ItemSource},
-	};
-	let mut topology = queue_topology(&["a", "b", "c", "d"], "d");
-	topology["load_balancing"][0]["members"] = json!(["b", "d"]);
-	topology["threads"] = json!([
-		{"id":"a-c","participants":["a","c"],"writers":["a","c"],"ask":[["a","c"]],"pass":[],"why":"review"},
-		{"id":"a-d","participants":["a","d"],"writers":["a","d"],"ask":[],"pass":[["a","d"]],"why":"entry"},
-		{"id":"d-b","participants":["d","b"],"writers":["d","b"],"ask":[],"pass":[["d","b"]],"why":"review"},
-		{"id":"b-c","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"exit"}
-	]);
-	let (mut state, mut events) = start_team(topology, &["a", "b", "c", "d"]);
-	let drive_ref = MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap();
 	// Attempt 1 requires a PageImage only from "d"; "b" has no prior image requirement.
-	let mut add = enqueue(0, 1);
-	let Change::Enqueued { items, .. } = &mut add else {
-		unreachable!()
-	};
-	items[0]
-		.evidence_requirements
-		.push(EvidenceRequirement::PageImage {
-			source: EvidenceSource::Bound(drive_ref.clone()),
-			page: 1,
-			participant: "d".into(),
-		});
-	events.push(accept(&mut state, add));
-	events.push(accept(&mut state, dispatch(0)));
-	let orig_b_task = Uuid::from_u128(0xb50);
-	let orig_b_run = Uuid::from_u128(0xb51);
-	let orig_d_task = Uuid::from_u128(0xd50);
-	let orig_d_run = Uuid::from_u128(0xd51);
-	events.push(accept(&mut state, bind_seat("b", orig_b_task, orig_b_run)));
-	events.push(accept(&mut state, bind_seat("d", orig_d_task, orig_d_run)));
-	let orig_b = ItemSource {
-		task: orig_b_task,
-		run: orig_b_run,
-		attempt: 1,
-	};
-	let mut exec = state.queues["q"].executions["0"].clone();
-	exec.push_event(
-		"page_image_mismatch",
-		Some("d".into()),
-		None,
-		None,
-		None,
-		Some(task(0, 1).to_string()),
+	let (mut state, mut events, orig_b) = start_reading(
+		vec![page_requirement("book.pdf", "d")],
+		(0xb50, 0xb51),
+		(0xd50, 0xd51),
+	);
+	let exec = state.queues["q"].executions["0"].clone();
+	hold_for_image_mismatch(
+		&mut state,
+		&mut events,
+		1,
+		exec,
 		Some("d cannot read page images".into()),
-	);
-	let revision = state.revision;
-	admitted(
-		&mut state,
-		&mut events,
-		Change::ItemsAdvanced(Box::new(ItemProgress {
-			revision,
-			queues: BTreeMap::from([(
-				"q".into(),
-				QueueProgress {
-					executions: BTreeMap::from([(
-						"0".into(),
-						ItemExecutionProgress::from_execution(&exec),
-					)]),
-					..Default::default()
-				},
-			)]),
-			work: None,
-			draining: None,
-		})),
-	);
-	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
-		events.push(accept(
-			&mut state,
-			Change::ItemParticipantUpdated {
-				queue: "q".into(),
-				item: "0".into(),
-				attempt: 1,
-				participant: participant.into(),
-				status: ItemParticipantStatus::Waiting,
-				wait_reason,
-			},
-		));
-	}
-	admitted(
-		&mut state,
-		&mut events,
-		Change::JudgmentHold {
-			queue: "q".into(),
-			item: "0".into(),
-			task: task(0, 1),
-			held: true,
-		},
 	);
 	// Repaired revision adds a PageImage requirement for finished seat "b".
 	// Even though "b" had no prior image requirement, prepare_image_recovery must
@@ -1748,12 +1477,8 @@ fn image_recovery_preserves_provenance_for_newly_added_successor_page_image_requ
 	let mut applied = state.topology.as_deref().unwrap().clone();
 	applied.document.load_balancing[0]
 		.evidence_requirements
-		.push(EvidenceRequirement::PageImage {
-			source: EvidenceSource::Bound(drive_ref),
-			page: 1,
-			participant: "b".into(),
-		});
-	events.push(accept(
+		.push(page_requirement("book.pdf", "b"));
+	events.push(replay_before_retirement(
 		&mut state,
 		Change::TopologyApplied(Box::new(applied)),
 	));
@@ -1772,75 +1497,15 @@ fn image_recovery_preserves_provenance_for_newly_added_successor_page_image_requ
 
 #[test]
 fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
-	use aidash_domain::media::{MediaSourceRef, PageImageOrigin, PageImageSelection};
-	use topology::{
-		EvidenceRequirement, EvidenceSource,
-		work_queue::execution::{FirstReading, ItemParticipantStatus, ItemSource},
-	};
-	let mut topology = queue_topology(&["a", "b", "c", "d"], "d");
-	topology["load_balancing"][0]["members"] = json!(["b", "d"]);
-	topology["threads"] = json!([
-		{"id":"a-c","participants":["a","c"],"writers":["a","c"],"ask":[["a","c"]],"pass":[],"why":"review"},
-		{"id":"a-d","participants":["a","d"],"writers":["a","d"],"ask":[],"pass":[["a","d"]],"why":"entry"},
-		{"id":"d-b","participants":["d","b"],"writers":["d","b"],"ask":[],"pass":[["d","b"]],"why":"review"},
-		{"id":"b-c","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"exit"}
-	]);
-	let (mut state, mut events) = start_team(topology, &["a", "b", "c", "d"]);
-	let drive_ref = MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap();
-	let mut add = enqueue(0, 1);
-	let Change::Enqueued { items, .. } = &mut add else {
-		unreachable!()
-	};
-	items[0]
-		.evidence_requirements
-		.push(EvidenceRequirement::IndependentReading {
-			source: EvidenceSource::Bound(drive_ref),
-			page: 1,
-			participants: vec!["b".into(), "d".into()],
-		});
-	events.push(accept(&mut state, add));
-	events.push(accept(&mut state, dispatch(0)));
-	let orig_b_task = Uuid::from_u128(0xb40);
-	let orig_b_run = Uuid::from_u128(0xb41);
-	let orig_d_task = Uuid::from_u128(0xd40);
-	let orig_d_run = Uuid::from_u128(0xd41);
-	events.push(accept(&mut state, bind_seat("b", orig_b_task, orig_b_run)));
-	events.push(accept(&mut state, bind_seat("d", orig_d_task, orig_d_run)));
-	let orig_b = ItemSource {
-		task: orig_b_task,
-		run: orig_b_run,
-		attempt: 1,
-	};
+	let (mut state, mut events, orig_b) =
+		start_reading(vec![independent_reading(1)], (0xb40, 0xb41), (0xd40, 0xd41));
 	let mut exec = state.queues["q"].executions["0"].clone();
-	exec.readings.push(FirstReading {
-		participant: "b".into(),
-		origin: orig_b.clone(),
-		image: PageImageSelection {
-			origin: PageImageOrigin::Drive {
-				node: "able-oak-abcd1234".into(),
-				path: "book.pdf".into(),
-				entry_id: Uuid::nil(),
-			},
-			source_digest: "v1".into(),
-			page_image: "png-1-v1".into(),
-			visual: None,
-			page: 1,
-		},
-		text: "b v1 page 1".into(),
-	});
-	exec.push_event(
-		"page_image_mismatch",
-		Some("d".into()),
-		None,
-		None,
-		None,
-		Some(task(0, 1).to_string()),
-		None,
-	);
-	let revision = state.revision;
+	exec.readings
+		.push(book_reading(&orig_b, 1, "v1", "b v1 page 1"));
 	let phase_one_writer = AdmissionPolicy {
 		conductor_requests: true,
 		image_hold_recovery: false,
+		journal_outer_edges: false,
 	};
 
 	// Phase-1 wire compatibility proof before ANY image-hold event is written:
@@ -1882,21 +1547,7 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 
 	// Phase-1 writer (image_hold_recovery = false) must refuse emitting
 	// `ItemsAdvanced(page_image_mismatch)` before any JudgmentHold or Migration.
-	let mismatch_progress = Change::ItemsAdvanced(Box::new(ItemProgress {
-		revision,
-		queues: BTreeMap::from([(
-			"q".into(),
-			QueueProgress {
-				executions: BTreeMap::from([(
-					"0".into(),
-					ItemExecutionProgress::from_execution(&exec),
-				)]),
-				..Default::default()
-			},
-		)]),
-		work: None,
-		draining: None,
-	}));
+	let mismatch_progress = image_mismatch_progress(state.revision, exec, 1, None);
 	let (refused_progress, _, progress_refusal) = send(
 		&mut state,
 		mismatch_progress.clone(),
@@ -1911,27 +1562,10 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 
 	// Phase-2 admits `ItemsAdvanced(page_image_mismatch)`.
 	admitted(&mut state, &mut events, mismatch_progress);
-	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
-		events.push(accept(
-			&mut state,
-			Change::ItemParticipantUpdated {
-				queue: "q".into(),
-				item: "0".into(),
-				attempt: 1,
-				participant: participant.into(),
-				status: ItemParticipantStatus::Waiting,
-				wait_reason,
-			},
-		));
-	}
+	park_readers(&mut state, &mut events, 1);
 
 	// Phase-1 writer must also refuse `JudgmentHold(true)` for a `page_image_mismatch` item.
-	let hold_change = Change::JudgmentHold {
-		queue: "q".into(),
-		item: "0".into(),
-		task: task(0, 1),
-		held: true,
-	};
+	let hold_change = judgment_hold(1, true);
 	let (refused_hold, _, hold_refusal) = send(
 		&mut state,
 		hold_change.clone(),
@@ -1946,11 +1580,7 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 
 	// Phase-2 admits `JudgmentHold(true)` and successor TopologyApplied.
 	admitted(&mut state, &mut events, hold_change);
-	let applied = state.topology.as_deref().unwrap().clone();
-	events.push(accept(
-		&mut state,
-		Change::TopologyApplied(Box::new(applied)),
-	));
+	reapply_topology(&mut state, &mut events);
 
 	// Golden event bytes after image hold and before recovery migration:
 	let pre_recovery_bytes = serde_json::to_vec(&events).unwrap();
@@ -2016,32 +1646,8 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 	// readers continue replaying committed phase-2 streams while refusing any
 	// new `page_image_mismatch` progress, image JudgmentHold, or held migration.
 	let mut rolled_back = replayed_new;
-	let mut exec = rolled_back.queues["q"].executions["0"].clone();
-	exec.push_event(
-		"page_image_mismatch",
-		Some("d".into()),
-		None,
-		None,
-		None,
-		Some(task(0, 2).to_string()),
-		None,
-	);
-	let rev = rolled_back.revision;
-	let second_mismatch = Change::ItemsAdvanced(Box::new(ItemProgress {
-		revision: rev,
-		queues: BTreeMap::from([(
-			"q".into(),
-			QueueProgress {
-				executions: BTreeMap::from([(
-					"0".into(),
-					ItemExecutionProgress::from_execution(&exec),
-				)]),
-				..Default::default()
-			},
-		)]),
-		work: None,
-		draining: None,
-	}));
+	let exec = rolled_back.queues["q"].executions["0"].clone();
+	let second_mismatch = image_mismatch_progress(rolled_back.revision, exec, 2, None);
 	let (_, _, rolled_back_mismatch) = send(
 		&mut rolled_back,
 		second_mismatch.clone(),
@@ -2052,17 +1658,7 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 	// Even if a second hold was admitted before rollback, phase-1 still refuses migrating it.
 	let (_, _, r1) = send(&mut rolled_back, second_mismatch, Some(None), ACTIVE);
 	assert_eq!(r1, None);
-	let (_, _, r2) = send(
-		&mut rolled_back,
-		Change::JudgmentHold {
-			queue: "q".into(),
-			item: "0".into(),
-			task: task(0, 2),
-			held: true,
-		},
-		Some(None),
-		ACTIVE,
-	);
+	let (_, _, r2) = send(&mut rolled_back, judgment_hold(2, true), Some(None), ACTIVE);
 	assert_eq!(r2, None);
 	let applied = rolled_back.topology.as_deref().unwrap().clone();
 	accept(&mut rolled_back, Change::TopologyApplied(Box::new(applied)));
@@ -2077,219 +1673,35 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 
 #[test]
 fn partial_reading_withdrawal_prunes_revoked_origin_and_preserves_other_valid_pages() {
-	use aidash_domain::media::{MediaSourceRef, PageImageOrigin, PageImageSelection};
-	use topology::{
-		EvidenceRequirement, EvidenceSource,
-		work_queue::execution::{FirstReading, ItemParticipantStatus, ItemSource},
-	};
-	let mut topology = queue_topology(&["a", "b", "c", "d"], "d");
-	topology["load_balancing"][0]["members"] = json!(["b", "d"]);
-	topology["threads"] = json!([
-		{"id":"a-c","participants":["a","c"],"writers":["a","c"],"ask":[["a","c"]],"pass":[],"why":"review"},
-		{"id":"a-d","participants":["a","d"],"writers":["a","d"],"ask":[],"pass":[["a","d"]],"why":"entry"},
-		{"id":"d-b","participants":["d","b"],"writers":["d","b"],"ask":[],"pass":[["d","b"]],"why":"review"},
-		{"id":"b-c","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"exit"}
-	]);
-	let (mut state, mut events) = start_team(topology, &["a", "b", "c", "d"]);
-	let drive_ref = MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap();
-	let mut add = enqueue(0, 1);
-	let Change::Enqueued { items, .. } = &mut add else {
-		unreachable!()
-	};
-	for page in [1, 2] {
-		items[0]
-			.evidence_requirements
-			.push(EvidenceRequirement::IndependentReading {
-				source: EvidenceSource::Bound(drive_ref.clone()),
-				page,
-				participants: vec!["b".into(), "d".into()],
-			});
-	}
-	events.push(accept(&mut state, add));
-	events.push(accept(&mut state, dispatch(0)));
-	let orig_b_task = Uuid::from_u128(0xb50);
-	let orig_b_run = Uuid::from_u128(0xb51);
-	let orig_d_task = Uuid::from_u128(0xd50);
-	let orig_d_run = Uuid::from_u128(0xd51);
-	events.push(accept(&mut state, bind_seat("b", orig_b_task, orig_b_run)));
-	events.push(accept(&mut state, bind_seat("d", orig_d_task, orig_d_run)));
-	let orig_b = ItemSource {
-		task: orig_b_task,
-		run: orig_b_run,
-		attempt: 1,
-	};
-	let page_image = |page: u32, version: &str| PageImageSelection {
-		origin: PageImageOrigin::Drive {
-			node: "able-oak-abcd1234".into(),
-			path: "book.pdf".into(),
-			entry_id: Uuid::nil(),
-		},
-		source_digest: version.into(),
-		page_image: format!("png-{page}-{version}"),
-		visual: None,
-		page,
-	};
+	let (mut state, mut events, orig_b) = start_reading(
+		vec![independent_reading(1), independent_reading(2)],
+		(0xb50, 0xb51),
+		(0xd50, 0xd51),
+	);
 	// Attempt 1: b commits p1 + p2 on orig_b; d holds -> migrate to attempt 2.
 	let mut exec = state.queues["q"].executions["0"].clone();
 	for page in [1, 2] {
-		exec.readings.push(FirstReading {
-			participant: "b".into(),
-			origin: orig_b.clone(),
-			image: page_image(page, "v1"),
-			text: format!("b v1 page {page}"),
-		});
-	}
-	exec.push_event(
-		"page_image_mismatch",
-		Some("d".into()),
-		None,
-		None,
-		None,
-		Some(task(0, 1).to_string()),
-		None,
-	);
-	let revision = state.revision;
-	admitted(
-		&mut state,
-		&mut events,
-		Change::ItemsAdvanced(Box::new(ItemProgress {
-			revision,
-			queues: BTreeMap::from([(
-				"q".into(),
-				QueueProgress {
-					executions: BTreeMap::from([(
-						"0".into(),
-						ItemExecutionProgress::from_execution(&exec),
-					)]),
-					..Default::default()
-				},
-			)]),
-			work: None,
-			draining: None,
-		})),
-	);
-	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
-		events.push(accept(
-			&mut state,
-			Change::ItemParticipantUpdated {
-				queue: "q".into(),
-				item: "0".into(),
-				attempt: 1,
-				participant: participant.into(),
-				status: ItemParticipantStatus::Waiting,
-				wait_reason,
-			},
+		exec.readings.push(book_reading(
+			&orig_b,
+			page,
+			"v1",
+			format!("b v1 page {page}"),
 		));
 	}
-	admitted(
-		&mut state,
-		&mut events,
-		Change::JudgmentHold {
-			queue: "q".into(),
-			item: "0".into(),
-			task: task(0, 1),
-			held: true,
-		},
-	);
-	let applied = state.topology.as_deref().unwrap().clone();
-	events.push(accept(
-		&mut state,
-		Change::TopologyApplied(Box::new(applied)),
-	));
+	hold_for_image_mismatch(&mut state, &mut events, 1, exec, None);
+	reapply_topology(&mut state, &mut events);
 	admitted(&mut state, &mut events, migrate(1, task(0, 2)));
 
 	// Attempt 2: valid_b re-reads p2(v2), while orig_b's p1(v1) is later withdrawn
 	// (simulating revocation of orig_b) before attempt-3 recovery migration.
-	let valid_b_task = Uuid::from_u128(0xb60);
-	let valid_b_run = Uuid::from_u128(0xb61);
-	let succ_d_task = Uuid::from_u128(0xd60);
-	let succ_d_run = Uuid::from_u128(0xd61);
-	for (participant, seat_task, seat_run) in [
-		("b", valid_b_task, valid_b_run),
-		("d", succ_d_task, succ_d_run),
-	] {
-		events.push(accept(
-			&mut state,
-			Change::ItemParticipantBound {
-				queue: "q".into(),
-				item: "0".into(),
-				attempt: 2,
-				participant: participant.into(),
-				task: seat_task,
-				run: Some(seat_run),
-				external_agent: None,
-			},
-		));
-	}
-	let valid_b = state.queues["q"].executions["0"].participants["b"]
-		.source()
-		.unwrap();
+	let valid_b = bind_second_attempt(&mut state, &mut events, (0xb60, 0xb61), (0xd60, 0xd61));
 	let mut exec = state.queues["q"].executions["0"].clone();
 	// Withdraw revoked orig_b's p1 while keeping valid_b's p2.
 	exec.readings.retain(|r| r.participant != "b");
-	exec.readings.push(FirstReading {
-		participant: "b".into(),
-		origin: valid_b.clone(),
-		image: page_image(2, "v2"),
-		text: "b v2 page 2".into(),
-	});
-	exec.push_event(
-		"page_image_mismatch",
-		Some("d".into()),
-		None,
-		None,
-		None,
-		Some(task(0, 2).to_string()),
-		None,
-	);
-	let revision = state.revision;
-	admitted(
-		&mut state,
-		&mut events,
-		Change::ItemsAdvanced(Box::new(ItemProgress {
-			revision,
-			queues: BTreeMap::from([(
-				"q".into(),
-				QueueProgress {
-					executions: BTreeMap::from([(
-						"0".into(),
-						ItemExecutionProgress::from_execution(&exec),
-					)]),
-					..Default::default()
-				},
-			)]),
-			work: None,
-			draining: None,
-		})),
-	);
-	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
-		events.push(accept(
-			&mut state,
-			Change::ItemParticipantUpdated {
-				queue: "q".into(),
-				item: "0".into(),
-				attempt: 2,
-				participant: participant.into(),
-				status: ItemParticipantStatus::Waiting,
-				wait_reason,
-			},
-		));
-	}
-	admitted(
-		&mut state,
-		&mut events,
-		Change::JudgmentHold {
-			queue: "q".into(),
-			item: "0".into(),
-			task: task(0, 2),
-			held: true,
-		},
-	);
-	let applied = state.topology.as_deref().unwrap().clone();
-	events.push(accept(
-		&mut state,
-		Change::TopologyApplied(Box::new(applied)),
-	));
+	exec.readings
+		.push(book_reading(&valid_b, 2, "v2", "b v2 page 2"));
+	hold_for_image_mismatch(&mut state, &mut events, 2, exec, None);
+	reapply_topology(&mut state, &mut events);
 	admitted(&mut state, &mut events, migrate(2, task(0, 3)));
 
 	// Revoked orig_b must be pruned from preserved_readers, while valid_b (p2) stays intact.
@@ -2311,223 +1723,34 @@ fn partial_reading_withdrawal_prunes_revoked_origin_and_preserves_other_valid_pa
 
 #[test]
 fn mixed_standalone_page_image_and_independent_reading_survives_second_recovery() {
-	use aidash_domain::media::{MediaSourceRef, PageImageOrigin, PageImageSelection};
-	use topology::{
-		EvidenceRequirement, EvidenceSource,
-		work_queue::execution::{FirstReading, ItemParticipantStatus, ItemSource},
-	};
-	let mut topology = queue_topology(&["a", "b", "c", "d"], "d");
-	topology["load_balancing"][0]["members"] = json!(["b", "d"]);
-	topology["threads"] = json!([
-		{"id":"a-c","participants":["a","c"],"writers":["a","c"],"ask":[["a","c"]],"pass":[],"why":"review"},
-		{"id":"a-d","participants":["a","d"],"writers":["a","d"],"ask":[],"pass":[["a","d"]],"why":"entry"},
-		{"id":"d-b","participants":["d","b"],"writers":["d","b"],"ask":[],"pass":[["d","b"]],"why":"review"},
-		{"id":"b-c","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"exit"}
-	]);
-	let (mut state, mut events) = start_team(topology, &["a", "b", "c", "d"]);
-	let standalone_ref = MediaSourceRef::drive("able-oak-abcd1234", "standalone.pdf").unwrap();
-	let book_ref = MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap();
-	let mut add = enqueue(0, 1);
-	let Change::Enqueued { items, .. } = &mut add else {
-		unreachable!()
-	};
-	items[0]
-		.evidence_requirements
-		.push(EvidenceRequirement::PageImage {
-			source: EvidenceSource::Bound(standalone_ref),
-			page: 1,
-			participant: "b".into(),
-		});
-	for page in [1, 2] {
-		items[0]
-			.evidence_requirements
-			.push(EvidenceRequirement::IndependentReading {
-				source: EvidenceSource::Bound(book_ref.clone()),
-				page,
-				participants: vec!["b".into(), "d".into()],
-			});
-	}
-	events.push(accept(&mut state, add));
-	events.push(accept(&mut state, dispatch(0)));
-	let b0_task = Uuid::from_u128(0xb70);
-	let b0_run = Uuid::from_u128(0xb71);
-	let d0_task = Uuid::from_u128(0xd70);
-	let d0_run = Uuid::from_u128(0xd71);
-	events.push(accept(&mut state, bind_seat("b", b0_task, b0_run)));
-	events.push(accept(&mut state, bind_seat("d", d0_task, d0_run)));
-	let b0 = ItemSource {
-		task: b0_task,
-		run: b0_run,
-		attempt: 1,
-	};
-	let page_image = |page: u32, version: &str| PageImageSelection {
-		origin: PageImageOrigin::Drive {
-			node: "able-oak-abcd1234".into(),
-			path: "book.pdf".into(),
-			entry_id: Uuid::nil(),
-		},
-		source_digest: version.into(),
-		page_image: format!("png-{page}-{version}"),
-		visual: None,
-		page,
-	};
+	let (mut state, mut events, b0) = start_reading(
+		vec![
+			page_requirement("standalone.pdf", "b"),
+			independent_reading(1),
+			independent_reading(2),
+		],
+		(0xb70, 0xb71),
+		(0xd70, 0xd71),
+	);
 	// Attempt 1: b0 accepts standalone.pdf p1 and commits book.pdf p1 + p2; d holds.
 	let mut exec = state.queues["q"].executions["0"].clone();
 	for page in [1, 2] {
-		exec.readings.push(FirstReading {
-			participant: "b".into(),
-			origin: b0.clone(),
-			image: page_image(page, "v1"),
-			text: format!("b0 v1 page {page}"),
-		});
+		exec.readings
+			.push(book_reading(&b0, page, "v1", format!("b0 v1 page {page}")));
 	}
-	exec.push_event(
-		"page_image_mismatch",
-		Some("d".into()),
-		None,
-		None,
-		None,
-		Some(task(0, 1).to_string()),
-		None,
-	);
-	let revision = state.revision;
-	admitted(
-		&mut state,
-		&mut events,
-		Change::ItemsAdvanced(Box::new(ItemProgress {
-			revision,
-			queues: BTreeMap::from([(
-				"q".into(),
-				QueueProgress {
-					executions: BTreeMap::from([(
-						"0".into(),
-						ItemExecutionProgress::from_execution(&exec),
-					)]),
-					..Default::default()
-				},
-			)]),
-			work: None,
-			draining: None,
-		})),
-	);
-	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
-		events.push(accept(
-			&mut state,
-			Change::ItemParticipantUpdated {
-				queue: "q".into(),
-				item: "0".into(),
-				attempt: 1,
-				participant: participant.into(),
-				status: ItemParticipantStatus::Waiting,
-				wait_reason,
-			},
-		));
-	}
-	admitted(
-		&mut state,
-		&mut events,
-		Change::JudgmentHold {
-			queue: "q".into(),
-			item: "0".into(),
-			task: task(0, 1),
-			held: true,
-		},
-	);
-	let applied = state.topology.as_deref().unwrap().clone();
-	events.push(accept(
-		&mut state,
-		Change::TopologyApplied(Box::new(applied)),
-	));
+	hold_for_image_mismatch(&mut state, &mut events, 1, exec, None);
+	reapply_topology(&mut state, &mut events);
 	admitted(&mut state, &mut events, migrate(1, task(0, 2)));
 
 	// Attempt 2: b1 commits new independent p2 while independent p1 is missing
 	// (withdrawn), and b0's separate standalone.pdf p1 view stays authorized.
-	let b1_task = Uuid::from_u128(0xb80);
-	let b1_run = Uuid::from_u128(0xb81);
-	let d1_task = Uuid::from_u128(0xd80);
-	let d1_run = Uuid::from_u128(0xd81);
-	for (participant, seat_task, seat_run) in [("b", b1_task, b1_run), ("d", d1_task, d1_run)] {
-		events.push(accept(
-			&mut state,
-			Change::ItemParticipantBound {
-				queue: "q".into(),
-				item: "0".into(),
-				attempt: 2,
-				participant: participant.into(),
-				task: seat_task,
-				run: Some(seat_run),
-				external_agent: None,
-			},
-		));
-	}
-	let b1 = state.queues["q"].executions["0"].participants["b"]
-		.source()
-		.unwrap();
+	let b1 = bind_second_attempt(&mut state, &mut events, (0xb80, 0xb81), (0xd80, 0xd81));
 	let mut exec = state.queues["q"].executions["0"].clone();
 	exec.readings.retain(|r| r.participant != "b");
-	exec.readings.push(FirstReading {
-		participant: "b".into(),
-		origin: b1.clone(),
-		image: page_image(2, "v2"),
-		text: "b1 v2 page 2".into(),
-	});
-	exec.push_event(
-		"page_image_mismatch",
-		Some("d".into()),
-		None,
-		None,
-		None,
-		Some(task(0, 2).to_string()),
-		None,
-	);
-	let revision = state.revision;
-	admitted(
-		&mut state,
-		&mut events,
-		Change::ItemsAdvanced(Box::new(ItemProgress {
-			revision,
-			queues: BTreeMap::from([(
-				"q".into(),
-				QueueProgress {
-					executions: BTreeMap::from([(
-						"0".into(),
-						ItemExecutionProgress::from_execution(&exec),
-					)]),
-					..Default::default()
-				},
-			)]),
-			work: None,
-			draining: None,
-		})),
-	);
-	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
-		events.push(accept(
-			&mut state,
-			Change::ItemParticipantUpdated {
-				queue: "q".into(),
-				item: "0".into(),
-				attempt: 2,
-				participant: participant.into(),
-				status: ItemParticipantStatus::Waiting,
-				wait_reason,
-			},
-		));
-	}
-	admitted(
-		&mut state,
-		&mut events,
-		Change::JudgmentHold {
-			queue: "q".into(),
-			item: "0".into(),
-			task: task(0, 2),
-			held: true,
-		},
-	);
-	let applied = state.topology.as_deref().unwrap().clone();
-	events.push(accept(
-		&mut state,
-		Change::TopologyApplied(Box::new(applied)),
-	));
+	exec.readings
+		.push(book_reading(&b1, 2, "v2", "b1 v2 page 2"));
+	hold_for_image_mismatch(&mut state, &mut events, 2, exec, None);
+	reapply_topology(&mut state, &mut events);
 	admitted(&mut state, &mut events, migrate(2, task(0, 3)));
 
 	// Both historical standalone origin b0 AND independent origin b1 must survive!
@@ -2547,15 +1770,7 @@ fn mixed_standalone_page_image_and_independent_reading_survives_second_recovery(
 
 #[test]
 fn ordinary_historical_judgment_hold_releases_slot_and_replays_cleanly() {
-	let mut topology = queue_topology(&["a", "b", "c", "d"], "d");
-	topology["load_balancing"][0]["members"] = json!(["b", "d"]);
-	topology["threads"] = json!([
-		{"id":"a-c","participants":["a","c"],"writers":["a","c"],"ask":[["a","c"]],"pass":[],"why":"review"},
-		{"id":"a-d","participants":["a","d"],"writers":["a","d"],"ask":[],"pass":[["a","d"]],"why":"entry"},
-		{"id":"d-b","participants":["d","b"],"writers":["d","b"],"ask":[],"pass":[["d","b"]],"why":"review"},
-		{"id":"b-c","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"exit"}
-	]);
-	let (mut state, mut events) = start_team(topology, &["a", "b", "c", "d"]);
+	let (mut state, mut events) = reading_team();
 	events.push(accept(
 		&mut state,
 		Change::LimitChanged {
@@ -2576,15 +1791,7 @@ fn ordinary_historical_judgment_hold_releases_slot_and_replays_cleanly() {
 	// Ordinary JudgmentHold (no page_image_mismatch -> held_image_reader is None)
 	// must keep legacy base slot-release semantics even with Working seats so
 	// historical journals created on base 678dddc5 replay cleanly under phase 1.
-	events.push(accept(
-		&mut state,
-		Change::JudgmentHold {
-			queue: "q".into(),
-			item: "0".into(),
-			task: task(0, 1),
-			held: true,
-		},
-	));
+	events.push(accept(&mut state, judgment_hold(1, true)));
 	let q = &state.queues["q"];
 	assert!(q.executions["0"].held_image_reader.is_none());
 	assert!(q.state.items["0"].judgment_hold);

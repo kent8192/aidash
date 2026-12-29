@@ -334,18 +334,17 @@ pub async fn resolve(
 /// (ADR 0272). Runs strictly BEFORE `overlay_config` so caller-supplied retired
 /// budget keys are still rejected by strict fresh validation.
 pub(super) fn adapt_historical_package_entry(entry: &mut Entry, repository: &str) -> Vec<usize> {
-	let mut repinned = Vec::new();
 	if entry.kind != "agent" {
-		return repinned;
+		return Vec::new();
 	}
 	// Only adapt configs that were valid under the historical pre-0138 schema;
 	// unknown/malformed keys stay untouched so strict validation still rejects them.
 	if aidash_domain::registry::bindings::AgentBindings::from_stored(entry.config.clone()).is_err()
 	{
-		return repinned;
+		return Vec::new();
 	}
 	let Some(config) = entry.config.as_object_mut() else {
-		return repinned;
+		return Vec::new();
 	};
 	if let Some(exposure) = config.get_mut("exposure").and_then(Value::as_object_mut)
 		&& exposure.get("version").and_then(Value::as_str) == Some("deferred@1")
@@ -365,24 +364,8 @@ pub(super) fn adapt_historical_package_entry(entry: &mut Entry, repository: &str
 					== Some("aidash.capability_unload")
 				&& binding.pointer("/target/version").and_then(Value::as_str) == Some("1.0.0"))
 		});
-		for (index, binding) in bindings.iter_mut().enumerate() {
-			if binding["kind"] == "tool"
-				&& binding
-					.pointer("/target/registry_deployment")
-					.and_then(Value::as_str)
-					== Some(repository)
-				&& matches!(
-					binding.pointer("/target/id").and_then(Value::as_str),
-					Some("aidash.capability_describe" | "aidash.capability_load")
-				) && binding.pointer("/target/version").and_then(Value::as_str) == Some("1.0.0")
-				&& let Some(target) = binding.get_mut("target").and_then(Value::as_object_mut)
-			{
-				repinned.push(index);
-				target.insert("version".into(), Value::String("1.1.0".into()));
-			}
-		}
 	}
-	repinned
+	aidash_domain::registry::bindings::repin_exposure_tools(repository, &mut entry.config)
 }
 
 pub(super) async fn resolve_with(

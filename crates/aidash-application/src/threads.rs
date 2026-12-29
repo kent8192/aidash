@@ -16,6 +16,8 @@ pub struct ConversationRequest<'a> {
 	pub scratch_space_id: Option<uuid::Uuid>,
 	/// Omit Personal L0 auto-injection so the Run stays clean for later sharing.
 	pub share_intended: bool,
+	/// Override Completion Review for this Thread (`None` inherits the Scratch Space).
+	pub completion_review: Option<bool>,
 }
 
 pub async fn conversation(
@@ -32,7 +34,12 @@ pub async fn conversation(
 		));
 	}
 	let thread = scope
-		.create_thread(input.title, Some(&target_node), input.scratch_space_id)
+		.create_thread(
+			input.title,
+			Some(&target_node),
+			input.scratch_space_id,
+			input.completion_review,
+		)
 		.await?;
 	scope.thread_context(thread.id).await?;
 	scope.require_thread("thread.read").await?;

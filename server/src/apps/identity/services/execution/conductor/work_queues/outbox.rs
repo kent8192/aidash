@@ -14,7 +14,6 @@ use super::{
 use crate::{
 	apps::{
 		execution::models::{RunInput, subnode_journal::batch},
-		execution::services::input_ledger,
 		workspaces::{
 			models::{ChannelAttachment, Message, NewMessage, Publisher},
 			repositories::goals,
@@ -28,8 +27,13 @@ use aidash_domain::agent_result::{
 	CompletionNotice, HostNotice, NoticeText, QueueNotice, TeamNotice, render_texts,
 };
 use aidash_domain::{
-	Run, RunControl,
+	Run,
+	intervention::{Kind as InterventionKind, Protection, Summary as InterventionSummary},
 	run_input::{TEAM_FILE_EXCHANGE_SUFFIX, TEAM_NOTICE_PREFIX},
+	run_state::contracts::{
+		InputAdmission, InputDeferral, InputRefusal, ProgressContext, ProgressContract,
+		derive_progress,
+	},
 	topology::{
 		Participant,
 		team::{Notice, PieceContent},
@@ -430,7 +434,7 @@ fn verify_item_against_ledger(
 			continue;
 		}
 		all_verified = false;
-		deliveries.push(Delivery::new(
+		deliveries.push(Delivery::legacy(
 			recipient.clone(),
 			deliveries::legacy_requests(exec, &recipient),
 		));
@@ -463,16 +467,120 @@ fn verify_item_against_ledger(
 	})
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecipientIntervention {
+	marker: String,
+	kind: InterventionKind,
+	origin: aidash_domain::ControlSource,
+	protection: Protection,
+	resolvers: Vec<aidash_domain::intervention::Resolver>,
+	summary: Option<InterventionSummary>,
+	input_admission: &'static str,
+}
+
 enum RecipientCheck {
 	Ready {
 		task_id: Uuid,
 		thread_id: Uuid,
 		run: Box<Run>,
+		intervention: Option<RecipientIntervention>,
 	},
 	Hold {
 		code: &'static str,
 		notify_conductor: bool,
+		intervention: Option<RecipientIntervention>,
 	},
+}
+
+/// Classifies recipient input admission exclusively through PR 2's six-axis
+/// typed contracts (ADR 0227 §2, §6). Locally paused Runs return `Ok(())`
+/// (`InputAdmission::Accept`, preserving ADR 0118) and are never classified
+/// as `BLOCKER_ENDED`.
+pub(super) fn classify_recipient_admission(
+	run: &Run,
+	task_terminal: bool,
+) -> std::result::Result<(), &'static str> {
+	match run.input_admission(
+		task_terminal,
+		run.ledger_worker_ready,
+		run.lease_owner.is_some(),
+	) {
+		InputAdmission::Accept => Ok(()),
+		InputAdmission::Defer(InputDeferral::UnfencedWorkerLease) => Err(BLOCKER_LEASED),
+		InputAdmission::Refuse(
+			InputRefusal::TaskTerminal
+			| InputRefusal::RunTerminal
+			| InputRefusal::CancelRequested
+			| InputRefusal::FailureDelivery,
+		) => Err(BLOCKER_ENDED),
+		InputAdmission::Refuse(InputRefusal::Finalizing | InputRefusal::SettleWait) => {
+			Err(BLOCKER_CLOSING)
+		}
+	}
+}
+
+fn classify_recipient_intervention(
+	run: &Run,
+	open_intervention: Option<&InterventionSummary>,
+	tenant_deletion: Option<Uuid>,
+	input_admission: &'static str,
+) -> Option<RecipientIntervention> {
+	let progress = derive_progress(
+		&run.state,
+		&run.recovery,
+		run.control,
+		run.control_source,
+		tenant_deletion,
+		open_intervention.map(|s| s.kind),
+		ProgressContext::default(),
+	);
+	match progress {
+		ProgressContract::NeedsIntervention {
+			kind,
+			origin,
+			protection,
+			resolvers,
+		} => {
+			let marker = match open_intervention {
+				Some(summary) => format!("intervention:{}", summary.intervention_id),
+				None => {
+					let label = serde_json::to_value(kind)
+						.ok()
+						.and_then(|v| v.as_str().map(str::to_owned))
+						.unwrap_or_else(|| "paused".into());
+					format!("paused:{}:{label}", run.id)
+				}
+			};
+			Some(RecipientIntervention {
+				marker,
+				kind,
+				origin,
+				protection,
+				resolvers,
+				summary: open_intervention.cloned(),
+				input_admission,
+			})
+		}
+		_ => None,
+	}
+}
+
+async fn read_tenant_deletion_marker(
+	tx: &mut dyn TransactionExecutor,
+	run_id: Uuid,
+) -> Result<Option<Uuid>> {
+	let raw: Option<Option<String>> = native::query_scalar(
+		&Query::select()
+			.expr(Expr::cust("pending->>'tenant_deletion'"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await?;
+	Ok(raw
+		.flatten()
+		.and_then(|value| Uuid::parse_str(value.trim()).ok()))
 }
 
 fn seat_member<'a>(runtime: &'a teams::Runtime, who: &str) -> Option<&'a teams::Member> {
@@ -798,6 +906,7 @@ async fn inspect_recipient(
 		return Ok(RecipientCheck::Hold {
 			code: BLOCKER_NOT_RESENDABLE,
 			notify_conductor: true,
+			intervention: None,
 		});
 	}
 	if !contents
@@ -808,12 +917,14 @@ async fn inspect_recipient(
 		return Ok(RecipientCheck::Hold {
 			code: BLOCKER_NOT_IN_TOPOLOGY,
 			notify_conductor: true,
+			intervention: None,
 		});
 	}
 	let Some(member) = seat_member(&state.runtime, who).cloned() else {
 		return Ok(RecipientCheck::Hold {
 			code: BLOCKER_MISSING,
 			notify_conductor: true,
+			intervention: None,
 		});
 	};
 	let task = match goals::task(&mut **tx, member.task, false).await {
@@ -822,6 +933,7 @@ async fn inspect_recipient(
 			return Ok(RecipientCheck::Hold {
 				code: BLOCKER_ENDED,
 				notify_conductor: true,
+				intervention: None,
 			});
 		}
 		Err(err) => return Err(err),
@@ -830,12 +942,14 @@ async fn inspect_recipient(
 		return Ok(RecipientCheck::Hold {
 			code: BLOCKER_ENDED,
 			notify_conductor: true,
+			intervention: None,
 		});
 	}
 	let Some(run_id) = member.run else {
 		return Ok(RecipientCheck::Hold {
 			code: BLOCKER_AWAITING_RUN,
 			notify_conductor: false,
+			intervention: None,
 		});
 	};
 	let run = match RunInput::read_run(&mut **tx, run_id).await {
@@ -844,48 +958,51 @@ async fn inspect_recipient(
 			return Ok(RecipientCheck::Hold {
 				code: BLOCKER_ENDED,
 				notify_conductor: true,
+				intervention: None,
 			});
 		}
 		Err(err) => return Err(err),
 	};
-	if let Some((code, notify_conductor)) = recipient_run_blocker(&run) {
+	if let Err(code) = classify_recipient_admission(&run, task.status.is_terminal()) {
 		return Ok(RecipientCheck::Hold {
 			code,
-			notify_conductor,
+			notify_conductor: code != BLOCKER_LEASED,
+			intervention: None,
 		});
 	}
 	// Verify recipient authority (AuthorizationBundles 140 .. AuthorizationThreads 1570)
-	// before delivery publishes the notice (AdvisoryRunInput 2035) and locks
-	// RunInboxHeads (3500) inside `RunInput::team_message` (ADR 0256).
-	if let Some(denied_or_pending) =
-		verify_recipient_permissions(store, tx, state, contents, &run).await?
-	{
+	// before inspecting RunInterventions (1815) and publishing the notice (AdvisoryRunInput
+	// 2035 .. RunInboxHeads 3500) (ADR 0256).
+	let permission_blocker = verify_recipient_permissions(store, tx, state, contents, &run).await?;
+	let open_intervention =
+		crate::apps::execution::repositories::interventions::summaries(&mut **tx, &[run.id])
+			.await?
+			.remove(&run.id);
+	let tenant_deletion = read_tenant_deletion_marker(&mut **tx, run.id).await?;
+	let admission_label = match permission_blocker {
+		Some(BLOCKER_DENIED) => "refuse",
+		Some(_) => "defer",
+		None => "accept",
+	};
+	let intervention = classify_recipient_intervention(
+		&run,
+		open_intervention.as_ref(),
+		tenant_deletion,
+		admission_label,
+	);
+	if let Some(denied_or_pending) = permission_blocker {
 		return Ok(RecipientCheck::Hold {
 			code: denied_or_pending,
 			notify_conductor: denied_or_pending == BLOCKER_DENIED,
+			intervention,
 		});
 	}
 	Ok(RecipientCheck::Ready {
 		task_id: member.task,
 		thread_id: task.thread_id,
 		run: Box::new(run),
+		intervention,
 	})
-}
-
-fn recipient_run_blocker(run: &Run) -> Option<(&'static str, bool)> {
-	if run.phase().is_terminal()
-		|| run.control == RunControl::Cancelled
-		|| run.state.failure_delivery()
-	{
-		return Some((BLOCKER_ENDED, true));
-	}
-	if input_ledger::closing(run) {
-		return Some((BLOCKER_CLOSING, true));
-	}
-	if !run.ledger_worker_ready && run.lease_owner.is_some() {
-		return Some((BLOCKER_LEASED, false));
-	}
-	None
 }
 
 fn push_unique_event(
@@ -1094,6 +1211,68 @@ async fn notify_conductor_blocker(
 	}
 }
 
+/// Notifies the Conductor once when a Collector recipient enters an Intervention
+/// (separating processing progress from `InputAdmission::Accept`, ADR 0227 §6).
+async fn notify_conductor_intervention_once(
+	store: &Store,
+	tx: &mut native::Transaction,
+	state: &Saved,
+	queue_name: &str,
+	item_id: Option<&str>,
+	recipient: &str,
+	info: &RecipientIntervention,
+) -> Result<()> {
+	let Some(conductor) = state.runtime.conductor else {
+		return Ok(());
+	};
+	let key = format!(
+		"{TEAM_NOTICE_PREFIX}collector-intervention:{queue_name}:{recipient}:{}:c{conductor}",
+		info.marker
+	);
+	let already: Option<i32> = native::query_scalar(
+		&Query::select()
+			.expr(Expr::val(1))
+			.from(Alias::new("run_inputs"))
+			.and_where(Expr::col("run_id").eq(Expr::value(conductor)))
+			.and_where(Expr::col("idempotency_key").eq(Expr::value(key.clone())))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?;
+	if already.is_some() {
+		return Ok(());
+	}
+	let fields = json!({
+		"queue": queue_name,
+		"item_id": item_id,
+		"recipient": recipient,
+		"intervention_kind": info.kind,
+		"origin": info.origin,
+		"protection": info.protection,
+		"resolvers": info.resolvers,
+		"intervention": info.summary,
+		"input_admission": info.input_admission,
+	});
+	let notice: [NoticeText; 1] = [QueueNotice::CollectorIntervention { fields }.into()];
+	tx.savepoint("wq_outbox_intervention").await?;
+	let outcome = notify_run_caused(store, tx, conductor, &notice, key, state.cause()).await;
+	match outcome {
+		Ok(()) => {
+			tx.release_savepoint("wq_outbox_intervention").await?;
+			Ok(())
+		}
+		Err(err) if batch::requires_rollback(&err) => {
+			let _ = tx.rollback_to_savepoint("wq_outbox_intervention").await;
+			Err(err)
+		}
+		Err(_) => {
+			let _ = tx.rollback_to_savepoint("wq_outbox_intervention").await;
+			Ok(())
+		}
+	}
+}
+
 #[derive(Clone, Copy)]
 struct DeliveryScope<'a> {
 	root_thread_id: Uuid,
@@ -1237,14 +1416,8 @@ async fn try_deliver_conductor_notice(
 		Err(Error::NotFound(_)) => return Ok(Some(BLOCKER_ENDED)),
 		Err(err) => return Err(err),
 	};
-	if run.phase().is_terminal()
-		|| run.control == RunControl::Cancelled
-		|| run.state.failure_delivery()
-	{
-		return Ok(Some(BLOCKER_ENDED));
-	}
-	if input_ledger::closing(&run) {
-		return Ok(Some(BLOCKER_CLOSING));
+	if let Err(code) = classify_recipient_admission(&run, false) {
+		return Ok(Some(code));
 	}
 	let prior = state.state.clone();
 	tx.savepoint("wq_outbox_conductor").await?;
@@ -1414,6 +1587,7 @@ async fn process_one_item_notice(
 			task_id,
 			thread_id,
 			run,
+			intervention,
 		} => {
 			let messages = notice.messages.clone();
 			let pieces = notice.pieces.clone();
@@ -1439,7 +1613,27 @@ async fn process_one_item_notice(
 						queue_rt.update_progress(item_id, |prog| {
 							remove_pending_notice(prog, Some(&who), &messages, &pieces);
 							push_unique_event(prog, "deliver", Some(&who), None);
+							if let Some(info) = &intervention {
+								push_unique_event(
+									prog,
+									"recipient_intervention",
+									Some(&who),
+									Some(&info.marker),
+								);
+							}
 						});
+					}
+					if let Some(info) = &intervention {
+						notify_conductor_intervention_once(
+							store,
+							tx,
+							state,
+							queue_name,
+							Some(item_id),
+							&who,
+							info,
+						)
+						.await?;
 					}
 					Ok(true)
 				}
@@ -1471,6 +1665,7 @@ async fn process_one_item_notice(
 		RecipientCheck::Hold {
 			code,
 			notify_conductor,
+			intervention,
 		} => {
 			let changed = hold_pending_notice(
 				state,
@@ -1481,6 +1676,18 @@ async fn process_one_item_notice(
 				&notice.pieces,
 				code,
 			);
+			if let Some(info) = &intervention {
+				notify_conductor_intervention_once(
+					store,
+					tx,
+					state,
+					queue_name,
+					Some(item_id),
+					&who,
+					info,
+				)
+				.await?;
+			}
 			if notify_conductor {
 				notify_conductor_blocker(
 					store,
@@ -1659,6 +1866,7 @@ async fn deliver_or_defer_pass_notices_inner(
 				task_id,
 				thread_id,
 				run,
+				intervention,
 			} => {
 				match deliver_member_notice_with_attachments(
 					store,
@@ -1681,7 +1889,20 @@ async fn deliver_or_defer_pass_notices_inner(
 				)
 				.await
 				{
-					Ok(_) => {}
+					Ok(_) => {
+						if let Some(info) = &intervention {
+							notify_conductor_intervention_once(
+								store,
+								tx,
+								state,
+								queue_name,
+								Some(item_id),
+								&who,
+								info,
+							)
+							.await?;
+						}
+					}
 					Err(err) if batch::requires_rollback(&err) => return Err(err),
 					Err(_) => {
 						notify_conductor_blocker(
@@ -1700,7 +1921,20 @@ async fn deliver_or_defer_pass_notices_inner(
 			RecipientCheck::Hold {
 				code,
 				notify_conductor,
+				intervention,
 			} => {
+				if let Some(info) = &intervention {
+					notify_conductor_intervention_once(
+						store,
+						tx,
+						state,
+						queue_name,
+						Some(item_id),
+						&who,
+						info,
+					)
+					.await?;
+				}
 				if notify_conductor {
 					notify_conductor_blocker(
 						store,
@@ -1762,6 +1996,7 @@ async fn legacy_recovery_body(
 		.chain(report.into_iter().map(HostNotice::Completion))
 		.collect(),
 		words: vec![aidash_domain::agent_result::Said {
+			exchange: None,
 			producers: Vec::new(),
 			by: aidash_domain::agent_result::Writer::Agent,
 			text: words,
@@ -1809,7 +2044,7 @@ fn missing_deliveries(
 			|| !ledger.has_legacy_item_task(item_id, expected_task))
 	{
 		let id = Uuid::new_v4();
-		let mut delivery = Delivery::new(
+		let mut delivery = Delivery::legacy(
 			recipient.to_owned(),
 			deliveries::legacy_requests(exec, recipient),
 		);
@@ -1979,21 +2214,23 @@ async fn resend_message(
 		.all(|(queue, _)| !state.runtime.queues[queue].state.stopped);
 	let attached = files::attached(tx, original.thread_id, original.id).await?;
 
-	let (code, notify_conductor) = 'held: {
+	let (code, notify_conductor, held_intervention) = 'held: {
 		let Some(body) = text_before_files(&key, &original.content, &attached) else {
-			break 'held (BLOCKER_NOT_RESENDABLE, true);
+			break 'held (BLOCKER_NOT_RESENDABLE, true, None);
 		};
-		let (task_id, thread_id, run) =
+		let (task_id, thread_id, run, ready_intervention) =
 			match inspect_recipient(store, tx, state, who, &contents).await? {
 				RecipientCheck::Ready {
 					task_id,
 					thread_id,
 					run,
-				} => (task_id, thread_id, run),
+					intervention,
+				} => (task_id, thread_id, run, intervention),
 				RecipientCheck::Hold {
 					code,
 					notify_conductor,
-				} => break 'held (code, notify_conductor),
+					intervention,
+				} => break 'held (code, notify_conductor, intervention),
 			};
 		use aidash_domain::provenance::Audience;
 		// A post on a Card link is for its whole Thread, so another Run there may have it.
@@ -2004,7 +2241,7 @@ async fn resend_message(
 		} else {
 			match copy_for_run(&key, body, &attached, run.id) {
 				Some(copy) => Some(copy),
-				None => break 'held (BLOCKER_NOT_RESENDABLE, true),
+				None => break 'held (BLOCKER_NOT_RESENDABLE, true, None),
 			}
 		};
 		let receives_node_inputs =
@@ -2076,7 +2313,27 @@ async fn resend_message(
 							}
 							mark_files_sent(prog, who, held);
 							push_unique_event(prog, "deliver", Some(who), None);
+							if let Some(info) = &ready_intervention {
+								push_unique_event(
+									prog,
+									"recipient_intervention",
+									Some(who),
+									Some(&info.marker),
+								);
+							}
 						});
+					}
+					if let Some(info) = &ready_intervention {
+						notify_conductor_intervention_once(
+							store,
+							tx,
+							state,
+							queue,
+							Some(item),
+							who,
+							info,
+						)
+						.await?;
 					}
 				}
 				// The other items of this message come later in the same pass.
@@ -2089,7 +2346,7 @@ async fn resend_message(
 				if batch::requires_rollback(&err) {
 					return Err(err);
 				}
-				(BLOCKER_LEDGER_REJECTED, true)
+				(BLOCKER_LEDGER_REJECTED, true, None)
 			}
 		}
 	};
@@ -2099,6 +2356,10 @@ async fn resend_message(
 	for (queue, item, _) in &carried {
 		if state.runtime.queues[queue].state.stopped {
 			continue;
+		}
+		if let Some(info) = &held_intervention {
+			notify_conductor_intervention_once(store, tx, state, queue, Some(item), who, info)
+				.await?;
 		}
 		changed |= report_held(store, tx, state, queue, item, who, code, notify_conductor).await?;
 	}
@@ -2139,55 +2400,82 @@ async fn send_held_files(
 		return Ok(false);
 	};
 	let contents = Contents::of_item(queue_name, item_id, files);
-	let (code, notify_conductor) = match inspect_recipient(store, tx, state, who, &contents).await?
-	{
-		RecipientCheck::Hold {
-			code,
-			notify_conductor,
-		} => (code, notify_conductor),
-		RecipientCheck::Ready { run, .. } => {
-			let receives_node_inputs =
-				seat_member(&state.runtime, who).is_some_and(|m| m.receives_node_inputs);
-			let prior = state.state.clone();
-			tx.savepoint("wq_outbox_files").await?;
-			let attempt = async {
-				for exchange in &contents.files {
-					files::deliver(store, tx, run.id, exchange, state.cause()).await?;
-				}
-				teams::wake(
-					tx,
-					state,
-					who.to_owned(),
-					None,
-					receives_node_inputs,
-					format!("wake-files:{first}:{}", run.id),
-				)
-				.await?;
-				Ok::<_, Error>(())
-			}
-			.await;
-			match attempt {
-				Ok(()) => {
-					tx.release_savepoint("wq_outbox_files").await?;
-					if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
-						queue_rt.update_progress(item_id, |prog| {
-							mark_files_sent(prog, who, &contents.files);
-							push_unique_event(prog, "deliver", Some(who), None);
-						});
+	let (code, notify_conductor, held_intervention) =
+		match inspect_recipient(store, tx, state, who, &contents).await? {
+			RecipientCheck::Hold {
+				code,
+				notify_conductor,
+				intervention,
+			} => (code, notify_conductor, intervention),
+			RecipientCheck::Ready {
+				run, intervention, ..
+			} => {
+				let receives_node_inputs =
+					seat_member(&state.runtime, who).is_some_and(|m| m.receives_node_inputs);
+				let prior = state.state.clone();
+				tx.savepoint("wq_outbox_files").await?;
+				let attempt = async {
+					for exchange in &contents.files {
+						files::deliver(store, tx, run.id, exchange, state.cause()).await?;
 					}
-					return Ok(true);
+					teams::wake(
+						tx,
+						state,
+						who.to_owned(),
+						None,
+						receives_node_inputs,
+						format!("wake-files:{first}:{}", run.id),
+					)
+					.await?;
+					Ok::<_, Error>(())
 				}
-				Err(err) => {
-					let _ = tx.rollback_to_savepoint("wq_outbox_files").await;
-					state.state = prior;
-					if batch::requires_rollback(&err) {
-						return Err(err);
+				.await;
+				match attempt {
+					Ok(()) => {
+						tx.release_savepoint("wq_outbox_files").await?;
+						if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+							queue_rt.update_progress(item_id, |prog| {
+								mark_files_sent(prog, who, &contents.files);
+								push_unique_event(prog, "deliver", Some(who), None);
+								if let Some(info) = &intervention {
+									push_unique_event(
+										prog,
+										"recipient_intervention",
+										Some(who),
+										Some(&info.marker),
+									);
+								}
+							});
+						}
+						if let Some(info) = &intervention {
+							notify_conductor_intervention_once(
+								store,
+								tx,
+								state,
+								queue_name,
+								Some(item_id),
+								who,
+								info,
+							)
+							.await?;
+						}
+						return Ok(true);
 					}
-					(BLOCKER_LEDGER_REJECTED, true)
+					Err(err) => {
+						let _ = tx.rollback_to_savepoint("wq_outbox_files").await;
+						state.state = prior;
+						if batch::requires_rollback(&err) {
+							return Err(err);
+						}
+						(BLOCKER_LEDGER_REJECTED, true, None)
+					}
 				}
 			}
-		}
-	};
+		};
+	if let Some(info) = &held_intervention {
+		notify_conductor_intervention_once(store, tx, state, queue_name, Some(item_id), who, info)
+			.await?;
+	}
 	report_held(
 		store,
 		tx,
@@ -2527,6 +2815,7 @@ async fn reconcile_inner(
 /// server start so legacy completed items missing a `run_inputs` row recover on
 /// restart without scanning already-audited Cards on every tick.
 pub(super) async fn legacy_recovery_cards(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	already_seen: &HashSet<Uuid>,
@@ -2576,7 +2865,7 @@ pub(super) async fn legacy_recovery_cards(
 		)
 		.to_string(PostgresQueryBuilder);
 	let rows = native::query(&sql)
-		.fetch_all(store.pool.in_scope(scope))
+		.fetch_all(store.pool.in_scope_with(outside, scope))
 		.await?;
 	let cache = legacy_recovery_cache()
 		.lock()
@@ -2601,6 +2890,8 @@ pub(super) async fn legacy_recovery_cards(
 mod tests {
 	use super::super::{WorkQueueRuntime, fixtures, settled};
 	use super::*;
+	use crate::database::fixture::AccessFixture as _;
+	use crate::database::fixture::PoolFixture as _;
 
 	/// A held result as Aidash labels it: the reference, then the words.
 	fn referenced(delivery: Uuid, words: &str) -> NoticeText {
@@ -2609,6 +2900,7 @@ mod tests {
 				aidash_domain::agent_result::TeamNotice::ResultReference { delivery },
 			)],
 			words: vec![aidash_domain::agent_result::Said {
+				exchange: None,
 				producers: Vec::new(),
 				by: aidash_domain::agent_result::Writer::Agent,
 				text: words.into(),
@@ -2661,7 +2953,7 @@ mod tests {
 			messages: vec![NoticeText::agent("delivery_ref: test\ndone")],
 			pieces: Vec::new(),
 		});
-		let mut delivery = Delivery::new(recipient.to_owned(), None);
+		let mut delivery = Delivery::legacy(recipient.to_owned(), None);
 		delivery.waiting_for_evidence = true;
 		exec.deliveries.insert(Uuid::new_v4(), delivery);
 		exec
@@ -2821,7 +3113,7 @@ mod tests {
 		assert_eq!(entry.deliveries, Vec::<DeliveryView>::new());
 
 		let received = Uuid::new_v4();
-		let mut prior = Delivery::new("other_seat".into(), None);
+		let mut prior = Delivery::legacy("other_seat".into(), None);
 		prior.destination = Destination::Member {
 			task: Uuid::new_v4(),
 			message: Uuid::new_v4(),
@@ -2941,47 +3233,59 @@ mod tests {
 			let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 			let registry =
 				crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
-			registry
-				.register(
-					&acme,
-					entry(
-						"model",
-						"model",
-						json!({
-							"provider": "openai_compatible",
-							"model_id": "fixture",
-							"endpoint": "http://127.0.0.1:9999/v1",
-							"context_window": 128000,
-							"provider_max_output_tokens": 4096,
-							"modalities": ["text"],
-							"cost": {}
-						}),
-					),
-				)
-				.await
-				.unwrap();
-			let agent = registry
-				.register(
-					&acme,
-					entry(
-						"agent",
-						"worker",
-						json!({
-							"model": {"id": "model", "version": "1.0.0"},
-							"instructions": "Work",
-							"bindings": [],
-							"remove_default": []
-						}),
-					),
-				)
-				.await
-				.unwrap();
+			crate::database::test_root(async |outside| {
+				registry
+					.register(
+						outside,
+						&acme,
+						entry(
+							"model",
+							"model",
+							json!({
+								"provider": "openai_compatible",
+								"model_id": "fixture",
+								"endpoint": "http://127.0.0.1:9999/v1",
+								"context_window": 128000,
+								"provider_max_output_tokens": 4096,
+								"modalities": ["text"],
+								"cost": {}
+							}),
+						),
+					)
+					.await
+			})
+			.await
+			.unwrap();
+			let agent = crate::database::test_root(async |outside| {
+				registry
+					.register(
+						outside,
+						&acme,
+						entry(
+							"agent",
+							"worker",
+							json!({
+								"model": {"id": "model", "version": "1.0.0"},
+								"instructions": "Work",
+								"bindings": [],
+								"remove_default": []
+							}),
+						),
+					)
+					.await
+			})
+			.await
+			.unwrap();
 			let node = crate::tenant_roots::default_node(&store, "acme").await;
 			let agent_subject = qualified_agent(&node, &agent.id, &agent.version);
 			let authorization = crate::authorization::Authorization {
 				pool: store.pool.clone(),
 			};
-			let current = authorization.snapshot("acme").await.unwrap();
+			let current = crate::database::test_root(async |outside| {
+				authorization.snapshot(outside, "acme").await
+			})
+			.await
+			.unwrap();
 			let mut bundle = serde_json::to_value(&current.bundle).unwrap();
 			bundle["subjects"][&agent_subject] = json!({"kind": "agent", "node": node.node});
 			authorization
@@ -2994,13 +3298,20 @@ mod tests {
 				.await
 				.unwrap();
 
-			let token = authorization
-				.issue_credential("acme", "alice", 3600, "deployment_administrator")
+			let token = crate::database::test_root(async |outside| {
+				authorization
+					.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
+					.await
+			})
+			.await
+			.unwrap()
+			.token;
+			let crate::authorization::identity::Actor::Subject(identity) =
+				crate::database::test_root(async |outside| {
+					authorization.authenticate(outside, &token).await
+				})
 				.await
 				.unwrap()
-				.token;
-			let crate::authorization::identity::Actor::Subject(identity) =
-				authorization.authenticate(&token).await.unwrap()
 			else {
 				panic!("expected subject credential");
 			};
@@ -3118,6 +3429,14 @@ mod tests {
 						|update| {
 							update
 								.value(Alias::new("control"), "CANCELLED")
+								.value_expr(
+									Alias::new("control_source"),
+									Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN 'system' ELSE control_source END"),
+								)
+								.value_expr(
+									Alias::new("control_revision"),
+									Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN control_revision + 1 ELSE control_revision END"),
+								)
 								.and_where(Expr::col("id").eq(Expr::value(run.id)));
 						},
 					)
@@ -3245,7 +3564,7 @@ mod tests {
 		fixtures::start(&mut exec, fixtures::pin(&doc));
 		exec.push_event("complete", None, None, None, None, None, None);
 		exec.deliveries
-			.insert(delivery_id, Delivery::new(recipient.into(), None));
+			.insert(delivery_id, Delivery::legacy(recipient.into(), None));
 		q_rt.executions.insert(item_id.into(), exec);
 		delivery_id
 	}
@@ -3401,7 +3720,7 @@ mod tests {
 			.unwrap()
 			.update_progress("p1", |prog| {
 				prog.deliveries
-					.insert(second, Delivery::new("collector".into(), None));
+					.insert(second, Delivery::legacy("collector".into(), None));
 			})
 			.unwrap();
 		let results = |[one, two]: [Uuid; 2]| {
@@ -3569,7 +3888,7 @@ mod tests {
 			.update_progress("p1", |prog| {
 				for id in later {
 					prog.deliveries
-						.insert(id, Delivery::new("collector".into(), None));
+						.insert(id, Delivery::legacy("collector".into(), None));
 				}
 			})
 			.unwrap();
@@ -3632,7 +3951,7 @@ mod tests {
 			.unwrap()
 			.update_progress("p1", |prog| {
 				prog.deliveries
-					.insert(second, Delivery::new("collector".into(), None));
+					.insert(second, Delivery::legacy("collector".into(), None));
 			})
 			.unwrap();
 		let held = staged(
@@ -3674,7 +3993,11 @@ mod tests {
 		}
 
 		assert!(reconcile_once(&fx, &mut saved).await);
-		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, run).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 2);
 		assert_ne!(
 			sent_message(&saved, "p1", first),
@@ -3720,8 +4043,15 @@ mod tests {
 				.clone()
 		};
 
+		// The run that takes the seat over between the two items.
+		let (live_task, run) = fx
+			.seed_member_run(
+				fx.create_thread("Collector").await,
+				"collector",
+				SeedState::Live,
+			)
+			.await;
 		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
-		let mut run = ended;
 		for (item_id, id) in [("a", a), ("b", b)] {
 			let mut output = Work::default();
 			output.handoff_to(&doc, "collector", item_id);
@@ -3736,18 +4066,10 @@ mod tests {
 			assert_eq!(destination(&saved, "a", a), Destination::Waiting);
 			if item_id == "a" {
 				// The seat is available again before the second item ends.
-				let live = fx
-					.seed_member_run(
-						fx.create_thread("Collector").await,
-						"collector",
-						SeedState::Live,
-					)
-					.await;
-				run = live.1;
 				saved
 					.runtime
 					.members
-					.insert("collector".into(), test_member(live.0, Some(run)));
+					.insert("collector".into(), test_member(live_task, Some(run)));
 			}
 		}
 		let Destination::Member { message, .. } = destination(&saved, "b", b) else {
@@ -3969,6 +4291,7 @@ mod tests {
 		message: &aidash_domain::Message,
 		filename: &str,
 		position: i32,
+		exchange: Option<Uuid>,
 	) {
 		native::query(
 			&Query::insert()
@@ -3979,6 +4302,7 @@ mod tests {
 						"tenant",
 						"thread_id",
 						"message_id",
+						"planned_completion",
 						"uploaded_by",
 						"idempotency_key",
 						"filename",
@@ -3995,6 +4319,7 @@ mod tests {
 					Expr::value("acme"),
 					Expr::value(message.thread_id),
 					Expr::value(message.id),
+					Expr::value(exchange),
 					Expr::value(message.sender.clone()),
 					Expr::value(Uuid::new_v4()),
 					Expr::value(filename),
@@ -4011,6 +4336,101 @@ mod tests {
 		.unwrap();
 	}
 
+	/// A queue release can finish an ordinary seat's wait. Exercise the stored
+	/// source, recipient ledger and link copies across a repeat of that release.
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn a_deferred_team_exchange_reaches_its_link_once(#[future] database: DatabaseFixture) {
+		use aidash_domain::{agent_result::DeferredExchange, provenance::Audience};
+
+		let fx = OutboxFixture::new(database.await).await;
+		let thread = fx.create_thread("Earlier sender").await;
+		let (_, author) = fx.seed_member_run(thread, "worker", SeedState::Live).await;
+		let link = fx.create_thread("Collector link").await;
+		let mut saved = empty_saved(collector_topology(), None);
+		let receiver = seat_collector(&fx, &mut saved, SeedState::Live).await;
+		saved.runtime.links.insert("collect_pages".into(), link);
+		saved.stream = Some(crate::apps::execution::models::subnode_journal::Stream {
+			tenant: "acme".into(),
+			node: fx.store.deployment.as_str().into(),
+			card: fx.card_id,
+			subnode: thread,
+		});
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let source = Message::insert_fixture(
+			&mut *tx,
+			thread,
+			&fx.agent_subject,
+			"Earlier words",
+			"team-file-source:earlier",
+			Some(author),
+		)
+		.await
+		.unwrap();
+		let exchange = Uuid::new_v4();
+		for (position, name) in [(1, "two.txt"), (0, "one.txt")] {
+			attach(&mut *tx, &source, name, position, Some(exchange)).await;
+		}
+		let originals = files::attached(&mut tx, thread, source.id).await.unwrap();
+		let mut text = NoticeText::agent("Earlier words");
+		let NoticeText::Words(words) = &mut text else {
+			panic!("agent text must carry words");
+		};
+		words.exchange = Some(Box::new(DeferredExchange {
+			author,
+			receiver,
+			link,
+			source: source.id,
+			exchange,
+			attachments: originals.iter().map(|file| file.id).collect(),
+		}));
+		tx.commit().await.unwrap();
+
+		let key = format!("{TEAM_NOTICE_PREFIX}release:0");
+		for _ in 0..2 {
+			let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+			let notice = Notice {
+				recipient: Some("collector".into()),
+				messages: vec![text.clone()],
+				pieces: Vec::new(),
+			};
+			teams::deliver_queue_notice(&fx.store, &mut tx, &mut saved, notice, key.clone(), None)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		assert_eq!(run_input_count(&mut *tx, receiver).await, 1);
+		let key = format!("{key}{TEAM_FILE_EXCHANGE_SUFFIX}");
+		let id = Message::keyed_id(link, &key);
+		let (message, publication, _) = Message::published(&mut *tx, id).await.unwrap().unwrap();
+		assert_eq!(publication.producer, Some(author));
+		assert_eq!(publication.audience, Audience::Run(receiver));
+		let copies = files::attached(&mut tx, link, id).await.unwrap();
+		assert_eq!(copies.len(), 2);
+		assert_eq!(copies[0].filename, "one.txt");
+		assert_eq!(copies[1].filename, "two.txt");
+		for (file, original) in copies.iter().zip(originals) {
+			assert_eq!(file.id, ChannelAttachment::exchanged_id(original.id, &key));
+			assert!(message.content.contains(&file.id.to_string()));
+			assert!(message.content.contains(&file.sha256));
+			assert_eq!(
+				RunInput::delivered_input_thread(&mut *tx, receiver, "attachment", file.id)
+					.await
+					.unwrap(),
+				Some(link)
+			);
+			assert_eq!(
+				RunInput::delivered_input_thread(&mut *tx, receiver, "attachment", original.id)
+					.await
+					.unwrap(),
+				None
+			);
+		}
+		tx.rollback().await.unwrap();
+	}
+
 	/// A file that `publisher` sent from `thread`, as [`files::archive`] keeps it.
 	async fn exchange_of(fx: &OutboxFixture, thread: Uuid, publisher: Uuid) -> Exchange {
 		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
@@ -4024,7 +4444,7 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		attach(&mut **access.tx, &source, "report.txt", 0).await;
+		attach(&mut **access.tx, &source, "report.txt", 0, None).await;
 		access.finish(Ok(())).await.unwrap();
 		Exchange {
 			source: source.id,
@@ -4069,7 +4489,10 @@ mod tests {
 		let auth = crate::authorization::Authorization {
 			pool: fx.store.pool.clone(),
 		};
-		let prior = auth.snapshot("acme").await.unwrap();
+		let prior =
+			crate::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+				.await
+				.unwrap();
 		let mut policy = serde_json::to_value(&prior.bundle).unwrap();
 		policy["policies"].as_array_mut().unwrap().push(json!({
 			"id": "item-b-hidden", "effect": "deny", "subjects": {"ids": [fx.agent_subject]},
@@ -4094,17 +4517,21 @@ mod tests {
 		}
 		merged.assert_held(lost, BLOCKER_DENIED);
 		assert!(
-			fx.store
-				.run_inputs(&fx.scope, merged.run)
-				.await
-				.unwrap()
-				.is_empty()
-		);
-		let reports = fx
-			.store
-			.run_inputs(&fx.scope, merged.conductor)
+			crate::database::test_root(async |outside| fx
+				.store
+				.run_inputs(outside, &fx.scope, merged.run)
+				.await)
 			.await
-			.unwrap();
+			.unwrap()
+			.is_empty()
+		);
+		let reports = crate::database::test_root(async |outside| {
+			fx.store
+				.run_inputs(outside, &fx.scope, merged.conductor)
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(reports.len(), if again { 2 } else { 1 });
 
 		auth.replace(
@@ -4117,7 +4544,11 @@ mod tests {
 		.unwrap();
 		assert!(reconcile_once(&fx, &mut merged.saved).await);
 		assert_ne!(Some(merged.message()), lost);
-		let inputs = fx.store.run_inputs(&fx.scope, merged.run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, merged.run).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 1);
 		for text in ["text of a", "text of b"] {
 			assert_eq!(inputs[0].content.matches(text).count(), 1);
@@ -4143,7 +4574,11 @@ mod tests {
 		let exec = &merged.saved.runtime.queues["pages"].executions["b"];
 		assert!(exec.files.is_empty());
 		assert_eq!(exec.delivered_files["collector"].len(), 1);
-		let inputs = fx.store.run_inputs(&fx.scope, merged.run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, merged.run).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 2);
 		assert!(inputs[1].content.contains("report.txt"));
 		assert!(!reconcile_once(&fx, &mut merged.saved).await);
@@ -4187,7 +4622,7 @@ mod tests {
 			.unwrap()
 			.update_progress("p1", |prog| {
 				prog.deliveries
-					.insert(second, Delivery::new("collector".into(), None));
+					.insert(second, Delivery::legacy("collector".into(), None));
 				prog.files.insert("collector".into(), vec![exchange]);
 			})
 			.unwrap();
@@ -4225,7 +4660,11 @@ mod tests {
 		assert!(reconcile_once(&fx, &mut saved).await);
 		assert_ne!(sent_message(&saved, "p1", first), lost);
 		assert_eq!(sent_message(&saved, "p1", second), proved);
-		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, run).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 2);
 		assert!(inputs[0].content.contains("report.txt"));
 		assert!(inputs[1].content.contains("page 1 done"));
@@ -4275,7 +4714,7 @@ mod tests {
 		.await
 		.unwrap();
 		for (position, name) in ["one.txt", "two.txt"].into_iter().enumerate() {
-			attach(&mut **access.tx, &source, name, position as i32).await;
+			attach(&mut **access.tx, &source, name, position as i32, None).await;
 		}
 		let originals = files::attached(access.tx.native_mut(), passer_thread, source.id)
 			.await
@@ -4349,10 +4788,14 @@ mod tests {
 			format!("{body}{}", teams::exchange_summary(&copies, |file| file.id))
 		);
 		assert_ne!(message.content, notice.content);
-		let inputs = fx.store.run_inputs(&fx.scope, replacement).await.unwrap();
+		access.finish(Ok(())).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, replacement).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 1);
 		assert_eq!(inputs[0].content, message.content);
-		access.finish(Ok(())).await.unwrap();
 		assert!(!reconcile_once(&fx, &mut saved).await);
 
 		// The same Run lost only the message ID of its input. The files are complete first,
@@ -4386,11 +4829,13 @@ mod tests {
 		let last = seat_collector(&fx, &mut saved, SeedState::Live).await;
 		assert!(!reconcile_once(&fx, &mut saved).await);
 		assert!(
-			fx.store
-				.run_inputs(&fx.scope, last)
-				.await
-				.unwrap()
-				.is_empty()
+			crate::database::test_root(async |outside| fx
+				.store
+				.run_inputs(outside, &fx.scope, last)
+				.await)
+			.await
+			.unwrap()
+			.is_empty()
 		);
 	}
 
@@ -4432,7 +4877,11 @@ mod tests {
 		let run = seat_collector(&fx, &mut merged.saved, SeedState::Live).await;
 		assert!(reconcile_once(&fx, &mut merged.saved).await);
 		assert!(!reconcile_once(&fx, &mut merged.saved).await);
-		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, run).await
+		})
+		.await
+		.unwrap();
 		if forgotten.is_some() {
 			assert!(inputs.is_empty());
 			let exec = &merged.saved.runtime.queues["pages"].executions["a"];
@@ -4473,7 +4922,11 @@ mod tests {
 		let exec = &merged.saved.runtime.queues["pages"].executions["a"];
 		assert!(exec.held_pieces.is_empty());
 		assert!(!item_has_pending_delivery(exec));
-		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, run).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 1);
 		assert!(!reconcile_once(&fx, &mut merged.saved).await);
 	}
@@ -4510,7 +4963,11 @@ mod tests {
 
 		let run = seat_collector(&fx, &mut merged.saved, SeedState::Live).await;
 		assert!(reconcile_once(&fx, &mut merged.saved).await);
-		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, run).await
+		})
+		.await
+		.unwrap();
 		let exec = &merged.saved.runtime.queues["pages"].executions["a"];
 		assert_eq!(blocked_by(exec, BLOCKER_NOT_RESENDABLE), !goes);
 		assert_eq!(exec.pending_notices.is_empty(), goes);
@@ -4588,7 +5045,11 @@ mod tests {
 			&json!({"delivery_ref": id}),
 		)
 		.unwrap();
-		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, run).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 2);
 		assert!(inputs[0].content.contains("report.txt"));
 		assert!(inputs[1].content.contains("text of b"));
@@ -4657,17 +5118,21 @@ mod tests {
 		assert_eq!(exec.deliveries[&a].lost_message, Some(lost));
 		assert!(blocked_by(exec, BLOCKER_NOT_RESENDABLE));
 		assert!(
-			fx.store
-				.run_inputs(&fx.scope, run)
-				.await
-				.unwrap()
-				.is_empty()
-		);
-		let reports = fx
-			.store
-			.run_inputs(&fx.scope, merged.conductor)
+			crate::database::test_root(async |outside| fx
+				.store
+				.run_inputs(outside, &fx.scope, run)
+				.await)
 			.await
-			.unwrap();
+			.unwrap()
+			.is_empty()
+		);
+		let reports = crate::database::test_root(async |outside| {
+			fx.store
+				.run_inputs(outside, &fx.scope, merged.conductor)
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(reports.len(), 1);
 		assert!(reports[0].content.contains("\"queue\":\"pages\""));
 	}
@@ -4743,7 +5208,10 @@ mod tests {
 		let auth = crate::authorization::Authorization {
 			pool: fx.store.pool.clone(),
 		};
-		let prior = auth.snapshot("acme").await.unwrap();
+		let prior =
+			crate::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+				.await
+				.unwrap();
 		let mut policy = serde_json::to_value(&prior.bundle).unwrap();
 		policy["policies"].as_array_mut().unwrap().push(json!({
 			"id": "collector-denied", "effect": "deny", "subjects": {"ids":[fx.agent_subject]},
@@ -4777,7 +5245,7 @@ mod tests {
 		assert!(
 			saved.runtime.queues["pages"].executions["p1"].deliveries[&id].waiting_for_evidence
 		);
-		assert_eq!(owner.subjects, [fx.identity.subject.clone()]);
+		assert_eq!(owner.subjects, std::slice::from_ref(&fx.identity.subject));
 		assert_eq!(owner.read_run, None);
 		assert_eq!(run_input_count(&mut **owner.tx, run).await, 1);
 		let error = owner
@@ -4823,7 +5291,11 @@ mod tests {
 			!saved.runtime.queues["pages"].executions["p1"].deliveries[&id].waiting_for_evidence
 		);
 		owner.finish(Ok(())).await.unwrap();
-		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, run).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 2);
 		let content = &inputs.last().unwrap().content;
 		assert!(
@@ -4853,15 +5325,20 @@ mod tests {
 			pool: fx.store.pool.clone(),
 		};
 		let mut sender = fx.identity.clone();
-		sender.credential_id = auth
-			.issue_credential("acme", "alice", 3600, "deployment_administrator")
-			.await
-			.unwrap()
-			.credential
-			.id;
-		auth.revoke_credential("acme", fx.identity.credential_id)
-			.await
-			.unwrap();
+		sender.credential_id = crate::database::test_root(async |outside| {
+			auth.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
+				.await
+		})
+		.await
+		.unwrap()
+		.credential
+		.id;
+		crate::database::test_root(async |outside| {
+			auth.revoke_credential(outside, "acme", fx.identity.credential_id)
+				.await
+		})
+		.await
+		.unwrap();
 		let mut owner = Access::begin(&fx.store, &sender).await.unwrap();
 		let result = native::borrowed(deliveries::recheck(
 			&mut owner,
@@ -4881,7 +5358,16 @@ mod tests {
 		assert!(
 			saved.runtime.queues["pages"].executions["p1"].deliveries[&id].waiting_for_evidence
 		);
-		assert_eq!(fx.store.run_inputs(&fx.scope, run).await.unwrap().len(), 1);
+		assert_eq!(
+			crate::database::test_root(async |outside| fx
+				.store
+				.run_inputs(outside, &fx.scope, run)
+				.await)
+			.await
+			.unwrap()
+			.len(),
+			1
+		);
 	}
 
 	#[rstest::rstest]
@@ -4940,7 +5426,16 @@ mod tests {
 		))
 		.await;
 		owner.finish(result).await.unwrap();
-		assert_eq!(fx.store.run_inputs(&fx.scope, run).await.unwrap().len(), 2);
+		assert_eq!(
+			crate::database::test_root(async |outside| fx
+				.store
+				.run_inputs(outside, &fx.scope, run)
+				.await)
+			.await
+			.unwrap()
+			.len(),
+			2
+		);
 	}
 
 	#[rstest::rstest]
@@ -4956,7 +5451,10 @@ mod tests {
 		let auth = crate::authorization::Authorization {
 			pool: fx.store.pool.clone(),
 		};
-		let current = auth.snapshot("acme").await.unwrap();
+		let current =
+			crate::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+				.await
+				.unwrap();
 		let mut policy = serde_json::to_value(&current.bundle).unwrap();
 		policy["policies"].as_array_mut().unwrap().push(json!({
 			"id":"no-collector-events", "effect":"deny", "subjects":{"ids":[fx.agent_subject]},
@@ -5025,7 +5523,13 @@ mod tests {
 			&self,
 			_: Uuid,
 		) -> aidash_application::Result<aidash_domain::accounts::DurableOrigin> {
-			panic!("an automatic retry must keep the saved origin")
+			// A new admission would see different epochs. Delivery must use (3, 2).
+			Ok(aidash_domain::accounts::DurableOrigin {
+				identity_id: self.source,
+				account_id: Some(self.source),
+				suspension_epoch: Some(4),
+				source_disable_epoch: Some(3),
+			})
 		}
 		async fn validate_bound_origin_within_t(
 			&self,
@@ -5048,14 +5552,14 @@ mod tests {
 
 	#[rstest::rstest]
 	#[tokio::test]
-	async fn cancelling_the_online_recipient_check_rolls_back_the_pass_prefix(
+	async fn cancelling_the_online_recipient_check_never_opens_the_pass(
 		#[future] database: DatabaseFixture,
 	) {
 		use aidash_application::ports::authorization::dashboard::{AccountPolicy, Issuer};
 		use std::sync::Arc;
 
 		let mut fx = OutboxFixture::new(database.await).await;
-		let (mut saved, run, _, _) = held_result(&fx).await;
+		let (_, run, _, _) = held_result(&fx).await;
 		let source = Uuid::new_v4();
 		let mapping = Uuid::new_v4();
 		let issuer = "https://issuer.example.test";
@@ -5126,31 +5630,45 @@ mod tests {
 				personal_tenants: false,
 				demo_data: false,
 			}));
-		let f = fx._database.federation(fx.store.clone());
-		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
-		notify_run_caused(
-			&fx.store,
-			&mut owner.tx,
-			run,
-			&[aidash_domain::agent_result::NoticeText::agent("prefix")],
-			format!("{TEAM_NOTICE_PREFIX}prefix:{run}"),
-			saved.cause(),
-		)
-		.await
-		.unwrap();
-		assert_eq!(run_input_count(&mut **owner.tx, run).await, 2);
-		let mut retire = BTreeSet::new();
+		let mut pass = std::pin::pin!(Access::begin(&fx.store, &fx.identity));
 		tokio::select! {
-			result = native::borrowed(deliveries::recheck(&mut owner,&f,&mut retire,&mut saved)) => panic!("origin was bypassed: {result:?}"),
-			() = authority.entered.notified() => (),
-			() = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("the online check was never reached"),
+		  _ = &mut pass => panic!("origin was bypassed"),
+		  () = authority.entered.notified() => (),
+		  () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("the online check was never reached"),
 		}
-		let error = owner.finish(Ok(())).await.unwrap_err();
+		// Keep the suspended future alive while a concurrent revoker takes the row.
+		let mut revoker = fx._database.begin_fixture().await;
+		let query = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("dashboard_identities"))
+			.and_where(Expr::col("id").eq(Expr::value(source)))
+			.to_owned();
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 		assert!(
-			format!("{error:?}").contains("cancelled before completion"),
-			"{error:?}"
+			lock_order::query_optional(
+				&mut *revoker,
+				LockResource::DashboardIdentities,
+				vec![LockKey::Uuid(source)],
+				LockMode::Update,
+				Some(NonBlocking::Nowait),
+				query,
+				None,
+			)
+			.await
+			.unwrap()
+			.is_some()
 		);
-		assert_eq!(fx.store.run_inputs(&fx.scope, run).await.unwrap().len(), 1);
+		revoker.rollback().await.unwrap();
+		assert_eq!(
+			crate::database::test_root(async |outside| fx
+				.store
+				.run_inputs(outside, &fx.scope, run)
+				.await)
+			.await
+			.unwrap()
+			.len(),
+			1
+		);
 	}
 
 	#[rstest::rstest]
@@ -5203,7 +5721,7 @@ mod tests {
 				},
 			]
 		};
-		let mut holder = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let mut holder = fx.store.pool.begin_elsewhere(&fx.scope).await.unwrap();
 		RunInput::locked_run(&mut *holder, second).await.unwrap();
 		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
 		let mut saved = snapshot();
@@ -5235,11 +5753,13 @@ mod tests {
 		tx.rollback().await.unwrap();
 		for run in [first, second] {
 			assert!(
-				fx.store
-					.run_inputs(&fx.scope, run)
-					.await
-					.unwrap()
-					.is_empty()
+				crate::database::test_root(async |outside| fx
+					.store
+					.run_inputs(outside, &fx.scope, run)
+					.await)
+				.await
+				.unwrap()
+				.is_empty()
 			);
 		}
 
@@ -5291,7 +5811,11 @@ mod tests {
 			.unwrap();
 			tx.commit().await.unwrap();
 		}
-		let inputs = fx.store.run_inputs(&fx.scope, first).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, first).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 2);
 		assert_eq!(
 			inputs
@@ -5307,7 +5831,11 @@ mod tests {
 				.count(),
 			1
 		);
-		let inputs = fx.store.run_inputs(&fx.scope, second).await.unwrap();
+		let inputs = crate::database::test_root(async |outside| {
+			fx.store.run_inputs(outside, &fx.scope, second).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(inputs.len(), 1);
 		assert!(inputs[0].content.contains("wave one"));
 	}
@@ -5794,6 +6322,131 @@ mod tests {
 			super::super::item_notice_key(first, "pages", "page-1", "queue", 0)
 		);
 		assert_ne!(card_notice_key(first, &raw), card_notice_key(second, &raw));
+	}
+
+	#[test]
+	fn paused_collector_accepts_input_and_reports_intervention_without_ending() {
+		use aidash_domain::{
+			ControlSource, RecoveryState, RunControl, RunState,
+			run_state::{TerminalState, ThinkingState, ToolCallState, WaitingState},
+		};
+		let make_run = |state: RunState,
+		                control: RunControl,
+		                control_source: ControlSource,
+		                ledger_worker_ready: bool,
+		                lease_owner: Option<Uuid>| Run {
+			id: Uuid::new_v4(),
+			task_id: Uuid::new_v4(),
+			thread_id: Uuid::new_v4(),
+			node: aidash_domain::nodes::NodeName::parse("brave-otter-k3m9q2xa").unwrap(),
+			home_node: "aidash://home/brave-otter-k3m9q2xa".into(),
+			agent_id: "collector".into(),
+			agent_version: "1.0.0".into(),
+			state_version: Default::default(),
+			state,
+			recovery: RecoveryState::default(),
+			control,
+			control_revision: 0,
+			control_source,
+			context: aidash_domain::context::Context::default(),
+			step: 1,
+			revision: 1,
+			observed_input_seq: 0,
+			ledger_worker_ready,
+			causes: Default::default(),
+			lease_owner,
+			updated_at: chrono::Utc::now(),
+		};
+
+		let paused = make_run(
+			RunState::Thinking(ThinkingState::default()),
+			RunControl::Paused,
+			ControlSource::System,
+			true,
+			None,
+		);
+		assert_eq!(classify_recipient_admission(&paused, false), Ok(()));
+		let summary = InterventionKind::ContextUnreducible.summary(Uuid::new_v4(), true);
+		let info =
+			classify_recipient_intervention(&paused, Some(&summary), None, "accept").unwrap();
+		assert_eq!(info.kind, InterventionKind::ContextUnreducible);
+		assert_eq!(info.input_admission, "accept");
+		assert_eq!(
+			info.marker,
+			format!("intervention:{}", summary.intervention_id)
+		);
+		let denied_info =
+			classify_recipient_intervention(&paused, Some(&summary), None, "refuse").unwrap();
+		assert_eq!(denied_info.input_admission, "refuse");
+		let deferred_info =
+			classify_recipient_intervention(&paused, Some(&summary), None, "defer").unwrap();
+		assert_eq!(deferred_info.input_admission, "defer");
+		// Tenant deletion owns progress responsibility during grace period (ADR 0060).
+		assert!(
+			classify_recipient_intervention(
+				&paused,
+				Some(&summary),
+				Some(Uuid::new_v4()),
+				"accept"
+			)
+			.is_none()
+		);
+
+		let allowance_wait = make_run(
+			RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
+				resets_at: None,
+				resume: Default::default(),
+			})),
+			RunControl::Active,
+			ControlSource::System,
+			true,
+			None,
+		);
+		assert_eq!(classify_recipient_admission(&allowance_wait, false), Ok(()));
+		assert_eq!(
+			classify_recipient_intervention(&allowance_wait, None, None, "accept")
+				.unwrap()
+				.kind,
+			InterventionKind::ExternalAgentAllowance
+		);
+
+		let completed = make_run(
+			RunState::Completed(TerminalState {}),
+			RunControl::Active,
+			ControlSource::System,
+			true,
+			None,
+		);
+		assert_eq!(
+			classify_recipient_admission(&completed, false),
+			Err(BLOCKER_ENDED)
+		);
+		let finalizing = ToolCallState {
+			finalizing: true,
+			..Default::default()
+		};
+		let closing = make_run(
+			RunState::ToolCall(Box::new(finalizing)),
+			RunControl::Active,
+			ControlSource::System,
+			true,
+			None,
+		);
+		assert_eq!(
+			classify_recipient_admission(&closing, false),
+			Err(BLOCKER_CLOSING)
+		);
+		let leased = make_run(
+			RunState::Thinking(ThinkingState::default()),
+			RunControl::Active,
+			ControlSource::System,
+			false,
+			Some(Uuid::new_v4()),
+		);
+		assert_eq!(
+			classify_recipient_admission(&leased, false),
+			Err(BLOCKER_LEASED)
+		);
 	}
 
 	#[rstest::rstest]

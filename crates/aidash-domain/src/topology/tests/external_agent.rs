@@ -211,12 +211,12 @@ fn admission_refuses_incompatible_evidence_requirements_for_external_agent_queue
 	});
 
 	let mut doc: Topology = decode(&base.to_string()).unwrap();
-	// File evidence is allowed because ACP /work outputs export back to the Task Layer.
+	// File requirements on old ACP queues remain readable.
 	doc.load_balancing[0].evidence_requirements = vec![EvidenceRequirement::File {
 		path: "report.md".into(),
 		participant: Some("reader_b".into()),
 	}];
-	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+	assert!(validate_for_replay(&doc, &ALL_PARTICIPANTS).is_empty());
 
 	let book = crate::media::MediaSourceRef::drive("able-oak-abcd1234", "books/book.pdf").unwrap();
 	for req in [
@@ -272,7 +272,7 @@ fn admission_refuses_incompatible_evidence_requirements_for_external_agent_queue
 		let refused = |mode| {
 			queue
 				.validate_item_evidence(&doc, &item, mode)
-				.is_err_and(|error| error.contains("over ACP"))
+				.is_err_and(|error| error.contains("evidence_requirements_retired"))
 		};
 		assert!(refused(ValidationMode::Admission), "{req:?}");
 		assert!(!refused(ValidationMode::Replay), "{req:?}");

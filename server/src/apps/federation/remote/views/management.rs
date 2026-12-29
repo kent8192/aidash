@@ -18,5 +18,8 @@ pub async fn task_delegate(
 	Path(id): Path<Uuid>,
 	Json(input): Json<DelegateInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.task_delegate(actor, id, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.task_delegate(outside, actor, id, input).await)
+	}))
+	.await
 }

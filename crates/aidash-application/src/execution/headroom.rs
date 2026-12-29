@@ -43,13 +43,8 @@ pub async fn request(scope: &dyn PromptSources, run: &RunMetadata) -> Result<usi
 		scope
 			.validation()
 			.bound_prompt_headroom_under(&snapshot, &private_context, &standing)?;
-
-	// Deferred registration already reserves the full exposure budgets, and a
-	// deferred Run never marks pinned Skills loaded.
-	if !agent.core_capabilities.skills || agent.exposure_policy().is_deferred() {
-		return Ok(available);
-	}
-	Ok(available.saturating_sub(scope.pinned_headroom(run.id).await?))
+	agent.exposure_policy()?;
+	Ok(available)
 }
 
 /// The most bytes one message to a Run may have, however large its window is.

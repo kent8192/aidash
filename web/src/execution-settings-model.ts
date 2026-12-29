@@ -175,3 +175,83 @@ export function parseTaskPodForm(
 
   return { ok: true, taskPod };
 }
+
+export const MAX_GOAL_JUDGE_MODELS = 3;
+
+export interface GoalJudgeModelEntry {
+  id: string;
+  version: string;
+}
+
+export interface GoalJudgeSettingsValue {
+  model: GoalJudgeModelEntry | null;
+  goal_judge_models: GoalJudgeModelEntry[];
+  require_distinct_judge_family: boolean;
+}
+
+export type GoalJudgeProblem =
+  | "goalJudgeIncompleteEntry"
+  | "goalJudgeTooManyModels"
+  | "goalJudgeDuplicateModel";
+
+export type GoalJudgeParseResult =
+  | { ok: true; payload: GoalJudgeSettingsValue }
+  | { ok: false; error: GoalJudgeProblem };
+
+export function normalizeGoalJudgeResponse(
+  data?: {
+    model?: GoalJudgeModelEntry | null;
+    goal_judge_models?: GoalJudgeModelEntry[];
+    require_distinct_judge_family?: boolean;
+  } | null,
+): {
+  models: GoalJudgeModelEntry[];
+  require_distinct_judge_family: boolean;
+} {
+  const rawModels =
+    data?.goal_judge_models && data.goal_judge_models.length > 0
+      ? data.goal_judge_models
+      : data?.model
+        ? [data.model]
+        : [];
+  return {
+    models: rawModels.map((entry) => ({
+      id: entry.id,
+      version: entry.version,
+    })),
+    require_distinct_judge_family: Boolean(data?.require_distinct_judge_family),
+  };
+}
+
+export function parseGoalJudgeForm(
+  entries: readonly GoalJudgeModelEntry[],
+  requireDistinctJudgeFamily: boolean,
+): GoalJudgeParseResult {
+  const models: GoalJudgeModelEntry[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const id = entry.id.trim();
+    const version = entry.version.trim();
+    if (!id && !version) continue;
+    if (!id || !version) {
+      return { ok: false, error: "goalJudgeIncompleteEntry" };
+    }
+    const key = `${id}\0${version}`;
+    if (seen.has(key)) {
+      return { ok: false, error: "goalJudgeDuplicateModel" };
+    }
+    seen.add(key);
+    models.push({ id, version });
+  }
+  if (models.length > MAX_GOAL_JUDGE_MODELS) {
+    return { ok: false, error: "goalJudgeTooManyModels" };
+  }
+  return {
+    ok: true,
+    payload: {
+      model: models[0] ?? null,
+      goal_judge_models: models,
+      require_distinct_judge_family: requireDistinctJudgeFamily,
+    },
+  };
+}

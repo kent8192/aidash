@@ -7,7 +7,7 @@ fn snapshot() -> Snapshot {
 		digest: "immutable-intent".into(),
 		runner_instance: Some("original-runner".into()),
 		kind: "shell".into(),
-		state: "running".into(),
+		state: OperationState::Running,
 		result: json!({}),
 		epoch: 8,
 		generation: 3,
@@ -32,7 +32,7 @@ fn withdrawal_touches_only_reconcilable_committed_operations(
 	#[case] state: &str,
 	#[case] active: bool,
 ) {
-	snapshot.state = state.into();
+	snapshot.state = state.parse().unwrap();
 	assert_eq!(snapshot.active(), active);
 }
 #[rstest]
@@ -47,9 +47,9 @@ fn dispatched_writers_keep_possible_effects_even_after_a_confirmed_stop(
 	#[case] effects: bool,
 	#[case] area: &str,
 ) {
-	snapshot.state = state.into();
-	let change = snapshot.change(stop);
-	assert_eq!(change.state, status);
+	snapshot.state = state.parse().unwrap();
+	let change = snapshot.change(stop).unwrap();
+	assert_eq!(change.state.as_str(), status);
 	assert_eq!(change.area_state, Some(area));
 	let mut expected = json!({"termination_confirmed":stop != WriterStop::Unconfirmed,"effects_may_have_occurred":effects,"error":"AUTHORITY_WITHDRAWN"});
 	if effects {
@@ -62,7 +62,7 @@ fn a_withdrawal_marks_the_operation_even_before_the_writer_is_confirmed_stopped(
 	mut snapshot: Snapshot,
 ) {
 	assert!(!snapshot.marked_withdrawn());
-	snapshot.result = snapshot.change(WriterStop::Unconfirmed).result;
+	snapshot.result = snapshot.change(WriterStop::Unconfirmed).unwrap().result;
 	assert!(snapshot.marked_withdrawn());
 }
 #[rstest]
@@ -76,13 +76,19 @@ fn an_old_operation_cannot_change_a_newer_area(mut snapshot: Snapshot, #[case] c
 		"state" => snapshot.area_state = "active".into(),
 		_ => unreachable!(),
 	}
-	assert_eq!(snapshot.change(WriterStop::Confirmed).area_state, None);
-	assert_eq!(snapshot.change(WriterStop::NeverRan).area_state, None);
+	assert_eq!(
+		snapshot.change(WriterStop::Confirmed).unwrap().area_state,
+		None
+	);
+	assert_eq!(
+		snapshot.change(WriterStop::NeverRan).unwrap().area_state,
+		None
+	);
 }
 
 #[rstest]
 fn an_uncertain_terminal_writer_reopens_only_its_own_area_after_stop(mut snapshot: Snapshot) {
-	snapshot.state = "uncertain".into();
+	snapshot.state = OperationState::Uncertain;
 	snapshot.area_state = "uncertain".into();
 	assert_eq!(snapshot.confirm_terminal_stop(false).area_state, None);
 	assert_eq!(
@@ -94,10 +100,10 @@ fn an_uncertain_terminal_writer_reopens_only_its_own_area_after_stop(mut snapsho
 }
 #[rstest]
 fn a_withdrawn_shell_reopens_after_a_confirmed_stop(mut snapshot: Snapshot) {
-	snapshot.state = "cancelling".into();
+	snapshot.state = OperationState::Cancelling;
 	snapshot.area_state = "uncertain".into();
 	assert_eq!(
-		snapshot.change(WriterStop::Confirmed).area_state,
+		snapshot.change(WriterStop::Confirmed).unwrap().area_state,
 		Some("active")
 	);
 }
@@ -111,10 +117,10 @@ fn a_command_that_never_ran_has_no_effects_and_reopens_its_area(
 	#[case] state: &str,
 	#[case] area: &str,
 ) {
-	snapshot.state = state.into();
+	snapshot.state = state.parse().unwrap();
 	snapshot.area_state = area.into();
-	let change = snapshot.change(WriterStop::NeverRan);
-	assert_eq!(change.state, "withdrawn");
+	let change = snapshot.change(WriterStop::NeverRan).unwrap();
+	assert_eq!(change.state.as_str(), "withdrawn");
 	assert_eq!(change.area_state, Some("active"));
 	assert_eq!(
 		change.result,
@@ -143,7 +149,7 @@ fn only_an_active_pending_operation_asks_for_a_refusal(
 	#[case] state: &str,
 	#[case] refused: bool,
 ) {
-	snapshot.state = state.into();
+	snapshot.state = state.parse().unwrap();
 	snapshot.result = json!({"dispatch_pending":true});
 	assert_eq!(
 		snapshot.undelivered_refusal(),
@@ -164,5 +170,8 @@ fn deletion_requires_exact_physical_completion(
 	#[case] instance: Option<&str>,
 	#[case] expected: bool,
 ) {
-	assert_eq!(safe_to_erase(state, &result, instance), expected);
+	assert_eq!(
+		safe_to_erase(state.parse().unwrap(), &result, instance),
+		expected
+	);
 }

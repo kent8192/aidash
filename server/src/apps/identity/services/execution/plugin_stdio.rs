@@ -28,7 +28,7 @@ impl Guard {
 	pub(crate) fn stdio_host(&self, store: &Store) -> Arc<dyn StdioPluginHost> {
 		Arc::new(SessionHost {
 			store: store.clone(),
-			remote: self.remote.clone(),
+			remote: self.authority.remote().cloned(),
 			run: self.run.clone(),
 			tenancy: self.tenancy.clone(),
 		})
@@ -98,8 +98,12 @@ impl SessionHost {
 		Ok(())
 	}
 
-	async fn authorize_data(&self, pod: &StdioPod) -> Result<()> {
-		let mut access = self.access().await?;
+	async fn authorize_data(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		pod: &StdioPod,
+	) -> Result<()> {
+		let mut access = self.access(outside).await?;
 		let result = self.check_data_access(&mut access, pod).await;
 		Ok(access.finish(result).await?)
 	}
@@ -111,8 +115,8 @@ impl StdioPluginHost for SessionHost {
 		Ok(self.session_pod(outside).await?)
 	}
 
-	async fn approved(&self) -> Result<bool> {
-		let mut access = self.access().await?;
+	async fn approved(&self, outside: &mut aidash_application::OutsideTx) -> Result<bool> {
+		let mut access = self.access(outside).await?;
 		let tenant = access.identity.tenant.clone();
 		let result = crate::apps::identity::repositories::catalog_approvals::approved(
 			&mut access.tx,
@@ -125,11 +129,11 @@ impl StdioPluginHost for SessionHost {
 		Ok(access.finish(result).await?)
 	}
 
-	async fn admit_call(&self) -> Result<()> {
+	async fn admit_call(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		if !self.store.capabilities.0.admission {
 			return Err(Error::Refused("CAPABILITIES_DISABLED".into()));
 		}
-		let mut access = self.access().await?;
+		let mut access = self.access(outside).await?;
 		let result = self.gate(&mut access).await;
 		let tenant = access.identity.tenant.clone();
 		access.finish(result).await?;
@@ -141,8 +145,8 @@ impl StdioPluginHost for SessionHost {
 		.await
 	}
 
-	async fn recheck_call(&self) -> Result<()> {
-		let mut access = self.access().await?;
+	async fn recheck_call(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
+		let mut access = self.access(outside).await?;
 		let tenant = access.identity.tenant.clone();
 		let result = async {
 			crate::apps::identity::repositories::catalog_approvals::require_current(
@@ -159,8 +163,12 @@ impl StdioPluginHost for SessionHost {
 		Ok(access.finish(result).await?)
 	}
 
-	async fn plugin_files(&self, digest: &str) -> Result<Vec<PluginFile>> {
-		let mut access = self.access().await?;
+	async fn plugin_files(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		digest: &str,
+	) -> Result<Vec<PluginFile>> {
+		let mut access = self.access(outside).await?;
 		let tenant = access.identity.tenant.clone();
 		let result = agent_plugins::files_of(&mut **access.tx, &tenant, digest)
 			.await
@@ -181,14 +189,14 @@ impl StdioPluginHost for SessionHost {
 			stdio_session::saved_data_directory(&self.run.agent_id),
 			plugin.as_str()
 		);
-		self.authorize_data(pod).await?;
+		self.authorize_data(outside, pod).await?;
 		if let Some(files) =
 			aidash_application::plugin_stdio::read_layer_data(outside, pod, &path).await?
 		{
 			return Ok(Some(files));
 		}
 		// Read with the same checks as a call.
-		let mut access = self.access().await?;
+		let mut access = self.access(outside).await?;
 		let tenant = access.identity.tenant.clone();
 		let result = async {
 			self.gate(&mut access).await?;
@@ -224,7 +232,7 @@ impl StdioPluginHost for SessionHost {
 		plugin: &PluginName,
 		files: Vec<PluginFile>,
 	) -> Result<()> {
-		self.authorize_data(pod).await?;
+		self.authorize_data(outside, pod).await?;
 		let path = format!(
 			"{}/{}",
 			stdio_session::saved_data_directory(&self.run.agent_id),

@@ -273,6 +273,19 @@ impl Vector {
 		}
 	}
 }
+/// The two delivery steps of a search: rank outside a lease, then decide.
+async fn deliver(
+	vector: &Vector,
+	scope: &mut dyn SemanticRetrievalSession,
+	prepared: PreparedSearch,
+	strict: bool,
+) -> Result<SearchResult> {
+	let points = crate::OutsideTx::test_root(async |outside| {
+		query_points(outside, vector, &prepared, &[0.25, 0.75], strict).await
+	})
+	.await?;
+	finish(scope, prepared, points, strict).await
+}
 #[async_trait]
 impl VectorIndex for Vector {
 	async fn ensure_collection(&self, _: &VectorConfig, _: &str, _: usize) -> Result<()> {
@@ -289,6 +302,7 @@ impl VectorIndex for Vector {
 	}
 	async fn present(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		config: &VectorConfig,
 		collection: &str,
 		_: &str,
@@ -302,6 +316,7 @@ impl VectorIndex for Vector {
 	}
 	async fn query(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		config: &VectorConfig,
 		collection: &str,
 		embedding: &[f32],
@@ -978,7 +993,7 @@ async fn strict_provider_contract_rejects_unapproved_or_mismatched_points(#[case
 		.await
 		.unwrap();
 	assert!(matches!(
-		finish(&vector, &mut scope, prepared, &[0.25, 0.75], true).await,
+		deliver(&vector, &mut scope, prepared, true).await,
 		Err(Error::RemoteSemantic(Failure::ProviderContract))
 	));
 }
@@ -1025,7 +1040,7 @@ async fn source_and_authority_are_rechecked_at_delivery(
 		2 => scope.texts.push_back(Some("changed".into())),
 		_ => unreachable!(),
 	}
-	let result = finish(&vector, &mut scope, prepared, &[0.25, 0.75], strict).await;
+	let result = deliver(&vector, &mut scope, prepared, strict).await;
 	if strict {
 		assert!(matches!(
 			result,
@@ -1045,7 +1060,7 @@ async fn strict_search_preserves_safe_remote_provider_failure(#[case] strict: bo
 	let prepared = prepare(&mut scope, index().thread_id, &input(), None)
 		.await
 		.unwrap();
-	let result = finish(&vector, &mut scope, prepared, &[0.25, 0.75], strict).await;
+	let result = deliver(&vector, &mut scope, prepared, strict).await;
 	if strict {
 		assert!(matches!(
 			result,
@@ -1065,7 +1080,7 @@ async fn strict_search_requires_backend_response_for_authorized_candidates(#[cas
 	let prepared = prepare(&mut scope, index().thread_id, &input(), None)
 		.await
 		.unwrap();
-	let result = finish(&vector, &mut scope, prepared, &[0.25, 0.75], strict).await;
+	let result = deliver(&vector, &mut scope, prepared, strict).await;
 	if strict {
 		assert!(matches!(result, Err(Error::SemanticUnavailable)));
 	} else {
@@ -1601,9 +1616,7 @@ async fn a_source_that_a_node_stops_confirming_before_delivery_is_counted() {
 		.unwrap();
 	assert!(prepared.result.unconfirmed.is_empty());
 	scope.silent_sources = 1;
-	let result = finish(&vector, &mut scope, prepared, &[0.25, 0.75], false)
-		.await
-		.unwrap();
+	let result = deliver(&vector, &mut scope, prepared, false).await.unwrap();
 	assert!(result.matches.is_empty());
 	assert_eq!(
 		result.unconfirmed,
@@ -1624,7 +1637,7 @@ async fn a_count_added_at_delivery_keeps_the_result_within_its_budget() {
 	prepared.max_tokens = prepared.result.estimated_tokens;
 	// Act: the only candidate's source stops answering before delivery.
 	scope.silent_sources = 1;
-	let result = finish(&vector, &mut scope, prepared, &[0.25, 0.75], false).await;
+	let result = deliver(&vector, &mut scope, prepared, false).await;
 	// Assert: the count no longer fits, which fails as it would in `prepare`.
 	assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
 }

@@ -46,7 +46,9 @@ pub use drain::{
 	DrainSupervisor, DrainedGeneration, RunDrains, RunSlot, current_disposal_hold,
 	current_drain_supervisor, has_disposal_hold,
 };
-pub use lease::{LeaseEnding, LeaseUse, LentLease, SharedLease, current_shared_lease};
+pub use lease::{
+	LeaseEnding, LeaseUse, LentLease, SharedLease, TransactionOwner, current_shared_lease,
+};
 pub use restriction::{restricted, restriction};
 pub use visibility::{
 	ExpectedVisibilityEpoch, StaleAdoption, StaleVisibilityEpoch, adopt_fresh, adopt_fresh_ordered,
@@ -206,6 +208,12 @@ impl<T> IsolatedHandle<T> {
 	/// Wait for the isolated child to finish, reporting unexpected external
 	/// cancellation instead of panicking.
 	pub async fn try_join(mut self) -> Result<IsolatedOutput<T>, TaskCancelled> {
+		self.try_wait().await
+	}
+
+	/// Wait for the isolated child to finish without consuming the handle,
+	/// reporting unexpected external cancellation instead of panicking.
+	pub async fn try_wait(&mut self) -> Result<IsolatedOutput<T>, TaskCancelled> {
 		match crate::outside_tx::join_child(self.handle.id(), &mut self.handle).await {
 			Ok(output) => {
 				self.finished = true;
@@ -222,6 +230,23 @@ impl<T> IsolatedHandle<T> {
 				})
 			}
 		}
+	}
+
+	/// Abort the isolated child (or signal cooperative cancellation) and wait
+	/// until it exits and finishes unwinding.
+	pub async fn abort_and_join(mut self) {
+		if self.finished {
+			return;
+		}
+		let _ = self.cancel.send_replace(true);
+		if !self.await_cleanup {
+			self.abort.abort();
+		}
+		if let Some((supervisor, id)) = &self.supervisor {
+			supervisor.cancel_child(*id);
+		}
+		let _ = crate::outside_tx::join_child(self.handle.id(), &mut self.handle).await;
+		self.finished = true;
 	}
 }
 
@@ -335,6 +360,23 @@ impl<F: Future> Future for LeaseGuardFuture<F> {
 /// The work of one child, started inside its task.
 type ChildFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
+/// Type-erased child start so `spawn_registered`, `run_child_body`, and
+/// `with_active_context` never capture unboxed futures by value or
+/// monomorphize per call site.
+enum ChildStart<T> {
+	Future(ChildFuture<T>),
+	Factory(Box<dyn FnOnce(CancelSignal) -> ChildFuture<T> + Send>),
+}
+
+impl<T> ChildStart<T> {
+	fn into_future(self, cancel: CancelSignal) -> ChildFuture<T> {
+		match self {
+			Self::Future(future) => future,
+			Self::Factory(factory) => factory(cancel),
+		}
+	}
+}
+
 /// Open the child's root and lend it to `work`.
 ///
 /// Only a child that takes the token gets its root here. A child spawned from a
@@ -349,12 +391,12 @@ fn lend_root<T: Send + 'static>(
 	) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
 	+ Send
 	+ 'static,
-) -> impl FnOnce(CancelSignal) -> ChildFuture<T> + Send + 'static {
-	move |cancel| {
+) -> ChildStart<T> {
+	ChildStart::Factory(Box::new(move |cancel| {
 		Box::pin(OutsideTx::with_root(check, async move |outside| {
 			work(outside, cancel).await
 		}))
-	}
+	}))
 }
 
 /// What a child doing part of its parent's work is held to. Read on the
@@ -387,18 +429,17 @@ impl Inherited {
 
 async fn run_child_body<T>(
 	inherited: Inherited,
-	work: impl FnOnce() -> ChildFuture<T> + Send + 'static,
+	work: ChildStart<T>,
+	cancel: CancelSignal,
 ) -> IsolatedOutput<T> {
 	let _deadlines = inherited.deadlines.map(|deadlines| deadlines.enter());
 	let run = restriction::under(
 		inherited.restriction,
-		OutsideTx::with_owner(async move { refusal_note::scoped(work()).await }),
+		OutsideTx::with_owner(async move { refusal_note::scoped(work.into_future(cancel)).await }),
 	);
 	let run = lease::under(inherited.lease, run);
-	let ((value, refusal_note), visibility_stale) = match inherited.expected {
-		Some(epoch) => visibility::scope_expected_epoch(epoch, run).await,
-		None => (run.await, false),
-	};
+	let ((value, refusal_note), visibility_stale) =
+		visibility::under(inherited.expected, run).await;
 	IsolatedOutput {
 		value,
 		refusal_note,
@@ -410,7 +451,7 @@ fn spawn_inner<T>(
 	inherited: Inherited,
 	supervisor: Option<&DrainSupervisor>,
 	policy: CancelPolicy,
-	work: impl FnOnce(CancelSignal) -> ChildFuture<T> + Send + 'static,
+	work: ChildStart<T>,
 ) -> Result<IsolatedHandle<T>, DrainError>
 where
 	T: Send + 'static,
@@ -424,7 +465,7 @@ fn spawn_registered<T>(
 	inherited: Inherited,
 	registered: RegisteredChild,
 	(hold, parent_hold): (Option<DisposalHold>, Option<DisposalHold>),
-	work: impl FnOnce(CancelSignal) -> ChildFuture<T> + Send + 'static,
+	work: ChildStart<T>,
 ) -> IsolatedHandle<T>
 where
 	T: Send + 'static,
@@ -441,7 +482,7 @@ where
 			drain::with_active_context(
 				active_supervisor,
 				hold,
-				run_child_body(inherited, move || work(cancel_signal)),
+				run_child_body(inherited, work, cancel_signal),
 			)
 			.instrument(span),
 		),
@@ -477,7 +518,7 @@ where
 		Inherited::by_child(None),
 		None,
 		CancelPolicy::AbortTask,
-		move |_cancel| Box::pin(work),
+		ChildStart::Future(Box::pin(work)),
 	)
 	.expect("default cleanup owner has no supervisor")
 }
@@ -498,7 +539,7 @@ where
 		Inherited::by_child(Some(expected)),
 		None,
 		CancelPolicy::AbortTask,
-		move |_cancel| Box::pin(work),
+		ChildStart::Future(Box::pin(work)),
 	)
 	.expect("default cleanup owner has no supervisor")
 }
@@ -540,7 +581,7 @@ where
 		Inherited::by_child(context.expected_visibility_epoch).under_lease(context.lease),
 		context.cleanup.supervisor(),
 		CancelPolicy::AbortTask,
-		move |_cancel| Box::pin(work),
+		ChildStart::Future(Box::pin(work)),
 	)
 }
 
@@ -562,7 +603,7 @@ where
 		Inherited::by_child(expected),
 		Some(&supervisor),
 		CancelPolicy::AwaitCleanup,
-		move |cancel| Box::pin(work(cancel)),
+		ChildStart::Factory(Box::new(move |cancel| Box::pin(work(cancel)))),
 	)
 }
 
@@ -604,7 +645,7 @@ where
 		Inherited::by_child(expected),
 		cleanup.supervisor(),
 		CancelPolicy::AbortTask,
-		move |_cancel| Box::pin(work),
+		ChildStart::Future(Box::pin(work)),
 	)
 }
 
@@ -649,7 +690,7 @@ where
 		Inherited::default(),
 		registered,
 		(hold, None),
-		move |_cancel| Box::pin(work),
+		ChildStart::Future(Box::pin(work)),
 	))
 }
 
@@ -698,7 +739,7 @@ impl<T: 'static> TaskGroup<T> {
 		inherited: Inherited,
 		supervisor: Option<&DrainSupervisor>,
 		policy: CancelPolicy,
-		work: impl FnOnce(CancelSignal) -> ChildFuture<T> + Send + 'static,
+		work: ChildStart<T>,
 	) -> Result<usize, DrainError>
 	where
 		T: Send + 'static,
@@ -716,7 +757,7 @@ impl<T: 'static> TaskGroup<T> {
 		let future = LeaseGuardFuture {
 			future: Box::pin(
 				drain::with_active_context(active_supervisor, hold, async move {
-					let output = run_child_body(inherited, move || work(cancel_signal)).await;
+					let output = run_child_body(inherited, work, cancel_signal).await;
 					(index, output)
 				})
 				.instrument(span),
@@ -749,7 +790,7 @@ impl<T: 'static> TaskGroup<T> {
 			Inherited::by_child(None),
 			None,
 			CancelPolicy::AbortTask,
-			move |_cancel| Box::pin(work),
+			ChildStart::Future(Box::pin(work)),
 		)
 		.expect("default cleanup owner has no supervisor")
 	}
@@ -771,7 +812,7 @@ impl<T: 'static> TaskGroup<T> {
 			Inherited::by_child(Some(expected)),
 			None,
 			CancelPolicy::AbortTask,
-			move |_cancel| Box::pin(work),
+			ChildStart::Future(Box::pin(work)),
 		)
 		.expect("default cleanup owner has no supervisor")
 	}
@@ -838,7 +879,7 @@ impl<T: 'static> TaskGroup<T> {
 			Inherited::by_child(context.expected_visibility_epoch).under_lease(context.lease),
 			context.cleanup.supervisor(),
 			CancelPolicy::AbortTask,
-			move |_cancel| Box::pin(work),
+			ChildStart::Future(Box::pin(work)),
 		)
 	}
 
@@ -860,7 +901,7 @@ impl<T: 'static> TaskGroup<T> {
 			Inherited::by_child(expected),
 			Some(&supervisor),
 			CancelPolicy::AwaitCleanup,
-			move |cancel| Box::pin(work(cancel)),
+			ChildStart::Factory(Box::new(move |cancel| Box::pin(work(cancel)))),
 		)
 	}
 

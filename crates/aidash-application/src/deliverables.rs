@@ -8,5 +8,9 @@ pub use aidash_domain::deliverable::DriveVersionRef;
 
 #[async_trait]
 pub trait DeliverablePort: Send + Sync {
-	async fn published_versions(&self, task: Uuid) -> Result<Vec<DriveVersionRef>>;
+	async fn published_versions(
+		&self,
+		outside: &mut crate::OutsideTx,
+		task: Uuid,
+	) -> Result<Vec<DriveVersionRef>>;
 }

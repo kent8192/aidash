@@ -4,7 +4,9 @@ use aidash_application::authorization::catalog::review::{
 	ApprovalReview, ApprovalReviewSubmission, ReviewActivation, ReviewApproval, ReviewItem,
 	ReviewStatus,
 };
-use aidash_domain::{identity::catalog::ApprovalScope, nodes::NodeName, registry::EntityRef};
+use aidash_domain::{
+	apps::ChosenAgents, identity::catalog::ApprovalScope, nodes::NodeName, registry::EntityRef,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -19,6 +21,9 @@ pub(super) struct Input {
 	entry: EntityRef,
 	scope: Option<ApprovalScope>,
 	root_groups: Option<BTreeSet<String>>,
+	/// The Agents for the places the app leaves open, by place.
+	#[serde(default)]
+	agents: ChosenAgents,
 }
 
 fn selection(item: &ReviewItem, requested: Option<ApprovalScope>) -> Option<ApprovalScope> {
@@ -77,6 +82,11 @@ fn submission(review: &ApprovalReview, input: &Input) -> ApprovalReviewSubmissio
 				carry_over: item.carry_over,
 				restriction: item.proposed_restriction.clone(),
 				provider_warning_acknowledged: item.provider_warning.is_some(),
+				agents: if item.app.is_some() && item.reference == review.root {
+					input.agents.clone()
+				} else {
+					ChosenAgents::new()
+				},
 			});
 		}
 	}

@@ -586,7 +586,7 @@ impl DeferredPodFile {
 					None => {
 						let volume = pod_files::volume(outside, pod).await?;
 						match claims
-							.record_volume(key, &digest, pending.claim, volume)
+							.record_volume(outside, key, &digest, pending.claim, volume)
 							.await?
 						{
 							ClaimVolume::Recorded(volume) => (volume, false),
@@ -848,10 +848,6 @@ async fn dispatch(
 		}
 		"outbound_get" => scope
 			.execute(Action::Outbound, area, input, key)
-			.await?
-			.into(),
-		"skill_list" | "skill_load" | "skill_read" => scope
-			.execute(Action::Skill(name), area, input, key)
 			.await?
 			.into(),
 		"shell_poll" | "shell_cancel" | "python_poll" | "python_cancel" | "document_poll"

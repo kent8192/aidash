@@ -45,6 +45,7 @@ const CLAIM_DISCONNECTING: &str = "disconnecting";
 
 /// Service subjects, remote Runs and calls without a durable Run grant have no person owner.
 pub async fn owner_of_run(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	run: &aidash_domain::Run,
 ) -> Result<Option<Owner>> {
@@ -53,13 +54,13 @@ pub async fn owner_of_run(
 	}
 	use aidash_application::ports::authorization::ExecutionGrantRepository;
 	let grants = super::execution::Grants { store };
-	let Some(grant) = grants.grant(run.id).await? else {
+	let Some(grant) = grants.grant(outside, run.id).await? else {
 		return Ok(None);
 	};
 	let snapshot = crate::apps::identity::services::core::Authorization {
 		pool: store.pool.clone(),
 	}
-	.snapshot(&grant.tenant)
+	.snapshot(outside, &grant.tenant)
 	.await?;
 	if !super::approval_preferences::is_person(&snapshot.bundle, &grant.root_subject) {
 		return Ok(None);
@@ -297,8 +298,10 @@ impl NativeRepository {
 		let owner = owner.clone();
 		let resource = resource.to_owned();
 		let candidate = candidate.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Lock order: AuthorizationBundles (140) -> AdvisoryOauthConnection (430) ->
 				// DashboardIdentities (510) -> OauthConnections (730).
 				if authority.is_some() {
@@ -346,8 +349,10 @@ impl NativeRepository {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
 		let row = row.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Lock order: DashboardIdentities (510) -> OauthConnections (730).
 				if let Some(authority) = &authority {
 					authority.require(tx).await?;
@@ -389,8 +394,10 @@ impl NativeRepository {
 	) -> Result<()> {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Lock order: DashboardIdentities (510) -> OauthConnections (730) ->
 				// OauthConnectionRefreshClaims (735).
 				if let Some(authority) = &authority {
@@ -431,8 +438,10 @@ impl NativeRepository {
 	) -> Result<OAuthConnection> {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Lock order: DashboardIdentities (510) -> OauthConnections (730).
 				if let Some(authority) = &authority {
 					authority.require(tx).await?;
@@ -511,8 +520,10 @@ impl NativeRepository {
 	) -> Result<DynamicClient> {
 		let c = c.clone();
 		let scope = TenancyScope::tenant(&c.tenant)?;
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Lock order: AuthorizationBundles (140) -> AdvisoryOauthDynamic (440) ->
 				// DashboardIdentities (510) -> OauthDynamicClients (710).
 				if authority.is_some() {
@@ -1255,9 +1266,13 @@ fn dynamic(r: OAuthDynamicClient) -> DynamicClient {
 	}
 }
 impl OAuthAuthorization {
-	pub(crate) async fn reserve(&self, pool: &crate::database::native::Pool) -> crate::Result<()> {
+	pub(crate) async fn reserve(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		pool: &crate::database::native::Pool,
+	) -> crate::Result<()> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::OAuthAuthorization);
-		pool.atomic(&scope, async |tx| {
+		pool.atomic_with(outside, &scope, async |tx| {
 			lock(tx, "pending".into(), Ordered::PendingAuthorizations)
 				.await
 				.map_err(crate::Error::from)?;
@@ -1289,12 +1304,13 @@ impl OAuthAuthorization {
 		.await
 	}
 	pub(crate) async fn consume(
+		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 		state_hash: String,
 	) -> crate::Result<Self> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::OAuthAuthorization);
 		let (row, now) = pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				let row = crate::database::lock_order::queries::query_optional_model::<Self>(
 					tx,
 					crate::database::lock_order::LockResource::OauthAuthorizations,

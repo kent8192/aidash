@@ -108,17 +108,25 @@ class Handler(BaseHTTPRequestHandler):
                 for item in matches:
                     entry = entries[item["entry_id"]]
                     assert item["agent"] == entry["agent"] and entry["marker"] in item["text"], semantic
+            # Every Agent is deferred@1 (ADR 0250): `task_create` can be called only
+            # in a request after the one that loaded it. `human_request` is mandatory.
+            offered = {tool["function"]["name"] for tool in body.get("tools", [])}
             with LOCK:
-                previous = sum(r["kind"] == "parent" and r["task"] == task["id"] for r in STATE["requests"])
-                STATE["requests"].append({"kind": "parent" if parent else "inference", "task": task["id"], "body": body})
+                own = [r["kind"] for r in STATE["requests"] if r.get("task") == task["id"]]
+                previous = own.count("parent")
+                load = parent and previous == 0 and "capability_load" in offered and "task_create" not in offered
+                assert not load or "load" not in own, "task_create is still not offered after its load"
+                STATE["requests"].append({"kind": "load" if load else "parent" if parent else "inference", "task": task["id"], "body": body})
                 if not parent:
                     LOCK.wait_for(lambda: not STATE["hold_inference"], timeout=300)
             if parent:
-                if previous == 0:
+                if load:
+                    name, arguments = "capability_load", {"alias": "task_create"}
+                elif previous == 0:
                     name, arguments = "task_create", {"title": "Generated remote research", "description": "Find the relevant non-keyword archive marker", "requirements": {}}
                 else:
                     name, arguments = "human_request", {"kind": "INFORMATION_REQUEST", "prompt": "Wait while the foreign child completes"}
-                message = {"role": "assistant", "content": None, "tool_calls": [{"id": f"parent-{previous}", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]}
+                message = {"role": "assistant", "content": None, "tool_calls": [{"id": "load" if load else f"parent-{previous}", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]}
             else:
                 message = {"role": "assistant", "content": "Remote result: ochre falcon from the approved Home receipt."}
             self.reply(200, {"choices": [{"index": 0, "finish_reason": "tool_calls" if parent else "stop", "message": message}],

@@ -15,6 +15,33 @@ EXECUTOR = "aidash://tx-01/calm-hawk-p7r4t6yu"
 
 
 class MemoryProviderFixtureTests(unittest.TestCase):
+    def test_the_generated_parent_loads_task_create_before_it_calls_it(self):
+        with LOCK:
+            saved = {key: STATE[key] for key in ("requests", "errors", "expected")}
+            STATE.update(requests=[], errors=[], expected={"parent": {"kind": "parent"}})
+        self.addCleanup(STATE.update, saved)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        task = {"source": "task", "content": {"id": "parent", "title": "Generated origin"}}
+
+        def call(*offered):
+            client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            self.addCleanup(client.close)
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": json.dumps(task)}],
+                "tools": [{"type": "function", "function": {"name": name}} for name in offered],
+            }), {"Content-Type": "application/json"})
+            response = json.loads(client.getresponse().read())
+            self.assertIn("choices", response, STATE["errors"])
+            [requested] = response["choices"][0]["message"]["tool_calls"]
+            return requested["function"]["name"]
+
+        self.assertEqual(call("capability_load", "human_request"), "capability_load")
+        self.assertEqual(call("capability_load", "human_request", "task_create"), "task_create")
+        self.assertEqual(call("capability_load", "human_request", "task_create"), "human_request")
+
     def test_native_context_uses_the_latest_step_and_ignores_receipts_in_thread_evidence(self):
         task = {"id": "parent", "title": "Generated origin"}
         body = {"messages": [

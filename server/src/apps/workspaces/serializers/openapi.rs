@@ -24,27 +24,23 @@ use crate::{Result, config::openapi::Contracts};
 use reinhardt::rest::openapi::OpenApiSchema;
 
 pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) -> Result<()> {
-	contracts.response::<_, aidash_domain::threads::kanban::Board>(
+	contracts.json_ok::<_, Vec<aidash_domain::threads::kanban::PendingCompletionReview>>(
 		document,
-		views::management::kanban,
-		200,
-		"application/json",
+		views::management::completion_reviews,
 	)?;
+	contracts
+		.json_ok::<_, aidash_domain::threads::kanban::Board>(document, views::management::kanban)?;
 	contracts
 		.query::<_, aidash_domain::threads::kanban::Cursors>(document, views::management::kanban)?;
 	contracts.path(document, views::management::kanban, &["String"])?;
-	contracts.response::<_, aidash_domain::settlement::ReportSnapshot>(
+	contracts.json_ok::<_, aidash_domain::settlement::ReportSnapshot>(
 		document,
 		views::management::reports,
-		200,
-		"application/json",
 	)?;
 	contracts.path(document, views::management::reports, &["String"])?;
-	contracts.response::<_, super::management::ThreadVisibility>(
+	contracts.json_ok::<_, super::management::ThreadVisibility>(
 		document,
 		views::management::set_thread_visibility,
-		200,
-		"application/json",
 	)?;
 	contracts.request::<_, super::management::ThreadVisibility>(
 		document,
@@ -118,12 +114,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		contracts.response::<_, DutyEventReceipt>(document, view::node_event, 200, json)?;
 	}
 	contracts.request::<_, ScratchCreate>(document, views::scratch::create)?;
-	contracts.response::<_, ScratchView>(
-		document,
-		views::scratch::create,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, ScratchView>(document, views::scratch::create)?;
 	contracts.response::<_, ScratchSettingsError<'_>>(
 		document,
 		views::scratch::create,
@@ -131,118 +122,51 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		"application/json",
 	)?;
 	contracts.query::<_, ScratchList>(document, views::scratch::limits)?;
-	contracts.response::<_, ScratchLimits>(
-		document,
-		views::scratch::limits,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, ScratchLimits>(document, views::scratch::limits)?;
 	contracts.query::<_, ScratchList>(document, views::scratch::list)?;
-	contracts.response::<_, Vec<ScratchView>>(
-		document,
-		views::scratch::list,
-		200,
-		"application/json",
-	)?;
-	contracts.response::<_, ScratchView>(
-		document,
-		views::scratch::read,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Vec<ScratchView>>(document, views::scratch::list)?;
+	contracts.json_ok::<_, ScratchView>(document, views::scratch::read)?;
 	contracts.path(document, views::scratch::reset_system, &["Uuid"])?;
 	contracts.request::<_, super::scratch::SystemReset>(document, views::scratch::reset_system)?;
-	contracts.response::<_, SentResponse>(
-		document,
-		views::scratch::reset_system,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, SentResponse>(document, views::scratch::reset_system)?;
 	contracts.path(document, views::scratch::allocation, &["Uuid"])?;
 	contracts.query::<_, super::scratch::AllocationQuery>(document, views::scratch::allocation)?;
 	contracts
-		.response::<_, crate::apps::execution::capabilities::serializers::capacity::AllocationHealth>(
+		.json_ok::<_, crate::apps::execution::capabilities::serializers::capacity::AllocationHealth>(
 			document,
 			views::scratch::allocation,
-			200,
-			"application/json",
 		)?;
 	contracts.path(document, views::scratch::changes, &["Uuid"])?;
 	contracts.query::<_, super::scratch::ChangePage>(document, views::scratch::changes)?;
-	contracts.response::<_, super::scratch::SystemChangesPage>(
-		document,
-		views::scratch::changes,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, super::scratch::SystemChangesPage>(document, views::scratch::changes)?;
 	contracts.path(document, views::scratch::read, &["Uuid"])?;
 	contracts.path(document, views::scratch::threads, &["Uuid"])?;
 	contracts.query::<_, super::scratch::ScratchThreadsQuery>(document, views::scratch::threads)?;
-	contracts.response::<_, super::scratch::ScratchThreads>(
-		document,
-		views::scratch::threads,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, super::scratch::ScratchThreads>(document, views::scratch::threads)?;
 	contracts.path(document, views::scratch::duties, &["Uuid"])?;
 	contracts.query::<_, super::scratch::ScratchDutiesQuery>(document, views::scratch::duties)?;
-	contracts.response::<_, super::scratch::ScratchDuties>(
-		document,
-		views::scratch::duties,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, super::scratch::ScratchDuties>(document, views::scratch::duties)?;
 	use crate::apps::execution::repositories::task_pods::inspection::{LayerUsage, SystemChange};
 	contracts.path(document, views::scratch::layers, &["Uuid"])?;
-	contracts.response::<_, Vec<LayerUsage>>(
-		document,
-		views::scratch::layers,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Vec<LayerUsage>>(document, views::scratch::layers)?;
 	contracts.path(document, views::scratch::system_changes, &["Uuid", "Uuid"])?;
-	contracts.response::<_, Vec<SystemChange>>(
-		document,
-		views::scratch::system_changes,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Vec<SystemChange>>(document, views::scratch::system_changes)?;
 	contracts.path(document, views::scratch::clear_layer, &["Uuid", "Uuid"])?;
-	contracts.response::<_, SentResponse>(
-		document,
-		views::scratch::clear_layer,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, SentResponse>(document, views::scratch::clear_layer)?;
 	contracts.path(document, views::scratch::discard_layer, &["Uuid", "Uuid"])?;
-	contracts.response::<_, SentResponse>(
-		document,
-		views::scratch::discard_layer,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, SentResponse>(document, views::scratch::discard_layer)?;
 	contracts.path(
 		document,
 		views::scratch::save_layer_again,
 		&["Uuid", "Uuid"],
 	)?;
-	contracts.response::<_, SentResponse>(
-		document,
-		views::scratch::save_layer_again,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, SentResponse>(document, views::scratch::save_layer_again)?;
 	contracts
 		.request::<_, super::scratch::ScratchSettingsUpdate>(document, views::scratch::settings)?;
 	contracts.request::<_, ScratchMember>(document, views::scratch::add_member)?;
 	contracts.request::<_, ScratchMember>(document, views::scratch::remove_member)?;
 	contracts.path(document, views::scratch::settings, &["Uuid"])?;
-	contracts.response::<_, SentResponse>(
-		document,
-		views::scratch::settings,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, SentResponse>(document, views::scratch::settings)?;
 	contracts.response::<_, ScratchSettingsError<'_>>(
 		document,
 		views::scratch::settings,
@@ -250,71 +174,29 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		"application/json",
 	)?;
 	contracts.path(document, views::scratch::add_member, &["Uuid"])?;
-	contracts.response::<_, SentResponse>(
-		document,
-		views::scratch::add_member,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, SentResponse>(document, views::scratch::add_member)?;
 	contracts.path(document, views::scratch::clear_thread, &["Uuid"])?;
-	contracts.response::<_, SentResponse>(
-		document,
-		views::scratch::clear_thread,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, SentResponse>(document, views::scratch::clear_thread)?;
 	contracts.path(document, views::scratch::remove_member, &["Uuid"])?;
-	contracts.response::<_, SentResponse>(
-		document,
-		views::scratch::remove_member,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, SentResponse>(document, views::scratch::remove_member)?;
 	contracts.path(document, views::scratch::clear, &["Uuid"])?;
 	contracts.request::<_, super::scratch::ScratchClear>(document, views::scratch::clear)?;
-	contracts.response::<_, super::scratch::ScratchClearResult>(
-		document,
-		views::scratch::clear,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, super::scratch::ScratchClearResult>(document, views::scratch::clear)?;
 	contracts.path(document, views::scratch::remove, &["Uuid"])?;
 	contracts.query::<_, super::scratch::ScratchDeleteQuery>(document, views::scratch::remove)?;
-	contracts.response::<_, SentResponse>(
-		document,
-		views::scratch::remove,
-		200,
-		"application/json",
-	)?;
-	contracts.response::<_, TaskPage>(
-		document,
-		views::management::task_list,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, SentResponse>(document, views::scratch::remove)?;
+	contracts.json_ok::<_, TaskPage>(document, views::management::task_list)?;
 	contracts.query::<_, PageQuery>(document, views::management::task_list)?;
-	contracts.response::<_, aidash_domain::threads::ThreadOpened>(
+	contracts.json_ok::<_, aidash_domain::threads::ThreadOpened>(
 		document,
 		views::management::thread_create,
-		200,
-		"application/json",
 	)?;
 	use crate::apps::workspaces::repositories::goals::{Change, Detail};
 	contracts.path(document, views::management::task_goal, &["Uuid"])?;
 	contracts.path(document, views::management::task_goal_change, &["Uuid"])?;
 	contracts.request::<_, Change>(document, views::management::task_goal_change)?;
-	contracts.response::<_, Detail>(
-		document,
-		views::management::task_goal,
-		200,
-		"application/json",
-	)?;
-	contracts.response::<_, Detail>(
-		document,
-		views::management::task_goal_change,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Detail>(document, views::management::task_goal)?;
+	contracts.json_ok::<_, Detail>(document, views::management::task_goal_change)?;
 	contracts.path(
 		document,
 		views::management::task_call_acknowledge,
@@ -324,23 +206,16 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		document,
 		views::management::task_call_acknowledge,
 	)?;
-	contracts.response::<_, Detail>(
-		document,
-		views::management::task_call_acknowledge,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Detail>(document, views::management::task_call_acknowledge)?;
 	contracts.request::<_, ThreadInput>(document, views::management::thread_create)?;
 	contracts.path(document, views::management::thread_correct, &["Uuid"])?;
 	contracts.request::<_, super::management::CorrectionInput>(
 		document,
 		views::management::thread_correct,
 	)?;
-	contracts.response::<_, aidash_domain::threads::ThreadOpened>(
+	contracts.json_ok::<_, aidash_domain::threads::ThreadOpened>(
 		document,
 		views::management::thread_correct,
-		200,
-		"application/json",
 	)?;
 	for status in [400, 403, 404, 409] {
 		contracts.empty(document, views::management::thread_correct, status)?;
@@ -352,11 +227,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		views::management::save_playbook_draft,
 	)?;
 	contracts.idempotency(document, views::management::save_playbook_draft)?;
-	contracts.response::<_, crate::apps::registry::serializers::contracts::RegistryCreateResult>(
+	contracts.json_ok::<_, crate::apps::registry::serializers::contracts::RegistryCreateResult>(
 		document,
 		views::management::save_playbook_draft,
-		200,
-		"application/json",
 	)?;
 	contracts.response::<_, super::management::DraftPending>(
 		document,
@@ -380,11 +253,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		document,
 		views::management::save_topology,
 	)?;
-	contracts.response::<_, crate::apps::registry::serializers::contracts::RegistryCreateResult>(
+	contracts.json_ok::<_, crate::apps::registry::serializers::contracts::RegistryCreateResult>(
 		document,
 		views::management::save_topology,
-		200,
-		"application/json",
 	)?;
 	use super::super::repositories::{
 		topology_history::{HistoryPage, HistoryQuery},
@@ -395,31 +266,19 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		views::management::lift_send_hold,
 		&["Uuid", "i64"],
 	)?;
-	contracts.response::<_, super::management::SendHoldLifted>(
+	contracts.json_ok::<_, super::management::SendHoldLifted>(
 		document,
 		views::management::lift_send_hold,
-		200,
-		"application/json",
 	)?;
 	for status in [400, 403, 404, 409] {
 		contracts.empty(document, views::management::lift_send_hold, status)?;
 	}
 	contracts.path(document, views::management::topology_history, &["Uuid"])?;
 	contracts.query::<_, HistoryQuery>(document, views::management::topology_history)?;
-	contracts.response::<_, HistoryPage>(
-		document,
-		views::management::topology_history,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, HistoryPage>(document, views::management::topology_history)?;
 	contracts.path(document, views::management::topology_request, &["Uuid"])?;
 	contracts.request::<_, EditRequest>(document, views::management::topology_request)?;
-	contracts.response::<_, PostedRequest>(
-		document,
-		views::management::topology_request,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, PostedRequest>(document, views::management::topology_request)?;
 	contracts.request_header::<_, uuid::Uuid>(
 		document,
 		views::management::topology_request,
@@ -437,11 +296,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		document,
 		views::management::queue_limit,
 	)?;
-	contracts.response::<_, super::super::repositories::queue_limits::Applied>(
+	contracts.json_ok::<_, super::super::repositories::queue_limits::Applied>(
 		document,
 		views::management::queue_limit,
-		200,
-		"application/json",
 	)?;
 	for status in [400, 403, 404, 409, 422] {
 		contracts.empty(document, views::management::queue_limit, status)?;
@@ -451,11 +308,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		views::management::queue_resume,
 		&["Uuid", "String"],
 	)?;
-	contracts.response::<_, aidash_domain::topology::work_queue::WorkQueueSummary>(
+	contracts.json_ok::<_, aidash_domain::topology::work_queue::WorkQueueSummary>(
 		document,
 		views::management::queue_resume,
-		200,
-		"application/json",
 	)?;
 	for status in [403, 404, 409] {
 		contracts.empty(document, views::management::queue_resume, status)?;
@@ -469,11 +324,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		document,
 		views::management::queue_pilot,
 	)?;
-	contracts.response::<_, aidash_domain::topology::work_queue::WorkQueueSummary>(
+	contracts.json_ok::<_, aidash_domain::topology::work_queue::WorkQueueSummary>(
 		document,
 		views::management::queue_pilot,
-		200,
-		"application/json",
 	)?;
 	for status in [400, 403, 404, 409, 422] {
 		contracts.empty(document, views::management::queue_pilot, status)?;
@@ -483,47 +336,25 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		views::management::queue_close,
 		&["Uuid", "String"],
 	)?;
-	contracts.response::<_, aidash_domain::topology::work_queue::WorkQueueSummary>(
+	contracts.json_ok::<_, aidash_domain::topology::work_queue::WorkQueueSummary>(
 		document,
 		views::management::queue_close,
-		200,
-		"application/json",
 	)?;
 	for status in [403, 404, 409] {
 		contracts.empty(document, views::management::queue_close, status)?;
 	}
 	contracts.path(document, views::management::topology, &["Uuid"])?;
-	contracts.response::<_, CardTopology>(
-		document,
-		views::management::topology,
-		200,
-		"application/json",
-	)?;
-	contracts.response::<_, ThreadDetail>(
-		document,
-		views::management::thread_get,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, CardTopology>(document, views::management::topology)?;
+	contracts.json_ok::<_, ThreadDetail>(document, views::management::thread_get)?;
 	contracts.path(document, views::management::thread_get, &["Uuid"])?;
 	contracts.query::<_, super::management::ThreadSnapshotQuery>(
 		document,
 		views::management::thread_get,
 	)?;
-	contracts.response::<_, Thread>(
-		document,
-		views::management::thread_update,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Thread>(document, views::management::thread_update)?;
 	contracts.request::<_, TitleInput>(document, views::management::thread_update)?;
 	contracts.path(document, views::management::thread_update, &["Uuid"])?;
-	contracts.response::<_, Task>(
-		document,
-		views::management::task_create,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Task>(document, views::management::task_create)?;
 	contracts.response::<_, super::management::TaskCreateError>(
 		document,
 		views::management::task_create,
@@ -532,29 +363,15 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	)?;
 	contracts.request::<_, NewTask>(document, views::management::task_create)?;
 	contracts.path(document, views::management::task_create, &["Uuid"])?;
-	contracts.response::<_, Task>(
-		document,
-		views::management::task_abandon,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Task>(document, views::management::task_abandon)?;
 	contracts.request::<_, AbandonInput>(document, views::management::task_abandon)?;
 	contracts.path(document, views::management::task_abandon, &["Uuid"])?;
-	contracts.response::<_, ChannelMessage>(
-		document,
-		views::channels::channel_message_create,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, ChannelMessage>(document, views::channels::channel_message_create)?;
 	contracts
 		.request::<_, ChannelMessageInput>(document, views::channels::channel_message_create)?;
 	contracts.path(document, views::channels::channel_message_create, &["Uuid"])?;
-	contracts.response::<_, ChannelMessagePage>(
-		document,
-		views::channels::channel_message_history,
-		200,
-		"application/json",
-	)?;
+	contracts
+		.json_ok::<_, ChannelMessagePage>(document, views::channels::channel_message_history)?;
 	contracts
 		.query::<_, ChannelHistoryQuery>(document, views::channels::channel_message_history)?;
 	contracts.path(
@@ -562,12 +379,8 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		views::channels::channel_message_history,
 		&["Uuid"],
 	)?;
-	contracts.response::<_, ChannelAttachment>(
-		document,
-		views::channels::channel_attachment_upload,
-		200,
-		"application/json",
-	)?;
+	contracts
+		.json_ok::<_, ChannelAttachment>(document, views::channels::channel_attachment_upload)?;
 	contracts.request::<_, ChannelAttachmentFromUpload>(
 		document,
 		views::channels::channel_attachment_upload,
@@ -577,11 +390,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		views::channels::channel_attachment_upload,
 		&["Uuid"],
 	)?;
-	contracts.response::<_, ChannelAttachment>(
+	contracts.json_ok::<_, ChannelAttachment>(
 		document,
 		views::channels::channel_attachment_description,
-		200,
-		"application/json",
 	)?;
 	contracts.request::<_, ChannelAttachmentDescription>(
 		document,

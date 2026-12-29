@@ -129,7 +129,7 @@ impl RunnerTransport for Runner {
 			})
 			.collect::<Vec<_>>();
 		Ok(
-			json!({"profile":"document","operation_id":operation,"writer_frozen":false,"acknowledged":false,"result_digest":"proof","status":status,"termination_confirmed":true,
+			json!({"profile":"document","operation_id":operation,"writer_frozen":status=="completed","acknowledged":false,"result_digest":"proof","status":status,"termination_confirmed":true,
 			"error":summary["error"],
 			"stdout":STANDARD.encode(summary.to_string()),"truncated":false,"files":files}),
 		)
@@ -544,5 +544,44 @@ async fn failed_renders_report_the_deadline_or_bounded_runner_cause_and_acknowle
 			);
 		}
 		assert!(runner.calls().last().unwrap().ends_with("/ack"));
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn fold_check_stages_the_union_and_acknowledges_even_a_failed_check() {
+	for (exit_code, expected) in [
+		(0, None),
+		(
+			7,
+			Some("Fold Verification exited with 7. Diagnostic output (untrusted): mismatch"),
+		),
+	] {
+		let runner = Runner::new(json!({"exit_code":exit_code,"output":"mismatch"}), &[]);
+		let shot = OneShot {
+			transport: &runner,
+			tenant: "acme",
+		};
+		let mut bundle = FoldBundle::new("cmp a b").unwrap();
+		bundle.add("a", b"1\n").unwrap();
+		bundle.add("b", b"2").unwrap();
+		let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| bundle.verify(outside, &shot, 30).await,
+		))
+		.await
+		.unwrap();
+		assert_eq!(result.as_ref().map(|f| f.diagnostic.as_str()), expected);
+		assert_eq!(
+			runner.staged.lock().unwrap().as_slice(),
+			b"\"cmp a b\"\n[\"a\",2]\n1\n[\"b\",1]\n2"
+		);
+		let commands = runner.commands.lock().unwrap();
+		let (id, job) = commands.first_key_value().unwrap();
+		assert_eq!(job["operation"], json!({"kind":"verify_fold"}));
+		assert_eq!(job["release_on_ack"], true);
+		assert_eq!(
+			runner.calls().last(),
+			Some(&format!("POST /v2/document-jobs/{id}/ack"))
+		);
 	}
 }

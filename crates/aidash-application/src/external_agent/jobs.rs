@@ -13,6 +13,7 @@ use crate::{
 	},
 };
 use aidash_domain::ForbiddenReason;
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::{
 	RunControl, RunMetadata,
 	capabilities::operations::reconciliation::Snapshot,
@@ -375,14 +376,17 @@ pub async fn admit_direct_seat<O: Send>(
 	scope.result(&operation, 0).await
 }
 
-pub fn view(id: Uuid, state: &str, result: &Value) -> Value {
+pub fn view(id: Uuid, state: OperationState, result: &Value) -> Value {
 	let mut output = result.clone();
 	if let Some(object) = output.as_object_mut() {
 		object.remove("dispatch_pending");
-		if object.remove("login").is_some() && matches!(state, "running" | "cancelling") {
+		if object.remove("login").is_some()
+			&& matches!(state, OperationState::Running | OperationState::Cancelling)
+		{
 			object.insert("status".into(), json!(state));
 		}
-		if object.remove(replay::CHECKPOINT).is_some() && matches!(state, "running" | "cancelling")
+		if object.remove(replay::CHECKPOINT).is_some()
+			&& matches!(state, OperationState::Running | OperationState::Cancelling)
 		{
 			object.insert("status".into(), json!(state));
 		}
@@ -396,11 +400,13 @@ pub fn view(id: Uuid, state: &str, result: &Value) -> Value {
 }
 
 #[derive(Deserialize)]
-struct Observation {
+pub(super) struct Observation {
 	#[serde(default)]
 	operation_id: Option<Uuid>,
 	#[serde(rename = "status")]
 	state: State,
+	#[serde(default)]
+	dispatch_fact: Option<DispatchFact>,
 	#[serde(default)]
 	reply: Option<Reply>,
 	#[serde(default)]
@@ -409,6 +415,9 @@ struct Observation {
 	/// What became of the job's files: `collected`, `absent` or `not_collected`.
 	#[serde(default)]
 	artifacts_state: Option<String>,
+	/// What a finished job could not save: `session`, `profile`.
+	#[serde(default)]
+	write_back_failed: Vec<String>,
 	/// The exit code of the harness's process, when its end was observed.
 	#[serde(default)]
 	exit_code: Option<i64>,
@@ -435,29 +444,9 @@ struct PendingPermission {
 	locations: Vec<String>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum State {
-	AwaitingFiles,
-	Accepted,
-	Starting,
-	Dispatching,
-	Retiring,
-	Completed,
-	Cancelled,
-	Failed,
-	Uncertain,
-	Absent,
-}
-impl State {
-	fn settled(self) -> bool {
-		matches!(
-			self,
-			Self::Completed | Self::Cancelled | Self::Failed | Self::Uncertain
-		)
-	}
-}
-
+use aidash_domain::capabilities::operations::runner::{
+	DispatchFact, ExchangeOutcome, JobFact as State,
+};
 #[derive(Deserialize)]
 struct Reply {
 	status: String,
@@ -543,6 +532,9 @@ impl Reply {
 		})
 	}
 
+	fn outcome(&self) -> ExchangeOutcome {
+		ExchangeOutcome::from_reply(&self.status, self.reason.as_deref(), self.prompt_queued)
+	}
 	fn result(&self, operation: &Snapshot) -> Value {
 		let mut response = String::new();
 		let mut response_truncated = false;
@@ -567,27 +559,12 @@ impl Reply {
 				}
 			}
 		}
-		let status = match (
-			self.status.as_str(),
-			self.reason.as_deref(),
-			self.prompt_queued,
-		) {
-			("stopped", Some("cancelled"), _)
-			| ("failed", Some("cancelled_before_prompt"), false) => "cancelled",
-			("stopped", _, _) => "completed",
-			("failed", Some("authentication_required"), _) => "authentication_required",
-			("failed", Some("allowance_exhausted"), _) => "allowance_exhausted",
-			("failed", Some("rate_limited"), _) => "rate_limited",
-			("failed", Some("api_key_rejected"), _) => "api_key_rejected",
-			("failed", _, true) => "uncertain",
-			_ => "failed",
-		};
+		let status = self.outcome();
 		let mut result = json!({"status": status, "harness": operation.input["job"]["harness"], "session": self.session,
 			"external_agent": self.agent_name, "agent_version": self.agent_version, "model": self.model,
 			"stop_reason": self.reason, "response": response, "response_truncated": response_truncated,
 			"history_truncated": self.history_truncated, "prompt_queued": self.prompt_queued,
-			"effects_may_have_occurred": status == "uncertain" ||
-				matches!(status, "authentication_required" | "allowance_exhausted" | "rate_limited" | "api_key_rejected") && self.prompt_queued,
+			"effects_may_have_occurred": status.possible_effects(self.prompt_queued),
 			"exchange_id": (!self.records.is_empty()).then_some(operation.id),
 			"termination_confirmed": true, "runner_acknowledged": false});
 		result["delegation_id"] = if operation.input["delegation_id"].is_null() {
@@ -606,7 +583,7 @@ impl Reply {
 		if let Some(turn) = self.turn_observation(timeout_ms) {
 			result["turn_observation"] = json!(turn);
 		}
-		if status == "allowance_exhausted" {
+		if status == ExchangeOutcome::AllowanceExhausted {
 			result["allowance_resets_at"] = json!(
 				self.resets_at_unix
 					.and_then(|unix| chrono::DateTime::from_timestamp(unix, 0))
@@ -755,11 +732,11 @@ pub(crate) async fn reconcile(
 			};
 			let run = loaded.run;
 			let mut operation = loaded.operation;
-			let before = operation.state.clone();
-			if operation.state == "prepared" {
+			let before = operation.state;
+			if operation.state == OperationState::Prepared {
 				if cancelling {
-					settled(&mut operation, "cancelled", true);
-					persist(scope, &operation, &before).await?;
+					settled(&mut operation, OperationState::Cancelled, true);
+					persist(scope, &mut operation, before).await?;
 					return Ok(ExternalAgentPlan::Done);
 				}
 				return Ok(ExternalAgentPlan::Prepared {
@@ -775,7 +752,7 @@ pub(crate) async fn reconcile(
 					let saved = operation.result["login"].clone();
 					login.wait(scope, &mut operation, cancelling).await?;
 					if operation.result["login"] != saved {
-						persist(scope, &operation, &before).await?;
+						persist(scope, &mut operation, before).await?;
 					}
 					return Ok(ExternalAgentPlan::Done);
 				}
@@ -817,7 +794,7 @@ pub(crate) async fn reconcile(
 					Ok(Some(target)) => {
 						if key_owner.is_none() {
 							operation.result[GATEWAY_KEY_OWNER] = json!(target.owner);
-							persist(scope, &operation, &before).await?;
+							persist(scope, &mut operation, before).await?;
 						}
 						gateway_target = Some(target);
 					}
@@ -865,15 +842,15 @@ pub(crate) async fn reconcile(
 					if !state_matches(&operation, &expected, current_cancelling, false) {
 						return Ok(());
 					}
-					let before = operation.state.clone();
+					let before = operation.state;
 					operation.runner_instance = Some(runner_instance);
-					operation.state = "submitted".into();
+					operation.state = OperationState::Submitted;
 					operation.result = json!({"dispatch_pending": true});
 					if let Some(capabilities) = capabilities {
 						operation.result["runner_capabilities"] =
 							serde_json::to_value(capabilities)?;
 					}
-					persist(scope, &operation, &before).await
+					persist(scope, &mut operation, before).await
 				})
 			})
 			.await
@@ -953,7 +930,7 @@ pub(crate) async fn reconcile(
 						if !state_matches(&operation, &expected, current_cancelling, cancelling) {
 							return Ok(());
 						}
-						let before = operation.state.clone();
+						let before = operation.state;
 						if !operation.result["login"].is_null() {
 							serde_json::from_value::<login::Login>(
 								operation.result["login"].clone(),
@@ -961,9 +938,9 @@ pub(crate) async fn reconcile(
 							.abandon(&mut *scope, &mut operation)
 							.await?;
 						} else if !replay::abandoned(&mut operation) {
-							settled(&mut operation, "uncertain", false);
+							settled(&mut operation, OperationState::Uncertain, false);
 						}
-						persist(scope, &operation, &before).await
+						persist(scope, &mut operation, before).await
 					})
 				})
 				.await;
@@ -995,6 +972,7 @@ pub(crate) async fn reconcile(
 					.await;
 			}
 			let path = format!("{JOBS_PATH}/{id}");
+			let mut material_changed = false;
 			let observed = if cancelling {
 				runner
 					.request(outside, "POST", &format!("{path}/cancel"), None)
@@ -1009,19 +987,29 @@ pub(crate) async fn reconcile(
 				};
 				let mut body =
 					crate::ports::capabilities::runner::external_job(id, &expected.input);
+				// Carry the actual Tenant identity into Runner allocation billing receipts
+				// instead of reusing the hashed profile key (ADR 0278/0279).
+				body["tenant"] = json!(snapshot.tenant);
 				// Only the Runner that was asked first may run the job (#2197).
 				body["instance"] = json!(expected.runner_instance);
 				let has_gateway = gateway.is_some();
 				let op_name = expected.input["job"]["request"]["operation"]
 					.as_str()
 					.unwrap_or("prompt");
-				if let Some(capabilities) =
-					RunnerCapabilities::from_value(&expected.result["runner_capabilities"])
-				{
-					body["profile_mode"] = json!(
-						capabilities
-							.preferred_profile_mode(&expected.input["job"]["request"], has_gateway)
-					);
+				let capabilities =
+					RunnerCapabilities::from_value(&expected.result["runner_capabilities"]);
+				let harness = expected.input["job"]["harness"].as_str().unwrap_or("");
+				let chosen_mode = capabilities.as_ref().map(|capabilities| {
+					capabilities.effective_profile_mode(
+						&expected.input["job"]["request"],
+						has_gateway,
+						harness,
+					)
+				});
+				if let Some(capabilities) = &capabilities {
+					if let Some(mode) = chosen_mode {
+						body["profile_mode"] = json!(mode);
+					}
 					if capabilities.credential_generation
 						&& let Some(generation) = expected.input["credential_generation"].as_u64()
 					{
@@ -1040,14 +1028,57 @@ pub(crate) async fn reconcile(
 					body["files"] =
 						json!(materials.iter().map(|item| &item.file).collect::<Vec<_>>());
 				}
-				runner
-					.request(outside, "POST", JOBS_PATH, Some(&body))
-					.await?
+				if capabilities.as_ref().is_some_and(|cap| cap.direct_control) {
+					let prior_exchange = expected.input["continuation_of"]
+						.as_str()
+						.and_then(|s| Uuid::parse_str(s).ok());
+					match repository
+						.prepare_external_agent_direct_control(
+							outside,
+							snapshot,
+							id,
+							chosen_mode.unwrap_or(AcpProfileMode::MasterSerialized),
+							&body["job"],
+							&materials,
+							prior_exchange,
+						)
+						.await
+					{
+						Ok(Some(control)) => body["control"] = serde_json::to_value(control)?,
+						Ok(None) => {}
+						Err(error) if file_changed(&error) => material_changed = true,
+						Err(error) => return Err(error),
+					}
+				}
+				if material_changed {
+					// The admitted bytes are gone, so this job can no longer be sent. One
+					// that an earlier pass sent already has them and goes on.
+					find_or_withdraw(outside, runner, &path).await?
+				} else {
+					runner
+						.request(outside, "POST", JOBS_PATH, Some(&body))
+						.await?
+				}
 			} else {
-				runner.request(outside, "GET", &path, None).await?
+				let observed = runner.request(outside, "GET", &path, None).await?;
+				reattach_control_if_awaiting(
+					outside, repository, runner, snapshot, &path, id, observed,
+				)
+				.await?
 			};
-			let observation = verify_observation(id, observed)?;
+			let mut observation = verify_observation(id, observed)?;
+			if matches!(observation.state, State::Completed | State::Uncertain)
+				&& observation.reply.is_none()
+				&& let Some(payload) = repository
+					.direct_control_completion(outside, snapshot, id)
+					.await?
+			{
+				merge_direct_control_completion(&mut observation, payload)?;
+			}
 
+			// Keep the writer through the final persistence scope. A failed
+			// settlement must leave the next sweep free to replay the transfer.
+			let _artifact_writer;
 			let mut staging_outcome = None;
 			let mut artifacts_outcome = None;
 			let mut sign_in_allowed = false;
@@ -1084,6 +1115,15 @@ pub(crate) async fn reconcile(
 				}
 				State::Completed => {
 					if !observation.artifacts.is_empty() && !cancelling {
+						let Some(writer) = repository
+							.try_acquire_external_artifact_writer(outside, id)
+							.await?
+						else {
+							return Ok(());
+						};
+						_artifact_writer = writer;
+						// A peer may have settled after our observation but before
+						// acquisition. Reauthorize before starting at offset zero.
 						if !still_active(outside, repository, &expected).await? {
 							return Ok(());
 						}
@@ -1100,9 +1140,8 @@ pub(crate) async fn reconcile(
 						);
 					}
 					if let Some(reply) = &observation.reply {
-						let precheck = reply.result(&expected);
 						// A sign-in does not settle what a queued prompt already did.
-						if precheck["status"] == "authentication_required"
+						if reply.outcome() == ExchangeOutcome::AuthenticationRequired
 							&& !reply.prompt_queued
 							&& !claude_api_key_gateway
 							&& !cancelling
@@ -1116,18 +1155,28 @@ pub(crate) async fn reconcile(
 					}
 				}
 				State::Accepted | State::Starting | State::Dispatching | State::Retiring => {
-					if !cancelling && !observation.permissions.is_empty() {
-						answer_permissions(
-							outside,
-							repository,
-							runner,
-							snapshot,
-							&expected,
-							cancelling,
-							&path,
-							&observation.permissions,
-						)
-						.await?;
+					if !cancelling {
+						let mut pending = observation.permissions;
+						for direct in repository
+							.direct_control_pending_permissions(outside, snapshot, id)
+							.await?
+						{
+							if !pending.iter().any(|existing| existing.id == direct.id) {
+								pending.push(PendingPermission {
+									id: direct.id,
+									kind: direct.kind,
+									title: direct.title,
+									locations: direct.locations,
+								});
+							}
+						}
+						if !pending.is_empty() {
+							answer_permissions(
+								outside, repository, runner, snapshot, &expected, cancelling,
+								&path, &pending,
+							)
+							.await?;
+						}
 					}
 				}
 				State::Cancelled | State::Failed | State::Uncertain | State::Absent => {}
@@ -1144,7 +1193,7 @@ pub(crate) async fn reconcile(
 					if !state_matches(&operation, &expected, current_cancelling, cancelling) {
 						return Ok(());
 					}
-					let before = operation.state.clone();
+					let before = operation.state;
 					let key_owner = operation.result[GATEWAY_KEY_OWNER].clone();
 					let ended = observation.state.settled().then(|| {
 						[
@@ -1155,7 +1204,7 @@ pub(crate) async fn reconcile(
 					match observation.state {
 						State::AwaitingFiles => match staging_outcome.expect("staging outcome") {
 							StagingOutcome::Started => {
-								operation.state = "running".into();
+								operation.state = OperationState::Running;
 								let mut next = json!({});
 								if !operation.result["runner_capabilities"].is_null() {
 									next["runner_capabilities"] =
@@ -1163,12 +1212,11 @@ pub(crate) async fn reconcile(
 								}
 								operation.result = next;
 							}
-							StagingOutcome::FileChanged => {
-								settled(&mut operation, "failed", true);
-								operation.result["error"] = json!("FILE_CHANGED");
-								operation.result[CAUSE] = json!(MATERIAL_CHANGED);
-							}
+							StagingOutcome::FileChanged => settle_changed_material(&mut operation),
 						},
+						State::Cancelled if material_changed => {
+							settle_changed_material(&mut operation)
+						}
 						State::Completed => {
 							let reply = observation.reply.ok_or_else(|| {
 								Error::upstream(
@@ -1180,7 +1228,20 @@ pub(crate) async fn reconcile(
 							let prior_capabilities = RunnerCapabilities::from_value(
 								&operation.result["runner_capabilities"],
 							);
+							let outcome = reply.outcome();
 							let mut result = reply.result(&operation);
+							// A session that was not saved cannot be continued: without its
+							// id the next turn starts a new one.
+							let session_lost = observation
+								.write_back_failed
+								.iter()
+								.any(|what| what == "session");
+							if session_lost {
+								result["session"] = Value::Null;
+							}
+							if !observation.write_back_failed.is_empty() {
+								result["write_back_failed"] = json!(observation.write_back_failed);
+							}
 							if let Some(mode) = observation.effective_profile_mode {
 								result["effective_profile_mode"] = json!(mode);
 							}
@@ -1216,17 +1277,19 @@ pub(crate) async fn reconcile(
 								Some("disconnected" | "timed_out")
 							);
 							let recovering = !cancelling
-								&& disconnected && result["status"] == "uncertain"
+								&& disconnected && outcome
+								== ExchangeOutcome::Uncertain
 								&& replay::start(
 									&mut result,
-									reply.session.as_deref(),
+									reply.session.as_deref().filter(|_| !session_lost),
 									active_capabilities.clone(),
 								)?;
 							let claude_api_key_gateway =
 								api_key_gateway_active(&*scope, &operation);
 							// Another job may have signed in since this one started. Its
 							// failure says nothing about the current credentials.
-							let signed_in_since = if result["status"] == "authentication_required"
+							let signed_in_since = if outcome
+								== ExchangeOutcome::AuthenticationRequired
 								&& !claude_api_key_gateway
 								&& let Some(started_with) = observation
 									.credential_generation
@@ -1240,15 +1303,11 @@ pub(crate) async fn reconcile(
 							} else {
 								false
 							};
-							// A queued prompt may have had effects whatever stopped it, so the
-							// reason stays in the result and the state asks for reconciliation.
-							let unresolved = if reply.prompt_queued {
-								"uncertain"
-							} else {
-								"failed"
-							};
-							operation.state = match result["status"].as_str() {
-								Some("authentication_required") if claude_api_key_gateway => {
+							let mut signing_in = false;
+							match outcome {
+								ExchangeOutcome::AuthenticationRequired
+									if claude_api_key_gateway =>
+								{
 									// A job that was sent with a key had that key refused.
 									let missing = !reply.prompt_queued && key_owner.is_null();
 									result["status"] = json!(if missing {
@@ -1261,18 +1320,15 @@ pub(crate) async fn reconcile(
 									} else {
 										api_key_rejected(&operation)
 									});
-									unresolved
 								}
-								Some("api_key_rejected") if claude_api_key_gateway => {
+								ExchangeOutcome::ApiKeyRejected if claude_api_key_gateway => {
 									result["status"] = json!("anthropic_api_key_rejected");
 									result["message"] = json!(api_key_rejected(&operation));
-									unresolved
 								}
-								Some("authentication_required") if signed_in_since => {
+								ExchangeOutcome::AuthenticationRequired if signed_in_since => {
 									signed_in_again(&mut result, reply.prompt_queued);
-									unresolved
 								}
-								Some("authentication_required")
+								ExchangeOutcome::AuthenticationRequired
 									if !cancelling && sign_in_allowed =>
 								{
 									let harness = serde_json::from_value::<Harness>(
@@ -1303,18 +1359,17 @@ pub(crate) async fn reconcile(
 									{
 										SignInStart::Own => {
 											result["login"] = serde_json::to_value(login)?;
-											"running"
+											signing_in = true;
 										}
 										SignInStart::Renewed => {
 											signed_in_again(&mut result, reply.prompt_queued);
-											unresolved
 										}
 										SignInStart::Busy if delegated => {
 											result["login"] = serde_json::to_value(login::Login {
 												waiting: true,
 												..login
 											})?;
-											"running"
+											signing_in = true;
 										}
 										// A seat's Run waits for the hold itself. It subscribes in
 										// the commit that learns of the other sign-in, so an answer
@@ -1331,21 +1386,13 @@ pub(crate) async fn reconcile(
 											result["message"] = json!(
 												"Another task is already asking for this sign-in. Try again after it completes."
 											);
-											unresolved
 										}
 									}
 								}
-								Some(
-									"authentication_required"
-									| "allowance_exhausted"
-									| "rate_limited"
-									| "api_key_rejected",
-								) => unresolved,
-								Some("uncertain") if recovering => "running",
-								Some(status) => status,
-								None => "failed",
+								_ => {}
 							}
-							.into();
+							operation.state =
+								outcome.report(signing_in, recovering, reply.prompt_queued);
 							operation.result = result;
 						}
 						State::Cancelled if sent_without_key && !cancelling => {
@@ -1358,15 +1405,17 @@ pub(crate) async fn reconcile(
 							if observation.unknown
 								&& expected.result["dispatch_pending"] != true =>
 						{
-							settled(&mut operation, "uncertain", false);
+							settled(&mut operation, OperationState::Uncertain, false);
 						}
-						State::Cancelled => settled(&mut operation, "cancelled", true),
-						State::Failed => settled(&mut operation, "failed", true),
+						State::Cancelled => {
+							settled(&mut operation, OperationState::Cancelled, true)
+						}
+						State::Failed => settled(&mut operation, OperationState::Failed, true),
 						State::Uncertain => {
 							let prior_capabilities = RunnerCapabilities::from_value(
 								&operation.result["runner_capabilities"],
 							);
-							settled(&mut operation, "uncertain", true);
+							settled(&mut operation, OperationState::Uncertain, true);
 							let mut session = None;
 							if let Some(reply) =
 								observation.reply.filter(|reply| !reply.records.is_empty())
@@ -1410,17 +1459,20 @@ pub(crate) async fn reconcile(
 							if !cancelling
 								&& replay::start(&mut operation.result, known, prior_capabilities)?
 							{
-								operation.state = "running".into();
+								operation.state = OperationState::Running;
 								operation.result["status"] = json!("uncertain");
 							}
 						}
-						State::Absent => settled(&mut operation, "uncertain", false),
+						State::Absent => settled(&mut operation, OperationState::Uncertain, false),
 						State::Accepted
 						| State::Starting
 						| State::Dispatching
 						| State::Retiring => {
-							operation.state =
-								if cancelling { "cancelling" } else { "running" }.into();
+							operation.state = if cancelling {
+								OperationState::Cancelling
+							} else {
+								OperationState::Running
+							};
 							let mut next = json!({});
 							if !operation.result["runner_capabilities"].is_null() {
 								next["runner_capabilities"] =
@@ -1444,10 +1496,31 @@ pub(crate) async fn reconcile(
 							operation.result[name] = value;
 						}
 					}
-					persist(scope, &operation, &before).await
+					if observation.state.settled()
+						&& !matches!(
+							operation.state,
+							OperationState::Running | OperationState::Cancelling
+						) {
+						scope
+							.schedule_direct_control_cleanup(&operation, id)
+							.await?;
+					}
+					persist(scope, &mut operation, before).await
 				})
 			})
-			.await
+			.await?;
+			if observation.state.settled()
+				&& let Err(error) = repository
+					.direct_control_finish(outside, snapshot, id)
+					.await
+			{
+				tracing::warn!(
+					operation_id = %id,
+					?error,
+					"ACP direct-control cleanup deferred to durable retry queue"
+				);
+			}
+			Ok(())
 		}
 	}
 }
@@ -1511,11 +1584,17 @@ async fn answer_permissions(
 		let Some(verdict) = verdict else {
 			return Ok(());
 		};
-		let answer = match verdict {
-			PermissionVerdict::Allow => permission::Answer::AllowOnce,
-			PermissionVerdict::Reject => permission::Answer::RejectOnce,
+		let (answer, answer_str) = match verdict {
+			PermissionVerdict::Allow => (permission::Answer::AllowOnce, "allow_once"),
+			PermissionVerdict::Reject => (permission::Answer::RejectOnce, "reject_once"),
 			PermissionVerdict::Pending => continue,
 		};
+		if repository
+			.direct_control_answer_permission(outside, snapshot, expected.id, &item.id, answer_str)
+			.await?
+		{
+			continue;
+		}
 		match runner
 			.request(
 				outside,
@@ -1536,9 +1615,10 @@ async fn answer_permissions(
 
 pub(super) async fn persist(
 	scope: &mut dyn OperationReconciliationScope,
-	operation: &Snapshot,
-	previous: &str,
+	operation: &mut Snapshot,
+	previous: OperationState,
 ) -> Result<()> {
+	operation.state = previous.observed(operation.state, false)?;
 	scope.persist(operation).await?;
 	if previous != operation.state {
 		scope
@@ -1572,13 +1652,16 @@ fn instance(health: &Value) -> Result<&str> {
 }
 
 fn verify_observation(id: Uuid, value: Value) -> Result<Observation> {
-	let observed: Observation = serde_json::from_value(value).map_err(|_| {
+	let mut observed: Observation = serde_json::from_value(value).map_err(|_| {
 		Error::upstream(
 			crate::upstream::Service::Runner,
 			"read External Agent runner observation",
 			"invalid External Agent runner response",
 		)
 	})?;
+	if let Some(fact) = observed.dispatch_fact {
+		observed.state = fact.observation();
+	}
 	if !matches!(observed.state, State::Absent) && observed.operation_id != Some(id) {
 		return Err(Error::upstream(
 			crate::upstream::Service::Runner,
@@ -1589,12 +1672,82 @@ fn verify_observation(id: Uuid, value: Value) -> Result<Observation> {
 	Ok(observed)
 }
 
-fn settled(operation: &mut Snapshot, status: &str, confirmed: bool) {
-	operation.state = status.into();
+pub(super) async fn reattach_control_if_awaiting(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn OperationReconciliationRepository,
+	runner: &dyn RunnerTransport,
+	snapshot: &Snapshot,
+	path: &str,
+	job_id: Uuid,
+	observed: Value,
+) -> Result<Value> {
+	if observed["status"] == "accepted"
+		&& observed["awaiting_control"] == true
+		&& let Some(control) = repository
+			.reattach_external_agent_direct_control(outside, snapshot, job_id)
+			.await?
+	{
+		let body = serde_json::to_value(control)?;
+		return runner
+			.request(outside, "POST", &format!("{path}/control"), Some(&body))
+			.await;
+	}
+	Ok(observed)
+}
+
+pub(super) fn merge_direct_control_completion(
+	observation: &mut Observation,
+	payload: Value,
+) -> Result<()> {
+	let was_uncertain = matches!(observation.state, State::Uncertain);
+	if observation.reply.is_none() && payload["reply"].is_object() {
+		observation.reply = Some(serde_json::from_value(payload["reply"].clone()).map_err(
+			|_| {
+				Error::upstream(
+					crate::upstream::Service::Runner,
+					"read External Agent direct control completion",
+					"invalid ACP completion reply",
+				)
+			},
+		)?);
+	}
+	if observation.artifacts.is_empty() && payload["artifacts"].is_array() {
+		observation.artifacts =
+			serde_json::from_value(payload["artifacts"].clone()).unwrap_or_default();
+	}
+	if observation.artifacts_state.is_none() {
+		observation.artifacts_state = payload["artifacts_state"].as_str().map(str::to_owned);
+	}
+	if payload["write_back_failed"].is_array() {
+		observation.write_back_failed =
+			serde_json::from_value(payload["write_back_failed"].clone()).unwrap_or_default();
+	}
+	if observation.exit_code.is_none() {
+		observation.exit_code = payload["exit_code"].as_i64();
+	}
+	// A durable `/complete` commit proves the Pod finished and staged its
+	// outputs before the Runner restarted; promote `Uncertain` so callers
+	// retain committed artifacts through the `Completed` path instead of
+	// discarding them in `direct_control_finish`.
+	if was_uncertain && observation.reply.is_some() {
+		observation.state = State::Completed;
+	}
+	Ok(())
+}
+
+/// The job never ran: a file it was admitted with no longer holds the same bytes.
+fn settle_changed_material(operation: &mut Snapshot) {
+	settled(operation, OperationState::Failed, true);
+	operation.result["error"] = json!("FILE_CHANGED");
+	operation.result[CAUSE] = json!(MATERIAL_CHANGED);
+}
+
+fn settled(operation: &mut Snapshot, status: OperationState, confirmed: bool) {
+	operation.state = status;
 	operation.result = json!({"termination_confirmed": confirmed, "runner_acknowledged": !confirmed || operation.runner_instance.is_none(),
-		"effects_may_have_occurred": status == "uncertain"});
+		"effects_may_have_occurred": status == OperationState::Uncertain});
 	// The Runner proves that a cancelled or failed job never ran its prompt.
-	if status != "uncertain" {
+	if status != OperationState::Uncertain {
 		operation.result["prompt_queued"] = json!(false);
 	}
 }
@@ -1621,7 +1774,7 @@ pub(super) fn is_secret_unavailable(error: &Error) -> bool {
 }
 
 fn api_key_required(operation: &mut Snapshot) {
-	operation.state = "failed".into();
+	operation.state = OperationState::Failed;
 	operation.result = json!({
 		"status": "anthropic_api_key_required",
 		"harness": operation.input["job"]["harness"],
@@ -1660,16 +1813,11 @@ pub async fn cancel(
 	}
 	let observed = verify_observation(id, reply)?;
 	let lost = accepted && observed.unknown;
-	let status = match observed.state {
-		_ if lost => "uncertain",
-		State::Cancelled => "cancelled",
-		State::Failed => "failed",
-		_ => "uncertain",
-	};
+	let (status, termination_confirmed, executed) = observed.state.stop_receipt(lost);
 	Ok((
 		json!({"operation_id":id,"digest":digest,"status":status,
-			"termination_confirmed":!lost && observed.state.settled(),
-			"executed":lost || !matches!(observed.state, State::Cancelled | State::Failed),
+			"termination_confirmed":termination_confirmed,
+			"executed":executed,
 			"history_truncated":observed.reply.as_ref().is_some_and(|reply| reply.history_truncated)}),
 		observed.reply.map_or_else(Vec::new, |reply| reply.records),
 	))
@@ -1713,4 +1861,56 @@ fn runner_accepts_external_job() {
 	let observation: Observation = serde_json::from_str(case["wire"].as_str().unwrap()).unwrap();
 	assert!(matches!(observation.state, State::Accepted));
 	assert_eq!(observation.operation_id, Some(Uuid::from_u128(14)));
+}
+
+#[test]
+fn uncertain_observation_with_committed_completion_promotes_to_completed() {
+	let op_id = Uuid::from_u128(42);
+	let file_id = Uuid::from_u128(7);
+	let digest = "a".repeat(64);
+	let mut observation: Observation = serde_json::from_value(json!({
+		"operation_id": op_id,
+		"status": "uncertain"
+	}))
+	.unwrap();
+	let payload = json!({
+		"reply": {
+			"status": "completed",
+			"prompt_queued": true,
+			"history_truncated": false,
+			"records": []
+		},
+		"artifacts": [{
+			"id": file_id,
+			"path": "out.txt",
+			"size": 12,
+			"digest": digest
+		}],
+		"artifacts_state": "collected",
+		"exit_code": 0
+	});
+	merge_direct_control_completion(&mut observation, payload).unwrap();
+	assert!(matches!(observation.state, State::Completed));
+	assert!(observation.reply.is_some());
+	assert_eq!(observation.artifacts.len(), 1);
+	assert_eq!(observation.artifacts[0].id, file_id);
+	assert_eq!(observation.artifacts_state.as_deref(), Some("collected"));
+	assert_eq!(observation.exit_code, Some(0));
+	assert!(observation.write_back_failed.is_empty());
+
+	merge_direct_control_completion(
+		&mut observation,
+		json!({"write_back_failed": ["session", "profile"]}),
+	)
+	.unwrap();
+	assert_eq!(observation.write_back_failed, ["session", "profile"]);
+
+	// Without a committed reply, `Uncertain` must stay `Uncertain`.
+	let mut empty_obs: Observation = serde_json::from_value(json!({
+		"operation_id": op_id,
+		"status": "uncertain"
+	}))
+	.unwrap();
+	merge_direct_control_completion(&mut empty_obs, json!({})).unwrap();
+	assert!(matches!(empty_obs.state, State::Uncertain));
 }

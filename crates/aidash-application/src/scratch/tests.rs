@@ -688,3 +688,43 @@ async fn fresh_run_admission_does_not_lock_the_space() {
 	scratch_space_for_run(&mut scope, &run, now).await.unwrap();
 	assert_eq!(scope.locked_loads, 0);
 }
+
+#[tokio::test]
+async fn default_space_refuses_fold_verification_while_named_space_accepts_it() {
+	let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+	let mut scope = Memory {
+		person: "alice".into(),
+		..Default::default()
+	};
+	let mut default_space = space(now);
+	default_space.is_default = true;
+	let default_id = default_space.id;
+	scope.spaces.insert(default_id, default_space.clone());
+
+	let mut named_space = space(now);
+	named_space.is_default = false;
+	let named_id = named_space.id;
+	scope.spaces.insert(named_id, named_space.clone());
+
+	let policy = aidash_domain::scratch::FoldVerificationPolicy {
+		command: Some("pytest".into()),
+		integration_criteria: Some("Consistent totals.".into()),
+	};
+
+	let mut default_update = default_space.settings;
+	default_update.fold_verification = Some(policy.clone());
+	assert!(
+		update_settings(&mut scope, default_id, now, 0, default_update)
+			.await
+			.is_err()
+	);
+
+	let mut named_update = named_space.settings;
+	named_update.fold_verification = Some(policy);
+	named_update.completion_review = true;
+	update_settings(&mut scope, named_id, now, 0, named_update)
+		.await
+		.unwrap();
+	assert!(scope.spaces[&named_id].settings.completion_review);
+	assert!(scope.spaces[&named_id].settings.fold_verification.is_some());
+}

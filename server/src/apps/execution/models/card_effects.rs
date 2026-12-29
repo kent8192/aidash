@@ -6,7 +6,7 @@
 //! and leaves the rest to the Card Writer, which applies them one per
 //! transaction in the order the Journal emitted them.
 use chrono::{DateTime, Utc};
-use reinhardt::db::orm::Json;
+use reinhardt::db::{associations::ForeignKeyField, orm::Json};
 use reinhardt::model;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,8 +20,15 @@ pub struct CardEffect {
 	#[field(field_type = "text")]
 	pub tenant: String,
 	/// The Card whose writer applies the effect.
-	#[field]
-	pub card_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "card_effects_threads_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub card: ForeignKeyField<crate::apps::workspaces::models::Thread>,
 	/// The effect's place among those its stop emitted.
 	#[field]
 	pub position: i32,

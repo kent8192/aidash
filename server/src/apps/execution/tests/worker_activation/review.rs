@@ -1,6 +1,7 @@
 use super::upstream_fixtures;
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use reinhardt::ServerRouter as Router;
 use reinhardt::test::fixtures::server::TestServerGuard;
 use upstream_fixtures::{reply, upstream};
@@ -306,7 +307,11 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 	let (f, url, schema) = runtime.parts();
 	let app = fixture.application.clone();
 	let (_, token, root) = bootstrap(&f, &app, "http://localhost:1").await;
-	let parent = f.store.task(&TEST_FIXTURE, root).await.unwrap();
+	let parent = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, root).await
+	})
+	.await
+	.unwrap();
 	// A dependency on the parent would close a cycle through its child.
 	let (status, dependency) = request(
 		&app,
@@ -337,14 +342,14 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == task.id)
-		.expect("claim admitted the dependent Task");
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == task.id)
+	.expect("claim admitted the dependent Task");
 	{
 		let query_bind_1 = [dependency];
 		sqlx::query(
@@ -381,7 +386,11 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 			break;
 		}
 		assert!(harness.worker_once().await.unwrap(), "{waiting:?}");
-		waiting = f.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+		waiting = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run_id).await
+		})
+		.await
+		.unwrap();
 	}
 	assert!(
 		matches!(
@@ -500,9 +509,7 @@ async fn notification_claim_disposes_invalid_context_without_poisoning_healthy_w
 	std::fs::remove_file(pause).unwrap();
 	complete(&f, healthy).await;
 	tokio::time::timeout(Duration::from_secs(10), async {
-		while f
-			.store
-			.inspect_run(&TEST_FIXTURE, invalid)
+		while test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, invalid).await)
 			.await
 			.unwrap()
 			.phase != aidash_server::domain::RunPhase::Failed
@@ -512,10 +519,19 @@ async fn notification_claim_disposes_invalid_context_without_poisoning_healthy_w
 	})
 	.await
 	.unwrap();
-	let inspected = f.store.inspect_run(&TEST_FIXTURE, invalid).await.unwrap();
+	let inspected =
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, invalid).await)
+			.await
+			.unwrap();
 	assert!(inspected.state_error.is_some());
 	assert_eq!(
-		f.store.task(&TEST_FIXTURE, task).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, task)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_server::domain::TaskStatus::Failed
 	);
 	assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -527,7 +543,10 @@ async fn notification_claim_disposes_invalid_context_without_poisoning_healthy_w
 		)
 		.await > 0
 	);
-	let events = f.store.events(&TEST_FIXTURE, 0, None, 500).await.unwrap();
+	let events =
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 500).await)
+			.await
+			.unwrap();
 	assert!(
 		events
 			.iter()
@@ -635,8 +654,7 @@ async fn notification_deferral_waits_for_its_authoritative_unblock(
 	);
 	assert_eq!(calls.load(Ordering::SeqCst), 0);
 	assert!(
-		f.store
-			.inspect_run(&TEST_FIXTURE, run)
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
 			.await
 			.unwrap()
 			.lease_owner
@@ -698,15 +716,15 @@ async fn a_saved_declaration_ends_the_task_as_failed_after_cancel(
 	)
 	.await;
 	assert_eq!(status, 200, "{claimed}");
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.task_id == task)
-		.unwrap()
-		.id;
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.task_id == task)
+	.unwrap()
+	.id;
 	let pending = aidash_domain::run_state::encode(
 		&aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::FailureDelivery {
 			target: aidash_domain::FailureTarget::Failed,
@@ -720,6 +738,14 @@ async fn a_saved_declaration_ends_the_task_as_failed_after_cancel(
 	sqlx::query(&Query::update()
 		.table(a("task_executions"))
 		.value(a("control"), "CANCELLED")
+		.value_expr(
+			a("control_source"),
+			Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN 'system' ELSE control_source END"),
+		)
+		.value_expr(
+			a("control_revision"),
+			Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN control_revision + 1 ELSE control_revision END"),
+		)
 		.value(a("phase"), "WAITING")
 		.value(a("pending"), pending)
 		.value(a("causes"), json!({"terminal_cause":{"kind":"could_not","detail":reason},"current_wait":{"kind":"delivery","detail":"delivering"}}))
@@ -730,7 +756,11 @@ async fn a_saved_declaration_ends_the_task_as_failed_after_cancel(
 		federation: f.clone(),
 	};
 	harness.worker_once().await.unwrap();
-	let ended = f.store.task(&TEST_FIXTURE, task).await.unwrap();
+	let ended = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(ended.status, aidash_domain::TaskStatus::Failed);
 	assert_eq!(
 		ended.outcome,
@@ -774,15 +804,15 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 	)
 	.await;
 	assert_eq!(status, 200, "{claimed}");
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.task_id == task)
-		.unwrap()
-		.id;
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.task_id == task)
+	.unwrap()
+	.id;
 	sqlx::query(
 		&Query::update()
 			.table(a("task_executions"))
@@ -801,8 +831,7 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 			.is_none()
 	);
 	assert!(
-		f.store
-			.inspect_run(&TEST_FIXTURE, run)
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
 			.await
 			.unwrap()
 			.state
@@ -835,20 +864,21 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 	};
 	harness.worker_once().await.unwrap();
 	assert_eq!(
-		f.store
-			.inspect_run(&TEST_FIXTURE, run)
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
 			.await
 			.unwrap()
 			.control,
 		aidash_server::domain::RunControl::Paused
 	);
 	assert!(
-		!f.store
-			.task(&TEST_FIXTURE, task)
-			.await
-			.unwrap()
-			.status
-			.is_terminal()
+		!aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, task)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.is_terminal()
 	);
 	// Its context is damaged, so only its Agent is checked, and that is withdrawn: resume says
 	// so and does not wake it (#769).
@@ -866,8 +896,7 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 		"{refused}"
 	);
 	assert_eq!(
-		f.store
-			.inspect_run(&TEST_FIXTURE, run)
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
 			.await
 			.unwrap()
 			.control,
@@ -902,18 +931,31 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 	)
 	.await;
 	assert_eq!(status, 200, "{resumed}");
-	let inspected =
-		serde_json::to_value(f.store.inspect_run(&TEST_FIXTURE, run).await.unwrap()).unwrap();
+	let inspected = serde_json::to_value(
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
+			.await
+			.unwrap(),
+	)
+	.unwrap();
 	assert_eq!(inspected["state"]["data"]["reason"], "failure_delivery");
 	assert!(inspected["context"].is_null());
 	assert!(inspected["state_error"].is_string());
 	harness.worker_once().await.unwrap();
 	assert_eq!(
-		f.store.inspect_run(&TEST_FIXTURE, run).await.unwrap().phase,
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
+			.await
+			.unwrap()
+			.phase,
 		aidash_server::domain::RunPhase::Failed
 	);
 	assert_eq!(
-		f.store.task(&TEST_FIXTURE, task).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, task)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_server::domain::TaskStatus::Failed
 	);
 	assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -976,10 +1018,12 @@ async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_
 			"remove_default": ["file_search", "file_read"]
 		}
 	});
-	f.registry
-		.register(&tenant, serde_json::from_value(ordinary_entry).unwrap())
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&tenant,
+		serde_json::from_value(ordinary_entry).unwrap(),
+	)
+	.await;
 	let set_catalog_approval = async |agent_id: &str, rev: i64, approved: bool| {
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			aidash_server::authorization::Authorization {
@@ -1014,15 +1058,15 @@ async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_
 	)
 	.await;
 	assert_eq!(status, 200, "{claimed}");
-	let failed_run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.task_id == failed_task)
-		.unwrap()
-		.id;
+	let failed_run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.task_id == failed_task)
+	.unwrap()
+	.id;
 	let reason = "saved failure awaiting Home";
 	let initial_pending = aidash_domain::run_state::encode(
 		&aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::FailureDelivery {
@@ -1037,6 +1081,14 @@ async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_
 		&Query::update()
 			.table(a("task_executions"))
 			.value(a("control"), "CANCELLED")
+			.value_expr(
+				a("control_source"),
+				Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN 'system' ELSE control_source END"),
+			)
+			.value_expr(
+				a("control_revision"),
+				Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN control_revision + 1 ELSE control_revision END"),
+			)
 			.value(a("phase"), "WAITING")
 			.value(a("pending"), initial_pending)
 			.value(
@@ -1090,11 +1142,13 @@ async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_
 	//    persists Failed target + delivery error + future wake_at, and releases its lease.
 	let before_first = chrono::Utc::now();
 	assert!(harness.worker_once().await.unwrap());
-	let after_refusal = f
-		.store
-		.inspect_run(&TEST_FIXTURE, failed_run)
-		.await
-		.unwrap();
+	let after_refusal = aidash_server::database::test_root(async |outside| {
+		f.store
+			.inspect_run(outside, &TEST_FIXTURE, failed_run)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		after_refusal.phase,
 		aidash_server::domain::RunPhase::Waiting
@@ -1137,12 +1191,14 @@ async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_
 			.abs() < 5
 	);
 	assert!(
-		!f.store
-			.task(&TEST_FIXTURE, failed_task)
-			.await
-			.unwrap()
-			.status
-			.is_terminal()
+		!aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, failed_task)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.is_terminal()
 	);
 	let refusal_revision = after_refusal.revision;
 
@@ -1150,30 +1206,35 @@ async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_
 	//    it claims and executes the ordinary Ready Run instead.
 	for _ in 0..4 {
 		harness.worker_once().await.unwrap();
-		if f.store
-			.task(&TEST_FIXTURE, ordinary_task)
-			.await
-			.unwrap()
-			.status == aidash_domain::TaskStatus::Completed
+		if aidash_server::database::test_root(async |outside| {
+			f.store.task(outside, &TEST_FIXTURE, ordinary_task).await
+		})
+		.await
+		.unwrap()
+		.status == aidash_domain::TaskStatus::Completed
 		{
 			break;
 		}
 	}
 	assert_eq!(
-		f.store
-			.task(&TEST_FIXTURE, ordinary_task)
-			.await
-			.unwrap()
-			.status,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, ordinary_task)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_domain::TaskStatus::Completed
 	);
 	assert!(calls.load(Ordering::SeqCst) >= 1);
 	assert_eq!(
-		f.store
-			.inspect_run(&TEST_FIXTURE, failed_run)
-			.await
-			.unwrap()
-			.revision,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.inspect_run(outside, &TEST_FIXTURE, failed_run)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		refusal_revision,
 		"backed-off stopped delivery must not spin while ordinary work runs"
 	);
@@ -1201,19 +1262,23 @@ async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_
 	.unwrap();
 	assert!(harness.worker_once().await.unwrap());
 	assert_eq!(
-		f.store
-			.inspect_run(&TEST_FIXTURE, failed_run)
-			.await
-			.unwrap()
-			.phase,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.inspect_run(outside, &TEST_FIXTURE, failed_run)
+			.await)
+		.await
+		.unwrap()
+		.phase,
 		aidash_server::domain::RunPhase::Failed
 	);
 	assert_eq!(
-		f.store
-			.task(&TEST_FIXTURE, failed_task)
-			.await
-			.unwrap()
-			.status,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, failed_task)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_domain::TaskStatus::Failed
 	);
 
@@ -1242,15 +1307,15 @@ async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_
 	)
 	.await;
 	assert_eq!(status, 200, "{cancel_claim}");
-	let cancel_run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.task_id == cancel_task)
-		.unwrap()
-		.id;
+	let cancel_run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.task_id == cancel_task)
+	.unwrap()
+	.id;
 	let cancel_pending = aidash_domain::run_state::encode(
 		&aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::FailureDelivery {
 			target: aidash_domain::FailureTarget::Cancelled,
@@ -1264,6 +1329,14 @@ async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_
 		&Query::update()
 			.table(a("task_executions"))
 			.value(a("control"), "CANCELLED")
+			.value_expr(
+				a("control_source"),
+				Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN 'system' ELSE control_source END"),
+			)
+			.value_expr(
+				a("control_revision"),
+				Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN control_revision + 1 ELSE control_revision END"),
+			)
 			.value(a("phase"), "WAITING")
 			.value(a("pending"), cancel_pending)
 			.and_where(Expr::col(a("id")).eq(Expr::value(cancel_run)))
@@ -1275,11 +1348,13 @@ async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_
 	set_catalog_approval("research", 3, false).await;
 	assert!(harness.worker_once().await.unwrap());
 	assert_eq!(
-		f.store
-			.inspect_run(&TEST_FIXTURE, cancel_run)
-			.await
-			.unwrap()
-			.phase,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.inspect_run(outside, &TEST_FIXTURE, cancel_run)
+			.await)
+		.await
+		.unwrap()
+		.phase,
 		aidash_server::domain::RunPhase::Cancelled
 	);
 

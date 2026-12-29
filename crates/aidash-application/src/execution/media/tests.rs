@@ -66,6 +66,7 @@ fn model() -> ModelConfig {
 		cache_mode: None,
 
 		reasoning_passback: None,
+		model_family: None,
 	}
 }
 
@@ -75,13 +76,18 @@ fn attachment_selection_checks_modality_routes_and_wav_fallback(mut model: Model
 	model.media_routes = vec![routes(vec!["wav".into()])];
 	assert!(thread_attachment_wav(&model, "audio/mpeg").unwrap());
 	model.media_routes[0].expires_at = Utc::now() - Duration::seconds(1);
-	assert!(
-		matches!(thread_attachment_wav(&model, "audio/mpeg"), Err(Error::Invalid(message)) if message.contains("audio/mpeg") && message.contains("current route"))
+	assert_eq!(
+		thread_attachment_wav(&model, "audio/mpeg"),
+		Err(PodFault::AttachmentNotModelInput {
+			media_type: "audio/mpeg".into()
+		})
 	);
 	model.modalities = vec!["text".into()];
-	let error = thread_attachment_wav(&model, "audio/ogg").unwrap_err();
-	assert!(
-		matches!(error, Error::Invalid(message) if message == "this model cannot read audio/ogg through any current route")
+	assert_eq!(
+		thread_attachment_wav(&model, "audio/ogg"),
+		Err(PodFault::AttachmentNotModelInput {
+			media_type: "audio/ogg".into()
+		})
 	);
 }
 
@@ -560,7 +566,10 @@ async fn a_legacy_subnode_selection_does_not_open_any_file(mut file_scope: FileS
 
 #[async_trait]
 impl SelectedMediaScope for FileScope {
-	async fn current_files(&mut self) -> Result<Vec<SelectedFile>> {
+	async fn current_files(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Vec<SelectedFile>> {
 		self.calls.push(("snapshot", Uuid::nil()));
 		if self.denied {
 			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
@@ -579,6 +588,7 @@ impl SelectedMediaScope for FileScope {
 	}
 	async fn reference_document_readable(
 		&mut self,
+		_outside: &mut crate::OutsideTx,
 		source: &aidash_domain::media::ReferenceDocumentSource,
 		digest: &str,
 	) -> Result<bool> {
@@ -595,6 +605,7 @@ impl SelectedMediaScope for FileScope {
 	}
 	async fn thread_attachment(
 		&mut self,
+		_outside: &mut crate::OutsideTx,
 		selection: &aidash_domain::media::ThreadAttachmentSelection,
 	) -> Result<Option<(String, String, Vec<u8>)>> {
 		self.calls

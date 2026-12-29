@@ -41,7 +41,14 @@ pub async fn administered(
 	Path(tenant): Path<String>,
 	Query(query): Query<ProfilePageQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.administered(actor, tenant, query.after).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.administered(outside, actor, tenant, query.after)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[put(
@@ -55,5 +62,8 @@ pub async fn put(
 	Path((tenant, id)): Path<(String, String)>,
 	Json(input): Json<ProfileInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.put(actor, (tenant, id), input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.put(outside, actor, (tenant, id), input).await)
+	}))
+	.await
 }

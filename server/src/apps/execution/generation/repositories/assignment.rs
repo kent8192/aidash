@@ -8,6 +8,7 @@ use crate::{
 use aidash_application::ports::generation::assignment::{
 	Creation, GenerationAssignmentScope, GenerationAssignments, GenerationCreationScope,
 };
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::{
 	Task,
 	approval_rules::Settings,
@@ -148,7 +149,7 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 			let query_bind_10 = &definition.id;
 			let query_bind_11 = &definition.version;
 			let query_bind_12 = json!(definition);
-			let query_bind_13 = status;
+			let query_bind_13 = status.as_str();
 			let query_bind_14 = reason;
 			let query_bind_15 = depth;
 			let query_bind_17 = creation.lifetime_seconds;
@@ -324,7 +325,7 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 	async fn history(
 		&mut self,
 		id: Uuid,
-		status: &str,
+		status: GenerationStatus,
 		reason: &str,
 	) -> aidash_application::Result<()> {
 		super::lifecycle::record_history(

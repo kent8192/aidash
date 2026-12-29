@@ -238,9 +238,7 @@ pub async fn resolve_with_model(
 	let mut memory_provider = false;
 	for Pending { normalized, .. } in &pending {
 		let kind = normalized.binding.kind;
-		if kind != BindingKind::Memory
-			&& !(remote && !config.exposure_policy().is_deferred() && kind == BindingKind::Source)
-		{
+		if kind != BindingKind::Memory {
 			continue;
 		}
 		let target = &normalized.binding.target;
@@ -278,13 +276,6 @@ pub async fn resolve_with_model(
 				.is_some_and(|source| source.requires_skill_support());
 		}
 	}
-	let remote_without_mounted_skills = remote
-		&& !source_skill_support
-		&& !pending.iter().any(|item| {
-			let binding = &item.normalized.binding;
-			binding.kind == BindingKind::Skill
-				&& builtin_skills::contains(&binding.target.id, &binding.target.version)
-		});
 	if !memory_provider && !conductor {
 		pending.push(Pending {
 			normalized: aidash_domain::registry::bindings::memory_defaults::binding(
@@ -377,7 +368,6 @@ pub async fn resolve_with_model(
 				.members
 				.into_iter()
 				.filter(|r| members.is_empty() || members.contains(&r.id))
-				.map(|r| current_skill_tool(&agent.registry_deployment, r))
 			{
 				let definition = catalog.definition(&member).await?;
 				let member_kind = match definition.kind.as_str() {
@@ -432,17 +422,11 @@ pub async fn resolve_with_model(
 					"Only the Tenant Configurator may bind setting_request.".into(),
 				));
 			}
-			config.exposure_policy().admit_tool(&descriptor)?;
-			let mut contract = providers.contract(&descriptor, &target)?;
+			config.exposure_policy()?.admit_tool(&descriptor)?;
+			let contract = providers.contract(&descriptor, &target)?;
 			if optional && remote && contract.reach == aidash_domain::tool::ToolReach::Never {
 				definitions.remove(&target);
 				continue;
-			}
-			if remote_without_mounted_skills
-				&& origin == BindingOrigin::Default
-				&& let Some(previous) = contract.legacy_skill_reach()
-			{
-				contract = previous;
 			}
 			validate_restrictions(&descriptor.operation, &effective_narrow)?;
 			effective_narrow = descriptor.narrow.intersect(&effective_narrow)?;
@@ -657,17 +641,25 @@ pub async fn resolve_with_model(
 		resolved.insert(target, binding);
 	}
 	if source_skill_support {
-		let support: Vec<&str> = if config.exposure_policy().is_deferred() {
-			EXPOSURE_TOOLS
-				.iter()
-				.copied()
-				.chain([SKILL_ASSET_READ])
-				.collect()
-		} else {
-			SKILL_TOOLS.to_vec()
-		};
-		for operation in support {
-			let identity = QualifiedRef::builtin(&agent.registry_deployment, operation);
+		for operation in EXPOSURE_TOOLS.iter().copied().chain([SKILL_ASSET_READ]) {
+			let latest = QualifiedRef::builtin(&agent.registry_deployment, operation);
+			let historical: &[&str] = match operation {
+				"capability_describe" | "capability_load" => &["1.1.0", "1.0.0"],
+				"capability_search" | "skill_asset_read" => &["1.0.0"],
+				_ => &[],
+			};
+			let identity = if resolved.contains_key(&latest) {
+				latest
+			} else {
+				historical
+					.iter()
+					.map(|version| QualifiedRef {
+						version: (*version).into(),
+						..latest.clone()
+					})
+					.find(|candidate| resolved.contains_key(candidate))
+					.unwrap_or(latest)
+			};
 			let support = resolved.get_mut(&identity).ok_or_else(|| {
 				Error::Invalid("native Skills require all Skill support tools".into())
 			})?;
@@ -687,14 +679,12 @@ pub async fn resolve_with_model(
 		}
 	}
 	if config.instructions.trim().is_empty()
-		&& !source_skill_support
-		&& !config
-			.bindings
-			.iter()
-			.any(|binding| binding.kind == BindingKind::Skill)
-	{
+		&& !config.bindings.iter().any(|binding| {
+			binding.kind == BindingKind::Skill
+				&& binding.exposure == Some(aidash_domain::exposure::BindingExposure::Eager)
+		}) {
 		return Err(Error::Invalid(
-			"Agent requires instructions or a bound Skill context".into(),
+			"Agent requires instructions or an eager Skill context".into(),
 		));
 	}
 	let mut queue = definitions

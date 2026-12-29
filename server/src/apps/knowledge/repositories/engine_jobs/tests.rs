@@ -2,7 +2,10 @@ use super::{
 	CHANGED_DURING_CALL, DUTY_AUTHORITY_UNAVAILABLE, ERROR_DETAIL_BYTES, error_detail,
 	settle_while_claimed, settled,
 };
-use crate::{Error, semantic::remote::Failure};
+use crate::{
+	Error, apps::knowledge::services::memory_learning::dreaming::ALLOWANCE_EXHAUSTED,
+	semantic::remote::Failure,
+};
 use rstest::rstest;
 
 #[rstest]
@@ -13,6 +16,7 @@ use rstest::rstest;
 #[case::durable_budget(Err(Error::RemoteSemantic(Failure::DurableMemoryBudget)), false, ("failed", Some("invalid_or_exhausted_work"), true))]
 #[case::complete(Ok(()), false, ("complete", None, true))]
 #[case::budget_at_hard_limit(Err(Error::BudgetExhausted { stop: true, message: "Budget".into() }), true, ("pending", Some("budget_exhausted"), false))]
+#[case::daily_allowance(Err(Error::BudgetExhausted { stop: false, message: ALLOWANCE_EXHAUSTED.into() }), true, ("pending", Some("allowance_exhausted"), false))]
 // ADR 0224: a source that moved during the provider call is retried, not
 // blocked; the next attempt replays the recorded answer. On the last
 // attempt it blocks, as a change found before the call does.
@@ -27,7 +31,7 @@ fn a_live_model_attempt_waits_without_consuming_a_job_attempt(
 	// Act
 	let actual = settled(&outcome, last);
 	// Assert
-	assert_eq!(actual, expected);
+	assert_eq!((actual.0.as_str(), actual.1, actual.2), expected);
 }
 
 /// The Run can move while Closing Extraction's model answers: its publication

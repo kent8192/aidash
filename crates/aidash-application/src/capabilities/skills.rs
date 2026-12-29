@@ -2,7 +2,7 @@
 use crate::{
 	Error, Result,
 	capabilities::files::stored::{self, Attempt},
-	ports::capabilities::skills::{SkillHeadroom, SkillScope},
+	ports::capabilities::skills::SkillScope,
 };
 use aidash_domain::tool::KnowledgeRefusal;
 use aidash_domain::{
@@ -12,53 +12,19 @@ use aidash_domain::{
 		faults::PodFault,
 		operations::{FileScope, MountedFile as FileEntry},
 		sessions::Area,
-		skills::{
-			Pinned, PinnedSkillLoad, PublicSkillFileEntry, PublicSkillFileMetadata,
-			PublicSkillMetadata, SkillCorrection, SkillFileProvenance, SkillList, SkillListOutcome,
-			SkillLoadCall, SkillLoadOutcome, SkillMetadata, SkillRead, SkillReadOutcome,
-			content_digest, validate,
-		},
+		skills::{Pinned, SkillMetadata, content_digest, validate},
 	},
 	exposure::{DirectSkill, SkillOriginKind},
 	registry::{AgentConfig, SkillFile, bindings::SKILL_ASSET_READ},
 };
 use base64::Engine;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 /// The instruction body of a direct Skill, distinct from its packaged assets.
 const SKILL_BODY: &str = "SKILL.md";
 pub fn escaped_instruction_len(text: &str) -> Result<usize> {
 	Ok(serde_json::to_string(text)?.len().saturating_sub(2))
-}
-pub fn pinned_context_reserve(pinned: &[Pinned]) -> Result<usize> {
-	let mut reserve =
-		escaped_instruction_len("\nPinned Skills (select by UUID and origin; use skill_load):\n")?;
-	for skill in pinned {
-		reserve = reserve
-			.saturating_add(escaped_instruction_len(&serde_json::to_string(
-				&skill.metadata,
-			)?)?)
-			.saturating_add(escaped_instruction_len("\n")?);
-		if skill.loaded {
-			let file = skill
-				.files
-				.iter()
-				.find(|file| file.path == "SKILL.md")
-				.ok_or_else(|| Error::Internal("pinned Skill holds no SKILL.md".into()))?;
-			// Older pinned records lack the exact length. Six escaped JSON bytes
-			// per source byte safely bounds all valid UTF-8 instruction text.
-			let instruction_len = skill.instruction_json_len.unwrap_or_else(|| {
-				usize::try_from(file.size)
-					.unwrap_or(usize::MAX)
-					.saturating_mul(6)
-			});
-			reserve = reserve
-				.saturating_add(instruction_len)
-				.saturating_add(escaped_instruction_len("\n")?);
-		}
-	}
-	Ok(reserve)
 }
 pub async fn pin(
 	scope: &mut dyn SkillScope,
@@ -167,174 +133,13 @@ pub async fn pin(
 		pinned.push(Pinned {
 			metadata,
 			files,
-			loaded: false,
+
 			instruction_json_len,
 		});
 	}
 	scope.insert_skills(run, area.id, json!(pinned)).await?;
 	Ok(())
 }
-/// The resident name of a release Skill before the Agent loads its body.
-pub fn release_summary(entry: &aidash_domain::registry::Entry) -> String {
-	format!(
-		"{} — use skill_list and skill_load to read the instructions.",
-		entry
-			.name
-			.get("en")
-			.map(String::as_str)
-			.unwrap_or(&entry.id),
-	)
-}
-
-pub fn list_page(skills: &[PublicSkillMetadata], input: Value) -> Result<SkillListOutcome> {
-	let request: SkillList =
-		serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
-	let requested = request.limit.unwrap_or(16);
-	let start = request.cursor.unwrap_or(0);
-	let limit = requested.min(16);
-	if start > skills.len() || limit == 0 {
-		return Err(Error::ToolRefused(
-			KnowledgeRefusal::SkillPageInvalid.boxed(),
-		));
-	}
-	let end = (start + limit).min(skills.len());
-	Ok(SkillListOutcome {
-		skills: skills[start..end].to_vec(),
-		next_cursor: (end < skills.len()).then_some(end),
-		truncated: end < skills.len(),
-		input_correction: SkillCorrection::clamped("limit", requested, limit),
-	})
-}
-
-pub async fn invoke(
-	scope: &mut dyn SkillScope,
-	run: &RunMetadata,
-	name: &str,
-	input: Value,
-) -> Result<Attempt<Value>> {
-	let record = scope.skill_record(run.id).await;
-	if name == "skill_list" {
-		let pinned: Vec<Pinned> = match record {
-			Ok(record) => serde_json::from_value(record.data)?,
-			// Registry Skills contribute to instructions without a mounted Skill record.
-			Err(error @ Error::NotFound(_)) => {
-				let config = AgentConfig::from_snapshot(scope.binding_snapshot()?)?;
-				if config.core_capabilities.skills {
-					return Err(error);
-				}
-				Vec::new()
-			}
-			Err(error) => return Err(error),
-		};
-		let skills: Vec<_> = pinned
-			.iter()
-			.map(|skill| PublicSkillMetadata::from(&skill.metadata))
-			.collect();
-		return Ok(json!(list_page(&skills, input)?).into());
-	}
-	let mut record = record?;
-	let mut pinned: Vec<Pinned> = serde_json::from_value(record.data.clone())?;
-	let (id, digest, path, offset, limit) = if name == "skill_load" {
-		let p: SkillLoadCall =
-			serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
-		(
-			p.skill_id,
-			p.expected_digest,
-			"SKILL.md".to_owned(),
-			0,
-			65536,
-		)
-	} else {
-		let p: SkillRead =
-			serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
-		(
-			p.skill_id,
-			p.digest,
-			p.path,
-			p.offset.unwrap_or(0),
-			p.max_chars.unwrap_or(scope.limits()?.read_bytes),
-		)
-	};
-	let skill = pinned
-		.iter_mut()
-		.find(|p| p.metadata.skill_id == id)
-		.ok_or_else(|| Error::NotFound("skill unavailable".into()))?;
-	if digest.is_some_and(|digest| digest != skill.metadata.digest) {
-		return Err(Error::ToolRefused(
-			KnowledgeRefusal::SkillContentChanged.boxed(),
-		));
-	}
-	aidash_domain::registry::rules::validate_path(&path)?;
-	let file = skill
-		.files
-		.iter()
-		.find(|f| f.path == path)
-		.ok_or_else(|| Error::NotFound("skill file unavailable".into()))?;
-	let bytes = match one(scope, file)? {
-		Attempt::Done(bytes) => bytes,
-		Attempt::Read(query) => return Ok(Attempt::Read(query)),
-	};
-	let Ok(text) = std::str::from_utf8(&bytes) else {
-		return Ok(json!(SkillReadOutcome::PinnedBinary {
-			skill: (&skill.metadata).into(),
-			encoding: "binary".into(),
-			truncated: false,
-			metadata: PublicSkillFileMetadata {
-				file_id: file.file_id,
-				path: file.path.clone(),
-				size: file.size,
-				media_type: file.media_type.clone(),
-				scope: file.scope,
-				provenance: SkillFileProvenance {
-					kind: "skill".into(),
-					skill_id: id,
-					origin: skill.metadata.origin.clone(),
-					encoding: file.provenance["encoding"].as_str().map(str::to_owned)
-				}
-			}
-		})
-		.into());
-	};
-	let maximum = if name == "skill_load" {
-		65536
-	} else {
-		scope.limits()?.read_bytes
-	};
-	// A clear-intent offset past the end is clamped like a file read, not refused.
-	let requested = offset;
-	let offset = offset.min(text.chars().count());
-	let (content, next) = text_chunk(text, offset, limit, maximum)?;
-	let metadata = PublicSkillMetadata::from(&skill.metadata);
-	if name != "skill_load" {
-		return Ok(json!(SkillReadOutcome::Text {
-			skill: metadata,
-			path,
-			content: content.into(),
-			next_offset: next,
-			truncated: next.is_some(),
-			files: (),
-			release: None,
-			input_correction: SkillCorrection::clamped("offset", requested, offset)
-		})
-		.into());
-	}
-	let result = SkillLoadOutcome::Pinned(PinnedSkillLoad {
-		skill: metadata,
-		path,
-		content: content.into(),
-		next_offset: next,
-		truncated: next.is_some(),
-		files: skill.files.iter().map(PublicSkillFileEntry::from).collect(),
-	});
-	// Under `deferred@1` all load state lives in the Run's Exposure set.
-	if !deferred(scope)? {
-		skill.loaded = true;
-		record.data = json!(pinned);
-		scope.update_skills(&mut record).await?;
-	}
-	Ok(json!(result).into())
-}
-
 /// Scalar-value cursors are independent of the encoded-byte resource cap.
 pub fn text_chunk(
 	text: &str,
@@ -369,14 +174,6 @@ pub fn text_chunk(
 	let next = offset + count;
 	Ok((&text[start..end], (next < total).then_some(next)))
 }
-/// One authorized pinned Skill's metadata and currently loaded instructions.
-#[derive(Debug, Clone)]
-pub struct ContextItem {
-	pub metadata: SkillMetadata,
-	/// Exact legacy contribution, including its trailing newline(s).
-	pub text: String,
-}
-
 fn context_sources(
 	scope: &dyn SkillScope,
 ) -> Result<Vec<aidash_domain::registry::bindings::sources::NativeContext>> {
@@ -457,75 +254,6 @@ fn on_demand_body_asset(
 	})
 }
 
-pub async fn context(scope: &mut dyn SkillScope, run: &RunMetadata) -> Result<Attempt<String>> {
-	let items = match context_items(scope, run).await? {
-		Attempt::Done(items) => items,
-		Attempt::Read(query) => return Ok(Attempt::Read(query)),
-	};
-	let mut text = String::from("\nPinned Skills (select by UUID and origin; use skill_load):\n");
-	for item in items {
-		text.push_str(&item.text);
-	}
-	Ok(Attempt::Done(text))
-}
-
-/// Preserve source identity while using the same authority and reads as `context`.
-pub async fn context_items(
-	scope: &mut dyn SkillScope,
-	run: &RunMetadata,
-) -> Result<Attempt<Vec<ContextItem>>> {
-	let sources = context_sources(scope)?;
-	scope.context_authority(run).await?;
-	// Deferred Skill selection still takes a digest (#1856).
-	let (support, digests) = if deferred(scope)? {
-		(SKILL_ASSET_READ, true)
-	} else {
-		("skill_list", false)
-	};
-	let resource = scope.resource(
-		"tool",
-		&scope
-			.binding_snapshot()?
-			.operation(support)?
-			.identity
-			.resource_id(),
-		json!({}),
-	);
-	scope.require(&resource, "tool.invoke").await?;
-	let record = scope.skill_record(run.id).await?;
-	let pinned: Vec<Pinned> = serde_json::from_value(record.data)?;
-	let pinned = pinned
-		.into_iter()
-		.filter(|skill| automatic_skill(&sources, &skill.metadata))
-		.collect::<Vec<_>>();
-	let bodies = pinned
-		.iter()
-		.filter(|skill| skill.loaded)
-		.map(|skill| body(skill).cloned())
-		.collect::<Result<Vec<_>>>()?;
-	let bodies = match stored::whole(scope, bodies)? {
-		Attempt::Done(bodies) => bodies,
-		Attempt::Read(query) => return Ok(Attempt::Read(query)),
-	};
-	let mut items = Vec::with_capacity(pinned.len());
-	for skill in pinned {
-		let mut text = if digests {
-			serde_json::to_string(&skill.metadata)?
-		} else {
-			serde_json::to_string(&json!(PublicSkillMetadata::from(&skill.metadata)))?
-		};
-		text.push('\n');
-		if skill.loaded {
-			text.push_str(instructions(&bodies, &skill)?);
-			text.push('\n');
-		}
-		items.push(ContextItem {
-			metadata: skill.metadata,
-			text,
-		});
-	}
-	Ok(Attempt::Done(items))
-}
 pub async fn mounted(scope: &mut dyn SkillScope, run: Uuid) -> Result<Vec<FileEntry>> {
 	let record = match scope.skill_record(run).await {
 		Ok(r) => r,
@@ -544,32 +272,17 @@ pub async fn mounted(scope: &mut dyn SkillScope, run: Uuid) -> Result<Vec<FileEn
 		})
 		.collect())
 }
-pub async fn context_headroom_reserve(scope: &mut dyn SkillHeadroom, run: Uuid) -> Result<usize> {
-	let Some(data) = scope.pinned_data(run).await? else {
-		return Ok(0);
-	};
-	pinned_context_reserve(&serde_json::from_value::<Vec<Pinned>>(data)?)
-}
-
-/// Runs without an admitted snapshot predate Exposure policies and are legacy.
-fn deferred(scope: &dyn SkillScope) -> Result<bool> {
-	match scope.binding_snapshot() {
-		Ok(snapshot) => Ok(AgentConfig::from_snapshot(snapshot)?
-			.exposure_policy()
-			.is_deferred()),
-		Err(_) => Ok(false),
-	}
-}
 
 /// The pinned record behind deferred exposure, under the same context
-/// authority as `context`, here over the `skill_asset_read` Binding. `None`
-/// when Skills are off, the support tool is unbound or nothing is pinned.
+/// authority over the `skill_asset_read` Binding. `None` when Skills are off,
+/// the support tool is unbound or nothing is pinned.
 async fn exposure_record(
 	scope: &mut dyn SkillScope,
 	run: &RunMetadata,
 ) -> Result<Option<(AgentConfig, Vec<Pinned>)>> {
 	let snapshot = scope.binding_snapshot()?;
 	let config = AgentConfig::from_snapshot(snapshot)?;
+	config.exposure_policy()?;
 	let Some(support) = snapshot
 		.operation(SKILL_ASSET_READ)
 		.ok()
@@ -582,7 +295,17 @@ async fn exposure_record(
 	}
 	scope.context_authority(run).await?;
 	let resource = scope.resource("tool", &support, json!({}));
-	scope.require(&resource, "tool.invoke").await?;
+	// The model call prepares this record before any tool runs, so the refusal
+	// names the tool itself (#530).
+	scope
+		.require(&resource, "tool.invoke")
+		.await
+		.map_err(|error| match error {
+			Error::ForbiddenBecause(_) => {
+				crate::authorization::catalog::policy_refusal(SKILL_ASSET_READ, "tool.invoke")
+			}
+			error => error,
+		})?;
 	let record = match scope.skill_record(run.id).await {
 		Ok(record) => record,
 		Err(Error::NotFound(_)) => return Ok(None),
@@ -688,7 +411,7 @@ pub async fn direct(
 				.files
 				.iter()
 				.filter(|file| file.path != SKILL_BODY || include_body)
-				.map(|file| json!({"path":file.path,"digest":file.digest,"size":file.size}))
+				.map(|file| json!({"path":file.path,"size":file.size}))
 				.collect(),
 			metadata: skill.metadata,
 		});
@@ -767,7 +490,6 @@ pub async fn direct_file(
 /// An Agent's Skill attachment as a Discoverable capability before it is
 /// pinned: registration and the Workbench sandbox measure it this way.
 pub fn attachment_skill(attachment: &SkillAttachment) -> Result<DirectSkill> {
-	use sha2::{Digest, Sha256};
 	let metadata = validate(attachment)?;
 	let mut files = Vec::with_capacity(attachment.files.len());
 	for file in attachment
@@ -790,9 +512,7 @@ pub fn attachment_skill(attachment: &SkillAttachment) -> Result<DirectSkill> {
 		body_bytes: escaped_instruction_len(&attachment.instructions)?,
 		files: files
 			.iter()
-			.map(|(path, bytes)| {
-				json!({"path":path,"digest":format!("sha256:{:x}", Sha256::digest(bytes)),"size":bytes.len()})
-			})
+			.map(|(path, bytes)| json!({"path":path,"size":bytes.len()}))
 			.collect(),
 	})
 }

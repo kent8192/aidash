@@ -38,6 +38,11 @@ pub fn check_call_arguments(tool: &str, schema: &Value, input: &Value) -> Result
 			"invalid arguments: {fields} contains a NUL character (U+0000), which cannot be stored or passed to a process. Remove the NUL and call the tool again; for a shell argument write the two characters \\0 instead."
 		)));
 	}
+	// Only the isolated legacy Run schema requires a private reading.
+	let isolated = schema["required"]
+		.as_array()
+		.is_some_and(|fields| fields.iter().any(|f| f == "independent_reading"));
+	super::conductor::check_admission(tool, input, isolated)?;
 	let Ok(validator) = jsonschema::validator_for(schema) else {
 		return Ok(());
 	};

@@ -491,7 +491,7 @@ impl Gate {
 		timeout: Duration,
 	) -> aidash_application::Result<Ticket> {
 		self.admit_with(outside, timeout, |wait| {
-			aidash_application::Error::Port(Box::new(wait))
+			aidash_application::Error::Port(wait)
 		})
 		.await
 	}
@@ -500,7 +500,7 @@ impl Gate {
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		timeout: Duration,
-		on_wait: fn(DependencyWait) -> aidash_application::Error,
+		on_wait: fn(Box<DependencyWait>) -> aidash_application::Error,
 	) -> aidash_application::Result<Ticket> {
 		let decision = self
 			.change_with_wakes(outside, |state, wakes| {
@@ -513,7 +513,7 @@ impl Gate {
 						open.overdue(now)
 					};
 					if !probes {
-						return Err(self.member_wait(open, since, now));
+						return Err(Box::new(self.member_wait(open, since, now)));
 					}
 					let lease = Uuid::new_v4();
 					let span = if self.kind == "Provider" {
@@ -568,12 +568,12 @@ impl Gate {
 						Some("plan_allowance") => "plan_allowance",
 						_ => "resuming",
 					};
-					return Err(self.wait(
+					return Err(Box::new(self.wait(
 						reason,
 						release.since,
 						self.safety_net(now, reason),
 						None,
-					));
+					)));
 				}
 				Ok(Ticket {
 					generation: state.generation,
@@ -1120,7 +1120,7 @@ impl RunProvider {
 		let ticket = gate
 			.admit_with(outside, deadline, |wait| {
 				aidash_application::Error::Port(Box::new(
-					aidash_application::recovery::ProviderAdmissionWait(wait),
+					aidash_application::recovery::ProviderAdmissionWait(*wait),
 				))
 			})
 			.await?;

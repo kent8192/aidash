@@ -1,12 +1,12 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+#[allow(unused_imports)]
+use aidash_server_test_support::upstream as upstream_fixtures;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::Stream;
 use reinhardt::http::{Handler, ViewResult};
 use reinhardt::test::fixtures::http_client;
 use reinhardt::test::fixtures::server::TestServerGuard;
-#[path = "support/upstream.rs"]
-mod upstream_fixtures;
 use reinhardt::{Request, Response, ServerRouter};
 use rstest::{fixture, rstest};
 use std::{

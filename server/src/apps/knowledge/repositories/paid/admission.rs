@@ -317,7 +317,7 @@ async fn insert(
 		.origin(origin)
 		.head(physical)
 		.approval(approval)
-		.state(if physical { "sending" } else { "uncertain" }.to_owned())
+		.state(EmbeddingState::dispatched(physical).into())
 		.started_at(started_at)
 		.decision(None)
 		.decided_by(None)
@@ -415,11 +415,11 @@ pub(super) async fn admit(
 	let mut replaced = None;
 	if let Some(row) = native::query(&sql).fetch_optional(&mut *tx).await? {
 		let head: Uuid = row.try_get("id")?;
-		let state: String = row.try_get("state")?;
-		if state == "sending" && !row.try_get::<bool>("decidable")? {
+		let state: EmbeddingState = row.try_get("state")?;
+		if state == EmbeddingState::Sending && !row.try_get::<bool>("decidable")? {
 			return Ok(None);
 		}
-		if !matches!(state.as_str(), "saved" | "reconciled") {
+		if state.needs_consent() {
 			let sql = attempts(tenant)
 				.column(Alias::new("id"))
 				.and_where(Expr::col("build").eq(Expr::value(send.build.key())))
@@ -439,7 +439,10 @@ pub(super) async fn admit(
 			};
 			let sql = Query::update()
 				.table(Alias::new(TABLE))
-				.value_expr(Alias::new("state"), Expr::value("consumed"))
+				.value_expr(
+					Alias::new("state"),
+					Expr::value(EmbeddingState::Consumed.as_str()),
+				)
 				.and_where(Expr::col("tenant").eq(tenant))
 				.and_where(Expr::col("id").eq(Expr::value(id)))
 				.and_where(Expr::col("state").eq("approved"))
@@ -478,3 +481,5 @@ pub(super) async fn admit(
 		approval,
 	}))
 }
+
+use aidash_domain::semantic::embedding_attempt::EmbeddingState;

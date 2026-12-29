@@ -8,10 +8,15 @@ use tokio::sync::watch;
 use uuid::Uuid;
 #[async_trait]
 pub trait OperationProcessingRepository: OperationReconciliationRepository {
-	async fn active_operations(&self) -> Result<Vec<Uuid>>;
-	async fn receipts(&self, after: Uuid) -> Result<Vec<Receipt>>;
-	async fn mark_acknowledged(&self, id: Uuid) -> Result<()>;
-	async fn storage_blocked(&self, id: Uuid, detail: Value) -> Result<()>;
+	async fn active_operations(&self, outside: &mut crate::OutsideTx) -> Result<Vec<Uuid>>;
+	async fn receipts(&self, outside: &mut crate::OutsideTx, after: Uuid) -> Result<Vec<Receipt>>;
+	async fn mark_acknowledged(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<()>;
+	async fn storage_blocked(
+		&self,
+		outside: &mut crate::OutsideTx,
+		id: Uuid,
+		detail: Value,
+	) -> Result<()>;
 	async fn runner_request(
 		&self,
 		outside: &mut crate::OutsideTx,

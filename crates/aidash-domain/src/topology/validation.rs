@@ -10,6 +10,8 @@ pub struct Support<'a> {
 	pub participants: &'a [ParticipantKind],
 	/// The Tenant ceiling for bounded and unbounded Back Passes.
 	pub max_rounds: u64,
+	/// Whether a standing Duty may be left for the user of a Playbook to choose.
+	pub open_duties: bool,
 }
 
 /// The rounds ceiling a Tenant uses until a person sets another one.
@@ -19,6 +21,7 @@ pub const MAX_ROUNDS_LIMIT: u64 = 1000;
 
 pub const ALL_PARTICIPANTS: Support<'static> = Support {
 	max_rounds: DEFAULT_MAX_ROUNDS,
+	open_duties: false,
 	participants: &[
 		ParticipantKind::Agent,
 		ParticipantKind::ExternalAgent,
@@ -167,7 +170,7 @@ impl<'a> Check<'a> {
 			format!("{name} is not supported yet. This host supports [{supported}]."),
 		);
 	}
-	fn why(&mut self, why: &str, path: String) {
+	pub fn why(&mut self, why: &str, path: String) {
 		if why.trim().is_empty() || why.chars().count() > 500 {
 			self.error(
 				Rule::Form,
@@ -294,6 +297,35 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>, mode: ValidationMode) -> Chec
 	let mut queued_members = BTreeMap::new();
 	for (i, lb) in doc.load_balancing.iter().enumerate() {
 		let path = format!("/load_balancing/{i}");
+		if mode == ValidationMode::Admission {
+			if lb.acceptance.as_ref().is_some_and(|r| r.require_evidence) {
+				c.error(
+                    Rule::WorkQueues,
+                    "require_evidence_retired",
+                    format!("{path}/acceptance/require_evidence"),
+                    "Keep recipients without require_evidence. Recipients can use queue_delivery_ask for missing work.",
+                );
+			}
+			let mut refuse = |path: String| {
+				c.error(
+					Rule::WorkQueues,
+					"evidence_requirements_retired",
+					path,
+					super::evidence::RETIRED,
+				)
+			};
+			if !lb.evidence_requirements.is_empty() {
+				refuse(format!("{path}/evidence_requirements"));
+			}
+			if let Some(super::QueueSource::Items { items }) = &lb.source {
+				for (index, item) in items.iter().enumerate() {
+					if matches!(item,super::QueueItemInput::Structured(spec) if !spec.evidence_requirements.is_empty())
+					{
+						refuse(format!("{path}/source/items/{index}/evidence_requirements"));
+					}
+				}
+			}
+		}
 		c.queue_name(&lb.queue, format!("{path}/queue"));
 		if !lb_queues.insert(lb.queue.as_str()) {
 			c.error(
@@ -369,6 +401,18 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>, mode: ValidationMode) -> Chec
 			);
 		}
 		super::evidence::validate_queue_form(lb, &path, &c.kinds, &mut c.errors);
+		if lb
+			.fold_verification
+			.as_ref()
+			.is_some_and(|policy| !policy.is_valid())
+		{
+			c.error(
+				Rule::WorkQueues,
+				"invalid_fold_verification",
+				format!("{path}/fold_verification"),
+				"Provide a non-empty command or integration_criteria for fold_verification.",
+			);
+		}
 		if let Some(source) = &lb.source {
 			match source {
 				QueueSource::Items { items } => {
@@ -532,6 +576,7 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>, mode: ValidationMode) -> Chec
 			c.wake(wake, &format!("{path}/wake"));
 		}
 	}
+	super::duties::form(doc, host.open_duties, &mut ids, &mut c);
 	c
 }
 fn structure(doc: &Topology, c: &mut Check<'_>) {

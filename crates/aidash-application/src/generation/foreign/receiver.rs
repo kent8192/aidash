@@ -17,7 +17,7 @@ pub async fn prepare(
 	source: &str,
 	id: Uuid,
 ) -> Result<Prepared> {
-	let intent = repository.describe(source, id).await?;
+	let intent = repository.describe(outside, source, id).await?;
 	if intent.id != id
 		|| intent.home_node != source
 		|| intent.target_node != repository.node_id()
@@ -92,10 +92,10 @@ pub async fn prepare(
 							};
 							*generation
 						};
-					if job.status == "QUEUED" && !job.prepared {
+					if job.phase() == aidash_domain::generation::lifecycle::Phase::Queued {
 						scope.publish(&job, &spec).await?;
 						scope.mark_prepared(job.id).await?;
-						job.prepared = true;
+						job.mark_prepared()?;
 					}
 					*slot_for_work
 						.lock()

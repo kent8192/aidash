@@ -1,5 +1,9 @@
-/** What Aidash says about a completion, shown apart from the Agent's words. */
-type Entry = { report: string; pod?: string };
+/**
+ * What Aidash says about a completion, shown apart from the Agent's words. An
+ * entry about files names itself in `pod`; the generated type of one has no
+ * `report`, although the server sends `"files"` there.
+ */
+type Entry = { report?: string; pod?: string };
 
 const headings = {
   "ja-JP": {
@@ -69,9 +73,7 @@ export function CompletionReport({
         ) as string | undefined;
         return (
           <li key={index} className="whitespace-pre-wrap break-words">
-            {words[
-              entry.report === "files" ? String(entry.pod) : entry.report
-            ] ?? words.files}
+            {words[entry.pod ?? entry.report ?? "files"] ?? words.files}
             {detail ? `: ${detail}` : ""}
             {list?.length ? `: ${list.join(", ")}` : ""}
             {Number(data.more) > 0 ? ` (${words.more} ${data.more})` : ""}

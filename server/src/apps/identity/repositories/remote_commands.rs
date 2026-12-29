@@ -31,6 +31,7 @@ impl<'a> Scope<'a> {
 /// A signed peer can confirm only its own exact, already committed cancellation.
 /// No Task contents or general authority survive revocation.
 pub(crate) async fn cancelled_attempt(
+	outside: &mut aidash_application::OutsideTx,
 	f: &crate::federation::Federation,
 	admitted: &aidash_application::federation::inbound::Admitted,
 	grant: Uuid,
@@ -72,7 +73,7 @@ pub(crate) async fn cancelled_attempt(
 		.and_where(Expr::col(("s", "completion_message_id")).is_null())
 		.to_string(PostgresQueryBuilder);
 	let found: Option<Uuid> = crate::database::native::query_scalar(&query)
-		.scalar_optional(f.store.pool.in_scope(&scope))
+		.scalar_optional(f.store.pool.in_scope_with(outside, &scope))
 		.await?;
 	Ok(found == Some(attempt))
 }
@@ -194,4 +195,4 @@ pub(crate) mod search;
 
 pub(crate) mod humans;
 
-mod connections;
+pub(crate) mod connections;

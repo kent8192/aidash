@@ -213,7 +213,20 @@ fn classify_request(path: &str, request: &Value, reply: Reply) -> Result<Vec<u8>
 			aidash_domain::federation::execution::RemoteDelegationRefusal,
 		>(raw.clone())
 	{
-		return Err(Error::ToolRefused(wire.into_task_refusal().refused()));
+		use aidash_domain::coordination::task::TaskRefusal;
+		use aidash_domain::federation::execution::{ReceiverRefusal, Refusal};
+
+		let refusal = match wire.into_task_refusal() {
+			TaskRefusal::TargetRefused(Refusal::ReceiverRefused(ReceiverRefusal::Unclassified))
+				if envelope.get("tool_refusal").and_then(Value::as_bool) == Some(true)
+					&& envelope.get("code").and_then(Value::as_str)
+						== Some("remote_goal_pinned") =>
+			{
+				TaskRefusal::RemoteGoalPinned
+			}
+			other => other,
+		};
+		return Err(Error::ToolRefused(refusal.refused()));
 	}
 	if reply.status == 422
 		&& let Ok(body) = &reply.body
@@ -223,16 +236,22 @@ fn classify_request(path: &str, request: &Value, reply: Reply) -> Result<Vec<u8>
 	}
 	if reply.status == 409
 		&& path.starts_with("/scoped/execution/")
-		&& reply
+		&& let Some(envelope) = reply
 			.body
 			.as_ref()
 			.ok()
 			.and_then(|body| serde_json::from_slice::<Value>(body).ok())
-			.is_some_and(|envelope| envelope["code"] == "projection_retired")
 	{
-		return Err(Error::ProjectionRetired(
-			"the receiver's execution pin has been retired".into(),
-		));
+		if envelope["code"] == "projection_retired" {
+			return Err(Error::ProjectionRetired(
+				"the receiver's execution pin has been retired".into(),
+			));
+		}
+		if envelope["code"] == "exposure_retired" {
+			return Err(Error::ExposureRetired(
+				"the receiver's exposure policy has been retired".into(),
+			));
+		}
 	}
 	if path == "/scoped/execution/inspect" && (400..500).contains(&reply.status) {
 		use aidash_domain::federation::execution::{ReceiverRefusal, Refusal};

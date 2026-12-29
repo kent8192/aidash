@@ -120,10 +120,10 @@ impl OutboundRepository for Repository {
 			output_bytes: 64,
 		}
 	}
-	async fn active_operations(&self) -> Result<Vec<Uuid>> {
+	async fn active_operations(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<Uuid>> {
 		Ok(vec![self.0.lock().unwrap().record.id])
 	}
-	async fn snapshot(&self, id: Uuid) -> Result<Record> {
+	async fn snapshot(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<Record> {
 		let mut state = self.0.lock().unwrap();
 		assert_eq!(id, state.record.id);
 		state.calls.push("snapshot".into());
@@ -159,7 +159,7 @@ impl OutboundRepository for Repository {
 			if record.state != "approved" {
 				return Ok(None);
 			}
-			attempted(&mut record, now, deadline);
+			attempted(&mut record, now, deadline)?;
 			scope.authorize(&record).await?;
 			scope.update(&mut record).await?;
 			Ok(Some(record))
@@ -180,7 +180,7 @@ impl OutboundRepository for Repository {
 			let mut record = scope.load(record.id).await?;
 			let run = scope.authorize(&record).await?;
 			let (file_id, digest) = scope.put(record.area_id, bytes).await?;
-			completed(&mut record, file_id, digest, status, bytes, final_url);
+			completed(&mut record, file_id, digest, status, bytes, final_url)?;
 			scope.update(&mut record).await?;
 			scope.event(&run, record.id, status).await?;
 			Ok(None)
@@ -188,7 +188,7 @@ impl OutboundRepository for Repository {
 		.await;
 		scope.finish(result).await.map(|_| ())
 	}
-	async fn fail(&self, id: Uuid, message: &str) -> Result<()> {
+	async fn fail(&self, _outside: &mut crate::OutsideTx, id: Uuid, message: &str) -> Result<()> {
 		let mut state = self.0.lock().unwrap();
 		assert_eq!(id, state.record.id);
 		state.calls.push(format!("fail:{message}"));

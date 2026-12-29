@@ -22,6 +22,7 @@ use aidash_server::{
 	authorization::services::execution::testing::work_queue_evaluation_pass, harness::Harness,
 };
 use chrono::Utc;
+use common::native_application as fixture;
 use serde_json::{Value, json};
 use std::{
 	collections::{BTreeMap, BTreeSet, VecDeque},
@@ -231,9 +232,7 @@ struct OcrDeliveryState {
 #[rstest::rstest]
 #[tokio::test]
 async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	let state = Arc::new(Mutex::new(OcrDeliveryState {
@@ -279,6 +278,9 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 				return Some(next);
 			}
 			if st.conductor_calls == 5 {
+				return Some(call("capability_load", json!({"alias": "queue_wave_read"})));
+			}
+			if st.conductor_calls == 6 {
 				let wave = st
 					.wave_id
 					.clone()
@@ -945,8 +947,9 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 		guard
 			.conductor_tools
 			.iter()
-			.all(|offered| offered.contains(&"queue_wave_read".to_owned())),
-		"Conductor must be offered queue_wave_read: {:?}",
+			.take(5)
+			.all(|offered| !offered.contains(&"queue_wave_read".to_owned())),
+		"The Conductor must load queue_wave_read first: {:?}",
 		guard.conductor_tools
 	);
 	assert!(
@@ -1038,9 +1041,7 @@ struct EvidenceAndAccessState {
 #[rstest::rstest]
 #[tokio::test]
 async fn delivery_verification_distinguishes_host_return_absent_ask_correction_and_access(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (runtime, _, _) = fixture.runtime.parts();
 	let scenario = Scenario::open_on(

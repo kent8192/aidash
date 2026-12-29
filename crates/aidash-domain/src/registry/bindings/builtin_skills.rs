@@ -2,6 +2,9 @@
 use super::*;
 
 pub const VERSION: &str = "1.0.0";
+/// Configurator-bound Skill for Script tools, SDK, apps, and Duties (#1657 d25, d34).
+pub const CONFIGURING_APPS_AND_SCRIPTS_ID: &str = "aidash.configuring-apps-and-scripts";
+pub const CONFIGURING_APPS_AND_SCRIPTS_VERSION: &str = "1.4.0";
 pub const IDS: &[&str] = &[
 	"aidash.word",
 	"aidash.excel",
@@ -18,18 +21,21 @@ pub const IDS: &[&str] = &[
 ];
 
 pub fn contains(id: &str, version: &str) -> bool {
-	version == VERSION && IDS.contains(&id)
+	(version == VERSION && IDS.contains(&id))
+		|| (id == CONFIGURING_APPS_AND_SCRIPTS_ID
+			&& version == CONFIGURING_APPS_AND_SCRIPTS_VERSION)
 }
 
 pub fn bindings<'a>(
 	config: &'a AgentBindings,
 	node: &'a str,
 ) -> impl Iterator<Item = NormalizedBinding> + 'a {
-	let policy = config.exposure_policy();
-	let enabled = !config
-		.remove_default
-		.iter()
-		.any(|name| policy.skill_support_tools().contains(&name.as_str()));
+	let enabled = config.exposure_policy().is_ok_and(|policy| {
+		!config
+			.remove_default
+			.iter()
+			.any(|name| policy.skill_support_tools().contains(&name.as_str()))
+	});
 	IDS.iter()
 		.copied()
 		.filter(move |id| {

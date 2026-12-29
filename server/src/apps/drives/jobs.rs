@@ -1,6 +1,7 @@
 //! Scratch Space publication plans and resumable, digest-addressed transfers.
 mod ownership;
 mod reconcile;
+pub(crate) mod review;
 mod staging;
 #[cfg(test)]
 mod tests;
@@ -52,7 +53,6 @@ use std::{
 	ops::ControlFlow,
 	sync::Arc,
 };
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
 const STAGE_CONCURRENCY: usize = 4;
@@ -131,7 +131,7 @@ struct Job {
 	task_id: Uuid,
 	author: String,
 	plan: Plan,
-	state: String,
+	state: PublicationState,
 	result: Option<String>,
 	attempts: i64,
 }
@@ -194,9 +194,8 @@ async fn admit_publish(
 }
 
 pub(super) async fn publish(
-	outside: &mut OutsideTx,
 	store: &Store,
-	mut access: Access,
+	mut access: crate::database::native::Open<'_, Access>,
 	run: &Run,
 	input: Publish,
 	key: &str,
@@ -209,7 +208,7 @@ pub(super) async fn publish(
 	// Drive and the grant once more.
 	let mut rounds = pods::Rounds::default();
 	let first = admit_publish(store, &mut access, run, &input, operation, None).await;
-	let mut attempt = access.finish(first).await;
+	let (mut attempt, outside) = access.finish_with(first).await;
 	let admitted = loop {
 		if let ControlFlow::Break(admitted) = rounds.settle(outside, store, attempt).await {
 			break admitted;
@@ -255,6 +254,7 @@ pub(super) async fn publish(
 
 	let selected = manifest(outside, &context, &input.sources).await?;
 	let unchanged = task_pods::unchanged(
+		outside,
 		store,
 		&tenant,
 		run.task_id,
@@ -402,7 +402,7 @@ pub(super) async fn publish(
 					run.task_id.into(),
 					grant.person.into(),
 					serde_json::to_value(&plan)?.into(),
-					"pending".into(),
+					PublicationState::Pending.as_str().into(),
 					chrono::Utc::now().into(),
 				],
 			)
@@ -775,7 +775,7 @@ pub(crate) async fn archive_exchange(
 			run.task_id.into(),
 			grant.person.into(),
 			serde_json::to_value(plan)?.into(),
-			"pending".into(),
+			PublicationState::Pending.as_str().into(),
 			chrono::Utc::now().into(),
 		],
 	)
@@ -827,11 +827,11 @@ async fn report_exchange_issue(
 async fn publish_exchange(
 	access: &mut Access,
 	run: &Run,
-	owner: &Claim<'_>,
+	job: &Job,
+	owner: Option<&Claim<'_>>,
 	exchange: &Exchange,
 	node: &NodeName,
 ) -> Result<db::Publication> {
-	let job = owner.job;
 	if exchange.thread != run.thread_id || exchange.attachments.len() != job.plan.changes.len() {
 		return Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::WrongScope,
@@ -854,7 +854,7 @@ async fn publish_exchange(
 			aidash_domain::ForbiddenReason::DriveAccessDenied,
 		));
 	}
-	owner.require(access.tx.as_mut()).await?;
+	review::require_owner(access.tx.as_mut(), job, owner).await?;
 	let sources = exchange
 		.attachments
 		.iter()
@@ -971,6 +971,9 @@ async fn status_value(access: &mut Access, job: &Job) -> Result<Value> {
 	use super::models::DriveJobBlobsRow;
 	use reinhardt::db::orm::Model;
 
+	if job.state == PublicationState::AwaitingReview {
+		return Ok(review::receipt(job));
+	}
 	if let Some(result) = &job.result {
 		let value: Value = serde_json::from_str(result)?;
 		if let Some(evidence) = value.get("evidence") {
@@ -1022,10 +1025,11 @@ async fn tick_with(outside: &mut OutsideTx, store: &Store) -> Result<()> {
 
 	// These are independent hints. The tenant-scoped claim reloads the plan,
 	// attempt count and eligibility under the exact job lock.
+	// orm-query-exception: FOR NO KEY UPDATE SKIP LOCKED candidate scan projecting (tenant, id) with custom due() clock predicate.
 	let query = Query::select()
 		.columns(["tenant", "id"].map(Alias::new))
 		.from(Alias::new("drive_jobs"))
-		.and_where(db::col("state").eq(Expr::value("pending")))
+		.and_where(db::col("state").eq(Expr::value(PublicationState::Pending.as_str())))
 		.and_where(db::due())
 		.order_by(Alias::new("created_at"), Order::Asc)
 		.order_by(Alias::new("id"), Order::Asc)
@@ -1048,7 +1052,7 @@ async fn tick_with(outside: &mut OutsideTx, store: &Store) -> Result<()> {
 		.await?;
 	for job in jobs {
 		if let Err(error) = process(outside, store, &job.tenant, job.id).await {
-			tracing::warn!(job = %job.id, %error, "Drive publication will retry");
+			tracing::warn!(job = %job.id, %error, "Drive publication attempt failed");
 			outside.continue_after(error)?;
 		}
 	}
@@ -1228,8 +1232,14 @@ async fn execute(outside: &mut OutsideTx, store: &Store, owner: &mut Claim<'_>) 
 				}
 				let node = authorize(access, &run, job).await?;
 				if let Some(exchange) = &job.plan.exchange {
+					if review::enabled(access, &run).await? {
+						owner.require(access.tx.as_mut()).await?;
+						return review::hold(access, store, owner, None)
+							.await
+							.map(Admission::Exchange);
+					}
 					let publication =
-						publish_exchange(access, &run, owner, exchange, &node).await?;
+						publish_exchange(access, &run, job, Some(owner), exchange, &node).await?;
 					if matches!(publication, db::Publication::Conflict { .. }) {
 						report_exchange_issue(store.deployment.as_str(), access.tx.as_mut(), job)
 							.await?;
@@ -1323,6 +1333,24 @@ async fn publish_prepared(
 	prepared: &mut reconcile::Prepared,
 ) -> Result<Value> {
 	let job = owner.job;
+	if review::enabled(access, run).await? {
+		hold_publishing_run(access.tx.as_mut(), job).await?;
+		authorize(access, run, job).await?;
+		lock_source(access.tx.as_mut(), job).await?;
+		owner.require(access.tx.as_mut()).await?;
+		return review::hold(access, store, owner, Some(prepared)).await;
+	}
+	let result = publish_changes(access, run, job, Some(owner), prepared).await?;
+	owner.published(access.tx.native_mut(), store, result).await
+}
+
+async fn publish_changes(
+	access: &mut Access,
+	run: &Run,
+	job: &Job,
+	owner: Option<&Claim<'_>>,
+	prepared: &mut reconcile::Prepared,
+) -> Result<db::Publication> {
 	// The Task, the Run and the Subnode of the publishing Node, in lock order.
 	prepared.recheck_goal(access, run).await?;
 	hold_publishing_run(access.tx.as_mut(), job).await?;
@@ -1332,7 +1360,11 @@ async fn publish_prepared(
 			aidash_domain::ForbiddenReason::AuthorityChanged,
 		));
 	}
-	lock_source(access.tx.as_mut(), job).await?;
+	// Held proposals were already fenced and adopted into drive_job_blobs.
+	// Their original Task Pod may have stopped during the review.
+	if owner.is_some() {
+		lock_source(access.tx.as_mut(), job).await?;
+	}
 	let (drive, grant, mut evidence) =
 		dependencies::lock_and_validate(access, &current_node, &job.plan.dependencies).await?;
 	if drive.id != job.drive_id || grant.person != job.author || !grant.may_request_work {
@@ -1340,7 +1372,7 @@ async fn publish_prepared(
 			aidash_domain::ForbiddenReason::DriveAccessDenied,
 		));
 	}
-	owner.require(access.tx.as_mut()).await?;
+	review::require_owner(access.tx.as_mut(), job, owner).await?;
 	prepared.revalidate(access, run, &drive, &grant).await?;
 	evidence.append(&mut prepared.evidence);
 	let sources = job.plan.sources();
@@ -1365,7 +1397,7 @@ async fn publish_prepared(
 	if matches!(result, db::Publication::Published { .. }) {
 		reconcile::save_keys(access.tx.as_mut(), &drive, &grant, &job.plan.csv_keys).await?;
 	}
-	owner.published(access.tx.native_mut(), store, result).await
+	Ok(result)
 }
 
 async fn stage_batch(
@@ -1582,7 +1614,15 @@ async fn upload_reserved(
 	reservation: &staging::Reservation,
 ) -> Result<()> {
 	crate::database::provider_io::require_no_transaction("drive staging upload");
-	let mut spool = store.capabilities.upload_spool().await?;
+	let mut spool = store
+		.capabilities
+		.upload_spool(
+			&reservation.tenant,
+			file.size,
+			"drive_staging",
+			crate::apps::execution::repositories::capability_objects::transfer::SpoolWait::Wait,
+		)
+		.await?;
 	let mut hasher = Sha256::new();
 	let mut offset = 0_u64;
 	while offset < file.size {
@@ -1717,7 +1757,7 @@ pub(crate) async fn publication_attempts(
 	#[derive(Deserialize)]
 	struct Attempt {
 		destination: Option<String>,
-		state: String,
+		state: PublicationState,
 		result: Option<String>,
 		created_at: chrono::DateTime<chrono::Utc>,
 	}
@@ -1734,7 +1774,7 @@ pub(crate) async fn publication_attempts(
 		.from(Alias::new("drive_jobs"))
 		.and_where(db::col("tenant").eq(tenant))
 		.and_where(db::col("task_id").eq(Expr::value(task_id)))
-		.and_where(db::col("state").is_in(["failed", "finished"]))
+		.and_where(db::col("state").is_in(["failed", "finished", review::HELD]))
 		.order_by(Alias::new("created_at"), Order::Desc);
 	db::rows::<Attempt>(tx, &query)
 		.await?
@@ -1752,6 +1792,7 @@ pub(crate) async fn publication_attempts(
 				at,
 				failure: match result["status"].as_str() {
 					Some("published") => None,
+					_ if attempt.state == PublicationState::AwaitingReview => None,
 					Some("conflict") => Some(PublishFailure {
 						code: "conflict".into(),
 						message: format!("Drive base version conflicts at {}", result["paths"])
@@ -1759,7 +1800,7 @@ pub(crate) async fn publication_attempts(
 							.take(300)
 							.collect(),
 					}),
-					_ if attempt.state == "failed" => Some(PublishFailure {
+					_ if attempt.state == PublicationState::Failed => Some(PublishFailure {
 						code: result["error_code"]
 							.as_str()
 							.unwrap_or("drive_publish_failed")
@@ -1780,3 +1821,5 @@ pub(crate) async fn publication_attempts(
 		})
 		.collect()
 }
+
+use aidash_domain::drive::pipeline::PublicationState;

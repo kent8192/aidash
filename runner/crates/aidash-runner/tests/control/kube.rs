@@ -53,8 +53,28 @@ async fn pass(gate: &Gate) {
 	}
 }
 
+/// What the container runtime reports for a Task Pod's image and for the
+/// Runner's own.
+pub const TASK_IMAGE: &str =
+	"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+pub const RUNNER_IMAGE: &str =
+	"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+/// How the isolated launcher of a Script tool's example test ends.
+#[derive(Clone, Default)]
+pub enum Example {
+	/// It runs until the exec's deadline.
+	#[default]
+	Endless,
+	Exit(i64, Vec<u8>),
+	/// The connection breaks at once.
+	Lost,
+}
+
 /// How a program ends, made when it runs.
 pub type Ending = fn() -> Execution;
+/// A Pod and what the launcher in it read.
+type Launched = (Pod, Vec<u8>);
 type HeldResult = Arc<Mutex<Option<(String, Arc<Hold>)>>>;
 type Proofs = Arc<Mutex<HashMap<String, (String, String, bool)>>>;
 #[derive(Clone, Default)]
@@ -68,6 +88,7 @@ pub struct Cluster {
 	pub guest_limit: Arc<Mutex<Option<u64>>>,
 	pub sampled_threads: Arc<Mutex<Option<(u64, u64)>>>,
 	pub leak_fork_limit: Arc<AtomicBool>,
+	pub lose_fork_reply: Arc<AtomicBool>,
 	pub fail_image_probe: Arc<AtomicBool>,
 	pub fail_stop_for: Arc<Mutex<Option<String>>>,
 	/// The command that ends by itself, leaving processes, just before its stop.
@@ -86,6 +107,7 @@ pub struct Cluster {
 	pub refuse_claim_patch: Arc<Mutex<Option<u16>>>,
 	/// Deleted claims stay, as they do while a volume is still unmounted.
 	pub keep_deleted_claims: Arc<AtomicBool>,
+	pub omit_deleting_claim_uid: Arc<AtomicBool>,
 	pub retain_volumes: Arc<AtomicBool>,
 	/// What the helper reads from a Task Layer. A default is one empty file.
 	pub layer: Arc<Mutex<Option<Vec<u8>>>>,
@@ -118,7 +140,17 @@ pub struct Cluster {
 	/// How long each command run by `exec` may take, in the order they ran.
 	pub deadlines: Arc<Mutex<Vec<Duration>>>,
 	pub guard_requests: Arc<Mutex<Vec<Value>>>,
+	pub resizes: Arc<Mutex<Vec<(String, Value)>>>,
 	port_busy: Arc<AtomicBool>,
+	/// How a supervised command ended, by its operation ID.
+	pub ends: Arc<Mutex<HashMap<String, Value>>>,
+	/// The files staged for a Script tool, by their folder.
+	pub staged: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+	pub example: Arc<Mutex<Example>>,
+	/// Hold the next example launcher before returning its outcome.
+	pub example_launch: Gate,
+	/// What the isolated launchers read, and the Pods they ran in.
+	pub examples: Arc<Mutex<Vec<Launched>>>,
 	task_pods: Arc<AtomicUsize>,
 	/// The helper cannot read the result of this command.
 	pub fail_result_for: Arc<Mutex<Option<String>>>,
@@ -131,8 +163,8 @@ pub struct Cluster {
 	pub image_status: Gate,
 	/// A patch in its exec, after the Runner checked the volume.
 	pub patch_exec: Gate,
-	/// The Thread wipe count the helper keeps beside its patch receipts.
-	wiped_clears: Arc<Mutex<u64>>,
+	/// The Thread wipe count each Pod's helper keeps beside its patch receipts.
+	wiped_clears: Arc<Mutex<HashMap<String, u64>>>,
 	pub pod_deletion: Gate,
 	pub pod_creation: Gate,
 	/// Hold immediately after `create()` inserts an isolated Pod, before
@@ -174,10 +206,47 @@ pub struct Cluster {
 	pub acp_hangs: Arc<AtomicBool>,
 	/// What the ACP image lists in `/work`.
 	pub acp_files: Arc<Mutex<Option<Value>>>,
+	/// Hold `acp-job-*` Pods in `Running` until `finish_acp` ends them (ADR 0279).
+	pub hold_acp: Arc<AtomicBool>,
+	/// Optional non-zero exit code for `acp-job-*` Pods (ADR 0279).
+	pub acp_exit_code: Arc<Mutex<Option<i32>>>,
+	/// Every applied NetworkPolicy, in order.
+	pub policies: Arc<Mutex<Vec<Value>>>,
 	/// Every created Pod and claim, in order.
 	pub created: Arc<Mutex<Vec<Value>>>,
 }
 impl Cluster {
+	/// A command's result signed like the helper's.
+	fn signed(&self, id: &str, run: &str, key: &str, fields: &Value) -> Value {
+		let mut result = json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run});
+		for (name, value) in fields.as_object().unwrap() {
+			result[name] = value.clone();
+		}
+		result["auth"] = json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
+		result
+	}
+	async fn launch(&self, r: Exec) -> Execution {
+		let pod = self.pods.lock().unwrap()[&r.pod].clone();
+		self.examples.lock().unwrap().push((pod, r.input));
+		let example = self.example.lock().unwrap().clone();
+		pass(&self.example_launch).await;
+		match example {
+			Example::Endless => {
+				tokio::time::sleep(r.deadline).await;
+				lost("exec deadline elapsed")
+			}
+			Example::Lost => lost("connection reset"),
+			Example::Exit(0, stdout) => output(stdout),
+			Example::Exit(code, stdout) => Execution {
+				outcome: Outcome::Remote(Box::new(
+					serde_json::from_value(json!({"status":"Failure","reason":"NonZeroExitCode",
+						"details":{"causes":[{"reason":"ExitCode","message":code.to_string()}]}}))
+					.unwrap(),
+				)),
+				..output(stdout)
+			},
+		}
+	}
 	/// Hold the next call at `gate`.
 	pub fn arm(gate: &Gate) -> Arc<Hold> {
 		let hold = Arc::new(Hold::default());
@@ -235,20 +304,43 @@ impl Cluster {
 		claim.status.get_or_insert_default().phase = Some("Bound".into());
 		claim.spec.get_or_insert_default().volume_name = claim.metadata.uid.clone();
 	}
-	/// No Pod has mounted the claim yet.
-	pub fn unbind(&self, name: &str) {
-		let mut claims = self.claims.lock().unwrap();
-		let claim = claims.get_mut(name).unwrap();
-		claim.status.get_or_insert_default().phase = Some("Pending".into());
-		claim.spec.get_or_insert_default().volume_name = None;
-	}
-	pub fn only_stage_started(&self, name: &str) {
+	pub fn only_stage_started(&self, name: &str, id: Option<String>) {
 		let mut pods = self.pods.lock().unwrap();
 		let status = pods.get_mut(name).unwrap().status.as_mut().unwrap();
-		status.container_statuses.as_mut().unwrap()[0].name = "stage".into();
+		let stage = &mut status.container_statuses.as_mut().unwrap()[0];
+		stage.name = "stage".into();
+		stage.container_id = id;
 	}
 	pub fn evict(&self, name: &str) {
-		self.pods.lock().unwrap().remove(name).unwrap();
+		let removed = self.pods.lock().unwrap().remove(name).unwrap();
+		if let Some(uid) = removed.metadata.uid.as_deref() {
+			self.gc_owned_claims(uid);
+		}
+	}
+	fn gc_owned_claims(&self, pod_uid: &str) {
+		let mut claims = self.claims.lock().unwrap();
+		if self.keep_deleted_claims.load(Ordering::SeqCst) {
+			for claim in claims.values_mut() {
+				if claim
+					.metadata
+					.owner_references
+					.iter()
+					.flatten()
+					.any(|owner| owner.uid == pod_uid)
+				{
+					claim.metadata.deletion_timestamp = deleting();
+				}
+			}
+			return;
+		}
+		claims.retain(|_, claim| {
+			!claim
+				.metadata
+				.owner_references
+				.iter()
+				.flatten()
+				.any(|owner| owner.uid == pod_uid)
+		});
 	}
 	pub fn complete(&self, operation: &str, code: i32) {
 		self.completed_exit_codes
@@ -264,6 +356,39 @@ impl Cluster {
 		if self.leaves_processes.lock().unwrap().as_deref() == Some(operation) {
 			let (run, key, _) = proofs[operation].clone();
 			proofs.insert(format!("{operation}.left"), (run, key, false));
+		}
+	}
+	/// Transition a held `acp-job-*` Pod to `Succeeded` (exit_code == 0) or
+	/// `Failed` (non-zero) with terminal container timestamps for billing receipts.
+	pub fn finish_acp(&self, name: &str, exit_code: i32) {
+		let mut pods = self.pods.lock().unwrap();
+		if let Some(pod) = pods.get_mut(name) {
+			let phase = if exit_code == 0 {
+				"Succeeded"
+			} else {
+				"Failed"
+			};
+			pod.status = Some(
+				serde_json::from_value(json!({
+					"phase": phase,
+					"startTime": "2026-12-01T00:00:00Z",
+					"containerStatuses": [{
+						"name": "acp",
+						"ready": false,
+						"restartCount": 0,
+						"image": "runner",
+						"imageID": "runner",
+						"state": {
+							"terminated": {
+								"exitCode": exit_code,
+								"finishedAt": "2026-12-01T00:00:05Z",
+							}
+						}
+					}]
+				}))
+				.unwrap(),
+			);
+			revise(&mut pod.metadata);
 		}
 	}
 	/// The Pod's sandbox ended and Kubernetes still lists it.
@@ -299,10 +424,19 @@ fn deleting() -> Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time> {
 	Some(serde_json::from_value(json!("2026-12-22T00:00:00Z")).unwrap())
 }
 fn mounts(pod: &Pod) -> Vec<String> {
+	let pod_name = pod.metadata.name.as_deref();
 	pod.spec
 		.iter()
 		.flat_map(|s| s.volumes.iter().flatten())
-		.filter_map(|v| Some(v.persistent_volume_claim.as_ref()?.claim_name.clone()))
+		.filter_map(|v| {
+			if let Some(pvc) = v.persistent_volume_claim.as_ref() {
+				return Some(pvc.claim_name.clone());
+			}
+			if v.ephemeral.is_some() {
+				return pod_name.map(|name| format!("{name}-{}", v.name));
+			}
+			None
+		})
 		.collect()
 }
 /// Whether labels satisfy every term: `key` asks for the label, `key=value`
@@ -356,11 +490,27 @@ fn api_error(code: u16) -> anyhow::Error {
 	}))
 	.into()
 }
+fn lost(reason: &str) -> Execution {
+	Execution {
+		stdout: Output::default(),
+		stderr: Output::default(),
+		outcome: Outcome::Unknown(reason.into()),
+	}
+}
 fn ready(mut pod: Pod) -> Pod {
+	let image = if pod.name_any().starts_with("operation-") {
+		format!("registry/runner@{RUNNER_IMAGE}")
+	} else {
+		"runner".into()
+	};
 	pod.metadata.uid = Some("00000000-0000-0000-0000-000000000012".into());
 	pod.metadata.resource_version = Some("1".into());
 	pod.spec.get_or_insert_default().node_name = Some("test".into());
-	pod.status=Some(serde_json::from_value(json!({"phase":"Running","podIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"containerID":format!("containerd://{}","a".repeat(64)),"name":"execution","ready":true,"restartCount":0,"image":"runner","imageID":"runner","state":{"running":{}}}]})).unwrap());
+	pod.status=Some(serde_json::from_value(json!({"phase":"Running","podIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"containerID":format!("containerd://{}","a".repeat(64)),"name":"execution","ready":true,"restartCount":0,"image":"runner","imageID":image,"state":{"running":{}}}]})).unwrap());
+	// Kubernetes reports only the containers a Pod has.
+	if pod.spec.iter().any(|s| s.init_containers.is_some()) {
+		pod.status.get_or_insert_default().init_container_statuses = Some(serde_json::from_value(json!([{"name":"image-root","ready":true,"restartCount":0,"image":"test/image","imageID":format!("docker.io/test/image@{TASK_IMAGE}")}])).unwrap());
+	}
 	pod
 }
 /// A deleted Pod that a finalizer still holds: its containers have ended.
@@ -434,8 +584,33 @@ impl KubeTransport for Cluster {
 			}
 		}
 		let mut p = ready(pod.clone());
-		if p.name_any().starts_with("acp-snap-") {
-			p.status.as_mut().unwrap().phase = Some("Succeeded".into());
+		if p.name_any().starts_with("acp-job-") && !self.hold_acp.load(Ordering::SeqCst) {
+			let exit_code = self.acp_exit_code.lock().unwrap().unwrap_or(0);
+			let phase = if exit_code == 0 {
+				"Succeeded"
+			} else {
+				"Failed"
+			};
+			p.status = Some(
+				serde_json::from_value(json!({
+					"phase": phase,
+					"startTime": "2026-12-01T00:00:00Z",
+					"containerStatuses": [{
+						"name": "acp",
+						"ready": false,
+						"restartCount": 0,
+						"image": "runner",
+						"imageID": "runner",
+						"state": {
+							"terminated": {
+								"exitCode": exit_code,
+								"finishedAt": "2026-12-01T00:00:05Z",
+							}
+						}
+					}]
+				}))
+				.unwrap(),
+			);
 		}
 		if p.name_any().starts_with("aidash-image-probe-") {
 			let phase = if self.fail_image_probe.load(Ordering::SeqCst) {
@@ -452,6 +627,7 @@ impl KubeTransport for Cluster {
 			anyhow::ensure!(!pods.contains_key(&p.name_any()));
 			// Kubernetes never gives a second Task Pod the UID of the first.
 			if p.name_any().starts_with("operation-")
+				|| p.name_any().starts_with("acp-job-")
 				|| p.labels().contains_key("aidash.run/checkpoint")
 				|| p.labels().contains_key("aidash.run/task-layer")
 					&& self.task_pods.fetch_add(1, Ordering::SeqCst) > 0
@@ -485,6 +661,75 @@ impl KubeTransport for Cluster {
 		};
 		if p.name_any().starts_with("operation-") {
 			pass(&self.pod_created).await;
+		}
+		// Synthesize Kubernetes CSI Generic Ephemeral Volume PVCs (`<pod-name>-<vol>`)
+		// with OwnerReference pointing to the Pod (ADR 0278).
+		let pod_name = p.name_any();
+		let pod_uid = p.metadata.uid.clone().unwrap_or_default();
+		for volume in p.spec.iter().flat_map(|spec| spec.volumes.iter().flatten()) {
+			if let Some(tmpl) = volume
+				.ephemeral
+				.as_ref()
+				.and_then(|e| e.volume_claim_template.as_ref())
+			{
+				let claim_name = format!("{pod_name}-{}", volume.name);
+				let mut claims = self.claims.lock().unwrap();
+				if let Some(existing) = claims.get_mut(&claim_name) {
+					if existing.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Pending")
+					{
+						existing.status.get_or_insert_default().phase = Some("Bound".into());
+						existing.spec.get_or_insert_default().volume_name =
+							existing.metadata.uid.clone();
+					}
+					existing
+						.metadata
+						.owner_references
+						.get_or_insert_default()
+						.push(
+							k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference {
+								api_version: "v1".into(),
+								kind: "Pod".into(),
+								name: pod_name.clone(),
+								uid: pod_uid.clone(),
+								controller: Some(true),
+								block_owner_deletion: Some(true),
+							},
+						);
+				} else {
+					let uid = uuid::Uuid::new_v4().to_string();
+					let mut spec = tmpl.spec.clone();
+					spec.volume_name = Some(uid.clone());
+					let req = spec
+						.resources
+						.as_ref()
+						.and_then(|r| r.requests.as_ref())
+						.cloned();
+					let mut meta = tmpl.metadata.clone().unwrap_or_default();
+					meta.name = Some(claim_name.clone());
+					meta.uid = Some(uid);
+					meta.resource_version = Some("1".into());
+					meta.owner_references = Some(vec![
+						k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference {
+							api_version: "v1".into(),
+							kind: "Pod".into(),
+							name: pod_name.clone(),
+							uid: pod_uid.clone(),
+							controller: Some(true),
+							block_owner_deletion: Some(true),
+						},
+					]);
+					let pvc = PersistentVolumeClaim {
+						metadata: meta,
+						spec: Some(spec),
+						status: Some(k8s_openapi::api::core::v1::PersistentVolumeClaimStatus {
+							phase: Some("Bound".into()),
+							capacity: req,
+							..Default::default()
+						}),
+					};
+					claims.insert(claim_name, pvc);
+				}
+			}
 		}
 		Ok(p)
 	}
@@ -528,27 +773,33 @@ impl KubeTransport for Cluster {
 			anyhow::bail!("simulated retirement failure");
 		}
 		pass(&self.pod_deletion).await;
-		let mut pods = self.pods.lock().unwrap();
-		if let Some(p) = pods.get(name) {
-			anyhow::ensure!(p.metadata.uid.as_deref() == Some(uid));
-		}
-		if self.evict_on_delete.lock().unwrap().as_deref() == Some(name) {
-			pods.remove(name);
-			return Ok(());
-		}
-		if let Some(held) = pods.get_mut(name)
-			&& !held.finalizers().is_empty()
+		let mut removed_uid = None;
 		{
-			if held.metadata.deletion_timestamp.is_none() {
-				ended(held);
+			let mut pods = self.pods.lock().unwrap();
+			if let Some(p) = pods.get(name) {
+				anyhow::ensure!(p.metadata.uid.as_deref() == Some(uid));
 			}
-			anyhow::bail!("the Pod still exists");
+			if self.evict_on_delete.lock().unwrap().as_deref() == Some(name) {
+				if let Some(pod) = pods.remove(name) {
+					removed_uid = pod.metadata.uid.clone();
+				}
+			} else if let Some(held) = pods.get_mut(name)
+				&& !held.finalizers().is_empty()
+			{
+				if held.metadata.deletion_timestamp.is_none() {
+					ended(held);
+				}
+				anyhow::bail!("the Pod still exists");
+			} else if let Some(mut pod) = pods.remove(name) {
+				removed_uid = pod.metadata.uid.clone();
+				if let Some(successor) = self.replace_on_delete.lock().unwrap().take() {
+					pod.metadata.uid = Some(successor);
+					pods.insert(name.into(), pod);
+				}
+			}
 		}
-		if let Some(mut pod) = pods.remove(name)
-			&& let Some(successor) = self.replace_on_delete.lock().unwrap().take()
-		{
-			pod.metadata.uid = Some(successor);
-			pods.insert(name.into(), pod);
+		if let Some(uid) = removed_uid {
+			self.gc_owned_claims(&uid);
 		}
 		Ok(())
 	}
@@ -572,7 +823,9 @@ impl KubeTransport for Cluster {
 		Ok(pod.clone())
 	}
 	async fn resize(&self, name: &str, patch: Value) -> Result<Pod> {
-		self.patch(name, patch).await
+		let pod = self.patch(name, patch.clone()).await?;
+		self.resizes.lock().unwrap().push((name.to_owned(), patch));
+		Ok(pod)
 	}
 	fn watch(&self, _: &str) -> Watch {
 		Box::pin(futures::stream::pending())
@@ -602,6 +855,12 @@ impl KubeTransport for Cluster {
 			std::future::pending::<()>().await;
 		}
 		let mut claim = self.claim(name);
+		if let Some(c) = claim.as_mut()
+			&& c.metadata.deletion_timestamp.is_some()
+			&& self.omit_deleting_claim_uid.load(Ordering::SeqCst)
+		{
+			c.metadata.uid = None;
+		}
 		if let Some(c) = claim.as_mut()
 			&& self.unbound(c)
 		{
@@ -722,7 +981,8 @@ impl KubeTransport for Cluster {
 		claims.remove(name);
 		Ok(())
 	}
-	async fn apply_policy(&self, _: &NetworkPolicy) -> Result<()> {
+	async fn apply_policy(&self, policy: &NetworkPolicy) -> Result<()> {
+		self.policies.lock().unwrap().push(json!(policy));
 		Ok(())
 	}
 	async fn exec(&self, mut r: Exec) -> Execution {
@@ -731,6 +991,20 @@ impl KubeTransport for Cluster {
 		unfence(&mut r.command);
 		let cmd = r.command.join(" ");
 		let mut payload = serde_json::from_slice::<Value>(&r.input).unwrap_or(Value::Null);
+		if cmd.contains("script_launch.py") && r.command.last().is_some_and(|s| s == "stdin") {
+			return self.launch(r).await;
+		}
+		if r.command.get(1).is_some_and(|s| s == "guest-exec")
+			&& let Some(folder) = r.command.last().filter(|s| s.contains("aidash-script-"))
+		{
+			let mut staged = self.staged.lock().unwrap();
+			if r.input.is_empty() {
+				staged.remove(folder);
+			} else {
+				staged.insert(folder.clone(), r.input.clone());
+			}
+			return output(vec![]);
+		}
 		let result = if self.incompatible_peer.is_some_and(|peer| {
 			cmd.contains(peer)
 				&& (cmd.ends_with("--capabilities") || cmd.ends_with("-helper manifest"))
@@ -771,6 +1045,7 @@ impl KubeTransport for Cluster {
 					}
 					json!({"ready":true})
 				}
+				Some("v2_usage") => json!({"memory_current_bytes":500 << 20,"cpu_usage_usec":1000}),
 				Some("v2_storage_usage") => {
 					json!({"capacity_bytes":4294967296_u64,"used_bytes":1073741824_u64,"available_bytes":3221225472_u64})
 				}
@@ -837,6 +1112,13 @@ impl KubeTransport for Cluster {
 			json!({"pod_uid":r.command[2],"memory_bytes":4096,"memory_limit":2147483648_u64,"threads":threads,"process_limit":limit})
 		} else if r.command.get(1).is_some_and(|s| s == "probe") {
 			let n = self.guest_limit.lock().unwrap().unwrap_or(128);
+			if r.command.last().is_some_and(|arg| arg == "user-fork")
+				&& self.lose_fork_reply.swap(false, Ordering::SeqCst)
+			{
+				let mut lost = output(vec![]);
+				lost.outcome = Outcome::Unknown("containerManager.WaitPID: EOF".into());
+				return lost;
+			}
 			let leaked = self.leak_fork_limit.load(Ordering::SeqCst)
 				&& self
 					.commands
@@ -880,14 +1162,15 @@ impl KubeTransport for Cluster {
 			}
 			let fenced = {
 				let mut wiped = self.wiped_clears.lock().unwrap();
+				let entry = wiped.entry(r.pod.clone()).or_insert(0);
 				if op == "wipe_thread" {
 					assert!(payload["ticket"].is_string());
 				}
 				if matches!(op, "clear_thread" | "wipe_thread") {
 					let counted = payload["clears"].as_u64();
-					*wiped = (*wiped).max(counted.expect("a wipe carries its count"));
+					*entry = (*entry).max(counted.expect("a wipe carries its count"));
 				}
-				op == "patch" && *wiped > payload["clears"].as_u64().unwrap_or(0)
+				op == "patch" && *entry > payload["clears"].as_u64().unwrap_or(0)
 			};
 			let result = match op {
 				"write" => json!({"size":2}),
@@ -959,6 +1242,14 @@ impl KubeTransport for Cluster {
 			let ended = proofs
 				.get_mut(id)
 				.is_some_and(|proof| std::mem::replace(&mut proof.2, true));
+			// Processes a script left behind are supervised under its own key.
+			let parent = id
+				.strip_suffix(".left")
+				.filter(|parent| self.ends.lock().unwrap().contains_key(*parent))
+				.and_then(|parent| proofs.get(parent).cloned());
+			if let Some((run, key, _)) = parent {
+				proofs.insert(id.clone(), (run, key, true));
+			}
 			if leaves && !ended {
 				let (run, key, _) = proofs[id].clone();
 				proofs.insert(left.clone(), (run, key, false));
@@ -988,7 +1279,16 @@ impl KubeTransport for Cluster {
 			if self.fail_result_for.lock().unwrap().as_ref() == Some(id) {
 				return failed();
 			}
-			if let Some((run, key, true)) = self.proofs.lock().unwrap().get(id) {
+			let ended = {
+				let ends = self.ends.lock().unwrap();
+				let proofs = self.proofs.lock().unwrap();
+				ends.get(id)
+					.zip(proofs.get(id))
+					.map(|(end, (run, key, _))| self.signed(id, run, key, end))
+			};
+			if let Some(ended) = ended {
+				ended
+			} else if let Some((run, key, true)) = self.proofs.lock().unwrap().get(id) {
 				if self.hang_after_result_of.lock().unwrap().as_ref() == Some(id) {
 					self.pod_reads_hang.store(true, Ordering::SeqCst);
 				}

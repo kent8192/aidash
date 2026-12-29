@@ -215,12 +215,16 @@ spec:
 {{- $image := required "execution.sandboxImage must be digest pinned" $e.sandboxImage -}}
 {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" $image) -}}{{ fail "execution.sandboxImage must be digest pinned" }}{{- end }}
 
-{{- $_ := required "execution.runner requires capabilities.storage.existingClaim: the application capability profile keeps its objects there" .Values.capabilities.storage.existingClaim }}
+{{- $blobStorage := include "aidash.capabilityBlobStorage" . -}}
+{{- if not $blobStorage -}}{{ fail "execution.runner requires capabilities.storage.type (gcs or s3) and capabilities.storage.bucket: Kubernetes deployments store capability objects in Object Storage (ADR 0276)" }}{{- end }}
 ---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ $name }}-runner
+  {{- with $e.runner.serviceAccount.annotations }}
+  annotations: {{ toYaml . | nindent 4 }}
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -291,33 +295,6 @@ roleRef:
   kind: ClusterRole
   name: {{ $cluster }}-storage-capacity
 {{- end }}
-{{- with $e.runner.externalAgentJobs }}
-{{- if and .enabled (ne (.snapshotStrategy | default "serialized") "serialized") }}
----
-# A copied profile holds credentials. The Runner makes one only on a storage
-# class that deletes the volume with its claim, so it must read the class.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ $cluster }}-external-agent-storage
-rules:
-  - apiGroups: [storage.k8s.io]
-    resources: [storageclasses]
-    resourceNames: [{{ required "execution.runner.externalAgentJobs.storageClassName is required" .storageClassName | quote }}]
-    verbs: [get]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: {{ $cluster }}-external-agent-storage
-subjects:
-  - { kind: ServiceAccount, name: {{ $name }}-runner, namespace: {{ $.Release.Namespace | quote }} }
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: {{ $cluster }}-external-agent-storage
-{{- end }}
-{{- end }}
 {{- range $binding := list (dict "namespace" $sandbox "role" "sandbox") (dict "namespace" $trusted "role" "guard") }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -357,20 +334,6 @@ metadata:
 subjects:
   - { kind: ServiceAccount, name: {{ $name }}-runner, namespace: {{ .Release.Namespace | quote }} }
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $cluster }}-runtime }
-{{- if not $e.runner.journal.existingClaim }}
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: {{ $name }}-journal
-  annotations: { helm.sh/resource-policy: keep }
-spec:
-  accessModes: [ReadWriteOnce]
-  {{- with $e.runner.journal.storageClassName }}
-  storageClassName: {{ . | quote }}
-  {{- end }}
-  resources: { requests: { storage: {{ $e.runner.journal.size }} } }
-{{- end }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -378,15 +341,15 @@ metadata:
   name: {{ $name }}-profile
 data:
   profile.json: |-
-    {{- $runner := dict "journal" "/var/lib/aidash/journal" "namespace" $sandbox "image" $image "runtime_class" $runtime "kubectl" "/usr/local/bin/kubectl" "listen_host" "0.0.0.0" "listen_port" 8949 "node_selector" $selector "tolerations" $tolerations "node_guard" (dict "namespace" $trusted "selector" (printf "aidash.run/guard=%s" .Release.Name) "container" "guard" "command" (list "/opt/aidash/aidash-node-guard")) }}
+    {{- $runner := dict "namespace" $sandbox "image" $image "runtime_class" $runtime "kubectl" "/usr/local/bin/kubectl" "listen_host" "0.0.0.0" "listen_port" 8949 "node_selector" $selector "tolerations" $tolerations "node_guard" (dict "namespace" $trusted "selector" (printf "aidash.run/guard=%s" .Release.Name) "container" "guard" "command" (list "/opt/aidash/aidash-node-guard")) }}
     {{- if hasKey $e.runner "uncertainRetentionSeconds" }}{{- $_ := set $runner "uncertain_retention_seconds" $e.runner.uncertainRetentionSeconds }}{{- end }}
     {{- with $e.runner.externalAgentJobs }}
     {{- if .enabled }}
     {{- $acpImage := required "execution.runner.externalAgentJobs.image must be digest pinned" .image }}
     {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" $acpImage) }}{{- fail "execution.runner.externalAgentJobs.image must be digest pinned" }}{{- end }}
-    {{- $storage := required "execution.runner.externalAgentJobs.storageClassName is required" .storageClassName }}
     {{- $proxyIP := required "execution.runner.externalAgentJobs.proxyIP is required" .proxyIP }}
-    {{- $acp := dict "image" $acpImage "storage_class" $storage "proxy_ip" $proxyIP "proxy_port" (int .proxyPort) }}
+    {{- $controlEndpoint := .controlEndpoint | default (printf "http://%s-backend.%s.svc:8080" $.Release.Name $.Release.Namespace) }}
+    {{- $acp := dict "image" $acpImage "proxy_ip" $proxyIP "proxy_port" (int .proxyPort) "control_endpoint" $controlEndpoint "control_namespace" $.Release.Namespace "control_selector" (dict "app.kubernetes.io/instance" $.Release.Name "app.kubernetes.io/component" "server") }}
     {{- $gatewayPort := int (.gatewayPort | default 0) }}
     {{- if or $e.egress.enabled .gatewayIP (gt $gatewayPort 0) .gatewayOrigin }}
     {{- $gatewayIP := .gatewayIP | default (ternary $e.egress.clusterIP "" $e.egress.enabled) }}
@@ -419,13 +382,16 @@ data:
     {{- end }}
     {{- $_ := set $acp "extra_gateways" $extraGateways }}
     {{- end }}
-    {{- if ne (.snapshotStrategy | default "serialized") "serialized" }}
-    {{- $_ := set $acp "snapshot_strategy" .snapshotStrategy }}
+    {{- if .snapshotHarnesses }}
     {{- $_ := set $acp "snapshot_harnesses" .snapshotHarnesses }}
-    {{- $_ := set $acp "snapshot_wait_seconds" (int .snapshotWaitSeconds) }}
     {{- end }}
     {{- $_ := set $runner "external_agent_jobs" $acp }}
     {{- end }}
+    {{- end }}
+    {{- with $e.runner.appPods.image }}
+    {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" .) }}{{- fail "execution.runner.appPods.image must be digest pinned" }}{{- end }}
+    {{- if not (and $e.pods.enabled $e.egress.enabled) }}{{- fail "execution.runner.appPods.image needs execution.pods.enabled and execution.egress.enabled: an app reaches the App API only through the Egress gateway" }}{{- end }}
+    {{- $_ := set $runner "app_pods" (dict "image" .) }}
     {{- end }}
     {{- $profile := dict "runner" $runner -}}
     {{- toJson (mergeOverwrite (deepCopy $e.limits) $profile) | nindent 4 }}
@@ -464,16 +430,26 @@ data:
   {{- end }}
 ---
 apiVersion: apps/v1
-kind: {{ include "aidash.workloadKind" . }}
+kind: Deployment
 metadata:
   name: {{ $name }}-runner
 spec:
-  replicas: 1
-  {{- include "aidash.workloadRollout" (dict "kind" (include "aidash.workloadKind" .) "name" (printf "%s-runner" $name) "deployment" "strategy: { type: Recreate }") | nindent 2 }}
+  {{- $runnerReplicas := 1 }}
+  {{- if and (hasKey $e.runner "replicas") (not (kindIs "invalid" $e.runner.replicas)) }}{{- $runnerReplicas = int $e.runner.replicas }}{{- end }}
+  replicas: {{ $runnerReplicas }}
+  progressDeadlineSeconds: 300
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
   selector: { matchLabels: { aidash.run/runner: {{ .Release.Name | quote }} } }
   template:
     metadata:
-      labels: { aidash.run/runner: {{ .Release.Name | quote }} }
+      labels:
+        aidash.run/runner: {{ .Release.Name | quote }}
+        aidash.run/runner-role: standby
+        {{- if include "aidash.needsMetadataServer" . }}
+        aidash.run/metadata-server: allowed
+        {{- end }}
       annotations:
         checksum/profile: {{ toJson $e | sha256sum }}
     spec:
@@ -495,6 +471,12 @@ spec:
           args: [/opt/aidash/aidash-runner]
           env:
             - { name: AIDASH_CAPABILITY_PROFILE, value: /etc/aidash/profile.json }
+            - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $ "role" "aidash_runner") | quote }} }
+            {{- include "aidash.databaseAuthEnv" (dict "root" $ "role" "aidash_runner") | nindent 12 }}
+            - { name: AIDASH_RUNNER_BLOB_STORAGE, value: {{ $blobStorage | quote }} }
+            - { name: AIDASH_RUNNER_POD_NAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+            - { name: AIDASH_RUNNER_POD_NAMESPACE, valueFrom: { fieldRef: { fieldPath: metadata.namespace } } }
+            - { name: AIDASH_RUNNER_READY_FILE, value: /tmp/aidash-runner-leader }
             {{- if $e.pods.enabled }}
             - { name: AIDASH_EXECUTION_POD_CONFIG, value: /etc/aidash/execution-pods.json }
             {{- end }}
@@ -505,29 +487,55 @@ spec:
           ports: [{ name: http, containerPort: 8949 }]
           resources: {{ toYaml $e.runner.resources | nindent 12 }}
           startupProbe: { tcpSocket: { port: http }, periodSeconds: 5, failureThreshold: 120 }
+          livenessProbe:
+            {{- include "aidash.workloadReady" 8949 | nindent 12 }}
+            periodSeconds: 10
+            failureThreshold: 6
           readinessProbe:
             {{- include "aidash.workloadReady" 8949 | nindent 12 }}
             periodSeconds: 5
           volumeMounts:
             {{- include "aidash.materialMounts" $ | nindent 12 }}
             - {{ include "aidash.enrolmentMount" $ | nindent 14 | trim }}
+            - { name: tmp, mountPath: /tmp }
             - { name: profile, mountPath: /etc/aidash, readOnly: true }
-            - { name: journal, mountPath: /var/lib/aidash/journal }
       volumes:
         {{- include "aidash.materialVolumes" $ | nindent 8 }}
         - {{ include "aidash.enrolmentVolume" $ | nindent 10 | trim }}
+        - { name: tmp, emptyDir: { sizeLimit: {{ $e.runner.tmpSizeLimit | default "2Gi" | quote }} } }
         - { name: profile, configMap: { name: {{ $name }}-profile } }
-        - name: journal
-          persistentVolumeClaim:
-            claimName: {{ $e.runner.journal.existingClaim | default (printf "%s-journal" $name) | quote }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: {{ $name }}-runner
 spec:
-  selector: { aidash.run/runner: {{ .Release.Name | quote }} }
+  selector:
+    aidash.run/runner: {{ .Release.Name | quote }}
+    aidash.run/runner-role: leader
   ports: [{ name: http, port: 8949, targetPort: http }]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-runner-lease-label
+  namespace: {{ $.Release.Namespace | quote }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-runner-lease-label
+  namespace: {{ $.Release.Namespace | quote }}
+subjects:
+  - { kind: ServiceAccount, name: {{ $name }}-runner, namespace: {{ $.Release.Namespace | quote }} }
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-runner-lease-label
 ---
 # The Runner reads its bearer token only after accepting a connection, so
 # unauthenticated peers elsewhere in a shared cluster must not reach it at all:
@@ -541,10 +549,12 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
-        # A migration Job runs the application image as `migration`.
+        # A migration Job runs the application image as `migration`. A Preview
+        # gateway apart from the server starts App Pods, and the Runner's
+        # listener refuses everything else it asks for.
         - podSelector:
             matchLabels: { app.kubernetes.io/instance: {{ .Release.Name | quote }} }
-            matchExpressions: [{ key: app.kubernetes.io/component, operator: In, values: [server, worker, migration] }]
+            matchExpressions: [{ key: app.kubernetes.io/component, operator: In, values: {{ include "aidash.runnerCallers" . }} }]
         {{- range $e.runner.ingress.podSelectors }}
         - podSelector: { matchLabels: {{ toJson . }} }
         {{- end }}

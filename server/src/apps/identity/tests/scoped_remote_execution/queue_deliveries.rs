@@ -205,14 +205,13 @@ async fn scoped_delivery_commands_enforce_binding_actor_and_revocation_without_r
 	counts_zero_read_grants(&p).await;
 
 	// 5. Grant revocation blocks subsequent queue_delivery_read and queue_delivery_decide calls.
-	let (status, revoked) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
-		json!({}),
-	)
-	.await;
+	let (status, revoked) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
+			json!({}),
+		)
+		.await;
 	assert_eq!(status, 200, "{revoked}");
 
 	for (op, data) in [

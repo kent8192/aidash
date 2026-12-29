@@ -57,7 +57,7 @@ async fn in_live<'o, T: Send + 'static>(
 	+ Send
 	+ 'o,
 ) -> Result<T> {
-	let record = repository.load(id).await?;
+	let record = repository.load(outside, id).await?;
 	let intent: Intent = serde_json::from_value(record.binding.clone())?;
 	if record.cancelled
 		|| intent.target_node != source
@@ -170,7 +170,12 @@ pub async fn request(
 	if prepared.intent_id != input.id || prepared.node_id != input.node_id {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
-	if prepared.prepared {
+	if prepared.prepared
+		&& matches!(
+			prepared.status.phase(true),
+			aidash_domain::generation::lifecycle::Phase::Prepared
+				| aidash_domain::generation::lifecycle::Phase::Active
+		) {
 		let agent_subject = aidash_domain::agent_subject(
 			&input.node_id,
 			&prepared.agent.id,
@@ -249,7 +254,7 @@ pub async fn cancel(
 	let Some(Principal::Subject { tenant, .. }) = repository.principal() else {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 	};
-	let record = repository.load(id).await?;
+	let record = repository.load(outside, id).await?;
 	let intent: Intent = serde_json::from_value(record.binding)?;
 	if intent.task.id != task
 		|| record.tenant != *tenant
@@ -274,7 +279,7 @@ pub async fn cancel(
 	})
 	.await?;
 	if let Err(error) =
-		super::maintenance::deliver_cancel(maintenance, id, &intent.target_node).await
+		super::maintenance::deliver_cancel(outside, maintenance, id, &intent.target_node).await
 	{
 		maintenance.warn_cancel(id, &error, false);
 	}

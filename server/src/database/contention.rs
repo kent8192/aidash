@@ -3,7 +3,7 @@
 //! Every transaction opened in a Tenant or No-Tenant scope carries
 //! `application_name = aidash:<operation>@<file>:<line>`. The operation is the
 //! innermost [`operation`] label of the task, and the location is the caller of
-//! `Pool::begin`. A refused statement (SQLSTATE 55P03, or 40P01 for a deadlock
+//! `Pool::begin_with`. A refused statement (SQLSTATE 55P03, or 40P01 for a deadlock
 //! victim) is counted by relation and operation. Where a caller knows the
 //! refused row, [`sample_holder`] reads that row's `xmax` from a separate
 //! connection. Row locks are not listed in `pg_locks`, so the row is the only
@@ -209,7 +209,10 @@ pub(crate) fn sample_holder(pool: &Pool, scope: &TenancyScope, table: &'static s
 	let scope = scope.clone();
 	let refused_operation = current();
 	tokio::spawn(operation("contention_sample", async move {
-		match holders(&pool, &scope, table, row).await {
+		let sampled = super::run_owner(super::run_root(async |outside| {
+			holders(outside, &pool, &scope, table, row).await
+		}));
+		match sampled.await {
 			Ok(holders) => {
 				let report = HolderReport {
 					table,
@@ -241,12 +244,13 @@ fn key_column(table: &'static str) -> &'static str {
 }
 
 async fn holders(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	scope: &TenancyScope,
 	table: &'static str,
 	row: Uuid,
 ) -> crate::Result<Vec<Holder>> {
-	let mut tx = pool.begin(scope).await?;
+	let mut tx = pool.begin_with(outside, scope).await?;
 	let xmax: Option<String> = super::native::query_scalar(
 		&Query::select()
 			.expr(Expr::cust("xmax::text"))

@@ -3,7 +3,7 @@ use super::*;
 use crate::ports::authorization::guard::{RunGuardScope, UseRecheckScope};
 use aidash_domain::ForbiddenReason;
 use aidash_domain::{
-	RunControl, RunPhase, Task, TaskStatus,
+	Task,
 	policy::{PolicyBundle, Resource},
 	registry::{Entry, bindings::BindingSnapshot},
 };
@@ -15,24 +15,15 @@ use uuid::Uuid;
 #[fixture]
 fn run() -> RunMetadata {
 	RunMetadata {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::from_u128(1),
 		task_id: Uuid::from_u128(2),
 		thread_id: Uuid::from_u128(3),
 		home_node: "aidash://local/brave-otter-k3m9q2xa".into(),
 		agent_id: "producer".into(),
 		agent_version: "1.0.0".into(),
-		phase: RunPhase::Ready,
-		control: RunControl::Active,
-		step: 0,
 		revision: 5,
-		observed_input_seq: 0,
 		ledger_worker_ready: false,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at: Utc::now(),
+		..crate::test_support::ready_run_metadata(Utc::now())
 	}
 }
 struct Scope {
@@ -181,20 +172,8 @@ impl RunGuardScope for Scope {
 			id,
 			thread_id: Uuid::from_u128(3),
 			title: "Saved task".into(),
-			description: String::new(),
-			status: TaskStatus::Open,
-			goal: None,
-			outcome: None,
-			outcome_reason: None,
-			requirements: json!({}),
-			owner: None,
-			created_by: "creator".into(),
-			dependencies: vec![],
-			parent_id: None,
-			task_model: None,
-			started_by_duty: None,
 			revision: 7,
-			created_at: Utc::now(),
+			..crate::test_support::open_task("creator".into(), Utc::now())
 		})
 	}
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource> {
@@ -334,10 +313,21 @@ async fn a_changed_immutable_definition_cannot_replace_the_admitted_one(
 	#[case] dependency: &str,
 ) {
 	scope.changed = Some(dependency.into());
-	assert!(matches!(
-		authorize(&mut scope, &run, true).await,
-		Err(Error::Conflict(_))
-	));
+	let version = scope
+		.snapshot
+		.definitions
+		.iter()
+		.find(|definition| definition.identity.id == dependency)
+		.unwrap()
+		.identity
+		.version
+		.clone();
+	let refusal = authorize(&mut scope, &run, true).await;
+	assert!(
+		matches!(&refusal, Err(Error::Conflict(message))
+			if *message == format!("admitted definition changed: {dependency}@{version}")),
+		"{refusal:?}"
+	);
 }
 /// The Node serves the built-in Memory of its own release under the version an
 /// earlier release used. A Run of that release resumes with the exact bytes it

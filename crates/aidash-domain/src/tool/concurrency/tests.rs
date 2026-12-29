@@ -56,9 +56,6 @@ fn only_provider_verified_reads_declare_shared_read() {
 		"workspace_read",
 		"workspace_observe",
 		"workspace_wait",
-		"skill_read",
-		"skill_list",
-		"skill_load",
 		"file_read",
 		"file_search",
 		"shell",
@@ -101,8 +98,6 @@ fn only_provider_verified_reads_declare_shared_read() {
 			"memory_list",
 			"memory_grep",
 			"memory_read",
-			"skill_list",
-			"skill_load",
 			"file_read",
 			"file_search"
 		]
@@ -160,34 +155,13 @@ fn file_reads_are_bounded_by_the_node_ceiling_and_media_stays_sequential(
 }
 
 #[test]
-fn skill_loads_exclude_skill_record_users_and_file_reads() {
-	let load = core_call(
-		"skill_load",
-		&json!({"skill_id":"00000000-0000-0000-0000-000000000001","expected_digest":"d"}),
-		CEILINGS,
-	)
-	.unwrap();
-	let list = core_call("skill_list", &json!({"limit":2}), CEILINGS).unwrap();
+fn file_search_reserves_its_json_ceiling() {
 	let search = core_call(
 		"file_search",
 		&json!({"query":"x","mode":"literal","scope":"working"}),
 		CEILINGS,
 	)
 	.unwrap();
-	let read = core_call(
-		"file_read",
-		&json!({"file_id":"00000000-0000-0000-0000-000000000001","representation":"text"}),
-		CEILINGS,
-	)
-	.unwrap();
-	assert!(load.conflicts(&load.clone()));
-	assert!(load.conflicts(&list));
-	assert!(!list.conflicts(&list.clone()));
-	// The load's transaction locks the Working Area row FOR UPDATE.
-	assert!(load.conflicts(&search));
-	assert!(load.conflicts(&read));
-	assert!(!list.conflicts(&search));
-	assert_eq!(list.output_bytes, 2 * SKILL_METADATA_BYTES);
 	assert_eq!(search.output_bytes, CEILINGS.search_bytes);
 	assert_eq!(search.output, OutputKind::Json);
 }
@@ -208,8 +182,6 @@ fn undeclared_operations_have_no_concurrent_derivation() {
 #[rstest]
 #[case::search("file_search", json!({"query":"x","mode":"literal","scope":"working"}), true)]
 #[case::read("file_read", json!({"file_id":"00000000-0000-0000-0000-000000000000","representation":"text"}), true)]
-#[case::list("skill_list", json!({}), true)]
-#[case::load("skill_load", json!({"skill_id":"00000000-0000-0000-0000-000000000000","expected_digest":"d"}), false)]
 #[case::media("file_read", json!({"file_id":"00000000-0000-0000-0000-000000000000","representation":"model_input"}), false)]
 #[case::write("file_write", json!({}), false)]
 fn only_calls_sharing_every_resource_take_shared_locks(

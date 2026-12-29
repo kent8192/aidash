@@ -4,12 +4,17 @@ use crate::apps::registry::workbench::models::AgentTestSession;
 use reinhardt::injectable;
 
 /// Remove ordinary test payloads. The metadata and expiry marker remain.
-pub async fn purge_expired(pool: &crate::database::native::Pool) -> Result<u64> {
+pub async fn purge_expired(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &crate::database::native::Pool,
+) -> Result<u64> {
 	let scope = aidash_application::tenancy::TenancyScope::Deployment(
 		aidash_application::tenancy::DeploymentScopeReason::Retention,
 	);
-	pool.atomic(&scope, async |tx| AgentTestSession::purge(tx).await)
-		.await
+	pool.atomic_with(outside, &scope, async |tx| {
+		AgentTestSession::purge(tx).await
+	})
+	.await
 }
 
 pub use crate::apps::registry::workbench::serializers::test::{TestInput, TestLimits, TestSession};
@@ -177,7 +182,9 @@ impl BehavioralTests {
 			)),
 		) {
 			// No job was launched, so persist a known failure and release the admitted active slot.
-			aidash_application::registry::workbench::sandbox::execution::settle(
+			crate::database::run_owner(crate::database::run_root(async |outside| {
+				aidash_application::registry::workbench::sandbox::execution::settle(
+				outside,
 				repository.as_ref(),
 				session_id,
 				&message,
@@ -187,6 +194,8 @@ impl BehavioralTests {
 					),
 				),
 			)
+			.await
+			}))
 			.await?;
 			return Err(error.into());
 		}

@@ -5,6 +5,7 @@ use aidash_domain::{
 	agent_plugin::ConnectionCause,
 	oauth_connections::{ClientRef, ConnectionState, OAuthConnection},
 };
+use aidash_server::database::test_root;
 use aidash_server::tool::{PluginTool, Tool, ToolContext};
 use reinhardt::query::{ExprTrait, QueryStatementBuilder};
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
@@ -50,14 +51,7 @@ async fn install(p: &mut Pair, resource: &str) -> (Value, Value) {
 	p.a.store.keyless.permit_origin_of(resource).unwrap();
 	p.b.store.keyless.permit_origin_of(resource).unwrap();
 	let token = common::tenant_token(&p.b.store, "acme").await;
-	let (_, mut agent) = request(
-		&p.ba,
-		&token,
-		"GET",
-		"/api/registry/research/1.0.0",
-		Value::Null,
-	)
-	.await;
+	let (_, mut agent) = p.ba.get_as(&token, "/api/registry/research/1.0.0").await;
 	agent
 		.as_object_mut()
 		.unwrap()
@@ -74,36 +68,33 @@ async fn install(p: &mut Pair, resource: &str) -> (Value, Value) {
 	agent["config"]["bindings"].as_array_mut().unwrap().push(json!({"kind":"tool","target":{"registry_deployment":p.b.config.deployment,"id":"personal-http","version":"1.0.0"},"alias":"personal_http"}));
 	for entry in [tool.clone(), http.clone(), agent] {
 		let id = entry["id"].clone();
-		let (status, result) = request(&p.ba, &token, "POST", "/api/registry", entry).await;
+		let (status, result) = p.ba.post_as(&token, "/api/registry", entry).await;
 		assert_eq!(status, 200, "{result}");
-		let (status, result) = request(&p.ba, &token, "POST", "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":id,"version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
+		let (status, result) = p.ba.post_as(&token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":id,"version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
 		assert_eq!(status, 200, "{result}");
 	}
 	let subject = aidash_domain::agent_subject(&node_of(&p.b), "research-mcp", "1.0.0");
 	for (f, app) in [(&p.a, &p.aa), (&p.b, &p.ba)] {
-		let (_, mut policy) = request(
-			app,
-			&common::administrator_token(&f.store.pool).await,
-			"GET",
-			"/api/authorization/acme",
-			Value::Null,
-		)
-		.await;
+		let (_, mut policy) = app
+			.get_as(
+				&common::administrator_token(&f.store.pool).await,
+				"/api/authorization/acme",
+			)
+			.await;
 		policy["bundle"]["subjects"][&subject] =
 			json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
-		let (status, result) = request(
-			app,
-			&common::administrator_token(&f.store.pool).await,
-			"POST",
-			"/api/authorization/acme",
-			json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
-		)
-		.await;
+		let (status, result) = app
+			.post_as(
+				&common::administrator_token(&f.store.pool).await,
+				"/api/authorization/acme",
+				json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
+			)
+			.await;
 		assert_eq!(status, 200, "{result}");
 	}
-	let (status,result)=request(&p.aa,&p.token,"POST",&format!("/api/tasks/{}/remote-grants",p.task),json!({"id":p.grant,"node_id":node_of(&p.b),"agent":{"id":"research-mcp","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
+	let (status,result)=p.aa.post_as(&p.token, &format!("/api/tasks/{}/remote-grants",p.task), json!({"id":p.grant,"node_id":node_of(&p.b),"agent":{"id":"research-mcp","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
 	assert_eq!(status, 200, "{result}");
-	let (status, result) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	let (status, result) = p.aa.post_as(&p.token, &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{result}");
 	p.admission = serde_json::from_value(result["admission_id"].clone()).unwrap();
 	(tool, http)
@@ -116,13 +107,18 @@ async fn seed_connection(p: &Pair, resource: &str, subject: &str, expired: bool)
 	};
 	let id = Uuid::now_v7();
 	let secret = service.store.connection_resource(id);
-	service.store.create_connection("acme", id).await.unwrap();
-	let payload = json!({"access_token":CANARY,"refresh_token":null,"expires_at":null,"scope":["read"],"redirect_uri":"https://aidash.example/callback"});
-	let version = service
-		.store
-		.add_version("acme", &secret, &payload.to_string().into())
+	test_root(async |outside| service.store.create_connection(outside, "acme", id).await)
 		.await
 		.unwrap();
+	let payload = json!({"access_token":CANARY,"refresh_token":null,"expires_at":null,"scope":["read"],"redirect_uri":"https://aidash.example/callback"});
+	let version = aidash_server::database::test_root(async |outside| {
+		service
+			.store
+			.add_version(outside, "acme", &secret, &payload.to_string().into())
+			.await
+	})
+	.await
+	.unwrap();
 	let now = chrono::Utc::now();
 	let row = OAuthConnection {
 		id,
@@ -145,7 +141,7 @@ async fn seed_connection(p: &Pair, resource: &str, subject: &str, expired: bool)
 	};
 	let (winner, _) = service
 		.repository
-		.find_or_insert_pending(&owner, &resource, &row)
+		.find_or_insert_pending(&owner, resource, &row)
 		.await
 		.unwrap();
 	if winner.state != ConnectionState::Active {
@@ -367,12 +363,13 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 	wrong["idempotency_key"] = json!("wrong-resource");
 	assert_eq!(peer(&p, "mcp.connection_call", wrong).await.0, 403);
 	// HTTP personal secrets also remain at Home; even control-shaped tool JSON is opaque.
-	let secret =
+	let secret = test_root(async |outside| {
 		p.a.store
 			.tenant_secrets
 			.as_ref()
 			.unwrap()
 			.put_owned(
+				outside,
 				"acme",
 				Some("alice"),
 				"personal-api",
@@ -384,7 +381,9 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 				"alice",
 			)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let http_tool = PluginTool {
 		entry: serde_json::from_value(http.clone()).unwrap(),
 		alias: "personal_http".into(),
@@ -394,13 +393,14 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 			p.b.store.tool_clients.clone(),
 		),
 	};
+	let body = aidash_domain::agent_result::outside_body;
 	for (shape, expected) in [
-		("fallback", json!({"outcome":"not_personal"})),
-		("null", Value::Null),
+		("fallback", body(json!({"outcome":"not_personal"}))),
+		("null", body(Value::Null)),
 		("failure", call_failed()),
 		(
 			"connection",
-			json!({"error":"connection_required","resource":"tool-owned-json"}),
+			body(json!({"error":"connection_required","resource":"tool-owned-json"})),
 		),
 	] {
 		let key = format!("http-{shape}");
@@ -530,33 +530,31 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 	);
 	assert_eq!(mcp.all_calls().len(), before);
 	assert!(
-		!store
-			.versions("acme", &store.connection_resource(connection))
-			.await
-			.unwrap()
-			.is_empty()
+		!aidash_server::database::test_root(async |outside| store
+			.versions(outside, "acme", &store.connection_resource(connection))
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
 	);
 	// Changing the source root to a service must bypass both personal lookup
 	// and existing replay, while preserving the executor's shared/anonymous option.
-	let (_, mut policy) = request(
-		&p.aa,
-		&common::administrator_token(&p.a.store.pool).await,
-		"GET",
-		"/api/authorization/acme",
-		Value::Null,
-	)
-	.await;
+	let (_, mut policy) =
+		p.aa.get_as(
+			&common::administrator_token(&p.a.store.pool).await,
+			"/api/authorization/acme",
+		)
+		.await;
 	policy["bundle"]["subjects"]["alice"]["kind"] = json!("service");
 	policy["bundle"]["subjects"]["alice"]["node"] =
 		json!(aidash_domain::nodes::NodeName::derived("acme"));
-	let (status, result) = request(
-		&p.aa,
-		&common::administrator_token(&p.a.store.pool).await,
-		"POST",
-		"/api/authorization/acme",
-		json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
-	)
-	.await;
+	let (status, result) =
+		p.aa.post_as(
+			&common::administrator_token(&p.a.store.pool).await,
+			"/api/authorization/acme",
+			json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
+		)
+		.await;
 	assert_eq!(status, 200, "{result}");
 	let rows = journal(&p).await;
 	let requests = mcp.all_calls().len();

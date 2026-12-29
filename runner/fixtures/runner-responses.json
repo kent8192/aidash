@@ -27,7 +27,7 @@
     "scenario": "pod_ensure",
     "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/ensure",
     "status": 200,
-    "wire": "{\"protocol\":\"aidash-runner/3\",\"pod\":\"scratch-84b84d4b5bbd86af8aa6790a9db9e9bc8cd9ae64f256c8c7\",\"claim\":\"task-layer-00000000-0000-0000-0000-000000000006\",\"image_changed\":false}"
+    "wire": "{\"protocol\":\"aidash-runner/3\",\"pod\":\"scratch-84b84d4b5bbd86af8aa6790a9db9e9bc8cd9ae64f256c8c7\",\"claim\":\"scratch-84b84d4b5bbd86af8aa6790a9db9e9bc8cd9ae64f256c8c7-scratch\",\"image_changed\":false}"
   },
   {
     "scenario": "command_submit",
@@ -186,6 +186,18 @@
     "wire": "{\"storage_state\":{\"cookies\":[],\"origins\":[]}}"
   },
   {
+    "scenario": "script_run",
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/scripts/run",
+    "status": 200,
+    "wire": "{\"operation_id\":\"00000000-0000-0000-0000-000000000022\",\"status\":\"completed\",\"ok\":true,\"output\":{\"node\":\"calm-river-abcd1234\",\"total\":7.5},\"error\":null,\"image_digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"termination_confirmed\":true}"
+  },
+  {
+    "scenario": "script_stop",
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/scripts/stop",
+    "status": 200,
+    "wire": "{\"operation_id\":\"00000000-0000-0000-0000-000000000022\",\"status\":\"cancelled\",\"ok\":false,\"error\":\"the script was stopped\",\"image_digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"termination_confirmed\":true}"
+  },
+  {
     "scenario": "layer_quiesce",
     "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/layer/quiesce",
     "status": 200,
@@ -225,7 +237,7 @@
     "scenario": "pod_stop",
     "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/stop",
     "status": 200,
-    "wire": "{\"gone\":true}"
+    "wire": "{\"stopped\":true}"
   },
   {
     "scenario": "pod_delete",
@@ -243,7 +255,7 @@
     "scenario": "pod_ensure_next_generation",
     "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/ensure",
     "status": 200,
-    "wire": "{\"protocol\":\"aidash-runner/3\",\"pod\":\"scratch-980dd2471dfb652a4e70decdcca45c8bcd54d30d08899f44\",\"claim\":\"task-layer-00000000-0000-0000-0000-000000000006\",\"image_changed\":false}"
+    "wire": "{\"protocol\":\"aidash-runner/3\",\"pod\":\"scratch-980dd2471dfb652a4e70decdcca45c8bcd54d30d08899f44\",\"claim\":\"scratch-980dd2471dfb652a4e70decdcca45c8bcd54d30d08899f44-scratch\",\"image_changed\":false}"
   },
   {
     "scenario": "volume_expand",
@@ -304,6 +316,12 @@
     "path": "/v2/document-jobs",
     "status": 200,
     "wire": "{\"profile\":\"document\",\"operation_id\":\"00000000-0000-0000-0000-000000000021\",\"status\":\"accepted\",\"writer_frozen\":false,\"termination_confirmed\":false,\"acknowledged\":false,\"error\":null}"
+  },
+  {
+    "scenario": "script_test",
+    "path": "/v2/script-tests",
+    "status": 200,
+    "wire": "{\"operation_id\":\"00000000-0000-0000-0000-000000000023\",\"status\":\"completed\",\"ok\":true,\"output\":null,\"error\":null,\"image_digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"termination_confirmed\":true}"
   },
   {
     "scenario": "observations_initial",

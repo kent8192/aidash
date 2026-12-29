@@ -1,3 +1,4 @@
+import { chromiumOptions } from "../playwright-browser.mjs";
 import { chromium } from "@playwright/test";
 import assert from "node:assert/strict";
 
@@ -5,7 +6,7 @@ const baseURL = process.env.AIDASH_E2E_URL;
 assert(baseURL, "AIDASH_E2E_URL is required");
 const administrator = process.env.AIDASH_E2E_DEPLOYMENT_ADMINISTRATOR_TOKEN;
 assert(administrator, "AIDASH_E2E_DEPLOYMENT_ADMINISTRATOR_TOKEN is required");
-const browser = await chromium.launch({ headless: true });
+const browser = await chromium.launch(chromiumOptions);
 try {
   const context = await browser.newContext({
     baseURL,

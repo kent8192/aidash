@@ -1,11 +1,11 @@
 // Nested futures of the Router and the Duty tests exceed the default query depth.
-#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../tests/support/fixtures.rs"]
-mod common;
-#[path = "../../tests/support/late_subnode.rs"]
-mod late_subnode;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::late_subnode;
 use common::upstream_fixtures;
 use common::{
 	bootstrap, cleanup, request, tus_metadata, tus_reference, tus_request, tus_upload,
@@ -18,6 +18,28 @@ use futures_util::{
 use serde_json::json;
 use std::sync::Arc;
 
+/// Polls pass through the untagged Envelope before reaching HTTP and model
+/// callers. RuntimeResult silently drops any missing operation fields (#1384).
+#[test]
+fn runtime_envelopes_preserve_all_operation_fields() {
+	use aidash_server::capabilities::serializers::contracts::{OperationResult, RuntimeResult};
+	let mut operation = json!(schemars::schema_for!(OperationResult));
+	let runtime = json!(schemars::schema_for!(RuntimeResult));
+	let fields = operation["properties"].as_object_mut().unwrap();
+	// Envelope carries these separately from its flattened result.
+	for field in [
+		"operation_id",
+		"status",
+		"area_id",
+		"generation",
+		"revision",
+		"policy_revision",
+	] {
+		fields.remove(field).unwrap();
+	}
+	assert_eq!(operation["properties"], runtime["properties"]);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn working_files_require_explicit_agent_settings(
@@ -29,15 +51,13 @@ async fn working_files_require_explicit_agent_settings(
 	let app = application.application;
 	let (mut policy, token, task) =
 		common::bootstrap_unassigned(&f, &app, "http://localhost:19999", false, false).await;
-	let mut stripped = f
-		.registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"research",
-			"1.0.0",
-		)
-		.await
-		.unwrap();
+	let mut stripped = crate::common::registry_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"research",
+		"1.0.0",
+	)
+	.await;
 	stripped.version = "1.0.1".into();
 	stripped.binding_normalization = None;
 	for name in ["file_read", "file_search"] {
@@ -46,38 +66,34 @@ async fn working_files_require_explicit_agent_settings(
 			removed.push(json!(name));
 		}
 	}
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			stripped,
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		stripped,
+	)
+	.await;
 	policy["subjects"][aidash_server::domain::qualified_agent(
 		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
 		"research",
 		"1.0.1",
 	)] = json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 	common::replace_policy(&f.store, "acme", policy.clone()).await;
-	let (status, body) = request(
-		&app,
+	let (status, body) = app.post_as(
 		&token,
-		"POST",
 		"/api/authorization/acme/catalog",
 		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.1"},"expected_revision":0,"enabled":true}),
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let (status, delegation) = request(
-		&app,
-		&token,
-		"POST",
-		&format!("/api/tasks/{task}/delegate"),
-		json!({"node_id":f.config.deployment,"agent":{"id":"research","version":"1.0.1"}}),
-	)
-	.await;
+	let (status, delegation) = app
+		.post_as(
+			&token,
+			&format!("/api/tasks/{task}/delegate"),
+			json!({"node_id":f.config.deployment,"agent":{"id":"research","version":"1.0.1"}}),
+		)
+		.await;
 	assert_eq!(status, 200, "{delegation}");
-	let (status, result) = request(&app, &token, "GET", "/api/execution-scopes", json!(null)).await;
+	let (status, result) = app.get_as(&token, "/api/execution-scopes").await;
 	assert_eq!(status, 200, "{result}");
 	assert_eq!(
 		result["items"],
@@ -179,16 +195,48 @@ impl CoreFixture {
 				aidash_server::database::run_owner(aidash_server::database::run_root(
 					async |outside| {
 						let space = id.to_string();
-						for delay in [1, 2, 4, 8, 16] {
-							match runner.delete(outside, &space).await {
-								Err(ExecutionPodError::Remote {
-									code: ExecutionPodErrorCode::PurgeUnconfirmed,
-									..
-								}) => tokio::time::sleep(std::time::Duration::from_secs(delay)).await,
-								result => return result,
+						async fn confirm(
+							outside: &mut aidash_application::OutsideTx,
+							call: impl AsyncFn(
+								&mut aidash_application::OutsideTx,
+							) -> Result<(), ExecutionPodError>,
+						) -> Result<(), ExecutionPodError> {
+							for delay in [1, 2, 4, 8, 16] {
+								match call(outside).await {
+									Err(ExecutionPodError::Remote {
+										code: ExecutionPodErrorCode::PurgeUnconfirmed,
+										..
+									}) => {
+										tokio::time::sleep(std::time::Duration::from_secs(delay))
+											.await
+									}
+									result => return result,
+								}
 							}
+							call(outside).await
 						}
-						runner.delete(outside, &space).await
+						confirm(outside, async |tx| runner.delete(tx, &space).await).await?;
+						// Pod deletion leaves its Task Layer intact (ADR 0217). Release
+						// each fixture volume before dropping the database that names it.
+						let directory = runner.directory.as_ref().expect("fixture directory");
+						for placement in directory.placements(outside, Some(id), None, None).await?
+						{
+							let (_, claim) = directory.lease(outside, &placement, true).await?;
+							let body =
+								aidash_application::ports::capabilities::runner::layer_release(
+									id,
+									claim.as_deref(),
+									placement.fence.task_generation,
+								);
+							confirm(outside, async |tx| {
+								runner
+									.lifecycle_call(tx, "/v2/layer/release", &body, &placement)
+									.await
+									.map(|_| ())
+							})
+							.await?;
+						}
+						Ok::<(), ExecutionPodError>(())
 					},
 				))
 				.await
@@ -321,9 +369,22 @@ fn core_runtime(
 	#[default("aidash://execution-test")] node: &str,
 	core_storage: Arc<tempfile::TempDir>,
 	#[default(FixtureRunner::Disabled)] runner: FixtureRunner,
-	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[from(common::execution_database)] database: common::DatabaseFuture,
+	#[from(reinhardt::test::fixtures::http_client)] http_client: reqwest::Client,
 ) -> common::RuntimeFuture {
 	let node = aidash_domain::nodes::DeploymentId::parse(node).unwrap();
+	// bind_in_process snapshots the policy for the Store. Set the one-minute
+	// live capacity deadline before the fixture binds it (#1384).
+	let policy = match &runner {
+		#[cfg(feature = "capability-runtime-tests")]
+		FixtureRunner::Profile => {
+			let mut policy = aidash_server::config::ScratchOperatorPolicy::default();
+			policy.task_pods.capacity_wait_minutes = Some(1);
+			policy
+		}
+		_ => Default::default(),
+	};
+	let runtime = common::runtime_with_scratch_policy(database, http_client, policy);
 	async move {
 		let mut owner = runtime.await;
 		let f = &mut owner.federation;
@@ -344,12 +405,7 @@ fn core_runtime(
 		};
 		let mut profile = match runner {
 			#[cfg(feature = "capability-runtime-tests")]
-			FixtureRunner::Profile => {
-				// A live capacity check should not wait the default ten minutes
-				// before a tool call gives up on cluster room (#1384).
-				f.config.scratch_policy.task_pods.capacity_wait_minutes = Some(1);
-				(*Runtime::from_env().unwrap().0).clone()
-			}
+			FixtureRunner::Profile => (*Runtime::from_env().unwrap().0).clone(),
 			FixtureRunner::Disabled | FixtureRunner::Stub(_) | FixtureRunner::Preview => Profile {
 				admission: true,
 				outbound_origins: vec!["https://example.com".into()],
@@ -399,16 +455,14 @@ let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint
 	let mut bundle = serde_json::from_value(policy).unwrap();
 	aidash_application::registry::system::install_subjects(&mut bundle, &aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(),"acme"));
 	let policy = json!(bundle);
-	let (status, response) = request(
-		&app,
+	let (status, response) = app.post_as(
 		&common::administrator_token(&f.store.pool).await,
-		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy.clone()}),
 	)
 	.await;
 	assert_eq!(status, 200, "{response}");
-	let mut entry = f.registry.get(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), "research", "1.0.0").await.unwrap();
+	let mut entry = crate::common::registry_entry(&f.registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), "research", "1.0.0").await;
 	entry.version = "1.1.0".into();
 	entry.binding_normalization = None;
 	entry.config["bindings"] = json!([]);
@@ -436,10 +490,8 @@ let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint
 		.flat_map(|group| std::iter::once(&group.bundle).chain(&group.operations))
 		.map(|entry| json!({"entry":{"id":entry.id,"version":entry.version},"enabled":true,"expected_revision":0,"scope":"node"}))
 		.collect();
-	let (status, approved) = request(
-		&app,
+	let (status, approved) = app.post_as(
 		&token,
-		"POST",
 		"/api/authorization/acme/catalog/approvals",
 		json!({"node":aidash_domain::nodes::NodeName::derived("acme"), "approvals": approvals }),
 	)
@@ -452,12 +504,10 @@ let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint
 		aidash_server::registry::digest(&json!({"instructions":instructions,"files":files}));
 	let source = json!({"id":"fixture-skills","version":"1.0.0","kind":"source","name":{"en":"Fixture Skills"},"description":{"en":"Explicit immutable Skill attachments"},"schema":{},"config":{"schema_version":1,"source":{"adapter":"skill_attachments","attachments":[{"skill_id":Uuid::new_v4(),"origin":"fixture:project","digest":digest,"instructions":instructions,"files":files},{"skill_id":Uuid::new_v4(),"origin":"fixture:user","digest":digest,"instructions":instructions,"files":files}]}}});
 	let (status, response) =
-		request(&app, &token, "POST", "/api/registry", source).await;
+		app.post_as(&token, "/api/registry", source).await;
 	assert_eq!(status, 200, "{response}");
-	let (status, response) = request(
-		&app,
+	let (status, response) = app.post_as(
 		&token,
-		"POST",
 		"/api/authorization/acme/catalog",
 		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"fixture-skills","version":"1.0.0"},"expected_revision":0,"enabled":true,"scope":"node"}),
 	)
@@ -465,19 +515,15 @@ let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint
 	assert_eq!(status, 200, "{response}");
 	entry.config["bindings"].as_array_mut().unwrap().push(json!({"kind":"source","target":{"registry_deployment":f.config.deployment,"id":"fixture-skills","version":"1.0.0"},"narrow":{}}));
 
-	let (status, response) = request(
-		&app,
+	let (status, response) = app.post_as(
 		&token,
-		"POST",
 		"/api/registry",
 		json!(entry),
 	)
 	.await;
 	assert_eq!(status, 200, "{response}");
-	let (status, response) = request(
-		&app,
+	let (status, response) = app.post_as(
 		&token,
-		"POST",
 		"/api/authorization/acme/catalog",
 		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.1.0"},"expected_revision":0,"enabled":true,"carry_over":false,"scope":"node"}),
 	)
@@ -509,9 +555,13 @@ let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint
 async fn shell_never_falls_back_to_the_host(#[future] capability_fixture: CoreFixture) {
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let (status, result) = request(&c.app, &c.token, "POST", &format!("/api/executions/{}/shell", run.id), json!({
+	let (status, result) = c.app.post_as(
+		&c.token,
+		&format!("/api/executions/{}/shell", run.id),
+		json!({
 		"idempotency_key":Uuid::new_v4(),"command":"printf unsafe > MUST_NOT_EXIST", "expected_revision":1
-	})).await;
+	}),
+	).await;
 	assert!(matches!(status, 400 | 403 | 409), "{result}");
 	if status == 400 {
 		assert_eq!(
@@ -543,14 +593,10 @@ async fn runtime_fixture(
 		"set a verified isolated runner profile"
 	);
 	let node = aidash_domain::nodes::NodeName::derived("acme");
-	let (status, spaces) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/scratch-spaces?node={node}"),
-		Value::Null,
-	)
-	.await;
+	let (status, spaces) = c
+		.app
+		.get_as(&c.token, &format!("/api/scratch-spaces?node={node}"))
+		.await;
 	assert_eq!(status, 200, "{spaces}");
 	let space = spaces
 		.as_array()
@@ -564,14 +610,14 @@ async fn runtime_fixture(
 	settings["cpu_millis"] = json!(capacity.cpu_millis);
 	settings["memory_bytes"] = json!(capacity.memory_bytes);
 	settings["capacity_bytes"] = json!(capacity.storage_bytes);
-	let (status, result) = request(
-		&c.app,
-		&c.token,
-		"PUT",
-		&format!("/api/scratch-spaces/{id}/settings"),
-		json!({"revision":space["revision"], "settings":settings}),
-	)
-	.await;
+	let (status, result) = c
+		.app
+		.put_as(
+			&c.token,
+			&format!("/api/scratch-spaces/{id}/settings"),
+			json!({"revision":space["revision"], "settings":settings}),
+		)
+		.await;
 	assert_eq!(status, 200, "{result}");
 	c.runtime_space = Some(id);
 	c
@@ -588,14 +634,14 @@ async fn operation_until(
 	// The first operation provisions the PVC, copies the image and admits the Pod.
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
 	loop {
-		let (status, result) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/executions/{run}/{kind}/poll"),
-			json!({"operation_id":operation}),
-		)
-		.await;
+		let (status, result) = c
+			.app
+			.post_as(
+				&c.token,
+				&format!("/api/executions/{run}/{kind}/poll"),
+				json!({"operation_id":operation}),
+			)
+			.await;
 		assert_eq!(status, 200, "{result}");
 		if wanted.contains(&result["status"].as_str().unwrap()) {
 			return result;
@@ -631,18 +677,18 @@ async fn isolated_shell_survives_worker_restart_and_confirms_descendant_cancella
 	));
 	let path = format!("/api/executions/{}/shell", run.id);
 	let input = json!({"idempotency_key":Uuid::new_v4(),"command":"printf '一度だけ\\n' >> count.txt; sleep 5; printf 'finished\\n'", "expected_revision":1});
-	let (status, first) = request(&c.app, &c.token, "POST", &path, input.clone()).await;
+	let (status, first) = c.app.post_as(&c.token, &path, input.clone()).await;
 	assert_eq!(status, 200, "{first}");
 	assert_eq!(first["status"], "prepared");
 	operation_until(&c, run.id, "shell", &first["operation_id"], &["running"]).await;
-	let (status, search) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/files/search", run.id),
-		json!({"query":"","mode":"path","scope":"scratch"}),
-	)
-	.await;
+	let (status, search) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/files/search", run.id),
+			json!({"query":"","mode":"path","scope":"scratch"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{search}");
 	assert!(search["matches"].is_array(), "{search}");
 	worker.abort();
@@ -651,48 +697,44 @@ async fn isolated_shell_survives_worker_restart_and_confirms_descendant_cancella
 		c.f.store.clone(),
 		receiver,
 	));
-	let (status, repeated) = request(&c.app, &c.token, "POST", &path, input.clone()).await;
+	let (status, repeated) = c.app.post_as(&c.token, &path, input.clone()).await;
 	assert_eq!(status, 200, "{repeated}");
 	assert_eq!(repeated["operation_id"], first["operation_id"]);
 	let mut changed = input;
 	changed["command"] = json!("printf duplicate >> count.txt");
-	assert_eq!(
-		request(&c.app, &c.token, "POST", &path, changed).await.0,
-		409
-	);
+	assert_eq!(c.app.post_as(&c.token, &path, changed).await.0, 409);
 	let finished =
 		operation_until(&c, run.id, "shell", &first["operation_id"], &["completed"]).await;
 	assert_eq!(finished["termination_confirmed"], true);
 	assert!(finished["output"].as_str().unwrap().contains("finished"));
-	let (_, area) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{}/execution-scope", run.id),
-		Value::Null,
-	)
-	.await;
-	let (status, read) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/files/read", run.id),
-		json!({"path":format!("threads/{}/count.txt",run.thread_id),"representation":"text"}),
-	)
-	.await;
+	let (_, area) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!("/api/executions/{}/execution-scope", run.id),
+		)
+		.await;
+	let (status, read) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/files/read", run.id),
+			json!({"path":format!("threads/{}/count.txt",run.thread_id),"representation":"text"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{read}");
 	assert_eq!(read["content"], "一度だけ\n");
-	let (status, long) = request(&c.app,&c.token,"POST",&path,json!({"idempotency_key":Uuid::new_v4(),"expected_revision":area["revision"],"command":"python -c 'import os,signal,time; os.setsid(); signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(60)' & wait"})).await;
+	let (status, long) = c.app.post_as(&c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":area["revision"],"command":"python -c 'import os,signal,time; os.setsid(); signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(60)' & wait"})).await;
 	assert_eq!(status, 200, "{long}");
 	operation_until(&c, run.id, "shell", &long["operation_id"], &["running"]).await;
-	let (status, cancel) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/shell/cancel", run.id),
-		json!({"operation_id":long["operation_id"]}),
-	)
-	.await;
+	let (status, cancel) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/shell/cancel", run.id),
+			json!({"operation_id":long["operation_id"]}),
+		)
+		.await;
 	assert_eq!(status, 200, "{cancel}");
 	let cancelled =
 		operation_until(&c, run.id, "shell", &long["operation_id"], &["cancelled"]).await;
@@ -717,17 +759,17 @@ async fn isolated_python_keeps_its_heap_across_a_scratch_patch(
 	));
 	let path = format!("/api/executions/{}/python", run.id);
 	let input = json!({"idempotency_key":Uuid::new_v4(),"code":"counter = 41\nfrom pathlib import Path\nPath('value.txt').write_text('東京')\nprint(counter)","expected_revision":1});
-	let (status, first) = request(&c.app, &c.token, "POST", &path, input.clone()).await;
+	let (status, first) = c.app.post_as(&c.token, &path, input.clone()).await;
 	assert_eq!(status, 200, "{first}");
 	let done = operation_until(&c, run.id, "python", &first["operation_id"], &["completed"]).await;
 	assert_eq!(done["termination_confirmed"], true, "{done}");
 	assert!(done["session_id"].is_string(), "{done}");
 	assert!(done["output"].as_str().unwrap().contains("41"));
-	let (status, duplicate) = request(&c.app, &c.token, "POST", &path, input).await;
+	let (status, duplicate) = c.app.post_as(&c.token, &path, input).await;
 	assert_eq!(status, 200, "{duplicate}");
 	assert_eq!(duplicate["operation_id"], first["operation_id"]);
 	let input = json!({"idempotency_key":Uuid::new_v4(),"code":"counter += 1\nprint(counter)","expected_revision":done["revision"],"expected_session_id":done["session_id"]});
-	let (status, next) = request(&c.app, &c.token, "POST", &path, input).await;
+	let (status, next) = c.app.post_as(&c.token, &path, input).await;
 	assert_eq!(status, 200, "{next}");
 	let second = operation_until(&c, run.id, "python", &next["operation_id"], &["completed"]).await;
 	assert_eq!(second["session_id"], done["session_id"]);
@@ -736,17 +778,17 @@ async fn isolated_python_keeps_its_heap_across_a_scratch_patch(
 		"*** Begin Patch\n*** Add File: threads/{}/changed.txt\n+changed outside Python\n*** End Patch",
 		run.thread_id
 	);
-	let (status, patched) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/patch", run.id),
-		json!({"idempotency_key":Uuid::new_v4(),"patch":patch}),
-	)
-	.await;
+	let (status, patched) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/patch", run.id),
+			json!({"idempotency_key":Uuid::new_v4(),"patch":patch}),
+		)
+		.await;
 	assert_eq!(status, 200, "{patched}");
 	let input = json!({"idempotency_key":Uuid::new_v4(),"code":"print(counter, Path('changed.txt').read_text().strip())","expected_revision":second["revision"],"expected_session_id":second["session_id"]});
-	let (status, after) = request(&c.app, &c.token, "POST", &path, input).await;
+	let (status, after) = c.app.post_as(&c.token, &path, input).await;
 	assert_eq!(status, 200, "{after}");
 	let after = operation_until(&c, run.id, "python", &after["operation_id"], &["completed"]).await;
 	assert_eq!(after["session_id"], second["session_id"]);
@@ -761,26 +803,29 @@ async fn isolated_python_keeps_its_heap_across_a_scratch_patch(
 	c.close().await;
 }
 async fn admit(c: &CoreFixture) -> aidash_server::domain::Run {
-	let (status, response) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/tasks/{}/delegate", c.task),
-		json!({"node_id":c.f.config.deployment,"agent":{"id":"research","version":"1.1.0"}}),
-	)
-	.await;
+	let (status, response) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/tasks/{}/delegate", c.task),
+			json!({"node_id":c.f.config.deployment,"agent":{"id":"research","version":"1.1.0"}}),
+		)
+		.await;
 	assert_eq!(status, 200, "{response}");
-	c.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0)
+	aidash_server::database::test_root(async |outside| c.f.store.runs(outside, &TEST_FIXTURE).await)
+		.await
+		.unwrap()
+		.remove(0)
 }
 async fn source(c: &CoreFixture, thread: Uuid, text: &str) -> Uuid {
-	let (status, response) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/threads/{thread}/channel-messages"),
-		json!({"content":text,"idempotency_key":Uuid::new_v4()}),
-	)
-	.await;
+	let (status, response) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/threads/{thread}/channel-messages"),
+			json!({"content":text,"idempotency_key":Uuid::new_v4()}),
+		)
+		.await;
 	assert_eq!(status, 200, "{response}");
 	serde_json::from_value(response["message"]["id"].clone()).unwrap()
 }
@@ -791,20 +836,19 @@ async fn only_the_requester_can_steer_with_an_idempotent_request(
 ) {
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let (status, area) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{}/execution-scope", run.id),
-		Value::Null,
-	)
-	.await;
+	let (status, area) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!("/api/executions/{}/execution-scope", run.id),
+		)
+		.await;
 	assert_eq!(status, 200, "{area}");
 	let steer_path = format!(
 		"/api/execution-scopes/{}/steer",
 		area["id"].as_str().unwrap()
 	);
-	let (status, result) = request(&c.app, &c.token, "POST", &steer_path, json!({"idempotency_key":Uuid::new_v4(),"expected_run_id":Uuid::new_v4(),"content":"Must only reach the selected Run"})).await;
+	let (status, result) = c.app.post_as(&c.token, &steer_path, json!({"idempotency_key":Uuid::new_v4(),"expected_run_id":Uuid::new_v4(),"content":"Must only reach the selected Run"})).await;
 	assert_eq!(status, 409, "{result}");
 	let steer = json!({"idempotency_key":Uuid::new_v4(),"expected_run_id":run.id,"content":"Prioritize the current question"});
 	let (_, bob) = async {
@@ -815,20 +859,14 @@ async fn only_the_requester_can_steer_with_an_idempotent_request(
 	}
 	.await;
 	assert_eq!(
-		request(
-			&c.app,
-			bob["token"].as_str().unwrap(),
-			"POST",
-			&steer_path,
-			steer.clone()
-		)
-		.await
-		.0,
+		c.app
+			.post_as(bob["token"].as_str().unwrap(), &steer_path, steer.clone())
+			.await
+			.0,
 		404
 	);
 	assert!(
-		c.f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
+		test_root(async |outside| c.f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 			.await
 			.unwrap()
 			.is_empty(),
@@ -837,7 +875,7 @@ async fn only_the_requester_can_steer_with_an_idempotent_request(
 	// The requester may correct a refused input and reuse its idempotency key.
 	let mut invalid = steer.clone();
 	invalid["read_pages"] = json!(["https://example.com/page", "https://example.com/page"]);
-	let (status, denied) = request(&c.app, &c.token, "POST", &steer_path, invalid).await;
+	let (status, denied) = c.app.post_as(&c.token, &steer_path, invalid).await;
 	assert_eq!(status, 400, "{denied}");
 	assert!(
 		denied
@@ -846,21 +884,18 @@ async fn only_the_requester_can_steer_with_an_idempotent_request(
 		"{denied}"
 	);
 	assert!(
-		c.f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
+		test_root(async |outside| c.f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 			.await
 			.unwrap()
 			.is_empty()
 	);
-	let (status, result) = request(&c.app, &c.token, "POST", &steer_path, steer.clone()).await;
+	let (status, result) = c.app.post_as(&c.token, &steer_path, steer.clone()).await;
 	assert_eq!(status, 200, "{result}");
-	assert_eq!(
-		request(&c.app, &c.token, "POST", &steer_path, steer)
+	assert_eq!(c.app.post_as(&c.token, &steer_path, steer).await.0, 200);
+	let inputs =
+		test_root(async |outside| c.f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 			.await
-			.0,
-		200
-	);
-	let inputs = c.f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+			.unwrap();
 	assert_eq!(inputs.len(), 1);
 	assert_eq!(inputs[0].content, "Prioritize the current question");
 	c.close().await;
@@ -874,8 +909,10 @@ async fn direct_skills_are_pinned_and_loaded_progressively(
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
 	let base = format!("/api/executions/{}/skills", run.id);
-	let (status, list) =
-		request(&c.app, &c.token, "POST", &format!("{base}/list"), json!({})).await;
+	let (status, list) = c
+		.app
+		.post_as(&c.token, &format!("{base}/list"), json!({}))
+		.await;
 	assert_eq!(status, 200, "{list}");
 	let skills = list["skills"].as_array().unwrap();
 	assert_eq!(skills.len(), 2);
@@ -885,37 +922,33 @@ async fn direct_skills_are_pinned_and_loaded_progressively(
 	assert!(!list.to_string().contains("Load this only"));
 	// #1844: a pinned Skill is selected by its ID alone, so no digest is listed.
 	assert!(skills.iter().all(|skill| skill.get("digest").is_none()));
-	let (status, page) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("{base}/list"),
-		json!({"limit":1}),
-	)
-	.await;
+	let (status, page) = c
+		.app
+		.post_as(&c.token, &format!("{base}/list"), json!({"limit":1}))
+		.await;
 	assert_eq!(status, 200, "{page}");
 	assert_eq!(page["skills"], json!([skills[0]]));
 	assert_eq!(page["next_cursor"], 1);
-	let (status, last) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("{base}/list"),
-		json!({"cursor":page["next_cursor"],"limit":1}),
-	)
-	.await;
+	let (status, last) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("{base}/list"),
+			json!({"cursor":page["next_cursor"],"limit":1}),
+		)
+		.await;
 	assert_eq!(status, 200, "{last}");
 	assert_eq!(last["skills"], json!([skills[1]]));
 	assert_eq!(last["next_cursor"], Value::Null);
 	let skill = &skills[0];
-	let (status, loaded) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("{base}/load"),
-		json!({"skill_id":skill["skill_id"]}),
-	)
-	.await;
+	let (status, loaded) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("{base}/load"),
+			json!({"skill_id":skill["skill_id"]}),
+		)
+		.await;
 	assert_eq!(status, 200, "{loaded}");
 	assert!(
 		loaded["content"]
@@ -924,18 +957,18 @@ async fn direct_skills_are_pinned_and_loaded_progressively(
 			.contains("Load this only")
 	);
 	assert_eq!(loaded["skill"]["license"], "MIT");
-	let (status, read) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("{base}/read"),
-		json!({"skill_id":skill["skill_id"],"path":"references/guide.md","max_chars":1}),
-	)
-	.await;
+	let (status, read) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("{base}/read"),
+			json!({"skill_id":skill["skill_id"],"path":"references/guide.md","max_chars":1}),
+		)
+		.await;
 	assert_eq!(status, 200, "{read}");
 	assert_eq!(read["content"], "東");
 	assert_eq!(read["next_offset"], 1);
-	let (status, tail) = request(&c.app,&c.token,"POST",&format!("{base}/read"),json!({"skill_id":skill["skill_id"],"path":"references/guide.md","offset":read["next_offset"],"max_chars":2})).await;
+	let (status, tail) = c.app.post_as(&c.token, &format!("{base}/read"), json!({"skill_id":skill["skill_id"],"path":"references/guide.md","offset":read["next_offset"],"max_chars":2})).await;
 	assert_eq!(status, 200, "{tail}");
 	assert_eq!(tail["content"], "京\n");
 	assert_eq!(tail["truncated"], false);
@@ -943,18 +976,19 @@ async fn direct_skills_are_pinned_and_loaded_progressively(
 		json!({"skill_id":skill["skill_id"],"digest":"stale","path":"references/guide.md"}),
 		json!({"skill_id":skill["skill_id"],"path":"../scripts/analyze.py"}),
 	] {
-		let (status, result) =
-			request(&c.app, &c.token, "POST", &format!("{base}/read"), input).await;
+		let (status, result) = c
+			.app
+			.post_as(&c.token, &format!("{base}/read"), input)
+			.await;
 		assert_eq!(status, 400, "{result}");
 	}
-	let (_, area) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{}/execution-scope", run.id),
-		Value::Null,
-	)
-	.await;
+	let (_, area) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!("/api/executions/{}/execution-scope", run.id),
+		)
+		.await;
 	assert_eq!(area["state"], "active");
 	assert!(area.get("manifest").is_none());
 	assert_eq!(area["epoch"], 1);
@@ -1000,7 +1034,7 @@ async fn approvals_bind_invocations_and_never_override_upper_denials(
 	let (c, run) = Box::pin(approval_fixture).await;
 	let path = format!("/api/executions/{}/outbound", run.id);
 	let input = json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/a"});
-	let (status, pending) = request(&c.app, &c.token, "POST", &path, input.clone()).await;
+	let (status, pending) = c.app.post_as(&c.token, &path, input.clone()).await;
 	assert_eq!(status, 200, "{pending}");
 	assert_eq!(pending["status"], "approval_required");
 	assert!(pending["decided_by"].is_null(), "{pending}");
@@ -1017,61 +1051,62 @@ async fn approvals_bind_invocations_and_never_override_upper_denials(
 	.await;
 	let decision = json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1});
 	assert_eq!(
-		request(
-			&c.app,
-			bob["token"].as_str().unwrap(),
-			"POST",
-			&decision_path,
-			decision.clone()
-		)
-		.await
-		.0,
+		c.app
+			.post_as(
+				bob["token"].as_str().unwrap(),
+				&decision_path,
+				decision.clone(),
+			)
+			.await
+			.0,
 		404
 	);
-	let (status, allowed) =
-		request(&c.app, &c.token, "POST", &decision_path, decision.clone()).await;
+	let (status, allowed) = c
+		.app
+		.post_as(&c.token, &decision_path, decision.clone())
+		.await;
 	assert_eq!(status, 200, "{allowed}");
 	assert_eq!(allowed["state"], "approved");
 	assert!(allowed["grant_id"].is_null());
 	assert_eq!(
-		request(&c.app, &c.token, "POST", &decision_path, decision).await,
+		c.app.post_as(&c.token, &decision_path, decision).await,
 		(200, allowed.clone())
 	);
-	assert_eq!(request(&c.app,&c.token,"POST",&decision_path,json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"choice":"allow_run","targets":["https://example.com"],"expires_at":chrono::Utc::now()+chrono::Duration::minutes(5)})).await.0,409);
-	let (_, second) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&path,
-		json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/b"}),
-	)
-	.await;
+	assert_eq!(c.app.post_as(&c.token, &decision_path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"choice":"allow_run","targets":["https://example.com"],"expires_at":chrono::Utc::now()+chrono::Duration::minutes(5)})).await.0,409);
+	let (_, second) = c
+		.app
+		.post_as(
+			&c.token,
+			&path,
+			json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/b"}),
+		)
+		.await;
 	assert_eq!(second["status"], "approval_required");
-	let (status, revoked) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!(
-			"/api/capabilities/approvals/{}/revoke",
-			pending["approval_id"].as_str().unwrap()
-		),
-		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":2}),
-	)
-	.await;
+	let (status, revoked) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!(
+				"/api/capabilities/approvals/{}/revoke",
+				pending["approval_id"].as_str().unwrap()
+			),
+			json!({"idempotency_key":Uuid::new_v4(),"expected_revision":2}),
+		)
+		.await;
 	assert_eq!(status, 200, "{revoked}");
-	let (_, again) = request(&c.app, &c.token, "POST", &path, input).await;
+	let (_, again) = c.app.post_as(&c.token, &path, input).await;
 	assert_eq!(again["status"], "blocked");
 	let mut tightened = c.policy.clone();
 	tightened["policies"].as_array_mut().unwrap().push(json!({"id":"upper-network-deny","effect":"deny","subjects":{"any":true},"actions":["network.get"],"resources":{"kinds":["outbound"]}}));
 	common::replace_policy(&c.f.store, "acme", tightened.clone()).await;
-	let (status, value) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&path,
-		json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/c"}),
-	)
-	.await;
+	let (status, value) = c
+		.app
+		.post_as(
+			&c.token,
+			&path,
+			json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/c"}),
+		)
+		.await;
 	assert_eq!(status, 403, "{value}");
 	c.close().await;
 }
@@ -1083,24 +1118,24 @@ async fn withdrawing_the_agents_approval_stops_an_approved_request_before_it_is_
 ) {
 	let (c, run) = Box::pin(approval_fixture).await;
 	// The person approves the fetch, and no worker has started it yet.
-	let (status, pending) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/outbound", run.id),
-		json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/a"}),
-	)
-	.await;
+	let (status, pending) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/outbound", run.id),
+			json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/a"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{pending}");
 	let approval = pending["approval_id"].as_str().unwrap();
-	let (status, allowed) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/capabilities/approvals/{approval}/decide"),
-		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1}),
-	)
-	.await;
+	let (status, allowed) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/capabilities/approvals/{approval}/decide"),
+			json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1}),
+		)
+		.await;
 	assert_eq!(status, 200, "{allowed}");
 	// The record is read from the database: once the Agent is withdrawn the Run's own routes
 	// answer `403`, so they cannot report it.
@@ -1117,16 +1152,15 @@ async fn withdrawing_the_agents_approval_stops_an_approved_request_before_it_is_
 	let authorization = aidash_server::authorization::Authorization {
 		pool: c.f.store.pool.clone(),
 	};
-	let revision = authorization
-		.catalog("acme", &run.node)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|binding| {
-			binding.entry_id == run.agent_id && binding.entry_version == run.agent_version
-		})
-		.unwrap()
-		.revision;
+	let revision = aidash_server::database::test_root(async |outside| {
+		authorization.catalog(outside, "acme", &run.node).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|binding| binding.entry_id == run.agent_id && binding.entry_version == run.agent_version)
+	.unwrap()
+	.revision;
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		authorization
 			.set_catalog(
@@ -1175,62 +1209,61 @@ async fn reusable_grants_require_explicit_scope_and_revocation_withdraws_reuse(
 ) {
 	let (c, run) = Box::pin(approval_fixture).await;
 	let path = format!("/api/executions/{}/outbound", run.id);
-	let (_, pending) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&path,
-		json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/a"}),
-	)
-	.await;
+	let (_, pending) = c
+		.app
+		.post_as(
+			&c.token,
+			&path,
+			json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/a"}),
+		)
+		.await;
 	let decision_path = format!(
 		"/api/capabilities/approvals/{}/decide",
 		pending["approval_id"].as_str().unwrap()
 	);
 	assert_eq!(
-		request(
-			&c.app,
-			&c.token,
-			"POST",
-			&decision_path,
-			json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"choice":"allow_run"})
-		)
-		.await
-		.0,
+		c.app
+			.post_as(
+				&c.token,
+				&decision_path,
+				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"choice":"allow_run"}),
+			)
+			.await
+			.0,
 		400
 	);
-	let (status,grant)=request(&c.app,&c.token,"POST",&decision_path,json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"choice":"allow_run","targets":["https://example.com"],"expires_at":chrono::Utc::now()+chrono::Duration::minutes(5)})).await;
+	let (status,grant)=c.app.post_as(&c.token, &decision_path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"choice":"allow_run","targets":["https://example.com"],"expires_at":chrono::Utc::now()+chrono::Duration::minutes(5)})).await;
 	assert_eq!(status, 200, "{grant}");
-	let (_, reused) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&path,
-		json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/b"}),
-	)
-	.await;
+	let (_, reused) = c
+		.app
+		.post_as(
+			&c.token,
+			&path,
+			json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/b"}),
+		)
+		.await;
 	assert_eq!(reused["status"], "running");
 	assert_eq!(reused["grant_id"], grant["grant_id"]);
-	let (status, value) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!(
-			"/api/capabilities/grants/{}/revoke",
-			grant["grant_id"].as_str().unwrap()
-		),
-		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1}),
-	)
-	.await;
+	let (status, value) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!(
+				"/api/capabilities/grants/{}/revoke",
+				grant["grant_id"].as_str().unwrap()
+			),
+			json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1}),
+		)
+		.await;
 	assert_eq!(status, 200, "{value}");
-	let (_, pending) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&path,
-		json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/c"}),
-	)
-	.await;
+	let (_, pending) = c
+		.app
+		.post_as(
+			&c.token,
+			&path,
+			json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/c"}),
+		)
+		.await;
 	assert_eq!(pending["status"], "approval_required");
 	c.close().await;
 }
@@ -1242,6 +1275,9 @@ mod area_queue_tests;
 
 #[path = "core_capabilities/duties.rs"]
 mod duty_tests;
+
+#[path = "core_capabilities/reports.rs"]
+mod report_tests;
 
 #[path = "core_capabilities/agent_nodes.rs"]
 mod agent_node_tests;

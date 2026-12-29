@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 #[test]
 fn reference_embedding_is_an_immutable_agent_definition_dependency() {
-	let entry: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"Agent"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Work","reference_embedding":{"id":"image-embedding","version":"2.0.0"}}})).unwrap();
+	let entry: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"Agent"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Work","exposure":{"version":"deferred@1"},"reference_embedding":{"id":"image-embedding","version":"2.0.0"}}})).unwrap();
 	let root = QualifiedRef {
 		registry_deployment: "aidash://node-a".into(),
 		id: "agent".into(),
@@ -28,7 +28,7 @@ mod agent_plugins;
 
 fn agent() -> AgentBindings {
 	serde_json::from_value(
-		json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work on the Task."}),
+		json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work on the Task.","exposure":{"version":"deferred@1"}}),
 	)
 	.unwrap()
 }
@@ -175,6 +175,16 @@ fn legacy_and_mixed_schemas_are_rejected() {
 		serde_json::from_value::<AgentBindings>(
 			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"old","exposure":{"version":"legacy@1"}})
 		)
+		.unwrap()
+		.validate()
+		.is_err()
+	);
+	assert!(
+		serde_json::from_value::<AgentBindings>(
+			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"old"})
+		)
+		.unwrap()
+		.validate()
 		.is_err()
 	);
 }
@@ -199,7 +209,7 @@ fn normalization_records_trusted_origins_and_keeps_required_tools() {
 			.iter()
 			.filter(|b| b.origin == BindingOrigin::Required && b.binding.kind == BindingKind::Tool)
 			.count(),
-		3
+		6
 	);
 	assert!(
 		normalized
@@ -226,16 +236,11 @@ fn normalization_records_trusted_origins_and_keeps_required_tools() {
 }
 
 /// Saved pins that resolve to a later version: `workspace_wait` and
-/// `human_request` 1.1.0 only add inputs, and the Skill tools move as the set
-/// that selects a pinned Skill by `skill_id` (#1844).
+/// `human_request` 1.1.0 only add inputs.
 fn with_current_versions(mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
 	for item in &mut bindings {
 		item.binding.target.version = match item.binding.target.id.as_str() {
-			"aidash.workspace_wait"
-			| "aidash.human_request"
-			| "aidash.skill_list"
-			| "aidash.skill_load" => "1.1.0",
-			"aidash.skill_read" => "1.2.0",
+			"aidash.workspace_wait" | "aidash.human_request" => "1.1.0",
 			_ => continue,
 		}
 		.into();
@@ -422,9 +427,9 @@ fn bound_skills_require_support_tools() {
 			.iter()
 			.filter(|b| b.origin == BindingOrigin::SkillSupport)
 			.count(),
-		3
+		1
 	);
-	agent.remove_default.push("skill_read".into());
+	agent.remove_default.push("skill_asset_read".into());
 	assert!(agent.normalize("aidash://node-a").is_err());
 }
 
@@ -486,9 +491,7 @@ fn concurrency_narrowing_requires_a_tool_or_bundle_binding(
 }
 
 fn deferred() -> AgentBindings {
-	let mut agent = agent();
-	agent.exposure = Some(ExposurePolicy::Deferred);
-	agent
+	agent()
 }
 fn skill_binding() -> Binding {
 	Binding {
@@ -508,31 +511,15 @@ fn targets(normalized: &[NormalizedBinding]) -> BTreeSet<String> {
 }
 
 #[test]
-fn deferred_normalization_swaps_skill_tools_for_exposure_tools() {
-	let legacy = agent().normalize("aidash://node-a").unwrap();
-	let mut legacy_policy = agent();
-	legacy_policy.exposure = Some(ExposurePolicy::Legacy);
-	assert_eq!(legacy_policy.normalize("aidash://node-a").unwrap(), legacy);
+fn deferred_normalization_requires_exposure_tools_and_forbids_legacy_skill_tools() {
 	let normalized = deferred().normalize("aidash://node-a").unwrap();
-	let (legacy_targets, deferred_targets) = (targets(&legacy), targets(&normalized));
-	assert_eq!(
-		deferred_targets
-			.difference(&legacy_targets)
-			.map(String::as_str)
-			.collect::<BTreeSet<_>>(),
-		EXPOSURE_TOOLS
-			.iter()
-			.copied()
-			.chain([SKILL_ASSET_READ])
-			.collect()
-	);
-	assert_eq!(
-		legacy_targets
-			.difference(&deferred_targets)
-			.map(String::as_str)
-			.collect::<BTreeSet<_>>(),
-		SKILL_TOOLS.iter().copied().collect()
-	);
+	let normalized_targets = targets(&normalized);
+	for tool in EXPOSURE_TOOLS.iter().copied().chain([SKILL_ASSET_READ]) {
+		assert!(normalized_targets.contains(tool), "{tool}");
+	}
+	for tool in SKILL_TOOLS {
+		assert!(!normalized_targets.contains(*tool), "{tool}");
+	}
 	for binding in &normalized {
 		let operation = binding.binding.target.id.trim_start_matches("aidash.");
 		let required = REQUIRED_TOOLS.contains(&operation)
@@ -553,9 +540,6 @@ fn deferred_normalization_swaps_skill_tools_for_exposure_tools() {
 	let mut removed = deferred();
 	removed.remove_default.push(SKILL_ASSET_READ.into());
 	assert!(!targets(&removed.normalize("aidash://node-a").unwrap()).contains(SKILL_ASSET_READ));
-	let mut removed = agent();
-	removed.remove_default.push(SKILL_ASSET_READ.into());
-	assert!(removed.validate().is_err());
 }
 
 #[test]
@@ -581,10 +565,18 @@ fn binding_exposure_requires_deferred_policy_and_exposable_kind() {
 	let mut agent = deferred();
 	agent.bindings.push(eager.clone());
 	agent.validate().unwrap();
-	agent.exposure = Some(ExposurePolicy::Legacy);
-	assert!(agent.validate().is_err());
+	agent.exposure = Some(crate::exposure::ExposurePin::Retired(
+		crate::exposure::RetiredExposure::Legacy {},
+	));
+	assert!(matches!(
+		agent.validate(),
+		Err(crate::Error::ExposureRetired(_))
+	));
 	agent.exposure = None;
-	assert!(agent.validate().is_err());
+	assert!(matches!(
+		agent.validate(),
+		Err(crate::Error::ExposureRetired(_))
+	));
 	let mut agent = deferred();
 	agent.bindings.push(Binding {
 		kind: BindingKind::Memory,
@@ -594,7 +586,22 @@ fn binding_exposure_requires_deferred_policy_and_exposable_kind() {
 }
 
 #[test]
-fn legacy_agent_json_round_trips_byte_identically() {
+fn skill_only_agent_requires_at_least_one_eager_skill() {
+	let mut skill_only = deferred();
+	skill_only.instructions.clear();
+	assert!(skill_only.validate().is_err());
+
+	let mut deferred_skill = skill_binding();
+	deferred_skill.exposure = Some(BindingExposure::Deferred);
+	skill_only.bindings.push(deferred_skill);
+	assert!(skill_only.validate().is_err());
+
+	skill_only.bindings[0].exposure = Some(BindingExposure::Eager);
+	skill_only.validate().unwrap();
+}
+
+#[test]
+fn retired_exposure_json_keeps_definition_bytes_and_refuses_execution() {
 	let input = json!({
 		"model": {"id": "model", "version": "1.0.0"},
 		"instructions": "Work on the Task.",
@@ -610,18 +617,25 @@ fn legacy_agent_json_round_trips_byte_identically() {
 	assert_eq!(parsed.exposure, None);
 	let encoded = serde_json::to_string(&parsed).unwrap();
 	assert!(!encoded.contains("exposure"));
-	let reparsed: AgentBindings = serde_json::from_str(&encoded).unwrap();
-	assert_eq!(serde_json::to_string(&reparsed).unwrap(), encoded);
-	let normalized = serde_json::to_string(&parsed.normalize("aidash://node-a").unwrap()).unwrap();
-	assert!(!normalized.contains("exposure"));
-	let config: crate::registry::AgentConfig = serde_json::from_value(input.clone()).unwrap();
-	assert_eq!(serde_json::to_string(&config).unwrap(), encoded);
-	assert_eq!(config.exposure_policy(), ExposurePolicy::Legacy);
+	assert!(crate::registry::execution_exposure(parsed.exposure).is_err());
+	assert!(matches!(
+		parsed.validate(),
+		Err(crate::Error::ExposureRetired(_))
+	));
+
+	let mut legacy_pin = input.clone();
+	legacy_pin["exposure"] = json!({"version": "legacy@1"});
+	let parsed_legacy: AgentBindings = serde_json::from_value(legacy_pin).unwrap();
+	assert!(
+		crate::registry::execution_exposure(parsed_legacy.exposure)
+			.unwrap_err()
+			.contains("legacy@1")
+	);
 
 	let mut deferred = input;
 	deferred["exposure"] = json!({"version": "deferred@1"});
 	let config: crate::registry::AgentConfig = serde_json::from_value(deferred).unwrap();
-	assert!(config.exposure_policy().is_deferred());
+	assert!(config.exposure_policy().unwrap().is_deferred());
 	assert!(config.permits_builtin("capability_load"));
 	assert!(config.permits_builtin(SKILL_ASSET_READ));
 	assert!(!config.permits_builtin("skill_read"));
@@ -952,7 +966,9 @@ fn preinstalled_memory_exclusions_apply_to_lookup_and_edit_switches() {
 		("aidash.memory_edit", false),
 		("memory_amend", false),
 	] {
-		config.exposure = Some(ExposurePolicy::Deferred);
+		config.exposure = Some(crate::exposure::ExposurePin::Active(
+			ExposurePolicy::Deferred,
+		));
 		config.remove_default = vec![name.into()];
 		config.validate().unwrap();
 		assert_eq!(config.memory_lookup_disabled(&[]), lookup);
@@ -1071,43 +1087,45 @@ fn only_a_current_name_takes_document_lookup_away() {
 }
 
 #[test]
-fn the_digest_skill_tools_resolve_together_as_the_set_that_selects_by_skill_id() {
-	// #1844: Agents saved with the Skill tools that took a digest move to the
-	// set that selects by skill_id; a new definition cannot mix the two sets.
+fn fresh_exposure_tools_use_latest_while_saved_pins_stay_immutable() {
+	// New admissions bind capability_load@1.2.0 and skill_asset_read@1.1.0
+	// (alias-only, optional digest, no budgets/unload), while saved
+	// normalizations preserve historical 1.0.0 and 1.1.0 pins verbatim so
+	// admitted Runs keep validating across upgrades.
 	let node = "aidash://node-a";
-	let skill_tools = |bindings: &[NormalizedBinding]| {
+	let exposure_tools = |bindings: &[NormalizedBinding]| {
 		bindings
 			.iter()
-			.filter(|item| item.binding.target.id.starts_with("aidash.skill_"))
-			.map(|item| item.binding.target.version.clone())
+			.filter(|item| {
+				matches!(
+					item.binding.target.id.as_str(),
+					"aidash.capability_load" | "aidash.skill_asset_read"
+				)
+			})
+			.map(|item| {
+				(
+					item.binding.target.id.clone(),
+					item.binding.target.version.clone(),
+				)
+			})
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(
-		skill_tools(&agent().normalize(node).unwrap()),
-		["1.1.0", "1.1.0", "1.2.0"]
+		exposure_tools(&agent().normalize(node).unwrap()),
+		[
+			("aidash.capability_load".into(), "1.2.0".into()),
+			("aidash.skill_asset_read".into(), "1.1.0".into()),
+		]
 	);
-	for (skill_read, explicit) in [("1.0.0", false), ("1.1.0", false), ("1.1.0", true)] {
-		let mut config = agent();
-		if explicit {
-			for (tool, version) in [
-				("skill_list", "1.0.0"),
-				("skill_load", "1.0.0"),
-				("skill_read", skill_read),
-			] {
-				config.bindings.push(Binding::tool(QualifiedRef {
-					version: version.into(),
-					..QualifiedRef::builtin(node, tool)
-				}));
-			}
-		}
+	let config = agent();
+	for (load_ver, read_ver) in [("1.0.0", "1.0.0"), ("1.1.0", "1.0.0")] {
 		let mut saved = config.normalize_mode(node, 0, false).unwrap();
 		for item in &mut saved {
-			item.binding.target.version = match item.binding.target.id.as_str() {
-				"aidash.skill_list" | "aidash.skill_load" => "1.0.0",
-				"aidash.skill_read" => skill_read,
-				_ => continue,
+			match item.binding.target.id.as_str() {
+				"aidash.capability_load" => item.binding.target.version = load_ver.into(),
+				"aidash.skill_asset_read" => item.binding.target.version = read_ver.into(),
+				_ => {}
 			}
-			.into();
 		}
 		let mut entry: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"Agent"},"config":config})).unwrap();
 		entry.binding_normalization = Some(AgentNormalization {
@@ -1116,18 +1134,27 @@ fn the_digest_skill_tools_resolve_together_as_the_set_that_selects_by_skill_id()
 			bindings: saved,
 		});
 		assert_eq!(
-			skill_tools(&entry.normalized_bindings(node).unwrap()),
-			["1.1.0", "1.1.0", "1.2.0"],
-			"skill_read {skill_read}, explicit {explicit}"
+			exposure_tools(&entry.normalized_bindings(node).unwrap()),
+			[
+				("aidash.capability_load".into(), load_ver.into()),
+				("aidash.skill_asset_read".into(), read_ver.into()),
+			]
 		);
 	}
-	let mut mixed = agent();
-	mixed.bindings.push(Binding::tool(QualifiedRef {
-		version: "1.0.0".into(),
-		..QualifiedRef::builtin(node, "skill_read")
-	}));
-	let error = mixed.normalize(node).unwrap_err();
-	assert!(error.to_string().contains("SKILL_TOOLS_MIXED"), "{error}");
+	// A retired legacy@1 Agent with a saved normalization must report
+	// ExposureRetired rather than a generic normalization mismatch.
+	let mut legacy_config = serde_json::to_value(agent()).unwrap();
+	legacy_config["exposure"] = json!({"version": "legacy@1"});
+	let mut legacy_entry: Entry = serde_json::from_value(json!({"id":"legacy-agent","version":"1.0.0","kind":"agent","name":{"en":"Legacy"},"description":{"en":"Legacy"},"config":legacy_config})).unwrap();
+	legacy_entry.binding_normalization = Some(AgentNormalization {
+		schema_version: BINDING_SCHEMA,
+		registry_deployment: node.into(),
+		bindings: vec![],
+	});
+	assert!(matches!(
+		legacy_entry.normalized_bindings(node),
+		Err(Error::ExposureRetired(_))
+	));
 }
 
 #[test]
@@ -1215,12 +1242,7 @@ fn stored_pre_0138_binding_snapshot_validates_while_new_registration_rejects_ret
 			"schema_bytes": 16384,
 			"skill_bytes": 32768
 		},
-		"remove_default": DEFAULT_TOOLS
-			.iter()
-			.copied()
-			.filter(|name| !SKILL_TOOLS.contains(name))
-			.chain([SKILL_ASSET_READ])
-			.collect::<Vec<_>>(),
+		"remove_default": DEFAULT_TOOLS,
 	});
 
 	// Strict new registration still rejects retired budget keys.
@@ -1228,7 +1250,7 @@ fn stored_pre_0138_binding_snapshot_validates_while_new_registration_rejects_ret
 
 	// Stored/snapshot decode accepts only the three retired budget keys and rejects bogus keys.
 	let decoded = AgentBindings::from_stored(pre_0138_config.clone()).unwrap();
-	assert_eq!(decoded.exposure_policy(), ExposurePolicy::Deferred);
+	assert_eq!(decoded.exposure_policy().unwrap(), ExposurePolicy::Deferred);
 	let mut bogus = pre_0138_config.clone();
 	bogus["exposure"]["unknown_key"] = json!(123);
 	assert!(AgentBindings::from_stored(bogus).is_err());
@@ -1236,29 +1258,7 @@ fn stored_pre_0138_binding_snapshot_validates_while_new_registration_rejects_ret
 	// Pre-0138 AgentNormalization pinning capability_describe@1.0.0, capability_load@1.0.0,
 	// and retired capability_unload@1.0.0 validates cleanly on upgraded binaries.
 	let mut saved = decoded.normalize(node).unwrap();
-	for item in &mut saved {
-		if matches!(
-			item.binding.target.id.as_str(),
-			"aidash.capability_describe" | "aidash.capability_load"
-		) {
-			item.binding.target.version = "1.0.0".into();
-		}
-	}
-	let load_index = saved
-		.iter()
-		.position(|item| item.binding.target.id == "aidash.capability_load")
-		.unwrap();
-	saved.insert(
-		load_index + 1,
-		NormalizedBinding {
-			binding: Binding::tool(QualifiedRef {
-				registry_deployment: node.into(),
-				id: "aidash.capability_unload".into(),
-				version: "1.0.0".into(),
-			}),
-			origin: BindingOrigin::Required,
-		},
-	);
+	Entry::pin_historical_exposure(node, &mut saved, |_| Some("1.0.0"));
 	let mut agent_entry: Entry = serde_json::from_value(json!({
 		"id": "agent",
 		"version": "1.0.0",
@@ -1418,8 +1418,8 @@ fn stored_pre_0138_binding_snapshot_validates_while_new_registration_rejects_ret
 			.all(|item| item.binding.target.id != "aidash.capability_unload")
 	);
 	for (id, version) in [
-		("aidash.capability_describe", "1.1.0"),
-		("aidash.capability_load", "1.1.0"),
+		("aidash.capability_describe", "1.2.0"),
+		("aidash.capability_load", "1.2.0"),
 	] {
 		assert!(post_0138_normalized.iter().any(|item| {
 			item.origin == BindingOrigin::Required
@@ -1441,7 +1441,7 @@ fn verify_implicit_exposure(snapshot: &BindingSnapshot) {
 	assert!(
 		fresh
 			.iter()
-			.any(|(key, _)| key.id == "aidash.capability_load" && key.version == "1.1.0")
+			.any(|(key, _)| key.id == "aidash.capability_load" && key.version == "1.2.0")
 	);
 	assert!(
 		!fresh
@@ -2005,29 +2005,7 @@ fn unnormalized_pre_0138_deferred_snapshot_validates_exact_v1_exposure_pair() {
 		.unwrap()
 		.normalize(node)
 		.unwrap();
-	for item in &mut normalized {
-		if matches!(
-			item.binding.target.id.as_str(),
-			"aidash.capability_describe" | "aidash.capability_load"
-		) {
-			item.binding.target.version = "1.0.0".into();
-		}
-	}
-	let load_idx = normalized
-		.iter()
-		.position(|item| item.binding.target.id == "aidash.capability_load")
-		.unwrap();
-	normalized.insert(
-		load_idx + 1,
-		NormalizedBinding {
-			binding: Binding::tool(QualifiedRef {
-				registry_deployment: node.into(),
-				id: "aidash.capability_unload".into(),
-				version: "1.0.0".into(),
-			}),
-			origin: BindingOrigin::Required,
-		},
-	);
+	Entry::pin_historical_exposure(node, &mut normalized, |_| Some("1.0.0"));
 	let agent_entry: Entry = serde_json::from_value(json!({
 		"id": "unnormalized-agent",
 		"version": "1.0.0",
@@ -2204,16 +2182,11 @@ fn unnormalized_pre_0138_deferred_snapshot_with_explicit_exposure_tools_uses_req
 		"instructions": "Work",
 		"exposure": {"version": "deferred@1"},
 		"bindings": explicit_bindings,
-		"remove_default": DEFAULT_TOOLS
-			.iter()
-			.copied()
-			.filter(|name| !SKILL_TOOLS.contains(name))
-			.chain([SKILL_ASSET_READ])
-			.collect::<Vec<_>>(),
+		"remove_default": DEFAULT_TOOLS,
 	});
 	let decoded = AgentBindings::from_stored(config.clone()).unwrap();
 	let mut normalized = decoded.normalize(node).unwrap();
-	Entry::pin_historical_exposure(node, &mut normalized, |_| true);
+	Entry::pin_historical_exposure(node, &mut normalized, |_| Some("1.0.0"));
 	let agent_entry: Entry = serde_json::from_value(json!({
 		"id": "unnormalized-explicit-agent",
 		"version": "1.0.0",

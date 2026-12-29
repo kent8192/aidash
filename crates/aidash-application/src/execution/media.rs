@@ -7,6 +7,7 @@ use crate::{
 	},
 };
 use aidash_domain::{
+	capabilities::faults::PodFault,
 	media::{MediaLimits, MediaReference, ModelMedia, ThreadAttachmentSelection},
 	model::ModelConfig,
 	provider::{ContentPart, InputFormat, ModelContext, ModelRequest},
@@ -23,7 +24,10 @@ pub fn describes_instead(model: &ModelConfig, media_type: &str) -> bool {
 }
 
 /// Select the original format or a WAV rendition using the current route evidence.
-pub fn thread_attachment_wav(model: &ModelConfig, media_type: &str) -> Result<bool> {
+pub fn thread_attachment_wav(
+	model: &ModelConfig,
+	media_type: &str,
+) -> std::result::Result<bool, PodFault> {
 	if model.require_media_types([media_type]).is_ok()
 		&& ContentPart::modality_for_media_type(media_type).is_ok()
 	{
@@ -32,9 +36,9 @@ pub fn thread_attachment_wav(model: &ModelConfig, media_type: &str) -> Result<bo
 	if media_type.starts_with("audio/") && model.require_media_types(["audio/wav"]).is_ok() {
 		return Ok(true);
 	}
-	Err(Error::Invalid(format!(
-		"this model cannot read {media_type} through any current route"
-	)))
+	Err(PodFault::AttachmentNotModelInput {
+		media_type: media_type.into(),
+	})
 }
 
 /// A later selection can change the rendition after the earlier read was journaled.
@@ -650,7 +654,7 @@ pub async fn selected(
 				|| matches!(selection, ModelMedia::PageImage(page)
 					if matches!( page.origin,aidash_domain::media::PageImageOrigin::Reference{..}))
 		}) {
-		scope.current_files().await?
+		scope.current_files(outside).await?
 	} else {
 		Vec::new()
 	};
@@ -734,7 +738,7 @@ pub async fn selected(
 				let readable = match &selection.origin {
 					ReferenceDocument { source, .. } => {
 						scope
-							.reference_document_readable(source, &selection.source_digest)
+							.reference_document_readable(outside, source, &selection.source_digest)
 							.await?
 					}
 					Drive { .. } | ThreadAttachment { .. } => true,
@@ -766,7 +770,7 @@ pub async fn selected(
 			}
 			ModelMedia::ThreadAttachment(selection) => {
 				let Some((filename, media_type, bytes)) =
-					scope.thread_attachment(selection).await?
+					scope.thread_attachment(outside, selection).await?
 				else {
 					parts.push(ContentPart::Text(format!(
 						"Thread Attachment unavailable: {} was deleted or is no longer accessible.",

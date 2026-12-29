@@ -478,7 +478,7 @@ impl RunStdio {
 		{
 			return Err(Setup::new(STDIO_UNAVAILABLE));
 		}
-		self.admit_start(admitted).await?;
+		self.admit_start(outside, admitted).await?;
 		let _exclusive = entry.activity.write().await;
 		let mut state = entry.state.lock().await;
 		if state.closed || state.pod.as_ref().and_then(|p| p.runtime.execution_fence()) != Some(old)
@@ -515,7 +515,7 @@ impl RunStdio {
 			};
 			let mut slot = slot.lock_owned().await;
 			if slot.is_none() {
-				self.admit_start(admitted).await?;
+				self.admit_start(outside, admitted).await?;
 			}
 			let mut state = entry.state.lock().await;
 			state.host = self.host.clone();
@@ -556,12 +556,16 @@ impl RunStdio {
 
 	/// A call already passed the principal and usage checks. A listing must check them too
 	/// before starting a process.
-	async fn admit_start(&self, admitted: bool) -> std::result::Result<(), Setup> {
-		if !self.host.approved().await? {
+	async fn admit_start(
+		&self,
+		outside: &mut crate::OutsideTx,
+		admitted: bool,
+	) -> std::result::Result<(), Setup> {
+		if !self.host.approved(outside).await? {
 			return Err(Setup::new(NOT_APPROVED));
 		}
 		if !admitted {
-			match self.host.admit_call().await {
+			match self.host.admit_call(outside).await {
 				Ok(()) => {}
 				Err(
 					Error::ForbiddenBecause(_) | Error::Unauthorized | Error::AuthorityRefused(_),
@@ -620,10 +624,10 @@ impl StdioPluginSessions for RunStdio {
 		}
 		// Approval is read again at every call, so a withdrawn approval stops a running session's
 		// use at once.
-		if !self.host.approved().await? {
+		if !self.host.approved(outside).await? {
 			return Err(OutsideRefusal::StdioNotApproved.error().into());
 		}
-		self.host.admit_call().await?;
+		self.host.admit_call(outside).await?;
 		let mut opened = self
 			.open(outside, run, server, config, true)
 			.await
@@ -643,7 +647,7 @@ impl StdioPluginSessions for RunStdio {
 			.into());
 		}
 		// The warm-session lock and cold startup can both outlive admission.
-		self.host.recheck_call().await?;
+		self.host.recheck_call(outside).await?;
 		let message = session.request("tools/call", json!({"name": tool, "arguments": arguments}));
 		let reply = opened
 			.pod
@@ -659,7 +663,7 @@ impl StdioPluginSessions for RunStdio {
 			.await;
 		match reply {
 			Ok(reply) => {
-				self.host.recheck_call().await.map_err(|_| {
+				self.host.recheck_call(outside).await.map_err(|_| {
 					Error::upstream(
 						Service::Plugin,
 						"call tool",
@@ -828,7 +832,7 @@ async fn prepare_start(
 				if tokio::time::Instant::now() >= deadline {
 					return Err(error.into());
 				}
-				if !state.host.approved().await? {
+				if !state.host.approved(outside).await? {
 					return Err(Setup::new(NOT_APPROVED));
 				}
 			}
@@ -838,9 +842,9 @@ async fn prepare_start(
 			}
 		}
 	}
-	state.host.recheck_call().await?;
+	state.host.recheck_call(outside).await?;
 	let restore = !state.restored.contains(&server.plugin);
-	let tree = state.host.plugin_files(&server.digest).await?;
+	let tree = state.host.plugin_files(outside, &server.digest).await?;
 	// Without a saved version the live area stays as it is: a Run's area starts empty, and one
 	// that paused keeps what its servers wrote.
 	let data = if restore {
@@ -865,7 +869,7 @@ async fn prepare_start(
 	if restore {
 		state.restored.insert(server.plugin.clone());
 	}
-	state.host.recheck_call().await?;
+	state.host.recheck_call(outside).await?;
 	let owner = Arc::new(());
 	let process = Process {
 		plugin_root: launch.plugin_root,

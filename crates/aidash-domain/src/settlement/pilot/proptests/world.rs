@@ -208,7 +208,7 @@ impl Side {
 		let mut reset = Reset::Nothing;
 		for event in &events {
 			match event {
-				PilotGateEvent::Reconfigured { .. }
+				PilotGateEvent::RetryDecided { .. }
 				| PilotGateEvent::RetryGranted
 				| PilotGateEvent::WaiverGranted { .. } => reset = Reset::Round,
 				PilotGateEvent::ClearanceGranted(_) if reset == Reset::Nothing => {

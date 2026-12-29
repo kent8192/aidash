@@ -65,13 +65,16 @@ data:
     {{- $prefix := .Release.Name }}
     {{- with $settings.environmentRelease }}
     {{- $prefix = printf "%s-environment" . }}
-    {{- $_ := set $accounts (printf "system:serviceaccount:%s:%s-activity" $.Release.Namespace $prefix) (dict "workload" "activity" "cell" $cell) }}
     {{- range $job := list "backup" "prune" }}
     {{- $_ := set $accounts (printf "system:serviceaccount:%s:%s-memory-%s" $.Release.Namespace $name $job) (dict "workload" "memory-recovery" "cell" $cell) }}
     {{- end }}
     {{- end }}
     {{- $aliases := dict }}
-    {{- range $role := list "postgres" "nats" }}
+    {{- $deps := list "nats" }}
+    {{- if ne ($.Values.database.authMode | default "workload_certificate") "cloud_sql_iam" }}
+    {{- $deps = append $deps "postgres" }}
+    {{- end }}
+    {{- range $role := $deps }}
     {{- $_ := set $accounts (printf "system:serviceaccount:%s:%s-%s" $.Release.Namespace $prefix $role) (dict "workload" $role "cell" $cell) }}
     {{- $_ := set $aliases (printf "%s.%s.workload.aidash.internal" $role $cell) (default (printf "%s-%s.%s.svc" $prefix $role $.Release.Namespace) (index $settings (printf "%sService" $role))) }}
     {{- end }}

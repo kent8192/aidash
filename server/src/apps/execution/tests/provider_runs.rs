@@ -4,11 +4,14 @@
 //! retry; other transient failures keep the Run's bounded local retry.
 use crate::common;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use aidash_server::{
 	domain::{Run, RunPhase, RunState, WaitingState},
 	federation::Federation,
 	harness::Harness,
 };
+use common::native_application as fixture;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
@@ -108,7 +111,12 @@ impl Scenario {
 	}
 
 	async fn run(&self) -> Run {
-		self.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0)
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.remove(0)
 	}
 
 	fn sent(&self) -> usize {
@@ -183,9 +191,7 @@ impl Scenario {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_worker_without_the_pinned_salt_cannot_start_an_attempt(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_domain::projection::rollout::{Features, Route};
 	use aidash_integrations::inference::{CacheSaltKey, CacheSaltKeys};
@@ -273,9 +279,7 @@ async fn a_worker_without_the_pinned_salt_cannot_start_an_attempt(
 #[tokio::test]
 async fn retryable_provider_failures_back_off_five_times_then_fail_the_run(
 	#[case] failure: Answer,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = Scenario::new(fixture, failure).await;
 	for attempt in 1..=5_u32 {
@@ -340,9 +344,7 @@ async fn a_shared_provider_outage_retries_until_the_bound(
 	#[case] failure: Answer,
 	#[case] reason: &str,
 	#[case] minimum_seconds: i64,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = Scenario::new(fixture, failure).await;
 	for attempt in 1..=6_u32 {
@@ -401,9 +403,7 @@ async fn a_shared_provider_outage_retries_until_the_bound(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_local_provider_wait_does_not_count_as_a_dispatch(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = Scenario::new(fixture, Answer::Limited).await;
 	let first = s.step_to(1).await;
@@ -421,7 +421,11 @@ async fn a_local_provider_wait_does_not_count_as_a_dispatch(
 	let mut parked = None;
 	for _ in 0..5 {
 		s.worker.worker_once().await.unwrap();
-		let runs = s.f.store.runs(&TEST_FIXTURE).await.unwrap();
+		let runs = aidash_server::database::test_root(async |outside| {
+			s.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		if let Some(run) = runs.iter().find(|run| run.task_id == task)
 			&& let RunState::Waiting(wait) = &run.state
 			&& matches!(wait.as_ref(), WaitingState::Outage { service, .. } if service == "Provider")
@@ -465,9 +469,7 @@ async fn a_local_provider_wait_does_not_count_as_a_dispatch(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_provider_that_recovers_within_the_retries_completes_the_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = Scenario::new(fixture, Answer::Status(502)).await;
 	for attempt in 1..=2 {
@@ -508,9 +510,7 @@ async fn a_provider_that_recovers_within_the_retries_completes_the_run(
 #[tokio::test]
 async fn a_provider_rejection_fails_the_run_without_retrying(
 	#[case] status: u16,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = Scenario::new(fixture, Answer::Status(status)).await;
 	let run = s.settle().await;
@@ -540,21 +540,24 @@ async fn start_agent(
 ) {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let model_id = model["id"].clone();
-	f.registry
-		.register(&tenant, serde_json::from_value(model).unwrap())
-		.await
-		.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, serde_json::from_value(model).unwrap())
+		.await;
 	let entry: aidash_server::registry::Entry = serde_json::from_value(json!({
 		"id":agent,"version":"1.0.0","kind":"agent",
 		"name":{"en":agent},"description":{"en":"provider fixture"},
 		"config":{"model":{"id":model_id,"version":"1.0.0"},
 			"projection_version":"native","instructions":"Use the tool, then answer",
-			"bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"http","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],
+			"bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"http","version":"1.0.0"},"alias":"plugin_0","narrow":{},"exposure":"eager"}],
 			"remove_default":["file_search","file_read"]}
 	}))
 	.unwrap();
-	if f.registry.get(&tenant, agent, "1.0.0").await.is_err() {
-		f.registry.register(&tenant, entry.clone()).await.unwrap();
+	if aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, agent, "1.0.0").await
+	})
+	.await
+	.is_err()
+	{
+		crate::common::register_entry(&f.registry, &tenant, entry.clone()).await;
 		common::approve_agent(f, "acme", &entry).await;
 	}
 	new_run(app, token, agent).await;
@@ -576,7 +579,11 @@ async fn new_run(app: &common::TestApplication, token: &str, agent: &str) {
 /// Run the worker until every Run is terminal.
 async fn finish(f: &Federation, worker: &Harness) -> Vec<Run> {
 	for _ in 0..30 {
-		let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+		let runs = aidash_server::database::test_root(async |outside| {
+			f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		if runs.iter().all(|run| {
 			matches!(
 				run.phase(),
@@ -587,7 +594,9 @@ async fn finish(f: &Federation, worker: &Harness) -> Vec<Run> {
 		}
 		worker.worker_once().await.unwrap();
 	}
-	f.store.runs(&TEST_FIXTURE).await.unwrap()
+	aidash_server::database::test_root(async |outside| f.store.runs(outside, &TEST_FIXTURE).await)
+		.await
+		.unwrap()
 }
 
 /// A Responses route replays the provider's encrypted reasoning with the tool
@@ -598,9 +607,7 @@ async fn finish(f: &Federation, worker: &Harness) -> Vec<Run> {
 #[rstest::rstest]
 #[tokio::test]
 async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let server = MockServiceWorker::new();
 	server.start().await;
@@ -781,9 +788,7 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_task_model_run_records_how_its_prompt_cache_was_resolved(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let server = MockServiceWorker::new();
 	server.start().await;
@@ -831,11 +836,8 @@ async fn a_task_model_run_records_how_its_prompt_cache_was_resolved(
 		config["provider_max_output_tokens"] = json!(4096);
 		config["modalities"] = json!(["text"]);
 		config["cost"] = json!({});
-		let model = f
-			.registry
-			.register(&tenant, entry(id, "model", config))
-			.await
-			.unwrap();
+		let model =
+			crate::common::register_entry(&f.registry, &tenant, entry(id, "model", config)).await;
 		// An Agent without a model does not carry its approval to one.
 		let reference = aidash_domain::registry::EntityRef {
 			id: model.id,
@@ -866,22 +868,21 @@ async fn a_task_model_run_records_how_its_prompt_cache_was_resolved(
 		entry(id, "agent", config)
 	};
 	for (id, prompt_cache) in [("cached", None), ("opted-out", Some("off"))] {
-		let stored = f
-			.registry
-			.register(&tenant, agent(id, prompt_cache))
-			.await
-			.unwrap();
+		let stored =
+			crate::common::register_entry(&f.registry, &tenant, agent(id, prompt_cache)).await;
 		assert_eq!(
 			stored.config.get("prompt_cache"),
 			prompt_cache.map(|value| json!(value)).as_ref()
 		);
 		common::approve_agent(&f, "acme", &stored).await;
 	}
-	let refused = f
-		.registry
-		.register(&tenant, agent("explicit", Some("explicit")))
-		.await
-		.unwrap_err();
+	let refused = test_root(async |outside| {
+		f.registry
+			.register(outside, &tenant, agent("explicit", Some("explicit")))
+			.await
+	})
+	.await
+	.unwrap_err();
 	assert!(
 		refused.to_string().contains("omit prompt_cache"),
 		"{refused}"
@@ -987,9 +988,7 @@ async fn a_task_model_run_records_how_its_prompt_cache_was_resolved(
 #[case::not_promoted("deepseek/deepseek-v4", None, "/v1/chat/completions", "messages")]
 #[tokio::test]
 async fn a_run_uses_the_wire_api_its_registration_pinned(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] model_id: &str,
 	#[case] wire_api: Option<&str>,
 	#[case] path: &str,
@@ -1057,9 +1056,7 @@ async fn a_run_uses_the_wire_api_its_registration_pinned(
 #[rstest::rstest]
 #[tokio::test]
 async fn provider_credential_calls_follow_the_tenants_data_protection_level(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let server = MockServiceWorker::new();
 	server.start().await;
@@ -1217,9 +1214,7 @@ async fn provider_credential_calls_follow_the_tenants_data_protection_level(
 #[rstest::rstest]
 #[tokio::test]
 async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let answer = Arc::new(Mutex::new(Answer::Limited));
 	let provider = provider(answer.clone()).await;
@@ -1241,15 +1236,15 @@ async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
 		"research",
 	)
 	.await;
-	let run_a_id = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.task_id == task_a)
-		.unwrap()
-		.id;
+	let run_a_id = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.task_id == task_a)
+	.unwrap()
+	.id;
 	for _ in 0..5 {
 		if provider.calls_to("/v1/chat/completions").count() >= 1 {
 			break;
@@ -1257,7 +1252,11 @@ async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
 		Box::pin(worker.worker_once()).await.unwrap();
 	}
 	assert_eq!(provider.calls_to("/v1/chat/completions").count(), 1);
-	let mut run_a = f.store.run(&TEST_FIXTURE, run_a_id).await.unwrap();
+	let mut run_a = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run_a_id).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		matches!(&run_a.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { service, .. } if service == "Provider")),
 		"{run_a:?}"
@@ -1274,24 +1273,32 @@ async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
 		"research",
 	)
 	.await;
-	let run_b_id = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.task_id == task_b)
-		.unwrap()
-		.id;
+	let run_b_id = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.task_id == task_b)
+	.unwrap()
+	.id;
 
 	for _ in 0..5 {
-		let current = f.store.run(&TEST_FIXTURE, run_b_id).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run_b_id).await
+		})
+		.await
+		.unwrap();
 		if matches!(&current.state, RunState::Waiting(_)) {
 			break;
 		}
 		Box::pin(worker.worker_once()).await.unwrap();
 	}
-	let run_b = f.store.run(&TEST_FIXTURE, run_b_id).await.unwrap();
+	let run_b = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run_b_id).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		matches!(&run_b.state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::Outage { service, .. } if service == "Provider")),
 		"{run_b:?}"
@@ -1325,11 +1332,13 @@ async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
 		"blocked Run B must record 0 inference_attempts rows"
 	);
 
-	let events = f
-		.store
-		.events(&TEST_FIXTURE, 0, None, 10_000)
-		.await
-		.unwrap();
+	let events = test_root(async |outside| {
+		f.store
+			.events(outside, &TEST_FIXTURE, 0, None, 10_000)
+			.await
+	})
+	.await
+	.unwrap();
 	let inference_events: Vec<_> = events
 		.iter()
 		.filter(|e| {
@@ -1351,8 +1360,16 @@ async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
 	common::advance_provider_retry(&f.store, &mut run_a, false).await;
 	// Drive workers until both Runs complete (Run A confirms recovery, releasing Run B).
 	for _ in 0..15 {
-		let a = f.store.run(&TEST_FIXTURE, run_a_id).await.unwrap();
-		let mut b = f.store.run(&TEST_FIXTURE, run_b_id).await.unwrap();
+		let a = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run_a_id).await
+		})
+		.await
+		.unwrap();
+		let mut b = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run_b_id).await
+		})
+		.await
+		.unwrap();
 		if a.phase() == RunPhase::Completed && b.phase() == RunPhase::Completed {
 			break;
 		}
@@ -1362,8 +1379,16 @@ async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
 		}
 		Box::pin(worker.worker_once()).await.unwrap();
 	}
-	let run_a_done = f.store.run(&TEST_FIXTURE, run_a_id).await.unwrap();
-	let run_b_done = f.store.run(&TEST_FIXTURE, run_b_id).await.unwrap();
+	let run_a_done = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run_a_id).await
+	})
+	.await
+	.unwrap();
+	let run_b_done = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run_b_id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(run_a_done.phase(), RunPhase::Completed, "{run_a_done:?}");
 	assert_eq!(run_b_done.phase(), RunPhase::Completed, "{run_b_done:?}");
 

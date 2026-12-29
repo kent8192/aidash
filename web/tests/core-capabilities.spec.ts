@@ -180,29 +180,6 @@ async function core(page: Page, options: Parameters<typeof setup>[1] = {}) {
               },
         );
       }
-      if (path.endsWith("/skills/list"))
-        return send({
-          skills: [
-            {
-              skill_id: "direct-one",
-              name: "Analyze",
-              description: "Read the CSV",
-              origin: "upload:analysis/SKILL.md",
-            },
-          ],
-          next_cursor: null,
-        });
-      if (path.endsWith("/skills/load"))
-        return send({
-          path: "SKILL.md",
-          content: "Analyze the selected CSV.",
-          files: [{ path: "scripts/check.py", size: 24 }],
-        });
-      if (path.endsWith("/skills/read"))
-        return send({
-          path: "scripts/check.py",
-          content: "print('must not execute')",
-        });
       if (path.endsWith("/decide"))
         approvals[0].state = String(
           body.choice === "deny" ? "denied" : "approved",
@@ -712,34 +689,9 @@ test("starting work, steering and stopping remain usable; stale Python requires 
   expect(errors).toEqual([]);
 });
 
-test("progressive Skills and denied approval show actionable state", async ({
-  page,
-}, info) => {
+test("denied approval shows actionable state", async ({ page }, info) => {
   const { calls, errors } = await core(page);
   await openThread(page);
-  await page.locator("summary", { hasText: /^Skills$/ }).click();
-  await page.getByRole("button", { name: "List available Skills" }).click();
-  await expect(
-    page.getByText("upload:analysis/SKILL.md", { exact: false }),
-  ).toBeVisible();
-  await page.getByRole("button", { name: "Load instructions" }).click();
-  await page.getByRole("button", { name: "scripts/check.py" }).click();
-  await expect(
-    page.getByText("print('must not execute')", { exact: true }),
-  ).toBeVisible();
-  // A pinned Skill is selected by its ID alone; the panel never sends a digest (#1844).
-  expect(
-    calls
-      .filter((c) => /\/skills\/(load|read)$/.test(c.path))
-      .map((c) => c.body.skill_id),
-  ).toEqual(["direct-one", "direct-one"]);
-  expect(
-    calls.filter(
-      (c) =>
-        /\/skills\/(load|read)$/.test(c.path) &&
-        ("digest" in c.body || "expected_digest" in c.body),
-    ),
-  ).toHaveLength(0);
   expect(calls.filter((c) => /\/(shell|python)$/.test(c.path))).toHaveLength(0);
   await expect(
     page.getByText("Blocked: no eligible approver", { exact: false }),

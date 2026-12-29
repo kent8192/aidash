@@ -6,6 +6,7 @@ use super::*;
 /// what the parent changed over the tree [`restore`] lays the archive on. The
 /// size counts each distinct blob once.
 pub(super) async fn retain(
+	outside: &mut aidash_application::OutsideTx,
 	children: FinalChildren,
 	draft: &mut Draft,
 	accepted: &BTreeSet<String>,
@@ -16,7 +17,7 @@ pub(super) async fn retain(
 	};
 	let index = draft.add(serde_json::to_vec(&index)?);
 	manifest.insert("index.json".into(), index);
-	let total = sizes(draft, manifest.values().copied())
+	let total = sizes(outside, draft, manifest.values().copied())
 		.await?
 		.into_values()
 		.try_fold(0u64, u64::checked_add)
@@ -27,11 +28,12 @@ pub(super) async fn retain(
 
 /// The size of every one of `digests`.
 pub(super) async fn sizes(
+	outside: &mut aidash_application::OutsideTx,
 	draft: &Draft,
 	digests: impl Iterator<Item = Digest>,
 ) -> Result<HashMap<Digest, u64>> {
 	let digests: BTreeSet<_> = digests.collect();
-	let sizes = draft.sizes(digests.iter().copied()).await?;
+	let sizes = draft.sizes(outside, digests.iter().copied()).await?;
 	if sizes.len() != digests.len() {
 		return Err(Error::Conflict("invalid child Fold blob inventory".into()));
 	}

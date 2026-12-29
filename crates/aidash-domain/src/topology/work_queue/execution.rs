@@ -333,6 +333,12 @@ impl PreservedOrigins {
 /// Isolated durable runtime state for one Work Queue Item's internal Topology (ADR 0209).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ItemExecution {
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub evidence_gates_retired: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub predecessor: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub acceptance_wait: Option<AcceptanceWait>,
 	/// References are scoped to this execution, including when a notice batches results.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub deliveries: BTreeMap<Uuid, super::delivery::Delivery>,
@@ -401,6 +407,8 @@ pub struct ItemExecution {
 	pub judge_generation: u64,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub judge_until: Option<chrono::DateTime<chrono::Utc>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub judgment_hold_cause: Option<crate::goal::machine::HoldCause>,
 	#[serde(default)]
 	pub deferred_notices: Vec<PendingItemNotice>,
 
@@ -446,6 +454,29 @@ pub struct PendingItemNotice {
 	/// As in [`Notice::pieces`](crate::topology::team::Notice::pieces).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub pieces: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AcceptanceWait {
+	pub deadline: chrono::DateTime<chrono::Utc>,
+	pub remaining: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecipientStatus {
+	Live,
+	Ended,
+	HoldUnresolvable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownstreamStatus {
+	Satisfied,
+	NeedsBudget,
+	Waiting {
+		deadline: chrono::DateTime<chrono::Utc>,
+	},
+	ReferConductor,
 }
 
 impl ItemExecution {
@@ -504,6 +535,12 @@ impl ItemExecution {
 					.any(|p| p.status == ItemParticipantStatus::RetryPending))
 	}
 
+	/// Whether the reply to the item's Back Pass is here. The item then needs a
+	/// slot of its queue again.
+	pub fn correction_ready(&self) -> bool {
+		self.phase == ItemPhase::WaitingForCorrection && !self.pending_notices.is_empty()
+	}
+
 	/// What the current attempt runs with, or `None` while the item is unstarted.
 	pub fn pinned(&self) -> Option<&PinnedRevision> {
 		match &self.attempt {
@@ -520,6 +557,9 @@ impl ItemExecution {
 	/// The evidence the current attempt has to produce. An unstarted item has
 	/// produced nothing yet, so it owes none.
 	pub fn evidence_requirements(&self) -> &[EvidenceRequirement] {
+		if self.evidence_gates_retired {
+			return &[];
+		}
 		self.pinned()
 			.map_or(&[], |pin| pin.evidence_requirements.as_slice())
 	}
@@ -555,8 +595,11 @@ impl ItemExecution {
 			matching.peek().is_some()
 				&& matching.all(|d| {
 					d.delivered()
+						&& (!self.evidence_gates_retired || d.lost_message.is_none())
 						&& d.state() == super::delivery::DecisionState::Accepted
-						&& (!required.require_evidence || d.verified_at_acceptance)
+						&& (self.evidence_gates_retired
+							|| !required.require_evidence
+							|| d.verified_at_acceptance)
 				})
 		})
 	}
@@ -576,6 +619,9 @@ impl ItemExecution {
 
 	pub fn new(item_id: impl Into<String>, entries: BTreeSet<String>) -> Self {
 		Self {
+			evidence_gates_retired: false,
+			predecessor: None,
+			acceptance_wait: None,
 			held_image_reader: None,
 			preserved_readers: Default::default(),
 			deliveries: BTreeMap::new(),
@@ -603,6 +649,7 @@ impl ItemExecution {
 			evidence_history: Default::default(),
 			judge_generation: Default::default(),
 			judge_until: None,
+			judgment_hold_cause: None,
 			deferred_notices: Default::default(),
 
 			open_requests: Vec::new(),
@@ -662,10 +709,105 @@ impl ItemExecution {
 		}
 	}
 
-	pub fn hold_cause(&self) -> Option<crate::goal::machine::HoldCause> {
-		self.held_image_reader
-			.as_ref()
-			.map(|_| crate::goal::machine::HoldCause::CapabilityMismatch)
+	/// A legacy result needs an exact Exit output, a pinned binding, and
+	/// a receipt identifying this Attempt's immutable Deliverable. Never
+	/// substitute the current holder of a seat for the historical source.
+	fn recorded_producer(
+		&self,
+		delivery: &super::delivery::Delivery,
+	) -> Option<super::delivery::DeliveryProducer> {
+		let pin = self.pinned()?;
+		let name = self.last_exit_participant.as_ref()?;
+		let source = self.output_sources.get(name)?;
+		let binding = &pin.bindings.get(name)?.agent;
+		let file = &delivery.consumer_receipt.as_ref()?.binding().delivery;
+		if binding.is_latest()
+			|| file.item_id != self.item_id
+			|| file.attempt_id != crate::settlement::AttemptId::for_queue_item(pin.item_task_id)
+			|| self.participants.get(name)?.source().as_ref() != Some(source)
+		{
+			return None;
+		}
+		Some(super::delivery::DeliveryProducer {
+			participant: name.clone(),
+			task_id: source.task,
+			run_id: source.run,
+			attempt_id: file.attempt_id,
+			agent_binding: binding.clone(),
+			deliverable_id: file.deliverable_id,
+		})
+	}
+
+	pub fn retire_evidence_gates(&mut self) {
+		if !self.evidence_gates_retired {
+			let resolved: Vec<_> = self
+				.deliveries
+				.iter()
+				.filter(|(_, d)| d.producer.is_none())
+				.filter_map(|(id, d)| Some((*id, self.recorded_producer(d)?)))
+				.collect();
+			for (id, producer) in resolved {
+				if let Some(d) = self.deliveries.get_mut(&id) {
+					d.producer = Some(producer);
+				}
+			}
+		}
+		self.evidence_gates_retired = true;
+		for d in self.deliveries.values_mut() {
+			if d.delivered() && d.lost_message.is_none() {
+				d.waiting_for_evidence = false;
+			}
+		}
+	}
+
+	/// Only the downstream Goal can start a decision wait. A terminal item
+	/// stays terminal and an accepted decision always takes precedence.
+	pub fn downstream_status(
+		&self,
+		queue: &str,
+		now: chrono::DateTime<chrono::Utc>,
+		mut recipient: impl FnMut(&str) -> RecipientStatus,
+	) -> DownstreamStatus {
+		use super::delivery::DecisionState;
+		if self.acceptance_met(queue) {
+			return DownstreamStatus::Satisfied;
+		}
+		let Some(required) = self.requirement(queue) else {
+			return DownstreamStatus::Satisfied;
+		};
+		for name in &required.recipients {
+			let deliveries: Vec<_> = self
+				.deliveries
+				.values()
+				.filter(|d| d.recipient == *name)
+				.collect();
+			if !deliveries.is_empty()
+				&& deliveries.iter().all(|d| {
+					d.delivered()
+						&& d.lost_message.is_none()
+						&& d.state() == DecisionState::Accepted
+				}) {
+				continue;
+			}
+			let status = recipient(name);
+			if status == RecipientStatus::Ended
+				|| deliveries.iter().any(|d| {
+					d.state() == DecisionState::Rejected
+						|| (d.state() == DecisionState::OnHold
+							&& status == RecipientStatus::HoldUnresolvable)
+				}) {
+				return DownstreamStatus::ReferConductor;
+			}
+		}
+		match &self.acceptance_wait {
+			Some(wait) if now >= wait.deadline || wait.remaining == 0 => {
+				DownstreamStatus::ReferConductor
+			}
+			Some(wait) => DownstreamStatus::Waiting {
+				deadline: wait.deadline,
+			},
+			None => DownstreamStatus::NeedsBudget,
+		}
 	}
 
 	pub fn reading_source(&self, name: &str, source: &ItemSource) -> bool {
@@ -851,6 +993,9 @@ impl ItemExecution {
 	pub fn retry(&mut self) {
 		let previous =
 			std::mem::replace(self, Self::new(self.item_id.clone(), self.entries.clone()));
+		self.judge_not_yet_attempts = previous.judge_not_yet_attempts;
+		self.predecessor = previous.predecessor;
+		self.evidence_gates_retired = previous.evidence_gates_retired;
 		self.participants = previous.participants;
 		self.submitter_task = previous.submitter_task;
 		self.source_link = previous.source_link;

@@ -1,8 +1,6 @@
 use super::{ShutdownCoordinator, spawn_metrics};
+use aidash_test_infra::isolated;
 use std::time::Duration;
-
-#[path = "../apps/execution/tests/support/isolated.rs"]
-mod isolated;
 
 #[rstest::rstest]
 #[case::no_exporter(false)]
@@ -27,7 +25,7 @@ async fn metrics_service_without_otlp_respects_recorder_ownership(#[case] embedd
 	let coordinator = ShutdownCoordinator::new(timeout);
 	let shutdown = coordinator.clone();
 	let (started, observed) = tokio::sync::oneshot::channel();
-	spawn_metrics(&mut tasks, async move {
+	spawn_metrics(&mut tasks, || async move {
 		started.send(()).unwrap();
 		crate::apps::execution::services::metrics::run(None, None, shutdown, vec![]).await
 	});

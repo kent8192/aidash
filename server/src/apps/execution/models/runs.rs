@@ -122,6 +122,15 @@ impl Run {
 				.is_some_and(|wait| wait.kind == kind)
 	}
 
+	/// The Account suspension that still holds this Run. A person or a Safety
+	/// Stop that pauses the Run afterwards takes its control over, and lifting
+	/// the suspension must not undo that (ADR 0101, ADR 0132).
+	pub(crate) fn suspension_epoch(&self) -> Option<u64> {
+		(self.control == RunControl::Paused && self.control_source == ControlSource::System)
+			.then(|| self.pending.0["recovery"]["account_suspension_epoch"].as_u64())
+			.flatten()
+	}
+
 	fn waits_for_identity(&self) -> bool {
 		self.paused_for(aidash_domain::run_state::WaitKind::IdentityStatus)
 	}
@@ -272,6 +281,7 @@ impl Run {
 		causes.current_wait = None;
 		let causes = serde_json::to_value(causes)?;
 		let next_revision = row.revision + 1;
+		let next_control_revision = row.control_revision + 1;
 		let now = Utc::now();
 		lock_order::execute_update_for_mode(
 			&mut *tx,
@@ -282,6 +292,11 @@ impl Run {
 			|update| {
 				update
 					.value(Alias::new("control"), "ACTIVE")
+					.value(Alias::new("control_source"), "system")
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::value(next_control_revision),
+					)
 					.value_expr(Alias::new("causes"), Expr::value(causes))
 					.value_expr(Alias::new("revision"), Expr::value(next_revision))
 					.value_expr(Alias::new("updated_at"), Expr::value(now))

@@ -25,8 +25,6 @@ NO_HUMAN = "No human is available during this evaluation; continue without furth
 LIMITATIONS = [
     "context.usage holds only the latest provider response; per-request token counts come from "
     "model.completed events in the Run's Thread, which GET /api/threads/{id} caps at 100.",
-    "Legacy requests record no tool-definition or Skill-body bytes; context.usage.exposure exists "
-    "only for deferred@1 requests.",
     "The tool definitions and instructions sent in each request are not exposed by the API.",
     "Compaction can remove older tool events from context.history; see each run's compactions.",
 ]
@@ -188,7 +186,7 @@ def evaluate(call, node, model, profile, fixture=None, report=None, endpoint=Non
                 "event_window_complete": len(events) < EVENT_WINDOW,
                 "latest": {key: usage.get(key) for key in ("input_tokens", "output_tokens", "context_window")},
             },
-            "exposure_bytes": None if policy is None else {
+            "exposure_bytes": {
                 "schema_bytes": [item["exposure"]["schema_bytes"] for item in per_request if item["exposure"]],
                 "skill_bytes": [item["exposure"]["skill_bytes"] for item in per_request if item["exposure"]],
                 "metadata_bytes": [item["exposure"]["metadata_bytes"] for item in per_request if item["exposure"]],
@@ -219,19 +217,18 @@ def evaluate(call, node, model, profile, fixture=None, report=None, endpoint=Non
                 "expected_tool": case["expected_tool"], "tool_count": len(aliases),
                 "skill_count": len(skill_ids), "registry": {"tools": tool_ids, "skills": skill_ids},
                 "variants": {}}
-        for variant, policy in (("legacy", None), ("deferred", deferred_policy)):
+        for variant, policy in (("default", {"version": "deferred@1"}), ("deferred", deferred_policy)):
             phase = f"{case['id']}:{variant}:registration"
             bindings = []
             for alias, identifier in tool_ids.items():
                 binding = {"kind": "tool", "target": target(identifier), "alias": alias, "narrow": {}}
-                if policy is not None and alias in case.get("eager", []):
+                if variant == "deferred" and alias in case.get("eager", []):
                     binding["exposure"] = "eager"
                 bindings.append(binding)
             bindings += [{"kind": "skill", "target": target(identifier), "narrow": {}} for identifier in skill_ids]
             config = {"model": model, "instructions": spec["instructions"],
-                      "bindings": bindings, "remove_default": case.get("remove_default", [])}
-            if policy is not None:
-                config["exposure"] = policy
+                      "bindings": bindings, "remove_default": case.get("remove_default", []),
+                      "exposure": policy}
             agent_id = f"{prefix}-{case['id']}-{variant}"
             api("/api/registry", entry("agent", agent_id, agent_id, "Capability exposure measurement Agent",
                                        {}, config, languages=("en", "ja")))

@@ -41,9 +41,12 @@ fn script_run(fixture: &mut Fixture, polled: Vec<Value>) -> (Arc<Scripted>, Arc<
 }
 
 #[rstest]
+#[case(false)]
+#[case(true)]
 #[tokio::test]
 async fn a_duty_script_completes_its_task_from_the_calls_output_without_a_model(
 	mut fixture: Fixture,
+	#[case] review: bool,
 ) {
 	// Arrange: the command runs, then the poll returns its output in two pages.
 	let (shell, poll) = script_run(
@@ -53,8 +56,31 @@ async fn a_duty_script_completes_its_task_from_the_calls_output_without_a_model(
 			json!({"status":"completed","result":{"exit_code":0,"output":"\"drop\"}\n"}}),
 		],
 	);
+	if review {
+		fixture
+			.backend
+			.0
+			.pre_completion_outcomes
+			.lock()
+			.unwrap()
+			.push_back(PreCompletionOutcome::CompletionReview {
+				review_id: Uuid::new_v4(),
+			});
+		fixture
+			.backend
+			.0
+			.completion_review_states
+			.lock()
+			.unwrap()
+			.push_back(CompletionReviewDecisionState::Approved);
+	}
 	// Act: Ready, the call (which waits for its operation), the wake-up, the end.
 	for _ in 0..4 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	if review {
+		assert_eq!(fixture.run.phase(), RunPhase::Waiting);
+		assert!(fixture.backend.0.published.lock().unwrap().is_empty());
 		advance_sources(&mut fixture).await.unwrap();
 	}
 	// Assert
@@ -89,6 +115,67 @@ async fn a_duty_script_completes_its_task_from_the_calls_output_without_a_model(
 		fixture.backend.events().first().map(String::as_str),
 		Some("execution.started")
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_duty_script_retries_only_completion_after_child_intervention(mut fixture: Fixture) {
+	let (shell, poll) = script_run(
+		&mut fixture,
+		vec![
+			json!({"status":"completed","result":{"exit_code":0,"output":format!("{MARK}{{\"action\":\"drop\"}}\n")}}),
+		],
+	);
+	for _ in 0..3 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	let call = fixture.run.state.tool().unwrap();
+	let receipt = call.wait_result.clone().expect("settled operation");
+	let invocation = format!("{}:{}:{}", fixture.run.id, call.response_epoch, call.cursor);
+	let mut previous_request = None;
+
+	// The first answer arrives while the children still need attention.
+	for _ in 0..2 {
+		*fixture.backend.0.complete_error.lock().unwrap() = Some(Error::UnresolvedChildren);
+		advance_sources(&mut fixture).await.unwrap();
+		fixture.run = last_write(&fixture).1;
+		let RunState::Waiting(wait) = &fixture.run.state else {
+			panic!("expected a durable wait");
+		};
+		let WaitingState::Human {
+			request_id,
+			answer_by: None,
+			resume: ResumeState::ToolCall(resume),
+		} = wait.as_ref()
+		else {
+			panic!("expected a human wait with the script call");
+		};
+		assert_ne!(previous_request.replace(*request_id), Some(*request_id));
+		assert_eq!(resume.wait_result.as_ref(), Some(&receipt));
+		assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+		fixture
+			.backend
+			.0
+			.human
+			.lock()
+			.unwrap()
+			.as_mut()
+			.unwrap()
+			.response = Some(json!({"answer":"Check again"}));
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert_eq!(
+		*fixture.backend.0.published.lock().unwrap(),
+		vec!["{\"action\":\"drop\"}\n"]
+	);
+	let journal = fixture.backend.0.invocations.lock().unwrap();
+	assert_eq!(journal.len(), 1);
+	assert_eq!(journal[&invocation].0, "COMPLETED");
+	assert_eq!(shell.invocations(), 1);
+	assert_eq!(poll.invocations(), 1);
 }
 
 #[rstest]
@@ -328,13 +415,55 @@ async fn a_script_run_whose_script_is_gone_mid_run_fails_without_a_call(
 	);
 }
 
+/// A Run made for one Script tool call, which ends with `end`.
+fn script_tool_run(fixture: &mut Fixture, end: Result<Value>) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.duty_script = TaskScript::Tool(Uuid::new_v4());
+	state.script_tool = Mutex::new(Some(end));
+}
+
 #[rstest]
-#[case::truncated("completed",json!({"truncated":true}),"cut at the Runner")]
-#[case::failed("failed",json!({"error":{"code":"STOPPED","message":"time limit"}}),"STOPPED: time limit")]
+#[tokio::test]
+async fn a_script_tool_run_completes_with_the_calls_json_without_a_model(mut fixture: Fixture) {
+	script_tool_run(&mut fixture, Ok(json!({"total":3})));
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert_eq!(
+		*fixture.backend.0.published.lock().unwrap(),
+		vec![r#"{"total":3}"#]
+	);
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_script_tool_cannot_resume_as_a_duty_call(mut fixture: Fixture) {
+	script_tool_run(&mut fixture, Ok(json!({"total":3})));
+	*fixture.backend.0.complete_error.lock().unwrap() = Some(Error::UnresolvedChildren);
+	assert!(matches!(
+		advance_sources(&mut fixture).await,
+		Err(Error::UnresolvedChildren)
+	));
+	assert!(fixture.backend.0.human.lock().unwrap().is_none());
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_failed_script_tool_call_fails_its_run_with_the_reason(mut fixture: Fixture) {
+	script_tool_run(&mut fixture, Err(Error::Invalid("no such report".into())));
+	let error = advance_sources(&mut fixture).await.unwrap_err();
+	assert_eq!(error.to_string(), "no such report");
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[case::truncated(aidash_domain::capabilities::operations::OperationState::Completed,json!({"truncated":true}),"cut at the Runner")]
+#[case::failed(aidash_domain::capabilities::operations::OperationState::Failed,json!({"error":{"code":"STOPPED","message":"time limit"}}),"STOPPED: time limit")]
 #[tokio::test]
 async fn projected_receipts_refuse_incomplete_script_output(
 	mut fixture: Fixture,
-	#[case] state: &str,
+	#[case] state: aidash_domain::capabilities::operations::OperationState,
 	#[case] mut data: Value,
 	#[case] reason: &str,
 ) {

@@ -1,6 +1,6 @@
 //! HTTP regressions for a Thread's flat messages (#1008, ADR 0140): every
 //! message belongs directly to its Thread; there are no reply threads.
-use crate::channel_fixtures::{ScopedChannel, client_for, decoded, request, scoped_channel};
+use super::channel_fixtures::{ScopedChannel, client_for, decoded, request, scoped_channel};
 use crate::endpoint::{EndpointFixture, endpoint};
 use reinhardt::test::fixtures::server::test_server_guard;
 use serde_json::{Value, json};

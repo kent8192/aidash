@@ -143,6 +143,12 @@ impl ApprovalReviewScope for ReviewScope<'_> {
 			_ => Ok(None),
 		}
 	}
+	async fn app(
+		&mut self,
+		entry: &Entry,
+	) -> Result<Option<aidash_application::authorization::catalog::review::AppReview>> {
+		Ok(crate::apps::tenant_apps::agents::review(self.access, entry).await?)
+	}
 	async fn installed(&mut self, projection: &Projection) -> Result<Option<InstalledRevision>> {
 		if projection.contract != 1 || projection.tenant != self.tenant() {
 			return Ok(None);

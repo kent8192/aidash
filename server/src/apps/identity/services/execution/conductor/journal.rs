@@ -7,12 +7,10 @@ pub(crate) mod reconcile;
 
 use super::*;
 use crate::apps::execution::models::subnode_journal::{Append, EffectPolicy, JournalEvent, Stream};
-use crate::apps::workspaces::models::Publisher;
 use crate::cache::{
 	CachedSubnodeJournal, JournalCache, JournalIdentity, SUBNODE_JOURNAL_FORMAT_VERSION,
 	event_digest,
 };
-use aidash_domain::agent_result::render_texts;
 use aidash_domain::settlement::{PilotGate, PilotGateConfig, QueueId};
 use aidash_domain::topology::{
 	journal::{self, Change, Command, Effect, Event, State},
@@ -809,7 +807,17 @@ impl Saved {
 			.runtime
 			.queues
 			.values()
-			.map(work_queues::WorkQueueRuntime::summary)
+			.map(|queue| {
+				let mut summary = queue.summary();
+				summary.evidence_gates_retired = self.state.evidence_cutover.is_some();
+				for entry in &mut summary.items {
+					entry.follow_ups = self
+						.state
+						.follow_ups
+						.item_summaries(&summary.queue, &entry.item_id);
+				}
+				summary
+			})
 			.collect();
 		crate::apps::workspaces::repositories::topology_history::record_queues(tx, card, summaries)
 			.await
@@ -1365,23 +1373,17 @@ pub(crate) async fn record_spend(
 		let conductor = RunInput::read_run(tx, id).await?;
 		let key = format!("team-notice:send-hold:{thread}:{}:{index}", event.sequence);
 		let cause = state.cause_at(event.sequence);
-		let content = render_texts(&notice.messages);
 		if crate::apps::execution::services::input_ledger::closing(&conductor) {
 			// A late provider report still contributes spend. The notice remains
 			// on the Thread if the original Conductor Run has already ended.
-			let source =
-				work_queues::notice_thread(tx, store.deployment.as_str(), &conductor).await?;
-			crate::apps::workspaces::models::Message::publish_message(
-				&mut *tx,
-				crate::apps::workspaces::models::NewMessage {
-					thread: source,
-					sender: "system",
-					content: &content,
-					key: Some(&key),
-					publisher: Publisher::System,
-					cause,
-				},
-				aidash_domain::provenance::Audience::Thread(source),
+			work_queues::leave_notice_in(
+				store,
+				tx,
+				&conductor,
+				&notice.messages,
+				&key,
+				None,
+				cause,
 			)
 			.await?;
 		} else {
@@ -1569,6 +1571,7 @@ fn change_name(change: &Change) -> String {
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::PoolFixture as _;
 	use aidash_domain::{
 		RunPhase,
 		nodes::DeploymentId,
@@ -1746,41 +1749,49 @@ mod tests {
 		let acme = TenantName::new("acme").unwrap();
 		let registry =
 			crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"model",
-					"model",
-					json!({
-						"provider": "openai_compatible",
-						"model_id": "fixture",
-						"endpoint": "http://127.0.0.1:9999/v1",
-						"context_window": 128000,
-						"provider_max_output_tokens": 4096,
-						"modalities": ["text"],
-						"cost": {}
-					}),
-				),
-			)
-			.await
-			.unwrap();
-		let agent = registry
-			.register(
-				&acme,
-				test_entry(
-					"agent",
-					"worker",
-					json!({
-						"model": {"id": "model", "version": "1.0.0"},
-						"instructions": "Work",
-						"bindings": [],
-						"remove_default": []
-					}),
-				),
-			)
-			.await
-			.unwrap();
+		crate::database::test_root(async |outside| {
+			registry
+				.register(
+					outside,
+					&acme,
+					test_entry(
+						"model",
+						"model",
+						json!({
+							"provider": "openai_compatible",
+							"model_id": "fixture",
+							"endpoint": "http://127.0.0.1:9999/v1",
+							"context_window": 128000,
+							"provider_max_output_tokens": 4096,
+							"modalities": ["text"],
+							"cost": {}
+						}),
+					),
+				)
+				.await
+		})
+		.await
+		.unwrap();
+		let agent = crate::database::test_root(async |outside| {
+			registry
+				.register(
+					outside,
+					&acme,
+					test_entry(
+						"agent",
+						"worker",
+						json!({
+							"model": {"id": "model", "version": "1.0.0"},
+							"instructions": "Work",
+							"bindings": [],
+							"remove_default": []
+						}),
+					),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 
 		let card = store
 			.create_thread(&scope, "alice", "Journal RunEnded")

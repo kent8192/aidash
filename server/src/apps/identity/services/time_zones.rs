@@ -105,7 +105,7 @@ impl TimeZoneSettings {
 		if identity.tenant != tenant {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
-		let home = self.runtime.tenant_home(&tenant).await?;
+		let home = self.runtime.tenant_home(outside, &tenant).await?;
 		let exclusive = !home.store.cells.is_directory();
 		Access::scoped_exclusive_mode(outside, &home.store, &identity, exclusive, async |access| {
 			let resource = Resource {

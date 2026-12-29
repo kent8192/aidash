@@ -155,9 +155,7 @@ pub async fn humans(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use aidash_domain::{
-		RawRun, RunControl, RunInspection, RunMetadata, RunPhase, policy::Resource,
-	};
+	use aidash_domain::{RawRun, RunInspection, RunMetadata, policy::Resource};
 	use async_trait::async_trait;
 	use serde_json::json;
 
@@ -166,21 +164,12 @@ mod tests {
 			id: Uuid::from_u128(id),
 			task_id: Uuid::from_u128(90),
 			thread_id: Uuid::from_u128(91),
-			node: "brave-otter-k3m9q2xa".parse().unwrap(),
 			home_node: "aidash://local/brave-otter-k3m9q2xa".into(),
 			agent_id: "agent".into(),
 			agent_version: "1".into(),
-			phase: RunPhase::Ready,
-			control: RunControl::Active,
-			control_revision: 0,
-			control_source: Default::default(),
-			step: 0,
 			revision: 0,
-			observed_input_seq: 0,
 			ledger_worker_ready: true,
-			causes: Default::default(),
-			lease_owner: None,
-			updated_at: chrono::Utc::now(),
+			..crate::test_support::ready_run_metadata(chrono::Utc::now())
 		}
 	}
 

@@ -42,6 +42,7 @@ test("a slow assembly keeps its upload and permanent conflicts are not retried",
         export const requests=[];
         export async function sessionFetch(path,options){
           requests.push({path,options});
+          if(requests.length>7) return new Response("STORAGE_QUOTA",{status:409});
           return requests.length<=6 ? new Response(requests.length===2?"UPLOAD_RESERVATION_CHANGED":"UPLOAD_ASSEMBLING",{status:409}) : new Response(null,{status:204});
         }`
                     : `
@@ -72,6 +73,8 @@ test("a slow assembly keeps its upload and permanent conflicts are not retried",
     assert.equal(req.options.headers["Upload-Offset"], "3");
     assert.equal(req.options.body, undefined);
   }
+  await assert.rejects(uploadFile(new File(["abc"], "b.txt")), /STORAGE_QUOTA/);
+  assert.equal(requests.length, 8);
   for (const [code, retry] of [
     ["UPLOAD_ASSEMBLING", true],
     ["UPLOAD_OFFSET_MISMATCH", true],
@@ -89,4 +92,95 @@ test("a slow assembly keeps its upload and permanent conflicts are not retried",
       code,
     );
   }
+});
+
+test("resuming a disconnected assembly never posts a second upload", async (t) => {
+  const origin = "https://example.test";
+  const id = "12345678-1234-4234-9234-123456789abc";
+  const path = "/api/uploads/" + id;
+  const saved = new Map();
+  const localStorage = {
+    get length() {
+      return saved.size;
+    },
+    key: (index) => [...saved.keys()][index],
+    setItem: (key, value) => saved.set(key, value),
+    getItem: (key) => saved.get(key) ?? null,
+    removeItem: (key) => saved.delete(key),
+  };
+  for (const [key, value] of Object.entries({
+    window: { location: { origin }, localStorage },
+    localStorage,
+  })) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() =>
+      previous
+        ? Object.defineProperty(globalThis, key, previous)
+        : delete globalThis[key],
+    );
+  }
+  const { uploadFile } = await bundleForTest(import.meta.url, {
+    alias: { "tus-js-client": "tus-js-client/lib/browser/index.js" },
+    absWorkingDir: fileURLToPath(new URL("..", import.meta.url)),
+    stdin: {
+      resolveDir: fileURLToPath(new URL("../src", import.meta.url)),
+      contents: 'export {uploadFile} from "./uploads";',
+    },
+    plugins: [
+      {
+        name: "transport",
+        setup(build) {
+          build.onResolve({ filter: /^\.\/transport$/ }, () => ({
+            path: "transport",
+            namespace: "fixture",
+          }));
+          build.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({
+            contents: `
+        export class ApiError extends Error {}
+        export const dashboardContext=()=>null;
+        export const sessionFetch=(...args)=>fetch(...args);
+      `,
+          }));
+        },
+      },
+    ],
+  });
+  const file = new File(["abc"], "source.pdf");
+  const calls = [];
+  let interrupted = true,
+    overloaded = true;
+  t.mock.method(globalThis, "setTimeout", (fn) => queueMicrotask(fn));
+  t.mock.method(globalThis, "fetch", async (url, { method, body, headers }) => {
+    calls.push([method, url, body?.size ?? 0]);
+    if (method === "POST")
+      return new Response(null, { status: 201, headers: { Location: path } });
+    if (method === "HEAD") {
+      if (!interrupted && overloaded) {
+        overloaded = false;
+        return new Response(null, { status: 503 });
+      }
+      return new Response(null, {
+        headers: { "Upload-Length": "3", "Upload-Offset": "3" },
+      });
+    }
+    if (body?.size) return new Response("UPLOAD_ASSEMBLING", { status: 409 });
+    assert.equal(headers["Upload-Offset"], "3");
+    if (interrupted) throw new TypeError("offline");
+    return new Response(null, { status: 204 });
+  });
+  await assert.rejects(uploadFile(file), /offline/);
+  assert.equal(saved.size, 1);
+  interrupted = false;
+  assert.equal(await uploadFile(file), id);
+  assert.equal(saved.size, 0);
+  assert.deepEqual(calls, [
+    ["POST", "/api/uploads", 0],
+    ["PATCH", path, 3],
+    ["HEAD", path, 0],
+    ["PATCH", path, 0],
+    ["HEAD", path, 0],
+    ["HEAD", path, 0],
+    ["PATCH", path, 0],
+  ]);
 });

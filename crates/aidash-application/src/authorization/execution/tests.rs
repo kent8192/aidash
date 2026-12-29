@@ -11,24 +11,15 @@ use std::sync::Mutex;
 
 fn fixture() -> (RunMetadata, ExecutionGrant, ExecutionPrincipal) {
 	let run = RunMetadata {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::from_u128(1),
 		task_id: Uuid::from_u128(2),
 		thread_id: Uuid::from_u128(3),
 		home_node: "aidash://node/brave-otter-k3m9q2xa".into(),
 		agent_id: "agent".into(),
 		agent_version: "1.0.0".into(),
-		phase: aidash_domain::RunPhase::Ready,
-		control: aidash_domain::RunControl::Active,
-		step: 0,
 		revision: 0,
-		observed_input_seq: 0,
 		ledger_worker_ready: false,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at: chrono::Utc::now(),
+		..crate::test_support::ready_run_metadata(chrono::Utc::now())
 	};
 	let grant = ExecutionGrant {
 		run_id: run.id,
@@ -72,7 +63,11 @@ impl ExecutionGrantRepository for Repository {
 	fn node_id(&self) -> &str {
 		"aidash://node"
 	}
-	async fn grant(&self, _: Uuid) -> Result<Option<ExecutionGrant>> {
+	async fn grant(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<ExecutionGrant>> {
 		self.touch("grant")?;
 		Ok(self.current.clone())
 	}
@@ -192,7 +187,13 @@ async fn worker_admission_reads_only_the_grant(#[case] scoped: bool) {
 		calls: Mutex::new(vec![]),
 		fail: None,
 	};
-	assert_eq!(grant(&repository, &run).await.unwrap().is_some(), scoped);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| grant(outside, &repository, &run).await)
+			.await
+			.unwrap()
+			.is_some(),
+		scoped
+	);
 	assert_eq!(*repository.calls.lock().unwrap(), ["grant"]);
 }
 
@@ -207,7 +208,7 @@ async fn invalid_scoped_binding_is_refused() {
 		fail: None,
 	};
 	assert!(matches!(
-		grant(&repository, &run).await,
+		crate::OutsideTx::test_root(async |outside| grant(outside, &repository, &run).await).await,
 		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(*repository.calls.lock().unwrap(), ["grant"]);
@@ -222,7 +223,11 @@ async fn admission_preserves_adapter_error_identity(#[case] fail: &'static str) 
 		calls: Mutex::new(vec![]),
 		fail: Some(fail),
 	};
-	let Err(Error::Port(error)) = grant(&repository, &fixture().0).await else {
+	let Err(Error::Port(error)) = crate::OutsideTx::test_root(async |outside| {
+		grant(outside, &repository, &fixture().0).await
+	})
+	.await
+	else {
 		panic!("expected original port error")
 	};
 	assert!(error.downcast_ref::<std::io::Error>().is_some());

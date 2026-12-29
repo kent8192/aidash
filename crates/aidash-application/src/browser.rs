@@ -56,13 +56,13 @@ pub trait BrowserHost: Send + Sync {
 	/// The gates a bound sandbox tool passes at dispatch: capabilities admission, a writable
 	/// Subnode, `tool.invoke` for the Run's principals on this browser operation, and the
 	/// Sandboxed tool usage gate. A refusal is [`Error::Refused`] or [`Error::ForbiddenBecause`].
-	async fn admit_call(&self, tool: &str) -> Result<()>;
+	async fn admit_call(&self, outside: &mut crate::OutsideTx, tool: &str) -> Result<()>;
 	/// Refresh the Run and tool authority without admitting usage a second time.
-	async fn recheck_call(&self, tool: &str) -> Result<()>;
+	async fn recheck_call(&self, outside: &mut crate::OutsideTx, tool: &str) -> Result<()>;
 	/// The person this Run acts for on this Node: the person at the root of its chain, for a
 	/// Run with local authority. `None` for a Run delegated through Federation or without a
 	/// person; such a Run never loads or saves a Saved Site Sign-in (ADR 0164).
-	async fn acting_person(&self) -> Result<Option<ActingPerson>>;
+	async fn acting_person(&self, outside: &mut crate::OutsideTx) -> Result<Option<ActingPerson>>;
 	/// The Saved Site Sign-in store; `None` when this Deployment keeps none.
 	fn site_signins(&self) -> Option<Arc<dyn SiteSignins>>;
 	/// Ask the Run's person; the same key answers with the same request.
@@ -118,7 +118,7 @@ impl BrowserSessions {
 		if tool == HANDOVER_TOOL {
 			browser::validate_reason(input["reason"].as_str().unwrap_or_default())?;
 		}
-		host.admit_call(tool).await?;
+		host.admit_call(outside, tool).await?;
 		let mut state = self.lock(run, &host).await;
 		state.host = host;
 		// Waiting for a prior call or a close can outlive admission.
@@ -127,11 +127,11 @@ impl BrowserSessions {
 			.as_ref()
 			.is_none_or(|browser| browser.handed_over)
 		{
-			state.host.recheck_call(tool).await?;
+			state.host.recheck_call(outside, tool).await?;
 		}
 		ensure_started(outside, &mut state, run, tool).await?;
 		save_after_handover(outside, &mut state, run).await;
-		state.host.recheck_call(tool).await?;
+		state.host.recheck_call(outside, tool).await?;
 		if tool == HANDOVER_TOOL {
 			return handover(&mut state, run, &input, key).await;
 		}
@@ -150,7 +150,7 @@ impl BrowserSessions {
 			.await;
 		// Withhold the reply after withdrawal. A dispatched action cannot
 		// become a pre-send refusal merely because its result is no longer readable.
-		if state.host.recheck_call(tool).await.is_err() {
+		if state.host.recheck_call(outside, tool).await.is_err() {
 			return Err(Error::upstream(
 				crate::upstream::Service::Browser,
 				"call tool",
@@ -258,7 +258,7 @@ impl BrowserSessions {
 			{
 				Ok(stopped) => {
 					if let Some(current) = stopped.storage_state {
-						save(browser, run, current).await;
+						save(outside, browser, run, current).await;
 					}
 				}
 				// Nothing to stop: the Pod lost it, or never had it.
@@ -317,11 +317,11 @@ async fn ensure_started(
 	if pod.browser_credential.is_empty() {
 		return Err(PodFault::BrowserUnavailable.into());
 	}
-	let person = state.host.acting_person().await?;
+	let person = state.host.acting_person(outside).await?;
 	let signins = state.host.site_signins();
 	let loaded = match (&person, &signins) {
 		(Some(person), Some(signins)) => signins
-			.load(&person.tenant, &person.person)
+			.load(outside, &person.tenant, &person.person)
 			.await
 			.unwrap_or_else(|error| {
 				// The browser still starts, signed out.
@@ -338,7 +338,7 @@ async fn ensure_started(
 		}
 		other => not_delivered(other),
 	})?;
-	state.host.recheck_call(tool).await?;
+	state.host.recheck_call(outside, tool).await?;
 	let started = pod
 		.runtime
 		.browser_start(
@@ -378,7 +378,7 @@ async fn save_after_handover(outside: &mut crate::OutsideTx, state: &mut RunBrow
 		.browser_state(outside, &run.to_string())
 		.await
 	{
-		Ok(current) => save(browser, run, current.storage_state).await,
+		Ok(current) => save(outside, browser, run, current.storage_state).await,
 		Err(error) => {
 			tracing::warn!(%run, %error, "the browser's state was not read after a handover");
 			// The next call or the Run's end tries again.
@@ -389,12 +389,13 @@ async fn save_after_handover(outside: &mut crate::OutsideTx, state: &mut RunBrow
 
 /// Saves `current` for the person the Run acts for, if any. A failure is logged without the
 /// state; the Run's end saves again.
-async fn save(browser: &mut Browser, run: Uuid, current: Value) {
+async fn save(outside: &mut crate::OutsideTx, browser: &mut Browser, run: Uuid, current: Value) {
 	let (Some(person), Some(signins)) = (&browser.person, &browser.signins) else {
 		return;
 	};
 	match signins
 		.save(
+			outside,
 			&person.tenant,
 			&person.person,
 			browser.loaded.as_ref(),

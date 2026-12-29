@@ -23,29 +23,6 @@ fn a_later_page_of_due_schedules_keeps_every_due_condition() {
 }
 
 #[test]
-fn keeps_existing_halt_preserves_prior_reasons_per_stop_rule() {
-	assert!(!keeps_existing_halt(Halt::ThreadDeleted, None));
-	assert!(keeps_existing_halt(Halt::ThreadDeleted, Some(Halt::Paused)));
-	assert!(keeps_existing_halt(
-		Halt::ScratchSpaceUnusable,
-		Some(Halt::Paused)
-	));
-	assert!(keeps_existing_halt(
-		Halt::RequesterLeft,
-		Some(Halt::RequesterLeft)
-	));
-	assert!(keeps_existing_halt(
-		Halt::RequesterLeft,
-		Some(Halt::TenantDeleted)
-	));
-	assert!(!keeps_existing_halt(
-		Halt::RequesterLeft,
-		Some(Halt::Paused)
-	));
-	assert!(keeps_existing_halt(Halt::TenantDeleted, Some(Halt::Paused)));
-}
-
-#[test]
 fn stop_candidate_query_discovers_unlocked_in_primary_key_order() {
 	let thread = Uuid::from_u128(11);
 	let (select, halt, reason, skip_locked) =

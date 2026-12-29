@@ -3,7 +3,7 @@
 //! its own, so a route it does not serve does not exist there.
 use crate::apps::{
 	collections, execution, federation, identity, knowledge, marketplace, operations, registry,
-	uploads, workspaces,
+	tenant_apps, uploads, workspaces,
 };
 use aidash_domain::offering::Offering;
 use reinhardt::{UnifiedRouter, routes};
@@ -39,6 +39,7 @@ const GROUPS: &[Group] = &[
 	(EVERY_OFFERING, registry::workbench::urls::url_patterns),
 	(EVERY_OFFERING, uploads::urls::url_patterns),
 	(EVERY_OFFERING, collections::urls::url_patterns),
+	(EVERY_OFFERING, tenant_apps::urls::url_patterns),
 	// Last: it holds the dashboard's catch-all GET and HEAD routes.
 	(EVERY_OFFERING, execution::urls::url_patterns),
 ];

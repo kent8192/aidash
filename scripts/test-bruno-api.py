@@ -23,6 +23,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -93,7 +94,7 @@ def database(args, name):
         checked(
             in_database,
             input=(
-                "CREATE EXTENSION pg_jsonschema WITH SCHEMA public; CREATE EXTENSION vector; "
+                "CREATE EXTENSION pg_trgm WITH SCHEMA public; CREATE EXTENSION vector; "
                 "ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner "
                 "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_server; "
                 "ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner "
@@ -101,24 +102,6 @@ def database(args, name):
             ).encode(),
             cwd=ROOT,
         )
-        # PGroonga's crash-safe worker starts asynchronously; retry only its
-        # preparing state, each time on a fresh backend.
-        deadline = time.monotonic() + 30
-        for statement in (
-            "CREATE EXTENSION IF NOT EXISTS pgroonga;",
-            "SELECT pgroonga_command('io_flush');",
-        ):
-            while True:
-                try:
-                    checked(in_database, input=statement.encode(), cwd=ROOT)
-                    break
-                except subprocess.CalledProcessError as error:
-                    if (
-                        b"pgroonga_crash_safer is preparing" not in error.stderr
-                        or time.monotonic() >= deadline
-                    ):
-                        raise
-                    time.sleep(0.1)
         yield
     finally:
         checked(
@@ -568,17 +551,29 @@ def main():
             )
             observed = inventory(urls.stdout + urls.stderr)
             required = Counter((route["method"], route["path"]) for route in routes)
+            # Save native evidence even when paths match: an unchanged identity
+            # can still have a stale request/response contract.
+            lines = [line for line in (urls.stdout + urls.stderr).splitlines() if inventory(line)]
+            native_urls = evidence / "showurls.txt"
+            native_urls.write_text("\n".join(lines) + "\n")
+            schema = checked([str(manage), "openapi"], cwd=ROOT / "server", env=environment)
+            native_schema = evidence / "openapi.json"
+            native_schema.write_text(json.dumps(json.loads(schema.stdout)) + "\n")
             if observed != required:
-                # Preserve just the public schema and registered route lines from
-                # this binary, so the catalog can be regenerated from CI evidence.
-                lines = [line for line in (urls.stdout + urls.stderr).splitlines() if inventory(line)]
-                (evidence / "showurls.txt").write_text("\n".join(lines) + "\n")
-                schema = checked([str(manage), "openapi"], cwd=ROOT / "server", env=environment)
-                (evidence / "openapi.json").write_text(json.dumps(json.loads(schema.stdout)) + "\n")
                 raise RuntimeError(
                     "native showurls inventory differs from the Bruno catalog"
                     + ": " + json.dumps(inventory_difference(required, observed), sort_keys=True)
                 )
+            # Do not execute requests against a catalog with stale or missing
+            # schema authority merely because its route inventory matches.
+            catalog = COLLECTION / "contracts.json"
+            checked(
+                [sys.executable, str(ROOT / "scripts/export-bruno-catalog.py"),
+                 "--showurls", str(native_urls), "--openapi", str(native_schema),
+                 "--metadata", str(catalog), "--check", str(catalog)],
+                cwd=ROOT,
+                env=environment,
+            )
             stream_factories = []
             stream_bases = []
             for number in range(1, 4):

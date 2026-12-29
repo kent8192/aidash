@@ -5,7 +5,6 @@ use crate::{
 	tools::{agent_plugin::pinned_tools, validate_arguments},
 };
 use aidash_domain::registry::bindings::builtin_agents::optional_tool;
-use aidash_domain::tool::KnowledgeRefusal;
 use aidash_domain::{
 	Run,
 	provider::ToolSpec,
@@ -29,7 +28,7 @@ pub struct PinnedResolver {
 }
 #[async_trait]
 impl BindingResolver for PinnedResolver {
-	async fn tools(&self, run: &Run) -> Result<Tools> {
+	async fn tools(&self, outside: &mut crate::OutsideTx, run: &Run) -> Result<Tools> {
 		let snapshot = run
 			.context
 			.binding_snapshot
@@ -51,7 +50,7 @@ impl BindingResolver for PinnedResolver {
 			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?;
 		let config: AgentBindings = AgentBindings::from_stored(agent.definition.config.clone())?;
 		let snapshot_digest = digest(&serde_json::to_value(snapshot)?);
-		self.authority.refresh(run).await?;
+		self.authority.refresh(outside, run).await?;
 		let mut tools = Tools::new();
 		for binding in &snapshot.bindings {
 			if binding.excluded_reason.is_some()
@@ -62,7 +61,7 @@ impl BindingResolver for PinnedResolver {
 			}
 			if aidash_domain::registry::bindings::sources::is_selection_decider(&binding.definition)
 			{
-				self.authority.check_metadata(run, binding).await?;
+				self.authority.check_metadata(outside, run, binding).await?;
 				continue;
 			}
 			if optional_tool(&snapshot.agent, &binding.identity)
@@ -70,15 +69,16 @@ impl BindingResolver for PinnedResolver {
 			{
 				// A disabled page reader or unapproved Runner tool stays out of
 				// the model's tools. Check availability again at the next step.
-				let (check, _) =
-					crate::authorization::refusal_note::scoped(self.authority.check(run, binding))
-						.await;
+				let (check, _) = crate::authorization::refusal_note::scoped(
+					self.authority.check(outside, run, binding),
+				)
+				.await;
 				match check {
 					Err(Error::ForbiddenBecause(_)) => continue,
 					result => result?,
 				}
 			} else {
-				self.authority.check(run, binding).await?;
+				self.authority.check(outside, run, binding).await?;
 			}
 			let Some(alias) = &binding.alias else {
 				continue;
@@ -172,7 +172,9 @@ impl ExecutionTool for BoundTool {
 			})?;
 		match transport {
 			ToolConfig::Http { endpoint, .. } | ToolConfig::Mcp { endpoint, .. } => Some(endpoint),
-			ToolConfig::Native { .. } | ToolConfig::Agent { .. } => None,
+			ToolConfig::Native { .. } | ToolConfig::Agent { .. } | ToolConfig::Script { .. } => {
+				None
+			}
 		}
 	}
 	fn replay_safe(&self) -> bool {
@@ -211,7 +213,7 @@ impl ExecutionTool for BoundTool {
 	}
 	async fn admit(
 		&self,
-		_outside: &mut crate::OutsideTx,
+		outside: &mut crate::OutsideTx,
 		run: &Run,
 		mut input: Value,
 	) -> Result<Value> {
@@ -229,8 +231,8 @@ impl ExecutionTool for BoundTool {
 			));
 		}
 		super::recheck_provider(self.providers.as_ref(), &self.binding)?;
-		self.authority.refresh(run).await?;
-		self.authority.check(run, &self.binding).await?;
+		self.authority.refresh(outside, run).await?;
+		self.authority.check(outside, run, &self.binding).await?;
 		self.validate_input(&input)?;
 		self.binding.narrow.apply(&mut input)?;
 		Ok(input)
@@ -245,7 +247,7 @@ impl ExecutionTool for BoundTool {
 		// A Tool Batch can be admitted before the administrator switches
 		// a loaded tool off. Check again at the actual dispatch boundary.
 		if super::super::system::switchable(&self.binding.definition) {
-			self.authority.check(run, &self.binding).await?;
+			self.authority.check(outside, run, &self.binding).await?;
 		}
 		self.inner.invoke(outside, run, admitted, key).await
 	}
@@ -264,25 +266,6 @@ pub fn validate_bound_input(binding: &ResolvedBinding, input: &Value) -> Result<
 				identity.id, identity.version,
 			))
 		})?;
-		// A malformed selector is a correctable call, not evidence that a Skill changed.
-		// Leave well-formed digests to the provider's exact comparison with the pin.
-		let config = &binding.definition.config;
-		if config["provider"] == "core.skills@1" {
-			let requested = match config["operation"].as_str() {
-				Some("skill_load") => input.get("expected_digest"),
-				Some("skill_read") if input.get("skill").is_none() => input.get("digest"),
-				_ => None,
-			};
-			if let Some(value) = requested.filter(|value| !value.is_null())
-				&& !value
-					.as_str()
-					.is_some_and(aidash_domain::registry::rules::valid_digest)
-			{
-				return Err(Error::ToolRefused(
-					KnowledgeRefusal::SkillDigestInvalid.boxed(),
-				));
-			}
-		}
 	}
 	Ok(())
 }

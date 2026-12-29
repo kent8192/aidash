@@ -3,7 +3,10 @@ use super::authority::persistence;
 use crate::apps::federation::transactions::{
 	models::coordinator_records, serializers::authority as dto, services::fault,
 };
-use crate::{Error, federation::Federation};
+use crate::{
+	database::native::{Open, Transaction},
+	federation::Federation,
+};
 use aidash_application::{
 	Result,
 	ports::transactions::admission::{AdmissionRepository, AdmissionScope, OwnedAdmissionScope},
@@ -71,7 +74,16 @@ impl AdmissionScope for Scope<'_> {
 		// the Tenant of the coordinator Node.
 		let tenant = match origin {
 			Some(origin) => aidash_domain::tenancy::TenantName::new(origin.tenant.clone())?,
-			None => self.runtime.node_tenant_of(&coordinator.node).await?,
+			None => {
+				let holder = crate::apps::identity::repositories::node_registrations::name_tenant(
+					self.tx,
+					coordinator.node.as_str(),
+				)
+				.await
+				.map_err(aidash_application::Error::from)?
+				.ok_or_else(|| aidash_application::Error::NotFound("node not found".into()))?;
+				aidash_domain::tenancy::TenantName::new(holder)?
+			}
 		};
 		let sender = aidash_domain::federation::route::Sender {
 			tenant,
@@ -117,25 +129,21 @@ impl AdmissionScope for Scope<'_> {
 	}
 }
 
-struct Owned {
+struct Owned<'o> {
 	runtime: Federation,
-	tx: Box<dyn TransactionExecutor>,
+	tx: Open<'o, Transaction>,
 }
 
 #[async_trait]
-impl OwnedAdmissionScope for Owned {
+impl OwnedAdmissionScope for Owned<'_> {
 	fn admission(&mut self) -> Box<dyn AdmissionScope + '_> {
 		Box::new(Scope {
 			runtime: &self.runtime,
-			tx: self.tx.as_mut(),
+			tx: (*self.tx).as_mut(),
 		})
 	}
 	async fn commit(self: Box<Self>) -> Result<()> {
-		self.tx
-			.commit()
-			.await
-			.map_err(Error::from)
-			.map_err(Into::into)
+		self.tx.commit().await.map_err(Into::into)
 	}
 }
 
@@ -145,15 +153,19 @@ pub(crate) struct Repository {
 
 #[async_trait]
 impl AdmissionRepository for Repository {
-	async fn begin(&self) -> Result<Box<dyn OwnedAdmissionScope>> {
+	async fn begin<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+	) -> Result<Box<dyn OwnedAdmissionScope + 'o>> {
 		// Cross-node transaction admission records are Deployment-wide.
 		let tx = self
 			.runtime
 			.store
 			.control_pool
-			.begin(&aidash_application::tenancy::TenancyScope::NoTenant)
-			.await?
-			.into_executor()
+			.begin_with(
+				outside,
+				&aidash_application::tenancy::TenancyScope::NoTenant,
+			)
 			.await?;
 		Ok(Box::new(Owned {
 			runtime: self.runtime.clone(),

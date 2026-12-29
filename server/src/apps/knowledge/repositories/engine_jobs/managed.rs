@@ -1073,7 +1073,7 @@ async fn enqueue_source(
 					partition: partition.clone(),
 					priority,
 				},
-				"pending",
+				aidash_domain::memory::pipeline::EngineState::Pending,
 				None,
 				Some(&enqueue_deadline),
 			)
@@ -1110,11 +1110,13 @@ async fn already_queued(lease: &mut Lease<'_>, bank: &Bank, key: &str) -> Result
 	.await?;
 	let mut batches = BTreeMap::<(Uuid, i64), (Option<OffloadVersion>, BTreeSet<usize>)>::new();
 	for row in rows {
-		let state: String = row.try_get("state")?;
-		if matches!(state.as_str(), "pending" | "running") {
+		let state: aidash_domain::memory::pipeline::EngineState = row.try_get("state")?;
+		if state.in_progress() {
 			return Ok(true);
 		}
-		if state != "complete" || row.try_get::<i32>("dropped_facts")? != 0 {
+		if state != aidash_domain::memory::pipeline::EngineState::Complete
+			|| row.try_get::<i32>("dropped_facts")? != 0
+		{
 			continue;
 		}
 		if let Input::VersionedSource {
@@ -1144,6 +1146,7 @@ async fn already_queued(lease: &mut Lease<'_>, bank: &Bank, key: &str) -> Result
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::{AccessFixture as _, PoolFixture as _};
 
 	#[rstest::rstest]
 	#[tokio::test]
@@ -1199,7 +1202,7 @@ mod tests {
 			.await
 			.unwrap();
 		assert_eq!(first.node, second.node);
-		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let mut tx = store.pool.begin_elsewhere(&scope).await.unwrap();
 		let early = store
 			.message_in(&mut tx, first.id, "alice", "Remember A", Some("key-a"))
 			.await
@@ -1224,10 +1227,13 @@ mod tests {
 			assert!(
 				matches!(sources.as_slice(), [(id, Candidate::Message(m))] if *id == thread && *m == message)
 			);
-			let rows = store
-				.events(&scope, cursor.unwrap(), Some(thread), 100)
-				.await
-				.unwrap();
+			let rows = crate::database::test_root(async |outside| {
+				store
+					.events(outside, &scope, cursor.unwrap(), Some(thread), 100)
+					.await
+			})
+			.await
+			.unwrap();
 			let published = rows
 				.iter()
 				.find(|event| {

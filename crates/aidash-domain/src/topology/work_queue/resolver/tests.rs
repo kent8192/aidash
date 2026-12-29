@@ -149,6 +149,7 @@ fn releasing_overlapping_gates_exposes_the_next_dispatch_condition() {
 			reset_at: Some("unknown".into()),
 			reason: "limit".into(),
 			metered_fallback_forbidden: true,
+			generation: 1,
 		}),
 	);
 	q.resume_after_outage();
@@ -223,12 +224,13 @@ fn record_holds_survive_absent_execution_and_terminal_status_wins() {
 	item.awaiting_correction = false;
 	assert_eq!(activity(&q, &item, None), Runnable);
 	item.judgment_hold = true;
+	item.judgment_hold_cause = Some(crate::goal::machine::HoldCause::NoDistinctJudgeFamily);
 	assert_eq!(
 		activity(&q, &item, None),
 		Suspended(Wait::JudgmentHold {
-			cause: None,
+			cause: Some(crate::goal::machine::HoldCause::NoDistinctJudgeFamily),
 			judge_until: None,
-			generation: 0
+			generation: 0,
 		})
 	);
 	use QueueItemStatus::*;
@@ -236,6 +238,30 @@ fn record_holds_survive_absent_execution_and_terminal_status_wins() {
 		item.status = status;
 		assert_eq!(activity(&q, &item, None), Terminal);
 	}
+}
+
+#[test]
+fn a_correction_that_is_here_waits_only_for_a_slot() {
+	let mut q = WorkQueueState::new("q", None);
+	let mut item = record();
+	item.awaiting_correction = true;
+	let mut exec = execution();
+	exec.phase = ItemPhase::WaitingForCorrection;
+	assert_eq!(
+		activity(&q, &item, Some(&exec)),
+		Suspended(Wait::AwaitingCorrection)
+	);
+	exec.pending_notices.push(PendingItemNotice {
+		recipient: Some("a".into()),
+		messages: vec![NoticeText::agent("corrected")],
+		pieces: vec![],
+	});
+	assert_eq!(activity(&q, &item, Some(&exec)), Runnable);
+	q.stopped = true;
+	assert_eq!(
+		activity(&q, &item, Some(&exec)),
+		Suspended(Wait::QueueAdmission(QueueAdmissionWait::QueueClosed))
+	);
 }
 
 #[test]

@@ -536,7 +536,11 @@ async fn tenant_office_preinstalls_are_subject_to_catalog_withdrawal(
 		assert_eq!(status, 200, "{body}");
 		assert_eq!(body[0]["enabled"], enabled);
 	}
-	d.federation.registry.seed_system().await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		d.federation.registry.seed_system(outside).await
+	})
+	.await
+	.unwrap();
 	let (status, catalog) = d
 		.as_person(
 			&alice,
@@ -555,6 +559,82 @@ async fn tenant_office_preinstalls_are_subject_to_catalog_withdrawal(
 		.expect("the withdrawn Office Skill retains its Catalog record");
 	assert_eq!(office["enabled"], false);
 	assert_eq!(office["revision"], 2);
+	d.finish().await;
+}
+
+/// Every Tenant has Reports from the start, and an administrator's removal of
+/// it lasts (#1868).
+#[rstest::rstest]
+#[tokio::test]
+async fn every_tenant_has_reports_until_an_administrator_removes_it(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	let alice = d.person("alice").await;
+	let (tenant, context) = d.node_tenant(&alice, "Office").await;
+	let send = async |method: &str, path: &str| {
+		d.as_person(&alice, method, path, Some(&context), Value::Null)
+			.await
+	};
+	let placed = async || {
+		let (status, body) = send("GET", "/api/app-placements").await;
+		assert_eq!(status, 200, "{body}");
+		body.as_array()
+			.unwrap()
+			.iter()
+			.filter(|placement| placement["app_id"] == "aidash.reports")
+			.cloned()
+			.collect::<Vec<_>>()
+	};
+	let reports = placed().await;
+	assert_eq!(reports.len(), 1, "{reports:?}");
+	assert_eq!(reports[0]["scope"], "tenant");
+	let path = format!("/api/app-placements/{}", reports[0]["id"].as_str().unwrap());
+	let (status, audit) = send("GET", &format!("{path}/audit")).await;
+	assert_eq!(status, 200, "{audit}");
+
+	// A Tenant from before Reports gets it at the next startup, once.
+	let mut driver = d
+		.federation
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	for statement in [
+		"DELETE FROM core_previews WHERE tenant = $1 AND kind = 'app'",
+		"DELETE FROM app_placement_changes WHERE tenant = $1",
+		"DELETE FROM app_placements WHERE tenant = $1",
+	] {
+		sqlx::query(statement)
+			.bind(&tenant)
+			.execute(&mut *driver)
+			.await
+			.unwrap();
+	}
+	driver.commit().await.unwrap();
+	assert!(placed().await.is_empty());
+	aidash_server::database::test_root(async |outside| {
+		d.federation.registry.seed_system(outside).await
+	})
+	.await
+	.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		d.federation.registry.seed_system(outside).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(placed().await[0]["id"], reports[0]["id"]);
+
+	let (status, body) = send("DELETE", &path).await;
+	assert_eq!(status, 204, "{body}");
+	aidash_server::database::test_root(async |outside| {
+		d.federation.registry.seed_system(outside).await
+	})
+	.await
+	.unwrap();
+	assert!(placed().await.is_empty(), "a removal lasts");
 	d.finish().await;
 }
 

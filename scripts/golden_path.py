@@ -175,7 +175,7 @@ def register_node(base, tenant, source_address, endpoint, administrator, reachab
 
 DEFAULT_FEDERATION_TOOLS = ["task_create", "deliverable_note", "thread_message", "thread_read", "thread_observe",
                             "memory_list", "memory_grep", "memory_read", "memory_amend", "human_request",
-                            "skill_list", "skill_load", "skill_read", "skill_asset_read"]
+                            "skill_asset_read"]
 
 
 def list_federation_tools(base, tenant, source_address, administrator, tools, hosts=()):
@@ -473,6 +473,24 @@ def native_run_context(body):
     return snapshot, results
 
 
+def load_first(body, history, calls):
+    """Load the deferred tools `calls` need, as a real model must before it calls them (ADR 0250).
+
+    Every Agent is `deferred@1`, so a request offers only the tools that are mandatory, eager or
+    already loaded, and a loaded tool can be called after the next model request. Returns `calls`
+    once the request offers all of them, else the loads to answer with instead.
+    """
+    offered = {tool.get("function", tool)["name"] for tool in body.get("tools", [])}
+    missing = list(dict.fromkeys(call["name"] for call in calls if call["name"] not in offered))
+    if not missing or "capability_load" not in offered:
+        return calls
+    for event in history:
+        # A repeated load would never end; name the reason instead.
+        assert event["call"]["name"] != "capability_load" or event["call"]["arguments"]["alias"] not in missing, \
+            f"A loaded tool is still not offered: {event}"
+    return [{"id": f"load-{alias}", "name": "capability_load", "arguments": {"alias": alias}} for alias in missing]
+
+
 def researcher_address(discovery):
     """Select the single research Agent approved for this local journey."""
     addresses = [agent["node_id"] for agent in discovery["agents"]
@@ -556,6 +574,7 @@ class Fixture:
             call("research_lookup", {"topic": task["title"]})
         else:
             text = f"{task['title']}: " + str(next(result for name, result in tools if name == "research_lookup"))
+        calls = load_first(body, history, calls)
         if "system" in body:
             content = ([{"type": "text", "text": text}] if text else []) + [{"type": "tool_use", "id": c["id"], "name": c["name"], "input": c["arguments"]} for c in calls]
             return {"id": "fixture-message", "type": "message", "role": "assistant", "model": body["model"], "content": content, "stop_reason": "tool_use" if calls else "end_turn", "usage": {"input_tokens": 120, "output_tokens": 50}}
@@ -633,19 +652,7 @@ def provision(database, psql):
     """Create a disposable database with the installed workload roles and extensions."""
     psql("aidash_a", f"CREATE DATABASE {database} OWNER aidash_owner TEMPLATE template0")
     psql(database, (ROOT / "deploy/postgres/workload-roles.sql").read_text())
-    psql(database, "CREATE EXTENSION pg_jsonschema WITH SCHEMA public; CREATE EXTENSION vector")
-    # PGroonga's crash-safe worker starts asynchronously; each psql call is a
-    # fresh backend, and a failed start is remembered only by its own backend.
-    deadline = time.monotonic() + 30
-    for statement in ("CREATE EXTENSION IF NOT EXISTS pgroonga", "SELECT pgroonga_command('io_flush')"):
-        while True:
-            try:
-                psql(database, statement)
-                break
-            except subprocess.CalledProcessError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.1)
+    psql(database, "CREATE EXTENSION pg_trgm WITH SCHEMA public; CREATE EXTENSION vector")
 
 
 class NatsProxy(socketserver.ThreadingTCPServer):

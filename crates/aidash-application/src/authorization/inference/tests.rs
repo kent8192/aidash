@@ -1,6 +1,6 @@
 use super::*;
 use aidash_domain::ForbiddenReason;
-use aidash_domain::{RunControl, RunPhase, policy::Resource};
+use aidash_domain::policy::Resource;
 use async_trait::async_trait;
 use chrono::Utc;
 use rstest::{fixture, rstest};
@@ -32,24 +32,17 @@ fn agent() -> AgentConfig {
 #[fixture]
 fn run() -> RunMetadata {
 	RunMetadata {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: id(1),
 		task_id: id(2),
 		thread_id: id(3),
 		home_node: "aidash://home".into(),
 		agent_id: "producer".into(),
 		agent_version: "2".into(),
-		phase: RunPhase::Ready,
-		control: RunControl::Active,
 		step: 3,
 		revision: 7,
 		observed_input_seq: 9,
 		ledger_worker_ready: true,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at: Utc::now(),
+		..crate::test_support::ready_run_metadata(Utc::now())
 	}
 }
 struct Scope {

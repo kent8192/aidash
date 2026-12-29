@@ -94,6 +94,8 @@ sse-stream = "0.2.6"
 base64 = "0.22"
 
 sha2 = "0.10"
+# Reads package archives of Script tool dependencies (#1657 d5).
+flate2 = "1"
 hmac = "0.12"
 
 # The Deployment Key file: PKCS#8 PEM, Ed25519 (ADR 0064).
@@ -155,7 +157,6 @@ rstest.workspace = true
 axum = "0.8"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
-flate2 = "1"
 # HTTP fakes for adapter tests come from reinhardt-test's msw (Issue #1127).
 reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", default-features = false, features = [
   "msw",

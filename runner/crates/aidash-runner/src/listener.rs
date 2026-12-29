@@ -1,4 +1,5 @@
 use crate::{RunnerApi, routes};
+use aidash_runner_protocol::app_pod;
 use anyhow::{Context, Result, ensure};
 use axum::{
 	Extension, Router,
@@ -34,6 +35,8 @@ pub enum Auth {
 pub(crate) enum Access {
 	Full,
 	Activity,
+	/// Only what opening an app needs.
+	AppPods,
 	Token(Arc<str>),
 	Denied,
 }
@@ -43,6 +46,16 @@ impl Access {
 			Self::Full => true,
 			Self::Activity => {
 				method == Method::GET && uri.path() == "/v1/activity" && uri.query().is_none()
+			}
+			Self::AppPods => {
+				let path = uri.path();
+				method == Method::POST
+					&& uri.query().is_none()
+					&& (path == app_pod::ENSURE_PATH
+						|| path
+							.strip_prefix(app_pod::APP_PODS_PATH)
+							.and_then(|rest| rest.strip_prefix('/')?.strip_suffix("/package"))
+							.is_some_and(|pod| !pod.is_empty() && !pod.contains('/')))
 			}
 			Self::Token(token) => h
 				.get("authorization")
@@ -180,12 +193,39 @@ pub async fn serve(listener: TcpListener, auth: Auth, plane: Arc<dyn RunnerApi>)
 					Some((role, None)) if role == "server" => Access::Full,
 					Some((role, Some(c))) if c == cell && role == "worker" => Access::Full,
 					Some((role, Some(c))) if c == cell && role == "activity" => Access::Activity,
+					Some((role, Some(c))) if c == cell && role == "preview-gateway" => {
+						Access::AppPods
+					}
 					_ => Access::Denied,
 				};
 				connection(stream, app, access).await
 			});
 		} else {
 			tokio::spawn(connection(socket, app, local.clone()));
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn the_preview_gateway_only_opens_apps() {
+		for (method, path, permitted) in [
+			(Method::POST, "/v3/app-pods/ensure", true),
+			(Method::POST, "/v3/app-pods/app-1/package", true),
+			(Method::GET, "/v3/app-pods/ensure", false),
+			(Method::GET, "/v3/app-pods", false),
+			(Method::POST, "/v3/app-pods/stop", false),
+			(Method::POST, "/v3/app-pods/tools/call", false),
+			(Method::POST, "/v3/app-pods//package", false),
+			(Method::POST, "/v3/app-pods/a/b/package", false),
+			(Method::POST, "/v3/tasks/t/commands/submit", false),
+		] {
+			let uri = path.parse().unwrap();
+			let seen = Access::AppPods.permits(&method, &uri, &HeaderMap::new());
+			assert_eq!(seen, permitted, "{method} {path}");
 		}
 	}
 }

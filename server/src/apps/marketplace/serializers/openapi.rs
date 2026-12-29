@@ -10,133 +10,53 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 			document,
 			views::management::approve_set,
 		)?;
-	contracts.response::<_, Vec<Installation>>(
-		document,
-		views::management::approve_set,
-		200,
-		"application/json",
-	)?;
-	contracts.response::<_, Vec<Summary>>(
-		document,
-		views::management::browse,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Vec<Installation>>(document, views::management::approve_set)?;
+	contracts.json_ok::<_, Vec<Summary>>(document, views::management::browse)?;
 	contracts.query::<_, Browse>(document, views::management::browse)?;
-	contracts.response::<_, Detail>(
-		document,
-		views::management::detail,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Detail>(document, views::management::detail)?;
 	contracts.path(document, views::management::detail, &["String"])?;
-	contracts.response::<_, aidash_application::ports::marketplace::PlaybookRecall>(
+	contracts.json_ok::<_, aidash_application::ports::marketplace::PlaybookRecall>(
 		document,
 		views::management::recall,
-		200,
-		"application/json",
 	)?;
 	contracts.request::<_, RecallInput>(document, views::management::recall)?;
 	contracts.path(document, views::management::recall, &["String"])?;
-	contracts.response::<_, Vec<Fact>>(
-		document,
-		views::management::secret_readiness,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Vec<Fact>>(document, views::management::secret_readiness)?;
 	contracts.path(document, views::management::secret_readiness, &["String"])?;
-	contracts.response::<_, serde_json::Value>(
-		document,
-		views::management::publish,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, serde_json::Value>(document, views::management::publish)?;
 	contracts.request::<_, Publish>(document, views::management::publish)?;
-	contracts.response::<_, Vec<Entry>>(
-		document,
-		views::management::sources,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Vec<Entry>>(document, views::management::sources)?;
 	contracts.query::<_, SourceQuery>(document, views::management::sources)?;
-	contracts.response::<_, InstallationRevision>(
-		document,
-		views::management::install,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, InstallationRevision>(document, views::management::install)?;
 	contracts.request::<_, Install>(document, views::management::install)?;
 	contracts.path(document, views::management::install, &["String"])?;
-	contracts.response::<_, Audience>(
-		document,
-		views::management::share,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Audience>(document, views::management::share)?;
 	contracts.request::<_, AudienceInput>(document, views::management::share)?;
 	contracts.path(document, views::management::share, &["String"])?;
-	contracts.response::<_, Audience>(
-		document,
-		views::management::consent,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Audience>(document, views::management::consent)?;
 	contracts.request::<_, AudienceInput>(document, views::management::consent)?;
 	contracts.path(document, views::management::consent, &["String", "String"])?;
-	contracts.response::<_, Audience>(
-		document,
-		views::management::read_consent,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Audience>(document, views::management::read_consent)?;
 	contracts.path(
 		document,
 		views::management::read_consent,
 		&["String", "String"],
 	)?;
-	contracts.response::<_, Vec<InstallationRevision>>(
-		document,
-		views::management::list_installations,
-		200,
-		"application/json",
-	)?;
-	contracts.response::<_, InstallationRevision>(
-		document,
-		views::management::installation,
-		200,
-		"application/json",
-	)?;
+	contracts
+		.json_ok::<_, Vec<InstallationRevision>>(document, views::management::list_installations)?;
+	contracts.json_ok::<_, InstallationRevision>(document, views::management::installation)?;
 	contracts.query::<_, RevisionQuery>(document, views::management::installation)?;
 	contracts.path(document, views::management::installation, &["String"])?;
-	contracts.response::<_, InstallationRevision>(
-		document,
-		views::management::configure,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, InstallationRevision>(document, views::management::configure)?;
 	contracts.request::<_, Configure>(document, views::management::configure)?;
 	contracts.path(document, views::management::configure, &["String"])?;
-	contracts.response::<_, Installation>(
-		document,
-		views::management::activate,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Installation>(document, views::management::activate)?;
 	contracts.request::<_, Activate>(document, views::management::activate)?;
 	contracts.path(document, views::management::activate, &["String"])?;
-	contracts.response::<_, Vec<InstallationRevision>>(
-		document,
-		views::management::administration,
-		200,
-		"application/json",
-	)?;
+	contracts
+		.json_ok::<_, Vec<InstallationRevision>>(document, views::management::administration)?;
 	contracts.query::<_, AdministrationQuery>(document, views::management::administration)?;
-	contracts.response::<_, PublicationPreview>(
-		document,
-		views::management::publication_access,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, PublicationPreview>(document, views::management::publication_access)?;
 	contracts.request::<_, Publish>(document, views::management::publication_access)?;
 	contracts.response_header::<_, usize>(
 		document,

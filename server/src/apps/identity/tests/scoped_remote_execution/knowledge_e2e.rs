@@ -41,12 +41,12 @@ async fn e2e_knowledge_remote_run_cannot_copy_a_home_attachment_to_receiver_scra
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let thread =
-		p.a.store
-			.task(&TEST_FIXTURE, p.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let mut tools = aidash_domain::federation::tool_lists::DEFAULT_TOOLS.to_vec();
 	tools.push("attachment_copy");
 	receiver_material::set_lists(&p.a, &p.b, &tools, 1).await;
@@ -69,9 +69,13 @@ async fn e2e_knowledge_remote_run_cannot_copy_a_home_attachment_to_receiver_scra
 	)
 	.await;
 	assert_eq!(status, 200, "{original}");
-	let (status, posted) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"), json!({
+	let (status, posted) = p.aa.post_as(
+		&p.token,
+		&format!("/api/threads/{thread}/channel-messages"),
+		json!({
 		"content":"Please attach the report","idempotency_key":Uuid::new_v4(),"attachment_ids":[original["id"]]
-	})).await;
+	}),
+	).await;
 	assert_eq!(status, 200, "{posted}");
 
 	p.model
@@ -92,7 +96,7 @@ async fn e2e_knowledge_remote_run_cannot_copy_a_home_attachment_to_receiver_scra
 		json!({"id":original["id"],"path":"report.txt","idempotency_key":Uuid::new_v4()}),
 	));
 	let copied = receiver_material::read_result(&p, 2).await;
-	assert_eq!(copied["status"], "refused", "{copied}");
+	assert_eq!(copied["status"], "rejected", "{copied}");
 	assert_eq!(copied["error"]["code"], "copy_would_disclose", "{copied}");
 	assert_eq!(p.peers.attachment_fetches.load(Ordering::Acquire), fetched);
 	p.close().await;
@@ -106,21 +110,20 @@ async fn e2e_knowledge_task_participant_changes_require_the_observed_assignment(
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let thread =
-		p.a.store
-			.task(&TEST_FIXTURE, p.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	// A Task uses a logical participant only through an observed, open Task revision.
-	let (status, participant) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/threads/{thread}/memory/participants"),
-		json!({"agent":{"id":"research","version":"1.0.0"}}),
-	)
-	.await;
+	let (status, participant) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/threads/{thread}/memory/participants"),
+			json!({"agent":{"id":"research","version":"1.0.0"}}),
+		)
+		.await;
 	assert_eq!(status, 200, "{participant}");
 	let selected =
 		json!({"participant":participant["id"],"expected_revision":participant["revision"]});
@@ -140,10 +143,8 @@ async fn e2e_knowledge_task_participant_changes_require_the_observed_assignment(
 				&& item["revision"] == selected["expected_revision"]),
 		"{page}"
 	);
-	let (status, open) = request(
-		&p.aa,
+	let (status, open) = p.aa.post_as(
 		&p.token,
-		"POST",
 		&format!("/api/threads/{thread}/tasks"),
 		json!({"parent_id":p.task,"title":"Assigned research","description":"Use the participant memory"}),
 	)
@@ -256,7 +257,7 @@ async fn prepare_behind_participant(
 			[pid],
 		))
 		.to_string(PostgresQueryBuilder);
-	let prepare = request(&p.aa, &p.token, "POST", path, input);
+	let prepare = p.aa.post_as(&p.token, path, input);
 	tokio::pin!(prepare);
 	let observed = async {
 		loop {
@@ -301,21 +302,18 @@ async fn required_home_native_grant_pins_the_unrestricted_participant(
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let thread =
-		p.a.store
-			.task(&TEST_FIXTURE, p.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let agent = json!({"id":"memory-reader","version":"1.0.0"});
 	let narrowed = json!({"id":"memory-reader","version":"2.0.0"});
 	for (runtime, reference) in [(&p.a, &agent), (&p.b, &agent), (&p.a, &narrowed)] {
-		let mut entry = runtime
-			.registry
-			.get(&tenant, "research", "1.0.0")
-			.await
-			.unwrap();
+		let mut entry =
+			crate::common::registry_entry(&runtime.registry, &tenant, "research", "1.0.0").await;
 		entry.binding_normalization = None;
 		entry.id = reference["id"].as_str().unwrap().into();
 		entry.version = reference["version"].as_str().unwrap().into();
@@ -328,11 +326,7 @@ async fn required_home_native_grant_pins_the_unrestricted_participant(
 				"narrow":{"scope":{"scope":["node"]}}
 			}));
 		}
-		runtime
-			.registry
-			.register(&tenant, entry.clone())
-			.await
-			.unwrap();
+		crate::common::register_entry(&runtime.registry, &tenant, entry.clone()).await;
 		common::approve_agent(runtime, "acme", &entry).await;
 	}
 	let participants = format!("/api/threads/{thread}/memory/participants");
@@ -349,7 +343,10 @@ async fn required_home_native_grant_pins_the_unrestricted_participant(
 	let auth = aidash_server::authorization::Authorization {
 		pool: p.a.store.pool.clone(),
 	};
-	let original = auth.snapshot("acme").await.unwrap();
+	let original =
+		aidash_server::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
 	let mut denied = serde_json::to_value(&original.bundle).unwrap();
 	let list = aidash_domain::registry::bindings::QualifiedRef::builtin(
 		p.a.config.deployment.as_str(),

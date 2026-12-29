@@ -85,6 +85,10 @@ federation = true
 # API, Worker and recovery process reads Conductor Request Journal shapes; a
 # Card's Conductor must also be bound to a tool set with request_reply.
 conductor_requests_enabled = false
+# Two-phase Journal outer-edge rollout gate (ADR 0227 §6). Keep false until
+# every API, Worker and recovery process reads InterventionParked,
+# InterventionResumeAuthorized, InterventionHoldCleared and scoped HoldReleased.
+journal_outer_edges_enabled = false
 
 # Scratch Spaces start with public package hosts. A Tenant can add hosts or
 # select all hosts when no Deployment host policy is configured.
@@ -246,6 +250,15 @@ enabled = false
 # endpoint = "https://kubernetes.default.svc"
 # ca_file = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 # token_file = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+
+# Database authentication mode (ADR 0277):
+# - "workload_certificate" (default): mTLS client certificates signed by issuer_file
+# - "cloud_sql_iam": passwordless Cloud SQL IAM database authentication
+# - "local": standard local PostgreSQL 17 socket or password connections
+# [workload]
+# database_auth_mode = "workload_certificate"
+# expected_database_role = "aidash_server"
+# issuer_file = "/run/aidash/issuer.json"
 
 # The Self-hosted sample uses the PostgreSQL Secret Store. Supply independent
 # keys to the server and workers before starting them. Remove these two

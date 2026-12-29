@@ -37,22 +37,24 @@ pub async fn list(
 	// Each authority check can open a control transaction. Leave half for other transitions.
 	let semaphore = Arc::new(Semaphore::new((authority_pool_size / 2).max(1)));
 	loop {
-		let rows = repository.candidates(identity, cursor).await?;
+		let rows = repository.candidates(outside, identity, cursor).await?;
 		let exhausted = rows.len() < 200;
 		let mut group = TaskGroup::new();
 		for row in rows {
 			let repository = Arc::clone(&repository);
 			let identity = identity.clone();
 			let semaphore = Arc::clone(&semaphore);
-			group.spawn(outside, async move {
-				let _permit = semaphore
-					.acquire_owned()
-					.await
-					.expect("transaction management semaphore remains open");
-				let result = repository
-					.authorize(&identity, &row, "transaction.read")
-					.await;
-				(row, result)
+			group.spawn_root(outside, move |child| {
+				Box::pin(async move {
+					let _permit = semaphore
+						.acquire_owned()
+						.await
+						.expect("transaction management semaphore remains open");
+					let result = repository
+						.authorize(child, &identity, &row, "transaction.read")
+						.await;
+					(row, result)
+				})
 			});
 		}
 		for item in group.join_all_ordered().await {
@@ -86,16 +88,17 @@ pub async fn list(
 }
 
 pub async fn details(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ManagementRepository,
 	identity: &ExecutionPrincipal,
 	id: Uuid,
 ) -> Result<Details> {
-	repository.require_owner(identity, id).await?;
-	let transaction = repository.status(id).await?;
+	repository.require_owner(outside, identity, id).await?;
+	let transaction = repository.status(outside, id).await?;
 	repository
-		.authorize(identity, &transaction, "transaction.read")
+		.authorize(outside, identity, &transaction, "transaction.read")
 		.await?;
-	let (participants, history) = repository.history(id).await?;
+	let (participants, history) = repository.history(outside, id).await?;
 	Ok(Details {
 		transaction,
 		participants,
@@ -104,28 +107,33 @@ pub async fn details(
 }
 
 pub async fn abort(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ManagementRepository,
 	identity: &ExecutionPrincipal,
 	id: Uuid,
 ) -> Result<Status> {
-	repository.require_owner(identity, id).await?;
-	let state = repository.status(id).await?;
+	repository.require_owner(outside, identity, id).await?;
+	let state = repository.status(outside, id).await?;
 	repository
-		.authorize(identity, &state, "transaction.abort")
+		.authorize(outside, identity, &state, "transaction.abort")
 		.await?;
-	repository.status(id).await
+	repository.status(outside, id).await
 }
 
-pub async fn participants(repository: &dyn ManagementRepository) -> Result<Vec<LocalStatus>> {
-	repository.participants().await
+pub async fn participants(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn ManagementRepository,
+) -> Result<Vec<LocalStatus>> {
+	repository.participants(outside).await
 }
 
 pub async fn decision(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ManagementRepository,
 	caller: Option<&str>,
 	id: Uuid,
 ) -> Result<Decision> {
-	let state = repository.status(id).await?;
+	let state = repository.status(outside, id).await?;
 	let manifest: Manifest = serde_json::from_value(state.manifest.clone())?;
 	if !manifest
 		.participants

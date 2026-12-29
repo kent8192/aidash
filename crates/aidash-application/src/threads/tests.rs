@@ -54,6 +54,7 @@ impl ConversationScope for Fixture {
 		title: &str,
 		node: Option<&NodeName>,
 		scratch_space_id: Option<Uuid>,
+		completion_review: Option<bool>,
 	) -> Result<Thread> {
 		self.thread_scratch = scratch_space_id;
 		self.operations.push("thread.create".into());
@@ -63,6 +64,7 @@ impl ConversationScope for Fixture {
 			id: Uuid::from_u128(1),
 			title: title.into(),
 			created_by: "subject".into(),
+			completion_review,
 			revision: 0,
 			created_at: chrono::Utc::now(),
 		})
@@ -146,6 +148,7 @@ fn request<'a>(reference: &'a EntityRef, kind: &'a str) -> ConversationRequest<'
 		node: None,
 		scratch_space_id: None,
 		share_intended: false,
+		completion_review: None,
 	}
 }
 

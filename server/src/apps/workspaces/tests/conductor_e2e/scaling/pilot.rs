@@ -2,6 +2,7 @@
 //! by the real worker, evaluation loop and HTTP API (ADR 0253 Section 4).
 use super::super::conductor_requests::delivery_refs;
 use super::*;
+use common::native_application as fixture;
 use std::{
 	collections::BTreeSet,
 	sync::atomic::{AtomicBool, Ordering},
@@ -68,14 +69,17 @@ async fn events(s: &Scenario, kind: &str) -> i64 {
 }
 
 async fn told_conductor(s: &Scenario, about: &str) -> usize {
-	s.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, s.run)
-		.await
-		.unwrap()
-		.iter()
-		.filter(|input| input.content.contains(about))
-		.count()
+	aidash_server::database::test_root(async |outside| {
+		s.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, s.run)
+			.await
+	})
+	.await
+	.unwrap()
+	.iter()
+	.filter(|input| input.content.contains(about))
+	.count()
 }
 
 /// Eleven items, one at a time. The first is the sample. Its success starts
@@ -83,9 +87,7 @@ async fn told_conductor(s: &Scenario, about: &str) -> usize {
 #[rstest::rstest]
 #[tokio::test]
 async fn ten_items_wait_until_the_recipient_accepts_the_first_result(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (s, plan) =
 		open_gated_queue(&fixture, queue_document(11), Some(1), Plan::default(), None).await;
@@ -122,9 +124,7 @@ async fn ten_items_wait_until_the_recipient_accepts_the_first_result(
 #[rstest::rstest]
 #[tokio::test]
 async fn three_failed_samples_need_a_decision_and_a_persons_waiver_starts_the_rest(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plan = Plan::default();
 	for id in ["i01", "i02", "i03"] {

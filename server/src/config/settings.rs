@@ -78,9 +78,30 @@ mod deployment;
 pub struct WorkloadSettings {
 	#[setting(optional)]
 	pub issuer_file: String,
+	#[setting(
+		default = "aidash_domain::workload::DatabaseAuthMode::WorkloadCertificate",
+		leaf
+	)]
+	pub database_auth_mode: aidash_domain::workload::DatabaseAuthMode,
+	#[setting(optional)]
+	pub expected_database_role: String,
 }
 impl reinhardt::conf::settings::fragment::SettingsValidation for WorkloadSettings {
 	fn validate(&self, _: &Profile) -> reinhardt::conf::settings::validation::ValidationResult {
+		if !self.expected_database_role.trim().is_empty()
+			&& aidash_domain::workload::resolve_aidash_database_role(
+				"",
+				Some(&self.expected_database_role),
+			)
+			.is_err()
+		{
+			return Err(
+				reinhardt::conf::settings::validation::ValidationError::Constraint(format!(
+					"workload.expected_database_role '{}' is not a known Aidash database role",
+					self.expected_database_role
+				)),
+			);
+		}
 		Ok(())
 	}
 }
@@ -176,6 +197,15 @@ fn settings_builder() -> Result<SettingsBuilder, BuildError> {
 		));
 	}
 	let configured = scoped.has_path(&["dashboard", "oidc"]);
+	let auth_mode = scoped
+		.optional_path::<aidash_domain::workload::DatabaseAuthMode>(&[
+			"workload",
+			"database_auth_mode",
+		])
+		.map_err(|error| BuildError::Validation(error.to_string()))?;
+	let expected_role = scoped
+		.optional_path::<String>(&["workload", "expected_database_role"])
+		.map_err(|error| BuildError::Validation(error.to_string()))?;
 	Ok(extension
 		.settings(managed_settings_builder(
 			&profile_str,
@@ -184,7 +214,11 @@ fn settings_builder() -> Result<SettingsBuilder, BuildError> {
 			managed.as_deref(),
 			deployment.as_deref(),
 		))
-		.add_source(super::legacy_env::LegacyEnvironment::new(configured))
+		.add_source(super::legacy_env::LegacyEnvironment::with_database_auth(
+			configured,
+			auth_mode,
+			expected_role,
+		))
 		.add_source(HighPriorityEnvSource::new().with_prefix("REINHARDT_")))
 }
 
@@ -332,12 +366,13 @@ mod tests {
 			assert!(!settings.deployment.floor().forbid_plan_connections);
 			assert!(!settings.deployment.conductor_requests_enabled);
 			assert!(!settings.deployment.image_hold_recovery_enabled);
+			assert!(!settings.deployment.journal_outer_edges_enabled);
 			let rules = settings.tenancy.rules(settings.deployment.offering);
 			assert_eq!(rules.personal_tenants, offering == Offering::Cloud);
 			assert_eq!(rules.tenant_creation, offering == Offering::Cloud);
 			std::fs::write(
 				directory.path().join("local.toml"),
-				"[deployment]\nforbid_plan_connections = true\nconductor_requests_enabled = true\nimage_hold_recovery_enabled = true\n[tenancy]\npersonal_tenants = false\ntenant_creation = true\ncreation_total = 3\n",
+				"[deployment]\nforbid_plan_connections = true\nconductor_requests_enabled = true\nimage_hold_recovery_enabled = true\njournal_outer_edges_enabled = true\n[tenancy]\npersonal_tenants = false\ntenant_creation = true\ncreation_total = 3\n",
 			)
 			.unwrap();
 			let resolved = build();
@@ -351,6 +386,7 @@ mod tests {
 			);
 			assert!(resolved.settings().deployment.conductor_requests_enabled);
 			assert!(resolved.settings().deployment.image_hold_recovery_enabled);
+			assert!(resolved.settings().deployment.journal_outer_edges_enabled);
 			let rules = resolved.settings().tenancy.rules(offering);
 			assert!(!rules.personal_tenants);
 			assert!(rules.tenant_creation);
@@ -788,5 +824,52 @@ mod tests {
 			.resolve()
 			.unwrap();
 		assert!(settings.settings().cache_salt.keys().unwrap().is_none());
+	}
+
+	#[rstest::rstest]
+	fn workload_settings_parse_and_validate_database_auth_modes(
+		#[from(managed_fixture)] directory: tempfile::TempDir,
+	) {
+		use aidash_domain::workload::DatabaseAuthMode;
+		std::fs::write(
+			directory.path().join("local.toml"),
+			"[workload]\ndatabase_auth_mode = 'cloud_sql_iam'\nexpected_database_role = 'aidash_worker'\n",
+		)
+		.unwrap();
+		let resolved = file_settings_builder("local", directory.path(), directory.path())
+			.build_pending_composed::<ProjectSettings>()
+			.unwrap()
+			.resolve()
+			.unwrap();
+		resolved
+			.settings()
+			.workload
+			.validate(&Profile::parse("local"))
+			.unwrap();
+		assert_eq!(
+			resolved.settings().workload.database_auth_mode,
+			DatabaseAuthMode::CloudSqlIam
+		);
+		assert_eq!(
+			resolved.settings().workload.expected_database_role,
+			"aidash_worker"
+		);
+
+		std::fs::write(
+			directory.path().join("local.toml"),
+			"[workload]\ndatabase_auth_mode = 'local'\nexpected_database_role = 'superuser'\n",
+		)
+		.unwrap();
+		let bad = file_settings_builder("local", directory.path(), directory.path())
+			.build_pending_composed::<ProjectSettings>()
+			.unwrap()
+			.resolve()
+			.unwrap();
+		assert!(
+			bad.settings()
+				.workload
+				.validate(&Profile::parse("local"))
+				.is_err()
+		);
 	}
 }

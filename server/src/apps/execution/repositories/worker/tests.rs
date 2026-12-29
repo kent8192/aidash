@@ -2,6 +2,23 @@ use super::*;
 use aidash_application::route_refusal::{RouteReason, RouteRefusal};
 use serde_json::Value;
 
+#[test]
+fn transient_provider_statuses_keep_the_worker_retry_path() {
+	for (statuses, retryable) in [([408, 429, 500, 503], true), ([400, 401, 403, 413], false)] {
+		for status in statuses {
+			let error = NativeError::ProviderRejected {
+				status,
+				reason: "upstream rejected the request".into(),
+			};
+			assert_eq!(classify_failure(&error).retryable(), retryable, "{status}");
+		}
+	}
+	let expired = NativeError::Invalid(
+		"Credential Broker rejected Capability Token (capability_expired)".into(),
+	);
+	assert!(!classify_failure(&expired).retryable());
+}
+
 /// The refusal reasons reach both the Run outcome and the Reinhardt HTTP
 /// response that reports the failure.
 #[test]
@@ -79,7 +96,7 @@ fn root_completion_refusals_stand_alone_without_disclosing_the_quote() {
 			.refused(),
 			"plan_task_owes_observation",
 			"reader",
-			"A planned Task still needs its declared Duty observation.",
+			"The Topology waits for an event of the Duty quoted here, and none has come.",
 		),
 	] {
 		let result = serde_json::to_value(refusal.nothing_ran()).unwrap();

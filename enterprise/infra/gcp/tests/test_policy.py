@@ -10,11 +10,10 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "control"))
 from policy import (
+    IMAGE_KINDS,
     Refused,
     attach_release,
     build_needed,
-    failed_stop_due,
-    idle_due,
     preview_command,
     transition,
 )
@@ -86,7 +85,7 @@ class LifecycleTests(unittest.TestCase):
         state = self.apply({}, self.request())
         images = {
             name: f"us-central1-docker.pkg.dev/fixture/aidash/{name}@sha256:{'a' * 64}"
-            for name in ("app", "postgres", "sandbox", "observer", "nats", "control", "edge", "caddy")
+            for name in IMAGE_KINDS
         }
         release = {"source_sha": "a" * 40, "trusted_sha": TRUSTED, "images": images}
         self.assertTrue(attach_release(state, "test", 1, release, TRUSTED)[1])
@@ -107,7 +106,7 @@ class LifecycleTests(unittest.TestCase):
         state = self.apply({}, self.request())
         images = {
             name: f"us-central1-docker.pkg.dev/fixture/aidash/{name}@sha256:{'a' * 64}"
-            for name in ("app", "postgres", "sandbox", "observer", "nats", "control", "edge", "caddy")
+            for name in IMAGE_KINDS
         }
         release = {"source_sha": "a" * 40, "trusted_sha": TRUSTED, "images": images}
         # A build from another trusted commit never attaches.
@@ -179,34 +178,6 @@ class LifecycleTests(unittest.TestCase):
         ]:
             self.assertIsNone(preview_command(body))
 
-    def test_unknown_or_old_observation_defers_shutdown(self):
-        value = dict(
-            protocol="aidash-infra-activity/1",
-            busy=False,
-            observed_at=10000,
-            last_active=0,
-        )
-        self.assertTrue(idle_due(value, 10000))
-        self.assertFalse(idle_due(value, 10000, keepalive_at=9999))
-        self.assertFalse(idle_due(dict(value, busy=True), 10000))
-        self.assertFalse(idle_due(dict(value, last_active=9999), 10000))
-        with self.assertRaises(Refused):
-            idle_due(value, 10121)
-        with self.assertRaises(Refused):
-            idle_due(dict(value, protocol="unknown"), 10000)
-
-    def test_failed_stop_waits_an_hour_from_the_deployment_failure_or_latest_request(self):
-        self.assertFalse(failed_stop_due({"failed_deployment_at": 1000}, 4599))
-        self.assertTrue(failed_stop_due({"failed_deployment_at": 1000}, 4600))
-        self.assertFalse(failed_stop_due({"failed_deployment_at": 1000, "keepalive_at": 2000}, 4600))
-        self.assertFalse(failed_stop_due({"failed_deployment_at": 1000, "requested_at": 2000}, 4600))
-        # An earlier outcome receipt does not start the hour before the deployment failed.
-        self.assertFalse(failed_stop_due({"outcome_at": 1000, "failed_deployment_at": 9000}, 9000 + 3599))
-        self.assertTrue(failed_stop_due({"outcome_at": 1000, "failed_deployment_at": 9000}, 9000 + 3600))
-        # Without a failure time it still counts from the request.
-        self.assertFalse(failed_stop_due({"requested_at": 1000}, 4599))
-        self.assertTrue(failed_stop_due({"requested_at": 1000}, 4600))
-
     def test_update_keeps_the_force_of_a_stop_that_has_not_completed(self):
         request = self.request(identity="develop")
         request["source_ref"] = "develop/0.1.0"
@@ -234,6 +205,76 @@ class LifecycleTests(unittest.TestCase):
         update = dict(request, action="update", sequence=3, sha="b" * 40)
         entry = self.apply(state, update | {"force": False})["environments"]["develop"]
         self.assertEqual((entry["desired"], entry["force"]), ("running", False))
+
+    def test_iam_conditions_use_only_documented_functions_and_operator_limit(self):
+        import re
+
+        # Functions documented in Google Cloud IAM Conditions attribute reference
+        # and resource/tag/api condition helpers used in this repository.
+        allowed_functions = {
+            "startsWith",
+            "endsWith",
+            "extract",
+            "getAttribute",
+            "hasOnly",
+            "matchTag",
+        }
+        # Pattern for HCL string assignment: expression = "..."
+        expr_pattern = re.compile(r'^\s*expression\s*=\s*"((?:\\.|[^"\\])*)"\s*$', re.M)
+        # Strip single-quoted CEL literals and Terraform ${...} interpolations before
+        # scanning for `.func(` calls and logical operators.
+        interp_pattern = re.compile(r"\$\{[^}]*\}")
+        single_str_pattern = re.compile(r"'(?:\\.|[^'\\])*'")
+        double_str_pattern = re.compile(r'"(?:\\.|[^"\\])*"')
+        func_pattern = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+        logic_pattern = re.compile(r"&&|\|\||!(?!=)")
+
+        gcp_root = Path(__file__).resolve().parents[1]
+        found = 0
+        violations = []
+        for path in sorted(gcp_root.rglob("*.tf")):
+            text = path.read_text()
+            for match in expr_pattern.finditer(text):
+                found += 1
+                raw = match.group(1).replace(r"\"", '"').replace(r"\\", "\\")
+                cleaned = interp_pattern.sub("", raw)
+                cleaned = single_str_pattern.sub("''", cleaned)
+                cleaned = double_str_pattern.sub('""', cleaned)
+                for fn in func_pattern.findall(cleaned):
+                    if fn not in allowed_functions:
+                        violations.append(f"{path.relative_to(gcp_root)}: undocumented function .{fn}()")
+                op_count = len(logic_pattern.findall(cleaned))
+                if op_count > 12:
+                    violations.append(f"{path.relative_to(gcp_root)}: {op_count} logical operators (max 12)")
+
+        self.assertGreater(found, 0, "expected to inspect IAM condition expressions")
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_memory_recovery_alert_events_are_emitted_by_server(self):
+        import re
+
+        repo_root = Path(__file__).resolve().parents[4]
+        tf = (repo_root / "enterprise" / "infra" / "gcp" / "bootstrap" / "memory_recovery.tf").read_text()
+        events = set(re.findall(r'jsonPayload\.event=\\"(memory_recovery_[a-z_]+)\\"', tf))
+        self.assertTrue(events, "expected memory_recovery alert events in bootstrap/memory_recovery.tf")
+
+        # Pre-existing on develop: `memory_archives` alert ORs this legacy name
+        # with `memory_recovery_command_failed` + `action="backup-all"`.
+        legacy_absent_on_develop = {"memory_recovery_archive_failed"}
+        sources = "\n".join(
+            path.read_text()
+            for path in (repo_root / "server" / "src" / "apps" / "knowledge").rglob("*.rs")
+        )
+        missing = sorted(
+            event
+            for event in events - legacy_absent_on_develop
+            if f'"{event}"' not in sources
+        )
+        self.assertEqual(
+            missing,
+            [],
+            f"Terraform alert events missing from server knowledge sources: {missing}",
+        )
 
 
 if __name__ == "__main__":

@@ -70,10 +70,11 @@ impl SandboxRepository for Repository {
 		let tenant_secrets = self.store.tenant_secrets.clone();
 		let capabilities = self.store.capabilities.clone();
 		Box::pin(async move {
-			tenant_actions.check_binding(pool).await?;
 			let tenancy = actor.tenancy()?;
+			let checked = actor.checked_source(outside, pool).await?;
 			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
 				Box::pin(async move {
+					tx.checked_actor = checked;
 					let mut scope = Scope {
 						tx,
 						actor,
@@ -92,8 +93,8 @@ impl SandboxRepository for Repository {
 			.map_err(Into::into)
 		})
 	}
-	async fn purge(&self) -> Result<u64> {
-		crate::apps::registry::workbench::services::test::purge_expired(&self.store.pool)
+	async fn purge(&self, outside: &mut aidash_application::OutsideTx) -> Result<u64> {
+		crate::apps::registry::workbench::services::test::purge_expired(outside, &self.store.pool)
 			.await
 			.map_err(Into::into)
 	}
@@ -115,8 +116,9 @@ impl SandboxScope for Scope<'_> {
 	}
 	async fn authorize_tenant(&mut self, tenant: &str, action: &str, id: &str) -> Result<()> {
 		let policy = self.tx.pool().dashboard_policy();
+		let expected = self.tx.checked_actor;
 		self.tenant_actions
-			.require(self.tx, policy.as_ref(), tenant, action, id)
+			.require(self.tx, expected, policy.as_ref(), tenant, action, id)
 			.await
 			.map_err(Into::into)
 	}
@@ -167,7 +169,7 @@ impl SandboxScope for Scope<'_> {
 		};
 		let policy = self.tx.pool().dashboard_policy();
 		Ok(identity
-			.lock_native(self.tx, false, policy.as_ref())
+			.lock_native(self.tx.checked_actor, self.tx, false, policy.as_ref())
 			.await?
 			.bundle)
 	}

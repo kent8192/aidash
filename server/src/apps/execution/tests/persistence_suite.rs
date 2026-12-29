@@ -1,10 +1,9 @@
-#![recursion_limit = "256"] // Layout of nested memory test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "support/native_database.rs"]
-mod native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::tenant_roots;
 use native_database::{DatabaseFixture, database};
-#[path = "support/tenant_roots.rs"]
-mod tenant_roots;
 
 #[path = "database_readiness.rs"]
 mod readiness;
@@ -45,7 +44,7 @@ fn definition() -> Definition {
         .version("1.0.0")
         .kind(DefinitionKind::Skill)
         .metadata(json!({"id":"policy-test","version":"1.0.0","kind":"skill","name":{"en":"Test"},"description":{"en":"Test"},"capabilities":[],"tags":[],"languages":["en"],"schema":{},"config":{"instructions":"Test"}}).into())
-        .finish()
+        .pre_0138_metadata(None).finish()
 }
 
 #[rstest]

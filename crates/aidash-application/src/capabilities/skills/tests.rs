@@ -2,6 +2,7 @@
 use super::*;
 use aidash_domain::capabilities::skills::SkillMetadata;
 use aidash_domain::tool::KnowledgeRefusal;
+use serde_json::Value;
 
 #[rstest::rstest]
 #[case("abc")]
@@ -37,95 +38,6 @@ fn scalar_quota_and_encoded_byte_cap_are_independent() {
 		matches!(text_chunk("😀", 2, 1, 4), Err(Error::ToolRefused(ref found)) if **found == *KnowledgeRefusal::SkillReadRangeInvalid.boxed())
 	);
 }
-
-#[rstest::rstest]
-fn skill_read_schema_accepts_chars_and_rejects_old_byte_input() {
-	let request = json!({"skill_id":Uuid::nil(), "digest":"digest", "path":"guide.md", "offset":1, "max_chars":2});
-	let parsed: SkillRead = serde_json::from_value(request.clone()).unwrap();
-	assert_eq!(parsed.max_chars, Some(2));
-	let mut old = request;
-	old.as_object_mut().unwrap().remove("max_chars");
-	old["max_bytes"] = json!(2);
-	assert!(serde_json::from_value::<SkillRead>(old).is_err());
-}
-
-#[rstest::rstest]
-fn loaded_skill_reserve_matches_the_escaped_system_prompt() {
-	let instructions = "---\nname: check\n---\nA quoted \"line\" and a newline\n";
-	let metadata = SkillMetadata {
-		skill_id: Uuid::new_v4(),
-		name: "check".into(),
-		description: "Inspect input".into(),
-		origin: "test".into(),
-		digest: "digest".into(),
-		license: None,
-	};
-	let mut pinned = vec![Pinned {
-		loaded: true,
-		metadata: metadata.clone(),
-		files: vec![FileEntry {
-			file_id: Uuid::new_v4(),
-			path: "SKILL.md".into(),
-			digest: "digest".into(),
-			size: instructions.len() as u64,
-			media_type: "application/octet-stream".into(),
-			scope: FileScope::References,
-			provenance: json!({}),
-		}],
-		instruction_json_len: Some(escaped_instruction_len(instructions).unwrap()),
-	}];
-	let actual = format!(
-		"\nPinned Skills (select by UUID and origin; use skill_load):\n{}\n{}\n",
-		serde_json::to_string(&metadata).unwrap(),
-		instructions
-	);
-	assert_eq!(
-		pinned_context_reserve(&pinned).unwrap(),
-		escaped_instruction_len(&actual).unwrap()
-	);
-	pinned[0].instruction_json_len = None;
-	assert!(pinned_context_reserve(&pinned).unwrap() >= escaped_instruction_len(&actual).unwrap());
-}
-
-#[rstest::rstest]
-fn unloaded_skills_reserve_only_metadata() {
-	let skill = metadata();
-	let expected = format!(
-		"\nPinned Skills (select by UUID and origin; use skill_load):\n{}\n",
-		serde_json::to_string(&skill).unwrap()
-	);
-	let pinned = Pinned {
-		metadata: skill,
-		loaded: false,
-		files: vec![],
-		instruction_json_len: None,
-	};
-	assert_eq!(
-		pinned_context_reserve(&[pinned]).unwrap(),
-		escaped_instruction_len(&expected).unwrap()
-	);
-}
-#[rstest::rstest]
-fn loaded_skill_missing_instructions_is_rejected() {
-	let pinned = Pinned {
-		metadata: metadata(),
-		loaded: true,
-		files: vec![],
-		instruction_json_len: Some(10),
-	};
-	assert!(matches!(
-		pinned_context_reserve(&[pinned]),
-		Err(Error::Internal(_))
-	));
-}
-#[rstest::rstest]
-fn no_pinned_skills_still_reserves_the_complete_header() {
-	assert_eq!(
-		pinned_context_reserve(&[]).unwrap(),
-		escaped_instruction_len("\nPinned Skills (select by UUID and origin; use skill_load):\n")
-			.unwrap()
-	);
-}
 fn metadata() -> SkillMetadata {
 	SkillMetadata {
 		skill_id: Uuid::new_v4(),
@@ -143,7 +55,6 @@ mod exposure {
 	use crate::ports::capabilities::files::{Action, FileScopePort, Limits as FileLimits};
 	use aidash_domain::ForbiddenReason;
 	use aidash_domain::{
-		RunControl, RunPhase,
 		capabilities::records::Record,
 		policy::Resource,
 		registry::{EntityRef, Entry, bindings::BindingSnapshot},
@@ -162,6 +73,8 @@ mod exposure {
 		required: Vec<String>,
 		reads: Vec<Uuid>,
 		denied: BTreeSet<Uuid>,
+		/// The Tenant policy refuses every action.
+		refuses: bool,
 		/// Whether the owner has read what a call asks for.
 		draws: bool,
 	}
@@ -178,28 +91,11 @@ mod exposure {
 				.clone())
 		}
 	}
-	/// A call whose bytes the owner has read.
-	async fn invoke(
-		scope: &mut dyn SkillScope,
-		run: &RunMetadata,
-		name: &str,
-		input: Value,
-	) -> Result<Value> {
-		super::super::invoke(scope, run, name, input)
-			.await
-			.map(done)
-	}
 	fn done<T>(attempt: Attempt<T>) -> T {
 		match attempt {
 			Attempt::Done(value) => value,
 			Attempt::Read(_) => panic!("the bytes were read"),
 		}
-	}
-	async fn context(scope: &mut Scope, run: &RunMetadata) -> Result<String> {
-		super::super::context(scope, run).await.map(done)
-	}
-	async fn context_items(scope: &mut Scope, run: &RunMetadata) -> Result<Vec<ContextItem>> {
-		super::super::context_items(scope, run).await.map(done)
 	}
 	async fn direct(scope: &mut Scope, run: &RunMetadata) -> Result<Vec<DirectSkill>> {
 		super::super::direct(scope, run).await.map(done)
@@ -262,6 +158,9 @@ mod exposure {
 		}
 		async fn require(&mut self, resource: &Resource, action: &str) -> Result<()> {
 			self.required.push(format!("{}:{action}", resource.id));
+			if self.refuses {
+				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+			}
 			Ok(())
 		}
 		async fn for_run(&mut self, _: &RunMetadata) -> Result<Area> {
@@ -272,7 +171,7 @@ mod exposure {
 		}
 		async fn execute(
 			&mut self,
-			_: Action<'_>,
+			_: Action,
 			_: &mut Area,
 			_: Value,
 			_: &str,
@@ -353,7 +252,6 @@ mod exposure {
 	}
 	fn scope(deferred: bool, skill: &SkillMetadata) -> Scope {
 		let mut root = crate::test_support::agent("agent");
-		root.config["instructions"] = json!("");
 		root.config["bindings"]
 			.as_array_mut()
 			.unwrap()
@@ -362,9 +260,6 @@ mod exposure {
 				NODE,
 				"mounted-skills",
 			));
-		if deferred {
-			root.config["exposure"] = json!({"version":"deferred@1"});
-		}
 		let source = crate::test_support::entry(
 			"mounted-skills",
 			"source",
@@ -376,7 +271,6 @@ mod exposure {
 			("guide.md".to_owned(), b"guide".to_vec()),
 		]);
 		let pinned = Pinned {
-			loaded: false,
 			metadata: skill.clone(),
 			files: files
 				.iter()
@@ -384,8 +278,12 @@ mod exposure {
 				.collect(),
 			instruction_json_len: None,
 		};
+		let mut snapshot = crate::test_support::resolve(NODE, &root, false, vec![source]);
+		if !deferred {
+			crate::test_support::omit_exposure(&mut snapshot);
+		}
 		Scope {
-			snapshot: crate::test_support::resolve(NODE, &root, false, vec![source]),
+			snapshot,
 			pinned: json!([pinned]),
 			files,
 			stored: BTreeMap::new(),
@@ -393,248 +291,23 @@ mod exposure {
 			required: vec![],
 			reads: vec![],
 			denied: BTreeSet::new(),
+			refuses: false,
 			draws: true,
-		}
-	}
-	/// The values two OCR Readers sent on 2026-12-17 (#1844): the first 29 and
-	/// 37 hex digits of the pinned digest, then invented characters.
-	const READER_DIGESTS: [&str; 2] = [
-		"sha256:3650088552cd4d781f41cdd481a1c147a4be8caf",
-		"sha256:3650088552cd4d781f41cdd481a1c56c1a147b5d4dc?",
-	];
-
-	#[rstest::rstest]
-	#[case::load("skill_load", "expected_digest", "SKILL.md", 1)]
-	#[case::read("skill_read", "digest", "guide.md", 0)]
-	#[tokio::test]
-	async fn a_pinned_skill_is_selected_by_its_id_without_copying_a_digest(
-		#[case] operation: &str,
-		#[case] field: &str,
-		#[case] path: &str,
-		#[case] updates: usize,
-	) {
-		use crate::registry::bindings::execution::validate_bound_input;
-		use aidash_domain::registry::rules::digest;
-
-		let mut skill = metadata();
-		skill.digest = digest(&json!("pinned"));
-		let mut scope = scope(false, &skill);
-		let run = run();
-		let binding = scope.snapshot.operation(operation).unwrap().clone();
-		let listed = invoke(&mut scope, &run, "skill_list", json!({}))
-			.await
-			.unwrap();
-		assert_eq!(listed["skills"][0]["skill_id"], json!(skill.skill_id));
-		assert_eq!(listed["skills"][0].get("digest"), None);
-
-		let mut input = json!({"skill_id":skill.skill_id});
-		if operation == "skill_read" {
-			input["path"] = json!(path);
-		}
-		for sent in READER_DIGESTS {
-			let mut copied = input.clone();
-			copied[field] = json!(sent);
-			assert!(matches!(validate_bound_input(&binding, &copied),
-				Err(Error::ToolRefused(found)) if *found == *KnowledgeRefusal::SkillDigestInvalid.boxed()));
-		}
-		let mut stale = input.clone();
-		stale[field] = json!(digest(&json!("stale")));
-		validate_bound_input(&binding, &stale).unwrap();
-		assert!(matches!(invoke(&mut scope, &run, operation, stale).await,
-			Err(Error::ToolRefused(found)) if *found == *KnowledgeRefusal::SkillContentChanged.boxed()));
-		assert!(scope.reads.is_empty());
-
-		validate_bound_input(&binding, &input).unwrap();
-		let result = invoke(&mut scope, &run, operation, input.clone())
-			.await
-			.unwrap();
-		assert_eq!(result["path"], path);
-		assert_eq!(
-			result["content"],
-			std::str::from_utf8(&scope.files[path]).unwrap()
-		);
-		assert!(!result.to_string().contains(r#""digest":"#));
-		if operation == "skill_load" {
-			assert!(matches!(
-				serde_json::from_value::<SkillLoadOutcome>(result.clone()).unwrap(),
-				SkillLoadOutcome::Pinned(_)
-			));
-		} else {
-			assert!(matches!(
-				serde_json::from_value::<SkillReadOutcome>(result.clone()).unwrap(),
-				SkillReadOutcome::Text { release: None, .. }
-			));
-		}
-		assert_eq!(result.get("digest"), None);
-		assert_eq!(result["skill"].get("digest"), None);
-		if let Some(files) = result["files"].as_array() {
-			assert!(files.iter().all(|file| file.get("digest").is_none()));
-		}
-		let mut exact = input;
-		exact[field] = json!(skill.digest);
-		invoke(&mut scope, &run, operation, exact).await.unwrap();
-		assert_eq!(scope.reads.len(), 2);
-		assert_eq!(scope.updates, 2 * updates);
-	}
-
-	#[tokio::test]
-	async fn binary_skill_read_exposes_only_public_file_metadata() {
-		let skill = metadata();
-		let mut scope = scope(false, &skill);
-		scope.files.insert("guide.md".into(), vec![0xff]);
-		let value = invoke(
-			&mut scope,
-			&run(),
-			"skill_read",
-			json!({"skill_id":skill.skill_id,"path":"guide.md"}),
-		)
-		.await
-		.unwrap();
-		assert_eq!(value["metadata"]["path"], "guide.md");
-		assert_eq!(value["encoding"], "binary");
-		assert!(!value.to_string().contains(r#""digest":"#));
-		assert!(scope.pinned.to_string().contains(r#""digest":"#));
-	}
-
-	#[tokio::test]
-	async fn digest_free_pinned_skill_read_is_referenced_in_v5() {
-		use aidash_domain::{
-			context::{Context, ContextEvent},
-			projection::{
-				ProjectionVersion,
-				native::{NativeMessage, native_context},
-				rollout::{Features, Pin},
-			},
-			provider::ToolCall,
-		};
-		let mut ctx = Context {
-			native_revision: ProjectionVersion::NativeV5,
-			cache_pin: Some(Pin {
-				features: Features {
-					tool_results: true,
-					rendering: true,
-					..Default::default()
-				},
-				task_state: false,
-				salt_version: 1,
-			}),
-			..Default::default()
-		};
-		let skill = metadata();
-		let mut scope = scope(false, &skill);
-		let run = run();
-		let args = json!({"skill_id":skill.skill_id,"path":"guide.md"});
-		let full = invoke(&mut scope, &run, "skill_read", args.clone())
-			.await
-			.unwrap();
-		let repeat = invoke(&mut scope, &run, "skill_read", args.clone())
-			.await
-			.unwrap();
-		assert!(!full.to_string().contains("digest"));
-		let mut changed = full.clone();
-		changed["content"] = json!("different".repeat(500));
-		for (id, result) in [
-			("one", full.clone()),
-			("two", repeat),
-			("three", changed.clone()),
-		] {
-			ctx.push(ContextEvent::Assistant {
-				epoch: ctx.history.len() as i64,
-				text: String::new(),
-				calls: vec![id.into()],
-				reasoning: None,
-				provider_activity: vec![],
-			});
-			ctx.push(ContextEvent::tool(
-				ToolCall {
-					id: id.into(),
-					name: "skill_read".into(),
-					arguments: args.clone(),
-				},
-				result,
-			));
-		}
-		let results: Vec<_> = native_context(&ctx, &json!({}))
-			.history
-			.into_iter()
-			.filter_map(|message| match message {
-				NativeMessage::Tool { envelope, .. } => Some(envelope.content),
-				_ => None,
-			})
-			.collect();
-		assert_eq!(results.len(), 3);
-		assert_eq!(results[0], full);
-		assert_eq!(results[1]["same_as_journal_seq"], 2);
-		assert!(results[1].get("content").is_none());
-		assert!(!results[1].to_string().contains("digest"));
-		assert_eq!(results[2], changed);
-	}
-
-	#[tokio::test]
-	async fn rejected_skill_pages_keep_the_remaining_skills_reachable() {
-		let mut scope = scope(false, &metadata());
-		let pinned = scope.pinned[0].clone();
-		scope.pinned = json!(vec![pinned; 17]);
-		// All thirteen rejected pages used a null cursor and one of these limits.
-		for limit in [20, 25, 30] {
-			let page = invoke(
-				&mut scope,
-				&run(),
-				"skill_list",
-				json!({"cursor":null,"limit":limit}),
-			)
-			.await
-			.unwrap();
-			assert_eq!(page["skills"].as_array().unwrap().len(), 16);
-			assert_eq!(page["next_cursor"], 16);
-			assert_eq!(page["input_correction"]["requested"], limit);
 		}
 	}
 
 	fn run() -> RunMetadata {
 		RunMetadata {
-			node: "brave-otter-k3m9q2xa".parse().unwrap(),
 			id: Uuid::new_v4(),
 			task_id: Uuid::new_v4(),
 			thread_id: Uuid::new_v4(),
 			home_node: NODE.into(),
 			agent_id: "agent".into(),
 			agent_version: "1.0.0".into(),
-			phase: RunPhase::Ready,
-			control: RunControl::Active,
-			step: 0,
 			revision: 0,
-			observed_input_seq: 0,
 			ledger_worker_ready: true,
-			control_revision: 0,
-			control_source: Default::default(),
-			causes: Default::default(),
-			lease_owner: None,
-			updated_at: chrono::Utc::now(),
+			..crate::test_support::ready_run_metadata(chrono::Utc::now())
 		}
-	}
-
-	#[rstest::rstest]
-	#[case::legacy(false, 1)]
-	#[case::deferred(true, 0)]
-	#[tokio::test]
-	async fn only_legacy_skill_load_writes_the_pinned_record(
-		#[case] deferred: bool,
-		#[case] updates: usize,
-	) {
-		let skill = metadata();
-		let mut scope = scope(deferred, &skill);
-		let result = invoke(
-			&mut scope,
-			&run(),
-			"skill_load",
-			json!({"skill_id":skill.skill_id,"expected_digest":skill.digest}),
-		)
-		.await
-		.unwrap();
-		assert_eq!(result["path"], "SKILL.md");
-		assert_eq!(scope.updates, updates);
-		assert_eq!(scope.pinned[0]["loaded"], !deferred);
 	}
 
 	#[tokio::test]
@@ -655,6 +328,7 @@ mod exposure {
 		// SKILL.md is the instruction body, reserved for capability_load.
 		assert_eq!(direct[0].files.len(), 1);
 		assert_eq!(direct[0].files[0]["path"], "guide.md");
+		assert!(direct[0].files[0].get("digest").is_none());
 		assert_eq!(scope.required.len(), 1);
 		assert!(scope.required[0].contains("aidash.skill_asset_read"));
 		assert!(scope.required[0].ends_with(":tool.invoke"));
@@ -684,6 +358,15 @@ mod exposure {
 			);
 		}
 		assert_eq!(scope.updates, 0);
+		// A model call prepares these records, so the refusal names the tool (#530).
+		scope.refuses = true;
+		let Err(Error::AuthorityRefused(refusal)) = self::direct(&mut scope, &run).await else {
+			panic!("a refused reader must name its tool");
+		};
+		assert_eq!(
+			refusal.to_string(),
+			"skill_asset_read: tool.invoke was denied"
+		);
 	}
 
 	fn area(manifest: Value) -> Area {
@@ -792,106 +475,19 @@ mod exposure {
 		assert_eq!(text.as_deref(), Some(&b"notes"[..]));
 	}
 
-	#[rstest::rstest]
-	#[case::legacy(false, "aidash.skill_list")]
-	#[case::deferred(true, "aidash.skill_asset_read")]
 	#[tokio::test]
-	async fn skill_context_preserves_prompt_bytes_and_isolates_authorized_items(
-		#[case] deferred: bool,
-		#[case] support: &str,
-	) {
-		// Arrange distinct attachment/root bodies, including text that cannot
-		// safely serve as a delimiter when recovering source boundaries.
-		let mut attachment = metadata();
-		attachment.origin = "attachment:first".into();
-		let mut root = metadata();
-		root.origin = "area:thread:.agents/skills/second".into();
-		let mut unloaded = metadata();
-		unloaded.origin = "attachment:unloaded".into();
-		let mut scope = scope(deferred, &attachment);
-		let bodies = [
-			"First body\n{\"origin\":\"other\"}\n",
-			"Second body 日本語\nPinned Skills (select by UUID and origin; use skill_load):\n",
-			"Unloaded private body",
-		];
-		let skills = [attachment, root, unloaded];
-		let mut pinned = vec![];
-		for (index, skill) in skills.iter().enumerate() {
-			let file = file("SKILL.md", bodies[index].as_bytes());
-			scope
-				.stored
-				.insert(file.file_id, bodies[index].as_bytes().to_vec());
-			pinned.push(Pinned {
-				metadata: skill.clone(),
-				loaded: index < 2,
-				files: vec![file],
-				instruction_json_len: None,
-			});
-		}
-		scope.pinned = json!(pinned);
-		let run = run();
-		// The legacy listing leaves digests out; deferred selection still needs them.
-		let listed = |skill: &SkillMetadata| {
-			if deferred {
-				serde_json::to_string(skill).unwrap()
-			} else {
-				let mut value = json!(skill);
-				value.as_object_mut().unwrap().remove("digest");
-				serde_json::to_string(&value).unwrap()
-			}
-		};
-		let expected_items = [
-			format!("{}\n{}\n", listed(&skills[0]), bodies[0]),
-			format!("{}\n{}\n", listed(&skills[1]), bodies[1]),
-			format!("{}\n", listed(&skills[2])),
-		];
-		let expected_context = format!(
-			"\nPinned Skills (select by UUID and origin; use skill_load):\n{}{}{}",
-			expected_items[0], expected_items[1], expected_items[2]
-		);
-
-		// Act
-		let items = context_items(&mut scope, &run).await.unwrap();
-		let text = context(&mut scope, &run).await.unwrap();
-
-		// Assert each contribution retains only its own identity/body; unloaded
-		// instructions stay private even when adjacent Skills are loaded.
-		assert_eq!(items.len(), skills.len());
-		for ((item, skill), expected) in items.iter().zip(&skills).zip(&expected_items) {
-			assert_eq!(json!(item.metadata), json!(skill));
-			assert_eq!(&item.text, expected);
-		}
-		assert_eq!(text, expected_context);
-		// Nothing is read under the Run's authority, and one request names every
-		// loaded body.
-		scope.draws = false;
-		let Attempt::Read(query) = super::super::context(&mut scope, &run).await.unwrap() else {
-			panic!("the bodies were not read yet")
-		};
-		assert_eq!(query.files().len(), 2);
-		scope.required.pop();
-		assert_eq!(scope.updates, 0);
-		assert_eq!(scope.required.len(), 2);
-		for required in &scope.required {
-			assert!(required.contains(support), "{:?}", scope.required);
-		}
-	}
-
-	#[tokio::test]
-	async fn legacy_runs_have_no_direct_skill_catalog_input() {
+	async fn legacy_runs_fail_direct_skill_catalog_with_exposure_retired() {
 		let skill = metadata();
 		let mut scope = scope(false, &skill);
-		assert!(direct(&mut scope, &run()).await.unwrap().is_empty());
+		assert!(matches!(
+			direct(&mut scope, &run()).await,
+			Err(Error::ExposureRetired(_))
+		));
 		assert!(scope.required.is_empty());
 	}
 
-	#[rstest::rstest]
-	#[case::legacy(false)]
-	#[case::deferred(true)]
 	#[tokio::test]
-	async fn mixed_on_demand_skill_bodies_are_excluded_before_automatic_reads(
-		#[case] deferred: bool,
-	) {
+	async fn mixed_on_demand_skill_bodies_are_excluded_before_automatic_reads() {
 		use aidash_domain::{
 			context::source::{PinPolicy, SourceTools},
 			registry::bindings::{
@@ -903,12 +499,9 @@ mod exposure {
 		public.origin = "area:thread:.agents/skills/public".into();
 		let mut private = metadata();
 		private.origin = "area:thread:private/.agents/skills/private".into();
-		let mut scope = scope(deferred, &public);
+		let mut scope = scope(true, &public);
 		let mut root = crate::test_support::agent("agent");
-		root.config["instructions"] = json!("");
-		if deferred {
-			root.config["exposure"] = json!({"version":"deferred@1"});
-		}
+		root.config["exposure"] = json!({"version":"deferred@1"});
 		for source in ["mounted-skills", "private-skills"] {
 			root.config["bindings"]
 				.as_array_mut()
@@ -928,14 +521,7 @@ mod exposure {
 			version: "1.0.0".into(),
 		});
 		declaration.pin = PinPolicy::OnDemand;
-		let reader = QualifiedRef::builtin(
-			NODE,
-			if deferred {
-				SKILL_ASSET_READ
-			} else {
-				"skill_read"
-			},
-		);
+		let reader = QualifiedRef::builtin(NODE, SKILL_ASSET_READ);
 		declaration.tools = SourceTools {
 			read: vec![reader.clone()],
 			detail: Some(reader),
@@ -967,129 +553,98 @@ mod exposure {
 		scope.pinned = json!([
 			Pinned {
 				metadata: public.clone(),
-				loaded: true,
+
 				files: vec![public_file.clone()],
 				instruction_json_len: None
 			},
 			Pinned {
 				metadata: private.clone(),
-				loaded: true,
+
 				files: vec![private_file.clone()],
 				instruction_json_len: None
 			},
 		]);
 
-		let items = context_items(&mut scope, &run()).await.unwrap();
-		assert_eq!(items.len(), 1);
-		assert_eq!(items[0].metadata.skill_id, public.skill_id);
-		assert!(items[0].text.contains("Always body"));
-		assert_eq!(scope.reads, [public_file.file_id]);
-		if deferred {
-			scope.reads.clear();
-			let catalog = direct(&mut scope, &run()).await.unwrap();
-			assert_eq!(
-				catalog.len(),
-				2,
-				"OnDemand remains discoverable through its tools"
-			);
-			assert!(
-				catalog
-					.iter()
-					.find(|skill| skill.metadata.skill_id == private.skill_id)
-					.unwrap()
-					.files
-					.iter()
-					.any(|file| file["path"] == "SKILL.md")
-			);
-			assert!(
-				!catalog
-					.iter()
-					.find(|skill| skill.metadata.skill_id == public.skill_id)
-					.unwrap()
-					.files
-					.iter()
-					.any(|file| file["path"] == "SKILL.md")
-			);
-			assert!(
-				!scope.reads.contains(&private_file.file_id),
-				"discovery must not read old-record OnDemand bodies merely to measure them"
-			);
-			scope.reads.clear();
-			assert_eq!(
-				direct_body(&mut scope, &run(), private.skill_id, &private.digest)
-					.await
-					.unwrap(),
-				None
-			);
-			assert_eq!(
-				direct_body(&mut scope, &run(), public.skill_id, &public.digest)
-					.await
-					.unwrap()
-					.as_deref(),
-				Some("Always body")
-			);
-			assert_eq!(scope.reads, [public_file.file_id]);
-			scope.denied.clear();
-			assert_eq!(
-				direct_file(
-					&mut scope,
-					&run(),
-					private.skill_id,
-					&private.digest,
-					"SKILL.md"
-				)
+		let catalog = direct(&mut scope, &run()).await.unwrap();
+		assert_eq!(
+			catalog.len(),
+			2,
+			"OnDemand remains discoverable through its tools"
+		);
+		assert!(
+			catalog
+				.iter()
+				.find(|skill| skill.metadata.skill_id == private.skill_id)
+				.unwrap()
+				.files
+				.iter()
+				.any(|file| file["path"] == "SKILL.md")
+		);
+		assert!(
+			!catalog
+				.iter()
+				.find(|skill| skill.metadata.skill_id == public.skill_id)
+				.unwrap()
+				.files
+				.iter()
+				.any(|file| file["path"] == "SKILL.md")
+		);
+		assert!(
+			!scope.reads.contains(&private_file.file_id),
+			"discovery must not read old-record OnDemand bodies merely to measure them"
+		);
+		scope.reads.clear();
+		assert_eq!(
+			direct_body(&mut scope, &run(), private.skill_id, &private.digest)
 				.await
 				.unwrap(),
-				Some(b"OnDemand body".to_vec())
-			);
-			scope.reads.clear();
-			assert!(
-				matches!(direct_file(&mut scope, &run(), private.skill_id, "stale", "SKILL.md").await, Err(Error::Conflict(code)) if code == "CAPABILITY_CHANGED")
-			);
-			assert!(scope.reads.is_empty());
-			assert!(
-				matches!(direct_file(&mut scope, &run(), public.skill_id, &public.digest, "SKILL.md").await, Err(Error::ToolRefused(found)) if *found == *KnowledgeRefusal::SkillFileUnavailable.boxed())
-			);
-			scope.denied.insert(private_file.file_id);
-			assert!(matches!(
-				direct_file(
-					&mut scope,
-					&run(),
-					private.skill_id,
-					&private.digest,
-					"SKILL.md"
-				)
-				.await,
-				Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
-			));
-			assert_eq!(
-				scope.reads,
-				[private_file.file_id],
-				"the denial comes from the current private object read"
-			);
-			return;
-		}
-		let read = json!({"skill_id":private.skill_id,"digest":private.digest,"path":"SKILL.md","max_chars":16});
-		assert!(
-			matches!(
-				invoke(&mut scope, &run(), "skill_read", read.clone()).await,
-				Err(Error::ForbiddenBecause(_))
-			),
-			"manual read reaches the same denied private object"
+			None
 		);
+		assert_eq!(
+			direct_body(&mut scope, &run(), public.skill_id, &public.digest)
+				.await
+				.unwrap()
+				.as_deref(),
+			Some("Always body")
+		);
+		assert_eq!(scope.reads, [public_file.file_id]);
 		scope.denied.clear();
 		assert_eq!(
-			invoke(&mut scope, &run(), "skill_read", read)
-				.await
-				.unwrap()["content"],
-			"OnDemand body"
-		);
-		// A clear-intent offset past the end is clamped like a file read.
-		let past_end = json!({"skill_id":private.skill_id,"digest":private.digest,"path":"SKILL.md","offset":999,"max_chars":16});
-		let corrected = invoke(&mut scope, &run(), "skill_read", past_end)
+			direct_file(
+				&mut scope,
+				&run(),
+				private.skill_id,
+				&private.digest,
+				"SKILL.md"
+			)
 			.await
-			.unwrap();
-		assert_eq!(corrected["content"], "");
-		assert_eq!(corrected["input_correction"]["used"], 13);
+			.unwrap(),
+			Some(b"OnDemand body".to_vec())
+		);
+		scope.reads.clear();
+		assert!(
+			matches!(direct_file(&mut scope, &run(), private.skill_id, "stale", "SKILL.md").await, Err(Error::Conflict(code)) if code == "CAPABILITY_CHANGED")
+		);
+		assert!(scope.reads.is_empty());
+		assert!(
+			matches!(direct_file(&mut scope, &run(), public.skill_id, &public.digest, "SKILL.md").await, Err(Error::ToolRefused(found)) if *found == *KnowledgeRefusal::SkillFileUnavailable.boxed())
+		);
+		scope.denied.insert(private_file.file_id);
+		assert!(matches!(
+			direct_file(
+				&mut scope,
+				&run(),
+				private.skill_id,
+				&private.digest,
+				"SKILL.md"
+			)
+			.await,
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		));
+		assert_eq!(
+			scope.reads,
+			[private_file.file_id],
+			"the denial comes from the current private object read"
+		);
 	}
 }

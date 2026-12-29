@@ -1,6 +1,6 @@
 //! The typed routes of the Runner. Each family has its own trait, so
 //! `ControlPlane` keeps only health, activity and receipts.
-use crate::{ControlPlane, Plane, Reply, bad, refusal, telemetry};
+use crate::{ControlPlane, Plane, Reply, bad, refusal, script, telemetry, unavailable};
 use aidash_runner_protocol::{
 	BackgroundProcesses, BrowserCallRequest, BrowserCallResult, BrowserStartRequest,
 	BrowserStarted, BrowserState, BrowserStopped, CommandRefusal, CommandRequest, CommandResult,
@@ -8,15 +8,20 @@ use aidash_runner_protocol::{
 	FilePatchResult, FileReadRequest, FileSearchRequest, FileSearchResult, FileWriteRequest,
 	FileWriteResult, LogChunk, LogRequest, McpCallRequest, McpSession, McpStartRequest, PodReceipt,
 	PreviewStartRequest, PreviewTarget, PythonSession, PythonStartRequest,
+	app_pod::{
+		AppPackageReceived, AppPodState, AppPodSummary, AppPodsStopped, AppToolReply, CallAppTool,
+		EnsureAppPod, PACKAGE_BYTES, StopAppPods,
+	},
 	isolated::{
 		CancelDocumentJob, CreateJournalSession, DocumentAck, DocumentChunk, DocumentJob,
 		DocumentLimits, IsolatedAcknowledged, IsolatedReceipt, JournalAck, JournalQuery,
 		JournalSession, JournalSessionState, JournalStopped, OutputName, StopJournalSession,
 	},
 	job::{
-		Acknowledged, AuthCallback, AuthChallenge, Chunk, Delivered, InputData, JobHealth,
-		JobRequest, JobResponse, PermissionAnswer, Received,
+		Acknowledged, AcpControl, AuthCallback, AuthChallenge, Chunk, Delivered, InputData,
+		JobHealth, JobRequest, JobResponse, PermissionAnswer, Received,
 	},
+	script::{ScriptReceipt, ScriptRun, ScriptStop, ScriptTest},
 	task::{
 		Active, Address, AllocationHealth, BackgroundEnded, BackgroundEndedRequest, BrowserRequest,
 		Cancelled, CapacityMetrics, ChangeLog, ChangeRequest, ClearStatus, ClearThread, Cleared,
@@ -227,6 +232,11 @@ pub trait ExternalAgentControl: Send + Sync {
 	async fn acknowledge_job(&self, job: Uuid) -> Reply<Acknowledged>;
 	/// Run a job whose input files are all staged.
 	async fn start_job(&self, job: Uuid) -> Reply<JobResponse>;
+	/// Reattach fresh direct-control credentials to an `accepted` job whose
+	/// previous Runner leader exited before dispatch.
+	async fn attach_control(&self, _job: Uuid, _control: AcpControl) -> Reply<JobResponse> {
+		Err(unavailable())
+	}
 	async fn auth_challenge(&self, job: Uuid) -> Reply<AuthChallenge>;
 	async fn deliver_callback(&self, job: Uuid, callback: AuthCallback) -> Reply<Delivered>;
 	async fn answer_permission(
@@ -292,6 +302,30 @@ pub trait IsolatedControl: Send + Sync {
 	) -> Reply<DocumentChunk>;
 }
 
+/// Script tools (#1657). Each call answers within a time of its own, whether or
+/// not the script has ended, and a repeated call answers for the same script.
+#[async_trait::async_trait]
+pub trait ScriptControl: Send + Sync {
+	/// Start a script in the Run's Task Pod, or say how it is doing.
+	async fn run_script(&self, task: Uuid, call: TaskRequest<ScriptRun>) -> Reply<ScriptReceipt>;
+	/// Stop a script, or refuse one that may still be on its way.
+	async fn stop_script(&self, task: Uuid, call: TaskRequest<ScriptStop>) -> Reply<ScriptReceipt>;
+	/// Run an example test in a sandbox that holds no Task authority.
+	async fn test_script(&self, test: ScriptTest) -> Reply<ScriptReceipt>;
+}
+
+/// App Pods (#1658). The server repeats `ensure` until the Pod is ready.
+#[async_trait::async_trait]
+pub trait AppPodControl: Send + Sync {
+	async fn ensure_app_pod(&self, wanted: EnsureAppPod) -> Reply<AppPodState>;
+	/// Hand a waiting Pod its package. Bytes with another digest are refused.
+	async fn receive_app_package(&self, pod: &str, package: Bytes) -> Reply<AppPackageReceived>;
+	/// End the Pods of a version. Open requests get a while to finish.
+	async fn stop_app_pods(&self, named: StopAppPods) -> Reply<AppPodsStopped>;
+	async fn list_app_pods(&self) -> Reply<Vec<AppPodSummary>>;
+	async fn call_app_tool(&self, call: CallAppTool) -> Reply<AppToolReply>;
+}
+
 #[async_trait::async_trait]
 pub trait CapacityControl: Send + Sync {
 	async fn storage_capacity(&self) -> Reply<StorageCapacity>;
@@ -309,6 +343,8 @@ pub trait RunnerApi:
 	+ ExternalAgentControl
 	+ BaseBlobControl
 	+ IsolatedControl
+	+ ScriptControl
+	+ AppPodControl
 	+ CapacityControl
 {
 }
@@ -321,6 +357,8 @@ impl<T> RunnerApi for T where
 		+ ExternalAgentControl
 		+ BaseBlobControl
 		+ IsolatedControl
+		+ ScriptControl
+		+ AppPodControl
 		+ CapacityControl
 {
 }
@@ -332,6 +370,8 @@ type Guests = Arc<dyn GuestControl>;
 type ExternalAgents = Arc<dyn ExternalAgentControl>;
 type BaseBlobs = Arc<dyn BaseBlobControl>;
 type Isolated = Arc<dyn IsolatedControl>;
+type Scripts = Arc<dyn ScriptControl>;
+type AppPods = Arc<dyn AppPodControl>;
 type Capacity = Arc<dyn CapacityControl>;
 
 fn parse<T: DeserializeOwned>(body: &Bytes) -> Reply<T> {
@@ -648,6 +688,15 @@ async fn deliver_callback(
 	p.deliver_callback(uuid(&job)?, callback).await.map(Json)
 }
 
+async fn attach_control(
+	State(p): State<ExternalAgents>,
+	Path(job): Path<String>,
+	body: Bytes,
+) -> Reply<Json<JobResponse>> {
+	let control = parse_within(CALLBACK_BODY_LIMIT, &body)?;
+	p.attach_control(uuid(&job)?, control).await.map(Json)
+}
+
 async fn answer_permission(
 	State(p): State<ExternalAgents>,
 	Path((job, permission)): Path<(String, String)>,
@@ -703,6 +752,10 @@ pub(crate) fn external_agents(plane: ExternalAgents) -> Router<Plane> {
 		.route(
 			"/v3/external-agent-jobs/{job}/start",
 			post(job_call!(start_job)),
+		)
+		.route(
+			"/v3/external-agent-jobs/{job}/control",
+			post(attach_control),
 		)
 		.route(
 			"/v3/external-agent-jobs/{job}/auth",
@@ -849,6 +902,86 @@ pub(crate) fn isolated(plane: Isolated) -> Router<Plane> {
 		.route(
 			"/v2/document-jobs/{operation}/files/{file}",
 			get(document_output),
+		)
+		.with_state(plane)
+}
+
+/// A script's dependency files make its body too large to read between requests.
+async fn run_script(State(p): State<Scripts>, Path(task): Path<String>, body: Bytes) -> Response {
+	let read = script::blocking(move || Ok((telemetry::Fields::parse(&body), parse(&body))));
+	let (fields, call) = match read.await {
+		Ok(read) => read,
+		Err(failure) => return failure.into_response(),
+	};
+	let result = async { p.run_script(uuid(&task)?, call?).await };
+	let mut response = result.await.map(Json).into_response();
+	response.extensions_mut().insert(fields);
+	response
+}
+
+async fn test_script(State(p): State<Scripts>, body: Bytes) -> Reply<Json<ScriptReceipt>> {
+	let test = script::blocking(move || parse(&body)).await?;
+	p.test_script(test).await.map(Json)
+}
+
+pub(crate) fn scripts(plane: Scripts) -> Router<Plane> {
+	let program = || DefaultBodyLimit::max(script::BODY_BYTES);
+	Router::new()
+		.route(
+			"/v3/tasks/{task}/scripts/run",
+			post(run_script).layer(program()),
+		)
+		.route(
+			"/v3/tasks/{task}/scripts/stop",
+			task_call!(Scripts, stop_script),
+		)
+		.route("/v2/script-tests", post(test_script).layer(program()))
+		.with_state(plane)
+}
+
+async fn receive_app_package(
+	State(p): State<AppPods>,
+	Path(pod): Path<String>,
+	body: Bytes,
+) -> Reply<Json<AppPackageReceived>> {
+	p.receive_app_package(&pod, body).await.map(Json)
+}
+
+/// Like [`run_script`]: the tool's dependency files make the body large.
+async fn call_app_tool(State(p): State<AppPods>, body: Bytes) -> Reply<Json<AppToolReply>> {
+	let call = script::blocking(move || parse(&body)).await?;
+	p.call_app_tool(call).await.map(Json)
+}
+
+pub(crate) fn app_pods(plane: AppPods) -> Router<Plane> {
+	Router::new()
+		.route(
+			"/v3/app-pods",
+			get(|State(p): State<AppPods>| async move { p.list_app_pods().await.map(Json) }),
+		)
+		.route(
+			"/v3/app-pods/ensure",
+			post(|State(p): State<AppPods>, body: Bytes| async move {
+				p.ensure_app_pod(parse_within(BODY_LIMIT, &body)?)
+					.await
+					.map(Json)
+			}),
+		)
+		.route(
+			"/v3/app-pods/{pod}/package",
+			post(receive_app_package).layer(DefaultBodyLimit::max(PACKAGE_BYTES)),
+		)
+		.route(
+			"/v3/app-pods/stop",
+			post(|State(p): State<AppPods>, body: Bytes| async move {
+				p.stop_app_pods(parse_within(BODY_LIMIT, &body)?)
+					.await
+					.map(Json)
+			}),
+		)
+		.route(
+			"/v3/app-pods/tools/call",
+			post(call_app_tool).layer(DefaultBodyLimit::max(script::BODY_BYTES)),
 		)
 		.with_state(plane)
 }

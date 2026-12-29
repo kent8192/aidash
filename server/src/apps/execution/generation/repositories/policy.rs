@@ -38,7 +38,11 @@ impl GenerationPolicies for NativePolicies {
 	fn principal(&self) -> &Principal {
 		&self.principal
 	}
-	async fn ids(&self, tenant: &str) -> aidash_application::Result<Vec<String>> {
+	async fn ids(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+	) -> aidash_application::Result<Vec<String>> {
 		let ids: Vec<String> = {
 			let query_bind_1 = &tenant;
 			crate::database::native::query_scalar(
@@ -52,7 +56,11 @@ impl GenerationPolicies for NativePolicies {
 					.order_by_expr(SimpleExpr::from(Expr::col(Alias::new("id"))), Order::Asc)
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_all(self.store.pool.in_scope(&TenancyScope::tenant(tenant)?))
+			.scalar_all(
+				self.store
+					.pool
+					.in_scope_with(outside, &TenancyScope::tenant(tenant)?),
+			)
 			.await?
 		};
 
@@ -222,7 +230,10 @@ impl PolicySession for Session<'_> {
 		{
 			return Ok(None);
 		}
-		if aidash_application::registry::system::builtin_reference(reference) {
+		if aidash_application::registry::system::builtin_reference(reference)
+			|| crate::apps::identity::repositories::catalog_approvals::needs_no_approval(
+				&self.node, reference,
+			)? {
 			let node = self.node.clone();
 			let entry = crate::apps::registry::repositories::bindings::system_definition(
 				&mut **self.tx(),
@@ -231,6 +242,24 @@ impl PolicySession for Session<'_> {
 			)
 			.await?;
 			return Ok(Some(serde_json::to_value(entry)?));
+		}
+		if aidash_application::registry::system::app_tool_reference(&reference.id) {
+			// A built-in app's tool needs no approval, whichever release stored it.
+			let stored = crate::apps::registry::models::Definition::read_in(
+				&mut **self.tx(),
+				&reference.id,
+				&reference.version,
+			)
+			.await;
+			match stored {
+				Ok(entry) => {
+					if aidash_application::registry::system::is_builtin_app_tool(&entry) {
+						return Ok(Some(serde_json::to_value(entry)?));
+					}
+				}
+				Err(crate::Error::NotFound(_)) => {}
+				Err(error) => return Err(error.into()),
+			}
 		}
 		let tx = self.tx();
 		let metadata: Option<Value> = {

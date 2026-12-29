@@ -9,10 +9,7 @@ use std::{
 	process::{Command, Output},
 };
 
-#[path = "../../../server/src/apps/execution/tests/support/process_authority.rs"]
-mod process_authority;
-#[path = "../../../server/src/apps/execution/tests/support/workload_pki.rs"]
-mod workload_pki;
+use aidash_test_infra::{process_authority, workload_pki};
 
 fn serve(settings: &Path, managed: &Path) -> Output {
 	let certificates = workload_pki::provision();

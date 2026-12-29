@@ -5,6 +5,8 @@ mod cluster;
 mod external;
 #[path = "control/races.rs"]
 mod races;
+#[path = "control/scripts.rs"]
+mod scripts;
 #[path = "control/task_layers.rs"]
 mod task_layers;
 #[path = "control/task_pods.rs"]
@@ -191,7 +193,7 @@ impl Server {
         "cpu":2,"host_tasks":512,"processes":128,"memory_bytes":2147483648_u64,"working_bytes":4096,"temporary_bytes":4096,
         "namespace":"sandbox","preview_port":8080,"handover_port":8080,"proxy_endpoint":"http://192.0.2.20:3128","pod_image":image,"helper_image":image,
         "storage_class":"csi","proxy_namespace":"app","proxy_selector":{"app":"proxy"},"preview_namespace":"app","preview_selector":{"app":"preview"},"resolved_image_source":"imageVolume",
-        "external_agent_jobs":{"image":image,"storage_class":"csi","proxy_ip":"192.0.2.20","proxy_port":3128}});
+        "external_agent_jobs":{"image":image,"proxy_ip":"192.0.2.20","proxy_port":3128,"control_endpoint":"http://192.0.2.30:8080"}});
 		if let Some(map) = overrides.as_object() {
 			let target = cfg.as_object_mut().unwrap();
 			for (k, v) in map {
@@ -295,10 +297,15 @@ async fn server_requests_through_tcp() {
 	let root = tempfile::tempdir().unwrap();
 	journal_receipt(root.path());
 	let cluster = Cluster::default();
-	let server = Server::start(&cluster, root.path()).await;
-	// The corpus names one claim that no Pod has mounted yet.
+	// The recorded script still runs, so its answer comes only when the hold ends.
+	let brief = json!({"script_answer_seconds": 1});
+	let server = Server::start_with(&cluster, root.path(), brief).await;
+	// The corpus names one Pod-owned ephemeral claim UID (`...0015`) for both
+	// generation 1 and generation 2 in the fixture choreography.
 	let claim = wire(&response("pod_ensure"))["claim"].clone();
 	let claim = claim.as_str().unwrap();
+	let next_claim = wire(&response("pod_ensure_next_generation"))["claim"].clone();
+	let next_claim = next_claim.as_str().unwrap();
 	let release = &request("layer_release")["body"];
 	cluster.put_claim(
 		serde_json::from_value(json!({
@@ -334,8 +341,8 @@ async fn server_requests_through_tcp() {
 			path = &query;
 		}
 		match scenario {
-			// The corpus quiesces a Pod whose command and cell have ended.
-			"layer_quiesce" => {
+			// The script takes a slot of the command and the cell, which have ended.
+			"script_run" => {
 				let result = request("command_result");
 				let path = result["path"].as_str().unwrap();
 				for operation in ["command_submit", "python_cell"] {
@@ -347,12 +354,27 @@ async fn server_requests_through_tcp() {
 					assert_eq!(ended["status"], "stopped", "{operation}");
 				}
 			}
+			"script_test" => {
+				let frame = scripts::frame(1).into();
+				*cluster.example.lock().unwrap() = cluster::Example::Exit(0, frame);
+			}
 			"layer_prune" => cluster.bind(claim),
-			"layer_release" => mounted = cluster.claim(claim),
-			// The next generation names the claim the corpus released before.
+			"pod_stop" => mounted = cluster.claim(claim),
+			// Simulate a claim still awaiting CSI finalizer cleanup after pod_stop
+			// so the corpus exercises explicit layer_release confirmation.
+			"layer_release" => {
+				assert!(cluster.claim(claim).is_none());
+				let mut lingering = mounted.clone().unwrap();
+				lingering.metadata.owner_references = None;
+				cluster.put_claim(lingering);
+			}
+			// The next generation runs on its own Pod-owned ephemeral claim.
 			"pod_ensure_next_generation" => {
 				assert!(cluster.claim(claim).is_none());
-				cluster.put_claim(mounted.take().unwrap());
+				let mut next = mounted.take().unwrap();
+				next.metadata.name = Some(next_claim.to_owned());
+				next.metadata.owner_references = None;
+				cluster.put_claim(next);
 			}
 			_ => {}
 		}
@@ -403,6 +425,17 @@ async fn server_requests_through_tcp() {
 			want["status"] = json!("completed");
 			want["writer_frozen"] = json!(true);
 			want["termination_confirmed"] = json!(true);
+		}
+		if scenario == "script_run" {
+			// The corpus shows a script that has ended. This one runs until it is stopped.
+			assert_eq!(want["status"], "completed");
+			want = json!({"operation_id": want["operation_id"], "status": "running", "ok": false});
+		}
+		if scenario == "script_stop" {
+			want["image_digest"] = json!(cluster::TASK_IMAGE);
+		}
+		if scenario == "script_test" {
+			want["image_digest"] = json!(cluster::RUNNER_IMAGE);
 		}
 		// Current responses can add observations absent from the Python fixtures.
 		if let Some(fields) = want.as_object() {
@@ -818,7 +851,28 @@ async fn isolated_pods_are_charged_once_across_a_restart() {
 
 	let left = cluster.create(&first).await.unwrap();
 	let left_uid = left.metadata.uid.unwrap();
-	cluster.only_stage_started(&name);
+	// A running stage can be visible before its runtime identity is available.
+	cluster.only_stage_started(&name, None);
+	let waiting = Server::start(&cluster, root.path()).await;
+	assert!(
+		cluster
+			.pod(&name)
+			.unwrap()
+			.metadata
+			.deletion_timestamp
+			.is_none()
+	);
+	assert_eq!(waiting.call("/v3/health", None).await["verified"], false);
+	cluster.only_stage_started(&name, Some(format!("containerd://{}", "a".repeat(64))));
+	waiting.monitor();
+	timeout(Duration::from_secs(15), async {
+		while waiting.call("/v3/health", None).await["verified"] != true {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.unwrap();
+	waiting.shutdown().await;
 	assert_ne!(left_uid, first_uid);
 	let restarted = Server::start(&cluster, root.path()).await;
 	assert!(cluster.pod(&name).is_none());
@@ -1752,6 +1806,99 @@ async fn a_late_stop_reaches_the_left_process_unless_only_waiting_commands_stop(
 	}
 }
 
+/// The health answer says only that admission is closed, so the log says why (#2698).
+#[tokio::test]
+async fn the_log_names_what_a_start_up_check_found() {
+	type Fault = fn(&mut Cluster);
+	let closed = |check: &str, causes: &[&str]| {
+		let mut found = vec![
+			"Runner start-up check failed".to_owned(),
+			format!("check=\"{check}\""),
+		];
+		found.extend(causes.iter().map(|cause| cause.to_string()));
+		(false, found)
+	};
+	let probed = |source: &str| json!({"resolved_image_source": null, "image_source": source});
+	let cases: [(Fault, Value, (bool, Vec<String>)); 6] = [
+		(
+			|cluster| cluster.incompatible_peer = Some("aidash-node-guard"),
+			json!({}),
+			closed(
+				"prove_admission",
+				&["incompatible node guard", "99.0.0", "space-stream"],
+			),
+		),
+		(
+			|cluster| cluster.incompatible_peer = Some("aidash-sandbox-tools"),
+			json!({}),
+			closed(
+				"prove_admission",
+				&["incompatible sandbox image", "99.0.0", "browser"],
+			),
+		),
+		(
+			|cluster| cluster.fail_probe.store(true, Ordering::SeqCst),
+			json!({}),
+			closed("prove_admission", &["isolation evidence mismatch"]),
+		),
+		(
+			|cluster| cluster.lose_guard.store(true, Ordering::SeqCst),
+			json!({}),
+			closed(
+				"prove_admission",
+				&[
+					"sandbox stop unconfirmed",
+					"after: no ready node guard on node test",
+				],
+			),
+		),
+		(
+			|cluster| cluster.fail_image_probe.store(true, Ordering::SeqCst),
+			probed("imageVolume"),
+			closed(
+				"resolve_image_source",
+				&["Kubernetes ImageVolume probe failed: the probe Pod is Failed"],
+			),
+		),
+		(
+			|cluster| cluster.fail_image_probe.store(true, Ordering::SeqCst),
+			probed("auto"),
+			(
+				true,
+				vec![
+					"using the node cache".into(),
+					"the probe Pod is Failed".into(),
+				],
+			),
+		),
+	];
+	for (fault, overrides, (verified, found)) in cases {
+		let logs = Logs::default();
+		let captured = logs.clone();
+		let _subscriber = tracing::subscriber::set_default(
+			tracing_subscriber::fmt()
+				.with_ansi(false)
+				.with_writer(move || captured.clone())
+				.finish(),
+		);
+		let root = tempfile::tempdir().unwrap();
+		let mut cluster = Cluster::default();
+		fault(&mut cluster);
+		let server = Server::start_with(&cluster, root.path(), overrides).await;
+		assert_eq!(
+			server.call("/v3/health", None).await["verified"],
+			verified,
+			"{found:?}"
+		);
+		let log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+		assert!(
+			log.lines()
+				.any(|line| found.iter().all(|part| line.contains(part.as_str()))),
+			"no line with {found:?}:\n{log}"
+		);
+	}
+}
+
 #[tokio::test]
 async fn incompatible_live_peer_refuses_new_work() {
 	for peer in ["aidash-sandbox-tools", "aidash-node-guard"] {
@@ -2636,13 +2783,14 @@ async fn task_pod_observations_reports_snapshot_generations_and_pod_gone() {
 		assert!(relisted["base"][key].is_null(), "{key}");
 	}
 
-	// The end of the Pod is an event that names its UID and generations.
+	// The end of the Pod is an event that names its UID and generations, and
+	// Kubernetes garbage-collects its Pod-owned ephemeral claim (ADR 0278).
 	cluster.evict(pod_name);
 	let third = restarted
 		.call(&since(&second["boot"], &second["next"]), None)
 		.await;
 	assert_eq!(third["snapshot"]["pods"], json!([]));
-	assert_eq!(third["snapshot"]["volumes"][0]["claim_uid"], claim_uid);
+	assert_eq!(third["snapshot"]["volumes"], json!([]));
 	let events = third["observations"].as_array().unwrap();
 	assert_eq!(events.len(), 1, "{events:?}");
 	assert_eq!(events[0]["kind"], "pod_gone");

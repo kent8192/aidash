@@ -94,7 +94,11 @@ fn journal_target(input: &Value) -> Result<Option<uuid::Uuid>> {
 		.transpose()
 }
 
-async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
+async fn journal_read(
+	outside: &mut crate::OutsideTx,
+	ctx: &ToolContext<'_>,
+	input: &Value,
+) -> Result<Value> {
 	let range = journal_range(input, true)?;
 	let offset = input
 		.get("offset")
@@ -118,7 +122,7 @@ async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 		));
 	}
 	let target = journal_target(input)?;
-	let lines = ctx.operations.journal(target, range).await?;
+	let lines = ctx.operations.journal(outside, target, range).await?;
 	let content = aidash_domain::context::journal_export::to_jsonl(&lines);
 	let total = content.chars().count();
 	let start = usize::try_from(offset).unwrap_or(usize::MAX).min(total);
@@ -129,7 +133,11 @@ async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 	)
 }
 
-async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
+async fn journal_search(
+	outside: &mut crate::OutsideTx,
+	ctx: &ToolContext<'_>,
+	input: &Value,
+) -> Result<Value> {
 	let query = required(input, "query")?;
 	if query.is_empty() {
 		return Err(Error::ToolRefused(
@@ -156,7 +164,7 @@ async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 	let target = journal_target(input)?;
 	let lines = ctx
 		.operations
-		.journal(target, journal_range(input, false)?)
+		.journal(outside, target, journal_range(input, false)?)
 		.await?;
 	let mut results = Vec::new();
 	let mut seen = 0usize;
@@ -241,6 +249,7 @@ fn tenant_secret_call(config: &ToolConfig, run: &Run, endpoint: &str) -> Result<
 }
 /// Missing connections allow the named secret or unauthenticated MCP path. Outages do not.
 async fn connection_for(
+	outside: &mut crate::OutsideTx,
 	operations: &dyn ToolOperations,
 	endpoint: &str,
 	call: SecretCall,
@@ -249,7 +258,7 @@ async fn connection_for(
 	let Ok(resource) = aidash_domain::oauth_connections::canonical_resource(endpoint) else {
 		return Ok(None);
 	};
-	match operations.connection(&resource, call, key).await {
+	match operations.connection(outside, &resource, call, key).await {
 		Ok(secret) => Ok(Some(secret)),
 		Err(Error::Invalid(code))
 			if code == aidash_domain::oauth_connections::CONNECTION_REQUIRED =>
@@ -292,11 +301,12 @@ impl Plugin {
 		self.contract().replay_safe()
 	}
 
-	/// A tool that leaves Aidash is read by what its transport knows; `echo` and a
+	/// A tool that leaves Aidash, or runs an author's program, is read by what its
+	/// transport knows; `echo` and a
 	/// delegation answer in Aidash's own fixed shape.
 	pub fn agent_result(&self, receipt: Value) -> aidash_domain::agent_result::AgentResult {
 		match &self.config {
-			ToolConfig::Http { .. } | ToolConfig::Mcp { .. } => {
+			ToolConfig::Http { .. } | ToolConfig::Mcp { .. } | ToolConfig::Script { .. } => {
 				aidash_domain::agent_result::AgentResult::from_transport(receipt)
 			}
 			ToolConfig::Native { operation, .. } if operation == "http_get" => {
@@ -419,7 +429,7 @@ impl Plugin {
 						kind,
 						secret_name: secret,
 					};
-					if let Some(result) = ctx.operations.connection_call(&call).await? {
+					if let Some(result) = ctx.operations.connection_call(outside, &call).await? {
 						return Ok(result);
 					}
 				}
@@ -435,6 +445,7 @@ impl Plugin {
 					Some(
 						ctx.operations
 							.connection(
+								outside,
 								&aidash_domain::oauth_connections::canonical_resource(resource)?,
 								call,
 								key,
@@ -451,7 +462,7 @@ impl Plugin {
 					)
 				} else if matches!(self.config, ToolConfig::Mcp { .. }) || preinstalled {
 					let call = tenant_secret_call(&self.config, ctx.run, endpoint)?;
-					connection_for(ctx.operations, endpoint, call, key).await?
+					connection_for(outside, ctx.operations, endpoint, call, key).await?
 				} else {
 					None
 				};
@@ -464,12 +475,26 @@ impl Plugin {
 						let call = tenant_secret_call(&self.config, ctx.run, endpoint)?;
 						if preinstalled {
 							ctx.operations
-								.preinstalled_secret(name, endpoint, *secret_owner, call, key)
+								.preinstalled_secret(
+									outside,
+									name,
+									endpoint,
+									*secret_owner,
+									call,
+									key,
+								)
 								.await?
 						} else {
 							match ctx
 								.operations
-								.tenant_secret_for(name, endpoint, *secret_owner, call, key)
+								.tenant_secret_for(
+									outside,
+									name,
+									endpoint,
+									*secret_owner,
+									call,
+									key,
+								)
 								.await
 							{
 								Ok(secret) => Some(secret),
@@ -514,12 +539,13 @@ impl Plugin {
 				input.parent_id.get_or_insert(ctx.run.task_id);
 				let task = ctx
 					.operations
-					.create_task(&format!("{key}:task"), &input)
+					.create_task(outside, &format!("{key}:task"), &input)
 					.await?;
 				let delegation_key = format!("{key}:delegate");
 				let delegated = ctx
 					.operations
 					.delegate_with_key(
+						outside,
 						&delegation_key,
 						task.id,
 						node_id,
@@ -534,6 +560,11 @@ impl Plugin {
 						words,
 					}
 				})
+			}
+			ToolConfig::Script { .. } => {
+				ctx.operations
+					.script_tool(outside, key, &EntityRef::from(&self.entry), input)
+					.await
 			}
 		}
 	}
@@ -624,6 +655,7 @@ impl Builtin {
 	/// See `ExecutionTool::recorded`. The input is prepared as `invoke` prepares it.
 	pub async fn recorded(
 		&self,
+		outside: &mut crate::OutsideTx,
 		ctx: &ToolContext<'_>,
 		mut input: Value,
 		key: &str,
@@ -633,7 +665,9 @@ impl Builtin {
 		}
 		let schema = conductor::invocation_schema(self, ctx.run);
 		arguments::omit_optional_placeholders(schema, &mut input);
-		ctx.operations.conducted(self.name, input, key).await
+		ctx.operations
+			.conducted(outside, self.name, input, key)
+			.await
 	}
 
 	pub async fn invoke(
@@ -677,6 +711,12 @@ impl Builtin {
 		{
 			return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 		}
+		conductor::check_admission(self.name, &input, ctx.run.context.is_independent_reading())?;
+		if self.name == "queue_delivery_ask" && ctx.operations.is_remote_receiver() {
+			return Err(Error::ToolRefused(
+				CallRefusal::CrossNodeUnsupported.refused(),
+			));
+		}
 		if self.name == "work_return"
 			&& let Some(message) = arguments::work_return_address_error(&input)
 		{
@@ -718,8 +758,8 @@ impl Builtin {
 					)
 					.await
 			}
-			"journal_read" => journal_read(ctx, &input).await,
-			"journal_search" => journal_search(ctx, &input).await,
+			"journal_read" => journal_read(outside, ctx, &input).await,
+			"journal_search" => journal_search(outside, ctx, &input).await,
 			"subnode_task"
 			| "subnode_add_member"
 			| "subnode_remove_member"
@@ -772,7 +812,7 @@ impl Builtin {
 					},
 					_ => unreachable!(),
 				};
-				ctx.operations.subnode_command(key, &command).await
+				ctx.operations.subnode_command(outside, key, &command).await
 			}
 			"subnode_create" => {
 				let leader = agent_reference(required(&input, "leader")?)?;
@@ -801,39 +841,8 @@ impl Builtin {
 					allowance,
 					title: input["title"].as_str().map(str::to_owned),
 				};
-				let subnode = ctx.operations.subnode_create(key, &create).await?;
+				let subnode = ctx.operations.subnode_create(outside, key, &create).await?;
 				Ok(json!({"subnode_id":subnode.id.0,"thread_id":subnode.thread_id}))
-			}
-			"skill_read" => {
-				let reference: EntityRef = serde_json::from_value(input["skill"].clone())
-					.map_err(|error| Error::Invalid(error.to_string()))?;
-				let path = required(&input, "path")?;
-				if !ctx
-					.operations
-					.registered_skills()
-					.await?
-					.contains(&reference)
-				{
-					return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
-				}
-				let file = ctx
-					.operations
-					.skill_files(&reference)
-					.await?
-					.into_iter()
-					.find(|file| file.path == path)
-					.ok_or_else(|| {
-						Error::ToolRefused(KnowledgeRefusal::SkillFileUnavailable.boxed())
-					})?;
-				let offset = input["offset"].as_u64().unwrap_or(0) as usize;
-				let max_chars = input["max_chars"].as_u64().unwrap_or(8000).min(16000) as usize;
-				let total = file.content.chars().count();
-				let start = offset.min(total);
-				let text: String = file.content.chars().skip(start).take(max_chars).collect();
-				let end = start + text.chars().count();
-				Ok(
-					json!({"path":path,"text":text,"encoding":file.encoding.as_deref().unwrap_or("utf8"),"offset":start,"total_chars":total,"next_offset":if end < total { Some(end) } else { None }}),
-				)
 			}
 			"agent_discover" => {
 				let mut input = input;
@@ -858,7 +867,9 @@ impl Builtin {
 				] {
 					*filter = filter.take().filter(|value| !value.trim().is_empty());
 				}
-				ctx.operations.discover(&search, target.as_ref()).await
+				ctx.operations
+					.discover(outside, &search, target.as_ref())
+					.await
 			}
 			"task_create" => {
 				let assignee = input.get("assignee").cloned();
@@ -903,9 +914,10 @@ impl Builtin {
 				if task.parent_id.is_none() {
 					task.parent_id = Some(ctx.run.task_id);
 				}
-				let created = ctx.operations.create_task(key, &task).await?;
+				let created = ctx.operations.create_task(outside, key, &task).await?;
 				if let (Some(assignee), Some(binding)) = (assignee, delegate) {
-					let delegated = async { let agent: EntityRef = serde_json::from_value(assignee["agent"].clone())?; let mut arguments = json!({"task_id":created.id,"node_id":required(&assignee,"node_id")?,"agent":agent}); crate::registry::bindings::execution::validate_bound_input( binding, &arguments, )?; binding.narrow.apply(&mut arguments)?; let descriptor: aidash_domain::tool::providers::ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?; let mut contract = descriptor.declared_contract(binding.identity.clone())?; contract.behavior.concurrency = contract .behavior .concurrency .narrowed(binding.narrow.concurrency); let call = aidash_domain::provider::ToolCall { id: format!("{key}:delegate"), name: binding .alias .clone() .ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?, arguments, }; ctx.operations .authorize_delegation(&call, &contract) .await?; let delegation = ctx .operations .delegate_with_key( &format!("{key}:delegate"), created.id, required(&assignee, "node_id")?, &agent, task.task_model.as_ref(), ) .await?; Ok::<Value, Error>(delegation) } .await;
+					let delegated = async { let agent: EntityRef = serde_json::from_value(assignee["agent"].clone())?; let mut arguments = json!({"task_id":created.id,"node_id":required(&assignee,"node_id")?,"agent":agent}); crate::registry::bindings::execution::validate_bound_input( binding, &arguments, )?; binding.narrow.apply(&mut arguments)?; let descriptor: aidash_domain::tool::providers::ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?; let mut contract = descriptor.declared_contract(binding.identity.clone())?; contract.behavior.concurrency = contract .behavior .concurrency .narrowed(binding.narrow.concurrency); let call = aidash_domain::provider::ToolCall { id: format!("{key}:delegate"), name: binding .alias .clone() .ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?, arguments, }; ctx.operations .authorize_delegation(outside,&call, &contract) .await?; let delegation = ctx .operations .delegate_with_key(
+							outside, &format!("{key}:delegate"), created.id, required(&assignee, "node_id")?, &agent, task.task_model.as_ref(), ) .await?; Ok::<Value, Error>(delegation) } .await;
 					return after_kept_step(
 						after_remote_effect(
 							created.id,
@@ -927,6 +939,7 @@ impl Builtin {
 				Ok(json!(
 					ctx.operations
 						.assign(
+							outside,
 							id,
 							required(&input, "policy_id")?,
 							required(&input, "reason")?,
@@ -959,7 +972,9 @@ impl Builtin {
 				if input.get("node_id").is_none() && input.get("agent").is_none() {
 					let goal =
 						goal.ok_or_else(|| Error::ToolRefused(CallRefusal::GoalMissing.refused()))?;
-					ctx.operations.set_child_goal(key, id, goal).await?;
+					ctx.operations
+						.set_child_goal(outside, key, id, goal)
+						.await?;
 					return Ok(json!({"task_id": id, "goal": goal}));
 				}
 				let node = required(&input, "node_id")?;
@@ -979,11 +994,13 @@ impl Builtin {
 						None
 					};
 				if let Some(goal) = goal {
-					ctx.operations.set_child_goal(key, id, goal).await?;
+					ctx.operations
+						.set_child_goal(outside, key, id, goal)
+						.await?;
 				}
 				let delegated = ctx
 					.operations
-					.delegate_with_key(key, id, node, &agent, selection.as_ref())
+					.delegate_with_key(outside, key, id, node, &agent, selection.as_ref())
 					.await;
 				let delegated = after_remote_effect(id, delegated);
 				match goal {
@@ -1047,6 +1064,7 @@ impl Builtin {
 			"thread_observe" => {
 				ctx.operations
 					.observation(
+						outside,
 						input["offset"].as_u64().unwrap_or(0) as usize,
 						input["limit"]
 							.as_u64()
@@ -1065,7 +1083,7 @@ impl Builtin {
 				if kind == "attachment" {
 					return ctx
 						.operations
-						.attachment(id, input["representation"] == "model_input")
+						.attachment(outside, id, input["representation"] == "model_input")
 						.await;
 				}
 				if input.get("representation").is_some() {
@@ -1077,11 +1095,11 @@ impl Builtin {
 				let maximum = input["max_chars"].as_u64().unwrap_or(8000) as usize;
 				if let Some(thread) = thread_read_subnode(ctx.run.thread_id, &input)? {
 					ctx.operations
-						.read_subnode_record_chunk(thread, kind, id, offset, maximum)
+						.read_subnode_record_chunk(outside, thread, kind, id, offset, maximum)
 						.await
 				} else {
 					ctx.operations
-						.read_record_chunk(kind, id, offset, maximum)
+						.read_record_chunk(outside, kind, id, offset, maximum)
 						.await
 				}
 			}
@@ -1136,7 +1154,7 @@ impl Builtin {
 				use aidash_domain::memory::lookup::{Lookup, Output};
 				let (request, ere) = Lookup::parse(op, input)
 					.map_err(|error| Error::Invalid(format!("invalid arguments: {error}")))?;
-				match ctx.operations.memory_lookup(request, ere).await {
+				match ctx.operations.memory_lookup(outside, request, ere).await {
 					Ok(data) => Ok(serde_json::to_value(Output { data })?),
 					// A typed refusal names what the Agent can correct. Any other error
 					// is told without its content, so a missing document and a hidden
@@ -1161,10 +1179,10 @@ impl Builtin {
 				let edit: aidash_domain::memory::edit::Amend =
 					parse_memory_arguments(&self.schema, &input)?;
 				edit.validate()?;
-				ctx.operations.memory_amend(key, &edit).await
+				ctx.operations.memory_amend(outside, key, &edit).await
 			}
 			"connection_request" => {
-				if !ctx.operations.connection_person().await? {
+				if !ctx.operations.connection_person(outside).await? {
 					return Err(Error::Invalid(
 						"connection_request requires a person at the Run's chain root".into(),
 					));
@@ -1180,6 +1198,7 @@ impl Builtin {
 				let request = ctx
 					.operations
 					.human_request(
+						outside,
 						aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND,
 						&prompt,
 						key,
@@ -1204,7 +1223,7 @@ impl Builtin {
 				form.validate()?;
 				let request = ctx
 					.operations
-					.human_request(KIND, &serde_json::to_string(&form)?, key)
+					.human_request(outside, KIND, &serde_json::to_string(&form)?, key)
 					.await?;
 				Ok(json!({"human_request_id":request.id}))
 			}
@@ -1225,24 +1244,31 @@ impl Builtin {
 							CallRefusal::ParticipantOrUncertainCall.refused(),
 						));
 					}
-					ctx.operations.ask_lost_call(call, prompt, key).await?
+					ctx.operations
+						.ask_lost_call(outside, call, prompt, key)
+						.await?
 				} else if let Some(participant) = participant {
 					ctx.operations
-						.ask_participant(participant, kind, prompt, key)
+						.ask_participant(outside, participant, kind, prompt, key)
 						.await?
 				} else {
-					ctx.operations.human_request(kind, prompt, key).await?
+					ctx.operations
+						.human_request(outside, kind, prompt, key)
+						.await?
 				};
 				Ok(json!({"human_request_id":request.id}))
 			}
 			"capability_search"
 			| "capability_describe"
 			| "capability_load"
-			| "skill_asset_read" => exposure::invoke(self.name, ctx, input).await,
+			| "capability_unload"
+			| "skill_asset_read" => exposure::invoke(outside, self.name, ctx, input).await,
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify"
 			| "event_emit" | "event_cancel" => ctx.operations.duty(outside, key, self.name, input).await,
 			"collection_create" | "collection_rule_set" | "record_query" | "record_write" => {
-				ctx.operations.collection(key, self.name, input).await
+				ctx.operations
+					.collection(outside, key, self.name, input)
+					.await
 			}
 			op if aidash_domain::tool::conductor::tools_for(&ctx.run.agent_version)
 				.contains(&op)
@@ -1255,9 +1281,11 @@ impl Builtin {
 				ctx.operations.conduct(outside, op, input, key).await
 			}
 			op if aidash_domain::tool::configurator::TOOLS.contains(&op) => {
-				ctx.operations.configure(op, input).await
+				ctx.operations.configure(outside, op, input).await
 			}
-			"node_create" | "node_delete" => ctx.operations.node(key, self.name, input).await,
+			"node_create" | "node_delete" => {
+				ctx.operations.node(outside, key, self.name, input).await
+			}
 			_ => Err(Error::ToolRefused(CallRefusal::UnknownTool.refused())),
 		}
 	}
@@ -1376,13 +1404,6 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 				.expect("declared builtin"),
 			description: "Create a Run-scoped Subnode with approved members and a narrower allowance. Name built-in tools by operation and other tools as registry_deployment/tools/id@version.",
 			schema: json!({"type":"object","required":["leader","members","allowance"],"properties":{"leader":string,"members":{"type":"array","minItems":1,"items":string},"allowance":{"type":"object","required":["tools","secrets"],"properties":{"tools":{"type":"array","items":string},"secrets":{"type":"array","items":string}},"additionalProperties":false},"title":string},"additionalProperties":false}),
-		},
-		Builtin {
-			name: "skill_read",
-			contract: aidash_domain::tool::builtin_contract("skill_read")
-				.expect("declared builtin"),
-			description: "Read a file bundled with one of this agent's registered Skills. Use the exact Skill id/version and relative path listed in the Skill instructions; continue from next_offset when present. Binary files are returned as base64 text with an encoding field. The returned chunk is capped to fit the active request budget; if deferred is true, continue on a later turn.",
-			schema: json!({"type":"object","required":["skill","path"],"properties":{"skill":entity_ref,"path":string,"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":0,"maximum":16000}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "agent_discover",
@@ -1641,29 +1662,29 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "capability_search",
 			contract: aidash_domain::tool::builtin_contract("capability_search")
 				.expect("declared builtin"),
-			description: "Search this agent's Discoverable capabilities (tools and Skills) by keywords; an empty query lists all. Results give each alias, kind, summary, digest and whether it is loaded. Continue with next_cursor when truncated.",
+			description: "Search this agent's Discoverable capabilities (tools and Skills) by keywords; an empty query lists all. Results give each alias, kind, summary and whether it is loaded. Continue with next_cursor when truncated.",
 			schema: json!({"type":"object","properties":{"query":string,"cursor":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "capability_describe",
 			contract: aidash_domain::tool::builtin_contract("capability_describe")
 				.expect("declared builtin"),
-			description: "Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and its measured byte size.",
+			description: "Describe one Discoverable capability by alias: its exact identity, the full tool definition or Skill file inventory, and its measured byte size.",
 			schema: json!({"type":"object","required":["alias"],"properties":{"alias":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "capability_load",
 			contract: aidash_domain::tool::builtin_contract("capability_load")
 				.expect("declared builtin"),
-			description: "Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request.",
-			schema: json!({"type":"object","required":["alias","digest"],"properties":{"alias":string,"digest":string},"additionalProperties":false}),
+			description: "Load a Discoverable capability by alias. A loaded tool can be called and loaded Skill instructions appear from the next request.",
+			schema: json!({"type":"object","required":["alias"],"properties":{"alias":string,"digest":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "skill_asset_read",
 			contract: aidash_domain::tool::builtin_contract("skill_asset_read")
 				.expect("declared builtin"),
-			description: "Read a file packaged with a Skill by its capability alias, digest and relative path. Continue from next_offset when present. Binary files return metadata only.",
-			schema: json!({"type":"object","required":["alias","digest","path"],"properties":{"alias":string,"digest":string,"path":string,"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":1}},"additionalProperties":false}),
+			description: "Read a file packaged with a Skill by its capability alias and relative path. Continue from next_offset when present. Binary files return metadata only.",
+			schema: json!({"type":"object","required":["alias","path"],"properties":{"alias":string,"digest":string,"path":string,"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":1}},"additionalProperties":false}),
 		},
 	];
 	entries

@@ -511,7 +511,7 @@ fn agent_bindings_decodes_pre_0138_snapshot_with_retired_exposure_budgets() {
 	});
 	let bindings = agent_bindings(&snapshot).expect("stored pre-0138 snapshot must decode");
 	assert_eq!(
-		bindings.exposure_policy(),
+		bindings.exposure_policy().unwrap(),
 		aidash_domain::exposure::ExposurePolicy::Deferred
 	);
 }

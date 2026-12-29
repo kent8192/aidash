@@ -29,6 +29,7 @@ pub trait Tool: Send + Sync {
 	/// See `ExecutionTool::recorded`.
 	async fn recorded(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_context: &ToolContext,
 		_input: Value,
 		_key: &str,
@@ -80,7 +81,7 @@ impl ToolTransport for AdmittedTransport<'_> {
 				.await;
 		}
 		let scope = crate::database::task_scope::CapturedTaskScope::capture();
-		let lease = self.authority.share_lease().await;
+		let lease = self.authority.lend().await;
 		let mut context = ChildContext::new().under_lease(&lease);
 		context.expected_visibility_epoch = crate::database::visibility::inherited();
 		if let Some(supervisor) = task_group::current_drain_supervisor() {
@@ -194,10 +195,17 @@ impl Tool for Builtin {
 	fn replay_safe(&self) -> bool {
 		self.0.replay_safe()
 	}
-	async fn recorded(&self, ctx: &ToolContext, input: Value, key: &str) -> Result<CallRecord> {
+	async fn recorded(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		ctx: &ToolContext,
+		input: Value,
+		key: &str,
+	) -> Result<CallRecord> {
 		let operations = crate::apps::execution::repositories::tools::Operations(ctx.clone());
 		self.0
 			.recorded(
+				outside,
 				&aidash_application::tools::ToolContext {
 					operations: &operations,
 					run: &ctx.run,

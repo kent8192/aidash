@@ -75,7 +75,7 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		| "subnode_dissolve"
 		| "subnode_message" => "core.subnodes@1",
 		"task_create" | "task_delegate" | "agent_discover" | "task_assign" => "core.tasks@1",
-		"skill_list" | "skill_load" | "skill_read" | "skill_asset_read" => "core.skills@1",
+		"skill_asset_read" => "core.skills@1",
 		"capability_search" | "capability_describe" | "capability_load" => "core.exposure@1",
 		"file_search" | "file_read" | "apply_patch" | "attachment_copy" => "core.files@1",
 		"deliverable_note" => "core.deliverables@1",
@@ -104,6 +104,7 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		"collection_create" | "collection_rule_set" | "record_query" | "record_write" => {
 			"core.collections@1"
 		}
+		op if crate::apps::APP_TOOLS.contains(&op) => "core.apps@1",
 		op if super::conductor::TOOLS.contains(&op)
 			|| super::conductor::LEGACY_TOOLS.contains(&op)
 			|| super::conductor::TASK_PLAN_TOOLS.contains(&op)
@@ -408,6 +409,11 @@ impl ToolDescriptor {
 						&& self.provider == "integration.agent@1"
 						&& self.operation == "invoke"
 				}
+				ToolConfig::Script { .. } => {
+					self.tier == ToolTier::Integration
+						&& self.provider == "integration.script@1"
+						&& self.operation == "invoke"
+				}
 				ToolConfig::Native { .. } => false,
 			};
 			if !compatible {
@@ -462,7 +468,7 @@ pub fn validate_restrictions(operation: &str, narrow: &Narrowing) -> Result<()> 
 			],
 			&[],
 		),
-		"skill_read" => (false, &["skill_id", "path"], &["max_chars"]),
+
 		_ => (false, &[], &[]),
 	};
 	if narrow.provider_tool.is_some()

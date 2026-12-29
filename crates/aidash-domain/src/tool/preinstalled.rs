@@ -223,7 +223,6 @@ mod tests {
 			assert_eq!(contract.behavior.effect, expected);
 			assert!(!contract.behavior.tenant_tool_call());
 			assert!(!contract.behavior.connection_request);
-			assert!(ExposurePolicy::Legacy.admit_tool(&descriptor).is_err());
 			assert!(ExposurePolicy::Deferred.admit_tool(&descriptor).is_ok());
 			assert_eq!(
 				conductor::permits_tool(conductor::ID, conductor::VERSION, &descriptor, &contract),

@@ -73,7 +73,10 @@ impl Scope<'_> {
 		let sender =
 			crate::apps::execution::models::RunInput::read_run(&mut **self.access.tx, asking)
 				.await?;
-		let limit = self.runtime.run_message_limit(&sender).await?;
+		let limit = self
+			.runtime
+			.message_limit_in(&mut **self.access.tx, &sender)
+			.await?;
 		let key = format!(
 			"{}{grant}:{}",
 			aidash_domain::run_input::NODE_QUESTION_PREFIX,
@@ -293,31 +296,6 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 			};
 			let store = &self.runtime.store;
 			let (value, output_id) = match effect {
-				Effect::Connection {
-					owner: person,
-					call,
-					list,
-				} => {
-					let grant = self
-						.access
-						.read_grant
-						.ok_or(crate::Error::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::NotGranted,
-						))?;
-					let value = super::connections::execute(
-						store,
-						self.bindings.ok_or(crate::Error::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::NotGranted,
-						))?,
-						grant,
-						admission,
-						person,
-						call,
-						list,
-					)
-					.await?;
-					(value, None)
-				}
 				Effect::HumanRequest { kind, prompt } => {
 					let grant = self
 						.access
@@ -487,7 +465,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 				Effect::ChildGoal { child, goal } => {
 					use crate::apps::workspaces::repositories::goals;
 					let task = goals::locked_task(&mut **self.access.tx, child).await?;
-					goals::change(
+					crate::apps::identity::services::goal_edits::change(
 						&mut **self.access.tx,
 						&task,
 						owner,
@@ -523,6 +501,67 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						.ok_or(crate::Error::ForbiddenBecause(
 							aidash_domain::ForbiddenReason::NotGranted,
 						))?;
+					// Enforce Completion Review policy authoritatively at Home for
+					// remote Root Tasks so a remote Node cannot bypass `your_turn`
+					// or publish before an authenticated human approval (ADR 0271).
+					if !completion.failed()
+						&& completion.outcome != Some(aidash_domain::goal::TaskOutcome::CouldNot)
+						&& task.parent_id.is_none()
+					{
+						use reinhardt::db::orm::Model;
+						let is_queue_item =
+							crate::apps::execution::repositories::work_queue_signals::queue_item_root(
+								self.access.tx.native_mut(),
+								task.id,
+							)
+							.await? == Some(task.id);
+						if !is_queue_item {
+							let thread = crate::apps::workspaces::models::Thread::objects()
+								.filter(
+									crate::apps::workspaces::models::Thread::field_id()
+										.eq(task.thread_id),
+								)
+								.all_with_executor(self.access.tx.as_mut())
+								.await
+								.map_err(reinhardt::core::exception::Error::from)?
+								.pop();
+							if let Some(thread) = thread {
+								let space = crate::apps::workspaces::repositories::scratch::read(
+									self.access.tx.as_mut(),
+									&thread.tenant,
+									thread.scratch_space_id,
+								)
+								.await?;
+								let review_required = thread
+									.completion_review
+									.unwrap_or(space.is_some_and(|s| s.settings.completion_review));
+								if review_required {
+									let existing =
+										crate::apps::execution::models::CompletionReviewRecord::objects()
+											.filter(
+												crate::apps::execution::models::CompletionReviewRecord::field_run_id()
+													.eq(admission),
+											)
+											.filter(
+												crate::apps::execution::models::CompletionReviewRecord::field_completion_key()
+													.eq(key.to_owned()),
+											)
+											.all_with_executor(self.access.tx.as_mut())
+											.await
+											.map_err(reinhardt::core::exception::Error::from)?
+											.pop();
+									let approved =
+										existing.as_ref().is_some_and(|r| r.status == "approved");
+									if !approved {
+										return Err(crate::Error::Conflict(
+											"Completion Review required at Home before completing remote Root Task"
+												.into(),
+										));
+									}
+								}
+							}
+						}
+					}
 					self.close_run_questions(task.id, grant, admission).await?;
 					let (_, message) = store
 						.complete_remote_in(

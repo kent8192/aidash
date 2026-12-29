@@ -10,7 +10,7 @@ use crate::{
 };
 use aidash_domain::ForbiddenReason;
 use aidash_domain::capabilities::operations::{
-	lost_area_state,
+	OperationEvent, OperationState, lost_area_state,
 	reconciliation::{Limits, Snapshot},
 };
 use serde_json::json;
@@ -22,7 +22,7 @@ pub async fn drive(
 	runner: &dyn RunnerTransport,
 	id: Uuid,
 ) -> Result<()> {
-	let snapshot = repository.snapshot(id).await?;
+	let snapshot = repository.snapshot(outside, id).await?;
 	let outcome = if snapshot.kind == aidash_domain::external_agent::TOOL {
 		Box::pin(crate::external_agent::reconcile(
 			outside, repository, runner, &snapshot, id,
@@ -39,26 +39,7 @@ pub async fn drive(
 	}
 }
 
-pub(crate) fn state_matches(
-	current: &Snapshot,
-	expected: &Snapshot,
-	current_cancelling: bool,
-	expected_cancelling: bool,
-) -> bool {
-	current.active()
-		&& current_cancelling == expected_cancelling
-		&& current.id == expected.id
-		&& current.area_id == expected.area_id
-		&& current.run_id == expected.run_id
-		&& current.digest == expected.digest
-		&& current.policy_revision == expected.policy_revision
-		&& current.state == expected.state
-		&& current.generation == expected.generation
-		&& current.revision == expected.revision
-		&& current.epoch == expected.epoch
-		&& current.runner_instance == expected.runner_instance
-		&& current.result == expected.result
-}
+pub(crate) use aidash_domain::capabilities::operations::reconciliation::state_matches;
 
 async fn validate_and_authorize(
 	scope: &mut dyn OperationReconciliationScope,
@@ -100,8 +81,8 @@ async fn reconcile(
 				return Ok(None);
 			};
 			let mut operation = loaded.operation;
-			if cancelling && operation.state == "prepared" {
-				operation.state = "cancelled".into();
+			if cancelling && operation.state == OperationState::Prepared {
+				operation.state = operation.state.next(OperationEvent::Cancel)?.state;
 				operation.result =
 					json!({"termination_confirmed":true,"effects_may_have_occurred":false});
 				scope.set_area("active").await?;
@@ -144,7 +125,9 @@ async fn reconcile(
 				return Ok(());
 			}
 			if operation.runner_changed(instance, cancelling) {
-				operation.state = "uncertain".into();
+				operation.state = operation
+					.state
+					.observed(OperationState::Uncertain, cancelling)?;
 				operation.result = json!({"error":"runner journal identity changed"});
 				scope
 					.set_area(lost_area_state(&operation.kind, true))
@@ -153,14 +136,18 @@ async fn reconcile(
 			}
 			// Pod commands and external jobs have their own admission paths. A
 			// remaining generic row cannot be submitted or restarted.
-			if operation.state == "prepared" {
-				operation.state = "failed".into();
+			if operation.state == OperationState::Prepared {
+				operation.state = operation
+					.state
+					.observed(OperationState::Failed, cancelling)?;
 				operation.result = json!({"error":{"code":"EXECUTION_PATH_REMOVED"},"termination_confirmed":true,"effects_may_have_occurred":false,"runner_acknowledged":true});
 				scope.set_area("active").await?;
 				return scope.persist(&operation).await;
 			}
 			// Without a stop receipt we cannot release a previously dispatched writer.
-			operation.state = "uncertain".into();
+			operation.state = operation
+				.state
+				.observed(OperationState::Uncertain, cancelling)?;
 			operation.result =
 				json!({"error":{"code":"EXECUTION_PATH_REMOVED"},"termination_confirmed":false});
 			scope

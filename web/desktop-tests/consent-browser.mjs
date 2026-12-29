@@ -1,4 +1,5 @@
 /* global document, window */
+import { chromiumOptions } from "../playwright-browser.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
@@ -25,7 +26,7 @@ try {
       server.listen(0, "127.0.0.1", resolve);
     });
   }
-  browser = await chromium.launch();
+  browser = await chromium.launch(chromiumOptions);
   const context = await browser.newContext();
   await context.addCookies([
     { name: "aidash-session", value: "desktop-browser-fixture", url: origin },

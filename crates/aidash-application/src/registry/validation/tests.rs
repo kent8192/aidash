@@ -61,16 +61,22 @@ fn deferred() -> Option<Value> {
 }
 
 #[rstest]
-fn deferred_registration_saves_headroom_by_leaving_deferred_skills_unloaded() {
-	let legacy = validation()
-		.bound_prompt_headroom(&snapshot(None, 10, 20_000, 200_000), &Value::Null)
-		.unwrap();
+fn deferred_registration_rejects_omitted_exposure_and_counts_unloaded_skills_out() {
+	let mut legacy = snapshot(None, 10, 20_000, 200_000);
+	crate::test_support::omit_exposure(&mut legacy);
+	let retired = validation()
+		.bound_prompt_headroom(&legacy, &Value::Null)
+		.unwrap_err();
+	assert!(matches!(retired, Error::ExposureRetired(_)), "{retired}");
 	let headroom = validation()
+		.bound_prompt_headroom(&snapshot(deferred(), 10, 20_000, 200_000), &Value::Null)
+		.unwrap();
+	let eager = validation()
 		.bound_prompt_headroom(&snapshot(deferred(), 10, 20_000, 200_000), &Value::Null)
 		.unwrap();
 	// Deferred registration counts only Mandatory, Eager, and the initial index,
 	// leaving the unloaded 20 KB Skill out of initial prompt headroom (ADR 0272).
-	assert!(headroom > legacy + 15_000, "{headroom} vs {legacy}");
+	assert_eq!(headroom, eager);
 }
 
 #[rstest]
@@ -316,4 +322,37 @@ mod endpoints {
 			.validate_in(&agent, true)
 			.unwrap();
 	}
+}
+
+#[rstest]
+fn script_tool_validation_accepts_valid_and_rejects_invalid_configs() {
+	let valid = json!({
+		"transport": "script",
+		"language": "python",
+		"source": "import json, sys\nprint(sys.stdin.read())",
+		"declared_effects": [],
+		"replay": "read_only",
+		"input_schema": {"type": "object"},
+		"output_schema": {"type": "object"},
+		"examples": [{
+			"name": "echo",
+			"input": {"raw": "INV-1"},
+			"expected_output": {"raw": "INV-1"}
+		}]
+	});
+	validation().validate_tool(&valid).unwrap();
+
+	let mut bundled_shell = valid.clone();
+	bundled_shell["language"] = json!("shell");
+	bundled_shell["bundled_app"] = json!({"id": "reports", "version": "1.0.0"});
+	assert!(validation().validate_tool(&bundled_shell).is_err());
+
+	let mut bundled_agent = valid.clone();
+	bundled_agent["bundled_app"] = json!({"id": "reports", "version": "1.0.0"});
+	bundled_agent["declared_effects"] = json!(["agent:policy:triage"]);
+	assert!(validation().validate_tool(&bundled_agent).is_err());
+
+	let mut no_examples = valid;
+	no_examples["examples"] = json!([]);
+	assert!(validation().validate_tool(&no_examples).is_err());
 }

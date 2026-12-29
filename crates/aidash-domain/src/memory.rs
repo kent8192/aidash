@@ -1194,3 +1194,5 @@ impl SourceQuery {
 
 #[cfg(test)]
 mod tests;
+
+pub mod pipeline;

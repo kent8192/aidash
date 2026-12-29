@@ -33,12 +33,14 @@ impl TestProfiles {
 	}
 	pub(crate) async fn administered(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		after: Option<String>,
 	) -> Result<Vec<TestProfile>> {
 		aidash_domain::policy::identifier(&tenant)?;
 		aidash_application::registry::workbench::profile::administered(
+			outside,
 			&crate::bootstrap::workbench_profile_repository(&self.runtime, actor),
 			tenant,
 			after,
@@ -48,11 +50,13 @@ impl TestProfiles {
 	}
 	pub(crate) async fn put(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		(tenant, id): (String, String),
 		input: ProfileInput,
 	) -> Result<TestProfile> {
 		aidash_application::registry::workbench::profile::put(
+			outside,
 			&crate::bootstrap::workbench_profile_repository(&self.runtime, actor),
 			&crate::bootstrap::workbench_profile_configuration(&self.runtime),
 			tenant,

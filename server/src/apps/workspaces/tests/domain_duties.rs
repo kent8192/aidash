@@ -2,10 +2,10 @@
 //! scripts are validated before a Duty exists, an edit is all-or-nothing, and
 //! only its Requester pauses, resumes or deletes it.
 #![allow(clippy::disallowed_methods)] // Fixtures read rows outside a tenancy scope.
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
-#[path = "../../execution/tests/support/endpoint.rs"]
-mod support;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as support;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 
 use reinhardt::test::APIClient;
 use rstest::rstest;
@@ -134,11 +134,11 @@ async fn duty_edits_are_validated_whole_and_state_changes_follow_the_requester(
 		),
 		(
 			json!({"agent": {"id": "", "version": "1.0.0"}}),
-			"a Duty names one version of an Agent or a Playbook",
+			"a Duty names one version of an Agent or a Playbook, or the Conductor",
 		),
 		(
 			json!({"agent": {"id": "domain-duty-agent", "version": ""}}),
-			"a Duty names one version of an Agent or a Playbook",
+			"a Duty names one version of an Agent or a Playbook, or the Conductor",
 		),
 		(
 			json!({"trigger": {"kind": "interval", "every_seconds": 0}}),

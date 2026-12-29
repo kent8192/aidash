@@ -10,6 +10,7 @@ use aidash_application::{
 		runner::RunnerTransport,
 	},
 };
+use aidash_runner_protocol::app_pod;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -47,9 +48,17 @@ fn request_timeout(path: &str, body: Option<&Value>) -> Duration {
 		30
 	} else if matches!(path, "/v3/task-pool/reconcile" | "/v3/task-pods/expand") {
 		60
+	} else if path == app_pod::TOOL_PATH
+		|| (path.starts_with(app_pod::APP_PODS_PATH) && path.ends_with("/package"))
+	{
+		u64::from(app_pod::TOOL_SECONDS) + 20
 	} else {
 		10
 	})
+}
+enum Body<'a> {
+	Json(&'a Value),
+	Archive(Arc<[u8]>),
 }
 impl RunnerHttp {
 	async fn raw_request(
@@ -57,11 +66,15 @@ impl RunnerHttp {
 		outside: &mut aidash_application::OutsideTx,
 		method: &str,
 		path: &str,
-		body: Option<&Value>,
+		body: Option<Body<'_>>,
 		trace: Option<&crate::telemetry::TraceParent>,
 	) -> Result<(reqwest::StatusCode, Value)> {
 		let client = self.tls.client(&self.endpoint).await?;
-		let timeout = request_timeout(path, body);
+		let json_body = match &body {
+			Some(Body::Json(value)) => Some(*value),
+			_ => None,
+		};
+		let timeout = request_timeout(path, json_body);
 		let method = reqwest::Method::from_bytes(method.as_bytes())
 			.map_err(|_| Error::Invalid("invalid runner method".into()))?;
 		let mut request = client
@@ -73,9 +86,11 @@ impl RunnerHttp {
 		if let Some(trace) = trace {
 			request = request.header("traceparent", &trace.header);
 		}
-		if let Some(body) = body {
-			request = request.json(body);
-		}
+		request = match body {
+			Some(Body::Json(body)) => request.json(body),
+			Some(Body::Archive(body)) => request.body(bytes::Bytes::from_owner(body)),
+			None => request,
+		};
 		outside
 			.exclusive(async || {
 				let response = request.send().await.map_err(crate::http_error)?;
@@ -154,7 +169,7 @@ impl RunnerTransport for RunnerHttp {
 		}
 		let trace = crate::telemetry::traceparent();
 		let (status, value) = self
-			.raw_request(outside, method, path, body, trace.as_ref())
+			.raw_request(outside, method, path, body.map(Body::Json), trace.as_ref())
 			.await?;
 		if status.is_success() {
 			// "absent" is a local observation derived only from a typed refusal
@@ -177,6 +192,7 @@ impl RunnerTransport for RunnerHttp {
 		Err(refused)
 	}
 }
+mod app_pods;
 mod execution_pod;
 pub use aidash_runner_protocol::task::{
 	ThreadWipePrecondition, ThreadWipeProbe, ThreadWipeStatus, VolumePresence,

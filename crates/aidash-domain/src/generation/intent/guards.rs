@@ -36,8 +36,7 @@ pub fn inspection_matches(
 		&& job.tenant == authority.tenant
 		&& job.credential_id == authority.credential_id
 		&& job.subject_chain == authority.subjects
-		&& job.prepared
-		&& matches!(job.status.as_str(), "QUEUED" | "ACTIVE")
+		&& job.prepared_executor()
 		&& job.expires_at > now
 }
 
@@ -55,8 +54,7 @@ pub fn binding_matches(
 		&& job.agent_version == description.inspection.agent.version
 		&& job.grant_id.is_none_or(|id| id == description.grant_id)
 		&& job.admission_id.is_none_or(|id| id == admission)
-		&& job.prepared
-		&& matches!(job.status.as_str(), "QUEUED" | "ACTIVE")
+		&& job.prepared_executor()
 		&& job.expires_at > now
 }
 

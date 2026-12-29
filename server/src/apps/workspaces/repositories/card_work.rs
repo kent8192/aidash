@@ -228,6 +228,7 @@ pub(crate) struct Waits {
 	pub(crate) approvals: u64,
 	/// Whether this viewer can answer one of them.
 	pub(crate) actionable: bool,
+	pub(crate) reason: Option<aidash_domain::threads::kanban::YourTurnReason>,
 	/// The Tasks that wait, whoever can answer.
 	pub(crate) tasks: BTreeSet<Uuid>,
 	pub(crate) silence: Silence,
@@ -256,7 +257,10 @@ impl Waits {
 			waits.sources.run(&run.metadata);
 			waits.approvals += 1;
 			waits.tasks.insert(run.metadata.task_id);
-			waits.actionable |= may_approve(access, run).await?;
+			if may_approve(access, run).await? {
+				waits.actionable = true;
+				waits.reason = Some(aidash_domain::threads::kanban::YourTurnReason::Approval);
+			}
 		}
 
 		let requests: Vec<HumanRequest> = crate::database::query_as(
@@ -318,7 +322,15 @@ impl Waits {
 				.requests
 				.insert((request.thread_id, request.id));
 			let resource = access.human_resource(&request).await?;
-			waits.actionable |= access.decide(&resource, "human.answer").await?;
+			if access.decide(&resource, "human.answer").await? {
+				use aidash_domain::threads::kanban::YourTurnReason;
+				waits.actionable = true;
+				if request.kind == "APPROVAL_REQUIRED" || request.kind == "CONFIRMATION" {
+					waits.reason.get_or_insert(YourTurnReason::Approval);
+				} else {
+					waits.reason = Some(YourTurnReason::HumanRequest);
+				}
+			}
 			if request.kind == "APPROVAL_REQUIRED" || request.kind == "CONFIRMATION" {
 				waits.approvals += 1;
 			} else {

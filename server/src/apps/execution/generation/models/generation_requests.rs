@@ -1,13 +1,13 @@
 //! Persistent generation_requests records.
 
+use crate::Result;
 use crate::apps::execution::generation::serializers::contracts::Request;
 use crate::apps::execution::generation::services::states::GenerationRequestStatus;
-use crate::{Error, Result};
 use chrono::{DateTime, Utc};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::{DatabaseField, Json, Model, OrmExecutor};
+use reinhardt::db::orm::{Json, Model, OrmExecutor};
 use reinhardt::model;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -130,10 +130,7 @@ impl GenerationRequest {
 			agent_id: self.agent_id,
 			agent_version: self.agent_version,
 			definition: self.definition.0,
-			status: self
-				.status
-				.encode_database()
-				.map_err(|error| Error::Internal(error.to_string()))?,
+			status: self.status.into(),
 			reason: self.reason,
 			depth: self.depth,
 			quota_released: self.quota_released,

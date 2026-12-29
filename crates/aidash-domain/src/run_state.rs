@@ -22,6 +22,7 @@ pub use contracts::{
 	ProgressContract, SchedulingContract, SettlementContract, TerminalOutcome,
 	failure_delivery_immediate,
 };
+pub mod host_retry;
 pub mod machine;
 pub use machine::{
 	CardHandoffRequest, ControlEffect, EventPayload, InferenceCloseEffect, InterventionEffect,
@@ -423,6 +424,13 @@ pub enum WaitingState {
 		request_id: Uuid,
 		resume: ResumeState,
 	},
+	/// Waiting for an authorized person's Completion Review decision before
+	/// committing the Fold into Space Base and publishing Drive deliverables
+	/// (ADR 0271). Never auto-approved or expired by Answer Deadlines.
+	CompletionReview {
+		review_id: Uuid,
+		resume: ResumeState,
+	},
 	FailureDelivery {
 		target: FailureTarget,
 		wake_at: DateTime<Utc>,
@@ -453,6 +461,7 @@ impl WaitingState {
 			Self::Approval { .. } => "approval",
 			Self::Reconciliation { .. } => "reconciliation",
 			Self::Settle { .. } => "settle",
+			Self::CompletionReview { .. } => "completion_review",
 			Self::FailureDelivery { .. } => "failure_delivery",
 		}
 	}
@@ -469,7 +478,8 @@ impl WaitingState {
 			Self::Outage { resume, .. }
 			| Self::TaskWait { resume, .. }
 			| Self::Timer { resume, .. }
-			| Self::Human { resume, .. } => Ok(resume),
+			| Self::Human { resume, .. }
+			| Self::CompletionReview { resume, .. } => Ok(resume),
 			Self::Dependencies { resume, .. } => Ok(ResumeState::Ready(resume)),
 			Self::Operation { resume, .. }
 			| Self::ExternalAgentAllowance { resume, .. }
@@ -662,7 +672,11 @@ impl RunState {
 		match self {
 			Self::ToolCall(s) => Some(s),
 			Self::Waiting(wait) => match wait.as_ref() {
-				WaitingState::Settle {
+				WaitingState::CompletionReview {
+					resume: ResumeState::ToolCall(s),
+					..
+				}
+				| WaitingState::Settle {
 					resume: ResumeState::ToolCall(s),
 					..
 				} => Some(s),
@@ -675,7 +689,11 @@ impl RunState {
 		match self {
 			Self::ToolCall(s) => Some(s),
 			Self::Waiting(wait) => match wait.as_mut() {
-				WaitingState::Settle {
+				WaitingState::CompletionReview {
+					resume: ResumeState::ToolCall(s),
+					..
+				}
+				| WaitingState::Settle {
 					resume: ResumeState::ToolCall(s),
 					..
 				} => Some(s),
@@ -772,6 +790,9 @@ pub struct ContextRetryIntervention {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryState {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[schemars(skip)]
+	pub failure_delivery_budget: Option<Box<host_retry::Budget>>,
 	/// The main attempt and input watermark durably admitted before provider I/O.
 	/// The response save consumes this marker together with acceptance.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -830,6 +851,10 @@ pub struct RecoveryState {
 	/// never resumes it (ADR 0203 rollback boundary).
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub public_skill_rendering: bool,
+	/// The history contains ADR 0271 Goal feedback. Older Workers cannot
+	/// decode those notices, even after the Run leaves its review wait.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub completion_feedback: bool,
 	/// A new delivery or movement of held work starts a new notice count.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub held_work_revision: Option<u64>,
@@ -1249,6 +1274,10 @@ impl Run {
 					..
 				}
 				| WaitingState::Settle {
+					resume: ResumeState::ToolCall(s),
+					..
+				}
+				| WaitingState::CompletionReview {
 					resume: ResumeState::ToolCall(s),
 					..
 				} => s.included_input_seq,

@@ -28,6 +28,14 @@ glob = "crates/**/test_support/**"
 reason = "Test-only fakes behind cfg(test) or the test-support feature"
 
 [[exclude]]
+glob = "crates/aidash-test-infra/**"
+reason = "Test-only container, PKI, and template database infrastructure (ADR 0269)"
+
+[[exclude]]
+glob = "crates/aidash-server-test-support/**"
+reason = "Test-only server integration fixtures shared by server and Enterprise tests (ADR 0269)"
+
+[[exclude]]
 glob = "server/src/bin/local-dev-db.rs"
 reason = "Developer tool that starts a local database; not part of the server"
 

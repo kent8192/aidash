@@ -137,7 +137,7 @@ async fn scratch_patch_claim_survives_runner_reply_loss(
 		"patch":"*** Begin Patch\n*** Add File: notes.txt\n+once\n*** End Patch",
 	});
 	{
-		let first = request(&c.app, &c.token, "POST", &path, input.clone());
+		let first = c.app.post_as(&c.token, &path, input.clone());
 		tokio::pin!(first);
 		tokio::select! {
 			result = &mut first => panic!("patch ended before dispatch: {result:?}"),
@@ -150,7 +150,7 @@ async fn scratch_patch_claim_survives_runner_reply_loss(
 			json!("*** Begin Patch\n*** Add File: notes.txt\n+different\n*** End Patch");
 		let (status, conflict) = tokio::time::timeout(
 			Duration::from_secs(10),
-			request(&c.app, &c.token, "POST", &path, different),
+			c.app.post_as(&c.token, &path, different),
 		)
 		.await
 		.unwrap();
@@ -162,10 +162,10 @@ async fn scratch_patch_claim_survives_runner_reply_loss(
 		assert_eq!(status, 409, "{lost}");
 		assert_eq!(lost["error"]["code"], "FILE_HELPER_FAILED");
 	}
-	let (status, recovered) = request(&c.app, &c.token, "POST", &path, input.clone()).await;
+	let (status, recovered) = c.app.post_as(&c.token, &path, input.clone()).await;
 	assert_eq!(status, 200, "{recovered}");
 	assert_eq!(recovered["changed"], json!(["notes.txt"]));
-	let (status, replayed) = request(&c.app, &c.token, "POST", &path, input).await;
+	let (status, replayed) = c.app.post_as(&c.token, &path, input).await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed["changed"], recovered["changed"]);
 	c.close().await;

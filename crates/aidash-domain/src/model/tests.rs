@@ -800,6 +800,197 @@ fn compaction_threshold_rejects_invalid_wire_representations(#[case] threshold: 
 }
 
 #[rstest::rstest]
+#[case::claude_opus(
+	"openrouter",
+	Some("openrouter"),
+	None,
+	"anthropic/claude-opus-4.1",
+	None,
+	Some("anthropic")
+)]
+#[case::claude_sonnet(
+	"openrouter",
+	Some("openrouter"),
+	None,
+	"anthropic/claude-sonnet-4.5",
+	None,
+	Some("anthropic")
+)]
+#[case::gpt_6_3(
+	"openrouter",
+	Some("openrouter"),
+	None,
+	"openai/gpt-6.3-astra",
+	None,
+	Some("openai")
+)]
+#[case::gpt_6_1(
+	"openrouter",
+	Some("openrouter"),
+	None,
+	"openai/gpt-6.1-terra",
+	None,
+	Some("openai")
+)]
+#[case::google(
+	"openrouter",
+	Some("openrouter"),
+	None,
+	"google/gemini-3-flash",
+	None,
+	Some("google")
+)]
+#[case::deepseek(
+	"openrouter",
+	Some("openrouter"),
+	None,
+	"deepseek/deepseek-v4",
+	None,
+	Some("deepseek")
+)]
+#[case::qwen(
+	"openrouter",
+	Some("openrouter"),
+	None,
+	"qwen/qwen3-coder",
+	None,
+	Some("qwen")
+)]
+#[case::meta_llama(
+	"openrouter",
+	Some("openrouter"),
+	None,
+	"meta-llama/llama-4-maverick",
+	None,
+	Some("meta")
+)]
+#[case::mistral(
+	"openrouter",
+	Some("openrouter"),
+	None,
+	"mistralai/mistral-large",
+	None,
+	Some("mistral")
+)]
+#[case::xai(
+	"openrouter",
+	Some("openrouter"),
+	None,
+	"x-ai/grok-4",
+	None,
+	Some("xai")
+)]
+#[case::cohere(
+	"openrouter",
+	Some("openrouter"),
+	None,
+	"cohere/command-a",
+	None,
+	Some("cohere")
+)]
+#[case::other_vendor(
+	"openrouter",
+	Some("openrouter"),
+	None,
+	"Custom_Vendor/model-1",
+	None,
+	Some("custom_vendor")
+)]
+#[case::plan_chatgpt("chatgpt", None, Some("chatgpt"), "gpt-5.4", None, Some("openai"))]
+#[case::keyless_undeclared(
+	"openai_compatible",
+	None,
+	None,
+	"anthropic/claude-sonnet-4.5",
+	None,
+	None
+)]
+#[case::keyless_declared(
+	"openai_compatible",
+	None,
+	None,
+	"local-qwen",
+	Some("qwen"),
+	Some("qwen")
+)]
+fn model_family_derives_vendor_or_declared_keyless_family(
+	#[case] provider: &str,
+	#[case] provider_credential: Option<&str>,
+	#[case] plan_connection: Option<&str>,
+	#[case] model_id: &str,
+	#[case] model_family: Option<&str>,
+	#[case] expected: Option<&str>,
+) {
+	let mut raw = json!({
+		"provider": provider,
+		"model_id": model_id,
+		"endpoint": "https://example.test/v1",
+		"context_window": 128_000,
+		"provider_max_output_tokens": 4096,
+		"modalities": ["text"],
+		"cost": {},
+	});
+	if let Some(cred) = provider_credential {
+		raw["provider_credential"] = json!(cred);
+	}
+	if let Some(plan) = plan_connection {
+		raw["plan_connection"] = json!(plan);
+	}
+	if let Some(family) = model_family {
+		raw["model_family"] = json!(family);
+	}
+	let config = ModelConfig::from_stored(raw).unwrap();
+	config.validate_model_family().unwrap();
+	assert_eq!(config.model_family().as_deref(), expected);
+	let serialized = serde_json::to_value(&config).unwrap();
+	match model_family {
+		None => assert!(serialized.get("model_family").is_none()),
+		Some(family) => assert_eq!(serialized["model_family"], family),
+	}
+}
+
+#[rstest::rstest]
+#[case::padded("openai_compatible", None, None, Some(" anthropic "))]
+#[case::uppercase("openai_compatible", None, None, Some("Anthropic"))]
+#[case::empty("openai_compatible", None, None, Some("   "))]
+#[case::slash("openai_compatible", None, None, Some("anthropic/claude"))]
+#[case::too_long(
+	"openai_compatible",
+	None,
+	None,
+	Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+)]
+#[case::openrouter_disallowed("openrouter", Some("openrouter"), None, Some("anthropic"))]
+#[case::plan_disallowed("chatgpt", None, Some("chatgpt"), Some("openai"))]
+fn validate_model_family_rejects_invalid_and_non_keyless_models(
+	#[case] provider: &str,
+	#[case] provider_credential: Option<&str>,
+	#[case] plan_connection: Option<&str>,
+	#[case] model_family: Option<&str>,
+) {
+	let mut raw = json!({
+		"provider": provider,
+		"model_id": "fixture/model",
+		"endpoint": "https://example.test/v1",
+		"context_window": 128_000,
+		"provider_max_output_tokens": 4096,
+		"modalities": ["text"],
+		"cost": {},
+	});
+	if let Some(cred) = provider_credential {
+		raw["provider_credential"] = json!(cred);
+	}
+	if let Some(plan) = plan_connection {
+		raw["plan_connection"] = json!(plan);
+	}
+	if let Some(family) = model_family {
+		raw["model_family"] = json!(family);
+	}
+	let config: ModelConfig = serde_json::from_value(raw).unwrap();
+	assert!(config.validate_model_family().is_err());
+}
+
+#[rstest::rstest]
 #[case::anthropic_auto_long(
 	"anthropic/claude-haiku-5.5",
 	Some("explicit"),

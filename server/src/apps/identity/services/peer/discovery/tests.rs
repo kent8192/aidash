@@ -1,4 +1,5 @@
 use super::{StreamExt, peer_responses};
+use crate::database::fixture::PoolFixture as _;
 use crate::{
 	Error,
 	apps::execution::test_database::{DatabaseFixture, database},
@@ -37,7 +38,7 @@ async fn route_lookups_of_concurrent_peer_requests_never_overlap_on_the_callers_
 		subject: Some("alice".into()),
 	};
 	let targets = (0..3)
-		.map(|peer| NodeName::parse(&format!("absent-{peer}")).unwrap())
+		.map(|peer| NodeName::parse(&format!("absent-oak-0000000{peer}")).unwrap())
 		.map(|node| runtime.config.deployment.node(node).to_string())
 		.collect();
 

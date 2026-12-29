@@ -6,12 +6,7 @@ use crate::{Result, config::openapi::Contracts};
 use reinhardt::rest::openapi::OpenApiSchema;
 
 pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) -> Result<()> {
-	contracts.response::<_, Delegation>(
-		document,
-		views::management::task_delegate,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Delegation>(document, views::management::task_delegate)?;
 	contracts.request::<_, DelegateInput>(document, views::management::task_delegate)?;
 	contracts.path(document, views::management::task_delegate, &["Uuid"])?;
 	Ok(())

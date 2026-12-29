@@ -180,6 +180,10 @@ pub struct Thread {
 	pub title: String,
 	/// The person (or the Duty's requester) who opened it.
 	pub created_by: String,
+	/// Whether this Card holds its Root Task at Completion Review before
+	/// committing its Fold / Drive publications (`None` inherits the Scratch Space).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub completion_review: Option<bool>,
 	pub revision: i64,
 	pub created_at: DateTime<Utc>,
 }

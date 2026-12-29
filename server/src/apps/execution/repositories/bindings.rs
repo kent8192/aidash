@@ -26,6 +26,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
+#[derive(Clone)]
 pub(crate) struct Providers {
 	pub federation: Federation,
 	pub home: Home,
@@ -91,13 +92,17 @@ impl Providers {
 	/// Delivery tools injected for a remote Execution Node whose authenticated
 	/// admission carries Work Queue `delivery_refs` (shared between live tool
 	/// binding and deferred exposure catalog construction, ADR 0272).
-	pub(crate) async fn remote_delivery_tools(&self, run: &Run) -> Result<&'static [&'static str]> {
+	pub(crate) async fn remote_delivery_tools(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<&'static [&'static str]> {
 		if run.is_local(self.federation.store.deployment.as_str()) {
 			return Ok(&[]);
 		}
 		use aidash_application::ports::authorization::peer::PeerAdmissionRecords;
 		let Some(record) = crate::bootstrap::peer_admission_records(&self.federation.store)
-			.record(run.id)
+			.record(outside, run.id)
 			.await?
 		else {
 			return Ok(&[]);
@@ -334,7 +339,7 @@ impl ExecutionTool for ProviderTool {
 	}
 	async fn recorded(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		input: Value,
 		key: &str,
@@ -342,6 +347,7 @@ impl ExecutionTool for ProviderTool {
 		self.validate_input(&input)?;
 		self.tool
 			.recorded(
+				outside,
 				&ToolContext {
 					home: self.home.clone(),
 					store: self.store.clone(),

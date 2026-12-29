@@ -21,7 +21,7 @@ fn view<'a>(state: &'a str, input: &'a Value, result: &'a Value) -> OperationVie
 		id: Uuid::new_v4(),
 		area_id: Uuid::new_v4(),
 		kind: "shell",
-		state,
+		state: state.parse().unwrap(),
 		generation: 3,
 		revision: 5,
 		epoch: 7,

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Compare two conducted_scenarios executables built with the same queue trial.
+"""Compare two collaboration (conducted_scenarios) executables built with the same queue trial.
 
-Build each with cargo test -p aidash-server --test conducted_scenarios --no-run
+Build each with cargo test -p aidash-server --test collaboration --no-run
 and retain separate copies. Apply only the measuring fixture to an older base.
 Run on an idle host with the test PostgreSQL image available.
 
@@ -26,7 +26,7 @@ import statistics
 import subprocess
 import time
 
-TEST = "scenarios::scaling::measure_queue_and_unrelated_tenant"
+TEST = "conducted_scenarios::scenarios::scaling::measure_queue_and_unrelated_tenant"
 MIN_SAMPLES = 200
 PAIRS = 5
 ORDER = [("base", "candidate") if n % 2 == 0 else ("candidate", "base") for n in range(PAIRS)]

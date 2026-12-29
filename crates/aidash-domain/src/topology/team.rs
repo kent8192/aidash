@@ -5,7 +5,7 @@ mod migration;
 
 use super::work_queue::{QueueItemRecord, QueueItemStatus};
 use super::{BackPass, LoopControl, Pair, ParticipantKind, Topology, Wake};
-use crate::agent_result::{HostNotice, NoticeText, Said, TeamNotice, Writer};
+use crate::agent_result::{DeferredExchange, HostNotice, NoticeText, Said, TeamNotice, Writer};
 use crate::federation::execution::node_handoff::ConfirmedInput;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -86,16 +86,16 @@ struct Piece {
 	/// What waits for the holder, and empty once delivered: the words that hand the work
 	/// over, with what Aidash says about them.
 	message: Vec<NoticeText>,
-	/// The delivered text, kept for an External Agent seat only. A replacement Run
-	/// of that seat has no tool to read what its predecessor was sent (ADR 0252).
+	/// The delivered text, kept to split a joined file delivery or for a seat
+	/// whose replacement cannot read its predecessor's inputs (ADR 0252).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	given: Option<NoticeText>,
 	/// The Run that wrote `message`, or `None` when the host did. The text can wait at
 	/// a join or be sent again, and its reads must stay with that Run (ADR 0221).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	posted_by: Option<uuid::Uuid>,
-	/// Which release of this `Work` handed the piece to its holder, for an External Agent
-	/// seat and for every result of a Work Queue item. The [`Notice`] names it, because
+	/// Which release handed the piece to its holder, for kept texts and
+	/// every result of a Work Queue item. The [`Notice`] names it, because
 	/// an unrelated post can have the same text, and another notice can still be held.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	release: Option<u64>,
@@ -170,12 +170,14 @@ impl Piece {
 				.iter()
 				.flat_map(|said| said.producers.iter().copied())
 				.collect();
+			let exchange = words.iter_mut().find_map(|said| said.exchange.take());
 			let text = words
 				.into_iter()
 				.map(|said| said.text)
 				.collect::<Vec<_>>()
 				.join("\n\n");
 			NoticeText::Words(Said {
+				exchange,
 				by,
 				text,
 				producers,
@@ -301,13 +303,12 @@ pub struct HeldRequest {
 pub struct Notice {
 	pub recipient: Option<String>,
 	pub messages: Vec<NoticeText>,
-	/// The released work whose texts are in `messages`, by [`Given::piece`]: all of it
-	/// for an External Agent seat, and only the results of Work Queue items for every
-	/// other recipient. Empty for a note and an answer.
+	/// Releases named by [`Given::piece`] for kept texts and Work Queue
+	/// results. Empty for a note and an answer.
 	pub pieces: Vec<u64>,
 }
 
-/// A text that an External Agent seat was given for work it still holds.
+/// A text the seat was given for work it still holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Given<'a> {
 	/// Names this delivery within its [`Work`].
@@ -1324,7 +1325,7 @@ impl Work {
 			.collect::<Vec<_>>()
 			.join("\n\n")
 	}
-	/// The texts an External Agent seat was given for the work it still holds.
+	/// The texts kept for the work this seat still holds.
 	pub fn given(&self, seat: &str) -> impl Iterator<Item = Given<'_>> {
 		self.pieces
 			.iter()
@@ -1348,13 +1349,45 @@ impl Work {
 		}
 	}
 
-	/// Split what one notice brings to an External Agent seat by the Ask it belongs to
-	/// and by the Run that wrote it, so that the host can name the Ask in each
+	/// Associate only the new, still waiting pieces of this Ask or Pass with
+	/// its admitted files. A return can also wait for another branch to end.
+	/// An immediate delivery has already taken its words out of both buffers.
+	pub fn defer_exchange(
+		&mut self,
+		seat: &str,
+		added: usize,
+		returning: bool,
+		exchange: &DeferredExchange,
+	) -> bool {
+		let mut held = false;
+		for piece in self.pieces.iter_mut().rev().take(added) {
+			if piece.holder == seat
+				&& piece.posted_by == Some(exchange.author)
+				&& let [NoticeText::Words(said)] = piece.message.as_mut_slice()
+			{
+				said.exchange = Some(Box::new(exchange.clone()));
+				held = true;
+			}
+		}
+		if returning
+			&& let Some(NoticeText::Words(said)) = self
+				.answers
+				.get_mut(seat)
+				.and_then(|texts| texts.last_mut())
+		{
+			said.exchange = Some(Box::new(exchange.clone()));
+			held = true;
+		}
+		held
+	}
+
+	/// Split what one notice brings to a seat by Ask, author and exchange,
+	/// so that the host can name the Ask in each
 	/// delivery's key and keep each producer. `pieces` comes from the notice: only it
 	/// tells which texts are held work, because a note can have the same text. The
 	/// request ID and the author come from that work and never from a header a
 	/// Participant wrote.
-	/// For every other recipient the notice stays in one part.
+	/// A release without kept texts or delayed files stays in one part.
 	pub fn split_by_request(
 		&self,
 		seat: &str,
@@ -1380,7 +1413,9 @@ impl Work {
 			};
 			let text = messages.remove(index);
 			let same = parts.iter_mut().find(|part| {
-				part.request.as_deref() == given.request && part.author == given.author
+				part.request.as_deref() == given.request
+					&& part.author == given.author
+					&& part.messages[0].exchange() == given.text.exchange()
 			});
 			match same {
 				Some(part) => {
@@ -1393,6 +1428,18 @@ impl Work {
 					messages: vec![text],
 					pieces: vec![given.piece],
 				}),
+			}
+		}
+		// An answer has no held piece. Its writer and exchange still travel
+		// together when the last branch releases the buffered answers.
+		if pieces.is_empty() {
+			for text in messages.extract_if(.., |text| text.exchange().is_some()) {
+				parts.push(NoticePart {
+					request: None,
+					author: text.exchange().map(|file| file.author),
+					messages: vec![text],
+					pieces: Vec::new(),
+				});
 			}
 		}
 		if !parts.is_empty() && parts.iter().all(|part| part.request.is_some()) {
@@ -1868,11 +1915,15 @@ impl Work {
 			{
 				continue;
 			}
+			// A delayed exchange must remain distinguishable from the Pass
+			// that releases it, even for ordinary Agents and identical words.
 			let keep = matches!(p, super::Participant::ExternalAgent { .. })
-				|| doc
-					.load_balancing
-					.iter()
-					.any(|q| q.members.iter().any(|m| m == id));
+				|| self.pieces.iter().any(|piece| {
+					piece.holder == id && piece.message.iter().any(|text| text.exchange().is_some())
+				}) || doc
+				.load_balancing
+				.iter()
+				.any(|q| q.members.iter().any(|m| m == id));
 			let mut messages = vec![];
 			let mut pieces = vec![];
 			for piece in self
@@ -2096,6 +2147,7 @@ pub const TOOLS: &[&str] = &[
 	"conductor_ask",
 	"queue_enqueue",
 	"queue_delivery_read",
+	"queue_delivery_ask",
 	"queue_delivery_decide",
 	"queue_wave_read",
 	"report_invalid_input",
@@ -2173,6 +2225,15 @@ pub fn outside_recipients(doc: &Topology, queue: &str) -> BTreeSet<String> {
 		})
 		.filter(|[from, to]| slot.members.contains(from) && !slot.members.contains(to))
 		.map(|[_, to]| to.clone())
+		.collect()
+}
+
+/// Who hands work on to whom. A Back Pass returns work instead.
+pub fn forward_passes(doc: &Topology) -> BTreeSet<[&str; 2]> {
+	routes(doc)
+		.into_iter()
+		.filter(|route| route.back.is_none())
+		.map(|route| [route.from, route.to])
 		.collect()
 }
 
@@ -2442,6 +2503,7 @@ pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 		),
 		("queue_enqueue", may_enqueue),
 		("queue_delivery_read", is_delivery_recipient),
+		("queue_delivery_ask", is_delivery_recipient),
 		("queue_delivery_decide", is_delivery_recipient),
 		("queue_wave_read", may_enqueue),
 	] {

@@ -276,10 +276,20 @@ fn selected_media_defers_thread_mutations_until_the_next_inference() {
 			.behavior
 			.permits(ToolUseMode::MediaPending)
 	};
-	for name in ["file_read", "file_search", "workspace_read", "skill_read"] {
+	for name in [
+		"file_read",
+		"file_search",
+		"workspace_read",
+		"skill_asset_read",
+	] {
 		assert!(permitted(name), "{name}");
 	}
-	for name in ["skill_load", "apply_patch", "shell", "code_interpreter"] {
+	for name in [
+		"capability_load",
+		"apply_patch",
+		"shell",
+		"code_interpreter",
+	] {
 		assert!(!permitted(name), "{name}");
 	}
 	assert!(builtin_contract("plugin_0").is_none());
@@ -414,109 +424,8 @@ fn tight_windows_leave_room_for_the_pinned_thread_context() {
 }
 
 #[rstest::rstest]
-
-fn skill_read_fits_utf8_chunks_to_the_remaining_request_budget() {
-	let call = aidash_domain::provider::ToolCall {
-		id: "skill-1".into(),
-		name: "skill_read".into(),
-		arguments: serde_json::json!({"skill":{"id":"research","version":"1.0.0"},"path":"references/guide.md","offset":0,"max_chars":16000}),
-	};
-	let context = aidash_domain::context::Context::default();
-	let output = serde_json::json!({"path":"references/guide.md","text":"界".repeat(5000),"encoding":"utf8","offset":0,"total_chars":5000,"next_offset":null});
-	let full_event = typed_event(
-		serde_json::json!({"kind":"tool","call":call,"result":super::skill_read_result(&output, 16000)}),
-	);
-	let full_growth = aidash_domain::context::tool_event_growth(&context, &full_event);
-	let minimum_event = typed_event(
-		serde_json::json!({"kind":"tool","call":call,"result":super::skill_read_result(&output, 0)}),
-	);
-	let minimum_growth = aidash_domain::context::tool_event_growth(&context, &minimum_event);
-	assert!(full_growth > minimum_growth);
-	let request_window = 100_000;
-	let request_tokens = request_window - (full_growth + minimum_growth) / 2;
-	let budget = super::ThreadReadFitBudget {
-		requested: 16000,
-		offset: 0,
-		request_tokens,
-		request_window,
-		remaining_calls: 0,
-	};
-	let chars = fit_skill_read_chars(&context, &call, &output, budget).unwrap();
-	assert!(chars > 0 && chars < 5000);
-	let result = super::skill_read_result(&output, chars);
-	let end = result["next_offset"].as_u64().unwrap() as usize;
-	assert_eq!(end, result["text"].as_str().unwrap().chars().count());
-	assert_eq!(result["budget_limited"], true);
-	let mut bounded_call = call.clone();
-	bounded_call.arguments["max_chars"] = serde_json::json!(chars);
-	let event = typed_event(serde_json::json!({"kind":"tool","call":bounded_call,"result":result}));
-	assert!(
-		request_tokens + aidash_domain::context::tool_event_growth(&context, &event)
-			<= request_window
-	);
-	assert!(
-		fit_skill_read_chars(
-			&context,
-			&call,
-			&output,
-			super::ThreadReadFitBudget {
-				request_tokens: request_window,
-				..budget
-			}
-		)
-		.is_none()
-	);
-	assert_eq!(super::skill_read_result(&output, 0)["deferred"], true);
-}
-
-#[rstest::rstest]
-
-fn skill_read_can_fit_one_character_when_the_deferred_envelope_cannot_fit() {
-	let call = aidash_domain::provider::ToolCall {
-		id: "skill-1".into(),
-		name: "skill_read".into(),
-		arguments: serde_json::json!({"skill":{"id":"research","version":"1.0.0"},"path":"references/guide.md","offset":0,"max_chars":1}),
-	};
-	let context = aidash_domain::context::Context::default();
-	let output = serde_json::json!({"path":"references/guide.md","text":"界more","encoding":"utf8","offset":0,"total_chars":5,"next_offset":null});
-	let event_growth = |chars| {
-		let mut bounded_call = call.clone();
-		bounded_call.arguments["max_chars"] = serde_json::json!(chars);
-		let event = typed_event(serde_json::json!({
-			"kind":"tool",
-			"call":bounded_call,
-			"result":super::skill_read_result(&output, chars)
-		}));
-		aidash_domain::context::tool_event_growth(&context, &event)
-	};
-	let deferred_growth = event_growth(0);
-	let one_character_growth = event_growth(1);
-	assert_eq!(super::skill_read_result(&output, 1)["text"], "界");
-	assert!(deferred_growth > one_character_growth);
-
-	let request_window = 10_000;
-	let request_tokens = request_window - one_character_growth;
-	assert!(request_tokens + deferred_growth > request_window);
-	let chars = fit_skill_read_chars(
-		&context,
-		&call,
-		&output,
-		super::ThreadReadFitBudget {
-			requested: 1,
-			offset: 0,
-			request_tokens,
-			request_window,
-			remaining_calls: 0,
-		},
-	)
-	.unwrap();
-	assert_eq!(chars, 1);
-	assert_eq!(super::skill_read_result(&output, chars)["text"], "界");
-}
-
-#[rstest::rstest]
 fn skill_asset_pages_fit_and_continue_from_the_cut() {
-	let output = serde_json::json!({"alias":"guide","path":"guide.md","digest":"sha256:a","offset":4,"content":"界abc","next_offset":null,"truncated":false});
+	let output = serde_json::json!({"alias":"guide","path":"guide.md","offset":4,"content":"界abc","next_offset":null,"truncated":false});
 	assert_eq!(super::skill_asset_result(&output, 4), output);
 	let cut = super::skill_asset_result(&output, 2);
 	assert_eq!(cut["content"], "界a");
@@ -762,7 +671,6 @@ fn prepared_result_views_share_fences_and_deferral() {
 	};
 	for fitting in [
 		ResultFitting::ThreadRecord,
-		ResultFitting::SkillText,
 		ResultFitting::JournalText,
 		ResultFitting::JournalSearch,
 		ResultFitting::SkillAsset,
@@ -807,7 +715,7 @@ fn prepared_result_views_share_fences_and_deferral() {
 		assert!(next.force_thread_read_compaction);
 		let (deferred, expected_event) = match fitting {
 			ResultFitting::ThreadRecord => (next.deferred_thread_read, "execution.read_deferred"),
-			ResultFitting::SkillText | ResultFitting::SkillAsset => {
+			ResultFitting::SkillAsset => {
 				(next.deferred_skill_read, "execution.skill_read_deferred")
 			}
 			ResultFitting::JournalText | ResultFitting::JournalSearch => {
@@ -1145,24 +1053,6 @@ fn fit_thread_read_chars(
 		|chars| super::thread_read_result(output, budget.requested, budget.offset, chars),
 		&raw_event,
 	)
-}
-
-fn fit_skill_read_chars(
-	context: &aidash_domain::context::Context,
-	call: &aidash_domain::provider::ToolCall,
-	output: &serde_json::Value,
-	budget: super::ThreadReadFitBudget,
-) -> Option<usize> {
-	super::fit_tool_result(
-		context,
-		call,
-		"max_chars",
-		budget,
-		1,
-		|chars| super::skill_read_result(output, chars),
-		&raw_event,
-	)
-	.unwrap()
 }
 
 fn observation_event_fits(

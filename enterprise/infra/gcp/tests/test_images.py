@@ -78,15 +78,13 @@ class AppImageTests(unittest.TestCase):
 
     def test_privileged_kinds_build_only_from_the_trusted_checkout(self):
         for kind, dockerfile in [("control", "runner/control.Dockerfile"),
-                                 ("edge", "enterprise/infra/gcp/helm/environment/edge.Dockerfile"),
-                                 ("observer", "enterprise/infra/gcp/observer/Dockerfile")]:
+                                 ("nats", "deploy/nats/Dockerfile")]:
             with self.subTest(kind=kind):
                 self.docker.reset_mock()
                 command = self.build(kind).call_args_list[0].args[0]
                 self.assertEqual(command[command.index("--file") + 1],
                                  str(images.ROOT / dockerfile))
-                if kind == "control":
-                    self.assertEqual(command[-1], str(images.ROOT))
+                self.assertEqual(command[-1], str(images.ROOT))
                 self.assertTrue(Path(command[-1]).is_relative_to(images.ROOT))
                 self.assertFalse(Path(command[-1]).is_relative_to(self.source))
 

@@ -134,7 +134,7 @@ pub(crate) fn unschedulable(pod: &Pod) -> bool {
 	condition(pod, "PodScheduled", "False", Some("Unschedulable"))
 }
 
-fn condition(pod: &Pod, kind: &str, status: &str, reason: Option<&str>) -> bool {
+pub(super) fn condition(pod: &Pod, kind: &str, status: &str, reason: Option<&str>) -> bool {
 	pod.status
 		.iter()
 		.flat_map(|s| s.conditions.iter().flatten())
@@ -185,9 +185,27 @@ impl Controller {
 				continue;
 			}
 			seen.insert(uid.clone(), identity);
-			snapshot
-				.pods
-				.push(self.snapshot_pod(pod, uid, identity, &claims)?);
+			let snapshot_pod = self.snapshot_pod(pod, uid, identity, &claims)?;
+			if live::uses_empty_dir(pod)
+				&& let Some(claim_uid) = snapshot_pod.claim_uid.clone()
+			{
+				let bytes = pod
+					.spec
+					.as_ref()
+					.and_then(|spec| spec.volumes.as_ref())
+					.and_then(|vols| vols.iter().find(|v| v.name == "scratch"))
+					.and_then(|v| v.empty_dir.as_ref())
+					.and_then(|ed| ed.size_limit.as_ref())
+					.and_then(|q| memory_bytes(&q.0));
+				snapshot.volumes.push(SnapshotVolume {
+					task_layer_id: live::label(&pod.metadata, live::LAYER)
+						.and_then(canonical)
+						.unwrap_or(identity.pod_id),
+					claim_uid: Some(claim_uid),
+					bytes,
+				});
+			}
+			snapshot.pods.push(snapshot_pod);
 			// Each poll keeps the exec fence of the Pods it saw open for one lease.
 			let folder = self.task_folder(&identity.placement())?;
 			if folder.is_dir() {
@@ -268,9 +286,10 @@ impl Controller {
 			ready: serving
 				&& pod.metadata.deletion_timestamp.is_none()
 				&& base.as_ref().is_none_or(|b| b.compatible),
-			claim_uid: storage::pod_claim_name(pod)
-				.and_then(|name| claims.get(name))
-				.and_then(|claim| claim.metadata.uid.clone()),
+			claim_uid: {
+				let claim = storage::pod_claim_name(pod).and_then(|name| claims.get(&name));
+				live::ephemeral_claim_uid(pod, claim)
+			},
 			reservation: reservation::resources(&requests["requests"]).and_then(
 				|(cpu, memory_bytes)| {
 					Some(Reservation {

@@ -34,7 +34,11 @@ impl OperationReconciliationRepository for Repository {
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))
 	}
-	async fn snapshot(&self, _: Uuid) -> Result<Snapshot> {
+	async fn snapshot(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<Snapshot> {
 		Err(Error::Unavailable("fixture has no operations".into()))
 	}
 	fn with_scope<'o>(
@@ -64,7 +68,10 @@ impl OperationReconciliationRepository for Repository {
 }
 #[async_trait]
 impl OperationProcessingRepository for Repository {
-	async fn active_operations(&self) -> Result<Vec<Uuid>> {
+	async fn active_operations(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<Uuid>> {
 		self.ticks.fetch_add(1, Ordering::SeqCst);
 		self.entered.notify_one();
 		if self.block {
@@ -75,15 +82,28 @@ impl OperationProcessingRepository for Repository {
 		}
 		Ok(vec![])
 	}
-	async fn receipts(&self, _: Uuid) -> Result<Vec<Receipt>> {
+	async fn receipts(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<Vec<Receipt>> {
 		Ok(vec![])
 	}
-	async fn mark_acknowledged(&self, _: Uuid) -> Result<()> {
+	async fn mark_acknowledged(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))
 	}
-	async fn storage_blocked(&self, _: Uuid, _: Value) -> Result<()> {
+	async fn storage_blocked(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+		_: Value,
+	) -> Result<()> {
 		Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))
@@ -204,30 +224,50 @@ async fn a_sweep_that_fails_with_a_pool_timeout_does_not_end_the_loop() {
 struct StuckRechecks;
 #[async_trait]
 impl ReadRecheckRepository for StuckRechecks {
-	async fn targets(&self) -> Result<Vec<Target>> {
+	async fn targets(&self, _outside: &mut aidash_application::OutsideTx) -> Result<Vec<Target>> {
 		std::future::pending().await
 	}
-	async fn check(&self, _: Target) -> Result<Outcome> {
+	async fn check(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Target,
+	) -> Result<Outcome> {
 		Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))
 	}
-	async fn stop_refused(&self, _: Target) -> Result<()> {
+	async fn stop_refused(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Target,
+	) -> Result<()> {
 		Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))
 	}
-	async fn withhold(&self, _: Uuid) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+	async fn withhold(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
 		Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))
 	}
-	async fn serve_again(&self, _: Uuid) -> Result<()> {
+	async fn serve_again(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))
 	}
-	async fn stop_unconfirmed(&self, _: Uuid) -> Result<()> {
+	async fn stop_unconfirmed(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))
@@ -240,7 +280,16 @@ async fn a_stuck_read_recheck_does_not_delay_the_operation_sweep() {
 	let repository = Repository::default();
 	let (stop, receiver) = watch::channel(false);
 
-	// Act
+	// Act: production runs the two loops as services, each on a task of its own.
+	let rechecks = tokio::spawn({
+		let receiver = receiver.clone();
+		async move {
+			aidash_application::OutsideTx::test_root(async |outside| {
+				read_recheck_loop(outside, &StuckRechecks, receiver).await
+			})
+			.await
+		}
+	});
 	let sweep = async {
 		tokio::try_join!(
 			Box::pin(aidash_application::OutsideTx::with_owner(
@@ -253,7 +302,7 @@ async fn a_stuck_read_recheck_does_not_delay_the_operation_sweep() {
 			)),
 			async {
 				tokio::select! {
-					result = read_recheck_loop(&StuckRechecks, receiver.clone()) => result,
+					result = rechecks => result.unwrap(),
 					() = async {
 						while repository.ticks.load(Ordering::SeqCst) < 3 {
 							tokio::time::sleep(Duration::from_millis(100)).await;
@@ -275,30 +324,50 @@ async fn a_stuck_read_recheck_does_not_delay_the_operation_sweep() {
 
 #[async_trait]
 impl ReadRecheckRepository for Repository {
-	async fn targets(&self) -> Result<Vec<Target>> {
+	async fn targets(&self, _outside: &mut aidash_application::OutsideTx) -> Result<Vec<Target>> {
 		Ok(vec![])
 	}
-	async fn check(&self, _: Target) -> Result<Outcome> {
+	async fn check(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Target,
+	) -> Result<Outcome> {
 		Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))
 	}
-	async fn stop_refused(&self, _: Target) -> Result<()> {
+	async fn stop_refused(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Target,
+	) -> Result<()> {
 		Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))
 	}
-	async fn withhold(&self, _: Uuid) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+	async fn withhold(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
 		Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))
 	}
-	async fn serve_again(&self, _: Uuid) -> Result<()> {
+	async fn serve_again(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))
 	}
-	async fn stop_unconfirmed(&self, _: Uuid) -> Result<()> {
+	async fn stop_unconfirmed(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))

@@ -1,10 +1,11 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 //! The dashboard read does not add SQL round trips for each Run in its window.
+use aidash_server::database::fixture::PoolFixture as _;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::statements;
 use serde_json::{Value, json};
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
-#[path = "../../execution/tests/support/statements.rs"]
-mod statements;
 
 async fn wait_for_human(
 	pool: &aidash_server::database::native::Pool,
@@ -98,7 +99,12 @@ async fn state_statement_count_does_not_grow_with_runs(
 				!statements.is_empty(),
 				"the recorder must observe the state read"
 			);
-			assert!(statements.len() <= 100, "{} statements", statements.len());
+			assert!(
+				statements.len() <= 100,
+				"{} statements{}",
+				statements.len(),
+				statements::repeated(&statements)
+			);
 			assert_eq!(body["runs"].as_array().unwrap().len(), index + 1);
 			println!(
 				"STATE_STATEMENTS runs={} count={}",
@@ -129,8 +135,9 @@ async fn state_statement_count_does_not_grow_with_runs(
 				assert_eq!(
 					few,
 					statements.len(),
-					"few={few}, many={}",
-					statements.len()
+					"few={few}, many={}{}",
+					statements.len(),
+					statements::repeated(&statements)
 				);
 			}
 		}
@@ -266,7 +273,12 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 				!statements.is_empty(),
 				"the recorder must observe the state read"
 			);
-			assert!(statements.len() <= 100, "{} statements", statements.len());
+			assert!(
+				statements.len() <= 100,
+				"{} statements{}",
+				statements.len(),
+				statements::repeated(&statements)
+			);
 			println!(
 				"MIXED_STATE_STATEMENTS runs={} count={}",
 				index + 1,
@@ -278,8 +290,9 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 				assert_eq!(
 					few,
 					statements.len(),
-					"few={few}, many={}",
-					statements.len()
+					"few={few}, many={}{}",
+					statements.len(),
+					statements::repeated(&statements)
 				);
 			}
 		}
@@ -402,7 +415,12 @@ async fn state_statement_count_does_not_grow_with_runs_waiting_on_a_person(
 				!statements.is_empty(),
 				"the recorder must observe the state read"
 			);
-			assert!(statements.len() <= 100, "{} statements", statements.len());
+			assert!(
+				statements.len() <= 100,
+				"{} statements{}",
+				statements.len(),
+				statements::repeated(&statements)
+			);
 			println!(
 				"WAITING_STATE_STATEMENTS requests={} count={}",
 				index + 1,
@@ -414,8 +432,9 @@ async fn state_statement_count_does_not_grow_with_runs_waiting_on_a_person(
 				assert_eq!(
 					few,
 					statements.len(),
-					"few={few}, many={}",
-					statements.len()
+					"few={few}, many={}{}",
+					statements.len(),
+					statements::repeated(&statements)
 				);
 			}
 		}

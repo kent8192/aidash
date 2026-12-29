@@ -60,9 +60,7 @@ impl Participant {
 		share: &Share,
 		existing: &LocalStatus,
 	) -> Result<Option<LocalStatus>> {
-		if existing.participant_phase()? != ParticipantPhase::Reserved
-			|| share.deadline > scope.now().await?
-		{
+		if existing.phase != ParticipantPhase::Reserved || share.deadline > scope.now().await? {
 			return Ok(None);
 		}
 		if scope.gate_exclusive().await? != Some(share.id) {
@@ -79,10 +77,15 @@ impl Participant {
 		scope.transition(share.id, ParticipantPhase::Aborted).await
 	}
 
-	pub async fn reserve(&self, caller: &str, share: &Share) -> Result<LocalStatus> {
+	pub async fn reserve(
+		&self,
+		outside: &mut crate::OutsideTx,
+		caller: &str,
+		share: &Share,
+	) -> Result<LocalStatus> {
 		self.sender(caller, share)?;
 		// Existing durable admission remains an obligation after live grant revocation.
-		let mut scope = self.repository.begin().await?;
+		let mut scope = self.repository.begin(outside).await?;
 		if let Some(existing) = scope.lock(share.id).await? {
 			Self::check(&existing, share)?;
 			let row = Self::expire_reserved(scope.as_mut(), share, &existing)
@@ -96,6 +99,7 @@ impl Participant {
 		if let Some(row) = self
 			.repository
 			.with_admission(
+				outside,
 				caller,
 				share,
 				Box::new(move |scope| {
@@ -115,7 +119,7 @@ impl Participant {
 				.await?;
 			Ok(row)
 		} else {
-			let mut scope = self.repository.begin().await?;
+			let mut scope = self.repository.begin(outside).await?;
 			let row = Self::reserve_in(scope.as_mut(), share).await?;
 			self.repository
 				.fault(share.id, "participant.reserve.before")
@@ -159,15 +163,20 @@ impl Participant {
 		Ok(row)
 	}
 
-	pub async fn prepare(&self, caller: &str, share: &Share) -> Result<LocalStatus> {
+	pub async fn prepare(
+		&self,
+		outside: &mut crate::OutsideTx,
+		caller: &str,
+		share: &Share,
+	) -> Result<LocalStatus> {
 		self.sender(caller, share)?;
-		let mut scope = self.repository.begin().await?;
+		let mut scope = self.repository.begin(outside).await?;
 		let existing = scope
 			.lock(share.id)
 			.await?
 			.ok_or_else(|| Error::Conflict("participant was not reserved".into()))?;
 		Self::check(&existing, share)?;
-		if existing.participant_phase()? != ParticipantPhase::Reserved {
+		if existing.phase != ParticipantPhase::Reserved {
 			return scope.finish(Ok(existing)).await;
 		}
 		if scope.gate_exclusive().await? != Some(share.id) {
@@ -195,24 +204,29 @@ impl Participant {
 		Ok(row)
 	}
 
-	pub async fn finish(&self, caller: &str, share: &Share) -> Result<LocalStatus> {
+	pub async fn finish(
+		&self,
+		outside: &mut crate::OutsideTx,
+		caller: &str,
+		share: &Share,
+	) -> Result<LocalStatus> {
 		self.sender(caller, share)?;
 		// Participant messages only wake the workflow; its decision comes from storage.
-		let proof = self.coordinator.decision(share).await?;
+		let proof = self.coordinator.decision(outside, share).await?;
 		let Some(decision) = proof.decision.as_deref() else {
 			return Err(Error::TransactionPending);
 		};
-		let mut scope = self.repository.begin().await?;
+		let mut scope = self.repository.begin(outside).await?;
 		let existing = scope.lock(share.id).await?;
 		if let Some(existing) = &existing {
 			Self::check(existing, share)?;
 		}
 		if decision == "ABORT" {
 			if let Some(existing) = existing {
-				if !abortable(&existing)? {
+				if !abortable(&existing) {
 					return Err(Error::Conflict("commit cannot be aborted".into()));
 				}
-				if existing.participant_phase()? == ParticipantPhase::Aborted {
+				if existing.phase == ParticipantPhase::Aborted {
 					return scope.finish(Ok(existing)).await;
 				}
 				if scope.gate_exclusive().await? != Some(share.id) {
@@ -239,10 +253,10 @@ impl Participant {
 		}
 		let existing = existing
 			.ok_or_else(|| Error::Conflict("commit requires a prepared participant".into()))?;
-		if existing.participant_phase()? == ParticipantPhase::Committed {
+		if existing.phase == ParticipantPhase::Committed {
 			return scope.finish(Ok(existing)).await;
 		}
-		if !commit_ready(&existing)? {
+		if !commit_ready(&existing) {
 			return Err(Error::Conflict(
 				"commit requires a prepared participant".into(),
 			));
@@ -252,7 +266,7 @@ impl Participant {
 				"participant lost its visibility barrier".into(),
 			));
 		}
-		if existing.participant_phase()? == ParticipantPhase::Prepared {
+		if existing.phase == ParticipantPhase::Prepared {
 			scope.apply_mutations(share).await?;
 			scope
 				.transition(share.id, ParticipantPhase::Applied)
@@ -285,13 +299,13 @@ impl Participant {
 		Ok(row)
 	}
 
-	pub async fn recover_once(&self) -> Result<usize> {
-		let pending = self.repository.pending().await?;
+	pub async fn recover_once(&self, outside: &mut crate::OutsideTx) -> Result<usize> {
+		let pending = self.repository.pending(outside).await?;
 		let mut completed = 0;
 		for row in pending.rows() {
 			let share: Share = serde_json::from_value(row.manifest.clone())?;
-			if row.participant_phase()? == ParticipantPhase::Reserved {
-				let mut scope = self.repository.begin().await?;
+			if row.phase == ParticipantPhase::Reserved {
+				let mut scope = self.repository.begin(outside).await?;
 				if let Some(existing) = scope.lock(share.id).await? {
 					Self::check(&existing, &share)?;
 					if let Some(aborted) =
@@ -305,9 +319,9 @@ impl Participant {
 				scope.rollback().await?;
 			}
 			// Only a durable coordinator decision can advance a participant's outcome.
-			match self.coordinator.decision(&share).await {
+			match self.coordinator.decision(outside, &share).await {
 				Ok(proof) if proof.decision.is_some() => {
-					match self.finish(&share.coordinator, &share).await {
+					match self.finish(outside, &share.coordinator, &share).await {
 						Ok(_) => completed += 1,
 						Err(error) => {
 							tracing::debug!(id=%share.id,%error,"participant recovery waits")

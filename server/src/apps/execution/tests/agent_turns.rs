@@ -12,6 +12,7 @@ use aidash_server::{
 	federation::Federation,
 	harness::Harness,
 };
+use common::native_application as fixture;
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use serde_json::{Value, json};
 use std::sync::{
@@ -29,6 +30,22 @@ fn is_judge(call: &reinhardt_test::msw::RecordedRequest) -> bool {
 	})
 }
 
+/// The captured shell results that a judge request quotes, at any depth.
+fn shell_results(value: &Value) -> Vec<Value> {
+	match value {
+		Value::Object(fields) => match fields.get("aidash_captured_shell_results") {
+			Some(Value::Array(results)) => results.clone(),
+			_ => fields.values().flat_map(shell_results).collect(),
+		},
+		Value::Array(items) => items.iter().flat_map(shell_results).collect(),
+		Value::String(text) => match serde_json::from_str(text) {
+			Ok(inner @ (Value::Object(_) | Value::Array(_))) => shell_results(&inner),
+			_ => Vec::new(),
+		},
+		_ => Vec::new(),
+	}
+}
+
 /// A completed Chat Completions answer whose message holds `text`.
 fn answer(text: &str) -> MockResponse {
 	MockResponse::json(json!({
@@ -38,11 +55,14 @@ fn answer(text: &str) -> MockResponse {
 }
 
 /// The judge's JSON verdict in a code fence, as a model may return it.
+/// A `not_yet` verdict also names what is missing and how to correct it.
 fn verdict(verdict: &str, reason: &str) -> MockResponse {
-	answer(&format!(
-		"```json\n{}\n```",
-		json!({"verdict":verdict,"reason":reason})
-	))
+	let mut body = json!({"verdict":verdict,"reason":reason});
+	if verdict == "not_yet" {
+		body["unmet_criterion"] = json!("The report is published");
+		body["correction"] = json!("Publish the report");
+	}
+	answer(&format!("```json\n{body}\n```"))
 }
 
 /// One fake provider that answers the working model and the judge from one
@@ -122,14 +142,14 @@ impl Scenario {
 	}
 
 	async fn run(&self) -> Run {
-		self.f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == self.task)
-			.unwrap_or_else(|| panic!("the Task {} has no Run", self.task))
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == self.task)
+		.unwrap_or_else(|| panic!("the Task {} has no Run", self.task))
 	}
 
 	fn judge_calls(&self) -> usize {
@@ -210,9 +230,7 @@ impl Scenario {
 #[rstest::rstest]
 #[tokio::test]
 async fn an_undelivered_child_holds_the_parent_until_a_person_resolves_it(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let provider = provider(|_| answer("Ready for review."), |_| unreachable!());
 	let s = Scenario::new(fixture, provider, None).await;
@@ -238,11 +256,25 @@ async fn an_undelivered_child_holds_the_parent_until_a_person_resolves_it(
 	assert!(!prompt.contains(title));
 	assert!(!prompt.contains(&id.to_string()));
 	assert_eq!(
-		s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| s
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, s.task)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_domain::TaskStatus::Running
 	);
 	assert_eq!(
-		s.f.store.task(&TEST_FIXTURE, id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| s
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_domain::TaskStatus::Open
 	);
 
@@ -263,7 +295,14 @@ async fn an_undelivered_child_holds_the_parent_until_a_person_resolves_it(
 	assert_eq!(finished.phase(), RunPhase::Completed, "{finished:?}");
 	assert_eq!(s.working_calls(), 2);
 	assert_eq!(
-		s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| s
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, s.task)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_domain::TaskStatus::Completed
 	);
 	for request in s.provider.calls_to("/v1/chat/completions").all() {
@@ -283,9 +322,7 @@ async fn an_undelivered_child_holds_the_parent_until_a_person_resolves_it(
 #[tokio::test]
 async fn a_met_goal_completes_the_task_and_an_absent_goal_needs_no_judge(
 	#[case] with_goal: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let goal = "Publish the report";
 	let provider = provider(
@@ -332,17 +369,21 @@ async fn a_met_goal_completes_the_task_and_an_absent_goal_needs_no_judge(
 	} else {
 		assert_eq!(s.judge_calls(), 0, "a Task without a Goal needs no judge");
 	}
-	let task = s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		s.f.store.task(outside, &TEST_FIXTURE, s.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status, aidash_domain::TaskStatus::Completed);
 	s.cleanup().await;
 }
 
+/// ADR 0274: a command that the Goal names has no mechanical verdict. The judge
+/// decides, and it sees both the failed command and the later one that quotes it.
 #[rstest::rstest]
 #[tokio::test]
-async fn a_later_shell_call_that_quotes_the_required_command_cannot_clear_its_failure(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+async fn a_failed_command_reaches_the_goal_judge_beside_a_later_one_that_quotes_it(
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 	let provider = provider(|_| answer("Done."), |_| verdict("met", "Done"));
@@ -407,32 +448,41 @@ async fn a_later_shell_call_that_quotes_the_required_command_cannot_clear_its_fa
 			.unwrap();
 	}
 
-	let waiting = s.drive().await;
-	let record = waiting
-		.context
-		.goal_judging
-		.last
-		.as_ref()
-		.expect("system Goal verdict");
-	assert_eq!(record.judgment.verdict, Verdict::NotYet);
+	let run = s.drive().await;
+	assert_eq!(run.phase(), RunPhase::Completed, "{run:?}");
+	let record = run.context.goal_judging.last.as_ref().unwrap();
+	assert_eq!(record.judgment.verdict, Verdict::Met);
 	assert!(
-		record
-			.judgment
-			.reason
-			.contains("`cargo test` exited with code 1")
+		record.model.is_some(),
+		"a model gave the verdict: {record:?}"
 	);
-	assert_eq!(s.judge_calls(), 0);
-	assert!(matches!(&waiting.state, RunState::Waiting(wait)
-		if matches!(wait.as_ref(), WaitingState::Human { .. })));
+	assert_eq!(s.judge_calls(), 1);
+	let judged = s
+		.provider
+		.calls_to("/v1/chat/completions")
+		.all()
+		.into_iter()
+		.find(is_judge)
+		.expect("the judge was asked");
+	let results = shell_results(&judged.body_json().unwrap());
+	let seen: Vec<_> = results
+		.iter()
+		.map(|result| {
+			(
+				result["command"].as_str().unwrap(),
+				result["exit_code"].as_i64(),
+			)
+		})
+		.collect();
+	assert!(seen.contains(&("cargo test", Some(1))), "{seen:?}");
+	assert!(seen.contains(&("echo 'cargo test'", Some(0))), "{seen:?}");
 	s.cleanup().await;
 }
 
 #[rstest::rstest]
 #[tokio::test]
 async fn replaying_a_failed_completion_preserves_its_failure(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_domain::{TaskStatus, deliverable::Completion};
 	use aidash_server::federation::Home;
@@ -440,7 +490,11 @@ async fn replaying_a_failed_completion_preserves_its_failure(
 	let provider = provider(|_| answer("Done."), |_| verdict("met", "Done"));
 	let s = Scenario::new(fixture, provider, None).await;
 	let run = s.run().await;
-	let task = s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		s.f.store.task(outside, &TEST_FIXTURE, s.task).await
+	})
+	.await
+	.unwrap();
 	s.f.store
 		.transition(
 			&TEST_FIXTURE,
@@ -456,13 +510,30 @@ async fn replaying_a_failed_completion_preserves_its_failure(
 	let mut completion = Completion::new(task.id, &key, "Publish failed".into(), None);
 	completion.harness_failure = Some("Drive publication failed".into());
 	let home = Home::new(s.f.clone(), run);
-	let committed = home.complete(&key, &completion, &[]).await.unwrap();
-	let replay = home.complete(&key, &completion, &[]).await.unwrap();
+	let committed =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.complete(outside, &key, &completion, &[]).await
+		}))
+		.await
+		.unwrap();
+	let replay =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.complete(outside, &key, &completion, &[]).await
+		}))
+		.await
+		.unwrap();
 
 	assert_eq!(replay, committed);
 	assert!(replay.failed());
 	assert_eq!(
-		s.f.store.task(&TEST_FIXTURE, task.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| s
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Failed
 	);
 	s.cleanup().await;
@@ -474,9 +545,7 @@ async fn replaying_a_failed_completion_preserves_its_failure(
 #[rstest::rstest]
 #[tokio::test]
 async fn three_not_yet_verdicts_ask_a_person_and_the_answer_lets_the_run_finish(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let provider = provider(
 		|n| answer(&format!("Attempt {n}: still working.")),
@@ -547,9 +616,7 @@ async fn three_not_yet_verdicts_ask_a_person_and_the_answer_lets_the_run_finish(
 #[tokio::test]
 async fn a_judge_that_fails_twice_asks_a_person(
 	#[case] server_error: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let provider = provider(
 		|_| answer("Everything is done."),
@@ -592,9 +659,7 @@ async fn a_judge_that_fails_twice_asks_a_person(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_goal_judge_waits_for_a_shared_provider_outage_to_recover(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let provider = provider(
 		|_| answer("The report is published."),
@@ -632,9 +697,7 @@ async fn a_goal_judge_waits_for_a_shared_provider_outage_to_recover(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_impossible_goal_fails_the_run_after_recording_the_completion(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let provider = provider(
 		|_| answer("I cannot do this."),
@@ -655,7 +718,11 @@ async fn an_impossible_goal_fails_the_run_after_recording_the_completion(
 		Some(Verdict::Impossible),
 		"{run:?}"
 	);
-	let task = s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		s.f.store.task(outside, &TEST_FIXTURE, s.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status, aidash_domain::TaskStatus::Failed);
 	s.cleanup().await;
 }
@@ -674,9 +741,7 @@ fn final_answer(attachments: Value) -> MockResponse {
 #[tokio::test]
 async fn an_unpublishable_final_answer_is_told_to_the_model_once(
 	#[case] repeated: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let provider = provider(
 		move |n| {
@@ -729,9 +794,7 @@ async fn an_unpublishable_final_answer_is_told_to_the_model_once(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_chat_reply_keeps_provider_url_citations_without_private_reasoning(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let provider = MockServiceWorker::new();
 	provider.handle(
@@ -779,9 +842,7 @@ async fn a_chat_reply_keeps_provider_url_citations_without_private_reasoning(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_oversized_provider_rejection_fails_once_without_the_private_body(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let provider = MockServiceWorker::new();
 	provider

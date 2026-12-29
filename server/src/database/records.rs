@@ -49,6 +49,7 @@ record!(Thread {
 	node,
 	title,
 	created_by,
+	completion_review,
 	revision,
 	created_at
 });

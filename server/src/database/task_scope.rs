@@ -46,9 +46,20 @@ impl CapturedTaskScope {
 		}
 	}
 
-	pub(crate) async fn scope<T>(self, work: impl Future<Output = T> + Send) -> T {
+	pub(crate) fn scope<'a, T: 'a>(
+		self,
+		work: impl Future<Output = T> + Send + 'a,
+	) -> impl Future<Output = T> + Send + 'a {
+		// Box before entering the async state machine so callers never embed `work` inline.
+		let work: Pin<Box<dyn Future<Output = T> + Send + 'a>> = Box::pin(work);
+		self.scope_boxed(work)
+	}
+
+	async fn scope_boxed<'a, T: 'a>(
+		self,
+		mut work: Pin<Box<dyn Future<Output = T> + Send + 'a>>,
+	) -> T {
 		// Boxed, so that a layer the caller did not have leaves no trace.
-		let mut work: Pin<Box<dyn Future<Output = T> + Send + '_>> = Box::pin(work);
 		if self.distribution {
 			work = Box::pin(distribution::covered(work));
 		}

@@ -10,6 +10,7 @@
 use super::repository::{UPLOADS, col, idle};
 use crate::{Result, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_domain::uploads::{Action, Assembly};
 use chrono::Utc;
 use reinhardt::db::backends::TransactionExecutor as _;
 use reinhardt::db::orm::execution::convert_values;
@@ -32,6 +33,7 @@ const DELETES: Duration = Duration::from_secs(60);
 /// Releases expired blob reservations, every page of them in one pass: a
 /// writer that gives up expires a whole chunk at once, far more than one page.
 pub(crate) async fn release(
+	outside: &mut aidash_application::OutsideTx,
 	store: Store,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> crate::Result<()> {
@@ -40,7 +42,7 @@ pub(crate) async fn release(
 		loop {
 			match store
 				.capabilities
-				.reap_transfers(&store.pool, after, DELETES)
+				.reap_transfers(outside, &store.pool, after, DELETES)
 				.await
 			{
 				Ok(next) => after = next,
@@ -53,6 +55,9 @@ pub(crate) async fn release(
 				break;
 			}
 		}
+		outside
+			.require_disposed("the next pass")
+			.map_err(aidash_application::Error::from)?;
 		tokio::select! {
 			_ = stopping.changed() => {},
 			_ = tokio::time::sleep(SWEEP) => {},
@@ -62,30 +67,37 @@ pub(crate) async fn release(
 }
 
 pub(crate) async fn run(
+	outside: &mut aidash_application::OutsideTx,
 	store: Store,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> crate::Result<()> {
 	while !*stopping.borrow() {
-		if let Err(error) = sweep(&store).await {
+		if let Err(error) = sweep(outside, &store).await {
 			tracing::warn!(%error, "expired upload sweep failed");
 		}
-		if let Err(error) = resume_assemblies(&store).await {
+		if let Err(error) = resume_assemblies(outside, &store).await {
 			tracing::warn!(%error, "unassembled upload sweep failed");
 		}
+		outside
+			.require_disposed("the next pass")
+			.map_err(aidash_application::Error::from)?;
 		let _ = tokio::time::timeout(SWEEP, stopping.changed()).await;
 	}
 	Ok(())
 }
 
 /// Removes every expired upload, a batch at a time. Returns how many went.
-pub(crate) async fn sweep(store: &Store) -> Result<u64> {
+pub(crate) async fn sweep(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<u64> {
 	let mut removed = 0;
 	loop {
 		let now = Utc::now();
 		// An upload a request or an assembly holds is left for the next
 		// sweep rather than waited for.
 		let expired = Query::select()
-			.column(Alias::new("id"))
+			.columns(["id", "expires_at"].map(Alias::new))
 			.from(Alias::new(UPLOADS))
 			.and_where(col("expires_at").lte(Expr::value(now)))
 			.and_where(idle())
@@ -95,17 +107,27 @@ pub(crate) async fn sweep(store: &Store) -> Result<u64> {
 		// admitted just before the lock may now protect the parts.
 		let count = store
 			.pool
-			.atomic(&MAINTENANCE, async |tx| {
-				let candidates = crate::database::lock_order::locked_ids(
+			.atomic_with(outside, &MAINTENANCE, async |tx| {
+				let rows = crate::database::lock_order::query_all(
 					tx,
 					crate::database::lock_order::LockResource::CoreTusUploads,
 					vec![crate::database::lock_order::LockKey::All],
 					crate::database::lock_order::LockMode::Update,
 					Some(crate::database::lock_order::NonBlocking::SkipLocked),
 					expired,
-					"id",
+					None,
+					Some("id"),
 				)
 				.await?;
+				let mut candidates = Vec::with_capacity(rows.len());
+				for row in rows {
+					let id: uuid::Uuid = row.try_get("id")?;
+					let expires_at: chrono::DateTime<Utc> = row.try_get("expires_at")?;
+					// The indexed idle predicate supplies the transfer observation. Recheck it in DELETE.
+					if Assembly::cleanup_idle(expires_at, now) == Action::Remove {
+						candidates.push(id);
+					}
+				}
 				if candidates.is_empty() {
 					return Ok(0);
 				}
@@ -134,7 +156,10 @@ const RESUMED: u64 = 64;
 /// Starts the assembly of every fully received, unassembled upload that no
 /// assembly on this replica runs. One running on another replica holds the
 /// upload, so the assembly started here waits its turn and finds it done.
-pub(crate) async fn resume_assemblies(store: &Store) -> Result<usize> {
+pub(crate) async fn resume_assemblies(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<usize> {
 	#[derive(serde::Deserialize)]
 	struct Received {
 		id: uuid::Uuid,
@@ -153,7 +178,7 @@ pub(crate) async fn resume_assemblies(store: &Store) -> Result<usize> {
 		.to_owned();
 	let received = store
 		.pool
-		.atomic(&MAINTENANCE, async |tx| {
+		.atomic_with(outside, &MAINTENANCE, async |tx| {
 			super::repository::rows::<Received>(tx, &query).await
 		})
 		.await?;

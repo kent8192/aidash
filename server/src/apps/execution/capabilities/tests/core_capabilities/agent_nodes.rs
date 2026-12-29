@@ -2,6 +2,7 @@
 //! what each flow made, and one action stops a flow (#1012, ADR 0143).
 use super::*;
 use aidash_server::apps::identity::services::nodes::agent_tool as node_tool;
+use aidash_server::database::test_root;
 use common::duty_tools::agent_tool as duty_tool;
 use reinhardt::query::{Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query};
 
@@ -51,22 +52,30 @@ async fn an_agent_creates_a_node_only_when_its_root_person_may(
 	let run = admit(&c).await;
 	let before = live_nodes(&c).await;
 	// Act
-	let created = node_tool(
-		&c.f,
-		&run,
-		"call-1",
-		"node_create",
-		json!({"label": "Research"}),
-	)
+	let created = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-1",
+			"node_create",
+			json!({"label": "Research"}),
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	let retried = node_tool(
-		&c.f,
-		&run,
-		"call-1",
-		"node_create",
-		json!({"label": "Research"}),
-	)
+	let retried = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-1",
+			"node_create",
+			json!({"label": "Research"}),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	// Assert: one Node, recorded as the chain's, and a retry finds it.
@@ -107,13 +116,17 @@ async fn an_agent_creates_a_node_only_when_its_root_person_may(
 		denying(&c, "no-nodes", &["alice"], &["node.create"]),
 	)
 	.await;
-	let refused = node_tool(
-		&c.f,
-		&run,
-		"call-2",
-		"node_create",
-		json!({"label": "Sales"}),
-	)
+	let refused = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-2",
+			"node_create",
+			json!({"label": "Sales"}),
+		)
+		.await
+	})
 	.await;
 	assert!(
 		matches!(&refused, Err(aidash_server::Error::Invalid(message)) if message.contains("node.create")),
@@ -142,19 +155,33 @@ async fn an_agent_deletes_its_own_flows_node_but_not_another_flows(
 	// another Root Task of hers in the same Thread. alice holds `node.delete`.
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let own = node_tool(&c.f, &run, "call-1", "node_create", json!({"label": "Own"}))
+	let own = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-1",
+			"node_create",
+			json!({"label": "Own"}),
+		)
 		.await
-		.unwrap()["node"]
+	})
+	.await
+	.unwrap()["node"]
 		.as_str()
 		.unwrap()
 		.to_owned();
-	let others = node_tool(
-		&c.f,
-		&run,
-		"call-2",
-		"node_create",
-		json!({"label": "Another flow's"}),
-	)
+	let others = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-2",
+			"node_create",
+			json!({"label": "Another flow's"}),
+		)
+		.await
+	})
 	.await
 	.unwrap()["node"]
 		.as_str()
@@ -182,17 +209,42 @@ async fn an_agent_deletes_its_own_flows_node_but_not_another_flows(
 		.await
 		.unwrap();
 	// Act
-	let refused = node_tool(&c.f, &run, "call-3", "node_delete", json!({"node": others})).await;
-	let deleted = node_tool(&c.f, &run, "call-4", "node_delete", json!({"node": own}))
+	let refused = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-3",
+			"node_delete",
+			json!({"node": others}),
+		)
 		.await
-		.unwrap();
-	let default = node_tool(
-		&c.f,
-		&run,
-		"call-5",
-		"node_delete",
-		json!({"node": aidash_domain::nodes::NodeName::derived("acme").as_str()}),
-	)
+	})
+	.await;
+	let deleted = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-4",
+			"node_delete",
+			json!({"node": own}),
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let default = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-5",
+			"node_delete",
+			json!({"node": aidash_domain::nodes::NodeName::derived("acme").as_str()}),
+		)
+		.await
+	})
 	.await;
 	// Assert: the other flow's Node stays; her flow's own is deleted, not purged.
 	assert!(
@@ -242,13 +294,17 @@ async fn stopping_a_flow_cancels_its_runs_ends_its_subnodes_and_pauses_its_dutie
 			.unwrap();
 	assert_eq!(creating, Some(c.task));
 	let subnode = late_subnode::seed_subnode(&c.f, run.id, &[]).await;
-	let node = node_tool(
-		&c.f,
-		&run,
-		"call-2",
-		"node_create",
-		json!({"label": "Made by the flow"}),
-	)
+	let node = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-2",
+			"node_create",
+			json!({"label": "Made by the flow"}),
+		)
+		.await
+	})
 	.await
 	.unwrap()["node"]
 		.as_str()
@@ -256,7 +312,7 @@ async fn stopping_a_flow_cancels_its_runs_ends_its_subnodes_and_pauses_its_dutie
 		.to_owned();
 	let path = format!("/api/tenants/acme/flows/{}/stop", c.task);
 	// A Subject Credential, which an Agent's chain holds, never stops a flow.
-	let (status, refused) = request(&c.app, &c.token, "POST", &path, Value::Null).await;
+	let (status, refused) = c.app.post_as(&c.token, &path, Value::Null).await;
 	assert_eq!(status, 403, "{refused}");
 	// Act
 	let browser = common::BrowserMapping::new(&c.f, "acme", "alice").await;
@@ -335,7 +391,11 @@ async fn stopping_a_flow_cancels_a_tick_that_commits_while_the_stop_waits(
 	let (publication, blocker) = super::lifecycle_tests::hold_event_publication(pool).await;
 	let f = c.f.clone();
 	let scheduler = tokio::spawn(async move {
-		aidash_server::apps::workspaces::services::duties::pass(&f, chrono::Utc::now()).await
+		test_root(async |outside| {
+			aidash_server::apps::workspaces::services::duties::pass(outside, &f, chrono::Utc::now())
+				.await
+		})
+		.await
 	});
 	let stop = async {
 		let tick = super::lifecycle_tests::wait_for_blocked_connection(pool, blocker).await;
@@ -351,14 +411,14 @@ async fn stopping_a_flow_cancels_a_tick_that_commits_while_the_stop_waits(
 	let pass = pass.unwrap().unwrap();
 	assert_eq!(status, 200, "{stopped}");
 	assert_eq!(pass.started.len(), 1, "{pass:?}");
-	let run =
-		c.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == pass.started[0])
-			.expect("the Duty started a Run");
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == pass.started[0])
+	.expect("the Duty started a Run");
 	assert_eq!(
 		run.control,
 		aidash_domain::RunControl::Cancelled,
@@ -386,12 +446,12 @@ async fn thread_reads_and_streams_use_the_nodes_policy_attributes(
 	#[case] expected: u16,
 ) {
 	let c = capability_fixture.await;
-	let thread =
-		c.f.store
-			.task(&TEST_FIXTURE, c.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, c.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let relabel = Query::update()
 		.table(Alias::new("nodes"))
@@ -420,15 +480,11 @@ async fn thread_reads_and_streams_use_the_nodes_policy_attributes(
 	common::replace_policy(&c.f.store, "acme", policy).await;
 	let token = common::subject_credential(&c.f.store, "acme", "bob").await;
 
-	let (read_status, body) = request(
-		&c.app,
-		&token,
-		"GET",
-		&format!("/api/threads/{thread}"),
-		Value::Null,
-	)
-	.await;
-	let (list_status, page) = request(&c.app, &token, "GET", "/api/threads", Value::Null).await;
+	let (read_status, body) = c
+		.app
+		.get_as(&token, &format!("/api/threads/{thread}"))
+		.await;
+	let (list_status, page) = c.app.get_as(&token, "/api/threads").await;
 	assert_eq!(list_status, 200, "{page}");
 	let listed = page["items"]
 		.as_array()
@@ -564,14 +620,13 @@ async fn disabling_the_creating_agent_deletes_its_subnodes(
 	assert_eq!(subnode_end(&c, subnode).await, ("active".into(), None));
 	// Act
 	if withdraw {
-		let (status, bindings) = request(
-			&c.app,
-			&c.token,
-			"GET",
-			&format!("/api/authorization/acme/catalog?node={node}"),
-			Value::Null,
-		)
-		.await;
+		let (status, bindings) = c
+			.app
+			.get_as(
+				&c.token,
+				&format!("/api/authorization/acme/catalog?node={node}"),
+			)
+			.await;
 		assert_eq!(status, 200, "{bindings}");
 		let binding = bindings
 			.as_array()
@@ -582,15 +637,15 @@ async fn disabling_the_creating_agent_deletes_its_subnodes(
 			})
 			.cloned()
 			.unwrap_or_else(|| panic!("research@1.1.0 is approved: {bindings}"));
-		let (status, withdrawn) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			"/api/authorization/acme/catalog",
-			json!({"node": node, "entry": {"id": "research", "version": "1.1.0"},
+		let (status, withdrawn) = c
+			.app
+			.post_as(
+				&c.token,
+				"/api/authorization/acme/catalog",
+				json!({"node": node, "entry": {"id": "research", "version": "1.1.0"},
 				"expected_revision": binding["revision"], "enabled": false, "scope": "node"}),
-		)
-		.await;
+			)
+			.await;
 		assert_eq!(status, 200, "{withdrawn}");
 		assert_eq!(withdrawn["enabled"], false, "{withdrawn}");
 	} else {
@@ -646,13 +701,17 @@ async fn the_org_chart_shows_each_person_what_they_may_see(
 	// default Node, reads no Thread of hers and administers nothing.
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let node = node_tool(
-		&c.f,
-		&run,
-		"call-1",
-		"node_create",
-		json!({"label": "Research"}),
-	)
+	let node = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-1",
+			"node_create",
+			json!({"label": "Research"}),
+		)
+		.await
+	})
 	.await
 	.unwrap()["node"]
 		.as_str()
@@ -794,7 +853,7 @@ async fn the_org_chart_shows_each_person_what_they_may_see(
 	assert_eq!(bob_home["duties"][0]["flow"], json!(c.task));
 	assert_eq!(bob_home["hidden_duties"], 0);
 	// A Subject Credential reads no org chart.
-	let (status, _) = request(&c.app, &c.token, "GET", path, Value::Null).await;
+	let (status, _) = c.app.get_as(&c.token, path).await;
 	assert_eq!(status, 403);
 	c.close().await;
 }
@@ -900,20 +959,26 @@ async fn a_soft_limit_mail_that_fails_is_sent_again_on_the_next_pass(
 	c.f.config.smtp = Some(smtp(closed.local_addr().unwrap().port()));
 	drop(closed);
 	// Act
-	let failed = aidash_server::apps::identity::services::budgets::notice_pass(&c.f)
-		.await
-		.unwrap();
+	let failed = test_root(async |outside| {
+		aidash_server::apps::identity::services::budgets::notice_pass(outside, &c.f).await
+	})
+	.await
+	.unwrap();
 	// Assert: nothing was sent and the window has one pending notice.
 	assert_eq!(failed, 0);
 	assert_eq!(notices(&c, budget).await, 1);
 	// Act: the next pass goes through (no SMTP settings: recorded only).
 	c.f.config.smtp = None;
-	let sent = aidash_server::apps::identity::services::budgets::notice_pass(&c.f)
-		.await
-		.unwrap();
-	let again = aidash_server::apps::identity::services::budgets::notice_pass(&c.f)
-		.await
-		.unwrap();
+	let sent = test_root(async |outside| {
+		aidash_server::apps::identity::services::budgets::notice_pass(outside, &c.f).await
+	})
+	.await
+	.unwrap();
+	let again = test_root(async |outside| {
+		aidash_server::apps::identity::services::budgets::notice_pass(outside, &c.f).await
+	})
+	.await
+	.unwrap();
 	// Assert
 	assert_eq!((sent, again), (1, 0));
 	assert_eq!(notices(&c, budget).await, 1);
@@ -934,7 +999,11 @@ async fn a_soft_limit_mail_is_retried_after_the_sending_replica_stops(
 	let budget = over_soft_limit(&c, "total").await;
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	c.f.config.smtp = Some(smtp(listener.local_addr().unwrap().port()));
-	let mut sending = Box::pin(notice_pass(&c.f));
+	// Another replica's pass has a root of its own, so it runs on a task of its own.
+	let mut sending = tokio::spawn({
+		let f = c.f.clone();
+		async move { test_root(async |outside| notice_pass(outside, &f).await).await }
+	});
 	// A TCP connection has opened, but the peer has sent no SMTP greeting.
 	let (connection, _) = timeout(Duration::from_secs(10), async {
 		tokio::select! {
@@ -945,14 +1014,18 @@ async fn a_soft_limit_mail_is_retried_after_the_sending_replica_stops(
 	.await
 	.unwrap();
 	assert_eq!(
-		timeout(Duration::from_secs(10), notice_pass(&c.f))
-			.await
-			.unwrap()
-			.unwrap(),
+		timeout(
+			Duration::from_secs(10),
+			test_root(async |outside| notice_pass(outside, &c.f).await)
+		)
+		.await
+		.unwrap()
+		.unwrap(),
 		0,
 		"the claim is still leased"
 	);
-	drop(sending);
+	sending.abort();
+	assert!(sending.await.unwrap_err().is_cancelled());
 	drop(connection);
 	let pool = c.f.store.pool.fixture_driver();
 	let sent = Query::select()
@@ -1005,7 +1078,21 @@ async fn a_soft_limit_mail_is_retried_after_the_sending_replica_stops(
 	};
 	let ((first, second), delivered) = timeout(Duration::from_secs(10), async {
 		tokio::join!(
-			async { tokio::join!(notice_pass(&c.f), notice_pass(&c.f)) },
+			async {
+				tokio::join!(
+					async {
+						tokio::spawn({
+							let f = c.f.clone();
+							async move {
+								test_root(async |outside| notice_pass(outside, &f).await).await
+							}
+						})
+						.await
+						.unwrap()
+					},
+					test_root(async |outside| notice_pass(outside, &c.f).await)
+				)
+			},
 			smtp_peer
 		)
 	})
@@ -1013,7 +1100,12 @@ async fn a_soft_limit_mail_is_retried_after_the_sending_replica_stops(
 	.unwrap();
 	assert_eq!(first.unwrap() + second.unwrap(), 1);
 	assert!(delivered);
-	assert_eq!(notice_pass(&c.f).await.unwrap(), 0);
+	assert_eq!(
+		test_root(async |outside| notice_pass(outside, &c.f).await)
+			.await
+			.unwrap(),
+		0
+	);
 	assert!(
 		sqlx::query_scalar::<_, bool>(&sent)
 			.fetch_one(pool)

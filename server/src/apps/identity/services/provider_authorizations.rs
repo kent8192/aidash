@@ -105,7 +105,7 @@ impl ProviderAuthorizations {
 		let config = oidc::required_config(f)?;
 		let provider = Provider::credential(&provider)?;
 		let origin = crate::dashboard_auth::required_origin(origin)?;
-		let session = oidc::browser_session_from_headers(f, &headers).await?;
+		let session = oidc::browser_session_from_headers(outside, f, &headers).await?;
 		if session.id != origin.session()?.id {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::WrongScope,
@@ -163,7 +163,7 @@ impl ProviderAuthorizations {
 			.return_to(return_to)
 			.expires_at(Utc::now() + Duration::minutes(authorization::LIFETIME_MINUTES))
 			.finish();
-		pending.reserve(&f.store.pool).await?;
+		pending.reserve(outside, &f.store.pool).await?;
 		let mut response = Response::ok().with_json(&Started {
 			authorization_url: request.url,
 		})?;
@@ -200,14 +200,15 @@ impl ProviderAuthorizations {
 		let provider = Provider::credential(&provider)?;
 		let pending = match (query.state.as_deref(), query.code.as_deref()) {
 			(Some(state), _) => {
-				ProviderAuthorization::consume(&f.store.pool, hex_digest(state)).await?
+				ProviderAuthorization::consume(outside, &f.store.pool, hex_digest(state)).await?
 			}
 			// OpenRouter omits `state` when the user declines. That denial alone is
 			// correlated through the browser binding and session; it never
 			// reaches an exchange, and a code without `state` stays refused.
 			(None, None) => {
-				let session = oidc::browser_session_from_headers(f, &headers).await?;
+				let session = oidc::browser_session_from_headers(outside, f, &headers).await?;
 				ProviderAuthorization::consume_declined(
+					outside,
 					&f.store.pool,
 					hex_digest(browser),
 					provider.id(),
@@ -223,7 +224,7 @@ impl ProviderAuthorizations {
 		{
 			return Err(Error::Unauthorized);
 		}
-		let session = oidc::browser_session_from_headers(f, &headers).await?;
+		let session = oidc::browser_session_from_headers(outside, f, &headers).await?;
 		if session.id != pending.session_id {
 			return Err(Error::Unauthorized);
 		}
@@ -234,7 +235,7 @@ impl ProviderAuthorizations {
 			"x-aidash-context",
 			pending.context.parse().map_err(|_| Error::Unauthorized)?,
 		);
-		let (actor, origin) = oidc::actor_from_headers(f, &scoped, &Method::GET).await?;
+		let (actor, origin) = oidc::actor_from_headers(outside, f, &scoped, &Method::GET).await?;
 		if origin.session()?.id != pending.session_id {
 			return Err(Error::Unauthorized);
 		}

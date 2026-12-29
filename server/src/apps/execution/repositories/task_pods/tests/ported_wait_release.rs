@@ -13,6 +13,8 @@ use crate::apps::execution::repositories::{
 };
 use crate::authorization::access::Access;
 use crate::config::ScratchOperatorPolicy;
+use crate::database::fixture::AccessFixture as _;
+use crate::database::test_root;
 use aidash_application::{
 	capabilities::files::ScratchQuery,
 	ports::capabilities::files::{Limits, ScratchSource},
@@ -223,6 +225,8 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		mark_work_queue_item(&mut tx, "acme", task).await.unwrap();
+		tx.commit().await.unwrap();
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		let waited = try_place(
 			&rig.store,
 			&mut tx,
@@ -236,6 +240,8 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 		.unwrap();
 		assert!(matches!(waited, Err(PlacementWait::Checkpoint(None))));
 
+		tx.commit().await.unwrap();
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		let err = capacity_wait_with_live(
 			&mut tx,
 			"acme",
@@ -264,7 +270,7 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 	}
 
 	// wait_release::maintain skips checkpoint waits while Saving continues.
-	super::super::wait_release::maintain(&rig.store)
+	test_root(async |outside| super::super::wait_release::maintain(outside, &rig.store).await)
 		.await
 		.unwrap();
 	let kind: Option<String> =
@@ -276,25 +282,15 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 	assert_eq!(kind.as_deref(), Some("checkpoint"));
 
 	// Finish Stow and verify placement succeeds cleanly.
-	{
-		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		stow(&rig.store, &mut tx, layer, &[("work/resumed.txt", b"ok")]).await;
-		let Ok(resumed) = try_place(
-			&rig.store,
-			&mut tx,
-			"acme",
-			rig.space,
-			task,
-			&rig.settings,
-			None,
-		)
-		.await
-		.unwrap() else {
-			panic!("stowed Layer resumes placement");
-		};
-		assert!(resumed.fence.pod_generation > placed.fence.pod_generation);
-		tx.commit().await.unwrap();
-	}
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	stow(&rig.store, &mut tx, layer, &[("work/resumed.txt", b"ok")]).await;
+	tx.commit().await.unwrap();
+	let resumed = resume(&rig.store, &rig.scope, rig.space, task, &rig.settings).await;
+	assert!(resumed.fence.pod_generation > placed.fence.pod_generation);
+	assert_eq!(
+		patched(&rig.store, &resumed).await,
+		BTreeMap::from([("resumed.txt".to_owned(), Some(b"ok".to_vec()))])
+	);
 }
 
 #[rstest::rstest]
@@ -344,14 +340,18 @@ async fn asynchronous_stow_retries_volume_delete_before_waiter_places_and_folds_
 		tx.commit().await.unwrap();
 	}
 
-	let outcome = super::super::wait_release::release_for_capacity(
-		&rig.store,
-		"acme",
-		rig.space,
-		waiter,
-		false,
-		Some(&rig.settings),
-	)
+	let outcome = test_root(async |outside| {
+		super::super::wait_release::release_for_capacity(
+			outside,
+			&rig.store,
+			"acme",
+			rig.space,
+			waiter,
+			false,
+			Some(&rig.settings),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(outcome.released_any);
@@ -361,12 +361,19 @@ async fn asynchronous_stow_retries_volume_delete_before_waiter_places_and_folds_
 		PodState::Draining
 	);
 
-	// Outbox pass 1: StopPod -> PodGone(Stopped) -> Saving + TakeSnapshot.
-	outbox::run(&rig.store).await.unwrap();
-	assert_eq!(rig.slot(holder_layer).await.layer.state, LayerState::Saving);
+	// Outbox pass 1: TakeSnapshot streams tar from live Draining Pod -> Releasing + StopPod.
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	assert_eq!(
-		rig.slot(holder_layer).await.pod.unwrap().state,
-		PodState::Stopped
+		rig.slot(holder_layer).await.layer.state,
+		LayerState::Releasing
+	);
+	assert!(
+		rig.commands(holder_layer)
+			.await
+			.iter()
+			.any(|c| matches!(c, Command::StopPod { .. }))
 	);
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
@@ -385,11 +392,17 @@ async fn asynchronous_stow_retries_volume_delete_before_waiter_places_and_folds_
 		tx.commit().await.unwrap();
 	}
 
-	// Outbox pass 2: TakeSnapshot streams tar and registers blob -> Releasing + DeleteVolume.
-	outbox::run(&rig.store).await.unwrap();
+	// Outbox pass 2: StopPod -> PodGone(Stopped) -> DeleteVolume queued.
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	assert_eq!(
 		rig.slot(holder_layer).await.layer.state,
 		LayerState::Releasing
+	);
+	assert_eq!(
+		rig.slot(holder_layer).await.pod.unwrap().state,
+		PodState::Stopped
 	);
 	assert!(
 		rig.commands(holder_layer)
@@ -400,7 +413,9 @@ async fn asynchronous_stow_retries_volume_delete_before_waiter_places_and_folds_
 
 	// Outbox pass 3: first DeleteVolume returns 500 -> command retries with backoff,
 	// layer stays Releasing with its volume, and waiter still cannot place.
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	assert_eq!(*release_calls.lock().unwrap(), 1);
 	assert_eq!(
 		rig.slot(holder_layer).await.layer.state,
@@ -433,7 +448,9 @@ async fn asynchronous_stow_retries_volume_delete_before_waiter_places_and_folds_
 	.execute(rig.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	assert_eq!(*release_calls.lock().unwrap(), 2);
 	let stowed = rig.slot(holder_layer).await;
 	assert_eq!(stowed.layer.state, LayerState::Stowed);
@@ -462,7 +479,10 @@ async fn asynchronous_stow_retries_volume_delete_before_waiter_places_and_folds_
 		.await
 		.unwrap();
 	settle_trees(&rig.store).await;
-	let base_row = bases::ensure(&rig.store, "acme", rig.space).await.unwrap();
+	let base_row =
+		test_root(async |outside| bases::ensure(outside, &rig.store, "acme", rig.space).await)
+			.await
+			.unwrap();
 	let files = fold::load_base(
 		&rig.store,
 		"acme",
@@ -483,7 +503,8 @@ async fn system_changes(rig: &Rig, task: Uuid) -> crate::Result<Vec<inspection::
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	let plan = inspection::prepare_system_changes(&mut tx, rig.space, task).await?;
 	tx.commit().await.unwrap();
-	inspection::finish_system_changes(&rig.store, plan).await
+	test_root(async |outside| inspection::finish_system_changes(outside, &rig.store, plan).await)
+		.await
 }
 
 /// Read `layer`'s saved tree as a Tool call does: decide under the Run's
@@ -550,9 +571,11 @@ async fn stowed_layer_with_saved_copy_rebases_cleanly_and_restores_on_resume(
 	)
 	.await;
 	rig.step(layer, Event::Wait, now).await;
-	// Drive StopPod -> TakeSnapshot -> DeleteVolume via outbox into Stowed.
+	// Drive TakeSnapshot -> StopPod -> DeleteVolume via outbox into Stowed.
 	for _ in 0..3 {
-		outbox::run(&rig.store).await.unwrap();
+		test_root(async |outside| outbox::run(outside, &rig.store).await)
+			.await
+			.unwrap();
 	}
 	let stowed = rig.slot(layer).await;
 	assert_eq!(stowed.layer.state, LayerState::Stowed);
@@ -583,20 +606,26 @@ async fn stowed_layer_with_saved_copy_rebases_cleanly_and_restores_on_resume(
 		fixtures::store_blobs(&rig.store, "acme", [b"other change".to_vec()]).await[0];
 	let next_base =
 		SpaceBaseManifest::new([("other/file.txt".to_string(), other_digest)].into()).unwrap();
-	rig.store
-		.publish(
-			"acme",
-			rig.space,
-			Some(placed.base_manifest.parse().unwrap()),
-			&next_base,
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		rig.store
+			.publish(
+				outside,
+				"acme",
+				rig.space,
+				Some(placed.base_manifest.parse().unwrap()),
+				&next_base,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 
 	// Clean rebase updates base_version_id and space_ancestor_id without conflict notices.
-	let notices = stint::start_task(&rig.store, task, "acme", Uuid::new_v4())
-		.await
-		.unwrap();
+	let notices = test_root(async |outside| {
+		stint::start_task(outside, &rig.store, task, "acme", Uuid::new_v4()).await
+	})
+	.await
+	.unwrap();
 	assert!(notices.is_empty(), "{notices:?}");
 	let rebased = rig.rows(layer).await.layer;
 	assert_ne!(rebased.base_version_id, before_rows.base_version_id);
@@ -617,6 +646,10 @@ async fn stowed_layer_with_saved_copy_rebases_cleanly_and_restores_on_resume(
 	// Resuming issues EnsurePod restoring from the saved copy (not fresh).
 	let (_, resumed) = rig.place(task).await;
 	assert!(resumed.fence.pod_generation > placed.fence.pod_generation);
+	assert_eq!(
+		patched(&rig.store, &resumed).await,
+		BTreeMap::from([("holder.txt".to_owned(), Some(b"holder data".to_vec()))])
+	);
 	let commands = rig.commands(layer).await;
 	assert!(commands.iter().any(|c| matches!(
 		c,
@@ -663,7 +696,9 @@ async fn running_task_with_missing_volume_recovers_from_saved_stint_and_reads_sy
 	let gen_task = after_stint.step.slot.layer.task_generation;
 
 	// Save the Stint copy via outbox (populates blob store + restore_bytes).
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let cp = rig
 		.slot(layer)
 		.await
@@ -730,6 +765,10 @@ async fn running_task_with_missing_volume_recovers_from_saved_stint_and_reads_sy
 	// Resuming restores from the verified Stint copy.
 	let (_, resumed) = rig.place(task).await;
 	assert!(resumed.fence.pod_generation > placed.fence.pod_generation);
+	assert_eq!(
+		patched(&rig.store, &resumed).await,
+		BTreeMap::from([("app.txt".to_owned(), Some(b"app".to_vec()))])
+	);
 	assert!(rig.commands(layer).await.iter().any(|c| matches!(
 		c,
 		Command::EnsurePod {
@@ -765,7 +804,9 @@ async fn a_live_volume_is_inspected_past_its_last_saved_tree(#[future] database:
 	.await;
 	let stint_id = rig.stint(task).await;
 	rig.step(layer, Event::StintEnded { stint_id }, now).await;
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let saved = rig.rows(layer).await.checkpoints.pop().unwrap();
 	assert_eq!(saved.state, CheckpointState::Saved.as_str());
 	rig.step(
@@ -844,7 +885,9 @@ async fn a_late_unnamed_delete_cannot_substitute_the_successors_generation(
 			.count(),
 		2
 	);
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	assert_eq!(*calls.lock().unwrap(), 0);
 	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Releasing);
 	assert_eq!(
@@ -940,8 +983,12 @@ async fn an_unbound_delete_from_before_a_hand_over_never_reaches_the_successor(
 	)
 	.await;
 	assert_eq!(deletions(&rig, layer).await.len(), 2);
-	outbox::run(&rig.store).await.unwrap();
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	assert_eq!(*calls.lock().unwrap(), 0);
 	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Releasing);
 	let generation = rig.slot(layer).await.layer.task_generation.get();
@@ -990,14 +1037,18 @@ async fn an_unbound_delete_is_reissued_for_the_owner_still_releasing(
 	unbind(&rig, old).await;
 	// The first pass retires the unbound row and queues a bound one; the
 	// unbound row itself never reaches the Runner.
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let generation = rig.slot(layer).await.layer.task_generation.get();
 	let reissued = deletions(&rig, layer).await;
 	assert!(reissued.iter().all(|row| row.id != old_id));
 	if let [row] = reissued.as_slice() {
 		assert_eq!(lifecycle::deletion_generation(row), Some(generation));
 	}
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	assert_eq!(*calls.lock().unwrap(), 1);
 	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Released);
 	assert!(deletions(&rig, layer).await.is_empty());

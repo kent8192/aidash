@@ -23,6 +23,7 @@ use aidash_domain::conductor_wait::AbandoningWait;
 use aidash_domain::media::{MediaSourceRef, PageImageOrigin, PageImageSelection};
 use aidash_domain::{RunControl, RunControlAction, RunState, WaitingState};
 use aidash_server::authorization::services::execution::{StepAuthority, testing};
+use aidash_server::database::test_root;
 use std::collections::{BTreeMap, BTreeSet};
 
 // ---------------------------------------------------------------- the router
@@ -67,6 +68,21 @@ impl Script {
 
 	fn member(&mut self, id: &str, turns: impl IntoIterator<Item = Value>) {
 		self.members.insert(id.into(), replies(turns));
+	}
+
+	fn queue_scan(&mut self, item: &str, instruction: &str, confirmation: &str) {
+		self.member(
+			"feeder",
+			[
+				call(
+					"queue_enqueue",
+					json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+						{"item_id":item,"instruction":instruction}
+					]}),
+				),
+				say(confirmation),
+			],
+		);
 	}
 
 	fn seat(&mut self, id: &str, item: &str, turns: impl IntoIterator<Item = Value>) {
@@ -417,7 +433,11 @@ where
 }
 
 async fn conductor(s: &Scenario) -> Run {
-	s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap()
+	aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+	})
+	.await
+	.unwrap()
 }
 
 /// The Card's ledger row as PostgreSQL holds it. Every read checks that the
@@ -504,11 +524,19 @@ async fn member_runs(s: &Scenario, id: &str) -> Vec<Run> {
 	let store = &s.runtime.store;
 	let marker = seat_marker(id);
 	let mut runs = Vec::new();
-	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+	for run in
+		aidash_server::database::test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+	{
 		if run.id == s.run {
 			continue;
 		}
-		let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+		let task = aidash_server::database::test_root(async |outside| {
+			store.task(outside, &TEST_FIXTURE, run.task_id).await
+		})
+		.await
+		.unwrap();
 		if task.title == id || task.description.contains(&marker) {
 			runs.push(run);
 		}
@@ -517,15 +545,22 @@ async fn member_runs(s: &Scenario, id: &str) -> Vec<Run> {
 }
 
 async fn run(s: &Scenario, id: Uuid) -> Run {
-	s.runtime.store.run(&TEST_FIXTURE, id).await.unwrap()
+	aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, id).await
+	})
+	.await
+	.unwrap()
 }
 
 async fn inputs(s: &Scenario, run: Uuid) -> Vec<aidash_domain::run_input::RunInput> {
-	s.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, run)
-		.await
-		.unwrap()
+	test_root(async |outside| {
+		s.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, run)
+			.await
+	})
+	.await
+	.unwrap()
 }
 
 /// The replies a Run received from its Conductor Requests.
@@ -672,7 +707,29 @@ fn receipts(run: &Run, tool: &str) -> Vec<Value> {
 /// The Conductor's step authority for a call the test makes in its place.
 async fn authority(s: &Scenario) -> (StepAuthority, Run) {
 	let root = conductor(s).await;
-	(StepAuthority::begin(&s.runtime, &root).await.unwrap(), root)
+	(
+		test_root(async |outside| StepAuthority::begin(outside, &s.runtime, &root).await)
+			.await
+			.unwrap(),
+		root,
+	)
+}
+
+async fn resume_pages(
+	s: &Scenario,
+	authority: &StepAuthority,
+	root: &Run,
+	key: &str,
+) -> aidash_server::Result<Value> {
+	authority
+		.team_call(
+			&s.runtime,
+			root,
+			"queue_resume",
+			json!({"queue":PAGES_QUEUE}),
+			key,
+		)
+		.await
 }
 
 /// Wait until the Conductor holds on the person again and answer nothing.
@@ -809,8 +866,17 @@ async fn a_rejected_plan_proposal_wakes_its_proposer_with_the_reason(
 	let mut script = Script::team(&["w", "h"]);
 	script.conductor = plan_opening(&plan(0, [plan_task("check", pair("w", "h"))]));
 	let mut seen = Seen::default();
+	let mut reject_loaded = false;
+	let mut pending_reject: Option<String> = None;
 	let mut retry: Option<String> = None;
 	script.brain = Some(Box::new(move |text: &str| {
+		if let Some(proposal) = pending_reject.take() {
+			retry = Some(proposal.clone());
+			return call(
+				"task_plan_reject",
+				json!({"proposal":proposal,"reason":"  "}),
+			);
+		}
 		if let Some(proposal) = retry.take() {
 			return call(
 				"task_plan_reject",
@@ -818,6 +884,11 @@ async fn a_rejected_plan_proposal_wakes_its_proposer_with_the_reason(
 			);
 		}
 		match seen.next(text).and_then(|notice| notice.proposal) {
+			Some(proposal) if !reject_loaded => {
+				reject_loaded = true;
+				pending_reject = Some(proposal);
+				call("capability_load", json!({"alias": "task_plan_reject"}))
+			}
 			Some(proposal) => {
 				retry = Some(proposal.clone());
 				call(
@@ -1211,12 +1282,14 @@ async fn a_pending_delivery_never_resumes_the_participant_on_an_unrelated_input(
 	);
 	assert_wait_parity(&s).await;
 	// The gate a woken Participant consults keeps it parked: no resume.
-	let gate = s
-		.runtime
-		.store
-		.conductor_reply(&TEST_FIXTURE, &asker, request)
-		.await
-		.unwrap();
+	let gate = test_root(async |outside| {
+		s.runtime
+			.store
+			.conductor_reply(outside, &TEST_FIXTURE, &asker, request)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		matches!(
 			gate,
@@ -1687,18 +1760,7 @@ async fn an_unread_reply_follows_the_seat_to_the_run_that_replaces_its_reader(
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&ocr_topology());
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"page-1","instruction":"Read page 1."}
-				]}),
-			),
-			say("The page is queued."),
-		],
-	);
+	script.queue_scan("page-1", "Read page 1.", "The page is queued.");
 	// The provider refuses the request that carries the reply. The Run ends
 	// there: the reply reached it, but no accepted request ever held it.
 	script.seat(
@@ -2547,18 +2609,7 @@ async fn an_item_moves_only_once_every_lost_call_is_confirmed(
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&ocr_topology());
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"page-1","instruction":"Read page 1."}
-				]}),
-			),
-			say("The page is queued."),
-		],
-	);
+	script.queue_scan("page-1", "Read page 1.", "The page is queued.");
 	script.seat(
 		"reader",
 		"page-1",
@@ -2679,18 +2730,7 @@ async fn a_waiting_item_request_never_fails_the_item(
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&ocr_topology());
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"page-1","instruction":"Read page 1."}
-				]}),
-			),
-			say("The page is queued."),
-		],
-	);
+	script.queue_scan("page-1", "Read page 1.", "The page is queued.");
 	script.seat(
 		"reader",
 		"page-1",
@@ -2739,6 +2779,14 @@ async fn a_waiting_item_request_never_fails_the_item(
 		)
 		.await
 		.unwrap();
+	// The item goes on, so the Conductor may wait for its team again.
+	let tasks = conductor(&s).await.recovery.team_tasks;
+	assert_eq!(
+		testing::conductor_wait(&s.runtime, s.run, Some(AbandoningWait::TeamWait), &tasks)
+			.await
+			.unwrap(),
+		None
+	);
 	drive(&s, "the item seat resumes with the answer", || async {
 		prompts(&shared, "reader/page-1").len() >= 2
 	})
@@ -2807,7 +2855,11 @@ async fn a_wait_needs_a_live_proof_even_with_nothing_runnable(
 			.control(&TEST_FIXTURE, asker.id, action)
 			.await
 			.unwrap();
-		let stopped = s.runtime.store.run(&TEST_FIXTURE, asker.id).await.unwrap();
+		let stopped = aidash_server::database::test_root(async |outside| {
+			s.runtime.store.run(outside, &TEST_FIXTURE, asker.id).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(stopped.control, control);
 		assert_eq!(
 			testing::conductor_wait(&s.runtime, s.run, Some(AbandoningWait::TeamWait), &tasks)
@@ -2856,6 +2908,50 @@ async fn a_wait_needs_a_live_proof_even_with_nothing_runnable(
 	.await;
 }
 
+/// 19. A seat asleep in `task_wait` wakes on every input. Its timer backs the
+/// Conductor's wait, which must not end the Conductor's Run (#2755).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conductor_may_wait_while_a_seat_sleeps_in_task_wait(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["a", "b"]);
+	script.conductor = opening(&star_team(&["b"], "standard"));
+	script.brain = Some(Box::new(|_: &str| say(IDLE)));
+	script.member(
+		"a",
+		[
+			call("capability_load", json!({"alias":"task_wait"})),
+			call("task_wait", json!({"seconds":3600})),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	drive(&s, "the seat sleeps while the Conductor waits", || async {
+		conductor(&s).await.phase() == RunPhase::Waiting
+			&& member_runs(&s, "a").await.iter().any(|run| {
+				matches!(&run.state, RunState::Waiting(wait)
+					if matches!(wait.as_ref(), WaitingState::TaskWait { .. }))
+			})
+	})
+	.await;
+	// A person's message wakes the Conductor. It ends its turn, and the host
+	// checks the next wait against the sleeping seat.
+	let turns = conductor_prompts(&shared).len();
+	s.followup("Any news?").await;
+	drive(&s, "the Conductor waits again", || async {
+		conductor_prompts(&shared).len() > turns && conductor(&s).await.phase() == RunPhase::Waiting
+	})
+	.await;
+	assert!(
+		!conductor_prompts(&shared)
+			.iter()
+			.any(|text| text.contains("The Conductor may not")),
+		"the seat's timer backs the wait"
+	);
+}
+
 /// 19. A team the Conductor designed but never put to work backs no wait:
 /// only the Conductor can hand it work. The same wait is allowed once a Duty
 /// watch backs it, and the worker then commits it.
@@ -2878,9 +2974,21 @@ async fn an_unassigned_team_backs_no_wait_but_a_duty_watch_does(
 	// The Conductor holds on the person until the test names a Duty to watch.
 	let watch: Arc<Mutex<Option<Value>>> = Arc::default();
 	let next = watch.clone();
-	script.brain = Some(Box::new(move |_: &str| match next.lock().unwrap().take() {
-		Some(arguments) => call("task_plan_observe", arguments),
-		None => ask_person(HOLD),
+	let mut observe_loaded = false;
+	let mut pending_observe: Option<Value> = None;
+	script.brain = Some(Box::new(move |_: &str| {
+		if let Some(arguments) = pending_observe.take() {
+			return call("task_plan_observe", arguments);
+		}
+		match next.lock().unwrap().take() {
+			Some(arguments) if !observe_loaded => {
+				observe_loaded = true;
+				pending_observe = Some(arguments);
+				call("capability_load", json!({"alias": "task_plan_observe"}))
+			}
+			Some(arguments) => call("task_plan_observe", arguments),
+			None => ask_person(HOLD),
+		}
 	}));
 	let (s, shared) = open(&fixture, script).await;
 	until_holding(&s).await;
@@ -3123,18 +3231,7 @@ async fn a_legacy_item_request_reaches_the_conductor_from_its_own_run(
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&ocr_topology());
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"page-1","instruction":"Read page 1."}
-				]}),
-			),
-			say("The page is queued."),
-		],
-	);
+	script.queue_scan("page-1", "Read page 1.", "The page is queued.");
 	script.seat(
 		"reader",
 		"page-1",
@@ -3157,8 +3254,16 @@ async fn a_legacy_item_request_reaches_the_conductor_from_its_own_run(
 	assert!(stored(&s).await.is_none(), "no ledger for a legacy Card");
 	let store = &s.runtime.store;
 	let mut seat = None;
-	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
-		let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+	for run in
+		aidash_server::database::test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+	{
+		let task = aidash_server::database::test_root(async |outside| {
+			store.task(outside, &TEST_FIXTURE, run.task_id).await
+		})
+		.await
+		.unwrap();
 		if task.title == format!("{PAGES_QUEUE}/page-1/reader") {
 			seat = Some(run.id);
 		}
@@ -3235,10 +3340,13 @@ async fn legacy_bindings_coexist_and_never_inherit_an_open_request(
 	until_holding(&s).await;
 	let id = open_ids(&ledger(&s).await).remove(0);
 	let aidash_server::authorization::identity::Actor::Subject(identity) =
-		(aidash_server::authorization::Authorization {
-			pool: s.runtime.store.pool.clone(),
+		aidash_server::database::test_root(async |outside| {
+			(aidash_server::authorization::Authorization {
+				pool: s.runtime.store.pool.clone(),
+			})
+			.authenticate(outside, &s.token)
+			.await
 		})
-		.authenticate(&s.token)
 		.await
 		.unwrap()
 	else {
@@ -3247,17 +3355,21 @@ async fn legacy_bindings_coexist_and_never_inherit_an_open_request(
 	let root = conductor(&s).await;
 	let legacy: aidash_domain::registry::EntityRef =
 		serde_json::from_value(json!({"id":ID,"version":DECISIONS_VERSION})).unwrap();
-	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
-	let refused = aidash_server::authorization::execution::delegate(
-		&s.runtime,
-		&identity,
-		root.task_id,
-		&node,
-		&legacy,
-	)
+	let node = NodeAddress::derived(s.runtime.config.deployment.as_str(), "acme").to_string();
+	let refused = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::execution::delegate(
+			outside,
+			&s.runtime,
+			&identity,
+			root.task_id,
+			&node,
+			&legacy,
+		)
+		.await
+	})
 	.await
 	.expect_err("an open request never moves to a legacy Conductor");
-	let text = refused.to_string();
+	let text = refusal_words(&refused);
 	assert!(text.contains("open Conductor Requests"), "{text}");
 	assert!(text.contains(&id), "{text}");
 	assert_eq!(
@@ -3447,18 +3559,7 @@ async fn an_unfinished_reading_goes_on_at_once(
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read the book."}
-				]}),
-			),
-			say("The book is queued."),
-		],
-	);
+	script.queue_scan("book", "Read the book.", "The book is queued.");
 	for seat in ["reader", "reviewer"] {
 		script.seat(
 			seat,
@@ -3475,7 +3576,11 @@ async fn an_unfinished_reading_goes_on_at_once(
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
 	let readers = || async {
-		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let mut runs = aidash_server::database::test_root(async |outside| {
+			s.runtime.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		runs.retain(|run| run.context.is_independent_reading());
 		runs
 	};
@@ -3553,18 +3658,7 @@ async fn a_reply_waits_until_the_successors_own_reading_is_committed(
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read the book."}
-				]}),
-			),
-			say("The book is queued."),
-		],
-	);
+	script.queue_scan("book", "Read the book.", "The book is queued.");
 	// The provider refuses the request that carries the reply, so the
 	// reader's first Run ends unread.
 	script.seat(
@@ -3590,7 +3684,11 @@ async fn a_reply_waits_until_the_successors_own_reading_is_committed(
 	let (s, shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
 	let readers = || async {
-		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let mut runs = aidash_server::database::test_root(async |outside| {
+			s.runtime.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		runs.retain(|run| run.context.is_independent_reading());
 		runs
 	};
@@ -3683,7 +3781,7 @@ async fn requests_mentioning_reason(s: &Scenario, reason: &str) -> bool {
 async fn register_page_model_version(scenario: &Scenario, version: &str) {
 	let f = &scenario.runtime;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+	let mut model = crate::common::registry_entry(&f.registry, &tenant, "model", "1.0.0").await;
 	model.id = "page-model".into();
 	model.version = version.into();
 	model.config["modalities"] = json!(["text", "image"]);
@@ -3694,7 +3792,7 @@ async fn register_page_model_version(scenario: &Scenario, version: &str) {
 		"verified_at": chrono::Utc::now() - chrono::Duration::hours(1),
 		"expires_at": chrono::Utc::now() + chrono::Duration::hours(1)
 	}]);
-	f.registry.register(&tenant, model).await.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, model).await;
 	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
 	let (status, approved) = common::post(
 		&scenario.app,
@@ -3816,6 +3914,13 @@ async fn set_run_control(s: &Scenario, run_id: Uuid, control: &str, source: &str
 			update
 				.value(Alias::new("control"), control)
 				.value(Alias::new("control_source"), source)
+				.value_expr(
+					Alias::new("control_revision"),
+					Expr::cust_with_values(
+						"CASE WHEN control IS DISTINCT FROM ? THEN control_revision + 1 ELSE control_revision END",
+						[Expr::value(control)],
+					),
+				)
 				.value(Alias::new("lease_owner"), Option::<Uuid>::None)
 				.and_where(Expr::col("id").eq(Expr::value(run_id)));
 		},
@@ -3887,16 +3992,21 @@ async fn complete_core_operation(s: &Scenario, op_id: Uuid) {
 
 async fn reader_run_for_seat(s: &Scenario, seat: &str) -> Option<Run> {
 	let suffix = format!("/{seat}");
-	for candidate in s.runtime.store.runs(&TEST_FIXTURE).await.unwrap() {
+	for candidate in test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+		.await
+		.unwrap()
+	{
 		if !candidate.context.is_independent_reading() {
 			continue;
 		}
-		let task = s
-			.runtime
-			.store
-			.task(&TEST_FIXTURE, candidate.task_id)
-			.await
-			.unwrap();
+		let task = test_root(async |outside| {
+			s.runtime
+				.store
+				.task(outside, &TEST_FIXTURE, candidate.task_id)
+				.await
+		})
+		.await
+		.unwrap();
 		if task.title.ends_with(&suffix) {
 			return Some(candidate);
 		}
@@ -3904,14 +4014,18 @@ async fn reader_run_for_seat(s: &Scenario, seat: &str) -> Option<Run> {
 	None
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn completed_reader_survives_route_expiry_and_failed_peer_recovers_without_charging_failure(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
+fn book_source() -> Value {
+	json!({"kind":"reference","path":"books/book.pdf"})
+}
+
+fn book_reading(page: u32, text: &str) -> Value {
+	call(
+		"work_return",
+		json!({"content":text,"independent_reading":{"source":book_source(),"page":page}}),
+	)
+}
+
+fn two_reader_script(why: &str, requirements: Value) -> (Value, Script) {
 	let mut team = ocr_topology();
 	for index in [1, 2] {
 		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
@@ -3921,43 +4035,67 @@ async fn completed_reader_survives_route_expiry_and_failed_peer_recovers_without
 	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
 	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
 		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
+		"why":why});
+
+	team["load_balancing"][0]["evidence_requirements"] = requirements;
 	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+
+	(team, script)
+}
+
+fn independent_readers(pages: &[u32]) -> (Value, Script) {
+	let requirements = pages
+		.iter()
+		.map(|page| {
+			json!({"kind":"independent_reading","source":book_source(),"page":page,
+				"participants":["reader","reviewer"]})
+		})
+		.collect();
+	two_reader_script(
+		"Reviewer passes the compared page to collector",
+		requirements,
+	)
+}
+
+fn image_readers() -> (Value, Script) {
+	two_reader_script(
+		"Reviewer passes the reviewed page to collector",
+		json!([
+			{"kind":"page_image","source":book_source(),"page":1,"participant":"reader"},
+			{"kind":"page_image","source":book_source(),"page":1,"participant":"reviewer"}
+		]),
+	)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn completed_reader_survives_route_expiry_and_failed_peer_recovers_without_charging_failure(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read page 1."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan("book", "Read page 1.", "Queued book.");
+	script.seat(
+		"reader",
+		"book",
+		[book_reading(1, "Reader v1 total is 120.")],
 	);
-	script.seat("reader", "book", [reading("Reader v1 total is 120.")]);
 	script.seat(
 		"reviewer",
 		"book",
-		[reading("Reviewer fresh v1 total is 120.")],
+		[book_reading(1, "Reviewer fresh v1 total is 120.")],
 	);
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
 	let readers = || async {
-		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let mut runs =
+			test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+				.await
+				.unwrap();
 		runs.retain(|r| r.context.is_independent_reading());
 		runs
 	};
@@ -4049,14 +4187,7 @@ async fn completed_reader_survives_route_expiry_and_failed_peer_recovers_without
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-after-image-repair",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-after-image-repair")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -4121,29 +4252,7 @@ async fn image_hold_waits_for_active_sibling_external_operation_before_releasing
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = replies([
 		call("goal_propose", json!({"goal":"Process queue at limit 1."})),
 		call("topology_apply", json!({"document":team.to_string()})),
@@ -4168,8 +4277,12 @@ async fn image_hold_waits_for_active_sibling_external_operation_before_releasing
 			say("Queued both books."),
 		],
 	);
-	script.seat("reader", "book-1", [reading("Book 1 reader text.")]);
-	script.seat("reviewer", "book-1", [reading("Book 1 reviewer text.")]);
+	script.seat("reader", "book-1", [book_reading(1, "Book 1 reader text.")]);
+	script.seat(
+		"reviewer",
+		"book-1",
+		[book_reading(1, "Book 1 reviewer text.")],
+	);
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
 	drive(
@@ -4197,7 +4310,10 @@ async fn image_hold_waits_for_active_sibling_external_operation_before_releasing
 	answer_human(&s, gate, "Proceed at limit 1.").await;
 
 	let readers = || async {
-		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let mut runs =
+			test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+				.await
+				.unwrap();
 		runs.retain(|r| r.context.is_independent_reading());
 		runs
 	};
@@ -4263,71 +4379,38 @@ async fn sequential_preserved_page_withdrawals_extend_live_successor_assignments
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
 	let ref_source = MediaSourceRef::Reference {
 		path: "books/book.pdf".into(),
 	};
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = [1, 2]
-		.map(|page| {
-			json!({"kind":"independent_reading","source":source,"page":page,
-				"participants":["reader","reviewer"]})
-		})
-		.into_iter()
-		.collect();
-	let reading = |page: u32, text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":page}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1, 2]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read pages 1 and 2."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
+	script.queue_scan("book", "Read pages 1 and 2.", "Queued book.");
 	script.seat(
 		"reader",
 		"book",
 		[
-			reading(1, "Reader v1 page 1."),
-			reading(2, "Reader v1 page 2."),
-			reading(1, "Reader successor v2 page 1."),
-			reading(2, "Reader successor v2 page 2."),
+			book_reading(1, "Reader v1 page 1."),
+			book_reading(2, "Reader v1 page 2."),
+			book_reading(1, "Reader successor v2 page 1."),
+			book_reading(2, "Reader successor v2 page 2."),
 		],
 	);
 	script.seat(
 		"reviewer",
 		"book",
 		[
-			reading(1, "Reviewer v2 page 1."),
-			reading(2, "Reviewer v2 page 2."),
+			book_reading(1, "Reviewer v2 page 1."),
+			book_reading(2, "Reviewer v2 page 2."),
 		],
 	);
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
 	let readers = || async {
-		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let mut runs =
+			test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+				.await
+				.unwrap();
 		runs.retain(|r| r.context.is_independent_reading());
 		runs
 	};
@@ -4366,14 +4449,7 @@ async fn sequential_preserved_page_withdrawals_extend_live_successor_assignments
 		)
 		.await
 		.unwrap();
-	authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-multipage",
-		)
+	resume_pages(&s, &authority, &root, "resume-multipage")
 		.await
 		.unwrap();
 
@@ -4456,57 +4532,21 @@ async fn stale_worker_wait_save_preserves_host_assigned_and_released_independent
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
 	let ref_source = MediaSourceRef::Reference {
 		path: "books/book.pdf".into(),
 	};
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = [1, 2]
-		.map(|page| {
-			json!({"kind":"independent_reading","source":source,"page":page,
-				"participants":["reader","reviewer"]})
-		})
-		.into_iter()
-		.collect();
-	let reading = |page: u32, text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":page}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1, 2]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read pages 1 and 2."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
+	script.queue_scan("book", "Read pages 1 and 2.", "Queued book.");
 	script.seat(
 		"reader",
 		"book",
 		[
-			reading(1, "Reader v1 page 1."),
-			reading(2, "Reader v1 page 2."),
-			reading(1, "Reader successor v2 page 1."),
-			reading(2, "Reader successor v2 page 2."),
+			book_reading(1, "Reader v1 page 1."),
+			book_reading(2, "Reader v1 page 2."),
+			book_reading(1, "Reader successor v2 page 1."),
+			book_reading(2, "Reader successor v2 page 2."),
 			say("Reader done after release."),
 		],
 	);
@@ -4514,14 +4554,17 @@ async fn stale_worker_wait_save_preserves_host_assigned_and_released_independent
 		"reviewer",
 		"book",
 		[
-			reading(1, "Reviewer v2 page 1."),
-			reading(2, "Reviewer v2 page 2."),
+			book_reading(1, "Reviewer v2 page 1."),
+			book_reading(2, "Reviewer v2 page 2."),
 		],
 	);
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
 	let readers = || async {
-		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let mut runs =
+			test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+				.await
+				.unwrap();
 		runs.retain(|r| r.context.is_independent_reading());
 		runs
 	};
@@ -4559,14 +4602,7 @@ async fn stale_worker_wait_save_preserves_host_assigned_and_released_independent
 		)
 		.await
 		.unwrap();
-	authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-stale-save",
-		)
+	resume_pages(&s, &authority, &root, "resume-stale-save")
 		.await
 		.unwrap();
 	drive(&s, "replacement reviewer spawns", || async {
@@ -4655,15 +4691,17 @@ async fn stale_worker_wait_save_preserves_host_assigned_and_released_independent
 			observed.context.independent_pages
 		);
 	}
-	let succ_inputs: Vec<String> = s
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, succ_reader.id)
-		.await
-		.unwrap()
-		.into_iter()
-		.map(|input| input.content)
-		.collect();
+	let succ_inputs: Vec<String> = test_root(async |outside| {
+		s.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, succ_reader.id)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.map(|input| input.content)
+	.collect();
 	assert!(
 		!succ_inputs.iter().any(|text| {
 			text.contains("Read pages 1 and 2.")
@@ -4696,7 +4734,10 @@ async fn stale_worker_wait_save_preserves_host_assigned_and_released_independent
 
 	// Also prove explicit isolation release survives a stale worker save carrying
 	// pre-release `independent_pages`.
-	for other in s.runtime.store.runs(&TEST_FIXTURE).await.unwrap() {
+	for other in test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+		.await
+		.unwrap()
+	{
 		if other.id != succ_reader.id && !other.phase().is_terminal() {
 			set_run_control(&s, other.id, "PAUSED", "tenant").await;
 		}
@@ -4745,29 +4786,7 @@ async fn image_hold_durably_fences_due_waiting_sibling_before_and_after_slot_rel
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = replies([
 		call("goal_propose", json!({"goal":"Process queue at limit 1."})),
 		call("topology_apply", json!({"document":team.to_string()})),
@@ -4792,8 +4811,12 @@ async fn image_hold_durably_fences_due_waiting_sibling_before_and_after_slot_rel
 			say("Queued both books."),
 		],
 	);
-	script.seat("reader", "book-1", [reading("Book 1 reader text.")]);
-	script.seat("reviewer", "book-1", [reading("Book 1 reviewer text.")]);
+	script.seat("reader", "book-1", [book_reading(1, "Book 1 reader text.")]);
+	script.seat(
+		"reviewer",
+		"book-1",
+		[book_reading(1, "Book 1 reviewer text.")],
+	);
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
 	drive(
@@ -4821,7 +4844,10 @@ async fn image_hold_durably_fences_due_waiting_sibling_before_and_after_slot_rel
 	answer_human(&s, gate, "Proceed at limit 1.").await;
 
 	let readers = || async {
-		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let mut runs =
+			test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+				.await
+				.unwrap();
 		runs.retain(|r| r.context.is_independent_reading());
 		runs
 	};
@@ -4935,7 +4961,10 @@ async fn image_hold_durably_fences_due_waiting_sibling_before_and_after_slot_rel
 
 	// Pause all non-book-1 active runs and prove activation cannot claim book-1's
 	// due sibling or blocked reader even after the slot release committed.
-	for other in s.runtime.store.runs(&TEST_FIXTURE).await.unwrap() {
+	for other in test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+		.await
+		.unwrap()
+	{
 		if other.id != reader_run.id && other.id != reviewer_run.id && !other.phase().is_terminal()
 		{
 			set_run_control(&s, other.id, "PAUSED", "tenant").await;
@@ -4960,53 +4989,27 @@ async fn image_hold_recovers_when_multiple_readers_enter_media_route_pauses(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book-1","instruction":"Read book 1."}
-				]}),
-			),
-			say("Queued book 1."),
-		],
+	script.queue_scan("book-1", "Read book 1.", "Queued book 1.");
+	script.seat(
+		"reader",
+		"book-1",
+		[book_reading(1, "Reader replacement page 1.")],
 	);
-	script.seat("reader", "book-1", [reading("Reader replacement page 1.")]);
 	script.seat(
 		"reviewer",
 		"book-1",
-		[reading("Reviewer replacement page 1.")],
+		[book_reading(1, "Reviewer replacement page 1.")],
 	);
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
 	let readers = || async {
-		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let mut runs =
+			test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+				.await
+				.unwrap();
 		runs.retain(|r| r.context.is_independent_reading());
 		runs
 	};
@@ -5054,14 +5057,7 @@ async fn image_hold_recovers_when_multiple_readers_enter_media_route_pauses(
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-both-image-readers",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-both-image-readers")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -5107,13 +5103,18 @@ async fn image_hold_recovers_when_multiple_readers_enter_media_route_pauses(
 async fn item_seat_runs(s: &Scenario, item: &str, seat: &str) -> Vec<Run> {
 	let title = format!("{PAGES_QUEUE}/{item}/{seat}");
 	let mut matched = Vec::new();
-	for candidate in s.runtime.store.runs(&TEST_FIXTURE).await.unwrap() {
-		let task = s
-			.runtime
-			.store
-			.task(&TEST_FIXTURE, candidate.task_id)
-			.await
-			.unwrap();
+	for candidate in test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+		.await
+		.unwrap()
+	{
+		let task = test_root(async |outside| {
+			s.runtime
+				.store
+				.task(outside, &TEST_FIXTURE, candidate.task_id)
+				.await
+		})
+		.await
+		.unwrap();
 		if task.title == title {
 			matched.push(candidate);
 		}
@@ -5128,42 +5129,13 @@ async fn unrelated_media_route_after_all_released_preserves_original_first_readi
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read page 1 and continue ordinary work."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Read page 1 and continue ordinary work.",
+		"Queued book.",
 	);
 	// Turn 1: independent reading p1. Turn 2 (after AllReleased, on the migrated successor):
 	// ordinary pass to reviewer WITHOUT repeating p1 independent_reading.
@@ -5171,7 +5143,7 @@ async fn unrelated_media_route_after_all_released_preserves_original_first_readi
 		"reader",
 		"book",
 		[
-			reading("Reader original v1 page 1."),
+			book_reading(1, "Reader original v1 page 1."),
 			call(
 				"pass",
 				json!({"content":"Reader continued ordinary work after recovery."}),
@@ -5183,7 +5155,7 @@ async fn unrelated_media_route_after_all_released_preserves_original_first_readi
 		"reviewer",
 		"book",
 		[
-			reading("Reviewer original v1 page 1."),
+			book_reading(1, "Reviewer original v1 page 1."),
 			call(
 				"pass",
 				json!({"content":"Reviewer finished comparison for collector."}),
@@ -5279,14 +5251,7 @@ async fn unrelated_media_route_after_all_released_preserves_original_first_readi
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-unrelated-media-route",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-unrelated-media-route")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -5348,37 +5313,10 @@ async fn image_recovery_preserves_completed_standalone_page_image_evidence_acros
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the reviewed page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([
-		{"kind":"page_image","source":source,"page":1,"participant":"reader"},
-		{"kind":"page_image","source":source,"page":1,"participant":"reviewer"}
-	]);
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = image_readers();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 image."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
+	script.queue_scan("book", "Inspect page 1 image.", "Queued book.");
 	script.seat(
 		"reader",
 		"book",
@@ -5442,14 +5380,7 @@ async fn image_recovery_preserves_completed_standalone_page_image_evidence_acros
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-standalone-page-image",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-standalone-page-image")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -5528,18 +5459,7 @@ async fn repeated_image_recovery_retains_both_historical_reader_origins_and_fail
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read pages 1 and 2."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
+	script.queue_scan("book", "Read pages 1 and 2.", "Queued book.");
 	script.seat(
 		"reader",
 		"book",
@@ -5600,14 +5520,7 @@ async fn repeated_image_recovery_retains_both_historical_reader_origins_and_fail
 		)
 		.await
 		.unwrap();
-	authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-v2-repeated",
-		)
+	resume_pages(&s, &authority, &root, "resume-v2-repeated")
 		.await
 		.unwrap();
 	drive(&s, "attempt-2 reviewer spawns", || async {
@@ -5673,14 +5586,7 @@ async fn repeated_image_recovery_retains_both_historical_reader_origins_and_fail
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-v3-repeated",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-v3-repeated")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -5817,18 +5723,7 @@ async fn image_recovery_with_added_independent_page_restarts_finished_reader_for
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read required pages."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
+	script.queue_scan("book", "Read required pages.", "Queued book.");
 	script.seat(
 		"reader",
 		"book",
@@ -5901,14 +5796,7 @@ async fn image_recovery_with_added_independent_page_restarts_finished_reader_for
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-with-added-page-2",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-with-added-page-2")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -5986,11 +5874,8 @@ async fn expire_catalog_page_model_route(scenario: &Scenario, version: &str) {
 	};
 	let f = &scenario.runtime;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut expired_model = f
-		.registry
-		.get(&tenant, "page-model", version)
-		.await
-		.unwrap();
+	let mut expired_model =
+		crate::common::registry_entry(&f.registry, &tenant, "page-model", version).await;
 	expired_model.config["media_routes"][0]["expires_at"] =
 		json!((chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339());
 	let mut tx =
@@ -6045,17 +5930,10 @@ async fn standalone_page_image_followup_after_migration_uses_authorized_preserve
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 image and confirm totals."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect page 1 image and confirm totals.",
+		"Queued book.",
 	);
 	script.seat(
 		"reader",
@@ -6134,14 +6012,7 @@ async fn standalone_page_image_followup_after_migration_uses_authorized_preserve
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-standalone-followup",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-standalone-followup")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -6313,18 +6184,7 @@ async fn image_recovery_resume_validates_only_outstanding_readers_after_apply(
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read page 1."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
+	script.queue_scan("book", "Read page 1.", "Queued book.");
 	script.seat("reader", "book", [reading(1, "Reader v1 page 1.")]);
 	script.seat(
 		"reviewer",
@@ -6394,15 +6254,7 @@ async fn image_recovery_resume_validates_only_outstanding_readers_after_apply(
 	// Now expire reader's page-model@1.0.0 route AFTER topology_apply and BEFORE queue_resume.
 	expire_catalog_page_model_route(&s, "1.0.0").await;
 
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-after-reader-expiry",
-		)
-		.await;
+	let resumed = resume_pages(&s, &authority, &root, "resume-after-reader-expiry").await;
 	if add_new_page {
 		assert!(
 			resumed.is_err(),
@@ -6476,17 +6328,10 @@ async fn image_recovery_reassigns_seat_with_participant_scoped_non_image_evidenc
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 and produce summary.txt."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect page 1 and produce summary.txt.",
+		"Queued book.",
 	);
 	script.seat(
 		"reader",
@@ -6540,14 +6385,7 @@ async fn image_recovery_reassigns_seat_with_participant_scoped_non_image_evidenc
 	// Even with reader's image route expired, reader's preserved PageImage stays valid
 	// while its participant-scoped File requirement still reassigns reader on attempt 2.
 	expire_catalog_page_model_route(&s, "1.0.0").await;
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-with-reader-file-req",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-with-reader-file-req")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -6701,17 +6539,10 @@ async fn image_recovery_reassigns_only_verified_unscoped_file_or_readback_produc
 		.into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 and save notes/summary.txt."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect page 1 and save notes/summary.txt.",
+		"Queued book.",
 	);
 	script.seat(
 		"reader_a",
@@ -6822,14 +6653,7 @@ async fn image_recovery_reassigns_only_verified_unscoped_file_or_readback_produc
 		.await
 		.unwrap();
 	expire_catalog_page_model_route(&s, "1.0.0").await;
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-verified-file-producer",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-verified-file-producer")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -6917,17 +6741,10 @@ async fn image_recovery_uses_judge_command_selection_for_unscoped_command_and_re
 		.into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 and run cargo test --quiet."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect page 1 and run cargo test --quiet.",
+		"Queued book.",
 	);
 	script.seat(
 		"reader_a",
@@ -7013,14 +6830,7 @@ async fn image_recovery_uses_judge_command_selection_for_unscoped_command_and_re
 		.await
 		.unwrap();
 	expire_catalog_page_model_route(&s, "1.0.0").await;
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-unscoped-command-selection",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-unscoped-command-selection")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -7090,14 +6900,19 @@ async fn image_recovery_uses_judge_command_selection_for_unscoped_command_and_re
 }
 
 async fn insert_broken_storage_layer(s: &Scenario, task_id: Uuid, withdrawn: bool) {
-	let task = s.runtime.store.task(&TEST_FIXTURE, task_id).await.unwrap();
-	let space = s
-		.runtime
-		.store
-		.thread(&TEST_FIXTURE, task.thread_id)
-		.await
-		.unwrap()
-		.scratch_space_id;
+	let task =
+		test_root(async |outside| s.runtime.store.task(outside, &TEST_FIXTURE, task_id).await)
+			.await
+			.unwrap();
+	let space = test_root(async |outside| {
+		s.runtime
+			.store
+			.thread(outside, &TEST_FIXTURE, task.thread_id)
+			.await
+	})
+	.await
+	.unwrap()
+	.scratch_space_id;
 	let base_id = Uuid::new_v4();
 	let layer_id = Uuid::new_v4();
 	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
@@ -7281,14 +7096,7 @@ async fn queue_resume_receipt_replay_returns_committed_receipt_without_reading_o
 		)
 		.await
 		.unwrap();
-	let committed_a = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-a",
-		)
+	let committed_a = resume_pages(&s, &authority, &root, "resume-a")
 		.await
 		.unwrap();
 	assert_eq!(committed_a["status"], "resumed", "{committed_a}");
@@ -7321,14 +7129,7 @@ async fn queue_resume_receipt_replay_returns_committed_receipt_without_reading_o
 
 	// Exact-key replay of "resume-a" MUST return book-a's committed receipt with
 	// zero storage reads or errors from book-b (ADR 0258).
-	let replayed_a = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-a",
-		)
+	let replayed_a = resume_pages(&s, &authority, &root, "resume-a")
 		.await
 		.expect("exact-key replay must return book-a receipt without failing on book-b storage");
 	assert_eq!(replayed_a, committed_a);
@@ -7340,15 +7141,7 @@ async fn queue_resume_receipt_replay_returns_committed_receipt_without_reading_o
 
 	// Negative control: a fresh key targeting book-b DOES hit book-b's broken
 	// storage and fails without creating a new attempt for book-b.
-	let fresh_b = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-b-fresh",
-		)
-		.await;
+	let fresh_b = resume_pages(&s, &authority, &root, "resume-b-fresh").await;
 	assert!(
 		fresh_b.is_err(),
 		"fresh resume targeting book-b must fail on broken manifest storage: {fresh_b:?}"
@@ -7395,17 +7188,10 @@ async fn image_recovery_refuses_when_unscoped_evidence_source_is_revoked_or_unav
 		.into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 and produce unscoped evidence."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect page 1 and produce unscoped evidence.",
+		"Queued book.",
 	);
 	script.seat(
 		"reader_a",
@@ -7523,15 +7309,7 @@ async fn image_recovery_refuses_when_unscoped_evidence_source_is_revoked_or_unav
 		revoke_run_in_db(&s, reader_b_run.id).await;
 	}
 
-	let blocked = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-while-unverifiable",
-		)
-		.await;
+	let blocked = resume_pages(&s, &authority, &root, "resume-while-unverifiable").await;
 	assert!(
 		blocked.is_err(),
 		"recovery must fail closed when a participant source is revoked or unavailable: {blocked:?}"
@@ -7553,14 +7331,7 @@ async fn image_recovery_refuses_when_unscoped_evidence_source_is_revoked_or_unav
 		FailClosedRecoveryCase::RevokedFileSourceResolvedOnRetry
 	) {
 		clear_run_revocation_in_db(&s, reader_b_run.id).await;
-		let resumed = authority
-			.team_call(
-				&s.runtime,
-				&root,
-				"queue_resume",
-				json!({"queue":PAGES_QUEUE}),
-				"resume-after-revocation-resolved",
-			)
+		let resumed = resume_pages(&s, &authority, &root, "resume-after-revocation-resolved")
 			.await
 			.expect("recovery must succeed once the source revocation is resolved");
 		assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -7588,17 +7359,10 @@ async fn image_recovery_skips_finished_readback_holder_when_carried_seat_holds_v
 		.into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 and save notes/summary.txt."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect page 1 and save notes/summary.txt.",
+		"Queued book.",
 	);
 	script.seat(
 		"reader_a",
@@ -7700,14 +7464,7 @@ async fn image_recovery_skips_finished_readback_holder_when_carried_seat_holds_v
 		.await
 		.unwrap();
 	expire_catalog_page_model_route(&s, "1.0.0").await;
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-carried-verified-file",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-carried-verified-file")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -7752,14 +7509,19 @@ async fn image_recovery_skips_finished_readback_holder_when_carried_seat_holds_v
 }
 
 async fn insert_pending_stowed_checkpoint(s: &Scenario, task_id: Uuid) -> (Uuid, Uuid) {
-	let task = s.runtime.store.task(&TEST_FIXTURE, task_id).await.unwrap();
-	let space = s
-		.runtime
-		.store
-		.thread(&TEST_FIXTURE, task.thread_id)
-		.await
-		.unwrap()
-		.scratch_space_id;
+	let task =
+		test_root(async |outside| s.runtime.store.task(outside, &TEST_FIXTURE, task_id).await)
+			.await
+			.unwrap();
+	let space = test_root(async |outside| {
+		s.runtime
+			.store
+			.thread(outside, &TEST_FIXTURE, task.thread_id)
+			.await
+	})
+	.await
+	.unwrap()
+	.scratch_space_id;
 	let base_id = Uuid::new_v4();
 	let layer_id = Uuid::new_v4();
 	let checkpoint_id = Uuid::new_v4();
@@ -8099,14 +7861,7 @@ async fn image_recovery_queue_resume_prefetches_live_task_plan_team_sharing_queu
 	// Both old_batch (finished) and live_batch (live held) share PAGES_QUEUE.
 	// Prefetch must reuse queue_team's live-team selector so saved unscoped File
 	// evidence is fetched for live_batch and queue_resume succeeds without Stale.
-	let resumed = auth
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-live-batch-same-queue-name",
-		)
+	let resumed = resume_pages(&s, &auth, &root, "resume-live-batch-same-queue-name")
 		.await
 		.expect(
 			"queue_resume must prefetch live Task Plan team even when finished team shares queue name",
@@ -8177,17 +7932,10 @@ async fn image_recovery_rejects_ineligible_resume_and_resolution_before_storage_
 		.into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 and save notes/summary.txt."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect page 1 and save notes/summary.txt.",
+		"Queued book.",
 	);
 	script.seat(
 		"reader_a",
@@ -8305,14 +8053,7 @@ async fn image_recovery_rejects_ineligible_resume_and_resolution_before_storage_
 
 	// 1. queue_resume MUST return the intended explicit-migrate_item refusal
 	// without initiating any storage request or returning a storage error.
-	let resume_err = auth
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-refused-open-request",
-		)
+	let resume_err = resume_pages(&s, &auth, &root, "resume-refused-open-request")
 		.await
 		.expect_err("queue_resume must refuse while item has an open explicit Conductor Request");
 	assert!(
@@ -8557,17 +8298,10 @@ async fn image_recovery_prefetches_with_explicit_non_queue_work_migration_and_re
 		.into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 and save notes/summary.txt."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect page 1 and save notes/summary.txt.",
+		"Queued book.",
 	);
 	script.member(
 		"old_analyst",
@@ -8880,45 +8614,12 @@ async fn image_hold_recovery_phase_one_flag_refuses_held_migration_until_enabled
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read page 1."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
-	script.seat("reader", "book", [reading("Reader v1 page 1.")]);
-	script.seat("reviewer", "book", [reading("Reviewer v1 page 1.")]);
+	script.queue_scan("book", "Read page 1.", "Queued book.");
+	script.seat("reader", "book", [book_reading(1, "Reader v1 page 1.")]);
+	script.seat("reviewer", "book", [book_reading(1, "Reviewer v1 page 1.")]);
 	let (s, _shared) = open(&fixture, script).await;
 	// Simulate phase-1 reader-first rollout where all image-hold writes stay disabled.
 	s.runtime.store.set_image_hold_recovery(false);
@@ -9011,15 +8712,7 @@ async fn image_hold_recovery_phase_one_flag_refuses_held_migration_until_enabled
 
 	// Rolling the writer gate back to false refuses held-item recovery migration cleanly.
 	s.runtime.store.set_image_hold_recovery(false);
-	let refused = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-refused-phase-one",
-		)
-		.await;
+	let refused = resume_pages(&s, &authority, &root, "resume-refused-phase-one").await;
 	assert!(
 		refused.is_err(),
 		"phase-1 rollout flag must refuse held-item recovery migration: {refused:?}"
@@ -9032,14 +8725,7 @@ async fn image_hold_recovery_phase_one_flag_refuses_held_migration_until_enabled
 
 	// Re-enabling phase 2 allows the exact same recovery migration to proceed cleanly.
 	s.runtime.store.set_image_hold_recovery(true);
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-allowed-phase-two",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-allowed-phase-two")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -9094,18 +8780,7 @@ async fn revoked_preserved_independent_reading_withdraws_only_revoked_page_and_c
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read pages 1 and 2."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
+	script.queue_scan("book", "Read pages 1 and 2.", "Queued book.");
 	script.seat(
 		"reader",
 		"book",
@@ -9169,16 +8844,14 @@ async fn revoked_preserved_independent_reading_withdraws_only_revoked_page_and_c
 		)
 		.await
 		.unwrap();
-	authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-v2-revoked-independent-reading",
-		)
-		.await
-		.unwrap();
+	resume_pages(
+		&s,
+		&authority,
+		&root,
+		"resume-v2-revoked-independent-reading",
+	)
+	.await
+	.unwrap();
 	drive(&s, "attempt-2 reviewer spawns", || async {
 		item_seat_runs(&s, "book", "reviewer")
 			.await
@@ -9258,16 +8931,14 @@ async fn revoked_preserved_independent_reading_withdraws_only_revoked_page_and_c
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-v3-revoked-independent-reading",
-		)
-		.await
-		.unwrap();
+	let resumed = resume_pages(
+		&s,
+		&authority,
+		&root,
+		"resume-v3-revoked-independent-reading",
+	)
+	.await
+	.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
 
 	// Attempt 3: replacement_reader spawns assigned ONLY revoked page 1 while
@@ -9284,15 +8955,17 @@ async fn revoked_preserved_independent_reading_withdraws_only_revoked_page_and_c
 	);
 	// No ordinary item input or peer message may reach replacement_reader before
 	// it commits its new page-1 receipt.
-	let pre_receipt_inputs: Vec<String> = s
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, replacement_reader.id)
-		.await
-		.unwrap()
-		.into_iter()
-		.map(|input| input.content)
-		.collect();
+	let pre_receipt_inputs: Vec<String> = test_root(async |outside| {
+		s.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, replacement_reader.id)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.map(|input| input.content)
+	.collect();
 	assert!(
 		!pre_receipt_inputs.iter().any(|text| {
 			text.contains("Read pages 1 and 2.")
@@ -9641,14 +9314,7 @@ async fn revoking_one_drive_source_withdraws_only_that_sources_page_on_same_run(
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-two-drive-sources",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-two-drive-sources")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -9772,17 +9438,10 @@ async fn mixed_standalone_page_image_and_independent_reading_across_two_recoveri
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect standalone.pdf and read book.pdf p1+p2."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect standalone.pdf and read book.pdf p1+p2.",
+		"Queued book.",
 	);
 	script.seat(
 		"reader",
@@ -9847,14 +9506,7 @@ async fn mixed_standalone_page_image_and_independent_reading_across_two_recoveri
 		)
 		.await
 		.unwrap();
-	authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-v2-mixed-standalone",
-		)
+	resume_pages(&s, &authority, &root, "resume-v2-mixed-standalone")
 		.await
 		.unwrap();
 	let b1 = item_seat_runs(&s, "book", "reviewer")
@@ -9936,15 +9588,7 @@ async fn mixed_standalone_page_image_and_independent_reading_across_two_recoveri
 		.unwrap();
 	if revoke_standalone {
 		expire_catalog_page_model_route(&s, "1.0.0").await;
-		let refused = authority
-			.team_call(
-				&s.runtime,
-				&root,
-				"queue_resume",
-				json!({"queue":PAGES_QUEUE}),
-				"resume-v3-revoked-standalone",
-			)
-			.await;
+		let refused = resume_pages(&s, &authority, &root, "resume-v3-revoked-standalone").await;
 		assert!(
 			refused.is_err(),
 			"revoked standalone source with expired reader route must refuse recovery: {refused:?}"
@@ -9956,14 +9600,7 @@ async fn mixed_standalone_page_image_and_independent_reading_across_two_recoveri
 		return;
 	}
 
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-v3-mixed-standalone",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-v3-mixed-standalone")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -10017,37 +9654,10 @@ async fn superseded_revoked_standalone_page_image_origin_does_not_block_judgment
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the reviewed page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([
-		{"kind":"page_image","source":source,"page":1,"participant":"reader"},
-		{"kind":"page_image","source":source,"page":1,"participant":"reviewer"}
-	]);
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = image_readers();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 image."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
+	script.queue_scan("book", "Inspect page 1 image.", "Queued book.");
 	script.seat(
 		"reader",
 		"book",
@@ -10121,14 +9731,7 @@ async fn superseded_revoked_standalone_page_image_origin_does_not_block_judgment
 		)
 		.await
 		.unwrap();
-	authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-v2-superseded-standalone",
-		)
+	resume_pages(&s, &authority, &root, "resume-v2-superseded-standalone")
 		.await
 		.unwrap();
 
@@ -10170,14 +9773,7 @@ async fn superseded_revoked_standalone_page_image_origin_does_not_block_judgment
 		)
 		.await
 		.unwrap();
-	authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-v3-superseded-standalone",
-		)
+	resume_pages(&s, &authority, &root, "resume-v3-superseded-standalone")
 		.await
 		.unwrap();
 

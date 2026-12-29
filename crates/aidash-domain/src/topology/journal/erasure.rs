@@ -71,6 +71,12 @@ impl ErasedItem {
 					| Outcome::Reconcile(text),
 				..
 			} if self.is(queue, item) => self.learn_reason(text),
+			Change::InterventionParked {
+				queue,
+				item,
+				reason: text,
+				..
+			} if self.is(queue, item) => self.learn_reason(text),
 			Change::QueuePassRecorded {
 				queue, item, pass, ..
 			} if self.is(queue, item) => self.results.push(pass.content.clone()),
@@ -290,6 +296,28 @@ impl Change {
 	/// Returns whether anything changed.
 	pub fn erase(&mut self, erased: &ErasedItem) -> bool {
 		match self {
+			Self::EvidenceGatesRetired
+			| Self::AcceptanceWaitStarted { .. }
+			| Self::AcceptanceWaitSpent { .. } => false,
+			Self::DeliveryFollowUp(event) => match event {
+				super::follow_up::Event::Admitted(r) => {
+					if erased.is(&r.queue, &r.item) {
+						redact(&mut r.question.question)
+					} else {
+						erased.quoted(&mut r.question.question)
+					}
+				}
+				super::follow_up::Event::Completed {
+					queue, item, reply, ..
+				} => {
+					if erased.is(queue, item) {
+						redact(&mut reply.answer)
+					} else {
+						erased.quoted(&mut reply.answer)
+					}
+				}
+				_ => false,
+			},
 			Self::ItemsAdvanced(progress) => {
 				let mut changed = false;
 				for (queue, delta) in &mut progress.queues {
@@ -372,6 +400,12 @@ impl Change {
 				reason: text,
 				..
 			}
+			| Self::InterventionParked {
+				queue,
+				item,
+				reason: text,
+				..
+			}
 			| Self::ItemParticipantUpdated {
 				queue,
 				item,
@@ -404,7 +438,7 @@ impl Change {
 			}
 			// The instruction of an item is its input. A later stage gets the
 			// result of an earlier one there.
-			Self::Enqueued { items, .. } => {
+			Self::Reenqueued { items, .. } | Self::Enqueued { items, .. } => {
 				erased.quoted_in(items.iter_mut().flat_map(|item| item.texts_mut()))
 			}
 			Self::QueuePassEnqueued { item, .. } => erased.quoted_in(item.texts_mut()),
@@ -458,6 +492,7 @@ impl Change {
 			}
 			| Self::QueuesClosed { reason: text }
 			| Self::QueueClosed { reason: text, .. }
+			| Self::InterventionHoldCleared { reason: text, .. }
 			| Self::GuardedStop { reason: text, .. }
 			| Self::Stopped { reason: text, .. } => erased.quoted(text),
 			Self::NodeDelivery {
@@ -505,6 +540,7 @@ impl Change {
 			| Self::NodeStopConfirmed { .. }
 			| Self::RunEnded { .. }
 			| Self::Readmitted { .. }
+			| Self::InterventionResumeAuthorized { .. }
 			| Self::ItemMigrated { .. }
 			| Self::JudgeLease { .. }
 			| Self::ItemParticipantBound { .. }

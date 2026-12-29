@@ -250,6 +250,13 @@ materialization runs). Fix immutable capture provenance at checkpoint save time:
   Layer rebased since then does not take later Folds for its own start,
 - `derivation_format_version`.
 
+The request records these inputs, and the Runner reads the volume some time
+later. A Pod that started in between may have run with another base, inherited
+layout or patch, or have installed the patch, so a command may have written over
+inputs that the record does not name. The server does not save such a copy and
+asks for it again 10 seconds later. While that Pod still starts no command runs
+(#1731), and the copy counts as one taken against the recorded inputs.
+
 Do not guess provenance from live Layer state for legacy pre-migration
 checkpoints whose capture inputs cannot be uniquely reconstructed; treat them
 through an explicit legacy/unreconstructable fallback path.
@@ -259,10 +266,10 @@ consumption**: the Materializer derives only the physical capture inputs and
 never bakes a live Layer's current `uninstalled_patch` into the Checkpoint Tree;
 each consumer applies its existing patch semantics on read.
 
-#### 2c. Unify all seven archive consumers (keeping live inspection independent)
+#### 2c. Unify all eight archive consumers (keeping live inspection independent)
 
 The Materializer becomes the sole production site that opens a saved checkpoint
-archive across all seven consumers:
+archive across all eight consumers:
 
 1. **Child Task inheritance (`fold::snapshot_of`)**: Pins the chosen saved
    checkpoint ID on first wait (clarifying ADR 0219's "newest saved copy" so a
@@ -270,7 +277,8 @@ archive across all seven consumers:
    Queue logical Item Layer input sharing (`fold.rs:941–974`).
 2. **Retry inheritance (`fold::RetrySource::Layer`)**: Preserves
    `require_complete`, previous-attempt provenance and retained/result fallback.
-3. **Fold (`fold.rs`)**: Reads Upper manifest + consumer patch semantics to
+3. **Fold (`fold.rs`)**: Reads the copy its Task's completion asked for, or a
+   later one (ADR 0219 decision 4): Upper manifest + consumer patch semantics to
    preserve upper-only filtering, ignore rules, plugin validation, child merges
    and cleanup receipts. Defers via `TaskLayer.fold_pending` and updates
    `events.rs` selection predicates so `Pending` materializations do not spin
@@ -300,6 +308,37 @@ archive across all seven consumers:
    archive's own length includes tar headers and padding and could refuse a
    Layer that fits. Until the tree is ready it may only ask for a larger
    volume; when it exceeds the ceiling, placement asks for the tree and waits.
+8. **Resuming a Layer on a new volume (`inherit.rs::resume`, #2713)**: A Stowed
+   Layer, one that was handed over and one that lost its volume (ADR 0278) all
+   start from the copy `layer.restore` names. The server turns that copy into
+   files and the Runner restores none, so the placement asks for the tree and
+   waits for it. The copy's inherited layout becomes the Layer's inherited
+   version. The Layer's own work files become its boot patch: every file the
+   copy's upper holds and every other path that differs from the Layer's Space
+   Base. That patch takes the place of one the copy lacks, so it also names each
+   path which that one had changed there: a file it deleted stays deleted. The
+   next Pod writes the patch before the first command, so the new volume holds
+   these files as the Task's own changes and a Fold publishes them.
+   Until a command ran there, the Pod gives each of them the metadata the layout
+   recorded, links the names that the copy had for one file, and removes a folder
+   that the copy did not show together with the files it has in the base.
+
+**Which copies hold the Layer's boot patch.** A Pod writes the whole patch before
+it reports ready, and the server marks the patch installed once it sees that Pod
+running. A copy taken under that mark holds the patch, and any other copy lacks
+some of it. Where such a copy stands for the Layer's current files, every
+consumer lays the whole patch over it, as the next Pod will. Only a copy that
+is older than the patch of a volume in use is read as it was taken. A patch
+deletes files: where a folder or a link took the place of one, that member stays.
+
+A Pod that ended before it got ready may have written only some of a patch that
+gives a copy back. A copy of its volume does not say which names were one file,
+which folders were deleted or what was left to write. No command ran on that
+volume, so the copy given back, with the patch over it, says all of that, and
+every consumer reads it in place of the later one. They have to agree on this: a
+Stint's patch names only what differs from the copy the Stint read, and a Fold
+that laid it over another copy would lose the Task's files.
+`boot_patch.rs` holds these rules for all consumers.
 
 ### 3. Orthogonal state machine transitions, dedicated outbox execution, wake & failure contracts
 
@@ -395,6 +434,8 @@ Enforce structural invariants with PostgreSQL constraints:
   saved checkpoint to ADR 0217 `Unsaved`):
   - **Child / Retry**: Explicit inheritance failure; never silently fall back to
     an empty Space Base.
+  - **Resume**: The placement fails with the tree's reason. The copy stays
+    saved, and no volume is made from an older copy or an empty base.
   - **Fold**: Folds run on workers of their own, so a slow upload holds
     neither the Materializer nor the Layer outbox. The Fold's transaction also
     settles the Work Queue item that waited for it and the item's attempt (ADR
@@ -522,7 +563,7 @@ Enforce structural invariants with PostgreSQL constraints:
 - Deleting blobs and publishing blobs outside DB transactions are mutually
   excluded across metadata and physical storage generations.
 - Multi-gigabyte parent checkpoints are unpacked by a dedicated, bounded
-  background Materializer and reused across all seven consumers without
+  background Materializer and reused across all eight consumers without
   re-reading the tar archive.
 - `bases::store_content_with` (#1903) is retired cleanly only after all callers
   move to the fenced protocol, avoiding circular PR dependencies.

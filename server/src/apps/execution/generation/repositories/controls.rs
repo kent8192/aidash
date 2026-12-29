@@ -12,6 +12,7 @@ use aidash_application::{
 		GenerationControlScope, GenerationControls, GenerationLifecycleScope,
 	},
 };
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::{
 	generation::requests::{Control, Request},
 	identity::Principal,
@@ -213,14 +214,14 @@ impl GenerationLifecycleScope for Scope<'_> {
 	async fn update_status(
 		&mut self,
 		job: &Request,
-		status: &str,
+		status: GenerationStatus,
 	) -> aidash_application::Result<Request> {
 		self.lifecycle().update_status(job, status).await
 	}
 	async fn history(
 		&mut self,
 		job: &Request,
-		status: &str,
+		status: GenerationStatus,
 		actor: &str,
 		reason: &str,
 	) -> aidash_application::Result<()> {
@@ -238,7 +239,7 @@ impl GenerationLifecycleScope for Scope<'_> {
 	async fn replay(
 		&mut self,
 		job: &Request,
-		status: &str,
+		status: GenerationStatus,
 		actor: &str,
 		input: &Control,
 	) -> aidash_application::Result<bool> {

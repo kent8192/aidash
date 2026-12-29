@@ -147,14 +147,18 @@ pub async fn node_event(
 	#[inject] peer: InboundCall,
 	Json(input): Json<NodeEventInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(
-		receive_from_node(
-			&runtime,
-			peer.0,
-			input.trigger_id,
-			input.payload,
-			input.cause,
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			receive_from_node(
+				outside,
+				&runtime,
+				peer.0,
+				input.trigger_id,
+				input.payload,
+				input.cause,
+			)
+			.await,
 		)
-		.await,
-	)
+	}))
+	.await
 }

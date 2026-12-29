@@ -72,21 +72,17 @@ impl Drop for Scope {
 #[fixture]
 fn repository() -> Repository {
 	let metadata = RunMetadata {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: id(1),
 		task_id: id(2),
 		thread_id: id(3),
 		home_node: "aidash://home/brave-otter-k3m9q2xa".into(),
 		agent_id: "producer".into(),
 		agent_version: "1".into(),
-		phase: RunPhase::Ready,
 		control: RunControl::Paused,
 		step: 2,
 		revision: 7,
 		observed_input_seq: 4,
 		ledger_worker_ready: true,
-		control_revision: 0,
-		control_source: Default::default(),
 		causes: aidash_domain::run_state::RunCauses {
 			current_wait: Some(aidash_domain::run_state::CurrentWait {
 				kind: aidash_domain::run_state::WaitKind::Person,
@@ -94,8 +90,7 @@ fn repository() -> Repository {
 			}),
 			..Default::default()
 		},
-		lease_owner: None,
-		updated_at: Utc::now(),
+		..crate::test_support::ready_run_metadata(Utc::now())
 	};
 	Repository(Arc::new(Mutex::new(State {
 		raw: Some(RawRun {
@@ -137,6 +132,7 @@ impl RunControlRepository for Repository {
 	fn with_scope<'o>(
 		&'o self,
 		_outside: &'o mut OutsideTx,
+		_purpose: crate::ports::authorization::runs::ControlPurpose,
 		work: Box<
 			dyn for<'s> FnOnce(
 					&'s mut dyn RunControlScope,

@@ -241,6 +241,22 @@ async fn server_requests() {
 	client.browser_state(outside, &r).await.unwrap();
 	expect(&["browser_stop"]);
 	client.browser_stop(outside, &r).await.unwrap();
+	// The payload tests of the Runner and its launcher read the same requests.
+	let scripts = load("script-launch.json");
+	let run: script::ScriptRun = serde_json::from_value(scripts["run"].clone()).unwrap();
+	expect(&["script_run"]);
+	let ended = client.script_run(outside, &run).await.unwrap();
+	assert_eq!(ended.check(run.operation_id), Ok(()));
+	expect(&["script_stop"]);
+	let stopped = client
+		.script_stop(outside, &script::ScriptStop {
+			operation_id: run.operation_id,
+			scratch_space_id: run.scratch_space_id,
+			run_id: run.run_id,
+		})
+		.await
+		.unwrap();
+	assert_eq!(stopped.status, script::ScriptStatus::Cancelled);
 	// The server outbox's Task Layer lifecycle commands (#1731).
 	let one = NonZeroU64::MIN;
 	let claim = id(21).to_string();
@@ -270,12 +286,12 @@ async fn server_requests() {
 	]);
 	client.prune_layer(outside, &binding, &json!({})).await.unwrap();
 	expect(&["pod_stop", "pod_delete"]);
-	for path in ["/v2/pods/stop", "/v2/pods/delete"] {
+	for (path, key) in [("/v2/pods/stop", "stopped"), ("/v2/pods/delete", "gone")] {
 		let reply = client
 			.lifecycle_call(outside, path, &pod_lifecycle(id(1), one), &binding)
 			.await
 			.unwrap();
-		assert_eq!(reply["gone"], true);
+		assert_eq!(reply[key], true);
 	}
 	expect(&["layer_release"]);
 	client
@@ -443,6 +459,12 @@ async fn server_requests() {
 			.operation_id,
 		id(33)
 	);
+	let test: script::ScriptTest = serde_json::from_value(scripts["test"].clone()).unwrap();
+	expect(&["script_test"]);
+	let tested = aidash_application::script_tools::run_test(outside, &client, &test)
+		.await
+		.unwrap();
+	assert_eq!(tested.output, Some(Value::Null));
 	server.abort();
 	assert!(
 		expected.lock().unwrap().is_empty(),
@@ -661,11 +683,19 @@ fn runner_responses() {
 					terminal.push(result.status);
 				}
 			}
+			"scripts/run" | "scripts/stop" | "/v2/script-tests" => {
+				let receipt: script::ScriptReceipt = serde_json::from_str(wire).unwrap();
+				assert_eq!(receipt.check(receipt.operation_id), Ok(()));
+				assert_eq!(receipt.ok, route != "scripts/stop");
+			}
 			"layer/quiesce" => assert_eq!(value["quiescent"], true),
 			"layer/release" => assert_eq!(value["released"], true),
 			"layer/prune-chunk" | "layer/prune" => assert_eq!(value, true),
-			// No Pod of the generation remains: it is gone (#1731 contract).
-			"pods/stop" | "pods/delete" => assert_eq!(value["gone"], true),
+			// Under ADR 0278, non-destructive quiesce leaves the Pod alive until
+			// `pods/stop` ends it (`stopped: true`), after which `pods/delete`
+			// observes it already absent (`gone: true`).
+			"pods/stop" => assert!(value["stopped"] == true || value["gone"] == true),
+			"pods/delete" => assert!(value["deleted"] == true || value["gone"] == true),
 			"/v3/legacy-spaces/purge" => assert_eq!(value["deleted"], true),
 			"python/stop" => assert_eq!(value["stopped"], json!([])),
 			"files/write" => assert_eq!(

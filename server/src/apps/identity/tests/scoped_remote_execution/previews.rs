@@ -50,14 +50,12 @@ async fn the_home_opens_a_live_preview_on_its_hosting_node(#[future(awt)] scoped
 	)
 	.bind(live).bind(p.admission).bind(i32::from(port))
 	.execute(p.b.store.pool.fixture_driver()).await.unwrap();
-	let (status, inspection) = request(
-		&p.aa,
-		&p.token,
-		"GET",
-		&format!("/api/executions/{}/remote-preview", p.admission),
-		Value::Null,
-	)
-	.await;
+	let (status, inspection) =
+		p.aa.get_as(
+			&p.token,
+			&format!("/api/executions/{}/remote-preview", p.admission),
+		)
+		.await;
 	assert_eq!(status, 200, "{inspection}");
 	assert_eq!(
 		inspection,
@@ -65,9 +63,11 @@ async fn the_home_opens_a_live_preview_on_its_hosting_node(#[future(awt)] scoped
 	);
 	let tickets = format!("/api/executions/{}/preview-tickets", p.admission);
 	let target = |id: Uuid| json!({"kind":"live","live_preview_id":id});
-	let (status, body) = request(&p.aa, &p.token, "POST", &tickets, target(Uuid::new_v4())).await;
+	let (status, body) =
+		p.aa.post_as(&p.token, &tickets, target(Uuid::new_v4()))
+			.await;
 	assert_eq!(status, 403, "only the Run's current preview: {body}");
-	let (status, ticket) = request(&p.aa, &p.token, "POST", &tickets, target(live)).await;
+	let (status, ticket) = p.aa.post_as(&p.token, &tickets, target(live)).await;
 	assert_eq!(status, 200, "{ticket}");
 	assert_eq!(ticket["preview_domain"], "localhost");
 	let url = reqwest::Url::parse(ticket["url"].as_str().unwrap()).unwrap();

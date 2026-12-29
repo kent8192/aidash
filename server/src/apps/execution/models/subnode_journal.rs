@@ -459,6 +459,7 @@ impl Stream {
 						.is_some_and(|exec| {
 							exec.needs_follow_up(name)
 								|| (exec.phase.is_terminal() && !exec.pending_notices.is_empty())
+								|| state.follow_ups.has_open_for_item(name, id)
 						})
 				};
 				if previous == current && follow_up(before) == follow_up(after) {

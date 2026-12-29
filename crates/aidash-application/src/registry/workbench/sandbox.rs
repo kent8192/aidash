@@ -78,7 +78,7 @@ pub async fn sessions(
 	outside: &mut OutsideTx,
 	id: Uuid,
 ) -> Result<Vec<TestSession>> {
-	repository.purge().await?;
+	repository.purge(outside).await?;
 	with_sandbox(repository, outside, |scope, _within| {
 		Box::pin(async move {
 			let draft = scope.draft(id, false).await?;

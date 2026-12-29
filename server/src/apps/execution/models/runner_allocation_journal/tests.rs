@@ -1,10 +1,11 @@
-//! Real PostgreSQL contract: independent native replicas cannot silently repin a lost journal.
+//! Real PostgreSQL contract: Active-Standby Runner failover updates the
+//! recorded Deployment runner instance without blocking receipt delivery (ADR 0278).
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 
 #[rstest::rstest]
 #[tokio::test]
-async fn two_native_replicas_and_a_restart_retain_the_first_trusted_runner_instance(
+async fn runner_failover_updates_the_recorded_instance_across_replicas(
 	#[future] database: DatabaseFixture,
 ) {
 	let database = database.await;
@@ -14,38 +15,37 @@ async fn two_native_replicas_and_a_restart_retain_the_first_trusted_runner_insta
 		aidash_domain::nodes::DeploymentId::parse("aidash://allocation-journal-test").unwrap();
 	let one = Uuid::new_v4();
 	let two = Uuid::new_v4();
-	let (first, second) = tokio::join!(
-		confirm(&first_replica, &deployment, one),
-		confirm(&second_replica, &deployment, two),
-	);
-	assert_ne!(
-		first.is_ok(),
-		second.is_ok(),
-		"exactly one first pin wins CAS"
-	);
-	let (winner, rejected) = if first.is_ok() {
-		(one, two)
-	} else {
-		(two, one)
+	// Each replica is a process of its own, so its root is on a task of its own.
+	let pin = |replica: &crate::database::native::Pool, instance: Uuid| {
+		let (replica, deployment) = (replica.clone(), deployment.clone());
+		tokio::spawn(crate::database::test_root(async move |outside| {
+			confirm(outside, &replica, &deployment, instance).await
+		}))
 	};
+	let (first, second) = tokio::join!(pin(&first_replica, one), pin(&second_replica, two));
+	let (first, second) = (first.unwrap(), second.unwrap());
+	assert!(first.is_ok(), "first replica records runner instance");
+	assert!(second.is_ok(), "second replica records runner instance");
 	drop(first_replica);
 	drop(second_replica);
 	let restarted = database.pool().await;
-	let (result, statements) =
-		crate::egress_tests::statements::recorded(confirm(&restarted, &deployment, winner)).await;
-	result.unwrap();
-	assert_eq!(
-		statements
-			.iter()
-			.filter(|sql| sql.contains("runner_allocation_journals"))
-			.count(),
-		1,
-		"each poll must check the persisted pin in a single statement"
-	);
-	assert!(matches!(
-		confirm(&restarted, &deployment, rejected).await,
-		Err(Error::Internal(message)) if message.contains("allocation journal identity changed")
-	));
-	// A failure cannot mutate the first pin; it remains recoverable by restoring that journal.
-	confirm(&restarted, &deployment, winner).await.unwrap();
+	crate::database::test_root(async |outside| {
+		confirm(outside, &restarted, &deployment, two).await
+	})
+	.await
+	.unwrap();
+	let replacement = Uuid::new_v4();
+	crate::database::test_root(async |outside| {
+		confirm(outside, &restarted, &deployment, replacement).await
+	})
+	.await
+	.unwrap();
+	let stored: Uuid = sqlx::query_scalar(
+		"SELECT runner_instance FROM runner_allocation_journals WHERE deployment = $1",
+	)
+	.bind(deployment.as_str())
+	.fetch_one(database.pool().await.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(stored, replacement);
 }

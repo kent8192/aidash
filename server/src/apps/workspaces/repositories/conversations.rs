@@ -34,6 +34,7 @@ impl ConversationScope for NativeConversation<'_> {
 		title: &str,
 		node: Option<&aidash_domain::nodes::NodeName>,
 		scratch_space_id: Option<Uuid>,
+		completion_review: Option<bool>,
 	) -> Result<Thread> {
 		self.access
 			.create_thread(
@@ -41,6 +42,7 @@ impl ConversationScope for NativeConversation<'_> {
 				title,
 				node,
 				scratch_space_id,
+				completion_review,
 				&self.federation.config.scratch_policy,
 			)
 			.await

@@ -7,8 +7,9 @@ use reinhardt::query::{IntoValue, OnConflict};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+/// Commits in the home Cell while the copy holds transactions in others.
 pub(super) async fn subscribe(home: &Pool, tenant: &str) -> Result<()> {
-	let mut tx = home.begin(&TenancyScope::tenant(tenant)?).await?;
+	let mut tx = home.begin_in_cell(&TenancyScope::tenant(tenant)?).await?;
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new("cell_home_revisions"))
 		.columns(["tenant", "revision"].map(Alias::new))
@@ -50,6 +51,7 @@ pub(crate) struct TenantSettings {
 }
 
 pub(crate) async fn refresh(
+	outside: &mut aidash_application::OutsideTx,
 	home: &Pool,
 	local: &Pool,
 	tenant: &str,
@@ -59,7 +61,36 @@ pub(crate) async fn refresh(
 	let scope = TenancyScope::tenant(tenant)?;
 	// Start the local clock BEFORE contacting home. A stall cannot rejuvenate
 	// data that was already stale when the snapshot arrived.
-	let mut dst = local.begin_serializable(&scope).await?;
+	let mut dst = local.begin_serializable_with(outside, &scope).await?;
+	let settings = refresh_in(home, &mut dst, tenant, node, tenant_row).await?;
+	dst.commit().await?;
+	Ok(settings)
+}
+
+/// [`refresh`] for a move that holds the Directory claim. The claim is in
+/// another Cell, so the token cannot open the destination beside it (ADR 0234).
+pub(super) async fn refresh_under_claim(
+	home: &Pool,
+	local: &Pool,
+	tenant: &str,
+	node: &str,
+	tenant_row: TenantRow,
+) -> Result<TenantSettings> {
+	let scope = TenancyScope::tenant(tenant)?;
+	let mut dst = local.serializable_in_cell(&scope).await?;
+	let settings = refresh_in(home, &mut dst, tenant, node, tenant_row).await?;
+	dst.commit().await?;
+	Ok(settings)
+}
+
+async fn refresh_in(
+	home: &Pool,
+	dst: &mut native::Transaction,
+	tenant: &str,
+	node: &str,
+	tenant_row: TenantRow,
+) -> Result<TenantSettings> {
+	let scope = TenancyScope::tenant(tenant)?;
 	let claim = || {
 		Expr::col("tenant")
 			.eq(tenant)
@@ -74,7 +105,7 @@ pub(crate) async fn refresh(
 	// Peek unlocked first so any required AuthorizationBundles (140) and
 	// Tenants (160) writes run before locking CellNodeCopies (230) (ADR 0256).
 	let Some(peek) = native::query(&receipt_query.to_string(PostgresQueryBuilder))
-		.fetch_optional(&mut *dst)
+		.fetch_optional(&mut **dst)
 		.await?
 	else {
 		return Err(Error::Unavailable(
@@ -104,12 +135,12 @@ pub(crate) async fn refresh(
 	let needs_tables = current != Some(revision);
 	if needs_tables {
 		canonical(&mut *src).await?;
-		canonical(&mut *dst).await?;
+		canonical(&mut **dst).await?;
 		// Rank 140: mirror authorization_bundles before Tenants (160) and
 		// CellNodeCopies (230).
 		mirror(
 			&mut *src,
-			&mut *dst,
+			&mut **dst,
 			tenant,
 			"authorization_bundles",
 			Expr::col("tenant").eq(tenant),
@@ -120,11 +151,11 @@ pub(crate) async fn refresh(
 		// Rank 160: mirror replicated Tenant settings before locking
 		// CellNodeCopies (230). Checking even when `current == Some(revision)`
 		// heals any interrupted move where `claim` rolled back after `dst`.
-		apply_tenant_settings(&mut *dst, tenant, &home_settings).await?;
+		apply_tenant_settings(&mut **dst, tenant, &home_settings).await?;
 	}
 	// Rank 230: lock the local receipt after lower-ranked Tenant updates.
 	let Some(locked_receipt) = crate::database::lock_order::query_optional(
-		&mut *dst,
+		&mut **dst,
 		crate::database::lock_order::LockResource::CellNodeCopies,
 		vec![crate::database::lock_order::LockKey::Text(node.to_owned())],
 		crate::database::lock_order::LockMode::Update,
@@ -156,18 +187,18 @@ pub(crate) async fn refresh(
 			if table == "authorization_catalog" {
 				filter = filter.and(Expr::col("node").eq(node));
 			}
-			mirror(&mut *src, &mut *dst, tenant, table, filter).await?;
+			mirror(&mut *src, &mut **dst, tenant, table, filter).await?;
 		}
 	}
 	// Rank 1040: also repair a receipt issued before policy history was
 	// recorded locally.
-	ensure_policy_revision(&mut *dst, tenant).await?;
+	ensure_policy_revision(&mut **dst, tenant).await?;
 	if needs_tables {
 		// IdentityTenantApprovalSettings (1140), Registry (1300).
 		for table in ["identity_tenant_approval_settings", "registry"] {
 			mirror(
 				&mut *src,
-				&mut *dst,
+				&mut **dst,
 				tenant,
 				table,
 				Expr::col("tenant").eq(tenant),
@@ -183,7 +214,6 @@ pub(crate) async fn refresh(
 		.and_where(claim())
 		.build(PostgresQueryBuilder);
 	dst.execute(&sql, convert_values(values)).await?;
-	dst.commit().await?;
 	Ok(home_settings)
 }
 

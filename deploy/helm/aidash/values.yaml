@@ -19,19 +19,16 @@ release:
 # Application Secret for the framework key, Secret Store keys and provider settings.
 # Database and broker URLs are generated from workloadCertificates.
 existingSecret: ""
-# Native memory requires an independently retained, pre-initialized Home ledger.
-# Server and workers share this claim; do not restore it from a PostgreSQL backup.
+# Native memory uses an independently retained Home revocation ledger stored in
+# Object Storage (GCS or S3), separate from PostgreSQL backups (ADR 0276).
 memoryRecovery:
-  existingClaim: ""
-  directory: /var/lib/aidash/memory-recovery
-  # Select the initialized Home directory when it is a child of the claim root.
-  subPath: ""
+  # Object Storage backend: "" (disabled), "gcs", or "s3".
+  backend: ""
+  bucket: ""
   protection:
     required: false
     historyBucket: ""
     archiveBucket: ""
-    # Maintenance DATABASE_URL, separate from the server runtime login.
-    existingSecret: ""
     backupSchedule: "0 */6 * * *"
     pruneSchedule: "*/15 * * * *"
     spoolMaxFiles: 128
@@ -42,9 +39,11 @@ memoryRecovery:
       annotations: {}
 capabilities:
   storage:
-    # Retained RWO claim for capability objects, mounted at /var/lib/aidash/capabilities
-    # in server and worker; objects live in its objects/ child. Required with the Runner.
-    existingClaim: ""
+    # Object Storage backend for Tenant-owned blobs and upload staging (ADR 0276):
+    # type: "" (local default when Runner is disabled), "gcs", or "s3".
+    # Required to be "gcs" or "s3" with a bucket when execution.runner.enabled is true.
+    type: ""
+    bucket: ""
 # Socket peers (IPs or CIDRs) allowed to supply X-Real-IP, e.g. the edge Pod CIDR.
 trustedProxy:
   cidrs: []
@@ -88,16 +87,6 @@ gcip:
 # managed profile overlays the image's base settings. Never GCIP simultaneously.
 commonAuth:
   existingSecret: ""
-# Deployment, or StatefulSet for the server, worker and Runner, which hold
-# ReadWriteOnce claims. GKE's Stateful HA fails StatefulSets on regional disks
-# over to another zone (ADR 0067).
-workloadKind: Deployment
-highAvailability:
-  # Render a HighAvailabilityApplication for each StatefulSet; needs the GKE
-  # Stateful HA add-on, regional disks and workloadKind StatefulSet.
-  enabled: false
-  # How long after its Cluster Node is unreachable a Pod is force-deleted.
-  afterNodeUnreachableSeconds: 20
 server:
   serviceAccount:
     annotations: {}
@@ -155,10 +144,8 @@ worker:
   # Rendering fails unless otelCollector.enabled with its prometheus exporter, or
   # metricsPipelineManagedExternally acknowledges a pipeline the Deployment owns that exports the
   # same series with k8s_namespace_name and k8s_pod_name labels. Autoscaled workers export metrics
-  # every 15 s (telemetry.metricExportIntervalMs overrides). When memoryRecovery.existingClaim or capabilities.storage.existingClaim (shared
-  # ReadWriteOnce claim) is set, required Pod affinity co-locates all worker Pods on the same
-  # Cluster Node as the server, bounding scale-out to that single Node's capacity. Deployments
-  # without shared RWO claims scale worker Pods horizontally across Cluster Nodes.
+  # every 15 s (telemetry.metricExportIntervalMs overrides) and scale horizontally across Cluster
+  # Nodes because standing workloads mount no shared ReadWriteOnce claims (ADR 0276).
   autoscaling:
     enabled: false
     minReplicas: 1
@@ -202,11 +189,27 @@ database:
   # Match the PostgreSQL settings used by the database deployment.
   postgresMemoryLimit: 8Gi
   sharedBuffersMiB: 256
-  # Round the measured peak active backend (pgvector + PGroonga) up to 10 MiB.
+  # Round the measured peak active backend (pgvector + pg_trgm) up to 10 MiB.
   activeBackendMiB: 10
   # Longest a server or worker statement may run, lock waits included; 0 turns
   # it off. ADR 0113 lists the statements that are exempt and why.
   statementTimeoutSeconds: 300
+  # Explicit PostgreSQL authentication mode (ADR 0277):
+  # "workload_certificate" (self-hosted K8s mTLS), "cloud_sql_iam" (Cloud SQL IAM), or "local".
+  authMode: workload_certificate
+  # Optional external PostgreSQL host (for example, Cloud SQL Private IP).
+  host: ""
+  port: 5432
+  # Per-role Cloud SQL IAM database usernames when authMode is cloud_sql_iam.
+  iamUsers:
+    owner: ""
+    server: ""
+    worker: ""
+    egress: ""
+    preview: ""
+    runner: ""
+    memoryRecovery: ""
+    memoryRecoveryPrune: ""
 
 # Per-Environment scheduling (e.g. cloud.google.com/gke-nodepool: develop).
 environment:
@@ -298,13 +301,16 @@ execution:
     image: aidash-runner:0.1.0
   runner:
     enabled: false
+    # Active-Standby replica count (ADR 0278); production runs 2+ replicas with
+    # leader election in the PostgreSQL runner schema.
+    replicas: 1
+    serviceAccount:
+      annotations: {}
     # Optional uncertain-output retention override in seconds; omitted uses the Runner default.
     # uncertainRetentionSeconds: 60
     externalAgentJobs:
       enabled: false
       image: ""
-      # CSI storage class supporting ReadWriteOncePod access.
-      storageClassName: ""
       # A dedicated HTTPS CONNECT proxy restricted to approved vendor hosts.
       proxyIP: ""
       proxyPort: 3128
@@ -312,15 +318,15 @@ execution:
       gatewayIP: ""
       gatewayPort: 0
       gatewayOrigin: ""
-      # How a job will copy a profile: serialized, csi_clone or snapshotter_pod.
-      # It has no effect yet. Every job uses the master profile, because nothing
-      # stores ACP sessions across Pods (ADR 0252).
-      snapshotStrategy: serialized
-      # Harnesses with a recorded test that a refresh from a copied token does
-      # not invalidate the master profile. None has one yet.
+      # Optional internal ACP control endpoint override; defaults to the release backend Service.
+      controlEndpoint: ""
+      # Harnesses with a recorded test that a refresh from an unpacked profile
+      # copy does not invalidate the encrypted master profile (ADR 0279).
       snapshotHarnesses: []
-      # How long a clone may take to bind, or a copy to finish.
-      snapshotWaitSeconds: 120
+    # Apps run in App Pods of this image (runner/app_pod/Dockerfile). Without it
+    # they are listed but do not open. Needs pods.enabled and egress.enabled.
+    appPods:
+      image: ""
     # Build from the trusted ref, never the deployed PR source.
     image: aidash-runner:0.1.0
     existingSecret: ""
@@ -328,10 +334,9 @@ execution:
     # worker and migration Pods plus these same-namespace Pod label sets.
     ingress:
       podSelectors: []
-    journal:
-      existingClaim: ""
-      storageClassName: ""
-      size: 10Gi
+    # Scratch volume size mounted at /tmp for Document input staging and the
+    # ephemeral journal mirror (size for admitted inputs and concurrency).
+    tmpSizeLimit: 2Gi
     resources:
       requests: { cpu: 100m, memory: 128Mi }
       limits: { cpu: "1", memory: 512Mi }
@@ -394,6 +399,8 @@ preview:
 # using NATS operator credentials and these same values; runtime does not create objects.
 # The stream has no byte or age limit: it holds at most one message per unsettled
 # activation (ADR 0167).
+# `replicas` is how many NATS servers keep a copy of each stream. Set it to 3 with three
+# or more servers (workloadCertificates.natsReplicas); one copy is lost with its server.
 activation:
   namespace: default
   replicas: 1
@@ -466,10 +473,10 @@ workloadServiceAccountAnnotations: {}
 # Root material is provisioned for the Deployment. Only server and migration
 # mount the private key. With KMS the descriptor names an immutable key version.
 workloadCertificates:
-  postgresImage: aidash-postgres:17-pg-jsonschema-0.3.4
+  postgresImage: aidash-postgres:17-pgvector-0.8.7
   natsImage: aidash-nats:2.12.15
   postgresSize: 10Gi
-  natsSize: 2Gi
+  natsReplicas: 1
   cell: default
   rootKeySecret: workload-root-key
   kmsVersion: ""

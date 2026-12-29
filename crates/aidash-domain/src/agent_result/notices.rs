@@ -17,7 +17,9 @@ pub use capability::CapabilityNotice;
 pub use completion::CompletionNotice;
 pub use conductor::{ConductorNotice, ConductorReply, RequestAuthor};
 pub use goal::GoalNotice;
-pub use host::{HostNotice, NoticeText, Said, Writer, render_quoted, render_texts};
+pub use host::{
+	DeferredExchange, HostNotice, NoticeText, Said, Writer, render_quoted, render_texts,
+};
 pub use pod::{PodNotice, RetryBase, SavedTree};
 pub use queue::{
 	BlockCause, BreakerResume, DeliveryUpdate, PilotCause, QueueNotice, ReconciledCall,

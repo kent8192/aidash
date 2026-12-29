@@ -2,6 +2,7 @@ use aidash_server::apps::execution::models::{
 	Run,
 	states::{RunControl, RunPhase},
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use chrono::Utc;
 use rstest::fixture;
 use serde_json::json;

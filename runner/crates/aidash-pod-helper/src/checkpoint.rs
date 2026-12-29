@@ -121,9 +121,7 @@ impl Walk {
 			} else if m.file_type().is_socket() {
 				return Ok(());
 			}
-			if let Some(file) = &f
-				&& (body || m.is_dir())
-			{
+			if let Some(file) = &f {
 				for key in file.list_xattr()? {
 					let value = file.get_xattr(&key)?.context("attribute removed")?;
 					attrs.insert(

@@ -6,6 +6,7 @@
 //! - Phase 2 AdvisoryPlacementAdmission fairness between Runs and core_operations
 //! - PostgreSQL EXPLAIN (ANALYZE, FORMAT TEXT) index-usage verification
 use super::*;
+use crate::database::fixture::PoolFixture as _;
 use crate::{
 	apps::execution::{
 		repositories::placement,
@@ -106,6 +107,23 @@ async fn add_thread_under(
 ) -> (Uuid, Uuid) {
 	let thread = Uuid::new_v4();
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	// Only a conducted Thread has Threads under it.
+	if let Some(parent) = parent {
+		lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			LockResource::Threads,
+			vec![LockKey::Uuid(parent)],
+			LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value(Alias::new("conducted"), true)
+					.and_where(Expr::col("id").eq(Expr::value(parent)));
+			},
+		)
+		.await
+		.unwrap();
+	}
 	lock_order::execute_fresh_row(
 		tx.as_mut(),
 		LockResource::Threads,
@@ -221,6 +239,7 @@ async fn add_question(store: &Store, id: Uuid, thread: Uuid, run: Uuid) {
 	.unwrap();
 }
 
+#[allow(clippy::too_many_arguments)] // Test fixture writing one row column by column.
 async fn insert_run(
 	store: &Store,
 	thread: Uuid,
@@ -1608,9 +1627,12 @@ async fn recovery_serves_workers_behind_a_future_wait(
 	)
 	.await;
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	crate::apps::execution::activation::repositories::durable::request_native(tx.as_mut(), collector)
-		.await
-		.unwrap();
+	crate::apps::execution::activation::repositories::durable::request_native(
+		tx.as_mut(),
+		collector,
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 
 	let ready = async |thread, task, age| {
@@ -1638,7 +1660,10 @@ async fn recovery_serves_workers_behind_a_future_wait(
 	} else {
 		[conductor, first, second]
 	};
-	assert_eq!(fair_ids(&store).await, [collector, expected[0], expected[1], expected[2]]);
+	assert_eq!(
+		fair_ids(&store).await,
+		[collector, expected[0], expected[1], expected[2]]
+	);
 	for id in expected {
 		let token = Uuid::new_v4();
 		let run = store.lease_run(token, 30).await.unwrap().unwrap();
@@ -1788,11 +1813,7 @@ async fn phase2_placement_admission_shares_lock_between_runs_and_commands_withou
 		&node,
 		"TOOL_CALL",
 		"ACTIVE",
-		encode(
-			&RunState::ToolCall(Box::new(ToolCallState::default())),
-			&Default::default(),
-		)
-		.unwrap(),
+		encode(&RunState::ToolCall(Box::default()), &Default::default()).unwrap(),
 		valid_ctx(false),
 		earlier,
 	)
@@ -1841,7 +1862,7 @@ async fn phase2_placement_admission_shares_lock_between_runs_and_commands_withou
 		"TOOL_CALL",
 		"ACTIVE",
 		encode(
-			&RunState::ToolCall(Box::new(ToolCallState::default())),
+			&RunState::ToolCall(Box::default()),
 			&RecoveryState {
 				placement: Some(run2_wait),
 				..Default::default()

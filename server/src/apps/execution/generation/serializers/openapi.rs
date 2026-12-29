@@ -13,74 +13,30 @@ use crate::{Result, config::openapi::Contracts};
 use reinhardt::rest::openapi::OpenApiSchema;
 
 pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) -> Result<()> {
-	contracts.response::<_, GenerationPolicy>(
-		document,
-		views::requests::set_policy,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, GenerationPolicy>(document, views::requests::set_policy)?;
 	contracts.request::<_, GenerationPolicyUpdate>(document, views::requests::set_policy)?;
 	contracts.path(document, views::requests::set_policy, &["String", "String"])?;
-	contracts.response::<_, Vec<GenerationPolicy>>(
-		document,
-		views::requests::policies,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Vec<GenerationPolicy>>(document, views::requests::policies)?;
 	contracts.path(document, views::requests::policies, &["String"])?;
-	contracts.response::<_, GenerationAssignment>(
-		document,
-		views::requests::assign,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, GenerationAssignment>(document, views::requests::assign)?;
 	contracts.request::<_, GenerationAssignInput>(document, views::requests::assign)?;
 	contracts.path(document, views::requests::assign, &["String", "Uuid"])?;
-	contracts.response::<_, Vec<GenerationRequest>>(
-		document,
-		views::requests::requests,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Vec<GenerationRequest>>(document, views::requests::requests)?;
 	contracts.path(document, views::requests::requests, &["String"])?;
-	contracts.response::<_, GenerationRequest>(
-		document,
-		views::requests::control,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, GenerationRequest>(document, views::requests::control)?;
 	contracts.request::<_, GenerationControl>(document, views::requests::control)?;
 	contracts.path(document, views::requests::control, &["String", "Uuid"])?;
-	contracts.response::<_, Vec<GenerationHistory>>(
-		document,
-		views::requests::history,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Vec<GenerationHistory>>(document, views::requests::history)?;
 	contracts.path(document, views::requests::history, &["String", "Uuid"])?;
-	contracts.response::<_, GenerationUsage>(
-		document,
-		views::requests::usage,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, GenerationUsage>(document, views::requests::usage)?;
 	contracts.path(document, views::requests::usage, &["String", "Uuid"])?;
-	contracts.response::<_, GenerationSpec>(
-		document,
-		views::requests::spec,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, GenerationSpec>(document, views::requests::spec)?;
 	contracts.path(document, views::requests::spec, &["String", "Uuid"])?;
-	contracts.response::<_, crate::generation::foreign::Prepared>(
-		document,
-		views::foreign::request,
-		200,
-		"application/json",
-	)?;
+	contracts
+		.json_ok::<_, crate::generation::foreign::Prepared>(document, views::foreign::request)?;
 	contracts.request::<_, crate::generation::foreign::Input>(document, views::foreign::request)?;
 	contracts.path(document, views::foreign::request, &["Uuid"])?;
-	contracts.response::<_, bool>(document, views::foreign::cancel, 200, "application/json")?;
+	contracts.json_ok::<_, bool>(document, views::foreign::cancel)?;
 	contracts.path(document, views::foreign::cancel, &["Uuid", "Uuid"])?;
 	Ok(())
 }

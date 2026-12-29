@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 fn read_metadata<'a>(name: &str, data: &'a Value) -> Option<&'a Value> {
 	match name {
 		"file_read" => data.get("file").or_else(|| data.get("metadata")),
-		"skill_read" | "skill_asset_read" => data.get("skill"),
+		"skill_asset_read" => data.get("skill"),
 		_ => None,
 	}
 }
@@ -34,7 +34,7 @@ impl VisibleReads {
 		let name = call.name.as_str();
 		if !matches!(
 			name,
-			"file_read" | "workspace_read" | "thread_read" | "skill_read" | "skill_asset_read"
+			"file_read" | "workspace_read" | "thread_read" | "skill_asset_read"
 		) {
 			return;
 		}
@@ -61,9 +61,9 @@ impl VisibleReads {
 		}
 		// A pinned Skill is immutable within the Run. Bind the reference to
 		// the handler's resolved path even when the caller omitted it.
-		let pinned = if name == "skill_read"
-			&& let Some(id) = data
-				.pointer("/skill/skill_id")
+		let pinned = if name == "skill_asset_read"
+			&& let Some(alias) = data
+				.get("alias")
 				.and_then(Value::as_str)
 				.filter(|s| !s.is_empty())
 			&& let Some(path) = data
@@ -71,7 +71,7 @@ impl VisibleReads {
 				.and_then(Value::as_str)
 				.filter(|s| !s.is_empty())
 		{
-			Some(json!({"skill_id":id,"path":path}))
+			Some(json!({"alias":alias,"path":path}))
 		} else {
 			None
 		};
@@ -116,9 +116,14 @@ pub fn compact_marker(seq: u64, name: &str, result: &Value) -> Value {
 		return offload::marker(seq, result);
 	};
 	let priority: &[&str] = match name {
-		"skill_read" | "skill_asset_read" => {
-			&["skill_id", "digest", "path", "offset", "next_offset"]
-		}
+		"skill_asset_read" => &[
+			"alias",
+			"skill_id",
+			"digest",
+			"path",
+			"offset",
+			"next_offset",
+		],
 		"file_read" | "file_write" | "workspace_read" | "file_search" => &[
 			"path",
 			"file_id",
@@ -243,7 +248,6 @@ mod tests {
 
 	#[rstest]
 	#[case("file_read", "file", json!({"drive":{"node":"input","path":"a.txt"}}))]
-	#[case("skill_read", "skill", json!({"skill_id":"s","path":"SKILL.md"}))]
 	fn versioned_drive_and_skill_reads_use_their_nested_metadata(
 		#[case] name: &str,
 		#[case] metadata: &str,
@@ -310,6 +314,56 @@ mod tests {
 		let preview: Value = serde_json::from_str(marker["head"].as_str().unwrap()).unwrap();
 		assert_eq!(preview["digest"], digest);
 		assert!(preview.get("content").is_none());
+	}
+
+	#[rstest]
+	fn digest_free_skill_asset_reads_deduplicate_by_alias_and_path() {
+		let mut ctx = Context::default();
+		let full = json!({
+			"alias":"skill_guide_12345678",
+			"path":"references/notes.md",
+			"content":"data".repeat(500),
+			"offset":0,
+			"next_offset":null,
+			"truncated":false
+		});
+		push_read(
+			&mut ctx,
+			"asset-1",
+			"skill_asset_read",
+			json!({"alias":"skill_guide_12345678","path":"references/notes.md"}),
+			full.clone(),
+		);
+		push_read(
+			&mut ctx,
+			"asset-2",
+			"skill_asset_read",
+			json!({"alias":"skill_guide_12345678","path":"references/notes.md"}),
+			full.clone(),
+		);
+		ctx.cache_pin = Some(Pin {
+			features: Features {
+				tool_results: true,
+				..Default::default()
+			},
+			task_state: false,
+			salt_version: 1,
+		});
+		let contents: Vec<_> = native_context(&ctx, &json!({}))
+			.history
+			.into_iter()
+			.filter_map(|item| match item {
+				NativeMessage::Tool { envelope, .. } => Some(envelope.content),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(contents.len(), 2);
+		assert_eq!(contents[0], full);
+		assert_eq!(contents[1]["same_as_journal_seq"], 2);
+		assert_eq!(
+			contents[1]["version"],
+			json!({"alias":"skill_guide_12345678","path":"references/notes.md"})
+		);
 	}
 
 	#[rstest]

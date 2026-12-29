@@ -1,14 +1,13 @@
 //! Django-style endpoint suites live beside the application they exercise.
-#![recursion_limit = "256"] // Layout of conducted_threads test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "support/endpoint.rs"]
-mod endpoint;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint;
 #[path = "support/execution.rs"]
 mod execution_fixtures;
-#[path = "support/native_database.rs"]
-mod native_database;
-#[path = "support/federation.rs"]
-mod peering;
+#[allow(unused_imports)]
+use aidash_server_test_support::federation as peering;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 // Endpoint scenarios use successful inference; adapter suites cover other replies.
 #[allow(dead_code)]
 #[path = "provider_fixtures.rs"]
@@ -37,7 +36,7 @@ mod orchestration;
 #[path = "../../federation/peer/tests/endpoints.rs"]
 mod peer;
 #[path = "../../registry/tests/endpoints.rs"]
-mod registry;
+pub(crate) mod registry;
 #[path = "../../registry/tests/validation.rs"]
 mod registry_validation;
 #[path = "../../federation/remote/tests/endpoints.rs"]

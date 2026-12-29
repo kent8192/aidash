@@ -2,6 +2,7 @@ import {
   AgentBindings,
   coordinatorDefaults,
   type Binding,
+  type BindingConfiguration,
 } from "./agent-bindings";
 import { imageDocument } from "./agent-documents";
 import { registryDeployment } from "./node-selection";
@@ -84,6 +85,7 @@ export type AgentEntry = {
   config: {
     model: Ref | null;
     instructions: string;
+    exposure?: BindingConfiguration["exposure"];
     bindings: Binding[];
     remove_default: string[];
     reference_embedding?: Ref;
@@ -417,6 +419,7 @@ function versionFields(
     ["Tags", draft.tags, registered.tags],
     ["Schema", draft.schema, registered.schema],
     ["Model", draft.config.model, registered.config.model],
+    ["Exposure", draft.config.exposure, registered.config.exposure],
     ["Bindings", draft.config.bindings, registered.config.bindings],
     [
       "Removed defaults",
@@ -2042,6 +2045,7 @@ export function Workbench({
           coordinator={coordinator}
           change={(configuration) =>
             change((value) => {
+              value.config.exposure = configuration.exposure;
               value.config.bindings = configuration.bindings;
               value.config.remove_default = configuration.remove_default;
             })

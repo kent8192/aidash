@@ -15,7 +15,10 @@ pub async fn list(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.budgets(actor, origin, tenant).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.budgets(outside, actor, origin, tenant).await)
+	}))
+	.await
 }
 
 #[post(
@@ -30,11 +33,14 @@ pub async fn create(
 	Path(tenant): Path<String>,
 	Json(definition): Json<Definition>,
 ) -> ViewResult<Response> {
-	crate::http::json(
-		service
-			.create_budget(actor, origin, tenant, definition)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.create_budget(outside, actor, origin, tenant, definition)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[put(
@@ -49,11 +55,14 @@ pub async fn update(
 	Path((tenant, budget)): Path<(String, Uuid)>,
 	Json(update): Json<BudgetUpdate>,
 ) -> ViewResult<Response> {
-	crate::http::json(
-		service
-			.update_budget(actor, origin, tenant, budget, update)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.update_budget(outside, actor, origin, tenant, budget, update)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[delete(
@@ -67,10 +76,13 @@ pub async fn remove(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path((tenant, budget)): Path<(String, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::http::status(
-		service
-			.delete_budget(actor, origin, tenant, budget)
-			.await
-			.map(|()| StatusCode::NO_CONTENT),
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::status(
+			service
+				.delete_budget(outside, actor, origin, tenant, budget)
+				.await
+				.map(|()| StatusCode::NO_CONTENT),
+		)
+	}))
+	.await
 }

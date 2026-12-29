@@ -211,6 +211,7 @@ async fn worker_mint_and_broker_audit_are_correlated_and_never_log_secrets() {
 			provider_route: None,
 
 			reasoning_passback: None,
+			model_family: None,
 		},
 		Arc::new(access),
 		context,

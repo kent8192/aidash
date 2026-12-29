@@ -82,7 +82,7 @@
       "description": "An Agent with explicit approved Host Bindings and immutable Skill Sources can discover, read, run Python, run Shell, patch and load a Skill through stable descriptor aliases.",
       "tests": [
         {
-          "name": "journey_tests::harness_journey_keeps_core_names_state_and_integration_secrets_separate",
+          "name": "core_capabilities::journey_tests::harness_journey_keeps_core_names_state_and_integration_secrets_separate",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/journey.rs"
         },
         {
@@ -107,15 +107,15 @@
           "source": "server/src/apps/execution/capabilities/services/tools.rs"
         },
         {
-          "name": "shell_never_falls_back_to_the_host",
+          "name": "core_capabilities::shell_never_falls_back_to_the_host",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "configuration_tests::subject_configuration_creates_an_immutable_version_without_catalog_grants",
+          "name": "core_capabilities::configuration_tests::subject_configuration_creates_an_immutable_version_without_catalog_grants",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/configuration.rs"
         },
         {
-          "name": "working_files_require_explicit_agent_settings",
+          "name": "core_capabilities::working_files_require_explicit_agent_settings",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         }
       ]
@@ -124,15 +124,15 @@
       "description": "Follow-up Runs in the same thread/Agent retain files and execute in admitted order. A steer targets the active Run without starting another. Other Agents/threads still progress concurrently.",
       "tests": [
         {
-          "name": "queued_runs_keep_order_and_cancellation_bypasses_queue",
+          "name": "core_capabilities::queued_runs_keep_order_and_cancellation_bypasses_queue",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "session_boundary_tests::same_agent_child_cannot_deadlock_parent_and_another_thread_remains_runnable",
+          "name": "core_capabilities::session_boundary_tests::same_agent_child_cannot_deadlock_parent_and_another_thread_remains_runnable",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/session_boundaries.rs"
         },
         {
-          "name": "subject_session_tests::same_thread_agent_keeps_subject_sessions_private_and_deletion_choices_scoped",
+          "name": "core_capabilities::subject_session_tests::same_thread_agent_keeps_subject_sessions_private_and_deletion_choices_scoped",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/subject_sessions.rs"
         }
       ]
@@ -141,19 +141,19 @@
       "description": "Another Agent, tenant or lesser-authorized requester cannot read prior files, cached context or Interpreter variables. Changed authority/version recreates the environment and keeps denied files inaccessible.",
       "tests": [
         {
-          "name": "files_preserve_unicode_revision_and_source_authority",
+          "name": "core_capabilities::files_preserve_unicode_revision_and_source_authority",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "reference_original_is_private_located_and_unchanged_by_python",
+          "name": "core_capabilities::reference_original_is_private_located_and_unchanged_by_python",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "session_boundary_tests::same_agent_child_cannot_deadlock_parent_and_another_thread_remains_runnable",
+          "name": "core_capabilities::session_boundary_tests::same_agent_child_cannot_deadlock_parent_and_another_thread_remains_runnable",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/session_boundaries.rs"
         },
         {
-          "name": "subject_session_tests::completed_run_cannot_materialize_into_its_successor_but_current_run_can",
+          "name": "core_capabilities::subject_session_tests::completed_run_cannot_materialize_into_its_successor_but_current_run_can",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/subject_sessions.rs"
         }
       ]
@@ -162,11 +162,11 @@
       "description": "Python variables/imports persist between calls in a live session. First use, idle reset and environment loss have explicit identity/reset behavior; saved files remain available when authorized.",
       "tests": [
         {
-          "name": "isolated_python_preserves_heap_and_requires_reset_acknowledgement",
+          "name": "core_capabilities::isolated_python_preserves_heap_and_requires_reset_acknowledgement",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "runtime_fault_tests::idle_heap_is_physically_stopped_without_deleting_saved_files",
+          "name": "core_capabilities::runtime_fault_tests::idle_heap_is_physically_stopped_without_deleting_saved_files",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/runtime_faults.rs"
         }
       ]
@@ -175,15 +175,15 @@
       "description": "Kill the Worker or Interpreter between execution and result persistence. A known finished result is recovered; an unprovable effect becomes uncertain and historical code is not replayed.",
       "tests": [
         {
-          "name": "isolated_shell_survives_worker_restart_and_confirms_descendant_cancellation",
+          "name": "core_capabilities::isolated_shell_survives_worker_restart_and_confirms_descendant_cancellation",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "isolated_python_preserves_heap_and_requires_reset_acknowledgement",
+          "name": "core_capabilities::isolated_python_preserves_heap_and_requires_reset_acknowledgement",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "runtime_fault_tests::python_timeout_exports_prior_files_and_requires_new_memory_ack",
+          "name": "core_capabilities::runtime_fault_tests::python_timeout_exports_prior_files_and_requires_new_memory_ack",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/runtime_faults.rs"
         }
       ]
@@ -192,15 +192,15 @@
       "description": "Goal completion and thread deletion offer the correct cleanup choices. Ignoring the prompt and idle shutdown leave working files intact.",
       "tests": [
         {
-          "name": "lifecycle_tests::deleted_thread_retains_files_and_restores_only_into_a_new_authorized_thread",
+          "name": "core_capabilities::lifecycle_tests::deleted_thread_retains_files_and_restores_only_into_a_new_authorized_thread",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/lifecycle.rs"
         },
         {
-          "name": "runtime_fault_tests::idle_heap_is_physically_stopped_without_deleting_saved_files",
+          "name": "core_capabilities::runtime_fault_tests::idle_heap_is_physically_stopped_without_deleting_saved_files",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/runtime_faults.rs"
         },
         {
-          "name": "subject_session_tests::same_thread_agent_keeps_subject_sessions_private_and_deletion_choices_scoped",
+          "name": "core_capabilities::subject_session_tests::same_thread_agent_keeps_subject_sessions_private_and_deletion_choices_scoped",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/subject_sessions.rs"
         }
       ]
@@ -209,19 +209,19 @@
       "description": "Reversible cleanup verifies the snapshot before removing files. Inject a snapshot failure and observe no data loss. Restore before expiry recovers exact file digests, not memory or approval grants.",
       "tests": [
         {
-          "name": "cleanup_restores_exact_bytes_and_fences_old_runs_and_confirmations",
+          "name": "core_capabilities::cleanup_restores_exact_bytes_and_fences_old_runs_and_confirmations",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "lifecycle_tests::failed_snapshot_preserves_active_files_and_interrupted_delete_is_reconcilable",
+          "name": "core_capabilities::lifecycle_tests::failed_snapshot_preserves_active_files_and_interrupted_delete_is_reconcilable",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/lifecycle.rs"
         },
         {
-          "name": "retention_boundary_tests::keep_converts_the_existing_recovery_snapshot_to_retained_storage",
+          "name": "core_capabilities::retention_boundary_tests::keep_converts_the_existing_recovery_snapshot_to_retained_storage",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/retention_boundaries.rs"
         },
         {
-          "name": "retention_boundary_tests::restore_rechecks_current_quota_and_administrator_policy",
+          "name": "core_capabilities::retention_boundary_tests::restore_rechecks_current_quota_and_administrator_policy",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/retention_boundaries.rs"
         }
       ]
@@ -230,15 +230,15 @@
       "description": "Irreversible deletion requires separate confirmation, removes managed working/recovery copies, fences late writes, and preserves unrelated originals/artifacts/shared copies. Partial deletion is not reported as success. Retained files remain manageable after thread deletion.",
       "tests": [
         {
-          "name": "runtime_fault_tests::cleanup_waits_for_proven_shell_stop_and_fences_delayed_writes",
+          "name": "core_capabilities::runtime_fault_tests::cleanup_waits_for_proven_shell_stop_and_fences_delayed_writes",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/runtime_faults.rs"
         },
         {
-          "name": "lifecycle_tests::failed_snapshot_preserves_active_files_and_interrupted_delete_is_reconcilable",
+          "name": "core_capabilities::lifecycle_tests::failed_snapshot_preserves_active_files_and_interrupted_delete_is_reconcilable",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/lifecycle.rs"
         },
         {
-          "name": "journey_tests::harness_journey_keeps_core_names_state_and_integration_secrets_separate",
+          "name": "core_capabilities::journey_tests::harness_journey_keeps_core_names_state_and_integration_secrets_separate",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/journey.rs"
         }
       ]
@@ -247,11 +247,11 @@
       "description": "Requester-first routing falls back only to an eligible designated approver. A delegation chain preserves the requester. No approver or an upper-policy denial blocks the action.",
       "tests": [
         {
-          "name": "approvals_bind_invocations_and_never_override_upper_denials",
+          "name": "core_capabilities::approvals_bind_invocations_and_never_override_upper_denials",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "session_boundary_tests::designated_approver_is_rechecked_and_preserves_the_original_requester",
+          "name": "core_capabilities::session_boundary_tests::designated_approver_is_rechecked_and_preserves_the_original_requester",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/session_boundaries.rs"
         }
       ]
@@ -260,11 +260,11 @@
       "description": "Allow-once binds one invocation. Explicit Run grants are action/target/Agent scoped, expire at Run end or recorded time, and do not carry into the next Run or child Agent.",
       "tests": [
         {
-          "name": "reusable_grants_require_explicit_scope_and_revocation_withdraws_reuse",
+          "name": "core_capabilities::reusable_grants_require_explicit_scope_and_revocation_withdraws_reuse",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "approvals_bind_invocations_and_never_override_upper_denials",
+          "name": "core_capabilities::approvals_bind_invocations_and_never_override_upper_denials",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         }
       ]
@@ -273,11 +273,11 @@
       "description": "Revoke policy/grants before dispatch and while background network work exists. Subsequent activity is denied, relevant channels are withdrawn, and unsafe effects are not retroactively claimed undone.",
       "tests": [
         {
-          "name": "network_tests::revocation_withdraws_a_real_pending_https_channel_and_does_not_replay_it",
+          "name": "core_capabilities::network_tests::revocation_withdraws_a_real_pending_https_channel_and_does_not_replay_it",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/network.rs"
         },
         {
-          "name": "runtime_fault_tests::disabled_admission_refuses_new_work_and_draining_preserves_saved_files",
+          "name": "core_capabilities::runtime_fault_tests::disabled_admission_refuses_new_work_and_draining_preserves_saved_files",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/runtime_faults.rs"
         }
       ]
@@ -286,15 +286,15 @@
       "description": "Skill discovery supplies bounded metadata; loading supplies the selected manifest and on-demand files. Loading instructions never executes bundled scripts.",
       "tests": [
         {
-          "name": "direct_skills_are_pinned_and_loaded_progressively",
+          "name": "core_capabilities::direct_skills_are_pinned_and_loaded_progressively",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "deferred_exposure_tests::deferred_first_request_exposes_only_mandatory_and_eager_capabilities",
+          "name": "core_capabilities::deferred_exposure_tests::deferred_first_request_exposes_only_mandatory_and_eager_capabilities",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/deferred_exposure.rs"
         },
         {
-          "name": "deferred_exposure_tests::deferred_skills_load_once_and_read_assets_in_chunks",
+          "name": "core_capabilities::deferred_exposure_tests::deferred_skills_load_once_and_read_assets_in_chunks",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/deferred_exposure.rs"
         }
       ]
@@ -303,19 +303,19 @@
       "description": "Skill name collisions require unambiguous identities. Changed content cannot substitute bytes behind a pinned digest. Path escape and unauthorized host discovery fail.",
       "tests": [
         {
-          "name": "direct_skills_are_pinned_and_loaded_progressively",
+          "name": "core_capabilities::direct_skills_are_pinned_and_loaded_progressively",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "deferred_exposure_tests::deferred_invocation_rejections_keep_unloaded_capabilities_unavailable",
+          "name": "core_capabilities::deferred_exposure_tests::deferred_invocation_rejections_keep_unloaded_capabilities_unavailable",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/deferred_exposure.rs"
         },
         {
-          "name": "deferred_exposure_tests::deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries",
+          "name": "core_capabilities::deferred_exposure_tests::deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/deferred_exposure.rs"
         },
         {
-          "name": "deferred_exposure_tests::deferred_skills_load_once_and_read_assets_in_chunks",
+          "name": "core_capabilities::deferred_exposure_tests::deferred_skills_load_once_and_read_assets_in_chunks",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/deferred_exposure.rs"
         }
       ]
@@ -324,23 +324,23 @@
       "description": "File search/read enforce ACLs, scopes, byte/result budgets, valid continuation and provenance. Pagination detects revision changes. Malformed regex and non-extractable inputs fail explicitly.",
       "tests": [
         {
-          "name": "files_preserve_unicode_revision_and_source_authority",
+          "name": "core_capabilities::files_preserve_unicode_revision_and_source_authority",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "reference_limit_tests::isolated_extraction_reports_limits_without_losing_authorized_original",
+          "name": "core_capabilities::reference_limit_tests::isolated_extraction_reports_limits_without_losing_authorized_original",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/reference_limits.rs"
         },
         {
-          "name": "content_limit_tests::lowered_content_limits_bound_reads_search_patches_uploads_and_shares",
+          "name": "core_capabilities::content_limit_tests::lowered_content_limits_bound_reads_search_patches_uploads_and_shares",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/content_limits.rs"
         },
         {
-          "name": "content_limit_tests::oversized_search_matches_fail_explicitly_instead_of_repeating_an_empty_cursor",
+          "name": "core_capabilities::content_limit_tests::oversized_search_matches_fail_explicitly_instead_of_repeating_an_empty_cursor",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/content_limits.rs"
         },
         {
-          "name": "content_limit_tests::binary_search_reports_unavailable_text_while_path_search_remains_usable",
+          "name": "core_capabilities::content_limit_tests::binary_search_reports_unavailable_text_while_path_search_remains_usable",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/content_limits.rs"
         }
       ]
@@ -349,15 +349,15 @@
       "description": "Patches support add/update/delete and reject stale revision/digest or hunk conflicts without overwrite. Inject mid-commit failure and observe reconciliation before any partial revision becomes visible.",
       "tests": [
         {
-          "name": "patches_publish_all_files_or_keep_the_previous_revision",
+          "name": "core_capabilities::patches_publish_all_files_or_keep_the_previous_revision",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "lifecycle_tests::interrupted_patch_keeps_old_manifest_and_reclaims_only_abandoned_objects",
+          "name": "core_capabilities::lifecycle_tests::interrupted_patch_keeps_old_manifest_and_reclaims_only_abandoned_objects",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/lifecycle.rs"
         },
         {
-          "name": "publication_storage_tests::unchanged_exports_reuse_objects_and_superseded_working_bytes_are_reclaimed",
+          "name": "core_capabilities::publication_storage_tests::unchanged_exports_reuse_objects_and_superseded_working_bytes_are_reclaimed",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/publication_storage.rs"
         }
       ]
@@ -366,19 +366,19 @@
       "description": "Real sandbox probes cannot access forbidden host paths, sockets, other Agent areas or metadata services. CPU/memory/process/disk/time limits and process-group cancellation are measurably enforced.",
       "tests": [
         {
-          "name": "runtime_fault_tests::sandbox_cpu_and_memory_limits_are_enforced_under_load",
+          "name": "core_capabilities::runtime_fault_tests::sandbox_cpu_and_memory_limits_are_enforced_under_load",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/runtime_faults.rs"
         },
         {
-          "name": "isolated_shell_survives_worker_restart_and_confirms_descendant_cancellation",
+          "name": "core_capabilities::isolated_shell_survives_worker_restart_and_confirms_descendant_cancellation",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "runtime_fault_tests::shell_output_saturation_is_bounded_and_control_stays_usable",
+          "name": "core_capabilities::runtime_fault_tests::shell_output_saturation_is_bounded_and_control_stays_usable",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/runtime_faults.rs"
         },
         {
-          "name": "content_limit_tests::lowered_content_limits_bound_reads_search_patches_uploads_and_shares",
+          "name": "core_capabilities::content_limit_tests::lowered_content_limits_bound_reads_search_patches_uploads_and_shares",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/content_limits.rs"
         },
         {
@@ -386,7 +386,7 @@
           "source": "server/src/apps/execution/capabilities/services/limits.rs"
         },
         {
-          "name": "network_tests::broker_response_budget_uses_the_node_profile_and_retains_no_partial_artifact",
+          "name": "core_capabilities::network_tests::broker_response_budget_uses_the_node_profile_and_retains_no_partial_artifact",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/network.rs"
         },
         {
@@ -400,15 +400,15 @@
       "description": "Runner startup, Shell, Python and package-build processes contain no inherited infrastructure/service secrets. Agent code cannot call the privileged runner control API or bypass egress policy.",
       "tests": [
         {
-          "name": "journey_tests::harness_journey_keeps_core_names_state_and_integration_secrets_separate",
+          "name": "core_capabilities::journey_tests::harness_journey_keeps_core_names_state_and_integration_secrets_separate",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/journey.rs"
         },
         {
-          "name": "package_tests::approved_wheel_installs_offline_with_hashes_and_explicit_memory_reset",
+          "name": "core_capabilities::package_tests::approved_wheel_installs_offline_with_hashes_and_explicit_memory_reset",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/packages.rs"
         },
         {
-          "name": "network_tests::real_https_redirects_stay_inside_the_grant_and_private_dns_is_denied",
+          "name": "core_capabilities::network_tests::real_https_redirects_stay_inside_the_grant_and_private_dns_is_denied",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/network.rs"
         }
       ],
@@ -418,27 +418,27 @@
       "description": "A permitted Agent-initiated share completes without unnecessary human approval and records explicit sender, recipient, files and authority. Denied disclosure/receipt is blocked.",
       "tests": [
         {
-          "name": "local_shares_are_fixed_recipient_owned_copies",
+          "name": "core_capabilities::local_shares_are_fixed_recipient_owned_copies",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "transfer_tests::transfer_commit_rechecks_source_and_receiver_and_keeps_chunks_invisible",
+          "name": "core_capabilities::transfer_tests::transfer_commit_rechecks_source_and_receiver_and_keeps_chunks_invisible",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/transfer.rs"
         },
         {
-          "name": "retention_boundary_tests::local_share_requires_the_version_admitted_in_the_current_generation",
+          "name": "core_capabilities::retention_boundary_tests::local_share_requires_the_version_admitted_in_the_current_generation",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/retention_boundaries.rs"
         },
         {
-          "name": "retention_boundary_tests::rollback_blocks_new_local_and_remote_shares_without_losing_receipts",
+          "name": "core_capabilities::retention_boundary_tests::rollback_blocks_new_local_and_remote_shares_without_losing_receipts",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/retention_boundaries.rs"
         },
         {
-          "name": "retention_boundary_tests::completed_sender_cannot_disclose_successor_files_locally_or_remotely",
+          "name": "core_capabilities::retention_boundary_tests::completed_sender_cannot_disclose_successor_files_locally_or_remotely",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/retention_boundaries.rs"
         },
         {
-          "name": "retention_boundary_tests::local_received_files_remain_bound_to_the_exact_recipient_version",
+          "name": "core_capabilities::retention_boundary_tests::local_received_files_remain_bound_to_the_exact_recipient_version",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/retention_boundaries.rs"
         }
       ]
@@ -447,11 +447,11 @@
       "description": "Source edits after sharing do not alter received bytes. Recipient edits do not alter source or shared manifest. Cleanup and shared snapshots cannot be confused.",
       "tests": [
         {
-          "name": "local_shares_are_fixed_recipient_owned_copies",
+          "name": "core_capabilities::local_shares_are_fixed_recipient_owned_copies",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "journey_tests::harness_journey_keeps_core_names_state_and_integration_secrets_separate",
+          "name": "core_capabilities::journey_tests::harness_journey_keeps_core_names_state_and_integration_secrets_separate",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/journey.rs"
         }
       ]
@@ -460,15 +460,15 @@
       "description": "Two authorized nodes transfer exact file contents with integrity checks and durable receipt. Wrong node/Agent, missing scoped protocol, denied egress/disclosure and quota excess are rejected.",
       "tests": [
         {
-          "name": "transfer_tests::remote_snapshot_survives_source_edit_and_lost_final_receipt",
+          "name": "core_capabilities::transfer_tests::remote_snapshot_survives_source_edit_and_lost_final_receipt",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/transfer.rs"
         },
         {
-          "name": "transfer_tests::corrupted_first_chunk_and_quota_exhaustion_never_publish_files",
+          "name": "core_capabilities::transfer_tests::corrupted_first_chunk_and_quota_exhaustion_never_publish_files",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/transfer.rs"
         },
         {
-          "name": "scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution",
+          "name": "scoped_remote_execution::scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution",
           "source": "server/src/apps/identity/tests/scoped_remote_execution.rs"
         }
       ]
@@ -477,23 +477,23 @@
       "description": "Drop a chunk, corrupt bytes, revoke during transfer and lose the final ACK. No partial file becomes visible, retry uses the original snapshot, and a committed receipt prevents duplicate delivery.",
       "tests": [
         {
-          "name": "transfer_tests::chunks_resume_out_of_order_after_both_servers_restart_without_duplicate_visibility",
+          "name": "core_capabilities::transfer_tests::chunks_resume_out_of_order_after_both_servers_restart_without_duplicate_visibility",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/transfer.rs"
         },
         {
-          "name": "transfer_tests::transfer_commit_rechecks_source_and_receiver_and_keeps_chunks_invisible",
+          "name": "core_capabilities::transfer_tests::transfer_commit_rechecks_source_and_receiver_and_keeps_chunks_invisible",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/transfer.rs"
         },
         {
-          "name": "transfer_tests::remote_snapshot_survives_source_edit_and_lost_final_receipt",
+          "name": "core_capabilities::transfer_tests::remote_snapshot_survives_source_edit_and_lost_final_receipt",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/transfer.rs"
         },
         {
-          "name": "peer_outage_and_both_node_restarts_reconcile_one_scoped_execution",
+          "name": "scoped_remote_execution::peer_outage_and_both_node_restarts_reconcile_one_scoped_execution",
           "source": "server/src/apps/identity/tests/scoped_remote_execution.rs"
         },
         {
-          "name": "lost_home_effect_reply_reconciles_without_duplicate_effects",
+          "name": "scoped_remote_execution::lost_home_effect_reply_reconciles_without_duplicate_effects",
           "source": "server/src/apps/identity/tests/scoped_remote_execution.rs"
         }
       ]
@@ -502,35 +502,35 @@
       "description": "A new reference keeps original bytes and located extracted text. Python edits a working copy; original digest stays unchanged. Limits and unsupported extraction are explicit.",
       "tests": [
         {
-          "name": "reference_original_is_private_located_and_unchanged_by_python",
+          "name": "core_capabilities::reference_original_is_private_located_and_unchanged_by_python",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "reference_limit_tests::isolated_extraction_reports_limits_without_losing_authorized_original",
+          "name": "core_capabilities::reference_limit_tests::isolated_extraction_reports_limits_without_losing_authorized_original",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/reference_limits.rs"
         },
         {
-          "name": "content_limit_tests::lowered_content_limits_bound_reads_search_patches_uploads_and_shares",
+          "name": "core_capabilities::content_limit_tests::lowered_content_limits_bound_reads_search_patches_uploads_and_shares",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/content_limits.rs"
         },
         {
-          "name": "reference_limit_tests::reference_configuration_enforces_aggregate_and_lowered_limits_without_rewriting_versions",
+          "name": "core_capabilities::reference_limit_tests::reference_configuration_enforces_aggregate_and_lowered_limits_without_rewriting_versions",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/reference_limits.rs"
         },
         {
-          "name": "extraction_lifecycle_tests::extraction_releases_terminal_runner_payloads_and_rollback_starts_no_new_parser",
+          "name": "core_capabilities::extraction_lifecycle_tests::extraction_releases_terminal_runner_payloads_and_rollback_starts_no_new_parser",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/extraction_lifecycle.rs"
         },
         {
-          "name": "upload_bound_tests::an_upload_resumes_at_the_server_offset_and_assembles_once",
+          "name": "core_capabilities::upload_bound_tests::an_upload_resumes_at_the_server_offset_and_assembles_once",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/upload_bounds.rs"
         },
         {
-          "name": "upload_bound_tests::reference_names_cannot_create_dot_segment_mounts",
+          "name": "core_capabilities::upload_bound_tests::reference_names_cannot_create_dot_segment_mounts",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/upload_bounds.rs"
         },
         {
-          "name": "reference_dispatch_tests::extraction_requires_current_runner_limits_and_respects_lower_output_budget",
+          "name": "core_capabilities::reference_dispatch_tests::extraction_requires_current_runner_limits_and_respects_lower_output_budget",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/reference_dispatch.rs"
         }
       ]
@@ -539,19 +539,19 @@
       "description": "Existing text-only references and immutable Agent versions remain valid without fabricated originals. Removing reference access prevents further use, including through a previously warm session.",
       "tests": [
         {
-          "name": "working_files_require_explicit_agent_settings",
+          "name": "core_capabilities::working_files_require_explicit_agent_settings",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "reference_original_is_private_located_and_unchanged_by_python",
+          "name": "core_capabilities::reference_original_is_private_located_and_unchanged_by_python",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "native_migrations_build_a_fresh_schema_and_preserve_records_on_replay",
+          "name": "migrations::native_migrations_build_a_fresh_schema_and_preserve_records_on_replay",
           "source": "server/src/apps/execution/tests/migrations.rs"
         },
         {
-          "name": "reference_limit_tests::reference_configuration_enforces_aggregate_and_lowered_limits_without_rewriting_versions",
+          "name": "core_capabilities::reference_limit_tests::reference_configuration_enforces_aggregate_and_lowered_limits_without_rewriting_versions",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/reference_limits.rs"
         }
       ]
@@ -560,11 +560,11 @@
       "description": "A permitted package install changes only the Agent environment and records resolved dependencies. Denied sources, insufficient quota, timeout and authenticated-source secret injection fail clearly.",
       "tests": [
         {
-          "name": "package_tests::approved_wheel_installs_offline_with_hashes_and_explicit_memory_reset",
+          "name": "core_capabilities::package_tests::approved_wheel_installs_offline_with_hashes_and_explicit_memory_reset",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/packages.rs"
         },
         {
-          "name": "package_tests::package_overlay_publication_survives_process_death_before_swap_and_during_cleanup",
+          "name": "core_capabilities::package_tests::package_overlay_publication_survives_process_death_before_swap_and_during_cleanup",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/packages.rs"
         }
       ]
@@ -573,7 +573,7 @@
       "description": "A dedicated integration can perform an authorized authenticated fixture operation without returning its credential to the model, sandbox, output or journal.",
       "tests": [
         {
-          "name": "journey_tests::harness_journey_keeps_core_names_state_and_integration_secrets_separate",
+          "name": "core_capabilities::journey_tests::harness_journey_keeps_core_names_state_and_integration_secrets_separate",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/journey.rs"
         }
       ]
@@ -582,31 +582,31 @@
       "description": "Legacy Registry Skills and external tools still execute with their previous identities and authority; migration or feature enablement creates no implicit grants.",
       "tests": [
         {
-          "name": "journey_tests::harness_journey_keeps_core_names_state_and_integration_secrets_separate",
+          "name": "core_capabilities::journey_tests::harness_journey_keeps_core_names_state_and_integration_secrets_separate",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/journey.rs"
         },
         {
-          "name": "direct_skills_are_pinned_and_loaded_progressively",
+          "name": "core_capabilities::direct_skills_are_pinned_and_loaded_progressively",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "configuration_tests::subject_configuration_creates_an_immutable_version_without_catalog_grants",
+          "name": "core_capabilities::configuration_tests::subject_configuration_creates_an_immutable_version_without_catalog_grants",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/configuration.rs"
         },
         {
-          "name": "working_files_require_explicit_agent_settings",
+          "name": "core_capabilities::working_files_require_explicit_agent_settings",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "native_migrations_build_a_fresh_schema_and_preserve_records_on_replay",
+          "name": "migrations::native_migrations_build_a_fresh_schema_and_preserve_records_on_replay",
           "source": "server/src/apps/execution/tests/migrations.rs"
         },
         {
-          "name": "deferred_exposure_tests::deferred_revoked_binding_fails_the_step_like_legacy",
+          "name": "core_capabilities::deferred_exposure_tests::deferred_revoked_binding_fails_the_step_like_legacy",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/deferred_exposure.rs"
         },
         {
-          "name": "deferred_exposure_tests::legacy_agent_beside_deferred_keeps_legacy_tools_and_skill_record",
+          "name": "core_capabilities::deferred_exposure_tests::legacy_agent_beside_deferred_keeps_legacy_tools_and_skill_record",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/deferred_exposure.rs"
         }
       ]
@@ -615,19 +615,19 @@
       "description": "Completed invocations return stored outcomes. Request-key reuse with different inputs conflicts. Stale Worker epochs cannot write after takeover; unconfirmed live writers block replacement and cleanup.",
       "tests": [
         {
-          "name": "isolated_shell_survives_worker_restart_and_confirms_descendant_cancellation",
+          "name": "core_capabilities::isolated_shell_survives_worker_restart_and_confirms_descendant_cancellation",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "runtime_fault_tests::cleanup_waits_for_proven_shell_stop_and_fences_delayed_writes",
+          "name": "core_capabilities::runtime_fault_tests::cleanup_waits_for_proven_shell_stop_and_fences_delayed_writes",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/runtime_faults.rs"
         },
         {
-          "name": "lifecycle_tests::interrupted_patch_keeps_old_manifest_and_reclaims_only_abandoned_objects",
+          "name": "core_capabilities::lifecycle_tests::interrupted_patch_keeps_old_manifest_and_reclaims_only_abandoned_objects",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/lifecycle.rs"
         },
         {
-          "name": "remote_human_continuations_survive_retries_and_restart_without_a_shadow_run",
+          "name": "scoped_remote_execution::remote_human_continuations_survive_retries_and_restart_without_a_shadow_run",
           "source": "server/src/apps/identity/tests/scoped_remote_execution.rs"
         }
       ]
@@ -636,15 +636,15 @@
       "description": "Stop/approval/steer controls remain usable while work is queued. A parent/child session-dependency cycle fails explicitly; background processes cannot survive past their enforced execution/grant boundary unnoticed.",
       "tests": [
         {
-          "name": "queued_runs_keep_order_and_cancellation_bypasses_queue",
+          "name": "core_capabilities::queued_runs_keep_order_and_cancellation_bypasses_queue",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities.rs"
         },
         {
-          "name": "session_boundary_tests::same_agent_child_cannot_deadlock_parent_and_another_thread_remains_runnable",
+          "name": "core_capabilities::session_boundary_tests::same_agent_child_cannot_deadlock_parent_and_another_thread_remains_runnable",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/session_boundaries.rs"
         },
         {
-          "name": "runtime_fault_tests::shell_output_saturation_is_bounded_and_control_stays_usable",
+          "name": "core_capabilities::runtime_fault_tests::shell_output_saturation_is_bounded_and_control_stays_usable",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/runtime_faults.rs"
         }
       ]

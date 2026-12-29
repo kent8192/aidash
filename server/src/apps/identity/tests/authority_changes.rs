@@ -2,15 +2,17 @@
 //! and PostgreSQL. A hold here stands in for a running step: a transaction that
 //! keeps the Tenant's policy row shared.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/endpoint.rs"]
-mod endpoint_fixtures;
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::identity::services::node_purge;
 use aidash_server::authorization::Authorization;
 use aidash_server::database::authority_change;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::native::{Pool, Transaction};
+use aidash_server::database::test_root;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as endpoint_fixtures;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 use endpoint_fixtures::{EndpointFixture, endpoint};
 use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 use reinhardt::test::{APIClient, api_client_from_url};
@@ -77,7 +79,7 @@ async fn client(app: &EndpointFixture, tenant: &str, subject: &str) -> Arc<APICl
 
 /// A transaction that keeps `tenant`'s policy row shared, as a running step does.
 async fn hold(pool: &Pool, tenant: &str) -> Transaction {
-	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut tx = pool.begin_elsewhere(&TEST_FIXTURE).await.unwrap();
 	aidash_server::database::lock_order::query_all(
 		tx.as_mut(),
 		aidash_server::database::lock_order::LockResource::AuthorizationBundles,
@@ -100,11 +102,14 @@ async fn hold(pool: &Pool, tenant: &str) -> Transaction {
 }
 
 async fn revision(pool: &Pool, tenant: &str) -> i64 {
-	Authorization { pool: pool.clone() }
-		.snapshot(tenant)
-		.await
-		.unwrap()
-		.revision
+	aidash_server::database::test_root(async |outside| {
+		Authorization { pool: pool.clone() }
+			.snapshot(outside, tenant)
+			.await
+	})
+	.await
+	.unwrap()
+	.revision
 }
 
 /// Asks to replace the policy as a Deployment Administrator would: an Authority
@@ -358,12 +363,21 @@ async fn revoking_a_credential_in_use_is_refused_at_the_limit(#[future] endpoint
 	tenant(&app, "revoking").await;
 	let pool = app.runtime.store.pool.clone();
 	let service = Authorization { pool: pool.clone() };
-	let issued = service
-		.issue_credential("revoking", "member", 3600, "deployment_administrator")
-		.await
-		.unwrap();
+	let issued = test_root(async |outside| {
+		service
+			.issue_credential(
+				outside,
+				"revoking",
+				"member",
+				3600,
+				"deployment_administrator",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	// A running step keeps its credential shared as well as the policy.
-	let mut step = pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut step = pool.begin_elsewhere(&TEST_FIXTURE).await.unwrap();
 	aidash_server::database::lock_order::query_all(
 		step.as_mut(),
 		aidash_server::database::lock_order::LockResource::AuthorizationCredentials,
@@ -383,19 +397,23 @@ async fn revoking_a_credential_in_use_is_refused_at_the_limit(#[future] endpoint
 	.await
 	.unwrap();
 	assert!(matches!(
-		service
-			.revoke_credential("revoking", issued.credential.id)
-			.await,
+		test_root(async |outside| service
+			.revoke_credential(outside, "revoking", issued.credential.id)
+			.await)
+		.await,
 		Err(aidash_server::Error::PolicyBusy {
 			retry_after: PAUSE_SECONDS
 		})
 	));
 	step.commit().await.unwrap();
 	tokio::time::sleep(Duration::from_secs(PAUSE_SECONDS)).await;
-	service
-		.revoke_credential("revoking", issued.credential.id)
-		.await
-		.expect("the revocation passes once the step has ended");
+	test_root(async |outside| {
+		service
+			.revoke_credential(outside, "revoking", issued.credential.id)
+			.await
+	})
+	.await
+	.expect("the revocation passes once the step has ended");
 }
 
 #[rstest]
@@ -510,7 +528,8 @@ async fn a_busy_tenant_does_not_stop_the_purge_of_other_tenants(
 	let quiet = deletion(&app, "quiet-purge", 1, None).await;
 	let step = hold(&pool, "busy-purge").await;
 
-	let claimed = node_purge::claim(&app.runtime.store).await;
+	let claimed =
+		test_root(async |outside| node_purge::claim(outside, &app.runtime.store).await).await;
 	step.commit().await.unwrap();
 	let claimed = claimed.expect("a Tenant that stays busy leaves its Node to the next pass");
 	assert_eq!(
@@ -538,7 +557,9 @@ async fn a_busy_tenant_does_not_stop_the_audit_erasure_of_other_tenants(
 	let quiet = deletion(&app, "quiet-audit", 400, Some(399)).await;
 	let step = hold(&pool, "busy-audit").await;
 
-	let erased = node_purge::erase_audit(&app.runtime.store, 365).await;
+	let erased =
+		test_root(async |outside| node_purge::erase_audit(outside, &app.runtime.store, 365).await)
+			.await;
 	step.commit().await.unwrap();
 	erased.expect("a Tenant that stays busy leaves its audit to the next pass");
 	assert_eq!(deletions(&app, quiet).await, 0);
@@ -609,4 +630,119 @@ async fn a_deployment_administrator_disabling_a_mapping_is_an_authority_change(
 		.await
 		.unwrap();
 	assert!(enabled, "the refused change left the Mapping as it was");
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_in_flight_call_holds_a_change_without_an_open_transaction_and_refuses_at_the_limit(
+	#[future] endpoint: EndpointFixture,
+) {
+	short_limit();
+	let app = endpoint.await;
+	tenant(&app, "inflight").await;
+	let pool = app.runtime.store.pool.clone();
+	let admin = app.deployment_administrator.clone();
+	let body = json!({"expected_revision":1,"bundle":bundle("inflight")});
+
+	// Acquire the in-flight hold: the sentinel session must remain idle with no open transaction.
+	let hold = pool
+		.in_flight()
+		.try_acquire_authority("inflight")
+		.await
+		.unwrap()
+		.expect("no authority change is raised yet");
+	let open_sentinel_xacts: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM pg_stat_activity \
+		 WHERE datname = current_database() \
+		   AND application_name = 'aidash-in-flight-sentinel' \
+		   AND xact_start IS NOT NULL",
+	)
+	.fetch_one(pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		open_sentinel_xacts, 0,
+		"in-flight advisory lock must not keep any database transaction open"
+	);
+
+	// An Authority Change must wait for the in-flight hold and time out with 503 POLICY_BUSY.
+	let started = Instant::now();
+	let change = {
+		let admin = admin.clone();
+		let body = body.clone();
+		tokio::spawn(async move {
+			admin
+				.post("/api/authorization/inflight", &body, "json")
+				.await
+				.unwrap()
+		})
+	};
+	raised(&pool, "inflight").await;
+	// While the change is raised, an unsent call must freeze instead of entering.
+	assert!(
+		pool.in_flight()
+			.try_acquire_authority("inflight")
+			.await
+			.unwrap()
+			.is_none(),
+		"an unsent call must not acquire the in-flight lock while an Authority Change is raised"
+	);
+	let refused = change.await.unwrap();
+	assert!(started.elapsed() >= LIMIT);
+	assert_eq!(refused.status_code(), 503);
+	assert_eq!(refused.json_value().unwrap()["error"], "POLICY_BUSY");
+	assert_eq!(
+		refused.header("retry-after").unwrap(),
+		PAUSE_SECONDS.to_string()
+	);
+	assert_eq!(
+		revision(&pool, "inflight").await,
+		1,
+		"a timed-out Authority Change must leave the policy revision unchanged"
+	);
+
+	// Explicitly releasing the hold closes the sentinel connection when no holds remain.
+	hold.release().await;
+	let lingering_sentinels: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM pg_stat_activity \
+		 WHERE datname = current_database() \
+		   AND application_name = 'aidash-in-flight-sentinel'",
+	)
+	.fetch_one(pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		lingering_sentinels, 0,
+		"sentinel connection must close once all in-flight holds are released"
+	);
+
+	// After the refusal pause, a change waits for a new hold and passes once released.
+	tokio::time::sleep(Duration::from_secs(PAUSE_SECONDS)).await;
+	let second_hold = pool
+		.in_flight()
+		.try_acquire_authority("inflight")
+		.await
+		.unwrap()
+		.expect("clear after refusal pause");
+	let waiting_change = replacing(&pool, "inflight", 1);
+	raised(&pool, "inflight").await;
+	assert!(
+		!waiting_change.is_finished(),
+		"Authority Change must wait for the active in-flight hold"
+	);
+	second_hold.release().await;
+	assert_eq!(waiting_change.await.unwrap().unwrap(), 2);
+
+	// Dropping a hold on cancellation without calling `release` must still unlock cleanly.
+	let dropped_hold = pool
+		.in_flight()
+		.try_acquire_authority("inflight")
+		.await
+		.unwrap()
+		.expect("clear for drop test");
+	let third_change = replacing(&pool, "inflight", 2);
+	raised(&pool, "inflight").await;
+	assert!(!third_change.is_finished());
+	drop(dropped_hold);
+	assert_eq!(third_change.await.unwrap().unwrap(), 3);
 }

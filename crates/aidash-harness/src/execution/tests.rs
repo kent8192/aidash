@@ -56,7 +56,11 @@ fn leases() -> Leases {
 }
 #[async_trait]
 impl WorkerLeases for Leases {
-	async fn current_id(&self, _: Uuid) -> Result<Uuid> {
+	async fn current_id(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<Uuid> {
 		self.trace.lock().unwrap().push("lookup");
 		Err(Error::Conflict("worker lease lost".into()))
 	}
@@ -193,7 +197,11 @@ impl Drop for Scope {
 }
 #[async_trait]
 impl ExecutionRecoveryStore for Scope {
-	async fn leased_run(&self, token: Uuid) -> Result<Option<Run>> {
+	async fn leased_run(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+	) -> Result<Option<Run>> {
 		assert_eq!(token, Uuid::nil());
 		self.trace.lock().unwrap().push("recover");
 		Ok(Some(self.run.clone()))
@@ -282,11 +290,15 @@ impl WorkerStep for Scope {
 		));
 		ExecutionFailure::Authority(AuthorityFailure::Denied(None))
 	}
-	async fn cancel_scoped(&mut self, _: Uuid) -> Result<bool> {
+	async fn cancel_scoped(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<bool> {
 		self.trace.lock().unwrap().push("cancel");
 		Ok(false)
 	}
-	async fn admit(&mut self) -> Result<()> {
+	async fn admit(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.trace.lock().unwrap().push("admit");
 		Ok(())
 	}
@@ -314,13 +326,21 @@ impl WorkerStep for Scope {
 		self.trace.lock().unwrap().push("finish");
 		result
 	}
-	async fn defer_placement(&mut self, token: Uuid, space: Uuid) -> Result<()> {
+	async fn defer_placement(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+		space: Uuid,
+	) -> Result<()> {
 		assert_eq!(token, Uuid::nil());
 		assert_eq!(self.placement, Some(space));
 		self.trace.lock().unwrap().push("defer");
 		Ok(())
 	}
-	async fn resume_visibility(&mut self) -> Result<()> {
+	async fn resume_visibility(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
 		self.trace.lock().unwrap().push("resume");
 		if self.resume_failed {
 			Err(Error::TransactionPending)
@@ -646,20 +666,32 @@ struct Burst(Mutex<VecDeque<RunMetadata>>);
 impl TerminalRepository for Burst {
 	async fn claim_failure(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 		_: i32,
 	) -> Result<Option<Box<dyn aidash_application::ports::execution::terminal::FailureScope>>> {
 		Ok(None)
 	}
-	async fn pending_inputs(&self) -> Result<Option<RunMetadata>> {
+	async fn pending_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<RunMetadata>> {
 		Ok(self.0.lock().unwrap().front().cloned())
 	}
-	async fn deliver_inputs(&self, run: &RunMetadata) -> Result<()> {
+	async fn deliver_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<()> {
 		let delivered = self.0.lock().unwrap().pop_front();
 		assert_eq!(delivered.map(|delivered| delivered.id), Some(run.id));
 		Ok(())
 	}
-	async fn defer_inputs(&self, _: Uuid) -> Result<()> {
+	async fn defer_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		panic!("a healthy delivery is never deferred")
 	}
 }
@@ -1463,17 +1495,20 @@ impl aidash_application::ports::execution::terminal::FailureScope for Failure {
 	fn target(&self) -> aidash_domain::TaskStatus {
 		aidash_domain::TaskStatus::Failed
 	}
-	async fn remote_grant(&mut self) -> Result<bool> {
+	async fn remote_grant(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<bool> {
 		panic!("an active Run is not a revoked cancellation")
 	}
-	async fn finish_cancelled_declaration(&mut self) -> Result<bool> {
+	async fn finish_cancelled_declaration(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<bool> {
 		panic!("an active Run is not a cancelled declaration")
 	}
-	async fn admit(&mut self) -> Result<()> {
+	async fn admit(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.trace.lock().unwrap().push("admit");
 		Ok(())
 	}
-	async fn deliver_inputs(&mut self) -> Result<()> {
+	async fn deliver_inputs(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.trace.lock().unwrap().push("deliver");
 		match &self.delivered {
 			Some(renewing) => {
@@ -1483,10 +1518,17 @@ impl aidash_application::ports::execution::terminal::FailureScope for Failure {
 			None => std::future::pending().await,
 		}
 	}
-	async fn task(&mut self) -> Result<aidash_domain::Task> {
+	async fn task(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<aidash_domain::Task> {
 		panic!("a failed delivery never reads the Task")
 	}
-	async fn transition(&mut self, _: aidash_domain::TaskStatus) -> Result<aidash_domain::Task> {
+	async fn transition(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: aidash_domain::TaskStatus,
+	) -> Result<aidash_domain::Task> {
 		panic!("a failed delivery never transitions the Task")
 	}
 	async fn finish_authority(
@@ -1513,18 +1555,30 @@ struct Claims(Mutex<Option<Box<dyn aidash_application::ports::execution::termina
 impl TerminalRepository for Claims {
 	async fn claim_failure(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 		_: i32,
 	) -> Result<Option<Box<dyn aidash_application::ports::execution::terminal::FailureScope>>> {
 		Ok(self.0.lock().unwrap().take())
 	}
-	async fn pending_inputs(&self) -> Result<Option<RunMetadata>> {
+	async fn pending_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<RunMetadata>> {
 		Ok(None)
 	}
-	async fn deliver_inputs(&self, _: &RunMetadata) -> Result<()> {
+	async fn deliver_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &RunMetadata,
+	) -> Result<()> {
 		panic!("no terminal input is pending")
 	}
-	async fn defer_inputs(&self, _: Uuid) -> Result<()> {
+	async fn defer_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		panic!("no terminal input is pending")
 	}
 }
@@ -1601,159 +1655,165 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
 	}
 }
 
-#[rstest]
-#[case::sqlstate_renewal_refused_takeover(
-	true,
-	false,
-	Some("40P01"),
-	false,
-	"40P01",
-	false,
-	"refused",
-	true,
-	true,
-	false
-)]
-#[case::sqlstate_renewal_refused_closed_run_or_retired_node(
-	true,
-	false,
-	Some("40001"),
-	false,
-	"40001",
-	false,
-	"refused",
-	true,
-	true,
-	false
-)]
-#[case::sqlstate_renewal_kept(
-	true,
-	false,
-	Some("55P03"),
-	true,
-	"55P03",
-	false,
-	"renewed",
-	false,
-	true,
-	true
-)]
-#[case::fence_conflict_renewal_refused(
-	false,
-	true,
-	None,
-	false,
-	"unavailable",
-	true,
-	"refused",
-	true,
-	true,
-	false
-)]
-#[case::fence_conflict_renewal_kept(
-	false,
-	true,
-	None,
-	true,
-	"unavailable",
-	true,
-	"renewed",
-	false,
-	true,
-	true
-)]
-#[case::non_transient_error_skips_renewal(
-	false,
-	false,
-	None,
-	false,
-	"unavailable",
-	false,
-	"not_attempted",
-	false,
-	false,
-	true
-)]
-#[tokio::test(start_paused = true)]
-async fn worker_step_logs_sqlstate_and_lease_renewal_outcome_without_inferring_owner_change(
-	leases: Leases,
-	#[case] outage: bool,
-	#[case] fence_conflict: bool,
-	#[case] sqlstate: Option<&'static str>,
-	#[case] renew_ok: bool,
-	#[case] expected_sqlstate: &str,
-	#[case] expected_fence: bool,
-	#[case] expected_renewal: &str,
-	#[case] expected_lost: bool,
-	#[case] expected_renew_call: bool,
-	#[case] expected_save: bool,
-) {
-	use tracing::instrument::WithSubscriber;
+mod worker_step_log_cases {
+	// rstest 0.26.1 drops function-level allows from tests with cases.
+	#![allow(clippy::too_many_arguments)]
+	use super::*;
 
-	*leases.sqlstate.lock().unwrap() = sqlstate.map(str::to_owned);
-	if expected_renew_call {
-		leases.renewals.lock().unwrap().push_back(Ok(renew_ok));
-	}
-	let mut scope = Scope::new(&leases);
-	scope.outage = outage;
-	scope.lease_lost = fence_conflict;
-	let leases = Arc::new(leases);
-	let capture = LogCapture::default();
-	let subscriber = tracing_subscriber::fmt()
-		.with_ansi(false)
-		.with_max_level(tracing::Level::INFO)
-		.with_writer(capture.clone())
-		.finish();
+	#[rstest]
+	#[case::sqlstate_renewal_refused_takeover(
+		true,
+		false,
+		Some("40P01"),
+		false,
+		"40P01",
+		false,
+		"refused",
+		true,
+		true,
+		false
+	)]
+	#[case::sqlstate_renewal_refused_closed_run_or_retired_node(
+		true,
+		false,
+		Some("40001"),
+		false,
+		"40001",
+		false,
+		"refused",
+		true,
+		true,
+		false
+	)]
+	#[case::sqlstate_renewal_kept(
+		true,
+		false,
+		Some("55P03"),
+		true,
+		"55P03",
+		false,
+		"renewed",
+		false,
+		true,
+		true
+	)]
+	#[case::fence_conflict_renewal_refused(
+		false,
+		true,
+		None,
+		false,
+		"unavailable",
+		true,
+		"refused",
+		true,
+		true,
+		false
+	)]
+	#[case::fence_conflict_renewal_kept(
+		false,
+		true,
+		None,
+		true,
+		"unavailable",
+		true,
+		"renewed",
+		false,
+		true,
+		true
+	)]
+	#[case::non_transient_error_skips_renewal(
+		false,
+		false,
+		None,
+		false,
+		"unavailable",
+		false,
+		"not_attempted",
+		false,
+		false,
+		true
+	)]
+	#[tokio::test(start_paused = true)]
+	async fn worker_step_logs_sqlstate_and_lease_renewal_outcome_without_inferring_owner_change(
+		leases: Leases,
+		#[case] outage: bool,
+		#[case] fence_conflict: bool,
+		#[case] sqlstate: Option<&'static str>,
+		#[case] renew_ok: bool,
+		#[case] expected_sqlstate: &str,
+		#[case] expected_fence: bool,
+		#[case] expected_renewal: &str,
+		#[case] expected_lost: bool,
+		#[case] expected_renew_call: bool,
+		#[case] expected_save: bool,
+	) {
+		use tracing::instrument::WithSubscriber;
 
-	OutsideTx::with_owner(OutsideTx::with_root(
-		|_| {},
-		async |outside| advance(outside, Box::new(scope), leases.clone(), Uuid::nil(), 3).await,
-	))
-	.with_subscriber(subscriber)
-	.await
-	.unwrap();
+		*leases.sqlstate.lock().unwrap() = sqlstate.map(str::to_owned);
+		if expected_renew_call {
+			leases.renewals.lock().unwrap().push_back(Ok(renew_ok));
+		}
+		let mut scope = Scope::new(&leases);
+		scope.outage = outage;
+		scope.lease_lost = fence_conflict;
+		let leases = Arc::new(leases);
+		let capture = LogCapture::default();
+		let subscriber = tracing_subscriber::fmt()
+			.with_ansi(false)
+			.with_max_level(tracing::Level::INFO)
+			.with_writer(capture.clone())
+			.finish();
 
-	let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-	assert!(
-		logs.contains(&format!("sqlstate=\"{expected_sqlstate}\""))
-			|| logs.contains(&format!("sqlstate={expected_sqlstate}")),
-		"missing sqlstate={expected_sqlstate} in logs:\n{logs}"
-	);
-	assert!(
-		logs.contains(&format!("fence_conflict={expected_fence}")),
-		"missing fence_conflict={expected_fence} in logs:\n{logs}"
-	);
-	assert!(
-		logs.contains(&format!("lease_renewal=\"{expected_renewal}\""))
-			|| logs.contains(&format!("lease_renewal={expected_renewal}")),
-		"missing lease_renewal={expected_renewal} in logs:\n{logs}"
-	);
-	assert!(
-		logs.contains(&format!("lease_lost={expected_lost}")),
-		"missing lease_lost={expected_lost} in logs:\n{logs}"
-	);
-	assert!(
-		!logs.contains("owner_changed")
-			&& !logs.contains("another worker")
-			&& !logs.contains("lease_renewed=true"),
-		"unexpected inferred ownership or unconditional renewal in logs:\n{logs}"
-	);
-	if expected_lost {
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| advance(outside, Box::new(scope), leases.clone(), Uuid::nil(), 3).await,
+		))
+		.with_subscriber(subscriber)
+		.await
+		.unwrap();
+
+		let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
 		assert!(
-			logs.contains("lease_loss_reason=\"unknown\"")
-				|| logs.contains("lease_loss_reason=unknown"),
-			"missing lease_loss_reason=unknown in logs:\n{logs}"
+			logs.contains(&format!("sqlstate=\"{expected_sqlstate}\""))
+				|| logs.contains(&format!("sqlstate={expected_sqlstate}")),
+			"missing sqlstate={expected_sqlstate} in logs:\n{logs}"
+		);
+		assert!(
+			logs.contains(&format!("fence_conflict={expected_fence}")),
+			"missing fence_conflict={expected_fence} in logs:\n{logs}"
+		);
+		assert!(
+			logs.contains(&format!("lease_renewal=\"{expected_renewal}\""))
+				|| logs.contains(&format!("lease_renewal={expected_renewal}")),
+			"missing lease_renewal={expected_renewal} in logs:\n{logs}"
+		);
+		assert!(
+			logs.contains(&format!("lease_lost={expected_lost}")),
+			"missing lease_lost={expected_lost} in logs:\n{logs}"
+		);
+		assert!(
+			!logs.contains("owner_changed")
+				&& !logs.contains("another worker")
+				&& !logs.contains("lease_renewed=true"),
+			"unexpected inferred ownership or unconditional renewal in logs:\n{logs}"
+		);
+		if expected_lost {
+			assert!(
+				logs.contains("lease_loss_reason=\"unknown\"")
+					|| logs.contains("lease_loss_reason=unknown"),
+				"missing lease_loss_reason=unknown in logs:\n{logs}"
+			);
+		}
+		let trace = leases.trace.lock().unwrap();
+		assert_eq!(
+			trace.contains(&"renew"),
+			expected_renew_call,
+			"unexpected renew call trace: {trace:?}"
+		);
+		assert_eq!(
+			trace.contains(&"recover"),
+			expected_save,
+			"unexpected recovery trace: {trace:?}"
 		);
 	}
-	let trace = leases.trace.lock().unwrap();
-	assert_eq!(
-		trace.contains(&"renew"),
-		expected_renew_call,
-		"unexpected renew call trace: {trace:?}"
-	);
-	assert_eq!(
-		trace.contains(&"recover"),
-		expected_save,
-		"unexpected recovery trace: {trace:?}"
-	);
 }

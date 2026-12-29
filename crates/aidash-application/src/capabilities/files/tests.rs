@@ -78,6 +78,7 @@ struct Claims(RequestRow);
 impl PatchClaims for Claims {
 	async fn record_volume(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		key: Uuid,
 		digest: &str,
 		claim: Uuid,
@@ -351,7 +352,7 @@ impl FileScopePort for Scope {
 	}
 	async fn execute(
 		&mut self,
-		action: Action<'_>,
+		action: Action,
 		_area: &mut Area,
 		input: Value,
 		_key: &str,
@@ -1010,24 +1011,15 @@ fn invoke_fixture(operation: &str, narrow: Value) -> (Scope, RunMetadata, FileEn
 		vec![tool],
 	));
 	let run = RunMetadata {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::new_v4(),
 		task_id: Uuid::new_v4(),
 		thread_id: area.thread_id,
 		home_node: node.into(),
 		agent_id: agent.id,
 		agent_version: agent.version,
-		phase: aidash_domain::RunPhase::Ready,
-		control: aidash_domain::RunControl::Active,
-		step: 0,
 		revision: 1,
-		observed_input_seq: 0,
 		ledger_worker_ready: true,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at: chrono::Utc::now(),
+		..crate::test_support::ready_run_metadata(chrono::Utc::now())
 	};
 	file.scope = FileScope::References;
 	file.provenance = json!({"kind": "reference", "id": Uuid::new_v4()});
@@ -1664,16 +1656,13 @@ async fn rejected_file_arguments_get_a_page_or_an_actionable_scope_refusal() {
 		let Invocation::Pod(call) = reply.unwrap() else {
 			panic!("expected a Scratch Space request")
 		};
-		let page = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				call.execute(outside, run, &Claims(scope.cache_entry.clone()))
-					.await
-			},
-		))
-		.await
-		.unwrap()
-		.settle(scope, run, name, "test")
+		let page = crate::OutsideTx::test_root(async |outside| {
+			call.execute(outside, run, &Claims(scope.cache_entry.clone()))
+				.await
+				.unwrap()
+				.settle(scope, run, name, "test")
+				.await
+		})
 		.await
 		.unwrap()
 		.result;

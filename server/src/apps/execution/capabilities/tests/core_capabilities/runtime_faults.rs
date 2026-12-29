@@ -1,4 +1,5 @@
 use super::*;
+use aidash_server::database::test_root;
 #[rstest::rstest]
 #[tokio::test]
 async fn sandbox_cpu_and_memory_limits_are_enforced_under_load(
@@ -75,11 +76,13 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 			.expect("runner profile");
 	let journal = runner.journal.as_ref().expect("runner journal");
 	let space = c.runtime_space.expect("runtime space");
-	let placements =
+	let placements = test_root(async |outside| {
 		c.f.store
-			.placements(Some(space), Some(run.id), None)
+			.placements(outside, Some(space), Some(run.id), None)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let [placement] = placements.as_slice() else {
 		panic!("the Run must have exactly one assigned Task Pod");
 	};
@@ -145,9 +148,9 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 				.is_some_and(|pods| pods.iter().any(|pod| pod.as_str() == Some(pod_uid)))
 			{
 				let current =
-					c.f.store
-						.placements(Some(space), Some(run.id), None)
-						.await
+					test_root(async |outside| c.f.store
+						.placements(outside, Some(space), Some(run.id), None)
+						.await).await
 						.unwrap();
 				if current.iter().any(|pod| {
 					pod.fence.pod_id == placement.fence.pod_id
@@ -367,15 +370,17 @@ async fn disabled_admission_refuses_new_work_and_draining_preserves_saved_files(
 	assert_eq!(status, 400, "{denied}");
 	assert_eq!(denied["error"]["code"], "capabilities_disabled", "{denied}");
 	assert_eq!(denied["error"]["retryable"], false, "{denied}");
-	// The operational rollback drains existing work through the Runner.
-	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
-	let runner = c.task_pod_runner();
-	let space = c.runtime_space.expect("runtime space").to_string();
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		runner.stop(outside, &space).await
-	}))
+	// Reconciliation keeps running with admission off: it saves the Task's files
+	// before it stops the Pod, whose volume goes with it (ADR 0278).
+	let space = c.runtime_space.expect("runtime space");
+	test_root(async |outside| {
+		c.f.store
+			.stow_task_layer(outside, "acme", space, run.task_id)
+			.await
+	})
 	.await
 	.unwrap();
+	super::task_layer_lifecycle_tests::verify_stowed(&c, run.task_id).await;
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
 	c.f.store.capabilities = Runtime::new(enabled).unwrap();
@@ -386,8 +391,15 @@ async fn disabled_admission_refuses_new_work_and_draining_preserves_saved_files(
 		c.f.store.clone(),
 		rx,
 	));
-	let (status,reset)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"expected_session_id":first["session_id"],"code":"raise RuntimeError('stale code ran')"})).await;
-	assert_eq!(status, 200, "{reset}");
+	// The new volume starts from the tree of the saved copy, which the worker
+	// builds once this asks for it (ADR 0255 §2c).
+	let reset = super::task_layer_lifecycle_tests::submit_once_placed(
+		&c,
+		run.id,
+		"python",
+		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"expected_session_id":first["session_id"],"code":"raise RuntimeError('stale code ran')"}),
+	)
+	.await;
 	let reset = operation_until(&c, run.id, "python", &reset["operation_id"], &["failed"]).await;
 	assert_eq!(reset["error"]["code"], "SESSION_RESET");
 	assert_eq!(reset["effects_may_have_occurred"], false);

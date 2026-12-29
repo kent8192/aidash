@@ -24,7 +24,11 @@ fn scope() -> Scope {
 }
 #[async_trait]
 impl ExecutionRecoveryStore for Scope {
-	async fn leased_run(&self, _: Uuid) -> Result<Option<Run>> {
+	async fn leased_run(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<Run>> {
 		Ok(None)
 	}
 	async fn save(
@@ -92,11 +96,15 @@ impl WorkerStep for Scope {
 	fn classify_failure(&self, error: Error) -> ExecutionFailure {
 		ExecutionFailure::Other(error.to_string())
 	}
-	async fn cancel_scoped(&mut self, _: Uuid) -> Result<bool> {
+	async fn cancel_scoped(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<bool> {
 		self.calls.push("cancel");
 		Ok(self.cancelled)
 	}
-	async fn admit(&mut self) -> Result<()> {
+	async fn admit(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.calls.push("admit");
 		if self.denied {
 			Err(Error::ForbiddenBecause(
@@ -106,7 +114,12 @@ impl WorkerStep for Scope {
 			Ok(())
 		}
 	}
-	async fn recover_terminal_completion(&mut self, _: Uuid, _: &Error) -> Result<bool> {
+	async fn recover_terminal_completion(
+		&mut self,
+		_outside: &mut OutsideTx,
+		_: Uuid,
+		_: &Error,
+	) -> Result<bool> {
 		if self.recovered {
 			self.calls.push("recover_terminal_completion");
 		}
@@ -124,7 +137,10 @@ impl WorkerStep for Scope {
 		self.calls.push("finish");
 		result
 	}
-	async fn resume_visibility(&mut self) -> Result<()> {
+	async fn resume_visibility(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
 		panic!("admission does not own visibility supervision")
 	}
 }

@@ -1,13 +1,13 @@
 //! Real HTTP coverage for peer mappings and discovery under live authority changes.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../../execution/tests/support/endpoint.rs"]
-mod endpoint;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint;
 #[path = "../../../execution/tests/support/execution.rs"]
 mod execution_fixtures;
-#[path = "../../../execution/tests/support/native_database.rs"]
-mod native_database;
-#[path = "../../../execution/tests/support/federation.rs"]
-mod peering;
+#[allow(unused_imports)]
+use aidash_server_test_support::federation as peering;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 // Discovery uses the successful provider fixture; adapter suites use the other modes.
 #[allow(dead_code)]
 #[path = "../../../execution/tests/provider_fixtures.rs"]
@@ -292,7 +292,7 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 			// Tenant Registry (#1356); the newest definition sorts first.
 			assert_eq!(
 				body.as_array().unwrap().len(),
-				1 + aidash_domain::registry::bindings::builtin_agents::IDS.len(),
+				2 + aidash_domain::registry::bindings::builtin_agents::IDS.len(),
 				"{subject}: {body}"
 			);
 			assert_eq!(body[0]["id"], "research");
@@ -343,6 +343,7 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 		.collect::<Vec<_>>();
 	ids.sort();
 	let mut builtin = aidash_domain::registry::bindings::builtin_agents::IDS.to_vec();
+	builtin.push(aidash_domain::registry::bindings::builtin_agents::SCRIPT_RUNNER_ID);
 	builtin.sort();
 	assert_eq!(ids, builtin);
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {

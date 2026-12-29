@@ -365,12 +365,15 @@ async fn require_work_open(tx: &mut dyn TransactionExecutor, kind: &str, id: Uui
 /// Each tick visits at most 32 due jobs. Reserving retry_at before effects is a
 /// persistent cursor: a broken first job cannot starve the next page, and restart
 /// needs no in-memory progress. Owners serialize concurrent retry after expiry.
-pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
+pub(crate) async fn reconcile(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::GenerationReconcile);
 	let jobs = f
 		.store
 		.pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			// Selection and reservation use the database clock, so host clock
 			// drift cannot postpone a due stop indefinitely after restart.
 			let now: chrono::DateTime<chrono::Utc> = crate::database::native::query_scalar(
@@ -406,13 +409,13 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 				)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(f.store.pool.in_scope(&scope))
+		.execute(f.store.pool.in_scope_with(outside, &scope))
 		.await?
 		.rows_affected();
 		if reserved == 0 {
 			continue;
 		}
-		match process(f, &job).await {
+		match process(outside, f, &job).await {
 			Ok(true) => {
 				crate::database::native::query(
 					&Query::delete()
@@ -420,7 +423,7 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 						.and_where(Expr::col("id").eq(Expr::value(job.id)))
 						.to_string(PostgresQueryBuilder),
 				)
-				.execute(f.store.pool.in_scope(&scope))
+				.execute(f.store.pool.in_scope_with(outside, &scope))
 				.await?;
 			}
 			Ok(false) => {}
@@ -430,77 +433,64 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 	f.notify.notify_waiters();
 	Ok(())
 }
-async fn process(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
+async fn process(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	job: &NodeCancellationJob,
+) -> Result<bool> {
 	match job.kind.as_str() {
 		"admission" => {
 			let scope = TenancyScope::tenant(&job.tenant)?;
-			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-				async |outside| {
-					f.store
-						.pool
-						.scoped_with(outside, &scope, async |tx| {
-							crate::authorization::Authorization::load_with_mode(
-								tx,
-								&job.tenant,
-								true,
-							)
+			async {
+				f.store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						crate::authorization::Authorization::load_with_mode(tx, &job.tenant, true)
 							.await?;
-							crate::transactions::gate::read_in(tx).await?;
-							crate::apps::identity::repositories::peer_admission::cancel_in(
-								tx.as_mut(),
-								&job.tenant,
-								job.work_id,
-							)
-							.await?;
-							Ok(true)
-						})
-						.await
-				},
-			))
+						crate::transactions::gate::read_in(tx).await?;
+						crate::apps::identity::repositories::peer_admission::cancel_in(
+							tx.as_mut(),
+							&job.tenant,
+							job.work_id,
+						)
+						.await?;
+						Ok(true)
+					})
+					.await
+			}
 			.await
 		}
-		"run" => stop_run(f, job).await,
-		"generation" => stop_generation(f, job).await,
+		"run" => stop_run(outside, f, job).await,
+		"generation" => stop_generation(outside, f, job).await,
 		"grant" => {
-			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-				async |outside| {
-					crate::apps::identity::repositories::home_execution::cancel_deleted_node_grant(
-						outside,
-						f,
-						&job.tenant,
-						&job.node,
-						job.work_id,
-					)
-					.await
-				},
-			))
+			crate::apps::identity::repositories::home_execution::cancel_deleted_node_grant(
+				outside,
+				f,
+				&job.tenant,
+				&job.node,
+				job.work_id,
+			)
 			.await
 		}
 		"intent" => {
 			// The existing foreign maintenance owner durably reserves retries and
 			// authenticates the original exact intent before sending its cancel.
 			let scope = TenancyScope::tenant(&job.tenant)?;
-			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-				async |outside| {
-					f.store
-						.pool
-						.scoped_with(outside, &scope, async |tx| {
-							crate::authorization::Authorization::load_with_mode(
-								tx,
-								&job.tenant,
-								true,
-							)
+			async {
+				f.store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						crate::authorization::Authorization::load_with_mode(tx, &job.tenant, true)
 							.await?;
-							crate::transactions::gate::read_in(tx).await?;
-							crate::apps::execution::generation::repositories::foreign::home::set_cancelled_in(
+						crate::transactions::gate::read_in(tx).await?;
+						crate::apps::execution::generation::repositories::foreign::home::set_cancelled_in(
 								tx.as_mut(),
 								job.work_id,
 							)
 							.await
-						})
-						.await
-				},
-			))
+					})
+					.await
+			}
 			.await?;
 			let row: Option<(bool, serde_json::Value)> = crate::database::native::query_as(
 				&Query::select()
@@ -510,7 +500,7 @@ async fn process(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 					.to_string(PostgresQueryBuilder),
 			)
 			.columns(&["cancel_delivered", "binding"])
-			.fetch_optional(f.store.pool.in_scope(&scope))
+			.fetch_optional(f.store.pool.in_scope_with(outside, &scope))
 			.await?;
 			let Some((delivered, binding)) = row else {
 				return Err(Error::Conflict(
@@ -523,6 +513,7 @@ async fn process(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 			let intent: aidash_domain::generation::intent::Intent =
 				serde_json::from_value(binding)?;
 			aidash_application::generation::foreign::maintenance::deliver_cancel(
+				outside,
 				&crate::bootstrap::generation_foreign_maintenance(f),
 				job.work_id,
 				&intent.target_node,
@@ -535,124 +526,132 @@ async fn process(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 					.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_one(f.store.pool.in_scope(&scope))
+			.scalar_one(f.store.pool.in_scope_with(outside, &scope))
 			.await?;
 			Ok(delivered)
 		}
-		"operation" => stop_operation(f, job).await,
-		"task" => stop_task(f, job).await,
+		"operation" => stop_operation(outside, f, job).await,
+		"task" => stop_task(outside, f, job).await,
 		_ => Err(Error::Invalid("unknown Node cancellation job".into())),
 	}
 }
-async fn stop_generation(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
+async fn stop_generation(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	job: &NodeCancellationJob,
+) -> Result<bool> {
 	let scope = TenancyScope::tenant(&job.tenant)?;
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			f.store
-				.pool
-				.scoped_with(outside, &scope, async |tx| {
-					crate::authorization::Authorization::load_with_mode(tx, &job.tenant, true)
-						.await?;
-					crate::transactions::gate::read_in(tx).await?;
-					let request =
-						crate::generation::lifecycle::load(tx, &job.tenant, job.work_id).await?;
-					if request.node.as_str() != job.node {
-						return Err(Error::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::WrongScope,
-						));
-					}
-					if !request.quota_released
-						|| matches!(
-							request.status.as_str(),
-							"PENDING_APPROVAL" | "QUEUED" | "ACTIVE"
-						) {
-						let status = if matches!(
-							request.status.as_str(),
-							"PENDING_APPROVAL" | "QUEUED" | "ACTIVE"
-						) {
-							"STOPPED"
-						} else {
-							&request.status
-						};
-						crate::generation::lifecycle::transition(
-							f,
-							tx,
-							&request,
-							status,
-							"node-lifecycle",
-							"owning Node deleted",
-						)
-						.await?;
-					}
-					Ok(true)
-				})
-				.await
-		},
-	))
-	.await
+	f.store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			crate::authorization::Authorization::load_with_mode(tx, &job.tenant, true).await?;
+			crate::transactions::gate::read_in(tx).await?;
+			let request = crate::generation::lifecycle::load(tx, &job.tenant, job.work_id).await?;
+			if request.node.as_str() != job.node {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
+			}
+			if !request.quota_released || request.active() {
+				let status = if request.active() {
+					aidash_domain::generation::lifecycle::GenerationRequestStatus::Stopped
+				} else {
+					request.status
+				};
+				crate::generation::lifecycle::transition(
+					f,
+					tx,
+					&request,
+					status,
+					"node-lifecycle",
+					"owning Node deleted",
+				)
+				.await?;
+			}
+			Ok(true)
+		})
+		.await
 }
-async fn stop_run(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
+async fn stop_run(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	job: &NodeCancellationJob,
+) -> Result<bool> {
 	let scope = TenancyScope::tenant(&job.tenant)?;
 	let token = Uuid::new_v4();
-	let prepared = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			crate::apps::execution::models::subnode_journal::batch::transaction_with!(
-				outside,
-				&f.store.pool,
-				&scope,
-				async |tx| {
-					crate::transactions::gate::read_in(tx).await?;
-					let raw: Option<RawRun> = lock_order::queries::query_optional_record(
-						&mut **tx,
-						LockResource::TaskExecutions,
-						vec![LockKey::Uuid(job.work_id)],
-						LockMode::Update,
-						Some(NonBlocking::Nowait),
-						Query::select()
+	let prepared = async {
+		crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+			outside,
+			&f.store.pool,
+			&scope,
+			async |tx| {
+				crate::transactions::gate::read_in(tx).await?;
+				let raw: Option<RawRun> = lock_order::queries::query_optional_record(
+					&mut **tx,
+					LockResource::TaskExecutions,
+					vec![LockKey::Uuid(job.work_id)],
+					LockMode::Update,
+					Some(NonBlocking::Nowait),
+					Query::select()
+						.column(reinhardt::query::ColumnRef::Asterisk)
+						.from(Alias::new("task_executions"))
+						.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
+						.and_where(Expr::col("tenant").eq(Expr::value(job.tenant.clone())))
+						.to_owned(),
+				)
+				.await?;
+				let Some(mut raw) = raw else {
+					return Err(Error::Conflict("cancellation Run owner disappeared".into()));
+				};
+				if raw.metadata.phase.is_terminal() {
+					if let Some(token) = raw.metadata.lease_owner {
+						RunRecord::worker_context(tx.as_mut()).await?;
+						RunRecord::release_worker(tx.as_mut(), raw.metadata.id, token).await?;
+					}
+					return Ok(None);
+				}
+				if raw.metadata.control != RunControl::Cancelled {
+					f.store
+						.control_in(tx, raw.metadata.id, RunControlAction::Cancel)
+						.await?;
+					if let Some(token) = raw.metadata.lease_owner {
+						RunRecord::worker_context(tx.as_mut()).await?;
+						RunRecord::release_worker(tx.as_mut(), raw.metadata.id, token).await?;
+					}
+					raw = crate::database::query_as(
+						&Query::select()
 							.column(reinhardt::query::ColumnRef::Asterisk)
 							.from(Alias::new("task_executions"))
 							.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
-							.and_where(Expr::col("tenant").eq(Expr::value(job.tenant.clone())))
-							.to_owned(),
+							.to_string(PostgresQueryBuilder),
 					)
+					.fetch_one(&mut **tx)
 					.await?;
-					let Some(mut raw) = raw else {
-						return Err(Error::Conflict("cancellation Run owner disappeared".into()));
-					};
-					if raw.metadata.phase.is_terminal() {
-						if let Some(token) = raw.metadata.lease_owner {
-							RunRecord::worker_context(tx.as_mut()).await?;
-							RunRecord::release_worker(tx.as_mut(), raw.metadata.id, token).await?;
-						}
-						return Ok(None);
-					}
-					if raw.metadata.control != RunControl::Cancelled {
-						f.store
-							.control_in(tx, raw.metadata.id, RunControlAction::Cancel)
-							.await?;
-						if let Some(token) = raw.metadata.lease_owner {
-							RunRecord::worker_context(tx.as_mut()).await?;
-							RunRecord::release_worker(tx.as_mut(), raw.metadata.id, token).await?;
-						}
-						raw = crate::database::query_as(
-							&Query::select()
-								.column(reinhardt::query::ColumnRef::Asterisk)
-								.from(Alias::new("task_executions"))
-								.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
-								.to_string(PostgresQueryBuilder),
-						)
-						.fetch_one(&mut **tx)
-						.await?;
-					}
-					let owned = crate::bootstrap::activation_scheduling_scope(tx.as_mut(), false)
-						.repair_lease(&raw.metadata, token, 30)
-						.await?;
-					Ok(Some((raw, owned)))
-				},
-			)
-			.await
-		},
-	))
+				}
+				// Node repair has its own lease path. Respect the same retry
+				// deadline as the ordinary cancelled-delivery worker (#2268).
+				if let Ok((aidash_domain::RunState::Waiting(wait), _)) =
+					aidash_domain::run_state::decode(raw.metadata.phase, raw.pending.clone())
+					&& let aidash_domain::WaitingState::FailureDelivery {
+						wake_at,
+						last_delivery_error,
+						..
+					} = wait.as_ref()
+					&& *wake_at > chrono::Utc::now()
+					&& !aidash_domain::run_state::failure_delivery_immediate(
+						raw.metadata.control,
+						last_delivery_error.as_deref(),
+					) {
+					return Ok(Some((raw, None)));
+				}
+				let owned = crate::bootstrap::activation_scheduling_scope(tx.as_mut(), false)
+					.repair_lease(&raw.metadata, token, 30)
+					.await?;
+				Ok(Some((raw, owned)))
+			},
+		)
+		.await
+	}
 	.await?;
 	let Some((mut raw, owned)) = prepared else {
 		return Ok(true);
@@ -662,7 +661,7 @@ async fn stop_run(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 	};
 	raw.metadata = owned.clone();
 	if aidash_domain::federation::execution::settlement::has_saved_continuation(&raw) {
-		let result = settle_saved_run(f, &scope, raw, token).await;
+		let result = settle_saved_run(outside, f, &scope, raw, token).await;
 		if result.is_err() {
 			f.store.release_lease(&scope, job.work_id, token).await?;
 		}
@@ -677,29 +676,34 @@ async fn stop_run(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 /// Resume only the saved settlement, after releasing the cancellation locks.
 /// Home ledgers make a lost reply retryable without repeating inference or effects.
 async fn settle_saved_run(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	raw: RawRun,
 	token: Uuid,
 ) -> Result<bool> {
 	use aidash_domain::{RunState, WaitingState, run_state::TerminalState};
-	let (state, _) = aidash_domain::run_state::decode(raw.metadata.phase, raw.pending.clone())?;
+	let (state, recovery) =
+		aidash_domain::run_state::decode(raw.metadata.phase, raw.pending.clone())?;
 	if let RunState::Waiting(wait) = &state
 		&& let WaitingState::FailureDelivery { target, .. } = **wait
 	{
 		let delivery = super::store::run_state::FailureDelivery {
 			metadata: raw.metadata,
 			target,
+			recovery,
 		};
 		if f.store
-			.finish_cancelled_declaration(f, scope, &delivery, token)
+			.finish_cancelled_declaration(outside, f, scope, &delivery, token)
 			.await?
 		{
 			return Ok(true);
 		}
 		let result = async {
-			f.deliver_run_message_metadata(&delivery.metadata).await?;
+			f.deliver_run_message_metadata(outside, &delivery.metadata)
+				.await?;
 			f.transition_terminal_metadata(
+				outside,
 				&delivery.metadata,
 				target.task_status(),
 				None,
@@ -725,7 +729,7 @@ async fn settle_saved_run(
 		.as_ref()
 		.ok_or_else(|| Error::Conflict("saved Completion Message is missing".into()))?;
 	let message = home
-		.complete(&run.completion_key(), completion, &abandon)
+		.complete(outside, &run.completion_key(), completion, &abandon)
 		.await?;
 	aidash_harness::agent::restore_final_turn(&mut run)?;
 	let event = if message.failed() {
@@ -738,108 +742,109 @@ async fn settle_saved_run(
 	f.store.save_run(scope, &run, token, event).await?;
 	Ok(true)
 }
-async fn stop_task(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
+async fn stop_task(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	job: &NodeCancellationJob,
+) -> Result<bool> {
 	let scope = TenancyScope::tenant(&job.tenant)?;
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			f.store
-				.pool
-				.scoped_with(outside, &scope, async |tx| {
-					crate::transactions::gate::read_in(tx).await?;
-					// Delegated Home ledger closure belongs to the grant owner, after its stop RPC.
-					let pending: Option<String> = crate::database::native::query_scalar(
-						&Query::select()
-							.column(Alias::new("id"))
-							.from(Alias::new("node_cancellation_jobs"))
-							.and_where(Expr::col("deletion_id").eq(Expr::value(job.deletion_id)))
-							.and_where(Expr::col("kind").eq(Expr::value("grant")))
-							.and_where(
-								Expr::col("work_id").in_subquery(
-									Query::select()
-										.column(Alias::new("id"))
-										.from(Alias::new("authorization_remote_grants"))
-										.and_where(
-											Expr::col("tenant").eq(Expr::value(job.tenant.clone())),
-										)
-										.and_where(
-											Expr::col("task_id").eq(Expr::value(job.work_id)),
-										)
-										.to_owned(),
-								),
-							)
-							.limit(1)
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_optional(&mut **tx)
-					.await?;
-					if pending.is_some() {
-						return Ok(false);
-					}
-					let task = super::store::finalization::task(tx, job.work_id).await?;
-					super::store::finalization::run_inboxes(tx, task.id).await?;
-					// A local saved finalization/failure still owns this exact Home Task. Its
-					// Run job may be retrying transport, so this tick must leave the Task intact.
-					let thread: aidash_domain::Thread = crate::database::query_as(
-						&Query::select()
-							.column(reinhardt::query::ColumnRef::Asterisk)
-							.from(Alias::new("threads"))
-							.and_where(Expr::col("id").eq(Expr::value(task.thread_id)))
-							.and_where(Expr::col("tenant").eq(Expr::value(job.tenant.clone())))
-							.to_string(PostgresQueryBuilder),
-					)
-					.fetch_one(&mut **tx)
-					.await?;
-					let saved: Vec<RawRun> = crate::database::query_as(
-						&Query::select()
-							.column(reinhardt::query::ColumnRef::Asterisk)
-							.from(Alias::new("task_executions"))
-							.and_where(Expr::col("tenant").eq(Expr::value(job.tenant.clone())))
-							.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
-							.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)))
-							.and_where(Expr::col("home_node").eq(Expr::value(format!(
-								"{}/{}",
-								f.config.deployment, thread.node
-							))))
-							.and_where(Expr::col("phase").is_not_in([
-								"COMPLETED",
-								"FAILED",
-								"CANCELLED",
-							]))
-							.to_string(PostgresQueryBuilder),
-					)
-					.fetch_all(&mut **tx)
-					.await?;
-					if saved.iter().any(
-						aidash_domain::federation::execution::settlement::has_saved_continuation,
-					) {
-						return Ok(false);
-					}
-					if !matches!(
-						task.status,
-						TaskStatus::Completed
-							| TaskStatus::Failed | TaskStatus::Cancelled
-							| TaskStatus::Abandoned
-					) {
-						f.store
-							.transition_in(
-								tx,
-								task.id,
-								task.revision,
-								task.owner.as_deref().unwrap_or("node-lifecycle"),
-								TaskStatus::Cancelled,
-								// The deleted Node takes its Tasks' authority with it.
-								&super::settlement::terminal::Ending::cancelled(
-									aidash_domain::settlement::CancelReason::AuthorityRevoked,
-								),
-							)
-							.await?;
-					}
-					Ok(true)
-				})
-				.await
-		},
-	))
-	.await
+	{
+		f.store
+			.pool
+			.scoped_with(outside, &scope, async |tx| {
+				crate::transactions::gate::read_in(tx).await?;
+				// Delegated Home ledger closure belongs to the grant owner, after its stop RPC.
+				let pending: Option<String> = crate::database::native::query_scalar(
+					&Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("node_cancellation_jobs"))
+						.and_where(Expr::col("deletion_id").eq(Expr::value(job.deletion_id)))
+						.and_where(Expr::col("kind").eq(Expr::value("grant")))
+						.and_where(
+							Expr::col("work_id").in_subquery(
+								Query::select()
+									.column(Alias::new("id"))
+									.from(Alias::new("authorization_remote_grants"))
+									.and_where(
+										Expr::col("tenant").eq(Expr::value(job.tenant.clone())),
+									)
+									.and_where(Expr::col("task_id").eq(Expr::value(job.work_id)))
+									.to_owned(),
+							),
+						)
+						.limit(1)
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?;
+				if pending.is_some() {
+					return Ok(false);
+				}
+				let task = super::store::finalization::task(tx, job.work_id).await?;
+				super::store::finalization::run_inboxes(tx, task.id).await?;
+				// A local saved finalization/failure still owns this exact Home Task. Its
+				// Run job may be retrying transport, so this tick must leave the Task intact.
+				let thread: aidash_domain::Thread = crate::database::query_as(
+					&Query::select()
+						.column(reinhardt::query::ColumnRef::Asterisk)
+						.from(Alias::new("threads"))
+						.and_where(Expr::col("id").eq(Expr::value(task.thread_id)))
+						.and_where(Expr::col("tenant").eq(Expr::value(job.tenant.clone())))
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_one(&mut **tx)
+				.await?;
+				let saved: Vec<RawRun> = crate::database::query_as(
+					&Query::select()
+						.column(reinhardt::query::ColumnRef::Asterisk)
+						.from(Alias::new("task_executions"))
+						.and_where(Expr::col("tenant").eq(Expr::value(job.tenant.clone())))
+						.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
+						.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)))
+						.and_where(Expr::col("home_node").eq(Expr::value(format!(
+							"{}/{}",
+							f.config.deployment, thread.node
+						))))
+						.and_where(Expr::col("phase").is_not_in([
+							"COMPLETED",
+							"FAILED",
+							"CANCELLED",
+						]))
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_all(&mut **tx)
+				.await?;
+				if saved
+					.iter()
+					.any(aidash_domain::federation::execution::settlement::has_saved_continuation)
+				{
+					return Ok(false);
+				}
+				if !matches!(
+					task.status,
+					TaskStatus::Completed
+						| TaskStatus::Failed
+						| TaskStatus::Cancelled
+						| TaskStatus::Abandoned
+				) {
+					f.store
+						.transition_in(
+							tx,
+							task.id,
+							task.revision,
+							task.owner.as_deref().unwrap_or("node-lifecycle"),
+							TaskStatus::Cancelled,
+							// The deleted Node takes its Tasks' authority with it.
+							&super::settlement::terminal::Ending::cancelled(
+								aidash_domain::settlement::CancelReason::AuthorityRevoked,
+							),
+						)
+						.await?;
+				}
+				Ok(true)
+			})
+			.await
+	}
 }
 
 use aidash_application::federation::inbound::RequestDigest;
@@ -1038,7 +1043,11 @@ pub(crate) async fn require_area_open(tx: &mut dyn TransactionExecutor, area: Uu
 	}
 	Ok(())
 }
-async fn stop_operation(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
+async fn stop_operation(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	job: &NodeCancellationJob,
+) -> Result<bool> {
 	use crate::apps::execution::repositories::operations::Operation;
 	let scope = TenancyScope::tenant(&job.tenant)?;
 	let operation: Operation = crate::database::native::query_as(
@@ -1048,23 +1057,22 @@ async fn stop_operation(f: &Federation, job: &NodeCancellationJob) -> Result<boo
 			.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(f.store.pool.in_scope(&scope))
+	.fetch_one(f.store.pool.in_scope_with(outside, &scope))
 	.await?;
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			aidash_application::capabilities::withdrawal::stop_captured_writer(
-				outside,
-				&crate::bootstrap::operation_withdrawal_repository(&f.store, scope.clone()),
-				operation.area_id,
-				operation.id,
-			)
-			.await
-		},
-	))
+	aidash_application::capabilities::withdrawal::stop_captured_writer(
+		outside,
+		&crate::bootstrap::operation_withdrawal_repository(&f.store, scope.clone()),
+		operation.area_id,
+		operation.id,
+	)
 	.await?;
 	// The existing runtime housekeeping owns command ACK and its independent
 	// allocation usage journal; a deletion job only observes their durable result.
-	let state: (String, serde_json::Value, Option<String>) = crate::database::native::query_as(
+	let state: (
+		aidash_domain::capabilities::operations::OperationState,
+		serde_json::Value,
+		Option<String>,
+	) = crate::database::native::query_as(
 		&Query::select()
 			.columns([
 				Alias::new("state"),
@@ -1076,11 +1084,11 @@ async fn stop_operation(f: &Federation, job: &NodeCancellationJob) -> Result<boo
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&["state", "result", "runner_instance"])
-	.fetch_one(f.store.pool.in_scope(&scope))
+	.fetch_one(f.store.pool.in_scope_with(outside, &scope))
 	.await?;
 	Ok(
 		aidash_domain::capabilities::operations::withdrawal::safe_to_erase(
-			&state.0,
+			state.0,
 			&state.1,
 			state.2.as_deref(),
 		),

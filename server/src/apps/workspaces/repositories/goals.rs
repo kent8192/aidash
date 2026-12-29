@@ -298,24 +298,17 @@ async fn record_in(
 	Ok(verdict.clone())
 }
 
-/// Edit the Goal of a Task that has not ended. Only [`change_under`] resumes.
-pub(crate) async fn change(
-	tx: &mut dyn TransactionExecutor,
-	task: &Task,
-	actor: &str,
-	input: Change,
-) -> Result<(Detail, Option<Resend>)> {
-	change_under(tx, task, actor, input, None).await
-}
-
-/// [`change`] for a caller that also proved the authority over the Task's Run.
-/// Without that proof a resume is refused.
-pub(crate) async fn change_under(
-	tx: &mut dyn TransactionExecutor,
+/// Apply an edit to the locked Task. Only a proven Run authority may resume it.
+pub(crate) async fn change_under<'tx>(
+	tx: &mut (dyn TransactionExecutor + 'tx),
 	task: &Task,
 	actor: &str,
 	input: Change,
 	authority: Option<RunAuthority>,
+	guard: &impl aidash_application::ports::federation::RemoteGoalGuard<
+		dyn TransactionExecutor + 'tx,
+		Error = Error,
+	>,
 ) -> Result<(Detail, Option<Resend>)> {
 	validate_goal(input.goal.as_deref())?;
 	if input.goal != task.goal {
@@ -356,15 +349,6 @@ pub(crate) async fn change_under(
 	if task.created_by != actor {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
-	let tenant: String = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("tenant"))
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(Expr::value(task.id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *tx)
-	.await?;
 	let retry = input.resume
 		&& task.status == TaskStatus::Running
 		&& input.goal == task.goal
@@ -376,6 +360,15 @@ pub(crate) async fn change_under(
 	let mut remote = None;
 	let mut resumed_task = false;
 	if input.resume {
+		let tenant: String = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("tenant"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(task.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await?;
 		match resume::resume_task(&mut *tx, &tenant, task, actor, &input, authority, retry).await? {
 			Resumed::Replayed(resend) => {
 				detail.goal = input.goal;
@@ -388,6 +381,12 @@ pub(crate) async fn change_under(
 		}
 	} else if task.status.is_terminal() {
 		return Err(Error::Conflict("Task is terminal".into()));
+	} else if input.goal != task.goal && guard.pinned(&mut *tx, task.id).await? {
+		// Only the authorized resume above can carry a new Goal into an existing
+		// remote execution. Advancing this Task alone would strand its receiver.
+		return Err(Error::ToolRefused(
+			aidash_domain::coordination::task::TaskRefusal::RemoteGoalPinned.refused(),
+		));
 	}
 	if input.goal != task.goal || resumed_task {
 		let edits = if input.goal != task.goal {
@@ -426,6 +425,14 @@ pub(crate) async fn change_under(
 			},
 		)
 		.await?;
+		if input.goal != task.goal {
+			crate::apps::execution::repositories::completion_reviews::retire_for_task(
+				tx,
+				task.id,
+				"Goal changed during Completion Review",
+			)
+			.await?;
+		}
 	}
 	detail.goal = input.goal;
 	Ok((detail, remote))
@@ -487,6 +494,12 @@ async fn finish_restart(tx: &mut dyn TransactionExecutor, mut run: Run) -> Resul
 	run.context.final_completion = None;
 	run.context.final_settlement = None;
 	run.context.task_outcome = None;
+	crate::apps::execution::repositories::completion_reviews::retire_for_run(
+		tx,
+		run.id,
+		"Card continued with a new completion attempt",
+	)
+	.await?;
 	run.context.completion_attempt = run
 		.context
 		.completion_attempt
@@ -499,32 +512,7 @@ async fn finish_restart(tx: &mut dyn TransactionExecutor, mut run: Run) -> Resul
 	run.causes.current_wait = None;
 	run.causes.terminal_cause = None;
 	let next = run.step.saturating_add(1);
-	let pending = run.stored_pending()?;
-	let context = serde_json::to_value(&run.context)?;
-	let causes = serde_json::to_value(&run.causes)?;
-	let changed = crate::database::lock_order::execute_update_for_mode(
-		tx,
-		crate::database::lock_order::LockResource::TaskExecutions,
-		vec![crate::database::lock_order::LockKey::Uuid(run.id)],
-		crate::database::lock_order::LockMode::Update,
-		true,
-		|update| {
-			update
-				.value_expr(Alias::new("phase"), Expr::value("THINKING"))
-				.value_expr(Alias::new("step"), Expr::value(next))
-				.value_expr(Alias::new("pending"), Expr::value(pending))
-				.value_expr(Alias::new("context"), Expr::value(context))
-				.value_expr(Alias::new("control"), Expr::value("ACTIVE"))
-				.value_expr(Alias::new("causes"), Expr::value(causes))
-				.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-				.and_where(Expr::col("id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("revision").eq(run.revision));
-		},
-	)
-	.await?;
-	if changed != 1 {
-		return Err(Error::Conflict("Execution changed".into()));
-	}
+	crate::apps::execution::repositories::store::run_state::restart_run_for_goal(tx, &run).await?;
 	crate::apps::execution::repositories::interventions::transition(
 		tx,
 		run.id,
