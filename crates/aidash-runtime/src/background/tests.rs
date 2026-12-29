@@ -29,6 +29,11 @@ async fn a_failed_pass_waits_longer_each_time_up_to_the_cap() {
 	assert!(delays[2] >= Duration::from_millis(2400), "{delays:?}");
 	assert!(delays.iter().all(|delay| *delay <= MAX_DELAY), "{delays:?}");
 	assert!(delays[5] >= Duration::from_millis(4900) || delays[5] == MAX_DELAY);
+
+	let interval = Duration::from_secs(60);
+	let mut infrequent = Passes::new("test.refresh", interval);
+	infrequent.run(async { Err::<(), _>(pool_timeout()) }).await;
+	assert!(infrequent.delay() >= interval);
 }
 
 #[rstest]

@@ -36,6 +36,12 @@ async fn exchange_posts_the_code_and_verifier_and_returns_the_issued_key() {
 	);
 	let (url, _server) = serve(app).await;
 	let exchange = OpenRouterAuthorization::at(reqwest::Client::new(), format!("{url}/api/v1"));
+	assert!(matches!(
+		exchange
+			.exchange(Provider::Chatgpt, "code-1", &"verifier-1".into())
+			.await,
+		Err(Error::Domain(aidash_domain::Error::Invalid(_)))
+	));
 	let key = exchange
 		.exchange(Provider::Openrouter, "code-1", &"verifier-1".into())
 		.await

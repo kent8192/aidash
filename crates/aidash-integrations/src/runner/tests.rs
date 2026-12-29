@@ -1,8 +1,24 @@
 use super::*;
-use aidash_application::ports::capabilities::execution_pod::{
-	CommandRequest, ExecutionPodError, ExecutionPodErrorCode, ExecutionPodRuntime, McpCallRequest,
-	RunStopReason, RunnerTimeout,
-};
+use aidash_application::ports::tools::SessionScope;
+use aidash_domain::{ExecutionGeneration, RunAuthority};
+use aidash_runner_protocol::{CommandRequest, McpCallRequest, RunStopReason};
+use std::num::NonZeroU64;
+use uuid::Uuid;
+
+fn lease() -> PodLease {
+	PodLease {
+		scope: SessionScope::Run(RunAuthority {
+			workspace_id: Uuid::from_u128(3).into(),
+			run_id: SPACE.into(),
+			task_id: Uuid::from_u128(4).into(),
+			generation: ExecutionGeneration::FIRST.next().unwrap(),
+		}),
+		pod_id: Uuid::from_u128(5),
+		pod_generation: NonZeroU64::MIN,
+		capacity: Default::default(),
+		expires_at: chrono::Utc::now() + chrono::Duration::seconds(30),
+	}
+}
 use axum::{
 	Json, Router,
 	body::Body,
@@ -13,7 +29,7 @@ use axum::{
 };
 use rstest::rstest;
 const SPACE: uuid::Uuid = uuid::Uuid::from_u128(1);
-/// A route of the Task Pod that `fixture::task_pod` names.
+/// A wire route for the Run in the test lease.
 fn task_route(call: &str) -> String {
 	format!("/v3/tasks/00000000-0000-0000-0000-000000000004/{call}")
 }
@@ -35,32 +51,66 @@ impl Drop for Server {
 }
 async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 	let app = Router::new()
-        .route("/v1/health",get(||async{Json(json!({"route":"/v1/health"}))}))
- .route("/v1/activity",get(||async{Json(json!({"route":"/v1/activity"}))}))
- .route("/v1/allocations/receipts",get(||async{Json(json!({"route":"/v1/allocations/receipts"}))}))
- .route("/v1/allocations/{id}/ack",post(|Json(body):Json<Value>|async move{Json(body)}))
-        .route(&task_route("commands/submit"), post(|headers: HeaderMap, Json(body): Json<Value>| async move {
-            assert!(!headers.contains_key("authorization"));
-            assert_eq!(body["scratch_space_id"], json!(SPACE));
-            assert_eq!(body["run_id"], "run-a");
-            assert_eq!(body["background"], true);
-            Json(json!({"operation_id":body["operation_id"],"scratch_space_id":SPACE,"run_id":"run-a","status":"queued","background":true}))
-        }))
-        .route(&task_route("pods/stop"), post(|| async { (StatusCode::CONFLICT, Json(json!({"code":"termination_unconfirmed","message":"guard unavailable"}))) }))
-        .route(&task_route("pods/delete"), post(|Json(body): Json<Value>| async move {
-            let valid = asked(body) == json!({"scratch_space_id":SPACE,"pod_generation":1});
-            Json(json!({"gone":valid}))
-        }))
-        .route(&task_route("runs/cancel"), post(|Json(body): Json<Value>| async move {
-            assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"run_id":"run-a"}));
-            Json(json!({"cancelled_waiting":true}))
-        }))
+		.route(
+			"/v1/health",
+			get(|| async { Json(json!({"route":"/v1/health"})) }),
+		)
+		.route(
+			"/v1/activity",
+			get(|| async { Json(json!({"route":"/v1/activity"})) }),
+		)
+		.route(
+			"/v1/allocations/receipts",
+			get(|| async { Json(json!({"route":"/v1/allocations/receipts"})) }),
+		)
+		.route(
+			"/v1/allocations/{id}/ack",
+			post(|Json(body): Json<Value>| async move { Json(body) }),
+		)
+		.route(
+			&task_route("commands/submit"),
+			post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+				assert!(!headers.contains_key("authorization"));
+				assert_eq!(body["scratch_space_id"], json!(SPACE));
+				assert_eq!(body["run_id"], json!(SPACE));
+				assert_eq!(body["background"], true);
+				Json(json!({
+					"operation_id": body["operation_id"],
+					"scratch_space_id": SPACE,
+					"run_id": SPACE,
+					"status": "queued",
+					"background": true,
+				}))
+			}),
+		)
+		.route(
+			&task_route("pods/stop"),
+			post(|| async {
+				let reply = json!({"code":"termination_unconfirmed","message":"guard unavailable"});
+				(StatusCode::CONFLICT, Json(reply))
+			}),
+		)
+		.route(
+			&task_route("pods/delete"),
+			post(|Json(body): Json<Value>| async move {
+				let valid = asked(body) == json!({"scratch_space_id":SPACE,"pod_generation":1});
+				Json(json!({"gone":valid}))
+			}),
+		)
+		.route(
+			&task_route("runs/cancel"),
+			post(|Json(body): Json<Value>| async move {
+				assert_eq!(
+					asked(body),
+					json!({"scratch_space_id":SPACE,"run_id":SPACE})
+				);
+				Json(json!({"cancelled_waiting":true}))
+			}),
+		)
 		.route(
 			"/reply",
 			post(|headers: HeaderMap, Json(body): Json<Value>| async move {
-				Json(
-					json!({"authorization":headers.contains_key("authorization"),"body":body}),
-				)
+				Json(json!({"authorization":headers.contains_key("authorization"),"body":body}))
 			}),
 		)
 		.route(
@@ -101,8 +151,6 @@ async fn serve(app: Router) -> (Server, RunnerHttp, fixture::Fixture) {
 	}));
 	let keys = fixture::Fixture::new(&endpoint).await;
 	let client = RunnerHttp {
-		directory: None,
-		placement: Some(fixture::task_pod(SPACE)),
 		endpoint: keys.endpoint.clone(),
 		tls: keys.tls(),
 	};
@@ -110,43 +158,17 @@ async fn serve(app: Router) -> (Server, RunnerHttp, fixture::Fixture) {
 }
 #[tokio::test(start_paused = true)]
 async fn pod_timeout_remains_a_transport_error_with_route_and_deadline() {
-	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let endpoint = format!("http://{}", listener.local_addr().unwrap());
-	let app = Router::new()
-		.route(
-			"/v1/health",
-			get(|| async { Json(json!({"route":"/v1/health"})) }),
-		)
-		.route(
-			"/v1/activity",
-			get(|| async { Json(json!({"route":"/v1/activity"})) }),
-		)
-		.route(
-			"/v1/allocations/receipts",
-			get(|| async { Json(json!({"route":"/v1/allocations/receipts"})) }),
-		)
-		.route(
-			"/v1/allocations/{id}/ack",
-			post(|Json(body): Json<Value>| async move { Json(body) }),
-		)
-		.route(
-			&task_route("mcp/call"),
-			post(|| async {
-				Response::new(Body::from_stream(futures_util::stream::pending::<
-					std::result::Result<axum::body::Bytes, std::io::Error>,
-				>()))
-			}),
-		);
-	let _server = Server(tokio::spawn(async move {
-		axum::serve(listener, app).await.unwrap()
-	}));
-	let secure = fixture::Fixture::new(&endpoint).await;
-	let client = RunnerHttp {
-		directory: None,
-		placement: Some(fixture::task_pod(SPACE)),
-		endpoint: secure.endpoint.clone(),
-		tls: secure.tls(),
-	};
+	let app = Router::new().route(
+		&task_route("mcp/call"),
+		post(|| async {
+			Response::new(Body::from_stream(futures_util::stream::pending::<
+				std::result::Result<axum::body::Bytes, std::io::Error>,
+			>()))
+		}),
+	);
+	let (_server, client, _keys) = serve(app).await;
+	let lease = lease();
+	let client = client.pod(&lease);
 	let error =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
@@ -165,7 +187,7 @@ async fn pod_timeout_remains_a_transport_error_with_route_and_deadline() {
 		))
 		.await
 		.unwrap_err();
-	let ExecutionPodError::Transport(Error::Port(source)) = error else {
+	let Error::Port(source) = error else {
 		panic!("the call may already have reached the server: {error:?}");
 	};
 	let timeout = source.downcast_ref::<RunnerTimeout>().unwrap();
@@ -182,12 +204,12 @@ async fn payload_bearer_header_and_per_request_credential_rotation_are_preserved
 			|_| {},
 			async |outside| {
 				let first = client
-					.request(outside, "POST", "/reply", Some(&json!({"revision":1})))
+					.transport(outside, "POST", "/reply", Some(&json!({"revision":1})))
 					.await
 					.unwrap();
 				keys.renew();
 				let second = client
-					.request(outside, "POST", "/reply", Some(&json!({"revision":2})))
+					.transport(outside, "POST", "/reply", Some(&json!({"revision":2})))
 					.await
 					.unwrap();
 				(first, second)
@@ -200,7 +222,6 @@ async fn payload_bearer_header_and_per_request_credential_rotation_are_preserved
 	assert_eq!(peers.len(), 2);
 	assert_ne!(peers[0], peers[1]);
 }
-mod legacy_reference;
 
 /// The refusals the Runner's own tests reproduce, in `runner/fixtures/`.
 pub(super) fn shared_refusals() -> Vec<Value> {
@@ -237,7 +258,7 @@ async fn every_shared_refusal_is_read_by_its_code() {
 				let method = case["method"].as_str().unwrap();
 				let sent = (method == "POST").then(|| json!({}));
 				let reply = client
-					.request(
+					.transport(
 						outside,
 						method,
 						case["path"].as_str().unwrap(),
@@ -250,7 +271,7 @@ async fn every_shared_refusal_is_read_by_its_code() {
 				}
 				let error = reply.unwrap_err();
 				assert_eq!(
-					error.runner_code().map(|code| code.as_str()),
+					RunnerRefusal::of(&error).map(|r| r.code.as_str()),
 					case["body"]["code"].as_str(),
 					"{scenario}: {error:?}"
 				);
@@ -299,7 +320,7 @@ async fn a_503_pod_unavailable_on_document_endpoints_is_not_classified_as_absent
 					.await
 					.unwrap_err();
 				assert_eq!(
-					error.runner_code(),
+					RunnerRefusal::of(&error).map(|r| &r.code),
 					Some(&ExecutionPodErrorCode::PodUnavailable),
 					"{method} {path}: {error:?}"
 				);
@@ -347,7 +368,7 @@ async fn a_404_without_the_code_of_a_missing_operation_is_an_error(#[case] body:
 				.request(outside, "GET", "/v2/document-jobs/one", None)
 				.await;
 			assert!(
-				matches!(&reply, Err(Error::Runner(_) | Error::Upstream(_))),
+				matches!(&reply, Err(Error::Port(_) | Error::Upstream(_))),
 				"{reply:?}"
 			);
 		},
@@ -364,7 +385,7 @@ async fn a_reply_without_a_code_keeps_its_status(#[case] status: u16) {
 		|_| {},
 		async |outside| {
 			assert!(
-				matches!(client.request(outside,"GET",&format!("/error/{status}"),None).await,Err(Error::Upstream(message)) if message.to_string()==format!("runner {status}: the reply has no refusal code"))
+				matches!(client.transport(outside,"GET",&format!("/error/{status}"),None).await,Err(Error::Upstream(message)) if message.to_string()==format!("runner {status}: the reply has no refusal code"))
 			);
 		},
 	))
@@ -378,7 +399,7 @@ async fn redirects_are_rejected_without_forwarding_credentials_to_another_endpoi
 		|_| {},
 		async |outside| {
 			assert!(
-				matches!(client.request(outside,"GET","/redirect",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 307: the reply has no refusal code")
+				matches!(client.transport(outside,"GET","/redirect",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 307: the reply has no refusal code")
 			);
 		},
 	))
@@ -409,7 +430,7 @@ async fn oversized_runner_response_is_rejected_before_json_decoding() {
 		|_| {},
 		async |outside| {
 			assert!(matches!(
-				client.request(outside, "GET", "/oversize", None).await,
+				client.transport(outside, "GET", "/oversize", None).await,
 				Err(Error::Upstream(message)) if message.to_string().contains("response exceeds 33554432 bytes")
 			));
 		},
@@ -438,8 +459,6 @@ async fn missing_credentials_keep_the_existing_runtime_unavailable_error() {
 #[tokio::test]
 async fn non_tls_non_loopback_endpoints_are_rejected_before_any_request(#[case] endpoint: &str) {
 	let client = RunnerHttp {
-		directory: None,
-		placement: None,
 		endpoint: endpoint.into(),
 		tls: Default::default(),
 	};
@@ -457,8 +476,6 @@ async fn non_tls_non_loopback_endpoints_are_rejected_before_any_request(#[case] 
 #[tokio::test]
 async fn the_configured_cluster_runner_requires_a_credential_before_connecting() {
 	let client = RunnerHttp {
-		directory: None,
-		placement: None,
 		endpoint: "https://runner.default.workload.aidash.internal:8949".into(),
 		tls: Default::default(),
 	};
@@ -477,10 +494,12 @@ async fn the_configured_cluster_runner_requires_a_credential_before_connecting()
 #[tokio::test]
 async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
 	let (_server, client, _keys) = fixture().await;
+	let lease = lease();
+	let client = client.pod(&lease);
 	let request = CommandRequest {
 		operation_id: "op".into(),
 		scratch_space_id: SPACE.to_string(),
-		run_id: "run-a".into(),
+		run_id: SPACE.to_string(),
 		code: "sleep 10".into(),
 		expected_session_id: None,
 		duty_thread_id: None,
@@ -495,13 +514,13 @@ async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
 		async |outside| {
 			let accepted = client.execute(outside, &request).await.unwrap();
 			assert_eq!(accepted.status, "queued");
-			assert_eq!(accepted.run_id.as_deref(), Some("run-a"));
+			assert_eq!(accepted.run_id.as_deref(), Some(SPACE.to_string().as_str()));
 			client
-				.cancel_waiting(outside, &SPACE.to_string(), "run-a")
+				.cancel_waiting(outside, &SPACE.to_string(), &SPACE.to_string())
 				.await
 				.unwrap();
 			assert!(
-				matches!(client.stop(outside, &SPACE.to_string()).await, Err(ExecutionPodError::Remote { code, message, .. }) if code == ExecutionPodErrorCode::TerminationUnconfirmed && message == "guard unavailable")
+				matches!(client.stop(outside, &SPACE.to_string()).await, Err(error) if RunnerRefusal::of(&error).is_some_and(|r|r.code == ExecutionPodErrorCode::TerminationUnconfirmed && r.message == "guard unavailable"))
 			);
 			client.delete(outside, &SPACE.to_string()).await.unwrap();
 		},
@@ -511,38 +530,22 @@ async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
 
 #[tokio::test]
 async fn task_pod_calls_carry_process_credentials_and_file_bytes() {
-	use aidash_application::ports::capabilities::execution_pod::{
-		EgressCredential, FileWriteRequest, PythonStartRequest,
-	};
-	let app = Router::new()
-		.route("/v1/health",get(||async{Json(json!({"route":"/v1/health"}))}))
- .route("/v1/activity",get(||async{Json(json!({"route":"/v1/activity"}))}))
- .route("/v1/allocations/receipts",get(||async{Json(json!({"route":"/v1/allocations/receipts"}))}))
- .route("/v1/allocations/{id}/ack",post(|Json(body):Json<Value>|async move{Json(body)}))
-		.route(&task_route("python/start"), post(|Json(body): Json<Value>| async move {
-			assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"run_id":"r","proxy_credential":"secret"}));
-			Json(json!({"operation_id":"p","scratch_space_id":SPACE,"run_id":"r","socket_path":"/tmp/p"}))
+	use aidash_runner_protocol::{EgressCredential, FileWriteRequest, PythonStartRequest};
+	let app = Router::new().route(&task_route("python/start"), post(|Json(body): Json<Value>| async move {
+			assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"run_id":SPACE,"proxy_credential":"secret"}));
+			Json(json!({"operation_id":"p","scratch_space_id":SPACE,"run_id":SPACE,"socket_path":"/tmp/p"}))
 		}))
 		.route(&task_route("files/write"), post(|Json(body): Json<Value>| async move {
-			assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"run_id":"r","path":"x","data":"AP8=","offset":0,"final":true,"mode":null}));
+			assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"run_id":SPACE,"path":"x","data":"AP8=","offset":0,"final":true,"mode":null}));
 			Json(json!({"size":2}))
 		}))
 		.route(&task_route("runs/stop"), post(|Json(body): Json<Value>| async move {
-			assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"run_id":"r","reason":"run_authority_revoked"}));
+			assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"run_id":SPACE,"reason":"run_authority_revoked"}));
 			Json(json!({"stopped":["p","left"]}))
 		}));
-	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let endpoint = format!("http://{}/", listener.local_addr().unwrap());
-	let _server = Server(tokio::spawn(async move {
-		axum::serve(listener, app).await.unwrap()
-	}));
-	let secure = fixture::Fixture::new(&endpoint).await;
-	let client = RunnerHttp {
-		directory: None,
-		placement: Some(fixture::task_pod(SPACE)),
-		endpoint: secure.endpoint.clone(),
-		tls: secure.tls(),
-	};
+	let (_server, client, _keys) = serve(app).await;
+	let lease = lease();
+	let client = client.pod(&lease);
 	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 		|_| {},
 		async |outside| {
@@ -551,7 +554,7 @@ async fn task_pod_calls_carry_process_credentials_and_file_bytes() {
 					outside,
 					&PythonStartRequest {
 						scratch_space_id: SPACE.to_string(),
-						run_id: "r".into(),
+						run_id: SPACE.to_string(),
 						proxy_credential: Some(EgressCredential("secret".into())),
 					},
 				)
@@ -563,7 +566,7 @@ async fn task_pod_calls_carry_process_credentials_and_file_bytes() {
 					outside,
 					&FileWriteRequest {
 						scratch_space_id: SPACE.to_string(),
-						run_id: "r".into(),
+						run_id: SPACE.to_string(),
 						path: "x".into(),
 						data: "AP8=".into(),
 						offset: 0,
@@ -579,7 +582,7 @@ async fn task_pod_calls_carry_process_credentials_and_file_bytes() {
 					.stop_run(
 						outside,
 						&SPACE.to_string(),
-						"r",
+						&SPACE.to_string(),
 						RunStopReason::RunAuthorityRevoked
 					)
 					.await
@@ -593,40 +596,27 @@ async fn task_pod_calls_carry_process_credentials_and_file_bytes() {
 
 #[tokio::test]
 async fn task_pod_routes_exchange_their_wire_contracts() {
-	use aidash_application::ports::capabilities::execution_pod::*;
-	let app = Router::new()
- .route("/v1/health",get(||async{Json(json!({"route":"/v1/health"}))}))
- .route("/v1/activity",get(||async{Json(json!({"route":"/v1/activity"}))}))
- .route("/v1/allocations/receipts",get(||async{Json(json!({"route":"/v1/allocations/receipts"}))}))
- .route("/v1/allocations/{id}/ack",post(|Json(body):Json<Value>|async move{Json(body)})).route(&task_route("{*call}"), post(|Path(call): Path<String>, Json(body): Json<Value>| async move {
+	use aidash_runner_protocol::*;
+	let app = Router::new().route(&task_route("{*call}"), post(|Path(call): Path<String>, Json(body): Json<Value>| async move {
 		let response = match call.as_str() {
-			"commands/refuse" => { assert_eq!(asked(body), json!({"operation_id":"op","scratch_space_id":SPACE,"run_id":"r"})); json!({"refused":false,"status":"running"}) },
+			"commands/refuse" => { assert_eq!(asked(body), json!({"operation_id":"op","scratch_space_id":SPACE,"run_id":SPACE})); json!({"refused":false,"status":"running"}) },
 			"background/log" => { assert_eq!(asked(body), json!({"operation_id":"op","stream":"stderr","offset":null,"limit":4})); json!({"data":"AP8=","next_offset":2,"eof":true,"size":2}) },
 			"files/read" => { assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"path":"a","offset":1,"limit":4})); json!({"data":"/w==","size":2,"next_offset":2,"eof":true}) },
 			"files/search" => { assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"pattern":"needle","path":null,"glob":null,"regex":false,"max_results":5,"after":{"path":"a","line":1},"seconds":5})); json!({"matches":[{"path":"a","line":2,"text":"needle"}],"truncated":true,"next":{"path":"a","line":2}}) },
-			"files/patch" => { assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"run_id":"r","patch":"patch","claim_id":uuid::Uuid::nil(),"apply":true,"claim_uid":"volume-1"})); json!({"changed":["a"]}) },
+			"files/patch" => { assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"run_id":SPACE,"patch":"patch","claim_id":uuid::Uuid::nil(),"apply":true,"claim_uid":"volume-1"})); json!({"changed":["a"]}) },
 			"files/manifest" => { assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"root":".","ignore_files":[".gitignore"],"exclude":[],"include":[],"max_files":4})); json!({"files":[{"path":"a","size":2,"sha256":"digest"}],"skipped_symlinks":["b"],"truncated":false}) },
-			"previews/start" => { assert_eq!(asked(body), json!({"operation_id":"op","scratch_space_id":SPACE,"run_id":"r","code":"serve","port":8080,"proxy_credential":"secret"})); json!({"operation_id":"op","address":"10.0.0.1:8080"}) },
+			"previews/start" => { assert_eq!(asked(body), json!({"operation_id":"op","scratch_space_id":SPACE,"run_id":SPACE,"code":"serve","port":8080,"proxy_credential":"secret"})); json!({"operation_id":"op","address":"10.0.0.1:8080"}) },
 			// A stop answers as soon as it signals; the end shows in the result.
 			"previews/stop" | "mcp/stop" => { assert_eq!(asked(body), json!({"operation_id":"op"})); json!({"operation_id":"op","status":"stopping"}) },
 			"commands/result" => { assert_eq!(asked(body), json!({"operation_id":"op"})); json!({"operation_id":"op","status":"stopped"}) },
-			"mcp/start" => { assert_eq!(asked(body), json!({"operation_id":"op","scratch_space_id":SPACE,"run_id":"r","install":"","command":["server"],"env":{"MODE":"test"},"plugin_data":"data","proxy_credential":"secret"})); json!({"operation_id":"op"}) },
+			"mcp/start" => { assert_eq!(asked(body), json!({"operation_id":"op","scratch_space_id":SPACE,"run_id":SPACE,"install":"","command":["server"],"env":{"MODE":"test"},"plugin_data":"data","proxy_credential":"secret"})); json!({"operation_id":"op"}) },
 			"mcp/call" => { assert_eq!(asked(body), json!({"operation_id":"op","message":{"jsonrpc":"2.0","id":1},"timeout_seconds":3})); json!({"message":{"jsonrpc":"2.0","id":1,"result":{}}}) },
 			other => panic!("unexpected call {other}"),
 		}; Json(response)
 	}));
-	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let endpoint = format!("http://{}/", listener.local_addr().unwrap());
-	let _server = Server(tokio::spawn(async move {
-		axum::serve(listener, app).await.unwrap()
-	}));
-	let secure = fixture::Fixture::new(&endpoint).await;
-	let client = RunnerHttp {
-		directory: None,
-		placement: Some(fixture::task_pod(SPACE)),
-		endpoint: secure.endpoint.clone(),
-		tls: secure.tls(),
-	};
+	let (_server, client, _keys) = serve(app).await;
+	let lease = lease();
+	let client = client.pod(&lease);
 	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 		|_| {},
 		async |outside| {
@@ -636,7 +626,7 @@ async fn task_pod_routes_exchange_their_wire_contracts() {
 			.unwrap();
 			assert_eq!(client.background_log(outside, &log).await.unwrap().data, "AP8=");
 			assert_eq!(
-				client.refuse_command(outside, "op", &SPACE.to_string(), "r").await.unwrap(),
+				client.refuse_command(outside, "op", &SPACE.to_string(), &SPACE.to_string()).await.unwrap(),
 				CommandRefusal {
 					refused: false,
 					status: Some("running".into()),
@@ -652,7 +642,7 @@ async fn task_pod_routes_exchange_their_wire_contracts() {
 			let found = client.file_search(outside, &search).await.unwrap();
 			assert_eq!(found.matches[0].line, 2);
 			assert_eq!(found.next.unwrap().line, 2);
-			let patch: FilePatchRequest = serde_json::from_value(json!({"scratch_space_id":SPACE,"run_id":"r","patch":"patch","claim_id":uuid::Uuid::nil(),"apply":true,"claim_uid":"volume-1"})).unwrap();
+			let patch: FilePatchRequest = serde_json::from_value(json!({"scratch_space_id":SPACE,"run_id":SPACE,"patch":"patch","claim_id":uuid::Uuid::nil(),"apply":true,"claim_uid":"volume-1"})).unwrap();
 			assert_eq!(
 				client.file_patch(outside, &patch).await.unwrap().changed,
 				vec!["a"]
@@ -666,13 +656,13 @@ async fn task_pod_routes_exchange_their_wire_contracts() {
 					.skipped_symlinks,
 				vec!["b"]
 			);
-			let preview: PreviewStartRequest = serde_json::from_value(json!({"operation_id":"op","scratch_space_id":SPACE,"run_id":"r","code":"serve","cwd":null,"port":8080,"proxy_credential":"secret"})).unwrap();
+			let preview: PreviewStartRequest = serde_json::from_value(json!({"operation_id":"op","scratch_space_id":SPACE,"run_id":SPACE,"code":"serve","cwd":null,"port":8080,"proxy_credential":"secret"})).unwrap();
 			assert_eq!(
 				client.preview_start(outside, &preview).await.unwrap().address,
 				"10.0.0.1:8080"
 			);
 			client.preview_stop(outside, "op").await.unwrap();
-			let mcp: McpStartRequest = serde_json::from_value(json!({"operation_id":"op","scratch_space_id":SPACE,"run_id":"r","install":"","command":["server"],"env":{"MODE":"test"},"plugin_data":"data","proxy_credential":"secret"})).unwrap();
+			let mcp: McpStartRequest = serde_json::from_value(json!({"operation_id":"op","scratch_space_id":SPACE,"run_id":SPACE,"install":"","command":["server"],"env":{"MODE":"test"},"plugin_data":"data","proxy_credential":"secret"})).unwrap();
 			assert_eq!(
 				client.mcp_start(outside, &mcp).await.unwrap().operation_id,
 				"op"
@@ -689,122 +679,35 @@ async fn task_pod_routes_exchange_their_wire_contracts() {
 }
 
 #[tokio::test]
-async fn a_task_pod_call_without_a_task_pod_is_not_sent() {
-	let (_server, mut client, keys) = fixture().await;
-	client.placement = None;
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+async fn a_stale_lease_or_another_runs_scratch_space_cannot_send() {
+	let (_server, client, keys) = fixture().await;
+	let mut lease = lease();
+	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async |outside| {
+			let error = client
+				.pod(&lease)
+				.scratch_bytes(outside, Uuid::new_v4())
+				.await
+				.unwrap_err();
 			assert!(matches!(
-				client.result(outside, "op").await,
-				Err(ExecutionPodError::Transport(Error::Invalid(_)))
+				error,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::WrongScope)
+			));
+			lease.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+			let error = client
+				.pod(&lease)
+				.scratch_bytes(outside, SPACE)
+				.await
+				.unwrap_err();
+			assert!(matches!(
+				error,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
 			));
 		},
 	))
 	.await;
 	assert!(keys.peers().is_empty());
-}
-
-#[tokio::test]
-async fn prune_reports_a_missing_layer_volume_as_already_gone() {
-	use aidash_application::scratch::space_base::TaskPlacement;
-	use aidash_domain::scratch::execution_pod::ExecutionFence;
-	use std::num::NonZeroU64;
-
-	let app = Router::new()
-		.route(
-			"/v1/health",
-			get(|| async { Json(json!({"route":"/v1/health"})) }),
-		)
-		.route(
-			"/v1/activity",
-			get(|| async { Json(json!({"route":"/v1/activity"})) }),
-		)
-		.route(
-			"/v1/allocations/receipts",
-			get(|| async { Json(json!({"route":"/v1/allocations/receipts"})) }),
-		)
-		.route(
-			"/v1/allocations/{id}/ack",
-			post(|Json(body): Json<Value>| async move { Json(body) }),
-		)
-		.route(
-			"/v3/tasks/00000000-0000-0000-0000-000000000000/layer/prune-chunk",
-			post(|| async { Json(json!(true)) }),
-		)
-		.route(
-			"/v3/tasks/00000000-0000-0000-0000-000000000000/layer/prune",
-			post(|| async {
-				(
-					StatusCode::CONFLICT,
-					Json(
-						json!({"code":"layer_gone","message":"Task Layer volume no longer exists"}),
-					),
-				)
-			}),
-		);
-	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let endpoint = format!("http://{}", listener.local_addr().unwrap());
-	let _server = Server(tokio::spawn(async move {
-		axum::serve(listener, app).await.unwrap()
-	}));
-	let secure = fixture::Fixture::new(&endpoint).await;
-	let client = RunnerHttp {
-		directory: None,
-		placement: None,
-		endpoint: secure.endpoint.clone(),
-		tls: secure.tls(),
-	};
-	let placement = TaskPlacement {
-		fence: ExecutionFence {
-			pod_id: uuid::Uuid::nil(),
-			pod_generation: NonZeroU64::new(1).unwrap(),
-			task_id: uuid::Uuid::nil(),
-			task_generation: NonZeroU64::new(1).unwrap(),
-		},
-		scratch_space_id: uuid::Uuid::nil(),
-		layer_id: uuid::Uuid::nil(),
-		reservation: None,
-		base_manifest: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e4c7a1c11a0a5f2a7a8f7c9".into(),
-		patch: None,
-		inherited: None,
-		manifest_bytes: 2,
-		capacity: aidash_domain::scratch::execution_pod::PodCapacity::default(),
-	};
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			assert!(
-				!client
-					.prune_layer(outside, &placement, &json!({}))
-					.await
-					.unwrap()
-			);
-		},
-	))
-	.await;
-}
-
-fn test_placement() -> aidash_application::scratch::space_base::TaskPlacement {
-	use aidash_application::scratch::space_base::TaskPlacement;
-	use aidash_domain::scratch::execution_pod::ExecutionFence;
-	use std::num::NonZeroU64;
-	TaskPlacement {
-		fence: ExecutionFence {
-			pod_id: uuid::Uuid::nil(),
-			pod_generation: NonZeroU64::new(1).unwrap(),
-			task_id: uuid::Uuid::nil(),
-			task_generation: NonZeroU64::new(1).unwrap(),
-		},
-		scratch_space_id: uuid::Uuid::nil(),
-		layer_id: uuid::Uuid::nil(),
-		reservation: None,
-		base_manifest: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e4c7a1c11a0a5f2a7a8f7c9".into(),
-		patch: None,
-		inherited: None,
-		manifest_bytes: 2,
-		capacity: aidash_domain::scratch::execution_pod::PodCapacity::default(),
-	}
 }
 
 #[tokio::test]
@@ -820,7 +723,7 @@ async fn snapshot_stream_holds_outside_tx_across_delayed_consumption() {
 	let rx = Arc::new(tokio::sync::Mutex::new(Some(rx)));
 	let route_rx = rx.clone();
 	let app = Router::new().route(
-		"/v3/tasks/00000000-0000-0000-0000-000000000000/layer/checkpoint",
+		&task_route("layer/checkpoint"),
 		post(move || {
 			let route_rx = route_rx.clone();
 			async move {
@@ -832,19 +735,10 @@ async fn snapshot_stream_holds_outside_tx_across_delayed_consumption() {
 			}
 		}),
 	);
-	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let endpoint = format!("http://{}/", listener.local_addr().unwrap());
-	let _server = Server(tokio::spawn(async move {
-		axum::serve(listener, app).await.unwrap()
-	}));
-	let secure = fixture::Fixture::new(&endpoint).await;
-	let client = RunnerHttp {
-		directory: None,
-		placement: None,
-		endpoint: secure.endpoint.clone(),
-		tls: secure.tls(),
-	};
-	let placement = test_placement();
+	let (_server, client, _keys) = serve(app).await;
+	let lease = lease();
+	let client = client.pod(&lease);
+
 	static CHECKS: AtomicUsize = AtomicUsize::new(0);
 	static SIMULATED_OPEN_TX: AtomicUsize = AtomicUsize::new(0);
 	fn check_no_tx(_: &'static str) {
@@ -853,7 +747,6 @@ async fn snapshot_stream_holds_outside_tx_across_delayed_consumption() {
 	}
 	CHECKS.store(0, Ordering::SeqCst);
 	SIMULATED_OPEN_TX.store(0, Ordering::SeqCst);
-	let body = json!({"stint_id": uuid::Uuid::nil()});
 
 	// Send the first chunk immediately, then delay the second chunk while the
 	// stream keeps the exclusive `&mut OutsideTx` borrow alive.
@@ -869,10 +762,7 @@ async fn snapshot_stream_holds_outside_tx_across_delayed_consumption() {
 
 	let collected = aidash_application::OutsideTx::with_owner(
 		aidash_application::OutsideTx::with_root(check_no_tx, async |outside| {
-			let mut stream = client
-				.snapshot_stream(outside, &body, &placement)
-				.await
-				.unwrap();
+			let mut stream = client.snapshot_stream(outside, "claim").await.unwrap();
 			let mut buf = [0u8; 6];
 			stream.read_exact(&mut buf).await.unwrap();
 			assert_eq!(&buf, b"first-");
@@ -913,7 +803,7 @@ async fn snapshot_stream_releases_outside_tx_on_early_drop_and_cancels_response(
 	let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
 	let dropped = Arc::new(tokio::sync::Mutex::new(Some(dropped_tx)));
 	let app = Router::new().route(
-		"/v3/tasks/00000000-0000-0000-0000-000000000000/layer/checkpoint",
+		&task_route("layer/checkpoint"),
 		post(move || {
 			let dropped = dropped.clone();
 			async move {
@@ -933,28 +823,14 @@ async fn snapshot_stream_releases_outside_tx_on_early_drop_and_cancels_response(
 			}
 		}),
 	);
-	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let endpoint = format!("http://{}/", listener.local_addr().unwrap());
-	let _server = Server(tokio::spawn(async move {
-		axum::serve(listener, app).await.unwrap()
-	}));
-	let secure = fixture::Fixture::new(&endpoint).await;
-	let client = RunnerHttp {
-		directory: None,
-		placement: None,
-		endpoint: secure.endpoint.clone(),
-		tls: secure.tls(),
-	};
-	let placement = test_placement();
-	let body = json!({"stint_id": uuid::Uuid::nil()});
+	let (_server, client, _keys) = serve(app).await;
+	let lease = lease();
+	let client = client.pod(&lease);
 
 	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 		|_| {},
 		async |outside| {
-			let mut stream = client
-				.snapshot_stream(outside, &body, &placement)
-				.await
-				.unwrap();
+			let mut stream = client.snapshot_stream(outside, "claim").await.unwrap();
 			let mut head = [0u8; 4];
 			stream.read_exact(&mut head).await.unwrap();
 			assert_eq!(&head, b"head");
@@ -987,6 +863,9 @@ async fn legacy_dispatch_and_staging_are_blocked_before_transport() {
 					"/v1/operations/id/ack",
 					"/v1/operations/id/cancel",
 					"/v1/operations/id",
+					"/v3/tasks/task/scripts/run",
+					"/v3/tasks/task/files/write",
+					"/v2/commands/submit",
 				] {
 					assert!(matches!(
 						client.request(outside, method, path, None).await,
@@ -1029,7 +908,8 @@ async fn permanent_control_routes_remain_available() {
 #[test]
 fn runner_request_timeouts_match_route_budgets() {
 	let upload = json!({"seconds": 600, "chunk": {"offset": 0, "data": "YQ=="}});
-	for path in ["/v2/document-jobs", "/v2/journal-eval/sessions/one/query"] {
+	{
+		let path = "/v2/document-jobs";
 		assert_eq!(
 			request_timeout(path, Some(&upload)),
 			Duration::from_secs(840)
@@ -1065,9 +945,6 @@ fn runner_request_timeouts_match_route_budgets() {
 
 #[tokio::test]
 async fn a_layer_release_requires_a_positive_receipt() {
-	use aidash_application::ports::capabilities::runner::layer_release;
-	let binding = fixture::task_pod(SPACE).placement;
-	let body = layer_release(SPACE, Some("claim-a"), binding.fence.task_generation);
 	for (reply, confirmed) in [
 		(json!({"gone":true}), true),
 		(json!({"released":true}), true),
@@ -1094,11 +971,352 @@ async fn a_layer_release_requires_a_positive_receipt() {
 				|_| {},
 				async |outside| {
 					client
-						.lifecycle_call(outside, "/v2/layer/release", &body, &binding)
+						.pod(&lease())
+						.release(outside, Some("claim-a".into()))
 						.await
 				},
 			))
 			.await;
 		assert_eq!(result.is_ok(), confirmed, "{reply}: {result:?}");
 	}
+}
+
+#[tokio::test]
+async fn script_wire_uses_workspace_and_resuming_never_resubmits_an_operation() {
+	use crate::sandbox::{ScriptAccess, ScriptAction, ScriptSandbox};
+	use aidash_application::script_tools::{
+		ScriptCall, ScriptCaller, ScriptRun, ScriptRunner, ScriptStatus, ScriptVersion,
+	};
+	use aidash_domain::registry::bindings::QualifiedRef;
+	use aidash_runner_protocol::EgressCredential;
+	use std::{
+		num::NonZeroU32,
+		sync::{
+			Arc,
+			atomic::{AtomicUsize, Ordering},
+		},
+	};
+
+	struct Access;
+	#[async_trait::async_trait]
+	impl ScriptAccess for Access {
+		async fn admit(
+			&self,
+			_: &mut OutsideTx,
+			_: &ScriptRun<'_>,
+			_: ScriptAction,
+		) -> Result<(PodLease, Option<EgressCredential>)> {
+			Ok((lease(), None))
+		}
+	}
+	let SessionScope::Run(auth) = lease().scope else {
+		unreachable!()
+	};
+	let operation = Uuid::new_v4();
+	let calls = Arc::new(AtomicUsize::new(0));
+	let seen = calls.clone();
+	let app = Router::new().route(
+		&task_route("{*route}"),
+		post(move |Path(route): Path<String>, Json(body): Json<Value>| {
+			let seen = seen.clone();
+			async move {
+				assert_eq!(body["placement"]["task_generation"], 1);
+				assert_eq!(body["placement"]["task_id"], json!(auth.task_id));
+				assert_eq!(body["placement"]["layer_id"], json!(SPACE));
+				assert_eq!(body["placement"]["scratch_space_id"], json!(SPACE));
+				let value = match (seen.fetch_add(1, Ordering::SeqCst), route.as_str()) {
+					(0, "pods/ensure") => {
+						assert!(body.get("tenant_id").is_none());
+						assert_eq!(body["docker_enabled"], false);
+						assert_eq!(
+							body["cpu_millis"],
+							body["placement"]["capacity"]["cpu_millis"]
+						);
+						assert_eq!(
+							body["capacity_bytes"],
+							body["placement"]["capacity"]["storage_bytes"]
+						);
+						json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim"})
+					}
+					(1, "scripts/run") => {
+						assert_eq!(body["operation_id"], json!(operation));
+						assert_eq!(body["node"], auth.workspace_id.to_string());
+						assert_eq!(body["run_id"], json!(SPACE));
+						assert_eq!(body["scratch_space_id"], json!(SPACE));
+						assert!(body.get("proxy_credential").is_none());
+						assert_eq!(body["private_files"], true);
+						json!({
+							"operation_id":operation, "ok":false,
+							"status":"running", "termination_confirmed":false
+						})
+					}
+					(2, "commands/result") => {
+						assert_eq!(asked(body), json!({"operation_id":operation}));
+						json!({
+							"operation_id":operation, "status":"completed",
+							"scratch_space_id":SPACE, "run_id":SPACE
+						})
+					}
+					(3, "scripts/stop") => {
+						assert_eq!(
+							asked(body),
+							json!({
+								"operation_id":operation, "scratch_space_id":SPACE, "run_id":SPACE
+							})
+						);
+						json!({
+							"operation_id": operation, "ok": true, "status": "completed", "output": 1,
+							"image_digest": format!("sha256:{}", "a".repeat(64)),
+							"termination_confirmed": true,
+						})
+					}
+					other => panic!("unexpected call {other:?}"),
+				};
+				Json(value)
+			}
+		}),
+	);
+	let (_server, client, _keys) = serve(app).await;
+	let sandbox = ScriptSandbox {
+		runner: Arc::new(client),
+		access: Arc::new(Access),
+		example_seconds: NonZeroU32::MIN,
+	};
+	let version = ScriptVersion {
+		workspace_id: auth.workspace_id,
+		id: Uuid::new_v4(),
+		reference: QualifiedRef {
+			id: "example".into(),
+			version: "1.0.0".into(),
+		},
+		config: serde_json::from_value(json!({
+			"language":"python","source":"print(1)","replay":"read_only",
+			"input_schema":{"type":"object"},"output_schema":{"type":"integer"},
+			"examples":[{"name":"one","input":{},"expected_output":1}]
+		}))
+		.unwrap(),
+		artifacts: Vec::new(),
+	};
+	let call = ScriptCall {
+		workspace_id: auth.workspace_id,
+		caller: ScriptCaller::Run(auth),
+		script_tool_id: version.id,
+		idempotency_key: "script-call".into(),
+		input: json!({}),
+	};
+	let mut request = ScriptRun {
+		operation_id: operation,
+		call: &call,
+		version: &version,
+		seconds: NonZeroU32::MIN,
+		resumed: false,
+	};
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			sandbox
+				.runner
+				.pod(&lease())
+				.ensure(outside, "image", 1, None)
+				.await
+				.unwrap();
+			assert_eq!(
+				sandbox
+					.start_or_poll(outside, &request)
+					.await
+					.unwrap()
+					.status,
+				ScriptStatus::Running
+			);
+			request.resumed = true;
+			let receipt = sandbox.start_or_poll(outside, &request).await.unwrap();
+			receipt.check(operation).unwrap();
+			assert_eq!(receipt.output, Some(json!(1)));
+		},
+	))
+	.await;
+	assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn stdio_trial_uploads_the_pinned_package_calls_once_and_fences_late_starts() {
+	use aidash_application::{
+		plugin_stdio::StdioSessions,
+		ports::tools::{PluginServer, StdioPluginHost, StdioPluginSessions},
+	};
+	use aidash_domain::agent_plugin::{self, MCP_SCHEMA, McpServer, PLUGIN_SCHEMA, PluginFile};
+	use aidash_runner_protocol::EgressCredential;
+	use base64::{Engine as _, engine::general_purpose::STANDARD};
+	use std::sync::{
+		Arc,
+		atomic::{AtomicU64, AtomicUsize, Ordering},
+	};
+
+	struct Trial {
+		scope: SessionScope,
+		generation: AtomicU64,
+	}
+	#[async_trait::async_trait]
+	impl PluginAccess for Trial {
+		async fn admit(
+			&self,
+			_: &mut OutsideTx,
+			scope: SessionScope,
+			_: &PluginServer,
+			action: PluginAction<'_>,
+		) -> Result<(PodLease, Option<EgressCredential>)> {
+			assert_eq!(scope, self.scope);
+			if let PluginAction::Invoke(call) = action {
+				assert_eq!(call.tool, "read");
+				assert_eq!(call.operation_key, "trial-call");
+				assert_eq!(call.arguments, &json!({"file":"a"}));
+			}
+			let pod_generation = NonZeroU64::new(self.generation.load(Ordering::SeqCst)).unwrap();
+			Ok((
+				PodLease {
+					scope,
+					pod_generation,
+					..lease()
+				},
+				None,
+			))
+		}
+	}
+
+	let files = vec![
+		PluginFile {
+			path: "plugin.json".into(),
+			bytes: serde_json::to_vec(&json!({"$schema":PLUGIN_SCHEMA,"name":"example"})).unwrap(),
+		},
+		PluginFile {
+			path: "mcp.json".into(),
+			bytes: serde_json::to_vec(&json!({
+				"$schema": MCP_SCHEMA,
+				"mcpServers": {"local": {"type":"stdio","command":"node","args":["server.js"]}}
+			}))
+			.unwrap(),
+		},
+		PluginFile {
+			path: "server.js".into(),
+			bytes: b"// local fixture".to_vec(),
+		},
+	];
+	let plugin = agent_plugin::load(&files).unwrap();
+	let (name, McpServer::Stdio(config)) = plugin.servers.into_iter().next().unwrap() else {
+		panic!("expected stdio server")
+	};
+	let server = PluginServer {
+		plugin: plugin.manifest.name,
+		digest: plugin.digest,
+		server: name,
+	};
+	let scope = SessionScope::Trial {
+		workspace_id: lease().scope.workspace_id(),
+		id: SPACE,
+	};
+	let calls = Arc::new(AtomicUsize::new(0));
+	let seen = calls.clone();
+	let app = Router::new().route(
+		"/v3/tasks/{trial}/{*route}",
+		post(
+			move |Path((trial, route)): Path<(Uuid, String)>, Json(body): Json<Value>| {
+				let seen = seen.clone();
+				async move {
+					assert_eq!(trial, SPACE);
+					assert_eq!(body["placement"]["scratch_space_id"], json!(SPACE));
+					let value = match (seen.fetch_add(1, Ordering::SeqCst), route.as_str()) {
+						(0..=2, "files/write") => {
+							let data = STANDARD.decode(body["data"].as_str().unwrap()).unwrap();
+							assert!(
+								body["path"]
+									.as_str()
+									.unwrap()
+									.starts_with(&format!(".aidash/plugins/{SPACE}/"))
+							);
+							json!({"size":data.len()})
+						}
+						(3, "mcp/start") => {
+							assert_eq!(body["run_id"], json!(SPACE));
+							assert_eq!(
+								body["plugin_data"],
+								format!("/scratch/.aidash/plugin-data/{SPACE}/example")
+							);
+							assert_eq!(body["install"], "");
+							json!({"operation_id": body["operation_id"]})
+						}
+						(n @ 4..=7, "mcp/call") => {
+							let message = &body["message"];
+							let result = match (n, message["method"].as_str().unwrap()) {
+								(4, "initialize") | (5, "notifications/initialized") => json!({}),
+								(6, "tools/list") => {
+									json!({"tools":[{"name":"read","inputSchema":{"type":"object"}}]})
+								}
+								(7, "tools/call") => {
+									assert_eq!(
+										message["params"],
+										json!({"name":"read","arguments":{"file":"a"}})
+									);
+									json!({"content":[]})
+								}
+								other => panic!("unexpected exchange {other:?}"),
+							};
+							json!({"ready":true,"message":{"jsonrpc":"2.0","id":message["id"],"result":result}})
+						}
+						(8, "commands/refuse") => json!({"refused":false,"status":"running"}),
+						(9, "mcp/stop") => {
+							json!({"operation_id":body["operation_id"],"status":"stopped"})
+						}
+						other => panic!("unexpected call {other:?}"),
+					};
+					Json(value)
+				}
+			},
+		),
+	);
+	let (_server, client, _keys) = serve(app).await;
+	let trial = Arc::new(Trial {
+		scope,
+		generation: AtomicU64::new(1),
+	});
+	let host = Arc::new(StdioHost::new(scope, files, Arc::new(client), trial.clone()).unwrap());
+	let sessions = StdioSessions::bind(scope, host.clone());
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			assert!(
+				host.admit(outside, lease().scope, &server, None)
+					.await
+					.is_err()
+			);
+			let mut other = server.clone();
+			other.digest.push('a');
+			assert!(host.admit(outside, scope, &other, None).await.is_err());
+			let tools = sessions
+				.list(outside, SPACE, &server, &config)
+				.await
+				.unwrap();
+			trial.generation.store(2, Ordering::SeqCst);
+			assert!(host.admit(outside, scope, &server, None).await.is_err());
+			trial.generation.store(1, Ordering::SeqCst);
+			let digest = agent_plugin::schema_digest(&tools[0].input_schema);
+			sessions
+				.call(
+					outside,
+					SPACE,
+					&server,
+					&config,
+					"read",
+					&digest,
+					false,
+					json!({"file":"a"}),
+					"trial-call",
+				)
+				.await
+				.unwrap();
+			sessions.close(outside).await.unwrap();
+			sessions.close(outside).await.unwrap();
+		},
+	))
+	.await;
+	assert_eq!(calls.load(Ordering::SeqCst), 10);
 }

@@ -2,7 +2,7 @@
 use aidash_application::upstream::Service;
 use aidash_application::{
 	Error,
-	tenant_secrets::{BearerSource, CallSecret, SecretRouteSource},
+	workspace_secrets::{BearerSource, CallSecret, SecretRouteSource},
 };
 use futures_util::{StreamExt, stream::BoxStream};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -22,8 +22,8 @@ use sse_stream::{Sse, SseStream};
 use std::{collections::HashMap, sync::Arc};
 
 const LIMIT: usize = 256_000;
-/// The transport of one plugin session: the HTTP client, a person's OAuth bearer source, the
-/// call's progress, a broker route source (an OAuth Connection or a Tenant Secret forwarded by the
+/// The transport of one plugin session: the HTTP client, the Workspace's OAuth bearer source, the
+/// call's progress, a broker route source (an OAuth Connection or a Workspace Secret forwarded by the
 /// Credential Broker) and a self-hosted pasted secret already rendered as its header.
 #[derive(Clone)]
 pub(crate) struct BoundedClient(
@@ -39,7 +39,7 @@ pub(crate) enum WireError {
 	Http(#[from] reqwest::Error),
 	#[error(transparent)]
 	App(#[from] Error),
-	#[error("Tenant Secret broker call failed")]
+	#[error("Workspace Secret broker call failed")]
 	Broker(crate::broker::BrokerFailure),
 }
 pub(crate) type Failure = StreamableHttpError<WireError>;
@@ -86,6 +86,11 @@ impl BoundedClient {
 				.route()
 				.await
 				.map_err(|e| Failure::Client(WireError::App(self.2.source_error(e, uri))))?;
+			if route.workspace_id != source.workspace_id() {
+				return Err(Failure::Client(WireError::App(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				))));
+			}
 			let url = crate::broker::forward_url(&route.base, rest)
 				.map_err(|e| Failure::Client(WireError::App(e)))?;
 			let mut token = HeaderValue::from_str(route.token.expose_secret())
@@ -143,13 +148,13 @@ impl BoundedClient {
 	}
 }
 /// `Authorization: Bearer <value>`, or the raw value in any other header, as the broker attaches
-/// it from the same call (`aidash_capability::tenant_secret::Attach`).
+/// it from the same call (`aidash_capability::workspace_secret::Attach`).
 fn secret_header(
 	value: &secrecy::SecretString,
-	attach: &aidash_capability::tenant_secret::Attach,
+	attach: &aidash_capability::workspace_secret::Attach,
 ) -> aidash_application::Result<(HeaderName, HeaderValue)> {
-	use aidash_capability::tenant_secret::Attach;
-	let unavailable = || Error::Invalid(aidash_domain::tenant_secrets::UNAVAILABLE.into());
+	use aidash_capability::workspace_secret::Attach;
+	let unavailable = || Error::Invalid(aidash_domain::workspace_secrets::UNAVAILABLE.into());
 	let (name, rendered) = match attach {
 		Attach::Bearer => (
 			reqwest::header::AUTHORIZATION,
@@ -277,7 +282,7 @@ pub(crate) fn result_value(result: CallToolResult) -> aidash_application::Result
 
 fn refusal() -> Error {
 	tracing::warn!("tool endpoint refused: its host resolves to a non-public address");
-	Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+	Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted)
 }
 fn request(
 	client: &reqwest::Client,

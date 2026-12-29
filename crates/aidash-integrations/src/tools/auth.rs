@@ -1,7 +1,7 @@
 //! MCP authentication challenges retain structured, model-visible context across SDK errors.
 use aidash_application::ports::oauth::{Challenge, parse_challenge};
 use aidash_application::upstream::Service;
-use aidash_application::{Error, tenant_secrets::CallSecret};
+use aidash_application::{Error, workspace_secrets::CallSecret};
 use aidash_domain::oauth_connections::{
 	CONNECTION_REQUIRED, CONNECTION_SCOPE, CONNECTION_UNAVAILABLE,
 };
@@ -61,7 +61,7 @@ pub(crate) fn error_value(error: &Error) -> Option<Value> {
 	let refusal = OutsideRefusal::named(refusal)?;
 	let receipt = if *refusal == OutsideRefusal::SecretRejected {
 		json!({
-			"error": aidash_domain::tenant_secrets::REJECTED,
+			"error": aidash_domain::workspace_secrets::REJECTED,
 			"hint": "The server refused the configured secret. Nothing was executed.",
 		})
 	} else if let OutsideRefusal::ConnectionUnavailable {
@@ -179,11 +179,37 @@ pub(crate) fn source_error(error: Error, endpoint: &str) -> Error {
 	}
 }
 
+pub(crate) fn validate_workspace(
+	auth: Option<&CallSecret>,
+	workspace_id: aidash_domain::WorkspaceId,
+) -> aidash_application::Result<()> {
+	let source_workspace = match auth {
+		Some(
+			CallSecret::Brokered { source, .. } | CallSecret::BrokeredConnection { source, .. },
+		) => source.workspace_id(),
+		Some(CallSecret::Connection { source, .. }) => source.workspace_id(),
+		Some(CallSecret::Value { .. }) | None => return Ok(()),
+	};
+	if source_workspace != workspace_id {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
+	}
+	Ok(())
+}
+
 /// A bearer source is confined to the canonical resource recorded when it was resolved.
 pub(crate) fn validate(
 	auth: Option<&CallSecret>,
 	endpoint: &str,
 ) -> aidash_application::Result<()> {
+	if let Some(record) = auth.and_then(CallSecret::record)
+		&& record.host != aidash_domain::workspace_secrets::endpoint_host(endpoint)?
+	{
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
+	}
 	if let Some(
 		CallSecret::Connection { record, .. } | CallSecret::BrokeredConnection { record, .. },
 	) = auth

@@ -1,6 +1,9 @@
 //! Scope-authenticated forward proxy.
 
-use super::resources::under_pressure;
+use super::{
+	resources::under_pressure,
+	revocations::{Execution, Revocation, Revocations},
+};
 use aidash_application::egress::{Direction, EgressScopes, RefusalTally, ScopeSettings};
 use http_body_util::BodyExt;
 use hyper::body::Body as _;
@@ -152,13 +155,16 @@ impl FailureReport {
 
 #[derive(Default)]
 struct CapacityCounts {
-	open: std::collections::HashMap<String, usize>,
+	open: std::collections::HashMap<aidash_domain::WorkspaceId, usize>,
 	total: usize,
 	files_short: bool,
 	memory_short: bool,
-	waiting: std::collections::HashMap<aidash_domain::egress::ScopeId, usize>,
+	waiting: std::collections::HashMap<Execution, usize>,
 	waiting_total: usize,
-	queue: std::collections::HashMap<String, std::collections::VecDeque<uuid::Uuid>>,
+	queue: std::collections::HashMap<
+		aidash_domain::WorkspaceId,
+		std::collections::VecDeque<uuid::Uuid>,
+	>,
 }
 
 impl CapacityCounts {
@@ -197,16 +203,8 @@ pub(super) const FAIR_SHARE_REFUSAL: Stopped =
 #[derive(Clone)]
 struct Reclaim {
 	manager: Arc<TunnelManager>,
-	scope: aidash_domain::egress::ScopeId,
+	scope: Execution,
 }
-
-/// How long a resolved credential is reused for new connections. A revoked
-/// credential still opens connections this long; an open tunnel's own recheck
-/// closes them within five seconds, and a connection that waited is checked
-/// again before it is forwarded.
-const RESOLVED_FOR: std::time::Duration = std::time::Duration::from_secs(5);
-/// Credentials kept resolved at once; Sandboxed code can present many.
-const RESOLVED_KEPT: usize = 4096;
 
 /// Hosts of one scope kept apart in a minute's tallies.
 const TALLY_HOSTS: usize = 50;
@@ -215,10 +213,9 @@ const TALLY_HOSTS: usize = 50;
 /// the epoch), host and reason, until the next write (#845).
 #[derive(Default)]
 struct Tallies {
-	counts:
-		std::collections::HashMap<(aidash_domain::egress::ScopeId, i64, String, &'static str), u64>,
+	counts: std::collections::HashMap<(Execution, i64, String, &'static str), u64>,
 	/// Distinct hosts kept apart per scope and minute.
-	hosts: std::collections::HashMap<(aidash_domain::egress::ScopeId, i64), usize>,
+	hosts: std::collections::HashMap<(Execution, i64), usize>,
 }
 
 /// The hosts a scope that may reach any host reached this minute.
@@ -232,7 +229,7 @@ struct Reach {
 /// itself is stopping.
 struct PendingTally {
 	manager: Arc<TunnelManager>,
-	scope: aidash_domain::egress::ScopeId,
+	scope: ScopeSettings,
 	host: String,
 	armed: bool,
 }
@@ -246,7 +243,10 @@ impl Drop for PendingTally {
 
 type Watched = Arc<
 	std::sync::Mutex<
-		std::collections::HashMap<String, tokio::sync::watch::Receiver<Option<Stopped>>>,
+		std::collections::HashMap<
+			(Execution, String),
+			tokio::sync::watch::Receiver<Option<Stopped>>,
+		>,
 	>,
 >;
 
@@ -271,13 +271,10 @@ fn stopped_by(
 
 /// Tracks authenticated Host connections and External service requests.
 pub(super) struct TunnelManager {
+	pub(super) revocations: Revocations,
 	pub(super) buffers: Arc<super::buffers::BufferPool>,
 	capacity: Arc<Capacity>,
 	tallies: std::sync::Mutex<Tallies>,
-	/// Credentials resolved in the last `RESOLVED_FOR`, so that a burst of
-	/// connections reads the store once per credential (#845).
-	resolved:
-		std::sync::Mutex<std::collections::HashMap<String, (tokio::time::Instant, ScopeSettings)>>,
 	reach: std::sync::Mutex<std::collections::HashMap<aidash_domain::egress::ScopeId, Reach>>,
 	/// The check of each credential that has connections waiting, which tells
 	/// them when their Scratch Space stopped.
@@ -295,18 +292,19 @@ struct TunnelLease {
 	manager: Arc<TunnelManager>,
 }
 pub(super) struct TunnelPermit {
+	pub(super) revocation: Revocation,
 	capacity: Arc<Capacity>,
-	tenant: String,
+	workspace_id: aidash_domain::WorkspaceId,
 }
 impl Drop for TunnelPermit {
 	fn drop(&mut self) {
 		let mut counts = self.capacity.counts.lock().unwrap();
-		let open = counts.open.get_mut(&self.tenant).unwrap();
+		let open = counts.open.get_mut(&self.workspace_id).unwrap();
 		*open -= 1;
-		metrics::gauge!("aidash_egress_open_connections", "tenant" => self.tenant.clone())
+		metrics::gauge!("aidash_egress_open_connections", "workspace_id" => self.workspace_id.to_string())
 			.set(*open as f64);
 		if *open == 0 {
-			counts.open.remove(&self.tenant);
+			counts.open.remove(&self.workspace_id);
 		}
 		counts.total -= 1;
 		metrics::gauge!("aidash_egress_open_connections_total").set(counts.total as f64);
@@ -319,7 +317,7 @@ impl Drop for TunnelPermit {
 /// Counts a waiter until admission, cancellation or shutdown.
 struct WaitTurn {
 	capacity: Arc<Capacity>,
-	scope: aidash_domain::egress::ScopeId,
+	scope: Execution,
 	ticket: uuid::Uuid,
 }
 impl Drop for WaitTurn {
@@ -330,7 +328,7 @@ impl Drop for WaitTurn {
 		if *waiting == 0 {
 			counts.waiting.remove(&self.scope);
 		}
-		let queue = counts.queue.get_mut(&self.scope.tenant).unwrap();
+		let queue = counts.queue.get_mut(&self.scope.0.workspace_id).unwrap();
 		if queue.front() == Some(&self.ticket) {
 			queue.pop_front();
 			self.capacity.changed.notify_waiters();
@@ -338,7 +336,7 @@ impl Drop for WaitTurn {
 			queue.retain(|ticket| *ticket != self.ticket);
 		}
 		if queue.is_empty() {
-			counts.queue.remove(&self.scope.tenant);
+			counts.queue.remove(&self.scope.0.workspace_id);
 		}
 		counts.waiting_total -= 1;
 		metrics::gauge!("aidash_egress_waiting_connections").set(counts.waiting_total as f64);
@@ -348,9 +346,9 @@ impl TunnelManager {
 	pub(super) fn new(stopping: tokio::sync::watch::Receiver<bool>) -> Self {
 		Self {
 			buffers: Arc::default(),
+			revocations: Revocations::default(),
 			capacity: Arc::default(),
 			tallies: Default::default(),
-			resolved: Default::default(),
 			reach: Default::default(),
 			watched: Default::default(),
 			tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
@@ -406,7 +404,11 @@ impl TunnelManager {
 	#[cfg(test)]
 	fn try_acquire(&self, scope: &ScopeSettings) -> Option<TunnelPermit> {
 		let mut counts = self.capacity.counts.lock().unwrap();
-		self.try_admit(&mut counts, &scope.id, None).unwrap()
+		let revocation = self
+			.revocations
+			.subscribe((scope.id, scope.execution_generation));
+		self.try_admit(&mut counts, &scope.id, None, &revocation)
+			.unwrap()
 	}
 
 	fn try_admit(
@@ -414,9 +416,13 @@ impl TunnelManager {
 		counts: &mut CapacityCounts,
 		scope: &aidash_domain::egress::ScopeId,
 		ticket: Option<uuid::Uuid>,
+		revocation: &Revocation,
 	) -> Result<Option<TunnelPermit>, Stopped> {
-		let tenant = &scope.tenant;
-		let open = counts.open.get(tenant).copied().unwrap_or(0);
+		if revocation.revoked() {
+			return Err((hyper::StatusCode::FORBIDDEN, "egress_credential_revoked"));
+		}
+		let workspace_id = &scope.workspace_id;
+		let open = counts.open.get(workspace_id).copied().unwrap_or(0);
 		// Comparing to the floored mean is exact for integer connection counts.
 		let over_share = open > counts.total / counts.open.len().max(1);
 		if counts.memory_short {
@@ -426,22 +432,23 @@ impl TunnelManager {
 		} else if (counts.files_short && over_share)
 			|| counts
 				.queue
-				.get(tenant)
+				.get(workspace_id)
 				.is_some_and(|queue| queue.front().copied() != ticket)
 		{
 			return Ok(None);
 		}
-		counts.open.insert(tenant.clone(), open + 1);
+		counts.open.insert(*workspace_id, open + 1);
 		counts.total += 1;
-		metrics::gauge!("aidash_egress_open_connections", "tenant" => tenant.clone())
+		metrics::gauge!("aidash_egress_open_connections", "workspace_id" => workspace_id.to_string())
 			.set((open + 1) as f64);
 		metrics::gauge!("aidash_egress_open_connections_total").set(counts.total as f64);
 		if counts.shortage() && counts.waiting_total != 0 {
 			self.capacity.changed.notify_waiters();
 		}
 		Ok(Some(TunnelPermit {
+			revocation: revocation.clone(),
 			capacity: self.capacity.clone(),
-			tenant: tenant.clone(),
+			workspace_id: *workspace_id,
 		}))
 	}
 
@@ -452,14 +459,9 @@ impl TunnelManager {
 		scope: &ScopeSettings,
 		watch: impl FnOnce() -> Option<tokio::sync::watch::Receiver<Option<Stopped>>>,
 	) -> Result<(TunnelPermit, std::time::Duration), Stopped> {
-		self.acquire_watched_for(&scope.id, watch).await
-	}
-
-	pub(super) async fn acquire_watched_for(
-		&self,
-		scope: &aidash_domain::egress::ScopeId,
-		watch: impl FnOnce() -> Option<tokio::sync::watch::Receiver<Option<Stopped>>>,
-	) -> Result<(TunnelPermit, std::time::Duration), Stopped> {
+		let execution = (scope.id, scope.execution_generation);
+		let mut revocation = self.revocations.subscribe(execution);
+		let scope = &scope.id;
 		let mut stopping = self.stopping.clone();
 		let shutdown = (hyper::StatusCode::SERVICE_UNAVAILABLE, "egress_stopping");
 		if is_stopping(&stopping) {
@@ -468,21 +470,21 @@ impl TunnelManager {
 		let started = tokio::time::Instant::now();
 		let turn = {
 			let mut counts = self.capacity.counts.lock().unwrap();
-			if let Some(permit) = self.try_admit(&mut counts, scope, None)? {
+			if let Some(permit) = self.try_admit(&mut counts, scope, None, &revocation)? {
 				return Ok((permit, std::time::Duration::ZERO));
 			}
 			let ticket = uuid::Uuid::new_v4();
-			*counts.waiting.entry(scope.clone()).or_default() += 1;
+			*counts.waiting.entry(execution).or_default() += 1;
 			counts
 				.queue
-				.entry(scope.tenant.clone())
+				.entry(scope.workspace_id)
 				.or_default()
 				.push_back(ticket);
 			counts.waiting_total += 1;
 			metrics::gauge!("aidash_egress_waiting_connections").set(counts.waiting_total as f64);
 			WaitTurn {
 				capacity: self.capacity.clone(),
-				scope: scope.clone(),
+				scope: execution,
 				ticket,
 			}
 		};
@@ -510,12 +512,15 @@ impl TunnelManager {
 			}
 			{
 				let mut counts = self.capacity.counts.lock().unwrap();
-				if let Some(permit) = self.try_admit(&mut counts, scope, Some(turn.ticket))? {
+				if let Some(permit) =
+					self.try_admit(&mut counts, scope, Some(turn.ticket), &revocation)?
+				{
 					return Ok((permit, started.elapsed()));
 				}
 			}
 			// allow-same-task-mux: pure in-memory egress admission wait racing Notify, shutdown watch, and space stop; no DB tx, provider, or Runner work
 			tokio::select! {
+				_ = revocation.cancelled() => return Err((hyper::StatusCode::FORBIDDEN, "egress_credential_revoked")),
 				_ = changed => {},
 				_ = stopping.changed() => {},
 				stopped = &mut space_stopped => return Err(stopped),
@@ -525,21 +530,17 @@ impl TunnelManager {
 	/// Counts a connection that ended before it held a limit. A minute keeps
 	/// at most `TALLY_HOSTS` hosts of one scope apart; Sandboxed code chooses
 	/// the host names, so the rest are counted together under an empty host.
-	pub(super) fn tally(
-		&self,
-		scope: &aidash_domain::egress::ScopeId,
-		host: &str,
-		reason: &'static str,
-	) {
+	pub(super) fn tally(&self, scope: &ScopeSettings, host: &str, reason: &'static str) {
 		let minute = chrono::Utc::now().timestamp().div_euclid(60);
 		let mut tallies = self.tallies.lock().unwrap();
-		let key = (scope.clone(), minute, host.to_owned(), reason);
+		let scope = (scope.id, scope.execution_generation);
+		let key = (scope, minute, host.to_owned(), reason);
 		let key = if tallies.counts.contains_key(&key) {
 			key
 		} else {
-			let hosts = tallies.hosts.entry((scope.clone(), minute)).or_default();
+			let hosts = tallies.hosts.entry((scope, minute)).or_default();
 			if *hosts >= TALLY_HOSTS {
-				(scope.clone(), minute, String::new(), reason)
+				(scope, minute, String::new(), reason)
 			} else {
 				*hosts += 1;
 				key
@@ -562,13 +563,16 @@ impl TunnelManager {
 		let tallies = taken
 			.counts
 			.into_iter()
-			.map(|((scope, minute, host, reason), count)| RefusalTally {
-				scope,
-				minute: chrono::DateTime::from_timestamp(minute * 60, 0).unwrap_or_default(),
-				host,
-				reason: reason.to_owned(),
-				count,
-			})
+			.map(
+				|(((scope, execution_generation), minute, host, reason), count)| RefusalTally {
+					scope,
+					execution_generation,
+					minute: chrono::DateTime::from_timestamp(minute * 60, 0).unwrap_or_default(),
+					host,
+					reason: reason.to_owned(),
+					count,
+				},
+			)
 			.collect();
 		let cause = match tokio::time::timeout(
 			super::SETTLE_ATTEMPT,
@@ -589,7 +593,7 @@ impl TunnelManager {
 	fn reached(&self, scope: &ScopeSettings, host: &str) -> Option<usize> {
 		let minute = chrono::Utc::now().timestamp().div_euclid(60);
 		let mut reach = self.reach.lock().unwrap();
-		let entry = reach.entry(scope.id.clone()).or_insert_with(|| Reach {
+		let entry = reach.entry(scope.id).or_insert_with(|| Reach {
 			minute,
 			hosts: Default::default(),
 			told: false,
@@ -613,32 +617,6 @@ impl TunnelManager {
 		}
 		None
 	}
-	/// Resolves a credential, reusing a resolution made in the last
-	/// `RESOLVED_FOR`. A refusal is never reused.
-	pub(super) async fn resolve(
-		&self,
-		scopes: &dyn EgressScopes,
-		token: &str,
-	) -> aidash_application::Result<ScopeSettings> {
-		if let Some((at, settings)) = self.resolved.lock().unwrap().get(token)
-			&& at.elapsed() < RESOLVED_FOR
-		{
-			return Ok(settings.clone());
-		}
-		let settings = scopes.resolve(token).await?;
-		let mut resolved = self.resolved.lock().unwrap();
-		if resolved.len() >= RESOLVED_KEPT {
-			resolved.retain(|_, (at, _)| at.elapsed() < RESOLVED_FOR);
-			if resolved.len() >= RESOLVED_KEPT {
-				resolved.clear();
-			}
-		}
-		resolved.insert(
-			token.to_owned(),
-			(tokio::time::Instant::now(), settings.clone()),
-		);
-		Ok(settings)
-	}
 	/// The check that tells a credential's waiting connections their Scratch
 	/// Space stopped. One task checks every `WAIT_RECHECK` for all of them, so
 	/// a burst of waiters costs the store one read a second (#845 decision 28),
@@ -650,11 +628,12 @@ impl TunnelManager {
 		token: &str,
 	) -> tokio::sync::watch::Receiver<Option<Stopped>> {
 		let mut watched = self.watched.lock().unwrap();
-		if let Some(receiver) = watched.get(token) {
+		let key = ((scope.id, scope.execution_generation), token.to_owned());
+		if let Some(receiver) = watched.get(&key) {
 			return receiver.clone();
 		}
 		let (sender, receiver) = tokio::sync::watch::channel(None);
-		watched.insert(token.to_owned(), receiver.clone());
+		watched.insert(key.clone(), receiver.clone());
 		let all = self.watched.clone();
 		let (scope, token) = (scope.clone(), token.to_owned());
 		tokio::spawn(async move {
@@ -668,16 +647,18 @@ impl TunnelManager {
 					// check that is about to end.
 					let mut watched = all.lock().unwrap();
 					if sender.receiver_count() <= 1 {
-						watched.remove(&token);
+						watched.remove(&key);
 						return;
 					}
 				}
-				let checked =
-					tokio::time::timeout(WAIT_RECHECK * 5, scopes.check_active(&scope, &token))
-						.await;
+				let checked = tokio::time::timeout(
+					WAIT_RECHECK * 5,
+					super::live_scope(&*scopes, &scope, &token),
+				)
+				.await;
 				if let Some(stopped) = stopped_by(checked) {
 					sender.send_replace(Some(stopped));
-					all.lock().unwrap().remove(&token);
+					all.lock().unwrap().remove(&key);
 					return;
 				}
 			}
@@ -685,7 +666,7 @@ impl TunnelManager {
 		receiver
 	}
 	/// Whether a connection of this Scratch Space waits for a limit now.
-	fn has_waiters(&self, scope: &aidash_domain::egress::ScopeId) -> bool {
+	fn has_waiters(&self, scope: &Execution) -> bool {
 		self.capacity
 			.counts
 			.lock()
@@ -807,9 +788,7 @@ impl Batch {
 			tokio::time::Instant::now(),
 		);
 		let target = self.cumulative.checked_add(amount).ok_or(
-			aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
-			),
+			aidash_application::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted),
 		)?;
 		let mut pause = DEBIT_RETRY;
 		let result = loop {
@@ -1001,6 +980,7 @@ where
 
 #[derive(Default)]
 struct TunnelReports {
+	revocation: Option<Revocation>,
 	buffers: Arc<super::buffers::BufferPool>,
 	settle_ms: Arc<AtomicU64>,
 	sent: Arc<AtomicU64>,
@@ -1107,15 +1087,15 @@ where
 		let idle = tokio::time::sleep(settings.tunnel_limits.idle_timeout);
 		tokio::pin!(idle);
 		let monitor = async {
-			let mut checks = tokio::time::interval(std::time::Duration::from_secs(5));
+			let mut checks = tokio::time::interval(std::time::Duration::from_secs(4));
 			checks.tick().await;
 			let mut failures = 0;
 			loop {
 				checks.tick().await;
 				let started = tokio::time::Instant::now();
 				let checked = tokio::time::timeout(
-					std::time::Duration::from_secs(5),
-					scopes.check_active(&settings, &credential),
+					std::time::Duration::from_secs(1),
+					super::live_scope(&*scopes, &settings, &credential),
 				)
 				.await;
 				metrics::histogram!("aidash_egress_host_connection_check_seconds")
@@ -1148,6 +1128,13 @@ where
 			}
 		};
 		tokio::pin!(monitor);
+		let revoked = async move {
+			match counts.revocation {
+				Some(mut signal) => signal.cancelled().await,
+				None => std::future::pending().await,
+			}
+		};
+		tokio::pin!(revoked);
 		let mut quiet_since = tokio::time::Instant::now();
 		let mut reclaim_check = tokio::time::interval(RECLAIM_CHECK);
 		reclaim_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1157,6 +1144,11 @@ where
 			}
 			// allow-same-task-mux: pure egress tunnel supervisor racing transfer, idle/lifetime timers, reclaim check, shutdown watch, and authority monitor; no DB tx, provider, or Runner work
 			tokio::select! {
+				biased;
+				_ = &mut revoked => break (Some(io::Error::other("egress_credential_revoked")), None),
+				_ = &mut lifetime => break (Some(io::Error::new(io::ErrorKind::TimedOut, "egress_lifetime_exceeded")), None),
+				changed = stopping.changed() => if changed.is_err() || *stopping.borrow() { break (Some(io::Error::other("egress_shutdown")), None); },
+				error = &mut monitor => break (Some(error), None),
 				result = &mut transfer => break (None, Some(result)),
 				_ = &mut idle => break (Some(io::Error::new(io::ErrorKind::TimedOut, "egress_idle_timeout")), None),
 				_ = activity_rx.changed() => {
@@ -1178,9 +1170,6 @@ where
 						break (Some(io::Error::other(RECLAIMED)), None);
 					}
 				},
-				_ = &mut lifetime => break (Some(io::Error::new(io::ErrorKind::TimedOut, "egress_lifetime_exceeded")), None),
-				changed = stopping.changed() => if changed.is_err() || *stopping.borrow() { break (Some(io::Error::other("egress_shutdown")), None); },
-				error = &mut monitor => break (Some(error), None),
 			}
 		};
 		cancel_tx.send_replace(true);
@@ -1250,7 +1239,7 @@ pub(super) async fn public_addresses(
 }
 
 struct Audit {
-	run_id: Option<uuid::Uuid>,
+	execution_generation: aidash_domain::ExecutionGeneration,
 	admission_ms: Option<u64>,
 	settle_ms: Arc<AtomicU64>,
 	id: uuid::Uuid,
@@ -1343,11 +1332,11 @@ fn is_stopping(stopping: &tokio::sync::watch::Receiver<bool>) -> bool {
 impl Audit {
 	fn record(&self) -> aidash_application::egress::ConnectionRecord {
 		aidash_application::egress::ConnectionRecord {
-			run_id: self.run_id,
+			execution_generation: self.execution_generation,
 			admission_ms: self.admission_ms,
 			settle_ms: None,
 			id: self.id,
-			scope: self.scope.clone(),
+			scope: self.scope,
 			host: self.host.clone(),
 			port: self.port,
 			sent_bytes: self.sent.load(Ordering::Relaxed),
@@ -1500,10 +1489,8 @@ fn millis(duration: std::time::Duration) -> u64 {
 	duration.as_millis().min(u64::MAX as u128) as u64
 }
 
-/// A connection that waited for a limit was admitted up to 10 s ago, so its
-/// Scratch Space is checked once more before anything leaves for the host. A
-/// Space that stopped meanwhile usually took its Pod, and so the waiting
-/// connection, with it; this catches a connection that outlived the stop.
+/// Admission, capacity waits, auditing and DNS can all outlive the lease.
+/// Recheck the original credential and generation immediately before dialing.
 async fn still_active(
 	scopes: &dyn EgressScopes,
 	scope: &ScopeSettings,
@@ -1514,7 +1501,7 @@ async fn still_active(
 	use hyper::StatusCode;
 	match tokio::time::timeout(
 		std::time::Duration::from_secs(5),
-		scopes.check_active(scope, token),
+		super::live_scope(scopes, scope, token),
 	)
 	.await
 	{
@@ -1553,7 +1540,7 @@ pub(super) async fn forward(
 	};
 	// Measure credential resolution and budget admission.
 	let admitting = std::time::Instant::now();
-	let scope = match manager.resolve(&*scopes, &token).await {
+	let scope = match scopes.resolve(&token).await {
 		Ok(scope) => scope,
 		Err(error) => {
 			let (status, code) = admission_refusal(&error, &token, &manager.failures);
@@ -1563,7 +1550,7 @@ pub(super) async fn forward(
 			return super::refuse(status, code);
 		}
 	};
-	if !settings.accepts(&scope.id.tenant) {
+	if !settings.accepts(&scope.id.workspace_id) {
 		return super::refuse(StatusCode::FORBIDDEN, "egress_wrong_ip_group");
 	}
 	if let Err(error) = scopes.admit_connection(&scope).await {
@@ -1585,7 +1572,7 @@ pub(super) async fn forward(
 	// it before then is counted per minute instead of written one row each, so
 	// no number of attempts can load the database (#845).
 	let refuse = |host: &str, status: StatusCode, code: &'static str| {
-		manager.tally(&scope.id, host, code);
+		manager.tally(&scope, host, code);
 		super::failure(status, code)
 	};
 	let Some(url) = parsed else {
@@ -1617,7 +1604,7 @@ pub(super) async fn forward(
 		&& let Some(hosts) = manager.reached(&scope, &host)
 	{
 		metrics::counter!("aidash_egress_many_hosts_total").increment(1);
-		let (scopes, id) = (scopes.clone(), scope.id.clone());
+		let (scopes, id) = (scopes.clone(), scope.id);
 		let report = manager.failures.clone();
 		let mut tasks = manager.tasks.lock().unwrap();
 		while tasks.try_join_next().is_some() {}
@@ -1629,7 +1616,7 @@ pub(super) async fn forward(
 	}
 	let mut pending = PendingTally {
 		manager: manager.clone(),
-		scope: scope.id.clone(),
+		scope: scope.clone(),
 		host: host.clone(),
 		armed: true,
 	};
@@ -1645,13 +1632,13 @@ pub(super) async fn forward(
 		Err((status, code)) => return refuse(&host, status, code),
 	};
 	let mut audit = Audit {
-		run_id: scope.run_id,
+		execution_generation: scope.execution_generation,
 		admission_ms: Some(super::millis(admitting.elapsed().saturating_sub(waited))),
 		settle_ms: Arc::new(AtomicU64::new(0)),
 		id: uuid::Uuid::new_v4(),
 		manager: manager.clone(),
 		scopes: scopes.clone(),
-		scope: scope.id.clone(),
+		scope: scope.id,
 		host: host.clone(),
 		port,
 		started: std::time::Instant::now(),
@@ -1666,11 +1653,7 @@ pub(super) async fn forward(
 	if !audit.start().await {
 		return super::refuse(StatusCode::SERVICE_UNAVAILABLE, "egress_audit_unavailable");
 	}
-	if !waited.is_zero()
-		&& let Err((status, code)) = still_active(&*scopes, &scope, &token, &host).await
-	{
-		return audit.fail(status, code);
-	}
+
 	if !connect {
 		*connection_lease.lock().unwrap() = Some(permit.clone());
 	}
@@ -1685,6 +1668,12 @@ pub(super) async fn forward(
 			return audit.fail(StatusCode::BAD_GATEWAY, "egress_dns_failed");
 		}
 	};
+	if let Err((status, code)) = still_active(&*scopes, &scope, &token, &host).await {
+		return audit.fail(status, code);
+	}
+	if permit.revocation.revoked() {
+		return audit.fail(StatusCode::FORBIDDEN, "egress_credential_revoked");
+	}
 	if connect {
 		let upstream = match connect_upstream(&addresses).await {
 			Ok(upstream) => upstream,
@@ -1786,7 +1775,7 @@ async fn connect_tunnel(
 	let buffers = manager.buffers.clone();
 	let reclaim = Some(Reclaim {
 		manager: manager.clone(),
-		scope: scope.id.clone(),
+		scope: (scope.id, scope.execution_generation),
 	});
 	let mut tasks = manager.tasks.lock().unwrap();
 	while tasks.try_join_next().is_some() {}
@@ -1801,6 +1790,7 @@ async fn connect_tunnel(
 					credential,
 					audit.host.clone(),
 					TunnelReports {
+						revocation: Some(permit.revocation.clone()),
 						buffers,
 						settle_ms: audit.settle_ms.clone(),
 						sent: sent.clone(),
@@ -1887,6 +1877,7 @@ async fn forward_http(
 				credential,
 				audit.host.clone(),
 				TunnelReports {
+					revocation: Some(permit.revocation.clone()),
 					buffers,
 					settle_ms: audit.settle_ms.clone(),
 					sent: sent.clone(),
@@ -2038,11 +2029,10 @@ mod tests {
 
 	fn test_settings() -> ScopeSettings {
 		ScopeSettings {
-			run_id: None,
+			execution_generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),
 			id: ScopeId {
-				tenant: "t".into(),
-				node: "n".into(),
-				scratch_space: uuid::Uuid::new_v4(),
+				workspace_id: uuid::Uuid::new_v4().into(),
+				run_id: uuid::Uuid::new_v4().into(),
 			},
 			allowed_hosts: AllowedHosts::default(),
 			budget: DailyBudget::default(),
@@ -2053,10 +2043,10 @@ mod tests {
 		}
 	}
 
-	// A second Tenant with one connection puts the first over its share.
+	// A second Workspace with one connection puts the first over its share.
 	fn shortage(manager: &super::TunnelManager, scope: &ScopeSettings) -> [super::TunnelPermit; 2] {
 		let mut neighbor = scope.clone();
-		neighbor.id.tenant = "neighbor".into();
+		neighbor.id.workspace_id = uuid::Uuid::new_v4().into();
 		let neighbor = manager.try_acquire(&neighbor).unwrap();
 		let extra = manager.try_acquire(scope).unwrap();
 		manager.update_pressure(Some(0.81), None);
@@ -2138,7 +2128,7 @@ mod tests {
 		assert_eq!(waiting.await.unwrap(), Some(super::FAIR_SHARE_REFUSAL));
 
 		let mut newcomer = dominant.clone();
-		newcomer.id.tenant = "new".into();
+		newcomer.id.workspace_id = uuid::Uuid::new_v4().into();
 		let (_, waited) = manager.acquire_watched(&newcomer, || None).await.unwrap();
 		assert!(waited.is_zero());
 
@@ -2165,7 +2155,7 @@ mod tests {
 			async move { manager.acquire_watched(&dominant, || None).await.unwrap() }
 		});
 		let mut newcomer = dominant.clone();
-		newcomer.id.tenant = "new".into();
+		newcomer.id.workspace_id = uuid::Uuid::new_v4().into();
 		let (_, elapsed) = manager.acquire_watched(&newcomer, || None).await.unwrap();
 		assert!(elapsed.is_zero());
 		tokio::task::yield_now().await;
@@ -2185,12 +2175,12 @@ mod tests {
 		let settings = test_settings();
 		for index in 0..60 {
 			manager.tally(
-				&settings.id,
+				&settings,
 				&format!("h{index}.example"),
 				"egress_host_forbidden",
 			);
 		}
-		manager.tally(&settings.id, "h0.example", "egress_host_forbidden");
+		manager.tally(&settings, "h0.example", "egress_host_forbidden");
 		let scopes = MemoryScopes::new("token".into(), settings);
 		manager.flush_tallies(&scopes).await;
 		let tallies = scopes.refusals();
@@ -2247,6 +2237,8 @@ mod tests {
 		tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
 		assert_eq!(memory.checks(), 1, "one check serves every waiter");
 		assert!(waiters.iter().all(|waiter| !waiter.is_finished()));
+		assert!(manager.has_waiters(&(one.id, one.execution_generation)));
+		assert!(!manager.has_waiters(&(one.id, one.execution_generation.next().unwrap())));
 		let started = tokio::time::Instant::now();
 		memory.revoke();
 		for waiter in waiters {
@@ -2258,6 +2250,40 @@ mod tests {
 		assert!(started.elapsed() <= super::WAIT_RECHECK);
 		assert_eq!(manager.capacity.counts.lock().unwrap().waiting_total, 0);
 		assert!(manager.watched.lock().unwrap().is_empty());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn takeover_cancels_waiting_connections_of_the_old_generation_before_any_poll() {
+		let old = test_settings();
+		let (_stop, receiver) = tokio::sync::watch::channel(false);
+		let manager = Arc::new(super::TunnelManager::new(receiver));
+		let held = manager.try_acquire(&old).unwrap();
+		let _pressure = shortage(&manager, &old);
+		let waiting = tokio::spawn({
+			let (old, manager) = (old.clone(), manager.clone());
+			async move { manager.acquire_watched(&old, || None).await.err() }
+		});
+		tokio::task::yield_now().await;
+		assert!(manager.has_waiters(&(old.id, old.execution_generation)));
+		let mut successor = old.clone();
+		successor.execution_generation = old.execution_generation.next().unwrap();
+		let next = manager
+			.revocations
+			.subscribe((successor.id, successor.execution_generation));
+		manager
+			.revocations
+			.revoke(old.id.workspace_id, old.id.run_id, old.execution_generation);
+		let outcome = tokio::time::timeout(std::time::Duration::from_millis(100), waiting)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(
+			outcome,
+			Some((hyper::StatusCode::FORBIDDEN, "egress_credential_revoked"))
+		);
+		assert!(held.revocation.revoked());
+		assert!(!next.revoked());
+		assert!(!manager.has_waiters(&(old.id, old.execution_generation)));
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -2319,7 +2345,7 @@ mod tests {
 			super::TunnelReports {
 				reclaim: Some(super::Reclaim {
 					manager: manager.clone(),
-					scope: settings.id.clone(),
+					scope: (settings.id, settings.execution_generation),
 				}),
 				..Default::default()
 			},
@@ -2358,93 +2384,6 @@ mod tests {
 		assert!(!finished);
 	}
 
-	/// Counts `resolve` calls and refuses once revoked.
-	struct CountedResolve(Arc<MemoryScopes>, std::sync::atomic::AtomicUsize);
-
-	#[tokio::test(start_paused = true)]
-	async fn a_resolved_credential_is_reused_for_five_seconds_and_a_refusal_never() {
-		let memory = Arc::new(MemoryScopes::new("token".into(), test_settings()));
-		let (_stop, receiver) = tokio::sync::watch::channel(false);
-		let manager = super::TunnelManager::new(receiver);
-		let counted = CountedResolve(memory.clone(), Default::default());
-		let calls = || counted.1.load(Ordering::SeqCst);
-		manager.resolve(&counted, "token").await.unwrap();
-		manager.resolve(&counted, "token").await.unwrap();
-		assert_eq!(calls(), 1);
-		assert!(manager.resolve(&counted, "wrong").await.is_err());
-		assert!(manager.resolve(&counted, "wrong").await.is_err());
-		assert_eq!(calls(), 3, "a refusal is asked again");
-		tokio::time::advance(super::RESOLVED_FOR).await;
-		memory.revoke();
-		assert!(manager.resolve(&counted, "token").await.is_err());
-	}
-
-	#[async_trait::async_trait]
-	impl EgressScopes for CountedResolve {
-		async fn resolve(&self, c: &str) -> aidash_application::Result<ScopeSettings> {
-			self.1.fetch_add(1, Ordering::SeqCst);
-			self.0.resolve(c).await
-		}
-		async fn admit_external(
-			&self,
-			c: &str,
-			s: &str,
-			m: &str,
-			p: &str,
-			d: &str,
-		) -> aidash_application::Result<aidash_application::egress::ExternalAdmission> {
-			self.0.admit_external(c, s, m, p, d).await
-		}
-		async fn admit_connection(&self, s: &ScopeSettings) -> aidash_application::Result<()> {
-			self.0.admit_connection(s).await
-		}
-		async fn check_active(
-			&self,
-			s: &ScopeSettings,
-			c: &str,
-		) -> aidash_application::Result<ScopeSettings> {
-			self.0.check_active(s, c).await
-		}
-		async fn debit(
-			&self,
-			s: &ScopeSettings,
-			d: aidash_application::egress::Direction,
-			b: u64,
-			day: chrono::NaiveDate,
-			reservation: uuid::Uuid,
-		) -> aidash_application::Result<()> {
-			self.0.debit(s, d, b, day, reservation).await
-		}
-		async fn refund(
-			&self,
-			s: &ScopeSettings,
-			d: aidash_application::egress::Direction,
-			b: u64,
-			day: chrono::NaiveDate,
-		) -> aidash_application::Result<()> {
-			self.0.refund(s, d, b, day).await
-		}
-		async fn record(
-			&self,
-			r: aidash_application::egress::ConnectionRecord,
-		) -> aidash_application::Result<()> {
-			self.0.record(r).await
-		}
-		async fn record_refusals(
-			&self,
-			tallies: Vec<aidash_application::egress::RefusalTally>,
-		) -> aidash_application::Result<()> {
-			self.0.record_refusals(tallies).await
-		}
-		async fn notify_many_hosts(
-			&self,
-			id: &aidash_domain::egress::ScopeId,
-			hosts: usize,
-		) -> aidash_application::Result<()> {
-			self.0.notify_many_hosts(id, hosts).await
-		}
-	}
-
 	struct StalledChecks(Arc<MemoryScopes>, std::sync::atomic::AtomicUsize);
 	#[async_trait::async_trait]
 	impl EgressScopes for StalledChecks {
@@ -2455,11 +2394,9 @@ mod tests {
 			&self,
 			c: &str,
 			s: &str,
-			m: &str,
-			p: &str,
-			d: &str,
+			permit: aidash_domain::external_operations::DispatchPermit,
 		) -> aidash_application::Result<aidash_application::egress::ExternalAdmission> {
-			self.0.admit_external(c, s, m, p, d).await
+			self.0.admit_external(c, s, permit).await
 		}
 		async fn admit_connection(&self, s: &ScopeSettings) -> aidash_application::Result<()> {
 			self.0.admit_connection(s).await
@@ -2480,6 +2417,16 @@ mod tests {
 			reservation: uuid::Uuid,
 		) -> aidash_application::Result<()> {
 			self.0.debit(s, d, n, day, reservation).await
+		}
+		async fn report_forwarded(
+			&self,
+			s: &ScopeSettings,
+			connection: uuid::Uuid,
+			d: aidash_application::egress::Direction,
+			bytes: u64,
+			day: chrono::NaiveDate,
+		) -> aidash_application::Result<()> {
+			self.0.report_forwarded(s, connection, d, bytes, day).await
 		}
 		async fn refund(
 			&self,
@@ -2619,11 +2566,9 @@ mod tests {
 			&self,
 			c: &str,
 			s: &str,
-			m: &str,
-			p: &str,
-			d: &str,
+			permit: aidash_domain::external_operations::DispatchPermit,
 		) -> aidash_application::Result<aidash_application::egress::ExternalAdmission> {
-			self.0.admit_external(c, s, m, p, d).await
+			self.0.admit_external(c, s, permit).await
 		}
 		async fn admit_connection(&self, s: &ScopeSettings) -> aidash_application::Result<()> {
 			self.0.admit_connection(s).await
@@ -2646,6 +2591,16 @@ mod tests {
 			reservation: uuid::Uuid,
 		) -> aidash_application::Result<()> {
 			self.0.debit(s, d, n, day, reservation).await
+		}
+		async fn report_forwarded(
+			&self,
+			s: &ScopeSettings,
+			connection: uuid::Uuid,
+			d: aidash_application::egress::Direction,
+			bytes: u64,
+			day: chrono::NaiveDate,
+		) -> aidash_application::Result<()> {
+			self.0.report_forwarded(s, connection, d, bytes, day).await
 		}
 		async fn refund(
 			&self,
@@ -2745,7 +2700,7 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn periodic_revocation_closes_idle_tunnel_and_settles_batch() {
+	async fn takeover_closes_idle_and_active_tunnels_and_settles_the_original_batch() {
 		let settings = test_settings();
 		let scopes = Arc::new(MemoryScopes::new("token".into(), settings.clone()));
 		let (mut client, gateway_client) = tokio::io::duplex(64);
@@ -2782,7 +2737,15 @@ mod tests {
 		}
 		assert_eq!(scopes.checks(), 0, "no check per read");
 		tokio::task::yield_now().await;
-		scopes.revoke();
+		let generation = scopes
+			.resolve("token")
+			.await
+			.unwrap()
+			.execution_generation
+			.next()
+			.unwrap();
+		scopes.take_over("next".into(), generation).unwrap();
+		assert!(scopes.resolve("token").await.is_err());
 		tokio::time::advance(std::time::Duration::from_secs(5)).await;
 		let (sent, _, result) = task.await.unwrap();
 		assert_eq!(sent, 6);
@@ -2845,11 +2808,10 @@ mod tests {
 	#[tokio::test]
 	async fn tunnel_counts_both_directions_and_enforces_budget() {
 		let settings = ScopeSettings {
-			run_id: None,
+			execution_generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),
 			id: ScopeId {
-				tenant: "t".into(),
-				node: "n".into(),
-				scratch_space: uuid::Uuid::new_v4(),
+				workspace_id: uuid::Uuid::new_v4().into(),
+				run_id: uuid::Uuid::new_v4().into(),
 			},
 			allowed_hosts: AllowedHosts::default(),
 			budget: DailyBudget {
@@ -3026,7 +2988,7 @@ mod tests {
 	async fn a_shared_gateway_rejects_credentials_assigned_to_a_dedicated_group() {
 		let scope = test_settings();
 		let settings = super::super::GatewaySettings {
-			tenant_groups: [(scope.id.tenant.clone(), "dedicated".into())].into(),
+			workspace_groups: [(scope.id.workspace_id, "dedicated".into())].into(),
 			group: Some("shared".into()),
 			..Default::default()
 		};
@@ -3067,16 +3029,14 @@ mod tests {
 	#[tokio::test]
 	async fn proxy_requires_scope_credential_and_rejects_private_resolution() {
 		let settings = ScopeSettings {
-			run_id: None,
+			execution_generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),
 			id: ScopeId {
-				tenant: "t".into(),
-				node: "n".into(),
-				scratch_space: uuid::Uuid::new_v4(),
+				workspace_id: uuid::Uuid::new_v4().into(),
+				run_id: uuid::Uuid::new_v4().into(),
 			},
 			allowed_hosts: AllowedHosts {
 				hosts: vec!["127.0.0.1".into()],
 				allow_all: false,
-				home_ceiling: None,
 			},
 			budget: DailyBudget::default(),
 			anomaly: AnomalyRule::default(),
@@ -3146,6 +3106,24 @@ mod tests {
 			Some("egress_destination_forbidden")
 		);
 		assert_eq!(records[0].wait_ms, Some(0));
+		let generation = records[0].execution_generation.next().unwrap();
+		scopes.take_over("successor".into(), generation).unwrap();
+		assert!(
+			request(address, "Proxy-Authorization: Bearer token\r\n")
+				.await
+				.starts_with("HTTP/1.1 407")
+		);
+		assert!(
+			request(address, "Proxy-Authorization: Bearer successor\r\n")
+				.await
+				.contains("egress_destination_forbidden")
+		);
+		assert!(
+			scopes
+				.records()
+				.iter()
+				.any(|r| r.execution_generation == generation)
+		);
 		stop.send(true).unwrap();
 		gateway.await.unwrap().unwrap();
 	}
@@ -3386,16 +3364,14 @@ mod tests {
 				.unwrap();
 		});
 		let settings = ScopeSettings {
-			run_id: None,
+			execution_generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),
 			id: ScopeId {
-				tenant: "t".into(),
-				node: "n".into(),
-				scratch_space: uuid::Uuid::new_v4(),
+				workspace_id: uuid::Uuid::new_v4().into(),
+				run_id: uuid::Uuid::new_v4().into(),
 			},
 			allowed_hosts: AllowedHosts {
 				hosts: if allow_all { vec![] } else { vec![HOST.into()] },
 				allow_all,
-				home_ceiling: None,
 			},
 			budget: DailyBudget::default(),
 			anomaly: AnomalyRule::default(),
@@ -3508,13 +3484,13 @@ mod tests {
 				let pressure = gateway_pressure.clone();
 				async move {
 					let audit = super::Audit {
-						run_id: None,
+						execution_generation: settings.execution_generation,
 						admission_ms: None,
 						settle_ms: Arc::new(super::AtomicU64::new(0)),
 						id: uuid::Uuid::new_v4(),
 						manager: manager.clone(),
 						scopes: scopes.clone(),
-						scope: settings.id.clone(),
+						scope: settings.id,
 						host: "test.invalid".into(),
 						port: 80,
 						started: std::time::Instant::now(),
@@ -3611,13 +3587,13 @@ mod tests {
 				let settings = settings.clone();
 				async move {
 					let audit = super::Audit {
-						run_id: None,
+						execution_generation: settings.execution_generation,
 						admission_ms: None,
 						settle_ms: Arc::new(super::AtomicU64::new(0)),
 						id: uuid::Uuid::new_v4(),
 						manager: manager.clone(),
 						scopes: scopes.clone(),
-						scope: settings.id.clone(),
+						scope: settings.id,
 						host: "registry.npmjs.org".into(),
 						port: 80,
 						started: std::time::Instant::now(),
@@ -3722,13 +3698,13 @@ mod tests {
 				let settings = settings.clone();
 				async move {
 					let audit = super::Audit {
-						run_id: None,
+						execution_generation: settings.execution_generation,
 						admission_ms: None,
 						settle_ms: Arc::new(super::AtomicU64::new(0)),
 						id: uuid::Uuid::new_v4(),
 						manager: manager.clone(),
 						scopes: scopes.clone(),
-						scope: settings.id.clone(),
+						scope: settings.id,
 						host: "registry.npmjs.org".into(),
 						port: 443,
 						started: std::time::Instant::now(),
@@ -3811,6 +3787,73 @@ mod tests {
 		assert!(!format!("{:?}", records[0]).contains("secret-credential"));
 	}
 
+	#[cfg(feature = "test-support")]
+	#[tokio::test]
+	async fn committed_takeover_closes_idle_connect_before_the_next_poll_and_refuses_reuse() {
+		use super::super::{GatewaySettings, TestUpstreams, serve_with_test_upstreams};
+		use std::time::Duration;
+		use tokio::{
+			net::{TcpListener, TcpStream},
+			time::timeout,
+		};
+		let old = test_settings();
+		let scopes = Arc::new(MemoryScopes::new("old".into(), old.clone()));
+		let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let settings = GatewaySettings::default();
+		let revocations = settings.revocations.clone();
+		let (stop, stopping) = tokio::sync::watch::channel(false);
+		let gateway = tokio::spawn(serve_with_test_upstreams(
+			listener,
+			scopes.clone(),
+			settings,
+			stopping,
+			TestUpstreams {
+				hosts: [("registry.npmjs.org".into(), upstream.local_addr().unwrap())].into(),
+				..Default::default()
+			},
+		));
+		let connect = || async {
+			let mut socket = TcpStream::connect(address).await.unwrap();
+			socket.write_all(b"CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\nProxy-Authorization: Bearer old\r\n\r\n").await.unwrap();
+			let mut head = Vec::new();
+			while !head.ends_with(b"\r\n\r\n") {
+				head.push(socket.read_u8().await.unwrap());
+			}
+			(socket, head)
+		};
+		let (mut client, head) = connect().await;
+		assert!(head.starts_with(b"HTTP/1.1 200"));
+		let (mut server, _) = upstream.accept().await.unwrap();
+		let checks = scopes.checks();
+		scopes
+			.take_over("new".into(), old.execution_generation.next().unwrap())
+			.unwrap();
+		revocations.revoke(old.id.workspace_id, old.id.run_id, old.execution_generation);
+		timeout(Duration::from_secs(1), async {
+			let mut buf = [0];
+			assert_eq!(client.read(&mut buf).await.unwrap(), 0);
+			assert_eq!(server.read(&mut buf).await.unwrap(), 0);
+		})
+		.await
+		.expect("the takeover signal must release both sockets before a periodic check");
+		assert_eq!(checks, scopes.checks());
+		let (_, head) = connect().await;
+		assert!(head.starts_with(b"HTTP/1.1 407"));
+		assert!(
+			timeout(Duration::from_millis(100), upstream.accept())
+				.await
+				.is_err()
+		);
+		stop.send(true).unwrap();
+		gateway.await.unwrap().unwrap();
+		let records = scopes.records();
+		assert_eq!(records.len(), 1);
+		assert_eq!(records[0].execution_generation, old.execution_generation);
+		assert_eq!(records[0].outcome, "egress_credential_revoked");
+	}
+
 	#[tokio::test]
 	async fn connect_upgrades_and_counts_tunnel_bytes() {
 		use hyper::service::service_fn;
@@ -3826,11 +3869,10 @@ mod tests {
 			socket.shutdown().await.unwrap();
 		});
 		let settings = ScopeSettings {
-			run_id: None,
+			execution_generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),
 			id: ScopeId {
-				tenant: "t".into(),
-				node: "n".into(),
-				scratch_space: uuid::Uuid::new_v4(),
+				workspace_id: uuid::Uuid::new_v4().into(),
+				run_id: uuid::Uuid::new_v4().into(),
 			},
 			allowed_hosts: AllowedHosts::default(),
 			budget: DailyBudget::default(),
@@ -3854,13 +3896,13 @@ mod tests {
 				let settings = settings.clone();
 				async move {
 					let audit = super::Audit {
-						run_id: None,
+						execution_generation: settings.execution_generation,
 						admission_ms: None,
 						settle_ms: Arc::new(super::AtomicU64::new(0)),
 						id: uuid::Uuid::new_v4(),
 						manager: manager.clone(),
 						scopes: scopes.clone(),
-						scope: settings.id.clone(),
+						scope: settings.id,
 						host: "test.invalid".into(),
 						port: 443,
 						started: std::time::Instant::now(),
@@ -3982,11 +4024,9 @@ mod tests {
 			&self,
 			c: &str,
 			s: &str,
-			m: &str,
-			p: &str,
-			d: &str,
+			permit: aidash_domain::external_operations::DispatchPermit,
 		) -> aidash_application::Result<aidash_application::egress::ExternalAdmission> {
-			self.memory.admit_external(c, s, m, p, d).await
+			self.memory.admit_external(c, s, permit).await
 		}
 		async fn admit_connection(&self, s: &ScopeSettings) -> aidash_application::Result<()> {
 			self.memory.admit_connection(s).await
@@ -4022,6 +4062,18 @@ mod tests {
 				));
 			}
 			self.memory.debit(s, d, n, day, reservation).await
+		}
+		async fn report_forwarded(
+			&self,
+			s: &ScopeSettings,
+			connection: uuid::Uuid,
+			d: aidash_application::egress::Direction,
+			bytes: u64,
+			day: chrono::NaiveDate,
+		) -> aidash_application::Result<()> {
+			self.memory
+				.report_forwarded(s, connection, d, bytes, day)
+				.await
 		}
 		async fn refund(
 			&self,
@@ -4096,13 +4148,13 @@ mod tests {
 		settings: &ScopeSettings,
 	) -> super::Audit {
 		super::Audit {
-			run_id: None,
+			execution_generation: settings.execution_generation,
 			admission_ms: None,
 			settle_ms: Arc::new(super::AtomicU64::new(0)),
 			id: uuid::Uuid::new_v4(),
 			manager: manager.clone(),
 			scopes,
-			scope: settings.id.clone(),
+			scope: settings.id,
 			host: HOST.into(),
 			port: 80,
 			started: std::time::Instant::now(),
@@ -4265,7 +4317,7 @@ mod tests {
 		let scopes = MemoryScopes::new(CREDENTIAL.into(), settings.clone());
 		let waiting = || super::PendingTally {
 			manager: manager.clone(),
-			scope: settings.id.clone(),
+			scope: settings.clone(),
 			host: HOST.into(),
 			armed: true,
 		};
@@ -4831,17 +4883,17 @@ mod tests {
 			tokio::spawn(async move { manager.acquire_watched(&settings, || None).await.is_ok() })
 		};
 		tokio::task::yield_now().await;
-		assert!(manager.has_waiters(&settings.id));
+		assert!(manager.has_waiters(&(settings.id, settings.execution_generation)));
 		let reports = super::TunnelReports {
 			reclaim: Some(super::Reclaim {
 				manager: manager.clone(),
-				scope: settings.id.clone(),
+				scope: (settings.id, settings.execution_generation),
 			}),
 			..Default::default()
 		};
 		let (received, result) = hello_through(settings.clone(), scopes, reports).await;
 		// The connection waited the whole time, so the tunnel could have made way.
-		assert!(manager.has_waiters(&settings.id));
+		assert!(manager.has_waiters(&(settings.id, settings.execution_generation)));
 		drop(held);
 		assert!(waiter.await.unwrap(), "the waiter gets the slot");
 		(received, result)
@@ -4930,11 +4982,11 @@ mod tests {
 
 	fn record(settings: &ScopeSettings) -> aidash_application::egress::ConnectionRecord {
 		aidash_application::egress::ConnectionRecord {
-			run_id: settings.run_id,
+			execution_generation: settings.execution_generation,
 			admission_ms: None,
 			settle_ms: None,
 			id: uuid::Uuid::new_v4(),
-			scope: settings.id.clone(),
+			scope: settings.id,
 			host: HOST.into(),
 			port: 443,
 			sent_bytes: 0,

@@ -2,10 +2,9 @@
 //! preview domain, exchanges a one-time ticket for a host-only cookie, adds the
 //! confinement headers every Preview response carries, and proxies a Live
 //! preview's HTTP and WebSocket traffic to its Pod (ADR 0069, ADR 0070).
-use aidash_application::preview::{AppUpstream, Authority, MAX_PAGE_BYTES, Proxy};
+use aidash_application::preview::{Authority, MAX_PAGE_BYTES, Proxy};
 use aidash_domain::preview::{COOKIE, TICKET_PATH, content_security_policy};
 use bytes::Bytes;
-use futures_util::TryStreamExt;
 use http_body_util::{
 	BodyExt, Empty, Full, LengthLimitError, Limited, StreamBody, combinators::UnsyncBoxBody,
 };
@@ -27,12 +26,12 @@ use tokio::{
 	sync::watch,
 };
 
-mod app;
 mod slots;
 use slots::{Connection, Refusal, Slots};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, BoxError>;
+const PROBE_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a client may take to send a request head, also while a kept-alive
 /// connection waits for its next request. Browsers and an edge send at once.
 const HEADER_READ: Duration = Duration::from_secs(10);
@@ -203,7 +202,7 @@ fn error_response(error: aidash_application::Error) -> Response<Body> {
 			plain(StatusCode::FORBIDDEN, "preview forbidden")
 		}
 		Error::NotFound(_) => plain(StatusCode::NOT_FOUND, "preview unavailable"),
-		Error::Conflict(message) if message == "FILE_VERSION_TOO_LARGE" => {
+		Error::Refused(message) if message == "preview_size_limit" => {
 			plain(StatusCode::PAYLOAD_TOO_LARGE, "file version too large")
 		}
 		Error::Conflict(message) if message == "PREVIEW_UNAVAILABLE" => {
@@ -307,6 +306,7 @@ fn forwarded_response_header(name: &str) -> bool {
 fn upstream_client() -> crate::Result<reqwest::Client> {
 	reqwest::Client::builder()
 		.redirect(reqwest::redirect::Policy::none())
+		.retry(reqwest::retry::never())
 		.no_proxy()
 		.connect_timeout(Duration::from_secs(30))
 		.build()
@@ -314,10 +314,13 @@ fn upstream_client() -> crate::Result<reqwest::Client> {
 }
 
 /// Proxy one HTTP request to the Live preview's Pod. The Pod is reachable only
-/// from this gateway, and the response is streamed so an app's SSE still works.
+/// from this gateway, and the response is streamed so a development server's SSE still works.
 async fn live_http(
 	client: &reqwest::Client,
-	proxy: &Proxy,
+	authority: Arc<dyn Authority>,
+	host: String,
+	cookie: String,
+	proxy: Proxy,
 	request: Request<hyper::body::Incoming>,
 ) -> Response<Body> {
 	let path = request
@@ -342,10 +345,10 @@ async fn live_http(
 		Ok(collected) => collected,
 		Err((status, reason)) => return plain(status, reason),
 	};
-	let upstream = match forwarded.body(collected).send().await {
+	let mut upstream = match forwarded.body(collected).send().await {
 		Ok(upstream) => upstream,
 		Err(error) => {
-			tracing::warn!(%error, "Live preview upstream unreachable");
+			tracing::warn!(error = %error.without_url(), "Live preview upstream unreachable");
 			return plain(StatusCode::BAD_GATEWAY, "preview unavailable");
 		}
 	};
@@ -354,10 +357,33 @@ async fn live_http(
 	};
 	let status = upstream.status();
 	let headers = upstream.headers().clone();
-	let stream = upstream
-		.bytes_stream()
-		.map_ok(Frame::data)
-		.map_err(|error| -> BoxError { std::io::Error::other(error.to_string()).into() });
+	// A long-lived SSE response has the same authority and idle limit as a
+	// WebSocket. Recheck the original target even while no bytes arrive.
+	let stream = async_stream::stream! {
+		let mut activity = false;
+		let mut next = tokio::time::Instant::now() + PROBE_INTERVAL;
+		loop {
+			if tokio::time::Instant::now() >= next {
+				if !matches!(authority.live(&host, &cookie, activity).await, Ok(Some(current)) if current == proxy) {
+					break;
+				}
+				activity = false;
+				next = tokio::time::Instant::now() + PROBE_INTERVAL;
+			}
+			match tokio::time::timeout_at(next, upstream.chunk()).await {
+				Ok(Ok(Some(chunk))) => {
+					activity |= !chunk.is_empty();
+					yield Ok::<_, BoxError>(Frame::data(chunk));
+				}
+				Ok(Ok(None)) => break,
+				Ok(Err(error)) => {
+					yield Err(error.without_url().into());
+					break;
+				}
+				Err(_) => continue,
+			}
+		}
+	};
 	let mut builder = Response::builder().status(status);
 	for (name, value) in headers.iter() {
 		if forwarded_response_header(name.as_str()) {
@@ -369,7 +395,7 @@ async fn live_http(
 		.header("x-content-type-options", "nosniff")
 		.header("referrer-policy", "no-referrer")
 		.header(header::CACHE_CONTROL, "no-store")
-		.body(StreamBody::new(stream).boxed_unsync())
+		.body(StreamBody::new(Box::pin(stream)).boxed_unsync())
 		.unwrap()
 }
 
@@ -471,6 +497,7 @@ async fn live_websocket(
 			// Probe authority once a minute. Only bytes actually carried by the
 			// tunnel refresh the idle deadline; the repository coalesces updates
 			// across every socket of this preview.
+			let proxy = proxy.clone();
 			let authority = authority.clone();
 			let host = host.to_owned();
 			let cookie = cookie.to_owned();
@@ -497,14 +524,15 @@ async fn live_websocket(
 				let transfer = tokio::io::copy_bidirectional(&mut client, &mut stream);
 				tokio::pin!(transfer);
 				loop {
-					if tokio::time::timeout(Duration::from_secs(60), &mut transfer)
+					if tokio::time::timeout(PROBE_INTERVAL, &mut transfer)
 						.await
 						.is_ok()
 					{
 						return;
 					}
 					let seen = activity.swap(false, Ordering::Relaxed);
-					if !matches!(authority.live(&host, &cookie, seen).await, Ok(Some(_))) {
+					if !matches!(authority.live(&host, &cookie, seen).await, Ok(Some(current)) if current == proxy)
+					{
 						return;
 					}
 				}
@@ -529,7 +557,15 @@ async fn live(
 	if websocket_request(&request) {
 		return live_websocket(authority, connection, host, cookie, &proxy, request).await;
 	}
-	live_http(client, &proxy, request).await
+	live_http(
+		client,
+		authority.clone(),
+		host.into(),
+		cookie.into(),
+		proxy,
+		request,
+	)
+	.await
 }
 
 /// A File preview: only GET and HEAD, only the paths its manifest names.
@@ -576,7 +612,10 @@ async fn file_view(
 					body(Bytes::from(page.bytes))
 				})
 				.unwrap();
-			if !head && let Err(error) = authority.served(&page.tenant, page.session, served).await
+			if !head
+				&& let Err(error) = authority
+					.served(page.workspace_id, page.session, served)
+					.await
 			{
 				tracing::warn!(%error, "Preview viewing session could not be recorded");
 			}
@@ -619,23 +658,8 @@ async fn respond(
 		return exchange(authority.as_ref(), &host, &query).await;
 	}
 	let Some(cookie) = cookie.as_deref().and_then(session_value) else {
-		if app::is_iframe_context(request.headers()) {
-			return app::cookie_drop_fallback(&host, &path);
-		}
 		return plain(StatusCode::FORBIDDEN, "preview forbidden");
 	};
-	if app::is_reserved_path(&path) {
-		return app::reserved_route(
-			authority.as_ref(),
-			&host,
-			cookie,
-			&method,
-			&path,
-			request.headers(),
-			|| admit(slots, connection, &host),
-		)
-		.await;
-	}
 	match authority.live(&host, cookie, true).await {
 		Ok(Some(proxy)) => {
 			if let Some(token) = &proxy.screen_token
@@ -652,61 +676,10 @@ async fn respond(
 			.await
 		}
 		Ok(None) => {
-			if app::is_write_method(&method) && !app::is_same_origin_fetch(request.headers()) {
-				return plain(StatusCode::FORBIDDEN, "preview forbidden");
-			}
-			let found = app::resolve(
-				authority.as_ref(),
-				&host,
-				cookie,
-				&method,
-				&path,
-				request.headers(),
-			)
-			.await;
-			match found {
-				Ok(Some(mut target)) => {
-					match std::mem::replace(&mut target.upstream, AppUpstream::Starting) {
-						AppUpstream::Static(asset) => {
-							if method != hyper::Method::GET && method != hyper::Method::HEAD {
-								return plain(StatusCode::METHOD_NOT_ALLOWED, "preview forbidden");
-							}
-							if let Err(refusal) = admit(slots, connection, &host) {
-								return refused(refusal);
-							}
-							app::serve_static_asset(
-								authority.as_ref(),
-								asset,
-								&method,
-								request.headers(),
-							)
-							.await
-						}
-						AppUpstream::Pod {
-							address,
-							viewer_token,
-						} => {
-							if let Err(refusal) = admit(slots, connection, &host) {
-								return refused(refusal);
-							}
-							let _lease = app::keep_pod_in_use(authority.clone(), &target);
-							app::app_http(&client, &target, (&address, &viewer_token), request)
-								.await
-						}
-						// `resolve` waited for one of the two above.
-						AppUpstream::Starting | AppUpstream::NoRoom | AppUpstream::Failed => {
-							app::waiting(app::Waiting::Starting, &method, request.headers())
-						}
-					}
-				}
-				Ok(None) => {
-					file_view(authority.as_ref(), &host, cookie, &method, &path, || {
-						admit(slots, connection, &host)
-					})
-					.await
-				}
-				Err(response) => *response,
-			}
+			file_view(authority.as_ref(), &host, cookie, &method, &path, || {
+				admit(slots, connection, &host)
+			})
+			.await
 		}
 		Err(error) => error_response(error),
 	}
@@ -804,86 +777,6 @@ async fn serve_with_slots(
 				});
 			}
 		}
-	}
-}
-
-/// The file and ticket routing without proxying, for the gateway's own tests.
-#[cfg(test)]
-async fn dispatch(
-	authority: &dyn Authority,
-	host: Option<&str>,
-	method: &hyper::Method,
-	path: &str,
-	query: &str,
-	cookie: Option<&str>,
-) -> Response<Body> {
-	let mut headers = hyper::HeaderMap::new();
-	if let Some(cookie) = cookie
-		&& let Ok(value) = header::HeaderValue::from_str(cookie)
-	{
-		headers.insert(header::COOKIE, value);
-	}
-	dispatch_with_headers(authority, host, method, path, query, &headers).await
-}
-
-/// The non-proxying gateway routing with caller-supplied headers, for unit tests.
-#[cfg(test)]
-async fn dispatch_with_headers(
-	authority: &dyn Authority,
-	host: Option<&str>,
-	method: &hyper::Method,
-	path: &str,
-	query: &str,
-	headers: &hyper::HeaderMap,
-) -> Response<Body> {
-	let Some(host) = host else {
-		return plain(StatusCode::FORBIDDEN, "preview forbidden");
-	};
-	if headers
-		.get("sec-fetch-site")
-		.and_then(|value| value.to_str().ok())
-		.is_some_and(|value| value.trim().eq_ignore_ascii_case("same-site"))
-	{
-		return plain(StatusCode::FORBIDDEN, "preview forbidden");
-	}
-	if path == TICKET_PATH {
-		if method != hyper::Method::GET {
-			return plain(StatusCode::METHOD_NOT_ALLOWED, "preview forbidden");
-		}
-		return exchange(authority, host, query).await;
-	}
-	let Some(cookie) = headers
-		.get(header::COOKIE)
-		.and_then(|value| value.to_str().ok())
-		.and_then(session_value)
-	else {
-		if app::is_iframe_context(headers) {
-			return app::cookie_drop_fallback(host, path);
-		}
-		return plain(StatusCode::FORBIDDEN, "preview forbidden");
-	};
-	if app::is_reserved_path(path) {
-		return app::reserved_route(authority, host, cookie, method, path, headers, || Ok(()))
-			.await;
-	}
-	match authority.live(host, cookie, true).await {
-		Ok(Some(_)) => plain(StatusCode::INTERNAL_SERVER_ERROR, "live proxy under test"),
-		Ok(None) => {
-			if app::is_write_method(method) && !app::is_same_origin_fetch(headers) {
-				return plain(StatusCode::FORBIDDEN, "preview forbidden");
-			}
-			match app::resolve(authority, host, cookie, method, path, headers).await {
-				Ok(Some(target)) => {
-					if let AppUpstream::Static(asset) = target.upstream {
-						return app::serve_static_asset(authority, asset, method, headers).await;
-					}
-					plain(StatusCode::INTERNAL_SERVER_ERROR, "app proxy under test")
-				}
-				Ok(None) => file_view(authority, host, cookie, method, path, || Ok(())).await,
-				Err(response) => *response,
-			}
-		}
-		Err(error) => error_response(error),
 	}
 }
 

@@ -48,9 +48,9 @@ async fn service_failure_stops_and_drains_workers() {
 	let drained = Arc::new(AtomicBool::new(false));
 	let completed = drained.clone();
 	let mut supervisor = Supervisor::new(Duration::from_secs(20));
-	let mut token = supervisor.stop_token();
+	let mut stopping = supervisor.stop_receiver();
 	supervisor.spawn_worker("test worker", async move {
-		token.stopped().await;
+		stopping.wait_for(|stopped| *stopped).await.unwrap();
 		completed.store(true, Ordering::SeqCst);
 		Ok(())
 	});
@@ -69,22 +69,22 @@ async fn service_failure_stops_and_drains_workers() {
 #[tokio::test]
 async fn a_panicking_service_is_named_when_it_stops_the_process() {
 	let mut supervisor = Supervisor::new(Duration::from_secs(20));
-	supervisor.spawn_service("capabilities.network", async { panic!("boom") });
+	supervisor.spawn_service("workspace.maintenance", async { panic!("boom") });
 
 	let message = supervisor.run(pending()).await.unwrap_err().to_string();
 
-	assert!(message.contains("capabilities.network"), "{message}");
+	assert!(message.contains("workspace.maintenance"), "{message}");
 }
 
 #[tokio::test]
 async fn requested_shutdown_wins_over_a_service_observing_the_same_signal() {
 	for _ in 0..32 {
 		let mut supervisor = Supervisor::new(Duration::from_secs(20));
-		let mut token = supervisor.stop_token();
+		let mut stopping = supervisor.stop_receiver();
 		let drained = Arc::new(AtomicBool::new(false));
 		let completed = drained.clone();
 		supervisor.spawn_worker("test worker", async move {
-			token.stopped().await;
+			stopping.wait_for(|stopped| *stopped).await.unwrap();
 			completed.store(true, Ordering::SeqCst);
 			Ok(())
 		});
@@ -107,9 +107,9 @@ async fn requested_shutdown_takes_precedence_over_a_completed_service() {
 	let drained = Arc::new(AtomicBool::new(false));
 	let completed = drained.clone();
 	let mut supervisor = Supervisor::new(Duration::from_secs(20));
-	let mut token = supervisor.stop_token();
+	let mut stopping = supervisor.stop_receiver();
 	supervisor.spawn_worker("test worker", async move {
-		token.stopped().await;
+		stopping.wait_for(|stopped| *stopped).await.unwrap();
 		completed.store(true, Ordering::SeqCst);
 		Ok(())
 	});
@@ -152,6 +152,23 @@ async fn drain_timeout_aborts_uncooperative_workers() {
 		"worker drain deadline reached"
 	);
 	assert!(released.load(Ordering::SeqCst));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_failure_during_drain_does_not_abort_another_checkpoint() {
+	let mut supervisor = Supervisor::new(Duration::from_secs(20));
+	let (complete, saved) = oneshot::channel();
+	supervisor.spawn_worker("failed slot", async {
+		Err(Error::Unavailable("checkpoint unavailable".into()))
+	});
+	supervisor.spawn_worker("healthy slot", async move {
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		complete.send(()).unwrap();
+		Ok(())
+	});
+	let error = supervisor.shutdown().await.unwrap_err();
+	assert!(error.to_string().contains("failed slot"));
+	saved.await.unwrap();
 }
 
 // Startup passes service futures through the supervisor on the caller's stack.

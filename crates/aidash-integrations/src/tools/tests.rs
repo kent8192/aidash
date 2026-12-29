@@ -1,78 +1,15 @@
 use super::*;
 use aidash_application::{
 	provider_access::KeylessAccess,
-	tenant_secrets::{CallSecret, SecretRecord},
+	workspace_secrets::{CallSecret, SecretRecord},
 };
 use aidash_domain::agent_result::OUTSIDE_BODY;
 use aidash_domain::tool::outside::{Ended, OutsideRefusal};
 use secrecy::SecretString;
 use std::sync::Arc;
-#[rstest::rstest]
-#[tokio::test]
-async fn web_fetch_retries_transient_statuses_and_reports_terminal_source_rejections() {
-	use axum::{Router, extract::Path, http::StatusCode, routing::get};
-
-	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let endpoint = format!("http://{}", listener.local_addr().unwrap());
-	let server = tokio::spawn(async move {
-		axum::serve(
-			listener,
-			Router::new().route(
-				"/{status}",
-				get(|Path(status): Path<u16>| async move {
-					(StatusCode::from_u16(status).unwrap(), "source body")
-				}),
-			),
-		)
-		.await
-		.unwrap();
-	});
-	let client = reqwest::Client::new();
-	for status in [403, 404] {
-		let url = reqwest::Url::parse(&format!("{endpoint}/{status}")).unwrap();
-		let response = client.get(url.clone()).send().await.unwrap();
-		assert_eq!(
-			web_fetch_response(response, &url).await.unwrap(),
-			OutsideRefusal::ServiceStatus {
-				status,
-				body: None,
-				change_may_have_started: false,
-			}
-			.mark(
-				Ended::Failed,
-				json!({"ok":false,"error":{"kind":"http_status","url":url.as_str(),"status":status}}),
-			)
-		);
-	}
-	for status in [408, 429, 500] {
-		let url = reqwest::Url::parse(&format!("{endpoint}/{status}")).unwrap();
-		let response = client.get(url.clone()).send().await.unwrap();
-		assert!(
-			matches!(
-				web_fetch_response(response, &url).await,
-				Err(Error::Upstream(_))
-			),
-			"HTTP {status} must remain on the worker retry path"
-		);
-	}
-	let url = reqwest::Url::parse(&format!("{endpoint}/200")).unwrap();
-	let response = client.get(url.clone()).send().await.unwrap();
-	assert_eq!(
-		web_fetch_response(response, &url).await.unwrap(),
-		json!({"text":"source body"})
-	);
-	server.abort();
-	let _ = server.await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn native_http_dns_resolution_is_bounded_by_the_tool_deadline() {
-	let deadline = tokio::time::Instant::now() + NATIVE_HTTP_TIMEOUT;
-	let stalled =
-		std::future::pending::<std::io::Result<std::vec::IntoIter<std::net::SocketAddr>>>();
-	let error = resolve_within(deadline, stalled).await.unwrap_err();
-	assert!(matches!(error, Error::Upstream(message) if message.to_string().contains("timed out")));
-	assert!(tokio::time::Instant::now() >= deadline);
+pub(super) const WORKSPACE: WorkspaceId = WorkspaceId::new(uuid::Uuid::from_u128(1));
+fn object_schema() -> String {
+	aidash_domain::agent_plugin::schema_digest(&json!({"type":"object"}))
 }
 
 mod destinations {
@@ -87,82 +24,8 @@ mod destinations {
 	};
 	use std::time::Duration;
 
-	#[rstest::rstest]
-	#[case::internal_error("unsafe", -32603, Ended::Uncertain)]
-	#[case::server_error("unsafe", -32000, Ended::Uncertain)]
-	#[case::read_only("read_only", -32603, Ended::Failed)]
-	#[case::idempotent("idempotent", -32603, Ended::Failed)]
-	#[case::invalid_params("unsafe", -32602, Ended::Failed)]
-	#[case::method_not_found("unsafe", -32601, Ended::Failed)]
-	#[case::invalid_request("unsafe", -32600, Ended::Failed)]
-	#[case::parse_error("unsafe", -32700, Ended::Failed)]
 	#[tokio::test]
-	async fn a_protocol_error_after_the_tool_ran_is_uncertain_unless_its_code_or_replay_says_otherwise(
-		#[case] replay: &str,
-		#[case] code: i32,
-		#[case] ended: Ended,
-	) {
-		use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-		// The server raises a counter, then answers the call with a JSON-RPC error.
-		let ran = Arc::new(AtomicUsize::new(0));
-		let counter = ran.clone();
-		let respond = move |Json(body): Json<Value>| {
-			let counter = counter.clone();
-			async move {
-				if body["method"] == "tools/call" {
-					counter.fetch_add(1, SeqCst);
-					return Json(
-						json!({"jsonrpc":"2.0","id":body["id"],"error":{"code":code,"message":"boom"}}),
-					)
-					.into_response();
-				}
-				echo_mcp(Json(body)).await
-			}
-		};
-		let (listener, port) = serve().await;
-		let server = tokio::spawn(async move {
-			axum::serve(listener, Router::new().route("/", post(respond)))
-				.await
-				.unwrap()
-		});
-		let base = format!("http://127.0.0.1:{port}");
-		let transport = tools(&[&base]);
-		let config = ToolConfig::Mcp {
-			endpoint: format!("{base}/"),
-			tool_name: "echo".into(),
-			replay: replay.into(),
-			idempotency_argument: (replay == "idempotent").then(|| "request_id".into()),
-			secret: None,
-			secret_owner: Default::default(),
-			scopes: None,
-		};
-		let output =
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| {
-					transport
-						.invoke(outside, &config, json!({}), "key", None)
-						.await
-				},
-			))
-			.await
-			.unwrap();
-		assert_eq!(
-			output,
-			OutsideRefusal::ProtocolError {
-				words: "boom".into()
-			}
-			.mark(
-				ended,
-				json!({"error":{"kind":"mcp_error","message":"boom"}})
-			)
-		);
-		assert_eq!(ran.load(SeqCst), 1, "the call is sent once");
-		server.abort();
-	}
-
-	#[tokio::test]
-	async fn mcp_call_http_status_obeys_replay_safety_and_retry_after() {
+	async fn mcp_read_http_status_obeys_retry_after_and_requires_a_complete_response() {
 		use axum::extract::Path;
 		async fn respond(Path(status): Path<u16>, Json(body): Json<Value>) -> Response {
 			if body["method"] == "tools/call" {
@@ -219,21 +82,8 @@ mod destinations {
 		});
 		let base = format!("http://127.0.0.1:{port}");
 		let transport = tools(&[&base]);
-		for (status, replay, retry) in [
-			(422, "unsafe", false),
-			(429, "unsafe", true),
-			(503, "idempotent", true),
-			(503, "unsafe", false),
-		] {
-			let config = ToolConfig::Mcp {
-				endpoint: format!("{base}/{status}"),
-				tool_name: "echo".into(),
-				replay: replay.into(),
-				idempotency_argument: (replay == "idempotent").then(|| "request_id".into()),
-				secret: None,
-				secret_owner: Default::default(),
-				scopes: None,
-			};
+		for (status, retry) in [(422, false), (429, true), (408, false), (503, false)] {
+			let config = mcp(format!("{base}/{status}"));
 			let result = aidash_application::OutsideTx::with_owner(
 				aidash_application::OutsideTx::with_root(
 					|_| {},
@@ -248,13 +98,13 @@ mod destinations {
 			if retry {
 				assert!(
 					matches!(result, Err(Error::ToolNotDelivered { retry_after: Some(delay), .. }) if delay == Duration::from_secs(60)),
-					"{status} {replay}"
+					"{status}"
 				);
 			} else {
 				let output = result.unwrap();
 				assert_eq!(output["error"]["status"], status);
 				assert_eq!(output["error"]["body"], "fixture failure");
-				if status == 503 {
+				if matches!(status, 408 | 503) {
 					assert!(
 						output["error"]["message"]
 							.as_str()
@@ -414,7 +264,7 @@ mod destinations {
 	}
 
 	#[tokio::test]
-	async fn retryable_http_responses_and_connection_refusal_are_not_delivered() {
+	async fn http_reads_distinguish_timeout_from_rate_limit_and_connection_refusal() {
 		let (listener, port) = serve().await;
 		let server = tokio::spawn(async move {
 			axum::serve(
@@ -445,11 +295,8 @@ mod destinations {
 		let base = format!("http://127.0.0.1:{port}");
 		let transport = tools(&[&base]);
 		let rate = ToolConfig::Http {
-			oauth_connection: None,
 			endpoint: format!("{base}/rate"),
-			replay: "unsafe".into(),
-			secret: None,
-			secret_owner: Default::default(),
+			replay: aidash_domain::tool::Replay::ReadOnly,
 		};
 		let error =
 			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
@@ -465,42 +312,23 @@ mod destinations {
 		assert!(
 			matches!(error, Error::ToolNotDelivered { retry_after: Some(delay), .. } if delay == Duration::from_secs(u64::MAX))
 		);
-		let timeout = ToolConfig::Http {
-			oauth_connection: None,
-			endpoint: format!("{base}/timeout"),
-			replay: "unsafe".into(),
-			secret: None,
-			secret_owner: Default::default(),
-		};
-		assert!(matches!(
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| transport
-					.invoke(outside, &timeout, json!({}), "key", None)
+		for path in ["timeout", "unavailable"] {
+			let config = http(format!("{base}/{path}"));
+			let receipt = aidash_application::OutsideTx::test_root(async |outside| {
+				transport
+					.invoke(outside, &config, json!({}), "key", None)
 					.await
-			))
-			.await,
-			Err(Error::ToolNotDelivered { .. })
-		));
-		let idempotent = ToolConfig::Http {
-			oauth_connection: None,
-			endpoint: format!("{base}/unavailable"),
-			replay: "idempotent".into(),
-			secret: None,
-			secret_owner: Default::default(),
-		};
-		let error =
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| {
-					transport
-						.invoke(outside, &idempotent, json!({}), "key", None)
-						.await
-				},
-			))
+			})
 			.await
-			.unwrap_err();
-		assert!(matches!(error, Error::ToolNotDelivered { .. }));
+			.unwrap();
+			assert_eq!(receipt["status"], "uncertain");
+			assert!(
+				receipt["error"]["message"]
+					.as_str()
+					.unwrap()
+					.contains("may have started")
+			);
+		}
 		server.abort();
 		let _ = server.await;
 		let error =
@@ -539,50 +367,6 @@ mod destinations {
 			.unwrap();
 		assert_eq!(result["error"]["kind"], "outbound_policy");
 		never_accepts(&listener).await;
-	}
-
-	#[tokio::test]
-	async fn unsafe_http_server_failure_warns_that_change_may_have_started() {
-		let (listener, port) = serve().await;
-		let server = tokio::spawn(async move {
-			axum::serve(
-				listener,
-				Router::new().route(
-					"/",
-					post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "failure") }),
-				),
-			)
-			.await
-			.unwrap()
-		});
-		let endpoint = format!("http://127.0.0.1:{port}");
-		let config = ToolConfig::Http {
-			oauth_connection: None,
-			endpoint: endpoint.clone(),
-			replay: "unsafe".into(),
-			secret: None,
-			secret_owner: Default::default(),
-		};
-		let result =
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| {
-					tools(&[&endpoint])
-						.invoke(outside, &config, json!({}), "key", None)
-						.await
-				},
-			))
-			.await
-			.unwrap();
-		assert_eq!(result["error"]["status"], 500);
-		assert_eq!(result["error"]["kind"], "http_status");
-		assert!(
-			result["error"]["message"]
-				.as_str()
-				.unwrap()
-				.contains("may have started")
-		);
-		server.abort();
 	}
 
 	#[tokio::test]
@@ -746,6 +530,7 @@ mod destinations {
 
 	fn tools(permitted: &[&str]) -> HttpTools {
 		HttpTools::new(
+			WORKSPACE,
 			KeylessAccess::permitting(PermittedOrigins::parse(permitted).unwrap()),
 			ToolClients::new().unwrap(),
 		)
@@ -753,23 +538,18 @@ mod destinations {
 
 	fn http(endpoint: String) -> ToolConfig {
 		ToolConfig::Http {
-			oauth_connection: None,
 			endpoint,
-			replay: "read_only".into(),
-			secret: None,
-			secret_owner: Default::default(),
+			replay: aidash_domain::tool::Replay::ReadOnly,
 		}
 	}
 
 	fn mcp(endpoint: String) -> ToolConfig {
 		ToolConfig::Mcp {
+			schema_digest: object_schema(),
 			endpoint,
 			tool_name: "echo".into(),
-			replay: "read_only".into(),
-			secret: None,
+			replay: aidash_domain::tool::Replay::ReadOnly,
 			idempotency_argument: None,
-			scopes: None,
-			secret_owner: Default::default(),
 		}
 	}
 
@@ -783,6 +563,9 @@ mod destinations {
 				"capabilities": {"tools": {}},
 				"serverInfo": {"name": "fixture", "version": "1.0.0"}
 			}),
+			Some("tools/list") => {
+				json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}]})
+			}
 			Some("tools/call") => json!({
 				"content": [{"type": "text", "text": body["params"]["arguments"].to_string()}],
 				"isError": false
@@ -879,6 +662,7 @@ mod destinations {
 			.build()
 			.unwrap();
 		let tools = HttpTools::new(
+			WORKSPACE,
 			KeylessAccess::default(),
 			ToolClients {
 				mcp_permitted: permitted.clone(),
@@ -910,7 +694,7 @@ mod destinations {
 			KeylessAccess::default(),
 			tools.clients.clone(),
 		)
-		.scoped("fixture");
+		.scoped(WORKSPACE);
 		let listed =
 			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 				|_| {},
@@ -940,7 +724,7 @@ mod destinations {
 			matches!(
 				listed,
 				Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::PolicyDenied
+					aidash_domain::ForbiddenReason::NotGranted
 				))
 			),
 			"{listed:?}"
@@ -1119,15 +903,54 @@ async fn authorization_echo() -> (String, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test]
-async fn an_http_tool_sends_its_tenant_secret_as_the_bearer_credential_and_nothing_otherwise() {
+async fn a_change_cannot_use_the_unjournaled_read_transport() {
+	use aidash_domain::tool::Replay;
 	let (endpoint, server) = authorization_echo().await;
-	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+	let tools = HttpTools::new(
+		WORKSPACE,
+		permitting([endpoint.as_str()]),
+		ToolClients::new().unwrap(),
+	);
+	for replay in [Replay::Unsafe, Replay::Idempotent] {
+		for config in [
+			ToolConfig::Http {
+				endpoint: endpoint.clone(),
+				replay,
+			},
+			ToolConfig::Mcp {
+				endpoint: endpoint.clone(),
+				replay,
+				tool_name: "send".into(),
+				schema_digest: object_schema(),
+				idempotency_argument: Some("idempotency".into()),
+			},
+		] {
+			let result = aidash_application::OutsideTx::test_root(async |outside| {
+				tools.invoke(outside, &config, json!({}), "key", None).await
+			})
+			.await;
+			assert!(matches!(
+				result,
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted
+				))
+			));
+		}
+	}
+	server.abort();
+}
+
+#[tokio::test]
+async fn an_http_tool_sends_its_workspace_secret_as_the_bearer_credential_and_nothing_otherwise() {
+	let (endpoint, server) = authorization_echo().await;
+	let tools = HttpTools::new(
+		WORKSPACE,
+		permitting([endpoint.as_str()]),
+		ToolClients::new().unwrap(),
+	);
 	let config = ToolConfig::Http {
-		oauth_connection: None,
 		endpoint,
-		replay: "idempotent".into(),
-		secret: Some("search".into()),
-		secret_owner: Default::default(),
+		replay: aidash_domain::tool::Replay::ReadOnly,
 	};
 	let secret = CallSecret::Value {
 		record: SecretRecord {
@@ -1135,8 +958,8 @@ async fn an_http_tool_sends_its_tenant_secret_as_the_bearer_credential_and_nothi
 			version: "1".into(),
 			host: "127.0.0.1".into(),
 		},
-		value: SecretString::from("tenant-secret-value".to_owned()),
-		attach: aidash_capability::tenant_secret::Attach::Bearer,
+		value: SecretString::from("workspace-secret-value".to_owned()),
+		attach: aidash_capability::workspace_secret::Attach::Bearer,
 	};
 	let with = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 		|_| {},
@@ -1150,7 +973,7 @@ async fn an_http_tool_sends_its_tenant_secret_as_the_bearer_credential_and_nothi
 	.unwrap();
 	assert_eq!(
 		with[OUTSIDE_BODY]["authorization"],
-		"Bearer tenant-secret-value"
+		"Bearer workspace-secret-value"
 	);
 	let without =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
@@ -1170,13 +993,14 @@ async fn an_http_tool_sends_its_tenant_secret_as_the_bearer_credential_and_nothi
 #[tokio::test]
 async fn an_http_tool_names_aidash_as_its_user_agent() {
 	let (endpoint, server) = authorization_echo().await;
-	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+	let tools = HttpTools::new(
+		WORKSPACE,
+		permitting([endpoint.as_str()]),
+		ToolClients::new().unwrap(),
+	);
 	let config = ToolConfig::Http {
-		oauth_connection: None,
 		endpoint,
-		replay: "idempotent".into(),
-		secret: None,
-		secret_owner: Default::default(),
+		replay: aidash_domain::tool::Replay::ReadOnly,
 	};
 	let result =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
@@ -1190,8 +1014,13 @@ async fn an_http_tool_names_aidash_as_its_user_agent() {
 	let _ = server.await;
 }
 
+#[rstest::rstest]
+#[case::bearer(false)]
+#[case::header(true)]
 #[tokio::test]
-async fn an_mcp_tool_authenticates_its_handshake_and_call_with_the_tenant_secret() {
+async fn an_mcp_tool_authenticates_its_handshake_and_call_with_the_workspace_secret(
+	#[case] raw: bool,
+) {
 	use axum::{
 		Json, Router,
 		http::{HeaderMap, StatusCode},
@@ -1203,14 +1032,20 @@ async fn an_mcp_tool_authenticates_its_handshake_and_call_with_the_tenant_secret
 	let (endpoint, server) = serve(Router::new().route("/mcp", post(move |headers: HeaderMap, Json(message): Json<Value>| {
 		let calls = observed.clone();
 		async move {
-			assert_eq!(headers["authorization"], "Bearer tenant-mcp-canary-296");
+			if raw {
+                assert_eq!(headers["x-api-key"],"workspace-mcp-canary-296");
+                assert!(!headers.contains_key("authorization"));
+            } else {
+                assert_eq!(headers["authorization"], "Bearer workspace-mcp-canary-296");
+            }
 			assert_eq!(headers["user-agent"], crate::USER_AGENT);
 			let result = match message["method"].as_str().unwrap() {
 				"initialize" => json!({"protocolVersion":message["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}),
+                "tools/list" => json!({"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}),
 				"tools/call" => {
 					assert_eq!(message["params"]["name"], "lookup");
 					assert_eq!(message["params"]["arguments"]["request_id"], "call-key");
-					assert!(!message.to_string().contains("tenant-mcp-canary-296"));
+					assert!(!message.to_string().contains("workspace-mcp-canary-296"));
 					calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 					json!({"content":[{"type":"text","text":"authenticated result"}]})
 				},
@@ -1219,16 +1054,24 @@ async fn an_mcp_tool_authenticates_its_handshake_and_call_with_the_tenant_secret
 			Json(json!({"jsonrpc":"2.0","id":message["id"],"result":result})).into_response()
 		}
 	}))).await;
-	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+	let tools = HttpTools::new(
+		WORKSPACE,
+		permitting([endpoint.as_str()]),
+		ToolClients::new().unwrap(),
+	);
 	let config = ToolConfig::Mcp {
+		schema_digest: object_schema(),
 		endpoint,
 		tool_name: "lookup".into(),
-		secret: Some("mcp-key".into()),
-		replay: "idempotent".into(),
+		replay: aidash_domain::tool::Replay::ReadOnly,
 		idempotency_argument: Some("request_id".into()),
-		scopes: None,
-		secret_owner: Default::default(),
 	};
+	let mut secret = value_secret("workspace-mcp-canary-296");
+	if raw && let CallSecret::Value { attach, .. } = &mut secret {
+		*attach = aidash_capability::workspace_secret::Attach::Header {
+			name: "x-api-key".into(),
+		};
+	}
 	let result =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
@@ -1239,7 +1082,7 @@ async fn an_mcp_tool_authenticates_its_handshake_and_call_with_the_tenant_secret
 						&config,
 						json!({"query":"fixture"}),
 						"call-key",
-						Some(&value_secret("tenant-mcp-canary-296")),
+						Some(&secret),
 					)
 					.await
 			},
@@ -1301,7 +1144,7 @@ fn permitting<'a>(
 	)
 }
 
-/// A self-hosted Tenant Secret read for one call.
+/// A self-hosted Workspace Secret read for one call.
 fn value_secret(value: &str) -> CallSecret {
 	CallSecret::Value {
 		record: SecretRecord {
@@ -1310,7 +1153,7 @@ fn value_secret(value: &str) -> CallSecret {
 			host: "127.0.0.1".into(),
 		},
 		value: SecretString::from(value.to_owned()),
-		attach: aidash_capability::tenant_secret::Attach::Bearer,
+		attach: aidash_capability::workspace_secret::Attach::Bearer,
 	}
 }
 
@@ -1401,7 +1244,7 @@ async fn an_mcp_servers_read_only_hint_is_read_from_its_tool_list() {
 	let _ = server.await;
 }
 
-/// The endpoint is the Tenant's choice and nothing approves it first, so an
+/// The endpoint is the Workspace's choice and nothing approves it first, so an
 /// address outside the Deployment's permitted origins never receives a request.
 #[tokio::test]
 async fn an_mcp_endpoint_outside_the_permitted_origins_is_never_contacted() {
@@ -1421,7 +1264,7 @@ async fn an_mcp_endpoint_outside_the_permitted_origins_is_never_contacted() {
 			matches!(
 				mcp_read_only_hint(&clients, &origins, &endpoint, "lookup").await,
 				Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::PolicyDenied
+					aidash_domain::ForbiddenReason::NotGranted
 				))
 			),
 			"{endpoint}: a non-public address literal is forbidden"
@@ -1433,7 +1276,7 @@ async fn an_mcp_endpoint_outside_the_permitted_origins_is_never_contacted() {
 		matches!(
 			mcp_read_only_hint(&clients, &permitting([]), &name, "lookup").await,
 			Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied
+				aidash_domain::ForbiddenReason::NotGranted
 			))
 		),
 		"a name resolving to loopback is refused"
@@ -1501,18 +1344,18 @@ async fn an_unpermitted_plaintext_mcp_hint_is_refused_before_discovery() {
 		matches!(
 			result,
 			Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied
+				aidash_domain::ForbiddenReason::NotGranted
 			))
 		),
 		"{result:?}"
 	);
 }
 
-/// Brokered Tenant Secret transports never read a value: they send the call to
+/// Brokered Workspace Secret transports never read a value: they send the call to
 /// the broker with `x-aidash-secret-call`, and map broker-owned failures.
 mod brokered {
 	use super::*;
-	use aidash_application::tenant_secrets::{
+	use aidash_application::workspace_secrets::{
 		CallSecret, SecretRecord, SecretRoute, SecretRouteSource,
 	};
 	use axum::{
@@ -1536,9 +1379,13 @@ mod brokered {
 	}
 	#[async_trait]
 	impl SecretRouteSource for FixedRoute {
+		fn workspace_id(&self) -> aidash_domain::WorkspaceId {
+			WORKSPACE
+		}
 		async fn route(&self) -> aidash_application::Result<SecretRoute> {
 			self.calls.fetch_add(1, Ordering::Relaxed);
 			Ok(SecretRoute {
+				workspace_id: WORKSPACE,
 				base: reqwest::Url::parse(&self.base).unwrap(),
 				token: SecretString::from(self.token.to_owned()),
 			})
@@ -1557,7 +1404,7 @@ mod brokered {
 				record: SecretRecord {
 					id: uuid::Uuid::now_v7(),
 					version: "7".into(),
-					host: "api.example.test".into(),
+					host: "127.0.0.1".into(),
 				},
 				source: Arc::new(source),
 				rest: rest.into(),
@@ -1611,13 +1458,14 @@ mod brokered {
 	async fn an_http_tool_forwards_the_same_call_to_the_broker_without_a_bearer_value() {
 		let (base, server) = echo_broker(StatusCode::OK, None).await;
 		let endpoint = "http://127.0.0.1:9/api/v1/echo".to_owned();
-		let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+		let tools = HttpTools::new(
+			WORKSPACE,
+			permitting([endpoint.as_str()]),
+			ToolClients::new().unwrap(),
+		);
 		let config = ToolConfig::Http {
-			oauth_connection: None,
 			endpoint: endpoint.clone(),
-			replay: "idempotent".into(),
-			secret: Some("search".into()),
-			secret_owner: Default::default(),
+			replay: aidash_domain::tool::Replay::ReadOnly,
 		};
 		let (secret, calls) = brokered(&format!("{base}/v1/forward"), "echo");
 		let result =
@@ -1662,14 +1510,14 @@ mod brokered {
 			} else {
 				format!("{base}/echo")
 			};
-			let tools =
-				HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+			let tools = HttpTools::new(
+				WORKSPACE,
+				permitting([endpoint.as_str()]),
+				ToolClients::new().unwrap(),
+			);
 			let config = ToolConfig::Http {
-				oauth_connection: None,
 				endpoint,
-				replay: "idempotent".into(),
-				secret: None,
-				secret_owner: Default::default(),
+				replay: aidash_domain::tool::Replay::ReadOnly,
 			};
 			let secret = brokered(&format!("{base}/v1/forward"), "echo").0;
 			let result = aidash_application::OutsideTx::with_owner(
@@ -1710,14 +1558,14 @@ mod brokered {
 		] {
 			let (base, server) = echo_broker(status, Some(code)).await;
 			let endpoint = "http://127.0.0.1:9/api/echo".to_owned();
-			let tools =
-				HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+			let tools = HttpTools::new(
+				WORKSPACE,
+				permitting([endpoint.as_str()]),
+				ToolClients::new().unwrap(),
+			);
 			let config = ToolConfig::Http {
-				oauth_connection: None,
 				endpoint,
-				replay: "idempotent".into(),
-				secret: Some("search".into()),
-				secret_owner: Default::default(),
+				replay: aidash_domain::tool::Replay::ReadOnly,
 			};
 			let (secret, _) = brokered(&format!("{base}/v1/forward"), "echo");
 			let result = aidash_application::OutsideTx::with_owner(
@@ -1773,13 +1621,14 @@ mod brokered {
 		let base = format!("http://{}/v1/forward", listener.local_addr().unwrap());
 		drop(listener);
 		let endpoint = "http://127.0.0.1:9/api/echo".to_owned();
-		let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+		let tools = HttpTools::new(
+			WORKSPACE,
+			permitting([endpoint.as_str()]),
+			ToolClients::new().unwrap(),
+		);
 		let config = ToolConfig::Http {
-			oauth_connection: None,
 			endpoint,
-			replay: "idempotent".into(),
-			secret: Some("search".into()),
-			secret_owner: Default::default(),
+			replay: aidash_domain::tool::Replay::ReadOnly,
 		};
 		let (secret, _) = brokered(&base, "echo");
 		let result =
@@ -1832,6 +1681,7 @@ mod brokered {
 							.insert("mcp-session-id", "session-1".parse().unwrap());
 						response
 					}
+                    "tools/list" => Json(json!({"jsonrpc":"2.0","id":message["id"],"result":{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}})).into_response(),
 					"tools/call" => {
 						assert_eq!(
 							headers
@@ -1870,15 +1720,17 @@ mod brokered {
 		);
 		let (base, server) = serve(router).await;
 		let endpoint = "http://127.0.0.1:9/api/mcp".to_owned();
-		let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+		let tools = HttpTools::new(
+			WORKSPACE,
+			permitting([endpoint.as_str()]),
+			ToolClients::new().unwrap(),
+		);
 		let config = ToolConfig::Mcp {
+			schema_digest: object_schema(),
 			endpoint,
 			tool_name: "lookup".into(),
-			secret: Some("mcp-key".into()),
-			replay: "idempotent".into(),
+			replay: aidash_domain::tool::Replay::ReadOnly,
 			idempotency_argument: None,
-			scopes: None,
-			secret_owner: Default::default(),
 		};
 		let (secret, _) = brokered(&format!("{base}/v1/forward"), "mcp");
 		let result =
@@ -1910,15 +1762,17 @@ mod brokered {
 		let (base, server) =
 			echo_broker(StatusCode::SERVICE_UNAVAILABLE, Some("broker_unavailable")).await;
 		let endpoint = "http://127.0.0.1:9/api/mcp".to_owned();
-		let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
+		let tools = HttpTools::new(
+			WORKSPACE,
+			permitting([endpoint.as_str()]),
+			ToolClients::new().unwrap(),
+		);
 		let config = ToolConfig::Mcp {
+			schema_digest: object_schema(),
 			endpoint,
 			tool_name: "lookup".into(),
-			secret: Some("mcp-key".into()),
-			replay: "idempotent".into(),
+			replay: aidash_domain::tool::Replay::ReadOnly,
 			idempotency_argument: None,
-			scopes: None,
-			secret_owner: Default::default(),
 		};
 		let (secret, _) = brokered(&format!("{base}/v1/forward"), "mcp");
 		let result =
@@ -1952,6 +1806,7 @@ mod brokered {
 			calls: calls.clone(),
 		});
 		let first = SecretRoute {
+			workspace_id: WORKSPACE,
 			base: reqwest::Url::parse("http://127.0.0.1:9/v1/forward").unwrap(),
 			token: SecretString::from("first-token".to_owned()),
 		};

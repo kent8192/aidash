@@ -905,6 +905,8 @@ pub(super) fn encode(
 
 #[cfg(test)]
 mod tests {
+	const WORKSPACE: aidash_domain::WorkspaceId =
+		aidash_domain::WorkspaceId::new(uuid::Uuid::from_u128(1));
 	use super::super::CacheSaltKey;
 	use super::*;
 	use aidash_domain::projection::CacheScope;
@@ -912,9 +914,13 @@ mod tests {
 	use serde_json::json;
 	use uuid::Uuid;
 
-	fn probe(tenant: &str, version: u32, old: Option<Snapshot>) -> CacheProbe {
+	fn probe(
+		workspace_id: aidash_domain::WorkspaceId,
+		version: u32,
+		old: Option<Snapshot>,
+	) -> CacheProbe {
 		let scope = CacheScope {
-			tenant: tenant.to_owned(),
+			workspace_id,
 			key_version: version,
 		};
 		CacheProbe::new(
@@ -968,7 +974,7 @@ mod tests {
 			"private-history",
 			"key-one",
 			"key-two",
-			"tenant-a",
+			&WORKSPACE.get().to_string(),
 		] {
 			assert!(!serialized.contains(text));
 		}
@@ -992,9 +998,9 @@ mod tests {
 			"model":"fixture", "tools":[{"name":"read"}],
 			array: [{"role": role, "content":"secret-instructions"},{"role":"user","content":"private-history"}]
 		});
-		let original = observe(&probe("tenant-a", 1, None), &request, &body);
+		let original = observe(&probe(WORKSPACE, 1, None), &request, &body);
 		assert_eq!(original.evidence.cause, Cause::Initial);
-		let next = || probe("tenant-a", 1, Some(original.snapshot.clone()));
+		let next = || probe(WORKSPACE, 1, Some(original.snapshot.clone()));
 		body[array]
 			.as_array_mut()
 			.unwrap()
@@ -1011,12 +1017,16 @@ mod tests {
 		assert_eq!(append.evidence.reused_tokens, None);
 		assert_ne!(
 			append.snapshot.instructions,
-			observe(&probe("tenant-b", 1, None), &request, &body)
-				.snapshot
-				.instructions
+			observe(
+				&probe(uuid::Uuid::from_u128(2).into(), 1, None),
+				&request,
+				&body
+			)
+			.snapshot
+			.instructions
 		);
 		let rotated = observe(
-			&probe("tenant-a", 2, Some(original.snapshot.clone())),
+			&probe(WORKSPACE, 2, Some(original.snapshot.clone())),
 			&request,
 			&body,
 		);
@@ -1082,7 +1092,7 @@ mod tests {
 		};
 		let summary = |through| HistoryWindow::ContinuedSummary { through };
 		let encode = |window, compactions, previous, initial, text| {
-			let mut p = probe("tenant-a", 1, previous);
+			let mut p = probe(WORKSPACE, 1, previous);
 			p.window = Some(window);
 			p.compactions = compactions;
 			let body = json!({array:[{"role":role,"content":"secret-instructions"},
@@ -1198,7 +1208,7 @@ mod tests {
 			})
 		};
 		let first_req = make_request(185, "Summary through 185.");
-		let mut first_probe = probe("tenant-a", 1, None);
+		let mut first_probe = probe(WORKSPACE, 1, None);
 		first_probe.strict = true;
 		let first = observe(
 			&first_probe,
@@ -1208,7 +1218,7 @@ mod tests {
 		assert_eq!(first.evidence.cause, Cause::Initial);
 
 		let second_req = make_request(186, "Summary through 186.");
-		let mut preserved_probe = probe("tenant-a", 1, Some(first.snapshot.clone()));
+		let mut preserved_probe = probe(WORKSPACE, 1, Some(first.snapshot.clone()));
 		preserved_probe.strict = true;
 		let preserved = observe(
 			&preserved_probe,
@@ -1223,7 +1233,7 @@ mod tests {
 			preserved.evidence.required_bytes
 		);
 
-		let mut offloaded_probe = probe("tenant-a", 1, Some(first.snapshot.clone()));
+		let mut offloaded_probe = probe(WORKSPACE, 1, Some(first.snapshot.clone()));
 		let offloaded = observe(
 			&offloaded_probe,
 			&second_req,
@@ -1233,7 +1243,7 @@ mod tests {
 		assert_eq!(offloaded.evidence.divergence, Some(Section::History));
 		assert_eq!(offloaded.evidence.cause, Cause::UnexpectedHistory);
 
-		offloaded_probe = probe("tenant-a", 1, Some(first.snapshot));
+		offloaded_probe = probe(WORKSPACE, 1, Some(first.snapshot));
 		offloaded_probe.strict = true;
 		let changed = body("aidash.context.offloaded-result/1", "Summary through 186.");
 		let result = encode_fixture(&offloaded_probe, &second_req, &changed);
@@ -1272,7 +1282,7 @@ mod tests {
 			array:[{"role":role,"content":request.instructions},{"role":"user","content":"task"}]
 		});
 		let configured = |snapshot| {
-			let mut probe = probe("tenant-a", 1, snapshot);
+			let mut probe = probe(WORKSPACE, 1, snapshot);
 			probe.fixed_instruction_bytes = "contract".len();
 			probe.index = "index A".into();
 			probe.skills = vec!["skill A".into()];
@@ -1370,7 +1380,7 @@ mod tests {
 		);
 		messages.push(json!({"role":"user","content":"clock 0, budget 1"}));
 		let mut body = json!({"messages":messages});
-		let first = observe(&probe("tenant-a", 1, None), &request, &body);
+		let first = observe(&probe(WORKSPACE, 1, None), &request, &body);
 		// Every original visible item contributes once, including when
 		// the new item crosses the prior seal boundary.
 		let visible_bytes: u64 = body["messages"].as_array().unwrap()[1..=size]
@@ -1380,7 +1390,7 @@ mod tests {
 		assert_eq!(first.snapshot.history.bytes, visible_bytes);
 		body["messages"][size + 1]["content"] = json!("clock 9, budget 0");
 		let next = observe(
-			&probe("tenant-a", 1, Some(first.snapshot.clone())),
+			&probe(WORKSPACE, 1, Some(first.snapshot.clone())),
 			&request,
 			&body,
 		);
@@ -1400,7 +1410,7 @@ mod tests {
 			.unwrap()
 			.insert(size + 1, new_item);
 		SERIALIZED_ITEMS.set(0);
-		let appended = observe(&probe("tenant-a", 1, Some(next.snapshot)), &request, &body);
+		let appended = observe(&probe(WORKSPACE, 1, Some(next.snapshot)), &request, &body);
 		assert_eq!(SERIALIZED_ITEMS.get(), size + 3);
 		assert_eq!(appended.snapshot.history.bytes, visible_bytes + new_bytes);
 		assert_eq!(appended.evidence.cause, Cause::NewInput);
@@ -1442,8 +1452,8 @@ mod tests {
 		};
 		// A predecessor collected a full tools witness without a Journal
 		// boundary. An observation-only upgrade cannot rewrite that digest.
-		let prior = observe(&probe("tenant-a", 1, None), &request, &body(&request));
-		let mut first = probe("tenant-a", 1, Some(prior.snapshot));
+		let prior = observe(&probe(WORKSPACE, 1, None), &request, &body(&request));
+		let mut first = probe(WORKSPACE, 1, Some(prior.snapshot));
 		first.journal_tools = Some(0);
 		let resumed = observe(&first, &request, &body(&request));
 		assert_eq!(resumed.evidence.cause, Cause::NewInput);
@@ -1453,7 +1463,7 @@ mod tests {
 			.tools
 			.extend([tool("journal_read"), tool("journal_search")]);
 		let replay = |old: &Snapshot, request: &ModelRequest, compactions: u64| {
-			let mut next = probe("tenant-a", 1, Some(old.clone()));
+			let mut next = probe(WORKSPACE, 1, Some(old.clone()));
 			next.compactions = compactions;
 			next.journal_tools = Some(2);
 			observe(&next, request, &body(request))
@@ -1490,13 +1500,13 @@ mod tests {
 		};
 		let mut body = json!({"messages":[{"role":"system","content":"system"},
 			{"role":"user","content":[{"type":"text","text":"private-history","cache_control":{"type":"ephemeral"}}]}]});
-		let first = observe(&probe("tenant-a", 1, None), &request, &body);
+		let first = observe(&probe(WORKSPACE, 1, None), &request, &body);
 		body["messages"][1]["content"] = json!("private-history");
 		body["messages"]
 			.as_array_mut()
 			.unwrap()
 			.push(json!({"role":"assistant","content":"new"}));
-		let next = observe(&probe("tenant-a", 1, Some(first.snapshot)), &request, &body);
+		let next = observe(&probe(WORKSPACE, 1, Some(first.snapshot)), &request, &body);
 		assert_eq!(next.evidence.cause, Cause::NewInput);
 	}
 
@@ -1519,14 +1529,14 @@ mod tests {
 			{"role":"user","content":[text("task", false)]},
 			result("a", json!([text("private-history", true)])),
 		]});
-		let first = observe(&probe("tenant-a", 1, None), &request, &body);
+		let first = observe(&probe(WORKSPACE, 1, None), &request, &body);
 		body["input"][2] = result("a", json!([text("private-history", false)]));
 		body["input"]
 			.as_array_mut()
 			.unwrap()
 			.push(result("b", json!([text("new", true)])));
 		let next = observe(
-			&probe("tenant-a", 1, Some(first.snapshot.clone())),
+			&probe(WORKSPACE, 1, Some(first.snapshot.clone())),
 			&request,
 			&body,
 		);
@@ -1539,18 +1549,14 @@ mod tests {
 			..request.clone()
 		};
 		let plain = observe(
-			&probe("tenant-a", 1, Some(first.snapshot.clone())),
+			&probe(WORKSPACE, 1, Some(first.snapshot.clone())),
 			&unmarked,
 			&body,
 		);
 		assert_eq!(plain.evidence.cause, Cause::NewInput);
 		// A changed result is still a rewrite.
 		body["input"][2] = result("a", json!("rewritten"));
-		let changed = observe(
-			&probe("tenant-a", 1, Some(first.snapshot)),
-			&unmarked,
-			&body,
-		);
+		let changed = observe(&probe(WORKSPACE, 1, Some(first.snapshot)), &unmarked, &body);
 		assert_eq!(changed.evidence.cause, Cause::UnexpectedHistory);
 	}
 
@@ -1584,10 +1590,10 @@ mod tests {
 			..Default::default()
 		};
 		let fixed = "contract and agent".len();
-		let mut initial = probe("tenant-a", 1, None);
+		let mut initial = probe(WORKSPACE, 1, None);
 		initial.fixed_instruction_bytes = fixed;
 		let first = observe(&initial, &request, &request.input_body());
-		let mut next = probe("tenant-a", 1, Some(first.snapshot));
+		let mut next = probe(WORKSPACE, 1, Some(first.snapshot));
 		next.fixed_instruction_bytes = fixed;
 		next.fallback = fallback;
 		next.generation = 1;
@@ -1616,7 +1622,7 @@ mod tests {
 				revision: ProjectionVersion::NativeV5,
 				standalone: false,
 				attachments: vec![Envelope {
-					source: Source::ContextSource,
+					source: Source::ReferenceDocuments,
 					provenance: json!({}),
 					revision: None,
 					trust: Trust::Data,
@@ -1631,7 +1637,7 @@ mod tests {
 		};
 		// The same persisted Run-volatility Skill contribution, as the previous
 		// binary and this one render it into the stable initial context.
-		let identity = json!({"source":"aidash://node/aidash.pdf","item":"registry_skills/aidash.pdf","range":null});
+		let identity = json!({"source":"aidash://workspace/aidash.pdf","item":"registry_skills/aidash.pdf","range":null});
 		let mut pinned = identity.clone();
 		pinned["revision"] = json!("sha256:pin");
 		let legacy = json!({"context_sources":[{"provenance":{"identity":pinned,
@@ -1639,7 +1645,7 @@ mod tests {
 		let public =
 			json!({"context_sources":[{"provenance":{"identity":identity},"content":"summary"}]});
 		let turn = |previous: Option<Snapshot>, rebuild, initial: &Value, text| {
-			let mut p = probe("tenant-a", 1, previous);
+			let mut p = probe(WORKSPACE, 1, previous);
 			p.rebuild = rebuild;
 			let body = json!({"messages":[{"role":"system","content":"secret-instructions"},
 				{"role":"user","content":initial.to_string()},{"role":"user","content":text}]});
@@ -1670,8 +1676,8 @@ mod tests {
 			..Default::default()
 		};
 		let mut actual = request.input_body();
-		let first = observe(&probe("tenant-a", 1, None), &request, &actual);
-		let next = probe("tenant-a", 1, Some(first.snapshot));
+		let first = observe(&probe(WORKSPACE, 1, None), &request, &actual);
+		let next = probe(WORKSPACE, 1, Some(first.snapshot));
 		let expected = serde_json::to_vec(&actual["messages"][0]).unwrap();
 		let offset = expected.windows(8).position(|w| w == b"contract").unwrap() + 4;
 		actual["messages"][0]["content"] = json!("contXact");
@@ -1696,8 +1702,8 @@ mod tests {
 		let mut body = request.input_body();
 		body["model"] = json!("pinned-route");
 		body["session_id"] = json!("sticky-one");
-		let first = observe(&probe("tenant-a", 1, None), &request, &body);
-		let next = || probe("tenant-a", 1, Some(first.snapshot.clone()));
+		let first = observe(&probe(WORKSPACE, 1, None), &request, &body);
+		let next = || probe(WORKSPACE, 1, Some(first.snapshot.clone()));
 		body["session_id"] = json!("sticky-two");
 		let lost = observe(&next(), &request, &body);
 		assert_eq!(lost.evidence.cause, Cause::UnexpectedRouting);
@@ -1775,8 +1781,8 @@ mod tests {
 			{"role":"assistant","content":"note between pages"},
 			item("b")
 		]});
-		let original = observe(&probe("tenant-a", 1, None), &request, &body);
-		let mut missing = probe("tenant-a", 1, Some(original.snapshot));
+		let original = observe(&probe(WORKSPACE, 1, None), &request, &body);
+		let mut missing = probe(WORKSPACE, 1, Some(original.snapshot));
 		missing.omissions.unavailable.push(b);
 		let before = body[array].as_array().unwrap()[1..4]
 			.iter()
@@ -1796,7 +1802,7 @@ mod tests {
 			denied.evidence.preserved_bytes,
 			Some(denied.snapshot.instructions.bytes + before)
 		);
-		let restored = probe("tenant-a", 1, Some(denied.snapshot));
+		let restored = probe(WORKSPACE, 1, Some(denied.snapshot));
 		body[array][4][field] = second;
 		request.content_parts[1] = page();
 		body[array][3]["content"] = json!("changed on restoration");
@@ -1807,8 +1813,8 @@ mod tests {
 		let page_b = body[array][4][field][0].take();
 		body[array][2][field].as_array_mut().unwrap().push(page_b);
 		body[array].as_array_mut().unwrap().truncate(3);
-		let group = observe(&probe("tenant-a", 1, None), &request, &body);
-		let mut drop = probe("tenant-a", 1, Some(group.snapshot));
+		let group = observe(&probe(WORKSPACE, 1, None), &request, &body);
+		let mut drop = probe(WORKSPACE, 1, Some(group.snapshot));
 		drop.omissions.unavailable.push(b);
 		request.content_parts[1] = ContentPart::Text("omitted".into());
 		body[array][2][field][1] =
@@ -1825,7 +1831,7 @@ mod tests {
 				.insert(MediaKey { seq, index: 0 }, i..i + 1);
 			body[array].as_array_mut().unwrap().push(item("extra"));
 		}
-		let over = observe(&probe("tenant-a", 1, None), &request, &body);
+		let over = observe(&probe(WORKSPACE, 1, None), &request, &body);
 		assert!(over.snapshot.media.is_none());
 	}
 
@@ -1858,14 +1864,14 @@ mod tests {
 			{"role":"user","content":[{"type":image,"image_url":"data:image/png;base64,AA=="}]},
 			{"role":"assistant","content":"later note"}
 		]});
-		let original = observe(&probe("tenant-a", 1, None), &request, &body);
+		let original = observe(&probe(WORKSPACE, 1, None), &request, &body);
 		let old = &original.snapshot;
 		let stable = old.instructions.bytes + old.tools.bytes + old.initial.bytes;
 		let before = body[array].as_array().unwrap()[1..3]
 			.iter()
 			.map(|v| v.to_string().len() as u64)
 			.sum::<u64>();
-		let mut drop = probe("tenant-a", 1, Some(old.clone()));
+		let mut drop = probe(WORKSPACE, 1, Some(old.clone()));
 		drop.omissions.unavailable.push(unavailable);
 		let dropped_image = body[array][3]["content"].take();
 		let page = std::mem::replace(
@@ -1880,7 +1886,7 @@ mod tests {
 			.unwrap()
 			.before
 			.clone();
-		let mut unknown = probe("tenant-a", 1, Some(legacy));
+		let mut unknown = probe(WORKSPACE, 1, Some(legacy));
 		unknown.omissions.unavailable.push(unavailable);
 		let unproven = observe(&unknown, &request, &body);
 		assert_eq!(unproven.evidence.required_bytes, None);
@@ -1890,12 +1896,12 @@ mod tests {
 		assert_eq!(missing.evidence.required_bytes, Some(stable + before));
 		assert_eq!(missing.evidence.preserved_bytes, Some(stable + before));
 		assert!(!missing.evidence.violation);
-		let mut route = probe("tenant-a", 1, Some(old.clone()));
+		let mut route = probe(WORKSPACE, 1, Some(old.clone()));
 		route.omissions.unsupported.push(unavailable);
 		let fallback = observe(&route, &request, &body);
 		assert_eq!(fallback.evidence.cause, Cause::CompatibilityFallback);
 		assert_eq!(fallback.evidence.required_bytes, Some(stable + before));
-		let mut budget = probe("tenant-a", 1, Some(old.clone()));
+		let mut budget = probe(WORKSPACE, 1, Some(old.clone()));
 		budget.media_epoch = 1;
 		let overflow = observe(&budget, &request, &body);
 		assert_eq!(overflow.evidence.cause, Cause::ImageCompaction);
@@ -1904,7 +1910,7 @@ mod tests {
 		// the eviction epoch. Retrying the omission must protect all the bytes
 		// again, even the text that followed the evicted page.
 		let saved = serde_json::to_vec(&overflow.snapshot).unwrap();
-		let mut resumed = probe("tenant-a", 1, Some(serde_json::from_slice(&saved).unwrap()));
+		let mut resumed = probe(WORKSPACE, 1, Some(serde_json::from_slice(&saved).unwrap()));
 		resumed.media_epoch = 1;
 		resumed.strict = true;
 		let retry = observe(&resumed, &request, &body);
@@ -1933,7 +1939,7 @@ mod tests {
 			assert_eq!(mismatch.evidence.cause, Cause::UnexpectedHistory);
 		}
 		body[array][2]["content"] = json!("page note");
-		let mut unchanged = probe("tenant-a", 1, Some(missing.snapshot.clone()));
+		let mut unchanged = probe(WORKSPACE, 1, Some(missing.snapshot.clone()));
 		unchanged.omissions.unavailable.push(unavailable);
 		let retry = observe(&unchanged, &request, &body);
 		assert!(retry.evidence.identical_input);
@@ -1947,7 +1953,7 @@ mod tests {
 		body[array][3]["content"] = dropped_image;
 		request.content_parts[0] = page;
 		let restored = observe(
-			&probe("tenant-a", 1, Some(missing.snapshot)),
+			&probe(WORKSPACE, 1, Some(missing.snapshot)),
 			&request,
 			&body,
 		);
@@ -1957,9 +1963,7 @@ mod tests {
 
 	#[test]
 	fn record_media_observation_preserves_pinned_native_cache_probe_prefix() {
-		use aidash_application::execution::{media_observation_budget, record_media_observation};
 		use aidash_domain::{
-			ToolCallState,
 			context::{Context, ContextEvent},
 			projection::{
 				ProjectionVersion, native,
@@ -1979,26 +1983,20 @@ mod tests {
 			..Default::default()
 		};
 		let pinned = json!({"task_id": Uuid::nil().to_string(), "goal": "summarize pages"});
-		let budget = media_observation_budget(&ToolCallState {
-			request_window: 8192,
-			..Default::default()
-		});
-		assert_eq!(budget, 512);
 		let mut previous = None;
 		for step in 1..=6 {
-			record_media_observation(
-				&mut context,
-				&format!("step-{step} {}", "obs".repeat(200)),
-				Some(step),
-				budget,
-			);
+			context.push(ContextEvent::ModelMediaObservation {
+				text: format!("step-{step} {}", "obs".repeat(200)),
+				through_seq: Some(step),
+				truncated: false,
+			});
 			let request = ModelRequest {
 				instructions: "contract".into(),
 				context: ModelContext::Native(native::native_context(&context, &pinned)),
 				..Default::default()
 			};
 			let body = request.input_body();
-			let mut next = probe("tenant-a", 1, previous.take());
+			let mut next = probe(WORKSPACE, 1, previous.take());
 			next.strict = true;
 			next.compactions = context.prefix_rewrites();
 			let diagnostic = observe(&next, &request, &body);
@@ -2013,17 +2011,11 @@ mod tests {
 			);
 			previous = Some(diagnostic.snapshot);
 		}
-		let total_bytes: usize = context
-			.events()
-			.filter(|event| matches!(event, ContextEvent::ModelMediaObservation { .. }))
-			.map(|event| event.to_string().len())
-			.sum();
-		assert!(total_bytes > budget);
 		assert_eq!(context.prefix_rewrites(), 0);
 	}
 
 	#[rstest]
-	fn restore_summarized_advances_authorization_rewrite_boundary() {
+	fn restoring_original_history_preserves_the_protected_head() {
 		use aidash_domain::{
 			context::{
 				Context, ContextEvent, HistoryEntry,
@@ -2091,7 +2083,6 @@ mod tests {
 			execution_summary: Some(Box::new(summary)),
 			journal: aidash_domain::context::JournalCursor {
 				head: 4,
-				imported_through: 0,
 				inferred_through: 4,
 			},
 			..Default::default()
@@ -2118,14 +2109,16 @@ mod tests {
 		};
 		let before_req = request_for(&context);
 		let first = observe(
-			&probe("tenant-a", 1, None),
+			&probe(WORKSPACE, 1, None),
 			&before_req,
 			&before_req.input_body(),
 		);
 
-		aidash_application::context::restore_summarized(&mut context, absorbed).unwrap();
+		context.execution_summary = None;
+		context.history.splice(..0, absorbed);
+		context.record_authorization_rewrite();
 		let after_req = request_for(&context);
-		let mut next = probe("tenant-a", 1, Some(first.snapshot.clone()));
+		let mut next = probe(WORKSPACE, 1, Some(first.snapshot.clone()));
 		next.compactions = context.prefix_rewrites();
 		next.authorization_rewrites = context.authorization_rewrites;
 		next.strict = true;
@@ -2138,7 +2131,7 @@ mod tests {
 
 		// Combined with a compaction on the resume step, authorization still wins
 		// so dropping execution_summary from `initial` does not cause a violation.
-		let mut compacted_resume = probe("tenant-a", 1, Some(first.snapshot.clone()));
+		let mut compacted_resume = probe(WORKSPACE, 1, Some(first.snapshot.clone()));
 		compacted_resume.compactions = next.compactions + 1;
 		compacted_resume.authorization_rewrites = context.authorization_rewrites;
 		compacted_resume.strict = true;
@@ -2149,7 +2142,7 @@ mod tests {
 		// Head changes are still violations during a text authorization rewrite.
 		let mut bad_head = after_req.clone();
 		bad_head.instructions = "mutated contract".into();
-		let mut head_probe = probe("tenant-a", 1, Some(first.snapshot));
+		let mut head_probe = probe(WORKSPACE, 1, Some(first.snapshot));
 		head_probe.authorization_rewrites = context.authorization_rewrites;
 		let bad = observe(&head_probe, &bad_head, &bad_head.input_body());
 		assert!(bad.evidence.violation);
@@ -2159,7 +2152,7 @@ mod tests {
 		let mut mutated = context.clone();
 		mutated.history[0].event = ContextEvent::tool(call("c1"), json!({"ok": false}));
 		let mutated_req = request_for(&mutated);
-		let mut follow_up = probe("tenant-a", 1, Some(resumed.snapshot));
+		let mut follow_up = probe(WORKSPACE, 1, Some(resumed.snapshot));
 		follow_up.authorization_rewrites = context.authorization_rewrites;
 		let unexpected = observe(&follow_up, &mutated_req, &mutated_req.input_body());
 		assert!(unexpected.evidence.violation);
@@ -2215,7 +2208,7 @@ mod tests {
 		};
 		let before_req = request_for(&context);
 		let first = observe(
-			&probe("tenant-a", 1, None),
+			&probe(WORKSPACE, 1, None),
 			&before_req,
 			&before_req.input_body(),
 		);
@@ -2228,7 +2221,7 @@ mod tests {
 		context.withhold_reasoning_after_withheld_results();
 		assert_eq!(context.authorization_rewrites, before_rewrites + 1);
 		let after_req = request_for(&context);
-		let mut next = probe("tenant-a", 1, Some(first.snapshot));
+		let mut next = probe(WORKSPACE, 1, Some(first.snapshot));
 		next.compactions = context.prefix_rewrites();
 		next.authorization_rewrites = context.authorization_rewrites;
 		next.strict = true;
@@ -2238,7 +2231,7 @@ mod tests {
 	}
 
 	#[rstest]
-	fn memory_recall_revocation_advances_authorization_rewrite_boundary() {
+	fn withdrawing_a_memory_lookup_result_keeps_the_protected_head() {
 		use aidash_domain::{
 			context::{Context, ContextEvent},
 			projection::{ProjectionVersion, native::native_context},
@@ -2247,18 +2240,21 @@ mod tests {
 			native_revision: ProjectionVersion::NativeV5,
 			..Default::default()
 		};
-		context.push(ContextEvent::MemoryRecall {
-			sources: vec![],
-			documents: vec![],
-			content: Some(json!({
-				"status": "ready",
-				"facts": [
-					{"id": "a", "revision": 1, "text": "fact A", "evidence": []},
-					{"id": "b", "revision": 1, "text": "fact B", "evidence": []}
-				]
-			})),
-			legacy_unavailable: Default::default(),
+		context.push(ContextEvent::Assistant {
+			provider_activity: vec![],
+			epoch: 1,
+			text: String::new(),
+			calls: vec!["lookup".into()],
+			reasoning: None,
 		});
+		context.push(ContextEvent::tool(
+			aidash_domain::provider::ToolCall {
+				id: "lookup".into(),
+				name: "memory_lookup".into(),
+				arguments: json!({"q":"notes"}),
+			},
+			json!([{"id":"a","revision":1,"body":"note A"},{"id":"b","revision":1,"body":"note B"}]),
+		));
 		let pinned = json!({"task": {"description": "Complete task"}});
 		let request_for = |ctx: &Context| ModelRequest {
 			instructions: "contract".into(),
@@ -2267,29 +2263,27 @@ mod tests {
 		};
 		let before_req = request_for(&context);
 		let first = observe(
-			&probe("tenant-a", 1, None),
+			&probe(WORKSPACE, 1, None),
 			&before_req,
 			&before_req.input_body(),
 		);
 		let head = first.snapshot.instructions.bytes + first.snapshot.tools.bytes;
 
 		// Unchanged bytes keep Cause::NewInput with zero violation.
-		let mut unchanged = probe("tenant-a", 1, Some(first.snapshot.clone()));
+		let mut unchanged = probe(WORKSPACE, 1, Some(first.snapshot.clone()));
 		unchanged.strict = true;
 		let same = observe(&unchanged, &before_req, &before_req.input_body());
 		assert_eq!(same.evidence.cause, Cause::NewInput);
 		assert!(!same.evidence.violation);
 
-		// Revoking fact B and advancing authorization_rewrites yields Cause::Authorization.
-		if let ContextEvent::MemoryRecall { content, .. } = &mut context.history[0].event {
-			*content = Some(json!({
-				"status": "ready",
-				"facts": [{"id": "a", "revision": 1, "text": "fact A", "evidence": []}]
-			}));
-		}
+		// Withdrawing a note changes the lookup result on recovery.
+		let ContextEvent::Tool { result, .. } = &mut context.history[1].event else {
+			unreachable!()
+		};
+		result.as_array_mut().unwrap().pop();
 		context.record_authorization_rewrite();
 		let after_req = request_for(&context);
-		let mut revoked_probe = probe("tenant-a", 1, Some(same.snapshot));
+		let mut revoked_probe = probe(WORKSPACE, 1, Some(same.snapshot));
 		revoked_probe.authorization_rewrites = context.authorization_rewrites;
 		revoked_probe.strict = true;
 		let revoked = observe(&revoked_probe, &after_req, &after_req.input_body());
@@ -2324,7 +2318,7 @@ mod tests {
 			]
 		});
 		let isolated_probe = |snapshot, strict, journal_tools| {
-			let mut p = probe("tenant-a", 1, snapshot);
+			let mut p = probe(WORKSPACE, 1, snapshot);
 			p.fixed_instruction_bytes = fixed;
 			p.isolated_reading = true;
 			p.strict = strict;
@@ -2398,7 +2392,7 @@ mod tests {
 			]
 		});
 		let full_probe = |snapshot, strict, journal_tools| {
-			let mut p = probe("tenant-a", 1, snapshot);
+			let mut p = probe(WORKSPACE, 1, snapshot);
 			p.fixed_instruction_bytes = fixed;
 			p.index = "index A".into();
 			p.skills = vec!["skill A".into()];
@@ -2518,10 +2512,10 @@ mod tests {
 				]
 			});
 			req.cache_scope = Some(aidash_domain::projection::CacheScope {
-				tenant: "tenant-a".into(),
+				workspace_id: WORKSPACE,
 				key_version: 1,
 			});
-			observe(&probe("tenant-a", 1, None), &req, &body)
+			observe(&probe(WORKSPACE, 1, None), &req, &body)
 		};
 		assert_eq!(
 			make_chat(Some(ResolvedCacheTtl::FiveMinutes)).snapshot,
@@ -2548,10 +2542,10 @@ mod tests {
 				]
 			});
 			req.cache_scope = Some(aidash_domain::projection::CacheScope {
-				tenant: "tenant-a".into(),
+				workspace_id: WORKSPACE,
 				key_version: 1,
 			});
-			observe(&probe("tenant-a", 1, None), &req, &body)
+			observe(&probe(WORKSPACE, 1, None), &req, &body)
 		};
 		assert_eq!(
 			make_responses(Some(ResolvedCacheTtl::FiveMinutes)).snapshot,

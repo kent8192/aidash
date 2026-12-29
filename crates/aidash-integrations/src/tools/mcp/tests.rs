@@ -1,4 +1,5 @@
 use super::*;
+use crate::tools::tests::WORKSPACE;
 use aidash_application::{mcp_listing::MAX_LISTED_SCHEMA_BYTES, ports::tools::ListFailure};
 use axum::{Router, body::Body, routing::post};
 use serde_json::json;
@@ -93,12 +94,12 @@ async fn a_refused_destination_is_an_authority_failure_in_every_rmcp_wrapper() {
 	};
 	assert!(matches!(
 		initialization_error(&initialization),
-		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted)
 	));
 	let call = ServiceError::TransportSend(wrapped(refused_error().await));
 	assert!(matches!(
 		call_error(&call),
-		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted)
 	));
 }
 
@@ -191,6 +192,9 @@ async fn auth_refusal_mid_stream_after_a_tool_request_was_accepted_stays_a_norma
 struct UnusedRouteSource;
 #[async_trait::async_trait]
 impl SecretRouteSource for UnusedRouteSource {
+	fn workspace_id(&self) -> aidash_domain::WorkspaceId {
+		WORKSPACE
+	}
 	async fn route(&self) -> aidash_application::Result<SecretRoute> {
 		Err(Error::upstream(
 			aidash_application::upstream::Service::Mcp,
@@ -230,6 +234,7 @@ async fn brokered_mcp_refusal_preserves_the_reason_and_correlation() {
 		Arc::new(UnusedRouteSource),
 		"tool".into(),
 		SecretRoute {
+			workspace_id: WORKSPACE,
 			base: base.parse().unwrap(),
 			token: "capability".into(),
 		},

@@ -5,7 +5,7 @@ use reqwest::{Client, Method, Response, StatusCode, Url, header};
 use std::{collections::BTreeSet, future::Future, sync::Arc};
 
 /// The most redirects one Web request follows, as reqwest's default policy.
-/// A public server could otherwise redirect forever and hold the Tenant's
+/// A public server could otherwise redirect forever and hold the Workspace's
 /// Web request slot while no response body is ever charged.
 pub const MAX_REDIRECTS: usize = 10;
 
@@ -84,7 +84,7 @@ where
 	let mut sent = 0u64;
 	loop {
 		admit_public_http_url(&url, false)
-			.map_err(|_| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied))?;
+			.map_err(|_| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted))?;
 		url.set_fragment(None);
 		if !visited.insert((method.as_str().to_owned(), url.as_str().to_owned())) {
 			return Err(refused(OutsideRefusal::WebRedirectLoop));
@@ -98,7 +98,7 @@ where
 			let total = sent
 				.checked_add(body.len() as u64)
 				.ok_or(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::PolicyDenied,
+					aidash_domain::ForbiddenReason::NotGranted,
 				))?;
 			record_sent(sent, total).await?;
 			sent = total;
@@ -132,7 +132,8 @@ where
 			.and_then(|location| url.join(location).ok())
 			.ok_or_else(|| refused(OutsideRefusal::WebRedirectInvalid))?;
 		// RFC 9110 permits rewriting POST on 301/302 and defines 303 as
-		// retrieval. Preserve all other methods and their bodies.
+		// retrieval. Never replay a payload or a change at a new target,
+		// even on the same origin. The original approval names one call.
 		if (status == StatusCode::SEE_OTHER && method != Method::HEAD)
 			|| (matches!(status, StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND)
 				&& method == Method::POST)
@@ -140,15 +141,52 @@ where
 			method = Method::GET;
 			body = None;
 		}
-		if next.origin() != url.origin()
-			&& (body.is_some()
-				|| aidash_domain::tool::preinstalled::web_request_effect(method.as_str())
-					!= aidash_domain::tool::ToolEffect::ReadOnly)
-		{
+		if body.is_some() || !matches!(method, Method::GET | Method::HEAD) {
 			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
+				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
 		url = next;
+	}
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+	use super::*;
+	use aidash_application::OutsideTx;
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+
+	#[tokio::test]
+	async fn a_redirect_cannot_repeat_an_approved_change_or_send_its_payload_elsewhere() {
+		let upstream = MockServiceWorker::new();
+		upstream.handle(
+			rest::post("/change").respond(
+				MockResponse::empty()
+					.with_status(307)
+					.with_header("location", "/another"),
+			),
+		);
+		upstream.handle(rest::post("/another").respond(MockResponse::empty()));
+		upstream.start().await;
+		let _permit = crate::research::test_support::permit_origin_of(&upstream.url());
+		let url = format!("{}/change", upstream.url());
+		let result = OutsideTx::test_root(async |outside| {
+			send(
+				outside,
+				"POST",
+				&url,
+				Some("payload".into()),
+				|start, end| async move {
+					assert_eq!((start, end), (0, 7));
+					Ok(())
+				},
+			)
+			.await
+			.map(|_| ())
+		})
+		.await;
+		assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
+		upstream.calls_to("/change").assert_count(1);
+		upstream.calls_to("/another").assert_not_called();
 	}
 }

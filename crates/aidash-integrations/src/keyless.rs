@@ -33,6 +33,7 @@ impl Clients {
 			permitted: reqwest::Client::builder()
 				.timeout(timeout)
 				.connect_timeout(connect_timeout)
+				.retry(reqwest::retry::never())
 				.redirect(reqwest::redirect::Policy::none())
 				.user_agent(crate::USER_AGENT)
 				.build()
@@ -55,7 +56,7 @@ impl Clients {
 			Destination::Permitted => Ok(&self.permitted),
 			Destination::PublicOnly => Ok(&self.public),
 			Destination::Forbidden => Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
+				aidash_domain::ForbiddenReason::NotGranted,
 			)),
 		}
 	}
@@ -80,6 +81,7 @@ pub(crate) fn public_client_timeout(
 	};
 	builder
 		.connect_timeout(connect_timeout)
+		.retry(reqwest::retry::never())
 		.redirect(reqwest::redirect::Policy::none())
 		.user_agent(crate::USER_AGENT)
 		.no_proxy()
@@ -93,13 +95,13 @@ pub(crate) fn public_client_timeout(
 pub(crate) fn send_error(error: reqwest::Error) -> Error {
 	if refused(&error) {
 		tracing::warn!("endpoint refused: its host resolves to a non-public address");
-		return Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied);
+		return Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted);
 	}
 	crate::http_error(error)
 }
 
 /// Whether a send failed because the host resolved to a non-public address.
-/// Brokers that forward Tenant Secret calls report that as a refused
+/// Brokers that forward Workspace Secret calls report that as a refused
 /// destination rather than an upstream outage.
 pub fn refused(error: &(dyn std::error::Error + 'static)) -> bool {
 	let mut source = Some(error);

@@ -1,271 +1,240 @@
-//! Isolated HTTP test tools use no redirects and a bounded response. A test
-//! endpoint is the Tenant's choice, so it reaches public addresses only,
-//! unless the Deployment permits its origin (#361, ADR 0036).
-use crate::broker;
+//! Isolated Script examples and Workspace-bound Script invocations on the Runner.
+use crate::runner::{PodLease, RunnerHttp, RunnerRefusal};
 use aidash_application::{
-	Result,
-	ports::registry::workbench::sandbox::dispatch::{PreparedRealRequest, RealToolTransport},
-	provider_access::KeylessAccess,
-	tenant_secrets::CallSecret,
+	Error, OutsideTx, Result,
+	ports::tools::SessionScope,
+	script_tools::{ScriptCaller, ScriptFailure, ScriptRun, ScriptRunner, ScriptVersion},
 };
-use aidash_domain::{
-	keyless::Destination, provider::ToolCall, registry::workbench::profile::RealToolRule,
+use aidash_domain::{ForbiddenReason, tool::script::ScriptLanguage};
+use aidash_runner_protocol::{
+	EgressCredential,
+	script::{self as wire, ScriptReceipt, ScriptStatus},
 };
 use async_trait::async_trait;
-use secrecy::ExposeSecret;
-use serde_json::{Value, json};
-use std::time::Duration;
+use serde_json::Value;
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
 use uuid::Uuid;
-const TIMEOUT: Duration = Duration::from_secs(30);
-pub struct RealTools {
-	origins: KeylessAccess,
-	/// For a permitted origin. It follows no redirects, so the origin cannot
-	/// hand a request on to another private origin.
-	permitted: reqwest::Client,
-	/// Every other endpoint: public addresses only.
-	public: reqwest::Client,
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptAction {
+	Start,
+	Observe,
+	Stop,
 }
-impl RealTools {
-	pub fn new(origins: KeylessAccess) -> crate::Result<Self> {
-		Ok(Self {
-			origins,
-			permitted: reqwest::Client::builder()
-				.redirect(reqwest::redirect::Policy::none())
-				.user_agent(crate::USER_AGENT)
-				.timeout(TIMEOUT)
-				.build()
-				.map_err(crate::http_error)?,
-			public: crate::keyless::public_client(TIMEOUT, TIMEOUT)?,
-		})
-	}
-}
-struct Request {
-	request: reqwest::RequestBuilder,
-	brokered: bool,
-}
+
+/// Recheck the reservation, enabled version, caller and current Pod generation.
+/// Only a new start with declared effects can receive an Egress credential.
+/// Cleanup authority must survive removal of the right to start new work.
 #[async_trait]
-impl RealToolTransport for RealTools {
-	async fn prepare(
+pub trait ScriptAccess: Send + Sync {
+	async fn admit(
 		&self,
-		session: Uuid,
-		rule: &RealToolRule,
-		call: &ToolCall,
-		secret: Option<&CallSecret>,
-	) -> Result<Box<dyn PreparedRealRequest>> {
-		let client = match self.origins.destination(&rule.endpoint)? {
-			Destination::Permitted => &self.permitted,
-			Destination::PublicOnly => &self.public,
-			Destination::Forbidden => {
-				return Err(aidash_application::Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::PolicyDenied,
-				));
-			}
-		};
-		let brokered = matches!(secret, Some(CallSecret::Brokered { .. }));
-		let request = if let Some(CallSecret::Brokered { source, rest, .. }) = secret {
-			// The broker is Deployment configuration, so it may be an in-cluster
-			// private address. The test endpoint's authority check above still ran.
-			let route = source.route().await?;
-			let url = broker::forward_url(&route.base, rest)?;
-			self.permitted
-				.post(url)
-				.header(broker::SECRET_CALL, route.token.expose_secret())
-				.header("idempotency-key", format!("test-{session}-{}", call.id))
-				.json(&call.arguments)
-		} else {
-			let request = client
-				.post(&rule.endpoint)
-				.header("idempotency-key", format!("test-{session}-{}", call.id))
-				.json(&call.arguments);
-			// A self-hosted Tenant Secret goes only to the test endpoint, one of
-			// its recorded hosts.
-			if let Some(CallSecret::Value { value, .. }) = secret {
-				request.bearer_auth(value.expose_secret())
-			} else {
-				request
-			}
-		};
-		Ok(Box::new(Request { request, brokered }))
+		outside: &mut OutsideTx,
+		request: &ScriptRun<'_>,
+		action: ScriptAction,
+	) -> Result<(PodLease, Option<EgressCredential>)>;
+}
+
+pub struct ScriptSandbox {
+	pub runner: Arc<RunnerHttp>,
+	pub access: Arc<dyn ScriptAccess>,
+	pub example_seconds: NonZeroU32,
+}
+
+fn program(version: &ScriptVersion) -> wire::ScriptProgram {
+	let config = &version.config;
+	wire::ScriptProgram {
+		language: match config.language {
+			ScriptLanguage::Python => wire::ScriptRunLanguage::Python,
+			ScriptLanguage::TypeScript => wire::ScriptRunLanguage::TypeScript,
+			ScriptLanguage::Shell => wire::ScriptRunLanguage::Shell,
+		},
+		source: config.source.clone(),
+		effects: config
+			.declared_effects
+			.iter()
+			.map(ToString::to_string)
+			.collect(),
+		bundled_app: false,
+		image: config.image.clone(),
+		artifacts: version.artifacts.clone(),
 	}
 }
-#[async_trait]
-impl PreparedRealRequest for Request {
-	async fn send(self: Box<Self>) -> Result<(Value, &'static str)> {
-		let response = self.request.send().await.map_err(|error| {
-			if self.brokered && !crate::keyless::refused(&error) {
-				broker::BrokerFailure::connect_failure().into_error()
-			} else {
-				crate::keyless::send_error(error)
-			}
-		})?;
-		if self.brokered
-			&& let Some(failure) = broker::BrokerFailure::from_headers(response.headers())
+
+fn stop_request(operation_id: Uuid, run_id: Uuid) -> wire::ScriptStop {
+	wire::ScriptStop {
+		operation_id,
+		scratch_space_id: run_id,
+		run_id,
+	}
+}
+
+impl ScriptSandbox {
+	async fn admit(
+		&self,
+		outside: &mut OutsideTx,
+		request: &ScriptRun<'_>,
+		action: ScriptAction,
+	) -> Result<(PodLease, Option<EgressCredential>)> {
+		let call = request.call;
+		let scope = match call.caller {
+			ScriptCaller::Run(auth) => SessionScope::Run(auth),
+			ScriptCaller::Person(_) | ScriptCaller::Duty(_) => SessionScope::Trial {
+				workspace_id: call.workspace_id,
+				id: request.operation_id,
+			},
+		};
+		if request.operation_id.is_nil()
+			|| call.workspace_id != scope.workspace_id()
+			|| request.version.workspace_id != call.workspace_id
+			|| request.version.id != call.script_tool_id
 		{
-			// The broker could not reach the test endpoint, limited the rate, or
-			// named a repairable Tenant Secret problem: keep the failed outcome
-			// that the test session records. A Deployment Administrator fault is an error.
-			if failure.is_upstream_or_rate_limited() {
-				return Ok((
-					json!({"error":"test Tool returned an HTTP error","status":response.status().as_u16()}),
-					"failed",
-				));
-			}
-			if failure.is_repairable() {
-				return Ok((json!({"error":failure.code_str()}), "failed"));
-			}
-			return Err(failure.into_error());
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
-		if response.status().is_success() {
-			Ok((crate::response::json(response, 256_000).await?, "real"))
-		} else {
-			Ok((
-				json!({"error":"test Tool returned an HTTP error","status":response.status().as_u16()}),
-				"failed",
-			))
+		let (lease, credential) = self.access.admit(outside, request, action).await?;
+		let requires_proxy =
+			action == ScriptAction::Start && !request.version.config.declared_effects.is_empty();
+		if lease.scope != scope
+			|| credential.is_some() != requires_proxy
+			|| credential.as_ref().is_some_and(|token| token.0.is_empty())
+		{
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+		}
+		Ok((lease, credential))
+	}
+
+	// A lost reply cannot authorize a second start. v3 exposes the journal via
+	// commands/result and returns the final Script receipt from scripts/stop.
+	async fn observe(
+		&self,
+		outside: &mut OutsideTx,
+		request: &ScriptRun<'_>,
+	) -> Result<ScriptReceipt> {
+		let (lease, _) = self.admit(outside, request, ScriptAction::Observe).await?;
+		let pod = self.runner.pod(&lease);
+		let operation_id = request.operation_id;
+		let result = pod.result(outside, &operation_id.to_string()).await?;
+		let run = pod.run_id().to_string();
+		if result.operation_id != operation_id.to_string()
+			|| result.scratch_space_id.as_ref() != Some(&run)
+			|| result.run_id.as_ref() != Some(&run)
+		{
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+		}
+		match result.status.as_str() {
+			"running" | "waiting" | "queued" | "stopping" | "starting" => Ok(ScriptReceipt {
+				operation_id,
+				status: ScriptStatus::Running,
+				ok: false,
+				output: None,
+				error: None,
+				image_digest: None,
+				termination_confirmed: false,
+			}),
+			"completed" | "failed" | "stopped" | "timed_out" | "cancelled" | "refused"
+			| "interrupted" => self.stop(outside, request).await,
+			_ => Err(Error::Conflict(
+				"Runner reported an unknown Script state".into(),
+			)),
 		}
 	}
 }
 
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use aidash_application::tenant_secrets::{
-		CallSecret, SecretRecord, SecretRoute, SecretRouteSource,
-	};
-	use axum::{
-		Json, Router,
-		http::{HeaderMap, Uri},
-	};
-	use serde_json::json;
-	use std::sync::Arc;
-
-	struct FixedRoute {
-		base: String,
-		token: &'static str,
-	}
-	#[async_trait]
-	impl SecretRouteSource for FixedRoute {
-		async fn route(&self) -> aidash_application::Result<SecretRoute> {
-			Ok(SecretRoute {
-				base: reqwest::Url::parse(&self.base).unwrap(),
-				token: secrecy::SecretString::from(self.token.to_owned()),
-			})
-		}
-	}
-
-	#[tokio::test]
-	async fn a_workbench_test_call_is_forwarded_through_the_broker_when_brokered() {
-		let router = Router::new().fallback(|uri: Uri, headers: HeaderMap| async move {
-			Json(json!({
-				"path": uri.path(),
-				"token": headers.get("x-aidash-secret-call").and_then(|v| v.to_str().ok()),
-				"authorization": headers.get("authorization").and_then(|v| v.to_str().ok()),
-			}))
-		});
-		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let base = format!("http://{}", listener.local_addr().unwrap());
-		let server = tokio::spawn(async move {
-			axum::serve(listener, router).await.unwrap();
-		});
-		let endpoint = "http://127.0.0.1:9/api/rpc".to_owned();
-		let tools = RealTools::new(KeylessAccess::permitting(
-			aidash_domain::keyless::PermittedOrigins::parse(["http://127.0.0.1:9".to_string()])
-				.unwrap(),
-		))
-		.unwrap();
-		let rule = RealToolRule {
-			read_only_verified: true,
-			tool: aidash_domain::registry::EntityRef {
-				id: "tool".into(),
-				version: "1.0.0".into(),
-			},
-			endpoint,
-			allowed_actions: vec!["read".into()],
-			allowed_resources: vec!["fixture".into()],
-			secret: Some("key".into()),
-		};
-		let call = ToolCall {
-			id: "call-1".into(),
-			name: "tool".into(),
-			arguments: json!({"action":"read","resource":"fixture"}),
-		};
-		let secret = CallSecret::Brokered {
-			record: SecretRecord {
-				id: uuid::Uuid::now_v7(),
-				version: "3".into(),
-				host: "127.0.0.1".into(),
-			},
-			source: Arc::new(FixedRoute {
-				base: format!("{base}/v1/forward"),
-				token: "broker-token",
-			}),
-			rest: "rpc".into(),
-		};
-		let request = tools
-			.prepare(uuid::Uuid::now_v7(), &rule, &call, Some(&secret))
-			.await
-			.unwrap();
-		let (result, outcome) = request.send().await.unwrap();
-		assert_eq!(outcome, "real");
-		assert_eq!(result["path"], "/v1/forward/rpc");
-		assert_eq!(result["token"], "broker-token");
-		assert_eq!(result["authorization"], serde_json::Value::Null);
-		server.abort();
-		let _ = server.await;
-	}
-	#[tokio::test]
-	async fn workbench_classifies_broker_failures_without_exposing_the_body() {
-		let router = Router::new().fallback(|uri: Uri| async move {
-			let code = uri.path().trim_start_matches('/').to_owned();
-			(
-				axum::http::StatusCode::BAD_GATEWAY,
-				[
-					("x-aidash-broker-error", code),
-					("x-aidash-correlation", "trace-1".to_owned()),
-				],
-				"secret broker body",
-			)
-		});
-		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let base = format!("http://{}", listener.local_addr().unwrap());
-		let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-		for code in [
-			"secret_unavailable",
-			"secret_destination_refused",
-			"upstream_unreachable",
-			"rate_limited",
-			"broker_rejected",
-			"broker_unavailable",
-			"unexpected",
-		] {
-			let request = Request {
-				request: reqwest::Client::new().post(format!("{base}/{code}")),
-				brokered: true,
-			};
-			let result = Box::new(request).send().await;
-			match code {
-				"secret_unavailable" | "secret_destination_refused" => {
-					let (body, outcome) = result.unwrap();
-					assert_eq!(outcome, "failed");
-					assert_eq!(body, json!({"error": code}));
+#[async_trait]
+impl ScriptRunner for ScriptSandbox {
+	async fn example(
+		&self,
+		outside: &mut OutsideTx,
+		operation_id: Uuid,
+		version: &ScriptVersion,
+		input: &Value,
+	) -> Result<ScriptReceipt> {
+		let body = serde_json::to_value(wire::ScriptTest {
+			profile: wire::ScriptTestProfile::ScriptExample,
+			operation_id,
+			usage_tenant: version.workspace_id.to_string(),
+			program: program(version),
+			input: input.clone(),
+			mock_models: Default::default(),
+			seconds: self.example_seconds,
+		})?;
+		let limit = Duration::from_secs(u64::from(self.example_seconds.get()) + 60);
+		tokio::time::timeout(limit, async {
+			loop {
+				let value = self
+					.runner
+					.request(outside, "POST", wire::TEST_PATH, Some(&body))
+					.await?;
+				let receipt: ScriptReceipt = serde_json::from_value(value)?;
+				receipt
+					.check(operation_id)
+					.map_err(|reason| Error::Invalid(reason.into()))?;
+				if receipt.status != ScriptStatus::Running {
+					return Ok(receipt);
 				}
-				"upstream_unreachable" | "rate_limited" => {
-					let (body, outcome) = result.unwrap();
-					assert_eq!(outcome, "failed");
-					assert_eq!(
-						body,
-						json!({"error":"test Tool returned an HTTP error", "status":502})
-					);
-				}
-				"broker_rejected" => assert!(
-					matches!(result, Err(aidash_application::Error::BrokerRejected { correlation: Some(id) }) if id == "trace-1")
-				),
-				_ => assert!(
-					matches!(result, Err(aidash_application::Error::BrokerUnavailable { correlation: Some(id) }) if id == "trace-1")
-				),
+				tokio::time::sleep(Duration::from_secs(1)).await;
 			}
+		})
+		.await
+		.map_err(|_| Error::Conflict("Runner Script example timed out".into()))?
+	}
+
+	async fn start_or_poll(
+		&self,
+		outside: &mut OutsideTx,
+		request: &ScriptRun<'_>,
+	) -> std::result::Result<ScriptReceipt, ScriptFailure> {
+		if request.resumed {
+			return self
+				.observe(outside, request)
+				.await
+				.map_err(ScriptFailure::Transport);
 		}
-		server.abort();
-		let _ = server.await;
+		let (lease, proxy_credential) = self
+			.admit(outside, request, ScriptAction::Start)
+			.await
+			.map_err(ScriptFailure::Transport)?;
+		let run_id = lease.scope.id();
+		let body = wire::ScriptRun {
+			profile: wire::ScriptRunProfile::ScriptTool,
+			operation_id: request.operation_id,
+			scratch_space_id: run_id,
+			run_id,
+			node: request.call.workspace_id.to_string(),
+			program: program(request.version),
+			input: request.call.input.clone(),
+			proxy_credential,
+			private_files: true,
+			seconds: request.seconds,
+		};
+		self.runner
+			.pod(&lease)
+			.script_run(outside, &body)
+			.await
+			.map_err(|error| {
+				if let Some(refusal) = RunnerRefusal::before_dispatch(&error) {
+					ScriptFailure::Remote {
+						status: refusal.status,
+						message: refusal.code.to_string(),
+					}
+				} else {
+					ScriptFailure::Transport(error)
+				}
+			})
+	}
+
+	async fn stop(
+		&self,
+		outside: &mut OutsideTx,
+		request: &ScriptRun<'_>,
+	) -> Result<ScriptReceipt> {
+		let (lease, _) = self.admit(outside, request, ScriptAction::Stop).await?;
+		self.runner
+			.pod(&lease)
+			.script_stop(
+				outside,
+				&stop_request(request.operation_id, lease.scope.id()),
+			)
+			.await
 	}
 }
