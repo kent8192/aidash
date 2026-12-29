@@ -927,6 +927,40 @@ async fn the_port_settles_from_the_rows_and_not_from_the_callers_record(
 		requested_route: None,
 		cache_identity: None,
 	};
+	// An inference attempt belongs to the open Stint of its Run (execution/0155).
+	let mut tx = w.begin().await;
+	crate::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("stints"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"run_id",
+					"agent_id",
+					"agent_version",
+					"node",
+					"started_at",
+					"lease_owner",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(Uuid::new_v4()))
+					.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
+					.expr(Expr::current_timestamp())
+					.column(Alias::new("lease_owner"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("id").eq(Expr::value(w.run)))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	w.store
 		.record_usage_dispatch(&w.acme, &run, w.worker, &dispatch)
 		.await

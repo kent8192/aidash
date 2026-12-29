@@ -179,7 +179,7 @@ async fn initial_selects_approved_chatgpt_agent_using_entry_id(
 	.unwrap();
 	let identity_id = Uuid::new_v4();
 	let mapping_id = Uuid::new_v4();
-	let plan_id = Uuid::new_v4();
+	let plan_id = Uuid::now_v7();
 	let credential_id = issued.credential.id;
 	database
 		.fixture(async move |tx| {
@@ -251,7 +251,9 @@ async fn initial_selects_approved_chatgpt_agent_using_entry_id(
 						Expr::value("client-1"),
 						Expr::value("acct-1"),
 						Expr::value(format!("aidash-store/plan-connections/{plan_id}")),
-						Expr::value("v1"),
+						Expr::value(format!(
+							"aidash-store/plan-connections/{plan_id}/versions/1"
+						)),
 						Expr::value("active"),
 						Expr::value(now + Duration::hours(1)),
 						Expr::value(now + Duration::days(30)),

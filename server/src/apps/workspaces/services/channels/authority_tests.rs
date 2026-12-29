@@ -8,6 +8,7 @@ use crate::{
 	database::native,
 };
 use aidash_application::ports::blob_store::{BlobReader, BlobStore, PutResult};
+use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::capabilities::Digest;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -218,19 +219,21 @@ async fn png_decode_allows_credential_revocation_without_publishing(
 		unreachable!()
 	};
 	let paused = upload.pause().await;
+	// On a task of its own: the paused request holds the root of this one.
+	let (authorization, credential) = (upload.authorization.clone(), identity.credential_id);
 	let revoked = tokio::time::timeout(
 		WAIT,
-		test_root(async |outside| {
-			upload
-				.authorization
-				.revoke_credential(outside, "acme", identity.credential_id)
+		tokio::spawn(test_root(async move |outside| {
+			authorization
+				.revoke_credential(outside, "acme", credential)
 				.await
-		}),
+		})),
 	)
 	.await;
 	let result = paused.resume().await;
 	revoked
 		.expect("the Authority Change must commit while the decoder is paused")
+		.unwrap()
 		.unwrap();
 	assert!(
 		matches!(
@@ -395,7 +398,12 @@ async fn a_busy_upload_cannot_supply_a_version_check(#[future] database: Databas
 	let db = database.await;
 	let upload = Box::pin(Upload::new(&db, PNG)).await;
 	let paused = upload.pause().await;
-	let mut tx = db.begin_fixture().await;
+	// Another session: the request reads blobs, which its task may not do while
+	// it holds a transaction.
+	let pool = db.pool().await;
+	let mut tx = tokio::spawn(async move { pool.begin(&TEST_FIXTURE).await.unwrap() })
+		.await
+		.unwrap();
 	crate::database::lock_order::query_one(
 		tx.as_mut(),
 		crate::database::lock_order::LockResource::CoreTusUploads,
@@ -511,7 +519,7 @@ impl BlobStore for ObservedBlobs {
 		range: Option<std::ops::Range<u64>>,
 	) -> aidash_application::Result<Option<BlobReader>> {
 		let call = self.calls.fetch_add(1, Ordering::SeqCst);
-		if range.is_none() && call == 1 {
+		if range.is_none() && call == 0 {
 			self.reading.notify_one();
 			self.resume.notified().await;
 		}
@@ -564,6 +572,7 @@ impl BlobStore for ObservedBlobs {
 		generation: aidash_application::ports::blob_store::StorageGeneration,
 		range: Option<std::ops::Range<u64>>,
 	) -> aidash_application::Result<Option<aidash_application::ports::blob_store::BlobReader>> {
+		self.calls.fetch_add(1, Ordering::SeqCst);
 		self.inner
 			.get_at(io, tenant, digest, generation, range)
 			.await
@@ -655,17 +664,13 @@ async fn blob_io_is_protected_and_only_private_decoding_releases_the_policy(
 	blobs.resume.notify_one();
 	let paused = starting.await;
 	assert_eq!(try_policy_lock(&db).await.unwrap(), 1);
-	assert_eq!(blobs.calls.load(Ordering::SeqCst), 2);
+	assert_eq!(blobs.calls.load(Ordering::SeqCst), 1);
 	upload.assert_unpublished(&db).await;
 	let attachment = paused.resume().await.unwrap();
 	assert_eq!(attachment.description.as_deref(), Some("private image"));
 	assert_eq!(upload.attach().await.unwrap().id, attachment.id);
 	upload.assert_published(&db, attachment.id).await;
-	assert_eq!(
-		blobs.calls.load(Ordering::SeqCst),
-		2,
-		"only prefix and full read"
-	);
+	assert_eq!(blobs.calls.load(Ordering::SeqCst), 1, "only the full read");
 }
 
 #[rstest::rstest]

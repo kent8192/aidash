@@ -508,7 +508,8 @@ async fn failure_delivery_reconciles_the_authoritative_outcome(
 		assert_eq!(ended.causes.unrecorded_calls, unrecorded(false));
 		return;
 	}
-	let error = crate::Error::Conflict("delivery target busy".into());
+	// Only a transient failure is the Run's last transient error; a refusal is not.
+	let error = crate::Error::Unavailable("delivery target busy".into());
 	let detail = error.to_string();
 	world
 		.store
