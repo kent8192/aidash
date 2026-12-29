@@ -1902,6 +1902,78 @@ async fn a_paid_goal_judgment_survives_a_failed_home_verdict_write() {
 }
 
 #[tokio::test]
+async fn a_judge_that_met_a_provider_outage_asks_again_after_recovery() {
+	let mut fixture = goal_fixture();
+	let backend = fixture.backend.clone();
+	backend
+		.0
+		.goal_failures
+		.lock()
+		.unwrap()
+		.push_back(Error::Port(Box::new(provider_wait())));
+	backend
+		.0
+		.goal_replies
+		.lock()
+		.unwrap()
+		.push_back(r#"{"verdict":"met","reason":"Judged after recovery"}"#.into());
+	advance_sources(&mut fixture).await.unwrap();
+	let error = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(error.provider_outage(), "{error:?}");
+
+	// Another worker resumes from the most recent durable Run.
+	fixture.run = last_write(&fixture).1;
+	assert!(fixture.run.context.goal_judging.pending.is_none());
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	// One working request and two judge requests.
+	assert_eq!(backend.0.requests.lock().unwrap().len(), 3);
+	assert_eq!(
+		backend.0.goal_verdicts.lock().unwrap()[0].judgment.reason,
+		"Judged after recovery"
+	);
+}
+
+/// ADR 0161: a failed judge call is retried once, then the requester decides.
+#[rstest::rstest]
+#[case::once(1)]
+#[case::twice(2)]
+#[tokio::test]
+async fn a_refused_judge_call_is_retried_once_before_asking_the_requester(#[case] refusals: usize) {
+	let mut fixture = goal_fixture();
+	let backend = fixture.backend.clone();
+	backend
+		.0
+		.goal_failures
+		.lock()
+		.unwrap()
+		.extend((0..refusals).map(|_| Error::ProviderRejected {
+			status: 500,
+			reason: "judge failed".into(),
+		}));
+	backend
+		.0
+		.goal_replies
+		.lock()
+		.unwrap()
+		.push_back(r#"{"verdict":"met","reason":"Judged on the retry"}"#.into());
+	for _ in 0..2 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	// One working request and two judge requests.
+	assert_eq!(backend.0.requests.lock().unwrap().len(), 3);
+	if refusals == 1 {
+		assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	} else {
+		assert!(
+			matches!(&fixture.run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Human { .. }))
+		);
+		assert!(backend.0.goal_verdicts.lock().unwrap().is_empty());
+		assert!(backend.0.published.lock().unwrap().is_empty());
+	}
+}
+
+#[tokio::test]
 async fn unknown_goal_dispatch_requires_guidance_instead_of_another_charge() {
 	let mut fixture = goal_fixture();
 	fixture

@@ -1454,7 +1454,7 @@ PROTOCOLS = {
     "identity/services/identity.rs": {"lock_on_copy": {"begin_in_cell", "in_other_cell"}},
     "marketplace/services/management.rs": {"record_denial": {"begin_audit"}},
     "identity/services/node_purge/copy.rs": {"check": {"serializable_in_cell", "begin_in_cell", "in_other_cell"}},
-    "identity/services/node_purge/copy/shared.rs": {"subscribe": {"begin_in_cell"}, "refresh": {"serializable_in_cell"}},
+    "identity/services/node_purge/copy/shared.rs": {"subscribe": {"begin_in_cell"}, "refresh_in": {"serializable_in_cell"}, "refresh_under_claim": {"serializable_in_cell"}},
     "execution/repositories/egress/attachment.rs": {"authorize": {"begin_in_cell"}},
 }
 NON_CODE = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|r(#+)"[\s\S]*?"\1|"(?:[^"\\]|\\.)*"|\'[{}]\'')

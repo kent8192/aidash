@@ -308,14 +308,16 @@ pub(crate) async fn enqueue(
 	}
 	// A shared index lock keeps the generation fixed without waiting for an
 	// embedding call in progress, which holds the same shared lock. Admissions
-	// against the image limit serialize on their own short advisory lock.
+	// against the image limit serialize on their own short advisory lock. A
+	// reconfiguration comes here with the entries locked, but it also holds the
+	// index alone, so no other admission can have this lock.
 	let Some(index) =
 		crate::apps::knowledge::models::SemanticIndexe::locked_late(lease.tx(), thread, false)
 			.await?
 	else {
 		return Ok(0);
 	};
-	crate::database::lock_order::advisory_xact(
+	crate::database::lock_order::queries::advisory_xact_late(
 		lease.tx().as_mut(),
 		crate::database::lock_order::LockResource::AdvisoryAttachmentImage,
 		crate::database::lock_order::LockKey::Uuid(thread),

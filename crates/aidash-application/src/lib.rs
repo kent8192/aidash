@@ -609,6 +609,12 @@ impl Error {
 			|| source.is::<ports::cache::PrefixViolation>())
 	}
 
+	/// The provider answered a sent request with a failure that opened or joined
+	/// a shared outage, so a later attempt may ask again. Its cost stays unknown.
+	pub fn provider_outage(&self) -> bool {
+		matches!(self, Self::Port(source) if source.is::<recovery::DependencyWait>())
+	}
+
 	/// The provider's refusal to take the request now (#1403).
 	pub fn provider_throttle(&self) -> Option<&recovery::ProviderThrottle> {
 		match self {
