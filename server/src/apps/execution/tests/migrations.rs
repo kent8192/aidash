@@ -1335,23 +1335,32 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			assert_eq!(entry["source"], entry["target"], "{table}");
 		}
 	}
-	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+	// `ILIKE` is not leakproof, so PostgreSQL keeps it out of an index condition
+	// for every role that row-level security binds. The administrator shows that
+	// the copy carries a usable index, and the scoped role runs the search.
+	let admin = PgPool::connect(&postgres::database_admin_url(&second.url, "cell_test"))
 		.await
 		.unwrap();
+	let mut plans = admin.begin().await.unwrap();
 	sqlx::query("SET LOCAL enable_seqscan = off")
-		.execute(&mut *tx)
+		.execute(&mut *plans)
 		.await
 		.unwrap();
 	let search = "SELECT id FROM memory_documents WHERE body ILIKE '%cellverification%' OR title ILIKE '%cellverification%'";
 	let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {search}"))
-		.fetch_all(&mut *tx)
+		.fetch_all(&mut *plans)
 		.await
 		.unwrap();
+	plans.rollback().await.unwrap();
+	admin.close().await;
 	assert!(
 		plan.iter()
 			.any(|line| line.contains("memory_documents_full_text")),
 		"{plan:?}"
 	);
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
 	let found: Vec<Uuid> = sqlx::query_scalar(search)
 		.fetch_all(&mut *tx)
 		.await
@@ -3522,6 +3531,14 @@ async fn preprovisioned_extension_allows_database_scoped_migrations(
 		.execute(&admin)
 		.await
 		.unwrap();
+	// A deployment's owner role owns its database (deploy/postgres), so it may
+	// add a schema there, as the Runner journal does (ADR 0278).
+	sqlx::raw_sql(&format!(
+		"DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO {role}', current_database()); END $$"
+	))
+	.execute(&admin)
+	.await
+	.unwrap();
 	let url = postgres::with_login(&fixture.url, role);
 	let context = migration_context(url.as_str());
 	// Act: run the exact native bootstrap twice under the scoped role.

@@ -4506,7 +4506,6 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	// Match the chapter and the collector independently. Each item has its
 	// own Goal judge, and either chapter may reach the boundary first.
-	let mut collected = 0;
 	scenario.respond_with(move |request| {
 		let messages = request["messages"].to_string();
 		if messages.contains("You judge whether a task") {
@@ -4530,11 +4529,13 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			});
 		}
 		if tools.contains("work_return") {
-			collected += 1;
-			return Some(call(
-				"work_return",
-				json!({"content":format!("Collected summary {collected}.")}),
-			));
+			// Two chapters that end together reach the boundary in one Run, and
+			// one return then answers for both, so it names what it received.
+			let collected: String = (1..=2)
+				.filter(|chapter| messages.contains(&format!("Chapter {chapter} summary.")))
+				.map(|chapter| format!("Collected chapter {chapter}. "))
+				.collect();
+			return Some(call("work_return", json!({"content":collected.trim_end()})));
 		}
 		for chapter in 1..=2 {
 			if messages.contains(&format!("Item ID: ch-{chapter}")) {
@@ -4706,8 +4707,9 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 	.await;
 	assert_eq!(status, 200, "{cleared}");
 
-	// The first chapter can wake the Conductor before the second return.
-	// Keep the Card open until both returns reach its input ledger.
+	// The first chapter can wake the Conductor before the second returns.
+	// Keep the Card open until both chapters reach its input ledger.
+	let chapters = ["Collected chapter 1.", "Collected chapter 2."];
 	let waiting = scenario
 		.advance_until(|run| {
 			matches!(&run.state,
@@ -4723,7 +4725,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 		federation: scenario.runtime.clone(),
 	};
 	for _ in 0..50 {
-		if test_root(async |outside| {
+		let inputs = test_root(async |outside| {
 			scenario
 				.runtime
 				.store
@@ -4731,9 +4733,10 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 				.await
 		})
 		.await
-		.unwrap()
-		.iter()
-		.any(|input| input.content.contains("Collected summary 2."))
+		.unwrap();
+		if chapters
+			.iter()
+			.all(|chapter| inputs.iter().any(|input| input.content.contains(chapter)))
 		{
 			break;
 		}
@@ -4748,7 +4751,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 	})
 	.await
 	.unwrap();
-	for summary in ["Collected summary 1.", "Collected summary 2."] {
+	for summary in chapters {
 		assert!(
 			inputs.iter().any(|input| input.content.contains(summary)),
 			"{summary}"

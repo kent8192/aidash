@@ -1516,6 +1516,9 @@ async fn current_auth_checks_gate_card_and_replay_after_revision(
 		),
 		call("topology_apply", json!({"document": doc_v1.to_string()})),
 		call("work_handoff", json!({"instruction": "Submit auth-1."})),
+		// An answer while the team still works does not complete the Card (ADR 0195), so
+		// the Conductor may have to give it again.
+		say("Auth check complete."),
 		say("Auth check complete."),
 	]);
 	plan.requested_revision = Some(doc_v2.to_string());
