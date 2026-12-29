@@ -138,6 +138,11 @@ pub(crate) fn pod_name(b: &Value) -> Reply<String> {
 pub(crate) fn active(r: &Value) -> bool {
 	matches!(r["status"].as_str(), Some("queued" | "running")) || r["stop_pending"] == true
 }
+/// Whether an operation keeps its Pod from stopping as idle. What an ended
+/// command left behind has no time limit and stops with the Pod (ADR 0181).
+fn holds_pod(r: &Value) -> bool {
+	active(r) && r["kind"] != "left"
+}
 /// Whether nothing proved yet how the process of an operation ended.
 fn unproven(r: &Value) -> bool {
 	matches!(r["status"].as_str(), Some("queued" | "running"))
@@ -2216,12 +2221,39 @@ impl Controller {
 		}
 		crate::journal::remove(&path).map_err(|_| unavailable())
 	}
-	pub(crate) fn has_activity(&self, b: &Value) -> Reply<bool> {
+	/// How long the Pod incarnation `uid` has run no command, 0 while one holds
+	/// it. `None` while no command can run on it.
+	pub(crate) fn idle_seconds(&self, b: &Value, uid: &str) -> Reply<Option<u64>> {
+		let name = pod_name(b)?;
+		let state = match read(&self.space_file(&name)) {
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+			state => state.map_err(|_| unavailable())?,
+		};
+		let Some(last) = state["last_command_at"]
+			.as_f64()
+			.filter(|_| state["pod_uid"] == uid && state["admitted"] == true)
+		else {
+			return Ok(None);
+		};
+		if self.is_held(b)? {
+			return Ok(Some(0));
+		}
+		Ok(Some((now() - last).max(0.) as u64))
+	}
+	/// Whether a command, a timed process or a viewer keeps the Pod.
+	pub(crate) fn is_held(&self, b: &Value) -> Reply<bool> {
+		self.is_busy(b, holds_pod)
+	}
+	/// Whether anything still runs in the Pod, what a command left included.
+	fn has_activity(&self, b: &Value) -> Reply<bool> {
+		self.is_busy(b, active)
+	}
+	fn is_busy(&self, b: &Value, counts: fn(&Value) -> bool) -> Reply<bool> {
 		let name = pod_name(b)?;
 		Ok(self
 			.records()?
 			.iter()
-			.any(|r| r["pod"] == name && active(r))
+			.any(|r| r["pod"] == name && counts(r))
 			|| read(&self.space_file(&name))
 				.ok()
 				.and_then(|s| s["last_command_at"].as_f64())

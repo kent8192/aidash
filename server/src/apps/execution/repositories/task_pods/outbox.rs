@@ -19,7 +19,7 @@ use aidash_application::ports::blob_store::{
 	BlobStore, FencedBlobs as _, PutResult, StagedBlob, StorageGeneration,
 };
 use aidash_application::ports::capabilities::execution_pod::{
-	ExecutionPodError, ExecutionPodErrorCode,
+	ExecutionPodError, ExecutionPodErrorCode, ExecutionPodErrorRecovery as _, RunnerRefusal,
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::capabilities::Digest;
@@ -66,11 +66,53 @@ enum Outcome {
 	Answered(Option<Answer>),
 	/// No answer yet; ask again after this wait.
 	Repeat(chrono::Duration),
+	/// Only a person can end the Runner's refusal. Ask again after this wait,
+	/// and tell the workers that wait for the Pod (#2824).
+	Refused(chrono::Duration, Refusal),
 	/// The slot moved on: nobody waits for an answer any more.
 	Obsolete,
 	/// The copy was not where the catalogue said. It answers the command only
 	/// if the catalogue still says so when the answer is recorded.
 	CopyLost(CopyLost),
+}
+
+/// A Runner refusal as its command keeps it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Refusal {
+	code: String,
+	message: String,
+}
+
+/// The refusal that keeps the first Pod of `placement` from starting. Before
+/// the volume has a claim, only the outbox asks the Runner for the Pod, so its
+/// command is the one place that heard the answer.
+pub(super) async fn first_start_refusal(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	placement: &TaskPlacement,
+) -> Result<Option<RunnerRefusal>> {
+	let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
+	let commands = TaskLayerCommand::objects()
+		.filter(TaskLayerCommand::field_layer_id().eq(Some(placement.layer_id)))
+		.filter(TaskLayerCommand::field_command_kind().eq(lifecycle::LIFECYCLE_COMMANDS))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?;
+	tx.commit().await?;
+	for row in commands {
+		let Some(refusal) = row.refusal else { continue };
+		if let Command::EnsurePod { pod_generation, .. } = serde_json::from_value(row.command.0)?
+			&& pod_generation == placement.fence.pod_generation
+		{
+			let Refusal { code, message } = serde_json::from_value(refusal.0)?;
+			return Ok(Some(RunnerRefusal {
+				code: ExecutionPodErrorCode::from(code.as_str()),
+				message,
+				call: None,
+			}));
+		}
+	}
+	Ok(None)
 }
 
 /// A checkpoint's copy the store did not hold.
@@ -527,7 +569,14 @@ async fn settle(
 			}
 		}
 		Outcome::Obsolete => forget(&mut tx, row.id).await?,
-		Outcome::Repeat(after) => defer(&mut tx, &mut current, after).await?,
+		Outcome::Repeat(after) => {
+			current.refusal = None;
+			defer(&mut tx, &mut current, after).await?;
+		}
+		Outcome::Refused(after, refusal) => {
+			current.refusal = Some(reinhardt::db::orm::Json(serde_json::to_value(refusal)?));
+			defer(&mut tx, &mut current, after).await?;
+		}
 	}
 	tx.commit().await?;
 	Ok(settled)
@@ -881,24 +930,36 @@ async fn run_layer_with_outside(
 					tracing::debug!(%error, layer_id = %layer_id, "Task Pod ensure repeats");
 					// A worker asks for the Pod itself only once the volume has
 					// a claim. Before that, this is the only place that hears
-					// the refusal, so the commands waiting here learn it now.
-					if claim_uid.is_none()
-						&& let ExecutionPodError::Remote {
+					// the refusal, so whoever waits learns it from here.
+					match error {
+						ExecutionPodError::Remote {
 							code: code @ ExecutionPodErrorCode::AdmissionFailed,
 							message,
 							..
-						} = error
-					{
-						operations::pods::refuse_prepared(
-							outside,
-							store,
-							current.layer.task_id,
-							code,
-							&message,
-						)
-						.await?;
+						} if claim_uid.is_none() => {
+							operations::pods::refuse_prepared(
+								outside,
+								store,
+								current.layer.task_id,
+								code,
+								&message,
+							)
+							.await?;
+							Ok(repeat)
+						}
+						ExecutionPodError::Remote { code, message, .. }
+							if claim_uid.is_none() && code.wait_class().needs_person() =>
+						{
+							Ok(Outcome::Refused(
+								backoff(row.attempts),
+								Refusal {
+									code: code.to_string(),
+									message,
+								},
+							))
+						}
+						_ => Ok(repeat),
 					}
-					Ok(repeat)
 				}
 			}
 		}

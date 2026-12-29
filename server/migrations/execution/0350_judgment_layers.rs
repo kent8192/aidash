@@ -2,8 +2,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0349_judgment_layers", "execution")
-		.add_dependency("execution", "0348_drive_reads_by_run")
+	Migration::new("0350_judgment_layers", "execution")
+		.add_dependency("execution", "0349_first_pod_refusals")
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
 			table: "execution_task_layers".into(),

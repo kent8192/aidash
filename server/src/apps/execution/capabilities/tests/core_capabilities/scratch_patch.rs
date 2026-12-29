@@ -13,8 +13,9 @@ fn patch_dispatch() -> PatchDispatch {
 	PatchDispatch::default()
 }
 
-// Registry provider availability reads the Deployment profile from the process
-// environment. Give this test its own profile so it can seed the Scratch tools.
+// Registry provider availability reads the Deployment profile and settings from
+// the process environment. Give this test its own, so that the Registry is seeded
+// with the Scratch tools and Live previews.
 pub(super) async fn with_runner_profile() {
 	let root = tempfile::tempdir().unwrap();
 	let profile = root.path().join("profile.json");
@@ -28,13 +29,21 @@ pub(super) async fn with_runner_profile() {
 		.to_string(),
 	)
 	.unwrap();
+	let mut settings = common::settings_for("postgres://fixture@127.0.0.1:5432/unused");
+	settings.preview.domain = Some("preview-fixture.example".into());
+	std::fs::write(
+		root.path().join("base.toml"),
+		common::process_settings(&settings),
+	)
+	.unwrap();
 	let thread = std::thread::current();
 	let test = thread.name().expect("libtest names its test thread");
 	let output = tokio::process::Command::new(std::env::current_exe().unwrap())
 		.args(["--exact", test])
 		.env("AIDASH_CAPABILITY_PROFILE", profile)
 		// The Registry offers Live previews only with a preview domain.
-		.env("AIDASH_PREVIEW_DOMAIN", "preview-fixture.example")
+		.env("REINHARDT_SETTINGS_DIR", root.path())
+		.env("REINHARDT_ENV", "test")
 		.env("AIDASH_SCRATCH_PATCH_TEST_CHILD", "1")
 		.env("AIDASH_POLICY_WAIT_SECONDS", "10")
 		.env(

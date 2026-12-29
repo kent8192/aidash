@@ -3,7 +3,10 @@
 use crate::{
 	Error, Result,
 	apps::drives,
-	authorization::{access::Access, execution::required_access_for_run},
+	authorization::{
+		access::Access,
+		execution::{WorkerAuthority, required_access_for_run},
+	},
 	database::native::Decode,
 	store::Store,
 };
@@ -76,6 +79,7 @@ pub(super) async fn collect_without_attachments(
 	store: &Store,
 	scope: &TenancyScope,
 	run: &Run,
+	remote: Option<&WorkerAuthority>,
 	goal: Option<&str>,
 ) -> aidash_application::Result<Evidence> {
 	let mut evidence = publication_evidence(outside, store, scope, run, goal).await?;
@@ -89,26 +93,28 @@ pub(super) async fn collect_without_attachments(
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
 	let tenant = scope.tenant_name().map(|t| t.as_str().to_owned());
-	let mut access = required_access_for_run(outside, store, &run.metadata(), false).await?;
-	let result = async {
-		if run.is_local(store.deployment.as_str())
-			&& let Some(tenant) = tenant.as_deref()
-		{
-			evidence.drive_text_coverage =
-				collect_run_drive_text_coverage(&mut access, tenant, run).await?;
-		}
-		if !named.is_empty() {
-			let evidence_runs = command_runs(store, &mut access, run).await?;
-			for (index, span) in named.into_iter().enumerate() {
-				let result =
-					shell_result(store, &mut access, run, &evidence_runs, &span, index < 8).await?;
-				evidence.commands.push((span, result));
-			}
-		}
-		plan_run_layer_diff(store, &mut access, run).await
-	}
-	.await;
-	let layer_diff_plan = access.finish(result).await?;
+	// A Run executing for another Home has no grant of this Node's own; it reads
+	// under the authority its admission gave the step (ADR 0139).
+	let layer_diff_plan = if let Some(remote) = remote {
+		let mut call = remote.call(outside).await?;
+		let read = match call.access_mut() {
+			Ok(access) => read_under_access(store, access, run, named, None, &mut evidence).await,
+			Err(error) => Err(error),
+		};
+		call.end(read).await?
+	} else {
+		let mut access = required_access_for_run(outside, store, &run.metadata(), false).await?;
+		let read = read_under_access(
+			store,
+			&mut access,
+			run,
+			named,
+			tenant.as_deref(),
+			&mut evidence,
+		)
+		.await;
+		access.finish(read).await?
+	};
 	match layer_diff_plan {
 		Some(crate::apps::execution::repositories::task_pods::view::PlannedLayerDiff::Diff(
 			plan,
@@ -129,6 +135,31 @@ pub(super) async fn collect_without_attachments(
 		None => {}
 	}
 	Ok(evidence)
+}
+
+/// The part of the evidence that only the Run's own authority may read. `tenant`
+/// is that of a local Run.
+async fn read_under_access(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+	named: Vec<String>,
+	tenant: Option<&str>,
+	evidence: &mut Evidence,
+) -> Result<Option<crate::apps::execution::repositories::task_pods::view::PlannedLayerDiff>> {
+	if run.is_local(store.deployment.as_str())
+		&& let Some(tenant) = tenant
+	{
+		evidence.drive_text_coverage = collect_run_drive_text_coverage(access, tenant, run).await?;
+	}
+	if !named.is_empty() {
+		let evidence_runs = command_runs(store, access, run).await?;
+		for (index, span) in named.into_iter().enumerate() {
+			let result = shell_result(store, access, run, &evidence_runs, &span, index < 8).await?;
+			evidence.commands.push((span, result));
+		}
+	}
+	plan_run_layer_diff(store, access, run).await
 }
 
 async fn plan_run_layer_diff(
@@ -1265,29 +1296,44 @@ pub(crate) async fn recheck_conversation(access: &mut Access, run: &Run) -> Resu
 	Ok(())
 }
 
-pub(crate) async fn recheck_judgment(
-	outside: &mut aidash_application::OutsideTx,
+async fn recheck_judgment_under_access(
+	access: &mut Access,
 	store: &Store,
 	run: &Run,
 	model: &aidash_domain::registry::EntityRef,
 ) -> Result<()> {
-	let mut access = required_access_for_run(outside, store, &run.metadata(), true).await?;
-	let checked = async {
-		recheck_conversation(&mut access, run).await?;
-		crate::authorization::catalog::entry(&mut access, model, "model.infer").await?;
-		if let Some(state) = run.context.investigation.as_ref() {
-			for o in &state.observations {
-				if o.source_run.is_some_and(|id| id != run.id) {
-					return Err(Error::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::WrongScope,
-					));
-				}
-				recheck_observation(&mut access, store, run, o).await?;
+	recheck_conversation(access, run).await?;
+	crate::authorization::catalog::entry(access, model, "model.infer").await?;
+	if let Some(state) = run.context.investigation.as_ref() {
+		for o in &state.observations {
+			if o.source_run.is_some_and(|id| id != run.id) {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
+			recheck_observation(access, store, run, o).await?;
 		}
-		Ok(())
 	}
-	.await;
+	Ok(())
+}
+
+pub(crate) async fn recheck_judgment(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	run: &Run,
+	remote: Option<&WorkerAuthority>,
+	model: &aidash_domain::registry::EntityRef,
+) -> Result<()> {
+	if let Some(remote) = remote {
+		let mut call = remote.call(outside).await?;
+		let checked = match call.access_mut() {
+			Ok(access) => recheck_judgment_under_access(access, store, run, model).await,
+			Err(error) => Err(error),
+		};
+		return call.end(checked).await;
+	}
+	let mut access = required_access_for_run(outside, store, &run.metadata(), true).await?;
+	let checked = recheck_judgment_under_access(&mut access, store, run, model).await;
 	access.finish(checked).await
 }
 

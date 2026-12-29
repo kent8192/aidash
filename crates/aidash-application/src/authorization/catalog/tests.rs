@@ -18,6 +18,8 @@ struct Fixture {
 	/// Direct users every restriction admits.
 	restriction_admits: BTreeSet<String>,
 	restriction_checks: Vec<String>,
+	/// Whether the subject chain names no executing Agent.
+	agentless: bool,
 	calls: Vec<String>,
 }
 fn definition(id: &str) -> Value {
@@ -43,6 +45,7 @@ impl Fixture {
 			restricted_ids: BTreeSet::new(),
 			restriction_admits: BTreeSet::new(),
 			restriction_checks: vec![],
+			agentless: false,
 			calls: vec![],
 		}
 	}
@@ -66,7 +69,7 @@ impl CatalogScope for Fixture {
 		format!("user-of:{}", reference.id)
 	}
 	fn agent_subject(&self, agent: &EntityRef) -> Option<String> {
-		Some(format!("agent:{}", agent.id))
+		(!self.agentless).then(|| format!("agent:{}", agent.id))
 	}
 	async fn permits_restriction(
 		&mut self,
@@ -595,7 +598,7 @@ async fn a_delegated_closure_definition_is_restricted_to_its_nearest_agents() {
 		&reference("first"),
 		&admitted.kind,
 		"registry.read",
-		&[reference("b")],
+		&["agent:b".into()],
 	)
 	.await;
 	assert!(matches!(
@@ -662,6 +665,47 @@ async fn a_child_can_use_its_restricted_dependency_without_offering_it_to_its_pa
 	));
 	let offered = list(&mut scope, &Search::default()).await.unwrap();
 	assert!(offered.iter().all(|entry| entry.id != dependency.id));
+}
+
+/// The Conductor's scope has no Agent in its subject chain, so it names the
+/// consumer itself. Another Agent and the requester stay refused.
+#[rstest]
+#[case::exact("1.0.0")]
+#[case::latest("latest")]
+#[tokio::test]
+async fn a_scope_without_an_agent_resolves_a_dependency_for_a_named_subject(#[case] version: &str) {
+	let mut scope = Fixture::new();
+	scope.agentless = true;
+	scope.restricted_ids.insert("first".into());
+	scope.restriction_admits.insert("agent:child".into());
+	let kind = scope.documents[0]["kind"].as_str().unwrap().to_owned();
+	let dependency = EntityRef {
+		version: version.into(),
+		..reference("first")
+	};
+	for (subjects, allowed) in [
+		(vec!["agent:child".to_owned()], true),
+		(vec!["agent:other".to_owned()], false),
+		(
+			vec!["agent:child".to_owned(), "agent:other".to_owned()],
+			false,
+		),
+		(vec![], false),
+	] {
+		let resolved =
+			resolve_for(&mut scope, &dependency, &kind, "registry.read", &subjects).await;
+		if allowed {
+			assert_eq!(resolved.unwrap().id, dependency.id);
+		} else {
+			assert!(
+				matches!(
+					resolved,
+					Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+				),
+				"{subjects:?}"
+			);
+		}
+	}
 }
 
 #[rstest]

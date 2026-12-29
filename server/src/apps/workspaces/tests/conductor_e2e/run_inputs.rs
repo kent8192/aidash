@@ -257,20 +257,31 @@ async fn item_participant_reads_delivered_notice_and_item_post_without_missing_i
 	// a Task the Subnode creator handed over may cut the producer walk.
 	let mut saw_member_handoff = false;
 	for member in &runs {
-		let producer: Uuid = query_scalar(
-			&Query::select()
-				.column("producer_run_id")
+		let published = |column: &'static str| {
+			Query::select()
+				.column(column)
 				.from("authorization_publications")
 				.and_where(Expr::col("resource_kind").eq("task"))
 				.and_where(Expr::col("resource_id").eq(Expr::value(member.task_id)))
-				.and_where(Expr::col("audience_scope").eq("item"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
-		.await
-		.unwrap();
+				.to_string(PostgresQueryBuilder)
+		};
+		let producer: Uuid = query_scalar(&published("producer_run_id"))
+			.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+			.await
+			.unwrap();
+		let audience: String = query_scalar(&published("audience_scope"))
+			.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+			.await
+			.unwrap();
 		let creator = producer == scenario.run;
 		saw_member_handoff |= !creator;
+		// The item reaches its Participants. A Task that one of them claimed from
+		// another is its Run's own (ADR 0221).
+		assert!(
+			audience == "item" || (!creator && audience == "run"),
+			"Item Task {} handed over by {producer} reaches {audience}",
+			member.task_id
+		);
 		let walk: String = query_scalar(
 			&Query::select()
 				.column("walk")

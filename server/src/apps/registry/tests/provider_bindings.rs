@@ -482,6 +482,28 @@ async fn owner_ddl(database: &DatabaseFixture, sql: &str) {
 	owner.close().await;
 }
 
+/// The present descriptor check, `NOT VALID` included, to put back as it was.
+async fn tool_config_check(database: &DatabaseFixture) -> String {
+	let owner = sqlx::PgPool::connect(&database.owner_url).await.unwrap();
+	let check: String = sqlx::query_scalar(
+		"SELECT pg_get_constraintdef(oid) FROM pg_constraint
+		 WHERE conrelid = 'public.registry'::regclass AND conname = 'registry_tool_config'",
+	)
+	.fetch_one(&owner)
+	.await
+	.unwrap();
+	owner.close().await;
+	assert!(check.ends_with("NOT VALID"), "{check}");
+	check
+}
+
+/// Tools that `develop` deployed and that no build declares any more (ADR 0250).
+const RETIRED_READERS: [&str; 3] = [
+	"aidash.skill_list",
+	"aidash.skill_load",
+	"aidash.skill_read",
+];
+
 #[rstest]
 #[tokio::test]
 async fn develop_system_tools_survive_upgrade_seeding(#[future] database: DatabaseFixture) {
@@ -516,13 +538,16 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 				.get("en")
 				.is_some_and(|text| text.starts_with("Native "))
 			{
-				native
+				match native
 					.iter()
 					.find(|current| current.id == entry.id && current.version == entry.version)
-					.unwrap_or_else(|| {
-						panic!("missing deployed tool {}@{}", entry.id, entry.version)
-					})
-					.clone()
+				{
+					Some(current) => current.clone(),
+					// This build no longer declares the skill readers (ADR 0250). An
+					// upgraded deployment still holds their rows as it wrote them.
+					None if RETIRED_READERS.contains(&entry.id.as_str()) => entry,
+					None => panic!("missing deployed tool {}@{}", entry.id, entry.version),
+				}
 			} else {
 				entry
 			}
@@ -530,8 +555,15 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 		.collect::<Vec<_>>();
 	let mut connection = database.lease.handle();
 	// A deployed database held these rows before registry/0068 added its NOT
-	// VALID check, so write them the way an upgrade meets them: with the check
-	// absent, then restored without validating existing rows.
+	// VALID check and before registry/0145 retired the Skill readers from the
+	// descriptor check, so write them the way an upgrade meets them: with the
+	// checks absent, then restored without validating existing rows.
+	let tool_config = tool_config_check(&database).await;
+	owner_ddl(
+		&database,
+		"ALTER TABLE public.registry DROP CONSTRAINT registry_tool_config",
+	)
+	.await;
 	owner_ddl(
 		&database,
 		include_str!(
@@ -558,6 +590,11 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 		include_str!(
 			"../../../../migrations/registry/sql/forward/0068_reject_new_compaction_deciders.sql"
 		),
+	)
+	.await;
+	owner_ddl(
+		&database,
+		&format!("ALTER TABLE public.registry ADD CONSTRAINT registry_tool_config {tool_config}"),
 	)
 	.await;
 	test_root(async |outside| registry.seed_system(outside).await)

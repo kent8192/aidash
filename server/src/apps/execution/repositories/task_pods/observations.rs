@@ -11,7 +11,7 @@ use aidash_application::{
 use aidash_domain::scratch::base_update::BaseUpdate;
 use aidash_domain::scratch::lifecycle::observation::ORPHAN_VOLUME_GRACE;
 use aidash_domain::scratch::lifecycle::{
-	Ignored, Incarnation, Observation, ObservationKind, PodEndReason,
+	IDLE_STOP, Ignored, Incarnation, Observation, ObservationKind, PodEndReason,
 };
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -94,6 +94,9 @@ struct SnapshotPod {
 	/// Observed base-image compatibility and update window (ADR 0235).
 	#[serde(default)]
 	base: Option<BaseObservation>,
+	/// Seconds since the last command ended, 0 while the Pod is held.
+	#[serde(default)]
+	idle_seconds: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -168,6 +171,8 @@ pub(super) struct Report {
 	pub(super) capacity: Option<Option<PodCapacityReport>>,
 	/// Present for a snapshot entry when the Runner observed base-image metadata.
 	pub(super) base: Option<BaseObservation>,
+	/// The Pod is ready and has run no command for [`IDLE_STOP`].
+	pub(super) idle: bool,
 }
 
 impl Report {
@@ -177,6 +182,7 @@ impl Report {
 			reservation: None,
 			capacity: None,
 			base: None,
+			idle: false,
 		}
 	}
 }
@@ -263,6 +269,10 @@ pub(crate) async fn poll(outside: &mut aidash_application::OutsideTx, store: &St
 			reservation: pod.reservation,
 			capacity: Some(pod.capacity),
 			base: pod.base.clone(),
+			idle: pod.ready
+				&& pod
+					.idle_seconds
+					.is_some_and(|idle| idle >= IDLE_STOP.num_seconds() as u64),
 		});
 	}
 	let recorded = recorded_nodes(&pods)?;
@@ -834,6 +844,15 @@ async fn ingest_report(
 					report,
 				)
 				.await?;
+				// The Runner refuses the freeze when a command came meanwhile, and
+				// the next poll asks again (ADR 0181, ADR 0278).
+				if report.idle
+					&& current && let Some(generation) = observation.pod_generation
+					&& applied.step.slot.can_stop_idle(generation)
+				{
+					applied =
+						lifecycle::apply_rows(tx, applied.rows, &Event::IdleStop, now).await?;
+				}
 				if current
 					&& matches!(observation.kind, ObservationKind::PodStarted { .. })
 					&& let Some(base) = &report.base

@@ -588,6 +588,10 @@ pub struct SnapshotPod {
 	pub capacity: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub base: Option<BaseObservation>,
+	/// Whole seconds since the last command ended, 0 while one or a viewer
+	/// holds the Pod. Absent until a command can run on it (ADR 0181).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub idle_seconds: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

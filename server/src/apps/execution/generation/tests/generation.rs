@@ -486,6 +486,11 @@ async fn unpinned_drive_search_returns_paths_twice_without_spending_the_embeddin
 		f.config.deployment.as_str(),
 		&mut spec["template"]["config"],
 	);
+	// The changed definition no longer matches the normalization it was read with.
+	spec["template"]
+		.as_object_mut()
+		.unwrap()
+		.remove("binding_normalization");
 	spec["approval_required"] = json!(false);
 	spec["embedding"] = json!({"provider":provider,"calls_per_agent":1,"call_budget":1});
 	let (status, policy) = post(

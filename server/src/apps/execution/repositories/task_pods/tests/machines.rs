@@ -985,6 +985,71 @@ async fn a_new_runner_boot_with_a_complete_snapshot_reaches_the_same_slot(
 	assert_eq!(a, b);
 }
 
+/// The Runner reports how long a Pod ran no command and the server stops it
+/// after five minutes (ADR 0181). It asks once, however often the poll repeats.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_pod_without_a_command_for_five_minutes_is_asked_to_stop_once(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let reply = Arc::new(Mutex::new(Value::Null));
+	let endpoint = observation_runner(reply.clone()).await;
+	let rig = Rig::new(&db, Some(&endpoint)).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let snapshot = |ready: bool, idle: Option<u64>| {
+		let mut pod = json!({
+			"pod_id": placed.fence.pod_id,
+			"task_layer_id": layer,
+			"pod_generation": placed.fence.pod_generation,
+			"task_generation": placed.fence.task_generation,
+			"uid": "uid-1",
+			"node": "node-1",
+			"ready": ready,
+			"claim_uid": "claim-1",
+			"reservation": {"cpu_millis": 250, "memory_bytes": 536870912},
+			"capacity": null
+		});
+		if let Some(idle) = idle {
+			pod["idle_seconds"] = json!(idle);
+		}
+		json!({
+			"boot": Uuid::new_v4(),
+			"next": 1,
+			"observed_at": Utc::now().timestamp(),
+			"settled_at": Utc::now().timestamp() - 60,
+			"complete": true,
+			"snapshot": {
+				"pods": [pod],
+				"volumes": [{"task_layer_id": layer, "claim_uid": "claim-1", "bytes": 21474836480_u64}],
+				"nodes": [{"name": "node-1", "uid": "node-uid", "boot_id": "boot-1"}]
+			},
+			"observations": []
+		})
+	};
+	let stop = Command::IdleStop {
+		pod_generation: placed.fence.pod_generation,
+	};
+	let asked = async |ready, idle| {
+		*reply.lock().unwrap() = snapshot(ready, idle);
+		poll(&rig.store).await.unwrap();
+		let commands = rig.commands(layer).await;
+		commands.iter().filter(|command| **command == stop).count()
+	};
+	assert_eq!(asked(true, None).await, 0, "an unknown idle time");
+	assert_eq!(asked(true, Some(299)).await, 0);
+	assert_eq!(asked(false, Some(300)).await, 0, "a Pod that is not ready");
+	assert_eq!(asked(true, Some(300)).await, 1);
+	assert_eq!(
+		asked(true, Some(305)).await,
+		1,
+		"the request is still queued"
+	);
+	let slot = rig.slot(layer).await;
+	assert_eq!(slot.pod.unwrap().state, PodState::Running);
+}
+
 /// The current Pod can be unschedulable while the old generation still
 /// counts against capacity. Confirming its retirement frees only that Pod.
 #[rstest::rstest]

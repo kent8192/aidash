@@ -3931,9 +3931,9 @@ async fn settle_ended_bound_item_in_tx(
 	let pass = settled
 		.settle_queue(&state.document, &item, &content, u64::from(max_rounds))
 		.map_err(|e| Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused()))?;
-	// The Journal refuses delivery into a stopped queue or to a stopped
-	// Participant, and a notice needs a live seat. A stop must still
-	// succeed, so drop the work as before in those cases.
+	// The Journal refuses delivery to a stopped Participant, and a notice needs
+	// a live seat. A stop must still succeed, so drop the work in those cases.
+	// A closed queue still returns its bound work (ADR 0244 §6).
 	let undeliverable = |id: &String| {
 		!(state.runtime.members.contains_key(id)
 			|| state.runtime.draining_members.contains_key(id)
@@ -3950,16 +3950,11 @@ async fn settle_ended_bound_item_in_tx(
 			.filter_map(|notice| notice.recipient.as_ref())
 			.any(undeliverable)
 		|| (state.stream.is_some()
-			&& (state
-				.state
-				.queues
-				.get(queue_name)
-				.is_some_and(|q| q.state.stopped)
-				|| pass
-					.notices
-					.iter()
-					.filter_map(|notice| notice.recipient.as_ref())
-					.any(|id| state.state.inactive_participants.contains(id))))
+			&& pass
+				.notices
+				.iter()
+				.filter_map(|notice| notice.recipient.as_ref())
+				.any(|id| state.state.inactive_participants.contains(id)))
 	{
 		state.runtime.work.drop_bound_item(item_id);
 		return Ok(false);

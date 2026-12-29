@@ -632,7 +632,11 @@ async fn context(
 		)
 		.await?;
 		settings.task_reservation = effective.reservation;
-		let binding = task_pods::existing(&mut **tx, space.id, task).await?;
+		let binding = match waiter {
+			// The worker settles commands that were sent before the Task ended.
+			Waiter::Sweep => task_pods::answering(&mut **tx, space.id, task).await?,
+			Waiter::Step => task_pods::existing(&mut **tx, space.id, task).await?,
+		};
 		tx.commit().await?;
 		binding
 	};

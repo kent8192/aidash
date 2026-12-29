@@ -33,17 +33,20 @@ pub async fn resolve(
 
 /// Resolve a dependency for its direct consumers while retaining the caller's
 /// policy and credential scope. Apply the restriction to every candidate.
+/// `subjects` are the consumers' full subjects, so a caller whose own subject
+/// chain names no Agent (the Conductor acts as the requester) can still plan for
+/// an Agent. Empty when the caller uses the definition itself.
 pub async fn resolve_for(
 	scope: &mut dyn CatalogScope,
 	reference: &EntityRef,
 	kind: &str,
 	action: &str,
-	users: &[EntityRef],
+	subjects: &[String],
 ) -> Result<Entry> {
 	use aidash_domain::registry::{bindings::reference_kind_matches, newest_stable};
 
 	if !reference.is_latest() {
-		let entry = closure_entry(scope, reference, action, users).await?;
+		let entry = consumer_entry(scope, reference, action, subjects).await?;
 		return if reference_kind_matches(kind, &entry.kind) {
 			Ok(entry)
 		} else {
@@ -65,8 +68,8 @@ pub async fn resolve_for(
 		if !scope.active(candidate).await? {
 			continue;
 		}
-		let admitted = match closure_entry(scope, &EntityRef::from(candidate), action, users).await
-		{
+		let candidate = EntityRef::from(candidate);
+		let admitted = match consumer_entry(scope, &candidate, action, subjects).await {
 			Ok(admitted) => admitted,
 			Err(
 				Error::ForbiddenBecause(_)
@@ -83,6 +86,19 @@ pub async fn resolve_for(
 		}
 	}
 	Err(catalog_refusal(action))
+}
+
+/// [`entry`] for the named `subjects`, or for the scope's own direct user.
+async fn consumer_entry(
+	scope: &mut dyn CatalogScope,
+	reference: &EntityRef,
+	action: &str,
+	subjects: &[String],
+) -> Result<Entry> {
+	if subjects.is_empty() {
+		return admit(scope, reference, action, None, &[]).await;
+	}
+	admit_for(scope, reference, action, None, subjects).await
 }
 
 /// [`entry`] for a definition pinned in an executing agent's Binding closure.

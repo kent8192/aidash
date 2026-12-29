@@ -7,8 +7,8 @@ ceilings, and per-Task/per-queue overrides, plus the conditional
 `cell_notice_judgment_settings` trigger so Cell cache invalidation fires on
 updates. Adding the PostgreSQL conditional trigger uses raw SQL because
 Reinhardt migrations cannot express `WHEN (OLD IS DISTINCT FROM NEW)` triggers;
-reversal drops the trigger and column. `execution/0349_judgment_layers` (after
-`execution/0348_drive_reads_by_run`) adds the nullable UUID column
+reversal drops the trigger and column. `execution/0350_judgment_layers` (after
+`execution/0349_first_pod_refusals`) adds the nullable UUID column
 `execution_task_layers.judgment_source` to bind isolated Judge test Layers to
 their source Layer without folding back; it uses only typed Reinhardt operations.
 
@@ -2022,3 +2022,9 @@ adds `public.aidash_lock_node_name(text, text)` so `aidash_worker` can acquire
 the `FOR KEY SHARE` lock on `node_names` during Node purge without table-level
 `UPDATE` privileges on Directory-owned `node_names`. Reversal drops only the
 function.
+
+`execution/0349_first_pod_refusals` (after `execution/0348_drive_reads_by_run`,
+#2824) adds the nullable `execution_task_layer_commands.refusal`. An `EnsurePod`
+command keeps the Runner refusal there that only a person can end, so that a
+worker waiting for the first volume claim can read it. Rolling it back drops the
+column and the refusals it holds.

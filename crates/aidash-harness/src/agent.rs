@@ -2488,10 +2488,11 @@ impl<'a> Executor<'a> {
 				.save_run(run, token, RunEventKind::IndependentReadingRequired)
 				.await;
 		}
-		// Read before the retry state is cleared: this attempt may degrade an
-		// unavailable thread slot when it is the last one (ADR 0059).
+		// This attempt may degrade an unavailable thread slot when it is the last
+		// one (ADR 0059). The retry count stays for the whole attempt, because the
+		// dispatch of a tool saves the Run before the call can fail. The save that
+		// ends the step or records progress resets it (see `Run::worker_snapshot`).
 		let degrade_on_outage = run.recovery.degrades_on_outage();
-		run.recovery.retry = None;
 		// The count survives lease-retaining checkpoints of this step; the save
 		// that ends the step resets it (see `Run::worker_snapshot`).
 		let lease_recoveries = run.recovery.lease_recoveries;
