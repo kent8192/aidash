@@ -193,7 +193,7 @@ impl Server {
         "cpu":2,"host_tasks":512,"processes":128,"memory_bytes":2147483648_u64,"working_bytes":4096,"temporary_bytes":4096,
         "namespace":"sandbox","preview_port":8080,"handover_port":8080,"proxy_endpoint":"http://192.0.2.20:3128","pod_image":image,"helper_image":image,
         "storage_class":"csi","proxy_namespace":"app","proxy_selector":{"app":"proxy"},"preview_namespace":"app","preview_selector":{"app":"preview"},"resolved_image_source":"imageVolume",
-        "external_agent_jobs":{"image":image,"storage_class":"csi","proxy_ip":"192.0.2.20","proxy_port":3128}});
+        "external_agent_jobs":{"image":image,"proxy_ip":"192.0.2.20","proxy_port":3128,"control_endpoint":"http://192.0.2.30:8080"}});
 		if let Some(map) = overrides.as_object() {
 			let target = cfg.as_object_mut().unwrap();
 			for (k, v) in map {
@@ -300,9 +300,12 @@ async fn server_requests_through_tcp() {
 	// The recorded script still runs, so its answer comes only when the hold ends.
 	let brief = json!({"script_answer_seconds": 1});
 	let server = Server::start_with(&cluster, root.path(), brief).await;
-	// The corpus names one claim that no Pod has mounted yet.
+	// The corpus names one Pod-owned ephemeral claim UID (`...0015`) for both
+	// generation 1 and generation 2 in the fixture choreography.
 	let claim = wire(&response("pod_ensure"))["claim"].clone();
 	let claim = claim.as_str().unwrap();
+	let next_claim = wire(&response("pod_ensure_next_generation"))["claim"].clone();
+	let next_claim = next_claim.as_str().unwrap();
 	let release = &request("layer_release")["body"];
 	cluster.put_claim(
 		serde_json::from_value(json!({
@@ -356,11 +359,22 @@ async fn server_requests_through_tcp() {
 				*cluster.example.lock().unwrap() = cluster::Example::Exit(0, frame);
 			}
 			"layer_prune" => cluster.bind(claim),
-			"layer_release" => mounted = cluster.claim(claim),
-			// The next generation names the claim the corpus released before.
+			"pod_stop" => mounted = cluster.claim(claim),
+			// Simulate a claim still awaiting CSI finalizer cleanup after pod_stop
+			// so the corpus exercises explicit layer_release confirmation.
+			"layer_release" => {
+				assert!(cluster.claim(claim).is_none());
+				let mut lingering = mounted.clone().unwrap();
+				lingering.metadata.owner_references = None;
+				cluster.put_claim(lingering);
+			}
+			// The next generation runs on its own Pod-owned ephemeral claim.
 			"pod_ensure_next_generation" => {
 				assert!(cluster.claim(claim).is_none());
-				cluster.put_claim(mounted.take().unwrap());
+				let mut next = mounted.take().unwrap();
+				next.metadata.name = Some(next_claim.to_owned());
+				next.metadata.owner_references = None;
+				cluster.put_claim(next);
 			}
 			_ => {}
 		}
@@ -2769,13 +2783,14 @@ async fn task_pod_observations_reports_snapshot_generations_and_pod_gone() {
 		assert!(relisted["base"][key].is_null(), "{key}");
 	}
 
-	// The end of the Pod is an event that names its UID and generations.
+	// The end of the Pod is an event that names its UID and generations, and
+	// Kubernetes garbage-collects its Pod-owned ephemeral claim (ADR 0278).
 	cluster.evict(pod_name);
 	let third = restarted
 		.call(&since(&second["boot"], &second["next"]), None)
 		.await;
 	assert_eq!(third["snapshot"]["pods"], json!([]));
-	assert_eq!(third["snapshot"]["volumes"][0]["claim_uid"], claim_uid);
+	assert_eq!(third["snapshot"]["volumes"], json!([]));
 	let events = third["observations"].as_array().unwrap();
 	assert_eq!(events.len(), 1, "{events:?}");
 	assert_eq!(events[0]["kind"], "pod_gone");

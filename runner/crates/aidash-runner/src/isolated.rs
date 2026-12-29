@@ -516,9 +516,126 @@ impl Controller {
 	fn isolated_output_dir(&self, op: Uuid) -> PathBuf {
 		self.isolated_root().join(format!("{op}.files"))
 	}
+	fn isolated_output_journal_dir(&self, op: Uuid) -> PathBuf {
+		self.isolated_root().join("outputs").join(op.to_string())
+	}
+	fn isolated_output_journal_key(op: Uuid, object_id: &str) -> String {
+		format!("isolated/outputs/{op}/{object_id}.json")
+	}
 	fn drop_isolated_files(&self, op: Uuid) {
 		let _ = fs::remove_file(self.isolated_input_path(op));
-		let _ = fs::remove_dir_all(self.isolated_output_dir(op));
+		let output_dir = self.isolated_output_dir(op);
+		let journal_dir = self.isolated_output_journal_dir(op);
+		if let Some(pg) = &self.postgres_journal {
+			let mut ids = std::collections::BTreeSet::new();
+			if let Ok(entries) = fs::read_dir(&output_dir) {
+				for entry in entries.flatten() {
+					if let Some(name) = entry.file_name().to_str() {
+						ids.insert(name.to_owned());
+					}
+				}
+			}
+			if let Ok(entries) = fs::read_dir(&journal_dir) {
+				for entry in entries.flatten() {
+					if let Some(name) = entry.file_name().to_str()
+						&& let Some(object_id) = name.strip_suffix(".json")
+					{
+						ids.insert(object_id.to_owned());
+					}
+				}
+			}
+			for object_id in ids {
+				let key = Self::isolated_output_journal_key(op, &object_id);
+				if let Err(err) = pg.delete_relative(&key) {
+					tracing::warn!(%err, %key, "failed to delete persisted Document output");
+				}
+			}
+		}
+		let _ = fs::remove_dir_all(output_dir);
+		let _ = fs::remove_dir_all(journal_dir);
+	}
+	fn isolated_output_entry_op(key: &str) -> Option<(Uuid, &str)> {
+		let rest = key.strip_prefix("isolated/outputs/")?;
+		let (op_str, file_name) = rest.split_once('/')?;
+		if file_name.is_empty() || file_name.contains('/') || !file_name.ends_with(".json") {
+			return None;
+		}
+		Some((Uuid::parse_str(op_str).ok()?, file_name))
+	}
+	fn isolated_output_reclaimable(&self, op: Uuid) -> bool {
+		for prefix in ["document", "query"] {
+			let path = self.isolated_root().join(format!("{prefix}-{op}.json"));
+			match path.try_exists() {
+				Ok(false) => continue,
+				// Fail closed if metadata cannot be read so live outputs are never deleted.
+				Err(_) => return false,
+				Ok(true) => {
+					let Ok(record) = read(&path) else {
+						return false;
+					};
+					let acknowledged = record["acknowledged"] == true;
+					let confirmed_cancelled =
+						record["status"] == "cancelled" && record["termination_confirmed"] == true;
+					if !acknowledged && !confirmed_cancelled {
+						return false;
+					}
+				}
+			}
+		}
+		true
+	}
+	/// Reclaim persisted `isolated/outputs/{op}/*.json` entries whose operation
+	/// is already acknowledged, confirmed-cancelled, or released. Queries
+	/// PostgreSQL directly so retries succeed even after local output
+	/// directories were removed or the Runner was replaced (ADR 0278).
+	///
+	/// Database calls run on the blocking pool: this shares a task with lease
+	/// expiry supervision, which must still step down while PostgreSQL stalls.
+	pub(crate) async fn gc_isolated_outputs(&self) {
+		let Some(pg) = &self.postgres_journal else {
+			return;
+		};
+		if pg.fencing_epoch().is_none() {
+			return;
+		}
+		let lister = pg.clone();
+		let listed =
+			tokio::task::spawn_blocking(move || lister.list_keys_with_prefix("isolated/outputs/"))
+				.await
+				.unwrap_or_else(|err| Err(std::io::Error::other(err)));
+		let keys = match listed {
+			Ok(keys) => keys,
+			Err(err) => {
+				tracing::warn!(%err, "failed to list persisted isolated output keys for GC");
+				return;
+			}
+		};
+		for key in keys {
+			let Some((op, file_name)) = Self::isolated_output_entry_op(&key) else {
+				continue;
+			};
+			// Held through the deletion so the operation cannot be submitted
+			// again under the same key between the decision and the delete.
+			let _guard = self.isolated_lock.lock().await;
+			if !self.isolated_output_reclaimable(op) {
+				continue;
+			}
+			let deleter = pg.clone();
+			let target = key.clone();
+			let deleted = tokio::task::spawn_blocking(move || deleter.delete_relative(&target))
+				.await
+				.unwrap_or_else(|err| Err(std::io::Error::other(err)));
+			if let Err(err) = deleted {
+				tracing::warn!(%err, %key, "deferred deletion of acknowledged isolated output");
+				if pg.fencing_epoch().is_none() {
+					return;
+				}
+				continue;
+			}
+			let journal_dir = self.isolated_output_journal_dir(op);
+			let _ = fs::remove_file(journal_dir.join(file_name));
+			let _ = fs::remove_dir(&journal_dir);
+		}
 	}
 	fn check_staging_disk(&self, incoming: u64) -> Reply<()> {
 		if incoming == 0 {
@@ -631,7 +748,7 @@ impl Controller {
 				if name.starts_with("script-") && name.ends_with(".json") {
 					// Its Pod is gone now, and an example test may run again.
 					if read(&path)?["termination_confirmed"] != true {
-						fs::remove_file(&path)?;
+						crate::journal::remove(&path)?;
 					}
 					continue;
 				}
@@ -1534,13 +1651,23 @@ impl Controller {
 		};
 		let dir = self.isolated_output_dir(op);
 		for (object, data) in outputs {
-			let data = data.as_str().and_then(|data| STANDARD.decode(data).ok());
-			let data = data.ok_or_else(unavailable)?;
+			let Some(b64) = data.as_str() else {
+				return Err(unavailable());
+			};
+			let decoded = STANDARD.decode(b64).map_err(|_| unavailable())?;
+			if let Some(pg) = &self.postgres_journal {
+				// Persist output bytes in PostgreSQL before advertising a
+				// durable completion receipt so failover/rollout retains them
+				// without a journal PVC (ADR 0278).
+				let key = Self::isolated_output_journal_key(op, object);
+				pg.put_relative(&key, &json!({ "data": b64 }))
+					.map_err(unwritten)?;
+			}
 			mkdir(&dir)
 				.and_then(|()| {
 					#[cfg(test)]
 					tests::space(&dir)?;
-					fs::write(dir.join(object), data)
+					fs::write(dir.join(object), decoded)
 				})
 				.map_err(unwritten)?;
 		}
@@ -1863,7 +1990,7 @@ impl IsolatedControl for Controller {
 		let submission_id = record["submission_id"].as_str().map(str::to_owned);
 		self.drop_isolated_files(op);
 		if record["release_on_ack"] == true {
-			let _ = fs::remove_file(&path);
+			let _ = crate::journal::remove(&path);
 		} else {
 			acknowledge(&mut record);
 			persist(&path, &record)?;
@@ -1893,13 +2020,34 @@ impl IsolatedControl for Controller {
 		if offset > output.size {
 			return Err(bad());
 		}
-		let mut f = File::open(self.isolated_output_dir(op).join(&output.object_id))
-			.map_err(|_| unavailable())?;
-		f.seek(SeekFrom::Start(offset)).map_err(|_| unavailable())?;
-		let mut buf = Vec::new();
-		f.take(CHUNK_LIMIT as u64)
-			.read_to_end(&mut buf)
-			.map_err(|_| unavailable())?;
+		let local_path = self.isolated_output_dir(op).join(&output.object_id);
+		let buf = match File::open(&local_path) {
+			Ok(mut f) => {
+				f.seek(SeekFrom::Start(offset)).map_err(|_| unavailable())?;
+				let mut buf = Vec::new();
+				f.take(CHUNK_LIMIT as u64)
+					.read_to_end(&mut buf)
+					.map_err(|_| unavailable())?;
+				buf
+			}
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+				// After failover or rolling replacement, read the hydrated
+				// PostgreSQL-persisted output bundle instead of failing.
+				let journal_path = self
+					.isolated_output_journal_dir(op)
+					.join(format!("{}.json", output.object_id));
+				let entry = recorded(&journal_path, ABSENT_JOB)?;
+				let b64 = entry["data"].as_str().ok_or_else(unavailable)?;
+				let bytes = STANDARD.decode(b64).map_err(|_| unavailable())?;
+				let start = usize::try_from(offset).map_err(|_| bad())?;
+				if start > bytes.len() {
+					return Err(bad());
+				}
+				let end = start.saturating_add(CHUNK_LIMIT).min(bytes.len());
+				bytes[start..end].to_vec()
+			}
+			Err(_) => return Err(unavailable()),
+		};
 		Ok(DocumentChunk {
 			data: STANDARD.encode(&buf),
 			offset,

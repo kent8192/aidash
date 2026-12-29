@@ -726,6 +726,8 @@ impl Federation {
 			deployment,
 			endpoint: "http://localhost:8080".into(),
 			database_url: "postgres://localhost/test".into(),
+			database_auth_mode: aidash_domain::workload::DatabaseAuthMode::Local,
+			expected_database_role: None,
 			nats_url: "nats://localhost:4222".into(),
 			web_dir: "web/dist".into(),
 			lease_seconds: 30,

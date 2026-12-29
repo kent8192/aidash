@@ -77,6 +77,25 @@ def packed(files):
     return out.getvalue()
 
 
+def app_pod_policy():
+    """The App Pods' NetworkPolicy, as the chart renders it."""
+    values = {"deployment": {"id": "aidash://local"}, "existingSecret": "runtime",
+              "capabilities": {"storage": {"type": "gcs", "bucket": "capabilities"}},
+              "preview": {"enabled": True, "inProcess": False, "domain": "localhost"},
+              "execution": {"sandboxNamespace": SANDBOX, "sandboxImage": "sandbox" + PIN,
+                            "guard": {"enabled": True, "image": "guard" + PIN},
+                            "runner": {"enabled": True, "image": "runner" + PIN, "appPods": {"image": "apps" + PIN}},
+                            "pods": {"enabled": True, "helperImage": "helper" + PIN, "storageClassName": "scratch"},
+                            "egress": {"enabled": True, "clusterIP": "10.96.0.90", "port": 8080}}}
+    rendered = subprocess.run(
+        ["helm", "template", "aidash", ROOT / "deploy/helm/aidash", "--namespace", GATEWAYS,
+         "--show-only", "templates/preview.yaml", "--kube-version", "1.37.0", "-f", "-"],
+        input=json.dumps(values), capture_output=True, text=True, check=True).stdout
+    documents = [part for part in rendered.split("\n---\n") if "name: aidash-app-pods\n" in part]
+    assert len(documents) == 1, rendered
+    return documents[0]
+
+
 class Cluster:
     def __init__(self, directory):
         profile = json.loads((directory / "profile.json").read_text())["runner"]
@@ -120,23 +139,6 @@ class Cluster:
         done = self.kubectl("-n", GATEWAYS, "exec", pod, "--", "python3", "-I", "-c", program, address + path, check=False)
         return done.stdout.strip() if done.returncode == 0 else None
 
-    def policy(self):
-        values = {"deployment": {"id": "aidash://local"}, "existingSecret": "runtime",
-                  "capabilities": {"storage": {"existingClaim": "capabilities"}},
-                  "preview": {"enabled": True, "inProcess": False, "domain": "localhost"},
-                  "execution": {"sandboxNamespace": SANDBOX, "sandboxImage": "sandbox" + PIN,
-                                "guard": {"enabled": True, "image": "guard" + PIN},
-                                "runner": {"enabled": True, "image": "runner" + PIN, "appPods": {"image": "apps" + PIN}},
-                                "pods": {"enabled": True, "helperImage": "helper" + PIN, "storageClassName": "scratch"},
-                                "egress": {"enabled": True, "clusterIP": "10.96.0.90", "port": 8080}}}
-        rendered = subprocess.run(
-            ["helm", "template", "aidash", ROOT / "deploy/helm/aidash", "--namespace", GATEWAYS,
-             "--show-only", "templates/preview.yaml", "--kube-version", "1.37.0", "-f", "-"],
-            input=json.dumps(values), capture_output=True, text=True, check=True).stdout
-        documents = [part for part in rendered.split("\n---\n") if "name: aidash-app-pods\n" in part]
-        assert len(documents) == 1, rendered
-        self.kubectl("apply", "-f", "-", data=documents[0])
-
 
 def withdraw_within_minute(cluster, named, pods):
     before = pods()
@@ -160,7 +162,7 @@ def withdraw_within_minute(cluster, named, pods):
 
 def main():
     cluster = Cluster(Path(sys.argv[1]).resolve())
-    cluster.policy()
+    cluster.kubectl("apply", "-f", "-", data=app_pod_policy())
     for name, component in (("preview", "preview"), ("stranger", "frontend")):
         cluster.kubectl("-n", GATEWAYS, "run", name, "--image=" + cluster.image, "--image-pull-policy=Never",
                         f"--labels=app.kubernetes.io/instance=aidash,app.kubernetes.io/component={component}",

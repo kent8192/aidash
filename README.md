@@ -117,8 +117,8 @@ cargo make k8s-up
 ```
 
 This creates a dedicated `aidash-local` kind cluster, builds and imports the
-Aidash backend, frontend, and PostgreSQL images (including `pg_jsonschema`),
-starts persistent PostgreSQL with pgvector/PGroonga and JetStream NATS, deploys the server,
+Aidash backend, frontend, and PostgreSQL images (`vector` and `pg_trgm`),
+starts PostgreSQL 17 and JetStream NATS, deploys the server,
 worker, and frontend with Helm, and exposes the dashboard at
 <http://127.0.0.1:8080>. The frontend Service serves the dashboard and proxies
 API, authentication, federation, and health requests to the internal backend Service.
@@ -467,9 +467,9 @@ Trunk owns formatting and linting: rustfmt, Clippy, Prettier, ESLint, Ruff and T
 
 Trunk's `trunk-fmt-pre-commit` action formats staged files on every commit. Trunk installs the Git hook the first time it runs in a checkout. Run `trunk git-hooks sync` once in a new clone or worktree before your first commit. The hooks live in the repository's shared Git directory, so every worktree uses them.
 
-PostgreSQL integration tests use `aidash-orm-test-postgres:17-pg-jsonschema-0.3.4`,
+PostgreSQL integration tests use `aidash-orm-test-postgres:17-pgvector-0.8.7`,
 built by `scripts/build-test-postgres.sh` from the Dockerfile's `test` target.
-The multi-node Compose fixture uses `aidash-compose-postgres:17-pg-jsonschema-0.3.4`
+The multi-node Compose fixture uses `aidash-compose-postgres:17-pgvector-0.8.7`
 from its `runtime` target with separate database initialization. The distinct tags
 keep Compose rebuilds from replacing the image used by isolated ORM fixtures.
 
@@ -513,19 +513,17 @@ See [architecture](docs/architecture.md#memory-contracts), ADR 0241 and ADR 0242
 
 Reinhardt owns the app migration graph under `server/migrations/<app_label>/`. The native baseline supports empty PostgreSQL databases and replay of its own history; existing SeaORM or experimental migration databases are not adopted. Run `cargo run --locked -p aidash-server --bin manage -- migrate` through the native management CLI. See the [migration correspondence and maintenance cutover procedure](server/migrations/README.md) before switching deployments.
 
-The PostgreSQL image supplies the `pg_jsonschema` library. Native history creates and owns an absent extension. For a database-scoped, non-superuser application role, an administrator provisions the extension first; rollback preserves that borrowed extension. Use an empty database template. The Compose `local-dev-db` preparation command applies this same history and validates the extension version before the backend starts.
+The PostgreSQL image supplies `pgvector` (`vector`) alongside standard `pg_trgm`. Native history creates and owns an absent `pg_trgm` extension. For a database-scoped, non-superuser application role, an administrator provisions the extensions first, and rollback preserves borrowed extensions. Use an empty database template. The Compose `local-dev-db` preparation command applies this same history and validates both extensions before the backend starts.
 
 ### Database roles
 
-Each Workload logs in with its own certificate. Migration maps to `aidash_owner`,
+Database connections select one explicit authentication mode (`workload_certificate`, `cloud_sql_iam`, or `local`). In `workload_certificate` mode, each Workload logs in with its own certificate. In `cloud_sql_iam` mode, each Kubernetes `ServiceAccount` authenticates passwordlessly through Cloud SQL IAM database authentication and verifies its principal and granted Aidash role at checkout. Migration maps to `aidash_owner`,
 which owns the tables. Server and worker map to separate logins that inherit the
-`aidash_dml` group's table and sequence grants. The gateways receive the grants
-for their own queries. PostgreSQL maps the full distinguished name, including the
-Cell for Cell-bound identities. Runtime connections verify the server's certificate
-and require PostgreSQL to report certificate authentication in `SYSTEM_USER`.
+`aidash_dml` group's table and sequence grants. The gateways and Runner receive the grants
+for their own queries.
 
 On a fresh database the bundled image creates passwordless roles and installs
-`pg_jsonschema`, `vector` and `pgroonga`. The migration Job runs before application
+`pg_trgm` and `vector`. The migration Job runs before application
 readiness. See the [external database setup and startup order](docs/orchestration.md).
 
 ## CI and coverage

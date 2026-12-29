@@ -835,13 +835,7 @@ mod tests {
 		);
 		queue.executions.insert("p1".into(), exec);
 		state.runtime.queues.insert("pages".into(), queue);
-		let node = WaitNode::ItemParticipant {
-			subnode: None,
-			queue: "pages".into(),
-			item_id: "p1".into(),
-			attempt: Some(attempt),
-			participant: "reader".into(),
-		};
+		let node = Scope::of(&state).item_participant("pages", "p1", attempt, "reader");
 		let check = |state: &Saved, expected: ProgressOwner| {
 			let graph = build_liveness_wait_graph(state, &BTreeMap::new());
 			assert_eq!(graph.owner(&node), Some(&expected));

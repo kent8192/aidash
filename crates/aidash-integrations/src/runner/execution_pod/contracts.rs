@@ -286,12 +286,12 @@ async fn server_requests() {
 	]);
 	client.prune_layer(outside, &binding, &json!({})).await.unwrap();
 	expect(&["pod_stop", "pod_delete"]);
-	for path in ["/v2/pods/stop", "/v2/pods/delete"] {
+	for (path, key) in [("/v2/pods/stop", "stopped"), ("/v2/pods/delete", "gone")] {
 		let reply = client
 			.lifecycle_call(outside, path, &pod_lifecycle(id(1), one), &binding)
 			.await
 			.unwrap();
-		assert_eq!(reply["gone"], true);
+		assert_eq!(reply[key], true);
 	}
 	expect(&["layer_release"]);
 	client
@@ -691,8 +691,11 @@ fn runner_responses() {
 			"layer/quiesce" => assert_eq!(value["quiescent"], true),
 			"layer/release" => assert_eq!(value["released"], true),
 			"layer/prune-chunk" | "layer/prune" => assert_eq!(value, true),
-			// No Pod of the generation remains: it is gone (#1731 contract).
-			"pods/stop" | "pods/delete" => assert_eq!(value["gone"], true),
+			// Under ADR 0278, non-destructive quiesce leaves the Pod alive until
+			// `pods/stop` ends it (`stopped: true`), after which `pods/delete`
+			// observes it already absent (`gone: true`).
+			"pods/stop" => assert!(value["stopped"] == true || value["gone"] == true),
+			"pods/delete" => assert!(value["deleted"] == true || value["gone"] == true),
 			"/v3/legacy-spaces/purge" => assert_eq!(value["deleted"], true),
 			"python/stop" => assert_eq!(value["stopped"], json!([])),
 			"files/write" => assert_eq!(

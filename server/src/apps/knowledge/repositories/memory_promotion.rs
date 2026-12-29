@@ -7,6 +7,7 @@ use super::{
 		phase2::{self, fences},
 		version,
 	},
+	memory_edit,
 };
 use crate::{
 	Error, Result,
@@ -486,10 +487,14 @@ async fn check_provenance_source(
 				}
 			}
 		}
+	} else if scope_kind == "personal" {
+		// The requester's own publishable memory may be promoted. What someone
+		// else wrote, or a Run learned from a restricted input, may not.
+		exceeds = !memory_edit::may_travel(tx, tenant, actor_subject, *prov, target_scope).await?;
 	} else {
 		// Ungranted inherited sources must stay within their own origin scope
-		// ceiling: e.g. Personal or Node-A memory cannot be promoted into a
-		// broader Tenant or different Node-B scope without an explicit grant.
+		// ceiling: e.g. Node-A memory cannot be promoted into a broader Tenant
+		// or different Node-B scope without an explicit grant.
 		let origin_node = meta["origin"]["scope"]["node"]
 			.as_str()
 			.or_else(|| meta["node"].as_str());

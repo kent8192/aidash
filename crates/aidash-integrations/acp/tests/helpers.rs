@@ -44,7 +44,7 @@ fn image_handshake() {
 	let caps = run(tmp.path(), &["--capabilities"], b"", 0);
 	assert_eq!(
 		serde_json::from_slice::<Value>(&caps.stdout).unwrap(),
-		json!({"protocol_version":"1.0.0","capabilities":["account_sign_in","acp_process","job_files"]})
+		json!({"protocol_version":"1.0.0","capabilities":["account_sign_in","acp_process","direct_control","job_files"]})
 	);
 }
 

@@ -99,7 +99,12 @@ async fn state_statement_count_does_not_grow_with_runs(
 				!statements.is_empty(),
 				"the recorder must observe the state read"
 			);
-			assert!(statements.len() <= 100, "{} statements", statements.len());
+			assert!(
+				statements.len() <= 100,
+				"{} statements{}",
+				statements.len(),
+				statements::repeated(&statements)
+			);
 			assert_eq!(body["runs"].as_array().unwrap().len(), index + 1);
 			println!(
 				"STATE_STATEMENTS runs={} count={}",
@@ -130,8 +135,9 @@ async fn state_statement_count_does_not_grow_with_runs(
 				assert_eq!(
 					few,
 					statements.len(),
-					"few={few}, many={}",
-					statements.len()
+					"few={few}, many={}{}",
+					statements.len(),
+					statements::repeated(&statements)
 				);
 			}
 		}
@@ -267,7 +273,12 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 				!statements.is_empty(),
 				"the recorder must observe the state read"
 			);
-			assert!(statements.len() <= 100, "{} statements", statements.len());
+			assert!(
+				statements.len() <= 100,
+				"{} statements{}",
+				statements.len(),
+				statements::repeated(&statements)
+			);
 			println!(
 				"MIXED_STATE_STATEMENTS runs={} count={}",
 				index + 1,
@@ -279,8 +290,9 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 				assert_eq!(
 					few,
 					statements.len(),
-					"few={few}, many={}",
-					statements.len()
+					"few={few}, many={}{}",
+					statements.len(),
+					statements::repeated(&statements)
 				);
 			}
 		}
@@ -403,7 +415,12 @@ async fn state_statement_count_does_not_grow_with_runs_waiting_on_a_person(
 				!statements.is_empty(),
 				"the recorder must observe the state read"
 			);
-			assert!(statements.len() <= 100, "{} statements", statements.len());
+			assert!(
+				statements.len() <= 100,
+				"{} statements{}",
+				statements.len(),
+				statements::repeated(&statements)
+			);
 			println!(
 				"WAITING_STATE_STATEMENTS requests={} count={}",
 				index + 1,
@@ -415,8 +432,9 @@ async fn state_statement_count_does_not_grow_with_runs_waiting_on_a_person(
 				assert_eq!(
 					few,
 					statements.len(),
-					"few={few}, many={}",
-					statements.len()
+					"few={few}, many={}{}",
+					statements.len(),
+					statements::repeated(&statements)
 				);
 			}
 		}

@@ -936,9 +936,11 @@ async fn observe_endpoint(
 			// The same session check as every pooled connection (ADR 0200): an
 			// unauthenticated session proves nothing about a disposal.
 			let connected = tokio::time::timeout(super::limits::RELEASE_LIMIT, async {
-				let mut connection =
-					sqlx::PgConnection::connect_with(due[0].options.as_ref()).await?;
-				match super::workload::check(&mut connection).await {
+				let options = super::workload::refresh_options_credentials(due[0].options.as_ref())
+					.await
+					.map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+				let mut connection = sqlx::PgConnection::connect_with(&options).await?;
+				match super::workload::check_for_options(&mut connection, &options).await {
 					Ok(()) => Ok(connection),
 					Err(error) => {
 						let _ = connection.close().await;
@@ -1866,10 +1868,11 @@ mod tests {
 			"workloads \"CN=worker,OU=default\" aidash_worker\n",
 			"workloads \"CN=egress-gateway,OU=default\" aidash_egress\n",
 			"workloads \"CN=preview-gateway,OU=default\" aidash_preview\n",
+			"workloads \"CN=runner,OU=default\" aidash_runner\n",
 			"workloads \"CN=memory-recovery,OU=default\" aidash_memory_recovery\n",
 			"workloads \"CN=activity,OU=default\" aidash_observer\n",
 		);
-		let mut image = GenericImage::new("aidash-orm-test-postgres", "17-pg-jsonschema-0.3.4")
+		let mut image = GenericImage::new("aidash-orm-test-postgres", "17-pgvector-0.8.7")
 			.with_exposed_port(5432.tcp())
 			.with_exposed_port(5433.tcp())
 			.with_wait_for(WaitFor::message_on_stderr(

@@ -74,7 +74,7 @@ run "isolated_cross_project_restore" {
       contains(keys(google_project_iam_member.nodes), "roles/container.defaultNodeServiceAccount") &&
       google_container_cluster.drill.workload_identity_config[0].workload_pool == "${var.project_id}.svc.id.goog" &&
       google_container_cluster.drill.node_config[0].workload_metadata_config[0].mode == "GKE_METADATA" &&
-      google_container_cluster.drill.addons_config[0].stateful_ha_config[0].enabled &&
+      length(google_container_cluster.drill.addons_config[0].stateful_ha_config) == 0 &&
       google_service_account_iam_member.workload_identity["server"].member == "serviceAccount:${var.project_id}.svc.id.goog[${var.namespace}/app-aidash-server]" &&
       google_service_account_iam_member.workload_identity["worker"].member == "serviceAccount:${var.project_id}.svc.id.goog[${var.namespace}/app-aidash-worker]" &&
       google_project_iam_member.account_status.project == var.project_id &&

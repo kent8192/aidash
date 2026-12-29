@@ -119,7 +119,7 @@ impl Broker {
 			name: stream_name.clone(),
 			subjects: vec![subject.clone()],
 			retention: stream::RetentionPolicy::WorkQueue,
-			storage: stream::StorageType::File,
+			storage: stream::StorageType::Memory,
 			discard: stream::DiscardPolicy::New,
 			// No byte or age limit (ADR 0167): the stream holds at most one message
 			// per unsettled obligation, so its size follows the database's backlog.
@@ -135,10 +135,13 @@ impl Broker {
 				.await
 				.map_err(|_| unavailable())?
 		} else {
-			context
-				.get_stream(&stream_name)
-				.await
-				.map_err(|_| unavailable())?
+			match context.get_stream(&stream_name).await {
+				Ok(existing) => existing,
+				Err(_) => context
+					.get_or_create_stream(wanted.clone())
+					.await
+					.map_err(|_| unavailable())?,
+			}
 		};
 		if settings.bootstrap && !unlimited(&stream.cached_info().config) {
 			// Provisioning lifts the limits of a stream created before #1203 in place.
@@ -190,6 +193,7 @@ impl Broker {
 			max_ack_pending: 1024,
 			max_waiting: 1024,
 			max_expires: Duration::from_secs(1),
+			memory_storage: true,
 			..Default::default()
 		};
 		let consumer = if worker || settings.bootstrap {
@@ -199,10 +203,13 @@ impl Broker {
 					.await
 					.map_err(|_| unavailable())?
 			} else {
-				stream
-					.get_consumer("workers-v1")
-					.await
-					.map_err(|_| unavailable())?
+				match stream.get_consumer("workers-v1").await {
+					Ok(existing) => existing,
+					Err(_) => stream
+						.get_or_create_consumer("workers-v1", config.clone())
+						.await
+						.map_err(|_| unavailable())?,
+				}
 			};
 			let actual = &consumer.cached_info().config;
 			if actual.ack_policy != config.ack_policy
@@ -217,7 +224,7 @@ impl Broker {
 				|| actual.max_deliver > 0
 				|| !actual.backoff.is_empty()
 				|| actual.inactive_threshold != Duration::ZERO
-				|| actual.memory_storage
+				|| actual.memory_storage != config.memory_storage
 				|| actual.headers_only
 			{
 				return Err(Error::Invalid(

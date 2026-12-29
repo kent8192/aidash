@@ -166,6 +166,18 @@ impl Pod {
 		}
 	}
 
+	/// Hold a live incarnation in `Draining` so no new commands or Stints start
+	/// while the server captures its pre-stop checkpoint (ADR 0278). Does not
+	/// delete the Pod yet, because deleting the Pod deletes its ephemeral volume.
+	pub(super) fn quiesce(&mut self) {
+		if matches!(
+			self.state,
+			PodState::Provisioning | PodState::Pooled | PodState::Running
+		) {
+			self.state = PodState::Draining;
+		}
+	}
+
 	/// Ask a live incarnation to stop.
 	pub(super) fn drain(&mut self, effects: &mut PodEffects) {
 		if matches!(
@@ -179,6 +191,34 @@ impl Pod {
 		}
 	}
 
+	/// Delete any live incarnation, including one already held in `Draining`
+	/// for pre-stop checkpoint capture (ADR 0278).
+	pub(super) fn force_drain(&mut self, effects: &mut PodEffects) {
+		if self.state.live() {
+			self.state = PodState::Draining;
+			effects.commands.push(Command::StopPod {
+				pod_generation: self.generation,
+			});
+		}
+	}
+
+	/// Record a base-update stop deadline without extending an earlier one.
+	/// Returns whether the deadline is due now.
+	pub(super) fn record_stop_deadline(
+		&mut self,
+		stop_at: DateTime<Utc>,
+		now: DateTime<Utc>,
+	) -> bool {
+		if !self.state.live() {
+			return false;
+		}
+		self.stop_at = Some(match self.stop_at {
+			Some(existing) => existing.min(stop_at),
+			None => stop_at,
+		});
+		self.stop_at.is_some_and(|at| at <= now)
+	}
+
 	/// Bind a base-update stop deadline to the live incarnation without ever
 	/// extending an earlier deadline, and drain immediately when due.
 	pub(super) fn schedule_stop(
@@ -187,25 +227,23 @@ impl Pod {
 		now: DateTime<Utc>,
 		effects: &mut PodEffects,
 	) {
-		if !self.state.live() {
-			return;
-		}
-		self.stop_at = Some(match self.stop_at {
-			Some(existing) => existing.min(stop_at),
-			None => stop_at,
-		});
-		if self.stop_at.is_some_and(|at| at <= now) {
+		if self.record_stop_deadline(stop_at, now) {
 			self.drain(effects);
 		}
 	}
 
-	/// Server clock: lease expiry and the stop time of an ended Task.
-	pub(super) fn tick(&mut self, now: DateTime<Utc>, effects: &mut PodEffects) {
+	/// Server clock: expire lapsed leases and report whether a stop deadline is due.
+	pub(super) fn tick_lease(&mut self, now: DateTime<Utc>, effects: &mut PodEffects) -> bool {
 		if self.state.live() && self.lease_expires_at.is_some_and(|at| at <= now) {
 			self.end(PodState::Lost, false, effects);
-			return;
+			return false;
 		}
-		if self.stop_at.is_some_and(|at| at <= now) {
+		self.state.live() && self.stop_at.is_some_and(|at| at <= now)
+	}
+
+	/// Server clock: lease expiry and the stop time of an ended Task.
+	pub(super) fn tick(&mut self, now: DateTime<Utc>, effects: &mut PodEffects) {
+		if self.tick_lease(now, effects) {
 			self.drain(effects);
 		}
 	}

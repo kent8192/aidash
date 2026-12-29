@@ -1879,6 +1879,8 @@ async fn child_runtime(
 			deployment: aidash_domain::nodes::DeploymentId::parse(node).unwrap(),
 			endpoint: "http://127.0.0.1:8080".into(),
 			database_url: database,
+			database_auth_mode: aidash_domain::workload::DatabaseAuthMode::Local,
+			expected_database_role: None,
 			nats_url: "nats://127.0.0.1:1".into(),
 
 			web_dir: "web/dist".into(),

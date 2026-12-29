@@ -58,7 +58,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		.await
 		.unwrap();
 	let mut registered = vec![];
-	for (kind, id, config) in [
+	for (kind, id, mut config) in [
 		(
 			"model",
 			"fixture-model",
@@ -75,6 +75,9 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 			json!({"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Listed","bindings":[],"remove_default":[]}),
 		),
 	] {
+		if kind == "agent" {
+			common::expose_every_tool(f.config.deployment.as_str(), &mut config);
+		}
 		registered.push(
 			crate::common::register_entry(&f.registry, acme.tenant_name().unwrap(), serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap()).await,
 		);

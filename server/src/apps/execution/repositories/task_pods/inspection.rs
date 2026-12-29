@@ -395,6 +395,7 @@ pub(super) async fn task_info(
 }
 
 pub(crate) async fn clear(access: &mut Access, space: Uuid, task: Uuid) -> Result<()> {
+	crate::apps::workspaces::repositories::conducted::hold_of_task(&mut access.tx, task).await?;
 	let (thread, status) =
 		task_info(&mut **access.tx, task, true)
 			.await?

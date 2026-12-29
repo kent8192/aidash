@@ -460,15 +460,8 @@ where
 				shared::TenantRow::Local
 			};
 			// The Directory claim stays held: these are other Cells.
-			let settings = crate::database::native::in_other_cell(shared::refresh(
-				outside,
-				&home,
-				&target,
-				tenant,
-				node.as_str(),
-				mode,
-			))
-			.await?;
+			let settings =
+				shared::refresh_under_claim(&home, &target, tenant, node.as_str(), mode).await?;
 			if target_is_directory {
 				shared::apply_tenant_settings(&mut *claim, tenant, &settings).await?;
 			}
@@ -550,11 +543,13 @@ async fn verify_search(
 				))
 				.build(PostgresQueryBuilder);
 			tx.execute(&sql, convert_values(values)).await?;
+			let pattern =
+				crate::apps::knowledge::repositories::memory_lookup::escape_ilike_contains(&term);
 			let predicate = owners
 				.predicate("memory_documents")?
 				.and(Expr::cust_with_values(
-					"body &@ ?",
-					[Expr::value(term.clone())],
+					r"body ILIKE ? ESCAPE '\'",
+					[Expr::value(pattern)],
 				));
 			digest(tx, "memory_documents", predicate).await
 		};

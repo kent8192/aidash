@@ -10,6 +10,8 @@ pub struct Config {
 	pub deployment: aidash_domain::nodes::DeploymentId,
 	pub endpoint: String,
 	pub database_url: String,
+	pub database_auth_mode: aidash_domain::workload::DatabaseAuthMode,
+	pub expected_database_role: Option<String>,
 	pub nats_url: String,
 	pub web_dir: String,
 	pub lease_seconds: i32,
@@ -122,6 +124,10 @@ impl Config {
 			.tenancy
 			.validate(&Profile::parse("local"))
 			.map_err(|error| Error::Invalid(error.to_string()))?;
+		settings
+			.workload
+			.validate(&Profile::parse("local"))
+			.map_err(|error| Error::Invalid(error.to_string()))?;
 		let database = settings
 			.core
 			.databases
@@ -203,6 +209,9 @@ impl Config {
 			deployment: aidash_domain::nodes::DeploymentId::parse(&node.id)?,
 			endpoint: node.endpoint.clone(),
 			database_url: database.to_url(),
+			database_auth_mode: settings.workload.database_auth_mode,
+			expected_database_role: (!settings.workload.expected_database_role.trim().is_empty())
+				.then(|| settings.workload.expected_database_role.trim().to_owned()),
 			nats_url: node.nats_url.clone(),
 			web_dir: web_dir.to_string_lossy().into_owned(),
 			lease_seconds: node.lease_seconds,

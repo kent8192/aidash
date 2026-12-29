@@ -576,7 +576,7 @@ async fn administrator_http_write_holds_no_grant_lock_during_upstream_rpc(
 	let invitations_count = || async {
 		sqlx::query_scalar::<_, i64>("SELECT count(*) FROM tenant_invitations WHERE tenant = $1")
 			.bind(&tenant)
-			.fetch_one(f.store.pool.driver())
+			.fetch_one(f.store.pool.fixture_driver())
 			.await
 			.unwrap()
 	};
@@ -659,7 +659,7 @@ async fn administrator_http_write_rechecks_local_session_at_write_gate_without_r
 	let invitations_count = || async {
 		sqlx::query_scalar::<_, i64>("SELECT count(*) FROM tenant_invitations WHERE tenant = $1")
 			.bind(&tenant)
-			.fetch_one(f.store.pool.driver())
+			.fetch_one(f.store.pool.fixture_driver())
 			.await
 			.unwrap()
 	};

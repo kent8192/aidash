@@ -547,7 +547,7 @@ async fn start_agent(
 		"name":{"en":agent},"description":{"en":"provider fixture"},
 		"config":{"model":{"id":model_id,"version":"1.0.0"},
 			"projection_version":"native","instructions":"Use the tool, then answer",
-			"bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"http","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],
+			"bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"http","version":"1.0.0"},"alias":"plugin_0","narrow":{},"exposure":"eager"}],
 			"remove_default":["file_search","file_read"]}
 	}))
 	.unwrap();

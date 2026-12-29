@@ -8279,6 +8279,17 @@ async fn settle_in_tx_inner(
 					part_update = Some((ItemParticipantStatus::RetryPending, None));
 				} else if let Some(status) = status_without_host_return(&exec_ro, &participant_name)
 				{
+					if status == ItemParticipantStatus::Completed
+						&& let Some(queue) = state.runtime.queues.get_mut(&queue_name)
+					{
+						let source = exec_ro
+							.participants
+							.get(&participant_name)
+							.and_then(ItemParticipant::source);
+						queue.update_progress(&item_id, |prog| {
+							prog.record_closing_words(source, &participant_name, &completion.text);
+						});
+					}
 					let wait_reason = (status != ItemParticipantStatus::Completed)
 						.then(|| {
 							exec_ro
@@ -9567,6 +9578,34 @@ pub(crate) async fn deliver_notice_in(
 	)
 	.await?;
 	admit_notice_message(store, tx, run_id, &message, &key).await
+}
+
+/// Leave a notice for `conductor`, whose Run takes no more input, on its Thread. The
+/// Run keeps its ID when a person resumes or reopens its Task, and reads the notice then.
+pub(super) async fn leave_notice_in(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	conductor: &Run,
+	texts: &[NoticeText],
+	key: &str,
+	producer: Option<Uuid>,
+	cause: Option<(i64, &str, Uuid)>,
+) -> Result<()> {
+	let thread = notice_thread(&mut *tx, store.deployment.as_str(), conductor).await?;
+	Message::publish_message(
+		&mut *tx,
+		NewMessage {
+			thread,
+			sender: "system",
+			content: &render_texts(texts),
+			key: Some(key),
+			publisher: Publisher::notice(texts, producer),
+			cause,
+		},
+		Audience::Run(conductor.id),
+	)
+	.await?;
+	Ok(())
 }
 
 /// Admit a stored notice to the input ledger of `run_id`. A second call changes nothing.
@@ -11760,10 +11799,12 @@ mod tests {
 				AcpProfileMode::EphemeralSnapshot,
 				AcpProfileMode::MasterSerialized,
 			],
-			snapshot_strategy: "csi_clone".into(),
+			snapshot_strategy: "external_storage".into(),
 			structured_failures: true,
 			credential_generation: true,
 			gateway_ephemeral_profile: true,
+			direct_control: true,
+			snapshot_harnesses: Vec::new(),
 		};
 		assert_eq!(
 			caps_full.preferred_profile_mode(&json!({"operation": "prompt"}), false),

@@ -1,124 +1,211 @@
+//! Trusted ACP Pod lifecycle tests under ADR 0279:
+//! - four bounded Pod-local `emptyDir` volumes (`/profile`, `/session`, `/work`, `/tmp`), zero PVCs
+//! - gVisor `runsc`, `automountServiceAccountToken: false`, restricted `NetworkPolicy`
+//! - direct `aidash-acp control` entrypoint with zero `kubectl exec` driving
+//! - `aidash.dev/allocation-receipt` finalizer and durable billing receipt delivery
+//! - concurrent `EphemeralSnapshot` execution for Gateway and verified `snapshot_harnesses`,
+//!   and `MasterSerialized` execution for unverified harnesses and sign-in jobs.
+
 use super::{Cluster, Server, assert_clean, refusal, request};
 use aidash_runner::kube_transport::KubeTransport;
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 use tokio::time::{Duration, timeout};
 use uuid::Uuid;
+
 const JOBS: &str = "/v3/external-agent-jobs";
+
+fn acp_config(harnesses: &[&str]) -> Value {
+	json!({"external_agent_jobs": {
+		"image": request("pod_ensure")["body"]["image"],
+		"proxy_ip": "192.0.2.20",
+		"proxy_port": 3128,
+		"control_endpoint": "http://192.0.2.30:8080",
+		"snapshot_harnesses": harnesses,
+	}})
+}
+
+fn job(call: Value, mode: Option<&str>) -> (Value, String) {
+	let id = Uuid::new_v4().to_string();
+	let mut body = request("external_agent_job")["body"].clone();
+	body["operation_id"] = json!(id);
+	body["tenant"] = json!("acme");
+	body["job"]["request"] = call;
+	body["control"] = json!({
+		"url": format!("http://192.0.2.30:8080/internal/acp/v1/jobs/{id}"),
+		"token": "test-control-token",
+	});
+	if let Some(mode) = mode {
+		body["profile_mode"] = json!(mode);
+	}
+	(body, id)
+}
+
+fn prompt(mode: Option<&str>) -> (Value, String) {
+	job(json!({"operation": "prompt", "text": "Work"}), mode)
+}
+
+async fn settled(server: &Server, id: &str) -> Value {
+	timeout(Duration::from_secs(10), async {
+		loop {
+			let job = server.call(&format!("{JOBS}/{id}"), None).await;
+			if matches!(
+				job["status"].as_str(),
+				Some("completed" | "failed" | "cancelled" | "uncertain")
+			) {
+				return job;
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.unwrap()
+}
+
+async fn until(condition: impl Fn() -> bool) {
+	timeout(Duration::from_secs(5), async {
+		while !condition() {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.unwrap();
+}
+
+fn named<'a>(created: &'a [Value], name: &str) -> &'a Value {
+	created
+		.iter()
+		.find(|o| o["metadata"]["name"] == name)
+		.unwrap_or_else(|| panic!("{name} was not created"))
+}
+
 #[tokio::test]
-async fn authenticated_staging_replays_and_retirement() {
+async fn trusted_acp_pod_uses_four_empty_dirs_direct_control_and_zero_pvcs_or_exec() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	let server = Server::start(&cluster, root.path()).await;
 	let mut req = request("external_agent_job")["body"].clone();
 	let id = req["operation_id"].as_str().unwrap().to_owned();
-	let file = Uuid::new_v4();
 	let path = format!("{JOBS}/{id}");
+	let control_secret = "aidash-acp-op-v1.never-persist-control-token";
+	let gateway_secret = "private-gateway-test-token";
+	req["tenant"] = json!("acme");
 	req["job"]["harness"] = json!("claude_code");
-	req["job"]["gateway"] = json!({"base_url":"https://gateway.example.test/api","headers":{"Authorization":"private-test-token"}});
-	req["files"] = json!([{"id":file,"size":3,"path":"sample","digest":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}]);
-	assert_eq!(
-		server.call(JOBS, Some(&req)).await["status"],
-		"awaiting_files"
+	req["job"]["gateway"] = json!({
+		"base_url": "https://gateway.example.test/api",
+		"headers": {"Authorization": gateway_secret},
+	});
+	req["control"] = json!({
+		"url": format!("https://aidash-backend.aidash.svc:8443/internal/acp/v1/jobs/{id}"),
+		"token": control_secret,
+		"egress_ip": "192.0.2.40",
+		"egress_port": 8443,
+	});
+
+	let accepted = server.call(JOBS, Some(&req)).await;
+	assert_eq!(accepted["status"], "accepted");
+	assert_eq!(accepted["effective_profile_mode"], "ephemeral_snapshot");
+
+	let done = settled(&server, &id).await;
+	assert_eq!(done["status"], "completed");
+	assert_eq!(done["exit_code"], 0);
+
+	// Neither transient secret may ever reach the Runner journal on disk.
+	assert_clean(root.path(), control_secret);
+	assert_clean(root.path(), gateway_secret);
+
+	// Zero PersistentVolumeClaims created, zero snapshotter Pods, zero kubectl exec calls.
+	assert!(cluster.claim_names().is_empty());
+	let commands = cluster.commands.lock().unwrap().clone();
+	assert!(
+		!commands
+			.iter()
+			.any(|cmd| cmd[0] == "/usr/local/bin/aidash-acp"),
+		"Runner must not drive aidash-acp over kubectl exec: {commands:?}"
 	);
-	assert_clean(root.path(), "private-test-token");
-	assert_eq!(server.call("/v1/activity", None).await["busy"], true);
+
+	// Verify the created ACP Pod spec matches ADR 0279 Decisions 1, 2, 3.
+	let created = cluster.created.lock().unwrap().clone();
+	let pod = named(&created, &format!("acp-job-{id}"));
+	let spec = &pod["spec"];
+	assert_eq!(spec["runtimeClassName"], "runsc");
+	assert_eq!(spec["automountServiceAccountToken"], false);
 	assert_eq!(
-		server
-			.exchange(&format!("{path}/start"), Some(&json!({})))
-			.await
-			.0,
-		409
+		pod["metadata"]["finalizers"],
+		json!(["aidash.dev/allocation-receipt"])
 	);
-	let input = format!("{path}/inputs/{file}?offset=0");
-	for _ in 0..2 {
-		assert_eq!(
-			server.call(&input, Some(&json!({"data":"YWJj"}))).await["received"],
-			3
-		);
-	}
-	// The server ends the job on this code and message.
+	let container = &spec["containers"][0];
 	assert_eq!(
-		server.exchange(&input, Some(&json!({"data":"YWJk"}))).await,
-		(409, refusal("external_agent_input_changed"))
+		container["command"],
+		json!(["/usr/local/bin/aidash-acp", "control"])
+	);
+	assert_eq!(container["securityContext"]["runAsNonRoot"], true);
+	assert_eq!(container["securityContext"]["readOnlyRootFilesystem"], true);
+
+	let volumes = spec["volumes"].as_array().unwrap();
+	assert_eq!(volumes.len(), 4);
+	let mut sizes: Vec<(&str, &str)> = volumes
+		.iter()
+		.map(|v| {
+			assert!(v.get("persistentVolumeClaim").is_none());
+			(
+				v["name"].as_str().unwrap(),
+				v["emptyDir"]["sizeLimit"].as_str().unwrap(),
+			)
+		})
+		.collect();
+	sizes.sort();
+	assert_eq!(
+		sizes,
+		[
+			("profile", "512Mi"),
+			("session", "512Mi"),
+			("temp", "256Mi"),
+			("work", "1Gi"),
+		]
 	);
 	assert_eq!(
-		server
-			.call(&format!("{path}/start"), Some(&json!({})))
-			.await["status"],
-		"accepted"
+		container["resources"]["limits"]["ephemeral-storage"],
+		"2304Mi"
 	);
-	timeout(Duration::from_secs(5), async {
-		loop {
-			let job = server.call(&path, None).await;
-			if job["status"] == "completed" {
-				assert_eq!(job["reply"]["status"], "stopped");
-				break;
-			}
-			assert!(
-				matches!(
-					job["status"].as_str(),
-					Some("starting" | "accepted" | "dispatching" | "retiring")
-				),
-				"{job}"
-			);
-			tokio::task::yield_now().await;
-		}
-	})
-	.await
-	.unwrap();
+
+	// NetworkPolicy allows vendor proxy + internal ACP control endpoint.
+	let policies = cluster.policies.lock().unwrap().clone();
+	let egress = policies.last().unwrap()["spec"]["egress"]
+		.as_array()
+		.unwrap();
+	assert!(
+		egress
+			.iter()
+			.any(|r| r["to"][0]["ipBlock"]["cidr"] == "192.0.2.20/32")
+	);
+	assert!(
+		egress
+			.iter()
+			.any(|r| r["to"][0]["ipBlock"]["cidr"] == "192.0.2.40/32"
+				&& r["ports"][0]["port"] == 8443)
+	);
+
+	// Billing allocation receipt was recorded for the ACP Pod before deletion.
+	assert!(cluster.pod(&format!("acp-job-{id}")).is_none());
+	let receipts = server.call("/v1/allocations/receipts", None).await;
+	assert!(
+		receipts["receipts"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|r| r["operation_id"] == id),
+		"missing billing allocation receipt for ACP Pod: {receipts}"
+	);
+
+	// Acknowledge and verify idempotent replay.
 	assert_eq!(
 		server.call(&format!("{path}/ack"), Some(&json!({}))).await["acknowledged"],
 		true
 	);
-	assert!(server.call(&path, None).await.get("reply").is_none());
 	assert_eq!(server.call(JOBS, Some(&req)).await["status"], "completed");
-	assert_clean(root.path(), "private-test-token");
-	let commands = cluster.commands.lock().unwrap();
-	assert_eq!(
-		commands
-			.iter()
-			.filter(|cmd| cmd[0] == "/usr/local/bin/aidash-acp"
-				&& cmd.get(1).is_some_and(|a| a.starts_with("/opt/")))
-			.count(),
-		1
-	);
-	assert!(!format!("{commands:?}").contains("private-test-token"));
 }
 
-/// A chunk goes on where the staged bytes end, also after a write broke off.
-#[tokio::test]
-async fn staged_chunks_leave_no_gap() {
-	let root = tempfile::tempdir().unwrap();
-	let server = Server::start(&Cluster::default(), root.path()).await;
-	let mut req = request("external_agent_job")["body"].clone();
-	let (file, other) = (Uuid::new_v4(), Uuid::new_v4());
-	req["files"] = json!([{"id":file,"size":6,"path":"sample","digest":"a".repeat(64)}]);
-	server.call(JOBS, Some(&req)).await;
-	let path = format!("{JOBS}/{}/inputs", req["operation_id"].as_str().unwrap());
-	let stage = async |file: &Uuid, offset: u64, data: &str| {
-		let path = format!("{path}/{file}?offset={offset}");
-		server.exchange(&path, Some(&json!({"data":data}))).await
-	};
-	assert_eq!(
-		stage(&file, 3, "ZGVm").await,
-		(409, refusal("external_agent_input_gap"))
-	);
-	for (offset, data) in [(0, "YQ=="), (0, "YWJj"), (3, "ZGVm"), (0, "YWJj")] {
-		assert_eq!(stage(&file, offset, data).await.0, 200, "{offset} {data}");
-	}
-	let job = req["operation_id"].as_str().unwrap();
-	let staged = root
-		.path()
-		.join(format!("external-agent-jobs/{job}.inputs/{file}"));
-	assert_eq!(std::fs::read(staged).unwrap(), b"abcdef");
-	assert_eq!(stage(&file, 6, "eA==").await.0, 400);
-	assert_eq!(stage(&file, 7, "").await.0, 400);
-	assert_eq!(stage(&other, 0, "YQ==").await.0, 409);
-}
-
-/// The journal compares a job by its digest, so a part the Runner cannot read
-/// is refused and not dropped.
 #[tokio::test]
 async fn a_job_outside_the_contract_is_refused() {
 	let root = tempfile::tempdir().unwrap();
@@ -134,6 +221,16 @@ async fn a_job_outside_the_contract_is_refused() {
 		("/job", "permission_wait_seconds", json!(0)),
 		("/job", "gateway", gateway),
 		("/job", "future", json!(true)),
+		(
+			"",
+			"control",
+			json!({"url": "ftp://bad.test", "token": "t"}),
+		),
+		(
+			"",
+			"control",
+			json!({"url": "https://ok.test/acp", "token": ""}),
+		),
 	] {
 		let mut wrong = job.clone();
 		wrong.pointer_mut(path).unwrap()[field] = value;
@@ -165,17 +262,31 @@ async fn a_job_outside_the_contract_is_refused() {
 }
 
 #[tokio::test]
-async fn cancellation_fences_delayed_jobs() {
+async fn cancellation_fences_delayed_jobs_and_force_stops_running_pod() {
 	let root = tempfile::tempdir().unwrap();
-	let server = Server::start(&Cluster::default(), root.path()).await;
+	let cluster = Cluster::default();
+	cluster.hold_acp.store(true, Ordering::SeqCst);
+	let server = Server::start(&cluster, root.path()).await;
+
+	// Unknown cancel fences a delayed submission.
 	let req = request("external_agent_job")["body"].clone();
 	let path = format!("{JOBS}/{}/cancel", req["operation_id"].as_str().unwrap());
-	// The answer says that no record was found: the caller may know that the
-	// Runner had one, and then the job's end is unproven (#2197).
 	let answer = server.call(&path, Some(&json!({}))).await;
 	assert_eq!(answer["status"], "cancelled");
 	assert_eq!(answer["unknown"], true);
 	assert_eq!(server.call(JOBS, Some(&req)).await["status"], "cancelled");
+
+	// Cancelling a running ACP Pod force-stops and retires it.
+	let (running_req, id) = prompt(None);
+	server.call(JOBS, Some(&running_req)).await;
+	let pod_name = format!("acp-job-{id}");
+	until(|| cluster.pod(&pod_name).is_some()).await;
+	server
+		.call(&format!("{JOBS}/{id}/cancel"), Some(&json!({})))
+		.await;
+	let done = settled(&server, &id).await;
+	assert_eq!(done["status"], "cancelled");
+	assert!(cluster.pod(&pod_name).is_none());
 }
 
 #[tokio::test]
@@ -195,87 +306,19 @@ async fn a_job_sent_to_another_runner_instance_is_refused() {
 }
 
 #[tokio::test]
-async fn interactive_acp_permission_relay_delivers_answer_and_settles_completed() {
-	let root = tempfile::tempdir().unwrap();
-	let cluster = Cluster::default();
-	cluster
-		.interactive_permission
-		.store(true, std::sync::atomic::Ordering::SeqCst);
-	let server = Server::start(&cluster, root.path()).await;
-	let mut req = request("external_agent_job")["body"].clone();
-	req["operation_id"] = json!(Uuid::new_v4());
-	req["job"]["permission_wait_seconds"] = json!(30);
-	let id = req["operation_id"].as_str().unwrap().to_owned();
-	let path = format!("{JOBS}/{id}");
-	assert_eq!(server.call(JOBS, Some(&req)).await["status"], "accepted");
-	// Wait until pending permission request appears on GET /v3/external-agent-jobs/{id}.
-	timeout(Duration::from_secs(5), async {
-		loop {
-			let job = server.call(&path, None).await;
-			if job["permissions"].as_array().is_some_and(|arr| {
-				arr.iter()
-					.any(|p| p["id"] == "perm-1" && p["state"] == "pending")
-			}) {
-				break;
-			}
-			tokio::time::sleep(Duration::from_millis(20)).await;
-		}
-	})
-	.await
-	.unwrap();
-	// Answer permission request.
-	let answered = server
-		.call(
-			&format!("{path}/permissions/perm-1"),
-			Some(&json!({"answer": "allow_once"})),
-		)
-		.await;
-	assert!(answered.get("permissions").is_none());
-	// Answering again conflicts.
-	assert_eq!(
-		server
-			.exchange(
-				&format!("{path}/permissions/perm-1"),
-				Some(&json!({"answer": "allow_once"})),
-			)
-			.await
-			.0,
-		409
-	);
-	// Job settles cleanly as completed (not uncertain) with the final reply separated from permission frames.
-	timeout(Duration::from_secs(5), async {
-		loop {
-			let job = server.call(&path, None).await;
-			if job["status"] == "completed" {
-				assert_eq!(job["reply"]["status"], "stopped");
-				assert_eq!(job["reply"]["reason"], "end_turn");
-				break;
-			}
-			tokio::time::sleep(Duration::from_millis(20)).await;
-		}
-	})
-	.await
-	.unwrap();
-	let sent = cluster.received_permission_answers.lock().unwrap();
-	assert_eq!(
-		sent.as_slice(),
-		&[r#"{"permission_answer":{"answer":"allow_once","id":"perm-1"}}"#]
-	);
-}
-
-#[tokio::test]
-async fn profile_modes_are_validated_and_reported() {
+async fn capabilities_advertise_external_storage_and_direct_control() {
 	let root = tempfile::tempdir().unwrap();
 	let server = Server::start(&Cluster::default(), root.path()).await;
 	let health = server.call(JOBS, None).await;
 	assert_eq!(
 		health["capabilities"],
 		json!({
-			"profile_modes": ["master_serialized"],
-			"snapshot_strategy": "serialized",
+			"profile_modes": ["master_serialized", "ephemeral_snapshot"],
+			"snapshot_strategy": "external_storage",
 			"structured_failures": true,
 			"credential_generation": true,
-			"gateway_ephemeral_profile": false,
+			"gateway_ephemeral_profile": true,
+			"direct_control": true,
 		})
 	);
 
@@ -300,6 +343,7 @@ async fn profile_modes_are_validated_and_reported() {
 	sign_in["profile_mode"] = json!("ephemeral_snapshot");
 	assert_eq!(server.exchange(JOBS, Some(&sign_in)).await.0, 400);
 
+	// Unverified harness serializes even if caller asks for ephemeral_snapshot.
 	let mut job = valid;
 	job["profile_mode"] = json!("ephemeral_snapshot");
 	job["credential_generation"] = json!(7);
@@ -311,358 +355,112 @@ async fn profile_modes_are_validated_and_reported() {
 	assert_eq!(server.exchange(JOBS, Some(&job)).await.0, 409);
 }
 
-/// A Runner that lets jobs use profile copies, which no deployment can enable.
-async fn copying(cluster: &Cluster, root: &std::path::Path, settings: Value) -> Server {
-	Server::start_as(cluster, root, settings, |controller| {
-		controller.with_disposable_profiles()
-	})
-	.await
-}
-/// The Runner settings of `Server::start`, plus profile snapshots.
-fn snapshots(strategy: &str, harnesses: &[&str]) -> Value {
-	json!({"external_agent_jobs": {
-		"image": request("pod_ensure")["body"]["image"], "storage_class": "csi",
-		"proxy_ip": "192.0.2.20", "proxy_port": 3128,
-		"snapshot_strategy": strategy, "snapshot_harnesses": harnesses, "snapshot_wait_seconds": 5,
-	}})
-}
-/// A new job on the same profile and harness. Returns its body and ID.
-fn job(call: Value, mode: &str) -> (Value, String) {
-	let id = Uuid::new_v4().to_string();
-	let mut body = request("external_agent_job")["body"].clone();
-	body["operation_id"] = json!(id);
-	body["job"]["request"] = call;
-	body["profile_mode"] = json!(mode);
-	(body, id)
-}
-fn prompt(mode: &str) -> (Value, String) {
-	job(json!({"operation": "prompt", "text": "Work"}), mode)
-}
-async fn settled(server: &Server, id: &str) -> Value {
-	timeout(Duration::from_secs(10), async {
-		loop {
-			let job = server.call(&format!("{JOBS}/{id}"), None).await;
-			if matches!(
-				job["status"].as_str(),
-				Some("completed" | "failed" | "cancelled" | "uncertain")
-			) {
-				return job;
-			}
-			tokio::time::sleep(Duration::from_millis(20)).await;
-		}
-	})
-	.await
-	.unwrap()
-}
-async fn until(condition: impl Fn() -> bool) {
-	timeout(Duration::from_secs(5), async {
-		while !condition() {
-			tokio::time::sleep(Duration::from_millis(20)).await;
-		}
-	})
-	.await
-	.unwrap();
-}
-fn holds(cluster: &Cluster, pod: &str) -> bool {
-	cluster.pod(pod).is_some()
-}
-fn named<'a>(created: &'a [Value], name: &str) -> &'a Value {
-	created
-		.iter()
-		.find(|o| o["metadata"]["name"] == name)
-		.unwrap_or_else(|| panic!("{name} was not created"))
-}
-
 #[tokio::test]
-async fn a_snapshotter_copies_the_profile_and_the_copy_ends_with_the_job() {
+async fn verified_snapshot_harnesses_run_concurrently_while_unverified_serialize() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
-	let server = copying(
-		&cluster,
-		root.path(),
-		snapshots("snapshotter_pod", &["codex"]),
-	)
-	.await;
-	// The mechanism exists, but nothing stores a session across Pods yet.
-	let capabilities = server.call(JOBS, None).await["capabilities"].clone();
-	assert_eq!(capabilities["snapshot_strategy"], "snapshotter_pod");
-	assert_eq!(capabilities["profile_modes"], json!(["master_serialized"]));
-	assert_eq!(capabilities["gateway_ephemeral_profile"], false);
+	cluster.hold_acp.store(true, Ordering::SeqCst);
+	let server = Server::start_with(&cluster, root.path(), acp_config(&["codex"])).await;
 
-	let (body, id) = prompt("ephemeral_snapshot");
-	let accepted = server.call(JOBS, Some(&body)).await;
-	assert_eq!(accepted["effective_profile_mode"], "ephemeral_snapshot");
-	assert_eq!(settled(&server, &id).await["status"], "completed");
-
-	let created = cluster.created.lock().unwrap().clone();
-	let claim = format!("acp-profile-job-{id}");
-	let copier = named(&created, &format!("acp-snap-{id}"));
-	let spec = &copier["spec"];
-	assert_eq!(spec["securityContext"]["fsGroup"], 10000);
-	assert_eq!(
-		spec["containers"][0]["securityContext"]["runAsNonRoot"],
-		true
+	// Two jobs on verified `codex` (including a follow-up session turn!) launch concurrently.
+	let (first, first_id) = prompt(Some("ephemeral_snapshot"));
+	let (second, second_id) = job(
+		json!({"operation": "prompt", "text": "Follow up", "session": "s-1"}),
+		Some("ephemeral_snapshot"),
 	);
 	assert_eq!(
-		spec["volumes"][0]["persistentVolumeClaim"]["readOnly"],
-		true
+		server.call(JOBS, Some(&first)).await["effective_profile_mode"],
+		"ephemeral_snapshot"
 	);
 	assert_eq!(
-		spec["volumes"][1]["persistentVolumeClaim"]["claimName"],
-		json!(claim)
+		server.call(JOBS, Some(&second)).await["effective_profile_mode"],
+		"ephemeral_snapshot"
 	);
-	// Copying `/source/.` would change the metadata of the volume's root.
-	let command = spec["containers"][0]["command"].to_string();
-	assert!(command.contains("-mindepth"), "{command}");
-	assert!(!command.contains("/source/."), "{command}");
-	assert!(
-		named(&created, &claim)["spec"].get("dataSource").is_none(),
-		"a copied claim starts empty"
-	);
-	assert_eq!(
-		named(&created, &format!("acp-job-{id}"))["spec"]["volumes"][0]["persistentVolumeClaim"]["claimName"],
-		json!(claim)
-	);
-	// The master profile stays. The copied credentials do not.
-	assert!(!cluster.claim_names().contains(&claim));
-	assert!(!holds(&cluster, &format!("acp-snap-{id}")));
-	assert!(
-		cluster
-			.claim_names()
-			.iter()
-			.any(|name| name.starts_with("acp-profile-"))
-	);
-}
-
-#[tokio::test]
-async fn a_clone_binds_after_its_pod_exists_and_then_frees_the_master_profile() {
-	let root = tempfile::tempdir().unwrap();
-	let cluster = Cluster::default();
-	cluster.hold_clones.store(true, Ordering::SeqCst);
-	let server = copying(&cluster, root.path(), snapshots("csi_clone", &["codex"])).await;
-	// A volume no Pod ever mounted cannot be cloned, so the first job makes it.
-	let (first, first_id) = prompt("ephemeral_snapshot");
-	let accepted = server.call(JOBS, Some(&first)).await;
-	assert_eq!(accepted["effective_profile_mode"], "master_serialized");
+	let first_pod = format!("acp-job-{first_id}");
+	let second_pod = format!("acp-job-{second_id}");
+	until(|| cluster.pod(&first_pod).is_some() && cluster.pod(&second_pod).is_some()).await;
+	cluster.finish_acp(&first_pod, 0);
+	cluster.finish_acp(&second_pod, 0);
 	assert_eq!(settled(&server, &first_id).await["status"], "completed");
-	let (clone, clone_id) = prompt("ephemeral_snapshot");
-	let (master, master_id) = prompt("master_serialized");
-	let accepted = server.call(JOBS, Some(&clone)).await;
-	assert_eq!(accepted["effective_profile_mode"], "ephemeral_snapshot");
-	// `WaitForFirstConsumer` never binds a claim that no Pod uses.
-	until(|| holds(&cluster, &format!("acp-job-{clone_id}"))).await;
-	server.call(JOBS, Some(&master)).await;
-	tokio::time::sleep(Duration::from_millis(200)).await;
-	assert!(
-		!holds(&cluster, &format!("acp-job-{master_id}")),
-		"the master profile is still being cloned"
-	);
-	cluster.hold_clones.store(false, Ordering::SeqCst);
-	assert_eq!(settled(&server, &clone_id).await["status"], "completed");
-	assert_eq!(settled(&server, &master_id).await["status"], "completed");
-	let created = cluster.created.lock().unwrap().clone();
-	let claim = format!("acp-profile-job-{clone_id}");
-	let source = &named(&created, &claim)["spec"]["dataSource"];
-	assert_eq!(source["kind"], "PersistentVolumeClaim");
+	assert_eq!(settled(&server, &second_id).await["status"], "completed");
+
+	// Two jobs on unverified `antigravity` serialize on the profile queue.
+	let (mut third, third_id) = prompt(Some("ephemeral_snapshot"));
+	let (mut fourth, fourth_id) = prompt(Some("ephemeral_snapshot"));
+	third["job"]["harness"] = json!("antigravity");
+	fourth["job"]["harness"] = json!("antigravity");
 	assert_eq!(
-		source["name"],
-		named(&created, &format!("acp-job-{master_id}"))["spec"]["volumes"][0]["persistentVolumeClaim"]
-			["claimName"]
+		server.call(JOBS, Some(&third)).await["effective_profile_mode"],
+		"master_serialized"
 	);
-	assert!(!cluster.claim_names().contains(&claim));
-}
-
-#[tokio::test]
-async fn jobs_that_cannot_use_a_copy_report_the_master_profile() {
-	let ephemeral = "ephemeral_snapshot";
-	let fresh = json!({"operation": "prompt", "text": "Work"});
-	for (harnesses, retain, request) in [
-		(vec![], false, fresh.clone()),
-		(vec!["claude_code"], false, fresh.clone()),
-		// A retained volume would keep the copied credentials.
-		(vec!["codex"], true, fresh),
-		(
-			vec!["codex"],
-			false,
-			json!({"operation": "prompt", "text": "More", "session": "s-1"}),
-		),
-		(
-			vec!["codex"],
-			false,
-			json!({"operation": "recover_history", "session": "s-1"}),
-		),
-	] {
-		let root = tempfile::tempdir().unwrap();
-		let cluster = Cluster::default();
-		cluster.retain_volumes.store(retain, Ordering::SeqCst);
-		let server = copying(&cluster, root.path(), snapshots("csi_clone", &harnesses)).await;
-		let (body, id) = job(request, ephemeral);
-		let accepted = server.call(JOBS, Some(&body)).await;
-		assert_eq!(
-			accepted["effective_profile_mode"], "master_serialized",
-			"{body}"
-		);
-		assert_eq!(settled(&server, &id).await["status"], "completed");
-		let created = cluster.created.lock().unwrap();
-		assert!(
-			!created
-				.iter()
-				.any(|o| o["metadata"]["name"] == json!(format!("acp-profile-job-{id}")))
-		);
-	}
-}
-
-/// Until sessions have their own storage, a caller that asks for a copy still gets
-/// the master profile, so its session can be continued (ADR 0252).
-#[tokio::test]
-async fn a_deployment_serializes_an_explicit_snapshot_request() {
-	for strategy in ["csi_clone", "snapshotter_pod"] {
-		let root = tempfile::tempdir().unwrap();
-		let cluster = Cluster::default();
-		let settings = snapshots(strategy, &["codex"]);
-		let server = Server::start_with(&cluster, root.path(), settings).await;
-		for _ in 0..2 {
-			let (body, id) = prompt("ephemeral_snapshot");
-			let accepted = server.call(JOBS, Some(&body)).await;
-			assert_eq!(accepted["effective_profile_mode"], "master_serialized");
-			assert_eq!(settled(&server, &id).await["status"], "completed");
-			assert!(
-				!cluster
-					.created
-					.lock()
-					.unwrap()
-					.iter()
-					.any(|o| o["metadata"]["name"] == json!(format!("acp-profile-job-{id}")))
-			);
-		}
-	}
-}
-
-/// What an ACP process printed before it died in the middle of a record.
-fn interrupted() -> Vec<u8> {
-	let record = |sequence: u64, source: &str, method: &str, payload: Value| {
-		json!({"actor":"external_agent","source":source,"sequence":sequence,
-			"observed_at_unix_ms":1,"session_id":"sess-1","method":method,"payload":payload})
-	};
-	let queued = record(1, "client", "session/prompt", json!({"phase":"queued"}));
-	let update = record(
-		2,
-		"live",
-		"session/update",
-		json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Half"}}),
+	assert_eq!(
+		server.call(JOBS, Some(&fourth)).await["effective_profile_mode"],
+		"master_serialized"
 	);
-	format!("{queued}\n{update}\n{{\"sequence\":3,\"sou").into_bytes()
+	let third_pod = format!("acp-job-{third_id}");
+	let fourth_pod = format!("acp-job-{fourth_id}");
+	until(|| cluster.pod(&third_pod).is_some()).await;
+	tokio::time::sleep(Duration::from_millis(150)).await;
+	assert!(
+		cluster.pod(&fourth_pod).is_none(),
+		"unverified harness must not start a second concurrent Pod"
+	);
+	cluster.finish_acp(&third_pod, 0);
+	assert_eq!(settled(&server, &third_id).await["status"], "completed");
+	until(|| cluster.pod(&fourth_pod).is_some()).await;
+	cluster.finish_acp(&fourth_pod, 0);
+	assert_eq!(settled(&server, &fourth_id).await["status"], "completed");
 }
 
 #[tokio::test]
-async fn an_interrupted_prompt_reports_its_history_exit_code_and_files() {
-	let changed =
-		json!([{"id":Uuid::new_v4(),"path":"draft.txt","size":3,"digest":"a".repeat(64)}]);
-	for (files, state) in [
-		(Some(json!([])), "absent"),
-		(Some(changed), "not_collected"),
-		(None, "not_collected"),
-	] {
-		let root = tempfile::tempdir().unwrap();
-		let cluster = Cluster::default();
-		*cluster.acp_dies_after.lock().unwrap() = Some(interrupted());
-		*cluster.acp_files.lock().unwrap() = files;
-		let server = Server::start(&cluster, root.path()).await;
-		let (body, id) = prompt("master_serialized");
-		server.call(JOBS, Some(&body)).await;
-		let job = settled(&server, &id).await;
-		assert_eq!(job["status"], "uncertain");
-		assert_eq!(job["exit_code"], 137);
-		assert_eq!(job["artifacts_state"], state);
-		assert!(job.get("artifacts").is_none());
-		let reply = &job["reply"];
-		assert_eq!(reply["session"], "sess-1");
-		assert_eq!(reply["prompt_queued"], true);
-		assert_eq!(reply["history_truncated"], true);
-		assert_eq!(reply["records"].as_array().unwrap().len(), 2);
-		// Neither copy of the person's materials outlives the acknowledgement.
-		let path = format!("{JOBS}/{id}");
-		server.call(&format!("{path}/ack"), Some(&json!({}))).await;
-		assert_clean(root.path(), "Half");
-	}
-}
-
-#[tokio::test]
-async fn a_restarted_runner_returns_the_history_without_sending_the_prompt_again() {
+async fn failed_acp_pod_reports_uncertain_and_exit_code() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
-	*cluster.acp_dies_after.lock().unwrap() = Some(interrupted());
-	cluster.acp_hangs.store(true, Ordering::SeqCst);
-	let (body, id) = prompt("master_serialized");
-	let history = root
-		.path()
-		.join(format!("external-agent-jobs/{id}.history"));
-	let copied = tempfile::tempdir().unwrap();
-	{
-		let server = Server::start(&cluster, root.path()).await;
-		server.call(JOBS, Some(&body)).await;
-		until(|| {
-			std::fs::read(&history)
-				.is_ok_and(|saved| saved.iter().filter(|b| **b == b'\n').count() == 2)
-		})
-		.await;
-		// The stopped Runner's tasks live on in this process, so the new one
-		// starts from a copy of its files.
-		let jobs = copied.path().join("external-agent-jobs");
-		std::fs::create_dir(&jobs).unwrap();
-		for name in [format!("{id}.json"), format!("{id}.history")] {
-			std::fs::copy(
-				root.path().join("external-agent-jobs").join(&name),
-				jobs.join(&name),
-			)
-			.unwrap();
-		}
-	}
-	let server = Server::start(&cluster, copied.path()).await;
-	let job = settled(&server, &id).await;
-	assert_eq!(job["status"], "uncertain");
-	assert_eq!(job["reply"]["session"], "sess-1");
-	assert_eq!(job["reply"]["records"].as_array().unwrap().len(), 2);
-	assert_eq!(server.call(JOBS, Some(&body)).await["status"], "uncertain");
-	let prompts = cluster
-		.commands
-		.lock()
-		.unwrap()
-		.iter()
-		.filter(|command| command.get(1).is_some_and(|arg| arg.starts_with("/opt/")))
-		.count();
-	assert_eq!(prompts, 1);
+	*cluster.acp_exit_code.lock().unwrap() = Some(137);
+	let server = Server::start(&cluster, root.path()).await;
+	let (body, id) = prompt(None);
+	server.call(JOBS, Some(&body)).await;
+	let done = settled(&server, &id).await;
+	assert_eq!(done["status"], "uncertain");
+	assert_eq!(done["exit_code"], 137);
 }
 
 #[tokio::test]
-async fn startup_deletes_copies_of_unknown_jobs_only() {
+async fn startup_deletes_orphaned_acp_job_pods_only() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
-	for (name, metadata) in [
+	for (name, labels, annotations) in [
 		(
-			"copy",
-			json!({"labels": {"aidash-external-agent-job": "true"},
-				"annotations": {"aidash/operation": Uuid::new_v4()}}),
+			"acp-job-00000000-0000-0000-0000-000000000099",
+			json!({"aidash-external-agent-job": "true"}),
+			json!({"aidash/operation": "00000000-0000-0000-0000-000000000099"}),
 		),
 		(
-			"unnamed",
-			json!({"labels": {"aidash-external-agent-job": "true"}}),
+			"acp-unnamed",
+			json!({"aidash-external-agent-job": "true"}),
+			json!({}),
 		),
 		(
-			"master",
-			json!({"annotations": {"aidash/operation": Uuid::new_v4()}}),
+			"unrelated-pod",
+			json!({}),
+			json!({"aidash/operation": Uuid::new_v4()}),
 		),
 	] {
-		let mut claim = json!({"metadata": metadata, "spec": {}});
-		claim["metadata"]["name"] = json!(name);
+		let pod = json!({
+			"metadata": {"name": name, "labels": labels, "annotations": annotations},
+			"spec": {"containers": [{"name": "acp", "image": "runner"}]},
+		});
 		cluster
-			.create_claim(&serde_json::from_value(claim).unwrap())
+			.create(&serde_json::from_value(pod).unwrap())
 			.await
 			.unwrap();
 	}
 	let _server = Server::start(&cluster, root.path()).await;
-	let mut left = cluster.claim_names();
-	left.retain(|name| ["copy", "unnamed", "master"].contains(&name.as_str()));
-	left.sort();
-	assert_eq!(left, ["master", "unnamed"]);
+	assert!(
+		cluster
+			.pod("acp-job-00000000-0000-0000-0000-000000000099")
+			.is_none()
+	);
+	assert!(cluster.pod("acp-unnamed").is_some());
+	assert!(cluster.pod("unrelated-pod").is_some());
 }

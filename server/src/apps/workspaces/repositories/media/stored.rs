@@ -24,7 +24,7 @@ use reinhardt::{
 };
 use sha2::{Digest as _, Sha256};
 use std::collections::HashSet;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::AsyncWriteExt as _;
 use uuid::Uuid;
 
 /// How often stored bytes may be missing before their row counts as broken.
@@ -193,9 +193,23 @@ impl Render {
 			source,
 		)
 		.await?;
-		let mut object = store
+		let file = tokio::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open(wav.path())
+			.await
+			.map_err(|error| wav.map_io_error(error))?;
+		// Hand the existing WAV spool reservation straight to `seal_from_spool`
+		// so we neither take a second `WorkerSpool` reservation nor copy bytes.
+		let spool =
+			crate::apps::execution::repositories::capability_objects::transfer::UploadSpool::from_existing(
+				wav,
+				file,
+				rendered.size_bytes,
+			);
+		let object = store
 			.capabilities
-			.stage_object(
+			.seal_from_spool(
 				outside,
 				&store.pool,
 				tenant,
@@ -205,25 +219,16 @@ impl Render {
 					size: rendered.size_bytes,
 					grandfather_existing: false,
 				},
+				spool,
+				&rendered.sha256,
 			)
 			.await?;
-		let mut file = tokio::fs::File::open(wav.path())
-			.await
-			.map_err(|error| wav.map_io_error(error))?;
-		let mut buffer = vec![0_u8; 64 * 1024];
-		loop {
-			let read = file.read(&mut buffer).await?;
-			if read == 0 {
-				break;
-			}
-			object.write_block(&buffer[..read]).await?;
-		}
 		Ok(Rendered {
 			thread: self.thread,
 			attachment: self.attachment,
 			sha256: self.sha256,
 			size_bytes: self.size_bytes,
-			object: object.seal(outside, Some(&rendered.sha256)).await?,
+			object,
 			wav_size: i64::try_from(rendered.size_bytes)
 				.map_err(|_| Error::Invalid("MEDIA_TOO_LARGE".into()))?,
 		})

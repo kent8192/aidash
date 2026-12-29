@@ -131,24 +131,13 @@ class Cluster:
 
     def install_extensions(self, node):
         database = f"tx_{node}"
-        # Commit extension creation, then flush the initial crash-safe catalog
-        # before a different backend performs index DDL. Each psql attempt is a fresh backend; only preparing is retryable.
-        statements = [
-            "CREATE EXTENSION IF NOT EXISTS pg_jsonschema WITH SCHEMA public; CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pgroonga;",
-            self.queries["pgroonga_ready"],
-        ]
-        deadline = time.monotonic() + 30
-        for statement in statements:
-            while True:
-                result = self.kube("exec", f"tx-{node}-postgres-0", "--", "psql", "-U", "aidash", "-d", database,
-                    "-v", "ON_ERROR_STOP=1", "-c", statement, check=False)
-                with (self.directory / "extension-bootstrap.log").open("a") as log:
-                    log.write(f"{database}: {result.returncode}\n{result.stdout}{result.stderr}\n")
-                if result.returncode == 0:
-                    break
-                if "pgroonga_crash_safer is preparing" not in result.stderr or time.monotonic() >= deadline:
-                    raise RuntimeError(f"extension bootstrap failed for {database}: {result.stderr}")
-                time.sleep(0.1)
+        statement = "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public; CREATE EXTENSION IF NOT EXISTS vector;"
+        result = self.kube("exec", f"tx-{node}-postgres-0", "--", "psql", "-U", "aidash", "-d", database,
+            "-v", "ON_ERROR_STOP=1", "-c", statement, check=False)
+        with (self.directory / "extension-bootstrap.log").open("a") as log:
+            log.write(f"{database}: {result.returncode}\n{result.stdout}{result.stderr}\n")
+        if result.returncode != 0:
+            raise RuntimeError(f"extension bootstrap failed for {database}: {result.stderr}")
 
     def apply(self, value):
         self.kube("apply", "-f", "-", value=value)
@@ -252,8 +241,8 @@ class Cluster:
                                           "frontend": {"enabled": False}, "providerCredentials": {"settings": None},
                                           "keylessEndpoints": {"permittedPrivateOrigins": origins}})
         for obj in resources:
-            if obj["kind"] == "Deployment":
-                role = obj["metadata"]["labels"]["app.kubernetes.io/component"]
+            role = (obj.get("metadata", {}).get("labels") or {}).get("app.kubernetes.io/component")
+            if obj["kind"] == "Deployment" and role in {"server", "worker"}:
                 obj["metadata"]["name"] = f"{release}-{role}"
                 template = obj["spec"]["template"]
                 template["metadata"]["labels"].update({"app": release, "role": role})
@@ -693,7 +682,7 @@ def main():
     parser.add_argument("--distribution", choices=["kubernetes"], required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--queries", required=True, help="JSON emitted by the Reinhardt Query diagnostics acceptance command")
-    parser.add_argument("--postgres-image", default="aidash-postgres:17-pg-jsonschema-0.3.4")
+    parser.add_argument("--postgres-image", default="aidash-postgres:17-pgvector-0.8.7")
     parser.add_argument("--nodes", nargs="+", type=int, choices=[2, 3, 16], default=[2, 3, 16])
     parser.add_argument("--repetitions", type=int, choices=[3], default=3)
     parser.add_argument("--phase", choices=[phase for phase, _ in PHASES])

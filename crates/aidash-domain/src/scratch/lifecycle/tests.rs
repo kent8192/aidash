@@ -94,6 +94,18 @@ impl Script {
 		script
 	}
 
+	fn renew(&mut self, now: i64) {
+		self.see(
+			ObservationKind::PodStarted {
+				uid: "u1".into(),
+				node: "n1".into(),
+				ready: true,
+				claim_uid: "c1".into(),
+			},
+			now,
+		);
+	}
+
 	fn stopped(&mut self, now: i64) {
 		self.see(
 			ObservationKind::TerminationConfirmed { uid: "u1".into() },
@@ -122,36 +134,63 @@ impl Script {
 			.copy_since(asked)
 			.and_then(|copy| copy.digest.as_deref())
 	}
+
+	/// The copy that holds all the Layer holds.
+	fn resting(&self) -> Option<&str> {
+		self.slot
+			.resting_copy()
+			.and_then(|copy| copy.digest.as_deref())
+	}
+
+	/// Resume the stowed Layer in a second Pod, up to its first report.
+	fn resume(&mut self, now: i64) {
+		self.run(Event::Place { pod_id: POD }, now);
+		self.see(
+			ObservationKind::PodStarted {
+				uid: "u2".into(),
+				node: "n1".into(),
+				ready: true,
+				claim_uid: "c2".into(),
+			},
+			now + 1,
+		);
+		assert_eq!(self.slot.pod.as_ref().unwrap().state, PodState::Running);
+	}
 }
 
 #[test]
-fn an_ended_task_saves_after_its_pod_stops_then_returns_its_reservation() {
+fn an_ended_task_saves_before_its_pod_stops_then_returns_its_reservation() {
 	let mut script = Script::running();
 	script.run(Event::TaskEnded { stop_at: at(5) }, 2);
 	assert_eq!(script.slot.layer.state, LayerState::Saving);
 	assert!(script.commands.is_empty(), "the Pod keeps running until 5");
 
+	// Pre-stop checkpoint guard (ADR 0278): at stop_at, the Pod enters Draining
+	// and captures Final while still alive; StopPod is NOT sent yet.
 	script.run(Event::Tick, 5);
-	assert!(matches!(script.commands[..], [Command::StopPod { .. }]));
-	script.stopped(6);
+	assert_eq!(script.slot.pod.as_ref().unwrap().state, PodState::Draining);
 	let key = script.final_key();
-	assert!(
-		script.commands.contains(&Command::TakeSnapshot {
+	assert_eq!(
+		script.commands,
+		[Command::TakeSnapshot {
 			checkpoint: key,
 			task_generation: script.slot.layer.task_generation,
-		}),
-		"{:?}",
-		script.commands
+		}]
 	);
 
+	// Only after Final is Saved does Releasing emit StopPod.
 	script.see(
 		ObservationKind::SnapshotUploaded {
 			checkpoint: key,
 			digest: "d1".into(),
 			bytes: 10,
 		},
-		7,
+		6,
 	);
+	assert_eq!(script.slot.layer.state, LayerState::Releasing);
+	assert!(matches!(script.commands[..], [Command::StopPod { .. }]));
+
+	script.stopped(7);
 	assert_eq!(script.slot.layer.state, LayerState::Releasing);
 	assert_eq!(
 		script.commands,
@@ -175,16 +214,30 @@ fn an_ended_task_saves_after_its_pod_stops_then_returns_its_reservation() {
 fn a_waiting_task_stows_and_restores_from_its_copy() {
 	let mut script = Script::running();
 	script.run(Event::Wait, 2);
-	assert!(matches!(script.commands[..], [Command::StopPod { .. }]));
-	script.stopped(3);
 	let key = script.final_key();
+	assert_eq!(script.slot.pod.as_ref().unwrap().state, PodState::Draining);
+	assert_eq!(
+		script.commands,
+		[Command::TakeSnapshot {
+			checkpoint: key,
+			task_generation: script.slot.layer.task_generation,
+		}]
+	);
 	script.see(
 		ObservationKind::SnapshotUploaded {
 			checkpoint: key,
 			digest: "d1".into(),
 			bytes: 10,
 		},
-		4,
+		3,
+	);
+	assert!(matches!(script.commands[..], [Command::StopPod { .. }]));
+	script.stopped(4);
+	assert_eq!(
+		script.commands,
+		[Command::DeleteVolume {
+			claim_uid: Some("c1".into())
+		}]
 	);
 	script.see(ObservationKind::VolumeGone { claim_uid: None }, 5);
 	assert_eq!(script.slot.layer.state, LayerState::Stowed);
@@ -198,11 +251,10 @@ fn a_waiting_task_stows_and_restores_from_its_copy() {
 }
 
 #[test]
-fn five_counted_failures_wait_for_a_person_who_may_discard() {
+fn five_counted_failures_keep_pod_alive_in_unsaved_until_discard() {
 	let mut script = Script::running();
 	script.run(Event::TaskEnded { stop_at: at(2) }, 2);
-	script.stopped(3);
-	let mut now = 3;
+	let mut now = 2;
 	for attempt in 1..=SAVE_ATTEMPTS {
 		let key = script.final_key();
 		script.run(
@@ -214,38 +266,54 @@ fn five_counted_failures_wait_for_a_person_who_may_discard() {
 			now,
 		);
 		if attempt < SAVE_ATTEMPTS {
-			now += layer::save_backoff(attempt).num_seconds();
+			let wait = layer::save_backoff(attempt).num_seconds();
+			let target = now + wait;
+			while now + 20 < target {
+				now += 20;
+				script.renew(now);
+			}
+			now = target;
 			script.run(Event::Tick, now);
-			// The fourth retry comes after 15 minutes in Saving, so the
-			// one-time wait warning may ride along with it.
 			assert!(
 				matches!(script.commands.first(), Some(Command::TakeSnapshot { .. })),
 				"retry {attempt}: {:?}",
 				script.commands
 			);
+			script.renew(now);
 		}
 	}
 	assert_eq!(script.slot.layer.state, LayerState::Unsaved);
-	script.run(Event::Tick, now + 86_400);
+	assert_eq!(
+		script.slot.pod.as_ref().unwrap().state,
+		PodState::Draining,
+		"the Pod stays alive in Unsaved so a person can SaveAgain"
+	);
+	script.renew(now + 20);
+	script.run(Event::Tick, now + 25);
 	assert_eq!(script.slot.layer.state, LayerState::Unsaved, "no timer");
 
-	script.run(Event::Discard, now + 86_401);
+	script.run(Event::Discard, now + 26);
 	assert_eq!(script.slot.layer.state, LayerState::Releasing);
-	script.see(
-		ObservationKind::VolumeGone { claim_uid: None },
-		now + 86_402,
+	assert!(matches!(script.commands[..], [Command::StopPod { .. }]));
+	script.stopped(now + 27);
+	assert_eq!(
+		script.commands,
+		[Command::DeleteVolume {
+			claim_uid: Some("c1".into())
+		}]
 	);
+	script.see(ObservationKind::VolumeGone { claim_uid: None }, now + 28);
 	assert_eq!(script.slot.layer.outcome, Some(Outcome::Discarded));
 	script.run(
 		Event::HandedOver {
 			task_id: Uuid::from_u128(12),
 		},
-		now + 86_403,
+		now + 29,
 	);
 	assert!(!script.slot.layer.discarded);
 	assert_eq!(script.slot.layer.state, LayerState::Stowed);
 	assert!(script.commands.contains(&Command::NoticeFreshStart));
-	script.run(Event::Place { pod_id: POD }, now + 86_404);
+	script.run(Event::Place { pod_id: POD }, now + 30);
 	assert_eq!(script.slot.layer.state, LayerState::Active);
 }
 
@@ -253,10 +321,10 @@ fn five_counted_failures_wait_for_a_person_who_may_discard() {
 fn an_uncounted_failure_retries_soon_without_giving_up() {
 	let mut script = Script::running();
 	script.run(Event::TaskEnded { stop_at: at(2) }, 2);
-	script.stopped(3);
 	for round in 0..20 {
 		let key = script.final_key();
 		let now = 4 + round * 10;
+		script.renew(now);
 		script.run(
 			Event::SaveFailed {
 				task_generation: script.slot.layer.task_generation,
@@ -270,6 +338,7 @@ fn an_uncounted_failure_retries_soon_without_giving_up() {
 			script.commands[..],
 			[Command::TakeSnapshot { .. }]
 		));
+		script.renew(now + 10);
 	}
 	assert_eq!(script.slot.layer.state, LayerState::Saving);
 }
@@ -293,14 +362,18 @@ fn a_vanished_volume_recovers_from_its_newest_verified_copy() {
 		3,
 	);
 	script.run(Event::TaskEnded { stop_at: at(4) }, 4);
-	script.stopped(5);
+	// Unpreventable Pod loss destroys the Pod-owned ephemeral volume and
+	// immediately returns the reservation and verifies the newest saved copy.
 	script.see(
-		ObservationKind::VolumeGone {
-			claim_uid: Some("c1".into()),
+		ObservationKind::PodGone {
+			uid: "u1".into(),
+			reason: PodEndReason::Oom,
 		},
-		6,
+		5,
 	);
 	assert_eq!(script.slot.layer.state, LayerState::Recovering);
+	assert!(!script.slot.layer.has_volume);
+	assert!(script.commands.contains(&Command::ReturnReservation));
 	assert!(script.commands.contains(&Command::VerifyCopy {
 		checkpoint: stint,
 		digest: "s9".into()
@@ -372,17 +445,16 @@ fn a_copy_of_a_new_volume_ends_the_report_of_the_vanished_one() {
 	assert!(script.slot.layer.has_volume && script.slot.layer.lost);
 
 	script.run(Event::TaskEnded { stop_at: at(42) }, 42);
-	script.run(Event::Tick, 42);
-	script.see(
-		ObservationKind::TerminationConfirmed { uid: "u2".into() },
-		43,
-	);
 	script.see(
 		ObservationKind::SnapshotUploaded {
 			checkpoint: script.final_key(),
 			digest: "d2".into(),
 			bytes: 10,
 		},
+		43,
+	);
+	script.see(
+		ObservationKind::TerminationConfirmed { uid: "u2".into() },
 		44,
 	);
 	gone(&mut script, "c2", 45);
@@ -417,25 +489,42 @@ fn a_report_about_another_claim_is_stale() {
 }
 
 #[test]
-fn a_hand_over_keeps_a_saving_volume_and_fences_the_old_pod() {
+fn a_hand_over_stows_for_checkpoint_restore_and_fences_the_old_pod() {
 	let mut script = Script::running();
+	let stint = Uuid::from_u128(9);
+	script.run(Event::StintEnded { stint_id: stint }, 2);
+	script.see(
+		ObservationKind::SnapshotUploaded {
+			checkpoint: CheckpointKey::Stint(stint),
+			digest: "s9".into(),
+			bytes: 1,
+		},
+		2,
+	);
 	script.run(Event::TaskEnded { stop_at: at(100) }, 2);
 	let before = script.slot.layer.task_generation;
 	let new_task = Uuid::from_u128(7);
 	script.run(Event::HandedOver { task_id: new_task }, 3);
-	assert_eq!(script.slot.layer.state, LayerState::Active);
+	assert_eq!(script.slot.layer.state, LayerState::Stowed);
+	assert_eq!(script.slot.layer.restore.as_deref(), Some("s9"));
+	assert!(!script.slot.layer.has_volume);
 	assert_eq!(script.slot.layer.task_id, new_task);
 	assert!(script.slot.layer.task_generation > before);
 	assert!(!script.slot.layer.task_ended);
 	let pod = script.slot.pod.as_ref().unwrap();
 	assert_eq!(pod.retiring.len(), 1);
 	assert_eq!(pod.stop_at, None);
-	assert!(matches!(script.commands[..], [Command::DeletePod { .. }]));
+	assert!(
+		script
+			.commands
+			.iter()
+			.any(|c| matches!(c, Command::DeletePod { .. }))
+	);
+	assert!(script.commands.contains(&Command::ReturnReservation));
 
 	// A final copy asked for before the hand-over belongs to the old Task.
 	let mut script = Script::running();
 	script.run(Event::TaskEnded { stop_at: at(2) }, 2);
-	script.stopped(3);
 	let old_key = script.final_key();
 	script.run(Event::HandedOver { task_id: new_task }, 4);
 	let ignored = script.see(
@@ -453,7 +542,6 @@ fn a_hand_over_keeps_a_saving_volume_and_fences_the_old_pod() {
 fn a_hand_over_while_releasing_starts_from_the_copy_or_says_it_starts_fresh() {
 	let mut script = Script::running();
 	script.run(Event::TaskEnded { stop_at: at(2) }, 2);
-	script.stopped(3);
 	let key = script.final_key();
 	script.see(
 		ObservationKind::SnapshotUploaded {
@@ -461,8 +549,9 @@ fn a_hand_over_while_releasing_starts_from_the_copy_or_says_it_starts_fresh() {
 			digest: "f1".into(),
 			bytes: 1,
 		},
-		4,
+		3,
 	);
+	script.stopped(4);
 	assert_eq!(script.slot.layer.state, LayerState::Releasing);
 	script.run(
 		Event::HandedOver {
@@ -567,7 +656,7 @@ fn a_long_wait_warns_once() {
 }
 
 #[test]
-fn a_lapsed_lease_waits_for_proof_before_the_final_copy() {
+fn a_lapsed_lease_recovers_after_node_loss_proof() {
 	let mut script = Script::running();
 	script.run(Event::TaskEnded { stop_at: at(100) }, 2);
 	script.run(Event::Tick, 40);
@@ -579,6 +668,8 @@ fn a_lapsed_lease_waits_for_proof_before_the_final_copy() {
 			.iter()
 			.any(|c| matches!(c, Command::TakeSnapshot { .. }))
 	);
+	// Once NodeGone proves the Pod stopped, its Pod-owned volume is gone with it
+	// and the Layer resolves immediately without any saved copy as Missing.
 	script.see(
 		ObservationKind::NodeGone {
 			node: "n1".into(),
@@ -587,12 +678,11 @@ fn a_lapsed_lease_waits_for_proof_before_the_final_copy() {
 		},
 		41,
 	);
-	assert!(
-		script
-			.commands
-			.iter()
-			.any(|c| matches!(c, Command::TakeSnapshot { .. }))
-	);
+	assert_eq!(script.slot.layer.state, LayerState::Released);
+	assert_eq!(script.slot.layer.outcome, Some(Outcome::Missing));
+	assert!(script.slot.layer.lost);
+	assert!(!script.slot.layer.has_volume);
+	assert!(script.commands.contains(&Command::ReturnReservation));
 }
 
 #[test]
@@ -624,12 +714,17 @@ fn a_deleted_thread_discards_and_forgets_the_layer() {
 fn an_unanswered_snapshot_is_asked_again_after_its_deadline() {
 	let mut script = Script::running();
 	script.run(Event::TaskEnded { stop_at: at(2) }, 2);
-	script.stopped(3);
 	assert!(matches!(
 		script.commands[..],
 		[Command::TakeSnapshot { .. }]
 	));
-	let deadline = 3 + layer::ANSWER_DEADLINE.num_seconds();
+	let deadline = 2 + layer::ANSWER_DEADLINE.num_seconds();
+	let mut now = 2;
+	while now + 20 < deadline - 1 {
+		now += 20;
+		script.renew(now);
+	}
+	script.renew(deadline - 1);
 	script.run(Event::Tick, deadline - 1);
 	assert!(
 		!script
@@ -637,6 +732,7 @@ fn an_unanswered_snapshot_is_asked_again_after_its_deadline() {
 			.iter()
 			.any(|c| matches!(c, Command::TakeSnapshot { .. }))
 	);
+	script.renew(deadline);
 	script.run(Event::Tick, deadline);
 	assert!(
 		script
@@ -657,14 +753,14 @@ fn an_unnamed_report_from_an_earlier_task_generation_is_stale() {
 		},
 		2,
 	);
-	assert!(script.slot.layer.has_volume);
+	assert!(!script.slot.layer.has_volume);
 	let event = observed_about(None, old, ObservationKind::VolumeGone { claim_uid: None });
-	assert_eq!(script.run(event, 3), Some(Ignored::Stale));
-	assert_eq!(script.slot.layer.state, LayerState::Active);
+	assert_eq!(script.run(event, 3), Some(Ignored::Duplicate));
+	assert_eq!(script.slot.layer.state, LayerState::Stowed);
 }
 
 #[test]
-fn a_delayed_volume_refusal_cannot_release_a_successors_retained_claim() {
+fn a_delayed_volume_refusal_cannot_release_a_successors_new_volume() {
 	let mut script = Script::running();
 	let old = script.slot.layer.task_generation;
 	script.run(
@@ -673,19 +769,37 @@ fn a_delayed_volume_refusal_cannot_release_a_successors_retained_claim() {
 		},
 		2,
 	);
+	script.run(Event::Place { pod_id: POD }, 2);
+	script.see(
+		ObservationKind::PodStarted {
+			uid: "u2".into(),
+			node: "n1".into(),
+			ready: true,
+			claim_uid: "c2".into(),
+		},
+		2,
+	);
 	let missing = ObservationKind::VolumeGone {
 		claim_uid: Some("c1".into()),
 	};
-	let after_handover = script.slot.clone();
+	let after_start = script.slot.clone();
 	assert_eq!(
-		script.run(observed_about(None, old, missing.clone()), 3),
+		script.run(observed_about(None, old, missing), 3),
 		Some(Ignored::Stale)
 	);
-	assert_eq!(script.slot, after_handover);
+	assert_eq!(script.slot, after_start);
 	assert!(script.commands.is_empty());
 
-	// A fresh inventory can still establish absence of the retained UID.
-	assert_eq!(script.see(missing, 4), None);
+	// A fresh inventory can still establish absence of the new claim UID.
+	assert_eq!(
+		script.see(
+			ObservationKind::VolumeGone {
+				claim_uid: Some("c2".into()),
+			},
+			4
+		),
+		None
+	);
 	assert!(script.commands.contains(&Command::ReturnReservation));
 	assert!(!script.slot.layer.has_volume);
 }
@@ -898,30 +1012,96 @@ fn the_final_copy_is_read_for_a_layer_that_was_being_saved_already() {
 		script.run(Event::FreshCopyNeeded { id: completion }, 5),
 		Some(Ignored::Unexpected)
 	);
-	assert_eq!(script.since(completion), None, "a sandbox may still write");
-	script.stopped(6);
-	assert_eq!(script.since(completion), None);
-	script.saved(script.final_key(), "final", 7);
+	assert_eq!(script.since(completion), None, "the final copy is to come");
+	script.saved(script.final_key(), "final", 6);
+	assert_eq!(script.slot.layer.state, LayerState::Releasing);
+	assert_eq!(script.since(completion), Some("final"));
+	script.stopped(7);
 	assert_eq!(script.since(completion), Some("final"));
 
 	script.see(ObservationKind::VolumeGone { claim_uid: None }, 8);
 	assert_eq!(script.slot.layer.state, LayerState::Stowed);
 	assert_eq!(script.since(completion), Some("final"));
 
-	// Placed again under the same Task generation: once a sandbox mounted the
-	// new volume, the final copy of the old one is no longer the newest state.
-	script.run(Event::Place { pod_id: POD }, 9);
-	assert_eq!(script.since(completion), Some("final"));
-	script.see(
-		ObservationKind::PodStarted {
-			uid: "u2".into(),
-			node: "n1".into(),
-			ready: true,
-			claim_uid: "c2".into(),
-		},
-		10,
-	);
+	// Once a sandbox mounted the next volume, the final copy of the last one is
+	// no longer the newest state.
+	script.resume(9);
 	assert_eq!(script.since(completion), None);
+}
+
+/// A look at a Layer that others still write to asks what it holds now. A named
+/// copy answers what it held when the name was first asked for, so after a
+/// resume the same name gives the copy from before it.
+#[test]
+fn a_resumed_layer_rests_only_on_the_final_copy_of_its_last_pod() {
+	let mut script = Script::running();
+	let look = Uuid::from_u128(12);
+	script.run(Event::FreshCopyNeeded { id: look }, 2);
+	script.saved(CheckpointKey::Copy(look), "running", 3);
+	assert_eq!(script.resting(), None, "a sandbox may still write");
+
+	script.run(Event::Wait, 4);
+	assert_eq!(script.resting(), None, "the final copy is to come");
+	script.saved(script.final_key(), "first", 5);
+	assert_eq!(script.slot.layer.state, LayerState::Releasing);
+	assert_eq!(script.resting(), Some("first"));
+	script.stopped(6);
+	assert_eq!(script.resting(), Some("first"));
+	script.see(ObservationKind::VolumeGone { claim_uid: None }, 7);
+	assert_eq!(script.slot.layer.state, LayerState::Stowed);
+	assert_eq!(script.resting(), Some("first"));
+
+	script.resume(8);
+	assert_eq!(
+		script.run(Event::FreshCopyNeeded { id: look }, 10),
+		Some(Ignored::Duplicate)
+	);
+	assert_eq!(script.since(look), Some("first"), "the name is spent");
+	assert_eq!(script.resting(), None, "a sandbox writes again");
+
+	script.run(Event::Wait, 11);
+	assert_eq!(script.resting(), None);
+	script.saved(script.final_key(), "second", 12);
+	assert_eq!(script.resting(), Some("second"));
+	script.see(
+		ObservationKind::TerminationConfirmed { uid: "u2".into() },
+		13,
+	);
+	script.see(ObservationKind::VolumeGone { claim_uid: None }, 14);
+	assert_eq!(script.slot.layer.state, LayerState::Stowed);
+	assert_eq!(script.resting(), Some("second"));
+}
+
+/// Until a lost Pod is proved stopped, its sandbox may still write, and what it
+/// wrote may never be saved. The Layer gives no copy before that is settled.
+#[test]
+fn a_layer_whose_pod_was_lost_rests_once_the_loss_is_settled() {
+	let mut script = Script::running();
+	script.run(
+		Event::StintEnded {
+			stint_id: Uuid::from_u128(1),
+		},
+		2,
+	);
+	script.saved(CheckpointKey::Stint(Uuid::from_u128(1)), "first Stint", 3);
+	let pod = script.slot.pod.clone().unwrap();
+	let lapse = pod.lease_expires_at.unwrap().timestamp();
+	script.run(Event::Tick, lapse);
+	assert_eq!(script.slot.pod.as_ref().unwrap().state, PodState::Lost);
+	assert_eq!(script.slot.layer.state, LayerState::Active);
+	assert_eq!(script.resting(), None);
+
+	let task_generation = script.slot.layer.task_generation;
+	script.run(
+		observed_about(
+			Some(pod.generation),
+			task_generation,
+			ObservationKind::TerminationConfirmed { uid: "u1".into() },
+		),
+		lapse + 1,
+	);
+	assert_eq!(script.slot.layer.state, LayerState::Recovering);
+	assert_eq!(script.resting(), Some("first Stint"));
 }
 
 #[test]
@@ -951,14 +1131,12 @@ fn idle_stop_requests_idle_stop_only_when_pod_is_live() {
 	let new = script.slot.layer.task_generation;
 	assert!(new > old);
 	assert!(!script.slot.can_snapshot(key, old));
-	assert!(script.slot.can_snapshot(key, new));
-	assert_eq!(
-		script.commands,
-		[Command::TakeSnapshot {
-			checkpoint: key,
-			task_generation: new
-		}]
-	);
+	// Unpreventable Pod loss destroys the Pod-owned volume, returns its
+	// reservation, and stows fresh without retrying on a dead Pod.
+	assert_eq!(script.slot.layer.state, LayerState::Stowed);
+	assert!(!script.slot.layer.has_volume);
+	assert!(script.commands.contains(&Command::ReturnReservation));
+	assert!(script.commands.contains(&Command::NoticeFreshStart));
 	assert_eq!(
 		script.run(
 			observed_about(
@@ -997,7 +1175,6 @@ fn a_successor_never_retries_its_predecessors_final_copy() {
 	for failed in [false, true] {
 		let mut script = Script::running();
 		script.run(Event::TaskEnded { stop_at: at(2) }, 2);
-		script.stopped(3);
 		let checkpoint = script.final_key();
 		if failed {
 			script.run(
@@ -1038,15 +1215,15 @@ fn a_delayed_resize_cannot_finish_growth_after_stow_and_restore() {
 	let resized = ObservationKind::VolumeResized { bytes: 100 };
 	let old = observed(&script.slot, resized.clone());
 	script.run(Event::Wait, 2);
-	script.stopped(3);
 	script.see(
 		ObservationKind::SnapshotUploaded {
 			checkpoint: script.final_key(),
 			digest: "saved".into(),
 			bytes: 1,
 		},
-		4,
+		3,
 	);
+	script.stopped(4);
 	script.see(
 		ObservationKind::VolumeGone {
 			claim_uid: Some("c1".into()),
@@ -1093,4 +1270,120 @@ fn renewal_at_the_deadline_has_the_same_fence_as_expiry_first() {
 	);
 	assert_eq!(script.slot, expired.slot);
 	assert_eq!(script.commands, expired.commands);
+}
+
+#[test]
+fn a_resumed_pod_dying_in_saving_before_its_final_starts_loss_recovery() {
+	let mut script = Script::running();
+	// Stow the first incarnation cleanly with Final(1) saved.
+	script.run(Event::Wait, 2);
+	let first_final = script.final_key();
+	script.see(
+		ObservationKind::SnapshotUploaded {
+			checkpoint: first_final,
+			digest: "d1".into(),
+			bytes: 10,
+		},
+		3,
+	);
+	assert_eq!(script.slot.layer.state, LayerState::Releasing);
+	script.stopped(4);
+	script.see(ObservationKind::VolumeGone { claim_uid: None }, 5);
+	assert_eq!(script.slot.layer.state, LayerState::Stowed);
+
+	// Resume on a replacement Pod (generation 2).
+	script.run(Event::Place { pod_id: POD }, 6);
+	script.see(
+		ObservationKind::PodStarted {
+			uid: "u2".into(),
+			node: "n1".into(),
+			ready: true,
+			claim_uid: "c2".into(),
+		},
+		7,
+	);
+	assert_eq!(script.slot.layer.state, LayerState::Active);
+	let second_final = script.final_key();
+	assert_ne!(second_final, first_final);
+
+	// Enter Saving on the replacement Pod and kill it before Final(2) saves.
+	script.run(Event::Wait, 8);
+	assert_eq!(script.slot.layer.state, LayerState::Saving);
+	script.see(
+		ObservationKind::PodGone {
+			uid: "u2".into(),
+			reason: PodEndReason::Oom,
+		},
+		9,
+	);
+	assert_eq!(script.slot.layer.state, LayerState::Recovering);
+	assert!(script.slot.layer.lost);
+	assert!(!script.slot.layer.has_volume);
+	assert!(script.commands.contains(&Command::ReturnReservation));
+	assert!(script.commands.contains(&Command::VerifyCopy {
+		checkpoint: first_final,
+		digest: "d1".into(),
+	}));
+}
+
+#[test]
+fn a_saving_pod_dying_after_its_own_final_is_saved_releases_the_volume() {
+	let mut script = Script::running();
+	script.run(Event::Wait, 2);
+	let key = script.final_key();
+	// Seed the current incarnation's final checkpoint as already Saved while
+	// still in Saving (before settle transitions to Releasing), then end it.
+	let cp = script
+		.slot
+		.checkpoints
+		.iter_mut()
+		.find(|c| c.key == key)
+		.expect("final checkpoint pending");
+	cp.state = CheckpointState::Saved;
+	cp.digest = Some("d1".into());
+	cp.end_request(None);
+
+	script.see(
+		ObservationKind::PodGone {
+			uid: "u1".into(),
+			reason: PodEndReason::Lost,
+		},
+		3,
+	);
+	assert_eq!(script.slot.layer.state, LayerState::Releasing);
+	assert!(!script.slot.layer.lost);
+	assert_eq!(
+		script.commands,
+		[Command::DeleteVolume {
+			claim_uid: Some("c1".into()),
+		}]
+	);
+}
+
+#[test]
+fn a_pod_that_starts_after_its_task_ended_is_saved_before_it_stops() {
+	let mut script = Script::new();
+	script.run(Event::Place { pod_id: POD }, 0);
+	script.run(Event::TaskEnded { stop_at: at(10) }, 1);
+	script.see(
+		ObservationKind::PodStarted {
+			uid: "u1".into(),
+			node: "n1".into(),
+			ready: true,
+			claim_uid: "c1".into(),
+		},
+		2,
+	);
+	assert_eq!(script.slot.layer.claim_uid.as_deref(), Some("c1"));
+	assert!(script.commands.is_empty(), "{:?}", script.commands);
+
+	script.run(Event::Tick, 10);
+	let checkpoint = script.final_key();
+	assert_eq!(
+		script.commands,
+		[Command::TakeSnapshot {
+			checkpoint,
+			task_generation: script.slot.layer.task_generation,
+		}]
+	);
 }

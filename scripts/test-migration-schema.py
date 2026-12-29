@@ -32,7 +32,7 @@ QUERIES = {
     "functions": "SELECT p.proname AS name, pg_get_function_identity_arguments(p.oid) AS arguments, pg_get_functiondef(p.oid) AS definition FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.prokind <> 'a' ORDER BY p.proname,pg_get_function_identity_arguments(p.oid)",
     "aggregates": "SELECT p.proname AS name, pg_get_function_identity_arguments(p.oid) AS arguments, format_type(p.prorettype,NULL) AS return_type, p.proparallel, a.aggkind, a.aggnumdirectargs, a.aggtransfn::regprocedure::text AS transition, a.aggfinalfn::regprocedure::text AS final, a.aggcombinefn::regprocedure::text AS combine, a.aggserialfn::regprocedure::text AS serial, a.aggdeserialfn::regprocedure::text AS deserial, a.aggmtransfn::regprocedure::text AS moving_transition, a.aggminvtransfn::regprocedure::text AS moving_inverse, a.aggmfinalfn::regprocedure::text AS moving_final, a.aggfinalextra, a.aggmfinalextra, a.aggfinalmodify, a.aggmfinalmodify, a.aggsortop::regoperator::text AS sort_operator, format_type(a.aggtranstype,NULL) AS transition_type, a.aggtransspace, format_type(a.aggmtranstype,NULL) AS moving_transition_type, a.aggmtransspace, a.agginitval, a.aggminitval FROM pg_aggregate a JOIN pg_proc p ON p.oid=a.aggfnoid JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' ORDER BY p.proname,pg_get_function_identity_arguments(p.oid)",
     "sequences": "SELECT s.relname AS name, format_type(q.seqtypid,NULL) AS type, q.seqstart, q.seqincrement, q.seqmax, q.seqmin, q.seqcache, q.seqcycle, t.relname AS owned_table, a.attname AS owned_column, d.deptype FROM pg_sequence q JOIN pg_class s ON s.oid=q.seqrelid JOIN pg_namespace n ON n.oid=s.relnamespace LEFT JOIN pg_depend d ON d.classid='pg_class'::regclass AND d.objid=s.oid AND d.refclassid='pg_class'::regclass AND d.deptype IN ('a','i') LEFT JOIN pg_class t ON t.oid=d.refobjid LEFT JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=d.refobjsubid WHERE n.nspname='public' AND coalesce(t.relname,'') NOT IN ('seaql_migrations','reinhardt_migrations') ORDER BY s.relname",
-    "extensions": "SELECT e.extname AS name, e.extversion, e.extrelocatable, n.nspname AS schema FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname IN ('pg_jsonschema', 'vector', 'pgroonga') ORDER BY e.extname",
+    "extensions": "SELECT e.extname AS name, e.extversion, e.extrelocatable, n.nspname AS schema FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname IN ('pg_trgm', 'vector') ORDER BY e.extname",
 }
 
 
@@ -115,7 +115,7 @@ def main():
     def database():
         psql("postgres", 'CREATE DATABASE "' + target + '" OWNER aidash_owner TEMPLATE template0;')
         try:
-            psql(target, "CREATE EXTENSION pg_jsonschema WITH SCHEMA public; CREATE EXTENSION vector; CREATE EXTENSION pgroonga;")
+            psql(target, "CREATE EXTENSION pg_trgm WITH SCHEMA public; CREATE EXTENSION vector;")
             yield
         finally:
             psql("postgres", 'DROP DATABASE "' + target + '" WITH (FORCE);')

@@ -5,7 +5,7 @@
 # archive (`AIDASH_TEST_POSTGRES_ARCHIVE`) before any prebuilt shortcut (#2416, ADR 0269).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-image="aidash-orm-test-postgres:17-pg-jsonschema-0.3.4"
+image="aidash-orm-test-postgres:17-pgvector-0.8.7"
 archive="${AIDASH_TEST_POSTGRES_ARCHIVE:-}"
 
 if [[ -n "$archive" || ${1:-} == --export ]]; then

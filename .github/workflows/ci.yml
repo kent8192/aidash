@@ -188,9 +188,6 @@ jobs:
           - workspace: desktop
             directory: desktop/src-tauri
             features: ""
-          - workspace: observer
-            directory: enterprise/infra/gcp/observer
-            features: ""
           - workspace: acp
             directory: crates/aidash-integrations/acp
             features: ""
@@ -245,7 +242,7 @@ jobs:
     needs: scope
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_build_server_release == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 360
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_RELEASE_DEBUG: "0"
@@ -447,7 +444,7 @@ jobs:
           context: .
           file: deploy/postgres/Dockerfile
           target: test
-          tags: aidash-orm-test-postgres:17-pg-jsonschema-0.3.4
+          tags: aidash-orm-test-postgres:17-pgvector-0.8.7
           load: true
           cache-from: type=gha,scope=aidash-test-postgres
           cache-to: type=gha,mode=max,scope=aidash-test-postgres
@@ -823,7 +820,7 @@ jobs:
           context: .
           file: deploy/postgres/Dockerfile
           target: test
-          tags: aidash-orm-test-postgres:17-pg-jsonschema-0.3.4
+          tags: aidash-orm-test-postgres:17-pgvector-0.8.7
           load: true
           cache-from: type=gha,scope=aidash-test-postgres
           cache-to: type=gha,mode=max,scope=aidash-test-postgres

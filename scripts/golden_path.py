@@ -633,19 +633,7 @@ def provision(database, psql):
     """Create a disposable database with the installed workload roles and extensions."""
     psql("aidash_a", f"CREATE DATABASE {database} OWNER aidash_owner TEMPLATE template0")
     psql(database, (ROOT / "deploy/postgres/workload-roles.sql").read_text())
-    psql(database, "CREATE EXTENSION pg_jsonschema WITH SCHEMA public; CREATE EXTENSION vector")
-    # PGroonga's crash-safe worker starts asynchronously; each psql call is a
-    # fresh backend, and a failed start is remembered only by its own backend.
-    deadline = time.monotonic() + 30
-    for statement in ("CREATE EXTENSION IF NOT EXISTS pgroonga", "SELECT pgroonga_command('io_flush')"):
-        while True:
-            try:
-                psql(database, statement)
-                break
-            except subprocess.CalledProcessError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.1)
+    psql(database, "CREATE EXTENSION pg_trgm WITH SCHEMA public; CREATE EXTENSION vector")
 
 
 class NatsProxy(socketserver.ThreadingTCPServer):

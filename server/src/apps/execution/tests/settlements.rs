@@ -1,8 +1,8 @@
 //! PostgreSQL tests for Task Settlement persistence, RLS isolation,
 //! prose-free resumes (#1621) against live facts, #1736 disclosure, and #1952
 //! abandonment reconciliation across crash windows.
-use super::Store;
 use super::targeted_leases::run_fixtures::{self, run};
+use super::{FencedRunMessageOutput, Store};
 use crate::apps::execution::models::{
 	Run as Record, RunLease,
 	states::{RunControl, RunPhase},
@@ -927,6 +927,40 @@ async fn the_port_settles_from_the_rows_and_not_from_the_callers_record(
 		requested_route: None,
 		cache_identity: None,
 	};
+	// An inference attempt belongs to the open Stint of its Run (execution/0155).
+	let mut tx = w.begin().await;
+	crate::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("stints"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"run_id",
+					"agent_id",
+					"agent_version",
+					"node",
+					"started_at",
+					"lease_owner",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(Uuid::new_v4()))
+					.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
+					.expr(Expr::current_timestamp())
+					.column(Alias::new("lease_owner"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("id").eq(Expr::value(w.run)))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	w.store
 		.record_usage_dispatch(&w.acme, &run, w.worker, &dispatch)
 		.await
@@ -1531,6 +1565,92 @@ async fn child_creation_checks_for_replay_only_after_the_parent_ends(
 			Err(crate::Error::Conflict(_))
 		));
 	}
+}
+
+/// The Home has no row for a Run that another Node executes. The fence of its
+/// input still holds back an answer that did not see that input.
+#[rstest]
+#[tokio::test]
+async fn a_remote_answer_waits_for_an_input_it_did_not_see_without_a_local_run(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let thread = store
+		.create_thread(&acme, "alice", "Remote output fence")
+		.await
+		.unwrap();
+	let task = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Remote task", None, None),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let run_id = Uuid::new_v4();
+	let input = format!("human:{run_id}:{}", Uuid::new_v4());
+	test_root(async |outside| {
+		store
+			.reserve_remote_run_message(
+				outside,
+				&acme,
+				task.id,
+				run_id,
+				"aidash://executor",
+				&input,
+				"correction",
+			)
+			.await?;
+		store
+			.commit_remote_run_message_with_sequence(
+				outside,
+				&acme,
+				task.id,
+				run_id,
+				&input,
+				"correction",
+				Some(1),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let key = format!("aidash://executor:{}:{run_id}:0:output", task.id);
+	let answer = async |included_input_seq, content| {
+		test_root(async |outside| {
+			store
+				.pool
+				.scoped_with(outside, &acme, async |tx| {
+					store
+						.run_message_output_in(
+							tx,
+							FencedRunMessageOutput {
+								thread: thread.id,
+								task_id: task.id,
+								run_id,
+								included_input_seq,
+								sender: "agent@aidash://executor",
+								content,
+								key: &key,
+							},
+						)
+						.await
+				})
+				.await
+		})
+		.await
+	};
+	assert!(matches!(
+		answer(0, "stale answer").await,
+		Err(crate::Error::TransactionPending)
+	));
+	assert_eq!(
+		answer(1, "corrected answer").await.unwrap().content,
+		"corrected answer"
+	);
 }
 
 /// A Task that nobody started has no Run whose phase could name its end. The

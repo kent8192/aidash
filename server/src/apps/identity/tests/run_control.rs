@@ -285,8 +285,8 @@ impl World {
 		.await
 	}
 
-	/// Records `error` as the reason the paused Run stopped. An Account suspension's pause also
-	/// records the epoch it paused under, as `pause_for_execution` does.
+	/// Records `error` as the reason Aidash itself paused the Run. An Account suspension's pause
+	/// also records the epoch it paused under, as `pause_for_execution` does.
 	async fn paused_for(&self, error: &str) {
 		use reinhardt::query::{Alias, Expr, ExprTrait as _};
 		let mut tx = self
@@ -321,6 +321,7 @@ impl World {
 						),
 					)
 					.value_expr(Alias::new("pending"), pending)
+					.value(Alias::new("control_source"), "system")
 					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(self.run)))
 					.and_where(Expr::col(Alias::new("control")).eq(Expr::value("PAUSED")));
 			},

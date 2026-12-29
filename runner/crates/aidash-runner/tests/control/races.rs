@@ -2,7 +2,7 @@
 //! two steps of one call.
 use super::{
 	cluster::Gate,
-	task_layers::{READER, Rig, at, pods},
+	task_layers::{Rig, at, pods},
 	task_pods::{accepted, refused, send, successor},
 	*,
 };
@@ -155,13 +155,13 @@ async fn a_vanished_pod_still_needs_the_proof_of_the_guard() {
 	assert_eq!(accepted(&rig.server, &end).await, json!({"gone": true}));
 }
 
-/// A volume that is replaced after its check would look like a Task whose files
-/// vanished. The gate stays closed, so nothing writes to the other volume.
+/// A named volume whose UID changed before its Pod starts is refused, and the
+/// gate never opens on the wrong volume.
 #[tokio::test]
 async fn a_volume_replaced_before_its_pod_mounts_it_is_never_used() {
 	let rig = Rig::new().await;
 	let (_, claim) = rig.running().await;
-	accepted(&rig.server, &request("pod_stop")).await;
+	let uid = rig.claim_uid(&claim);
 	let opened = || {
 		let requests = rig.cluster.guard_requests.lock().unwrap();
 		requests
@@ -170,10 +170,14 @@ async fn a_volume_replaced_before_its_pod_mounts_it_is_never_used() {
 			.count()
 	};
 	let before = opened();
+	accepted(&rig.server, &request("pod_stop")).await;
+	// A request naming the old Pod's garbage-collected claim UID never creates
+	// a blank volume in its place.
 	for (init_phase, generation) in [(false, 2), (true, 3)] {
 		rig.cluster.init_phase.store(init_phase, Ordering::SeqCst);
-		let next = at(successor(&rig.cluster, &claim), generation, generation);
-		*rig.cluster.replace_claim_on_create.lock().unwrap() = Some(claim.clone());
+		let mut next = at(successor(&rig.cluster, &claim), generation, generation);
+		next["body"]["claim_uid"] = json!(uid);
+		next["body"]["restore"] = Value::Null;
 		refused(&rig.server, &next, "layer_gone").await;
 		assert!(pods(&rig.cluster, "aidash.run/task-layer").await.is_empty());
 		assert_eq!(opened(), before, "init phase: {init_phase}");
@@ -188,13 +192,22 @@ async fn a_volume_replaced_before_its_pod_mounts_it_is_never_used() {
 async fn a_call_whose_lease_ended_while_it_waited_changes_nothing() {
 	for call in ["pod_ensure_next_generation", "layer_release"] {
 		let rig = Rig::new().await;
-		let (_, claim) = rig.running().await;
-		accepted(&rig.server, &request("pod_stop")).await;
+		let (pod, claim) = rig.running().await;
+		let uid = rig.claim_uid(&claim);
+		if call == "layer_release" {
+			// Keep the crashed Pod so its ephemeral claim awaits release.
+			rig.cluster.crash(&pod);
+		} else {
+			accepted(&rig.server, &request("pod_stop")).await;
+		}
 		let mut late = match call {
-			"layer_release" => request(call),
+			"layer_release" => {
+				let mut req = request(call);
+				req["body"]["claim_uid"] = json!(uid);
+				req
+			}
 			_ => successor(&rig.cluster, &claim),
 		};
-		late["body"]["claim_uid"] = json!(rig.claim_uid(&claim));
 		let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
 		late["body"]["lease_expires_at"] = json!(now.as_secs() + 2);
 
@@ -216,8 +229,12 @@ async fn a_call_whose_lease_ended_while_it_waited_changes_nothing() {
 		hold.release();
 		assert_eq!(answer(busy).await.0, 200);
 		assert_refused(answer(waiting).await, "stale_generation");
-		assert!(rig.cluster.claim(&claim).is_some(), "{call}");
-		assert_eq!(pods(&rig.cluster, "aidash.run/task-layer").await.len(), 1);
+		if call == "layer_release" {
+			assert!(rig.cluster.claim(&claim).is_some(), "{call}");
+			assert_eq!(pods(&rig.cluster, "aidash.run/task-layer").await.len(), 2);
+		} else {
+			assert_eq!(pods(&rig.cluster, "aidash.run/task-layer").await.len(), 1);
+		}
 	}
 }
 
@@ -227,9 +244,19 @@ async fn an_unanswered_release_ends_as_unconfirmed() {
 	for accepts in [true, false] {
 		let rig = Rig::new().await;
 		let (_, claim) = rig.running().await;
+		let uid = rig.claim_uid(&claim);
+		rig.cluster
+			.keep_deleted_claims
+			.store(true, Ordering::SeqCst);
 		accepted(&rig.server, &request("pod_stop")).await;
+		rig.cluster
+			.keep_deleted_claims
+			.store(false, Ordering::SeqCst);
+		let mut lingering = rig.cluster.claim(&claim).unwrap();
+		lingering.metadata.deletion_timestamp = None;
+		rig.cluster.put_claim(lingering);
 		let mut release = request("layer_release");
-		release["body"]["claim_uid"] = json!(rig.claim_uid(&claim));
+		release["body"]["claim_uid"] = json!(uid);
 		if accepts {
 			let hang = &rig.cluster.hang_after_claim_delete;
 			hang.store(true, Ordering::SeqCst);
@@ -297,62 +324,15 @@ async fn a_time_limited_background_process_reports_its_deadline() {
 	assert!((3590..=3600).contains(&left), "{seen}");
 }
 
-/// One reader serves a Layer, so a second request must not remove it.
+/// Prune runs only against the live Pod that owns the volume; once the Pod
+/// stops, no offline reader Pod can prune a detached volume (ADR 0278).
 #[tokio::test]
-async fn readers_of_one_layer_take_turns() {
-	let rig = Rig::new().await;
-	rig.running().await;
-	accepted(&rig.server, &request("pod_stop")).await;
-	let checkpoint = rig.checkpoint("layer_checkpoint_final");
-	let (hold, first) = held(&rig, &rig.cluster.pod_deletion, &checkpoint).await;
-	let reader = pods(&rig.cluster, READER).await[0]["metadata"]["uid"].clone();
-	let path = checkpoint["path"].as_str().unwrap();
-	let mut second = rig.server.send(path, Some(&checkpoint["body"])).await;
-	let early = timeout(Duration::from_millis(300), second.read_u8()).await;
-	assert!(early.is_err(), "the second copy did not wait");
-	assert_eq!(
-		pods(&rig.cluster, READER).await[0]["metadata"]["uid"],
-		reader
-	);
-	hold.release();
-	assert_eq!(answer(first).await.0, 200);
-	assert_eq!(answer(second).await.0, 200);
-	assert!(pods(&rig.cluster, READER).await.is_empty());
-}
-
-/// An offline copy that went on beside a new Pod would mix two states.
-#[tokio::test]
-async fn a_new_pod_removes_the_reader_of_its_layer() {
-	let rig = Rig::new().await;
-	let (_, claim) = rig.running().await;
-	accepted(&rig.server, &request("pod_stop")).await;
-	*rig.cluster.layer.lock().unwrap() = Some(cluster::archive_of(&vec![7; 1 << 20]));
-	let gate = Arc::new(tokio::sync::Notify::new());
-	*rig.cluster.hold_copy.lock().unwrap() = Some(gate.clone());
-	let checkpoint = rig.checkpoint("layer_checkpoint_final");
-	let path = checkpoint["path"].as_str().unwrap();
-	let mut copy = rig.server.send(path, Some(&checkpoint["body"])).await;
-	copy.read_u8().await.unwrap();
-	assert_eq!(pods(&rig.cluster, READER).await.len(), 1);
-	accepted(&rig.server, &successor(&rig.cluster, &claim)).await;
-	assert!(pods(&rig.cluster, READER).await.is_empty());
-	gate.notify_one();
-}
-
-/// A list of files was computed for the volume as its last Pod left it. Another
-/// Pod can mount that volume without the label of the Layer.
-#[tokio::test]
-async fn a_mounted_volume_is_not_pruned() {
+async fn a_stopped_pod_volume_is_not_pruned_offline() {
 	let rig = Rig::new().await;
 	let (pod, claim) = rig.running().await;
-	let mut other = rig.cluster.pod(&pod).unwrap();
-	accepted(&rig.server, &request("pod_stop")).await;
-	other.metadata.name = Some("unlabelled".into());
-	other.metadata.labels = None;
-	use aidash_runner::kube_transport::KubeTransport;
-	rig.cluster.create(&other).await.unwrap();
 	accepted(&rig.server, &request("layer_prune_chunk")).await;
-	refused(&rig.server, &request("layer_prune"), "stale_generation").await;
+	rig.cluster.crash(&pod);
+	refused(&rig.server, &request("layer_prune"), "layer_gone").await;
 	assert!(rig.cluster.claim(&claim).is_some());
 }
 

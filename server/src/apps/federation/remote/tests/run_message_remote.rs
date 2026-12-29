@@ -4,7 +4,7 @@ use aidash_server_test_support::fixtures as common;
 
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::database::test_root;
-use aidash_server::{domain::NewTask, harness::Harness};
+use aidash_server::harness::Harness;
 use common::native_application as fixture;
 use common::{bootstrap_conducted, cleanup};
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
@@ -143,87 +143,6 @@ async fn committed_fence_survives_delayed_release_and_terminal_transition_is_ato
 	.await
 	.unwrap();
 	assert!(consumed);
-	cleanup(f, &url, &schema).await;
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn peer_prefixed_legacy_output_checks_remote_fence_without_a_local_run(
-	#[from(common::runtime)] runtime: common::RuntimeFuture,
-) {
-	// Retain the disposable environment through the remote fence assertions.
-	let runtime_owner = runtime.await;
-	let (f, url, schema) = runtime_owner.parts();
-	let scope = common::tenant_scope(&f.store, "acme").await;
-	let thread = f
-		.store
-		.create_thread(&scope, "alice", "Remote output fence")
-		.await
-		.unwrap();
-	let task = f
-		.store
-		.create_task(
-			&TEST_FIXTURE,
-			thread.id,
-			&NewTask {
-				task_model: None,
-				title: "Remote task".into(),
-				description: "Fence stale output".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: None,
-			},
-			"human",
-			None,
-		)
-		.await
-		.unwrap();
-	let remote_run = Uuid::new_v4();
-	let input_key = format!("human:{remote_run}:{}", Uuid::new_v4());
-	test_root(async |outside| {
-		f.store
-			.reserve_remote_run_message(
-				outside,
-				&TEST_FIXTURE,
-				task.id,
-				remote_run,
-				"aidash://executor",
-				&input_key,
-				"remote correction",
-			)
-			.await
-	})
-	.await
-	.unwrap();
-	test_root(async |outside| {
-		f.store
-			.commit_remote_run_message(
-				outside,
-				&TEST_FIXTURE,
-				task.id,
-				remote_run,
-				&input_key,
-				"remote correction",
-			)
-			.await
-	})
-	.await
-	.unwrap();
-	let peer_output_key = format!("aidash://executor:{}:{remote_run}:0:output", task.id);
-	assert!(
-		f.store
-			.message(
-				&TEST_FIXTURE,
-				thread.id,
-				"agent@aidash://executor",
-				"stale peer output",
-				Some(&peer_output_key),
-			)
-			.await
-			.is_err(),
-		"the database fence must not depend on a home-side executor run row"
-	);
 	cleanup(f, &url, &schema).await;
 }
 

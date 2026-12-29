@@ -283,13 +283,16 @@ async fn receiver_preflight_intersects_executor_and_mapping_without_admitting_a_
 	);
 	assert_eq!(result["agent"]["id"], "research");
 	let definitions = result["definitions"].as_array().unwrap();
+	let exposure = aidash_domain::exposure::ExposurePolicy::latest();
 	assert_eq!(
 		definitions.len(),
 		// Agent, model and HTTP Tool, plus the required thread Source and
-		// the default Built-in Memory provider (#852), the default tools and
+		// the default Built-in Memory provider (#852), its lookup tools and
+		// `memory_amend`, the Exposure policy's required and default tools and
 		// the twelve built-in Skills (#1355).
-		5 + aidash_domain::registry::bindings::REQUIRED_TOOLS.len()
-			+ aidash_domain::registry::bindings::DEFAULT_TOOLS.len()
+		5 + aidash_domain::tool::preinstalled::MEMORY_LOOKUP.len()
+			+ 1 + exposure.required_tools().len()
+			+ exposure.default_tools().len()
 			+ aidash_domain::registry::bindings::builtin_skills::IDS.len()
 	);
 	for definition in definitions {
