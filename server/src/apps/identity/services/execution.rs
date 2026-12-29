@@ -31,6 +31,7 @@ use crate::{
 	registry::{AgentConfig, EntityRef, Search},
 	store::Store,
 };
+use aidash_application::authorization::execution::guard::definition_changed;
 use aidash_application::capabilities::files::{scratch_access_denied, scratch_policy_changed};
 use aidash_domain::coordination::request::RequestRefusal;
 use aidash_domain::tool::outside::{Ended, OutsideRefusal, external_agent::Admission};
@@ -6359,9 +6360,7 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 			if aidash_domain::registry::rules::digest(&serde_json::to_value(&current)?)
 				!= binding.digest
 			{
-				return Err(Error::Conflict(
-					"admitted Binding definition changed".into(),
-				));
+				return Err(definition_changed(&binding.identity.local()).into());
 			}
 			crate::marketplace::check_pinned(access, &current).await?;
 
@@ -6396,9 +6395,7 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 			if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?)
 				!= binding.digest
 			{
-				return Err(Error::Conflict(
-					"admitted Binding definition changed".into(),
-				));
+				return Err(definition_changed(&binding.identity.local()).into());
 			}
 			Ok(())
 		}

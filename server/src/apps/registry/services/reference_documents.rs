@@ -959,9 +959,10 @@ fn validate_claim_tenant(
 			let store = store.clone();
 			let claimed = claimed.clone();
 			tokio::spawn(async move {
-				crate::database::provider_io::run_root(async |outside| {
+				// A spawned task has no owner of its caller's to lend the root from.
+				crate::database::run_owner(crate::database::run_root(async |outside| {
 					release_unexecuted_claim(outside, &store, &claimed, dispatch_state).await
-				})
+				}))
 				.await;
 			});
 			Err(error.into())
