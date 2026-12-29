@@ -310,7 +310,11 @@ impl Executor<'_> {
 		if let Some(guard) = guard {
 			guard.resume(outside).await?;
 		}
-		if purpose == Purpose::GoalJudge && matches!(&usage, UsageOutcome::Rejected { .. }) {
+		// The provider answered with a failure, so this attempt is settled and holds
+		// no verdict. A reply that never arrived keeps its unknown outcome.
+		let refused = matches!(&usage, UsageOutcome::Rejected { .. })
+			|| matches!(&result, Err(error) if error.provider_outage());
+		if purpose == Purpose::GoalJudge && refused {
 			run.context.goal_judging.pending = previous;
 			store.checkpoint_goal(run, token).await?;
 		}

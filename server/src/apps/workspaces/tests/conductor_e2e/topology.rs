@@ -2933,7 +2933,7 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 		.runtime
 		.store
 		.pool
-		.begin(&TEST_FIXTURE)
+		.begin_elsewhere(&TEST_FIXTURE)
 		.await
 		.unwrap();
 	let source = reinhardt::query::Query::select()
@@ -6122,7 +6122,7 @@ async fn hold_run_row(
 		.runtime
 		.store
 		.pool
-		.begin(&TEST_FIXTURE)
+		.begin_elsewhere(&TEST_FIXTURE)
 		.await
 		.unwrap();
 	let held: Uuid = aidash_server::database::lock_order::scalar_one(

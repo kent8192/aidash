@@ -1324,16 +1324,26 @@ pub(crate) async fn fixed_start(
 		.map(|start| start.0))
 }
 
-/// Fix the start delivery of a grant, an empty one included. It never changes
-/// again. A start that lost against another one has to begin again, because this
-/// transaction already recorded reads that the Run will not get.
+/// Take the gate of a grant for its start and return the delivery that another
+/// start already fixed. The gate comes before the documents in the lock order,
+/// so a start opens it before it reads any.
+pub(crate) async fn open_start(
+	tx: &mut Tx,
+	tenant: &str,
+	grant: Uuid,
+) -> Result<Option<Vec<DeliveredDocument>>> {
+	super::remote_memory_reads::open_gate(tx, grant).await?;
+	fixed_start(tx, tenant, grant).await
+}
+
+/// Fix the start delivery of a grant after [`open_start`], an empty one
+/// included. It never changes again.
 pub(crate) async fn fix_start(
 	tx: &mut Tx,
 	tenant: &str,
 	grant: Uuid,
 	documents: &[DeliveredDocument],
 ) -> Result<()> {
-	super::remote_memory_reads::open_gate(tx, grant).await?;
 	// orm-query-exception: the ORM cannot update a row only while a column is null
 	let fixed = native::query(
 		&Query::update()

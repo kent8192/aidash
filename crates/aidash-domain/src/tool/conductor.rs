@@ -182,11 +182,19 @@ pub fn tools_for(version: &str) -> &'static [&'static str] {
 /// Operations a peer must consent to for a receiving team.
 pub const TEAM_TOOLS: &[&str] = &["topology_check", "topology_apply", "work_handoff"];
 
-pub fn allows(operation: &str) -> bool {
+/// The operations with which a Conductor leads its Card. One that received its
+/// work from another Node has only [`TEAM_TOOLS`] of them.
+fn leads_card(operation: &str) -> bool {
 	TOOLS.contains(&operation)
 		|| LEGACY_TOOLS.contains(&operation)
 		|| TASK_PLAN_TOOLS.contains(&operation)
 		|| REQUEST_TOOLS.contains(&operation)
+		|| DECISION_TOOLS.contains(&operation)
+		|| matches!(operation, "queue_wave_read" | BREAKER_RESUME)
+}
+
+pub fn allows(operation: &str) -> bool {
+	leads_card(operation)
 		|| matches!(
 			operation,
 			"thread_read"
@@ -199,9 +207,7 @@ pub fn allows(operation: &str) -> bool {
 				| "file_read"
 				| "drive_search"
 				| "agent_discover"
-				| "queue_wave_read"
-				| BREAKER_RESUME
-		) || DECISION_TOOLS.contains(&operation)
+		)
 }
 
 /// The Conductor resumes its own Work Queue's Breaker Hold. Versions before
@@ -235,12 +241,13 @@ pub fn decides_on_results(version: &str) -> bool {
 /// Conductor operations unavailable to a receiving team with an agreed Goal.
 pub fn remote_exclusion(operation: &str) -> Option<&'static str> {
 	match operation {
+		_ if TEAM_TOOLS.contains(&operation) || !leads_card(operation) => None,
 		"goal_propose" => Some("The receiving Conductor keeps the agreed Goal."),
 		"topology_search" | "playbook_search" | "playbook_read" => {
 			Some("The receiving Conductor designs its own team.")
 		}
 		"playbook_draft" => Some("A draft belongs to the Thread's home Registry."),
-		_ => None,
+		_ => Some("The receiving Conductor leads its team with topology_apply and work_handoff."),
 	}
 }
 
@@ -831,6 +838,27 @@ mod tests {
 		for op in TOOLS {
 			assert!(permits(ID, VERSION, op));
 			assert!(!permits("worker", VERSION, op));
+		}
+	}
+
+	#[test]
+	fn a_receiving_conductor_leads_its_team_with_the_tools_a_peer_consents_to() {
+		for operation in TOOLS
+			.iter()
+			.chain(LEGACY_TOOLS)
+			.chain(TASK_PLAN_TOOLS)
+			.chain(REQUEST_TOOLS)
+			.chain(DECISION_TOOLS)
+			.chain(&["queue_wave_read", BREAKER_RESUME])
+		{
+			assert_eq!(
+				remote_exclusion(operation).is_none(),
+				TEAM_TOOLS.contains(operation),
+				"{operation}"
+			);
+		}
+		for operation in ["thread_read", "human_request", "file_read"] {
+			assert_eq!(remote_exclusion(operation), None, "{operation}");
 		}
 	}
 

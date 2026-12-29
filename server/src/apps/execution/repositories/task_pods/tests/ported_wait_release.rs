@@ -225,6 +225,8 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		mark_work_queue_item(&mut tx, "acme", task).await.unwrap();
+		tx.commit().await.unwrap();
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		let waited = try_place(
 			&rig.store,
 			&mut tx,
@@ -238,6 +240,8 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 		.unwrap();
 		assert!(matches!(waited, Err(PlacementWait::Checkpoint(None))));
 
+		tx.commit().await.unwrap();
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		let err = capacity_wait_with_live(
 			&mut tx,
 			"acme",
@@ -281,6 +285,8 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		stow(&rig.store, &mut tx, layer, &[("work/resumed.txt", b"ok")]).await;
+		tx.commit().await.unwrap();
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		let Ok(resumed) = try_place(
 			&rig.store,
 			&mut tx,

@@ -128,10 +128,15 @@ async fn a_locked_event_does_not_stall_the_next_publisher(#[future] queued_event
 			// Act
 			let claimed = tokio::time::timeout(
 				Timeout::from_secs(3),
-				test_root(async |outside| Event::claim_outbox(outside, &pool).await),
+				// On a task of its own: this one holds the locked event.
+				tokio::spawn({
+					let pool = pool.clone();
+					test_root(async move |outside| Event::claim_outbox(outside, &pool).await)
+				}),
 			)
 			.await
 			.expect("SKIP LOCKED must not wait for this transaction")
+			.unwrap()
 			.unwrap();
 			// Assert
 			assert_eq!(claimed.len(), 2);

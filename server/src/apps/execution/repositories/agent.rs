@@ -1,6 +1,6 @@
 //! Native persistence and authority adapters for the application agent executor.
 use crate::{
-	authorization::execution::Guard,
+	authorization::execution::{Guard, InferenceRecheck},
 	database::visibility::VisibilityEpoch,
 	federation::{Federation, Home},
 	registry::AgentConfig,
@@ -1880,7 +1880,7 @@ impl Authority<'_> {
 async fn run_recheck_once(
 	recheck: Arc<tokio::sync::Mutex<()>>,
 	recheck_drain: Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>>,
-	isolated: Guard,
+	isolated: InferenceRecheck,
 	federation: Federation,
 	#[cfg(test)] rechecked: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<()> {
@@ -1892,7 +1892,7 @@ async fn run_recheck_once(
 			Box::pin(async move {
 				// Reverse drop order also applies when Tokio cancels this future.
 				let _completion = completion;
-				let guard = isolated;
+				let guard = isolated.begin().await;
 				let authorized = match guard.resume(outside, &federation).await {
 					Ok(()) => guard.inference_after_resume(outside).await,
 					Err(error) => Err(error),
@@ -2190,7 +2190,7 @@ impl ExecutionAuthority for Authority<'_> {
 				let result = run_recheck_once(
 					recheck.clone(),
 					recheck_drain.clone(),
-					base_guard.for_inference_recheck().await,
+					base_guard.again().await,
 					federation.clone(),
 					#[cfg(test)]
 					rechecked.clone(),

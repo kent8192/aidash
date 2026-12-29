@@ -73,12 +73,13 @@ impl AgentTestSession {
 		lock: bool,
 	) -> Result<TestSession> {
 		if lock {
-			crate::database::lock_order::queries::query_optional_model::<Self>(
+			// The second phase of a plugin listing has written its audit record by
+			// now, and the cursor of those ranks last (ADR 0256).
+			crate::database::lock_order::late::query_optional_model::<Self>(
 				tx,
 				crate::database::lock_order::LockResource::AgentTestSessions,
 				vec![crate::database::lock_order::LockKey::Uuid(id)],
 				crate::database::lock_order::LockMode::Update,
-				None,
 				Query::select()
 					.column(reinhardt::query::ColumnRef::Asterisk)
 					.from(Alias::new(Self::table_name()))

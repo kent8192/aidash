@@ -352,7 +352,9 @@ async fn end_task(
 	{
 		return Ok(());
 	}
-	let now = Utc::now();
+	// The step cuts its time to microseconds. A stop time with nanoseconds
+	// would lie after it, and the Pod would not drain yet.
+	let now = lifecycle::clock(Utc::now());
 	let stop_at = stop_at(&mut **tx, rows.layer.task_id, now).await?;
 	lifecycle::apply_rows(&mut **tx, rows, &Event::TaskEnded { stop_at }, now).await?;
 	tx.commit().await?;

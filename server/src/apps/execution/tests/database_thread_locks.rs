@@ -76,9 +76,9 @@ async fn an_admission_holds_back_a_deletion_but_not_an_event_of_its_thread(
 	admission.rollback().await.unwrap();
 }
 
-/// A Task, a message or a title change that waits for a deletion of its
-/// Thread is refused when the deletion commits: nothing commits into a
-/// deleted Thread.
+/// A message or a title change that waits for a deletion of its Thread is
+/// refused when the deletion commits, and a Task gives way to it at once:
+/// nothing commits into a deleted Thread.
 #[rstest]
 #[case::task("task")]
 #[case::message("message")]
@@ -150,9 +150,20 @@ async fn a_write_waiting_for_a_deletion_is_refused_when_it_commits(
 			}
 		})
 	};
-	blocked(&store).await;
-	deletion.commit().await.unwrap();
-	let written = writing.await.unwrap();
+	// A Task takes the Thread without waiting (ADR 0256), so it is refused while
+	// the deletion is still open.
+	let written = if write == "task" {
+		let refused = tokio::time::timeout(Duration::from_secs(10), writing)
+			.await
+			.expect("a Task gives way to the deletion")
+			.unwrap();
+		deletion.commit().await.unwrap();
+		refused
+	} else {
+		blocked(&store).await;
+		deletion.commit().await.unwrap();
+		writing.await.unwrap()
+	};
 	// Assert
 	assert!(written.is_err(), "{write} committed into a deleted Thread");
 	assert_eq!(contents(&store, thread.id).await, before);

@@ -688,7 +688,11 @@ impl Tracker {
 		let panic = !self.production;
 		#[cfg(not(test))]
 		let panic = cfg!(debug_assertions);
-		assert!(!panic, "database lock order violation at {resource:?}");
+		assert!(
+			!panic,
+			"database lock order violation at {resource:?} after {:?}",
+			self.history.last_committed().map(|(held, _)| held)
+		);
 		Err(Error::LockOrderViolation)
 	}
 

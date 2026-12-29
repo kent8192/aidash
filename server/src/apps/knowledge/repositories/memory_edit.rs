@@ -815,6 +815,28 @@ impl Inputs {
 	}
 }
 
+/// Whether text that rests on this source, which no grant covers, may travel to
+/// `target`. The reads of the Run that the source was learned from narrow it.
+/// The caller holds the source.
+pub(super) async fn may_travel(
+	tx: &mut native::Transaction,
+	tenant: &str,
+	subject: &str,
+	source: ProvenanceRef,
+	target: &MemoryScope,
+) -> Result<bool> {
+	let mut inputs = Inputs {
+		refs: HashSet::from([source]),
+		origin: true,
+		..Default::default()
+	};
+	match inputs.sources(tx, tenant, subject).await {
+		Ok(()) => Ok(inputs.boundaries.iter().all(|b| b.permits(target))),
+		Err(Error::ForbiddenBecause(_)) => Ok(false),
+		Err(error) => Err(error),
+	}
+}
+
 pub(crate) struct Reader<'a> {
 	pub tenant: &'a str,
 	pub subject: &'a str,

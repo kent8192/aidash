@@ -783,6 +783,8 @@ impl native::Decode for SwitchSource {
 	}
 }
 
+impl native::Named for SwitchSource {}
+
 impl SwitchSource {
 	pub(super) fn matches(&self, other: &Self) -> bool {
 		let a = &self.entry;
