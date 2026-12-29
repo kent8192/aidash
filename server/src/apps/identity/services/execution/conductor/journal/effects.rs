@@ -977,7 +977,8 @@ mod tests {
 					{
 						"queue": "pages",
 						"why": "Isolate each page.",
-						"members": ["reader"]
+						"members": ["reader"],
+						"completion_criteria": "The page has a reading."
 					}
 				],
 				"entry_points": ["feeder"],
@@ -1274,6 +1275,7 @@ mod tests {
 						"abandon",
 						"tracked",
 						"control_revision",
+						"request_id",
 					]
 					.map(Alias::new),
 				)
@@ -1288,6 +1290,7 @@ mod tests {
 					Expr::value(json!([])),
 					Expr::value(false),
 					Expr::value(0_i64),
+					Expr::value(Uuid::new_v4()),
 				])
 				.to_string(PostgresQueryBuilder),
 		)

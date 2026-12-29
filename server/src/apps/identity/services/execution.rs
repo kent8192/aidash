@@ -31,6 +31,7 @@ use crate::{
 	registry::{AgentConfig, EntityRef, Search},
 	store::Store,
 };
+use aidash_application::authorization::execution::guard::definition_changed;
 use aidash_application::capabilities::files::{scratch_access_denied, scratch_policy_changed};
 use aidash_domain::coordination::request::RequestRefusal;
 use aidash_domain::tool::outside::{Ended, OutsideRefusal, external_agent::Admission};
@@ -6354,9 +6355,7 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 			if aidash_domain::registry::rules::digest(&serde_json::to_value(&current)?)
 				!= binding.digest
 			{
-				return Err(Error::Conflict(
-					"admitted Binding definition changed".into(),
-				));
+				return Err(definition_changed(&binding.identity.local()).into());
 			}
 			crate::marketplace::check_pinned(access, &current).await?;
 
@@ -6391,14 +6390,31 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 			if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?)
 				!= binding.digest
 			{
-				return Err(Error::Conflict(
-					"admitted Binding definition changed".into(),
-				));
+				return Err(definition_changed(&binding.identity.local()).into());
 			}
 			Ok(())
 		}
 		.await;
 		phase.finish(result).await.map_err(Into::into)
+	}
+}
+
+/// The authority of an inference recheck, before the task that runs it has taken
+/// it. The recheck's transaction belongs to that task, not to the step that asks
+/// for it: the step goes on with its provider call meanwhile, and only the
+/// recheck's own drain knows when a cancelled one has rolled back.
+pub(crate) struct InferenceRecheck(Guard);
+
+impl InferenceRecheck {
+	/// Take the authority on the current task.
+	pub(crate) async fn begin(self) -> Guard {
+		self.0.authority.belong_here().await;
+		self.0
+	}
+
+	/// The same for the next recheck.
+	pub(crate) async fn again(&self) -> Self {
+		self.0.for_inference_recheck().await
 	}
 }
 
@@ -6429,14 +6445,14 @@ impl Guard {
 	}
 
 	/// Never share the step's lease with a cancellable recheck.
-	pub(crate) async fn for_inference_recheck(&self) -> Self {
-		Self {
+	pub(crate) async fn for_inference_recheck(&self) -> InferenceRecheck {
+		InferenceRecheck(Self {
 			scratch_space_id: self.scratch_space_id,
 			authority: self.authority.apart(true).await,
 			run: self.run.clone(),
 			target: self.target.clone(),
 			tenancy: self.tenancy.clone(),
-		}
+		})
 	}
 
 	#[cfg(test)]

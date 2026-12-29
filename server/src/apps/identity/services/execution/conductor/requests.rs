@@ -17,7 +17,10 @@
 //! the Card's head before it, as a team tool call does.
 use super::*;
 use crate::{
-	apps::execution::models::{CardHead, ConductorRequestLedgerRow, RunInput},
+	apps::execution::{
+		models::{CardHead, ConductorRequestLedgerRow, RunInput},
+		repositories::wait_events::waking_inputs,
+	},
 	database::lock_order::LockMode,
 	store::Store,
 };
@@ -32,7 +35,7 @@ use aidash_domain::{
 		SeatHolder, TerminalClosure, WaitCommit,
 	},
 	conductor_wait::{AbandoningWait, CardWaitSnapshot, ConductorWaitDenial, ConductorWaitIntent},
-	run_input::{CONDUCTOR_REPLY_PREFIX, CONDUCTOR_REQUEST_PREFIX},
+	run_input::{CONDUCTOR_REPLY_PREFIX, CONDUCTOR_REQUEST_PREFIX, InputWakeFilter},
 	run_state::{InputAdmission, RunActivity, WaitResolverSummary},
 	topology::{
 		journal::{AdmissionPolicy, Change as JournalChange},
@@ -1150,14 +1153,8 @@ async fn run_owner(
 async fn unread_input(tx: &mut dyn TransactionExecutor, run: &Run) -> Result<bool> {
 	let filter = aidash_domain::WaitFilter::from_recovery(&run.recovery).inputs();
 	Ok(native::query_scalar::<i64>(
-		&Query::select()
+		&waking_inputs(run.id, run.observed_input_seq, filter)
 			.column(Alias::new("seq"))
-			.from(Alias::new("run_inputs"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-			.and_where(Expr::col("seq").gt(Expr::value(run.observed_input_seq)))
-			.cond_where(crate::apps::execution::repositories::wait_events::inputs(
-				filter,
-			))
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -1637,15 +1634,9 @@ pub(crate) async fn observe_replies(
 		return Ok(());
 	}
 	let reply = native::query_scalar::<i64>(
-		&Query::select()
+		&waking_inputs(run.id, read, InputWakeFilter::ConductorReply)
 			.column(Alias::new("seq"))
-			.from(Alias::new("run_inputs"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-			.and_where(Expr::col("seq").gt(Expr::value(read)))
 			.and_where(Expr::col("seq").lte(Expr::value(run.observed_input_seq)))
-			.cond_where(crate::apps::execution::repositories::wait_events::inputs(
-				aidash_domain::run_input::InputWakeFilter::ConductorReply,
-			))
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)

@@ -127,7 +127,7 @@ pub(crate) async fn remote_start_l0(
 		return Ok(None);
 	}
 	if document_lookup_disabled(&mut **access.tx, &tenant, snapshot).await? {
-		if db::fixed_start(&mut **access.tx, &tenant, grant)
+		if db::open_start(&mut **access.tx, &tenant, grant)
 			.await?
 			.is_none()
 		{
@@ -159,7 +159,7 @@ pub(crate) async fn start_grant(
 ) -> Result<StartMemory> {
 	let tenant = access.identity.tenant.clone();
 	let reader = Reader::Grant(grant);
-	if let Some(documents) = db::fixed_start(&mut **access.tx, &tenant, grant).await? {
+	if let Some(documents) = db::open_start(&mut **access.tx, &tenant, grant).await? {
 		let content = hydrate_documents(access, reader, Some(bank), false, &documents).await?;
 		return Ok(StartMemory {
 			sources: vec![],

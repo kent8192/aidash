@@ -1601,8 +1601,7 @@ mod tests {
 		let mut saved: Saved = serde_json::from_value(json!({
 			"document": after_item,
 			"revision": 2,
-			"subnode": null,
-			"runtime": {"members": {}, "links": {}, "work": {}}
+			"subnode": null
 		}))
 		.unwrap();
 		saved.runtime.queues.insert("items".into(), q_rt);

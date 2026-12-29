@@ -1305,7 +1305,12 @@ async fn registration_reads_the_stored_copy_and_another_tenant_cannot(
 		body["config"]["agent_plugins"][0]["digest"],
 		json!(reference.digest)
 	);
-	assert_eq!(without_instructions, 200, "{skills_only}");
+	// A plugin's Skills are loaded on demand, so they are not the Agent's instructions (ADR 0250).
+	assert_eq!(without_instructions, 400, "{skills_only}");
+	assert!(
+		skills_only.to_string().contains("eager Skill Binding"),
+		"{skills_only}"
+	);
 	assert_eq!(changed_status, 409, "{changed_body}");
 	assert!(
 		changed_body.to_string().contains("AGENT_PLUGIN_CHANGED"),

@@ -980,7 +980,12 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 					fence_epoch: 0,
 					canonical_source_key: None,
 					effective_at: None,
-					metadata: json!({"third_party_restricted": false}).into(),
+					metadata: json!({
+						"third_party_restricted": false,
+						"owner_subject": "alice",
+						"publishable": true
+					})
+					.into(),
 				},
 			)
 			.await
@@ -1495,12 +1500,10 @@ async fn promotion_refuses_personal_memory_source_after_thread_read_revocation(
 	};
 	let (thread, run, _) = f.create_run("alice", alice.credential_id, true).await;
 	let other_scope = TenancyScope::tenant(TENANT).unwrap();
-	let restricted_thread = f
-		.store
-		.create_thread(&other_scope, "other", "Restricted")
-		.await
-		.unwrap()
-		.id;
+	let Actor::Subject(other) = &f.other else {
+		unreachable!()
+	};
+	let (restricted_thread, ..) = f.create_run("other", other.credential_id, true).await;
 
 	// Seed a pre-retirement `memory_edit` Personal source with no `restricted_threads`
 	// field and a delivered Personal document read by `run`.

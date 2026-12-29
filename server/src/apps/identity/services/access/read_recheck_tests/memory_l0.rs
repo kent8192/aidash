@@ -884,6 +884,12 @@ async fn a_grant_rehydrates_only_what_its_home_recorded(#[future] database: Data
 		omitted_count: 0,
 	});
 	let mut access = f.access().await;
+	assert!(
+		journal::open_start(&mut **access.tx, "acme", grant)
+			.await
+			.unwrap()
+			.is_none()
+	);
 	let mut sent = vec![];
 	for (delivered, source) in asked.iter().zip([sources[0], sources[2], sources[0]]) {
 		journal::record(

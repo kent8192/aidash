@@ -94,6 +94,7 @@ impl crate::database::native::Decode for Area {
 		})
 	}
 }
+impl crate::database::native::Named for Area {}
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
 pub struct Envelope {

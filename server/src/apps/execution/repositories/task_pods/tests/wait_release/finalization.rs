@@ -24,7 +24,12 @@ async fn hold(
 		"execution_task_layer_commands" => LockResource::ExecutionTaskLayerCommands,
 		other => panic!("unmapped lock table in test fixture: {other}"),
 	};
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	// The holder is another session, so its transaction begins on a task of its
+	// own: the caller starts roots while it holds the row.
+	let (pool, scope) = (rig.store.control_pool.clone(), rig.scope.clone());
+	let mut tx = tokio::spawn(async move { pool.begin(&scope).await.unwrap() })
+		.await
+		.unwrap();
 	lock_order::query_one(
 		&mut *tx,
 		resource,
@@ -64,8 +69,8 @@ async fn terminal_transition_yields_before_trigger_or_layer_contention(
 	for (table, id, mode) in [
 		("threads", rig.thread_id, LockMode::Update),
 		("tasks", task.id, LockMode::Update),
-		// KEY SHARE coexists with NO KEY UPDATE. The terminal trigger needs UPDATE.
-		("task_executions", run, LockMode::KeyShare),
+		// The end of a Task takes its Runs NO KEY UPDATE, which KEY SHARE does not hold up.
+		("task_executions", run, LockMode::NoKeyUpdate),
 		(
 			"execution_task_pods",
 			binding.fence.pod_id,

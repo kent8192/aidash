@@ -6,6 +6,7 @@ use crate::apps::identity::models::AuthorizationPublication;
 use crate::apps::identity::services::catalog::{self, PinnedDefinitions};
 use aidash_application::{
 	Result,
+	authorization::execution::guard::definition_changed,
 	ports::authorization::visibility::provenance::{
 		LocalOutputScope, OutputScope, ReadProvenanceScope, RecordedRead,
 	},
@@ -491,7 +492,7 @@ impl ReadProvenanceScope for Reads<'_> {
 				let current = catalog::metadata_from(this, &reference, Some(&self.pins)).await?;
 				if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?) != digest
 				{
-					return Err(crate::Error::Conflict("admitted definition changed".into()));
+					return Err(definition_changed(&reference).into());
 				}
 			}
 			Ok(entries

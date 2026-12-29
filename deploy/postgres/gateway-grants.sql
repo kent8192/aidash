@@ -95,6 +95,12 @@ BEGIN
     ('aidash_preview', 'SELECT, UPDATE (disabled_at)', ARRAY['dashboard_identities']),
     ('aidash_preview', 'SELECT, UPDATE (revoked_at)', ARRAY['dashboard_sessions']),
     ('aidash_preview', 'SELECT, UPDATE (causes)', ARRAY['task_executions']),
+    -- What the read check of a Run asks for every Run (#2748). static_checks.py
+    -- `gateway-grants` compares these relations with the queries of the check.
+    ('aidash_preview', 'SELECT', ARRAY['tenant_execution_settings','authorization_run_inputs','authorization_publications','authorization_remote_grant_reads','authorization_task_origins','app_run_reads','memory_document_reads']),
+    ('aidash_preview', 'SELECT (tenant, run_id, message_id, idempotency_key)', ARRAY['run_inputs']),
+    ('aidash_preview', 'SELECT (id, tenant, node, thread_id, creator_run_id, state)', ARRAY['subnodes']),
+    ('aidash_preview', 'SELECT', ARRAY['semantic_entries','semantic_points']),
     ('aidash_preview', 'SELECT (tenant, coalesced, run_id, remote_grant_id, subject, action, resource_kind, resource_id, revision)', ARRAY['authorization_decisions']),
     ('aidash_preview', 'INSERT', ARRAY['authorization_decisions'])
   ) AS acl(role_name, privileges, relations)
