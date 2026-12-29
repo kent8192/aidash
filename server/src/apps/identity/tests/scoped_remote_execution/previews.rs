@@ -89,12 +89,14 @@ async fn the_home_opens_a_live_preview_on_its_hosting_node(#[future(awt)] scoped
 	))
 	.await
 	.unwrap();
-	host_node.store =
-		aidash_server::store::Store::from_pool(pool, host_node.config.deployment.clone())
-			.await
-			.unwrap()
-			.with_dashboard_policy(host_node.config.dashboard_policy())
-			.with_preview(Some("localhost".to_owned()), Some(3000));
+	host_node.store = aidash_server::store::Store::from_gateway_pool(
+		pool.into(),
+		host_node.config.deployment.clone(),
+	)
+	.await
+	.unwrap()
+	.with_dashboard_policy(host_node.config.dashboard_policy())
+	.with_preview(Some("localhost".to_owned()), Some(3000));
 	let gateway = tokio::spawn(aidash_integrations::preview::serve(
 		listener,
 		aidash_server::capabilities::federation_preview_gateway_for_test(host_node, "localhost"),
