@@ -7149,6 +7149,18 @@ def check_gateway_grants(root):
         errors.append(f"{grants}: duplicate Workspace column classification")
     for name in sorted(set(fields.values()) ^ set(columns)):
         errors.append(f"{grants}: Workspace projection and column policy disagree on {name}")
+    if not re.search(
+        r"GRANT\s+SELECT\s+ON\s+TABLE\s+public\.workspaces\s+TO\s+aidash_worker\b",
+        sql,
+        re.I,
+    ) or not re.search(
+        r"GRANT\s+UPDATE\s+ON\s+TABLE\s+public\.workspaces\s+TO\s+aidash_worker\b",
+        sql,
+        re.I,
+    ):
+        errors.append(
+            f"{grants}: aidash_worker requires table-level SELECT and UPDATE on public.workspaces for RLS generated workspace_id and SELECT FOR UPDATE locks"
+        )
     return errors
 
 

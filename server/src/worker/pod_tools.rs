@@ -28,7 +28,6 @@ use sha2::{Digest as _, Sha256};
 use std::{
 	collections::{BTreeMap, HashMap},
 	fs,
-	num::NonZeroU64,
 	path::Path,
 	sync::{Arc, Mutex, OnceLock},
 	time::Duration,
@@ -113,13 +112,10 @@ async fn live_lease(
 				.lease_expires_at
 				.filter(|end| *end > now)
 				.unwrap_or_else(|| now + chrono::Duration::minutes(1));
-			Ok(PodLease {
-				scope: SessionScope::Run(auth),
-				pod_id: auth.run_id.get(),
-				pod_generation: NonZeroU64::MIN,
-				capacity: Default::default(),
+			Ok(crate::registry::pod_lease_at(
+				SessionScope::Run(auth),
 				expires_at,
-			})
+			))
 		})
 		.await
 }
@@ -452,16 +448,7 @@ impl PluginAccess for RunPluginAccess {
 					.lease_expires_at
 					.filter(|end| *end > now)
 					.unwrap_or_else(|| now + chrono::Duration::minutes(1));
-				Ok((
-					run,
-					PodLease {
-						scope,
-						pod_id: auth.run_id.get(),
-						pod_generation: NonZeroU64::MIN,
-						capacity: Default::default(),
-						expires_at,
-					},
-				))
+				Ok((run, crate::registry::pod_lease_at(scope, expires_at)))
 			})
 			.await?;
 		let loaded = binding::package(&self.store, outside, &run_row, self.plugin_id).await?;

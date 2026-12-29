@@ -20,7 +20,7 @@ mod scripts;
 mod sdk;
 mod trial;
 pub(crate) use gateway::serve_gateway;
-pub(crate) use runner::{Runner, lease as pod_lease};
+pub(crate) use runner::{Runner, lease as pod_lease, lease_at as pod_lease_at};
 pub(crate) use sdk::{script_scope, sdk_identity};
 pub(crate) use trial::host as plugin_trial_host;
 

@@ -1,6 +1,7 @@
 //! The Runner sees the same immutable Script and operation on every poll.
 //! Only the first Start allocates a Pod. Observe and Stop must never create one.
 use super::*;
+use aidash_domain::scratch::execution_pod::PodCapacity;
 use aidash_integrations::{
 	runner::{PodLease, RunnerHttp},
 	sandbox::{ScriptAccess, ScriptAction, ScriptSandbox},
@@ -18,12 +19,18 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
 	num::{NonZeroU32, NonZeroU64},
-	sync::Arc,
+	sync::{Arc, OnceLock},
 };
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Profile {
+	#[serde(default)]
 	admission: bool,
+	cpu_millis: Option<u32>,
+	cpu: Option<f64>,
+	memory_bytes: Option<u64>,
+	storage_bytes: Option<u64>,
+	working_bytes: Option<u64>,
 	runner: Option<Settings>,
 }
 
@@ -31,6 +38,52 @@ struct Profile {
 struct Settings {
 	endpoint: String,
 	image: String,
+}
+
+fn capacity_from_profile(profile: &Profile) -> PodCapacity {
+	let defaults = PodCapacity::default();
+	let cpu_millis = profile
+		.cpu_millis
+		.filter(|&v| v > 0)
+		.or_else(|| {
+			profile
+				.cpu
+				.filter(|v| v.is_finite() && *v > 0.0)
+				.and_then(|cores| {
+					let millis = (cores * 1000.0).round() as u64;
+					u32::try_from(millis).ok().filter(|&v| v > 0)
+				})
+		})
+		.unwrap_or(defaults.cpu_millis);
+	let memory_bytes = profile
+		.memory_bytes
+		.filter(|&v| v > 0)
+		.unwrap_or(defaults.memory_bytes);
+	let storage_bytes = profile
+		.storage_bytes
+		.filter(|&v| v > 0)
+		.or_else(|| profile.working_bytes.filter(|&v| v > 0))
+		.unwrap_or(defaults.storage_bytes);
+	PodCapacity {
+		cpu_millis,
+		memory_bytes,
+		storage_bytes,
+	}
+}
+
+fn capacity_from_slice(raw: &[u8]) -> serde_json::Result<PodCapacity> {
+	let profile: Profile = serde_json::from_slice(raw)?;
+	Ok(capacity_from_profile(&profile))
+}
+
+pub(crate) fn configured_capacity() -> PodCapacity {
+	static CAPACITY: OnceLock<PodCapacity> = OnceLock::new();
+	*CAPACITY.get_or_init(|| {
+		std::env::var_os("AIDASH_CAPABILITY_PROFILE")
+			.and_then(|path| std::fs::read(path).ok())
+			.and_then(|raw| capacity_from_slice(&raw).ok())
+			.unwrap_or_default()
+	})
 }
 
 #[derive(Clone)]
@@ -62,14 +115,18 @@ impl Runner {
 	}
 }
 
-pub(crate) fn lease(scope: SessionScope) -> PodLease {
+pub(crate) fn lease_at(scope: SessionScope, expires_at: DateTime<Utc>) -> PodLease {
 	PodLease {
 		scope,
 		pod_id: scope.id(),
 		pod_generation: NonZeroU64::MIN,
-		capacity: Default::default(),
-		expires_at: Utc::now() + chrono::Duration::minutes(1),
+		capacity: configured_capacity(),
+		expires_at,
 	}
+}
+
+pub(crate) fn lease(scope: SessionScope) -> PodLease {
+	lease_at(scope, Utc::now() + chrono::Duration::minutes(1))
 }
 
 struct Commands {
@@ -232,5 +289,48 @@ impl ScriptRunner for Store {
 			discard(&sandbox.runner, outside, request).await;
 		}
 		Ok(receipt)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn pod_capacity_honors_capability_profile_working_bytes_and_cpu() {
+		let profile = br#"{
+			"admission": true,
+			"cpu": 1.5,
+			"memory_bytes": 2147483648,
+			"working_bytes": 1073741824
+		}"#;
+		assert_eq!(
+			capacity_from_slice(profile).unwrap(),
+			PodCapacity {
+				cpu_millis: 1500,
+				memory_bytes: 2_147_483_648,
+				storage_bytes: 1_073_741_824,
+			}
+		);
+	}
+
+	#[test]
+	fn pod_capacity_prefers_explicit_storage_and_falls_back_to_defaults_on_zeros() {
+		let explicit = br#"{
+			"cpu_millis": 750,
+			"cpu": 2.0,
+			"storage_bytes": 4294967296,
+			"working_bytes": 1073741824
+		}"#;
+		assert_eq!(
+			capacity_from_slice(explicit).unwrap(),
+			PodCapacity {
+				cpu_millis: 750,
+				memory_bytes: PodCapacity::default().memory_bytes,
+				storage_bytes: 4_294_967_296,
+			}
+		);
+		let zeros = br#"{"cpu": 0, "memory_bytes": 0, "working_bytes": 0}"#;
+		assert_eq!(capacity_from_slice(zeros).unwrap(), PodCapacity::default());
 	}
 }

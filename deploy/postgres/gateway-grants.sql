@@ -39,6 +39,12 @@ BEGIN
         EXECUTE format('GRANT UPDATE (%I) ON TABLE public.workspaces TO aidash_worker', g.attname);
       END IF;
     END LOOP;
+    -- RLS references generated column `workspace_id`, and `lock_workspace`
+    -- runs `SELECT ... FOR UPDATE`, which PostgreSQL checks against table-level
+    -- ACL_SELECT and ACL_UPDATE. Immutable identity columns are guarded by the
+    -- `workspaces` BEFORE UPDATE trigger, and INSERT/DELETE stay revoked.
+    GRANT SELECT ON TABLE public.workspaces TO aidash_worker, aidash_preview, aidash_egress;
+    GRANT UPDATE ON TABLE public.workspaces TO aidash_worker;
   END IF;
 
   -- Share Workspace-owned application relations with aidash_dml (inherited by

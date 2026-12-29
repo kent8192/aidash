@@ -5143,11 +5143,26 @@ class GatewayGrantsTests(unittest.TestCase):
                 pub zone: String,
             }
         """)
-        def check(columns):
-            tree.write(grants, f"(VALUES {columns}) AS workspace_columns(name, writable)")
+        def check(columns, include_table_grants=True):
+            table_grants = (
+                "\nGRANT SELECT ON TABLE public.workspaces TO aidash_worker, aidash_preview, aidash_egress;"
+                "\nGRANT UPDATE ON TABLE public.workspaces TO aidash_worker;"
+                if include_table_grants
+                else ""
+            )
+            tree.write(
+                grants,
+                f"(VALUES {columns}) AS workspace_columns(name, writable){table_grants}",
+            )
             return static_checks.check_gateway_grants(tree.root)
 
         self.assertEqual(check("('default_time_zone', true)"), [])
+        self.assertTrue(
+            any(
+                "table-level SELECT and UPDATE on public.workspaces" in e
+                for e in check("('default_time_zone', true)", include_table_grants=False)
+            )
+        )
         self.assertTrue(any("default_time_zone" in e for e in check("('label', true)")))
 
         # The Preview gateway runs the read check of a Run under its own role.

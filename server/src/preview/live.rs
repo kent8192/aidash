@@ -134,13 +134,7 @@ pub(super) fn lease(
 	auth: RunAuthority,
 	expires_at: DateTime<Utc>,
 ) -> aidash_integrations::runner::PodLease {
-	aidash_integrations::runner::PodLease {
-		scope: app::ports::tools::SessionScope::Run(auth),
-		pod_id: auth.run_id.get(),
-		pod_generation: std::num::NonZeroU64::MIN,
-		capacity: Default::default(),
-		expires_at,
-	}
+	crate::registry::pod_lease_at(app::ports::tools::SessionScope::Run(auth), expires_at)
 }
 
 pub(super) async fn terminate(
