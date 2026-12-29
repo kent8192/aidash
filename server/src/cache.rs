@@ -20,9 +20,10 @@ use std::sync::{
 use std::time::Duration;
 use uuid::Uuid;
 
-// v3 reductions predate the Passed sender's returned marker. Isolate both
+// v3 reductions predate the Passed sender's returned marker. v4 entries do not
+// name their history, so an erased text could be read from one. Isolate both
 // exact snapshots and delta anchors while older writers are still running.
-pub const SUBNODE_JOURNAL_FORMAT_VERSION: u32 = 4;
+pub const SUBNODE_JOURNAL_FORMAT_VERSION: u32 = 5;
 pub const BINDING_SNAPSHOT_FORMAT_VERSION: u32 = 2;
 
 const KEY_ESCAPE_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -129,6 +130,10 @@ pub struct JournalIdentity {
 	pub node: String,
 	pub card_trace: Uuid,
 	pub subnode: Uuid,
+	/// The history that PostgreSQL holds, by its server and the `xmin` of the
+	/// first event. An erasure or a restore gives the Journal another one. Empty
+	/// if no event is committed, and then nothing is cached.
+	pub origin: String,
 }
 
 /// Committed Subnode Journal state stored in L1/L2 caches.
@@ -188,7 +193,7 @@ pub fn journal_versioned_key(
 	sequence: u64,
 ) -> String {
 	format!(
-		"aidash:sj:v{}:d={}:placement={}:t={}:n={}:card={}:sub={}:hg={}:seq={}",
+		"aidash:sj:v{}:d={}:placement={}:t={}:n={}:card={}:sub={}:origin={}:hg={}:seq={}",
 		format_version,
 		encode_part(&identity.deployment),
 		encode_part(&identity.placement),
@@ -196,6 +201,7 @@ pub fn journal_versioned_key(
 		encode_part(&identity.node),
 		identity.card_trace,
 		identity.subnode,
+		encode_part(&identity.origin),
 		history_generation,
 		sequence,
 	)
@@ -208,7 +214,7 @@ pub fn journal_latest_key(
 	format_version: u32,
 ) -> String {
 	format!(
-		"aidash:sj:v{}:d={}:placement={}:t={}:n={}:card={}:sub={}:hg={}:latest",
+		"aidash:sj:v{}:d={}:placement={}:t={}:n={}:card={}:sub={}:origin={}:hg={}:latest",
 		format_version,
 		encode_part(&identity.deployment),
 		encode_part(&identity.placement),
@@ -216,6 +222,7 @@ pub fn journal_latest_key(
 		encode_part(&identity.node),
 		identity.card_trace,
 		identity.subnode,
+		encode_part(&identity.origin),
 		history_generation,
 	)
 }
@@ -894,6 +901,7 @@ mod tests {
 			node: "node-1".into(),
 			card_trace: Uuid::from_u128(10),
 			subnode,
+			origin: "aidash/1766966400/700".into(),
 		}
 	}
 
@@ -1074,6 +1082,16 @@ mod tests {
 			journal_versioned_key(&a, 1, SUBNODE_JOURNAL_FORMAT_VERSION, 7),
 			journal_versioned_key(&b, 1, SUBNODE_JOURNAL_FORMAT_VERSION, 7),
 		);
+		let mut erased = a.clone();
+		erased.origin = "aidash/1766966400/701".into();
+		assert_ne!(
+			journal_versioned_key(&a, 1, SUBNODE_JOURNAL_FORMAT_VERSION, 7),
+			journal_versioned_key(&erased, 1, SUBNODE_JOURNAL_FORMAT_VERSION, 7),
+		);
+		assert_ne!(
+			journal_latest_key(&a, 1, SUBNODE_JOURNAL_FORMAT_VERSION),
+			journal_latest_key(&erased, 1, SUBNODE_JOURNAL_FORMAT_VERSION),
+		);
 		let key = journal_versioned_key(&a, 2, SUBNODE_JOURNAL_FORMAT_VERSION, 99);
 		assert!(key.contains("d=aidash%3A%2F%2Fnode-a"));
 		assert!(key.contains("placement=placement-a"));
@@ -1081,6 +1099,7 @@ mod tests {
 		assert!(key.contains("n=node-1"));
 		assert!(key.contains(&format!("card={}", a.card_trace)));
 		assert!(key.contains(&format!("sub={subnode}")));
+		assert!(key.contains("origin=aidash%2F1766966400%2F700"));
 		assert!(key.contains("hg=2"));
 		assert!(key.contains("seq=99"));
 	}

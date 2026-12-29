@@ -1,7 +1,7 @@
 # Aidash native migration history
 
-For #2607 (ADR 0273), `identity/0206_judgment_settings` (after
-`identity/0205_declared_model_state`) adds the nullable JSONB column
+For #2607 (ADR 0273), `identity/0207_judgment_settings` (after
+`identity/0206_node_name_row_lock`) adds the nullable JSONB column
 `tenants.judgment_settings` for Goal Judge investigation defaults, Tenant
 ceilings, and per-Task/per-queue overrides, plus the conditional
 `cell_notice_judgment_settings` trigger so Cell cache invalidation fires on
@@ -2016,3 +2016,9 @@ columns.
 
 `execution/0346` records the foreign key `card_effects_threads_fkey` of 0316 in
 the ORM state. It is state-only and changes nothing in PostgreSQL.
+
+`identity/0206_node_name_row_lock` (after `identity/0205_declared_model_state`)
+adds `public.aidash_lock_node_name(text, text)` so `aidash_worker` can acquire
+the `FOR KEY SHARE` lock on `node_names` during Node purge without table-level
+`UPDATE` privileges on Directory-owned `node_names`. Reversal drops only the
+function.

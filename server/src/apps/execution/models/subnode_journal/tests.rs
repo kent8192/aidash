@@ -15,7 +15,7 @@ tokio::task_local! {
 
 /// Each attempt owns exactly the transaction it commits. A caller can redeliver
 /// the same command after the five-attempt budget has been exhausted.
-async fn submit(
+pub(super) async fn submit(
 	pool: &crate::database::native::Pool,
 	scope: &TenancyScope,
 	stream: &Stream,
@@ -64,7 +64,7 @@ async fn submit(
 	unreachable!()
 }
 
-fn queue_topology() -> Change {
+pub(super) fn queue_topology() -> Change {
 	let doc = serde_json::from_value(json!({
 		"participants":[
 			{"id":"feeder","agent":"worker@1.0.0","why":"Supply items"},
@@ -507,19 +507,19 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 						.await
 						.unwrap();
 					assert_eq!(stream.rows(&mut *tx).await.unwrap().len(), 1);
-					let ids = BTreeSet::from([stream.subnode, Uuid::new_v4()]);
-					let batch = Stream::rows_for(&mut *tx, &stream.tenant, &ids)
-						.await
-						.unwrap();
-					assert_eq!(batch.len(), 1);
-					assert_eq!(batch[&stream.subnode][0].dedup_key, "discard");
+					let other = Stream {
+						subnode: Uuid::new_v4(),
+						..stream.clone()
+					};
+					let both = [stream.clone(), other.clone()];
+					let folded = Stream::folded_all(&mut *tx, &both).await.unwrap();
+					let staged = &folded[&stream.subnode].state;
+					assert_eq!((staged.sequence, staged.seen.len()), (1, 1));
+					assert!(staged.seen.contains_key("discard"));
+					assert_eq!(folded[&other.subnode].state.sequence, 0);
 					tx.rollback_to_savepoint("discard_proposal").await.unwrap();
-					assert!(
-						Stream::rows_for(&mut *tx, &stream.tenant, &ids)
-							.await
-							.unwrap()
-							.is_empty()
-					);
+					let folded = Stream::folded_all(&mut *tx, &both).await.unwrap();
+					assert!(folded.values().all(|folded| folded.state.sequence == 0));
 					tx.release_savepoint("discard_proposal").await.unwrap();
 					assert!(stream.rows(&mut *tx).await.unwrap().is_empty());
 				}
