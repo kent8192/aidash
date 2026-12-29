@@ -6525,6 +6525,27 @@ async fn receiving_node_keeps_foreign_notices_and_replies_out_of_instructions(
 }
 
 #[rstest]
+#[case::from_another_node(true)]
+#[case::from_its_own_requester(false)]
+#[tokio::test]
+async fn a_conductor_learns_how_to_lead_work_that_came_from_another_node(
+	fixture: Fixture,
+	#[case] remote: bool,
+) {
+	let mut fixture = thinking(fixture);
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	Arc::get_mut(&mut fixture.backend.0).unwrap().remote_home = remote;
+	advance_sources(&mut fixture).await.unwrap();
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(
+		requests[0].instructions.contains("Lead one team here"),
+		remote,
+		"{}",
+		requests[0].instructions
+	);
+}
+
+#[rstest]
 #[tokio::test]
 async fn subnode_results_reach_the_model_inside_a_data_envelope(mut fixture: Fixture) {
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
