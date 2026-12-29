@@ -8046,16 +8046,14 @@ mod tests {
 		);
 	}
 
-	async fn bind_live_reader_participant(
+	/// The Task of `p1`'s reader, under the item's own.
+	async fn seed_reader_task(
 		fed: &Federation,
 		scope: &TenancyScope,
 		card: Uuid,
-		creator: Uuid,
 		item_task_id: Uuid,
-		saved: &mut Saved,
-	) -> JudgeCandidate {
-		let reader_task = fed
-			.store
+	) -> crate::domain::Task {
+		fed.store
 			.create_task(
 				scope,
 				card,
@@ -8072,7 +8070,18 @@ mod tests {
 				Some("judge-nowait-reader"),
 			)
 			.await
-			.unwrap();
+			.unwrap()
+	}
+
+	async fn bind_live_reader_participant(
+		fed: &Federation,
+		scope: &TenancyScope,
+		card: Uuid,
+		creator: Uuid,
+		item_task_id: Uuid,
+		saved: &mut Saved,
+	) -> JudgeCandidate {
+		let reader_task = seed_reader_task(fed, scope, card, item_task_id).await;
 		let agent = crate::tenant_roots::registry_entry(
 			&fed.registry,
 			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
@@ -8082,6 +8091,26 @@ mod tests {
 		.await;
 		let reader_run =
 			crate::tenant_roots::local_run(&fed.store, scope, &reader_task, &agent).await;
+		bind_reader(
+			fed,
+			scope,
+			card,
+			creator,
+			(reader_task.id, Some(reader_run.id)),
+			saved,
+		)
+		.await
+	}
+
+	/// Bind the reader to `p1` by its Task and its Run, and lease the item.
+	async fn bind_reader(
+		fed: &Federation,
+		scope: &TenancyScope,
+		card: Uuid,
+		creator: Uuid,
+		(task, run): (Uuid, Option<Uuid>),
+		saved: &mut Saved,
+	) -> JudgeCandidate {
 		let mut tx = fed.store.pool.begin(scope).await.unwrap();
 		let now = Utc::now();
 		let (appended, _) = saved
@@ -8093,8 +8122,8 @@ mod tests {
 					item: "p1".into(),
 					attempt: 1,
 					participant: "reader".into(),
-					task: reader_task.id,
-					run: Some(reader_run.id),
+					task,
+					run,
 					external_agent: None,
 				},
 				"bind-reader-p1".into(),
