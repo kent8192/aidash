@@ -11,7 +11,8 @@ use aidash_application::{
 use aidash_broker::{Audit, AuditSink, CloudLogging};
 use aidash_capability::{Claims, InMemorySigner, Operation, SignError, TokenSigner};
 use aidash_domain::provider_credentials::{Provider, ProviderCredential, State};
-use aidash_gcp::capability::issuer::{CapabilityIssuer, WorkerConfiguration};
+use aidash_gcp::capability::AuditedSigner;
+use aidash_integrations::inference::{CapabilityIssuer, run_context};
 use axum::{
 	Router,
 	extract::{Json, State as HttpState},
@@ -66,7 +67,7 @@ impl TokenSigner for Signer {
 	}
 }
 
-/// Supply the validated metadata to the real worker issuer. Tenant ownership,
+/// Supply the validated metadata to the real worker issuer. Workspace ownership,
 /// admission pinning and binding resolution remain exercised by the Cloud suite.
 struct AccessFixture {
 	issuer: CapabilityIssuer,
@@ -82,7 +83,7 @@ impl ProviderAccess for AccessFixture {
 		source: &Source,
 	) -> Result<Access> {
 		assert_eq!(endpoint, Provider::Openrouter.base_url());
-		assert!(matches!(source, Source::Tenant { provider } if provider == "openrouter"));
+		assert!(matches!(source, Source::Workspace { provider } if provider == "openrouter"));
 		self.issuer.mint(outside, context, &self.credential).await
 	}
 	async fn check(
@@ -149,21 +150,19 @@ async fn worker_mint_and_broker_audit_are_correlated_and_never_log_secrets() {
 	});
 	let id = Uuid::now_v7();
 	let resource = format!("projects/byok/secrets/aidash-environment-cred-{id}");
+	let workspace_id = Uuid::now_v7().into();
 	let access = AccessFixture {
 		issuer: CapabilityIssuer::new(
-			WorkerConfiguration {
-				endpoint,
-				issuer: "aidash-worker".into(),
-				audience: "environment".into(),
-				kid: signer.kid().into(),
-			},
+			endpoint,
+			"aidash-worker".into(),
+			"environment".into(),
 			"byok".into(),
-			signer.clone(),
+			Arc::new(AuditedSigner(signer.clone())),
 		)
 		.unwrap(),
 		credential: ProviderCredential {
 			id,
-			tenant: "tenant-a".into(),
+			workspace_id,
 			provider: Provider::Openrouter,
 			base_url: Provider::Openrouter.base_url().into(),
 			pinned_version: Some(format!("{resource}/versions/1")),
@@ -179,14 +178,20 @@ async fn worker_mint_and_broker_audit_are_correlated_and_never_log_secrets() {
 			revision: 1,
 		},
 	};
-	// A new Tenant's level: one token for the call, with no ZDR list to read.
-	let context = Context {
-		tenant: "tenant-a".into(),
-		run: Some(Uuid::now_v7()),
-		provider_credential_id: Some(id),
-		data_protection: aidash_domain::data_protection::DataProtection::default(),
-		..Default::default()
-	};
+	// A new Workspace's level: one token for the call, with no ZDR list to read.
+	let context = run_context(
+		aidash_domain::RunAuthority {
+			workspace_id,
+			task_id: Uuid::now_v7().into(),
+			run_id: Uuid::now_v7().into(),
+			generation: 1.try_into().unwrap(),
+		},
+		Uuid::now_v7().into(),
+		Some(id),
+		Default::default(),
+		"author/model",
+	)
+	.unwrap();
 	let provider = aidash_integrations::inference::provider(
 		clients(reqwest::Client::new()),
 		aidash_domain::model::ModelConfig {
@@ -258,7 +263,7 @@ async fn worker_mint_and_broker_audit_are_correlated_and_never_log_secrets() {
 	let mut audit = Audit {
 		jti: claim.jti,
 		subject: claim.sub.clone(),
-		tenant: claim.tenant.clone(),
+		workspace_id: claim.workspace_id,
 		credential: claim.credential,
 		version: claim.version.clone(),
 		provider: claim.provider.clone(),
@@ -329,15 +334,14 @@ async fn worker_mint_and_broker_audit_are_correlated_and_never_log_secrets() {
 		)
 		.unwrap()
 	};
-	// A System One Decision Attempt reports its own usage fields and cost.
-	audit.operation = Operation::Decision;
+	// The Responses API uses different usage fields.
 	audit.usage = Some(json!({"input_tokens":12,"output_tokens":3,"cost":0.000002}));
 	CloudLogging.record(&audit);
-	let decision = last();
-	assert_eq!(decision["fields"]["input_tokens"].as_u64(), Some(12));
-	assert_eq!(decision["fields"]["output_tokens"].as_u64(), Some(3));
-	assert_eq!(decision["fields"]["cost"].as_f64(), Some(0.000002));
-	assert!(decision["fields"].get("prompt_tokens").is_none());
+	let responses = last();
+	assert_eq!(responses["fields"]["input_tokens"].as_u64(), Some(12));
+	assert_eq!(responses["fields"]["output_tokens"].as_u64(), Some(3));
+	assert_eq!(responses["fields"]["cost"].as_f64(), Some(0.000002));
+	assert!(responses["fields"].get("prompt_tokens").is_none());
 	audit.usage = None;
 	CloudLogging.record(&audit);
 	let last = last();

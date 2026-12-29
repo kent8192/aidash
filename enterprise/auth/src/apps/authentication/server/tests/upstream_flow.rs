@@ -4,10 +4,10 @@
 
 //! A signed GCIP login must yield a usable, bounded lifecycle proof. The key
 //! lookup and upstream enabled fact are fixture inputs; TokenVerifier still
-//! verifies RS256, issuer, audience, tenant and authentication time itself.
+//! verifies RS256, issuer, audience, pool and authentication time itself.
 use super::*;
-use aidash_application::ports::authorization::dashboard::AccountStatus as UpstreamStatus;
 use aidash_domain::identity::dashboard::AccountState;
+use aidash_gcp::gcip::AccountStatus as UpstreamStatus;
 use aidash_integrations::jwks::SigningKeys;
 use async_trait::async_trait;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header};
@@ -130,6 +130,9 @@ async fn browser_signup_consumes_proof_anchored_to_verified_upstream_authenticat
 			keys: Arc::new(FixtureKeys),
 		});
 		auth.upstream = Arc::new(EnabledSource);
+		Arc::make_mut(&mut auth.config)
+			.gcip_pools
+			.push("other".into());
 	})
 	.await;
 	let browser = secret();
@@ -167,6 +170,38 @@ async fn browser_signup_consumes_proof_anchored_to_verified_upstream_authenticat
 		Utc::now().timestamp() - 2,
 		json!({"account_id":fixture.account.id,"is_admin":true,"name":"Source A"}),
 	);
+	let select_pool = |pool: &str| {
+		fixture
+			.client
+			.post(format!("{}/api/server_fn/auth_select_pool", fixture.issuer))
+			.header("origin", &fixture.issuer)
+			.header("cookie", format!("aidash-auth={browser}"))
+			.json(&json!({"flow":flow,"csrf":context["csrf"],"pool_id":pool}))
+	};
+	assert_eq!(select_pool("unknown").send().await.unwrap().status(), 400);
+	let selected = select_pool("other")
+		.send()
+		.await
+		.unwrap()
+		.json::<Value>()
+		.await
+		.unwrap();
+	assert_eq!(selected["selected_pool_id"], "other");
+	let rejected = fixture
+		.client
+		.post(format!("{}/api/server_fn/auth_verify", fixture.issuer))
+		.header("origin", &fixture.issuer)
+		.header("cookie", format!("aidash-auth={browser}"))
+		.json(&json!({"flow":flow,"csrf":context["csrf"],"id_token":token}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(
+		rejected.status(),
+		401,
+		"a signed token from the unselected pool cannot start this session"
+	);
+	assert_eq!(select_pool("shared").send().await.unwrap().status(), 200);
 	let mut parts: Vec<String> = token.split('.').map(str::to_owned).collect();
 	let mut signature = URL_SAFE_NO_PAD.decode(&parts[2]).unwrap();
 	signature[0] ^= 1;

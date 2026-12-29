@@ -409,6 +409,58 @@ async fn an_external_service_request_carries_its_secret_only_upstream() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_egress_forwards_the_admitted_generation_and_never_uses_a_local_key() {
+	let mut rig = Rig::start().await;
+	let broker = crate::identity::TestBroker::install(
+		&mut rig.store,
+		rig.auth.workspace_id,
+		&format!("https://{TLS_HOST}/v1/forward"),
+	);
+	let gateway = rig.gateway().await;
+	let response = rig.service(&gateway, "tiles/1").await;
+	assert_eq!(response.status(), 200);
+	response.bytes().await.unwrap();
+	let sent = gateway.upstream.requests();
+	assert_eq!(sent.len(), 1);
+	assert!(sent[0].starts_with(&format!("POST /v1/forward/tiles/1?key={QUERY} HTTP/1.1")));
+	assert!(
+		sent[0]
+			.to_ascii_lowercase()
+			.contains("x-aidash-secret-call: managed-call-capability")
+	);
+	assert!(!sent[0].contains(SECRET) && !sent[0].contains(CLIENT));
+	{
+		let calls = broker.calls.lock().unwrap();
+		let [(workspace, connection, call)] = calls.as_slice() else {
+			panic!("expected one forwarded call")
+		};
+		assert_eq!(
+			(*workspace, *connection),
+			(rig.auth.workspace_id, rig.connection)
+		);
+		assert_eq!(call.destination.origin, format!("https://{SERVICE_HOST}"));
+		assert_eq!(call.destination.path_prefix, "/");
+		assert_eq!(call.methods, ["POST"]);
+		let aidash_capability::workspace_secret::SecretSubject::Run(subject) = &call.subject else {
+			panic!("expected a Run")
+		};
+		assert_eq!(subject.workspace_id, rig.auth.workspace_id.get());
+		assert_eq!(subject.task_id, rig.auth.task_id.get());
+		assert_eq!(subject.run_id, rig.auth.run_id.get());
+		assert_eq!(subject.execution_generation, rig.auth.generation.get());
+		assert!(!subject.call.is_nil());
+	}
+	gateway.stop().await;
+	rig.store.connection_broker = Some(Arc::new(crate::identity::TestBroker::default()));
+	let gateway = rig.gateway().await;
+	let response = rig.service(&gateway, "tiles/2").await;
+	assert_eq!(response.status(), 503);
+	assert!(gateway.upstream.requests().is_empty());
+	assert_eq!(rig.rows().await.len(), 1);
+	gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_revoked_run_cuts_its_external_service_response() {
 	let rig = Rig::start().await;
 	let gateway = rig.gateway().await;

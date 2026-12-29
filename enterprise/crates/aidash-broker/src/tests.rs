@@ -6,10 +6,39 @@ use super::*;
 use aidash_capability::{InMemorySigner, TokenSigner, TokenSubject, mint};
 use async_trait::async_trait;
 use axum::{Json, routing::any};
+use futures_util::StreamExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tower::ServiceExt;
 mod cloud;
 mod secret;
+
+pub(super) const WORKSPACE: uuid::Uuid = uuid::Uuid::from_u128(801);
+
+pub(super) fn test_run() -> aidash_capability::RunSubject {
+	aidash_capability::RunSubject {
+		workspace_id: WORKSPACE,
+		task_id: uuid::Uuid::from_u128(802),
+		run_id: uuid::Uuid::from_u128(803),
+		execution_generation: 1,
+		call: uuid::Uuid::new_v4(),
+	}
+}
+
+pub(super) struct Authority(AtomicUsize);
+impl Default for Authority {
+	fn default() -> Self {
+		Self(AtomicUsize::new(1))
+	}
+}
+#[async_trait]
+impl RunAuthority for Authority {
+	async fn current(&self, run: aidash_capability::RunSubject) -> bool {
+		run.workspace_id == WORKSPACE
+			&& run.task_id == uuid::Uuid::from_u128(802)
+			&& run.run_id == uuid::Uuid::from_u128(803)
+			&& run.execution_generation == self.0.load(Ordering::SeqCst) as i64
+	}
+}
 
 const CANARY: &str = "canary-provider-key-never-in-errors-or-logs";
 #[derive(Default)]
@@ -30,7 +59,12 @@ struct Source {
 }
 #[async_trait]
 impl KeyMaterialSource for Source {
-	async fn access(&self, secret: &str, _: &str) -> Result<SecretString, KeyMaterialError> {
+	async fn access(
+		&self,
+		_: uuid::Uuid,
+		secret: &str,
+		_: &str,
+	) -> Result<SecretString, KeyMaterialError> {
 		self.reads.fetch_add(1, Ordering::SeqCst);
 		self.secrets.lock().unwrap().push(secret.into());
 		if self.unavailable.load(Ordering::SeqCst) {
@@ -210,10 +244,6 @@ async fn upstream(State(state): State<Arc<ProviderState>>, request: Request) -> 
 	Json(match path.as_str() {
 		"/api/v1/models/author/model/endpoints" => json!({"data":{"architecture":{"input_modalities":["text","image"]},"endpoints":[{"tag":"vendor/route","context_length":131072}]}}),
 		"/api/v1/models/openai/gpt-6.1-terra/endpoints" => json!({"data":{"architecture":{"input_modalities":["text","image","audio"]},"endpoints":[{"tag":"vendor/route","context_length":131072}]}}),
-		"/api/v1/models/user" => json!({"data":[
-			{"id":"author/model","supported_parameters":["structured_outputs"]},
-			{"id":"other/private-model","supported_parameters":[]}
-		]}),
 		"/api/v1/endpoints/zdr" => json!({"data":[
 			{"model_id":"author/model","tag":"vendor/route","safety_retention":false},
 			{"model_id":"author/model","tag":"other/kept","safety_retention":true},
@@ -222,15 +252,12 @@ async fn upstream(State(state): State<Arc<ProviderState>>, request: Request) -> 
 			{"model_id":"openai/gpt-6.1-terra","tag":"vendor/route","safety_retention":false}
 		]}),
 		"/api/v1/embeddings" => json!({"model":"author/model","data":[{"index":0,"embedding":[1.0,0.0]}],"usage":{"prompt_tokens":4,"total_tokens":4}}),
-		// One answer per question: a large question map yields a provider-sized answer map.
-		"/api/v1/systemone" if value.pointer("/state/large_answer") == Some(&Value::Bool(true)) => json!({"model":"typesafe/jev-1.13-20260917","answers":{"keep":{"type":"noul","noul":0.9}},"padding":"x".repeat(REQUEST_LIMIT),"usage":{"input_tokens":12,"output_tokens":3,"cost":0.000002}}),
-		"/api/v1/systemone" => json!({"model":"typesafe/jev-1.13-20260917","answers":{"keep":{"type":"noul","noul":0.9}},"usage":{"input_tokens":12,"output_tokens":3,"cost":0.000002,"untrusted":CANARY}}),
 		"/api/v1/responses" => json!({"id":"resp-1","object":"response","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6,"untrusted":CANARY}}),
-		"/api/alpha/decisions" => json!({"model":"cloudflare/clef","provider":"DeepInfra","answers":{"keep":{"type":"noul","noul":0.8}},"usage":{"input_tokens":12,"output_tokens":0,"cost":0.000001}}),
 		_ => json!({"choices":[{"finish_reason":"stop","message":{"content":"ok"}}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6,"untrusted":CANARY}})
 	}).into_response()
 }
 struct Fixture {
+	authority: Arc<Authority>,
 	broker: Arc<Broker>,
 	signer: InMemorySigner,
 	source: Arc<Source>,
@@ -270,11 +297,20 @@ impl Fixture {
 		keys.insert(signer.kid().into(), signer.public_key());
 		let source = Arc::new(Source::default());
 		let logs = Arc::new(Logs::default());
-		let mut broker = Broker::new(config(), keys, source.clone(), logs.clone()).unwrap();
+		let authority = Arc::new(Authority::default());
+		let mut broker = Broker::new(
+			config(),
+			keys,
+			source.clone(),
+			logs.clone(),
+			authority.clone(),
+		)
+		.unwrap();
 		// Only this private test module can replace the code-defined Provider Catalog.
 		broker.catalog.insert("openrouter".into(), base);
 		Self {
 			broker: Arc::new(broker),
+			authority,
 			signer,
 			source,
 			logs,
@@ -289,7 +325,7 @@ impl Fixture {
 			.as_secs();
 		Claims {
 			provider_tools: vec![],
-			// Strict zero data retention needs a catalog read per Tenant; the
+			// Strict zero data retention needs a catalog read per Workspace; the
 			// tests that are not about it sign Safety Retention instead.
 			data_protection: aidash_capability::DataProtectionRequirement::SafetyRetention,
 			iss: "worker".into(),
@@ -298,21 +334,17 @@ impl Fixture {
 			exp: now + 60,
 			jti: uuid::Uuid::new_v4(),
 			kid: self.signer.kid().into(),
-			tenant: "tenant-a".into(),
+			workspace_id: WORKSPACE,
 			provider: "openrouter".into(),
 			credential: uuid::Uuid::from_u128(100),
 			version: "1".into(),
-			sub: TokenSubject::Run {
-				run: "run-1".into(),
-				call: uuid::Uuid::new_v4(),
-			},
+			sub: TokenSubject::Run(test_run()),
 			ops: vec![Operation::Chat, Operation::Discovery, Operation::Embeddings],
 			model: "author/model".into(),
 			output_limit: None,
 			max_output_tokens: Some(10),
 			cache_breakpoints: false,
 			extended_cache_ttl: false,
-			hosts: vec![],
 		}
 	}
 	async fn request(&self, claims: &Claims, method: &str, uri: &str, body: Value) -> Response {
@@ -357,6 +389,33 @@ async fn json_body(response: Response) -> Value {
 }
 
 #[tokio::test]
+async fn takeover_cuts_an_idle_stream_and_rejects_the_old_signed_generation() {
+	let f = Fixture::new().await;
+	let mut body = chat();
+	body["stream"] = json!(true);
+	let mut claims = f.claims();
+	let path = "/api/v1/chat/completions";
+	let response = f.request(&claims, "POST", path, body).await;
+	assert_eq!(response.status(), 200);
+	let mut stream = response.into_body().into_data_stream();
+	assert!(stream.next().await.unwrap().is_ok());
+	f.authority.0.store(2, Ordering::SeqCst);
+	tokio::time::timeout(Duration::from_secs(4), f.provider.closed.notified())
+		.await
+		.unwrap();
+	assert!(!f.provider.completed.load(Ordering::SeqCst));
+	assert!(stream.next().await.unwrap().is_err());
+	assert_eq!(f.request(&claims, "POST", path, chat()).await.status(), 403);
+	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 1);
+	let TokenSubject::Run(run) = &mut claims.sub else {
+		unreachable!()
+	};
+	run.execution_generation = 2;
+	assert_eq!(f.request(&claims, "POST", path, chat()).await.status(), 200);
+	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn discovery_accepts_validated_model_paths_and_rejects_other_signed_models() {
 	let f = Fixture::new().await;
 	for model in ["single-model", "author/model", "organization/family/model"] {
@@ -387,32 +446,6 @@ async fn discovery_accepts_validated_model_paths_and_rejects_other_signed_models
 		assert_eq!(f.provider.calls.load(Ordering::SeqCst), calls);
 		assert_eq!(f.source.reads.load(Ordering::SeqCst), reads);
 	}
-}
-
-#[tokio::test]
-async fn memory_retention_discovery_returns_only_the_signed_model() {
-	let f = Fixture::new().await;
-	let uri = "/api/v1/models/user";
-	let mut claims = f.claims();
-	claims.ops = vec![Operation::Discovery];
-	claims.max_output_tokens = Some(1);
-	let refused = f.request(&claims, "GET", uri, Value::Null).await;
-	assert_eq!(refused.status(), 403);
-	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
-	claims.sub = TokenSubject::Maintenance {
-		maintenance: aidash_capability::Maintenance::MemoryRetention,
-		tenant: claims.tenant.clone(),
-	};
-	let admitted = f.request(&claims, "GET", uri, Value::Null).await;
-	assert_eq!(admitted.status(), 200);
-	assert_eq!(
-		json_body(admitted).await,
-		json!({"data":[{"id":"author/model","supported_parameters":["structured_outputs"]}]})
-	);
-	claims.model = "other/absent".into();
-	let absent = f.request(&claims, "GET", uri, Value::Null).await;
-	assert_eq!(absent.status(), 200);
-	assert_eq!(json_body(absent).await, json!({"data":[]}));
 }
 
 #[tokio::test]
@@ -890,7 +923,7 @@ async fn chat_rejects_prompt_cache_directives_recursively_before_key_lookup() {
 fn chat_policy_accepts_the_previous_image_steps_text_breakpoint(#[case] model: &str) {
 	use aidash_domain::{
 		context::{Context, ContextEvent},
-		media::{MediaReference, ModelFileSelection, ModelMedia},
+		media::{FileSelection, MediaReference, ModelMedia},
 		projection::native::native_context,
 		provider::{ContentPart, ModelContext, ModelRequest, ToolCall},
 	};
@@ -918,11 +951,12 @@ fn chat_policy_accepts_the_previous_image_steps_text_breakpoint(#[case] model: &
 			result: json!({"status":"completed"}),
 			media: (epoch == 1).then(|| {
 				Box::new(MediaReference {
-					selection: ModelMedia::File(ModelFileSelection {
+					selection: ModelMedia::File(FileSelection {
 						file_id: uuid::Uuid::new_v4(),
 						expected_digest: "digest".into(),
-						thread_id: None,
-						area_id: None,
+						scope: aidash_domain::capabilities::operations::FileScope::WorkspaceFiles,
+						version: 1,
+						wav: false,
 					}),
 					name: "sample.png".into(),
 					audio: false,
@@ -1278,7 +1312,7 @@ async fn script_tool_maintenance_rejects_other_operations_before_provider() {
 	let mut claims = f.claims();
 	claims.sub = serde_json::from_value(json!({
 		"maintenance": "script_tool",
-		"tenant": "tenant-a",
+		"workspace_id": WORKSPACE,
 	}))
 	.unwrap();
 	claims.ops = vec![Operation::Embeddings];
@@ -1344,47 +1378,33 @@ async fn maintenance_purposes_authorize_only_the_explicit_operation() {
 	for purpose in [
 		aidash_capability::Maintenance::ReferenceIndexing,
 		aidash_capability::Maintenance::MemoryIndexing,
-		aidash_capability::Maintenance::MemoryRetention,
-		aidash_capability::Maintenance::MemoryReflection,
 		aidash_capability::Maintenance::MemoryRetrieval,
 	] {
-		for (operation, path, body, other_path, other_body) in [
-			(
-				Operation::Chat,
-				"/api/v1/chat/completions",
-				chat(),
+		let mut c = f.claims();
+		c.sub = TokenSubject::Maintenance {
+			maintenance: purpose,
+			workspace_id: WORKSPACE,
+		};
+		c.ops = vec![Operation::Embeddings];
+		let response = f
+			.request(
+				&c,
+				"POST",
 				"/api/v1/embeddings",
-				json!({"model":"author/model", "input":"test", "provider":{"zdr":true}}),
-			),
-			(
-				Operation::Embeddings,
-				"/api/v1/embeddings",
-				json!({"model":"author/model", "input":"test", "provider":{"zdr":true}}),
-				"/api/v1/chat/completions",
-				chat(),
-			),
-		] {
-			if purpose == aidash_capability::Maintenance::ReferenceIndexing
-				&& operation == Operation::Chat
-			{
-				continue;
-			}
-			let mut c = f.claims();
-			c.sub = TokenSubject::Maintenance {
-				maintenance: purpose,
-				tenant: c.tenant.clone(),
-			};
-			c.ops = vec![operation];
-			let response = f.request(&c, "POST", path, body).await;
-			assert_eq!(response.status(), 200);
-			json_body(response).await;
-			let response = f.request(&c, "POST", other_path, other_body).await;
-			assert_eq!(response.status(), 403);
-			assert_eq!(
-				json_body(response).await["error"]["code"],
-				"capability_operation"
-			);
-		}
+				json!({"model":"author/model","input":"test","provider":{"zdr":true}}),
+			)
+			.await;
+		assert_eq!(response.status(), 200);
+		json_body(response).await;
+		c.ops = vec![Operation::Chat];
+		let response = f
+			.request(&c, "POST", "/api/v1/chat/completions", chat())
+			.await;
+		assert_eq!(response.status(), 403);
+		assert_eq!(
+			json_body(response).await["error"]["code"],
+			"capability_operation"
+		);
 	}
 }
 
@@ -1394,11 +1414,11 @@ async fn deterministic_capability_and_body_rejections_never_call_provider() {
 	for (change, reason) in [
 		(0, "audience"),
 		(1, "expired"),
-		(2, "tenant"),
+		(2, "workspace"),
 		(3, "credential"),
 		(4, "credential"),
 		(5, "operation"),
-		(6, "tenant"),
+		(6, "workspace"),
 	] {
 		let mut c = f.claims();
 		match change {
@@ -1410,7 +1430,7 @@ async fn deterministic_capability_and_body_rejections_never_call_provider() {
 			2 => {
 				c.sub = TokenSubject::Maintenance {
 					maintenance: aidash_capability::Maintenance::MemoryIndexing,
-					tenant: "other".into(),
+					workspace_id: uuid::Uuid::new_v4(),
 				}
 			}
 			3 => c.credential = uuid::Uuid::nil(),
@@ -1887,7 +1907,14 @@ async fn cache_expiry_and_token_bucket_refill_are_bounded() {
 	let mut cfg = config();
 	cfg.burst = 3;
 	cfg.requests_per_second = 1.0;
-	let broker = Broker::new(cfg, keys, source.clone(), Arc::new(Logs::default())).unwrap();
+	let broker = Broker::new(
+		cfg,
+		keys,
+		source.clone(),
+		Arc::new(Logs::default()),
+		Arc::new(Authority::default()),
+	)
+	.unwrap();
 	let c = Claims {
 		provider_tools: vec![],
 		data_protection: aidash_capability::DataProtectionRequirement::SafetyRetention,
@@ -1897,32 +1924,28 @@ async fn cache_expiry_and_token_bucket_refill_are_bounded() {
 		exp: 61,
 		jti: uuid::Uuid::new_v4(),
 		kid: signer.kid().into(),
-		tenant: "tenant-a".into(),
+		workspace_id: WORKSPACE,
 		provider: "openrouter".into(),
 		credential: uuid::Uuid::from_u128(100),
 		version: "1".into(),
-		sub: TokenSubject::Run {
-			run: "run".into(),
-			call: uuid::Uuid::new_v4(),
-		},
+		sub: TokenSubject::Run(test_run()),
 		ops: vec![Operation::Chat],
 		model: "author/model".into(),
 		output_limit: None,
 		max_output_tokens: Some(10),
 		cache_breakpoints: false,
 		extended_cache_ttl: false,
-		hosts: vec![],
 	};
 	broker.key(&c).await.unwrap();
 	source.unavailable.store(true, Ordering::SeqCst);
 	assert!(broker.key(&c).await.is_ok());
 	assert_eq!(source.reads.load(Ordering::SeqCst), 1);
-	assert!(broker.rate_limit(c.credential));
-	assert!(broker.rate_limit(c.credential));
-	assert!(broker.rate_limit(c.credential));
-	assert!(!broker.rate_limit(c.credential));
+	assert!(broker.rate_limit(&c));
+	assert!(broker.rate_limit(&c));
+	assert!(broker.rate_limit(&c));
+	assert!(!broker.rate_limit(&c));
 	tokio::time::advance(Duration::from_secs(1)).await;
-	assert!(broker.rate_limit(c.credential));
+	assert!(broker.rate_limit(&c));
 	tokio::time::advance(Duration::from_secs(59)).await;
 	assert!(broker.key(&c).await.is_err());
 	assert_eq!(source.reads.load(Ordering::SeqCst), 2);
@@ -1939,257 +1962,11 @@ fn configuration_rejects_bursts_that_cannot_admit_one_media_flow() {
 				PublicKeys::default(),
 				Arc::new(Source::default()),
 				Arc::new(Logs::default()),
+				Arc::new(Authority::default()),
 			)
 			.is_err()
 		);
 	}
-}
-
-fn decision_claims(f: &Fixture) -> Claims {
-	let mut claims = f.claims();
-	claims.ops = vec![Operation::Decision];
-	claims.model = "typesafe/jev-1.13".into();
-	claims.max_output_tokens = Some(0);
-	claims
-}
-fn decision() -> Value {
-	json!({"model":"typesafe/jev-1.13","state":{"events":[]},"questions":{"keep":{"type":"noul","instructions":"Keep it?"}},"provider":{"zdr":true}})
-}
-
-#[tokio::test]
-async fn the_decisions_api_relays_only_to_the_hosts_a_route_names() {
-	let f = Fixture::new().await;
-	let mut claims = decision_claims(&f);
-	claims.model = "cloudflare/clef".into();
-	claims.hosts = vec!["cloudflare".into(), "deepinfra".into()];
-	let routed = |provider: Value| {
-		let mut body = decision();
-		body["model"] = "cloudflare/clef".into();
-		body["provider"] = provider;
-		body
-	};
-	let response = f
-		.request(
-			&claims,
-			"POST",
-			"/api/alpha/decisions",
-			routed(json!({"zdr":true,"only":["cloudflare","deepinfra"],"allow_fallbacks":true})),
-		)
-		.await;
-	assert_eq!(response.status(), 200);
-	assert_eq!(json_body(response).await["answers"]["keep"]["noul"], 0.8);
-	assert_eq!(
-		f.provider.paths.lock().unwrap().last().map(String::as_str),
-		Some("/api/alpha/decisions")
-	);
-	let sent = f.provider.paths.lock().unwrap().len();
-	for provider in [
-		json!({"zdr":true}),
-		json!({"zdr":false,"only":["cloudflare"],"allow_fallbacks":true}),
-		json!({"zdr":true,"only":[],"allow_fallbacks":true}),
-		json!({"zdr":true,"only":["Cloudflare"],"allow_fallbacks":true}),
-		json!({"zdr":true,"only":["cloudflare","cloudflare"],"allow_fallbacks":true}),
-		json!({"zdr":true,"only":["cloudflare"],"allow_fallbacks":true,"sort":"price"}),
-		json!({"zdr":true,"only":["cloudflare"]}),
-		// Only the signed hosts, in the Route's order, may serve the decision.
-		json!({"zdr":true,"only":["cloudflare"],"allow_fallbacks":true}),
-		json!({"zdr":true,"only":["deepinfra","cloudflare"],"allow_fallbacks":true}),
-		json!({"zdr":true,"only":["cloudflare","deepinfra","novita"],"allow_fallbacks":true}),
-		json!({"zdr":true,"only":["novita","parasail"],"allow_fallbacks":true}),
-	] {
-		let response = f
-			.request(
-				&claims,
-				"POST",
-				"/api/alpha/decisions",
-				routed(provider.clone()),
-			)
-			.await;
-		assert_eq!(response.status(), 403, "{provider}");
-	}
-	// System One keeps its zero-retention-only routing.
-	let mut hosted = decision();
-	hosted["provider"] = json!({"zdr":true,"only":["typesafe"],"allow_fallbacks":true});
-	let response = f
-		.request(&decision_claims(&f), "POST", "/api/v1/systemone", hosted)
-		.await;
-	assert_eq!(response.status(), 403);
-	// A token signed for a Route's hosts cannot reach System One either.
-	let response = f
-		.request(&claims, "POST", "/api/v1/systemone", decision())
-		.await;
-	assert_eq!(response.status(), 403);
-	// Without signed hosts, no Decisions API body is relayed.
-	let response = f
-		.request(
-			&decision_claims(&f),
-			"POST",
-			"/api/alpha/decisions",
-			routed(json!({"zdr":true,"only":["cloudflare","deepinfra"],"allow_fallbacks":true})),
-		)
-		.await;
-	assert_eq!(response.status(), 403);
-	// Neither a refused body nor another alpha path reaches the provider.
-	let response = f
-		.request(
-			&claims,
-			"POST",
-			"/api/alpha/other",
-			routed(json!({"zdr":true})),
-		)
-		.await;
-	assert_ne!(response.status(), 200);
-	assert_eq!(f.provider.paths.lock().unwrap().len(), sent);
-}
-
-#[tokio::test]
-async fn system_one_relays_a_zero_retention_decision_and_audits_only_numeric_usage() {
-	let f = Fixture::new().await;
-	let response = f
-		.request(
-			&decision_claims(&f),
-			"POST",
-			"/api/v1/systemone",
-			decision(),
-		)
-		.await;
-	assert_eq!(response.status(), 200);
-	let body = json_body(response).await;
-	assert_eq!(body["answers"]["keep"]["noul"], 0.9);
-	assert_eq!(
-		f.provider.paths.lock().unwrap().last().map(String::as_str),
-		Some("/api/v1/systemone")
-	);
-	let logs = f.logs.0.lock().unwrap();
-	let audit: Value = serde_json::from_str(logs.last().unwrap()).unwrap();
-	assert_eq!(audit["operation"], "decision");
-	assert_eq!(
-		audit["usage"],
-		json!({"input_tokens":12,"output_tokens":3,"cost":0.000002})
-	);
-	assert!(!logs.last().unwrap().contains(CANARY));
-}
-
-#[tokio::test]
-async fn system_one_admits_decisions_and_answers_beyond_the_non_chat_bound_up_to_the_chat_bound() {
-	let f = Fixture::new().await;
-	// The Decision Gate sends whatever the provider's capacity admits.
-	let mut body = decision();
-	body["state"] = json!({"history":"x".repeat(REQUEST_LIMIT)});
-	let response = f
-		.request(&decision_claims(&f), "POST", "/api/v1/systemone", body)
-		.await;
-	assert_eq!(response.status(), 200);
-	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 1);
-	// The answer map of a provider-sized decision is relayed whole, beyond 1 MiB.
-	let mut body = decision();
-	body["state"] = json!({"large_answer":true});
-	let response = f
-		.request(&decision_claims(&f), "POST", "/api/v1/systemone", body)
-		.await;
-	assert_eq!(response.status(), 200);
-	let answered = json_body(response).await;
-	assert_eq!(answered["answers"]["keep"]["noul"], 0.9);
-	assert_eq!(answered["padding"].as_str().unwrap().len(), REQUEST_LIMIT);
-	let logs = f.logs.0.lock().unwrap().clone();
-	let audit: Value = serde_json::from_str(logs.last().unwrap()).unwrap();
-	assert_eq!(
-		(audit["operation"].clone(), audit["usage"]["cost"].clone()),
-		(json!("decision"), json!(0.000002))
-	);
-	let mut body = decision();
-	body["state"] = json!({"history":"x".repeat(CHAT_REQUEST_LIMIT)});
-	let response = f
-		.request(&decision_claims(&f), "POST", "/api/v1/systemone", body)
-		.await;
-	assert_eq!(response.status(), 403);
-	assert_eq!(
-		json_body(response).await["error"]["code"],
-		"capability_claim_violation"
-	);
-	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn system_one_requires_a_decision_token_and_an_exact_body() {
-	let f = Fixture::new().await;
-	// An inference token never reaches System One, and a decision token never reaches chat.
-	let response = f
-		.request(&f.claims(), "POST", "/api/v1/systemone", decision())
-		.await;
-	assert_eq!(response.status(), 403);
-	assert_eq!(
-		json_body(response).await["error"]["code"],
-		"capability_operation"
-	);
-	let mut chat_body = chat();
-	chat_body["model"] = json!("typesafe/jev-1.13");
-	let response = f
-		.request(
-			&decision_claims(&f),
-			"POST",
-			"/api/v1/chat/completions",
-			chat_body,
-		)
-		.await;
-	assert_eq!(response.status(), 403);
-	assert_eq!(
-		json_body(response).await["error"]["code"],
-		"capability_operation"
-	);
-	for (field, value) in [
-		// Zero data retention is mandatory and no other routing preference is signed.
-		("provider", Value::Null),
-		("provider", json!({"zdr":false})),
-		("provider", json!({"zdr":true,"allow_fallbacks":true})),
-		("provider", json!({"zdr":true,"only":["typesafe"]})),
-		// Observability fields reach OpenRouter's broadcast destinations.
-		("trace", json!({"trace_id":"t"})),
-		("user", json!("someone")),
-		("session_id", json!("session")),
-		("questions", json!({})),
-		("questions", json!([])),
-	] {
-		let mut body = decision();
-		if value.is_null() {
-			body.as_object_mut().unwrap().remove(field);
-		} else {
-			body[field] = value;
-		}
-		let response = f
-			.request(&decision_claims(&f), "POST", "/api/v1/systemone", body)
-			.await;
-		assert_eq!(response.status(), 403, "{field}");
-		assert_eq!(
-			json_body(response).await["error"]["code"],
-			"capability_claim_violation",
-			"{field}"
-		);
-	}
-	let mut body = decision();
-	body.as_object_mut().unwrap().remove("state");
-	let response = f
-		.request(&decision_claims(&f), "POST", "/api/v1/systemone", body)
-		.await;
-	assert_eq!(response.status(), 403);
-	// A capability authorizes one exact model; OpenRouter fallbacks and aliases are refused.
-	for (field, value) in [
-		("model", json!("~typesafe/jev-latest")),
-		("models", json!(["typesafe/jev-1.13"])),
-	] {
-		let mut body = decision();
-		body[field] = value;
-		let response = f
-			.request(&decision_claims(&f), "POST", "/api/v1/systemone", body)
-			.await;
-		assert_eq!(response.status(), 403, "{field}");
-		assert_eq!(
-			json_body(response).await["error"]["code"],
-			"capability_model"
-		);
-	}
-	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
-	assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -2292,7 +2069,7 @@ async fn strict_zdr_bodies_must_pin_routes_the_current_catalog_admits() {
 			.filter(|path| *path == "/api/v1/endpoints/zdr")
 			.count(),
 		1,
-		"one catalog read serves the Tenant for 30 s"
+		"one catalog read serves the Workspace for 30 s"
 	);
 	assert_eq!(
 		paths

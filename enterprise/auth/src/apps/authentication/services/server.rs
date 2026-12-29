@@ -4,12 +4,8 @@
 
 //! Composition of shared identity lifecycle, upstream GCIP and Reinhardt's issuer.
 use crate::{Error, Result, config::Config, store::Store};
-use aidash_application::{
-	accounts::Service as Accounts,
-	ports::{accounts::Scope, authorization::dashboard::AccountStatus as UpstreamStatus},
-};
 use aidash_domain::accounts::*;
-use aidash_gcp::gcip::{self, TokenVerifier};
+use aidash_gcp::gcip::{self, AccountStatus as UpstreamStatus, TokenVerifier};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{Duration, Utc};
@@ -30,6 +26,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 use uuid::Uuid;
+
+mod accounts;
 
 /// Browser sign-in stays within NIST SP 800-63B-4 AAL1: 30 days overall (#627).
 pub(crate) const BROWSER_SESSION_ABSOLUTE_SECONDS: i64 = 2_592_000;
@@ -67,7 +65,7 @@ pub(crate) struct Flow {
 	pub pending: String,
 	pub client_id: String,
 	pub csrf: String,
-	pub tenant: String,
+	pub pool: String,
 	pub started_at: chrono::DateTime<Utc>,
 	pub expires_at: chrono::DateTime<Utc>,
 	pub proof: Option<FreshProof>,
@@ -336,7 +334,7 @@ impl Authentication {
 					tx.observe_source(id, status.valid_since).await?;
 				}
 				tx.save_identity(&latest).await?;
-				Box::new(tx).commit().await?;
+				tx.commit().await?;
 			}
 		}
 		// A failed lookup has only the domain's remaining fifteen-minute grace;
@@ -398,12 +396,31 @@ impl Authentication {
 			return Ok((Validity::Denied(Denial::SessionInvalid), None, None));
 		};
 		self.refresh_identity(session.identity_id).await?;
-		let validity = Accounts::new(self.store.clone())
-			.check_session(id, Utc::now())
-			.await?;
+		// The refresh releases the lock for upstream I/O. Read the session and
+		// its source together again so a concurrent revocation takes effect.
 		let mut tx = self.store.scope().await?;
-		let source = tx.identity(session.identity_id).await?;
-		Ok((validity, Some(session), source))
+		let Some(mut current) = tx.session(id).await? else {
+			return Ok((Validity::Denied(Denial::SessionInvalid), None, None));
+		};
+		if current.identity_id != session.identity_id || current.account_id != session.account_id {
+			return Ok((Validity::Denied(Denial::ProvenanceMismatch), None, None));
+		}
+		let source = tx.identity(current.identity_id).await?;
+		let account = tx.account(current.account_id).await?;
+		let now = Utc::now();
+		let validity = match (&account, &source) {
+			(Some(account), Some(identity)) => {
+				interactive_validity(&current, account, identity, now)
+			}
+			(None, _) => Validity::Unavailable,
+			(_, None) => Validity::Denied(Denial::ProvenanceMismatch),
+		};
+		if validity == Validity::Active {
+			current.last_seen_at = now;
+			tx.save_session(&current).await?;
+			tx.commit().await?;
+		}
+		Ok((validity, Some(current), source))
 	}
 	pub async fn check_origin(
 		&self,
@@ -539,7 +556,7 @@ impl Authentication {
 		};
 		tx.save_session(&session).await?;
 		tx.mark_desktop(session.id).await?;
-		Box::new(tx).commit().await?;
+		tx.commit().await?;
 		Ok(session)
 	}
 
@@ -564,7 +581,7 @@ impl Authentication {
 		}
 		let session = browser_session(&account, &identity, client, auth_time, now);
 		tx.save_session(&session).await?;
-		Box::new(tx).commit().await?;
+		tx.commit().await?;
 		Ok(session)
 	}
 
@@ -594,7 +611,7 @@ impl Authentication {
 		}
 		let session = browser_session(&account, &identity, client, parent.issued_at, now);
 		tx.save_session(&session).await?;
-		Box::new(tx).commit().await?;
+		tx.commit().await?;
 		Ok(session)
 	}
 }
@@ -732,7 +749,7 @@ impl OAuthRateLimiter for SharedLimiter {
 		else {
 			return false;
 		};
-		Box::new(tx).commit().await.is_ok() && allowed
+		tx.commit().await.is_ok() && allowed
 	}
 }
 impl SharedOAuthRateLimiter for SharedLimiter {}

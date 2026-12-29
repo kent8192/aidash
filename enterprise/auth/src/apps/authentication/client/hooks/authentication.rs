@@ -58,7 +58,7 @@ pub enum Action {
 	Register,
 	Resend,
 	Code,
-	Tenant(String),
+	Pool(String),
 	Restart,
 	Choose(&'static str),
 	Link,
@@ -353,7 +353,7 @@ impl App {
 				};
 				self.complete(token, generation).await?;
 			}
-			Action::Tenant(tenant) => {
+			Action::Pool(pool) => {
 				self.clear_fields();
 				self.close().await?;
 				self.ensure_current(generation)?;
@@ -366,7 +366,7 @@ impl App {
 					.flow
 					.clone()
 					.ok_or_else(|| Error::message("Start this sign-in step again."))?;
-				auth_select_tenant(flow, context.csrf, tenant).await?;
+				auth_select_pool(flow, context.csrf, pool).await?;
 				self.ensure_current(generation)?;
 				self.reload();
 			}

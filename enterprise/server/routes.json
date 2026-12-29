@@ -11,47 +11,12 @@
   },
   {
     "method": "GET",
-    "path": "/api/billing/tiers",
-    "offerings": ["cloud"]
-  },
-  {
-    "method": "POST",
-    "path": "/api/billing/accounts",
-    "offerings": ["cloud"]
-  },
-  {
-    "method": "GET",
-    "path": "/api/billing/accounts",
-    "offerings": ["cloud"]
-  },
-  {
-    "method": "GET",
-    "path": "/api/billing/accounts/{account}/usage",
-    "offerings": ["cloud"]
-  },
-  {
-    "method": "POST",
-    "path": "/api/billing/accounts/{account}/tier",
-    "offerings": ["cloud"]
-  },
-  {
-    "method": "POST",
-    "path": "/api/billing/accounts/{account}/attachments",
-    "offerings": ["cloud"]
-  },
-  {
-    "method": "POST",
-    "path": "/api/tenants/{tenant}/billing/attachment",
-    "offerings": ["cloud"]
-  },
-  {
-    "method": "GET",
-    "path": "/api/usage",
+    "path": "/api/workspaces/{ws}/billing",
     "offerings": ["cloud", "dedicated"]
   },
   {
-    "method": "GET",
-    "path": "/api/usage.csv",
+    "method": "PATCH",
+    "path": "/api/workspaces/{ws}/billing",
     "offerings": ["cloud", "dedicated"]
   }
 ]

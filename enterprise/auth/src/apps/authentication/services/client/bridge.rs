@@ -46,7 +46,7 @@ async fn token(promise: Result<Promise, JsValue>) -> Result<String, Error> {
 impl Client {
 	pub async fn new(context: &LoginContext) -> Result<Self, Error> {
 		let config = serde_json::json!({"project_id":context.firebase.project_id,"api_key":context.firebase.api_key,
-			"auth_domain":context.firebase.auth_domain,"tenant_id":context.selected_tenant_id,"providers":context.providers,
+			"auth_domain":context.firebase.auth_domain,"pool_id":context.selected_pool_id,"providers":context.providers,
 			"password_sign_up":context.password_sign_up,"mfa_mandatory":context.mfa_mandatory});
 		let config = js_sys::JSON::parse(&config.to_string())?;
 		Ok(JsFuture::from(create(&config)?).await?.unchecked_into())

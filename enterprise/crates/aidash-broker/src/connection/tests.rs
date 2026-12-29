@@ -1,8 +1,9 @@
 use super::*;
+use crate::tests::{Authority, WORKSPACE, test_run};
 use aidash_capability::{
 	InMemorySigner, PublicKeys,
 	connection::mint_connection,
-	tenant_secret::{Destination, SealedSecretSource, SecretSubject},
+	workspace_secret::{Destination, SealedSecretSource, SecretSubject},
 };
 use axum::{
 	body::{Body, to_bytes},
@@ -16,7 +17,13 @@ use zeroize::Zeroizing;
 struct Store(Mutex<BTreeMap<(String, String), Vec<u8>>>);
 #[async_trait::async_trait]
 impl ConnectionStore for Store {
-	async fn access(&self, r: &str, v: &str) -> Result<Zeroizing<Vec<u8>>, KeyMaterialError> {
+	async fn access(
+		&self,
+		workspace_id: Uuid,
+		r: &str,
+		v: &str,
+	) -> Result<Zeroizing<Vec<u8>>, KeyMaterialError> {
+		assert_eq!(workspace_id, WORKSPACE);
 		self.0
 			.lock()
 			.unwrap()
@@ -25,7 +32,12 @@ impl ConnectionStore for Store {
 			.map(Zeroizing::new)
 			.ok_or(KeyMaterialError::Unavailable)
 	}
-	async fn latest(&self, r: &str) -> Result<(String, Zeroizing<Vec<u8>>), KeyMaterialError> {
+	async fn latest(
+		&self,
+		workspace_id: Uuid,
+		r: &str,
+	) -> Result<(String, Zeroizing<Vec<u8>>), KeyMaterialError> {
+		assert_eq!(workspace_id, WORKSPACE);
 		self.0
 			.lock()
 			.unwrap()
@@ -35,7 +47,13 @@ impl ConnectionStore for Store {
 			.map(|((_, v), p)| (v.clone(), Zeroizing::new(p.clone())))
 			.ok_or(KeyMaterialError::Unavailable)
 	}
-	async fn add_version(&self, r: &str, p: &[u8]) -> Result<String, KeyMaterialError> {
+	async fn add_version(
+		&self,
+		workspace_id: Uuid,
+		r: &str,
+		p: &[u8],
+	) -> Result<String, KeyMaterialError> {
+		assert_eq!(workspace_id, WORKSPACE);
 		let mut data = self.0.lock().unwrap();
 		let n = data.keys().filter(|(k, _)| k == r).count() + 1;
 		let v = n.to_string();
@@ -45,13 +63,18 @@ impl ConnectionStore for Store {
 }
 #[async_trait::async_trait]
 impl SealedSecretSource for Store {
-	async fn access(&self, _: &str, _: &str) -> Result<Zeroizing<Vec<u8>>, KeyMaterialError> {
+	async fn access(
+		&self,
+		_: Uuid,
+		_: &str,
+		_: &str,
+	) -> Result<Zeroizing<Vec<u8>>, KeyMaterialError> {
 		panic!("OAuth must not read pasted-secret source")
 	}
 }
 #[derive(Default)]
 struct Logs(Mutex<Vec<String>>);
-impl crate::tenant_secret::SecretCallSink for Logs {
+impl crate::workspace_secret::SecretCallSink for Logs {
 	fn record(&self, a: &SecretCallAudit) {
 		self.0
 			.lock()
@@ -60,7 +83,7 @@ impl crate::tenant_secret::SecretCallSink for Logs {
 	}
 }
 struct Fixture {
-	broker: Arc<TenantSecretBroker>,
+	broker: Arc<WorkspaceSecretBroker>,
 	store: Arc<Store>,
 	signer: InMemorySigner,
 	logs: Arc<Logs>,
@@ -74,19 +97,25 @@ impl Fixture {
 		keys.insert("key".into(), signer.public_key());
 		let store = Arc::new(Store::default());
 		let logs = Arc::new(Logs::default());
-		let config = crate::tenant_secret::TenantSecretConfig {
+		let config = crate::workspace_secret::WorkspaceSecretConfig {
 			byok_project_number: "123".into(),
-			secret_prefix: "aidash-dev-tsec-".into(),
-			audience: "dev-tsec".into(),
+			secret_prefix: "aidash-dev-wsec-".into(),
+			audience: "dev-wsec".into(),
 			issuers: BTreeMap::from([("key".into(), "server".into())]),
 			webhook_issuers: BTreeMap::from([("key".into(), "server".into())]),
 			requests_per_second: 100.,
 			burst: 100,
 			timeout: Duration::from_secs(10),
 		};
-		let mut broker = TenantSecretBroker::new(config, keys, store.clone(), logs.clone())
-			.unwrap()
-			.with_connections(ConnectionBroker::for_test(store.clone()));
+		let mut broker = WorkspaceSecretBroker::new(
+			config,
+			keys,
+			store.clone(),
+			logs.clone(),
+			Arc::new(Authority::default()),
+		)
+		.unwrap()
+		.with_connections(ConnectionBroker::for_test(store.clone()));
 		broker.test_origin(origin.into());
 		Self {
 			broker: Arc::new(broker),
@@ -107,13 +136,13 @@ impl Fixture {
 			.as_secs();
 		let c = ConnectionClaims {
 			iss: "server".into(),
-			aud: "dev-tsec".into(),
+			aud: "dev-wsec".into(),
 			iat: now,
 			exp: now + 60,
 			jti: Uuid::new_v4(),
 			kid: "key".into(),
-			tenant: "tenant".into(),
-			connection: self.connection,
+			workspace_id: WORKSPACE,
+			connection_id: self.connection,
 			operation,
 		};
 		let token = mint_connection(&c, &self.signer).await.unwrap();
@@ -134,7 +163,7 @@ impl Fixture {
 	fn sub(&self) -> SecretSubject {
 		SecretSubject::Operation {
 			operation: Uuid::new_v4(),
-			tenant: "tenant".into(),
+			workspace_id: WORKSPACE,
 		}
 	}
 	fn exchange(&self, issuer: &str) -> ConnectionOperation {
@@ -159,10 +188,7 @@ impl Fixture {
 				path_prefix: prefix.into(),
 			},
 			methods: vec!["POST".into()],
-			sub: SecretSubject::Run {
-				run: "run".into(),
-				call: Uuid::new_v4(),
-			},
+			sub: SecretSubject::Run(test_run()),
 			max_response_bytes: None,
 		}
 	}
@@ -383,8 +409,15 @@ async fn sealed_bindings_refuse_a_forged_exchange_or_forward_destination() {
 	}
 	assert!(server.all_calls().is_empty());
 }
+#[rstest::rstest]
+#[case::invalid_grant(400, 401, "connection_required")]
+#[case::unreadable_success(200, 502, "refresh_uncertain")]
 #[tokio::test]
-async fn invalid_grant_requires_reconnection_and_public_clients_read_no_client_secret() {
+async fn public_client_refresh_distinguishes_rejection_from_a_possible_rotation(
+	#[case] status: u16,
+	#[case] expected: u16,
+	#[case] code: &str,
+) {
 	let server = MockServiceWorker::new();
 	server.start().await;
 	metadata(&server).await;
@@ -413,7 +446,8 @@ async fn invalid_grant_requires_reconnection_and_public_clients_read_no_client_s
 			.body_contains("client_id=public")
 			.expect(1)
 			.respond(
-				MockResponse::json(serde_json::json!({"error":"invalid_grant"})).with_status(400),
+				MockResponse::json(serde_json::json!({"error":"invalid_grant"}))
+					.with_status(status),
 			),
 	);
 	let response = f
@@ -426,15 +460,9 @@ async fn invalid_grant_requires_reconnection_and_public_clients_read_no_client_s
 			"",
 		)
 		.await;
-	assert_eq!(response.status(), 401);
-	assert_eq!(
-		response.headers()["x-aidash-broker-error"],
-		"connection_required"
-	);
-	assert_eq!(
-		json(response).await,
-		serde_json::json!({"error":"connection_required"})
-	);
+	assert_eq!(response.status(), expected);
+	assert_eq!(response.headers()["x-aidash-broker-error"], code);
+	assert_eq!(json(response).await, serde_json::json!({"error":code}));
 	assert_eq!(f.store.0.lock().unwrap().len(), 1);
 }
 
@@ -593,7 +621,7 @@ async fn revocation_reports_upstream_failure(#[case] discovery_succeeds: bool) {
 }
 
 #[tokio::test]
-async fn configured_provider_refreshes_and_forwards_to_the_scratch_space_service() {
+async fn configured_provider_refreshes_and_forwards_for_the_run() {
 	let server = MockServiceWorker::new();
 	server.start().await;
 	let f = Fixture::new(&server.url());
@@ -659,18 +687,11 @@ async fn configured_provider_refreshes_and_forwards_to_the_scratch_space_service
 		.await;
 	assert_eq!(response.status(), StatusCode::OK);
 	let receipt = json(response).await;
-	let mut call = f.forward(
+	let call = f.forward(
 		receipt["version"].as_str().unwrap(),
 		"https://api.example.com",
 		"/2/",
 	);
-	if let ConnectionOperation::Forward { sub, .. } = &mut call {
-		*sub = SecretSubject::ScratchSpace {
-			tenant: "tenant".into(),
-			node: "node".into(),
-			space: Uuid::new_v4(),
-		};
-	}
 	server.handle(
 		rest::post("/2/items")
 			.header("authorization", "Bearer fresh")

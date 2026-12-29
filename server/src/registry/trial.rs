@@ -2,6 +2,7 @@
 //! A trial never mounts an Agent's saved Plugin data or enables the package.
 use super::*;
 use crate::models::{Plugins, WorkspaceConnections};
+use aidash_capability::workspace_secret::{Attach, SecretSubject};
 use aidash_domain::{
 	WorkspacePlugin,
 	agent_plugin::{
@@ -18,7 +19,10 @@ use aidash_integrations::{
 use aidash_runner_protocol::{EgressCredential, PodReceipt};
 use app::{
 	ports::tools::{PluginServer, SessionScope, StdioInvocation, StdioPluginHost},
-	workspace_secrets::{BearerSource, CallSecret, ConnectionRecord},
+	workspace_secrets::{
+		BearerSource, CallSecret, ConnectionRecord, Resolved, SecretCall, SecretRoute,
+		SecretRouteSource, endpoint_destination, forward_rest,
+	},
 };
 use async_trait::async_trait;
 use reinhardt::db::orm::Model;
@@ -147,7 +151,10 @@ impl Trial {
 					.filter(|row| {
 						row.state == "active"
 							&& row.revoked_at.is_none()
-							&& row.access_expires_at.is_none_or(|t| t > now)
+							&& (row.access_expires_at.is_none_or(|t| t > now)
+								|| self.store.connection_broker.is_some()
+									&& row.settings["oauth"] == true
+									&& row.settings["refresh"] == true)
 							&& row.allowed_destinations.contains(&target)
 							&& row.allowed_operations.iter().any(|op| op == "tools/list")
 					});
@@ -174,31 +181,67 @@ struct Credential {
 	config: RemoteServer,
 	connection: Uuid,
 	revision: i64,
+	oauth: Option<(String, i64)>,
 	invalid: AtomicBool,
 }
 
-#[async_trait]
-impl BearerSource for Credential {
-	fn workspace_id(&self) -> WorkspaceId {
-		self.trial.scope.workspace_id()
-	}
-
-	async fn bearer(&self) -> app::Result<SecretString> {
+impl Credential {
+	async fn resolve(&self) -> app::Result<Resolved> {
 		if self.invalid.load(Ordering::Acquire) {
 			return Err(denied().into());
 		}
-		let (trial, connection, revision, server, config) = (
+		let (trial, connection, revision, oauth, server, config) = (
 			self.trial.clone(),
 			self.connection,
 			self.revision,
+			self.oauth.clone(),
 			self.server.clone(),
 			self.config.clone(),
 		);
 		try_isolated_root(move |outside| {
 			Box::pin(async move {
 				let (_, destination, row) = trial.remote(outside, &server, &config).await?;
-				if row.id != connection || row.revision != revision {
+				let ws = trial.scope.workspace_id();
+				let managed = trial.store.connection_broker.is_some();
+				// A brokered OAuth refresh advances the pin on this same
+				// Connection. Every request rechecks the live destination.
+				let refreshed = oauth.is_some_and(|(resource, generation)| {
+					row.settings["oauth"] == true
+						&& row.secret_resource.as_ref() == Some(&resource)
+						&& row.refresh_generation > generation
+						&& row.revision > revision
+				});
+				if row.id != connection
+					|| !trial.bound(&row)
+					|| (row.revision != revision && !refreshed)
+				{
 					return Err(denied().into());
+				}
+				if managed {
+					let id = trial.scope.id();
+					let subject = match trial.actor {
+						Principal::Person(_) => SecretSubject::Workbench {
+							workspace_id: ws.get(),
+							call: id,
+						},
+						Principal::Run(auth) => crate::identity::run_subject(auth, id),
+					};
+					let call = SecretCall {
+						destination: endpoint_destination(config.url.as_str())?,
+						methods: vec!["GET".into(), "POST".into(), "DELETE".into()],
+						attach: Attach::Bearer,
+						subject,
+						max_response_bytes: None,
+					};
+					return crate::identity::forward(
+						&trial.store,
+						outside,
+						ws,
+						connection.into(),
+						call,
+					)
+					.await
+					.map(Resolved::Brokered);
 				}
 				let (host, value) = crate::identity::credential(
 					&trial.store,
@@ -211,11 +254,43 @@ impl BearerSource for Credential {
 				if host != destination {
 					return Err(denied().into());
 				}
-				Ok(value)
+				Ok(Resolved::Value(value))
 			})
 		})
 		.await
 		.map_err(|_| app::Error::Unavailable("Worker draining".into()))?
+	}
+}
+
+#[async_trait]
+impl BearerSource for Credential {
+	fn workspace_id(&self) -> WorkspaceId {
+		self.trial.scope.workspace_id()
+	}
+
+	async fn bearer(&self) -> app::Result<SecretString> {
+		match self.resolve().await? {
+			Resolved::Value(value) => Ok(value),
+			Resolved::Brokered(_) => Err(denied().into()),
+		}
+	}
+
+	async fn invalidate(&self) {
+		self.invalid.store(true, Ordering::Release);
+	}
+}
+
+#[async_trait]
+impl SecretRouteSource for Credential {
+	fn workspace_id(&self) -> WorkspaceId {
+		self.trial.scope.workspace_id()
+	}
+
+	async fn route(&self) -> app::Result<SecretRoute> {
+		match self.resolve().await? {
+			Resolved::Brokered(route) => Ok(route),
+			Resolved::Value(_) => Err(denied().into()),
+		}
 	}
 
 	async fn invalidate(&self) {
@@ -327,20 +402,33 @@ impl TrialEnvironment for Environment {
 		}
 		let resource = aidash_domain::oauth_connections::canonical_resource(config.url.as_str())
 			.map_err(|_| denied())?;
-		Ok(Some(CallSecret::Connection {
-			record: ConnectionRecord {
-				id: row.id,
-				resource,
-				host,
-			},
-			source: Arc::new(Credential {
-				trial,
-				server: server.clone(),
-				config: config.clone(),
-				connection: row.id,
-				revision: row.revision,
-				invalid: AtomicBool::new(false),
-			}),
+		let record = ConnectionRecord {
+			id: row.id,
+			resource,
+			host,
+		};
+		let source = Arc::new(Credential {
+			oauth: row
+				.secret_resource
+				.filter(|_| {
+					trial.store.connection_broker.is_some() && row.settings["oauth"] == true
+				})
+				.map(|resource| (resource, row.refresh_generation)),
+			trial,
+			server: server.clone(),
+			config: config.clone(),
+			connection: row.id,
+			revision: row.revision,
+			invalid: AtomicBool::new(false),
+		});
+		Ok(Some(if source.trial.store.connection_broker.is_some() {
+			CallSecret::BrokeredConnection {
+				record,
+				source,
+				rest: forward_rest(config.url.as_str())?,
+			}
+		} else {
+			CallSecret::Connection { record, source }
 		}))
 	}
 
@@ -363,13 +451,15 @@ impl TrialEnvironment for Environment {
 			return Err(denied().into());
 		}
 		match auth {
-			Some(CallSecret::Connection { record, .. })
-				if trial.bound(&row)
-					&& record.id == row.id
-					&& record.host == host
-					&& aidash_domain::oauth_connections::canonical_resource(
-						config.url.as_str(),
-					)
+			Some(
+				CallSecret::Connection { record, .. }
+				| CallSecret::BrokeredConnection { record, .. },
+			) if trial.bound(&row)
+				&& matches!(auth, Some(CallSecret::BrokeredConnection { .. }))
+					== trial.store.connection_broker.is_some()
+				&& record.id == row.id
+				&& record.host == host
+				&& aidash_domain::oauth_connections::canonical_resource(config.url.as_str())
 					.is_ok_and(|url| url == record.resource) => {}
 			None if !trial.bound(&row) => {}
 			_ => return Err(denied().into()),

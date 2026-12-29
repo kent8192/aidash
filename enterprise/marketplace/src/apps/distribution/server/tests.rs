@@ -509,13 +509,17 @@ async fn standalone_distribution_enforces_ownership_and_persists_recall() {
 	);
 
 	// A paid browser claim cannot manufacture an Entitlement. Only the trusted
-	// Billing service can grant one, scoped to the full Deployment/Tenant pair.
+	// Billing service can grant one, scoped to the full Deployment/Workspace pair.
 	let paid:Value=post("/api/marketplace/plugins",value!({"publisher_id":publisher,"slug":format!("paid-{}",Uuid::new_v4().simple()),"name":"Paid","description":"Paid fixture","price_cents":100,"currency":"USD","declared_permissions":[],"license":"Commercial","origin":"https://example.com/paid"})).send().await.unwrap().json().await.unwrap();
 	let paid = paid["plugin"]["id"].as_str().unwrap();
+	let skill = "---\nname: compose\ndescription: Compose text\n---\nWrite a summary.\n";
 	assert_eq!(
 		post(
 			&format!("/api/marketplace/plugins/{paid}/versions"),
-			value!({"version":"1.0.0","files":{"plugin.json":STANDARD.encode(manifest)}})
+			value!({"version":"1.0.0","files":{
+				"plugin.json": STANDARD.encode(manifest),
+				"skills/compose/SKILL.md": STANDARD.encode(skill)
+			}})
 		)
 		.send()
 		.await
@@ -534,7 +538,14 @@ async fn standalone_distribution_enforces_ownership_and_persists_recall() {
 		.status(),
 		403
 	);
-	let billing = value!({"event_id":format!("event-{}",Uuid::new_v4()),"plugin_id":paid,"owner":{"kind":"tenant","id":{"deployment_id":"deployment-a","tenant_id":"same-name"}},"expires_at":null,"revoked":false});
+	let workspace = Uuid::new_v4();
+	let billing = value!({
+		"event_id": format!("event-{}", Uuid::new_v4()),
+		"plugin_id": paid,
+		"owner": {"kind":"workspace","id":{"deployment_id":"deployment-a","workspace_id":workspace}},
+		"expires_at": null,
+		"revoked": false
+	});
 	assert_eq!(
 		client
 			.post(format!("{endpoint}/internal/billing/events"))
@@ -621,12 +632,23 @@ async fn standalone_distribution_enforces_ownership_and_persists_recall() {
 			.status(),
 		409
 	);
-	let mut connections = Vec::new();
-	for deployment in ["deployment-a", "deployment-b"] {
+	let granted = Some(workspace);
+	let other = Some(Uuid::new_v4());
+	let stranger = Uuid::new_v4();
+	for (deployment, bound, requested, account_id, package, expected) in [
+		("deployment-a", granted, granted, account, paid, 200),
+		("deployment-b", granted, granted, account, paid, 403),
+		("deployment-a", other, other, account, paid, 403),
+		("deployment-a", other, granted, account, paid, 403),
+		("deployment-a", granted, granted, stranger, paid, 403),
+		("deployment-a", None, granted, account, paid, 403),
+		("deployment-a", None, None, account, plugin, 200),
+		("deployment-a", granted, None, account, plugin, 403),
+	] {
 		let enrollment: Value = client
 			.post(format!("{endpoint}/internal/enrollments"))
 			.bearer_auth("test-enrollment-secret-32-characters-long")
-			.json(&value!({"deployment_id":deployment,"tenant_id":"same-name"}))
+			.json(&value!({"deployment_id":deployment,"workspace_id":bound}))
 			.send()
 			.await
 			.unwrap()
@@ -643,38 +665,57 @@ async fn standalone_distribution_enforces_ownership_and_persists_recall() {
 		.json()
 		.await
 		.unwrap();
-		connections.push(connection);
-	}
-	for (index, connection) in connections.iter().enumerate() {
-		let request = value!({"connection_id":connection["connection"]["id"],"owner_account_id":account,"owner_tenant_id":"same-name","plugin_id":paid,"version":"1.0.0"});
+		assert_eq!(connection["connection"]["workspace_id"], value!(bound));
+		let mut request = value!({
+			"connection_id": connection["connection"]["id"],
+			"owner_account_id": account_id,
+			"plugin_id": package,
+			"version":"1.0.0"
+		});
+		if let Some(id) = requested {
+			request["owner_workspace_id"] = value!(id);
+		}
+		let response = client
+			.post(format!("{endpoint}/api/marketplace/downloads"))
+			.bearer_auth(connection["credential"].as_str().unwrap())
+			.json(&request)
+			.send()
+			.await
+			.unwrap();
 		assert_eq!(
-			client
-				.post(format!("{endpoint}/api/marketplace/downloads"))
-				.bearer_auth(connection["credential"].as_str().unwrap())
-				.json(&request)
-				.send()
-				.await
-				.unwrap()
-				.status(),
-			if index == 0 { 200 } else { 403 },
-			"a same-named Tenant on another Deployment has no grant"
+			response.status(),
+			expected,
+			"{deployment} {bound:?} {request}"
+		);
+		if response.status().is_success() {
+			let artifact: Artifact = response.json().await.unwrap();
+			assert_eq!(artifact.plugin_id.to_string(), package);
+			artifact.validate().unwrap();
+			if package == paid {
+				assert_eq!(
+					artifact.files["skills/compose/SKILL.md"],
+					STANDARD.encode(skill)
+				);
+			}
+		}
+	}
+	for publication in [
+		value!({"version":"2.0.0","files":{"../plugin.json":STANDARD.encode(manifest)}}),
+		value!({"version":"2.0.0","files":{"index.html":STANDARD.encode("<html/>")}}),
+		value!({"version":"2.0.0","files":{"plugin.json":STANDARD.encode(manifest)},"verified":true}),
+	] {
+		assert_eq!(
+			post(
+				&format!("/api/marketplace/plugins/{plugin}/versions"),
+				publication
+			)
+			.send()
+			.await
+			.unwrap()
+			.status(),
+			400
 		);
 	}
-	let connection = &connections[0];
-	assert_eq!(client.post(format!("{endpoint}/api/marketplace/downloads")).bearer_auth(connection["credential"].as_str().unwrap()).json(&value!({"connection_id":connection["connection"]["id"],"owner_account_id":Uuid::new_v4(),"owner_tenant_id":"same-name","plugin_id":paid,"version":"1.0.0"})).send().await.unwrap().status(),403);
-	// A malformed tree is rejected at the publication boundary, not installed.
-	assert_eq!(
-		post(
-			&format!("/api/marketplace/plugins/{plugin}/versions"),
-			value!({"version":"2.0.0","files":{"../plugin.json":STANDARD.encode(manifest)}})
-		)
-		.send()
-		.await
-		.unwrap()
-		.status(),
-		400
-	);
-
 	// The immutable envelope may supply an optional manifest version, but an
 	// explicitly declared manifest version must never disagree with it.
 	let mismatched=br#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"http-plugin","version":"9.0.0"}"#;

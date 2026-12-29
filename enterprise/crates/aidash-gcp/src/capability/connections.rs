@@ -2,20 +2,21 @@
 //! scoped Secret Manager reader/version writer. Neither can reach Key Material.
 use super::secret_issuer::SecretIssuerConfiguration;
 use super::{
-	AccessTokenSource, KmsTokenSigner, MetadataTokenSource, SecretManagerTenantSecretSource,
+	AccessTokenSource, KmsTokenSigner, MetadataTokenSource, SecretManagerWorkspaceSecretSource,
 	bounded_json,
 };
 use aidash_application::{
 	Error, Result,
-	connection_calls::{ConnectionCalls, ExchangeGrant, Receipt},
+	oauth_connections::{ConnectionCalls, ExchangeGrant, Receipt},
 	plan_connections::RefreshFailure,
-	tenant_secrets::{SecretCall, SecretRoute},
+	workspace_secrets::{SecretCall, SecretRoute},
 };
 use aidash_capability::{
 	KeyMaterialError, SignError, TOKEN_TTL_SECS, TokenSigner,
 	connection::{ConnectionClaims, ConnectionOperation, ConnectionStore, mint_connection, sealed},
-	tenant_secret::{SealedSecretSource, SecretSubject},
+	workspace_secret::{SealedSecretSource, SecretSubject},
 };
+use aidash_domain::{WorkspaceId, ids::ConnectionId};
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use secrecy::{ExposeSecret, SecretString};
@@ -28,21 +29,22 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub struct SecretManagerConnectionStore {
-	source: SecretManagerTenantSecretSource,
+	source: SecretManagerWorkspaceSecretSource,
 }
 impl SecretManagerConnectionStore {
-	/// Derive the OAuth prefix from the same validated environment as -tsec-.
+	/// Derive the OAuth prefix from the same validated environment as -wsec-.
 	pub fn new(
 		project: &str,
-		tenant_prefix: &str,
+		workspace_prefix: &str,
 		tokens: Arc<dyn AccessTokenSource>,
 	) -> std::result::Result<Self, SignError> {
-		let mut source = SecretManagerTenantSecretSource::new(project, tenant_prefix, tokens)?;
+		let mut source =
+			SecretManagerWorkspaceSecretSource::new(project, workspace_prefix, tokens)?;
 		source.resource_prefix = format!(
 			"{}oauth-",
 			source
 				.resource_prefix
-				.strip_suffix("tsec-")
+				.strip_suffix("wsec-")
 				.ok_or(SignError)?
 		);
 		Ok(Self { source })
@@ -52,19 +54,24 @@ impl SecretManagerConnectionStore {
 impl ConnectionStore for SecretManagerConnectionStore {
 	async fn access(
 		&self,
+		workspace_id: Uuid,
 		resource: &str,
 		version: &str,
 	) -> std::result::Result<Zeroizing<Vec<u8>>, KeyMaterialError> {
-		self.source.access(resource, version).await
+		self.source.access(workspace_id, resource, version).await
 	}
 	async fn latest(
 		&self,
+		workspace_id: Uuid,
 		resource: &str,
 	) -> std::result::Result<(String, Zeroizing<Vec<u8>>), KeyMaterialError> {
-		self.source.access_version(resource, "latest", true).await
+		self.source
+			.access_version(workspace_id, resource, "latest", true)
+			.await
 	}
 	async fn add_version(
 		&self,
+		workspace_id: Uuid,
 		resource: &str,
 		payload: &[u8],
 	) -> std::result::Result<String, KeyMaterialError> {
@@ -78,6 +85,8 @@ impl ConnectionStore for SecretManagerConnectionStore {
 			) {
 			return Err(KeyMaterialError::Unavailable);
 		}
+		let resource = crate::secret_manager::scoped_resource(workspace_id, resource)
+			.ok_or(KeyMaterialError::Unavailable)?;
 		let token = self
 			.source
 			.tokens
@@ -135,11 +144,11 @@ impl ConnectionCallsAdapter {
 		if configuration.kid != signer.kid() {
 			return Err(Error::Invalid("OAuth broker signing key mismatch".into()));
 		}
-		let mut base = super::secret_calls::forward_base(endpoint)?;
-		base.set_path("/");
+		let base = super::secret_calls::broker_base(endpoint)?;
 		let client = reqwest::Client::builder()
 			.no_proxy()
 			.redirect(reqwest::redirect::Policy::none())
+			.retry(reqwest::retry::never())
 			.timeout(Duration::from_secs(30))
 			.build()
 			.map_err(|_| unavailable())?;
@@ -152,8 +161,8 @@ impl ConnectionCallsAdapter {
 	}
 	async fn token(
 		&self,
-		tenant: &str,
-		connection: Uuid,
+		workspace_id: WorkspaceId,
+		connection: ConnectionId,
 		operation: ConnectionOperation,
 	) -> Result<SecretString> {
 		let now = SystemTime::now()
@@ -167,8 +176,8 @@ impl ConnectionCallsAdapter {
 			exp: now + TOKEN_TTL_SECS,
 			jti: Uuid::new_v4(),
 			kid: self.configuration.kid.clone(),
-			tenant: tenant.into(),
-			connection,
+			workspace_id: workspace_id.get(),
+			connection_id: connection.get(),
 			operation,
 		};
 		c.validate()
@@ -180,23 +189,35 @@ impl ConnectionCallsAdapter {
 	async fn post(
 		&self,
 		path: &str,
-		tenant: &str,
-		connection: Uuid,
+		workspace_id: WorkspaceId,
+		connection: ConnectionId,
 		operation: ConnectionOperation,
 		body: Option<serde_json::Value>,
-	) -> Result<Option<Receipt>> {
-		let token = self.token(tenant, connection, operation).await?;
+	) -> std::result::Result<Option<Receipt>, RefreshFailure> {
+		use RefreshFailure::{Ambiguous, Terminal, Unavailable};
+		let token = self
+			.token(workspace_id, connection, operation)
+			.await
+			.map_err(Unavailable)?;
 		let mut request = self
 			.client
-			.post(self.base.join(path).map_err(|_| unavailable())?)
+			.post(
+				self.base
+					.join(path)
+					.map_err(|_| Unavailable(unavailable()))?,
+			)
 			.header("x-aidash-secret-call", token.expose_secret());
 		if let Some(body) = body {
 			request = request.json(&body)
 		}
-		let response = request
-			.send()
-			.await
-			.map_err(|_| Error::BrokerUnavailable { correlation: None })?;
+		let response = request.send().await.map_err(|e| {
+			let failure = Error::BrokerUnavailable { correlation: None };
+			if e.is_connect() || e.is_builder() {
+				Unavailable(failure)
+			} else {
+				Ambiguous(failure)
+			}
+		})?;
 		let correlation = response
 			.headers()
 			.get("x-aidash-correlation")
@@ -213,16 +234,19 @@ impl ConnectionCallsAdapter {
 				"OAuth broker refused an operation"
 			);
 			return Err(match code {
-				"connection_required" | "secret_unavailable" | "secret_destination_refused" => {
-					Error::Invalid(code.into())
+				"connection_required" => Terminal,
+				"secret_unavailable" | "secret_destination_refused" => {
+					Unavailable(Error::Invalid(code.into()))
 				}
-				"broker_rejected" => Error::BrokerRejected { correlation },
-				"upstream_unreachable" | "rate_limited" => unavailable(),
-				_ => Error::BrokerUnavailable { correlation },
+				"broker_rejected" => Unavailable(Error::BrokerRejected { correlation }),
+				"broker_unavailable" => Unavailable(Error::BrokerUnavailable { correlation }),
+				"upstream_unreachable" | "rate_limited" => Unavailable(unavailable()),
+				// A lost or unrecognized reply cannot rule out an already rotated grant.
+				_ => Ambiguous(Error::BrokerUnavailable { correlation }),
 			});
 		}
 		if !response.status().is_success() {
-			return Err(Error::BrokerUnavailable { correlation });
+			return Err(Ambiguous(Error::BrokerUnavailable { correlation }));
 		}
 
 		if response.status() == reqwest::StatusCode::NO_CONTENT {
@@ -230,13 +254,20 @@ impl ConnectionCallsAdapter {
 		}
 		let receipt: Receipt = bounded_json(response, 65536)
 			.await
-			.map_err(|_| unavailable())?;
+			.map_err(|_| Ambiguous(unavailable()))?;
 		if !aidash_capability::connection::version_valid(&receipt.version) {
-			return Err(unavailable());
+			return Err(Ambiguous(unavailable()));
 		}
 		Ok(Some(receipt))
 	}
 }
+fn call_error(failure: RefreshFailure) -> Error {
+	match failure {
+		RefreshFailure::Terminal => Error::Invalid("connection_required".into()),
+		RefreshFailure::Unavailable(error) | RefreshFailure::Ambiguous(error) => error,
+	}
+}
+
 fn unavailable() -> Error {
 	Error::upstream(
 		aidash_application::upstream::Service::Broker,
@@ -244,25 +275,25 @@ fn unavailable() -> Error {
 		"connection_unavailable",
 	)
 }
-fn subject(tenant: &str) -> SecretSubject {
+fn subject(workspace_id: WorkspaceId) -> SecretSubject {
 	SecretSubject::Operation {
 		operation: Uuid::new_v4(),
-		tenant: tenant.into(),
+		workspace_id: workspace_id.get(),
 	}
 }
 #[async_trait]
 impl ConnectionCalls for ConnectionCallsAdapter {
 	async fn exchange(
 		&self,
-		tenant: &str,
-		connection: Uuid,
+		workspace_id: WorkspaceId,
+		connection: ConnectionId,
 		grant: ExchangeGrant,
 		code: &str,
 		verifier: &SecretString,
 	) -> Result<Receipt> {
 		self.post(
 			"v1/connections/exchange",
-			tenant,
+			workspace_id,
 			connection,
 			ConnectionOperation::Exchange {
 				configured: grant.configured,
@@ -271,45 +302,42 @@ impl ConnectionCalls for ConnectionCallsAdapter {
 				client_id: grant.client_id,
 				client: grant.client,
 				redirect_uri: grant.redirect_uri,
-				sub: subject(tenant),
+				sub: subject(workspace_id),
 			},
 			Some(serde_json::json!({"code":code,"verifier":verifier.expose_secret()})),
 		)
-		.await?
+		.await
+		.map_err(call_error)?
 		.ok_or_else(unavailable)
 	}
 	async fn refresh(
 		&self,
-		tenant: &str,
-		connection: Uuid,
+		workspace_id: WorkspaceId,
+		connection: ConnectionId,
 		version: &str,
 	) -> std::result::Result<Receipt, RefreshFailure> {
-		match self
-			.post(
-				"v1/connections/refresh",
-				tenant,
-				connection,
-				ConnectionOperation::Refresh {
-					version: version.into(),
-					sub: subject(tenant),
-				},
-				None,
-			)
-			.await
-		{
-			Ok(Some(r)) => Ok(r),
-			Err(Error::Invalid(c)) if c == "connection_required" => Err(RefreshFailure::Terminal),
-			// A broker write followed by a lost reply is recovered via latest.previous.
-			// An uncertain AS response leaves V; a rotated AS token will reject
-			// the next attempt with invalid_grant, requiring reconnection.
-			Err(e) => Err(RefreshFailure::Unavailable(e)),
-			Ok(None) => Err(RefreshFailure::Unavailable(unavailable())),
-		}
+		self.post(
+			"v1/connections/refresh",
+			workspace_id,
+			connection,
+			ConnectionOperation::Refresh {
+				version: version.into(),
+				sub: subject(workspace_id),
+			},
+			None,
+		)
+		.await?
+		.ok_or_else(|| RefreshFailure::Ambiguous(unavailable()))
 	}
-	async fn revoke(&self, tenant: &str, connection: Uuid, version: &str) -> Result<()> {
+	async fn revoke(
+		&self,
+		workspace_id: WorkspaceId,
+		connection: ConnectionId,
+		version: &str,
+	) -> Result<()> {
 		self.post(
 			"v1/connections/revoke",
-			tenant,
+			workspace_id,
 			connection,
 			ConnectionOperation::Revoke {
 				version: version.into(),
@@ -317,18 +345,19 @@ impl ConnectionCalls for ConnectionCallsAdapter {
 			None,
 		)
 		.await
+		.map_err(call_error)
 		.map(|_| ())
 	}
 	async fn route(
 		&self,
-		tenant: &str,
-		connection: Uuid,
+		workspace_id: WorkspaceId,
+		connection: ConnectionId,
 		version: &str,
 		call: SecretCall,
 	) -> Result<SecretRoute> {
 		let token = self
 			.token(
-				tenant,
+				workspace_id,
 				connection,
 				ConnectionOperation::Forward {
 					version: version.into(),
@@ -340,6 +369,7 @@ impl ConnectionCalls for ConnectionCallsAdapter {
 			)
 			.await?;
 		Ok(SecretRoute {
+			workspace_id,
 			base: self.base.join("v1/forward").map_err(|_| unavailable())?,
 			token,
 		})

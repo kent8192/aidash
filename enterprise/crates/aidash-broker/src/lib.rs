@@ -15,7 +15,6 @@ use axum::{
 	http::{StatusCode, header},
 	response::{IntoResponse, Response},
 };
-use futures_util::StreamExt;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use std::{
@@ -26,9 +25,12 @@ use std::{
 
 use tokio::time::Instant;
 
+mod authority;
 pub mod connection;
 mod policy;
-pub mod tenant_secret;
+pub mod workspace_secret;
+use authority::Lease;
+pub use authority::RunAuthority;
 mod upstream;
 mod webhook;
 
@@ -38,13 +40,7 @@ const REQUEST_LIMIT: usize = 1024 * 1024;
 // The application's 8 MiB raw-media allowance expands to about 11 MiB in base64.
 // Leave bounded room for JSON framing and the approved text context as well.
 const CHAT_REQUEST_LIMIT: usize = 16 * 1024 * 1024;
-// A System One exchange carries the fitted history and one answer per question.
-// Only the provider's capacity bounds either, so both directions share the chat
-// request ceiling (ADR 0041).
-const DECISION_LIMIT: usize = CHAT_REQUEST_LIMIT;
 const ERROR_LIMIT: usize = 16 * 1024;
-const MODEL_ACCESS_CATALOG_LIMIT: usize = 8 * 1024 * 1024;
-const MODEL_ACCESS_CATALOG_PATH: &str = "v1/models/user";
 const CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
@@ -58,6 +54,7 @@ pub struct Config {
 	pub burst: u32,
 	pub inference_deadline: Duration,
 }
+type CredentialVersion = (uuid::Uuid, uuid::Uuid, String);
 struct Cached {
 	key: SecretString,
 	since: Instant,
@@ -66,7 +63,7 @@ struct Bucket {
 	tokens: f64,
 	since: Instant,
 }
-/// One shared per-key token bucket for the Key Material and Tenant Secret
+/// One shared per-key token bucket for the Key Material and Workspace Secret
 /// roles. Bookkeeping is bounded without keeping per-token state.
 fn take_token<K: Eq + std::hash::Hash>(
 	buckets: &Mutex<HashMap<K, Bucket>>,
@@ -98,7 +95,7 @@ fn take_token<K: Eq + std::hash::Hash>(
 pub struct Audit {
 	pub jti: uuid::Uuid,
 	pub subject: aidash_capability::TokenSubject,
-	pub tenant: String,
+	pub workspace_id: uuid::Uuid,
 	pub credential: uuid::Uuid,
 	pub version: String,
 	pub provider: String,
@@ -126,29 +123,30 @@ impl AuditSink for CloudLogging {
 			.as_ref()
 			.and_then(|usage| usage.get("cost"))
 			.and_then(Value::as_f64);
-		// System One reports `input_tokens`, `output_tokens` and `cost` instead.
-		tracing::info!(jti = %a.jti, subject = ?a.subject, tenant = %a.tenant, credential = %a.credential, version = %a.version, provider = %a.provider, model = %a.model, operation = ?a.operation, status = a.status, latency_ms = a.latency_ms as u64, prompt_tokens = count("prompt_tokens"), completion_tokens = count("completion_tokens"), total_tokens = count("total_tokens"), input_tokens = count("input_tokens"), output_tokens = count("output_tokens"), cost, "provider_call");
+		// Responses reports `input_tokens`, `output_tokens` and `cost` instead.
+		tracing::info!(jti = %a.jti, subject = ?a.subject, workspace_id = %a.workspace_id, credential = %a.credential, version = %a.version, provider = %a.provider, model = %a.model, operation = ?a.operation, status = a.status, latency_ms = a.latency_ms as u64, prompt_tokens = count("prompt_tokens"), completion_tokens = count("completion_tokens"), total_tokens = count("total_tokens"), input_tokens = count("input_tokens"), output_tokens = count("output_tokens"), cost, "provider_call");
 	}
 }
-impl crate::tenant_secret::SecretCallSink for CloudLogging {
-	fn record(&self, a: &crate::tenant_secret::SecretCallAudit) {
-		// One structured stdout line per forwarded Tenant Secret call. It names
+impl crate::workspace_secret::SecretCallSink for CloudLogging {
+	fn record(&self, a: &crate::workspace_secret::SecretCallAudit) {
+		// One structured stdout line per forwarded Workspace Secret call. It names
 		// no value, header value or body.
-		tracing::info!(tenant = %a.tenant, secret = %a.secret, version = %a.version, host = %a.host, path_sha256 = %a.path_sha256, method = %a.method, status = a.status, bytes_in = a.bytes_in, bytes_out = a.bytes_out, jti = %a.jti, subject = %a.subject, duration_ms = a.duration_ms as u64, "secret_call");
+		tracing::info!(workspace_id = %a.workspace_id, secret_id = %a.secret_id, version = %a.version, host = %a.host, path_sha256 = %a.path_sha256, method = %a.method, status = a.status, bytes_in = a.bytes_in, bytes_out = a.bytes_out, jti = %a.jti, subject = %a.subject, duration_ms = a.duration_ms as u64, "secret_call");
 	}
 }
-/// OpenRouter's ZDR catalog per (API root, Tenant), with when it was read.
-type ZdrCatalogs = HashMap<(String, String), (Instant, Arc<Vec<Value>>)>;
+/// OpenRouter's ZDR catalog per (API root, Workspace), with when it was read.
+type ZdrCatalogs = HashMap<(String, uuid::Uuid), (Instant, Arc<Vec<Value>>)>;
 pub struct Broker {
 	config: Config,
 	keys: PublicKeys,
 	source: Arc<dyn KeyMaterialSource>,
 	audit: Arc<dyn AuditSink>,
+	authority: Arc<dyn RunAuthority>,
 	client: reqwest::Client,
-	cache: Arc<Mutex<HashMap<(String, String), Cached>>>,
-	buckets: Mutex<HashMap<uuid::Uuid, Bucket>>,
+	cache: Arc<Mutex<HashMap<CredentialVersion, Cached>>>,
+	buckets: Mutex<HashMap<(uuid::Uuid, uuid::Uuid), Bucket>>,
 	catalog: HashMap<String, String>,
-	/// OpenRouter's ZDR catalog per (API root, Tenant), read at most every 30 s.
+	/// OpenRouter's ZDR catalog per (API root, Workspace), read at most every 30 s.
 	zdr_catalogs: Mutex<ZdrCatalogs>,
 }
 impl Broker {
@@ -157,6 +155,7 @@ impl Broker {
 		keys: PublicKeys,
 		source: Arc<dyn KeyMaterialSource>,
 		audit: Arc<dyn AuditSink>,
+		authority: Arc<dyn RunAuthority>,
 	) -> Result<Self, &'static str> {
 		if config.requests_per_second <= 0.0
 			|| config.issuer.is_empty()
@@ -191,6 +190,7 @@ impl Broker {
 			keys,
 			source,
 			audit,
+			authority,
 			client,
 			cache: Arc::default(),
 			buckets: Mutex::default(),
@@ -207,16 +207,17 @@ impl Broker {
 		Router::new().fallback(relay).with_state(self)
 	}
 	/// The `data` array of OpenRouter's `/endpoints/zdr`, read with the
-	/// Tenant's own key. `None` when it cannot be read; the call is refused.
+	/// Workspace's own key. `None` when it cannot be read; the call is refused.
 	async fn zdr_catalog(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		root: &str,
-		tenant: &str,
+		workspace_id: uuid::Uuid,
 		key: &SecretString,
 		deadline: Instant,
+		lease: Option<Lease>,
 	) -> Option<Arc<Vec<Value>>> {
-		let cache_key = (root.to_owned(), tenant.to_owned());
+		let cache_key = (root.to_owned(), workspace_id);
 		if let Some((at, catalog)) = self
 			.zdr_catalogs
 			.lock()
@@ -226,25 +227,18 @@ impl Broker {
 		{
 			return Some(catalog.clone());
 		}
+		let call = self
+			.client
+			.get(format!("{root}/v1/endpoints/zdr"))
+			.bearer_auth(key.expose_secret());
+		let mut upstream = Upstream::send(outside, call, deadline, lease).await?.ok()?;
+		if !upstream.status.is_success() {
+			return None;
+		}
 		let body = outside
 			.exclusive(async || {
-				let response = tokio::time::timeout_at(
-					deadline,
-					self.client
-						.get(format!("{root}/v1/endpoints/zdr"))
-						.bearer_auth(key.expose_secret())
-						.send(),
-				)
-				.await
-				.ok()?
-				.ok()?;
-				if !response.status().is_success() {
-					return None;
-				}
 				let mut body = Vec::new();
-				let mut stream = response.bytes_stream();
-				while let Ok(Some(chunk)) = tokio::time::timeout_at(deadline, stream.next()).await {
-					let chunk = chunk.ok()?;
+				while let Some(chunk) = upstream.chunk().await.ok()? {
 					if body.len().saturating_add(chunk.len()) > ZDR_CATALOG_LIMIT {
 						return None;
 					}
@@ -266,10 +260,10 @@ impl Broker {
 		catalogs.insert(cache_key, (Instant::now(), catalog.clone()));
 		Some(catalog)
 	}
-	fn rate_limit(&self, credential: uuid::Uuid) -> bool {
+	fn rate_limit(&self, claims: &Claims) -> bool {
 		take_token(
 			&self.buckets,
-			credential,
+			(claims.workspace_id, claims.credential),
 			self.config.requests_per_second,
 			self.config.burst,
 		)
@@ -279,7 +273,11 @@ impl Broker {
 			"projects/{}/secrets/{}{}",
 			self.config.byok_project_number, self.config.secret_prefix, claims.credential
 		);
-		let identity = (secret.clone(), claims.version.clone());
+		let identity = (
+			claims.workspace_id,
+			claims.credential,
+			claims.version.clone(),
+		);
 		{
 			let mut cache = self.cache.lock().unwrap();
 			cache.retain(|_, c| c.since.elapsed() < CACHE_TTL);
@@ -287,7 +285,10 @@ impl Broker {
 				return Ok(c.key.clone());
 			}
 		}
-		let key = self.source.access(&secret, &claims.version).await?;
+		let key = self
+			.source
+			.access(claims.workspace_id, &secret, &claims.version)
+			.await?;
 		let mut cache = self.cache.lock().unwrap();
 		if cache.len() < 10000 {
 			let since = Instant::now();
@@ -345,13 +346,6 @@ fn route(request: &Request, claims: &Claims) -> Result<(Operation, String, usize
 	if uri.scheme().is_some() || uri.authority().is_some() || uri.query().is_some() {
 		return Err(Failure::ClaimViolation);
 	}
-	// The Decisions API is the alpha endpoint beside `v1` (ADR 0066).
-	if request.method() == axum::http::Method::POST && uri.path() == "/api/alpha/decisions" {
-		if !claims.ops.contains(&Operation::Decision) {
-			return Err(Failure::Operation);
-		}
-		return Ok((Operation::Decision, DECISIONS_PATH.into(), DECISION_LIMIT));
-	}
 	let path = uri
 		.path()
 		.strip_prefix("/api/v1/")
@@ -368,22 +362,7 @@ fn route(request: &Request, claims: &Claims) -> Result<(Operation, String, usize
 		// OpenRouter's Responses API is the same inference authority as chat.
 		("POST", "responses") => (Operation::Chat, 1024 * 1024),
 		("POST", "embeddings") => (Operation::Embeddings, 1024 * 1024),
-		// System One answers carry only probabilities and usage (ADR 0041).
-		("POST", "systemone") => (Operation::Decision, DECISION_LIMIT),
 		("GET", "endpoints/zdr") => (Operation::Discovery, 8 * 1024 * 1024),
-		("GET", "models/user")
-			if claims.ops == [Operation::Discovery]
-				&& claims.max_output_tokens == Some(1)
-				&& matches!(
-					claims.sub,
-					aidash_capability::TokenSubject::Maintenance {
-						maintenance: aidash_capability::Maintenance::MemoryRetention,
-						..
-					}
-				) =>
-		{
-			(Operation::Discovery, MODEL_ACCESS_CATALOG_LIMIT)
-		}
 		("GET", p) if p.starts_with("models/") && p.ends_with("/endpoints") => {
 			let model = p
 				.strip_prefix("models/")
@@ -420,18 +399,8 @@ fn strict_zdr_only(body: &[u8], claims: &Claims, catalog: &[Value]) -> Result<()
 		Err(Failure::ClaimViolation)
 	}
 }
-/// The Decisions API's path under the API root.
-const DECISIONS_PATH: &str = "alpha/decisions";
 /// OpenRouter's Responses API under the API root.
 const RESPONSES_PATH: &str = "v1/responses";
-fn signed_requirement(claims: &Claims) -> Requirement {
-	match claims.data_protection {
-		DataProtectionRequirement::Zdr => Requirement::Zdr,
-		DataProtectionRequirement::SafetyRetention => Requirement::SafetyRetention,
-		DataProtectionRequirement::NoTraining => Requirement::NoTraining,
-		DataProtectionRequirement::None => Requirement::None,
-	}
-}
 fn body_policy(body: &[u8], claims: &Claims, op: Operation, path: &str) -> Result<(), Failure> {
 	if op == Operation::Discovery {
 		return if body.is_empty() {
@@ -482,7 +451,7 @@ fn body_policy(body: &[u8], claims: &Claims, op: Operation, path: &str) -> Resul
 			return Err(Failure::ClaimViolation);
 		}
 		if !claims.provider_tools.is_empty()
-			&& !matches!(claims.sub, aidash_capability::TokenSubject::Run { .. })
+			&& !matches!(claims.sub, aidash_capability::TokenSubject::Run(_))
 		{
 			return Err(Failure::ClaimViolation);
 		}
@@ -578,14 +547,6 @@ fn body_policy(body: &[u8], claims: &Claims, op: Operation, path: &str) -> Resul
 			policy::chat_input(&value, claims.cache_breakpoints, claims.extended_cache_ttl)?;
 		}
 	}
-	if op == Operation::Decision {
-		policy::decision_input(
-			&value,
-			path == DECISIONS_PATH,
-			&claims.hosts,
-			signed_requirement(claims),
-		)?;
-	}
 	Ok(())
 }
 fn audit(
@@ -598,7 +559,7 @@ fn audit(
 	Audit {
 		jti: claims.jti,
 		subject: claims.sub.clone(),
-		tenant: claims.tenant.clone(),
+		workspace_id: claims.workspace_id,
 		credential: claims.credential,
 		version: claims.version.clone(),
 		provider: claims.provider.clone(),
@@ -621,7 +582,7 @@ fn usage(value: &Value) -> Option<Value> {
 		"prompt_tokens",
 		"completion_tokens",
 		"total_tokens",
-		// System One reports input and output tokens instead.
+		// Responses reports input and output tokens instead.
 		"input_tokens",
 		"output_tokens",
 	] {
@@ -698,25 +659,6 @@ pub(crate) async fn broker_root<T>(
 	.await
 }
 
-async fn selected_catalog_model(mut response: Upstream, model: &str) -> Option<Value> {
-	let mut body = Vec::new();
-	while let Some(chunk) = response.chunk().await.ok()? {
-		if body.len().saturating_add(chunk.len()) > MODEL_ACCESS_CATALOG_LIMIT {
-			return None;
-		}
-		body.extend_from_slice(&chunk);
-	}
-	let catalog: Value = serde_json::from_slice(&body).ok()?;
-	let selected: Vec<_> = catalog["data"]
-		.as_array()?
-		.iter()
-		.find(|entry| entry["id"].as_str() == Some(model))
-		.map(|entry| json!({"id":model,"supported_parameters":entry["supported_parameters"]}))
-		.into_iter()
-		.collect();
-	Some(json!({"data":selected}))
-}
-
 async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response {
 	let now = SystemTime::now()
 		.duration_since(UNIX_EPOCH)
@@ -743,7 +685,7 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 		Err(e) => return failure(e),
 	};
 	let Some(base) = broker.catalog.get(&claims.provider) else {
-		return failure(Failure::Tenant);
+		return failure(Failure::Workspace);
 	};
 	let start = Instant::now();
 	let deadline = start + broker.config.inference_deadline;
@@ -752,7 +694,7 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 		sink: broker.audit.clone(),
 		entry: audit(&claims, op, StatusCode::from_u16(499).unwrap(), start, None),
 	};
-	if !broker.rate_limit(claims.credential) {
+	if !broker.rate_limit(&claims) {
 		return guard.error(
 			StatusCode::TOO_MANY_REQUESTS,
 			"Provider Credential rate limit exceeded",
@@ -761,7 +703,6 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 	let method = request.method().clone();
 	let request_limit = match op {
 		Operation::Chat | Operation::Embeddings => CHAT_REQUEST_LIMIT,
-		Operation::Decision => DECISION_LIMIT,
 		_ => REQUEST_LIMIT,
 	};
 	let body = match tokio::time::timeout_at(deadline, to_bytes(request.into_body(), request_limit))
@@ -783,6 +724,13 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 	if let Err(e) = body_policy(&body, &claims, op, &path) {
 		return guard.failure(e);
 	}
+	let lease = match claims.sub {
+		aidash_capability::TokenSubject::Run(run) => Some(Lease::new(&broker.authority, run)),
+		aidash_capability::TokenSubject::Maintenance { .. } => None,
+	};
+	if !Lease::current(&lease).await {
+		return guard.failure(Failure::ClaimViolation);
+	}
 	let key = match tokio::time::timeout_at(deadline, broker.key(&claims)).await {
 		Ok(Ok(k)) => k,
 		Ok(Err(KeyMaterialError::Unavailable)) => return guard.failure(Failure::Credential),
@@ -792,18 +740,26 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 	};
 	// Only the code-defined Provider Catalog chooses the base, never inbound headers/URLs.
 	let Some(root) = base.trim_end_matches('/').strip_suffix("/v1") else {
-		return guard.failure(Failure::Tenant);
+		return guard.failure(Failure::Workspace);
 	};
 	// Stateless broker root: `aidash-broker` holds no database pool. The ZDR
 	// catalog fetch and upstream header wait run under `outside.exclusive`.
-	let (upstream, catalog_reply) = match broker_root(async |outside| {
+	let mut upstream = match broker_root(async |outside| {
 		if claims.data_protection == DataProtectionRequirement::Zdr
-			&& matches!(
-				op,
-				Operation::Chat | Operation::Embeddings | Operation::Decision
-			) {
+			&& matches!(op, Operation::Chat | Operation::Embeddings)
+		{
+			if !Lease::current(&lease).await {
+				return Err(guard.failure(Failure::ClaimViolation));
+			}
 			let Some(catalog) = broker
-				.zdr_catalog(outside, root, &claims.tenant, &key, deadline)
+				.zdr_catalog(
+					outside,
+					root,
+					claims.workspace_id,
+					&key,
+					deadline,
+					lease.clone(),
+				)
 				.await
 			else {
 				return Err(guard.error(
@@ -821,7 +777,10 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 			.bearer_auth(key.expose_secret())
 			.header(header::CONTENT_TYPE, "application/json")
 			.body(body);
-		let mut upstream = match Upstream::send(outside, call, deadline).await {
+		if !Lease::current(&lease).await {
+			return Err(guard.failure(Failure::ClaimViolation));
+		}
+		let mut upstream = match Upstream::send(outside, call, deadline, lease).await {
 			Some(Ok(upstream)) => upstream,
 			_ => return Err(guard.error(StatusCode::BAD_GATEWAY, "provider unavailable")),
 		};
@@ -870,35 +829,13 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 				},
 			));
 		}
-		if path == MODEL_ACCESS_CATALOG_PATH {
-			let catalog = outside
-				.exclusive(async || selected_catalog_model(upstream, &claims.model).await)
-				.await;
-			let Some(catalog) = catalog else {
-				return Err(guard.error(
-					StatusCode::BAD_GATEWAY,
-					"provider model catalog unavailable",
-				));
-			};
-			return Ok((None, Some((status, catalog))));
-		}
-		Ok((Some(upstream), None))
+		Ok(upstream)
 	})
 	.await
 	{
 		Ok(result) => result,
 		Err(response) => return response,
 	};
-	if let Some((status, catalog)) = catalog_reply {
-		guard.status(status);
-		return (
-			status,
-			[(header::CACHE_CONTROL, "no-store")],
-			axum::Json(catalog),
-		)
-			.into_response();
-	}
-	let mut upstream = upstream.expect("non-catalog relay returns upstream response");
 	let status = upstream.status;
 	let sse = upstream
 		.headers

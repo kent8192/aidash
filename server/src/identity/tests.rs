@@ -600,7 +600,30 @@ async fn connection_resolution_checks_each_requested_host_and_stops_on_revocatio
 				.is_err()
 		);
 		let mut brokered = store.clone();
-		brokered.connection_broker = Some(Arc::new(Offline));
+		let settings = json!({"store":{"kind":"secret_manager"}});
+		let signing = SecretString::from("a-shared-managed-fingerprint-key-at-least-32-bytes");
+		assert!(configure_store(&mut brokered, Some(&settings), Some(signing.clone())).is_err());
+		brokered.connection_broker = Some(Arc::new(TestBroker::default()));
+		assert!(
+			configure_store(
+				&mut brokered,
+				Some(&json!({"store":{"kind":"postgres"}})),
+				None
+			)
+			.is_err()
+		);
+		configure_store(&mut brokered, Some(&settings), None).unwrap();
+		assert!(brokered.identity.signing_key().is_err());
+		configure_store(&mut brokered, Some(&settings), Some(signing.clone())).unwrap();
+		let key = brokered.identity.signing_key().unwrap();
+		assert_ne!(key, store.identity.signing_key().unwrap());
+		let mut gateway = store.clone();
+		gateway.connection_broker = Some(Arc::new(TestBroker::default()));
+		configure_store(&mut gateway, Some(&settings), Some(signing)).unwrap();
+		assert_eq!(key, gateway.identity.signing_key().unwrap());
+		let sealed = seal(&store, ws, "test", 1, &value.into()).unwrap();
+		assert!(open(&brokered, &sealed).is_err());
+		assert!(seal(&gateway, ws, "test", 1, &value.into()).is_err());
 		assert!(matches!(
 			credential(&brokered, outside, ws, id, "one.example.test").await,
 			Err(app::Error::ConnectionStoreUnavailable)
@@ -711,9 +734,29 @@ async fn provider_logout_redeems_one_signed_receipt_and_ends_only_the_named_sess
 	.await
 }
 
-struct Offline;
+#[derive(Default)]
+pub(crate) struct TestBroker {
+	route: Option<SecretRoute>,
+	pub(crate) calls: std::sync::Mutex<Vec<(WorkspaceId, ConnectionId, SecretCall)>>,
+}
+
+impl TestBroker {
+	pub(crate) fn install(store: &mut Store, workspace_id: WorkspaceId, base: &str) -> Arc<Self> {
+		let broker = Arc::new(Self {
+			route: Some(SecretRoute {
+				workspace_id,
+				base: Url::parse(base).unwrap(),
+				token: "managed-call-capability".into(),
+			}),
+			..Default::default()
+		});
+		store.connection_broker = Some(broker.clone());
+		broker
+	}
+}
+
 #[async_trait]
-impl ConnectionBroker for Offline {
+impl ConnectionBroker for TestBroker {
 	async fn manage(
 		&self,
 		_: &mut OutsideTx,
@@ -734,7 +777,22 @@ impl ConnectionBroker for Offline {
 		_: ConnectionId,
 		_: &str,
 	) -> app::Result<SecretString> {
-		Err(app::Error::ConnectionStoreUnavailable)
+		panic!("a managed Connection must never be asked for plaintext")
+	}
+	async fn forward(
+		&self,
+		_: &mut OutsideTx,
+		workspace: WorkspaceId,
+		connection: ConnectionId,
+		call: SecretCall,
+	) -> app::Result<SecretRoute> {
+		self.calls
+			.lock()
+			.unwrap()
+			.push((workspace, connection, call));
+		self.route
+			.clone()
+			.ok_or(app::Error::BrokerUnavailable { correlation: None })
 	}
 	async fn retire(&self, _: &mut OutsideTx, _: WorkspaceId, _: IdentityId) -> Result<()> {
 		Err(Error::Unavailable("offline".into()))

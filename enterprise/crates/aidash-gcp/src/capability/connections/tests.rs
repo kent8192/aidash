@@ -1,7 +1,7 @@
 use super::*;
 use aidash_capability::{
 	InMemorySigner, PublicKeys,
-	tenant_secret::{Attach, Destination},
+	workspace_secret::{Attach, Destination},
 };
 use axum::{
 	Json, Router,
@@ -9,6 +9,9 @@ use axum::{
 	http::{HeaderMap, StatusCode, Uri},
 };
 use std::{collections::BTreeMap, sync::Mutex};
+
+const WORKSPACE: WorkspaceId = WorkspaceId::new(Uuid::from_u128(123));
+
 #[tokio::test]
 async fn application_adapter_sends_connection_tokens_and_returns_only_receipts() {
 	let signer = Arc::new(InMemorySigner::new("key".into(), [3; 32]));
@@ -17,6 +20,7 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 	let keys = Arc::new(keys);
 	let paths = Arc::new(Mutex::new(Vec::new()));
 	let seen = paths.clone();
+	let verifier = keys.clone();
 	let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
 		let keys = keys.clone();
 		let seen = seen.clone();
@@ -28,11 +32,11 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 			let token = headers["x-aidash-secret-call"].to_str().unwrap();
 			let issuers = BTreeMap::from([("key".into(), "server".into())]);
 			let c = keys
-				.verify_connection(token, &issuers, "dev-tsec", now)
+				.verify_connection(token, &issuers, "dev-wsec", now)
 				.unwrap();
-			assert_eq!(c.tenant, "tenant");
+			assert_eq!(c.workspace_id, WORKSPACE.get());
 			assert!(
-				keys.verify_secret(token, &issuers, "dev-tsec", now)
+				keys.verify_secret(token, &issuers, "dev-wsec", now)
 					.is_err()
 			);
 			seen.lock().unwrap().push(uri.path().to_owned());
@@ -63,16 +67,16 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 		&url,
 		SecretIssuerConfiguration {
 			issuer: "server".into(),
-			audience: "dev-tsec".into(),
+			audience: "dev-wsec".into(),
 			kid: "key".into(),
 		},
 		signer,
 	)
 	.unwrap();
-	let id = Uuid::now_v7();
+	let id = ConnectionId::new(Uuid::now_v7());
 	let receipt = adapter
 		.exchange(
-			"tenant",
+			WORKSPACE,
 			id,
 			ExchangeGrant {
 				configured: false,
@@ -89,13 +93,13 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 		.unwrap();
 	assert_eq!(receipt.version, "5");
 	assert_eq!(
-		adapter.refresh("tenant", id, "5").await.unwrap().version,
+		adapter.refresh(WORKSPACE, id, "5").await.unwrap().version,
 		"5"
 	);
-	adapter.revoke("tenant", id, "5").await.unwrap();
+	adapter.revoke(WORKSPACE, id, "5").await.unwrap();
 	let route = adapter
 		.route(
-			"tenant",
+			WORKSPACE,
 			id,
 			"5",
 			SecretCall {
@@ -105,15 +109,32 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 				},
 				methods: vec!["POST".into()],
 				attach: Attach::Bearer,
-				subject: SecretSubject::Run {
-					run: "run".into(),
+				subject: SecretSubject::Run(aidash_capability::RunSubject {
+					workspace_id: WORKSPACE.get(),
+					task_id: Uuid::new_v4(),
+					run_id: Uuid::new_v4(),
+					execution_generation: 3,
 					call: Uuid::new_v4(),
-				},
+				}),
 				max_response_bytes: None,
 			},
 		)
 		.await
 		.unwrap();
+	let claims = verifier
+		.verify_connection(
+			route.token.expose_secret(),
+			&BTreeMap::from([("key".into(), "server".into())]),
+			"dev-wsec",
+			chrono::Utc::now().timestamp() as u64,
+		)
+		.unwrap();
+	assert_eq!(claims.workspace_id, WORKSPACE.get());
+	assert_eq!(claims.connection_id, id.get());
+	assert!(
+		matches!(claims.operation, ConnectionOperation::Forward { sub: SecretSubject::Run(subject), .. } if subject.execution_generation == 3)
+	);
+	assert_eq!(route.workspace_id, WORKSPACE);
 	assert_eq!(route.base.as_str(), format!("{url}/v1/forward"));
 	assert_eq!(paths.lock().unwrap().len(), 3);
 	server.abort();
@@ -144,7 +165,7 @@ async fn broker_store_resolves_latest_with_checksum_and_writes_only_oauth_connec
 		previous: Some("1".into()),
 	})
 	.unwrap();
-	let remote = resource.clone();
+	let remote = format!("{resource}-{WORKSPACE}");
 	let data = payload.to_vec();
 	let calls = Arc::new(Mutex::new(Vec::new()));
 	let seen = calls.clone();
@@ -181,16 +202,27 @@ async fn broker_store_resolves_latest_with_checksum_and_writes_only_oauth_connec
 	let url = format!("http://{}", listener.local_addr().unwrap());
 	let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 	let mut store =
-		SecretManagerConnectionStore::new("123", "aidash-dev-tsec-", Arc::new(Tokens)).unwrap();
+		SecretManagerConnectionStore::new("123", "aidash-dev-wsec-", Arc::new(Tokens)).unwrap();
 	store.source.base = url;
-	let (version, bytes) = store.latest(&resource).await.unwrap();
+	let (version, bytes) = store.latest(WORKSPACE.get(), &resource).await.unwrap();
 	assert_eq!(version, "2");
 	assert_eq!(&*bytes, &*payload);
-	assert_eq!(store.add_version(&resource, &payload).await.unwrap(), "3");
-	assert!(store.access(&resource, "latest").await.is_err());
+	assert_eq!(
+		store
+			.add_version(WORKSPACE.get(), &resource, &payload)
+			.await
+			.unwrap(),
+		"3"
+	);
 	assert!(
 		store
-			.latest(&resource.replace("-oauth-", "-cred-"))
+			.access(WORKSPACE.get(), &resource, "latest")
+			.await
+			.is_err()
+	);
+	assert!(
+		store
+			.latest(WORKSPACE.get(), &resource.replace("-oauth-", "-cred-"))
 			.await
 			.is_err()
 	);
@@ -201,8 +233,19 @@ async fn broker_store_resolves_latest_with_checksum_and_writes_only_oauth_connec
 		client_secret: "canary".into(),
 	})
 	.unwrap();
-	assert!(store.add_version(&resource, &client).await.is_err());
-	assert_eq!(calls.lock().unwrap().len(), 2);
+	assert!(
+		store
+			.add_version(WORKSPACE.get(), &resource, &client)
+			.await
+			.is_err()
+	);
+	assert_eq!(
+		*calls.lock().unwrap(),
+		[
+			format!("/{resource}-{WORKSPACE}/versions/latest:access"),
+			format!("/{resource}-{WORKSPACE}:addVersion")
+		]
+	);
 	server.abort();
 }
 
@@ -213,6 +256,7 @@ async fn broker_faults_keep_deployment_administrator_correlation_while_invalid_g
 		("broker_unavailable", 503),
 		("connection_required", 401),
 		("upstream_unreachable", 502),
+		("refresh_uncertain", 502),
 	] {
 		let app = Router::new().fallback(move || async move {
 			(
@@ -231,14 +275,14 @@ async fn broker_faults_keep_deployment_administrator_correlation_while_invalid_g
 			&url,
 			SecretIssuerConfiguration {
 				issuer: "server".into(),
-				audience: "dev-tsec".into(),
+				audience: "dev-wsec".into(),
 				kid: "key".into(),
 			},
 			Arc::new(InMemorySigner::new("key".into(), [4; 32])),
 		)
 		.unwrap();
 		let failure = adapter
-			.refresh("tenant", Uuid::now_v7(), "1")
+			.refresh(WORKSPACE, Uuid::now_v7().into(), "1")
 			.await
 			.err()
 			.unwrap();
@@ -252,6 +296,10 @@ async fn broker_faults_keep_deployment_administrator_correlation_while_invalid_g
 				RefreshFailure::Unavailable(Error::BrokerUnavailable { correlation }),
 			) => assert_eq!(correlation.as_deref(), Some("correlation-canary")),
 			("connection_required", RefreshFailure::Terminal) => {}
+			(
+				"refresh_uncertain",
+				RefreshFailure::Ambiguous(Error::BrokerUnavailable { correlation }),
+			) => assert_eq!(correlation.as_deref(), Some("correlation-canary")),
 			("upstream_unreachable", RefreshFailure::Unavailable(Error::Upstream(c))) => {
 				assert_eq!(c.to_string(), "connection_unavailable")
 			}

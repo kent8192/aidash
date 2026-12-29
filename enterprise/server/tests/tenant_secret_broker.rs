@@ -1,29 +1,47 @@
-//! The real Tenant Secret broker, the real server-side adapter and the
+// SPDX-FileCopyrightText: 2026 kent8192
+// SPDX-License-Identifier: BUSL-1.1
+// See enterprise/LICENSE.
+
+//! The real Workspace Secret broker, the real server-side adapter and the
 //! real transports, run together over loopback. The broker's upstream origin is
 //! replaced only through the `test-support` feature; the public-address and
 //! sealed-host checks still apply to each token's destination.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database/network boundaries directly.
 
+#[path = "workspace_secret_broker/managed.rs"]
+mod managed;
+#[path = "support/database.rs"]
+mod support;
+
 use aidash_application::{
 	Error, OutsideTx,
+	coordination::WorkspaceState,
+	egress::ScopeSettings,
 	ports::tools::ToolTransport,
 	provider_access::KeylessAccess,
 	provider_credentials::Store as SecretStore,
-	tenant_secrets::{
+	workspace_secrets::{
 		CallSecret, Claim, ClaimOutcome, Put, Repository, Resolved, SecretCall, SecretCallGrant,
 		SecretCalls, Service, endpoint_destination,
 	},
 };
-use aidash_broker::tenant_secret::{
-	SecretCallAudit, SecretCallSink, TenantSecretBroker, TenantSecretConfig,
+use aidash_broker::workspace_secret::{
+	SecretCallAudit, SecretCallSink, WorkspaceSecretBroker, WorkspaceSecretConfig,
 };
 use aidash_capability::{
-	Claims, InMemorySigner, KeyMaterialError, Operation, PublicKeys, TokenSubject, mint,
-	tenant_secret::{
+	Claims, InMemorySigner, KeyMaterialError, Operation, PublicKeys, RunSubject, TokenSubject,
+	mint,
+	workspace_secret::{
 		Attach, Destination, SealedSecretSource, SecretClaims, SecretSubject, mint_secret, sealed,
 	},
 };
-use aidash_domain::{keyless::PermittedOrigins, tenant_secrets::TenantSecret, tool::ToolConfig};
+use aidash_domain::{
+	RunAuthority, WorkspaceId,
+	external_operations::DispatchPermit,
+	keyless::PermittedOrigins,
+	tool::{Replay, ToolConfig},
+	workspace_secrets::WorkspaceSecret,
+};
 use aidash_gcp::capability::{
 	secret_calls::SecretCallsAdapter, secret_issuer::SecretIssuerConfiguration,
 };
@@ -55,9 +73,9 @@ use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const KID: &str = "projects/app/locations/us-central1/keyRings/broker/cryptoKeys/tenant-secret/cryptoKeyVersions/1";
-const AUDIENCE: &str = "env-tsec";
-const VALUE: &str = "canary-tenant-secret-value-never-in-the-sandbox";
+const KID: &str = "projects/app/locations/us-central1/keyRings/broker/cryptoKeys/workspace-secret/cryptoKeyVersions/1";
+const AUDIENCE: &str = "env-wsec";
+const VALUE: &str = "canary-workspace-secret-value-never-in-the-sandbox";
 const HTTP_HOST: &str = "upstream.test";
 const IMAGE_HOST: &str = "images.example.test";
 const IMAGE_ENDPOINT: &str = "https://images.example.test/v1/";
@@ -71,10 +89,44 @@ fn now() -> u64 {
 		.as_secs()
 }
 
-fn run_subject() -> SecretSubject {
-	SecretSubject::Run {
-		run: "run-w7".into(),
-		call: Uuid::new_v4(),
+struct Lease {
+	state: Mutex<WorkspaceState>,
+	run: RunAuthority,
+}
+
+impl Lease {
+	fn subject(&self) -> RunSubject {
+		RunSubject {
+			workspace_id: self.run.workspace_id.get(),
+			task_id: self.run.task_id.get(),
+			run_id: self.run.run_id.get(),
+			execution_generation: self.run.generation.get(),
+			call: Uuid::new_v4(),
+		}
+	}
+	fn owner(&self) -> aidash_domain::workspace::Access {
+		let state = self.state.lock().unwrap();
+		state.access(state.workspace.owner_identity_id).unwrap()
+	}
+}
+
+#[async_trait]
+impl aidash_broker::RunAuthority for Lease {
+	async fn current(&self, run: RunSubject) -> bool {
+		let Ok(generation) = run.execution_generation.try_into() else {
+			return false;
+		};
+		let auth = RunAuthority {
+			workspace_id: run.workspace_id.into(),
+			task_id: run.task_id.into(),
+			run_id: run.run_id.into(),
+			generation,
+		};
+		self.state
+			.lock()
+			.unwrap()
+			.participant(auth, chrono::Utc::now())
+			.is_ok()
 	}
 }
 
@@ -90,8 +142,9 @@ struct Version {
 	enabled: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct FakeStore {
+	workspace_id: WorkspaceId,
 	versions: Arc<Mutex<BTreeMap<String, BTreeMap<String, Version>>>>,
 	reads: Arc<AtomicUsize>,
 	store_unavailable: Arc<AtomicBool>,
@@ -131,7 +184,13 @@ impl SecretStore for FakeStore {
 	fn resource(&self, id: Uuid) -> String {
 		format!("projects/1234/secrets/aidash-test-cred-{id}")
 	}
-	async fn create(&self, _: &mut OutsideTx, _: &str, id: Uuid) -> Result<(), Error> {
+	async fn create(
+		&self,
+		_: &mut OutsideTx,
+		workspace_id: WorkspaceId,
+		id: Uuid,
+	) -> Result<(), Error> {
+		assert_eq!(workspace_id, self.workspace_id);
 		self.versions
 			.lock()
 			.unwrap()
@@ -141,10 +200,11 @@ impl SecretStore for FakeStore {
 	async fn add_version(
 		&self,
 		_: &mut OutsideTx,
-		_: &str,
+		workspace_id: WorkspaceId,
 		resource: &str,
 		key: &SecretString,
 	) -> Result<String, Error> {
+		assert_eq!(workspace_id, self.workspace_id);
 		let mut versions = self.versions.lock().unwrap();
 		let entry = versions.entry(resource.into()).or_default();
 		let number = entry.len() + 1;
@@ -161,18 +221,31 @@ impl SecretStore for FakeStore {
 	async fn versions(
 		&self,
 		_: &mut OutsideTx,
-		_: &str,
+		workspace_id: WorkspaceId,
 		resource: &str,
 	) -> Result<Vec<String>, Error> {
+		assert_eq!(workspace_id, self.workspace_id);
 		Ok(self
 			.versions
 			.lock()
 			.unwrap()
 			.get(resource)
-			.map(|versions| versions.keys().cloned().collect())
+			.map(|versions| {
+				versions
+					.iter()
+					.filter(|(_, entry)| !entry.payload.is_empty())
+					.map(|(pin, _)| pin.clone())
+					.collect()
+			})
 			.unwrap_or_default())
 	}
-	async fn disable(&self, _: &mut OutsideTx, _: &str, version: &str) -> Result<(), Error> {
+	async fn disable(
+		&self,
+		_: &mut OutsideTx,
+		workspace_id: WorkspaceId,
+		version: &str,
+	) -> Result<(), Error> {
+		assert_eq!(workspace_id, self.workspace_id);
 		for versions in self.versions.lock().unwrap().values_mut() {
 			if let Some(entry) = versions.get_mut(version) {
 				entry.enabled = false;
@@ -180,7 +253,13 @@ impl SecretStore for FakeStore {
 		}
 		Ok(())
 	}
-	async fn destroy(&self, _: &mut OutsideTx, _: &str, version: &str) -> Result<(), Error> {
+	async fn destroy(
+		&self,
+		_: &mut OutsideTx,
+		workspace_id: WorkspaceId,
+		version: &str,
+	) -> Result<(), Error> {
+		assert_eq!(workspace_id, self.workspace_id);
 		for versions in self.versions.lock().unwrap().values_mut() {
 			if let Some(entry) = versions.get_mut(version) {
 				entry.payload.clear();
@@ -189,11 +268,23 @@ impl SecretStore for FakeStore {
 		}
 		Ok(())
 	}
-	async fn delete(&self, _: &mut OutsideTx, _: &str, resource: &str) -> Result<(), Error> {
+	async fn delete(
+		&self,
+		_: &mut OutsideTx,
+		workspace_id: WorkspaceId,
+		resource: &str,
+	) -> Result<(), Error> {
+		assert_eq!(workspace_id, self.workspace_id);
 		self.versions.lock().unwrap().remove(resource);
 		Ok(())
 	}
-	async fn create_secret(&self, _: &mut OutsideTx, _: &str, id: Uuid) -> Result<(), Error> {
+	async fn create_secret(
+		&self,
+		_: &mut OutsideTx,
+		workspace_id: WorkspaceId,
+		id: Uuid,
+	) -> Result<(), Error> {
+		assert_eq!(workspace_id, self.workspace_id);
 		self.versions
 			.lock()
 			.unwrap()
@@ -201,7 +292,7 @@ impl SecretStore for FakeStore {
 		Ok(())
 	}
 	fn secret_resource(&self, id: Uuid) -> String {
-		format!("projects/1234/secrets/aidash-test-tsec-{id}")
+		format!("projects/1234/secrets/aidash-test-wsec-{id}")
 	}
 	fn seals_secret_hosts(&self) -> bool {
 		true
@@ -209,13 +300,14 @@ impl SecretStore for FakeStore {
 	async fn add_secret_version(
 		&self,
 		_: &mut OutsideTx,
-		_: &str,
+		workspace_id: WorkspaceId,
 		resource: &str,
 		hosts: &[String],
 		value: &SecretString,
 	) -> Result<String, Error> {
+		assert_eq!(workspace_id, self.workspace_id);
 		let sealed = sealed::seal(hosts, value.expose_secret())
-			.map_err(|_| Error::Invalid("invalid sealed Tenant Secret payload".into()))?;
+			.map_err(|_| Error::Invalid("invalid sealed Workspace Secret payload".into()))?;
 		let mut versions = self.versions.lock().unwrap();
 		let entry = versions.entry(resource.into()).or_default();
 		let number = entry.len() + 1;
@@ -234,9 +326,13 @@ impl SecretStore for FakeStore {
 impl SealedSecretSource for FakeStore {
 	async fn access(
 		&self,
+		workspace_id: Uuid,
 		secret: &str,
 		version: &str,
 	) -> Result<Zeroizing<Vec<u8>>, KeyMaterialError> {
+		if workspace_id != self.workspace_id.get() {
+			return Err(KeyMaterialError::Unavailable);
+		}
 		self.reads.fetch_add(1, Ordering::SeqCst);
 		if self.store_unavailable.load(Ordering::SeqCst) {
 			return Err(KeyMaterialError::StoreUnavailable);
@@ -255,52 +351,86 @@ impl SealedSecretSource for FakeStore {
 }
 
 // ---------------------------------------------------------------------------
-// An in-memory Tenant Secret metadata repository, matching the application
+// An in-memory Workspace Secret metadata repository, matching the application
 // test fixture so no PostgreSQL is needed for the broker path.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Default)]
 struct Data {
-	rows: BTreeMap<Uuid, TenantSecret>,
+	rows: BTreeMap<Uuid, WorkspaceSecret>,
 	events: Vec<(String, i64)>,
 }
-#[derive(Clone, Default)]
-struct Repo(Arc<AsyncMutex<Data>>);
+struct Repo {
+	data: AsyncMutex<Data>,
+	lease: Arc<Lease>,
+}
 #[async_trait]
 impl Repository for Repo {
-	async fn named(&self, tenant: &str, name: &str) -> Result<Option<TenantSecret>, Error> {
+	async fn check_call(
+		&self,
+		workspace_id: WorkspaceId,
+		subject: &SecretSubject,
+	) -> Result<(), Error> {
+		use aidash_broker::RunAuthority as _;
+		if let SecretSubject::Run(run) = subject
+			&& run.workspace_id == workspace_id.get()
+			&& self.lease.current(*run).await
+		{
+			return Ok(());
+		}
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		))
+	}
+	async fn named(
+		&self,
+		workspace_id: WorkspaceId,
+		name: &str,
+	) -> Result<Option<WorkspaceSecret>, Error> {
 		Ok(self
-			.0
+			.data
 			.lock()
 			.await
 			.rows
 			.values()
 			.find(|row| {
-				row.tenant == tenant
+				row.workspace_id == workspace_id
 					&& row.name == name
-					&& row.state != aidash_domain::tenant_secrets::State::Deleted
+					&& row.state != aidash_domain::workspace_secrets::State::Deleted
 			})
 			.cloned())
 	}
-	async fn by_id(&self, _tenant: &str, id: Uuid) -> Result<Option<TenantSecret>, Error> {
-		Ok(self.0.lock().await.rows.get(&id).cloned())
-	}
-	async fn list(&self, tenant: &str) -> Result<Vec<TenantSecret>, Error> {
+	async fn by_id(
+		&self,
+		workspace_id: WorkspaceId,
+		id: Uuid,
+	) -> Result<Option<WorkspaceSecret>, Error> {
 		Ok(self
-			.0
+			.data
+			.lock()
+			.await
+			.rows
+			.get(&id)
+			.filter(|row| row.workspace_id == workspace_id)
+			.cloned())
+	}
+	async fn list(&self, workspace_id: WorkspaceId) -> Result<Vec<WorkspaceSecret>, Error> {
+		Ok(self
+			.data
 			.lock()
 			.await
 			.rows
 			.values()
 			.filter(|row| {
-				row.tenant == tenant && row.state != aidash_domain::tenant_secrets::State::Deleted
+				row.workspace_id == workspace_id
+					&& row.state != aidash_domain::workspace_secrets::State::Deleted
 			})
 			.cloned()
 			.collect())
 	}
 	async fn acquire_claim(
 		&self,
-		_tenant: &str,
+		_workspace_id: WorkspaceId,
 		_lease_seconds: i64,
 	) -> Result<ClaimOutcome, Error> {
 		Ok(ClaimOutcome::Acquired(Claim {
@@ -308,90 +438,95 @@ impl Repository for Repo {
 			generation: 1,
 		}))
 	}
-	async fn release_claim(&self, _tenant: &str, _claim: Claim) -> Result<(), Error> {
+	async fn release_claim(&self, _workspace_id: WorkspaceId, _claim: Claim) -> Result<(), Error> {
 		Ok(())
 	}
-	async fn owned_fenced(
+	async fn named_fenced(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		_claim: Claim,
-		owner: Option<&str>,
 		name: &str,
-	) -> Result<Option<TenantSecret>, Error> {
-		self.owned(tenant, owner, name).await
+	) -> Result<Option<WorkspaceSecret>, Error> {
+		self.named(workspace_id, name).await
 	}
 	async fn by_id_fenced(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		_claim: Claim,
 		id: Uuid,
-	) -> Result<Option<TenantSecret>, Error> {
-		self.by_id(tenant, id).await
+	) -> Result<Option<WorkspaceSecret>, Error> {
+		self.by_id(workspace_id, id).await
 	}
 	async fn insert_fenced(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		_claim: Claim,
-		max_per_tenant: usize,
-		value: &TenantSecret,
+		max_per_workspace: usize,
+		value: &WorkspaceSecret,
 	) -> Result<(), Error> {
-		let mut data = self.0.lock().await;
+		let mut data = self.data.lock().await;
 		let count = data
 			.rows
 			.values()
 			.filter(|row| {
-				row.tenant == tenant && row.state != aidash_domain::tenant_secrets::State::Deleted
+				row.workspace_id == workspace_id
+					&& row.state != aidash_domain::workspace_secrets::State::Deleted
 			})
 			.count();
-		if count >= max_per_tenant {
-			return Err(Error::Conflict("Tenant Secret quota reached".into()));
+		if count >= max_per_workspace {
+			return Err(Error::Conflict("Workspace Secret quota reached".into()));
 		}
 		data.rows.insert(value.id, value.clone());
 		Ok(())
 	}
 	async fn save_fenced(
 		&self,
-		_tenant: &str,
+		_workspace_id: WorkspaceId,
 		_claim: Claim,
 		_expected_revision: i64,
-		value: &TenantSecret,
+		value: &WorkspaceSecret,
 		event: &str,
 		_actor: &str,
-		_setting_request: Option<(Uuid, &str)>,
 	) -> Result<(), Error> {
-		let mut data = self.0.lock().await;
+		let mut data = self.data.lock().await;
 		data.rows.insert(value.id, value.clone());
 		data.events.push((event.into(), value.revision));
 		Ok(())
 	}
-	async fn remove_fenced(&self, _tenant: &str, _claim: Claim, id: Uuid) -> Result<(), Error> {
-		self.0.lock().await.rows.remove(&id);
+	async fn remove_fenced(
+		&self,
+		_workspace_id: WorkspaceId,
+		_claim: Claim,
+		id: Uuid,
+	) -> Result<(), Error> {
+		self.data.lock().await.rows.remove(&id);
 		Ok(())
 	}
 	async fn reconciliation_candidates(
 		&self,
+		workspace_id: WorkspaceId,
 		after: Option<Uuid>,
 		limit: usize,
-	) -> Result<Vec<TenantSecret>, Error> {
+	) -> Result<Vec<WorkspaceSecret>, Error> {
 		Ok(self
-			.0
+			.data
 			.lock()
 			.await
 			.rows
 			.values()
-			.filter(|row| after.is_none_or(|id| row.id > id))
+			.filter(|row| row.workspace_id == workspace_id && after.is_none_or(|id| row.id > id))
 			.take(limit)
 			.cloned()
 			.collect())
 	}
-	async fn all(&self, tenant: &str) -> Result<Vec<TenantSecret>, Error> {
+	async fn all(&self, workspace_id: WorkspaceId) -> Result<Vec<WorkspaceSecret>, Error> {
 		Ok(self
-			.0
+			.data
 			.lock()
 			.await
 			.rows
 			.values()
-			.filter(|row| row.tenant == tenant)
+			.filter(|row| row.workspace_id == workspace_id)
 			.cloned()
 			.collect())
 	}
@@ -478,6 +613,13 @@ async fn upstream_handler(State(state): State<Arc<Upstream>>, request: Request) 
 					.insert("mcp-session-id", "w7-session".parse().unwrap());
 				return response;
 			}
+			"tools/list" => {
+				return Json(json!({
+					"jsonrpc": "2.0", "id": message["id"],
+					"result": {"tools": [{"name":"lookup","inputSchema":{"type":"object"}}]}
+				}))
+				.into_response();
+			}
 			"tools/call" => {
 				if headers
 					.get("mcp-session-id")
@@ -519,11 +661,12 @@ async fn serve(router: Router) -> (String, JoinHandle<()>) {
 }
 
 struct Harness {
+	lease: Arc<Lease>,
 	store: FakeStore,
 	service: Arc<Service>,
 	adapter: Arc<SecretCallsAdapter>,
 	signer: Arc<InMemorySigner>,
-	_broker: Arc<TenantSecretBroker>,
+	_broker: Arc<WorkspaceSecretBroker>,
 	broker_base: String,
 	broker_server: JoinHandle<()>,
 	logs: Arc<Logs>,
@@ -545,15 +688,26 @@ impl Harness {
 			.with_state(upstream.clone());
 		let (upstream_base, upstream_server) = serve(upstream_router).await;
 
-		let store = FakeStore::default();
+		let (state, participants) =
+			aidash_application::test_support::participants(1, chrono::Utc::now());
+		let lease = Arc::new(Lease {
+			state: Mutex::new(state),
+			run: participants[0],
+		});
+		let store = FakeStore {
+			workspace_id: lease.run.workspace_id,
+			versions: Default::default(),
+			reads: Default::default(),
+			store_unavailable: Default::default(),
+		};
 		let logs = Arc::new(Logs::default());
 		let signer = Arc::new(InMemorySigner::new(KID.into(), [7; 32]));
 		let mut keys = PublicKeys::default();
 		keys.insert(KID.into(), signer.public_key());
-		let mut broker = TenantSecretBroker::new(
-			TenantSecretConfig {
+		let mut broker = WorkspaceSecretBroker::new(
+			WorkspaceSecretConfig {
 				byok_project_number: "1234".into(),
-				secret_prefix: "aidash-test-tsec-".into(),
+				secret_prefix: "aidash-test-wsec-".into(),
 				audience: AUDIENCE.into(),
 				issuers: BTreeMap::from([(KID.into(), "aidash-server".into())]),
 				webhook_issuers: BTreeMap::from([(KID.into(), "aidash-server".into())]),
@@ -564,6 +718,7 @@ impl Harness {
 			keys,
 			Arc::new(store.clone()),
 			logs.clone(),
+			lease.clone(),
 		)
 		.unwrap();
 		// The only test seam: the token's destination is still `https://upstream.test`,
@@ -585,7 +740,10 @@ impl Harness {
 			)
 			.unwrap(),
 		);
-		let repo = Repo::default();
+		let repo = Repo {
+			data: Default::default(),
+			lease: lease.clone(),
+		};
 		let service = Arc::new(Service {
 			repository: Arc::new(repo),
 			store: Arc::new(store.clone()),
@@ -593,9 +751,10 @@ impl Harness {
 			reader: None,
 			calls: Some(adapter.clone()),
 			fingerprint_key: Some("w7-integration-fingerprint-key-at-least-32-bytes".into()),
-			max_per_tenant: 64,
+			max_per_workspace: 64,
 		});
 		Self {
+			lease,
 			store,
 			service,
 			adapter,
@@ -612,6 +771,7 @@ impl Harness {
 
 	fn tools(&self, permitted: &[&str]) -> HttpTools {
 		HttpTools::new(
+			self.lease.run.workspace_id,
 			KeylessAccess::permitting(PermittedOrigins::parse(permitted).unwrap()),
 			ToolClients::new().unwrap(),
 		)
@@ -619,22 +779,21 @@ impl Harness {
 
 	async fn put_secret(
 		&self,
-		tenant: &str,
 		name: &str,
 		hosts: &[&str],
-	) -> aidash_application::tenant_secrets::Metadata {
+	) -> aidash_application::workspace_secrets::Metadata {
 		test_root(async |outside| {
 			self.service
 				.put(
 					outside,
-					tenant,
+					self.lease.run.workspace_id,
 					name,
 					Put {
 						expected_revision: 0,
 						value: Some(SecretString::from(VALUE)),
 						hosts: Some(hosts.iter().map(|host| (*host).to_owned()).collect()),
 					},
-					"actor",
+					self.lease.owner(),
 				)
 				.await
 		})
@@ -642,7 +801,7 @@ impl Harness {
 		.unwrap()
 	}
 
-	fn claims(&self, tenant: &str, secret: Uuid, origin: &str, prefix: &str) -> SecretClaims {
+	fn claims(&self, secret: Uuid, origin: &str, prefix: &str) -> SecretClaims {
 		SecretClaims {
 			iss: "aidash-server".into(),
 			aud: AUDIENCE.into(),
@@ -650,8 +809,8 @@ impl Harness {
 			exp: now() + 60,
 			jti: Uuid::new_v4(),
 			kid: KID.into(),
-			tenant: tenant.into(),
-			secret,
+			workspace_id: self.lease.run.workspace_id.get(),
+			secret_id: secret,
 			version: "1".into(),
 			destination: Destination {
 				origin: origin.into(),
@@ -659,7 +818,7 @@ impl Harness {
 			},
 			methods: vec!["GET".into(), "POST".into(), "DELETE".into()],
 			attach: Attach::Bearer,
-			sub: run_subject(),
+			sub: SecretSubject::Run(self.lease.subject()),
 			max_response_bytes: None,
 		}
 	}
@@ -695,14 +854,14 @@ impl Harness {
 		let secret = self
 			.service
 			.call_secret(
-				"tenant-a",
+				self.lease.run.workspace_id,
 				"search",
 				endpoint,
 				SecretCall {
 					destination: endpoint_destination(endpoint).unwrap(),
 					methods: methods.iter().map(|method| (*method).to_owned()).collect(),
 					attach: Attach::Bearer,
-					subject: run_subject(),
+					subject: SecretSubject::Run(self.lease.subject()),
 					max_response_bytes: Some(256_000),
 				},
 			)
@@ -715,11 +874,8 @@ impl Harness {
 
 fn http_tool(endpoint: &str) -> ToolConfig {
 	ToolConfig::Http {
-		oauth_connection: None,
 		endpoint: endpoint.into(),
-		replay: "read_only".into(),
-		secret: Some("search".into()),
-		secret_owner: Default::default(),
+		replay: Replay::ReadOnly,
 	}
 }
 
@@ -727,11 +883,9 @@ fn mcp_tool(endpoint: &str) -> ToolConfig {
 	ToolConfig::Mcp {
 		endpoint: endpoint.into(),
 		tool_name: "lookup".into(),
-		replay: "read_only".into(),
+		replay: Replay::ReadOnly,
 		idempotency_argument: None,
-		secret: Some("search".into()),
-		scopes: None,
-		secret_owner: Default::default(),
+		schema_digest: aidash_domain::agent_plugin::schema_digest(&json!({"type":"object"})),
 	}
 }
 
@@ -742,27 +896,23 @@ fn mcp_tool(endpoint: &str) -> ToolConfig {
 #[tokio::test]
 async fn an_http_tool_call_carries_the_value_only_between_the_broker_and_upstream() {
 	let h = Harness::new().await;
-	let metadata = h.put_secret("tenant-a", "search", &[HTTP_HOST]).await;
+	let metadata = h.put_secret("search", &[HTTP_HOST]).await;
 	let call = h.call_secret(HTTP_ENDPOINT, &["POST"]).await;
 	let tools = h.tools(&["https://upstream.test"]);
 	let tool = http_tool(HTTP_ENDPOINT);
-	let result =
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async move |outside| {
-				tools
-					.invoke(
-						outside,
-						&tool,
-						json!({"query":"w7"}),
-						"call-key",
-						Some(&call),
-					)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+	let result = test_root(async move |outside| {
+		tools
+			.invoke(
+				outside,
+				&tool,
+				json!({"query":"w7"}),
+				"call-key",
+				Some(&call),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let result = &result[aidash_domain::agent_result::OUTSIDE_BODY];
 	assert_eq!(result["path"], "/v1/tools/invoke");
 	assert!(!result.to_string().contains(VALUE));
@@ -794,8 +944,11 @@ async fn an_http_tool_call_carries_the_value_only_between_the_broker_and_upstrea
 
 	let logs = h.logs.entries();
 	assert_eq!(logs.len(), 1);
-	assert_eq!(logs[0]["tenant"], "tenant-a");
-	assert_eq!(logs[0]["secret"], metadata.id.to_string());
+	assert_eq!(
+		logs[0]["workspace_id"],
+		h.lease.run.workspace_id.to_string()
+	);
+	assert_eq!(logs[0]["secret_id"], metadata.id.to_string());
 	assert_eq!(logs[0]["version"], "1");
 	assert_eq!(logs[0]["host"], HTTP_HOST);
 	assert_eq!(logs[0]["status"], 200);
@@ -809,29 +962,25 @@ async fn an_http_tool_call_carries_the_value_only_between_the_broker_and_upstrea
 #[tokio::test]
 async fn an_mcp_streamable_http_session_passes_through_the_broker_with_its_session() {
 	let h = Harness::new().await;
-	h.put_secret("tenant-a", "search", &[HTTP_HOST]).await;
+	h.put_secret("search", &[HTTP_HOST]).await;
 	let call = h
 		.call_secret(MCP_ENDPOINT, &["POST", "GET", "DELETE"])
 		.await;
 	let tools = h.tools(&["https://upstream.test"]);
 	let tool = mcp_tool(MCP_ENDPOINT);
-	let result =
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async move |outside| {
-				tools
-					.invoke(
-						outside,
-						&tool,
-						json!({"query":"mcp"}),
-						"call-key",
-						Some(&call),
-					)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+	let result = test_root(async move |outside| {
+		tools
+			.invoke(
+				outside,
+				&tool,
+				json!({"query":"mcp"}),
+				"call-key",
+				Some(&call),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(result["content"][0]["text"], "through the real broker");
 	assert!(h.upstream.session_round_trip.load(Ordering::SeqCst));
 	assert_eq!(h.upstream.sse_calls.load(Ordering::SeqCst), 1);
@@ -868,6 +1017,9 @@ struct GatewayLog {
 }
 #[async_trait]
 impl aidash_application::egress::Meter for GatewayLog {
+	async fn check_active(&self) -> Result<(), Error> {
+		Ok(())
+	}
 	async fn charge(
 		&self,
 		direction: aidash_application::egress::Direction,
@@ -900,8 +1052,9 @@ const POD_CREDENTIAL: &str = "run-credential";
 /// Admits the Scratch Space's two External services; it is never asked about
 /// a Host connection.
 struct GatewayScopes {
+	lease: Arc<Lease>,
 	direct_base: String,
-	route: Option<aidash_application::tenant_secrets::SecretRoute>,
+	route: Option<aidash_application::workspace_secrets::SecretRoute>,
 	log: Arc<GatewayLog>,
 }
 #[async_trait]
@@ -910,17 +1063,15 @@ impl aidash_application::egress::EgressScopes for GatewayScopes {
 		&self,
 		credential: &str,
 	) -> Result<aidash_application::egress::ScopeSettings, Error> {
-		use aidash_application::egress::ScopeSettings;
 		if credential != POD_CREDENTIAL {
 			return Err(Error::Unauthorized);
 		}
 		Ok(ScopeSettings {
-			run_id: None,
+			execution_generation: self.lease.run.generation,
 			services: None,
 			id: aidash_domain::egress::ScopeId {
-				tenant: "test".into(),
-				node: "test".into(),
-				scratch_space: uuid::Uuid::nil(),
+				workspace_id: self.lease.run.workspace_id,
+				run_id: self.lease.run.run_id,
 			},
 			allowed_hosts: Default::default(),
 			budget: Default::default(),
@@ -933,9 +1084,7 @@ impl aidash_application::egress::EgressScopes for GatewayScopes {
 		&self,
 		credential: &str,
 		service: &str,
-		_method: &str,
-		_path: &str,
-		_digest: &str,
+		permit: DispatchPermit,
 	) -> Result<aidash_application::egress::ExternalAdmission, Error> {
 		use aidash_domain::egress::{Authentication, ExternalService};
 		if credential != POD_CREDENTIAL {
@@ -972,6 +1121,7 @@ impl aidash_application::egress::EgressScopes for GatewayScopes {
 		};
 		Ok(aidash_application::egress::ExternalAdmission::Admitted(
 			Box::new(aidash_application::egress::Admission {
+				permit,
 				destination: aidash_domain::keyless::Destination::Permitted,
 				request: Uuid::new_v4(),
 				service: service.into(),
@@ -991,10 +1141,15 @@ impl aidash_application::egress::EgressScopes for GatewayScopes {
 	}
 	async fn check_active(
 		&self,
-		_: &aidash_application::egress::ScopeSettings,
-		_: &str,
-	) -> Result<aidash_application::egress::ScopeSettings, Error> {
-		unreachable!("a service request is not a Host connection")
+		scope: &ScopeSettings,
+		credential: &str,
+	) -> Result<ScopeSettings, Error> {
+		self.lease.state.lock().unwrap().check_egress(
+			scope,
+			self.lease.run.task_id,
+			chrono::Utc::now(),
+		)?;
+		self.resolve(credential).await
 	}
 	async fn debit(
 		&self,
@@ -1003,6 +1158,16 @@ impl aidash_application::egress::EgressScopes for GatewayScopes {
 		_: u64,
 		_: chrono::NaiveDate,
 		_: Uuid,
+	) -> Result<(), Error> {
+		unreachable!("a service request is metered by its own meter")
+	}
+	async fn report_forwarded(
+		&self,
+		_: &ScopeSettings,
+		_: Uuid,
+		_: aidash_application::egress::Direction,
+		_: u64,
+		_: chrono::NaiveDate,
 	) -> Result<(), Error> {
 		unreachable!("a service request is metered by its own meter")
 	}
@@ -1033,26 +1198,81 @@ impl aidash_application::egress::EgressScopes for GatewayScopes {
 	}
 }
 
+#[async_trait]
+impl egress::ServiceDispatch for Lease {
+	async fn dispatch(
+		&self,
+		scope: &ScopeSettings,
+		request: &egress::ServiceRequest,
+	) -> Result<DispatchPermit, Error> {
+		use aidash_application::external_operations::{Action, DispatchDecision};
+		use aidash_domain::{ConnectionScope, consent::CallEffect, external_operations::Payload};
+		let destination = match (request.service.as_str(), request.method.as_str()) {
+			("images", "GET") => IMAGE_HOST,
+			("direct", "GET") => "127.0.0.1",
+			_ => return Err(Error::Unauthorized),
+		};
+		let mut state = self.state.lock().unwrap();
+		let now = chrono::Utc::now();
+		let owner = state.workspace.owner_identity_id;
+		let connection_id = Uuid::new_v4().into();
+		state.add_connection(
+			owner,
+			ConnectionScope {
+				connection_id,
+				workspace_id: scope.id.workspace_id,
+				destinations: [destination.into()].into(),
+				operations: ["GET".into()].into(),
+				revoked_at: None,
+			},
+		)?;
+		let effect = CallEffect::KnownRead;
+		let op = state.reserve_external(
+			self.run,
+			Action {
+				request: None,
+				connection_id,
+				operation: request.method.clone(),
+				target: request.target(),
+				payload: Payload {
+					destination: destination.into(),
+					arguments: serde_json::to_value(egress::ServiceArguments {
+						request: request.clone(),
+						upload: vec![],
+					})?,
+				},
+				effect,
+				claim: None,
+				attempt_id: None,
+			},
+			now,
+		)?;
+		let DispatchDecision::Send(permit) =
+			state.dispatch_external(self.run, op.id, effect, now)?
+		else {
+			panic!("a known read needs a permit")
+		};
+		aidash_application::egress::Transfer::admit(&state, scope, &request.service, &permit, now)?;
+		Ok(*permit)
+	}
+}
+
 #[tokio::test]
 async fn the_egress_gateway_forwards_a_scratch_space_secret_service_and_not_a_plain_one() {
 	let h = Harness::new().await;
-	h.put_secret("tenant-a", "image-key", &[IMAGE_HOST]).await;
-	let space = Uuid::new_v4();
+	h.put_secret("image-key", &[IMAGE_HOST]).await;
+
 	let route = match h
 		.service
 		.resolve(
-			"tenant-a",
+			h.lease.run.workspace_id,
 			"image-key",
 			IMAGE_ENDPOINT,
 			Some(SecretCall {
 				destination: endpoint_destination(IMAGE_ENDPOINT).unwrap(),
 				methods: vec!["GET".into(), "POST".into()],
 				attach: Attach::Bearer,
-				subject: SecretSubject::ScratchSpace {
-					tenant: "tenant-a".into(),
-					node: "node-a".into(),
-					space,
-				},
+				subject: SecretSubject::Run(h.lease.subject()),
 				max_response_bytes: None,
 			}),
 		)
@@ -1064,6 +1284,7 @@ async fn the_egress_gateway_forwards_a_scratch_space_secret_service_and_not_a_pl
 	};
 	let log = Arc::new(GatewayLog::default());
 	let scopes = Arc::new(GatewayScopes {
+		lease: h.lease.clone(),
 		direct_base: format!("{}/", h.upstream_base),
 		route: Some(route),
 		log: log.clone(),
@@ -1074,7 +1295,10 @@ async fn the_egress_gateway_forwards_a_scratch_space_secret_service_and_not_a_pl
 	let gateway = tokio::spawn(egress::serve_with_scopes(
 		listener,
 		scopes,
-		Default::default(),
+		egress::GatewaySettings {
+			services: Some(h.lease.clone()),
+			..Default::default()
+		},
 		receiver,
 	));
 	// The Pod process reaches the gateway only as its HTTP proxy.
@@ -1144,15 +1368,15 @@ async fn the_egress_gateway_forwards_a_scratch_space_secret_service_and_not_a_pl
 }
 
 // ---------------------------------------------------------------------------
-// A.4 A token is bound to its destination and its Tenant Secret, and token
+// A.4 A token is bound to its destination and its Workspace Secret, and token
 // kinds/audiences/issuers are separate.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn tokens_are_refused_for_another_destination_secret_kind_audience_or_issuer() {
 	let h = Harness::new().await;
-	let a = h.put_secret("tenant-a", "search", &[HTTP_HOST]).await;
-	let b = h.put_secret("tenant-a", "other", &["other.test"]).await;
+	let a = h.put_secret("search", &[HTTP_HOST]).await;
+	let b = h.put_secret("other", &["other.test"]).await;
 	assert_ne!(a.id, b.id);
 
 	let minted = |grant: SecretCallGrant| {
@@ -1161,13 +1385,13 @@ async fn tokens_are_refused_for_another_destination_secret_kind_audience_or_issu
 	};
 	// A token minted for secret A and destination A.
 	let route_a = minted(SecretCallGrant {
-		tenant: "tenant-a".into(),
+		workspace_id: h.lease.run.workspace_id,
 		secret: a.id,
 		version: "1".into(),
 		destination: endpoint_destination(HTTP_ENDPOINT).unwrap(),
 		methods: vec!["GET".into(), "POST".into()],
 		attach: Attach::Bearer,
-		subject: run_subject(),
+		subject: SecretSubject::Run(h.lease.subject()),
 		max_response_bytes: None,
 	})
 	.await;
@@ -1190,13 +1414,13 @@ async fn tokens_are_refused_for_another_destination_secret_kind_audience_or_issu
 	// A token the real adapter mints with secret A for another destination is
 	// refused by the sealed hosts, even though the signature and claims are valid.
 	let cross_destination = minted(SecretCallGrant {
-		tenant: "tenant-a".into(),
+		workspace_id: h.lease.run.workspace_id,
 		secret: a.id,
 		version: "1".into(),
 		destination: endpoint_destination("https://other.test/v1/tools/invoke").unwrap(),
 		methods: vec!["POST".into()],
 		attach: Attach::Bearer,
-		subject: run_subject(),
+		subject: SecretSubject::Run(h.lease.subject()),
 		max_response_bytes: None,
 	})
 	.await;
@@ -1214,13 +1438,13 @@ async fn tokens_are_refused_for_another_destination_secret_kind_audience_or_issu
 	// A token minted for secret B while the call names secret A is refused the
 	// same way.
 	let cross_secret = minted(SecretCallGrant {
-		tenant: "tenant-a".into(),
+		workspace_id: h.lease.run.workspace_id,
 		secret: b.id,
 		version: "1".into(),
 		destination: endpoint_destination(HTTP_ENDPOINT).unwrap(),
 		methods: vec!["POST".into()],
 		attach: Attach::Bearer,
-		subject: run_subject(),
+		subject: SecretSubject::Run(h.lease.subject()),
 		max_response_bytes: None,
 	})
 	.await;
@@ -1237,7 +1461,7 @@ async fn tokens_are_refused_for_another_destination_secret_kind_audience_or_issu
 
 	// Wrong audience, wrong issuer for this kid, and the provider token kind are
 	// all broker rejections.
-	let mut wrong_audience = h.claims("tenant-a", a.id, "https://upstream.test", "/v1/tools/");
+	let mut wrong_audience = h.claims(a.id, "https://upstream.test", "/v1/tools/");
 	wrong_audience.aud = "other".into();
 	let refused = h
 		.forward(
@@ -1249,7 +1473,7 @@ async fn tokens_are_refused_for_another_destination_secret_kind_audience_or_issu
 		.await;
 	assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
 
-	let mut wrong_issuer = h.claims("tenant-a", a.id, "https://upstream.test", "/v1/tools/");
+	let mut wrong_issuer = h.claims(a.id, "https://upstream.test", "/v1/tools/");
 	wrong_issuer.iss = "aidash-worker".into();
 	let refused = h
 		.forward(
@@ -1270,21 +1494,17 @@ async fn tokens_are_refused_for_another_destination_secret_kind_audience_or_issu
 		exp: now() + 60,
 		jti: Uuid::new_v4(),
 		kid: KID.into(),
-		tenant: "tenant-a".into(),
+		workspace_id: h.lease.run.workspace_id.get(),
 		provider: "openrouter".into(),
 		credential: Uuid::new_v4(),
 		version: "1".into(),
-		sub: TokenSubject::Run {
-			run: "run-w7".into(),
-			call: Uuid::new_v4(),
-		},
+		sub: TokenSubject::Run(h.lease.subject()),
 		ops: vec![Operation::Chat],
 		model: "author/model".into(),
 		output_limit: Some(aidash_capability::OutputLimit::Capped(10)),
 		max_output_tokens: None,
 		cache_breakpoints: false,
 		extended_cache_ttl: false,
-		hosts: vec![],
 	};
 	let provider_token = mint(&provider, h.signer.as_ref()).await.unwrap();
 	let refused = h
@@ -1304,6 +1524,42 @@ async fn tokens_are_refused_for_another_destination_secret_kind_audience_or_issu
 	);
 }
 
+#[tokio::test]
+async fn takeover_invalidates_a_signed_secret_route_while_its_version_is_cached() {
+	let h = Harness::new().await;
+	let secret = h.put_secret("search", &[HTTP_HOST]).await;
+	let claims = h.claims(secret.id, "https://upstream.test", "/v1/tools/");
+	let token = h.mint(&claims).await;
+	let path = "/v1/forward/invoke";
+	let response = h.forward(token.expose_secret(), "POST", path, "{}").await;
+	assert_eq!(response.status(), StatusCode::OK);
+	response.bytes().await.unwrap();
+	assert_eq!(h.upstream.calls.load(Ordering::SeqCst), 1);
+	let auth = h.lease.run;
+	let next = h
+		.lease
+		.state
+		.lock()
+		.unwrap()
+		.acquire(
+			auth.task_id,
+			auth.run_id,
+			"replacement",
+			chrono::Duration::minutes(5),
+			chrono::Utc::now() + chrono::Duration::hours(1),
+		)
+		.unwrap();
+	assert_ne!(next.generation, auth.generation);
+	let refused = h.forward(token.expose_secret(), "POST", path, "{}").await;
+	assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+	assert_eq!(
+		refused.headers()["x-aidash-broker-error"],
+		"broker_rejected"
+	);
+	assert_eq!(h.upstream.calls.load(Ordering::SeqCst), 1);
+	assert_eq!(h.store.reads(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // A.5 Sealed hosts are the authority; changing metadata alone cannot move a
 // value, and a sealing Store refuses a hosts-only change.
@@ -1312,10 +1568,10 @@ async fn tokens_are_refused_for_another_destination_secret_kind_audience_or_issu
 #[tokio::test]
 async fn sealed_hosts_and_the_sealing_store_refuse_a_hosts_change_without_the_value() {
 	let h = Harness::new().await;
-	let metadata = h.put_secret("tenant-a", "search", &[HTTP_HOST]).await;
+	let metadata = h.put_secret("search", &[HTTP_HOST]).await;
 	// Simulate the metadata row changing its hosts without re-sealing: the
 	// stored payload still names the old host.
-	let resource = format!("projects/1234/secrets/aidash-test-tsec-{}", metadata.id);
+	let resource = format!("projects/1234/secrets/aidash-test-wsec-{}", metadata.id);
 	h.store.put_payload(
 		&resource,
 		"1",
@@ -1324,12 +1580,7 @@ async fn sealed_hosts_and_the_sealing_store_refuse_a_hosts_change_without_the_va
 			.to_vec(),
 	);
 	let token = h
-		.mint(&h.claims(
-			"tenant-a",
-			metadata.id,
-			"https://upstream.test",
-			"/v1/tools/",
-		))
+		.mint(&h.claims(metadata.id, "https://upstream.test", "/v1/tools/"))
 		.await;
 	let refused = h
 		.forward(
@@ -1352,14 +1603,14 @@ async fn sealed_hosts_and_the_sealing_store_refuse_a_hosts_change_without_the_va
 		h.service
 			.put(
 				outside,
-				"tenant-a",
+				h.lease.run.workspace_id,
 				"search",
 				Put {
 					expected_revision: metadata.revision,
 					value: None,
 					hosts: Some(vec!["new.example.test".into()]),
 				},
-				"actor",
+				h.lease.owner(),
 			)
 			.await
 	})
@@ -1381,36 +1632,38 @@ async fn sealed_hosts_and_the_sealing_store_refuse_a_hosts_change_without_the_va
 #[tokio::test]
 async fn an_unavailable_version_maps_to_the_repairable_secret_unavailable_error() {
 	let h = Harness::new().await;
-	let metadata = h.put_secret("tenant-a", "search", &[HTTP_HOST]).await;
+	let metadata = h.put_secret("search", &[HTTP_HOST]).await;
 	// The value's version is gone while the metadata still names it (a revoke
 	// that has not reached the metadata row, or a destroyed version).
-	let resource = format!("projects/1234/secrets/aidash-test-tsec-{}", metadata.id);
+	let resource = format!("projects/1234/secrets/aidash-test-wsec-{}", metadata.id);
 	h.store.disable_version(&resource, "1");
 	let call = h.call_secret(HTTP_ENDPOINT, &["POST"]).await;
 	let tools = h.tools(&["https://upstream.test"]);
 	let tool = http_tool(HTTP_ENDPOINT);
-	let error =
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async move |outside| {
-				tools
-					.invoke(outside, &tool, json!({}), "call-key", Some(&call))
-					.await
-			},
-		))
-		.await
-		.unwrap_err();
+	let error = test_root(async move |outside| {
+		tools
+			.invoke(outside, &tool, json!({}), "call-key", Some(&call))
+			.await
+	})
+	.await
+	.unwrap_err();
 	assert!(
 		matches!(&error, Error::Invalid(message) if message == "secret_unavailable"),
 		"{error:?}"
 	);
 	assert_eq!(h.upstream.calls.load(Ordering::SeqCst), 0);
 
-	// A deleted Tenant Secret is the same repairable refusal before any broker
+	// A deleted Workspace Secret is the same repairable refusal before any broker
 	// call is minted.
 	test_root(async |outside| {
 		h.service
-			.delete(outside, "tenant-a", "search", metadata.revision, "actor")
+			.delete(
+				outside,
+				h.lease.run.workspace_id,
+				"search",
+				metadata.revision,
+				h.lease.owner(),
+			)
 			.await
 	})
 	.await
@@ -1418,20 +1671,20 @@ async fn an_unavailable_version_maps_to_the_repairable_secret_unavailable_error(
 	let error = match h
 		.service
 		.resolve(
-			"tenant-a",
+			h.lease.run.workspace_id,
 			"search",
 			HTTP_ENDPOINT,
 			Some(SecretCall {
 				destination: endpoint_destination(HTTP_ENDPOINT).unwrap(),
 				methods: vec!["POST".into()],
 				attach: Attach::Bearer,
-				subject: run_subject(),
+				subject: SecretSubject::Run(h.lease.subject()),
 				max_response_bytes: None,
 			}),
 		)
 		.await
 	{
-		Ok(_) => panic!("a deleted Tenant Secret must not resolve"),
+		Ok(_) => panic!("a deleted Workspace Secret must not resolve"),
 		Err(error) => error,
 	};
 	assert!(
@@ -1444,28 +1697,42 @@ async fn an_unavailable_version_maps_to_the_repairable_secret_unavailable_error(
 async fn a_broker_outage_is_an_deployment_administrator_fault_and_never_falls_back_to_a_direct_call()
  {
 	let mut h = Harness::new().await;
-	h.put_secret("tenant-a", "search", &[HTTP_HOST]).await;
+	h.put_secret("search", &[HTTP_HOST]).await;
 	let call = h.call_secret(HTTP_ENDPOINT, &["POST"]).await;
 	// The route was minted; take the broker down before the transport sends it.
 	h.broker_server.abort();
 	let _ = (&mut h.broker_server).await;
 
-	let tools = h.tools(&["https://upstream.test"]);
+	// Count attempted direct TLS connections too. The fixture upstream
+	// only observes requests forwarded by the broker.
+	let direct = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	direct.set_nonblocking(true).unwrap();
+	let client = reqwest::Client::builder()
+		.no_proxy()
+		.resolve(HTTP_HOST, direct.local_addr().unwrap())
+		.timeout(Duration::from_secs(1))
+		.build()
+		.unwrap();
+	let tools = HttpTools::new(
+		h.lease.run.workspace_id,
+		KeylessAccess::permitting(PermittedOrigins::parse(["https://upstream.test"]).unwrap()),
+		ToolClients::new().unwrap().with_test_client(client),
+	);
 	let tool = http_tool(HTTP_ENDPOINT);
-	let error =
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async move |outside| {
-				tools
-					.invoke(outside, &tool, json!({}), "call-key", Some(&call))
-					.await
-			},
-		))
-		.await
-		.unwrap_err();
+	let error = test_root(async move |outside| {
+		tools
+			.invoke(outside, &tool, json!({}), "call-key", Some(&call))
+			.await
+	})
+	.await
+	.unwrap_err();
 	assert!(
 		matches!(&error, Error::BrokerUnavailable { correlation: None }),
 		"{error:?}"
+	);
+	assert_eq!(
+		direct.accept().unwrap_err().kind(),
+		std::io::ErrorKind::WouldBlock
 	);
 	assert_eq!(
 		h.upstream.calls.load(Ordering::SeqCst),
@@ -1477,22 +1744,18 @@ async fn a_broker_outage_is_an_deployment_administrator_fault_and_never_falls_ba
 #[tokio::test]
 async fn a_secret_store_outage_is_broker_unavailable_not_a_direct_read() {
 	let h = Harness::new().await;
-	h.put_secret("tenant-a", "search", &[HTTP_HOST]).await;
+	h.put_secret("search", &[HTTP_HOST]).await;
 	h.store.store_unavailable.store(true, Ordering::SeqCst);
 	let call = h.call_secret(HTTP_ENDPOINT, &["POST"]).await;
 	let tools = h.tools(&["https://upstream.test"]);
 	let tool = http_tool(HTTP_ENDPOINT);
-	let error =
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async move |outside| {
-				tools
-					.invoke(outside, &tool, json!({}), "call-key", Some(&call))
-					.await
-			},
-		))
-		.await
-		.unwrap_err();
+	let error = test_root(async move |outside| {
+		tools
+			.invoke(outside, &tool, json!({}), "call-key", Some(&call))
+			.await
+	})
+	.await
+	.unwrap_err();
 	assert!(
 		matches!(
 			&error,

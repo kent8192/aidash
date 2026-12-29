@@ -1,14 +1,14 @@
-//! The Tenant Secret role of the Credential Broker (ADR 0095, ADR 0096).
+//! The Workspace Secret role of the Credential Broker (ADR 0095, ADR 0096).
 //!
-//! It verifies a Tenant Secret Capability Token, reads the one sealed Secret
+//! It verifies a Workspace Secret Capability Token, reads the one sealed Secret
 //! Store version the token names, checks the token's destination against the
 //! hosts sealed with that version, attaches the value and streams the call.
-//! It never accepts a secret, destination or Tenant from the request, and it
-//! shares no configuration or identity with the Key Material role.
-use crate::{Bucket, upstream::Upstream};
+//! It never accepts a secret, destination or Workspace from the request, and it
+//! uses a different identity from the Key Material role.
+use crate::{Bucket, CredentialVersion, Lease, RunAuthority, upstream::Upstream};
 use aidash_capability::{
 	KeyMaterialError, PublicKeys,
-	tenant_secret::{Attach, SealedSecretSource, SecretClaims, SecretSubject, sealed},
+	workspace_secret::{Attach, SealedSecretSource, SecretClaims, SecretSubject, sealed},
 };
 use aidash_domain::keyless::{Destination, PermittedOrigins};
 use axum::{
@@ -20,7 +20,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use percent_encoding::percent_decode_str;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 use sha2::{Digest, Sha256};
 use std::{
 	collections::{BTreeMap, HashMap},
@@ -46,11 +46,11 @@ pub(crate) const RATE_LIMITED: &str = "rate_limited";
 pub(crate) const BROKER_UNAVAILABLE: &str = "broker_unavailable";
 pub(crate) const UPSTREAM_UNREACHABLE: &str = "upstream_unreachable";
 
-/// The Tenant Secret role's configuration. `issuers` maps each accepted `kid`
+/// The Workspace Secret role's configuration. `issuers` maps each accepted `kid`
 /// to the one issuer that key may speak for; the Key Material role has no
 /// equivalent because it has a single issuer.
 #[derive(Clone)]
-pub struct TenantSecretConfig {
+pub struct WorkspaceSecretConfig {
 	pub byok_project_number: String,
 	pub secret_prefix: String,
 	pub audience: String,
@@ -61,12 +61,12 @@ pub struct TenantSecretConfig {
 	pub burst: u32,
 	pub timeout: Duration,
 }
-impl TenantSecretConfig {
+impl WorkspaceSecretConfig {
 	fn valid(&self) -> bool {
 		!self.byok_project_number.is_empty()
 			&& self.byok_project_number.bytes().all(|b| b.is_ascii_digit())
 			&& self.secret_prefix.starts_with("aidash-")
-			&& self.secret_prefix.ends_with("-tsec-")
+			&& self.secret_prefix.ends_with("-wsec-")
 			&& self
 				.secret_prefix
 				.bytes()
@@ -99,8 +99,8 @@ impl TenantSecretConfig {
 /// the struct never carries a value, a header value or a body.
 #[derive(Debug, serde::Serialize)]
 pub struct SecretCallAudit {
-	pub tenant: String,
-	pub secret: uuid::Uuid,
+	pub workspace_id: uuid::Uuid,
+	pub secret_id: uuid::Uuid,
 	pub version: String,
 	pub host: String,
 	pub path_sha256: String,
@@ -117,8 +117,7 @@ pub trait SecretCallSink: Send + Sync {
 }
 
 struct CachedSealed {
-	hosts: Vec<String>,
-	value: SecretString,
+	value: Arc<sealed::Sealed>,
 	since: Instant,
 }
 pub(crate) struct AuditGuard {
@@ -164,27 +163,29 @@ impl AuditGuard {
 	}
 }
 
-pub struct TenantSecretBroker {
+pub struct WorkspaceSecretBroker {
 	pub(crate) connections: Option<crate::connection::ConnectionBroker>,
-	pub(crate) config: TenantSecretConfig,
+	pub(crate) config: WorkspaceSecretConfig,
 	pub(crate) keys: PublicKeys,
 	pub(crate) source: Arc<dyn SealedSecretSource>,
 	pub(crate) audit: Arc<dyn SecretCallSink>,
+	authority: Arc<dyn RunAuthority>,
 	client: reqwest::Client,
-	cache: Arc<Mutex<HashMap<(String, String), CachedSealed>>>,
-	pub(crate) buckets: Mutex<HashMap<(String, uuid::Uuid), Bucket>>,
+	cache: Arc<Mutex<HashMap<CredentialVersion, CachedSealed>>>,
+	pub(crate) buckets: Mutex<HashMap<(uuid::Uuid, uuid::Uuid), Bucket>>,
 	#[cfg(any(test, feature = "test-support"))]
 	test_origin: Option<String>,
 }
-impl TenantSecretBroker {
+impl WorkspaceSecretBroker {
 	pub fn new(
-		config: TenantSecretConfig,
+		config: WorkspaceSecretConfig,
 		keys: PublicKeys,
 		source: Arc<dyn SealedSecretSource>,
 		audit: Arc<dyn SecretCallSink>,
+		authority: Arc<dyn RunAuthority>,
 	) -> Result<Self, &'static str> {
 		if !config.valid() {
-			return Err("invalid Tenant Secret broker configuration");
+			return Err("invalid Workspace Secret broker configuration");
 		}
 		// Public addresses only, no redirects and no proxy. The resolver refuses
 		// a private answer at connect time even if DNS changes after admission.
@@ -197,6 +198,7 @@ impl TenantSecretBroker {
 			keys,
 			source,
 			audit,
+			authority,
 			client,
 			cache: Arc::default(),
 			buckets: Mutex::default(),
@@ -228,30 +230,33 @@ impl TenantSecretBroker {
 	fn rate_limit(&self, claims: &SecretClaims) -> bool {
 		crate::take_token(
 			&self.buckets,
-			(claims.tenant.clone(), claims.secret),
+			(claims.workspace_id, claims.secret_id),
 			self.config.requests_per_second,
 			self.config.burst,
 		)
 	}
-	async fn sealed(&self, claims: &SecretClaims) -> Result<CachedSealed, KeyMaterialError> {
+	async fn sealed(&self, claims: &SecretClaims) -> Result<Arc<sealed::Sealed>, KeyMaterialError> {
 		let resource = format!(
 			"projects/{}/secrets/{}{}",
-			self.config.byok_project_number, self.config.secret_prefix, claims.secret
+			self.config.byok_project_number, self.config.secret_prefix, claims.secret_id
 		);
-		let identity = (resource.clone(), claims.version.clone());
+		let identity = (
+			claims.workspace_id,
+			claims.secret_id,
+			claims.version.clone(),
+		);
 		{
 			let mut cache = self.cache.lock().unwrap();
 			cache.retain(|_, c| c.since.elapsed() < CACHE_TTL);
 			if let Some(c) = cache.get(&identity) {
-				return Ok(CachedSealed {
-					hosts: c.hosts.clone(),
-					value: c.value.clone(),
-					since: c.since,
-				});
+				return Ok(c.value.clone());
 			}
 		}
-		let bytes = self.source.access(&resource, &claims.version).await?;
-		let opened = sealed::open(&bytes).map_err(|_| KeyMaterialError::Unavailable)?;
+		let bytes = self
+			.source
+			.access(claims.workspace_id, &resource, &claims.version)
+			.await?;
+		let opened = Arc::new(sealed::open(&bytes).map_err(|_| KeyMaterialError::Unavailable)?);
 		let since = Instant::now();
 		{
 			let mut cache = self.cache.lock().unwrap();
@@ -259,8 +264,7 @@ impl TenantSecretBroker {
 				cache.insert(
 					identity.clone(),
 					CachedSealed {
-						hosts: opened.hosts.clone(),
-						value: opened.value.clone(),
+						value: opened.clone(),
 						since,
 					},
 				);
@@ -269,7 +273,7 @@ impl TenantSecretBroker {
 				tokio::spawn(async move {
 					tokio::time::sleep_until(since + CACHE_TTL).await;
 					if let Some(cache) = cache.upgrade() {
-						let mut cache = cache.lock().expect("Tenant Secret cache lock");
+						let mut cache = cache.lock().expect("Workspace Secret cache lock");
 						if cache
 							.get(&identity)
 							.is_some_and(|entry| entry.since == since)
@@ -280,11 +284,7 @@ impl TenantSecretBroker {
 				});
 			}
 		}
-		Ok(CachedSealed {
-			hosts: opened.hosts,
-			value: opened.value,
-			since,
-		})
+		Ok(opened)
 	}
 	fn origin(&self, claims: &SecretClaims) -> String {
 		#[cfg(any(test, feature = "test-support"))]
@@ -295,7 +295,7 @@ impl TenantSecretBroker {
 	}
 }
 
-async fn forward(State(broker): State<Arc<TenantSecretBroker>>, request: Request) -> Response {
+async fn forward(State(broker): State<Arc<WorkspaceSecretBroker>>, request: Request) -> Response {
 	if request.uri().path().starts_with("/v1/connections/") {
 		return crate::connection::operation(broker, request).await;
 	}
@@ -307,8 +307,8 @@ async fn forward(State(broker): State<Arc<TenantSecretBroker>>, request: Request
 		broker.audit.clone(),
 		started,
 		SecretCallAudit {
-			tenant: String::new(),
-			secret: uuid::Uuid::nil(),
+			workspace_id: uuid::Uuid::nil(),
+			secret_id: uuid::Uuid::nil(),
 			version: String::new(),
 			host: String::new(),
 			path_sha256: path_digest(&raw_path),
@@ -367,8 +367,8 @@ async fn forward(State(broker): State<Arc<TenantSecretBroker>>, request: Request
 						exp: c.exp,
 						jti: c.jti,
 						kid: c.kid,
-						tenant: c.tenant,
-						secret: c.connection,
+						workspace_id: c.workspace_id,
+						secret_id: c.connection_id,
 						version,
 						destination,
 						methods,
@@ -381,8 +381,8 @@ async fn forward(State(broker): State<Arc<TenantSecretBroker>>, request: Request
 			}
 		};
 	guard.entry.jti = claims.jti;
-	guard.entry.tenant = claims.tenant.clone();
-	guard.entry.secret = claims.secret;
+	guard.entry.workspace_id = claims.workspace_id;
+	guard.entry.secret_id = claims.secret_id;
 	guard.entry.version = claims.version.clone();
 	guard.entry.subject = subject_kind(&claims.sub).into();
 	let jti = Some(claims.jti);
@@ -413,25 +413,23 @@ async fn forward(State(broker): State<Arc<TenantSecretBroker>>, request: Request
 	if !broker.rate_limit(&claims) {
 		return guard.error(StatusCode::TOO_MANY_REQUESTS, RATE_LIMITED, jti);
 	}
-	let sealed = if connection {
+	let lease = match claims.sub {
+		SecretSubject::Run(run) => Some(Lease::new(&broker.authority, run)),
+		SecretSubject::Operation { .. } | SecretSubject::Workbench { .. } => None,
+	};
+	if !Lease::current(&lease).await {
+		return guard.error(StatusCode::FORBIDDEN, BROKER_REJECTED, jti);
+	}
+	let Some(host) = origin_host(&claims.destination.origin) else {
+		return guard.error(StatusCode::FORBIDDEN, DESTINATION_REFUSED, jti);
+	};
+	guard.entry.host = host;
+	let secret = if connection {
 		let Some(connections) = &broker.connections else {
 			return guard.error(StatusCode::SERVICE_UNAVAILABLE, BROKER_UNAVAILABLE, jti);
 		};
-		match connections
-			.bearer(
-				&broker,
-				claims.secret,
-				&claims.version,
-				&claims.destination.origin,
-				&path,
-			)
-			.await
-		{
-			Ok(value) => CachedSealed {
-				hosts: vec![origin_host(&claims.destination.origin).unwrap_or_default()],
-				value,
-				since: Instant::now(),
-			},
+		match connections.bearer(&broker, &claims, &path).await {
+			Ok(value) => value,
 			Err(code) => {
 				let status = match code {
 					DESTINATION_REFUSED => StatusCode::FORBIDDEN,
@@ -443,7 +441,10 @@ async fn forward(State(broker): State<Arc<TenantSecretBroker>>, request: Request
 		}
 	} else {
 		match broker.sealed(&claims).await {
-			Ok(sealed) => sealed,
+			Ok(sealed) => match sealed.value_for(&claims.destination) {
+				Ok(value) => value.clone(),
+				Err(_) => return guard.error(StatusCode::FORBIDDEN, DESTINATION_REFUSED, jti),
+			},
 			Err(KeyMaterialError::Unavailable) => {
 				return guard.error(StatusCode::NOT_FOUND, SECRET_UNAVAILABLE, jti);
 			}
@@ -452,13 +453,6 @@ async fn forward(State(broker): State<Arc<TenantSecretBroker>>, request: Request
 			}
 		}
 	};
-	let Some(host) = origin_host(&claims.destination.origin) else {
-		return guard.error(StatusCode::FORBIDDEN, DESTINATION_REFUSED, jti);
-	};
-	guard.entry.host = host.clone();
-	if !sealed.hosts.iter().any(|sealed| sealed == &host) {
-		return guard.error(StatusCode::FORBIDDEN, DESTINATION_REFUSED, jti);
-	}
 	let deadline = started + broker.config.timeout;
 	let origin = broker.origin(&claims);
 	let url = match uri.query() {
@@ -484,8 +478,8 @@ async fn forward(State(broker): State<Arc<TenantSecretBroker>>, request: Request
 		}
 	}
 	let attached = match &claims.attach {
-		Attach::Bearer => format!("Bearer {}", sealed.value.expose_secret()),
-		Attach::Header { .. } => sealed.value.expose_secret().to_owned(),
+		Attach::Bearer => format!("Bearer {}", secret.expose_secret()),
+		Attach::Header { .. } => secret.expose_secret().to_owned(),
 	};
 	let mut value = match HeaderValue::from_str(&attached) {
 		Ok(value) => value,
@@ -523,16 +517,20 @@ async fn forward(State(broker): State<Arc<TenantSecretBroker>>, request: Request
 	};
 	// Axum streams the response body after the handler returns; the task that
 	// made the call reads it.
-	let upstream =
-		match crate::broker_root(async |outside| Upstream::send(outside, call, deadline).await)
-			.await
-		{
-			Some(Ok(upstream)) => upstream,
-			Some(Err(error)) if aidash_integrations::keyless::refused(&error) => {
-				return guard.error(StatusCode::FORBIDDEN, DESTINATION_REFUSED, jti);
-			}
-			_ => return guard.error(StatusCode::BAD_GATEWAY, UPSTREAM_UNREACHABLE, jti),
-		};
+	if !Lease::current(&lease).await {
+		return guard.error(StatusCode::FORBIDDEN, BROKER_REJECTED, jti);
+	}
+	let upstream = match crate::broker_root(async |outside| {
+		Upstream::send(outside, call, deadline, lease).await
+	})
+	.await
+	{
+		Some(Ok(upstream)) => upstream,
+		Some(Err(error)) if aidash_integrations::keyless::refused(&error) => {
+			return guard.error(StatusCode::FORBIDDEN, DESTINATION_REFUSED, jti);
+		}
+		_ => return guard.error(StatusCode::BAD_GATEWAY, UPSTREAM_UNREACHABLE, jti),
+	};
 	forward_response(upstream, guard, claims.max_response_bytes)
 }
 
@@ -559,10 +557,12 @@ fn forward_response(
 	if upstream.headers.get(header::CACHE_CONTROL).is_none() {
 		builder = builder.header(header::CACHE_CONTROL, "no-store");
 	}
-	let bytes_out = guard.bytes_out.clone();
 	let output: std::pin::Pin<
 		Box<dyn futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send>,
 	> = Box::pin(async_stream::try_stream! {
+		// Own the guard until the body finishes or the client disconnects. Capturing
+		// only the copied IDs would record the audit before the first chunk.
+		let audit = guard;
 		let mut total = 0u64;
 		let mut complete = true;
 		loop {
@@ -580,28 +580,28 @@ fn forward_response(
 			{
 				let remaining = limit.saturating_sub(total) as usize;
 				if remaining > 0 {
-					bytes_out.fetch_add(remaining as u64, Ordering::Relaxed);
+					audit.bytes_out.fetch_add(remaining as u64, Ordering::Relaxed);
 					yield chunk.slice(..remaining);
 				}
 				tracing::warn!(
-					jti = %guard.entry.jti,
-					tenant = %guard.entry.tenant,
-					secret = %guard.entry.secret,
+					jti = %audit.entry.jti,
+					workspace_id = %audit.entry.workspace_id,
+					secret_id = %audit.entry.secret_id,
 					limit,
-					"Tenant Secret response reached max_response_bytes and the stream was cut"
+					"Workspace Secret response reached max_response_bytes and the stream was cut"
 				);
 				return;
 			}
 			total = total.saturating_add(len);
-			bytes_out.fetch_add(len, Ordering::Relaxed);
+			audit.bytes_out.fetch_add(len, Ordering::Relaxed);
 			yield chunk;
 		}
 		if !complete {
 			tracing::warn!(
-				jti = %guard.entry.jti,
-				tenant = %guard.entry.tenant,
-				secret = %guard.entry.secret,
-				"Tenant Secret response ended before upstream completion"
+				jti = %audit.entry.jti,
+				workspace_id = %audit.entry.workspace_id,
+				secret_id = %audit.entry.secret_id,
+				"Workspace Secret response ended before upstream completion"
 			);
 			Err(std::io::Error::other(
 				"upstream response unavailable or the call timed out",
@@ -711,9 +711,8 @@ fn origin_host(origin: &str) -> Option<String> {
 
 pub(crate) fn subject_kind(subject: &SecretSubject) -> &'static str {
 	match subject {
-		SecretSubject::Run { .. } => "run",
+		SecretSubject::Run(_) => "run",
 		SecretSubject::Operation { .. } => "operation",
-		SecretSubject::ScratchSpace { .. } => "scratch_space",
 		SecretSubject::Workbench { .. } => "workbench",
 	}
 }

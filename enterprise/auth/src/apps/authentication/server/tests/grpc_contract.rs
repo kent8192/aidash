@@ -3,7 +3,7 @@
 // See enterprise/LICENSE.
 
 //! Exercise the actual Auth RPC policies and PostgreSQL state through mTLS.
-use aidash_application::{Error as ApplicationError, ports::accounts::Authority};
+use aidash_application::Error as ApplicationError;
 use aidash_domain::ForbiddenReason;
 use aidash_integrations::authentication::{
 	Client, Settings,
@@ -207,7 +207,7 @@ async fn actual_auth_grpc_preserves_session_stop_and_administrator_boundaries() 
 	));
 	assert!(
 		administrator
-			.restore_account(command)
+			.restore_account(command.clone())
 			.await
 			.unwrap()
 			.into_inner()
@@ -229,4 +229,28 @@ async fn actual_auth_grpc_preserves_session_stop_and_administrator_boundaries() 
 	));
 	let fresh = client.origin_binding(fixture.identity.id).await.unwrap();
 	assert_eq!(fresh.suspension_epoch, Some(1));
+	assert!(
+		client
+			.resume_suspended_origin(&original, 1)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	administrator
+		.suspend_account(command.clone())
+		.await
+		.unwrap();
+	let resume = AccountAdministrationRequest {
+		resume_paused_work: true,
+		..command
+	};
+	administrator.restore_account(resume.clone()).await.unwrap();
+	administrator.restore_account(resume).await.unwrap();
+	let resumed = client
+		.resume_suspended_origin(&fresh, 2)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(resumed.suspension_epoch, Some(2));
+	client.validate_bound_origin(&resumed).await.unwrap();
 }

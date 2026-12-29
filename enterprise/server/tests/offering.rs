@@ -5,8 +5,8 @@
 //! The Enterprise `aidash` runs only the Cloud and Dedicated Offerings.
 use std::process::{Command, Output};
 
-/// Run `aidash serve` with only `base.toml` as its settings, and no database.
-fn serve(name: &str, base: &str) -> Output {
+/// OpenAPI reads settings without contacting a database.
+fn schema(name: &str, base: &str) -> Output {
 	let settings = std::env::temp_dir().join(format!(
 		"aidash-enterprise-offering-{}-{name}",
 		std::process::id()
@@ -14,7 +14,7 @@ fn serve(name: &str, base: &str) -> Output {
 	std::fs::create_dir_all(&settings).unwrap();
 	std::fs::write(settings.join("base.toml"), base).unwrap();
 	let output = Command::new(env!("CARGO_BIN_EXE_aidash"))
-		.arg("serve")
+		.arg("openapi")
 		.env_clear()
 		.env("REINHARDT_ENV", "local")
 		.env("REINHARDT_SETTINGS_DIR", &settings)
@@ -29,7 +29,7 @@ const REFUSAL: &str = "the Enterprise build does not run the self-hosted Offerin
 
 #[test]
 fn the_default_offering_is_refused() {
-	let output = serve("default", "");
+	let output = schema("default", "");
 	let stderr = String::from_utf8_lossy(&output.stderr);
 	assert!(!output.status.success());
 	assert!(stderr.contains(REFUSAL), "{stderr}");
@@ -37,7 +37,7 @@ fn the_default_offering_is_refused() {
 
 #[test]
 fn the_self_hosted_offering_is_refused() {
-	let output = serve("self-hosted", "[deployment]\noffering = \"self-hosted\"\n");
+	let output = schema("self-hosted", "[deployment]\noffering = \"self-hosted\"\n");
 	let stderr = String::from_utf8_lossy(&output.stderr);
 	assert!(!output.status.success());
 	assert!(stderr.contains(REFUSAL), "{stderr}");
@@ -46,16 +46,13 @@ fn the_self_hosted_offering_is_refused() {
 #[test]
 fn the_cloud_and_dedicated_offerings_pass_the_build_check() {
 	for offering in ["cloud", "dedicated"] {
-		let output = serve(
+		let output = schema(
 			offering,
-			&format!("[deployment]\noffering = \"{offering}\"\nforbid_plan_connections = true\n"),
+			&format!("[deployment]\noffering = \"{offering}\"\n"),
 		);
 		let stderr = String::from_utf8_lossy(&output.stderr);
-		// The empty settings fail only at the next step, resolving `[core]`.
-		assert!(!stderr.contains("does not run"), "{offering}: {stderr}");
-		assert!(
-			stderr.contains("missing required field `secret_key`"),
-			"{offering}: {stderr}"
-		);
+		assert!(output.status.success(), "{offering}: {stderr}");
+		let spec: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+		assert!(spec["paths"]["/api/workspaces"].is_object());
 	}
 }

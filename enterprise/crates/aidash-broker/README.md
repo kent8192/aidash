@@ -1,16 +1,8 @@
 # Credential Broker
 
-`aidash-capability` contains portable Capability Token contracts;
-`aidash-broker` is a persistence-free Cloud Run binary. Production
-composition uses `aidash-integrations::capability` for minimal GCP REST calls.
-There is no self-hosted broker mode and no GCP SDK dependency. Self-hosted
-workers continue to use environment credentials directly.
-
-Issue [#158](https://github.com/kent8192/aidash/issues/158) owns provider OAuth
-acquisition and retirement of the model-provider Env path under ADR 0006.
-This change preserves that existing path until the cutover. Broker and Cloud
-`ProviderAccess` behavior only reads Key Material already stored by the internal
-application write use cases; it does not expose pasted-key create/rotate APIs.
+`aidash-capability` defines the wire contracts. The `aidash-broker` Cloud Run
+binary calls Google Cloud through `aidash-gcp` and has no database. Self-hosted
+deployments can read pinned versions from the local Store instead.
 
 ## Admission and authority
 
@@ -21,44 +13,41 @@ signing keys never leave KMS. Workers log the `jti` and Token Subject.
 
 The broker verifies injected public keys indexed by `kid`, issuer, its own
 environment audience, a maximum 60-second lifetime, numeric pinned secret
-version, operations, and the model. Expiry is checked only at admission; a
-stream may continue until the inference deadline. Tokens are replayable until
-expiry. There is no single-use or cumulative-spend state.
+version, operations, and the model. Token expiry applies at admission. A
+token can be used more than once until expiry.
+
+Both roles require `AIDASH_BROKER_AUTHORITY_URL` and
+`AIDASH_BROKER_AUTHORITY_TOKEN`. Configure the full HTTPS endpoint ending in
+`/internal/broker/run-active` and the same nonempty bearer token as the server.
+Only loopback IPs may use HTTP. The broker sends the signed `RunSubject`
+(Workspace, Task, Run, execution generation and call) by POST before reading
+a secret and before dispatch. Only HTTP 204 authorizes the call. The broker
+rechecks active transfers every second and closes them if the server rejects
+the generation or cannot be reached. A check times out after two seconds.
 
 Deploy the Broker before Workers start signing the new output policy
 ([ADR 0005](../../../docs/adr/0005-capability-tokens-are-the-only-broker-authentication.md)).
 Legacy numeric grants remain finite. A `ModelDefault` grant has no finite
 Broker ceiling on output per call. Anyone replaying it before expiry can
-consume the provider's full default output on each admitted call. Money
-Budgets record spend after the call. Short expiry, Credential rate limits,
+consume the provider's full default output on each admitted call. The server
+reserves the estimate before dispatch and settles the original attempt when
+the provider reports usage. Short expiry, Credential rate limits,
 model and ZDR pinning, and audit logs limit this exposure or make it visible.
 
-Tenant ownership of a Provider Credential, its active state, and its current
-pinned version are checked by Cloud `ProviderAccess` **before minting**. Runs
-use the Provider Credential ID pinned at admission; maintenance uses the
-mapped local Tenant's current Provider Credential Binding. The signed claims
-are the broker's authority, so it has no database or credential metadata lookup.
-A maintenance Token Subject's Tenant must match the
-claim's Tenant. Ownership rejection tests belong at the mint boundary; broker
-rejection tests check the subject/claim match, malformed credential/version,
-and unavailable secret versions. An unknown Provider Catalog ID returns
-`403 capability_tenant`.
+Cloud `WorkspaceAccess` checks the Workspace, Run generation and active
+credential metadata before minting. Runs use the credential ID pinned at
+admission. Maintenance uses the Workspace's current binding. The broker
+requires the subject and claims to name the same Workspace. An unknown
+Provider Catalog ID returns `403 capability_workspace`.
 
-Run-less Token Subjects record the Maintenance purpose as exactly one of
-`reference_indexing`, `memory_indexing`, `memory_retention`, `memory_reflection`,
-`memory_retrieval` or `script_tool`.
-The call kind is expressed separately by `ops`, so a purpose does not grant
-an operation implicitly. Script tool calls (#1657 decision 17) allow a single
-finite-capped `chat` operation or a separate `discovery` operation with marker
-1 for route and Data Protection catalog lookups; they grant no provider tool,
-cache breakpoint, embedding or decision authority. Deploy a broker that
-recognizes `script_tool` before workers mint that subject. Older brokers refuse
-the unknown signed subject rather than falling back to memory authority.
-The obsolete `memory_embedding` and `memory_model` subjects are rejected.
+Maintenance subjects specify a purpose independently of the operation.
+`reference_indexing`, `memory_indexing` and `memory_retrieval` allow embeddings.
+`script_tool` allows one finite-capped chat operation or a separate discovery
+operation for route and Data Protection catalog lookups.
 
 The broker derives the secret resource exclusively from its configured BYOK
-project number, environment prefix and the signed Provider Credential UUID.
-It never accepts a secret path, upstream base URL or tenant override from an
+project number, environment prefix, signed Provider Credential UUID and Workspace ID.
+It never accepts a secret path, upstream base URL or workspace override from an
 HTTP request. Provider Catalog v1 fixes OpenRouter to
 `https://openrouter.ai/api/v1`; tests replace this privately with a loopback
 provider. Redirects are disabled, and inbound `Host`, forwarding, authorization
@@ -73,7 +62,6 @@ their existing paths unchanged.
 | ---------- | -------------------------------------- | ---------------------- |
 | chat       | `POST /api/v1/chat/completions`        | 1 MiB                  |
 | chat       | `POST /api/v1/responses`               | 1 MiB                  |
-| decision   | `POST /api/v1/systemone`               | 16 MiB                 |
 | discovery  | `GET /api/v1/models/{model}/endpoints` | 2 MiB                  |
 | discovery  | `GET /api/v1/endpoints/zdr`            | 8 MiB                  |
 | embeddings | `POST /api/v1/embeddings`              | 1 MiB                  |
@@ -82,8 +70,7 @@ A Chat or Responses capability signs its output policy. `ModelDefault` requires
 omission of all output limits. `Capped(n)` requires a positive integer at most
 `n` under `max_tokens` for Chat or `max_output_tokens` for Responses. Aliases
 are rejected in both modes. A missing, null, unknown or conflicting claim
-cannot authorize default output. Decisions retain their numeric zero marker,
-discovery requires an empty GET body, and embeddings authorize no completion.
+cannot authorize default output. Discovery requires an empty GET body, and embeddings authorize no completion.
 Generative calls must name the exact model, omit the
 `models` fallback field, and set both `provider.zdr: true` and
 `provider.require_parameters: true`. The latter rejects routing to endpoints
@@ -97,9 +84,7 @@ validator, including single-segment and multiple-
 segment IDs, and must exactly match the signed claim; ZDR discovery is an
 operation-wide catalog. Chat requests are limited to
 16 MiB, as are embedding request bodies, so the application's 8 MiB raw-media
-allowance fits after base64 encoding and JSON framing. Decision requests and responses share that limit: a System
-One exchange carries the fitted history and one answer per question, which only
-the provider's capacity bounds. Other request bodies remain limited to 1 MiB.
+allowance fits after base64 encoding and JSON framing. Other request bodies remain limited to 1 MiB.
 Query strings, absolute URIs, percent-encoded paths, empty segments and
 path traversal are rejected. Violations are rejected, never rewritten.
 OpenRouter's [model fallback list](https://openrouter.ai/docs/guides/routing/model-fallbacks)
@@ -163,7 +148,7 @@ media validation; decoded media across all messages must fit the application's
 8 MiB aggregate and eight-part limits. The separate 16 MiB wire limit remains.
 
 Capability failures use `401` for signature, key, expiry or audience failures,
-and `403` for tenant, credential, operation, model or claim violations:
+and `403` for workspace, credential, operation, model or claim violations:
 `{"error":{"class":"capability_violation","code":"capability_<reason>"}}`.
 Workers must treat these as
 non-retryable configuration/mint errors, including expiry; never re-mint to
@@ -180,36 +165,36 @@ Streams relay chunks before upstream completion without accumulating the body.
 Their total-byte limit equals the non-streaming limit. The total inference
 deadline includes request reads, Key Material lookup, upstream admission and
 response reads. It is at most 3600 seconds. Disconnects and truncated streams
-are audited. Audit entries contain `jti`, subject, Tenant, Provider Credential,
+are audited. Audit entries contain `jti`, subject, Workspace, Provider Credential,
 version, provider, model, operation, status, latency and numeric `prompt_tokens`,
 `completion_tokens` and `total_tokens` fields (omitted when unavailable);
 SSE usage is read from final chunks. Bodies, tokens, arbitrary usage fields and
 Key Material never enter logging. v1 does not write audits back to Aidash.
 
-The in-memory cache uses `(secret, version)` and a 60-second TTL, with
+The in-memory cache uses `(Workspace, credential, version)` and a 60-second TTL, with
 `SecretString` holding Key Material. The per-instance Provider Credential token
 bucket defaults to 5 requests/second and a burst of 20. The minimum burst is 3:
 one media inference makes two concurrent discovery requests and one chat call.
 Runtime and Terraform reject smaller bursts. Cache and rate-limit
 bookkeeping are bounded to 10,000 entries. Cross-instance rates are approximate.
 
-## Tenant Secret role
+## Workspace Secret role
 
-`AIDASH_BROKER_ROLE=tenant-secrets` selects the Tenant Secret role (ADR 0095,
+`AIDASH_BROKER_ROLE=workspace-secrets` selects the Workspace Secret role (ADR 0095,
 ADR 0096). When the variable is absent or empty the binary runs the Key Material
-role described above; any other value fails startup. The Tenant Secret role has
-its own prefix, audience, issuer map and public keys, and shares no
-configuration or identity with the Key Material role.
+role described above; any other value fails startup. The Workspace Secret role has
+its own prefix, audience, issuer map and public keys, and uses a separate
+identity from the Key Material role.
 
-It receives `AIDASH_TENANT_SECRET_PREFIX` (the `aidash-<environment>-tsec-`
-namespace), `AIDASH_SECRET_CALL_AUDIENCE` (`<environment>-tsec`),
+It receives `AIDASH_WORKSPACE_SECRET_PREFIX` (the `aidash-<environment>-wsec-`
+namespace), `AIDASH_SECRET_CALL_AUDIENCE` (`<environment>-wsec`),
 `AIDASH_SECRET_CALL_ISSUERS` (a JSON map from `kid` to the one issuer that key
 may speak for), `AIDASH_CAPABILITY_PUBLIC_KEYS`, `AIDASH_BYOK_PROJECT_NUMBER`
 and the shared rate and timeout variables. `AIDASH_WEBHOOK_VERIFY_ISSUERS`
 contains only the server signing keys. A `kid` absent from the issuer map is
 unknown, and a token whose `iss` disagrees with its `kid`'s issuer is refused.
 
-Workers and the server call `{METHOD} /v1/forward{rest}` with the Tenant Secret
+Workers and the server call `{METHOD} /v1/forward{rest}` with the Workspace Secret
 Capability Token in `x-aidash-secret-call`; inbound `Authorization` is always
 stripped. The broker verifies the token, checks the method against the signed
 `methods`, joins `{rest}` under the signed `path_prefix`, and keeps the raw
@@ -217,10 +202,10 @@ query. Each segment is percent-decoded for checking only: empty or `.`/`..`
 segments, a decoded `/`, `\`, `%`, NUL or another control byte, and malformed or
 double encoding are refused, while the original still-encoded path is
 forwarded. It then reads
-`projects/<project-number>/secrets/<prefix><secret>/versions/<version>` through
-the Tenant Secret source, opens the sealed payload, and requires the token's
+`projects/<project-number>/secrets/<prefix><secret>-<workspace>/versions/<version>` through
+the Workspace Secret source, opens the sealed payload, and requires the token's
 destination host (without its port) to be one of the sealed hosts. Reads are
-cached for 60 seconds by `(resource, version)`. The destination is decided by
+cached for 60 seconds by `(Workspace, secret, version)`. The destination is decided by
 `aidash_domain::keyless::destination` with no permitted private origins: an IP
 literal must be public, and a name is resolved by the public-only client at
 connect time. The outbound client follows no redirects and uses no proxy.
@@ -231,14 +216,19 @@ headers, headers named by the response's `Connection`, and `Content-Length` when
 the body is re-streamed. `cache-control: no-store` is the default when upstream
 sends none. The signed `max_response_bytes`, when present, cuts the response
 stream. `mcp-session-id`, `last-event-id`, `content-type` and `accept` pass
-through. The per-secret token bucket is keyed by Tenant and Tenant Secret.
+through. The per-secret token bucket is keyed by Workspace and Workspace Secret.
+
+Connection calls use a separate token bound to the Workspace and Connection.
+The broker resolves the client and grant in that Workspace. A refresh that may
+have rotated a grant returns `refresh_uncertain` if its response is unreadable
+or the broker could not persist the result. Avoid replaying that refresh.
 
 For Duty webhooks the server calls `POST /v1/webhooks/verify` with the dedicated
 Capability Token in `x-aidash-webhook-verify`, `x-aidash-signature` and the
 original body of at most 256 KiB. The token has its own type and audience and
-names the Tenant, trigger and numeric Secret Manager version. The broker reads
+names the Workspace, Duty and numeric Secret Manager version. The broker reads
 that version without using the forwarding cache, returns `{"valid":true}` or
-`{"valid":false}`, and records `webhook_verify` with Tenant, trigger and result.
+`{"valid":false}`, and records `webhook_verify` with Workspace, Duty and result.
 
 Broker-owned errors are `{"error":"<code>"}` with `x-aidash-broker-error` and,
 once a token is verified, `x-aidash-correlation: <jti>`:
@@ -246,14 +236,16 @@ once a token is verified, `x-aidash-correlation: <jti>`:
 | Code                         | Status | Meaning                                                                             |
 | ---------------------------- | ------ | ----------------------------------------------------------------------------------- |
 | `broker_rejected`            | 401    | signature, key, type, audience, expiry or another claim violation                   |
+| `broker_rejected`            | 403    | Run generation is stale or its status cannot be verified                            |
 | `secret_destination_refused` | 403    | method, path, sealed host or public-address refusal                                 |
 | `secret_unavailable`         | 404    | version missing, disabled or destroyed, or a payload that is not sealed             |
-| `rate_limited`               | 429    | per-Tenant-Secret token bucket                                                      |
+| `rate_limited`               | 429    | per-Workspace Secret bucket                                                         |
+| `refresh_uncertain`          | 502    | a Connection refresh may have rotated a grant                                       |
 | `upstream_unreachable`       | 502    | destination connect, TLS or timeout failure                                         |
 | `broker_unavailable`         | 503    | Secret Store or another broker dependency is unavailable (Deployment Administrator) |
 
 Upstream statuses pass through, including redirects, which are never followed.
-Each request writes one `secret_call` structured line with the Tenant, Tenant
+Each request writes one `secret_call` structured line with the Workspace, Workspace
 Secret, version, destination host, a 16-character SHA-256 path digest, method,
 status, bytes in and out, `jti`, subject kind and duration. Values, header values
 and bodies never enter logging.
@@ -370,12 +362,16 @@ Workers configure `[provider_credentials.broker]` with the module's
 `worker_configuration` (`endpoint`, `issuer`, `audience`, `kid`). Its audience
 must equal the Store's environment. Managed environments put the non-secret
 Store/broker descriptor in VM metadata. Host bootstrap writes it into a
-read-only mounted settings directory and sets `AIDASH_PROVIDER_CREDENTIAL_SETTINGS`;
-Reinhardt composes that source above TOML defaults. Fingerprints remain runtime
-Secret references. Enablement, key-version changes and disablement wait for active
+read-only mounted settings directory and sets `AIDASH_PROVIDER_CREDENTIAL_SETTINGS`.
+Set `provider_credentials.workspace_secret_broker` to the Workspace Secret
+broker's endpoint, issuer, audience and key version. Use a separate audience.
+The server, worker and gateway need the same fingerprint key of at least 32
+bytes through `provider_credentials.fingerprint_key` or
+`AIDASH_PROVIDER_FINGERPRINT_KEY`. They derive a separate Run signing key from it.
+They cannot decrypt Workspace credentials. Enablement, key-version changes and disablement wait for active
 work to drain before reloading application settings, without restarting VM power.
 Startup composes `MetadataTokenSource`,
-`KmsTokenSigner` and `CapabilityIssuer` in the worker process. `TenantAccess`
+`KmsTokenSigner` and `CapabilityIssuer` in the worker process. `WorkspaceAccess`
 reloads active metadata and the current numeric pin on every call; it uses the
 Run's admitted ID or the current local Maintenance binding. Inference adapters
 attach the exact model, operation and approved output bound immediately before
@@ -383,7 +379,6 @@ resolution. BYOK model deadlines above 3600 seconds are rejected at the shared
 Registry registration/import/Marketplace validation boundary and before use.
 BYOK model IDs use catalog path segments with a maximum of 256 bytes, checked
 by the same domain rule at Registry admission and capability minting.
-Env-based deadlines and per-call direct key resolution retain their behavior.
 
 Cloud Run uses internal ingress with its invoker IAM check disabled and default
 egress. Production defaults to 1 minimum instance; other environments use 0.
