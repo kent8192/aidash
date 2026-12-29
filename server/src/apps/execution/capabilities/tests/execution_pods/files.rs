@@ -356,6 +356,7 @@ async fn scratch_file_tools_read_and_search_through_the_runner(#[future] pod: Po
 #[tokio::test]
 async fn a_patch_changes_the_scratch_space_through_the_runner(#[future] pod: Pod) {
 	let p = pod.await;
+	let worker = CapabilityWorker::start(&p);
 	let run = p.admit().await;
 	let space = p.scratch_space(&run).await;
 	let input = json!({
@@ -386,6 +387,7 @@ async fn a_patch_changes_the_scratch_space_through_the_runner(#[future] pod: Pod
 		apply_count(&p.runner.bodies("/v2/files/patch")),
 		apply_count(&patches)
 	);
+	worker.stop().await;
 	p.close().await;
 }
 
@@ -395,6 +397,7 @@ async fn a_patch_changes_the_scratch_space_through_the_runner(#[future] pod: Pod
 #[tokio::test]
 async fn a_patch_that_never_reached_the_helper_is_applied_on_retry(#[future] pod: Pod) {
 	let p = pod.await;
+	let worker = CapabilityWorker::start(&p);
 	let run = p.admit().await;
 	let path = format!("/api/executions/{}/patch", run.id);
 	let input = json!({
@@ -419,6 +422,7 @@ async fn a_patch_that_never_reached_the_helper_is_applied_on_retry(#[future] pod
 			.all(|body| body["claim_id"] == patches[0]["claim_id"]),
 		"{patches:?}"
 	);
+	worker.stop().await;
 	p.close().await;
 }
 
@@ -449,6 +453,7 @@ async fn a_patch_without_an_answer_is_returned_to_the_caller(
 ) {
 	let stops_midway = aftermath == Aftermath::StoppedMidway;
 	let p = pod.await;
+	let worker = CapabilityWorker::start(&p);
 	let run = p.admit().await;
 	let path = format!("/api/executions/{}/patch", run.id);
 	let input = json!({
@@ -485,6 +490,7 @@ async fn a_patch_without_an_answer_is_returned_to_the_caller(
 	assert_eq!(status, 409, "{answered}");
 	assert_eq!(answered["error"]["code"], expected, "{answered}");
 	assert_eq!(p.runner.lock().applied_patches, usize::from(!stops_midway));
+	worker.stop().await;
 	p.close().await;
 }
 
@@ -889,10 +895,7 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		.find(|entry| entry["alias"] == "agent_discover")
 		.unwrap_or_else(|| panic!("Agent discovery missing from {search}"));
 	p.runner.script([
-		call(
-			"capability_load",
-			json!({"alias":discover["alias"],"digest":discover["digest"]}),
-		),
+		call("capability_load", json!({"alias":discover["alias"]})),
 		call("agent_discover", json!({"node": sibling_address})),
 		call(
 			"goal_propose",
@@ -1295,10 +1298,7 @@ async fn a_conductor_completes_from_the_published_file_when_its_last_search_meet
 		"entry_points":["writer"],"exit_points":["writer"],"why_entry_exit":"One writer"
 	});
 	p.runner.script([
-		call(
-			"capability_load",
-			json!({"alias":search["alias"],"digest":search["digest"]}),
-		),
+		call("capability_load", json!({"alias":search["alias"]})),
 		call("goal_propose", json!({"goal":"Write the report."})),
 		call("topology_apply", json!({"document":doc.to_string()})),
 		call("work_handoff", json!({"instruction":"Write report.txt."})),
@@ -1734,12 +1734,7 @@ async fn a_conducted_skill_author_limited_to_shell_and_reads_loads_its_skill(#[f
 		.iter()
 		.find(|result| result["name"] == "Author guide")
 		.unwrap_or_else(|| panic!("Missing bound Skill in {search}"));
-	let load = |entry: &Value| {
-		call(
-			"capability_load",
-			json!({"alias":entry["alias"],"digest":entry["digest"]}),
-		)
-	};
+	let load = |entry: &Value| call("capability_load", json!({"alias":entry["alias"]}));
 	p.runner.script(
 		["shell", "file_read"]
 			.into_iter()
@@ -1760,7 +1755,7 @@ async fn a_conducted_skill_author_limited_to_shell_and_reads_loads_its_skill(#[f
 	}
 	p.runner.script([call(
 		"skill_asset_read",
-		json!({"alias":guide["alias"],"digest":guide["digest"],"path":"references/checklist.md"}),
+		json!({"alias":guide["alias"],"path":"references/checklist.md"}),
 	)]);
 	let asset = participant_tool_result(&p, &harness, "skill-author", "skill_asset_read", 0).await;
 	assert_eq!(

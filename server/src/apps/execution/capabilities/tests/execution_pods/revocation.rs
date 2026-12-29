@@ -57,6 +57,7 @@ async fn shared_space_run(
 async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
 	let mut p = pod.await;
 	let (owner, members, run) = shared_space_run(&mut p, None).await;
+	let worker = CapabilityWorker::start(&p);
 	let search = format!("/api/executions/{}/files/search", run.id);
 	let listing = json!({"scope":"scratch","mode":"path","query":""});
 	let (status, listed) = p.post(&search, listing.clone()).await;
@@ -107,6 +108,7 @@ async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
 	let (status, refused) = p.post(&search, listing).await;
 	assert_ne!(status, 200, "{refused}");
 	assert!(refused.get("matches").is_none(), "{refused}");
+	worker.stop().await;
 	p.close().await;
 }
 
@@ -157,6 +159,8 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 		json!({"role":"assistant","content":r#"{"verdict":"met","reason":"The report is attached."}"#}),
 	]);
 
+	// The worker creates the volume and observes its claim, which the Run waits for.
+	let worker = CapabilityWorker::start(&p);
 	let advance = async {
 		let harness = aidash_server::harness::Harness {
 			federation: p.f.clone(),
@@ -177,7 +181,7 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 		}
 	};
 	let release = async {
-		while p.runner.calls("/v2/pods/ensure") == 0 {
+		while p.runner.calls("/v2/pods/ensure") == 0 || p.runner.calls("/v2/files/manifest") == 0 {
 			sleep(Duration::from_millis(50)).await;
 		}
 		assert_eq!(p.runner.calls("/v2/files/manifest"), 1);
@@ -331,6 +335,7 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 		assert!(judged);
 		assert_eq!(p.runner.calls("/v2/files/read"), 1);
 	}
+	worker.stop().await;
 	p.close().await;
 }
 

@@ -1095,7 +1095,7 @@ async fn load_agent_discovery(scenario: &Scenario) {
 		.unwrap_or_else(|| panic!("Agent discovery missing from {search}"));
 	scenario.responses.lock().unwrap().push_back(call(
 		"capability_load",
-		json!({"alias":discovery_tool["alias"],"digest":discovery_tool["digest"]}),
+		json!({"alias":discovery_tool["alias"]}),
 	));
 }
 
@@ -1696,15 +1696,16 @@ async fn a_conducted_author_can_read_its_bound_skill_asset(
 		.iter()
 		.find(|result| result["name"] == "Author guide")
 		.unwrap_or_else(|| panic!("Missing bound Skill in {search}"));
-	scenario.responses.lock().unwrap().push_back(call(
-		"capability_load",
-		json!({"alias":guide["alias"],"digest":guide["digest"]}),
-	));
+	scenario
+		.responses
+		.lock()
+		.unwrap()
+		.push_back(call("capability_load", json!({"alias":guide["alias"]})));
 	let loaded = participant_result(&scenario, "capability_load").await;
 	assert_eq!(loaded["status"], "loaded", "{loaded}");
 	scenario.responses.lock().unwrap().push_back(call(
 		"skill_asset_read",
-		json!({"alias":guide["alias"],"digest":guide["digest"],"path":"references/checklist.md"}),
+		json!({"alias":guide["alias"],"path":"references/checklist.md"}),
 	));
 	let asset = participant_result(&scenario, "skill_asset_read").await;
 	assert_eq!(

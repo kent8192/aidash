@@ -340,6 +340,68 @@ impl Drop for CapabilityWorker {
 	}
 }
 
+/// The Pod a stub Runner accepted, which its observation poll lists as started
+/// with its claim. A write waits for the worker to observe that claim (#1731).
+#[derive(Clone)]
+struct ObservedPod {
+	claim: &'static str,
+	pod: Arc<std::sync::Mutex<Option<Value>>>,
+}
+
+impl ObservedPod {
+	fn new(claim: &'static str) -> Self {
+		Self {
+			claim,
+			pod: Arc::default(),
+		}
+	}
+
+	/// Answer `pods/ensure` and list the Pod from now on.
+	fn ensure(&self, body: &Value) -> Value {
+		let placement = &body["placement"];
+		*self.pod.lock().unwrap() = Some(json!({
+			"pod_id": placement["pod_id"], "task_layer_id": placement["layer_id"],
+			"pod_generation": body["pod_generation"], "task_generation": body["task_generation"],
+			"uid": "stub-pod", "node": "stub-node", "ready": true, "claim_uid": self.claim,
+			"reservation": null, "capacity": null,
+		}));
+		json!({"protocol":"aidash-runner/3","pod":"stub-pod","claim":self.claim,"claim_uid":self.claim})
+	}
+
+	/// Answer the observation poll.
+	fn observations(&self) -> Value {
+		let pods: Vec<_> = self.pod.lock().unwrap().iter().cloned().collect();
+		let volumes: Vec<_> = pods
+			.iter()
+			.map(
+				|pod| json!({"task_layer_id": pod["task_layer_id"], "claim_uid": self.claim, "bytes": null}),
+			)
+			.collect();
+		json!({
+			"boot": Uuid::from_u128(1), "next": 0,
+			"observed_at": Utc::now().timestamp(),
+			"settled_at": Utc::now().timestamp(), "complete": true,
+			"snapshot": {"pods": pods, "volumes": volumes,
+				"nodes": [{"name": "stub-node", "uid": "n", "boot_id": "b"}]},
+			"observations": [],
+		})
+	}
+}
+
+/// Run the capability worker of `store` until the returned handle is dropped.
+fn start_capability_worker(
+	store: &aidash_server::store::Store,
+	control: WorkerControl,
+) -> CapabilityWorker {
+	CapabilityWorker {
+		stop: control.stop,
+		handle: tokio::spawn(aidash_server::capabilities::operations::run(
+			store.clone(),
+			control.receiver,
+		)),
+	}
+}
+
 #[cfg(feature = "capability-runtime-tests")]
 #[rstest::fixture]
 async fn running_runtime(

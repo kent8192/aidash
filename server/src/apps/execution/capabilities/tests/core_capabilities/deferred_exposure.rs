@@ -2057,10 +2057,7 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 
 	d.script(move |_, context| match events(context).len() {
 		0 => Reply::Call("capability_search", json!({"query":"Skill authoring"})),
-		1 => Reply::Call(
-			"capability_load",
-			json!({"alias":authoring["alias"],"digest":authoring["digest"]}),
-		),
+		1 => Reply::Call("capability_load", json!({"alias":authoring["alias"]})),
 		_ => Reply::Text("Refused as expected."),
 	});
 	let finished = d.drive(handoff.agent_run.id).await;
