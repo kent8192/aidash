@@ -10976,7 +10976,13 @@ async fn assert_migrated_agents_admit(pool: &PgPool, agents: &[(&str, &Value)]) 
 	}
 	let mut catalog = MigratedCatalog { entries };
 	for &(id, raw) in agents {
-		let entry: Entry = serde_json::from_value(raw.clone()).unwrap();
+		let mut entry: Entry = serde_json::from_value(raw.clone()).unwrap();
+		// An Agent written before ADR 0250 names no exposure, and only a new
+		// version of it may run. Name it here, as that version would, because
+		// this helper checks the memory Bindings that the migration left.
+		if entry.config.get("exposure").is_none() {
+			entry.config["exposure"] = json!({"version": "deferred@1"});
+		}
 		let qref = QualifiedRef {
 			registry_deployment: node.into(),
 			id: id.into(),
