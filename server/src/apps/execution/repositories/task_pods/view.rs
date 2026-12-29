@@ -21,7 +21,7 @@ use aidash_application::{
 	scratch::space_base::LayerPatch,
 	tenancy::TenancyScope,
 };
-use aidash_domain::agent_result::Notify;
+use aidash_domain::capabilities::faults::PodFault;
 use aidash_domain::goal::evidence::{ChangedPath, PathChangeKind};
 use aidash_domain::{RunMetadata, capabilities::Digest};
 use materialize::read::ReadyTree;
@@ -138,10 +138,7 @@ pub(crate) async fn scratch_source(
 		);
 	}
 	let Some(layer) = task_layer(&mut **access.tx, space, target).await? else {
-		return Err(Error::NotFound(format!(
-			"Task {target} has no Task Layer in this Scratch Space; it has written nothing here."
-		))
-		.into());
+		return Err(PodFault::NoTaskLayer { task: target }.into());
 	};
 	saved_layer(access, &layer, asked).await
 }
@@ -162,8 +159,12 @@ pub(super) async fn saved_layer(
 		layer.discarded_at,
 		layer.discarded_by.as_deref(),
 	) {
-		let notice = unsaved::discarded_notice(target, by, at).notice().render();
-		return Err(Error::NotFound(notice).into());
+		return Err(PodFault::TaskLayerDiscarded {
+			task: target,
+			by: by.to_owned(),
+			at,
+		}
+		.into());
 	}
 	// A stopped or released Layer is read from its last saved tree; one that
 	// never saved anything shows what it started from. A Stowed Layer reads
@@ -394,11 +395,9 @@ impl Read {
 					_ => None,
 				};
 				tx.commit().await?;
-				let version = version.ok_or_else(|| {
-					Error::NotFound(format!(
-						"{reason} No saved tree is readable for Task {}.",
-						layer.task_id
-					))
+				let version = version.ok_or_else(|| PodFault::NoSavedTree {
+					task: layer.task_id,
+					reason: reason.to_owned(),
 				})?;
 				match tree {
 					Some(tree) => (tree.names(), tree.draw(store).await?.0),

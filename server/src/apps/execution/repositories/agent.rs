@@ -1523,6 +1523,16 @@ impl ExecutionHome for NativeHome {
 		})
 		.await
 	}
+	async fn prerequisite_status(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<TaskStatus> {
+		self.ask(outside, move |home, outside| {
+			Box::pin(async move { home.prerequisite_status(outside, id).await })
+		})
+		.await
+	}
 	async fn read_record(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

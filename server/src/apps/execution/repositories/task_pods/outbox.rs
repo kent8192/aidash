@@ -12,6 +12,7 @@
 use super::*;
 use crate::apps::execution::models::task_pods::TaskLayerCommand;
 use crate::apps::execution::repositories::blob_fencing::{self, staging};
+use crate::apps::execution::repositories::operations;
 use crate::database::sweep;
 use aidash_application::OutsideTx;
 use aidash_application::ports::blob_store::{
@@ -878,6 +879,25 @@ async fn run_layer_with_outside(
 				// slot moves on and drops it.
 				Err(error) => {
 					tracing::debug!(%error, layer_id = %layer_id, "Task Pod ensure repeats");
+					// A worker asks for the Pod itself only once the volume has
+					// a claim. Before that, this is the only place that hears
+					// the refusal, so the commands waiting here learn it now.
+					if claim_uid.is_none()
+						&& let ExecutionPodError::Remote {
+							code: code @ ExecutionPodErrorCode::AdmissionFailed,
+							message,
+							..
+						} = error
+					{
+						operations::pods::refuse_prepared(
+							outside,
+							store,
+							current.layer.task_id,
+							code,
+							&message,
+						)
+						.await?;
+					}
 					Ok(repeat)
 				}
 			}

@@ -1011,6 +1011,14 @@ pub trait ExecutionHome: Send + Sync {
 		agent: &Entry,
 	) -> Result<Task>;
 	async fn transition(&self, outside: &mut crate::OutsideTx, next: TaskStatus) -> Result<Task>;
+	/// Where `id`, a Task that must finish before this Run's Task, stands. Only
+	/// the state: what that Task says reaches this Run as a Run Input or not at
+	/// all (ADR 0221), so it is no read of the Run.
+	async fn prerequisite_status(
+		&self,
+		outside: &mut crate::OutsideTx,
+		id: Uuid,
+	) -> Result<TaskStatus>;
 	async fn read_record(
 		&self,
 		outside: &mut crate::OutsideTx,

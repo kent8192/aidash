@@ -38,6 +38,27 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// Whether `task` still waits for a Task it depends on. One that ended without
+/// a result never lets it start.
+async fn waits_for_prerequisites(
+	home: &dyn ExecutionHome,
+	outside: &mut aidash_application::OutsideTx,
+	task: &Task,
+) -> Result<bool> {
+	let mut waiting = false;
+	for id in &task.dependencies {
+		let status = home.prerequisite_status(outside, *id).await?;
+		if matches!(
+			status,
+			TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Abandoned
+		) {
+			return Err(Error::Invalid(format!("dependency {id} is {status}")));
+		}
+		waiting |= status != TaskStatus::Completed;
+	}
+	Ok(waiting)
+}
+
 fn descriptor_config<'a>(context: &'a Context, identity: &QualifiedRef) -> Option<&'a Value> {
 	let snapshot = context.binding_snapshot.as_ref()?;
 	snapshot
@@ -2563,34 +2584,14 @@ impl<'a> Executor<'a> {
 		match run.state.clone() {
 			RunState::Ready(_) => {
 				let task = home.task(outside).await?;
-				if !task.dependencies.is_empty() {
-					let mut waiting = false;
-					for id in &task.dependencies {
-						let dependency: Task = serde_json::from_value(
-							home.read_record(outside, "task", &id.to_string()).await?,
-						)?;
-						if matches!(
-							dependency.status,
-							aidash_domain::TaskStatus::Failed
-								| aidash_domain::TaskStatus::Cancelled
-								| aidash_domain::TaskStatus::Abandoned
-						) {
-							return Err(Error::Invalid(format!(
-								"dependency {} is {}",
-								dependency.id, dependency.status
-							)));
-						}
-						waiting |= dependency.status != aidash_domain::TaskStatus::Completed;
-					}
-					if waiting {
-						run.state = RunState::Waiting(Box::new(WaitingState::Dependencies {
-							wake_at: chrono::Utc::now() + chrono::Duration::seconds(2),
-							resume: ReadyState {},
-						}));
-						timings::outcome("waiting_for_dependencies");
-						store.save_run(run, token, RunEventKind::Waiting).await?;
-						return Ok(());
-					}
+				if waits_for_prerequisites(&*home, outside, &task).await? {
+					run.state = RunState::Waiting(Box::new(WaitingState::Dependencies {
+						wake_at: chrono::Utc::now() + chrono::Duration::seconds(2),
+						resume: ReadyState {},
+					}));
+					timings::outcome("waiting_for_dependencies");
+					store.save_run(run, token, RunEventKind::Waiting).await?;
+					return Ok(());
 				}
 				home.claim(outside,&task, &entry).await?;
 				home.transition(outside, aidash_domain::TaskStatus::Running).await?;

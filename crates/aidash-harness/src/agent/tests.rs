@@ -1286,6 +1286,13 @@ impl ExecutionHome for Backend {
 		self.0.task.lock().unwrap().status = next;
 		Ok(self.task_value())
 	}
+	async fn prerequisite_status(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_id: Uuid,
+	) -> Result<TaskStatus> {
+		Ok(self.0.dependency_status.expect("dependency status"))
+	}
 	async fn read_record(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,

@@ -1153,7 +1153,7 @@ async fn run_owner(
 /// Whether an input `run` has not read yet wakes its wait. The filter is the
 /// one the scheduler and the delivery use: a passive team notice that leaves
 /// a team wait parked proves no progress (ADR 0231).
-async fn unread_input(tx: &mut dyn TransactionExecutor, run: &Run) -> Result<bool> {
+pub(super) async fn unread_input(tx: &mut dyn TransactionExecutor, run: &Run) -> Result<bool> {
 	let filter = aidash_domain::WaitFilter::from_recovery(&run.recovery).inputs();
 	Ok(native::query_scalar::<i64>(
 		&waking_inputs(run.id, run.observed_input_seq, filter)

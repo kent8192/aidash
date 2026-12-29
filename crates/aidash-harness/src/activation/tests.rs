@@ -195,6 +195,7 @@ fn driver(repository: &Repository) -> Arc<Runtime> {
 			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
+			test_fixed_recovery: false,
 		},
 		true,
 	)
@@ -539,6 +540,7 @@ async fn idle_worker_slots_share_one_recovery_scan_per_cadence(repository: Repos
 			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
+			test_fixed_recovery: false,
 		},
 		true,
 	);
@@ -595,6 +597,7 @@ async fn slow_idle_scan_waits_a_full_cadence_after_completion(mut repository: Re
 			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
+			test_fixed_recovery: false,
 		},
 		true,
 	);
@@ -1124,6 +1127,7 @@ async fn bounded_idle_sleep_respects_deadlines_caps_and_anti_spin_floor() {
 			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
+			test_fixed_recovery: false,
 		},
 		true,
 	);
@@ -1202,6 +1206,7 @@ async fn notify_recovery_prevents_lost_wakeup_mid_scan_and_while_sleeping() {
 			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
+			test_fixed_recovery: false,
 		},
 		true,
 	);
@@ -1248,6 +1253,7 @@ async fn nats_targeted_claim_is_independent_of_60s_recovery_sleep_and_releases_a
 			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
+			test_fixed_recovery: false,
 		},
 		true,
 	);
@@ -1306,6 +1312,7 @@ async fn safety_net_audit_runs_every_60s_and_advances_recovered_run() {
 			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
+			test_fixed_recovery: false,
 		},
 		true,
 	);
@@ -1347,6 +1354,7 @@ fn idle_runtime(state: &Arc<WakeState>) -> Arc<Runtime> {
 			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
+			test_fixed_recovery: false,
 		},
 		true,
 	)

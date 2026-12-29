@@ -4028,6 +4028,7 @@ impl WorkerAuthority {
 					aidash_domain::ForbiddenReason::LocalRunOnly,
 				));
 			}
+			let mut before_restore = Some(before_restore);
 			let mut call = self.call(outside).await?;
 			let result = if name == "drive_search" {
 				use crate::apps::drives::index::{SearchPlan, finish_search, prepare_search};
@@ -4176,6 +4177,9 @@ impl WorkerAuthority {
 				}
 				.await;
 				let retaken = if !call.opened() && !call.is_held() {
+					if let Some(pause) = before_restore.take() {
+						pause.await;
+					}
 					self.retake(outside, &mut call).await
 				} else {
 					Ok(())
@@ -4206,7 +4210,9 @@ impl WorkerAuthority {
 				// A Drive copy or publication may already have committed. Loss
 				// of the step's authority must leave the invocation STARTED
 				// and withhold its receipt, never report a rejected call.
-				before_restore.await;
+				if let Some(pause) = before_restore.take() {
+					pause.await;
+				}
 				self.retake(outside, &mut call)
 					.await
 					.map_err(authority_gone_after_effect)?;
@@ -5992,6 +5998,32 @@ impl WorkerAuthority {
 		self.worker_thread_record(outside, thread, kind, id, false)
 			.await
 			.map(|(record, _)| record)
+	}
+
+	/// The state of a Task in the Run's own Thread, and nothing else of it.
+	pub(crate) async fn prerequisite_status(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		thread: Uuid,
+		id: Uuid,
+	) -> Result<TaskStatus> {
+		use crate::apps::workspaces::models::Task as TaskRecord;
+		use reinhardt::db::orm::Model as _;
+		let mut phase = self.phase(outside).await?;
+		let result = async {
+			let access: &mut Access = &mut phase;
+			TaskRecord::objects()
+				.filter(TaskRecord::field_id().eq(id))
+				.filter(TaskRecord::field_thread_id().eq(thread))
+				.all_with_executor(access.tx.native_mut())
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?
+				.pop()
+				.map(|row| Task::from(row).status)
+				.ok_or_else(|| Error::NotFound("Task to finish first".into()))
+		}
+		.await;
+		phase.finish(result).await
 	}
 
 	async fn worker_thread_record(

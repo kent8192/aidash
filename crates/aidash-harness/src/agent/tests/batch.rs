@@ -1040,6 +1040,13 @@ impl ExecutionHome for Bench {
 	) -> Result<Task> {
 		unexpected("ExecutionHome.transition")
 	}
+	async fn prerequisite_status(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_id: Uuid,
+	) -> Result<TaskStatus> {
+		unexpected("ExecutionHome.prerequisite_status")
+	}
 	async fn read_record(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
