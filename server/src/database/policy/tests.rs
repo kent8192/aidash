@@ -65,6 +65,26 @@ const RETIRED: &[&str] = &[
 	"duty_pending_events",
 	// Unconfirmed Node stops moved into the Subnode Journal (#1732, ADR 0218).
 	"task_plan_node_stops",
+	// The retired Built-in Memory engine (ADR 0241, ADR 0242).
+	"memory_bank_decay",
+	"memory_bank_policy_changes",
+	"memory_bank_settings",
+	"memory_candidate_reviews",
+	"memory_candidates",
+	"memory_dependencies",
+	"memory_history",
+	"memory_publications",
+	"memory_purge_jobs",
+	"memory_receipts",
+	"memory_receiver_caches",
+	"memory_remote_reads",
+	"memory_run_read_gates",
+	"memory_run_reads",
+	"memory_tenant_scope",
+	"memory_unit_origins",
+	"memory_unit_retention",
+	"memory_unit_run_origins",
+	"memory_units",
 ];
 
 /// Tables renamed after their policy migration ran: Schedules became Duties

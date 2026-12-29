@@ -426,6 +426,9 @@ struct Entry {
 	last_probed_seq: u64,
 	begin_pending: bool,
 	blocker: Option<ProbeBlocker>,
+	/// The runtime of the test that registered it.
+	#[cfg(test)]
+	runtime: Option<tokio::runtime::Id>,
 }
 
 /// Hard ceiling on dedicated cleanup-observer connections process-wide; each
@@ -1347,8 +1350,21 @@ pub(super) fn await_backend_termination(identity: &BackendIdentity) {
 }
 
 #[cfg(test)]
+fn test_runtime() -> Option<tokio::runtime::Id> {
+	tokio::runtime::Handle::try_current()
+		.ok()
+		.map(|handle| handle.id())
+}
+
+/// The disposals the calling test still waits for. Each test has a runtime of
+/// its own, so one that runs beside it does not change the count.
+#[cfg(test)]
 pub(crate) fn in_flight_count() -> usize {
-	lock_in_flight().len()
+	let runtime = test_runtime();
+	lock_in_flight()
+		.values()
+		.filter(|entry| entry.runtime == runtime)
+		.count()
 }
 
 #[cfg(test)]
@@ -1468,6 +1484,8 @@ impl PendingDisposal {
 					last_probed_seq: 0,
 					begin_pending: self.begin_pending,
 					blocker: None,
+					#[cfg(test)]
+					runtime: test_runtime(),
 				},
 			);
 			update_flag(&map);
@@ -3421,6 +3439,7 @@ mod tests {
 						last_probed_seq: 0,
 						begin_pending: false,
 						blocker: None,
+						runtime: test_runtime(),
 					},
 				);
 				update_flag(&map);

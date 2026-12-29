@@ -1087,7 +1087,8 @@ async fn wipe_pending_space_commits_discards_before_legacy_purge_without_holding
 	assert!(layer.thread_deleted);
 	assert!(layer.discarded);
 	assert!(layer.task_ended);
-	assert_eq!(layer.state, LayerState::Saving.as_str());
+	// Discarded files need no copy: the Pod stops and its volume goes with it.
+	assert_eq!(layer.state, LayerState::Releasing.as_str());
 	let warm_row = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(warm_id))
 		.all_with_executor(&mut *tx)

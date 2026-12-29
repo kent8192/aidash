@@ -300,7 +300,14 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 
 		// Reaching the original deadline via Tick drains the Pod and queues StopPod;
 		// without confirmed termination it remains Draining and cannot be replaced.
+		// The Runner has renewed the Pod's lease until then.
 		let deadline_at = DateTime::<Utc>::from_timestamp(first + 86400, 0).unwrap();
+		let mut renewed = replayed;
+		renewed.lease_expires_at = Some(deadline_at + LEASE_DURATION);
+		TaskPod::objects()
+			.save_with_executor(&mut *tx, &renewed)
+			.await
+			.unwrap();
 		let tick_applied = lifecycle::apply(&mut tx, resumed.layer_id, &Event::Tick, deadline_at)
 			.await
 			.unwrap()

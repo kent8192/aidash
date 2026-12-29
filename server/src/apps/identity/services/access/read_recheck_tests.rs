@@ -1127,8 +1127,8 @@ async fn the_decision_page_names_the_run(#[future] database: DatabaseFixture) {
 async fn running_targets(fixture: &Fixture) -> (Uuid, Uuid) {
 	let driver = fixture.driver();
 	let area = Uuid::new_v4();
-	sqlx::query("INSERT INTO core_execution_scopes (id,tenant,home_node,agent_id,owner,thread_id,state) VALUES ($1,'acme',$2,'fixture','reader',$3,'running')")
-		.bind(area).bind(DEPLOYMENT).bind(fixture.thread)
+	sqlx::query("INSERT INTO core_execution_scopes (id,tenant,home_node,agent_id,owner,thread_id,state) SELECT $1,'acme',home_node,'fixture','reader',thread_id,'running' FROM task_executions WHERE id=$2")
+		.bind(area).bind(fixture.run)
 		.execute(driver).await.unwrap();
 	let operation = Uuid::new_v4();
 	sqlx::query("INSERT INTO core_operations (id,area_id,run_id,tenant,principal,credential_id,subjects,request_key,digest,kind,state,epoch,generation,revision,policy_revision,input,result) VALUES ($1,$2,$3,'acme','reader',$4,$5,$1::text,'digest','shell','prepared',1,1,1,1,'{}','{}')")

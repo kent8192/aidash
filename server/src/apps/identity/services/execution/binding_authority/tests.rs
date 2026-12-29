@@ -15,7 +15,7 @@ use crate::{
 	tenant_roots,
 };
 use aidash_application::{
-	Error, Result,
+	Error, OutsideTx, Result,
 	authorization::{
 		catalog::{CatalogChange, set_in_with_restriction},
 		refusal_note,
@@ -160,9 +160,13 @@ impl Step {
 			.unwrap()
 	}
 
+	async fn admit(&self, calls_tools: bool) -> Guard {
+		test_root(async |outside| self.admit_in(outside, calls_tools).await).await
+	}
+
 	/// Admit a step that thinks, or one that calls tools and so keeps its
 	/// transaction.
-	async fn admit(&self, calls_tools: bool) -> Guard {
+	async fn admit_in(&self, outside: &mut OutsideTx, calls_tools: bool) -> Guard {
 		let mut run = self.run.clone();
 		if calls_tools {
 			run.state = RunState::ToolCall(Box::new(ToolCallState {
@@ -180,13 +184,15 @@ impl Step {
 				..Default::default()
 			}));
 		}
-		test_root(async |outside| Guard::begin(outside, &self.f, &run).await)
-			.await
-			.unwrap()
+		Guard::begin(outside, &self.f, &run).await.unwrap()
+	}
+
+	async fn tools(&self, guard: &Guard) -> Result<Tools> {
+		test_root(async |outside| self.tools_in(outside, guard).await).await
 	}
 
 	/// The tools of a step, resolved as the worker resolves them.
-	async fn tools(&self, guard: &Guard) -> Result<Tools> {
+	async fn tools_in(&self, outside: &mut OutsideTx, guard: &Guard) -> Result<Tools> {
 		let resolver = PinnedResolver {
 			providers: Arc::new(Providers {
 				federation: self.f.clone(),
@@ -196,7 +202,7 @@ impl Step {
 			authority: guard.binding_authority(),
 			sessions: None,
 		};
-		test_root(async |outside| resolver.tools(outside, &self.run).await).await
+		resolver.tools(outside, &self.run).await
 	}
 
 	async fn available<'a>(
@@ -238,11 +244,14 @@ impl Step {
 		tenant_roots::replace_policy(&self.f.store, "acme", bundle).await;
 	}
 
-	/// How many denials of `tool` are on record.
+	/// How many times `tool` was denied. Each denial has a row for every subject
+	/// of the Run.
 	async fn denials(&self, tool: &QualifiedRef) -> i64 {
 		sqlx::query_scalar(
-			"SELECT count(*) FROM authorization_decisions \
-			 WHERE action = $1 AND resource_id = $2 AND decision->>'allowed' = 'false'",
+			"SELECT COALESCE(max(denials), 0) FROM ( \
+			 SELECT count(*) AS denials FROM authorization_decisions \
+			 WHERE action = $1 AND resource_id = $2 AND decision->>'allowed' = 'false' \
+			 GROUP BY subject) AS each",
 		)
 		.bind(READ)
 		.bind(tool.resource_id())
@@ -334,6 +343,17 @@ fn definition_locks(statements: &[String]) -> usize {
 	locks(statements, definition)
 }
 
+/// Locks with a statement of their own that refuses to wait. An approval refuses
+/// it within its lock statement.
+fn late_locks(statements: &[String]) -> usize {
+	statements
+		.iter()
+		.filter(|statement| {
+			statement.contains("SELECT current_setting('lock_timeout') AS \"value\"")
+		})
+		.count()
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_step_checks_all_its_bindings_in_one_transaction(#[future] database: DatabaseFixture) {
@@ -373,12 +393,9 @@ async fn a_step_checks_all_its_bindings_in_one_transaction(#[future] database: D
 	assert_eq!(transactions(&each), bindings.len());
 	assert_eq!(definition_locks(&together), 1, "{together:#?}");
 	assert_eq!(approval_locks(&together), TOOLS.len(), "{together:#?}");
-	assert!(
-		!together
-			.iter()
-			.any(|statement| statement.contains("current_setting('lock_timeout')")),
-		"every lock is taken in the order of ADR 0256: {together:#?}"
-	);
+	// The Run already holds its Thread, which ADR 0256 orders after the Catalog
+	// and the Registry, so the step takes each of the two without waiting.
+	assert_eq!(late_locks(&together), 2, "{together:#?}");
 
 	// The checks above put every allowed read on record, so these write none.
 	let builtin: Vec<_> = bindings
@@ -441,21 +458,29 @@ async fn a_refusal_leaves_the_transaction_of_a_step_that_calls_tools_usable(
 	// Arrange
 	let step = Step::new(database.await).await;
 	step.switch_off("aidash.memory_edit").await;
-	let guard = step.admit(true).await;
 	let send = step.binding("send");
 
-	// Act
-	let (tools, statements) = recorded(step.tools(&guard)).await;
+	// The guard holds its transaction, so all of the step runs on one root.
+	test_root(async |outside| {
+		let guard = step.admit_in(outside, true).await;
 
-	// Assert
-	let tools = aliases(tools.unwrap());
-	assert!(!tools.contains("memory_amend"), "{tools:?}");
-	assert!(tools.contains("memory_read") && tools.contains("send"));
-	assert_eq!(transactions(&statements), 0, "{statements:#?}");
-	assert!(guard.transaction_active().await);
-	let again = vec![(send, BindingDemand::Required)];
-	assert_eq!(step.available(&guard, again).await.unwrap(), [send]);
-	guard.finish(Ok(())).await.unwrap();
+		// Act
+		let (tools, statements) = recorded(step.tools_in(outside, &guard)).await;
+
+		// Assert
+		let tools = aliases(tools.unwrap());
+		assert!(!tools.contains("memory_amend"), "{tools:?}");
+		assert!(tools.contains("memory_read") && tools.contains("send"));
+		assert_eq!(transactions(&statements), 0, "{statements:#?}");
+		assert!(guard.transaction_active().await);
+		let again = guard
+			.binding_authority()
+			.available(outside, &step.run, vec![(send, BindingDemand::Required)])
+			.await;
+		assert_eq!(again.unwrap(), [send]);
+		guard.finish(Ok(())).await.unwrap();
+	})
+	.await;
 }
 
 #[rstest]
