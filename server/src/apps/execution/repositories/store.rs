@@ -7344,6 +7344,8 @@ tx.as_mut(),
 								&format!("{key}:reconcile"),
 							)
 							.await?;
+						// The retries belong to the attempt that ends here.
+						run_owned.recovery.retry = None;
 						run_owned.state =
 							RunState::Waiting(Box::new(WaitingState::Reconciliation {
 								request_id: h.id,
