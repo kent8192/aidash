@@ -315,8 +315,10 @@ archive across all eight consumers:
    waits for it. The copy's inherited layout becomes the Layer's inherited
    version. The Layer's own work files become its boot patch: every file the
    copy's upper holds and every other path that differs from the Layer's Space
-   Base. The next Pod writes that patch before the first command, so the new
-   volume holds these files as the Task's own changes and a Fold publishes them.
+   Base. That patch takes the place of one the copy lacks, so it also names each
+   path which that one had changed there: a file it deleted stays deleted. The
+   next Pod writes the patch before the first command, so the new volume holds
+   these files as the Task's own changes and a Fold publishes them.
    Until a command ran there, the Pod gives each of them the metadata the layout
    recorded, links the names that the copy had for one file, and removes a folder
    that the copy did not show together with the files it has in the base.

@@ -25,7 +25,8 @@ pub(super) struct BootPatch {
 	#[serde(default)]
 	pub installed: bool,
 	/// The checkpoint whose files it gives back to a Layer that got a new
-	/// volume. It carries every file that copy or its own patch had.
+	/// volume. It writes every file that copy or its own patch had, and deletes
+	/// what the patch it took the place of had deleted there.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub resumes: Option<Uuid>,
 }

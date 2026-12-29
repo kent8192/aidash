@@ -507,7 +507,8 @@ async fn a_patch_no_pod_wrote_outlasts_a_stow(#[future] database: DatabaseFixtur
 
 /// A Pod that ended before it got ready took its volume with it, whether or not
 /// the server knew that volume (ADR 0278). The next one still holds what the copy
-/// recorded, with what a child changed meanwhile.
+/// recorded, with what a child changed meanwhile. So does everything that starts
+/// from that copy later: a file the child deleted does not come back.
 #[rstest::rstest]
 #[case::its_volume_was_never_known(false, LayerState::Active)]
 #[case::its_volume_was_known(true, LayerState::Stowed)]
@@ -550,6 +551,13 @@ async fn a_pod_that_ended_before_it_got_ready_costs_no_files(
 	assert_eq!(start_stint(&rig.store, task).await, Vec::<PodNotice>::new());
 	let placed = placed_again(&rig, task).await;
 
+	assert_eq!(mounted(&rig, &placed).await, result);
+	let child = rig.child(task).await;
+	let inherited = placed_again(&rig, child).await;
+	assert_eq!(mounted(&rig, &inherited).await, result);
+	give_up(&rig, task, &placed).await;
+	assert_eq!(stowed_read(&rig.store, &rig, task).await.0, result);
+	let placed = placed_again(&rig, task).await;
 	assert_eq!(mounted(&rig, &placed).await, result);
 }
 

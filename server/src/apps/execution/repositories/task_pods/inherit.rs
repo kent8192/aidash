@@ -719,9 +719,9 @@ pub(crate) async fn prepare(
 }
 
 /// The work files of `copy` that are the Layer's own, as the patch that writes
-/// them to its new volume: what differs from its base, and every file the copy
+/// them to its new volume: what differs from its base, every file the copy
 /// holds itself, which is an output of the Task also where the base has the
-/// same.
+/// same, and what the patch that the copy lacks changed in it.
 async fn own_files(
 	outside: &mut aidash_application::OutsideTx,
 	draft: &mut Draft,
@@ -745,6 +745,9 @@ async fn own_files(
 			changes.insert(path.to_owned(), Some(*digest));
 		}
 	}
+	// This patch takes the place of the one the copy lacks. A file which that one
+	// deleted would be back for whoever lays only this one over the copy.
+	changes.extend(diff(&work.kept, &work.files));
 	stint::patch_beyond(outside, draft, changes, &work.kept).await
 }
 
