@@ -6,7 +6,6 @@
 //! cyclic `dev-dependencies` (ADR 0269).
 
 pub mod container_owner;
-pub mod default_scratch;
 pub mod environment;
 pub mod isolated;
 pub mod migrations;

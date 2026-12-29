@@ -167,7 +167,7 @@ pub fn nats_container(
 }
 
 /// Dedicated durable PostgreSQL + NATS containers owned by one test.
-/// Used by restart, crash-recovery, and sixteen-node acceptance tests.
+/// Used by restart and crash-recovery tests.
 #[rstest::fixture]
 pub fn isolated_test_environment(
 	#[with(true)] postgres_container: PostgresFuture,
