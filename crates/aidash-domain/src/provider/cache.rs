@@ -297,7 +297,7 @@ fn is_zero_u64(value: &u64) -> bool {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
-	/// Operating choices pinned by this Run. No Tenant, key or prompt material.
+	/// Operating choices pinned by this Run. No Workspace, key or prompt material.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub features: Option<crate::projection::rollout::Features>,
 	/// Absent on attempts no Agent made and on rows written before #2133.

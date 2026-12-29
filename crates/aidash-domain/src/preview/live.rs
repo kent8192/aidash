@@ -4,6 +4,7 @@
 //! The rules here are free of storage, clocks and transports: the Runner starts
 //! the Pod, the server persists the facts and the Preview gateway refreshes the
 //! idle timer, and both ask these functions what the state means.
+use crate::ids::{RunId, WorkspaceId};
 use crate::{Error, Result, capabilities::faults::PodFault};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,7 @@ pub const MINIMUM_PORT: u16 = 1024;
 /// The bounded startup log tail a start returns.
 pub const MAX_STARTUP_LOG_BYTES: usize = 16 * 1024;
 
-/// The idle and absolute lifetimes of a Live preview. A Tenant may only lower
+/// The idle and absolute lifetimes of a Live preview. A Workspace may only lower
 /// the Deployment's ceilings, as with Test Limits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
@@ -59,7 +60,7 @@ impl Limits {
 		})
 	}
 
-	/// A Tenant's values, lowered to the Deployment's ceilings. A Tenant cannot
+	/// A Workspace's values, lowered to the Deployment's ceilings. A Workspace cannot
 	/// raise either one, and the idle limit never outlives the absolute one.
 	pub fn lower_than(&self, ceiling: &Self) -> Result<Self> {
 		let idle_seconds = self.idle_seconds.min(ceiling.idle_seconds);
@@ -90,8 +91,6 @@ pub enum State {
 	Starting,
 	/// Its Pod is serving its declared port.
 	Running,
-	/// A stored preview that predated direct access to the Execution Pod.
-	Stale,
 	/// It is not serving: the process stopped, or a stop is in progress.
 	Stopped,
 }
@@ -101,7 +100,6 @@ impl State {
 		match self {
 			Self::Starting => "starting",
 			Self::Running => "running",
-			Self::Stale => "stale",
 			Self::Stopped => "stopped",
 		}
 	}
@@ -110,7 +108,6 @@ impl State {
 		match value {
 			"starting" => Ok(Self::Starting),
 			"running" => Ok(Self::Running),
-			"stale" => Ok(Self::Stale),
 			"stopped" => Ok(Self::Stopped),
 			_ => Err(Error::UnsupportedState(format!(
 				"unknown live preview state {value}"
@@ -132,13 +129,8 @@ pub enum StopReason {
 	RunCancelled,
 	/// The Run's authority no longer admits it.
 	RunAuthorityRevoked,
-	/// A Node holding something the Run read did not answer five checks in a
-	/// row. Nothing was refused, so this is not a revocation (ADR 0116).
-	NodeUnreachable,
-	/// Its Tenant is being deleted.
-	TenantDeleted,
-	/// Its Working Area was cleaned up.
-	AreaCleanedUp,
+	/// Its Workspace is being deleted.
+	WorkspaceDeleted,
 	/// No gateway request within the idle limit.
 	Idle,
 	/// Reached its absolute limit.
@@ -154,9 +146,7 @@ impl StopReason {
 			Self::Replaced => "replaced",
 			Self::RunCancelled => "run_cancelled",
 			Self::RunAuthorityRevoked => "run_authority_revoked",
-			Self::NodeUnreachable => "node_unreachable",
-			Self::TenantDeleted => "tenant_deleted",
-			Self::AreaCleanedUp => "area_cleaned_up",
+			Self::WorkspaceDeleted => "workspace_deleted",
 			Self::Idle => "idle",
 			Self::Absolute => "absolute",
 			Self::StartFailed => "start_failed",
@@ -169,9 +159,7 @@ impl StopReason {
 			"replaced" => Ok(Self::Replaced),
 			"run_cancelled" => Ok(Self::RunCancelled),
 			"run_authority_revoked" => Ok(Self::RunAuthorityRevoked),
-			"node_unreachable" => Ok(Self::NodeUnreachable),
-			"tenant_deleted" => Ok(Self::TenantDeleted),
-			"area_cleaned_up" => Ok(Self::AreaCleanedUp),
+			"workspace_deleted" => Ok(Self::WorkspaceDeleted),
 			"idle" => Ok(Self::Idle),
 			"absolute" => Ok(Self::Absolute),
 			"start_failed" => Ok(Self::StartFailed),
@@ -188,7 +176,6 @@ impl StopReason {
 pub enum Lifecycle {
 	Starting,
 	Running,
-	Stale,
 	Stopped(StopReason),
 }
 impl Lifecycle {
@@ -196,7 +183,6 @@ impl Lifecycle {
 		match (state, reason) {
 			(State::Starting, None) => Ok(Self::Starting),
 			(State::Running, None) => Ok(Self::Running),
-			(State::Stale, None) => Ok(Self::Stale),
 			(State::Stopped, Some(reason)) => Ok(Self::Stopped(reason)),
 			_ => Err(Error::UnsupportedState(
 				"inconsistent live preview stop reason".into(),
@@ -207,7 +193,6 @@ impl Lifecycle {
 		match self {
 			Self::Starting => State::Starting,
 			Self::Running => State::Running,
-			Self::Stale => State::Stale,
 			Self::Stopped(_) => State::Stopped,
 		}
 	}
@@ -229,8 +214,8 @@ impl Lifecycle {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LivePreview {
 	pub id: Uuid,
-	pub tenant: String,
-	pub run_id: Uuid,
+	pub workspace_id: WorkspaceId,
+	pub run_id: RunId,
 	/// The port the Pod declares and the Preview gateway reaches.
 	pub port: u16,
 	pub lifecycle: Lifecycle,
@@ -243,9 +228,6 @@ pub struct LivePreview {
 	pub pod_host: Option<String>,
 	/// Whether the Runner proved the Pod is gone.
 	pub termination_confirmed: bool,
-	/// Since when a Node on the Run's chain has not answered its Read Recheck.
-	/// While set, the preview withholds its responses (ADR 0129).
-	pub unconfirmed_since: Option<DateTime<Utc>>,
 }
 
 impl LivePreview {
@@ -281,11 +263,10 @@ impl LivePreview {
 	/// until the Runner reports the port is accepting, so a crash mid-start
 	/// leaves nothing claiming to serve; a sweep ends it after the start
 	/// deadline.
-	#[allow(clippy::too_many_arguments)]
 	pub fn starting(
 		id: Uuid,
-		tenant: impl Into<String>,
-		run_id: Uuid,
+		workspace_id: WorkspaceId,
+		run_id: RunId,
 		port: u16,
 		limits: Limits,
 		now: DateTime<Utc>,
@@ -293,7 +274,7 @@ impl LivePreview {
 		let port = requested_port(port)?;
 		Ok(Self {
 			id,
-			tenant: tenant.into(),
+			workspace_id,
 			run_id,
 			port,
 			lifecycle: Lifecycle::Starting,
@@ -303,7 +284,6 @@ impl LivePreview {
 			limits,
 			pod_host: None,
 			termination_confirmed: true,
-			unconfirmed_since: None,
 		})
 	}
 
@@ -329,7 +309,7 @@ impl LivePreview {
 	}
 
 	pub fn running(&self) -> bool {
-		matches!(self.state(), State::Running | State::Stale)
+		self.state() == State::Running
 	}
 
 	/// A gateway request keeps it alive, but never past its absolute deadline.

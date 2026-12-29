@@ -1,16 +1,21 @@
-//! Immutable distribution identities, revisions, and dependency contracts.
+//! Published packages and their independent installations in Workspaces.
+use crate::ids::WorkspaceId;
 use crate::registry::{EntityRef, Entry, Localized, Package};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+pub mod definitions;
+pub mod distribution;
+pub mod installations;
+pub mod publication;
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "MarketplaceSummary")]
 pub struct Summary {
 	pub key: String,
-	pub repository: String,
-	pub owner_tenant: String,
+	pub workspace_id: WorkspaceId,
 	pub package_id: String,
 	pub version: String,
 	pub kind: String,
@@ -46,7 +51,8 @@ pub struct Recall {
 #[schemars(rename = "MarketplaceAudience")]
 pub struct Audience {
 	pub revision: i64,
-	pub tenants: BTreeSet<String>,
+	/// Access to the published package only. Membership in the publishing Workspace is separate.
+	pub workspaces: BTreeSet<WorkspaceId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -61,7 +67,7 @@ pub struct DependencyBinding {
 #[schemars(rename = "MarketplaceInstallation")]
 pub struct Installation {
 	pub id: String,
-	pub tenant: String,
+	pub workspace_id: WorkspaceId,
 	pub package_key: String,
 	pub latest_revision: i64,
 	pub active_revision: Option<i64>,
@@ -78,9 +84,8 @@ pub struct InstallationRevision {
 	pub config: Value,
 	pub dependencies: Vec<EntityRef>,
 	pub bindings: Vec<DependencyBinding>,
-	/// Package slot names mapped to the installing Tenant's Secret names.
+	/// Package slot names mapped to secrets in the installing Workspace.
 	pub secrets: std::collections::BTreeMap<String, String>,
-	pub approved: bool,
 	pub actions: Vec<String>,
 }
 
@@ -89,20 +94,12 @@ pub struct InstallationRevision {
 pub struct PublicationPreview {
 	pub allowed: bool,
 	pub version: Option<String>,
-	/// The digest of the Playbook document this preview showed. A publication
-	/// request must echo it, and a digest that does not match the stored
-	/// document is refused (contract section 6). Absent for every other kind.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub document_digest: Option<String>,
-	/// Exact Playbook config in the outgoing manifest.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub document: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ConsentEdge {
 	pub source: String,
-	pub redistributor: String,
+	pub redistributor: WorkspaceId,
 	pub grant: SourceGrant,
 }
 
@@ -116,8 +113,7 @@ pub enum SourceGrant {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Version {
 	pub key: String,
-	pub repository: String,
-	pub owner_tenant: String,
+	pub workspace_id: WorkspaceId,
 	pub package_id: String,
 	pub version: String,
 	pub kind: String,
@@ -140,7 +136,7 @@ pub struct Dependency {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Revision {
 	pub installation: String,
-	pub tenant: String,
+	pub workspace_id: WorkspaceId,
 	pub revision: i64,
 	pub entry: Entry,
 	pub digest: String,
@@ -151,17 +147,8 @@ pub struct Revision {
 	pub source: Version,
 }
 
-pub mod definitions;
-
-pub mod publication;
-
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Replay {
 	pub fingerprint: String,
 	pub result: Value,
 }
-
-pub mod installations;
-
-pub mod distribution;
-pub mod events;

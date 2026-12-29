@@ -162,7 +162,7 @@ impl UsagePurpose {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageDispatch {
 	pub purpose: UsagePurpose,
-	/// Auxiliary requests belong to a Model Call of the current Stint.
+	/// Auxiliary requests belong to a Model Call of the current Run.
 	pub model_call: Option<crate::model_call::Dispatch>,
 	/// Public Inference Attempt identifier; never the worker lease token.
 	pub attempt: Uuid,

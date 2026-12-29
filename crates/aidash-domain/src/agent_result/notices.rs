@@ -4,28 +4,12 @@
 // A new notice must be given its own text, never fall into another's.
 #![deny(clippy::wildcard_enum_match_arm)]
 
-mod capability;
-mod completion;
-mod conductor;
-mod goal;
 mod host;
 mod pod;
-mod queue;
-mod team;
+mod turn;
 
-pub use capability::CapabilityNotice;
-pub use completion::CompletionNotice;
-pub use conductor::{ConductorNotice, ConductorReply, RequestAuthor};
-pub use goal::GoalNotice;
-pub use host::{
-	DeferredExchange, HostNotice, NoticeText, Said, Writer, render_quoted, render_texts,
-};
-pub use pod::{PodNotice, RetryBase, SavedTree};
-pub use queue::{
-	BlockCause, BreakerResume, DeliveryUpdate, PilotCause, QueueNotice, ReconciledCall,
-	UpdateStatus,
-};
-pub use team::{ExchangedFile, ReplyTool, TeamNotice};
+pub use host::{HostNotice, NoticeText, Said, Writer, render_quoted, render_texts};
+pub use pod::PodNotice;
 
 #[cfg(test)]
 mod tests;

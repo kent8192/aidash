@@ -6,7 +6,10 @@
 //! domain, so every Preview is its own site. The dashboard authorizes a view
 //! exactly as it authorizes a download, then a one-time ticket is exchanged by
 //! the Preview gateway for a host-only cookie on that subdomain.
-use crate::{Error, Result};
+use crate::ids::{FileId, IdentityId, WorkspaceId};
+use crate::workspace::Access;
+use crate::workspace_files::WorkspaceFile;
+use crate::{Error, ForbiddenReason, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -29,31 +32,27 @@ const LABEL_BYTES: usize = 17;
 const LABEL_MIN: usize = 26;
 const LABEL_MAX: usize = 63;
 
-/// The `core_previews.kind` of a Browser Handover screen.
+/// A Browser Handover opens its own isolated screen.
 pub const HANDOVER_KIND: &str = "handover";
-/// The `core_previews.kind` of a Tenant App Placement origin (#1658).
-pub const APP_KIND: &str = "app";
 
-/// What a Preview shows: one File version, one Live preview, the screen of
-/// one Browser Handover (ADR 0163), or one Tenant App Placement (#1658).
+/// Every preview belongs to a single Workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PreviewKind {
 	File {
-		area_id: Uuid,
-		file_id: Uuid,
+		workspace_id: WorkspaceId,
+		file_id: FileId,
+		version: i32,
 	},
 	Live {
+		workspace_id: WorkspaceId,
 		live_preview_id: Uuid,
 	},
 	/// The Agent Browser's screen for one open `BROWSER_HANDOVER` human request.
-	/// It has no Live preview row and is not counted as the Run's Live preview.
+	/// It does not count against the Run's Live preview limit.
 	Handover {
+		workspace_id: WorkspaceId,
 		request_id: Uuid,
-	},
-	/// One Tenant App Placement's stable origin (#1658 d12, d37).
-	App {
-		placement_id: Uuid,
 	},
 }
 
@@ -63,8 +62,26 @@ impl PreviewKind {
 			Self::File { .. } => "file",
 			Self::Live { .. } => "live",
 			Self::Handover { .. } => HANDOVER_KIND,
-			Self::App { .. } => APP_KIND,
 		}
+	}
+
+	pub fn file(file: &WorkspaceFile, by: Access) -> Result<Self> {
+		by.within(file.workspace_id)?;
+		file.require_present()?;
+		Ok(Self::File {
+			workspace_id: file.workspace_id,
+			file_id: file.id,
+			version: file.version,
+		})
+	}
+
+	/// Reload the pinned version and membership on every read. Replacing
+	/// the file never changes the bytes visible on this origin.
+	pub fn admit_file(&self, file: &WorkspaceFile, by: Access) -> Result<()> {
+		if *self != Self::file(file, by)? {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
+		}
+		Ok(())
 	}
 }
 
@@ -156,15 +173,43 @@ impl PreviewSecret {
 	}
 }
 
-/// The persisted facts a viewing Session must satisfy at request time.
+/// What the gateway stores with a ticket or cookie. Each request still
+/// needs the viewer's current Workspace membership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Viewer {
+	pub workspace_id: WorkspaceId,
+	pub identity_id: IdentityId,
+}
+
+impl From<Access> for Viewer {
+	fn from(by: Access) -> Self {
+		Self {
+			workspace_id: by.workspace_id(),
+			identity_id: by.identity_id(),
+		}
+	}
+}
+
+impl Viewer {
+	fn check(self, by: Access) -> Result<()> {
+		by.within(self.workspace_id)?;
+		if self.identity_id != by.identity_id() {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
+		}
+		Ok(())
+	}
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
+	pub viewer: Viewer,
 	pub expires_at: DateTime<Utc>,
 }
 
 impl Session {
 	/// A session stops working when its cookie's `Max-Age` runs out.
-	pub fn accept(&self, now: DateTime<Utc>) -> Result<()> {
+	pub fn accept(&self, now: DateTime<Utc>, by: Access) -> Result<()> {
+		self.viewer.check(by)?;
 		if self.expires_at <= now {
 			return Err(Error::Conflict("preview session expired".into()));
 		}
@@ -172,31 +217,35 @@ impl Session {
 	}
 }
 
-/// The persisted facts a Ticket must satisfy at exchange time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ticket {
+	pub viewer: Viewer,
 	pub expires_at: DateTime<Utc>,
 	pub used_at: Option<DateTime<Utc>>,
-	pub subject: String,
 	pub origin: String,
 }
 
 impl Ticket {
-	/// A ticket is single use, expires, and is bound to its subject and to the
-	/// dashboard origin that requested it.
-	pub fn accept(&self, now: DateTime<Utc>, subject: &str, origin: &str) -> Result<()> {
+	/// Exchange once on the requesting dashboard origin. Persist consumption
+	/// and the resulting session in the same transaction.
+	pub fn accept(&mut self, now: DateTime<Utc>, by: Access, origin: &str) -> Result<Session> {
+		self.viewer.check(by)?;
 		if self.used_at.is_some() {
 			return Err(Error::Conflict("preview ticket already used".into()));
 		}
 		if now >= self.expires_at {
 			return Err(Error::Conflict("preview ticket expired".into()));
 		}
-		if self.subject != subject || self.origin != origin {
+		if self.origin != origin {
 			return Err(Error::Conflict(
-				"preview ticket is bound to another viewer".into(),
+				"preview ticket is bound to another origin".into(),
 			));
 		}
-		Ok(())
+		self.used_at = Some(now);
+		Ok(Session {
+			viewer: self.viewer,
+			expires_at: now + chrono::TimeDelta::seconds(SESSION_SECONDS),
+		})
 	}
 }
 
@@ -288,32 +337,6 @@ pub fn content_security_policy(frame_ancestor: &str) -> Result<String> {
 	Ok(format!(
 		"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; media-src 'self'; worker-src 'self' blob:; frame-ancestors {frame_ancestor}; base-uri 'self'; form-action 'self'; object-src 'none'"
 	))
-}
-
-/// The Content Security Policy every Tenant App response carries (#1658 d4, d29).
-///
-/// Scripts may load only from `'self'` and normalized HTTPS hosts in
-/// `cdn_allowlist`; `connect-src` stays strictly `'self'`; an invalid
-/// `frame_ancestor` fails closed to `'none'`.
-pub fn app_content_security_policy(frame_ancestor: &str, cdn_allowlist: &[String]) -> String {
-	let frame_ancestor = origin(frame_ancestor).unwrap_or_else(|_| "'none'".to_owned());
-	let mut cdn_sources = Vec::new();
-	for entry in cdn_allowlist {
-		if let Some(host) = crate::apps::cdn::normalize_cdn_host(entry) {
-			let source = format!("https://{host}");
-			if !cdn_sources.contains(&source) {
-				cdn_sources.push(source);
-			}
-		}
-	}
-	let extra = if cdn_sources.is_empty() {
-		String::new()
-	} else {
-		format!(" {}", cdn_sources.join(" "))
-	};
-	format!(
-		"default-src 'self'; script-src 'self'{extra}; style-src 'self' 'unsafe-inline'{extra}; img-src 'self' data: blob:; font-src 'self'{extra}; connect-src 'self'; media-src 'self'; worker-src 'self' blob:; frame-ancestors {frame_ancestor}; base-uri 'self'; form-action 'self'; object-src 'none'"
-	)
 }
 
 /// The `Host` header of a Preview request, without its port.

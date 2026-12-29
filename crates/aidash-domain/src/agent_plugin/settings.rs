@@ -1,7 +1,7 @@
 //! What an Agent definition decides about the servers of the Agent Plugins it takes in. The pinned
 //! plugin copy stays exactly as imported; these choices live beside it.
 use super::{AgentPluginRef, McpServer, PluginName, ServerName, reference::valid_digest};
-use crate::{Error, Result, exposure::BindingExposure, tool::SecretOwner};
+use crate::{Error, Result, exposure::BindingExposure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,7 +25,7 @@ pub struct ServerSettings {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub read_only: Vec<ReadOnlyTool>,
 	/// The pasted secret a remote server authenticates with when it offers no OAuth (ADR 0100).
-	/// A person's OAuth Connection to the server still comes first.
+	/// An OAuth Connection to the server still comes first.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub secret: Option<ServerSecret>,
 }
@@ -37,7 +37,7 @@ fn secret_header() -> String {
 	SECRET_HEADER.to_owned()
 }
 
-/// How a [`ServerSecret`] goes in its header (ADR 0073, 2026-10-23 and 2026-11-16 amendments).
+/// How a [`ServerSecret`] goes in its header (ADR 0073).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SecretForm {
@@ -48,23 +48,19 @@ pub enum SecretForm {
 	Raw,
 }
 
-/// A Tenant Secret, shared or personal, that one remote server of an Agent Plugin authenticates
-/// with (ADR 0073, amended 2026-11-16). The Run's person's personal secret of this name wins over
-/// the shared one at dispatch; `owner: personal` refuses the shared one. `Authorization` carries
-/// `Bearer <value>` unless `form` is `raw`, and any other header the raw value. It replaces a
-/// plugin header of the same name, compared without case.
+/// A Workspace Secret that one remote server of an Agent Plugin authenticates with (ADR 0073).
+/// `Authorization` carries `Bearer <value>` unless `form` is `raw`, and any other header the raw
+/// value. It replaces a plugin header of the same name, compared without case.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ServerSecret {
-	/// The Tenant Secret name, as Registry tools write it in `secret`.
+	/// The Workspace Secret name, as Registry tools write it in `secret`.
 	pub name: String,
 	#[serde(default = "secret_header")]
 	pub header: String,
 	/// Without it, `Authorization` takes the Bearer form and any other header the raw one.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub form: Option<SecretForm>,
-	#[serde(default, skip_serializing_if = "SecretOwner::is_any")]
-	pub owner: SecretOwner,
 }
 
 impl ServerSecret {
@@ -90,8 +86,8 @@ impl ServerSecret {
 	}
 
 	fn check(&self) -> std::result::Result<(), &'static str> {
-		if crate::tenant_secrets::validate_name(&self.name).is_err() {
-			return Err("the secret name is not a valid Tenant Secret name");
+		if crate::workspace_secrets::validate_name(&self.name).is_err() {
+			return Err("the secret name is not a valid Workspace Secret name");
 		}
 		if !super::secret_header_valid(&self.header) {
 			return Err("the secret header is owned by the transport or refused by the broker");
@@ -159,7 +155,7 @@ impl ServerSettings {
 }
 
 /// Each remote server secret the settings name, with the server it authenticates. Registration
-/// checks a shared one against the hosts its Tenant Secret records, as for a Registry tool.
+/// checks it against the hosts its Workspace Secret records, as for a Registry tool.
 pub fn server_secrets<'a>(
 	plugins: &'a [AgentPluginRef],
 	settings: &'a PluginSettings,

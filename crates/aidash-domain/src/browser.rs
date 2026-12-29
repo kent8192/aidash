@@ -3,7 +3,7 @@
 //! Browser Handover through which one person operates it on their own screen.
 use serde::{Deserialize, Serialize};
 
-/// The built-in tool group (and Catalog Approval bundle `aidash.bundle.browser`).
+/// The built-in tool group.
 pub const GROUP: &str = "browser";
 /// The provider of every `browser` tool.
 pub const PROVIDER: &str = "core.browser@1";

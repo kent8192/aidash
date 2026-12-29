@@ -12,18 +12,18 @@ use uuid::Uuid;
 pub enum Purpose {
 	CompactionSummary,
 	GoalJudge,
-	ReopenJudge,
-	MemoryRole,
-	WorkbenchTest,
+	Dreaming,
+	PluginTest,
 	McpSampling,
 	ScriptTool,
 }
 
 impl Purpose {
-	pub const ALL: [Self; 5] = [
+	pub const ALL: [Self; 6] = [
+		Self::GoalJudge,
 		Self::CompactionSummary,
-		Self::MemoryRole,
-		Self::WorkbenchTest,
+		Self::Dreaming,
+		Self::PluginTest,
 		Self::McpSampling,
 		Self::ScriptTool,
 	];
@@ -31,10 +31,10 @@ impl Purpose {
 	pub const fn as_str(self) -> &'static str {
 		match self {
 			Self::GoalJudge => "goal_judge",
-			Self::ReopenJudge => "reopen_judge",
+
 			Self::CompactionSummary => "compaction_summary",
-			Self::MemoryRole => "memory_role",
-			Self::WorkbenchTest => "workbench_test",
+			Self::Dreaming => "dreaming",
+			Self::PluginTest => "plugin_test",
 			Self::McpSampling => "mcp_sampling",
 			Self::ScriptTool => "script_tool",
 		}
@@ -45,14 +45,12 @@ impl Purpose {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(rename = "ModelCallOwner")]
 pub enum Owner {
-	Stint {
-		/// The Stint that first dispatched the logical Model Call.
-		stint_id: Uuid,
-		run_id: Uuid,
+	Run {
+		workspace_id: crate::WorkspaceId,
+		run_id: crate::RunId,
 	},
-	Node {
-		tenant: String,
-		node: String,
+	Workspace {
+		workspace_id: crate::WorkspaceId,
 	},
 }
 
@@ -165,19 +163,6 @@ impl Dispatch {
 	}
 }
 
-/// One awake stretch and its auxiliary requests in execution inspection.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Stint {
-	pub id: Uuid,
-	pub node: String,
-	pub agent_id: String,
-	pub agent_version: String,
-	pub started_at: DateTime<Utc>,
-	pub ended_at: Option<DateTime<Utc>>,
-	pub end_reason: Option<String>,
-	pub model_calls: Vec<ModelCall>,
-}
-
 /// Counts and reported consumption for one purpose outside a Run.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "ModelCallUsageByPurpose")]
@@ -198,17 +183,16 @@ mod tests {
 	#[test]
 	fn a_call_has_one_owner_on_the_wire() {
 		let id = Uuid::new_v4();
-		let owner = Owner::Stint {
-			stint_id: id,
-			run_id: id,
+		let owner = Owner::Run {
+			workspace_id: id.into(),
+			run_id: id.into(),
 		};
 		let mut encoded = serde_json::to_value(&owner).unwrap();
 		assert_eq!(
 			serde_json::from_value::<Owner>(encoded.clone()).unwrap(),
 			owner
 		);
-		encoded["tenant"] = json!("acme");
-		encoded["node"] = json!("acme");
+		encoded["kind"] = json!("workspace");
 		assert!(serde_json::from_value::<Owner>(encoded).is_err());
 	}
 

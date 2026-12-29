@@ -1225,7 +1225,7 @@ mod tests {
 									page_image: sha.clone(),
 									page: 1,
 									source_digest: sha.clone(),
-									origin: crate::media::PageImageOrigin::Reference {
+									source: crate::media::DocumentSource { scope:crate::capabilities::operations::FileScope::WorkspaceFiles, file_id:uuid::Uuid::from_u128(8), version:1,
 										path: "doc.pdf".into(),
 									},
 								}),
@@ -1257,7 +1257,7 @@ mod tests {
 							page_image: sha.clone(),
 							page: 1,
 							source_digest: sha,
-							origin: crate::media::PageImageOrigin::Reference {
+							source: crate::media::DocumentSource { scope:crate::capabilities::operations::FileScope::WorkspaceFiles, file_id:uuid::Uuid::from_u128(8), version:1,
 								path: "doc.pdf".into(),
 							},
 						}),
@@ -1269,7 +1269,7 @@ mod tests {
 			],
 			media_anchors: anchors,
 			cache_scope: Some(CacheScope {
-				tenant: "tenant-a".into(),
+				workspace_id: uuid::Uuid::from_u128(1).into(),
 				key_version: 1,
 			}),
 			cache_breakpoints: true,
@@ -1602,7 +1602,7 @@ mod tests {
 		let scope = request.cache_scope.as_ref().unwrap();
 		let expected_cache = crate::registry::rules::digest(&json!({
 			"projection_version": request.context.projection_version(),
-			"tenant": scope.tenant,
+			"workspace_id": scope.workspace_id,
 			"key_version": scope.key_version,
 			"instructions": request.instructions,
 			"tools": request.tools,

@@ -113,7 +113,7 @@ fn headers_keep_their_casing_and_are_listed_by_name() {
 	let server = the_only_server(json!({
 		"type": "streamable-http",
 		"url": "https://example.com/mcp",
-		"headers": {"X-Tenant": "acme", "Accept-Language": "en", "x-flags": "a\tb"},
+		"headers": {"X-Workspace": "acme", "Accept-Language": "en", "x-flags": "a\tb"},
 	}));
 	assert_eq!(
 		server,
@@ -121,7 +121,7 @@ fn headers_keep_their_casing_and_are_listed_by_name() {
 			"https://example.com/mcp",
 			&[
 				("Accept-Language", "en"),
-				("X-Tenant", "acme"),
+				("X-Workspace", "acme"),
 				("x-flags", "a\tb")
 			]
 		)

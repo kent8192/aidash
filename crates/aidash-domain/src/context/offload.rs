@@ -95,9 +95,6 @@ pub fn is_grouped_marker(value: &Value) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadRecord {
-	/// None identifies the Run whose context contains this guard.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub target_run: Option<uuid::Uuid>,
 	pub from_seq: u64,
 	pub through_seq: u64,
 	/// Character offset of the delivered page. Paging through one range is
@@ -152,8 +149,7 @@ impl ReadGuard {
 		immunity: u32,
 		threshold: u32,
 	) -> bool {
-		self.record_for(
-			None,
+		self.record_page(
 			Page {
 				from_seq,
 				through_seq,
@@ -166,11 +162,9 @@ impl ReadGuard {
 		)
 	}
 
-	/// Record a delivered page of a particular Run using the same durable
-	/// guard. Only a repeat of the same page counts toward `threshold`.
-	pub fn record_for(
+	/// Only repeated reads of the same page in this Run's journal count.
+	pub fn record_page(
 		&mut self,
-		target_run: Option<uuid::Uuid>,
 		page: Page,
 		result_seq: u64,
 		step: u32,
@@ -187,7 +181,6 @@ impl ReadGuard {
 		}
 		let same = |item: &ReadRecord| {
 			item.reads > 0
-				&& item.target_run == target_run
 				&& item.from_seq == from_seq
 				&& item.through_seq == through_seq
 				&& item.offset == offset
@@ -202,7 +195,6 @@ impl ReadGuard {
 			.saturating_add(1);
 		self.push(
 			ReadRecord {
-				target_run,
 				from_seq,
 				through_seq,
 				offset,
@@ -221,19 +213,12 @@ impl ReadGuard {
 
 	/// Keep a delivered result out of offloading during its immunity without
 	/// counting it as a read of any range.
-	pub fn protect(
-		&mut self,
-		target_run: Option<uuid::Uuid>,
-		result_seq: u64,
-		step: u32,
-		immunity: u32,
-	) {
+	pub fn protect(&mut self, result_seq: u64, step: u32, immunity: u32) {
 		if result_seq == 0 {
 			return;
 		}
 		self.push(
 			ReadRecord {
-				target_run,
 				from_seq: 1,
 				through_seq: i64::MAX as u64,
 				offset: 0,
@@ -253,7 +238,6 @@ impl ReadGuard {
 		let superseded = |item: &ReadRecord| {
 			item.reads == 0
 				|| (record.reads > 0
-					&& item.target_run == record.target_run
 					&& item.from_seq == record.from_seq
 					&& item.through_seq == record.through_seq
 					&& item.offset == record.offset)
@@ -284,14 +268,14 @@ impl ReadGuard {
 mod tests {
 	use super::*;
 	#[test]
-	fn previously_persisted_read_records_default_to_own_run() {
-		let guard: ReadGuard = serde_json::from_value(serde_json::json!({
-			"ranges": [{"from_seq": 3, "through_seq": 5, "result_seq": 10,
-				"protect_through_step": 22, "reads": 1}]
-		}))
-		.unwrap();
-		assert_eq!(guard.ranges[0].target_run, None);
-		assert!(guard.protects(10, 22));
+	fn a_read_guard_has_no_access_to_a_peer_journal() {
+		let mut guard = ReadGuard::default();
+		guard.record(3, 5, 10, 20, 2, 3);
+		let mut stored = serde_json::to_value(&guard).unwrap();
+		let replayed: ReadGuard = serde_json::from_value(stored.clone()).unwrap();
+		assert!(replayed.protects(10, 22));
+		stored["ranges"][0]["target_run"] = json!(uuid::Uuid::from_u128(11));
+		assert!(serde_json::from_value::<ReadGuard>(stored).is_err());
 	}
 
 	#[test]
@@ -323,18 +307,18 @@ mod tests {
 	fn paging_through_one_range_is_not_reading_it_again() {
 		let mut guard = ReadGuard::default();
 		for (step, offset) in [(1, 0), (2, 4000), (3, 8000)] {
-			assert!(!guard.record_for(None, page(offset), 10 + u64::from(step), step, 2, 3));
+			assert!(!guard.record_page(page(offset), 10 + u64::from(step), step, 2, 3));
 		}
 		assert!(!guard.summary_pending && !guard.notice_pending);
-		assert!(!guard.record_for(None, page(0), 20, 4, 2, 3));
-		assert!(guard.record_for(None, page(0), 21, 5, 2, 3));
+		assert!(!guard.record_page(page(0), 20, 4, 2, 3));
+		assert!(guard.record_page(page(0), 21, 5, 2, 3));
 	}
 
 	#[test]
 	fn a_protect_only_read_never_counts_toward_a_summary() {
 		let mut guard = ReadGuard::default();
 		for step in 1..=5 {
-			guard.protect(None, u64::from(step), step, 2);
+			guard.protect(u64::from(step), step, 2);
 		}
 		assert!(!guard.summary_pending);
 		assert!(guard.protects(5, 7));
@@ -345,8 +329,8 @@ mod tests {
 	fn records_whose_protection_ended_are_pruned() {
 		let mut guard = ReadGuard::default();
 		for step in 0..100 {
-			guard.protect(None, u64::from(step) + 1, step, 2);
-			guard.record_for(None, page(0), u64::from(step) + 1, step, 2, 1000);
+			guard.protect(u64::from(step) + 1, step, 2);
+			guard.record_page(page(0), u64::from(step) + 1, step, 2, 1000);
 		}
 		// Only the reads still protected remain; the newest carries the count.
 		assert!(guard.ranges.len() <= 8, "{}", guard.ranges.len());

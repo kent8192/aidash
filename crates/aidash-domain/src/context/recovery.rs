@@ -10,24 +10,10 @@ use serde::{Deserialize, Serialize};
 #[schemars(rename = "ContextRecoveryFailure")]
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
-	#[error("The source selection Decider is unavailable")]
-	SourceSelectionUnavailable,
-	#[error("Source candidate disclosure is forbidden")]
-	SourceSelectionForbidden,
-	#[error("The exact source selection Decider is not approved")]
-	SourceSelectionUnapproved,
-	#[error("The source selection Decider call allowance is exhausted")]
-	SourceSelectionCallsExhausted,
 	#[error(
 		"The provider rejected the minimum request. Reduce instructions, tools or pinned context."
 	)]
 	ContextUnreducible,
-	#[error("The Decider is not approved")]
-	DeciderUnapproved,
-	#[error("The Decider call allowance is exhausted")]
-	DeciderCallsExhausted,
-	#[error("The Decider is unavailable")]
-	DeciderUnavailable,
 	#[error("The context Summary Stage is unavailable or not approved for this Run")]
 	SummaryUnavailable,
 	#[error("The Summary Allowance is exhausted")]
@@ -42,8 +28,6 @@ pub enum Failure {
 	ContextRetryExhausted,
 	#[error("The model reached its context window while generating. No tool calls were executed.")]
 	ModelContextWindowExceeded,
-	#[error("Required source data exceeds the source delivery byte limit")]
-	SourceTooLarge,
 	#[error("The provider truncated its output; no tool call from it was dispatched")]
 	OutputTruncated,
 	#[error("The provider refused the request")]
@@ -55,21 +39,13 @@ impl Failure {
 	/// Stable event and metric label.
 	pub fn label(self) -> &'static str {
 		match self {
-			Self::SourceSelectionUnavailable => "source_selection_unavailable",
-			Self::SourceSelectionForbidden => "source_selection_forbidden",
-			Self::SourceSelectionUnapproved => "source_selection_unapproved",
-			Self::SourceSelectionCallsExhausted => "source_selection_calls_exhausted",
 			Self::ContextUnreducible => "context_unreducible",
-			Self::DeciderUnapproved => "decider_unapproved",
-			Self::DeciderCallsExhausted => "decider_calls_exhausted",
-			Self::DeciderUnavailable => "decider_unavailable",
 			Self::SummaryUnavailable => "summary_unavailable",
 			Self::SummaryAllowanceExhausted => "summary_allowance_exhausted",
 			Self::SummaryInvalid => "summary_invalid",
 			Self::OverflowRetriesExhausted => "overflow_retries_exhausted",
 			Self::ContextRetryExhausted => "context_retry_exhausted",
 			Self::ModelContextWindowExceeded => "model_context_window_exceeded",
-			Self::SourceTooLarge => "source_too_large",
 			Self::OutputTruncated => "output_truncated",
 			Self::Refused => "refused",
 		}
@@ -233,10 +209,9 @@ impl InputShape {
 		}
 	}
 }
-/// Earlier workers stored a window multiplier here. Ignore it on upgrade.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "ContextRecoveryState")]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RecoveryState {
 	pub input_seq: i64,
 	pub retry_limit: u8,
@@ -379,15 +354,6 @@ mod tests {
 			assert_eq!(cause.human_retry_count(0), 0);
 		}
 		assert_eq!(InputRejection::ContextOverflow.human_retry_count(8), 4);
-	}
-
-	#[test]
-	fn legacy_recovery_does_not_shrink_later_requests() {
-		let state: RecoveryState = serde_json::from_str(
-			r#"{"window_permille":562,"overflow_attempts":2,"overflow_request_tokens":900}"#,
-		)
-		.unwrap();
-		assert!(state.is_initial());
 	}
 
 	#[test]

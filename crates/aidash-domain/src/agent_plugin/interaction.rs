@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 pub const MAX_INPUTS: usize = 16;
 pub const MAX_INTERACTION_BYTES: usize = 256_000;
 
+/// Which server of which Plugin copy asks for a model call, as a person sees it when asked.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SamplingTarget {
@@ -18,63 +19,6 @@ pub struct SamplingTarget {
 	pub digest: String,
 	pub origin: String,
 }
-impl SamplingTarget {
-	pub fn allow_target(&self) -> String {
-		format!(
-			"sampling:{}",
-			serde_json::json!([
-				self.agent,
-				self.plugin,
-				self.server,
-				self.digest,
-				self.origin
-			])
-		)
-	}
-	pub fn deny_target(&self) -> String {
-		format!(
-			"sampling:{}",
-			serde_json::json!([self.agent, self.plugin, self.server])
-		)
-	}
-}
-
-/// Individual deny rules survive copy changes; an allow or ask must name the
-/// exact copy and origin. Wildcards are represented separately by RuleTarget.
-pub fn valid_sampling_rule(target: &str, effect: crate::approval_rules::RuleEffect) -> bool {
-	let Some(raw) = target.strip_prefix("sampling:") else {
-		return false;
-	};
-	let Ok(parts) = serde_json::from_str::<Vec<String>>(raw) else {
-		return false;
-	};
-	// Rule comparison uses the canonical target emitted by SamplingTarget.
-	// Reject other spellings so an accepted deny cannot silently fail to match.
-	if serde_json::to_string(&parts).is_ok_and(|canonical| canonical != raw) {
-		return false;
-	}
-	if parts.len()
-		!= if effect == crate::approval_rules::RuleEffect::Deny {
-			3
-		} else {
-			5
-		} || parts
-		.iter()
-		.any(|part| part.is_empty() || part.len() > 2048 || part.chars().any(char::is_control))
-		|| super::PluginName::try_from(parts[1].clone()).is_err()
-		|| super::ServerName::try_from(parts[2].clone()).is_err()
-	{
-		return false;
-	}
-	parts.len() == 3
-		|| (super::reference::valid_digest(&parts[3])
-			&& (parts[4] == "stdio"
-				|| url::Url::parse(&parts[4]).is_ok_and(|url| {
-					url.origin().ascii_serialization() == parts[4]
-						&& matches!(url.scheme(), "http" | "https")
-				})))
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InteractionLimits {
@@ -84,8 +28,7 @@ pub struct InteractionLimits {
 impl Default for InteractionLimits {
 	fn default() -> Self {
 		Self {
-			// The Stint sleeps while a person answers, so the wait may last a
-			// week (#1009, ADR 0141); a Run's approval wait still bounds it.
+			// A Run holds no Slot while a person answers, so the wait may last a week.
 			human_wait_seconds: 7 * 86_400,
 			continuation_sends: 10,
 		}
@@ -483,35 +426,6 @@ impl ElicitationRequest {
 mod tests {
 	use super::*;
 	use serde_json::json;
-
-	#[test]
-	fn sampling_rules_refuse_spellings_that_would_not_match_a_server_target() {
-		use crate::approval_rules::RuleEffect;
-		let target = SamplingTarget {
-			agent: "research".into(),
-			plugin: "docs".to_owned().try_into().unwrap(),
-			server: "writer".to_owned().try_into().unwrap(),
-			digest: format!("sha256:{}", "a".repeat(64)),
-			origin: "https://example.com".into(),
-		};
-		assert!(valid_sampling_rule(
-			&target.allow_target(),
-			RuleEffect::Allow
-		));
-		assert!(valid_sampling_rule(&target.deny_target(), RuleEffect::Deny));
-		assert!(!valid_sampling_rule(
-			"sampling:[\"research\", \"docs\", \"writer\"]",
-			RuleEffect::Deny
-		));
-		assert!(!valid_sampling_rule(
-			&target.allow_target(),
-			RuleEffect::Deny
-		));
-		assert!(!valid_sampling_rule(
-			&target.deny_target(),
-			RuleEffect::Allow
-		));
-	}
 
 	#[test]
 	fn one_call_keeps_its_wait_allowance_across_input_batches_and_state_only_rounds() {

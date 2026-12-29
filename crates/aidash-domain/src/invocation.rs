@@ -27,10 +27,7 @@ pub enum InvocationState {
 
 #[derive(Clone, Copy, Debug)]
 pub enum InvocationEvent {
-	Reenter {
-		replay_safe: bool,
-		not_delivered: bool,
-	},
+	Reenter { replay_safe: bool },
 	RefuseBeforeDispatch,
 	Abandon,
 	Complete,
@@ -63,13 +60,7 @@ impl InvocationState {
 		use InvocationEvent as E;
 		use InvocationState as S;
 		Ok(match (self, event) {
-			(
-				S::Started,
-				E::Reenter {
-					replay_safe: false,
-					not_delivered: false,
-				},
-			) => S::Uncertain,
+			(S::Started, E::Reenter { replay_safe: false }) => S::Uncertain,
 			(S::Refused | S::Started, E::Reenter { .. }) => S::Started,
 			(S::Completed | S::Uncertain, E::Reenter { .. }) => self,
 			(S::Started, E::RefuseBeforeDispatch) => S::Refused,

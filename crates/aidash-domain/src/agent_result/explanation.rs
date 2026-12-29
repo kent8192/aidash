@@ -52,7 +52,7 @@ impl Means {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QuoteAuthor {
-	/// A tool from outside Aidash: a Tenant HTTP or MCP tool, or an external Agent.
+	/// A tool from outside Aidash, such as an HTTP or MCP tool of the Workspace.
 	Tool {
 		name: ToolName,
 	},
@@ -61,10 +61,11 @@ pub enum QuoteAuthor {
 	Database,
 	/// An outside service that is not called as a tool.
 	Service,
-	Node,
+	/// What the Workspace itself keeps: a reason, an error or stored data.
+	Records,
 	Person,
-	/// An Agent of Aidash, this one or another: words it wrote. An external Agent called as a
-	/// tool is a [`Tool`](Self::Tool). Which Participant it was is named beside the quote.
+	/// A participant of the Task, this one or another: words it wrote. Which one it was is
+	/// named beside the quote.
 	Agent,
 	/// Nobody recorded who wrote the words, or they can come from more than one writer, an
 	/// Agent among them.

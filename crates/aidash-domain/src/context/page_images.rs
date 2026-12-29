@@ -49,13 +49,44 @@ pub fn delivered_page_images(request: &ModelRequest) -> Vec<PageImageSelection> 
 }
 
 impl super::Context {
-	/// Keep delivery evidence for the Run's lifetime. The Work Queue may
+	/// Keep delivery evidence for the Run's lifetime. A Task may
 	/// still require a page after replay or compaction removed its anchor.
 	/// Only the selection metadata is retained, in last-delivery order.
 	pub fn record_accepted_page_images(&mut self, delivered: &[PageImageSelection]) {
 		for page in delivered {
 			record_latest(&mut self.accepted_page_images, page);
 		}
+	}
+
+	/// Selections still pending after a stale response. A later read of the same
+	/// file version is a new anchor, independent of any earlier omission.
+	pub fn pending_media(
+		&self,
+		deferred: &[ModelMedia],
+		selected: &[ModelMedia],
+	) -> Vec<ModelMedia> {
+		let mut pending = Vec::new();
+		for selection in deferred.iter().chain(selected) {
+			let key = self.history.iter().rev().find_map(|entry| {
+				if let super::ContextEvent::Tool {
+					media: Some(reference),
+					..
+				} = &entry.event && reference.selection.same_source(selection)
+				{
+					Some(crate::media::MediaKey {
+						seq: entry.seq,
+						index: 0,
+					})
+				} else {
+					None
+				}
+			});
+			if key.is_none_or(|key| self.media_replay.retains(key)) && !pending.contains(selection)
+			{
+				pending.push(selection.clone());
+			}
+		}
+		pending
 	}
 }
 

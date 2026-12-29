@@ -3,33 +3,27 @@
 //! Every result has one of five statuses. Aidash's own words are [`Statement`]s, which only
 //! compile-time text and typed details can build. Words from outside are [`Quote`]s.
 //!
-//! This is what the model reads. What the Run does next is
-//! [`ToolContinuation`](crate::ToolContinuation)'s alone.
+//! This is what the model reads. What the Run does next is decided apart from it
+//! ([`crate::run_state`]).
 // A new variant must be given its own text or meaning, never fall into another's.
 #![deny(clippy::wildcard_enum_match_arm)]
 
 mod explanation;
 mod notice;
 mod notices;
-mod person;
 mod recorded;
 mod statement;
 mod transport;
 
 pub use explanation::{AgentCode, Explain, Explanation, Means, Quote, QuoteAuthor, SameCall};
 pub use notice::{AgentNotice, Notify, named};
-pub use notices::{
-	BlockCause, BreakerResume, CapabilityNotice, CompletionNotice, ConductorNotice, ConductorReply,
-	DeferredExchange, DeliveryUpdate, ExchangedFile, GoalNotice, HostNotice, NoticeText,
-	PilotCause, PodNotice, QueueNotice, ReconciledCall, ReplyTool, RequestAuthor, RetryBase, Said,
-	SavedTree, TeamNotice, UpdateStatus, Writer, render_quoted, render_texts,
-};
+pub use notices::{HostNotice, NoticeText, PodNotice, Said, Writer, render_quoted, render_texts};
 pub use recorded::{
 	Recorded, add_notice, has_offloaded_quote, is_error, payload, payload_mut, replace_content,
 	restate,
 };
 pub use statement::{
-	ActionName, Detail, FieldName, PathDetail, Statement, StaticText, ToolName, check_template,
+	Detail, FieldName, PathDetail, Statement, StaticText, ToolName, check_template,
 };
 pub use transport::{CHANGE_MAY_HAVE_STARTED, OUTSIDE_BODY, outside_body};
 

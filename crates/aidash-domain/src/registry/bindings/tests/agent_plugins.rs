@@ -2,15 +2,13 @@ use super::*;
 use crate::{
 	agent_plugin::{
 		AgentPluginRef, PinnedAgentPlugin,
-		fixtures::{SOURCE, plugin, reference},
+		fixtures::{SOURCE, plugin, reference, source},
 	},
 	capabilities::skills,
 	registry::AgentConfig,
 	tool::providers::core_descriptor,
 };
 use rstest::rstest;
-
-const NODE: &str = "aidash://node-a";
 
 fn entry(id: &str, kind: &str, config: Value) -> Entry {
 	serde_json::from_value(json!({
@@ -22,7 +20,6 @@ fn entry(id: &str, kind: &str, config: Value) -> Entry {
 
 fn qualified(id: &str) -> QualifiedRef {
 	QualifiedRef {
-		registry_deployment: NODE.into(),
 		id: id.into(),
 		version: "1.0.0".into(),
 	}
@@ -34,7 +31,7 @@ fn pinned(name: &str, directories: &[&str]) -> PinnedAgentPlugin {
 		skills: loaded
 			.skills
 			.iter()
-			.map(|skill| skill.attachment(&loaded.digest, SOURCE))
+			.map(|skill| skill.attachment(&loaded.digest, &source()))
 			.collect(),
 		digest: loaded.digest,
 	}
@@ -61,56 +58,16 @@ fn pinned_for(plugins: &[(&str, &[&str])]) -> Vec<PinnedAgentPlugin> {
 fn snapshot_of(agent: &AgentBindings, agent_plugins: Vec<PinnedAgentPlugin>) -> BindingSnapshot {
 	let config = agent.clone();
 	let mut root = entry("agent", "agent", serde_json::to_value(config).unwrap());
-	root.normalize_agent(NODE).unwrap();
+	root.normalize_agent().unwrap();
 	let mut definitions = vec![
 		ResolvedDefinition::new(qualified("model"), entry("model", "model", json!({}))).unwrap(),
 	];
 	let support = agent.exposure_policy().unwrap().skill_support_tools();
 	let mut bindings = vec![];
-	for normalized in root.normalized_bindings(NODE).unwrap() {
+	for normalized in root.normalized_bindings().unwrap() {
 		let target = normalized.binding.target;
-		if normalized.binding.kind == BindingKind::Memory {
-			for definition in memory_defaults::definitions().unwrap() {
-				let identity = qualified(&definition.id);
-				if identity == target {
-					bindings.push(ResolvedBinding {
-						identity: target.clone(),
-						digest: crate::registry::rules::digest(
-							&serde_json::to_value(&definition).unwrap(),
-						),
-						installation: None,
-						definition: definition.clone(),
-						origin: normalized.origin,
-						alias: None,
-						narrow: Narrowing::default(),
-						provider_contract_digest: None,
-						provider_implementation: None,
-						excluded_reason: None,
-					});
-				}
-				definitions.push(ResolvedDefinition::new(identity, definition).unwrap());
-			}
-			continue;
-		}
-		if normalized.binding.kind == BindingKind::Source {
-			let source = source_defaults::workspace_observation().unwrap();
-			bindings.push(ResolvedBinding {
-				identity: target.clone(),
-				digest: crate::registry::rules::digest(&serde_json::to_value(&source).unwrap()),
-				installation: None,
-				definition: source.clone(),
-				origin: normalized.origin,
-				alias: None,
-				narrow: Narrowing::default(),
-				provider_contract_digest: None,
-				provider_implementation: None,
-				excluded_reason: None,
-			});
-			definitions.push(ResolvedDefinition::new(target, source).unwrap());
-			continue;
-		}
 		let operation = target.id.strip_prefix("aidash.").unwrap();
-		let descriptor = core_descriptor(NODE, operation).unwrap();
+		let descriptor = core_descriptor(operation).unwrap();
 		let mut tool = entry(
 			&target.id,
 			"tool",
@@ -149,10 +106,9 @@ fn snapshot_of(agent: &AgentBindings, agent_plugins: Vec<PinnedAgentPlugin>) -> 
 	}
 	definitions.push(ResolvedDefinition::new(qualified("agent"), root).unwrap());
 	BindingSnapshot {
-		task_model: None,
+		workspace_id: WorkspaceId::new(uuid::Uuid::from_u128(1)),
 		schema_version: BINDING_SCHEMA,
 		agent: qualified("agent"),
-		remote: false,
 		bindings,
 		definitions,
 		agent_plugins,
@@ -164,37 +120,100 @@ fn refusal(snapshot: &BindingSnapshot) -> String {
 }
 
 #[test]
-fn attachment_selection_requires_the_current_admitted_tool_and_arguments() {
+fn an_agent_without_lookup_cannot_recover_a_snapshot_that_added_it() {
+	let mut agent = agent();
+	agent.remove_default.push("memory_lookup".into());
+	let mut snapshot = snapshot_of(&agent, vec![]);
+	let restored: BindingSnapshot =
+		serde_json::from_value(serde_json::to_value(&snapshot).unwrap()).unwrap();
+	restored.validate().unwrap();
+	assert!(restored.operation("memory_lookup").is_err());
+
+	let mut complete = agent.clone();
+	complete.remove_default.clear();
+	let complete = snapshot_of(&complete, vec![]);
+	let lookup = complete.operation("memory_lookup").unwrap();
+	snapshot.bindings.push(lookup.clone());
+	snapshot.definitions.push(
+		complete
+			.definitions
+			.iter()
+			.find(|item| item.identity == lookup.identity)
+			.unwrap()
+			.clone(),
+	);
+	assert!(refusal(&snapshot).contains("normalized Agent closure"));
+}
+
+#[test]
+fn restoring_an_agent_checks_the_provider_contract_and_installation_workspace() {
 	let mut snapshot = snapshot_of(&agent(), vec![]);
-	assert!(snapshot.supports_thread_attachment_selection());
-	// A Workspace reader pinned before attachments (1.0.0) cannot select one.
+	let model = snapshot
+		.definitions
+		.iter_mut()
+		.find(|d| d.definition.kind == "model")
+		.unwrap();
+	model.definition.installation = Some(Projection {
+		contract: 1,
+		workspace_id: snapshot.workspace_id,
+		installation: "model".into(),
+		revision: 1,
+	});
+	model.digest = crate::registry::digest(&serde_json::to_value(&model.definition).unwrap());
+	snapshot.validate().unwrap();
+	let mut changed = snapshot.clone();
+	changed.bindings[0].provider_contract_digest = Some(crate::registry::digest(&json!("other")));
+	assert!(refusal(&changed).contains("Provider contract"));
+	snapshot.workspace_id = WorkspaceId::new(uuid::Uuid::from_u128(2));
+	assert!(refusal(&snapshot).contains("foreign Workspace"));
+}
+
+#[test]
+fn a_default_cannot_be_replaced_by_another_operation_even_with_matching_pins() {
+	let mut snapshot = snapshot_of(&agent(), vec![]);
+	let target = QualifiedRef::builtin("memory_lookup");
 	let binding = snapshot
 		.bindings
 		.iter_mut()
-		.find(|item| item.identity.id == "aidash.thread_read")
+		.find(|item| item.identity == target)
 		.unwrap();
-	binding.identity.id = "aidash.workspace_read".into();
-	binding.identity.version = "1.0.0".into();
-	assert!(!snapshot.supports_thread_attachment_selection());
+	let descriptor = core_descriptor("file_remove").unwrap();
+	binding.definition.config = serde_json::to_value(&descriptor).unwrap();
+	binding.alias = Some(descriptor.default_alias.clone());
+	binding.provider_contract_digest = Some(
+		descriptor
+			.declared_contract(target.clone())
+			.unwrap()
+			.digest()
+			.unwrap(),
+	);
+
+	let definition = snapshot
+		.definitions
+		.iter_mut()
+		.find(|item| item.identity == target)
+		.unwrap();
+	*definition = ResolvedDefinition::new(target, binding.definition.clone()).unwrap();
+	binding.digest.clone_from(&definition.digest);
+
+	assert!(refusal(&snapshot).contains("changes a builtin operation"));
+}
+
+#[test]
+fn an_excluded_default_is_absent_from_the_runtime_settings() {
+	let mut snapshot = snapshot_of(&agent(), vec![]);
 	let binding = snapshot
 		.bindings
 		.iter_mut()
-		.find(|item| item.identity.id == "aidash.workspace_read")
+		.find(|item| item.identity == QualifiedRef::builtin("memory_lookup"))
 		.unwrap();
-	binding.identity.version = "1.0.1".into();
-	binding
-		.narrow
-		.scope
-		.insert("representation".into(), ["metadata".into()].into());
-	assert!(!snapshot.supports_thread_attachment_selection());
-	let binding = snapshot
-		.bindings
-		.iter_mut()
-		.find(|item| item.identity.id == "aidash.workspace_read")
-		.unwrap();
-	binding.narrow.scope.clear();
-	binding.excluded_reason = Some("not admitted".into());
-	assert!(!snapshot.supports_thread_attachment_selection());
+	binding.excluded_reason = Some("Unavailable".into());
+	binding.provider_implementation = None;
+
+	let settings = AgentConfig::from_snapshot(&snapshot).unwrap();
+	assert!(settings.permits_builtin("file_read"));
+	assert!(!settings.permits_builtin("memory_lookup"));
+	assert!(snapshot.operation("memory_lookup").is_err());
 }
 
 #[test]
@@ -226,50 +245,6 @@ fn a_snapshot_without_plugins_keeps_its_bytes() {
 			.get("agent_plugins")
 			.is_none()
 	);
-}
-
-#[test]
-fn implicit_thread_source_uses_the_reader_version_in_the_snapshot() {
-	let mut snapshot = snapshot_of(&agent(), vec![]);
-	let mut native = sources::NativeContext {
-		schema_version: BINDING_SCHEMA,
-		source: sources::NativeSource::WorkspaceObservation {},
-		context_source: None,
-	};
-	let source = qualified("aidash.workspace-observation");
-	let reads =
-		|declaration: &crate::context::source::SourceDeclaration, id: &str, version: &str| {
-			declaration
-				.tools
-				.read
-				.iter()
-				.any(|tool| tool.id == id && tool.version == version)
-		};
-	// Today's Agent reads through the Thread tool (#1008).
-	let declaration = native.declaration_for_snapshot(&source, &snapshot);
-	assert!(reads(&declaration, "aidash.thread_read", "1.2.0"));
-	// An Agent normalized before #1008 reads through the Workspace tool it pins.
-	let binding = snapshot
-		.bindings
-		.iter_mut()
-		.find(|item| item.identity.id == "aidash.thread_read")
-		.unwrap();
-	binding.identity.id = "aidash.workspace_read".into();
-	binding.identity.version = "1.1.0".into();
-	let declaration = native.declaration_for_snapshot(&source, &snapshot);
-	assert!(reads(&declaration, "aidash.workspace_read", "1.1.0"));
-	assert!(!reads(&declaration, "aidash.thread_read", "1.1.0"));
-	// An explicit source policy stays exact.
-	let mut declared = native.declaration(&source);
-	for tool in &mut declared.tools.read {
-		if tool.id == "aidash.thread_read" {
-			tool.id = "aidash.workspace_read".into();
-			tool.version = "1.0.0".into();
-		}
-	}
-	native.context_source = Some(declared);
-	let explicit = native.declaration_for_snapshot(&source, &snapshot);
-	assert!(reads(&explicit, "aidash.workspace_read", "1.0.0"));
 }
 
 #[test]
@@ -306,7 +281,9 @@ fn plugin_names_and_digests_are_unique() {
 
 	assert!(same_name.validate().is_err());
 	assert!(same_digest.validate().is_err());
-	definition.agent_plugins[1].source = "https://example.com/x".into();
+	definition.agent_plugins[1].source = crate::agent_plugin::PluginSource::Github {
+		url: "https://example.com/x".into(),
+	};
 	assert!(definition.validate().is_err());
 }
 
@@ -475,7 +452,7 @@ fn plugin_skills_promote_the_skill_support_tools() {
 	let support = snapshot
 		.bindings
 		.iter_mut()
-		.find(|binding| binding.identity == QualifiedRef::builtin(NODE, "skill_asset_read"))
+		.find(|binding| binding.identity == QualifiedRef::builtin("skill_asset_read"))
 		.unwrap();
 	assert_eq!(support.origin, BindingOrigin::SkillSupport);
 	support.origin = BindingOrigin::Default;
@@ -484,16 +461,7 @@ fn plugin_skills_promote_the_skill_support_tools() {
 }
 
 #[test]
-fn a_remote_run_pins_no_plugins() {
-	let plugins = [("acme-tools", &["lint"][..])];
-	let mut snapshot = snapshot_of(&agent_with(&plugins), pinned_for(&plugins));
-	snapshot.remote = true;
-
-	assert!(refusal(&snapshot).contains("unavailable remotely"));
-}
-
-#[test]
-fn the_reference_an_approver_reads_is_the_one_the_definition_stores() {
+fn the_saved_plugin_reference_includes_the_observed_findings() {
 	let definition = agent_with(&[("acme-tools", &["lint"])]);
 
 	let stored = serde_json::to_value(&definition).unwrap();

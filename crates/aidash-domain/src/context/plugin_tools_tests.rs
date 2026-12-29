@@ -8,7 +8,7 @@ fn stored() -> Value {
 		"run_message_summary_seq": 0,
 		"media_inferred_seq": 0,
 		"history": [],
-		"journal": {"head": 0, "imported_through": 0},
+		"journal": {"head": 0, "inferred_through": 0},
 		"usage": null,
 		"compactions": 0,
 		"message_read_coverage": {},

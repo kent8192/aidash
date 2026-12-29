@@ -23,12 +23,4 @@ fn tables_name_fields_as_definitions_spell_them() {
 	assert_eq!(names(AGENT_SYSTEM), properties::<AgentBindings>());
 	assert_eq!(names(MODEL_REGISTRATION), properties::<ModelConfig>());
 	assert_eq!(names(MODEL_INSTALLATION), properties::<ModelConfig>());
-	assert_eq!(
-		names(SOURCE_REGISTRATION),
-		properties::<SourceDeclaration>()
-	);
-	assert_eq!(
-		names(SOURCE_INSTALLATION),
-		properties::<SourceDeclaration>()
-	);
 }

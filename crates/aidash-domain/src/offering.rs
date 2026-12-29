@@ -8,7 +8,7 @@ pub enum Offering {
 	/// The user runs the Deployment from the Community build.
 	#[default]
 	SelfHosted,
-	/// Aidash runs one shared multi-Tenant Deployment.
+	/// Aidash runs one Deployment for many customers' Workspaces.
 	Cloud,
 	/// Aidash runs a separate Deployment for one customer.
 	Dedicated,

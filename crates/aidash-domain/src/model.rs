@@ -24,7 +24,7 @@ pub struct ModelConfig {
 	pub provider: String,
 	pub model_id: String,
 	pub endpoint: String,
-	/// The Provider Catalog entry whose Tenant Provider Credential authenticates
+	/// The Provider Catalog entry whose Workspace Provider Credential authenticates
 	/// calls (ADR 0006). Without it the endpoint is called without a key; model
 	/// configurations never name an environment key.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -291,15 +291,15 @@ enum ResponsesParity {
 }
 
 /// Families whose live probe found the Responses API at parity with Chat
-/// Completions for cache reads, writes and cost, Tenant Cache Salt separation,
+/// Completions for cache reads, writes and cost, Workspace Cache Salt separation,
 /// tool calls, replayed reasoning, structured output, images and usage. The
 /// first matching prefix decides, so a model that missed a criterion comes
 /// before its family. Every other family keeps `chat` until it is probed.
 ///
 /// Evidence: `docs/operations/evidence/2026-12-22-openrouter-responses-probes`.
 const RESPONSES_FAMILIES: &[ResponsesFamily] = &[
-	// Tenant Cache Salt not established: the model refused every call that
-	// would have shown it (README, "Tenant Cache Salt").
+	// Workspace Cache Salt not established: the model refused every call that
+	// would have shown it (README, "Workspace Cache Salt").
 	ResponsesFamily {
 		prefix: "anthropic/claude-sonnet-5.6",
 		parity: ResponsesParity::NotEstablished,
@@ -321,7 +321,7 @@ const RESPONSES_FAMILIES: &[ResponsesFamily] = &[
 		prefix: "openai/gpt-6",
 		parity: ResponsesParity::WithoutAudio,
 	},
-	// Tenant Cache Salt not established: even the repeated body read nothing,
+	// Workspace Cache Salt not established: even the repeated body read nothing,
 	// so a miss under another salt proves nothing (same section).
 	ResponsesFamily {
 		prefix: "google/gemini-3.1-flash-lite",
@@ -469,7 +469,7 @@ impl ModelConfig {
 
 	/// An OpenRouter model ID names one exact model. Variant suffixes change
 	/// routing or add behavior: `:online` runs web search, a Provider tool that
-	/// needs its own Catalog Approval and Data Protection Level, and sort
+	/// needs an explicit binding and Data Protection Level, and sort
 	/// shortcuts such as `:nitro` contradict a Provider Route. Only `:free`
 	/// names a model of its own in OpenRouter's catalogs. Keyless endpoints
 	/// elsewhere keep their own ID syntax, such as `llama3:8b`.
@@ -753,7 +753,7 @@ impl ModelConfig {
 			.filter(|parity| *parity != ResponsesParity::NotEstablished)
 	}
 
-	/// A bounded `family` label for the token counters. A model ID is Tenant
+	/// A bounded `family` label for the token counters. A model ID is Workspace
 	/// input, so it never becomes a metric label itself.
 	pub fn metric_family(&self) -> &'static str {
 		match self.model_id.split('/').next() {
@@ -878,7 +878,7 @@ impl ModelConfig {
 
 	/// Resolve the effective explicit prompt-cache TTL for a standalone `Model Call`
 	/// (Goal judgment, compaction summary, auxiliary inference, MCP sampling,
-	/// memory calls). Standalone calls never sleep across Stints and always use
+	/// memory calls). Standalone calls never sleep across Runs and always use
 	/// `5m` when explicit breakpoints are active (ADR 0267).
 	pub fn resolve_standalone_prompt_cache_ttl(
 		&self,

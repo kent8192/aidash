@@ -3,7 +3,7 @@
 //! Each Load reaches the model as an Exposure Entry appended to the
 //! conversation right after the step that made it. The head changes only at a
 //! head rewrite: compaction, a provider-owned tool Load, a Mandatory tool
-//! change across Topology Migration, or emergency overflow eviction.
+//! schema change, or emergency overflow eviction.
 use super::*;
 use crate::provider::ToolCall;
 
@@ -98,7 +98,7 @@ pub struct EntrySkill {
 
 /// The history item appended where a Load takes effect. Recorded once in the
 /// Context Journal and rendered from these bytes ever after.
-#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExposureEntry {
 	/// The head generation the Entry belongs to. It leaves the Context
@@ -108,34 +108,6 @@ pub struct ExposureEntry {
 	pub tools: Vec<ToolSpec>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub skills: Vec<EntrySkill>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExposureEntryCompat {
-	generation: u32,
-	#[serde(default)]
-	tools: Vec<ToolSpec>,
-	#[serde(default)]
-	skills: Vec<EntrySkill>,
-	/// Retired in ADR 0272; tolerated when replaying pre-0138 Context Journals.
-	#[serde(default)]
-	withdrawn: Vec<String>,
-	/// Retired in ADR 0272; tolerated when replaying pre-0138 Context Journals.
-	#[serde(default)]
-	available_again: Vec<String>,
-}
-impl<'de> Deserialize<'de> for ExposureEntry {
-	fn deserialize<D: serde::Deserializer<'de>>(
-		deserializer: D,
-	) -> std::result::Result<Self, D::Error> {
-		let compat = ExposureEntryCompat::deserialize(deserializer)?;
-		let _ = (compat.withdrawn, compat.available_again);
-		Ok(Self {
-			generation: compat.generation,
-			tools: compat.tools,
-			skills: compat.skills,
-		})
-	}
 }
 impl ExposureEntry {
 	/// Skill bodies, without tool definitions.
@@ -334,11 +306,10 @@ impl ExposureState {
 		if !self.in_history() {
 			return Ok(advance);
 		}
-		for tool in catalog.iter().filter(|c| {
-			c.mandatory
-				&& c.kind == CapabilityKind::Tool
-				&& crate::context::journal_query::TOOLS.contains(&c.alias.as_str())
-		}) {
+		for tool in catalog
+			.iter()
+			.filter(|c| c.mandatory && c.kind == CapabilityKind::Tool && is_intrinsic(&c.alias))
+		{
 			if self.is_visible(&tool.alias, &tool.digest) {
 				continue;
 			}
@@ -372,7 +343,7 @@ impl ExposureState {
 	/// The first call of a Run, and the first after a head rewrite, installs
 	/// the head from the resulting Exposure set and needs no Entry. When the
 	/// Mandatory tool set (excluding incremental Journal Query tools) changes
-	/// membership or schema digest, such as across a Topology Migration, the
+	/// membership or schema digest, the
 	/// head is rewritten (Head Rebase) so the model receives the current
 	/// definitions (ADR 0272).
 	pub fn advance(&mut self, catalog: &[Capability]) -> Advance {
@@ -447,7 +418,6 @@ impl ExposureState {
 }
 
 fn mandatory_head_mismatch(head: &HeadSnapshot, loaded: &[Loaded], catalog: &[Capability]) -> bool {
-	let is_journal = |alias: &str| crate::context::journal_query::TOOLS.contains(&alias);
 	// Lifecycle companions are folded out of top-level catalog entries into
 	// their parent's `companions` list, so valid head tool names are the union
 	// of primary tool aliases and their companion aliases.
@@ -461,13 +431,13 @@ fn mandatory_head_mismatch(head: &HeadSnapshot, loaded: &[Loaded], catalog: &[Ca
 	if head
 		.tools
 		.iter()
-		.any(|alias| !is_journal(alias) && !valid_tools.contains(alias.as_str()))
+		.any(|alias| !is_intrinsic(alias) && !valid_tools.contains(alias.as_str()))
 	{
 		return true;
 	}
 	for tool in catalog
 		.iter()
-		.filter(|c| c.mandatory && c.kind == CapabilityKind::Tool && !is_journal(&c.alias))
+		.filter(|c| c.mandatory && c.kind == CapabilityKind::Tool && !is_intrinsic(&c.alias))
 	{
 		if !head
 			.exposed
@@ -481,7 +451,7 @@ fn mandatory_head_mismatch(head: &HeadSnapshot, loaded: &[Loaded], catalog: &[Ca
 	// is no longer Mandatory, Eager, or dynamically loaded was previously
 	// Mandatory and must leave the head.
 	for (alias, _) in &head.exposed {
-		if is_journal(alias) {
+		if is_intrinsic(alias) {
 			continue;
 		}
 		if let Some(cap) = find(catalog, alias)

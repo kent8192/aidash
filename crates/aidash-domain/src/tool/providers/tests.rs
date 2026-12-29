@@ -1,307 +1,137 @@
 use super::*;
 use crate::{
-	registry::bindings::BindingOrigin,
-	tool::{Settles, ToolEffect},
+	agent_plugin::{ListedTool, schema_digest},
+	consent::CallEffect,
+	task::RunKind,
+	tool::{Concurrency, Replay, script::fixtures::script},
 };
 use serde_json::json;
 
 #[test]
-fn provider_versions_lifecycle_and_facts_cannot_be_relabelled() {
-	let mut descriptor = core_descriptor("aidash://node-a", "shell").unwrap();
-	let identity = QualifiedRef::builtin("aidash://node-a", "shell");
-	let contract = descriptor.declared_contract(identity.clone()).unwrap();
-	descriptor.provider = "core.sandbox@2".into();
-	assert!(descriptor.declared_contract(identity.clone()).is_err());
-	descriptor.provider = "core.sandbox@1".into();
-	descriptor.lifecycle.as_mut().unwrap().poll =
-		QualifiedRef::builtin("aidash://node-a", "python_poll");
-	// Companion IDs change at installation. Their operation is checked when
-	// the complete closure is resolved, rather than inferred from an ID.
-	assert!(descriptor.declared_contract(identity).is_ok());
-	assert!(contract.authorization.core.is_none());
-	let mut value =
-		serde_json::to_value(core_descriptor("aidash://node-a", "shell").unwrap()).unwrap();
-	value["effect"] = json!("read_only");
-	assert!(serde_json::from_value::<ToolDescriptor>(value).is_err());
-}
-#[test]
-fn only_a_descriptors_read_only_declaration_lifts_the_tool_call_approval() {
-	for (replay, effect, approval, safe) in [
-		("read_only", ToolEffect::ReadOnly, false, true),
-		(
-			"idempotent",
-			ToolEffect::Idempotent(Settles::Person),
-			true,
-			true,
-		),
-		("unsafe", ToolEffect::Unsafe(Settles::Person), true, false),
-	] {
-		let descriptor = ToolDescriptor {
-			registry_deployment: "aidash://node-a".into(),
-			provider: "integration.http@1".into(),
-			operation: "invoke".into(),
-			default_alias: "lookup".into(),
-			tier: ToolTier::Integration,
-			narrow: Narrowing::default(),
-			lifecycle: None,
-			transport: Some(ToolConfig::Http {
-				oauth_connection: None,
-				endpoint: "https://example.invalid".into(),
-				replay: replay.into(),
-				secret: None,
-				secret_owner: Default::default(),
-			}),
-		};
+fn installing_a_tool_cannot_change_its_operation_or_override_the_run_role() {
+	for tool in BuiltinTool::ALL {
+		let descriptor = core_descriptor(tool.name()).unwrap();
 		let contract = descriptor
-			.declared_contract(QualifiedRef {
-				registry_deployment: "aidash://node-a".into(),
-				id: "lookup".into(),
-				version: "1.0.0".into(),
-			})
+			.declared_contract(QualifiedRef::builtin(tool.name()))
 			.unwrap();
-		assert_eq!(contract.behavior.effect, effect, "{replay}");
-		assert_eq!(contract.behavior.tool_call_approval, approval, "{replay}");
-		assert_eq!(contract.replay_safe(), safe, "{replay}");
+		assert!(contract.available_to(RunKind::Participant));
+		assert!(!contract.available_to(RunKind::Dreaming));
+		assert_eq!(
+			contract.available_to(RunKind::GoalJudge),
+			tool.available_to(RunKind::GoalJudge)
+		);
 	}
+	let mut descriptor = core_descriptor("candidate_submit").unwrap();
+	let id = QualifiedRef::builtin("candidate_submit");
+	assert!(
+		!descriptor
+			.declared_contract(id.clone())
+			.unwrap()
+			.available_to(RunKind::GoalJudge)
+	);
+	descriptor.provider = "core.tasks@2".into();
+	assert!(descriptor.declared_contract(id).is_err());
+	let mut command = core_descriptor("shell").unwrap();
+	command.lifecycle = None;
+	assert!(
+		command
+			.declared_contract(QualifiedRef::builtin("shell"))
+			.is_err()
+	);
+	let mut stored = serde_json::to_value(command).unwrap();
+	stored["effect"] = json!("read_only");
+	assert!(serde_json::from_value::<ToolDescriptor>(stored).is_err());
 }
+
 #[test]
 fn descriptors_can_lower_but_never_raise_provider_concurrency() {
-	use crate::tool::Concurrency;
-	let declared = |operation: &str, claim| {
-		let mut descriptor = core_descriptor("aidash://node-a", operation).unwrap();
-		descriptor.narrow.concurrency = claim;
-		descriptor.declared_contract(QualifiedRef::builtin("aidash://node-a", operation))
-	};
-	assert_eq!(
-		declared("file_read", Some(Concurrency::SharedRead))
+	for name in ["file_read", "memory_lookup"] {
+		let id = QualifiedRef::builtin(name);
+		let mut read = core_descriptor(name).unwrap();
+		let digest = read
+			.declared_contract(id.clone())
 			.unwrap()
-			.behavior
-			.concurrency,
-		Concurrency::SharedRead
-	);
-	assert!(declared("file_read", Some(Concurrency::Sequential)).is_ok());
-	for operation in ["apply_patch", "skill_asset_read", "shell", "outbound_get"] {
-		assert!(declared(operation, Some(Concurrency::Sequential)).is_ok());
-		assert!(declared(operation, Some(Concurrency::SharedRead)).is_err());
+			.digest()
+			.unwrap();
+		read.narrow.concurrency = Some(Concurrency::Sequential);
+		let contract = read.declared_contract(id).unwrap();
+		assert_eq!(contract.behavior.concurrency, Concurrency::Sequential);
+		assert!(contract.pinned(&digest).unwrap().is_none());
 	}
-	let mut http = serde_json::to_value(ToolDescriptor {
-		registry_deployment: "aidash://node-a".into(),
-		provider: "integration.http@1".into(),
+	let mut write = core_descriptor("record_write").unwrap();
+	write.narrow.concurrency = Some(Concurrency::SharedRead);
+	assert!(
+		write
+			.declared_contract(QualifiedRef::builtin("record_write"))
+			.is_err()
+	);
+}
+
+fn integration(provider: &str, config: ToolConfig) -> ToolDescriptor {
+	ToolDescriptor {
+		provider: format!("integration.{provider}@1"),
 		operation: "invoke".into(),
 		default_alias: "lookup".into(),
+		transport: Some(config),
 		tier: ToolTier::Integration,
-		narrow: Narrowing::default(),
+		narrow: Default::default(),
 		lifecycle: None,
-		transport: Some(ToolConfig::Http {
-			oauth_connection: None,
-			endpoint: "https://example.invalid".into(),
-			replay: "read_only".into(),
-			secret: None,
-			secret_owner: Default::default(),
-		}),
-	})
-	.unwrap();
-	http["narrow"]["concurrency"] = json!("shared_read");
-	let http: ToolDescriptor = serde_json::from_value(http).unwrap();
-	assert!(
-		http.declared_contract(QualifiedRef {
-			registry_deployment: "aidash://node-a".into(),
-			id: "lookup".into(),
-			version: "1.0.0".into(),
-		})
-		.is_err()
-	);
+	}
 }
+
 #[test]
-fn only_implicit_defaults_can_be_excluded_remotely() {
-	let descriptor = core_descriptor("aidash://node-a", "duty_list").unwrap();
-	let contract = descriptor
-		.declared_contract(QualifiedRef::builtin("aidash://node-a", "duty_list"))
-		.unwrap();
+fn a_read_requires_the_saved_tool_and_its_current_schema_and_disclosure_still_needs_consent() {
+	let id = QualifiedRef {
+		id: "lookup".into(),
+		version: "1.0.0".into(),
+	};
+	let mut live = ListedTool {
+		name: "get".into(),
+		description: None,
+		input_schema: json!({"type":"object"}),
+	};
+	let descriptor = integration(
+		"mcp",
+		ToolConfig::Mcp {
+			endpoint: "https://example.org/mcp".into(),
+			tool_name: "get".into(),
+			replay: Replay::ReadOnly,
+			schema_digest: schema_digest(&live.input_schema),
+			idempotency_argument: None,
+		},
+	);
 	assert!(
-		remote_exclusion(BindingOrigin::Default, &contract)
+		!descriptor
+			.declared_contract(id.clone())
 			.unwrap()
-			.is_some()
+			.replay_safe()
 	);
-	for origin in [
-		BindingOrigin::Required,
-		BindingOrigin::Explicit,
-		BindingOrigin::SkillSupport,
-		BindingOrigin::Companion,
-	] {
-		assert!(remote_exclusion(origin, &contract).is_err());
-	}
-	let human = core_descriptor("aidash://node-a", "human_request")
-		.unwrap()
-		.declared_contract(QualifiedRef::builtin("aidash://node-a", "human_request"))
-		.unwrap();
-	assert!(
-		remote_exclusion(BindingOrigin::Required, &human)
+	let read = descriptor.contract_for(id.clone(), Some(&live)).unwrap();
+	assert_eq!(read.call_effect(false), CallEffect::KnownRead);
+	assert_eq!(read.call_effect(true), CallEffect::Discloses);
+	live.input_schema["properties"] = json!({"target":{"type":"string"}});
+	assert_eq!(
+		descriptor
+			.contract_for(id, Some(&live))
 			.unwrap()
-			.is_none()
+			.call_effect(false),
+		CallEffect::Uncertain
 	);
 }
 
 #[test]
-fn stored_tool_transports_that_name_a_deployment_secret_no_longer_decode() {
-	// Dispatch decodes the stored descriptor first, so such a Tool is refused
-	// before anything could resolve the secret (#296).
-	for transport in [
-		json!({"transport":"http","endpoint":"https://example.invalid","credential_env":"AIDASH_SECRET_BRAVE_SEARCH","replay":"read_only"}),
-		json!({"transport":"mcp","endpoint":"https://example.invalid","credential_env":null,"tool_name":"lookup","replay":"read_only"}),
-	] {
-		assert!(serde_json::from_value::<ToolConfig>(transport.clone()).is_err());
-		let descriptor = json!({"registry_deployment":"aidash://node-a","provider":"integration.http@1","operation":"invoke","default_alias":"lookup","tier":"integration","transport":transport});
-		assert!(serde_json::from_value::<ToolDescriptor>(descriptor).is_err());
-	}
-}
-
-#[test]
-fn legacy_transport_tags_do_not_accept_descriptor_fields_or_convert_descriptors() {
-	let legacy =
-		json!({"transport":"http","endpoint":"https://example.invalid","replay":"read_only"});
-	assert!(matches!(
-		crate::tool::legacy_config(&legacy).unwrap(),
-		Some(ToolConfig::Http { .. })
-	));
-	let mut mixed = legacy;
-	mixed["provider"] = json!("core.workspace@1");
-	assert!(crate::tool::legacy_config(&mixed).is_err());
-	let descriptor =
-		serde_json::to_value(core_descriptor("aidash://node-a", "workspace_read").unwrap())
-			.unwrap();
-	assert!(crate::tool::legacy_config(&descriptor).unwrap().is_none());
-}
-
-#[test]
-fn exposure_and_skill_asset_operations_are_builtin_core_operations() {
-	for (operation, provider) in [
-		("capability_search", "core.exposure@1"),
-		("capability_describe", "core.exposure@1"),
-		("capability_load", "core.exposure@1"),
-		("skill_asset_read", "core.skills@1"),
-	] {
-		assert_eq!(core_provider(operation), Some(provider));
-		assert_eq!(tier(operation), Some(ToolTier::Builtin));
-		assert!(reserved_aliases().contains(operation));
-		let descriptor = core_descriptor("aidash://node-a", operation).unwrap();
-		assert!(descriptor.lifecycle.is_none());
-		let contract = descriptor
-			.declared_contract(QualifiedRef::builtin("aidash://node-a", operation))
-			.unwrap();
-		assert_ne!(contract.reach, ToolReach::Never);
-		assert!(
-			remote_exclusion(BindingOrigin::Required, &contract)
-				.unwrap()
-				.is_none()
-		);
-		assert_eq!(
-			contract.behavior.exposure_update,
-			operation == "capability_load"
-		);
-	}
-}
-
-#[test]
-fn script_tool_descriptor_maps_replay_to_effect_and_requires_integration_tier() {
-	for (replay, effect, approval, safe) in [
-		(
-			crate::tool::script::ScriptReplay::ReadOnly,
-			ToolEffect::ReadOnly,
-			false,
-			true,
-		),
-		(
-			crate::tool::script::ScriptReplay::Idempotent,
-			ToolEffect::Idempotent(Settles::Person),
-			true,
-			true,
-		),
-		(
-			crate::tool::script::ScriptReplay::Unsafe,
-			ToolEffect::Unsafe(Settles::Person),
-			true,
-			false,
-		),
-	] {
-		let descriptor = ToolDescriptor {
-			registry_deployment: "aidash://node-a".into(),
-			provider: "integration.script@1".into(),
-			operation: "invoke".into(),
-			default_alias: "normalize_invoice".into(),
-			tier: ToolTier::Integration,
-			narrow: Narrowing::default(),
-			lifecycle: None,
-			transport: Some(ToolConfig::Script {
-				language: crate::tool::script::ScriptLanguage::Python,
-				source: "print('{}')".into(),
-				dependencies: vec![],
-				declared_effects: vec![],
-				data_flows: vec![],
-				replay,
-				input_schema: json!({"type":"object"}),
-				output_schema: json!({"type":"object"}),
-				examples: vec![crate::tool::script::ScriptExampleTest {
-					name: "basic".into(),
-					input: json!({}),
-					expected_output: Some(json!({})),
-					expected_error: None,
-					mock_models: std::collections::BTreeMap::new(),
-				}],
-				bundled_app: None,
-				image: None,
-			}),
-		};
-		let contract = descriptor
-			.declared_contract(QualifiedRef {
-				registry_deployment: "aidash://node-a".into(),
-				id: "normalize-invoice".into(),
-				version: "1.0.0".into(),
-			})
-			.unwrap();
-		assert_eq!(contract.behavior.effect, effect);
-		assert_eq!(contract.behavior.tool_call_approval, approval);
-		assert_eq!(contract.replay_safe(), safe);
-		let mut wrong_tier = descriptor.clone();
-		wrong_tier.tier = ToolTier::Preinstalled;
-		assert!(
-			wrong_tier
-				.declared_contract(QualifiedRef {
-					registry_deployment: "aidash://node-a".into(),
-					id: "normalize-invoice".into(),
-					version: "1.0.0".into(),
-				})
-				.is_err()
-		);
-	}
-}
-
-#[test]
-fn app_configurator_tools_map_to_core_apps_provider() {
-	for &operation in crate::apps::APP_TOOLS {
-		assert_eq!(core_provider(operation), Some("core.apps@1"), "{operation}");
-		assert_eq!(tier(operation), Some(ToolTier::Builtin), "{operation}");
-		let descriptor = core_descriptor("aidash://node-a", operation).unwrap();
-		assert_eq!(descriptor.provider, "core.apps@1", "{operation}");
-		assert_eq!(descriptor.default_alias, operation, "{operation}");
-		assert!(descriptor.lifecycle.is_none(), "{operation}");
-		let contract = descriptor
-			.declared_contract(QualifiedRef::builtin("aidash://node-a", operation))
-			.unwrap();
-		assert_eq!(contract.reach, ToolReach::Never, "{operation}");
-		if matches!(operation, "app_find" | "app_scaffold" | "app_validate") {
-			assert_eq!(
-				contract.behavior.effect,
-				ToolEffect::ReadOnly,
-				"{operation}"
-			);
-			assert!(!contract.behavior.tool_call_approval, "{operation}");
-		} else {
-			assert!(
-				matches!(contract.behavior.effect, ToolEffect::Unsafe(_)),
-				"{operation}"
-			);
-			assert!(contract.behavior.tool_call_approval, "{operation}");
-		}
-	}
+fn a_script_cannot_claim_builtin_authority_or_replay_an_external_mutation() {
+	let mut d = integration(
+		"script",
+		ToolConfig::Script(script(Replay::Idempotent, &["external:stripe"])),
+	);
+	let id = QualifiedRef {
+		id: "bill".into(),
+		version: "1.0.0".into(),
+	};
+	let c = d.declared_contract(id.clone()).unwrap();
+	assert!(!c.replay_safe());
+	assert_eq!(c.call_effect(false), CallEffect::Changes);
+	d.tier = ToolTier::Builtin;
+	assert!(d.declared_contract(id).is_err());
 }

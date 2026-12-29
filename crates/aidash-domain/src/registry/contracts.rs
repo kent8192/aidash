@@ -1,4 +1,4 @@
-//! Serializable publication and private knowledge values.
+//! Serializable publication and Workspace reference documents.
 use super::{EntityRef, Entry};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -11,8 +11,8 @@ pub struct Package {
 	pub permissions: Vec<String>,
 	#[serde(default)]
 	pub dependencies: Vec<EntityRef>,
-	/// The Tenant Secrets the package's tool names, which whoever installs it
-	/// fills from their own Tenant (ADR 0051). Empty for most packages.
+	/// The Workspace Secrets the package's tool names, which whoever installs it
+	/// fills from their own Workspace (ADR 0051). Empty for most packages.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub secrets: Vec<String>,
 }
@@ -25,7 +25,7 @@ pub struct ReferenceDocument {
 	/// Text extracted locally for text-based documents; images keep no extracted text.
 	#[serde(default)]
 	pub text: String,
-	/// Original image bytes, base64-encoded for the private registration API.
+	/// Original image bytes, base64-encoded for the Workspace registration API.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub data_base64: Option<String>,
 	/// Immutable metadata used to verify an image without reading its bytes.
@@ -74,7 +74,7 @@ pub struct ReferenceDocument {
 	pub bookmarks_omitted: Option<String>,
 }
 
-/// A Reference Document's original in its Tenant's store.
+/// A Reference Document's original in its Workspace's store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentOriginal {

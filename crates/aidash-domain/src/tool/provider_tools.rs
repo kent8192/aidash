@@ -366,7 +366,7 @@ impl Declaration {
 			|| model.uses_plan_connection()
 			|| self.requires_responses && model.wire_api != Some(crate::model::WireApi::Responses)
 		{
-			return Err(Error::Invalid("PROVIDER_TOOL_MODEL: Provider tools require an OpenRouter Run with a Tenant Provider Credential and compatible wire API".into()));
+			return Err(Error::Invalid("PROVIDER_TOOL_MODEL: Provider tools require an OpenRouter Run with a Workspace Provider Credential and compatible wire API".into()));
 		}
 		Ok(())
 	}
@@ -713,17 +713,17 @@ pub fn warning_reference(id: &str, version: &str) -> bool {
 			.any(|d| d.warning && d.id.strip_suffix("@1") == Some(id))
 }
 
-/// The exact disclosure recorded on the approval revision. No runtime consent is added.
+/// Disclosure for a pinned tool. Consent is checked separately for each call.
 pub fn warning_acknowledgment(id: &str, version: &str) -> Option<String> {
 	if !warning_reference(id, version) {
 		return None;
 	}
-	let mut text = "OpenRouter executes this tool outside Aidash's Execution Pod, gVisor sandbox and Egress gateway. Aidash sandbox protections and the restriction on access to Tenant Secrets do not apply there. Aidash does not provision Tenant Secrets to it. Outputs are not Research evidence. The Agent Binding fixes spending caps; provider activity and billed usage are recorded.".to_owned();
+	let mut text = "OpenRouter executes this tool outside Aidash's Execution Pod, gVisor sandbox and Egress gateway. Aidash sandbox protections and the restriction on access to Workspace Secrets do not apply there. Aidash does not provision Workspace Secrets to it. Outputs are not Research evidence. The Agent Binding fixes spending caps; provider activity and billed usage are recorded.".to_owned();
 	if id.ends_with("advisor") || id.ends_with("subagent") {
-		text.push_str(" The child model runs outside Aidash's delegation chain and per-agent budgets. Only the pinned model and completion budget apply; subagent function inheritance and nested tools are disabled.");
+		text.push_str(" The child model runs at the provider. Only the pinned model and completion budget apply; subagent function inheritance and nested tools are disabled.");
 	}
 	if id.ends_with("shell") {
-		text.push_str(" Aidash creates at most one OpenRouter container per Run, lazily, and reuses it. Containers are not deleted by Aidash. OpenRouter sleeps them after five idle minutes; files persist at OpenRouter up to 30 days after last use. There are no Aidash sandbox protections. Produced files are only listed and never imported into the Working Area. Network is disabled unless the Binding pins an allowlist. Spending is bounded by max_tool_calls (Aidash maximum 8), OpenRouter clamps of 100 commands per call, 300000 ms per command and 65536 characters per output stream, and the model request timeout. Sandbox seconds are billed only while a request runs, with OpenRouter's minimum charge for a new or sleeping sandbox.");
+		text.push_str(" Aidash creates at most one OpenRouter container per Run, lazily, and reuses it. Containers are not deleted by Aidash. OpenRouter sleeps them after five idle minutes; files persist at OpenRouter up to 30 days after last use. There are no Aidash sandbox protections. Produced files are only listed and never imported into the Run’s Scratch Space. Network is disabled unless the Binding pins an allowlist. Spending is bounded by max_tool_calls (Aidash maximum 8), OpenRouter clamps of 100 commands per call, 300000 ms per command and 65536 characters per output stream, and the model request timeout. Sandbox seconds are billed only while a request runs, with OpenRouter's minimum charge for a new or sleeping sandbox.");
 	}
 	Some(text)
 }

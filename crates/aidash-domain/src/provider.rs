@@ -23,7 +23,7 @@ pub struct ToolSpec {
 pub struct ToolCall {
 	pub id: String,
 	pub name: String,
-	#[serde(deserialize_with = "crate::entities::required_json")]
+	#[serde(deserialize_with = "Value::deserialize")]
 	pub arguments: Value,
 }
 
@@ -259,7 +259,7 @@ pub struct ModelRequest {
 	/// The positions in content_parts that belong to each projected history item.
 	#[serde(skip)]
 	pub media_anchors: std::collections::BTreeMap<crate::media::MediaKey, std::ops::Range<usize>>,
-	/// Present on Run step requests. The transport derives the Tenant Cache Salt.
+	/// Present on Run step requests. The transport derives the Workspace Cache Salt.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub cache_scope: Option<crate::projection::CacheScope>,
 	/// Mark the end of `system` and the Stable Prefix (ADR 0019).
@@ -808,7 +808,7 @@ impl ModelRequest {
 	/// Responses accounting measures [`responses::projection_input_body`], which
 	/// covers both Responses transports.
 	/// Context is encoded as message text, including its JSON escaping. A salted
-	/// request's Tenant Cache Salt is prepended by the transport adapter only.
+	/// request's Workspace Cache Salt is prepended by the transport adapter only.
 	pub fn input_body(&self) -> Value {
 		let mut body = self.body(
 			self.content_parts.iter().map(ContentPart::openrouter),
@@ -1049,12 +1049,12 @@ impl ModelRequest {
 	}
 
 	/// Identity of the fixed head of a salted request's Stable Prefix: its
-	/// Projection Version, Tenant, Cache Salt Key version, `system` and tool
+	/// Projection Version, Workspace, Cache Salt Key version, `system` and tool
 	/// definitions. It changes exactly when a provider can no longer reuse a
 	/// cached prefix from its start, such as a Load or Unload, a resident
-	/// Skill body or new instructions (ADR 0016). The Tenant is part of the
-	/// digested input because each Tenant's salt starts its own prefix. The
-	/// identity holds neither the salt, the Tenant nor any prompt text.
+	/// Skill body or new instructions (ADR 0016). The Workspace is part of the
+	/// digested input because each Workspace's salt starts its own prefix. The
+	/// identity holds neither the salt, the Workspace nor any prompt text.
 	/// `None` for an unsalted request.
 	pub fn cache_identity(&self) -> Option<String> {
 		let scope = self.cache_scope.as_ref()?;
@@ -1077,11 +1077,12 @@ impl ModelRequest {
 			})
 			.ok()?;
 		}
-		obj.field_str("tenant", &scope.tenant).ok()?;
+
 		obj.field_with("tools", |w| {
 			crate::digest::write_canonical_slice(w, &self.tools)
 		})
 		.ok()?;
+		obj.field_json("workspace_id", &scope.workspace_id).ok()?;
 		obj.finish().ok()?;
 		Some(writer.finish_prefixed())
 	}

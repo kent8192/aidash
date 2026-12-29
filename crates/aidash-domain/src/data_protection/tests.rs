@@ -2,7 +2,7 @@ use super::*;
 use rstest::rstest;
 
 #[test]
-fn a_new_tenant_starts_at_no_training_with_no_switch_on() {
+fn a_new_workspace_starts_at_no_training_with_no_switch_on() {
 	let default: DataProtection = serde_json::from_str("{}").unwrap();
 	assert_eq!(default, DataProtection::default());
 	assert_eq!(default.level, Level::NoTraining);
@@ -45,60 +45,20 @@ fn only_strict_zero_data_retention_excludes_safety_retention() {
 }
 
 #[test]
-fn the_floor_and_the_chain_only_ever_raise_the_level() {
-	let open = DataProtection {
-		level: Level::NoRestriction,
-		..DataProtection::default()
-	};
-	let strict = DataProtection {
+fn the_workspace_and_deployment_can_each_raise_the_level() {
+	let workspace = DataProtection {
 		level: Level::SafetyRetention,
-		forbid_plan_connections: true,
-		forbid_keyless_endpoints: false,
+		forbid_keyless_endpoints: true,
+		forbid_plan_connections: false,
 	};
-	for policies in [[open, strict], [strict, open]] {
-		let combined = DataProtection::combine(policies, Floor::default());
-		assert_eq!(combined.level, Level::SafetyRetention);
-		assert!(combined.forbid_plan_connections);
-		assert!(!combined.forbid_keyless_endpoints);
-	}
-	assert_eq!(
-		DataProtection::combine(
-			[open],
-			Floor {
-				level: Level::ZeroDataRetention,
-				..Default::default()
-			}
-		)
-		.level,
-		Level::ZeroDataRetention
-	);
-	assert_eq!(
-		DataProtection::combine(
-			[strict],
-			Floor {
-				level: Level::NoTraining,
-				..Default::default()
-			}
-		)
-		.level,
-		Level::SafetyRetention
-	);
-	assert_eq!(
-		DataProtection::combine([], Floor::default()),
-		DataProtection::default()
-	);
-	assert!(
-		DataProtection::combine(
-			[open],
-			Floor {
-				forbid_plan_connections: true,
-				..Default::default()
-			}
-		)
-		.forbid_plan_connections
-	);
-	let remote = DataProtection::combine([open, DataProtection::strictest()], Floor::default());
-	assert_eq!(remote, DataProtection::strictest());
+	assert_eq!(workspace.with_floor(Floor::default()), workspace);
+	let effective = workspace.with_floor(Floor {
+		level: Level::ZeroDataRetention,
+		forbid_plan_connections: true,
+	});
+	assert_eq!(effective.level, Level::ZeroDataRetention);
+	assert!(effective.forbid_plan_connections);
+	assert!(effective.forbid_keyless_endpoints);
 }
 
 #[rstest]
@@ -112,9 +72,9 @@ fn switches_not_the_level_govern_plan_connections_and_keyless_endpoints(#[case] 
 		..DataProtection::default()
 	};
 	assert!(allowed.permits(Destination::PlanConnection).is_ok());
-	assert!(allowed.permits(Destination::TenantKeyless).is_ok());
+	assert!(allowed.permits(Destination::WorkspaceKeyless).is_ok());
 	assert!(allowed.permits(Destination::DeploymentHosted).is_ok());
-	assert!(allowed.permits(Destination::TenantTool).is_ok());
+	assert!(allowed.permits(Destination::WorkspaceTool).is_ok());
 	let forbidden = DataProtection {
 		level,
 		forbid_plan_connections: true,
@@ -125,7 +85,7 @@ fn switches_not_the_level_govern_plan_connections_and_keyless_endpoints(#[case] 
 		Some(Refusal::PlanConnectionsForbidden)
 	);
 	assert_eq!(
-		forbidden.refusal(Destination::TenantKeyless),
+		forbidden.refusal(Destination::WorkspaceKeyless),
 		Some(Refusal::KeylessEndpointsForbidden)
 	);
 	assert!(forbidden.permits(Destination::PlanConnection).is_err());

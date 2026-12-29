@@ -5,12 +5,10 @@ use crate::{
 		bindings::{BindingOrigin, QualifiedRef, ResolvedBinding, ResolvedDefinition},
 		rules,
 	},
-	tool::providers::{core_descriptor, research_descriptor},
+	tool::providers::{ToolDescriptor, core_descriptor},
 };
 use rstest::rstest;
 use serde_json::json;
-
-const NODE: &str = "aidash://node-a";
 
 fn tool(id: &str, descriptor: ToolDescriptor) -> ResolvedDefinition {
 	let definition: Entry = serde_json::from_value(json!({
@@ -24,7 +22,6 @@ fn tool(id: &str, descriptor: ToolDescriptor) -> ResolvedDefinition {
 	.unwrap();
 	ResolvedDefinition {
 		identity: QualifiedRef {
-			registry_deployment: NODE.into(),
 			id: id.into(),
 			version: "1.0.0".into(),
 		},
@@ -50,20 +47,18 @@ fn bound(definition: &ResolvedDefinition, excluded: bool) -> ResolvedBinding {
 }
 
 /// A snapshot that binds every definition it carries.
-fn snapshot(remote: bool, definitions: Vec<ResolvedDefinition>) -> BindingSnapshot {
+fn snapshot(definitions: Vec<ResolvedDefinition>) -> BindingSnapshot {
 	let bindings = definitions
 		.iter()
 		.map(|definition| bound(definition, false))
 		.collect();
 	BindingSnapshot {
-		task_model: None,
+		workspace_id: crate::ids::WorkspaceId::new(uuid::Uuid::from_u128(1)),
 		schema_version: 1,
 		agent: QualifiedRef {
-			registry_deployment: NODE.into(),
 			id: "researcher".into(),
 			version: "1.0.0".into(),
 		},
-		remote,
 		bindings,
 		definitions,
 		agent_plugins: vec![],
@@ -126,14 +121,14 @@ fn more_than_the_maximum_is_refused() {
 }
 
 #[rstest]
-#[case::page_reading(research_descriptor(NODE, "research.page@1", "fetch").unwrap(), true)]
-#[case::another_tool(core_descriptor(NODE, "outbound_get").unwrap(), false)]
+#[case::page_reading(core_descriptor("research_fetch").unwrap(), true)]
+#[case::another_tool(core_descriptor("outbound_get").unwrap(), false)]
 fn only_a_bound_page_reading_operation_can_act_on_a_url_intent(
 	#[case] descriptor: ToolDescriptor,
 	#[case] reads: bool,
 ) {
 	// Arrange
-	let snapshot = snapshot(false, vec![tool("aidash.bound", descriptor)]);
+	let snapshot = snapshot(vec![tool("aidash.bound", descriptor)]);
 
 	// Act
 	let acts = reads_pages(&snapshot);
@@ -147,15 +142,15 @@ fn a_page_reading_definition_the_run_is_not_bound_to_cannot_act_on_a_url_intent(
 	// Arrange: a bundle's unselected fetch member is still in the closure.
 	let search = tool(
 		"aidash.outbound_get",
-		core_descriptor(NODE, "outbound_get").unwrap(),
+		core_descriptor("outbound_get").unwrap(),
 	);
 	let fetch = tool(
-		"aidash.research.page.fetch",
-		research_descriptor(NODE, "research.page@1", "fetch").unwrap(),
+		"aidash.research_fetch",
+		core_descriptor("research_fetch").unwrap(),
 	);
-	let mut unselected = snapshot(false, vec![search.clone(), fetch.clone()]);
+	let mut unselected = snapshot(vec![search.clone(), fetch.clone()]);
 	unselected.bindings = vec![bound(&search, false)];
-	let mut excluded = snapshot(false, vec![search, fetch.clone()]);
+	let mut excluded = snapshot(vec![search, fetch.clone()]);
 	excluded.bindings.push(bound(&fetch, true));
 	excluded.bindings.remove(1);
 
@@ -165,21 +160,13 @@ fn a_page_reading_definition_the_run_is_not_bound_to_cannot_act_on_a_url_intent(
 }
 
 #[rstest]
-fn a_remote_run_never_acts_on_a_url_intent() {
-	// Arrange
-	let snapshot = snapshot(
-		true,
-		vec![tool(
-			"aidash.research.page.fetch",
-			research_descriptor(NODE, "research.page@1", "fetch").unwrap(),
-		)],
-	);
+fn a_different_provider_cannot_claim_the_page_reading_operation() {
+	let mut descriptor = core_descriptor("research_fetch").unwrap();
+	assert_eq!(descriptor.provider, "core.research@1");
+	descriptor.provider = "other.provider@1".into();
+	let snapshot = snapshot(vec![tool("aidash.research_fetch", descriptor)]);
 
-	// Act
-	let acts = reads_pages(&snapshot);
-
-	// Assert
-	assert!(!acts);
+	assert!(!reads_pages(&snapshot));
 }
 
 fn pages(prefix: &str, count: usize) -> Vec<String> {

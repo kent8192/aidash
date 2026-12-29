@@ -1,6 +1,5 @@
-//! Why a call that leaves Aidash was refused, failed, or has an unknown outcome: Tenant HTTP
-//! and MCP tools, connections, OAuth, Agent Plugins, External Agents, outbound reads and Web
-//! requests (#2199, ADR 0258).
+//! Why a call that leaves Aidash was refused, failed, or has an unknown outcome: HTTP and MCP
+//! tools, Connections, OAuth, Agent Plugins, outbound reads and Web requests (#2199, ADR 0258).
 //!
 //! The code that knows the cause builds the variant. Before anything is sent it raises
 //! [`OutsideRefusal::error`]; once something was sent it answers with a receipt, which
@@ -9,7 +8,6 @@
 // A new variant must be given its own text or meaning, never fall into another's.
 #![deny(clippy::wildcard_enum_match_arm)]
 
-pub mod external_agent;
 pub mod mcp;
 pub mod outbound;
 
@@ -33,13 +31,13 @@ pub enum OutsideRefusal {
 	TransportUnconfigured,
 	/// A header configured for a tool's server cannot be sent.
 	HeaderInvalid,
-	NativeToolUnknown,
-	NativeProviderUnavailable,
 	NoLongerReadOnly,
 	OutboundPolicy,
 	ConnectionRequired {
 		resource: Option<String>,
 	},
+	/// Aidash never picks one account of several for a call.
+	ConnectionAmbiguous,
 	/// The OAuth Connection a tool is bound to cannot be used.
 	OauthConnectionUnusable {
 		resource: String,
@@ -52,11 +50,6 @@ pub enum OutsideRefusal {
 	ConnectionUnavailable {
 		resource: Option<String>,
 	},
-	/// The MCP server asked for input during a call through another Node's connection.
-	RemoteConnectionRefused,
-	/// A call through another Node's connection failed there; no detail crosses Nodes.
-	RemoteConnectionFailed,
-	/// The tools of a server could not be listed through another Node.
 	ListingFailed {
 		cause: String,
 	},
@@ -71,7 +64,6 @@ pub enum OutsideRefusal {
 		words: String,
 	},
 	ResponseTooLarge,
-	StdioNotApproved,
 	/// The `mcp_stdio` group was called as a tool.
 	StdioGroupNotCallable,
 	/// The server no longer offers the tool as the Run pinned it.
@@ -89,14 +81,12 @@ pub enum OutsideRefusal {
 	WebTooManyRedirects,
 	WebRedirectInvalid,
 	WebStorageExceeded,
-	WebOutputAreaChanged,
 	/// The response arrived but keeping it failed for a cause another layer names in words.
 	WebResponseNotKept {
 		words: String,
 	},
 	OutboundUrlRefused,
 	OutboundOriginDenied,
-	ExternalAgent(external_agent::Admission),
 	/// A Script tool's program was refused before it started.
 	ScriptNotStarted {
 		words: String,
@@ -162,20 +152,16 @@ impl OutsideRefusal {
 			| Self::EndpointInvalid
 			| Self::TransportUnconfigured
 			| Self::HeaderInvalid
-			| Self::NativeToolUnknown
-			| Self::NativeProviderUnavailable
 			| Self::NoLongerReadOnly
 			| Self::OutboundPolicy
 			| Self::ConnectionRequired { .. }
+			| Self::ConnectionAmbiguous
 			| Self::OauthConnectionUnusable { .. }
 			| Self::SecretRejected
 			| Self::SecretUnavailable { .. }
-			| Self::RemoteConnectionRefused
-			| Self::RemoteConnectionFailed
 			| Self::ServiceStatus { .. }
 			| Self::ProtocolError { .. }
 			| Self::ResponseTooLarge
-			| Self::StdioNotApproved
 			| Self::StdioGroupNotCallable
 			| Self::CapabilityChanged { .. }
 			| Self::StdioRequestInvalid { .. }
@@ -186,11 +172,9 @@ impl OutsideRefusal {
 			| Self::WebTooManyRedirects
 			| Self::WebRedirectInvalid
 			| Self::WebStorageExceeded
-			| Self::WebOutputAreaChanged
 			| Self::WebResponseNotKept { .. }
 			| Self::OutboundUrlRefused
 			| Self::OutboundOriginDenied
-			| Self::ExternalAgent(_)
 			| Self::ScriptNotStarted { .. }
 			| Self::ScriptEndUnknown { .. } => false,
 		}
@@ -243,7 +227,7 @@ impl Explain for OutsideRefusal {
 			explanation.quoting(Quote::new(author, words))
 		};
 		let about = |explanation: Explanation, words: &Option<String>| match words {
-			Some(words) => quoting(explanation, QuoteAuthor::Node, words),
+			Some(words) => quoting(explanation, QuoteAuthor::Records, words),
 			None => explanation,
 		};
 		match self {
@@ -292,22 +276,10 @@ impl Explain for OutsideRefusal {
 				),
 				FailsAgain,
 			),
-			Self::NativeToolUnknown => Explanation::new(
-				agent_code!("native_tool_unknown"),
-				statement!(
-					"The tool's configuration names a native operation that Aidash does not have."
-				),
-				FailsAgain,
-			),
-			Self::NativeProviderUnavailable => Explanation::new(
-				agent_code!("native_provider_unavailable"),
-				statement!("This Node does not offer the provider this tool uses."),
-				FailsAgain,
-			),
 			Self::NoLongerReadOnly => Explanation::new(
 				agent_code!("tool_no_longer_read_only"),
 				statement!(
-					"The preinstalled MCP tool no longer declares a read-only operation, so it was not called."
+					"The MCP tool no longer declares a read-only operation, so it was not called."
 				),
 				FailsAgain,
 			),
@@ -326,6 +298,13 @@ impl Explain for OutsideRefusal {
 				),
 				resource,
 			),
+			Self::ConnectionAmbiguous => Explanation::new(
+				agent_code!("connection_ambiguous"),
+				statement!(
+					"Several Connections of this Workspace cover the call, and the tool names none of them. A person can name one."
+				),
+				MaySucceed,
+			),
 			Self::OauthConnectionUnusable { resource } => quoting(
 				Explanation::new(
 					agent_code!("oauth_connection_unusable"),
@@ -334,7 +313,7 @@ impl Explain for OutsideRefusal {
 					),
 					MaySucceed,
 				),
-				QuoteAuthor::Node,
+				QuoteAuthor::Records,
 				resource,
 			),
 			Self::SecretRejected => Explanation::new(
@@ -362,27 +341,13 @@ impl Explain for OutsideRefusal {
 				),
 				resource,
 			),
-			Self::RemoteConnectionRefused => Explanation::new(
-				agent_code!("connection_remote_refused"),
-				statement!(
-					"The MCP server asked for input during the call, which a call through another Node's connection cannot answer. The call did not complete."
-				),
-				Unknown,
-			),
-			Self::RemoteConnectionFailed => Explanation::new(
-				agent_code!("connection_remote_failed"),
-				statement!(
-					"The call through another Node's connection failed there. No detail crosses Nodes."
-				),
-				Unknown,
-			),
 			Self::ListingFailed { cause } => quoting(
 				Explanation::new(
 					agent_code!("tool_listing_failed"),
 					statement!("The server's tools could not be listed."),
 					MaySucceed,
 				),
-				QuoteAuthor::Node,
+				QuoteAuthor::Records,
 				cause,
 			),
 			Self::ServiceStatus {
@@ -423,17 +388,10 @@ impl Explain for OutsideRefusal {
 				statement!("The response was larger than 256 KB, so it was not read."),
 				Unknown,
 			),
-			Self::StdioNotApproved => Explanation::new(
-				agent_code!("mcp_stdio_not_approved"),
-				statement!(
-					"The Tenant does not approve the mcp_stdio group, so the call was not sent."
-				),
-				MaySucceed,
-			),
 			Self::StdioGroupNotCallable => Explanation::new(
 				agent_code!("mcp_stdio_group_not_callable"),
 				statement!(
-					"mcp_stdio only carries the Tenant's approval and has no call of its own. Each stdio server's tools are called by their own names."
+					"mcp_stdio has no call of its own. Each stdio server's tools are called by their own names."
 				),
 				FailsAgain,
 			),
@@ -445,7 +403,7 @@ impl Explain for OutsideRefusal {
 					),
 					FailsAgain,
 				),
-				QuoteAuthor::Node,
+				QuoteAuthor::Records,
 				tool,
 			),
 			Self::StdioRequestInvalid { words } => quoting(
@@ -456,7 +414,7 @@ impl Explain for OutsideRefusal {
 					),
 					FailsAgain,
 				),
-				QuoteAuthor::Node,
+				QuoteAuthor::Records,
 				words,
 			),
 			Self::Mcp(failure) => failure.explain(),
@@ -494,14 +452,7 @@ impl Explain for OutsideRefusal {
 			Self::WebStorageExceeded => Explanation::new(
 				agent_code!("web_request_storage_exceeded"),
 				statement!(
-					"The response exceeds the Tenant's remaining storage, so it was not kept. The request was sent."
-				),
-				Unknown,
-			),
-			Self::WebOutputAreaChanged => Explanation::new(
-				agent_code!("web_request_output_area_changed"),
-				statement!(
-					"The Run's output area changed during the request, so the response was not kept. The request was sent."
+					"The response exceeds the Workspace's remaining storage, so it was not kept. The request was sent."
 				),
 				Unknown,
 			),
@@ -513,7 +464,7 @@ impl Explain for OutsideRefusal {
 					),
 					Unknown,
 				),
-				QuoteAuthor::Node,
+				QuoteAuthor::Records,
 				words,
 			),
 			Self::OutboundUrlRefused => Explanation::new(
@@ -530,14 +481,13 @@ impl Explain for OutsideRefusal {
 				),
 				FailsAgain,
 			),
-			Self::ExternalAgent(refusal) => refusal.explain(),
 			Self::ScriptNotStarted { words } => quoting(
 				Explanation::new(
 					agent_code!("script_not_started"),
 					statement!("The script did not start; the reason is quoted here."),
 					Unknown,
 				),
-				QuoteAuthor::Node,
+				QuoteAuthor::Records,
 				words,
 			),
 			// Another call gets another key, so only a script that changes nothing is safe
@@ -560,7 +510,7 @@ impl Explain for OutsideRefusal {
 						Unknown,
 					)
 				},
-				QuoteAuthor::Node,
+				QuoteAuthor::Records,
 				words,
 			),
 		}

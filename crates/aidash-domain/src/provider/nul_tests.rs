@@ -22,11 +22,11 @@ fn a_shell_command_a_file_path_and_a_message_body_are_quarantined() {
 				json!({"command": "for p in /proc/[0-9]*; do tr '\u{0}' ' ' < \"$p/cmdline\"; done"}),
 			),
 			call(
-				"file_write",
+				"file_save",
 				json!({"path": "/scratch/\u{0}report.txt", "content": "ok"}),
 			),
 			call(
-				"thread_post",
+				"message_post",
 				json!({"body": "build finished\u{0}\nnext step"}),
 			),
 		],

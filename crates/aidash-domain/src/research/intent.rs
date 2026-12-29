@@ -1,12 +1,8 @@
 //! URL intents: a person's request, made with their input, that the Run read
 //! particular pages. The host records the pages beside the person's text and
-//! never in it (ADR 0052); a URL intent never approves the page read it leads
-//! to.
-use super::{Operation, address::candidate_host};
-use crate::{
-	registry::bindings::BindingSnapshot,
-	tool::providers::{ToolDescriptor, research_operation},
-};
+//! never in it (ADR 0052). A URL intent grants no access to the page.
+use super::address::candidate_host;
+use crate::registry::bindings::BindingSnapshot;
 use serde::{Deserialize, Serialize};
 
 /// Most pages one input may ask the Run to read.
@@ -61,7 +57,7 @@ pub fn requested_pages(
 
 /// What a request's step state tells the model about recorded URL intents.
 /// It is rendered into every step that carries one and is never stored.
-pub const URL_INTENT_INSTRUCTION: &str = "The person asked you to read these pages with the page reading tool before you answer. Reading a page may still need approval.";
+pub const URL_INTENT_INSTRUCTION: &str = "The person asked you to read these pages with the page reading tool before you answer. The usual access rules apply to each page.";
 
 /// The pages one input asked the Run to read: the Run's Task when
 /// `input_key` is `None`, otherwise the run input with that idempotency key.
@@ -113,22 +109,10 @@ pub fn validate(pages: &[String]) -> Result<(), InvalidUrlIntent> {
 	Ok(())
 }
 
-/// Whether a Run with `snapshot` can act on a URL intent: its Agent binds a
-/// Page reading operation, directly or through a bundle. Only the resolved
-/// Bindings the Run is exposed to count, not every definition a bundle
-/// declares: a member the bundle Binding did not select gives no tool. A
-/// remote Run never can, because Research operations are never exposed to
-/// remote Runs.
+/// Only a resolved page-reading Binding counts. A definition pinned through
+/// a bundle does not give access when the Agent did not select that member.
 pub fn reads_pages(snapshot: &BindingSnapshot) -> bool {
-	!snapshot.remote
-		&& snapshot.bindings.iter().any(|resolved| {
-			resolved.excluded_reason.is_none()
-				&& resolved.definition.kind == "tool"
-				&& serde_json::from_value::<ToolDescriptor>(resolved.definition.config.clone())
-					.ok()
-					.and_then(|tool| research_operation(&tool.provider, &tool.operation))
-					.is_some_and(|(operation, _)| operation == Operation::Fetch)
-		})
+	snapshot.operation("research_fetch").is_ok()
 }
 
 #[cfg(test)]

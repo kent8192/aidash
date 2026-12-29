@@ -6,7 +6,7 @@ use rstest::{fixture, rstest};
 
 fn tools() -> Vec<ToolSpec> {
 	vec![ToolSpec {
-		name: "workspace_read".into(),
+		name: "message_read".into(),
 		description: "Read".into(),
 		parameters: json!({"type":"object"}),
 	}]
@@ -18,7 +18,7 @@ fn request(projection: RequestProjection, events: u32) -> ModelRequest {
 		context.push(ContextEvent::tool(
 			ToolCall {
 				id: format!("call-{n}"),
-				name: "workspace_read".into(),
+				name: "message_read".into(),
 				arguments: json!({"kind":"task"}),
 			},
 			json!({"read":n}),
@@ -40,7 +40,7 @@ fn request(projection: RequestProjection, events: u32) -> ModelRequest {
 fn native() -> ModelRequest {
 	request(
 		RequestProjection::Native(CacheScope {
-			tenant: "tenant-a".into(),
+			workspace_id: uuid::Uuid::from_u128(1).into(),
 			key_version: 1,
 		}),
 		2,
@@ -98,16 +98,16 @@ fn standalone_requests_reject_breakpoints_and_keep_their_bytes() {
 	assert_eq!(standalone.projection_bytes(), estimate);
 }
 
-/// Each Tenant's salt starts a prefix no other Tenant can reuse, so identical
-/// instructions and tools in two Tenants have distinct, undisclosed identities.
+/// Each Workspace's salt starts a prefix no other Workspace can reuse, so identical
+/// instructions and tools in two Workspaces have distinct, undisclosed identities.
 #[rstest]
-#[case::tenant(false)]
+#[case::workspace(false)]
 #[case::input_format(true)]
 fn cache_identity_follows_the_provider_cache_boundary(native: ModelRequest, #[case] format: bool) {
 	// Arrange
 	let mut other = request(
 		RequestProjection::Native(CacheScope {
-			tenant: if format { "tenant-a" } else { "tenant-b" }.into(),
+			workspace_id: uuid::Uuid::from_u128(if format { 1 } else { 2 }).into(),
 			key_version: 1,
 		}),
 		2,
@@ -122,7 +122,10 @@ fn cache_identity_follows_the_provider_cache_boundary(native: ModelRequest, #[ca
 	);
 	// Assert
 	assert_ne!(a, b);
-	assert!(!a.contains("tenant-a") && !b.contains("tenant-b"));
+	assert!(
+		!a.contains(&uuid::Uuid::from_u128(1).to_string())
+			&& !b.contains(&uuid::Uuid::from_u128(2).to_string())
+	);
 }
 
 /// An in-history head travels with the context, so every request built from
@@ -131,7 +134,7 @@ fn cache_identity_follows_the_provider_cache_boundary(native: ModelRequest, #[ca
 #[test]
 fn the_context_head_decides_the_in_history_wire() {
 	let projection = RequestProjection::Native(CacheScope {
-		tenant: "tenant-a".into(),
+		workspace_id: uuid::Uuid::from_u128(1).into(),
 		key_version: 1,
 	});
 	let tools = tools();
@@ -151,7 +154,7 @@ fn the_context_head_decides_the_in_history_wire() {
 		"no head before the first in-history request"
 	);
 	context.exposure.head = Some(crate::exposure::HeadSnapshot {
-		tools: ["workspace_read".to_string()].into(),
+		tools: ["message_read".to_string()].into(),
 		skills: vec![],
 		exposed: vec![],
 		index: String::new(),

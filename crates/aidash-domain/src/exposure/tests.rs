@@ -10,11 +10,8 @@ use rstest::rstest;
 mod in_history;
 mod plugin_tools;
 
-const NODE: &str = "aidash://node-a";
-
 fn reference(id: &str) -> QualifiedRef {
 	QualifiedRef {
-		registry_deployment: NODE.into(),
 		id: id.into(),
 		version: "1.0.0".into(),
 	}
@@ -42,7 +39,6 @@ struct Run {
 impl Run {
 	fn define(&mut self, definition: Entry) -> (QualifiedRef, String) {
 		let identity = QualifiedRef {
-			registry_deployment: NODE.into(),
 			id: definition.id.clone(),
 			version: definition.version.clone(),
 		};
@@ -94,9 +90,9 @@ impl Run {
 	}
 	fn builtin(&mut self, operation: &str, origin: BindingOrigin) -> &mut Self {
 		self.bind_tool(
-			QualifiedRef::builtin(NODE, operation),
+			QualifiedRef::builtin(operation),
 			operation,
-			core_descriptor(NODE, operation).unwrap(),
+			core_descriptor(operation).unwrap(),
 			&format!("Builtin {operation}"),
 			0,
 			origin,
@@ -117,7 +113,7 @@ impl Run {
 			reference(alias),
 			alias,
 			// A builtin operation: preinstalled Tools are never eager (#1359).
-			core_descriptor(NODE, "workspace_read").unwrap(),
+			core_descriptor("file_read").unwrap(),
 			description,
 			pad,
 			BindingOrigin::Explicit,
@@ -169,10 +165,9 @@ impl Run {
 		);
 		self.define(definition);
 		BindingSnapshot {
-			task_model: None,
+			workspace_id: crate::ids::WorkspaceId::new(Uuid::from_u128(1)),
 			schema_version: 1,
 			agent,
-			remote: false,
 			bindings: self.bindings.clone(),
 			definitions: self.definitions.clone(),
 			agent_plugins: vec![],
@@ -208,14 +203,14 @@ fn large_catalog_keeps_non_mandatory_definitions_out_of_the_request() {
 		run.tool(&format!("tool_{index:02}"), "Large tool", 2_000);
 	}
 	let catalog = run.catalog();
-	assert_eq!(catalog.len(), 37);
+	assert_eq!(catalog.len(), 30 + mandatory_aliases().len());
 	assert!(catalog.windows(2).all(|pair| pair[0].alias < pair[1].alias));
 	let selection = select(&catalog, &ExposureState::default());
 	assert_eq!(selection.tools, mandatory_aliases());
 	assert!(selection.skills.is_empty());
 	assert_eq!(selection.usage.exposed.len(), mandatory_aliases().len());
 	assert!(selection.index.contains("tool_00 [tool]: Large tool\n"));
-	assert!(!selection.index.contains("thread_read [tool]"));
+	assert!(!selection.index.contains("message_read [tool]"));
 }
 
 #[test]
@@ -326,7 +321,7 @@ fn search_scores_orders_and_pages() {
 	assert_eq!(item["kind"], "tool");
 	assert_eq!(item["loaded"], false);
 	assert!(item.get("digest").is_none());
-	let mandatory = search(&catalog, &state, "thread_read", None).unwrap();
+	let mandatory = search(&catalog, &state, "message_read", None).unwrap();
 	assert_eq!(mandatory["results"][0]["loaded"], true);
 
 	let first = search(&catalog, &state, "", None).unwrap();
@@ -403,8 +398,8 @@ fn already_exposed_capabilities_return_identity_without_body_or_update() {
 		.skill("guide", "A guide", "SECRET BODY TEXT");
 	let catalog = run.catalog();
 	let state = ExposureState::default();
-	let required = capability(&catalog, "thread_read");
-	let output = load(&catalog, &state, "thread_read", Some(&required.digest), 1).unwrap();
+	let required = capability(&catalog, "message_read");
+	let output = load(&catalog, &state, "message_read", Some(&required.digest), 1).unwrap();
 	assert_eq!(
 		output,
 		json!({"status":"already_loaded","identity":required.identity})
@@ -456,7 +451,7 @@ fn eager_capabilities_are_exposed_and_evict_loaded_drops_only_dynamic_loads_fifo
 	let selection = select(&catalog, &state);
 	assert!(selection.tools.contains("lookup"), "eager stays exposed");
 	assert!(
-		selection.tools.contains("thread_read"),
+		selection.tools.contains("message_read"),
 		"mandatory stays exposed"
 	);
 	assert!(!selection.tools.contains("first") && !selection.tools.contains("second"));
@@ -545,7 +540,7 @@ fn shared_lifecycle_companions_are_counted_once() {
 	run.bind_tool(
 		reference("another-python"),
 		"another_python",
-		core_descriptor(NODE, "code_interpreter").unwrap(),
+		core_descriptor("code_interpreter").unwrap(),
 		"Another parent",
 		0,
 		BindingOrigin::Explicit,
@@ -582,11 +577,11 @@ fn restricted_selection_measures_only_the_sent_tools() {
 	run.mandatory();
 	let catalog = run.catalog();
 	let mut selection = select(&catalog, &ExposureState::default());
-	let sent = [run.specs["thread_read"].clone()];
+	let sent = [run.specs["message_read"].clone()];
 	// Act
 	selection.restrict_tools(&sent).unwrap();
 	// Assert
-	assert_eq!(selection.tools.iter().collect::<Vec<_>>(), ["thread_read"]);
+	assert_eq!(selection.tools.iter().collect::<Vec<_>>(), ["message_read"]);
 	assert_eq!(selection.usage.schema_bytes, tool_bytes(&sent[0]).unwrap());
 	assert_eq!(
 		selection
@@ -595,7 +590,7 @@ fn restricted_selection_measures_only_the_sent_tools() {
 			.iter()
 			.map(|(alias, _)| alias.as_str())
 			.collect::<Vec<_>>(),
-		["thread_read"]
+		["message_read"]
 	);
 }
 
@@ -674,7 +669,7 @@ fn skill_aliases_are_deterministic_unique_and_valid() {
 	assert_eq!(registry.detail["files"][0]["size"], 5);
 	assert!(registry.detail["files"][0].get("digest").is_none());
 	assert!(resident_block(registry, "BODY").starts_with(&format!(
-		"\nSkill {} ({NODE}/Data.Tool@1.0.0; origin registry):\nBODY\n",
+		"\nSkill {} (Data.Tool@1.0.0; origin registry):\nBODY\n",
 		registry.alias
 	)));
 
@@ -758,9 +753,9 @@ fn renamed_skill_asset_read_stays_mandatory_and_is_named_in_skill_guidance() {
 		run.builtin(operation, BindingOrigin::Required);
 	}
 	run.bind_tool(
-		QualifiedRef::builtin(NODE, SKILL_ASSET_READ),
+		QualifiedRef::builtin(SKILL_ASSET_READ),
 		"read_asset",
-		core_descriptor(NODE, SKILL_ASSET_READ).unwrap(),
+		core_descriptor(SKILL_ASSET_READ).unwrap(),
 		"Read Skill assets",
 		0,
 		BindingOrigin::SkillSupport,
@@ -863,7 +858,7 @@ fn policy_accepts_only_deferred_v1_without_budget_fields() {
 }
 
 #[test]
-fn legacy_context_and_usage_json_stay_byte_identical() {
+fn context_and_usage_omit_empty_exposure_but_preserve_loaded_capabilities() {
 	let usage = r#"{"input_tokens":1,"output_tokens":2,"context_window":3,"compactions":4}"#;
 	let parsed: ContextUsage = serde_json::from_str(usage).unwrap();
 	assert_eq!(parsed.exposure, None);
@@ -920,7 +915,7 @@ fn the_agent_model_decides_whether_page_images_can_be_delivered(
 			"model",
 			"",
 			json!({
-				"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1",
+				"provider":"openrouter","provider_credential":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1",
 				"context_window":128000,"provider_max_output_tokens": 1024,"cost":{},"modalities":modalities,
 				"media_routes":[{
 					"tag":"vendor/route","formats":[route_format],"source":"catalog",
@@ -934,173 +929,97 @@ fn the_agent_model_decides_whether_page_images_can_be_delivered(
 }
 
 #[test]
-fn intrinsic_coordination_and_journal_tools_are_mandatory_in_a_deferred_catalog() {
+fn only_journal_tools_may_be_added_outside_the_runs_bindings() {
 	let mut run = Run::default();
-	run.mandatory();
-	for index in 0..30 {
-		run.tool(&format!("tool_{index:02}"), "Large tool", 2_000);
-	}
-	let snapshot = run.snapshot();
-	let mut catalog = catalog(&snapshot, &run.specs, &[], None).unwrap();
+	let mut catalog = run.mandatory().catalog();
 	let spec = |name: &str| ToolSpec {
 		name: name.into(),
 		description: format!("Intrinsic {name}"),
 		parameters: json!({"type":"object"}),
 	};
-	let intrinsic: BTreeMap<String, ToolSpec> =
-		["journal_query", "subnode_message", "topology_request"]
-			.into_iter()
-			.filter(|name| is_intrinsic(name))
-			.map(|name| (name.to_owned(), spec(name)))
-			.collect();
-	assert!(intrinsic.contains_key("journal_query"));
-	include_subnode_intrinsics(&snapshot, &mut catalog, &intrinsic).unwrap();
-	assert!(capability(&catalog, "journal_query").mandatory);
-	assert!(capability(&catalog, "topology_request").mandatory);
+	let intrinsic = ["journal_query", "journal_read", "journal_search"]
+		.map(|name| (name.to_owned(), spec(name)))
+		.into();
+
+	include_journal_intrinsics(&mut catalog, &intrinsic).unwrap();
 	let selection = select(&catalog, &ExposureState::default());
-	assert!(selection.tools.contains("journal_query"));
-	assert!(selection.tools.contains("topology_request"));
-	let unknown: BTreeMap<String, ToolSpec> = [("tool_00".to_owned(), spec("tool_00"))].into();
-	assert!(include_subnode_intrinsics(&snapshot, &mut catalog, &unknown).is_err());
+	for name in intrinsic.keys() {
+		assert!(capability(&catalog, name).mandatory);
+		assert!(selection.tools.contains(name));
+	}
+	let original = catalog.clone();
+	include_journal_intrinsics(&mut catalog, &intrinsic).unwrap();
+	assert_eq!(original, catalog);
+	for (alias, operation) in [("file_read", "file_read"), ("journal_read", "file_read")] {
+		let invalid = [(alias.to_owned(), spec(operation))].into();
+		assert!(include_journal_intrinsics(&mut catalog, &invalid).is_err());
+		assert_eq!(original, catalog);
+	}
+
+	let mut conflicting = Run::default()
+		.tool("journal_read", "Another tool", 16)
+		.catalog();
+	assert!(matches!(
+		include_journal_intrinsics(&mut conflicting, &intrinsic),
+		Err(Error::Conflict(_))
+	));
 }
 
 #[test]
-fn memory_lookup_is_mandatory_when_builtin_l0_is_enabled() {
+fn workspace_memory_lookup_is_deferred_until_loaded_and_excluded_bindings_are_absent() {
 	let mut run = Run::default();
-	run.mandatory();
-	for op in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
-		run.bind_tool(
-			QualifiedRef::builtin(NODE, op),
-			op,
-			core_descriptor(NODE, op).unwrap(),
-			&format!("Memory {op}"),
-			4_000,
-			BindingOrigin::Default,
-		);
-	}
-	run.tool("big_eager", "Large eager tool", 10_000);
-	run.eager("tool", "big_eager");
-	let snapshot = run.snapshot();
-	let catalog = catalog(&snapshot, &run.specs, &[], None).unwrap();
+	run.mandatory()
+		.builtin("memory_lookup", BindingOrigin::Default);
+	let mut snapshot = run.snapshot();
+	let capabilities = catalog(&snapshot, &run.specs, &[], None).unwrap();
+	let lookup = capability(&capabilities, "memory_lookup");
+	assert!(!lookup.mandatory && !lookup.eager);
 
-	for lookup in ["memory_list", "memory_grep", "memory_read"] {
-		let cap = capability(&catalog, lookup);
-		assert!(cap.mandatory, "{lookup} should be mandatory");
-	}
-	let amend = capability(&catalog, "memory_amend");
-	assert!(!amend.mandatory, "memory_amend stays deferred");
-	assert!(!amend.eager, "memory_amend stays deferred");
-
-	let selection = select(&catalog, &ExposureState::default());
-	assert!(selection.tools.contains("memory_list"));
-	assert!(selection.tools.contains("memory_grep"));
-	assert!(selection.tools.contains("memory_read"));
-	assert!(!selection.tools.contains("memory_amend"));
-	assert!(selection.tools.contains("big_eager"));
+	let state = ExposureState::default();
+	let initial = select(&capabilities, &state);
+	assert!(initial.index.contains("memory_lookup [tool]"));
+	assert!(!initial.tools.contains("memory_lookup"));
+	let receipt = load(&capabilities, &state, "memory_lookup", None, 1).unwrap();
+	let loaded = applied(&state, &receipt);
 	assert!(
-		selection.usage.schema_bytes > 22_000,
-		"ExposureUsage measures every exposed tool definition"
+		select(&capabilities, &loaded)
+			.tools
+			.contains("memory_lookup")
 	);
 
-	// Disabling memory_lookup via remove_default suppresses eager exposure.
-	let mut removed_snapshot = snapshot;
-	if let Some(agent_def) = removed_snapshot
-		.definitions
+	let binding = snapshot
+		.bindings
 		.iter_mut()
-		.find(|d| d.identity == removed_snapshot.agent)
-	{
-		agent_def.definition.config["remove_default"] = json!(["memory_lookup"]);
-	}
-	let filtered_catalog = super::catalog(&removed_snapshot, &run.specs, &[], None).unwrap();
-	for lookup in ["memory_list", "memory_grep", "memory_read"] {
-		assert!(
-			filtered_catalog.iter().all(|c| c.alias != lookup),
-			"{lookup} must be absent when removed via remove_default"
-		);
-	}
+		.find(|binding| binding.identity == QualifiedRef::builtin("memory_lookup"))
+		.unwrap();
+	binding.excluded_reason = Some("unavailable".into());
+	let filtered = catalog(&snapshot, &run.specs, &[], None).unwrap();
+	assert!(!select(&filtered, &loaded).tools.contains("memory_lookup"));
+	assert!(load(&filtered, &loaded, "memory_lookup", None, 2).is_err());
 }
 
 #[test]
-fn persisted_pre_0138_exposure_state_and_entries_decode_without_losing_loaded_capabilities() {
-	let loaded_skill = json!({
-		"alias": "skill_guide_12345678",
-		"kind": "skill",
-		"identity": {
-			"registry": {
-				"registry_deployment": "aidash://node",
-				"id": "guide",
-				"version": "1.0.0"
-			}
-		},
-		"digest": "sha256:guide",
-		"step": 2
+fn stored_updates_restore_only_well_formed_loads() {
+	let mut state = ExposureState::default();
+	let skill = json!({
+		"alias":"skill_guide_12345678","kind":"skill",
+		"identity":{"registry": {"id": "guide", "version": "1.0.0"}},
+		"digest":"sha256:guide", "step":2
 	});
-	let head = json!({
-		"tools": ["capability_describe", "capability_load", "capability_search", "thread_read"],
-		"skills": [],
-		"exposed": [["thread_read", "sha256:thread_read"]],
-		"index": "",
-		"index_omitted": 0
-	});
-
-	// Empty historical `unloaded_eager: []` preserves loaded capabilities and head state.
-	let historical_empty: ExposureState = serde_json::from_value(json!({
-		"loaded": [loaded_skill.clone()],
-		"unloaded_eager": [],
-		"pending": [
-			{"unload": {"alias": "old_tool"}},
-			{"load": loaded_skill.clone()}
-		],
-		"delivery": "in_history",
-		"head": head.clone(),
-		"head_generation": 1
-	}))
-	.unwrap();
-	assert_eq!(historical_empty.loaded.len(), 1);
-	assert_eq!(historical_empty.loaded[0].alias, "skill_guide_12345678");
-	assert_eq!(historical_empty.pending.len(), 1);
-	assert!(historical_empty.head.is_some());
-	assert_eq!(historical_empty.head_generation, 1);
-	let reencoded = serde_json::to_value(&historical_empty).unwrap();
-	assert!(reencoded.get("unloaded_eager").is_none(), "{reencoded}");
-
-	// Non-empty historical `unloaded_eager` triggers a clean Head Rebase on in-history routes.
-	let historical_non_empty: ExposureState = serde_json::from_value(json!({
-		"loaded": [loaded_skill],
-		"unloaded_eager": ["eager_tool"],
-		"delivery": "in_history",
-		"head": head,
-		"head_generation": 1
-	}))
-	.unwrap();
-	assert!(historical_non_empty.head.is_none());
-	assert_eq!(historical_non_empty.head_generation, 2);
-
-	// Unknown fields other than retired `unloaded_eager` are still rejected.
+	let receipt = json!({"load":skill});
+	state.apply_stored_update(receipt.clone()).unwrap();
+	state.apply_stored_update(receipt).unwrap();
+	assert_eq!(state.loaded.len(), 1);
+	assert_eq!(state.loaded[0].alias, "skill_guide_12345678");
 	assert!(
-		serde_json::from_value::<ExposureState>(json!({
-			"loaded": [],
-			"bogus_field": true
-		}))
-		.is_err()
+		state
+			.apply_stored_update(json!({"unknown": skill}))
+			.is_err()
 	);
-
-	// Historical Context Journal ExposureEntry with retired `withdrawn`/`available_again` decodes.
-	let entry: ExposureEntry = serde_json::from_value(json!({
-		"generation": 1,
-		"tools": [],
-		"skills": [{"alias": "skill_guide_12345678", "text": "Guide body"}],
-		"withdrawn": ["old_tool"],
-		"available_again": ["eager_tool"]
-	}))
-	.unwrap();
-	assert_eq!(entry.generation, 1);
-	assert_eq!(entry.skills.len(), 1);
-	let encoded_entry = serde_json::to_value(&entry).unwrap();
-	assert!(encoded_entry.get("withdrawn").is_none(), "{encoded_entry}");
+	assert_eq!(state.loaded.len(), 1);
+	assert!(serde_json::from_value::<ExposureState>(json!({"loaded":[],"unknown":true})).is_err());
 	assert!(
-		encoded_entry.get("available_again").is_none(),
-		"{encoded_entry}"
+		serde_json::from_value::<ExposureEntry>(json!({"generation":1,"unknown":true})).is_err()
 	);
 }
 
@@ -1110,7 +1029,6 @@ fn tier3_exact_16kib_alias_only_index_omits_nothing_and_one_byte_over_truncates_
 		alias: alias.clone(),
 		kind,
 		identity: CapabilityIdentity::Registry(QualifiedRef {
-			registry_deployment: "aidash://node".into(),
 			id: alias.clone(),
 			version: "1.0.0".into(),
 		}),
@@ -1191,48 +1109,11 @@ fn tier3_exact_16kib_alias_only_index_omits_nothing_and_one_byte_over_truncates_
 }
 
 #[test]
-fn new_exposure_state_and_head_snapshot_decode_under_strict_pre_0138_readers() {
-	// Exact pre-0138 strict wire shapes (`deny_unknown_fields`).
-	#[derive(Default, Deserialize)]
-	#[serde(default, deny_unknown_fields)]
-	struct Pre0138ExposureState {
-		loaded: Vec<Loaded>,
-		unloaded_eager: BTreeSet<String>,
-		pending: Vec<ExposureUpdate>,
-		delivery: Option<ExposureDelivery>,
-		head: Option<Pre0138HeadSnapshot>,
-		appended: Vec<Appended>,
-		head_generation: u32,
-		fallback: bool,
-	}
-	#[derive(Deserialize)]
-	#[serde(deny_unknown_fields)]
-	struct Pre0138HeadSnapshot {
-		tools: BTreeSet<String>,
-		skills: Vec<String>,
-		exposed: Vec<(String, String)>,
-		index: String,
-		index_omitted: usize,
-	}
-	#[derive(Deserialize)]
-	#[serde(deny_unknown_fields)]
-	struct Pre0138ExposureEntry {
-		generation: u32,
-		#[serde(default)]
-		tools: Vec<ToolSpec>,
-		#[serde(default)]
-		skills: Vec<EntrySkill>,
-		#[serde(default)]
-		withdrawn: Vec<String>,
-		#[serde(default)]
-		available_again: Vec<String>,
-	}
-
+fn in_history_state_and_entries_round_trip_after_mandatory_digest_change() {
 	let make_tool = |alias: &str, digest: &str, mandatory: bool| Capability {
 		alias: alias.into(),
 		kind: CapabilityKind::Tool,
 		identity: CapabilityIdentity::Registry(QualifiedRef {
-			registry_deployment: "aidash://node".into(),
 			id: format!("aidash.{alias}"),
 			version: "1.0.0".into(),
 		}),
@@ -1253,14 +1134,14 @@ fn new_exposure_state_and_head_snapshot_decode_under_strict_pre_0138_readers() {
 	empty_state.decide_delivery(true, true);
 	empty_state.advance(&[make_tool("deferred_tool", "sha256:d1", false)]);
 	let encoded_empty = serde_json::to_value(&empty_state).unwrap();
-	let old_empty: Pre0138ExposureState = serde_json::from_value(encoded_empty).unwrap();
-	assert!(old_empty.unloaded_eager.is_empty());
-	assert!(old_empty.head.as_ref().unwrap().tools.is_empty());
-	assert_eq!(old_empty.head.as_ref().unwrap().index_omitted, 0);
+	let decoded_empty: ExposureState = serde_json::from_value(encoded_empty).unwrap();
+	assert_eq!(decoded_empty, empty_state);
+	assert!(decoded_empty.head.as_ref().unwrap().tools.is_empty());
+	assert_eq!(decoded_empty.head.as_ref().unwrap().index_omitted, 0);
 
 	// Case 2: populated mandatory set, then mandatory digest change triggers Head Rebase.
 	let mut catalog = vec![
-		make_tool("thread_read", "sha256:t1", true),
+		make_tool("message_read", "sha256:t1", true),
 		make_tool("deferred_tool", "sha256:d1", false),
 	];
 	let mut state = ExposureState::default();
@@ -1269,33 +1150,33 @@ fn new_exposure_state_and_head_snapshot_decode_under_strict_pre_0138_readers() {
 	catalog[0].digest = "sha256:t2".into();
 	assert!(state.advance(&catalog).rebased);
 	let encoded_changed = serde_json::to_value(&state).unwrap();
-	let old_changed: Pre0138ExposureState = serde_json::from_value(encoded_changed).unwrap();
-	assert_eq!(old_changed.head_generation, 1);
+	let decoded_changed: ExposureState = serde_json::from_value(encoded_changed).unwrap();
+	assert_eq!(decoded_changed.head_generation, 1);
 	assert!(
-		old_changed
+		decoded_changed
 			.head
 			.as_ref()
 			.unwrap()
 			.tools
-			.contains("thread_read")
+			.contains("message_read")
 	);
 	assert!(
-		old_changed
+		decoded_changed
 			.head
 			.as_ref()
 			.unwrap()
 			.exposed
-			.contains(&("thread_read".into(), "sha256:t2".into()))
+			.contains(&("message_read".into(), "sha256:t2".into()))
 	);
-	assert!(!old_changed.fallback);
-	assert!(old_changed.loaded.is_empty());
-	assert!(old_changed.pending.is_empty());
-	assert!(old_changed.appended.is_empty());
-	assert_eq!(old_changed.delivery, Some(ExposureDelivery::InHistory));
-	assert!(old_changed.head.as_ref().unwrap().skills.is_empty());
-	assert!(!old_changed.head.as_ref().unwrap().index.is_empty());
+	assert!(!decoded_changed.fallback);
+	assert!(decoded_changed.loaded.is_empty());
+	assert!(decoded_changed.pending.is_empty());
+	assert!(decoded_changed.appended.is_empty());
+	assert_eq!(decoded_changed.delivery, Some(ExposureDelivery::InHistory));
+	assert!(decoded_changed.head.as_ref().unwrap().skills.is_empty());
+	assert!(!decoded_changed.head.as_ref().unwrap().index.is_empty());
 
-	// Case 3: new ExposureEntry decodes cleanly under strict pre-0138 reader.
+	// A Skill entry is restored with the head generation that delivered it.
 	let entry = ExposureEntry {
 		generation: 1,
 		tools: vec![],
@@ -1304,11 +1185,10 @@ fn new_exposure_state_and_head_snapshot_decode_under_strict_pre_0138_readers() {
 			text: "Body".into(),
 		}],
 	};
-	let old_entry: Pre0138ExposureEntry =
+	let decoded_entry: ExposureEntry =
 		serde_json::from_value(serde_json::to_value(&entry).unwrap()).unwrap();
-	assert_eq!(old_entry.generation, 1);
-	assert_eq!(old_entry.skills.len(), 1);
-	assert!(old_entry.tools.is_empty());
-	assert!(old_entry.withdrawn.is_empty());
-	assert!(old_entry.available_again.is_empty());
+	assert_eq!(decoded_entry.generation, 1);
+	assert_eq!(decoded_entry.skills.len(), 1);
+	assert!(decoded_entry.tools.is_empty());
+	assert_eq!(decoded_entry, entry);
 }

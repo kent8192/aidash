@@ -1,8 +1,9 @@
 //! Context Journal retention is independent of the Run's lossy projection.
-use crate::RunPhase;
+use crate::task::TaskStatus;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum JournalState {
 	Active,
 	Closed,
@@ -41,8 +42,8 @@ pub enum ExtractionOutcome {
 }
 
 impl ExtractionOutcome {
-	pub fn initial(phase: RunPhase, dreaming: bool) -> Self {
-		if dreaming && phase != RunPhase::Cancelled {
+	pub fn initial(status: TaskStatus, dreaming: bool) -> Self {
+		if dreaming && !status.is_open() {
 			Self::Pending
 		} else {
 			Self::NotApplicable
@@ -50,7 +51,7 @@ impl ExtractionOutcome {
 	}
 }
 
-/// Tenant execution setting. Optional archives may fall back to expiration
+/// Workspace execution setting. Optional archives may fall back to expiration
 /// only at the hard deadline. Mandatory ones must keep retrying.
 #[derive(
 	Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
@@ -120,13 +121,16 @@ mod tests {
 	#[test]
 	fn journal_lifecycle_distinguishes_ineligible_extraction() {
 		use ExtractionOutcome::*;
-		for phase in [RunPhase::Completed, RunPhase::Failed] {
+		for phase in [
+			TaskStatus::Completed,
+			TaskStatus::Failed,
+			TaskStatus::Stopped,
+		] {
 			assert_eq!(ExtractionOutcome::initial(phase, true), Pending);
 			assert_eq!(ExtractionOutcome::initial(phase, false), NotApplicable);
 		}
-		assert_eq!(
-			ExtractionOutcome::initial(RunPhase::Cancelled, true),
-			NotApplicable
-		);
+		for phase in [TaskStatus::Active, TaskStatus::WaitingForHuman] {
+			assert_eq!(ExtractionOutcome::initial(phase, true), NotApplicable);
+		}
 	}
 }

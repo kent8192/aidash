@@ -1,9 +1,15 @@
 //! Loaded plugin copies for the tests of the modules that consume them.
-use super::{AgentPluginRef, LoadedPlugin, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile, load};
+use super::{
+	AgentPluginRef, LoadedPlugin, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile, PluginSource, load,
+};
 use serde_json::json;
 
 pub(crate) const SOURCE: &str =
 	"https://github.com/acme/tools/tree/0123456789abcdef0123456789abcdef01234567";
+
+pub(crate) fn source() -> PluginSource {
+	PluginSource::Github { url: SOURCE.into() }
+}
 
 fn file(path: &str, content: &str) -> PluginFile {
 	PluginFile {
@@ -53,7 +59,7 @@ pub(crate) fn plugin(name: &str, skills: &[&str]) -> LoadedPlugin {
 }
 
 pub(crate) fn reference(name: &str, skills: &[&str]) -> AgentPluginRef {
-	AgentPluginRef::of(&plugin(name, skills), SOURCE)
+	AgentPluginRef::of(&plugin(name, skills), &source())
 }
 
 /// A plugin named `name` whose `mcp.json` holds exactly `servers`.
@@ -69,5 +75,5 @@ pub(crate) fn reference_with_servers(name: &str, servers: serde_json::Value) -> 
 		),
 	];
 	let loaded = load(&files).unwrap_or_else(|rejection| panic!("plugin refused: {rejection:?}"));
-	AgentPluginRef::of(&loaded, SOURCE)
+	AgentPluginRef::of(&loaded, &source())
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::workspace::{Workspace, WorkspaceKind, WorkspaceSlug};
 use chrono::TimeDelta;
 
 #[test]
@@ -46,45 +47,48 @@ fn a_secret_hashes_to_a_stable_256_bit_digest() {
 	assert!(PreviewSecret::parse("short").is_err());
 }
 
+fn viewer(workspace: u128, identity: u128) -> Access {
+	let workspace = Workspace::new(
+		Uuid::from_u128(workspace).into(),
+		WorkspaceKind::Shared,
+		Uuid::from_u128(identity).into(),
+		WorkspaceSlug::parse("example").unwrap(),
+		"Example",
+		DateTime::<Utc>::UNIX_EPOCH,
+	)
+	.unwrap();
+	Access::read(&workspace, Some(&workspace.owner_membership())).unwrap()
+}
+
 #[test]
 fn a_ticket_is_single_use_expires_and_binds_its_viewer() {
-	let now = Utc::now();
-	let ticket = Ticket {
+	let now = DateTime::<Utc>::UNIX_EPOCH;
+	let alice = viewer(1, 2);
+	let origin = "https://dashboard.example";
+	let mut ticket = Ticket {
 		expires_at: now + TimeDelta::seconds(TICKET_SECONDS),
 		used_at: None,
-		subject: "alice".into(),
-		origin: "https://dashboard.example".into(),
+		viewer: alice.into(),
+		origin: origin.into(),
 	};
-	ticket
-		.accept(now, "alice", "https://dashboard.example")
-		.unwrap();
+	assert!(ticket.accept(now, viewer(1, 3), origin).is_err());
+	assert!(ticket.accept(now, viewer(4, 2), origin).is_err());
+	assert!(ticket.accept(now, alice, "https://other.example").is_err());
+	assert_eq!(ticket.used_at, None);
 	assert!(
 		ticket
-			.accept(now, "bob", "https://dashboard.example")
+			.clone()
+			.accept(ticket.expires_at, alice, origin)
 			.is_err()
 	);
-	assert!(
-		ticket
-			.accept(now, "alice", "https://other.example")
-			.is_err()
+	let session = ticket.accept(now, alice, origin).unwrap();
+	assert_eq!(session.viewer, ticket.viewer);
+	assert_eq!(
+		session.expires_at,
+		now + TimeDelta::seconds(SESSION_SECONDS)
 	);
-	let used = Ticket {
-		used_at: Some(now),
-		..ticket.clone()
-	};
-	assert!(
-		used.accept(now, "alice", "https://dashboard.example")
-			.is_err()
-	);
-	let expired = Ticket {
-		expires_at: now,
-		..ticket
-	};
-	assert!(
-		expired
-			.accept(now, "alice", "https://dashboard.example")
-			.is_err()
-	);
+	assert_eq!(ticket.used_at, Some(now));
+	assert!(ticket.accept(now, alice, origin).is_err());
 }
 
 #[test]
@@ -161,23 +165,21 @@ fn a_label_is_suffixed_to_the_configured_domain_only() {
 }
 
 #[test]
-fn a_session_stops_at_its_cookie_lifetime() {
-	let now = Utc::now();
-	Session {
+fn a_session_requires_the_same_workspace_and_member_until_its_cookie_expires() {
+	let now = DateTime::<Utc>::UNIX_EPOCH;
+	let alice = viewer(1, 2);
+	let session = Session {
+		viewer: alice.into(),
 		expires_at: now + TimeDelta::seconds(SESSION_SECONDS),
-	}
-	.accept(now)
-	.unwrap();
+	};
+	session.accept(now, alice).unwrap();
+	assert!(session.accept(now, viewer(1, 3)).is_err());
+	assert!(session.accept(now, viewer(4, 2)).is_err());
+	assert!(session.accept(session.expires_at, alice).is_err());
 	assert!(
-		Session { expires_at: now }.accept(now).is_err(),
-		"a session at its deadline is expired"
-	);
-	assert!(
-		Session {
-			expires_at: now - TimeDelta::seconds(1),
-		}
-		.accept(now)
-		.is_err()
+		session
+			.accept(session.expires_at + TimeDelta::seconds(1), alice)
+			.is_err()
 	);
 }
 
@@ -189,6 +191,7 @@ fn a_handover_screen_opens_the_novnc_client_with_its_token() {
 	);
 	assert_eq!(
 		PreviewKind::Handover {
+			workspace_id: Uuid::from_u128(1).into(),
 			request_id: Uuid::nil()
 		}
 		.name(),
@@ -212,36 +215,32 @@ fn a_landing_path_stays_on_the_preview_origin() {
 }
 
 #[test]
-fn app_preview_kind_and_csp_enforce_cdn_allowlist_and_fail_closed() {
-	assert_eq!(
-		PreviewKind::App {
-			placement_id: Uuid::nil()
-		}
-		.name(),
-		"app"
-	);
-	let allowlist = vec![
-		"cdn.jsdelivr.net".to_owned(),
-		"unpkg.com".to_owned(),
-		"https://evil.example; script-src *".to_owned(),
-	];
-	let csp = app_content_security_policy("https://dashboard.example", &allowlist);
-	assert!(csp.contains("script-src 'self' https://cdn.jsdelivr.net https://unpkg.com;"));
-	assert!(
-		csp.contains(
-			"style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com;"
-		)
-	);
-	assert!(csp.contains("connect-src 'self';"));
-	assert!(csp.contains("frame-ancestors https://dashboard.example;"));
-	assert!(csp.contains("base-uri 'self';"));
-	assert!(csp.contains("form-action 'self';"));
-	assert!(csp.contains("object-src 'none'"));
-	assert!(!csp.contains("evil.example"));
-	assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
-
-	let closed = app_content_security_policy("https://dashboard.example/path", &[]);
-	assert!(closed.contains("script-src 'self';"));
-	assert!(closed.contains("style-src 'self' 'unsafe-inline';"));
-	assert!(closed.contains("frame-ancestors 'none';"));
+fn a_file_preview_is_pinned_to_one_visible_workspace_file_version() {
+	use crate::workspace_files::FileContent;
+	let member = viewer(1, 2);
+	let now = DateTime::<Utc>::UNIX_EPOCH;
+	let content = |digest: &str| FileContent {
+		sha256: digest.repeat(64),
+		size_bytes: 8,
+		media_type: "text/html".into(),
+	};
+	let mut file = WorkspaceFile::upload(
+		Uuid::from_u128(3).into(),
+		member.workspace_id(),
+		"index.html",
+		content("a"),
+		member,
+		now,
+	)
+	.unwrap();
+	let preview = PreviewKind::file(&file, member).unwrap();
+	assert_eq!(preview.name(), "file");
+	let next = file
+		.replace(file.version, content("b"), member, now)
+		.unwrap();
+	assert!(preview.admit_file(&next, member).is_err());
+	assert!(preview.admit_file(&file, viewer(4, 2)).is_err());
+	preview.admit_file(&file, member).unwrap();
+	file.delete(member, now).unwrap();
+	assert!(preview.admit_file(&file, member).is_err());
 }

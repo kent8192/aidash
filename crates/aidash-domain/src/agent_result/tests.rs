@@ -32,8 +32,8 @@ fn error_wire(status: &str, may_have_run: bool) -> Value {
 	json!({"status": "done", "data": {"status": "returned"}})
 )]
 #[case::waiting(
-	AgentResult::Waiting { data: json!({"team_wait": true, "wait_seconds": 3600}) },
-	json!({"status": "waiting", "data": {"team_wait": true, "wait_seconds": 3600}})
+	AgentResult::Waiting { data: json!({"operation": "op-1", "wait_seconds": 3600}) },
+	json!({"status": "waiting", "data": {"operation": "op-1", "wait_seconds": 3600}})
 )]
 #[case::rejected(AgentResult::rejected(&explanation()), error_wire("rejected", false))]
 #[case::failed_before_any_effect(
@@ -120,7 +120,7 @@ fn means_and_quotes_stay_apart_from_the_message() {
 }
 
 #[rstest]
-#[case::not_bound("file_write")]
+#[case::not_bound("file_save")]
 #[case::not_a_tool_name("file read")]
 fn only_a_bound_tool_is_offered(#[case] name: &str) {
 	let tools = BTreeMap::from([("file_read".to_owned(), ()), ("file read".to_owned(), ())]);
@@ -153,27 +153,6 @@ fn a_statement_fills_each_placeholder_once() {
 #[case::too_long(&"a".repeat(1025))]
 fn a_path_is_one_short_line(#[case] path: &str) {
 	assert_eq!(PathDetail::parse(path), None);
-}
-
-#[rstest]
-#[case::policy_action("task.delegate", true)]
-#[case::nested_action("tenant.data_protection.update", true)]
-#[case::one_word("StaleHolder", false)]
-#[case::debug_of_a_string("Invalid(\"no.way\")", false)]
-#[case::sentence("read the file.", false)]
-#[case::empty_word("task.", false)]
-fn an_action_name_is_dotted_lowercase_words(#[case] action: &str, #[case] accepted: bool) {
-	assert_eq!(ActionName::parse(action).is_some(), accepted);
-}
-
-#[rstest]
-fn a_refusal_names_the_permission_it_needs() {
-	let action = ActionName::parse("task.delegate").unwrap();
-	let message = statement!("The call needs the {action} permission.", action = action);
-	assert_eq!(
-		message.as_str(),
-		"The call needs the task.delegate permission."
-	);
 }
 
 #[rstest]
@@ -290,13 +269,6 @@ fn status_refusal(status: u16, change_may_have_started: bool) -> OutsideRefusal 
 		body: None,
 		change_may_have_started,
 	}
-}
-
-#[rstest]
-#[case::happened(json!({"sent": true}), AgentStatus::Done)]
-#[case::did_not(json!({"error": "it was not sent"}), AgentStatus::Failed)]
-fn a_persons_answer_says_how_the_call_ended(#[case] answer: Value, #[case] status: AgentStatus) {
-	assert_eq!(AgentResult::from_person(answer).status(), status);
 }
 
 #[rstest]

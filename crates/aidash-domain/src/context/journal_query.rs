@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub struct Offloaded {}
 
 /// Journal retrieval tools a Run receives as intrinsics once it has
-/// material outside its projection, or a handed Journal range.
+/// material outside its projection. Only this Run's journal can be read.
 pub const TOOLS: &[&str] = &["journal_search", "journal_read", "journal_query"];
 
 pub fn offloaded_any(context: &Context) -> bool {

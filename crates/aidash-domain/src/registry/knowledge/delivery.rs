@@ -19,7 +19,7 @@ pub const FULL_LOAD_BYTES: usize = 4_000;
 const FILE_ID_NAMESPACE: Uuid = Uuid::from_u128(0x6a1f_3c2e_8d4b_4f7a_9e21_0624_1168_d0c5);
 
 /// The instruction a table of contents carries.
-pub const CONTENTS_INSTRUCTION: &str = "These Reference Documents are too large to send with every request, so this is their table of contents: one line per document with its file_id, name, pages, bytes and top-level PDF bookmarks. Read a document with file_read {\"scope\":\"reference_documents\",\"file_id\":\"<file_id>\"} and continue from next_offset; search them with file_search {\"scope\":\"reference_documents\",\"mode\":\"literal\",\"query\":\"<text>\"}.";
+pub const CONTENTS_INSTRUCTION: &str = "These Reference Documents are too large to send with every request, so this is their table of contents: one line per document with its file_id, name, pages, bytes and top-level PDF bookmarks. Read a document with file_read {\"scope\":\"reference_documents\",\"file_id\":\"<file_id>\",\"representation\":\"text\"} and continue from next_offset. Search them with file_search {\"scope\":\"reference_documents\",\"mode\":\"literal\",\"query\":\"<text>\"}.";
 
 /// How to list what a cut table of contents leaves out.
 pub const LIST_INSTRUCTION: &str = "file_search {\"scope\":\"reference_documents\",\"mode\":\"path\",\"query\":\"\"} lists every document with its file_id.";

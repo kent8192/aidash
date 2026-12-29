@@ -1,4 +1,4 @@
-//! Validation for immutable Skill packages and mounted discovery roots.
+//! Validation for immutable Skill packages and the Scratch Space folders Skills are found in.
 use super::SkillAttachment;
 use crate::{Error, Result, registry::AgentConfig};
 use serde::{Deserialize, Serialize};
@@ -98,21 +98,35 @@ pub fn validate_config(config: &AgentConfig) -> Result<()> {
 		crate::registry::rules::validate_path(root)?;
 		if root != ".agents/skills" && !root.ends_with("/.agents/skills") {
 			return Err(Error::Invalid(
-				"Skill discovery requires a mounted .agents/skills root".into(),
+				"Skill discovery requires a .agents/skills folder".into(),
 			));
 		}
 	}
 	Ok(())
 }
 
+/// One stored file of a pinned package, read through `skill_asset_read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedFile {
+	pub path: String,
+	pub digest: String,
+	pub size: u64,
+	/// The package declared it as base64, so it stays binary whatever its bytes are.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub binary: bool,
+}
+
+/// A Skill as a Run pinned it when it started.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Pinned {
 	pub metadata: SkillMetadata,
-	pub files: Vec<super::operations::MountedFile>,
+	pub files: Vec<PinnedFile>,
 	/// Escaped SKILL.md length when embedded in a JSON system message.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub instruction_json_len: Option<usize>,
+	pub instruction_json_len: usize,
 }
+
 /// Import assigns a fresh immutable identity and canonicalizes file order before validation.
 pub fn imported(
 	origin: String,
@@ -130,13 +144,4 @@ pub fn imported(
 	attachment.digest = content_digest(&attachment);
 	validate(&attachment)?;
 	Ok(attachment)
-}
-
-/// Projection of historical source detail arguments.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SkillDetailArguments {
-	pub skill_id: Uuid,
-	pub path: String,
-	pub offset: Option<usize>,
-	pub max_chars: Option<usize>,
 }

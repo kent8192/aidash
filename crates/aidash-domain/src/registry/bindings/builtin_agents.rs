@@ -28,22 +28,16 @@ pub fn sandbox_tools(id: &str) -> &'static [(&'static str, &'static str)] {
 
 /// Page reading is a versioned optional dependency for the request-reading
 /// Agents. Keep this pin when the provider releases a later declaration.
-pub fn page_target(node: &str) -> QualifiedRef {
-	QualifiedRef {
-		registry_deployment: node.into(),
-		id: "aidash.research.page.fetch".into(),
-		version: "2.0.0".into(),
-	}
+pub fn page_target() -> QualifiedRef {
+	QualifiedRef::builtin("research_fetch")
 }
 
 pub fn optional_page(agent: &QualifiedRef, target: &QualifiedRef) -> bool {
-	((agent.id == crate::tool::conductor::ID
-		&& crate::tool::conductor::is_intake_version(&agent.version))
-		|| (matches!(
-			agent.id.as_str(),
-			"aidash.general-assistant" | "aidash.researcher"
-		) && agent.version == VERSION))
-		&& target == &page_target(&agent.registry_deployment)
+	matches!(
+		agent.id.as_str(),
+		"aidash.general-assistant" | "aidash.researcher"
+	) && agent.version == VERSION
+		&& target == &page_target()
 }
 
 const SEARCH: &[&str] = &["exa_search", "parallel_search", "perplexity_search"];
@@ -59,14 +53,9 @@ const CALENDAR: &[&str] = &[
 	"google_calendar_list_events",
 ];
 
-/// Exact operation definitions supplied by the Deployment's MCP inventory.
+/// Exact operation definitions supplied by the Workspace's MCP inventory.
 fn connector_aliases(agent: &QualifiedRef) -> impl Iterator<Item = &'static str> {
 	let groups: &[&[&str]] = match (agent.id.as_str(), agent.version.as_str()) {
-		(crate::tool::conductor::ID, version)
-			if crate::tool::conductor::is_intake_version(version) =>
-		{
-			&[SEARCH, REPOSITORIES, DRIVE, MAIL, CALENDAR]
-		}
 		("aidash.general-assistant", VERSION) => &[SEARCH, DRIVE],
 		("aidash.researcher", VERSION) => &[SEARCH, REPOSITORIES, DRIVE],
 		("aidash.developer" | "aidash.code-reviewer", VERSION) => &[REPOSITORIES],
@@ -85,15 +74,13 @@ fn connector_aliases(agent: &QualifiedRef) -> impl Iterator<Item = &'static str>
 
 pub fn connector_targets(agent: &QualifiedRef) -> impl Iterator<Item = QualifiedRef> {
 	connector_aliases(agent).map(move |alias| QualifiedRef {
-		registry_deployment: agent.registry_deployment.clone(),
 		id: format!("aidash.preinstalled.{alias}"),
 		version: "1.0.0".into(),
 	})
 }
 
 fn optional_connector(agent: &QualifiedRef, target: &QualifiedRef) -> bool {
-	target.registry_deployment == agent.registry_deployment
-		&& target.version == "1.0.0"
+	target.version == "1.0.0"
 		&& target
 			.id
 			.strip_prefix("aidash.preinstalled.")
@@ -106,21 +93,17 @@ pub fn optional_tool(agent: &QualifiedRef, target: &QualifiedRef) -> bool {
 		|| optional_sandbox_operation(agent, target).is_some()
 }
 
-/// Metadata can be pinned before Catalog Approval. Execution still requires it.
+/// Execution still requires the Workspace to permit the sandbox operation.
 fn optional_sandbox_operation<'a>(
 	agent: &QualifiedRef,
 	target: &'a QualifiedRef,
 ) -> Option<&'a str> {
-	if let Some(operation) = crate::tool::configurator::sandbox_operation(agent, target) {
-		return Some(operation);
-	}
 	let expected_version = if agent.id == SCRIPT_RUNNER_ID {
 		SCRIPT_RUNNER_VERSION
 	} else {
 		VERSION
 	};
-	if agent.version != expected_version || agent.registry_deployment != target.registry_deployment
-	{
+	if agent.version != expected_version {
 		return None;
 	}
 	let operation = target.id.strip_prefix("aidash.")?;
