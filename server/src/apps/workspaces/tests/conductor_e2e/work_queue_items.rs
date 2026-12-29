@@ -3209,10 +3209,15 @@ async fn stopping_a_queue_ends_item_tasks_and_participant_runs(
 		.await;
 		assert_eq!(status, 200, "{body}");
 	} else {
-		shared.lock().unwrap().conductor.push_front(call(
-			"team_stop",
-			json!({"reason": "The requester stopped the team."}),
-		));
+		{
+			let mut plan = shared.lock().unwrap();
+			plan.conductor.push_front(call(
+				"team_stop",
+				json!({"reason": "The requester stopped the team."}),
+			));
+			plan.conductor
+				.push_front(call("capability_load", json!({"alias": "team_stop"})));
+		}
 		scenario.followup("Stop this team.").await;
 	}
 	let stopped = tick_until_card(&scenario, "both items cancelled", 150, |card| {
@@ -4347,8 +4352,10 @@ async fn joined_aidash_queue_seat_isolates_same_text_authors_and_enforces_read_r
 			{"id": "collector", "agent": "research@1.0.0", "why": "Collects joined item output"}
 		],
 		"threads": [
-			{"id": "feed", "participants": ["feeder", "left", "right"], "writers": ["feeder", "left", "right"], "ask": [], "pass": [["feeder", "left"], ["feeder", "right"]], "why": "Feeder fans out to both authors"},
-			{"id": "merge", "participants": ["left", "right", "join"], "writers": ["left", "right", "join"], "ask": [], "pass": [["left", "join"], ["right", "join"]], "why": "Both authors join into Aidash seat join"},
+			{"id": "feed-left", "participants": ["feeder", "left"], "writers": ["feeder", "left"], "ask": [], "pass": [["feeder", "left"]], "why": "Feeder hands the item to the first author"},
+			{"id": "feed-right", "participants": ["feeder", "right"], "writers": ["feeder", "right"], "ask": [], "pass": [["feeder", "right"]], "why": "Feeder hands the item to the second author"},
+			{"id": "merge-left", "participants": ["left", "join"], "writers": ["left", "join"], "ask": [], "pass": [["left", "join"]], "why": "The first author joins into Aidash seat join"},
+			{"id": "merge-right", "participants": ["right", "join"], "writers": ["right", "join"], "ask": [], "pass": [["right", "join"]], "why": "The second author joins into Aidash seat join"},
 			{"id": "collect", "participants": ["join", "collector"], "writers": ["join", "collector"], "ask": [], "pass": [["join", "collector"]], "why": "Join passes combined output to collector"}
 		],
 		"load_balancing": [{

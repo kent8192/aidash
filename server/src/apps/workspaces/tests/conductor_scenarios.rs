@@ -4500,12 +4500,8 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			"work_handoff",
 			json!({"instruction": "Summarize the assigned chapter."}),
 		),
-		call(
-			"human_request",
-			json!({"kind":"QUESTION","prompt":"Ready to close the chapter queue?"}),
-		),
-		say("Both chapters summarized."),
 	];
+	const READY: &str = "Ready to close the chapter queue?";
 	let mut conductor = script.into_iter();
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	// Match the chapter and the collector independently. Each item has its
@@ -4523,7 +4519,15 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			return Some(say("Summarize both chapters and collect each result."));
 		}
 		if tools.contains("goal_propose") {
-			return conductor.next();
+			// A return that arrives while the Conductor answers discards that
+			// answer, so the question is asked until the history records it.
+			return conductor.next().or_else(|| {
+				Some(if messages.contains(READY) {
+					say("Both chapters summarized.")
+				} else {
+					call("human_request", json!({"kind":"QUESTION","prompt":READY}))
+				})
+			});
 		}
 		if tools.contains("work_return") {
 			collected += 1;

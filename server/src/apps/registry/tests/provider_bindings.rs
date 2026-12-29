@@ -482,6 +482,13 @@ async fn owner_ddl(database: &DatabaseFixture, sql: &str) {
 	owner.close().await;
 }
 
+/// Tools that `develop` deployed and that no build declares any more (ADR 0250).
+const RETIRED_READERS: [&str; 3] = [
+	"aidash.skill_list",
+	"aidash.skill_load",
+	"aidash.skill_read",
+];
+
 #[rstest]
 #[tokio::test]
 async fn develop_system_tools_survive_upgrade_seeding(#[future] database: DatabaseFixture) {
@@ -516,13 +523,16 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 				.get("en")
 				.is_some_and(|text| text.starts_with("Native "))
 			{
-				native
+				match native
 					.iter()
 					.find(|current| current.id == entry.id && current.version == entry.version)
-					.unwrap_or_else(|| {
-						panic!("missing deployed tool {}@{}", entry.id, entry.version)
-					})
-					.clone()
+				{
+					Some(current) => current.clone(),
+					// This build no longer declares the skill readers (ADR 0250). An
+					// upgraded deployment still holds their rows as it wrote them.
+					None if RETIRED_READERS.contains(&entry.id.as_str()) => entry,
+					None => panic!("missing deployed tool {}@{}", entry.id, entry.version),
+				}
 			} else {
 				entry
 			}

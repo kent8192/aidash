@@ -5965,9 +5965,10 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 					&& told(&text, "work_queue_wave_settled", wave, "reviews")
 			}) {
 			let enqueue = root_tool_result(&run, "queue_enqueue").unwrap();
-			assert_eq!(enqueue["queue"], "reviews", "{enqueue}");
+			// The call's result says how its wait ended. Of the receipt it keeps
+			// the wave, and only a final wave: the manifest above names the queue.
 			assert_eq!(enqueue["wave"], wave, "{enqueue}");
-			assert_eq!(enqueue["final"], true, "{enqueue}");
+			assert_eq!(enqueue["reason"], "input", "{enqueue}");
 			return;
 		}
 		tick(&worker).await;
@@ -7088,9 +7089,20 @@ async fn second_apply_result(scenario: &Scenario) -> String {
 				.count() >= 2
 		})
 		.await;
-	root_tool_result(&root, "task_plan_apply")
+	// `root_tool_result` keeps only the words a refusal quotes. The code and the
+	// message around them are what the Conductor reads.
+	root.context
+		.events()
+		.rev()
+		.find_map(|event| match event {
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
+				if call.name == "task_plan_apply" =>
+			{
+				Some(serde_json::to_string(result).unwrap())
+			}
+			_ => None,
+		})
 		.unwrap()
-		.to_string()
 }
 
 /// The refusal names the Entry Point and the input, and nothing of the refused
