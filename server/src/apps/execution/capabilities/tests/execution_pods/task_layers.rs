@@ -266,9 +266,9 @@ async fn released_layer_reads_do_not_place_another_pod(#[future] pod: Pod) {
 		)
 		.await;
 	assert_eq!(status, 400, "{absent}");
-	assert_eq!(absent["code"], "file_not_found", "{absent}");
-	assert!(
-		absent.to_string().contains("unavailable: unknown"),
+	assert_eq!(absent["error"]["code"], "file_not_found", "{absent}");
+	assert_eq!(
+		absent["error"]["message"], "No file at that path is in this Scratch Space.",
 		"{absent}"
 	);
 
@@ -352,7 +352,15 @@ async fn only_a_person_discards_an_unsaved_layer_and_a_read_names_who_and_when(#
 		)
 		.await;
 	assert_eq!(status, 404, "{own}");
-	assert!(own.to_string().contains("discarded by bob at "), "{own}");
+	let notice = own["error"]["message"].as_str().unwrap_or_default();
+	assert!(
+		notice.contains(&format!(
+			"The Task Layer of Task {} was discarded",
+			ended.run.task_id
+		)) && notice.contains(r#""discarded_by":"bob""#)
+			&& notice.contains(r#""discarded_at":""#),
+		"{own}"
+	);
 
 	// Another Task reads the discarded Layer: it learns who and when.
 	let (status, delegated) = p

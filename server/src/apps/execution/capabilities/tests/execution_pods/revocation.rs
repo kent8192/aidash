@@ -339,7 +339,9 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 		}
 	} else if change == DuringAttachmentRead::RevokeMembership {
 		assert_eq!(current.control, RunControl::Paused, "{:?}", current.causes);
-		assert_eq!(p.runner.calls("/v2/files/manifest"), 2);
+		// One more attempt may start before the removal commits. A step that
+		// starts after it is refused before the Runner is asked.
+		assert!(p.runner.calls("/v2/files/manifest") <= 2);
 		assert!(!judged, "revoked evidence reached the Goal judge");
 		assert_eq!(p.runner.calls("/v2/files/read"), 0);
 	} else {
