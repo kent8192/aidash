@@ -230,7 +230,10 @@ impl PolicySession for Session<'_> {
 		{
 			return Ok(None);
 		}
-		if aidash_application::registry::system::builtin_reference(reference) {
+		if aidash_application::registry::system::builtin_reference(reference)
+			|| crate::apps::identity::repositories::catalog_approvals::needs_no_approval(
+				&self.node, reference,
+			)? {
 			let node = self.node.clone();
 			let entry = crate::apps::registry::repositories::bindings::system_definition(
 				&mut **self.tx(),

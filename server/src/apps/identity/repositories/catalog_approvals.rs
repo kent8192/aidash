@@ -135,6 +135,15 @@ pub(crate) async fn is_model(
 	Ok(kind == "model")
 }
 
+/// Whether a Run may use this system definition without a Catalog Approval, such
+/// as the preinstalled memory tools every Agent binds by default. A Tenant that
+/// switched the tool off is the caller's check.
+pub(crate) fn needs_no_approval(deployment: &str, reference: &EntityRef) -> crate::Result<bool> {
+	use aidash_application::registry::system::can_admit_without_catalog_approval;
+	let declared = crate::bootstrap::pinned_system_declarations(deployment, reference)?;
+	Ok(!declared.is_empty() && declared.iter().all(can_admit_without_catalog_approval))
+}
+
 /// Whether the Tenant may use this exact version on this Node: a system declaration
 /// that needs no approval, or an enabled approval.
 pub(super) async fn usable(
@@ -143,19 +152,11 @@ pub(super) async fn usable(
 	node: &aidash_domain::nodes::NodeAddress,
 	reference: &EntityRef,
 ) -> Result<bool> {
-	if reference.id.starts_with("aidash.") || reference.id.starts_with("provider.openrouter.") {
-		let expected =
-			crate::bootstrap::pinned_system_declarations(node.deployment.as_str(), reference)?;
-		if !expected.is_empty()
-			&& expected
-				.iter()
-				.all(aidash_application::registry::system::can_admit_without_catalog_approval)
-		{
-			// The stored row must exist; its bytes are not compared, because
-			// the running build owns its system declarations (ADR 0202).
-			definition(tx, reference).await?;
-			return Ok(true);
-		}
+	if needs_no_approval(node.deployment.as_str(), reference)? {
+		// The stored row must exist; its bytes are not compared, because
+		// the running build owns its system declarations (ADR 0202).
+		definition(tx, reference).await?;
+		return Ok(true);
 	}
 	approved(tx, tenant, &node.node, reference).await
 }
