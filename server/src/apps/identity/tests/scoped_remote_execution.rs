@@ -10216,6 +10216,7 @@ async fn a_busy_budget_delays_a_reservation_without_aborting_its_attempt(
 	#[with(true, true)]
 	scoped_pair: Pair,
 ) {
+	use aidash_server::database::lock_order::{self, LockKey, LockMode, LockResource};
 	let p = scoped_pair;
 	let request: Uuid = sqlx::query_scalar(
 		&Query::select()
@@ -10226,19 +10227,32 @@ async fn a_busy_budget_delays_a_reservation_without_aborting_its_attempt(
 	.fetch_one(p.b.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	// The step below runs on this task, which may hold no tracked transaction.
-	let mut other = p.b.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
-			.column(Alias::new("request_id"))
-			.from(Alias::new("generation_budgets"))
-			.and_where(Expr::col("request_id").eq(Expr::value(request)))
-			.lock(reinhardt::query::LockType::Update)
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *other)
-	.await
-	.unwrap();
+	// Hold the tracked fixture transaction on its own task so the step below
+	// opens a root without a live transaction on this task.
+	let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+	let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+	let pool = p.b.store.pool.clone();
+	let holder = tokio::spawn(async move {
+		let mut other = pool.begin(&TEST_FIXTURE).await.unwrap();
+		lock_order::query_one(
+			other.as_mut(),
+			LockResource::GenerationBudgets,
+			vec![LockKey::Uuid(request)],
+			LockMode::Update,
+			None,
+			Query::select()
+				.column(Alias::new("request_id"))
+				.from(Alias::new("generation_budgets"))
+				.and_where(Expr::col("request_id").eq(Expr::value(request)))
+				.to_owned(),
+		)
+		.await
+		.unwrap();
+		let _ = locked_tx.send(());
+		let _ = release_rx.await;
+		other.rollback().await.unwrap();
+	});
+	locked_rx.await.unwrap();
 	let dispatches = async || -> Vec<String> {
 		sqlx::query_scalar(
 			&Query::select()
@@ -10256,7 +10270,8 @@ async fn a_busy_budget_delays_a_reservation_without_aborting_its_attempt(
 			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 		}
 		tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-		other.rollback().await.unwrap();
+		let _ = release_tx.send(());
+		holder.await.unwrap();
 	};
 	tokio::time::timeout(std::time::Duration::from_secs(180), async {
 		tokio::join!(step_to_model_request(&p, 1), release)
