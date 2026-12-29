@@ -355,35 +355,53 @@ pub(super) async fn from_layer(
 }
 
 /// The checkpoint to inherit: the one `waiter` pinned on its first wait while
-/// it is still saved or being captured, else the copy a restore of `layer`
-/// would read (its selected copy once Stowed, else its newest saved one).
+/// it is still saved or being captured, else the [`newest`]. A copy of half a
+/// resume gives way to the one being given back ([`boot_patch::whole`]).
 pub(super) async fn choose(
 	tx: &mut Transaction,
 	waiter: Option<Uuid>,
 	layer: &TaskLayer,
 ) -> Result<Option<LayerCheckpoint>> {
-	let rows = LayerCheckpoint::objects()
+	let rows = copies(tx, layer).await?;
+	let pin = match waiter {
+		Some(waiter) => waits::pinned_checkpoint(tx, waiter).await?,
+		None => None,
+	};
+	rows.iter()
+		.find(|row| {
+			Some(row.id) == pin && (saved(row) || row.state == CheckpointState::Pending.as_str())
+		})
+		.or_else(|| newest_of(layer, &rows))
+		.map(|copy| boot_patch::whole(&rows, copy).cloned())
+		.transpose()
+}
+
+/// The copy `layer` selected once it was Stowed, else its newest saved one.
+pub(super) async fn newest(
+	tx: &mut Transaction,
+	layer: &TaskLayer,
+) -> Result<Option<LayerCheckpoint>> {
+	Ok(newest_of(layer, &copies(tx, layer).await?).cloned())
+}
+
+fn newest_of<'a>(layer: &TaskLayer, rows: &'a [LayerCheckpoint]) -> Option<&'a LayerCheckpoint> {
+	let restore = layer.restore.as_deref().filter(|_| !layer.has_volume);
+	rows.iter()
+		.filter(|row| saved(row))
+		.filter(|row| restore.is_none_or(|digest| row.digest.as_deref() == Some(digest)))
+		.max_by_key(|row| row.position)
+}
+
+fn saved(row: &LayerCheckpoint) -> bool {
+	row.state == CheckpointState::Saved.as_str() && row.digest.is_some()
+}
+
+async fn copies(tx: &mut Transaction, layer: &TaskLayer) -> Result<Vec<LayerCheckpoint>> {
+	Ok(LayerCheckpoint::objects()
 		.filter(LayerCheckpoint::field_layer_id().eq(layer.id))
 		.all_with_executor(&mut **tx)
 		.await
-		.map_err(DbError::from)?;
-	let saved = |row: &&LayerCheckpoint| {
-		row.state == CheckpointState::Saved.as_str() && row.digest.is_some()
-	};
-	if let Some(waiter) = waiter
-		&& let Some(pin) = waits::pinned_checkpoint(tx, waiter).await?
-		&& let Some(row) = rows.iter().find(|row| {
-			row.id == pin && (saved(row) || row.state == CheckpointState::Pending.as_str())
-		}) {
-		return Ok(Some(row.clone()));
-	}
-	let restore = layer.restore.as_deref().filter(|_| !layer.has_volume);
-	Ok(rows
-		.iter()
-		.filter(saved)
-		.filter(|row| restore.is_none_or(|digest| row.digest.as_deref() == Some(digest)))
-		.max_by_key(|row| row.position)
-		.cloned())
+		.map_err(DbError::from)?)
 }
 
 /// Ask for `checkpoint`'s tree through the Layer's reducer. A capture still

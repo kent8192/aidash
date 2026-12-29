@@ -330,7 +330,15 @@ some of it. Where such a copy stands for the Layer's current files, every
 consumer lays the whole patch over it, as the next Pod will. Only a copy that
 is older than the patch of a volume in use is read as it was taken. A patch
 deletes files: where a folder or a link took the place of one, that member stays.
-`boot_patch.rs` holds this rule for all consumers.
+
+A Pod that ended before it got ready may have written only some of a patch that
+gives a copy back. A copy of its volume does not say which names were one file,
+which folders were deleted or what was left to write. No command ran on that
+volume, so the copy given back, with the patch over it, says all of that, and
+every consumer reads it in place of the later one. They have to agree on this: a
+Stint's patch names only what differs from the copy the Stint read, and a Fold
+that laid it over another copy would lose the Task's files.
+`boot_patch.rs` holds these rules for all consumers.
 
 ### 3. Orthogonal state machine transitions, dedicated outbox execution, wake & failure contracts
 

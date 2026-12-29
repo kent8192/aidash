@@ -9,9 +9,9 @@ use super::super::super::{
 };
 use super::{
 	consumers::{
-		advance, assert_clean, child_result, complete_unfolded, current_files, every_kind, files,
-		finished_child, folded, home, seed, seeded, start_stint, stowed, stowed_read, stowed_ready,
-		visible, with_runner,
+		advance, assert_clean, child_result, complete_unfolded, current_files, eligible,
+		every_kind, files, finished_child, folded, home, seed, seeded, start_stint, stowed,
+		stowed_read, stowed_ready, visible, with_runner,
 	},
 	inheritance::{counted, give_patch, home_only, place, roomy, stopped, stow},
 	*,
@@ -559,6 +559,64 @@ async fn a_pod_that_ended_before_it_got_ready_costs_no_files(
 	assert_eq!(stowed_read(&rig.store, &rig, task).await.0, result);
 	let placed = placed_again(&rig, task).await;
 	assert_eq!(mounted(&rig, &placed).await, result);
+}
+
+/// A Task that was Stowed again while its Pod wrote back the files of its first
+/// Stow copy, [`every_kind`]: of the two names of one file it had written one.
+async fn half_resumed(rig: &Rig) -> Uuid {
+	let (task, layer, _) = stowed(rig, &every_kind(rig), true).await;
+	let placed = placed_again(rig, task).await;
+	acknowledge(rig, &placed).await;
+	let link = format!("work/{}/link", home(rig));
+	let mut half = Vec::new();
+	member(&mut half, &link, b'0', b"alpha", "");
+	stow(rig, layer, &placed, &finish(half), true).await;
+	task
+}
+
+/// What half a resume left on a volume does not say which names were one file.
+/// The Task and a child still get them as links to one file.
+#[rstest::rstest]
+#[tokio::test]
+async fn half_a_resume_keeps_the_links_of_the_copy(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let dir = home(&rig);
+	let task = half_resumed(&rig).await;
+	let child = rig.child(task).await;
+
+	for task in [task, child] {
+		let placed = placed_again(&rig, task).await;
+
+		assert_eq!(mounted(&rig, &placed).await, visible(&rig));
+		let layout = layout_of(&rig, placed.inherited.as_ref().unwrap().id).await;
+		assert_eq!(
+			layout[&format!("work/{dir}/link")]["hardlink"],
+			format!("work/{dir}/a.txt")
+		);
+	}
+}
+
+/// A Stint and the Fold read a Layer that holds half a resume from the same copy.
+/// The patch of the Stint names only what a child changed, so over another copy
+/// the Fold would leave out what the Task did.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_task_that_ends_after_half_a_resume_publishes_its_files(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let task = half_resumed(&rig).await;
+	finished_child(&rig, task, "shared/child.txt", b"child").await;
+	assert_eq!(start_stint(&rig.store, task).await, Vec::<PodNotice>::new());
+
+	complete_unfolded(&rig, task).await;
+	drain(&rig).await;
+
+	let mut published = eligible(&rig);
+	published.insert("shared/child.txt".into(), sha(b"child"));
+	assert_eq!(current_files(&rig).await, published);
 }
 
 /// A Stint mounts the Layer at once for files that only its patch has. A patch

@@ -922,7 +922,8 @@ fn resting(rows: &lifecycle::Rows) -> Result<Option<LayerCheckpoint>> {
 	kept(rows, Slot::resting_copy)
 }
 
-/// The row of the copy `choose` picks. None for a Layer a person discarded.
+/// The row that tells what the copy `choose` picks holds ([`boot_patch::whole`]).
+/// None for a Layer a person discarded.
 fn kept(
 	rows: &lifecycle::Rows,
 	choose: impl Fn(&Slot) -> Option<&Checkpoint>,
@@ -932,11 +933,11 @@ fn kept(
 	}
 	let slot = lifecycle::slot_of(rows)?;
 	let found = choose(&slot).and_then(|copy| copy.id);
-	Ok(rows
-		.checkpoints
+	rows.checkpoints
 		.iter()
 		.find(|row| Some(row.id) == found)
-		.cloned())
+		.map(|copy| boot_patch::whole(&rows.checkpoints, copy).cloned())
+		.transpose()
 }
 
 /// Whether a sandbox is known to have mounted the volume `layer` has. A volume

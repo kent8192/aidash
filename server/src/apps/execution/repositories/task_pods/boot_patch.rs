@@ -11,6 +11,7 @@
 use super::{materialize::read::ReadyTree, *};
 use crate::apps::execution::models::task_pods::LayerCheckpoint;
 use aidash_application::scratch::space_base::LayerPatch;
+use aidash_domain::scratch::lifecycle::CheckpointState;
 use reinhardt::db::orm::Json;
 use serde::{Deserialize, Serialize};
 
@@ -94,6 +95,27 @@ impl BootPatch {
 			_ => !self.installed && self.resumes.is_none(),
 		}
 	}
+}
+
+/// The one of `copies` that tells what the volume behind `copy` held.
+///
+/// A Pod that ended before it got ready may have written only some of a patch
+/// that gives a copy back. What it wrote does not say which names were one file,
+/// which folders were deleted or what was left to write. No command ran there, so
+/// the copy given back, with the Layer's patch over it, says all of it. Whoever
+/// reads a copy goes by this, or two of them would lay one patch over different
+/// files.
+pub(super) fn whole<'a>(
+	copies: &'a [LayerCheckpoint],
+	copy: &'a LayerCheckpoint,
+) -> Result<&'a LayerCheckpoint> {
+	let given_back = BootPatch::captured(copy)?
+		.filter(|patch| !patch.installed)
+		.and_then(|patch| patch.resumes);
+	Ok(copies
+		.iter()
+		.find(|row| Some(row.id) == given_back && row.state == CheckpointState::Saved.as_str())
+		.unwrap_or(copy))
 }
 
 /// Record whether the volume of `layer` has its patch.
