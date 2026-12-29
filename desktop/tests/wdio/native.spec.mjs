@@ -1,4 +1,4 @@
-/* global window, document, history, location, innerHeight, describe, before, it */
+/* global window, document, history, location, innerHeight, MouseEvent, describe, before, it */
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { browser, $ } from "@wdio/globals";
@@ -61,11 +61,22 @@ async function add(name, origin) {
   assert.equal(await url.getValue(), origin);
   await button("Save and connect");
 }
+const signIn = "Sign in to Aidash";
 async function authorize() {
-  await button("Sign in with Google");
-  await button("acme / alice");
+  await button("Sign in");
   // The navigation rail names its destinations through aria-label only.
-  await $('button[aria-label="Kanban"]').waitForExist();
+  await $('a[aria-label="Tasks"]').waitForExist();
+}
+async function follow(text) {
+  const link = await $(`a*=${text}`);
+  await link.waitForClickable();
+  await link.click();
+}
+async function openSharedTask(workspace) {
+  await $('button[aria-label^="Switch Workspace"]').click();
+  await follow(workspace);
+  await follow("Compare three papers");
+  await $('[role="tab"]').waitForExist();
 }
 async function invoke(command, args = {}) {
   return browser.executeAsync(
@@ -82,7 +93,7 @@ async function invoke(command, args = {}) {
 async function logout() {
   await $('button[aria-label="Account settings"]').click();
   await button("Log out on this device");
-  await textContains("Sign in with Google");
+  await textContains(signIn);
 }
 
 describe(`Native desktop ${phase} (${process.platform})`, () => {
@@ -90,7 +101,7 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
     await browser.tauri.switchWindow("main");
     await browser.execute(() => {
       localStorage.setItem("aidash-locale", "en-US");
-      history.replaceState({}, "", "/kanban");
+      history.replaceState({}, "", "/");
     });
     await browser.refresh();
   });
@@ -109,39 +120,52 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
       );
       await add("First", origins[0]);
       await authorize();
-      await browser.waitUntil(async () =>
-        (await status(0)).streams.includes(new URL(origins[0]).port),
-      );
-      assert.equal((await status(0)).streams[0], "-1");
+      await textContains("Tasks");
     });
 
-    it("renders the five Kanban columns and the completed Product Lab Card inside the window", async () => {
-      await $('button[aria-label="Kanban"]').click();
-      await $("#column-ended").waitForDisplayed();
-      const headings = await browser.execute(() =>
-        [
-          ...document.querySelectorAll(
-            "section[aria-labelledby^='column-'] h2",
+    it("reads and answers a shared Task inside the window with the Bearer credential alone", async () => {
+      await openSharedTask("First lab");
+      const composer = await $("#main textarea");
+      await composer.waitForClickable();
+      await composer.setValue("Written in the desktop app");
+      await button("Send");
+      await browser.waitUntil(
+        async () =>
+          (await $('[role="log"]').getText()).includes(
+            "Written in the desktop app",
           ),
-        ].map((heading) => heading.textContent),
+        { timeoutMsg: "The message did not reach the conversation" },
       );
-      assert.deepEqual(headings, [
-        "Planning",
-        "Your turn",
-        "Doing",
-        "Stuck",
-        "Ended",
-      ]);
-      const card = await $("section[aria-labelledby='column-ended'] li");
-      await card.waitForDisplayed();
-      const facts = await card.getText();
-      for (const label of [
-        "T-1",
-        "Product Lab",
-        "Completed",
-        "Requester · Ryota",
-      ])
-        assert(facts.includes(label), facts);
+      // A tab opens on pointer down; embedded drivers only dispatch the click.
+      await browser.execute(() =>
+        [...document.querySelectorAll('[role="tab"]')]
+          .find((tab) => tab.textContent === "Board")
+          .dispatchEvent(new MouseEvent("mousedown", { bubbles: true })),
+      );
+      await browser.waitUntil(
+        async () => {
+          const headings = await browser.execute(() =>
+            [
+              ...document.querySelectorAll(
+                '[role="tabpanel"][data-state="active"] h2',
+              ),
+            ].map((heading) => heading.textContent),
+          );
+          return [
+            "Exclusive work",
+            "Announcement",
+            "Finding",
+            "Progress",
+            "Handover",
+            "Question",
+            "Candidate submitted",
+            "Defect found by the Goal judge",
+          ].every((lane) =>
+            headings.some((heading) => heading.startsWith(lane)),
+          );
+        },
+        { timeoutMsg: "The Board did not show its lanes" },
+      );
       const geometry = await browser.execute(
         (bar) => ({
           bottom: document
@@ -156,28 +180,26 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
         JSON.stringify(geometry),
       );
       await browser.saveScreenshot(
-        resolve("artifacts/wdio", process.platform, "kanban.png"),
+        resolve("artifacts/wdio", process.platform, "board.png"),
       );
     });
 
-    it("switches connection authority, resets SSE cursors and requires another HTTP login", async () => {
+    it("switches connection authority, leaves the first server alone and requires another HTTP login", async () => {
       await add("Second", origins[1]);
+      const left = (await status(0)).requests.length;
       await authorize();
-      await browser.waitUntil(
-        async () => (await status(1)).streams.length >= 2,
-      );
-      const second = await status(1);
-      assert.equal(second.streams[0], "-1");
-      assert(second.streams.includes(new URL(origins[1]).port));
-      assert(!second.streams.includes(new URL(origins[0]).port));
-      const oldStreams = (await status(0)).streams.length;
+      await openSharedTask("Second lab");
+      const polls = async () =>
+        (await status(1)).requests.filter(({ path }) =>
+          path.endsWith("/messages"),
+        ).length;
+      const seen = await polls();
+      await browser.waitUntil(async () => (await polls()) >= seen + 2);
+      assert(!(await $("body").getText()).includes("First lab"));
+      assert.equal((await status(0)).requests.length, left);
       await select(`First · ${origins[0]}`);
-      await textContains("Sign in with Google");
+      await textContains(signIn);
       await authorize();
-      await browser.waitUntil(
-        async () => (await status(0)).streams.length > oldStreams,
-      );
-      assert.equal((await status(0)).streams[oldStreams], "-1");
       for (const index of [0, 1]) {
         const fixture = await status(index);
         assert.equal(fixture.logins, index === 0 ? 2 : 1);
@@ -186,6 +208,7 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
         assert.equal(fixture.refreshRequests, 0);
         assert.equal(fixture.revokeRequests, 0);
         assert(fixture.requests.every((request) => !request.cookie));
+        assert(fixture.requests.every((request) => !request.foreign));
       }
     });
 
@@ -212,7 +235,7 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
     });
   } else if (phase === "restore") {
     it("does not restore or transmit HTTP refresh credentials in a new native process", async () => {
-      await textContains("Sign in with Google");
+      await textContains(signIn);
       const first = await status(0);
       assert.equal(first.logins, 2);
       assert.equal(first.renewals, 0);
@@ -221,7 +244,7 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
       assert.equal(first.revokeRequests, 0);
       await authorize();
       await select(`Second · ${origins[1]}`);
-      await textContains("Sign in with Google");
+      await textContains(signIn);
       await authorize();
       const second = await status(1);
       assert.equal(second.logins, 2);
@@ -233,14 +256,14 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
       assert.equal((await status(1)).revocations, 0);
       assert.equal((await status(1)).revokeRequests, 0);
       await select(`First · ${origins[0]}`);
-      await textContains("Sign in with Google");
+      await textContains(signIn);
     });
   } else if (phase === "logged-out") {
     it("still requires interactive HTTP login after another native process restart", async () => {
-      await textContains("Sign in with Google");
+      await textContains(signIn);
       assert.deepEqual(await invoke("desktop_access"), { value: null });
       await select(`Second · ${origins[1]}`);
-      await textContains("Sign in with Google");
+      await textContains(signIn);
       assert.deepEqual(await invoke("desktop_access"), { value: null });
       for (const index of [0, 1]) {
         const fixture = await status(index);

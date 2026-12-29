@@ -1,5 +1,6 @@
 """Exercise the packaged Tauri binary using real Linux WebKitGTK and Secret Service.
 The HTTP/OIDC broker is a deterministic fixture; Google's service is not used.
+The API replays the responses that `desktopScene()` in scene.mjs wrote down.
 """
 
 import base64
@@ -34,10 +35,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin in ("tauri://localhost", "http://tauri.localhost"):
             self.send_header("Access-Control-Allow-Origin", origin)
-        self.send_header(
-            "Access-Control-Allow-Headers",
-            "authorization,content-type,x-aidash-context,last-event-id",
-        )
+        self.send_header("Access-Control-Allow-Headers", "authorization,content-type")
         self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
         for name, value in (extra or {}).items():
             if name != "Content-Type":
@@ -121,75 +119,32 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                 },
             )
             return
+        authorization = self.headers.get("Authorization")
+        signed_in = (
+            self.server.access is not None
+            and authorization == "Bearer " + self.server.access
+        )
         self.server.requests.append(
             {
-                "path": path.path,
-                "cursor": self.headers.get("Last-Event-ID"),
-                "context": self.headers.get("X-Aidash-Context"),
+                "path": self.path,
                 "cookie": self.headers.get("Cookie"),
-                "origin": self.headers.get("Origin"),
+                # A credential that another server or an earlier login gave.
+                "foreign": authorization is not None and not signed_in,
             }
         )
-        if (
-            not self.server.access
-            or self.headers.get("Authorization") != "Bearer " + self.server.access
-        ):
+        if not signed_in:
             self.reply(401, {})
-            return
-        if path.path == "/auth/session":
-            self.reply(
-                value={
-                    "id": f"session-{self.server.server_port}",
-                    "deployment_administrator": True,
-                    "mappings": [{"id": "alice", "tenant": "acme", "subject": "alice"}],
-                }
-            )
-        elif path.path == "/auth/registration":
-            self.reply(value=None)
-        elif path.path == "/api/session":
-            self.reply(
-                value={
-                    "access": SCENE["data"]["access"],
-                    "node_id": SCENE["data"]["deployment"]["id"],
-                }
-            )
-        elif path.path == "/api/state":
-            self.reply(value=SCENE["data"])
-        elif path.path == "/api/tenants/acme/nodes":
-            self.reply(value=[SCENE["node"]])
-        elif path.path == f"/api/nodes/{SCENE['node']['name']}/kanban":
-            self.reply(value=SCENE["kanban"])
-        elif path.path == "/api/capabilities/approvals":
-            self.reply(value={"items": [], "next_cursor": None})
-        elif path.path == "/api/discover":
-            self.reply(value=SCENE["discovery"])
-        elif path.path.endswith("/message-history"):
-            self.reply(value={"messages": [], "next_before": None})
-        elif path.path == "/api/events/stream":
-            self.server.streams.append(self.headers.get("Last-Event-ID"))
-            self.reply(
-                body=f"id: {self.server.server_port}\ndata: {{}}\n\n".encode(),
-                extra={"Content-Type": "text/event-stream"},
-            )
-        elif path.path == "/api/threads/product-lab":
-            data = SCENE["data"]
-            self.reply(
-                value={
-                    "thread": data["threads"][0],
-                    "tasks": data["tasks"],
-                    "events": data["events"],
-                    "messages": [],
-                }
-            )
+        elif self.path in SCENE:
+            self.reply(value=SCENE[self.path])
         else:
-            self.reply(value=[])
+            self.reply(404, {})
 
 
 def fixture(port):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Fixture)
     server.pending, server.codes = {}, {}
     server.access = None
-    server.refresh, server.requests, server.streams = set(), [], []
+    server.refresh, server.requests = set(), []
     server.logins = server.renewals = server.revocations = 0
     server.refresh_requests = server.revoke_requests = 0
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -260,6 +215,9 @@ class Browser:
     def text(self):
         return self.js("return document.body.innerText")
 
+    def wait_for(self, text):
+        wait(lambda: text in self.text(), text)
+
     def button(self, text):
         wait(
             lambda: self.js(
@@ -267,6 +225,16 @@ class Browser:
                 text,
             ),
             "button " + text,
+        )
+
+    def open(self, selector, text):
+        wait(
+            lambda: self.js(
+                "const e=[...document.querySelectorAll(arguments[0])].find(e=>e.textContent.includes(arguments[1])); if(e){e.click(); return true} return false",
+                selector,
+                text,
+            ),
+            f"{selector} with {text}",
         )
 
     def invoke(self, command, **args):
@@ -294,16 +262,62 @@ def select(browser, id):
     )
 
 
+def sign_in(browser):
+    browser.button("Sign in")
+    wait(
+        lambda: browser.js(
+            """return !!document.querySelector('a[aria-label="Tasks"]')"""
+        ),
+        "signed-in dashboard",
+    )
+
+
+LANES = (
+    "Exclusive work",
+    "Announcement",
+    "Finding",
+    "Progress",
+    "Handover",
+    "Question",
+    "Candidate submitted",
+    "Defect found by the Goal judge",
+)
+
+
+def open_board(browser):
+    """Opens the shared Task's Board and returns the headings of its lanes."""
+    browser.open('button[aria-label^="Switch Workspace"]', "")
+    browser.open("a", "Research")
+    browser.open("a", "Compare three papers")
+    wait(
+        lambda: browser.js(
+            """const t=[...document.querySelectorAll('[role="tab"]')].find(t=>t.textContent==="Board");
+            if(t) t.dispatchEvent(new MouseEvent("mousedown",{bubbles:true}));
+            return t?.dataset.state==="active" """
+        ),
+        "Board tab",
+    )
+
+    def lanes():
+        headings = browser.js(
+            """return [...document.querySelectorAll('[role="tabpanel"][data-state="active"] h2')].map(h=>h.textContent)"""
+        )
+        shown = all(any(h.startswith(lane) for h in headings) for lane in LANES)
+        return headings if shown else None
+
+    return wait(lanes, "Board lanes")
+
+
 def run():
     one, two = fixture(19081), fixture(19082)
     browser = Browser()
     print("Native session started", flush=True)
     try:
-        wait(lambda: "Aidash" in browser.text(), "bundled startup")
+        browser.wait_for("Aidash")
         browser.js(
-            'localStorage.setItem("aidash-locale","en-US"); history.replaceState({},"","/kanban"); location.reload()'
+            'localStorage.setItem("aidash-locale","en-US"); history.replaceState({},"","/"); location.reload()'
         )
-        wait(lambda: "Connect to Aidash" in browser.text(), "connections UI")
+        browser.wait_for("Connect to Aidash")
         # Invoke the restricted profile command; all subsequent lifecycle UI uses
         # the production adapter and native runtime, without mocked IPC.
         first = browser.invoke(
@@ -319,41 +333,16 @@ def run():
         )
         select(browser, first["id"])
         print("First profile selected", flush=True)
-        browser.button("Sign in with Google")
-        browser.button("acme / alice")
-        wait(
-            lambda: one.streams and str(one.server_port) in one.streams,
-            "SSE reconnect cursor",
-        )
-        assert one.streams[0] == "-1", one.streams
-        wait(
-            lambda: browser.js(
-                """const b=document.querySelector('button[aria-label="Kanban"]'); if (b) { b.click(); return true; }"""
-            ),
-            "Kanban navigation",
-        )
-        columns = wait(
-            lambda: browser.js(
-                """return [...document.querySelectorAll("section[aria-labelledby^='column-'] h2")].map(h=>h.textContent)"""
-            ),
-            "Kanban columns",
-        )
-        assert columns == ["Planning", "Your turn", "Doing", "Stuck", "Ended"], columns
-        card = wait(
-            lambda: browser.js(
-                """return document.querySelector("section[aria-labelledby='column-ended'] li")?.innerText"""
-            ),
-            "ended Card",
-        )
-        for fact in ("T-1", "Product Lab", "Completed", "Requester · Ryota"):
-            assert fact in card, card
-        browser.screenshot("linux-webkitgtk-kanban.png")
-        print("Kanban and SSE verified", flush=True)
+        sign_in(browser)
+        lanes = open_board(browser)
+        time.sleep(0.5)  # The tab and its panel fade in.
+        browser.screenshot("linux-webkitgtk-board.png")
+        print("Shared Task and Board verified", flush=True)
         # Loopback HTTP sessions are intentionally not restored across a process
         # restart: the broker only issues Bearer credentials, never cookies.
         browser.close()
         browser = Browser()
-        wait(lambda: "Sign in with Google" in browser.text(), "interactive HTTP login")
+        browser.wait_for("Sign in to Aidash")
         print("Process restart required another HTTP login", flush=True)
         assert one.logins == 1 and one.renewals == one.revocations == 0, (
             one.logins,
@@ -374,19 +363,23 @@ def run():
         )
         print("Second profile ready", flush=True)
         select(browser, second["id"])
-        browser.button("Sign in with Google")
-        browser.button("acme / alice")
-        wait(lambda: len(two.streams) >= 2, "second SSE")
-        assert two.streams[0] == "-1", two.streams
-        assert str(one.server_port) not in two.streams, two.streams
-        assert not any(r["cookie"] for s in SERVERS for r in s.requests), (
-            "desktop leaked cookies"
+        browser.wait_for("Sign in to Aidash")
+        left = len(one.requests)
+        sign_in(browser)
+        open_board(browser)
+        board = next(path for path in SCENE if path.endswith("?view=board"))
+        wait(
+            lambda: [r["path"] for r in two.requests].count(board) >= 3,
+            "second server's Board refresh",
         )
+        assert len(one.requests) == left, "the server left behind was still asked"
         select(browser, first["id"])
-        wait(lambda: "Sign in with Google" in browser.text(), "profile-change login")
-        browser.button("Sign in with Google")
-        browser.button("acme / alice")
+        browser.wait_for("Sign in to Aidash")
+        sign_in(browser)
         assert one.logins == 2, "switching HTTP connections must require login"
+        for server in SERVERS:
+            assert not any(r["cookie"] for r in server.requests), "leaked cookies"
+            assert not any(r["foreign"] for r in server.requests), "foreign token"
         # The native window cannot navigate to a remote document.
         before = browser.js("return location.href")
         browser.js('location.href="https://example.com/"')
@@ -405,10 +398,10 @@ def run():
             "account settings",
         )
         browser.button("Log out on this device")
-        wait(lambda: "Sign in with Google" in browser.text(), "current-device logout")
+        browser.wait_for("Sign in to Aidash")
         browser.close()
         browser = Browser()
-        wait(lambda: "Sign in with Google" in browser.text(), "logout survives restart")
+        browser.wait_for("Sign in to Aidash")
         assert one.renewals == one.revocations == 0
         assert one.refresh_requests == one.revoke_requests == 0
         report = {
@@ -418,8 +411,8 @@ def run():
             "no_http_refresh_or_revoke": True,
             "connection_switch": True,
             "current_device_logout_persists": True,
-            "sse_last_event_id": [one.streams, two.streams],
-            "kanban": {"columns": columns, "card": card},
+            "previous_server_left_alone": True,
+            "board_lanes": lanes,
             "remote_navigation_blocked": True,
             "generic_native_opener_denied": True,
             "google_live": False,
