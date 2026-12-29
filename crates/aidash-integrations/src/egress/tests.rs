@@ -2395,6 +2395,7 @@ impl Observed {
 			metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder(),
 		));
 		let metrics = recorder.handle();
+		crate::test_tracing::install();
 		Self {
 			logs,
 			metrics,
