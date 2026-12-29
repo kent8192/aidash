@@ -1215,6 +1215,21 @@ impl Capture {
 			task_generation,
 		}
 	}
+
+	/// Whether the archive may hold what a command wrote over other inputs. The
+	/// Runner reads the volume after these were fixed, and a Pod that started
+	/// since brought its base and patch. A command runs only on a Pod the server
+	/// saw run (#1731), so before that the archive at most lacks some of them.
+	pub(crate) fn overtaken(&self, rows: &Rows) -> bool {
+		let ran = rows.pod.as_ref().is_some_and(|pod| {
+			matches!(
+				PodState::parse(&pod.state),
+				Some(PodState::Running | PodState::Draining)
+			)
+		});
+		let now = Self::of(&rows.layer, self.task_generation);
+		ran && (self.base, self.inherited, &self.patch) != (now.base, now.inherited, &now.patch)
+	}
 }
 
 /// Fix the capture provenance of the checkpoint `key` whose snapshot the

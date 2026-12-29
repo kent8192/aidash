@@ -830,6 +830,107 @@ async fn delayed_checkpoint_cannot_acknowledge_a_retired_generation(
 	);
 }
 
+/// The commands of `layer` are due now, whatever they wait for.
+async fn make_due(rig: &Rig, layer: Uuid) {
+	sqlx::query(
+		&Query::update()
+			.table("execution_task_layer_commands")
+			.value("next_attempt_at", Utc::now())
+			.and_where(Expr::col("layer_id").eq(Expr::value(layer)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(rig.store.pool.fixture_driver())
+	.await
+	.unwrap();
+}
+
+/// A Pod that gets ready while its volume is read has installed the patch, and
+/// a command may have written over it. A copy recorded as one from before that
+/// would have the patch laid over those writes, so it is taken again. While the
+/// Pod still starts no command runs, and the copy counts as one without it.
+#[rstest::rstest]
+#[case::it_still_starts(false)]
+#[case::it_gets_ready(true)]
+#[tokio::test]
+async fn a_copy_is_taken_again_when_its_pod_gets_ready_meanwhile(
+	#[case] gets_ready: bool,
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let archive = tar(&[("work/patched.txt", b"written by a command")]);
+	let (rig, control, _server) = barrier_runner(&db, archive, true).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let report = async |ready| {
+		let now = lifecycle::clock(Utc::now());
+		rig.step(layer, observed(&placed, super::started(ready), now), now)
+			.await;
+	};
+	let patch =
+		json!({"id": Uuid::new_v4(), "digest": "", "manifest_bytes": 0, "restore_bytes": 0});
+	sqlx::query("UPDATE execution_task_layers SET boot_patch = $1 WHERE id = $2")
+		.bind(patch)
+		.bind(layer)
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	report(false).await;
+	// The Runner has made the Pod, so only the snapshot is left to ask for.
+	sqlx::query("DELETE FROM execution_task_layer_commands WHERE layer_id = $1")
+		.bind(layer)
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let stint_id = rig.stint(task).await;
+	rig.step(
+		layer,
+		Event::StintEnded { stint_id },
+		lifecycle::clock(Utc::now()),
+	)
+	.await;
+
+	let outbox_task = tokio::spawn({
+		let store = rig.store.clone();
+		async move {
+			test_root(async |outside| outbox::run_layer_now(outside, &store, layer).await).await
+		}
+	});
+	timeout(CONCURRENT_TIMEOUT, async {
+		control.snapshot.entered.notified().await;
+		if gets_ready {
+			report(true).await;
+		}
+		control.snapshot.release.notify_one();
+		outbox_task.await.unwrap().unwrap();
+	})
+	.await
+	.unwrap();
+
+	if gets_ready {
+		let waiting = rig.rows(layer).await.checkpoints.remove(0);
+		assert_eq!(waiting.state, "pending");
+		assert_eq!(waiting.digest, None);
+		assert_eq!(live_snapshot_reservations(&rig, layer).await, 0);
+		rig.step(layer, Event::Tick, waiting.retry_at.unwrap())
+			.await;
+		make_due(&rig, layer).await;
+		control.snapshot.release.notify_one();
+		test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
+			.await
+			.unwrap();
+	}
+	let rows = rig.rows(layer).await;
+	let copy = &rows.checkpoints[0];
+	assert_eq!(copy.state, "saved");
+	let captured = boot_patch::BootPatch::captured(copy).unwrap();
+	let lacks = boot_patch::lacking(&rows.layer, copy.id, captured.as_ref()).unwrap();
+	assert_eq!(
+		lacks.is_some(),
+		!gets_ready,
+		"the patch goes over the copy only while no command wrote"
+	);
+}
+
 /// Files left under the Rig's object store root `dir`.
 fn files_under(dir: &std::path::Path) -> usize {
 	let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1012,16 +1113,7 @@ async fn sweep_snapshot_of_a_collected_digest_defers_without_leaving_bytes(
 		.execute(rig.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	sqlx::query(
-		&Query::update()
-			.table("execution_task_layer_commands")
-			.value("next_attempt_at", Utc::now())
-			.and_where(Expr::col("layer_id").eq(Expr::value(layer)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(rig.store.pool.fixture_driver())
-	.await
-	.unwrap();
+	make_due(&rig, layer).await;
 	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
 		.await
 		.unwrap();

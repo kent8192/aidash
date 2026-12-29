@@ -250,6 +250,13 @@ materialization runs). Fix immutable capture provenance at checkpoint save time:
   Layer rebased since then does not take later Folds for its own start,
 - `derivation_format_version`.
 
+The request records these inputs, and the Runner reads the volume some time
+later. A Pod that started in between may have run with another base, inherited
+layout or patch, or have installed the patch, so a command may have written over
+inputs that the record does not name. The server does not save such a copy and
+asks for it again 10 seconds later. While that Pod still starts no command runs
+(#1731), and the copy counts as one taken against the recorded inputs.
+
 Do not guess provenance from live Layer state for legacy pre-migration
 checkpoints whose capture inputs cannot be uniquely reconstructed; treat them
 through an explicit legacy/unreconstructable fallback path.

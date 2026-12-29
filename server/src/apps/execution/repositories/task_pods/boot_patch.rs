@@ -5,7 +5,9 @@
 //! a command only to a Pod it saw run (#1731). So nothing is written over a
 //! patch before the server marks it installed: a copy taken under that mark
 //! holds the patch with whatever the Task wrote since, and any other copy lacks
-//! some of it and gets all of it laid over.
+//! some of it and gets all of it laid over. A copy whose Pod got ready while it
+//! was read could be either, so it is taken again
+//! ([`lifecycle::Capture::overtaken`]).
 use super::{materialize::read::ReadyTree, *};
 use crate::apps::execution::models::task_pods::LayerCheckpoint;
 use aidash_application::scratch::space_base::LayerPatch;

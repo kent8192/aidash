@@ -1540,6 +1540,71 @@ fn a_smaller_replacement_and_competitor_must_wait_for_a_retiring_incarnation() {
 	assert!(budget.can_place(occupied(&[lost]), smaller));
 }
 
+fn with_installed_patch(layer: &mut TaskLayer) {
+	boot_patch::mark(layer, true).unwrap();
+}
+
+/// A copy is asked against what lies under the Task's writes at that time. Once
+/// a Pod ran with something else there, the archive may hold what a command
+/// wrote over that. A Pod that still starts ran no command.
+#[rstest::rstest]
+#[case::nothing_changed("running", |_: &mut TaskLayer| (), false)]
+#[case::the_patch_was_installed("running", with_installed_patch, true)]
+#[case::the_pod_stops_again("draining", with_installed_patch, true)]
+#[case::no_command_ran_yet("provisioning", with_installed_patch, false)]
+#[case::the_patch_was_dropped("running", |layer: &mut TaskLayer| layer.boot_patch = None, true)]
+#[case::another_base(
+	"running",
+	|layer: &mut TaskLayer| layer.base_version_id = Uuid::from_u128(9),
+	true
+)]
+#[case::another_inherited_layout(
+	"running",
+	|layer: &mut TaskLayer| layer.inherited_version_id = Some(Uuid::from_u128(9)),
+	true
+)]
+#[case::only_the_ancestor_of_the_base_moved(
+	"running",
+	|layer: &mut TaskLayer| layer.space_ancestor_seq = Some(9),
+	false
+)]
+fn a_pod_that_ran_with_other_inputs_overtakes_a_copy(
+	#[case] pod: &str,
+	#[case] change: fn(&mut TaskLayer),
+	#[case] overtaken: bool,
+) {
+	let base = SpaceBaseVersion::build()
+		.id(Uuid::from_u128(1))
+		.tenant("acme".to_owned())
+		.scratch_space(Uuid::nil())
+		.digest(String::new())
+		.manifest_bytes(0)
+		.is_current(true)
+		.created_at(Utc::now())
+		.constructing_for(None)
+		.finish();
+	let ancestor = SpaceAncestor {
+		id: base.id,
+		seq: None,
+	};
+	let (id, task) = (Uuid::from_u128(2), Uuid::from_u128(3));
+	let mut layer = new_layer(id, "acme", Uuid::nil(), task, ancestor, &base, None, 0);
+	boot_patch::BootPatch::new(&base, 0, None)
+		.save(&mut layer)
+		.unwrap();
+	let capture = lifecycle::Capture::of(&layer, NonZeroU64::MIN);
+
+	change(&mut layer);
+	let rows = lifecycle::Rows {
+		layer,
+		pod: Some(reservation_pod(pod, 0, 0)),
+		checkpoints: Vec::new(),
+		template: None,
+	};
+
+	assert_eq!(capture.overtaken(&rows), overtaken);
+}
+
 /// The Runner no longer counts an absent volume as wiped: a stored copy of
 /// the Layer may still hold the Thread's files, and a restore would bring
 /// them back. The server decides from the Layer's copies.
