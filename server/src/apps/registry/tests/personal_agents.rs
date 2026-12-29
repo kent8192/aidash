@@ -148,7 +148,7 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 	let notes = "# Notes\nSECOND-UPLOADED-DOCUMENT\n";
 	let plan_upload = upload(subject, "plan.md", "text/markdown", plan.as_bytes()).await;
 	let notes_upload = upload(subject, "notes.md", "text/markdown", notes.as_bytes()).await;
-	let entry = json!({"id":"","version":"1.0.0","kind":"agent","name":{"en":"Uploaded"},"description":{"en":"Uploaded documents"},"config":{"model":{"id":"model","version":"1.0.0"},"exposure":{"version":"deferred@1"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"notes","version":"1.0.0"},"narrow":{}}],"remove_default":[]}});
+	let entry = json!({"id":"","version":"1.0.0","kind":"agent","name":{"en":"Uploaded"},"description":{"en":"Uploaded documents"},"config":{"model":{"id":"model","version":"1.0.0"},"exposure":{"version":"deferred@1"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"notes","version":"1.0.0"},"narrow":{},"exposure":"eager"}],"remove_default":[]}});
 	let input = json!({"entry":entry,"documents":[
 		{"name":"plan.md","media_type":"text/plain","upload_id":plan_upload},
 		{"name":"notes.md","media_type":"text/plain","upload_id":notes_upload}
@@ -555,7 +555,7 @@ async fn reference_document_originals_are_kept_per_version_and_none_for_a_refusa
 	);
 	let plan = "# Plan\nKEPT-PER-VERSION\n";
 	let plan_upload = upload(subject, "plan.md", "text/markdown", plan.as_bytes()).await;
-	let entry = |name: &str| json!({"id":"","version":"1.0.0","kind":"agent","name":{"en":name},"description":{"en":"Uploaded documents"},"config":{"model":{"id":"model","version":"1.0.0"},"exposure":{"version":"deferred@1"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"notes","version":"1.0.0"},"narrow":{}}],"remove_default":[]}});
+	let entry = |name: &str| json!({"id":"","version":"1.0.0","kind":"agent","name":{"en":name},"description":{"en":"Uploaded documents"},"config":{"model":{"id":"model","version":"1.0.0"},"exposure":{"version":"deferred@1"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"notes","version":"1.0.0"},"narrow":{},"exposure":"eager"}],"remove_default":[]}});
 	let originals = || async {
 		sqlx::query_scalar::<_, uuid::Uuid>(
 			"SELECT id FROM core_objects WHERE kind = 'reference_document' ORDER BY id",
