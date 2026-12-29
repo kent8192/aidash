@@ -154,7 +154,10 @@ async fn start_inner(
 	if keep_port {
 		image = image.with_mapped_port(restart_port().local_addr().unwrap().port(), 5432.tcp());
 	}
-	let container = image.start().await.unwrap();
+	let container = crate::container_owner::owned_image(image)
+		.start()
+		.await
+		.unwrap();
 	let port = container.get_host_port_ipv4(5432).await.unwrap();
 	let url = pki::database_url(
 		reqwest::Url::parse(&format!("postgres://127.0.0.1:{port}/aidash")).unwrap(),
@@ -187,12 +190,12 @@ async fn start_inner(
 	)
 }
 
-static SHARED_FAST_POSTGRES: OnceCell<Arc<String>> = OnceCell::const_new();
+static SHARED_FAST_POSTGRES: OnceCell<(CertifiedPostgres, String)> = OnceCell::const_new();
 
 /// Return the admin URL of the shared fast PostgreSQL instance.
 ///
 /// Reuses `AIDASH_TEST_POSTGRES_URL` when externally injected; otherwise starts
-/// one process-owned fast container kept alive until exit via `#[ctor::dtor]`.
+/// one process-owned fast container kept alive until the owner watcher removes it on exit.
 pub async fn shared_fast_postgres_url() -> String {
 	if let Ok(url) = std::env::var(crate::ENV_POSTGRES_URL)
 		&& !url.trim().is_empty()
@@ -207,13 +210,10 @@ pub async fn shared_fast_postgres_url() -> String {
 			let (postgres, pool, _port, url) =
 				start_in(pki_dir, false, PostgresDurability::Fast).await;
 			pool.close().await;
-			crate::register_owned_container(postgres.container_id());
-			// Ownership transfers to `#[ctor::dtor]` so serialized tests never churn the container.
-			std::mem::forget(postgres);
-			Arc::new(url)
+			(postgres, url)
 		})
 		.await
-		.as_ref()
+		.1
 		.clone()
 }
 

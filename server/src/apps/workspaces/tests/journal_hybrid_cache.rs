@@ -6,14 +6,10 @@ use aidash_server_test_support::fixtures as common;
 
 use aidash_domain::{RunPhase, nodes::NodeAddress};
 use aidash_server::{cache::JournalCache, federation::Federation, harness::Harness};
+use aidash_test_infra::redis::start_redis;
 use reinhardt::Injectable;
 use reinhardt::test::fixtures::server::TestServerGuard;
 use reinhardt::test::stub::StubRouter;
-use reinhardt::test::testcontainers::{
-	ContainerAsync, GenericImage,
-	core::{IntoContainerPort, WaitFor},
-	runners::AsyncRunner,
-};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -60,20 +56,6 @@ fn worker_topology() -> Value {
 		"exit_points": ["worker"],
 		"why_entry_exit": "Single worker"
 	})
-}
-
-async fn start_redis() -> (ContainerAsync<GenericImage>, String) {
-	let container = GenericImage::new("redis", "8.0.0")
-		.with_exposed_port(6379.tcp())
-		.with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
-		.start()
-		.await
-		.expect("start local redis:8.0.0 container");
-	let port = container
-		.get_host_port_ipv4(6379)
-		.await
-		.expect("redis host port");
-	(container, format!("redis://127.0.0.1:{port}"))
 }
 
 #[rstest::rstest]
