@@ -298,8 +298,9 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		assert_eq!(replayed_update.update_deadline, first + 86400);
 		assert!(!replayed_update.replace);
 
-		// Reaching the original deadline via Tick drains the Pod and queues StopPod;
-		// without confirmed termination it remains Draining and cannot be replaced.
+		// Reaching the original deadline via Tick drains the Pod and saves its volume;
+		// StopPod follows the final copy (ADR 0278). Without confirmed termination it
+		// remains Draining and cannot be replaced.
 		// The Runner has renewed the Pod's lease until then.
 		let deadline_at = DateTime::<Utc>::from_timestamp(first + 86400, 0).unwrap();
 		let mut renewed = replayed;
@@ -313,9 +314,30 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 			.unwrap()
 			.unwrap();
 		assert_eq!(tick_applied.rows.pod.as_ref().unwrap().state, "draining");
-		assert!(tick_applied.step.commands.contains(&Command::StopPod {
+		assert_eq!(tick_applied.step.slot.layer.state, LayerState::Saving);
+		let stop = Command::StopPod {
 			pod_generation: NonZeroU64::new(2).unwrap(),
-		}));
+		};
+		assert!(!tick_applied.step.commands.contains(&stop));
+		let checkpoint = tick_applied
+			.step
+			.commands
+			.iter()
+			.find_map(|command| match command {
+				Command::TakeSnapshot { checkpoint, .. } => Some(*checkpoint),
+				_ => None,
+			})
+			.expect("the due Pod is saved first");
+		let copied = save_copy(
+			&store,
+			&mut tx,
+			resumed.layer_id,
+			checkpoint,
+			&[("work/notes.txt", b"kept")],
+			deadline_at,
+		)
+		.await;
+		assert!(copied.commands.contains(&stop), "{:?}", copied.commands);
 		let place_while_draining = lifecycle::apply(
 			&mut tx,
 			resumed.layer_id,
@@ -1362,6 +1384,51 @@ fn tar(files: &[(&str, &[u8])]) -> Vec<u8> {
 	out
 }
 
+/// Report `files` as the saved copy of the volume of `layer` for `checkpoint`.
+async fn save_copy(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	layer: Uuid,
+	checkpoint: aidash_domain::scratch::lifecycle::CheckpointKey,
+	files: &[(&str, &[u8])],
+	now: DateTime<Utc>,
+) -> aidash_domain::scratch::lifecycle::Step {
+	let rows = lifecycle::load(tx, layer).await.unwrap().unwrap();
+	let task_generation = std::num::NonZeroU64::new(rows.layer.task_generation as u64).unwrap();
+	let copy = store
+		.capabilities
+		.blob_store()
+		.await
+		.unwrap()
+		.put_stream(
+			&rows.layer.tenant,
+			Box::pin(std::io::Cursor::new(tar(files))),
+		)
+		.await
+		.unwrap();
+	let capture = lifecycle::Capture::of(&rows.layer, task_generation);
+	let uploaded = Event::Observed(Observation {
+		pod_id: None,
+		task_layer_id: Some(layer),
+		pod_generation: None,
+		task_generation: Some(task_generation),
+		observed_at: now,
+		kind: ObservationKind::SnapshotUploaded {
+			checkpoint,
+			digest: copy.digest.to_string(),
+			bytes: copy.size,
+		},
+	});
+	let mut applied = lifecycle::apply(tx, layer, &uploaded, now)
+		.await
+		.unwrap()
+		.unwrap();
+	lifecycle::record_capture(tx, &mut applied.rows, checkpoint, &capture, copy.size)
+		.await
+		.unwrap();
+	applied.step
+}
+
 /// Stow `layer` as the outbox and the Runner would under ADR 0278: `Wait`
 /// holds the live Pod in `Draining` while the final copy of its upper (`files`)
 /// is saved in the blob store, then the Pod stops and its ephemeral volume goes.
@@ -1402,34 +1469,7 @@ async fn stow(
 	let checkpoint = checkpoint.unwrap_or(aidash_domain::scratch::lifecycle::CheckpointKey::Final(
 		task_generation,
 	));
-	let copy = store
-		.capabilities
-		.blob_store()
-		.await
-		.unwrap()
-		.put_stream(
-			&rows.layer.tenant,
-			Box::pin(std::io::Cursor::new(tar(files))),
-		)
-		.await
-		.unwrap();
-	let capture = lifecycle::Capture::of(&rows.layer, task_generation);
-	let uploaded = observe(
-		Some(task_generation),
-		ObservationKind::SnapshotUploaded {
-			checkpoint,
-			digest: copy.digest.to_string(),
-			bytes: copy.size,
-		},
-	);
-	let mut applied = lifecycle::apply(tx, layer, &uploaded, now)
-		.await
-		.unwrap()
-		.unwrap();
-	lifecycle::record_capture(tx, &mut applied.rows, checkpoint, &capture, copy.size)
-		.await
-		.unwrap();
-	let mut step = applied.step;
+	let mut step = save_copy(store, tx, layer, checkpoint, files, now).await;
 	if step.slot.pod.as_ref().is_some_and(|p| p.state.live()) {
 		let gone = Event::Observed(Observation {
 			pod_id: Some(pod.id),

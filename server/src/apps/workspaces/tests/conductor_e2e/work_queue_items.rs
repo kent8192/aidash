@@ -240,22 +240,22 @@ pub(super) fn install_router(scenario: &Scenario, plan: SharedPlan) {
 		}
 		if tools.iter().any(|name| name == "goal_propose") {
 			plan.conductor_calls += 1;
-			let notices = unquoted(&messages_text);
-			let request = notices
-				.split("Aidash notice [topology_requested]")
-				.skip(1)
-				.filter(|notice| notice.contains("Revise the queue rationale"))
-				.find_map(|notice| {
-					let (_, message) = notice.split_once(r#""message":""#)?;
-					message.get(..36)?.parse::<Uuid>().ok()
-				});
+			let request = plan
+				.requested_revision
+				.is_some()
+				.then(|| {
+					conductor_requests::notices(&messages_text)
+						.into_iter()
+						.next()
+				})
+				.flatten();
 			plan.conductor_prompts.push(messages_text);
-			if let Some(id) = request
+			if let Some(request) = request
 				&& let Some(document) = plan.requested_revision.take()
 			{
 				return Some(call(
 					"topology_apply",
-					json!({"document":document,"revision":1,"request":id}),
+					json!({"document":document,"revision":1,"resolves":[request.id]}),
 				));
 			}
 			return plan.conductor.pop_front();
@@ -1502,6 +1502,9 @@ async fn current_auth_checks_gate_card_and_replay_after_revision(
 		Start::Design,
 	)
 	.await;
+	// The revision answers the Collector's request, which wakes it (ADR 0240). Under the
+	// older contract it would sleep until its one-hour ceiling.
+	scenario.runtime.store.set_conductor_requests(true);
 	let doc_v1 = ocr_topology();
 	let mut doc_v2 = ocr_topology();
 	doc_v2["load_balancing"][0]["why"] = json!("Revised reason after wave 1 settled.");
@@ -1519,6 +1522,7 @@ async fn current_auth_checks_gate_card_and_replay_after_revision(
 		call("work_handoff", json!({"instruction": "Submit auth-1."})),
 		// An answer while the team still works does not complete the Card (ADR 0195), so
 		// the Conductor may have to give it again.
+		say("Auth check complete."),
 		say("Auth check complete."),
 		say("Auth check complete."),
 	]);
@@ -4491,24 +4495,22 @@ async fn joined_aidash_queue_seat_isolates_same_text_authors_and_enforces_read_r
 
 	// Assert two distinct durable Run Inputs (with distinct producer_run_id = left/right)
 	// and zero same-pass duplicates for join_run.
+	// `authorization_run_inputs` also holds what the creator of the join Run had read
+	// and written, so the author who passed last has one more message there.
 	let inputs_by_producer = |producer: Uuid| {
 		Query::select()
-			.column((Alias::new("p"), Alias::new("resource_id")))
-			.from_as(Alias::new("authorization_run_inputs"), Alias::new("i"))
+			.column((Alias::new("i"), Alias::new("message_id")))
+			.from_as(Alias::new("run_inputs"), Alias::new("i"))
 			.join(
 				JoinType::InnerJoin,
 				TableRef::table_alias(Alias::new("authorization_publications"), Alias::new("p")),
 				Expr::col((Alias::new("p"), Alias::new("resource_id")))
-					.equals((Alias::new("i"), Alias::new("resource_id")))
-					.and(
-						Expr::col((Alias::new("p"), Alias::new("resource_kind")))
-							.equals((Alias::new("i"), Alias::new("resource_kind"))),
-					),
+					.equals((Alias::new("i"), Alias::new("message_id")))
+					.and(Expr::col((Alias::new("p"), Alias::new("resource_kind"))).eq("message")),
 			)
 			.and_where(
 				Expr::col((Alias::new("i"), Alias::new("run_id"))).eq(Expr::value(join_run.id)),
 			)
-			.and_where(Expr::col((Alias::new("i"), Alias::new("resource_kind"))).eq("message"))
 			.and_where(
 				Expr::col((Alias::new("p"), Alias::new("producer_run_id")))
 					.eq(Expr::value(producer)),

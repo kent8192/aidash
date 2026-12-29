@@ -3219,14 +3219,50 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			.await;
 			assert_eq!(status, 200, "{result}");
 			let grant = note["question"]["grant"].as_str().unwrap();
-			let (status, result) = common::post(
+			// The review reaches the asking Participant like every question of the Node.
+			// Another person cannot answer in its place.
+			let (status, refused) = common::post(
 				&aa,
 				&scenario.token,
 				&format!("/api/tasks/{child}/remote-grants/{grant}/human-requests/answer"),
 				json!({"id":intervention,"response":{"answer":"Continue"}}),
 			)
 			.await;
-			assert_eq!(status, 200, "{result}");
+			assert_eq!(status, 403, "{refused}");
+			let mut token = note["question"].clone();
+			token["request"] = json!(intervention);
+			let asked = test_root(async |outside| {
+				a.store.run_inputs(outside, &TEST_FIXTURE, asker_id).await
+			})
+			.await
+			.unwrap()
+			.into_iter()
+			.filter_map(|input| conductor_requests::quoted_fields(&input.content, "node_question"))
+			.any(|note| note["question"] == token);
+			assert!(asked, "the review is in the asking Participant's inbox");
+			scenario.responses.lock().unwrap().push_back(call(
+				"work_return",
+				json!({"content":"Continue","question":token}),
+			));
+			let mut continued = false;
+			for _ in 0..20 {
+				let journal: Value = sqlx::query_scalar(
+					"SELECT human_requests FROM authorization_remote_execution WHERE task_id=$1",
+				)
+				.bind(child)
+				.fetch_one(a.store.pool.fixture_driver())
+				.await
+				.unwrap();
+				continued = journal.as_array().unwrap().iter().any(|record| {
+					record["request"]["id"] == json!(intervention)
+						&& record["request"]["response"]["answer"] == "Continue"
+				});
+				if continued {
+					break;
+				}
+				assert!(asker.worker_once().await.unwrap());
+			}
+			assert!(continued, "the asking Participant answered the review");
 			if expire_grant {
 				// The admission is already active. Home can accept the answer,
 				// but cannot describe the grant once that answer ends the Task.

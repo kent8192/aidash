@@ -225,9 +225,9 @@ async fn open(fixture: &common::ApplicationFixture, script: Script) -> (Scenario
 
 /// A Conductor Request notice as the Conductor reads it.
 #[derive(Clone, Debug)]
-struct Notice {
+pub(super) struct Notice {
 	kind: ConductorRequestKind,
-	id: String,
+	pub(super) id: String,
 	from: String,
 	proposal: Option<String>,
 }
@@ -247,7 +247,7 @@ pub(super) fn unquoted(text: &str) -> String {
 }
 
 /// Every Conductor Request notice in `text`, in the order they arrived.
-fn notices(text: &str) -> Vec<Notice> {
+pub(super) fn notices(text: &str) -> Vec<Notice> {
 	let mut ids = BTreeSet::new();
 	unquoted(text)
 		.split("Aidash notice [conductor_request_opened]")

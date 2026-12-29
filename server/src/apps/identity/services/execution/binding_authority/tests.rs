@@ -348,9 +348,7 @@ fn definition_locks(statements: &[String]) -> usize {
 fn late_locks(statements: &[String]) -> usize {
 	statements
 		.iter()
-		.filter(|statement| {
-			statement.contains("SELECT current_setting('lock_timeout') AS \"value\"")
-		})
+		.filter(|statement| statement.contains("SELECT current_setting('lock_timeout') AS"))
 		.count()
 }
 
