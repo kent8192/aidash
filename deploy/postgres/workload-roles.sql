@@ -37,15 +37,15 @@ BEGIN
   ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner REVOKE USAGE, SELECT ON SEQUENCES FROM aidash_server;
   GRANT aidash_dml TO aidash_worker, aidash_server;
   ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner GRANT USAGE, SELECT ON SEQUENCES TO aidash_dml;
-  -- Remove retained table-wide privileges before any new placement column
-  -- can be added. A later migration failure must leave the boundary closed.
+  -- Remove retained table-wide privileges on global non-RLS tables. A later
+  -- migration failure must leave the boundary closed.
   FOR r IN
     SELECT format('REVOKE ALL ON TABLE %s FROM %s', c.oid::regclass,
                   CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END)
     FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
     WHERE c.relnamespace = 'public'::regnamespace
       AND a.grantee IN (0, 'aidash_dml'::regrole, 'aidash_worker'::regrole, 'aidash_preview'::regrole, 'aidash_egress'::regrole, 'aidash_runner'::regrole, 'aidash_memory_recovery'::regrole)
-      AND c.relname IN ('tenants', 'node_names', 'cell_directory_cells', 'cell_node_copies', 'cell_home_revisions', 'deployment_administrator_tokens')
+      AND c.relname IN ('identities', 'oidc_exchanges', 'credential_store_keys')
     GROUP BY c.oid, a.grantee
   LOOP EXECUTE r; END LOOP;
   EXECUTE format('ALTER DATABASE %I OWNER TO aidash_owner', current_database());
