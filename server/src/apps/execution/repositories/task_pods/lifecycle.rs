@@ -1174,6 +1174,7 @@ async fn queue(
 		.checkpoint_id(None)
 		.claim_token(None)
 		.claim_expires_at(None)
+		.refusal(None)
 		.finish();
 	TaskLayerCommand::objects()
 		.insert_with_executor(&mut *tx, &row)
@@ -1328,6 +1329,7 @@ async fn queue_materialize(
 		.checkpoint_id(Some(checkpoint))
 		.claim_token(None)
 		.claim_expires_at(None)
+		.refusal(None)
 		.finish();
 	TaskLayerCommand::objects()
 		.insert_with_executor(&mut *tx, &row)
