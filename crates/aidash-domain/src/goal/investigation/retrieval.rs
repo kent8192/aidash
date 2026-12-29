@@ -3,8 +3,11 @@ use crate::{context::ContextEvent, provider::ToolCall};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+type RetrievalKey = (String, String, i64, String, u64);
+type ByteRange = (u64, u64);
+
 #[derive(Default)]
-pub struct Retrieval(BTreeMap<(String, String, i64, String, u64), Vec<(u64, u64)>>);
+pub struct Retrieval(BTreeMap<RetrievalKey, Vec<ByteRange>>);
 
 impl Retrieval {
 	/// Callers partition by the current Participant Run/attempt and resolve

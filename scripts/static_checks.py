@@ -12,6 +12,7 @@ import argparse
 import ast
 import collections
 import fnmatch
+import functools
 import hashlib
 import json
 import pathlib
@@ -113,6 +114,38 @@ def check_migrations(root):
     errors += check_tenant_references(root)
     errors += check_migration_sql_comments(root)
     errors += check_migration_sources_are_literal(root)
+    errors += check_migration_retired_extensions(root)
+    return errors
+
+
+RETIRED_POSTGRES_EXTENSION_TOKEN = re.compile(
+    r"\b(?:pg_jsonschema|jsonschema_is_valid|jsonb_matches_schema|json_matches_schema|jsonschema_validation_errors|pgroonga(?:_\w+)?)\b",
+    re.IGNORECASE,
+)
+
+
+def check_migration_retired_extensions(root):
+    """Reject retired custom PostgreSQL extensions in migrations and SQL assets (ADR 0277)."""
+    errors = []
+    migrations = root / "server" / "migrations"
+    for path in sorted(migrations.glob("*/*.rs")):
+        code = _scan_rust_lex(path.read_text())[1]
+        for number, line in enumerate(code.splitlines(), 1):
+            match = RETIRED_POSTGRES_EXTENSION_TOKEN.search(line)
+            if match:
+                errors.append(
+                    f"{path.relative_to(root)}:{number}: retired PostgreSQL extension token "
+                    f"`{match.group(0)}` is forbidden on Cloud SQL PostgreSQL 17 (ADR 0277)"
+                )
+    for path in sorted(migrations.glob("*/sql/**/*.sql")):
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            stripped = line.split("--", 1)[0]
+            match = RETIRED_POSTGRES_EXTENSION_TOKEN.search(stripped)
+            if match:
+                errors.append(
+                    f"{path.relative_to(root)}:{number}: retired PostgreSQL extension token "
+                    f"`{match.group(0)}` is forbidden on Cloud SQL PostgreSQL 17 (ADR 0277)"
+                )
     return errors
 
 
@@ -1024,6 +1057,24 @@ def check_runner_docker_manifests(root):
     return errors
 
 
+SERVER_DOCKERFILES = ("Dockerfile", "enterprise/Dockerfile")
+
+
+def check_server_image_apps(root):
+    """Every image that starts the server carries the built-in apps, without which it creates no Tenant."""
+    errors = []
+    for name in SERVER_DOCKERFILES:
+        servers = [
+            stage for stage in _docker_stages((root / name).read_text()) if ("ENTRYPOINT", '["aidash"]') in stage
+        ]
+        if not servers:
+            errors.append(f"{name}: no stage starts `aidash`; update SERVER_DOCKERFILES")
+        for stage in servers:
+            if ("COPY", "apps /app/apps") not in stage:
+                errors.append(f"{name}: `{' '.join(stage[0])}` starts the server and must `COPY apps /app/apps`")
+    return errors
+
+
 # The admission probe has one of two names, by the age of the selected sandbox source.
 PROBE_SOURCE = "runner/[ap]*robe.py"
 PROBE_NAMES = {"probe.py", "admission_probe.py"}
@@ -1435,7 +1486,7 @@ PROTOCOLS = {
     "identity/services/identity.rs": {"lock_on_copy": {"begin_in_cell", "in_other_cell"}},
     "marketplace/services/management.rs": {"record_denial": {"begin_audit"}},
     "identity/services/node_purge/copy.rs": {"check": {"serializable_in_cell", "begin_in_cell", "in_other_cell"}},
-    "identity/services/node_purge/copy/shared.rs": {"subscribe": {"begin_in_cell"}, "refresh": {"serializable_in_cell"}},
+    "identity/services/node_purge/copy/shared.rs": {"subscribe": {"begin_in_cell"}, "refresh_in": {"serializable_in_cell"}, "refresh_under_claim": {"serializable_in_cell"}},
     "execution/repositories/egress/attachment.rs": {"authorize": {"begin_in_cell"}},
 }
 NON_CODE = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|r(#+)"[\s\S]*?"\1|"(?:[^"\\]|\\.)*"|\'[{}]\'')
@@ -1874,101 +1925,54 @@ RUST_FN_HEADER = re.compile(
 )
 
 
+RUST_NOT_NEWLINE = re.compile(r"[^\n]")
+# The start of whatever the lexer blanks. A quote that starts no literal is a lifetime.
+RUST_LEX_TOKEN = re.compile(
+    r"""
+    (?P<line>//[^\n]*)
+    | (?P<block>/\*)
+    | b?r(?P<hashes>\#*)"
+    | (?P<string>"(?:[^"\\]|\\.|\\\Z)*(?:"|\Z))
+    | (?P<char>'(?:\\(?:[^'\n\\]|\\.|\\\Z)*'|[^\n\\]'))
+    """,
+    re.X | re.S,
+)
+RUST_BLOCK_COMMENT_EDGE = re.compile(r"/\*|\*/")
+
+
 def _blank_preserving_newlines(chunk):
-    return "".join("\n" if ch == "\n" else " " for ch in chunk)
+    return RUST_NOT_NEWLINE.sub(" ", chunk)
+
+
+def _block_comment_end(source, start):
+    """End of the block comment, which may nest, that opens at `start`."""
+    depth = 0
+    for edge in RUST_BLOCK_COMMENT_EDGE.finditer(source, start):
+        depth += 1 if edge.group() == "/*" else -1
+        if depth == 0:
+            return edge.end()
+    return len(source)
 
 
 def _scan_rust_lex(source):
     """Return equal-length (with_strings, without_strings) with comments stripped."""
     with_strings = []
     without_strings = []
-    i = 0
-    n = len(source)
-    while i < n:
-        ch = source[i]
-        if ch == "/" and i + 1 < n and source[i + 1] == "/":
-            j = i + 2
-            while j < n and source[j] != "\n":
-                j += 1
-            blank = _blank_preserving_newlines(source[i:j])
-            with_strings.append(blank)
-            without_strings.append(blank)
-            i = j
-            continue
-        if ch == "/" and i + 1 < n and source[i + 1] == "*":
-            depth = 1
-            j = i + 2
-            while j < n and depth > 0:
-                if source[j : j + 2] == "/*":
-                    depth += 1
-                    j += 2
-                elif source[j : j + 2] == "*/":
-                    depth -= 1
-                    j += 2
-                else:
-                    j += 1
-            blank = _blank_preserving_newlines(source[i:j])
-            with_strings.append(blank)
-            without_strings.append(blank)
-            i = j
-            continue
-        # Raw strings r#"..."# / br#"..."#
-        raw_match = None
-        if ch == "r" or (ch == "b" and i + 1 < n and source[i + 1] == "r"):
-            k = i + (2 if ch == "b" else 1)
-            hashes = 0
-            while k < n and source[k] == "#":
-                hashes += 1
-                k += 1
-            if k < n and source[k] == '"':
-                closing = '"' + ("#" * hashes)
-                end = source.find(closing, k + 1)
-                j = n if end == -1 else end + len(closing)
-                raw_match = source[i:j]
-                with_strings.append(raw_match)
-                without_strings.append(_blank_preserving_newlines(raw_match))
-                i = j
-                continue
-        if ch == '"':
-            j = i + 1
-            while j < n:
-                if source[j] == "\\" and j + 1 < n:
-                    j += 2
-                elif source[j] == '"':
-                    j += 1
-                    break
-                else:
-                    j += 1
-            lit = source[i:j]
-            with_strings.append(lit)
-            without_strings.append(_blank_preserving_newlines(lit))
-            i = j
-            continue
-        if ch == "'":
-            # Distinguish char literals ('a', '\n', '\x7f', '\'') from lifetimes ('a).
-            if i + 1 < n and source[i + 1] == "\\":
-                j = i + 2
-                while j < n and source[j] != "'" and source[j] != "\n":
-                    if source[j] == "\\" and j + 1 < n:
-                        j += 2
-                    else:
-                        j += 1
-                if j < n and source[j] == "'":
-                    j += 1
-                    lit = source[i:j]
-                    with_strings.append(lit)
-                    without_strings.append(_blank_preserving_newlines(lit))
-                    i = j
-                    continue
-            elif i + 2 < n and source[i + 2] == "'" and source[i + 1] != "\n":
-                lit = source[i : i + 3]
-                with_strings.append(lit)
-                without_strings.append(_blank_preserving_newlines(lit))
-                i += 3
-                continue
-        with_strings.append(ch)
-        without_strings.append(ch)
-        i += 1
+    at = 0
+    while token := RUST_LEX_TOKEN.search(source, at):
+        start, end = token.span()
+        if token["block"]:
+            end = _block_comment_end(source, start)
+        elif token["hashes"] is not None:
+            closing = source.find('"' + token["hashes"], end)
+            end = len(source) if closing == -1 else closing + 1 + len(token["hashes"])
+        code, literal = source[at:start], source[start:end]
+        blank = _blank_preserving_newlines(literal)
+        with_strings += code, blank if token["line"] or token["block"] else literal
+        without_strings += code, blank
+        at = end
+    with_strings.append(source[at:])
+    without_strings.append(source[at:])
     return "".join(with_strings), "".join(without_strings)
 
 
@@ -2298,6 +2302,9 @@ def _deferred_task_arg_spans(body, call_pattern):
         open_paren = call.end() - 1
         close_paren = _matching_paren(body, open_paren)
         for arg_start, arg_end in _split_top_level_args(body, open_paren, close_paren):
+            if body[arg_start:arg_end].lstrip().startswith("{"):
+                # The block runs before the spawn. Only the future it ends with is handed over.
+                arg_start, arg_end = _last_expression(body, body.index("{", arg_start) + 1)
             s = arg_start
             while s < arg_end and body[s].isspace():
                 s += 1
@@ -2762,15 +2769,23 @@ RUN_INPUT_TABLES = (
     "authorization_run_outputs",
     "authorization_run_inputs",
     "authorization_publications",
+    "drive_run_reads",
 )
 RUN_INPUT_MODELS = {
     "AuthorizationRunRead": "authorization_run_reads",
     "AuthorizationRunOutput": "authorization_run_outputs",
     "AuthorizationRunInput": "authorization_run_inputs",
     "AuthorizationPublication": "authorization_publications",
+    "DriveRunReadsRow": "drive_run_reads",
 }
 RUN_INPUTS_WRITER = "server/src/apps/identity/services/run_inputs.rs"
 READ_DEPENDENCIES = "server/src/apps/identity/models/read_dependencies.rs"
+DRIVE_READS_WRITER = "server/src/apps/drives/repository.rs"
+# Files that write one of these tables next to the Run Inputs it needs.
+RUN_INPUT_TABLE_WRITERS = {
+    READ_DEPENDENCIES: {"authorization_run_reads"},
+    DRIVE_READS_WRITER: {"drive_run_reads"},
+}
 PROTECTED_TABLES = (*RUN_INPUT_TABLES, "messages")
 PROTECTED_MODELS = {**RUN_INPUT_MODELS, "Message": "messages", "MessageRecord": "messages"}
 RAW_INSERT = re.compile(
@@ -2839,18 +2854,17 @@ def protected_inserts(cleaned):
 
 
 def check_run_input_writes(root):
-    """Only run_inputs.rs writes publications, run inputs, and run outputs; read_dependencies.rs writes reads only (ADR 0221)."""
+    """Only run_inputs.rs writes publications, run inputs, and run outputs; read_dependencies.rs writes reads only, and drives/repository.rs Drive reads only (ADR 0221)."""
     errors = []
     for rel, path in rust_files_under(root, "server/src"):
         if rel == RUN_INPUTS_WRITER or is_test_rs(rel):
             continue
-        allowed_tables = {"authorization_run_reads"} if rel == READ_DEPENDENCIES else set()
+        allowed_tables = RUN_INPUT_TABLE_WRITERS.get(rel, set())
         cleaned = strip_cfg_test_items(strip_rust_comments(path.read_text()))
         for line, table in protected_inserts(cleaned):
             if table in RUN_INPUT_TABLES and table not in allowed_tables:
-                errors.append(
-                    f"{rel}:{line}: do not insert into {table} outside {RUN_INPUTS_WRITER} (ADR 0221)"
-                )
+                writer = DRIVE_READS_WRITER if table == "drive_run_reads" else RUN_INPUTS_WRITER
+                errors.append(f"{rel}:{line}: do not insert into {table} outside {writer} (ADR 0221)")
     return errors
 
 
@@ -3004,6 +3018,7 @@ OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
     "server/src/database.rs": 1,
 }
 OUTSIDE_TX_RUN_ROOT_SITES = {
+    ("server/src/apps/execution/views/acp_control.rs", "run_outside"): 1,
     ("server/src/apps/tenant_apps/pod_runtime.rs", "run"): 1,
     ("server/src/apps/collections/app_api_script/model.rs", "generate_with_model"): 1,
     ("server/src/apps/execution/repositories/scope_egress.rs", "admit_app_api"): 1,
@@ -3585,6 +3600,7 @@ OUTSIDE_TX_HINT_TOKENS = (
 OUTSIDE_TX_WITH_ROOT = re.compile(r"(?:\br#)?\bwith_root\b")
 OUTSIDE_TX_RUN_ROOT = re.compile(r"(?:\br#)?\brun_root\b")
 OUTSIDE_TX_TEST_ROOT = re.compile(r"(?:\br#)?\btest_root\b")
+OUTSIDE_TX_TEST_ROOT_CALL = re.compile(r"\btest_root(?=\s*\()")
 OUTSIDE_TX_PUB_USE = re.compile(r"\bpub(?:\s*\([^)]*\))?\s+use\s+([^;]+);")
 OUTSIDE_TX_REEXPORT_TOKEN = re.compile(r"\b(?:OutsideTx|outside_tx)\b")
 OUTSIDE_TX_RUN_ROOT_REEXPORT_TOKEN = re.compile(r"\b(?:run_root|provider_io)\b")
@@ -3606,39 +3622,28 @@ def _outside_tx_scan_roots(root):
     return tuple(dict.fromkeys(roots))
 
 
+RUST_BRACE = re.compile(r"[{}]")
+RUST_HEADER_EDGE = re.compile(r"[(){;]")
+
+
 def _function_spans(text):
     """Return [(name, start, end)] for every Rust fn item body in lex-cleaned text."""
+    ends, opened = {}, []
+    for brace in RUST_BRACE.finditer(text):
+        if brace.group() == "{":
+            opened.append(brace.start())
+        elif opened:
+            ends[opened.pop()] = brace.end()
     spans = []
-    n = len(text)
-    for match in RUST_FN_HEADER.finditer(text):
+    for header in RUST_FN_HEADER.finditer(text):
         paren = 0
-        brace = None
-        i = match.end()
-        while i < n:
-            ch = text[i]
-            if ch == "(":
-                paren += 1
-            elif ch == ")":
-                paren -= 1
-            elif ch == "{" and paren <= 0:
-                brace = i
+        for edge in RUST_HEADER_EDGE.finditer(text, header.end()):
+            if edge.group() in "()":
+                paren += 1 if edge.group() == "(" else -1
+            elif paren <= 0:
+                if edge.start() in ends:
+                    spans.append((header.group(1), edge.start(), ends[edge.start()]))
                 break
-            elif ch == ";" and paren <= 0:
-                break
-            i += 1
-        if brace is None:
-            continue
-        depth = 0
-        j = brace
-        while j < n:
-            if text[j] == "{":
-                depth += 1
-            elif text[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    spans.append((match.group(1), brace, j + 1))
-                    break
-            j += 1
     return spans
 
 
@@ -3656,38 +3661,262 @@ OUTSIDE_TX_OTHER_TASK = re.compile(
 )
 
 
+# A `TaskGroup` gives its children an owner and takes the caller's token first. The future of
+# any other `spawn` comes first, and its task has no owner.
+OUTSIDE_TX_BARE_SPAWN = re.compile(r"\bspawn(?:_local|_on)?\s*\(")
+OUTSIDE_TX_ROOT_ENTRY = re.compile(r"\b(?:run_root|with_root)\s*\(")
+OUTSIDE_TX_OWNER_CALL = re.compile(r"\b(?:run_owner|with_owner)\s*\(")
+
+
 def _paren_end(text, start):
     depth = 0
-    for match in re.finditer(r"[()]", text[start:]):
+    for match in RUST_PAREN.finditer(text, start):
         depth += 1 if match.group() == "(" else -1
         if depth == 0:
-            return start + match.end()
+            return match.end()
     return len(text)
 
 
-def _nested_test_roots(clean):
-    """Offsets of `test_root` calls on a task that already holds a token."""
-    calls = [m for m in OUTSIDE_TX_TEST_ROOT.finditer(clean) if clean[m.end() :].lstrip()[:1] == "("]
+def _borrows_token(clean, start):
+    """Whether the function whose body starts at `start` takes the token of its caller."""
+    header = max(clean.rfind("}", 0, start), clean.rfind(";", 0, start), clean.rfind("{", 0, start))
+    # `impl AsyncFnOnce(&mut OutsideTx)` lends to the closure, not to this body.
+    parameters = re.sub(r"\bFn\w*\s*\([^)]*\)|\bAsyncFn\w*\s*\([^)]*\)", "", clean[header + 1 : start])
+    return OUTSIDE_TX_LENT.search(parameters) is not None
+
+
+# Fixtures of another crate. Their roots open on the task of the test that calls them.
+OUTSIDE_TX_FIXTURE_ROOTS = ("crates/aidash-server-test-support/src",)
+OUTSIDE_TX_ENTRIES = frozenset({"test_root", "run_root"})
+OUTSIDE_TX_ENTRY_CALL = re.compile(r"\b(?:test_root|run_root)\s*\(")
+OUTSIDE_TX_LENDING_CLOSURE = re.compile(r"\|\s*(?:mut\s+)?_?outside\w*\s*(?::[^|]*)?\|")
+RUST_PAREN = re.compile(r"[()]")
+RUST_TEST_ATTRIBUTE = re.compile(r"#\[(?:cfg\s*\(\s*test|(?:\w+::)*test)\b")
+RUST_FN_NAME = re.compile(r"\bfn\s+(\w+)")
+RUST_CALL = re.compile(r"\b(?<!fn )([a-z_]\w*)\s*(?:::\s*<[^;{}()]*>\s*)?\(")
+RUST_CALL_QUALIFIER = re.compile(r"(?:(\.)|\b(\w+)\s*::)\s*$")
+
+
+def _helper_roots(sources, lex):
+    """`{path: {(offset, paren, name)}}`: calls in test code of helpers that enter a root on their
+    caller's task, however many helpers lie between.
+
+    The name decides: the only function of that name in the module that the call names, or else
+    in the tree. A helper that takes the caller's token, or enters the root on a task of its
+    own, is none.
+    """
+    defined = {rel: collections.Counter(RUST_FN_NAME.findall(raw)) for rel, raw in sources.items()}
+    homes, modules = collections.defaultdict(list), collections.defaultdict(list)
+    for rel, names in defined.items():
+        for name in names:
+            homes[name].append(rel)
+            modules[pathlib.PurePosixPath(rel).stem, name].append(rel)
+
+    functions = {}
+    for rel, raw in sources.items():
+        if is_test_rs(rel) or rel.startswith(OUTSIDE_TX_FIXTURE_ROOTS):
+            items = [(0, len(raw))]
+        elif RUST_TEST_ATTRIBUTE.search(raw):
+            items = list(_iter_test_item_spans(lex(rel)[1]))
+        else:
+            continue
+        functions[rel] = [
+            (start, end, name)
+            for name, start, end in _function_spans(lex(rel)[1])
+            if any(first <= start < last for first, last in items)
+        ]
+    candidates = OUTSIDE_TX_ENTRIES.union(name for spans in functions.values() for _, _, name in spans)
+    calls = {
+        rel: [(m.start(), m.end() - 1, m[1]) for m in RUST_CALL.finditer(lex(rel)[1]) if m[1] in candidates]
+        for rel in functions
+    }
+    entering, found = {}, collections.defaultdict(set)
+
+    @functools.cache
+    def elsewhere(rel):
+        return list(_deferred_task_arg_spans(lex(rel)[1], OUTSIDE_TX_OTHER_TASK))
+
+    def is_helper(clean, offset, name):
+        qualifier = RUST_CALL_QUALIFIER.search(clean, max(0, offset - 80), offset)
+        method, module = qualifier.groups() if qualifier else (None, None)
+        files = modules.get((module, name)) or homes[name]
+        # A method is called on a value, and a function is not.
+        return (
+            len(files) == 1
+            and defined[files[0]][name] == 1
+            and entering.get((files[0], name)) == bool(method)
+        )
+
+    fresh = OUTSIDE_TX_ENTRIES
+    while fresh:
+        names, fresh = fresh, set()
+        for rel, named in calls.items():
+            clean = lex(rel)[1]
+            for offset, paren, name in named:
+                if name not in names:
+                    continue
+                around = [span for span in functions[rel] if span[0] < offset < span[1]]
+                if not around:
+                    continue
+                if name not in OUTSIDE_TX_ENTRIES:
+                    if not is_helper(clean, offset, name):
+                        continue
+                    found[rel].add((offset, paren, name))
+                start, _, owner = max(around)
+                if (
+                    (rel, owner) in entering
+                    or defined[rel][owner] != 1
+                    or _borrows_token(clean, start)
+                    or any(start < first <= offset < last for first, last in elsewhere(rel))
+                ):
+                    continue
+                signature = clean[clean.rfind("fn", 0, start) : start].partition(")")[0]
+                entering[rel, owner] = re.search(r"\bself\b", signature) is not None
+                fresh.add(owner)
+    return found
+
+
+def _unowned_roots(clean):
+    """Offsets of the roots that a spawned task enters with no owner to lend them."""
+    owned = [(m.start(), _paren_end(clean, m.end() - 1)) for m in OUTSIDE_TX_OWNER_CALL.finditer(clean)]
+    tasks = list(_deferred_task_arg_spans(clean, OUTSIDE_TX_OTHER_TASK))
+    found = []
+    for call in OUTSIDE_TX_BARE_SPAWN.finditer(clean):
+        paren = call.end() - 1
+        start, end = next(_split_top_level_args(clean, paren, _paren_end(clean, paren)), (paren, paren))
+        start = end - len(clean[start:end].lstrip())
+        for root in OUTSIDE_TX_ROOT_ENTRY.finditer(clean, start, end):
+            offset = root.start()
+            lent = any(start <= first < offset < last for first, last in owned)
+            nested = any(start < first <= offset < last for first, last in tasks)
+            if not (lent or nested):
+                found.append(offset)
+    return found
+
+
+def _nested_test_roots(clean, helpers=()):
+    """`(offset, helper)` of roots entered on a task that already holds a token.
+
+    `helper` names the test helper that enters the root, and is None for a `test_root` call.
+    """
+    calls = [(m.start(), m.end(), None) for m in OUTSIDE_TX_TEST_ROOT_CALL.finditer(clean)]
+    calls += sorted(helpers)
     if not calls:
         return []
-    lent = [(m.start(), _paren_end(clean, m.end())) for m in calls]
-    for _, start, end in _function_spans(clean):
-        header = max(clean.rfind("}", 0, start), clean.rfind(";", 0, start), clean.rfind("{", 0, start))
-        signature = clean[header + 1 : start]
-        # `impl AsyncFnOnce(&mut OutsideTx)` lends to the closure, not to this body.
-        parameters = re.sub(r"\bFn\w*\s*\([^)]*\)|\bAsyncFn\w*\s*\([^)]*\)", "", signature)
-        if OUTSIDE_TX_LENT.search(parameters):
-            lent.append((start, end))
+    lent = [(m.start(), _paren_end(clean, m.end() - 1)) for m in OUTSIDE_TX_ENTRY_CALL.finditer(clean)]
+    for _, paren, _ in helpers:
+        end = _paren_end(clean, paren)
+        if OUTSIDE_TX_LENDING_CLOSURE.search(clean, paren, end):
+            lent.append((paren, end))
+    lent += [(start, end) for _, start, end in _function_spans(clean) if _borrows_token(clean, start)]
     elsewhere = list(_deferred_task_arg_spans(clean, OUTSIDE_TX_OTHER_TASK))
     return [
-        call.start()
-        for call in calls
+        (offset, name)
+        for offset, _, name in calls
         if any(
-            start < call.start() < end
-            and not any(start < s <= call.start() < e for s, e in elsewhere)
+            start < offset < end and not any(start < s <= offset < e for s, e in elsewhere)
             for start, end in lent
         )
     ]
+
+
+# A fixture call that opens a transaction on the task of its caller. SQLx's own `begin()`
+# takes no argument and is not counted. `begin_elsewhere` counts for another task.
+OUTSIDE_TX_FIXTURE_OPENER = (
+    r"\.\s*begin(?:_serializable|_read_only)?\s*\(\s*(?=[^\s)])|\bAccess\s*::\s*begin\w*\s*\("
+)
+# Helpers of the test database that return the open transaction itself.
+OUTSIDE_TX_FIXTURE_HELPERS = frozenset({"begin_in", "begin_fixture"})
+OUTSIDE_TX_BINDING = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;{}]*)?=(?!=)")
+OUTSIDE_TX_OPEN_RESULT = re.compile(r"(?<![&\w])(?:Transaction|ReadOnlyTx|Access)\b")
+OUTSIDE_TX_REFUSED = re.compile(r"\.\s*(?:err|unwrap_err|expect_err|is_err)\s*\(")
+OUTSIDE_TX_UNWRAPPED = re.compile(r"(?:\?|\.\s*(?:unwrap|expect)\s*\()")
+RUST_BRACKET_OR_END = re.compile(r"[()\[\]{};]")
+
+
+def _statement_end(text, start):
+    """Offset of the `;` that ends a statement, or of the bracket that closes its block."""
+    depth = 0
+    for match in RUST_BRACKET_OR_END.finditer(text, start):
+        if match.group() in "([{":
+            depth += 1
+        elif match.group() in ")]}":
+            if depth == 0:
+                return match.start()
+            depth -= 1
+        elif depth == 0:
+            return match.start()
+    return len(text)
+
+
+def _last_expression(text, start):
+    """`(start, end)` of the expression that ends the block around `start`."""
+    end = _statement_end(text, start)
+    while end < len(text) and text[end] == ";":
+        start = end + 1
+        end = _statement_end(text, start)
+    return start, end
+
+
+def _outer_match(pattern, value):
+    """The first match that no bracket of `value` encloses."""
+    for match in pattern.finditer(value):
+        before = value[: match.start()]
+        if all(before.count(a) <= before.count(b) for a, b in ("()", "[]", "{}")):
+            return match
+    return None
+
+
+def _test_roots_beside_transactions(clean, helpers=()):
+    """`(root, helper, binding)` where a task enters a root with its transaction open.
+
+    Reads one function at a time: a transaction bound by a pattern, kept in a struct or
+    returned by a helper of another file stays unseen.
+    """
+    roots = [(m.start(), None) for m in OUTSIDE_TX_TEST_ROOT_CALL.finditer(clean)]
+    roots += [(at, name) for at, _, name in sorted(helpers)]
+    if not roots:
+        return []
+
+    def opener(helpers):
+        named = "|".join(map(re.escape, sorted(helpers)))
+        return re.compile(rf"{OUTSIDE_TX_FIXTURE_OPENER}|(?<!fn )\b({named})\s*\(")
+
+    opens = opener(OUTSIDE_TX_FIXTURE_HELPERS)
+    helpers = set(OUTSIDE_TX_FIXTURE_HELPERS)
+    for name, start, end in _function_spans(clean):
+        _, arrow, returned = clean[clean.rfind("fn", 0, start) : start].rpartition("->")
+        if arrow and OUTSIDE_TX_OPEN_RESULT.search(returned) and opens.search(clean, start, end):
+            helpers.add(name)
+    opens = opener(helpers)
+    elsewhere = list(_deferred_task_arg_spans(clean, OUTSIDE_TX_OTHER_TASK))
+    found = []
+    for binding in OUTSIDE_TX_BINDING.finditer(clean):
+        end = _statement_end(clean, binding.end())
+        value = clean[binding.end() : end]
+        opened = _outer_match(opens, value)
+        if opened is None or _outer_match(OUTSIDE_TX_REFUSED, value):
+            continue
+        name, block = binding.group(1), _last_expression(clean, end)[1]
+        # A `Result` that nothing unwraps is the refusal that the test expects.
+        if not (
+            opened.group(1)
+            or OUTSIDE_TX_UNWRAPPED.search(value, opened.end())
+            or re.compile(rf"\b{name}\s*{OUTSIDE_TX_UNWRAPPED.pattern}").search(clean, end, block)
+        ):
+            continue
+        ended = re.compile(
+            rf"\b{name}\b(?:\s*\.\s*(?:unwrap|expect)\s*\([^()]*\))?"
+            r"\s*\.\s*(?:commit|rollback|finish|close|into_)\w*\s*\("
+            rf"|(?:[({{,]|(?<!:):)\s*{name}\s*[,)}}]"
+        ).search(clean, end, block)
+        held = ended.start() if ended else block
+        found.extend(
+            (call, helper, binding.start())
+            for call, helper in roots
+            if end < call < held and not any(end < s <= call < e for s, e in elsewhere)
+        )
+    return found
 
 
 def check_outside_tx_roots(
@@ -3719,16 +3948,34 @@ def check_outside_tx_roots(
     seen_with_root_def = 0
     seen_run_root_def = 0
 
-    for rel, path in rust_files_under(root, *_outside_tx_scan_roots(root)):
-        raw = path.read_text()
-        if "test_root" in raw:
-            _, lexed = _scan_rust_lex(raw)
-            for offset in _nested_test_roots(lexed):
+    sources = {
+        rel: path.read_text()
+        for rel, path in rust_files_under(root, *_outside_tx_scan_roots(root), *OUTSIDE_TX_FIXTURE_ROOTS)
+    }
+    lex = functools.cache(lambda rel: _scan_rust_lex(sources[rel]))
+    helper_roots = _helper_roots(sources, lex)
+    for rel, raw in sources.items():
+        helpers = helper_roots.get(rel, ())
+        if helpers or "test_root" in raw:
+            _, lexed = lex(rel)
+            for offset, helper in _nested_test_roots(lexed, helpers):
                 line = lexed.count("\n", 0, offset) + 1
-                errors.append(
-                    f"{rel}:{line}: this task already holds an OutsideTx, so a second root panics; "
-                    "use the lent token (ADR 0234)"
+                second = (
+                    f"the root that `{helper}` enters panics; call it outside the first root"
+                    if helper
+                    else "a second root panics; use the lent token"
                 )
+                errors.append(f"{rel}:{line}: this task already holds an OutsideTx, so {second} (ADR 0234)")
+            for offset, helper, opened in _test_roots_beside_transactions(lexed, helpers):
+                line = lexed.count("\n", 0, offset) + 1
+                entered = f"the root that `{helper}` enters" if helper else "the root"
+                errors.append(
+                    f"{rel}:{line}: this task still holds the transaction of line "
+                    f"{lexed.count(chr(10), 0, opened) + 1}, so {entered} panics; end it first or open "
+                    "it with begin_elsewhere (ADR 0234)"
+                )
+        if rel.startswith(OUTSIDE_TX_FIXTURE_ROOTS):
+            continue
         if is_test_rs(rel):
             continue
         if not (
@@ -3736,9 +3983,15 @@ def check_outside_tx_roots(
             or ("database" in raw and "*" in raw and "use " in raw)
         ):
             continue
-        _, clean = _strip_test_items(*_scan_rust_lex(raw))
+        _, clean = _strip_test_items(*lex(rel))
         spans = _function_spans(clean)
         run_root_reexport_spans = []
+
+        for offset in _unowned_roots(clean):
+            errors.append(
+                f"{rel}:{clean.count(chr(10), 0, offset) + 1}: this task was spawned and has no owner, so "
+                "its root panics; wrap it in run_owner (ADR 0234)"
+            )
 
         for pub_use in OUTSIDE_TX_PUB_USE.finditer(clean):
             tree = pub_use.group(1)
@@ -3900,7 +4153,7 @@ HELD_BLOB_IO_SITES = {
     "between the writes of one transaction (#2267)": {
         ("server/src/apps/execution/repositories/capability_objects.rs", "begin_object", "begin_object_converting"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "put", "begin_object"): 1,
-        ("server/src/apps/execution/repositories/capability_objects.rs", "seal_in", "store_verified_held"): 1,
+        ("server/src/apps/execution/repositories/capability_objects.rs", "seal_verified_in", "store_verified_held"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "store_verified_held", "blob_io_beside_siblings"): 1,
         ("server/src/apps/execution/repositories/capability_objects/transfer.rs", "put_held", "store_verified_held"): 1,
         ("server/src/apps/execution/repositories/transfer.rs", "put_staging", "begin_object_converting"): 1,
@@ -8023,6 +8276,65 @@ def check_orm_queries(root):
     return errors
 
 
+# The queries of a Run's read check. The Preview gateway runs it for every
+# request, under a database role that reads only what it is granted (#2748).
+PREVIEW_READ_CHECK = (
+    "server/src/apps/collections/aidash_audit.rs",
+    "server/src/apps/identity/repositories/execution_settings.rs",
+    "server/src/apps/identity/repositories/visibility.rs",
+    "server/src/apps/identity/repositories/visibility",
+    "server/src/apps/identity/services/access.rs",
+    "server/src/apps/identity/services/access",
+    "server/src/apps/identity/services/resources.rs",
+    "server/src/apps/identity/services/run_inputs.rs",
+    "server/src/apps/identity/services/visibility.rs",
+)
+# Named in those files by code that no gateway request reaches.
+PREVIEW_READ_CHECK_EXEMPT = {
+    "app_read_audit": "written when an App reads data",
+    "marketplace_audiences": "read for the event page",
+    "marketplace_installations": "batch of a page of Runs",
+    "marketplace_revisions": "batch of a page of Runs",
+}
+
+
+def _preview_read_check_errors(root, grants, sql):
+    """The tables that the read check names and `aidash_preview` cannot read."""
+    granted = {
+        table
+        for relations in re.findall(
+            r"\('aidash_preview',\s*'SELECT\b[^']*',\s*ARRAY\s*\[([^\]]*)\]", sql
+        )
+        for table in re.findall(r"'([a-z0-9_]+)'", relations)
+    }
+    # The Tenant's columns are classified on their own below.
+    granted.add("tenants")
+    models = {
+        struct: table
+        for path in (root / "server/src/apps").rglob("*.rs")
+        if "table_name" in (raw := path.read_text())
+        for struct, (table, _) in _orm_models([(str(path), raw, *_scan_rust_lex(raw))]).items()
+    }
+    tables, errors = set(models.values()), []
+    for source in PREVIEW_READ_CHECK:
+        for path in (root / source).rglob("*.rs") if (root / source).is_dir() else [root / source]:
+            if not path.is_file() or "tests" in path.name or any("tests" in p for p in path.parts):
+                continue
+            text, _ = _scan_rust_lex(path.read_text())
+            named = set(re.findall(r'"([a-z0-9_]+)"', text)) & tables
+            named |= {
+                models[name]
+                for name in re.findall(r"\b([A-Z]\w+)::(?:objects|table_name|field_)", text)
+                if name in models
+            }
+            errors.extend(
+                f"{path.relative_to(root)}: the read check names `{table}`, which `{grants}` "
+                "does not let `aidash_preview` read"
+                for table in sorted(named - granted - set(PREVIEW_READ_CHECK_EXEMPT))
+            )
+    return errors
+
+
 def check_gateway_grants(root):
     """Classify every Tenant ORM field before workers load the full model (#2285).
 
@@ -8047,7 +8359,7 @@ def check_gateway_grants(root):
         errors.append(f"{grants}: duplicate Tenant column classification")
     for name in sorted(set(fields.values()) ^ set(columns)):
         errors.append(f"{grants}: Tenant projection and column policy disagree on {name}")
-    return errors
+    return errors + _preview_read_check_errors(root, grants, sql)
 
 
 def _brace_block(lexed, start_brace):
@@ -8253,6 +8565,7 @@ CHECKS = {
     "cargo-locks": check_cargo_locks,
     "runner-docker-manifests": check_runner_docker_manifests,
     "runner-image-sources": check_runner_image_sources,
+    "server-image-apps": check_server_image_apps,
     "runner-python-imports": check_runner_python_imports,
     "runner-fixtures": check_runner_fixtures,
     "flattened-errors": check_flattened_errors,

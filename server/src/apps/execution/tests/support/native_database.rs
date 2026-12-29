@@ -10,12 +10,13 @@ use reinhardt::test::fixtures::temp_dir;
 use sqlx::PgPool;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
 pub use aidash_test_infra::postgres::{
 	self, ADMIN, OWNER, PostgresFuture, PostgresInstance, SERVER, admin_pool,
-	durable_postgres_container, owner_pool, postgres_container, wait_for_pgroonga, with_login,
+	durable_postgres_container, owner_pool, postgres_container, with_login,
 };
 
 pub type DatabaseFuture = Shared<BoxFuture<'static, DatabaseFixture>>;
@@ -229,9 +230,6 @@ impl DatabaseFixture {
 		})
 		.await
 		.expect("crashed PostgreSQL must finish recovery");
-		wait_for_pgroonga(&pool, Duration::from_secs(30))
-			.await
-			.unwrap_or_else(|error| panic!("{error}"));
 		let mut restarted = crate::store::Store::from_pool(pool, store.deployment.clone())
 			.await
 			.unwrap()
@@ -287,13 +285,9 @@ pub fn database(temp_dir: TempDir) -> DatabaseFuture {
 		let admin_url = postgres::shared_fast_postgres_url().await;
 		let roots = active_migration_roots();
 		let db_name = format!("native_{}", uuid::Uuid::new_v4().simple());
-		let logins = aidash_test_infra::migrations::provision_cloned_database(
-			&admin_url,
-			&roots,
-			&db_name,
-			postgres::PgroongaRecovery::Off,
-		)
-		.await;
+		let logins =
+			aidash_test_infra::migrations::provision_cloned_database(&admin_url, &roots, &db_name)
+				.await;
 		let guard = Arc::new(DropDatabaseGuard {
 			admin_url,
 			database: db_name,
@@ -311,8 +305,7 @@ pub fn durable_database(postgres_container: PostgresFuture, temp_dir: TempDir) -
 	async move {
 		let (container, pool, _port, url) = postgres_container.await;
 		pool.close().await;
-		let logins =
-			postgres::prepare_database(&url, "native", postgres::PgroongaRecovery::CrashSafe).await;
+		let logins = postgres::prepare_database(&url, "native").await;
 		let owner = BackendConnection::connect_postgres_with_pool_size(&logins.owner_url, Some(4))
 			.await
 			.expect("connect Reinhardt to the isolated test database as its owner");

@@ -774,6 +774,14 @@ async fn store(
 		rows.layer.last_active_at = rows.layer.last_active_at.max(now);
 	}
 	write_layer(&mut rows.layer, slot)?;
+	// Its Pod wrote the whole patch before it got ready.
+	if slot
+		.pod
+		.as_ref()
+		.is_some_and(|pod| pod.state == PodState::Running)
+	{
+		boot_patch::mark(&mut rows.layer, true)?;
+	}
 	TaskLayer::objects()
 		.save_with_executor(&mut *tx, &rows.layer)
 		.await
@@ -1220,6 +1228,21 @@ impl Capture {
 			}),
 			task_generation,
 		}
+	}
+
+	/// Whether the archive may hold what a command wrote over other inputs. The
+	/// Runner reads the volume after these were fixed, and a Pod that started
+	/// since brought its base and patch. A command runs only on a Pod the server
+	/// saw run (#1731), so before that the archive at most lacks some of them.
+	pub(crate) fn overtaken(&self, rows: &Rows) -> bool {
+		let ran = rows.pod.as_ref().is_some_and(|pod| {
+			matches!(
+				PodState::parse(&pod.state),
+				Some(PodState::Running | PodState::Draining)
+			)
+		});
+		let now = Self::of(&rows.layer, self.task_generation);
+		ran && (self.base, self.inherited, &self.patch) != (now.base, now.inherited, &now.patch)
 	}
 }
 

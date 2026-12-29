@@ -1,6 +1,7 @@
 use super::super::tests::machines::Rig;
 use super::{StoredTree, fold, sized};
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::ports::capabilities::execution_pod::{
 	ExecutionPodError, ExecutionPodErrorCode, FileManifestRequest, FileReadRequest,
 	FileSearchRequest,

@@ -6,7 +6,10 @@ use std::{
 	sync::atomic::{AtomicBool, Ordering},
 	time::Duration,
 };
-use tokio::sync::{Semaphore, mpsc};
+use tokio::{
+	sync::{Semaphore, mpsc},
+	task::JoinSet,
+};
 
 #[derive(Default)]
 struct LeaseObservations {
@@ -91,11 +94,19 @@ fn hold_first_two(s: &Scenario, gate: Arc<Semaphore>) -> mpsc::Receiver<String> 
 	rx
 }
 
-async fn step_until_done(s: &Scenario, stop: &AtomicBool) {
-	let harness = worker(s);
-	while !stop.load(Ordering::Acquire) {
-		tick(&harness).await;
+/// Two workers that step until `stop`. Each is a task of its own, since a task
+/// has only one `OutsideTx` at a time.
+fn two_workers(s: &Scenario, stop: &Arc<AtomicBool>) -> JoinSet<()> {
+	let mut workers = JoinSet::new();
+	for _ in 0..2 {
+		let (harness, stop) = (worker(s), stop.clone());
+		workers.spawn(async move {
+			while !stop.load(Ordering::Acquire) {
+				tick(&harness).await;
+			}
+		});
 	}
+	workers
 }
 
 #[rstest::rstest]
@@ -119,7 +130,7 @@ async fn participant_passes_and_an_eight_to_sixteen_expansion_keep_renewing(
 	let mut arrived = hold_first_two(&s, gate.clone());
 	let publications = publication::Publications::default();
 	let _subscriber = publications.observe();
-	let stopping = AtomicBool::new(false);
+	let stopping = Arc::new(AtomicBool::new(false));
 	let mut observations = LeaseObservations::default();
 	observations.observe(&item_runs(&s, &initial).await, &lease_clocks(&s).await);
 	let control = async {
@@ -169,12 +180,13 @@ async fn participant_passes_and_an_eight_to_sixteen_expansion_keep_renewing(
 			evaluate_at(&s, now).await;
 		}
 	};
-	let (_, _, items) = tokio::time::timeout(Duration::from_secs(180), async {
-		tokio::join!(
-			Box::pin(step_until_done(&s, &stopping)),
-			Box::pin(step_until_done(&s, &stopping)),
-			Box::pin(control)
-		)
+	let mut workers = two_workers(&s, &stopping);
+	let (items, ()) = tokio::time::timeout(Duration::from_secs(180), async {
+		tokio::join!(Box::pin(control), async {
+			while let Some(ended) = workers.join_next().await {
+				ended.unwrap();
+			}
+		})
 	})
 	.await
 	.expect("the two Participants, their renewals and all new dispatches must progress");

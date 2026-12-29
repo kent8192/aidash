@@ -19,6 +19,8 @@ use std::sync::{
 };
 use tokio_stream::wrappers::TcpListenerStream;
 
+/// Signals that an interactive call started, and what lets it answer.
+type InteractiveBarrier = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 #[derive(Clone)]
 struct AuthenticationPeer {
 	source: Uuid,
@@ -29,8 +31,7 @@ struct AuthenticationPeer {
 	global_logout: Arc<AtomicBool>,
 	method_count_reads: Arc<AtomicUsize>,
 	interactive_calls: Arc<AtomicUsize>,
-	interactive_barrier:
-		Arc<std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
+	interactive_barrier: Arc<std::sync::Mutex<Option<InteractiveBarrier>>>,
 	lifecycle: Arc<std::sync::Mutex<Lifecycle>>,
 }
 #[derive(Default)]
@@ -575,7 +576,7 @@ async fn administrator_http_write_holds_no_grant_lock_during_upstream_rpc(
 	let invitations_count = || async {
 		sqlx::query_scalar::<_, i64>("SELECT count(*) FROM tenant_invitations WHERE tenant = $1")
 			.bind(&tenant)
-			.fetch_one(f.store.pool.driver())
+			.fetch_one(f.store.pool.fixture_driver())
 			.await
 			.unwrap()
 	};
@@ -658,7 +659,7 @@ async fn administrator_http_write_rechecks_local_session_at_write_gate_without_r
 	let invitations_count = || async {
 		sqlx::query_scalar::<_, i64>("SELECT count(*) FROM tenant_invitations WHERE tenant = $1")
 			.bind(&tenant)
-			.fetch_one(f.store.pool.driver())
+			.fetch_one(f.store.pool.fixture_driver())
 			.await
 			.unwrap()
 	};

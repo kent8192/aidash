@@ -94,7 +94,7 @@ fn reclaimable_working() -> Condition {
 }
 pub(crate) struct Repository<'a> {
 	store: &'a Store,
-	orphan_cursor: tokio::sync::Mutex<Option<tokio::fs::ReadDir>>,
+	orphan_cursor: tokio::sync::Mutex<Option<Uuid>>,
 	/// Unlocked keyset cursor over `(tenant, digest)` so stuck/busy blobs never starve later rows.
 	blob_cursor: tokio::sync::Mutex<Option<(String, String)>>,
 }
@@ -250,13 +250,21 @@ let ids: Vec<Uuid> = {
 		let reconciliation = self
 			.store
 			.capabilities
-			.reconcile_orphan_batch(outside, &self.store.pool, &mut cursor)
+			.reap_transfers(
+				outside,
+				&self.store.pool,
+				*cursor,
+				std::time::Duration::from_secs(10),
+			)
 			.await;
+		if let Ok(next) = reconciliation {
+			*cursor = next;
+		}
 		drop(cursor);
 		let mut blob_cursor = self.blob_cursor.lock().await;
 		let reclamation = reclaim_unreferenced_blobs(outside, self.store, &mut blob_cursor).await;
 		drop(blob_cursor);
-		reconciliation?;
+		reconciliation.map_err(aidash_application::Error::from)?;
 		reclamation.map_err(Into::into)
 	}
 }

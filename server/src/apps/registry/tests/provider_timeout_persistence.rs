@@ -151,6 +151,7 @@ async fn invalid_timeouts_and_unknown_fields_leave_no_registration(
 			.version(&entry.version)
 			.kind(DefinitionKind::Model)
 			.metadata(json!(entry).into())
+			.pre_0138_metadata(None)
 			.finish();
 		let error = Definition::objects()
 			.create_with_conn(&mut connection, &draft)
@@ -217,6 +218,7 @@ async fn database_validates_registered_timeouts(
 			.version("1.0.0")
 			.kind(DefinitionKind::Model)
 			.metadata(entry.into())
+			.pre_0138_metadata(None)
 			.finish();
 		// Act / Assert
 		assert_constraint(
@@ -254,6 +256,7 @@ async fn database_validates_media_route_members_for_models(
 				.version("1.0.0")
 				.kind(DefinitionKind::Model)
 				.metadata(valid.into())
+				.pre_0138_metadata(None)
 				.finish(),
 		)
 		.await
@@ -270,7 +273,7 @@ async fn database_validates_media_route_members_for_models(
 		entry["id"] = json!(format!("invalid-route-{index}"));
 		entry["config"]["media_routes"] = routes.clone();
 		let definition = Definition::build().tenant("endpoint").id(entry["id"].as_str().unwrap()).version("1.0.0")
-			.kind(DefinitionKind::Model).metadata(entry.into()).finish();
+			.kind(DefinitionKind::Model).metadata(entry.into()).pre_0138_metadata(None).finish();
 		assert_constraint(Definition::objects().create_with_conn(&mut connection, &definition)
 			.await.unwrap_err(), "registry_model_config");
 	}
@@ -377,6 +380,7 @@ async fn database_rejects_malformed_projection_measurement_options(
 			.version("1.0.0")
 			.kind(DefinitionKind::Model)
 			.metadata(entry.into())
+			.pre_0138_metadata(None)
 			.finish();
 		assert_constraint(
 			Definition::objects()
@@ -442,6 +446,7 @@ async fn database_limits_request_estimators_to_known_values(
 			.version("1.0.0")
 			.kind(DefinitionKind::Model)
 			.metadata(entry.into())
+			.pre_0138_metadata(None)
 			.finish();
 		// Act / Assert
 		assert_constraint(
@@ -529,6 +534,7 @@ async fn native_definitions_register_and_retired_fields_are_refused(
 			.version("1.0.0")
 			.kind(DefinitionKind::Model)
 			.metadata(entry.into())
+			.pre_0138_metadata(None)
 			.finish();
 		assert_constraint(
 			Definition::objects()
@@ -544,6 +550,7 @@ async fn native_definitions_register_and_retired_fields_are_refused(
 		.version("1.0.0")
 		.kind(DefinitionKind::Agent)
 		.metadata(agent_on("raw-projection-agent", "ordered-model", "v4").into())
+		.pre_0138_metadata(None)
 		.finish();
 	assert_constraint(
 		Definition::objects()

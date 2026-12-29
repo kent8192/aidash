@@ -298,24 +298,17 @@ async fn record_in(
 	Ok(verdict.clone())
 }
 
-/// Edit the Goal of a Task that has not ended. Only [`change_under`] resumes.
-pub(crate) async fn change(
-	tx: &mut dyn TransactionExecutor,
-	task: &Task,
-	actor: &str,
-	input: Change,
-) -> Result<(Detail, Option<Resend>)> {
-	change_under(tx, task, actor, input, None).await
-}
-
-/// [`change`] for a caller that also proved the authority over the Task's Run.
-/// Without that proof a resume is refused.
-pub(crate) async fn change_under(
-	tx: &mut dyn TransactionExecutor,
+/// Apply an edit to the locked Task. Only a proven Run authority may resume it.
+pub(crate) async fn change_under<'tx>(
+	tx: &mut (dyn TransactionExecutor + 'tx),
 	task: &Task,
 	actor: &str,
 	input: Change,
 	authority: Option<RunAuthority>,
+	guard: &impl aidash_application::ports::federation::RemoteGoalGuard<
+		dyn TransactionExecutor + 'tx,
+		Error = Error,
+	>,
 ) -> Result<(Detail, Option<Resend>)> {
 	validate_goal(input.goal.as_deref())?;
 	if input.goal != task.goal {
@@ -356,15 +349,6 @@ pub(crate) async fn change_under(
 	if task.created_by != actor {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
-	let tenant: String = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("tenant"))
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(Expr::value(task.id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *tx)
-	.await?;
 	let retry = input.resume
 		&& task.status == TaskStatus::Running
 		&& input.goal == task.goal
@@ -376,6 +360,15 @@ pub(crate) async fn change_under(
 	let mut remote = None;
 	let mut resumed_task = false;
 	if input.resume {
+		let tenant: String = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("tenant"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(task.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await?;
 		match resume::resume_task(&mut *tx, &tenant, task, actor, &input, authority, retry).await? {
 			Resumed::Replayed(resend) => {
 				detail.goal = input.goal;
@@ -388,6 +381,12 @@ pub(crate) async fn change_under(
 		}
 	} else if task.status.is_terminal() {
 		return Err(Error::Conflict("Task is terminal".into()));
+	} else if input.goal != task.goal && guard.pinned(&mut *tx, task.id).await? {
+		// Only the authorized resume above can carry a new Goal into an existing
+		// remote execution. Advancing this Task alone would strand its receiver.
+		return Err(Error::ToolRefused(
+			aidash_domain::coordination::task::TaskRefusal::RemoteGoalPinned.refused(),
+		));
 	}
 	if input.goal != task.goal || resumed_task {
 		let edits = if input.goal != task.goal {

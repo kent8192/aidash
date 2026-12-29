@@ -80,8 +80,13 @@ impl WorkQueueState {
 		self.dispatch_slots(admission).err()
 	}
 
-	/// What holds this one item while the queue as a whole may dispatch.
-	fn item_wait(&self, item_id: &str, now: DateTime<Utc>) -> Option<QueueAdmissionWait> {
+	/// What holds this one item, apart from the queue as a whole. An ID that no
+	/// item has asks for a new item.
+	pub(super) fn item_wait(
+		&self,
+		item_id: &str,
+		now: DateTime<Utc>,
+	) -> Option<QueueAdmissionWait> {
 		if self.taint_held.contains(item_id) {
 			return Some(QueueAdmissionWait::TaintedInput);
 		}
@@ -295,7 +300,8 @@ impl WorkQueueState {
 				generation,
 			});
 		}
-		if item.awaiting_correction {
+		let correction_ready = exec.is_some_and(ItemExecution::correction_ready);
+		if item.awaiting_correction && !correction_ready {
 			return Suspended(Wait::AwaitingCorrection);
 		}
 		if item.slot_parked && !item.resume_authorized {
@@ -316,6 +322,7 @@ impl WorkQueueState {
 		};
 		match exec.phase {
 			ItemPhase::Pending => admission_activity(),
+			ItemPhase::WaitingForCorrection if correction_ready => admission_activity(),
 			// A released item keeps its recovery phase until it takes a slot.
 			ItemPhase::Running | ItemPhase::WaitingForRecovery if item.status == Pending => {
 				admission_activity()

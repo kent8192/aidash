@@ -1,8 +1,8 @@
 //! PostgreSQL tests for Task Settlement persistence, RLS isolation,
 //! prose-free resumes (#1621) against live facts, #1736 disclosure, and #1952
 //! abandonment reconciliation across crash windows.
-use super::Store;
 use super::targeted_leases::run_fixtures::{self, run};
+use super::{FencedRunMessageOutput, Store};
 use crate::apps::execution::models::{
 	Run as Record, RunLease,
 	states::{RunControl, RunPhase},
@@ -210,7 +210,9 @@ async fn outside_versions_home_scope(
 		.unwrap();
 	let (local_id, _) =
 		insert_running_run(&database, &store, template.clone(), &task, Uuid::new_v4()).await;
-	let local = store.run(&acme, local_id).await.unwrap();
+	let local = test_root(async |outside| store.run(outside, &acme, local_id).await)
+		.await
+		.unwrap();
 	assert!(local.is_local(store.deployment.as_str()));
 	let note = OutsideVersion {
 		system: "Notebook".into(),
@@ -230,7 +232,9 @@ async fn outside_versions_home_scope(
 	.unwrap();
 	tx.commit().await.unwrap();
 	assert_eq!(
-		store.outside_versions(&acme, &local).await.unwrap(),
+		test_root(async |outside| store.outside_versions(outside, &acme, &local).await)
+			.await
+			.unwrap(),
 		vec![note.clone()]
 	);
 
@@ -248,14 +252,15 @@ async fn outside_versions_home_scope(
 		.create_with_conn(&mut database.lease.handle(), &remote_record)
 		.await
 		.unwrap();
-	let remote = store.run(&acme, remote_record.id).await.unwrap();
+	let remote = test_root(async |outside| store.run(outside, &acme, remote_record.id).await)
+		.await
+		.unwrap();
 	assert!(!remote.is_local(store.deployment.as_str()));
 	assert_eq!(remote.task_id, local.task_id);
 	assert_ne!(remote.home_node, local.home_node);
 
 	assert!(
-		store
-			.outside_versions(&acme, &remote)
+		test_root(async |outside| store.outside_versions(outside, &acme, &remote).await)
 			.await
 			.unwrap()
 			.is_empty(),
@@ -277,11 +282,15 @@ async fn outside_versions_home_scope(
 	.unwrap();
 	tx.commit().await.unwrap();
 	assert_eq!(
-		store.outside_versions(&acme, &remote).await.unwrap(),
+		test_root(async |outside| store.outside_versions(outside, &acme, &remote).await)
+			.await
+			.unwrap(),
 		vec![foreign.clone()]
 	);
 	assert_eq!(
-		store.outside_versions(&acme, &local).await.unwrap(),
+		test_root(async |outside| store.outside_versions(outside, &acme, &local).await)
+			.await
+			.unwrap(),
 		vec![note]
 	);
 	// Simulate the Home adopting the two frozen records after each freeze.
@@ -325,7 +334,9 @@ async fn outside_versions_home_scope(
 			None,
 		);
 		completion.deliverable.outside_versions =
-			store.outside_versions(&acme, &remote).await.unwrap();
+			test_root(async |outside| store.outside_versions(outside, &acme, &remote).await)
+				.await
+				.unwrap();
 		assert_eq!(
 			completion.deliverable.outside_versions.len(),
 			index as usize + 1
@@ -646,9 +657,15 @@ async fn resume(
 ) -> crate::Result<Option<goals::Resend>> {
 	// Match interaction's Task lock before resume acquires the Run or grant.
 	let locked = goals::locked_task(tx.as_mut(), task.id).await?;
-	goals::change_under(tx.as_mut(), &locked, "alice", change, authority)
-		.await
-		.map(|(_, resend)| resend)
+	crate::apps::identity::services::goal_edits::change_under(
+		tx.as_mut(),
+		&locked,
+		"alice",
+		change,
+		authority,
+	)
+	.await
+	.map(|(_, resend)| resend)
 }
 
 fn denied<T>(result: crate::Result<T>, expected: ResumeDenied) {
@@ -910,6 +927,40 @@ async fn the_port_settles_from_the_rows_and_not_from_the_callers_record(
 		requested_route: None,
 		cache_identity: None,
 	};
+	// An inference attempt belongs to the open Stint of its Run (execution/0155).
+	let mut tx = w.begin().await;
+	crate::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("stints"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"run_id",
+					"agent_id",
+					"agent_version",
+					"node",
+					"started_at",
+					"lease_owner",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(Uuid::new_v4()))
+					.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
+					.expr(Expr::current_timestamp())
+					.column(Alias::new("lease_owner"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("id").eq(Expr::value(w.run)))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	w.store
 		.record_usage_dispatch(&w.acme, &run, w.worker, &dispatch)
 		.await
@@ -1135,8 +1186,12 @@ async fn refused_verdict_settlements_log_differing_dimensions_without_disclosing
 			verdict_ref: Some(fabricated),
 		}))
 		.unwrap();
-	let (result, events) =
-		capture_warnings(repository.settle(&w.acme, &missing_adopted_transition, &fence)).await;
+	let (result, events) = capture_warnings(test_root(async |outside| {
+		repository
+			.settle(outside, &w.acme, &missing_adopted_transition, &fence)
+			.await
+	}))
+	.await;
 	assert!(matches!(
 		result,
 		Err(aidash_application::Error::Conflict(_))
@@ -1193,11 +1248,16 @@ async fn refused_verdict_settlements_log_differing_dimensions_without_disclosing
 	let bad_digest_record = make_record(RunDisposition::Completed {
 		verdict_ref: Some(bad_digest_ref),
 	});
-	let (result, events) = capture_warnings(repository.settle(
-		&w.acme,
-		&TerminalTransition::from_settlement(bad_digest_record).unwrap(),
-		&fence,
-	))
+	let (result, events) = capture_warnings(test_root(async |outside| {
+		repository
+			.settle(
+				outside,
+				&w.acme,
+				&TerminalTransition::from_settlement(bad_digest_record).unwrap(),
+				&fence,
+			)
+			.await
+	}))
 	.await;
 	assert!(matches!(
 		result,
@@ -1215,11 +1275,16 @@ async fn refused_verdict_settlements_log_differing_dimensions_without_disclosing
 	let different_verdict_record = make_record(RunDisposition::Completed {
 		verdict_ref: Some(different_ref.clone()),
 	});
-	let (result, events) = capture_warnings(repository.settle(
-		&w.acme,
-		&TerminalTransition::from_settlement(different_verdict_record).unwrap(),
-		&fence,
-	))
+	let (result, events) = capture_warnings(test_root(async |outside| {
+		repository
+			.settle(
+				outside,
+				&w.acme,
+				&TerminalTransition::from_settlement(different_verdict_record).unwrap(),
+				&fence,
+			)
+			.await
+	}))
 	.await;
 	assert!(matches!(
 		result,
@@ -1320,8 +1385,12 @@ async fn refused_verdict_settlements_log_differing_dimensions_without_disclosing
 			verdict_ref: Some(adopted.clone()),
 		}))
 		.unwrap();
-	let (settled, events) =
-		capture_warnings(repository.settle(&w.acme, &valid_transition, &fence)).await;
+	let (settled, events) = capture_warnings(test_root(async |outside| {
+		repository
+			.settle(outside, &w.acme, &valid_transition, &fence)
+			.await
+	}))
+	.await;
 	let settled = settled.unwrap();
 	assert!(events.is_empty(), "unexpected refusal warning: {events:?}");
 	assert_eq!(settled.outcome().verdict_ref(), Some(&adopted));
@@ -1498,6 +1567,92 @@ async fn child_creation_checks_for_replay_only_after_the_parent_ends(
 	}
 }
 
+/// The Home has no row for a Run that another Node executes. The fence of its
+/// input still holds back an answer that did not see that input.
+#[rstest]
+#[tokio::test]
+async fn a_remote_answer_waits_for_an_input_it_did_not_see_without_a_local_run(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let thread = store
+		.create_thread(&acme, "alice", "Remote output fence")
+		.await
+		.unwrap();
+	let task = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Remote task", None, None),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let run_id = Uuid::new_v4();
+	let input = format!("human:{run_id}:{}", Uuid::new_v4());
+	test_root(async |outside| {
+		store
+			.reserve_remote_run_message(
+				outside,
+				&acme,
+				task.id,
+				run_id,
+				"aidash://executor",
+				&input,
+				"correction",
+			)
+			.await?;
+		store
+			.commit_remote_run_message_with_sequence(
+				outside,
+				&acme,
+				task.id,
+				run_id,
+				&input,
+				"correction",
+				Some(1),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let key = format!("aidash://executor:{}:{run_id}:0:output", task.id);
+	let answer = async |included_input_seq, content| {
+		test_root(async |outside| {
+			store
+				.pool
+				.scoped_with(outside, &acme, async |tx| {
+					store
+						.run_message_output_in(
+							tx,
+							FencedRunMessageOutput {
+								thread: thread.id,
+								task_id: task.id,
+								run_id,
+								included_input_seq,
+								sender: "agent@aidash://executor",
+								content,
+								key: &key,
+							},
+						)
+						.await
+				})
+				.await
+		})
+		.await
+	};
+	assert!(matches!(
+		answer(0, "stale answer").await,
+		Err(crate::Error::TransactionPending)
+	));
+	assert_eq!(
+		answer(1, "corrected answer").await.unwrap().content,
+		"corrected answer"
+	);
+}
+
 /// A Task that nobody started has no Run whose phase could name its end. The
 /// port abandons it all the same, and once.
 #[rstest]
@@ -1647,7 +1802,7 @@ async fn prose_free_technical_retry_under_same_goal_and_guardrails(
 
 	// 2. Rejected for anybody but the person who gave the Task.
 	let mut tx = w.begin().await;
-	let unauthorized = goals::change_under(
+	let unauthorized = crate::apps::identity::services::goal_edits::change_under(
 		tx.as_mut(),
 		&failed,
 		"mallory",
@@ -1789,7 +1944,13 @@ async fn a_resume_reads_every_live_fact_in_its_own_transaction(
 	}
 	let mut tx = w.begin().await;
 	assert!(matches!(
-		goals::change(tx.as_mut(), &failed, "alice", same_goal(&failed, 201)).await,
+		crate::apps::identity::services::goal_edits::change(
+			tx.as_mut(),
+			&failed,
+			"alice",
+			same_goal(&failed, 201)
+		)
+		.await,
 		Err(crate::Error::ForbiddenBecause(
 			ForbiddenReason::ReadRecheckFailed
 		))
@@ -2085,6 +2246,7 @@ async fn one_worker_claims_the_judgment_and_replays_the_committed_home_receipt(
 			id: "judge".into(),
 			version: "1".into(),
 		}),
+		same_family_judge: false,
 		cost_nanocredits: Some(123),
 		judged_at: Utc::now(),
 		input_digest: Some(digest),
@@ -2156,6 +2318,7 @@ async fn home_rejects_a_judgment_of_a_restored_goal_even_on_replay(
 			correction: None,
 		},
 		model: None,
+		same_family_judge: false,
 		cost_nanocredits: None,
 		judged_at: Utc::now(),
 		input_digest: None,
@@ -2169,9 +2332,14 @@ async fn home_rejects_a_judgment_of_a_restored_goal_even_on_replay(
 			resume: false,
 			operation_id: None,
 		};
-		goals::change(tx.as_mut(), &task, &task.created_by, change)
-			.await
-			.unwrap();
+		crate::apps::identity::services::goal_edits::change(
+			tx.as_mut(),
+			&task,
+			&task.created_by,
+			change,
+		)
+		.await
+		.unwrap();
 	}
 	let task = goals::locked_task(tx.as_mut(), w.task).await.unwrap();
 	let current = goals::detail(tx.as_mut(), &task).await.unwrap().revision();
@@ -3198,22 +3366,36 @@ async fn abandon_across_a_crash(database: DatabaseFixture, run: Record) {
 	.unwrap();
 	let fence = TerminalFence {
 		task_id: parent.id,
-		task_revision: store.task(&acme, parent.id).await.unwrap().revision,
-		run_revision: Some(store.run(&acme, run_id).await.unwrap().revision),
+		task_revision: test_root(async |outside| store.task(outside, &acme, parent.id).await)
+			.await
+			.unwrap()
+			.revision,
+		run_revision: Some(
+			test_root(async |outside| store.run(outside, &acme, run_id).await)
+				.await
+				.unwrap()
+				.revision,
+		),
 	};
 	let repository = SettlementRepository {
 		store: store.clone(),
 	};
 	assert!(matches!(
-		repository.settle(&acme, &transition, &fence).await,
+		test_root(async |outside| repository.settle(outside, &acme, &transition, &fence).await).await,
 		Err(aidash_application::Error::Conflict(reason)) if reason == "task has unresolved children"
 	));
 	assert_eq!(
-		store.task(&acme, parent.id).await.unwrap().status,
+		test_root(async |outside| store.task(outside, &acme, parent.id).await)
+			.await
+			.unwrap()
+			.status,
 		TaskStatus::Running
 	);
 	assert_eq!(
-		store.task(&acme, late.id).await.unwrap().status,
+		test_root(async |outside| store.task(outside, &acme, late.id).await)
+			.await
+			.unwrap()
+			.status,
 		TaskStatus::Open
 	);
 
@@ -3385,7 +3567,9 @@ async fn outside_version_origin(database: DatabaseFixture, run: Record) {
 	let mut first_id = None;
 
 	for (index, note) in [first.clone(), second.clone()].into_iter().enumerate() {
-		let run = store.run(&acme, run_id).await.unwrap();
+		let run = test_root(async |outside| store.run(outside, &acme, run_id).await)
+			.await
+			.unwrap();
 		let attempt = AttemptId::for_run(run_id, index as u32);
 		assert_eq!(
 			AttemptId::for_run(run_id, run.context.completion_attempt),
@@ -3417,7 +3601,9 @@ async fn outside_version_origin(database: DatabaseFixture, run: Record) {
 		let mut completion = Completion::new(task.id, &key, "Done.".into(), None);
 		// The production collector uses this Task-wide read.
 		completion.deliverable.outside_versions =
-			store.outside_versions(&acme, &run).await.unwrap();
+			test_root(async |outside| store.outside_versions(outside, &acme, &run).await)
+				.await
+				.unwrap();
 		assert_eq!(
 			completion.deliverable.outside_versions,
 			if index == 0 {
@@ -3440,7 +3626,11 @@ async fn outside_version_origin(database: DatabaseFixture, run: Record) {
 			.await
 			.unwrap();
 		assert_eq!(ended.status, TaskStatus::Completed);
-		let settlement = repo.latest_for_task(&acme, task.id).await.unwrap().unwrap();
+		let settlement =
+			test_root(async |outside| repo.latest_for_task(outside, &acme, task.id).await)
+				.await
+				.unwrap()
+				.unwrap();
 		assert_eq!(settlement.outcome().attempt_id(), Some(attempt));
 		let mut tx = store.pool.begin(&acme).await.unwrap();
 		let graph = lineage::load_graph_in(tx.as_mut(), "acme", task.id)
@@ -3487,7 +3677,9 @@ async fn outside_version_origin(database: DatabaseFixture, run: Record) {
 			// End the Run after Home completion, then use the production restart
 			// used by accepted Root continuations. The fixture supplies the
 			// already accepted continuation and reopens its Task, not an HTTP/UI gate.
-			let mut run = store.run(&acme, run_id).await.unwrap();
+			let mut run = test_root(async |outside| store.run(outside, &acme, run_id).await)
+				.await
+				.unwrap();
 			run.state = RunState::Completed(TerminalState {});
 			run.context.final_completion = Some(Box::new(completion));
 			let ended_run = store

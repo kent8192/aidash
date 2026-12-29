@@ -638,7 +638,10 @@ async fn an_in_flight_inventory_cannot_release_a_claim_learned_while_it_waited(
 	let rows = rig.rows(layer).await;
 	assert_eq!(rows.layer.claim_uid.as_deref(), Some("new-pvc"));
 	// The worker still holds its original placement from before PodStarted.
-	let (_, claim) = current_deadline(&rig.store, &placed, false).await.unwrap();
+	let (_, claim) =
+		test_root(async |outside| current_deadline(outside, &rig.store, &placed, false).await)
+			.await
+			.unwrap();
 	assert_eq!(claim.as_deref(), Some("new-pvc"));
 	assert_eq!(rows.pod.unwrap().storage_bytes, charged);
 }
@@ -1029,7 +1032,12 @@ async fn renewal_passes_a_held_slot_and_cannot_cross_generations(
 		first,
 	)
 	.await;
-	let mut owner = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut owner = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	let before = lifecycle::load(&mut owner, layer).await.unwrap().unwrap();
 	let Event::Observed(event) = observed(&placed, machine_started("claim"), now) else {
 		unreachable!()
@@ -1044,7 +1052,9 @@ async fn renewal_passes_a_held_slot_and_cannot_cross_generations(
 	let deadline = now + LEASE_DURATION;
 	assert!(before.pod.unwrap().lease_expires_at.unwrap() < deadline);
 	assert_eq!(
-		current_deadline(&rig.store, &placed, false).await.unwrap(),
+		test_root(async |outside| current_deadline(outside, &rig.store, &placed, false).await)
+			.await
+			.unwrap(),
 		(deadline.timestamp(), Some("claim".into()))
 	);
 	owner.commit().await.unwrap();
@@ -1138,7 +1148,9 @@ async fn stale_volume_gone_revalidates_locked_heartbeat_after_concurrent_renewal
 	.unwrap();
 	tx2.commit().await.unwrap();
 	assert_eq!(
-		current_deadline(&rig.store, &placed, false).await.unwrap(),
+		test_root(async |outside| current_deadline(outside, &rig.store, &placed, false).await)
+			.await
+			.unwrap(),
 		(
 			(renewed_at + LEASE_DURATION).timestamp(),
 			Some("claim-vg".into())
@@ -1157,10 +1169,9 @@ async fn stale_volume_gone_revalidates_locked_heartbeat_after_concurrent_renewal
 	assert_eq!(slot.pod.unwrap().state, PodState::Running);
 	let commands = rig.commands(layer).await;
 	assert!(
-		!commands.iter().any(|c| matches!(
-			c,
-			Command::ReturnReservation { .. } | Command::StopPod { .. }
-		)),
+		!commands
+			.iter()
+			.any(|c| matches!(c, Command::ReturnReservation | Command::StopPod { .. })),
 		"stale VolumeGone must not queue ReturnReservation or StopPod: {commands:?}"
 	);
 }

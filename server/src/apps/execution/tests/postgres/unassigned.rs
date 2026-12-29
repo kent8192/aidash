@@ -520,18 +520,25 @@ async fn a_finishing_run_tells_the_model_once_then_abandons_and_completes(
 	// The worker has a Run Input ledger. An origin row alone does not make
 	// this child one of the Run's outputs (ADR 0221).
 	let run_id = run_of(&store, parent.id).await;
-	let run = store.run(&ACME, run_id).await.unwrap();
-	let step = aidash_server::authorization::execution::Step::begin(&f, &run)
-		.await
-		.unwrap();
+	let run =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run_id).await)
+			.await
+			.unwrap();
+	let step = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::execution::Step::begin(outside, &f, &run).await
+	})
+	.await
+	.unwrap();
 	let mut input = new_task();
 	input.title = "Nobody's".into();
 	input.parent_id = Some(parent.id);
-	let child = step
-		.home(f.clone())
-		.create_task("worker-child", &input)
-		.await
-		.unwrap();
+	let child = aidash_server::database::test_root(async |outside| {
+		step.home(f.clone())
+			.create_task(outside, "worker-child", &input)
+			.await
+	})
+	.await
+	.unwrap();
 	step.commit().await.unwrap();
 	let harness = aidash_server::harness::Harness {
 		federation: f.clone(),

@@ -1,6 +1,6 @@
 //! End-to-end PostgreSQL + real-router integration tests for App API Aidash
 //! data, Placement-scoped tokens, Read Coalescing, Run Read dependencies,
-//! >16 MiB streaming Drive content, `notify`, and schema read-only invariants
+//! streaming Drive content over 16 MiB, `notify`, and schema read-only invariants
 //! (#1866 V1–V6).
 #![allow(clippy::disallowed_methods)] // Fixtures inspect/seed rows outside a tenancy scope.
 
@@ -278,7 +278,10 @@ async fn tasks_kanban_column_belongs_to_the_boards_exact_root(
 	use aidash_application::tenancy::TEST_FIXTURE;
 	use reinhardt::query::{Alias, Expr};
 	let store = &env.federation.store;
-	let first = store.task(&TEST_FIXTURE, earlier.task_id).await.unwrap();
+	let first =
+		test_root(async |outside| store.task(outside, &TEST_FIXTURE, earlier.task_id).await)
+			.await
+			.unwrap();
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let inserted = execute_fresh_row(
 		tx.as_mut(),
@@ -478,7 +481,7 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	// Only a judgment of the Goal the Task has now is served.
 	let verdict = |goal: &str, verdict: &str| {
 		json!({
-			"run_id": run_alpha,
+			"run_id": run_alpha.id,
 			"response_epoch": 0,
 			"goal": goal,
 			"judgment": { "verdict": verdict, "reason": "checked" },
@@ -1076,9 +1079,11 @@ async fn duty_firings_count_event_starts_once_but_keep_deliveries_and_clock_tick
 		.unwrap();
 		tx.commit().await.unwrap();
 	}
-	let pass = crate::apps::workspaces::services::duties::pass(&env.federation, Utc::now())
-		.await
-		.unwrap();
+	let pass = test_root(async |outside| {
+		crate::apps::workspaces::services::duties::pass(outside, &env.federation, Utc::now()).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(pass.settled, 3);
 
 	let result = env
@@ -1219,8 +1224,9 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 		.execute(env.driver())
 		.await
 		.unwrap();
+	let own_token = script_token(&env, &bob, &run_beta, &beta);
 	for (offset, path, version) in [(0, "secret.txt", 201), (1, "z-002", 200)] {
-		let (status, page)=graphql_token(&env,&run_token,
+		let (status, page)=graphql_token(&env,&own_token,
 			r#"query($n:String!,$start:Int!){ drive(node:$n,limit:1,offset:$start){files{path} versions{version} total} }"#,
 			json!({"n":beta,"start":offset})).await;
 		assert_eq!(status, 200);
@@ -1799,7 +1805,7 @@ async fn catalog_decisions_include_dependency_only_approvals_until_the_dependenc
 		"config":{"model":{"id":"review-model","version":"1.0.0"},
 			"instructions":"Wait","bindings":[{"kind":"tool","target":{
 				"registry_deployment":env.federation.config.deployment,"id":"review-tool","version":"1.0.0"},
-				"narrow":{}}],"remove_default":[]}});
+				"narrow":{}}],"remove_default":[],"exposure":{"version":"deferred@1"}}});
 	sqlx::query("INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme','review-agent','1.0.0','agent',$1)")
 		.bind(agent).execute(env.driver()).await.unwrap();
 	let indirect = create_catalog_request(&env, &node, &alice, "review-agent").await;
@@ -1887,7 +1893,7 @@ async fn reaching_token(
 	let tool = ("acme.reader", format!("1.0.{version}"));
 	let tool = (tool.0, tool.1.as_str());
 	let reads = ["tasks", "runs", "spend", "settings"].map(|kind| format!("aidash:{kind}"));
-	flows::seed_tool(env, node, tool, json!([{ "read": reads, "to": "bell" }])).await;
+	flows::seed_tool(env, tool, json!([{ "read": reads, "to": "bell" }])).await;
 	for source in sources {
 		flows::approve(env, node, tool, (source, "bell"), None).await;
 	}
@@ -2517,8 +2523,9 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 	// Rights are read live: a viewer who loses the Node loses the report.
 	env.replace_policy(&auth, tenant, two_node_policy(tenant, Some(&beta)))
 		.await;
-	let (_, refused) = graphql_token(&env, &both, query, json!({"node":alpha})).await;
-	assert!(refused["errors"].is_array(), "{refused}");
+	let (status, refused) = graphql_token(&env, &both, query, json!({"node":alpha})).await;
+	assert_eq!(status, 403, "{refused}");
+	assert_eq!(refused, json!({"error": "forbidden"}));
 }
 
 #[rstest]
@@ -2703,13 +2710,15 @@ async fn a_completed_task_tells_when_it_was_settled(#[from(database)] database: 
 	assert_eq!(completed_at().await["completedAt"], Value::Null);
 	let before = Utc::now();
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let task = store.task(&scope, run.task_id).await.unwrap();
+	let task = test_root(async |outside| store.task(outside, &scope, run.task_id).await)
+		.await
+		.unwrap();
 	let mut tx = store
 		.pool
 		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	crate::apps::workspaces::models::Task::complete(tx.as_mut(), &task, "Done", "done")
+	crate::apps::workspaces::models::Task::complete(tx.as_mut(), &task, "Done", "done", None)
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();

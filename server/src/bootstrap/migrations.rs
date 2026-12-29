@@ -54,6 +54,18 @@ pub(super) fn cell_aliases<'a>(names: impl Iterator<Item = &'a String>) -> Resul
 	Ok(cells)
 }
 
+async fn connect_with_credentials(url: &str) -> Result<DatabaseConnection> {
+	let options = crate::database::workload::options_with_credentials(url).await?;
+	let pool = sqlx::postgres::PgPoolOptions::new()
+		.max_connections(2)
+		.connect_with(options)
+		.await
+		.map_err(|_| Error::Unavailable("Failed to connect to PostgreSQL".into()))?;
+	Ok(DatabaseConnection::new(std::sync::Arc::new(
+		reinhardt::db::backends::dialect::PostgresBackend::new(pool),
+	)))
+}
+
 /// All entry points hold the same transaction-scoped lock for the complete run,
 /// including creation of the native ledger. Dropping the transaction on errors
 /// or cancellation releases it; no session lock can leak into the pool.
@@ -67,11 +79,18 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 	while !crate::database::workload::reachable(url).await? {
 		tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 	}
-	let connection = DatabaseConnection::connect_postgres_or_create(url)
-		.await
-		.map_err(|_| {
+	let policy = crate::database::workload::current_auth_policy()?;
+	let connection = if policy.mode == aidash_domain::workload::DatabaseAuthMode::CloudSqlIam {
+		connect_with_credentials(url).await.map_err(|_| {
 			Error::Unavailable("Failed to connect to PostgreSQL migration database".into())
-		})?;
+		})?
+	} else {
+		DatabaseConnection::connect_postgres_or_create(url)
+			.await
+			.map_err(|_| {
+				Error::Unavailable("Failed to connect to PostgreSQL migration database".into())
+			})?
+	};
 	let mut schema_lock = connection.begin().await?;
 	let (sql, values) = Query::select()
 		.expr(SimpleExpr::FunctionCall(
@@ -135,7 +154,8 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 		refuse_fake_baseline_rollback(context, &applied, &migrations)?;
 	}
 	let mut native = context.clone();
-	native.set_option("database".into(), verified);
+	let migrate_url = crate::database::workload::authenticated_url(&verified).await?;
+	native.set_option("database".into(), migrate_url);
 	native.set_option(
 		"migrations-dir".into(),
 		directory.to_string_lossy().into_owned(),
@@ -212,7 +232,7 @@ pub(super) async fn ledger_status(url: &str, roots: &[PathBuf]) -> Result<Ledger
 	if !crate::database::workload::reachable(url).await? {
 		return Ok(LedgerStatus::DatabaseUnavailable);
 	}
-	let connection = match DatabaseConnection::connect_postgres(url).await {
+	let connection = match connect_with_credentials(url).await {
 		Ok(connection) => connection,
 		Err(_) => return Ok(LedgerStatus::DatabaseUnavailable),
 	};

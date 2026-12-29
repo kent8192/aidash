@@ -465,7 +465,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 				Effect::ChildGoal { child, goal } => {
 					use crate::apps::workspaces::repositories::goals;
 					let task = goals::locked_task(&mut **self.access.tx, child).await?;
-					goals::change(
+					crate::apps::identity::services::goal_edits::change(
 						&mut **self.access.tx,
 						&task,
 						owner,

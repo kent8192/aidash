@@ -1066,8 +1066,8 @@ async fn establish_delegated_read(world: &World, created: usize) -> Task {
 		.expect("the coordinator read the delegated message");
 	assert_eq!(read["status"], "COMPLETED", "{read}");
 	assert!(read["result"].get("error").is_none(), "{read}");
-	let observed: Value =
-		serde_json::from_str(read["result"]["content"].as_str().unwrap()).unwrap();
+	let payload = aidash_domain::agent_result::payload(&read["result"]);
+	let observed: Value = serde_json::from_str(payload["content"].as_str().unwrap()).unwrap();
 	assert_eq!(observed["content"], "Done", "{read}");
 	assert_eq!(observed["id"], message.to_string(), "{read}");
 	let reads: Vec<(String, Uuid)> = sqlx::query_as(

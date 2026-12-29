@@ -53,8 +53,10 @@ impl PermissionRepository for Repository<'_> {
 		let actor = self.actor.clone();
 		Box::pin(async move {
 			let tenancy = actor.tenancy()?;
+			let checked = actor.checked_source(outside, pool).await?;
 			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
 				Box::pin(async move {
+					tx.checked_actor = checked;
 					let mut scope = Scope {
 						policy,
 						node,
@@ -122,7 +124,10 @@ impl PermissionScope for Scope<'_> {
 		{
 			return Ok(Some(false));
 		}
-		if aidash_application::registry::system::builtin_reference(entry) {
+		if aidash_application::registry::system::builtin_reference(entry)
+			|| crate::apps::identity::repositories::catalog_approvals::needs_no_approval(
+				&self.node, entry,
+			)? {
 			crate::apps::registry::repositories::bindings::system_definition(
 				self.tx, &self.node, entry,
 			)

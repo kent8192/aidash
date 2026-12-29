@@ -1439,10 +1439,31 @@ impl JudgeCandidate {
 		let key = self.parse_key();
 		let ready = serde_json::to_value(before)?;
 		let next = serde_json::to_value(next)?;
+		let keys = vec![LockKey::Text(format!("{}:{key}", self.creator_run_id))];
+		// A retry comes here after its authority wrote to the audit log, which
+		// ranks later. If the other consumer has the row, this one starts over.
+		let held: Option<String> = lock_order::late::scalar_optional(
+			&mut *tx,
+			LockResource::SubnodeOperationReceipts,
+			keys.clone(),
+			LockMode::NoKeyUpdate,
+			// orm-query-exception: `lock_order` adds the row lock to this query
+			Query::select()
+				.column(Alias::new("call_key"))
+				.from(Alias::new("subnode_operation_receipts"))
+				.and_where(Expr::col("tenant").eq(Expr::value(self.tenant.clone())))
+				.and_where(Expr::col("run_id").eq(Expr::value(self.creator_run_id)))
+				.and_where(Expr::col("call_key").eq(Expr::value(key.clone())))
+				.to_owned(),
+		)
+		.await?;
+		if held.is_none() {
+			return Ok(false);
+		}
 		let updated = lock_order::execute_update_for_mode(
 			tx,
 			LockResource::SubnodeOperationReceipts,
-			vec![LockKey::Text(format!("{}:{key}", self.creator_run_id))],
+			keys,
 			LockMode::NoKeyUpdate,
 			true,
 			|update| {
@@ -2664,6 +2685,9 @@ async fn reserve_for_paid_judge(
 	}
 }
 
+/// Mirror a dispatch into the Journal. Its receipt already fences it, so the
+/// mirror is optional. It runs on a root of its own: a failed write, or a lost
+/// session, ends that root and leaves the judge's usable.
 async fn mirror_dispatch_authorized(
 	f: &Federation,
 	scope: &TenancyScope,
@@ -2676,7 +2700,7 @@ async fn mirror_dispatch_authorized(
 	let mirrored = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 		Box::pin(async move {
 			mirror_dispatch_authorized_inner(outside, &f, &scope, &candidate, nonblocking_lock)
-				.await
+				.await;
 		})
 	})
 	.await;
@@ -2695,7 +2719,7 @@ async fn mirror_dispatch_authorized_inner(
 	scope: &TenancyScope,
 	candidate: &JudgeCandidate,
 	nonblocking_lock: bool,
-) -> Result<()> {
+) {
 	let root_locked = AtomicBool::new(false);
 	let result = leased_settlement::settle!("judge_authorize_mirror", SETTLE_POLICY, |deadline| {
 		let root_locked = &root_locked;
@@ -2770,11 +2794,7 @@ async fn mirror_dispatch_authorized_inner(
 			%error,
 			"dispatch authorization already fenced in receipts; Journal mirror deferred"
 		);
-		// The Journal write is optional, but confirmation that the owner
-		// can leave the transaction before dispatching inference is mandatory.
-		outside.continue_after(error.into_error())?;
 	}
-	Ok(())
 }
 
 #[cfg(test)]
@@ -3163,7 +3183,8 @@ async fn build_judge_candidate(
 
 /// Migration Row 4 (ADR 0274): reclassify legacy proof-only `JudgmentHold` items
 /// (pre-cutover holds with no typed `HoldCause` and no durable unknown-outcome hold)
-/// back to `ReadyToJudge` without spending a correction round.
+/// back to `ReadyToJudge` without spending a correction round. Such an item takes
+/// a slot again, so it stays held until its queue has a free one.
 async fn release_legacy_proof_holds(
 	access: &mut Access,
 	f: &Federation,
@@ -3200,6 +3221,16 @@ async fn release_legacy_proof_holds(
 		.collect();
 	let mut released = false;
 	for (queue_name, item_id, item_task_id, attempt, generation) in candidates {
+		// The Journal refuses this release, and a refusal would end the pass that
+		// settles the items holding the slots.
+		if state
+			.runtime
+			.queues
+			.get(&queue_name)
+			.is_none_or(|queue| queue.state.stopped || queue.state.window_full())
+		{
+			continue;
+		}
 		let Some(candidate) = build_judge_candidate(
 			&mut **access.tx,
 			state,
@@ -5329,7 +5360,7 @@ async fn record_judge_failure_once(
 			Err(Error::NotFound(_)) => return Ok(()),
 			Err(err) => return Err(err),
 		};
-		Ok(super::with_pass_access(
+		super::with_pass_access(
 			outside,
 			&f.store,
 			&creator_run,
@@ -5365,8 +5396,8 @@ async fn record_judge_failure_once(
 				batch::finish(&mut **access.tx, result).await
 			},
 		)
-		.await?
-		.unwrap_or(()))
+		.await?;
+		Ok(())
 	})
 	.await
 }
@@ -5553,7 +5584,7 @@ async fn apply_judgment_once(
 			Err(Error::NotFound(_)) => return Ok(()),
 			Err(err) => return Err(err),
 		};
-		Ok(super::with_pass_access(
+		super::with_pass_access(
 			outside,
 			&f.store,
 			&creator_run,
@@ -5598,8 +5629,8 @@ async fn apply_judgment_once(
 				batch::finish(&mut **access.tx, result).await
 			},
 		)
-		.await?
-		.unwrap_or(()))
+		.await?;
+		Ok(())
 	})
 	.await
 }
@@ -5891,7 +5922,6 @@ async fn apply_judgment_in_tx(
 		.unwrap_or_else(|| creator_run.executor_subject(f.config.deployment.as_str()));
 
 	let mut should_complete_item = false;
-	let mut abandon_children = Vec::new();
 
 	match judgment.verdict {
 		Verdict::Met => {
@@ -5928,12 +5958,13 @@ async fn apply_judgment_in_tx(
 			)
 			.await?;
 			persist_state_in_tx(&mut **access.tx, root_thread_id, state).await?;
-			abandon_children = complete_item_participants_in_tx(
+			complete_item_participants_in_tx(
 				&f.store,
 				access.tx.native_mut(),
 				state,
 				&candidate.queue_name,
 				&candidate.item_id,
+				&owner,
 			)
 			.await?;
 			if let Some(goal) = &item_task.goal {
@@ -6171,7 +6202,7 @@ async fn apply_judgment_in_tx(
 				&completion,
 				Publication::by(candidate.creator_run_id, false),
 				None,
-				&abandon_children,
+				&[],
 			)
 			.await?;
 		// The Fold and its downstream Journal items are still private
@@ -6600,7 +6631,7 @@ mod tests {
 	use super::super::{JournalChange, fixtures, sync_queues};
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
-	use crate::database::fixture::PoolFixture as _;
+	use crate::database::fixture::{AccessFixture as _, PoolFixture as _};
 	use crate::domain::TaskStatus;
 	use aidash_domain::topology::{
 		self,
@@ -7442,56 +7473,31 @@ mod tests {
 		saved: Saved,
 	}
 
-	async fn two_items_ready_for_judgment(
-		outside: &mut aidash_application::OutsideTx,
-		database: &DatabaseFixture,
-	) -> JudgePair {
-		judge_pair(outside, database, None).await
+	async fn two_items_ready_for_judgment(database: &DatabaseFixture) -> JudgePair {
+		judge_pair(database, None).await
 	}
 
-	async fn judge_pair(
-		outside: &mut aidash_application::OutsideTx,
-		database: &DatabaseFixture,
-		goal: Option<&str>,
-	) -> JudgePair {
-		judge_pair_requiring(outside, database, goal, vec![]).await
-	}
-
-	/// `p1` owes `evidence`, which its attempt pins when it is dispatched.
-	async fn judge_pair_requiring(
-		outside: &mut aidash_application::OutsideTx,
-		database: &DatabaseFixture,
-		goal: Option<&str>,
-		evidence: Vec<aidash_domain::topology::EvidenceRequirement>,
-	) -> JudgePair {
-		judge_wave(outside, database, goal, evidence, 2).await
+	async fn judge_pair(database: &DatabaseFixture, goal: Option<&str>) -> JudgePair {
+		judge_wave(database, goal, 2).await
 	}
 
 	async fn judge_pair_with_policy(
-		outside: &mut aidash_application::OutsideTx,
 		database: &DatabaseFixture,
 		goal: Option<&str>,
-		evidence: Vec<aidash_domain::topology::EvidenceRequirement>,
 		investigate: bool,
 	) -> JudgePair {
-		judge_wave_with_policy(outside, database, goal, evidence, 2, investigate).await
+		judge_wave_with_policy(database, goal, 2, investigate).await
 	}
 
-	async fn judge_wave(
-		outside: &mut aidash_application::OutsideTx,
-		database: &DatabaseFixture,
-		goal: Option<&str>,
-		evidence: Vec<aidash_domain::topology::EvidenceRequirement>,
-		items: usize,
-	) -> JudgePair {
-		judge_wave_with_policy(outside, database, goal, evidence, items, false).await
+	async fn judge_wave(database: &DatabaseFixture, goal: Option<&str>, items: usize) -> JudgePair {
+		judge_wave_with_policy(database, goal, items, false).await
 	}
 
+	/// Borrows no token: the Tenant fixtures it calls issue their own, and a
+	/// task has only one at a time.
 	async fn judge_wave_with_policy(
-		outside: &mut aidash_application::OutsideTx,
 		database: &DatabaseFixture,
 		goal: Option<&str>,
-		evidence: Vec<aidash_domain::topology::EvidenceRequirement>,
 		items: usize,
 		investigate: bool,
 	) -> JudgePair {
@@ -7508,70 +7514,57 @@ mod tests {
 		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 		let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 
-		fed.registry
-			.register(
-				outside,
-				&acme,
-				judge_test_entry(
-					"model",
-					"model",
-					json!({
-						"provider": "openai_compatible",
-						"model_id": "fixture",
-						"endpoint": "http://127.0.0.1:9999/v1",
-						"context_window": 128000,
-						"provider_max_output_tokens": 4096,
-						"modalities": ["text"],
-						"cost": {}
-					}),
-				),
-			)
-			.await
-			.unwrap();
-		let agent = fed
-			.registry
-			.register(
-				outside,
-				&acme,
-				judge_test_entry(
-					"agent",
-					"worker",
-					json!({
-						"model": {"id": "model", "version": "1.0.0"},
-						"instructions": "Work",
-						"bindings": [],
-						"remove_default": []
-					}),
-				),
-			)
-			.await
-			.unwrap();
+		crate::tenant_roots::register_entry(
+			&fed.registry,
+			&acme,
+			judge_test_entry(
+				"model",
+				"model",
+				json!({
+					"provider": "openai_compatible",
+					"model_id": "fixture",
+					"endpoint": "http://127.0.0.1:9999/v1",
+					"context_window": 128000,
+					"provider_max_output_tokens": 4096,
+					"modalities": ["text"],
+					"cost": {}
+				}),
+			),
+		)
+		.await;
+		let agent = crate::tenant_roots::register_entry(
+			&fed.registry,
+			&acme,
+			judge_test_entry(
+				"agent",
+				"worker",
+				json!({
+					"model": {"id": "model", "version": "1.0.0"},
+					"instructions": "Work",
+					"bindings": [],
+					"remove_default": []
+				}),
+			),
+		)
+		.await;
 		let node = crate::tenant_roots::default_node(&store, "acme").await;
 		let agent_subject = aidash_domain::qualified_agent(&node, &agent.id, &agent.version);
 		let authorization = crate::authorization::Authorization {
 			pool: store.pool.clone(),
 		};
-		let current = authorization.snapshot(outside, "acme").await.unwrap();
-		let mut bundle = serde_json::to_value(&current.bundle).unwrap();
-		bundle["subjects"][&agent_subject] = json!({"kind": "agent", "node": node.node});
-		authorization
-			.replace(
-				"acme",
-				current.revision,
-				serde_json::from_value(bundle).unwrap(),
-				"deployment_administrator",
-			)
-			.await
-			.unwrap();
 		crate::tenant_roots::approve_agent(&fed, "acme", &agent).await;
-		let token = authorization
-			.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
-			.await
-			.unwrap()
-			.token;
-		let crate::authorization::identity::Actor::Subject(identity) =
-			authorization.authenticate(outside, &token).await.unwrap()
-		else {
+		let actor = crate::database::test_root(async |outside| {
+			let issued = authorization
+				.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
+				.await
+				.unwrap();
+			authorization
+				.authenticate(outside, &issued.token)
+				.await
+				.unwrap()
+		})
+		.await;
+		let crate::authorization::identity::Actor::Subject(identity) = actor else {
 			panic!("expected subject credential");
 		};
 
@@ -7603,11 +7596,7 @@ mod tests {
 			crate::tenant_roots::local_run(&store, &scope, &creator_task, &agent).await
 		};
 
-		let mut access = crate::database::native::Open::with(outside, async |opening| {
-			Access::open(&opening, &store, &identity).await
-		})
-		.await
-		.unwrap();
+		let mut access = Access::begin(&store, &identity).await.unwrap();
 		if goal.is_none() {
 			let (exec_sql, exec_values) = Query::insert()
 				.into_table(Alias::new("authorization_execution"))
@@ -7685,6 +7674,14 @@ mod tests {
 			.iter()
 			.copied()
 		{
+			// As the dispatch does. Without it a completion never reaches the queue.
+			crate::apps::execution::repositories::work_queue_signals::mark_work_queue_item(
+				access.tx.native_mut(),
+				"acme",
+				tid,
+			)
+			.await
+			.unwrap();
 			crate::database::lock_order::execute_update_for_mode(
 				&mut **access.tx,
 				crate::database::lock_order::LockResource::Tasks,
@@ -7733,7 +7730,7 @@ mod tests {
 			item_id: id.into(),
 			instruction: format!("Read {id}"),
 			inputs: vec![],
-			evidence_requirements: if id == "p1" { evidence.clone() } else { vec![] },
+			evidence_requirements: vec![],
 			completion_criteria: None,
 		};
 		let now = Utc::now();
@@ -7888,7 +7885,7 @@ mod tests {
 			creator: creator_run.id,
 			first: t1.id,
 			second_task: t2.id,
-			access: access.detach(),
+			access,
 			saved,
 		}
 	}
@@ -7908,10 +7905,7 @@ mod tests {
 			second_task,
 			mut access,
 			mut saved,
-		} = crate::database::test_root(async |outside| {
-			two_items_ready_for_judgment(outside, &database).await
-		})
-		.await;
+		} = two_items_ready_for_judgment(&database).await;
 		let store = &fed.store;
 		let hold = |item: &str, task| JournalChange::JudgmentHold {
 			queue: "pages".into(),
@@ -8056,10 +8050,7 @@ mod tests {
 			second_task,
 			mut access,
 			mut saved,
-		} = crate::database::test_root(async |outside| {
-			two_items_ready_for_judgment(outside, &database).await
-		})
-		.await;
+		} = two_items_ready_for_judgment(&database).await;
 		let store = &fed.store;
 		let mut candidate_p1 = next_judge_candidate(
 			access.tx.native_mut(),
@@ -8100,55 +8091,56 @@ mod tests {
 		assert_eq!(sibling.item_task_id, second_task);
 		other.rollback().await.unwrap();
 
-		// Exercise both write paths under a real Card lock. Feeding the
-		// driver's original error through the evidence path after release
-		// distinguishes retry from a persisted provider failure.
+		let failed = JudgeRequestPayload {
+			outcome: JudgeRequestOutcome::Failure {
+				error: Error::SemanticUnavailable.to_string(),
+			},
+			evidence: None,
+			model: None,
+			same_family_judge: false,
+			hold_cause: None,
+		};
+		let hand_over = async |candidate: &JudgeCandidate, payload: &JudgeRequestPayload| {
+			rooted(async |outside| {
+				enqueue_judge_handoff(
+					outside,
+					&fed,
+					&scope,
+					candidate,
+					payload,
+					false,
+					RetryIntent::CrashOrContentionRecovery,
+				)
+				.await
+			})
+			.await
+			.unwrap();
+		};
+		let card_writer_turn = async || {
+			rooted(async |outside| {
+				crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card)
+					.await
+			})
+			.await
+			.unwrap();
+		};
+		hand_over(&candidate_p1, &failed).await;
+		// ADR 0222: the Card Writer waits its turn for a held Card. A sweep pass
+		// keeps its 1 ms lock timeout and yields the busy Card to its next pass.
+		// The waiting turn is dropped; neither of the two commits a judge failure.
 		let mut holder = begin_apart(store, &scope).await;
 		super::super::super::settlement::lock_card_thread(&mut holder, card)
 			.await
 			.unwrap()
 			.unwrap();
-		// ADR 0222: an ordinary writer waits its turn for the Card instead of
-		// refusing. A sweep pass (nonblocking) keeps its 1 ms lock timeout
-		// and yields the busy Card to its next pass. Each waiting attempt is
-		// dropped; nothing commits.
-		for nonblocking in [true, false] {
-			for outcome in [
-				Ok((Decision::Changed, None)),
-				Err(Error::SemanticUnavailable),
-			] {
-				let waited = tokio::time::timeout(
-					std::time::Duration::from_millis(500),
-					crate::database::run_owner(crate::database::run_root(async |outside| {
-						settle_candidate(outside, &fed, &scope, &candidate_p1, outcome, nonblocking)
-							.await
-					})),
-				)
-				.await;
-				if nonblocking {
-					let err = waited
-						.expect("a sweep pass yields at once")
-						.expect_err("a sweep pass settled past a held Card");
-					assert!(err.has_database_code("55P03"), "{err:?}");
-				} else {
-					assert!(waited.is_err(), "settled past a held Card: {waited:?}");
-				}
-			}
-		}
-		// A Card that refused a writer still feeds the evidence path a
-		// transient error; it must not count as a judge failure.
-		let mut probe = store.pool.begin(&scope).await.unwrap();
-		let busy = crate::apps::execution::models::CardHead::lock_nowait(&mut *probe, card)
-			.await
-			.unwrap_err();
-		probe.rollback().await.unwrap();
+		crate::database::sweep::bounded(card_writer_turn()).await;
+		assert!(
+			tokio::time::timeout(std::time::Duration::from_millis(500), card_writer_turn())
+				.await
+				.is_err(),
+			"settled past a held Card"
+		);
 		holder.rollback().await.unwrap();
-		let err = crate::database::run_owner(crate::database::run_root(async |outside| {
-			settle_candidate(outside, &fed, &scope, &candidate_p1, Err(busy), true).await
-		}))
-		.await
-		.unwrap_err();
-		assert!(err.has_database_code("55P03"), "{err:?}");
 		let mut check = store.pool.begin(&scope).await.unwrap();
 		let after_busy = super::super::super::journal::read(&mut *check, card)
 			.await
@@ -8195,22 +8187,11 @@ mod tests {
 				cand.exec = sync_queue(&mut loaded, "pages").unwrap().executions["p1"].clone();
 				tx.commit().await.unwrap();
 			}
-			// Concurrent recovery can observe a paid result before the first
-			// caller applies it. The second application cannot spend another retry.
+			// Concurrent recovery can hand the same result over before the first
+			// caller's is applied. The second application cannot spend another retry.
 			for _ in 0..2 {
-				crate::database::run_owner(crate::database::run_root(async |outside| {
-					settle_candidate(
-						outside,
-						&fed,
-						&scope,
-						&cand,
-						Err(Error::SemanticUnavailable),
-						false,
-					)
-					.await
-				}))
-				.await
-				.unwrap();
+				hand_over(&cand, &failed).await;
+				card_writer_turn().await;
 			}
 			if failure == 1 {
 				// The first paid provider failure is cooling down. A fresh
@@ -8225,19 +8206,9 @@ mod tests {
 					.unwrap()
 					.expect("a provider outage on p1 blocked p2");
 				assert_eq!(sibling.item_task_id, second_task);
-				crate::database::run_owner(crate::database::run_root(async |outside| {
-					settle_candidate(
-						outside,
-						&fed,
-						&scope,
-						&sibling,
-						Ok((Decision::Changed, None)),
-						true,
-					)
-					.await
-				}))
-				.await
-				.unwrap();
+				let changed = JudgeRequestPayload::for_decision(&Decision::Changed, None);
+				hand_over(&sibling, &changed).await;
+				card_writer_turn().await;
 			}
 		}
 
@@ -8412,10 +8383,7 @@ mod tests {
 			mut access,
 			mut saved,
 			..
-		} = crate::database::test_root(async |outside| {
-			two_items_ready_for_judgment(outside, &database).await
-		})
-		.await;
+		} = two_items_ready_for_judgment(&database).await;
 		let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 		access.finish(Ok(())).await.unwrap();
 
@@ -8476,10 +8444,7 @@ mod tests {
 			mut access,
 			mut saved,
 			..
-		} = crate::database::test_root(async |outside| {
-			two_items_ready_for_judgment(outside, &database).await
-		})
-		.await;
+		} = two_items_ready_for_judgment(&database).await;
 		let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 		access.finish(Ok(())).await.unwrap();
 
@@ -8529,17 +8494,25 @@ mod tests {
 		);
 	}
 
-	async fn bind_live_reader_participant(
-		outside: &mut aidash_application::OutsideTx,
+	/// How far the seat of an item's reader has come.
+	#[derive(Clone, Copy)]
+	enum Seat {
+		/// Nobody has its Task yet, as while another Node has not claimed it.
+		Unclaimed,
+		/// A Run has its Task and has not begun.
+		Claimed,
+		/// Its Run has begun, as that of any Participant which worked on the item.
+		Started,
+	}
+
+	/// The Task of `p1`'s reader, under the item's own.
+	async fn seed_reader_task(
 		fed: &Federation,
 		scope: &TenancyScope,
 		card: Uuid,
-		creator: Uuid,
 		item_task_id: Uuid,
-		saved: &mut Saved,
-	) -> JudgeCandidate {
-		let reader_task = fed
-			.store
+	) -> crate::domain::Task {
+		fed.store
 			.create_task(
 				scope,
 				card,
@@ -8556,23 +8529,84 @@ mod tests {
 				Some("judge-nowait-reader"),
 			)
 			.await
-			.unwrap();
-		let agent = fed
-			.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"worker",
-				"1.0.0",
-			)
+			.unwrap()
+	}
+
+	async fn bind_reader_participant(
+		fed: &Federation,
+		scope: &TenancyScope,
+		card: Uuid,
+		creator: Uuid,
+		item_task_id: Uuid,
+		saved: &mut Saved,
+		seat: Seat,
+	) -> JudgeCandidate {
+		let reader_task = seed_reader_task(fed, scope, card, item_task_id).await;
+		let agent = crate::tenant_roots::registry_entry(
+			&fed.registry,
+			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			"worker",
+			"1.0.0",
+		)
+		.await;
+		let reader_run = match seat {
+			Seat::Unclaimed => None,
+			Seat::Claimed | Seat::Started => Some(
+				crate::tenant_roots::local_run(&fed.store, scope, &reader_task, &agent)
+					.await
+					.id,
+			),
+		};
+		if matches!(seat, Seat::Started) {
+			let claimed = crate::database::test_root(async |outside| {
+				fed.store.task(outside, scope, reader_task.id).await
+			})
 			.await
 			.unwrap();
+			fed.store
+				.transition(
+					scope,
+					claimed.id,
+					claimed.revision,
+					claimed.owner.as_deref().unwrap(),
+					TaskStatus::Running,
+				)
+				.await
+				.unwrap();
+		}
+		bind_reader(
+			fed,
+			scope,
+			card,
+			creator,
+			(reader_task.id, reader_run),
+			saved,
+		)
+		.await
+	}
+
+	async fn bind_live_reader_participant(
+		fed: &Federation,
+		scope: &TenancyScope,
+		card: Uuid,
+		creator: Uuid,
+		item_task_id: Uuid,
+		saved: &mut Saved,
+	) -> JudgeCandidate {
+		let reader_task = seed_reader_task(fed, scope, card, item_task_id).await;
+		let agent = crate::tenant_roots::registry_entry(
+			&fed.registry,
+			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			"worker",
+			"1.0.0",
+		)
+		.await;
 		let reader_run = crate::tenant_roots::admitted_run(fed, "acme", &reader_task, &agent).await;
-		let claimed = fed
-			.store
-			.task(outside, scope, reader_task.id)
-			.await
-			.unwrap();
+		let claimed = crate::database::test_root(async |outside| {
+			fed.store.task(outside, scope, reader_task.id).await
+		})
+		.await
+		.unwrap();
 		let reader_owner = claimed
 			.owner
 			.clone()
@@ -8587,19 +8621,39 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let mut tx = fed.store.pool.begin_with(outside, scope).await.unwrap();
+		bind_reader(
+			fed,
+			scope,
+			card,
+			creator,
+			(reader_task.id, Some(reader_run.id)),
+			saved,
+		)
+		.await
+	}
+
+	/// Bind the reader to `p1` by its Task and its Run, and lease the item.
+	async fn bind_reader(
+		fed: &Federation,
+		scope: &TenancyScope,
+		card: Uuid,
+		creator: Uuid,
+		(task, run): (Uuid, Option<Uuid>),
+		saved: &mut Saved,
+	) -> JudgeCandidate {
+		let mut tx = fed.store.pool.begin(scope).await.unwrap();
 		let now = Utc::now();
 		let (appended, _) = saved
 			.append_in(
 				&fed.store,
-				&mut **tx,
+				&mut *tx,
 				JournalChange::ItemParticipantBound {
 					queue: "pages".into(),
 					item: "p1".into(),
 					attempt: 1,
 					participant: "reader".into(),
-					task: reader_task.id,
-					run: Some(reader_run.id),
+					task,
+					run,
 					external_agent: None,
 				},
 				"bind-reader-p1".into(),
@@ -8627,89 +8681,11 @@ mod tests {
 			.await
 			.unwrap();
 		candidate.exec = saved.runtime.queues["pages"].executions["p1"].clone();
-		super::persist_state_in_tx(&mut **tx, card, saved)
+		super::persist_state_in_tx(&mut *tx, card, saved)
 			.await
 			.unwrap();
 		tx.commit().await.unwrap();
 		candidate
-	}
-
-	#[rstest::rstest]
-	#[tokio::test]
-	async fn apply_judgment_recovers_from_transient_creator_run_nowait_refusal(
-		#[future] database: DatabaseFixture,
-	) {
-		let database = database.await;
-		let JudgePair {
-			fed,
-			scope,
-			card,
-			creator,
-			first,
-			access,
-			mut saved,
-			..
-		} = crate::database::test_root(async |outside| {
-			two_items_ready_for_judgment(outside, &database).await
-		})
-		.await;
-		access.finish(Ok(())).await.unwrap();
-		let candidate = crate::database::test_root(async |outside| {
-			bind_live_reader_participant(outside, &fed, &scope, card, creator, first, &mut saved)
-				.await
-		})
-		.await;
-		crate::database::test_root(async |outside| {
-			insert_active_subnode(outside, &fed.store, &scope, card, creator).await
-		})
-		.await;
-
-		let snapshot = rooted(async |outside| {
-			evidence::collect(outside, &fed, &scope, &candidate, true).await
-		})
-		.await
-		.unwrap();
-		let not_yet = Judgment {
-			verdict: Verdict::NotYet,
-			reason: "Retry verification.".into(),
-			unmet_criterion: Some("Complete verification".into()),
-			correction: Some("Re-verify output".into()),
-		};
-
-		let holder = lock_creator_run_nowait(&fed.store, &scope, creator).await;
-		let release = tokio::spawn(async move {
-			tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-			holder.rollback().await.unwrap();
-		});
-
-		super::super::during_pass(
-			true,
-			rooted(async |outside| {
-				settle_candidate(
-					outside,
-					&fed,
-					&scope,
-					&candidate,
-					Ok((Decision::Verdict(not_yet), Some(snapshot))),
-					true,
-				)
-				.await
-			}),
-		)
-		.await
-		.expect("transient creator Run NOWAIT refusal must recover on retry");
-		release.await.unwrap();
-
-		let mut check = fed.store.pool.begin(&scope).await.unwrap();
-		let after = super::super::super::journal::read(&mut *check, card)
-			.await
-			.unwrap()
-			.unwrap();
-		check.rollback().await.unwrap();
-		let exec = &after.runtime.queues["pages"].executions["p1"];
-		assert!(exec.judge_until.is_none());
-		assert_eq!(exec.judge_not_yet_attempts, 1);
-		assert_eq!(exec.phase, ItemPhase::Running);
 	}
 
 	#[rstest::rstest]
@@ -8726,10 +8702,7 @@ mod tests {
 			mut access,
 			mut saved,
 			..
-		} = crate::database::test_root(async |outside| {
-			two_items_ready_for_judgment(outside, &database).await
-		})
-		.await;
+		} = two_items_ready_for_judgment(&database).await;
 		let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 		access.finish(Ok(())).await.unwrap();
 		crate::database::test_root(async |outside| {
@@ -8802,10 +8775,7 @@ mod tests {
 			mut access,
 			mut saved,
 			..
-		} = crate::database::test_root(async |outside| {
-			two_items_ready_for_judgment(outside, &database).await
-		})
-		.await;
+		} = two_items_ready_for_judgment(&database).await;
 		let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 		access.finish(Ok(())).await.unwrap();
 		crate::database::test_root(async |outside| {

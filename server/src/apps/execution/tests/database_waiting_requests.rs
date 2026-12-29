@@ -40,7 +40,9 @@ async fn cancelling_a_run_preserves_its_old_agent_snapshot(
 	);
 	run.context.0["binding_snapshot"] = snapshot.clone();
 	super::run_fixtures::insert_run(&pool, &run).await;
+	// Every change of control names its revision (ADR 0226).
 	run.control = RunControl::Cancelled;
+	run.control_revision += 1;
 	super::run_fixtures::try_update_run(&pool, &run)
 		.await
 		.unwrap();

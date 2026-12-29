@@ -102,6 +102,12 @@ async fn capacity_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>) 
 						"application/x-tar",
 						tar(&[("work/shared/source.txt", b"preserved")]),
 					)
+				} else if path.ends_with("/pods/stop") {
+					(
+						"200 OK",
+						"application/json",
+						json!({"stopped":true,"gone":true}).to_string().into_bytes(),
+					)
 				} else if path.ends_with("/layer/release") {
 					(
 						"200 OK",
@@ -422,8 +428,9 @@ impl Rig {
 	}
 }
 
-/// Drive a stow through the real Pod observation and checkpoint request.
-/// The snapshot and volume release are still pending in the durable outbox.
+/// Drive a stow into `Saving`: under ADR 0278, `Event::Wait` holds the live
+/// Pod in `Draining` and queues the pre-stop final checkpoint in the durable
+/// outbox before stopping the Pod.
 async fn pending_checkpoint(
 	rig: &Rig,
 	placed: &TaskPlacement,
@@ -434,24 +441,6 @@ async fn pending_checkpoint(
 		.await
 		.unwrap()
 		.unwrap();
-	tx.commit().await.unwrap();
-	stopped(rig, placed).await
-}
-
-async fn stopped(
-	rig: &Rig,
-	placed: &TaskPlacement,
-) -> crate::apps::execution::models::task_pods::LayerCheckpoint {
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	let report = pod_report(
-		placed,
-		placed.fence.pod_generation.get(),
-		ObservationKind::PodGone {
-			uid: format!("uid-{}", placed.fence.pod_id),
-			reason: PodEndReason::Stopped,
-		},
-	);
-	ingest(&mut tx, placed, &report).await;
 	let rows = lifecycle::load(&mut tx, placed.layer_id)
 		.await
 		.unwrap()
@@ -1410,10 +1399,20 @@ async fn idle_volume_survives_pod_exit_until_storage_pressure_requests_a_checkpo
 				Some(bytes) => observe(bytes),
 				None => cluster::invalidate(&rig.store),
 			}
-			let outcome =
-				release_for_capacity(&rig.store, "acme", rig.space, requester.id, true, request)
-					.await
-					.unwrap();
+			let outcome = test_root(async |outside| {
+				release_for_capacity(
+					outside,
+					&rig.store,
+					"acme",
+					rig.space,
+					requester.id,
+					true,
+					request,
+				)
+				.await
+			})
+			.await
+			.unwrap();
 			assert!(
 				!outcome.released_any,
 				"free={free:?}, sized={}",
@@ -1423,14 +1422,18 @@ async fn idle_volume_survives_pod_exit_until_storage_pressure_requests_a_checkpo
 		}
 		observe(needed - 1);
 	}
-	let outcome = super::super::wait_release::release_for_capacity(
-		&rig.store,
-		"acme",
-		rig.space,
-		requester.id,
-		cluster,
-		Some(&settings),
-	)
+	let outcome = test_root(async |outside| {
+		super::super::wait_release::release_for_capacity(
+			outside,
+			&rig.store,
+			"acme",
+			rig.space,
+			requester.id,
+			cluster,
+			Some(&settings),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(outcome.released_any);
@@ -1462,7 +1465,9 @@ async fn verify_terminal_stow(rig: &Rig, placed: &TaskPlacement, requester: Uuid
 	let expected =
 		Digest::from_bytes(Sha256::digest(tar(&[("work/shared/source.txt", canary)])).into());
 	// The fixture Runner streams its nonempty upper to the real blob store.
-	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
+		.await
+		.unwrap();
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	let saved = lifecycle::load(&mut tx, layer).await.unwrap().unwrap();
 	let checkpoint = saved.checkpoints.last().unwrap();
@@ -1474,7 +1479,9 @@ async fn verify_terminal_stow(rig: &Rig, placed: &TaskPlacement, requester: Uuid
 	tx.commit().await.unwrap();
 	assert!(rig.place_task(requester).await.is_none());
 
-	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
+		.await
+		.unwrap();
 	let stowed = rig.layer(holder).await;
 	assert_eq!(stowed.state, "stowed");
 	assert!(!stowed.has_volume);
@@ -1491,12 +1498,14 @@ async fn verify_terminal_stow(rig: &Rig, placed: &TaskPlacement, requester: Uuid
 	rig.start_pod(&next).await;
 	rig.finish_stow(requester).await;
 
-	let resumed = rig
-		.place_task(holder)
-		.await
-		.expect("resume the stowed holder");
+	let resumed = resume(&rig.store, &rig.scope, rig.space, holder, &rig.settings).await;
 	assert_eq!(resumed.layer_id, layer);
 	assert!(resumed.fence.pod_generation > placed.fence.pod_generation);
+	assert_eq!(
+		patched(&rig.store, &resumed).await.get("shared/source.txt"),
+		Some(&Some(canary.to_vec())),
+		"the new volume gets the saved file"
+	);
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	let commands = TaskLayerCommand::objects()
 		.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)))

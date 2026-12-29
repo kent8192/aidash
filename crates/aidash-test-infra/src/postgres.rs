@@ -1,6 +1,5 @@
 //! PostgreSQL fixtures with the same extensions and mTLS roles as production (ADR 0269).
 pub use crate::workload_pki as pki;
-use reinhardt::query::QueryStatementBuilder as _;
 use reinhardt::test::testcontainers::{
 	ContainerAsync, GenericImage, ImageExt,
 	core::{IntoContainerPort, Mount, WaitFor},
@@ -112,6 +111,7 @@ async fn start_inner(
 		"workloads \"CN=worker,OU=default\" aidash_worker\n",
 		"workloads \"CN=egress-gateway,OU=default\" aidash_egress\n",
 		"workloads \"CN=preview-gateway,OU=default\" aidash_preview\n",
+		"workloads \"CN=runner,OU=default\" aidash_runner\n",
 		"workloads \"CN=memory-recovery,OU=default\" aidash_memory_recovery\n",
 		"workloads \"CN=activity,OU=default\" aidash_observer\n",
 		"workloads CN=schema_probe schema_probe\nworkloads CN=member_probe member_probe\nworkloads CN=grant_probe grant_probe\nworkloads CN=scoped_fixture scoped_fixture\n"
@@ -132,7 +132,7 @@ async fn start_inner(
 		 -c hba_file=/tmp/hba -c ident_file=/tmp/ident \
 		 -c log_lock_waits=on -c deadlock_timeout=1s{extra_flags}"
 	);
-	let mut image = GenericImage::new("aidash-orm-test-postgres", "17-pg-jsonschema-0.3.4")
+	let mut image = GenericImage::new("aidash-orm-test-postgres", "17-pgvector-0.8.7")
 		.with_exposed_port(5432.tcp())
 		.with_wait_for(WaitFor::message_on_stderr(
 			"listening on IPv4 address \"0.0.0.0\", port 5432",
@@ -252,17 +252,6 @@ pub fn database_admin_url(admin_url: &str, database: &str) -> String {
 	url.to_string()
 }
 
-/// Whether a fixture database runs PGroonga with crash-safe recovery, as every
-/// deployment does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PgroongaRecovery {
-	CrashSafe,
-	/// Each crash-safe database keeps one PGroonga flush worker until it is
-	/// dropped. A container that keeps every database runs out of worker slots,
-	/// and the next `CREATE EXTENSION pgroonga` then waits forever (#381).
-	Off,
-}
-
 /// Validate that a PostgreSQL identifier contains only ASCII alphanumerics and underscores.
 pub fn validate_database_name(database: &str) {
 	assert!(
@@ -276,11 +265,7 @@ pub fn validate_database_name(database: &str) {
 
 /// Create a database owned by the owner role, with the administrator's
 /// extensions and the server role's default privileges, before any migration.
-pub async fn prepare_database(
-	admin_url: &str,
-	database: &str,
-	recovery: PgroongaRecovery,
-) -> FixtureDatabase {
+pub async fn prepare_database(admin_url: &str, database: &str) -> FixtureDatabase {
 	validate_database_name(database);
 	let admin = sqlx::postgres::PgPoolOptions::new()
 		.max_connections(1)
@@ -291,14 +276,6 @@ pub async fn prepare_database(
 		.execute(&admin)
 		.await
 		.unwrap();
-	if recovery == PgroongaRecovery::Off {
-		sqlx::raw_sql(&format!(
-			"ALTER DATABASE {database} SET pgroonga.enable_crash_safe = off"
-		))
-		.execute(&admin)
-		.await
-		.unwrap();
-	}
 	admin.close().await;
 	let db_admin_url = database_admin_url(admin_url, database);
 	let admin = sqlx::postgres::PgPoolOptions::new()
@@ -308,7 +285,7 @@ pub async fn prepare_database(
 		.unwrap();
 	// Group membership is cluster-wide; default ACLs must be set in each database.
 	sqlx::raw_sql(
-		"CREATE EXTENSION pg_jsonschema WITH SCHEMA public; \
+		"CREATE EXTENSION pg_trgm WITH SCHEMA public; \
 		 CREATE EXTENSION vector; \
 		 ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_server; \
 		 ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner GRANT USAGE, SELECT ON SEQUENCES TO aidash_dml",
@@ -316,7 +293,6 @@ pub async fn prepare_database(
 	.execute(&admin)
 	.await
 	.unwrap();
-	prepare_pgroonga(&admin).await;
 	admin.close().await;
 	FixtureDatabase {
 		owner_url: with_login(&db_admin_url, OWNER),
@@ -345,144 +321,22 @@ async fn login_pool(pool: &PgPool, login: &str) -> PgPool {
 		.unwrap()
 }
 
-/// PGroonga's per-database crash-safe worker starts asynchronously on first use.
-/// Only its documented preparing state is retryable; permanent errors surface.
+/// Apply native migrations to an isolated database and grant gateway privileges.
 pub async fn apply_migrations(
 	connection: reinhardt::db::backends::DatabaseConnection,
 	migrations: &[reinhardt::db::migrations::Migration],
 ) {
 	let pool = connection.clone().into_postgres().unwrap();
-	prepare_pgroonga(&pool).await;
-	let started = std::time::Instant::now();
-	loop {
-		match reinhardt::db::migrations::executor::DatabaseMigrationExecutor::new(
-			connection.clone(),
-		)
+	reinhardt::db::migrations::executor::DatabaseMigrationExecutor::new(connection)
 		.apply_migrations(migrations)
 		.await
-		{
-			Ok(_) => {
-				sqlx::raw_sql(GATEWAY_GRANTS_SQL)
-					.execute(&pool)
-					.await
-					.unwrap();
-				return;
-			}
-			Err(error)
-				if error
-					.to_string()
-					.contains("pgroonga_crash_safer is preparing")
-					&& started.elapsed() < Duration::from_secs(30) =>
-			{
-				// PGroonga remembers a failed initialization in that backend.
-				// Retry on fresh sessions rather than reusing a poisoned pool slot.
-				let pool = connection.clone().into_postgres().unwrap();
-				for _ in 0..pool.size() {
-					pool.acquire()
-						.await
-						.unwrap()
-						.detach()
-						.close()
-						.await
-						.unwrap();
-				}
-				tokio::time::sleep(Duration::from_millis(100)).await;
-			}
-			Err(error) => panic!("apply native migrations to the isolated database: {error}"),
-		}
-	}
-}
-
-/// Flush PGroonga's catalog in the given database so `STRATEGY FILE_COPY` sees a clean state.
-pub async fn flush_pgroonga(pool: &PgPool) {
-	let probe = reinhardt::query::Query::select()
-		.expr(reinhardt::query::SimpleExpr::FunctionCall(
-			reinhardt::query::IntoIden::into_iden("pgroonga_command"),
-			vec![reinhardt::query::Expr::value("io_flush").into()],
-		))
-		.to_string(reinhardt::query::PostgresQueryBuilder);
-	let mut session = pool.acquire().await.unwrap().detach();
-	sqlx::query(&probe).execute(&mut session).await.unwrap();
-	session.close().await.unwrap();
-}
-
-/// Create PGroonga if it is missing, then flush its initial catalog.
-pub async fn prepare_pgroonga(pool: &PgPool) {
-	let probe = reinhardt::query::Query::select()
-		.expr(reinhardt::query::SimpleExpr::FunctionCall(
-			reinhardt::query::IntoIden::into_iden("pgroonga_command"),
-			vec![reinhardt::query::Expr::value("io_flush").into()],
-		))
-		.to_string(reinhardt::query::PostgresQueryBuilder);
-	let started = std::time::Instant::now();
-	loop {
-		let mut session = pool.acquire().await.unwrap().detach();
-		let result = async {
-			sqlx::query("CREATE EXTENSION IF NOT EXISTS pgroonga")
-				.execute(&mut session)
-				.await?;
-			sqlx::query(&probe).execute(&mut session).await?;
-			Ok::<(), sqlx::Error>(())
-		}
-		.await;
-		session.close().await.unwrap();
-		match result {
-			Ok(()) => break,
-			Err(error)
-				if error
-					.to_string()
-					.contains("pgroonga_crash_safer is preparing")
-					&& started.elapsed() < Duration::from_secs(30) =>
-			{
-				tokio::time::sleep(Duration::from_millis(100)).await;
-			}
-			Err(error) => panic!("initialize fixture PGroonga recovery worker: {error}"),
-		}
-	}
-}
-
-/// Trigger per-database crash recovery before a restarted Store uses PGroonga.
-pub async fn wait_for_pgroonga(pool: &PgPool, timeout: Duration) -> Result<(), String> {
-	let probe = reinhardt::query::Query::select()
-		.expr(reinhardt::query::SimpleExpr::FunctionCall(
-			reinhardt::query::IntoIden::into_iden("pgroonga_command"),
-			vec![reinhardt::query::Expr::value("status").into()],
-		))
-		.to_string(reinhardt::query::PostgresQueryBuilder);
-	let mut last_error = None;
-	let result = tokio::time::timeout(timeout, async {
-		loop {
-			let mut session = pool.acquire().await?.detach();
-			let result = sqlx::query(&probe).execute(&mut session).await;
-			drop(session);
-			match result {
-				Ok(_) => break Ok(()),
-				Err(sqlx::Error::Database(error))
-					if error.code().as_deref() == Some("57P03")
-						&& error
-							.message()
-							.contains("pgroonga_crash_safer is preparing") =>
-				{
-					last_error = Some(format!("SQLSTATE 57P03: {}", error.message()));
-					tokio::time::sleep(Duration::from_millis(100)).await;
-				}
-				Err(error) => break Err(error),
-			}
-		}
-	})
-	.await;
-	match result {
-		Ok(Ok(())) => Ok(()),
-		Ok(Err(error)) => Err(format!(
-			"fixture PGroonga readiness probe failed: {error:?}"
-		)),
-		Err(_) => Err(format!(
-			"fixture PGroonga did not become ready within {timeout:?}; last transient error: {}",
-			last_error
-				.as_deref()
-				.unwrap_or("none (probe did not complete)")
-		)),
-	}
+		.unwrap_or_else(|error| {
+			panic!("apply native migrations to the isolated database: {error}")
+		});
+	sqlx::raw_sql(GATEWAY_GRANTS_SQL)
+		.execute(&pool)
+		.await
+		.unwrap();
 }
 
 static DB_REAPER: LazyLock<mpsc::Sender<(String, String)>> = LazyLock::new(|| {

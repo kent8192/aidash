@@ -1,5 +1,5 @@
 //! HTTP regressions using Reinhardt server, API client, DI and database fixtures.
-use super::channel_fixtures::{ScopedChannel, client_for, request, scoped_channel};
+use super::channel_fixtures::{ScopedChannel, client_for, decoded, request, scoped_channel};
 use crate::endpoint::{EndpointFixture, endpoint};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -341,7 +341,7 @@ async fn media_only_channel_message_preserves_attachment_order_and_retry_identit
 		.header("Authorization", format!("Bearer {token}"))
 		.json(&body);
 	let (response, sql) = statements::recorded(post.send()).await;
-	let (status, posted) = crate::channel_fixtures::decoded(response.unwrap());
+	let (status, posted) = decoded(response.unwrap());
 	assert_eq!(status, 200, "{posted}");
 	assert_eq!(
 		sql.iter()

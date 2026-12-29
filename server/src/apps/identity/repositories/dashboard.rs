@@ -259,13 +259,15 @@ impl StatusRecovery for Recovery {
 				else {
 					return Ok::<_, crate::Error>(false);
 				};
+				let checked = DashboardExecutionOrigin::prepare_resume(
+					outside, pool, &identity_status(), run, identity,
+				).await?;
 				let resumed =
 					Access::scoped_if_available(outside, &federation.store, &subject, async |access| {
-						let policy = pool.dashboard_policy();
 						// A suspension requires a separate, explicit administrator authorization.
 						// Recheck the owner before locking the paused Run, in the manual resume's lock order.
 						{
-							use crate::apps::execution::services::states::RunControl;
+							use crate::apps::execution::services::states::{ControlSource, RunControl};
 							use reinhardt::db::orm::Model;
 							let suspended = || {
 								Run::objects()
@@ -279,25 +281,12 @@ impl StatusRecovery for Recovery {
 								.map_err(reinhardt::core::exception::Error::from)
 								.map_err(crate::Error::from)?
 								.pop()
-				.filter(|paused| paused.pending.0["recovery"]["account_suspension_epoch"].is_u64());
-							if let Some(paused_run) = paused_run {
-								let Some(epoch) = paused_run.pending.0["recovery"]
-									["account_suspension_epoch"]
-									.as_u64()
-								else {
+				.and_then(|paused| paused.suspension_epoch().map(|epoch| (paused, epoch)));
+							if let Some((paused_run, epoch)) = paused_run {
+								let revision = paused_run.revision;
+								let Some(checked) = checked.as_ref().filter(|answer| answer.matches(epoch, revision)) else {
 									return Ok(false);
 								};
-								let revision = paused_run.revision;
-								if !DashboardExecutionOrigin::suspension_resumable(
-									&mut **access.tx,
-									run,
-									epoch,
-									policy.as_ref(),
-								)
-								.await?
-								{
-									return Ok(false);
-								}
 								let allowed = super::execution::control::recheck_resume(
 									&federation,
 									access,
@@ -365,8 +354,7 @@ impl StatusRecovery for Recovery {
 								if !DashboardExecutionOrigin::rebind_suspended(
 									&mut **access.tx,
 									run,
-									epoch,
-									policy.as_ref(),
+									checked,
 								)
 								.await?
 								{
@@ -381,6 +369,8 @@ impl StatusRecovery for Recovery {
 									recovery.remove("account_suspension_epoch");
 								}
 								row.control = RunControl::Active;
+								row.control_source = ControlSource::System;
+								row.control_revision += 1;
 				if let Some(causes) =
 								row.causes.0.as_object_mut() {
 					causes.remove("current_wait");
@@ -406,12 +396,7 @@ impl StatusRecovery for Recovery {
 								return Ok(true);
 							}
 						}
-						match DashboardExecutionOrigin::require_current(
-							&mut **access.tx,
-							run,
-							policy.as_ref(),
-							aidash_application::ports::accounts::Recheck::Online,
-						)
+						match DashboardExecutionOrigin::require_current(&mut access.tx, run)
 						.await
 						{
 							Ok(()) => {}

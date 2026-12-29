@@ -16,7 +16,11 @@
 //!    allowed is what the Layer keeps;
 //! 5. every state that is not final has a way out (the drain terminates);
 //! 6. a Checkpoint Tree never unsaves its checkpoint, every stored slot
-//!    satisfies the database CHECKs, and no tree is left pending (ADR 0255).
+//!    satisfies the database CHECKs, and no tree is left pending (ADR 0255);
+//! 7. the copy that is read for a completed Task holds everything the Task had
+//!    written when it completed, and there always comes one (#2710);
+//! 8. a Layer gives its resting copy only while that holds everything written
+//!    to it, however often its Task was resumed.
 use aidash_domain::scratch::lifecycle::{
 	self, CheckpointTree, Command, Event, Layer, LayerState, MaterializationErrorKind,
 	MaterializationState, Observation, ObservationKind, PodEndReason, Slot,
@@ -39,6 +43,8 @@ const POD: Uuid = Uuid::from_u128(0x90);
 enum TaskPhase {
 	Running,
 	Waiting,
+	/// The server has not told the Layer yet.
+	Completed,
 	Ended,
 }
 
@@ -55,6 +61,13 @@ struct Plan {
 enum Transition {
 	Place,
 	Wait,
+	/// The Task completes, mostly right after its last Stint wrote. Its Fold
+	/// asks for a copy.
+	Complete {
+		writes: bool,
+	},
+	/// The Fold tries again.
+	Fold,
 	End {
 		stop_after: i64,
 	},
@@ -90,6 +103,12 @@ enum Transition {
 }
 
 struct Plans;
+
+fn complete() -> BoxedStrategy<Transition> {
+	prop::bool::weighted(0.8)
+		.prop_map(|writes| Transition::Complete { writes })
+		.boxed()
+}
 
 impl ReferenceStateMachine for Plans {
 	type State = Plan;
@@ -153,6 +172,17 @@ impl ReferenceStateMachine for Plans {
 					choices.push((3, Just(Transition::Place).boxed()));
 					choices.push((2, Just(Transition::Wait).boxed()));
 					choices.push((2, Just(Transition::StintEnd).boxed()));
+					choices.push((2, complete()));
+					choices.push((
+						2,
+						(0i64..90)
+							.prop_map(|stop_after| Transition::End { stop_after })
+							.boxed(),
+					));
+				}
+				TaskPhase::Completed => {
+					choices.push((2, Just(Transition::StintEnd).boxed()));
+					choices.push((2, Just(Transition::Fold).boxed()));
 					choices.push((
 						2,
 						(0i64..90)
@@ -162,6 +192,7 @@ impl ReferenceStateMachine for Plans {
 				}
 				TaskPhase::Waiting => {
 					choices.push((3, Just(Transition::Place).boxed()));
+					choices.push((1, complete()));
 					choices.push((
 						1,
 						(0i64..90)
@@ -169,7 +200,7 @@ impl ReferenceStateMachine for Plans {
 							.boxed(),
 					));
 				}
-				TaskPhase::Ended => {}
+				TaskPhase::Ended => choices.push((1, Just(Transition::Fold).boxed())),
 			}
 			if plan.hand_overs > 0 {
 				choices.push((1, Just(Transition::HandOver).boxed()));
@@ -187,9 +218,13 @@ impl ReferenceStateMachine for Plans {
 
 	fn preconditions(plan: &Plan, transition: &Transition) -> bool {
 		match transition {
-			Transition::Place => !plan.thread_deleted && plan.task != TaskPhase::Ended,
-			Transition::Wait | Transition::StintEnd => {
-				!plan.thread_deleted && plan.task == TaskPhase::Running
+			Transition::Place | Transition::Complete { .. } => {
+				!plan.thread_deleted && matches!(plan.task, TaskPhase::Running | TaskPhase::Waiting)
+			}
+			Transition::Wait => !plan.thread_deleted && plan.task == TaskPhase::Running,
+			Transition::StintEnd => {
+				!plan.thread_deleted
+					&& matches!(plan.task, TaskPhase::Running | TaskPhase::Completed)
 			}
 			Transition::End { .. } => !plan.thread_deleted && plan.task != TaskPhase::Ended,
 			Transition::HandOver => !plan.thread_deleted && plan.hand_overs > 0,
@@ -204,6 +239,7 @@ impl ReferenceStateMachine for Plans {
 		match transition {
 			Transition::Place => plan.task = TaskPhase::Running,
 			Transition::Wait => plan.task = TaskPhase::Waiting,
+			Transition::Complete { .. } => plan.task = TaskPhase::Completed,
 			Transition::End { .. } => plan.task = TaskPhase::Ended,
 			Transition::HandOver => {
 				plan.hand_overs -= 1;
@@ -271,6 +307,9 @@ struct Harness {
 	served: BTreeMap<NonZeroU64, Uuid>,
 	/// The content of the last write a Stint made; 0 is the Space Base.
 	written: u32,
+	/// The copy the Fold of the completed Task asked for, and what the Task
+	/// had written then.
+	completed: Option<(Uuid, u32)>,
 	/// The volume vanished, so property 4 does not apply.
 	lossy: bool,
 	/// How the next derivation ends; `None` publishes a tree.
@@ -299,6 +338,7 @@ impl Harness {
 			max_task_generation: 0,
 			served: BTreeMap::new(),
 			written: 0,
+			completed: None,
 			lossy: false,
 			tree_fault: None,
 			rows: 0,
@@ -462,22 +502,31 @@ impl Harness {
 			Command::TakeSnapshot {
 				checkpoint,
 				task_generation,
-			} => match (&self.volume, self.fail_next.take()) {
-				(None, _) => {
-					// The Runner answers `layer_gone`; the server names the
-					// claim it knows.
+			} => match (!self.volume_orphaned(), &self.volume, self.fail_next.take()) {
+				(false, _, _) | (_, None, _) => {
+					// Under ADR 0278, checkpoints stream only from a live Pod.
+					// If the Pod is gone, its Pod-owned ephemeral volume is gone too.
+					if let Some((_, content)) = self.volume.take() {
+						assert!(
+							content == 0
+								|| self.lossy || self.slot.layer.discarded
+								|| self.blob.values().any(|v| *v == content),
+							"ephemeral volume lost at content {content} with copies {:?}",
+							self.blob
+						);
+					}
 					let claim_uid = self.slot.layer.claim_uid.clone();
 					let reaction = self.answer(ObservationKind::VolumeGone { claim_uid });
 					self.queue.push_back(reaction);
 				}
-				(Some(_), Some(counted)) => {
+				(true, Some(_), Some(counted)) => {
 					self.queue.push_back(Reaction::Server(Event::SaveFailed {
 						task_generation,
 						checkpoint,
 						counted,
 					}))
 				}
-				(Some((_, content)), None) => {
+				(true, Some((_, content)), None) => {
 					let digest = format!("v{content}");
 					self.blob.insert(digest.clone(), *content);
 					let reaction = self.answer(ObservationKind::SnapshotUploaded {
@@ -502,7 +551,7 @@ impl Harness {
 					// Property 3. Content 0 is the Space Base: nothing to lose.
 					assert!(
 						content == 0
-							|| self.slot.layer.discarded
+							|| self.lossy || self.slot.layer.discarded
 							|| self.blob.values().any(|v| *v == content),
 						"deleted a volume at content {content} with copies {:?}",
 						self.blob
@@ -547,6 +596,14 @@ impl Harness {
 			| Command::Warn { .. }
 			| Command::ForgetLayer => {}
 		}
+	}
+
+	/// Whether no Pod that owns the volume runs any more. Another Pod of the
+	/// slot, such as a handed-over predecessor, does not keep it (ADR 0278).
+	fn volume_orphaned(&self) -> bool {
+		self.volume
+			.as_ref()
+			.is_some_and(|(claim, _)| !self.pods.iter().any(|pod| pod.alive && pod.claim == *claim))
 	}
 
 	/// What a freshly started Runner reports from its full listing.
@@ -599,6 +656,19 @@ impl Harness {
 				if let Some(pod) = alive {
 					pod.alive = false;
 					let uid = pod.uid.clone();
+					// Deleting the Pod garbage-collects its Pod-owned ephemeral
+					// volume (ADR 0278).
+					if self.volume_orphaned()
+						&& let Some((_, content)) = self.volume.take()
+					{
+						assert!(
+							content == 0
+								|| self.lossy || self.slot.layer.discarded
+								|| self.blob.values().any(|v| *v == content),
+							"Pod stop deleted ephemeral volume at content {content} with copies {:?}",
+							self.blob
+						);
+					}
 					let reaction = self
 						.observation(Some(generation), ObservationKind::PodGone { uid, reason });
 					self.queue.push_back(reaction);
@@ -610,8 +680,25 @@ impl Harness {
 	}
 
 	fn advance(&mut self, seconds: i64) {
+		let had_live_pod = self
+			.slot
+			.pod
+			.as_ref()
+			.is_some_and(|pod| pod.state.live() && pod.lease_expires_at.is_some());
 		self.now += Duration::seconds(seconds);
 		self.server(Event::Tick);
+		// A lease lapse simulates an unpreventable Pod loss under ADR 0278.
+		if had_live_pod
+			&& self
+				.slot
+				.pod
+				.as_ref()
+				.is_some_and(|pod| pod.state == lifecycle::PodState::Lost)
+			&& self.volume.is_some()
+			&& self.slot.layer.state != LayerState::Releasing
+		{
+			self.lossy = true;
+		}
 	}
 
 	/// Properties 2 and the reservation balance, after every step.
@@ -648,6 +735,34 @@ impl Harness {
 		for checkpoint in &self.slot.checkpoints {
 			assert!(checkpoint.consistent(), "property 6: {checkpoint:?}");
 		}
+		if let Some((asked, written)) = self.completed
+			&& !self.lossy
+			&& !self.slot.layer.discarded
+			&& let Some(copy) = self.slot.copy_since(asked)
+		{
+			let content = self.blob[copy.digest.as_ref().expect("saved")];
+			assert!(
+				content >= written,
+				"property 7: read {content} for {written} from {:#?}",
+				self.slot.checkpoints
+			);
+		}
+		// A look at a Layer without a mounted volume waits for no copy.
+		let resting = match self.slot.resting_copy() {
+			Some(copy) => Some(self.blob[copy.digest.as_ref().expect("saved")]),
+			None => (!self.slot.layer.mounted()).then_some(0),
+		};
+		if let Some(content) = resting
+			&& !self.lossy
+			&& !self.slot.layer.discarded
+		{
+			assert!(
+				content >= self.written,
+				"property 8: rests on {content} after {} in {:#?}",
+				self.written,
+				self.slot
+			);
+		}
 		let generation = self.slot.layer.task_generation.get();
 		assert!(
 			generation >= self.max_task_generation,
@@ -661,14 +776,62 @@ impl Harness {
 		);
 	}
 
+	/// Only a Stint writes, and Stints run in a Pod the server saw start.
+	fn write(&mut self) {
+		let writer = self.slot.pod.as_ref().is_some_and(|known| {
+			known.state == lifecycle::PodState::Running
+				&& self
+					.pods
+					.iter()
+					.any(|pod| pod.alive && pod.generation == known.generation)
+		});
+		if writer && let Some((_, content)) = &mut self.volume {
+			self.content += 1;
+			*content = 1000 + self.content;
+			self.written = *content;
+		}
+	}
+
+	/// The Fold of the completed Task reads its copy or asks for it.
+	fn fold(&mut self) {
+		if let Some((asked, _)) = self.completed
+			&& self.slot.copy_since(asked).is_none()
+		{
+			self.server(Event::FreshCopyNeeded { id: asked });
+		}
+	}
+
 	fn step(&mut self, transition: &Transition) {
 		match transition {
 			Transition::Place => self.server(Event::Place { pod_id: POD }),
 			Transition::Wait => self.server(Event::Wait),
+			Transition::Complete { writes } => {
+				if *writes {
+					self.write();
+				}
+				self.serial += 1;
+				let asked = Uuid::from_u128(0xc000 + u128::from(self.serial));
+				self.completed = Some((asked, self.written));
+				self.fold();
+			}
+			Transition::Fold => self.fold(),
 			Transition::End { stop_after } => self.server(Event::TaskEnded {
 				stop_at: self.now + Duration::seconds(*stop_after),
 			}),
 			Transition::HandOver => {
+				self.completed = None;
+				// The successor resumes from the newest copy the server recorded
+				// (ADR 0278). An upload whose report has not arrived is not one.
+				let recorded = self
+					.slot
+					.newest_saved()
+					.and_then(|copy| copy.digest.as_ref())
+					.map_or(0, |digest| self.blob[digest]);
+				if let Some((_, content)) = self.volume.take()
+					&& content != recorded
+				{
+					self.lossy = true;
+				}
 				self.tasks += 1;
 				self.server(Event::HandedOver {
 					task_id: Uuid::from_u128(self.tasks),
@@ -680,22 +843,7 @@ impl Harness {
 					stint_id: Uuid::from_u128(u128::from(self.serial)),
 				});
 			}
-			Transition::Write => {
-				// Only a Stint writes, and Stints run in a Pod the server
-				// saw start.
-				let writer = self.slot.pod.as_ref().is_some_and(|known| {
-					known.state == lifecycle::PodState::Running
-						&& self
-							.pods
-							.iter()
-							.any(|pod| pod.alive && pod.generation == known.generation)
-				});
-				if writer && let Some((_, content)) = &mut self.volume {
-					self.content += 1;
-					*content = 1000 + self.content;
-					self.written = *content;
-				}
-			}
+			Transition::Write => self.write(),
 			Transition::Deliver(index) => self.deliver(*index),
 			Transition::Advance(seconds) => self.advance(*seconds),
 			Transition::RunnerRestart => {
@@ -708,6 +856,12 @@ impl Harness {
 				if let Some(pod) = self.pods.iter_mut().rev().find(|pod| pod.alive) {
 					pod.alive = false;
 					let (generation, uid) = (pod.generation, pod.uid.clone());
+					if self.volume_orphaned()
+						&& self.volume.take().is_some()
+						&& self.slot.layer.state != LayerState::Releasing
+					{
+						self.lossy = true;
+					}
 					if *reported {
 						let reaction = self.observation(
 							Some(generation),
@@ -722,10 +876,19 @@ impl Harness {
 			}
 			Transition::LoseNode => {
 				let node = self.node;
+				let mut killed = false;
 				for pod in &mut self.pods {
 					if pod.node == node {
+						killed |= pod.alive;
 						pod.alive = false;
 					}
+				}
+				if killed
+					&& self.volume_orphaned()
+					&& self.volume.take().is_some()
+					&& self.slot.layer.state != LayerState::Releasing
+				{
+					self.lossy = true;
 				}
 				self.node += 1;
 				let reaction = self.observation(
@@ -794,11 +957,15 @@ impl Harness {
 				if self.settled() {
 					return;
 				}
-				// The Runner's periodic full listing recovers lost reports.
-				if round % 5 == 4 {
+				// Renew live Pod leases via Runner listing before advancing the clock
+				// so a healthy live Pod held in Draining does not spuriously expire.
+				if self.pods.iter().any(|pod| pod.alive) || round % 5 == 4 {
 					self.listing();
+					while !self.queue.is_empty() {
+						self.deliver(0);
+					}
 				}
-				self.advance(61);
+				self.advance(15);
 			} else {
 				self.deliver(0);
 			}
@@ -859,6 +1026,12 @@ impl StateMachineTest for Harness {
 			),
 			"property 4"
 		);
+		if let Some((asked, written)) = harness.completed {
+			assert!(
+				written == 0 || harness.slot.copy_since(asked).is_some(),
+				"property 7"
+			);
+		}
 	}
 }
 

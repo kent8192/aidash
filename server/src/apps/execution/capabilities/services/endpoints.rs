@@ -437,6 +437,11 @@ pub(crate) async fn steer(
 	input: Steer,
 ) -> Result<Steered> {
 	let (result, tenant) = with_access(outside, &f, actor, async |access| {
+		crate::apps::workspaces::repositories::conducted::hold_of_run(
+			&mut access.tx,
+			input.expected_run_id,
+		)
+		.await?;
 		let area = sessions::load(access, id).await?;
 		let digest = crate::registry::digest(&json!(["steer", id, input]));
 		let (result, tenant) = if let Some(result) =
@@ -1515,6 +1520,7 @@ pub(crate) async fn preview_limits(
 		actor,
 		f.config.deployment.to_string(),
 	);
+	let expected = actions.check_binding(outside, &f.store.pool).await?;
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
 	let policy = f.store.pool.dashboard_policy();
 	let result = f
@@ -1524,6 +1530,7 @@ pub(crate) async fn preview_limits(
 			actions
 				.require(
 					&mut **tx,
+					expected,
 					policy.as_ref(),
 					&tenant,
 					TEST_LIMITS_UPDATE,
@@ -1599,6 +1606,7 @@ pub(crate) async fn set_preview_limits(
 		actor,
 		f.config.deployment.to_string(),
 	);
+	let expected = actions.check_binding(outside, &f.store.pool).await?;
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&input.tenant)?;
 	let policy = f.store.pool.dashboard_policy();
 	let result = f
@@ -1608,6 +1616,7 @@ pub(crate) async fn set_preview_limits(
 			actions
 				.require(
 					&mut **tx,
+					expected,
 					policy.as_ref(),
 					&input.tenant,
 					TEST_LIMITS_UPDATE,

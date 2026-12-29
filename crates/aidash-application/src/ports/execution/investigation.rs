@@ -425,13 +425,13 @@ pub fn equip(
 pub fn feedback(mut judgment: Judgment, state: &Investigation) -> Judgment {
 	use aidash_domain::goal::Verdict;
 	let mut fields = judgment.reason.split_whitespace();
-	let code = fields.next().unwrap_or_default();
+	let code = fields.next().unwrap_or_default().to_owned();
 	let reference = fields
 		.next()
 		.and_then(|index| index.parse::<usize>().ok())
 		.and_then(|i| state.observations.get(i))
 		.filter(|o| o.source_run.is_some());
-	let mut reason=match (judgment.verdict,code) {
+	let mut reason=match (judgment.verdict,code.as_str()) {
         (Verdict::Met,"criteria_satisfied")=>"The submitted result meets the applicable Goal criteria.",
         (Verdict::Met,"reading_uncertain")=>"The result supports the Goal. The available records cannot establish exactly what reached the working model.",
         (Verdict::Met,_)=>"The judge accepted the submitted work against the Goal.",
@@ -469,7 +469,7 @@ pub fn feedback(mut judgment: Judgment, state: &Investigation) -> Judgment {
 	}
 	judgment.reason = reason;
 	if judgment.verdict == Verdict::NotYet {
-		let (criterion, fix) = match code {
+		let (criterion, fix) = match code.as_str() {
 			"invalid_json" => (
 				"Valid structured JSON Deliverable",
 				"Parse the pinned Deliverable and repair its JSON structure against the schema.",

@@ -5,7 +5,7 @@
 //! Each refusal leaves the Home's Task unchanged.
 use super::*;
 
-async fn command(p: &Pair, operation: &str, data: Value) -> (u16, Value) {
+pub(super) async fn command(p: &Pair, operation: &str, data: Value) -> (u16, Value) {
 	command_as(p, p.grant, p.admission, operation, data).await
 }
 
@@ -50,7 +50,11 @@ async fn a_run_queued_past_admission_delivers_one_final_answer_then_loses_access
 	#[future(awt)] scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let queued = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let queued = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(queued.status.as_str(), "OPEN");
 	assert!(queued.owner.is_none());
 	lapse_grant(&p).await;
@@ -63,13 +67,19 @@ async fn a_run_queued_past_admission_delivers_one_final_answer_then_loses_access
 		}
 	}
 	assert_eq!(p.run().await.phase().as_str(), "COMPLETED");
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status.as_str(), "COMPLETED");
-	let snapshot =
+	let snapshot = aidash_server::database::test_root(async |outside| {
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.thread_id)
+			.snapshot(outside, &TEST_FIXTURE, task.thread_id)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let answers = snapshot
 		.messages
 		.iter()
@@ -90,7 +100,11 @@ async fn an_expired_grant_without_recorded_activation_cannot_end_a_held_task(
 ) {
 	let p = scoped_pair;
 	p.step().await;
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status.as_str(), "RUNNING");
 	let unrecorded = Query::update()
 		.table(Alias::new("authorization_remote_execution"))
@@ -126,7 +140,11 @@ async fn a_held_task_can_end_after_admission_but_cannot_authorize_another_comman
 ) {
 	let p = scoped_pair;
 	p.step().await;
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status.as_str(), "RUNNING");
 	lapse_grant(&p).await;
 	let mut data = json!({"run_id":p.admission,"revision":task.revision,"status":ending});
@@ -135,7 +153,11 @@ async fn a_held_task_can_end_after_admission_but_cannot_authorize_another_comman
 	}
 	let (status, body) = command(&p, operation, data).await;
 	assert_eq!(status, 200, "{body}");
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status.as_str(), ending);
 	let (status, body) = command(&p, "task", json!({})).await;
 	assert_eq!(status, 403, "{body}");
@@ -173,12 +195,16 @@ async fn a_lapsed_grant_replays_its_lost_final_completion_reply_then_stays_close
 	);
 	let run = p.run().await;
 	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.causes);
-	let events = aidash_application::ports::execution::ExecutionStore::context_journal(
-		&p.b.store.for_run(TEST_FIXTURE),
-		run.id,
-		1,
-		run.context.journal.head,
-	)
+	let events = aidash_server::database::test_root(async |outside| {
+		aidash_application::ports::execution::ExecutionStore::context_journal(
+			&p.b.store.for_run(TEST_FIXTURE),
+			outside,
+			run.id,
+			1,
+			run.context.journal.head,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(
@@ -192,13 +218,19 @@ async fn a_lapsed_grant_replays_its_lost_final_completion_reply_then_stays_close
 		1,
 		"the receiver must retain exactly one final Assistant event"
 	);
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status.as_str(), "COMPLETED");
-	let snapshot =
+	let snapshot = aidash_server::database::test_root(async |outside| {
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.thread_id)
+			.snapshot(outside, &TEST_FIXTURE, task.thread_id)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let answers = snapshot
 		.messages
 		.iter()
@@ -245,11 +277,13 @@ async fn a_lapsed_grant_replays_its_lost_final_completion_reply_then_stays_close
 		assert_eq!(body, receipt);
 	}
 	assert_eq!(home_task(&p).await, before);
-	let after =
+	let after = aidash_server::database::test_root(async |outside| {
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.thread_id)
+			.snapshot(outside, &TEST_FIXTURE, task.thread_id)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(after.messages.len(), snapshot.messages.len());
 	let results: Vec<Value> = aidash_server::database::native::query_scalar(
 		&Query::select()
@@ -319,7 +353,11 @@ async fn a_lapsed_grant_replays_its_lost_terminal_transition_reply_only_for_the_
 ) {
 	let p = scoped_pair;
 	p.step().await;
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status.as_str(), "RUNNING");
 	lapse_grant(&p).await;
 	let mut data = json!({"run_id":p.admission,"revision":task.revision,"status":ending});

@@ -379,13 +379,24 @@ def staging_publication_complete(config, entry):
     return len(owned) == 1 and owned[0].get("expired") is False and owned[0].get("workflow_run", {}).get("id") == run_id
 
 
+def tls_secret(config, *, preview):
+    """Name the certificate Secret, so a deployment can refuse before it seals."""
+    secret = config.get("preview_tls_secret", "") if preview else config.get("edge_tls_secret", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", secret or ""):
+        raise Refused("Configure the trusted wildcard TLS secret before preview deployment" if preview
+                      else "Configure the trusted edge TLS secret before fixed-host deployment")
+    return secret
+
+
 def install_tls(config, cluster, identity, output):
-    if not re.fullmatch(r"[a-f0-9]{32}\.preview\.aidash\.run", output.get("hostname", "")):
-        return
-    secret = config.get("preview_tls_secret", "")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", secret):
-        raise Refused("Configure the trusted wildcard TLS secret before preview deployment")
+    hostname_value = output.get("hostname", "")
+    import kube
+    if re.fullmatch(r"[a-f0-9]{32}\.preview\.aidash\.run", hostname_value):
+        secret = tls_secret(config, preview=True)
+        data = json.loads(run("gcloud", "secrets", "versions", "access", "latest", "--secret", secret,
+                              "--project", config["project_id"]))
+        return kube.install_preview_tls(cluster, identity, data["certificate_pem"], data["private_key_pem"])
+    secret = tls_secret(config, preview=False)
     data = json.loads(run("gcloud", "secrets", "versions", "access", "latest", "--secret", secret,
                           "--project", config["project_id"]))
-    import kube
-    return kube.install_preview_tls(cluster, identity, data["certificate_pem"], data["private_key_pem"])
+    return kube.install_edge_tls(cluster, identity, hostname_value, data["certificate_pem"], data["private_key_pem"])

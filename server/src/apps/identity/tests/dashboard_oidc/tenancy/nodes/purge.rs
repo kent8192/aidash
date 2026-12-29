@@ -460,7 +460,7 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 			.iter()
 			.all(|n| n["retained_storage_bytes"].is_null())
 	);
-	let (sibling_journal, source_entry, source_unit) = sibling_reads(
+	let (sibling_journal, source_entry) = sibling_reads(
 		&d,
 		(&alice, &context),
 		&tenant,
@@ -1273,9 +1273,8 @@ async fn sibling_reads(
 	sibling_thread: Uuid,
 	sibling: &str,
 	credential: Uuid,
-) -> (Uuid, Uuid, Uuid) {
+) -> (Uuid, Uuid) {
 	let bank = Uuid::new_v4();
-	let unit = Uuid::new_v4();
 	let mut tx = d.federation.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	aidash_server::database::lock_order::execute_insert_for_mode(
 		tx.as_mut(),
@@ -1379,7 +1378,7 @@ async fn sibling_reads(
 		.execute(d.federation.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	(operation, entry, unit)
+	(operation, entry)
 }
 
 #[rstest::rstest]
@@ -1484,7 +1483,7 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 	let mut displaced_journal = None;
 	let expected = match blocker {
 		"role" => {
-			let (journal, _, _) = sibling_reads(
+			let (journal, _) = sibling_reads(
 				&d,
 				(&alice, &context),
 				&tenant,
@@ -1892,7 +1891,7 @@ async fn node_purge_drains_mutual_reads_and_invalidates_body_caches_while_preser
 		object(&d, &tenant, thread, file).await;
 		work.push((thread, file));
 	}
-	let (sibling_journal, _, target_unit) = sibling_reads(
+	let (sibling_journal, _) = sibling_reads(
 		&d,
 		(&alice, &context),
 		&tenant,
@@ -1902,7 +1901,7 @@ async fn node_purge_drains_mutual_reads_and_invalidates_body_caches_while_preser
 		sibling_credential,
 	)
 	.await;
-	let (_, _, sibling_unit) = sibling_reads(
+	let _ = sibling_reads(
 		&d,
 		(&alice, &context),
 		&tenant,

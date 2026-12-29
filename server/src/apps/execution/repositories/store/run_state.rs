@@ -975,6 +975,8 @@ pub(crate) async fn cancel_runs_for_tenant_deletion(
 }
 
 /// Authorized pause transition for disabled External Identities (ADR 0132, ADR 0226 §3).
+/// A Run that an identity status outage paused resumes by itself, so it needs the
+/// stop as well. Any other pause already waits for its own decision.
 pub(crate) async fn pause_runs_for_disabled_identity(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	saved: reinhardt::query::SelectStatement,
@@ -996,7 +998,17 @@ pub(crate) async fn pause_runs_for_disabled_identity(
 					.add(Expr::col(a("id")).in_subquery(legacy)),
 			)
 			.and_where(Expr::col(a("phase")).is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-			.and_where(Expr::col(a("control")).eq("ACTIVE"));
+			.and_where(
+				Condition::any()
+					.add(Expr::col(a("control")).eq("ACTIVE"))
+					.add(
+						Condition::all()
+							.add(Expr::col(a("control")).eq("PAUSED"))
+							.add(Expr::cust(
+								"(causes -> 'current_wait' ->> 'kind') = 'identity_status'",
+							)),
+					),
+			);
 		},
 		|update| {
 			update
@@ -1007,7 +1019,9 @@ pub(crate) async fn pause_runs_for_disabled_identity(
 				)
 				.value_expr(
 					a("control_revision"),
-					Expr::col(a("control_revision")).add(Expr::value(1_i64)),
+					Expr::cust(
+						"CASE WHEN control = 'PAUSED' THEN control_revision ELSE control_revision + 1 END",
+					),
 				)
 				.value_expr(
 					a("causes"),

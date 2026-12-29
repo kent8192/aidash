@@ -2,8 +2,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0205_judgment_settings", "identity")
-        .add_dependency("identity", "0204_relay_runs")
+	Migration::new("0206_judgment_settings", "identity")
+        .add_dependency("identity", "0205_declared_model_state")
         .atomic(true)
         .add_operation(Operation::AddColumn {
             table: "tenants".into(),

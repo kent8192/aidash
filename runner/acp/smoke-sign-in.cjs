@@ -112,7 +112,8 @@ async function exercise(harness) {
     },
     stdio: ["pipe", "pipe", "inherit"],
   });
-  const exit = once(worker, "exit");
+  // "exit" can fire before stdout is drained; "close" waits for the full reply.
+  const closed = once(worker, "close");
   let output = "";
   worker.stdout.setEncoding("utf8").on("data", (chunk) => (output += chunk));
   worker.stdin.end(
@@ -175,7 +176,7 @@ async function exercise(harness) {
     });
     assert.notEqual(replay.status, 0);
 
-    const [code] = await exit;
+    const [code] = await closed;
     assert.equal(code, 0);
     const reply = JSON.parse(output);
     assert.equal(reply.status, "failed");

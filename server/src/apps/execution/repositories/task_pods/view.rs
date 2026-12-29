@@ -185,10 +185,10 @@ pub(super) async fn saved_layer(
 					None => None,
 				};
 				Source::Stowed(Box::new(StowedTree {
+					patch: boot_patch::uninstalled(layer, &tree)?,
 					tree,
 					base: stint::version(tx, layer.base_version_id).await?,
 					inherited,
-					patch: fold::uninstalled_patch(layer)?,
 					patch_version: layer.patch_version_id,
 				}))
 			}
@@ -751,6 +751,9 @@ pub(crate) enum LayerDiffKeySource {
 	Saved(SavedTreeKey),
 }
 
+/// `(old_digest, new_digest)` content identity by path.
+type LayerDigests = BTreeMap<String, (Option<String>, Option<String>)>;
+
 /// Result of comparing a Task Layer against its baseline Space Base version.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LayerDiff {
@@ -758,7 +761,7 @@ pub(crate) struct LayerDiff {
 	pub omitted: usize,
 	/// Internal `(old_digest, new_digest)` content identity for every changed
 	/// path, including paths beyond `MAX_CHANGED_PATHS`.
-	pub digests: BTreeMap<String, (Option<String>, Option<String>)>,
+	pub digests: LayerDigests,
 }
 
 pub(crate) enum PlannedLayerDiff {
@@ -795,7 +798,7 @@ impl LayerDiffPlan {
 
 enum LayerDiffSource {
 	LivePod {
-		binding: aidash_application::scratch::space_base::TaskPlacement,
+		binding: Box<aidash_application::scratch::space_base::TaskPlacement>,
 	},
 	Saved(Box<SavedTree>),
 }
@@ -848,7 +851,9 @@ pub(crate) async fn plan_layer_diff(
 			tenant: tenant.to_owned(),
 			space,
 			base,
-			source: LayerDiffSource::LivePod { binding },
+			source: LayerDiffSource::LivePod {
+				binding: Box::new(binding),
+			},
 		})));
 	}
 	let draining_pod = pod.as_ref().is_some_and(|pod| {
@@ -905,7 +910,7 @@ pub(crate) async fn compute_layer_diff(
 	let mut current: BTreeMap<String, (Option<Digest>, Option<u64>)> = BTreeMap::new();
 	match plan.source {
 		LayerDiffSource::LivePod { binding } => {
-			let runner = match super::bound_runner(store, &plan.tenant, binding).await {
+			let runner = match super::bound_runner(store, &plan.tenant, *binding).await {
 				Ok(runner) => runner,
 				Err(
 					Error::NotFound(_)
@@ -997,11 +1002,7 @@ struct PendingLayerChange {
 fn build_pending_layer_diff(
 	baseline: &BTreeMap<String, Digest>,
 	current: &BTreeMap<String, (Option<Digest>, Option<u64>)>,
-) -> (
-	Vec<PendingLayerChange>,
-	usize,
-	BTreeMap<String, (Option<String>, Option<String>)>,
-) {
+) -> (Vec<PendingLayerChange>, usize, LayerDigests) {
 	let mut pending = Vec::new();
 	for (path, (new_digest, new_size)) in current {
 		match baseline.get(path) {
@@ -1208,8 +1209,8 @@ pub(crate) struct SavedTree {
 	copy: Option<Box<CopyTree>>,
 }
 
-/// The ready tree of a saved copy, and the uninstalled patch the next mount
-/// would lay under it.
+/// The ready tree of a saved copy, and the patch it lacks, which the next
+/// mount lays over it.
 #[derive(Clone, Debug)]
 struct CopyTree {
 	tree: ReadyTree,
@@ -1332,8 +1333,8 @@ impl SavedTree {
 			named: tree.effective_work.id,
 			patch: None,
 			copy: Some(Box::new(CopyTree {
+				patch: boot_patch::uninstalled(layer, &tree)?,
 				tree,
-				patch: fold::uninstalled_patch(layer)?,
 			})),
 			..Self::composed(tx, layer).await?
 		})

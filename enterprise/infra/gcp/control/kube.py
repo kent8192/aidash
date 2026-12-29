@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BUSL-1.1
 # See enterprise/LICENSE.
 
-"""Kubernetes/Helm boundary for Environments on the shared GKE cluster. Infrastructure only.
+"""Kubernetes/Helm boundary for stateless Environments on GKE (ADR 0276-0279).
 
 Charts come only from this trusted checkout. Secrets reach the cluster through
 kubectl stdin; Helm values files never contain secret material.
@@ -22,55 +22,31 @@ import time
 from urllib.parse import urlsplit
 
 from cloud import bounded_timeout, private_json, run
-from policy import ENVIRONMENT, Refused, idle_due
+from policy import ENVIRONMENT, Refused
 
 ROOT = Path(__file__).resolve().parents[4]
 APP_CHART = ROOT / "deploy/helm/aidash"
 ENV_CHART = ROOT / "enterprise/infra/gcp/helm/environment"
 
-STORAGE_CLASS = "aidash-retain"
-# Production keeps every retained disk on regional pd-balanced, replicated to
-# the cluster's standby zone, and fails its StatefulSets over there (ADR 0067).
 PRODUCTION = "production"
-REGIONAL_DISK = {"replication-type": "regional-pd", "availability-class": "regional-hard-failover"}
-JOURNAL_CLAIM = "app-execution-journal"
-PREVIEW_VOLUME = "aidash-preview-tls"
-PREVIEW_CLAIM = "preview-tls"
-PREVIEW_SIZE = "10Gi"
 PREVIEW_TLS_SECRET = "aidash-preview-tls"
+EDGE_TLS_SECRET = "aidash-edge-tls"
 PREVIEW_HOST = re.compile(r"[a-f0-9]{32}\.preview\.aidash\.run")
-CLAIMS = {"memory-recovery": "2Gi", "capability-objects": "10Gi"}
-# Backup for GKE has no per-claim exclusion, so backups select this application:
-# every resource of the namespace except the Home recovery ledger claim, which a
-# restore must never rewind (ADR 0082).
-LEDGER_CLAIM = "memory-recovery"
-BACKUP_LABEL = "aidash.run/backup"
-BACKUP_EXCLUDE = "exclude"
 PROTECTED_APPLICATION = "aidash"
-# The Home ledger lives in a child of its claim. A fresh disk's root belongs to
-# root, so the application UID can create the child (fsGroup grants group write)
-# but could never chmod the root itself as ledger initialization requires.
-RECOVERY_ROOT = "/var/lib/aidash/memory-recovery"
-RECOVERY_HOME = "home"
 # Demo data: the structure ships in the image; the people come from a Secret
 # mounted only into the migration Job (ADR 0080).
 DEMO_STRUCTURE = "/app/deploy/demo-data/structure.json"
 DEMO_PEOPLE_DIR = "/run/aidash/demo-data"
 DEMO_SECRET = "app-demo-data"
-# Deployments outside production; see `target`.
+# Every standing Kubernetes workload is a stateless Deployment (ADR 0276).
 SERVER = "deployment/app-aidash-server"
 WORKER = "deployment/app-aidash-worker"
 RUNNER = "deployment/app-execution-runner"
 EDGE = "deployment/env-environment-edge"
-STATEFULSETS = ("statefulset/env-environment-postgres", "statefulset/env-environment-nats")
-ACTIVITY = "env-environment-activity"
+NATS = "deployment/env-environment-nats"
 BOOTSTRAP_ISSUER = "app-bootstrap-issuer"
 DRAIN_SECONDS = 300
-OBSERVATION_SECONDS = 180
 MEMORY_SCHEDULES = ("app-aidash-memory-backup", "app-aidash-memory-prune")
-# Controller-owned desired admission state, read by every edge at start. Never
-# rendered by a chart, so a Helm upgrade cannot reset it.
-ADMISSION = "env-environment-admission"
 LOAD_BALANCER = "env-environment-edge"
 WRITER_PODS = "app.kubernetes.io/instance=app,app.kubernetes.io/component in (server,worker)"
 MIGRATION = "app.kubernetes.io/instance=app,app.kubernetes.io/component=migration"
@@ -83,13 +59,7 @@ DEFAULT_TOLERATIONS = [
     {"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 30},
     {"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 30},
 ]
-DISK = re.compile(r"projects/([a-z][a-z0-9-]{4,28}[a-z0-9])/zones/([a-z0-9-]+)/disks/([a-z0-9-]+)")
 LEGACY_FINGERPRINT_KEY = "AIDASH_SECRET_PROVIDER_FINGERPRINT"
-# Egress gateway Service IPs, one per Environment that may run a Tenant Secret
-# broker. They sit in the static band (the first /24) of the clusters' Service
-# range in environments/cluster.tf, which Kubernetes never hands out dynamically
-# while the rest of the range has room. Nonproduction Environments share one
-# cluster, so their addresses differ; production has a cluster of its own.
 EGRESS_CLUSTER_IPS = {"develop": "10.48.0.200", "test": "10.48.0.201", PRODUCTION: "10.48.0.200"}
 RUNTIME_KEYS = {
     "AIDASH_PROVIDER_FINGERPRINT_KEY",
@@ -104,22 +74,10 @@ GCIP_KEYS = {
     "session_absolute_seconds", "session_idle_seconds",
 }
 IDENTITY_TOKENS = ("framework",)
-# Migrations log in as the owner of every table. Servers and workers log in as a
-# role that holds only DML, so row-level security binds it (#262). The bootstrap
-# superuser (the "database" token) only provisions these roles and extensions.
 OWNER_ROLE = "aidash_owner"
 SERVER_ROLE = "aidash_server"
 MEMORY_ROLE = "aidash_memory_recovery"
-# The activity observer's own login. It reads only the tables queried by
-# enterprise/infra/gcp/observer/src/main.rs, plus pg_read_all_stats: without it,
-# pg_stat_activity hides other sessions' state and in-flight work would look idle.
-OBSERVER_ROLE = "aidash_observer"
-OBSERVER_TABLES = (
-    "task_executions", "run_leases", "human_requests", "core_records", "agent_test_sessions", "generation_requests",
-    "invocations", "atomic_participants", "core_operations", "atomic_coordinators",
-)
 DATABASE = "aidash_a"
-POSTGRES = STATEFULSETS[0]
 
 
 class Cluster:
@@ -132,7 +90,6 @@ class Cluster:
         self.project = cluster["project_id"]
         self.location = cluster["location"]
         self.pod_cidr = cluster["pod_cidr"]
-        # Where regional retained disks replicate, the pools' zone first.
         self.zones = list(cluster.get("zones") or [])
         self.kubeconfig = self.directory / "kubeconfig"
         os.close(os.open(self.kubeconfig, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
@@ -159,25 +116,6 @@ class Cluster:
     def items(self, kind, namespace=None, selector=None):
         selection = ("--selector", selector) if selector else ()
         return json.loads(self.kubectl("get", kind, *self.scope(namespace), *selection, "-o", "json"))["items"]
-
-    def excluded(self, namespace, label, match):
-        """Every listable namespaced resource carrying an exclusion label."""
-        try:
-            kinds = run(
-                "kubectl", "--kubeconfig", self.kubeconfig,
-                "api-resources", "--namespaced=true", "--verbs=list", "-o", "name",
-                timeout=60,
-            ).decode().split()
-            if not kinds:
-                raise Refused("Cannot enumerate namespaced resources for backup exclusions")
-            return json.loads(self.kubectl(
-                "get", ",".join(kinds), *self.scope(namespace),
-                "--selector", f"{label}={match}", "-o", "json", timeout=120,
-            ))["items"]
-        except Refused:
-            raise
-        except Exception as error:
-            raise Refused("Cannot verify every namespaced resource for backup exclusions") from error
 
     def apply(self, manifest):
         # Server-side apply keeps no last-applied annotation copy of Secret data.
@@ -207,28 +145,10 @@ class Cluster:
             timeout=timeout + 30,
         )
 
-    def exec(self, namespace, target, container, *command, data=None):
-        # Secret input travels on stdin; exec arguments reach the API audit log.
-        stdin = ("-i",) if data is not None else ()
-        return self.kubectl(
-            "exec", "--namespace", namespace, *stdin, target, "-c", container, "--", *command, data=data, timeout=60,
-        )
-
-    def job_from_cron(self, namespace, cronjob, name):
-        spec = self.get("cronjob", cronjob, namespace)["spec"]["jobTemplate"]["spec"]
-        # The scheduled minute Job has a 55-second deadline. An on-demand Job
-        # also waits for scheduling, enrolment, drain and controller release.
-        spec["activeDeadlineSeconds"] = DRAIN_SECONDS + 3 * OBSERVATION_SECONDS
-        self.create({"apiVersion": "batch/v1", "kind": "Job",
-                     "metadata": {"name": name, "namespace": namespace}, "spec": spec})
-
     def upgrade(self, namespace, release, chart, values):
         path = self.directory / f"{namespace}-{release}.values.json"
         private_json(path, values)
         try:
-            # The controller scales workloads with `kubectl scale`, which owns
-            # spec.replicas afterwards; without forcing, Helm's server-side apply
-            # refuses every later upgrade that renders a different replica count.
             self.helm(
                 "upgrade", "--install", release, chart, "--namespace", namespace,
                 "--values", path, "--timeout", "15m", "--server-side", "true", "--force-conflicts",
@@ -242,44 +162,9 @@ class Cluster:
     def values(self, namespace, release):
         return json.loads(self.helm("get", "values", release, "--namespace", namespace, "--output", "json"))
 
-    def delete_disk(self, project, zone, name):
-        # List by exact name; a describe error is not proof that the disk is gone.
-        found = json.loads(run(
-            "gcloud", "compute", "disks", "list", "--project", project, "--zones", zone,
-            "--filter", "name=" + name, "--format=json(name)", timeout=60,
-        ))
-        if found:
-            run("gcloud", "compute", "disks", "delete", name, "--project", project, "--zone", zone, "--quiet", timeout=300)
-
 
 def connect(config, cluster, directory):
     return Cluster(config, cluster, directory)
-
-
-def target(identity, workload):
-    """A disk-holding workload: a StatefulSet in production, which Stateful HA
-    fails over to the standby zone, and a Deployment elsewhere (ADR 0067)."""
-    if identity == PRODUCTION:
-        return workload.replace("deployment/", "statefulset/", 1)
-    return workload
-
-
-def storage_class(cluster, identity):
-    """The retention class, regional in production's own cluster (ADR 0067)."""
-    manifest = {
-        "apiVersion": "storage.k8s.io/v1", "kind": "StorageClass", "metadata": {"name": STORAGE_CLASS},
-        "provisioner": "pd.csi.storage.gke.io", "parameters": {"type": "pd-balanced"},
-        "reclaimPolicy": "Retain", "volumeBindingMode": "WaitForFirstConsumer", "allowVolumeExpansion": True,
-    }
-    if identity != PRODUCTION:
-        return manifest
-    if len(cluster.zones) != 2:
-        raise Refused("Production needs exactly two zones for its regional disks")
-    manifest["parameters"].update(REGIONAL_DISK)
-    manifest["allowedTopologies"] = [{"matchLabelExpressions": [
-        {"key": "topology.gke.io/zone", "values": cluster.zones},
-    ]}]
-    return manifest
 
 
 def namespaces(identity):
@@ -310,22 +195,6 @@ def live_pods(cluster, namespace, selector=None):
     ]
 
 
-def running_producers(cluster, namespace):
-    """Writer and Runner Pods with a running container, including init containers."""
-    return [
-        pod
-        for selector in (WRITER_PODS, RUNNER_PODS)
-        for pod in live_pods(cluster, namespace, selector)
-        if any(
-            "running" in (container.get("state") or {})
-            for container in (
-                *pod.get("status", {}).get("initContainerStatuses", []),
-                *pod.get("status", {}).get("containerStatuses", []),
-            )
-        )
-    ]
-
-
 def exists(cluster, namespace, workload):
     kind, name = workload.split("/", 1)
     return cluster.get(kind, name, namespace) is not None
@@ -345,24 +214,9 @@ def secret(namespace, name, values, environment=True):
     }
 
 
-def claim(namespace, name, size, volume=None):
-    spec = {
-        "accessModes": ["ReadWriteOnce"],
-        "storageClassName": "" if volume else STORAGE_CLASS,
-        "resources": {"requests": {"storage": size}},
-    }
-    if volume:
-        spec["volumeName"] = volume
-    metadata = {"name": name, "namespace": namespace}
-    if name == LEDGER_CLAIM:
-        metadata["labels"] = {BACKUP_LABEL: BACKUP_EXCLUDE}
-    return {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": metadata, "spec": spec}
-
-
 def identity_tokens(cluster, namespace):
     value = cluster.get("secret", "aidash-identity", namespace)
     if value is None:
-        # Generated exactly once; create fails rather than replace a concurrent value.
         cluster.create(secret(namespace, "aidash-identity", {
             name: secrets.token_hex(32) for name in IDENTITY_TOKENS
         }, environment=False))
@@ -383,41 +237,13 @@ def identity_tokens(cluster, namespace):
     return tokens
 
 
-def preview_attached(cluster):
-    return [
-        item for item in cluster.items("volumeattachments")
-        if item.get("spec", {}).get("source", {}).get("persistentVolumeName") == PREVIEW_VOLUME
-    ]
-
-
-def preview_owner(cluster, identity):
-    """Return the other namespace still claiming the preview disk, if any."""
-    volume = cluster.get("persistentvolume", PREVIEW_VOLUME)
-    reference = ((volume or {}).get("spec") or {}).get("claimRef") or {}
-    namespace = reference.get("namespace")
-    if not namespace or (namespace, reference.get("name")) == (namespace_of(identity), PREVIEW_CLAIM):
-        return None
-    return namespace
-
-
-def preview_tls_available(cluster, identity):
-    owner = preview_owner(cluster, identity)
-    return owner is None or not (cluster.items("pods", owner, EDGE_PODS) or preview_attached(cluster))
-
-
-def install_preview_tls(cluster, identity, certificate_pem, private_key_pem):
-    """Validate the managed wildcard and give its key only to the trusted edge.
-
-    Temporary files are private, CLI output is captured, and only kubectl stdin
-    carries the PEM to Kubernetes. Source builds and app-runtime never see it.
-    """
+def install_tls_secret(cluster, identity, certificate_pem, private_key_pem, *, secret_name, expected_san):
+    """Validate TLS certificate and key material and apply a read-only kubernetes.io/tls Secret."""
     namespace = namespace_of(identity)
-    if identity != "develop" and not identity.startswith("pr-"):
-        raise Refused("Wildcard preview TLS is limited to staging and PR environments")
     if any(not isinstance(value, str) or not value or len(value.encode()) > 1024 * 1024 or "\x00" in value
            for value in (certificate_pem, private_key_pem)):
-        raise Refused("Invalid preview TLS certificate or private key")
-    with TemporaryDirectory(prefix="aidash-preview-tls-") as directory:
+        raise Refused("Invalid TLS certificate or private key")
+    with TemporaryDirectory(prefix="aidash-edge-tls-") as directory:
         certificate = Path(directory) / "certificate.pem"
         private_key = Path(directory) / "private-key.pem"
         for path, value in ((certificate, certificate_pem), (private_key, private_key_pem)):
@@ -426,132 +252,83 @@ def install_preview_tls(cluster, identity, certificate_pem, private_key_pem):
         try:
             alternatives = run("openssl", "x509", "-in", certificate, "-noout", "-ext", "subjectAltName", timeout=30).decode()
             names = re.findall(r"DNS:([^,\s]+)", alternatives)
-            if names != ["*.preview.aidash.run"]:
-                raise Refused("Preview TLS certificate must cover only *.preview.aidash.run")
+            if expected_san not in names or (expected_san == "*.preview.aidash.run" and names != ["*.preview.aidash.run"]):
+                raise Refused(f"TLS certificate must cover {expected_san}")
             dates = run("openssl", "x509", "-in", certificate, "-noout", "-dates", timeout=30).decode()
             validity = dict(line.split("=", 1) for line in dates.splitlines())
             start, end = (datetime.strptime(validity[field], "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
                           for field in ("notBefore", "notAfter"))
             if not start <= datetime.now(timezone.utc) < end:
-                raise Refused("Preview TLS certificate is outside its validity period")
+                raise Refused("TLS certificate is outside its validity period")
             certificate_public = run("openssl", "x509", "-in", certificate, "-pubkey", "-noout", timeout=30)
             key_public = run("openssl", "pkey", "-in", private_key, "-pubout", timeout=30)
             if certificate_public.strip() != key_public.strip():
-                raise Refused("Preview TLS certificate and private key do not match")
+                raise Refused("TLS certificate and private key do not match")
         except (RuntimeError, ValueError, KeyError) as error:
-            raise Refused("Invalid preview TLS certificate or private key") from error
-    manifest = secret(namespace, PREVIEW_TLS_SECRET, {"tls.crt": certificate_pem, "tls.key": private_key_pem}, environment=False)
+            raise Refused("Invalid TLS certificate or private key") from error
+    manifest = secret(namespace, secret_name, {"tls.crt": certificate_pem, "tls.key": private_key_pem}, environment=False)
     manifest["type"] = "kubernetes.io/tls"
     cluster.apply(manifest)
-    # Caddy reads the mounted certificate at startup. A changed certificate must
-    # roll the edge even when its routing values and release digest are unchanged.
-    kind, name = target(identity, EDGE).split("/", 1)
-    edge = cluster.get(kind, name, namespace)
+    edge = cluster.get("deployment", "env-environment-edge", namespace)
     if edge:
         digest = hashlib.sha256(certificate_pem.encode()).hexdigest()
         annotations = edge.get("spec", {}).get("template", {}).get("metadata", {}).get("annotations", {})
-        changed = annotations.get("aidash.run/preview-tls-sha256") != digest
+        changed = annotations.get("aidash.run/edge-tls-sha256") != digest
         if changed:
-            cluster.patch(kind, name, {"spec": {"template": {"metadata": {"annotations": {
-                "aidash.run/preview-tls-sha256": digest,
+            cluster.patch("deployment", "env-environment-edge", {"spec": {"template": {"metadata": {"annotations": {
+                "aidash.run/edge-tls-sha256": digest,
             }}}}}, namespace)
-        # A prior reconcile may have timed out after patching. Wait again for
-        # that rollout without creating another restart or deploying app code.
-        cluster.rollout(namespace, target(identity, EDGE))
+        cluster.rollout(namespace, EDGE)
         return changed
     return False
 
 
-def bind_preview_tls(cluster, identity, volume_handle):
-    namespace = namespace_of(identity)
-    if not DISK.fullmatch(volume_handle or ""):
-        raise Refused("Preview TLS volume handle is invalid")
-    zone = DISK.fullmatch(volume_handle).group(2)
-    reference = {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "namespace": namespace, "name": PREVIEW_CLAIM}
-    volume = cluster.get("persistentvolume", PREVIEW_VOLUME)
-    if volume is None:
-        cluster.create({
-            "apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": PREVIEW_VOLUME},
-            "spec": {
-                "capacity": {"storage": PREVIEW_SIZE},
-                "accessModes": ["ReadWriteOnce"],
-                "persistentVolumeReclaimPolicy": "Retain",
-                "storageClassName": "",
-                "claimRef": reference,
-                "csi": {"driver": "pd.csi.storage.gke.io", "volumeHandle": volume_handle, "fsType": "ext4"},
-                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
-                    {"key": "topology.gke.io/zone", "operator": "In", "values": [zone]},
-                ]}]}},
-            },
-        })
-    else:
-        if volume["spec"].get("csi", {}).get("volumeHandle") != volume_handle:
-            raise Refused("Preview TLS volume does not reference the managed disk")
-        owner = preview_owner(cluster, identity)
-        if owner is not None:
-            # A ReadWriteOnce disk must be detached from the previous preview first.
-            wait_until(
-                lambda: not cluster.items("pods", owner, EDGE_PODS) and not preview_attached(cluster),
-                f"Preview TLS disk is still in use by {owner}",
-            )
-            cluster.delete("persistentvolumeclaim", PREVIEW_CLAIM, owner)
-            cluster.patch("persistentvolume", PREVIEW_VOLUME, {"spec": {"claimRef": dict(reference, uid=None, resourceVersion=None)}})
-        elif volume.get("status", {}).get("phase") == "Released" or not volume["spec"].get("claimRef"):
-            # A recreated claim has a new UID; clear the stale one so it can bind.
-            cluster.patch("persistentvolume", PREVIEW_VOLUME, {"spec": {"claimRef": dict(reference, uid=None, resourceVersion=None)}})
-    if cluster.get("persistentvolumeclaim", PREVIEW_CLAIM, namespace) is None:
-        cluster.create(claim(namespace, PREVIEW_CLAIM, PREVIEW_SIZE, PREVIEW_VOLUME))
+def install_preview_tls(cluster, identity, certificate_pem, private_key_pem):
+    """Validate the managed wildcard and give its key only to the trusted edge."""
+    if identity != "develop" and not identity.startswith("pr-"):
+        raise Refused("Wildcard preview TLS is limited to staging and PR environments")
+    return install_tls_secret(
+        cluster, identity, certificate_pem, private_key_pem,
+        secret_name=PREVIEW_TLS_SECRET, expected_san="*.preview.aidash.run",
+    )
+
+
+def install_edge_tls(cluster, identity, hostname, certificate_pem, private_key_pem):
+    """Validate a fixed-host certificate and install it into the read-only edge TLS Secret."""
+    return install_tls_secret(
+        cluster, identity, certificate_pem, private_key_pem,
+        secret_name=EDGE_TLS_SECRET, expected_san=hostname,
+    )
 
 
 def protect(cluster, identity):
-    """Select what Backup for GKE backs up. The ProtectedApplication CRD exists only
-    where the backup agent runs, so callers ask only when a backup plan is configured."""
+    """Select what Backup for GKE backs up for stateless cluster configuration/Secrets."""
     namespace = namespace_of(identity)
-    # Label first, so no backup can see the application while the ledger is unlabelled.
-    ledger = cluster.get("persistentvolumeclaim", LEDGER_CLAIM, namespace)
-    if ledger is not None and ledger["metadata"].get("labels", {}).get(BACKUP_LABEL) != BACKUP_EXCLUDE:
-        cluster.patch("persistentvolumeclaim", LEDGER_CLAIM, {"metadata": {"labels": {BACKUP_LABEL: BACKUP_EXCLUDE}}}, namespace)
     cluster.apply({
         "apiVersion": "gkebackup.gke.io/v1", "kind": "ProtectedApplication",
         "metadata": {"name": PROTECTED_APPLICATION, "namespace": namespace},
         "spec": {"resourceSelection": {"type": "Selector", "selector": {"matchExpressions": [
-            {"key": BACKUP_LABEL, "operator": "NotIn", "values": [BACKUP_EXCLUDE]},
+            {"key": "aidash.run/backup", "operator": "NotIn", "values": ["exclude"]},
         ]}}},
     })
 
 
-def prepare(cluster, identity, preview_handle=None, protected=False):
+def prepare(cluster, identity, protected=False):
+    """Create the Environment namespace and identity Secret without provisioning PVCs."""
     namespace = namespace_of(identity)
-    desired = storage_class(cluster, identity)
-    existing = cluster.get("storageclass", STORAGE_CLASS)
-    # Class parameters are immutable, and a zonal disk would keep the zone a
-    # single point of failure: production is created on regional disks.
-    if existing is not None and (
-        existing.get("parameters") != desired["parameters"]
-        or existing.get("allowedTopologies") != desired.get("allowedTopologies")
-    ):
-        raise Refused(f"StorageClass {STORAGE_CLASS} differs from this tier's retained disks")
-    cluster.apply(desired)
     cluster.apply({
         "apiVersion": "v1", "kind": "Namespace",
         "metadata": {"name": namespace, "labels": {LABEL: identity}},
     })
     identity_tokens(cluster, namespace)
-    for name, size in CLAIMS.items():
-        if cluster.get("persistentvolumeclaim", name, namespace) is None:
-            cluster.create(claim(namespace, name, size))
     if protected:
         protect(cluster, identity)
-    if identity.startswith("pr-") and preview_handle is not None:
-        bind_preview_tls(cluster, identity, preview_handle)
 
 
 def provider_settings(descriptor, external):
     """Validate the managed Store/broker descriptor; key material never appears here."""
     if descriptor is None:
         descriptor = {"fingerprint_key": None, "store": None, "broker": None, "tenant_secret_broker": None}
-    # Terraform state written before #310 has no Tenant Secret broker key. Supply
-    # the explicit none so the chart's fixed descriptor shape still validates.
     if isinstance(descriptor, dict) and set(descriptor) == {"fingerprint_key", "store", "broker"}:
         descriptor = dict(descriptor, tenant_secret_broker=None)
     if not isinstance(descriptor, dict) or set(descriptor) != {"fingerprint_key", "store", "broker", "tenant_secret_broker"}:
@@ -649,13 +426,7 @@ def deployment_settings(cluster, identity, descriptor):
 
 
 def common_auth_settings(output, dashboard, tls, external):
-    """Opt-in Cloud sign-in. Return Secret files, never Helm or Terraform values.
-
-    The existing native TOML source loads a managed profile over the image's
-    base settings; OIDC client credentials remain referenced environment values.
-    Random previews retain their managed GCIP routing until registered as OIDC
-    clients explicitly; this path never grants Cloud direct GCIP access.
-    """
+    """Opt-in Cloud sign-in. Return Secret files, never Helm or Terraform values."""
     if not isinstance(dashboard, dict) or "common_auth" not in dashboard:
         if tls is not None:
             raise Refused("common authentication TLS requires dashboard.common_auth")
@@ -721,8 +492,6 @@ def materialize(cluster, identity, project, output, runtime):
     dashboard = external.pop("dashboard", None)
     deployment = deployment_settings(cluster, identity, external.pop("deployment", {"offering": "cloud"}))
     tls = external.pop("common_auth_tls", None)
-    # Older BYOK configuration stored the fingerprint under its Registry-resolvable
-    # name. Carry the same value over and never emit the legacy name.
     legacy = external.pop(LEGACY_FINGERPRINT_KEY, None)
     if legacy is not None:
         external.setdefault("AIDASH_PROVIDER_FINGERPRINT_KEY", legacy)
@@ -747,30 +516,15 @@ def materialize(cluster, identity, project, output, runtime):
                   AIDASH_APP_API_TOKEN_KEY=hashlib.sha256(
                       f"aidash-app-api-tokens:{tokens['framework']}".encode()).hexdigest())
     if identity != PRODUCTION:
-        # Every non-production pod reads this Secret through `envFrom`, and the
-        # migration Job copies the server template. Enabling it here reaches
-        # both the servers that fulfil Demo Reservations (ADR 0079) and the Job
-        # that loads Demo data (ADR 0080); production keeps the false default.
         values["AIDASH_DEMO_DATA_ENABLED"] = "true"
     if common:
         values.update(AIDASH_OIDC_ISSUER=dashboard["oidc"]["issuer"], AIDASH_OIDC_PUBLIC_ORIGIN=dashboard["oidc"]["public_origin"])
     elif gcip is None:
         values.update(AIDASH_OIDC_ISSUER="https://accounts.google.com", AIDASH_OIDC_PUBLIC_ORIGIN="https://" + output["hostname"])
-    for manifest in (
-        secret(namespace, "app-runtime", values),
-    ):
-        cluster.apply(manifest)
+    cluster.apply(secret(namespace, "app-runtime", values))
     if common:
         cluster.apply(secret(namespace, "app-common-auth", common, environment=False))
     return {"gcip": gcip, "provider": provider, "deployment": deployment, "common_auth": "app-common-auth" if common else ""}
-
-
-def failover(identity):
-    """Chart values that make production's disk-holding workloads StatefulSets
-    which Stateful HA moves to the standby zone (ADR 0067)."""
-    if identity != PRODUCTION:
-        return {}
-    return {"workloadKind": "StatefulSet", "highAvailability": {"enabled": True}}
 
 
 def scheduling(identity):
@@ -804,21 +558,24 @@ def egress(identity, provider, output):
     return settings
 
 
+def nats_replicas(identity):
+    """NATS servers, and the copies of each stream they keep (ADR 0276)."""
+    return 3 if identity == PRODUCTION else 1
+
+
 def app_values(cluster, identity, output, release, sha, settings):
     namespace, sandbox, trusted, installer = namespaces(identity)
     selector, tolerations = scheduling(identity)
     repository, digest = image(release, "app").split("@", 1)
     control = image(release, "control")
-    # A journal PVC from an earlier release may have the cluster's former
-    # default StorageClass. Render its current immutable value on upgrade.
-    # Only a fresh claim should select the retention class.
-    journal_claim = cluster.get("persistentvolumeclaim", JOURNAL_CLAIM, namespace)
-    journal_class = (journal_claim.get("spec", {}).get("storageClassName", "")
-                     if journal_claim else STORAGE_CLASS)
 
     def role(account):
         # Writers start only through start_writers, after migration and checks.
         return {"replicas": 0, "serviceAccount": {"annotations": {"iam.gke.io/gcp-service-account": account}}}
+
+    storage = output.get("storage") or {}
+    capabilities_bucket = storage.get("capabilities_bucket") or f"aidash-{identity}-capabilities"
+    memory_ledger_bucket = storage.get("memory_recovery_bucket") or f"aidash-{identity}-memory-ledger"
 
     protection = output.get("memory_recovery", {"required": False})
     if identity == PRODUCTION and not protection.get("required"):
@@ -830,55 +587,79 @@ def app_values(cluster, identity, output, release, sha, settings):
         recovery.update(historyBucket=protection["history_bucket"], archiveBucket=protection["archive_bucket"],
                         backupServiceAccount={"annotations": {"iam.gke.io/gcp-service-account": protection["backup_service_account"]}},
                         pruneServiceAccount={"annotations": {"iam.gke.io/gcp-service-account": protection["prune_service_account"]}})
-    return {
+
+    cloudsql = output.get("cloudsql") or {}
+    database_values = {}
+    workload_certs = {"environmentRelease": "env", "kmsVersion": output["workload_root"]["kms_version"]}
+    if cloudsql:
+        database_values = {
+            "authMode": "cloud_sql_iam",
+            "host": cloudsql["private_ip"],
+            "port": 5432,
+            "iamUsers": cloudsql["iam_users"],
+        }
+        workload_certs["databaseName"] = cloudsql["database_name"]
+
+    runner_annotations = {}
+    if output.get("runner_service_account"):
+        runner_annotations["iam.gke.io/gcp-service-account"] = output["runner_service_account"]
+    service_account_annotations = {
+        "egress-gateway": role(output["egress_service_account"])["serviceAccount"]["annotations"],
+    }
+    if output.get("migration_service_account"):
+        service_account_annotations["migration"] = role(output["migration_service_account"])["serviceAccount"]["annotations"]
+    if output.get("preview_service_account"):
+        service_account_annotations["preview-gateway"] = {
+            "iam.gke.io/gcp-service-account": output["preview_service_account"]
+        }
+
+    values = {
         "image": {"repository": repository, "digest": digest},
         "deployment": {"id": "aidash://" + output["runtime_secret"], "endpoint": "https://" + output["hostname"],
                        "settings": deployment_settings(cluster, identity, settings.get("deployment", {"offering": "cloud"}))},
-        "workloadCertificates": {"environmentRelease": "env", "kmsVersion": output["workload_root"]["kms_version"]},
+        "workloadCertificates": workload_certs,
         "existingSecret": "app-runtime",
         "memoryRecovery": {
-            "existingClaim": "memory-recovery",
-            "directory": f"{RECOVERY_ROOT}/{RECOVERY_HOME}",
-            "subPath": RECOVERY_HOME,
+            "backend": "gcs",
+            "bucket": memory_ledger_bucket,
             "protection": recovery,
         },
-        "capabilities": {"storage": {"existingClaim": "capability-objects"}},
+        "capabilities": {"storage": {"type": "gcs", "bucket": capabilities_bucket}},
         "frontend": {"enabled": False},
         "release": {"sourceSha": sha},
+        "activation": {"replicas": nats_replicas(identity)},
         "trustedProxy": {"cidrs": [cluster.pod_cidr]},
         "backendIngress": {"podSelectors": [{"aidash.run/edge": "env"}]},
         "providerCredentials": {"settings": settings["provider"]},
         "gcip": {"settings": settings["gcip"]},
         "commonAuth": {"existingSecret": settings.get("common_auth", "")},
-        "workloadServiceAccountAnnotations": {
-            "migration": role(output["server_service_account"])["serviceAccount"]["annotations"],
-            "egress-gateway": role(output["egress_service_account"])["serviceAccount"]["annotations"],
-        },
+        "workloadServiceAccountAnnotations": service_account_annotations,
         "server": role(output["server_service_account"]),
         "worker": role(output["worker_service_account"]),
         "environment": {"nodeSelector": selector, "tolerations": tolerations},
         "execution": {
             "sandboxNamespace": sandbox,
             "trustedNamespace": trusted,
-            # The Runner may exec into guard Pods; the privileged installer is
-            # kept in a namespace where the Runner has no rights.
             "installerNamespace": installer,
             "createNamespaces": True,
             "sandboxImage": image(release, "sandbox"),
             "runtimeClass": {"create": True, "name": "aidash-gvisor-" + identity},
             "installer": {"enabled": True, "image": control},
             "guard": {"enabled": True, "image": control},
-            # The journal proves termination and recovers uncertain work, so it is
-            # retained like every other Environment disk and deleted only by destroy.
-            # The activity collector reads /v1/activity; nothing else outside the
-            # application may connect to the Runner.
-            "runner": {"enabled": True, "image": control,
-                       "ingress": {"podSelectors": [{"aidash.run/activity": "env"}]},
-                       "journal": {"storageClassName": journal_class}},
+            # GKE's own CSI class. Task Layers must not share a Node's 50 GB boot disk (ADR 0278).
+            "pods": {"storageClassName": "standard-rwo"},
+            "runner": {
+                "enabled": True,
+                "replicas": 2 if identity == PRODUCTION else 1,
+                "image": control,
+                "serviceAccount": {"annotations": runner_annotations},
+            },
             "egress": egress(identity, settings["provider"], output),
         },
-        **failover(identity),
     }
+    if database_values:
+        values["database"] = database_values
+    return values
 
 
 def env_values(identity, output, release, settings):
@@ -888,54 +669,18 @@ def env_values(identity, output, release, settings):
     return {
         "nodeSelector": selector,
         "tolerations": tolerations,
-        "postgres": {"image": image(release, "postgres")},
         "deploymentId": "aidash://" + output["runtime_secret"],
-        "nats": {"image": image(release, "nats")},
+        "nats": {"image": image(release, "nats"), "replicas": nats_replicas(identity)},
         "edge": {
             "hostname": output["hostname"],
             "backend": "app-backend",
+            "replicas": 2 if identity == PRODUCTION else 1,
             "caddyImage": image(release, "caddy"),
-            "admissionImage": image(release, "edge"),
-            "existingTlsClaim": PREVIEW_CLAIM if identity.startswith("pr-") and not preview else "",
-            "tlsSecret": PREVIEW_TLS_SECRET if preview else "",
+            "tlsSecret": PREVIEW_TLS_SECRET if preview else EDGE_TLS_SECRET,
             "loadBalancer": True,
-            # Serve Firebase's sign-in helper exactly when the server tells the
-            # browser to use this origin for it.
             "firebaseProject": gcip["project_id"] if gcip.get("auth_helper") == "public_origin" else "",
         },
-        "activity": {
-            "observerImage": image(release, "observer"),
-            "collectorImage": image(release, "control"),
-            "appRelease": "app",
-            "runnerService": "app-execution-runner",
-        },
-        **failover(identity),
     }
-
-
-def desired_admission(cluster, namespace, state):
-    cluster.apply({
-        "apiVersion": "v1", "kind": "ConfigMap",
-        "metadata": {"name": ADMISSION, "namespace": namespace},
-        "data": {"state": state},
-    })
-
-
-def admission(cluster, identity, action):
-    """Toggle the live edge and its durable state so that any partial failure
-    leaves a restarted edge closed: close records first, open records last."""
-    if action not in {"close", "open"}:
-        raise Refused("Invalid admission action")
-    namespace = namespace_of(identity)
-    command = ("curl", "-fsS", "-X", "POST", f"http://127.0.0.1:8089/admission/{action}")
-    if action == "close":
-        desired_admission(cluster, namespace, "closed")
-        # Without an edge Pod there is no live gate; a new one starts closed.
-        if live_pods(cluster, namespace, EDGE_PODS):
-            cluster.exec(namespace, target(identity, EDGE), "admission", *command)
-    else:
-        cluster.exec(namespace, target(identity, EDGE), "admission", *command)
-        desired_admission(cluster, namespace, "open")
 
 
 def wait_job(cluster, namespace, name, seconds):
@@ -949,68 +694,13 @@ def wait_job(cluster, namespace, name, seconds):
         time.sleep(bounded_timeout(3))
 
 
-def activity(cluster, identity):
-    value = cluster.get("configmap", ACTIVITY, namespace_of(identity))
-    try:
-        return json.loads(value["data"]["snapshot.json"])
-    except (TypeError, KeyError, ValueError):
-        return None
-
-
-def idle_now(snapshot):
-    counts = snapshot.get("counts")
-    return (
-        snapshot.get("protocol") == "aidash-infra-activity/1"
-        and not snapshot.get("error")
-        and not snapshot.get("observation_gap")
-        and snapshot.get("busy") is False
-        and isinstance(counts, dict)
-        # Database bookkeeping does not renew idle, but a drained Environment
-        # must have none in flight before its dependencies stop.
-        and all(type(value) is int and value == 0 for value in counts.values())
-    )
-
-
-def drain_and_observe(cluster, identity):
-    """Enrol the named Job while the issuer is up, then release it after drain."""
-    namespace = namespace_of(identity)
-    name = "seal-" + secrets.token_hex(16)
-    prepared, released = "prepared." + name, "released." + name
-    cluster.job_from_cron(namespace, ACTIVITY, name)
-    try:
-        deadline = time.monotonic() + OBSERVATION_SECONDS
-        while (cluster.get("configmap", ACTIVITY, namespace) or {}).get("data", {}).get(prepared) != "true":
-            status = (cluster.get("job", name, namespace) or {}).get("status", {})
-            if status.get("failed") or status.get("succeeded") or time.monotonic() >= deadline:
-                return None
-            time.sleep(bounded_timeout(2))
-        drain(cluster, identity)
-        since = time.time()
-        cluster.patch("configmap", ACTIVITY, {"data": {released: "true"}}, namespace)
-        if not wait_job(cluster, namespace, name, OBSERVATION_SECONDS):
-            return None
-        snapshot = activity(cluster, identity)
-    finally:
-        try:
-            cluster.delete("job", name, namespace, timeout=60)
-        finally:
-            cluster.patch("configmap", ACTIVITY, {"data": {prepared: None, released: None}}, namespace)
-    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("observed_at"), (int, float)):
-        return None
-    # A minute CronJob run can publish after this Job with evidence gathered
-    # before the drain; only this Job's own post-drain snapshot counts.
-    if snapshot.get("observation_job") != name:
-        return None
-    return snapshot if snapshot["observed_at"] >= since else None
-
-
 def drain(cluster, identity, workloads=(SERVER, WORKER), selector=WRITER_PODS):
     namespace = namespace_of(identity)
     if cluster.get("namespace", namespace) is None:
         return
     for workload in workloads:
-        if exists(cluster, namespace, target(identity, workload)):
-            cluster.scale(namespace, target(identity, workload), 0)
+        if exists(cluster, namespace, workload):
+            cluster.scale(namespace, workload, 0)
     wait_until(lambda: not live_pods(cluster, namespace, selector), "Application Pods did not drain", DRAIN_SECONDS)
 
 
@@ -1028,12 +718,32 @@ def stop_egress(cluster, namespace):
                "Egress gateway Pods did not drain", 300)
 
 
+def gate(cluster, identity):
+    """Close public traffic by scaling the stateless Caddy edge Deployment to zero."""
+    namespace = namespace_of(identity)
+    if cluster.get("namespace", namespace) is None:
+        return
+    if exists(cluster, namespace, EDGE):
+        cluster.scale(namespace, EDGE, 0)
+        wait_until(lambda: not live_pods(cluster, namespace, EDGE_PODS), "Edge Pods did not stop", DRAIN_SECONDS)
+
+
+def open_edge(cluster, identity):
+    """Open public traffic by rolling out the stateless Caddy edge Deployment."""
+    namespace = namespace_of(identity)
+    replicas = 2 if identity == PRODUCTION else 1
+    if exists(cluster, namespace, EDGE):
+        cluster.scale(namespace, EDGE, replicas)
+        cluster.rollout(namespace, EDGE)
+
+
 def start_writers(cluster, identity):
     namespace = namespace_of(identity)
+    replicas = 2 if identity == PRODUCTION else WRITER_REPLICAS
     for workload in (SERVER, WORKER):
-        cluster.scale(namespace, target(identity, workload), WRITER_REPLICAS)
+        cluster.scale(namespace, workload, replicas)
     for workload in (SERVER, WORKER):
-        cluster.rollout(namespace, target(identity, workload))
+        cluster.rollout(namespace, workload)
         if workload == SERVER:
             delete_bootstrap_issuer(cluster, identity)
     for workload in egress_workloads(cluster, namespace):
@@ -1043,79 +753,31 @@ def start_writers(cluster, identity):
 
 def unseal(cluster, identity):
     start_writers(cluster, identity)
-    admission(cluster, identity, "open")
+    open_edge(cluster, identity)
 
 
-def seal(cluster, identity, force=False, idle_only=False, keepalive_at=0):
-    """Close admission, drain every producer, then require a fresh idle observation.
-
-    The Runner, edge, dependencies and collector keep running; they are stopped
-    only after this returns True. Any doubt restores service and defers. A
-    namespace without live Pods (stopped, or a stop whose node pool apply
-    failed) has no producer to drain and is already sealed; one whose writers
-    and Runner have no running process may be sealed when the Runner is scaled
-    to zero and no Runner or sandbox Pods remain.
-    """
+def seal(cluster, identity, force=False):
+    """Close public edge ingress and gracefully drain writers (ADR 0276)."""
     namespace = namespace_of(identity)
     if cluster.get("namespace", namespace) is None:
         return True
     if not live_pods(cluster, namespace):
-        desired_admission(cluster, namespace, "closed")
         return True
-    runner = cluster.get("deployment", "app-execution-runner", namespace)
-    sandbox = namespaces(identity)[1]
-    if (not force and runner is not None and runner.get("spec", {}).get("replicas") == 0
-            and not cluster.items("pods", namespace, RUNNER_PODS)
-            and not running_producers(cluster, namespace)
-            and cluster.get("namespace", sandbox) is not None
-            and not cluster.items("pods", sandbox)):
-        # No Runner or sandbox Pod can execute work. Drain, stop and deploy
-        # retain the journal PVC; unsettled operations survive for Runner
-        # startup recovery. Missing namespace evidence cannot authorize this.
-        admission(cluster, identity, "close")
-        drain(cluster, identity)
-        return True
-    try:
-        admission(cluster, identity, "close")
-        if force:
-            drain(cluster, identity)
-            return True
-        snapshot = drain_and_observe(cluster, identity)
-        # A restarted edge may restore a stale `open` desired state; only an
-        # observation proving the live gate closed may authorize the stop.
-        idle = snapshot is not None and snapshot.get("edge_closed") is True and idle_now(snapshot)
-        if idle and idle_only:
-            try:
-                idle = idle_due(snapshot, time.time(), keepalive_at)
-            except Refused:
-                idle = False
-        if not idle:
-            unseal(cluster, identity)
-            return False
-        return True
-    except BaseException:
-        if not force:
-            try:
-                unseal(cluster, identity)
-            except Exception:
-                pass
-        raise
+    gate(cluster, identity)
+    drain(cluster, identity)
+    return True
 
 
 def quiesce(cluster, identity):
-    """Fence old application authority: admission, writers and Runner stop; no rollback."""
+    """Fence old application authority: edge, writers, Runner and egress stop; no rollback."""
     namespace = namespace_of(identity)
     if cluster.get("namespace", namespace) is None:
         return True
-    admission(cluster, identity, "close")
+    gate(cluster, identity)
     drain(cluster, identity)
     drain(cluster, identity, (RUNNER,), RUNNER_PODS)
     stop_egress(cluster, namespace)
     return True
-
-
-def gate(cluster, identity):
-    admission(cluster, identity, "close")
 
 
 def memory_schedules(cluster, identity, suspended):
@@ -1135,7 +797,7 @@ def delete_bootstrap_issuer(cluster, identity):
 def start_bootstrap_issuer(cluster, identity):
     namespace = namespace_of(identity)
     delete_bootstrap_issuer(cluster, identity)
-    server = cluster.get(*target(identity, SERVER).split("/", 1), namespace)
+    server = cluster.get("deployment", "app-aidash-server", namespace)
     template = deepcopy(server["spec"]["template"])
     labels = {"app.kubernetes.io/instance": "app", "app.kubernetes.io/component": "bootstrap-issuer",
               "aidash.run/workload-issuer": "app", "aidash.run/metadata-server": "allowed"}
@@ -1150,10 +812,6 @@ def start_bootstrap_issuer(cluster, identity):
         container.pop(probe, None)
     container["readinessProbe"] = {"httpGet": {"path": "/ready", "port": 8081}, "periodSeconds": 5}
     spec["containers"] = [container]
-    # No application PVC, recovery subPath or Pod co-location is needed for issuing.
-    spec["volumes"] = [v for v in spec.get("volumes", []) if "persistentVolumeClaim" not in v]
-    volumes = {v["name"] for v in spec["volumes"]}
-    container["volumeMounts"] = [v for v in container.get("volumeMounts", []) if v["name"] in volumes]
     cluster.create({"apiVersion": "batch/v1", "kind": "Job",
                     "metadata": {"name": BOOTSTRAP_ISSUER, "namespace": namespace, "labels": labels},
                     "spec": {"activeDeadlineSeconds": 3600, "backoffLimit": 0,
@@ -1161,43 +819,31 @@ def start_bootstrap_issuer(cluster, identity):
 
 
 def deploy(cluster, identity, output, release, sha, settings, demo_people=None, fork=False):
-    """Install both releases with writers stopped, start dependencies, then migrate."""
+    """Install both releases with writers and edge stopped, start NATS and Runner, then migrate."""
     namespace = namespace_of(identity)
-    # An edge started by this deploy stays closed until readiness opens it, even
-    # after a forced stop that skipped the seal.
-    desired_admission(cluster, namespace, "closed")
-    # The app release goes first with writers at zero: the edge's Nginx resolves the
-    # backend Service name at start and crash-loops until that Service exists.
     cluster.upgrade(namespace, "app", APP_CHART, app_values(cluster, identity, output, release, sha, settings))
-    cluster.upgrade(namespace, "env", ENV_CHART, env_values(identity, output, release, settings))
+    env_chart_values = env_values(identity, output, release, settings)
+    env_chart_values["edge"]["replicas"] = 0
+    cluster.upgrade(namespace, "env", ENV_CHART, env_chart_values)
     start_bootstrap_issuer(cluster, identity)
-    for workload in (*STATEFULSETS, target(identity, EDGE)):
-        cluster.scale(namespace, workload, 1)
-    cluster.patch("cronjob", ACTIVITY, {"spec": {"suspend": False}}, namespace)
-    for workload in STATEFULSETS:
-        cluster.rollout(namespace, workload)
-    cluster.scale(namespace, target(identity, RUNNER), 1)
-    cluster.rollout(namespace, target(identity, RUNNER))
+    runner_replicas = 2 if identity == PRODUCTION else 1
+    cluster.scale(namespace, NATS, nats_replicas(identity))
+    cluster.rollout(namespace, NATS)
     stop_egress(cluster, namespace)
-    database_roles(cluster, identity)
-    migrate(cluster, identity, sha, demo_people, fork)
-    observer_role(cluster, identity)
-    memory_role(cluster, identity)
-    cluster.rollout(namespace, target(identity, EDGE))
+    # Apply migrations (including execution/0347_runner_journal_schema) before
+    # scaling and waiting on the database-backed Runner deployment.
+    migrate(cluster, identity, sha, demo_people, fork, output=output)
+    cluster.scale(namespace, RUNNER, runner_replicas)
+    cluster.rollout(namespace, RUNNER)
     memory_schedules(cluster, identity, False)
 
 
-def migrate(cluster, identity, sha, demo_people=None, fork=False):
-    """One-shot Job with the server image and mounts, using the migration identity.
-
-    Every Environment but production also loads Demo data in the Job (ADR 0080).
-    `demo_people` is the people file's JSON; an Environment built from a fork
-    never receives it, whatever the caller passes.
-    """
+def migrate(cluster, identity, sha, demo_people=None, fork=False, output=None):
+    """One-shot stateless Job copied from the server template using the migration identity."""
     namespace = namespace_of(identity)
     demo = identity != PRODUCTION
     people = demo_people if demo and not fork else None
-    template = deepcopy(cluster.get(*target(identity, SERVER).split("/", 1), namespace)["spec"]["template"])
+    template = deepcopy(cluster.get("deployment", "app-aidash-server", namespace)["spec"]["template"])
     spec = template["spec"]
     spec["serviceAccountName"] = "app-aidash-migration"
     spec["automountServiceAccountToken"] = False
@@ -1205,46 +851,65 @@ def migrate(cluster, identity, sha, demo_people=None, fork=False):
     for key in ("startupProbe", "readinessProbe", "livenessProbe", "ports"):
         container.pop(key, None)
     container.pop("args", None)
-    for mount in container.get("volumeMounts", []):
-        if mount["name"] == "memory-recovery":
-            # The claim root, not the subPath: kubelet would create a missing subPath
-            # as root, while init-if-missing creates the Home as the application UID.
-            mount.pop("subPath", None)
-            mount["mountPath"] = RECOVERY_ROOT
-    # The Job, unlike the server, logs in as the owner of every table.
-    container["env"] = [item for item in container.get("env", []) if item["name"] != "DATABASE_URL"] + [
-        {"name": "DATABASE_URL", "value": f"postgres://aidash_owner@env-environment-postgres.{namespace}.svc:5432/{DATABASE}"
-         "?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key"},
+    # Switch expected role to aidash_owner (and IAM user when Cloud SQL is configured).
+    cloudsql = (output or {}).get("cloudsql") or {}
+    env = [
+        item for item in container.get("env", [])
+        if item["name"] not in {"AIDASH_EXPECTED_DATABASE_ROLE", "DATABASE_URL"}
     ]
+    if cloudsql:
+        owner_user = cloudsql["iam_users"]["owner"].replace("@", "%40")
+        db_url = f"postgres://{owner_user}@{cloudsql['private_ip']}:5432/{cloudsql['database_name']}?sslmode=require"
+        env.append({"name": "DATABASE_URL", "value": db_url})
+    else:
+        existing_db = next((item["value"] for item in container.get("env", []) if item["name"] == "DATABASE_URL"), None)
+        if existing_db:
+            env.append({"name": "DATABASE_URL", "value": existing_db.replace("aidash_server@", "aidash_owner@")})
+    env.append({"name": "AIDASH_EXPECTED_DATABASE_ROLE", "value": OWNER_ROLE})
+    container["env"] = env
     container["command"] = ["/bin/sh", "-ec"]
-    container["args"] = [
-        'aidash migrate && aidash memory-recovery init-if-missing --directory "$AIDASH_MEMORY_RECOVERY_DIR"'
-        " && aidash activation-provision"
-    ]
+    if cloudsql:
+        supported_role_keys = (
+            "owner",
+            "server",
+            "worker",
+            "egress",
+            "preview",
+            "runner",
+            "memory_recovery",
+            "memoryRecovery",
+            "memoryRecoveryPrune",
+        )
+        role_maps = " ".join(
+            f"--iam-role-map {role_key}={iam_user}"
+            for role_key, iam_user in sorted(cloudsql["iam_users"].items())
+            if role_key in supported_role_keys
+        )
+        # The migration IAM user holds `cloudsqlsuperuser` via
+        # `modules/environment/cloudsql.tf`, so `setup-roles` can bootstrap
+        # `aidash_*` roles, default privileges, and extensions before `migrate`.
+        container["args"] = [
+            f"aidash setup-roles --superuser-url \"$DATABASE_URL\" {role_maps} "
+            "&& aidash migrate && aidash memory-recovery init-if-missing && aidash activation-provision"
+        ]
+    else:
+        container["args"] = [
+            "aidash migrate && aidash memory-recovery init-if-missing && aidash activation-provision"
+        ]
     if demo:
-        # The copied server template's `app-runtime` envFrom already carries
-        # AIDASH_DEMO_DATA_ENABLED for a non-production Environment; the same
-        # Secret gives the server pods the setting that fulfils reservations.
         container["args"][0] += f" && aidash demo-data --from {DEMO_STRUCTURE}"
         if people is not None:
-            # Mounted into this Job's container only, never into a server or worker.
             container["args"][0] += f" --people {DEMO_PEOPLE_DIR}/people.json"
             spec.setdefault("volumes", []).append({"name": "demo-data", "secret": {"secretName": DEMO_SECRET}})
             container.setdefault("volumeMounts", []).append(
                 {"name": "demo-data", "mountPath": DEMO_PEOPLE_DIR, "readOnly": True},
             )
     spec["restartPolicy"] = "Never"
-    # Never matches the backend Service or the writer drain selector. The copied
-    # template keeps the required co-location term for the shared RWO claims;
-    # with the writers at zero the Job Pod can only satisfy it by matching it.
-    labels = {"app.kubernetes.io/instance": "app", "app.kubernetes.io/component": "migration"}
-    labels["aidash.run/metadata-server"] = "allowed"
-    if template.get("metadata", {}).get("labels", {}).get("aidash.run/co-located") == "true":
-        labels["aidash.run/co-located"] = "true"
-    # An interrupted reconciliation can leave its Job running. A second one would
-    # mount the same RWO claims and run init-if-missing and activation
-    # provisioning concurrently, so every predecessor must finish first; a
-    # finished one, failed or not, has no Pod left that could still write.
+    labels = {
+        "app.kubernetes.io/instance": "app",
+        "app.kubernetes.io/component": "migration",
+        "aidash.run/metadata-server": "allowed",
+    }
     wait_until(
         lambda: not live_pods(cluster, namespace, MIGRATION) and all(
             job.get("status", {}).get("succeeded") or job.get("status", {}).get("failed")
@@ -1255,8 +920,6 @@ def migrate(cluster, identity, sha, demo_people=None, fork=False):
     )
     name = f"migrate-{sha[:12]}-{secrets.token_hex(3)}"
     if demo:
-        # Whatever an earlier deploy left is gone before this Job can mount it,
-        # so a fork or an unconfigured Environment never sees old people.
         drop_demo_people(cluster, namespace)
         if people is not None:
             cluster.apply(secret(namespace, DEMO_SECRET, {"people.json": people}, environment=False))
@@ -1275,10 +938,9 @@ def migrate(cluster, identity, sha, demo_people=None, fork=False):
             },
         })
         if not wait_job(cluster, namespace, name, 900):
-            raise RuntimeError("Migration Job failed; the retained database was not replaced")
+            raise RuntimeError("Migration Job failed; the database was not replaced")
     finally:
         if demo:
-            # The finished Job needs the people no longer; do not leave them in the namespace.
             drop_demo_people(cluster, namespace)
 
 
@@ -1288,8 +950,7 @@ def drop_demo_people(cluster, namespace):
 
 
 # A table owned by another role predates the owner and server roles: the
-# migration Job could not change it and the server could not read it. This
-# holds even before the owner role exists, so ownership is matched by name.
+# migration Job could not change it and the server could not read it.
 LEGACY_OWNERSHIP_SQL = (
     "SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
     " WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')"
@@ -1297,72 +958,6 @@ LEGACY_OWNERSHIP_SQL = (
     " AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass"
     " AND d.objid = c.oid AND d.deptype = 'e'));"
 )
-# PGroonga's crash-safe worker starts asynchronously in each database; flushing
-# its catalog proves it is ready before the migration Job builds indexes.
-PGROONGA_SQL = "CREATE EXTENSION IF NOT EXISTS pgroonga;\nSELECT pgroonga_command('io_flush');\n"
-
-
-def database_roles(cluster, identity):
-    """Provision the owner and server logins before the migration Job runs.
-
-    PostgreSQL's local administration socket is private to its container.
-    """
-    namespace = namespace_of(identity)
-
-    def psql(sql, *options):
-        return cluster.exec(
-            namespace, POSTGRES, "postgres", "sh", "-ec",
-            'exec psql --no-psqlrc --quiet -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" ' + " ".join(options),
-            data=sql.encode(),
-        )
-
-    if psql(LEGACY_OWNERSHIP_SQL, "--tuples-only", "--no-align").strip() == b"t":
-        raise Refused(
-            "This Environment's database predates the owner and server roles (#262);"
-            " destroy and recreate the Environment"
-        )
-    psql("\\i /usr/local/share/aidash/workload-roles.sql\nCREATE EXTENSION IF NOT EXISTS pg_jsonschema WITH SCHEMA public;\nCREATE EXTENSION IF NOT EXISTS vector;", "--single-transaction")
-    # A failed PGroonga start is remembered by its backend, so each attempt is a
-    # new psql session; command output stays private, so every failure retries.
-    for attempt in range(30):
-        try:
-            psql(PGROONGA_SQL)
-            return
-        except RuntimeError:
-            if attempt == 29:
-                raise
-            time.sleep(1)
-
-
-def observer_sql(database=DATABASE):
-    """Idempotent SQL for the observer's login: SELECT on the tables it reads and
-    pg_read_all_stats, nothing else. The tables must exist (after migration)."""
-    return "\n".join((
-        f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{OBSERVER_ROLE}')"
-        f" THEN CREATE ROLE {OBSERVER_ROLE}; END IF; END $$;",
-        f"ALTER ROLE {OBSERVER_ROLE} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION"
-        " NOBYPASSRLS INHERIT PASSWORD NULL;",
-        f"GRANT CONNECT ON DATABASE {database} TO {OBSERVER_ROLE};",
-        f"GRANT USAGE ON SCHEMA public TO {OBSERVER_ROLE};",
-        f"GRANT SELECT ON TABLE {', '.join(OBSERVER_TABLES)} TO {OBSERVER_ROLE};",
-        f"GRANT pg_read_all_stats TO {OBSERVER_ROLE};",
-        "",
-    ))
-
-
-def observer_role(cluster, identity):
-    """Create or update the activity observer's login after migration.
-
-    A compromised observer must not be able to change retained data, so it never
-    holds the application's administrative login. The role definition travels on stdin through the PostgreSQL container's local socket.
-    """
-    namespace = namespace_of(identity)
-    sql = observer_sql()
-    cluster.exec(
-        namespace, POSTGRES, "postgres", "sh", "-ec",
-        'exec psql --no-psqlrc --quiet --single-transaction -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
-        data=sql.encode(),
-    )
 
 
 def reload(cluster, identity, output, settings):
@@ -1377,8 +972,6 @@ def reload(cluster, identity, output, settings):
         gcip={"settings": settings["gcip"]},
         commonAuth={"existingSecret": settings.get("common_auth", "")},
     )
-    # Releases installed before the installer had its own namespace carry no
-    # value for it; the chart default would be shared by every Environment.
     values.setdefault("execution", {})["installerNamespace"] = namespaces(identity)[3]
     values["execution"]["egress"] = egress(identity, settings["provider"], output)
     for role in ("server", "worker"):
@@ -1386,12 +979,9 @@ def reload(cluster, identity, output, settings):
     cluster.upgrade(namespace, "app", APP_CHART, values)
     start_bootstrap_issuer(cluster, identity)
     stop_egress(cluster, namespace)
-    cluster.scale(namespace, target(identity, RUNNER), 1)
-    cluster.rollout(namespace, target(identity, RUNNER))
-    # materialize() points the runtime Secrets at the server and observer logins.
-    database_roles(cluster, identity)
-    observer_role(cluster, identity)
-    memory_role(cluster, identity)
+    runner_replicas = 2 if identity == PRODUCTION else 1
+    cluster.scale(namespace, RUNNER, runner_replicas)
+    cluster.rollout(namespace, RUNNER)
     start_writers(cluster, identity)
     memory_schedules(cluster, identity, False)
 
@@ -1400,10 +990,10 @@ def health(cluster, identity):
     """Return the authorized source of a completely rolled-out server."""
     namespace = namespace_of(identity)
     for workload in (SERVER, WORKER, RUNNER):
-        cluster.rollout(namespace, target(identity, workload))
+        cluster.rollout(namespace, workload)
     for workload in egress_workloads(cluster, namespace):
         cluster.rollout(namespace, workload)
-    value = cluster.get(*target(identity, SERVER).split("/", 1), namespace) or {}
+    value = cluster.get("deployment", "app-aidash-server", namespace) or {}
     status = value.get("status", {})
     if not status.get("readyReplicas"):
         raise RuntimeError("Application server is not ready")
@@ -1427,69 +1017,31 @@ def address(cluster, identity):
 
 
 def stop(cluster, identity):
-    """Stop every workload after an idle verdict or force; claims and Secrets stay."""
+    """Stop every stateless workload on explicit stop; Cloud SQL and GCS buckets stay."""
     namespace = namespace_of(identity)
     if cluster.get("namespace", namespace) is None:
         return
     delete_bootstrap_issuer(cluster, identity)
-    desired_admission(cluster, namespace, "closed")
     memory_schedules(cluster, identity, True)
-    if cluster.get("cronjob", ACTIVITY, namespace) is not None:
-        cluster.patch("cronjob", ACTIVITY, {"spec": {"suspend": True}}, namespace)
     stop_egress(cluster, namespace)
-    for workload in (*(target(identity, w) for w in (SERVER, WORKER, RUNNER, EDGE)), *STATEFULSETS):
+    for workload in (SERVER, WORKER, RUNNER, EDGE, NATS):
         if exists(cluster, namespace, workload):
             cluster.scale(namespace, workload, 0)
     cluster.delete("service", LOAD_BALANCER, namespace)
-    # Dependencies shut down gracefully before their node pool is removed.
     wait_until(lambda: not live_pods(cluster, namespace), "Environment Pods did not stop", 600)
 
 
 def destroy(cluster, identity):
-    """Delete namespaces and their retained disks; the shared preview disk is only released."""
+    """Uninstall Helm releases and delete Environment namespaces (zero retained GKE PVs)."""
     names = namespaces(identity)
-    retained = []
-    for volume in cluster.items("persistentvolumes"):
-        if ((volume.get("spec") or {}).get("claimRef") or {}).get("namespace") not in names:
-            continue
-        name = volume["metadata"]["name"]
-        if name == PREVIEW_VOLUME or volume["spec"].get("persistentVolumeReclaimPolicy") != "Retain":
-            retained.append((name, None))
-            continue
-        handle = DISK.fullmatch(volume["spec"].get("csi", {}).get("volumeHandle", ""))
-        # Refuse before anything is deleted, so a foreign disk never loses its namespace.
-        if not handle or handle.group(1) != cluster.project or handle.group(3) == PREVIEW_VOLUME:
-            raise Refused("Retained volume does not reference an Environment disk")
-        retained.append((name, handle.groups()))
     for release in ("app", "env"):
         cluster.uninstall(names[0], release)
     for namespace in names:
         cluster.delete("namespace", namespace)
-    for name, disk in retained:
-        if name == PREVIEW_VOLUME:
-            cluster.patch("persistentvolume", PREVIEW_VOLUME, {"spec": {"claimRef": None}})
-            continue
-        if disk is None:
-            continue
-        wait_until(
-            lambda name=name: not any(
-                item.get("spec", {}).get("source", {}).get("persistentVolumeName") == name
-                for item in cluster.items("volumeattachments")
-            ),
-            f"Retained volume {name} is still attached",
-        )
-        # The disk goes first: a retry still finds it through the remaining PV.
-        cluster.delete_disk(*disk)
-        cluster.delete("persistentvolume", name)
 
 
 def memory_role_sql(database=DATABASE):
-    """Read-only maintenance login, with column grants solely for FOR SHARE.
-
-    PostgreSQL requires UPDATE privilege for row locks. A before-row trigger
-    refuses every actual mutation by this login, including a no-op UPDATE.
-    It owns no object, inherits no role, and cannot disable these owner guards.
-    """
+    """Read-only maintenance login, with column grants solely for FOR SHARE."""
     return f"""
 DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{MEMORY_ROLE}')
  THEN CREATE ROLE {MEMORY_ROLE}; END IF; END $$;
@@ -1518,11 +1070,3 @@ DO $$ DECLARE item record; BEGIN
  END LOOP;
 END $$;
 """
-
-
-def memory_role(cluster, identity):
-    """Provision only after migrations; no scheduled Job receives owner/server credentials."""
-    namespace = namespace_of(identity)
-    cluster.exec(namespace, POSTGRES, "postgres", "sh", "-ec",
-                 'exec psql --no-psqlrc --quiet --single-transaction -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
-                 data=memory_role_sql().encode())

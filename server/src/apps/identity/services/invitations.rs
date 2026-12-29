@@ -413,11 +413,6 @@ impl Invitations {
 			{
 				return Ok(None);
 			}
-			if let Some(authority) = policy.as_ref().and_then(|p| p.authority.as_ref())
-				&& authority.validate_origin(identity).await.is_err()
-			{
-				return Ok(None);
-			}
 			let actor = AdministrationActor::DeploymentAdministrator { identity };
 			return Ok(Some((actor, snapshot)));
 		}
@@ -561,7 +556,7 @@ impl Invitations {
 		// Admission may use another database connection. Evaluate it before the
 		// write transaction, as the ordinary approval route does, but only apply
 		// its verdict if the issuer still authorizes a direct join.
-		let (needs_admission, issuer_subjects) = self
+		let (needs_admission, issuer_subjects, direct_issuer) = self
 			.runtime
 			.store
 			.pool
@@ -569,10 +564,13 @@ impl Invitations {
 				let Some(row) =
 					invitations::usable(tx, &input.tenant, &input.secret, false).await?
 				else {
-					return Ok((false, Vec::new()));
+					return Ok((false, Vec::new(), None));
 				};
+				if row.join_directly && row.issued_by_kind == "deployment_administrator" {
+					return Ok((false, Vec::new(), row.issued_by_identity));
+				}
 				if !row.join_directly || row.issued_by_kind != "tenant_administrator" {
-					return Ok((false, Vec::new()));
+					return Ok((false, Vec::new(), None));
 				}
 				let subjects = if let Some(identity) = row.issued_by_identity {
 					DashboardMapping::objects()
@@ -587,9 +585,24 @@ impl Invitations {
 				} else {
 					Vec::new()
 				};
-				Ok((true, subjects))
+				Ok((true, subjects, row.issued_by_identity))
 			})
 			.await?;
+		// The write checks the same immutable issuer under its grant lock.
+		// As before, a refused or unavailable issuer leaves the request pending.
+		let approved_issuer = match (
+			direct_issuer,
+			self.runtime
+				.config
+				.dashboard_policy()
+				.and_then(|p| p.authority),
+		) {
+			(Some(id), Some(authority)) => super::identity::check_origin_online(authority, id)
+				.await
+				.ok()
+				.map(|()| id),
+			(id, _) => id,
+		};
 		// Like the ordinary approval path, avoid raising an authority-change
 		// flag for an issuer no policy can allow. The locked check detects a
 		// policy that began allowing the action after this read.
@@ -629,79 +642,84 @@ impl Invitations {
 				false
 			}
 		};
-		let registration = self
-			.runtime
-			.store
-			.pool
-			.atomic_with(outside, &link_scope(&input.tenant)?, async |tx| {
-				// Read the immutable issuer first. Approval takes policy and issuer
-				// authority locks before the Invitation, holder identity and request,
-				// matching the ordinary approval path and avoiding inverted locks.
-				let preview = invitations::usable(tx, &input.tenant, &input.secret, false)
-					.await?
-					.ok_or_else(invalid_link)?;
-				let identity = holder.identity_id;
-				let registration_id = Uuid::new_v4();
-				let groups = invitations::proposed(&preview);
-				// Reuse the one previously mapped subject, just as manual Rejoin
-				// does. Ambiguous historical subjects require a manual decision.
-				let previous = DashboardMapping::objects()
-					.filter(DashboardMapping::field_identity_id().eq(identity))
-					.filter(DashboardMapping::field_tenant().eq(input.tenant.clone()))
-					.filter(DashboardMapping::field_enabled().eq(false))
-					.order_by(&["id"])
-					.all_with_db(tx)
-					.await?;
-				let subject = previous
-					.first()
-					.map(|m| m.subject.clone())
-					.unwrap_or_else(|| format!("user-{registration_id}"));
-				// Decisions of a refused direct join, audited after the last lock.
-				let mut audits = Vec::new();
-				if preview.join_directly && previous.len() <= 1 && admission_allowed {
-					// The issuer's check, the spent link, the request and the approval
-					// share one savepoint: a refusal anywhere in it rolls all of them
-					// back and drops the decisions, so no allowed decision outlives an
-					// approval that did not happen. The request is then opened pending
-					// below.
-					let direct = tx
-						.atomic(async |tx| {
-							self.join_directly(
-								tx,
-								&input,
-								&holder,
-								&preview,
-								&previous,
-								exclusive,
-								registration_id,
-								subject.clone(),
-								groups.clone(),
-							)
-							.await
-						})
-						.await;
-					match direct {
-						Ok((Some(registration), decisions)) => {
-							append(tx, &input.tenant, decisions).await?;
-							return Ok(registration);
+		let registration =
+			self.runtime
+				.store
+				.pool
+				.atomic_with(outside, &link_scope(&input.tenant)?, async |tx| {
+					// Read the immutable issuer first. Approval takes policy and issuer
+					// authority locks before the Invitation, holder identity and request,
+					// matching the ordinary approval path and avoiding inverted locks.
+					let preview = invitations::usable(tx, &input.tenant, &input.secret, false)
+						.await?
+						.ok_or_else(invalid_link)?;
+					let identity = holder.identity_id;
+					let registration_id = Uuid::new_v4();
+					let groups = invitations::proposed(&preview);
+					// Reuse the one previously mapped subject, just as manual Rejoin
+					// does. Ambiguous historical subjects require a manual decision.
+					let previous = DashboardMapping::objects()
+						.filter(DashboardMapping::field_identity_id().eq(identity))
+						.filter(DashboardMapping::field_tenant().eq(input.tenant.clone()))
+						.filter(DashboardMapping::field_enabled().eq(false))
+						.order_by(&["id"])
+						.all_with_db(tx)
+						.await?;
+					let subject = previous
+						.first()
+						.map(|m| m.subject.clone())
+						.unwrap_or_else(|| format!("user-{registration_id}"));
+					// Decisions of a refused direct join, audited after the last lock.
+					let mut audits = Vec::new();
+					let issuer_checked =
+						approved_issuer.is_some() && approved_issuer == preview.issued_by_identity;
+					if preview.join_directly
+						&& issuer_checked && previous.len() <= 1
+						&& admission_allowed
+					{
+						// The issuer's check, the spent link, the request and the approval
+						// share one savepoint: a refusal anywhere in it rolls all of them
+						// back and drops the decisions, so no allowed decision outlives an
+						// approval that did not happen. The request is then opened pending
+						// below.
+						let direct = tx
+							.atomic(async |tx| {
+								self.join_directly(
+									tx,
+									&input,
+									&holder,
+									&preview,
+									&previous,
+									exclusive,
+									registration_id,
+									subject.clone(),
+									groups.clone(),
+								)
+								.await
+							})
+							.await;
+						match direct {
+							Ok((Some(registration), decisions)) => {
+								append(tx, &input.tenant, decisions).await?;
+								return Ok(registration);
+							}
+							Ok((None, decisions)) => audits = decisions,
+							Err(error) if approval_refusal(&error) => {}
+							Err(error) => return Err(error),
 						}
-						Ok((None, decisions)) => audits = decisions,
-						Err(error) if approval_refusal(&error) => {}
-						Err(error) => return Err(error),
 					}
-				}
-				let registration = invitations::redeem(
-					tx,
-					&input.tenant,
-					&input.secret,
-					holder.session()?,
-					registration_id,
-				)
+					let registration = invitations::redeem(
+						tx,
+						&input.tenant,
+						&input.secret,
+						holder.session()?,
+						registration_id,
+					)
+					.await?;
+					append(tx, &input.tenant, audits).await?;
+					Ok(registration)
+				})
 				.await?;
-				append(tx, &input.tenant, audits).await?;
-				Ok(registration)
-			})
-			.await?;
 		Ok(registration.contract())
 	}
 

@@ -1950,10 +1950,9 @@ impl Queue {
 	}
 
 	fn correction_ready(&self, item: &str) -> bool {
-		self.executions.get(item).is_some_and(|exec| {
-			exec.phase == execution::ItemPhase::WaitingForCorrection
-				&& !exec.pending_notices.is_empty()
-		})
+		self.executions
+			.get(item)
+			.is_some_and(execution::ItemExecution::correction_ready)
 	}
 
 	/// Corrections and resumed parked items become runnable when ready,

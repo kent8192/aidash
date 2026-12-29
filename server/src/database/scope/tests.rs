@@ -183,6 +183,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/registry/sql/backward/0130_collection_tools.sql",
 			"migrations/registry/sql/backward/0133_conductor_decision_tools.sql",
 			"migrations/registry/sql/backward/0134_request_reply.sql",
+			"migrations/registry/sql/backward/0138_retire_exposure_budgets_and_unload.sql",
 			"migrations/registry/sql/backward/0139_prompt_cache_ttl.sql",
 			"migrations/registry/sql/backward/0140_script_tools_descriptor.sql",
 			"migrations/registry/sql/backward/0144_model_family.sql",

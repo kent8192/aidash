@@ -49,6 +49,8 @@ impl native_database::DatabaseFixture {
 			deployment,
 			endpoint: "http://localhost:8080".into(),
 			database_url: self.url.clone(),
+			database_auth_mode: aidash_domain::workload::DatabaseAuthMode::Local,
+			expected_database_role: None,
 			nats_url: "nats://localhost:4222".into(),
 			web_dir: "web/dist".into(),
 			lease_seconds: 30,

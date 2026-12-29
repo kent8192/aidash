@@ -50,13 +50,19 @@ async fn receiver_notes_reach_the_home_completion_and_both_settlements(
 	let run = p.run().await;
 	assert_eq!(run.phase(), RunPhase::Completed, "{:?}", run.causes);
 	assert_eq!(p.requests.lock().await.len(), notes.len() + 1);
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status, TaskStatus::Completed);
-	let snapshot =
+	let snapshot = aidash_server::database::test_root(async |outside| {
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.thread_id)
+			.snapshot(outside, &TEST_FIXTURE, task.thread_id)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let mut completed = snapshot
 		.messages
 		.iter()
@@ -69,19 +75,25 @@ async fn receiver_notes_reach_the_home_completion_and_both_settlements(
 	// Nodes must identify the outputs by the same producing attempt.
 	let scope = TenancyScope::tenant("acme").unwrap();
 	let attempt = AttemptId::for_run(p.admission, 0);
-	let graph = LineageRepository {
-		store: p.a.store.clone(),
-	}
-	.load_graph(&scope, p.task)
+	let graph = aidash_server::database::test_root(async |outside| {
+		LineageRepository {
+			store: p.a.store.clone(),
+		}
+		.load_graph(outside, &scope, p.task)
+		.await
+	})
 	.await
 	.unwrap();
 	let handed = graph.handed_over(message);
 	assert_eq!(handed.len(), 2);
 	for node in [&p.a, &p.b] {
-		let record = SettlementRepository {
-			store: node.store.clone(),
-		}
-		.latest_for_run(&scope, p.admission)
+		let record = aidash_server::database::test_root(async |outside| {
+			SettlementRepository {
+				store: node.store.clone(),
+			}
+			.latest_for_run(outside, &scope, p.admission)
+			.await
+		})
 		.await
 		.unwrap()
 		.unwrap();
@@ -234,22 +246,31 @@ async fn revocation_after_note_commit_pauses_without_a_false_receipt(
 		calls,
 		vec![(notes.keys().next().unwrap().clone(), "STARTED".into(), None)]
 	);
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
-	let snapshot =
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.thread_id)
+			.snapshot(outside, &TEST_FIXTURE, task.thread_id)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	assert!(
 		snapshot
 			.messages
 			.iter()
 			.all(|message| message.completion.is_none())
 	);
-	let graph = LineageRepository {
-		store: p.a.store.clone(),
-	}
-	.load_graph(&TenancyScope::tenant("acme").unwrap(), p.task)
+	let graph = aidash_server::database::test_root(async |outside| {
+		LineageRepository {
+			store: p.a.store.clone(),
+		}
+		.load_graph(outside, &TenancyScope::tenant("acme").unwrap(), p.task)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(

@@ -102,11 +102,12 @@ exposed through either Service.
 
 ## State and dependencies
 
-Aidash Pods run with a read-only root filesystem. Built-in Memory additionally
-requires an independently initialized and retained Home recovery ledger through
-`memoryRecovery.existingClaim`. Server and worker share that ReadWriteOnce claim;
-it must not be restored from a PostgreSQL backup. PostgreSQL
-retains threads, task/run IDs, journals, artifacts, leases, transaction
+Aidash Pods run with a read-only root filesystem and zero PersistentVolumeClaims.
+In Kubernetes, Built-in Memory stores its independently initialized Home recovery
+ledger in Object Storage through `memoryRecovery.backend` (`gcs` or `s3`) and
+`memoryRecovery.bucket`, never inside PostgreSQL backups. Local development uses
+`FileRecovery` on a local directory instead. PostgreSQL
+retains threads, task and run IDs, journals, artifacts, leases, transaction
 decisions, policy and semantic source state. Use persistent volumes or a managed
 database with durable storage, tested backups, and a retention policy independent
 of the Aidash Helm release. Only `aidash migrate`, run as `aidash_owner` before
@@ -114,48 +115,36 @@ the release starts, changes the schema; concurrent runs serialize.
 Back up the database before an upgrade; schema rollback requires the migration's
 documented preconditions, including resolving pending atomic transactions.
 
-Aidash migrations require PostgreSQL 17 with `pg_jsonschema` 0.3.4 installed and
-the extension created in each Aidash database before the application role runs
-migrations. A database server administrator must install the extension files and
-run this command as a PostgreSQL superuser (the extension declares
-`superuser = true`):
+Aidash migrations require PostgreSQL 17 with `pg_trgm` and `vector` (`pgvector`)
+installed in each Aidash database before a non-superuser application role runs
+migrations:
 
 ```sql
-CREATE EXTENSION pg_jsonschema WITH SCHEMA public;
+CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
+CREATE EXTENSION IF NOT EXISTS vector;
 ```
 
-The migration calls `public.jsonschema_is_valid(json)` directly and fails if the
-extension is unavailable; it does not substitute partial JSON shape checks.
-Ensure the Aidash database roles can execute that public function. Migrations
-run as `aidash_owner`, which owns the application tables. The `aidash_server` and
+Migrations run as `aidash_owner`, which owns the application tables. The `aidash_server` and
 `aidash_worker` logins inherit DML through the `aidash_dml` group. The gateway
-logins have grants for their own queries. The image provisions roles, extensions,
-peer-only local administration and verified certificate login. External PostgreSQL
-operators can use the role DDL in `deploy/postgres/workload-roles.sql`, the HBA
-and DN mappings in `deploy/postgres/start.py` and the post-migration grants in
-`deploy/postgres/gateway-grants.sql`. The server checks PostgreSQL 17's
-`SYSTEM_USER` on every new pool connection.
+and Runner logins receive grants only for their own queries and schemas. External PostgreSQL
+and Cloud SQL operators can use the role DDL in `deploy/postgres/workload-roles.sql` and the
+post-migration grants in `deploy/postgres/gateway-grants.sql`. Self-hosted certificate deployments
+also use the HBA and DN mappings in `deploy/postgres/start.py`. Runtime pool checkouts verify
+the active authentication mode (`workload_certificate`, `cloud_sql_iam`, or `local`) on every
+new physical connection.
 
-The bundled PostgreSQL image applies `pgroonga_crash_safer` preloading and
-`pgroonga.enable_crash_safe=on` on every server start, including retained data
-directories. It defaults to 96 worker processes; an explicit PostgreSQL
+The bundled PostgreSQL image defaults to 96 worker processes, and an explicit PostgreSQL
 `max_worker_processes` argument can increase this for larger test topologies.
-These settings support the single-primary recovery profile described in
-[native memory recovery](memory-recovery.md).
 
-NATS must enable JetStream and persist its storage directory. Its connection URL
-uses the Cell Service DNS name and the `tls` scheme. A broker outage leaves a durable PostgreSQL outbox;
+NATS must enable JetStream. Its connection URL
+uses the Cell Service DNS name and the `tls` scheme. A broker outage leaves a durable PostgreSQL outbox, and
 readiness depends on PostgreSQL so agents can continue durable work during that
-outage. The broker validates the chain and maps the DNS SAN to the Workload user. Size PostgreSQL connection capacity for all server/worker replicas and
-their isolated recovery pools; do not assume a fixed total connection budget.
+outage. The broker validates the chain and maps the DNS SAN to the Workload user. Size PostgreSQL connection capacity for all server and worker replicas and
+their isolated recovery pools, and do not assume a fixed total connection budget.
 
-Semantic memory (contract (b) in [architecture](architecture.md#memory-contracts))
-stores vectors and keyword indexes in PostgreSQL using pgvector and PGroonga. Provision the extensions from `deploy/postgres/Dockerfile`, persist
-the PostgreSQL data directory, and select an exact embedding provider version in
-the thread semantic index. PostgreSQL also holds canonical content and durable
-retry/deletion records. PGroonga's crash-safe worker settings are
-included in the database image; recovery and index reconciliation run after a
-database outage.
+Built-in Memory and semantic vectors store embeddings and trigram indexes in PostgreSQL
+using `vector` and `pg_trgm`, both supported natively on Cloud SQL for PostgreSQL 17 and
+local PostgreSQL 17 (`deploy/postgres/Dockerfile`).
 The default chart connects to externally managed dependencies. The optional
 [GCP Environment chart](../enterprise/infra/gcp/helm/environment/README.md) supplies retained
 PostgreSQL 17, JetStream and edge workloads within the shared cluster. The acceptance
@@ -169,15 +158,10 @@ dynamic worker scaling with `worker.autoscaling.enabled=true` (ADR 0193). Each
 worker Pod runs concurrent Work Queue execution loops up to `worker.slots`.
 Allow for each replica's [disk-backed spool](../deploy/helm/aidash/README.md#worker-spool)
 when sizing Cluster Nodes. The default worker requests `3Gi` of ephemeral storage.
-Without a Home ledger or shared capability storage claim, rolling updates allow
-one surge Pod and keep existing ready replicas until replacements become
-available. With `memoryRecovery.existingClaim` or
-`capabilities.storage.existingClaim` (ReadWriteOnce shared claims), required Pod
-affinity co-locates both roles on one Cluster Node and `Recreate` prevents
-Multi-Attach during replacement; this profile pauses during replacement and disk
-reattachment, and any worker autoscaling remains bounded by that single Cluster
-Node's capacity. Deployments without shared RWO claims can scale worker Pods
-horizontally across Cluster Nodes.
+Because server and worker Deployments mount no shared ReadWriteOnce claims,
+rolling updates allow one surge Pod and keep existing ready replicas until
+replacements become available, and worker Pods scale horizontally across Cluster
+Nodes without co-location constraints.
 
 Workers push their metrics over OTLP (ADR 0195) instead of serving
 `/metrics`, including `aidash_work_queue_runnable_items` and

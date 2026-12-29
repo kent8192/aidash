@@ -2400,7 +2400,13 @@ async fn recover_after_missed_wake(
 
 	// Only admission requires the writable Subnode. NO KEY UPDATE permits
 	// concurrent FK checks by the committing completion transaction.
-	let mut holder = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut holder = s
+		.runtime
+		.store
+		.pool
+		.begin_elsewhere(&TEST_FIXTURE)
+		.await
+		.unwrap();
 	let nodes: Vec<Uuid> = aidash_server::database::lock_order::scalar_all(
 		&mut *holder,
 		aidash_server::database::lock_order::LockResource::Subnodes,
@@ -2568,7 +2574,12 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 		if let Some(sender) = lock_once.take() {
 			let runtime = runtime.clone();
 			return Some(Box::pin(async move {
-				let mut holder = runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+				let mut holder = runtime
+					.store
+					.pool
+					.begin_elsewhere(&TEST_FIXTURE)
+					.await
+					.unwrap();
 				let rows: Vec<Uuid> = aidash_server::database::lock_order::scalar_all(
 					&mut *holder,
 					aidash_server::database::lock_order::LockResource::Threads,
@@ -4670,15 +4681,14 @@ async fn joined_aidash_queue_seat_isolates_same_text_authors_and_enforces_read_r
 		for _ in 0..25 {
 			let _ = worker.worker_once().await;
 		}
-		let updated = scenario
-			.runtime
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|r| r.id == join_run.id)
-			.expect("join run after recheck");
+		let updated = aidash_server::database::test_root(async |outside| {
+			scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.id == join_run.id)
+		.expect("join run after recheck");
 		assert_ne!(
 			updated.phase(),
 			RunPhase::Completed,

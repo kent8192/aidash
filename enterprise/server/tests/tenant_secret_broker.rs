@@ -916,6 +916,7 @@ impl aidash_application::egress::EgressScopes for GatewayScopes {
 		}
 		Ok(ScopeSettings {
 			run_id: None,
+			services: None,
 			id: aidash_domain::egress::ScopeId {
 				tenant: "test".into(),
 				node: "test".into(),

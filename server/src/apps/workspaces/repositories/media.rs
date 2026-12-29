@@ -295,6 +295,13 @@ impl AuthorizedMediaScope for ScopedMedia<'_> {
 	}
 }
 
+/// Building a model request answers with invalid input. The tool refusal itself would be
+/// recorded as a refusal by the Provider.
+fn thread_attachment_wav(model: &ModelConfig, media_type: &str) -> Result<bool> {
+	aidash_application::execution::media::thread_attachment_wav(model, media_type)
+		.map_err(|fault| aidash_application::Error::Invalid(fault.to_string()))
+}
+
 fn attachment_unavailable(error: &crate::Error) -> bool {
 	crate::apps::identity::repositories::visibility::records::hides_record(error)
 		|| matches!(
@@ -315,7 +322,7 @@ fn remote_media_bytes(media_type: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 use crate::apps::execution::capabilities::contracts::FileEntry;
-use aidash_domain::{Run, media::SelectedFile};
+use aidash_domain::{Run, media::SelectedFile, model::ModelConfig};
 
 pub(crate) struct SelectedMedia<'a> {
 	pub(crate) store: &'a Store,
@@ -345,7 +352,6 @@ impl<'a> SelectedMedia<'a> {
 	}
 
 	/// The lease of this selection, taken when the first of it needs one.
-
 	async fn call(
 		&mut self,
 		outside: &mut aidash_application::OutsideTx,
@@ -367,6 +373,29 @@ impl<'a> SelectedMedia<'a> {
 			Some(call) => call.end(Ok(())).await.map_err(Into::into),
 			None => Ok(()),
 		}
+	}
+
+	/// Ask the Home with no transaction of the step open (ADR 0224). The step
+	/// may hold its lease from an earlier check, not only from this selection.
+	async fn ask_home<T>(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		ask: impl AsyncFnOnce(
+			&crate::federation::Home,
+			&mut aidash_application::OutsideTx,
+		) -> crate::Result<T>,
+	) -> Result<crate::Result<T>> {
+		self.set_down().await?;
+		let home = self
+			.home
+			.as_ref()
+			.ok_or(aidash_application::Error::Internal(
+				"a Thread attachment was read without a Run Home".into(),
+			))?;
+		self.authority
+			.outside_transaction(outside, async |outside| ask(home, outside).await)
+			.await
+			.map_err(Into::into)
 	}
 
 	/// End the selection with its outcome.
@@ -653,12 +682,12 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 			}
 			ModelMedia::ThreadAttachment(att_sel) => {
 				if self.home.is_some() {
-					self.set_down().await?;
-				}
-				if let Some(home) = &self.home {
-					let metadata = match home
-						.read_record(outside, "attachment", &att_sel.attachment_id.to_string())
-						.await
+					let attachment = att_sel.attachment_id.to_string();
+					let metadata = match self
+						.ask_home(outside, async |home, outside| {
+							home.read_record(outside, "attachment", &attachment).await
+						})
+						.await?
 					{
 						Ok(record) => record,
 						Err(error) if attachment_unavailable(&error) => {
@@ -688,15 +717,16 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 							aidash_application::Error::Conflict("OBJECT_INTEGRITY".into())
 						})?;
 					let model = crate::apps::execution::repositories::tools::run_model(run)?;
-					let fallback = aidash_application::execution::media::thread_attachment_wav(
-						&model, media_type,
-					)?;
+					let fallback = thread_attachment_wav(&model, media_type)?;
 					if att_sel.wav || fallback {
 						return Ok(HandleResolution::Unsupported);
 					}
-					if !home
-						.thread_attachment_available(outside, att_sel, media_type, size)
-						.await?
+					if !self
+						.ask_home(outside, async |home, outside| {
+							home.thread_attachment_available(outside, att_sel, media_type, size)
+								.await
+						})
+						.await??
 					{
 						return Ok(HandleResolution::Unavailable);
 					}
@@ -942,16 +972,12 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		selection: &aidash_domain::media::ThreadAttachmentSelection,
 	) -> Result<Option<(String, String, Vec<u8>)>> {
 		// Everything this Node stores resolves to a handle.
-		self.set_down().await?;
-		let home = self
-			.home
-			.as_ref()
-			.ok_or(aidash_application::Error::Internal(
-				"a Thread attachment was read for bytes without a Run Home".into(),
-			))?;
-		let metadata = match home
-			.read_record(outside, "attachment", &selection.attachment_id.to_string())
-			.await
+		let attachment = selection.attachment_id.to_string();
+		let metadata = match self
+			.ask_home(outside, async |home, outside| {
+				home.read_record(outside, "attachment", &attachment).await
+			})
+			.await?
 		{
 			Ok(record) => record,
 			Err(error) if attachment_unavailable(&error) => return Ok(None),
@@ -969,22 +995,24 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 			aidash_application::Error::Internal("the stored attachment has no media type".into()),
 		)?;
 		let model = crate::apps::execution::repositories::tools::run_model(self.run)?;
-		let fallback =
-			aidash_application::execution::media::thread_attachment_wav(&model, media_type)?;
+		let fallback = thread_attachment_wav(&model, media_type)?;
 		let convert = selection.wav || fallback;
 		if convert && model.require_media_types(["audio/wav"]).is_err() {
 			return Err(aidash_application::Error::Invalid(format!(
 				"this model cannot read {media_type} through any current route"
 			)));
 		}
-		let Some((filename, media_type, bytes)) = home
-			.thread_attachment(
-				outside,
-				selection.attachment_id,
-				selection.message_id,
-				&selection.expected_digest,
-			)
-			.await?
+		let Some((filename, media_type, bytes)) = self
+			.ask_home(outside, async |home, outside| {
+				home.thread_attachment(
+					outside,
+					selection.attachment_id,
+					selection.message_id,
+					&selection.expected_digest,
+				)
+				.await
+			})
+			.await??
 		else {
 			return Ok(None);
 		};

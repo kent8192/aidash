@@ -13,6 +13,7 @@ use aidash_domain::{
 	nodes::NodeName,
 	registry::EntityRef,
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::{
 	apps::{
 		collections::scope_token,
@@ -811,7 +812,7 @@ async fn the_shipped_reports_measure_a_tenant_and_tell_its_follower(
 	reports.decide_flow(&b, true).await;
 	reports.fire(measuring).await;
 	let failed = ("failed".to_owned(), None);
-	assert_eq!(reports.measurements().await, [failed.clone()]);
+	assert_eq!(reports.measurements().await, std::slice::from_ref(&failed));
 	reports.fire(following).await;
 	assert_eq!(reports.bells().await, []);
 

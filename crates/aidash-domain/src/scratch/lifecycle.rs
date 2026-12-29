@@ -7,9 +7,14 @@
 //! must carry out. The Runner reports [`Observation`]s and decides nothing.
 //!
 //! Four machines live in a slot. Their relations are guards in this file:
-//! - a volume may go only after a copy taken once no sandbox can write
-//!   (`Pod::quiet`) is saved, or after a person discarded the Layer;
-//! - a Task that ends stops its Pod at its stop time;
+//! - every Task Layer volume is owned by its Execution Pod (ADR 0278), so a
+//!   live Pod is held in `Draining` during `Saving` and `Unsaved` and is not
+//!   deleted until its final checkpoint is saved in `BlobStore`, or until a
+//!   person discards the Layer;
+//! - an unpreventable Pod loss loses its Pod-owned volume and enters
+//!   `Recovering` to verify the newest saved checkpoint;
+//! - a Task that ends stops its Pod at its stop time (after the pre-stop
+//!   checkpoint guard);
 //! - growth is withdrawn when the Layer leaves `Active`;
 //! - the reservation follows the volume and is returned when it is gone.
 //!
@@ -103,8 +108,15 @@ pub enum Event {
 		stint_id: Uuid,
 	},
 	/// A copy of the Layer is needed (child placement or Stint rebase) without
-	/// blocking under a Space lock (#1735).
+	/// blocking under a Space lock (#1735). A capture already asked for answers
+	/// it.
 	CopyNeeded {
+		id: Uuid,
+	},
+	/// A copy with everything written so far is needed: the Fold of a completing
+	/// Task reads it by this id ([`Slot::copy_since`]). A capture already asked
+	/// for may be older, so it does not answer this one (#2710).
+	FreshCopyNeeded {
 		id: Uuid,
 	},
 	/// Ask the Runner to stop an idle Pod (`quiesce_layer`) before capturing a
@@ -185,6 +197,7 @@ impl Event {
 			Self::HandedOver { .. } => "handed_over",
 			Self::StintEnded { .. } => "stint_ended",
 			Self::CopyNeeded { .. } => "copy_needed",
+			Self::FreshCopyNeeded { .. } => "fresh_copy_needed",
 			Self::IdleStop => "idle_stop",
 			Self::SaveFailed { .. } => "save_failed",
 			Self::CopyChecked { .. } => "copy_checked",
@@ -211,8 +224,8 @@ impl Event {
 pub enum Command {
 	/// Start an incarnation. `claim_uid` names the volume it must mount; the
 	/// Runner refuses with `layer_gone` rather than make a blank one in its
-	/// place. Without a claim it makes the volume: from `restore`, the copy a
-	/// Stowed Layer starts from, or from the Space Base.
+	/// place. Without a claim it makes the volume. `restore` names the copy a
+	/// Stowed Layer starts from; the placement brings its files (ADR 0255 §2c).
 	EnsurePod {
 		pod_generation: NonZeroU64,
 		task_generation: NonZeroU64,
@@ -332,6 +345,24 @@ impl Slot {
 		self.pod.as_ref().is_none_or(Pod::quiet)
 	}
 
+	/// Whether a copy can be asked for. A Layer in any other state is already
+	/// being saved, or has nothing new to save.
+	fn can_copy(&self) -> bool {
+		self.layer.mounted() && self.layer.state == LayerState::Active
+	}
+
+	fn pod_live(&self) -> bool {
+		self.pod.as_ref().is_some_and(|pod| pod.state.live())
+	}
+
+	/// Whether the live Pod is held in `Draining` with no retiring writers,
+	/// ready to stream its pre-stop final checkpoint (ADR 0278).
+	pub(super) fn ready_for_final_snapshot(&self) -> bool {
+		self.pod
+			.as_ref()
+			.is_some_and(|pod| pod.state == PodState::Draining && pod.retiring.is_empty())
+	}
+
 	fn checkpoint_mut(&mut self, key: CheckpointKey) -> Option<&mut Checkpoint> {
 		self.checkpoints.iter_mut().find(|c| c.key == key)
 	}
@@ -351,6 +382,52 @@ impl Slot {
 			.iter()
 			.rev()
 			.find(|c| c.state == CheckpointState::Saved)
+	}
+
+	/// The newest saved copy that holds everything written before the copy
+	/// `asked` was asked for ([`Event::FreshCopyNeeded`]): that copy or a later
+	/// one. `None` while it is still to come.
+	///
+	/// A Layer that was being saved already was asked for none, so its final
+	/// copy is the one to read ([`Slot::resting_copy`]).
+	pub fn copy_since(&self, asked: Uuid) -> Option<&Checkpoint> {
+		if self.rests() {
+			return self.resting_copy();
+		}
+		let since = self
+			.checkpoints
+			.iter()
+			.position(|c| c.key == CheckpointKey::Copy(asked))?;
+		self.checkpoints[since..]
+			.iter()
+			.rev()
+			.find(|c| c.state == CheckpointState::Saved)
+	}
+
+	/// The saved copy that holds all a Layer holds while no sandbox writes to
+	/// it, which is what its next volume starts from. `None` while a sandbox has
+	/// the volume: whatever it wrote is saved in the final copy of its Pod
+	/// before the volume goes (ADR 0278). Also `None` for a Layer that never had
+	/// a copy.
+	pub fn resting_copy(&self) -> Option<&Checkpoint> {
+		if !self.rests() {
+			return None;
+		}
+		let restore = self
+			.layer
+			.restore
+			.as_ref()
+			.filter(|_| !self.layer.has_volume);
+		self.checkpoints.iter().rev().find(|c| {
+			c.state == CheckpointState::Saved
+				&& restore.is_none_or(|digest| c.digest.as_ref() == Some(digest))
+		})
+	}
+
+	/// Whether nothing written to the Layer is still to be saved: no sandbox has
+	/// mounted its volume, or the final copy is safe and the volume is going.
+	fn rests(&self) -> bool {
+		!self.layer.mounted() || self.layer.state == LayerState::Releasing
 	}
 
 	/// A delayed idle stop must never quiesce a replacement Pod.
@@ -382,6 +459,8 @@ impl Slot {
 
 /// Apply one event to a slot.
 pub fn next(slot: &Slot, event: &Event, now: DateTime<Utc>) -> Result<Step, Refusal> {
+	let was_quiet = slot.pod_quiet();
+	let was_releasing = slot.layer.state == LayerState::Releasing;
 	let mut run = Run {
 		slot: slot.clone(),
 		commands: Vec::new(),
@@ -390,10 +469,11 @@ pub fn next(slot: &Slot, event: &Event, now: DateTime<Utc>) -> Result<Step, Refu
 	};
 	run.apply(event)?;
 	// A Pod stop advances both fences. Replace outstanding snapshot
-	// requests now instead of waiting for their 30-minute timeout.
+	// requests only while a live Pod still owns the volume.
 	if run.slot.layer.task_generation != slot.layer.task_generation
 		&& run.slot.layer.state == LayerState::Active
 		&& run.slot.layer.has_volume
+		&& run.slot.pod_live()
 	{
 		for copy in &mut run.slot.checkpoints {
 			if copy.requested && !matches!(copy.key, CheckpointKey::Final(_)) {
@@ -405,7 +485,7 @@ pub fn next(slot: &Slot, event: &Event, now: DateTime<Utc>) -> Result<Step, Refu
 			}
 		}
 	}
-	run.settle();
+	run.settle(was_releasing, was_quiet);
 	run.settle_materializations();
 	run.track_phase(matches!(event, Event::Tick));
 	Ok(Step {
@@ -449,7 +529,7 @@ impl Run {
 				LayerState::Active if !self.slot.layer.task_ended => {
 					self.slot.layer.state = LayerState::Saving;
 					self.slot.layer.purpose = Some(Purpose::Stow);
-					self.with_pod(Pod::drain);
+					self.quiesce_or_drain_for_saving();
 				}
 				LayerState::Stowed | LayerState::Saving => self.ignore(Ignored::Duplicate),
 				_ => return Err(self.refuse(event)),
@@ -457,7 +537,20 @@ impl Run {
 			Event::TaskEnded { stop_at } => self.task_ended(*stop_at),
 			Event::HandedOver { task_id } => self.hand_over(*task_id),
 			Event::StintEnded { stint_id } => self.request_copy(CheckpointKey::Stint(*stint_id)),
-			Event::CopyNeeded { id } => self.request_copy(CheckpointKey::Copy(*id)),
+			Event::CopyNeeded { id } => {
+				let coming = self.slot.can_copy()
+					&& self
+						.slot
+						.checkpoints
+						.iter()
+						.any(|c| c.state == CheckpointState::Pending);
+				if coming {
+					self.ignore(Ignored::Duplicate);
+				} else {
+					self.request_copy(CheckpointKey::Copy(*id));
+				}
+			}
+			Event::FreshCopyNeeded { id } => self.request_copy(CheckpointKey::Copy(*id)),
 			Event::IdleStop => {
 				if let Some(pod_generation) = self.slot.pod.as_ref().map(|p| p.generation)
 					&& self.slot.can_stop_idle(pod_generation)
@@ -556,7 +649,13 @@ impl Run {
 			Event::Tick => self.tick(),
 			Event::BaseUpdate { stop_at } => {
 				let now = self.now;
-				self.with_pod(|pod, effects| pod.schedule_stop(*stop_at, now, effects));
+				let mut due = false;
+				self.with_pod(|pod, _| {
+					due = pod.record_stop_deadline(*stop_at, now);
+				});
+				if due {
+					self.stop_deadline_due();
+				}
 			}
 			Event::Observed(observation) => self.observe(observation),
 			Event::MaterializationRequested { checkpoint } => {
@@ -747,6 +846,39 @@ impl Run {
 		});
 	}
 
+	/// Hold a live Pod in `Draining` while its pre-stop checkpoint is captured,
+	/// or delete it directly when no sandbox ever claimed a volume or the Layer
+	/// was discarded (ADR 0278).
+	fn quiesce_or_drain_for_saving(&mut self) {
+		if self.slot.layer.has_volume
+			&& self.slot.layer.claim_uid.is_some()
+			&& !self.slot.layer.discarded
+		{
+			self.with_pod(|pod, _| pod.quiesce());
+		} else {
+			self.with_pod(Pod::drain);
+		}
+	}
+
+	/// Apply a Pod stop deadline that is due now. An `Active` Layer with a live
+	/// Pod-owned volume stows through `Saving` so uncommitted writes are saved
+	/// before the Pod is replaced (ADR 0278).
+	fn stop_deadline_due(&mut self) {
+		if self.slot.layer.state == LayerState::Active
+			&& self.slot.layer.has_volume
+			&& self.slot.layer.claim_uid.is_some()
+			&& !self.slot.layer.discarded
+		{
+			self.slot.layer.state = LayerState::Saving;
+			self.slot.layer.purpose = Some(Purpose::Stow);
+		}
+		if self.slot.layer.state == LayerState::Saving {
+			self.quiesce_or_drain_for_saving();
+		} else if self.slot.layer.state != LayerState::Unsaved {
+			self.with_pod(Pod::drain);
+		}
+	}
+
 	fn task_ended(&mut self, stop_at: DateTime<Utc>) {
 		let layer = &mut self.slot.layer;
 		if layer.task_ended {
@@ -770,10 +902,14 @@ impl Run {
 			LayerState::Released => {}
 		}
 		let now = self.now;
+		let mut due = false;
 		self.with_pod(|pod, effects| {
 			pod.stop_at = Some(stop_at);
-			pod.tick(now, effects);
+			due = pod.tick_lease(now, effects);
 		});
+		if due {
+			self.stop_deadline_due();
+		}
 	}
 
 	fn hand_over(&mut self, task_id: Uuid) {
@@ -797,30 +933,21 @@ impl Run {
 		layer.task_ended = false;
 		layer.purpose = None;
 		layer.outcome = None;
-		let keeps_volume = layer.has_volume
-			&& matches!(
-				layer.state,
-				LayerState::Active | LayerState::Saving | LayerState::Unsaved
-			);
-		if keeps_volume {
-			layer.state = LayerState::Active;
-		} else {
-			if layer.state != LayerState::Stowed {
-				layer.restore = newest;
-			}
-			// A volume still being deleted is left to finish; its report
-			// no longer matches a claim or this Task generation, so its
-			// reservation returns now.
-			if layer.has_volume {
-				self.commands.push(Command::ReturnReservation);
-			}
-			let layer = &mut self.slot.layer;
-			layer.claim_uid = None;
-			layer.has_volume = false;
-			layer.state = LayerState::Stowed;
-			if layer.restore.is_none() && (layer.lost || layer.discarded) {
-				self.commands.push(Command::NoticeFreshStart);
-			}
+		// Pod-owned ephemeral volumes never outlive their Execution Pod
+		// (ADR 0278): handing over ends the predecessor Pod and its volume,
+		// so the successor resumes from the newest saved Checkpoint Tree.
+		if layer.state != LayerState::Stowed {
+			layer.restore = newest;
+		}
+		if layer.has_volume {
+			self.commands.push(Command::ReturnReservation);
+		}
+		let layer = &mut self.slot.layer;
+		layer.claim_uid = None;
+		layer.has_volume = false;
+		layer.state = LayerState::Stowed;
+		if layer.restore.is_none() && (layer.lost || layer.discarded) {
+			self.commands.push(Command::NoticeFreshStart);
 		}
 		// Discard was the previous owner's decision. The notice above still
 		// needs that fact, but it must never release the successor's Layer.
@@ -828,15 +955,11 @@ impl Run {
 	}
 
 	fn request_copy(&mut self, key: CheckpointKey) {
-		let layer = &self.slot.layer;
-		if !(layer.has_volume && layer.claim_uid.is_some() && layer.state == LayerState::Active) {
+		if !self.slot.can_copy() {
 			self.ignore(Ignored::Unexpected);
 			return;
 		}
-		if self.slot.checkpoints.iter().any(|c| {
-			c.key == key
-				|| (matches!(key, CheckpointKey::Copy(_)) && c.state == CheckpointState::Pending)
-		}) {
+		if self.slot.checkpoints.iter().any(|c| c.key == key) {
 			self.ignore(Ignored::Duplicate);
 			return;
 		}
@@ -931,8 +1054,14 @@ impl Run {
 
 	fn tick(&mut self) {
 		let now = self.now;
-		self.with_pod(|pod, effects| pod.tick(now, effects));
-		let has_volume = self.slot.layer.has_volume;
+		let mut due = false;
+		self.with_pod(|pod, effects| {
+			due = pod.tick_lease(now, effects);
+		});
+		if due {
+			self.stop_deadline_due();
+		}
+		let can_copy = self.slot.layer.has_volume && self.slot.pod_live();
 		let task_generation = self.slot.layer.task_generation;
 		let mut requests = Vec::new();
 		for checkpoint in &mut self.slot.checkpoints {
@@ -942,11 +1071,11 @@ impl Run {
 					checkpoint.state,
 					CheckpointState::Pending | CheckpointState::Lost
 				) && checkpoint.retry_at.is_some_and(|at| at <= now);
-			// A final copy waits for the Pod to be quiet; `settle` asks.
+			// A final copy waits for the Pod to enter `Draining`; `settle` asks.
 			if !due || matches!(checkpoint.key, CheckpointKey::Final(_)) {
 				continue;
 			}
-			if has_volume {
+			if can_copy {
 				checkpoint.request(now, task_generation);
 				requests.push(Command::TakeSnapshot {
 					checkpoint: checkpoint.key,
@@ -975,7 +1104,19 @@ impl Run {
 					pod.observe(observation.pod_generation, &observation.kind, now, effects);
 				});
 				let applied = self.ignored.is_none() && before.is_some();
-				if applied && self.slot.layer.has_volume {
+				// A Task can end while its Pod still starts. That Pod runs until its
+				// stop time, so its volume needs the final checkpoint too. A Pod
+				// already told to stop cannot give one.
+				let serves = match self.slot.layer.state {
+					LayerState::Active => true,
+					LayerState::Saving => self
+						.slot
+						.pod
+						.as_ref()
+						.is_some_and(|pod| pod.state == PodState::Running),
+					_ => false,
+				};
+				if applied && self.slot.layer.has_volume && serves {
 					self.slot.layer.claim_uid = Some(claim_uid.clone());
 				}
 				if self.slot.pod.is_none() {
@@ -1049,6 +1190,16 @@ impl Run {
 		}
 	}
 
+	fn emit_stop_pod(&mut self) {
+		if !self
+			.commands
+			.iter()
+			.any(|c| matches!(c, Command::StopPod { .. }))
+		{
+			self.with_pod(Pod::force_drain);
+		}
+	}
+
 	fn volume_gone(&mut self, claim: Option<&str>, task_generation: Option<NonZeroU64>) {
 		let layer = &mut self.slot.layer;
 		if !layer.has_volume {
@@ -1101,18 +1252,26 @@ impl Run {
 						checkpoint.end_request(None);
 					}
 				}
+				self.emit_stop_pod();
 				if self.slot.layer.discarded {
 					self.resolve_recovery(None);
 				} else {
 					self.verify_newest();
 				}
 			}
-			LayerState::Stowed | LayerState::Recovering | LayerState::Released => {}
+			LayerState::Recovering => {
+				if self.slot.layer.discarded {
+					self.resolve_recovery(None);
+				} else {
+					self.verify_newest();
+				}
+			}
+			LayerState::Stowed | LayerState::Released => {}
 		}
 	}
 
 	/// Guards between the machines, applied after every event.
-	fn settle(&mut self) {
+	fn settle(&mut self, was_releasing: bool, was_quiet: bool) {
 		// A sandbox needs its volume.
 		if !self.slot.layer.has_volume {
 			self.with_pod(Pod::drain);
@@ -1120,61 +1279,121 @@ impl Run {
 		let quiet = self.slot.pod_quiet();
 		let layer_state = self.slot.layer.state;
 		if layer_state == LayerState::Saving && self.slot.layer.purpose == Some(Purpose::Stow) {
-			self.with_pod(Pod::drain);
+			self.quiesce_or_drain_for_saving();
 		}
-		if layer_state == LayerState::Saving
-			&& quiet && !self.slot.layer.discarded
-			&& self.slot.layer.claim_uid.is_none()
-		{
-			// No sandbox ever reported this volume, so no Stint wrote to it and
-			// there is nothing new to save. Delete whatever carries its label.
-			self.slot.layer.state = LayerState::Releasing;
-			self.commands
-				.push(Command::DeleteVolume { claim_uid: None });
-		} else if layer_state == LayerState::Saving && quiet && !self.slot.layer.discarded {
-			let key = self.slot.final_key();
-			let task_generation = self.slot.layer.task_generation;
-			let now = self.now;
-			if self.slot.checkpoint_mut(key).is_none() {
-				self.slot.checkpoints.push(Checkpoint::pending(key));
-			}
-			let checkpoint = self.slot.checkpoint_mut(key).expect("pushed above");
-			let due = checkpoint.retry_at.is_none_or(|at| at <= now);
-			match checkpoint.state {
-				CheckpointState::Pending | CheckpointState::Lost
-					if !checkpoint.requested && due =>
-				{
-					checkpoint.request(now, task_generation);
-					self.commands.push(Command::TakeSnapshot {
-						checkpoint: key,
-						task_generation,
-					});
+		if layer_state == LayerState::Saving && !self.slot.layer.discarded {
+			if self.slot.layer.claim_uid.is_none() {
+				// No sandbox ever reported this volume, so no Stint wrote to it and
+				// there is nothing new to save. Stay in `Saving` while the Pod drains;
+				// once quiet, release the empty reservation without a final snapshot.
+				if quiet {
+					self.slot.layer.state = LayerState::Releasing;
+					self.commands
+						.push(Command::DeleteVolume { claim_uid: None });
 				}
-				CheckpointState::Saved => {
+			} else if self.slot.ready_for_final_snapshot() {
+				// Pre-stop checkpoint guard (ADR 0278): capture and verify the final
+				// checkpoint from the live `Draining` Pod before deleting the Pod.
+				let key = self.slot.final_key();
+				let task_generation = self.slot.layer.task_generation;
+				let now = self.now;
+				if self.slot.checkpoint_mut(key).is_none() {
+					self.slot.checkpoints.push(Checkpoint::pending(key));
+				}
+				let checkpoint = self.slot.checkpoint_mut(key).expect("pushed above");
+				let due = checkpoint.retry_at.is_none_or(|at| at <= now);
+				match checkpoint.state {
+					CheckpointState::Pending | CheckpointState::Lost
+						if !checkpoint.requested && due =>
+					{
+						checkpoint.request(now, task_generation);
+						self.commands.push(Command::TakeSnapshot {
+							checkpoint: key,
+							task_generation,
+						});
+					}
+					CheckpointState::Saved => {
+						self.slot.layer.state = LayerState::Releasing;
+						self.emit_stop_pod();
+					}
+					_ => {}
+				}
+			} else if quiet && self.slot.layer.has_volume {
+				// The Pod ended while `Saving`. `absorb()` already incremented
+				// `task_generation` when the Pod ended (ADR 0181), so the
+				// just-ended incarnation's final checkpoint is
+				// `task_generation - 1`. If that checkpoint was saved, finish
+				// deleting the volume; otherwise the Pod-owned volume was lost
+				// with the Pod even if an earlier stow saved an older `Final`.
+				let ended_final = self
+					.slot
+					.layer
+					.task_generation
+					.get()
+					.checked_sub(1)
+					.and_then(NonZeroU64::new)
+					.map(CheckpointKey::Final);
+				let final_saved = ended_final.is_some_and(|key| {
+					self.slot
+						.checkpoints
+						.iter()
+						.any(|c| c.key == key && c.state == CheckpointState::Saved)
+				});
+				if final_saved {
 					self.slot.layer.state = LayerState::Releasing;
 					self.commands.push(Command::DeleteVolume {
 						claim_uid: self.slot.layer.claim_uid.clone(),
 					});
+				} else {
+					self.begin_ephemeral_loss_recovery();
 				}
-				_ => {}
 			}
+		} else if matches!(layer_state, LayerState::Active | LayerState::Unsaved)
+			&& !self.slot.layer.discarded
+			&& self.slot.layer.has_volume
+			&& self.slot.layer.claim_uid.is_some()
+			&& self.slot.pod.is_some()
+			&& quiet
+		{
+			// Unpreventable Pod loss (OOM, eviction, node loss, or lapsed lease):
+			// its Pod-owned ephemeral volume cannot be mounted by another Pod.
+			self.begin_ephemeral_loss_recovery();
 		}
-		if quiet && self.slot.layer.discarded && layer_state == LayerState::Recovering {
+		if was_releasing
+			&& !was_quiet
+			&& quiet && self.slot.layer.state == LayerState::Releasing
+			&& self.slot.layer.has_volume
+		{
+			// The Pod stopped after the pre-stop checkpoint guard or discard;
+			// confirm its Pod-owned volume is gone to release the reservation.
+			self.commands.push(Command::DeleteVolume {
+				claim_uid: self.slot.layer.claim_uid.clone(),
+			});
+		}
+		if quiet
+			&& self.slot.layer.discarded
+			&& self.slot.layer.state == LayerState::Recovering
+			&& !self.slot.layer.has_volume
+		{
 			self.resolve_recovery(None);
 		}
 		let layer = &self.slot.layer;
 		if layer.discarded
-			&& quiet && !matches!(
-			layer.state,
-			LayerState::Releasing | LayerState::Released | LayerState::Recovering
-		) {
+			&& !matches!(
+				layer.state,
+				LayerState::Releasing | LayerState::Released | LayerState::Recovering
+			) {
 			if layer.has_volume {
 				self.slot.layer.state = LayerState::Releasing;
 				self.slot.layer.purpose = Some(Purpose::End);
-				self.commands.push(Command::DeleteVolume {
-					claim_uid: self.slot.layer.claim_uid.clone(),
-				});
-			} else {
+				if self.slot.pod_live() {
+					self.emit_stop_pod();
+				} else if quiet {
+					self.commands.push(Command::DeleteVolume {
+						claim_uid: self.slot.layer.claim_uid.clone(),
+					});
+				}
+			} else if quiet {
 				self.slot.layer.state = LayerState::Released;
 				self.slot.layer.outcome = Some(Outcome::Discarded);
 			}
@@ -1186,6 +1405,28 @@ impl Run {
 		}
 		if self.slot.layer.state == LayerState::Released && self.slot.layer.thread_deleted {
 			self.commands.push(Command::ForgetLayer);
+		}
+	}
+
+	/// Record that an unpreventable Pod loss destroyed its Pod-owned ephemeral
+	/// volume, return the volume reservation, and verify the newest saved
+	/// checkpoint (ADR 0278).
+	fn begin_ephemeral_loss_recovery(&mut self) {
+		self.slot.layer.state = LayerState::Recovering;
+		self.slot.layer.lost = true;
+		self.slot.layer.has_volume = false;
+		self.slot.layer.claim_uid = None;
+		self.commands.push(Command::ReturnReservation);
+		for checkpoint in &mut self.slot.checkpoints {
+			if checkpoint.state != CheckpointState::Saved {
+				checkpoint.state = CheckpointState::Missing;
+				checkpoint.end_request(None);
+			}
+		}
+		if self.slot.layer.discarded {
+			self.resolve_recovery(None);
+		} else {
+			self.verify_newest();
 		}
 	}
 

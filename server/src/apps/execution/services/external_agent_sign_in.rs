@@ -4,7 +4,7 @@ use aidash_application::ports::capabilities::{
 	execution_pod::ExecutionPodErrorCode as Code, runner::RunnerTransport as _,
 };
 use aidash_domain::external_agent::{
-	ClaudeAuthMode, Harness, JOBS_PATH, SIGN_IN_REQUEST_KIND, SIGN_IN_SECONDS, TOOL,
+	AcpProfileKey, ClaudeAuthMode, Harness, JOBS_PATH, SIGN_IN_REQUEST_KIND, SIGN_IN_SECONDS, TOOL,
 	sign_in::{Challenge, validate_callback_url, validate_challenge},
 };
 use chrono::{Duration, Utc};
@@ -34,13 +34,15 @@ async fn authorize_request(
 	runtime: &Federation,
 	actor: Actor,
 	request_id: Uuid,
-) -> Result<ExternalAgentSignInFacts> {
+) -> Result<(AcpProfileKey, ExternalAgentSignInFacts)> {
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::ActorNotAllowed,
 		));
 	};
-	Access::scoped(outside, &runtime.store, &identity, async |access| {
+	let tenant = identity.tenant.clone();
+	let subject = identity.subject.clone();
+	let facts = Access::scoped(outside, &runtime.store, &identity, async |access| {
 		let row = HumanRequest::read_in(access.tx.as_mut(), request_id, false)
 			.await?
 			.filter(|row| row.kind == SIGN_IN_REQUEST_KIND)
@@ -89,14 +91,30 @@ async fn authorize_request(
 		}
 		Ok(facts)
 	})
-	.await
+	.await?;
+	let profile = AcpProfileKey::new(tenant, subject, facts.harness)?;
+	Ok((profile, facts))
 }
 
 async fn fetch_challenge(
 	outside: &mut aidash_application::OutsideTx,
 	runtime: &Federation,
+	profile: &AcpProfileKey,
 	facts: &ExternalAgentSignInFacts,
 ) -> Result<Challenge> {
+	if let Some(direct) = super::acp_control::sign_in_challenge(
+		outside,
+		&runtime.store,
+		profile,
+		facts.external_agent_job,
+	)
+	.await?
+	{
+		let challenge = direct?;
+		validate_challenge(facts.harness, &challenge)
+			.map_err(|_| Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()))?;
+		return Ok(challenge);
+	}
 	let runner = crate::bootstrap::operation_runner(&runtime.store)?;
 	let path = format!("{JOBS_PATH}/{}/auth", facts.external_agent_job);
 	let raw = runner
@@ -121,8 +139,8 @@ pub(crate) async fn challenge(
 	actor: Actor,
 	request_id: Uuid,
 ) -> Result<SignInChallenge> {
-	let facts = authorize_request(outside, runtime, actor, request_id).await?;
-	fetch_challenge(outside, runtime, &facts).await
+	let (profile, facts) = authorize_request(outside, runtime, actor, request_id).await?;
+	fetch_challenge(outside, runtime, &profile, &facts).await
 }
 
 pub(crate) async fn deliver_callback(
@@ -132,9 +150,21 @@ pub(crate) async fn deliver_callback(
 	request_id: Uuid,
 	input: CallbackInput,
 ) -> Result<CallbackAccepted> {
-	let facts = authorize_request(outside, runtime, actor, request_id).await?;
-	let challenge = fetch_challenge(outside, runtime, &facts).await?;
+	let (profile, facts) = authorize_request(outside, runtime, actor, request_id).await?;
+	let challenge = fetch_challenge(outside, runtime, &profile, &facts).await?;
 	validate_callback_url(&challenge, &input.callback_url)?;
+	if let Some(direct) = super::acp_control::deliver_sign_in_callback(
+		outside,
+		&runtime.store,
+		&profile,
+		facts.external_agent_job,
+		&input.callback_url,
+	)
+	.await?
+	{
+		direct?;
+		return Ok(CallbackAccepted { accepted: true });
+	}
 	let runner = crate::bootstrap::operation_runner(&runtime.store)?;
 	let path = format!("{JOBS_PATH}/{}/auth/callback", facts.external_agent_job);
 	let body = json!({ "callback_url": input.callback_url });

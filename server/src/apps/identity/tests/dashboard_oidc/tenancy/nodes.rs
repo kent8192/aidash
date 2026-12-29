@@ -615,13 +615,25 @@ async fn every_tenant_has_reports_until_an_administrator_removes_it(
 	}
 	driver.commit().await.unwrap();
 	assert!(placed().await.is_empty());
-	d.federation.registry.seed_system().await.unwrap();
-	d.federation.registry.seed_system().await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		d.federation.registry.seed_system(outside).await
+	})
+	.await
+	.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		d.federation.registry.seed_system(outside).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(placed().await[0]["id"], reports[0]["id"]);
 
 	let (status, body) = send("DELETE", &path).await;
 	assert_eq!(status, 204, "{body}");
-	d.federation.registry.seed_system().await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		d.federation.registry.seed_system(outside).await
+	})
+	.await
+	.unwrap();
 	assert!(placed().await.is_empty(), "a removal lasts");
 	d.finish().await;
 }

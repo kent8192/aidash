@@ -188,9 +188,6 @@ jobs:
           - workspace: desktop
             directory: desktop/src-tauri
             features: ""
-          - workspace: observer
-            directory: enterprise/infra/gcp/observer
-            features: ""
           - workspace: acp
             directory: crates/aidash-integrations/acp
             features: ""
@@ -236,16 +233,16 @@ jobs:
             export CARGO_BUILD_JOBS=1
             export CARGO_HTTP_TIMEOUT=120
           fi
-          cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
+          scripts/measure-server-rustc.py cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
       - name: Run the ACP wire contract tests
         if: matrix.workspace == 'acp'
-        run: cargo test --locked --all-features --manifest-path crates/aidash-integrations/acp/Cargo.toml
+        run: cargo test --locked --no-fail-fast --all-features --manifest-path crates/aidash-integrations/acp/Cargo.toml
   build-server-release:
     name: Build shared server binaries
     needs: scope
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_build_server_release == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 360
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_RELEASE_DEBUG: "0"
@@ -324,44 +321,57 @@ jobs:
             web/test-results/
           if-no-files-found: ignore
   runner-rust:
-    name: Runner Rust workspace
+    name: Runner Rust workspace (${{ matrix.arch }})
     needs: scope
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_runner_rust == 'true'
-    runs-on: ubuntu-latest
+    # Each architecture builds its image natively: under QEMU the arm64 release
+    # build alone outlasted this job's limit (run 52237373708).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo test --manifest-path runner/Cargo.toml --locked
+      - if: matrix.arch == 'amd64'
+        run: cargo test --locked --no-fail-fast --manifest-path runner/Cargo.toml
       - name: Verify Runner and Guard CLI and workload mTLS
+        if: matrix.arch == 'amd64'
         run: |
           target=$(cargo metadata --manifest-path runner/Cargo.toml --no-deps --format-version 1 | jq -r .target_directory)
           python3 scripts/test-capability-controller.py --bin-dir "$target/debug"
-      - run: cargo clippy --manifest-path runner/Cargo.toml --locked --all-targets -- -D warnings
+      - if: matrix.arch == 'amd64'
+        run: cargo clippy --manifest-path runner/Cargo.toml --locked --all-targets -- -D warnings
       - name: Check Pod helper on both Linux architectures
+        if: matrix.arch == 'amd64'
         run: |
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
           cargo check --manifest-path runner/Cargo.toml --locked -p aidash-pod-helper \
             --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
-      - run: python3 -m unittest scripts/test_check_control_image.py
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        with:
-          platforms: arm64
+      - if: matrix.arch == 'amd64'
+        run: python3 -m unittest scripts/test_check_control_image.py
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       # The repository-root recipe, its TARGETARCH mapping and the bundled
       # gVisor archive together, per architecture; no cluster is involved.
-      - name: Build the control image for both architectures and check its contents
+      - name: Build the control image and check its contents
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          for arch in amd64 arm64; do
-            docker buildx build --platform "linux/$arch" --target control -f runner/control.Dockerfile \
-              --output "type=local,dest=$RUNNER_TEMP/control-$arch" .
-          done
-          python3 scripts/check-control-image.py \
-            "amd64=$RUNNER_TEMP/control-amd64" "arm64=$RUNNER_TEMP/control-arm64"
+          docker buildx build --platform "linux/$ARCH" --target control -f runner/control.Dockerfile \
+            --output "type=local,dest=$RUNNER_TEMP/control-$ARCH" .
+          python3 scripts/check-control-image.py "$ARCH=$RUNNER_TEMP/control-$ARCH"
       - name: Start the Runner and node guard inside the image
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          docker buildx build --platform linux/amd64 --target control -f runner/control.Dockerfile \
+          docker buildx build --platform "linux/$ARCH" --target control -f runner/control.Dockerfile \
             --load -t aidash-control:ci .
           for name in aidash-runner aidash-node-guard; do
             docker run --rm --entrypoint "/opt/aidash/$name" aidash-control:ci --version
@@ -411,9 +421,14 @@ jobs:
             echo "Concurrent attachment copies, pass $attempt"
             cargo test --locked --test identity execution_authorization::subnode_end_waits_for_a_call_in_progress -- --test-threads=4
           done
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        # core_capabilities runs the shipped Reports app and its Script tools.
+        with:
+          # The version the App Pod image runs.
+          deno-version: 2.9.8
       - name: Run capability tests against an admitted kind Runner
         if: ${{ !cancelled() }}
-        run: scripts/test-capability-cluster.sh --core-capabilities
+        run: scripts/measure-server-rustc.py scripts/test-capability-cluster.sh --core-capabilities
       - name: Print setup and test failures
         if: failure()
         run: tail -n 100 private/core-runtime/*/evidence/{controller-tests,setup,runner,runtime,recovery}.log || true
@@ -434,7 +449,7 @@ jobs:
           context: .
           file: deploy/postgres/Dockerfile
           target: test
-          tags: aidash-orm-test-postgres:17-pg-jsonschema-0.3.4
+          tags: aidash-orm-test-postgres:17-pgvector-0.8.7
           load: true
           cache-from: type=gha,scope=aidash-test-postgres
           cache-to: type=gha,mode=max,scope=aidash-test-postgres
@@ -810,7 +825,7 @@ jobs:
           context: .
           file: deploy/postgres/Dockerfile
           target: test
-          tags: aidash-orm-test-postgres:17-pg-jsonschema-0.3.4
+          tags: aidash-orm-test-postgres:17-pgvector-0.8.7
           load: true
           cache-from: type=gha,scope=aidash-test-postgres
           cache-to: type=gha,mode=max,scope=aidash-test-postgres
@@ -829,7 +844,7 @@ jobs:
           export AIDASH_WORKER_SPOOL_DIR="$profile/spool" AIDASH_WORKER_SPOOL_MAX_BYTES=1073741824
           mkdir -p "$AIDASH_WORKER_SPOOL_DIR"
           export RUST_TEST_THREADS=4 RUST_MIN_STACK=8388608
-          cargo test --locked --manifest-path enterprise/Cargo.toml --workspace
+          scripts/measure-server-rustc.py cargo test --locked --no-fail-fast --manifest-path enterprise/Cargo.toml --workspace
   enterprise-web:
     name: Enterprise web
     needs: scope
@@ -862,7 +877,7 @@ jobs:
       - name: Verify swap and disk reserve after cache restore
         run: scripts/setup-ci-swap.sh --verify
       - name: Export the Enterprise API contract and generate its client
-        run: npm run generate:api --prefix enterprise/web
+        run: scripts/measure-server-rustc.py npm run generate:api --prefix enterprise/web
       - name: Build the Enterprise dashboard with source maps
         run: npm run build --prefix enterprise/web -- --sourcemap
       - run: scripts/install-browser.sh

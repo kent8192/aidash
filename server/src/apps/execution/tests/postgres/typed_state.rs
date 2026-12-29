@@ -348,8 +348,8 @@ async fn bounded_recovery_advances_past_a_full_page_of_future_waits(
 		)
 		.await;
 	}
-	let _holder = store.pool.fixture_driver().begin().await.unwrap();
-	let mut holder = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	// Another worker holds these rows.
+	let mut holder = f.store.pool.begin_elsewhere(&TEST_FIXTURE).await.unwrap();
 	let ids = aidash_server::database::lock_order::SortedIds::new(ids);
 	let locked = aidash_server::database::lock_order::scalar_all::<Uuid>(
 		&mut *holder,
@@ -418,7 +418,10 @@ async fn resume_clears_a_system_pause_even_when_the_pending_state_does_not_chang
 	.pause(&owned, token, "route unavailable", Pause::MediaRoute, None)
 	.await
 	.unwrap();
-	let paused = store.run(&ACME, run.id).await.unwrap();
+	let paused =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(paused.control, RunControl::Paused);
 	assert_eq!(paused.causes.wait_detail(), Some("route unavailable"));
 
@@ -428,7 +431,10 @@ async fn resume_clears_a_system_pause_even_when_the_pending_state_does_not_chang
 		.unwrap();
 	assert_eq!(resumed.control, RunControl::Active);
 	assert!(resumed.causes.current_wait.is_none());
-	let stored = store.run(&ACME, run.id).await.unwrap();
+	let stored =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(stored.causes, resumed.causes);
 	assert_eq!(
 		stored.stored_pending().unwrap(),
@@ -464,7 +470,10 @@ async fn resume_after_a_second_pause_keeps_the_question_under_the_run_lock(
 		.unwrap();
 	assert_eq!(resumed.control, RunControl::Active);
 	assert_eq!(resumed.causes.wait_detail(), Some("Waiting for an answer"));
-	let stored = store.run(&ACME, run.id).await.unwrap();
+	let stored =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(stored.causes, resumed.causes);
 	assert_eq!(
 		stored.stored_pending().unwrap(),
@@ -507,7 +516,10 @@ async fn resume_restores_failure_delivery_under_the_run_lock(
 	.unwrap();
 	transition.slot.apply_to_run(&mut owned);
 	common::pause_leased_wait(&store, &owned, token).await;
-	let paused = store.run(&ACME, run.id).await.unwrap();
+	let paused =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(paused.causes.wait_detail(), Some("authority withdrawn"));
 	let resumed = store
 		.control(&ACME, run.id, RunControlAction::Resume)
@@ -519,7 +531,10 @@ async fn resume_restores_failure_delivery_under_the_run_lock(
 		WaitKind::Delivery
 	);
 	assert_eq!(resumed.causes.ended_by(), Some(TerminalKind::CouldNot));
-	let stored = store.run(&ACME, run.id).await.unwrap();
+	let stored =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(stored.causes, resumed.causes);
 	assert_eq!(
 		stored.stored_pending().unwrap(),

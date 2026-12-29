@@ -131,6 +131,8 @@ async fn build_server(
 			deployment,
 			endpoint: "http://localhost".into(),
 			database_url: database_url.to_owned(),
+			database_auth_mode: aidash_domain::workload::DatabaseAuthMode::Local,
+			expected_database_role: None,
 			nats_url: "nats://127.0.0.1:4222".into(),
 			web_dir: "web/dist".into(),
 			lease_seconds: 30,
@@ -1504,29 +1506,37 @@ async fn retention_keeps_live_records_of_a_collection_named_measurement(
 		.seed_tenant_with_policy("acme", full_policy("acme", &["alice"]))
 		.await;
 	let alice = env.browser_person(&auth, "acme", "alice").await;
-	let namesake = service::create_collection(
-		&env.federation,
-		&alice.identity,
-		&default_node,
-		"measurement",
-		Some(7),
-	)
+	let namesake = test_root(async |outside| {
+		service::create_collection(
+			outside,
+			&env.federation,
+			&alice.identity,
+			&default_node,
+			"measurement",
+			Some(7),
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	let live = service::insert_record(
-		&env.federation,
-		&alice.identity,
-		&default_node,
-		namesake.id,
-		None,
-		&json!({
-			"indicatorId": "lab-7",
-			"value": 1,
-			"measuredAt": "2020-01-01T00:00:00Z",
-		}),
-		Vec::new(),
-		&service::CallContext::default(),
-	)
+	let live = test_root(async |outside| {
+		service::insert_record(
+			outside,
+			&env.federation,
+			&alice.identity,
+			&default_node,
+			namesake.id,
+			None,
+			&json!({
+				"indicatorId": "lab-7",
+				"value": 1,
+				"measuredAt": "2020-01-01T00:00:00Z",
+			}),
+			Vec::new(),
+			&service::CallContext::default(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	sqlx::query(
@@ -1537,9 +1547,11 @@ async fn retention_keeps_live_records_of_a_collection_named_measurement(
 	.execute(env.driver())
 	.await
 	.unwrap();
-	maintenance::sweep_at(&env.federation.store, Utc::now())
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		maintenance::sweep_at(outside, &env.federation.store, Utc::now()).await
+	})
+	.await
+	.unwrap();
 	for table in [
 		"collection_records WHERE deleted_at IS NULL AND id",
 		"collection_record_versions WHERE version = 1 AND record_id",
@@ -2159,9 +2171,19 @@ async fn a_repeated_record_write_under_one_key_happens_once(
 		.await;
 	let alice = env.browser_person(&auth, "acme", "alice").await;
 	let bob = env.browser_person(&auth, "acme", "bob").await;
-	service::create_collection(&env.federation, &alice.identity, &node, "invoices", None)
+	test_root(async |outside| {
+		service::create_collection(
+			outside,
+			&env.federation,
+			&alice.identity,
+			&node,
+			"invoices",
+			None,
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	const FIELDS: &str = "record { id version data createdBy createdAt updatedAt deletedAt purgeAfter } version changedFields";
 	let insert = format!(
 		"mutation($n: String!, $data: JSON!, $key: String) {{ insertRecord(node: $n, collectionName: \"invoices\", data: $data, idempotencyKey: $key) {{ {FIELDS} }} }}"
@@ -2330,9 +2352,16 @@ async fn a_repeated_record_write_under_one_key_happens_once(
 	let gone = json!({ "n": node, "id": short_lived, "v": 1 });
 	let gone = env.graphql(&alice, &delete, gone).await;
 	assert_eq!(gone["data"]["deleteRecord"]["version"], 2, "{gone}");
-	maintenance::sweep_at(&env.federation.store, Utc::now() + Duration::days(31))
+	test_root(async |outside| {
+		maintenance::sweep_at(
+			outside,
+			&env.federation.store,
+			Utc::now() + Duration::days(aidash_domain::collections::RECORD_RESTORE_DAYS + 1),
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let made_before = "SELECT count(*) FROM collection_records WHERE data->>'code' = 'C-1'";
 	assert_eq!(env.count(made_before).await, 0);
 	conflicts(&env.graphql(&alice, &insert, short.clone()).await);
@@ -3037,33 +3066,61 @@ async fn multi_alias_graphql_query_never_nests_database_transactions(
 		.seed_tenant_with_policy("acme", split_admin_and_reader_policy("acme", true))
 		.await;
 	let alice = env.browser_person(&auth, "acme", "alice").await;
-	let alpha = service::create_collection(&env.federation, &alice.identity, &node, "alpha", None)
-		.await
-		.unwrap();
-	let beta = service::create_collection(&env.federation, &alice.identity, &node, "beta", None)
-		.await
-		.unwrap();
-	for col in [&alpha, &beta] {
-		service::set_rule(
+	let alpha = test_root(async |outside| {
+		service::create_collection(
+			outside,
 			&env.federation,
 			&alice.identity,
 			&node,
-			col.id,
-			"name",
-			&super::repository::CollectionRuleSpec::Required,
-		)
-		.await
-		.unwrap();
-		service::insert_record(
-			&env.federation,
-			&alice.identity,
-			&node,
-			col.id,
+			"alpha",
 			None,
-			&json!({ "name": col.name.as_str() }),
-			Vec::new(),
-			&service::CallContext::default(),
 		)
+		.await
+	})
+	.await
+	.unwrap();
+	let beta = test_root(async |outside| {
+		service::create_collection(
+			outside,
+			&env.federation,
+			&alice.identity,
+			&node,
+			"beta",
+			None,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	for col in [&alpha, &beta] {
+		test_root(async |outside| {
+			service::set_rule(
+				outside,
+				&env.federation,
+				&alice.identity,
+				&node,
+				col.id,
+				"name",
+				&super::repository::CollectionRuleSpec::Required,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		test_root(async |outside| {
+			service::insert_record(
+				outside,
+				&env.federation,
+				&alice.identity,
+				&node,
+				col.id,
+				None,
+				&json!({ "name": col.name.as_str() }),
+				Vec::new(),
+				&service::CallContext::default(),
+			)
+			.await
+		})
 		.await
 		.unwrap();
 	}
@@ -3159,10 +3216,13 @@ async fn durable_scopes_admits_inline_duty_script_from_script_run_row(
 		env.federation.store.clone(),
 		env.federation.config.scratch_policy.clone(),
 	));
-	let credential = authority
-		.inline_script_credential("acme", space_id, run.id)
-		.await
-		.unwrap();
+	let credential = test_root(async |outside| {
+		authority
+			.inline_script_credential(outside, "acme", space_id, run.id)
+			.await
+	})
+	.await
+	.unwrap();
 	let signing_key = [42_u8; 32];
 	let scopes = DurableScopes::new(env.federation.store.clone(), authority)
 		.with_app_api_signing_key(signing_key.to_vec());
@@ -3515,23 +3575,36 @@ async fn multi_key_sort_paginates_in_postgresql_with_stable_nulls_last_semantics
 	let alice = env.browser_person(&auth, "acme", "alice").await;
 	let bob = env.browser_person(&auth, "acme", "bob").await;
 
-	let ledger =
-		service::create_collection(&env.federation, &alice.identity, &node, "ledger", None)
-			.await
-			.unwrap();
-
-	let base_time = Utc::now() - Duration::hours(2);
-	let insert_at = async |data: Value, offset_secs: i64| -> Uuid {
-		let rec = service::insert_record(
+	let ledger = test_root(async |outside| {
+		service::create_collection(
+			outside,
 			&env.federation,
 			&alice.identity,
 			&node,
-			ledger.id,
+			"ledger",
 			None,
-			&data,
-			Vec::new(),
-			&service::CallContext::default(),
 		)
+		.await
+	})
+	.await
+	.unwrap();
+
+	let base_time = Utc::now() - Duration::hours(2);
+	let insert_at = async |data: Value, offset_secs: i64| -> Uuid {
+		let rec = test_root(async |outside| {
+			service::insert_record(
+				outside,
+				&env.federation,
+				&alice.identity,
+				&node,
+				ledger.id,
+				None,
+				&data,
+				Vec::new(),
+				&service::CallContext::default(),
+			)
+			.await
+		})
 		.await
 		.unwrap();
 		let ts = base_time + Duration::seconds(offset_secs);

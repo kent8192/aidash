@@ -1,7 +1,8 @@
 //! Recover transcript evidence without repeating an ACP prompt.
 use super::{
 	ExternalAgentGateway, RunnerCapabilities, State, acknowledge, authorize_scope,
-	find_or_withdraw, persist, state_matches, verify_observation,
+	find_or_withdraw, merge_direct_control_completion, persist, reattach_control_if_awaiting,
+	state_matches, verify_observation,
 };
 use crate::{
 	Result,
@@ -95,6 +96,9 @@ impl Replay {
 	) -> Result<()> {
 		if self.received {
 			acknowledge(outside, runner, self.job_id).await?;
+			repository
+				.direct_control_finish(outside, snapshot, self.job_id)
+				.await?;
 			return in_scope(repository, outside, snapshot, move |scope, _| {
 				Box::pin(async move {
 					let Some((loaded, current_cancelling)) =
@@ -122,7 +126,17 @@ impl Replay {
 				.request(outside, "POST", &format!("{path}/cancel"), None)
 				.await?
 		} else if self.submitted {
-			runner.request(outside, "GET", &path, None).await?
+			let observed = runner.request(outside, "GET", &path, None).await?;
+			reattach_control_if_awaiting(
+				outside,
+				repository,
+				runner,
+				snapshot,
+				&path,
+				self.job_id,
+				observed,
+			)
+			.await?
 		} else {
 			// The original exchange was committed before retiring its receipt.
 			acknowledge(outside, runner, expected.id).await?;
@@ -132,26 +146,59 @@ impl Replay {
 				find_or_withdraw(outside, runner, &path).await?
 			} else {
 				let mut body = json!({"operation_id":self.job_id,"profile_id":expected.input["profile_id"],
+				"tenant":snapshot.tenant,
 				"job":{"harness":expected.input["job"]["harness"],"timeout_seconds":45,
 					"request":{"operation":"recover_history","session": self.session}}});
+				if let Some(gateway) = gateway {
+					body["job"]["gateway"] = serde_json::to_value(gateway)?;
+				}
 				if let Some(capabilities) = &self.runner_capabilities {
-					// The recorded session exists only on the master profile.
-					body["profile_mode"] = json!(AcpProfileMode::MasterSerialized);
+					let mode = if capabilities.direct_control {
+						capabilities.effective_profile_mode(
+							&body["job"]["request"],
+							!body["job"]["gateway"].is_null(),
+							body["job"]["harness"].as_str().unwrap_or(""),
+						)
+					} else {
+						// Legacy Runner mode stores sessions only on the master profile.
+						AcpProfileMode::MasterSerialized
+					};
+					body["profile_mode"] = json!(mode);
 					if capabilities.credential_generation
 						&& let Some(generation) = expected.input["credential_generation"].as_u64()
 					{
 						body["credential_generation"] = json!(generation);
 					}
-				}
-				if let Some(gateway) = gateway {
-					body["job"]["gateway"] = serde_json::to_value(gateway)?;
+					if capabilities.direct_control
+						&& let Some(control) = repository
+							.prepare_external_agent_direct_control(
+								outside,
+								snapshot,
+								self.job_id,
+								mode,
+								&body["job"],
+								&[],
+								Some(expected.id),
+							)
+							.await?
+					{
+						body["control"] = serde_json::to_value(control)?;
+					}
 				}
 				runner
 					.request(outside, "POST", JOBS_PATH, Some(&body))
 					.await?
 			}
 		};
-		let observed = verify_observation(self.job_id, observed)?;
+		let mut observed = verify_observation(self.job_id, observed)?;
+		if matches!(observed.state, State::Completed | State::Uncertain)
+			&& observed.reply.is_none()
+			&& let Some(payload) = repository
+				.direct_control_completion(outside, snapshot, self.job_id)
+				.await?
+		{
+			merge_direct_control_completion(&mut observed, payload)?;
+		}
 		self.submitted = true;
 
 		in_scope(repository, outside, snapshot, move |scope, _| {

@@ -373,6 +373,26 @@ async fn transition_terminal(
 	Ok(())
 }
 
+/// Start `task` for the holder it has, because only running work can complete.
+pub(crate) async fn start_participant(
+	tx: &mut dyn TransactionExecutor,
+	store: &crate::store::Store,
+	task: &crate::domain::Task,
+	holder: &str,
+) -> Result<()> {
+	store
+		.transition_item_task_in(
+			tx,
+			task.id,
+			task.revision,
+			holder,
+			TaskStatus::Running,
+			&Ending::default(),
+		)
+		.await?;
+	Ok(())
+}
+
 async fn close_open_node_task(
 	tx: &mut dyn TransactionExecutor,
 	store: &crate::store::Store,
@@ -977,7 +997,8 @@ mod tests {
 					{
 						"queue": "pages",
 						"why": "Isolate each page.",
-						"members": ["reader"]
+						"members": ["reader"],
+						"completion_criteria": "The page has a reading."
 					}
 				],
 				"entry_points": ["feeder"],
@@ -1275,6 +1296,7 @@ mod tests {
 						"abandon",
 						"tracked",
 						"control_revision",
+						"request_id",
 					]
 					.map(Alias::new),
 				)
@@ -1289,6 +1311,7 @@ mod tests {
 					Expr::value(json!([])),
 					Expr::value(false),
 					Expr::value(0_i64),
+					Expr::value(Uuid::new_v4()),
 				])
 				.to_string(PostgresQueryBuilder),
 		)

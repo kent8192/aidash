@@ -249,19 +249,22 @@ pub(super) async fn prefetch(
 	scope: &TenancyScope,
 	c: &JudgeCandidate,
 ) -> Result<storage::FetchedFiles> {
+	// A Participant without a Run to read leaves the others readable.
+	// `assemble` counts it as omitted.
 	let mut runs = BTreeMap::new();
 
 	for (name, p) in &c.exec.participants {
-		let source = p.source().ok_or(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::NotGranted,
-		))?;
-		let run = f.store.run(outside, scope, source.run).await?;
-		if run.task_id != source.task || run.id != source.run {
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::WrongScope,
-			));
+		let Some(source) = p.source() else {
+			continue;
+		};
+		let run = match f.store.run(outside, scope, source.run).await {
+			Ok(run) => run,
+			Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
+			Err(error) => return Err(error),
+		};
+		if run.task_id == source.task && run.id == source.run {
+			runs.insert(name.clone(), run);
 		}
-		runs.insert(name.clone(), run);
 	}
 	let mut paths_by_run: BTreeMap<String, Vec<String>> = BTreeMap::new();
 	for (name, path) in read_back_paths(&runs, &c.output_dir).0 {
@@ -435,7 +438,10 @@ pub(super) async fn assemble(
 			.collect();
 		let (mut record, positions) =
 			match goal_evidence::item_record(&f.store, scope, access, &run, &commands).await {
-				Ok(found) => found,
+				Ok(found) => {
+					omitted_optional += found.omitted;
+					(found.evidence, found.positions)
+				}
 				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 					omitted_optional += 1;
 					(

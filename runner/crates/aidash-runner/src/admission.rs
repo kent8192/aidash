@@ -6,7 +6,7 @@ use crate::{
 	script,
 };
 use aidash_runner_protocol::control::{Probe, Resources};
-use aidash_runner_protocol::version::{NodeGuardManifest, SandboxManifest};
+use aidash_runner_protocol::version::{Manifest, NodeGuardManifest, SandboxManifest};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use k8s_openapi::{api::core::v1::Pod, apimachinery::pkg::apis::meta::v1::Status};
@@ -317,6 +317,18 @@ impl Guard<'_> {
 	}
 }
 
+/// The protocol of a refused peer and the required capabilities it lacks.
+fn shortfall<P: serde::Serialize>(peer: &Manifest<P>, required: &[&str]) -> String {
+	let missing: Vec<_> = required
+		.iter()
+		.filter(|name| !peer.capabilities.contains(**name))
+		.collect();
+	format!(
+		"protocol {}, missing capabilities {missing:?}",
+		json!(peer.protocol_version)
+	)
+}
+
 fn verify_isolation(report: &V, e: &Resources) -> Result<()> {
 	ensure!(
 		report["protocol"] == "aidash-admission-probe/2"
@@ -344,7 +356,11 @@ fn verify_isolation(report: &V, e: &Resources) -> Result<()> {
 
 impl Controller {
 	pub(crate) async fn prove_admission(&self) -> Result<()> {
-		ensure!(self.probe.get().is_none(), "already admitted");
+		// Reuse a successful process-lifetime admission proof when leadership
+		// returns to this Runner (matching `resolve_image_source`).
+		if self.probe.get().is_some() {
+			return Ok(());
+		}
 		let policy = serde_json::from_value(json!({
 			"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy",
 			"metadata":{"name":"aidash-isolated-deny-all"},
@@ -355,9 +371,8 @@ impl Controller {
 			self.ephemeral(Uuid::new_v4(), Profile::Admission, None, None, None)
 				.await?,
 		)?;
-		self.probe
-			.set(Probe { resources })
-			.map_err(|_| anyhow::anyhow!("duplicate proof"))
+		let _ = self.probe.set(Probe { resources });
+		Ok(())
 	}
 	/// Run one profile in a Pod of its own. `origin` names whom its time is
 	/// charged to; the admission proof is nobody's.
@@ -477,11 +492,10 @@ impl Controller {
 			self.run_profile(id, &live, &name, profile).await
 		}
 		.await;
-		if result.is_ok() {
+		match &result {
 			// `run_profile` succeeds only with the guard's stop proof.
-			self.dispose(&created, true).await?;
-		} else {
-			match self
+			Ok(_) => self.dispose(&created, true).await?,
+			Err(cause) => match self
 				.retire_isolated_for(
 					id,
 					crate::isolated::RetireTarget {
@@ -502,8 +516,14 @@ impl Controller {
 				{
 					return Err(anyhow::Error::new(crate::isolated::IsolatedRecordInactive));
 				}
-				Err(_) => return Err(anyhow::anyhow!("sandbox stop unconfirmed")),
-			}
+				// The cause goes along as text only: no caller may take it for the
+				// outcome of a Pod that may still run.
+				Err(stop) => {
+					return Err(anyhow::anyhow!(
+						"sandbox stop unconfirmed ({stop}) after: {cause:#}"
+					));
+				}
+			},
 		}
 		result
 	}
@@ -539,7 +559,7 @@ impl Controller {
 			name: found
 				.next()
 				.and_then(|p| p.metadata.name)
-				.context("guard")?,
+				.with_context(|| format!("no ready node guard on node {node}"))?,
 			container: gc["container"].as_str().unwrap_or("guard"),
 			binding: json!({"area_id":id.to_string(),"pod_uid":pod.metadata.uid,"epoch":1,"image":image(pod),"container_id":cid}),
 		};
@@ -575,23 +595,26 @@ impl Controller {
 			let local = crate::ControlPlane::handshake(self)
 				.await
 				.map_err(|_| anyhow::anyhow!("missing protocol requirements"))?;
+			let required = [
+				"limits",
+				"freeze",
+				"read",
+				"terminate",
+				"v2_limits",
+				"v2_ready",
+				"node-cache",
+				"space-stream",
+			];
 			ensure!(
-				local.node_guard.accepts(
-					&guard_manifest,
-					&[
-						"limits",
-						"freeze",
-						"read",
-						"terminate",
-						"v2_limits",
-						"v2_ready",
-						"node-cache",
-						"space-stream"
-					]
-				) && local
-					.sandbox
-					.accepts(&sandbox, &["render", "overlay", "browser"]),
-				"incompatible Runner peer"
+				local.node_guard.accepts(&guard_manifest, &required),
+				"incompatible node guard: {}",
+				shortfall(&guard_manifest, &required)
+			);
+			let required = ["render", "overlay", "browser"];
+			ensure!(
+				local.sandbox.accepts(&sandbox, &required),
+				"incompatible sandbox image: {}",
+				shortfall(&sandbox, &required)
 			);
 		}
 		let result = self.evaluate(&guard, pod, name, profile).await;

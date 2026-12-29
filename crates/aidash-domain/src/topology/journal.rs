@@ -1163,6 +1163,38 @@ impl ItemExecutionProgress {
 		exec.pending_notices.clone_from(&self.pending_notices);
 		exec.held_pieces.clone_from(&self.held_pieces);
 	}
+
+	/// What a Participant says when its Run ends, after it handed its work over,
+	/// belongs to its output: the judge reads it with the returned result.
+	/// `source` is the Run that says it; the output of another one is replaced.
+	pub fn record_closing_words(
+		&mut self,
+		source: Option<execution::ItemSource>,
+		name: &str,
+		words: &str,
+	) {
+		let words = words.trim();
+		if words.is_empty() {
+			return;
+		}
+		let returned = self
+			.participant_outputs
+			.get(name)
+			.filter(|_| self.output_sources.get(name) == source.as_ref());
+		let output = match returned {
+			Some(returned) if returned.contains(words) => return,
+			Some(returned) if !words.contains(returned.trim()) => {
+				format!("{returned}\n\n[Final message]: {words}")
+			}
+			_ => words.to_owned(),
+		};
+		self.participant_outputs.insert(name.into(), output);
+		if let Some(source) = source {
+			self.output_sources.insert(name.into(), source);
+		} else {
+			self.output_sources.remove(name);
+		}
+	}
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2860,6 +2892,64 @@ mod migration_tests {
 			Decision::Refused { reason, .. } => panic!("unexpected refusal {reason:?}"),
 			Decision::Duplicate => panic!("unexpected duplicate"),
 		}
+	}
+
+	/// An item whose `qa` returned `output` from the Run `run`.
+	fn returned(output: &str, run: u128) -> ItemExecutionProgress {
+		let mut progress: ItemExecutionProgress =
+			serde_json::from_value(serde_json::json!({"item_id": "p1"})).unwrap();
+		progress
+			.participant_outputs
+			.insert("qa".into(), output.into());
+		progress.output_sources.insert("qa".into(), source(run));
+		progress
+	}
+
+	fn source(run: u128) -> execution::ItemSource {
+		execution::ItemSource {
+			task: Uuid::from_u128(1),
+			run: Uuid::from_u128(run),
+			attempt: 1,
+		}
+	}
+
+	#[rstest::rstest]
+	#[case::added(
+		"HOLD: page 3 is missing",
+		"PASS: page 3 is there now",
+		"HOLD: page 3 is missing\n\n[Final message]: PASS: page 3 is there now"
+	)]
+	#[case::part_of_the_result(
+		"PASS: all pages are read",
+		"all pages are read",
+		"PASS: all pages are read"
+	)]
+	#[case::repeats_the_result(
+		"PASS",
+		"PASS. Nothing else to report.",
+		"PASS. Nothing else to report."
+	)]
+	#[case::silent("PASS", " \n", "PASS")]
+	fn what_a_run_says_at_its_end_joins_the_result_it_returned(
+		#[case] result: &str,
+		#[case] words: &str,
+		#[case] output: &str,
+	) {
+		let mut progress = returned(result, 1);
+		// A settlement that is tried again adds nothing.
+		for _ in 0..2 {
+			progress.record_closing_words(Some(source(1)), "qa", words);
+			assert_eq!(progress.participant_outputs["qa"], output);
+			assert_eq!(progress.output_sources["qa"], source(1));
+		}
+	}
+
+	#[test]
+	fn what_a_run_says_at_its_end_replaces_the_output_of_another_run() {
+		let mut progress = returned("HOLD", 1);
+		progress.record_closing_words(Some(source(2)), "qa", "PASS");
+		assert_eq!(progress.participant_outputs["qa"], "PASS");
+		assert_eq!(progress.output_sources["qa"], source(2));
 	}
 
 	#[rstest::rstest]

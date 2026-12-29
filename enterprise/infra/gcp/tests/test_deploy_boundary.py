@@ -58,6 +58,8 @@ PREDEFINED_ROLES = {
     # Project IAM administration is limited by a modifiedGrantsByRole condition to the
     # GKE node role, which carries no impersonation permission.
     "roles/resourcemanager.projectIamAdmin": set(),
+    "roles/cloudsql.admin": set(),
+    "roles/servicenetworking.networksAdmin": set(),
     "roles/storage.objectAdmin": set(), "roles/storage.admin": set(),
 }
 

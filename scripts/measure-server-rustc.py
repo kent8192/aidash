@@ -3,8 +3,10 @@
 
     scripts/measure-server-rustc.py COMMAND [ARGUMENT...]
 
-Reads the high-water mark of each compiler from /proc and prints it as the build goes on, because
-a runner that runs out of memory is lost before the compiler can report anything itself. Cargo's
+Reads the high-water mark and the swapped-out memory of each compiler from /proc and prints them
+with the runner's free memory and swap as the build goes on, because a runner that runs out of
+memory is lost before the compiler can report anything itself. Free swap tells the two ways apart:
+none left means the kernel kills processes, some left means the runner is busy swapping. Cargo's
 environment stays as it is, so its fingerprints, caches and coverage wrapper do not change. The
 command keeps its exit status. Without /proc it only runs the command."""
 
@@ -14,6 +16,7 @@ import subprocess
 import sys
 
 INTERVAL_SECONDS = 15
+COMPILERS = ("rustc", "clippy-driver")  # Clippy is the compiler with its lints added.
 
 
 def kib(path, key):
@@ -26,34 +29,40 @@ def kib(path, key):
 
 
 def compilers(proc):
-    """(pid, peak RSS in KiB) of each running rustc that compiles the server's crate."""
+    """(pid, peak RSS, swapped-out memory) in KiB of each running compiler of the server's crate."""
     found = []
     for entry in proc.iterdir():
         if not entry.name.isdigit():
             continue
         try:
             argv = (entry / "cmdline").read_bytes().split(b"\0")
-            if pathlib.PurePosixPath(argv[0].decode(errors="replace")).name != "rustc":
+            if pathlib.PurePosixPath(argv[0].decode(errors="replace")).name not in COMPILERS:
                 continue
             if (b"--crate-name", b"aidash_server") not in zip(argv, argv[1:]):
                 continue
             peak = kib(entry / "status", "VmHWM")
+            swapped = kib(entry / "status", "VmSwap")
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue  # The process ended between two reads.
         if peak is not None:
-            found.append((int(entry.name), peak))
+            found.append((int(entry.name), peak, swapped))
     return sorted(found)
 
 
 def sample(proc, peaks):
-    """Print each running compiler's peak and the memory left, and keep the highest peak."""
+    """Print each running compiler's memory and what the runner has left, and keep the highest peak."""
     running = compilers(proc)
     if not running:
         return
     available = kib(proc / "meminfo", "MemAvailable")
-    for pid, peak in running:
+    swap_free = kib(proc / "meminfo", "SwapFree")
+    for pid, peak, swapped in running:
         peaks[pid] = max(peak, peaks.get(pid, 0))
-        print(f"aidash_server rustc pid={pid} peak_rss_kib={peak} available_kib={available}", flush=True)
+        print(
+            f"aidash_server rustc pid={pid} peak_rss_kib={peak} swapped_kib={swapped} "
+            f"available_kib={available} swap_free_kib={swap_free}",
+            flush=True,
+        )
 
 
 def main(command, proc=pathlib.Path("/proc"), interval=INTERVAL_SECONDS):

@@ -171,9 +171,41 @@ async fn task_run_list_and_detail_bound_sql_round_trips_and_respect_revocation(
 			.await
 			.unwrap();
 	};
+	// What a Run read was delivered to it first (ADR 0221).
+	let read = async |run: Uuid, kind: &str, id: Uuid| {
+		let query = Query::insert()
+			.into_table(Alias::new("authorization_run_inputs"))
+			.columns(
+				[
+					"run_id",
+					"tenant",
+					"thread_id",
+					"resource_kind",
+					"resource_id",
+					"walk",
+					"created_at",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				Expr::value(run),
+				Expr::value("acme"),
+				Expr::value(thread),
+				Expr::value(kind),
+				Expr::value(id),
+				Expr::value("producer"),
+				Expr::value(chrono::Utc::now()),
+			])
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&query)
+			.execute(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		edge(reads, run, kind, id).await;
+	};
 	edge(outputs, producer, "task", task).await;
-	edge(reads, reader, "run", leaf).await;
-	edge(reads, producer, "run", leaf).await;
+	read(reader, "run", leaf).await;
+	read(producer, "run", leaf).await;
 	let add_message = async || {
 		let message = f
 			.store
@@ -188,7 +220,7 @@ async fn task_run_list_and_detail_bound_sql_round_trips_and_respect_revocation(
 			.unwrap();
 		edge(outputs, leaf, "message", message.id).await;
 		for run in [producer, reader] {
-			edge(reads, run, "message", message.id).await;
+			read(run, "message", message.id).await;
 		}
 		message.id
 	};

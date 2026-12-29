@@ -9,6 +9,7 @@ locals {
     "secretmanager.googleapis.com", "storage.googleapis.com", "sts.googleapis.com",
     "cloudresourcemanager.googleapis.com",
     "run.googleapis.com", "cloudkms.googleapis.com",
+    "sqladmin.googleapis.com", "servicenetworking.googleapis.com",
   ])
   deploy_branch             = var.deployment_tier == "production" ? "main" : var.automation_branch
   deploy_workflow           = var.deployment_tier == "production" ? "gcp-production.yml" : "gcp-environments.yml"
@@ -104,6 +105,7 @@ resource "google_project_iam_member" "deploy" {
     "roles/secretmanager.admin", "roles/artifactregistry.reader",
     "roles/serviceusage.serviceUsageConsumer",
     "roles/run.admin", "roles/cloudkms.admin",
+    "roles/cloudsql.admin", "roles/servicenetworking.networksAdmin",
   ])
   project = var.project_id
   role    = each.value
@@ -111,14 +113,15 @@ resource "google_project_iam_member" "deploy" {
 }
 
 // Environment automation grants the shared GKE node identity its node role and
-// can modify no other project-level binding.
+// grants Cloud SQL workload and maintenance job identities their client and IAM
+// database-user roles, and can modify no other project-level binding.
 resource "google_project_iam_member" "deploy_node_roles" {
   project = var.project_id
   role    = "roles/resourcemanager.projectIamAdmin"
   member  = "serviceAccount:${google_service_account.automation["deploy"].email}"
   condition {
-    title      = "only-gke-node-service-account-role"
-    expression = "api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', []).hasOnly(['roles/container.defaultNodeServiceAccount'])"
+    title      = "only-node-and-cloudsql-roles"
+    expression = "api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', []).hasOnly(['roles/container.defaultNodeServiceAccount', 'roles/cloudsql.client', 'roles/cloudsql.instanceUser'])"
   }
 }
 

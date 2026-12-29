@@ -31,6 +31,7 @@ use crate::{
 	registry::{AgentConfig, EntityRef, Search},
 	store::Store,
 };
+use aidash_application::authorization::execution::guard::definition_changed;
 use aidash_application::capabilities::files::{scratch_access_denied, scratch_policy_changed};
 use aidash_domain::coordination::request::RequestRefusal;
 use aidash_domain::tool::outside::{Ended, OutsideRefusal, external_agent::Admission};
@@ -462,11 +463,14 @@ async fn open_under_grant(
 	card: Option<(Uuid, Option<tokio::time::Instant>)>,
 ) -> Result<Access> {
 	let identity = grant.identity();
-	let mut access = if audit == RunAudit::Proof {
-		Access::open_proof(opening, store, &identity).await?
-	} else {
-		Access::open(opening, store, &identity).await?
-	};
+	let mut access = Access::open_checked(
+		opening,
+		store,
+		&identity,
+		Some((run.id, card.map(|(root, _)| root))),
+		audit == RunAudit::Proof,
+	)
+	.await?;
 	access.conductor_requests = store.conductor_requests.clone();
 	if audit == RunAudit::AtEnd {
 		access.defer_audit();
@@ -2728,7 +2732,7 @@ impl WorkerAuthority {
 		use aidash_application::egress::Direction;
 		use aidash_domain::tool::preinstalled::{WEB_REQUEST_OPERATION, web_request_effect};
 		use futures_util::TryFutureExt as _;
-		use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+		use tokio::io::AsyncReadExt;
 		if !run.is_local(store.deployment.as_str()) {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::LocalRunOnly,
@@ -2817,7 +2821,7 @@ impl WorkerAuthority {
 				bytes: u64,
 				preview_bytes: usize,
 				text: Option<String>,
-				stored: crate::apps::execution::repositories::capability_objects::SealedObject,
+				stored: Box<crate::apps::execution::repositories::capability_objects::SealedObject>,
 			},
 		}
 		let staged: Result<WebStage> = async {
@@ -2858,15 +2862,22 @@ impl WorkerAuthority {
 				.get(reqwest::header::CONTENT_TYPE)
 				.and_then(|value| value.to_str().ok())
 				.map(str::to_owned);
-			tokio::fs::create_dir_all(&store.capabilities.0.storage).await?;
-			let path = store.capabilities.0.storage.clone();
-			let temp = tokio::task::spawn_blocking(move || tempfile::tempfile_in(path))
-				.await
-				.map_err(|error| Error::Internal(error.to_string()))??;
-			let mut body = tokio::fs::File::from_std(temp);
+			// Stream into the shared `WorkerSpool` on remote backends (never
+			// `/var/lib/aidash/capabilities`), growing non-blockingly per chunk
+			// and handing the same spool handle to `seal_from_spool` so no
+			// second reservation or disk copy is taken.
+			let mut body = store
+				.capabilities
+				.open_growing_upload_spool(&tenant, "web_download")
+				.await?;
+			let mut hasher = {
+				use sha2::Digest as _;
+				sha2::Sha256::new()
+			};
 			let mut bytes = 0u64;
 			let mut charged = 0u64;
 			let download: Result<()> = async {
+				use sha2::Digest as _;
 				while let Some(chunk) = response
 					.chunk()
 					.await
@@ -2892,7 +2903,9 @@ impl WorkerAuthority {
 					{
 						return Err(OutsideRefusal::WebStorageExceeded.error().into());
 					}
+					body.grow_for(bytes).await?;
 					body.write_all(&chunk).await?;
+					hasher.update(&chunk);
 				}
 				Ok(())
 			}
@@ -2915,10 +2928,13 @@ impl WorkerAuthority {
 				.read_to_end(&mut preview)
 				.await?;
 			let text = preview_utf8_prefix(preview, bytes > preview_bytes as u64);
-			body.rewind().await?;
-			let mut pending = store
+			let digest = {
+				use sha2::Digest as _;
+				format!("{:x}", hasher.finalize())
+			};
+			let stored = store
 				.capabilities
-				.stage_object(
+				.seal_from_spool(
 					outside,
 					&store.pool,
 					&tenant,
@@ -2928,17 +2944,10 @@ impl WorkerAuthority {
 						size: bytes,
 						grandfather_existing: false,
 					},
+					body,
+					&digest,
 				)
 				.await?;
-			let mut buffer = vec![0; 64 * 1024];
-			loop {
-				let read = body.read(&mut buffer).await?;
-				if read == 0 {
-					break;
-				}
-				pending.write_block(&buffer[..read]).await?;
-			}
-			let stored = pending.seal(outside, None).await?;
 			Ok(WebStage::Stored {
 				status,
 				final_origin,
@@ -2946,7 +2955,7 @@ impl WorkerAuthority {
 				bytes,
 				preview_bytes,
 				text,
-				stored,
+				stored: Box::new(stored),
 			})
 		}
 		.await;
@@ -2966,7 +2975,7 @@ impl WorkerAuthority {
 				bytes,
 				preview_bytes,
 				text,
-				stored,
+				*stored,
 			),
 			Ok(WebStage::Receipt(receipt)) => {
 				auth_hold.release().await;
@@ -5704,7 +5713,7 @@ impl WorkerAuthority {
 							)
 							.await?;
 							let creator = child.created_by.clone();
-							crate::apps::workspaces::repositories::goals::change(
+							crate::apps::identity::services::goal_edits::change(
 								&mut **scope.access.tx,
 								&child,
 								&creator,
@@ -6351,9 +6360,7 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 			if aidash_domain::registry::rules::digest(&serde_json::to_value(&current)?)
 				!= binding.digest
 			{
-				return Err(Error::Conflict(
-					"admitted Binding definition changed".into(),
-				));
+				return Err(definition_changed(&binding.identity.local()).into());
 			}
 			crate::marketplace::check_pinned(access, &current).await?;
 
@@ -6388,14 +6395,31 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 			if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?)
 				!= binding.digest
 			{
-				return Err(Error::Conflict(
-					"admitted Binding definition changed".into(),
-				));
+				return Err(definition_changed(&binding.identity.local()).into());
 			}
 			Ok(())
 		}
 		.await;
 		phase.finish(result).await.map_err(Into::into)
+	}
+}
+
+/// The authority of an inference recheck, before the task that runs it has taken
+/// it. The recheck's transaction belongs to that task, not to the step that asks
+/// for it: the step goes on with its provider call meanwhile, and only the
+/// recheck's own drain knows when a cancelled one has rolled back.
+pub(crate) struct InferenceRecheck(Guard);
+
+impl InferenceRecheck {
+	/// Take the authority on the current task.
+	pub(crate) async fn begin(self) -> Guard {
+		self.0.authority.belong_here().await;
+		self.0
+	}
+
+	/// The same for the next recheck.
+	pub(crate) async fn again(&self) -> Self {
+		self.0.for_inference_recheck().await
 	}
 }
 
@@ -6426,14 +6450,14 @@ impl Guard {
 	}
 
 	/// Never share the step's lease with a cancellable recheck.
-	pub(crate) async fn for_inference_recheck(&self) -> Self {
-		Self {
+	pub(crate) async fn for_inference_recheck(&self) -> InferenceRecheck {
+		InferenceRecheck(Self {
 			scratch_space_id: self.scratch_space_id,
 			authority: self.authority.apart(true).await,
 			run: self.run.clone(),
 			target: self.target.clone(),
 			tenancy: self.tenancy.clone(),
-		}
+		})
 	}
 
 	#[cfg(test)]
@@ -6453,7 +6477,6 @@ impl Guard {
 	/// Admit the step. One that calls tools keeps the transaction that admitted
 	/// it as the lease of its calls (ADR 0010); any other step ends it here and
 	/// works in phases (ADR 0234).
-
 	pub async fn begin(
 		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
@@ -6993,7 +7016,12 @@ impl Guard {
 	) -> Result<()> {
 		if let Some(remote) = self.authority.remote() {
 			let home = crate::federation::Home::new(remote.clone(), self.run.clone());
-			let request = home.human_request_by_id(outside, id).await?;
+			let request = self
+				.authority
+				.outside_transaction(outside, async |outside| {
+					home.human_request_by_id(outside, id).await
+				})
+				.await??;
 			if request.run_id != self.run.id || request.thread_id != self.run.thread_id {
 				return Err(Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::WrongScope,
@@ -7340,9 +7368,7 @@ pub async fn suspension_paused(f: &Federation, identity: &SubjectIdentity) -> Re
 							.await
 							.map_err(reinhardt::core::exception::Error::from)?
 							.into_iter()
-							.filter(|run| {
-								run.pending.0["recovery"]["account_suspension_epoch"].is_u64()
-							})
+							.filter(|run| run.suspension_epoch().is_some())
 							.map(|run| run.id)
 							.collect()
 					};
@@ -7465,7 +7491,6 @@ pub(crate) async fn cancel_if_scoped(
 
 /// The authority of a delivery. It is admitted once here and proven again in
 /// every phase that writes, so no transaction waits for the delivery itself.
-
 pub(crate) struct DeliveryGuard {
 	authority: WorkerAuthority,
 }
@@ -7601,7 +7626,7 @@ impl WorkerAuthority {
 			Published(Vec<Uuid>),
 			ForHome {
 				tenant: String,
-				staged: StagedAttachments,
+				staged: Box<StagedAttachments>,
 			},
 		}
 		let mut call = self.call(outside).await?;
@@ -7625,7 +7650,10 @@ impl WorkerAuthority {
 				)
 				.await?;
 				let tenant = call.identity().tenant.clone();
-				return Ok(Attached::ForHome { tenant, staged });
+				return Ok(Attached::ForHome {
+					tenant,
+					staged: Box::new(staged),
+				});
 			}
 			let mut access = Access::under_lease(call.access()?).await?;
 			let result = async {

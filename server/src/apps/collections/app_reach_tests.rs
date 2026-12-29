@@ -13,6 +13,7 @@ use crate::apps::execution::{
 	test_database::{DatabaseFuture, database},
 };
 use crate::apps::tenant_apps::reach;
+use crate::database::test_root;
 use aidash_domain::app_api::{
 	AppCallerKind, AppCallerScope, AppTokenClaims, DeclaredEffect, DeclaredEffects, PlacementScope,
 };
@@ -452,15 +453,23 @@ async fn an_app_is_used_only_where_and_by_whom_it_is_approved(
 	let context = CallContext::default();
 	let on_a = async |scope: &AppCallerScope| {
 		let caller = |reads| RecordsCaller::app(&alice.identity, &context, Some(scope), reads);
-		let listed = service::list_collections(&env.federation, caller(true), &a, false)
-			.await
-			.map(|found| found.len());
-		let written =
-			service::create_collection(&env.federation, caller(false), &a, "late", None).await;
+		let listed = test_root(async |outside| {
+			service::list_collections(outside, &env.federation, caller(true), &a, false).await
+		})
+		.await
+		.map(|found| found.len());
+		let written = test_root(async |outside| {
+			service::create_collection(outside, &env.federation, caller(false), &a, "late", None)
+				.await
+		})
+		.await;
 		(listed.map_err(|error| error.to_string()), written.is_ok())
 	};
 	let caller = RecordsCaller::app(&alice.identity, &context, Some(&admitted), true);
-	let listed_now = service::list_collections(&env.federation, caller, &a, false).await;
+	let listed_now = test_root(async |outside| {
+		service::list_collections(outside, &env.federation, caller, &a, false).await
+	})
+	.await;
 	assert_eq!(listed_now.unwrap().len(), 1);
 
 	// A trial of another version opens in B, although the version in service is
@@ -507,7 +516,10 @@ async fn an_app_is_used_only_where_and_by_whom_it_is_approved(
 		.await;
 	assert_eq!(late, 0);
 	// Alice herself, without the app, still works in A.
-	let own = service::list_collections(&env.federation, &alice.identity, &a, false).await;
+	let own = test_root(async |outside| {
+		service::list_collections(outside, &env.federation, &alice.identity, &a, false).await
+	})
+	.await;
 	assert_eq!(own.unwrap().len(), 1);
 	assert_eq!(in_a_page.statuses().await, [403; 3]);
 	assert_eq!(pages.open(&unused).await.statuses().await, [403; 3]);
@@ -598,7 +610,7 @@ async fn an_app_is_used_only_where_and_by_whom_it_is_approved(
 	let id = shown["id"].as_str().unwrap();
 	sqlx::query("UPDATE app_placements SET viewer_restriction = $2 WHERE id = $1::uuid")
 		.bind(id)
-		.bind(json!({ "subjects": ["carol"], "groups": [] }))
+		.bind(json!({ "mode": "restricted", "subjects": ["carol"], "groups": [] }))
 		.execute(env.driver())
 		.await
 		.unwrap();

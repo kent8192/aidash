@@ -783,7 +783,6 @@ impl GuestControl for Controller {
 		task: Uuid,
 		call: TaskRequest<FilePatchRequest>,
 	) -> Reply<FilePatchResult> {
-		let layer = call.placement.layer_id;
 		let (at, request) = self.bind(task, call, Gate::Admission).await?;
 		// A patch names the volume its claim was first sent to. Another volume
 		// holds no receipt of it, and a wiped one has lost files the receipt
@@ -792,7 +791,10 @@ impl GuestControl for Controller {
 		let mounted = read(&at.scope.space_file(&target.pod)).map_err(|_| unavailable())?;
 		let uid = &request.claim_uid;
 		if mounted["claim_uid"] != json!(uid)
-			|| !at.scope.same_volume(layer, uid, request.clears).await?
+			|| !at
+				.scope
+				.same_volume(&target.pod, uid, request.clears)
+				.await?
 		{
 			return Err(failure(Code::LayerGone));
 		}

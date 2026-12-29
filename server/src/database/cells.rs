@@ -74,8 +74,9 @@ impl CrossCellPlan {
 		self
 	}
 
-	/// Open a transaction in every Cell but home. The caller opens home itself
-	/// before it takes any lock; its connection is already reserved.
+	/// Open a transaction in every Cell but home. The caller opens home with
+	/// [`CrossCellPrepared::home`] before it takes any lock; its
+	/// connection is already reserved.
 	pub(crate) async fn open(self, scope: &TenancyScope) -> Result<CrossCellPrepared> {
 		if self.others.is_empty() {
 			return Ok(CrossCellPrepared::empty());
@@ -236,6 +237,44 @@ pub(crate) struct CrossCellCommitFailure {
 	pub error: Error,
 }
 
+/// Leave to open home from [`CrossCellPrepared::home`]. It carries no borrow of
+/// the plan, so the work at home can use the other Cells.
+#[derive(Clone, Copy)]
+pub(crate) struct Home {
+	beside: bool,
+}
+
+impl Home {
+	/// [`Pool::atomic_with`] for home. The token opens nothing while other Cells
+	/// are open, so beside them it is only borrowed: to refuse after an
+	/// unconfirmed disposal, and to record one.
+	pub(crate) async fn atomic<T>(
+		self,
+		outside: &mut aidash_application::OutsideTx,
+		pool: &Pool,
+		scope: &TenancyScope,
+		work: impl for<'t> AsyncFnOnce(&'t mut reinhardt::db::orm::AtomicTransaction) -> Result<T>,
+	) -> Result<T> {
+		if !self.beside {
+			return pool.atomic_with(outside, scope, work).await;
+		}
+		outside
+			.settle()
+			.await
+			.map_err(super::limits::refused_after_unconfirmed)?;
+		outside
+			.close("Cross-Cell home", async || {
+				let result = pool.run_atomic(scope, work).await;
+				let disposed = result
+					.as_ref()
+					.err()
+					.is_none_or(|error| !native::is_unconfirmed_disposal(error));
+				(result, disposed)
+			})
+			.await
+	}
+}
+
 /// All acquired transactions of a Cross-Cell operation together with the
 /// connections it reserved and the enclosing
 /// [`aidash_application::task_group::DisposalHold`], released in reverse
@@ -287,6 +326,14 @@ impl CrossCellPrepared {
 				Ok(value)
 			}
 			Err(error) => Err(tx.abandon(error).await),
+		}
+	}
+
+	/// How the operation opens home, which its work may use together with the
+	/// Cells opened here.
+	pub(crate) fn home(&self) -> Home {
+		Home {
+			beside: !self.guards.is_empty(),
 		}
 	}
 
@@ -889,7 +936,7 @@ mod tests {
 	use crate::apps::identity::repositories::standing_instructions::{
 		self as instructions, Target,
 	};
-	use crate::database::fixture::PoolFixture as _;
+	use crate::database::{fixture::PoolFixture as _, test_root};
 	use aidash_domain::nodes::NodeName;
 
 	#[rstest::rstest]
@@ -1189,6 +1236,24 @@ mod tests {
 			vec!["cell-z".to_owned(), "cell-a".to_owned()],
 			"the Directory commits last even when its name sorts first"
 		);
+
+		// The token opens nothing while the other Cells are open, so home opens
+		// through the plan, and the token works again afterwards.
+		let committed = crate::database::test_root(async |outside| {
+			let prepared = plan.clone().open(&scope).await?;
+			let committed = prepared
+				.home()
+				.atomic(outside, &home, &scope, async |_tx| {
+					prepared.commit_all().await.map_err(|failure| failure.error)
+				})
+				.await?;
+			home.atomic_with(outside, &scope, async |_tx| Ok(()))
+				.await?;
+			Ok::<_, Error>(committed)
+		})
+		.await
+		.unwrap();
+		assert_eq!(committed, ["cell-z", "default"]);
 
 		let (home_tx, prepared) = plan.open_with_home(&scope).await.unwrap();
 		prepared.rollback_all().await.unwrap();
@@ -1516,7 +1581,9 @@ mod tests {
 			"label update must advance cell_home_revisions"
 		);
 		last_rev = rev;
-		cells.refresh(&directory).await.unwrap();
+		test_root(async |outside| cells.refresh(outside, &directory).await)
+			.await
+			.unwrap();
 		{
 			let mut tx = second.begin_in(&scope).await;
 			let replicated: Option<String> =
@@ -1544,7 +1611,9 @@ mod tests {
 			"default_time_zone update must advance cell_home_revisions"
 		);
 		last_rev = rev;
-		cells.refresh(&directory).await.unwrap();
+		test_root(async |outside| cells.refresh(outside, &directory).await)
+			.await
+			.unwrap();
 		{
 			let mut tx = second.begin_in(&scope).await;
 			assert_eq!(
@@ -1578,7 +1647,9 @@ mod tests {
 			"goal_judge_model update must advance cell_home_revisions"
 		);
 		last_rev = rev;
-		cells.refresh(&directory).await.unwrap();
+		test_root(async |outside| cells.refresh(outside, &directory).await)
+			.await
+			.unwrap();
 		{
 			let mut tx = second.begin_in(&scope).await;
 			assert_eq!(
@@ -1605,7 +1676,9 @@ mod tests {
 			"conductor_model update must advance cell_home_revisions"
 		);
 		last_rev = rev;
-		cells.refresh(&directory).await.unwrap();
+		test_root(async |outside| cells.refresh(outside, &directory).await)
+			.await
+			.unwrap();
 		{
 			let mut tx = second.begin_in(&scope).await;
 			assert_eq!(
@@ -1630,7 +1703,9 @@ mod tests {
 			rev, last_rev,
 			"credential_max_seconds update must advance cell_home_revisions"
 		);
-		cells.refresh(&directory).await.unwrap();
+		test_root(async |outside| cells.refresh(outside, &directory).await)
+			.await
+			.unwrap();
 		{
 			let mut tx = second.begin_in(&scope).await;
 			assert_eq!(
@@ -2024,7 +2099,9 @@ mod tests {
 		}
 		let directory = default_db.pool().await;
 		let cells = Cells::new([("second".to_owned(), second_db.url.clone())]);
-		cells.refresh(&directory).await.unwrap();
+		test_root(async |outside| cells.refresh(outside, &directory).await)
+			.await
+			.unwrap();
 		{
 			let mut tx = default_db.begin_in(&scope).await;
 			let replicated_label: Option<String> =

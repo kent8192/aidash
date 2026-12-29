@@ -145,15 +145,15 @@ async fn a_suspended_unit_is_not_checked_and_resume_reports_the_commit(
 		commit_atomic_transaction(&app).await;
 		// Act
 		let progress = store.pool.begin(&TenancyScope::NoTenant).await;
-		let resumed =
-			aidash_server::database::test_root(async |outside| unit.resume(outside, store).await)
-				.await;
-		// Assert
 		progress
 			.expect("a suspended unit does not check")
 			.commit()
 			.await
 			.unwrap();
+		let resumed =
+			aidash_server::database::test_root(async |outside| unit.resume(outside, store).await)
+				.await;
+		// Assert
 		assert!(matches!(resumed, Err(Error::StaleInference)), "{resumed:?}");
 	})
 	.await;

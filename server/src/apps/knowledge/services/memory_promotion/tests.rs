@@ -523,9 +523,11 @@ async fn concurrent_promotions_replay_only_the_same_active_episode(
 		other.target = PromotionTarget::Node {
 			node: Some(f.node_b.clone()),
 		};
-		let result = promote(&f.store, f.alice.clone(), thread, other)
-			.await
-			.unwrap();
+		let result = test_root(async |outside| {
+			promote(outside, &f.store, f.alice.clone(), thread, other).await
+		})
+		.await
+		.unwrap();
 		assert!(!result.reused);
 	}
 
@@ -569,7 +571,9 @@ async fn concurrent_promotions_replay_only_the_same_active_episode(
 	.unwrap();
 	let mut pending = tokio::task::JoinSet::new();
 	let (store, actor, retry) = (f.store.clone(), f.alice.clone(), request());
-	pending.spawn(async move { promote(&store, actor, thread, retry).await });
+	pending.spawn(async move {
+		test_root(async |outside| promote(outside, &store, actor, thread, retry).await).await
+	});
 	f.wait_for_blocked_writer(pid).await;
 	tx.commit().await.unwrap();
 	let replay = pending.join_next().await.unwrap().unwrap().unwrap();
@@ -594,18 +598,25 @@ async fn concurrent_promotions_replay_only_the_same_active_episode(
 		},
 	] {
 		assert!(matches!(
-			promote(&f.store, f.alice.clone(), thread, changed).await,
+			test_root(
+				async |outside| promote(outside, &f.store, f.alice.clone(), thread, changed).await
+			)
+			.await,
 			Err(Error::Conflict(_))
 		));
 	}
-	let listed = list_grants(
-		&f.store,
-		f.alice.clone(),
-		ListGrantsQuery {
-			thread_id: Some(thread),
-			..Default::default()
-		},
-	)
+	let listed = test_root(async |outside| {
+		list_grants(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			ListGrantsQuery {
+				thread_id: Some(thread),
+				..Default::default()
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(listed.grants.len(), if existing { 2 } else { 1 });
@@ -623,11 +634,14 @@ async fn concurrent_promotions_replay_only_the_same_active_episode(
 		assert_eq!(versions.len(), 1);
 	}
 	tx.commit().await.unwrap();
-	unshare(&f.store, f.alice.clone(), replay.grant_id)
+	test_root(async |outside| unshare(outside, &f.store, f.alice.clone(), replay.grant_id).await)
 		.await
 		.unwrap();
 	assert!(matches!(
-		promote(&f.store, f.alice.clone(), thread, request()).await,
+		test_root(
+			async |outside| promote(outside, &f.store, f.alice.clone(), thread, request()).await
+		)
+		.await,
 		Err(Error::Conflict(_))
 	));
 }
@@ -966,7 +980,12 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 					fence_epoch: 0,
 					canonical_source_key: None,
 					effective_at: None,
-					metadata: json!({"third_party_restricted": false}).into(),
+					metadata: json!({
+						"third_party_restricted": false,
+						"owner_subject": "alice",
+						"publishable": true
+					})
+					.into(),
 				},
 			)
 			.await
@@ -1481,12 +1500,10 @@ async fn promotion_refuses_personal_memory_source_after_thread_read_revocation(
 	};
 	let (thread, run, _) = f.create_run("alice", alice.credential_id, true).await;
 	let other_scope = TenancyScope::tenant(TENANT).unwrap();
-	let restricted_thread = f
-		.store
-		.create_thread(&other_scope, "other", "Restricted")
-		.await
-		.unwrap()
-		.id;
+	let Actor::Subject(other) = &f.other else {
+		unreachable!()
+	};
+	let (restricted_thread, ..) = f.create_run("other", other.credential_id, true).await;
 
 	// Seed a pre-retirement `memory_edit` Personal source with no `restricted_threads`
 	// field and a delivered Personal document read by `run`.

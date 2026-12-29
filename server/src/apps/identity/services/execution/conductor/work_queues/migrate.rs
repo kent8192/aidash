@@ -1083,8 +1083,9 @@ async fn unscoped_evidence_producers(
 	let db_err = reinhardt::core::exception::Error::from;
 
 	if !unscoped_commands.is_empty() {
-		let mut by_participant: BTreeMap<String, BTreeMap<String, (DateTime<Utc>, Option<i64>)>> =
-			BTreeMap::new();
+		/// When each command last ended, and with which exit code.
+		type LatestExits = BTreeMap<String, (DateTime<Utc>, Option<i64>)>;
+		let mut by_participant: BTreeMap<String, LatestExits> = BTreeMap::new();
 		for (name, (run, _)) in &eligible {
 			if !crate::apps::execution::capabilities::services::sessions::run_area_readable(
 				access, run.id,

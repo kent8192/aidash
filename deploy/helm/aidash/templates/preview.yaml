@@ -24,8 +24,7 @@ spec:
     - { name: preview, port: {{ $p.port | int }}, targetPort: {{ $p.port | int }} }
 
 {{ if not $p.inProcess }}
-{{- $profile := "" -}}
-{{ if .Values.execution.runner.enabled }}{{ $profile = include "aidash.capabilityProfile" . }}{{ end }}
+{{- $profile := include "aidash.capabilityProfile" . -}}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -53,6 +52,9 @@ spec:
         app.kubernetes.io/name: aidash
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: preview
+        {{- if include "aidash.needsMetadataServer" . }}
+        aidash.run/metadata-server: allowed
+        {{- end }}
     spec:
       hostNetwork: false
       serviceAccountName: {{ $name }}-preview-gateway
@@ -85,6 +87,7 @@ spec:
             capabilities: { drop: [ALL] }
           env:
             - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $ "role" "aidash_preview") | quote }} }
+            {{- include "aidash.databaseAuthEnv" (dict "root" $ "role" "aidash_preview") | nindent 12 }}
             - { name: AIDASH_DEPLOYMENT_ID, value: {{ required "deployment.id is required" .Values.deployment.id | quote }} }
             - { name: AIDASH_PREVIEW_DOMAIN, value: {{ $p.domain | quote }} }
             - { name: AIDASH_PREVIEW_LISTEN, value: {{ printf "0.0.0.0:%d" (int $p.port) | quote }} }
@@ -113,9 +116,6 @@ spec:
             {{- include "aidash.materialMounts" $ | nindent 12 }}
             - {{ include "aidash.enrolmentMount" $ | nindent 14 | trim }}
             - { name: tmp, mountPath: /tmp }
-            {{- with .Values.capabilities.storage.existingClaim }}
-            - { name: capabilities, mountPath: {{ include "aidash.capabilityDirectory" $ }} }
-            {{- end }}
             {{ if $profile }}
             - { name: capability-profile, mountPath: /etc/aidash/capability-profile, readOnly: true }
             {{ end }}
@@ -123,9 +123,6 @@ spec:
         {{- include "aidash.materialVolumes" $ | nindent 8 }}
         - {{ include "aidash.enrolmentVolume" $ | nindent 10 | trim }}
         - { name: tmp, emptyDir: { sizeLimit: 64Mi } }
-        {{- with .Values.capabilities.storage.existingClaim }}
-        - { name: capabilities, persistentVolumeClaim: { claimName: {{ . | quote }} } }
-        {{- end }}
         {{ if $profile }}
         - { name: capability-profile, configMap: { name: {{ printf "%s-capability-profile" $name | quote }} } }
         {{ end }}

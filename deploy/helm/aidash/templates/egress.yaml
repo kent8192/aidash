@@ -87,6 +87,7 @@ spec:
             capabilities: { drop: [ALL] }
           env:
             - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $ "role" "aidash_egress") | quote }} }
+            {{- include "aidash.databaseAuthEnv" (dict "root" $ "role" "aidash_egress") | nindent 12 }}
             - { name: AIDASH_DEPLOYMENT_ID, value: {{ $.Values.deployment.id | quote }} }
             - { name: AIDASH_SECRET_ATTACHER_HOST, value: {{ printf "%s-backend" $.Release.Name | quote }} }
             # Script tools reach the App API through the gateway (#1657).

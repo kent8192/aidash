@@ -34,7 +34,7 @@ pub(crate) fn principal(actor: &Actor) -> Principal {
 	}
 }
 pub(crate) struct Scope<'a> {
-	pub tx: &'a mut dyn TransactionExecutor,
+	pub tx: &'a mut crate::database::native::Transaction,
 	pub actor: &'a Actor,
 	pub policy: Option<AccountPolicy>,
 }
@@ -68,7 +68,7 @@ impl DraftAuthority for Scope<'_> {
 	async fn lock_identity(&mut self) -> Result<()> {
 		if let Actor::Subject(identity) = self.actor {
 			identity
-				.lock_native(self.tx, false, self.policy.as_ref())
+				.lock_native(self.tx.checked_actor, self.tx, false, self.policy.as_ref())
 				.await?;
 		}
 		Ok(())
@@ -90,6 +90,26 @@ impl DraftAuthority for Scope<'_> {
 	}
 }
 
+/// An allowed Tenant action whose audit record is still owed to its transaction.
+#[must_use = "record the decision in the transaction of its effect"]
+pub(crate) struct Allowed {
+	evaluation: Evaluation,
+	decision: Decision,
+}
+
+impl Allowed {
+	pub(crate) async fn record(self, tx: &mut dyn TransactionExecutor) -> crate::Result<()> {
+		AuthorizationDecision::append(
+			tx,
+			&self.evaluation.resource.tenant,
+			&self.evaluation,
+			&self.decision,
+		)
+		.await?;
+		Ok(())
+	}
+}
+
 /// The Tenant actions of one Workbench caller (#361). Like
 /// `TenantAdministrator::require`, a denial is kept for `record_denial`: the
 /// transaction it was decided in rolls back, and auditing it in a second
@@ -108,11 +128,8 @@ impl TenantActions {
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		pool: &Pool,
-	) -> crate::Result<()> {
-		if let Actor::Subject(identity) = &self.actor {
-			identity.check_binding(outside, pool).await?;
-		}
-		Ok(())
+	) -> crate::Result<Option<Uuid>> {
+		self.actor.checked_source(outside, pool).await
 	}
 
 	pub(crate) fn new(actor: Actor, node_id: String) -> Self {
@@ -125,16 +142,37 @@ impl TenantActions {
 
 	/// Requires a Tenant action of a Subject of `tenant` on resource `id` in
 	/// `tx`, where its effect is written. A Deployment Administrator holds none (#484).
+	/// This writes the audit record, which ranks last (ADR 0256): an effect that
+	/// locks more rows uses [`Self::decide`] and [`Allowed::record`] around them.
 	pub(crate) async fn require(
 		&self,
 		tx: &mut dyn TransactionExecutor,
+		expected: Option<Uuid>,
 		policy: Option<&AccountPolicy>,
 		tenant: &str,
 		action: &str,
 		id: &str,
 	) -> crate::Result<()> {
+		self.decide(&mut *tx, expected, policy, tenant, action, id)
+			.await?
+			.record(tx)
+			.await
+	}
+
+	/// [`Self::require`] without the audit record of an allowed action.
+	pub(crate) async fn decide(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		expected: Option<Uuid>,
+		policy: Option<&AccountPolicy>,
+		tenant: &str,
+		action: &str,
+		id: &str,
+	) -> crate::Result<Allowed> {
 		let identity = self.actor.in_tenant(tenant)?;
-		let snapshot = identity.lock_native(&mut *tx, false, policy).await?;
+		let snapshot = identity
+			.lock_native(expected, &mut *tx, false, policy)
+			.await?;
 		let evaluation = Evaluation {
 			subject: identity.subject.clone(),
 			action: action.into(),
@@ -149,8 +187,10 @@ impl TenantActions {
 		let mut decision = snapshot.bundle.evaluate(&evaluation);
 		decision.revision = snapshot.revision;
 		if decision.allowed {
-			AuthorizationDecision::append(&mut *tx, tenant, &evaluation, &decision).await?;
-			return Ok(());
+			return Ok(Allowed {
+				evaluation,
+				decision,
+			});
 		}
 		*self.denial.lock().expect("denial lock") = Some((evaluation, decision));
 		Err(crate::Error::ForbiddenBecause(

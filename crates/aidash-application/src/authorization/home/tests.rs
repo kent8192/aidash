@@ -288,11 +288,15 @@ impl HomeRepository for Repository {
 			if !state.replies.is_empty() {
 				state.replies.remove(0)
 			} else if path.ends_with("/admissions") {
-				json!({"id":Uuid::from_u128(5),"source_node":"aidash://home/airy-hawk-2lu4as22","grant_id":Uuid::from_u128(4),"task_id":task().id,"expires_at":grant(false).expires_at})
+				json!({"id":Uuid::from_u128(5),"source_node":"aidash://home/airy-hawk-2lu4as22","grant_id":input["grant_id"],"task_id":task().id,"expires_at":grant(false).expires_at})
 			} else if path.ends_with("/messages") {
 				json!({"id":input["message"]["id"],"run_id":Uuid::from_u128(5),"accepted":true})
 			} else if path.ends_with("/status") {
 				Value::Null
+			} else if path.ends_with("/activate") {
+				let mut value = activation();
+				value["grant_id"] = input["grant_id"].clone();
+				value
 			} else {
 				activation()
 			}
@@ -393,6 +397,10 @@ impl HomeScope for Scope {
 			id: id.to_string(),
 			attributes,
 		}
+	}
+	async fn hold_task(&mut self, _: Uuid) -> Result<()> {
+		self.repository.call("task.hold");
+		Ok(())
 	}
 	async fn task_read(&mut self, _: Uuid) -> Result<Task> {
 		self.repository.call("task.read");
@@ -677,6 +685,7 @@ async fn cancellation_fences_delivered_messages_and_task_revision_after_receiver
 	.unwrap();
 	let calls = repository.calls();
 	let rpc = calls.iter().position(|c| c.ends_with("/control")).unwrap();
+	let hold = calls.iter().rposition(|c| c == "task.hold").unwrap();
 	let revoke = calls.iter().position(|c| c == "revoke").unwrap();
 	let task_lock = calls.iter().position(|c| c == "task.control_lock").unwrap();
 	let close = calls
@@ -684,7 +693,9 @@ async fn cancellation_fences_delivered_messages_and_task_revision_after_receiver
 		.position(|c| c == "close_human_requests")
 		.unwrap();
 	let cancel = calls.iter().position(|c| c == "cancel_task").unwrap();
-	assert!(rpc < revoke && revoke < task_lock && task_lock < close && close < cancel);
+	assert!(
+		rpc < hold && hold < revoke && revoke < task_lock && task_lock < close && close < cancel
+	);
 	let state = repository.state.lock().unwrap();
 	assert_eq!(
 		state.cancelled,

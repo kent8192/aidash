@@ -7,7 +7,7 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::registry::EntityRef;
-use aidash_server::database::test_root;
+use aidash_server::database::{fixture::PoolFixture as _, test_root};
 use aidash_server::{authorization::identity::Actor, federation::Federation, harness::Harness};
 #[allow(unused_imports)]
 use aidash_server_test_support::fixtures as common;
@@ -924,10 +924,13 @@ impl World {
 	/// Decides the approval of `id@1.0.0` on the default Node, as an administrator does.
 	async fn decide(&self, id: &str, enabled: bool, subjects: Option<&[&str]>) {
 		let node = common::default_node(&self.f.store, "acme").await;
-		let revision = aidash_server::authorization::Authorization {
-			pool: self.f.store.pool.clone(),
-		}
-		.catalog("acme", &node.node)
+		let revision = test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.f.store.pool.clone(),
+			}
+			.catalog(outside, "acme", &node.node)
+			.await
+		})
 		.await
 		.unwrap()
 		.into_iter()

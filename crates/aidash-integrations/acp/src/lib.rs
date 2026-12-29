@@ -12,6 +12,7 @@ use std::{
 	time::Duration,
 };
 
+pub use agent_client_protocol::v1::schema::StopReason;
 use agent_client_protocol::{
 	Agent, Client, ErrorCode, Lines, is_connection_terminated, is_incoming_transport_closed,
 	on_receive_notification, on_receive_request,
@@ -28,7 +29,7 @@ use agent_client_protocol::{
 			ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
 			SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelect,
 			SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionNotification,
-			SessionUpdate, SetSessionConfigOptionRequest, StopReason, SubagentCapabilities,
+			SessionUpdate, SetSessionConfigOptionRequest, SubagentCapabilities,
 			TerminalOutputRequest, TextContent, ToolCallId, ToolCallStatus,
 			WaitForTerminalExitRequest,
 		},

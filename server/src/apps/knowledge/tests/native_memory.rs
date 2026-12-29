@@ -160,6 +160,8 @@ async fn memory_run(
 			deployment: store.deployment.clone(),
 			endpoint: "http://127.0.0.1:1".into(),
 			database_url: database.url.clone(),
+			database_auth_mode: aidash_domain::workload::DatabaseAuthMode::Local,
+			expected_database_role: None,
 			nats_url: "nats://127.0.0.1:1".into(),
 			web_dir: "web/dist".into(),
 			lease_seconds: 30,

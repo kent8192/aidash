@@ -315,7 +315,7 @@ async fn item_completion_message_exists(s: &Scenario, item_task: &Task, attempt:
 
 /// Repeatedly claim and expire leases on `target_run_id` until worker recovery
 /// exhausts and `Harness::worker_once` transitions the Run to `RunPhase::Failed`.
-async fn exhaust_run_lease_recovery(s: &Scenario, target_run_id: Uuid) {
+pub(super) async fn exhaust_run_lease_recovery(s: &Scenario, target_run_id: Uuid) {
 	let worker = harness_for(&s.runtime);
 	for _ in 0..40 {
 		let current = aidash_server::database::test_root(async |outside| {
@@ -1736,25 +1736,26 @@ async fn outside_expert_answers_one_ask_and_ends_leaving_open_ask_blocked_withou
 		.is_empty(),
 		"collector must never receive p2"
 	);
-	let guard = state.lock().unwrap();
-	assert_eq!(guard.item_judge_calls.get("p1").copied(), Some(1));
-	assert_eq!(guard.item_judge_calls.get("p3_ok").copied(), Some(1));
-	assert_eq!(
-		guard.item_judge_calls.get("p2").copied().unwrap_or(0),
-		0,
-		"open request bound to terminal expert must never be force-judged"
-	);
-	let p2_prompts = &guard.seen_item_prompts[&("reader".into(), "p2".into())];
-	assert_eq!(
-		p2_prompts.len(),
-		1,
-		"p2 reader must never be woken with a synthesized reply: {p2_prompts:?}"
-	);
-	assert!(
-		!p2_prompts[0].contains("Finished reviewing p1.")
-			&& !p2_prompts[0].contains("Expert reply for p1.")
-	);
-	drop(guard);
+	{
+		let guard = state.lock().unwrap();
+		assert_eq!(guard.item_judge_calls.get("p1").copied(), Some(1));
+		assert_eq!(guard.item_judge_calls.get("p3_ok").copied(), Some(1));
+		assert_eq!(
+			guard.item_judge_calls.get("p2").copied().unwrap_or(0),
+			0,
+			"open request bound to terminal expert must never be force-judged"
+		);
+		let p2_prompts = &guard.seen_item_prompts[&("reader".into(), "p2".into())];
+		assert_eq!(
+			p2_prompts.len(),
+			1,
+			"p2 reader must never be woken with a synthesized reply: {p2_prompts:?}"
+		);
+		assert!(
+			!p2_prompts[0].contains("Finished reviewing p1.")
+				&& !p2_prompts[0].contains("Expert reply for p1.")
+		);
+	}
 	assert_no_redelivery_refusal(&scenario, &["p1", "p2"]).await;
 }
 
@@ -1946,18 +1947,19 @@ async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_resta
 		1,
 		"p3_ok must deliver exactly once across restart"
 	);
-	let guard = state.lock().unwrap();
-	assert_eq!(guard.item_judge_calls.get("p1").copied().unwrap_or(0), 0);
-	assert_eq!(guard.item_judge_calls.get("p2").copied().unwrap_or(0), 0);
-	assert_eq!(guard.item_judge_calls.get("p3_ok").copied(), Some(1));
-	for item_id in ["p1", "p2"] {
-		assert_eq!(
-			guard.seen_item_prompts[&("reader".into(), item_id.into())].len(),
-			1,
-			"{item_id} must never receive a synthesized reply"
-		);
+	{
+		let guard = state.lock().unwrap();
+		assert_eq!(guard.item_judge_calls.get("p1").copied().unwrap_or(0), 0);
+		assert_eq!(guard.item_judge_calls.get("p2").copied().unwrap_or(0), 0);
+		assert_eq!(guard.item_judge_calls.get("p3_ok").copied(), Some(1));
+		for item_id in ["p1", "p2"] {
+			assert_eq!(
+				guard.seen_item_prompts[&("reader".into(), item_id.into())].len(),
+				1,
+				"{item_id} must never receive a synthesized reply"
+			);
+		}
 	}
-	drop(guard);
 	assert_no_redelivery_refusal(&scenario, &["p1", "p2"]).await;
 }
 

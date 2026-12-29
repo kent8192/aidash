@@ -2106,6 +2106,17 @@ async fn visible_thread_attachment_is_replayed_at_its_tool_result(
 /// Run one scripted tool call and return what the Run recorded for it. The
 /// invocation key is `run:epoch:cursor`, so `epoch` names the call.
 async fn run_tool(f: &Federation, run: Uuid, epoch: u64, name: &str, arguments: Value) -> Value {
+	common::tool_receipt(&stored_result(f, run, epoch, name, arguments).await)
+}
+
+/// The same call with its result as the Run keeps it, which has the code of a refusal.
+async fn stored_result(
+	f: &Federation,
+	run: Uuid,
+	epoch: u64,
+	name: &str,
+	arguments: Value,
+) -> Value {
 	let call = format!("call-{epoch}");
 	let response = json!({"text":"","tool_calls":[{"id":call,"name":name,"arguments":arguments}],"input_tokens":0,"output_tokens":0});
 	// Thread messages reach the Root Task's Run as inputs (#1251); a response
@@ -2155,7 +2166,7 @@ async fn run_tool(f: &Federation, run: Uuid, epoch: u64, name: &str, arguments: 
 			.iter()
 			.rev()
 			.find(|entry| entry["event"]["call"]["id"] == call)
-			.map(|entry| common::tool_receipt(&entry["event"]["result"]))
+			.map(|entry| entry["event"]["result"].clone())
 		{
 			return result;
 		}
@@ -2170,6 +2181,74 @@ async fn run_tool(f: &Federation, run: Uuid, epoch: u64, name: &str, arguments: 
 		saved.phase(),
 		saved.causes
 	)
+}
+
+/// The model takes no JSON file as input. The refusal names the copy tool, which makes the
+/// file readable in the Scratch Space (#2738).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_file_the_model_cannot_take_is_refused_with_the_copy_tool_as_a_way_forward(
+	#[future(awt)] fixture: common::ApplicationFixture,
+	#[from(selected_thread_requests)] _requests: SelectedThreadRequests,
+	#[from(selected_thread_router)]
+	#[with(_requests.clone())]
+	_router: Arc<Router>,
+	#[future(awt)]
+	#[from(upstream)]
+	#[with(_router.clone())]
+	server: TestServerGuard,
+) {
+	// Arrange
+	let (mut f, url, schema) = fixture.runtime.parts();
+	let _pod = file_pod(&mut f).await;
+	let app = common::application(f.clone()).await;
+	let token = register_image_agents(&f, &app, &server.url).await;
+	let space = named_space(&app, &token).await;
+	let run = media_run(
+		&f,
+		&app,
+		&token,
+		"Thread file",
+		"Read the items",
+		"1.0.1",
+		Some(space),
+	)
+	.await;
+	let thread = run.thread_id.to_string();
+	let file = upload(
+		&app,
+		&token,
+		&thread,
+		"items.json",
+		"application/json",
+		b"[]",
+	)
+	.await;
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&format!("/api/threads/{thread}/channel-messages"),
+		json!({"content":"The items", "idempotency_key":Uuid::new_v4(), "attachment_ids":[file["id"]]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+
+	// Act
+	let refused = stored_result(
+		&f,
+		run.id,
+		1,
+		"thread_read",
+		json!({"kind":"attachment","id":file["id"],"representation":"model_input"}),
+	)
+	.await;
+
+	// Assert
+	let error = &refused["error"];
+	assert_eq!(error["code"], "attachment_not_model_input", "{refused}");
+	assert_eq!(error["available"], json!(["attachment_copy"]), "{refused}");
+	drop(server);
+	cleanup(f, &url, &schema).await;
 }
 
 async fn message_history(app: &common::TestApplication, token: &str, thread: &str) -> Vec<Value> {
@@ -2575,7 +2654,7 @@ async fn live_openrouter_thread_attachment(
 		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
 		"research",
 		"1.0.1",
-	)] = json!({"kind":"agent"});
+	)] = json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 	let (status, body) = common::post(
 		&app,
 		&common::administrator_token(&f.store.pool).await,

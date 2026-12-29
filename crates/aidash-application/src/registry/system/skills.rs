@@ -108,6 +108,10 @@ const CONFIGURING_APPS_AND_SCRIPTS_DIGESTS: &[(&str, &str)] = &[
 		"1.3.0",
 		"ae9b4cf7cae8450bfa3b659b0991ea6638d649483137f68c2b717b9834e84c32",
 	),
+	(
+		"1.4.0",
+		"4ec3624f1ce5974a9f313edbb1d67742df6c5d6fa43eeaaa88f77c41cfea5afb",
+	),
 ];
 
 pub fn configuring_apps_and_scripts() -> Result<Entry> {
@@ -218,7 +222,9 @@ mod tests {
 	/// name must be one it is really given.
 	#[test]
 	fn the_configurator_has_every_tool_its_skill_and_guide_name() {
-		use aidash_domain::registry::bindings::{DEFAULT_TOOLS, REQUIRED_TOOLS};
+		use aidash_domain::registry::bindings::{
+			DEFAULT_TOOLS, EXPOSURE_TOOLS, REQUIRED_TOOLS, SKILL_TOOLS,
+		};
 		use aidash_domain::tool::configurator::SANDBOX;
 		use std::collections::BTreeSet;
 
@@ -228,6 +234,7 @@ mod tests {
 		let given: BTreeSet<&str> = REQUIRED_TOOLS
 			.iter()
 			.chain(DEFAULT_TOOLS)
+			.chain(EXPOSURE_TOOLS)
 			.copied()
 			.chain(
 				bound
@@ -236,8 +243,11 @@ mod tests {
 					.filter_map(|binding| binding["alias"].as_str()),
 			)
 			.collect();
+		// Retired names count as known, so a text that still names one fails here.
 		let known: BTreeSet<&str> = super::super::operations()
 			.chain(SANDBOX.iter().copied())
+			.chain(SKILL_TOOLS.iter().copied())
+			.chain(["capability_unload"])
 			.collect();
 
 		let entry = configuring_apps_and_scripts().unwrap();

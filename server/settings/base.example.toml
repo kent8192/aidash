@@ -251,6 +251,15 @@ enabled = false
 # ca_file = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 # token_file = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 
+# Database authentication mode (ADR 0277):
+# - "workload_certificate" (default): mTLS client certificates signed by issuer_file
+# - "cloud_sql_iam": passwordless Cloud SQL IAM database authentication
+# - "local": standard local PostgreSQL 17 socket or password connections
+# [workload]
+# database_auth_mode = "workload_certificate"
+# expected_database_role = "aidash_server"
+# issuer_file = "/run/aidash/issuer.json"
+
 # The Self-hosted sample uses the PostgreSQL Secret Store. Supply independent
 # keys to the server and workers before starting them. Remove these two
 # provider_credentials tables to run without a Store.

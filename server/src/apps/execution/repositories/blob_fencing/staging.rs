@@ -972,8 +972,10 @@ pub(crate) async fn promote(
 	Ok(promoted)
 }
 
-async fn expire(tx: &mut Transaction, tenant: &str, ids: Vec<Uuid>) -> Result<()> {
-	native::query(
+/// End the lease of each reservation so that the reaper releases it. Returns
+/// how many of them still existed.
+pub(crate) async fn expire(tx: &mut Transaction, tenant: &str, ids: Vec<Uuid>) -> Result<u64> {
+	let expired = native::query(
 		&Query::update()
 			.table(Alias::new("core_blob_uploads"))
 			.value_expr(Alias::new("lease_until"), now())
@@ -983,7 +985,7 @@ async fn expire(tx: &mut Transaction, tenant: &str, ids: Vec<Uuid>) -> Result<()
 	)
 	.execute(&mut **tx)
 	.await?;
-	Ok(())
+	Ok(expired.rows_affected())
 }
 
 /// Give up every reservation of the batch by expiring it. The expiry reaper

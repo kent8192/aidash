@@ -60,13 +60,13 @@ Participants use the ordinary team operations. `ask` waits for an answer. `work_
 
 Each Ask has its own return address. When an expert holds multiple requests, the expert must identify the request being answered. Never apply one implicit reply to all of them. This narrows the general return rule in ADR 0175 for requests involving Work Queue Items. For example, an answer about page 2 can arrive first without waking the Reader of page 1.
 
-Apply [Host Return](https://github.com/kent8192/aidash/issues/1524) inside the item when a Participant finishes successfully with a nonempty final answer but still holds work after the usual reminders. Return an unambiguous answer to its asker or use the sole eligible handoff route. Record that the host made the handoff. If the host would have to choose a recipient or route, fail the item. Never invent a submission or bypass a required review.
+Apply [Host Return](https://github.com/kent8192/aidash/issues/1524) inside the item when a Participant finishes successfully with a nonempty final answer but still holds work after the usual reminders. Return an unambiguous answer to its asker or use the sole eligible handoff route. Record that the host made the handoff. If the host would have to choose a recipient or route, fail the item. Never invent a submission or bypass a required review. A Participant that has already handed over all its work keeps the returned result as its output, and a final answer that adds to it is recorded with it, so the judge reads both (#2773).
 
 ## Files and conflicts
 
 During work, Participants on the same Node exchange selected files as [Thread Attachments](0191-exchange-files-in-threads-and-retain-copies-in-node-drive.md). The recipient can import the exact bytes into its own Task Layer. Node Drive retains a copy under the existing access and publication rules. The Reviewer has no direct write access to the Reader's layer.
 
-Completed Participant Tasks Fold into the Item Task. Apply the ordinary Fold rules to concurrent changes to the same path. If they cannot merge, preserve both versions, record `fold_conflict` on the item and let siblings continue.
+When the item meets its Goal, the host completes every Participant Task that is still held, including one whose Run has not begun, because that Task may hold the files of the seat's former one. It abandons a Participant Task that nobody has taken. Completed Participant Tasks Fold into the Item Task. Apply the ordinary Fold rules to concurrent changes to the same path. If they cannot merge, preserve both versions, record `fold_conflict` on the item and let siblings continue.
 
 ## Results and waves
 

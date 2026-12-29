@@ -190,7 +190,7 @@ impl Fixture {
 			crate::database::lock_order::LockResource::AdvisoryAuthorizationDecision,
 			crate::database::lock_order::LockKey::Text(tenant.to_owned()),
 			vec![
-				Expr::value(71003202_i32).cast_as("int4").into(),
+				Expr::value(71003202_i32).cast_as("int4"),
 				reinhardt::query::SimpleExpr::FunctionCall(
 					reinhardt::query::IntoIden::into_iden("hashtext"),
 					vec![Expr::value(tenant).into()],
@@ -588,7 +588,7 @@ async fn closing_extraction_statement_count_is_independent_of_registry_pins(
 			let entry = json!({
 				"id":id, "version":"1.0.0", "kind":"agent",
 				"name":{"en":"Fixture"}, "description":{"en":"Fixture"},
-				"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[]}
+				"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[],"exposure":{"version":"deferred@1"}}
 			});
 			sqlx::query(
 				"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme',$1,'1.0.0','agent',$2)",
@@ -1147,7 +1147,7 @@ async fn running_targets(fixture: &Fixture) -> (Uuid, Uuid) {
 async fn preview_targets_use_one_read_and_keep_legacy_previews_last(
 	#[future] database: DatabaseFixture,
 ) {
-	use crate::apps::execution::capabilities::models::CoreLivePreviews;
+	use crate::apps::execution::capabilities::models::{CoreLivePreviews, LivePreviewState};
 	use reinhardt::db::orm::Model;
 
 	let fixture = fixture(database.await, 1).await;
@@ -1157,17 +1157,27 @@ async fn preview_targets_use_one_read_and_keep_legacy_previews_last(
 	let now = chrono::Utc::now();
 	let mut tx = fixture._database.begin_fixture().await;
 	for (id, run, state, reason) in [
-		(stale, stale_run, "stale", None),
-		(Uuid::new_v4(), fixture.run, "stopped", Some("replaced")),
-		(running, fixture.run, "running", None),
-		(Uuid::new_v4(), starting_run, "starting", None),
+		(stale, stale_run, LivePreviewState::Stale, None),
+		(
+			Uuid::new_v4(),
+			fixture.run,
+			LivePreviewState::Stopped,
+			Some("replaced"),
+		),
+		(running, fixture.run, LivePreviewState::Running, None),
+		(
+			Uuid::new_v4(),
+			starting_run,
+			LivePreviewState::Starting,
+			None,
+		),
 	] {
 		let row = CoreLivePreviews::build()
 			.id(id)
 			.tenant("acme".to_owned())
 			.run(run)
 			.port(3000)
-			.state(state.to_owned())
+			.state(state)
 			.stop_reason(reason.map(str::to_owned))
 			.idle_seconds(900)
 			.absolute_seconds(7200)
@@ -1186,7 +1196,8 @@ async fn preview_targets_use_one_read_and_keep_legacy_previews_last(
 	}
 	tx.commit().await.unwrap();
 	let repository = fixture.read_repository();
-	let (targets, statements) = recorded(repository.targets()).await;
+	let (targets, statements) =
+		recorded(test_root(async |outside| repository.targets(outside).await)).await;
 	assert_eq!(
 		targets.unwrap(),
 		[Target::LivePreview(running), Target::LivePreview(stale)]
@@ -2424,11 +2435,18 @@ struct SuspensionAuthority {
 
 #[async_trait::async_trait]
 impl aidash_application::ports::accounts::Authority for SuspensionAuthority {
-	async fn validate_interactive(&self, _: Uuid, _: Uuid) -> aidash_application::Result<()> {
-		panic!("a Task execution uses its original credential")
+	async fn validate_interactive(
+		&self,
+		source: Uuid,
+		session: Uuid,
+	) -> aidash_application::Result<()> {
+		crate::database::provider_io::require_no_transaction("mapped browser session");
+		assert_eq!(session, Uuid::from_u128(2215));
+		self.validate_origin(source).await
 	}
 
 	async fn validate_origin(&self, source: Uuid) -> aidash_application::Result<()> {
+		crate::database::provider_io::require_no_transaction("durable authority");
 		assert_eq!(source, self.source);
 		if self.suspended {
 			return Err(aidash_application::Error::AccountSuspended { epoch: 1 });
@@ -2553,9 +2571,19 @@ async fn sign_in_refreshes_identity_and_starts_session_during_run_authority_leas
 async fn sign_in_under_lease(mut fixture: Fixture) {
 	use crate::apps::identity::models::{DashboardIdentity, DashboardSession};
 	use aidash_domain::identity::dashboard::SignIn;
+	use tracing::{Instrument as _, instrument::WithSubscriber as _};
 
 	let identity = bind_common_account(&mut fixture, false).await;
-	let mut access = fixture.access().await;
+	// A step of the Run holds its lease on a task of its own, so this one is free
+	// to sign in. The trace still reports the lease's lock.
+	let (store, reader) = (fixture.store.clone(), fixture.identity.clone());
+	let mut access = tokio::spawn(
+		async move { Access::begin(&store, &reader).await.unwrap() }
+			.in_current_span()
+			.with_current_subscriber(),
+	)
+	.await
+	.unwrap();
 	let run: Uuid = crate::database::native::query_scalar(
 		&Query::select()
 			.column(Alias::new("id"))
@@ -2652,8 +2680,11 @@ async fn sign_in_under_lease(mut fixture: Fixture) {
 /// sign-out between two of them refuses the next one. A durable job outlives
 /// the sign-in that started it.
 #[rstest]
+#[case::local(false)]
+#[case::common(true)]
 #[tokio::test]
 async fn a_sign_out_between_the_phases_of_a_request_refuses_the_next_phase(
+	#[case] common: bool,
 	#[future] database: DatabaseFixture,
 ) {
 	use crate::apps::identity::models::{DashboardIdentity, DashboardSession};
@@ -2661,7 +2692,11 @@ async fn a_sign_out_between_the_phases_of_a_request_refuses_the_next_phase(
 	use crate::semantic::native_memory::SavedLease;
 
 	// Arrange
-	let fixture = fixture(database.await, 1).await;
+	let mut fixture = fixture(database.await, 1).await;
+	let remote = common.then_some(Uuid::from_u128(2215));
+	if common {
+		bind_common_account(&mut fixture, false).await;
+	}
 	let now = chrono::Utc::now();
 	let pool = &fixture.store.pool;
 	let registered = test_root(async |outside| {
@@ -2686,7 +2721,7 @@ async fn a_sign_out_between_the_phases_of_a_request_refuses_the_next_phase(
 			pool,
 			registered.id,
 			(vec![1; 32], vec![2; 32]),
-			None,
+			remote.map(|id| id.to_string()),
 			now,
 			3_600,
 			None,
@@ -2705,8 +2740,8 @@ async fn a_sign_out_between_the_phases_of_a_request_refuses_the_next_phase(
 	identity.http_session = Some(crate::authorization::identity::HttpSession {
 		id: session,
 		recheck: aidash_application::ports::accounts::Recheck::Online,
-		provider_session: None,
-		common_authority: None,
+		provider_session: remote,
+		common_authority: pool.dashboard_policy().and_then(|policy| policy.authority),
 		identity_id: registered.id,
 		idle_seconds: 1_800,
 		access_expires_at: None,
@@ -2815,7 +2850,7 @@ async fn memory_maintenance_skips_a_completed_run_whose_identity_was_disabled(
 		(
 			"fixture",
 			"agent",
-			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[]}),
+			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[],"exposure":{"version":"deferred@1"}}),
 		),
 	] {
 		sqlx::query(
@@ -2970,6 +3005,8 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 		deployment: fixture.store.deployment.clone(),
 		endpoint: String::new(),
 		database_url: fixture._database.url.clone(),
+		database_auth_mode: aidash_domain::workload::DatabaseAuthMode::Local,
+		expected_database_role: None,
 		nats_url: String::new(),
 
 		web_dir: String::new(),
@@ -3121,7 +3158,7 @@ async fn a_sweep_pass_that_only_repeats_adds_no_rows_for_a_running_command(
 	let entry: crate::registry::Entry = serde_json::from_value(json!({
 		"id":"fixture", "version":"1.0.0", "kind":"agent",
 		"name":{"en":"Fixture"}, "description":{"en":"Fixture"},
-		"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[]}
+		"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[],"exposure":{"version":"deferred@1"}}
 	})).unwrap();
 	sqlx::query(
 		"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme',$1,$2,'agent',$3)",
@@ -6213,9 +6250,14 @@ async fn a_blocked_audit_prevents_the_effect_and_retries_the_frozen_delta(
 		assert_eq!(saved.len(), 1);
 		assert_eq!(saved[0]["counts"]["total_reuses"], 0);
 		assert_eq!(fixture.rows("action = 'node.use'").await, 0);
+		// Without its evidence, the owner of the walk cannot go on.
 		let tool = access.resource("tool", "search", json!({}));
+		assert!(access.require(&tool, "tool.invoke").await.is_err());
+		assert!(access.finish(Ok(())).await.is_err());
+		// The step keeps the delta, and its next owner writes it first.
+		let mut access = fixture.worker_access().await;
 		access.require(&tool, "tool.invoke").await?;
-		assert_eq!(fixture.rows("action = 'node.use' AND coalesced").await, 1);
+		assert_eq!(fixture.rows("action = 'node.use'").await, 0);
 		let checkpoint = fixture.counted(0).await;
 		assert_eq!(checkpoint.len(), 2);
 		assert_eq!(checkpoint[1]["counts"]["total_reuses"], 1);
@@ -6554,7 +6596,8 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 		.execute(f.driver())
 		.await
 		.unwrap();
-	let binding = json!({"binding_snapshot": {
+	let mut context = serde_json::to_value(aidash_domain::context::Context::default()).unwrap();
+	context["binding_snapshot"] = json!({
 		"schema_version": 1,
 		"agent": {
 			"registry_deployment": DEPLOYMENT,
@@ -6565,7 +6608,7 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 		"bindings": [],
 		"definitions": [],
 		"agent_plugins": []
-	}});
+	});
 	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	crate::database::lock_order::execute_update_for_mode(
 		tx.as_mut(),
@@ -6575,7 +6618,7 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 		true,
 		|update| {
 			update
-				.value(Alias::new("context"), binding)
+				.value(Alias::new("context"), context)
 				.and_where(Expr::col("id").eq(Expr::value(f.run)));
 		},
 	)

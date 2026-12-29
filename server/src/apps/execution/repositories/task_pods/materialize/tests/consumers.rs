@@ -21,10 +21,11 @@ use super::inheritance::{
 };
 use super::*;
 use crate::apps::{execution::models::task_pods::TaskLayer, workspaces::models::Message};
-use crate::database::test_root;
+use crate::database::{native::Transaction, test_root};
 use aidash_application::{scratch::space_base::SpaceBaseRepository as _, tenancy::TenancyScope};
 use aidash_domain::agent_result::{Notify, PodNotice};
 use aidash_domain::{
+	Task,
 	deliverable::Completion,
 	scratch::{
 		fold::FoldResult,
@@ -35,11 +36,11 @@ use aidash_domain::{
 use serde_json::json;
 
 /// The directory of the Rig's Thread, which a Fold publishes.
-fn home(rig: &Rig) -> String {
+pub(super) fn home(rig: &Rig) -> String {
 	format!("threads/{}", rig.thread)
 }
 
-fn files<const N: usize>(entries: [(String, &[u8]); N]) -> Files {
+pub(super) fn files<const N: usize>(entries: [(String, &[u8]); N]) -> Files {
 	entries
 		.into_iter()
 		.map(|(path, bytes)| (path, sha(bytes)))
@@ -48,7 +49,7 @@ fn files<const N: usize>(entries: [(String, &[u8]); N]) -> Files {
 
 /// What the Space holds before the Task writes: a file it keeps, one it
 /// deletes and one under a directory it replaces.
-fn seeded(rig: &Rig) -> Files {
+pub(super) fn seeded(rig: &Rig) -> Files {
 	let dir = home(rig);
 	files([
 		(format!("{dir}/kept.txt"), b"kept"),
@@ -58,12 +59,12 @@ fn seeded(rig: &Rig) -> Files {
 }
 
 /// Make `files`, whose contents are `contents`, the Rig's current Space Base.
-async fn advance(rig: &Rig, files: Files, contents: &[&[u8]]) -> SpaceBaseVersion {
+pub(super) async fn advance(rig: &Rig, files: Files, contents: &[&[u8]]) -> SpaceBaseVersion {
 	fixtures::store_blobs(&rig.store, "acme", contents.iter().map(|c| c.to_vec())).await;
 	fixtures::store_version(&rig.store, "acme", rig.space, files, true).await
 }
 
-async fn seed(rig: &Rig) -> SpaceBaseVersion {
+pub(super) async fn seed(rig: &Rig) -> SpaceBaseVersion {
 	advance(rig, seeded(rig), &[b"kept", b"gone", b"old"]).await
 }
 
@@ -71,7 +72,7 @@ async fn seed(rig: &Rig) -> SpaceBaseVersion {
 /// change time, a hardlink to it, a directory, an opaque directory with a new
 /// file, a whiteout, a symlink and a FIFO, a file outside the Fold Scope, and
 /// a changed and a deleted system file.
-fn every_kind(rig: &Rig) -> Vec<u8> {
+pub(super) fn every_kind(rig: &Rig) -> Vec<u8> {
 	let dir = format!("work/{}", home(rig));
 	let mut out = Vec::new();
 	pax(&mut out, &[("AIDASH.ctime_ns", &CTIME_NS.to_string())]);
@@ -95,7 +96,7 @@ fn every_kind(rig: &Rig) -> Vec<u8> {
 const EVERY_KIND_BYTES: i64 = 5 + 3 + 7 + 4;
 
 /// The eligible files [`every_kind`] leaves over [`seeded`].
-fn eligible(rig: &Rig) -> Files {
+pub(super) fn eligible(rig: &Rig) -> Files {
 	let dir = home(rig);
 	files([
 		(format!("{dir}/kept.txt"), b"kept"),
@@ -106,29 +107,13 @@ fn eligible(rig: &Rig) -> Files {
 }
 
 /// Every file [`every_kind`] leaves over [`seeded`].
-fn visible(rig: &Rig) -> Files {
+pub(super) fn visible(rig: &Rig) -> Files {
 	let mut files = eligible(rig);
 	files.insert("outside.txt".into(), sha(b"outside"));
 	files
 }
 
-async fn files_of(rig: &Rig, id: Uuid) -> Files {
-	let version = versions(rig)
-		.await
-		.into_iter()
-		.find(|version| version.id == id)
-		.expect("the version is stored");
-	fold::load_base(
-		&rig.store,
-		"acme",
-		&version.digest,
-		version.manifest_bytes as u64,
-	)
-	.await
-	.unwrap()
-}
-
-async fn current_files(rig: &Rig) -> Files {
+pub(super) async fn current_files(rig: &Rig) -> Files {
 	let current =
 		test_root(async |outside| bases::ensure(outside, &rig.store, "acme", rig.space).await)
 			.await
@@ -147,7 +132,7 @@ async fn reservations(rig: &Rig) -> i64 {
 
 /// Neither read `archive` nor reached the blob store under a transaction, and
 /// left no reservation behind.
-async fn assert_clean(rig: &Rig, blobs: &Counting, archive: &[u8]) {
+pub(super) async fn assert_clean(rig: &Rig, blobs: &Counting, archive: &[u8]) {
 	assert_eq!(
 		blobs.under_transaction(),
 		0,
@@ -190,28 +175,36 @@ async fn complete(store: &Store, rig: &Rig, task: Uuid) -> (Uuid, String) {
 	finish_task(store.clone(), rig.scope.clone(), task).await
 }
 
-/// Complete `task` and leave its Fold to the Fold workers.
-async fn complete_unfolded(rig: &Rig, task: Uuid) {
-	let key = format!("complete-{task}");
+/// Complete `task` and leave its Fold to the Fold workers. Returns the
+/// Completion Message, whose id names the copy the Fold reads.
+pub(super) async fn complete_unfolded(rig: &Rig, task: Uuid) -> Uuid {
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let completion = complete_in(rig, &mut tx, task).await;
+	tx.commit().await.unwrap();
+	completion.message_id
+}
+
+async fn complete_in(rig: &Rig, tx: &mut Transaction, task: Uuid) -> Completion {
+	let key = format!("complete-{task}");
+	let completion = Completion::new(task, &key, "done".into(), None);
 	rig.store
 		.complete_in(
-			&mut tx,
+			tx,
 			task,
 			"alice",
 			&key,
-			&Completion::new(task, &key, "done".into(), None),
+			&completion,
 			Default::default(),
 			None,
 			&[],
 		)
 		.await
 		.unwrap();
-	tx.commit().await.unwrap();
+	completion
 }
 
 /// What the Completion Message `id` of `task` says its Fold came to.
-async fn folded(rig: &Rig, task: Uuid, id: Uuid) -> Option<FoldResult> {
+pub(super) async fn folded(rig: &Rig, task: Uuid, id: Uuid) -> Option<FoldResult> {
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	let message = Message::objects()
 		.filter(Message::field_id().eq(id))
@@ -245,14 +238,25 @@ async fn message(rig: &Rig, id: Uuid) -> String {
 
 /// A completed child of `parent` whose result adds `path` to the current
 /// Space Base, still to be folded into its parent. No sandbox ran for it.
-async fn finished_child(rig: &Rig, parent: Uuid, path: &str, bytes: &[u8]) -> TaskLayer {
-	let child = rig.child(parent).await;
+pub(super) async fn finished_child(rig: &Rig, parent: Uuid, path: &str, bytes: &[u8]) -> TaskLayer {
 	let lower =
 		test_root(async |outside| bases::ensure(outside, &rig.store, "acme", rig.space).await)
 			.await
 			.unwrap();
 	let mut result = files_of(rig, lower.id).await;
 	result.insert(path.to_owned(), store_archive(rig, bytes).await);
+	child_result(rig, parent, &lower, result).await
+}
+
+/// A completed child of `parent` that started from `lower` and leaves
+/// `result`, still to be folded into its parent. No sandbox ran for it.
+pub(super) async fn child_result(
+	rig: &Rig,
+	parent: Uuid,
+	lower: &SpaceBaseVersion,
+	result: Files,
+) -> TaskLayer {
+	let child = rig.child(parent).await;
 	let result = fixtures::store_version(&rig.store, "acme", rig.space, result, false).await;
 	let mut layer = new_layer(
 		Uuid::new_v4(),
@@ -263,7 +267,7 @@ async fn finished_child(rig: &Rig, parent: Uuid, path: &str, bytes: &[u8]) -> Ta
 			id: lower.id,
 			seq: None,
 		},
-		&lower,
+		lower,
 		None,
 		0,
 	);
@@ -280,7 +284,7 @@ async fn finished_child(rig: &Rig, parent: Uuid, path: &str, bytes: &[u8]) -> Ta
 }
 
 /// A Stowed Layer over [`seeded`] whose Stow copy is `bytes`.
-async fn stowed(rig: &Rig, bytes: &[u8], provenance: bool) -> (Uuid, Uuid, Uuid) {
+pub(super) async fn stowed(rig: &Rig, bytes: &[u8], provenance: bool) -> (Uuid, Uuid, Uuid) {
 	seed(rig).await;
 	let (task, layer, placed) = placed_layer(rig).await;
 	let id = stow(rig, layer, &placed, bytes, provenance).await;
@@ -288,14 +292,14 @@ async fn stowed(rig: &Rig, bytes: &[u8], provenance: bool) -> (Uuid, Uuid, Uuid)
 }
 
 /// [`stowed`] with the copy's tree ready.
-async fn stowed_ready(rig: &Rig, bytes: &[u8]) -> (Uuid, Uuid, read::ReadyTree) {
+pub(super) async fn stowed_ready(rig: &Rig, bytes: &[u8]) -> (Uuid, Uuid, read::ReadyTree) {
 	let (task, layer, id) = stowed(rig, bytes, true).await;
 	request(rig, layer, id).await;
 	drain(rig).await;
 	(task, layer, ready(rig, id).await)
 }
 
-async fn start_stint(store: &Store, task: Uuid) -> Vec<PodNotice> {
+pub(super) async fn start_stint(store: &Store, task: Uuid) -> Vec<PodNotice> {
 	test_root(async |outside| stint::start_task(outside, store, task, "acme", Uuid::new_v4()).await)
 		.await
 		.unwrap()
@@ -319,7 +323,11 @@ async fn system_changes(
 
 /// The files a read of the Stowed `task` lists, and what the read says it
 /// read.
-async fn stowed_read(store: &Store, rig: &Rig, task: Uuid) -> (Files, serde_json::Value) {
+pub(super) async fn stowed_read(
+	store: &Store,
+	rig: &Rig,
+	task: Uuid,
+) -> (Files, serde_json::Value) {
 	let layer = layer_row(rig, task).await.unwrap();
 	let (listed, read) = read_saved(store, &layer, &listing()).await;
 	let mut files = Files::new();
@@ -355,13 +363,7 @@ async fn a_child_and_a_retry_inherit_every_kind_of_member(#[future] database: Da
 		assert!(place(&store, &rig, task, &settings).await.unwrap().is_ok());
 		let row = layer_row(&rig, task).await.unwrap();
 		assert_eq!(files_of(&rig, row.base_version_id).await, visible(&rig));
-		let inherited = files_of(&rig, row.inherited_version_id.unwrap()).await;
-		let layout: BTreeMap<String, serde_json::Value> = serde_json::from_slice(
-			&fold::blob(&rig.store, "acme", inherited["layout.json"], 1 << 20)
-				.await
-				.unwrap(),
-		)
-		.unwrap();
+		let layout = layout_of(&rig, row.inherited_version_id.unwrap()).await;
 		let dir = format!("work/{}", home(&rig));
 		for (path, kind) in [
 			(format!("{dir}/a.txt"), "file"),
@@ -462,9 +464,8 @@ async fn a_fold_publishes_every_eligible_kind_of_member(
 	let db = database.await;
 	let rig = Rig::new(&db, None).await;
 	let dir = home(&rig);
-	seed(&rig).await;
 	let bytes = every_kind(&rig);
-	let (task, _, _) = ready_parent(&rig, &bytes).await;
+	let (task, _, _) = stowed_ready(&rig, &bytes).await;
 	let mut expected = eligible(&rig);
 	match child_in_scope {
 		Some(true) => {
@@ -651,6 +652,21 @@ async fn inspection_a_stowed_read_and_restore_sizing_agree_on_every_kind_of_memb
 	assert_clean(&rig, &blobs, &bytes).await;
 }
 
+/// The Rig's store with the profile of a Runner that never answers.
+pub(super) fn with_runner(rig: &Rig) -> Store {
+	let mut store = rig.store.clone();
+	Arc::make_mut(&mut store.capabilities.0).runner = Some(
+		serde_json::from_value(json!({
+			"image": rig.settings.image,
+			"endpoint": "https://runner.invalid",
+			"namespace": "sandbox",
+			"runtime_class": "gvisor",
+		}))
+		.unwrap(),
+	);
+	store
+}
+
 /// A Stowed Layer comes back on a volume sized for what its ready tree
 /// restores and the patch waiting to be installed, not for its archive. An
 /// archive above the ceiling asks for that tree and waits instead of being
@@ -677,16 +693,7 @@ async fn a_stowed_layer_is_placed_for_what_its_tree_and_patch_restore(
 	.execute(pool)
 	.await
 	.unwrap();
-	let mut store = rig.store.clone();
-	Arc::make_mut(&mut store.capabilities.0).runner = Some(
-		serde_json::from_value(json!({
-			"image": rig.settings.image,
-			"endpoint": "https://restore-sizing.invalid",
-			"namespace": "sandbox",
-			"runtime_class": "gvisor",
-		}))
-		.unwrap(),
-	);
+	let store = with_runner(&rig);
 	cluster::observe(
 		&store,
 		std::time::Instant::now(),
@@ -724,10 +731,10 @@ async fn a_stowed_layer_is_placed_for_what_its_tree_and_patch_restore(
 	assert_eq!(placed.capacity.storage_bytes, 9 << 30);
 }
 
-/// A patch no mount installed yet lies under an upper that wrote nothing
-/// under `work/`: a Stowed read shows it, a rebase carries it to the next
-/// mount, inspection has nothing to say about it, and a Fold, which publishes
-/// what the Task itself wrote, leaves it out.
+/// A patch no mount installed yet lies over the copy that lacks it: a Stowed
+/// read shows it, a rebase carries it to the next mount until the base has the
+/// same file, and inspection, which lists the system files the Task changed,
+/// has nothing to say about it.
 #[rstest::rstest]
 #[tokio::test]
 async fn an_uninstalled_patch_means_the_same_to_every_consumer(
@@ -802,9 +809,8 @@ async fn a_fold_holds_no_lock_while_it_uploads_and_merges_a_base_published_meanw
 ) {
 	let db = database.await;
 	let rig = Rig::new(&db, None).await;
-	seed(&rig).await;
 	let bytes = every_kind(&rig);
-	let (task, _, _) = ready_parent(&rig, &bytes).await;
+	let (task, _, _) = stowed_ready(&rig, &bytes).await;
 	let (store, blobs) = counted(&rig).await;
 	let mut other = seeded(&rig);
 	other.insert("shared/other.txt".into(), sha(b"other"));
@@ -844,14 +850,13 @@ async fn a_fold_holds_no_lock_while_it_uploads_and_merges_a_base_published_meanw
 async fn a_held_fold_upload_leaves_every_other_loop_free(#[future] database: DatabaseFixture) {
 	let db = database.await;
 	let rig = Rig::new(&db, None).await;
-	seed(&rig).await;
-	let (task, layer, _) = ready_parent(&rig, &every_kind(&rig)).await;
+	let (task, layer, _) = stowed_ready(&rig, &every_kind(&rig)).await;
 	let (other, next) = running_layer(&rig).await;
-	let copy = save_copy(&rig, next, &archive(b"other"), true).await;
-	request(&rig, next, copy).await;
 	let pending = async |layer| rig.rows(layer).await.layer.fold_pending;
-	for (task, layer) in [(task, layer), (other, next)] {
-		complete_unfolded(&rig, task).await;
+	complete_unfolded(&rig, task).await;
+	let copy = complete_unfolded(&rig, other).await;
+	upload_copy(&rig, next, copy, &archive(b"other"), true).await;
+	for layer in [layer, next] {
 		assert!(pending(layer).await);
 	}
 	let (store, blobs) = counted(&rig).await;
@@ -1119,13 +1124,12 @@ async fn a_pending_fold_settles_once_its_tree_is_ready(#[future] database: Datab
 	let rig = Rig::new(&db, None).await;
 	seed(&rig).await;
 	let (task, layer) = running_layer(&rig).await;
-	let bytes = every_kind(&rig);
-	let copy = save_copy(&rig, layer, &bytes, true).await;
 
 	let (id, text) = complete(&rig.store, &rig, task).await;
 	assert_eq!(text, "done");
+	upload_copy(&rig, layer, id, &every_kind(&rig), true).await;
 	assert!(rig.rows(layer).await.layer.fold_pending);
-	assert!(matches!(tree(&rig, copy).await, read::TreeStatus::Pending));
+	assert!(matches!(tree(&rig, id).await, read::TreeStatus::Pending));
 	assert_eq!(current_files(&rig).await, seeded(&rig));
 
 	drain(&rig).await;
@@ -1137,6 +1141,228 @@ async fn a_pending_fold_settles_once_its_tree_is_ready(#[future] database: Datab
 			.await
 			.contains("Aidash notice [not_folded]")
 	);
+}
+
+/// An upper from before [`every_kind`]: the Task has only drafted `a.txt`.
+fn drafted(rig: &Rig) -> Vec<u8> {
+	let mut out = Vec::new();
+	let path = format!("work/{}/a.txt", home(rig));
+	member(&mut out, &path, b'0', b"draft", "");
+	finish(out)
+}
+
+/// A Fold reads the copy its Task's completion asked for. One that was asked
+/// for earlier lacks what the Task wrote since, whether it was saved before the
+/// completion or is saved after it (#2710).
+#[rstest::rstest]
+#[case::saved_before(true, false)]
+#[case::saved_after(false, false)]
+#[case::into_a_parent(true, true)]
+#[tokio::test]
+async fn a_fold_never_reads_a_copy_from_before_its_completion(
+	#[future] database: DatabaseFixture,
+	#[case] saved_before: bool,
+	#[case] into_a_parent: bool,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	seed(&rig).await;
+	let root = rig.task().await;
+	let task = if into_a_parent {
+		rig.child(root).await
+	} else {
+		root
+	};
+	let (layer, _) = run_layer(&rig, task).await;
+	// A child hands its files to its parent, any other Task to the Space Base.
+	let outcome = async || match rig.rows(layer).await.layer.result_version_id {
+		Some(result) => files_of(&rig, result).await,
+		None => current_files(&rig).await,
+	};
+	let draft = drafted(&rig);
+	let early = Uuid::new_v4();
+	let now = lifecycle::clock(Utc::now());
+	rig.step(layer, Event::CopyNeeded { id: early }, now).await;
+	if saved_before {
+		upload_copy(&rig, layer, early, &draft, true).await;
+	}
+
+	let (id, _) = complete(&rig.store, &rig, task).await;
+
+	if !saved_before {
+		upload_copy(&rig, layer, early, &draft, true).await;
+	}
+	request(&rig, layer, early).await;
+	drain(&rig).await;
+	ready(&rig, early).await;
+	assert!(rig.rows(layer).await.layer.fold_pending);
+	assert_eq!(folded(&rig, task, id).await, None);
+	assert_eq!(outcome().await, seeded(&rig));
+
+	upload_copy(&rig, layer, id, &every_kind(&rig), true).await;
+	drain(&rig).await;
+	assert!(!rig.rows(layer).await.layer.fold_pending);
+	assert_eq!(outcome().await, eligible(&rig));
+}
+
+/// A Task may complete while its Layer is being saved. No other copy is asked
+/// for then: its Fold reads the final one, before the volume is gone.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_layer_that_was_being_saved_is_folded_from_its_final_copy(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	seed(&rig).await;
+	let (task, layer) = running_layer(&rig).await;
+	let early = save_copy(&rig, layer, &drafted(&rig), true).await;
+	request(&rig, layer, early).await;
+	let now = lifecycle::clock(Utc::now());
+	let saving = rig.step(layer, Event::Wait, now).await.step.slot.layer;
+	assert_eq!(saving.state, LayerState::Saving);
+
+	complete_unfolded(&rig, task).await;
+	drain(&rig).await;
+	ready(&rig, early).await;
+	assert!(rig.rows(layer).await.layer.fold_pending);
+
+	let last = CheckpointKey::Final(saving.task_generation);
+	upload(&rig, layer, last, &every_kind(&rig), true).await;
+	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Releasing);
+	// The first pass asks for the tree of that copy, the second one reads it.
+	drain(&rig).await;
+	assert!(rig.rows(layer).await.layer.fold_pending);
+	drain(&rig).await;
+	assert!(!rig.rows(layer).await.layer.fold_pending);
+	assert_eq!(current_files(&rig).await, eligible(&rig));
+}
+
+/// What the gate in front of `task`'s completion prepares now.
+async fn look(rig: &Rig, task: &Task) -> crate::Result<fold::gate::Prepared> {
+	test_root(async |outside| {
+		fold::gate::build(outside, &rig.store, &rig.scope, "acme", rig.space, task).await
+	})
+	.await
+}
+
+async fn waits(rig: &Rig, task: &Task) -> bool {
+	matches!(look(rig, task).await, Err(crate::Error::TransactionPending))
+}
+
+/// Complete `task` with what an earlier [`look`] prepared, as its Run does.
+async fn commit(rig: &Rig, task: &Task, prepared: &fold::gate::Prepared) -> crate::Result<()> {
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	prepared.lock(&mut tx).await.unwrap();
+	let mut completion = complete_in(rig, &mut tx, task.id).await;
+	prepared
+		.commit(&rig.store, &mut tx, task, &mut completion)
+		.await?;
+	tx.commit().await.unwrap();
+	Ok(())
+}
+
+async fn stored(rig: &Rig, task: Uuid) -> Task {
+	test_root(async |outside| rig.store.task(outside, &rig.scope, task).await)
+		.await
+		.unwrap()
+}
+
+/// The gate looks at what a Layer holds once no sandbox writes to it, of the
+/// Task itself and of the parent its files go into. It neither looks at an older
+/// copy in its place nor asks for one: the Fold must find no copy named after its
+/// completion that was taken before the completion (#2710).
+#[rstest::rstest]
+#[case::of_the_task(false)]
+#[case::of_its_parent(true)]
+#[tokio::test]
+async fn the_gate_never_looks_at_a_copy_from_before_the_completion(
+	#[future] database: DatabaseFixture,
+	#[case] of_its_parent: bool,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	seed(&rig).await;
+	let (owner, layer, placed) = placed_layer(&rig).await;
+	let early = save_copy(&rig, layer, &drafted(&rig), true).await;
+	request(&rig, layer, early).await;
+	drain(&rig).await;
+	ready(&rig, early).await;
+	let id = if of_its_parent {
+		rig.child(owner).await
+	} else {
+		owner
+	};
+	let task = stored(&rig, id).await;
+
+	assert!(waits(&rig, &task).await, "the sandbox still runs");
+	let copies: Vec<_> = rig
+		.rows(layer)
+		.await
+		.checkpoints
+		.iter()
+		.map(|row| row.id)
+		.collect();
+	assert_eq!(copies, [early], "the gate asks for no copy");
+	stow(&rig, layer, &placed, &every_kind(&rig), true).await;
+	assert!(
+		waits(&rig, &task).await,
+		"the tree of its last copy is not built yet"
+	);
+	drain(&rig).await;
+
+	let candidate = look(&rig, &task).await.unwrap();
+	commit(&rig, &task, &candidate).await.unwrap();
+	candidate.release().await;
+	let expected = if of_its_parent {
+		seeded(&rig)
+	} else {
+		eligible(&rig)
+	};
+	assert_eq!(current_files(&rig).await, expected);
+}
+
+/// A parent may be resumed in another Pod between two looks at one completion of
+/// its child. The next look waits for what the parent wrote there, and what an
+/// earlier look prepared completes the child no more.
+#[rstest::rstest]
+#[tokio::test]
+async fn the_gate_never_looks_at_a_copy_from_before_the_parent_resumed(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (parent, layer, _) = stowed(&rig, &drafted(&rig), true).await;
+	let child = rig.child(parent).await;
+	let child = stored(&rig, child).await;
+	let refused = async |prepared: &fold::gate::Prepared| {
+		matches!(
+			commit(&rig, &child, prepared).await,
+			Err(crate::Error::TransactionPending)
+		)
+	};
+	assert!(
+		waits(&rig, &child).await,
+		"the tree of the parent's copy is not built yet"
+	);
+	drain(&rig).await;
+	let before = look(&rig, &child).await.unwrap();
+
+	let (_, placed) = run_layer(&rig, parent).await;
+	assert!(waits(&rig, &child).await, "the parent may write again");
+	assert!(refused(&before).await, "the parent may write again");
+	stow(&rig, layer, &placed, &every_kind(&rig), true).await;
+	assert!(
+		waits(&rig, &child).await,
+		"the tree of the parent's new copy is not built yet"
+	);
+	drain(&rig).await;
+	assert!(refused(&before).await, "the parent has written since");
+	before.release().await;
+
+	let after = look(&rig, &child).await.unwrap();
+	commit(&rig, &child, &after).await.unwrap();
+	after.release().await;
 }
 
 /// A Fold whose tree will never be built ends: the Completion Message says
@@ -1151,16 +1377,13 @@ async fn a_fold_without_a_tree_ends_with_a_notice_and_keeps_every_result(
 	let rig = Rig::new(&db, None).await;
 	seed(&rig).await;
 	let (task, layer) = running_layer(&rig).await;
-	let copy = save_copy(&rig, layer, &every_kind(&rig), false).await;
 	let child = finished_child(&rig, task, "shared/child.txt", b"child").await;
 	let (id, _) = complete(&rig.store, &rig, task).await;
+	upload_copy(&rig, layer, id, &every_kind(&rig), false).await;
 
 	drain(&rig).await;
 
-	assert!(matches!(
-		tree(&rig, copy).await,
-		read::TreeStatus::Failed(_)
-	));
+	assert!(matches!(tree(&rig, id).await, read::TreeStatus::Failed(_)));
 	let text = message(&rig, id).await;
 	assert!(
 		text.contains("its changes were not folded") && text.contains("legacy_unreconstructable"),
@@ -1168,7 +1391,7 @@ async fn a_fold_without_a_tree_ends_with_a_notice_and_keeps_every_result(
 	);
 	assert!(!rig.rows(layer).await.layer.fold_pending);
 	assert_eq!(
-		checkpoint(&rig, layer, copy).await.state,
+		checkpoint(&rig, layer, id).await.state,
 		CheckpointState::Saved.as_str()
 	);
 	assert_eq!(current_files(&rig).await, seeded(&rig));
@@ -1212,33 +1435,19 @@ async fn a_fold_whose_files_are_gone_is_refused_and_told_to_the_parent(
 	let (parent_message, _) = complete(&rig.store, &rig, parent).await;
 	assert!(rig.rows(layer).await.layer.fold_pending);
 
-	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
+	let saving = rig
+		.step(layer, Event::TaskEnded { stop_at: now }, now)
 		.await;
-	rig.step(layer, Event::Tick, now).await;
-	let stopped = rig
-		.step(
-			layer,
-			observed(
-				&placed,
-				ObservationKind::PodGone {
-					uid: "uid-1".into(),
-					reason: PodEndReason::Stopped,
-				},
-				now,
-			),
-			now,
-		)
-		.await;
-	let generation = stopped.step.slot.layer.task_generation;
+	let generation = saving.step.slot.layer.task_generation;
 	if discarded {
-		let copy = stopped
+		let copy = saving
 			.step
 			.slot
 			.checkpoints
 			.iter()
 			.map(|copy| copy.key)
 			.find(|key| matches!(key, CheckpointKey::Final(_)))
-			.expect("the final copy is taken once no sandbox writes");
+			.expect("the final copy is taken from the live Draining Pod");
 		for _ in 0..SAVE_ATTEMPTS {
 			let failed = Event::SaveFailed {
 				task_generation: generation,
@@ -1259,6 +1468,33 @@ async fn a_fold_whose_files_are_gone_is_refused_and_told_to_the_parent(
 			"it can still be saved again"
 		);
 		rig.step(layer, Event::Discard, now).await;
+		let gone = rig
+			.step(
+				layer,
+				observed(
+					&placed,
+					ObservationKind::PodGone {
+						uid: "uid-1".into(),
+						reason: PodEndReason::Stopped,
+					},
+					now,
+				),
+				now,
+			)
+			.await;
+		let generation = gone.step.slot.layer.task_generation;
+		rig.step(
+			layer,
+			layer_report(
+				layer,
+				generation,
+				ObservationKind::VolumeGone {
+					claim_uid: Some("claim-1".into()),
+				},
+			),
+			now,
+		)
+		.await;
 	} else {
 		let gone = ObservationKind::VolumeGone {
 			claim_uid: Some("claim-1".into()),
@@ -1406,18 +1642,21 @@ async fn a_patch_for_a_volume_never_mounted_is_folded(#[future] database: Databa
 	assert_eq!(current_files(&rig).await, expected);
 }
 
-/// A full batch of Folds whose trees are pending or paused does not keep
+/// A full batch of Folds whose copies or trees are still to come does not keep
 /// maintenance from the one that can be folded.
 #[rstest::rstest]
 #[tokio::test]
-async fn folds_waiting_for_a_tree_take_no_slot_of_the_batch(#[future] database: DatabaseFixture) {
+async fn folds_that_have_to_wait_take_no_slot_of_the_batch(#[future] database: DatabaseFixture) {
 	let db = database.await;
 	let rig = Rig::new(&db, None).await;
 	let base = seed(&rig).await;
 	let (task, layer) = running_layer(&rig).await;
-	let copy = save_copy(&rig, layer, &every_kind(&rig), true).await;
+	let copy = save_copy(&rig, layer, &home_only(), true).await;
 	request(&rig, layer, copy).await;
 	let pending = checkpoint(&rig, layer, copy).await;
+	drain(&rig).await;
+	ready(&rig, copy).await;
+	let built = checkpoint(&rig, layer, copy).await;
 	let mut waiting = Vec::new();
 	for n in 0..events::BATCH {
 		let owner = rig.task().await;
@@ -1436,10 +1675,12 @@ async fn folds_waiting_for_a_tree_take_no_slot_of_the_batch(#[future] database: 
 		);
 		row.fold_pending = true;
 		row.last_active_at = Utc::now() - chrono::Duration::hours(1);
-		let mut tree = pending.clone();
+		// The first of every three completed on its volume, and only a copy from
+		// before is saved.
+		let mut tree = if n % 3 == 0 { &built } else { &pending }.clone();
 		tree.id = Uuid::new_v4();
 		tree.layer_id = row.id;
-		if n % 2 == 1 {
+		if n % 3 == 1 {
 			tree.materialization_state = MaterializationState::QuotaBlocked.as_str().into();
 		}
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
@@ -1451,16 +1692,22 @@ async fn folds_waiting_for_a_tree_take_no_slot_of_the_batch(#[future] database: 
 			.await
 			.unwrap();
 		tx.commit().await.unwrap();
+		if n % 3 == 0 {
+			sqlx::query(
+				"UPDATE execution_task_layers SET state = 'active', has_volume = true, claim_uid = 'claim' WHERE id = $1",
+			)
+			.bind(row.id)
+			.execute(rig.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		}
 		waiting.push(row.id);
 	}
-	drain(&rig).await;
-	ready(&rig, copy).await;
-	complete_unfolded(&rig, task).await;
+	let id = complete_unfolded(&rig, task).await;
+	upload_copy(&rig, layer, id, &every_kind(&rig), true).await;
 	assert!(rig.rows(layer).await.layer.fold_pending);
 
-	test_root(async |outside| events::folds(outside, &rig.store).await)
-		.await
-		.unwrap();
+	drain(&rig).await;
 
 	assert_eq!(current_files(&rig).await, eligible(&rig));
 	assert!(!rig.rows(layer).await.layer.fold_pending);
@@ -1655,6 +1902,7 @@ async fn an_ensured_volume_without_a_claim_waits_for_observation_before_folding(
 ) {
 	let db = database.await;
 	let rig = Rig::new(&db, None).await;
+	let dir = home(&rig);
 	seed(&rig).await;
 	let task = rig.task().await;
 	let (layer, placed) = rig.place(task).await;
@@ -1742,7 +1990,10 @@ async fn an_ensured_volume_without_a_claim_waits_for_observation_before_folding(
 
 	assert_eq!(
 		folded(&rig, task, message_id).await,
-		Some(FoldResult::Published)
+		Some(FoldResult::Conflict(format!(
+			"{dir}/pipe (unsupported_file_type); {dir}/sym (unsupported_file_type)"
+		))),
+		"only the special files are left out"
 	);
 	assert_eq!(current_files(&rig).await, eligible(&rig));
 }

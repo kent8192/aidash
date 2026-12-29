@@ -1,4 +1,5 @@
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::test_root;
 
 #[rstest::rstest]
 #[tokio::test]
@@ -12,7 +13,12 @@ async fn cancellation_only_poll_skips_the_input_lookup(#[future] database: Datab
 	let (_, run) = env.seed_conducted_card(&mut tx, "Polling").await;
 	tx.commit().await.unwrap();
 
-	let poll = |seq| super::inference_interruption(&env.store, &env.tenancy, run.id, seq);
+	let (store, tenancy) = (&env.store, &env.tenancy);
+	let poll = |seq| {
+		test_root(async move |outside| {
+			super::inference_interruption(outside, store, tenancy, run.id, seq).await
+		})
+	};
 	for (seq, input_reads) in [(i64::MAX, 0), (i64::MAX - 1, 1)] {
 		let (result, sql) = recorded(poll(seq)).await;
 		assert_eq!(result.unwrap(), None);
@@ -147,8 +153,6 @@ async fn interruption_store(
 		silent_nodes: Default::default(),
 		role_prompts: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 		conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-		image_hold_recovery: Default::default(),
-		journal_outer_edges: Default::default(),
 		journal_cache: Default::default(),
 	}
 }

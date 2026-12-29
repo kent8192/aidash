@@ -392,18 +392,20 @@ fn receipt(record: &Value, id: Uuid, instance: Uuid) -> Reply<Option<AllocationR
 }
 
 impl Controller {
-	pub(crate) fn index(&self) -> Reply<&Index> {
-		if let Some(index) = self.index.get() {
-			return Ok(index);
+	pub(crate) fn reset_index(&self) {
+		if let Ok(mut guard) = self.index.lock() {
+			*guard = None;
 		}
-		static INIT: Mutex<()> = Mutex::new(());
-		let _lock = INIT.lock().map_err(|_| unavailable())?;
-		if self.index.get().is_none() {
-			self.index
-				.set(initialize(&self.root).map_err(|_| unavailable())?)
-				.map_err(|_| unavailable())?;
+	}
+
+	pub(crate) fn index(&self) -> Reply<Arc<Index>> {
+		let mut guard = self.index.lock().map_err(|_| unavailable())?;
+		if let Some(index) = guard.as_ref() {
+			return Ok(index.clone());
 		}
-		self.index.get().ok_or_else(unavailable)
+		let initialized = Arc::new(initialize(&self.root).map_err(|_| unavailable())?);
+		*guard = Some(initialized.clone());
+		Ok(initialized)
 	}
 
 	pub(crate) async fn get_activity(&self) -> Reply<Activity> {
@@ -727,7 +729,42 @@ fn quarantine(v: &mut Value, reason: &str) {
 }
 
 impl Controller {
+	/// Recover Pods carrying `aidash.dev/allocation-receipt` whose finalizer
+	/// kept them alive in Kubernetes across a PostgreSQL or Runner outage
+	/// (ADR 0278). Commits each receipt and removes its finalizer with UID
+	/// preconditions.
+	pub(crate) async fn recover_finalized_allocations(&self) {
+		let Ok(pods) = self.kube.list("").await else {
+			return;
+		};
+		for pod in pods {
+			let has_finalizer = pod
+				.metadata
+				.finalizers
+				.iter()
+				.flatten()
+				.any(|held| held == RECEIPT_FINALIZER);
+			if !has_finalizer {
+				continue;
+			}
+			let Ok(Some(id)) = self.register_allocation(&pod).await else {
+				continue;
+			};
+			if (pod.metadata.deletion_timestamp.is_some()
+				|| pod
+					.status
+					.as_ref()
+					.and_then(|s| s.phase.as_deref())
+					.is_some_and(|p| matches!(p, "Failed" | "Succeeded")))
+				&& let Ok(index) = self.index()
+			{
+				let _ = self.observe_provider(id, index.instance).await;
+			}
+		}
+	}
+
 	pub(crate) async fn observe_allocations(&self) {
+		self.recover_finalized_allocations().await;
 		let Ok(index) = self.index() else { return };
 		let ids = {
 			let Ok(mut state) = index.state.lock() else {
@@ -790,7 +827,7 @@ impl Controller {
 				"allocation_id": id,
 				"runner_instance": instance,
 				"pod_name": name,
-				"operation_id": name.strip_prefix("operation-"),
+				"operation_id": name.strip_prefix("operation-").or_else(|| name.strip_prefix("acp-job-")),
 				"attempt_id": attempt_id,
 				"tenant": noted("aidash/tenant")?,
 				"area_id": noted("aidash/area")?,
@@ -905,16 +942,11 @@ impl Controller {
 
 	pub(crate) fn clear_isolated_create_intent(&self, operation: Uuid) -> anyhow::Result<()> {
 		let dir = self.isolated_intent_dir();
-		match fs::remove_file(self.isolated_intent_path(operation)) {
-			Ok(()) => {
-				if let Ok(handle) = File::open(&dir) {
-					handle.sync_all()?;
-				}
-				Ok(())
-			}
-			Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-			Err(error) => Err(error.into()),
+		crate::journal::remove(&self.isolated_intent_path(operation))?;
+		if let Ok(handle) = File::open(&dir) {
+			handle.sync_all()?;
 		}
+		Ok(())
 	}
 
 	/// Clear a create-intent file only when the registered allocation's
@@ -1028,7 +1060,8 @@ impl Controller {
 		if intent_pending {
 			return Ok(true);
 		}
-		let state = self.index()?.state.lock().map_err(|_| unavailable())?;
+		let index = self.index()?;
+		let state = index.state.lock().map_err(|_| unavailable())?;
 		Ok(match operation {
 			Some(op) => state
 				.unconfirmed
@@ -1120,7 +1153,7 @@ impl Controller {
 		let name = previous["pod_name"].as_str().ok_or_else(invalid)?;
 		let operation = identity(&previous["operation_id"])?;
 		anyhow::ensure!(
-			name == format!("operation-{operation}"),
+			name == format!("operation-{operation}") || name == format!("acp-job-{operation}"),
 			"allocation pod mismatch"
 		);
 		let pod = serde_json::to_value(self.kube.get(name).await?)?;

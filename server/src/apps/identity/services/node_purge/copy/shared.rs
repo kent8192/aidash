@@ -64,6 +64,35 @@ pub(crate) async fn refresh(
 	// Start the local clock BEFORE contacting home. A stall cannot rejuvenate
 	// data that was already stale when the snapshot arrived.
 	let mut dst = local.begin_serializable_with(outside, &scope).await?;
+	let settings = refresh_in(home, &mut dst, tenant, node, tenant_row).await?;
+	dst.commit().await?;
+	Ok(settings)
+}
+
+/// [`refresh`] for a move that holds the Directory claim. The claim is in
+/// another Cell, so the token cannot open the destination beside it (ADR 0234).
+pub(super) async fn refresh_under_claim(
+	home: &Pool,
+	local: &Pool,
+	tenant: &str,
+	node: &str,
+	tenant_row: TenantRow,
+) -> Result<TenantSettings> {
+	let scope = TenancyScope::tenant(tenant)?;
+	let mut dst = local.serializable_in_cell(&scope).await?;
+	let settings = refresh_in(home, &mut dst, tenant, node, tenant_row).await?;
+	dst.commit().await?;
+	Ok(settings)
+}
+
+async fn refresh_in(
+	home: &Pool,
+	dst: &mut native::Transaction,
+	tenant: &str,
+	node: &str,
+	tenant_row: TenantRow,
+) -> Result<TenantSettings> {
+	let scope = TenancyScope::tenant(tenant)?;
 	let claim = || {
 		Expr::col("tenant")
 			.eq(tenant)
@@ -187,7 +216,6 @@ pub(crate) async fn refresh(
 		.and_where(claim())
 		.build(PostgresQueryBuilder);
 	dst.execute(&sql, convert_values(values)).await?;
-	dst.commit().await?;
 	Ok(home_settings)
 }
 

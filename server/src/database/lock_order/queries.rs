@@ -1262,7 +1262,7 @@ pub(crate) async fn lock_event_keys(
 	Ok(())
 }
 
-/// Execute a locked `SELECT` decoding all rows via `native::Decode`.
+/// Execute a locked `SELECT` decoding all rows by their column names.
 pub(crate) async fn query_all_as<T>(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
@@ -1273,7 +1273,7 @@ pub(crate) async fn query_all_as<T>(
 	record_column: Option<&'static str>,
 ) -> Result<Vec<T>>
 where
-	T: native::Decode,
+	T: native::Named,
 {
 	let rows = query_all(
 		tx,
@@ -1332,7 +1332,7 @@ where
 	row.map(native::Row::into_model).transpose()
 }
 
-/// Execute a locked `SELECT` decoding at most one row via `native::Decode`.
+/// Execute a locked `SELECT` decoding at most one row by its column names.
 pub(crate) async fn query_optional_as<T>(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
@@ -1342,7 +1342,7 @@ pub(crate) async fn query_optional_as<T>(
 	query: SelectStatement,
 ) -> Result<Option<T>>
 where
-	T: native::Decode,
+	T: native::Named,
 {
 	let row = query_optional(tx, resource, keys, mode, behavior, query, None).await?;
 	row.as_ref().map(|row| T::decode(row, &[])).transpose()
@@ -1382,7 +1382,7 @@ where
 	T::decode(&row, columns)
 }
 
-/// Execute a locked `SELECT` decoding one row via `native::Decode`.
+/// Execute a locked `SELECT` decoding one row by its column names.
 pub(crate) async fn query_one_as<T>(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
@@ -1392,7 +1392,7 @@ pub(crate) async fn query_one_as<T>(
 	query: SelectStatement,
 ) -> Result<T>
 where
-	T: native::Decode,
+	T: native::Named,
 {
 	let row = query_one(tx, resource, keys, mode, behavior, query).await?;
 	T::decode(&row, &[])

@@ -529,6 +529,8 @@ struct Readers {
 	store: Store,
 	scope: TenancyScope,
 	card: Uuid,
+	/// The Root Task, which `conductor` works on.
+	root: Uuid,
 	conductor: Uuid,
 	readers: Vec<(crate::domain::Run, Uuid)>,
 }
@@ -641,6 +643,7 @@ impl Readers {
 			store,
 			scope,
 			card,
+			root: root.id,
 			conductor: record.id,
 			readers,
 		}
@@ -971,12 +974,19 @@ async fn a_delegated_allowance_wait_shares_the_outage_of_its_account(
 		)
 		.await
 		.unwrap();
+	// A lease change on a Run with inputs is a worker's write.
+	let mut tx = rig.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.input_ledger_worker = 'true'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
 	sqlx::query("UPDATE task_executions SET lease_owner=$2 WHERE id=$1")
 		.bind(run.id)
 		.bind(owner)
-		.execute(rig.store.pool.fixture_driver())
+		.execute(&mut *tx)
 		.await
 		.unwrap();
+	tx.commit().await.unwrap();
 	let mut resumed = crate::database::test_root(async |outside| {
 		rig.store.run(outside, &rig.scope, run.id).await
 	})
@@ -1202,6 +1212,37 @@ async fn intervention_admission_retries_then_hands_over_once(
 	let notices = rig.notices().await;
 	assert_eq!(notices.len(), 1);
 	assert_eq!(notices[0].matches("manual_pause").count(), 2);
+}
+
+/// The task that the pause itself starts tells the Conductor. No other Card turn runs
+/// here, so the notice is missing when that task cannot enter its root (#2704).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_pause_reaches_the_conductor_without_another_card_turn(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	let rig = Readers::new(database, 1).await;
+	rig.store
+		.control(
+			&rig.scope,
+			rig.readers[0].0.id,
+			aidash_domain::RunControlAction::Pause,
+		)
+		.await
+		.unwrap();
+	let notices = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		loop {
+			let notices = rig.notices().await;
+			if !notices.is_empty() {
+				return notices;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the pause must tell the Conductor by itself");
+	assert_eq!(notices.len(), 1);
+	assert!(notices[0].contains("manual_pause"), "{notices:?}");
 }
 
 /// ADR 0227 §1: entering `WaitingState::Settle` preserves the pre-settle
@@ -1532,7 +1573,7 @@ async fn for_update_vs_run_inbox_heads_fk_respects_leaf_rule(
 		.unwrap();
 
 	// Hold row lock on recipient row (simulating Decline / Activation claim).
-	let mut holder = rig.store.pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig.store.pool.begin_elsewhere(&rig.scope).await.unwrap();
 	crate::database::lock_order::scalar_one::<Uuid>(
 		holder.as_mut(),
 		crate::database::lock_order::LockResource::TaskExecutions,
@@ -1629,21 +1670,13 @@ async fn reverse_order_open_resume_reopen_delivers_only_latest_generation(
 		.unwrap();
 	tx.commit().await.unwrap();
 
-	// Invert timestamps and ensure all rows look active/unprocessed to simulate
-	// reverse-order arrival: open(gen 2) arrives earliest, resolved(gen 1) next,
-	// open(gen 1) last.
-	let now = chrono::Utc::now();
+	// Every change waits at once: open and resolved of the first generation and
+	// open of the second. Only the generation orders them.
 	sqlx::query(
-		"UPDATE card_intervention_requests SET obsolete = false, delivered_to = NULL, \
-		 created_at = CASE \
-		   WHEN generation = 2 THEN $2 - interval '30 seconds' \
-		   WHEN generation = 1 AND change_kind = 'resolved' THEN $2 - interval '20 seconds' \
-		   ELSE $2 - interval '10 seconds' \
-		 END \
+		"UPDATE card_intervention_requests SET obsolete = false, delivered_to = NULL \
 		 WHERE run_id = $1",
 	)
 	.bind(run)
-	.bind(now)
 	.execute(pool)
 	.await
 	.unwrap();
@@ -1710,7 +1743,7 @@ async fn tenant_deletion_sets_explicit_provenance_and_blocks_intervention_delive
 		del_tx.as_mut(),
 		"acme",
 		DeletionActor {
-			kind: Actor::TenantAdministrator,
+			kind: Actor::DeploymentAdministrator,
 			identity: None,
 		},
 		7,
@@ -1776,7 +1809,7 @@ async fn tenant_deletion_sets_explicit_provenance_and_blocks_intervention_delive
 		restore_tx.as_mut(),
 		&deletion,
 		DeletionActor {
-			kind: Actor::TenantAdministrator,
+			kind: Actor::DeploymentAdministrator,
 			identity: None,
 		},
 	)
@@ -1814,7 +1847,7 @@ async fn card_writer_fair_dispatch_settles_request_despite_blocked_intervention(
 		.unwrap();
 
 	// Also queue a valid SettleRequest on the exact same Card.
-	let task = running(&rig.store, &rig.scope, rig.card, None).await;
+	let task = running(&rig.store, &rig.scope, rig.card, Some(rig.root)).await;
 	let request_id = Uuid::new_v4();
 	let settle_state =
 		aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::Settle {
@@ -1863,7 +1896,7 @@ async fn card_writer_fair_dispatch_settles_request_despite_blocked_intervention(
 		.unwrap();
 
 	// Block Intervention delivery by holding an exclusive row lock on the Conductor row.
-	let mut blocker = rig.store.pool.begin(&rig.scope).await.unwrap();
+	let mut blocker = rig.store.pool.begin_elsewhere(&rig.scope).await.unwrap();
 	crate::database::lock_order::scalar_one::<Uuid>(
 		blocker.as_mut(),
 		crate::database::lock_order::LockResource::TaskExecutions,
@@ -2010,8 +2043,8 @@ async fn non_cyclic_wait_graph_detects_unowned_participant_on_reconcile(
 		"why_entry_exit": "Lead owns output"
 	});
 	let doc = topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS).unwrap();
-	let lead_task = running(&rig.store, &rig.scope, rig.card, None).await;
-	let worker_task = running(&rig.store, &rig.scope, rig.card, None).await;
+	let lead_task = running(&rig.store, &rig.scope, rig.card, Some(rig.root)).await;
+	let worker_task = running(&rig.store, &rig.scope, rig.card, Some(rig.root)).await;
 	let worker_run_id = rig.readers[0].0.id;
 	let node = rig.readers[0].0.node.to_string();
 	let binding = ParticipantBinding {
@@ -2210,8 +2243,14 @@ impl Readers {
 	) {
 		let before = self.persisted_run(run.id).await;
 		let result = self.store.save_run(&self.scope, run, worker, event).await;
+		// The Run row references its human request, so the database refuses a
+		// missing one before the resolver check reads it.
 		assert!(
-			matches!(&result,Err(crate::Error::Conflict(message)) if message.contains(expected)),
+			match &result {
+				Err(crate::Error::Conflict(message)) => message.contains(expected),
+				Err(error) => expected == "HumanRequest" && error.has_database_code("23503"),
+				Ok(_) => false,
+			},
 			"expected {expected} conflict, got {result:?}"
 		);
 		assert_eq!(self.persisted_run(run.id).await, before);
@@ -2551,7 +2590,7 @@ async fn a_pause_before_give_up_withdraws_authority(#[future(awt)] database: Dat
 		.status,
 		TaskStatus::Running
 	);
-	assert!(waiting.scalar::<bool>("SELECT control = 'PAUSED' AND causes->'current_wait' IS NULL AND phase NOT IN ('FAILED','CANCELLED','COMPLETED') FROM task_executions WHERE id = $1").await);
+	assert!(waiting.scalar::<bool>("SELECT control = 'PAUSED' AND causes->>'current_wait' IS NULL AND phase NOT IN ('FAILED','CANCELLED','COMPLETED') FROM task_executions WHERE id = $1").await);
 	assert_eq!(
 		waiting
 			.scalar::<i64>("SELECT count(*) FROM settle_requests WHERE run_id = $1")

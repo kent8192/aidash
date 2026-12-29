@@ -184,22 +184,8 @@ async fn released_and_stowed_layers_drop_obsolete_snapshot_commands(
 	let s_stint = rig.stint(stowed_task).await;
 	rig.step(stowed_layer, Event::StintEnded { stint_id: s_stint }, now)
 		.await;
-	rig.step(stowed_layer, Event::Wait, now).await;
-	let stopped = rig
-		.step(
-			stowed_layer,
-			observed(
-				&stowed_placed,
-				ObservationKind::PodGone {
-					uid: "uid-1".into(),
-					reason: PodEndReason::Stopped,
-				},
-				now,
-			),
-			now,
-		)
-		.await;
-	let final_key = stopped
+	let waited = rig.step(stowed_layer, Event::Wait, now).await;
+	let final_key = waited
 		.step
 		.commands
 		.iter()
@@ -208,7 +194,7 @@ async fn released_and_stowed_layers_drop_obsolete_snapshot_commands(
 			_ => None,
 		})
 		.unwrap();
-	let s_gen = stopped.step.slot.layer.task_generation;
+	let s_gen = waited.step.slot.layer.task_generation;
 	rig.step(
 		stowed_layer,
 		Event::Observed(Observation {
@@ -226,6 +212,21 @@ async fn released_and_stowed_layers_drop_obsolete_snapshot_commands(
 		now,
 	)
 	.await;
+	let stopped = rig
+		.step(
+			stowed_layer,
+			observed(
+				&stowed_placed,
+				ObservationKind::PodGone {
+					uid: "uid-1".into(),
+					reason: PodEndReason::Stopped,
+				},
+				now,
+			),
+			now,
+		)
+		.await;
+	let s_gen = stopped.step.slot.layer.task_generation;
 	rig.step(
 		stowed_layer,
 		Event::Observed(Observation {
@@ -328,25 +329,12 @@ async fn earlier_saved_stint_does_not_release_an_ended_layer_until_final_copy_sa
 	.await;
 
 	rig.end_task(task).await;
-	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
-		.await;
-	let stopped = rig
-		.step(
-			layer,
-			observed(
-				&placed,
-				ObservationKind::PodGone {
-					uid: "uid-1".into(),
-					reason: PodEndReason::Stopped,
-				},
-				now,
-			),
-			now,
-		)
+	let ended = rig
+		.step(layer, Event::TaskEnded { stop_at: now }, now)
 		.await;
 
 	// A Saved Stint copy does not release the ended Layer or drop the volume
-	// while the Final checkpoint is still Saving.
+	// while the Final checkpoint is still Saving from the live Draining Pod.
 	let saving = rig.slot(layer).await;
 	assert_eq!(saving.layer.state, LayerState::Saving);
 	assert!(saving.layer.has_volume);
@@ -365,7 +353,7 @@ async fn earlier_saved_stint_does_not_release_an_ended_layer_until_final_copy_sa
 			.any(|c| matches!(c, Command::DeleteVolume { .. }))
 	);
 
-	let final_gen = stopped.step.slot.layer.task_generation;
+	let final_gen = ended.step.slot.layer.task_generation;
 	let releasing = rig
 		.step(
 			layer,
@@ -389,16 +377,38 @@ async fn earlier_saved_stint_does_not_release_an_ended_layer_until_final_copy_sa
 		rig.commands(layer)
 			.await
 			.iter()
+			.any(|c| matches!(c, Command::StopPod { .. }))
+	);
+
+	let stopped = rig
+		.step(
+			layer,
+			observed(
+				&placed,
+				ObservationKind::PodGone {
+					uid: "uid-1".into(),
+					reason: PodEndReason::Stopped,
+				},
+				now,
+			),
+			now,
+		)
+		.await;
+	assert!(
+		rig.commands(layer)
+			.await
+			.iter()
 			.any(|c| matches!(c, Command::DeleteVolume { .. }))
 	);
 
+	let release_gen = stopped.step.slot.layer.task_generation;
 	rig.step(
 		layer,
 		Event::Observed(Observation {
 			pod_id: None,
 			task_layer_id: Some(layer),
 			pod_generation: None,
-			task_generation: Some(final_gen),
+			task_generation: Some(release_gen),
 			observed_at: now,
 			kind: ObservationKind::VolumeGone {
 				claim_uid: Some("claim-1".into()),
@@ -457,19 +467,6 @@ async fn five_outbox_failures_leave_layer_unsaved_while_uncounted_retries_keep_s
 	rig.end_task(task).await;
 	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
 		.await;
-	rig.step(
-		layer,
-		observed(
-			&placed,
-			ObservationKind::PodGone {
-				uid: "uid-1".into(),
-				reason: PodEndReason::Stopped,
-			},
-			now,
-		),
-		now,
-	)
-	.await;
 
 	// Unreachable Runner (Transport): never counts toward the 5-failure limit.
 	for _ in 0..6 {

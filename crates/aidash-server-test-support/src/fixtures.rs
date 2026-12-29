@@ -27,6 +27,17 @@ fn relax_the_request_budget() {
 	unsafe { std::env::set_var("AIDASH_FEDERATION_HOME_TIMEOUT_SECONDS", "120") };
 }
 
+/// Name the built-in apps by an absolute path. The server looks for them beside its
+/// working directory, and the tests of the Enterprise build start two levels down.
+#[ctor::ctor]
+fn name_the_builtin_apps() {
+	if std::env::var_os("AIDASH_BUILTIN_APPS_DIR").is_none() {
+		let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/builtin");
+		// Sound because this runs before `main`, so no other thread reads it yet.
+		unsafe { std::env::set_var("AIDASH_BUILTIN_APPS_DIR", directory) };
+	}
+}
+
 /// What a tool itself said in a stored result: the `data` of a success, or the words an
 /// error quotes (an object when a refused receipt was quoted whole, `{"error": …}`
 /// otherwise). An error that quotes nothing is returned as stored.
@@ -1204,6 +1215,54 @@ pub async fn decide_tool_call(
 
 const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
 
+/// Put every tool of an Agent in the Exposure set of its Runs. A model loads a
+/// deferred tool in an earlier request, and a scripted tool call has none.
+pub fn expose_every_tool(deployment: &str, config: &mut Value) {
+	expose_tools(
+		deployment,
+		config,
+		aidash_domain::registry::bindings::DEFAULT_TOOLS,
+	);
+}
+
+/// [`expose_every_tool`] without the default tools another Node never runs. An
+/// Agent that names one of those itself cannot be delegated to another Node.
+fn expose_remote_tools(deployment: &str, config: &mut Value) {
+	use aidash_domain::tool::{ToolReach, builtin_contract};
+	let remote: Vec<_> = aidash_domain::registry::bindings::DEFAULT_TOOLS
+		.iter()
+		.copied()
+		.filter(|name| {
+			builtin_contract(name).is_some_and(|contract| contract.reach != ToolReach::Never)
+		})
+		.collect();
+	expose_tools(deployment, config, &remote);
+}
+
+fn expose_tools(deployment: &str, config: &mut Value, names: &[&str]) {
+	use aidash_domain::registry::bindings::{Binding, QualifiedRef};
+	let removed = config["remove_default"].as_array().cloned();
+	let removed = removed.unwrap_or_default();
+	let bindings = config["bindings"]
+		.as_array_mut()
+		.expect("a test Agent lists its Bindings");
+	for name in names {
+		let target = QualifiedRef::builtin(deployment, name);
+		if !removed.contains(&json!(name))
+			&& !bindings
+				.iter()
+				.any(|binding| binding["target"]["id"] == target.id)
+		{
+			bindings.push(json!(Binding::tool(target)));
+		}
+	}
+	for binding in bindings {
+		if binding["kind"] == "tool" {
+			binding["exposure"] = json!("eager");
+		}
+	}
+}
+
 async fn bootstrap_environment(
 	f: &Federation,
 	app: &TestApplication,
@@ -1250,6 +1309,8 @@ async fn bootstrap_environment(
 	if semantic {
 		agent_bindings.push(json!({"kind":"source","target":{"registry_deployment":f.config.deployment,"id":"fixture-thread-retrieval","version":"1.0.0"},"narrow":{}}));
 	}
+	let mut agent = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Test approved work","bindings":agent_bindings,"remove_default":if files {json!([])} else {json!(["file_search","file_read"])} });
+	expose_remote_tools(f.config.deployment.as_str(), &mut agent);
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let authorization = Authorization {
 		pool: f.store.pool.clone(),
@@ -1288,11 +1349,7 @@ async fn bootstrap_environment(
 			"http",
 			json!({"registry_deployment":f.config.deployment,"provider":"integration.http@1","operation":"invoke","default_alias":"plugin_0","tier":"integration","transport":{"transport":"http","endpoint":format!("{endpoint}/effect"),"replay":"idempotent"}}),
 		),
-		(
-			"agent",
-			"research",
-			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Test approved work","bindings":agent_bindings,"remove_default":if files {json!([])} else {json!(["file_search","file_read"])} }),
-		),
+		("agent", "research", agent),
 	];
 	if read_only_tool {
 		definitions.insert(
@@ -1925,11 +1982,7 @@ pub fn execution_database(
 			let logins = environment
 				.bounded_setup(
 					format!("create the fixture database {database}"),
-					postgres::prepare_database(
-						&environment.database_url,
-						&database,
-						postgres::PgroongaRecovery::Off,
-					),
+					postgres::prepare_database(&environment.database_url, &database),
 				)
 				.await;
 			environment
@@ -1959,7 +2012,6 @@ pub fn execution_database(
 						&environment.database_url,
 						&roots,
 						&database,
-						postgres::PgroongaRecovery::Off,
 					),
 				)
 				.await
@@ -2068,6 +2120,8 @@ pub fn runtime_with_scratch_policy(
 					.unwrap(),
 				endpoint: "http://localhost:8080".into(),
 				database_url: database.url.clone(),
+				database_auth_mode: aidash_domain::workload::DatabaseAuthMode::Local,
+				expected_database_role: None,
 				nats_url: database.environment.nats_url.clone(),
 
 				web_dir: "web/dist".into(),
@@ -2144,14 +2198,17 @@ pub async fn pause_leased_question(
 ) {
 	use aidash_domain::run_state::WaitingState;
 	let home = aidash_server::federation::Home::new(federation.clone(), run.clone());
-	let question = home
-		.human_request(
+	let question = aidash_server::database::test_root(async |outside| {
+		home.human_request(
+			outside,
 			"QUESTION",
 			"Proceed?",
 			&format!("{}:resume-question", run.id),
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(question.run_id, run.id);
 	run.suspend(|resume| WaitingState::Human {
 		request_id: question.id,

@@ -6,6 +6,7 @@ use crate::apps::execution::models::{
 	states::{RunControl, RunPhase},
 };
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
+use crate::database::test_root;
 use crate::domain::{ReadyState, RunState, TerminalState};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::database::fixture::PoolFixture as _;
@@ -774,6 +775,15 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 		.create_with_conn(&mut db, &waiting)
 		.await
 		.unwrap();
+	// The scan leaves a sleeping Run out until something asks for it.
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	crate::apps::execution::activation::repositories::durable::request_native(
+		tx.as_mut(),
+		waiting.id,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 
 	let probed = Arc::new(AtomicBool::new(false));
 	let probe_error = Arc::new(tokio::sync::Mutex::new(None));
@@ -1252,14 +1262,18 @@ async fn failure_delivery_refusal_blocks_until_resume(
 			.id,
 		sibling.id
 	);
-	let blocked = store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let blocked = test_root(async |outside| store.run(outside, &TEST_FIXTURE, run.id).await)
+		.await
+		.unwrap();
 	assert!(blocked.causes.wait_detail().unwrap().contains("Resume"));
 	assert_eq!(blocked.recovery.repeated_refusal.as_ref().unwrap().count, 3);
 	store
 		.control(&TEST_FIXTURE, run.id, RunControlAction::Resume)
 		.await
 		.unwrap();
-	let resumed = store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let resumed = test_root(async |outside| store.run(outside, &TEST_FIXTURE, run.id).await)
+		.await
+		.unwrap();
 	assert!(resumed.recovery.repeated_refusal.is_none());
 	assert!(resumed.state.failure_delivery());
 	let token = Uuid::new_v4();
@@ -1285,7 +1299,9 @@ async fn failure_delivery_refusal_blocks_until_resume(
 		)
 		.await
 		.unwrap();
-	let ended = store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let ended = test_root(async |outside| store.run(outside, &TEST_FIXTURE, run.id).await)
+		.await
+		.unwrap();
 	assert_eq!(ended.phase(), aidash_domain::RunPhase::Completed);
 	assert_eq!(ended.causes.terminal_cause, None);
 	assert_eq!(

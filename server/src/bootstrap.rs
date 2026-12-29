@@ -330,7 +330,12 @@ async fn initialize_as(
 	context.set_singleton(reinhardt::di::KeyedFactoryOutput::<
 		reinhardt::di::SelfKey<crate::http::Protection>,
 		crate::http::Protection,
-	>::new(crate::http::Protection::new(http_settings)));
+	>::new(crate::http::Protection::with_memory_budgets(
+		http_settings,
+		federation.store.step_admission.memory().clone(),
+		federation.store.step_admission.http_memory().clone(),
+		Some(federation.config.transaction_seed_key),
+	)));
 	Ok(federation)
 }
 
@@ -3292,7 +3297,7 @@ pub(crate) fn peer_mapping_repository(
 
 /// Borrow the current draft authority transaction for HTTP and contained workers.
 pub(crate) fn draft_authority_scope<'a>(
-	tx: &'a mut dyn reinhardt::db::backends::TransactionExecutor,
+	tx: &'a mut crate::database::native::Transaction,
 	actor: &'a crate::authorization::identity::Actor,
 	policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
 ) -> crate::apps::registry::workbench::repositories::authority::Scope<'a> {

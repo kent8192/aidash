@@ -469,7 +469,6 @@ enum Scope {
 
 pub(crate) struct Access {
 	pub marketplace_audit: Option<serde_json::Value>,
-	pub core_gc_complete: bool,
 	pub(super) remote_read_cache: std::collections::BTreeMap<
 		(Uuid, String),
 		aidash_application::ports::federation::registry_reads::RemoteReads,
@@ -680,8 +679,11 @@ impl Drop for Rechecking<'_> {
 pub(crate) enum Proof {
 	/// Lock the policy, the credential and the session as it opens.
 	Now { exclusive: bool },
+	/// The same locks for an authority taken again, whose identity may hold no
+	/// credential ([`SubjectIdentity::lock_saved`]).
+	Saved,
 	/// Leave every lock to [`Access::refresh_execution`], which follows at once.
-	AtRefresh,
+	AtRefresh(Uuid),
 }
 
 impl Access {
@@ -838,6 +840,49 @@ impl Access {
 		)
 		.await
 		.map(|value| value.expect("ordinary Access::scoped always opens"))
+	}
+
+	/// [`Self::scoped`] for the saved identity of a Run, which holds no
+	/// credential when another Node of the same Tenant handed the Run over
+	/// (#2744). `work` must check the Run: the identity alone proves only that
+	/// its subject is still live.
+	pub(crate) async fn scoped_saved<T>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_with_setup(
+			outside,
+			async |opening| Ok(Some(Self::open_saved(&opening, store, identity).await?)),
+			work,
+		)
+		.await
+		.map(|value| value.expect("saved Access::scoped always opens"))
+	}
+
+	/// Boxed `Send` counterpart of [`Self::scoped_saved`].
+	pub(crate) fn scoped_boxed_saved<'o, T: Send + 'o>(
+		outside: &'o mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		work: impl for<'a> FnOnce(&'a mut Self, Within<'a, 'o>) -> BoxFuture<'a, Result<T>> + Send + 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		let store = store.clone();
+		let identity = identity.clone();
+		let setup = move |opening: Opening| -> BoxFuture<'o, _> {
+			Box::pin(async move {
+				Self::open_saved(&opening, &store, &identity)
+					.await
+					.map(Some)
+			})
+		};
+		let scoped = Self::scoped_boxed(outside, setup, work);
+		Box::pin(async move {
+			scoped
+				.await
+				.map(|value| value.expect("saved Access::scoped_boxed always opens"))
+		})
 	}
 
 	/// Open an ordinary or exclusive `Access` transaction under `outside` (ADR 0234).
@@ -1072,11 +1117,8 @@ impl Access {
 		work: impl for<'a, 'b> AsyncFnOnce(&'a mut Self, &'b mut Self) -> Result<T>,
 	) -> Result<T> {
 		lease.tx.ensure_usable()?;
-		crate::database::native::opening_under_lease(async |opening| {
-			identity.check_binding_opening(&opening, &store.pool).await
-		})
-		.await?;
 		let mut tx = store.pool.begin_under_lease(&identity.tenancy()?).await?;
+		tx.origins = lease.tx.origins.clone();
 		tx.inherit_distribution(lease.tx.distribution_hold());
 		let snapshot = match identity.lock_with_mode(&mut tx, exclusive).await {
 			Ok(snapshot) => snapshot,
@@ -1112,6 +1154,7 @@ impl Access {
 			subject: subject.into(),
 		};
 		let mut tx = store.pool.begin_under_lease(&identity.tenancy()?).await?;
+		tx.origins = lease.tx.origins.clone();
 		tx.inherit_distribution(lease.tx.distribution_hold());
 		let snapshot = match Authorization::load_with_mode(&mut tx, tenant, exclusive).await {
 			Ok(snapshot) => snapshot,
@@ -1396,6 +1439,22 @@ impl Access {
 	) -> Result<Self> {
 		Self::open_with_lock(opening, store, identity, false).await
 	}
+	/// [`Self::open`] for [`Self::scoped_saved`] and a step of such a Run.
+	pub(in crate::apps::identity) async fn open_saved(
+		opening: &Opening,
+		store: &Store,
+		identity: &SubjectIdentity,
+	) -> Result<Self> {
+		Self::open_on(
+			opening,
+			&store.pool,
+			store.deployment.as_str(),
+			Some(Self::wire_for(store, false)),
+			identity,
+			Proof::Saved,
+		)
+		.await
+	}
 	/// Revalidate saved authority for recovery without auditing or retiring live identities.
 	/// The same policy, credential and session locks still delimit the proof.
 	pub(crate) async fn open_proof(
@@ -1403,10 +1462,46 @@ impl Access {
 		store: &Store,
 		identity: &SubjectIdentity,
 	) -> Result<Self> {
-		identity
-			.check_binding_read_only_opening(opening, &store.pool)
-			.await?;
-		let mut tx = store.pool.open(opening, &identity.tenancy()?).await?;
+		Self::open_checked(opening, store, identity, None, true).await
+	}
+
+	/// Open with the authorities of `focus`, a Run and the root of its Card,
+	/// checked in advance even when the Run has ended.
+	pub(in crate::apps::identity) async fn open_checked(
+		opening: &Opening,
+		store: &Store,
+		identity: &SubjectIdentity,
+		focus: Option<(Uuid, Option<Uuid>)>,
+		proof: bool,
+	) -> Result<Self> {
+		if proof {
+			identity
+				.check_binding_read_only_opening(opening, &store.pool)
+				.await?;
+		} else {
+			identity.check_binding_opening(opening, &store.pool).await?;
+		}
+		let scope = identity.tenancy()?;
+		let subject = &identity.subject;
+		let checks = match focus {
+			Some((run, card)) => {
+				super::identity::OriginChecks::for_run(
+					opening,
+					&store.pool,
+					&scope,
+					subject,
+					run,
+					card,
+				)
+				.await?
+			}
+			None => {
+				super::identity::OriginChecks::prepare(opening, &store.pool, &scope, subject)
+					.await?
+			}
+		};
+		let mut tx = store.pool.open(opening, &scope).await?;
+		tx.origins = checks;
 		let snapshot = match identity.lock_with_mode(&mut tx, false).await {
 			Ok(snapshot) => snapshot,
 			Err(error) => return Err(tx.abandon(error).await),
@@ -1419,7 +1514,9 @@ impl Access {
 			identity,
 			snapshot,
 		);
-		access.audit = false;
+		if proof {
+			access.audit = false;
+		}
 		Ok(access)
 	}
 
@@ -1429,6 +1526,7 @@ impl Access {
 	pub(in crate::apps::identity) async fn open_unproven(
 		opening: &Opening,
 		store: &Store,
+		run: Uuid,
 		identity: &SubjectIdentity,
 	) -> Result<Self> {
 		Self::open_on(
@@ -1437,7 +1535,7 @@ impl Access {
 			store.deployment.as_str(),
 			Some(Self::wire_for(store, false)),
 			identity,
-			Proof::AtRefresh,
+			Proof::AtRefresh(run),
 		)
 		.await
 	}
@@ -1536,7 +1634,12 @@ impl Access {
 			tenant: tenant.into(),
 			subject: subject.into(),
 		};
-		let mut tx = store.pool.open(opening, &identity.tenancy()?).await?;
+		let scope = identity.tenancy()?;
+		let checks =
+			super::identity::OriginChecks::prepare(opening, &store.pool, &scope, &identity.subject)
+				.await?;
+		let mut tx = store.pool.open(opening, &scope).await?;
+		tx.origins = checks;
 		let snapshot = match Authorization::load_with_mode(&mut tx, tenant, exclusive).await {
 			Ok(snapshot) => snapshot,
 			Err(error) => return Err(tx.abandon(error).await),
@@ -1566,17 +1669,34 @@ impl Access {
 		proof: Proof,
 	) -> BoxFuture<'a, Result<Self>> {
 		Box::pin(async move {
-			if matches!(proof, Proof::Now { .. }) {
-				identity.check_binding_opening(opening, pool).await?;
-			}
-			let mut tx = pool.open(opening, &identity.tenancy()?).await?;
+			let scope = identity.tenancy()?;
+			let subject = &identity.subject;
+			let checks = match proof {
+				Proof::Now { .. } | Proof::Saved => {
+					identity.check_binding_opening(opening, pool).await?;
+					super::identity::OriginChecks::prepare(opening, pool, &scope, subject).await?
+				}
+				Proof::AtRefresh(run) => {
+					identity
+						.check_binding_read_only_opening(opening, pool)
+						.await?;
+					super::identity::OriginChecks::for_worker(opening, pool, &scope, subject, run)
+						.await?
+				}
+			};
+			let mut tx = pool.open(opening, &scope).await?;
+			tx.origins = checks;
 			let snapshot = match proof {
 				Proof::Now { exclusive } => match identity.lock_with_mode(&mut tx, exclusive).await
 				{
 					Ok(snapshot) => snapshot,
 					Err(error) => return Err(tx.abandon(error).await),
 				},
-				Proof::AtRefresh => PolicySnapshot {
+				Proof::Saved => match identity.lock_saved(&mut tx).await {
+					Ok(snapshot) => snapshot,
+					Err(error) => return Err(tx.abandon(error).await),
+				},
+				Proof::AtRefresh(_) => PolicySnapshot {
 					revision: 0,
 					bundle: PolicyBundle {
 						evaluation_chain: None,
@@ -1610,7 +1730,6 @@ impl Access {
 		);
 		Self {
 			marketplace_audit: None,
-			core_gc_complete: false,
 			remote_read_cache: Default::default(),
 			unavailable_peers: Default::default(),
 			row_silence: None,
@@ -1878,6 +1997,7 @@ impl Access {
 	) -> Result<Self> {
 		lease.tx.ensure_usable()?;
 		// The lease retains its distribution lock until this authority is done with it.
+		tx.origins = lease.tx.origins.clone();
 		tx.inherit_distribution(lease.tx.distribution_hold());
 		Ok(Self::fork(lease, pool, AccessTransaction::new(tx), true))
 	}
@@ -1885,7 +2005,6 @@ impl Access {
 	fn fork(lease: &Self, pool: &Pool, tx: AccessTransaction, inherited_lease: bool) -> Self {
 		Self {
 			marketplace_audit: None,
-			core_gc_complete: false,
 			remote_read_cache: Default::default(),
 			unavailable_peers: Default::default(),
 			row_silence: None,
@@ -1960,12 +2079,9 @@ impl Access {
 				.require_live_node(&self.identity.tenant, node.as_str())
 				.await?;
 		}
-		let policy = self.pool.dashboard_policy();
 		crate::apps::identity::models::DashboardExecutionOrigin::require_current(
-			&mut **self.tx,
+			&mut self.tx,
 			run_id,
-			policy.as_ref(),
-			aidash_application::ports::accounts::Recheck::WithinT,
 		)
 		.await?;
 		self.tx.admissions.clear();
@@ -2045,12 +2161,9 @@ impl Access {
 	/// sign-in it was started from since the last one.
 	pub(crate) async fn resume_posture(&mut self, posture: &Posture) -> Result<()> {
 		if let Some(run) = posture.read_run {
-			let policy = self.pool.dashboard_policy();
 			crate::apps::identity::models::DashboardExecutionOrigin::require_current(
-				&mut **self.tx,
+				&mut self.tx,
 				run,
-				policy.as_ref(),
-				aidash_application::ports::accounts::Recheck::WithinT,
 			)
 			.await?;
 		}

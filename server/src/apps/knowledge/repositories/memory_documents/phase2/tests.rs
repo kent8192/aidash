@@ -283,6 +283,9 @@ async fn independent_grants_secondary_learning_and_exact_entry_reads(
 		"private"
 	);
 	let shared = active(&mut tx, &b).await.unwrap();
+	// Reads hold the sources, so a withdrawal begins its own transaction.
+	tx.commit().await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
 	withdraw(
 		&mut tx,
 		TENANT,
@@ -293,6 +296,8 @@ async fn independent_grants_secondary_learning_and_exact_entry_reads(
 	)
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
 	assert!(
 		read_revision(&mut tx, TENANT, "bob", shared.id, shared.revision, None)
 			.await
@@ -339,7 +344,9 @@ async fn deleting_a_widely_read_source_hides_every_derived_episode_before_rebuil
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let before = active(&mut tx, &target).await.unwrap();
@@ -362,7 +369,9 @@ async fn deleting_a_widely_read_source_hides_every_derived_episode_before_rebuil
 	));
 	tx.commit().await.unwrap();
 
-	sweep(&pool).await.unwrap();
+	test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let rebuilt = active(&mut tx, &target).await.unwrap();
 	assert!(rebuilt.body.contains("independent measurement"));
@@ -1003,6 +1012,9 @@ async fn copied_titles_summaries_and_hints_follow_their_own_sources(
 		.await
 		.is_err()
 	);
+	// Reads hold the sources, so a withdrawal begins its own transaction.
+	tx.commit().await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
 	withdraw(&mut tx, TENANT, second.source_id, Kind::Erasure)
 		.await
 		.unwrap();
@@ -1029,6 +1041,8 @@ async fn copied_titles_summaries_and_hints_follow_their_own_sources(
 	assert_eq!(hints.len(), 1);
 	assert_eq!(hints[0].title, "Runbook");
 
+	tx.commit().await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
 	// After a restore the row is active again, but the ledger says otherwise.
 	withdraw(&mut tx, TENANT, first.source_id, Kind::Deletion)
 		.await
@@ -1229,13 +1243,14 @@ async fn readers_of_the_withdrawal_ledger_do_not_exclude_each_other(
 	.unwrap();
 	other.lock_shared().unwrap();
 	let ledger = pool.memory_recovery().unwrap();
-	ledger.require_serving().unwrap();
-	let read = tokio::task::spawn_blocking(move || ledger.withdrawals(&[gone, kept].into()));
-	let found = tokio::time::timeout(std::time::Duration::from_secs(10), read)
-		.await
-		.expect("another reader must not hold this one up")
-		.unwrap()
-		.unwrap();
+	ledger.require_serving().await.unwrap();
+	let found = tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		ledger.withdrawals(&[gone, kept].into()),
+	)
+	.await
+	.expect("another reader must not hold this one up")
+	.unwrap();
 	assert_eq!(
 		found,
 		BTreeMap::from([(gone, vec![Kind::Deletion]), (kept, vec![])])

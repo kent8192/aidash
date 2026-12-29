@@ -31,7 +31,7 @@ use aidash_domain::app_api::{
 use aidash_domain::collections::{CollectionName, EvidenceRef, FieldPath, WriteProvenance};
 use aidash_domain::identity::tenant_administration::{NODE_ADMINISTER, NODE_READ, NODE_USE};
 use aidash_domain::nodes::NodeName;
-use chrono::Utc;
+use chrono::{SubsecRound as _, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -95,7 +95,7 @@ impl<'a> RecordsCaller<'a> {
 		collection: Option<Uuid>,
 	) -> CollectionsResult<(Open<'o, Access>, NodeName)> {
 		let scope = self.scope;
-		let (mut access, name) = self.open(outside, f, node, action).await?;
+		let (mut access, name) = self.open_for(outside, f, node, action, collection).await?;
 		let Some(scope) = scope else {
 			return Ok((access, name));
 		};
@@ -116,10 +116,33 @@ impl<'a> RecordsCaller<'a> {
 		node: &str,
 		action: &str,
 	) -> CollectionsResult<(Open<'o, Access>, NodeName)> {
+		self.open_for(outside, f, node, action, None).await
+	}
+
+	/// Confirming an app's scope locks its Placement, which ranks after the locks
+	/// of a Record write (ADR 0256). `writes` names the Collection to take those
+	/// of first.
+	async fn open_for<'o>(
+		self,
+		outside: &'o mut aidash_application::OutsideTx,
+		f: &Federation,
+		node: &str,
+		action: &str,
+		writes: Option<Uuid>,
+	) -> CollectionsResult<(Open<'o, Access>, NodeName)> {
 		let name = NodeName::parse(node)?;
-		let mut access = Open::with(outside, async |opening| match self.scope {
-			Some(scope) => open_app_access(&opening, &f.store, self.identity, scope).await,
-			None => begin_app_access(&opening, &f.store, self.identity).await,
+		let mut access = Open::with(outside, async |opening| {
+			let mut access = begin_app_access(&opening, &f.store, self.identity).await?;
+			let Some(scope) = self.scope else {
+				return Ok(access);
+			};
+			if let Some(collection) = writes {
+				let locked = self.lock_before_write(&mut access, &name, collection).await;
+				if let Err(error) = locked {
+					return access.finish(Err(error)).await;
+				}
+			}
+			confirmed(access, scope).await
 		})
 		.await?;
 		let revision = access.snapshot.revision;
@@ -192,6 +215,21 @@ impl<'a> RecordsCaller<'a> {
 			return failure.map_err(CollectionsError::from);
 		}
 		Ok((access, name))
+	}
+
+	async fn lock_before_write(
+		self,
+		access: &mut Access,
+		node: &NodeName,
+		collection: Uuid,
+	) -> crate::Result<()> {
+		let tenant = &self.identity.tenant;
+		let tx = &mut **access.tx;
+		let cause = match self.app.and_then(|ctx| ctx.run_task_id) {
+			Some(task) => Some(duty_event_repo::resolve_cause(&mut *tx, tenant, task).await?),
+			None => None,
+		};
+		repository::lock_before_write(tx, tenant, node.as_str(), collection, cause.as_ref()).await
 	}
 }
 
@@ -289,7 +327,8 @@ fn build_write_meta(subject: &str, ctx: &CallContext, evidence: Vec<EvidenceRef>
 	WriteMeta {
 		provenance: WriteProvenance {
 			changed_by: subject.to_owned(),
-			changed_at: Utc::now(),
+			// As PostgreSQL keeps it, so that a repeat names the same time.
+			changed_at: Utc::now().trunc_subsecs(6),
 			run_id: ctx.run_id,
 			app_version_id: ctx.app_version_id,
 			script_tool_version: ctx.script_tool_version.clone(),
@@ -333,7 +372,10 @@ pub(crate) async fn open_app_access(
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 ) -> crate::Result<Access> {
-	let mut access = begin_app_access(opening, store, identity).await?;
+	confirmed(begin_app_access(opening, store, identity).await?, scope).await
+}
+
+async fn confirmed(mut access: Access, scope: &AppCallerScope) -> crate::Result<Access> {
 	match reach::confirm(&mut access, scope).await {
 		Ok(()) => Ok(access),
 		Err(error) => access.finish(Err(error)).await,

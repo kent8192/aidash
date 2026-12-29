@@ -1,7 +1,7 @@
 //! A worker's streamed provider reply reaches the Run stream while the
 //! provider is still sending, and is then accepted exactly once.
 use super::{
-	common,
+	common, progress_service,
 	stream::{Frame, Stream, until},
 };
 use aidash_application::tenancy::TEST_FIXTURE;
@@ -219,7 +219,7 @@ fn is_accepted(frame: &Frame) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_streamed_reply_is_shown_live_and_never_dispatched_twice(
 	#[case] refusals: u32,
-	#[from(super::progress_service)] service: sse::Service,
+	#[from(progress_service)] service: sse::Service,
 	#[from(long_lease_runtime)] _runtime: common::RuntimeFuture,
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -348,7 +348,11 @@ async fn a_streamed_reply_is_shown_live_and_never_dispatched_twice(
 		})
 		.await
 		.expect("replacement worker must reach the recovery hold");
-		let held = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let held = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(held.control, aidash_domain::RunControl::Paused);
 		assert!(held.recovery.main_inference.is_none());
 		assert!(!restarted.worker_once().await.unwrap());
@@ -484,7 +488,7 @@ async fn a_streamed_reply_is_shown_live_and_never_dispatched_twice(
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn authority_revocation_during_streaming_disposes_blocked_progress_append_without_draining_run(
-	#[from(super::progress_service)] service: sse::Service,
+	#[from(progress_service)] service: sse::Service,
 	#[from(long_lease_runtime)] _runtime: common::RuntimeFuture,
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -549,7 +553,12 @@ async fn authority_revocation_during_streaming_disposes_blocked_progress_append_
 		federation: f.clone(),
 	};
 	assert!(harness.worker_once().await.unwrap());
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(run.phase().as_str(), "THINKING");
 
 	// Select the Run's actual persisted execution credential and issue a
@@ -744,7 +753,11 @@ async fn authority_revocation_during_streaming_disposes_blocked_progress_append_
 		.unwrap();
 	assert!(stepped);
 
-	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(current.control.as_str(), "PAUSED");
 	assert_eq!(current.phase().as_str(), "THINKING");
 	assert!(json!(current.state)["data"].get("response").is_none());

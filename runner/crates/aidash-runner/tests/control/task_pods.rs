@@ -23,10 +23,12 @@ pub async fn refused(server: &Server, case: &Value, code: &str) {
 async fn refused_as_stale(server: &Server, case: &Value) {
 	refused(server, case, "stale_generation").await;
 }
-/// The next Pod of the Task, on the claim the server knows by its UID.
-pub fn successor(cluster: &Cluster, claim: &str) -> Value {
+/// The next Pod of the Task, starting on a fresh Pod-owned ephemeral volume
+/// (restoring from the newest saved Checkpoint Tree under ADR 0278).
+pub fn successor(_cluster: &Cluster, _claim: &str) -> Value {
 	let mut case = request("pod_ensure_next_generation");
-	case["body"]["claim_uid"] = json!(cluster.claim(claim).unwrap().metadata.uid);
+	case["body"]["claim_uid"] = Value::Null;
+	case["body"]["restore"] = json!("stint");
 	case["body"]["fresh"] = json!(false);
 	case
 }
@@ -39,6 +41,7 @@ async fn a_successor_waits_until_the_server_stops_the_incumbent() {
 	let first = request("pod_ensure");
 	let old = accepted(&server, &first).await;
 	let (old_name, claim) = (old["pod"].as_str().unwrap(), old["claim"].as_str().unwrap());
+	assert_eq!(claim, format!("{old_name}-scratch"));
 	let second = successor(&cluster, claim);
 	let uid = cluster.pod(old_name).unwrap().metadata.uid;
 	let labels = cluster.claim(claim).unwrap().metadata.labels;
@@ -49,13 +52,17 @@ async fn a_successor_waits_until_the_server_stops_the_incumbent() {
 	assert_eq!(cluster.pod(old_name).unwrap().metadata.uid, uid);
 
 	accepted(&server, &request("pod_stop")).await;
+	// Deleting the Pod deletes its CSI Generic Ephemeral Volume (ADR 0278).
+	assert!(cluster.claim(claim).is_none());
 	let new = accepted(&server, &second).await;
-	// A claim outlives its Pods, so its labels never change (ADR 0217).
-	assert_eq!(cluster.claim(claim).unwrap().metadata.labels, labels);
+	let new_name = new["pod"].as_str().unwrap();
+	let new_claim = new["claim"].as_str().unwrap();
+	assert_eq!(new_claim, format!("{new_name}-scratch"));
+	assert_eq!(cluster.claim(new_claim).unwrap().metadata.labels, labels);
 
 	refused_as_stale(&server, &first).await;
 	assert!(cluster.pod(old_name).is_none());
-	assert!(cluster.pod(new["pod"].as_str().unwrap()).is_some());
+	assert!(cluster.pod(new_name).is_some());
 }
 
 #[tokio::test]
@@ -114,9 +121,10 @@ async fn a_task_claims_a_warm_pod_and_the_pool_lets_go_of_it() {
 	assert_eq!(poll["snapshot"]["pods"][0]["uid"], spare["uid"]);
 }
 
-/// The Pod that carried the Task's label is gone, but its volume is the Task's.
+/// Once a Task took over a Warm Pod, a late retire from the pool is refused
+/// as stale even after the Task Pod is evicted.
 #[tokio::test]
-async fn a_late_retire_keeps_the_volume_a_task_took_over() {
+async fn a_late_retire_is_stale_after_a_task_claims_a_warm_pod() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	let server = Server::start(&cluster, root.path()).await;
@@ -130,7 +138,7 @@ async fn a_late_retire_keeps_the_volume_a_task_took_over() {
 
 	refused_as_stale(&server, &retire).await;
 	refused_as_stale(&server, &warm).await;
-	assert_eq!(cluster.claim_names().len(), 1);
+	assert!(cluster.claim_names().is_empty());
 }
 
 /// Without the journal, only the ended Pod still says that a later one ran.
@@ -143,16 +151,17 @@ async fn an_ended_later_pod_still_refuses_the_earlier_generation() {
 	let claim = first["claim"].as_str().unwrap();
 	accepted(&server, &request("pod_stop")).await;
 	let second = accepted(&server, &successor(&cluster, claim)).await;
+	let second_claim = second["claim"].as_str().unwrap();
 	cluster.crash(second["pod"].as_str().unwrap());
 	server.shutdown().await;
 
 	let server = Server::start(&cluster, fresh.path()).await;
 	let mut release = request("layer_release");
-	release["body"]["claim_uid"] = json!(cluster.claim(claim).unwrap().metadata.uid);
+	release["body"]["claim_uid"] = json!(cluster.claim(second_claim).unwrap().metadata.uid);
 	for late in [request("pod_ensure"), request("layer_quiesce"), release] {
 		refused_as_stale(&server, &late).await;
 	}
-	assert!(cluster.claim(claim).is_some());
+	assert!(cluster.claim(second_claim).is_some());
 }
 
 #[tokio::test]

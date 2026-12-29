@@ -9,7 +9,7 @@ use crate::apps::execution::{
 	test_database::{DatabaseFuture, database},
 };
 use crate::apps::tenant_apps::events_sse::Position;
-use crate::database::fixture::PoolFixture as _;
+use crate::database::{fixture::PoolFixture as _, test_root};
 use aidash_application::preview::{AppEventStream, AppNotice};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::app_api::AidashDataKind;
@@ -56,21 +56,34 @@ async fn a_change_committed_late_is_still_told_once(#[from(database)] database: 
 		.seed_tenant_with_policy(TENANT, full_policy(TENANT, &["alice"]))
 		.await;
 	let alice = env.browser_person(&auth, TENANT, "alice").await;
-	let collection =
-		service::create_collection(&env.federation, &alice.identity, &node, "invoices", None)
-			.await
-			.unwrap();
-	let insert = async |amount: i64| {
-		service::insert_record(
+	let collection = test_root(async |outside| {
+		service::create_collection(
+			outside,
 			&env.federation,
 			&alice.identity,
 			&node,
-			collection.id,
+			"invoices",
 			None,
-			&json!({ "amount": amount }),
-			vec![],
-			&CallContext::default(),
 		)
+		.await
+	})
+	.await
+	.unwrap();
+	let insert = async |amount: i64| {
+		test_root(async |outside| {
+			service::insert_record(
+				outside,
+				&env.federation,
+				&alice.identity,
+				&node,
+				collection.id,
+				None,
+				&json!({ "amount": amount }),
+				vec![],
+				&CallContext::default(),
+			)
+			.await
+		})
 		.await
 		.unwrap()
 	};

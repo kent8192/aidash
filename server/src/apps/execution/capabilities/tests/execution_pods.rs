@@ -2,6 +2,7 @@
 //! #722, #745, #756, ADR 0136). The composed server runs Runs whose Scratch
 //! Space reaches a fake Runner served by `reinhardt_test::msw`; each test
 //! asserts what the server sent to the Runner and what it persisted.
+#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[allow(unused_imports)]
 use aidash_server_test_support::fixtures as common;

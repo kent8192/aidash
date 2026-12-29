@@ -72,6 +72,9 @@ impl Catalog {
 					| "workspace_message"
 					| "subnode_task"
 					| "skill_asset_read"
+					| "capability_search"
+					| "capability_describe"
+					| "capability_load"
 					| "agent_discover"
 					| "task_create" | "task_delegate"
 			) {
@@ -389,6 +392,9 @@ async fn previously_normalized_agent_resolves_without_rewriting_its_builtin_bind
 				| "aidash.file_read"
 				| "aidash.file_search"
 				| "aidash.skill_asset_read"
+				| "aidash.capability_search"
+				| "aidash.capability_describe"
+				| "aidash.capability_load"
 				| "aidash.agent_discover"
 				| "aidash.workspace_wait"
 		) {
@@ -1121,12 +1127,10 @@ async fn native_context_is_explicit_and_skill_sources_cannot_omit_support() {
 	});
 	for remote in [false, true] {
 		let sources = snapshot(&mut catalog, &config, remote).await.unwrap();
-		for operation in [SKILL_ASSET_READ] {
-			assert_eq!(
-				sources.operation(operation).unwrap().origin,
-				BindingOrigin::SkillSupport,
-			);
-		}
+		assert_eq!(
+			sources.operation(SKILL_ASSET_READ).unwrap().origin,
+			BindingOrigin::SkillSupport,
+		);
 	}
 	config.remove_default.push(SKILL_ASSET_READ.into());
 	for remote in [false, true] {
@@ -2796,10 +2800,9 @@ async fn task_model_pins_the_run_without_changing_the_reviewed_agent() {
 	assert_eq!(child.reasoning_effort, override_effort);
 }
 
-#[tokio::test]
-async fn conductor_snapshot_has_only_its_operations_and_no_memory_provider() {
-	use crate::registry::system::conductor;
-	let [guide, agent] = conductor::definitions(NODE).unwrap();
+/// The current Conductor with every definition it binds on this Node.
+fn conductor_catalog() -> (Catalog, QualifiedRef, Entry) {
+	let [guide, agent] = crate::registry::system::conductor::definitions(NODE).unwrap();
 	let mut catalog = Catalog::new();
 	catalog.insert(guide);
 	for op in ["memory_list", "memory_read", "memory_grep", "memory_amend"] {
@@ -2829,6 +2832,47 @@ async fn conductor_snapshot_has_only_its_operations_and_no_memory_provider() {
 		id: agent.id.clone(),
 		version: agent.version.clone(),
 	};
+	(catalog, root, agent)
+}
+
+#[tokio::test]
+async fn a_conductor_that_works_for_another_node_can_lead_one_team() {
+	use aidash_domain::tool::conductor::{
+		BREAKER_RESUME, DECISION_TOOLS, REQUEST_TOOLS, TASK_PLAN_TOOLS, TEAM_TOOLS,
+	};
+	let (mut catalog, root, agent) = conductor_catalog();
+	let snapshot = resolve(
+		&mut catalog,
+		&Providers { unavailable: None },
+		root,
+		&agent,
+		true,
+	)
+	.await
+	.unwrap();
+	snapshot.validate().unwrap();
+	for operation in TEAM_TOOLS.iter().chain(&["thread_read", "human_request"]) {
+		assert!(snapshot.operation(operation).is_ok(), "{operation}");
+	}
+	for operation in TASK_PLAN_TOOLS
+		.iter()
+		.chain(REQUEST_TOOLS)
+		.chain(DECISION_TOOLS)
+		.chain(&[
+			"goal_propose",
+			"playbook_search",
+			"queue_wave_read",
+			BREAKER_RESUME,
+		]) {
+		assert!(snapshot.operation(operation).is_err(), "{operation}");
+	}
+}
+
+#[tokio::test]
+async fn conductor_snapshot_has_only_its_operations_and_no_memory_provider() {
+	use crate::registry::system::conductor;
+	let (mut catalog, root, agent) = conductor_catalog();
+	let page = aidash_domain::registry::bindings::builtin_agents::page_target(NODE);
 	let snapshot = resolve(
 		&mut catalog,
 		&Providers { unavailable: None },

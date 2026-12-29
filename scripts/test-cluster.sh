@@ -74,7 +74,7 @@ else
   docker build --build-arg CARGO_PROFILE=dev --target frontend -t aidash-frontend:cluster-acceptance .
   images+=(aidash-frontend:cluster-acceptance)
 fi
-postgres_image="${AIDASH_CLUSTER_POSTGRES_IMAGE:-aidash-postgres:17-pg-jsonschema-0.3.4}"
+postgres_image="${AIDASH_CLUSTER_POSTGRES_IMAGE:-aidash-postgres:17-pgvector-0.8.7}"
 docker build -f deploy/postgres/Dockerfile -t "$postgres_image" .
 docker build -f deploy/nats/Dockerfile -t aidash-nats:2.12.15 .
 images+=(aidash-nats:2.12.15)
