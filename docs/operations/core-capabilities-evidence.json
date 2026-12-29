@@ -657,9 +657,9 @@
       "acceptance": ["AT03", "AT05", "AT29"]
     },
     {
-      "name": "progressive Skills and denied approval show actionable state",
+      "name": "denied approval shows actionable state",
       "source": "web/tests/core-capabilities.spec.ts",
-      "acceptance": ["AT10", "AT13"]
+      "acceptance": ["AT10"]
     },
     {
       "name": "clearing and deleting a Thread uses its Scratch folder workflow",
