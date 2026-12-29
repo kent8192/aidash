@@ -1,7 +1,8 @@
 import { defineConfig } from "@playwright/test";
 import { chromiumOptions } from "./playwright-browser.mjs";
 export default defineConfig({
-  testDir: "./tests",
+  // These need a running Aidash with Workers behind AIDASH_E2E_URL.
+  testDir: "./tests/live",
   fullyParallel: false,
   workers: 1,
   retries: 0,

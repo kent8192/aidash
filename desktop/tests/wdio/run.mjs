@@ -80,8 +80,8 @@ async function stopNative() {
 try {
   await rm(artifacts, { recursive: true, force: true });
   await mkdir(artifacts, { recursive: true });
-  fixtures.push(await startFixture());
-  fixtures.push(await startFixture());
+  fixtures.push(await startFixture("First lab"));
+  fixtures.push(await startFixture("Second lab"));
   const portProbe = createServer();
   await new Promise((done) => portProbe.listen(0, "127.0.0.1", done));
   const port = portProbe.address().port;

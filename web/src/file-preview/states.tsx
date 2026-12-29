@@ -1,6 +1,6 @@
 import { Button } from "../components/ui/button";
 import { Notice } from "../components/patterns";
-import { useI18n } from "../ui";
+import { useI18n, type CopyKey } from "../ui";
 import type { FilePreviewVersion } from "./types.ts";
 
 export interface FilePreviewStateProps {
@@ -8,14 +8,17 @@ export interface FilePreviewStateProps {
   onDownload?: (version: FilePreviewVersion) => void;
 }
 
-export function FilePreviewLimitState({
+/** Why this file is not shown here, with its download instead. */
+function NoPreview({
+  reason,
+  tone,
   version,
   onDownload,
-}: FilePreviewStateProps) {
+}: FilePreviewStateProps & { reason: CopyKey; tone?: "warning" }) {
   const { t } = useI18n();
   return (
     <div className="grid min-w-0 gap-2">
-      <Notice tone="warning">{t("filePreviewTooLargeBody")}</Notice>
+      <Notice tone={tone}>{t(reason)}</Notice>
       {onDownload && (
         <Button
           type="button"
@@ -30,59 +33,14 @@ export function FilePreviewLimitState({
     </div>
   );
 }
-
-export function FilePreviewUnsupportedState({
-  version,
-  onDownload,
-}: FilePreviewStateProps) {
-  const { t } = useI18n();
+export function FilePreviewLimitState(props: FilePreviewStateProps) {
   return (
-    <div className="grid min-w-0 gap-2">
-      <Notice>{t("filePreviewUnsupportedBody")}</Notice>
-      {onDownload && (
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="w-fit"
-          onClick={() => onDownload(version)}
-        >
-          {t("filePreviewDownload")}
-        </Button>
-      )}
-    </div>
+    <NoPreview tone="warning" reason="filePreviewTooLargeBody" {...props} />
   );
 }
-
-export function FilePreviewPreviewDomainState({
-  version,
-  onOpenPreviewDomain,
-}: {
-  version: FilePreviewVersion;
-  onOpenPreviewDomain?: (version: FilePreviewVersion) => void;
-}) {
-  const { t } = useI18n();
-  return (
-    <div className="grid min-w-0 gap-2">
-      <Notice>
-        <strong className="block">{t("filePreviewPreviewDomainTitle")}</strong>
-        {t("filePreviewPreviewDomainBody")}
-      </Notice>
-      {onOpenPreviewDomain ? (
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="w-fit"
-          onClick={() => onOpenPreviewDomain(version)}
-        >
-          {t("filePreviewOpenPreviewDomain")}
-        </Button>
-      ) : (
-        <p className="text-xs leading-relaxed text-muted-foreground">
-          {t("filePreviewPreviewDomainUnavailable")}
-        </p>
-      )}
-    </div>
-  );
+export function FilePreviewUnsupportedState(props: FilePreviewStateProps) {
+  return <NoPreview reason="filePreviewUnsupportedBody" {...props} />;
+}
+export function FilePreviewHtmlState(props: FilePreviewStateProps) {
+  return <NoPreview reason="filePreviewHtmlBody" {...props} />;
 }

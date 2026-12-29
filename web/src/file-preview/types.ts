@@ -1,7 +1,6 @@
 /**
- * One exact File version's bytes, as the caller read them for a File preview.
- * The dashboard never asks the Preview gateway for these bytes; the caller
- * already holds the authorized File version.
+ * One file's bytes, as the caller read them. A preview never fetches anything
+ * itself, so it cannot show more than the person was allowed to read.
  */
 export interface FilePreviewVersion {
   readonly bytes: ArrayBuffer;
@@ -10,13 +9,11 @@ export interface FilePreviewVersion {
 }
 
 /**
- * Resolves a Markdown image reference to a sibling File version of the same
- * Working Area revision. The reference is the path as written in the
- * Markdown, with surrounding whitespace removed; the callback must return
- * only a File version of the same revision and `null` for anything it cannot
- * resolve. Returning a File version from another revision would show a
- * different version than the one the person opened.
+ * Finds an image a Markdown file refers to among the files of the same
+ * Artifact version. The reference is the path as written, without surrounding
+ * whitespace. The callback returns `null` for anything else: a file of another
+ * version would show something other than what the person opened.
  */
-export type FileVersionResolver = (
+export type SiblingFileResolver = (
   relativePath: string,
 ) => FilePreviewVersion | null | Promise<FilePreviewVersion | null>;

@@ -1,6 +1,6 @@
 // Resumable uploads (tus 1.0, ADR 0168). Every file a person sends, whatever
-// its size, goes to `POST /api/uploads` in parts; a consumer endpoint then
-// takes the finished upload by its id.
+// its size, goes to its Workspace's `uploads` route in parts; a consumer
+// endpoint then takes the finished upload by its id.
 import { sha256 } from "@noble/hashes/sha2.js";
 import {
   Upload,
@@ -8,18 +8,19 @@ import {
   type HttpResponse,
   type HttpStack,
 } from "tus-js-client";
-import { ApiError, dashboardContext, sessionFetch } from "./transport";
+import { path } from "./api/client";
+import { ApiError, sessionFetch } from "./transport";
 
 /**
  * One PATCH body. The server accepts up to 16 MiB, which protects its memory;
  * a smaller part keeps progress moving and a retry short.
  */
-export const PART_BYTES = 8 * 1024 * 1024;
+const PART_BYTES = 8 * 1024 * 1024;
 /** How much of a file is hashed at once, so hashing never holds it whole. */
 const HASH_BYTES = 4 * 1024 * 1024;
 
 /** The SHA-256 the server checks the assembled upload against. */
-export async function hashUpload(file: Blob): Promise<string> {
+async function hashUpload(file: Blob): Promise<string> {
   const state = sha256.create();
   for (let offset = 0; offset < file.size; offset += HASH_BYTES) {
     const chunk = await file.slice(offset, offset + HASH_BYTES).arrayBuffer();
@@ -31,9 +32,11 @@ export async function hashUpload(file: Blob): Promise<string> {
 }
 
 /** The upload id is the last segment of the upload's URL. */
-export function uploadId(url: string | null): string {
+function uploadId(url: string | null): string {
   const id = url ? new URL(url, window.location.origin).pathname : "";
-  const match = /^\/api\/uploads\/([0-9a-f-]{36})$/i.exec(id);
+  const match = /^\/api\/workspaces\/[^/]+\/uploads\/([0-9a-f-]{36})$/i.exec(
+    id,
+  );
   if (!match) throw new Error("Upload did not return its location");
   return match[1];
 }
@@ -59,8 +62,8 @@ class SessionResponse implements HttpResponse {
 
 /**
  * Sends tus requests through the dashboard's own transport, so they carry the
- * session or desktop credential, the CSRF token and the chosen Tenant like
- * every other API request.
+ * session or desktop credential and the CSRF token like every other API
+ * request.
  */
 class SessionRequest implements HttpRequest {
   private readonly headers: Record<string, string> = {};
@@ -99,7 +102,9 @@ class SessionRequest implements HttpRequest {
       response.status !== 404 &&
       response.status !== 410
     )
-      throw new ApiError("Cannot resume upload", response.status, true);
+      throw new ApiError("Cannot resume upload", response.status, {
+        responseReceived: true,
+      });
     const text =
       this.method === "HEAD" ? "" : await response.text().catch(() => "");
     return new SessionResponse(response, text);
@@ -121,7 +126,7 @@ class SessionStack implements HttpStack {
   }
 }
 
-export type UploadProgress = (sent: number, total: number) => void;
+type UploadProgress = (sent: number, total: number) => void;
 
 /** How long to wait before asking again whether an upload is assembled. */
 const ASSEMBLY_POLL_MS = 2000;
@@ -139,10 +144,11 @@ const PASSING_CONFLICT =
  * assembled. That has no overall limit, as the assembly itself always ends;
  * any other refusal, such as `STORAGE_QUOTA`, is reported at once.
  */
-export async function whenAssembled(id: string, length: number) {
+async function whenAssembled(workspace: string, id: string, length: number) {
+  const url = path`/api/workspaces/${workspace}/uploads/${id}`;
   let failures = 0;
   for (;;) {
-    const response = await sessionFetch(`/api/uploads/${id}`, {
+    const response = await sessionFetch(url, {
       method: "PATCH",
       headers: {
         "Tus-Resumable": "1.0.0",
@@ -171,10 +177,13 @@ export async function whenAssembled(id: string, length: number) {
         ? "The upload is gone: it expired or its bytes did not match their SHA-256. Send the file again."
         : text || `Upload failed (${response.status})`,
       response.status,
-      true,
+      { responseReceived: true },
     );
   }
 }
+
+/** Whose upload it is. A transfer resumes only for the same person there. */
+export type UploadOwner = { workspace: string; identity: string };
 
 /**
  * Uploads `file` and resolves with its upload id once every byte arrived and
@@ -182,12 +191,13 @@ export async function whenAssembled(id: string, length: number) {
  * the same file in this browser resumes where it stopped.
  */
 export async function uploadFile(
+  owner: UploadOwner,
   file: File,
   onProgress?: UploadProgress,
 ): Promise<string> {
-  const upload = await sendFile(file, onProgress);
+  const upload = await sendFile(owner, file, onProgress);
   const id = uploadId(upload.url);
-  await whenAssembled(id, file.size);
+  await whenAssembled(owner.workspace, id, file.size);
   // tus considers a full HEAD offset successful even while the server is
   // assembling. Keep the resume URL through that wait and forget only this URL.
   for (const previous of await upload.findPreviousUploads()) {
@@ -199,19 +209,23 @@ export async function uploadFile(
 
 /** Sends every byte of `file` (tus 1.0) and returns the transfer for assembly. */
 async function sendFile(
+  { workspace, identity }: UploadOwner,
   file: File,
   onProgress?: UploadProgress,
 ): Promise<Upload> {
   const digest = await hashUpload(file);
   return new Promise<Upload>((resolve, reject) => {
     const upload = new Upload(file, {
-      endpoint: new URL("/api/uploads", window.location.origin).toString(),
+      endpoint: new URL(
+        path`/api/workspaces/${workspace}/uploads`,
+        window.location.origin,
+      ).toString(),
       chunkSize: PART_BYTES,
       retryDelays: [0, 1000, 3000, 5000, 10000],
       metadata: { filename: file.name, filetype: file.type, sha256: digest },
-      // One person's resumable upload of this exact file in this Tenant.
+      // One person's resumable upload of this exact file in this Workspace.
       fingerprint: async () =>
-        `aidash-upload:${dashboardContext() ?? ""}:${digest}:${file.size}:${file.name}`,
+        `aidash-upload:${workspace}:${identity}:${digest}:${file.size}:${file.name}`,
       storeFingerprintForResuming: true,
       removeFingerprintOnSuccess: false,
       httpStack: new SessionStack(),
@@ -247,7 +261,7 @@ async function sendFile(
 
 /**
  * Sends `request` again while the server refuses the request rate (429),
- * waiting as long as it asks. Adding a folder sends three requests per file.
+ * waiting as long as it asks. Adding a folder sends several per file.
  */
 export async function whenRateAllows<T>(
   request: () => Promise<T>,

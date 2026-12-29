@@ -1,21 +1,13 @@
 import { useId, type ComponentProps, type ReactNode } from "react";
-import {
-  ChevronLeft,
-  ChevronRight,
-  CircleAlert,
-  Info,
-  TriangleAlert,
-} from "lucide-react";
+import { ChevronRight, CircleAlert, Info, TriangleAlert } from "lucide-react";
 import { Badge as ToneBadge } from "./ui/badge";
 import { Button } from "./ui/button";
-import { Skeleton } from "./ui/skeleton";
-import { controlClass } from "./ui/control";
 import { cn } from "../lib/utils";
-import { statusTone, useI18n, type StatusTone } from "../ui";
+import { useI18n, type StatusTone } from "../ui";
 
 /*
  * Shared Night Ops presentation patterns. Screens compose these instead of
- * defining their own hint/notice/error/disclosure/metric variants.
+ * defining their own hint, notice, error or disclosure variants.
  */
 
 /** Vertical rhythm shared by dialog and settings forms. */
@@ -27,12 +19,6 @@ export const pairClass = "grid min-w-0 gap-4 sm:grid-cols-2";
 /** Controls on one wrapping row, aligned on their bottom edge; full width on phones. */
 export const inlineFormClass =
   "flex min-w-0 flex-wrap items-end gap-2 max-sm:[&>*]:w-full";
-
-/** Native multi-select list box styled like other controls. */
-export const multiSelectClass = cn(
-  controlClass,
-  "min-h-24 py-1 [&>option]:rounded-sm [&>option]:px-1.5 [&>option]:py-0.5",
-);
 
 /** Secondary explanatory copy under a field, section or list. Pass `role="status"` when it reflects live state. */
 export function Hint({ className, ...props }: ComponentProps<"p">) {
@@ -136,47 +122,6 @@ export function Loading({
   );
 }
 
-/** Loading shape for a form screen. */
-export function FormSkeleton({ label }: { label: string }) {
-  return (
-    <div
-      role="status"
-      aria-label={label}
-      className="grid max-w-[760px] gap-5 px-4 py-6 md:px-6"
-    >
-      <Skeleton className="h-4 w-40" />
-      {[0, 1, 2, 3].map((row) => (
-        <div key={row} className="grid gap-2">
-          <Skeleton className="h-3 w-24" />
-          <Skeleton className="h-8 w-full" />
-        </div>
-      ))}
-      <Skeleton className="h-20 w-full" />
-    </div>
-  );
-}
-
-/** Loading shape for a metrics + lists screen. */
-export function OverviewSkeleton({ label }: { label: string }) {
-  return (
-    <div role="status" aria-label={label} className="grid gap-6">
-      <div className="grid grid-cols-2 border-b border-border sm:grid-cols-3 xl:grid-cols-5">
-        {[0, 1, 2, 3, 4].map((cell) => (
-          <div key={cell} className="grid gap-2 px-5 py-4">
-            <Skeleton className="h-3 w-20" />
-            <Skeleton className="h-7 w-16" />
-          </div>
-        ))}
-      </div>
-      <div className="grid gap-3 px-4 md:px-6">
-        {[0, 1, 2].map((row) => (
-          <Skeleton key={row} className="h-9 w-full" />
-        ))}
-      </div>
-    </div>
-  );
-}
-
 /** Checkbox with its label text; the label wraps the control so the accessible name is the text. */
 export function Check({
   children,
@@ -199,44 +144,6 @@ export function Check({
       />
       <span className="min-w-0 [overflow-wrap:anywhere]">{children}</span>
     </label>
-  );
-}
-
-const groupChip =
-  "inline-flex h-7 cursor-pointer items-center gap-2 rounded-md border border-border bg-surface px-2.5 font-mono text-xs text-foreground transition-colors hover:bg-raised has-[:checked]:border-brand-line has-[:checked]:bg-brand-soft";
-
-export function GroupChoice({
-  groups,
-  selected,
-  disabled,
-  change,
-}: {
-  groups: string[];
-  selected: string[];
-  disabled: boolean;
-  change: (groups: string[]) => void;
-}) {
-  return (
-    <div className="flex flex-wrap items-center gap-2">
-      {groups.map((group) => (
-        <label key={group} className={groupChip}>
-          <input
-            type="checkbox"
-            className="size-3.5 shrink-0 accent-primary"
-            disabled={disabled}
-            checked={selected.includes(group)}
-            onChange={(event) =>
-              change(
-                event.target.checked
-                  ? [...selected, group]
-                  : selected.filter((name) => name !== group),
-              )
-            }
-          />
-          {group}
-        </label>
-      ))}
-    </div>
   );
 }
 
@@ -355,98 +262,6 @@ export function Facts({
   );
 }
 
-const metricColumns = {
-  2: "grid-cols-2",
-  4: "grid-cols-2 sm:grid-cols-4",
-  5: "grid-cols-2 sm:grid-cols-3 xl:grid-cols-5",
-  6: "grid-cols-3 sm:grid-cols-6",
-} as const;
-
-/**
- * Row of metrics (a `dl`) separated by hairlines, no boxed cards; works on any
- * surface. `compact` scales numerals down for list rows, dialogs and rails.
- */
-export function MetricRow({
-  label,
-  columns = 5,
-  compact = false,
-  className,
-  children,
-}: {
-  /** Accessible group name. */
-  label?: string;
-  columns?: keyof typeof metricColumns;
-  compact?: boolean;
-  className?: string;
-  children: ReactNode;
-}) {
-  return (
-    <div
-      role={label ? "group" : undefined}
-      aria-label={label}
-      data-compact={compact || undefined}
-      className={cn(
-        "group/metrics min-w-0 overflow-hidden border-b border-border",
-        className,
-      )}
-    >
-      <dl
-        className={cn(
-          "-mb-px -mr-px grid [&>*]:border-b [&>*]:border-r [&>*]:border-border",
-          metricColumns[columns],
-        )}
-      >
-        {children}
-      </dl>
-    </div>
-  );
-}
-
-/** Factual metric: label, mono numeral (or short word), optional caption. */
-export function Metric({
-  label,
-  value,
-  caption,
-  tone,
-  className,
-}: {
-  label: string;
-  value: ReactNode;
-  caption?: string;
-  tone?: StatusTone;
-  /** Grid placement (e.g. spanning the last cell of an odd row). */
-  className?: string;
-}) {
-  const shown = String(value);
-  const count = typeof value === "number" || /^(\d+ \/ \d+|—)$/.test(shown);
-  return (
-    <div
-      className={cn(
-        "flex min-w-0 flex-col gap-1.5 px-4 py-3 md:px-5 md:py-4 group-data-[compact]/metrics:gap-0.5 group-data-[compact]/metrics:px-3 group-data-[compact]/metrics:py-2",
-        className,
-      )}
-    >
-      <dt className="flex min-w-0 items-center gap-1.5 truncate text-[11px] text-faint">
-        {tone && <Dot tone={tone} />}
-        {label}
-      </dt>
-      <dd
-        className={cn(
-          "min-w-0 truncate leading-8 text-foreground group-data-[compact]/metrics:text-[13px] group-data-[compact]/metrics:leading-5",
-          count
-            ? "font-mono text-[28px] font-medium tabular"
-            : /\d/.test(shown)
-              ? "font-mono text-[15px] font-medium tabular"
-              : "text-[15px] font-semibold",
-        )}
-      >
-        {value}
-      </dd>
-      {caption && <dd className="text-[11px] text-faint">{caption}</dd>}
-    </div>
-  );
-}
-
 /** Status dot fill per semantic tone. */
 export const dotTone: Record<StatusTone, string> = {
   brand: "bg-brand-mark",
@@ -471,7 +286,7 @@ export function Dot({
   );
 }
 
-/** Tone badge with a status dot, for already-localised labels (same look as `ui.tsx` Badge). */
+/** Tone badge with a status dot, for labels that are already localised. */
 export function StateBadge({
   tone,
   className,
@@ -486,21 +301,6 @@ export function StateBadge({
       <span aria-hidden className="size-1.5 rounded-full bg-current" />
       {children}
     </ToneBadge>
-  );
-}
-
-/** Raw server status word with its semantic tone (no translation). */
-export function StatusWord({ value }: { value: string }) {
-  return <StateBadge tone={statusTone(value)}>{value}</StateBadge>;
-}
-
-/** Saved / unsaved indicator for a screen header. */
-export function SaveState({ dirty, label }: { dirty: boolean; label: string }) {
-  return (
-    <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-      <Dot tone={dirty ? "warning" : "success"} />
-      {label}
-    </span>
   );
 }
 
@@ -555,70 +355,18 @@ export function RowList({
   );
 }
 
-type PageStep = {
-  disabled: boolean;
-  go: () => void;
-  /** Defaults to the shared previous/next page copy. */
-  label?: string;
-};
-
-/** Previous/next pager for cursor or offset paging. */
-export function Pager({
-  page,
-  previous,
-  next,
-  className,
-}: {
-  page: number;
-  previous: PageStep;
-  next: PageStep;
-  className?: string;
-}) {
-  const { t } = useI18n();
-  return (
-    <div className={cn("flex items-center justify-end gap-2 pt-1", className)}>
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        disabled={previous.disabled}
-        onClick={previous.go}
-      >
-        <ChevronLeft aria-hidden />
-        {previous.label ?? t("authPrevious")}
-      </Button>
-      <span className="text-xs text-muted-foreground">
-        {t("authPage")} <span className="font-mono tabular">{page}</span>
-      </span>
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        disabled={next.disabled}
-        onClick={next.go}
-      >
-        {next.label ?? t("authNext")}
-        <ChevronRight aria-hidden />
-      </Button>
-    </div>
-  );
-}
-
 /** Expandable audit/history row: summary line with a mono timestamp, record below. */
 export function HistoryRow({
   summary,
   time,
-  className,
   children,
 }: {
   summary: ReactNode;
   time: string;
-  /** Test-hook classes (e.g. `auth-history`). */
-  className?: string;
   children: ReactNode;
 }) {
   return (
-    <details className={cn("group/row min-w-0", className)}>
+    <details className="group/row min-w-0">
       <summary className="grid cursor-pointer list-none grid-cols-[auto_minmax(0,1fr)] items-center gap-x-2 gap-y-0.5 px-1 py-2 text-xs transition-colors duration-150 hover:bg-accent sm:grid-cols-[auto_minmax(0,1fr)_auto] [&::-webkit-details-marker]:hidden">
         <ChevronRight
           aria-hidden
@@ -636,7 +384,7 @@ export function HistoryRow({
 
 /**
  * Management screen header row: title (optionally `/ section`), mono meta,
- * status, quiet description and actions. `wb-actions` is a spec hook.
+ * status, quiet description and actions.
  */
 export function ScreenHeader({
   title,
@@ -684,9 +432,7 @@ export function ScreenHeader({
       )}
       {status}
       {actions && (
-        <div className="wb-actions flex flex-wrap items-center gap-2">
-          {actions}
-        </div>
+        <div className="flex flex-wrap items-center gap-2">{actions}</div>
       )}
     </header>
   );
@@ -739,10 +485,6 @@ export function Section({
   );
 }
 
-/** Two-column body (main + inspector); add test-hook classes alongside. */
-export const bodyClass =
-  "min-w-0 lg:grid lg:min-h-0 lg:flex-1 lg:grid-cols-[minmax(0,1fr)_360px] lg:overflow-hidden";
-
 /** Scrolling main column with a readable max width; children are spaced by hairline sections. */
 export function MainColumn({
   children,
@@ -762,29 +504,6 @@ export function MainColumn({
         {children}
       </div>
     </div>
-  );
-}
-
-/** Right inspector column. Stacks under the main column below `lg`. */
-export function Inspector({
-  label,
-  className,
-  children,
-}: {
-  label: string;
-  className?: string;
-  children: ReactNode;
-}) {
-  return (
-    <aside
-      aria-label={label}
-      className={cn(
-        "min-w-0 border-t border-border bg-surface lg:min-h-0 lg:overflow-y-auto lg:border-t-0 lg:border-l",
-        className,
-      )}
-    >
-      {children}
-    </aside>
   );
 }
 

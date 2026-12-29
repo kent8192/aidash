@@ -1,11 +1,11 @@
 /**
  * A deliberately small Markdown renderer input, the in-repo replacement for a
  * third-party renderer because web/package.json has none. It supports the
- * subset the dashboard shows for a File version, and it never produces HTML:
- * raw HTML is dropped, links are limited to http/https and images are limited
- * to sibling File versions of the same revision. The React renderer turns
- * these nodes into elements, so there is no `dangerouslySetInnerHTML` path at
- * all. Keep it that way if this is ever swapped for a library.
+ * subset the dashboard shows, and it never produces HTML: raw HTML is
+ * dropped, links are limited to http/https and images are limited to sibling
+ * files of the same Artifact version. The React renderer turns these nodes
+ * into elements, so there is no `dangerouslySetInnerHTML` path at all. Keep it
+ * that way if this is ever swapped for a library.
  */
 export type MarkdownInline =
   | { kind: "text"; text: string }
@@ -14,7 +14,7 @@ export type MarkdownInline =
   | { kind: "code"; text: string }
   | { kind: "link"; href: string; text: string }
   | { kind: "image"; path: string; alt: string }
-  | { kind: "image-refused"; alt: string; reason: "not-same-revision" };
+  | { kind: "image-refused"; alt: string };
 
 export type MarkdownBlock =
   | { kind: "heading"; level: number; children: MarkdownInline[] }
@@ -31,7 +31,7 @@ const rulePattern =
 const quotePattern = /^ {0,3}>[ \t]?(.*)$/;
 const listPattern = /^ {0,3}([-+*]|\d{1,9}[.)])[ \t]+(.*)$/;
 
-/** Bounds on untrusted Markdown so one File version cannot stall the UI. */
+/** Bounds on untrusted Markdown so one file cannot stall the UI. */
 const syntaxWindow = 2048;
 const maxInlineDepth = 8;
 const maxBlockDepth = 16;
@@ -217,11 +217,9 @@ export function parseMarkdownInline(
       if (image) {
         flush();
         const alt = plainInline(image[1], depth);
-        const path = sameRevisionImagePath(image[2]);
+        const path = siblingImagePath(image[2]);
         nodes.push(
-          path
-            ? { kind: "image", path, alt }
-            : { kind: "image-refused", alt, reason: "not-same-revision" },
+          path ? { kind: "image", path, alt } : { kind: "image-refused", alt },
         );
         index += image[0].length;
         continue;
@@ -353,12 +351,12 @@ export function isHttpSafeUrl(value: string): boolean {
 }
 
 /**
- * Returns the path handed to `FileVersionResolver`, or null for anything
- * that is not a same-revision reference: schemes, protocol-relative and
- * absolute paths, fragments and control characters. `../` is left in place;
- * the resolver is the authority on what the revision contains.
+ * Returns the path handed to `SiblingFileResolver`, or null for anything that
+ * cannot name a sibling file: schemes, protocol-relative and absolute paths,
+ * fragments and control characters. `../` is left in place; the resolver is
+ * the authority on what the Artifact version contains.
  */
-export function sameRevisionImagePath(value: string): string | null {
+export function siblingImagePath(value: string): string | null {
   const trimmed = value.trim();
   if (!trimmed) return null;
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return null;

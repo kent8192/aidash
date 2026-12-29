@@ -61,7 +61,7 @@ function requestKey(
 
 /**
  * CSV and XLSX simplified table view. Parsing happens in a Worker so a large
- * File version never blocks the thread; the result is stored values only,
+ * file never blocks the thread; the result is stored values only,
  * with an explicit notice that formulas are not recalculated and that
  * charts, images, macros and active links are not shown.
  */

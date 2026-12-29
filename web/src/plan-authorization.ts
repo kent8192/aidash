@@ -1,15 +1,15 @@
-import type { PlanConnectionApi } from "./plan-connection-api";
 import type {
   PlanAuthorizationCompleted,
   PlanAuthorizationStarted,
-} from "./generated/models";
+  PlanConnectionApi,
+} from "./plan-connection-api";
 
 const POLL_MS = 2_000;
 const LIFETIME_MS = 15 * 60_000;
 
 export function watchAuthorization(
   api: Pick<PlanConnectionApi, "complete" | "received">,
-  tenant: string,
+  workspace: string,
   started: PlanAuthorizationStarted,
   signal: AbortSignal,
   ui: {
@@ -62,12 +62,17 @@ export function watchAuthorization(
     try {
       const result = callback
         ? await api.complete(
-            tenant,
+            workspace,
             { callback_url: callback, attempt_id },
             options,
           )
-        : (await api.received(tenant, { attempt_id, receipt: proof }, options))
-            .completed;
+        : (
+            await api.received(
+              workspace,
+              { attempt_id, receipt: proof },
+              options,
+            )
+          ).completed;
       if (!active()) return;
       if (result) {
         stop();

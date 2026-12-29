@@ -1,7 +1,7 @@
 /**
- * Which File preview, if any, the dashboard can render for a File version.
- * HTML and PDF are distinct: their File preview is served from the preview
- * domain by the Preview gateway, not from the dashboard.
+ * How the dashboard can show a file, if it can.
+ * HTML has a kind of its own because opening it here would run its scripts
+ * with the dashboard's authority, so a person can only download it.
  */
 export type FilePreviewKind =
   | "image"
@@ -10,7 +10,8 @@ export type FilePreviewKind =
   | "markdown"
   | "csv"
   | "xlsx"
-  | "preview-domain"
+  | "pdf"
+  | "html"
   | "unsupported";
 
 const imageMediaTypes = new Set([
@@ -33,11 +34,7 @@ const csvMediaTypes = new Set([
   "application/x-csv",
 ]);
 
-const previewDomainMediaTypes = new Set([
-  "text/html",
-  "application/xhtml+xml",
-  "application/pdf",
-]);
+const htmlMediaTypes = new Set(["text/html", "application/xhtml+xml"]);
 
 const xlsxMediaType =
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -61,9 +58,9 @@ const extensionKinds: Record<string, FilePreviewKind> = {
   markdown: "markdown",
   csv: "csv",
   xlsx: "xlsx",
-  htm: "preview-domain",
-  html: "preview-domain",
-  pdf: "preview-domain",
+  htm: "html",
+  html: "html",
+  pdf: "pdf",
 };
 
 export function normalizeMediaType(mediaType: string): string {
@@ -86,7 +83,8 @@ export function videoMediaType(fileName: string, mediaType: string): string {
 }
 
 function kindForMediaType(mediaType: string): FilePreviewKind | null {
-  if (previewDomainMediaTypes.has(mediaType)) return "preview-domain";
+  if (htmlMediaTypes.has(mediaType)) return "html";
+  if (mediaType === "application/pdf") return "pdf";
   if (mediaType === "image/svg+xml") return "svg";
   if (imageMediaTypes.has(mediaType)) return "image";
   if (mediaType.startsWith("video/")) return "video";
@@ -113,14 +111,4 @@ export function classifyFilePreview(
   const byExtension = extensionKinds[fileExtension(fileName)];
   if (byExtension) return byExtension;
   return "unsupported";
-}
-
-export function isImageKind(kind: FilePreviewKind): boolean {
-  return kind === "image" || kind === "svg";
-}
-
-export function isSpreadsheetKind(
-  kind: FilePreviewKind,
-): kind is "csv" | "xlsx" {
-  return kind === "csv" || kind === "xlsx";
 }

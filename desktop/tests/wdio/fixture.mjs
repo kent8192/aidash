@@ -1,12 +1,13 @@
 import { createServer } from "node:http";
 import { randomBytes, randomUUID, createHash } from "node:crypto";
-import { desktopScene } from "../scene.mjs";
+import { answer } from "../../../web/tests/workspace-server.ts";
+import { desktopWorld } from "../scene.mjs";
 
 const secret = () => randomBytes(32).toString("base64url");
 
 /** Synthetic broker/API only. No Google account or deployment secrets are used. */
-export async function startFixture() {
-  const scene = desktopScene();
+export async function startFixture(sharedLabel) {
+  const world = desktopWorld(sharedLabel);
   const pending = new Map();
   const codes = new Map();
   const refresh = new Set();
@@ -19,7 +20,6 @@ export async function startFixture() {
     refreshRequests: 0,
     revokeRequests: 0,
     requests: [],
-    streams: [],
   };
   const server = createServer(async (req, res) => {
     const reply = (status, value, headers = {}, body) => {
@@ -31,9 +31,9 @@ export async function startFixture() {
         requestOrigin === "http://tauri.localhost"
           ? { "Access-Control-Allow-Origin": requestOrigin }
           : {}),
-        "Access-Control-Allow-Headers":
-          "authorization,content-type,x-aidash-context,last-event-id",
-        "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+        "Access-Control-Allow-Headers": "authorization,content-type",
+        "Access-Control-Allow-Methods":
+          "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS",
         ...headers,
       });
       res.end(status === 204 ? undefined : (body ?? JSON.stringify(value)));
@@ -43,10 +43,11 @@ export async function startFixture() {
       if (req.method === "OPTIONS") return reply(204);
       if (url.pathname === "/_test/status")
         return reply(200, { ...stats, active: !!access });
-      if (req.method === "POST") {
-        const chunks = [];
-        for await (const chunk of req) chunks.push(chunk);
-        const input = JSON.parse(Buffer.concat(chunks).toString() || "{}");
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const bytes = Buffer.concat(chunks);
+      if (req.method === "POST" && url.pathname.startsWith("/auth/desktop/")) {
+        const input = JSON.parse(bytes.toString() || "{}");
         const tokens = (token) => {
           access = `aidash_desktop_${secret()}`;
           refresh.add(token);
@@ -92,7 +93,6 @@ export async function startFixture() {
           access = undefined;
           return reply(204);
         }
-        if (url.pathname === "/auth/activity") return reply(204);
         return reply(404, {});
       }
       if (url.pathname === "/auth/config") {
@@ -113,62 +113,28 @@ export async function startFixture() {
         callback.search = new URLSearchParams({ code, state: handoff.state });
         return reply(302, {}, { Location: callback.href });
       }
+      const { authorization } = req.headers;
+      const signedIn = !!access && authorization === `Bearer ${access}`;
       stats.requests.push({
+        method: req.method,
         path: url.pathname,
         cookie: req.headers.cookie ?? null,
-        context: req.headers["x-aidash-context"] ?? null,
+        // A credential that another server or an earlier login gave.
+        foreign: !!authorization && !signedIn,
       });
-      if (!access || req.headers.authorization !== `Bearer ${access}`)
-        return reply(401, {});
-      switch (url.pathname) {
-        case "/auth/session":
-          return reply(200, {
-            id: `session-${server.address().port}`,
-            deployment_administrator: true,
-            mappings: [{ id: "alice", tenant: "acme", subject: "alice" }],
-          });
-        case "/auth/registration":
-          return reply(200, null);
-        case "/api/session":
-          return reply(200, {
-            access: scene.data.access,
-            node_id: scene.data.deployment.id,
-          });
-        case "/api/state":
-          return reply(200, scene.data);
-        case "/api/tenants/acme/nodes":
-          return reply(200, [scene.node]);
-        case `/api/nodes/${scene.node.name}/kanban`:
-          return reply(200, scene.kanban);
-        case "/api/capabilities/approvals":
-          return reply(200, { items: [], next_cursor: null });
-        case "/api/discover":
-          return reply(200, scene.discovery);
-        case "/api/events/stream": {
-          stats.streams.push(req.headers["last-event-id"] ?? null);
-          return reply(
-            200,
-            null,
-            { "Content-Type": "text/event-stream" },
-            `id: ${server.address().port}\ndata: {}\n\n`,
-          );
-        }
-        case "/api/threads/product-lab":
-          return reply(200, {
-            thread: scene.data.threads[0],
-            tasks: scene.data.tasks,
-            artifacts: scene.data.artifacts,
-            events: scene.data.events,
-            messages: [],
-          });
-        default:
-          return reply(
-            200,
-            url.pathname.endsWith("/message-history")
-              ? { messages: [], next_before: null }
-              : [],
-          );
-      }
+      if (!signedIn) return reply(401, {});
+      const served = answer(world, {
+        method: req.method,
+        url: url.pathname + url.search,
+        headers: req.headers,
+        bytes,
+      });
+      return reply(
+        served.reply.status,
+        undefined,
+        served.reply.headers,
+        served.reply.body,
+      );
     } catch {
       // Never print requests: auth bodies and callback URLs contain credentials.
       reply(500, { error: "fixture request failed" });
