@@ -7,7 +7,7 @@
 //! their own Card, so all of them agree for the same viewer.
 
 use super::{
-	card_work::{CardWork, Silence, Sources, Waits},
+	card_work::{CardWork, Silence, Sources, Waits, latest_runs},
 	kanban, lineage,
 };
 use crate::{
@@ -41,7 +41,7 @@ use aidash_domain::{
 	},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -119,21 +119,7 @@ impl RunSight {
 		if tasks.is_empty() {
 			return Ok(sight);
 		}
-		let runs: Vec<RunMetadata> = crate::database::query_as(
-			&Query::select()
-				.distinct_on([Alias::new("task_id")])
-				.columns(run_columns())
-				.from(Alias::new("task_executions"))
-				.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
-				.and_where(Expr::col("task_id").is_in(tasks.iter().copied().map(Expr::value)))
-				.order_by(Alias::new("task_id"), Order::Asc)
-				.order_by(Alias::new("created_at"), Order::Desc)
-				.order_by(Alias::new("id"), Order::Desc)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(&mut **access.tx)
-		.await?;
-		for run in runs {
+		for run in latest_runs(access, tasks).await? {
 			sight.latest.insert(run.task_id, run.id);
 			sight.runs.insert(run.id, run);
 		}
