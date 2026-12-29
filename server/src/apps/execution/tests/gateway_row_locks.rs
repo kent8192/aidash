@@ -593,6 +593,18 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 			"_lock_event_keys('cachetenant', 'cachenode', NULL)"
 		)))
 		.to_string(PostgresQueryBuilder);
+	let hold_node_name = Query::select()
+		.expr(Expr::cust(concat!(
+			"public.aidash",
+			"_lock_node_name('cachetenant', 'cachenode')"
+		)))
+		.to_string(PostgresQueryBuilder);
+	let hold_missing_node_name = Query::select()
+		.expr(Expr::cust(concat!(
+			"public.aidash",
+			"_lock_node_name('cachetenant', 'missingnode')"
+		)))
+		.to_string(PostgresQueryBuilder);
 	let mut previous = None;
 	let mut previous_conducted_placement = None;
 	for upgrade in [false, true] {
@@ -608,6 +620,19 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 			owner
 				.execute(include_str!(
 					"../../../../migrations/identity/sql/forward/0185_cache_placement.sql"
+				))
+				.await
+				.unwrap();
+			owner
+				.execute(include_str!(
+					"../../../../migrations/identity/sql/backward/0206_node_name_row_lock.sql"
+				))
+				.await
+				.unwrap();
+			refused(&own_worker, "deployment", &hold_node_name, "42883").await;
+			owner
+				.execute(include_str!(
+					"../../../../migrations/identity/sql/forward/0206_node_name_row_lock.sql"
 				))
 				.await
 				.unwrap();
@@ -923,6 +948,18 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 			.await
 			.unwrap();
 		worker.execute(reserve.as_str()).await.unwrap();
+		assert!(
+			sqlx::query_scalar::<_, bool>(&hold_node_name)
+				.fetch_one(&mut *worker)
+				.await
+				.unwrap()
+		);
+		assert!(
+			!sqlx::query_scalar::<_, bool>(&hold_missing_node_name)
+				.fetch_one(&mut *worker)
+				.await
+				.unwrap()
+		);
 		let key: String = sqlx::query_scalar(&placement)
 			.fetch_one(&mut *worker)
 			.await
@@ -959,9 +996,28 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 			Some("42501")
 		);
 		other.rollback().await.unwrap();
+		let mut other_name = own_worker.begin().await.unwrap();
+		other_name
+			.execute("SET LOCAL aidash.scope='tenant'; SET LOCAL aidash.tenant='other'")
+			.await
+			.unwrap();
+		let denied_name = other_name
+			.execute(hold_node_name.as_str())
+			.await
+			.unwrap_err();
+		assert_eq!(
+			denied_name
+				.as_database_error()
+				.and_then(|e| e.code())
+				.as_deref(),
+			Some("42501")
+		);
+		other_name.rollback().await.unwrap();
 		refused(&preview, "deployment", &real_binding, "42501").await;
 		refused(&preview, "deployment", &placement, "42501").await;
 		refused(&egress, "deployment", &placement, "42501").await;
+		refused(&preview, "deployment", &hold_node_name, "42501").await;
+		refused(&egress, "deployment", &hold_node_name, "42501").await;
 		// Run the real worker startup projection on both role histories.
 		// SELECT * would fail before the activation consumer starts.
 		aidash_server::database::test_root(async |outside| {

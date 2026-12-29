@@ -284,20 +284,12 @@ pub(crate) async fn hold_name(
 	tenant: &str,
 	node: &str,
 ) -> Result<bool> {
-	Ok(lock_order::query_optional(
+	lock_order::gateway_found(
 		tx,
-		LockResource::NodeNames,
-		vec![LockKey::Text(node.to_owned())],
-		LockMode::KeyShare,
-		None,
-		Query::select()
-			.expr(Expr::value(1_i32))
-			.from(Alias::new("node_names"))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("name").eq(Expr::value(node)))
-			.to_owned(),
-		None,
+		lock_order::GatewayLock::NodeName {
+			tenant: tenant.to_owned(),
+			node: node.to_owned(),
+		},
 	)
-	.await?
-	.is_some())
+	.await
 }
