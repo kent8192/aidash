@@ -61,6 +61,11 @@ const BACKGROUND_GRACE: u64 = 60;
 /// How long an interpreter that does not end keeps its Pod while another cell
 /// there has no saved result.
 const CELL_RESULT_GRACE: f64 = 60.;
+/// The most output the Pod helper returns at once.
+const OUTPUT_CHUNK: usize = 262144;
+/// What an Agent reads about a command that ended with its Pod's memory.
+const OUT_OF_MEMORY: &str = "The Task Pod ran out of memory and was stopped. \
+	Files written after its last saved checkpoint are lost.";
 /// How long a request waits for Kubernetes to finish the deletion of a claim.
 pub(crate) const CLAIM_WAIT: Duration = Duration::from_secs(5);
 fn fail(code: &str) -> Failure {
@@ -879,7 +884,7 @@ impl Controller {
 			{
 				if expected <= remaining {
 					while bytes.len() < expected {
-						let n = (expected - bytes.len()).min(262144);
+						let n = (expected - bytes.len()).min(OUTPUT_CHUNK);
 						let Ok(chunk) = self
 							.helper(
 								&pod,
@@ -927,6 +932,60 @@ impl Controller {
 		}
 		r["truncated"] = json!(truncated);
 		Ok(())
+	}
+	/// Add what a running shell command printed so far to its record. Only its
+	/// stdout, which grows at its end alone, so that a reader can go on from
+	/// where it stopped. A record without it says nothing about the output.
+	pub(crate) async fn show_output(&self, r: &mut Value) -> Reply<()> {
+		if !unproven(r) || r["kind"] != "shell" {
+			return Ok(());
+		}
+		let (pod, id) = (field(r, "pod")?, field(r, "operation_id")?);
+		let limit = self.output_limit(&r["kind"]) as usize;
+		loop {
+			let from = self.printed()?.get(id).map_or(0, Vec::len);
+			let room = limit.saturating_sub(from).min(OUTPUT_CHUNK);
+			if room == 0 {
+				break;
+			}
+			let args = ["output", id, "stdout", &from.to_string(), &room.to_string()];
+			let Ok(chunk) = self.helper(pod, &args).await else {
+				return Ok(());
+			};
+			let Some(data) = chunk["data"].as_str().and_then(|s| STANDARD.decode(s).ok()) else {
+				return Ok(());
+			};
+			if data.len() > room || chunk["next_offset"] != from + data.len() {
+				return Ok(());
+			}
+			let mut printed = self.printed()?;
+			let seen = printed.entry(id.to_owned()).or_default();
+			// Another reader may have added the same bytes meanwhile.
+			if seen.len() == from {
+				seen.extend_from_slice(&data);
+			}
+			if chunk["eof"] != false || data.is_empty() {
+				break;
+			}
+		}
+		// The command may have ended meanwhile, and its record holds everything.
+		let ended = !unproven(&self.record(id)?);
+		let mut printed = self.printed()?;
+		let seen = if ended {
+			printed.remove(id)
+		} else {
+			printed.get(id).cloned()
+		};
+		drop(printed);
+		if let Some(seen) = seen {
+			r["stdout"] = json!(STANDARD.encode(seen));
+		}
+		Ok(())
+	}
+	fn printed(
+		&self,
+	) -> Reply<std::sync::MutexGuard<'_, std::collections::HashMap<String, Vec<u8>>>> {
+		self.printed.lock().map_err(|_| unavailable())
 	}
 	/// Track the processes an ended command left behind as an operation of its
 	/// own. It takes over a stop that must reach them, so the stop outlives the
@@ -979,15 +1038,39 @@ impl Controller {
 	fn settle_lost(&self, r: &mut Value) -> Reply<()> {
 		// A cell whose receipt was read waits only for the end of its interpreter.
 		if unproven(r) {
-			r["status"] = json!("interrupted");
 			// Nobody saw how the command ended (ADR 0136, ADR 0181).
 			r["outcome"] = json!("unknown");
-			r["stop_reason"] = json!("pod_lost");
+			if self.ran_out_of_memory(r)? {
+				// But Kubernetes saw what ended every process of the Pod.
+				r["status"] = json!("failed");
+				r["exit_code"] = json!(137);
+				r["stop_reason"] = json!("pod_oom");
+				r["error_code"] = json!("memory_limit_exceeded");
+				r["message"] = json!(OUT_OF_MEMORY);
+			} else {
+				r["status"] = json!("interrupted");
+				r["stop_reason"] = json!("pod_lost");
+			}
+			if let Some(seen) = self.printed()?.remove(field(r, "operation_id")?) {
+				r["stdout"] = json!(STANDARD.encode(seen));
+				r["truncated"] = json!(true);
+			}
 		}
 		r["pod_stop_confirmed"] = json!(true);
 		self.finish(r)
 	}
+	/// Whether Kubernetes said, before the Pod of this record went away, that
+	/// its memory limit ended it.
+	fn ran_out_of_memory(&self, r: &Value) -> Reply<bool> {
+		let path = self.space_file(field(r, "pod")?);
+		if !path.try_exists().map_err(|_| unavailable())? {
+			return Ok(false);
+		}
+		let state = read(&path).map_err(|_| unavailable())?;
+		Ok(state["pod_uid"] == r["pod_uid"] && state["out_of_memory"] == true)
+	}
 	fn finish(&self, r: &mut Value) -> Reply<()> {
+		self.printed()?.remove(field(r, "operation_id")?);
 		r["stop_pending"] = json!(false);
 		r["terminal_at"] = json!(now());
 		self.touch(field(r, "pod")?, field(r, "pod_uid")?)?;
@@ -2046,8 +2129,12 @@ impl Controller {
 		} else {
 			json!({"scratch_space_id":allocation(b)?})
 		};
+		let mut out_of_memory = false;
 		let uid = match self.pod(&name).await? {
-			Some(pod) => Some(pod.metadata.uid.ok_or_else(unavailable)?),
+			Some(pod) => {
+				out_of_memory = crate::task_pods::out_of_memory(&pod);
+				Some(pod.metadata.uid.ok_or_else(unavailable)?)
+			}
 			None => None,
 		};
 		if let Some(uid) = &uid {
@@ -2070,6 +2157,10 @@ impl Controller {
 					state["guard"] = guard_binding;
 					state["guard_terminated"] = json!(terminated);
 				}
+			}
+			if out_of_memory {
+				// `closing` saves it before the Pod and its status go away.
+				state["out_of_memory"] = json!(true);
 			}
 		}
 		if !state["guard"].is_null() && state["guard_terminated"] != true {

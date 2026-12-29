@@ -21,7 +21,7 @@ async fn sandbox_cpu_and_memory_limits_are_enforced_under_load(
 	assert_eq!(status, 200, "{op}");
 	// Python's MemoryError (17) or a killed process (137) completes the command;
 	// when the memory cgroup kills the whole gVisor sandbox, the Runner records
-	// the OOM-killed Task Pod's command as failed with 137 (#1382).
+	// the OOM-killed Task Pod's command as failed with 137 (#2834).
 	let memory = operation_until(
 		&c,
 		run.id,
@@ -42,7 +42,20 @@ async fn sandbox_cpu_and_memory_limits_are_enforced_under_load(
 			.contains("memory ceiling failed"),
 		"memory overcommit must fail before the sentinel"
 	);
-	let (status,op)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":memory["revision"],"command":"test \"$(cat before-memory-limit.txt)\" = saved && printf recovered"})).await;
+	// Writes after the last saved checkpoint go with the Pod that ran out of
+	// memory (ADR 0278). A Pod that outlived the command still has them.
+	let check = if memory["status"] == "completed" {
+		"test \"$(cat before-memory-limit.txt)\" = saved && printf recovered"
+	} else {
+		"test ! -e before-memory-limit.txt && printf recovered"
+	};
+	let (status, op) = common::post(
+		&c.app,
+		&c.token,
+		&path,
+		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":memory["revision"],"command":check}),
+	)
+	.await;
 	assert_eq!(status, 200, "{op}");
 	let recovered = operation_until(&c, run.id, "shell", &op["operation_id"], &["completed"]).await;
 	assert_eq!(recovered["output"], "recovered");

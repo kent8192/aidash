@@ -43,6 +43,8 @@ pub struct Controller {
 	/// When an App Pod last ended to make room for another one.
 	pub(crate) app_room: Arc<Mutex<Option<tokio::time::Instant>>>,
 	pub(crate) scripts: Arc<script::Works>,
+	/// What each running shell command has printed so far, by its operation.
+	pub(crate) printed: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
 	pub(crate) isolated_disk_wait: Arc<std::sync::Mutex<HashMap<Uuid, ScopedDiskWait>>>,
 	pub(crate) resolved_image_source: Arc<OnceLock<String>>,
 	pub(crate) storage_samples:
@@ -99,6 +101,7 @@ impl Controller {
 			isolated_lock: Default::default(),
 			app_room: Default::default(),
 			scripts: Default::default(),
+			printed: Default::default(),
 			isolated_disk_wait: Default::default(),
 			resolved_image_source,
 			storage_samples: Default::default(),
