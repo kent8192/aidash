@@ -1,7 +1,10 @@
 use super::{
 	AllowedWait, ConductorWaitDenial, ConductorWaitIntent, ConductorWaitPermit, DeniedWait,
 };
-use crate::{conductor_request::ConductorRequestLedger, topology::team::deadlock::WaitGraph};
+use crate::{
+	conductor_request::ConductorRequestLedger,
+	topology::{team::deadlock::WaitGraph, work_queue::QueueOutlook},
+};
 
 /// One consistent read of a Card: its Conductor Request ledger and its
 /// Card-wide wait graph, taken in the transaction that will commit the wait.
@@ -9,6 +12,7 @@ use crate::{conductor_request::ConductorRequestLedger, topology::team::deadlock:
 pub struct CardWaitSnapshot<'ledger> {
 	ledger: &'ledger ConductorRequestLedger,
 	graph: WaitGraph,
+	queues: Vec<QueueOutlook>,
 }
 
 impl<'ledger> CardWaitSnapshot<'ledger> {
@@ -18,7 +22,18 @@ impl<'ledger> CardWaitSnapshot<'ledger> {
 	/// waits on the Conductor.
 	pub fn new(ledger: &'ledger ConductorRequestLedger, mut graph: WaitGraph) -> Self {
 		graph.add_conductor_requests(ledger);
-		Self { ledger, graph }
+		Self {
+			ledger,
+			graph,
+			queues: Vec::new(),
+		}
+	}
+
+	/// Read the Card's Work Queues beside the awaited Tasks. Those are the seats
+	/// of a team, so no item is ever among them.
+	pub fn with_queues(mut self, queues: Vec<QueueOutlook>) -> Self {
+		self.queues = queues;
+		self
 	}
 
 	pub fn ledger(&self) -> &'ledger ConductorRequestLedger {
@@ -57,7 +72,13 @@ impl<'ledger> CardWaitSnapshot<'ledger> {
 		let targets = awaits.as_deref().unwrap_or_default();
 		let open_requests = self.ledger.conductor_may_wait().err().unwrap_or_default();
 		let cycle = self.graph.check_hypothetical_conductor_wait(targets);
-		let gaps = self.graph.find_unresolvable_for_conductor_wait(targets);
+		// A Conductor that completes the Card waits for no queue.
+		let queues = if awaits.is_some() {
+			self.queues.as_slice()
+		} else {
+			&[]
+		};
+		let gaps = self.graph.find_unresolvable_beside_queues(targets, queues);
 		let denial = ConductorWaitDenial {
 			card,
 			denied,

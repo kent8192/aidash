@@ -4,9 +4,11 @@
 pub mod delivery;
 pub mod execution;
 pub mod follow_up;
+mod outlook;
 mod pilot;
 pub mod resolver;
 
+pub use outlook::QueueOutlook;
 pub use pilot::PilotOccasion;
 pub use resolver::{
 	ItemActivity, ItemWaitResolver, ParticipantActivity, ParticipantWaitResolver,
@@ -264,6 +266,12 @@ impl AimdScaler {
 			limit = limit.min(cap.max(1));
 		}
 		limit
+	}
+
+	/// Whether a full window still grows by itself, after a quiet round at the latest.
+	fn may_grow(&self) -> bool {
+		self.max_concurrency
+			.is_none_or(|cap| self.effective_limit() < cap)
 	}
 
 	fn reset_round(&mut self, now: DateTime<Utc>) {
@@ -1266,16 +1274,9 @@ impl WorkQueueState {
 			.count()
 	}
 
-	/// Items that occupy a slot: the running ones, and those that wait while
-	/// one of their Participants still works.
+	/// The number of items that occupy a slot.
 	pub fn running_count(&self) -> usize {
-		self.items
-			.values()
-			.filter(|item| {
-				item.status == QueueItemStatus::Running
-					|| (item.keeps_slot && !item.status.is_terminal())
-			})
-			.count()
+		self.items.values().filter(|item| item.holds_slot()).count()
 	}
 
 	/// Whether every allowed slot is running (the `window_full` evaluation signal).
@@ -2417,6 +2418,12 @@ impl QueueItemRecord {
 		self.parked_intervention_kind = None;
 	}
 
+	/// Whether the item occupies a slot: it runs, or it waits while one of its
+	/// Participants still works.
+	fn holds_slot(&self) -> bool {
+		self.status == QueueItemStatus::Running || (self.keeps_slot && !self.status.is_terminal())
+	}
+
 	/// Whether the item waits for a profile hold or for a reconciliation.
 	pub(super) fn parked(&self) -> bool {
 		!self.status.is_terminal()
@@ -2480,6 +2487,7 @@ mod tests {
 		PilotGateStatus, PilotInterventionReason, PilotVerificationOutcome, Sha256Digest,
 		UnverifiableReason, VerificationAuthority,
 	};
+	use crate::topology::team::deadlock::WaitNode;
 
 	fn spec(id: &str) -> QueueItemSpec {
 		QueueItemSpec {
@@ -4432,6 +4440,85 @@ mod tests {
 		assert!(q.is_pilot_item("w3-3"), "a new configuration samples again");
 		assert_eq!(q.pilot_admission("w3-4", late), WAITS_FOR_PILOT);
 		assert_eq!(q.next_dispatch_batch(admit(late)), vec!["w3-3"]);
+	}
+
+	#[test]
+	fn a_wave_behind_its_pilot_goes_on_until_somebody_has_to_decide() {
+		let mut q = WorkQueueState::new("wave", Some(4));
+		activate(
+			&mut q,
+			PilotGateConfig {
+				bulk_threshold: 1,
+				max_repair_attempts: 2,
+				unverifiable_deadline_secs: 60,
+			},
+		);
+		accept_wave(&mut q, &["a", "b", "c"].map(String::from), t(0));
+		let doc = serde_json::from_value(serde_json::json!({
+			"participants": [], "threads": [], "entry_points": [], "exit_points": [],
+			"why_entry_exit": "Nobody takes the results"
+		}))
+		.unwrap();
+		let outlook =
+			|q: &WorkQueueState, now| QueueOutlook::new(None, &doc, q, &BTreeMap::new(), now);
+		let item = |id: &str| WaitNode::queue_item("wave", id);
+		// The sample starts. It alone lets others start.
+		assert_eq!(
+			outlook(&q, t(0)),
+			QueueOutlook {
+				starts: true,
+				waiting: ["a", "b", "c"].map(item).to_vec(),
+				..Default::default()
+			}
+		);
+		let attempt_id = start_attempt(&mut q, "a", t(0));
+		q.items.get_mut("a").unwrap().status = QueueItemStatus::Running;
+		let rest = QueueOutlook {
+			waiting: ["b", "c"].map(item).to_vec(),
+			..Default::default()
+		};
+		assert_eq!(
+			outlook(&q, t(0)),
+			QueueOutlook {
+				under_way: vec![item("a")],
+				..rest.clone()
+			}
+		);
+		// While it waits for a correction it has no slot, but still starts first.
+		let mut parked = q.clone();
+		let sample = parked.items.get_mut("a").unwrap();
+		(sample.status, sample.awaiting_correction) = (QueueItemStatus::Pending, true);
+		assert_eq!(
+			outlook(&parked, t(0)),
+			QueueOutlook {
+				takes_more: true,
+				waiting: ["a", "b", "c"].map(item).to_vec(),
+				..Default::default()
+			}
+		);
+		// The host checks a settled sample, and again while nobody can read it.
+		end_attempt(&mut q, "a", attempt_id, AttemptEnd::Succeeded, t(0));
+		let starts = QueueOutlook {
+			starts: true,
+			takes_more: true,
+			..rest.clone()
+		};
+		assert_eq!(outlook(&q, t(0)), starts);
+		conclude(
+			&mut q,
+			CheckFinding::Unverifiable {
+				reason: UnverifiableReason::PermissionPending,
+			},
+			t(0),
+		);
+		assert_eq!(outlook(&q, t(59)), starts);
+		assert_eq!(
+			outlook(&q, t(60)),
+			QueueOutlook {
+				held: vec![item("b")],
+				..rest
+			}
+		);
 	}
 
 	#[test]
