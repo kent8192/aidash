@@ -926,19 +926,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn concurrent_publishers_cannot_regress_the_redis_pointer() {
-		use reinhardt::test::testcontainers::{
-			GenericImage,
-			core::{IntoContainerPort, WaitFor},
-			runners::AsyncRunner,
-		};
-		let redis = GenericImage::new("redis", "8.0.0")
-			.with_exposed_port(6379.tcp())
-			.with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
-			.start()
-			.await
-			.unwrap();
-		let port = redis.get_host_port_ipv4(6379).await.unwrap();
-		let url = format!("redis://127.0.0.1:{port}");
+		let (_redis, url) = aidash_test_infra::redis::start_redis().await;
 		let first = JournalCache::with_redis(&url, Some(Duration::from_secs(60)), 1)
 			.await
 			.unwrap();
