@@ -199,6 +199,43 @@ async fn legacy_runs_without_either_scoped_grant_leave_cancellation_to_the_exist
 	);
 	assert!(repository.saved.lock().unwrap().is_empty());
 }
+/// The step publishes the saved answer instead, so the cancel must not end the
+/// Run first. Without a saved answer the cancel ends it as before.
+#[rstest]
+#[case::saved_answer(true, true, false)]
+#[case::answer_not_fenced(false, true, true)]
+#[case::no_answer(true, false, true)]
+#[tokio::test]
+async fn a_saved_completion_is_left_for_the_step_to_publish(
+	repository: Repository,
+	mut run: Run,
+	#[case] finalizing: bool,
+	#[case] answered: bool,
+	#[case] cancelled: bool,
+) {
+	run.state = RunState::ToolCall(Box::new(aidash_domain::run_state::ToolCallState {
+		finalizing,
+		..Default::default()
+	}));
+	run.context.final_completion = answered.then(|| {
+		Box::new(aidash_domain::deliverable::Completion::new(
+			run.task_id,
+			"key",
+			"Done.".into(),
+			None,
+		))
+	});
+	let ended = crate::OutsideTx::test_root(async |outside| {
+		cancel_if_scoped(outside, &repository, &run, id(5)).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(ended, cancelled);
+	assert_eq!(
+		repository.saved.lock().unwrap().len(),
+		usize::from(cancelled)
+	);
+}
 #[rstest]
 #[case::remote_grant("remote_grant", true)]
 #[case::receiver_save("save", true)]

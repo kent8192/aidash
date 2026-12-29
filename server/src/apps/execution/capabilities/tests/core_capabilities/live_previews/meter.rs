@@ -33,6 +33,10 @@ impl UsageEvents for Usage {
 async fn pod_time_includes_serving_a_preview_after_the_run_completes(
 	#[future] preview_fixture: CoreFixture,
 ) {
+	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
+		super::scratch_patch::with_runner_profile().await;
+		return;
+	}
 	let c = preview_fixture.await;
 	let run = admit(&c).await;
 	let pod = pod_web_server().await;

@@ -1277,12 +1277,9 @@ async fn registration_reads_the_stored_copy_and_another_tenant_cannot(
 	};
 	let (owned, foreign) = (read("acme").await, read("globex").await);
 	// The Registry's own scope (the ORM path) decides the same way.
-	let entry: aidash_server::registry::Entry = serde_json::from_value(plugin_agent(
-		"orm",
-		"Help",
-		std::slice::from_ref(&reference),
-	))
-	.unwrap();
+	let mut entry = plugin_agent("orm", "Help", std::slice::from_ref(&reference));
+	entry["config"]["exposure"] = json!({"version":"deferred@1"});
+	let entry: aidash_server::registry::Entry = serde_json::from_value(entry).unwrap();
 	let orm_owned = aidash_server::database::test_root(async |outside| {
 		fixture
 			.runtime

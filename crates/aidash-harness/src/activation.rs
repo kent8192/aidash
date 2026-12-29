@@ -25,6 +25,9 @@ pub struct Settings {
 	pub status: Duration,
 	pub test_pause_file: Option<PathBuf>,
 	pub test_after_ack_pause_file: Option<PathBuf>,
+	/// Recovery runs once per `recovery` or `fallback`, whatever falls due or commits
+	/// in between, so that a test sees what the broker alone delivers.
+	pub test_fixed_recovery: bool,
 }
 #[derive(Default)]
 struct RecoveryPace {
@@ -171,6 +174,9 @@ impl Runtime {
 	/// Records a monotonic epoch before notifying so notifications arriving
 	/// mid-scan or between state check and sleep are never lost (ADR 0257 §3).
 	pub fn notify_recovery(&self) {
+		if self.settings.test_fixed_recovery {
+			return;
+		}
 		self.recovery_pace
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -623,7 +629,7 @@ impl Runtime {
 						}
 						continue;
 					} else {
-						let delay = idle_delay.unwrap_or_else(|| {
+						let due = idle_delay.unwrap_or_else(|| {
 							activation::bounded_recovery_sleep(
 								chrono::Utc::now(),
 								WakeDeadlines::default(),
@@ -631,7 +637,11 @@ impl Runtime {
 								cadence,
 							)
 						});
-						guard.finish_idle(delay);
+						guard.finish_idle(if self.settings.test_fixed_recovery {
+							cadence
+						} else {
+							due
+						});
 						if let Err(error) = result {
 							tracing::warn!(%error,"activation recovery deferred");
 							outside.continue_after(error)?;

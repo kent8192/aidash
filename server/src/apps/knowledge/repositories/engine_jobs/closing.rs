@@ -9,6 +9,7 @@ use aidash_domain::{
 	run_state::RunState,
 };
 use chrono::DateTime;
+use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model as _};
 use serde_json::json;
 use std::{
 	collections::{BTreeMap, BTreeSet},
@@ -17,7 +18,7 @@ use std::{
 
 use crate::apps::{
 	execution::models::context_journal::RunContextJournal,
-	knowledge::services::memory_models::Models,
+	knowledge::{models::memory_banks::MemoryRunBinding, services::memory_models::Models},
 };
 use aidash_application::memory::{
 	dreaming::{PARALLELISM, Slice, slices},
@@ -622,6 +623,16 @@ pub(super) async fn schedule_run(
 		})
 	})
 	.await?;
+	// So does the memory of a Run that never used it: creating its binding and bank takes
+	// about a quarter of the time the settlement below has (#2799).
+	leased_settlement::settle_prepared!("engine_job_closing_binding", SETTLE_POLICY, |clock| {
+		Access::scoped(outside, store, &identity, async |access| {
+			access.worker();
+			access.use_node(node.clone()).await?;
+			settle_memory(store, &mut Lease::Inherited(access), id, &clock).await
+		})
+	})
+	.map_err(SettlementError::into_error)?;
 	leased_settlement::settle_prepared!("engine_job_closing_schedule", SETTLE_POLICY, |clock| {
 		Access::scoped(outside, store, &identity, async |access| {
 			access.worker();
@@ -645,16 +656,8 @@ async fn finish_without_extraction(
 	guard.settle(lease.tx().as_mut(), result).await
 }
 
-async fn prepare(
-	store: &Store,
-	lease: &mut Lease<'_>,
-	id: Uuid,
-	node: &aidash_domain::nodes::NodeName,
-	duty: DutyPin,
-	clock: &leased_settlement::SettlementClock,
-) -> Result<()> {
-	use aidash_domain::registry::bindings::memory_defaults;
-	use reinhardt::query::{BinOper, types::PgBinOper};
+/// The ended Run, if the caller may read it and everything it read.
+async fn ended_run(store: &Store, lease: &mut Lease<'_>, id: Uuid) -> Result<Run> {
 	let run: Run = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -678,6 +681,76 @@ async fn prepare(
 			aidash_domain::ForbiddenReason::NotVisible,
 		));
 	}
+	Ok(run)
+}
+
+/// The binding of a Run that uses Built-in Memory.
+async fn builtin_binding(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	run: &Run,
+) -> Result<Option<aidash_domain::memory::Binding>> {
+	use aidash_domain::registry::bindings::memory_defaults;
+	let binding = super::super::bindings::for_run(store, lease, run).await?;
+	Ok(binding.filter(|binding| {
+		binding.provider.id == memory_defaults::MEMORY_ID
+			&& binding.provider.version == memory_defaults::VERSION
+	}))
+}
+
+/// Create the binding and the bank that [`prepare`] is about to need, if the
+/// Run has no binding yet. `prepare` still decides what is learnt.
+async fn settle_memory(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	id: Uuid,
+	clock: &leased_settlement::SettlementClock,
+) -> Result<()> {
+	let bound = MemoryRunBinding::objects()
+		.filter(MemoryRunBinding::field_run_id().eq(id))
+		.count_with_executor(lease.tx().as_mut())
+		.await
+		.map_err(FrameworkError::from)?
+		!= 0;
+	if bound {
+		return Ok(());
+	}
+	let run = ended_run(store, lease, id).await?;
+	lock_thread_with_deadline(
+		lease,
+		Some(&clock.start()),
+		"engine_job_closing_binding",
+		run.thread_id,
+		true,
+	)
+	.await?;
+	let Some(binding) = builtin_binding(store, lease, &run).await? else {
+		return Ok(());
+	};
+	let policy =
+		crate::semantic::native_memory::policy(lease, &binding.bank.tenant, &binding.provider)
+			.await?;
+	if policy.learn_from_runs {
+		let bank = Bank {
+			participant: None,
+			..binding.bank
+		};
+		repository::bank_id(lease, &bank, true).await?;
+		crate::semantic::native_memory::scope(store, lease, &bank, "memory.write").await?;
+	}
+	Ok(())
+}
+
+async fn prepare(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	id: Uuid,
+	node: &aidash_domain::nodes::NodeName,
+	duty: DutyPin,
+	clock: &leased_settlement::SettlementClock,
+) -> Result<()> {
+	use reinhardt::query::{BinOper, types::PgBinOper};
+	let run = ended_run(store, lease, id).await?;
 	// Recheck the full chain of Run reads on every attempt, in this same
 	// transaction. The short settlement covers the first Thread fence through
 	// enqueue or a decision to skip, including publication and commit.
@@ -692,11 +765,7 @@ async fn prepare(
 	.await?;
 	// ADR 0243 distinguishes an ineligible Run from a failed extraction.
 	// Binding errors must still abort the settlement so discovery can retry.
-	let binding = super::super::bindings::for_run(store, lease, &run).await?;
-	let Some(binding) = binding.filter(|binding| {
-		binding.provider.id == memory_defaults::MEMORY_ID
-			&& binding.provider.version == memory_defaults::VERSION
-	}) else {
+	let Some(binding) = builtin_binding(store, lease, &run).await? else {
 		return finish_without_extraction(lease, id, deadline).await;
 	};
 	let job = crate::semantic::native_memory::request_id(
@@ -822,7 +891,6 @@ pub(crate) async fn settle_unbound_run(
 			let deadline = leased_settlement::active();
 			started = deadline.is_some();
 			if expire_before_commit {
-				use reinhardt::db::orm::Model;
 				assert!(result.is_ok(), "preparation failed: {result:?}");
 				let mut lease = Lease::Inherited(&mut access);
 				let journal = RunContextJournal::objects()

@@ -24,6 +24,12 @@ pub async fn cancel_if_scoped(
 	if !repository.local_grant(outside, &run.metadata()).await? {
 		return Ok(false);
 	}
+	// A saved completion has already chosen how the Task ends. The step still
+	// checks the Run's authority, then publishes exactly that answer.
+	if run.context.final_completion.is_some() && run.state.tool().is_ok_and(|tool| tool.finalizing)
+	{
+		return Ok(false);
+	}
 	repository.cancel_local(run, token).await?;
 	Ok(true)
 }

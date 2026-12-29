@@ -1435,7 +1435,9 @@ async fn goal_feedback_precedes_the_single_judged_completion(
 		assert!(data.contains(goal));
 		if judgments == 1 {
 			assert!(data.contains("First draft."));
-			Reply::Text(r#"{"verdict":"not_yet","reason":"Check the missing chart"}"#)
+			Reply::Text(
+				r#"{"verdict":"not_yet","reason":"Check the missing chart","unmet_criterion":"The chart status is stated","correction":"Check the missing chart"}"#,
+			)
 		} else {
 			assert!(data.contains("Reviewed the chart status."));
 			match verdict {
@@ -1923,24 +1925,35 @@ async fn explicit_skill_source_delivers_attributed_data_until_approval_is_withdr
 	policy["subjects"][aidash_server::domain::qualified_agent(&node, "research", &agent.version)] =
 		json!({"kind":"agent","node":node.node});
 	common::replace_policy(&d.c.f.store, "acme", policy).await;
+	// A Skill reaches the model only after it is loaded (ADR 0250). The last
+	// call keeps the Run open while the Approval is withdrawn.
 	d.script(|_, context| {
-		if events(context).is_empty() {
-			Reply::Call("capability_search", json!({"query":"skill"}))
-		} else {
-			Reply::Text("Read the available Skills.")
+		let direct = skill_named(context, "analysis");
+		match events(context).len() {
+			0 | 3 => Reply::Call("capability_search", json!({"query":"analysis"})),
+			loaded @ (1 | 2) => Reply::Call(
+				"capability_load",
+				json!({"alias":direct[loaded - 1]["alias"]}),
+			),
+			_ => Reply::Text("Read the available Skills."),
 		}
 	});
 
 	let run = d.delegate(d.c.task, &agent.version).await;
-	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-	while d.requests().is_empty() {
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+	while d.requests().len() < 4 {
 		d.step().await;
-		assert!(tokio::time::Instant::now() < deadline, "no first inference");
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the Skills were not loaded"
+		);
 	}
 	let requests = d.requests();
-	assert_eq!(requests.len(), 1);
-	let first = &requests[0];
-	let context = common::captured_context(first);
+	assert_eq!(requests.len(), 4);
+	for body in &requests {
+		assert!(!instructions(body).contains(DIRECT_BODY));
+	}
+	let context = common::captured_context(&requests[3]);
 	let sources = context["snapshot"]["context_sources"].as_array().unwrap();
 	let mut seen = BTreeSet::new();
 	for item in sources
@@ -1952,13 +1965,15 @@ async fn explicit_skill_source_delivers_attributed_data_until_approval_is_withdr
 			source.version
 		);
 		assert_eq!(item["trust"], "data");
-		let metadata: Value = serde_json::from_str(item["content"].as_str().unwrap()).unwrap();
-		let id = metadata["skill_id"].as_str().unwrap();
-		assert!(seen.insert(id.to_owned()), "duplicate Skill {id}");
-		assert!(!instructions(first).contains(id));
+		let content = item["content"].as_str().unwrap();
+		assert!(content.contains(DIRECT_BODY), "{content}");
+		let id = ids
+			.iter()
+			.find(|id| content.contains(id.as_str()))
+			.unwrap_or_else(|| panic!("no Skill ID: {content}"));
+		assert!(seen.insert(id.clone()), "duplicate Skill {id}");
 	}
 	assert_eq!(seen, ids);
-	assert!(instructions(first).contains(GUIDE_BODY));
 
 	let revision = catalog_revision(&d.c, &json!(source.id), &json!(source.version)).await;
 	let (status, revoked) = common::post(&d.c.app, &d.c.token, "/api/authorization/acme/catalog",
@@ -1968,7 +1983,7 @@ async fn explicit_skill_source_delivers_attributed_data_until_approval_is_withdr
 	assert_ne!(ended.phase(), RunPhase::Completed);
 	assert_eq!(
 		d.requests().len(),
-		1,
+		4,
 		"no inference with withdrawn Skill data"
 	);
 	d.close().await;
@@ -2057,10 +2072,7 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 
 	d.script(move |_, context| match events(context).len() {
 		0 => Reply::Call("capability_search", json!({"query":"Skill authoring"})),
-		1 => Reply::Call(
-			"capability_load",
-			json!({"alias":authoring["alias"],"digest":authoring["digest"]}),
-		),
+		1 => Reply::Call("capability_load", json!({"alias":authoring["alias"]})),
 		_ => Reply::Text("Refused as expected."),
 	});
 	let finished = d.drive(handoff.agent_run.id).await;

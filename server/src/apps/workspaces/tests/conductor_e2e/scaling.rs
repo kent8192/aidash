@@ -110,7 +110,9 @@ fn serve(plan: Shared) -> impl FnMut(&Value) -> Option<Value> + Send + 'static {
 				return Some(turn);
 			}
 			return Some(if text.contains("You judge whether a task") {
-				say(r#"{"verdict":"not_yet","reason":"The items are still running."}"#)
+				say(
+					r#"{"verdict":"not_yet","reason":"The items are still running.","unmet_criterion":"Every item has a result","correction":"Wait for the items"}"#,
+				)
 			} else {
 				say("Waiting for the items.")
 			});
@@ -745,12 +747,20 @@ async fn slow_start_doubles_once_per_evaluation_after_a_full_round_of_responses(
 ) {
 	let (s, _) = open_queue(&fixture, 16, None).await;
 	let mut now = folded_queue(&s).await.last_evaluated_at.unwrap();
-	let mut completed = 0;
+	let worker = worker(&s);
+	let mut given = 0;
 	let grown = loop {
-		completed += 1;
-		settled(&s, completed).await;
-		let given = responses(&s).await;
-		assert_eq!(given, completed as i64, "one response per completed item");
+		// The worker takes the running items in turn, so this follows their
+		// responses and not the completed items.
+		let expected = given + 1;
+		for _ in 0..80 {
+			tick(&worker).await;
+			given = responses(&s).await;
+			if given >= expected {
+				break;
+			}
+		}
+		assert_eq!(given, expected, "a worker step gives one response");
 		// Replay the normal evaluation cadence around each real response.
 		// Between passes, a loaded CI host can spend more than the permitted
 		// gap driving one item even though the production loop runs separately.
@@ -785,7 +795,7 @@ async fn slow_start_doubles_once_per_evaluation_after_a_full_round_of_responses(
 			assert_eq!(n(&q, "running"), 8, "the doubled window is filled: {q}");
 			break q;
 		}
-		assert!(completed < 8, "no growth after {given} responses: {q}");
+		assert!(given < 8, "no growth after {given} responses: {q}");
 	};
 	assert_eq!(n(&grown, "total"), 16);
 	// Once per evaluation, however many responses: an immediate second pass
@@ -2999,6 +3009,22 @@ struct UpstreamSource {
 	file_id: Uuid,
 }
 
+/// Deliver a record to `run` before the fixture records that it read it. The product records no
+/// read without a delivery, and an undelivered read hides the Run from everyone (ADR 0221).
+async fn deliver_read(driver: &sqlx::PgPool, run: Uuid, thread: Uuid, kind: &str, id: Uuid) {
+	sqlx::query(
+		"INSERT INTO authorization_run_inputs (run_id,tenant,thread_id,resource_kind,resource_id,walk,created_at) \
+		 VALUES ($1,'acme',$2,$3,$4,'producer',now()) ON CONFLICT DO NOTHING",
+	)
+	.bind(run)
+	.bind(thread)
+	.bind(kind)
+	.bind(id)
+	.execute(driver)
+	.await
+	.unwrap();
+}
+
 async fn insert_upstream_source(
 	s: &Scenario,
 	root: &Run,
@@ -3125,6 +3151,7 @@ async fn insert_upstream_source(
 	.execute(driver)
 	.await
 	.unwrap();
+	deliver_read(driver, run_id, thread_id, "message", message_id).await;
 	sqlx::query(
 		"INSERT INTO authorization_run_reads (run_id,tenant,thread_id,resource_kind,resource_id) \
 		 VALUES ($1,'acme',$2,'message',$3)",
@@ -3200,6 +3227,7 @@ async fn insert_upstream_source(
 		.execute(driver)
 		.await
 		.unwrap();
+		deliver_read(driver, run_id, thread_id, "drive_file", file_id).await;
 		sqlx::query(
 			"INSERT INTO drive_run_reads (id,tenant,thread_id,run_id,entry_id) VALUES ($1,'acme',$2,$3,$4)",
 		)
@@ -3304,6 +3332,14 @@ async fn attach_member_upstream(
 	.execute(driver)
 	.await
 	.unwrap();
+	deliver_read(
+		driver,
+		member_run,
+		upstream.thread_id,
+		"run",
+		upstream.run_id,
+	)
+	.await;
 	sqlx::query(
 		"INSERT INTO authorization_run_reads (run_id,tenant,thread_id,resource_kind,resource_id) \
 		 VALUES ($1,'acme',$2,'run',$3)",
@@ -4053,6 +4089,14 @@ async fn plan_reads_hide_restricted_deliveries_and_never_mix_reopened_attempts(
 					p1_thread,
 				)
 				.await;
+				deliver_read(
+					&hook_driver,
+					clean_run,
+					restricted_thread,
+					"drive_file",
+					restricted_file,
+				)
+				.await;
 				sqlx::query(
 					"INSERT INTO drive_run_reads (id,tenant,thread_id,run_id,entry_id) VALUES ($1,'acme',$2,$3,$4)",
 				)
@@ -4063,12 +4107,15 @@ async fn plan_reads_hide_restricted_deliveries_and_never_mix_reopened_attempts(
 				.execute(&hook_driver)
 				.await
 				.unwrap();
+				let clean_thread =
+					clean_thread_of(restricted_thread, clean_run, &hook_driver).await;
+				deliver_read(&hook_driver, run_b, clean_thread, "run", clean_run).await;
 				sqlx::query(
 					"INSERT INTO authorization_run_reads (run_id,tenant,thread_id,resource_kind,resource_id) \
 					 VALUES ($1,'acme',$2,'run',$3)",
 				)
 				.bind(run_b)
-				.bind(clean_thread_of(restricted_thread, clean_run, &hook_driver).await)
+				.bind(clean_thread)
 				.bind(clean_run)
 				.execute(&hook_driver)
 				.await

@@ -663,25 +663,7 @@ impl Executor<'_> {
 		step: &SeatStep<'_>,
 	) -> Result<()> {
 		let task = step.home.task(outside).await?;
-		let mut waiting = false;
-		for id in &task.dependencies {
-			let dependency: Task = serde_json::from_value(
-				step.home
-					.read_record(outside, "task", &id.to_string())
-					.await?,
-			)?;
-			if matches!(
-				dependency.status,
-				TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Abandoned
-			) {
-				return Err(Error::Invalid(format!(
-					"dependency {} is {}",
-					dependency.id, dependency.status
-				)));
-			}
-			waiting |= dependency.status != TaskStatus::Completed;
-		}
-		if waiting {
+		if super::waits_for_prerequisites(step.home, outside, &task).await? {
 			run.state = RunState::Waiting(Box::new(WaitingState::Dependencies {
 				wake_at: Utc::now() + chrono::Duration::seconds(2),
 				resume: ReadyState {},

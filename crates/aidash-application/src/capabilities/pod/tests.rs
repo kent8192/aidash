@@ -909,6 +909,43 @@ async fn a_full_queue_shows_its_reason_until_the_command_is_admitted() {
 	assert!(active.result.get("waiting_reason").is_none());
 }
 
+/// Only a command that was never sent ends here; the Runner still answers for
+/// one it already holds (#2810).
+#[rstest::rstest]
+#[case::never_sent("prepared", "failed", 1)]
+#[case::already_sent("submitted", "submitted", 0)]
+#[tokio::test]
+async fn a_refused_first_pod_ends_only_the_commands_that_wait_for_it(
+	#[case] state: &str,
+	#[case] ended: &str,
+	#[case] saves: usize,
+) {
+	let (repository, runtime) = repository(operation(SHELL, state));
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			super::refuse_waiting(
+				outside,
+				&repository,
+				vec![Uuid::from_u128(7)],
+				ExecutionPodErrorCode::AdmissionFailed,
+				"no capacity class",
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
+	let operation = repository.operation.lock().unwrap();
+	assert_eq!(operation.state.as_str(), ended);
+	assert_eq!(repository.saves.lock().unwrap().len(), saves);
+	if saves == 1 {
+		assert_eq!(operation.result["error"]["code"], "ADMISSION_FAILED");
+		assert_eq!(operation.result["effects_may_have_occurred"], false);
+	}
+	assert!(runtime.calls().is_empty());
+}
+
 #[tokio::test]
 async fn a_new_placement_within_the_wait_sends_the_command() {
 	let (repository, runtime) = repository(operation(SHELL, "prepared"));

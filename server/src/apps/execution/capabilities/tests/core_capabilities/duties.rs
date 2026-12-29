@@ -1757,42 +1757,15 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 		ScriptReply::TimedOut => Some("COMMAND_TIMED_OUT"),
 		ScriptReply::NeverRan => Some("the script did not run: base64: command not found"),
 	};
-	// The observation poll lists the Pod this mock accepted as started and
-	// ready, with its claim (#1731 contract).
-	let pod = Arc::new(std::sync::Mutex::new(None::<Value>));
-	let observed_pod = Arc::clone(&pod);
+	let pod = ObservedPod::new("duty-claim");
+	let observed = pod.clone();
 	runner.handle(
-		rest::get("/v3/task-pods/observations").respond_with(move |_| {
-			let pods: Vec<_> = observed_pod.lock().unwrap().iter().cloned().collect();
-			let volumes: Vec<_> = pods
-				.iter()
-				.map(
-					|pod| json!({"task_layer_id": pod["task_layer_id"], "claim_uid": "duty-claim", "bytes": null}),
-				)
-				.collect();
-			MockResponse::json(json!({
-				"boot": Uuid::from_u128(1), "next": 0,
-				"observed_at": chrono::Utc::now().timestamp(),
-				"settled_at": chrono::Utc::now().timestamp(), "complete": true,
-				"snapshot": {"pods": pods, "volumes": volumes,
-					"nodes": [{"name": "duty-node", "uid": "n", "boot_id": "b"}]},
-				"observations": [],
-			}))
-		}),
+		rest::get("/v3/task-pods/observations")
+			.respond_with(move |_| MockResponse::json(observed.observations())),
 	);
 	runner.handle(
 		rest::post("/v3/tasks/:task/pods/ensure").respond_with(move |request| {
-			let body: Value = request.body_json().unwrap();
-			let placement = &body["placement"];
-			*pod.lock().unwrap() = Some(json!({
-				"pod_id": placement["pod_id"], "task_layer_id": placement["layer_id"],
-				"pod_generation": body["pod_generation"], "task_generation": body["task_generation"],
-				"uid": "duty-pod", "node": "duty-node", "ready": true, "claim_uid": "duty-claim",
-				"reservation": null, "capacity": null,
-			}));
-			MockResponse::json(
-				json!({"protocol":"aidash-runner/3","pod":"duty-pod","claim":"duty-claim"}),
-			)
+			MockResponse::json(pod.ensure(&request.body_json().unwrap()))
 		}),
 	);
 	// A snapshot streams the mock's empty upper as an archive: two zero

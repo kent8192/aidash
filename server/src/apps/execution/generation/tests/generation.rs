@@ -482,6 +482,10 @@ async fn unpinned_drive_search_returns_paths_twice_without_spending_the_embeddin
 	.await;
 	assert_eq!(status, 200, "{approval}");
 	let mut spec = definition(&app, &token).await;
+	common::expose_every_tool(
+		f.config.deployment.as_str(),
+		&mut spec["template"]["config"],
+	);
 	spec["approval_required"] = json!(false);
 	spec["embedding"] = json!({"provider":provider,"calls_per_agent":1,"call_budget":1});
 	let (status, policy) = post(
@@ -1314,7 +1318,8 @@ async fn worker_can_request_nested_generation_without_dropping_parent_authority(
 	spec["approval_required"] = json!(false);
 	spec["template"]["binding_normalization"] = Value::Null;
 	spec["template"]["config"]["bindings"].as_array_mut().unwrap().push(json!({
-		"kind":"tool", "target":{"registry_deployment":f.config.deployment,"id":assignment_tool["id"],"version":assignment_tool["version"]}
+		"kind":"tool", "target":{"registry_deployment":f.config.deployment,"id":assignment_tool["id"],"version":assignment_tool["version"]},
+		"exposure":"eager"
 	}));
 	assert_eq!(
 		app.post_as(

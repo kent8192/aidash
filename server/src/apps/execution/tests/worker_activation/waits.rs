@@ -337,7 +337,7 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	agent.config["bindings"].as_array_mut().unwrap().extend(offered.iter().map(|group| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":group.bundle.id,"version":group.bundle.version},"narrow":{}})));
+	agent.config["bindings"].as_array_mut().unwrap().extend(offered.iter().map(|group| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":group.bundle.id,"version":group.bundle.version},"narrow":{},"exposure":"eager"})));
 	let (status, body) = request(&app, &token, "POST", "/api/registry", json!(agent)).await;
 	assert_eq!(status, 200, "{body}");
 	let (status, body) = request(&app, &token, "POST", "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.1.0"},"expected_revision":0,"enabled":true})).await;

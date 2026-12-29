@@ -3633,6 +3633,7 @@ pub(crate) fn activation_driver(
 			status: settings.status,
 			test_pause_file: settings.test_pause_file,
 			test_after_ack_pause_file: settings.test_after_ack_pause_file,
+			test_fixed_recovery: settings.test_fixed_recovery,
 		},
 		worker,
 	)
