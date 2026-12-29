@@ -83,7 +83,7 @@ pub fn repeated(statements: &[String]) -> String {
 		*counts.entry(shape).or_default() += 1;
 	}
 	let mut counts: Vec<_> = counts.into_iter().filter(|(_, count)| *count > 1).collect();
-	counts.sort_by(|a, b| b.1.cmp(&a.1));
+	counts.sort_by_key(|count| std::cmp::Reverse(count.1));
 	counts
 		.iter()
 		.map(|(shape, count)| format!("\n{count} x {shape}"))
