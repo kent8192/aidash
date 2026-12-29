@@ -1,0 +1,2128 @@
+{
+  "JsonObject": { "type": "object" },
+  "Session": {
+    "type": "object",
+    "properties": {
+      "identity_id": { "type": "string" },
+      "display_name": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "email": { "anyOf": [{ "type": "string" }, { "const": null }] }
+    },
+    "required": ["identity_id", "display_name", "email"]
+  },
+  "WorkspaceKind": {
+    "anyOf": [{ "const": "personal" }, { "const": "shared" }]
+  },
+  "Workspace": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "slug": { "type": "string" },
+      "label": { "type": "string" },
+      "kind": { "$ref": "#/components/schemas/WorkspaceKind" },
+      "owner_identity_id": { "type": "string" },
+      "dreaming_enabled": { "type": "boolean" },
+      "monthly_budget_nanocredits": {
+        "anyOf": [{ "type": "number" }, { "const": null }]
+      },
+      "created_at": { "type": "string" },
+      "updated_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "slug",
+      "label",
+      "kind",
+      "owner_identity_id",
+      "dreaming_enabled",
+      "monthly_budget_nanocredits",
+      "created_at",
+      "updated_at"
+    ]
+  },
+  "WorkspacePatch": {
+    "type": "object",
+    "properties": {
+      "label": { "type": "string" },
+      "dreaming_enabled": { "type": "boolean" },
+      "monthly_budget_nanocredits": {
+        "anyOf": [{ "type": "number" }, { "const": null }]
+      }
+    }
+  },
+  "Member": {
+    "type": "object",
+    "properties": {
+      "identity_id": { "type": "string" },
+      "role": { "anyOf": [{ "const": "owner" }, { "const": "member" }] },
+      "display_name": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "email": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "joined_at": { "type": "string" }
+    },
+    "required": ["identity_id", "role", "display_name", "email", "joined_at"]
+  },
+  "HistoryDisclosure": {
+    "type": "object",
+    "properties": { "history_disclosure_accepted": { "const": true } },
+    "required": ["history_disclosure_accepted"]
+  },
+  "Invitation": {
+    "type": "object",
+    "properties": {
+      "token": { "type": "string" },
+      "expires_at": { "type": "string" }
+    },
+    "required": ["token", "expires_at"]
+  },
+  "Connection": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "name": { "type": "string" },
+      "provider": { "type": "string" },
+      "account": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "destinations": { "type": "array", "items": { "type": "string" } },
+      "operations": { "type": "array", "items": { "type": "string" } },
+      "state": {
+        "anyOf": [
+          { "const": "pending" },
+          { "const": "active" },
+          { "const": "needs_reconnection" },
+          { "const": "revoked" }
+        ]
+      },
+      "created_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "name",
+      "provider",
+      "account",
+      "destinations",
+      "operations",
+      "state",
+      "created_at"
+    ]
+  },
+  "NewConnection": {
+    "type": "object",
+    "properties": {
+      "name": { "type": "string" },
+      "provider": { "type": "string" },
+      "destinations": { "type": "array", "items": { "type": "string" } },
+      "operations": { "type": "array", "items": { "type": "string" } },
+      "credential": { "type": "string" }
+    },
+    "required": ["name", "provider", "destinations", "operations"]
+  },
+  "CreatedConnection": {
+    "allOf": [
+      { "$ref": "#/components/schemas/Connection" },
+      {
+        "type": "object",
+        "properties": {
+          "authorization_url": {
+            "anyOf": [{ "type": "string" }, { "const": null }]
+          }
+        }
+      }
+    ]
+  },
+  "Model": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "version": { "type": "string" },
+      "slug": { "type": "string" },
+      "label": { "type": "string" },
+      "provider": { "type": "string" },
+      "source": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "kind": { "const": "connection" },
+              "connection_id": { "type": "string" }
+            },
+            "required": ["kind", "connection_id"]
+          },
+          {
+            "type": "object",
+            "properties": { "kind": { "const": "chatgpt_plan" } },
+            "required": ["kind"]
+          }
+        ]
+      }
+    },
+    "required": ["id", "version", "slug", "label", "provider", "source"]
+  },
+  "NewModel": {
+    "type": "object",
+    "properties": {
+      "label": { "type": "string" },
+      "slug": { "type": "string" },
+      "source": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "kind": { "const": "connection" },
+              "connection_id": { "type": "string" }
+            },
+            "required": ["kind", "connection_id"]
+          },
+          {
+            "type": "object",
+            "properties": { "kind": { "const": "chatgpt_plan" } },
+            "required": ["kind"]
+          }
+        ]
+      }
+    },
+    "required": ["label", "slug", "source"]
+  },
+  "Agent": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "version": { "type": "string" },
+      "name": { "type": "string" },
+      "description": { "type": "string" },
+      "instructions": { "type": "string" },
+      "model_id": { "type": "string" },
+      "skill_ids": { "type": "array", "items": { "type": "string" } },
+      "plugin_ids": { "type": "array", "items": { "type": "string" } },
+      "removed_default_tools": {
+        "type": "array",
+        "items": { "type": "string" }
+      },
+      "created_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "version",
+      "name",
+      "description",
+      "instructions",
+      "model_id",
+      "skill_ids",
+      "plugin_ids",
+      "removed_default_tools",
+      "created_at"
+    ]
+  },
+  "NewAgent": {
+    "type": "object",
+    "properties": {
+      "name": { "type": "string" },
+      "description": { "type": "string" },
+      "instructions": { "type": "string" },
+      "model_id": { "type": "string" },
+      "skill_ids": { "type": "array", "items": { "type": "string" } },
+      "plugin_ids": { "type": "array", "items": { "type": "string" } },
+      "removed_default_tools": {
+        "type": "array",
+        "items": { "type": "string" }
+      }
+    },
+    "required": [
+      "name",
+      "description",
+      "instructions",
+      "model_id",
+      "skill_ids",
+      "plugin_ids",
+      "removed_default_tools"
+    ]
+  },
+  "Skill": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "version": { "type": "string" },
+      "name": { "type": "string" },
+      "description": { "type": "string" },
+      "created_at": { "type": "string" }
+    },
+    "required": ["id", "version", "name", "description", "created_at"]
+  },
+  "NewSkill": {
+    "type": "object",
+    "properties": {
+      "name": { "type": "string" },
+      "description": { "type": "string" },
+      "instructions": { "type": "string" }
+    },
+    "required": ["name", "description", "instructions"]
+  },
+  "PluginSource": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "marketplace" },
+          "plugin_id": { "type": "string" },
+          "version": { "type": "string" }
+        },
+        "required": ["kind", "plugin_id", "version"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "github" },
+          "url": { "type": "string" }
+        },
+        "required": ["kind", "url"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "artifact" },
+          "artifact_id": { "type": "string" },
+          "version": { "type": "number" }
+        },
+        "required": ["kind", "artifact_id", "version"]
+      }
+    ]
+  },
+  "PluginComponent": {
+    "anyOf": [
+      { "const": "manifest" },
+      { "const": "mcp" },
+      {
+        "type": "object",
+        "properties": { "skill": { "type": "string" } },
+        "required": ["skill"]
+      },
+      {
+        "type": "object",
+        "properties": { "server": { "type": "string" } },
+        "required": ["server"]
+      }
+    ]
+  },
+  "PluginFinding": {
+    "type": "object",
+    "properties": {
+      "component": { "$ref": "#/components/schemas/PluginComponent" },
+      "outcome": { "anyOf": [{ "const": "ignored" }, { "const": "skipped" }] },
+      "reason": { "type": "string" },
+      "detail": { "type": "string" }
+    },
+    "required": ["component", "outcome", "reason", "detail"]
+  },
+  "TrialCall": {
+    "type": "object",
+    "properties": {
+      "server": { "type": "string" },
+      "tool": { "type": "string" },
+      "arguments": {}
+    },
+    "required": ["server", "tool", "arguments"]
+  },
+  "PluginTrial": {
+    "type": "object",
+    "properties": {
+      "components": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/PluginComponent" }
+      },
+      "calls": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/TrialCall" }
+      }
+    },
+    "required": ["components", "calls"]
+  },
+  "PluginProblem": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "problem": { "const": "skipped" },
+          "component": { "$ref": "#/components/schemas/PluginComponent" },
+          "reason": { "type": "string" },
+          "detail": { "type": "string" }
+        },
+        "required": ["problem", "component", "reason", "detail"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "problem": { "const": "missing" },
+          "component": { "$ref": "#/components/schemas/PluginComponent" }
+        },
+        "required": ["problem", "component"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "problem": { "const": "unreachable" },
+          "server": { "type": "string" },
+          "cause": { "type": "string" }
+        },
+        "required": ["problem", "server", "cause"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "problem": { "const": "untried" },
+          "server": { "type": "string" }
+        },
+        "required": ["problem", "server"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "problem": { "const": "no_tool" },
+          "server": { "type": "string" },
+          "tool": { "type": "string" }
+        },
+        "required": ["problem", "server", "tool"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "problem": { "const": "not_called" },
+          "server": { "type": "string" },
+          "tool": { "type": "string" }
+        },
+        "required": ["problem", "server", "tool"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "problem": { "const": "call_failed" },
+          "server": { "type": "string" },
+          "tool": { "type": "string" },
+          "cause": { "type": "string" }
+        },
+        "required": ["problem", "server", "tool", "cause"]
+      }
+    ]
+  },
+  "PluginCheck": {
+    "type": "object",
+    "properties": {
+      "digest": { "type": "string" },
+      "findings": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/PluginFinding" }
+      },
+      "problems": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/PluginProblem" }
+      },
+      "checked_at": { "type": "string" }
+    },
+    "required": ["digest", "findings", "problems", "checked_at"]
+  },
+  "Plugin": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "workspace_id": { "type": "string" },
+      "package": {
+        "type": "object",
+        "properties": {
+          "digest": { "type": "string" },
+          "name": { "type": "string" },
+          "source": { "$ref": "#/components/schemas/PluginSource" },
+          "version": { "type": "string" },
+          "license": { "type": "string" },
+          "skills": { "type": "array", "items": { "type": "string" } },
+          "servers": { "type": "object", "properties": {} },
+          "findings": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PluginFinding" }
+          }
+        },
+        "required": [
+          "digest",
+          "name",
+          "source",
+          "skills",
+          "servers",
+          "findings"
+        ]
+      },
+      "saved_by": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "enabled": { "type": "boolean" },
+      "keeps_data": { "type": "boolean" },
+      "last_check": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/PluginCheck" },
+          { "const": null }
+        ]
+      },
+      "created_at": { "type": "string" },
+      "updated_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "workspace_id",
+      "package",
+      "saved_by",
+      "enabled",
+      "keeps_data",
+      "last_check",
+      "created_at",
+      "updated_at"
+    ]
+  },
+  "NewPlugin": {
+    "type": "object",
+    "properties": { "source": { "$ref": "#/components/schemas/PluginSource" } },
+    "required": ["source"]
+  },
+  "PluginData": {
+    "type": "object",
+    "properties": {
+      "agent_id": { "type": "string" },
+      "plugin_id": { "type": "string" },
+      "version": { "type": "number" },
+      "files": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "path": { "type": "string" },
+            "size_bytes": { "type": "number" }
+          },
+          "required": ["path", "size_bytes"]
+        }
+      },
+      "updated_at": { "anyOf": [{ "type": "string" }, { "const": null }] }
+    },
+    "required": ["agent_id", "plugin_id", "version", "files", "updated_at"]
+  },
+  "NewPluginData": {
+    "type": "object",
+    "properties": {
+      "files": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "path": { "type": "string" },
+            "content_base64": { "type": "string" }
+          },
+          "required": ["path", "content_base64"]
+        }
+      },
+      "expected_version": { "type": "number" }
+    },
+    "required": ["files", "expected_version"]
+  },
+  "WorkspaceFile": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "version": { "type": "number" },
+      "workspace_id": { "type": "string" },
+      "path": { "type": "string" },
+      "media_type": { "type": "string" },
+      "size_bytes": { "type": "number" },
+      "sha256": { "type": "string" },
+      "created_by": { "type": "string" },
+      "created_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "version",
+      "workspace_id",
+      "path",
+      "media_type",
+      "size_bytes",
+      "sha256",
+      "created_by",
+      "created_at"
+    ]
+  },
+  "NewWorkspaceFile": {
+    "type": "object",
+    "properties": {
+      "upload_id": { "type": "string" },
+      "path": { "type": "string" },
+      "expected_version": { "type": "number" }
+    },
+    "required": ["upload_id", "path"]
+  },
+  "CompletedRange": {
+    "type": "object",
+    "properties": {
+      "unit": { "type": "string" },
+      "from": { "type": "number" },
+      "through": { "type": "number" }
+    },
+    "required": ["unit", "from", "through"]
+  },
+  "ArtifactFile": {
+    "type": "object",
+    "properties": {
+      "path": { "type": "string" },
+      "sha256": { "type": "string" },
+      "size_bytes": { "type": "number" }
+    },
+    "required": ["path", "sha256", "size_bytes"]
+  },
+  "Artifact": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "workspace_id": { "type": "string" },
+      "task_id": { "type": "string" },
+      "name": { "type": "string" },
+      "version": { "type": "number" },
+      "sha256": { "type": "string" },
+      "size_bytes": { "type": "number" },
+      "media_type": { "type": "string" },
+      "author_run_id": { "type": "string" },
+      "author_generation": { "type": "number" },
+      "input_version": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "completed_range": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/CompletedRange" },
+          { "const": null }
+        ]
+      },
+      "files_manifest": {
+        "anyOf": [
+          {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ArtifactFile" }
+          },
+          { "const": null }
+        ]
+      },
+      "created_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "workspace_id",
+      "task_id",
+      "name",
+      "version",
+      "sha256",
+      "size_bytes",
+      "media_type",
+      "author_run_id",
+      "author_generation",
+      "input_version",
+      "completed_range",
+      "files_manifest",
+      "created_at"
+    ]
+  },
+  "ArtifactRef": {
+    "type": "object",
+    "properties": {
+      "artifact_id": { "type": "string" },
+      "version": { "type": "number" }
+    },
+    "required": ["artifact_id", "version"]
+  },
+  "NewArtifact": {
+    "type": "object",
+    "properties": {
+      "upload_id": { "type": "string" },
+      "name": { "type": "string" },
+      "input_version": { "type": "string" },
+      "completed_range": { "$ref": "#/components/schemas/CompletedRange" }
+    },
+    "required": ["upload_id", "name"]
+  },
+  "TaskStatus": {
+    "anyOf": [
+      { "const": "active" },
+      { "const": "waiting_for_human" },
+      { "const": "completed" },
+      { "const": "stopped" },
+      { "const": "failed" }
+    ]
+  },
+  "Task": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "workspace_id": { "type": "string" },
+      "requester_identity_id": { "type": "string" },
+      "title": { "type": "string" },
+      "status": { "$ref": "#/components/schemas/TaskStatus" },
+      "current_goal_revision": { "type": "number" },
+      "initial_participants": { "type": "number" },
+      "max_concurrency": { "type": "number" },
+      "budget_limit_nanocredits": {
+        "anyOf": [{ "type": "number" }, { "const": null }]
+      },
+      "judge_headroom_nanocredits": { "type": "number" },
+      "max_judgment_attempts": { "type": "number" },
+      "started_judgment_attempts": { "type": "number" },
+      "max_all_retired_review_rounds": { "type": "number" },
+      "all_retired_review_rounds": { "type": "number" },
+      "deliverable_candidate_id": {
+        "anyOf": [{ "type": "string" }, { "const": null }]
+      },
+      "duty_event_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "created_at": { "type": "string" },
+      "updated_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "workspace_id",
+      "requester_identity_id",
+      "title",
+      "status",
+      "current_goal_revision",
+      "initial_participants",
+      "max_concurrency",
+      "budget_limit_nanocredits",
+      "judge_headroom_nanocredits",
+      "max_judgment_attempts",
+      "started_judgment_attempts",
+      "max_all_retired_review_rounds",
+      "all_retired_review_rounds",
+      "deliverable_candidate_id",
+      "duty_event_id",
+      "created_at",
+      "updated_at"
+    ]
+  },
+  "GoalRevision": {
+    "type": "object",
+    "properties": {
+      "revision": { "type": "number" },
+      "text": { "type": "string" },
+      "agreed_by": { "type": "string" },
+      "created_at": { "type": "string" }
+    },
+    "required": ["revision", "text", "agreed_by", "created_at"]
+  },
+  "RunPhase": {
+    "anyOf": [
+      { "const": "ready" },
+      { "const": "running" },
+      { "const": "waiting_for_human" },
+      { "const": "waiting_for_operation" },
+      { "const": "retired" },
+      { "const": "completed" },
+      { "const": "stopped" },
+      { "const": "failed" }
+    ]
+  },
+  "TaskRun": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "workspace_id": { "type": "string" },
+      "task_id": { "type": "string" },
+      "role_kind": {
+        "anyOf": [
+          { "const": "participant" },
+          { "const": "goal_judge" },
+          { "const": "dreaming" }
+        ]
+      },
+      "agent_id": { "type": "string" },
+      "agent_version": { "type": "string" },
+      "is_task_local_specialist": { "type": "boolean" },
+      "phase": { "$ref": "#/components/schemas/RunPhase" },
+      "execution_generation": { "type": "number" },
+      "lease_holder_worker_id": {
+        "anyOf": [{ "type": "string" }, { "const": null }]
+      },
+      "lease_expires_at": {
+        "anyOf": [{ "type": "string" }, { "const": null }]
+      },
+      "last_progress_at": { "type": "string" },
+      "stall_warned_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "scratch_checkpoint_id": {
+        "anyOf": [{ "type": "string" }, { "const": null }]
+      },
+      "scratch_gap_detected": { "type": "boolean" }
+    },
+    "required": [
+      "id",
+      "workspace_id",
+      "task_id",
+      "role_kind",
+      "agent_id",
+      "agent_version",
+      "is_task_local_specialist",
+      "phase",
+      "execution_generation",
+      "lease_holder_worker_id",
+      "lease_expires_at",
+      "last_progress_at",
+      "stall_warned_at",
+      "scratch_checkpoint_id",
+      "scratch_gap_detected"
+    ]
+  },
+  "TaskDetail": {
+    "allOf": [
+      { "$ref": "#/components/schemas/Task" },
+      {
+        "type": "object",
+        "properties": {
+          "goals": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/GoalRevision" }
+          },
+          "runs": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/TaskRun" }
+          }
+        },
+        "required": ["goals", "runs"]
+      }
+    ]
+  },
+  "NewTask": {
+    "type": "object",
+    "properties": {
+      "request": { "type": "string" },
+      "title": { "type": "string" },
+      "initial_participants": { "type": "number" },
+      "budget_limit_nanocredits": { "type": "number" },
+      "max_judgment_attempts": { "type": "number" },
+      "input_file_ids": { "type": "array", "items": { "type": "string" } }
+    },
+    "required": ["request", "initial_participants"]
+  },
+  "NewGoal": {
+    "type": "object",
+    "properties": {
+      "text": { "type": "string" },
+      "expected_revision": { "type": "number" }
+    },
+    "required": ["text", "expected_revision"]
+  },
+  "BoardEntryKind": {
+    "anyOf": [
+      { "const": "announcement" },
+      { "const": "claim" },
+      { "const": "finding" },
+      { "const": "progress" },
+      { "const": "handover" },
+      { "const": "candidate_submitted" },
+      { "const": "judge_defect" },
+      { "const": "goal_revised" },
+      { "const": "question" }
+    ]
+  },
+  "Author": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "author_kind": {
+            "anyOf": [{ "const": "person" }, { "const": "run" }]
+          },
+          "author_id": { "type": "string" }
+        },
+        "required": ["author_kind", "author_id"]
+      },
+      {
+        "type": "object",
+        "properties": { "author_kind": { "const": "system" } },
+        "required": ["author_kind"]
+      }
+    ]
+  },
+  "Message": {
+    "allOf": [
+      { "$ref": "#/components/schemas/Author" },
+      {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "workspace_id": { "type": "string" },
+          "task_id": { "type": "string" },
+          "reply_to_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "board_kind": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/BoardEntryKind" },
+              { "const": null }
+            ]
+          },
+          "body": { "type": "string" },
+          "artifact_refs": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ArtifactRef" }
+          },
+          "claim_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "created_at": { "type": "string" }
+        },
+        "required": [
+          "id",
+          "workspace_id",
+          "task_id",
+          "reply_to_id",
+          "board_kind",
+          "body",
+          "artifact_refs",
+          "claim_id",
+          "created_at"
+        ]
+      }
+    ]
+  },
+  "NewMessage": {
+    "type": "object",
+    "properties": {
+      "body": { "type": "string" },
+      "reply_to_id": { "type": "string" },
+      "board_kind": {
+        "enum": ["announcement", "finding", "progress", "handover", "question"]
+      }
+    },
+    "required": ["body"]
+  },
+  "BoardEntry": {
+    "type": "object",
+    "properties": {
+      "message": { "$ref": "#/components/schemas/Message" },
+      "claim": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "state": { "const": "held" },
+              "holder_run_id": { "type": "string" },
+              "expires_at": { "type": "string" },
+              "hard_cap_at": { "type": "string" }
+            },
+            "required": ["state", "holder_run_id", "expires_at", "hard_cap_at"]
+          },
+          {
+            "type": "object",
+            "properties": { "state": { "const": "free" } },
+            "required": ["state"]
+          },
+          { "const": null }
+        ]
+      },
+      "artifacts": {
+        "type": "array",
+        "items": {
+          "allOf": [
+            { "$ref": "#/components/schemas/ArtifactRef" },
+            {
+              "type": "object",
+              "properties": {
+                "name": { "type": "string" },
+                "newest_version": { "type": "number" }
+              },
+              "required": ["name", "newest_version"]
+            }
+          ]
+        }
+      },
+      "replies": { "type": "number" }
+    },
+    "required": ["message", "claim", "artifacts", "replies"]
+  },
+  "WorkClaim": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "workspace_id": { "type": "string" },
+      "task_id": { "type": "string" },
+      "resource_kind": { "type": "string" },
+      "resource_key": { "type": "string" },
+      "input_version": { "type": "string" },
+      "holder_run_id": { "type": "string" },
+      "claim_generation": { "type": "number" },
+      "initial_granted_at": { "type": "string" },
+      "hard_cap_at": { "type": "string" },
+      "expires_at": { "type": "string" },
+      "released_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "waiting_run_ids": { "type": "array", "items": { "type": "string" } }
+    },
+    "required": [
+      "id",
+      "workspace_id",
+      "task_id",
+      "resource_kind",
+      "resource_key",
+      "input_version",
+      "holder_run_id",
+      "claim_generation",
+      "initial_granted_at",
+      "hard_cap_at",
+      "expires_at",
+      "released_at",
+      "waiting_run_ids"
+    ]
+  },
+  "NewClaim": {
+    "type": "object",
+    "properties": {
+      "resource_kind": { "type": "string" },
+      "resource_key": { "type": "string" },
+      "input_version": { "type": "string" }
+    },
+    "required": ["resource_kind", "resource_key", "input_version"]
+  },
+  "ClaimRenewal": {
+    "type": "object",
+    "properties": {
+      "claim_generation": { "type": "number" },
+      "progress_fingerprint": { "type": "string" }
+    },
+    "required": ["claim_generation", "progress_fingerprint"]
+  },
+  "CandidateStatus": {
+    "anyOf": [
+      { "const": "pending_judgment" },
+      { "const": "queued" },
+      { "const": "superseded" },
+      { "const": "accepted" },
+      { "const": "defect_reported" },
+      { "const": "needs_human_decision" }
+    ]
+  },
+  "CompletionCandidate": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "workspace_id": { "type": "string" },
+      "task_id": { "type": "string" },
+      "goal_revision": { "type": "number" },
+      "submitter_run_id": { "type": "string" },
+      "content_fingerprint": { "type": "string" },
+      "answer_text": { "type": "string" },
+      "artifact_versions": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/ArtifactRef" }
+      },
+      "status": { "$ref": "#/components/schemas/CandidateStatus" },
+      "created_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "workspace_id",
+      "task_id",
+      "goal_revision",
+      "submitter_run_id",
+      "content_fingerprint",
+      "answer_text",
+      "artifact_versions",
+      "status",
+      "created_at"
+    ]
+  },
+  "NewCandidate": {
+    "allOf": [
+      {
+        "type": "object",
+        "properties": {
+          "goal_revision": { "type": "number" },
+          "answer_text": { "type": "string" },
+          "artifact_versions": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ArtifactRef" }
+          }
+        },
+        "required": ["goal_revision", "answer_text", "artifact_versions"]
+      },
+      {
+        "type": "object",
+        "properties": { "replaces_candidate_id": { "type": "string" } }
+      }
+    ]
+  },
+  "Defect": {
+    "type": "object",
+    "properties": {
+      "unmet_condition": { "type": "string" },
+      "affected": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": { "in": { "const": "answer" } },
+            "required": ["in"]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "in": { "const": "artifact" },
+              "version": { "$ref": "#/components/schemas/ArtifactRef" },
+              "location": { "anyOf": [{ "type": "string" }, { "const": null }] }
+            },
+            "required": ["in", "version"]
+          }
+        ]
+      },
+      "reproduction": { "type": "string" },
+      "correction": { "type": "string" }
+    },
+    "required": ["unmet_condition", "affected", "reproduction", "correction"]
+  },
+  "Verdict": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "verdict": { "const": "accepted" },
+          "reason": { "type": "string" }
+        },
+        "required": ["verdict", "reason"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "verdict": { "const": "defect_reported" },
+          "defects": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/Defect" }
+          }
+        },
+        "required": ["verdict", "defects"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "verdict": { "const": "needs_human_decision" },
+          "question": { "type": "string" },
+          "reason": { "type": "string" }
+        },
+        "required": ["verdict", "question", "reason"]
+      }
+    ]
+  },
+  "Judgment": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "workspace_id": { "type": "string" },
+      "task_id": { "type": "string" },
+      "candidate_id": { "type": "string" },
+      "goal_revision": { "type": "number" },
+      "judge_run_id": { "type": "string" },
+      "number": { "type": "number" },
+      "state": {
+        "anyOf": [
+          { "const": "investigating" },
+          { "const": "verdict_recorded" },
+          { "const": "adopted" },
+          { "const": "discarded" },
+          { "const": "inconclusive" }
+        ]
+      },
+      "dispatches": { "type": "number" },
+      "verdict": {
+        "anyOf": [{ "$ref": "#/components/schemas/Verdict" }, { "const": null }]
+      },
+      "started_at": { "type": "string" },
+      "settled_at": { "anyOf": [{ "type": "string" }, { "const": null }] }
+    },
+    "required": [
+      "id",
+      "workspace_id",
+      "task_id",
+      "candidate_id",
+      "goal_revision",
+      "judge_run_id",
+      "number",
+      "state",
+      "dispatches",
+      "verdict",
+      "started_at",
+      "settled_at"
+    ]
+  },
+  "ExactCall": {
+    "type": "object",
+    "properties": {
+      "connection_id": { "type": "string" },
+      "destination": { "type": "string" },
+      "operation": { "type": "string" },
+      "target": { "type": "string" },
+      "arguments_sha256": { "type": "string" }
+    },
+    "required": [
+      "connection_id",
+      "destination",
+      "operation",
+      "target",
+      "arguments_sha256"
+    ]
+  },
+  "ExternalOperationState": {
+    "anyOf": [
+      { "const": "reserved" },
+      { "const": "consent_pending" },
+      { "const": "payload_conflict" },
+      { "const": "dispatched_outcome_unknown" },
+      { "const": "succeeded" },
+      { "const": "definitely_not_sent" },
+      { "const": "failed_after_send" },
+      { "const": "stopped" }
+    ]
+  },
+  "OperationReceipt": {
+    "type": "object",
+    "properties": {
+      "source": {
+        "anyOf": [
+          { "const": "response" },
+          { "const": "service_record" },
+          { "const": "person_supplied" }
+        ]
+      },
+      "reference": { "type": "string" },
+      "outcome": {
+        "anyOf": [
+          { "const": "succeeded" },
+          { "const": "failed" },
+          { "const": "not_sent" }
+        ]
+      },
+      "supplied_by": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "recorded_at": { "type": "string" }
+    },
+    "required": ["source", "reference", "outcome", "supplied_by", "recorded_at"]
+  },
+  "ApprovalBase": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "task_id": { "type": "string" },
+      "run_id": { "type": "string" },
+      "operation_id": { "type": "string" },
+      "call": { "$ref": "#/components/schemas/ExactCall" },
+      "arguments": {},
+      "connection_name": { "type": "string" },
+      "created_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "task_id",
+      "run_id",
+      "operation_id",
+      "call",
+      "arguments",
+      "connection_name",
+      "created_at"
+    ]
+  },
+  "ConsentApproval": {
+    "allOf": [
+      { "$ref": "#/components/schemas/ApprovalBase" },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "consent" },
+          "status": {
+            "anyOf": [
+              { "const": "pending" },
+              { "const": "approved" },
+              { "const": "denied" },
+              { "const": "invalidated" }
+            ]
+          },
+          "reason": { "type": "string" }
+        },
+        "required": ["kind", "status", "reason"]
+      }
+    ]
+  },
+  "OperationApproval": {
+    "allOf": [
+      { "$ref": "#/components/schemas/ApprovalBase" },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "operation" },
+          "state": { "$ref": "#/components/schemas/ExternalOperationState" },
+          "conflicting": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "call": { "$ref": "#/components/schemas/ExactCall" },
+                  "arguments": {}
+                },
+                "required": ["call", "arguments"]
+              },
+              { "const": null }
+            ]
+          },
+          "receipts": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OperationReceipt" }
+          },
+          "dependent_work_stopped_at": {
+            "anyOf": [{ "type": "string" }, { "const": null }]
+          },
+          "dispatched_at": {
+            "anyOf": [{ "type": "string" }, { "const": null }]
+          }
+        },
+        "required": [
+          "kind",
+          "state",
+          "conflicting",
+          "receipts",
+          "dependent_work_stopped_at",
+          "dispatched_at"
+        ]
+      }
+    ]
+  },
+  "Approval": {
+    "anyOf": [
+      { "$ref": "#/components/schemas/ConsentApproval" },
+      { "$ref": "#/components/schemas/OperationApproval" }
+    ]
+  },
+  "ApprovalResponse": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "consent" },
+          "decision": {
+            "anyOf": [{ "const": "approve" }, { "const": "deny" }]
+          },
+          "call": { "$ref": "#/components/schemas/ExactCall" }
+        },
+        "required": ["kind", "decision", "call"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "operation" },
+          "operation_id": { "type": "string" },
+          "resolution": { "const": "attach_receipt" },
+          "reference": { "type": "string" }
+        },
+        "required": ["kind", "operation_id", "resolution", "reference"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "operation" },
+          "operation_id": { "type": "string" },
+          "resolution": { "const": "pick_call" },
+          "call": { "$ref": "#/components/schemas/ExactCall" }
+        },
+        "required": ["kind", "operation_id", "resolution", "call"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "operation" },
+          "operation_id": { "type": "string" },
+          "resolution": { "const": "stop" }
+        },
+        "required": ["kind", "operation_id", "resolution"]
+      }
+    ]
+  },
+  "FoundNote": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "title": { "type": "string" },
+      "body": { "type": "string" },
+      "tags": { "type": "array", "items": { "type": "string" } },
+      "revision": { "type": "number" },
+      "updated_at": { "type": "string" }
+    },
+    "required": ["id", "title", "body", "tags", "revision", "updated_at"]
+  },
+  "FoundNotes": {
+    "type": "object",
+    "properties": {
+      "notes": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/FoundNote" }
+      },
+      "has_more": { "type": "boolean" }
+    },
+    "required": ["notes", "has_more"]
+  },
+  "MemoryNote": {
+    "allOf": [
+      { "$ref": "#/components/schemas/FoundNote" },
+      {
+        "type": "object",
+        "properties": {
+          "workspace_id": { "type": "string" },
+          "source": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "anyOf": [
+                      { "const": "task" },
+                      { "const": "message" },
+                      { "const": "artifact" },
+                      { "const": "workspace_file" }
+                    ]
+                  },
+                  "id": { "type": "string" },
+                  "version": { "type": "number" }
+                },
+                "required": ["kind", "id", "version"]
+              },
+              { "const": null }
+            ]
+          },
+          "updated_by_kind": {
+            "anyOf": [
+              { "const": "person" },
+              { "const": "agent" },
+              { "const": "dreaming" }
+            ]
+          }
+        },
+        "required": ["workspace_id", "source", "updated_by_kind"]
+      }
+    ]
+  },
+  "NewMemoryNote": {
+    "type": "object",
+    "properties": {
+      "title": { "type": "string" },
+      "body": { "type": "string" },
+      "tags": { "type": "array", "items": { "type": "string" } }
+    },
+    "required": ["title", "body", "tags"]
+  },
+  "MemoryNotePatch": {
+    "allOf": [
+      { "$ref": "#/components/schemas/NewMemoryNote" },
+      {
+        "type": "object",
+        "properties": { "expected_revision": { "type": "number" } },
+        "required": ["expected_revision"]
+      }
+    ]
+  },
+  "RuleKind": {
+    "anyOf": [
+      { "const": "unique" },
+      { "const": "required" },
+      {
+        "type": "object",
+        "properties": {
+          "type": {
+            "anyOf": [
+              { "const": "text" },
+              { "const": "number" },
+              { "const": "integer" },
+              { "const": "boolean" },
+              { "const": "datetime" }
+            ]
+          }
+        },
+        "required": ["type"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "reference": {
+            "type": "object",
+            "properties": {
+              "target_collection_id": { "type": "string" },
+              "target_collection_name": { "type": "string" }
+            },
+            "required": ["target_collection_id"]
+          }
+        },
+        "required": ["reference"]
+      }
+    ]
+  },
+  "CollectionRule": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "field_path": { "type": "string" },
+      "kind": { "$ref": "#/components/schemas/RuleKind" }
+    },
+    "required": ["id", "field_path", "kind"]
+  },
+  "Collection": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "slug": { "type": "string" },
+      "label": { "type": "string" },
+      "rules": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/CollectionRule" }
+      },
+      "created_at": { "type": "string" }
+    },
+    "required": ["id", "slug", "label", "rules", "created_at"]
+  },
+  "NewCollection": {
+    "allOf": [
+      {
+        "type": "object",
+        "properties": {
+          "label": { "type": "string" },
+          "slug": { "type": "string" }
+        },
+        "required": ["label", "slug"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "rules": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "field_path": { "type": "string" },
+                "kind": { "$ref": "#/components/schemas/RuleKind" }
+              },
+              "required": ["field_path", "kind"]
+            }
+          }
+        },
+        "required": ["rules"]
+      }
+    ]
+  },
+  "CollectionRecord": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "collection_id": { "type": "string" },
+      "version": { "type": "number" },
+      "data": { "$ref": "#/components/schemas/JsonObject" },
+      "created_at": { "type": "string" },
+      "updated_by": { "type": "string" },
+      "updated_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "collection_id",
+      "version",
+      "data",
+      "created_at",
+      "updated_by",
+      "updated_at"
+    ]
+  },
+  "RuleViolation": {
+    "type": "object",
+    "properties": {
+      "rule_id": { "type": "string" },
+      "field_path": { "type": "string" },
+      "message": { "type": "string" }
+    },
+    "required": ["rule_id", "field_path", "message"]
+  },
+  "NewRecord": {
+    "type": "object",
+    "properties": {
+      "data": { "$ref": "#/components/schemas/JsonObject" },
+      "idempotency_key": { "type": "string" }
+    },
+    "required": ["data", "idempotency_key"]
+  },
+  "RecordPatch": {
+    "type": "object",
+    "properties": {
+      "patch": { "$ref": "#/components/schemas/JsonObject" },
+      "expected_version": { "type": "number" },
+      "idempotency_key": { "type": "string" }
+    },
+    "required": ["patch", "expected_version", "idempotency_key"]
+  },
+  "ScriptLanguage": {
+    "anyOf": [
+      { "const": "python" },
+      { "const": "typescript" },
+      { "const": "shell" }
+    ]
+  },
+  "ScriptReplay": {
+    "anyOf": [
+      { "const": "read_only" },
+      { "const": "idempotent" },
+      { "const": "unsafe" }
+    ]
+  },
+  "ScriptExample": {
+    "allOf": [
+      {
+        "type": "object",
+        "properties": { "name": { "type": "string" }, "input": {} },
+        "required": ["name", "input"]
+      },
+      {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": { "expected_output": {} },
+            "required": ["expected_output"]
+          },
+          {
+            "type": "object",
+            "properties": { "expected_error": { "type": "string" } },
+            "required": ["expected_error"]
+          }
+        ]
+      }
+    ]
+  },
+  "Script": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "version": { "type": "string" },
+      "name": { "type": "string" },
+      "description": { "type": "string" },
+      "language": { "$ref": "#/components/schemas/ScriptLanguage" },
+      "source": { "type": "string" },
+      "dependencies": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "ecosystem": { "type": "string" },
+            "name": { "type": "string" },
+            "version": { "type": "string" }
+          },
+          "required": ["ecosystem", "name", "version"]
+        }
+      },
+      "declared_effects": { "type": "array", "items": { "type": "string" } },
+      "replay": { "$ref": "#/components/schemas/ScriptReplay" },
+      "input_schema": { "$ref": "#/components/schemas/JsonObject" },
+      "output_schema": { "$ref": "#/components/schemas/JsonObject" },
+      "examples": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/ScriptExample" }
+      },
+      "created_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "version",
+      "name",
+      "description",
+      "language",
+      "source",
+      "replay",
+      "input_schema",
+      "output_schema",
+      "examples",
+      "created_at"
+    ]
+  },
+  "NewScript": {
+    "type": "object",
+    "properties": {
+      "source": { "type": "string" },
+      "name": { "type": "string" },
+      "description": { "type": "string" },
+      "language": { "$ref": "#/components/schemas/ScriptLanguage" },
+      "dependencies": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "ecosystem": { "type": "string" },
+            "name": { "type": "string" },
+            "version": { "type": "string" }
+          },
+          "required": ["ecosystem", "name", "version"]
+        }
+      },
+      "declared_effects": { "type": "array", "items": { "type": "string" } },
+      "replay": { "$ref": "#/components/schemas/ScriptReplay" },
+      "input_schema": { "$ref": "#/components/schemas/JsonObject" },
+      "output_schema": { "$ref": "#/components/schemas/JsonObject" },
+      "examples": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/ScriptExample" }
+      }
+    },
+    "required": [
+      "source",
+      "name",
+      "description",
+      "language",
+      "replay",
+      "input_schema",
+      "output_schema",
+      "examples"
+    ]
+  },
+  "ScriptInvocation": {
+    "type": "object",
+    "properties": {
+      "version": { "type": "string" },
+      "input": {},
+      "idempotency_key": { "type": "string" }
+    },
+    "required": ["version", "input", "idempotency_key"]
+  },
+  "ClockTimes": {
+    "type": "object",
+    "properties": {
+      "expression": { "type": "string" },
+      "time_zone": { "type": "string" }
+    },
+    "required": ["expression", "time_zone"]
+  },
+  "DutyTrigger": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "trigger_kind": { "const": "schedule" },
+          "trigger_config": {
+            "anyOf": [
+              {
+                "allOf": [
+                  {
+                    "type": "object",
+                    "properties": { "kind": { "const": "cron" } },
+                    "required": ["kind"]
+                  },
+                  { "$ref": "#/components/schemas/ClockTimes" }
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": { "const": "interval" },
+                  "every_seconds": { "type": "number" }
+                },
+                "required": ["kind", "every_seconds"]
+              }
+            ]
+          }
+        },
+        "required": ["trigger_kind", "trigger_config"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "trigger_kind": { "const": "webhook" },
+          "trigger_config": { "type": "object", "additionalProperties": false }
+        },
+        "required": ["trigger_kind", "trigger_config"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "trigger_kind": { "const": "workspace_event" },
+          "trigger_config": {
+            "type": "object",
+            "properties": { "topic": { "type": "string" } },
+            "required": ["topic"]
+          }
+        },
+        "required": ["trigger_kind", "trigger_config"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "trigger_kind": { "const": "poll" },
+          "trigger_config": {
+            "type": "object",
+            "properties": {
+              "every_seconds": { "type": "number" },
+              "cron": { "$ref": "#/components/schemas/ClockTimes" }
+            },
+            "required": ["every_seconds"]
+          }
+        },
+        "required": ["trigger_kind", "trigger_config"]
+      }
+    ]
+  },
+  "DutyDefinition": {
+    "type": "object",
+    "properties": {
+      "title": { "type": "string" },
+      "goal": { "type": "string" },
+      "input": { "$ref": "#/components/schemas/JsonObject" },
+      "trigger": { "$ref": "#/components/schemas/DutyTrigger" },
+      "connection_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "poll_script_tool_id": {
+        "anyOf": [{ "type": "string" }, { "const": null }]
+      },
+      "filter_script_tool_id": {
+        "anyOf": [{ "type": "string" }, { "const": null }]
+      },
+      "coalesce_by_key": { "type": "boolean" },
+      "initial_participants": { "type": "number" },
+      "budget_limit_nanocredits": {
+        "anyOf": [{ "type": "number" }, { "const": null }]
+      }
+    },
+    "required": [
+      "title",
+      "goal",
+      "input",
+      "trigger",
+      "connection_id",
+      "poll_script_tool_id",
+      "filter_script_tool_id",
+      "coalesce_by_key",
+      "initial_participants",
+      "budget_limit_nanocredits"
+    ]
+  },
+  "NewAdvanceConsent": {
+    "type": "object",
+    "properties": {
+      "connection_id": { "type": "string" },
+      "destination": { "type": "string" },
+      "operation": { "type": "string" },
+      "target": { "type": "string" },
+      "expires_at": { "type": "string" }
+    },
+    "required": [
+      "connection_id",
+      "destination",
+      "operation",
+      "target",
+      "expires_at"
+    ]
+  },
+  "AdvanceConsent": {
+    "allOf": [
+      { "$ref": "#/components/schemas/NewAdvanceConsent" },
+      {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "revoked_at": { "anyOf": [{ "type": "string" }, { "const": null }] }
+        },
+        "required": ["id", "revoked_at"]
+      }
+    ]
+  },
+  "DutyEvent": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "external_event_key": { "type": "string" },
+      "outcome": {
+        "anyOf": [
+          { "const": "pending" },
+          { "const": "started" },
+          { "const": "delivered" },
+          { "const": "filtered" },
+          { "const": "superseded" },
+          { "const": "skipped" },
+          { "const": "failed" }
+        ]
+      },
+      "reason": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "task_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "received_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "external_event_key",
+      "outcome",
+      "reason",
+      "task_id",
+      "received_at"
+    ]
+  },
+  "Duty": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "workspace_id": { "type": "string" },
+      "requester_identity_id": {
+        "anyOf": [{ "type": "string" }, { "const": null }]
+      },
+      "definition": { "$ref": "#/components/schemas/DutyDefinition" },
+      "status": {
+        "anyOf": [
+          { "const": "draft" },
+          { "const": "enabled" },
+          { "const": "stopped" }
+        ]
+      },
+      "stop_reason": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "drafted_by_run_id": {
+        "anyOf": [{ "type": "string" }, { "const": null }]
+      },
+      "next_due_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "enabled_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "stopped_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "webhook_url": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "advance_consents": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/AdvanceConsent" }
+      },
+      "recent_events": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/DutyEvent" }
+      },
+      "created_at": { "type": "string" },
+      "updated_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "workspace_id",
+      "requester_identity_id",
+      "definition",
+      "status",
+      "stop_reason",
+      "drafted_by_run_id",
+      "next_due_at",
+      "enabled_at",
+      "stopped_at",
+      "webhook_url",
+      "advance_consents",
+      "recent_events",
+      "created_at",
+      "updated_at"
+    ]
+  },
+  "StopReason": {
+    "anyOf": [
+      { "const": "stopped" },
+      { "const": "requester_left" },
+      { "const": "awaiting_review" }
+    ]
+  },
+  "EnabledDuty": {
+    "allOf": [
+      { "$ref": "#/components/schemas/Duty" },
+      {
+        "type": "object",
+        "properties": {
+          "webhook_secret": {
+            "anyOf": [{ "type": "string" }, { "const": null }]
+          }
+        }
+      }
+    ]
+  },
+  "UsageAttempt": {
+    "type": "object",
+    "properties": {
+      "attempt_id": { "type": "string" },
+      "task_id": { "type": "string" },
+      "run_id": { "type": "string" },
+      "purpose": {
+        "anyOf": [
+          { "const": "work" },
+          { "const": "judgment" },
+          { "const": "dreaming" }
+        ]
+      },
+      "reserved_nanocredits": { "type": "number" },
+      "state": {
+        "anyOf": [
+          { "const": "dispatched" },
+          { "const": "unknown" },
+          { "const": "completed" },
+          { "const": "rejected" }
+        ]
+      },
+      "actual_nanocredits": {
+        "anyOf": [{ "type": "number" }, { "const": null }]
+      },
+      "created_at": { "type": "string" },
+      "settled_at": { "anyOf": [{ "type": "string" }, { "const": null }] }
+    },
+    "required": [
+      "attempt_id",
+      "task_id",
+      "run_id",
+      "purpose",
+      "reserved_nanocredits",
+      "state",
+      "actual_nanocredits",
+      "created_at",
+      "settled_at"
+    ]
+  },
+  "Allowance": {
+    "type": "object",
+    "properties": {
+      "limit_nanocredits": {
+        "anyOf": [{ "type": "number" }, { "const": null }]
+      },
+      "spent_nanocredits": { "type": "number" },
+      "reserved_nanocredits": { "type": "number" },
+      "judge_headroom_nanocredits": { "type": "number" }
+    },
+    "required": [
+      "limit_nanocredits",
+      "spent_nanocredits",
+      "reserved_nanocredits",
+      "judge_headroom_nanocredits"
+    ]
+  },
+  "TaskUsage": {
+    "allOf": [
+      { "$ref": "#/components/schemas/Allowance" },
+      {
+        "type": "object",
+        "properties": {
+          "task_id": { "type": "string" },
+          "title": { "type": "string" }
+        },
+        "required": ["task_id", "title"]
+      }
+    ]
+  },
+  "Usage": {
+    "type": "object",
+    "properties": {
+      "month": { "type": "string" },
+      "workspace": { "$ref": "#/components/schemas/Allowance" },
+      "tasks": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/TaskUsage" }
+      },
+      "attempts": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/UsageAttempt" }
+      }
+    },
+    "required": ["month", "workspace", "tasks", "attempts"]
+  },
+  "LivePreview": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "state": { "type": "string" },
+      "started_at": { "type": "string" },
+      "expires_at": { "type": "string" },
+      "stop_reason": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "idle_seconds": { "type": "number" },
+      "absolute_seconds": { "type": "number" }
+    },
+    "required": [
+      "id",
+      "state",
+      "started_at",
+      "expires_at",
+      "stop_reason",
+      "idle_seconds",
+      "absolute_seconds"
+    ]
+  },
+  "LivePreviewStatus": {
+    "type": "object",
+    "properties": {
+      "live_preview": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/LivePreview" },
+          { "const": null }
+        ]
+      },
+      "may_stop": { "type": "boolean" }
+    },
+    "required": ["live_preview", "may_stop"]
+  },
+  "PreviewAvailability": {
+    "type": "object",
+    "properties": {
+      "available": { "type": "boolean" },
+      "preview_domain": { "anyOf": [{ "type": "string" }, { "const": null }] }
+    },
+    "required": ["available", "preview_domain"]
+  },
+  "PlanConnection": {
+    "type": "object",
+    "properties": {
+      "state": {
+        "anyOf": [
+          { "const": "active" },
+          { "const": "needs_reconnection" },
+          { "const": "ineligible" }
+        ]
+      },
+      "revision": { "type": "number" }
+    },
+    "required": ["state", "revision"]
+  },
+  "PlanConnectionStatus": {
+    "type": "object",
+    "properties": {
+      "enabled": { "type": "boolean" },
+      "unavailable": {
+        "anyOf": [
+          { "const": "needs_postgres_secret_store" },
+          { "const": "forbidden_by_deployment" },
+          { "const": null }
+        ]
+      },
+      "connection": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/PlanConnection" },
+          { "const": null }
+        ]
+      }
+    },
+    "required": ["enabled", "unavailable", "connection"]
+  },
+  "PlanAuthorizationStarted": {
+    "type": "object",
+    "properties": {
+      "attempt_id": { "type": "string" },
+      "authorization_url": { "type": "string" },
+      "redirect_uri": { "type": "string" },
+      "expires_at": { "type": "string" },
+      "listening": { "type": "boolean" }
+    },
+    "required": [
+      "attempt_id",
+      "authorization_url",
+      "redirect_uri",
+      "expires_at",
+      "listening"
+    ]
+  },
+  "PlanAuthorizationCompleted": {
+    "type": "object",
+    "properties": {
+      "outcome": {
+        "anyOf": [
+          { "const": "connected" },
+          { "const": "reconnected" },
+          { "const": "denied" },
+          { "const": "plan_usage_not_granted" },
+          { "const": "failed" }
+        ]
+      },
+      "connection": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/PlanConnection" },
+          { "const": null }
+        ]
+      }
+    },
+    "required": ["outcome", "connection"]
+  },
+  "PlanAuthorizationReceived": {
+    "type": "object",
+    "properties": {
+      "completed": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/PlanAuthorizationCompleted" },
+          { "const": null }
+        ]
+      }
+    },
+    "required": ["completed"]
+  },
+  "PlanDisconnection": {
+    "type": "object",
+    "properties": { "revoked": { "type": "boolean" } },
+    "required": ["revoked"]
+  }
+}

@@ -48,7 +48,7 @@ static SAMPLE_METRICS: OnceLock<bool> = OnceLock::new();
 
 /// An embedding host may start services before initializing Aidash telemetry.
 /// Only skip sampling when our own recorder has no reader.
-pub(crate) fn should_sample_metrics() -> bool {
+pub fn should_sample_metrics() -> bool {
 	SAMPLE_METRICS.get().copied().unwrap_or(true)
 }
 
@@ -69,44 +69,9 @@ fn sampling_ratio() -> f64 {
 		.unwrap_or(1.0)
 }
 
-// The SDK asks its generator synchronously when starting a root span. An append
-// can therefore supply the Card's trace ID while retaining normal SDK sampling.
-thread_local! {
-	static CARD_TRACE: std::cell::Cell<Option<opentelemetry::trace::TraceId>> = const { std::cell::Cell::new(None) };
-}
-
-#[derive(Debug, Default)]
-struct CardTraceIds(opentelemetry_sdk::trace::RandomIdGenerator);
-
-impl opentelemetry_sdk::trace::IdGenerator for CardTraceIds {
-	fn new_trace_id(&self) -> opentelemetry::trace::TraceId {
-		CARD_TRACE.take().unwrap_or_else(|| self.0.new_trace_id())
-	}
-
-	fn new_span_id(&self) -> opentelemetry::trace::SpanId {
-		self.0.new_span_id()
-	}
-}
-
-pub(crate) fn journal_append(card: uuid::Uuid, subnode: uuid::Uuid, sequence: i64) {
-	use opentelemetry::trace::{Span as _, TraceId, Tracer as _};
-	let tracer = opentelemetry::global::tracer("aidash.subnode");
-	let prior = CARD_TRACE.replace(Some(TraceId::from_bytes(*card.as_bytes())));
-	let mut span =
-		tracer.start_with_context("subnode.journal.append", &opentelemetry::Context::new());
-	CARD_TRACE.set(prior);
-	span.set_attribute(opentelemetry::KeyValue::new(
-		"subnode.id",
-		subnode.to_string(),
-	));
-	span.set_attribute(opentelemetry::KeyValue::new("event.sequence", sequence));
-	span.end();
-}
-
 fn build() -> Providers {
 	let export = exporting();
 	let mut tracer = SdkTracerProvider::builder()
-		.with_id_generator(CardTraceIds::default())
 		.with_resource(resource())
 		.with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
 			sampling_ratio(),
@@ -157,7 +122,7 @@ fn build() -> Providers {
 
 /// Install the process's subscriber and metrics recorder once. An embedding
 /// host that already installed a subscriber keeps it, as before.
-pub(crate) fn initialize() {
+pub fn initialize() {
 	let providers = PROVIDERS.get_or_init(build);
 	let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| "aidash=info".into());
 	let stderr = tracing_subscriber::fmt::layer()
@@ -201,7 +166,7 @@ fn initialize_metrics(providers: &Providers) {
 }
 
 /// The caller's W3C trace context from `traceparent`, if it sent a valid one.
-pub(crate) fn remote_parent(headers: &http::HeaderMap) -> Option<opentelemetry::Context> {
+pub fn remote_parent(headers: &http::HeaderMap) -> Option<opentelemetry::Context> {
 	use opentelemetry::propagation::TextMapPropagator as _;
 	use opentelemetry::trace::TraceContextExt as _;
 	struct Headers<'a>(&'a http::HeaderMap);
@@ -220,7 +185,7 @@ pub(crate) fn remote_parent(headers: &http::HeaderMap) -> Option<opentelemetry::
 
 /// Flush and stop exporting. Called once at process shutdown; spans, logs and
 /// metrics recorded after it are dropped.
-pub(crate) fn shutdown() {
+pub fn shutdown() {
 	if let Some(providers) = PROVIDERS.get() {
 		let _ = providers.tracer.shutdown();
 		let _ = providers.meter.shutdown();

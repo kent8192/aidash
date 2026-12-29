@@ -52,7 +52,7 @@ fn fail(message: &str) -> CommandError {
 // This comes before any Workspace exists, as `local-dev-db` prepares a database;
 // no scope applies.
 #[allow(clippy::disallowed_methods)]
-pub(super) async fn provision<'a>(
+pub(crate) async fn provision<'a>(
 	source: &str,
 	iam_role_map: impl IntoIterator<Item = &'a str>,
 ) -> CommandResult<()> {

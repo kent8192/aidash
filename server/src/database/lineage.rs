@@ -122,7 +122,7 @@ impl From<sqlx::Error> for LineageError {
 impl From<LineageError> for Error {
 	fn from(error: LineageError) -> Self {
 		match error {
-			LineageError::Incompatible(refusal) => Self::Invalid(refusal.to_string()),
+			LineageError::Incompatible(refusal) => Self::IncompatibleLegacyDatabase(refusal),
 			LineageError::Unanswered(error) => error,
 		}
 	}

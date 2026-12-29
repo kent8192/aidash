@@ -8,8 +8,7 @@ use super::{CallerTask, DurableScopes};
 use aidash_application::{
 	Error, Result,
 	egress::{
-		AppApiAdmission, ConnectionRecord, Direction, EgressScopes, ExternalAdmission,
-		ExternalAgentGatewayAdmission, RefusalTally, ScopeSettings,
+		ConnectionRecord, Direction, EgressScopes, ExternalAdmission, RefusalTally, ScopeSettings,
 	},
 };
 use aidash_domain::egress::ScopeId;
@@ -37,19 +36,11 @@ impl EgressScopes for DurableScopes {
 		&self,
 		credential: &str,
 		service: &str,
-		method: &str,
-		path: &str,
-		digest: &str,
+		permit: aidash_domain::external_operations::DispatchPermit,
 	) -> Result<ExternalAdmission> {
 		let scopes = CallerTask(self.clone());
-		let [credential, service, method, path, digest] =
-			[credential, service, method, path, digest].map(str::to_owned);
-		on_own_task(async move {
-			scopes
-				.admit_external(&credential, &service, &method, &path, &digest)
-				.await
-		})
-		.await
+		let (credential, service) = (credential.to_owned(), service.to_owned());
+		on_own_task(async move { scopes.admit_external(&credential, &service, permit).await }).await
 	}
 	async fn admit_connection(&self, settings: &ScopeSettings) -> Result<()> {
 		let (scopes, settings) = (CallerTask(self.clone()), settings.clone());
@@ -115,46 +106,7 @@ impl EgressScopes for DurableScopes {
 		on_own_task(async move { scopes.record_refusals(tallies).await }).await
 	}
 	async fn notify_many_hosts(&self, id: &ScopeId, hosts: usize) -> Result<()> {
-		let (scopes, id) = (CallerTask(self.clone()), id.clone());
+		let (scopes, id) = (CallerTask(self.clone()), *id);
 		on_own_task(async move { scopes.notify_many_hosts(&id, hosts).await }).await
-	}
-	async fn admit_external_agent_gateway(
-		&self,
-		operation_id: Uuid,
-		token: &str,
-		method: &str,
-		path: &str,
-	) -> Result<ExternalAgentGatewayAdmission> {
-		let scopes = CallerTask(self.clone());
-		let [token, method, path] = [token, method, path].map(str::to_owned);
-		on_own_task(async move {
-			scopes
-				.admit_external_agent_gateway(operation_id, &token, &method, &path)
-				.await
-		})
-		.await
-	}
-	async fn external_agent_gateway_active(&self, operation_id: Uuid, tenant: &str) -> Result<()> {
-		let (scopes, tenant) = (CallerTask(self.clone()), tenant.to_owned());
-		on_own_task(async move {
-			scopes
-				.external_agent_gateway_active(operation_id, &tenant)
-				.await
-		})
-		.await
-	}
-	async fn admit_app_api(
-		&self,
-		credential: &str,
-		method: &str,
-		path: &str,
-	) -> Result<AppApiAdmission> {
-		let scopes = CallerTask(self.clone());
-		let [credential, method, path] = [credential, method, path].map(str::to_owned);
-		on_own_task(async move { scopes.admit_app_api(&credential, &method, &path).await }).await
-	}
-	async fn app_api_active(&self, credential: &str) -> Result<()> {
-		let (scopes, credential) = (CallerTask(self.clone()), credential.to_owned());
-		on_own_task(async move { scopes.app_api_active(&credential).await }).await
 	}
 }
