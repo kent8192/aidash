@@ -72,9 +72,9 @@ impl<'a> NativeCatalog<'a> {
 		Self(access, None, None)
 	}
 
-	/// Prepare to admit `references` for `action` and to read the metadata of
-	/// `deciders`: take the locks this needs, in the order of ADR 0256, and read
-	/// what they protect.
+	/// Prepare a Tenant's transaction to admit `references` for `action` and to
+	/// read the metadata of `deciders`: take the locks this needs, in the order of
+	/// ADR 0256, and read what they protect.
 	pub(crate) async fn for_batch(
 		mut self,
 		action: &str,

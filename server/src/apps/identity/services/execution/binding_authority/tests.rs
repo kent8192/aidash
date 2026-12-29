@@ -16,7 +16,10 @@ use crate::{
 };
 use aidash_application::{
 	Error, Result,
-	authorization::refusal_note,
+	authorization::{
+		catalog::{CatalogChange, set_in_with_restriction},
+		refusal_note,
+	},
 	ports::{bindings::BindingResolver as _, execution::Tools},
 	registry::{bindings::execution::PinnedResolver, system},
 	tenancy::TenancyScope,
@@ -24,6 +27,7 @@ use aidash_application::{
 use aidash_domain::{
 	ForbiddenReason, RunState,
 	decision::Hook,
+	identity::catalog::{CatalogRestriction, RestrictionChange},
 	provider::{ModelResponse, ToolCall},
 	registry::{
 		EntityRef,
@@ -259,16 +263,37 @@ impl Step {
 		.unwrap();
 	}
 
-	async fn withdraw(&self, tool: &EntityRef) {
-		let authorization = Authorization {
-			pool: self.f.store.pool.clone(),
-		};
+	/// Change the Catalog Approval of `tool`: give it to `subject` alone, or
+	/// withdraw it.
+	async fn approve_only(&self, tool: &EntityRef, subject: Option<&str>) {
+		let pool = &self.f.store.pool;
+		let authorization = Authorization { pool: pool.clone() };
 		let node = tenant_roots::default_node(&self.f.store, "acme").await.node;
-		let administrator = "deployment_administrator";
-		test_root(async |outside| {
-			authorization
-				.set_catalog(outside, "acme", &node, tool, 1, false, administrator)
+		let approvals =
+			test_root(async |outside| authorization.catalog(outside, "acme", &node).await)
 				.await
+				.unwrap();
+		let expected_revision = approvals
+			.iter()
+			.find(|approval| approval.entry_id == tool.id && approval.entry_version == tool.version)
+			.map_or(0, |approval| approval.revision);
+		let restriction = subject.map(|subject| CatalogRestriction {
+			subjects: BTreeSet::from([subject.into()]),
+			groups: BTreeSet::new(),
+		});
+		pool.scoped(&self.scope, async |tx| {
+			let change = CatalogChange {
+				tenant: "acme",
+				node: &node,
+				reference: tool,
+				expected_revision,
+				enabled: subject.is_some(),
+				restriction: RestrictionChange::Replace(restriction),
+				actor: "fixture",
+			};
+			set_in_with_restriction(&mut crate::bootstrap::catalog_mutation_scope(tx), change)
+				.await?;
+			Ok(())
 		})
 		.await
 		.unwrap();
@@ -460,7 +485,7 @@ async fn a_required_tool_that_is_refused_fails_the_step(#[future] database: Data
 	assert_eq!(step.denials(&send.identity).await, before + 1);
 
 	step.deny(&step.binding(WEB_REQUEST_ID).identity).await;
-	step.withdraw(&send.identity.local()).await;
+	step.approve_only(&send.identity.local(), None).await;
 	let (refused, check) = failure().await;
 	assert!(
 		matches!(
@@ -470,6 +495,37 @@ async fn a_required_tool_that_is_refused_fails_the_step(#[future] database: Data
 		"{refused:?}"
 	);
 	assert_eq!(check, Some(RefusalCheck::Catalog));
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_approval_admits_only_the_subjects_it_names(#[future] database: DatabaseFixture) {
+	// Arrange
+	let step = Step::new(database.await).await;
+	let guard = step.admit(false).await;
+	let web_request = step.binding(WEB_REQUEST_ID).identity.local();
+	let send = step.binding("send").identity.local();
+	let node = tenant_roots::default_node(&step.f.store, "acme").await;
+	let agent = crate::domain::qualified_agent(&node, "agent", "1.0.0");
+
+	// Act and assert: this holds for a tool that needs no approval as well.
+	step.approve_only(&web_request, Some("bob")).await;
+	step.approve_only(&send, Some(&agent)).await;
+	let tools = aliases(step.tools(&guard).await.unwrap());
+	assert!(!tools.contains("web_request"), "{tools:?}");
+	assert!(tools.contains("send"), "{tools:?}");
+	assert_eq!(tools, step.usable_alone(&guard).await);
+
+	step.approve_only(&send, Some("bob")).await;
+	let refused = step.tools(&guard).await.map(aliases);
+	assert!(
+		matches!(
+			refused,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+		),
+		"{refused:?}"
+	);
+	assert!(!step.usable_alone(&guard).await.contains("send"));
 }
 
 #[rstest]
