@@ -54,7 +54,11 @@ async fn shared_space_run(
 /// search she could make before.
 #[rstest::rstest]
 #[tokio::test]
-async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
+async fn a_removed_member_reads_no_image_and_no_saved_tree(
+	#[future]
+	#[with(false, FakeRunner::with_staging())]
+	pod: Pod,
+) {
 	let mut p = pod.await;
 	let (owner, members, run) = shared_space_run(&mut p, None).await;
 	let worker = CapabilityWorker::start(&p);
@@ -65,10 +69,12 @@ async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
 	assert_eq!(listed["read"]["source"], "space_base", "{listed}");
 
 	let (read_started, read) = tokio::sync::oneshot::channel();
+	let (release, read_held) = tokio::sync::oneshot::channel();
 	{
 		let mut runner = p.runner.lock();
 		runner.files.insert("chart.png".into(), b"image".to_vec());
 		runner.read_started = Some(read_started);
+		runner.read_held = Some(read_held);
 	}
 	let refused = {
 		// The step owns a transaction capability, so it runs as the worker's
@@ -84,8 +90,7 @@ async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
 				step.scratch_image(outside, &f.store, "chart.png").await
 			}),
 		));
-		// The read stays suspended after the Runner got it until the removal
-		// commits.
+		// The Runner keeps its reply back until the removal commits.
 		tokio::select! {
 			biased;
 			started = read => started.expect("the Runner reads the image"),
@@ -101,6 +106,7 @@ async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
 			.await,
 			200,
 		);
+		release.send(()).expect("the Runner holds the read");
 		image.await.unwrap().expect_err("the image is withheld")
 	};
 	assert!(refused.is_forbidden(), "{refused:?}");
@@ -128,7 +134,9 @@ enum DuringAttachmentRead {
 #[tokio::test]
 async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 	#[case] change: DuringAttachmentRead,
-	#[future] pod: Pod,
+	#[future]
+	#[with(false, FakeRunner::with_staging())]
+	pod: Pod,
 ) {
 	use aidash_domain::{RunControl, RunPhase};
 	use reinhardt::query::{
@@ -144,12 +152,14 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 	let (owner, members, run) =
 		shared_space_run(&mut p, (!during_read).then_some("Deliver report.txt.")).await;
 	let (read_started, read) = tokio::sync::oneshot::channel();
+	let (release_read, read_held) = tokio::sync::oneshot::channel();
 	{
 		let mut runner = p.runner.lock();
 		runner.files.insert("report.txt".into(), b"report".to_vec());
 		runner.next_manifest_error = Some(refusal(409, "stale_generation"));
 		if during_read {
 			runner.read_started = Some(read_started);
+			runner.read_held = Some(read_held);
 		} else {
 			runner.ensure_error = Some(refusal(409, "space_base_staging"));
 		}
@@ -206,7 +216,7 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 			return tokio::join!(advance, release).0;
 		}
 		// The Runner has checked the lease and received a read on generation 1.
-		// Suspend publication until the revocation or replacement commits.
+		// It keeps its reply back until the revocation or replacement commits.
 		tokio::pin!(advance);
 		tokio::select! {
 			biased;
@@ -225,6 +235,7 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 				.await
 				.unwrap();
 			assert!(revoked.rows_affected() > 0);
+			release_read.send(()).expect("the Runner holds the read");
 			return advance.await;
 		}
 		let replace = Query::update()
@@ -256,6 +267,7 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 			.lock()
 			.files
 			.insert("report.txt".into(), b"replacement".to_vec());
+		release_read.send(()).expect("the Runner holds the read");
 		advance.await
 	})
 	.await
