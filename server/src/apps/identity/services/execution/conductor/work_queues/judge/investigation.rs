@@ -136,7 +136,7 @@ impl JudgeCandidate {
 		run.context
 			.binding_snapshot
 			.as_deref()
-			.map(|snapshot| AgentConfig::from_snapshot(snapshot))
+			.map(AgentConfig::from_snapshot)
 			.transpose()
 			.map(|agent| agent.and_then(|a| a.required_model().ok().cloned()))
 			.map_err(Into::into)

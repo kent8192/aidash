@@ -1959,7 +1959,7 @@ async fn a_judge_that_met_a_provider_outage_asks_again_after_recovery() {
 	assert_eq!(backend.0.requests.lock().unwrap().len(), 3);
 	assert_eq!(
 		backend.0.goal_verdicts.lock().unwrap()[0].judgment.reason,
-		"Judged after recovery"
+		"The judge accepted the submitted work against the Goal."
 	);
 }
 
