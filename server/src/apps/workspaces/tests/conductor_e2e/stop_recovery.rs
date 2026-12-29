@@ -5,6 +5,7 @@
 //! waiting on a person's question), so the Conductor sleeps in a team wait and
 //! nothing else moves until the test acts.
 use super::conductor_requests::quoted_fields;
+use super::work_queue_external_recovery::exhaust_run_lease_recovery;
 use super::*;
 use aidash_domain::{RunState, WaitingState, context::ContextEvent};
 use aidash_server::authorization::services::execution::StepAuthority;
@@ -55,6 +56,13 @@ async fn run_of(s: &Scenario, task: Uuid) -> Run {
 	.into_iter()
 	.find(|run| run.task_id == task)
 	.expect("the Task has a Run")
+}
+
+async fn status_of(s: &Scenario, task: Uuid) -> aidash_domain::TaskStatus {
+	test_root(async |outside| s.runtime.store.task(outside, &TEST_FIXTURE, task).await)
+		.await
+		.unwrap()
+		.status
 }
 
 /// Tick the worker until `done` holds.
@@ -1828,6 +1836,95 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		root_tool_result(&root, "task_plan_confirm").unwrap()["version"],
 		*completion
 	);
+}
+
+/// The Run of a Conductor can fail while a seat of its plan is still at work. An ended
+/// Run takes no input, so what the seat returns stays on the Conductor's Thread, and
+/// the seat completes.
+#[rstest::rstest]
+#[case::returned(
+	call("work_return", json!({"content":"Report checked."})),
+	"Report checked."
+)]
+#[case::host_returned(
+	say("Report checked."),
+	"Ended without work_return; the host returned its last message."
+)]
+#[tokio::test]
+async fn a_member_returns_its_work_after_its_conductor_has_failed(
+	#[case] reply: Value,
+	#[case] told: &str,
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	// Arrange: the member waits for a person when the Conductor's Run fails.
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the scanned report."})),
+			call(
+				"task_plan_apply",
+				json!({"document":source_plan().to_string()}),
+			),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Which edition?"}),
+			),
+		],
+	)
+	.await;
+	let s = &scenario;
+	let waiting = s.advance_until(|r| r.recovery.team_wait).await;
+	let member = waiting.recovery.team_tasks[0];
+	ticks_until(s, "the member's open question", move || async move {
+		matches!(
+			&run_of(s, member).await.state,
+			RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Human { .. })
+		)
+	})
+	.await;
+	s.followup("Is there any news?").await;
+	exhaust_run_lease_recovery(s, s.run).await;
+
+	// Act
+	s.respond_with(move |request| from_member(request).then(|| reply.clone()));
+	answer_question(s, member).await;
+	ticks_until(s, "the member's Task to end", move || async move {
+		status_of(s, member).await.is_terminal()
+	})
+	.await;
+
+	// Assert
+	assert_eq!(
+		status_of(s, member).await,
+		aidash_domain::TaskStatus::Completed
+	);
+	let mut tx = deployment(s).await;
+	// What this Run may read when a person lets it go on.
+	let left: Vec<String> = sqlx::query_scalar(
+		"SELECT m.content FROM messages m JOIN authorization_run_inputs i \
+		   ON i.resource_kind = 'message' AND i.resource_id = m.id \
+		 WHERE m.thread_id = $1 AND i.run_id = $2",
+	)
+	.bind(s.thread)
+	.bind(s.run)
+	.fetch_all(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert!(
+		left.iter().any(|content| content.contains(told)),
+		"{left:?}"
+	);
+	let inputs = test_root(async |outside| {
+		s.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, s.run)
+			.await
+	})
+	.await
+	.unwrap();
+	assert!(!inputs.iter().any(|input| input.content.contains(told)));
 }
 
 #[rstest::rstest]
