@@ -1,8 +1,7 @@
-//! The server-side Tenant Secret call adapter (ADR 0095). It mints a Tenant
-//! Secret Capability Token and returns the broker base; it never reads a value.
-use super::secret_issuer::{SecretIssuerConfiguration, SecretRequest, SecretTokenIssuer};
+//! Forward Workspace Secret calls through the broker without reading the value.
+use super::secret_issuer::{SecretIssuerConfiguration, SecretTokenIssuer};
 use super::{KmsTokenSigner, MetadataTokenSource};
-use aidash_application::tenant_secrets::{SecretCallGrant, SecretCalls, SecretRoute};
+use aidash_application::workspace_secrets::{SecretCallGrant, SecretCalls, SecretRoute};
 use aidash_application::{Error, Result};
 use aidash_capability::TokenSigner;
 use async_trait::async_trait;
@@ -24,10 +23,12 @@ impl SecretCallsAdapter {
 			KmsTokenSigner::new(
 				configuration.kid.clone(),
 				Arc::new(MetadataTokenSource::new().map_err(|_| {
-					Error::Invalid("Tenant Secret broker metadata configuration unavailable".into())
+					Error::Invalid(
+						"Workspace Secret broker metadata configuration unavailable".into(),
+					)
 				})?),
 			)
-			.map_err(|_| Error::Invalid("invalid Tenant Secret signing key version".into()))?,
+			.map_err(|_| Error::Invalid("invalid Workspace Secret signing key version".into()))?,
 		);
 		Self::with_signer(endpoint, configuration, signer)
 	}
@@ -48,18 +49,9 @@ impl SecretCallsAdapter {
 #[async_trait]
 impl SecretCalls for SecretCallsAdapter {
 	async fn route(&self, grant: SecretCallGrant) -> Result<SecretRoute> {
-		let request = SecretRequest {
-			tenant: grant.tenant,
-			secret: grant.secret,
-			version: grant.version,
-			destination: grant.destination,
-			methods: grant.methods,
-			attach: grant.attach,
-			sub: grant.subject,
-			max_response_bytes: grant.max_response_bytes,
-		};
-		let token = self.issuer.mint(&request).await?;
+		let token = self.issuer.mint(&grant).await?;
 		Ok(SecretRoute {
+			workspace_id: grant.workspace_id,
 			base: self.base.clone(),
 			token,
 		})
@@ -77,7 +69,7 @@ pub(super) fn forward_base(endpoint: &str) -> Result<reqwest::Url> {
 pub(super) fn broker_base(endpoint: &str) -> Result<reqwest::Url> {
 	let endpoint = endpoint.trim_end_matches('/');
 	let url = reqwest::Url::parse(endpoint)
-		.map_err(|_| Error::Invalid("invalid Tenant Secret broker endpoint URL".into()))?;
+		.map_err(|_| Error::Invalid("invalid Workspace Secret broker endpoint URL".into()))?;
 	let loopback = url
 		.host_str()
 		.map(|host| host.trim_start_matches('[').trim_end_matches(']'))
@@ -92,7 +84,7 @@ pub(super) fn broker_base(endpoint: &str) -> Result<reqwest::Url> {
 		|| !matches!(url.path(), "" | "/")
 	{
 		return Err(Error::Invalid(
-			"invalid Tenant Secret broker endpoint URL".into(),
+			"invalid Workspace Secret broker endpoint URL".into(),
 		));
 	}
 	Ok(url)

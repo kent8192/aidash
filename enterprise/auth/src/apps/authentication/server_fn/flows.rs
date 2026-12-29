@@ -30,10 +30,10 @@ pub async fn auth_login_context(
 }
 
 #[server_fn]
-pub async fn auth_select_tenant(
+pub async fn auth_select_pool(
 	flow: String,
 	csrf: String,
-	tenant_id: String,
+	pool_id: String,
 	#[inject] runtime: Browser,
 	#[inject] request: ServerFnRequest,
 ) -> Result<LoginContext, ServerFnError> {
@@ -41,8 +41,8 @@ pub async fn auth_select_tenant(
 		.call(
 			&request,
 			http::Method::POST,
-			"/login/tenant",
-			Some(serde_json::json!({"flow":flow,"csrf":csrf,"tenant_id":tenant_id})),
+			"/login/pool",
+			Some(serde_json::json!({"flow":flow,"csrf":csrf,"pool_id":pool_id})),
 		)
 		.await
 }

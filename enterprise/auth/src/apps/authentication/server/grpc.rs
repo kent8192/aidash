@@ -4,7 +4,6 @@
 
 //! Private mTLS service adapters; product peers never obtain administrator scope.
 use crate::{Error, Result, service::Authentication};
-use aidash_application::{accounts::Service as Accounts, ports::accounts::Scope};
 use aidash_domain::accounts::{Administrator, Validity};
 use aidash_integrations::authentication::proto::{
 	self,
@@ -158,8 +157,8 @@ impl SessionRevocation for Rpc {
 		let id = self
 			.owns_session(&input.product_session_id, &client)
 			.await?;
-		Accounts::new(self.auth.store.clone())
-			.logout(id, chrono::Utc::now())
+		self.auth
+			.logout(id)
 			.await
 			.map_err(|_| Status::unavailable("session revocation unavailable"))?;
 		Ok(Response::new(proto::RevocationResponse { completed: true }))
@@ -180,8 +179,8 @@ impl SessionRevocation for Rpc {
 		if validity != Validity::Active {
 			return Err(Status::unauthenticated("active product session required"));
 		}
-		Accounts::new(self.auth.store.clone())
-			.logout_all_authenticated(id, chrono::Utc::now())
+		self.auth
+			.logout_all_authenticated(id)
 			.await
 			.map_err(|_| Status::unavailable("session revocation unavailable"))?;
 		Ok(Response::new(proto::RevocationResponse { completed: true }))
@@ -200,8 +199,8 @@ impl AccountAdministration for Rpc {
 		self.audit(account, &peer, "suspend_requested", &input.audit_reason)
 			.await
 			.map_err(status)?;
-		Accounts::new(self.auth.store.clone())
-			.suspend(Administrator::Authentication, account, chrono::Utc::now())
+		self.auth
+			.suspend(Administrator::Authentication, account)
 			.await
 			.map_err(|_| Status::unavailable("account suspension unavailable"))?;
 		Ok(Response::new(proto::RevocationResponse { completed: true }))
@@ -217,7 +216,7 @@ impl AccountAdministration for Rpc {
 		self.audit(account, &peer, "restore_requested", &input.audit_reason)
 			.await
 			.map_err(status)?;
-		Accounts::new(self.auth.store.clone())
+		self.auth
 			.restore(
 				Administrator::Authentication,
 				account,
@@ -285,7 +284,7 @@ impl SourceLifecycle for Rpc {
 			.await
 			.map_err(status)?;
 		tx.save_identity(&identity).await.map_err(status)?;
-		Box::new(tx).commit().await.map_err(status)?;
+		tx.commit().await.map_err(status)?;
 		Ok(Response::new(proto::RevocationResponse { completed: true }))
 	}
 	async fn withdraw_restoration(
@@ -317,7 +316,7 @@ impl SourceLifecycle for Rpc {
 				.map_err(status)?;
 		}
 		tx.save_identity(&identity).await.map_err(status)?;
-		Box::new(tx).commit().await.map_err(status)?;
+		tx.commit().await.map_err(status)?;
 		Ok(Response::new(proto::RevocationResponse { completed: true }))
 	}
 }
@@ -358,7 +357,7 @@ impl Rpc {
 		// stop. A failed command can be retried; absence of its result is never
 		// represented as a successful state change by the audit record.
 		tx.save_flow(id, "administration-audit", &serde_json::json!({"account_id":account,"peer":peer,"action":action,"reason":reason,"requested_at":chrono::Utc::now()})).await?;
-		Box::new(tx).commit().await?;
+		tx.commit().await?;
 		Ok(())
 	}
 }

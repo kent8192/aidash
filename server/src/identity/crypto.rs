@@ -29,8 +29,21 @@ impl Key {
 		})
 	}
 }
+/// Managed deployments share the configured fingerprint key across roles.
+/// Derive only Run signing authority, without installing a local decryption key.
+pub(super) fn managed_signing_key(root: &SecretString) -> Arc<Zeroizing<[u8; 32]>> {
+	let mut signing = Zeroizing::new([0u8; 32]);
+	Hkdf::<Sha256>::new(Some(keys::HKDF_SALT), root.expose_secret().as_bytes())
+		.expand(b"workspace-managed-run-authority/v1", signing.as_mut())
+		.expect("fixed HKDF output");
+	Arc::new(signing)
+}
+
 impl Config {
 	pub(crate) fn signing_key(&self) -> app::Result<&[u8; 32]> {
+		if let Some(key) = &self.managed_signing {
+			return Ok(key);
+		}
 		self.keys
 			.first()
 			.map(|k| &*k.signing)

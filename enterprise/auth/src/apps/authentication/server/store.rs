@@ -4,13 +4,9 @@
 
 //! Primary-backed ORM persistence. Lifecycle mutations use one transaction lock.
 use crate::models::*;
-use aidash_application::{
-	Error, Result,
-	ports::accounts::{Repository, Scope},
-};
+use aidash_application::{Error, Result};
 use aidash_domain::accounts::{Account, ExternalIdentity, FreshProof, ProductSession};
 use aidash_domain::identity::dashboard::SignIn;
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::{
@@ -121,7 +117,7 @@ impl Store {
 			refresh_locks: DatabaseConnection::new(Arc::new(PostgresBackend::new(refresh_pool))),
 		}
 	}
-	#[allow(clippy::disallowed_methods)] // This service owns an isolated schema and contains no Tenant data.
+	#[allow(clippy::disallowed_methods)] // This service owns an isolated schema and contains no Workspace data.
 	pub(crate) async fn scope(&self) -> Result<AuthScope> {
 		let mut tx = self.connection.begin().await.map_err(database_failure)?;
 		// All authentication lifecycle updates and admissions share a primary lock.
@@ -151,7 +147,7 @@ impl Store {
 				"authentication requires the writable primary".into(),
 			));
 		}
-		Ok(AuthScope { tx: Some(tx) })
+		Ok(AuthScope { tx })
 	}
 	#[allow(clippy::disallowed_methods)] // The refresh-family lock is confined to this service-owned schema.
 	pub(crate) async fn refresh_lock(&self, raw: &str) -> Result<Box<dyn TransactionExecutor>> {
@@ -198,7 +194,7 @@ impl Store {
 			.execute(&sql, convert_values(args))
 			.await
 			.map_err(database_failure)?;
-		Box::new(tx).commit().await?;
+		tx.commit().await?;
 		// Reinhardt's purge helpers return a string, so a temporary failure here
 		// is not typed; the next pass retries it (#787, reinhardt-web#6899).
 		reinhardt::auth::oauth2_server::PostgresOAuthStore::new(self.pool.clone())
@@ -220,54 +216,14 @@ impl Store {
 			.map_err(unavailable)?;
 		Ok(())
 	}
-	/// Infrastructure migration input carries the original UUID; lookup never invents a
-	/// replacement for a known legacy source and never assigns a common Account.
-	pub async fn import_legacy(&self, identities: &[ExternalIdentity]) -> Result<()> {
-		let mut scope = self.scope().await?;
-		for identity in identities {
-			if identity.first_account.is_some() || identity.linked {
-				return Err(Error::Invalid(
-					"legacy import must not assign Accounts".into(),
-				));
-			}
-			if let Some(existing) = scope
-				.identity_by_source(&identity.issuer, &identity.subject)
-				.await?
-			{
-				if existing.id != identity.id {
-					return Err(Error::Conflict("legacy identity UUID differs".into()));
-				}
-				// Replaying an export cannot overwrite a later Link, stop or
-				// observation made by this authority.
-				continue;
-			}
-			if identity
-				.last_valid_at
-				.is_some_and(|seen| seen > Utc::now() + chrono::Duration::seconds(30))
-			{
-				return Err(Error::Invalid("future legacy status observation".into()));
-			}
-			scope.save_identity(identity).await?;
-		}
-		Box::new(scope).commit().await
-	}
-}
-#[async_trait]
-impl Repository for Store {
-	async fn begin(&self) -> Result<Box<dyn Scope>> {
-		Ok(Box::new(self.scope().await?))
-	}
 }
 
 pub(crate) struct AuthScope {
-	pub(crate) tx: Option<Box<dyn TransactionExecutor>>,
+	tx: Box<dyn TransactionExecutor>,
 }
 impl AuthScope {
 	pub(crate) fn executor(&mut self) -> &mut (dyn TransactionExecutor + 'static) {
-		self.tx
-			.as_mut()
-			.expect("active authentication transaction")
-			.as_mut()
+		self.tx.as_mut()
 	}
 	pub(crate) async fn identity_by_source(
 		&mut self,
@@ -640,10 +596,7 @@ impl AuthScope {
 		}
 		Ok(current.attempts <= limit)
 	}
-}
-#[async_trait]
-impl Scope for AuthScope {
-	async fn account(&mut self, id: Uuid) -> Result<Option<Account>> {
+	pub(crate) async fn account(&mut self, id: Uuid) -> Result<Option<Account>> {
 		AccountRecord::objects()
 			.filter(AccountRecord::field_id().eq(id))
 			.select_for_update()
@@ -654,7 +607,7 @@ impl Scope for AuthScope {
 			.map(|row| decode(row.document.0))
 			.transpose()
 	}
-	async fn identity(&mut self, id: Uuid) -> Result<Option<ExternalIdentity>> {
+	pub(crate) async fn identity(&mut self, id: Uuid) -> Result<Option<ExternalIdentity>> {
 		IdentityRecord::objects()
 			.filter(IdentityRecord::field_id().eq(id))
 			.select_for_update()
@@ -665,7 +618,7 @@ impl Scope for AuthScope {
 			.map(|row| decode(row.document.0))
 			.transpose()
 	}
-	async fn session(&mut self, id: Uuid) -> Result<Option<ProductSession>> {
+	pub(crate) async fn session(&mut self, id: Uuid) -> Result<Option<ProductSession>> {
 		SessionRecord::objects()
 			.filter(SessionRecord::field_id().eq(id))
 			.select_for_update()
@@ -676,7 +629,7 @@ impl Scope for AuthScope {
 			.map(|row| decode(row.document.0))
 			.transpose()
 	}
-	async fn save_account(&mut self, value: &Account) -> Result<()> {
+	pub(crate) async fn save_account(&mut self, value: &Account) -> Result<()> {
 		let exists = self.account(value.id).await?.is_some();
 		let row = AccountRecord {
 			id: value.id,
@@ -695,7 +648,7 @@ impl Scope for AuthScope {
 		}
 		Ok(())
 	}
-	async fn save_identity(&mut self, value: &ExternalIdentity) -> Result<()> {
+	pub(crate) async fn save_identity(&mut self, value: &ExternalIdentity) -> Result<()> {
 		let existing = self.identity(value.id).await?;
 		if let Some(old) = &existing
 			&& (old.issuer != value.issuer
@@ -725,7 +678,7 @@ impl Scope for AuthScope {
 		}
 		Ok(())
 	}
-	async fn save_session(&mut self, value: &ProductSession) -> Result<()> {
+	pub(crate) async fn save_session(&mut self, value: &ProductSession) -> Result<()> {
 		let exists = self.session(value.id).await?.is_some();
 		let session_kind = self.session_kind(value.id).await?.unwrap_or_else(|| {
 			if value.client_id == "sso" {
@@ -756,7 +709,7 @@ impl Scope for AuthScope {
 		}
 		Ok(())
 	}
-	async fn consume_proof(&mut self, id: Uuid) -> Result<Option<FreshProof>> {
+	pub(crate) async fn consume_proof(&mut self, id: Uuid) -> Result<Option<FreshProof>> {
 		let row = ProofRecord::objects()
 			.filter(ProofRecord::field_id().eq(id))
 			.select_for_update()
@@ -774,7 +727,11 @@ impl Scope for AuthScope {
 			.map_err(database_failure)?;
 		row.map(|row| decode(row.document.0)).transpose()
 	}
-	async fn revoke_identity_sessions(&mut self, identity: Uuid, now: DateTime<Utc>) -> Result<()> {
+	pub(crate) async fn revoke_identity_sessions(
+		&mut self,
+		identity: Uuid,
+		now: DateTime<Utc>,
+	) -> Result<()> {
 		let rows = SessionRecord::objects()
 			.filter(SessionRecord::field_identity_id().eq(identity))
 			.all_with_executor(self.executor())
@@ -787,7 +744,11 @@ impl Scope for AuthScope {
 		}
 		Ok(())
 	}
-	async fn revoke_account_sessions(&mut self, account: Uuid, now: DateTime<Utc>) -> Result<()> {
+	pub(crate) async fn revoke_account_sessions(
+		&mut self,
+		account: Uuid,
+		now: DateTime<Utc>,
+	) -> Result<()> {
 		let rows = SessionRecord::objects()
 			.filter(SessionRecord::field_account_id().eq(account))
 			.all_with_executor(self.executor())
@@ -800,13 +761,8 @@ impl Scope for AuthScope {
 		}
 		Ok(())
 	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		self.tx
-			.take()
-			.expect("active transaction")
-			.commit()
-			.await
-			.map_err(database_failure)?;
+	pub(crate) async fn commit(self) -> Result<()> {
+		self.tx.commit().await.map_err(database_failure)?;
 		Ok(())
 	}
 }

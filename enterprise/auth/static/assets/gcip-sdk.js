@@ -62,14 +62,14 @@ export function createClient(config, options = {}) {
     APP_NAME,
   );
   const auth = initializeAuth(app, { persistence: inMemoryPersistence });
-  auth.tenantId = config.tenant_id;
+  auth.tenantId = config.pool_id;
   let closed = false;
   // The sign-in a second factor is still owed on; at most one is pending.
   let challenge;
   let enrolling;
   const complete = async (user) => {
     // GCIP challenges every user who holds a factor, so a user with none is
-    // here only when the tenant is mandatory or settings asked to enroll.
+    // here only when the pool requires MFA or settings asked to enroll.
     if (
       multiFactor(user).enrolledFactors.length === 0 &&
       (config.mfa_mandatory || options.enroll)

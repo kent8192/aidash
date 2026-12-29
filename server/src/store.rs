@@ -23,8 +23,15 @@ use reinhardt::db::{
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use std::sync::Arc;
 /// The distribution can restrict changes or reduce available execution capacity.
+#[async_trait::async_trait]
 pub trait WorkspaceLimits: Send + Sync {
-	fn admit(&self, before: &WorkspaceState, after: &WorkspaceState) -> app::Result<()>;
+	async fn admit(
+		&self,
+		tx: &mut Tx,
+		before: &WorkspaceState,
+		after: &WorkspaceState,
+		now: DateTime<Utc>,
+	) -> app::Result<()>;
 	fn slots(&self) -> app::Result<u64>;
 }
 #[derive(Clone)]
@@ -146,7 +153,7 @@ impl WorkspaceRepository for Store {
 				let now = clock(tx).await?;
 				let output = change(&mut state, now)?;
 				if let Some(limits) = &self.limits {
-					limits.admit(&before, &state)?;
+					limits.admit(tx, &before, &state, now).await?;
 				}
 				Box::pin(save(tx, &before, &state, metadata, now)).await?;
 				let mut revoked = Vec::new();

@@ -4,23 +4,21 @@
 
 use super::*;
 use rstest::{fixture, rstest};
+use serde_json::{Value, json};
 
 #[fixture]
 fn gcip_config() -> GcipConfig {
-	serde_json::from_value(serde_json::json!({"project_id":"fixture-project","web_api_key":"public-key","public_origin":"https://dashboard.example.test/","tenant_bindings":{"pool-a":"acme"}})).unwrap()
+	serde_json::from_value(serde_json::json!({"project_id":"fixture-project","web_api_key":"public-key","public_origin":"https://dashboard.example.test/","sign_in_domains":{"acme.example":"pool-a"}})).unwrap()
 }
 #[rstest]
-fn gcip_bindings_are_one_to_one_and_can_be_removed(mut gcip_config: GcipConfig) {
+fn removing_the_last_route_to_a_pool_revokes_admission(mut gcip_config: GcipConfig) {
 	assert_eq!(
 		gcip_config.normalized().unwrap().public_origin,
 		"https://dashboard.example.test"
 	);
-	gcip_config
-		.tenant_bindings
-		.insert("pool-b".into(), "acme".into());
-	assert!(gcip_config.normalized().is_err());
-	gcip_config.tenant_bindings.clear();
-	assert!(gcip_config.normalized().is_ok());
+	assert!(gcip_config.admits("pool-a"));
+	gcip_config.sign_in_domains.clear();
+	assert!(!gcip_config.admits("pool-a"));
 }
 #[rstest]
 #[case("http://dashboard.example.test")]
@@ -33,7 +31,6 @@ fn gcip_rejects_invalid_origins(mut gcip_config: GcipConfig, #[case] origin: &st
 	assert!(gcip_config.normalized().is_err());
 }
 #[rstest]
-#[case("acme.com", "pool-b", "GCIP Sign-in Domain requires a Tenant Binding")]
 #[case(
 	"ACME.com",
 	"pool-a",
@@ -59,7 +56,7 @@ fn gcip_rejects_invalid_origins(mut gcip_config: GcipConfig, #[case] origin: &st
 	"pool-a",
 	"GCIP Sign-in Domains must be lowercase ASCII DNS names"
 )]
-fn gcip_rejects_noncanonical_or_unbound_sign_in_domains(
+fn gcip_rejects_noncanonical_sign_in_domains(
 	mut gcip_config: GcipConfig,
 	#[case] domain: &str,
 	#[case] pool: &str,
@@ -77,7 +74,7 @@ fn gcip_rejects_noncanonical_or_unbound_sign_in_domains(
 #[case::firebase(Some("firebase"), "fixture-project.firebaseapp.com")]
 #[case::public_origin(Some("public_origin"), "dashboard.example.test")]
 fn auth_domain_follows_the_auth_helper(#[case] helper: Option<&str>, #[case] expected: &str) {
-	let mut value = serde_json::json!({"project_id":"fixture-project","web_api_key":"public-key","public_origin":"https://dashboard.example.test/","tenant_bindings":{}});
+	let mut value = serde_json::json!({"project_id":"fixture-project","web_api_key":"public-key","public_origin":"https://dashboard.example.test/"});
 	if let Some(helper) = helper {
 		value["auth_helper"] = helper.into();
 	}
@@ -92,12 +89,12 @@ fn public_origin_auth_domain_keeps_a_non_default_port(mut gcip_config: GcipConfi
 }
 #[rstest]
 fn unknown_auth_helper_is_rejected() {
-	let value = serde_json::json!({"project_id":"fixture-project","web_api_key":"public-key","public_origin":"https://dashboard.example.test","tenant_bindings":{},"auth_helper":"auth.example.test"});
+	let value = serde_json::json!({"project_id":"fixture-project","web_api_key":"public-key","public_origin":"https://dashboard.example.test","auth_helper":"auth.example.test"});
 	assert!(serde_json::from_value::<GcipConfig>(value).is_err());
 }
 
 #[rstest::rstest]
-#[case::other_section(json!({"dashboard": {"gcip": {}}, "node": {"setting": "override"}}))]
+#[case::other_section(json!({"dashboard": {"gcip": {}}, "other": {"setting": "override"}}))]
 #[case::other_issuer(json!({"dashboard": {"gcip": {}, "oidc": {}}}))]
 #[case::missing_file(Value::Null)]
 fn invalid_managed_source_is_not_silently_ignored(#[case] mut value: Value) {
@@ -108,12 +105,11 @@ fn invalid_managed_source_is_not_silently_ignored(#[case] mut value: Value) {
 			"project_id": "fixture-project",
 			"web_api_key": "public",
 			"public_origin": "https://test.aidash.run",
-			"tenant_bindings": {"Pool-X": "acme"}
+			"shared_pool": "Pool-X"
 		});
 		std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
 	}
-	let source = ManagedGcipSource { path: Some(path) };
-	assert!(source.load_scoped().is_err());
+	assert!(load(&path).is_err());
 }
 
 #[rstest]
@@ -163,21 +159,21 @@ fn email_routes_only_by_exact_sign_in_domain(#[case] email: &str, #[case] expect
 		("acme.com".to_owned(), "pool-a".to_owned()),
 		("xn--bcher-kva.example".to_owned(), "pool-b".to_owned()),
 	]);
-	assert_eq!(routed_gcip_tenant(&domains, email), expected);
+	assert_eq!(routed_pool(&domains, email), expected);
 }
 
 #[rstest]
 fn overlong_addresses_never_route() {
 	let domains = std::collections::BTreeMap::from([("acme.com".to_owned(), "pool-a".to_owned())]);
 	assert_eq!(
-		routed_gcip_tenant(&domains, &format!("{}@acme.com", "a".repeat(65))),
+		routed_pool(&domains, &format!("{}@acme.com", "a".repeat(65))),
 		None
 	);
 }
 
 #[rstest]
-fn a_shared_pool_needs_no_binding_and_has_no_restriction(mut gcip_config: GcipConfig) {
-	gcip_config.tenant_bindings.clear();
+fn the_default_pool_works_without_a_sign_in_domain(mut gcip_config: GcipConfig) {
+	gcip_config.sign_in_domains.clear();
 	gcip_config.shared_pool = Some("pool-s".into());
 	gcip_config.providers.insert(
 		"pool-s".into(),
@@ -185,28 +181,29 @@ fn a_shared_pool_needs_no_binding_and_has_no_restriction(mut gcip_config: GcipCo
 	);
 	gcip_config.mfa_mandatory.insert("pool-s".into());
 	let normalized = gcip_config.normalized().unwrap();
-	assert_eq!(normalized.status("pool-s"), Some(PoolStatus::Shared));
-	assert_eq!(normalized.status("pool-a"), None);
+	assert!(normalized.admits("pool-s"));
+	assert!(!normalized.admits("pool-a"));
 }
 
 #[rstest]
-fn the_shared_pool_and_the_bound_pools_are_disjoint(mut gcip_config: GcipConfig) {
-	gcip_config.shared_pool = Some("pool-a".into());
-	assert_eq!(
-		gcip_config.normalized().unwrap_err().to_string(),
-		"the GCIP Shared Pool cannot also have a Tenant Binding"
-	);
+#[case("")]
+#[case("pool/other")]
+#[case("pool.example")]
+fn invalid_pool_ids_are_rejected(mut gcip_config: GcipConfig, #[case] pool: &str) {
+	gcip_config.shared_pool = Some(pool.into());
+	assert!(gcip_config.normalized().is_err());
+	gcip_config.shared_pool = None;
+	gcip_config
+		.sign_in_domains
+		.insert("example.test".into(), pool.into());
+	assert!(gcip_config.normalized().is_err());
 }
 
 #[rstest]
 #[case::providers("providers")]
 #[case::password("password_sign_up")]
 #[case::mfa("mfa_mandatory")]
-#[case::domain("sign_in_domains")]
-fn pool_settings_name_only_shared_or_bound_pools(
-	mut gcip_config: GcipConfig,
-	#[case] setting: &str,
-) {
+fn pool_settings_name_only_admitted_pools(mut gcip_config: GcipConfig, #[case] setting: &str) {
 	gcip_config.shared_pool = Some("pool-s".into());
 	let pool = "pool-unknown".to_owned();
 	match setting {
@@ -219,12 +216,7 @@ fn pool_settings_name_only_shared_or_bound_pools(
 		"mfa_mandatory" => {
 			gcip_config.mfa_mandatory.insert(pool);
 		}
-		_ => {
-			// A Sign-in Domain routes only to a bound pool, never the Shared Pool.
-			gcip_config
-				.sign_in_domains
-				.insert("acme.example".into(), "pool-s".into());
-		}
+		_ => unreachable!(),
 	}
 	assert!(gcip_config.normalized().is_err(), "{setting}");
 }

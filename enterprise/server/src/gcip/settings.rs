@@ -4,13 +4,9 @@
 
 //! `[dashboard.gcip]` and the managed source that Cloud Environments write.
 use aidash_server::{Error, Result};
-use indexmap::IndexMap;
-use reinhardt::conf::settings::sources::{ConfigSource, ScopedSource, SourceError};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use std::fmt;
-use std::path::PathBuf;
 
 /// NIST SP 800-63B-4 AAL1 caps the overall session at 30 days; it is also the bound.
 const SESSION_ABSOLUTE_SECONDS: i64 = 2_592_000;
@@ -42,13 +38,9 @@ pub struct GcipConfig {
 	pub project_id: String,
 	pub web_api_key: String,
 	pub public_origin: String,
-	/// The GCIP Tenant with no Tenant Binding whose identities follow the
-	/// Tenancy Rules. A Deployment names at most one.
+	/// Default pool for addresses without a dedicated sign-in domain.
 	#[serde(default)]
 	pub shared_pool: Option<String>,
-	/// GCIP Tenant → the only Tenant its identities may be mapped into.
-	#[serde(default)]
-	pub tenant_bindings: std::collections::BTreeMap<String, String>,
 	#[serde(default)]
 	pub providers: std::collections::BTreeMap<String, Vec<String>>,
 	#[serde(default)]
@@ -58,7 +50,7 @@ pub struct GcipConfig {
 	/// Requirement and second-factor claims are never authority.
 	#[serde(default)]
 	pub mfa_mandatory: std::collections::BTreeSet<String>,
-	/// Sign-in Domain → GCIP Tenant ID. Routing only; never authority.
+	/// Sign-in Domain → GCIP pool ID. Routing only; never authority.
 	#[serde(default)]
 	pub sign_in_domains: std::collections::BTreeMap<String, String>,
 	#[serde(default)]
@@ -74,44 +66,16 @@ impl fmt::Debug for GcipConfig {
 			.field("project_id", &self.project_id)
 			.field("public_origin", &self.public_origin)
 			.field("shared_pool", &self.shared_pool)
-			.field("tenant_bindings", &self.tenant_bindings)
 			.field("auth_helper", &self.auth_helper)
 			.finish_non_exhaustive()
 	}
 }
-/// Whether a GCIP Tenant admits anyone, and on which terms.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PoolStatus {
-	/// The Shared Pool: the Tenancy Rules apply.
-	Shared,
-	/// Bound to the only Tenant its identities may be mapped into.
-	Bound(String),
-}
-
-impl PoolStatus {
-	/// The Tenant a Tenant Binding names, as `gcip_admissions` records it.
-	pub fn tenant(&self) -> Option<&str> {
-		match self {
-			Self::Shared => None,
-			Self::Bound(tenant) => Some(tenant),
-		}
-	}
-}
-
 impl GcipConfig {
-	/// What `pool` is under these settings; `None` admits nobody.
-	pub fn status(&self, pool: &str) -> Option<PoolStatus> {
-		if self.shared_pool.as_deref() == Some(pool) {
-			return Some(PoolStatus::Shared);
-		}
-		self.tenant_bindings
-			.get(pool)
-			.map(|tenant| PoolStatus::Bound(tenant.clone()))
+	pub(super) fn admits(&self, pool: &str) -> bool {
+		self.shared_pool.as_deref() == Some(pool)
+			|| self.sign_in_domains.values().any(|routed| routed == pool)
 	}
 
-	pub fn issuer(&self) -> String {
-		format!("https://securetoken.google.com/{}", self.project_id)
-	}
 	/// Firebase `authDomain`: a host with an optional port, never a URL.
 	pub fn auth_domain(&self) -> String {
 		match self.auth_helper {
@@ -152,29 +116,12 @@ impl GcipConfig {
 				"invalid dashboard.gcip.public_origin".into(),
 			));
 		}
-		let gcip_tenant_id = |pool: &str| {
-			!pool.is_empty()
-				&& pool.len() <= 128
-				&& pool.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-		};
-		if let Some(shared) = &self.shared_pool {
-			if !gcip_tenant_id(shared) {
-				return Err(Error::Invalid("invalid GCIP Tenant ID".into()));
-			}
-			if self.tenant_bindings.contains_key(shared) {
-				return Err(Error::Invalid(
-					"the GCIP Shared Pool cannot also have a Tenant Binding".into(),
-				));
-			}
-		}
-		let mut tenants = std::collections::BTreeSet::new();
-		for (pool, tenant) in &self.tenant_bindings {
-			if !gcip_tenant_id(pool) {
-				return Err(Error::Invalid("invalid GCIP Tenant ID".into()));
-			}
-			aidash_domain::policy::identifier(tenant)?;
-			if !tenants.insert(tenant) {
-				return Err(Error::Invalid("Tenant Bindings must be one-to-one".into()));
+		for pool in self.shared_pool.iter().chain(self.sign_in_domains.values()) {
+			if pool.is_empty()
+				|| pool.len() > 128
+				|| !pool.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+			{
+				return Err(Error::Invalid("invalid GCIP pool ID".into()));
 			}
 		}
 		if self
@@ -182,11 +129,10 @@ impl GcipConfig {
 			.keys()
 			.chain(self.password_sign_up.iter())
 			.chain(self.mfa_mandatory.iter())
-			.any(|pool| self.status(pool).is_none())
+			.any(|pool| !self.admits(pool))
 		{
 			return Err(Error::Invalid(
-				"GCIP provider configuration names a GCIP Tenant that is neither shared nor bound"
-					.into(),
+				"GCIP provider configuration names an unknown pool".into(),
 			));
 		}
 		if self.providers.values().flatten().any(|id| {
@@ -199,15 +145,10 @@ impl GcipConfig {
 		}
 		// Runtime lookups use the configured keys, so they must already be in the
 		// canonical form that addresses are normalized to (lowercase IDNA ASCII).
-		for (domain, pool) in &self.sign_in_domains {
+		for domain in self.sign_in_domains.keys() {
 			if sign_in_domain(domain).as_ref() != Some(domain) {
 				return Err(Error::Invalid(
 					"GCIP Sign-in Domains must be lowercase ASCII DNS names".into(),
-				));
-			}
-			if !self.tenant_bindings.contains_key(pool) {
-				return Err(Error::Invalid(
-					"GCIP Sign-in Domain requires a Tenant Binding".into(),
 				));
 			}
 		}
@@ -255,11 +196,11 @@ pub fn sign_in_domain(raw: &str) -> Option<String> {
 	.then_some(domain)
 }
 
-/// A Sign-in Domain only routes sign-in to a GCIP Tenant; it grants no authority.
+/// A Sign-in Domain only routes sign-in to a GCIP pool; it grants no authority.
 /// Malformed addresses and unmapped domains are indistinguishable (`None`).
 /// The local part must be an RFC 5322 dot-atom of ASCII `atext`; quoted and
 /// internationalized local parts are not supported.
-pub fn routed_gcip_tenant<'a>(
+pub fn routed_pool<'a>(
 	sign_in_domains: &'a std::collections::BTreeMap<String, String>,
 	email: &str,
 ) -> Option<&'a str> {
@@ -283,10 +224,6 @@ pub fn routed_gcip_tenant<'a>(
 }
 
 /// `AIDASH_GCIP_SETTINGS`: a JSON file holding only `{"dashboard":{"gcip":...}}`.
-pub struct ManagedGcipSource {
-	pub path: Option<PathBuf>,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
@@ -299,40 +236,10 @@ struct Dashboard {
 	gcip: GcipConfig,
 }
 
-impl ManagedGcipSource {
-	pub fn from_env() -> Self {
-		Self {
-			path: std::env::var_os("AIDASH_GCIP_SETTINGS").map(PathBuf::from),
-		}
-	}
-}
-
-impl ConfigSource for ManagedGcipSource {
-	fn load(&self) -> std::result::Result<IndexMap<String, Value>, SourceError> {
-		let Some(path) = &self.path else {
-			return Ok(IndexMap::new());
-		};
-		let envelope: Envelope = serde_json::from_slice(&std::fs::read(path)?)?;
-		Ok(IndexMap::from([(
-			"dashboard".into(),
-			json!({"gcip": envelope.dashboard.gcip}),
-		)]))
-	}
-
-	fn load_scoped(&self) -> std::result::Result<ScopedSource, SourceError> {
-		Ok(ScopedSource {
-			values: self.load()?,
-			interpolation_file: None,
-		})
-	}
-
-	fn priority(&self) -> u8 {
-		56 // Managed settings override files without replacing higher-priority environment settings.
-	}
-
-	fn description(&self) -> String {
-		"Managed Cloud GCIP settings".into()
-	}
+pub(super) fn load(path: &std::path::Path) -> Result<GcipConfig> {
+	let envelope: Envelope = serde_json::from_slice(&std::fs::read(path)?)
+		.map_err(|_| Error::Invalid("invalid managed GCIP settings".into()))?;
+	Ok(envelope.dashboard.gcip)
 }
 
 #[cfg(test)]

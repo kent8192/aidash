@@ -2,7 +2,7 @@
 use crate::{
 	Error, Result, Store,
 	database::classification::Table,
-	http::{Reply, Request},
+	http::{Actor, Reply, Request},
 };
 use aidash_application::{OutsideTx, sign_in::Verifier};
 use reinhardt::conf::settings::builder::SettingsBuilder;
@@ -36,6 +36,16 @@ pub trait Extension: Sync + Send {
 	fn install(&self, _store: &mut Store) -> Result<()> {
 		Ok(())
 	}
+	/// Return None only when this build leaves sign-in to the standard provider.
+	async fn authenticate(
+		&self,
+		_store: &Store,
+		_outside: &mut OutsideTx,
+		_request: &Request,
+	) -> Result<Option<Actor>> {
+		Ok(None)
+	}
+	/// Runs before sign-in. Each claimed route checks its own credentials.
 	async fn route(
 		&self,
 		_store: &Store,

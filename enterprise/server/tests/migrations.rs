@@ -2,67 +2,50 @@
 // SPDX-License-Identifier: BUSL-1.1
 // See enterprise/LICENSE.
 
-//! The Enterprise migrations extend Community's, and the models of both
-//! workspaces agree with their migration state.
-use std::fs;
-use std::path::Path;
+//! Exercise the actual migration entry point twice, including its combined ledger.
+use aidash_test_infra::postgres;
 use std::process::Command;
+use uuid::Uuid;
 
-fn copy(from: &Path, to: &Path) {
-	fs::create_dir_all(to).unwrap();
-	for entry in fs::read_dir(from).unwrap() {
-		let entry = entry.unwrap();
-		let target = to.join(entry.file_name());
-		if entry.file_type().unwrap().is_dir() {
-			copy(&entry.path(), &target);
-		} else {
-			fs::copy(entry.path(), target).unwrap();
-		}
+#[tokio::test]
+async fn migrate_and_restart_with_both_sets_of_migrations() {
+	let server = postgres::shared_fast_postgres_url().await;
+	let name = format!("enterprise_{}", Uuid::new_v4().simple());
+	let db = postgres::prepare_database(&server, &name).await;
+	let directory = tempfile::tempdir().unwrap();
+	let settings = directory.path().join("deployment.json");
+	std::fs::write(&settings, r#"{"deployment":{"offering":"cloud"}}"#).unwrap();
+	for _ in 0..2 {
+		let output = Command::new(env!("CARGO_BIN_EXE_manage"))
+			.arg("migrate")
+			.env_clear()
+			.envs(aidash_test_infra::process_authority::environment(
+				&db.owner_url,
+				directory.path(),
+			))
+			.env("DATABASE_URL", &db.owner_url)
+			.env("AIDASH_DEPLOYMENT_SETTINGS", &settings)
+			.output()
+			.unwrap();
+		assert!(
+			output.status.success(),
+			"{}\n{}",
+			String::from_utf8_lossy(&output.stdout),
+			String::from_utf8_lossy(&output.stderr)
+		);
 	}
-}
-
-#[test]
-fn makemigrations_finds_no_change_in_either_workspace() {
-	let build = &aidash_enterprise_server::BUILD;
-	let community = Path::new(aidash_server::bootstrap::build::Build::COMMUNITY.manifest_dir);
-	let project = tempfile::tempdir().unwrap();
-	for root in build.migration_roots(community) {
-		copy(&root, &project.path().join("migrations"));
+	let pool = sqlx::PgPool::connect(&db.server_url).await.unwrap();
+	let applied = reinhardt::db::migrations::DatabaseMigrationRecorder::new(
+		reinhardt::db::backends::DatabaseConnection::new(std::sync::Arc::new(
+			reinhardt::db::backends::dialect::PostgresBackend::new(pool.clone()),
+		)),
+	)
+	.get_applied_migrations_if_present()
+	.await
+	.unwrap();
+	for app in ["workspaces", "execution", "billing"] {
+		assert!(applied.iter().any(|m| m.app == app), "missing {app}");
 	}
-	assert!(
-		project.path().join("migrations/gcip").is_dir(),
-		"the Enterprise root is staged beside Community's apps"
-	);
-	fs::create_dir_all(project.path().join("src/bin")).unwrap();
-	fs::copy(
-		Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/manage.rs"),
-		project.path().join("src/bin/manage.rs"),
-	)
-	.unwrap();
-	let settings = project.path().join("settings");
-	fs::create_dir_all(&settings).unwrap();
-	fs::write(
-		settings.join("base.toml"),
-		"[deployment]\noffering = \"cloud\"\n",
-	)
-	.unwrap();
-	let output = Command::new(env!("CARGO_BIN_EXE_manage"))
-		.args([
-			"makemigrations",
-			"--state-source",
-			"files",
-			"--dry-run",
-			"--check",
-		])
-		.current_dir(project.path())
-		.env_clear()
-		.env("PATH", std::env::var_os("PATH").unwrap_or_default())
-		.env("REINHARDT_ENV", "local")
-		.env("REINHARDT_SETTINGS_DIR", &settings)
-		.output()
-		.unwrap();
-	let stdout = String::from_utf8_lossy(&output.stdout);
-	let stderr = String::from_utf8_lossy(&output.stderr);
-	assert!(output.status.success(), "{stdout}\n{stderr}");
-	assert!(stdout.contains("No changes detected"), "{stdout}\n{stderr}");
+	pool.close().await;
+	postgres::schedule_database_drop(server, name);
 }

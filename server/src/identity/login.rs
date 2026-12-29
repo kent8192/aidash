@@ -207,11 +207,14 @@ async fn profile(store: &Store, outside: &mut OutsideTx, req: &Request) -> Resul
 		.await
 }
 
-pub(crate) async fn authenticate(
-	store: &Store,
-	outside: &mut OutsideTx,
-	req: &Request,
-) -> Result<Actor> {
+pub async fn authenticate(store: &Store, outside: &mut OutsideTx, req: &Request) -> Result<Actor> {
+	if let Some(actor) = crate::bootstrap::build::current()
+		.extension
+		.authenticate(store, outside, req)
+		.await?
+	{
+		return Ok(actor);
+	}
 	let identity = profile(store, outside, req).await?;
 	Ok(Actor {
 		person: identity.id.into(),

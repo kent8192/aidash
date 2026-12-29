@@ -131,6 +131,13 @@ pub(crate) async fn dispatch(
 ) -> Result<Reply> {
 	let method = req.method.as_str();
 	let decoded = parts(&req.path)?;
+	if let Some(reply) = crate::bootstrap::build::current()
+		.extension
+		.route(store, outside, req)
+		.await?
+	{
+		return Ok(reply);
+	}
 	let path = decoded.iter().map(String::as_str).collect::<Vec<_>>();
 	match (method, path.as_slice()) {
 		("GET", ["health"]) => Reply::json(json!({"status":"ok"})),
@@ -148,7 +155,7 @@ pub(crate) async fn dispatch(
 			}
 			Reply::json(store.worker_demand(outside).await?)
 		}
-		(_, ["auth", "gcip", ..]) => extension(store, outside, req).await,
+		(_, ["auth", "gcip", ..]) => Err(absent()),
 		(_, ["auth", ..] | ["api", "session"]) => identity::auth(store, outside, req).await,
 		(_, ["api", "previews", ..] | ["api", "executions", _, "live-preview", ..]) => {
 			let by = identity::authenticate(store, outside, req).await?;
@@ -201,16 +208,9 @@ pub(crate) async fn dispatch(
 				None | Some("members" | "invitations" | "transfer-ownership") => {
 					workspaces::handle(store, outside, &by, ws, tail, req).await
 				}
-				_ => extension(store, outside, req).await,
+				_ => Err(absent()),
 			}
 		}
-		_ => extension(store, outside, req).await,
+		_ => Err(absent()),
 	}
-}
-async fn extension(store: &Store, outside: &mut OutsideTx, req: &Request) -> Result<Reply> {
-	crate::bootstrap::build::current()
-		.extension
-		.route(store, outside, req)
-		.await?
-		.ok_or_else(absent)
 }

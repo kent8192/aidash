@@ -57,7 +57,7 @@ pub(super) fn released_within_limit(
 }
 
 impl Store {
-	// This independent service owns its schema and role; Cloud's Tenant-scoped
+	// This independent service owns its schema and role; Cloud's Workspace-scoped
 	// Pool cannot compose it. Bootstrap registers only this explicit owned lease,
 	// without installing a global/default connection.
 	#[allow(clippy::disallowed_methods)]

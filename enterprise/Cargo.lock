@@ -3,12 +3,6 @@
 version = 4
 
 [[package]]
-name = "Inflector"
-version = "0.11.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe438c63458706e03479442743baae6c88256498e6431708f6dfc520a26515d3"
-
-[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -240,26 +234,19 @@ dependencies = [
  "aidash-gcp",
  "aidash-integrations",
  "aidash-server",
- "aidash-server-test-support",
  "aidash-test-infra",
- "async-nats",
  "async-trait",
  "axum",
- "base64 0.22.1",
- "bytes",
  "chrono",
  "ctor 0.6.3",
- "futures-util",
+ "hmac 0.12.1",
  "http 1.5.0",
- "indexmap 2.14.2",
  "jsonwebtoken 11.1.0",
  "linkme",
- "rcgen",
  "regex",
  "reinhardt-web",
  "reqwest 0.13.5",
  "rstest",
- "schemars 1.2.2",
  "secrecy",
  "serde",
  "serde_json",
@@ -267,10 +254,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
- "tokio-rustls",
  "toml",
- "tracing",
- "tracing-subscriber",
  "url",
  "uuid",
  "zeroize",
@@ -289,7 +273,6 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "crc32c",
- "ed25519-dalek",
  "gcp_auth",
  "jsonwebtoken 11.1.0",
  "percent-encoding",
@@ -327,9 +310,11 @@ dependencies = [
 name = "aidash-integrations"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "aidash-application",
  "aidash-capability",
  "aidash-domain",
+ "aidash-harness",
  "aidash-runner-protocol",
  "aidash-runtime",
  "async-nats",
@@ -337,12 +322,13 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
+ "cap-std",
  "chrono",
- "ed25519-dalek",
  "encoding_rs",
  "flate2",
  "futures-util",
  "hayro",
+ "hkdf",
  "hmac 0.12.1",
  "http-body-util",
  "hyper",
@@ -356,11 +342,9 @@ dependencies = [
  "opentelemetry",
  "opus-rs",
  "percent-encoding",
- "pkcs8",
  "prost",
  "prost-build",
  "protoc-bin-vendored",
- "rand_core 0.6.4",
  "rcgen",
  "reinhardt-web",
  "reqwest 0.13.5",
@@ -384,6 +368,7 @@ dependencies = [
  "url",
  "uuid",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -446,12 +431,11 @@ name = "aidash-runtime"
 version = "0.1.0"
 dependencies = [
  "aidash-application",
+ "aidash-domain",
  "async-trait",
- "chrono",
  "futures-util",
  "libc",
  "metrics",
- "serde_json",
  "tokio",
  "tracing",
  "uuid",
@@ -461,22 +445,20 @@ dependencies = [
 name = "aidash-server"
 version = "0.1.0"
 dependencies = [
- "aes-gcm",
  "aidash-application",
  "aidash-capability",
  "aidash-domain",
  "aidash-harness",
  "aidash-integrations",
+ "aidash-runner-protocol",
  "aidash-runtime",
- "async-graphql",
- "async-nats",
  "async-stream",
  "async-trait",
  "base64 0.22.1",
  "bytes",
+ "cap-std",
  "cfg_aliases",
  "chrono",
- "ciborium",
  "clap",
  "ctor 0.6.3",
  "flate2",
@@ -488,15 +470,11 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "icu_segmenter 2.3.0",
- "indexmap 2.14.2",
- "jsonschema",
  "jsonwebtoken 11.1.0",
  "libc",
  "linkme",
  "metrics",
  "metrics-opentelemetry",
- "mime_guess",
  "openidconnect",
  "opentelemetry",
  "opentelemetry-appender-tracing",
@@ -504,18 +482,14 @@ dependencies = [
  "opentelemetry_sdk",
  "percent-encoding",
  "rcgen",
- "redis",
  "regex",
  "reinhardt-web",
  "reqwest 0.13.5",
- "rust_decimal",
  "schemars 1.2.2",
  "secrecy",
  "semver",
  "serde",
- "serde-saphyr",
  "serde_json",
- "serde_path_to_error",
  "sha2 0.10.9",
  "sqlx",
  "tar",
@@ -527,57 +501,15 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
- "unicode-normalization",
  "uuid",
  "x509-parser",
  "zeroize",
 ]
 
 [[package]]
-name = "aidash-server-test-support"
-version = "0.1.0"
-dependencies = [
- "aidash-application",
- "aidash-capability",
- "aidash-domain",
- "aidash-integrations",
- "aidash-server",
- "aidash-test-infra",
- "async-nats",
- "async-stream",
- "async-trait",
- "base64 0.22.1",
- "bytes",
- "chrono",
- "ctor 0.6.3",
- "flate2",
- "futures-util",
- "http 1.5.0",
- "opentelemetry-proto",
- "prost",
- "rcgen",
- "reinhardt-web",
- "reqwest 0.13.5",
- "rstest",
- "secrecy",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sqlx",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "toml",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "aidash-test-infra"
 version = "0.1.0"
 dependencies = [
- "aidash-domain",
  "async-nats",
  "ctor 0.6.3",
  "futures-util",
@@ -813,12 +745,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
-name = "ascii_utils"
-version = "0.9.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71938f30533e4d95a6d17aa530939da3842c2ab6f4f84b9dae68447e4129f74a"
-
-[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -977,80 +903,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-graphql"
-version = "7.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1057a9f7ccf2404d94571dec3451ade1cb524790df6f1ada0d19c2a49f6b0f40"
-dependencies = [
- "async-graphql-derive",
- "async-graphql-parser",
- "async-graphql-value",
- "async-io",
- "async-trait",
- "asynk-strim",
- "base64 0.22.1",
- "bytes",
- "fast_chemail",
- "fnv",
- "futures-util",
- "handlebars",
- "http 1.5.0",
- "indexmap 2.14.2",
- "mime",
- "multer",
- "num-traits",
- "pin-project-lite",
- "regex",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "static_assertions_next",
- "tempfile",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "async-graphql-derive"
-version = "7.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e6cbeadc8515e66450fba0985ce722192e28443697799988265d86304d7cc68"
-dependencies = [
- "Inflector",
- "async-graphql-parser",
- "darling 0.23.0",
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "strum",
- "syn 2.0.119",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "async-graphql-parser"
-version = "7.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e64ef70f77a1c689111e52076da1cd18f91834bcb847de0a9171f83624b07fbf"
-dependencies = [
- "async-graphql-value",
- "pest",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "async-graphql-value"
-version = "7.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e3ef112905abea9dea592fc868a6873b10ebd3f983e83308f995d6284e9ba41"
-dependencies = [
- "bytes",
- "indexmap 2.14.2",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "async-io"
 version = "2.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1176,16 +1028,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.6",
-]
-
-[[package]]
-name = "asynk-strim"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52697735bdaac441a29391a9e97102c74c6ef0f9b60a40cf109b1b404e29d2f6"
-dependencies = [
- "futures-core",
- "pin-project-lite",
 ]
 
 [[package]]
@@ -1860,33 +1702,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ciborium"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42e69ffd6f0917f5c029256a24d0161db17cea3997d185db0d35926308770f0e"
-dependencies = [
- "ciborium-io",
- "ciborium-ll",
- "serde",
-]
-
-[[package]]
-name = "ciborium-io"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05afea1e0a06c9be33d539b876f1ce3692f4afea2cb41f740e7743225ed1c757"
-
-[[package]]
-name = "ciborium-ll"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57663b653d948a338bfb3eeba9bb2fd5fcfaecb9e199e87e1eda4d9e8b240fd9"
-dependencies = [
- "ciborium-io",
- "half",
-]
-
-[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2304,12 +2119,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
-name = "crunchy"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
-
-[[package]]
 name = "crypto-bigint"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2468,16 +2277,6 @@ dependencies = [
 
 [[package]]
 name = "darling"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25ae13da2f202d56bd7f91c25fba009e7717a1e4a1cc98a76d844b65ae912e9d"
-dependencies = [
- "darling_core 0.23.0",
- "darling_macro 0.23.0",
-]
-
-[[package]]
-name = "darling"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed17f5901b6630b993ca003def43f2f8ef4014fc13b047b57aad617ff32bc2ec"
@@ -2493,19 +2292,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d00b9596d185e565c2207a0b01f8bd1a135483d02d9b7b0a54b11da8d53412e"
 dependencies = [
  "fnv",
- "ident_case",
- "proc-macro2",
- "quote",
- "strsim",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "darling_core"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9865a50f7c335f53564bb694ef660825eb8610e0a53d3e11bf1b0d3df31e03b0"
-dependencies = [
  "ident_case",
  "proc-macro2",
  "quote",
@@ -2533,17 +2319,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc34b93ccb385b40dc71c6fceac4b2ad23662c7eeb248cf10d529b7e055b6ead"
 dependencies = [
  "darling_core 0.20.11",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "darling_macro"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac3984ec7bd6cfa798e62b4a642426a5be0e68f9401cfc2a01e3fa9ea2fcdb8d"
-dependencies = [
- "darling_core 0.23.0",
  "quote",
  "syn 2.0.119",
 ]
@@ -2694,37 +2469,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 dependencies = [
  "serde_core",
-]
-
-[[package]]
-name = "derive_builder"
-version = "0.20.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "507dfb09ea8b7fa618fcf76e953f4f5e192547945816d5358edffe39f6f94947"
-dependencies = [
- "derive_builder_macro",
-]
-
-[[package]]
-name = "derive_builder_core"
-version = "0.20.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d5bcf7b024d6835cfb3d473887cd966994907effbe9227e8c8219824d06c4e8"
-dependencies = [
- "darling 0.20.11",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "derive_builder_macro"
-version = "0.20.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab63b0e2bf4d5928aff72e83a7dace85d7bba5fe12dcc3c5a572d78caffd3f3c"
-dependencies = [
- "derive_builder_core",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -2910,7 +2654,6 @@ checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
- "rand_core 0.6.4",
  "serde",
  "sha2 0.10.9",
  "signature",
@@ -3147,15 +2890,6 @@ dependencies = [
  "tokio",
  "url",
  "webdriver",
-]
-
-[[package]]
-name = "fast_chemail"
-version = "0.9.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "495a39d30d624c2caabe6312bfead73e7717692b44e0b32df168c275a2e8e9e4"
-dependencies = [
- "ascii_utils",
 ]
 
 [[package]]
@@ -3751,33 +3485,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
-]
-
-[[package]]
-name = "half"
-version = "2.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b"
-dependencies = [
- "cfg-if",
- "crunchy",
- "zerocopy",
-]
-
-[[package]]
-name = "handlebars"
-version = "6.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75c54236f9045c8004a77942bebc52145b4844639db934a5c70fe08617fbe61a"
-dependencies = [
- "derive_builder",
- "log",
- "num-order",
- "pest",
- "pest_derive",
- "serde",
- "serde_json",
- "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -5511,21 +5218,6 @@ checksum = "c92800bd69a1eac91786bcfe9da64a897eb72911b8dc3095decbd07429e8048b"
 dependencies = [
  "num-integer",
  "num-traits",
-]
-
-[[package]]
-name = "num-modular"
-version = "0.6.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd8e500409e6cd603b03e477c26a6caecdc27ac58979a53e881c75eafc079f44"
-
-[[package]]
-name = "num-order"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "537b596b97c40fcf8056d153049eb22f481c17ebce72a513ec9286e4986d1bb6"
-dependencies = [
- "num-modular",
 ]
 
 [[package]]
@@ -7788,38 +7480,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "reinhardt-graphql"
-version = "0.4.0-alpha.23"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=4660a68ed59bd790103feca71786b834fe0a762e#4660a68ed59bd790103feca71786b834fe0a762e"
-dependencies = [
- "async-graphql",
- "async-stream",
- "async-trait",
- "dashmap",
- "futures-util",
- "reinhardt-di",
- "reinhardt-graphql-macros",
- "serde",
- "serde_json",
- "thiserror 2.0.20",
- "tokio",
- "tokio-stream",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "reinhardt-graphql-macros"
-version = "0.4.0-alpha.23"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=4660a68ed59bd790103feca71786b834fe0a762e#4660a68ed59bd790103feca71786b834fe0a762e"
-dependencies = [
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "reinhardt-grpc"
 version = "0.4.0-alpha.23"
 source = "git+https://github.com/kent8192/reinhardt-web?rev=4660a68ed59bd790103feca71786b834fe0a762e#4660a68ed59bd790103feca71786b834fe0a762e"
@@ -8151,7 +7811,6 @@ name = "reinhardt-server"
 version = "0.4.0-alpha.23"
 source = "git+https://github.com/kent8192/reinhardt-web?rev=4660a68ed59bd790103feca71786b834fe0a762e#4660a68ed59bd790103feca71786b834fe0a762e"
 dependencies = [
- "async-graphql",
  "async-trait",
  "bytes",
  "futures-util",
@@ -8253,7 +7912,6 @@ source = "git+https://github.com/kent8192/reinhardt-web?rev=4660a68ed59bd790103f
 dependencies = [
  "astral-tokio-tar",
  "async-dropper",
- "async-graphql",
  "async-trait",
  "base64-simd",
  "bytes",
@@ -8468,7 +8126,6 @@ dependencies = [
  "reinhardt-core",
  "reinhardt-db",
  "reinhardt-di",
- "reinhardt-graphql",
  "reinhardt-grpc",
  "reinhardt-http",
  "reinhardt-macros",
@@ -9837,12 +9494,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
-name = "static_assertions_next"
-version = "1.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7beae5182595e9a8b683fa98c4317f956c9a2dec3b9716990d20023cc60c766"
-
-[[package]]
 name = "string_cache"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9902,27 +9553,6 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "152a0b65a590ff6c3da95cabe2353ee04e6167c896b28e3b14478c2636c922fc"
 dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "strum"
-version = "0.27.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af23d6f6c1a224baef9d3f61e287d2761385a5b88fdab4eb4c6f11aeb54c4bcf"
-dependencies = [
- "strum_macros",
-]
-
-[[package]]
-name = "strum_macros"
-version = "0.27.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7695ce3845ea4b33927c055a39dc438a45b059f7c1b3d91d38d10355fb8cbca7"
-dependencies = [
- "heck",
  "proc-macro2",
  "quote",
  "syn 2.0.119",

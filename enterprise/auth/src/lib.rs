@@ -28,7 +28,7 @@ mod native {
 		#[error(transparent)]
 		Application(#[from] aidash_application::Error),
 		#[error(transparent)]
-		Accounts(#[from] aidash_application::accounts::Error),
+		Account(#[from] aidash_domain::accounts::AccountError),
 		#[error(transparent)]
 		Framework(#[from] reinhardt::core::exception::Error),
 		#[error("OIDC operation failed: {0:?}")]

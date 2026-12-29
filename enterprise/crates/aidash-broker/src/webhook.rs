@@ -1,6 +1,6 @@
-//! Verify Duty webhook HMACs inside the Tenant Secret broker's read boundary.
-use crate::tenant_secret::{
-	BROKER_REJECTED, BROKER_UNAVAILABLE, RATE_LIMITED, TenantSecretBroker, broker_error,
+//! Verify Duty webhook HMACs inside the Workspace Secret broker's read boundary.
+use crate::workspace_secret::{
+	BROKER_REJECTED, BROKER_UNAVAILABLE, RATE_LIMITED, WorkspaceSecretBroker, broker_error,
 };
 use aidash_capability::{KeyMaterialError, webhook};
 use aidash_domain::duties::events::MAX_EVENT_BYTES;
@@ -17,7 +17,7 @@ use std::{
 };
 
 pub(crate) async fn verify(
-	State(broker): State<Arc<TenantSecretBroker>>,
+	State(broker): State<Arc<WorkspaceSecretBroker>>,
 	request: Request,
 ) -> Response {
 	let (parts, body) = request.into_parts();
@@ -42,10 +42,10 @@ pub(crate) async fn verify(
 	}) else {
 		return broker_error(StatusCode::UNAUTHORIZED, BROKER_REJECTED, None);
 	};
-	let audit = |result: &str| tracing::info!(tenant = %claims.tenant, trigger = %claims.trigger, result, "webhook_verify");
+	let audit = |result: &str| tracing::info!(workspace_id = %claims.workspace_id, duty_id = %claims.duty_id, result, "webhook_verify");
 	if !crate::take_token(
 		&broker.buckets,
-		(claims.tenant.clone(), claims.trigger),
+		(claims.workspace_id, claims.duty_id),
 		broker.config.requests_per_second,
 		broker.config.burst,
 	) {
@@ -65,14 +65,18 @@ pub(crate) async fn verify(
 		broker.config.byok_project_number,
 		broker.config.secret_prefix,
 		webhook::SECRET_PREFIX,
-		claims.trigger
+		claims.duty_id
 	);
 	let signature = parts
 		.headers
 		.get(webhook::SIGNATURE_HEADER)
 		.and_then(|value| value.to_str().ok());
 	// Do not use the forwarder's payload cache: rotation disables the old version.
-	let valid = match broker.source.access(&resource, &claims.version).await {
+	let valid = match broker
+		.source
+		.access(claims.workspace_id, &resource, &claims.version)
+		.await
+	{
 		Ok(secret) => webhook::verify_sealed(&claims, &secret, &body, signature),
 		Err(KeyMaterialError::Unavailable) => false,
 		Err(KeyMaterialError::StoreUnavailable) => {

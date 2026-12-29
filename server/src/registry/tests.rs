@@ -767,5 +767,32 @@ async fn remote_trial_binds_the_port_exact_arguments_and_disposal_to_one_session
         assert!(host.admit_call(outside,scope,&server,config,Some(&auth),call).await.is_err());
         host.discard(outside,scope).await.unwrap();
         assert!(source.bearer().await.is_err());
+
+        let mut managed = store.clone();
+        let broker = crate::identity::TestBroker::install(&mut managed, ws, "https://broker.example.org/v1/forward");
+        let host = trial::host(&managed, &required).unwrap().environment;
+        let scope = SessionScope::Trial { workspace_id: ws, id: Uuid::new_v4() };
+        let _managed = host.isolate(outside,by,scope,&plugin,&files).await.unwrap();
+        let managed_auth = host.connection(outside,scope,&server,config).await.unwrap().unwrap();
+        let CallSecret::BrokeredConnection { record: managed_record, source: managed_source, rest } = &managed_auth else { panic!("expected brokered connection") };
+        assert_eq!(managed_record, record);
+        assert_eq!(rest, "mcp");
+        let route = managed_source.route().await.unwrap();
+        assert_eq!(route.workspace_id, ws);
+        assert_eq!(route.token.expose_secret(), "managed-call-capability");
+        {
+            let calls = broker.calls.lock().unwrap();
+            let [(workspace, connection, grant)] = calls.as_slice() else { panic!("expected one broker call") };
+            assert_eq!((*workspace,connection.get()),(ws,record.id));
+            assert_eq!(grant.destination.origin, "https://docs.example.org:8443");
+            assert_eq!(grant.destination.path_prefix, "/");
+            assert_eq!(grant.methods, ["GET", "POST", "DELETE"]);
+            assert_eq!(grant.subject, aidash_capability::workspace_secret::SecretSubject::Workbench { workspace_id: ws.get(), call: scope.id() });
+        }
+        assert!(host.admit_call(outside,scope,&server,config,Some(&auth),call).await.is_err());
+        host.admit_call(outside,scope,&server,config,Some(&managed_auth),call).await.unwrap();
+        host.discard(outside,scope).await.unwrap();
+        assert!(managed_source.route().await.is_err());
+        assert_eq!(broker.calls.lock().unwrap().len(), 1);
     }).await;
 }

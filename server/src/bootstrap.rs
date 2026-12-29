@@ -162,13 +162,13 @@ async fn execute() -> Result<()> {
 	};
 	let mut store = Store::new(pool, blobs()?);
 	store.receipt_keys = crate::tasks::ReceiptKeys::from_env()?;
+	let extension = build::current().extension;
+	store.sign_in = extension.sign_in()?;
+	extension.install(&mut store)?;
 	database::run_owner(database::run_root(async |outside| {
 		crate::identity::configure(&mut store, outside).await
 	}))
 	.await?;
-	let extension = build::current().extension;
-	store.sign_in = extension.sign_in()?;
-	extension.install(&mut store)?;
 	let (sender, stop_rx) = watch::channel(false);
 	let mut background = tokio::task::JoinSet::new();
 	for (name, service) in extension.services(&store, stop_rx.clone()) {

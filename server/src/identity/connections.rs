@@ -333,14 +333,9 @@ pub(crate) async fn credential(
 		})
 		.await?;
 	let value = match result {
-		mcp::Resolution::Broker => {
-			store
-				.connection_broker
-				.as_ref()
-				.ok_or(app::Error::ConnectionStoreUnavailable)?
-				.credential(outside, ws, id, destination)
-				.await?
-		}
+		// A managed call is only authorized through a typed route. Even a
+		// direct reader with a valid destination cannot receive a bearer.
+		mcp::Resolution::Broker => return Err(app::Error::ConnectionStoreUnavailable),
 		mcp::Resolution::Access(value) => value,
 		mcp::Resolution::Reconnect => return Err(missing().into()),
 		mcp::Resolution::Refresh(rotation) => {
@@ -370,7 +365,8 @@ struct New {
 	secret: Option<String>,
 }
 
-fn destination(text: &str) -> Result<String> {
+/// Canonical host and optional non-default HTTPS port for a Connection.
+pub fn destination(text: &str) -> Result<String> {
 	let (host, port) = match text.split_once(':') {
 		None => (text, None),
 		Some((host, port)) => (

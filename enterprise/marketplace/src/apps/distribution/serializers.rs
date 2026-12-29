@@ -113,8 +113,19 @@ pub struct Acquisition {
 pub struct Connection {
 	pub id: String,
 	pub deployment_id: String,
-	pub tenant_id: Option<String>,
+	pub workspace_id: Option<String>,
 	pub revoked: bool,
+}
+#[cfg(server)]
+impl From<aidash_domain::marketplace::distribution::Connection> for Connection {
+	fn from(connection: aidash_domain::marketplace::distribution::Connection) -> Self {
+		Self {
+			id: connection.id.to_string(),
+			deployment_id: connection.deployment_id,
+			workspace_id: connection.workspace_id.map(|id| id.to_string()),
+			revoked: connection.revoked,
+		}
+	}
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Connections {

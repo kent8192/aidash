@@ -12,6 +12,7 @@ use axum::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+const WORKSPACE: Uuid = Uuid::from_u128(17);
 const KID: &str =
 	"projects/app/locations/us-central1/keyRings/broker/cryptoKeys/capability/cryptoKeyVersions/1";
 const CANARY: &str = "canary-material-should-never-be-in-errors";
@@ -77,8 +78,9 @@ async fn handle(State(api): State<Arc<Api>>, request: Request) -> Response {
 			"signatureCrc32c":if mode=="checksum" {"0".into()} else {crc32c::crc32c(&signature).to_string()},"verifiedDataCrc32c":mode!="verified"})).into_response();
 	}
 	let name = path.trim_start_matches("/v1/").trim_end_matches(":access");
+	assert!(name.ends_with(&format!("-{WORKSPACE}/versions/1")));
 	let bytes = if mode == "sealed" {
-		aidash_capability::tenant_secret::sealed::seal(&["api.example.com".into()], CANARY)
+		aidash_capability::workspace_secret::sealed::seal(&["api.example.com".into()], CANARY)
 			.unwrap()
 			.to_vec()
 	} else {
@@ -149,56 +151,74 @@ async fn secret_manager_reads_only_pinned_environment_resources_and_redacts_erro
 		uuid::Uuid::from_u128(100)
 	);
 	assert_eq!(
-		source.access(&secret, "1").await.unwrap().expose_secret(),
+		source
+			.access(WORKSPACE, &secret, "1")
+			.await
+			.unwrap()
+			.expose_secret(),
 		CANARY
 	);
 	for mode in ["name", "checksum", "denied", "oversize"] {
 		*s.api.mode.lock().await = mode.into();
-		let error = source.access(&secret, "1").await.unwrap_err();
+		let error = source.access(WORKSPACE, &secret, "1").await.unwrap_err();
 		assert!(!error.to_string().contains(CANARY));
 	}
 	let before = s.api.calls.load(Ordering::SeqCst);
+	assert!(source.access(Uuid::nil(), &secret, "1").await.is_err());
 	for (resource, version) in [
 		(secret.replace("test", "other"), "1"),
 		(secret.clone(), "latest"),
 		(format!("{secret}/../../escape"), "1"),
 	] {
-		assert!(source.access(&resource, version).await.is_err());
+		assert!(source.access(WORKSPACE, &resource, version).await.is_err());
 	}
 	assert_eq!(s.api.calls.load(Ordering::SeqCst), before);
 }
 #[tokio::test]
-async fn tenant_secret_source_reads_only_sealed_tsec_resources() {
-	use aidash_capability::tenant_secret::{SealedSecretSource, sealed};
+async fn workspace_secret_source_reads_only_sealed_wsec_resources() {
+	use aidash_capability::workspace_secret::{SealedSecretSource, sealed};
 	let s = server().await;
 	*s.api.mode.lock().await = "sealed".into();
-	let mut source = SecretManagerTenantSecretSource::new(
+	let mut source = SecretManagerWorkspaceSecretSource::new(
 		"1234",
-		"aidash-test-tsec-",
+		"aidash-test-wsec-",
 		Arc::new(Tokens::default()),
 	)
 	.unwrap();
 	source.base = s.base.clone();
 	let secret = format!(
-		"projects/1234/secrets/aidash-test-tsec-{}",
+		"projects/1234/secrets/aidash-test-wsec-{}",
 		uuid::Uuid::from_u128(100)
 	);
-	let bytes = source.access(&secret, "1").await.unwrap();
+	let bytes = source.access(WORKSPACE, &secret, "1").await.unwrap();
 	let opened = sealed::open(&bytes).unwrap();
-	assert_eq!(opened.value.expose_secret(), CANARY);
-	assert_eq!(opened.hosts, ["api.example.com"]);
+	let destination = aidash_capability::workspace_secret::Destination {
+		origin: "https://api.example.com".into(),
+		path_prefix: "/".into(),
+	};
+	assert_eq!(
+		opened.value_for(&destination).unwrap().expose_secret(),
+		CANARY
+	);
+	assert_eq!(opened.hosts(), ["api.example.com"]);
+	let webhook = format!(
+		"projects/1234/secrets/aidash-test-wsec-webhook-{}",
+		Uuid::new_v4()
+	);
+	assert!(source.access(WORKSPACE, &webhook, "1").await.is_ok());
 	for mode in ["name", "checksum", "denied", "disabled", "outage"] {
 		*s.api.mode.lock().await = mode.into();
-		let error = source.access(&secret, "1").await.unwrap_err();
+		let error = source.access(WORKSPACE, &secret, "1").await.unwrap_err();
 		assert!(!error.to_string().contains(CANARY));
 	}
 	let before = s.api.calls.load(Ordering::SeqCst);
+	assert!(source.access(Uuid::nil(), &secret, "1").await.is_err());
 	for (resource, version) in [
 		(secret.replace("test", "other"), "1"),
 		(secret.clone(), "latest"),
 		(format!("{secret}/../../escape"), "1"),
 	] {
-		assert!(source.access(&resource, version).await.is_err());
+		assert!(source.access(WORKSPACE, &resource, version).await.is_err());
 	}
 	assert_eq!(s.api.calls.load(Ordering::SeqCst), before);
 }
@@ -218,7 +238,7 @@ async fn disabled_secret_versions_are_permanent_while_store_outages_are_retryabl
 	);
 	for (mode, unavailable) in [("disabled", true), ("outage", false)] {
 		*s.api.mode.lock().await = mode.into();
-		let error = source.access(&secret, "1").await.unwrap_err();
+		let error = source.access(WORKSPACE, &secret, "1").await.unwrap_err();
 		assert_eq!(matches!(error, KeyMaterialError::Unavailable), unavailable);
 		assert!(!error.to_string().contains(CANARY));
 	}
@@ -227,38 +247,43 @@ async fn disabled_secret_versions_are_permanent_while_store_outages_are_retryabl
 
 #[test]
 fn worker_audience_fits_the_bootstrap_service_account_name() {
-	let mut configuration = issuer::WorkerConfiguration {
-		endpoint: "https://broker.example/api/v1".into(),
-		issuer: "worker".into(),
-		audience: "a".repeat(16),
-		kid: KID.into(),
+	let configuration = |audience: String| {
+		aidash_integrations::inference::CapabilityIssuer::new(
+			"https://broker.example/api/v1".into(),
+			"worker".into(),
+			audience,
+			"app".into(),
+			Arc::new(InMemorySigner::new(KID.into(), [7; 32])),
+		)
 	};
-	configuration.validate().unwrap();
-	configuration.audience.push('a');
-	assert!(configuration.validate().is_err());
+	assert!(configuration("a".repeat(16)).is_ok());
+	assert!(configuration("a".repeat(17)).is_err());
 }
 
 #[test]
 fn worker_endpoint_requires_https_outside_literal_loopback() {
-	let configuration = |endpoint: &str| issuer::WorkerConfiguration {
-		endpoint: endpoint.into(),
-		issuer: "worker".into(),
-		audience: "test".into(),
-		kid: KID.into(),
+	let configuration = |endpoint: &str| {
+		aidash_integrations::inference::CapabilityIssuer::new(
+			endpoint.into(),
+			"worker".into(),
+			"test".into(),
+			"app".into(),
+			Arc::new(InMemorySigner::new(KID.into(), [7; 32])),
+		)
 	};
 	for endpoint in [
 		"https://broker.example/api/v1",
 		"http://127.0.0.1:8080/api/v1",
 		"http://[::1]:8080/api/v1",
 	] {
-		configuration(endpoint).validate().unwrap();
+		configuration(endpoint).unwrap();
 	}
 	for endpoint in [
 		"http://broker.example/api/v1",
 		"http://localhost:8080/api/v1",
 		"http://10.0.0.5/api/v1",
 	] {
-		assert!(configuration(endpoint).validate().is_err(), "{endpoint}");
+		assert!(configuration(endpoint).is_err(), "{endpoint}");
 	}
 }
 
@@ -313,7 +338,7 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 	let resource = format!("projects/app/secrets/aidash-test-cred-{id}");
 	let credential = ProviderCredential {
 		id,
-		tenant: "tenant-a".into(),
+		workspace_id: WORKSPACE.into(),
 		provider: Provider::Openrouter,
 		base_url: Provider::Openrouter.base_url().into(),
 		secret_resource: resource.clone(),
@@ -329,8 +354,14 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 		revision: 1,
 	};
 	let context = Context {
-		tenant: "tenant-a".into(),
-		run: Some(uuid::Uuid::from_u128(7)),
+		workspace_id: WORKSPACE.into(),
+		run: Some(aidash_domain::RunAuthority {
+			workspace_id: WORKSPACE.into(),
+			task_id: Uuid::from_u128(6).into(),
+			run_id: Uuid::from_u128(7).into(),
+			generation: aidash_domain::ExecutionGeneration::try_from(2).unwrap(),
+		}),
+		provider_credential_id: Some(id),
 		inference: Some(Inference {
 			provider_tools: vec![],
 			model: model.into(),
@@ -338,42 +369,46 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 			max_output_tokens: Some(64),
 			cache_breakpoints: requested,
 			extended_cache_ttl: extended,
-			call: None,
-			hosts: vec![],
+			call: Some(Uuid::from_u128(8)),
 		}),
 		..Default::default()
 	};
-	let signer = Arc::new(InMemorySigner::new(KID.into(), [7; 32]));
-	let issuer = issuer::CapabilityIssuer::new(
-		issuer::WorkerConfiguration {
-			endpoint: "https://broker.example/api/v1".into(),
-			issuer: "worker".into(),
-			audience: "test".into(),
-			kid: KID.into(),
-		},
+	let s = server().await;
+	let mut signer = KmsTokenSigner::new(KID.into(), Arc::new(Tokens::default())).unwrap();
+	signer.base = s.base.clone();
+	let issuer = aidash_integrations::inference::CapabilityIssuer::new(
+		"https://broker.example/api/v1".into(),
+		"worker".into(),
+		"test".into(),
 		"app".into(),
-		signer.clone(),
+		Arc::new(AuditedSigner(Arc::new(signer))),
 	)
 	.unwrap();
 	// Act
-	let access =
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| issuer.mint(outside, &context, &credential).await,
-		))
-		.await;
+	let access = aidash_application::OutsideTx::test_root(async |outside| {
+		issuer.mint(outside, &context, &credential).await
+	})
+	.await;
 	// Assert
 	if !allowed {
 		let err = access.unwrap_err();
 		assert!(
-			matches!(err, aidash_application::Error::Invalid(_)),
+			matches!(
+				err,
+				aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope
+				)
+			),
 			"{err:?}"
 		);
 		return;
 	}
 	let access = access.unwrap();
 	let mut keys = aidash_capability::PublicKeys::default();
-	keys.insert(KID.into(), signer.public_key());
+	keys.insert(
+		KID.into(),
+		InMemorySigner::new(KID.into(), [7; 32]).public_key(),
+	);
 	let now = std::time::SystemTime::now()
 		.duration_since(std::time::UNIX_EPOCH)
 		.unwrap()
@@ -381,6 +416,16 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 	let claims = keys
 		.verify(access.bearer.expose_secret(), "worker", "test", now)
 		.unwrap();
+	assert_eq!(
+		claims.sub,
+		aidash_capability::TokenSubject::Run(aidash_capability::RunSubject {
+			workspace_id: WORKSPACE,
+			task_id: Uuid::from_u128(6),
+			run_id: Uuid::from_u128(7),
+			execution_generation: 2,
+			call: Uuid::from_u128(8),
+		})
+	);
 	assert_eq!(claims.cache_breakpoints, requested);
 	assert_eq!(claims.extended_cache_ttl, extended);
 	let payload = access.bearer.expose_secret().split('.').nth(1).unwrap();

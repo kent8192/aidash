@@ -1,13 +1,13 @@
-//! Tenant Secret role acceptance. The public-address check is replaced only
+//! Workspace Secret role acceptance. The public-address check is replaced only
 //! here, through the test-only origin override; production always keeps
 //! `PublicDns` and `public_client`.
-use super::json_body;
-use crate::tenant_secret::{
-	SecretCallAudit, SecretCallSink, TenantSecretBroker, TenantSecretConfig,
+use super::{Authority, WORKSPACE, json_body, test_run};
+use crate::workspace_secret::{
+	SecretCallAudit, SecretCallSink, WorkspaceSecretBroker, WorkspaceSecretConfig,
 };
 use aidash_capability::{
 	Claims, InMemorySigner, KeyMaterialError, Operation, PublicKeys, TokenSubject, mint,
-	tenant_secret::{
+	workspace_secret::{
 		Attach, Destination, SealedSecretSource, SecretClaims, SecretSubject, mint_secret, sealed,
 	},
 };
@@ -35,13 +35,13 @@ use std::{
 use tower::ServiceExt;
 use zeroize::Zeroizing;
 
-const SECRET_CANARY: &str = "canary-tenant-secret-value-never-logged";
-const SERVER_KID: &str = "projects/app/locations/us-central1/keyRings/broker/cryptoKeys/tenant-secret/cryptoKeyVersions/1";
+const SECRET_CANARY: &str = "canary-workspace-secret-value-never-logged";
+const SERVER_KID: &str = "projects/app/locations/us-central1/keyRings/broker/cryptoKeys/workspace-secret/cryptoKeyVersions/1";
 const WORKER_KID: &str =
 	"projects/app/locations/us-central1/keyRings/broker/cryptoKeys/capability/cryptoKeyVersions/1";
 const OTHER_KID: &str =
 	"projects/app/locations/us-central1/keyRings/broker/cryptoKeys/other/cryptoKeyVersions/1";
-const AUDIENCE: &str = "env-tsec";
+const AUDIENCE: &str = "env-wsec";
 const HOST: &str = "upstream.test";
 
 #[derive(Default)]
@@ -61,10 +61,14 @@ impl SealedSource {
 impl SealedSecretSource for SealedSource {
 	async fn access(
 		&self,
+		workspace_id: uuid::Uuid,
 		resource: &str,
 		version: &str,
 	) -> Result<Zeroizing<Vec<u8>>, KeyMaterialError> {
 		self.reads.fetch_add(1, Ordering::SeqCst);
+		if workspace_id != WORKSPACE {
+			return Err(KeyMaterialError::Unavailable);
+		}
 		self.requested
 			.lock()
 			.unwrap()
@@ -184,7 +188,7 @@ async fn handle(State(state): State<Arc<UpstreamState>>, request: Request) -> Re
 }
 
 struct SecretFixture {
-	broker: Arc<TenantSecretBroker>,
+	broker: Arc<WorkspaceSecretBroker>,
 	server_signer: InMemorySigner,
 	other_signer: InMemorySigner,
 	source: Arc<SealedSource>,
@@ -201,7 +205,7 @@ impl SecretFixture {
 	async fn new() -> Self {
 		Self::build(|_| {}, None).await
 	}
-	async fn with_config(configure: impl FnOnce(&mut TenantSecretConfig)) -> Self {
+	async fn with_config(configure: impl FnOnce(&mut WorkspaceSecretConfig)) -> Self {
 		Self::build(configure, None).await
 	}
 	/// Keep the production public-address check. The local upstream is never
@@ -213,7 +217,7 @@ impl SecretFixture {
 		Self::build(|_| {}, Some(Some("http://127.0.0.1:1".into()))).await
 	}
 	async fn build(
-		configure: impl FnOnce(&mut TenantSecretConfig),
+		configure: impl FnOnce(&mut WorkspaceSecretConfig),
 		origin: Option<Option<String>>,
 	) -> Self {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -238,9 +242,9 @@ impl SecretFixture {
 				.to_vec(),
 		);
 		let logs = Arc::new(SecretLogs::default());
-		let mut config = TenantSecretConfig {
+		let mut config = WorkspaceSecretConfig {
 			byok_project_number: "1234".into(),
-			secret_prefix: "aidash-test-tsec-".into(),
+			secret_prefix: "aidash-test-wsec-".into(),
 			audience: AUDIENCE.into(),
 			issuers: BTreeMap::from([
 				(SERVER_KID.into(), "aidash-server".into()),
@@ -252,8 +256,14 @@ impl SecretFixture {
 			timeout: Duration::from_secs(5),
 		};
 		configure(&mut config);
-		let mut broker =
-			TenantSecretBroker::new(config, keys, source.clone(), logs.clone()).unwrap();
+		let mut broker = WorkspaceSecretBroker::new(
+			config,
+			keys,
+			source.clone(),
+			logs.clone(),
+			Arc::new(Authority::default()),
+		)
+		.unwrap();
 		match origin {
 			Some(Some(origin)) => broker.test_origin(origin),
 			Some(None) => {}
@@ -281,8 +291,8 @@ impl SecretFixture {
 			exp: now + 60,
 			jti: uuid::Uuid::new_v4(),
 			kid: SERVER_KID.into(),
-			tenant: "tenant-a".into(),
-			secret: uuid::Uuid::from_u128(42),
+			workspace_id: WORKSPACE,
+			secret_id: uuid::Uuid::from_u128(42),
 			version: "1".into(),
 			destination: Destination {
 				origin: format!("https://{HOST}"),
@@ -296,10 +306,7 @@ impl SecretFixture {
 				"DELETE".into(),
 			],
 			attach: Attach::Bearer,
-			sub: SecretSubject::Run {
-				run: "run-1".into(),
-				call: uuid::Uuid::new_v4(),
-			},
+			sub: SecretSubject::Run(test_run()),
 			max_response_bytes: None,
 		}
 	}
@@ -460,12 +467,12 @@ async fn get_and_post_forward_streamed_bodies_and_attach_the_value() {
 	assert_eq!(seen[1].body, b"hello world");
 	drop(seen);
 
-	// The same Tenant Secret and version is read once and then served from the
+	// The same Workspace Secret and version is read once and then served from the
 	// short cache.
 	assert_eq!(f.source.reads.load(Ordering::SeqCst), 1);
 	let entry = audit(&f, 0);
-	assert_eq!(entry["tenant"], "tenant-a");
-	assert_eq!(entry["secret"], uuid::Uuid::from_u128(42).to_string());
+	assert_eq!(entry["workspace_id"], WORKSPACE.to_string());
+	assert_eq!(entry["secret_id"], uuid::Uuid::from_u128(42).to_string());
 	assert_eq!(entry["version"], "1");
 	assert_eq!(entry["host"], HOST);
 	assert_eq!(entry["method"], "GET");
@@ -494,11 +501,11 @@ async fn get_and_post_forward_streamed_bodies_and_attach_the_value() {
 			"jti",
 			"method",
 			"path_sha256",
-			"secret",
+			"secret_id",
 			"status",
 			"subject",
-			"tenant",
 			"version",
+			"workspace_id",
 		]
 	);
 	assert_eq!(audit(&f, 1)["bytes_in"], 11);
@@ -1010,6 +1017,7 @@ async fn max_response_bytes_cuts_the_stream() {
 		.request(&claims, "GET", "/v1/forward/large", Body::empty())
 		.await;
 	assert_eq!(response.status(), 200);
+	assert!(f.logs.0.lock().unwrap().is_empty());
 	let body = to_bytes(response.into_body(), 4096).await.unwrap();
 	assert_eq!(body.len(), 100);
 	let entry = audit(&f, 0);
@@ -1018,7 +1026,7 @@ async fn max_response_bytes_cuts_the_stream() {
 }
 
 #[tokio::test]
-async fn rate_limiting_is_per_tenant_and_secret() {
+async fn rate_limiting_is_per_workspace_and_secret() {
 	let f = SecretFixture::with_config(|config| {
 		config.requests_per_second = 0.001;
 		config.burst = 1;
@@ -1039,13 +1047,47 @@ async fn rate_limiting_is_per_tenant_and_secret() {
 	)
 	.await;
 	let mut other = f.claims();
-	other.secret = uuid::Uuid::from_u128(43);
+	other.secret_id = uuid::Uuid::from_u128(43);
 	assert_eq!(
 		f.request(&other, "GET", "/v1/forward/echo", Body::empty())
 			.await
 			.status(),
 		200
 	);
+}
+
+#[tokio::test]
+async fn cached_secrets_are_bound_to_the_workspace_and_current_generation() {
+	let f = SecretFixture::new().await;
+	let mut claims = f.claims();
+	let path = "/v1/forward/echo";
+	let response = f.request(&claims, "GET", path, Body::empty()).await;
+	assert_eq!(response.status(), 200);
+	claims.sub = SecretSubject::Run(aidash_capability::RunSubject {
+		execution_generation: 2,
+		..test_run()
+	});
+	assert_error(
+		f.request(&claims, "GET", path, Body::empty()).await,
+		403,
+		"broker_rejected",
+		Some(claims.jti),
+	)
+	.await;
+	claims.workspace_id = uuid::Uuid::new_v4();
+	claims.sub = SecretSubject::Workbench {
+		workspace_id: claims.workspace_id,
+		call: uuid::Uuid::new_v4(),
+	};
+	assert_error(
+		f.request(&claims, "GET", path, Body::empty()).await,
+		404,
+		"secret_unavailable",
+		Some(claims.jti),
+	)
+	.await;
+	assert_eq!(f.source.reads.load(Ordering::SeqCst), 2);
+	assert_eq!(f.upstream.calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -1092,21 +1134,17 @@ async fn provider_tokens_and_server_key_worker_issuers_are_refused() {
 		exp: now + 60,
 		jti: uuid::Uuid::new_v4(),
 		kid: SERVER_KID.into(),
-		tenant: "tenant-a".into(),
+		workspace_id: WORKSPACE,
 		provider: "openrouter".into(),
 		credential: uuid::Uuid::from_u128(1),
 		version: "1".into(),
-		sub: TokenSubject::Run {
-			run: "run-1".into(),
-			call: uuid::Uuid::new_v4(),
-		},
+		sub: TokenSubject::Run(test_run()),
 		ops: vec![Operation::Chat],
 		model: "author/model".into(),
 		output_limit: None,
 		max_output_tokens: Some(10),
 		cache_breakpoints: false,
 		extended_cache_ttl: false,
-		hosts: vec![],
 	};
 	let token = mint(&provider, &f.server_signer).await.unwrap();
 	assert_error(
@@ -1138,7 +1176,7 @@ async fn audits_are_recorded_for_rejected_and_accepted_requests() {
 	assert_eq!(rejected["status"], 401);
 	assert_eq!(rejected["subject"], "unknown");
 	assert_eq!(rejected["jti"], uuid::Uuid::nil().to_string());
-	assert_eq!(rejected["tenant"], "");
+	assert_eq!(rejected["workspace_id"], uuid::Uuid::nil().to_string());
 
 	let mut claims = f.claims();
 	claims.destination.origin = "https://other.test".into();
@@ -1153,7 +1191,7 @@ async fn audits_are_recorded_for_rejected_and_accepted_requests() {
 	let refused = audit(&f, 1);
 	assert_eq!(refused["status"], 403);
 	assert_eq!(refused["jti"], claims.jti.to_string());
-	assert_eq!(refused["tenant"], "tenant-a");
+	assert_eq!(refused["workspace_id"], WORKSPACE.to_string());
 	assert_eq!(refused["host"], "other.test");
 	assert_eq!(refused["subject"], "run");
 }
@@ -1171,8 +1209,8 @@ fn webhook_claims(fixture: &SecretFixture) -> aidash_capability::webhook::Claims
 		exp: former.exp,
 		jti: former.jti,
 		kid: former.kid,
-		tenant: former.tenant,
-		trigger: uuid::Uuid::now_v7(),
+		workspace_id: former.workspace_id,
+		duty_id: uuid::Uuid::now_v7(),
 		version: "1".into(),
 	}
 }
@@ -1207,13 +1245,17 @@ async fn webhook_checks_the_pinned_version_and_never_returns_any_payload() {
 	let f = SecretFixture::new().await;
 	let mut claims = webhook_claims(&f);
 	let resource = format!(
-		"projects/1234/secrets/aidash-test-tsec-webhook-{}",
-		claims.trigger
+		"projects/1234/secrets/aidash-test-wsec-webhook-{}",
+		claims.duty_id
 	);
 	let seal = |value: &str| {
-		webhook::seal(&claims.tenant, claims.trigger, &value.to_owned().into())
-			.unwrap()
-			.to_vec()
+		webhook::seal(
+			claims.workspace_id,
+			claims.duty_id,
+			&value.to_owned().into(),
+		)
+		.unwrap()
+		.to_vec()
 	};
 	f.source.payload(seal("fixture-webhook-secret"));
 	let first = webhook::mint(&claims, &f.server_signer).await.unwrap();
@@ -1279,7 +1321,7 @@ async fn webhook_checks_the_pinned_version_and_never_returns_any_payload() {
 }
 
 #[tokio::test]
-async fn webhook_and_tenant_secret_tokens_cannot_cross_operations() {
+async fn webhook_and_workspace_secret_tokens_cannot_cross_operations() {
 	use aidash_capability::webhook;
 	let f = SecretFixture::new().await;
 	let mut claims = webhook_claims(&f);

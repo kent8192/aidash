@@ -3,7 +3,6 @@
 // See enterprise/LICENSE.
 
 use super::*;
-use aidash_application::ports::authorization::dashboard::AccountStatus;
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, encode};
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -56,7 +55,7 @@ async fn signed_tokens_with_invalid_claims_are_rejected(#[case] field: &str, #[c
 	));
 }
 #[tokio::test]
-async fn signed_token_is_scoped_to_transaction_tenant_and_ignores_authority_claims() {
+async fn signed_token_is_scoped_to_transaction_pool_and_ignores_authority_claims() {
 	let verifier = TokenVerifier {
 		project: "fixture-project".into(),
 		keys: Arc::new(Keys),
@@ -172,7 +171,7 @@ impl Drop for Server {
 #[case::disabled(json!({"users":[{"localId":"person", "disabled":true}]}), true, None)]
 #[case::deleted(json!({}), true, None)]
 #[tokio::test]
-async fn admin_lookup_is_tenant_scoped_and_returns_both_status_values(
+async fn admin_lookup_is_pool_scoped_and_returns_both_status_values(
 	#[case] body: Value,
 	#[case] disabled: bool,
 	#[case] valid_since: Option<i64>,
@@ -200,7 +199,7 @@ async fn admin_lookup_is_tenant_scoped_and_returns_both_status_values(
 		endpoint,
 		credentials: Arc::new(Credentials),
 	};
-	let pool = |tenant: &str| super::issuer("fixture-project", tenant);
+	let pool = |id: &str| super::issuer("fixture-project", id);
 	let status = lookup.lookup(&pool("pool-a"), "person").await.unwrap();
 	assert_eq!(status.disabled, disabled);
 	assert_eq!(status.valid_since.map(|time| time.timestamp()), valid_since);

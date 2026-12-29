@@ -29,7 +29,7 @@ pub fn initial() -> Migration {
 		.with_initial(Some(true))
 }
 // Migration bootstrap must use this independent service's schema-owner role,
-// which cannot be composed through Cloud's Tenant-scoped Pool. This connection
+// which cannot be composed through Cloud's Workspace-scoped Pool. This connection
 // is local to the Marketplace migration executor and is never a global default.
 #[allow(clippy::disallowed_methods)]
 pub async fn migrate(url: &str) -> Result<()> {
@@ -50,7 +50,7 @@ pub async fn migrate(url: &str) -> Result<()> {
 	Ok(())
 }
 // Startup inspects only this service's migration ledger with its own role.
-// Cloud's Tenant-scoped Pool cannot compose that independent schema; this local
+// Cloud's Workspace-scoped Pool cannot compose that independent schema; this local
 // inspection connection is never registered as a global/default connection.
 #[allow(clippy::disallowed_methods)]
 pub async fn require_current(url: &str) -> Result<()> {

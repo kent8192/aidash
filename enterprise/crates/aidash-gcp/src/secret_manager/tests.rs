@@ -4,6 +4,9 @@
 
 use super::*;
 use aidash_application::OutsideTx;
+
+const WORKSPACE: WorkspaceId = WorkspaceId::new(Uuid::from_u128(123));
+
 #[test]
 fn resources_and_numeric_pins_are_confined_to_the_configured_environment() {
 	let store = SecretManager::new("byok-project".into(), "dev".into()).unwrap();
@@ -14,10 +17,11 @@ fn resources_and_numeric_pins_are_confined_to_the_configured_environment() {
 		format!("projects/byok-project/secrets/aidash-dev-cred-{id}")
 	);
 	assert!(store.validate_resource(&resource).is_ok());
-	assert!(
+	assert_eq!(
 		store
-			.validate_version(&format!("{resource}/versions/1"))
-			.is_ok()
+			.physical_version(WORKSPACE, &format!("{resource}/versions/1"))
+			.unwrap(),
+		format!("{resource}-{WORKSPACE}/versions/1")
 	);
 	for value in [
 		resource.replace("dev-cred", "prod-cred"),
@@ -26,10 +30,10 @@ fn resources_and_numeric_pins_are_confined_to_the_configured_environment() {
 	] {
 		assert!(store.validate_resource(&value).is_err());
 	}
-	for pin in ["latest", "0", "1:access", "../access"] {
+	for pin in ["latest", "0", "01", "+1", "1:access", "../access"] {
 		assert!(
 			store
-				.validate_version(&format!("{resource}/versions/{pin}"))
+				.physical_version(WORKSPACE, &format!("{resource}/versions/{pin}"))
 				.is_err()
 		);
 	}
@@ -63,7 +67,7 @@ async fn rest_store_writes_payload_once_and_uses_only_metadata_and_lifecycle_end
 	let resource = format!("projects/byok-project/secrets/aidash-dev-cred-{id}");
 	let calls = Arc::new(Mutex::new(Vec::new()));
 	let history = calls.clone();
-	let remote = resource.clone();
+	let remote = format!("{resource}-{WORKSPACE}");
 	let app=Router::new().fallback(move |method:Method,uri:Uri,headers:HeaderMap,body:Bytes| { let history=history.clone();let remote=remote.clone(); async move {
   let path=uri.to_string();
   let value = if path=="/token" { assert_eq!(headers["metadata-flavor"],"Google"); json!({"access_token":"metadata-token","expires_in":3600}) } else {
@@ -83,44 +87,44 @@ async fn rest_store_writes_payload_once_and_uses_only_metadata_and_lifecycle_end
 	let mut store = SecretManager::new("byok-project".into(), "dev".into()).unwrap();
 	store.api = format!("{url}/v1");
 	store.metadata = format!("{url}/token");
-	OutsideTx::test_root(async |outside| store.create(outside, "alpha", id).await)
+	OutsideTx::test_root(async |outside| store.create(outside, WORKSPACE, id).await)
 		.await
 		.unwrap();
 	let key: SecretString = "canary-provider-write-only-key".into();
 	let version = OutsideTx::test_root(async |outside| {
-		store.add_version(outside, "alpha", &resource, &key).await
+		store.add_version(outside, WORKSPACE, &resource, &key).await
 	})
 	.await
 	.unwrap();
 	assert_eq!(version, format!("{resource}/versions/2"));
 	assert_eq!(
-		OutsideTx::test_root(async |outside| store.versions(outside, "alpha", &resource).await)
+		OutsideTx::test_root(async |outside| store.versions(outside, WORKSPACE, &resource).await)
 			.await
 			.unwrap()
 			.len(),
 		2
 	);
-	OutsideTx::test_root(async |outside| store.disable(outside, "alpha", &version).await)
+	OutsideTx::test_root(async |outside| store.disable(outside, WORKSPACE, &version).await)
 		.await
 		.unwrap();
 	OutsideTx::test_root(async |outside| {
 		store
-			.disable(outside, "alpha", &format!("{resource}/versions/1"))
+			.disable(outside, WORKSPACE, &format!("{resource}/versions/1"))
 			.await
 	})
 	.await
 	.unwrap();
-	OutsideTx::test_root(async |outside| store.destroy(outside, "alpha", &version).await)
+	OutsideTx::test_root(async |outside| store.destroy(outside, WORKSPACE, &version).await)
 		.await
 		.unwrap();
 	OutsideTx::test_root(async |outside| {
 		store
-			.destroy(outside, "alpha", &format!("{resource}/versions/3"))
+			.destroy(outside, WORKSPACE, &format!("{resource}/versions/3"))
 			.await
 	})
 	.await
 	.unwrap();
-	OutsideTx::test_root(async |outside| store.delete(outside, "alpha", &resource).await)
+	OutsideTx::test_root(async |outside| store.delete(outside, WORKSPACE, &resource).await)
 		.await
 		.unwrap();
 	let calls = calls.lock().unwrap();
@@ -183,16 +187,17 @@ async fn rest_store_rejects_metadata_tokens_without_the_google_response_header()
 	let mut store = SecretManager::new("byok-project".into(), "dev".into()).unwrap();
 	store.api = format!("{url}/v1");
 	store.metadata = format!("{url}/token");
-	let error =
-		OutsideTx::test_root(async |outside| store.create(outside, "alpha", Uuid::now_v7()).await)
-			.await
-			.unwrap_err();
+	let error = OutsideTx::test_root(async |outside| {
+		store.create(outside, WORKSPACE, Uuid::now_v7()).await
+	})
+	.await
+	.unwrap_err();
 	assert!(matches!(error, Error::Upstream(_)), "{error:?}");
 	assert_eq!(store_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
-async fn tenant_secrets_live_under_their_own_prefix_and_their_versions_are_sealed() {
+async fn workspace_secrets_live_under_their_own_prefix_and_their_versions_are_sealed() {
 	use axum::{
 		Json, Router,
 		body::Bytes,
@@ -200,10 +205,10 @@ async fn tenant_secrets_live_under_their_own_prefix_and_their_versions_are_seale
 	};
 	use std::sync::{Arc, Mutex};
 	let id = Uuid::now_v7();
-	let resource = format!("projects/byok-project/secrets/aidash-dev-tsec-{id}");
+	let resource = format!("projects/byok-project/secrets/aidash-dev-wsec-{id}");
 	let calls = Arc::new(Mutex::new(Vec::new()));
 	let history = calls.clone();
-	let remote = resource.clone();
+	let remote = format!("{resource}-{WORKSPACE}");
 	let app = Router::new().fallback(
 		move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
 			let history = history.clone();
@@ -243,7 +248,7 @@ async fn tenant_secrets_live_under_their_own_prefix_and_their_versions_are_seale
 	store.api = format!("{url}/v1");
 	store.metadata = format!("{url}/token");
 	assert_eq!(store.secret_resource(id), resource);
-	// The tenant namespace is distinct from Key Material's.
+	// The workspace namespace is distinct from Key Material's.
 	assert_eq!(
 		store.resource(id),
 		format!("projects/byok-project/secrets/aidash-dev-cred-{id}")
@@ -252,10 +257,10 @@ async fn tenant_secrets_live_under_their_own_prefix_and_their_versions_are_seale
 	assert!(store.validate_resource(&store.resource(id)).is_ok());
 	assert!(
 		store
-			.validate_resource(&resource.replace("dev-tsec", "prod-tsec"))
+			.validate_resource(&resource.replace("dev-wsec", "prod-wsec"))
 			.is_err()
 	);
-	OutsideTx::test_root(async |outside| store.create_secret(outside, "alpha", id).await)
+	OutsideTx::test_root(async |outside| store.create_secret(outside, WORKSPACE, id).await)
 		.await
 		.unwrap();
 	let value: SecretString = "canary-sealed-value-1234".into();
@@ -266,35 +271,35 @@ async fn tenant_secrets_live_under_their_own_prefix_and_their_versions_are_seale
 	];
 	let version = OutsideTx::test_root(async |outside| {
 		store
-			.add_secret_version(outside, "alpha", &resource, &hosts, &value)
+			.add_secret_version(outside, WORKSPACE, &resource, &hosts, &value)
 			.await
 	})
 	.await
 	.unwrap();
 	assert_eq!(version, format!("{resource}/versions/2"));
 	assert_eq!(
-		OutsideTx::test_root(async |outside| store.versions(outside, "alpha", &resource).await)
+		OutsideTx::test_root(async |outside| store.versions(outside, WORKSPACE, &resource).await)
 			.await
 			.unwrap()
 			.len(),
 		1
 	);
-	OutsideTx::test_root(async |outside| store.disable(outside, "alpha", &version).await)
+	OutsideTx::test_root(async |outside| store.disable(outside, WORKSPACE, &version).await)
 		.await
 		.unwrap();
-	OutsideTx::test_root(async |outside| store.destroy(outside, "alpha", &version).await)
+	OutsideTx::test_root(async |outside| store.destroy(outside, WORKSPACE, &version).await)
 		.await
 		.unwrap();
-	OutsideTx::test_root(async |outside| store.delete(outside, "alpha", &resource).await)
+	OutsideTx::test_root(async |outside| store.delete(outside, WORKSPACE, &resource).await)
 		.await
 		.unwrap();
 	let calls = calls.lock().unwrap();
 	assert!(calls.iter().all(|(_, path, _)| !path.contains(":access")));
 	let created = &calls[0].2;
 	assert_eq!(created["labels"]["environment"], "dev");
-	assert_eq!(created["labels"]["tenant-secret-id"], id.to_string());
+	assert_eq!(created["labels"]["workspace-secret-id"], id.to_string());
 	assert!(calls[0].1.ends_with(&format!(
-		"projects/byok-project/secrets?secretId=aidash-dev-tsec-{id}"
+		"projects/byok-project/secrets?secretId=aidash-dev-wsec-{id}-{WORKSPACE}"
 	)));
 	let write = calls
 		.iter()
@@ -303,19 +308,26 @@ async fn tenant_secrets_live_under_their_own_prefix_and_their_versions_are_seale
 	let bytes = base64::engine::general_purpose::STANDARD
 		.decode(write.2["payload"]["data"].as_str().unwrap())
 		.unwrap();
-	let opened = aidash_capability::tenant_secret::sealed::open(&bytes).unwrap();
-	assert_eq!(opened.hosts, ["api.example.com", "b.example"]);
-	assert_eq!(opened.value.expose_secret(), "canary-sealed-value-1234");
+	let opened = aidash_capability::workspace_secret::sealed::open(&bytes).unwrap();
+	assert_eq!(opened.hosts(), ["api.example.com", "b.example"]);
+	let destination = aidash_capability::workspace_secret::Destination {
+		origin: "https://api.example.com".into(),
+		path_prefix: "/".into(),
+	};
+	assert_eq!(
+		opened.value_for(&destination).unwrap().expose_secret(),
+		"canary-sealed-value-1234"
+	);
 }
 
 #[tokio::test]
-async fn a_tenant_secret_version_cannot_be_written_unsealed() {
+async fn a_workspace_secret_version_cannot_be_written_unsealed() {
 	let store = SecretManager::new("byok-project".into(), "dev".into()).unwrap();
 	let resource = store.secret_resource(Uuid::now_v7());
 	let value: SecretString = "canary-value".into();
 	assert!(
 		OutsideTx::test_root(async |outside| store
-			.add_version(outside, "alpha", &resource, &value)
+			.add_version(outside, WORKSPACE, &resource, &value)
 			.await)
 		.await
 		.is_err()
@@ -324,7 +336,7 @@ async fn a_tenant_secret_version_cannot_be_written_unsealed() {
 		OutsideTx::test_root(async |outside| store
 			.add_secret_version(
 				outside,
-				"alpha",
+				WORKSPACE,
 				&store.resource(Uuid::now_v7()),
 				&["api.example.com".into()],
 				&value,
@@ -332,7 +344,7 @@ async fn a_tenant_secret_version_cannot_be_written_unsealed() {
 			.await)
 		.await
 		.is_err(),
-		"Key Material resources are not Tenant Secrets"
+		"Key Material resources are not Workspace Secrets"
 	);
 }
 
@@ -355,7 +367,7 @@ async fn oauth_client_writes_seal_binding_and_raw_writes_cannot_forge_connection
 		format!("projects/byok-project/secrets/aidash-dev-oauth-{id}")
 	);
 	assert_eq!(store.oauth_client_resource(id), resource);
-	let remote = resource.clone();
+	let remote = format!("{resource}-{WORKSPACE}");
 	let app = Router::new().fallback(move |method: Method, uri: Uri, body: Bytes| {
 		let writes = observed.clone();
 		let resource = remote.clone();
@@ -390,7 +402,7 @@ async fn oauth_client_writes_seal_binding_and_raw_writes_cannot_forge_connection
 			store
 				.add_client_version(
 					outside,
-					"tenant",
+					WORKSPACE,
 					&resource,
 					ClientBinding {
 						configured_resource: None,
@@ -409,7 +421,7 @@ async fn oauth_client_writes_seal_binding_and_raw_writes_cannot_forge_connection
 		OutsideTx::test_root(async |outside| store
 			.add_version(
 				outside,
-				"tenant",
+				WORKSPACE,
 				&resource,
 				&SecretString::from("forged-connection")
 			)
@@ -473,9 +485,9 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 	}
 	let remote = Arc::new(Mutex::new(Remote::default()));
 	let unavailable = Arc::new(AtomicBool::new(false));
-	let trigger = Uuid::now_v7();
+	let duty_id = DutyId::new(Uuid::new_v4());
 	let mut store = SecretManager::new("byok-project".into(), "dev".into()).unwrap();
-	let resource = store.webhook_resource(trigger);
+	let resource = format!("{}-{WORKSPACE}", store.webhook_resource(duty_id));
 	let signer = Arc::new(InMemorySigner::new("webhook-key".into(), [5; 32]));
 	let mut keys = PublicKeys::default();
 	keys.insert("webhook-key".into(), signer.public_key());
@@ -515,12 +527,12 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 						.verify_webhook(
 							headers[webhook::TOKEN_HEADER].to_str().unwrap(),
 							&BTreeMap::from([("webhook-key".into(), "server".into())]),
-							&webhook::audience("dev-tsec"),
+							&webhook::audience("dev-wsec"),
 							now,
 						)
 						.unwrap();
-					assert_eq!(claims.tenant, "alpha");
-					assert_eq!(claims.trigger, trigger);
+					assert_eq!(claims.workspace_id, WORKSPACE.get());
+					assert_eq!(claims.duty_id, duty_id.get());
 					remote.seen_pins.push(claims.version.clone());
 					let (payload, enabled) =
 						&remote.versions[claims.version.parse::<usize>().unwrap() - 1];
@@ -542,7 +554,10 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 					assert_eq!(method, Method::POST);
 					assert_eq!(
 						uri.query(),
-						Some(format!("secretId=aidash-dev-tsec-webhook-{trigger}").as_str())
+						Some(
+							format!("secretId=aidash-dev-wsec-webhook-{duty_id}-{WORKSPACE}")
+								.as_str()
+						)
 					);
 					remote.created += 1;
 					json!({})
@@ -598,7 +613,7 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 		&endpoint,
 		SecretIssuerConfiguration {
 			issuer: "server".into(),
-			audience: "dev-tsec".into(),
+			audience: "dev-wsec".into(),
 			kid: "webhook-key".into(),
 		},
 		signer,
@@ -607,7 +622,12 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 
 	let first = OutsideTx::test_root(async |outside| {
 		managed
-			.add_version(outside, "alpha", trigger, &"fixture-webhook-secret".into())
+			.add_version(
+				outside,
+				WORKSPACE,
+				duty_id,
+				&"fixture-webhook-secret".into(),
+			)
 			.await
 	})
 	.await
@@ -615,13 +635,13 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 	assert_eq!(first, "1");
 	assert!(
 		managed
-			.verify("alpha", trigger, &first, BODY, Some(GOOD))
+			.verify(WORKSPACE, duty_id, &first, BODY, Some(GOOD))
 			.await
 			.unwrap()
 	);
 	assert!(
 		!managed
-			.verify("alpha", trigger, &first, BODY, Some(NEXT))
+			.verify(WORKSPACE, duty_id, &first, BODY, Some(NEXT))
 			.await
 			.unwrap()
 	);
@@ -629,8 +649,8 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 		managed
 			.add_version(
 				outside,
-				"alpha",
-				trigger,
+				WORKSPACE,
+				duty_id,
 				&"fixture-webhook-replacement".into(),
 			)
 			.await
@@ -640,20 +660,20 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 	assert_eq!(second, "2");
 	OutsideTx::test_root(async |outside| {
 		managed
-			.retire_older(outside, "alpha", trigger, &second, Some(&first))
+			.retire_older(outside, WORKSPACE, duty_id, &second, Some(&first))
 			.await
 	})
 	.await
 	.unwrap();
 	assert!(
 		managed
-			.verify("alpha", trigger, &second, BODY, Some(NEXT))
+			.verify(WORKSPACE, duty_id, &second, BODY, Some(NEXT))
 			.await
 			.unwrap()
 	);
 	assert!(
 		!managed
-			.verify("alpha", trigger, &second, BODY, Some(GOOD))
+			.verify(WORKSPACE, duty_id, &second, BODY, Some(GOOD))
 			.await
 			.unwrap()
 	);
@@ -667,7 +687,7 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 	unavailable.store(true, Ordering::SeqCst);
 	assert!(matches!(
 		managed
-			.verify("alpha", trigger, &second, BODY, Some(NEXT))
+			.verify(WORKSPACE, duty_id, &second, BODY, Some(NEXT))
 			.await,
 		Err(Error::Unavailable(_))
 	));
@@ -721,14 +741,28 @@ async fn a_retried_creation_continues_and_a_deletion_leaves_no_secret() {
 	store.metadata = format!("{url}/token");
 	let id = Uuid::now_v7();
 	let resource = store.oauth_client_resource(id);
-	OutsideTx::test_root(async |outside| store.create_oauth_client(outside, "alpha", id).await)
+	OutsideTx::test_root(async |outside| store.create_oauth_client(outside, WORKSPACE, id).await)
 		.await
 		.unwrap();
+	// A deletion in a different Workspace cannot remove this resource.
+	OutsideTx::test_root(async |outside| {
+		store
+			.delete(outside, Uuid::from_u128(321).into(), &resource)
+			.await
+	})
+	.await
+	.unwrap();
+	assert!(
+		secrets
+			.lock()
+			.unwrap()
+			.contains_key(&format!("aidash-dev-oauth-{id}-{WORKSPACE}"))
+	);
 	// An interrupted write continues with the secret it created.
-	OutsideTx::test_root(async |outside| store.create_oauth_client(outside, "alpha", id).await)
+	OutsideTx::test_root(async |outside| store.create_oauth_client(outside, WORKSPACE, id).await)
 		.await
 		.unwrap();
-	OutsideTx::test_root(async |outside| store.delete(outside, "alpha", &resource).await)
+	OutsideTx::test_root(async |outside| store.delete(outside, WORKSPACE, &resource).await)
 		.await
 		.unwrap();
 	assert!(secrets.lock().unwrap().is_empty());
@@ -736,7 +770,7 @@ async fn a_retried_creation_continues_and_a_deletion_leaves_no_secret() {
 		store
 			.add_client_version(
 				outside,
-				"alpha",
+				WORKSPACE,
 				&resource,
 				ClientBinding {
 					configured_resource: None,
@@ -750,7 +784,7 @@ async fn a_retried_creation_continues_and_a_deletion_leaves_no_secret() {
 	})
 	.await;
 	assert!(late.is_err(), "{late:?}");
-	OutsideTx::test_root(async |outside| store.delete(outside, "alpha", &resource).await)
+	OutsideTx::test_root(async |outside| store.delete(outside, WORKSPACE, &resource).await)
 		.await
 		.unwrap();
 }

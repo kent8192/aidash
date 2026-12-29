@@ -44,16 +44,6 @@ mod native {
 				store.migrate().await?;
 				Authentication::provision(&config, &store).await?;
 			}
-			"import-legacy" => {
-				let path = PathBuf::from(args.next().ok_or(Error::Invalid)?);
-				if args.next().is_some() {
-					return Err(Error::Invalid);
-				}
-				let body = std::fs::read(path).map_err(|_| Error::Configuration)?;
-				let identities: Vec<aidash_domain::accounts::ExternalIdentity> =
-					serde_json::from_slice(&body).map_err(|_| Error::Invalid)?;
-				store.import_legacy(&identities).await?;
-			}
 			"serve" => {
 				if args.next().is_some()
 					|| config

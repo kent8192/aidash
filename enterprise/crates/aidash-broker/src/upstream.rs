@@ -8,6 +8,7 @@
 //! was read or dropped. The body the broker forwards outlives the handler that
 //! made the call, so a task of its own makes the call, holds the borrow and
 //! hands the body over in parts.
+use crate::Lease;
 use aidash_application::{
 	OutsideTx,
 	task_group::{IsolatedHandle, spawn_isolated_root},
@@ -43,6 +44,7 @@ impl Upstream {
 		outside: &mut OutsideTx,
 		call: reqwest::RequestBuilder,
 		deadline: Instant,
+		lease: Option<Lease>,
 	) -> Option<reqwest::Result<Self>> {
 		let (head, answered) = oneshot::channel();
 		// One part at a time: a slow client slows the upstream down.
@@ -51,26 +53,38 @@ impl Upstream {
 			Box::pin(async move {
 				outside
 					.exclusive(async move || {
-						let mut response = match timeout_at(deadline, call.send()).await {
-							Ok(Ok(response)) => response,
-							Ok(Err(error)) => {
-								let _ = head.send(Err(error));
+						let transfer = async move {
+							let mut response = match timeout_at(deadline, call.send()).await {
+								Ok(Ok(response)) => response,
+								Ok(Err(error)) => {
+									let _ = head.send(Err(error));
+									return;
+								}
+								Err(_) => return,
+							};
+							let answer = (response.status(), response.headers().clone());
+							if head.send(Ok(answer)).is_err() {
 								return;
 							}
-							Err(_) => return,
-						};
-						let answer = (response.status(), response.headers().clone());
-						if head.send(Ok(answer)).is_err() {
-							return;
-						}
-						while let Ok(Ok(part)) = timeout_at(deadline, response.chunk()).await {
-							let complete = part.is_none();
-							// A client that stopped reading keeps the channel
-							// full. It must not keep the call past its deadline.
-							match timeout_at(deadline, sender.send(part)).await {
-								Ok(Ok(())) if !complete => {}
-								_ => return,
+							while let Ok(Ok(part)) = timeout_at(deadline, response.chunk()).await {
+								let complete = part.is_none();
+								// A client that stopped reading keeps the channel
+								// full. It must not keep the call past its deadline.
+								match timeout_at(deadline, sender.send(part)).await {
+									Ok(Ok(())) if !complete => {}
+									_ => return,
+								}
 							}
+						};
+						if let Some(lease) = lease {
+							// allow-same-task-mux: only network I/O in this stateless reader. Dropping the transfer cuts idle or backpressured streams too.
+							tokio::select! {
+								biased;
+								_ = lease.revoked() => {},
+								_ = transfer => {},
+							}
+						} else {
+							transfer.await;
 						}
 					})
 					.await
@@ -89,8 +103,14 @@ impl Upstream {
 	/// The next part of the body, or `None` after its last one.
 	pub(crate) async fn chunk(&mut self) -> Result<Option<Bytes>, Interrupted> {
 		match self.parts.recv().await {
-			// The part waited for a client that read it too late.
-			Some(Some(_)) if Instant::now() >= self.deadline => Err(Interrupted),
+			// If the sender was cut off, discard even the queued part. A successful
+			// sender always leaves the final None marker in the channel.
+			Some(Some(_))
+				if Instant::now() >= self.deadline
+					|| (self.parts.is_closed() && self.parts.is_empty()) =>
+			{
+				Err(Interrupted)
+			}
 			Some(part) => Ok(part),
 			None => Err(Interrupted),
 		}
@@ -119,7 +139,7 @@ mod tests {
 		let deadline = Instant::now() + Duration::from_secs(2);
 		// Act
 		let mut upstream =
-			crate::broker_root(async |outside| Upstream::send(outside, call, deadline).await)
+			crate::broker_root(async |outside| Upstream::send(outside, call, deadline, None).await)
 				.await
 				.unwrap()
 				.unwrap();

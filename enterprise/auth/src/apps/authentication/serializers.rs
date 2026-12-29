@@ -50,8 +50,8 @@ impl Phase {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct LoginContext {
 	pub csrf: String,
-	pub tenant_ids: Vec<String>,
-	pub selected_tenant_id: String,
+	pub pool_ids: Vec<String>,
+	pub selected_pool_id: String,
 	pub providers: Vec<String>,
 	pub password_sign_up: bool,
 	pub mfa_mandatory: bool,

@@ -23,7 +23,6 @@ aidash-integrations = { path = "../crates/aidash-integrations", default-features
 aidash-capability = { path = "../crates/aidash-capability" }
 aidash-server = { path = "../server" }
 aidash-test-infra = { path = "../crates/aidash-test-infra" }
-aidash-server-test-support = { path = "../crates/aidash-server-test-support" }
 aidash-gcp = { path = "crates/aidash-gcp", default-features = false }
 aidash-broker = { path = "crates/aidash-broker" }
 reinhardt = { git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", package = "reinhardt-web", default-features = false }

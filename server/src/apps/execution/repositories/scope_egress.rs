@@ -9,7 +9,9 @@ use aidash_application::{
 		RefusalTally, RequestTimes, ScopeSettings, Transfer,
 	},
 	ports::WorkspaceRepository,
+	workspace_secrets::{SecretCall, endpoint_destination},
 };
+use aidash_capability::workspace_secret::Attach;
 use aidash_domain::{
 	ExecutionGeneration, TaskId,
 	egress::{ExternalService, ScopeId},
@@ -147,17 +149,7 @@ impl DurableScopes {
 		{
 			return Err(denied());
 		}
-		let (host, secret) = crate::identity::credential(
-			&self.store,
-			outside,
-			auth.workspace_id,
-			call.connection_id,
-			&call.destination,
-		)
-		.await?;
-		if host != call.destination {
-			return Err(denied());
-		}
+		let host = &call.destination;
 		let method = if self.tools.is_none() {
 			call.operation.clone()
 		} else {
@@ -184,6 +176,39 @@ impl DurableScopes {
 			return Err(denied());
 		}
 		let request = Uuid::new_v4();
+		// A failed mint must not leave an unsettled transfer. Recheck the
+		// dispatch after remote I/O before recording the admission.
+		let (secret, route) = if self.store.connection_broker.is_some() {
+			let grant = SecretCall {
+				destination: endpoint_destination(&definition.base_url)?,
+				methods: definition.methods.clone(),
+				attach: Attach::Bearer,
+				subject: crate::identity::run_subject(auth, request),
+				max_response_bytes: Some(settings.budget.received_bytes),
+			};
+			let route = crate::identity::forward(
+				&self.store,
+				outside,
+				auth.workspace_id,
+				call.connection_id,
+				grant,
+			)
+			.await?;
+			(None, Some(route))
+		} else {
+			let (bound, secret) = crate::identity::credential(
+				&self.store,
+				outside,
+				auth.workspace_id,
+				call.connection_id,
+				host,
+			)
+			.await?;
+			if bound != *host {
+				return Err(denied());
+			}
+			(Some(secret), None)
+		};
 		let (transfer, expires_at) = self
 			.store
 			.transact(outside, auth.workspace_id, |state, now| {
@@ -229,8 +254,8 @@ impl DurableScopes {
 			service: service.into(),
 			definition,
 			expires_at,
-			credential: Some(secret),
-			route: None,
+			credential: secret,
+			route,
 			meter,
 		})))
 	}

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 // See enterprise/LICENSE.
 
-//! GCaidash_application::upstream::Service::IdentityPlatform transport adapters of Cloud and Dedicated. Signed client tokens authenticate; custom claims never authorize.
+//! GCIP authenticates Cloud and Dedicated users. Custom claims grant no access.
 use aidash_domain::identity::dashboard::{AccountState, SignIn};
 use aidash_integrations::jwks::HttpSigningKeys;
 use aidash_integrations::jwks::SigningKeys;
@@ -18,24 +18,23 @@ pub const JWKS_URL: &str =
 	"https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
 pub const AUTH_CLOCK_SKEW_SECONDS: i64 = 30;
 
-/// The issuer of a GCaidash_application::upstream::Service::IdentityPlatform Tenant's External Identities. The GCaidash_application::upstream::Service::IdentityPlatform Tenant is part
-/// of it, so the same person in two GCaidash_application::upstream::Service::IdentityPlatform Tenants is two External Identities.
-pub fn issuer(project: &str, tenant: &str) -> String {
-	format!("https://securetoken.google.com/{project}/tenants/{tenant}")
+/// A user in two GCIP pools has two independent identities.
+pub fn issuer(project: &str, pool: &str) -> String {
+	format!("https://securetoken.google.com/{project}/tenants/{pool}")
 }
 
-/// Whether `issuer` is a GCaidash_application::upstream::Service::IdentityPlatform issuer of any project, configured or not.
+/// Whether `issuer` is a GCIP issuer of any project, configured or not.
 pub fn is_issuer(issuer: &str) -> bool {
 	issuer.starts_with("https://securetoken.google.com/")
 }
 
-/// The GCaidash_application::upstream::Service::IdentityPlatform Tenant of an issuer that [`issuer`] made for `project`.
-pub fn tenant<'a>(project: &str, issuer: &'a str) -> Option<&'a str> {
+/// The GCIP pool named by this issuer for the configured project.
+pub fn pool<'a>(project: &str, issuer: &'a str) -> Option<&'a str> {
 	issuer
 		.strip_prefix("https://securetoken.google.com/")?
 		.strip_prefix(project)?
 		.strip_prefix("/tenants/")
-		.filter(|tenant| !tenant.is_empty() && !tenant.contains('/'))
+		.filter(|pool| !pool.is_empty() && !pool.contains('/'))
 }
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -45,14 +44,14 @@ async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
 		Error::upstream(
 			aidash_application::upstream::Service::IdentityPlatform,
 			"call",
-			"GCaidash_application::upstream::Service::IdentityPlatform response unavailable",
+			"GCIP response unavailable",
 		)
 	})? {
 		if bytes.len() + chunk.len() > 1_048_576 {
 			return Err(Error::upstream(
 				aidash_application::upstream::Service::IdentityPlatform,
 				"call",
-				"GCaidash_application::upstream::Service::IdentityPlatform response too large",
+				"GCIP response too large",
 			));
 		}
 		bytes.extend_from_slice(&chunk);
@@ -62,7 +61,8 @@ async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
 
 #[derive(Deserialize)]
 struct FirebaseClaims {
-	tenant: String,
+	#[serde(rename = "tenant")]
+	pool: String,
 	sign_in_provider: String,
 }
 #[derive(Deserialize)]
@@ -82,12 +82,12 @@ pub struct TokenVerifier {
 	pub keys: Arc<dyn SigningKeys>,
 }
 impl TokenVerifier {
-	/// The tenant is selected by a browser-bound server transaction, never by
+	/// The pool is selected by a browser-bound server transaction, never by
 	/// the token. Returns the sign-in and the sign-in method the token names.
 	pub async fn verify(
 		&self,
 		token: &str,
-		tenant: &str,
+		pool: &str,
 		started: DateTime<Utc>,
 	) -> Result<(SignIn, String)> {
 		if token.len() > 16_384 {
@@ -113,7 +113,7 @@ impl TokenVerifier {
 		let now = Utc::now().timestamp();
 		if claims.sub.is_empty()
 			|| claims.sub.len() > 128
-			|| claims.firebase.tenant != tenant
+			|| claims.firebase.pool != pool
 			|| claims.iat > now + AUTH_CLOCK_SKEW_SECONDS
 			|| claims.exp <= claims.iat
 			|| claims.auth_time > now + AUTH_CLOCK_SKEW_SECONDS
@@ -132,7 +132,7 @@ impl TokenVerifier {
 			.filter(|name| !name.is_empty() && name.len() <= 512);
 		Ok((
 			SignIn {
-				issuer: issuer(&self.project, tenant),
+				issuer: issuer(&self.project, pool),
 				subject: claims.sub,
 				auth_time,
 				verified_email,
@@ -161,7 +161,7 @@ impl AccessToken for ApplicationDefaultCredentials {
 					Error::upstream(
 						aidash_application::upstream::Service::IdentityPlatform,
 						"call",
-						"GCaidash_application::upstream::Service::IdentityPlatform credentials unavailable",
+						"GCIP credentials unavailable",
 					)
 				})
 			})
@@ -173,7 +173,7 @@ impl AccessToken for ApplicationDefaultCredentials {
 				Error::upstream(
 					aidash_application::upstream::Service::IdentityPlatform,
 					"call",
-					"GCaidash_application::upstream::Service::IdentityPlatform credentials unavailable",
+					"GCIP credentials unavailable",
 				)
 			})?;
 		Ok(token.as_str().to_owned())
@@ -198,26 +198,40 @@ struct User {
 	#[serde(default)]
 	disabled: bool,
 	valid_since: Option<String>,
-	tenant_id: Option<String>,
+	#[serde(rename = "tenantId")]
+	pool_id: Option<String>,
 }
 #[async_trait]
-impl aidash_application::ports::authorization::dashboard::AccountStatus for AccountLookup {
+pub trait AccountStatus: Send + Sync {
+	async fn lookup(&self, issuer: &str, subject: &str) -> Result<AccountState>;
+}
+
+fn lookup_unavailable() -> Error {
+	Error::upstream(
+		aidash_application::upstream::Service::IdentityPlatform,
+		"call",
+		"GCIP account status unavailable",
+	)
+}
+
+#[async_trait]
+impl AccountStatus for AccountLookup {
 	async fn lookup(&self, issuer: &str, subject: &str) -> Result<AccountState> {
-		let tenant = tenant(&self.project, issuer).ok_or(Error::ForbiddenBecause(
+		let pool = pool(&self.project, issuer).ok_or(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::WrongScope,
 		))?;
 		tokio::time::timeout(IO_TIMEOUT, async {
 			let token = self.credentials.token().await?;
 			let mut url = reqwest::Url::parse(&self.endpoint)
-				.map_err(|_| Error::Invalid("invalid GCaidash_application::upstream::Service::IdentityPlatform API endpoint".into()))?;
+				.map_err(|_| Error::Invalid("invalid GCIP API endpoint".into()))?;
 			url.path_segments_mut()
-				.map_err(|_| Error::Invalid("invalid GCaidash_application::upstream::Service::IdentityPlatform API endpoint".into()))?
+				.map_err(|_| Error::Invalid("invalid GCIP API endpoint".into()))?
 				.extend([
 					"v1",
 					"projects",
 					&self.project,
 					"tenants",
-					tenant,
+					pool,
 					"accounts:lookup",
 				]);
 			let response = self
@@ -228,12 +242,12 @@ impl aidash_application::ports::authorization::dashboard::AccountStatus for Acco
 				.timeout(IO_TIMEOUT)
 				.send()
 				.await
-				.map_err(|_| Error::upstream(aidash_application::upstream::Service::IdentityPlatform, "call", "GCaidash_application::upstream::Service::IdentityPlatform account status unavailable"))?;
+				.map_err(|_| lookup_unavailable())?;
 			if !response.status().is_success() {
-				return Err(Error::upstream(aidash_application::upstream::Service::IdentityPlatform, "call", "GCaidash_application::upstream::Service::IdentityPlatform account status unavailable"));
+				return Err(lookup_unavailable());
 			}
 			let lookup: Lookup = serde_json::from_slice(&bounded_body(response).await?)
-				.map_err(|_| Error::upstream(aidash_application::upstream::Service::IdentityPlatform, "call", "GCaidash_application::upstream::Service::IdentityPlatform account status unavailable"))?;
+				.map_err(|_| lookup_unavailable())?;
 			if lookup.users.is_empty() {
 				return Ok(AccountState {
 					disabled: true,
@@ -241,12 +255,11 @@ impl aidash_application::ports::authorization::dashboard::AccountStatus for Acco
 				});
 			}
 			if lookup.users.len() != 1 {
-				return Err(Error::upstream(aidash_application::upstream::Service::IdentityPlatform, "call", "GCaidash_application::upstream::Service::IdentityPlatform account status unavailable"));
+				return Err(lookup_unavailable());
 			}
 			let user = &lookup.users[0];
-			if user.local_id != subject || user.tenant_id.as_deref().is_some_and(|id| id != tenant)
-			{
-				return Err(Error::upstream(aidash_application::upstream::Service::IdentityPlatform, "call", "GCaidash_application::upstream::Service::IdentityPlatform account status unavailable"));
+			if user.local_id != subject || user.pool_id.as_deref().is_some_and(|id| id != pool) {
+				return Err(lookup_unavailable());
 			}
 			let valid_since = user
 				.valid_since
@@ -256,7 +269,7 @@ impl aidash_application::ports::authorization::dashboard::AccountStatus for Acco
 						.parse::<i64>()
 						.ok()
 						.and_then(|value| DateTime::from_timestamp(value, 0))
-						.ok_or_else(|| Error::upstream(aidash_application::upstream::Service::IdentityPlatform, "call", "GCaidash_application::upstream::Service::IdentityPlatform account status unavailable"))
+						.ok_or_else(lookup_unavailable)
 				})
 				.transpose()?;
 			Ok(AccountState {
@@ -265,14 +278,14 @@ impl aidash_application::ports::authorization::dashboard::AccountStatus for Acco
 			})
 		})
 		.await
-		.map_err(|_| Error::upstream(aidash_application::upstream::Service::IdentityPlatform, "call", "GCaidash_application::upstream::Service::IdentityPlatform account status unavailable"))?
+		.map_err(|_| lookup_unavailable())?
 	}
 }
 
 /// Shared by HTTP exchanges and account refresh. Tests replace either transport.
 pub struct Services {
 	pub verifier: TokenVerifier,
-	pub status: Arc<dyn aidash_application::ports::authorization::dashboard::AccountStatus>,
+	pub status: Arc<dyn AccountStatus>,
 }
 impl Services {
 	pub fn new(project: String, client: reqwest::Client) -> Self {

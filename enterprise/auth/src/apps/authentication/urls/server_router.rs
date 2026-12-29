@@ -8,7 +8,7 @@ use reinhardt::{ServerRouter, pages::server_fn::ServerFnRouterExt};
 pub fn server_url_patterns() -> ServerRouter {
 	ServerRouter::new()
 		.server_fn(auth_login_context::marker)
-		.server_fn(auth_select_tenant::marker)
+		.server_fn(auth_select_pool::marker)
 		.server_fn(auth_verify::marker)
 		.server_fn(auth_choose::marker)
 		.server_fn(auth_account::marker)
