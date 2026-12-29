@@ -737,8 +737,8 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		cfg_worker_tx.rollback().await.unwrap();
 
 		// #1830: execute the actual production conducted join
-		// (`conductor::journal::fetch_targets`, including `native::committed_row(None)`
-		// on the head CTE and the `direct` uncommitted-suffix probe) plus production
+		// (`conductor::journal::fetch_targets`, including `native::committed_row`
+		// on the head probes and the uncommitted-suffix probe) plus production
 		// `lock_order::queries::lock_event_keys` on the mTLS `aidash_worker` pool.
 		use aidash_server::authorization::services::execution::testing::{
 			ConductedEventKeys, ConductedSuffix, probe_conducted_targets,

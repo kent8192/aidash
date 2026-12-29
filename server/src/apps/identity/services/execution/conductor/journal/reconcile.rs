@@ -278,27 +278,36 @@ async fn node_teams(
 	if unfinished.is_empty() {
 		return Ok(Vec::new());
 	}
-	let heads: Vec<(Uuid, String, i64)> = native::query_as(
+	// Every 500 ms, so read the end of each Journal's index and not all of it.
+	// orm-query-exception: a subquery on the outer row
+	let head = Query::select()
+		.column(Alias::new("sequence"))
+		.from(Alias::new("subnode_journal_events"))
+		.and_where(Expr::col("subnode").equals(("threads", "id")))
+		.order_by(Alias::new("sequence"), Order::Desc)
+		.limit(1)
+		.to_owned();
+	let heads: Vec<(Uuid, String, Option<i64>)> = native::query_as(
 		&Query::select()
-			.columns(["subnode", "tenant"].map(Alias::new))
-			.expr_as(Func::max(Expr::col("sequence").into()), Alias::new("seq"))
-			.from(Alias::new("subnode_journal_events"))
-			.and_where(Expr::col("subnode").is_in(unfinished.keys().copied().map(Expr::value)))
-			.group_by_col(Alias::new("subnode"))
-			.group_by_col(Alias::new("tenant"))
-			.order_by(Alias::new("subnode"), Order::Asc)
+			.columns(["id", "tenant"].map(Alias::new))
+			.expr_as(Expr::subquery(head), Alias::new("seq"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").is_in(unfinished.keys().copied().map(Expr::value)))
+			.order_by(Alias::new("id"), Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)
-	.columns(&["subnode", "tenant", "seq"])
+	.columns(&["id", "tenant", "seq"])
 	.fetch_all(f.store.pool.in_scope_with(outside, scope))
 	.await?;
 	Ok(heads
 		.into_iter()
-		.map(|(subnode, tenant, sequence)| NodeTeam {
-			unfinished: unfinished.get(&subnode).copied().unwrap_or_default(),
-			subnode,
-			tenant,
-			sequence,
+		.filter_map(|(subnode, tenant, sequence)| {
+			Some(NodeTeam {
+				unfinished: unfinished.get(&subnode).copied().unwrap_or_default(),
+				subnode,
+				tenant,
+				sequence: sequence?,
+			})
 		})
 		.collect())
 }

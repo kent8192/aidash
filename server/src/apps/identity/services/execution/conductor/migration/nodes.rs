@@ -51,11 +51,8 @@ async fn load_journal_state(
 	domain_journal::State,
 )> {
 	let stream = journal::stream(tx, subnode).await?;
-	let rows = stream.rows(tx).await?;
-	let events = stream.decode(rows)?;
-	let state = domain_journal::fold(&events)
-		.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why}")))?;
-	Ok((stream, state))
+	let folded = stream.folded(tx).await?;
+	Ok((stream, std::sync::Arc::unwrap_or_clone(folded.state)))
 }
 
 /// Append a host-authored `Change::NodeMigration` event (`sender_task` is always
