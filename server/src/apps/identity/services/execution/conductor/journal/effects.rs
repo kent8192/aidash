@@ -373,6 +373,26 @@ async fn transition_terminal(
 	Ok(())
 }
 
+/// Start `task` for the holder it has, because only running work can complete.
+pub(crate) async fn start_participant(
+	tx: &mut dyn TransactionExecutor,
+	store: &crate::store::Store,
+	task: &crate::domain::Task,
+	holder: &str,
+) -> Result<()> {
+	store
+		.transition_item_task_in(
+			tx,
+			task.id,
+			task.revision,
+			holder,
+			TaskStatus::Running,
+			&Ending::default(),
+		)
+		.await?;
+	Ok(())
+}
+
 async fn close_open_node_task(
 	tx: &mut dyn TransactionExecutor,
 	store: &crate::store::Store,

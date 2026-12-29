@@ -451,6 +451,33 @@ async fn give_up_paid_request(
 	.unwrap();
 }
 
+/// Hand the decision on `candidate` over and let the Card Writer apply it, as
+/// the driver does with a replayed receipt or a local decision.
+async fn settle_through_card_writer(
+	fed: &Federation,
+	scope: &TenancyScope,
+	candidate: &JudgeCandidate,
+	outcome: Result<(Decision, Option<evidence::Snapshot>)>,
+) {
+	let (decision, snapshot) = outcome.unwrap();
+	rooted(async |outside| {
+		enqueue_judge_handoff(
+			outside,
+			fed,
+			scope,
+			candidate,
+			&JudgeRequestPayload::for_decision(&decision, snapshot.as_ref()),
+			candidate.receipt.is_some(),
+			RetryIntent::CrashOrContentionRecovery,
+		)
+		.await?;
+		crate::apps::execution::repositories::settle::drain_all(outside, fed, scope, candidate.root)
+			.await
+	})
+	.await
+	.unwrap();
+}
+
 /// What the Conductor heard of the lost outcome of `candidate`.
 async fn lost_outcome_notices(
 	store: &crate::store::Store,
@@ -1974,6 +2001,9 @@ async fn genuinely_undispatched_refusal_releases_promptly_with_pre_dispatch_proo
 			.judge_until
 			.is_none()
 	);
+	let attempt = after.state.current_attempt("pages", "p1").unwrap();
+	assert_eq!(attempt.judge_failures, 0, "a refusal is no judge failure");
+	assert!(attempt.judge_retry_at.is_none());
 	assert!(matches!(
 		candidate.dispatch(&mut *check).await.unwrap(),
 		Some(Dispatch::Revoked)
@@ -3367,19 +3397,7 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 		rooted(async |outside| judge_item(outside, &restarted, &scope, &sibling, false).await)
 			.await;
 	assert!(matches!(sibling_outcome, Ok((Decision::Verdict(_), _))));
-	rooted(async |outside| {
-		settle_candidate(
-			outside,
-			&restarted,
-			&scope,
-			&sibling,
-			sibling_outcome,
-			false,
-		)
-		.await
-	})
-	.await
-	.unwrap();
+	settle_through_card_writer(&restarted, &scope, &sibling, sibling_outcome).await;
 	assert_eq!(stub.0.load(Ordering::SeqCst), 1);
 
 	let attempt_id_str = judge_attempt_identity(&candidate, 0).1.to_string();
@@ -3479,11 +3497,7 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	let outcome =
 		rooted(async |outside| judge_item(outside, &restarted, &scope, &replay, false).await).await;
 	assert!(matches!(outcome, Ok((Decision::Verdict(_), _))));
-	rooted(async |outside| {
-		settle_candidate(outside, &restarted, &scope, &replay, outcome, false).await
-	})
-	.await
-	.unwrap();
+	settle_through_card_writer(&restarted, &scope, &replay, outcome).await;
 	assert_eq!(
 		stub.0.load(Ordering::SeqCst),
 		1,
@@ -3770,11 +3784,7 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 		rooted(async |outside| judge_item(outside, &restarted, &scope, &replay_a, false).await)
 			.await;
 	assert!(matches!(outcome_a, Ok((Decision::Verdict(_), _))));
-	rooted(async |outside| {
-		settle_candidate(outside, &restarted, &scope, &replay_a, outcome_a, false).await
-	})
-	.await
-	.unwrap();
+	settle_through_card_writer(&restarted, &scope, &replay_a, outcome_a).await;
 	assert_eq!(stub_a.0.load(Ordering::SeqCst), 1);
 
 	// Verify card_b remains untouched in its unknown-outcome JudgmentHold with zero resends.
@@ -4322,11 +4332,7 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 		rooted(async |outside| judge_item(outside, &restarted, &scope, &replay_a, false).await)
 			.await;
 	assert!(matches!(outcome_a, Ok((Decision::Verdict(_), _))));
-	rooted(async |outside| {
-		settle_candidate(outside, &restarted, &scope, &replay_a, outcome_a, false).await
-	})
-	.await
-	.unwrap();
+	settle_through_card_writer(&restarted, &scope, &replay_a, outcome_a).await;
 
 	assert_eq!(
 		stub_a.0.load(Ordering::SeqCst),
@@ -4402,7 +4408,8 @@ impl ReaderLayer {
 	) -> Self {
 		use crate::apps::execution::repositories::task_pods::version_fixtures as fixtures;
 
-		let candidate = bind_live_reader_participant(fed, scope, card, creator, first, saved).await;
+		let candidate =
+			bind_reader_participant(fed, scope, card, creator, first, saved, Seat::Started).await;
 		let blobs = tempfile::tempdir().unwrap();
 		let mut store = fed.store.clone();
 		store.capabilities = store.capabilities.clone().with_blob_store(Arc::new(
@@ -4898,6 +4905,80 @@ async fn a_missing_file_is_left_to_the_judge(#[future] database: DatabaseFixture
 	);
 }
 
+/// "Met" ends every seat of the item, also one whose Run has not begun: a file that
+/// comes back or a note wakes a seat with a new Run, and the judge may decide before
+/// that Run takes its first step.
+#[rstest::rstest]
+#[case::started(Seat::Started, TaskStatus::Completed)]
+#[case::claimed(Seat::Claimed, TaskStatus::Completed)]
+#[case::unclaimed(Seat::Unclaimed, TaskStatus::Abandoned)]
+#[tokio::test]
+async fn a_met_verdict_ends_every_seat_of_the_item(
+	#[future] database: DatabaseFixture,
+	#[case] seat: Seat,
+	#[case] ended: TaskStatus,
+) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		mut access,
+		mut saved,
+		..
+	} = judge_pair(&database, Some("Verify output.")).await;
+	seed_creator_stint(&mut access, creator).await;
+	access.finish(Ok(())).await.unwrap();
+	let candidate =
+		bind_reader_participant(&fed, &scope, card, creator, first, &mut saved, seat).await;
+	test_root(async |outside| {
+		insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+	})
+	.await;
+	let snapshot =
+		rooted(async |outside| evidence::collect(outside, &fed, &scope, &candidate, true).await)
+			.await
+			.unwrap();
+	let met = RecordedOutcome::Verdict(Judgment {
+		verdict: Verdict::Met,
+		reason: "Verified.".into(),
+		unmet_criterion: None,
+		correction: None,
+	});
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	candidate.fence(&mut *tx, Dispatch::Started).await.unwrap();
+	record_outcome_in_tx(&mut *tx, &candidate, &snapshot, &met, None, false)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	rooted(async |outside| {
+		crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card).await
+	})
+	.await
+	.unwrap();
+
+	let used = only_request(&fed.store, &scope, first).await.unwrap();
+	assert!(used.is_paid && used.applied && !used.failed);
+	let reader = &candidate.exec.participants["reader"];
+	let (item, reader_task) = test_root(async |outside| {
+		let item = fed.store.task(outside, &scope, first).await.unwrap();
+		let reader = fed.store.task(outside, &scope, reader.task).await.unwrap();
+		(item, reader)
+	})
+	.await;
+	assert_eq!(item.status, TaskStatus::Completed);
+	assert_eq!(reader_task.status, ended);
+	if let Some(run) = reader.run {
+		let run = test_root(async |outside| fed.store.run(outside, &scope, run).await)
+			.await
+			.unwrap();
+		assert_eq!(run.control, crate::domain::RunControl::Cancelled);
+	}
+}
+
 /// The Card Writer never waits for the creator's Run, which its own worker
 /// holds from time to time. It refuses at once, tries again within its turn,
 /// and applies the paid judgment unchanged.
@@ -4918,8 +4999,16 @@ async fn a_busy_creator_run_delays_a_paid_judgment_without_losing_it(
 		..
 	} = judge_pair(&database, Some("Verify output.")).await;
 	access.finish(Ok(())).await.unwrap();
-	let candidate =
-		bind_live_reader_participant(&fed, &scope, card, creator, first, &mut saved).await;
+	let candidate = bind_reader_participant(
+		&fed,
+		&scope,
+		card,
+		creator,
+		first,
+		&mut saved,
+		Seat::Started,
+	)
+	.await;
 	test_root(async |outside| {
 		insert_active_subnode(outside, &fed.store, &scope, card, creator).await
 	})
