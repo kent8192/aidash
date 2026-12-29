@@ -1,7 +1,15 @@
 import type { Connection, NewConnection } from "../api/types.ts";
 import type { StatusTone } from "../ui.tsx";
 
-export const LABEL_MAX = 80;
+export const NAME_MAX = 80;
+/**
+ * One part of an address: a Script calls a Connection at
+ * `http://services.aidash.internal/<name>/`.
+ */
+export const SERVICE_NAME = "[^\\s\\/?#]+";
+export function isServiceName(name: string): boolean {
+  return new RegExp(`^${SERVICE_NAME}$`, "u").test(name);
+}
 
 export const connectionTone: Record<Connection["state"], StatusTone> = {
   pending: "warning",
@@ -38,7 +46,7 @@ export function newConnection(form: FormData): NewConnection {
   const value = (name: string) => String(form.get(name) ?? "").trim();
   const credential = value("credential");
   return {
-    label: value("label"),
+    name: value("name"),
     provider: value("provider"),
     destinations: parseList(value("destinations")),
     operations: parseList(value("operations")),

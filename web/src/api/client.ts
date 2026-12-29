@@ -20,6 +20,9 @@ import type {
   Connection,
   CreatedConnection,
   Duty,
+  DutyDefinition,
+  EnabledDuty,
+  FoundNotes,
   GoalRevision,
   HistoryDisclosure,
   Invitation,
@@ -38,7 +41,6 @@ import type {
   NewClaim,
   NewCollection,
   NewConnection,
-  NewDuty,
   NewGoal,
   NewMemoryNote,
   NewMessage,
@@ -374,7 +376,7 @@ export const api = {
   },
   memory: {
     search: (ws: string, query: string, options?: Options) =>
-      get<MemoryNote[]>(
+      get<FoundNotes>(
         path`/api/workspaces/${ws}/memory/search?q=${query}`,
         options,
       ),
@@ -430,10 +432,15 @@ export const api = {
   duties: {
     list: (ws: string, options?: Options) =>
       get<Duty[]>(path`/api/workspaces/${ws}/duties`, options),
-    create: (ws: string, body: NewDuty) =>
+    create: (ws: string, body: DutyDefinition) =>
       send<Duty>("POST", path`/api/workspaces/${ws}/duties`, body),
-    enable: (ws: string, id: string) =>
-      send<Duty>("POST", path`/api/workspaces/${ws}/duties/${id}/enable`),
+    /** Refused when the Duty no longer does what the Requester read. */
+    enable: (ws: string, id: string, read: DutyDefinition) =>
+      send<EnabledDuty>(
+        "POST",
+        path`/api/workspaces/${ws}/duties/${id}/enable`,
+        read,
+      ),
     stop: (ws: string, id: string) =>
       send<Duty>("POST", path`/api/workspaces/${ws}/duties/${id}/stop`),
     takeOver: (ws: string, id: string) =>

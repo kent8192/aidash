@@ -38,14 +38,26 @@ test("a bar shows a share between nothing and everything", () => {
 });
 
 test("calls whose cost is still unknown come first", () => {
-  const open = attempt({
+  const unsettled = { actual_nanocredits: null, settled_at: null };
+  const sent = attempt({
+    ...unsettled,
     attempt_id: uuid(1301),
-    state: "open",
-    actual_nanocredits: null,
-    settled_at: null,
+    state: "dispatched",
     created_at: minutes(-40),
+  });
+  // Its answer was lost, so its reservation still counts.
+  const lost = attempt({
+    ...unsettled,
+    attempt_id: uuid(1304),
+    state: "unknown",
+    created_at: minutes(-50),
   });
   const older = attempt({ attempt_id: uuid(1302), created_at: minutes(-30) });
   const newer = attempt({ attempt_id: uuid(1303), created_at: minutes(-5) });
-  assert.deepEqual(orderAttempts([older, open, newer]), [open, newer, older]);
+  assert.deepEqual(orderAttempts([older, lost, sent, newer]), [
+    sent,
+    lost,
+    newer,
+    older,
+  ]);
 });

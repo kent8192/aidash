@@ -9,7 +9,7 @@ import { NativeSelect } from "../components/ui/native-select";
 import { Field, localized, Modal, useCopy } from "../ui";
 import { useWorkspace } from "../workspaces/context";
 import { offersPlanConnection } from "../workspaces/model";
-import { LABEL_MAX, workingConnections } from "./model";
+import { NAME_MAX, workingConnections } from "./model";
 
 const text = localized(
   {
@@ -76,7 +76,7 @@ export function ModelDialog({ close }: { close: () => void }) {
                 )}
                 {workingConnections(all).map((connection) => (
                   <option key={connection.id} value={connection.id}>
-                    {connection.label}
+                    {connection.name}
                   </option>
                 ))}
               </NativeSelect>
@@ -96,7 +96,7 @@ export function ModelDialog({ close }: { close: () => void }) {
           <Input
             name="label"
             required
-            maxLength={LABEL_MAX}
+            maxLength={NAME_MAX}
             autoComplete="off"
           />
         </Field>

@@ -130,7 +130,7 @@ function CallLine({ approval }: { approval: Approval }) {
       <span className="text-faint">→</span>{" "}
       <span className="font-mono text-xs">{approval.call.target}</span>{" "}
       <span className="text-muted-foreground">
-        · {approval.connection_label}
+        · {approval.connection_name}
       </span>
     </>
   );

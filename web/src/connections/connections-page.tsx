@@ -44,7 +44,7 @@ const text = localized<{
   operations: string;
   added: string;
   scope: string;
-  remove: (label: string) => string;
+  remove: (name: string) => string;
   removeAction: string;
   removeBody: string;
   models: string;
@@ -79,7 +79,7 @@ const text = localized<{
     operations: "Operations",
     added: "Added",
     scope: "What it may do",
-    remove: (label) => `Remove ${label}`,
+    remove: (name) => `Remove ${name}`,
     removeAction: "Remove Connection",
     removeBody:
       "Calls that are under way stop at once, and Tasks that need this Connection wait. Models that it pays for can no longer be used.",
@@ -116,7 +116,7 @@ const text = localized<{
     operations: "操作",
     added: "追加日",
     scope: "許可している範囲",
-    remove: (label) => `${label} を削除`,
+    remove: (name) => `${name} を削除`,
     removeAction: "接続を削除",
     removeBody:
       "進行中の通信はすぐに止まり、この接続が必要なタスクは待機します。この接続で支払っていたモデルも使えなくなります。",
@@ -209,15 +209,13 @@ function ConnectionRow({
   const copy = useCopy(text);
   const { locale } = useI18n();
   const { owner } = useWorkspace();
-  const { label, provider, account, state } = connection;
+  const { name, provider, account, state } = connection;
   return (
     <div className="grid gap-1 py-2.5">
       <div className="flex min-w-0 items-center gap-3">
         <ProviderMark provider={provider} />
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-[13px] font-medium">
-            {label}
-          </span>
+          <span className="block truncate text-[13px] font-medium">{name}</span>
           <span className="block truncate text-[11px] text-faint">
             {provider}
           </span>
@@ -230,7 +228,7 @@ function ConnectionRow({
             type="button"
             variant="ghost"
             size="sm"
-            aria-label={copy.remove(label)}
+            aria-label={copy.remove(name)}
             onClick={remove}
           >
             {copy.removeAction}
@@ -270,7 +268,7 @@ function ModelsSection({
       : nameIn(
           connections,
           source.connection_id,
-          ({ label }) => label,
+          ({ name }) => name,
           copy.gone,
         );
   return (
@@ -342,7 +340,7 @@ function RemoveDialog({
   });
   return (
     <ConfirmDialog
-      title={copy.remove(connection.label)}
+      title={copy.remove(connection.name)}
       label={copy.removeAction}
       pending={remove.isPending}
       error={remove.error}

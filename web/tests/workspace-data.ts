@@ -15,6 +15,7 @@ import type {
   Connection,
   ConsentApproval,
   Duty,
+  DutyDefinition,
   ExactCall,
   GoalRevision,
   Judgment,
@@ -86,7 +87,7 @@ export const person = (given: Partial<Member> = {}): Member => ({
 });
 export const connection = (given: Partial<Connection> = {}): Connection => ({
   id: connectionId,
-  label: "GitHub",
+  name: "GitHub",
   provider: "github",
   account: "aki",
   destinations: ["api.github.com"],
@@ -251,7 +252,10 @@ export const judgment = (given: Partial<Judgment> = {}): Judgment => ({
   number: 1,
   state: "adopted",
   dispatches: 3,
-  verdict: { verdict: "met", reason: "The answer names one paper and why." },
+  verdict: {
+    verdict: "accepted",
+    reason: "The answer names one paper and why.",
+  },
   started_at: minutes(-9),
   settled_at: minutes(-8),
   ...given,
@@ -297,7 +301,7 @@ export const call = (given: Partial<ExactCall> = {}): ExactCall => ({
 const approval = {
   task_id: taskId,
   run_id: firstRun,
-  connection_label: "GitHub",
+  connection_name: "GitHub",
   arguments: { title: "Paper 2 has the best evidence" },
 };
 export const consent = (
@@ -412,31 +416,49 @@ export const advanceConsent = (
   operation: "issues.comment",
   target: "example/papers#1",
   expires_at: minutes(60 * 24 * 30),
+  revoked_at: null,
   ...given,
 });
-export const duty = (given: Partial<Duty> = {}): Duty => ({
+export const duty = ({
+  definition,
+  ...given
+}: Partial<Omit<Duty, "definition">> & {
+  definition?: Partial<DutyDefinition>;
+} = {}): Duty => ({
   id: uuid(1200),
-  title: "Weekly reading list",
-  goal: "List the new papers of the week.",
-  input: {},
-  trigger: {
-    kind: "cron",
-    expression: "0 9 * * 1",
-    time_zone: "Asia/Tokyo",
-  },
-  filter_script_id: null,
-  initial_participants: 3,
-  task_budget_limit_nanocredits: null,
-  coalesce_by_key: false,
+  workspace_id: sharedId,
   requester_identity_id: owner,
+  definition: {
+    title: "Weekly reading list",
+    goal: "List the new papers of the week.",
+    input: {},
+    trigger: {
+      trigger_kind: "schedule",
+      trigger_config: {
+        kind: "cron",
+        expression: "0 9 * * 1",
+        time_zone: "Asia/Tokyo",
+      },
+    },
+    connection_id: null,
+    poll_script_tool_id: null,
+    filter_script_tool_id: null,
+    coalesce_by_key: false,
+    initial_participants: 3,
+    budget_limit_nanocredits: null,
+    ...definition,
+  },
   status: "draft",
   stop_reason: null,
   drafted_by_run_id: null,
   next_due_at: null,
+  enabled_at: null,
+  stopped_at: null,
   webhook_url: null,
   advance_consents: [],
   recent_events: [],
   created_at: minutes(-3000),
+  updated_at: minutes(-3000),
   ...given,
 });
 export const allowance = (given: Partial<Allowance> = {}): Allowance => ({
@@ -452,7 +474,7 @@ export const attempt = (given: Partial<UsageAttempt> = {}): UsageAttempt => ({
   run_id: firstRun,
   purpose: "work",
   reserved_nanocredits: 40_000_000,
-  state: "settled",
+  state: "completed",
   actual_nanocredits: 12_000_000,
   created_at: minutes(-15),
   settled_at: minutes(-14),

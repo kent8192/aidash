@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api/client";
 import { queries } from "../api/queries";
-import type { NewDuty } from "../api/types";
+import type { DutyDefinition } from "../api/types";
 import timeZoneList from "../collaboration/setting-time-zones.txt?raw";
 import { CreditsField } from "../components/credits-field";
 import { FormFooter, Loaded, onSubmit } from "../components/form";
@@ -20,6 +20,7 @@ import { NativeSelect } from "../components/ui/native-select";
 import { Textarea } from "../components/ui/textarea";
 import { workingConnections } from "../connections/model";
 import { parseJsonObject } from "../json";
+import { scriptLabel } from "../scripts/model";
 import { DEFAULT_PARTICIPANTS, MAX_PARTICIPANTS } from "../tasks/model";
 import { Field, localized, Modal, useCopy } from "../ui";
 import { useWorkspace } from "../workspaces/context";
@@ -31,7 +32,8 @@ import {
   MIN_POLL_SECONDS,
   newDuty,
   TITLE_MAX,
-  type TriggerKind,
+  TOPIC_MAX,
+  type TriggerChoice,
 } from "./model";
 
 const text = localized(
@@ -54,14 +56,17 @@ const text = localized(
     minutes: "minutes",
     hours: "hours",
     days: "days",
-    event: "Event name",
-    eventHint: "The exact name the event is sent under.",
-    webhook: "You get the address of the webhook once the Duty is saved.",
+    topic: "Event name",
+    topicHint: "The exact name the event is sent under.",
+    webhook:
+      "You get the address of the webhook once the Duty is saved, and the secret that signs its requests when you enable it.",
     script: "Script that looks for events",
     scriptHint:
       "It gets the last cursor and returns new events with the next cursor.",
-    readsHint: "Only when the Script reads a service outside this Workspace.",
-    readsNone: "None",
+    readsHint:
+      "The Script looks for events here, so it has to be allowed to call this Connection.",
+    noConnections:
+      "No Connection of this Workspace works, so there is nothing to read.",
     events: "Events it acts on",
     filterHint:
       "Optional. A Script that returns true for the events that should start a Task.",
@@ -92,14 +97,17 @@ const text = localized(
     minutes: "分",
     hours: "時間",
     days: "日",
-    event: "イベント名",
-    eventHint: "送信側が付ける名前と同じものを書きます。",
-    webhook: "保存すると、Webhook の URL が発行されます。",
+    topic: "イベント名",
+    topicHint: "送信側が付ける名前と同じものを書きます。",
+    webhook:
+      "Webhook の URL は保存したときに、リクエストの署名に使う秘密の値は有効にしたときに発行されます。",
     script: "イベントを探すスクリプト",
     scriptHint:
       "前回のカーソルを受け取り、新しいイベントと次のカーソルを返すスクリプトです。",
-    readsHint: "スクリプトが外部のサービスを読む場合だけ選びます。",
-    readsNone: "なし",
+    readsHint:
+      "スクリプトがイベントを探す先です。スクリプトの側でも、この接続の呼び出しを許可しておく必要があります。",
+    noConnections:
+      "このワークスペースには使える接続がないため、読み取る対象がありません。",
     events: "対象のイベント",
     filterHint:
       "省略できます。タスクを始めるイベントに true を返すスクリプトを選びます。",
@@ -128,11 +136,14 @@ export function DutyDialog({ close }: { close: () => void }) {
   const client = useQueryClient();
   const { workspace } = useWorkspace();
   const scripts = useQuery(queries.scripts(workspace.id)).data;
-  const [kind, setKind] = useState<TriggerKind>("cron");
+  const connections = useQuery(queries.connections(workspace.id)).data;
+  const [choice, setChoice] = useState<TriggerChoice>("cron");
   const [value, setValue] = useState("{}");
   const input = parseJsonObject(value);
+  const canPoll =
+    !!scripts?.length && workingConnections(connections ?? []).length > 0;
   const create = useMutation({
-    mutationFn: (duty: NewDuty) => api.duties.create(workspace.id, duty),
+    mutationFn: (duty: DutyDefinition) => api.duties.create(workspace.id, duty),
     onSuccess: async () => {
       close();
       await client.invalidateQueries(queries.duties(workspace.id));
@@ -170,8 +181,8 @@ export function DutyDialog({ close }: { close: () => void }) {
           <NativeSelect
             name="trigger"
             aria-label={copy.trigger}
-            value={kind}
-            onChange={(event) => setKind(event.target.value as TriggerKind)}
+            value={choice}
+            onChange={(event) => setChoice(event.target.value as TriggerChoice)}
           >
             {Object.entries(words.trigger).map(([value, label]) => (
               <option key={value} value={value}>
@@ -179,9 +190,9 @@ export function DutyDialog({ close }: { close: () => void }) {
               </option>
             ))}
           </NativeSelect>
-          <TriggerFields key={kind} kind={kind} />
+          <TriggerFields key={choice} choice={choice} />
         </Group>
-        {bringsEvents(kind) && (
+        {bringsEvents(choice) && (
           <Group legend={copy.events}>
             <ScriptField
               name="filter_script"
@@ -215,7 +226,7 @@ export function DutyDialog({ close }: { close: () => void }) {
         <FormFooter
           label={copy.save}
           pending={create.isPending}
-          disabled={!input || (kind === "poll" && !scripts?.length)}
+          disabled={!input || (choice === "poll" && !canPoll)}
           error={create.error}
           cancel={close}
         />
@@ -224,9 +235,9 @@ export function DutyDialog({ close }: { close: () => void }) {
   );
 }
 
-function TriggerFields({ kind }: { kind: TriggerKind }) {
+function TriggerFields({ choice }: { choice: TriggerChoice }) {
   const copy = useCopy(text);
-  switch (kind) {
+  switch (choice) {
     case "cron":
       return (
         <div className={pairClass}>
@@ -249,11 +260,11 @@ function TriggerFields({ kind }: { kind: TriggerKind }) {
       return <Hint>{copy.webhook}</Hint>;
     case "workspace_event":
       return (
-        <Field label={copy.event} hint={copy.eventHint}>
+        <Field label={copy.topic} hint={copy.topicHint}>
           <Input
-            name="event"
+            name="topic"
             required
-            maxLength={128}
+            maxLength={TOPIC_MAX}
             autoComplete="off"
             spellCheck={false}
             className="font-mono"
@@ -284,18 +295,24 @@ function PollConnection() {
   const connections = useQuery(queries.connections(workspace.id));
   return (
     <Loaded query={connections}>
-      {(all) => (
-        <Field label={words.reads} hint={copy.readsHint}>
-          <NativeSelect name="poll_connection" defaultValue="">
-            <option value="">{copy.readsNone}</option>
-            {workingConnections(all).map((connection) => (
-              <option key={connection.id} value={connection.id}>
-                {connection.label}
-              </option>
-            ))}
-          </NativeSelect>
-        </Field>
-      )}
+      {(all) => {
+        const working = workingConnections(all);
+        return (
+          <>
+            {working.length === 0 && <Notice>{copy.noConnections}</Notice>}
+            <Field label={words.reads} hint={copy.readsHint}>
+              <NativeSelect name="poll_connection" required defaultValue="">
+                <option value="">{copy.choose}</option>
+                {working.map(({ id, name }) => (
+                  <option key={id} value={id}>
+                    {name}
+                  </option>
+                ))}
+              </NativeSelect>
+            </Field>
+          </>
+        );
+      }}
     </Loaded>
   );
 }
@@ -376,7 +393,7 @@ function ScriptField({
               <option value="">{none}</option>
               {all.map((script) => (
                 <option key={script.id} value={script.id}>
-                  {script.name}
+                  {scriptLabel(script)}
                 </option>
               ))}
             </NativeSelect>

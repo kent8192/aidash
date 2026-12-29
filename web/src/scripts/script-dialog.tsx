@@ -1,9 +1,9 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState, type ChangeEvent } from "react";
 import { api } from "../api/client";
 import { queries } from "../api/queries";
 import type { NewScript, ScriptLanguage, ScriptReplay } from "../api/types";
-import { FormFooter, onSubmit } from "../components/form";
+import { FormFooter, Loaded, onSubmit } from "../components/form";
 import { JsonField } from "../components/json-field";
 import {
   Check,
@@ -18,12 +18,14 @@ import { useRows } from "../components/rows";
 import { Input } from "../components/ui/input";
 import { NativeSelect } from "../components/ui/native-select";
 import { Textarea } from "../components/ui/textarea";
+import { isServiceName, workingConnections } from "../connections/model";
 import { parseJsonObject } from "../json";
 import { Field, localized, Modal, useCopy } from "../ui";
 import { useWorkspace } from "../workspaces/context";
 import { scriptWords } from "./copy";
 import { ExampleFields } from "./example-fields";
 import {
+  callEffect,
   examplesOf,
   fitsSource,
   languageNames,
@@ -32,7 +34,6 @@ import {
   sourceFor,
   starters,
   type ExampleDraft,
-  type ScriptEffect,
 } from "./model";
 
 const text = localized(
@@ -49,6 +50,11 @@ const text = localized(
     tooLong: "A Script holds at most 64 KiB.",
     starterExample: "It returns its input",
     effectsHint: "Any other call is refused.",
+    callsHint:
+      "A Script calls a Connection at http://services.aidash.internal/<name>/… and Aidash adds its credentials.",
+    noConnections: "No Connection of this Workspace works.",
+    unfitName:
+      "Its name does not fit into an address. Add it again under one word.",
     choose: "Choose…",
     types: "Types of the input and the output",
     typesHint:
@@ -72,6 +78,11 @@ const text = localized(
     tooLong: "スクリプトは 64 KiB までです。",
     starterExample: "入力をそのまま返す",
     effectsHint: "選んでいない操作は拒否されます。",
+    callsHint:
+      "接続は http://services.aidash.internal/<名前>/… で呼び出します。認証情報は Aidash が付けます。",
+    noConnections: "このワークスペースには使える接続がありません。",
+    unfitName:
+      "名前がアドレスに使えません。1 語の名前で接続を追加し直してください。",
     choose: "選択してください",
     types: "入力と出力の型",
     typesHint:
@@ -91,7 +102,7 @@ export function ScriptDialog({ close }: { close: () => void }) {
   const { workspace } = useWorkspace();
   const [language, setLanguage] = useState<ScriptLanguage>("python");
   const [source, setSource] = useState(starters.python);
-  const [effects, setEffects] = useState<ScriptEffect[]>([]);
+  const [ticked, setTicked] = useState<string[]>([]);
   const [replay, setReplay] = useState<ScriptReplay>();
   const [inputSchema, setInputSchema] = useState("{}");
   const [outputSchema, setOutputSchema] = useState("{}");
@@ -104,6 +115,24 @@ export function ScriptDialog({ close }: { close: () => void }) {
       close();
       await client.invalidateQueries(queries.scripts(workspace.id));
     },
+  });
+  const connections = useQuery(queries.connections(workspace.id));
+  const callable = workingConnections(connections.data ?? []).filter(
+    ({ name }) => isServiceName(name),
+  );
+  // A Connection that went away meanwhile takes its tick with it.
+  const effects = [
+    ...scriptEffects,
+    ...callable.map(({ name }) => callEffect(name)),
+  ].filter((effect) => ticked.includes(effect));
+  const tick = (effect: string) => ({
+    checked: effects.includes(effect),
+    onChange: (event: ChangeEvent<HTMLInputElement>) =>
+      setTicked((known) =>
+        event.target.checked
+          ? [...known, effect]
+          : known.filter((entry) => entry !== effect),
+      ),
   });
   const fits = fitsSource(source);
   const replays = replaysFor(effects);
@@ -186,21 +215,39 @@ export function ScriptDialog({ close }: { close: () => void }) {
           <Hint>{copy.effectsHint}</Hint>
           <div className="grid gap-2 sm:grid-cols-2">
             {scriptEffects.map((effect) => (
-              <Check
-                key={effect}
-                checked={effects.includes(effect)}
-                onChange={(event) =>
-                  setEffects((known) =>
-                    event.target.checked
-                      ? [...known, effect]
-                      : known.filter((entry) => entry !== effect),
-                  )
-                }
-              >
+              <Check key={effect} {...tick(effect)}>
                 {words.effects[effect]}
               </Check>
             ))}
           </div>
+          <Loaded query={connections}>
+            {(all) => {
+              const working = workingConnections(all);
+              return working.length === 0 ? (
+                <Hint>{copy.noConnections}</Hint>
+              ) : (
+                <>
+                  <Hint>{copy.callsHint}</Hint>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    {working.map(({ id, name }) => (
+                      <Check
+                        key={id}
+                        disabled={!isServiceName(name)}
+                        {...tick(callEffect(name))}
+                      >
+                        {words.calls(name)}
+                        {!isServiceName(name) && (
+                          <span className="block text-xs">
+                            {copy.unfitName}
+                          </span>
+                        )}
+                      </Check>
+                    ))}
+                  </div>
+                </>
+              );
+            }}
+          </Loaded>
           <Field label={words.lost}>
             <NativeSelect
               required

@@ -5,25 +5,31 @@ import { idempotentSender } from "../api/errors";
 import type { Json, Script } from "../api/types";
 import { FormFooter, onSubmit } from "../components/form";
 import { JsonField } from "../components/json-field";
-import { formClass, Hint, Loading, Section } from "../components/patterns";
+import {
+  Facts,
+  formClass,
+  Hint,
+  Loading,
+  Section,
+} from "../components/patterns";
 import { parseJson, prettyJson } from "../json";
 import { JsonView, localized, Modal, useCopy } from "../ui";
 import { useWorkspace } from "../workspaces/context";
+import { effectsText, scriptWords } from "./copy";
+import { scriptLabel } from "./model";
 
 const text = localized(
   {
-    title: (name: string) => `Run ${name}`,
-    help: "The Script runs in an isolated environment and does what it was allowed to do in this Workspace.",
-    writes: "It can change Records.",
+    title: (script: string) => `Run ${script}`,
+    help: "The Script runs in an isolated environment.",
     input: "Input (JSON)",
     run: "Run",
     running: "Running…",
     output: "Output",
   },
   {
-    title: (name) => `${name} を実行`,
-    help: "隔離した環境で動きます。このワークスペースでは、許可された操作だけを行います。",
-    writes: "レコードを変更することがあります。",
+    title: (script) => `${script} を実行`,
+    help: "スクリプトは隔離した環境で動きます。",
     input: "入力（JSON）",
     run: "実行",
     running: "実行しています…",
@@ -40,6 +46,7 @@ export function RunDialog({
   close: () => void;
 }) {
   const copy = useCopy(text);
+  const words = useCopy(scriptWords);
   const { workspace } = useWorkspace();
   const [value, setValue] = useState(
     prettyJson(script.examples[0]?.input ?? {}),
@@ -58,15 +65,15 @@ export function RunDialog({
     },
   });
   return (
-    <Modal title={copy.title(script.name)} close={close} wide>
+    <Modal title={copy.title(scriptLabel(script))} close={close} wide>
       <form
         className={formClass}
         onSubmit={onSubmit(() => input !== undefined && invoke.mutate(input))}
       >
-        <Hint>
-          {copy.help}{" "}
-          {script.declared_effects.includes("records:write") && copy.writes}
-        </Hint>
+        <Hint>{copy.help}</Hint>
+        <Facts
+          items={[[words.mayDo, effectsText(words, script.declared_effects)]]}
+        />
         <JsonField
           label={copy.input}
           rows={6}

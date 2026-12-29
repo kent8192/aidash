@@ -3,7 +3,7 @@ import { useState } from "react";
 import { api } from "../api/client";
 import { statusOf } from "../api/errors";
 import { workspaceKey } from "../api/queries";
-import type { MemoryNote } from "../api/types";
+import type { FoundNote } from "../api/types";
 import { Conflict } from "../components/conflict";
 import { FormFooter, onSubmit } from "../components/form";
 import { formClass, Notice, Pre } from "../components/patterns";
@@ -49,7 +49,7 @@ export function NoteDialog({
   note,
   close,
 }: {
-  note: MemoryNote | null;
+  note: FoundNote | null;
   close: () => void;
 }) {
   const copy = useCopy(text);
@@ -61,7 +61,7 @@ export function NoteDialog({
   const [body, setBody] = useState(noteDraft(note).body);
   const [tagText, setTagText] = useState(noteDraft(note).tags.join(", "));
   /** What is stored now when a save lost; `null` when the note is gone. */
-  const [stored, setStored] = useState<MemoryNote | null>();
+  const [stored, setStored] = useState<FoundNote | null>();
   const tags = parseTags(tagText);
   const tagsFit =
     tags.length <= TAGS_MAX && tags.every((tag) => tag.length <= TAG_MAX);
@@ -88,7 +88,7 @@ export function NoteDialog({
       setStored(notes.find((entry) => entry.id === base.id) ?? null);
     },
   });
-  const settle = (current: MemoryNote) => {
+  const settle = (current: FoundNote) => {
     setBase(current);
     setStored(undefined);
     save.reset();

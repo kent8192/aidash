@@ -2,9 +2,10 @@ import type { Allowance, UsageAttempt } from "../api/types.ts";
 import type { StatusTone } from "../ui.tsx";
 
 export const attemptTone: Record<UsageAttempt["state"], StatusTone> = {
-  open: "warning",
-  settled: "success",
-  released: "neutral",
+  dispatched: "warning",
+  unknown: "warning",
+  completed: "success",
+  rejected: "neutral",
 };
 /**
  * What may still be spent; `null` means no limit is set. Reservations count
@@ -27,11 +28,15 @@ export function leftFor(
 export function shareOf(amount: number, limit: number): number {
   return limit > 0 ? Math.min(1, Math.max(0, amount / limit)) : 0;
 }
+/** Whether an attempt still holds its reservation: nobody knows its cost yet. */
+function isReserved({ state }: UsageAttempt): boolean {
+  return state === "dispatched" || state === "unknown";
+}
 /** Attempts whose final cost is not known yet come first, newest first. */
 export function orderAttempts(attempts: UsageAttempt[]): UsageAttempt[] {
   return [...attempts].sort(
     (left, right) =>
-      Number(right.state === "open") - Number(left.state === "open") ||
+      Number(isReserved(right)) - Number(isReserved(left)) ||
       right.created_at.localeCompare(left.created_at),
   );
 }

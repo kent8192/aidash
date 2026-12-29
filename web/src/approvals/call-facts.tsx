@@ -19,7 +19,7 @@ export function CallFacts({ approval }: { approval: Approval }) {
   );
   const { call } = approval;
   const facts: Fact[] = [
-    [words.connection, approval.connection_label],
+    [words.connection, approval.connection_name],
     [words.destination, call.destination, true],
     [words.operationName, call.operation, true],
     [words.target, call.target, true],

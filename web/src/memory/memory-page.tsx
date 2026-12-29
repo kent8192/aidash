@@ -25,7 +25,7 @@ import { formatDateTime } from "../format";
 import { localized, useCopy, useI18n } from "../ui";
 import { useDebounced } from "../use-debounced";
 import { useWorkspace } from "../workspaces/context";
-import { orderNotes } from "./model";
+import type { ShownNote } from "./model";
 import { NoteDialog } from "./note-dialog";
 
 const text = localized<{
@@ -36,6 +36,7 @@ const text = localized<{
   add: string;
   search: string;
   none: string;
+  more: string;
   empty: string;
   emptyBody: string;
   by: Record<MemoryNote["updated_by_kind"], string>;
@@ -54,6 +55,7 @@ const text = localized<{
     add: "New note",
     search: "Search notes",
     none: "No note matches.",
+    more: "More notes match. Add a word to narrow the search.",
     empty: "No notes yet",
     emptyBody:
       "Write down what the next Task should not have to find out again.",
@@ -78,6 +80,7 @@ const text = localized<{
     add: "新しいノート",
     search: "ノートを検索",
     none: "一致するノートがありません。",
+    more: "ほかにも一致するノートがあります。語を足すと絞り込めます。",
     empty: "ノートはまだありません",
     emptyBody:
       "次のタスクで調べ直さずに済むように、分かったことを書き残せます。",
@@ -104,8 +107,8 @@ export function MemoryPage() {
     ...queries.notes(workspace.id, query),
     placeholderData: keepPreviousData,
   });
-  const [editing, setEditing] = useState<MemoryNote | "new">();
-  const [removing, setRemoving] = useState<MemoryNote>();
+  const [editing, setEditing] = useState<ShownNote | "new">();
+  const [removing, setRemoving] = useState<ShownNote>();
   const add = (
     <Button type="button" size="sm" onClick={() => setEditing("new")}>
       <Plus aria-hidden />
@@ -135,7 +138,7 @@ export function MemoryPage() {
             onChange={(event) => setTyped(event.target.value)}
           />
           <Loaded query={notes}>
-            {(found) =>
+            {({ notes: found, has_more }) =>
               found.length === 0 ? (
                 query ? (
                   <p
@@ -150,17 +153,19 @@ export function MemoryPage() {
                   </EmptyState>
                 )
               ) : (
-                <RowList>
-                  {/* A search keeps the order in which the server found them. */}
-                  {(query ? found : orderNotes(found)).map((note) => (
-                    <NoteRow
-                      key={note.id}
-                      note={note}
-                      edit={() => setEditing(note)}
-                      remove={() => setRemoving(note)}
-                    />
-                  ))}
-                </RowList>
+                <>
+                  <RowList>
+                    {found.map((note) => (
+                      <NoteRow
+                        key={note.id}
+                        note={note}
+                        edit={() => setEditing(note)}
+                        remove={() => setRemoving(note)}
+                      />
+                    ))}
+                  </RowList>
+                  {has_more && <Hint>{copy.more}</Hint>}
+                </>
               )
             }
           </Loaded>
@@ -184,12 +189,13 @@ function NoteRow({
   edit,
   remove,
 }: {
-  note: MemoryNote;
+  note: ShownNote;
   edit: () => void;
   remove: () => void;
 }) {
   const copy = useCopy(text);
   const { locale } = useI18n();
+  const { workspace } = useWorkspace();
   return (
     <article className="flex items-start gap-3 py-3">
       <div className="grid min-w-0 flex-1 gap-1.5">
@@ -205,14 +211,14 @@ function NoteRow({
               {tag}
             </Badge>
           ))}
-          <span>{copy.by[note.updated_by_kind]}</span>
+          {note.updated_by_kind && <span>{copy.by[note.updated_by_kind]}</span>}
           <time dateTime={note.updated_at}>
             {formatDateTime(note.updated_at, locale)}
           </time>
           {note.source?.kind === "task" && (
             <Link
               to="/w/$ws/tasks/$task"
-              params={{ ws: note.workspace_id, task: note.source.id }}
+              params={{ ws: workspace.id, task: note.source.id }}
               className="underline underline-offset-2"
             >
               {copy.task}
@@ -244,13 +250,7 @@ function NoteRow({
   );
 }
 
-function RemoveDialog({
-  note,
-  close,
-}: {
-  note: MemoryNote;
-  close: () => void;
-}) {
+function RemoveDialog({ note, close }: { note: ShownNote; close: () => void }) {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { workspace } = useWorkspace();

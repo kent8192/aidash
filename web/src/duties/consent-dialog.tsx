@@ -185,7 +185,7 @@ function ConsentForm({
           <option value="">{copy.choose}</option>
           {connections.map((entry) => (
             <option key={entry.id} value={entry.id}>
-              {entry.label}
+              {entry.name}
             </option>
           ))}
         </NativeSelect>

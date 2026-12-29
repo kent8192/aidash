@@ -1,14 +1,14 @@
 import { useQuery } from "@tanstack/react-query";
 import { queries } from "../api/queries";
-import type { Duty, DutyTrigger } from "../api/types";
+import type { DutyDefinition } from "../api/types";
 import { Loaded } from "../components/form";
 import { Facts, Section, type Fact } from "../components/patterns";
 import { workingConnections } from "../connections/model";
 import { formatCredits, formatGap, nameIn } from "../format";
+import { scriptLabel } from "../scripts/model";
 import { JsonView, useCopy, useI18n } from "../ui";
 import { useWorkspace } from "../workspaces/context";
 import { dutyWords } from "./copy";
-import { bringsEvents } from "./model";
 
 /** Looks up the names a Duty refers to by id. */
 function useNames() {
@@ -17,74 +17,89 @@ function useNames() {
   const scripts = useQuery(queries.scripts(workspace.id)).data;
   const connections = useQuery(queries.connections(workspace.id)).data;
   return {
-    script: (id: string) =>
-      nameIn(scripts, id, ({ name }) => name, words.unknown),
+    script: (id: string | null) =>
+      nameIn(scripts, id, scriptLabel, words.unknown),
     connection: (id: string) =>
-      nameIn(connections, id, ({ label }) => label, words.unknown),
+      nameIn(connections, id, ({ name }) => name, words.unknown),
   };
 }
 
 /** What makes a Duty act, in one phrase. */
-export function useTriggerText(): (trigger: DutyTrigger) => string {
+export function useTriggerText(): (duty: DutyDefinition) => string {
   const words = useCopy(dutyWords);
   const { locale } = useI18n();
   const names = useNames();
-  return (trigger) => {
-    switch (trigger.kind) {
-      case "cron":
-        return words.cron(trigger.expression, trigger.time_zone);
-      case "interval":
-        return words.every(formatGap(trigger.every_seconds, locale));
+  return ({ trigger, poll_script_tool_id }) => {
+    switch (trigger.trigger_kind) {
+      case "schedule": {
+        const times = trigger.trigger_config;
+        return times.kind === "cron"
+          ? words.cron(times.expression, times.time_zone)
+          : words.every(formatGap(times.every_seconds, locale));
+      }
       case "webhook":
         return words.trigger.webhook;
       case "workspace_event":
-        return words.event(trigger.event);
-      case "poll":
-        return words.poll(
-          names.script(trigger.script_id),
-          formatGap(trigger.every_seconds, locale),
-        );
+        return words.event(trigger.trigger_config.topic);
+      case "poll": {
+        const { every_seconds, cron } = trigger.trigger_config;
+        const script = names.script(poll_script_tool_id);
+        const gap = formatGap(every_seconds, locale);
+        return cron
+          ? words.pollAt(script, gap, cron.expression, cron.time_zone)
+          : words.poll(script, gap);
+      }
     }
   };
 }
 
 /** What a Duty may do on its own, for the person who answers for it. */
-export function DutyFacts({ duty }: { duty: Duty }) {
+export function DutyFacts({
+  definition,
+  also = [],
+}: {
+  definition: DutyDefinition;
+  /** What else that person has to know. */
+  also?: readonly Fact[];
+}) {
   const words = useCopy(dutyWords);
   const { locale } = useI18n();
   const names = useNames();
   const { workspace } = useWorkspace();
   const connections = useQuery(queries.connections(workspace.id));
   const triggerText = useTriggerText();
-  const { trigger, task_budget_limit_nanocredits: limit } = duty;
-  const facts: Fact[] = [[words.when, triggerText(trigger)]];
-  if (trigger.kind === "poll" && trigger.connection_id)
-    facts.push([words.reads, names.connection(trigger.connection_id)]);
-  if (bringsEvents(trigger.kind))
-    facts.push(
-      [
-        words.filter,
-        duty.filter_script_id
-          ? names.script(duty.filter_script_id)
-          : words.noFilter,
-      ],
-      [
-        words.coalesce,
-        duty.coalesce_by_key ? words.latestPerKey : words.everyEvent,
-      ],
-    );
+  const {
+    input,
+    trigger,
+    connection_id,
+    filter_script_tool_id: filter,
+    coalesce_by_key,
+    initial_participants,
+    budget_limit_nanocredits: limit,
+  } = definition;
+  const bringsEvents = trigger.trigger_kind !== "schedule";
+  const facts: Fact[] = [[words.when, triggerText(definition)]];
+  if (connection_id) facts.push([words.reads, names.connection(connection_id)]);
+  // A schedule needs neither of these, yet one that has them follows them.
+  if (bringsEvents || filter)
+    facts.push([words.filter, filter ? names.script(filter) : words.noFilter]);
+  if (bringsEvents || coalesce_by_key)
+    facts.push([
+      words.coalesce,
+      coalesce_by_key ? words.latestPerKey : words.everyEvent,
+    ]);
   facts.push(
     [
       words.connections,
       <Loaded key="connections" query={connections}>
         {(all) =>
           workingConnections(all)
-            .map(({ label }) => label)
+            .map(({ name }) => name)
             .join(", ") || words.noConnections
         }
       </Loaded>,
     ],
-    [words.participants, duty.initial_participants, true],
+    [words.participants, initial_participants, true],
     [
       words.limit,
       limit === null
@@ -94,10 +109,10 @@ export function DutyFacts({ duty }: { duty: Duty }) {
   );
   return (
     <>
-      <Facts items={facts} />
-      {Object.keys(duty.input).length > 0 && (
+      <Facts items={[...facts, ...also]} />
+      {Object.keys(input).length > 0 && (
         <Section title={words.input} level={3}>
-          <JsonView value={duty.input} />
+          <JsonView value={input} />
         </Section>
       )}
     </>

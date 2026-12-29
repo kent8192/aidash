@@ -326,7 +326,7 @@ test("the judge's question waits for the Requester, who cannot certify", async (
   shelf.judgments.push(
     judgment({
       verdict: {
-        verdict: "needs_human",
+        verdict: "needs_human_decision",
         question: "Does a preprint count as a paper?",
         reason: "The Goal does not say.",
       },

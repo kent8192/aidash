@@ -1,8 +1,12 @@
-import type { MemoryNote, NewMemoryNote } from "../api/types.ts";
+import type { FoundNote, MemoryNote, NewMemoryNote } from "../api/types.ts";
 
 export const TITLE_MAX = 200;
 export const TAG_MAX = 50;
 export const TAGS_MAX = 20;
+
+/** A note on screen; a search does not say who wrote it or where it is from. */
+export type ShownNote = FoundNote &
+  Partial<Pick<MemoryNote, "source" | "updated_by_kind">>;
 
 /**
  * Newest first. Who wrote a note does not move it: learned, edited and
@@ -23,7 +27,7 @@ export function parseTags(value: string): string[] {
     ),
   ];
 }
-export function noteDraft(note: MemoryNote | null): NewMemoryNote {
+export function noteDraft(note: FoundNote | null): NewMemoryNote {
   return {
     title: note?.title ?? "",
     body: note?.body ?? "",

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   isDestination,
+  isServiceName,
   newConnection,
   parseList,
 } from "../../src/connections/model.ts";
@@ -28,15 +29,22 @@ test("a destination is one host, never a wildcard, scheme or path", () => {
     assert.equal(isDestination(host), false, host);
 });
 
+test("a name that Scripts can call is one part of an address", () => {
+  for (const name of ["GitHub", "paper-index", "論文検索", "slack.v2"])
+    assert.equal(isServiceName(name), true, name);
+  for (const name of ["", "Paper index", "papers/v2", "papers?", "a\tb"])
+    assert.equal(isServiceName(name), false, name);
+});
+
 test("a Connection is asked for with lists, and a credential only if given", () => {
   const form = new FormData();
-  form.set("label", " GitHub ");
+  form.set("name", " GitHub ");
   form.set("provider", "github");
   form.set("destinations", "api.github.com\napi.github.com\n\n");
   form.set("operations", "issues.create, issues.comment");
   form.set("credential", "");
   const request = {
-    label: "GitHub",
+    name: "GitHub",
     provider: "github",
     destinations: ["api.github.com"],
     operations: ["issues.create", "issues.comment"],

@@ -2,9 +2,11 @@ import type { Page } from "@playwright/test";
 import {
   artifact,
   collection,
+  connection,
   minutes,
   note,
   record,
+  script,
   sharedId,
   taskId,
   uuid,
@@ -78,6 +80,39 @@ test("a search asks the Workspace's Memory", async ({ page, world }) => {
   await expect(page.getByRole("article")).toContainText("OCR trap");
   await page.getByLabel("Search notes").fill("nothing like it");
   await expect(page.getByText("No note matches.")).toBeVisible();
+});
+
+test("a search returns the best matches and says when there are more", async ({
+  page,
+  world,
+}) => {
+  const { notes } = world.shelves[sharedId];
+  for (let index = 0; index < 21; index++)
+    notes.push(
+      note({
+        id: uuid(800 + index),
+        title: `Scan ${index}`,
+        updated_by_kind: "dreaming",
+        source: { kind: "task", id: taskId, version: 1 },
+      }),
+    );
+  await page.goto(at("memory"));
+  const found = page.getByRole("article");
+  await expect(found).toHaveCount(21);
+  await expect(found.first()).toContainText("Changed by Dreaming");
+  const more = page.getByText("More notes match.");
+  await expect(more).toHaveCount(0);
+  await page.getByLabel("Search notes").fill("scan");
+  await expect(found).toHaveCount(20);
+  await expect(more).toBeVisible();
+  // A search does not say who wrote a note, and nothing makes it up.
+  await expect(found.first()).not.toContainText(/Changed by|Source Task/);
+  await page.getByRole("button", { name: "Edit: Scan 3", exact: true }).click();
+  const edit = dialog(page, "Edit note");
+  await edit.getByLabel("Tags").fill("scans");
+  await edit.getByRole("button", { name: "Save note" }).click();
+  await expect(edit).toBeHidden();
+  expect(notes[3]).toMatchObject({ tags: ["scans"], revision: 2 });
 });
 
 test("people write, change and delete notes", async ({ page, world }) => {
@@ -312,7 +347,7 @@ test("a Script runs without a model, by the version on screen", async ({
   );
   await page.getByRole("button", { name: "Run count-papers" }).click();
   const run = dialog(page, "Run count-papers");
-  await expect(run).toContainText("It can change Records.");
+  await expect(run).toContainText("Create and change Records");
   // The first example is a call that is known to work.
   await expect(run.getByLabel("Input (JSON)")).toHaveValue(/"year": 2026/);
   await run.getByLabel("Input (JSON)").fill('{ "year": ');
@@ -335,6 +370,68 @@ test("a Script runs without a model, by the version on screen", async ({
   await run.getByRole("button", { name: "Run" }).click();
   await expect.poll(() => world.requests.length).toBe(4);
   expect(world.requests[3].body).not.toEqual(invocations[0].body);
+});
+
+test("a Script declares each Connection that it calls", async ({
+  page,
+  world,
+}) => {
+  const shelf = world.shelves[sharedId];
+  shelf.connections.push(
+    connection({ id: uuid(41), name: "Paper index" }),
+    connection({ id: uuid(42), name: "old-tracker", state: "revoked" }),
+  );
+  await page.goto(at("scripts"));
+  await page.getByRole("button", { name: "New Script" }).first().click();
+  const form = dialog(page, "New Script");
+  await form.getByLabel("Name", { exact: true }).fill("new-issues");
+  await form.getByLabel("What it does").fill("Finds new issues.");
+  // Only a Connection that works, under a name that fits into an address.
+  await expect(form.getByLabel(/^Call /)).toHaveCount(2);
+  await expect(form.getByLabel(/^Call Paper index/)).toBeDisabled();
+  await form.getByLabel("Call GitHub").check();
+  const lost = form.getByLabel("When an answer is lost");
+  await lost.selectOption("Run it again: it changes nothing");
+  await form.getByLabel("Run other Scripts").check();
+  await expect(lost).toHaveValue("");
+  await form.getByLabel("Run other Scripts").uncheck();
+  await expect(lost).toHaveValue("read_only");
+  await form.getByRole("button", { name: "Create Script" }).click();
+  await expect(form).toBeHidden();
+  expect(world.requests[0].body).toMatchObject({
+    declared_effects: ["external:GitHub"],
+    replay: "read_only",
+  });
+  await expect(page.getByRole("article")).toContainText("Call GitHub");
+  await page.getByRole("button", { name: "Run new-issues" }).click();
+  await expect(dialog(page, "Run new-issues")).toContainText("Call GitHub");
+});
+
+test("a Script shows what it brings along and what it may do", async ({
+  page,
+  world,
+}) => {
+  world.shelves[sharedId].scripts.push(
+    script({
+      dependencies: [{ ecosystem: "pypi", name: "pypdf", version: "6.4.2" }],
+    }),
+    // The server leaves an empty list out.
+    script({ id: uuid(1101), version: "2", declared_effects: undefined }),
+  );
+  await page.goto(at("scripts"));
+  const [first, second] = [0, 1].map((at) => page.getByRole("article").nth(at));
+  await expect(first).toContainText("Read Records");
+  await first.getByText("Source and examples").click();
+  await expect(first).toContainText("pypdf 6.4.2 (pypi)");
+  const nothing = "Nothing. It works only with its input.";
+  await expect(second).toContainText(nothing);
+  // Each version is a program of its own, and runs as such.
+  await page.getByRole("button", { name: "Run count-papers v2" }).click();
+  const run = dialog(page, "Run count-papers v2");
+  await expect(run).toContainText(nothing);
+  await run.getByRole("button", { name: "Run" }).click();
+  await expect.poll(() => world.requests).toHaveLength(1);
+  expect(world.requests[0].body).toMatchObject({ version: "2" });
 });
 
 test("files go up in pieces and become versions of their path", async ({

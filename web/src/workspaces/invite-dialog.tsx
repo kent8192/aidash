@@ -2,7 +2,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api/client";
 import type { HistoryDisclosure } from "../api/types";
-import { CopyLink } from "../components/copy-link";
+import { CopyField } from "../components/copy-field";
 import { FormFooter, onSubmit } from "../components/form";
 import { Check, Facts, formClass, Hint, Notice } from "../components/patterns";
 import { Button } from "../components/ui/button";
@@ -29,8 +29,7 @@ export function InviteDialog({ close }: { close: () => void }) {
     const link = `${connectionOrigin()}/invitations/${encodeURIComponent(invite.data.token)}`;
     return (
       <Modal title={copy.inviteTitle} close={close}>
-        <p className="text-[13px] font-medium">{copy.inviteReady}</p>
-        <CopyLink label={copy.inviteReady} link={link} />
+        <CopyField label={copy.inviteReady} value={link} />
         <Hint>{copy.inviteOnce}</Hint>
         <Facts
           items={[

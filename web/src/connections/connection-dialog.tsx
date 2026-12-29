@@ -10,13 +10,20 @@ import { Input } from "../components/ui/input";
 import { Textarea } from "../components/ui/textarea";
 import { Field, localized, Modal, useCopy } from "../ui";
 import { useWorkspace } from "../workspaces/context";
-import { isDestination, LABEL_MAX, newConnection, parseList } from "./model";
+import {
+  isDestination,
+  NAME_MAX,
+  newConnection,
+  parseList,
+  SERVICE_NAME,
+} from "./model";
 
 const text = localized(
   {
     title: "Add a Connection",
     help: "You decide once where this Connection may go and what it may do. Every Task of this Workspace can use it within these limits.",
-    label: "Name",
+    name: "Name",
+    nameHint: "No spaces, / ? or #. Scripts call it by this name.",
     provider: "Service",
     providerHint: "Such as openrouter, github or slack.",
     destinations: "Hosts it may reach",
@@ -37,7 +44,8 @@ const text = localized(
   {
     title: "接続を追加",
     help: "この接続で通信できる宛先と、行える操作をここで決めます。このワークスペースのどのタスクも、この範囲の中で接続を使えます。",
-    label: "名前",
+    name: "名前",
+    nameHint: "空白と / ? # は使えません。スクリプトもこの名前で呼び出します。",
     provider: "サービス",
     providerHint: "openrouter、github、slack など",
     destinations: "通信を許可するホスト",
@@ -98,11 +106,13 @@ export function ConnectionDialog({ close }: { close: () => void }) {
       >
         <Hint>{copy.help}</Hint>
         <div className={pairClass}>
-          <Field label={copy.label}>
+          <Field label={copy.name} hint={copy.nameHint}>
             <Input
-              name="label"
+              name="name"
               required
-              maxLength={LABEL_MAX}
+              maxLength={NAME_MAX}
+              pattern={SERVICE_NAME}
+              title={copy.nameHint}
               autoComplete="off"
             />
           </Field>

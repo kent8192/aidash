@@ -49,7 +49,8 @@ export type Invitation = { token: string; expires_at: string };
 
 export type Connection = {
   id: string;
-  label: string;
+  /** Scripts call it by this name, which no other live Connection has. */
+  name: string;
   provider: string;
   /** The account the credential belongs to, when the provider names one. */
   account: string | null;
@@ -60,7 +61,7 @@ export type Connection = {
   created_at: string;
 };
 export type NewConnection = {
-  label: string;
+  name: string;
   provider: string;
   destinations: string[];
   operations: string[];
@@ -433,10 +434,10 @@ export type Defect = {
   correction: string;
 };
 export type Verdict =
-  | { verdict: "met"; reason: string }
-  | { verdict: "defect"; defects: Defect[] }
+  | { verdict: "accepted"; reason: string }
+  | { verdict: "defect_reported"; defects: Defect[] }
   /** Only a person can settle what the judge asks here. */
-  | { verdict: "needs_human"; question: string; reason: string };
+  | { verdict: "needs_human_decision"; question: string; reason: string };
 /** One started judgment. It counts whatever becomes of its verdict. */
 export type Judgment = {
   id: string;
@@ -502,7 +503,7 @@ type ApprovalBase = {
   call: ExactCall;
   /** What `call.arguments_sha256` is the digest of. */
   arguments: Json;
-  connection_label: string;
+  connection_name: string;
   created_at: string;
 };
 export type ConsentApproval = ApprovalBase & {
@@ -541,13 +542,23 @@ export type ApprovalResponse =
 
 // Memory -------------------------------------------------------------------
 
-export type MemoryNote = {
+/** A note as a search finds it. Who wrote it is left out: it adds no weight. */
+export type FoundNote = {
   id: string;
-  workspace_id: string;
   title: string;
   body: string;
   tags: string[];
   revision: number;
+  updated_at: string;
+};
+export type FoundNotes = {
+  /** Best match first. */
+  notes: FoundNote[];
+  /** Whether more notes matched than these. */
+  has_more: boolean;
+};
+export type MemoryNote = FoundNote & {
+  workspace_id: string;
   /** The item the note is withdrawn with; a note a person wrote has none. */
   source: {
     kind: "task" | "message" | "artifact" | "workspace_file";
@@ -555,7 +566,6 @@ export type MemoryNote = {
     version: number;
   } | null;
   updated_by_kind: "person" | "agent" | "dreaming";
-  updated_at: string;
 };
 export type NewMemoryNote = Pick<MemoryNote, "title" | "body" | "tags">;
 export type MemoryNotePatch = NewMemoryNote & { expected_revision: number };
@@ -623,14 +633,17 @@ export type ScriptExample = { name: string; input: Json } & (
   | { expected_error: string }
 );
 export type Script = {
+  /** Names this one version, which is what a Duty runs. */
   id: string;
   version: string;
   name: string;
   description: string;
   language: ScriptLanguage;
   source: string;
-  /** What it may do in the Workspace. Any other call is refused. */
-  declared_effects: string[];
+  /** Pinned packages that it brings along. */
+  dependencies?: { ecosystem: string; name: string; version: string }[];
+  /** What it may do in the Workspace, left out for nothing. */
+  declared_effects?: string[];
   replay: ScriptReplay;
   input_schema: JsonObject;
   output_schema: JsonObject;
@@ -646,27 +659,52 @@ export type ScriptInvocation = {
 
 // Duties -------------------------------------------------------------------
 
+type ClockTimes = { expression: string; time_zone: string };
 export type DutyTrigger =
-  | { kind: "cron"; expression: string; time_zone: string }
-  | { kind: "interval"; every_seconds: number }
-  | { kind: "webhook" }
-  | { kind: "workspace_event"; event: string }
   | {
-      kind: "poll";
-      script_id: string;
-      /** What the Script reads outside the Workspace, if anything. */
-      connection_id: string | null;
-      every_seconds: number;
+      trigger_kind: "schedule";
+      trigger_config:
+        | ({ kind: "cron" } & ClockTimes)
+        | { kind: "interval"; every_seconds: number };
+    }
+  | { trigger_kind: "webhook"; trigger_config: Record<string, never> }
+  | { trigger_kind: "workspace_event"; trigger_config: { topic: string } }
+  | {
+      trigger_kind: "poll";
+      /** With `cron`, `every_seconds` is the shortest gap between two polls. */
+      trigger_config: { every_seconds: number; cron?: ClockTimes };
     };
-export type AdvanceConsent = {
-  id: string;
+/** All that a Duty does. Its Requester enables exactly what they read here. */
+export type DutyDefinition = {
+  title: string;
+  goal: string;
+  /** What every Task it starts is given besides the event. */
+  input: JsonObject;
+  trigger: DutyTrigger;
+  /** What a poll reads. */
+  connection_id: string | null;
+  /** Looks for events. A poll needs one, and nothing else runs it. */
+  poll_script_tool_id: string | null;
+  /** Decides without a model which events start a Task; `null` lets all do. */
+  filter_script_tool_id: string | null;
+  /** Keeps only the newest pending value per key; the history stays whole. */
+  coalesce_by_key: boolean;
+  initial_participants: number;
+  /** For each Task it starts. */
+  budget_limit_nanocredits: number | null;
+};
+export type NewAdvanceConsent = {
   connection_id: string;
   destination: string;
   operation: string;
   target: string;
   expires_at: string;
 };
-export type NewAdvanceConsent = Omit<AdvanceConsent, "id">;
+export type AdvanceConsent = NewAdvanceConsent & {
+  id: string;
+  /** Set when the Owner took it back before its end. */
+  revoked_at: string | null;
+};
 export type DutyEvent = {
   id: string;
   external_event_key: string;
@@ -688,41 +726,29 @@ export type DutyEvent = {
 };
 export type Duty = {
   id: string;
-  title: string;
-  goal: string;
-  /** What every Task it starts is given besides the event. */
-  input: JsonObject;
-  trigger: DutyTrigger;
-  /** Decides without a model which events start a Task; `null` lets all do. */
-  filter_script_id: string | null;
-  initial_participants: number;
-  task_budget_limit_nanocredits: number | null;
-  /** Keeps only the newest pending value per key; the history stays whole. */
-  coalesce_by_key: boolean;
+  workspace_id: string;
   /** `null` once that person left, until someone takes the Duty over. */
   requester_identity_id: string | null;
+  definition: DutyDefinition;
   status: "draft" | "enabled" | "stopped";
-  /** Set while it is stopped. */
-  stop_reason: "owner" | "requester" | "requester_left" | "budget" | null;
+  /** Set while it is stopped: a word of `StopReason`, or another text. */
+  stop_reason: string | null;
   drafted_by_run_id: string | null;
   next_due_at: string | null;
+  enabled_at: string | null;
+  stopped_at: string | null;
   /** Where a webhook trigger receives its events. */
   webhook_url: string | null;
   advance_consents: AdvanceConsent[];
   recent_events: DutyEvent[];
   created_at: string;
+  updated_at: string;
 };
-export type NewDuty = Pick<
-  Duty,
-  | "title"
-  | "goal"
-  | "input"
-  | "trigger"
-  | "filter_script_id"
-  | "initial_participants"
-  | "task_budget_limit_nanocredits"
-  | "coalesce_by_key"
->;
+export type StopReason = "stopped" | "requester_left" | "awaiting_review";
+export type EnabledDuty = Duty & {
+  /** Signs the webhook's requests. No other response returns it. */
+  webhook_secret?: string | null;
+};
 
 // Usage --------------------------------------------------------------------
 
@@ -734,11 +760,13 @@ export type UsageAttempt = {
   purpose: "work" | "judgment" | "dreaming";
   /** The most the call can cost. */
   reserved_nanocredits: number;
-  state: /** Taken from the Budget until the outcome of the call is known. */
-  | "open"
-    | "settled"
+  state: /** The call may have left, so its reservation stays taken. */
+  | "dispatched"
+    /** Its answer was lost. The reservation stays until evidence settles it. */
+    | "unknown"
+    | "completed"
     /** The call is known not to have left. */
-    | "released";
+    | "rejected";
   actual_nanocredits: number | null;
   created_at: string;
   settled_at: string | null;

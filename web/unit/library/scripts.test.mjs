@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { idempotentSender } from "../../src/api/errors.ts";
 import { parseJson } from "../../src/json.ts";
 import {
+  calledService,
   examplesOf,
   fitsSource,
   replaysFor,
@@ -33,13 +34,19 @@ test("a Script's input is one JSON value of any kind", () => {
   assert.equal(parseJson(""), undefined);
 });
 
-test("a Script that writes cannot claim to change nothing", () => {
+test("a Script that can change something cannot claim to change nothing", () => {
   assert.deepEqual(replaysFor([]), ["read_only", "idempotent", "unsafe"]);
-  assert.equal(replaysFor(["records:read", "aidash:tasks"])[0], "read_only");
-  assert.deepEqual(replaysFor(["records:read", "records:write"]), [
-    "idempotent",
-    "unsafe",
-  ]);
+  const reads = ["records:read", "aidash:tasks", "external:GitHub"];
+  assert.equal(replaysFor(reads)[0], "read_only");
+  // Another Script may write under its own name.
+  for (const effect of ["records:write", "scripts:invoke"])
+    assert.deepEqual(replaysFor([...reads, effect]), ["idempotent", "unsafe"]);
+});
+
+test("an effect names the Connection that it calls", () => {
+  assert.equal(calledService("external:GitHub"), "GitHub");
+  for (const effect of ["records:read", "aidash:files", "scripts:invoke"])
+    assert.equal(calledService(effect), null);
 });
 
 test("an example ends in one JSON value or one message", () => {

@@ -5,8 +5,8 @@ import { useState } from "react";
 import { api } from "../api/client";
 import { messageOf } from "../api/errors";
 import { queries } from "../api/queries";
-import type { AdvanceConsent, Duty, DutyEvent } from "../api/types";
-import { CopyLink } from "../components/copy-link";
+import type { AdvanceConsent, Duty, DutyEvent, StopReason } from "../api/types";
+import { CopyField } from "../components/copy-field";
 import { ConfirmDialog, Loaded } from "../components/form";
 import {
   Alert,
@@ -53,7 +53,6 @@ const text = localized(
       "You become its Requester, so the Tasks it starts run in your name. It stays stopped until you check it and enable it.",
     takeOverAction: "Take over",
     details: "What it does",
-    webhook: "Webhook address",
     consents: (count: number) => `Consents in advance (${count})`,
     consentsHelp:
       "Only the Owner gives them. Each covers one operation on one target until its end.",
@@ -82,13 +81,12 @@ const text = localized(
       "あなたが依頼者になり、始まるタスクはあなたの依頼として動きます。内容を確かめて有効にするまでは、停止したままです。",
     takeOverAction: "引き継ぐ",
     details: "内容",
-    webhook: "Webhook の URL",
     consents: (count) => `事前の同意（${count}）`,
     consentsHelp:
       "オーナーだけが設定できます。1 件につき、1 つの対象への 1 つの操作を期限まで許可します。",
     addConsent: "事前に同意する…",
     ends: (when) => `期限 ${when}`,
-    lapsed: "期限切れ",
+    lapsed: "終了",
     events: (count) => `最近のイベント（${count}）`,
     task: "タスクを開く",
   },
@@ -178,13 +176,13 @@ function DutyRow({
       <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
         <div className="grid min-w-0 flex-1 basis-64 gap-1">
           <h2 className="flex flex-wrap items-center gap-2 text-[13px] font-semibold [overflow-wrap:anywhere]">
-            {duty.title}
+            {duty.definition.title}
             <StateBadge tone={dutyTone[duty.status]}>
               {words.status[duty.status]}
             </StateBadge>
           </h2>
           <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
-            {triggerText(duty.trigger)}
+            {triggerText(duty.definition)}
             {next && (
               <>
                 {" · "}
@@ -234,15 +232,15 @@ function DutyRow({
         <Notice
           tone={duty.stop_reason === "requester_left" ? "warning" : "info"}
         >
-          {words.stopReason[duty.stop_reason]}
+          {words.stopReason[duty.stop_reason as StopReason] ?? duty.stop_reason}
         </Notice>
       )}
       {stop.isError && <Alert>{messageOf(stop.error)}</Alert>}
       <Disclosure summary={copy.details}>
-        <Pre>{duty.goal}</Pre>
-        <DutyFacts duty={duty} />
+        <Pre>{duty.definition.goal}</Pre>
+        <DutyFacts definition={duty.definition} />
         {duty.webhook_url && (
-          <CopyLink label={copy.webhook} link={duty.webhook_url} />
+          <CopyField label={words.webhookUrl} value={duty.webhook_url} />
         )}
       </Disclosure>
       {(may.consentInAdvance || duty.advance_consents.length > 0) && (
@@ -300,7 +298,7 @@ function ConsentRow({
         {nameIn(
           connections,
           consent.connection_id,
-          ({ label }) => label,
+          ({ name }) => name,
           words.unknown,
         )}{" "}
         <span className="font-mono text-muted-foreground">
@@ -366,7 +364,7 @@ function TakeOverDialog({ duty, close }: { duty: Duty; close: () => void }) {
   });
   return (
     <ConfirmDialog
-      title={copy.takeOverTitle(duty.title)}
+      title={copy.takeOverTitle(duty.definition.title)}
       label={copy.takeOverAction}
       destructive={false}
       pending={takeOver.isPending}

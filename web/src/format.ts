@@ -104,7 +104,7 @@ export function shortId(id: string): string {
  */
 export function nameIn<T extends { id: string }>(
   list: readonly T[] | undefined,
-  id: string,
+  id: string | null,
   nameOf: (entry: T) => string,
   gone: string,
 ): string {

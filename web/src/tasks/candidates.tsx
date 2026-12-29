@@ -239,7 +239,7 @@ function JudgmentRecord({ judgment }: { judgment: Judgment }) {
         <StateBadge tone={judgmentTone[judgment.state]}>
           {words.judgment[judgment.state]}
         </StateBadge>
-        {verdict?.verdict === "defect" && (
+        {verdict?.verdict === "defect_reported" && (
           <span className="text-destructive">
             {copy.defects(verdict.defects.length)}
           </span>
@@ -249,15 +249,17 @@ function JudgmentRecord({ judgment }: { judgment: Judgment }) {
           {copy.calls(judgment.dispatches)}
         </span>
       </div>
-      {verdict?.verdict === "met" && <MarkdownText source={verdict.reason} />}
-      {verdict?.verdict === "defect" && (
+      {verdict?.verdict === "accepted" && (
+        <MarkdownText source={verdict.reason} />
+      )}
+      {verdict?.verdict === "defect_reported" && (
         <ol className="grid gap-3">
           {verdict.defects.map((defect, index) => (
             <DefectReport key={index} defect={defect} />
           ))}
         </ol>
       )}
-      {verdict?.verdict === "needs_human" && (
+      {verdict?.verdict === "needs_human_decision" && (
         <div className="grid gap-1 border-l-2 border-warning/60 pl-3">
           <p className="text-xs font-medium text-warning">{copy.question}</p>
           <MarkdownText source={verdict.question} />

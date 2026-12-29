@@ -2,10 +2,10 @@ import type {
   AdvanceConsent,
   Connection,
   Duty,
+  DutyDefinition,
   DutyTrigger,
   JsonObject,
   NewAdvanceConsent,
-  NewDuty,
   Workspace,
 } from "../api/types.ts";
 import { parseCredits } from "../format.ts";
@@ -13,43 +13,56 @@ import type { StatusTone } from "../ui.tsx";
 
 export const TITLE_MAX = 200;
 export const GOAL_MAX = 16_000;
+export const TOPIC_MAX = 256;
 export const MAX_GAP_SECONDS = 366 * 86_400;
 export const MIN_POLL_SECONDS = 60;
 
-export type TriggerKind = DutyTrigger["kind"];
+/** What a person picks from: both kinds of schedule stand on their own. */
+export type TriggerChoice =
+  | "cron"
+  | "interval"
+  | Exclude<DutyTrigger["trigger_kind"], "schedule">;
 /** Whether a trigger brings events, which a filter can tell apart. */
-export function bringsEvents(kind: TriggerKind): boolean {
-  return kind !== "cron" && kind !== "interval";
+export function bringsEvents(choice: TriggerChoice): boolean {
+  return choice !== "cron" && choice !== "interval";
 }
 /** The Duty a form describes; a trigger reads only the fields it needs. */
-export function newDuty(form: FormData, input: JsonObject): NewDuty {
+export function newDuty(form: FormData, input: JsonObject): DutyDefinition {
   const value = (name: string) => String(form.get(name) ?? "").trim();
+  const choice = value("trigger") as TriggerChoice;
   const every_seconds = Number(value("every")) * Number(value("unit"));
-  const triggers: Record<TriggerKind, DutyTrigger> = {
+  const triggers: Record<TriggerChoice, DutyTrigger> = {
     cron: {
-      kind: "cron",
-      expression: value("expression"),
-      time_zone: value("time_zone"),
+      trigger_kind: "schedule",
+      trigger_config: {
+        kind: "cron",
+        expression: value("expression"),
+        time_zone: value("time_zone"),
+      },
     },
-    interval: { kind: "interval", every_seconds },
-    webhook: { kind: "webhook" },
-    workspace_event: { kind: "workspace_event", event: value("event") },
-    poll: {
-      kind: "poll",
-      script_id: value("poll_script"),
-      connection_id: value("poll_connection") || null,
-      every_seconds,
+    interval: {
+      trigger_kind: "schedule",
+      trigger_config: { kind: "interval", every_seconds },
     },
+    webhook: { trigger_kind: "webhook", trigger_config: {} },
+    workspace_event: {
+      trigger_kind: "workspace_event",
+      trigger_config: { topic: value("topic") },
+    },
+    poll: { trigger_kind: "poll", trigger_config: { every_seconds } },
   };
+  const polls = choice === "poll";
   return {
     title: value("title"),
     goal: value("goal"),
     input,
-    trigger: triggers[value("trigger") as TriggerKind],
-    filter_script_id: value("filter_script") || null,
-    initial_participants: Number(value("participants")),
-    task_budget_limit_nanocredits: parseCredits(value("limit")),
+    trigger: triggers[choice],
+    connection_id: polls ? value("poll_connection") : null,
+    poll_script_tool_id: polls ? value("poll_script") : null,
+    filter_script_tool_id: value("filter_script") || null,
     coalesce_by_key: form.has("coalesce_by_key"),
+    initial_participants: Number(value("participants")),
+    budget_limit_nanocredits: parseCredits(value("limit")),
   };
 }
 
@@ -85,8 +98,9 @@ export function dutyActions(
   };
 }
 
+/** Whether a consent no longer covers anything: its end came, or the Owner's. */
 export function isLapsed(consent: AdvanceConsent, now: number): boolean {
-  return Date.parse(consent.expires_at) <= now;
+  return consent.revoked_at !== null || Date.parse(consent.expires_at) <= now;
 }
 export const ADVANCE_CONSENT_MAX_MS = 365 * 86_400_000;
 export type AdvanceConsentField = keyof NewAdvanceConsent;

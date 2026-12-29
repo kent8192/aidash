@@ -428,6 +428,19 @@ const openDuty = (call: Call) => {
   );
   return { ...open, duty };
 };
+const halt = (
+  { world }: Call,
+  duty: Api.Duty,
+  stop_reason: Api.StopReason,
+): Api.Duty => {
+  const at = stamp(world);
+  return Object.assign(duty, {
+    status: "stopped",
+    stop_reason,
+    stopped_at: at,
+    updated_at: at,
+  });
+};
 const openPlugin = (call: Call) => {
   const { shelf } = here(call);
   return found(shelf.plugins.find(({ id }) => id === call.params.plugin));
@@ -523,15 +536,12 @@ const routes: Record<string, (call: Call) => unknown> = {
     shelf.members = shelf.members.filter(
       (member) => member.identity_id !== gone,
     );
-    for (const duty of shelf.duties) {
-      if (duty.requester_identity_id !== gone) continue;
-      duty.requester_identity_id = null;
-      if (duty.status === "enabled")
-        Object.assign(duty, {
-          status: "stopped",
-          stop_reason: "requester_left",
-        });
-    }
+    // Even a draft of theirs waits for someone to take it over.
+    for (const duty of shelf.duties)
+      if (duty.requester_identity_id === gone) {
+        duty.requester_identity_id = null;
+        halt(call, duty, "requester_left");
+      }
   },
 
   [`GET ${ws}/connections`]: list("connections"),
@@ -876,11 +886,22 @@ const routes: Record<string, (call: Call) => unknown> = {
 
   [`GET ${ws}/memory/search`]: (call) => {
     const query = (call.query.get("q") ?? "").toLowerCase();
-    return here(call).shelf.notes.filter((note) =>
+    const matched = here(call).shelf.notes.filter((note) =>
       JSON.stringify([note.title, note.body, note.tags])
         .toLowerCase()
         .includes(query),
     );
+    return {
+      notes: matched.slice(0, 20).map((note) => ({
+        id: note.id,
+        title: note.title,
+        body: note.body,
+        tags: note.tags,
+        revision: note.revision,
+        updated_at: note.updated_at,
+      })),
+      has_more: matched.length > 20,
+    } satisfies Api.FoundNotes;
   },
   [`GET ${ws}/memory/notes`]: list("notes"),
   [`POST ${ws}/memory/notes`]: (call) => {
@@ -968,8 +989,20 @@ const routes: Record<string, (call: Call) => unknown> = {
   [`POST ${ws}/scripts`]: (call) => {
     const { shelf } = here(call);
     const asked = call.body as Api.NewScript;
-    const writes = asked.declared_effects.includes("records:write");
-    if (asked.examples.length === 0 || (writes && asked.replay === "read_only"))
+    const effects = asked.declared_effects ?? [];
+    const changes = effects.some((effect) =>
+      ["records:write", "scripts:invoke"].includes(effect),
+    );
+    const known = effects.every((effect) =>
+      /^(records:(read|write)|aidash:(tasks|files|members|agents|duties|usage)|scripts:invoke|external:\S+)$/.test(
+        effect,
+      ),
+    );
+    if (
+      asked.examples.length === 0 ||
+      !known ||
+      (changes && asked.replay === "read_only")
+    )
       refuse(422, "INVALID_SCRIPT");
     const made = data.script({
       ...asked,
@@ -992,16 +1025,24 @@ const routes: Record<string, (call: Call) => unknown> = {
   [`POST ${ws}/duties`]: (call) => {
     const { shelf } = here(call);
     const id = newId(call.world);
-    const asked = call.body as Api.NewDuty;
+    const definition = call.body as Api.DutyDefinition;
+    const kind = definition.trigger.trigger_kind;
+    const polls = kind === "poll";
+    if (
+      polls !== (definition.poll_script_tool_id !== null) ||
+      (polls && definition.connection_id === null)
+    )
+      refuse(422, "INVALID_DUTY");
+    const at = stamp(call.world);
     const made = data.duty({
-      ...asked,
       id,
+      workspace_id: call.params.ws,
       requester_identity_id: call.me,
+      definition,
       webhook_url:
-        asked.trigger.kind === "webhook"
-          ? `https://aidash.example.test/hooks/${id}`
-          : null,
-      created_at: stamp(call.world),
+        kind === "webhook" ? `https://aidash.example.test/hooks/${id}` : null,
+      created_at: at,
+      updated_at: at,
     });
     shelf.duties.push(made);
     return made;
@@ -1009,30 +1050,41 @@ const routes: Record<string, (call: Call) => unknown> = {
   [`POST ${duty}/enable`]: (call) => {
     const { duty } = openDuty(call);
     if (duty.requester_identity_id !== call.me) refuse(403, "REQUESTER_ONLY");
-    return Object.assign(duty, { status: "enabled", stop_reason: null });
+    if (!same(duty.definition, call.body)) refuse(409, "DUTY_REVIEW_CHANGED");
+    const at = stamp(call.world);
+    Object.assign(duty, {
+      status: "enabled",
+      stop_reason: null,
+      stopped_at: null,
+      enabled_at: at,
+      updated_at: at,
+    });
+    const webhook_secret = duty.webhook_url && `secret-${++call.world.ids}`;
+    return { ...duty, webhook_secret } satisfies Api.EnabledDuty;
   },
   [`POST ${duty}/stop`]: (call) => {
     const { workspace, duty } = openDuty(call);
-    const owner = workspace.owner_identity_id === call.me;
-    if (!owner && duty.requester_identity_id !== call.me)
+    if (
+      ![duty.requester_identity_id, workspace.owner_identity_id].includes(
+        call.me,
+      )
+    )
       refuse(403, "REQUESTER_OR_OWNER_ONLY");
-    return Object.assign(duty, {
-      status: "stopped",
-      stop_reason: owner ? "owner" : "requester",
-    });
+    return halt(call, duty, "stopped");
   },
   [`POST ${duty}/takeover`]: (call) => {
     const { duty } = openDuty(call);
     if (duty.requester_identity_id !== null) refuse(409, "REQUESTER_PRESENT");
-    return Object.assign(duty, { requester_identity_id: call.me });
+    duty.requester_identity_id = call.me;
+    return halt(call, duty, "awaiting_review");
   },
   [`POST ${duty}/advance-consents`]: (call) => {
     asOwner(call);
     const { duty } = openDuty(call);
-    const made = {
-      id: newId(call.world),
+    const made = data.advanceConsent({
       ...(call.body as Api.NewAdvanceConsent),
-    };
+      id: newId(call.world),
+    });
     duty.advance_consents.push(made);
     return made;
   },

@@ -75,7 +75,7 @@ test("the judge's open question comes from its last adopted verdict", () => {
   const asked = judgment({
     number: 2,
     verdict: {
-      verdict: "needs_human",
+      verdict: "needs_human_decision",
       question: "Which year counts?",
       reason: "The Goal names none.",
     },
@@ -84,7 +84,7 @@ test("the judge's open question comes from its last adopted verdict", () => {
     id: uuid(401),
     number: 3,
     state: "discarded",
-    verdict: { verdict: "needs_human", question: "Old?", reason: "" },
+    verdict: { verdict: "needs_human_decision", question: "Old?", reason: "" },
   });
   const other = judgment({ id: uuid(402), candidate_id: uuid(399) });
   assert.deepEqual(judgmentsOf(held, [asked, other, discarded]), [

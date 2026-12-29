@@ -110,7 +110,7 @@ const calls = [
   ["connections.list", ["w"], "GET /api/workspaces/w/connections"],
   [
     "connections.create",
-    ["w", { label: "GitHub" }],
+    ["w", { name: "GitHub" }],
     "POST /api/workspaces/w/connections",
   ],
   ["connections.remove", ["w", "c"], "DELETE /api/workspaces/w/connections/c"],
@@ -244,7 +244,11 @@ const calls = [
   ],
   ["duties.list", ["w"], "GET /api/workspaces/w/duties"],
   ["duties.create", ["w", { title: "D" }], "POST /api/workspaces/w/duties"],
-  ["duties.enable", ["w", "d"], "POST /api/workspaces/w/duties/d/enable"],
+  [
+    "duties.enable",
+    ["w", "d", { title: "D" }],
+    "POST /api/workspaces/w/duties/d/enable",
+  ],
   ["duties.stop", ["w", "d"], "POST /api/workspaces/w/duties/d/stop"],
   ["duties.takeOver", ["w", "d"], "POST /api/workspaces/w/duties/d/takeover"],
   [

@@ -173,7 +173,7 @@ export function busyTask(world: World) {
     data.judgment({
       candidate_id: uuid(300),
       verdict: {
-        verdict: "defect",
+        verdict: "defect_reported",
         defects: [
           {
             unmet_condition: "Compare all three papers.",
@@ -211,7 +211,7 @@ export function busyTask(world: World) {
       attempt_id: uuid(1301),
       run_id: judgeRun,
       purpose: "judgment",
-      state: "open",
+      state: "dispatched",
       actual_nanocredits: null,
       created_at: minutes(-4),
       settled_at: null,

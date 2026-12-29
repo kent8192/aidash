@@ -18,8 +18,8 @@ import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { JsonView, localized, useCopy } from "../ui";
 import { useWorkspace } from "../workspaces/context";
-import { scriptWords } from "./copy";
-import { languageNames, type ScriptEffect } from "./model";
+import { effectsText, scriptWords } from "./copy";
+import { languageNames, scriptLabel } from "./model";
 import { RunDialog } from "./run-dialog";
 import { ScriptDialog } from "./script-dialog";
 
@@ -32,8 +32,9 @@ const text = localized(
     empty: "No Scripts yet",
     emptyBody: "Write one for a step that should never depend on a model.",
     run: "Run",
-    runNamed: (name: string) => `Run ${name}`,
+    runNamed: (script: string) => `Run ${script}`,
     details: "Source and examples",
+    packages: "Packages",
   },
   {
     title: "スクリプト",
@@ -43,8 +44,9 @@ const text = localized(
     empty: "スクリプトはまだありません",
     emptyBody: "モデルに任せたくない手順を、プログラムとして書いておけます。",
     run: "実行",
-    runNamed: (name) => `${name} を実行`,
+    runNamed: (script) => `${script} を実行`,
     details: "ソースと動作例",
+    packages: "パッケージ",
   },
 );
 
@@ -79,7 +81,7 @@ export function ScriptsPage() {
               <RowList>
                 {all.map((script) => (
                   <ScriptRow
-                    key={`${script.id} ${script.version}`}
+                    key={script.id}
                     script={script}
                     run={() => setOpened(script)}
                   />
@@ -100,17 +102,14 @@ export function ScriptsPage() {
 function ScriptRow({ script, run }: { script: Script; run: () => void }) {
   const copy = useCopy(text);
   const words = useCopy(scriptWords);
-  const { declared_effects, replay } = script;
-  const mayDo =
-    declared_effects
-      .map((effect) => words.effects[effect as ScriptEffect] ?? effect)
-      .join(" · ") || words.nothing;
+  const packages = script.dependencies?.map(
+    ({ ecosystem, name, version }) => `${name} ${version} (${ecosystem})`,
+  );
   return (
     <article className="flex items-start gap-3 py-3">
       <div className="grid min-w-0 flex-1 gap-1">
         <h2 className="flex flex-wrap items-center gap-2 font-mono text-xs font-medium">
-          {script.name}
-          <span className="font-normal text-faint">{script.version}</span>
+          {scriptLabel(script)}
           <Badge tone="neutral">{languageNames[script.language]}</Badge>
         </h2>
         <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
@@ -118,11 +117,14 @@ function ScriptRow({ script, run }: { script: Script; run: () => void }) {
         </p>
         <Facts
           items={[
-            [words.mayDo, mayDo],
-            [words.lost, words.replay[replay]],
+            [words.mayDo, effectsText(words, script.declared_effects)],
+            [words.lost, words.replay[script.replay]],
           ]}
         />
         <Disclosure summary={copy.details}>
+          {packages && (
+            <Facts items={[[copy.packages, packages.join(", "), true]]} />
+          )}
           <Pre>{script.source}</Pre>
           <JsonView value={script.examples} />
         </Disclosure>
@@ -131,7 +133,7 @@ function ScriptRow({ script, run }: { script: Script; run: () => void }) {
         type="button"
         variant="outline"
         size="sm"
-        aria-label={copy.runNamed(script.name)}
+        aria-label={copy.runNamed(scriptLabel(script))}
         onClick={run}
       >
         <Play aria-hidden />

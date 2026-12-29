@@ -95,7 +95,7 @@ export function openQuestion(
   for (const candidate of candidates) {
     if (candidate.status !== "needs_human_decision") continue;
     for (const { state, verdict } of judgmentsOf(candidate, judgments))
-      if (state === "adopted" && verdict?.verdict === "needs_human")
+      if (state === "adopted" && verdict?.verdict === "needs_human_decision")
         return { question: verdict.question, reason: verdict.reason };
   }
   return null;

@@ -34,9 +34,9 @@ const common = {
   time_zone: "Asia/Tokyo",
   every: "2",
   unit: "3600",
-  event: "task.completed",
+  topic: "task.completed",
   poll_script: uuid(1100),
-  poll_connection: "",
+  poll_connection: uuid(41),
   participants: "2",
   limit: "1.5",
 };
@@ -44,32 +44,41 @@ const common = {
 test("a trigger takes only the fields it needs", () => {
   const triggers = {
     cron: {
-      kind: "cron",
-      expression: "0 9 * * 1",
-      time_zone: "Asia/Tokyo",
+      trigger_kind: "schedule",
+      trigger_config: {
+        kind: "cron",
+        expression: "0 9 * * 1",
+        time_zone: "Asia/Tokyo",
+      },
     },
-    interval: { kind: "interval", every_seconds: 7200 },
-    webhook: { kind: "webhook" },
-    workspace_event: { kind: "workspace_event", event: "task.completed" },
-    poll: {
-      kind: "poll",
-      script_id: uuid(1100),
-      connection_id: null,
-      every_seconds: 7200,
+    interval: {
+      trigger_kind: "schedule",
+      trigger_config: { kind: "interval", every_seconds: 7200 },
     },
+    webhook: { trigger_kind: "webhook", trigger_config: {} },
+    workspace_event: {
+      trigger_kind: "workspace_event",
+      trigger_config: { topic: "task.completed" },
+    },
+    poll: { trigger_kind: "poll", trigger_config: { every_seconds: 7200 } },
   };
   const input = { year: 2026 };
-  for (const [kind, trigger] of Object.entries(triggers))
-    assert.deepEqual(newDuty(form({ ...common, trigger: kind }), input), {
+  for (const [choice, trigger] of Object.entries(triggers)) {
+    // Only a poll runs a Script to look for events, and it reads a Connection.
+    const polls = choice === "poll";
+    assert.deepEqual(newDuty(form({ ...common, trigger: choice }), input), {
       title: "Weekly list",
       goal: "List the new papers.",
       input,
       trigger,
-      filter_script_id: null,
-      initial_participants: 2,
-      task_budget_limit_nanocredits: 1_500_000_000,
+      connection_id: polls ? uuid(41) : null,
+      poll_script_tool_id: polls ? uuid(1100) : null,
+      filter_script_tool_id: null,
       coalesce_by_key: false,
+      initial_participants: 2,
+      budget_limit_nanocredits: 1_500_000_000,
     });
+  }
   assert.deepEqual(Object.keys(triggers).filter(bringsEvents), [
     "webhook",
     "workspace_event",
@@ -77,22 +86,20 @@ test("a trigger takes only the fields it needs", () => {
   ]);
 });
 
-test("a filter, a polled Connection and coalescing are set only when chosen", () => {
+test("a filter, a limit and coalescing are set only when chosen", () => {
   const chosen = newDuty(
     form({
       ...common,
-      trigger: "poll",
+      trigger: "webhook",
       filter_script: uuid(1101),
-      poll_connection: uuid(41),
       coalesce_by_key: "on",
       limit: "",
     }),
     {},
   );
-  assert.equal(chosen.filter_script_id, uuid(1101));
-  assert.equal(chosen.trigger.connection_id, uuid(41));
+  assert.equal(chosen.filter_script_tool_id, uuid(1101));
   assert.equal(chosen.coalesce_by_key, true);
-  assert.equal(chosen.task_budget_limit_nanocredits, null);
+  assert.equal(chosen.budget_limit_nanocredits, null);
 });
 
 test("the Requester enables a Duty and the Owner can stop it", () => {
@@ -114,19 +121,20 @@ test("the Requester enables a Duty and the Owner can stop it", () => {
 });
 
 test("after its Requester left, a Duty waits for someone to take it over", () => {
-  // Whether it ran or was only a draft when that person left.
-  for (const status of ["stopped", "draft"]) {
-    const left = duty({ requester_identity_id: null, status });
-    for (const identity of [owner, member]) {
-      const actions = dutyActions(left, workspace(), identity);
-      assert.equal(actions.takeOver, true);
-      assert.equal(actions.enable, false);
-    }
-    const mine = { ...left, requester_identity_id: owner };
-    const actions = dutyActions(mine, workspace(), owner);
-    assert.equal(actions.takeOver, false);
-    assert.equal(actions.enable, true);
+  const left = duty({
+    requester_identity_id: null,
+    status: "stopped",
+    stop_reason: "requester_left",
+  });
+  for (const identity of [owner, member]) {
+    const actions = dutyActions(left, workspace(), identity);
+    assert.equal(actions.takeOver, true);
+    assert.equal(actions.enable, false);
   }
+  const mine = { ...left, requester_identity_id: owner };
+  const actions = dutyActions(mine, workspace(), owner);
+  assert.equal(actions.takeOver, false);
+  assert.equal(actions.enable, true);
 });
 
 test("only the Owner consents in advance, and only within bounds", () => {
@@ -159,10 +167,11 @@ test("only the Owner consents in advance, and only within bounds", () => {
   ]);
 });
 
-test("an advance consent lapses at the instant it names", () => {
+test("an advance consent ends at the instant it names, or when taken back", () => {
   const consent = advanceConsent({ expires_at: minutes(10) });
   assert.equal(isLapsed(consent, NOW + 10 * 60_000 - 1), false);
   assert.equal(isLapsed(consent, NOW + 10 * 60_000), true);
+  assert.equal(isLapsed({ ...consent, revoked_at: minutes(-1) }, NOW), true);
 });
 
 test("a time goes into its field in the person's own zone", () => {

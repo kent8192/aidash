@@ -173,7 +173,9 @@ test("the Owner and the invited person both confirm what opens up", async ({
     )
     .check();
   await create.click();
-  const link = invite.getByLabel("Send this link to the person you invited");
+  const link = invite.getByRole("textbox", {
+    name: "Send this link to the person you invited",
+  });
   await expect(link).toHaveValue(/\/invitations\/invitation-\d+$/);
   const address = await link.inputValue();
   expect(world.requests.at(-1)).toEqual({

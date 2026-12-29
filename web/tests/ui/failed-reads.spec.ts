@@ -115,6 +115,29 @@ const places: {
     nothing: "There are no Scripts yet. Write one under Scripts first.",
   },
   {
+    place: "the Connections that a poll can read",
+    read: "connections",
+    path: at("duties"),
+    open: async (page) => {
+      await press("New Duty")(page);
+      await page
+        .getByLabel("What makes it act", { exact: true })
+        .last()
+        .selectOption("When a Script finds something new");
+    },
+    where: inDialog("New Duty"),
+    nothing:
+      "No Connection of this Workspace works, so there is nothing to read.",
+  },
+  {
+    place: "the Connections that a Script can call",
+    read: "connections",
+    path: at("scripts"),
+    open: press("New Script"),
+    where: inDialog("New Script"),
+    nothing: "No Connection of this Workspace works.",
+  },
+  {
     place: "the Connections of a consent in advance",
     read: "connections",
     path: at("duties"),

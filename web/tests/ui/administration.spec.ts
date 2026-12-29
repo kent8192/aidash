@@ -35,7 +35,8 @@ test("a Connection names what it may reach and what it may do", async ({
   await page.goto(at("connections"));
   await page.getByRole("button", { name: "Add a Connection" }).click();
   const form = page.getByRole("dialog", { name: "Add a Connection" });
-  await form.getByLabel("Name").fill("Paper index");
+  const name = form.getByLabel("Name");
+  await name.fill("Paper index");
   await form.getByLabel("Service").fill("papers");
   const hosts = form.getByLabel("Hosts it may reach");
   const add = form.getByRole("button", { name: "Add Connection" });
@@ -46,13 +47,22 @@ test("a Connection names what it may reach and what it may do", async ({
   const credential = form.getByLabel("Credential");
   await expect(credential).toHaveAttribute("type", "password");
   await credential.fill("key-1");
+  // Scripts call it by its name, as one part of an address.
+  await add.click();
+  expect(
+    await name.evaluate(
+      (input: HTMLInputElement) => input.validity.patternMismatch,
+    ),
+  ).toBe(true);
+  expect(world.requests).toEqual([]);
+  await name.fill("paper-index");
   await add.click();
   await expect(form).toBeHidden();
   expect(world.requests).toEqual([
     {
       route: "POST /api/workspaces/:ws/connections",
       body: {
-        label: "Paper index",
+        name: "paper-index",
         provider: "papers",
         destinations: ["api.papers.example", "files.papers.example"],
         operations: ["papers.search"],
@@ -61,16 +71,16 @@ test("a Connection names what it may reach and what it may do", async ({
     },
   ]);
   const connections = section(page, "Connections");
-  await expect(connections).toContainText("Paper index");
+  await expect(connections).toContainText("paper-index");
   // The credential went to the server and shows up nowhere.
   await expect(page.locator("body")).not.toContainText("key-1");
 
-  await connections.getByRole("button", { name: "Remove Paper index" }).click();
+  await connections.getByRole("button", { name: "Remove paper-index" }).click();
   await page
-    .getByRole("dialog", { name: "Remove Paper index" })
+    .getByRole("dialog", { name: "Remove paper-index" })
     .getByRole("button", { name: "Remove Connection" })
     .click();
-  await expect(connections).not.toContainText("Paper index");
+  await expect(connections).not.toContainText("paper-index");
   await expect(connections).toContainText("GitHub");
   expect(world.shelves[sharedId].connections).toHaveLength(1);
 });
@@ -225,17 +235,24 @@ test("Usage keeps apart what is reserved, settled and held for the judge", async
     attempt({
       attempt_id: uuid(1301),
       purpose: "dreaming",
-      state: "released",
-      actual_nanocredits: null,
+      state: "rejected",
+      actual_nanocredits: 0,
       created_at: minutes(-14),
     }),
     attempt({
       attempt_id: uuid(1302),
       purpose: "judgment",
-      state: "open",
+      state: "dispatched",
       actual_nanocredits: null,
       settled_at: null,
       created_at: minutes(-16),
+    }),
+    attempt({
+      attempt_id: uuid(1303),
+      state: "unknown",
+      actual_nanocredits: null,
+      settled_at: null,
+      created_at: minutes(-90),
     }),
   ];
   await page.goto(at("usage"));
@@ -256,8 +273,9 @@ test("Usage keeps apart what is reserved, settled and held for the judge", async
   // What is still open comes first, although it is the oldest.
   const calls = section(page, "Model calls").getByRole("row");
   await expect(calls.nth(1)).toContainText(/Goal judgment.*Reserved/);
-  await expect(calls.nth(2)).toContainText(/Dreaming.*Not sent/);
-  await expect(calls.nth(3)).toContainText(/Work.*Settled/);
+  await expect(calls.nth(2)).toContainText(/Work.*—.*Outcome unknown/);
+  await expect(calls.nth(3)).toContainText(/Dreaming.*Not sent/);
+  await expect(calls.nth(4)).toContainText(/Work.*Settled/);
 });
 
 test("the Owner sets the monthly Budget, and Members only see it", async ({

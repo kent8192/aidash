@@ -1,15 +1,21 @@
-import type { Duty, DutyEvent } from "../api/types";
+import type { Duty, DutyEvent, StopReason } from "../api/types";
 import { localized } from "../ui";
-import type { TriggerKind } from "./model";
+import type { TriggerChoice } from "./model";
 
 type Words = {
   status: Record<Duty["status"], string>;
-  stopReason: Record<NonNullable<Duty["stop_reason"]>, string>;
-  trigger: Record<TriggerKind, string>;
+  stopReason: Record<StopReason, string>;
+  trigger: Record<TriggerChoice, string>;
   every: (gap: string) => string;
   cron: (expression: string, zone: string) => string;
-  event: (name: string) => string;
+  event: (topic: string) => string;
   poll: (script: string, gap: string) => string;
+  pollAt: (
+    script: string,
+    gap: string,
+    expression: string,
+    zone: string,
+  ) => string;
   outcome: Record<DutyEvent["outcome"], string>;
   goal: string;
   input: string;
@@ -26,6 +32,7 @@ type Words = {
   coalesce: string;
   everyEvent: string;
   latestPerKey: string;
+  webhookUrl: string;
   unknown: string;
 };
 /** Words for what a Duty waits for and what it then does. */
@@ -33,11 +40,10 @@ export const dutyWords = localized<Words>(
   {
     status: { draft: "Draft", enabled: "Enabled", stopped: "Stopped" },
     stopReason: {
-      owner: "The Owner stopped it.",
-      requester: "Its Requester stopped it.",
+      stopped: "A person stopped it.",
       requester_left:
         "Its Requester left this Workspace. It stays stopped until someone takes it over and enables it.",
-      budget: "The Budget ran out.",
+      awaiting_review: "Its new Requester has not enabled it yet.",
     },
     trigger: {
       cron: "At set times",
@@ -48,9 +54,11 @@ export const dutyWords = localized<Words>(
     },
     every: (gap) => `Every ${gap}`,
     cron: (expression, zone) => `At ${expression} (${zone})`,
-    event: (name) => `On the event ${name}`,
+    event: (topic) => `On the event ${topic}`,
     poll: (script, gap) =>
       `When ${script} finds something, checked every ${gap}`,
+    pollAt: (script, gap, expression, zone) =>
+      `When ${script} finds something, checked at ${expression} (${zone}) and at least ${gap} apart`,
     outcome: {
       pending: "Waiting",
       started: "Started a Task",
@@ -75,16 +83,17 @@ export const dutyWords = localized<Words>(
     coalesce: "While it is busy",
     everyEvent: "Keep every event, in order",
     latestPerKey: "Keep only the latest event for each key",
+    webhookUrl: "Webhook address",
     unknown: "Not available any more",
   },
   {
     status: { draft: "下書き", enabled: "有効", stopped: "停止中" },
     stopReason: {
-      owner: "オーナーが停止しました。",
-      requester: "依頼者が停止しました。",
+      stopped: "人の操作で停止しました。",
       requester_left:
         "依頼者がこのワークスペースを離れました。ほかの人が引き継いで有効にするまで動きません。",
-      budget: "予算を使い切りました。",
+      awaiting_review:
+        "新しい依頼者が内容を確かめて有効にするまで、停止したままです。",
     },
     trigger: {
       cron: "決まった時刻",
@@ -95,9 +104,11 @@ export const dutyWords = localized<Words>(
     },
     every: (gap) => `${gap}ごと`,
     cron: (expression, zone) => `${expression}（${zone}）`,
-    event: (name) => `イベント ${name} が起きたとき`,
+    event: (topic) => `イベント ${topic} が起きたとき`,
     poll: (script, gap) =>
       `${script} が新しいものを見つけたとき（${gap}ごとに確認）`,
+    pollAt: (script, gap, expression, zone) =>
+      `${script} が新しいものを見つけたとき（${expression}、${zone} の時刻に、${gap}以上の間隔で確認）`,
     outcome: {
       pending: "待機中",
       started: "タスクを開始",
@@ -122,6 +133,7 @@ export const dutyWords = localized<Words>(
     coalesce: "処理が追いつかないとき",
     everyEvent: "すべてのイベントを順番に残す",
     latestPerKey: "キーごとに最新のイベントだけを残す",
+    webhookUrl: "Webhook の URL",
     unknown: "現在は利用できません",
   },
 );

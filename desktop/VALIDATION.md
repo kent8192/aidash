@@ -12,8 +12,8 @@ yet, so these runs used the server in memory of `web/tests/workspace-server.ts`.
 | Check                                        | Result                                   |
 | -------------------------------------------- | ---------------------------------------- |
 | Shared production Web build                  | Passed                                   |
-| Web unit tests                               | 107 passed                               |
-| Web UI regression suite                      | 121 passed                               |
+| Web unit tests                               | 109 passed                               |
+| Web UI regression suite                      | 129 passed                               |
 | Desktop transport browser suite              | 7 passed                                 |
 | Native Rust tests on macOS                   | 48 passed                                |
 | Native Clippy and Rust formatting            | Passed with warnings denied              |

@@ -1,4 +1,5 @@
 import type {
+  Script,
   ScriptExample,
   ScriptLanguage,
   ScriptReplay,
@@ -6,6 +7,11 @@ import type {
 import { parseJson } from "../json.ts";
 
 export const SCRIPT_MAX_BYTES = 64 * 1024;
+
+/** Two versions of a Script are two programs, so its version belongs to it. */
+export function scriptLabel({ name, version }: Script): string {
+  return `${name} v${version}`;
+}
 
 export const languageNames: Record<ScriptLanguage, string> = {
   python: "Python",
@@ -51,12 +57,24 @@ export const scriptEffects = [
   "aidash:agents",
   "aidash:duties",
   "aidash:usage",
+  "scripts:invoke",
 ] as const;
 export type ScriptEffect = (typeof scriptEffects)[number];
-/** What a Script can say about a repeated call. One that writes is no read. */
+const CALLS = "external:";
+/** The effect that lets a Script call one Connection by its name. */
+export function callEffect(service: string): string {
+  return CALLS + service;
+}
+export function calledService(effect: string): string | null {
+  return effect.startsWith(CALLS) ? effect.slice(CALLS.length) : null;
+}
+/**
+ * What a Script can say about a repeated call. One that writes is no read,
+ * even when another Script does the writing.
+ */
 export function replaysFor(effects: readonly string[]): ScriptReplay[] {
   const repeats: ScriptReplay[] = ["idempotent", "unsafe"];
-  return effects.includes("records:write")
+  return effects.includes("records:write") || effects.includes("scripts:invoke")
     ? repeats
     : ["read_only", ...repeats];
 }

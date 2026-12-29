@@ -1,5 +1,6 @@
 import { queryOptions, type QueryClient } from "@tanstack/react-query";
 import { planConnectionApi } from "@slots/plan-connections";
+import { orderNotes, type ShownNote } from "../memory/model";
 import { isOpen } from "../tasks/model";
 import { api } from "./client";
 import { statusOf } from "./errors";
@@ -183,13 +184,19 @@ export const queries = {
       queryFn: ({ signal }) => api.approvals.list(ws, { signal }),
       refetchInterval: LIVE_MS * 2,
     }),
+  /** The notes that match, best first; every note, newest first, for no query. */
   notes: (ws: string, query: string) =>
     queryOptions({
       queryKey: [...workspaceKey(ws), "memory", query],
-      queryFn: ({ signal }) =>
+      queryFn: async ({
+        signal,
+      }): Promise<{ notes: ShownNote[]; has_more: boolean }> =>
         query
           ? api.memory.search(ws, query, { signal })
-          : api.memory.list(ws, { signal }),
+          : {
+              notes: orderNotes(await api.memory.list(ws, { signal })),
+              has_more: false,
+            },
     }),
   collections: (ws: string) =>
     queryOptions({
