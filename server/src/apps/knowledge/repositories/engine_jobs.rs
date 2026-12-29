@@ -16,7 +16,7 @@ use crate::{
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{memory::*, registry::EntityRef};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{Duration, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query,
