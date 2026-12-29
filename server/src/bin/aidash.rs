@@ -1,9 +1,5 @@
-//! Reinhardt command entry point of the Community build.
-#[cfg(not(target_arch = "wasm32"))]
+use aidash_server::bootstrap::{Build, management};
+
 fn main() {
-	use aidash_server::bootstrap::{build::Build, management};
 	management::main(&Build::COMMUNITY, true);
 }
-
-#[cfg(target_arch = "wasm32")]
-fn main() {}

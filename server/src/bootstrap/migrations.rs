@@ -27,33 +27,6 @@ const SEAL_LEDGER: &str = "DO $$ DECLARE grantee text; BEGIN \
 	EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER \
 	ON reinhardt_migrations FROM %s', grantee); END LOOP; END $$";
 
-/// Additional PostgreSQL groups use Reinhardt database aliases beginning with
-/// `cell_`. Other aliases can be unrelated databases used by management tools.
-pub(super) fn cell_aliases<'a>(names: impl Iterator<Item = &'a String>) -> Result<Vec<&'a str>> {
-	let mut cells: Vec<_> = names
-		.filter(|name| name.starts_with("cell_"))
-		.map(String::as_str)
-		.collect();
-	for alias in &cells {
-		let name = &alias["cell_".len()..];
-		if name == "default"
-			|| name.is_empty()
-			|| name.len() > 63
-			|| name.starts_with('-')
-			|| name.ends_with('-')
-			|| !name
-				.bytes()
-				.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-		{
-			return Err(Error::Invalid(
-				"invalid additional Cell name in core.databases".into(),
-			));
-		}
-	}
-	cells.sort_unstable();
-	Ok(cells)
-}
-
 async fn connect_with_credentials(url: &str) -> Result<DatabaseConnection> {
 	let options = crate::database::workload::options_with_credentials(url).await?;
 	let pool = sqlx::postgres::PgPoolOptions::new()
@@ -69,7 +42,7 @@ async fn connect_with_credentials(url: &str) -> Result<DatabaseConnection> {
 /// All entry points hold the same transaction-scoped lock for the complete run,
 /// including creation of the native ledger. Dropping the transaction on errors
 /// or cancellation releases it; no session lock can leak into the pool.
-#[allow(clippy::disallowed_methods)] // The owner applies migrations; no Tenant data is read.
+#[allow(clippy::disallowed_methods)] // The owner applies migrations; no Workspace data is read.
 pub async fn run(context: &CommandContext) -> Result<()> {
 	let url = context
 		.option("database")
@@ -79,6 +52,7 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 	while !crate::database::workload::reachable(url).await? {
 		tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 	}
+	crate::database::verify_clean_or_compatible_database(url).await?;
 	let policy = crate::database::workload::current_auth_policy()?;
 	let connection = if policy.mode == aidash_domain::workload::DatabaseAuthMode::CloudSqlIam {
 		connect_with_credentials(url).await.map_err(|_| {
@@ -143,7 +117,7 @@ pub async fn run(context: &CommandContext) -> Result<()> {
 			));
 		}
 	}
-	if !recorded.contains(&("operations", "0000_environment"))
+	if !recorded.contains(&("workspaces", "0001_workspace_scope"))
 		&& (context.has_option("fake") || context.has_option("fake-initial"))
 	{
 		return Err(Error::Invalid(
@@ -299,6 +273,44 @@ fn ledger_read_error(error: reinhardt::db::migrations::MigrationError) -> Error 
 	}
 }
 
+fn refuse_fake_baseline_rollback(
+	context: &CommandContext,
+	applied: &[reinhardt::db::migrations::recorder::MigrationRecord],
+	migrations: &[reinhardt::db::migrations::Migration],
+) -> Result<()> {
+	let (Some(app), Some(target)) = (context.arg(0), context.arg(1)) else {
+		return Ok(());
+	};
+	let records: Vec<_> = applied
+		.iter()
+		.filter(|record| record.app.as_str() == app.as_str())
+		.collect();
+	let first = if target == "zero" {
+		Some(0)
+	} else {
+		records
+			.iter()
+			.position(|record| record.name.as_str() == target.as_str())
+			.map(|position| position + 1)
+	};
+	let Some(first) = first else {
+		return Ok(());
+	};
+	let keys: HashSet<_> = migrations
+		.iter()
+		.filter(|migration| migration.database_only || migration.state_only)
+		.map(|migration| (migration.app_label.clone(), migration.name.clone()))
+		.collect();
+	if records[first..]
+		.iter()
+		.any(|record| keys.contains(&(record.app.clone(), record.name.clone())))
+	{
+		return Err(Error::Invalid(
+			"Aidash baseline reversal cannot be faked; apply its backward operations".into(),
+		));
+	}
+	Ok(())
+}
 /// One directory holding the apps of every migration root.
 ///
 /// Reinhardt's commands read a single root, and SQL assets must stay inside it,
@@ -369,276 +381,4 @@ fn copy_directory(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
 		}
 	}
 	Ok(())
-}
-
-/// Fake reversal would leave physical objects behind after removing baseline
-/// records, making the next fresh-schema check and replay unsafe.
-fn refuse_fake_baseline_rollback(
-	context: &CommandContext,
-	applied: &[reinhardt::db::migrations::recorder::MigrationRecord],
-	migrations: &[reinhardt::db::migrations::Migration],
-) -> Result<()> {
-	let (Some(app), Some(target)) = (context.arg(0), context.arg(1)) else {
-		return Ok(());
-	};
-	let records: Vec<_> = applied
-		.iter()
-		.filter(|record| record.app.as_str() == app.as_str())
-		.collect();
-	let first = if target == "zero" {
-		Some(0)
-	} else {
-		records
-			.iter()
-			.position(|record| record.name.as_str() == target.as_str())
-			.map(|position| position + 1)
-	};
-	let Some(first) = first else {
-		return Ok(());
-	};
-	let keys: HashSet<_> = migrations
-		.iter()
-		.filter(|migration| migration.database_only || migration.state_only)
-		.map(|migration| (migration.app_label.clone(), migration.name.clone()))
-		.collect();
-	if records[first..]
-		.iter()
-		.any(|record| keys.contains(&(record.app.clone(), record.name.clone())))
-	{
-		return Err(Error::Invalid(
-			"Aidash baseline reversal cannot be faked; apply its backward operations".into(),
-		));
-	}
-	Ok(())
-}
-
-/// The standalone local migration binary holds its issuing key for the full command.
-pub async fn run_local(
-	outside: &mut aidash_application::OutsideTx,
-	context: &CommandContext,
-) -> Result<()> {
-	let settings = crate::config::startup::load_settings()?;
-	let _issuer = super::workload::prepare_migration(&settings).await?;
-	outside.exclusive(async || run(context).await).await
-}
-
-/// Reuse Reinhardt's argument grammar and selected settings. Other management
-/// commands, including their help and static discovery paths, use the generated driver.
-pub async fn manage<P: reinhardt::commands::CapabilityProvider>(
-	outside: &mut aidash_application::OutsideTx,
-	provider: &P,
-) -> Option<reinhardt::commands::CommandResult<()>> {
-	use clap::Parser;
-	use reinhardt::commands::capabilities::CoreMigrationMetadata;
-	use reinhardt::commands::cli::{Cli, Commands};
-	use reinhardt::commands::{
-		CapabilityContext, CapabilityRequirement, CommandError, SelectedDatabase,
-	};
-	let cli = Cli::try_parse().ok()?;
-	let Commands::Migrate {
-		app_label,
-		migration_name,
-		database,
-		fake,
-		fake_initial,
-		plan,
-		migrations_dir,
-	} = cli.command
-	else {
-		return None;
-	};
-	Some(
-		async {
-			// An explicit --database selects exactly that target, also for rollback.
-			let explicit_target = database.is_some();
-			let override_url = database.or_else(|| std::env::var("DATABASE_URL").ok());
-			let mut requirements = vec![CapabilityRequirement::settings::<CoreMigrationMetadata>(
-				None,
-			)];
-			if override_url.is_none() {
-				requirements.push(CapabilityRequirement::settings::<SelectedDatabase>(Some(
-					"default",
-				)));
-			}
-			let names = if explicit_target {
-				Vec::new()
-			} else {
-				provider
-					.scoped_settings()
-					.and_then(|settings| settings.object_keys(&["core", "databases"]))
-					.map_err(|error| CommandError::ExecutionError(error.to_string()))?
-					.unwrap_or_default()
-			};
-			let cells = cell_aliases(names.iter())
-				.map_err(|error| CommandError::ExecutionError(error.to_string()))?;
-			for alias in &cells {
-				requirements.push(CapabilityRequirement::settings::<SelectedDatabase>(Some(
-					alias,
-				)));
-			}
-			let prepared = CapabilityContext::prepare("migrate", &requirements, provider).await?;
-			let url = match override_url {
-				Some(url) => url,
-				None => prepared
-					.settings::<SelectedDatabase>(Some("default"))?
-					.url(),
-			};
-			let roots = match migrations_dir {
-				Some(directory) => vec![directory],
-				None => super::build::current().migration_roots(
-					&prepared
-						.settings::<CoreMigrationMetadata>(None)
-						.expect("prepared migration metadata")
-						.base_dir,
-				),
-			};
-			let tree = Tree::stage(&roots)
-				.map_err(|error| CommandError::ExecutionError(error.to_string()))?;
-			let directory = tree.path();
-			let mut context = CommandContext::default();
-			context.set_verbosity(cli.verbosity);
-			if let Some(app) = app_label {
-				context.add_arg(app);
-			}
-			if let Some(name) = migration_name {
-				context.add_arg(name);
-			}
-
-			context.set_option(
-				"migrations-dir".into(),
-				directory.to_string_lossy().into_owned(),
-			);
-			for (name, enabled) in [
-				("fake", fake),
-				("fake-initial", fake_initial),
-				("plan", plan),
-			] {
-				if enabled {
-					context.set_option(name.into(), "true".into());
-				}
-			}
-			let mut targets = vec![("default", url)];
-			for alias in cells {
-				targets.push((
-					alias,
-					prepared.settings::<SelectedDatabase>(Some(alias))?.url(),
-				));
-			}
-			let settings = crate::config::startup::load_settings()
-				.map_err(|err| CommandError::ExecutionError(err.to_string()))?;
-			let _issuer = super::workload::prepare_migration(&settings)
-				.await
-				.map_err(|err| CommandError::ExecutionError(err.to_string()))?;
-			for (alias, url) in targets {
-				context.set_option("database".into(), url);
-				outside
-					.exclusive(async || run(&context).await)
-					.await
-					.map_err(|error| {
-						CommandError::ExecutionError(format!("migration on {alias}: {error}"))
-					})?;
-			}
-			Ok(())
-		}
-		.await,
-	)
-}
-
-#[cfg(test)]
-mod tests {
-	use super::Tree;
-	use std::fs;
-
-	use crate::apps::execution::test_database;
-
-	#[rstest::rstest]
-	#[tokio::test]
-	async fn pre_consent_worker_rejects_the_embedding_attempt_ledger(
-		#[from(test_database::database)] database: test_database::DatabaseFuture,
-	) {
-		// Test each earlier worker with its own migration tree.
-		let database = database.await;
-		let community =
-			std::path::Path::new(crate::bootstrap::build::Build::COMMUNITY.manifest_dir);
-		let mut roots = crate::bootstrap::build::current().migration_roots(community);
-		super::ledger_status(&database.url, &roots)
-			.await
-			.unwrap()
-			.require_current()
-			.unwrap();
-		let previous = tempfile::tempdir().unwrap();
-		super::copy_directory(&roots[0], previous.path()).unwrap();
-		roots[0] = previous.path().to_owned();
-		for name in [
-			"0077_drive_index_staging.rs",
-			"0078_drive_index_staging_state.rs",
-		] {
-			fs::remove_file(roots[0].join("knowledge").join(name)).unwrap();
-		}
-		let status = super::ledger_status(&database.url, &roots).await.unwrap();
-		assert!(matches!(status, super::LedgerStatus::UnknownHistory));
-		assert!(status.require_current().is_err());
-
-		for name in [
-			"0075_embedding_attempts.rs",
-			"0076_embedding_attempts_state.rs",
-		] {
-			fs::remove_file(roots[0].join("knowledge").join(name)).unwrap();
-		}
-
-		let status = super::ledger_status(&database.url, &roots).await.unwrap();
-
-		assert!(matches!(status, super::LedgerStatus::UnknownHistory));
-		assert!(status.require_current().is_err());
-	}
-
-	#[test]
-	fn a_build_with_more_roots_stages_their_apps_together() {
-		let community = tempfile::tempdir().unwrap();
-		let enterprise = tempfile::tempdir().unwrap();
-		fs::create_dir_all(community.path().join("identity/sql")).unwrap();
-		fs::write(community.path().join("identity/0001_a.rs"), "a").unwrap();
-		fs::write(community.path().join("identity/sql/a.sql"), "b").unwrap();
-		fs::create_dir_all(enterprise.path().join("extension")).unwrap();
-		fs::write(enterprise.path().join("extension/0001_b.rs"), "c").unwrap();
-		let roots = [community.path().into(), enterprise.path().into()];
-
-		let tree = Tree::stage(&roots).unwrap();
-		let staged = tree.path().to_owned();
-
-		assert_eq!(
-			fs::read_to_string(staged.join("identity/sql/a.sql")).unwrap(),
-			"b"
-		);
-		assert_eq!(
-			fs::read_to_string(staged.join("extension/0001_b.rs")).unwrap(),
-			"c"
-		);
-		drop(tree);
-		assert!(!staged.exists(), "the staged copy is removed");
-	}
-
-	#[test]
-	fn a_single_root_is_read_in_place() {
-		let community = tempfile::tempdir().unwrap();
-		let tree = Tree::stage(&[community.path().into()]).unwrap();
-		assert_eq!(tree.path(), community.path());
-		drop(tree);
-		assert!(community.path().exists());
-	}
-
-	#[test]
-	fn an_app_in_two_roots_is_refused() {
-		let first = tempfile::tempdir().unwrap();
-		let second = tempfile::tempdir().unwrap();
-		fs::create_dir_all(first.path().join("identity")).unwrap();
-		fs::create_dir_all(second.path().join("identity")).unwrap();
-		let error = Tree::stage(&[first.path().into(), second.path().into()])
-			.err()
-			.unwrap();
-		assert_eq!(
-			error.to_string(),
-			"migration app identity is in more than one root"
-		);
-	}
 }

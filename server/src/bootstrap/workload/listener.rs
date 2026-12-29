@@ -8,6 +8,14 @@ use hyper_util::rt::TokioIo;
 use std::{convert::Infallible, time::Duration};
 
 async fn handle(issuer: Arc<Issuer>, request: HttpRequest<Incoming>) -> Result<String> {
+	if request.method() == Method::POST && request.uri().path() == "/v1/preview" {
+		let body = Limited::new(request.into_body(), 4096)
+			.collect()
+			.await
+			.map_err(|_| Error::Unauthorized)?
+			.to_bytes();
+		return crate::preview::authority(&body).await;
+	}
 	if request.method() != Method::POST || request.uri().path() != "/v1/enrol" {
 		return Err(Error::NotFound("issuer route".into()));
 	}

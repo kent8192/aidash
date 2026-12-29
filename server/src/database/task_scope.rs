@@ -69,15 +69,6 @@ impl CapturedTaskScope {
 	}
 }
 
-impl aidash_application::ports::execution::worker::TaskScope for CapturedTaskScope {
-	fn run<'a>(
-		&self,
-		work: Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
-	) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-		Box::pin(self.clone().scope(work))
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
