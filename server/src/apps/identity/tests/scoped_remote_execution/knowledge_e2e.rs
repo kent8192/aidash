@@ -96,7 +96,7 @@ async fn e2e_knowledge_remote_run_cannot_copy_a_home_attachment_to_receiver_scra
 		json!({"id":original["id"],"path":"report.txt","idempotency_key":Uuid::new_v4()}),
 	));
 	let copied = receiver_material::read_result(&p, 2).await;
-	assert_eq!(copied["status"], "refused", "{copied}");
+	assert_eq!(copied["status"], "rejected", "{copied}");
 	assert_eq!(copied["error"]["code"], "copy_would_disclose", "{copied}");
 	assert_eq!(p.peers.attachment_fetches.load(Ordering::Acquire), fetched);
 	p.close().await;

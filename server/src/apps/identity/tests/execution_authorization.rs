@@ -483,7 +483,7 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 		run.context.events().find_map(|event| match event {
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.id == "read-guide" =>
-				Some(&aidash_domain::agent_result::payload(result)["text"]),
+				Some(&aidash_domain::agent_result::payload(result)["content"]),
 			_ => None,
 		}),
 		Some(&json!("Approved guide"))
@@ -3118,7 +3118,7 @@ struct ToolCallApprovals {
 	script: Arc<AtomicUsize>,
 	/// When set, the model's first call is `human_request`, a question for a person.
 	question: Arc<AtomicBool>,
-	/// When set, the model's first call is `duty_create` (#557).
+	/// When set, the model loads `duty_create` and then calls it (#557).
 	schedule: Arc<AtomicBool>,
 	/// The model's calls in order, by tool name and arguments, instead of the above.
 	calls: Arc<std::sync::Mutex<Vec<(&'static str, Value)>>>,
@@ -3252,9 +3252,11 @@ fn tool_call_router(
 									.any(|tool| tool["function"]["name"] == "plugin_1")
 							});
 						let asks = called == 0 && question.load(Ordering::SeqCst);
-						let schedules = called == 0 && schedule.load(Ordering::SeqCst);
+						let schedules = schedule.load(Ordering::SeqCst);
 						let name = if asks {
 							"human_request"
+						} else if schedules && called == 0 {
+							"capability_load"
 						} else if schedules {
 							"duty_create"
 						} else if reads_first {
@@ -3264,6 +3266,8 @@ fn tool_call_router(
 						};
 						let arguments = if asks {
 							json!({"kind":"QUESTION","prompt":"Which one?"})
+						} else if schedules && called == 0 {
+							json!({"alias":"duty_create"})
 						} else if schedules {
 							json!({"title":"Weekly digest","mission":"Summarize the week.","trigger":{"kind":"cron","expression":"0 9 * * 1","time_zone":"UTC"}})
 						} else {
@@ -5821,12 +5825,13 @@ async fn approval_review_approves_a_delegated_model_first_and_the_delegator_then
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let deployment = f.config.deployment.to_string();
 	// delegator → agent tool `delegation` → delegate → delegated-model.
-	let definitions = [
+	let mut definitions = [
 		json!({"id":"delegated-model","version":"1.0.0","kind":"model","name":{"en":"Delegated model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}}),
 		json!({"id":"delegate","version":"1.0.0","kind":"agent","name":{"en":"Delegate"},"description":{"en":"fixture"},"config":{"model":{"id":"delegated-model","version":"1.0.0"},"instructions":"Answer","bindings":[],"remove_default":["file_search","file_read"]}}),
 		json!({"id":"delegation","version":"1.0.0","kind":"tool","name":{"en":"Delegation"},"description":{"en":"fixture"},"config":{"registry_deployment":deployment,"provider":"integration.agent@1","operation":"invoke","default_alias":"delegate_peer","tier":"integration","narrow":{},"transport":{"transport":"agent","node_id":deployment,"agent":{"id":"delegate","version":"1.0.0"}}}}),
-		json!({"id":"delegator","version":"1.0.0","kind":"agent","name":{"en":"Delegator"},"description":{"en":"fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Delegate","bindings":[{"kind":"tool","target":{"registry_deployment":deployment,"id":"delegation","version":"1.0.0"},"alias":"delegate_peer","narrow":{}}],"remove_default":["file_search","file_read"]}}),
+		json!({"id":"delegator","version":"1.0.0","kind":"agent","name":{"en":"Delegator"},"description":{"en":"fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Delegate","bindings":[{"kind":"tool","target":{"registry_deployment":deployment,"id":"delegation","version":"1.0.0"},"alias":"delegate_peer","exposure":"eager","narrow":{}}],"remove_default":["file_search","file_read"]}}),
 	];
+	common::expose_every_tool(&deployment, &mut definitions[3]["config"]);
 	for definition in definitions {
 		let (status, body) = app.post_as(&alice, "/api/registry", definition).await;
 		assert_eq!(status, 200, "{body}");
@@ -6544,12 +6549,16 @@ async fn memory_learning_roles_enter_catalog_approval_without_a_grant(
 	.await
 	.unwrap();
 	assert!(!enabled);
-	let jobs: i64 =
-		sqlx::query_scalar("SELECT count(*) FROM memory_engine_jobs WHERE tenant = 'acme'")
-			.fetch_one(f.store.pool.fixture_driver())
-			.await
-			.unwrap();
-	assert_eq!(jobs, 0);
+	// Personal learning is on by default (ADR 0242), so sources may queue. Without
+	// a payer no queued source may reach a model.
+	let learned: i64 = sqlx::query_scalar(
+		"SELECT (SELECT count(*) FROM memory_model_operations WHERE tenant = 'acme') \
+		 + (SELECT count(*) FROM memory_engine_jobs WHERE tenant = 'acme' AND state = 'complete')",
+	)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(learned, 0);
 	assert!(openrouter.mints.lock().unwrap().is_empty());
 	cleanup(f, &url, &schema).await;
 }
@@ -6978,7 +6987,7 @@ async fn catalog_request_fulfilled_by_an_ordinary_approval_stays_final(
 	let unreviewable = json!({"id":"unreviewable","version":"1.0.0","kind":"agent",
 		"name":{"en":"Unreviewable"},"description":{"en":"Invalid bindings"},
 		"config":{"model":{"id":"model","version":"1.0.0"},
-			"instructions":"Wait","bindings":[twice.clone(),twice],"remove_default":[]}});
+			"instructions":"Wait","exposure":{"version":"deferred@1"},"bindings":[twice.clone(),twice],"remove_default":[]}});
 	{
 		use reinhardt::query::{Alias, IntoValue, PostgresQueryBuilder, Query};
 		sqlx::query(
@@ -7058,7 +7067,7 @@ async fn catalog_request_turns_stale_after_a_missing_dependency_is_registered(
 	let broken = json!({"id":"broken","version":"1.0.0","kind":"agent",
 		"name":{"en":"Broken"},"description":{"en":"Missing dependency"},
 		"config":{"model":{"id":"model","version":"1.0.0"},
-			"instructions":"Wait","bindings":[{"kind":"tool","target":{
+			"instructions":"Wait","exposure":{"version":"deferred@1"},"bindings":[{"kind":"tool","target":{
 				"registry_deployment":deployment,"id":"later","version":"1.0.0"},
 				"narrow":{}}],"remove_default":[]}});
 	let metadata = serde_json::to_string(&broken).unwrap();
@@ -7449,37 +7458,13 @@ impl SubnodeRig {
 				};
 				entry["config"]["bindings"].as_array_mut().unwrap().push(json!({"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"aidash.outbound_get","version":"1.0.0"},"alias":"outbound_get","narrow":narrow}));
 			}
-			Self::expose_every_tool(f.config.deployment.as_str(), &mut entry["config"]);
+			common::expose_every_tool(f.config.deployment.as_str(), &mut entry["config"]);
 			let (status, body) = app.post_as(&token, "/api/registry", entry).await;
 			assert_eq!(status, 200, "register {name}: {body}");
 			let (status, body) = app.post_as(&token, "/api/authorization/acme/catalog", json!({"node":node.node.as_str(),"entry":{"id":name,"version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
 			assert_eq!(status, 200, "approve {name}: {body}");
 		}
 		(policy, token, node, task_id)
-	}
-
-	/// Put every tool of an Agent in the Exposure set of its Runs. A model loads
-	/// a deferred tool in an earlier request, and a scripted call has none.
-	fn expose_every_tool(deployment: &str, config: &mut Value) {
-		use aidash_domain::registry::bindings::{Binding, DEFAULT_TOOLS, QualifiedRef};
-		let removed = config["remove_default"].as_array().cloned();
-		let removed = removed.unwrap_or_default();
-		let bindings = config["bindings"].as_array_mut().unwrap();
-		for name in DEFAULT_TOOLS {
-			let target = QualifiedRef::builtin(deployment, name);
-			if !removed.contains(&json!(name))
-				&& !bindings
-					.iter()
-					.any(|binding| binding["target"]["id"] == target.id)
-			{
-				bindings.push(json!(Binding::tool(target)));
-			}
-		}
-		for binding in bindings {
-			if binding["kind"] == "tool" {
-				binding["exposure"] = json!("eager");
-			}
-		}
 	}
 
 	/// Script one model tool call on `run` and let the worker take one step.
@@ -11302,10 +11287,10 @@ async fn registering_a_compatible_agent_carries_its_groups_and_dependency_restri
 async fn an_agent_registers_a_schedule_only_once_its_person_approves(
 	#[future(awt)] tool_call_approvals: ToolCallApprovals,
 ) {
-	// Arrange: the model's one call registers a Schedule.
+	// Arrange: the model loads the tool, then registers a Schedule.
 	let t = tool_call_approvals;
 	t.schedule.store(true, Ordering::SeqCst);
-	t.script.store(1, Ordering::SeqCst);
+	t.script.store(2, Ordering::SeqCst);
 	let (f, url, schema) = t.application.runtime.parts();
 	let (token, run) = claimed_run(&t, &f, |_| {}).await;
 	let harness = Harness {
@@ -11396,6 +11381,7 @@ async fn calls_that_begin_their_own_transaction_run_from_a_step_that_holds_its_l
 		.await;
 	assert_eq!(status, 200, "{trigger}");
 	let calls = vec![
+		("capability_load", json!({"alias":"duty_list"})),
 		("duty_list", json!({})),
 		(
 			"deliverable_note",
@@ -11437,7 +11423,7 @@ async fn calls_that_begin_their_own_transaction_run_from_a_step_that_holds_its_l
 			.map(|(name, _)| *name)
 			.collect::<Vec<_>>()
 	);
-	assert!(made[0].1.to_string().contains("CI watcher"), "{made:?}");
+	assert!(made[1].1.to_string().contains("CI watcher"), "{made:?}");
 	let driver = f.store.pool.fixture_driver();
 	let noted: Value =
 		sqlx::query_scalar("SELECT outside_versions FROM task_executions WHERE id = $1")
@@ -11604,7 +11590,7 @@ async fn a_denied_schedule_tool_call_registers_nothing(
 	// Arrange
 	let t = tool_call_approvals;
 	t.schedule.store(true, Ordering::SeqCst);
-	t.script.store(1, Ordering::SeqCst);
+	t.script.store(2, Ordering::SeqCst);
 	let (f, url, schema) = t.application.runtime.parts();
 	let (token, run) = claimed_run(&t, &f, |_| {}).await;
 	let harness = Harness {

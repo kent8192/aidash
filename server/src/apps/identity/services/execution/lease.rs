@@ -410,7 +410,7 @@ impl WorkerAuthority {
 					Err(error) => Err(access.discard_failed_execution_refresh(error).await),
 				};
 			}
-			let mut access = Access::open(opening, &self.store, &meta.identity).await?;
+			let mut access = Access::open_saved(opening, &self.store, &meta.identity).await?;
 			access.conductor_requests = self.store.conductor_requests.clone();
 			let held = async {
 				meta.restore_node(&mut access);

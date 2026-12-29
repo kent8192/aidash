@@ -157,6 +157,57 @@ async fn restoring_an_account_resumes_its_suspension_paused_run_only_when_the_ad
 	}
 }
 
+// ADR 0101 and ADR 0132: a person or a Safety Stop may pause a Run that a
+// suspension already holds. Lifting the suspension undoes neither, and the
+// owner's action for suspended work does not offer the Run.
+#[rstest::rstest]
+#[case::a_person(false)]
+#[case::a_safety_stop(true)]
+#[tokio::test]
+async fn lifting_a_suspension_keeps_a_pause_placed_after_it(
+	#[case] safety_stop: bool,
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let s = suspension(fixture).await;
+	s.peer.suspend();
+	s.pause_for("account_suspended").await;
+	if safety_stop {
+		let administrator = common::administrator_token(&s.w.f.store.pool).await;
+		let revision: i64 =
+			sqlx::query_scalar("SELECT control_revision FROM task_executions WHERE id = $1")
+				.bind(s.w.run)
+				.fetch_one(s.w.f.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		let response = s
+			.w
+			.app
+			.api_http
+			.request(
+				"POST".parse().unwrap(),
+				&format!("/api/executions/{}/management", s.w.run),
+			)
+			.header("Authorization", format!("Bearer {administrator}"))
+			.header("Idempotency-Key", Uuid::new_v4().to_string())
+			.json(&json!({"tenant":"acme","action":"pause","expected_control_revision":revision,"reason":"runaway spend"}))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(response.status_code(), 200);
+	} else {
+		let (status, body) = s.w.control(&s.w.alice, "pause").await;
+		assert_eq!(status, 200, "{body}");
+	}
+
+	s.peer.restore(true);
+	s.refresh().await;
+	assert_eq!(s.control().await, "PAUSED");
+	let (status, body) = s.w.resume_suspended(&s.w.alice).await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["runs"], json!([]));
+	assert_eq!(s.control().await, "PAUSED");
+}
+
 // ADR 0132: the automatic resume goes through the owner's manual-resume
 // checks. A withdrawn Agent blocks it: the Run stays paused and the refusal
 // is recorded once, not again on the next pass. Once nothing blocks it, the

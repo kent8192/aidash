@@ -3845,9 +3845,12 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 			assert!(!wire.contains(marker), "peer received {marker}");
 		}
 		for witness in &local {
-			let digest = &witness["snapshot"]["instructions"]["digest"];
-			assert_eq!(digest.as_array().unwrap().len(), 32);
-			assert!(!wire.contains(&digest.to_string()));
+			// A stored seal is the base64 text of its 32 bytes.
+			let digest = witness["snapshot"]["instructions"]["digest"]
+				.as_str()
+				.unwrap();
+			assert_eq!(digest.len(), 44, "{digest}");
+			assert!(!wire.contains(digest));
 		}
 	}
 	p.close().await;
@@ -4167,7 +4170,13 @@ async fn pod_work_of_a_foreign_run_is_recorded_only_while_the_receiver_allows_it
 							"right":{"source":"literal","value":value}
 						}
 					}));
-					common::replace_policy(&p.b.store, "acme", policy).await;
+					// The administrator works beside this task, which holds the root.
+					let store = p.b.store.clone();
+					tokio::spawn(async move {
+						common::replace_policy(&store, "acme", policy).await;
+					})
+					.await
+					.unwrap();
 				}
 				Withdrawal::MappingDisabled => {
 					let credential: Uuid = sqlx::query_scalar(
@@ -6234,7 +6243,8 @@ async fn scoped_local_delegate_preserves_concurrent_person_model_across_lock_and
 	})
 	.await
 	.unwrap();
-	assert_eq!(assigned.status.as_str(), "RUNNING");
+	// Its new Run has not taken a step yet.
+	assert_eq!(assigned.status.as_str(), "CLAIMED");
 	assert_eq!(assigned.task_model, Some(chosen_model.clone()));
 	let child_runs: Vec<_> = aidash_server::database::test_root(async |outside| {
 		p.a.store.runs(outside, &TEST_FIXTURE).await
@@ -10217,21 +10227,32 @@ async fn a_busy_budget_delays_a_reservation_without_aborting_its_attempt(
 	.fetch_one(p.b.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	let mut other = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	lock_order::query_one(
-		other.as_mut(),
-		LockResource::GenerationBudgets,
-		vec![LockKey::Uuid(request)],
-		LockMode::Update,
-		None,
-		Query::select()
-			.column(Alias::new("request_id"))
-			.from(Alias::new("generation_budgets"))
-			.and_where(Expr::col("request_id").eq(Expr::value(request)))
-			.to_owned(),
-	)
-	.await
-	.unwrap();
+	// Hold the tracked fixture transaction on its own task so the step below
+	// opens a root without a live transaction on this task.
+	let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+	let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+	let pool = p.b.store.pool.clone();
+	let holder = tokio::spawn(async move {
+		let mut other = pool.begin(&TEST_FIXTURE).await.unwrap();
+		lock_order::query_one(
+			other.as_mut(),
+			LockResource::GenerationBudgets,
+			vec![LockKey::Uuid(request)],
+			LockMode::Update,
+			None,
+			Query::select()
+				.column(Alias::new("request_id"))
+				.from(Alias::new("generation_budgets"))
+				.and_where(Expr::col("request_id").eq(Expr::value(request)))
+				.to_owned(),
+		)
+		.await
+		.unwrap();
+		let _ = locked_tx.send(());
+		let _ = release_rx.await;
+		other.rollback().await.unwrap();
+	});
+	locked_rx.await.unwrap();
 	let dispatches = async || -> Vec<String> {
 		sqlx::query_scalar(
 			&Query::select()
@@ -10249,7 +10270,8 @@ async fn a_busy_budget_delays_a_reservation_without_aborting_its_attempt(
 			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 		}
 		tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-		other.rollback().await.unwrap();
+		let _ = release_tx.send(());
+		holder.await.unwrap();
 	};
 	tokio::time::timeout(std::time::Duration::from_secs(180), async {
 		tokio::join!(step_to_model_request(&p, 1), release)
@@ -12831,7 +12853,7 @@ async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 			.fetch_one(store.pool.fixture_driver())
 			.await
 			.unwrap();
-			assert_eq!(disposition, "failed");
+			assert_eq!(disposition, "could_not");
 		}
 	}
 	// Cancel reports an already terminal semantic outcome without rewriting it.
@@ -14431,12 +14453,19 @@ async fn a_run_on_another_node_abandons_the_unassigned_task_it_created(
 	})
 	.await
 	.unwrap();
+	let reports = snapshot
+		.messages
+		.iter()
+		.filter_map(|message| message.completion.as_ref())
+		.flat_map(|completion| &completion.report)
+		.collect::<Vec<_>>();
 	assert!(
-		snapshot
-			.messages
-			.iter()
-			.any(|message| message.completion.is_some()
-				&& message.content.contains("Remote subtask"))
+		matches!(
+			reports.as_slice(),
+			[aidash_domain::agent_result::CompletionNotice::Abandoned { titles, .. }]
+				if titles.iter().any(|title| title.contains("Remote subtask"))
+		),
+		"{reports:?}"
 	);
 	p.close().await;
 }

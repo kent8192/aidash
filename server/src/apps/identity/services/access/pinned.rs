@@ -102,7 +102,11 @@ impl PinnedAuthority {
 				aidash_domain::ForbiddenReason::WrongScope,
 			));
 		}
-		let snapshot = self.identity.lock_with_mode(tx, false).await?;
+		let snapshot = if self.read_run.is_some() {
+			self.identity.lock_saved(tx).await?
+		} else {
+			self.identity.lock_with_mode(tx, false).await?
+		};
 		let mut access = Access::borrow(
 			tx,
 			&self.node_id,
@@ -133,7 +137,12 @@ impl PinnedAuthority {
 					&self.node_id,
 					self.wire.clone(),
 					&self.identity,
-					super::Proof::Now { exclusive: false },
+					// Only a Run may act without a credential of its own (#2744).
+					if self.read_run.is_some() {
+						super::Proof::Saved
+					} else {
+						super::Proof::Now { exclusive: false }
+					},
 				)
 				.await?;
 				self.resume(&mut access);

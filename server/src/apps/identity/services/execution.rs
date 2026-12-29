@@ -7011,7 +7011,12 @@ impl Guard {
 	) -> Result<()> {
 		if let Some(remote) = self.authority.remote() {
 			let home = crate::federation::Home::new(remote.clone(), self.run.clone());
-			let request = home.human_request_by_id(outside, id).await?;
+			let request = self
+				.authority
+				.outside_transaction(outside, async |outside| {
+					home.human_request_by_id(outside, id).await
+				})
+				.await??;
 			if request.run_id != self.run.id || request.thread_id != self.run.thread_id {
 				return Err(Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::WrongScope,
@@ -7358,9 +7363,7 @@ pub async fn suspension_paused(f: &Federation, identity: &SubjectIdentity) -> Re
 							.await
 							.map_err(reinhardt::core::exception::Error::from)?
 							.into_iter()
-							.filter(|run| {
-								run.pending.0["recovery"]["account_suspension_epoch"].is_u64()
-							})
+							.filter(|run| run.suspension_epoch().is_some())
 							.map(|run| run.id)
 							.collect()
 					};

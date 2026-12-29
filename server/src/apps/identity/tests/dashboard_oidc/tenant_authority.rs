@@ -2610,7 +2610,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 					let current = aidash_server::database::test_root(async |outside| f.store.run(outside, &TEST_FIXTURE, run).await).await.unwrap();
 					if (name == "goal_propose" && current.recovery.team_wait)
 						|| current.context.events().any(|event| {
-							matches!(event, ContextEvent::Tool { call, .. } if call.name == name)
+							matches!(event, ContextEvent::Tool { call, .. } if call.name == name || call.id == name)
 						})
 					{
 						return current;
@@ -2757,32 +2757,66 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 			.unwrap()
 			.last()
 			.map_or(0, |input| input.seq);
-	let pending = common::tool_pending(
-		json!({"response":{"tool_calls":tool_calls},"included_input_seq":notice}),
-	);
-	let mut tx = f
-		.store
-		.pool
-		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+	// `epoch` numbers the model response the calls stand for. It is part of the
+	// idempotency key of each call.
+	let stage = async |epoch: i64,
+	                   tool_calls: Vec<Value>,
+	                   exposure: &aidash_domain::exposure::ExposureState| {
+		let pending = common::tool_pending(
+			json!({"response":{"tool_calls":tool_calls},"response_epoch":epoch,"included_input_seq":notice}),
+		);
+		let exposure = serde_json::to_value(exposure).unwrap();
+		let mut tx = f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), "TOOL_CALL")
+					.value(Alias::new("pending"), pending)
+					.value_expr(
+						Alias::new("context"),
+						Expr::cust_with_values(
+							"jsonb_set(context, '{exposure}', ?)",
+							[Expr::value(exposure)],
+						),
+					)
+					.value(Alias::new("observed_input_seq"), notice)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+			},
+		)
 		.await
 		.unwrap();
-	aidash_server::database::lock_order::execute_update_for_mode(
-		tx.as_mut(),
-		aidash_server::database::lock_order::LockResource::TaskExecutions,
-		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
-		aidash_server::database::lock_order::LockMode::Update,
-		true,
-		|update| {
-			update
-				.value(Alias::new("phase"), "TOOL_CALL")
-				.value(Alias::new("pending"), pending)
-				.value(Alias::new("observed_input_seq"), notice)
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
-		},
+		tx.commit().await.unwrap();
+	};
+	// These two Bindings are deferred: a call needs a Load from an earlier
+	// response, which the next inference would apply.
+	stage(
+		100,
+		vec![
+			json!({"id":"load-catalog","name":"capability_load","arguments":{"alias":"aidash_api_catalog"}}),
+			json!({"id":"load-instructions","name":"capability_load","arguments":{"alias":"tenant_instructions_set"}}),
+		],
+		&run.context.exposure,
 	)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
+	.await;
+	advance_call(run.id, "load-catalog").await;
+	let mut exposure = advance_call(run.id, "load-instructions")
+		.await
+		.context
+		.exposure
+		.clone();
+	exposure.activate();
+	assert_eq!(exposure.loaded.len(), 2, "{exposure:?}");
+	stage(101, tool_calls, &exposure).await;
 	for (name, _, field, expected) in calls {
 		let current = advance_call(run.id, name).await;
 		let result = current

@@ -437,6 +437,11 @@ pub(crate) async fn steer(
 	input: Steer,
 ) -> Result<Steered> {
 	let (result, tenant) = with_access(outside, &f, actor, async |access| {
+		crate::apps::workspaces::repositories::conducted::hold_of_run(
+			&mut access.tx,
+			input.expected_run_id,
+		)
+		.await?;
 		let area = sessions::load(access, id).await?;
 		let digest = crate::registry::digest(&json!(["steer", id, input]));
 		let (result, tenant) = if let Some(result) =

@@ -8558,16 +8558,14 @@ tx.as_mut(),
 						Expr::value(input_key).into(),
 					],
 				));
-			crate::database::lock_order::query_optional(
+			crate::database::lock_order::late::query_optional(
 				tx.as_mut(),
 				crate::database::lock_order::LockResource::RemoteRunMessageFences,
 				vec![crate::database::lock_order::LockKey::Text(format!(
 					"{task_id}:{run_id}:{input_key}"
 				))],
 				crate::database::lock_order::LockMode::Update,
-				None,
 				fence_query,
-				None,
 			)
 			.await?
 			.map(|row| {
@@ -8887,16 +8885,14 @@ tx.as_mut(),
 						Expr::value(key).into(),
 					],
 				));
-			crate::database::lock_order::query_optional(
+			crate::database::lock_order::late::query_optional(
 				tx.as_mut(),
 				crate::database::lock_order::LockResource::RemoteRunMessageFences,
 				vec![crate::database::lock_order::LockKey::Text(format!(
 					"{task_id}:{run_id}:{key}"
 				))],
 				crate::database::lock_order::LockMode::Update,
-				None,
 				fence_query,
-				None,
 			)
 			.await?
 			.map(|row| {
