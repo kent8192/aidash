@@ -2198,6 +2198,8 @@ fn prepared_activation(
 				.filter(|name| *name != "task_wait")
 				.collect::<Vec<_>>()
 		);
+		// The scripted model calls task_wait without loading it first.
+		crate::common::expose_every_tool(f.config.deployment.as_str(), &mut agent.config);
 		crate::common::register_entry(&f.registry, &tenant, agent.clone()).await;
 		common::approve_agent(f, "acme", &agent).await;
 		let settings = Settings {
