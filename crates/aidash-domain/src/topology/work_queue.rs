@@ -268,6 +268,12 @@ impl AimdScaler {
 		limit
 	}
 
+	/// Whether a full window still grows by itself, after a quiet round at the latest.
+	fn may_grow(&self) -> bool {
+		self.max_concurrency
+			.is_none_or(|cap| self.effective_limit() < cap)
+	}
+
 	fn reset_round(&mut self, now: DateTime<Utc>) {
 		self.responses_in_round = 0;
 		self.round_started_at = Some(now);
@@ -1268,16 +1274,9 @@ impl WorkQueueState {
 			.count()
 	}
 
-	/// Items that occupy a slot: the running ones, and those that wait while
-	/// one of their Participants still works.
+	/// The number of items that occupy a slot.
 	pub fn running_count(&self) -> usize {
-		self.items
-			.values()
-			.filter(|item| {
-				item.status == QueueItemStatus::Running
-					|| (item.keeps_slot && !item.status.is_terminal())
-			})
-			.count()
+		self.items.values().filter(|item| item.holds_slot()).count()
 	}
 
 	/// Whether every allowed slot is running (the `window_full` evaluation signal).
@@ -2417,6 +2416,12 @@ impl QueueItemRecord {
 		self.parked_intervention_id = None;
 		self.parked_intervention_generation = None;
 		self.parked_intervention_kind = None;
+	}
+
+	/// Whether the item occupies a slot: it runs, or it waits while one of its
+	/// Participants still works.
+	fn holds_slot(&self) -> bool {
+		self.status == QueueItemStatus::Running || (self.keeps_slot && !self.status.is_terminal())
 	}
 
 	/// Whether the item waits for a profile hold or for a reconciliation.
@@ -4456,23 +4461,48 @@ mod tests {
 		.unwrap();
 		let outlook =
 			|q: &WorkQueueState, now| QueueOutlook::new(None, &doc, q, &BTreeMap::new(), now);
-		let starts = QueueOutlook {
-			starts: true,
-			..Default::default()
-		};
-		assert_eq!(outlook(&q, t(0)), starts);
-		// While the sample runs, the rest of the wave waits for it alone.
-		let attempt_id = start_attempt(&mut q, "a", t(0));
-		q.items.get_mut("a").unwrap().status = QueueItemStatus::Running;
+		let item = |id: &str| WaitNode::queue_item("wave", id);
+		// The sample starts. It alone lets others start.
 		assert_eq!(
 			outlook(&q, t(0)),
 			QueueOutlook {
-				under_way: vec![WaitNode::queue_item("wave", "a")],
+				starts: true,
+				waiting: ["a", "b", "c"].map(item).to_vec(),
+				..Default::default()
+			}
+		);
+		let attempt_id = start_attempt(&mut q, "a", t(0));
+		q.items.get_mut("a").unwrap().status = QueueItemStatus::Running;
+		let rest = QueueOutlook {
+			waiting: ["b", "c"].map(item).to_vec(),
+			..Default::default()
+		};
+		assert_eq!(
+			outlook(&q, t(0)),
+			QueueOutlook {
+				under_way: vec![item("a")],
+				..rest.clone()
+			}
+		);
+		// While it waits for a correction it has no slot, but still starts first.
+		let mut parked = q.clone();
+		let sample = parked.items.get_mut("a").unwrap();
+		(sample.status, sample.awaiting_correction) = (QueueItemStatus::Pending, true);
+		assert_eq!(
+			outlook(&parked, t(0)),
+			QueueOutlook {
+				takes_more: true,
+				waiting: ["a", "b", "c"].map(item).to_vec(),
 				..Default::default()
 			}
 		);
 		// The host checks a settled sample, and again while nobody can read it.
 		end_attempt(&mut q, "a", attempt_id, AttemptEnd::Succeeded, t(0));
+		let starts = QueueOutlook {
+			starts: true,
+			takes_more: true,
+			..rest.clone()
+		};
 		assert_eq!(outlook(&q, t(0)), starts);
 		conclude(
 			&mut q,
@@ -4485,8 +4515,8 @@ mod tests {
 		assert_eq!(
 			outlook(&q, t(60)),
 			QueueOutlook {
-				held: vec![WaitNode::queue_item("wave", "b")],
-				..Default::default()
+				held: vec![item("b")],
+				..rest
 			}
 		);
 	}

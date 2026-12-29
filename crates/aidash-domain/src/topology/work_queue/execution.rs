@@ -535,6 +535,12 @@ impl ItemExecution {
 					.any(|p| p.status == ItemParticipantStatus::RetryPending))
 	}
 
+	/// Whether the reply to the item's Back Pass is here. The item then needs a
+	/// slot of its queue again.
+	pub fn correction_ready(&self) -> bool {
+		self.phase == ItemPhase::WaitingForCorrection && !self.pending_notices.is_empty()
+	}
+
 	/// What the current attempt runs with, or `None` while the item is unstarted.
 	pub fn pinned(&self) -> Option<&PinnedRevision> {
 		match &self.attempt {

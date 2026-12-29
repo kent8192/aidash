@@ -10,17 +10,21 @@ use crate::{
 	external_agent::ProfileHoldKind,
 	intervention,
 	run_state::{
-		HumanWaitKind, IdentityAutoRecoveryKind, PauseOwner, TimerWaitKind, WaitResolver,
-		WaitResolverSummary,
+		FailureTarget, HumanWaitKind, IdentityAutoRecoveryKind, PauseOwner, TimerWaitKind,
+		WaitResolver, WaitResolverSummary,
 	},
 	topology::{
+		Topology,
 		team::deadlock::{
 			ProgressGap, ProgressOwner, WaitGraph, WaitKind, WaitNode, affected_items,
 		},
-		work_queue::QueueOutlook,
+		work_queue::{BreakerHold, QueueItemStatus, QueueOutlook, WorkQueueState},
 	},
 };
 use chrono::{DateTime, TimeZone, Utc};
+use rstest::rstest;
+use serde_json::{from_value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 const CARD: Uuid = Uuid::from_u128(0xca7d);
@@ -725,6 +729,44 @@ fn queue_item(graph: &mut WaitGraph, item_id: &str, reader: ProgressOwner) -> Wa
 	item
 }
 
+/// A team whose Threads hand work on along `passes`. `reader` works in the queue
+/// `pages` and `checker` in the queue `checks`.
+fn team(passes: &[[&str; 2]]) -> Topology {
+	let threads: Vec<_> = passes
+		.iter()
+		.map(|[from, to]| {
+			json!({
+				"id": format!("{from}-{to}"), "participants": [from, to], "writers": [from],
+				"ask": [], "pass": [[from, to]], "why": "Hand on"
+			})
+		})
+		.collect();
+	let queues = [("pages", "reader"), ("checks", "checker")].map(|(queue, member)| {
+		json!({
+			"queue": queue, "members": [member], "completion_criteria": "Done", "why": "Share"
+		})
+	});
+	from_value(json!({
+		"participants": [], "threads": threads, "entry_points": [], "exit_points": [],
+		"why_entry_exit": "One batch", "load_balancing": queues
+	}))
+	.unwrap()
+}
+
+/// The outlook of `queue` in the first Subnode, whose team is `team`.
+fn outlook(team: &Topology, queue: &WorkQueueState) -> QueueOutlook {
+	QueueOutlook::new(Some(FIRST), team, queue, &BTreeMap::new(), at())
+}
+
+/// The awaited queue `pages` of `team` with these items under way.
+fn pages(team: &Topology, under_way: &[&WaitNode]) -> QueueOutlook {
+	QueueOutlook {
+		awaited: true,
+		under_way: under_way.iter().copied().cloned().collect(),
+		..outlook(team, &WorkQueueState::new("pages", None))
+	}
+}
+
 #[test]
 fn a_wait_rests_on_one_item_that_goes_on_without_the_conductor() {
 	let ledger = ledger();
@@ -780,26 +822,24 @@ fn a_wait_rests_on_one_item_that_goes_on_without_the_conductor() {
 fn a_seat_that_waits_for_a_queue_goes_on_with_the_queue() {
 	let ledger = ledger();
 	let mut graph = WaitGraph::default();
-	let seats = ["collector", "feeder", "idle"].map(|name| seat(FIRST, name));
+	let seats = ["collector", "feeder", "idle", "asker"].map(|name| seat(FIRST, name));
 	for seat in &seats {
 		graph.register_node(seat.clone(), asleep());
 	}
-	let [collector, feeder, idle] = seats;
+	let [collector, feeder, idle, asker] = seats;
 	let reading = queue_item(&mut graph, "p1", ProgressOwner::Runnable);
 	let asking = queue_item(&mut graph, "p2", awaiting_decision());
-	for item in [&reading, &asking] {
+	for (feeder, item) in [(&feeder, &reading), (&feeder, &asking), (&asker, &asking)] {
 		graph.add_downstream_wait(feeder.clone(), item.clone(), "the feeder's wave");
 	}
+	let lost = seat(FIRST, "lost");
+	graph.register_node(lost.clone(), ProgressOwner::Unbound);
+	graph.add_edge(asker.clone(), lost, WaitKind::Ask, "a lost seat's answer");
+	let team = team(&[["reader", "collector"]]);
 	let judge = |under_way: &[&WaitNode], awaits: &[&WaitNode]| {
-		let queue = QueueOutlook {
-			awaited: true,
-			under_way: under_way.iter().copied().cloned().collect(),
-			behind: vec![collector.clone()],
-			..Default::default()
-		};
 		let awaits: Vec<_> = awaits.iter().copied().cloned().collect();
 		CardWaitSnapshot::new(&ledger, graph.clone())
-			.with_queues(vec![queue])
+			.with_queues(vec![pages(&team, under_way)])
 			.evaluate(abandon(AbandoningWait::TeamWait, &awaits))
 			.map(|_| ())
 			.map_err(|denial| {
@@ -808,15 +848,19 @@ fn a_seat_that_waits_for_a_queue_goes_on_with_the_queue() {
 					.collect::<Vec<_>>()
 			})
 	};
-	use ProgressGap::{ConductorOnly, NoIndependentProof};
+	use ProgressGap::{ConductorOnly, MissingOwner, NoIndependentProof};
 
 	// The collector holds one result and sleeps until the next, and the feeder
 	// until its whole wave is over.
 	assert_eq!(judge(&[&reading, &asking], &[&collector, &feeder]), Ok(()));
-	// A seat no result reaches sleeps for something else.
+	// A seat no result reaches sleeps for something else, and a feeder may wait
+	// for more than its wave.
 	assert_eq!(
-		judge(&[&reading, &asking], &[&collector, &idle]),
-		Err(vec![(idle.clone(), NoIndependentProof)])
+		judge(&[&reading, &asking], &[&collector, &idle, &asker]),
+		Err(vec![
+			(idle.clone(), NoIndependentProof),
+			(asker.clone(), MissingOwner)
+		])
 	);
 	// No result comes any more before the Conductor decides.
 	assert_eq!(
@@ -830,33 +874,23 @@ fn a_seat_that_waits_for_a_queue_goes_on_with_the_queue() {
 }
 
 /// A sleeping seat of the first Subnode that joins the piece of its collector.
-fn join_on_collector(graph: &mut WaitGraph, collector_owner: ProgressOwner) -> [WaitNode; 2] {
+fn join_on_collector(graph: &mut WaitGraph, collector_owner: ProgressOwner) {
 	let [join, collector] = ["join", "collector"].map(|name| seat(FIRST, name));
 	graph.register_node(join.clone(), asleep());
 	graph.register_node(collector.clone(), collector_owner);
-	graph.add_edge(
-		join.clone(),
-		collector.clone(),
-		WaitKind::Join,
-		"the collector's piece",
-	);
-	[join, collector]
+	graph.add_edge(join, collector, WaitKind::Join, "the collector's piece");
 }
 
 #[test]
 fn a_moving_queue_does_not_stand_in_for_a_join_branch_that_takes_no_result() {
 	let ledger = ledger();
+	let team = team(&[["reader", "collector"], ["collector", "join"]]);
 	let judge = |branch: ProgressOwner, awaits: &[WaitNode]| {
 		let mut graph = WaitGraph::default();
-		let behind = join_on_collector(&mut graph, branch).to_vec();
-		let queue = QueueOutlook {
-			awaited: true,
-			under_way: vec![queue_item(&mut graph, "p1", ProgressOwner::Runnable)],
-			behind,
-			..Default::default()
-		};
+		join_on_collector(&mut graph, branch);
+		let reading = queue_item(&mut graph, "p1", ProgressOwner::Runnable);
 		CardWaitSnapshot::new(&ledger, graph)
-			.with_queues(vec![queue])
+			.with_queues(vec![pages(&team, &[&reading])])
 			.evaluate(abandon(AbandoningWait::TeamWait, awaits))
 			.map(|_| ())
 	};
@@ -878,20 +912,209 @@ fn a_moving_queue_does_not_stand_in_for_a_join_branch_that_takes_no_result() {
 	}
 }
 
+/// The seats a refusal ends at: of the awaited seats, then of the Join branches.
+fn blockers(denial: &ConductorWaitDenial) -> [Vec<WaitNode>; 2] {
+	[denial.missing_progress(), denial.missing_join_branches()].map(|gaps| {
+		let blockers = gaps.iter().map(|gap| gap.terminal_blocker.clone());
+		blockers.collect()
+	})
+}
+
+#[test]
+fn a_result_goes_further_only_through_seats_that_hand_it_on() {
+	let ledger = ledger();
+	let [writer, join] = ["writer", "join"].map(|name| seat(FIRST, name));
+	// Each of `between` is on a route of its own from the queue to the writer.
+	let judge = |between: &[ProgressOwner]| {
+		let mut graph = WaitGraph::default();
+		let names: Vec<_> = (1..=between.len()).map(|n| format!("editor-{n}")).collect();
+		for (name, owner) in names.iter().zip(between) {
+			graph.register_node(seat(FIRST, name), owner.clone());
+		}
+		for seat in [&writer, &join] {
+			graph.register_node(seat.clone(), asleep());
+		}
+		graph.add_edge(
+			join.clone(),
+			writer.clone(),
+			WaitKind::Join,
+			"the writer's piece",
+		);
+		let reading = queue_item(&mut graph, "p1", ProgressOwner::Runnable);
+		let passes: Vec<_> = names
+			.iter()
+			.flat_map(|name| [["reader", name], [name, "writer"]])
+			.collect();
+		CardWaitSnapshot::new(&ledger, graph)
+			.with_queues(vec![pages(&team(&passes), &[&reading])])
+			.evaluate(abandon(
+				AbandoningWait::TeamWait,
+				std::slice::from_ref(&writer),
+			))
+			.map(|_| ())
+			.map_err(|denial| blockers(&denial))
+	};
+	let waits_for = ProgressOwner::Resolver;
+	let answer = waits_for(WaitResolverSummary::HumanRequest {
+		answer_by: None,
+		human: HumanWaitKind::Question,
+	});
+	for owner in [ProgressOwner::Runnable, asleep(), answer] {
+		assert_eq!(judge(std::slice::from_ref(&owner)), Ok(()), "{owner:?}");
+	}
+
+	// The Run of these ended or is about to, or they never go on by themselves.
+	let ended = ProgressOwner::Terminal;
+	let failing = waits_for(WaitResolverSummary::Timer {
+		wake_at: at(),
+		timer: TimerWaitKind::FailureDelivery(FailureTarget::Failed),
+	});
+	let parked = waits_for(WaitResolverSummary::PendingConductorDelivery);
+	let stuck = Err([vec![writer.clone()], vec![writer.clone()]]);
+	for owner in [
+		ended.clone(),
+		failing,
+		ProgressOwner::HumanProtectedStop,
+		ProgressOwner::Missing,
+		ProgressOwner::ConductorDispatch,
+		ProgressOwner::Unbound,
+		parked,
+	] {
+		assert_eq!(judge(std::slice::from_ref(&owner)), stuck, "{owner:?}");
+	}
+
+	// One route that still works is enough.
+	assert_eq!(judge(&[ended.clone(), asleep()]), Ok(()));
+	assert_eq!(judge(&[ended.clone(), ended]), stuck);
+}
+
+/// Give `checks` one more item.
+fn enqueue(checks: &mut WorkQueueState, item_id: &str) {
+	let item = from_value(json!({"item_id": item_id, "instruction": "Check"})).unwrap();
+	checks.enqueue_wave("checker", None, vec![item]).unwrap();
+}
+
+/// The item `c1` of `checks` holds a slot and stands still.
+fn one_stands_still(checks: &mut WorkQueueState) {
+	enqueue(checks, "c1");
+	checks.items.get_mut("c1").unwrap().status = QueueItemStatus::Running;
+}
+
+/// Nothing in `checks` starts before the Conductor resumes it.
+fn conductor_holds(checks: &mut WorkQueueState) {
+	checks.circuit_breaker.hold = Some(BreakerHold {
+		reason: "five failures".into(),
+		failed_items: BTreeSet::from(["c0".into()]),
+	});
+}
+
+#[rstest]
+#[case::with_a_free_slot(1, |_: &mut WorkQueueState| {}, true)]
+#[case::whose_full_window_still_grows(2, one_stands_still, true)]
+#[case::full_of_items_that_stand_still(1, one_stands_still, false)]
+#[case::that_the_conductor_holds(1, conductor_holds, false)]
+#[case::that_the_conductor_holds_while_a_sign_in_is_missing(1, |checks: &mut WorkQueueState| {
+	conductor_holds(checks);
+	if let Some(next) = checks.items.get_mut("c2") {
+		next.status = QueueItemStatus::WaitingSignIn;
+	}
+}, false)]
+#[case::that_a_person_closed(1, |checks: &mut WorkQueueState| checks.stopped = true, false)]
+fn a_queue_carries_others_along_only_while_it_starts_items(
+	#[case] limit: u32,
+	#[case] change: fn(&mut WorkQueueState),
+	#[case] starts: bool,
+) {
+	let ledger = ledger();
+	let team = team(&[["reader", "checker"], ["checker", "writer"]]);
+	let [feeder, writer] = ["feeder", "writer"].map(|name| seat(FIRST, name));
+	let next = WaitNode::QueueItem {
+		subnode: Some(FIRST),
+		queue: "checks".into(),
+		item_id: "c2".into(),
+	};
+	let mut graph = WaitGraph::default();
+	for seat in [&feeder, &writer] {
+		graph.register_node(seat.clone(), asleep());
+	}
+	let reading = queue_item(&mut graph, "p1", ProgressOwner::Runnable);
+	graph.register_node(next.clone(), ProgressOwner::Runnable);
+	graph.add_downstream_wait(feeder.clone(), next.clone(), "the feeder's wave");
+	let judge = |queues: Vec<QueueOutlook>, awaited: &WaitNode| {
+		CardWaitSnapshot::new(&ledger, graph.clone())
+			.with_queues(queues)
+			.evaluate(abandon(
+				AbandoningWait::TeamWait,
+				std::slice::from_ref(awaited),
+			))
+			.err()
+			.map(|denial| denial.missing_progress()[0].terminal_blocker.clone())
+	};
+
+	// The writer waits for results of `pages` that go through `checks`.
+	let mut checks = WorkQueueState::new("checks", Some(limit));
+	change(&mut checks);
+	let queues = vec![pages(&team, &[&reading]), outlook(&team, &checks)];
+	let behind = judge(queues, &writer);
+	// The feeder waits for an item of `checks` that has no slot yet.
+	let mut checks = WorkQueueState::new("checks", Some(limit));
+	enqueue(&mut checks, "c2");
+	change(&mut checks);
+	let in_front = judge(vec![outlook(&team, &checks)], &feeder);
+
+	let stuck = |node| (!starts).then_some(node);
+	assert_eq!([behind, in_front], [stuck(writer), stuck(next)]);
+}
+
+#[test]
+fn an_item_waits_for_its_correction_with_the_queue_that_makes_it() {
+	let ledger = ledger();
+	let team = team(&[["reader", "checker"]]);
+	// `checks` gave the result of `pages` back, and `p1` corrects it.
+	let mut checks = WorkQueueState::new("checks", Some(1));
+	enqueue(&mut checks, "c1");
+	checks.items.get_mut("c1").unwrap().awaiting_correction = true;
+	let given_back = WaitNode::QueueItem {
+		subnode: Some(FIRST),
+		queue: "checks".into(),
+		item_id: "c1".into(),
+	};
+	let judge = |reader| {
+		let mut graph = WaitGraph::default();
+		graph.register_node(given_back.clone(), ProgressOwner::Runnable);
+		let correction = queue_item(&mut graph, "p1", reader);
+		let queues = vec![outlook(&team, &checks), pages(&team, &[&correction])];
+		CardWaitSnapshot::new(&ledger, graph)
+			.with_queues(queues)
+			.evaluate(abandon(
+				AbandoningWait::TeamWait,
+				std::slice::from_ref(&given_back),
+			))
+			.map(|_| correction)
+	};
+	let correction = judge(ProgressOwner::Runnable).expect("the correction is under way");
+	let denial = judge(awaiting_decision()).expect_err("the correction waits for the Conductor");
+	let stuck: Vec<_> = denial
+		.missing_progress()
+		.iter()
+		.map(|wait| &wait.node)
+		.collect();
+	assert_eq!(stuck, [&given_back, &correction]);
+}
+
 #[test]
 fn a_queue_of_another_team_backs_no_wait_but_keeps_its_own_seats_going() {
 	let ledger = ledger();
 	let mut graph = WaitGraph::default();
 	graph.register_node(seat(SECOND, "busy"), ProgressOwner::Runnable);
-	let behind = join_on_collector(&mut graph, asleep()).to_vec();
+	join_on_collector(&mut graph, asleep());
 	let reading = queue_item(&mut graph, "p1", ProgressOwner::Runnable);
 	let asking = queue_item(&mut graph, "p2", awaiting_decision());
+	let team = team(&[["reader", "collector"], ["collector", "join"]]);
 	let judge = |awaited, item: &WaitNode, awaits: &[WaitNode]| {
 		let queue = QueueOutlook {
 			awaited,
-			under_way: vec![item.clone()],
-			behind: behind.clone(),
-			..Default::default()
+			..pages(&team, &[item])
 		};
 		CardWaitSnapshot::new(&ledger, graph.clone())
 			.with_queues(vec![queue])

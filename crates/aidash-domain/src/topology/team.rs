@@ -2228,20 +2228,13 @@ pub fn outside_recipients(doc: &Topology, queue: &str) -> BTreeSet<String> {
 		.collect()
 }
 
-/// The Participants outside `queue` that its results reach, handed on by
-/// others or not.
-pub fn seats_behind(doc: &Topology, queue: &str) -> BTreeSet<String> {
-	let edges = routes(doc);
-	let mut todo = Vec::from_iter(outside_recipients(doc, queue));
-	let mut seats = BTreeSet::new();
-	while let Some(from) = todo.pop() {
-		let next = edges.iter().filter(|e| e.from == from && e.back.is_none());
-		if !seats.contains(&from) {
-			todo.extend(next.map(|e| e.to.to_owned()));
-			seats.insert(from);
-		}
-	}
-	seats
+/// Who hands work on to whom. A Back Pass returns work instead.
+pub fn forward_passes(doc: &Topology) -> BTreeSet<[&str; 2]> {
+	routes(doc)
+		.into_iter()
+		.filter(|route| route.back.is_none())
+		.map(|route| [route.from, route.to])
+		.collect()
 }
 
 /// Upstream feeders outside all Work Queues may enqueue waves into a Work Queue.

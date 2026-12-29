@@ -5,14 +5,10 @@ use super::{
 	execution::{ItemExecution, ItemParticipantStatus, ItemPhase},
 };
 use crate::{
-	run_state::WaitResolverSummary,
 	settlement::QueueAdmissionDecision,
 	topology::{
 		Topology,
-		team::{
-			deadlock::{ProgressGap, ProgressOwner, UnprovenWait, WaitGraph, WaitNode},
-			seats_behind,
-		},
+		team::{deadlock::WaitNode, forward_passes},
 	},
 };
 use chrono::{DateTime, Utc};
@@ -28,13 +24,32 @@ pub struct QueueOutlook {
 	/// A queue starts its next item itself: now, or once a person, a timer or
 	/// the host lifts what stops it.
 	pub starts: bool,
-	/// Items under way. Whoever holds one says whether it goes on.
+	/// It would start the next result that reaches it in the same way: a new
+	/// item, or the correction that one of its items waits for.
+	pub takes_more: bool,
+	/// Items that do not need a slot next. Whoever holds one says whether it
+	/// goes on.
 	pub under_way: Vec<WaitNode>,
+	/// Items that need a slot. They start only if their queue goes on.
+	pub waiting: Vec<WaitNode>,
 	/// Items that stay until the Conductor decides. One item stands for all that
 	/// wait behind the same hold of their queue.
 	pub held: Vec<WaitNode>,
-	/// The seats outside the queue that its results reach.
-	pub behind: Vec<WaitNode>,
+	/// The seats that work on its items.
+	pub members: Vec<WaitNode>,
+	/// Who hands work on to whom in its team.
+	pub passes: Vec<[WaitNode; 2]>,
+}
+
+/// What lets an item start that waits at the gate of its queue. When several holds
+/// are in front of it, the one that is listed last here decides.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Gate {
+	/// The queue itself, now or once a person, a timer or the host lifts a hold.
+	Queue,
+	/// The end of an item under way. A closed queue starts nothing more.
+	Others,
+	Conductor,
 }
 
 impl QueueOutlook {
@@ -45,6 +60,8 @@ impl QueueOutlook {
 		executions: &BTreeMap<String, ItemExecution>,
 		now: DateTime<Utc>,
 	) -> Self {
+		use ItemActivity::{Runnable, Suspended, Terminal};
+		use ItemWaitResolver as Wait;
 		use QueueAdmissionDecision::{
 			HoldForPilotRepair, HoldWaitingForPilot, RequireIntervention,
 		};
@@ -54,55 +71,96 @@ impl QueueOutlook {
 			queue: queue.queue.clone(),
 			item_id: item_id.to_owned(),
 		};
-		let mut outlook = Self {
-			behind: seats_behind(doc, &queue.queue)
-				.into_iter()
-				.map(|participant| WaitNode::TeamParticipant {
-					subnode,
-					participant,
-				})
-				.collect(),
-			..Self::default()
+		let seat = |participant: &str| WaitNode::TeamParticipant {
+			subnode,
+			participant: participant.to_owned(),
 		};
 		let sample_open = queue
 			.items
 			.values()
 			.any(|item| !item.status.is_terminal() && queue.is_pilot_item(&item.item_id));
+		let gate = |hold: Hold| match hold {
+			Hold::CircuitBreakerOpen if queue.circuit_breaker.person_required() => Gate::Queue,
+			// Any other Breaker Hold is read below.
+			Hold::QueueClosed | Hold::CircuitBreakerOpen => Gate::Others,
+			Hold::TaintedInput => Gate::Conductor,
+			Hold::PilotGate(decision) => match *decision {
+				RequireIntervention { .. } => Gate::Conductor,
+				HoldWaitingForPilot { .. } | HoldForPilotRepair { .. } if sample_open => {
+					Gate::Others
+				}
+				// The host checks the sample or picks the next one.
+				_ => Gate::Queue,
+			},
+			Hold::InterventionHold(_)
+			| Hold::SignInHold(_)
+			| Hold::OutageHold(_)
+			| Hold::BudgetRefused
+			| Hold::CapacityWaiting
+			| Hold::DispatchHoldUntil { .. }
+			| Hold::ConcurrencyWindowFull { .. } => Gate::Queue,
+		};
+		// The host widens a full window by itself, up to the limit that a person set.
+		let at_limit = queue.window_full() && !queue.scaler.may_grow();
+		let opens = |item_id: &str| {
+			let holds = [queue.admission_wait_at(now), queue.item_wait(item_id, now)];
+			let gates = holds.into_iter().flatten().map(gate);
+			gates
+				.chain(at_limit.then_some(Gate::Others))
+				.max()
+				.unwrap_or(Gate::Queue)
+		};
+		let members = doc
+			.load_balancing
+			.iter()
+			.filter(|entry| entry.queue == queue.queue)
+			.flat_map(|entry| &entry.members);
+		let mut outlook = Self {
+			// No item has an empty ID.
+			takes_more: opens("") == Gate::Queue,
+			members: members.map(|name| seat(name)).collect(),
+			passes: forward_passes(doc)
+				.into_iter()
+				.map(|pass| pass.map(seat))
+				.collect(),
+			..Self::default()
+		};
 		let mut next_held = None;
 		for item in queue.items.values() {
-			let exec = executions.get(&item.item_id);
-			match queue.item_activity(item, exec, &BTreeMap::new(), now) {
-				ItemActivity::Terminal => {}
-				ItemActivity::Suspended(ItemWaitResolver::QueueAdmission(hold)) => match hold {
-					// A closed queue starts nothing more, a full one waits for the
-					// items under way, and a Breaker Hold is read below.
-					Hold::QueueClosed
-					| Hold::ConcurrencyWindowFull { .. }
-					| Hold::CircuitBreakerOpen => {}
-					Hold::TaintedInput => next_held = next_held.or(Some(&item.item_id)),
-					Hold::PilotGate(decision) => match *decision {
-						RequireIntervention { .. } => {
-							next_held = next_held.or(Some(&item.item_id));
-						}
-						HoldWaitingForPilot { .. } | HoldForPilotRepair { .. } if sample_open => {}
-						// The host checks the sample or picks the next one.
-						_ => outlook.starts = true,
-					},
-					Hold::InterventionHold(_)
-					| Hold::SignInHold(_)
-					| Hold::OutageHold(_)
-					| Hold::BudgetRefused
-					| Hold::CapacityWaiting
-					| Hold::DispatchHoldUntil { .. } => outlook.starts = true,
+			let id = item.item_id.as_str();
+			let exec = executions.get(id);
+			let activity = queue.item_activity(item, exec, &BTreeMap::new(), now);
+			let list = match activity {
+				Terminal => continue,
+				// It needs a slot, now or once what it waits for is here.
+				Runnable
+				| Suspended(
+					Wait::QueueAdmission(_)
+					| Wait::AwaitingCorrection
+					| Wait::AwaitingRecovery
+					| Wait::ProfileHolds(_)
+					| Wait::OutageHold { .. },
+				) if !item.holds_slot() => match (opens(id), activity) {
+					(Gate::Queue, Runnable | Suspended(Wait::QueueAdmission(_))) => {
+						outlook.starts = true;
+						&mut outlook.waiting
+					}
+					(Gate::Queue, Suspended(Wait::AwaitingCorrection)) => {
+						outlook.takes_more = true;
+						&mut outlook.waiting
+					}
+					// A person, a timer or the host lets it on first.
+					(Gate::Queue, _) => &mut outlook.under_way,
+					(Gate::Others, _) => &mut outlook.waiting,
+					(Gate::Conductor, _) => {
+						next_held = next_held.or(Some(id));
+						&mut outlook.waiting
+					}
 				},
-				ItemActivity::Runnable if item.status == QueueItemStatus::Pending => {
-					outlook.starts = true;
-				}
-				_ if exec.is_some_and(|exec| in_observation_gap(item, exec)) => {
-					outlook.held.push(node(&item.item_id));
-				}
-				_ => outlook.under_way.push(node(&item.item_id)),
-			}
+				_ if exec.is_some_and(|exec| in_observation_gap(item, exec)) => &mut outlook.held,
+				_ => &mut outlook.under_way,
+			};
+			list.push(node(id));
 		}
 		if let Some(hold) = queue.breaker_hold() {
 			if hold.person_required {
@@ -113,25 +171,8 @@ impl QueueOutlook {
 					.extend(hold.failed_items.first().map(|id| node(id)));
 			}
 		}
-		outlook.held.extend(next_held.map(|id| node(id)));
+		outlook.held.extend(next_held.map(node));
 		outlook
-	}
-
-	/// Whether `gap` is only a wait for this queue: of a seat that sleeps until
-	/// the next result, or of a feeder that wants all items of its wave. A seat
-	/// whose Run ended takes no result. One parked for a reply wakes only for that.
-	pub fn explains(&self, gap: &UnprovenWait, graph: &WaitGraph) -> bool {
-		let seat = &gap.terminal_blocker;
-		let sleeps = matches!(
-			graph.owner(seat),
-			Some(ProgressOwner::Resolver(
-				WaitResolverSummary::ActivationWatch { .. }
-			))
-		);
-		(sleeps && gap.gap == ProgressGap::NoIndependentProof && self.behind.contains(seat))
-			|| gap.path.iter().any(|edge| {
-				self.under_way.contains(&edge.blocker) || self.held.contains(&edge.blocker)
-			})
 	}
 }
 

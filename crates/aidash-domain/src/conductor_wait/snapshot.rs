@@ -3,10 +3,7 @@ use super::{
 };
 use crate::{
 	conductor_request::ConductorRequestLedger,
-	topology::{
-		team::deadlock::{ConductorWaitGaps, ProgressGap, UnprovenWait, WaitGraph},
-		work_queue::QueueOutlook,
-	},
+	topology::{team::deadlock::WaitGraph, work_queue::QueueOutlook},
 };
 
 /// One consistent read of a Card: its Conductor Request ledger and its
@@ -75,10 +72,13 @@ impl<'ledger> CardWaitSnapshot<'ledger> {
 		let targets = awaits.as_deref().unwrap_or_default();
 		let open_requests = self.ledger.conductor_may_wait().err().unwrap_or_default();
 		let cycle = self.graph.check_hypothetical_conductor_wait(targets);
-		let mut gaps = self.graph.find_unresolvable_for_conductor_wait(targets);
-		if awaits.is_some() {
-			self.rest_on_queues(&mut gaps);
-		}
+		// A Conductor that completes the Card waits for no queue.
+		let queues = if awaits.is_some() {
+			self.queues.as_slice()
+		} else {
+			&[]
+		};
+		let gaps = self.graph.find_unresolvable_beside_queues(targets, queues);
 		let denial = ConductorWaitDenial {
 			card,
 			denied,
@@ -97,37 +97,6 @@ impl<'ledger> CardWaitSnapshot<'ledger> {
 			Ok(ConductorWaitPermit::grant(card, allowed))
 		} else {
 			Err(Box::new(denial))
-		}
-	}
-
-	/// An awaited queue that goes on without the Conductor backs its wait, whatever
-	/// other items stand still. Any queue that goes on also keeps the seats going
-	/// that only wait for it. When nothing backs the wait, the denial names the
-	/// awaited items that stand still.
-	fn rest_on_queues(&self, gaps: &mut ConductorWaitGaps) {
-		let mut still = Vec::new();
-		for queue in &self.queues {
-			let items = self
-				.graph
-				.find_unresolvable_for_conductor_wait(&queue.under_way);
-			if queue.starts || items.progress_proven {
-				gaps.progress_proven |= queue.awaited;
-				gaps.missing_progress
-					.retain(|gap| !queue.explains(gap, &self.graph));
-				gaps.missing_join_branches
-					.retain(|gap| !queue.explains(gap, &self.graph));
-			} else if queue.awaited {
-				still.extend(items.missing_progress);
-				still.extend(queue.held.iter().map(|item| UnprovenWait {
-					node: item.clone(),
-					terminal_blocker: item.clone(),
-					path: Vec::new(),
-					gap: ProgressGap::ConductorOnly,
-				}));
-			}
-		}
-		if !gaps.progress_proven {
-			gaps.missing_progress.extend(still);
 		}
 	}
 }

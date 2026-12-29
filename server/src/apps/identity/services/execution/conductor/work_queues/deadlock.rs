@@ -720,7 +720,9 @@ mod tests {
 		conductor_request::{ConductorRequestLedger, ConductorSeat},
 		conductor_wait::{AbandoningWait, CardWaitSnapshot, ConductorWaitIntent},
 		registry::EntityRef,
-		topology::{self, journal::UnconfirmedEnd, team::deadlock::ProgressGap},
+		topology::{
+			self, journal::UnconfirmedEnd, team::deadlock::ProgressGap, work_queue::BreakerHold,
+		},
 	};
 	use serde_json::json;
 
@@ -1340,6 +1342,14 @@ mod tests {
 		assert!(!waits(&teams, &[Uuid::new_v4()]));
 	}
 
+	/// The owner of a seat whose Run sleeps until its next input or the ceiling.
+	fn asleep() -> ProgressOwner {
+		ProgressOwner::Resolver(WaitResolverSummary::ActivationWatch {
+			wake_at: chrono::Utc::now(),
+			team_wait: false,
+		})
+	}
+
 	#[test]
 	fn a_conductor_may_wait_while_its_collector_sleeps_until_the_next_result() {
 		let mut state = in_subnode(Uuid::from_u128(0x51));
@@ -1354,16 +1364,36 @@ mod tests {
 		}))
 		.unwrap();
 		reading_item(&mut state, Some(reader), 1);
-		let sleeps = ProgressOwner::Resolver(WaitResolverSummary::ActivationWatch {
-			wake_at: chrono::Utc::now(),
-			team_wait: false,
-		});
-		let owners = BTreeMap::from([(reader, ProgressOwner::Runnable), (collector, sleeps)]);
+		let owners = BTreeMap::from([(reader, ProgressOwner::Runnable), (collector, asleep())]);
 		assert!(may_wait(std::slice::from_ref(&state), &[task], &owners));
 		// The last item is over, so nothing wakes the collector any more.
 		let queue = state.runtime.queues.get_mut("pages").unwrap();
 		queue.state.record_success("p1", None, None);
 		queue.executions.clear();
+		assert!(!may_wait(&[state], &[task], &owners));
+	}
+
+	#[test]
+	fn a_feeder_goes_on_only_while_its_queue_starts_the_rest_of_its_wave() {
+		let mut state = in_subnode(Uuid::from_u128(0x51));
+		let feeder = Uuid::new_v4();
+		let seat = member(Some(feeder));
+		let task = seat.task;
+		state.runtime.members.insert("feeder".into(), seat);
+		let work = &mut state.runtime.work;
+		work.handoff(&state.document, "Start batch").unwrap();
+		reading_item(&mut state, None, 0);
+		let queue = state.runtime.queues.get_mut("pages").unwrap();
+		queue.executions.clear();
+		queue.waiter = Some("feeder".into());
+		let owners = BTreeMap::from([(feeder, asleep())]);
+		assert!(may_wait(std::slice::from_ref(&state), &[task], &owners));
+		// Its item gets no slot before the Conductor resumes the queue.
+		let queue = state.runtime.queues.get_mut("pages").unwrap();
+		queue.state.circuit_breaker.hold = Some(BreakerHold {
+			reason: "five failures".into(),
+			failed_items: BTreeSet::from(["p0".into()]),
+		});
 		assert!(!may_wait(&[state], &[task], &owners));
 	}
 
