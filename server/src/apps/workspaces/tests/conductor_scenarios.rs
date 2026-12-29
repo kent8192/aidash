@@ -3092,12 +3092,14 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			say(r#"{"verdict":"met","reason":"All twelve receipts were checked."}"#),
 		]);
 		if hidden_home_child {
+			// Read before the join: its two sides share one task, and the worker's
+			// step holds that task's only root.
+			let parent =
+				test_root(async |outside| a.store.task(outside, &TEST_FIXTURE, child).await)
+					.await
+					.unwrap();
 			let create = async {
 				completion_fault.entered.notified().await;
-				let parent =
-					test_root(async |outside| a.store.task(outside, &TEST_FIXTURE, child).await)
-						.await
-						.unwrap();
 				let (status, created) = common::post(
 					&aa,
 					&scenario.token,

@@ -366,15 +366,26 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 	let router = {
 		let (released, dispatched, cancels) =
 			(released.clone(), dispatched.clone(), cancels.clone());
+		let pod = ObservedPod::new("claim");
+		let (ensured, observed) = (pod.clone(), pod);
 		reinhardt::test::stub::StubRouter::new()
+			.get("/v3/task-pods/observations", move |_request| {
+				let observed = observed.clone();
+				async move {
+					Ok(reinhardt::Response::ok()
+						.with_json(&observed.observations())
+						.unwrap())
+				}
+			})
 			.post(
 				&format!("/v3/tasks/{}/pods/ensure", run.task_id),
-				|_request| async {
-					Ok(reinhardt::Response::ok()
-						.with_json(
-							&json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim"}),
-						)
-						.unwrap())
+				move |request| {
+					let ensured = ensured.clone();
+					async move {
+						Ok(reinhardt::Response::ok()
+							.with_json(&ensured.ensure(&request.json::<Value>().unwrap()))
+							.unwrap())
+					}
 				},
 			)
 			.post(
@@ -441,6 +452,8 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 	let start = {
 		let (store, run) = (store.clone(), run.clone());
 		tokio::spawn(async move {
+			// The preview waits for the worker to observe the Layer's claim (#1731).
+			let _worker = start_capability_worker(&store, worker_control::get());
 			authority
 				.live_preview_start(&store, &run, "python3 -m http.server 3000", 3000)
 				.await
