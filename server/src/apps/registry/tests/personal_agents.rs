@@ -769,7 +769,7 @@ async fn reference_image_replay_uses_saved_binary_without_another_provider_call(
 		b"\x89PNG\r\n\x1a\n",
 	)
 	.await;
-	let input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Image agent"},"description":{"en":"Fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Use the reference images.","reference_embedding":{"id":"reference-image-test","version":"1.0.0"},"remove_default":[]}},"documents":[{"name":"chart.png","media_type":"image/png","upload_id":image}]});
+	let input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Image agent"},"description":{"en":"Fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"exposure":{"version":"deferred@1"},"instructions":"Use the reference images.","reference_embedding":{"id":"reference-image-test","version":"1.0.0"},"remove_default":[]}},"documents":[{"name":"chart.png","media_type":"image/png","upload_id":image}]});
 	let key = Uuid::new_v4();
 	let first = personal(&execution.subject, key, input.clone()).await;
 	assert_eq!(first.0, 200, "{first:?}");
@@ -907,7 +907,7 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 			.status_code(),
 		200
 	);
-	let mut input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Personal"},"description":{"en":"Skills first"},"config":{"model":{"id":"model","version":"1.0.0"},"exposure":{"version":"deferred@1"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"writing","version":"1.0.0"},"narrow":{}}],"remove_default":[]}},"documents":[{"name":"private.pdf","media_type":"application/pdf","text":"PRIVATE-REFERENCE-123"}]});
+	let mut input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Personal"},"description":{"en":"Skills first"},"config":{"model":{"id":"model","version":"1.0.0"},"exposure":{"version":"deferred@1"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"writing","version":"1.0.0"},"narrow":{},"exposure":"eager"}],"remove_default":[]}},"documents":[{"name":"private.pdf","media_type":"application/pdf","text":"PRIVATE-REFERENCE-123"}]});
 	if large_documents {
 		let mut model = aidash_server::database::test_root(async |outside| {
 			f.registry.get(outside, &tenant, "model", "1.0.0").await
@@ -953,7 +953,7 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 		invalid["documents"][0][field] = json!("invalid\0document");
 		let rejected = personal(subject, Uuid::new_v4(), invalid).await;
 		assert_eq!(rejected.0, 400, "{rejected:?}");
-		assert!(rejected.1.to_string().contains("NUL"));
+		assert!(rejected.1.to_string().contains("NUL"), "{rejected:?}");
 	}
 	let key = Uuid::new_v4();
 	assert_eq!(

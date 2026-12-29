@@ -1200,6 +1200,27 @@ async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_
 		.is_terminal()
 	);
 	let refusal_revision = after_refusal.revision;
+	// The backoff is two seconds, which a slow host spends on the ordinary work
+	// below. Move the wake away, so that only a worker that ignores it retries.
+	let backed_off = aidash_domain::run_state::encode(
+		&aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::FailureDelivery {
+			target: aidash_domain::FailureTarget::Failed,
+			wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+			last_delivery_error: last_delivery_error.clone(),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	sqlx::query(
+		&Query::update()
+			.table(a("task_executions"))
+			.value(a("pending"), backed_off)
+			.and_where(Expr::col(a("id")).eq(Expr::value(failed_run)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
 
 	// 3. Immediately driving the worker again must NOT re-claim the backed-off stopped Run;
 	//    it claims and executes the ordinary Ready Run instead.

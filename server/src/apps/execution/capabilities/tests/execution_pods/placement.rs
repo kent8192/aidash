@@ -59,7 +59,7 @@ async fn pending_read(p: &Pod) -> Run {
 		.insert("probe.txt".into(), b"evidence".to_vec());
 	p.runner
 		.script([call("file_read", json!({"path":"probe.txt","max_bytes":8}))]);
-	let mut run = p.admit().await;
+	let mut run = p.place(p.admit().await).await.run;
 	for _ in 0..8 {
 		if run.phase() == RunPhase::ToolCall {
 			return run;

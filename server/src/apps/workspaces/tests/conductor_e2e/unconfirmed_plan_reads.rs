@@ -920,40 +920,39 @@ async fn undiscoverable_silent_node_preserves_disclosure_boundary_on_dashboard(
 	let view_a = thread_card(&home.application, &bob_token, world_a_scenario.thread).await;
 	let view_b = thread_card(&home.application, &bob_token, world_b_thread).await;
 
-	// Unauthorized reader cannot tell absent protected task (World A) from silent source (World B).
-	assert_eq!(view_a["unconfirmed"], json!(false), "{view_a}");
-	assert_eq!(view_b["unconfirmed"], json!(false), "{view_b}");
-	assert_eq!(view_a["task_plan"]["unconfirmed"], json!(false), "{view_a}");
-	assert_eq!(view_b["task_plan"]["unconfirmed"], json!(false), "{view_b}");
+	// The Conductor's Run that planned "local" in World B also read the protected result, so the
+	// entry is hidden with it (ADR 0221). Bob gets no warning and no name of what is missing.
+	for view in [&view_a, &view_b] {
+		assert_eq!(view["unconfirmed"], json!(false), "{view}");
+		assert_eq!(view["task_plan"]["unconfirmed"], json!(false), "{view}");
+	}
 	assert_eq!(view_a["can_write"], view_b["can_write"]);
+	let shown = |view: &Value, part: &str| {
+		view["task_plan"]
+			.pointer(part)
+			.unwrap()
+			.as_object()
+			.unwrap()
+			.keys()
+			.cloned()
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(shown(&view_a, "/plan/entries"), ["local"], "{view_a}");
 	assert_eq!(
-		view_a["task_plan"]["plan"]["entries"]
-			.as_object()
-			.unwrap()
-			.keys()
-			.collect::<Vec<_>>(),
-		view_b["task_plan"]["plan"]["entries"]
-			.as_object()
-			.unwrap()
-			.keys()
-			.collect::<Vec<_>>(),
+		shown(&view_b, "/plan/entries"),
+		Vec::<String>::new(),
+		"{view_b}"
 	);
-	assert_eq!(
-		view_a["task_plan"]["cards"]
-			.as_object()
-			.unwrap()
-			.keys()
-			.collect::<Vec<_>>(),
-		view_b["task_plan"]["cards"]
-			.as_object()
-			.unwrap()
-			.keys()
-			.collect::<Vec<_>>(),
-	);
-	assert_eq!(
-		view_a["task_plan"]["results"].as_array().unwrap().len(),
-		view_b["task_plan"]["results"].as_array().unwrap().len(),
-	);
+	assert_eq!(shown(&view_b, "/cards"), Vec::<String>::new(), "{view_b}");
+	assert_eq!(view_b["task_plan"]["results"], json!([]), "{view_b}");
+	let answer = view_b.to_string();
+	for hidden in [
+		b_node.to_string(),
+		remote_subnode.clone(),
+		remote_thread.to_string(),
+	] {
+		assert!(!answer.contains(&hidden), "{hidden} in {view_b}");
+	}
 
 	// Meanwhile alice (who can discover `b_node`) receives the unconfirmed warning on World B.
 	let alice_b = thread_card(&home.application, &world_a_scenario.token, world_b_thread).await;

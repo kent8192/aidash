@@ -411,7 +411,16 @@ fn page_results(run: &Run) -> Vec<Value> {
 }
 
 fn error_code(result: &Value) -> &str {
-	assert_eq!(result["status"], "failed", "{result}");
+	code_of(result, "failed")
+}
+
+/// The code of a call Aidash itself refused, as opposed to one the site failed.
+fn refusal_code(result: &Value) -> &str {
+	code_of(result, "rejected")
+}
+
+fn code_of<'a>(result: &'a Value, status: &str) -> &'a str {
+	assert_eq!(result["status"], status, "{result}");
 	result["error"]["code"].as_str().unwrap()
 }
 
@@ -824,10 +833,10 @@ async fn a_page_read_follows_a_same_host_redirect_and_refuses_the_others(
 	assert_eq!(followed["status"], "ok", "{followed}");
 	assert_eq!(followed["data"]["url"], world.page("/final"));
 	assert_eq!(followed["data"]["text"], "Arrived after one hop\n");
-	assert_eq!(error_code(&cross_host), "cross_host_redirect");
+	assert_eq!(error_code(&cross_host), "page_cross_host_redirect");
 	pages.calls_to("/landing").assert_not_called();
-	assert_eq!(error_code(&unpermitted), "non_public_destination");
-	assert_eq!(error_code(&looping), "provider_request_rejected");
+	assert_eq!(refusal_code(&unpermitted), "page_non_public_destination");
+	assert_eq!(error_code(&looping), "page_provider_request_rejected");
 	// The initial request and three redirects; the fourth is never followed.
 	assert_eq!(
 		(0..5)
@@ -835,8 +844,11 @@ async fn a_page_read_follows_a_same_host_redirect_and_refuses_the_others(
 			.collect::<Vec<_>>(),
 		[1, 1, 1, 1, 0]
 	);
-	assert_eq!(error_code(&without_location), "provider_response_invalid");
-	assert_eq!(error_code(&direct), "non_public_destination");
+	assert_eq!(
+		error_code(&without_location),
+		"page_provider_response_invalid"
+	);
+	assert_eq!(refusal_code(&direct), "page_non_public_destination");
 	blocked.calls_to("/admin").assert_not_called();
 	world.close().await;
 }
@@ -910,13 +922,13 @@ async fn a_page_read_is_bounded_by_size_media_type_and_parts(
 	.await;
 
 	// Assert
-	assert_eq!(error_code(&huge), "response_too_large");
-	assert_eq!(error_code(&image), "unsupported_media");
-	assert_eq!(error_code(&busy), "provider_unavailable");
-	assert_eq!(error_code(&missing), "provider_request_rejected");
-	assert_eq!(error_code(&binary), "unsupported_media");
-	assert_eq!(error_code(&blank), "extraction_failed");
-	assert_eq!(error_code(&unknown_charset), "unsupported_media");
+	assert_eq!(error_code(&huge), "page_response_too_large");
+	assert_eq!(error_code(&image), "page_unsupported_media");
+	assert_eq!(error_code(&busy), "page_provider_unavailable");
+	assert_eq!(error_code(&missing), "page_provider_request_rejected");
+	assert_eq!(error_code(&binary), "page_unsupported_media");
+	assert_eq!(error_code(&blank), "page_extraction_failed");
+	assert_eq!(error_code(&unknown_charset), "page_unsupported_media");
 	assert_eq!(second["status"], "ok", "{second}");
 	assert_eq!(second["data"]["part"], 2);
 	assert_eq!(second["data"]["parts"], 3);
@@ -927,7 +939,7 @@ async fn a_page_read_is_bounded_by_size_media_type_and_parts(
 			.unwrap()
 			.contains("Line 000")
 	);
-	assert_eq!(error_code(&beyond), "no_such_part");
+	assert_eq!(error_code(&beyond), "page_no_such_part");
 	// Every call read the page again.
 	assert_eq!(pages.calls_to("/long").count(), 2);
 	world.close().await;
@@ -1029,8 +1041,8 @@ async fn a_pdf_is_parsed_only_by_the_bounded_child_and_malformed_or_oversized_on
 	.await;
 
 	// Assert
-	assert_eq!(error_code(&malformed), "extraction_failed");
-	assert_eq!(error_code(&oversized), "response_too_large");
+	assert_eq!(error_code(&malformed), "page_extraction_failed");
+	assert_eq!(error_code(&oversized), "page_response_too_large");
 	if cfg!(target_os = "linux") {
 		assert_eq!(report["status"], "ok", "{report}");
 		assert_eq!(report["data"]["media_type"], "application/pdf");
@@ -1044,7 +1056,7 @@ async fn a_pdf_is_parsed_only_by_the_bounded_child_and_malformed_or_oversized_on
 	} else {
 		// Without an address-space limit the child refuses every job, so the
 		// read fails closed instead of parsing unbounded (ADR 0053).
-		assert_eq!(error_code(&report), "extraction_failed");
+		assert_eq!(error_code(&report), "page_extraction_failed");
 	}
 	world.close().await;
 }

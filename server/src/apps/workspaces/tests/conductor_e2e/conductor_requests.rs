@@ -1027,6 +1027,8 @@ async fn adopting_one_proposal_continues_with_the_other_request_open(
 		],
 	));
 	let adopted = change.clone();
+	// Both requests can arrive in one wake. The Conductor still holds once first.
+	let mut held = false;
 	let mut adopting = true;
 	let mut answered = false;
 	script.brain = Some(Box::new(move |text: &str| {
@@ -1037,7 +1039,7 @@ async fn adopting_one_proposal_continues_with_the_other_request_open(
 			.find(|notice| notice.kind == ConductorRequestKind::ConductorQuestion)
 			.cloned();
 		match (proposal, question) {
-			(Some(proposal), Some(_)) if adopting => {
+			(Some(proposal), Some(_)) if adopting && held => {
 				adopting = false;
 				call(
 					"task_plan_apply",
@@ -1048,7 +1050,10 @@ async fn adopting_one_proposal_continues_with_the_other_request_open(
 				answered = true;
 				reply(&question.id, "Yes, the draft is for the board.")
 			}
-			_ if adopting => ask_person(HOLD),
+			_ if adopting => {
+				held = true;
+				ask_person(HOLD)
+			}
 			_ => say(IDLE),
 		}
 	}));

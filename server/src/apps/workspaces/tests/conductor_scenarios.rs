@@ -342,6 +342,7 @@ fn document() -> Value {
 /// A board where every member may write: widening adds a member, which adds a
 /// writer to the shared Thread (ADR 0193).
 fn board_team(members: &[&str], why: &str) -> Value {
+	assert!(members.len() >= 3, "a board needs three Participants");
 	let asks: Vec<Value> = members
 		.iter()
 		.flat_map(|a| {
@@ -496,8 +497,16 @@ impl Scenario {
 								.flatten()
 								.filter_map(|tool| tool["function"]["name"].as_str())
 								.collect();
+							let recent: String = body["messages"]
+								.as_array()
+								.and_then(|messages| messages.last())
+								.map(Value::to_string)
+								.unwrap_or_default()
+								.chars()
+								.take(4000)
+								.collect();
 							eprintln!(
-								"No scripted reply for tools {tools:?}, response format {}",
+								"No scripted reply for tools {tools:?}, response format {}, last message {recent}",
 								body["response_format"]["json_schema"]["name"]
 							);
 							return reinhardt::Response::internal_server_error();
@@ -818,6 +827,44 @@ impl Scenario {
 		assert_eq!(agent.id, aidash_domain::tool::conductor::ID);
 		agent.version = version.into();
 		let mut lookup = Lookup(&self.runtime.registry);
+		// A fresh installation leaves out the oldest releases; only an upgraded
+		// Registry still holds the rows such a Run pinned. Built-in Memory's own
+		// definitions never have rows.
+		let declared: Vec<Entry> = aidash_application::registry::system::pinned_declarations(
+			&aidash_server::bootstrap::registry_validation_for(store),
+			store.deployment.as_str(),
+		)
+		.unwrap()
+		.filter(|entry| {
+			aidash_domain::registry::bindings::memory_defaults::definition(
+				&entry.id,
+				&entry.version,
+			)
+			.unwrap()
+			.is_none()
+		})
+		.collect();
+		// Such rows predate the config constraint, which PostgreSQL never checked
+		// against them (`NOT VALID`). The table owner drops it to plant them. Raw
+		// DDL because Reinhardt Query has no constraint-drop statement.
+		let owner = common::owner_pool(store.pool.fixture_driver()).await;
+		sqlx::query("ALTER TABLE registry DROP CONSTRAINT IF EXISTS registry_agent_config")
+			.execute(&owner)
+			.await
+			.unwrap();
+		let mut tx = begin_fixture_deployment(store.pool.fixture_driver())
+			.await
+			.unwrap();
+		sqlx::query(
+			"INSERT INTO registry (tenant, id, version, kind, metadata) \
+			 SELECT 'acme', entry->>'id', entry->>'version', entry->>'kind', entry \
+			 FROM jsonb_array_elements($1) entry ON CONFLICT DO NOTHING",
+		)
+		.bind(json!(declared))
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 		let mut entry = lookup.definition(&agent.id, version).await.unwrap();
 		if let Some(pin) = goal_version {
 			let goal = entry.config["bindings"]

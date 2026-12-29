@@ -118,8 +118,7 @@ impl Process {
 		loop {
 			let log = std::fs::read_to_string(&self.log).unwrap();
 			if log.contains("activation transport ready")
-				&& (!self.consumes
-					|| log.matches("activation startup recovery complete").count() >= 2)
+				&& (!self.consumes || log.contains("activation startup recovery complete"))
 			{
 				break;
 			}
@@ -133,7 +132,8 @@ impl Process {
 			);
 			tokio::time::sleep(Duration::from_millis(25)).await;
 		}
-		// All slots perform their startup recovery before opening measured windows.
+		// The slots of a process share one recovery pace, so the first recovery is the
+		// last one before the measured windows open.
 		tokio::time::sleep(Duration::from_millis(100)).await;
 	}
 	fn stop(&mut self) {

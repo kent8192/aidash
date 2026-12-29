@@ -1672,7 +1672,7 @@ async fn outside_expert_answers_one_ask_and_ends_leaving_open_ask_blocked_withou
 			let cond_saw = conductor_received(
 				&scenario,
 				&prompts,
-				&["work_queue_expert_ended", &p2_req, "p2"],
+				&["work_queue_external_expert_ended", &p2_req, "p2"],
 			)
 			.await;
 			expert_done && p1_done && p2_flagged && cond_saw
@@ -1880,12 +1880,12 @@ async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_resta
 			let cond_saw = conductor_received(
 				&scenario,
 				&prompts,
-				&["work_queue_expert_ended", &req_1, "p1"],
+				&["work_queue_external_expert_ended", &req_1, "p1"],
 			)
 			.await && conductor_received(
 				&scenario,
 				&prompts,
-				&["work_queue_expert_ended", &req_2, "p2"],
+				&["work_queue_external_expert_ended", &req_2, "p2"],
 			)
 			.await;
 			expert_done && p1_flagged && p2_flagged && cond_saw
@@ -2077,7 +2077,7 @@ async fn outside_expert_terminal_after_live_lease_recovery_flags_open_ask_withou
 			let cond_saw = conductor_received(
 				&scenario,
 				&prompts,
-				&["work_queue_expert_ended", &req_2, "p2"],
+				&["work_queue_external_expert_ended", &req_2, "p2"],
 			)
 			.await;
 			p2_flagged && cond_saw

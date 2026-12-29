@@ -367,6 +367,11 @@ async fn a_person_tries_a_tool_where_no_model_is_set(#[from(database)] database:
 	let (node, auth) = env
 		.seed_tenant_with_policy(TENANT, full_policy(TENANT, &["alice"]))
 		.await;
+	run_owner(run_root(async |outside| {
+		env.federation.registry.seed_system(outside).await
+	}))
+	.await
+	.unwrap();
 	let alice = env.browser_person(&auth, TENANT, "alice").await;
 	let tool = count_rows(&env);
 	register(&env, "aidash.board", &tool).await;

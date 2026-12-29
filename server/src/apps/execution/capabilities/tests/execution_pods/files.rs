@@ -57,7 +57,8 @@ async fn drive_copy_withholds_its_committed_receipt_when_the_step_loses_authorit
 		)
 		.await;
 	assert_eq!(status, 200, "{body}");
-	let run = p.admit().await;
+	// A copy goes into a Layer that is already placed; placing one ends the step.
+	let run = p.place(p.admit().await).await.run;
 	let key = Uuid::new_v4();
 	let arguments = json!({"drive":{"node":node,"path":"books/book.txt"},"idempotency_key":key});
 	let (committed, reached) = tokio::sync::oneshot::channel();
@@ -75,10 +76,23 @@ async fn drive_copy_withholds_its_committed_receipt_when_the_step_loses_authorit
 			}),
 		))
 	};
-	tokio::time::timeout(Duration::from_secs(90), reached)
+	if tokio::time::timeout(Duration::from_secs(90), reached)
 		.await
 		.unwrap()
-		.unwrap();
+		.is_err()
+	{
+		panic!("the copy ended before it was committed: {:?}", copy.await);
+	}
+	// The step holds the Tenant's authority still while it copies, so a change waits
+	// for it. Losing the connection that holds it is how a change can come between.
+	let ended: Vec<bool> = sqlx::query_scalar(
+		"SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+		 WHERE application_name = 'aidash-in-flight-sentinel' AND datname = current_database()",
+	)
+	.fetch_all(p.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(ended, [true]);
 	// A different connection must see the durable receipt before revocation.
 	let receipt: Value =
 		sqlx::query_scalar("SELECT result FROM core_requests WHERE tenant='acme' AND key=$1")
@@ -190,6 +204,8 @@ async fn file_read_opens_the_path_returned_by_drive_copy_in_the_same_run(#[futur
 #[tokio::test]
 async fn task_outcome_attaches_a_file_from_a_cold_pod(#[future] pod: Pod) {
 	let p = pod.await;
+	// It observes the Task Layer's claim, which every placement waits for.
+	let worker = CapabilityWorker::start(&p);
 	let run = p.admit().await;
 	let bytes = vec![b'x'; 64 * 1024 + 1];
 	{
@@ -251,7 +267,16 @@ async fn task_outcome_attaches_a_file_from_a_cold_pod(#[future] pod: Pod) {
 	assert_eq!(reads[1]["offset"], 0);
 	assert_eq!(reads[2]["offset"], 64 * 1024);
 	assert_eq!(reads[2]["limit"], 1);
-	assert_eq!(p.runner.calls("/v2/pods/ensure"), 2);
+	// The Layer machine creates the claim. The step names it when it asks again after
+	// the Pod was unavailable; it asked before that only if the Pod was not up yet.
+	let asked = p.runner.bodies("/v2/pods/ensure");
+	let by_step = asked
+		.iter()
+		.filter(|body| body["claim_uid"].is_string())
+		.count();
+	assert!((1..=2).contains(&by_step), "{asked:?}");
+	assert!(asked.last().unwrap()["claim_uid"].is_string(), "{asked:?}");
+	worker.stop().await;
 	p.close().await;
 }
 
@@ -279,18 +304,8 @@ async fn scratch_file_tools_read_and_search_through_the_runner(#[future] pod: Po
 	assert_eq!(placed["task_id"], run.task_id.to_string());
 	wait_until_running(&p, placed).await;
 
-	// Lose the writer after its patch: the Runner no longer lists it. The old
-	// generation ends before the Run can read the retained Layer from a
-	// replacement Pod.
-	let generation = placed["pod_generation"].as_i64().unwrap();
-	p.runner
-		.lock()
-		.pods
-		.remove(placed["pod_id"].as_str().unwrap());
-	wait_for_pod(&p, placed, "end", |state, current| {
-		current > generation && state != "running"
-	})
-	.await;
+	// The volume lives as long as its Pod (ADR 0278), so the Run reads its
+	// unsaved work from the Pod that wrote it.
 	p.runner.script([
 		call("file_read", json!({"path":"notes/a.txt","max_bytes":8})),
 		call(
@@ -341,10 +356,10 @@ async fn scratch_file_tools_read_and_search_through_the_runner(#[future] pod: Po
 	);
 	// The transport includes three bytes for a UTF-8 boundary; the result above stays at eight.
 	assert_eq!(reads[0]["limit"], 11);
-	let replacement = &reads.last().unwrap()["placement"];
-	assert_eq!(replacement["layer_id"], placed["layer_id"]);
-	assert!(replacement["pod_generation"].as_i64().unwrap() > generation);
-	wait_until_running(&p, replacement).await;
+	let reader = &reads.last().unwrap()["placement"];
+	for part in ["layer_id", "pod_id", "pod_generation"] {
+		assert_eq!(reader[part], placed[part], "{part}");
+	}
 	assert_eq!(p.runner.calls("/v2/commands/submit"), 0);
 	worker.stop().await;
 	p.close().await;
@@ -584,7 +599,8 @@ async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 	};
 	let store = &p.f.store;
 	for (recipient, filename, text) in files {
-		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+		// The first file takes the steps of three Agents and a Pod.
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
 		let deliveries = 'wait: loop {
 			let runs = aidash_server::database::test_root(async |outside| {
 				store.runs(outside, &TEST_FIXTURE).await
@@ -1302,8 +1318,32 @@ async fn a_conductor_completes_from_the_published_file_when_its_last_search_meet
 		call("goal_propose", json!({"goal":"Write the report."})),
 		call("topology_apply", json!({"document":doc.to_string()})),
 		call("work_handoff", json!({"instruction":"Write report.txt."})),
-		call("file_read", json!({"path":"report.txt","max_bytes":64})),
 	]);
+	// The writer's work is in its own Layer. A Task without one reads the Space
+	// Base, and no Pod is asked (ADR 0180).
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+	let writer = loop {
+		let runs = aidash_server::database::test_root(async |outside| {
+			p.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
+		if let Some(run) = runs.into_iter().find(|run| run.agent_id == "research") {
+			break run;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the Conductor never handed the work over"
+		);
+		if !harness.worker_once().await.unwrap() {
+			tokio::time::sleep(Duration::from_millis(30)).await;
+		}
+	};
+	p.place(writer).await;
+	p.runner.script([call(
+		"file_read",
+		json!({"path":"report.txt","max_bytes":64}),
+	)]);
 
 	// The writer's Pod is placed and running. From here on nothing but this
 	// test moves it.
@@ -1368,6 +1408,14 @@ async fn a_conductor_completes_from_the_published_file_when_its_last_search_meet
 			.expect("the writer's Pod");
 		held["generation"] = json!(placement["pod_generation"].as_i64().unwrap() + 1);
 	}
+	// Nothing renews the thirty seconds of the Pod's lease since the worker stopped.
+	sqlx::query(
+		"UPDATE execution_task_pods SET lease_expires_at = now() + interval '10 minutes' WHERE id = $1::uuid",
+	)
+	.bind(placement["pod_id"].as_str().unwrap())
+	.execute(p.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
 	let ensured = p.runner.calls("/v2/pods/ensure");
 	p.runner.script([call(
 		"file_search",
@@ -1951,6 +1999,12 @@ async fn goal_evidence_skips_attachment_snapshots_without_a_goal_and_preserves_s
 	assert_eq!(published.len(), 1, "{history}");
 	assert_eq!(published[0]["filename"], "report.txt");
 
+	// The manifests of the attached file. The changes of the Task Layer are read
+	// with a manifest of the whole Scratch Space.
+	let attached = || {
+		let asked = p.runner.bodies("/v2/files/manifest");
+		asked.iter().filter(|body| body["root"] != ".").count()
+	};
 	// Identical answers and attachment metadata must still bind the judgment
 	// to the exact file bytes the worker observed.
 	let mut digests = Vec::new();
@@ -1962,7 +2016,11 @@ async fn goal_evidence_skips_attachment_snapshots_without_a_goal_and_preserves_s
 			.lock()
 			.files
 			.insert("report.txt".into(), bytes.to_vec());
+		// The Agent wrote the file in its own Layer. The changes of that Layer are
+		// evidence too, so placing it during the judgment would change them.
 		let with_goal = new_run("Single file with goal", Some("Attach report.txt")).await;
+		let with_goal = p.place(with_goal).await.run;
+		let snapshots = attached();
 		p.runner.script([
 			json!({
 				"role": "assistant",
@@ -1988,9 +2046,9 @@ async fn goal_evidence_skips_attachment_snapshots_without_a_goal_and_preserves_s
 			completed_with_goal.causes
 		);
 		assert_eq!(
-			p.runner.calls("/v2/files/manifest"),
-			1 + 2 * (index + 1),
-			"with a Goal, snapshot once for judgment and once for staging"
+			attached() - snapshots,
+			3,
+			"with a Goal, snapshot before the judgment, after it and for staging"
 		);
 		assert_eq!(p.runner.calls("/v2/files/read"), 2 + index);
 		let record = completed_with_goal

@@ -9,8 +9,8 @@ use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::query::ExprTrait as _;
 
 /// An ended Task whose Layer sits on a stopped Pod.
-struct Ended {
-	run: aidash_server::domain::Run,
+pub(super) struct Ended {
+	pub(super) run: aidash_server::domain::Run,
 	space: Uuid,
 	layer: Uuid,
 }
@@ -26,6 +26,12 @@ impl Pod {
 	/// Place a Layer with one command; the Task is still running.
 	async fn placed_layer(&self) -> Ended {
 		let run = self.admit().await;
+		self.place(run).await
+	}
+
+	/// Place `run`'s Layer. Without one its reads answer from the Space Base and
+	/// no Pod is asked (ADR 0180).
+	pub(super) async fn place(&self, run: aidash_server::domain::Run) -> Ended {
 		let space = self.scratch_space(&run).await;
 		let worker = CapabilityWorker::start(self);
 		let (status, admitted) = self
@@ -280,11 +286,9 @@ async fn released_layer_reads_do_not_place_another_pod(#[future] pod: Pod) {
 		)
 		.await;
 	assert_eq!(status, 400, "{missing}");
-	assert_eq!(missing["code"], "file_not_found", "{missing}");
-	assert!(
-		missing
-			.to_string()
-			.contains("Scratch Space file unavailable: missing.txt"),
+	assert_eq!(missing["error"]["code"], "file_not_found", "{missing}");
+	assert_eq!(
+		missing["error"]["message"], "No file at that path is in this Scratch Space.",
 		"{missing}"
 	);
 	assert_eq!(p.layer_state(&ended).await, (true, false, None, false));
@@ -351,7 +355,8 @@ async fn only_a_person_discards_an_unsaved_layer_and_a_read_names_who_and_when(#
 			json!({"path":"layer.txt","representation":"text"}),
 		)
 		.await;
-	assert_eq!(status, 404, "{own}");
+	assert_eq!(status, 400, "{own}");
+	assert_eq!(own["error"]["code"], "task_layer_discarded", "{own}");
 	let notice = own["error"]["message"].as_str().unwrap_or_default();
 	assert!(
 		notice.contains(&format!(
@@ -383,8 +388,19 @@ async fn only_a_person_discards_an_unsaved_layer_and_a_read_names_who_and_when(#
 		json!({"path":"layer.txt","task":ended.run.task_id.to_string()}),
 	)]);
 	let current = p.drive(reader.id).await;
-	let results = tool_results(&current);
-	let read = result_of(&results, "file_read").to_string();
+	// The whole result: `tool_results` keeps only the quoted words of a refusal.
+	let read = current
+		.context
+		.events()
+		.find_map(|event| match event {
+			aidash_server::context::ContextEvent::Tool { call, result, .. }
+				if call.name == "file_read" =>
+			{
+				Some(result.to_string())
+			}
+			_ => None,
+		})
+		.expect("a file_read result");
 	assert!(
 		read.contains(&format!(
 			"The Task Layer of Task {} was discarded",
@@ -1380,7 +1396,7 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 	tx.commit().await.unwrap();
 
 	// Finish the capability sweep before entering WAITING. A concurrent
-	// poll can lock this Run, which the release path must then skip.
+	// poll locks this Run, which would delay the change of its state.
 	worker.stop().await;
 	// The committed background operation protects the reader while it waits.
 	let mut tx =
@@ -1426,14 +1442,45 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 	assert_eq!(status, 503, "{refused}");
 	assert_eq!(refused["error"]["code"], "TASK_POD_CAPACITY_PENDING");
 	let reason = refused["error"]["message"].as_str().unwrap();
-	assert_eq!(p.runner.calls("/v2/layer/quiesce"), 0, "{reason}");
-	assert_eq!(p.runner.calls("/v2/layer/release"), 0, "{reason}");
 	assert!(
 		reason.contains(&first_run.task_id.to_string()[..8])
-			&& reason.contains(&first_run.thread_id.to_string())
-			&& reason.contains("live process prevents release"),
+			&& reason.contains(&first_run.thread_id.to_string()),
 		"{reason}"
 	);
+
+	// The refusal only records the wait. The release pass then tries the holder,
+	// finds its live process and tells the Conductor.
+	let worker = CapabilityWorker::start(&p);
+	let notices = async || {
+		sqlx::query_as::<_, (String, String)>(
+			"SELECT idempotency_key, content FROM run_inputs WHERE run_id = $1",
+		)
+		.bind(conductor_run_id)
+		.fetch_all(pool)
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|(key, _)| key.starts_with(aidash_domain::run_input::TEAM_NOTICE_PREFIX))
+		.collect::<Vec<_>>()
+	};
+	let recorded = async || {
+		sqlx::query_scalar::<_, String>(
+			"SELECT reason FROM execution_task_capacity_waits WHERE task_id = $1",
+		)
+		.bind(second_run.task_id)
+		.fetch_one(pool)
+		.await
+		.unwrap()
+	};
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	while notices().await.is_empty() {
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the Conductor was never told: {}",
+			recorded().await
+		);
+		tokio::time::sleep(Duration::from_millis(200)).await;
+	}
 
 	// Live process and Pod were preserved (never deleted).
 	assert!(p.runner.lock().deleted_pods.is_empty());
@@ -1442,19 +1489,20 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 	// Retrying within the same wait episode must not duplicate the Conductor wake notice.
 	let (status2, _) = p.shell(second_run.id, req).await;
 	assert_eq!(status2, 503);
-	let notices: Vec<(String, String)> =
-		sqlx::query_as("SELECT idempotency_key, content FROM run_inputs WHERE run_id = $1")
-			.bind(conductor_run_id)
-			.fetch_all(pool)
-			.await
-			.unwrap()
-			.into_iter()
-			.filter(|(k, _): &(String, String)| {
-				k.starts_with(aidash_domain::run_input::TEAM_NOTICE_PREFIX)
-			})
-			.collect();
+	while !recorded().await.contains("live process prevents release") {
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the release pass did not look at the wait again: {}",
+			recorded().await
+		);
+		tokio::time::sleep(Duration::from_millis(200)).await;
+	}
+	worker.stop().await;
+	let notices = notices().await;
 	assert_eq!(notices.len(), 1, "{notices:?}");
 	assert!(notices[0].1.contains("live process prevents release"));
+	assert_eq!(p.runner.calls("/v2/layer/quiesce"), 0);
+	assert_eq!(p.runner.calls("/v2/layer/release"), 0);
 
 	p.close().await;
 }
