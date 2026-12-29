@@ -28,7 +28,7 @@ Knowledge kept for later Tasks in the same Workspace. Everyone in a Shared Works
 Background work that extracts and organizes reusable knowledge from completed Tasks in the same Workspace.
 
 **Memory Lookup**:
-A search for relevant notes in the current Workspace. Unconfirmed notes appear as suggestions that may be wrong.
+A tool search for relevant notes in the current Workspace. All notes, whether learned or written by a person, appear as suggestions without trust grades or automatic startup injection.
 
 **Memory Edit**:
 A person's correction or deletion of a note in Workspace Memory.

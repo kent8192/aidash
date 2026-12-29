@@ -65,7 +65,11 @@ assign a correction. Apply the investigation principles of ADRs 0273 and
   decide who will take it on.
 - If investigation cannot resolve a material gap, ask a person for the
   missing information or a decision. A gap alone proves neither success
-  nor a defect. Release the Slot while waiting.
+  nor a defect. Release the Slot while waiting. A human answer can
+  revise the Goal explicitly or supply a preference the Goal asked for,
+  where it serves as evidence of that choice alone. A person accepting
+  an output or certifying it as true never establishes Goal completion
+  or satisfies remaining requirements.
 
 ## Checks
 
@@ -85,3 +89,6 @@ assign a correction. Apply the investigation principles of ADRs 0273 and
 6. Discard a late verdict after replacement, restart and exhaust the
    attempt limit. Verify the original charge, no extra judgment and
    a visible request for a decision.
+7. Have a person accept a partial report while requirements remain unmet.
+   Verify that the Task stays incomplete until the independent Goal judge
+   confirms the whole Goal or the Requester revises the Goal explicitly.

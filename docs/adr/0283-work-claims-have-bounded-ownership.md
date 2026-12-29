@@ -93,10 +93,13 @@ Local file recovery in ADR 0258 remains a separate case.
 2. If the effect occurred, record that outcome and settle the original
    charge once. Retry only after confirming the request was never sent
    and rechecking the applicable approval and authority.
-3. If uncertainty remains, ask the Requester or Owner to resolve it.
-   A timeout, an absent search result or an idempotency declaration alone
-   cannot prove the request was never sent. Keep the receipt history and reservation.
-   Only dependent work waits. Unrelated work can continue.
+3. If uncertainty remains, ask the Requester or Owner how to proceed.
+   Bind any answer to that exact operation. A person can stop dependent
+   work or supply a verifiable receipt. A human report of non-delivery,
+   a timeout, an absent search result or an idempotency declaration
+   cannot mark the call unsent or authorize a resend. Keep the outcome
+   unknown, the receipt history intact and the reservation open until
+   reconciled. Only dependent work waits. Unrelated work can continue.
 
 ## Checks
 
@@ -110,9 +113,10 @@ Local file recovery in ADR 0258 remains a separate case.
 4. Two Runs investigating the same open question can both post findings.
 5. Submit the same progress twice, then advance a command's processed
    input range. Only the new progress can renew the grant.
-6. Lose the response and make the external record inconclusive. Change
-   holders and verify there is no resend. Confirm the original operation
-   and charge stay visible while an independent contribution completes.
+6. Lose the response and make the external record inconclusive. Report
+   non-delivery as a person, change holders and receive a late success
+   receipt. Verify one dispatch and one charge while an independent
+   contribution completes.
 7. Run a 45-minute job. At the 30-minute limit, let a waiting peer take
    over. Verify that it resumes at the first unpublished unit using only
    shared results and never recomputes the published range.

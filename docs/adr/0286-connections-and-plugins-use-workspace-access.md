@@ -47,8 +47,10 @@ Accept an immutable Artifact version as a Plugin source alongside GitHub
 and the Marketplace. Apply the same validation and pinning to each.
 Test the submitted version in isolation without external publication.
 Show skipped components and verify required Skills and tools actually
-work. A passing Goal judgment does not enable the Plugin for other Runs.
-A person explicitly saves and enables it.
+work. Retire human and external certification badges for Plugins, tools
+and metrics. Retain only observed validation and test outcomes. Neither
+an endorsement, a Marketplace entry nor a passing Goal judgment enables
+a Plugin or grants privileges. A person explicitly saves and enables it.
 
 Keep working data private to the Run and Plugin. Persistence is opt-in
 per Plugin. For persisted data, scope the saved version to the Workspace,

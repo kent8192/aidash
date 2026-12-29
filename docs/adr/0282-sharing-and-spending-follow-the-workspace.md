@@ -39,8 +39,7 @@ Reject a delayed write based on an item that is no longer available.
 Invalidate affected index entries and cached copies before the next read.
 An independent note written by a person needs no source link.
 
-This replaces the scopes and source histories of ADRs 0196, 0242 and
-0262. Do not build a graph of evidence, scores or competing facts for
+This replaces the scopes and source histories of ADRs 0196, 0242 and 0262. Do not build a graph of evidence, scores or competing facts for
 each statement. Removing one note must leave unrelated notes intact.
 The same rule applies whether a person or an Agent initiates the save.
 
@@ -53,29 +52,33 @@ and settle model costs against the Workspace Budget. Defer learning when
 funds or a permitted model connection are unavailable. A delay in learning
 cannot reopen a completed Task.
 
-People can edit and delete notes. Check that the note and its input are
-still current before saving a background result. A late write must not
+People can write, edit and delete notes. Check that the note and its input
+are still current before saving a background result. A late write must not
 undo a person's edit or resurrect a deleted note. Keep the minimum link
 described above for derived notes. Organizing related notes must not
 combine material with different withdrawal lifetimes into a single entry.
 
-Unconfirmed notes are available only through explicit Memory Lookup.
-Label them as unconfirmed. Exclude their contents and summaries from
-automatic context at Run startup and recovery, including index entries.
-A label in the text cannot establish trust. A recalled note cannot change
-a Goal, grant access or authorize an external action.
+Retire confirmed and unconfirmed Memory states, promotion workflows,
+verification history and ranking boosts. Learned, manually written and
+edited notes have the same standing as suggestions. Agents access them only
+through the explicit Memory Lookup tool, which rechecks Workspace access
+and source withdrawal on each read. Exclude note contents, titles and index
+summaries from automatic context at Run startup and recovery. Text claiming
+verification cannot establish trust. A recalled note cannot change a Goal,
+grant access or authorize an external action.
 
 ### Memory checks
 
 1. Complete a Task in each kind of Workspace. Check the default in each,
    opt in as the Owner of the Shared Workspace and repeat. Verify that
    a shared Agent cannot recall the personal result there.
-2. Learn an unconfirmed preference. Start another Run and check the actual
-   model input before and after recovery. The preference is absent until
-   an explicit search returns it with its status.
+2. Save learned, manually written and edited notes, plus a note whose text
+   claims verification. Start another Run and inspect the model input before
+   and after recovery. No note or index summary appears until an explicit
+   lookup returns them without priority or instruction privilege.
 3. Withdraw one input while a summary is pending. Race another write with
    a person's correction and deletion. Check subsequent lookups, including
-   cached results, and confirm that an unrelated note remains available.
+   cached results, and confirm that an unrelated manual note stays available.
 4. Exhaust the Workspace Budget before learning starts. Verify no paid
    dispatch, no change to the Task outcome and no fallback to another
    Workspace's account.
