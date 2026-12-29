@@ -1913,14 +1913,35 @@ async fn prune_ended_runs(
 			"CANCELLED",
 		]))
 		.to_owned();
-	let open_card = Query::select()
-		.expr(Expr::value(1_i64))
-		.from(Alias::new("subnodes"))
+	// An item waits under the Thread that keeps its queue's Journal. That is not the
+	// Thread of the team's Subnode row, which the Journal names (see the drain).
+	// orm-query-exception: a correlated subquery inside the UPDATE below.
+	let live_team = Query::select()
+		.column(("subnode_journal_events", "management_subnode"))
+		.from(Alias::new("subnode_journal_events"))
 		.and_where(
-			Expr::col(("subnodes", "thread_id"))
+			Expr::col(("subnode_journal_events", "subnode"))
 				.equals(("external_agent_profile_waits", "card_thread_id")),
 		)
-		.and_where(Expr::col(("subnodes", "state")).eq(Expr::value("active")))
+		.and_where(Expr::col(("subnode_journal_events", "management_subnode")).is_not_null())
+		.to_owned();
+	let open_card = Query::select()
+		.expr(Expr::value(1_i64))
+		.from(Alias::new("threads"))
+		.and_where(
+			Expr::col(("threads", "id")).equals(("external_agent_profile_waits", "card_thread_id")),
+		)
+		.and_where(Expr::col(("threads", "deleted_at")).is_null())
+		.and_where(Expr::col(("threads", "closed_at")).is_null())
+		.and_where(Expr::col(("threads", "archived_at")).is_null())
+		.and_where(Expr::exists(
+			Query::select()
+				.expr(Expr::value(1_i64))
+				.from(Alias::new("subnodes"))
+				.and_where(Expr::col(("subnodes", "state")).eq(Expr::value("active")))
+				.and_where(Expr::col(("subnodes", "id")).in_subquery(live_team))
+				.to_owned(),
+		))
 		.to_owned();
 	let (sql, values) = Query::update()
 		.table(Alias::new(ExternalAgentProfileWait::table_name()))
