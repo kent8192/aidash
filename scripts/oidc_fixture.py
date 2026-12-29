@@ -42,7 +42,15 @@ def base64url(value):
 
 
 def checked(command, **kwargs):
-    return subprocess.run(command, check=True, capture_output=True, **kwargs)
+    try:
+        return subprocess.run(command, check=True, capture_output=True, **kwargs)
+    except subprocess.CalledProcessError as error:
+        # The output is captured, so the traceback would not say what went wrong.
+        output = error.stderr or b""
+        if isinstance(output, bytes):
+            output = output.decode(errors="replace")
+        error.add_note(output[-4000:])
+        raise
 
 
 def generate_key(path):
