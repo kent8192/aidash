@@ -18,6 +18,8 @@ struct State {
 	visibility: AtomicUsize,
 	pulls: AtomicUsize,
 	peak_pulls: AtomicUsize,
+	fetch_error: Notify,
+	disconnected: AtomicBool,
 	entered: Notify,
 	release: Notify,
 	connecting: Notify,
@@ -58,6 +60,8 @@ fn repository() -> Repository {
 		visibility: AtomicUsize::new(0),
 		pulls: AtomicUsize::new(0),
 		peak_pulls: AtomicUsize::new(0),
+		fetch_error: Notify::new(),
+		disconnected: AtomicBool::new(false),
 		entered: Notify::new(),
 		release: Notify::new(),
 		connecting: Notify::new(),
@@ -257,9 +261,15 @@ impl Drop for Pull {
 }
 struct Transport(Arc<State>);
 #[async_trait]
+impl ActivationConnector for Transport {
+	async fn connect(&self) -> Result<Arc<dyn ActivationTransport>> {
+		Ok(Arc::new(Transport(self.0.clone())))
+	}
+}
+#[async_trait]
 impl ActivationTransport for Transport {
 	fn disconnected(&self) -> bool {
-		false
+		self.0.disconnected.load(Ordering::Acquire)
 	}
 	fn connected(&self) -> bool {
 		true
@@ -274,8 +284,70 @@ impl ActivationTransport for Transport {
 		let active = self.0.pulls.fetch_add(1, Ordering::AcqRel) + 1;
 		self.0.peak_pulls.fetch_max(active, Ordering::AcqRel);
 		let _pull = Pull(self.0.clone());
-		std::future::pending().await
+		self.0.fetch_error.notified().await;
+		Err(activation::unavailable())
 	}
+}
+
+#[rstest]
+#[case::fetch_error(false)]
+#[case::disconnect(true)]
+#[tokio::test(start_paused = true)]
+async fn idle_pulls_keep_the_transport_ready_until_an_outage(
+	repository: Repository,
+	#[case] disconnect: bool,
+) {
+	*repository.0.run.lock().unwrap() = None;
+	let mut runtime = driver(&repository);
+	let driver = Arc::get_mut(&mut runtime).unwrap();
+	driver.settings.recovery = Duration::from_secs(60);
+	driver.connector = Arc::new(Transport(repository.0.clone()));
+	let (stop, stopping) = watch::channel(false);
+	let mut broker = runtime.broker.subscribe();
+	#[derive(Default)]
+	struct Logs(Mutex<Vec<u8>>);
+	impl std::io::Write for &Logs {
+		fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+			self.0.lock().unwrap().extend_from_slice(bytes);
+			Ok(bytes.len())
+		}
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+	let logs = Arc::new(Logs::default());
+	let subscriber = tracing_subscriber::fmt()
+		.with_writer(logs.clone())
+		.without_time()
+		.finish();
+	let _guard = tracing::subscriber::set_default(subscriber);
+	let supervisor = tokio::spawn(publisher_slot(runtime.clone(), stopping.clone()));
+	broker.changed().await.unwrap();
+	// The supervisor has seen delivery progress on this connection.
+	runtime.progress.store(true, Ordering::Release);
+	let worker = tokio::spawn(worker_slot(runtime, Arc::new(repository.clone()), stopping));
+	tokio::time::sleep(Duration::from_millis(950)).await;
+	let idle = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+	assert!(idle.contains("event_driven"), "{idle}");
+	assert!(!idle.contains("activation broker unavailable"), "{idle}");
+	assert!(!idle.contains("fallback"), "{idle}");
+	assert_eq!(repository.0.recoveries.load(Ordering::Acquire), 1);
+	assert_eq!(repository.0.pulls.load(Ordering::Acquire), 1);
+
+	if disconnect {
+		repository.0.disconnected.store(true, Ordering::Release);
+	} else {
+		repository.0.fetch_error.notify_one();
+	}
+	tokio::time::timeout(Duration::from_millis(500), broker.changed())
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(broker.borrow().is_none());
+	assert!(String::from_utf8_lossy(&logs.0.lock().unwrap()).contains("fallback"));
+	stop.send_replace(true);
+	worker.await.unwrap().unwrap();
+	supervisor.await.unwrap();
 }
 
 #[rstest]
@@ -509,23 +581,11 @@ async fn idle_worker_slots_share_one_recovery_scan_per_cadence(repository: Repos
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn slow_idle_scan_waits_a_full_cadence_after_completion() {
+async fn slow_idle_scan_waits_a_full_cadence_after_completion(mut repository: Repository) {
 	// Arrange: an empty scan that lasts as long as the fallback cadence (1s).
-	let mut state = State {
-		positions: Mutex::default(),
-		run: Mutex::new(None),
-		recoveries: AtomicUsize::new(0),
-		visibility: AtomicUsize::new(0),
-		pulls: AtomicUsize::new(0),
-		peak_pulls: AtomicUsize::new(0),
-		entered: Notify::new(),
-		release: Notify::new(),
-		connecting: Notify::new(),
-		first_scan: None,
-		recover_delay: Duration::from_secs(1),
-	};
-	let _ = &mut state;
-	let repository = Repository(Arc::new(state));
+	let state = Arc::get_mut(&mut repository.0).unwrap();
+	*state.run.get_mut().unwrap() = None;
+	state.recover_delay = Duration::from_secs(1);
 	let runtime = Runtime::new(
 		Arc::new(repository.clone()),
 		Arc::new(Connector(repository.0.clone())),
@@ -1455,6 +1515,23 @@ impl ActivationTransport for RotatingTransport {
 	}
 }
 
+async fn publisher_slot(runtime: Arc<Runtime>, stopping: watch::Receiver<bool>) {
+	let drains = Arc::new(aidash_application::task_group::RunDrains::new());
+	let slot = drains.service_slot("activation");
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			aidash_application::task_group::run_under_drain_slot(outside, &slot, move |child| {
+				Box::pin(runtime.run(child, stopping))
+			})
+			.await
+			.unwrap()
+			.unwrap();
+		},
+	))
+	.await;
+}
+
 #[rstest]
 #[case::recreated(false, false, Some(1))]
 #[case::no_position(true, false, None)]
@@ -1473,20 +1550,8 @@ async fn rotation_refreshes_position_and_never_blocks_shutdown(
 		fail_status,
 	});
 	Arc::get_mut(&mut runtime).unwrap().connector = rotation.clone();
-	let drains = Arc::new(aidash_application::task_group::RunDrains::new());
-	let slot = drains.service_slot("activation");
 	let (stop, stopping) = watch::channel(false);
-	let publisher = OutsideTx::with_owner(OutsideTx::with_root(
-		|_| {},
-		async move |outside| {
-			aidash_application::task_group::run_under_drain_slot(outside, &slot, move |child| {
-				Box::pin(runtime.run(child, stopping))
-			})
-			.await
-			.unwrap()
-			.unwrap();
-		},
-	));
+	let publisher = publisher_slot(runtime, stopping);
 	let observe = async {
 		tokio::time::sleep(Duration::from_secs(1)).await;
 		stop.send_replace(true);
