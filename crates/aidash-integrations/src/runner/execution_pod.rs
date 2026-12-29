@@ -82,6 +82,20 @@ fn refusal(
 	}
 }
 
+/// Whether the Runner may have refused an ensure because staged files are gone:
+/// it names a missing one with this code. A refusal made in this process, such
+/// as the wait for the first claim, says nothing about the Runner's files.
+fn may_lack_space_base(error: &ExecutionPodError) -> bool {
+	matches!(
+		error,
+		ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::PodUnavailable,
+			call: Some(_),
+			..
+		}
+	)
+}
+
 fn confirmed(path: &str, field: &str, reply: &Value) -> bool {
 	reply[field] == true
 		|| (matches!(path, "/v2/pods/delete" | "/v2/pods/stop") && reply["gone"] == true)
@@ -631,8 +645,8 @@ impl ExecutionPodRuntime for RunnerHttp {
 		outside: &mut aidash_application::OutsideTx,
 		settings: &ExecutionPodSettings,
 	) -> Result<PodReceipt> {
-		self.stage_base().await?;
-		let receipt: PodReceipt = self.pod_call(outside, "/v2/pods/ensure", settings).await?;
+		let ensure = self.pod_call(outside, "/v2/pods/ensure", settings);
+		let receipt: PodReceipt = self.with_space_base(ensure).await?;
 		let protocol = "aidash-runner/3";
 		if receipt.protocol != protocol {
 			return Err(ExecutionPodError::Remote {
@@ -1028,12 +1042,14 @@ impl ExecutionPodRuntime for RunnerHttp {
 }
 
 impl RunnerHttp {
-	/// Ask the background staging job whether the Space Base reached the Runner.
-	/// The job runs off the processing sweep (ADR 0195); this call only reads it.
-	async fn stage_base(&self) -> Result<()> {
+	/// Send `ensure` once the Space Base reached the Runner. The background job
+	/// that sends it runs off the processing sweep (ADR 0195); this only reads
+	/// the job. When the Runner may have lost the files since, the next ensure
+	/// has them checked and sent again.
+	async fn with_space_base<T>(&self, ensure: impl Future<Output = Result<T>>) -> Result<T> {
 		use super::space_base_staging::{Status, Target, Version, global};
 		let Some(bound) = &self.placement else {
-			return Ok(());
+			return ensure.await;
 		};
 		let versions: Vec<Version> = [(
 			&bound.placement.base_manifest,
@@ -1060,18 +1076,27 @@ impl RunnerHttp {
 			directory: self.directory.clone(),
 		};
 		match global().status(&target, &versions).await? {
-			Status::Complete => Ok(()),
-			Status::Running => Err(ExecutionPodError::Remote {
-				code: ExecutionPodErrorCode::SpaceBaseStaging,
-				message: "The Space Base is being sent to the Runner".into(),
-				call: None,
-			}),
-			Status::Stalled => Err(ExecutionPodError::Remote {
-				code: ExecutionPodErrorCode::SpaceBaseStagingStalled,
-				message: "The Space Base made no progress to the Runner for 90 seconds".into(),
-				call: None,
-			}),
+			Status::Complete => {}
+			Status::Running => {
+				return Err(ExecutionPodError::Remote {
+					code: ExecutionPodErrorCode::SpaceBaseStaging,
+					message: "The Space Base is being sent to the Runner".into(),
+					call: None,
+				});
+			}
+			Status::Stalled => {
+				return Err(ExecutionPodError::Remote {
+					code: ExecutionPodErrorCode::SpaceBaseStagingStalled,
+					message: "The Space Base made no progress to the Runner for 90 seconds".into(),
+					call: None,
+				});
+			}
 		}
+		let answer = ensure.await;
+		if answer.as_ref().is_err_and(may_lack_space_base) {
+			global().invalidate(&target, &versions);
+		}
+		answer
 	}
 }
 
@@ -1199,12 +1224,11 @@ impl RunnerHttp {
 		outside: &mut aidash_application::OutsideTx,
 		body: &Value,
 	) -> Result<Value> {
-		self.stage_base().await?;
 		let bound = self.placement.as_ref().ok_or_else(|| {
 			aidash_application::Error::Invalid("an EnsurePod needs a placement".into())
 		})?;
-		self.at_placement(outside, "/v2/pods/ensure", body, &bound.placement)
-			.await
+		let ensure = self.at_placement(outside, "/v2/pods/ensure", body, &bound.placement);
+		self.with_space_base(ensure).await
 	}
 
 	/// Take a snapshot of the Task Layer's volume: the response body is the
@@ -1274,6 +1298,33 @@ mod timeout_tests {
 
 #[cfg(test)]
 mod contracts;
+
+#[cfg(test)]
+#[test]
+fn only_an_unavailable_answer_of_the_runner_may_mean_missing_files() {
+	use ExecutionPodErrorCode::*;
+	let refusal = |code, call| ExecutionPodError::Remote {
+		code,
+		message: String::new(),
+		call,
+	};
+	let answered = || Some(Box::new(RunnerCall::default()));
+	for (error, expected) in [
+		(refusal(PodUnavailable, answered()), true),
+		(refusal(PodUnavailable, None), false),
+		// The wait for the first claim, which the outbox's ensure ends (#2794).
+		(refusal(UnconfirmedLayerVolume, None), false),
+		(refusal(UnconfirmedLayerVolume, answered()), false),
+		(refusal(NodeCacheFull, answered()), false),
+		(refusal(StaleGeneration, answered()), false),
+		(
+			ExecutionPodError::Transport(aidash_application::Error::Conflict("closed".into())),
+			false,
+		),
+	] {
+		assert_eq!(may_lack_space_base(&error), expected, "{error:?}");
+	}
+}
 
 #[cfg(test)]
 #[test]
