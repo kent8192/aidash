@@ -371,7 +371,6 @@ async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
 			.begin_elsewhere(&rig.scope)
 			.await
 			.unwrap();
-		assert!(try_lock_space(&mut *tx, "acme", rig.space).await.unwrap());
 		crate::database::lock_order::execute_update_for_mode(
 			&mut *tx,
 			crate::database::lock_order::LockResource::Threads,
@@ -386,6 +385,7 @@ async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
 		)
 		.await
 		.unwrap();
+		assert!(try_lock_space(&mut *tx, "acme", rig.space).await.unwrap());
 		let ticket = crate::database::native::query_scalar::<String>(
 			&Query::select()
 				.expr(Expr::col("xmin").cast_as("text"))

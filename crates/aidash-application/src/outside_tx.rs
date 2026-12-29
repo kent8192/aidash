@@ -675,8 +675,8 @@ impl OutsideTx {
 			.await
 	}
 
-	/// End a transaction that a guard kept open on this token. `work` says
-	/// whether its connection was confirmed closed. Once `work` started, a
+	/// End a transaction that a guard kept open on this token, or run a whole
+	/// one beside those a Cross-Cell plan keeps open. `work` says whether its connection was confirmed closed. Once `work` started, a
 	/// commit may have reached PostgreSQL, so dropping it here poisons this
 	/// owner, unlike a guard dropped before that; see [`Self::may_leave`].
 	pub async fn close<T>(

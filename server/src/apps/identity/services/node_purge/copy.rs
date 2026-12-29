@@ -460,15 +460,8 @@ where
 				shared::TenantRow::Local
 			};
 			// The Directory claim stays held: these are other Cells.
-			let settings = crate::database::native::in_other_cell(shared::refresh(
-				outside,
-				&home,
-				&target,
-				tenant,
-				node.as_str(),
-				mode,
-			))
-			.await?;
+			let settings =
+				shared::refresh_under_claim(&home, &target, tenant, node.as_str(), mode).await?;
 			if target_is_directory {
 				shared::apply_tenant_settings(&mut *claim, tenant, &settings).await?;
 			}

@@ -166,6 +166,7 @@ impl Executor<'_> {
 		let guard = self.environment.authority();
 		let store = self.environment.store();
 		let mut last_error = None;
+		let mut failed_attempt = None;
 		let mut attempt_index = 0;
 		if let Some(pending) = pending {
 			match pending.outcome {
@@ -185,12 +186,22 @@ impl Executor<'_> {
 					attempt_index,
 					outcome: JudgmentOutcome::InFlightUnknown,
 				};
-				match self
+				let called = match self
 					.call_goal_judge(
 						outside, run, token, agent, visibility, &goal, answer, evidence, pending,
 					)
-					.await?
+					.await
 				{
+					// The provider answered this attempt with an error. Like a reply
+					// that cannot be parsed, it is a failed call: one retry, then the
+					// requester (ADR 0161).
+					Err(error @ Error::ProviderRejected { .. }) if outside.is_usable() => {
+						failed_attempt = Some(error);
+						JudgeCallOutcome::Refused
+					}
+					called => called?,
+				};
+				match called {
 					JudgeCallOutcome::Verdict {
 						judgment,
 						model,
@@ -213,6 +224,9 @@ impl Executor<'_> {
 							record = Some(paid.clone());
 							JudgmentOutcome::Recorded(Box::new(paid))
 						} else {
+							failed_attempt = Some(Error::Invalid(
+								"The Goal judge returned invalid JSON".into(),
+							));
 							JudgmentOutcome::Malformed
 						};
 						run.context.goal_judging.pending = Some(Box::new(PendingJudgment {
@@ -221,6 +235,18 @@ impl Executor<'_> {
 							outcome,
 						}));
 						// Never contact Home with a paid result until another worker can recover it.
+						store.checkpoint_goal(run, token).await?;
+						if goal_changed(outside, home, &goal, revision).await? {
+							self.restart_after_goal_edit(run, token).await?;
+							return Ok(None);
+						}
+					}
+					JudgeCallOutcome::Refused => {
+						run.context.goal_judging.pending = Some(Box::new(PendingJudgment {
+							key: key.clone(),
+							attempt_index,
+							outcome: JudgmentOutcome::Malformed,
+						}));
 						store.checkpoint_goal(run, token).await?;
 						if goal_changed(outside, home, &goal, revision).await? {
 							self.restart_after_goal_edit(run, token).await?;
@@ -245,9 +271,10 @@ impl Executor<'_> {
 				attempt_index += 1;
 			}
 			if record.is_none() && hold_reason.is_none() {
-				last_error = Some(Error::Invalid(
-					"The Goal judge returned invalid JSON".into(),
-				));
+				// A Run resumed after its last attempt no longer knows why it failed.
+				last_error = Some(failed_attempt.unwrap_or_else(|| {
+					Error::Invalid("Its earlier attempts returned no valid verdict.".into())
+				}));
 			}
 		}
 		if goal_changed(outside, home, &goal, revision).await? {
@@ -589,6 +616,8 @@ enum JudgeCallOutcome {
 		same_family_judge: bool,
 		cost_nanocredits: Option<i64>,
 	},
+	/// The provider refused the request, so the attempt holds no verdict.
+	Refused,
 	Hold(&'static str),
 }
 

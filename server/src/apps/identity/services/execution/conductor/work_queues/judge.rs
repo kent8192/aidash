@@ -1386,10 +1386,31 @@ impl JudgeCandidate {
 		let key = self.parse_key();
 		let ready = serde_json::to_value(ParseRetry::Ready(fingerprint.into()))?;
 		let next = serde_json::to_value(next)?;
+		let keys = vec![LockKey::Text(format!("{}:{key}", self.creator_run_id))];
+		// A retry comes here after its authority wrote to the audit log, which
+		// ranks later. If the other consumer has the row, this one starts over.
+		let held: Option<String> = lock_order::late::scalar_optional(
+			&mut *tx,
+			LockResource::SubnodeOperationReceipts,
+			keys.clone(),
+			LockMode::NoKeyUpdate,
+			// orm-query-exception: `lock_order` adds the row lock to this query
+			Query::select()
+				.column(Alias::new("call_key"))
+				.from(Alias::new("subnode_operation_receipts"))
+				.and_where(Expr::col("tenant").eq(Expr::value(self.tenant.clone())))
+				.and_where(Expr::col("run_id").eq(Expr::value(self.creator_run_id)))
+				.and_where(Expr::col("call_key").eq(Expr::value(key.clone())))
+				.to_owned(),
+		)
+		.await?;
+		if held.is_none() {
+			return Ok(false);
+		}
 		let updated = lock_order::execute_update_for_mode(
 			tx,
 			LockResource::SubnodeOperationReceipts,
-			vec![LockKey::Text(format!("{}:{key}", self.creator_run_id))],
+			keys,
 			LockMode::NoKeyUpdate,
 			true,
 			|update| {

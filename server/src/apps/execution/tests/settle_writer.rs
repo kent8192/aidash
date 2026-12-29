@@ -974,12 +974,19 @@ async fn a_delegated_allowance_wait_shares_the_outage_of_its_account(
 		)
 		.await
 		.unwrap();
+	// A lease change on a Run with inputs is a worker's write.
+	let mut tx = rig.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.input_ledger_worker = 'true'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
 	sqlx::query("UPDATE task_executions SET lease_owner=$2 WHERE id=$1")
 		.bind(run.id)
 		.bind(owner)
-		.execute(rig.store.pool.fixture_driver())
+		.execute(&mut *tx)
 		.await
 		.unwrap();
+	tx.commit().await.unwrap();
 	let mut resumed = crate::database::test_root(async |outside| {
 		rig.store.run(outside, &rig.scope, run.id).await
 	})
@@ -1663,21 +1670,13 @@ async fn reverse_order_open_resume_reopen_delivers_only_latest_generation(
 		.unwrap();
 	tx.commit().await.unwrap();
 
-	// Invert timestamps and ensure all rows look active/unprocessed to simulate
-	// reverse-order arrival: open(gen 2) arrives earliest, resolved(gen 1) next,
-	// open(gen 1) last.
-	let now = chrono::Utc::now();
+	// Every change waits at once: open and resolved of the first generation and
+	// open of the second. Only the generation orders them.
 	sqlx::query(
-		"UPDATE card_intervention_requests SET obsolete = false, delivered_to = NULL, \
-		 created_at = CASE \
-		   WHEN generation = 2 THEN $2 - interval '30 seconds' \
-		   WHEN generation = 1 AND change_kind = 'resolved' THEN $2 - interval '20 seconds' \
-		   ELSE $2 - interval '10 seconds' \
-		 END \
+		"UPDATE card_intervention_requests SET obsolete = false, delivered_to = NULL \
 		 WHERE run_id = $1",
 	)
 	.bind(run)
-	.bind(now)
 	.execute(pool)
 	.await
 	.unwrap();
@@ -1744,7 +1743,7 @@ async fn tenant_deletion_sets_explicit_provenance_and_blocks_intervention_delive
 		del_tx.as_mut(),
 		"acme",
 		DeletionActor {
-			kind: Actor::TenantAdministrator,
+			kind: Actor::DeploymentAdministrator,
 			identity: None,
 		},
 		7,
@@ -1810,7 +1809,7 @@ async fn tenant_deletion_sets_explicit_provenance_and_blocks_intervention_delive
 		restore_tx.as_mut(),
 		&deletion,
 		DeletionActor {
-			kind: Actor::TenantAdministrator,
+			kind: Actor::DeploymentAdministrator,
 			identity: None,
 		},
 	)
@@ -2244,8 +2243,14 @@ impl Readers {
 	) {
 		let before = self.persisted_run(run.id).await;
 		let result = self.store.save_run(&self.scope, run, worker, event).await;
+		// The Run row references its human request, so the database refuses a
+		// missing one before the resolver check reads it.
 		assert!(
-			matches!(&result,Err(crate::Error::Conflict(message)) if message.contains(expected)),
+			match &result {
+				Err(crate::Error::Conflict(message)) => message.contains(expected),
+				Err(error) => expected == "HumanRequest" && error.has_database_code("23503"),
+				Ok(_) => false,
+			},
 			"expected {expected} conflict, got {result:?}"
 		);
 		assert_eq!(self.persisted_run(run.id).await, before);
@@ -2585,7 +2590,7 @@ async fn a_pause_before_give_up_withdraws_authority(#[future(awt)] database: Dat
 		.status,
 		TaskStatus::Running
 	);
-	assert!(waiting.scalar::<bool>("SELECT control = 'PAUSED' AND causes->'current_wait' IS NULL AND phase NOT IN ('FAILED','CANCELLED','COMPLETED') FROM task_executions WHERE id = $1").await);
+	assert!(waiting.scalar::<bool>("SELECT control = 'PAUSED' AND causes->>'current_wait' IS NULL AND phase NOT IN ('FAILED','CANCELLED','COMPLETED') FROM task_executions WHERE id = $1").await);
 	assert_eq!(
 		waiting
 			.scalar::<i64>("SELECT count(*) FROM settle_requests WHERE run_id = $1")

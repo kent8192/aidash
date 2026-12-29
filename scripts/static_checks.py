@@ -1486,7 +1486,7 @@ PROTOCOLS = {
     "identity/services/identity.rs": {"lock_on_copy": {"begin_in_cell", "in_other_cell"}},
     "marketplace/services/management.rs": {"record_denial": {"begin_audit"}},
     "identity/services/node_purge/copy.rs": {"check": {"serializable_in_cell", "begin_in_cell", "in_other_cell"}},
-    "identity/services/node_purge/copy/shared.rs": {"subscribe": {"begin_in_cell"}, "refresh": {"serializable_in_cell"}},
+    "identity/services/node_purge/copy/shared.rs": {"subscribe": {"begin_in_cell"}, "refresh_in": {"serializable_in_cell"}, "refresh_under_claim": {"serializable_in_cell"}},
     "execution/repositories/egress/attachment.rs": {"authorize": {"begin_in_cell"}},
 }
 NON_CODE = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|r(#+)"[\s\S]*?"\1|"(?:[^"\\]|\\.)*"|\'[{}]\'')
@@ -8276,6 +8276,65 @@ def check_orm_queries(root):
     return errors
 
 
+# The queries of a Run's read check. The Preview gateway runs it for every
+# request, under a database role that reads only what it is granted (#2748).
+PREVIEW_READ_CHECK = (
+    "server/src/apps/collections/aidash_audit.rs",
+    "server/src/apps/identity/repositories/execution_settings.rs",
+    "server/src/apps/identity/repositories/visibility.rs",
+    "server/src/apps/identity/repositories/visibility",
+    "server/src/apps/identity/services/access.rs",
+    "server/src/apps/identity/services/access",
+    "server/src/apps/identity/services/resources.rs",
+    "server/src/apps/identity/services/run_inputs.rs",
+    "server/src/apps/identity/services/visibility.rs",
+)
+# Named in those files by code that no gateway request reaches.
+PREVIEW_READ_CHECK_EXEMPT = {
+    "app_read_audit": "written when an App reads data",
+    "marketplace_audiences": "read for the event page",
+    "marketplace_installations": "batch of a page of Runs",
+    "marketplace_revisions": "batch of a page of Runs",
+}
+
+
+def _preview_read_check_errors(root, grants, sql):
+    """The tables that the read check names and `aidash_preview` cannot read."""
+    granted = {
+        table
+        for relations in re.findall(
+            r"\('aidash_preview',\s*'SELECT\b[^']*',\s*ARRAY\s*\[([^\]]*)\]", sql
+        )
+        for table in re.findall(r"'([a-z0-9_]+)'", relations)
+    }
+    # The Tenant's columns are classified on their own below.
+    granted.add("tenants")
+    models = {
+        struct: table
+        for path in (root / "server/src/apps").rglob("*.rs")
+        if "table_name" in (raw := path.read_text())
+        for struct, (table, _) in _orm_models([(str(path), raw, *_scan_rust_lex(raw))]).items()
+    }
+    tables, errors = set(models.values()), []
+    for source in PREVIEW_READ_CHECK:
+        for path in (root / source).rglob("*.rs") if (root / source).is_dir() else [root / source]:
+            if not path.is_file() or "tests" in path.name or any("tests" in p for p in path.parts):
+                continue
+            text, _ = _scan_rust_lex(path.read_text())
+            named = set(re.findall(r'"([a-z0-9_]+)"', text)) & tables
+            named |= {
+                models[name]
+                for name in re.findall(r"\b([A-Z]\w+)::(?:objects|table_name|field_)", text)
+                if name in models
+            }
+            errors.extend(
+                f"{path.relative_to(root)}: the read check names `{table}`, which `{grants}` "
+                "does not let `aidash_preview` read"
+                for table in sorted(named - granted - set(PREVIEW_READ_CHECK_EXEMPT))
+            )
+    return errors
+
+
 def check_gateway_grants(root):
     """Classify every Tenant ORM field before workers load the full model (#2285).
 
@@ -8300,7 +8359,7 @@ def check_gateway_grants(root):
         errors.append(f"{grants}: duplicate Tenant column classification")
     for name in sorted(set(fields.values()) ^ set(columns)):
         errors.append(f"{grants}: Tenant projection and column policy disagree on {name}")
-    return errors
+    return errors + _preview_read_check_errors(root, grants, sql)
 
 
 def _brace_block(lexed, start_brace):

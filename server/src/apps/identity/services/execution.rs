@@ -6404,6 +6404,25 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 	}
 }
 
+/// The authority of an inference recheck, before the task that runs it has taken
+/// it. The recheck's transaction belongs to that task, not to the step that asks
+/// for it: the step goes on with its provider call meanwhile, and only the
+/// recheck's own drain knows when a cancelled one has rolled back.
+pub(crate) struct InferenceRecheck(Guard);
+
+impl InferenceRecheck {
+	/// Take the authority on the current task.
+	pub(crate) async fn begin(self) -> Guard {
+		self.0.authority.belong_here().await;
+		self.0
+	}
+
+	/// The same for the next recheck.
+	pub(crate) async fn again(&self) -> Self {
+		self.0.for_inference_recheck().await
+	}
+}
+
 /// Whether the next step of `run` calls tools: it starts from an answer that
 /// asked for them, or takes up a call that waited for its operation. An answer
 /// that asked for none is the Run's last one, and its step works in phases.
@@ -6431,14 +6450,14 @@ impl Guard {
 	}
 
 	/// Never share the step's lease with a cancellable recheck.
-	pub(crate) async fn for_inference_recheck(&self) -> Self {
-		Self {
+	pub(crate) async fn for_inference_recheck(&self) -> InferenceRecheck {
+		InferenceRecheck(Self {
 			scratch_space_id: self.scratch_space_id,
 			authority: self.authority.apart(true).await,
 			run: self.run.clone(),
 			target: self.target.clone(),
 			tenancy: self.tenancy.clone(),
-		}
+		})
 	}
 
 	#[cfg(test)]

@@ -1151,6 +1151,9 @@ impl Execution {
 pub trait Decode: Sized {
 	fn decode(row: &Row, columns: &[&str]) -> Result<Self>;
 }
+/// A row type that finds its columns by their names. A tuple does not, so it
+/// can only be read with explicit columns.
+pub trait Named: Decode {}
 impl Decode for Row {
 	fn decode(row: &Row, _: &[&str]) -> Result<Self> {
 		Ok(Row(row.0.clone()))
@@ -1267,6 +1270,7 @@ macro_rules! native_record {
 				})
 			}
 		}
+		impl $crate::database::native::Named for $name {}
 	};
 }
 

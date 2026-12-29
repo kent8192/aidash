@@ -166,16 +166,11 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 		.unwrap();
 		assert!(outcome.complete, "{outcome:?}");
 		assert_eq!(outcome.decision.as_deref(), Some("COMMIT"), "{outcome:?}");
+		let caller = node(&f).await;
+		let share = common::share(&f, &manifest, &caller).await;
 		for _ in 0..2 {
 			aidash_server::database::test_root(async |outside| {
-				participant::finish(
-					outside,
-					&f,
-					None,
-					node(&f).await.as_str(),
-					&common::share(&f, &manifest, &node(&f).await).await,
-				)
-				.await
+				participant::finish(outside, &f, None, &caller, &share).await
 			})
 			.await
 			.unwrap();

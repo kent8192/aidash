@@ -728,7 +728,7 @@ async fn publication_sse_resumes_after_overtaking_commit_without_a_hint(
 	let store = &root.f.store;
 	let deployment = root.f.config.deployment.as_str();
 	let start = root.emit(ws, 0).await;
-	let mut slow = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut slow = store.pool.begin_elsewhere(&TEST_FIXTURE).await.unwrap();
 	let pending = store
 		.event(
 			&mut slow,

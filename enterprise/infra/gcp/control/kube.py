@@ -830,7 +830,7 @@ def deploy(cluster, identity, output, release, sha, settings, demo_people=None, 
     cluster.scale(namespace, NATS, nats_replicas(identity))
     cluster.rollout(namespace, NATS)
     stop_egress(cluster, namespace)
-    # Apply migrations (including execution/0346_runner_journal_schema) before
+    # Apply migrations (including execution/0347_runner_journal_schema) before
     # scaling and waiting on the database-backed Runner deployment.
     migrate(cluster, identity, sha, demo_people, fork, output=output)
     cluster.scale(namespace, RUNNER, runner_replicas)

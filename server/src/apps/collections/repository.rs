@@ -1517,6 +1517,23 @@ async fn lock_watching_duties(
 	)
 }
 
+/// Takes the locks that every record write begins with, for a request that locks
+/// later resources before the write itself, such as the Placement of its app.
+/// The write asks for them again and finds them held. A Collection that is not
+/// there has none; the write reports it once the caller is authorized.
+pub(crate) async fn lock_before_write(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	collection_id: Uuid,
+	cause: Option<&EventCause>,
+) -> crate::Result<()> {
+	match lock_watching_duties(tx, tenant, node, collection_id, cause).await {
+		Ok(_) | Err(CollectionsError::Domain { .. }) => Ok(()),
+		Err(CollectionsError::Server(error)) => Err(error),
+	}
+}
+
 async fn load_collection_and_rules_locked(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,

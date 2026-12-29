@@ -1668,6 +1668,7 @@ async fn an_ensured_volume_without_a_claim_waits_for_observation_before_folding(
 ) {
 	let db = database.await;
 	let rig = Rig::new(&db, None).await;
+	let dir = home(&rig);
 	seed(&rig).await;
 	let task = rig.task().await;
 	let (layer, placed) = rig.place(task).await;
@@ -1755,7 +1756,10 @@ async fn an_ensured_volume_without_a_claim_waits_for_observation_before_folding(
 
 	assert_eq!(
 		folded(&rig, task, message_id).await,
-		Some(FoldResult::Published)
+		Some(FoldResult::Conflict(format!(
+			"{dir}/pipe (unsupported_file_type); {dir}/sym (unsupported_file_type)"
+		))),
+		"only the special files are left out"
 	);
 	assert_eq!(current_files(&rig).await, eligible(&rig));
 }

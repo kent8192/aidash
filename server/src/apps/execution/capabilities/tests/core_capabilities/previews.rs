@@ -102,8 +102,21 @@ async fn count(c: &CoreFixture, table: &str) -> i64 {
 		.unwrap()
 }
 
-fn gateway(c: &CoreFixture) -> std::sync::Arc<dyn aidash_application::preview::Authority> {
-	preview_gateway_for_test(c.f.store.clone(), "localhost")
+/// The gateway over a store of its own database role, as its Pod runs it: a
+/// right that the role lacks fails here as it does there (#2748).
+async fn gateway(c: &CoreFixture) -> std::sync::Arc<dyn aidash_application::preview::Authority> {
+	let pool = sqlx::PgPool::connect(&common::with_login(
+		&c.f.config.database_url,
+		"aidash_preview",
+	))
+	.await
+	.unwrap();
+	let store = aidash_server::store::Store::from_pool(pool, c.f.config.deployment.clone())
+		.await
+		.unwrap()
+		.with_dashboard_policy(c.f.config.dashboard_policy())
+		.with_preview(Some("localhost".into()), Some(3000));
+	preview_gateway_for_test(store, "localhost")
 }
 
 #[rstest::rstest]
@@ -126,9 +139,10 @@ async fn a_preview_ticket_is_single_use_and_expires(#[future] capability_fixture
 	)
 	.await;
 	let host = format!("{}.localhost", label.as_str());
-	gateway(&c).exchange(&host, &ticket).await.unwrap();
+	gateway(&c).await.exchange(&host, &ticket).await.unwrap();
 	assert!(
 		gateway(&c)
+			.await
 			.exchange(&host, &ticket)
 			.await
 			.unwrap_err()
@@ -148,6 +162,7 @@ async fn a_preview_ticket_is_single_use_and_expires(#[future] capability_fixture
 	.await;
 	assert!(
 		gateway(&c)
+			.await
 			.exchange(&host, &expired)
 			.await
 			.unwrap_err()
@@ -266,7 +281,7 @@ impl PreviewGateway {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let address = listener.local_addr().unwrap();
 		let (stop, stopping) = tokio::sync::watch::channel(false);
-		let authority = gateway(c);
+		let authority = gateway(c).await;
 		let serving = match sizes {
 			Some(sizes) => tokio::spawn(aidash_integrations::preview::serve_with_slot_sizes(
 				listener, authority, sizes, stopping,

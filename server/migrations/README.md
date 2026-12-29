@@ -1,7 +1,7 @@
 # Aidash native migration history
 
-For ADR 0278, `execution/0346_runner_journal_schema` (after
-`execution/0345_declared_model_state`) creates the dedicated `runner`
+For ADR 0278, `execution/0347_runner_journal_schema` (after
+`execution/0346_card_effects_card_relation`) creates the dedicated `runner`
 schema, revokes public schema access, and creates `runner.leader_leases`,
 `runner.journal_entries`, and `runner.allocation_receipts` with partial indexes
 for pending and active receipts. The step uses raw SQL because Reinhardt has no
@@ -2001,3 +2001,6 @@ Rollback restores the implicit revision increment and system attribution of 0076
 models. They are state-only: PostgreSQL keeps every index, foreign key and check
 that the models leave undeclared, and gets no new check for the typed state
 columns.
+
+`execution/0346` records the foreign key `card_effects_threads_fkey` of 0316 in
+the ORM state. It is state-only and changes nothing in PostgreSQL.

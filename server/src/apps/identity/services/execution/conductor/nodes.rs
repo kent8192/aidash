@@ -23,8 +23,9 @@ use uuid::Uuid;
 pub(super) fn executor() -> EntityRef {
 	EntityRef {
 		id: conductor::ID.into(),
-		// Peer admission grants the receiving team Topology tools.
-		version: conductor::TOPOLOGY_VERSION.into(),
+		// Every Node installs the current version. Peer admission leaves it the
+		// tools that lead one team (`conductor::remote_exclusion`).
+		version: conductor::VERSION.into(),
 	}
 }
 
