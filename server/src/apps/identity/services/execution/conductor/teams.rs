@@ -2191,6 +2191,20 @@ async fn deliver_queue_part(
 			.runtime
 			.conductor
 			.ok_or_else(|| Error::Internal("a team has no Conductor Run".into()))?;
+		let receiver = RunInput::read_run(&mut **tx, conductor).await?;
+		// A seat can finish after its Conductor's Run has ended.
+		if receiver.execution_lifecycle().is_terminal() {
+			return work_queues::leave_notice_in(
+				store,
+				tx,
+				&receiver,
+				&texts,
+				&key,
+				producer,
+				state.cause(),
+			)
+			.await;
+		}
 		return work_queues::deliver_notice_in(
 			store,
 			tx,
@@ -2594,6 +2608,7 @@ async fn deliver_local_part(
 			member.returned = false;
 		}
 	}
+	let mut admitted = true;
 	let (id, source) = match &notice.recipient {
 		Some(who) => {
 			let member = state
@@ -2622,6 +2637,9 @@ async fn deliver_local_part(
 					.ok_or_else(|| Error::Internal("the Card of a team is missing".into()))?
 					.thread_id
 			};
+			// A seat can finish after its Conductor's Run has ended. That Run
+			// takes no input, so the Message stays on the Thread.
+			admitted = !run.execution_lifecycle().is_terminal();
 			(Some(id), source)
 		}
 	};
@@ -2639,7 +2657,9 @@ async fn deliver_local_part(
 		key,
 	)
 	.await?;
-	if let Some(id) = id {
+	if let Some(id) = id
+		&& admitted
+	{
 		admit_notice(access, f, id, &message, &key).await?;
 	}
 	if let Some(participant) = notice.recipient {

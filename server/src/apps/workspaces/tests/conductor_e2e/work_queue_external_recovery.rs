@@ -312,7 +312,7 @@ async fn item_completion_message_exists(s: &Scenario, item_task: &Task, attempt:
 
 /// Repeatedly claim and expire leases on `target_run_id` until worker recovery
 /// exhausts and `Harness::worker_once` transitions the Run to `RunPhase::Failed`.
-async fn exhaust_run_lease_recovery(s: &Scenario, target_run_id: Uuid) {
+pub(super) async fn exhaust_run_lease_recovery(s: &Scenario, target_run_id: Uuid) {
 	let worker = harness_for(&s.runtime);
 	for _ in 0..40 {
 		let current = aidash_server::database::test_root(async |outside| {
