@@ -69,11 +69,7 @@ spooling is off. Takes the role name and its values. */ -}}
 {{- end -}}
 
 {{- define "aidash.workerMaxReplicas" -}}
-{{- $replicas := int .Values.worker.replicas -}}
-{{- if .Values.worker.autoscaling.enabled -}}
-{{- $replicas = max $replicas (int .Values.worker.autoscaling.maxReplicas) -}}
-{{- end -}}
-{{- $replicas -}}
+{{- ternary .Values.worker.autoscaling.maxReplicaCount .Values.worker.replicas .Values.worker.autoscaling.enabled -}}
 {{- end -}}
 
 {{- define "aidash.databaseConnectionBudget" -}}
@@ -186,18 +182,6 @@ readOnly: true
 exec: { command: [python3, -I, /opt/aidash/workload_enrol.py, --ready, {{ . | toString | quote }}] }
 {{- end -}}
 
-{{- define "aidash.runnerCallers" -}}
-{{- $callers := list "server" "worker" "migration" -}}
-{{- if and .Values.preview.enabled (not .Values.preview.inProcess) .Values.execution.runner.appPods.image -}}
-{{- $callers = append $callers "preview" -}}
-{{- end -}}
-{{- toJson $callers -}}
-{{- end -}}
-
-{{- /* A gateway that signs or checks App API tokens gets their key and no other
-entry of the server's Secret. */ -}}
-{{- define "aidash.appApiKeyEnv" -}}
-{{- with .Values.server.existingSecret | default .Values.existingSecret -}}
-- { name: AIDASH_APP_API_TOKEN_KEY, valueFrom: { secretKeyRef: { name: {{ . | quote }}, key: AIDASH_APP_API_TOKEN_KEY, optional: true } } }
-{{- end -}}
+{{- define "aidash.deploymentId" -}}
+{{- .Values.deployment.id | default (printf "aidash://%s" (printf "%s/%s" .Release.Namespace .Release.Name | sha256sum)) -}}
 {{- end -}}

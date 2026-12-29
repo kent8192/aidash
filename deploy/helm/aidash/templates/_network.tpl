@@ -1,3 +1,9 @@
+{{- /* The API and workload issuer share the server Pods. Isolate both together. */ -}}
+{{- define "aidash.restrictBackendIngress" -}}
+{{- $execution := .Values.execution -}}
+{{- if or .Values.worker.autoscaling.enabled .Values.backendIngress.podSelectors $execution.egress.enabled (and $execution.runner.enabled $execution.runner.externalAgentJobs.enabled) -}}true{{- end -}}
+{{- end -}}
+
 {{- /*
 Renders "true" when the value is an address the server's ProxyNetwork accepts
 (server/src/http.rs): an IPv4 or IPv6 address, optionally with a prefix no

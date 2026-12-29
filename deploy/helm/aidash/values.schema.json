@@ -166,7 +166,7 @@
               "default": 2
             },
             "nodeCacheBytes": {
-              "description": "Shared per-node budget for package caches, image digests and Space Bases. A hard limit requires a dedicated filesystem or project quota of this size.",
+              "description": "Shared per-node budget for package caches, image digests and cached base versions. A hard limit requires a dedicated filesystem or project quota of this size.",
               "type": "integer",
               "minimum": 1,
               "default": 214748364800
@@ -226,6 +226,7 @@
         },
         "runner": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
             "replicas": { "type": "integer", "minimum": 1, "maximum": 5 },
             "serviceAccount": {
@@ -240,11 +241,8 @@
             },
             "journal": false,
             "uncertainRetentionSeconds": { "type": "integer", "minimum": 1 },
-            "appPods": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": { "image": { "type": "string" } }
-            },
+            "existingSecret": { "type": "string" },
+            "resources": { "type": "object" },
             "externalAgentJobs": {
               "type": "object",
               "additionalProperties": false,
@@ -463,7 +461,10 @@
       "type": "object",
       "required": ["id"],
       "properties": {
-        "id": { "type": "string", "pattern": "^aidash://[A-Za-z0-9-]{1,100}$" },
+        "id": {
+          "type": "string",
+          "pattern": "^(aidash://[A-Za-z0-9-]{1,100})?$"
+        },
         "endpoint": { "type": "string" },
         "settings": {
           "type": ["object", "null"],
@@ -646,9 +647,10 @@
         { "$ref": "#/definitions/role" },
         {
           "type": "object",
-          "required": ["slots", "spool"],
+          "required": ["slotsPerPod", "spool", "autoscaling"],
           "properties": {
-            "slots": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "slots": false,
+            "slotsPerPod": { "type": "integer", "minimum": 1, "maximum": 64 },
             "spool": { "$ref": "#/definitions/spool" },
             "resources": {
               "type": "object",
@@ -661,15 +663,31 @@
             "autoscaling": {
               "type": "object",
               "additionalProperties": false,
+              "required": [
+                "enabled",
+                "minReplicaCount",
+                "maxReplicaCount",
+                "pollingInterval",
+                "cooldownPeriod",
+                "operatorNamespace",
+                "operatorName"
+              ],
               "properties": {
                 "enabled": { "type": "boolean" },
-                "minReplicas": { "type": "integer", "minimum": 1 },
-                "maxReplicas": { "type": "integer", "minimum": 1 },
-                "targetRunnableItemsPerPod": {
-                  "type": "integer",
-                  "minimum": 1
+                "minReplicaCount": { "type": "integer", "minimum": 0 },
+                "maxReplicaCount": { "type": "integer", "minimum": 1 },
+                "pollingInterval": { "type": "integer", "minimum": 1 },
+                "cooldownPeriod": { "type": "integer", "minimum": 0 },
+                "operatorNamespace": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 63
                 },
-                "metricsPipelineManagedExternally": { "type": "boolean" }
+                "operatorName": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 63
+                }
               }
             }
           }

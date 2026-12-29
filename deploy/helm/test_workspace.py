@@ -1,0 +1,103 @@
+"""Exercise Worker scaling and its dependencies through the rendered chart."""
+
+import subprocess
+import unittest
+from pathlib import Path
+
+import yaml
+
+CHART = Path(__file__).resolve().parent / 'aidash'
+WORKER = 'sample-aidash-worker'
+
+
+def render(*args):
+    manifest = subprocess.check_output(
+        ['helm', 'template', 'sample', str(CHART), '--namespace', 'tasks', *args],
+        text=True, stderr=subprocess.PIPE,
+    )
+    return {(o['kind'], o['metadata']['name']): o for o in yaml.safe_load_all(manifest) if o}
+
+
+def env(obj):
+    container = obj['spec']['template']['spec']['containers'][0]
+    return {item['name']: item.get('value') for item in container['env']}
+
+
+class WorkspaceChart(unittest.TestCase):
+    def test_invalid_scaling_and_preview_settings(self):
+        for extra, reason in [
+            ('server.replicas=0', 'always-on server'),
+            ('worker.autoscaling.minReplicaCount=9', 'maxReplicaCount'),
+            ('preview.enabled=true,preview.domain=preview.example,preview.port=8080', 'preview.port'),
+        ]:
+            with self.subTest(extra=extra):
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    render('--set', 'worker.autoscaling.enabled=true,' + extra)
+                self.assertIn(reason, failure.exception.stderr)
+
+    def test_default_and_local_database(self):
+        for args in ((), ('-f', str(CHART.parents[1] / 'local-k8s/values.yaml'))):
+            with self.subTest(args=args):
+                objects = render(*args)
+                self.assertEqual(objects['Deployment', WORKER]['spec']['replicas'], 1)
+                self.assertFalse(any(kind == 'ScaledObject' for kind, _ in objects))
+                postgres = objects['StatefulSet', 'sample-postgres']
+                self.assertEqual(env(postgres)['POSTGRES_DB'], 'aidash_workspace')
+                for name, role in [('sample-aidash-server', 'server'), (WORKER, 'worker'),
+                                   ('sample-migrate-1', 'owner')]:
+                    workload = objects['Job' if role == 'owner' else 'Deployment', name]
+                    self.assertEqual(env(workload)['AIDASH_DEPLOYMENT_ID'], env(postgres)['AIDASH_DEPLOYMENT_ID'])
+                    url = env(workload)['DATABASE_URL'].split('?')[0]
+                    self.assertEqual(url, f'postgres://aidash_{role}@sample-postgres.tasks.svc:5432/aidash_workspace')
+
+    def test_keda_uses_the_server_at_zero_and_budgets_for_peak_capacity(self):
+        objects = render('--set', 'worker.autoscaling.enabled=true,worker.slotsPerPod=7,worker.replicas=42',
+                         '--set', 'worker.autoscaling.maxReplicaCount=5,worker.autoscaling.pollingInterval=9',
+                         '--set', 'worker.autoscaling.cooldownPeriod=45,worker.autoscaling.operatorNamespace=scalers')
+        worker = objects['Deployment', WORKER]
+        self.assertNotIn('replicas', worker['spec'])
+        pod = worker['spec']['template']['spec']
+        self.assertGreaterEqual(pod['terminationGracePeriodSeconds'], 25)
+        self.assertIn('SIGTERM', ' '.join(pod['containers'][0]['lifecycle']['preStop']['exec']['command']))
+        self.assertEqual(env(worker)['AIDASH_WORKER_SLOTS'], '7')
+        self.assertEqual(env(worker)['AIDASH_DATABASE_CONNECTION_REPLICAS'], '6')
+        scaler, = [o for (kind, _), o in objects.items()
+                   if kind in ('ScaledObject', 'HorizontalPodAutoscaler')
+                   and o['spec']['scaleTargetRef']['name'] == WORKER]
+        self.assertEqual((scaler['apiVersion'], scaler['kind']), ('keda.sh/v1alpha1', 'ScaledObject'))
+        spec = scaler['spec']
+        self.assertEqual((spec['minReplicaCount'], spec['maxReplicaCount']), (0, 5))
+        self.assertEqual((spec['pollingInterval'], spec['cooldownPeriod']), (9, 45))
+        trigger, = spec['triggers']
+        self.assertEqual(trigger['type'], 'metrics-api')
+        self.assertEqual(trigger['metadata'], {
+            'url': 'http://sample-backend.tasks.svc:8080/api/scaling/worker-demand',
+            'targetValue': '7', 'activationTargetValue': '0', 'valueLocation': 'demand_slots',
+        })
+        server = objects['Deployment', 'sample-aidash-server']['spec']
+        self.assertGreater(server['replicas'], 0)
+        backend = objects['Service', 'sample-backend']['spec']
+        self.assertEqual(backend['selector'], server['selector']['matchLabels'])
+        ingress = objects['NetworkPolicy', 'sample-backend']['spec']['ingress']
+        self.assertIn({
+            'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'scalers'}},
+            'podSelector': {'matchLabels': {'app.kubernetes.io/name': 'keda-operator'}},
+        }, next(rule['from'] for rule in ingress if rule['ports'][0]['port'] == 8080))
+
+    def test_live_previews_and_isolated_execution_with_scaling(self):
+        digest = '@sha256:' + 'b' * 64
+        objects = render('--kube-version', '1.37.0', '--set', 'worker.autoscaling.enabled=true',
+                         '--set', 'preview.enabled=true,preview.domain=preview.example,preview.inProcess=false',
+                         '--set', 'capabilities.storage.type=s3,capabilities.storage.bucket=artifacts',
+                         '--set', 'execution.egress.enabled=true,execution.egress.clusterIP=10.96.0.90',
+                         '--set', 'execution.guard.enabled=true,execution.runner.enabled=true',
+                         '--set', f'execution.guard.image=guard{digest},execution.runner.image=runner{digest}',
+                         '--set', f'execution.sandboxImage=sandbox{digest}')
+        self.assertIn(('DaemonSet', 'sample-execution-guard'), objects)
+        for name in ('sample-execution-runner', 'sample-egress', 'sample-preview'):
+            self.assertIn(('Deployment', name), objects)
+            self.assertIn(('Service', name), objects)
+        self.assertIn(('NetworkPolicy', 'sample-preview-sandbox'), objects)
+        self.assertEqual(objects['HorizontalPodAutoscaler', 'sample-egress']['spec']['scaleTargetRef']['name'],
+                         'sample-egress')
+        self.assertNotRegex(str(objects), r'AIDASH_APP_API|app[-_]pods?|/api/app\b')

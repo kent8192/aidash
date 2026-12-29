@@ -35,7 +35,7 @@ spec:
   selector: { aidash.run/workload-issuer: {{ .Release.Name | quote }} }
   ports:
     - { name: enrolment, port: 8443, targetPort: 8443 }
-{{- if .Values.backendIngress.podSelectors }}
+{{- if include "aidash.restrictBackendIngress" . }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

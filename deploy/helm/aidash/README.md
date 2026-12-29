@@ -1,7 +1,15 @@
 # Aidash chart
 
 The default chart starts the application, PostgreSQL, JetStream and a migration Job.
-Provision the application Secret and an independently retained Home ledger for native memory.
+Provision the application Secret (`existingSecret`, default `aidash-workspace`)
+and an independently retained Home ledger for native memory. Set `deployment.id`
+to a stable `aidash://<name>` or keep the ID derived from the release namespace
+and name. All workloads in the release use the same ID.
+
+Start a fresh release with its own storage. The bundled PostgreSQL StatefulSet
+uses a new `workspace-data` claim and the `aidash_workspace` database. For an
+external PostgreSQL service, point `workloadCertificates.databaseName` at a
+new database. Leave previous installations and their volumes intact.
 Set `frontend.enabled: false` when the application image serves the web bundle.
 
 ## Workload Certificates
@@ -48,9 +56,9 @@ still determines recovery time.
 
 Server, worker and Runner run as stateless Deployments using `RollingUpdate`
 with no persistent volume claims (ADR 0276, ADR 0278). Worker Pods scale
-horizontally across Cluster Nodes under HorizontalPodAutoscaler without Pod
+horizontally across Cluster Nodes with KEDA without Pod
 co-location affinity. Configure `capabilities.storage` (`type: gcs` or `s3` with
-`bucket`) for Tenant-owned blobs and upload staging, and `memoryRecovery`
+`bucket`) for Workspace-owned blobs and upload staging, and `memoryRecovery`
 (`backend: gcs` or `s3` with `bucket`) for the independently retained Home
 revocation ledger. NATS JetStream runs in `Memory` mode without a persistent
 volume claim, and database authentication selects `workload_certificate`,
@@ -58,14 +66,9 @@ volume claim, and database authentication selects `workload_certificate`,
 
 ## Telemetry (OpenTelemetry)
 
-Server, worker and Egress gateway processes no longer serve Prometheus
-`/metrics`; `AIDASH_METRICS_LISTEN`, `worker.metrics` and
-`execution.egress.metricsScrapeNamespaces` are gone, and so are the
-`prometheus.io/*` annotations and the `metrics` container ports on those Pods.
-Traces, logs and metrics leave over OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT`
-is set; nothing is exported otherwise. Stderr text logs always stay. Metric names
-are unchanged (for example `aidash_work_queue_runnable_items`); labels become
-OTLP attributes.
+Server, Worker and Egress gateway processes export traces, logs and metrics
+over OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Stderr text logs
+remain available. Worker scaling works with telemetry disabled.
 
 Every workload gets `OTEL_SERVICE_NAME` (`aidash-server`, `aidash-worker`,
 `aidash-egress`) and `OTEL_RESOURCE_ATTRIBUTES`
@@ -146,54 +149,50 @@ as starting values and tune them from observed spool, log, RSS and cgroup usage.
 
 ## Worker autoscaling
 
-Workers push the Work Queue gauges, including `aidash_work_queue_runnable_items`
-(runnable backlog) and `aidash_work_queue_active_concurrency`, over OTLP.
+By default, Helm runs one Worker. To scale to zero, install KEDA with its
+`ScaledObject` CRD and enable `worker.autoscaling`. Keep at least one server
+replica running. The example below uses the chart defaults for capacity and timing.
 
-Set `worker.autoscaling.enabled: true` to opt into an `autoscaling/v2`
-`HorizontalPodAutoscaler` (`<release>-aidash-worker`) targeting the worker
-Deployment. The chart omits fixed `spec.replicas` on the worker
-workload so Helm upgrades do not override HPA-managed scaling, sizes
-`AIDASH_DATABASE_CONNECTION_BUDGET` and `AIDASH_DATABASE_CONNECTION_REPLICAS`
-for `max(worker.replicas, worker.autoscaling.maxReplicas)`, and configures:
+```yaml
+worker:
+  slotsPerPod: 64
+  autoscaling:
+    enabled: true
+    minReplicaCount: 0
+    maxReplicaCount: 8
+    pollingInterval: 15
+    cooldownPeriod: 300
+```
 
-- `worker.autoscaling.minReplicas` (default `1`) and `worker.autoscaling.maxReplicas` (default `8`)
-- `worker.autoscaling.targetRunnableItemsPerPod` (default `4`): scales using the
-  `Pods` metric `aidash_work_queue_runnable_items` with `AverageValue` target
+The [KEDA metrics API scaler](https://keda.sh/docs/2.18/scalers/metrics-api/)
+polls `http://<release>-backend.<namespace>.svc:8080/api/scaling/worker-demand`.
+The server reads durable demand from PostgreSQL even when no Workers run.
+A positive `demand_slots` wakes the pool. KEDA uses `worker.slotsPerPod`
+as the target per Pod. The same value sets `AIDASH_WORKER_SLOTS`.
+Polling and cooldown values are in seconds.
 
-The HPA reads that metric through the custom metrics API. The chart does not install
-Prometheus or a Prometheus Adapter; the Deployment must provide both:
+KEDA owns the Worker replica count. Helm omits `spec.replicas` and sizes the
+database pools for `maxReplicaCount`. Disable autoscaling to use
+`worker.replicas` again. Egress gateway scaling is independent.
 
-1. Prometheus scraping the Collector's exporter port (`otelCollector.prometheusPort`).
-2. A Prometheus Adapter rule that maps the exporter's labels to Pods:
+The backend NetworkPolicy allows the KEDA operator on port 8080. Set
+`worker.autoscaling.operatorNamespace` and `operatorName` to match the
+operator's namespace and `app.kubernetes.io/name` label. They default to
+`keda` and `keda-operator`. Keep the demand endpoint internal. The bundled
+frontend blocks `/api/scaling/`. Apply the same restriction at any other edge.
 
-   ```yaml
-   rules:
-     - seriesQuery: 'aidash_work_queue_runnable_items{k8s_namespace_name!="",k8s_pod_name!=""}'
-       resources:
-         overrides:
-           k8s_namespace_name: { resource: namespace }
-           k8s_pod_name: { resource: pod }
-       name: { matches: "^(.*)$", as: "${1}" }
-       metricsQuery: "sum(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)"
-   ```
-
-Rendering fails when `worker.autoscaling.enabled` is set without
-`otelCollector.enabled` and its `prometheus` exporter. Set
-`worker.autoscaling.metricsPipelineManagedExternally: true` to acknowledge a pipeline
-the Deployment owns that exports the same series with those labels. Autoscaled
-workers export metrics every 15 seconds (`telemetry.metricExportIntervalMs`
-overrides) so the HPA sees backlog changes within a scrape or two.
-
-Because standing workloads mount no shared ReadWriteOnce claims, worker Pods
-scale horizontally across Cluster Nodes under `worker.autoscaling`.
+On scale-in, the Worker preStop hook signals the enrolment supervisor.
+The supervisor forwards SIGTERM once and waits for the Worker to stop
+acquiring steps and finish or checkpoint active work. The default
+`terminationGracePeriodSeconds` of 30 covers the 20-second application drain.
 
 ## Edge, settings and network
 
 `keylessEndpoints.permittedPrivateOrigins` sets `AIDASH_KEYLESS_PRIVATE_ORIGINS` on
-the server and workers. A Tenant's model or embedding definition without
+the server and workers. A Workspace's model or embedding definition without
 `provider_credential` calls its endpoint without a key, and it may connect only
 to public addresses unless its exact origin, such as `http://ollama.lan:11434`,
-is listed here. Tenant HTTP and MCP tool endpoints and Agent Plugin remote MCP
+is listed here. Workspace HTTP and MCP tool endpoints and Agent Plugin remote MCP
 servers follow the same rule and share this list. Every resolved address is
 checked when the connection is made, and a default port is omitted from an
 origin.
@@ -201,9 +200,9 @@ origin.
 `trustedProxy.cidrs` sets the server's `AIDASH_AUTH_TRUSTED_PROXY_IPS`: socket
 peers, given as exact IPs or CIDR networks such as the cluster Pod range, that may
 supply a single `X-Real-IP`. Pair it with `backendIngress.podSelectors`, which
-renders a NetworkPolicy so that only the listed same-namespace Pods (for example
-`{aidash.run/edge: env}`) and this release's frontend reach the server on 8080;
-any other Pod in that range then cannot claim a client address.
+adds same-namespace Pod selectors such as `{aidash.run/edge: env}` to the
+backend NetworkPolicy. This release's frontend, Egress gateway, external
+agent jobs and KEDA operator also get access when enabled.
 
 The default `providerCredentials.settings: postgres` uses the encrypted PostgreSQL
 Store. Provision independent `AIDASH_PROVIDER_STORE_MASTER_KEY` and
@@ -254,8 +253,8 @@ deployment:
       kms: projects/PROJECT/locations/LOCATION/keyRings/RING/cryptoKeys/KEY/cryptoKeyVersions/1
 ```
 
-Provision the image, runtime Secret, federation signing key and service-account
-IAM separately. Omit `key` when federation signing is not configured. These are
+Provision the image, runtime Secret, signing key and service-account
+IAM separately. Omit `key` when signing is disabled. These are
 public references, never private key material; they grant no signing permission.
 The chart wraps the descriptor in `{"deployment": ...}` in a read-only ConfigMap
 and sets `AIDASH_DEPLOYMENT_SETTINGS` for both server and worker. It participates
@@ -535,10 +534,9 @@ and Object Storage (ADR 0278). It requires Kubernetes 1.37 or later, because
 Execution Pods resize their pod-level requests in place; the chart refuses to
 render it on older clusters. Task Layers mount Pod-owned CSI Generic Ephemeral
 Volumes when `execution.pods.storageClassName` is set and bounded disk `emptyDir`
-volumes otherwise. Supply its bearer token using `execution.runner.existingSecret`
-and `execution.runner.tokenKey`; never put it in Helm values.
+volumes otherwise. The Runner enrols with the workload issuer on startup.
 
-Task Pods mount the digest-pinned execution image read-only below the Space Base and
+Task Pods mount the digest-pinned execution image read-only below the read-only base layer and
 the writable Task Layer on its PVC. The Runner chooses the image source at startup.
 With `execution.pods.imageSource: auto` (the default), it starts a probe on the
 execution RuntimeClass and checks the image mount from inside the container.
@@ -551,7 +549,7 @@ The cache backend requires containerd, its node-side `ctr` binary, the privilege
 node guard and writable space under `/var/lib/aidash-node-cache` on each execution
 node. Set `execution.paths.ctr` to the absolute path of the node's containerd CLI.
 The guard uses the image kubelet pulled with the Pod's image credentials.
-Images and Space Base versions occupy separate directories under the release's
+Images and cached base versions occupy separate directories under the release's
 cache root. They share `execution.pods.nodeCacheBytes`, which defaults to 200 GiB
 per node. For a hard limit on live writes, provision the release cache root on
 a dedicated filesystem or configure a project quota sized to `nodeCacheBytes`.
@@ -571,7 +569,7 @@ Each Task and warm Pod mounts its Space's writable `packages/<space-id>/data`
 at `/var/cache/aidash-packages` inside the guest. pip, uv, npm, Yarn, pnpm and
 Go modules use subdirectories there. Cargo shares its registry and Git cache.
 Its credentials, configuration and installed executables stay on the Task Layer.
-Package contents stay on the execution node and are excluded from Fold and Stint checkpoints.
+Package contents stay on the execution node and are excluded from Run checkpoints.
 Each Pod also mounts its pinned image and its own Space's Base directory read-only.
 
 **Breaking change.** The Runner accepts Task Pod requests under
@@ -583,7 +581,7 @@ operator export if they are needed after the upgrade.
 
 Execution usage is one complete Pod allocation per Kubernetes Pod UID, including
 Python cells that reuse a frozen interpreter. `allocations/<uid>.json` in the
-Runner journal retains its native Tenant context and provider evidence separately
+Runner journal retains its allocation context and provider evidence separately
 from operation acknowledgement. The start is Kubernetes `status.startTime` (kubelet
 acknowledgement before image pulling), and the end is the latest `finishedAt` of
 all declared regular and init containers. Command timestamps still serve Completion
@@ -594,7 +592,7 @@ a replaced or changed Pod stays untouched until fresh evidence permits retry. Th
 Runner then removes only its own finalizer with a UID precondition. Its sandbox
 Role therefore also needs `patch` on Pods.
 Isolated operation Pods (document and query jobs) carry the finalizer and their
-Tenant from their creation, so a Runner that restarts at any point still records
+allocation context from creation, so a Runner that restarts at any point still records
 one receipt for each. A Pod whose containers never started leaves no receipt.
 Execution stop alone never permits cleanup: the output owner first fsyncs saved
 files and their directory, saves the terminal operation, and persists the allocation
@@ -634,11 +632,11 @@ Authenticated native housekeeping polls `GET /v1/allocations/receipts` in bounde
 pages and acknowledges each immutable digest with
 `POST /v1/allocations/<uid>/ack` only after the usage sink succeeds. Failed delivery
 or acknowledgement is retried independently of Run authority, operation retention
-and Tenant purge. Missing or contradictory evidence remains pending; timestamps
+and Workspace purge. Missing or contradictory evidence remains pending; timestamps
 are never estimated. The native `runner_allocation_journals` table pins the first
 trusted runner instance per Deployment across native replicas and restarts. It is
-Deployment configuration retained for the Deployment lifetime, with no Tenant or
-Node foreign key. A changed runner instance is unavailable for usage delivery until
+Deployment configuration retained for the Deployment lifetime, with no Workspace
+foreign key. A changed runner instance is unavailable for usage delivery until
 the original journal is restored; housekeeping does not automatically repin it.
 Keep and back up the journal volume together with native persistence.
 The root `allocation-journal` initialization anchor must stay with `instance` and
@@ -710,23 +708,6 @@ For disposable local verification of these components, run
 It uses a private kubeconfig, a new kind cluster and upstream gVisor, and deletes
 only that cluster after saving health/resource evidence. ARM's archive checksum
 is used only for local verification; it does not establish a GKE ARM profile.
-
-### App Pods
-
-Tenant Apps, the built-in ones included, run in App Pods. Build their image from
-`runner/app_pod/Dockerfile` in the repository root and set
-`execution.runner.appPods.image` to its registry digest. It needs
-`execution.pods.enabled` and `execution.egress.enabled`, and `preview.enabled` to
-open an app. An App Pod answers only the Preview gateway and reaches only the
-Egress gateway. Without the image, apps are listed but do not open.
-
-### App API token key
-
-The Egress gateway, and a Preview gateway outside the API process, sign or check
-App API tokens. Put a random `AIDASH_APP_API_TOKEN_KEY` of at least 32 bytes in the
-server's Secret (and in the worker's when it has its own). The chart gives both
-gateways this entry and no other one. Without it, apps and Script tools cannot call
-the App API: the gateways warn at startup, and the server refuses their tokens.
 
 ### External Agent jobs
 
