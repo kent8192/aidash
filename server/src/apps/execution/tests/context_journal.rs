@@ -1201,7 +1201,7 @@ async fn journal_lifecycle_preserves_sequence_and_refuses_late_saves(
 		// Inspection stays available and names the state (docs/protocol.md).
 		assert_eq!(status, 200, "{details}");
 		assert_eq!(details["journal_state"], state);
-		assert_eq!(details["provider_tool_activity"], json!([]));
+		assert!(details.get("provider_tool_activity").is_none(), "{details}");
 	}
 	cleanup(f, &url, &schema).await;
 }

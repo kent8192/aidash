@@ -33,6 +33,8 @@ pub(super) async fn with_runner_profile() {
 	let output = tokio::process::Command::new(std::env::current_exe().unwrap())
 		.args(["--exact", test])
 		.env("AIDASH_CAPABILITY_PROFILE", profile)
+		// The Registry offers Live previews only with a preview domain.
+		.env("AIDASH_PREVIEW_DOMAIN", "preview-fixture.example")
 		.env("AIDASH_SCRATCH_PATCH_TEST_CHILD", "1")
 		.env("AIDASH_POLICY_WAIT_SECONDS", "10")
 		.env(
