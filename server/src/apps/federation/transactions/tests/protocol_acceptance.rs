@@ -6,7 +6,6 @@ use aidash_server_test_support::sender_schedule;
 #[path = "../../../execution/tests/support/worker_process.rs"]
 mod worker_process;
 use aidash_application::tenancy::TEST_FIXTURE;
-use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{
 	Error,

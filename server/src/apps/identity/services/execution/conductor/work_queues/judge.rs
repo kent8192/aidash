@@ -5563,7 +5563,6 @@ async fn apply_judgment_in_tx(
 		.unwrap_or_else(|| creator_run.executor_subject(f.config.deployment.as_str()));
 
 	let mut should_complete_item = false;
-	let mut abandon_children = Vec::new();
 
 	match judgment.verdict {
 		Verdict::Met => {
@@ -5600,12 +5599,13 @@ async fn apply_judgment_in_tx(
 			)
 			.await?;
 			persist_state_in_tx(&mut **access.tx, root_thread_id, state).await?;
-			abandon_children = complete_item_participants_in_tx(
+			complete_item_participants_in_tx(
 				&f.store,
 				access.tx.native_mut(),
 				state,
 				&candidate.queue_name,
 				&candidate.item_id,
+				&owner,
 			)
 			.await?;
 			if let Some(goal) = &item_task.goal {
@@ -5843,7 +5843,7 @@ async fn apply_judgment_in_tx(
 				&completion,
 				Publication::by(candidate.creator_run_id, false),
 				None,
-				&abandon_children,
+				&[],
 			)
 			.await?;
 		// The Fold and its downstream Journal items are still private
@@ -7644,55 +7644,56 @@ mod tests {
 		assert_eq!(sibling.item_task_id, second_task);
 		other.rollback().await.unwrap();
 
-		// Exercise both write paths under a real Card lock. Feeding the
-		// driver's original error through the evidence path after release
-		// distinguishes retry from a persisted provider failure.
+		let failed = JudgeRequestPayload {
+			outcome: JudgeRequestOutcome::Failure {
+				error: Error::SemanticUnavailable.to_string(),
+			},
+			evidence: None,
+			model: None,
+			same_family_judge: false,
+			hold_cause: None,
+		};
+		let hand_over = async |candidate: &JudgeCandidate, payload: &JudgeRequestPayload| {
+			rooted(async |outside| {
+				enqueue_judge_handoff(
+					outside,
+					&fed,
+					&scope,
+					candidate,
+					payload,
+					false,
+					RetryIntent::CrashOrContentionRecovery,
+				)
+				.await
+			})
+			.await
+			.unwrap();
+		};
+		let card_writer_turn = async || {
+			rooted(async |outside| {
+				crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card)
+					.await
+			})
+			.await
+			.unwrap();
+		};
+		hand_over(&candidate_p1, &failed).await;
+		// ADR 0222: the Card Writer waits its turn for a held Card. A sweep pass
+		// keeps its 1 ms lock timeout and yields the busy Card to its next pass.
+		// The waiting turn is dropped; neither of the two commits a judge failure.
 		let mut holder = begin_apart(store, &scope).await;
 		super::super::super::settlement::lock_card_thread(&mut holder, card)
 			.await
 			.unwrap()
 			.unwrap();
-		// ADR 0222: an ordinary writer waits its turn for the Card instead of
-		// refusing. A sweep pass (nonblocking) keeps its 1 ms lock timeout
-		// and yields the busy Card to its next pass. Each waiting attempt is
-		// dropped; nothing commits.
-		for nonblocking in [true, false] {
-			for outcome in [
-				Ok((Decision::Changed, None)),
-				Err(Error::SemanticUnavailable),
-			] {
-				let waited = tokio::time::timeout(
-					std::time::Duration::from_millis(500),
-					crate::database::run_owner(crate::database::run_root(async |outside| {
-						settle_candidate(outside, &fed, &scope, &candidate_p1, outcome, nonblocking)
-							.await
-					})),
-				)
-				.await;
-				if nonblocking {
-					let err = waited
-						.expect("a sweep pass yields at once")
-						.expect_err("a sweep pass settled past a held Card");
-					assert!(err.has_database_code("55P03"), "{err:?}");
-				} else {
-					assert!(waited.is_err(), "settled past a held Card: {waited:?}");
-				}
-			}
-		}
-		// A Card that refused a writer still feeds the evidence path a
-		// transient error; it must not count as a judge failure.
-		let mut probe = store.pool.begin(&scope).await.unwrap();
-		let busy = crate::apps::execution::models::CardHead::lock_nowait(&mut *probe, card)
-			.await
-			.unwrap_err();
-		probe.rollback().await.unwrap();
+		crate::database::sweep::bounded(card_writer_turn()).await;
+		assert!(
+			tokio::time::timeout(std::time::Duration::from_millis(500), card_writer_turn())
+				.await
+				.is_err(),
+			"settled past a held Card"
+		);
 		holder.rollback().await.unwrap();
-		let err = crate::database::run_owner(crate::database::run_root(async |outside| {
-			settle_candidate(outside, &fed, &scope, &candidate_p1, Err(busy), true).await
-		}))
-		.await
-		.unwrap_err();
-		assert!(err.has_database_code("55P03"), "{err:?}");
 		let mut check = store.pool.begin(&scope).await.unwrap();
 		let after_busy = super::super::super::journal::read(&mut *check, card)
 			.await
@@ -7739,22 +7740,11 @@ mod tests {
 				cand.exec = sync_queue(&mut loaded, "pages").unwrap().executions["p1"].clone();
 				tx.commit().await.unwrap();
 			}
-			// Concurrent recovery can observe a paid result before the first
-			// caller applies it. The second application cannot spend another retry.
+			// Concurrent recovery can hand the same result over before the first
+			// caller's is applied. The second application cannot spend another retry.
 			for _ in 0..2 {
-				crate::database::run_owner(crate::database::run_root(async |outside| {
-					settle_candidate(
-						outside,
-						&fed,
-						&scope,
-						&cand,
-						Err(Error::SemanticUnavailable),
-						false,
-					)
-					.await
-				}))
-				.await
-				.unwrap();
+				hand_over(&cand, &failed).await;
+				card_writer_turn().await;
 			}
 			if failure == 1 {
 				// The first paid provider failure is cooling down. A fresh
@@ -7769,19 +7759,9 @@ mod tests {
 					.unwrap()
 					.expect("a provider outage on p1 blocked p2");
 				assert_eq!(sibling.item_task_id, second_task);
-				crate::database::run_owner(crate::database::run_root(async |outside| {
-					settle_candidate(
-						outside,
-						&fed,
-						&scope,
-						&sibling,
-						Ok((Decision::Changed, None)),
-						true,
-					)
-					.await
-				}))
-				.await
-				.unwrap();
+				let changed = JudgeRequestPayload::for_decision(&Decision::Changed, None);
+				hand_over(&sibling, &changed).await;
+				card_writer_turn().await;
 			}
 		}
 
@@ -8067,6 +8047,17 @@ mod tests {
 		);
 	}
 
+	/// How far the seat of an item's reader has come.
+	#[derive(Clone, Copy)]
+	enum Seat {
+		/// Nobody has its Task yet, as while another Node has not claimed it.
+		Unclaimed,
+		/// A Run has its Task and has not begun.
+		Claimed,
+		/// Its Run has begun, as that of any Participant which worked on the item.
+		Started,
+	}
+
 	/// The Task of `p1`'s reader, under the item's own.
 	async fn seed_reader_task(
 		fed: &Federation,
@@ -8094,13 +8085,14 @@ mod tests {
 			.unwrap()
 	}
 
-	async fn bind_live_reader_participant(
+	async fn bind_reader_participant(
 		fed: &Federation,
 		scope: &TenancyScope,
 		card: Uuid,
 		creator: Uuid,
 		item_task_id: Uuid,
 		saved: &mut Saved,
+		seat: Seat,
 	) -> JudgeCandidate {
 		let reader_task = seed_reader_task(fed, scope, card, item_task_id).await;
 		let agent = crate::tenant_roots::registry_entry(
@@ -8110,14 +8102,37 @@ mod tests {
 			"1.0.0",
 		)
 		.await;
-		let reader_run =
-			crate::tenant_roots::local_run(&fed.store, scope, &reader_task, &agent).await;
+		let reader_run = match seat {
+			Seat::Unclaimed => None,
+			Seat::Claimed | Seat::Started => Some(
+				crate::tenant_roots::local_run(&fed.store, scope, &reader_task, &agent)
+					.await
+					.id,
+			),
+		};
+		if matches!(seat, Seat::Started) {
+			let claimed = crate::database::test_root(async |outside| {
+				fed.store.task(outside, scope, reader_task.id).await
+			})
+			.await
+			.unwrap();
+			fed.store
+				.transition(
+					scope,
+					claimed.id,
+					claimed.revision,
+					claimed.owner.as_deref().unwrap(),
+					TaskStatus::Running,
+				)
+				.await
+				.unwrap();
+		}
 		bind_reader(
 			fed,
 			scope,
 			card,
 			creator,
-			(reader_task.id, Some(reader_run.id)),
+			(reader_task.id, reader_run),
 			saved,
 		)
 		.await
