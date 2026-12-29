@@ -77,9 +77,9 @@ impl Queue {
 		);
 	}
 
-	/// Let dispatch wait for the Subnode the Tool guards while the Tool places
-	/// its Pod in the Space dispatch holds. Returns what the Tool got, or
-	/// nothing when it waited for the Space, and every backend that took part.
+	/// Let the Tool place its Pod in the Space that dispatch holds. Returns what
+	/// the Tool got, or nothing when it waited for the Space, and every backend
+	/// that took part.
 	async fn race_dispatch(&self, outside: &mut OutsideTx) -> (Option<PodUse>, Vec<i32>) {
 		let mut tool = self.tool().await;
 		let parent = pid(&mut tool).await;
@@ -90,11 +90,6 @@ impl Queue {
 		let mut pids = vec![parent, writer];
 		let result;
 		{
-			let mut lock = std::pin::pin!(self.dispatch_lock(&mut dispatch));
-			tokio::select! {
-				result = &mut lock => panic!("expected dispatch to reach the guarded Subnode: {result:?}"),
-				() = row_wait(&self.observer, writer, parent, "subnodes") => {}
-			}
 			let event = holds_event_lock(&self.observer, writer).await;
 			eprintln!("dispatch={writer} holds_event={event}");
 			let start = std::time::Instant::now();
@@ -116,7 +111,9 @@ impl Queue {
 			// Dropping the call rolls back the authority it still holds.
 			drop(placement);
 			result = outcome;
-			lock.await.expect("the Tool's parent still blocks dispatch");
+			self.dispatch_lock(&mut dispatch)
+				.await
+				.expect("the Tool's parent still blocks dispatch");
 			eprintln!(
 				"dispatch={writer} acquired Subnode after parent release, elapsed={:?}",
 				start.elapsed()

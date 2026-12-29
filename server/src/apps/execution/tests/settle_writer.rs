@@ -2556,7 +2556,7 @@ async fn a_pause_before_give_up_withdraws_authority(#[future(awt)] database: Dat
 		.status,
 		TaskStatus::Running
 	);
-	assert!(waiting.scalar::<bool>("SELECT control = 'PAUSED' AND causes->'current_wait' IS NULL AND phase NOT IN ('FAILED','CANCELLED','COMPLETED') FROM task_executions WHERE id = $1").await);
+	assert!(waiting.scalar::<bool>("SELECT control = 'PAUSED' AND causes->>'current_wait' IS NULL AND phase NOT IN ('FAILED','CANCELLED','COMPLETED') FROM task_executions WHERE id = $1").await);
 	assert_eq!(
 		waiting
 			.scalar::<i64>("SELECT count(*) FROM settle_requests WHERE run_id = $1")

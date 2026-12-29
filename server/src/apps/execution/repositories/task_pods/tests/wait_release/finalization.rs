@@ -69,8 +69,8 @@ async fn terminal_transition_yields_before_trigger_or_layer_contention(
 	for (table, id, mode) in [
 		("threads", rig.thread_id, LockMode::Update),
 		("tasks", task.id, LockMode::Update),
-		// KEY SHARE coexists with NO KEY UPDATE. The terminal trigger needs UPDATE.
-		("task_executions", run, LockMode::KeyShare),
+		// The end of a Task takes its Runs NO KEY UPDATE, which KEY SHARE does not hold up.
+		("task_executions", run, LockMode::NoKeyUpdate),
 		(
 			"execution_task_pods",
 			binding.fence.pod_id,

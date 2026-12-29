@@ -6248,9 +6248,14 @@ async fn a_blocked_audit_prevents_the_effect_and_retries_the_frozen_delta(
 		assert_eq!(saved.len(), 1);
 		assert_eq!(saved[0]["counts"]["total_reuses"], 0);
 		assert_eq!(fixture.rows("action = 'node.use'").await, 0);
+		// Without its evidence, the owner of the walk cannot go on.
 		let tool = access.resource("tool", "search", json!({}));
+		assert!(access.require(&tool, "tool.invoke").await.is_err());
+		assert!(access.finish(Ok(())).await.is_err());
+		// The step keeps the delta, and its next owner writes it first.
+		let mut access = fixture.worker_access().await;
 		access.require(&tool, "tool.invoke").await?;
-		assert_eq!(fixture.rows("action = 'node.use' AND coalesced").await, 1);
+		assert_eq!(fixture.rows("action = 'node.use'").await, 0);
 		let checkpoint = fixture.counted(0).await;
 		assert_eq!(checkpoint.len(), 2);
 		assert_eq!(checkpoint[1]["counts"]["total_reuses"], 1);

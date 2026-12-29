@@ -30,7 +30,7 @@ use aidash_domain::{
 	threads::kanban::{Card as KanbanCard, Column as BoardColumn, Cursors},
 	topology::{
 		ALL_PARTICIPANTS, QueueItemSpec,
-		journal::{Change, Command, Outcome},
+		journal::{Change, Command, Outcome, ParticipantBinding},
 		task_plan::{ActivePlan, Execution, PlanEntry, PlannedTask},
 	},
 };
@@ -293,6 +293,20 @@ async fn append_event(
 	}
 }
 
+/// What the Conductor binds to a seat. The host reads only bound members.
+fn research_seat() -> ParticipantBinding {
+	ParticipantBinding {
+		agent: aidash_domain::registry::EntityRef {
+			id: "research".into(),
+			version: "1.0.0".into(),
+		},
+		model: None,
+		allowance: Default::default(),
+		role_prompt: None,
+		external_agent: None,
+	}
+}
+
 /// A Card whose plan runs one team with a six-item queue: four items failed,
 /// one ended in a Fold conflict and one was cancelled before it started.
 struct QueueCard {
@@ -364,7 +378,9 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 				conductor: root_run.id,
 				links: BTreeMap::new(),
 				limits: BTreeMap::new(),
-				bindings: BTreeMap::new(),
+				bindings: ["worker", "collector"]
+					.map(|seat| (seat.to_owned(), research_seat()))
+					.into(),
 				confirmed_inputs: vec![],
 			},
 		)),
@@ -1973,8 +1989,8 @@ async fn a_taint_under_a_second_root_shows_in_both_views(#[future] database: Dat
 	let env = FixtureEnv::new(&database, "reports-second-root").await;
 	let mut tx = env.begin().await;
 	let (card, first) = env.seed_conducted_card(&mut tx, "Two Roots").await;
-	set_task_status(&mut tx, first.task_id, TaskStatus::Completed).await;
-	// Only a Thread without a Conductor takes a second Root.
+	// Only a Thread without a Conductor takes a second Root, and one with a
+	// Conductor closes with its Root Task.
 	crate::database::lock_order::execute_row_update::<crate::domain::Thread>(
 		tx.as_mut(),
 		crate::database::lock_order::LockResource::Threads,
@@ -1988,6 +2004,7 @@ async fn a_taint_under_a_second_root_shows_in_both_views(#[future] database: Dat
 	.await
 	.unwrap()
 	.unwrap();
+	set_task_status(&mut tx, first.task_id, TaskStatus::Completed).await;
 	let second = seed_child_task(
 		&env,
 		&mut tx,

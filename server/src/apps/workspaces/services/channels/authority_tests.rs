@@ -519,7 +519,7 @@ impl BlobStore for ObservedBlobs {
 		range: Option<std::ops::Range<u64>>,
 	) -> aidash_application::Result<Option<BlobReader>> {
 		let call = self.calls.fetch_add(1, Ordering::SeqCst);
-		if range.is_none() && call == 1 {
+		if range.is_none() && call == 0 {
 			self.reading.notify_one();
 			self.resume.notified().await;
 		}
@@ -572,6 +572,7 @@ impl BlobStore for ObservedBlobs {
 		generation: aidash_application::ports::blob_store::StorageGeneration,
 		range: Option<std::ops::Range<u64>>,
 	) -> aidash_application::Result<Option<aidash_application::ports::blob_store::BlobReader>> {
+		self.calls.fetch_add(1, Ordering::SeqCst);
 		self.inner
 			.get_at(io, tenant, digest, generation, range)
 			.await
@@ -663,17 +664,13 @@ async fn blob_io_is_protected_and_only_private_decoding_releases_the_policy(
 	blobs.resume.notify_one();
 	let paused = starting.await;
 	assert_eq!(try_policy_lock(&db).await.unwrap(), 1);
-	assert_eq!(blobs.calls.load(Ordering::SeqCst), 2);
+	assert_eq!(blobs.calls.load(Ordering::SeqCst), 1);
 	upload.assert_unpublished(&db).await;
 	let attachment = paused.resume().await.unwrap();
 	assert_eq!(attachment.description.as_deref(), Some("private image"));
 	assert_eq!(upload.attach().await.unwrap().id, attachment.id);
 	upload.assert_published(&db, attachment.id).await;
-	assert_eq!(
-		blobs.calls.load(Ordering::SeqCst),
-		2,
-		"only prefix and full read"
-	);
+	assert_eq!(blobs.calls.load(Ordering::SeqCst), 1, "only the full read");
 }
 
 #[rstest::rstest]

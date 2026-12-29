@@ -283,6 +283,9 @@ async fn independent_grants_secondary_learning_and_exact_entry_reads(
 		"private"
 	);
 	let shared = active(&mut tx, &b).await.unwrap();
+	// Reads hold the sources, so a withdrawal begins its own transaction.
+	tx.commit().await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
 	withdraw(
 		&mut tx,
 		TENANT,
@@ -293,6 +296,8 @@ async fn independent_grants_secondary_learning_and_exact_entry_reads(
 	)
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
 	assert!(
 		read_revision(&mut tx, TENANT, "bob", shared.id, shared.revision, None)
 			.await
@@ -1007,6 +1012,9 @@ async fn copied_titles_summaries_and_hints_follow_their_own_sources(
 		.await
 		.is_err()
 	);
+	// Reads hold the sources, so a withdrawal begins its own transaction.
+	tx.commit().await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
 	withdraw(&mut tx, TENANT, second.source_id, Kind::Erasure)
 		.await
 		.unwrap();
@@ -1033,6 +1041,8 @@ async fn copied_titles_summaries_and_hints_follow_their_own_sources(
 	assert_eq!(hints.len(), 1);
 	assert_eq!(hints[0].title, "Runbook");
 
+	tx.commit().await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
 	// After a restore the row is active again, but the ledger says otherwise.
 	withdraw(&mut tx, TENANT, first.source_id, Kind::Deletion)
 		.await
