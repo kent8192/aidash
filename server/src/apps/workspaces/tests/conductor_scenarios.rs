@@ -830,7 +830,7 @@ impl Scenario {
 		// A fresh installation leaves out the oldest releases; only an upgraded
 		// Registry still holds the rows such a Run pinned. Built-in Memory's own
 		// definitions never have rows.
-		let declared: Vec<Entry> = aidash_application::registry::system::pinned_declarations(
+		let mut declared: Vec<Entry> = aidash_application::registry::system::pinned_declarations(
 			&aidash_server::bootstrap::registry_validation_for(store),
 			store.deployment.as_str(),
 		)
@@ -844,6 +844,21 @@ impl Scenario {
 			.is_none()
 		})
 		.collect();
+		// A step compares the snapshot with this row, so the older pin goes in both.
+		if let Some(pin) = goal_version {
+			let entry = declared
+				.iter_mut()
+				.find(|entry| entry.id == agent.id && entry.version == version)
+				.expect("the pinned Conductor is declared");
+			let goal = entry.config["bindings"]
+				.as_array_mut()
+				.unwrap()
+				.iter_mut()
+				.find(|binding| binding["target"]["id"] == "aidash.goal_propose")
+				.unwrap();
+			goal["target"]["version"] = json!(pin);
+			entry.normalize_agent(store.deployment.as_str()).unwrap();
+		}
 		// Such rows predate the config constraint, which PostgreSQL never checked
 		// against them (`NOT VALID`). The table owner drops it to plant them. Raw
 		// DDL because Reinhardt Query has no constraint-drop statement.
@@ -865,17 +880,7 @@ impl Scenario {
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
-		let mut entry = lookup.definition(&agent.id, version).await.unwrap();
-		if let Some(pin) = goal_version {
-			let goal = entry.config["bindings"]
-				.as_array_mut()
-				.unwrap()
-				.iter_mut()
-				.find(|binding| binding["target"]["id"] == "aidash.goal_propose")
-				.unwrap();
-			goal["target"]["version"] = json!(pin);
-			entry.normalize_agent(store.deployment.as_str()).unwrap();
-		}
+		let entry = lookup.definition(&agent.id, version).await.unwrap();
 		let snapshot = resolve_with_model(
 			&mut LookupCatalog {
 				definitions: &mut lookup,
@@ -3407,9 +3412,15 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				.await
 				.expect("the receiving worker must finish its federated step");
 		}
+		let last = test_root(async |outside| b.store.run(outside, &TEST_FIXTURE, run_id).await)
+			.await
+			.unwrap();
 		assert!(
 			returned,
-			"the asking member receives the Node's final result"
+			"the asking member receives the Node's final result: {:?}, {:?}, retry {:?}",
+			last.phase(),
+			last.causes,
+			last.state,
 		);
 		assert!(
 			receiver_requests.lock().unwrap().iter().any(|request| {

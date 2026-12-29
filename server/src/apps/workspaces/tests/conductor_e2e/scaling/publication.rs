@@ -47,7 +47,11 @@ impl Visit for Attempt {
 
 impl<S: Subscriber> Layer<S> for Publications {
 	fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
-		if event.metadata().target() == "aidash::event_publication" {
+		let metadata = event.metadata();
+		// The same target also carries progress reports, which have no outcome.
+		if metadata.target() == "aidash::event_publication"
+			&& metadata.fields().field("outcome").is_some()
+		{
 			let mut attempt = Attempt::default();
 			event.record(&mut attempt);
 			self.0.lock().unwrap().push(attempt);

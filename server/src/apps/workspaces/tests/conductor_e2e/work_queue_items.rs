@@ -3368,7 +3368,8 @@ async fn same_name_waves_keep_distinct_wave_ids(
 			"human_request",
 			json!({"kind": "QUESTION", "prompt": "Wait for wave 2 before closing."}),
 		),
-		// As above: the first answer may come while the Collector still works.
+		// The person's answer and each wave's return may wake the Conductor apart.
+		say("Both waves collected."),
 		say("Both waves collected."),
 		say("Both waves collected."),
 	]);

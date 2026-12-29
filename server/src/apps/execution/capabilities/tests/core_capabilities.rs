@@ -370,11 +370,28 @@ impl ObservedPod {
 
 	/// Answer the observation poll.
 	fn observations(&self) -> Value {
-		let pods: Vec<_> = self.pod.lock().unwrap().iter().cloned().collect();
+		Self::all_observations(std::slice::from_ref(self))
+	}
+
+	/// Whether both Pods hold the same Task Layer.
+	fn same_layer(&self, other: &Self) -> bool {
+		let layer = |pod: &Self| {
+			let pod = pod.pod.lock().unwrap();
+			pod.as_ref().map(|pod| pod["task_layer_id"].clone())
+		};
+		layer(self) == layer(other)
+	}
+
+	/// Answer the observation poll of a Runner that holds `accepted`.
+	fn all_observations(accepted: &[Self]) -> Value {
+		let pods: Vec<_> = accepted
+			.iter()
+			.filter_map(|accepted| accepted.pod.lock().unwrap().clone())
+			.collect();
 		let volumes: Vec<_> = pods
 			.iter()
 			.map(
-				|pod| json!({"task_layer_id": pod["task_layer_id"], "claim_uid": self.claim, "bytes": null}),
+				|pod| json!({"task_layer_id": pod["task_layer_id"], "claim_uid": pod["claim_uid"], "bytes": null}),
 			)
 			.collect();
 		json!({

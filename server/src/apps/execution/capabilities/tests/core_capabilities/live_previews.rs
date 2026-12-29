@@ -684,10 +684,23 @@ async fn pod_web_server() -> MockServiceWorker {
 /// address answers with the Web server's port, and a stop is confirmed.
 async fn preview_runner(address: String) -> MockServiceWorker {
 	let runner = MockServiceWorker::new();
+	// Two Runs may each hold a Task Pod here, so every Pod it accepted is listed.
+	let pods = Arc::new(std::sync::Mutex::new(Vec::<ObservedPod>::new()));
+	let observed = pods.clone();
 	runner.handle(
-		rest::post("/v3/tasks/:task/pods/ensure").respond(MockResponse::json(
-			json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim"}),
-		)),
+		rest::get("/v3/task-pods/observations").respond_with(move |_| {
+			MockResponse::json(ObservedPod::all_observations(&observed.lock().unwrap()))
+		}),
+	);
+	runner.handle(
+		rest::post("/v3/tasks/:task/pods/ensure").respond_with(move |request| {
+			let pod = ObservedPod::new("claim");
+			let accepted = pod.ensure(&request.body_json().unwrap());
+			let mut pods = pods.lock().unwrap();
+			pods.retain(|other| !other.same_layer(&pod));
+			pods.push(pod);
+			MockResponse::json(accepted)
+		}),
 	);
 	runner.handle(
 		rest::post("/v3/tasks/:task/previews/start").respond(MockResponse::json(
@@ -740,6 +753,8 @@ async fn start_live(
 	})
 	.await
 	.unwrap();
+	// The preview waits for the worker to observe the Layer's claim (#1731).
+	let _worker = start_capability_worker(store, worker_control::get());
 	authority
 		.live_preview_start(store, run, "npm run dev", port)
 		.await
