@@ -68,6 +68,15 @@ pub(crate) fn blobs() -> Result<Arc<dyn BlobStore>> {
 			};
 			return Ok(Arc::new(store));
 		}
+		if let Some(storage) = profile
+			.get("storage")
+			.and_then(serde_json::Value::as_str)
+			.filter(|path| !path.is_empty())
+		{
+			let dir = PathBuf::from(storage);
+			std::fs::create_dir_all(&dir)?;
+			return Ok(Arc::new(LocalBlobStore::new(&dir)?));
+		}
 		if profile["admission"] == true {
 			return Err(Error::Invalid("Runner requires shared blob storage".into()));
 		}

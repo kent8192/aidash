@@ -296,17 +296,30 @@ fn format_command_result(result: &CommandResult) -> Value {
 	})
 }
 
+pub(super) struct PodExecution {
+	pub auth: RunAuthority,
+	pub judge: bool,
+	pub operation_id: Uuid,
+	pub code: String,
+	pub cwd: Option<String>,
+	pub timeout_seconds: Option<u32>,
+	pub recovering: bool,
+}
+
 pub(super) async fn execute_command(
 	store: &Store,
 	outside: &mut OutsideTx,
-	auth: RunAuthority,
-	judge: bool,
-	operation_id: Uuid,
-	code: String,
-	cwd: Option<String>,
-	timeout_seconds: Option<u32>,
-	recovering: bool,
+	call: PodExecution,
 ) -> Result<Value> {
+	let PodExecution {
+		auth,
+		judge,
+		operation_id,
+		code,
+		cwd,
+		timeout_seconds,
+		recovering,
+	} = call;
 	let runner = crate::registry::Runner::configured()
 		.await?
 		.ok_or_else(|| Error::Unavailable("Runner disabled".into()))?;
@@ -388,30 +401,13 @@ pub(super) async fn execute_command(
 pub(super) async fn execute_python(
 	store: &Store,
 	outside: &mut OutsideTx,
-	auth: RunAuthority,
-	judge: bool,
-	operation_id: Uuid,
-	python_code: &str,
-	cwd: Option<String>,
-	timeout_seconds: Option<u32>,
-	recovering: bool,
+	mut call: PodExecution,
 ) -> Result<Value> {
-	let encoded = STANDARD.encode(python_code.as_bytes());
-	let shell_cmd = format!(
+	let encoded = STANDARD.encode(call.code.as_bytes());
+	call.code = format!(
 		"python3 -c \"import base64; exec(compile(base64.b64decode('{encoded}'), '<code_interpreter>', 'exec'), {{'__name__': '__main__'}}) \""
 	);
-	execute_command(
-		store,
-		outside,
-		auth,
-		judge,
-		operation_id,
-		shell_cmd,
-		cwd,
-		timeout_seconds,
-		recovering,
-	)
-	.await
+	execute_command(store, outside, call).await
 }
 
 type SessionKey = (Uuid, Uuid, Uuid, i64, PluginId);

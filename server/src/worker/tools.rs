@@ -701,13 +701,15 @@ async fn call(
 			pod_tools::execute_command(
 				store,
 				outside,
-				auth,
-				judge,
-				invocation.id,
-				command,
-				cwd,
-				timeout_seconds,
-				recovering,
+				pod_tools::PodExecution {
+					auth,
+					judge,
+					operation_id: invocation.id,
+					code: command,
+					cwd,
+					timeout_seconds,
+					recovering,
+				},
 			)
 			.await?
 		}
@@ -721,13 +723,15 @@ async fn call(
 			pod_tools::execute_python(
 				store,
 				outside,
-				auth,
-				judge,
-				invocation.id,
-				&code,
-				cwd,
-				timeout_seconds,
-				recovering,
+				pod_tools::PodExecution {
+					auth,
+					judge,
+					operation_id: invocation.id,
+					code,
+					cwd,
+					timeout_seconds,
+					recovering,
+				},
 			)
 			.await?
 		}

@@ -867,6 +867,34 @@
       }
     ]
   },
+  "TaskResponse": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "anyOf": [{ "const": "preference" }, { "const": "information" }]
+          },
+          "candidate_id": { "type": "string" }
+        },
+        "required": ["kind", "candidate_id"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "continue" },
+          "allow": {
+            "type": "object",
+            "properties": {
+              "judgment_attempts": { "type": "number" },
+              "review_rounds": { "type": "number" }
+            }
+          }
+        },
+        "required": ["kind", "allow"]
+      }
+    ]
+  },
   "NewMessage": {
     "type": "object",
     "properties": {
@@ -874,7 +902,8 @@
       "reply_to_id": { "type": "string" },
       "board_kind": {
         "enum": ["announcement", "finding", "progress", "handover", "question"]
-      }
+      },
+      "response": { "$ref": "#/components/schemas/TaskResponse" }
     },
     "required": ["body"]
   },

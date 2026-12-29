@@ -47,7 +47,7 @@ if not enterprise:
             detail = health.get('error') or 'verification is pending'
             raise SystemExit(f'Task Pod admission failed ({detail})')
         command = ['cargo', 'test', '--locked', '-p', 'aidash-server', '--features', 'capability-runtime-tests',
-                   '--test', 'execution', 'core_capabilities::', '--', '--color=never']
+                   '--lib', '--', '--color=never']
         passed = False
         with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as tests:
             for line in tests.stdout:
@@ -61,9 +61,9 @@ if not enterprise:
         raise SystemExit(0)
     extra = sys.argv[1:]
     for command in (
-        ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--lib', *extra],
-        ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'execution', 'core_capabilities::', *extra],
-        ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'persistence', 'migrations::', *extra],
+        ['cargo', 'test', '--locked', '-p', 'aidash-server', '--features', 'capability-runtime-tests', '--lib', *extra],
+        ['cargo', 'test', '--locked', '-p', 'aidash-server', '--features', 'capability-runtime-tests', '--test', 'workspace', *extra],
+        ['cargo', 'test', '--locked', '-p', 'aidash-integrations', '-p', 'aidash-application', '-p', 'aidash-harness', '--lib', *extra],
     ):
         result = subprocess.run(command)
         if result.returncode != 0:
