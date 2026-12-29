@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
 """Tiny release acceptance for the Tokio Worker stack. Run with --binary PATH/aidash."""
 
+import argparse
 import concurrent.futures
+import http.server
 import json
 import os
 from pathlib import Path
+import secrets
+import signal
+import subprocess
+import tempfile
 import threading
 import urllib.error
-import uuid
 
 import golden_path as gp
-import tool_call_approvals
+from administrator_fixture import administrator_identity, issue_administrator
+from oidc_fixture import IdentityProvider, oidc_environment
+from workload_fixture import issuer_environment
 
 OVERRIDE = 32 * 1024 * 1024
-AGENTS = ("sender", "reader", "coordinator", "researcher")
+AGENTS = ("sender", "reader")
 
 
 def stack_allocations(mappings, size):
@@ -30,7 +37,7 @@ def stack_allocations(mappings, size):
 
 
 class StackFixture(gp.Fixture):
-    """Serve a single answer for each claim and a local delegated research Task."""
+    """Serve a single answer for the Agent that wins the claim."""
 
     subjects = tuple(f"{name}@1.0.0" for name in AGENTS)
 
@@ -53,61 +60,29 @@ class StackFixture(gp.Fixture):
                  if entry.startswith(b"RUST_MIN_STACK=")]
         assert stack == ([] if self.stack is None else [f"RUST_MIN_STACK={self.stack}".encode()])
         # On Linux check for the two large anonymous stack allocations.
-        # Completing both workloads alone would also pass if the runtime
+        # Completing the workload alone would also pass if the runtime
         # silently ignored the override and kept the release default.
         expected = self.stack or 8 * 1024 * 1024
         count = stack_allocations((process / "maps").read_text(), expected)
         assert count >= 2, f"expected at least two {expected}-byte stacks, found {count}"
 
     def infer(self, body):
-        current, history = gp.native_run_context(body)
+        current, _ = gp.native_run_context(body)
         agent = current["identity"]["agent_id"]
         with self.lock:
             self.provider_calls[agent] += 1
-        tools = {event["call"]["name"]: event["result"] for event in history}
-        text = "Claim completed"
-        calls = []
-        if agent == "researcher":
-            text = "Observation from north"
-        elif agent == "coordinator":
-            text = None
-            if "task_create" not in tools:
-                name = "task_create"
-                arguments = {
-                    "title": "north",
-                    "description": "Return your observation for north.",
-                    "requirements": {"capability": "web.search", "language": "ja"},
-                }
-            elif "task_delegate" not in tools:
-                name = "task_delegate"
-                arguments = {
-                    "task_id": tools["task_create"]["id"],
-                    "node_id": self.node_a,
-                    "agent": {"id": "researcher", "version": "1.0.0"},
-                }
-            elif any(t["id"] == tools["task_create"]["id"] and t["status"] == "COMPLETED"
-                     for t in current["thread"]["tasks"]):
-                text = "Observation received"
-            else:
-                name, arguments = "task_wait", {"seconds": 2}
-            if text is None:
-                calls = gp.load_first(body, history, [{"id": str(uuid.uuid4()), "name": name, "arguments": arguments}])
-        message = {"role": "assistant", "content": text}
-        if calls:
-            message["tool_calls"] = [{"id": call["id"], "type": "function",
-                                      "function": {"name": call["name"], "arguments": json.dumps(call["arguments"])}}
-                                     for call in calls]
-        return {"choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if calls else "stop"}],
+        message = {"role": "assistant", "content": "Claim completed"}
+        return {"choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 120, "completion_tokens": 50}}
 
     def run(self, base, tenant, token, model, launch):
-        node, self.node_a = gp.default_node(base, tenant, token)
+        node, _ = gp.default_node(base, tenant, token)
         entries = [model]
         for name in AGENTS:
             entries.append(gp.entity("agent", name, {
                 "model": {"id": model["id"], "version": model["version"]},
                 "instructions": "Complete the assigned task.", "bindings": [], "remove_default": [],
-            }, capability="task.coordinate" if name == "coordinator" else "web.search"))
+            }))
 
         def api(path, body=None):
             return gp.api_request(base, path, body, token=token)
@@ -132,11 +107,10 @@ class StackFixture(gp.Fixture):
                     raise
                 return False
 
-        contenders = ["sender", "reader"]
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            won = list(pool.map(claim, contenders))
+            won = list(pool.map(claim, AGENTS))
         assert sum(won) == 1, won
-        winner = contenders[won.index(True)]
+        winner = AGENTS[won.index(True)]
         worker = launch("worker")
 
         def finished(task_id):
@@ -152,30 +126,171 @@ class StackFixture(gp.Fixture):
         result = api(f"/api/threads/{opened['id']}")
         assert result["tasks"][0]["status"] == "COMPLETED"
         assert [m["content"] for m in gp.completion_messages(result)] == ["Claim completed"]
-        parent = gp.open_agent_thread(base, token, node, "Briefing", "Delegate a research task.", "coordinator")
-
-        def delegated():
-            for card in tool_call_approvals.pending(api):
-                assert tool_call_approvals.call_name(card) in ("task_create", "task_delegate", "task_wait")
-                tool_call_approvals.decide(api, card, True)
-            return finished(parent["task"]["id"])
-
-        gp.wait_for(delegated, timeout=300, label="coordinator after delegated child")
-        snapshot = api(f"/api/threads/{parent['id']}")
-        child, = [t for t in snapshot["tasks"] if t["parent_id"] == parent["task"]["id"]]
-        assert child["status"] == "COMPLETED"
-        research = gp.wait_for(lambda: finished(child["id"]), label="delegated child")
-        assert research["agent_id"] == "researcher"
-        assert [m["content"] for m in gp.completion_messages(snapshot)
-                if m["completion"]["task_id"] == child["id"]] == ["Observation from north"]
-        assert sum(self.provider_calls[name] for name in contenders) == 1, self.provider_calls
         self.check_worker(worker)
         print(f"Tiny E2E passed: worker={worker.pid} RUST_MIN_STACK={self.stack} "
-              f"claim={run['id']} calls=1 completions=1 child={research['id']}", flush=True)
+              f"claim={run['id']} calls=1 completions=1", flush=True)
+
+    def run_scenario(self, args, run_id, psql, workload_root, database_port, nats_port):
+        binary = Path(args.binary).resolve()
+        manage = binary.parent / "manage"
+        if not binary.exists():
+            raise FileNotFoundError(f"Aidash binary not found: {binary}")
+        if not manage.exists():
+            raise FileNotFoundError(f"Aidash manage binary not found: {manage}")
+
+        db = f"aidash_stack_{run_id}"
+        node_id = f"aidash://stack-{run_id}"
+        port = int(os.environ.get("AIDASH_E2E_PORT", "18082"))
+        base = f"http://127.0.0.1:{port}"
+        logs = gp.ROOT / "private" / "acceptance"
+        logs.mkdir(parents=True, exist_ok=True)
+        children = []
+        files = []
+
+        profile_dir = tempfile.TemporaryDirectory(prefix="aidash-stack-")
+        profile_root = Path(profile_dir.name)
+        web_dir = gp.ROOT / "web/dist"
+        if not web_dir.exists():
+            web_dir = profile_root / "web-dist"
+            web_dir.mkdir()
+        profile_json = profile_root / "profile.json"
+        profile_json.write_text(json.dumps({"admission": True, "storage": str(profile_root / "storage")}))
+        workloads = {
+            gp.OWNER_LOGIN: issuer_environment(workload_root, profile_root / "migration"),
+            gp.SERVER_LOGIN: issuer_environment(workload_root, profile_root / "server"),
+            gp.WORKER_LOGIN: {"AIDASH_WORKLOAD_DIR": str(workload_root / "worker")},
+        }
+        issuer = IdentityProvider(profile_root)
+        issuer.__enter__()
+        oidc_env = oidc_environment(issuer, f"https://127.0.0.1:{port}", idle_seconds=86400)
+        cred_settings = profile_root / "provider-credentials.json"
+        cred_settings.write_text(
+            json.dumps(
+                {
+                    "provider_credentials": {
+                        "fingerprint_key": {"env": "AIDASH_PROVIDER_FINGERPRINT_KEY"},
+                        "store": {
+                            "kind": "postgres",
+                            "master_key": {"env": "AIDASH_PROVIDER_STORE_MASTER_KEY"},
+                        },
+                    }
+                }
+            )
+        )
+        cred_env = {
+            "AIDASH_PROVIDER_CREDENTIAL_SETTINGS": str(cred_settings),
+            "AIDASH_PROVIDER_FINGERPRINT_KEY": secrets.token_hex(32),
+            "AIDASH_PROVIDER_STORE_MASTER_KEY": secrets.token_hex(32),
+        }
+
+        fixture_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
+        threading.Thread(target=fixture_server.serve_forever, daemon=True).start()
+        fixture_url = f"http://127.0.0.1:{fixture_server.server_port}"
+        framework_key = secrets.token_hex(32)
+        key_dir = None
+
+        def node_env(login):
+            env = {
+                **os.environ,
+                **workloads[login],
+                **cred_env,
+                **oidc_env,
+                "DATABASE_URL": f"postgres://{login}@127.0.0.1:{database_port}/{db}?sslmode=verify-full",
+                "NATS_URL": f"tls://127.0.0.1:{nats_port}",
+                "AIDASH_DEPLOYMENT_ID": node_id,
+                "AIDASH_ENDPOINT": base,
+                "AIDASH_LISTEN": f"127.0.0.1:{port}",
+                "REINHARDT_SECRET_KEY": framework_key,
+                "AIDASH_WEB_DIR": str(web_dir),
+                "AIDASH_KEYLESS_PRIVATE_ORIGINS": fixture_url,
+                "AIDASH_API_RATE_BURST": "1000",
+                "AIDASH_CAPABILITY_PROFILE": str(profile_json),
+                "AIDASH_ACTIVATION_BOOTSTRAP": "true",
+            }
+            if key_dir is not None:
+                env["REINHARDT_SETTINGS_DIR"] = str(key_dir)
+            self.environment(env)
+            env["REINHARDT_CORE__SECRET_KEY"] = framework_key
+            return env
+
+        def launch(mode):
+            login = gp.WORKER_LOGIN if mode == "worker" else gp.SERVER_LOGIN
+            log = open(logs / f"{db}-{mode}-{len(children)}.log", "w")
+            files.append(log)
+            child = subprocess.Popen([str(binary), mode], cwd=gp.ROOT, env=node_env(login), stdout=log, stderr=log)
+            children.append(child)
+            return child
+
+        try:
+            gp.provision(db, psql)
+            key_dir = gp.generate_deployment_key(
+                str(binary),
+                profile_root / "deployment-key",
+                node_env(gp.OWNER_LOGIN),
+                hosted_model_origins=[fixture_url],
+            )
+            with open(logs / f"{db}-migrate.log", "w") as log:
+                subprocess.run(
+                    [str(binary), "migrate"],
+                    cwd=gp.ROOT,
+                    env=node_env(gp.OWNER_LOGIN),
+                    stdout=log,
+                    stderr=log,
+                    check=True,
+                    timeout=600,
+                )
+            launch("server")
+            gp.wait_for(lambda: gp.api_request(base, "/health"), label="Aidash server")
+
+            server_env = node_env(gp.SERVER_LOGIN)
+            identity = administrator_identity(lambda sql: psql(db, sql), server_env["AIDASH_OIDC_ISSUER"])
+            admin_token = issue_administrator(manage, identity, server_env, gp.ROOT)
+            issue = gp.host_credential_issuer(manage, server_env)
+            tenant, alice_cred = gp.tenant_subject(
+                base,
+                "stack-e2e",
+                "alice",
+                issue,
+                administrator_token=admin_token,
+                agents=self.subjects,
+            )
+            token = alice_cred["token"]
+
+            model = gp.entity(
+                "model",
+                "fixture-model",
+                {
+                    "provider": "openai_compatible",
+                    "model_id": "stack-fixture",
+                    "endpoint": fixture_url + "/v1",
+                    "context_window": 256000,
+                    "provider_max_output_tokens": 4096,
+                    "modalities": ["text"],
+                    "cost": {"currency": "USD", "input_per_million": 0},
+                },
+            )
+            self.run(base, tenant, token, model, launch)
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.send_signal(signal.SIGTERM)
+            for child in children:
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=10)
+            fixture_server.shutdown()
+            fixture_server.server_close()
+            for f in files:
+                f.close()
+            psql("aidash_workspace", f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+            issuer.__exit__(None, None, None)
+            profile_dir.cleanup()
 
 
 if __name__ == "__main__":
-    import e2e_work_queue_stop_settle
-
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", required=True)
     os.environ.pop("RUST_MIN_STACK", None)
-    e2e_work_queue_stop_settle.main(stack_cases=[StackFixture(None), StackFixture(OVERRIDE)])
+    gp.run_scenarios(parser.parse_args(), [StackFixture(None).run_scenario, StackFixture(OVERRIDE).run_scenario])

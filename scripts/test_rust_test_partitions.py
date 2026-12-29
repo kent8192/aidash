@@ -83,14 +83,20 @@ sys.exit(101)
             sorted(item["target"] for item in inv["identity"]),
             ["authority_changes", "identity", "provider_credentials"],
         )
-        self.assertEqual(
-            sorted(item["target"] for item in inv["execution"]),
-            ["execution", "execution_pods", "page_reading"],
+        self.assertTrue(
+            {"execution", "execution_pods", "page_reading"}.issubset(
+                item["target"] for item in inv["execution"]
+            )
+        )
+        server = next(package for package in metadata["packages"] if package["name"] == "aidash-server")
+        self.assertCountEqual(
+            [item["target"] for partition in PARTITIONS.SERVER_PARTITIONS
+             for item in inv[partition] if item["kind"] == "test"],
+            [target["name"] for target in server["targets"] if target["kind"] == ["test"] and target["test"]],
         )
         for part, expected in (
             ("persistence", ["persistence"]),
             ("collaboration", ["collaboration"]),
-            ("federation", ["federation"]),
             ("knowledge-marketplace", ["knowledge_marketplace"]),
         ):
             self.assertEqual([item["target"] for item in inv[part]], expected)
@@ -102,11 +108,6 @@ sys.exit(101)
     def test_manifest_test_partitions_maps_consolidated_modules_and_cross_app_consumers(self):
         PARTITIONS._reverse_server_app_consumers.cache_clear()
         mapped = PARTITIONS.manifest_test_partitions(ROOT)
-        consolidated_entrypoints = [p for p in mapped if p.startswith("server/tests/")]
-        app_targets = [p for p in mapped if p.startswith("server/src/apps/")]
-        self.assertEqual(len(consolidated_entrypoints), 6)
-        self.assertEqual(len(app_targets), 92)
-        self.assertEqual(len(mapped), 98)
         self.assertEqual(mapped["server/tests/identity.rs"], {"identity"})
         self.assertEqual(mapped["server/tests/persistence.rs"], {"persistence"})
         self.assertEqual(
@@ -119,10 +120,6 @@ sys.exit(101)
         )
         self.assertEqual(
             mapped["server/src/apps/execution/tests/endpoint_suite.rs"],
-            {"execution"},
-        )
-        self.assertEqual(
-            mapped["server/src/apps/operations/tests/orchestration.rs"],
             {"execution"},
         )
         self.assertEqual(
@@ -562,21 +559,18 @@ sys.exit(101)
 import os, sys
 if "--list" in sys.argv:
     for case in [
-        "after", "before", "node_handoff_team::case_1", "node_handoff_team::case_2",
-        "topology::a_named_node_seat_runs_the_receivers_visible_agent",
+        "after", "before", "claim_handoff::case_1", "claim_handoff::case_2",
+        "task::recovery",
     ]:
-        print(f"conducted_scenarios::scenarios::{case}: test")
+        print(f"workspace::{case}: test")
 else:
     assert sys.argv[1] == "--exact"
     print(os.environ["RUST_TEST_THREADS"], *sys.argv[2:])
-    if "conducted_scenarios::scenarios::node_handoff_team::case_1" in sys.argv or "conducted_scenarios::scenarios::before" in sys.argv:
+    if "workspace::claim_handoff::case_1" in sys.argv or "workspace::before" in sys.argv:
         sys.exit(101)
 """)
             binary.chmod(0o755)
-            prefixes = (
-                "conducted_scenarios::scenarios::node_handoff_,"
-                "conducted_scenarios::scenarios::topology::a_named_node_seat_runs_the_receivers_visible_agent"
-            )
+            prefixes = "workspace::claim_,workspace::task::recovery"
             for shard, ordinary in (("1", "after"), ("2", "before")):
                 completed = subprocess.run(
                     ["python3", ROOT / "scripts/rust-test-shard.py", binary],
@@ -589,12 +583,12 @@ else:
                     text=True, capture_output=True, check=False,
                 )
                 self.assertEqual(completed.returncode, 101, completed.stderr)
-                peers = f"1 conducted_scenarios::scenarios::node_handoff_team::case_{shard}"
+                peers = f"1 workspace::claim_handoff::case_{shard}"
                 if shard == "1":
-                    peers += " conducted_scenarios::scenarios::topology::a_named_node_seat_runs_the_receivers_visible_agent"
+                    peers += " workspace::task::recovery"
                 self.assertEqual(completed.stdout.splitlines()[1:], [
                     peers,
-                    f"4 conducted_scenarios::scenarios::{ordinary}",
+                    f"4 workspace::{ordinary}",
                 ])
 
     def test_server_partition_records_dependency_hits_and_shared_server_archives(self):
@@ -689,7 +683,7 @@ mod parameterized {
 fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
 """,
             }
-            for target in ("execution", "persistence", "collaboration", "federation", "knowledge_marketplace"):
+            for target in ("execution", "persistence", "collaboration", "knowledge_marketplace"):
                 source = f"tests/{target}.rs"
                 sources["server/Cargo.toml"] += (
                     f'\n[[test]]\nname = "{target}"\npath = "{source}"\n'

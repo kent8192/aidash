@@ -19,87 +19,25 @@ METHOD_PATTERN = "(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)"
 ROUTE = re.compile(
     rf"^(/\S*)\s+({METHOD_PATTERN}(?:,\s*{METHOD_PATTERN})*)\s+(\S+)\s+(\S+)\s*$"
 )
-NODE_PATH = "/api/tenants/{tenant}/nodes/{node}"
-DRIVE_PATH = "/api/nodes/{node}/drive"
-DRIVE_SOURCE = "server/src/apps/drives/views.rs"
 EXECUTION_SCOPE_SOURCE = "server/src/apps/execution/capabilities/views/management.rs"
 CAPACITY_SOURCE = "server/src/apps/execution/capabilities/views/capacity.rs"
-REGISTRATION_KEYS = NODE_PATH + "/registration-keys"
-# Only reviewed dispatch metadata for source-defined additions.
-# These entries cannot include a route absent from the saved native inventory.
-MEMORY_SOURCE = "server/src/apps/knowledge/views/memory.rs"
+MEMORY_PATH = "/api/workspaces/{ws}/memory"
 MEMORY_TYPED = {
-    ("GET", "/api/memory/grants"): ("memory-grants-list", MEMORY_SOURCE),
-    ("POST", "/api/memory/grants/{grant}/unshare"): ("memory-grant-unshare", MEMORY_SOURCE),
-    ("POST", "/api/threads/{thread}/memory/promotions"): ("memory-promotion-create", MEMORY_SOURCE),
-    ("POST", "/api/threads/{thread}/memory/promotions/preview"): ("memory-promotion-preview", MEMORY_SOURCE),
-    ("GET", "/api/memory/reconciliation/supersessions"): ("memory-reconciliation-supersessions-list", MEMORY_SOURCE),
-    ("POST", "/api/memory/reconciliation/supersessions/{supersession}/undo"): ("memory-reconciliation-supersession-undo", MEMORY_SOURCE),
-    ("POST", "/api/memory/reconciliation/pins/{pin}/clear"): ("memory-reconciliation-pin-clear", MEMORY_SOURCE),
-    ("GET", "/api/memory/reconciliation/counter-evidence"): ("memory-reconciliation-counter-evidence-list", MEMORY_SOURCE),
-    ("POST", "/api/memory/reconciliation/counter-evidence/{counter_evidence}/acknowledge"): ("memory-reconciliation-counter-evidence-acknowledge", MEMORY_SOURCE),
+    ("GET", MEMORY_PATH + "/search"),
+    ("GET", MEMORY_PATH + "/notes"),
+    ("POST", MEMORY_PATH + "/notes"),
+    ("PATCH", MEMORY_PATH + "/notes/{id}"),
+    ("DELETE", MEMORY_PATH + "/notes/{id}"),
 }
+# Reviewed dispatch metadata for source-defined additions.
 ADDITIONS = {
-    **MEMORY_TYPED,
-    ("GET", "/api/completion-reviews"): ("completion-reviews", "workspaces/management"),
-    ("POST", "/api/completion-reviews/{id}/decide"): ("decide_completion_review", "execution/management"),
-    ("GET", "/api/tenants/{tenant}/cache-diagnostics"): ("tenant-cache-diagnostics", "server/src/apps/identity/views/tenant_administration.rs"),
-    ("POST", "/federation/v0.1/scoped/execution/topology-migrations/prepare"): ("peer-topology-migration-prepare", "execution"),
-    ("POST", "/federation/v0.1/scoped/execution/topology-migrations/apply"): ("peer-topology-migration-apply", "execution"),
-    ("POST", "/federation/v0.1/scoped/execution/topology-migrations/outcome"): ("peer-topology-migration-outcome", "execution"),
-    ("POST", "/api/threads/{id}/topology/send-holds/{hold}/lift"): ("thread-send-hold-lift", "workspaces/management"),
-    ("POST", "/api/marketplace/packages/{key}/recall"): ("marketplace-playbook-recall", "marketplace/management"),
-    ("PUT", "/api/threads/{id}/queues/{queue}/limit"): ("thread-queue-limit", "workspaces/management"),
-    ("POST", "/api/threads/{id}/queues/{queue}/resume"): ("thread-queue-resume", "workspaces/management"),
-    ("POST", "/api/threads/{id}/queues/{queue}/pilot"): ("thread-queue-pilot", "workspaces/management"),
-    ("POST", "/api/threads/{id}/queues/{queue}/close"): ("thread-queue-close", "workspaces/management"),
-    ("POST", "/api/threads/{id}/corrections"): ("thread-correct", "workspaces/management"),
-    ("POST", "/api/tasks/{id}/unrecorded-calls/{call}/acknowledge"): ("task-call-acknowledge", "workspaces/management"),
-    ("GET", "/api/threads/{id}/topology/history"): ("thread-topology-history", "workspaces/management"),
-    ("POST", "/api/threads/{id}/topology/requests"): ("thread-topology-request", "workspaces/management"),
-    ("POST", "/api/threads/{id}/topology/drafts"): ("thread-topology-save", "workspaces/management"),
-    ("POST", "/api/threads/{id}/drafts"): ("thread-playbook-draft", "workspaces/management"),
-    ("POST", "/api/registry/playbooks/import"): ("registry-playbook-import", "registry/management"),
-    ("GET", "/api/threads/{id}/topology"): ("thread-topology", "workspaces/management"),
-    ("POST", "/api/tenants/{tenant}/configurator/threads"): ("tenant-configurator-thread", "execution_settings"),
-    ("GET", "/api/tenants/{tenant}/conductor-model"): ("tenant-conductor-model", "execution_settings"),
-    ("PUT", "/api/tenants/{tenant}/conductor-model"): ("tenant-conductor-model-update", "execution_settings"),
-    ("GET", "/api/nodes/{node}/kanban"): ("node-kanban", "workspaces/management"),
-    ("GET", "/api/nodes/{node}/reports"): ("node-reports", "workspaces/management"),
-    ("PUT", "/api/nodes/{node}/thread-visibility"): ("node-thread-visibility-update", "workspaces/management"),
-    ("GET", "/api/scratch-spaces/{id}/threads"): ("scratch-threads", "server/src/apps/workspaces/views/scratch.rs"),
-    ("GET", "/api/threads/{thread}/memory/learning"): ("memory-learning-read", "server/src/apps/knowledge/views/memory.rs"),
-    ("PUT", "/api/threads/{thread}/memory/learning"): ("memory-learning-update", "server/src/apps/knowledge/views/memory.rs"),
     ("GET", "/api/executions/{id}/external-agent-history"): ("external-agent-history", "execution/external_agent_history"),
     ("GET", "/api/executions/{id}/external-agent-history/{exchange}"): ("external-agent-history-get", "execution/external_agent_history"),
     ("PUT", "/api/executions/{id}/external-agent-history/{exchange}"): ("external-agent-history-put", "execution/external_agent_history"),
     ("GET", "/api/human-requests/{id}/external-agent-sign-in"): ("external-agent-sign-in-challenge", "execution/external_agent_sign_in"),
     ("POST", "/api/human-requests/{id}/external-agent-sign-in/callback"): ("external-agent-sign-in-callback", "execution/external_agent_sign_in"),
-    ("GET", "/api/scratch-spaces/{id}/layers"): ("scratch-layers", "server/src/apps/workspaces/views/scratch.rs"),
-    ("GET", "/api/scratch-spaces/{id}/layers/{task}/system-changes"): ("scratch-layer-system-changes", "server/src/apps/workspaces/views/scratch.rs"),
-    ("DELETE", "/api/scratch-spaces/{id}/layers/{task}"): ("scratch-layer-clear", "server/src/apps/workspaces/views/scratch.rs"),
-    ("DELETE", "/api/scratch-spaces/{id}/task-layers/{layer}"): ("scratch-task-layer-discard", "server/src/apps/workspaces/views/scratch.rs"),
-    ("POST", "/api/scratch-spaces/{id}/task-layers/{layer}/save-again"): ("scratch-task-layer-save-again", "server/src/apps/workspaces/views/scratch.rs"),
-    ("GET", "/api/scratch-spaces/{id}/system-changes"): ("scratch-system-changes", "workspaces/scratch"),
-    ("GET", "/api/tenants/{tenant}/embedding-settings"): ("tenant-embedding-settings", "embedding_settings"),
-    ("PUT", "/api/tenants/{tenant}/embedding-settings"): ("tenant-embedding-settings-update", "embedding_settings"),
-    ("GET", DRIVE_PATH): ("drive-browse", DRIVE_SOURCE),
-    ("POST", DRIVE_PATH): ("drive-update", DRIVE_SOURCE),
-    ("GET", DRIVE_PATH + "/file"): ("drive-download", DRIVE_SOURCE),
-    ("POST", DRIVE_PATH + "/uploads"): ("drive-upload-start", DRIVE_SOURCE),
-    ("POST", DRIVE_PATH + "/uploads/{id}/chunks"): ("drive-upload-part", DRIVE_SOURCE),
-    ("POST", DRIVE_PATH + "/uploads/{id}/commit"): ("drive-upload-commit", DRIVE_SOURCE),
-    ("GET", "/api/tenants/{tenant}/data-protection/impact"): ("tenant-data-protection-impact-preview", "identity/data_protection"),
     ("POST", "/api/setting-requests/{id}/answer"): ("setting-request-answer", "execution/management"),
-    ("POST", "/api/tasks/{id}/remote-grants/models"): ("remote-task-models", "remote_grants"),
-    ("POST", "/federation/v0.1/scoped/task-models"): ("peer-task-models", "peer_mappings"),
     ("GET", "/api/registry/{id}/{version}/reference-revocations"): ("registry-source-revocations", "registry/management"),
-    ("GET", "/api/tenants/{tenant}/invitation-approvals"): ("tenant-invitation-approvals", "tenant_administration"),
-    ("POST", NODE_PATH + "/default"): ("tenant-node-default", "nodes"),
-    ("POST", NODE_PATH + "/deletion"): ("tenant-node-deletion", "nodes"),
-    ("POST", NODE_PATH + "/restore"): ("tenant-node-restore", "nodes"),
-    ("POST", NODE_PATH + "/purge"): ("tenant-node-purge", "nodes"),
-    ("GET", "/api/threads"): ("thread-list", "workspaces/management"),
     # Marketplace Duty templates (#1011 D4).
     ("GET", "/api/duties/{id}/template"): ("duty-template-draft", "marketplace/duty_templates"),
     ("POST", "/api/duties/{id}/template"): ("duty-template-publish", "marketplace/duty_templates"),
@@ -108,84 +46,22 @@ ADDITIONS = {
     ("GET", "/api/execution-scopes"): ("execution_scope_list", EXECUTION_SCOPE_SOURCE),
     # Deployment Administrators' capacity limits (#1168).
     ("GET", "/api/deployment/allocations"): ("deployment-allocations", CAPACITY_SOURCE),
-    ("POST", "/api/scratch-spaces/{id}/system-reset"): ("scratch-system-reset", "workspaces/scratch"),
-    ("GET", "/api/scratch-spaces/{id}/allocation"): ("scratch-allocation", "workspaces/scratch"),
     ("GET", "/api/deployment/outages"): ("deployment-outages", CAPACITY_SOURCE),
     ("GET", "/api/capacity-limits"): ("capacity-limits", CAPACITY_SOURCE),
     ("PUT", "/api/capacity-limits/deployment"): ("capacity-limits-deployment", CAPACITY_SOURCE),
-    ("PUT", "/api/capacity-limits/tenants/{tenant}"): ("capacity-limits-tenant", CAPACITY_SOURCE),
-    ("DELETE", "/api/capacity-limits/tenants/{tenant}"): ("capacity-limits-tenant-remove", CAPACITY_SOURCE),
     # Where a personal Agent's uploaded Reference Documents stand (#1168).
     ("GET", "/api/agents/personal/{id}/{version}/documents"): ("personal-agent-documents", "registry/personal_agents"),
     ("GET", "/api/execution-scopes/{id}/session"): ("core_session_status", EXECUTION_SCOPE_SOURCE),
     ("POST", "/api/execution-scopes/{id}/steer"): ("core_session_steer", EXECUTION_SCOPE_SOURCE),
     ("GET", "/api/executions/{id}/execution-scope"): ("execution_scope", EXECUTION_SCOPE_SOURCE),
     ("GET", "/api/executions/{id}/core-operations/{operation}/files/{file}/download"): ("command_output_download", EXECUTION_SCOPE_SOURCE),
-    ("POST", "/api/threads/{id}/scratch/clear"): ("thread-scratch-clear", "workspaces/scratch"),
-    ("GET", "/api/threads/{id}/executions"): ("thread-executions", "execution/management"),
-    # A named successor takes a Duty over (#991, ADR 0145).
-    ("POST", "/api/duties/{id}/take-over"): ("duty-take-over", "workspaces/duties"),
-    ("GET", REGISTRATION_KEYS): ("tenant-registration-keys", "manual_keys"),
-    ("POST", REGISTRATION_KEYS): ("tenant-registration-keys-change", "manual_keys"),
-    ("GET", "/api/authorization/{tenant}/catalog/requests/pending/count"): ("authorization-catalog-requests-pending-count", "policies"),
-    ("GET", "/api/tenants/{tenant}/approval-request-mail/mine"): ("catalog-mail-preference", "policies"),
-    ("POST", "/api/tenants/{tenant}/approval-request-mail/mine"): ("catalog-set-mail-preference", "policies"),
-    # A person's and a Tenant's time zone (#1867).
-    ("GET", "/api/tenants/{tenant}/time-zone/mine"): ("time-zone-mine", "time_zones"),
-    ("POST", "/api/tenants/{tenant}/time-zone/mine"): ("time-zone-set-mine", "time_zones"),
-    ("PUT", "/api/tenants/{tenant}/time-zone"): ("tenants-time-zone", "time_zones"),
-    ("GET", "/api/tenants/{tenant}/instructions"): ("tenant-instructions", "standing_instructions"),
-    ("PUT", "/api/tenants/{tenant}/instructions"): ("tenant-instructions-update", "standing_instructions"),
-    ("GET", NODE_PATH + "/instructions"): ("node-instructions", "standing_instructions"),
-    ("PUT", NODE_PATH + "/instructions"): ("node-instructions-update", "standing_instructions"),
-    # Saved Site Sign-ins (ADR 0164).
-    ("GET", "/api/tenants/{tenant}/site-signins/mine"): ("site-signin-mine", "site_signins"),
-    ("DELETE", "/api/tenants/{tenant}/site-signins/mine/{domain}"): ("site-signin-delete-mine", "site_signins"),
-    ("DELETE", "/api/tenants/{tenant}/site-signins"): ("site-signin-administer", "site_signins"),
-    ("GET", "/api/tenants/{tenant}/budgets"): ("budgets", "budgets"),
-    ("POST", "/api/tenants/{tenant}/budgets"): ("budgets-create", "budgets"),
-    ("PUT", "/api/tenants/{tenant}/budgets/{budget}"): ("budgets-update", "budgets"),
-    ("DELETE", "/api/tenants/{tenant}/budgets/{budget}"): ("budgets-delete", "budgets"),
-    ("GET", "/api/tenants/{tenant}/org-chart"): ("org-chart", "org_chart"),
-    ("POST", "/api/tenants/{tenant}/flows/{root_task}/stop"): ("flow-stop", "org_chart"),
-    ("POST", "/federation/v0.1/scoped/duty-events"): ("duty-node-event", "duty_events"),
     ("POST", "/api/duties/{id}/events/{event}/redeliver"): ("duty-event-redeliver", "server/src/apps/workspaces/views/duty_events.rs"),
-    ("POST", "/api/app"): ("app-graphql", "server/src/apps/collections/graphql.rs"),
-    ("GET", "/api/app/drive/content"): ("app-drive-content", "server/src/apps/collections/drive_content.rs"),
     ("GET", "/api/registry/{id}/{version}/script/effects"): ("script-tool-effects", "registry/script_tools"),
     ("GET", "/api/registry/{id}/{version}/script/tests"): ("script-tool-tests", "registry/script_tools"),
     ("GET", "/api/registry/{id}/{version}/script/invocations"): ("script-tool-invocations", "registry/script_tools"),
     ("GET", "/api/registry/{id}/{version}/script/data-flows"): ("script-tool-data-flows", "registry/script_tools"),
     ("PUT", "/api/registry/{id}/{version}/script/data-flows"): ("script-tool-data-flow-decide", "registry/script_tools"),
     ("POST", "/api/registry/{id}/{version}/script/try"): ("script-tool-try", "registry/script_tools"),
-    # Tenant Apps and App Placements (#1658).
-    ("GET", "/api/tenant-apps"): ("tenant-app-list", "server/src/apps/tenant_apps/views.rs"),
-    ("POST", "/api/tenant-apps/install"): ("tenant-app-install", "server/src/apps/tenant_apps/views.rs"),
-    ("GET", "/api/tenant-apps/{app_id}"): ("tenant-app-get", "server/src/apps/tenant_apps/views.rs"),
-    ("POST", "/api/tenant-apps/{app_id}/serving-version"): ("tenant-app-serving-version", "server/src/apps/tenant_apps/views.rs"),
-    ("POST", "/api/tenant-apps/{app_id}/versions/{version}/publish"): ("tenant-app-version-publish", "server/src/apps/tenant_apps/views.rs"),
-    ("POST", "/api/marketplace/packages/{key}/app"): ("marketplace-take-in-app", "server/src/apps/tenant_apps/views.rs"),
-    ("POST", "/api/tenant-apps/{app_id}/versions/{version}/trial"): ("tenant-app-version-trial", "server/src/apps/tenant_apps/views.rs"),
-    ("POST", "/api/tenant-apps/{app_id}/versions/{version}/withdraw"): ("tenant-app-version-withdraw", "server/src/apps/tenant_apps/views.rs"),
-    ("PATCH", "/api/tenant-apps/{app_id}/always-on"): ("tenant-app-always-on", "server/src/apps/tenant_apps/views.rs"),
-    ("GET", "/api/app-placements"): ("app-placement-list", "server/src/apps/tenant_apps/views.rs"),
-    ("POST", "/api/app-placements"): ("app-placement-create", "server/src/apps/tenant_apps/views.rs"),
-    ("POST", "/api/app-placements/warm"): ("app-placement-warm", "server/src/apps/tenant_apps/views.rs"),
-    ("GET", "/api/app-placements/{id}"): ("app-placement-get", "server/src/apps/tenant_apps/views.rs"),
-    ("PATCH", "/api/app-placements/{id}"): ("app-placement-update", "server/src/apps/tenant_apps/views.rs"),
-    ("DELETE", "/api/app-placements/{id}"): ("app-placement-delete", "server/src/apps/tenant_apps/views.rs"),
-    ("GET", "/api/app-placements/{id}/audit"): ("app-placement-audit", "server/src/apps/tenant_apps/views.rs"),
-    ("POST", "/api/app-placements/{id}/ticket"): ("app-placement-ticket", "server/src/apps/tenant_apps/views.rs"),
-    ("POST", "/api/app-placements/{id}/pin"): ("app-placement-pin", "server/src/apps/tenant_apps/views.rs"),
-    ("POST", "/api/app-placements/{id}/duty-drafts"): ("app-placement-duty-draft", "server/src/apps/tenant_apps/views.rs"),
-    ("POST", "/api/app-placements/{id}/duties"): ("app-placement-duty-create", "server/src/apps/tenant_apps/views.rs"),
-    ("DELETE", "/api/app-placements/{id}/pin"): ("app-placement-unpin", "server/src/apps/tenant_apps/views.rs"),
-}
-# An existing method/path whose stale catalog spelling predates both normal
-# native exports. This migration is exact; arbitrary name drift still fails.
-LEGACY_RENAMES = {
-    ("POST", "/api/tasks/{task}/remote-grants/{grant}/human-requests/answer"):
-        ("remote-human-answer", "remote_human_answer"),
 }
 
 
@@ -261,7 +137,7 @@ def project(showurls, document, reviewed):
     public = operations(document)
     # Registered typed Memory API routes cannot fall back to transport-only
     # metadata after their catalog entries have been created.
-    for identity in sorted(set(registered) & set(MEMORY_TYPED)):
+    for identity in sorted(registered.keys() & MEMORY_TYPED):
         if identity not in public:
             raise ValueError(f"typed Memory operation missing from native OpenAPI: {identity}")
         _, operation = public[identity]
@@ -288,7 +164,11 @@ def project(showurls, document, reviewed):
         native_name = registered[identity]
         prior = metadata.get(identity)
         if prior is None:
-            addition = ADDITIONS.get(identity)
+            if identity in MEMORY_TYPED and native_name:
+                # Native reflection and operationId must agree on the handler.
+                addition = (native_name, "knowledge/memory")
+            else:
+                addition = ADDITIONS.get(identity)
             if addition is None or native_name != addition[0]:
                 raise ValueError(f"unannotated native route: {method} {path}")
             name, module = addition
@@ -303,9 +183,6 @@ def project(showurls, document, reviewed):
             if identity not in public:
                 raise ValueError(f"new typed operation missing from native OpenAPI: {identity}")
         name = prior["name"]
-        rename = LEGACY_RENAMES.get(identity)
-        if rename is not None and (name, native_name) == rename:
-            name = rename[1]
         # HEAD companions have reviewed distinct Bruno names, while showurls
         # reports the original route name for both methods of the same handler.
         native_names = {name}

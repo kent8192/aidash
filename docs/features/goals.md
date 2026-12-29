@@ -1,45 +1,47 @@
-# Task Goals and Completion Messages
+# Goals and completion
 
-A Goal is an optional completion condition of up to 4,000 characters. Add it
-when requesting work in a Thread, when defining a Duty that starts Tasks, or
-when creating a child Task. An Agent can update a Goal it wrote by calling
-`task_delegate` with just the child Task's `task_id` and the new `goal`.
+The initial request sets Goal revision 1. A participant can propose a
+change. Only the Requester's explicit agreement creates a new revision.
+Discussion and clarification leave the current Goal in force.
 
-Set the Goal before preparing a Remote Grant. Preparation and admission
-alone allow an edit, which invalidates the old grant. The Home pins the Goal
-when it commits the execution binding before sending activation. A missing
-reply can hide a queued Run. If activation fails and the binding is still
-live, revoke the grant before changing or clearing the Goal.
-`PATCH /api/tasks/{id}/goal` returns 409 for such a change, and
-`task_delegate` reports `remote_goal_pinned` to the parent Agent. Older workers receive
-a definite generic `target_refused` tool result. Upgraded workers recognize
-the specific Goal conflict from the Home's tool refusal code. Sending the
-same Goal leaves the Task revision and edit history unchanged. An eligible
-failed Task can still resume with a rewritten Goal after the usual authority
-and settlement checks.
+## Completion Candidates
 
-Aidash asks a separate model to judge the Goal whenever the working Agent
-stops with a final answer and its outstanding waits have settled. The judge
-sees the Goal and the transcript after compaction. A Task without a Goal
-completes with the Agent's final answer.
+Any participating Run can submit an answer and exact
+[Artifact versions](scratch-spaces.md) against the current Goal revision.
+Aidash combines identical submissions. Only one Completion Candidate
+undergoes judgment at a time.
 
-| Verdict    | Task behavior                                                                                                                               |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Met        | The Task completes and posts a Completion Message.                                                                                          |
-| Not yet    | The Agent continues with the judge's guidance. Three consecutive verdicts without tool use pause for the requester.                         |
-| Impossible | The Task fails and the Completion Message includes the judge's reason. The requester can rewrite the Goal and resume with the same context. |
+While judgment is pending, only the original submitter can replace the
+candidate. The replacement must name the current `replaces_candidate_id`
+and `goal_revision`. Aidash checks both atomically. A stale edit fails and
+returns the current candidate. Another participant's submission waits
+without interrupting the active judgment.
 
-The Task detail shows the current Goal, its edit history and each verdict.
-Verdicts include the judge model, time and reported cost. The Tenant
-Administrator can choose a registered model in Execution settings. Aidash uses
-the working Agent's model when the setting is empty or names a removed model.
-A failed call is retried once before Aidash pauses and asks the requester.
-All judge calls count against the Budgets covering the Task. For a federated
-Task, its executing Tenant provides the judge and pays for the calls.
+A new Goal revision invalidates pending and queued candidates for the old
+revision. Publishing a new Artifact alone changes nothing. For example,
+if a Run submits version 4 and then publishes version 5, the judge can
+still accept version 4. Version 5 remains a draft.
 
-The Completion Message holds the final answer, the verdict if present, and
-the Task's Deliverable. A Deliverable can include published Drive versions,
-Outside Versions recorded by the Agent, and up to 256 selected Scratch Space
-files totaling 4 GiB. Ordinary Thread messages retain their existing limits.
+## Independent Goal Judge
 
-See [ADR 0161](../adr/0161-a-goal-judged-by-a-separate-model-replaces-the-completion-gate.md).
+The Goal Judge checks the entire Goal against the proposed answer and
+submitted versions. It can inspect authorized context, examine test
+results, and test the work in isolation. It cannot edit the answer,
+publish a replacement, or assign repairs.
+
+| Finding                           | What happens next                                                                                                                                                               |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The candidate meets the Goal.     | Aidash rechecks the pending candidate and Goal revision atomically, adopts the submitted versions once, and winds down other Runs.                                              |
+| A requirement is unmet.           | The judge posts the unmet condition, affected answer or Artifact, reproduction steps, and a specific correction on the Board. A queued candidate can proceed if still eligible. |
+| Essential information is missing. | The judge asks for the missing information or decision and releases the Slot while waiting.                                                                                     |
+
+If the Goal asks you to choose a format, your answer establishes that
+preference only. Accepting a partial report cannot satisfy a missing page.
+You can revise the Goal explicitly if the requirements change.
+
+The Task starts with a finite judgment attempt limit. Each started attempt
+counts, including one whose verdict becomes stale. Transport retries of
+the same dispatch reuse the attempt. Recovery preserves both the count
+and [charges](budgets.md). At the limit, any active judgment finishes.
+If another judgment is needed, the Task releases the Slot and asks the
+Requester how to proceed.

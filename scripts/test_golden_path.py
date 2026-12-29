@@ -5,16 +5,16 @@ import json
 import pathlib
 import socket
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
-import urllib.error
 from unittest.mock import call, patch
 
 import cluster_acceptance
 import cluster_fixture
+import e2e_worker_stack as stack
 import golden_path
-import scoped_golden_path
 
 
 class RunCauseTests(unittest.TestCase):
@@ -47,38 +47,60 @@ class RunCauseTests(unittest.TestCase):
         self.assertIn(json.dumps(causes), json.loads(lines["runs"])[0])
         self.assertEqual(json.loads(lines["run r"])["causes"], causes)
 
-    def test_peer_recovery_requires_a_503_for_this_grant_and_a_current_node_wait(self):
-        home = scoped_golden_path.PeerProxy("http://unused.invalid", [])
-        self.addCleanup(home.close)
-        home.unavailable.set()
 
-        def reject(grant):
-            with self.assertRaises(urllib.error.HTTPError) as failure:
-                golden_path.api_request(home.url, "/federation/v0.1/scoped/execution/grants/describe",
-                                        {"grant_id": grant}, token="peer", headers={"x-aidash-protocol": "0.6"})
-            self.assertEqual(failure.exception.code, 503)
-            failure.exception.close()
+class PostgresEntrypointTests(unittest.TestCase):
+    def invocation(self, arguments):
+        source = pathlib.Path(__file__).resolve().parents[1] / "deploy/postgres/entrypoint.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            official = pathlib.Path(directory) / "official-entrypoint"
+            official.write_text('#!/usr/bin/env bash\nprintf "%s\\0" "$@"\n')
+            official.chmod(0o755)
+            wrapper = pathlib.Path(directory) / "entrypoint.sh"
+            wrapper.write_text(source.read_text().replace("/usr/local/bin/docker-entrypoint.sh", str(official)))
+            result = subprocess.run(["bash", str(wrapper), *arguments], check=True, capture_output=True)
+        return result.stdout.decode().removesuffix("\0").split("\0")
 
-        reject("other")
-        rejected = []
-        snapshots = iter([
-            {"last_transient_error": "node", "current_wait": None},
-            {"last_transient_error": "node", "current_wait": {"kind": "person"}},
-            {"last_transient_error": "node", "current_wait": {"kind": "node"}},
-        ])
+    @staticmethod
+    def settings(arguments):
+        return dict(argument.split("=", 1) for index, argument in enumerate(arguments)
+                    if index and arguments[index - 1] == "-c")
 
-        def poll(_):
-            if not rejected:
-                reject("selected")
-                rejected.append("selected")
+    def test_server_always_applies_default_worker_capacity(self):
+        arguments = self.invocation(["postgres"])
+        self.assertEqual(arguments[0], "postgres")
+        self.assertEqual(self.settings(arguments), {
+            "max_worker_processes": "96",
+        })
 
-        def read_run():
-            self.assertEqual(rejected, ["selected"])
-            return {"causes": next(snapshots)}
+    def test_explicit_worker_and_network_settings_survive_flags_only_start(self):
+        arguments = self.invocation(["-c", "listen_addresses=127.0.0.1", "-c", "max_worker_processes=256"])
+        self.assertEqual(arguments[0], "postgres")
+        self.assertEqual(self.settings(arguments)["max_worker_processes"], "256")
+        self.assertEqual(self.settings(arguments)["listen_addresses"], "127.0.0.1")
 
-        with patch.object(golden_path.time, "sleep", side_effect=poll):
-            scoped_golden_path.wait_for_peer_outage(home, "selected", read_run)
-        self.assertEqual(list(snapshots), [])
+    def test_administrative_commands_are_forwarded_unchanged(self):
+        arguments = ["psql", "--version"]
+        self.assertEqual(self.invocation(arguments), arguments)
+
+
+class ReleaseWorkerStackTests(unittest.TestCase):
+    def test_default_clears_inherited_ci_setting_and_override_is_distinct(self):
+        env = {"RUST_MIN_STACK": "8388608"}
+        stack.StackFixture(None).environment(env)
+        self.assertNotIn("RUST_MIN_STACK", env)
+        self.assertEqual(env["TOKIO_WORKER_THREADS"], "2")
+        stack.StackFixture(stack.OVERRIDE).environment(env)
+        self.assertEqual(env["RUST_MIN_STACK"], "33554432")
+
+    def test_linux_override_requires_two_large_anonymous_allocations(self):
+        rows = (
+            "01000000-01800000 rw-p 00000000 00:00 0\n"
+            "03000000-05000000 rw-p 00000000 00:01 123 /fixture\n"
+            "06000000-08000000 rw-p 00000000 00:00 0\n"
+        )
+        self.assertEqual(stack.stack_allocations(rows, stack.OVERRIDE), 1)
+        rows += "09000000-0b001000 rw-p 00000000 00:00 0\n"
+        self.assertEqual(stack.stack_allocations(rows, stack.OVERRIDE), 2)
 
 
 class ClusterResearchTests(unittest.TestCase):
@@ -321,14 +343,14 @@ class DeferredToolTests(unittest.TestCase):
         context = {"identity": {"agent_id": "coordinator"}, "task": {"id": "root", "title": "Research"},
                    "thread": {"tasks": [], "messages": []}}
         with patch.object(golden_path, "native_run_context", return_value=(context, [])):
-            [call] = golden_path.Fixture("home").infer(
+            [call] = golden_path.Fixture().infer(
                 {"model": "fixture", "system": "", **self.offering("capability_load", native=True)})["content"]
         self.assertEqual((call["name"], call["input"]), ("capability_load", {"alias": "agent_discover"}))
 
 
 class ResearchCrashFixtureTests(unittest.TestCase):
     def test_delegates_actix_only_after_both_sibling_tasks_complete(self):
-        fixture = golden_path.Fixture("home", "peer")
+        fixture = golden_path.Fixture()
         tasks = [
             {"id": topic.lower(), "title": topic, "status": "OPEN", "parent_id": "root"}
             for topic in ("Axum", "Actix", "Rocket")
@@ -338,7 +360,8 @@ class ResearchCrashFixtureTests(unittest.TestCase):
             "task": {"id": "root", "title": "Research"},
             "thread": {"tasks": tasks, "messages": []},
         }
-        history = [{"call": {"name": "agent_discover"}, "result": {}}]
+        discovered = {"agents": [{"node_id": "local", "entity": {"id": "researcher", "version": "1.0.0"}}]}
+        history = [{"call": {"name": "agent_discover"}, "result": discovered}]
         history.extend({"call": {"name": "task_create"}, "result": task} for task in tasks)
 
         def calls():
@@ -357,7 +380,7 @@ class ResearchCrashFixtureTests(unittest.TestCase):
         self.assertEqual(calls(), [("task_wait", {"seconds": 2})])
         tasks[2]["status"] = "COMPLETED"
         [(name, args)] = calls()
-        self.assertEqual((name, args["task_id"], args["node_id"]), ("task_delegate", "actix", "peer"))
+        self.assertEqual((name, args["task_id"], args["node_id"]), ("task_delegate", "actix", "local"))
 
 
 class ReconciliationTests(unittest.TestCase):
@@ -398,31 +421,27 @@ class ReconciliationTests(unittest.TestCase):
 
 
 class FixtureApprovalTests(unittest.TestCase):
-    def test_task_run_lookup_and_completion_use_the_selected_run(self):
+    def test_completion_uses_the_selected_run(self):
         run = {"id": "run-1", "phase": "RUNNING"}
         with patch.object(golden_path, "api_request", side_effect=[
-            {"items": [run], "next_cursor": None}, {"run": run},
+            {"run": run},
             {"run": {"id": "run-1", "phase": "COMPLETED"}},
         ]) as request:
-            self.assertEqual(golden_path.latest_task_run(self.base, "task-1", "subject-token"), run)
             self.assertIsNone(golden_path.completed_run(self.base, "run-1", "subject-token"))
             self.assertEqual(golden_path.completed_run(self.base, "run-1", "subject-token")["phase"], "COMPLETED")
         self.assertEqual(request.call_args_list, [
-            call(self.base, "/api/tasks/task-1/executions", token="subject-token"),
             call(self.base, "/api/executions/run-1", token="subject-token"),
             call(self.base, "/api/executions/run-1", token="subject-token"),
         ])
 
-    def test_external_requests_follow_a_short_page(self):
-        prompt = "Approve this exact external tool action once? Tool: research-http@1.0.0; call: {}"
-        responses = [{"items": [], "next_cursor": "hidden"},
-                     {"items": [{"id": "h1", "kind": "APPROVAL_REQUIRED", "prompt": prompt}], "next_cursor": None}, {}]
+    def test_task_runs_follow_a_short_page(self):
+        run = {"id": "run-2"}
+        responses = [{"items": [], "next_cursor": "hidden"}, {"items": [run], "next_cursor": None}]
         with patch.object(golden_path, "api_request", side_effect=responses) as request:
-            golden_path.approve_fixture_external_requests(self.base, "subject-token")
+            self.assertEqual(golden_path.task_runs(self.base, "task-1", "subject-token"), [run])
         self.assertEqual(request.call_args_list, [
-            call(self.base, "/api/human-requests", token="subject-token"),
-            call(self.base, "/api/human-requests?cursor=hidden", token="subject-token"),
-            call(self.base, "/api/human-requests/h1/answer", {"approved": True}, token="subject-token"),
+            call(self.base, "/api/tasks/task-1/executions", token="subject-token"),
+            call(self.base, "/api/tasks/task-1/executions?cursor=hidden", token="subject-token"),
         ])
 
     base = "http://node.invalid"
@@ -443,19 +462,6 @@ class FixtureApprovalTests(unittest.TestCase):
         with patch.object(golden_path, "api_request", side_effect=request):
             golden_path.approve_fixture_tool_calls(self.base, "subject-token")
         self.assertEqual(sent, [("/api/capabilities/approvals/own/decide", "allow_once", "subject-token")])
-
-    def test_a_run_executing_for_another_node_is_answered_through_its_human_request(self):
-        prompt = "Approve this exact external tool action once? Tool: research-http@1.0.0; call: {}"
-        requests = [{"id": "h1", "kind": "APPROVAL_REQUIRED", "prompt": prompt},
-                    {"id": "h2", "kind": "APPROVAL_REQUIRED", "prompt": prompt.replace("research-http", "payments")},
-                    {"id": "h3", "kind": "APPROVAL_REQUIRED", "prompt": prompt, "response": {"approved": False}}]
-        responses = [{"items": requests, "next_cursor": None}, {}]
-        with patch.object(golden_path, "api_request", side_effect=responses) as request:
-            golden_path.approve_fixture_external_requests(self.base, "subject-token")
-        self.assertEqual(request.call_args_list, [
-            call(self.base, "/api/human-requests", token="subject-token"),
-            call(self.base, "/api/human-requests/h1/answer", {"approved": True}, token="subject-token"),
-        ])
 
 
 class KeylessFixtureProxyTests(unittest.TestCase):

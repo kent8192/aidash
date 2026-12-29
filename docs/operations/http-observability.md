@@ -5,52 +5,29 @@ the availability, latency and alert decisions and evidence needed for release.
 The settings and metrics below are mechanisms; their defaults are not SLOs.
 
 The server applies process-local protection to the public router, including
-static-file responses, API errors, authentication routes and federation routes.
+static-file responses, API errors, and authentication routes.
 No cluster-wide quota or automatic request retry is introduced.
 
 ## Configuration
 
-| Variable                               | Default | Meaning                                                                                                     |
-| -------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------- |
-| `AIDASH_HTTP_TIMEOUT_SECONDS`          | `30`    | Deadline for body reception and response headers, except as described below the table (1–3600 seconds)      |
-| `AIDASH_POLICY_WAIT_SECONDS`           | `10`    | Longest wait of an Authority Change (1–3600 seconds); must be under half of `AIDASH_HTTP_TIMEOUT_SECONDS`   |
-| `AIDASH_HTTP_CONCURRENCY`              | `128`   | Shared admitted requests, including body reception and responses (1–65536)                                  |
-| `AIDASH_SSE_CONNECTIONS`               | `128`   | Active SSE response bodies (1–65536)                                                                        |
-| `AIDASH_AUTH_RATE_BURST`               | `30`    | `/auth/*` burst per socket peer IP, except discovery; refill one request every 2 seconds                    |
-| `AIDASH_AUTH_DISCOVERY_RATE_BURST`     | `10`    | `POST /auth/login` email discovery burst per client IP, separate from `/auth/*`; refill one every 6 seconds |
-| `AIDASH_API_RATE_BURST`                | `120`   | Authenticated API burst per tenant/subject, or Deployment Administrator; refill 10 requests/second          |
-| `AIDASH_PEER_RATE_BURST`               | `240`   | Federation burst per authenticated node; refill 20 requests/second                                          |
-| `AIDASH_AUTH_RATE_PERIOD_MS`           | `2000`  | Refill interval per auth request                                                                            |
-| `AIDASH_AUTH_DISCOVERY_RATE_PERIOD_MS` | `6000`  | Refill interval per sign-in discovery request                                                               |
-| `AIDASH_AUTH_TRUSTED_PROXY_IPS`        | unset   | Comma-separated proxy IPs or CIDRs allowed to provide a single `X-Real-IP`                                  |
-| `AIDASH_API_RATE_PERIOD_MS`            | `100`   | Refill interval per API request                                                                             |
-| `AIDASH_PEER_RATE_PERIOD_MS`           | `50`    | Refill interval per federation request                                                                      |
+| Variable                        | Default | Meaning                                                                       |
+| ------------------------------- | ------- | ----------------------------------------------------------------------------- |
+| `AIDASH_HTTP_TIMEOUT_SECONDS`   | `30`    | Deadline for body reception and response headers, (1–3600 seconds)            |
+| `AIDASH_HTTP_CONCURRENCY`       | `128`   | Shared admitted requests, including body reception and responses (1–65536)    |
+| `AIDASH_SSE_CONNECTIONS`        | `128`   | Active SSE response bodies (1–65536)                                          |
+| `AIDASH_AUTH_RATE_BURST`        | `30`    | `/auth/*` burst per socket peer IP; refill one request every 2 seconds        |
+| `AIDASH_API_RATE_BURST`         | `120`   | Authenticated API burst per Workspace and identity; refill 10 requests/second |
+| `AIDASH_AUTH_RATE_PERIOD_MS`    | `2000`  | Refill interval per auth request                                              |
+| `AIDASH_AUTH_TRUSTED_PROXY_IPS` | unset   | Comma-separated proxy IPs or CIDRs allowed to provide a single `X-Real-IP`    |
+| `AIDASH_API_RATE_PERIOD_MS`     | `100`   | Refill interval per API request                                               |
 
 Burst settings accept 1–100000; refill intervals accept 1–3600000 milliseconds.
 Invalid limits fail startup. Bootstrap injects the validated settings into the
 Reinhardt Gateway shared by the public router.
 
-A Federation Home command (`/federation/v0.1/scoped/execution/commands`) may
-itself prepare and activate another grant, so its response deadline is at least
-the sender's 75-second command budget even when `AIDASH_HTTP_TIMEOUT_SECONDS` is
-shorter. A peer discovery read (`/federation/v0.1/scoped/discover`) lists the
-receiver's catalog and decides every entry, so the sender allows it the
-25-second composite-read budget and the receiver's response deadline is never
-shorter. Every other route keeps the configured deadline.
-
-An App API call that waits for a Script tool, an Agent or a model, and the
-registration of a Script tool, which runs its example tests, may answer up to
-630 seconds after the request; the request body must still arrive within
-`AIDASH_HTTP_TIMEOUT_SECONDS`. Such calls may hold half of
-`AIDASH_HTTP_CONCURRENCY`, and those of one Tenant an eighth. Beyond that they
-are refused before they start any work: the App API reports the error code
-`UNAVAILABLE`, and the Registry answers **503**.
-
 The native listener acquires an application admission permit before collecting a
-request body. It rejects bodies above 1 MiB by default, 6 MiB for the scoped
-file-transfer routes carrying Base64-encoded chunks, or 16 MiB for one
-resumable upload part, `PATCH /api/uploads/{id}` (128 concurrent requests ×
-16 MiB is the 2 GiB API memory limit; ADR 0168), and
+request body. The default limit is 1 MiB. A resumable upload part at
+`PATCH /api/workspaces/{ws}/uploads/{id}` has a 16 MiB limit. The server
 times out incomplete body reception. The permit remains held through handler
 completion or cancellation. The native transport hook is supplied by
 [reinhardt-web#6737](https://github.com/kent8192/reinhardt-web/pull/6737).
@@ -67,7 +44,7 @@ Client disconnection or timeout cancels the HTTP future;
 it does not undo a committed task or stop an already scheduled agent. Clients
 must reconcile durable state before retrying a mutation.
 
-API and federation rate limits run after authentication. Authentication failures
+API rate limits run after authentication. Authentication failures
 retain their existing status and do not consume another subject's budget.
 Governor state is shared across router clones and routes, and stale keys are
 pruned every 1024 requests. Multiple replicas have independent budgets.
@@ -100,14 +77,14 @@ sensitive for compatible diagnostic output. This does not redact arbitrary
 application logs. Existing OIDC/session validation and CSRF policy remain in
 force; native request adapters parse bearer and cookie credentials.
 
-Private API, federation and auth route groups apply `Cache-Control: no-store` and
+Private API and auth route groups apply `Cache-Control: no-store` and
 `Referrer-Policy: no-referrer` outside their authentication/rate-limit layers,
 including authentication and permission failures. Static assets and the public
 OpenAPI document do not inherit this policy. CookieJar extracts cookies once per
 handler and serializes response deltas; cookie names and security attributes
 remain centrally defined.
 
-Thread and conversation inputs share `ValidatedJson<T>`, backed by Reinhardt
+Task and Message inputs share `ValidatedJson<T>`, backed by Reinhardt
 JSON extraction and validators. Blank title/goal fields return 400 with a JSON `error` containing
 sorted field names, never submitted values. JSON extraction failures retain their
 400/413/415/422 status with the generic JSON error `invalid JSON request`.
@@ -125,10 +102,8 @@ including a body that has never been polled. HTTP concurrency permits are releas
 when headers are returned. The response-start timeout therefore does not cut off
 an established stream. Existing 15-second heartbeats, live authorization checks,
 and `Last-Event-ID` replay behavior are preserved. Backpressure does not create
-unbounded buffered event queues. The Run inference stream
-(`/api/executions/{run}/inference/stream`) uses the same SSE admission permit,
-heartbeat, per-frame authorization and backpressure close, so the
-`aidash_sse_*` series below also cover it.
+unbounded buffered event queues. A stream must stop on loss of access.
+Use the `aidash_sse_*` series below to track its lifetime.
 
 Worker slots and Step Admission, durable leases, inference timeouts, cancellation,
 retry rules and execution budgets remain independent of HTTP admission.
@@ -164,27 +139,24 @@ requests include active response bodies and release on completion, error or drop
 including bodies never polled. File responses retain their ranges and stream in
 bounded chunks. Method labels use the standard HTTP methods or `UNKNOWN` for a
 custom method. The `axum_` prefix is retained for dashboard compatibility; these
-series are emitted by Reinhardt middleware. No user, tenant,
+series are emitted by Reinhardt middleware. No user, Workspace,
 run, request or arbitrary path values are added as labels. Pending HTTP metrics
 include the response-body lifecycle; use the SSE gauge to distinguish
 long-lived streams from response-future concurrency.
 
 Aidash additionally emits:
 
-- `aidash_authority_change_refusals_total`: Authority Changes refused after waiting for running work. A warning names the Tenant and how long the oldest holder of a policy lock had run.
-- `aidash_authority_change_wait_seconds`: how long an Authority Change waited for its locks.
-- `aidash_authority_change_entrance_wait_seconds`: how long new work waited behind an Authority Change.
 - `aidash_sse_connections`: live accepted SSE bodies.
 - `aidash_sse_disconnects_total`: bodies completed or dropped, including normal closes.
 - `aidash_worker_active_steps`: leased steps currently handled by this process.
 - `aidash_worker_steps_total{outcome="success|error"}`: completed step attempts, not terminal tasks.
 - `aidash_worker_retries_total`: persisted worker retry transitions.
-- `aidash_background_service_failures_total{service}`: failed passes of the capability, transaction recovery and generation loops, plus rows the `capabilities.references` loop skipped because it could not read them. The loop keeps running, so alert on a steady rise. Other background services log their failures and do not count here.
-- `aidash_background_service_pass_age_seconds{service}`: how long the current pass of those loops, and of the `retention` service, has been running, once it passes 30 s, and 0 otherwise. A `retention` pass is one tick of its per-minute loop, which also runs the hourly Tenant and Node purges, so a stalled purge shows here. A value that keeps climbing past 300 means a stuck pass; the log repeats it every 5 minutes and nothing cancels it (ADR 0113).
+- `aidash_background_service_failures_total{service}`: failed passes of the capability and generation loops, plus rows the `capabilities.references` loop skipped because it could not read them. The loop keeps running, so alert on a steady rise. Other background services log their failures and do not count here.
+- `aidash_background_service_pass_age_seconds{service}`: how long the current pass of those loops, and of the `retention` service, has been running, once it passes 30 s, and 0 otherwise. A `retention` pass is one tick of its per-minute loop, which also runs the hourly Workspace purges, so a stalled purge shows here. A value that keeps climbing past 300 means a stuck pass; the log repeats it every 5 minutes and nothing cancels it (ADR 0113).
 - `aidash_worker_crash_loop_failures_total`: Runs handed to failure delivery after three consecutive Lease Recoveries of one step.
 - `aidash_worker_lease_reclaims_total`: leases a worker renewed after they had expired, because nobody took the Run in the meantime, as after a database outage. These Runs are not charged a Lease Recovery (ADR 0123).
 - `aidash_model_response_headers_seconds`: successful HTTP transport time until model response headers, not first-token latency.
-- `aidash_model_tokens_total{direction="input|output|input_cached_read|input_cached_write",family="anthropic|openai|google|deepseek|other"}`: provider-reported usage from successfully parsed model responses, streamed or not. Cached reads and writes are breakdowns of `input`, not additional tokens. `family` is the model ID's vendor, bounded so Tenant input never becomes a label.
+- `aidash_model_tokens_total{direction="input|output|input_cached_read|input_cached_write",family="anthropic|openai|google|deepseek|other"}`: provider-reported usage from successfully parsed model responses, streamed or not. Cached reads and writes are breakdowns of `input`, not additional tokens. `family` is the model ID's vendor, bounded so user input never becomes a label.
 - `aidash_inference_first_delta_seconds`: time from the provider call to the first progress item offered by a streamed response. This is the first-token proxy.
 - `aidash_inference_accepted_seconds`: time from the provider call to the durable Accepted Response.
 - `aidash_inference_interruptions_total{reason}`: Inference Attempts closed without an Accepted Response. `reason` is `correction` for a discarded attempt, or `cancelled`, `lease_lost`, `stall`, `stream_error` or `revoked`. The harness counts the outcomes it writes; the server counts the orphaned and stale attempts it closes itself.
@@ -214,19 +186,13 @@ These counters are operational observations, not billing records. A direction
 receives a sample only when the provider reported that value; missing usage is
 absent, not zero. Failed/unparseable provider responses are not counted as known
 usage. Durable backlog and terminal task state remain in the database and are not
-represented by the active-step gauge. OpenTelemetry propagation and distributed
-traces are deferred to a separate change.
+represented by the active-step gauge. See [Worker activation](worker-activation.md) for durable demand.
 
-## Verification
+## Verify request handling
 
-```sh
-cargo test -p aidash-server --lib http::observability::tests
-cargo test -p aidash-server --test startup --test http_protection --test dashboard_oidc --test authorization --test channel_threads --test semantic
-```
-
-Integration tests use disposable Reinhardt Testcontainers fixtures. The `startup`
-target runs the actual management binary and checks HTTP labels and sanitized
-logs through its native listener. The `http_protection` target checks overload,
-rate limits, authentication, SSE reconnection and body contracts; its in-process
-body checks complement native precollection transport tests. Bruno additionally
-exercises every registered endpoint against actual processes.
+Exercise the public listener with a valid session and an expired session.
+Check the response status, sanitized logs, and bounded labels for a valid
+request, a malformed body, a rate limit, and overload. Open a stream in
+one Workspace, revoke access, and verify the stream closes. Repeat a
+request with a known ID from a different Workspace. Neither responses
+nor telemetry may disclose the target's contents.

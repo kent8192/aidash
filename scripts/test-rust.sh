@@ -90,9 +90,8 @@ if [[ -n "$archive_mode" ]]; then
     export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
   fi
 fi
-# Server async state machines (conductor, core capabilities, settlement,
-# federation, and semantic worker turns) exceed 8-16 MiB of stack on Linux,
-# especially under llvm-cov. Foundation crates stay within 8 MiB.
+# Server futures exceed 8-16 MiB of stack on Linux, especially under llvm-cov.
+# Foundation crates stay within 8 MiB.
 if [[ "$partition" != foundation ]]; then
   export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
 else

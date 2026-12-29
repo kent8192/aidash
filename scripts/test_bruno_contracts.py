@@ -11,8 +11,8 @@ import tempfile
 import tomllib
 import unittest
 from unittest.mock import patch
-from bruno_catalog import object_without_duplicates, pack, read_json, unpack
-from bruno_contracts import CATALOG, inventory
+from bruno_catalog import object_without_duplicates, pack, unpack
+from bruno_contracts import inventory
 from workload_fixture import prepare_services, issuer_environment
 
 # The executable script uses a hyphen, so load its public evidence reducer explicitly.
@@ -33,13 +33,13 @@ EXPORT_SPEC.loader.exec_module(EXPORT)
 
 class NativeCatalogProjectionTests(unittest.TestCase):
     def test_registered_multi_method_wildcards_survive_without_public_operations(self):
-        saved = "[INFO] /{<path:asset>} GET, HEAD frontend-asset -\n[INFO] /federation/internal POST internal -\n"
+        saved = "[INFO] /{<path:asset>} GET, HEAD frontend-asset -\n[INFO] /internal/probe POST internal -\n"
         metadata = [
             {"method": "GET", "path": "/{<path:asset>}", "name": "frontend-asset", "source": None,
              "json": False, "uuid_parameters": [], "query_parameters": []},
             {"method": "HEAD", "path": "/{<path:asset>}", "name": "frontend-asset-head", "source": None,
              "json": False, "uuid_parameters": [], "query_parameters": []},
-            {"method": "POST", "path": "/federation/internal", "name": "internal", "source": "native-owner",
+            {"method": "POST", "path": "/internal/probe", "name": "internal", "source": "native-owner",
              "json": True, "uuid_parameters": [], "query_parameters": ["after"],
              "response": {"schema": {"type": "string"}, "definitions": {}}},
         ]
@@ -48,7 +48,7 @@ class NativeCatalogProjectionTests(unittest.TestCase):
             [(route["method"], route["path"], route["name"]) for route in projected],
             [("GET", "/{<path:asset>}", "frontend-asset"),
              ("HEAD", "/{<path:asset>}", "frontend-asset-head"),
-             ("POST", "/federation/internal", "internal")],
+             ("POST", "/internal/probe", "internal")],
         )
         self.assertTrue(projected[2]["json"])
         self.assertEqual(projected[2]["query_parameters"], ["after"])
@@ -57,7 +57,7 @@ class NativeCatalogProjectionTests(unittest.TestCase):
         reordered = EXPORT.project(saved, {"paths": {}}, list(reversed(metadata)))
         self.assertEqual(
             [(route["method"], route["path"], route["name"]) for route in reordered],
-            [("POST", "/federation/internal", "internal"),
+            [("POST", "/internal/probe", "internal"),
              ("HEAD", "/{<path:asset>}", "frontend-asset-head"),
              ("GET", "/{<path:asset>}", "frontend-asset")],
         )
@@ -144,14 +144,14 @@ class NativeCatalogProjectionTests(unittest.TestCase):
             json.loads('{"paths":{},"paths":{}}', object_pairs_hook=object_without_duplicates)
 
     def test_known_addition_still_requires_the_exact_native_identity(self):
-        path = "/api/tenants/{tenant}/nodes/{node}/default"
-        restore = "/api/tenants/{tenant}/nodes/{node}/restore"
-        saved = ("[INFO] " + restore + " POST tenant-node-restore -\n"
-                 "[INFO] " + path + " POST tenant-node-default -\n"
+        path = "/api/deployment/allocations"
+        outages = "/api/deployment/outages"
+        saved = ("[INFO] " + outages + " GET deployment-outages -\n"
+                 "[INFO] " + path + " GET deployment-allocations -\n"
                  "[INFO] /health GET health -\n")
         document = {"paths": {
-            path: {"post": {"operationId": "tenant-node-default", "responses": {}}},
-            restore: {"post": {"operationId": "tenant-node-restore", "responses": {}}},
+            path: {"get": {"operationId": "deployment-allocations", "responses": {}}},
+            outages: {"get": {"operationId": "deployment-outages", "responses": {}}},
         }}
         metadata = [
             {"method": "GET", "path": "/health", "name": "health", "source": "reviewed-owner",
@@ -161,47 +161,52 @@ class NativeCatalogProjectionTests(unittest.TestCase):
         ]
         projected = EXPORT.project(saved, document, metadata)
         self.assertEqual([(route["method"], route["path"]) for route in projected],
-                         [("GET", "/health"), ("POST", path), ("POST", restore)])
+                         [("GET", "/health"), ("GET", path), ("GET", outages)])
         route = projected[1]
         self.assertEqual((route["method"], route["path"], route["name"]),
-                         ("POST", path, "tenant-node-default"))
-        self.assertEqual(route["source"], "server/src/apps/identity/views/nodes.rs")
+                         ("GET", path, "deployment-allocations"))
+        self.assertEqual(route["source"], "server/src/apps/execution/capabilities/views/capacity.rs")
         self.assertNotIn("expected_status", route)
         with self.assertRaisesRegex(ValueError, "unannotated"):
-            EXPORT.project(saved.replace("tenant-node-default", "unknown-default"), document, metadata)
+            EXPORT.project(saved.replace("deployment-allocations", "unknown-allocations"), document, metadata)
 
     def test_memory_typed_routes_never_fall_back_to_reviewed_transport_metadata(self):
-        committed = {(r["method"], r["path"]): r for r in unpack(read_json(CATALOG))}
-        for (method, path), (name, source) in EXPORT.MEMORY_TYPED.items():
-            with self.subTest(path=path, method=method):
-                actual = committed[method, path]
-                self.assertEqual((actual["name"], actual["source"]), (name, source))
-                self.assertTrue(actual["responses"]["200"]["schema"])
-                saved = f"[INFO] {path} {method} {name} -\n"
-                reviewed = [{"method": method, "path": path, "name": name, "source": source,
-                             "json": False, "uuid_parameters": [], "query_parameters": []}]
-                for metadata in ([], reviewed):
+        base = "/api/workspaces/{ws}/memory"
+        operations = (
+            ("GET", "/search", "search-notes"),
+            ("GET", "/notes", "list-notes"),
+            ("POST", "/notes", "create-note"),
+            ("PATCH", "/notes/{id}", "edit-note"),
+            ("DELETE", "/notes/{id}", "delete-note"),
+        )
+        self.assertEqual(EXPORT.MEMORY_TYPED, {(method, base + suffix) for method, suffix, _ in operations})
+        for method, suffix, name in operations:
+            path = base + suffix
+            saved = f"[INFO] {path} {method} {name} -\n"
+            reviewed = [{"method": method, "path": path, "name": name, "source": "reviewed-owner",
+                         "json": False, "uuid_parameters": [], "query_parameters": []}]
+            for metadata in ([], reviewed):
+                with self.subTest(path=path, method=method, reviewed=bool(metadata)):
                     with self.assertRaisesRegex(ValueError, "typed Memory operation missing"):
                         EXPORT.project(saved, {"paths": {}}, metadata)
-                    doc = {"paths": {path: {method.lower(): {"operationId": name, "responses": {}}}}}
+                    operation = {"operationId": name, "responses": {
+                        "200": {"content": {"text/plain": {"schema": {"type": "string"}}}}
+                    }}
+                    doc = {"paths": {path: {method.lower(): operation}}}
                     with self.assertRaisesRegex(ValueError, "typed Memory response missing"):
                         EXPORT.project(saved, doc, metadata)
-                    doc["paths"][path][method.lower()]["responses"]["200"] = {
+                    if suffix == "/search":
+                        operation["parameters"] = [{"in": "query", "name": "q", "schema": {"type": "string"}}]
+                    operation["responses"]["200"] = {
                         "content": {"application/json": {"schema": {"type": "object"}}}
                     }
                     route, = EXPORT.project(saved, doc, metadata)
-                    self.assertEqual(route["source"], source)
-                    self.assertIn("200", route["responses"])
-
-    def test_thread_list_is_owned_by_the_workspaces_app(self):
-        path = "/api/threads"
-        saved = "[INFO] /api/threads GET thread-list -"
-        document = {"paths": {path: {"get": {"operationId": "thread-list", "responses": {},
-                    "parameters": [{"in": "query", "name": "node"}, {"in": "query", "name": "cursor"}]}}}}
-        route, = EXPORT.project(saved, document, [])
-        self.assertEqual(route["source"], "server/src/apps/workspaces/views/management.rs")
-        self.assertEqual(route["name"], "thread-list")
-        self.assertEqual(route["query_parameters"], ["cursor", "node"])
+                    self.assertEqual(route["name"], name)
+                    self.assertEqual(route["responses"]["200"]["schema"], {"type": "object"})
+                    self.assertEqual(route["query_parameters"], ["q"] if suffix == "/search" else [])
+                    operation["operationId"] = "different-handler"
+                    with self.assertRaisesRegex(ValueError, "operationId differs"):
+                        EXPORT.project(saved, doc, metadata)
 
     def test_script_data_flows_routes_match_the_native_handler_names(self):
         path = "/api/registry/{id}/{version}/script/data-flows"
@@ -217,7 +222,7 @@ class NativeCatalogProjectionTests(unittest.TestCase):
                         "parameters": [
                             {"in": "path", "name": "id", "schema": {"type": "string"}},
                             {"in": "path", "name": "version", "schema": {"type": "string"}},
-                            {"in": "query", "name": "node", "schema": {"type": ["string", "null"]}},
+                            {"in": "query", "name": "cursor", "schema": {"type": ["string", "null"]}},
                         ],
                         "responses": {
                             "200": {
@@ -256,7 +261,7 @@ class NativeCatalogProjectionTests(unittest.TestCase):
         get_route, put_route = EXPORT.project(saved, document, [])
         self.assertEqual(
             (get_route["method"], get_route["name"], get_route["source"], get_route["json"], get_route["query_parameters"]),
-            ("GET", "script-tool-data-flows", "server/src/apps/registry/views/script_tools.rs", False, ["node"]),
+            ("GET", "script-tool-data-flows", "server/src/apps/registry/views/script_tools.rs", False, ["cursor"]),
         )
         self.assertIn("200", get_route["responses"])
         self.assertEqual(
@@ -271,18 +276,10 @@ class NativeCatalogProjectionTests(unittest.TestCase):
                 [],
             )
 
-    def test_legacy_name_migration_requires_both_native_exports_to_agree(self):
-        path = "/api/tasks/{task}/remote-grants/{grant}/human-requests/answer"
-        metadata = [{"method": "POST", "path": path, "name": "remote-human-answer", "source": "reviewed-owner"}]
-        saved = "[INFO] " + path + " POST remote_human_answer -"
-        document = {"paths": {path: {"post": {"operationId": "remote_human_answer"}}}}
-        route, = EXPORT.project(saved, document, metadata)
-        self.assertEqual(route["name"], "remote_human_answer")
-        self.assertEqual(route["source"], "reviewed-owner")
-        with self.assertRaisesRegex(ValueError, "operationId differs"):
-            EXPORT.project(saved, {"paths": {path: {"post": {"operationId": "remote-human-answer"}}}}, metadata)
+    def test_reviewed_names_must_match_the_native_inventory(self):
+        saved, document, metadata = self.typed_inputs()
         with self.assertRaisesRegex(ValueError, "operation name differs"):
-            EXPORT.project(saved.replace("remote_human_answer", "unknown_answer"), document, metadata)
+            EXPORT.project(saved.replace("create-record", "rename-record"), document, metadata)
 
     def test_catalog_shares_bodies_and_preserves_response_local_names(self):
         recursive = {"properties": {"next": {"$ref": "#/components/schemas/Node"}}}

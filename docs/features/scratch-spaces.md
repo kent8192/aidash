@@ -1,40 +1,35 @@
-# Scratch Spaces
+# Scratch Space and Artifacts
 
-Every Node has a persistent default Scratch Space. Threads, Duties and Subnodes share it. Runs executing for another Home use the receiving Node's default space. Anyone who may give work to the Node, and its administrators, may use the default space. Deployment Administrators have no Tenant authority to read spaces.
+Aidash creates a private Scratch Space for each Run. Other Runs cannot
+mount it, even if they use the same Agent version on the same Task.
+A Run can publish selected results at any time.
 
-A person can create a named Scratch Space in the same Node and select it when opening a Thread, including a conducted request. Members and the creator can use it. The creator may clear or delete it. The Thread keeps its selection and shows the space to people with access. The Conductor cannot change the selection. The Threads of its team and any Subnode a Run creates use the same space as the Thread that started the work.
+| Event                     | Private files                                                                                          | Published Artifacts                                                  |
+| ------------------------- | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------- |
+| A Pod stops unexpectedly. | The same Run can restore its latest verified checkpoint. Aidash reports any gap since that checkpoint. | Peers retain access to each published version.                       |
+| A participant retires.    | Termination removes its Scratch Space. A replacement starts with its own files.                        | The replacement can read the published versions.                     |
+| An author edits a draft.  | Only the author sees the changes until publication.                                                    | An existing version is immutable. Publication creates a new version. |
 
-The settings of a named space list the Threads that use it, newest first, with each Card's number, title, Kanban column and Duty. Open Cards and closed Cards not yet archived are listed, because a closed Card can be reopened; they show the Ended column. The list holds only Threads you may read; a Thread you may not read is neither named nor counted. Archived Threads are left out. Clearing or deleting a named space first lists its running Tasks and up to five of those Threads, with the API's true count of the rest, and always adds that Threads you cannot see may also use the space. The server refuses the clear or delete until you confirm exactly the running Tasks you can see. A deleted space is a tombstone in the `deleted` state: a message to a Thread bound to it is refused, whether the Thread is open or closed, and you start a new Thread that references it instead. A `cleared` space was wiped automatically without being deleted (the one-time `workspaces/0071_node_scratch_spaces` wipe), so its Threads are not refused for deletion. A Duty may name a named space of its Node in its settings (#1274); every Task it starts then works there, and choosing the Node's space again moves later Tasks back. The Node's default space is used by every Thread of the Node that did not choose a named one, so its list is the Node's Kanban.
+## Publishing a handover
 
-The default space starts with 8 CPU, 32 GiB memory and 500 GiB capacity. Named spaces start with 4 CPU, 16 GiB memory and 100 GiB capacity. Sent and received daily traffic allowances are optional and start unset. The allowed hosts start with common package, source, and container registries, narrowed by any configured Tenant allowlist. A person who can manage the space, including through the Tenant Configurator, can add hosts or select all hosts without Deployment configuration. When a Deployment Administrator sets a Tenant allowlist, the space can use only hosts that list permits. Set an allowance in GiB to limit that direction, or clear it to remove the daily check. At use time, resource ceilings cap those settings, and the Tenant's current host allowlist narrows the space's allowed hosts.
+For a long [Work Claim](shared-tasks.md#work-claims), publish completed
+units while the claim is valid. Include the input version and range.
+For example, if the first Run publishes pages 1 through 20 of revision 3,
+a peer can read that exact Artifact and continue at page 21. The peer
+cannot recover unpublished edits by requesting the first Run's checkpoint.
 
-A space may choose a digest-pinned execution image approved for the Tenant and share approved External services through the Egress gateway. Docker requires permission from the Deployment operator and a Node dedicated to that Tenant.
+List or publish versions at
+`/api/workspaces/{ws}/tasks/{task_id}/artifacts` with `GET` or `POST`.
+Read the bytes of a specific version with
+`GET /api/workspaces/{ws}/artifacts/{artifact_id}/versions/{ver}/content`.
+A [Completion Candidate](goals.md) names the exact versions for judgment.
 
-Files persist while the Execution Pod is idle or stopped. A Node administrator may clear the default space after confirming the list of affected running Tasks. Clearing records a new wipe generation. The space remains active. Node and Tenant purge remove their spaces. Thread participants may clear their own Thread directory. Deleting a Thread also schedules its directory for removal.
+## Commands and Plugin data
 
-If a plain HTTP proxy request already has a Host connection record when the gateway returns a proxy error, the record includes that error code. The `egress_client_closed` refusal tally counts clients that disconnect while waiting for a connection limit. Waits cancelled by gateway shutdown are excluded from that tally.
+Commands run in isolation. Shell commands use Bash when the image provides
+`/bin/bash` and `/bin/sh` otherwise. For portable commands, use POSIX shell
+syntax. The shell ignores a startup file named in the image's `BASH_ENV`.
 
-## Shell commands
-
-Task Pods run Shell commands with Bash when the image has `/bin/bash`, and with
-`/bin/sh` otherwise. A startup file that the image names in `BASH_ENV` does not run
-before the command. Use POSIX shell syntax for a command that must work in any image,
-or select an installed interpreter explicitly when its behavior matters.
-
-## Network access
-
-Commands that use the scoped Egress proxy can reach permitted public destinations through HTTP on port 80 and HTTPS on port 443. The gateway checks the Run's scope and public DNS resolution. A cached scope can take up to five seconds to reflect a host change. A remote Run also follows the Home's host ceiling. In the kind rig, the Egress bridge forwards traffic to this gateway, where the same checks apply.
-
-The `outbound_get` capability uses its own approval and Deployment capability profile. Its `outbound_origins` list must contain each permitted canonical HTTPS origin on port 443. An empty list admits no origins. Editing the Scratch Space's hosts affects traffic through the scoped proxy and does not add origins to `outbound_get`.
-
-## Operator configuration
-
-The `[deployment]` settings `scratch_capacity_bytes`, `scratch_cpu_millis`, and `scratch_memory_bytes` set ceilings. `scratch_capacity_bytes` is unset by default, which is no ceiling; a Deployment Administrator may set one for the Deployment or a Tenant through `/api/capacity-limits`, which comes first (#1168). A lowered ceiling never shrinks an existing volume, and a volume the cluster cannot provision is refused with the cluster's reason. The CPU and memory defaults are 8,000 millicores and 32 GiB. `scratch_daily_sent_bytes` and `scratch_daily_received_bytes` set per-day egress ceilings, each defaulting to 1 TiB. `scratch_docker_allowed` enables Docker for the Offering, and `scratch_docker_tenants` lists additional Tenants for which Docker may be enabled. `scratch_all_hosts_allowed` defaults to `true`. Set it to `false` to disable the all-hosts setting across the Deployment while still allowing explicit host lists. Use `[deployment.scratch_tenant_hosts]` to restrict individual Tenants by name. A missing Tenant entry or a one-element `['*']` list permits all hosts. An empty Tenant list permits no hosts. `scratch_tenant_images` maps Tenant names to approved image references.
-
-Each Task uses a dedicated Execution Pod. The Helm value `execution.pods.allowSharedTaskPods` and the deployment setting `scratch_shared_pods_allowed` default to false. Enabling the operator setting records permission to offer shared Pods. The Space settings API refuses shared Pods until Task isolation has been verified. Docker-mode Spaces always require dedicated Pods. Tasks sharing a Pod would share its memory limit and an out-of-memory event could stop more than one Task.
-
-## HTTP API
-
-`POST /api/threads` accepts an optional `scratch_space_id`; omission selects the Thread Node's default space. `GET` and `POST /api/scratch-spaces` list and create spaces. Creation accepts a Node, name, and optional settings; when settings are omitted the defaults are narrowed to the Tenant allowlist. `GET /api/scratch-spaces/{id}/threads` returns the readable Cards of a named space, newest first, 50 per page with `next_cursor`; `total` counts every readable Card across pages, and a Node's default space answers `node_default: true` with an empty list. `GET` and `DELETE /api/scratch-spaces/{id}` read and delete one. Settings are updated with `PUT /api/scratch-spaces/{id}/settings` using the last observed revision; stale updates return HTTP 409. Members are added with `POST /api/scratch-spaces/{id}/members` and removed with `POST /api/scratch-spaces/{id}/members/remove`; both accept a subject. `POST /api/scratch-spaces/{id}/clear` with an empty object lists affected running Tasks. Repeat it with `confirmed_tasks` set to the returned `running_tasks` to clear the space. A change to the Task list returns HTTP 409. `POST /api/threads/{id}/scratch/clear` requests a wipe of the Thread directory. `GET /api/scratch-spaces/limits?node=...` returns effective ceilings and the Tenant allowlist for the Node. Its `ceilings.all_hosts_allowed` field reports whether the Tenant can save the all-hosts setting. Each operation requires Tenant authority and applies the space's membership and Node checks.
-
-When submitted settings violate these rules, the API returns HTTP 400 with `code: scratch_settings_invalid`, a readable `error`, and `details`. The details include `all_hosts_allowed` and a list of `violations` with a `kind` for each. Choosing `{"kind":"all"}` requires both the Deployment switch and a Tenant policy that permits all hosts. A numeric violation lists the field, the submitted value, its current bounds and whether a Deployment Administrator can raise the ceiling to admit it.
+[Connections](connections-and-plugins.md) control external access. A
+checkpoint never publishes private Plugin data. Persisting that data
+requires a separate opt-in and a version check.

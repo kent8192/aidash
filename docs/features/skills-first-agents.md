@@ -1,17 +1,22 @@
-# Skills-first agent creation
+# Agents and Skills
 
-Register reusable Skills, then select their exact versions when creating an agent.
-The agent's additional instructions are optional when at least one Skill is selected.
-Existing agents with custom instructions and no Skills remain valid. Generation
-policy templates also accept Skills without additional instructions.
+A Skill supplies instructions and bundled files. An Agent version can pin
+a Skill directly or through a [Plugin](connections-and-plugins.md). Adding
+a Skill grants no extra access. Additional instructions are optional when
+at least one Skill is selected. An Agent can also use instructions alone.
+
+Register Skills and Agents within the [Workspace](workspaces.md) using
+`POST /api/workspaces/{ws}/skills` and `POST /api/workspaces/{ws}/agents`.
+A participant can define a specialist [for one Task](shared-tasks.md#help-and-retirement).
+A person must save it before future Tasks can use it.
 
 ## Importing existing Skills
 
-In Registry, choose `skill` in the registration form. Enter a public GitHub
+For an imported Skill, select a public GitHub
 repository, root tree (`/tree/<ref>`) or Skill directory (`/tree/<ref>/<path>`),
 `SKILL.md` blob or raw URL, or upload a local `SKILL.md`. A
 `skills.sh/<owner>/<repo>/<skill>` page URL loads
-the registry's complete snapshot; a `skills.sh/<owner>/<repo>` URL lists
+the registry's complete snapshot. A `skills.sh/<owner>/<repo>` URL lists
 Skills from its GitHub repository. Repository URLs list discovered Skills for
 selection.
 The GitHub importer pins the source to a commit and copies files from the
@@ -20,45 +25,33 @@ stored as base64 and oversized packages are rejected. Root-level Skills load
 `SKILL.md` and common `references/`, `scripts/`, `assets/`, and `templates/`
 directories. The importer
 validates YAML `name` and `description` fields, preserves the complete Markdown
-(including license metadata), and lets the Deployment Administrator review all imported text
+(including license metadata), and lets you review the imported text
 before saving. Private repositories, arbitrary hosts, packs, and archive URLs
 are not supported by this importer.
 The UI links to the Anthropic and OpenAI Skills repositories. Register a new
 version when adopting an upstream update.
 
-## Preinstalled Office Skills
+## Office Skills
 
-New Tenant Registries receive **PowerPoint (Anthropic, Apache-2.0)**,
-**Word (Anthropic, Apache-2.0)**, and **Excel (Anthropic, Apache-2.0)**.
-Existing Tenants keep their Registries: the preinstallation runs when a
-Tenant is created, so an upgrade does not add these definitions, and a
-Tenant that wants them registers the same versions through the normal
-Registry import.
-Approve the formats you need in Catalog and bind
-`anthropic-office.pptx@1.0.0`, `anthropic-office.docx@1.0.0`, or
-`anthropic-office.xlsx@1.0.0` to the Agent. Give the Agent
-an approved command capability in its Scratch Space and an approved way to
-deliver the resulting file. Binding a Skill does not grant either permission.
-To remove a format from an Agent, register a new Agent version without that
-Skill Binding. To disable it for a Node, withdraw its Catalog Approval. The
-Registry retains version history and startup leaves approval decisions intact.
-With deferred exposure, each Office Skill stays unloaded until the Agent loads
-the format it needs on demand.
+The Anthropic Office Skills cover PowerPoint, Word, and Excel. Bind the
+format you need with `anthropic-office.pptx@1.0.0`,
+`anthropic-office.docx@1.0.0`, or `anthropic-office.xlsx@1.0.0`. The Agent
+also needs access to commands in its [Scratch Space](scratch-spaces.md).
+It can publish the resulting file as an Artifact. To remove a Skill,
+register a new Agent version without it.
 
 The standard execution image supplies the matching Skill revision, scripts,
-schemas, Office libraries, and LibreOffice. Existing Scratch Spaces that
-still use an older system image must switch to an updated image or use a new
-Scratch Space. The licensed sources and attribution are listed in
+schemas, Office libraries, and LibreOffice. See the source and license details in
 [Third-party notices](../../THIRD_PARTY_NOTICES.md#anthropic-office-skills).
 
 ## Loading Skills during a Run
 
-At runtime, an Agent under the legacy Exposure policy sees the Skill instructions
+With `legacy@1` exposure, an Agent sees the Skill instructions
 and the paths of its bundled files. It can read those files on demand with
 `skill_read`, bound to its exact registered Skill version. Reads preserve UTF-8
 character boundaries, and an unknown file path is returned as a recoverable tool
 error. Bundled scripts remain text and are not run. Configure the tools a Skill
-needs separately; do not infer tool permissions from `allowed-tools`.
+needs separately. The `allowed-tools` field grants no permissions.
 
 An Agent registered with `"exposure": {"version": "deferred@1"}` loads Skills
 on demand instead. Each bound Skill appears as a Discoverable capability with a
@@ -73,59 +66,39 @@ a page that would not fit the remaining request budget is cut short, and its
 never runs its scripts or grants permissions. See
 [deferred capability exposure](../operations/registry-capabilities.md#deferred-capability-exposure).
 
-Thread and Skill text reads count Unicode scalar values in `offset`,
+Skill text reads count Unicode scalar values in `offset`,
 `max_chars`, `next_offset`, and `total_chars` wherever those fields are present.
-Japanese characters and emoji each count as one scalar value; a combining mark
-counts separately. Pinned Skill reads and `skill_asset_read` accept `max_chars`.
+Combining marks and the base characters they modify count separately.
+Pinned Skill reads and `skill_asset_read` accept `max_chars`.
 Encoded-byte resource limits still cap the returned text independently of that
 character quota.
 
-Format reference: <https://agentskills.io/specification>.
-Sources: <https://github.com/anthropics/skills>, <https://github.com/openai/skills>.
+See the [Skill format](https://agentskills.io/specification) and examples from
+[Anthropic](https://github.com/anthropics/skills) and [OpenAI](https://github.com/openai/skills).
 
-## Personal reference documents
+## Reference documents
 
-These are an Agent's private knowledge. A small set is sent with every request; a
-larger one is sent as a table of contents that the Agent opens on demand (see
-"Table of contents" below). A project's documents belong in a Reference set
-instead, which a Run reads on demand: see [Reference sets](../operations/core-capabilities.md#reference-sets).
+Keep documents in the Workspace where the Agent runs. Use
+`POST /api/workspaces/{ws}/uploads` to start a resumable upload and
+`PATCH /api/workspaces/{ws}/uploads/{id}` to continue it with tus 1.0.
+Workspace input and reference files use `/api/workspaces/{ws}/files`.
 
-The agent form accepts PDF, Excel `.xlsx`, `.txt`/`.md`/`.csv`, and PNG, JPEG, GIF or WebP images. It uploads
-each original through resumable uploads (tus 1.0, ADR 0168) and sends its
-`upload_id`; nothing is extracted in the browser (#1168 decision 16). Saving the
-agent records each original and answers at once; a server worker then extracts PDF
-and Excel originals on the Runner, page by page with 30 s per page (decision 6),
-and reads text files as they are, while images are kept whole when the agent is
-saved. `GET /api/agents/personal/{id}/{version}/documents` shows the person who
-registered the agent where each document stands (`extracting`, `ready`, `failed`
-or `cancelled`, with its reason), and the form and the agent's details show it
-as it changes. No Run of the version starts while a document is still
-`extracting`: claiming its Task is refused with `REFERENCE_DOCUMENTS_EXTRACTING`
-and can be tried again. A document the Runner cannot open fails with its reason
-and does not hold the agent up. One that waits on the Runner shows why and when
-it is tried next: 60 s after the first wait, doubling to at most an hour, and
-never given up. The person who registered the agent may try it now
-(`POST /api/agents/personal/{id}/{version}/documents/{document}/retry`) or cancel
-it (`.../cancel`); a cancelled document keeps the version from running, refused
-with `REFERENCE_DOCUMENTS_CANCELLED`, until it is retried. PDF text separates pages with a form feed and the document records its
-pages, pages without text, skipped pages and top-level bookmarks; Excel values
-retain sheet names and cell addresses. It does not perform OCR, recalculate
-formulas or preserve formatting. The original is kept privately by its digest, so
-an Agent can read a PDF page as an image with `file_read` `representation=page_image`
-in scope `reference_documents`. Old `.xls` files must first be converted to `.xlsx`.
+Reference material can reach a model provider and appear in published
+results. Use only material appropriate for everyone who can run the Agent.
+A Skill cannot make documents from a Personal Workspace available in a
+Shared Workspace. Reference documents are separate from
+[Workspace Memory](workspaces.md#memory-and-dreaming).
 
-The Run keeps each image or audio clip with the read result or Run message that
-introduced it. Later inference requests include it while the Run can still read
-the source and the item fits the model's limits. When older media no longer fit,
-the request substitutes a note. Read the page or attachment again to see it.
-Compaction folds the media with the rest of its turn. [ADR 0208](../adr/0208-images-the-model-was-shown-stay-in-the-runs-history.md)
+PDF text uses a form feed between pages. For a scan without a text layer,
+an Agent can request a page image with `file_read` and
+`representation: "page_image"`. Excel extraction keeps sheet names and cell
+addresses. It does not recalculate formulas or preserve formatting.
+Convert `.xls` files to `.xlsx` first.
 
-There is no limit on the number of documents, their size, their pages, their
-extracted text or their image bytes (#1168). The Tenant's storage bounds what a
-set holds. No content is silently truncated. A PDF without a text layer, such as
-a scan, registers with no text; `.txt`, `.md`, `.csv` and `.xlsx` documents
-without text are rejected. PDF.js and ExcelJS are loaded only when their
-respective file types are selected.
+A Run keeps each image or audio clip with the result or Message that
+introduced it. New requests include the media while access remains valid
+and the model's input limits permit it. When older media no longer fit,
+a note replaces them. Read the page or attachment again to see it.
 
 ### Table of contents
 
@@ -147,35 +120,4 @@ query).
 
 An Agent opens a document with `file_read` (`scope: "reference_documents"`, the
 `file_id`, and `offset`/`max_bytes`, continuing from `next_offset`) and searches the
-documents with `file_search` (`scope: "reference_documents"`). Only Runs of the
-Agent version the documents were registered with can read them, OnDemand Sources
-included. The stored extracted text lives apart from the document records
-(`agent_knowledge_texts`), so a request that carries only the table of contents
-never reads it.
-
-`POST /api/agents/personal` requires a Tenant Subject with `registry.create` and accepts an `entry`, `documents`,
-and a required `Idempotency-Key` UUID. Registration, private document storage, and
-the registration event share a database transaction. Retries preserve the assigned
-agent ID; changing documents with the same key is rejected. A document sent with
-its text is validated as it is; one sent as an upload is extracted first, and only
-the server records where its original is stored.
-
-Document records live in `agent_knowledge` and their extracted texts in
-`agent_knowledge_texts`, bound to the exact agent ID/version. Registry
-entries contain only their SHA-256 digest. Registry reads, discovery, package
-metadata, and registration events do not include document names or contents.
-At inference time, the original agent loads extracted reference text and image names, or their table of contents, as reference data in the
-user context, separate from Skill and additional instructions. Image bytes are not loaded into every Run. Image references require an approved image-capable embedding pinned by the Agent version; registration embeds every image before atomically saving the documents and its private vector collection. Each Run queries that collection with the pinned definition, separately from Thread retrieval. If the definition is missing, its Catalog Approval is withdrawn, or its provider no longer has the model, register a new Agent version; temporary provider outages retry. Execution sends this
-data to the configured model provider and may produce derived content in artifacts.
-Anyone authorized to run the agent can therefore cause it to use its attached data.
-
-For a generated Agent, the reference embedding must be the exact embedding
-version approved by every ancestor's Generation Policy. A mismatch is rejected
-explicitly and does not widen the policy's provider or usage limits.
-
-Private documents remain on their owning node; they are not transferred through
-package installation, cloning, or federation. Copies containing images fail explicitly; unavailable private documents likewise fail rather than executing without the references.
-Generation templates cannot contain a personal agent's document digest. To use
-personal documents, run the registered agent on its owning node. The first version
-has no separate document update/delete endpoint; use a new agent version to change
-its reference set.
+documents with `file_search` (`scope: "reference_documents"`).

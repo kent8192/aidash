@@ -3,30 +3,6 @@
   "description": "ADR 0234 site-scoped task-isolation approved roots and provisional baseline allowlist (PR 4-8 shrink and finalize this table).",
   "entries": [
     {
-      "path": "crates/aidash-application/src/authorization/peer/admission.rs",
-      "site": "finish",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Ends the lease: the scope it takes closes the transaction (ADR 0234)."
-    },
-    {
-      "path": "crates/aidash-application/src/authorization/peer/admission.rs",
-      "site": "message",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Ends the lease: the scope it takes closes the transaction (ADR 0234)."
-    },
-    {
-      "path": "crates/aidash-application/src/authorization/peer/admission.rs",
-      "site": "worker_lease",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Ends the lease, or hands it to a caller that holds the token for it again at once (ADR 0234)."
-    },
-    {
       "path": "crates/aidash-application/src/authorization/source/grants.rs",
       "site": "description_pass",
       "kind": "tx-owner",
@@ -81,14 +57,6 @@
       "count": 1,
       "stage": "permanent",
       "reason": "The one spawn of every registered task; its DrainSupervisor aborts and joins it (ADR 0234)."
-    },
-    {
-      "path": "crates/aidash-application/src/transactions/authority/control.rs",
-      "site": "submit",
-      "kind": "mux",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Remote-Deployment HTTP preflight fan-out under SubmissionScope; each route lookup runs its DB tx on its own task (Federation::route_delivery), and abort must synchronously drop SubmissionScope (ADR 0234)."
     },
     {
       "path": "crates/aidash-harness/src/activation.rs",
@@ -451,14 +419,6 @@
       "reason": "Top-level OS SIGINT/SIGTERM shutdown handler in stateless broker; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
-      "path": "enterprise/crates/aidash-broker/src/tenant_secret.rs",
-      "site": "impl TenantSecretBroker::sealed",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Stateless broker secret refresh task with no database pool (ADR 0234)."
-    },
-    {
       "path": "server/src/apps/drives/index.rs",
       "site": "run_plan",
       "kind": "raw-spawn",
@@ -555,22 +515,6 @@
       "reason": "Top-level HTTP probe listener task owned by ProbeServer; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
-      "path": "server/src/apps/federation/transactions/models/coordinator_records.rs",
-      "site": "recovery_lease",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Owns the recovery lease beside the peer calls of the recovery it serializes (ADR 0227, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/models/tenant_administration.rs",
-      "site": "impl TenantAdministrator::record_denial",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Writes an audit row that must survive the rollback of the transaction it reports on; `begin_audit` is the named owner (ADR 0220, ADR 0234)."
-    },
-    {
       "path": "server/src/apps/identity/repositories/execution/entry.rs",
       "site": "impl WorkerEntryRepository for Entries::local_lease",
       "kind": "tx-owner",
@@ -585,30 +529,6 @@
       "count": 1,
       "stage": "permanent",
       "reason": "The lease leaves through a port whose caller, `acquire`, holds the token for it at once (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/repositories/peer_admission.rs",
-      "site": "impl PeerAdmissionRepository for Repository::mapped",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "The scope leaves through a port whose caller, `receiver_lease`, holds the token for it at once (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/repositories/remote_grants/persistence.rs",
-      "site": "impl GrantRepository for Repository::begin_grant",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "The scope leaves through a port whose caller, `description_pass`, holds the token for it at once (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/repositories/remote_grants/search.rs",
-      "site": "impl SemanticSearchRepository for Repository::description",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "The scope it returns keeps the loan of the token beside the lease (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/access.rs",
@@ -675,14 +595,6 @@
       "reason": "Ends the entry it takes the lease from, or keeps it as the lease that serves its calls (ADR 0010, ADR 0234)."
     },
     {
-      "path": "server/src/apps/identity/services/execution/conductor.rs",
-      "site": "impl WorkerAuthority::complete_receiving_card",
-      "kind": "tx-owner",
-      "count": 2,
-      "stage": "permanent",
-      "reason": "Takes the frozen-Card replay lease for this delivery; ToolBatchLease owns it until staged.finish (ADR 0010, ADR 0234)."
-    },
-    {
       "path": "server/src/apps/identity/services/execution/lease.rs",
       "site": "impl WorkerAuthority::retake",
       "kind": "tx-owner",
@@ -709,22 +621,6 @@
     {
       "path": "server/src/apps/identity/services/execution/testing.rs",
       "site": "binding_waits_for_the_card",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "conductor_requests",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "conductor_wait_around",
       "kind": "tx-owner",
       "count": 1,
       "stage": "permanent",
@@ -875,108 +771,12 @@
       "reason": "Works in one Cell while the task holds a transaction in another via `begin_in_cell` (ADR 0227, ADR 0234)."
     },
     {
-      "path": "server/src/apps/identity/services/node_purge/copy.rs",
-      "site": "check",
-      "kind": "tx-owner",
-      "count": 4,
-      "stage": "permanent",
-      "reason": "Works in one Cell while the task holds a transaction in another; `begin_in_cell` is the named owner (ADR 0227, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/node_purge/copy/shared.rs",
-      "site": "refresh_in",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Works in one Cell while the task holds a transaction in another; `begin_in_cell` is the named owner (ADR 0227, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/node_purge/copy/shared.rs",
-      "site": "refresh_under_claim",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Opens the destination Cell while a move holds the Directory claim; `serializable_in_cell` is the named owner (ADR 0227, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/node_purge/copy/shared.rs",
-      "site": "subscribe",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Works in one Cell while the task holds a transaction in another; `begin_in_cell` is the named owner (ADR 0227, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/peer.rs",
-      "site": "mapped_access",
-      "kind": "tx-owner",
-      "count": 2,
-      "stage": "permanent",
-      "reason": "Returns the live Access that ToolBatchLease owns for a Run of another Home; other callers use with_mapped_access (ADR 0010, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/peer/admission.rs",
-      "site": "card_replay_lease",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Inside `Open::lending`, which holds the token for the lease again (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/peer/admission.rs",
-      "site": "leaf_lease",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Inside `Open::lending`, which holds the token for the lease again (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/peer/admission.rs",
-      "site": "worker_lease",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Inside `Open::lending`, which holds the token for the lease again (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/peer/discovery.rs",
-      "site": "peer_responses",
-      "kind": "mux",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Remote peer HTTP fan-out bounded to 25 Nodes; each route lookup runs its DB tx on its own task (Federation::route) (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/remote.rs",
-      "site": "description_lease",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Inside `Open::lending`, which holds the token for the lease again (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/remote.rs",
-      "site": "description_lease_mode",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Inside `Open::lending`, which holds the token for the lease again (ADR 0234)."
-    },
-    {
       "path": "server/src/apps/marketplace/services/management.rs",
       "site": "record_denial",
       "kind": "tx-owner",
       "count": 1,
       "stage": "permanent",
       "reason": "Writes an audit row that must survive the rollback of the transaction it reports on; `begin_audit` is the named owner (ADR 0220, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/registry/services/reference_documents.rs",
-      "site": "validate_claim_tenant",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Detached after the claim is settled or released: database work only, on its own task, which holds no transaction and ends with the claim (ADR 0233)."
     },
     {
       "path": "server/src/apps/uploads/maintenance.rs",
@@ -1499,22 +1299,6 @@
       "reason": "Periodic App Pod activity lease renewal aborted by `InFlightPodLease::drop`; calls `authority.app_touch`, which opens its own `run_root` (ADR 0234, #1658)."
     },
     {
-      "path": "crates/aidash-runtime/src/app_pods.rs",
-      "site": "output",
-      "kind": "mux",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Pure OS child-process stdin/stdout pipe pump; no DB transaction, provider call, or Runner call (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/tenant_apps/pod_runtime.rs",
-      "site": "run",
-      "kind": "mux",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Idle wait between two App Pod sweeps racing the stop watch and a wake-up; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
       "path": "enterprise/server/src/billing/store.rs",
       "site": "latest_storage_bytes",
       "kind": "tx-owner",
@@ -1539,28 +1323,12 @@
       "reason": "Reads billing subscription state via `scoped_beside` for ports whose caller may hold a transaction (ADR 0220, ADR 0234)."
     },
     {
-      "path": "enterprise/server/src/billing/store.rs",
-      "site": "tenant_facts",
-      "kind": "tx-owner",
-      "count": 2,
-      "stage": "permanent",
-      "reason": "Reads billing tenant facts and dashboard mappings via `scoped_beside` for ports whose caller may hold a transaction (ADR 0220, ADR 0234)."
-    },
-    {
       "path": "server/src/apps/execution/repositories/operations/pods.rs",
       "site": "run_storage_write_hold",
       "kind": "tx-owner",
       "count": 1,
       "stage": "permanent",
       "reason": "Checks storage write holds via `scoped_beside` for a tool whose own transaction is open (ADR 0220, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/repositories/peer_admission.rs",
-      "site": "impl PeerAdmissionScope for Owned::save_tool_request",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Saves the remote tool request via `scoped_beside` while the admission scope holds its authority transaction (ADR 0220, ADR 0234)."
     },
     {
       "path": "server/src/apps/knowledge/repositories/contention.rs",

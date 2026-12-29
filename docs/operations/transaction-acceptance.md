@@ -1,56 +1,62 @@
-# Kubernetes transaction acceptance
+# Verify Workspace transaction boundaries
 
-Run `bash scripts/test-cluster.sh kubernetes transactions` for the disposable
-transaction inventory. Optional partitions are `coordinator`, `participant` and
-`lifecycle`, passed as the third argument. The driver requires an explicit private
-kubeconfig, exact image and Reinhardt Query diagnostic inputs, creates its own
-namespace and deletes only that namespace. It never changes the current context.
+Use two Workspaces, two Runs on one Task, and a disposable external
+service that records dispatches. Record operation IDs and receipts
+without storing credentials. Run the [database checks](database.md)
+first. Never hold a database lock across a model call, external request,
+or human wait.
 
-The current profile supports Kubernetes with kind. Source/image identities,
-case inventories and actual outcomes go under `private/transaction-acceptance/`.
-A selected case or planned gate is not passing evidence. This profile does not
-establish production availability, cross-version compatibility, durable-data loss
-recovery, external effects, or all-six integrated release acceptance.
+## Work Claims
 
-When a case fails, the driver also keeps the last 400 lines of every Node's
-server log next to `cases.jsonl`, because a refusal's reason appears only there.
+1. Have both Runs announce independent research. Neither announcement
+   should block the other. Then race two acquisitions for the same Task,
+   resource kind, key, and input version. Expect one holder.
+2. Renew after publishing a distinct intermediate Artifact. Replay the
+   same progress. The replay and a heartbeat must leave expiry unchanged.
+3. Renew with fresh progress and restart the Worker. Check the original
+   five-minute lease intervals and the hard limit of 30 minutes from the
+   initial grant. The limit survives restart.
+4. Let the claim expire with cleanup stopped. A waiting peer takes priority
+   over the former holder. Reject any late renewal or result from that
+   holder. Check the holder, claim generation, expiry, and execution
+   generation in the result transaction.
+5. Continue from the last published input version and completed range.
+   Verify the new Run cannot mount the previous Run's Scratch.
 
-## Run of 2026-11-25 (#869, ADR 0151)
+## External Operations
 
-The first full run since cross-Deployment submissions resumed passed every
-partition on local kind (Kubernetes v1.34.0, image `aidash:cluster-869` built
-from `f18f33a334` plus the log-keeping change above):
+Race two notifications for one Duty event. Lose the reply after dispatch
+and restart the Worker. [Reconcile the operation](egress.md#reconcile-an-unknown-outcome).
+Require one dispatch, one receipt history, and one settlement. Repeat
+with conflicting arguments and check that both Runs find the same record.
+A distinct explicit request for identical arguments requires its own
+record and consent.
 
-| Partition                               | Cases | Node counts | Result    |
-| --------------------------------------- | ----- | ----------- | --------- |
-| `coordinator`                           | 42    | 2           | 42 passed |
-| `participant`                           | 30    | 2           | 30 passed |
-| `lifecycle` (scale, rolling, partition) | 30    | 2, 3, 16    | 30 passed |
+## Candidate replacement and judgment
 
-Earlier attempts on the same day found and fixed one defect: a random
-per-transaction seed made a resubmission after a crash at
-`coordinator.submit.before` conflict with the preflight bindings participants
-already held, so the seed is now derived from the manifest. One `coordinator`
-case once timed out waiting 180 s for a server rollout, and one `participant`
-case once received a 403 at submission; neither recurred on the full rerun.
-Docker running out of disk inside the VM had caused image loss before that.
+Submit the same answer and exact Artifact versions twice. Expect one
+pending judgment. Have the submitter race two replacements for the same
+candidate ID and Goal revision. Exactly one succeeds. The stale edit
+returns the current candidate. A peer's submission waits.
 
-The local real-server durable-cut fixture retains each HTTP listener in its
-parent across in-process handover, SIGKILL and restart. On Unix the launcher
-passes that socket through `AIDASH_LISTEN_FD`, an open listening TCP descriptor
-above 2 whose ownership transfers to the child. The native `server` / `serve`
-launcher checks that its bound address matches `AIDASH_LISTEN`, restores
-close-on-exec, and serves it through Reinhardt without rebinding. Invalid
-descriptors and address mismatches fail startup; without `AIDASH_LISTEN_FD`,
-the launcher binds `AIDASH_LISTEN` normally and reports bind errors with the
-address. Protocol fixtures that intentionally disconnect a peer retain their
-existing stop behavior. The concurrent handover regression competes for both
-reserved ports throughout three child launches and native rebuilds.
+Change the Goal with the Requester's consent. Verify that both pending
+and queued candidates for the previous revision become ineligible.
+A late verdict cannot complete the Task. The discarded attempt still
+counts toward the cap. At the cap, let an active judgment finish. If more
+judgment is necessary, release the Slot and ask the Requester.
 
-The [historical September transaction register](../history/transaction-acceptance.md)
-preserves exact images, revisions, commands, successes, failures and raw bundle
-links from earlier distributions. Those results validate their original inputs,
-not the current Kubernetes/GKE execution changes. No fresh full-matrix run is
-claimed by this documentation update. See [transactions](../transactions.md) for
-the recovery contract and the [release requirements](nonfunctional-release.md)
-for the remaining acceptance gates.
+In a separate Task, publish a later draft without replacing the
+submission. Acceptance must adopt the submitted versions exactly once.
+Confirm that only the independent Goal Judge can complete the Task.
+
+## Collections and Scripts
+
+Use a standalone Script to create a Record. Race two updates with the
+same `expected_version`. Replay the accepted request. Expect one new
+version and a conflict for the stale writer. Attempt the same access
+from the other Workspace and check that no data crosses the boundary.
+
+See [ADR 0283](../adr/0283-work-claims-have-bounded-ownership.md) and
+[ADR 0285](../adr/0285-publish-selected-results-and-judge-the-submitted-versions.md).
+Read the earlier test record with
+`git show 2f19e3c4eea:docs/operations/transaction-acceptance.md`.

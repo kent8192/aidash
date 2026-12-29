@@ -43,7 +43,6 @@ if [[ "$mode" == full ]]; then
   {
     RUSTC_WRAPPER='' cargo test --locked --features capability-runtime-tests --lib -- --list
     RUSTC_WRAPPER='' cargo test --locked --features capability-runtime-tests --test execution core_capabilities:: -- --list
-    RUSTC_WRAPPER='' cargo test --locked --features capability-runtime-tests --test identity scoped_remote_execution:: -- --list
     RUSTC_WRAPPER='' cargo test --locked --features capability-runtime-tests --test persistence migrations:: -- --list
   } > "$evidence/tests.list" 2>&1
   python3 scripts/core-capability-evidence.py inventory "$evidence"
@@ -108,7 +107,6 @@ for _ in range(600):
 else: raise SystemExit('runner admission did not become ready')
 PY
 if [[ "$mode" == --core-capabilities ]]; then
-  python3 scripts/test_app_pods_cluster.py "$state/private" 2>&1 | tee "$evidence/app-pods.log"
   RUST_TEST_THREADS=1 scripts/test-capability-runtime.sh --core-capabilities
   exit
 fi

@@ -59,6 +59,9 @@ nodes:
                       '--set', 'securityContext.privileged=true'], capture=True)
         run(kube + ['apply', '-f', '-'], cilium)
         run(kube + ['-n', 'kube-system', 'rollout', 'status', 'daemonset/cilium', '--timeout=240s'])
+        run(['helm', 'install', 'keda', 'keda', '--repo', 'https://kedacore.github.io/charts',
+             '--version', '2.18.2', '--kubeconfig', kubeconfig, '--namespace', 'keda',
+             '--create-namespace', '--wait', '--timeout', '5m'])
         cluster_node = args.name + '-control-plane'
         run(kube + ['label', 'node', cluster_node, 'aidash.run/local-test=' + args.name])
         ctr = run(['docker', 'exec', cluster_node, 'sh', '-c', 'command -v ctr'], capture=True).decode().strip()
@@ -90,7 +93,7 @@ nodes:
                 'metadata': {'name': name, 'namespace': namespace}, 'data': data}).encode())
         values = {'deployment': {'id': 'aidash://execution-chart-test'}, 'existingSecret': 'runtime',
                   'image': {'repository': 'aidash-chart-app', 'tag': args.name},
-                  'server': {'replicas': 1}, 'worker': {'replicas': 0}, 'frontend': {'replicas': 0},
+                  'server': {'replicas': 1}, 'frontend': {'replicas': 0},
                   'workloadCertificates': {'postgresService': 'unavailable.invalid', 'natsService': 'unavailable.invalid'},
                   'capabilities': {'storage': {'type': 's3', 'bucket': 'fixture-capabilities'}},
                   'environment': {'nodeSelector': {'aidash.run/local-test': args.name}},

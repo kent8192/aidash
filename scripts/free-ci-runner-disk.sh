@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Instrumented coverage builds and per-test PostgreSQL databases share the runner's
-# root disk. Federation shards ran out of space inside the PostgreSQL container
+# root disk. Test shards ran out of space inside the PostgreSQL container
 # ("could not extend file ...: No space left on device"), so remove preinstalled
 # toolchains that no Rust test job uses before building.
 set -euo pipefail

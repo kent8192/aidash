@@ -1,4 +1,4 @@
-# Explicit prompt-cache evidence: procurement-001, one node
+# Explicit prompt-cache evidence: procurement-001, one instance
 
 Live, proxy-recorded matched-task evidence for #142 explicit cache breakpoints.
 It compares Ordered requests without and with `cache_control` on one
@@ -38,7 +38,7 @@ The harness directory named above was part of the #189 branch (commit
 | Model registration | `cache_mode: explicit`, `projection_versions: [legacy, ordered]`                                                                                                                                                                                                                                                                          |
 | B1                 | Agent `projection_version: ordered`, `prompt_cache` default (`off`)                                                                                                                                                                                                                                                                       |
 | B2                 | Agent `projection_version: ordered`, `prompt_cache: explicit`                                                                                                                                                                                                                                                                             |
-| Schedule           | 3 repeats, interleaved B1, B2, B1, B2, B1, B2 on one node with one random cache key                                                                                                                                                                                                                                                       |
+| Schedule           | 3 repeats, interleaved B1, B2, B1, B2, B1, B2 on one instance with one random cache key                                                                                                                                                                                                                                                   |
 
 ### Model choice
 
@@ -89,7 +89,7 @@ Cache behavior:
   [INFERENCE] Placement on a different Vertex endpoint is the likely cause; the
   response reports only `Google`.
 - The first call of B2-r2 and B2-r3 read 1,537 tokens written by the previous B2
-  run on the same node and cache key.
+  run on the same instance and cache key.
 
 Cost:
 
@@ -121,7 +121,7 @@ probes and 0.032561 for the six runs.
   cost per call, cached share on calls 2..n and the matched six-call runs.
 - The binary was built from an uncommitted working tree. The commit and diff
   hash above identify it, but the diff itself is not part of this evidence.
-- Provider caches outlive a run. With one node and one cache key, call 1 of a
+- Provider caches outlive a run. With one instance and one cache key, call 1 of a
   later run can reuse an earlier run's cached prefix.
 - OpenRouter routing and provider cache placement are not controlled. Host
   load is not controlled either: the #172 route A run overlapped this run, so
