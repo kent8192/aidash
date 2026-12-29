@@ -1338,10 +1338,10 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	// `ILIKE` is not leakproof, so PostgreSQL keeps it out of an index condition
 	// for every role that row-level security binds. The administrator shows that
 	// the copy carries a usable index, and the scoped role runs the search.
-	let admin = PgPool::connect(&postgres::database_admin_url(&second.url, "cell_test"))
+	let database_admin = PgPool::connect(&postgres::database_admin_url(&second.url, "cell_test"))
 		.await
 		.unwrap();
-	let mut plans = admin.begin().await.unwrap();
+	let mut plans = database_admin.begin().await.unwrap();
 	sqlx::query("SET LOCAL enable_seqscan = off")
 		.execute(&mut *plans)
 		.await
@@ -1352,7 +1352,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.await
 		.unwrap();
 	plans.rollback().await.unwrap();
-	admin.close().await;
+	database_admin.close().await;
 	assert!(
 		plan.iter()
 			.any(|line| line.contains("memory_documents_full_text")),
