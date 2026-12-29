@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Notice } from "../components/patterns";
 import { Button } from "../components/ui/button";
 import { cn } from "../lib/utils";
-import { useI18n } from "../ui";
+import { useI18n, type CopyKey } from "../ui";
 import { imageMediaType, isPreviewImageType } from "./image.ts";
 import { exceedsFilePreviewLimit, FILE_PREVIEW_BYTE_LIMIT } from "./limits.ts";
 import {
@@ -13,19 +13,18 @@ import {
 } from "./markdown.ts";
 import { FilePreviewLimitState } from "./states.tsx";
 import { decodeUtf8 } from "./text.ts";
-import type { FilePreviewVersion, FileVersionResolver } from "./types.ts";
+import type { FilePreviewVersion, SiblingFileResolver } from "./types.ts";
 
 export interface MarkdownFilePreviewProps extends FilePreviewVersion {
-  resolveRelativePath?: FileVersionResolver;
+  resolveRelativePath?: SiblingFileResolver;
   className?: string;
   onDownload?: (version: FilePreviewVersion) => void;
 }
 
 /**
- * Markdown File preview. The renderer never emits raw HTML: the parser drops
- * HTML tags, external links are plain text unless they are http/https, and
- * images are resolved as sibling File versions of the same revision through
- * the caller's resolver.
+ * Markdown without raw HTML: the parser drops HTML tags, external links are
+ * plain text unless they are http/https, and images are sibling files of the
+ * same Artifact version, found through the caller's resolver.
  */
 export function MarkdownFilePreview({
   bytes,
@@ -37,10 +36,6 @@ export function MarkdownFilePreview({
 }: MarkdownFilePreviewProps) {
   const { t } = useI18n();
   const decoded = useMemo(() => decodeUtf8(bytes), [bytes]);
-  const blocks = useMemo(
-    () => (decoded.ok ? parseMarkdown(decoded.text) : []),
-    [decoded],
-  );
 
   if (exceedsFilePreviewLimit(bytes)) {
     return (
@@ -69,6 +64,26 @@ export function MarkdownFilePreview({
     );
   }
   return (
+    <MarkdownText
+      source={decoded.text}
+      resolveRelativePath={resolveRelativePath}
+      className={className}
+    />
+  );
+}
+
+/** Markdown a Run wrote, such as a message, an answer or a note. */
+export function MarkdownText({
+  source,
+  resolveRelativePath,
+  className,
+}: {
+  source: string;
+  resolveRelativePath?: SiblingFileResolver;
+  className?: string;
+}) {
+  const blocks = useMemo(() => parseMarkdown(source), [source]);
+  return (
     <div
       className={cn(
         "grid min-w-0 gap-3 text-sm leading-relaxed [overflow-wrap:anywhere]",
@@ -91,7 +106,7 @@ function MarkdownBlockView({
   resolveRelativePath,
 }: {
   block: MarkdownBlock;
-  resolveRelativePath?: FileVersionResolver;
+  resolveRelativePath?: SiblingFileResolver;
 }) {
   switch (block.kind) {
     case "heading": {
@@ -158,7 +173,7 @@ function InlineNodes({
   resolveRelativePath,
 }: {
   nodes: MarkdownInline[];
-  resolveRelativePath?: FileVersionResolver;
+  resolveRelativePath?: SiblingFileResolver;
 }) {
   return (
     <>
@@ -223,12 +238,12 @@ function MarkdownImage({
 }: {
   path: string;
   alt: string;
-  resolveRelativePath?: FileVersionResolver;
+  resolveRelativePath?: SiblingFileResolver;
 }) {
   const [state, setState] = useState<
     | { status: "pending" }
     | { status: "ready"; url: string }
-    | { status: "refused"; note: string }
+    | { status: "refused"; note: CopyKey }
   >({ status: "pending" });
 
   useEffect(() => {
@@ -295,7 +310,7 @@ function MarkdownImage({
   );
 }
 
-function ImageRefusal({ alt, note }: { alt: string; note: string }) {
+function ImageRefusal({ alt, note }: { alt: string; note: CopyKey }) {
   const { t } = useI18n();
   return (
     <span className="text-muted-foreground">

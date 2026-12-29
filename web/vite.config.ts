@@ -25,13 +25,7 @@ export function dashboardConfig(extension?: string): UserConfig {
       rollupOptions: {
         output: {
           manualChunks: {
-            tanstack: [
-              "@tanstack/react-router",
-              "@tanstack/react-query",
-              "@tanstack/react-table",
-              "@tanstack/react-form",
-              "@tanstack/react-virtual",
-            ],
+            tanstack: ["@tanstack/react-router", "@tanstack/react-query"],
           },
         },
       },

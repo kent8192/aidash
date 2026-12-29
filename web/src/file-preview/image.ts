@@ -19,7 +19,7 @@ const previewImageTypes = new Set([
 ]);
 
 /**
- * The Blob type for an image File version. A stored `text/plain` or
+ * The Blob type for an image. A stored `text/plain` or
  * `application/octet-stream` falls back to the file name, and SVG is always
  * labelled as SVG so it is decoded as an image, never as markup.
  */

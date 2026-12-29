@@ -1,0 +1,237 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  createContext,
+  Suspense,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { signInMethods } from "@slots/sign-in";
+import { queries } from "./api/queries";
+import { messageOf } from "./api/errors";
+import type { Session } from "./api/types";
+import { Alert, Loading } from "./components/patterns";
+import { Button } from "./components/ui/button";
+import { desktopAvailable } from "./desktop";
+import { usePreferences } from "./preferences";
+import { AuthCard } from "./shell/auth-card";
+import {
+  AUTHENTICATION_EXPIRED,
+  endRequests,
+  sessionFetch,
+  signIn,
+  signOut,
+} from "./transport";
+import { localized, useCopy } from "./ui";
+import { useActivityReports } from "./use-activity";
+
+const copy = localized(
+  {
+    title: "Sign in to Aidash",
+    intro:
+      "Your first sign-in creates a Personal Workspace that only you can open.",
+    signIn: "Sign in",
+    signingIn: "Opening sign-in…",
+    expired: "Your session ended. Sign in again to continue.",
+    unavailable: "Aidash could not be reached.",
+    otherLanguage: "日本語",
+  },
+  {
+    title: "Aidash にサインイン",
+    intro:
+      "初めてサインインすると、自分だけが開ける個人用ワークスペースが作られます。",
+    signIn: "サインイン",
+    signingIn: "サインインを開いています…",
+    expired: "セッションが終了しました。もう一度サインインしてください。",
+    unavailable: "Aidash に接続できませんでした。",
+    otherLanguage: "English",
+  },
+);
+
+type SessionValue = {
+  session: Session;
+  /** The `provider` of a build that adds sign-in methods, or `null`. */
+  provider: string | null;
+  logOut: (allDevices: boolean) => Promise<void>;
+};
+const SessionContext = createContext<SessionValue | null>(null);
+export function useSession(): SessionValue {
+  const value = useContext(SessionContext);
+  if (!value) throw new Error("useSession needs a SessionGate");
+  return value;
+}
+
+/** Only a build with its own sign-in methods has to ask which one applies. */
+function useSignInProvider(): string | null {
+  const configuration = useQuery({
+    queryKey: ["sign-in-configuration"],
+    enabled: Object.keys(signInMethods).length > 0,
+    queryFn: async () => {
+      const response = await sessionFetch("/auth/config", {
+        cache: "no-store",
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return (await response.json()) as { provider?: string };
+    },
+    staleTime: Infinity,
+  });
+  return configuration.data?.provider ?? null;
+}
+
+/** Shows its children to a signed-in person and the sign-in card to others. */
+export function SessionGate({ children }: { children: ReactNode }) {
+  const client = useQueryClient();
+  const text = useCopy(copy);
+  const session = useQuery(queries.session());
+  const provider = useSignInProvider();
+  const [ended, setEnded] = useState(false);
+  const leave = useCallback(() => {
+    endRequests();
+    client.setQueryData(queries.session().queryKey, null);
+    client.removeQueries({
+      predicate: ({ queryKey }) =>
+        !["session", "sign-in-configuration"].includes(String(queryKey[0])),
+    });
+  }, [client]);
+  useEffect(() => {
+    const expired = () => {
+      if (client.getQueryData(queries.session().queryKey)) setEnded(true);
+      leave();
+    };
+    window.addEventListener(AUTHENTICATION_EXPIRED, expired);
+    return () => window.removeEventListener(AUTHENTICATION_EXPIRED, expired);
+  }, [client, leave]);
+  // Another tab can sign somebody else in. Loading the page again leaves
+  // nothing of the previous person in memory.
+  const identity = session.data?.identity_id;
+  useActivityReports(identity !== undefined);
+  const signedIn = useRef(identity);
+  useEffect(() => {
+    if (identity && signedIn.current && signedIn.current !== identity)
+      window.location.replace("/");
+    if (identity) signedIn.current = identity;
+  }, [identity]);
+  const value = useMemo(
+    () =>
+      session.data
+        ? {
+            session: session.data,
+            provider,
+            logOut: async (allDevices: boolean) => {
+              await signOut(allDevices);
+              leave();
+            },
+          }
+        : null,
+    [session.data, provider, leave],
+  );
+  if (value) return <SessionContext value={value}>{children}</SessionContext>;
+  if (session.isPending)
+    return (
+      <AuthCard title="Aidash">
+        <Loading />
+      </AuthCard>
+    );
+  if (session.isError)
+    return (
+      <AuthCard title="Aidash">
+        <Alert retry={() => void session.refetch()}>
+          {text.unavailable} {messageOf(session.error)}
+        </Alert>
+      </AuthCard>
+    );
+  return (
+    <SignInCard
+      label={provider ? signInMethods[provider]?.label : undefined}
+      notice={ended ? text.expired : text.intro}
+      signedIn={() => {
+        setEnded(false);
+        return client.invalidateQueries(queries.session());
+      }}
+    />
+  );
+}
+
+function SignInCard({
+  label,
+  notice,
+  signedIn,
+}: {
+  label?: Record<"en-US" | "ja-JP", string>;
+  notice: string;
+  /** The desktop app stays on this page, so it reads its new session here. */
+  signedIn: () => Promise<void>;
+}) {
+  const { locale, setLocale } = usePreferences();
+  const text = useCopy(copy);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const start = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const { pathname, search } = window.location;
+      await signIn(pathname === "/sign-in" ? "/" : pathname + search);
+      if (desktopAvailable()) await signedIn();
+    } catch (reason) {
+      setError(messageOf(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <AuthCard
+      title={text.title}
+      action={
+        <Button
+          variant="ghost"
+          size="sm"
+          type="button"
+          onClick={() => setLocale(locale === "ja-JP" ? "en-US" : "ja-JP")}
+        >
+          {text.otherLanguage}
+        </Button>
+      }
+    >
+      <p className="text-muted-foreground">{notice}</p>
+      {error && <Alert>{error}</Alert>}
+      <Button
+        size="lg"
+        type="button"
+        disabled={busy}
+        onClick={() => void start()}
+      >
+        {busy ? text.signingIn : (label?.[locale] ?? text.signIn)}
+      </Button>
+    </AuthCard>
+  );
+}
+
+/** `/sign-in`: the page of a build whose provider signs in on this origin. */
+export function SignInPage() {
+  const { locale, setLocale } = usePreferences();
+  const provider = useSignInProvider();
+  const method = provider ? signInMethods[provider] : undefined;
+  if (!method)
+    return (
+      <SignInCard
+        notice={copy[locale].intro}
+        signedIn={async () => window.location.assign("/")}
+      />
+    );
+  return (
+    <Suspense
+      fallback={
+        <AuthCard title="Aidash">
+          <Loading />
+        </AuthCard>
+      }
+    >
+      <method.Page locale={locale} setLocale={setLocale} />
+    </Suspense>
+  );
+}

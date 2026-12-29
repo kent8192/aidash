@@ -50,7 +50,7 @@ export function detectCsvDelimiter(text: string): string {
 }
 
 /**
- * Parses a CSV File version into plain rows of stored text. Quoted fields
+ * Parses CSV into plain rows of stored text. Quoted fields
  * may contain the delimiter, doubled quotes and newlines. The parser stops
  * with a typed error as soon as a limit is exceeded; it never renders a
  * silently truncated sheet as if it were complete.

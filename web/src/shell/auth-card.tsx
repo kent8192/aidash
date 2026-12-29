@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import aidashIcon from "../assets/brand/aidash-app-icon.svg?no-inline";
 import { cn } from "../lib/utils";
 
-/** Centered card for sign-in, authority choice and desktop connection screens. */
+/** Centered card for sign-in, invitations and desktop connection screens. */
 export function AuthCard({
   title,
   titleId,

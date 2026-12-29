@@ -3,41 +3,35 @@ import { useEffect, useState } from "react";
 import { ImageFilePreview } from "./image-preview.tsx";
 import { exceedsFilePreviewLimit } from "./limits.ts";
 import { MarkdownFilePreview } from "./markdown-preview.tsx";
+import { PdfFilePreview } from "./pdf-preview.tsx";
 import { classifyFilePreview, videoMediaType } from "./preview-kind.ts";
 import { SpreadsheetFilePreview } from "./spreadsheet-preview.tsx";
 import {
+  FilePreviewHtmlState,
   FilePreviewLimitState,
-  FilePreviewPreviewDomainState,
   FilePreviewUnsupportedState,
 } from "./states.tsx";
-import type { FilePreviewVersion, FileVersionResolver } from "./types.ts";
+import type { FilePreviewVersion, SiblingFileResolver } from "./types.ts";
 
 export interface FilePreviewRendererProps extends FilePreviewVersion {
   /**
-   * Resolves Markdown images to sibling File versions of the same revision.
+   * Resolves Markdown images to sibling files of the same Artifact version.
    * Without it, Markdown images show their alt text with a note.
    */
-  resolveRelativePath?: FileVersionResolver;
-  /**
-   * Opens an HTML or PDF File version on the preview domain. The dashboard
-   * never renders those formats itself.
-   */
-  onOpenPreviewDomain?: (version: FilePreviewVersion) => void;
+  resolveRelativePath?: SiblingFileResolver;
   onDownload?: (version: FilePreviewVersion) => void;
   className?: string;
 }
 
 /**
- * The one dispatcher for dashboard File previews. Every branch either renders
- * a File preview or explains why this File version has none here; it never
- * falls back to showing bytes as text.
+ * The one dispatcher for file previews. Every branch either renders the file or
+ * explains why it is not shown here; none falls back to showing bytes as text.
  */
 export function FilePreviewRenderer({
   bytes,
   mediaType,
   fileName,
   resolveRelativePath,
-  onOpenPreviewDomain,
   onDownload,
   className,
 }: FilePreviewRendererProps) {
@@ -99,13 +93,20 @@ export function FilePreviewRenderer({
           onDownload={onDownload}
         />
       );
-    case "preview-domain":
+    case "pdf":
       return (
         <div className={cn("min-w-0", className)}>
-          <FilePreviewPreviewDomainState
-            version={version}
-            onOpenPreviewDomain={onOpenPreviewDomain}
-          />
+          {exceedsFilePreviewLimit(bytes) ? (
+            <FilePreviewLimitState version={version} onDownload={onDownload} />
+          ) : (
+            <PdfFilePreview bytes={bytes} />
+          )}
+        </div>
+      );
+    case "html":
+      return (
+        <div className={cn("min-w-0", className)}>
+          <FilePreviewHtmlState version={version} onDownload={onDownload} />
         </div>
       );
     case "unsupported":
@@ -143,7 +144,7 @@ function VideoFilePreview({
     };
   }, [bytes, fileName, mediaType]);
   if (!url) return null;
-  // File previews play the user's exact bytes, including any embedded caption tracks.
+  // A preview plays the exact bytes, including any embedded caption tracks.
   return (
     // eslint-disable-next-line jsx-a11y/media-has-caption
     <video

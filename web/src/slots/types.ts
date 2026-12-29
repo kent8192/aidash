@@ -24,7 +24,6 @@ export type SignInMethod = {
 export type AccountEntriesProps = {
   /** The `provider` that `/auth/config` reported. */
   provider: string;
-  /** The authority selected in this tab. */
-  context: string | null;
-  mappings: readonly { id: string; tenant: string }[];
+  /** The authorities of this sign-in; empty for a bearer credential. */
+  mappings: readonly { id: string }[];
 };

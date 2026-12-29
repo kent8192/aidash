@@ -14,7 +14,7 @@ export interface XlsxParseOptions {
 }
 
 /**
- * Reads an XLSX File version with ExcelJS and keeps only stored cell values.
+ * Reads an XLSX file with ExcelJS and keeps only stored cell values.
  * ExcelJS does not calculate formulas, so a formula cell shows its cached
  * result; a formula without one shows as empty. Charts, images, macros and
  * hyperlink targets are not part of the result at all.

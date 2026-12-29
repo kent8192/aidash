@@ -30,8 +30,6 @@ export default tseslint.config(
     },
     rules: {
       ...hooks.configs.recommended.rules,
-      // React Compiler is not enabled; TanStack Table/Virtual use mutable instances.
-      "react-hooks/incompatible-library": "off",
       ...jsxA11y.configs.recommended.rules,
     },
   },
@@ -39,11 +37,6 @@ export default tseslint.config(
     files: ["**/*.{js,mjs}"],
     extends: [js.configs.recommended],
     languageOptions: { globals: globals.node },
-  },
-  {
-    // The scripts that apps serve run in the browser (#1658).
-    files: ["apps/**/static/**/*.js"],
-    languageOptions: { globals: globals.browser },
   },
   {
     // The preview renderer supplies these two constants to its browser template.
