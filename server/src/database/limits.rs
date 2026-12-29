@@ -486,9 +486,10 @@ fn map_sqlx_error(error: sqlx::Error) -> reinhardt::core::exception::Error {
 		_ => None,
 	};
 	let kind = match &error {
-		sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => {
-			DatabaseErrorKind::Connection
-		}
+		sqlx::Error::Io(_)
+		| sqlx::Error::Tls(_)
+		| sqlx::Error::Protocol(_)
+		| sqlx::Error::PoolClosed => DatabaseErrorKind::Connection,
 		sqlx::Error::PoolTimedOut => DatabaseErrorKind::Timeout,
 		_ => code
 			.as_deref()
