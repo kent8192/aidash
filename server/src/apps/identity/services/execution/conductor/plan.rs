@@ -246,16 +246,19 @@ async fn read_with_teams(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Resu
 	Ok((state, teams))
 }
 
+/// The plan of `thread` with its teams, and the team placed directly on
+/// `thread`, read together.
 async fn read_cached_teams(
 	tx: &mut dyn TransactionExecutor,
 	thread: Uuid,
 	deployment: &str,
 	cache: &crate::cache::JournalCache,
-) -> Result<(State, Teams)> {
+) -> Result<(State, Teams, Option<Saved>)> {
 	let mut state = stored(tx, thread).await?;
-	let ids: Vec<_> = state.subnodes.values().copied().collect();
-	let teams = super::journal::load_batch(tx, &ids, deployment, cache)
-		.await?
+	let ids: Vec<_> = state.subnodes.values().copied().chain([thread]).collect();
+	let mut journals = super::journal::load_batch(tx, &ids, deployment, cache).await?;
+	let direct = journals.remove(&thread).flatten();
+	let teams = journals
 		.into_iter()
 		.map(|(id, team)| {
 			Ok((
@@ -265,7 +268,7 @@ async fn read_cached_teams(
 		})
 		.collect::<Result<Teams>>()?;
 	refresh(&mut state, &teams);
-	Ok((state, teams))
+	Ok((state, teams, direct))
 }
 
 async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<State> {
@@ -396,7 +399,7 @@ pub(crate) struct StoredPlan {
 /// Read the Task Plan on `thread` and its teams through the read's own journal
 /// cache. A Card without a plan has an empty one.
 pub(crate) async fn stored_with_teams(access: &mut Access, thread: Uuid) -> Result<StoredPlan> {
-	let (state, teams) = read_cached_teams(
+	let (state, teams, _) = read_cached_teams(
 		&mut **access.tx,
 		thread,
 		&access.node_id,
@@ -451,11 +454,15 @@ fn active_cards(state: &State) -> impl Iterator<Item = Uuid> + '_ {
 fn active_team_tasks(state: &State, teams: &Teams) -> BTreeSet<Uuid> {
 	let mut tasks = BTreeSet::new();
 	for card in active_cards(state) {
-		let team = &teams[&card];
-		tasks.extend(team.runtime.members.values().map(|member| member.task));
-		tasks.extend(team.runtime.node_tasks.keys().copied());
+		tasks.extend(team_tasks(&teams[&card]));
 	}
 	tasks
+}
+
+/// The Tasks of a team's seats, here and on other Nodes.
+fn team_tasks(team: &Saved) -> impl Iterator<Item = Uuid> + '_ {
+	let members = team.runtime.members.values().map(|member| member.task);
+	members.chain(team.runtime.node_tasks.keys().copied())
 }
 
 /// Whether a running entry's team still has Work Queue items to settle.
@@ -551,16 +558,28 @@ pub(crate) async fn activity_cached(
 	deployment: &str,
 	cache: &crate::cache::JournalCache,
 ) -> Result<Option<PlanActivity>> {
-	let (state, teams) = read_cached_teams(tx, thread, deployment, cache).await?;
-	activity_of(&state, &teams)
+	let (state, teams, direct) = read_cached_teams(&mut *tx, thread, deployment, cache).await?;
+	if state.plan.entries.is_empty() {
+		return Ok(direct.as_ref().and_then(root_team_activity));
+	}
+	plan_activity(&state, &teams).map(Some)
 }
 
-/// `None` without a Task Plan.
-fn activity_of(state: &State, teams: &Teams) -> Result<Option<PlanActivity>> {
-	if state.plan.entries.is_empty() {
-		return Ok(None);
-	}
-	plan_activity(state, teams).map(Some)
+/// The team placed directly on the Card, while it runs or stops. A Conductor
+/// waits for it as for the teams of a Task Plan (ADR 0195, #1439 decision 8).
+fn root_team_activity(team: &Saved) -> Option<PlanActivity> {
+	let runs = matches!(execution_of(team), Execution::Running | Execution::Stopping);
+	let wait_tasks: Vec<_> = team_tasks(team)
+		.collect::<BTreeSet<_>>()
+		.into_iter()
+		.collect();
+	(runs && !wait_tasks.is_empty()).then(|| PlanActivity {
+		now: chrono::Utc::now(),
+		wait_tasks,
+		not_started: Vec::new(),
+		tasks: Vec::new(),
+		settlement: None,
+	})
 }
 
 /// What the entries of the Task Plan are doing; nothing where it has none.
@@ -988,14 +1007,14 @@ pub(crate) async fn view_with_timeout(
 ) -> Result<TaskPlanSnapshot> {
 	let (snapshot, _) = run_with_read_timeout(timeout, "Task Plan read timed out", async {
 		maybe_force_timeout(&mut **access.tx, thread).await?;
-		let (state, teams) = read_cached_teams(
+		let (state, teams, direct) = read_cached_teams(
 			&mut **access.tx,
 			thread,
 			&access.node_id,
 			&access.journal_cache,
 		)
 		.await?;
-		Box::pin(view_state(access, thread, state, teams)).await
+		Box::pin(view_state(access, thread, state, teams, direct)).await
 	})
 	.await?;
 	Ok(snapshot)
@@ -1061,7 +1080,7 @@ pub(crate) async fn view_for_conductor_with_timeout(
 	let (snapshot, silent_node) =
 		run_with_read_timeout(timeout, "Task Plan read timed out", async {
 			maybe_force_timeout(&mut **access.tx, thread).await?;
-			let (state, teams) = read_cached_teams(
+			let (state, teams, direct) = read_cached_teams(
 				&mut **access.tx,
 				thread,
 				&access.node_id,
@@ -1069,7 +1088,7 @@ pub(crate) async fn view_for_conductor_with_timeout(
 			)
 			.await?;
 			admit_subnode_threads(access, thread, &state).await?;
-			Box::pin(view_state(access, thread, state, teams)).await
+			Box::pin(view_state(access, thread, state, teams, direct)).await
 		})
 		.await?;
 	if let Some(node) = silent_node {
@@ -1094,6 +1113,7 @@ async fn view_state(
 	thread: Uuid,
 	mut state: State,
 	teams: Teams,
+	direct: Option<Saved>,
 ) -> Result<(TaskPlanSnapshot, Option<String>)> {
 	let now = chrono::Utc::now();
 	let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
@@ -1326,7 +1346,15 @@ async fn view_state(
 		projection.fields.insert("open_disputes".into(), json!([]));
 	}
 	projection.set_activity(activity);
-	let mut settlement = Box::pin(settlement(access, thread, &state, &teams, owner)).await?;
+	let mut settlement = Box::pin(settlement(
+		access,
+		thread,
+		&state,
+		&teams,
+		direct.as_ref(),
+		owner,
+	))
+	.await?;
 	// A plan only warns that it is partial (ADR 0133). The Conductor's read names
 	// the Node in its error instead of returning a partial plan.
 	if let Some(node) = std::mem::take(&mut settlement.rollup.silent_nodes)
@@ -1349,6 +1377,7 @@ async fn settlement(
 	thread: Uuid,
 	state: &State,
 	teams: &Teams,
+	direct: Option<&Saved>,
 	owner: bool,
 ) -> Result<PlanSettlement> {
 	use crate::apps::workspaces::repositories::{
@@ -1360,8 +1389,7 @@ async fn settlement(
 	if let Some(root) = conducted::latest_root(access, thread).await?
 		&& silence.task(access, &root).await?
 	{
-		let direct = super::saved(access, thread).await?;
-		let team = direct.as_ref().and_then(|team| team.subnode).map(|id| id.0);
+		let team = direct.and_then(|team| team.subnode).map(|id| id.0);
 		let work = CardWork::read(access, thread, &root, team).await?;
 		let waits = Waits::read(access, &root, &work).await?;
 		let card = reports::CardScope {
@@ -1375,7 +1403,7 @@ async fn settlement(
 			teams: teams
 				.iter()
 				.map(|(id, team)| (*id, team))
-				.chain(direct.as_ref().map(|team| (thread, team)))
+				.chain(direct.map(|team| (thread, team)))
 				.collect(),
 		};
 		collected = reports::collect(access, std::slice::from_ref(&card), reports::Detail::Counts)
@@ -1433,7 +1461,7 @@ pub(crate) async fn wake_for_conductor(
 		WHOLE_READ_TIMEOUT,
 		"Task Plan settlement read timed out",
 		async {
-			let (state, teams) = read_cached_teams(
+			let (state, teams, direct) = read_cached_teams(
 				&mut **access.tx,
 				thread,
 				&access.node_id,
@@ -1443,7 +1471,15 @@ pub(crate) async fn wake_for_conductor(
 			let mut activity = plan_activity(&state, &teams)?;
 			admit_subnode_threads(access, thread, &state).await?;
 			let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
-			let settled = Box::pin(settlement(access, thread, &state, &teams, owner)).await?;
+			let settled = Box::pin(settlement(
+				access,
+				thread,
+				&state,
+				&teams,
+				direct.as_ref(),
+				owner,
+			))
+			.await?;
 			if state.plan.entries.is_empty()
 				&& settled.rollup.total <= 1
 				&& settled.rollup.silent_nodes.is_empty()
@@ -3709,7 +3745,7 @@ pub(super) async fn observe(
 		))?;
 	access.require_thread(duty.thread_id, "thread.read").await?;
 	if input.observation_only {
-		let (_, teams) = read_cached_teams(
+		let (_, teams, _) = read_cached_teams(
 			&mut **access.tx,
 			run.thread_id,
 			&access.node_id,
@@ -3742,7 +3778,7 @@ pub(super) async fn observe(
 	}
 	let id = Uuid::new_v5(&run.id, format!("task-plan-observe:{key}").as_bytes());
 	register_observation(access, id, run, input, None).await?;
-	let (state, teams) = read_cached_teams(
+	let (state, teams, _) = read_cached_teams(
 		&mut **access.tx,
 		run.thread_id,
 		&access.node_id,

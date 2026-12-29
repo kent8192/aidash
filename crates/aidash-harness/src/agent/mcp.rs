@@ -713,10 +713,11 @@ impl Executor<'_> {
 		let now = chrono::Utc::now();
 		match request.method.as_str() {
 			"sampling/createMessage" => {
+				let working_model = call.agent.required_model()?;
 				let model_entry = self
 					.environment
 					.catalog()
-					.get_for_run(run, &call.agent.model.id, &call.agent.model.version)
+					.get_for_run(run, &working_model.id, &working_model.version)
 					.await?;
 				let model = super::run_model_config(run, model_entry.config)?;
 				let sample = SamplingRequest::parse(
@@ -938,6 +939,7 @@ impl Executor<'_> {
 					.await?;
 				return Err(Error::Invalid("MCP_SAMPLING_FAILED".into()));
 			}
+			let working_model = call.agent.required_model()?;
 			let dispatched = store
 				.record_usage_dispatch(
 					run,
@@ -946,8 +948,8 @@ impl Executor<'_> {
 						attempt: attempt.0,
 						lease: token,
 						response_epoch: run.state.tool()?.response_epoch,
-						model_id: call.agent.model.id.clone(),
-						model_version: call.agent.model.version.clone(),
+						model_id: working_model.id.clone(),
+						model_version: working_model.version.clone(),
 						projection_version: request.context.projection_version().number(),
 						harness_contract: call.agent.harness_contract.number(),
 						upstream_model: model.model_id.clone(),

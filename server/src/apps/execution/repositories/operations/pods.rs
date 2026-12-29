@@ -68,12 +68,9 @@ fn policy(store: &Store) -> NativeResult<ScratchOperatorPolicy> {
 		})
 }
 
-/// A prepared command has a placement but may still need its first ensure.
-pub(crate) async fn has_prepared_command(
-	executor: impl crate::database::native::Executor,
-	task: Uuid,
-) -> NativeResult<bool> {
-	let sql = Query::select()
+/// The commands of `task` that were never sent to its Pod.
+fn prepared_commands(task: Uuid) -> reinhardt::query::SelectStatement {
+	Query::select()
 		.column("id")
 		.from("core_operations")
 		.and_where(
@@ -87,12 +84,46 @@ pub(crate) async fn has_prepared_command(
 		)
 		.and_where(Expr::col("state").eq(OperationState::Prepared.as_str()))
 		.and_where(Expr::cust(POD_ROWS))
+		.to_owned()
+}
+
+/// A prepared command has a placement but may still need its first ensure.
+pub(crate) async fn has_prepared_command(
+	executor: impl crate::database::native::Executor,
+	task: Uuid,
+) -> NativeResult<bool> {
+	let sql = prepared_commands(task)
 		.limit(1)
 		.to_string(PostgresQueryBuilder);
 	Ok(crate::database::native::query_scalar::<Uuid>(&sql)
 		.scalar_optional(executor)
 		.await?
 		.is_some())
+}
+
+/// Tell the commands of `task` that wait for its first Pod that the Runner
+/// refused to admit it.
+pub(crate) async fn refuse_prepared(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	task: Uuid,
+	code: ExecutionPodErrorCode,
+	message: &str,
+) -> NativeResult<()> {
+	let waiting: Vec<Uuid> = crate::database::native::query_scalar(
+		&prepared_commands(task).to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(store.pool.in_scope_with(outside, &MAINTENANCE))
+	.await?;
+	aidash_application::capabilities::pod::refuse_waiting(
+		outside,
+		&Repository { store },
+		waiting,
+		code,
+		message,
+	)
+	.await?;
+	Ok(())
 }
 
 /// Distinct from every other advisory lock namespace in the server.

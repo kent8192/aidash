@@ -135,6 +135,37 @@ fn expected() -> Vec<&'static str> {
 		"memory.read",
 	]
 }
+/// Script Runner calls no model, so no model has to be allowed; an Agent that
+/// lost its model is still refused.
+#[rstest]
+#[case::script_runner("aidash.script-runner", "1.0.0", true)]
+#[case::another_version("aidash.script-runner", "2.0.0", false)]
+#[case::another_agent("producer", "2", false)]
+#[tokio::test]
+async fn only_script_runner_is_authorized_without_a_model(
+	mut scope: Scope,
+	mut run: RunMetadata,
+	mut agent: AgentConfig,
+	#[case] id: &str,
+	#[case] version: &str,
+	#[case] accepted: bool,
+) {
+	scope.remote = true;
+	run.agent_id = id.into();
+	run.agent_version = version.into();
+	agent.model = None;
+	let result = authorize(&mut scope, &run, &agent).await;
+	if accepted {
+		result.unwrap();
+		assert_eq!(scope.calls, ["first:skill.use", "second:skill.use"]);
+	} else {
+		assert!(matches!(
+			result,
+			Err(Error::Domain(aidash_domain::Error::Invalid(reason))) if reason == "task_model_required"
+		));
+		assert!(scope.calls.is_empty());
+	}
+}
 #[rstest]
 #[case::unspecified(None)]
 #[case::allowed(Some(true))]

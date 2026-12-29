@@ -1390,13 +1390,12 @@ async fn oversized_agent_tool_workbench(#[future(awt)] workbench: Workbench) -> 
 }
 
 #[rstest::rstest]
-#[case(false, 200)]
-#[case(true, 400)]
+#[case::unbound(false)]
+#[case::bound(true)]
 #[tokio::test]
-async fn creator_prompt_validation_charges_only_bound_agent_tools(
+async fn creator_validation_leaves_the_size_of_a_bound_tool_to_the_provider(
 	#[future(awt)] oversized_agent_tool_workbench: Workbench,
 	#[case] bound: bool,
-	#[case] expected: u16,
 ) {
 	let wb = oversized_agent_tool_workbench;
 	let mut entry = wb.draft["entry"].clone();
@@ -1423,7 +1422,8 @@ async fn creator_prompt_validation_charges_only_bound_agent_tools(
 			json!({"expected_revision":saved["revision"]}),
 		)
 		.await;
-	assert_eq!(validation["valid"], !bound, "validation: {validation}");
+	// Only the provider's answer limits a request (ADR 0245).
+	assert_eq!(validation["valid"], true, "validation: {validation}");
 	let (status, body) = request(
 		&wb.app,
 		&wb.token,
@@ -1432,7 +1432,7 @@ async fn creator_prompt_validation_charges_only_bound_agent_tools(
 		json!({"expected_revision":saved["revision"]}),
 	)
 	.await;
-	assert_eq!(status, expected, "registration: {body}");
+	assert_eq!(status, 200, "registration: {body}");
 	wb.cleanup().await;
 }
 
@@ -2436,11 +2436,6 @@ async fn deferred_sandbox_replays_loads_only_between_model_requests(
 				"capability_describe",
 				json!({"alias":"plugin_0"}),
 			),
-			call(
-				"stale",
-				"capability_load",
-				json!({"alias":"plugin_0","digest":"stale"}),
-			),
 			call("early", "plugin_0", json!({})),
 		]),
 		end.clone(),
@@ -2453,13 +2448,14 @@ async fn deferred_sandbox_replays_loads_only_between_model_requests(
 		.unwrap()
 		.iter()
 		.find(|row| row["alias"] == "plugin_0")
-		.unwrap();
+		.unwrap_or_else(|| panic!("{discovery}"));
 	assert_eq!(found["loaded"], false);
-	let digest = evidence[1]["result"]["digest"].as_str().unwrap();
-	assert_eq!(found["digest"], digest);
-	assert_eq!(evidence[2]["result"]["error"]["code"], "capability_changed");
+	assert_eq!(evidence[1]["result"]["alias"], "plugin_0", "{discovery}");
+	// #1844: a pinned capability is loaded by its alias alone, so no digest is shown.
+	assert!(found.get("digest").is_none(), "{discovery}");
+	assert!(evidence[1]["result"].get("digest").is_none(), "{discovery}");
 	assert_eq!(
-		evidence[3]["result"]["error"]["code"],
+		evidence[2]["result"]["error"]["code"],
 		"capability_not_loaded"
 	);
 
@@ -2467,11 +2463,7 @@ async fn deferred_sandbox_replays_loads_only_between_model_requests(
 	input["message"] = json!("Load the described tool");
 	*wb.responses.lock().await = VecDeque::from([
 		calls(vec![
-			call(
-				"load",
-				"capability_load",
-				json!({"alias":"plugin_0","digest":digest}),
-			),
+			call("load", "capability_load", json!({"alias":"plugin_0"})),
 			call("same", "plugin_0", json!({})),
 		]),
 		end.clone(),

@@ -53,10 +53,11 @@ impl Executor<'_> {
 		if saved.is_some() || evidence.is_empty() {
 			return Ok(saved);
 		}
+		let working_model = agent.required_model()?;
 		let entry = self
 			.environment
 			.catalog()
-			.get_for_run(run, &agent.model.id, &agent.model.version)
+			.get_for_run(run, &working_model.id, &working_model.version)
 			.await?;
 		let config = run_model_config(run, entry.config)?;
 		let cache_scope = if run.context.cache_features().model_calls {
@@ -73,7 +74,7 @@ impl Executor<'_> {
 				token,
 				visibility,
 				super::auxiliary::Call {
-					reference: &agent.model,
+					reference: working_model,
 					config,
 					request,
 					window: None,

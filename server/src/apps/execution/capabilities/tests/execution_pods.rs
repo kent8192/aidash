@@ -202,7 +202,8 @@ fn pod(
 		)
 		.await;
 		assert_eq!(status, 200, "{approved}");
-		entry.config["bindings"] = json!(offered.iter().map(|group| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":group.bundle.id,"version":group.bundle.version},"narrow":{}})).collect::<Vec<_>>());
+		entry.config["bindings"] = json!(offered.iter().map(|group| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":group.bundle.id,"version":group.bundle.version},"narrow":{},"exposure":"eager"})).collect::<Vec<_>>());
+		common::expose_every_tool(f.config.deployment.as_str(), &mut entry.config);
 		let (status, response) = request(&app, &token, "POST", "/api/registry", json!(entry)).await;
 		assert_eq!(status, 200, "{response}");
 		let (status, response) = request(

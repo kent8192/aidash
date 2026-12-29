@@ -1286,6 +1286,13 @@ impl ExecutionHome for Backend {
 		self.0.task.lock().unwrap().status = next;
 		Ok(self.task_value())
 	}
+	async fn prerequisite_status(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_id: Uuid,
+	) -> Result<TaskStatus> {
+		Ok(self.0.dependency_status.expect("dependency status"))
+	}
 	async fn read_record(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
@@ -2232,10 +2239,10 @@ impl ExecutionEnvironment for Backend {
 	fn agent(&self, _entry: &Entry) -> Result<ExecutionAgent> {
 		Ok(ExecutionAgent {
 			reference_files: self.0.reference_files,
-			model: EntityRef {
+			model: Some(EntityRef {
 				id: "model".into(),
 				version: "1.0.0".into(),
-			},
+			}),
 			instructions: self.0.instructions.clone(),
 			knowledge_digest: None,
 			tools: vec![],

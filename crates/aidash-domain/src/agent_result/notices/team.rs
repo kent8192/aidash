@@ -143,6 +143,8 @@ pub enum TeamNotice {
 	PlanTaskFinished {
 		name: String,
 	},
+	/// The team placed directly on the Card settled.
+	RootTeamFinished,
 	/// A wait for a Task Pod that cannot end by itself. The reason is quoted.
 	PodCapacityStuck {
 		task: Uuid,
@@ -417,6 +419,10 @@ impl Notify for TeamNotice {
 				agent_code!("plan_task_finished"),
 				statement!("The planned Task named here finished."),
 				json!({"task": name}),
+			),
+			Self::RootTeamFinished => AgentNotice::new(
+				agent_code!("root_team_finished"),
+				statement!("The team of this Thread finished its work."),
 			),
 			Self::ThreadAttachments { files } => about(
 				agent_code!("thread_attachments"),
