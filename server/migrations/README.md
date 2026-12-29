@@ -2010,3 +2010,9 @@ adds `public.aidash_lock_node_name(text, text)` so `aidash_worker` can acquire
 the `FOR KEY SHARE` lock on `node_names` during Node purge without table-level
 `UPDATE` privileges on Directory-owned `node_names`. Reversal drops only the
 function.
+
+`execution/0349_first_pod_refusals` (after `execution/0348_drive_reads_by_run`,
+#2824) adds the nullable `execution_task_layer_commands.refusal`. An `EnsurePod`
+command keeps the Runner refusal there that only a person can end, so that a
+worker waiting for the first volume claim can read it. Rolling it back drops the
+column and the refusals it holds.

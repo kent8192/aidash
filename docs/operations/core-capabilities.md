@@ -170,8 +170,8 @@ The supervisor ends a command at its limit even during a Runner outage. The
 Pod watcher sends a backup stop 60 seconds after the deadline. A time-limited
 Background process keeps the Pod running until it ends or its
 time limit elapses. A foreground command's `.left` process does not keep
-the Pod running past 30 idle minutes. Run cancellation and Read Recheck
-revocation stop the Run's processes. Normal completion leaves its Background
+the Pod: it stops with the Pod five minutes after the last command. Run
+cancellation and Read Recheck revocation stop the Run's processes. Normal completion leaves its Background
 processes running within their limits.
 
 The process list retains terminal entries for seven days and includes

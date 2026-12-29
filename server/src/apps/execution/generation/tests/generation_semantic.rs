@@ -858,6 +858,10 @@ mod semantic_fixture_composition {
             assert_eq!(status,200,"{body}");
             json!([{"kind":"source","target":{"registry_deployment":f.config.deployment,"id":id,"version":"1.0.0"},"narrow":{}}])
         };
+		common::expose_every_tool(
+			f.config.deployment.as_str(),
+			&mut template["config"],
+		);
         let spec = json!({"enabled":true,"template":template,"permissions":{"roles":[],"groups":[],"attributes":{}},"approval_required":false,"limits":{"max_agents":2,"max_concurrent":2,"max_depth":2,"lifetime_seconds":3600},"embedding":allowance.map(|calls| json!({"provider":{"id":"embedding","version":"1.0.0"},"calls_per_agent":calls,"call_budget":calls*2}))});
 		let (status, response) = common::post(&app, &token, "/api/generation/acme/policies/semantic", json!({"expected_revision":0,"spec":spec}))
 		.await;

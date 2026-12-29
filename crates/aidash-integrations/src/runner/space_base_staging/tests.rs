@@ -371,6 +371,13 @@ impl TaskPodDirectory for Leases {
 		let expires = chrono::Utc::now().timestamp() + 30;
 		Ok((expires, self.3.lock().unwrap().clone()))
 	}
+	async fn first_start_refusal(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &aidash_application::scratch::space_base::TaskPlacement,
+	) -> Result<Option<aidash_application::ports::capabilities::execution_pod::RunnerRefusal>> {
+		Ok(None)
+	}
 	async fn placements(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,

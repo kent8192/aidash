@@ -397,11 +397,21 @@ impl RunnerHttp {
 				// Workers hold a placement, which predates the first claim observation.
 				// Only the lifecycle command may authorize creating a new volume.
 				if path == "/v2/pods/ensure" && !fields.contains_key("pod_generation") {
-					let uid = claim.ok_or_else(|| ExecutionPodError::Remote {
-						code: ExecutionPodErrorCode::UnconfirmedLayerVolume,
-						message: "Waiting for the Task Layer claim identity".into(),
-						call: None,
-					})?;
+					let Some(uid) = claim else {
+						let refusal = directory.first_start_refusal(outside, binding).await?;
+						return Err(refusal.map_or_else(
+							|| ExecutionPodError::Remote {
+								code: ExecutionPodErrorCode::UnconfirmedLayerVolume,
+								message: "Waiting for the Task Layer claim identity".into(),
+								call: None,
+							},
+							|refusal| ExecutionPodError::Remote {
+								code: refusal.code,
+								message: refusal.message,
+								call: refusal.call,
+							},
+						));
+					};
 					fields.insert("pod_generation".into(), json!(binding.fence.pod_generation));
 					fields.insert(
 						"task_generation".into(),

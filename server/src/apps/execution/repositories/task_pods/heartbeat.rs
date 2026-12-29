@@ -148,6 +148,7 @@ pub(super) async fn renew(
 			.as_ref()
 			.is_some_and(|b| b.update_pending || !b.compatible)
 		|| report.capacity.flatten().is_some()
+		|| report.idle
 	{
 		return Ok(false);
 	}

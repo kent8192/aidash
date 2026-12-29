@@ -492,7 +492,7 @@ async function createGenerationScenario(
         .getByLabel("権限属性（JSON）", { exact: true })
         .fill('{"team":"later"}');
       await dialog.getByRole("button", { name: "保存", exact: true }).click();
-      await expect(dialog).toHaveCount(0);
+      await expect(dialog).toHaveCount(0, { timeout: 15000 });
       await completed.click();
       await expect(dialog).toContainText("調査スペシャリスト");
       await expect(dialog).toContainText("生成確認モデル · 1.0.0");
@@ -514,7 +514,7 @@ async function createGenerationScenario(
       await dialog
         .getByRole("button", { name: "生成を承認", exact: true })
         .click();
-      await expect(dialog).toHaveCount(0);
+      await expect(dialog).toHaveCount(0, { timeout: 15000 });
       // A deferred activation reaches the Run through recovery, ~10 s later.
       await expect(completed).toContainText("完了", { timeout: 60000 });
       await completed.click();

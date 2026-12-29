@@ -2412,7 +2412,7 @@ fn undelivered_notices() -> reinhardt::query::SelectStatement {
 
 /// Cards with requests, stop effects, pending judge handoffs or undelivered
 /// Interventions waiting, across Tenants.
-#[cfg(test)]
+#[cfg(debug_assertions)]
 pub(crate) async fn waiting(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,

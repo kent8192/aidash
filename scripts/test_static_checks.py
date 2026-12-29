@@ -5770,6 +5770,83 @@ class GraphqlSerialResolversTests(unittest.TestCase):
                 self.assertTrue(any("CollectionObject::rules" in e for e in errors))
 
 
+class BrowserEvidenceMappingTests(unittest.TestCase):
+    def test_matching_browser_journey_titles_pass(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "docs/operations/core-capabilities-evidence.json",
+            json.dumps({
+                "browser_tests": [
+                    {
+                        "name": "denied approval shows actionable state",
+                        "source": "web/tests/core-capabilities.spec.ts",
+                        "acceptance": ["AT10"],
+                    },
+                    {
+                        "name": "single quoted journey",
+                        "source": "web/tests/core-capabilities.spec.ts",
+                        "acceptance": ["AT11"],
+                    },
+                ],
+            }),
+        )
+        tree.write(
+            "web/tests/core-capabilities.spec.ts",
+            """
+            test(
+              "denied approval shows actionable state",
+              async ({ page }) => {},
+            );
+            test('single quoted journey', async ({ page }) => {});
+            """,
+        )
+        self.assertEqual(static_checks.check_browser_evidence_mapping(tree.root), [])
+
+    def test_renamed_playwright_title_fails_check(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "docs/operations/core-capabilities-evidence.json",
+            json.dumps({
+                "browser_tests": [
+                    {
+                        "name": "progressive Skills and denied approval show actionable state",
+                        "source": "web/tests/core-capabilities.spec.ts",
+                        "acceptance": ["AT10", "AT13"],
+                    },
+                ],
+            }),
+        )
+        tree.write(
+            "web/tests/core-capabilities.spec.ts",
+            'test("denied approval shows actionable state", async ({ page }) => {});\n',
+        )
+        errors = static_checks.check_browser_evidence_mapping(tree.root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("progressive Skills and denied approval show actionable state", errors[0])
+        self.assertIn("web/tests/core-capabilities.spec.ts", errors[0])
+
+    def test_missing_source_file_fails_check(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "docs/operations/core-capabilities-evidence.json",
+            json.dumps({
+                "browser_tests": [
+                    {
+                        "name": "denied approval shows actionable state",
+                        "source": "web/tests/missing.spec.ts",
+                        "acceptance": ["AT10"],
+                    },
+                ],
+            }),
+        )
+        errors = static_checks.check_browser_evidence_mapping(tree.root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("web/tests/missing.spec.ts", errors[0])
+
+
 class CommandTests(unittest.TestCase):
     def test_parallel_command_keeps_the_failure_status_and_diagnostics(self):
         tree = Tree()

@@ -154,9 +154,26 @@ async fn initial_selects_approved_chatgpt_agent_using_entry_id(
 		authorization: backend,
 	}));
 	let authorization = Authorization { pool: pool.clone() };
+	let node = NodeName::derived("acme");
+	let address = aidash_domain::nodes::NodeAddress {
+		deployment: deployment.clone(),
+		node: node.clone(),
+	};
+	// The Agent reads its own Model, so the policy has to know both.
+	let mut subjects = serde_json::Map::from_iter([("alice".into(), json!({ "kind": "user" }))]);
+	for (id, version) in [
+		("alpha-agent", "1.0.0"),
+		("alpha-agent", "2.0.0"),
+		("beta-agent", "1.0.0"),
+	] {
+		subjects.insert(
+			aidash_domain::qualified_agent(&address, id, version),
+			json!({ "kind": "agent", "node": node }),
+		);
+	}
 	let bundle = serde_json::from_value(json!({
 		"tenant": "acme",
-		"subjects": { "alice": { "kind": "user" } },
+		"subjects": subjects,
 		"policies": [{
 			"id": "work",
 			"effect": "allow",
@@ -282,7 +299,6 @@ async fn initial_selects_approved_chatgpt_agent_using_entry_id(
 		.await
 		.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let node = NodeName::derived("acme");
 	let model: crate::registry::Entry = serde_json::from_value(json!({
 		"id": "aaa-plan-model",
 		"version": "1.0.0",
