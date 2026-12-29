@@ -451,6 +451,33 @@ async fn give_up_paid_request(
 	.unwrap();
 }
 
+/// Hand the decision on `candidate` over and let the Card Writer apply it, as
+/// the driver does with a replayed receipt or a local decision.
+async fn settle_through_card_writer(
+	fed: &Federation,
+	scope: &TenancyScope,
+	candidate: &JudgeCandidate,
+	outcome: Result<(Decision, Option<evidence::Snapshot>)>,
+) {
+	let (decision, snapshot) = outcome.unwrap();
+	rooted(async |outside| {
+		enqueue_judge_handoff(
+			outside,
+			fed,
+			scope,
+			candidate,
+			&JudgeRequestPayload::for_decision(&decision, snapshot.as_ref()),
+			candidate.receipt.is_some(),
+			RetryIntent::CrashOrContentionRecovery,
+		)
+		.await?;
+		crate::apps::execution::repositories::settle::drain_all(outside, fed, scope, candidate.root)
+			.await
+	})
+	.await
+	.unwrap();
+}
+
 /// What the Conductor heard of the lost outcome of `candidate`.
 async fn lost_outcome_notices(
 	store: &crate::store::Store,
@@ -1974,6 +2001,9 @@ async fn genuinely_undispatched_refusal_releases_promptly_with_pre_dispatch_proo
 			.judge_until
 			.is_none()
 	);
+	let attempt = after.state.current_attempt("pages", "p1").unwrap();
+	assert_eq!(attempt.judge_failures, 0, "a refusal is no judge failure");
+	assert!(attempt.judge_retry_at.is_none());
 	assert!(matches!(
 		candidate.dispatch(&mut *check).await.unwrap(),
 		Some(Dispatch::Revoked)
@@ -3367,19 +3397,7 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 		rooted(async |outside| judge_item(outside, &restarted, &scope, &sibling, false).await)
 			.await;
 	assert!(matches!(sibling_outcome, Ok((Decision::Verdict(_), _))));
-	rooted(async |outside| {
-		settle_candidate(
-			outside,
-			&restarted,
-			&scope,
-			&sibling,
-			sibling_outcome,
-			false,
-		)
-		.await
-	})
-	.await
-	.unwrap();
+	settle_through_card_writer(&restarted, &scope, &sibling, sibling_outcome).await;
 	assert_eq!(stub.0.load(Ordering::SeqCst), 1);
 
 	let attempt_id_str = judge_attempt_identity(&candidate, 0).1.to_string();
@@ -3479,11 +3497,7 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	let outcome =
 		rooted(async |outside| judge_item(outside, &restarted, &scope, &replay, false).await).await;
 	assert!(matches!(outcome, Ok((Decision::Verdict(_), _))));
-	rooted(async |outside| {
-		settle_candidate(outside, &restarted, &scope, &replay, outcome, false).await
-	})
-	.await
-	.unwrap();
+	settle_through_card_writer(&restarted, &scope, &replay, outcome).await;
 	assert_eq!(
 		stub.0.load(Ordering::SeqCst),
 		1,
@@ -3770,11 +3784,7 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 		rooted(async |outside| judge_item(outside, &restarted, &scope, &replay_a, false).await)
 			.await;
 	assert!(matches!(outcome_a, Ok((Decision::Verdict(_), _))));
-	rooted(async |outside| {
-		settle_candidate(outside, &restarted, &scope, &replay_a, outcome_a, false).await
-	})
-	.await
-	.unwrap();
+	settle_through_card_writer(&restarted, &scope, &replay_a, outcome_a).await;
 	assert_eq!(stub_a.0.load(Ordering::SeqCst), 1);
 
 	// Verify card_b remains untouched in its unknown-outcome JudgmentHold with zero resends.
@@ -4322,11 +4332,7 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 		rooted(async |outside| judge_item(outside, &restarted, &scope, &replay_a, false).await)
 			.await;
 	assert!(matches!(outcome_a, Ok((Decision::Verdict(_), _))));
-	rooted(async |outside| {
-		settle_candidate(outside, &restarted, &scope, &replay_a, outcome_a, false).await
-	})
-	.await
-	.unwrap();
+	settle_through_card_writer(&restarted, &scope, &replay_a, outcome_a).await;
 
 	assert_eq!(
 		stub_a.0.load(Ordering::SeqCst),
