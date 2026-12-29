@@ -2232,10 +2232,10 @@ impl ExecutionEnvironment for Backend {
 	fn agent(&self, _entry: &Entry) -> Result<ExecutionAgent> {
 		Ok(ExecutionAgent {
 			reference_files: self.0.reference_files,
-			model: EntityRef {
+			model: Some(EntityRef {
 				id: "model".into(),
 				version: "1.0.0".into(),
-			},
+			}),
 			instructions: self.0.instructions.clone(),
 			knowledge_digest: None,
 			tools: vec![],

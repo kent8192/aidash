@@ -3,7 +3,11 @@ use crate::{
 	Result,
 	ports::execution::headroom::{Definitions, PromptSources},
 };
-use aidash_domain::{RunMetadata, model::ModelConfig, registry::AgentConfig};
+use aidash_domain::{
+	RunMetadata,
+	model::ModelConfig,
+	registry::{AgentConfig, bindings::builtin_agents::runs_without_model},
+};
 use serde_json::{Value, json};
 
 pub async fn request(scope: &dyn PromptSources, run: &RunMetadata) -> Result<usize> {
@@ -51,8 +55,11 @@ pub async fn request(scope: &dyn PromptSources, run: &RunMetadata) -> Result<usi
 const MESSAGE_CEILING: usize = 16_384;
 
 pub async fn message_limit(scope: &dyn PromptSources, run: &RunMetadata) -> Result<usize> {
-	// A harness outside Aidash holds a seat's window, so only the ceiling applies.
-	if scope.external_agent_seat(run).await? {
+	// A harness outside Aidash holds a seat's window, and Script Runner has none,
+	// so only the ceiling applies.
+	if runs_without_model(&run.agent_id, &run.agent_version)
+		|| scope.external_agent_seat(run).await?
+	{
 		return Ok(MESSAGE_CEILING);
 	}
 	// The ledger still needs room for a message reference and a catch-up
@@ -64,8 +71,11 @@ pub async fn media_routes(scope: &dyn Definitions, run: &RunMetadata) -> Result<
 	if !run.is_local(scope.node()) {
 		return Ok(vec![]);
 	}
-	// A seat runs no Aidash model, so there is no route to name.
-	if scope.external_agent_seat(run).await? {
+	// Neither a seat nor Script Runner calls an Aidash model, so there is no
+	// route to name.
+	if runs_without_model(&run.agent_id, &run.agent_version)
+		|| scope.external_agent_seat(run).await?
+	{
 		return Ok(vec![]);
 	}
 	let snapshot = scope.snapshot(run).await?;

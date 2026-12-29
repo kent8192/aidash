@@ -208,6 +208,20 @@ async fn remote_media_routes_do_not_read_local_definitions(scope: Scope, mut run
 	assert_eq!(*scope.trace.lock().unwrap(), Vec::<String>::new());
 }
 
+/// Script Runner calls no model, so its Run has no window and no media route.
+#[rstest]
+#[tokio::test]
+async fn a_script_runner_run_is_sized_without_a_model(scope: Scope, mut run: RunMetadata) {
+	run.agent_id = "aidash.script-runner".into();
+	run.agent_version = "1.0.0".into();
+	assert_eq!(message_limit(&scope, &run).await.unwrap(), 16_384);
+	assert_eq!(
+		media_routes(&scope, &run).await.unwrap(),
+		Vec::<Vec<String>>::new()
+	);
+	assert_eq!(*scope.trace.lock().unwrap(), Vec::<String>::new());
+}
+
 /// A seat has no Binding snapshot (ADR 0252), so nothing may ask for one.
 #[rstest]
 #[tokio::test]

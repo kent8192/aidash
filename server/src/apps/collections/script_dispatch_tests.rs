@@ -184,6 +184,56 @@ enum Decided {
 	Tool(bool),
 }
 
+/// The Script tool `count-rows` a built-in app's release bundles.
+fn count_rows(env: &TestEnv) -> aidash_domain::registry::Entry {
+	let manifest = serde_json::from_value(json!({
+		"schema_version": 1, "id": "aidash.board", "version": "1.0.0", "name": "Board",
+		"source": "builtin", "entry": "server.ts", "settings_schema": {"type": "object"},
+		"bundled_tools": [{
+			"name": "count-rows", "runtime": "python", "entry": "tools/count.py",
+			"declared_effects": ["records:write"],
+			"examples": [{"name": "refuses", "input": {}, "expected_error": "node"}],
+		}],
+	}))
+	.unwrap();
+	aidash_application::apps::bundled_tool_entries(
+		&manifest,
+		env.federation.config.deployment.as_str(),
+		|_| Some("raise SystemExit('node')".into()),
+	)
+	.unwrap()
+	.remove(0)
+}
+
+/// Registers `app` with the tool it bundles.
+async fn register(env: &TestEnv, app: &str, tool: &aidash_domain::registry::Entry) {
+	for (id, kind, metadata) in [
+		(
+			app,
+			"app",
+			json!({"id": app, "version": "1.0.0", "kind": "app", "name": {"en": "Board"},
+				"description": {"en": "Fixture"}, "config": {}}),
+		),
+		(
+			tool.id.as_str(),
+			"tool",
+			serde_json::to_value(tool).unwrap(),
+		),
+	] {
+		sqlx::query(
+			"INSERT INTO registry (tenant, id, version, kind, metadata) \
+			 VALUES ($1, $2, '1.0.0', $3, $4)",
+		)
+		.bind(TENANT)
+		.bind(id)
+		.bind(kind)
+		.bind(&metadata)
+		.execute(env.driver())
+		.await
+		.unwrap();
+	}
+}
+
 /// A command may call the App API as long as the rule that admitted its tool
 /// holds: a bundled tool follows its app (#1657 d30).
 #[rstest]
@@ -212,23 +262,7 @@ async fn a_running_command_keeps_what_its_tools_approval_gives(
 		Maker::BuiltIn => "aidash.board",
 		Maker::Marketplace | Maker::Tenant => "acme.board",
 	};
-	let manifest = serde_json::from_value(json!({
-		"schema_version": 1, "id": "aidash.board", "version": "1.0.0", "name": "Board",
-		"source": "builtin", "entry": "server.ts", "settings_schema": {"type": "object"},
-		"bundled_tools": [{
-			"name": "count-rows", "runtime": "python", "entry": "tools/count.py",
-			"declared_effects": ["records:write"],
-			"examples": [{"name": "refuses", "input": {}, "expected_error": "node"}],
-		}],
-	}))
-	.unwrap();
-	let mut tool = aidash_application::apps::bundled_tool_entries(
-		&manifest,
-		env.federation.config.deployment.as_str(),
-		|_| Some("raise SystemExit('node')".into()),
-	)
-	.unwrap()
-	.remove(0);
+	let mut tool = count_rows(&env);
 	tool.id = format!("{app}.count-rows");
 	let transport = tool.config["transport"].as_object_mut().unwrap();
 	if maker == Maker::Tenant {
@@ -236,31 +270,7 @@ async fn a_running_command_keeps_what_its_tools_approval_gives(
 	} else {
 		transport["bundled_app"]["id"] = json!(app);
 	}
-	for (id, kind, metadata) in [
-		(
-			app,
-			"app",
-			json!({"id": app, "version": "1.0.0", "kind": "app", "name": {"en": "Board"},
-				"description": {"en": "Fixture"}, "config": {}}),
-		),
-		(
-			tool.id.as_str(),
-			"tool",
-			serde_json::to_value(&tool).unwrap(),
-		),
-	] {
-		sqlx::query(
-			"INSERT INTO registry (tenant, id, version, kind, metadata) \
-			 VALUES ($1, $2, '1.0.0', $3, $4)",
-		)
-		.bind(TENANT)
-		.bind(id)
-		.bind(kind)
-		.bind(&metadata)
-		.execute(env.driver())
-		.await
-		.unwrap();
-	}
+	register(&env, app, &tool).await;
 	for decision in decided {
 		let (id, enabled) = match decision {
 			Decided::App(enabled) => (app, enabled),
@@ -345,4 +355,53 @@ async fn a_running_command_keeps_what_its_tools_approval_gives(
 			"{answer:?}"
 		);
 	}
+}
+
+/// Script Runner has no model (ADR 0266), so a person tries a tool on a Node
+/// where nobody chose one, and the page of that Run opens.
+#[rstest]
+#[tokio::test]
+async fn a_person_tries_a_tool_where_no_model_is_set(#[from(database)] database: DatabaseFuture) {
+	// Arrange
+	let env = TestEnv::new(database.await).await;
+	let (node, auth) = env
+		.seed_tenant_with_policy(TENANT, full_policy(TENANT, &["alice"]))
+		.await;
+	let alice = env.browser_person(&auth, TENANT, "alice").await;
+	let tool = count_rows(&env);
+	register(&env, "aidash.board", &tool).await;
+
+	// Act
+	let tried = env
+		.browser_post(
+			&alice,
+			&format!("/api/registry/{}/1.0.0/script/try", tool.id),
+		)
+		.json(&json!({"node": node, "input": {}}))
+		.send()
+		.await
+		.unwrap();
+	let status = tried.status().as_u16();
+	let tried: serde_json::Value = tried.json().await.unwrap();
+
+	// Assert
+	assert_eq!(status, 202, "{tried}");
+	assert_eq!(tried["agent"]["id"], "aidash.script-runner");
+	let task: Uuid = serde_json::from_value(tried["task_id"].clone()).unwrap();
+	let run: Uuid = sqlx::query_scalar("SELECT id FROM task_executions WHERE task_id = $1")
+		.bind(task)
+		.fetch_one(env.driver())
+		.await
+		.unwrap();
+	let page = env
+		.http
+		.get(format!("{}/api/executions/{run}", env.server.url))
+		.header("cookie", format!("__Host-aidash-session={}", alice.secret))
+		.header("x-aidash-context", alice.context.as_str())
+		.send()
+		.await
+		.unwrap();
+	let status = page.status().as_u16();
+	let page: serde_json::Value = page.json().await.unwrap();
+	assert_eq!(status, 200, "{page}");
 }

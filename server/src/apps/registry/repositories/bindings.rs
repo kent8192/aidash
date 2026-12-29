@@ -15,7 +15,10 @@ use aidash_application::{
 };
 use aidash_domain::registry::{
 	Entry,
-	bindings::{QualifiedRef, builtin_agents::optional_tool},
+	bindings::{
+		QualifiedRef,
+		builtin_agents::{self, optional_tool},
+	},
 };
 use aidash_domain::{
 	marketplace::{Installation, Revision, definitions::key},
@@ -433,6 +436,9 @@ pub(crate) async fn check_task_model(
 		return Ok(());
 	}
 	let Some(selection) = selection else {
+		if builtin_agents::runs_without_model(&agent.id, &agent.version) {
+			return Ok(());
+		}
 		return Err(TaskModelRequired.into());
 	};
 	selection.validate().map_err(|error| TaskModelUnusable {

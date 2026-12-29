@@ -1383,10 +1383,10 @@ impl ExecutionEnvironment for Bench {
 	fn agent(&self, _entry: &Entry) -> Result<ExecutionAgent> {
 		Ok(ExecutionAgent {
 			reference_files: 0,
-			model: EntityRef {
+			model: Some(EntityRef {
 				id: "model".into(),
 				version: "1.0.0".into(),
-			},
+			}),
 			instructions: "Read the files".into(),
 			knowledge_digest: None,
 			tools: vec![],
