@@ -5,11 +5,14 @@
 //! the checkpoint to inherit, asks for its tree, and adopts a ready tree by
 //! version id. Whatever needs blobs (the empty base of a new Space, refusing
 //! a member no restore can recreate, laying a patch over a tree or a released
-//! Layer's base, laying completed children over the first lower, staging the
-//! blobs that adds) is a [`Preparation`] the transaction's owner runs outside
-//! any transaction before it places again with the [`Prepared`] result.
+//! Layer's base, laying completed children over the first lower, telling a
+//! Layer's own files in its saved copy, staging the blobs that adds) is a
+//! [`Preparation`] the transaction's owner runs outside any transaction before
+//! it places again with the [`Prepared`] result.
 use super::{
-	Locked, PlacementWait, SpaceAncestor, bases, fold, lifecycle,
+	Locked, PlacementWait, SpaceAncestor, bases,
+	boot_patch::{self, BootPatch},
+	fold, lifecycle,
 	materialize::read::{self, ReadyTree, TreeStatus},
 	publication::{Draft, NewVersion, Staged},
 	stint, waits,
@@ -26,10 +29,16 @@ use crate::{
 use aidash_application::{scratch::space_base::LayerPatch, tenancy::TenancyScope};
 use aidash_domain::{
 	capabilities::Digest,
-	scratch::lifecycle::{CheckpointState, Event, LayerState, MaterializationError, PodState},
+	scratch::{
+		fold::children::diff,
+		lifecycle::{CheckpointState, Event, LayerState, MaterializationError, PodState},
+	},
 };
 use chrono::Utc;
-use reinhardt::{core::exception::Error as DbError, db::orm::Model};
+use reinhardt::{
+	core::exception::Error as DbError,
+	db::orm::{Json, Model},
+};
 use std::{collections::BTreeSet, ops::ControlFlow};
 use uuid::Uuid;
 
@@ -132,7 +141,7 @@ pub(crate) struct Preparation {
 	children: Vec<stint::ChildInput>,
 }
 
-/// What the new Layer's lower is made from.
+/// What the files a placement starts from are made of.
 #[derive(Clone, Debug)]
 pub(super) enum Lower {
 	/// The Space has no base yet.
@@ -144,6 +153,8 @@ pub(super) enum Lower {
 		tree: Box<ReadyTree>,
 		patch: Option<LayerPatch>,
 	},
+	/// The saved copy a Layer resumes from on a new volume.
+	Copy(Box<CopyLower>),
 	/// A released Layer's base with its saved patch and then its retained
 	/// archive over it.
 	Recovered(Box<RecoveredLower>),
@@ -154,6 +165,15 @@ pub(super) enum Lower {
 // Keep the recovered payload out of every placement variant.
 #[cfg(test)]
 const _: () = assert!(std::mem::size_of::<Lower>() < 256);
+
+#[derive(Clone, Debug)]
+pub(super) struct CopyLower {
+	tree: ReadyTree,
+	/// The Layer's own base, which a Rebase may have replaced since the copy.
+	base: SpaceBaseVersion,
+	/// The Layer's patch, when the copy lacks it.
+	patch: Option<BootPatch>,
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct RecoveredLower {
@@ -185,6 +205,7 @@ impl Preparation {
 	pub(crate) fn checkpoint(&self) -> Option<Uuid> {
 		match &self.lower {
 			Lower::Tree { checkpoint, .. } => Some(*checkpoint),
+			Lower::Copy(copy) => Some(copy.tree.checkpoint),
 			Lower::Empty | Lower::Recovered(_) | Lower::Stored(_) => None,
 		}
 	}
@@ -212,6 +233,8 @@ enum Adoption {
 		work: NewVersion,
 		layout: Option<NewVersion>,
 	},
+	/// The patch that gives a Layer its own files back on a new volume.
+	Resumed(stint::NewPatch),
 }
 
 impl Prepared {
@@ -248,7 +271,7 @@ impl Prepared {
 			Adoption::Patched { work, .. } if work.digest.to_string() == version.digest => {
 				Some(self.lower.clone())
 			}
-			Adoption::Patched { .. } | Adoption::Recorded => None,
+			Adoption::Patched { .. } | Adoption::Resumed(_) | Adoption::Recorded => None,
 		}
 	}
 }
@@ -310,7 +333,7 @@ pub(super) async fn from_layer(
 		TreeStatus::Pending | TreeStatus::QuotaBlocked => Ok(wait),
 		TreeStatus::Failed(error) => Err(failed(layer.task_id, row.id, &error)),
 		TreeStatus::Ready(tree) => {
-			let patch = fold::uninstalled_patch(layer)?;
+			let patch = boot_patch::uninstalled(layer, &tree)?;
 			let prepared = prepared.filter(|p| {
 				matches!(&p.lower, Lower::Tree { checkpoint, patch: prepared, .. }
 					if *checkpoint == row.id && *prepared == patch)
@@ -332,35 +355,53 @@ pub(super) async fn from_layer(
 }
 
 /// The checkpoint to inherit: the one `waiter` pinned on its first wait while
-/// it is still saved or being captured, else the copy a restore of `layer`
-/// would read (its selected copy once Stowed, else its newest saved one).
+/// it is still saved or being captured, else the [`newest`]. A copy of half a
+/// resume gives way to the one being given back ([`boot_patch::whole`]).
 pub(super) async fn choose(
 	tx: &mut Transaction,
 	waiter: Option<Uuid>,
 	layer: &TaskLayer,
 ) -> Result<Option<LayerCheckpoint>> {
-	let rows = LayerCheckpoint::objects()
+	let rows = copies(tx, layer).await?;
+	let pin = match waiter {
+		Some(waiter) => waits::pinned_checkpoint(tx, waiter).await?,
+		None => None,
+	};
+	rows.iter()
+		.find(|row| {
+			Some(row.id) == pin && (saved(row) || row.state == CheckpointState::Pending.as_str())
+		})
+		.or_else(|| newest_of(layer, &rows))
+		.map(|copy| boot_patch::whole(&rows, copy).cloned())
+		.transpose()
+}
+
+/// The copy `layer` selected once it was Stowed, else its newest saved one.
+pub(super) async fn newest(
+	tx: &mut Transaction,
+	layer: &TaskLayer,
+) -> Result<Option<LayerCheckpoint>> {
+	Ok(newest_of(layer, &copies(tx, layer).await?).cloned())
+}
+
+fn newest_of<'a>(layer: &TaskLayer, rows: &'a [LayerCheckpoint]) -> Option<&'a LayerCheckpoint> {
+	let restore = layer.restore.as_deref().filter(|_| !layer.has_volume);
+	rows.iter()
+		.filter(|row| saved(row))
+		.filter(|row| restore.is_none_or(|digest| row.digest.as_deref() == Some(digest)))
+		.max_by_key(|row| row.position)
+}
+
+fn saved(row: &LayerCheckpoint) -> bool {
+	row.state == CheckpointState::Saved.as_str() && row.digest.is_some()
+}
+
+async fn copies(tx: &mut Transaction, layer: &TaskLayer) -> Result<Vec<LayerCheckpoint>> {
+	Ok(LayerCheckpoint::objects()
 		.filter(LayerCheckpoint::field_layer_id().eq(layer.id))
 		.all_with_executor(&mut **tx)
 		.await
-		.map_err(DbError::from)?;
-	let saved = |row: &&LayerCheckpoint| {
-		row.state == CheckpointState::Saved.as_str() && row.digest.is_some()
-	};
-	if let Some(waiter) = waiter
-		&& let Some(pin) = waits::pinned_checkpoint(tx, waiter).await?
-		&& let Some(row) = rows.iter().find(|row| {
-			row.id == pin && (saved(row) || row.state == CheckpointState::Pending.as_str())
-		}) {
-		return Ok(Some(row.clone()));
-	}
-	let restore = layer.restore.as_deref().filter(|_| !layer.has_volume);
-	Ok(rows
-		.iter()
-		.filter(saved)
-		.filter(|row| restore.is_none_or(|digest| row.digest.as_deref() == Some(digest)))
-		.max_by_key(|row| row.position)
-		.cloned())
+		.map_err(DbError::from)?)
 }
 
 /// Ask for `checkpoint`'s tree through the Layer's reducer. A capture still
@@ -408,11 +449,11 @@ pub(super) async fn request_fresh_copy(
 	request(tx, layer.id, copy).await
 }
 
-/// The explicit inheritance failure of a tree that will never be built. The
-/// checkpoint stays saved; no consumer falls back to an empty base.
+/// The explicit failure of a tree that will never be built. The checkpoint
+/// stays saved; no consumer falls back to an empty base.
 fn failed(source: Uuid, checkpoint: Uuid, error: &MaterializationError) -> Error {
 	Error::Conflict(format!(
-		"CHECKPOINT_TREE_FAILED: the saved checkpoint {checkpoint} of Task {source}'s Task Layer cannot be read ({}: {}). This Task cannot inherit it; a newer checkpoint of that Layer can.",
+		"CHECKPOINT_TREE_FAILED: the saved checkpoint {checkpoint} of Task {source}'s Task Layer cannot be read ({}: {}). No Task can start from it; a newer checkpoint of that Layer can.",
 		error.kind.as_str(),
 		error.detail
 	))
@@ -443,12 +484,99 @@ async fn adopt(
 				space_ancestor: tree.space_ancestor,
 			})
 		}
-		Adoption::Recorded | Adoption::Patched { layout: None, .. } => Ok(Inherited::Adopted {
-			work: tree.effective_work,
-			inherited: tree.inherited_layout,
-			space_ancestor: tree.space_ancestor,
-		}),
+		Adoption::Recorded | Adoption::Resumed(_) | Adoption::Patched { layout: None, .. } => {
+			Ok(Inherited::Adopted {
+				work: tree.effective_work,
+				inherited: tree.inherited_layout,
+				space_ancestor: tree.space_ancestor,
+			})
+		}
 	}
+}
+
+/// The tree of the copy a new volume of `layer` starts from; `None` for a
+/// Layer that selected none. A tree nobody asked for yet is asked for in the
+/// caller's transaction, which commits that with the wait.
+pub(super) async fn restored(
+	tx: &mut Transaction,
+	layer: &TaskLayer,
+) -> Result<std::result::Result<Option<ReadyTree>, PlacementWait>> {
+	if layer.restore.is_none() {
+		return Ok(Ok(None));
+	}
+	match stowed(tx, layer).await? {
+		Stowed::Ready(tree) => Ok(Ok(Some(tree))),
+		Stowed::Waiting(wait) => {
+			if wait.unrequested {
+				request(tx, layer.id, wait.checkpoint).await?;
+			}
+			Ok(Err(PlacementWait::Checkpoint(Some(wait.checkpoint))))
+		}
+		Stowed::Failed(error) => Err(error),
+		Stowed::Unsaved => Err(Error::Conflict(format!(
+			"The saved copy Task {}'s Task Layer resumes from is no longer recorded, so the Task cannot continue with its files.",
+			layer.task_id
+		))),
+	}
+}
+
+/// Give the new volume of `layer` what the Layer held in `copy`, its saved
+/// copy (ADR 0255 §2c). The whole layout of the copy lies under the volume.
+/// The Layer's own work files come as the patch its Pod writes before the
+/// first command, so that the volume holds them as the Task's own changes,
+/// which a Fold publishes. Runs under the Space lock; telling those files
+/// needs blobs, so it is a [`Preparation`].
+pub(super) async fn resume(
+	locked: &mut Locked<'_>,
+	tenant: &str,
+	space: Uuid,
+	layer: &mut TaskLayer,
+	copy: Option<ReadyTree>,
+) -> Result<std::result::Result<(), PlacementWait>> {
+	let Some(tree) = copy else {
+		// Nothing was saved, so the new volume lacks what the last one had.
+		boot_patch::mark(layer, false)?;
+		return Ok(Ok(()));
+	};
+	let patch = boot_patch::lacking(layer, tree.checkpoint, tree.patch.as_ref())?;
+	let base = stint::version(locked.tx(), layer.base_version_id).await?;
+	let files =
+		locked
+			.prepared()
+			.and_then(|prepared| match (&prepared.lower, &prepared.adoption) {
+				(Lower::Copy(copy), Adoption::Resumed(files))
+					if copy.tree.checkpoint == tree.checkpoint
+						&& copy.base.id == base.id
+						&& copy.patch == patch =>
+				{
+					Some(files.clone())
+				}
+				_ => None,
+			});
+	let Some(files) = files else {
+		return Ok(Err(PlacementWait::Prepare(Preparation::new(
+			tenant,
+			space,
+			Lower::Copy(Box::new(CopyLower { tree, base, patch })),
+		))));
+	};
+	// The copy's tree, and until now the Layer's own patch, own every file the
+	// new patch names; the caller holds the Layer that keeps both.
+	locked.promote_prepared().await?;
+	let layout = &tree.inherited_layout;
+	layer.inherited_version_id = Some(layout.id);
+	layer.inherited_snapshot = Some(inherited_snapshot(layout));
+	stint::set_patch(locked.tx(), layer, &files, Some(tree.checkpoint)).await?;
+	Ok(Ok(()))
+}
+
+/// The layout version a Layer inherits, as its placement names it.
+pub(super) fn inherited_snapshot(layout: &SpaceBaseVersion) -> Json<serde_json::Value> {
+	Json(serde_json::json!({
+		"id": layout.id,
+		"digest": layout.digest,
+		"manifest_bytes": layout.manifest_bytes,
+	}))
 }
 
 /// The last verified tree of a Layer without a readable volume: its folded
@@ -517,10 +645,9 @@ pub(super) async fn recovered(
 /// Do a preparation's blob work outside any transaction.
 ///
 /// A ready tree refuses a member no restore can recreate, as a live hand-off
-/// does, and when the source's uninstalled patch applies (its upper wrote
-/// nothing under `work/`), the patch lies over the tree. A released Layer's
-/// patch and retained archive lie over its base. Completed children lie over
-/// whichever lower results. The new blobs all this adds are staged together.
+/// does, and a patch its copy lacks lies over it. A released Layer's patch and
+/// retained archive lie over its base. Completed children lie over whichever
+/// lower results. The new blobs all this adds are staged together.
 pub(crate) async fn prepare(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
@@ -543,6 +670,10 @@ pub(crate) async fn prepare(
 		Lower::Tree { tree, patch, .. } => {
 			let adoption = prepare_tree(&mut draft, tree, patch.as_ref(), &mut pins).await?;
 			(adoption, tree.effective_work.clone())
+		}
+		Lower::Copy(copy) => {
+			let files = own_files(outside, &mut draft, copy).await?;
+			(Adoption::Resumed(files), copy.base.clone())
 		}
 		Lower::Recovered(lower) => {
 			let RecoveredLower {
@@ -569,7 +700,9 @@ pub(crate) async fn prepare(
 			Adoption::Patched { work, .. } => {
 				(work.digest.to_string(), work.files.as_ref().clone())
 			}
-			Adoption::Recorded => (lower.digest.clone(), draft.files(&lower).await?),
+			Adoption::Recorded | Adoption::Resumed(_) => {
+				(lower.digest.clone(), draft.files(&lower).await?)
+			}
 		};
 		Some(
 			stint::prepare_first(
@@ -603,8 +736,41 @@ pub(crate) async fn prepare(
 	})
 }
 
-/// Lay the source's uninstalled patch over `tree` when it applies. `pins`
-/// gets the patch's files, which only the patch owns.
+/// The work files of `copy` that are the Layer's own, as the patch that writes
+/// them to its new volume: what differs from its base, every file the copy
+/// holds itself, which is an output of the Task also where the base has the
+/// same, and what the patch that the copy lacks changed in it.
+async fn own_files(
+	outside: &mut aidash_application::OutsideTx,
+	draft: &mut Draft,
+	copy: &CopyLower,
+) -> Result<stint::NewPatch> {
+	let tenant = draft.tenant().to_owned();
+	// Refuses a member the new volume cannot show.
+	let layout = read::inherited_layout(draft.blobs(), &tenant, &copy.tree).await?;
+	let upper = read::upper_manifest(draft.blobs(), &tenant, &copy.tree).await?;
+	let base = draft.files(&copy.base).await?;
+	let mut shown = base.clone();
+	shown.retain(|path, _| !fold::replaced(&layout, path));
+	let patch = copy.patch.as_ref().map(|patch| &patch.patch);
+	let work = fold::effective_work(draft, &shown, None, &upper, patch).await?;
+	let mut changes = diff(&base, &work.files);
+	for (member, entry) in &upper {
+		if entry["kind"] == "file"
+			&& let Some(path) = member.strip_prefix("work/")
+			&& let Some(digest) = work.files.get(path)
+		{
+			changes.insert(path.to_owned(), Some(*digest));
+		}
+	}
+	// This patch takes the place of the one the copy lacks. A file which that one
+	// deleted would be back for whoever lays only this one over the copy.
+	changes.extend(diff(&work.kept, &work.files));
+	stint::patch_beyond(outside, draft, changes, &work.kept).await
+}
+
+/// Lay the patch the copy lacks over `tree`. `pins` gets the patch's files,
+/// which only the patch owns.
 async fn prepare_tree(
 	draft: &mut Draft,
 	tree: &ReadyTree,
@@ -616,10 +782,6 @@ async fn prepare_tree(
 	let Some(patch) = patch else {
 		return Ok(Adoption::Recorded);
 	};
-	let upper = read::upper_manifest(draft.blobs(), &tenant, tree).await?;
-	if upper.keys().any(|path| path.starts_with("work/")) {
-		return Ok(Adoption::Recorded);
-	}
 	let original = read::effective_work(draft.blobs(), &tenant, tree).await?;
 	let mut work = original.clone();
 	fold::apply_uninstalled_patch_with(draft.blobs(), &tenant, patch, &mut work, &mut layout)
@@ -757,8 +919,8 @@ pub(super) async fn request_restored(
 
 /// The work files a Stowed Layer's ready tree reads as: the tree's upper laid
 /// over the base the Layer has now, which a Rebase may have replaced since the
-/// capture, with the Layer's uninstalled patch where a restore would install
-/// it. Reads blobs; the caller holds no transaction.
+/// capture, and the patch that copy lacks over both, as the resumed Task will
+/// see them. Reads blobs; the caller holds no transaction.
 pub(super) async fn stowed_work(
 	store: &Store,
 	tenant: &str,

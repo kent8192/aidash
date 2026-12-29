@@ -224,8 +224,8 @@ impl Event {
 pub enum Command {
 	/// Start an incarnation. `claim_uid` names the volume it must mount; the
 	/// Runner refuses with `layer_gone` rather than make a blank one in its
-	/// place. Without a claim it makes the volume: from `restore`, the copy a
-	/// Stowed Layer starts from, or from the Space Base.
+	/// place. Without a claim it makes the volume. `restore` names the copy a
+	/// Stowed Layer starts from; the placement brings its files (ADR 0255 §2c).
 	EnsurePod {
 		pod_generation: NonZeroU64,
 		task_generation: NonZeroU64,

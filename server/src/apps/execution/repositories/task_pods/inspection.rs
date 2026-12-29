@@ -468,8 +468,9 @@ pub(super) async fn clear_ended(
 }
 
 /// Whether a completed Task's Layer still holds changes that are about to be
-/// folded; clearing it now would lose them. One whose copy waits for storage
-/// can be cleared: that may be what frees the storage.
+/// folded; clearing it now would lose them. One whose newest copy waits for
+/// storage can be cleared: no Fold is due until its tree is built, and clearing
+/// may be what frees the storage.
 async fn folding(
 	tx: &mut crate::database::native::Transaction,
 	layer: &TaskLayer,
@@ -481,7 +482,7 @@ async fn folding(
 	let copy = if layer.discarded {
 		None
 	} else {
-		inherit::choose(tx, None, layer).await?
+		inherit::newest(tx, layer).await?
 	};
 	Ok(copy.is_none_or(|copy| {
 		copy.materialization_state != MaterializationState::QuotaBlocked.as_str()

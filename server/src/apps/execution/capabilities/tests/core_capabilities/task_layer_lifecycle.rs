@@ -528,23 +528,36 @@ async fn restart_runner(c: &CoreFixture, profile_dir: &Path) {
 	}
 }
 
-/// Retry the same command while placement waits for a parent copy or for
-/// recovery after a Runner restart. A restart longer
-/// than a lease loses the Pod, because the lease is the server's only proof
-/// that it runs. Until the server has retired the lost generation and placed
-/// a new one on the same Layer, it answers a retryable 503, and a client
-/// retries. E2E run 9: the replacement Runner needed about 90 s to pass its
-/// isolation checks.
 async fn shell_once_placed(c: &CoreFixture, run: Uuid, revision: &Value, command: &str) -> Value {
-	let body =
-		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":revision,"command":command});
+	submit_once_placed(
+		c,
+		run,
+		"shell",
+		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":revision,"command":command}),
+	)
+	.await
+}
+
+/// Retry the same call while placement waits for a parent copy, for the tree of
+/// the copy a Stowed Layer starts from, or for recovery after a Runner restart.
+/// A restart longer than a lease loses the Pod, because the lease is the
+/// server's only proof that it runs. Until the server has retired the lost
+/// generation and placed a new one on the same Layer, it answers a retryable
+/// 503, and a client retries. E2E run 9: the replacement Runner needed about
+/// 90 s to pass its isolation checks.
+pub(super) async fn submit_once_placed(
+	c: &CoreFixture,
+	run: Uuid,
+	kind: &str,
+	body: Value,
+) -> Value {
 	let deadline = tokio::time::Instant::now() + LIFECYCLE_TIMEOUT;
 	loop {
 		let (status, op) = c
 			.app
 			.post_as(
 				&c.token,
-				&format!("/api/executions/{run}/shell"),
+				&format!("/api/executions/{run}/{kind}"),
 				body.clone(),
 			)
 			.await;
@@ -555,9 +568,9 @@ async fn shell_once_placed(c: &CoreFixture, run: Uuid, revision: &Value, command
 			status == 503
 				&& op["error"]["retryable"] == true
 				&& tokio::time::Instant::now() < deadline,
-			"shell for Run {run}: {status} {op}"
+			"{kind} for Run {run}: {status} {op}"
 		);
-		eprintln!("shell for Run {run} waits for placement: {op}");
+		eprintln!("{kind} for Run {run} waits for placement: {op}");
 		tokio::time::sleep(POLL_INTERVAL * 5).await;
 	}
 }
