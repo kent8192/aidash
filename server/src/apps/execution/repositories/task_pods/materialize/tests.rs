@@ -285,9 +285,13 @@ async fn save_copy(rig: &Rig, layer: Uuid, bytes: &[u8], provenance: bool) -> Uu
 	id
 }
 
-/// Answer the copy `id` of `layer` already asked for with an archive of
-/// `bytes`, as the outbox's snapshot answer does.
 async fn upload_copy(rig: &Rig, layer: Uuid, id: Uuid, bytes: &[u8], provenance: bool) {
+	upload(rig, layer, CheckpointKey::Copy(id), bytes, provenance).await;
+}
+
+/// Answer the copy `key` of `layer` already asked for with an archive of
+/// `bytes`, as the outbox's snapshot answer does.
+async fn upload(rig: &Rig, layer: Uuid, key: CheckpointKey, bytes: &[u8], provenance: bool) {
 	let now = lifecycle::clock(Utc::now());
 	let digest = store_archive(rig, bytes).await;
 	let generation = rig.slot(layer).await.layer.task_generation;
@@ -301,7 +305,7 @@ async fn upload_copy(rig: &Rig, layer: Uuid, id: Uuid, bytes: &[u8], provenance:
 				task_generation: Some(generation),
 				observed_at: now,
 				kind: ObservationKind::SnapshotUploaded {
-					checkpoint: CheckpointKey::Copy(id),
+					checkpoint: key,
 					digest: digest.to_string(),
 					bytes: bytes.len() as u64,
 				},
@@ -314,15 +318,9 @@ async fn upload_copy(rig: &Rig, layer: Uuid, id: Uuid, bytes: &[u8], provenance:
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		let mut rows = lifecycle::load(&mut tx, layer).await.unwrap().unwrap();
 		let capture = lifecycle::Capture::of(&rows.layer, generation);
-		lifecycle::record_capture(
-			&mut *tx,
-			&mut rows,
-			CheckpointKey::Copy(id),
-			&capture,
-			bytes.len() as u64,
-		)
-		.await
-		.unwrap();
+		lifecycle::record_capture(&mut *tx, &mut rows, key, &capture, bytes.len() as u64)
+			.await
+			.unwrap();
 		tx.commit().await.unwrap();
 	}
 }

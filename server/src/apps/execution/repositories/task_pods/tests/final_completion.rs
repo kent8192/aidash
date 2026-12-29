@@ -1429,15 +1429,12 @@ async fn verified_union_rechecks_the_base_and_keeps_every_child_file(
 	let (child, digest) = f.child(b"original", &paths, 100).await;
 	let original = f.layer(child).await.unwrap().result_version_id;
 	let space = f.thread.scratch_space_id;
-	let message = Completion::message_id(f.parent.id, "review");
 	let prepare = || {
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
-				fold::gate::build(
-					outside, &f.store, &f.scope, "acme", space, &f.parent, message,
-				)
-				.await
-				.unwrap()
+				fold::gate::build(outside, &f.store, &f.scope, "acme", space, &f.parent)
+					.await
+					.unwrap()
 			},
 		))
 	};

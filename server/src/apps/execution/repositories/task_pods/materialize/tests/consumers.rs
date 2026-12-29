@@ -25,6 +25,7 @@ use crate::database::{native::Transaction, test_root};
 use aidash_application::{scratch::space_base::SpaceBaseRepository as _, tenancy::TenancyScope};
 use aidash_domain::agent_result::{Notify, PodNotice};
 use aidash_domain::{
+	Task,
 	deliverable::Completion,
 	scratch::{
 		fold::FoldResult,
@@ -1205,9 +1206,73 @@ async fn a_fold_never_reads_a_copy_from_before_its_completion(
 	assert_eq!(outcome().await, eligible(&rig));
 }
 
-/// The gate looks at what the Fold will read: the copy the completion asked for,
-/// of the Task itself and of the parent its files go into. While that copy is
-/// being taken, an older one is not looked at in its place (#2710).
+/// A Task may complete while its Layer is being saved. No other copy is asked
+/// for then: its Fold reads the final one, before the volume is gone.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_layer_that_was_being_saved_is_folded_from_its_final_copy(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	seed(&rig).await;
+	let (task, layer) = running_layer(&rig).await;
+	let early = save_copy(&rig, layer, &drafted(&rig), true).await;
+	request(&rig, layer, early).await;
+	let now = lifecycle::clock(Utc::now());
+	let saving = rig.step(layer, Event::Wait, now).await.step.slot.layer;
+	assert_eq!(saving.state, LayerState::Saving);
+
+	complete_unfolded(&rig, task).await;
+	drain(&rig).await;
+	ready(&rig, early).await;
+	assert!(rig.rows(layer).await.layer.fold_pending);
+
+	let last = CheckpointKey::Final(saving.task_generation);
+	upload(&rig, layer, last, &every_kind(&rig), true).await;
+	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Releasing);
+	// The first pass asks for the tree of that copy, the second one reads it.
+	drain(&rig).await;
+	assert!(rig.rows(layer).await.layer.fold_pending);
+	drain(&rig).await;
+	assert!(!rig.rows(layer).await.layer.fold_pending);
+	assert_eq!(current_files(&rig).await, eligible(&rig));
+}
+
+/// What the gate in front of `task`'s completion prepares now.
+async fn look(rig: &Rig, task: &Task) -> crate::Result<fold::gate::Prepared> {
+	test_root(async |outside| {
+		fold::gate::build(outside, &rig.store, &rig.scope, "acme", rig.space, task).await
+	})
+	.await
+}
+
+async fn waits(rig: &Rig, task: &Task) -> bool {
+	matches!(look(rig, task).await, Err(crate::Error::TransactionPending))
+}
+
+/// Complete `task` with what an earlier [`look`] prepared, as its Run does.
+async fn commit(rig: &Rig, task: &Task, prepared: &fold::gate::Prepared) -> crate::Result<()> {
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	prepared.lock(&mut tx).await.unwrap();
+	let mut completion = complete_in(rig, &mut tx, task.id).await;
+	prepared
+		.commit(&rig.store, &mut tx, task, &mut completion)
+		.await?;
+	tx.commit().await.unwrap();
+	Ok(())
+}
+
+async fn stored(rig: &Rig, task: Uuid) -> Task {
+	test_root(async |outside| rig.store.task(outside, &rig.scope, task).await)
+		.await
+		.unwrap()
+}
+
+/// The gate looks at what a Layer holds once no sandbox writes to it, of the
+/// Task itself and of the parent its files go into. It neither looks at an older
+/// copy in its place nor asks for one: the Fold must find no copy named after its
+/// completion that was taken before the completion (#2710).
 #[rstest::rstest]
 #[case::of_the_task(false)]
 #[case::of_its_parent(true)]
@@ -1229,50 +1294,26 @@ async fn the_gate_never_looks_at_a_copy_from_before_the_completion(
 	} else {
 		owner
 	};
-	let task = test_root(async |outside| rig.store.task(outside, &rig.scope, id).await)
-		.await
-		.unwrap();
-	let message = Completion::message_id(id, &format!("complete-{id}"));
-	let look = async || {
-		test_root(async |outside| {
-			fold::gate::build(
-				outside, &rig.store, &rig.scope, "acme", rig.space, &task, message,
-			)
-			.await
-		})
-		.await
-	};
-	let waits = async || matches!(look().await, Err(crate::Error::TransactionPending));
+	let task = stored(&rig, id).await;
 
-	assert!(waits().await, "the sandbox still runs");
-	let now = lifecycle::clock(Utc::now());
-	let stopped = ObservationKind::PodGone {
-		uid: "uid-1".into(),
-		reason: PodEndReason::Stopped,
-	};
-	rig.step(layer, observed(&placed, stopped, now), now).await;
-	assert!(waits().await, "only the older copy is saved");
-	let asked = rig
+	assert!(waits(&rig, &task).await, "the sandbox still runs");
+	let copies: Vec<_> = rig
 		.rows(layer)
 		.await
 		.checkpoints
-		.into_iter()
-		.find(|row| row.state == CheckpointState::Pending.as_str())
-		.expect("the gate asked for a copy")
-		.id;
-	upload_copy(&rig, layer, asked, &every_kind(&rig), true).await;
-	assert!(waits().await, "the tree of its copy is not built yet");
+		.iter()
+		.map(|row| row.id)
+		.collect();
+	assert_eq!(copies, [early], "the gate asks for no copy");
+	stow(&rig, layer, &placed, &every_kind(&rig), true).await;
+	assert!(
+		waits(&rig, &task).await,
+		"the tree of its last copy is not built yet"
+	);
 	drain(&rig).await;
 
-	let candidate = look().await.unwrap();
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	candidate.lock(&mut tx).await.unwrap();
-	let mut completion = complete_in(&rig, &mut tx, id).await;
-	candidate
-		.commit(&rig.store, &mut tx, &task, &mut completion)
-		.await
-		.unwrap();
-	tx.commit().await.unwrap();
+	let candidate = look(&rig, &task).await.unwrap();
+	commit(&rig, &task, &candidate).await.unwrap();
 	candidate.release().await;
 	let expected = if of_its_parent {
 		seeded(&rig)
@@ -1280,6 +1321,49 @@ async fn the_gate_never_looks_at_a_copy_from_before_the_completion(
 		eligible(&rig)
 	};
 	assert_eq!(current_files(&rig).await, expected);
+}
+
+/// A parent may be resumed in another Pod between two looks at one completion of
+/// its child. The next look waits for what the parent wrote there, and what an
+/// earlier look prepared completes the child no more.
+#[rstest::rstest]
+#[tokio::test]
+async fn the_gate_never_looks_at_a_copy_from_before_the_parent_resumed(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (parent, layer, _) = stowed(&rig, &drafted(&rig), true).await;
+	let child = rig.child(parent).await;
+	let child = stored(&rig, child).await;
+	let refused = async |prepared: &fold::gate::Prepared| {
+		matches!(
+			commit(&rig, &child, prepared).await,
+			Err(crate::Error::TransactionPending)
+		)
+	};
+	assert!(
+		waits(&rig, &child).await,
+		"the tree of the parent's copy is not built yet"
+	);
+	drain(&rig).await;
+	let before = look(&rig, &child).await.unwrap();
+
+	let (_, placed) = run_layer(&rig, parent).await;
+	assert!(waits(&rig, &child).await, "the parent may write again");
+	assert!(refused(&before).await, "the parent may write again");
+	stow(&rig, layer, &placed, &every_kind(&rig), true).await;
+	assert!(
+		waits(&rig, &child).await,
+		"the tree of the parent's new copy is not built yet"
+	);
+	drain(&rig).await;
+	assert!(refused(&before).await, "the parent has written since");
+	before.release().await;
+
+	let after = look(&rig, &child).await.unwrap();
+	commit(&rig, &child, &after).await.unwrap();
+	after.release().await;
 }
 
 /// A Fold whose tree will never be built ends: the Completion Message says
