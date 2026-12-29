@@ -239,6 +239,19 @@ async fn read_wait_events(
 }
 
 impl RunStore {
+	/// Save the Run within the step and adopt what was saved. The step's Home
+	/// settles under the saved revision.
+	async fn checkpoint(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
+		*run = Store::save_run(&self.store, &self.scope, run, token, event).await?;
+		self.checkpointed
+			.store(run.revision, std::sync::atomic::Ordering::Release);
+		Ok(())
+	}
 	/// [`beside_step`] with this Run's Store and scope. No method of the store's
 	/// port opens a transaction on the step's own token (`step-lease`).
 	async fn beside<T: Send + 'static>(
@@ -473,93 +486,69 @@ impl ExecutionStore for RunStore {
 		Ok(events)
 	}
 	async fn observe_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
+		self.checkpoint(
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::SourcesObserved,
 		)
-		.await?;
-		Ok(())
+		.await
 	}
 	async fn degrade_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
+		self.checkpoint(
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::SemanticDegraded,
 		)
-		.await?;
-		Ok(())
+		.await
 	}
 	async fn recover_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
+		self.checkpoint(
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::SemanticRecovered,
 		)
-		.await?;
-		Ok(())
+		.await
 	}
 	async fn pin_skill_rendering(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
+		self.checkpoint(
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::SkillRenderingPinned,
 		)
-		.await?;
-		Ok(())
+		.await
 	}
 	async fn pin_plugin_tools(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
+		self.checkpoint(
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::PluginToolsPinned,
 		)
-		.await?;
-		Ok(())
+		.await
 	}
 	/// Keep the worker lease and adopt the saved revision before continuing judgment.
 	async fn checkpoint_goal(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
+		self.checkpoint(
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::GoalCheckpoint,
 		)
-		.await?;
-		Ok(())
+		.await
 	}
 	async fn checkpoint_memory_recall(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
+		self.checkpoint(
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::MemoryRecallPinned,
 		)
-		.await?;
-		Ok(())
+		.await
 	}
 	async fn checkpoint_mcp(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
+		self.checkpoint(
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::McpCheckpoint,
 		)
-		.await?;
-		Ok(())
+		.await
 	}
 	async fn finish_sampling(
 		&self,
@@ -2389,6 +2378,7 @@ impl<'a> Environment<'a> {
 					.and_then(|authority| authority.guard.local_authority()),
 			)
 			.with_receiver_authority(self.receiver_authority())
+			.with_checkpointed(self.run_store.checkpointed.clone())
 	}
 }
 
