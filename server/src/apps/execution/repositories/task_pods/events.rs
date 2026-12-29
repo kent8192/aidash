@@ -359,7 +359,8 @@ pub(super) async fn stop_at(
 		if input["background"] != true {
 			continue;
 		}
-		let Some(limit) = input["timeout_seconds"].as_u64() else {
+		// The admitted limit, as `pod::shell` stores it.
+		let Some(limit) = input["seconds"].as_u64() else {
 			continue;
 		};
 		let limit =
