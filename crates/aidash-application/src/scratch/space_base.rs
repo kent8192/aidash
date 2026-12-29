@@ -116,6 +116,14 @@ pub trait TaskPodDirectory: Send + Sync {
 		cleanup: bool,
 	) -> Result<(i64, Option<String>)>;
 
+	/// The Runner refusal that keeps the first Pod of `placement` from starting
+	/// and that only a person can end, while its volume has no claim (#2824).
+	async fn first_start_refusal(
+		&self,
+		outside: &mut crate::OutsideTx,
+		placement: &TaskPlacement,
+	) -> Result<Option<crate::ports::capabilities::execution_pod::RunnerRefusal>>;
+
 	async fn placements(
 		&self,
 		outside: &mut crate::OutsideTx,

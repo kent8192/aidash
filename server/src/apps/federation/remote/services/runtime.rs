@@ -634,6 +634,9 @@ pub struct Home {
 	/// Subnodes use it; every call that would act on the Home's Thread still goes to the Home
 	/// as a command, so it never fills `authority`.
 	pub(crate) receiver: Option<crate::authorization::execution::WorkerAuthority>,
+	/// The Run revision of the last checkpoint this step saved, 0 before the
+	/// first. `run` keeps the revision the step began with.
+	checkpointed: std::sync::Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl Home {
@@ -775,6 +778,7 @@ impl Home {
 			execution: Some(run),
 			authority: None,
 			receiver: None,
+			checkpointed: Default::default(),
 		}
 	}
 	pub(crate) fn with_authority(
@@ -791,6 +795,23 @@ impl Home {
 	) -> Self {
 		self.receiver = receiver;
 		self
+	}
+	/// Follow the checkpoints that the step saves, so that a settlement is
+	/// checked against the revision the same worker saved last.
+	pub(crate) fn with_checkpointed(
+		mut self,
+		checkpointed: std::sync::Arc<std::sync::atomic::AtomicI64>,
+	) -> Self {
+		self.checkpointed = checkpointed;
+		self
+	}
+	/// The Run as the worker that settles it knows it.
+	fn settling_writer(&self) -> RunMetadata {
+		let mut writer = self.run.clone();
+		writer.revision = writer
+			.revision
+			.max(self.checkpointed.load(std::sync::atomic::Ordering::Acquire));
+		writer
 	}
 	/// The authority core tools and Subnode operations run under: the local Run's own, or the
 	/// receiver authority of a Run executing for another Home.
@@ -2027,7 +2048,7 @@ impl Home {
 		crate::apps::execution::models::Run::worker_context(&mut **tx).await?;
 		let frozen = terminal::freeze_in(
 			&mut **tx,
-			&self.run,
+			&self.settling_writer(),
 			phase,
 			&ending,
 			SettlementVersion::advertised(&capability),
@@ -2832,6 +2853,7 @@ impl Home {
 			execution: None,
 			authority: None,
 			receiver: None,
+			checkpointed: Default::default(),
 		}
 	}
 }

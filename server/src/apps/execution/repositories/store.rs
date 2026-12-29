@@ -63,6 +63,8 @@ pub struct RunStore {
 		std::sync::Arc<std::sync::Mutex<Vec<aidash_application::context::offload::JournalRange>>>,
 	/// A Journal Query answer was saved, so its Runner receipt can be sent.
 	pub(crate) receipt_due: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	/// The Run revision of the step's last checkpoint, 0 before the first.
+	pub(crate) checkpointed: std::sync::Arc<std::sync::atomic::AtomicI64>,
 }
 
 pub(crate) struct ThreadInsert<'a> {
@@ -686,6 +688,7 @@ impl Store {
 			scope,
 			offloaded: Default::default(),
 			receipt_due: Default::default(),
+			checkpointed: Default::default(),
 		}
 	}
 
@@ -764,7 +767,9 @@ impl Store {
 		// derived runtimes. They do not run the execution worker.
 		store.process_recovery_pool = Some(store.pool.clone());
 		store.standalone_gateway = true;
-		Ok(store)
+		// A gateway serves untrusted traffic, and its role may not read the
+		// placement of a Node (#2829).
+		Ok(store.with_journal_cache(std::sync::Arc::new(crate::cache::JournalCache::off())))
 	}
 
 	async fn from_pools(
@@ -906,6 +911,7 @@ impl Store {
 	pub fn with_journal_cache(mut self, cache: std::sync::Arc<crate::cache::JournalCache>) -> Self {
 		self.pool = self.pool.with_journal_cache(cache.clone());
 		self.control_pool = self.control_pool.with_journal_cache(cache.clone());
+		self.restoration_pool = self.restoration_pool.with_journal_cache(cache.clone());
 		self.process_recovery_pool = self
 			.process_recovery_pool
 			.map(|pool| pool.with_journal_cache(cache.clone()));
@@ -7344,6 +7350,8 @@ tx.as_mut(),
 								&format!("{key}:reconcile"),
 							)
 							.await?;
+						// The retries belong to the attempt that ends here.
+						run_owned.recovery.retry = None;
 						run_owned.state =
 							RunState::Waiting(Box::new(WaitingState::Reconciliation {
 								request_id: h.id,

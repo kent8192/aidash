@@ -110,11 +110,21 @@ async fn ten_items_wait_until_the_recipient_accepts_the_first_result(
 	);
 
 	accepts.store(true, Ordering::SeqCst);
-	let q = tick_until_queue(&s, "every item completed", |q| {
-		assert!(n(q, "running") <= 1, "one item at a time: {q}");
-		n(q, "completed") == 11
-	})
-	.await;
+	// The recipient's own Goal check runs in the evaluation pass, so the host
+	// keeps evaluating while the workers advance.
+	let worker = worker(&s);
+	let mut rounds = 0;
+	let q = loop {
+		let q = queue(&s).await;
+		assert!(n(&q, "running") <= 1, "one item at a time: {q}");
+		if n(&q, "completed") == 11 {
+			break q;
+		}
+		rounds += 1;
+		assert!(rounds <= 400, "every item completed: {q}");
+		tick(&worker).await;
+		evaluate(&s).await;
+	};
 	assert_eq!(q["pilot"]["status"], "verified", "{q}");
 	assert_eq!(events(&s, "work_queue.pilot_verified").await, 1);
 }

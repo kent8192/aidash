@@ -2333,8 +2333,8 @@ async fn job_claim(pool: &sqlx::PgPool, job: Uuid) -> (String, Option<Uuid>) {
 		.unwrap()
 }
 
-/// #2079. Hold both jobs inside Claimed::read, then let only B reach
-/// MemoryModels::extract while A still owns its transaction.
+/// #2079. A job that cannot read its source Thread holds up neither the provider
+/// dispatch nor the settlement of its sibling, and runs once the Thread is free.
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dreaming_sweep_isolates_provider_dispatch_from_a_sibling_read(
@@ -2346,45 +2346,6 @@ async fn dreaming_sweep_isolates_provider_dispatch_from_a_sibling_read(
 	use reinhardt::query::{
 		Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 	};
-	async fn hold(
-		pool: &aidash_server::database::native::Pool,
-		thread: Uuid,
-	) -> (aidash_server::database::native::Transaction, i32) {
-		let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
-		let pid = aidash_server::database::lock_order::scalar_one::<i32>(
-			&mut *tx,
-			aidash_server::database::lock_order::LockResource::Threads,
-			vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
-			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
-			None,
-			Query::select()
-				.expr(Expr::cust("pg_backend_pid()"))
-				.from("threads")
-				.and_where(Expr::col("id").eq(Expr::value(thread)))
-				.to_owned(),
-		)
-		.await
-		.unwrap();
-		(tx, pid)
-	}
-	async fn blocked(pool: &sqlx::PgPool, pid: i32) {
-		let query = Query::select()
-			.expr(Expr::value(1))
-			.from("pg_stat_activity")
-			.and_where(SimpleExpr::CustomWithExpr(
-				"? = ANY(pg_blocking_pids(pid))".into(),
-				vec![Expr::value(pid).into()],
-			))
-			.to_string(PostgresQueryBuilder);
-		while sqlx::query(&query)
-			.fetch_optional(pool)
-			.await
-			.unwrap()
-			.is_none()
-		{
-			tokio::time::sleep(Duration::from_millis(10)).await;
-		}
-	}
 	let b = Batching::new(runtime, scripted_model, 1).await;
 	let pool = b.f.store.pool.fixture_driver().clone();
 	let thread = async |id| {
@@ -2397,7 +2358,6 @@ async fn dreaming_sweep_isolates_provider_dispatch_from_a_sibling_read(
 	};
 	let a = thread(b.task).await;
 	let second = thread(b.new_task().await).await;
-	let stop = thread(b.new_task().await).await;
 	let duty = b.enable_hosted_memory(a).await;
 	let cursor: i64 = sqlx::query_scalar(
 		&Query::select()
@@ -2419,19 +2379,42 @@ async fn dreaming_sweep_isolates_provider_dispatch_from_a_sibling_read(
 	let second_text = "The beta release uses the green channel.";
 	let first = post_memory_source(&b, &b.token, a, first_text).await;
 	let other = post_memory_source(&b, &b.token, second, second_text).await;
-	post_memory_source(&b, &b.token, stop, "End of discovery page.").await;
 
-	// Interrupt discovery at the third source after both target enqueues
-	// commit. The next sweep recovers the persisted jobs.
-	let mut sweeps = tokio::task::JoinSet::new();
 	let sweep = || {
 		let store = b.f.store.clone();
 		async move { aidash_server::semantic::worker::sweep(&store).await }
 	};
 	tokio::time::timeout(Duration::from_secs(60), async {
-		let (gate, pid) = hold(&b.f.store.pool, stop).await;
+		// Interrupt the sweep between its discovery and its dispatch, where it
+		// prunes the closing prefixes. The next sweep recovers the persisted jobs.
+		let mut gate = pool.begin().await.unwrap();
+		// LOCK TABLE is a fixture synchronization command without a Query builder.
+		sqlx::query("LOCK TABLE memory_closing_prefixes IN SHARE MODE")
+			.execute(&mut *gate)
+			.await
+			.unwrap();
+		let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+			.fetch_one(&mut *gate)
+			.await
+			.unwrap();
+		let mut sweeps = tokio::task::JoinSet::new();
 		sweeps.spawn(sweep());
-		blocked(&pool, pid).await;
+		let blocked = Query::select()
+			.expr(Expr::value(1))
+			.from("pg_stat_activity")
+			.and_where(SimpleExpr::CustomWithExpr(
+				"? = ANY(pg_blocking_pids(pid))".into(),
+				vec![Expr::value(pid).into()],
+			))
+			.to_string(PostgresQueryBuilder);
+		while sqlx::query(&blocked)
+			.fetch_optional(&pool)
+			.await
+			.unwrap()
+			.is_none()
+		{
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
 		sweeps.shutdown().await;
 		gate.rollback().await.unwrap();
 		let jobs = Query::select()
@@ -2465,24 +2448,44 @@ async fn dreaming_sweep_isolates_provider_dispatch_from_a_sibling_read(
 				})
 				.count()
 		};
-		let (a_lock, a_pid) = hold(&b.f.store.pool, a).await;
-		let (b_lock, b_pid) = hold(&b.f.store.pool, second).await;
+		let mut held = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::scalar_one::<i32>(
+			&mut *held,
+			aidash_server::database::lock_order::LockResource::Threads,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(a)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			None,
+			Query::select()
+				.expr(Expr::cust("1"))
+				.from("threads")
+				.and_where(Expr::col("id").eq(Expr::value(a)))
+				.to_owned(),
+		)
+		.await
+		.unwrap();
 		sweeps.spawn(sweep());
-		blocked(&pool, a_pid).await;
-		blocked(&pool, b_pid).await;
-		for id in [a_job, b_job] {
-			assert_eq!(job_claim(&pool, id).await.0, "running");
-		}
-		b_lock.rollback().await.unwrap();
-		while job_claim(&pool, b_job).await.0 == "running" {
+		while job_claim(&pool, b_job).await.0 != "complete" {
 			tokio::time::sleep(Duration::from_millis(10)).await;
 		}
-		assert_eq!(job_claim(&pool, b_job).await.0, "complete");
 		assert_eq!((calls(first_text), calls(second_text)), (0, 1));
-		assert_eq!(job_claim(&pool, a_job).await.0, "running");
-		a_lock.rollback().await.unwrap();
+		let waiting = job_claim(&pool, a_job).await.0;
+		assert!(
+			matches!(waiting.as_str(), "pending" | "running"),
+			"{waiting}"
+		);
+		held.rollback().await.unwrap();
 		sweeps.join_next().await.unwrap().unwrap().unwrap();
-		assert_eq!(job_claim(&pool, a_job).await.0, "complete");
+		// The sweep may have put the job off before the Thread was free.
+		while job_claim(&pool, a_job).await.0 != "complete" {
+			let due = Query::update()
+				.table("memory_engine_jobs")
+				.value("next_attempt", chrono::Utc::now())
+				.and_where(Expr::col("id").eq(Expr::value(a_job)))
+				.and_where(Expr::col("state").eq("pending"))
+				.to_string(PostgresQueryBuilder);
+			sqlx::query(&due).execute(&pool).await.unwrap();
+			sweep().await.unwrap();
+		}
 		assert_eq!((calls(first_text), calls(second_text)), (1, 1));
 	})
 	.await

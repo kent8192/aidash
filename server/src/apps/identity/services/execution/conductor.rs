@@ -631,12 +631,21 @@ async fn check(
 				let mut needs_image = readers.contains(id.as_str());
 				let mut selection = None;
 				if let Some(model_ref) = actual_model {
-					// A pinned Model is a dependency of the named Agent. A
+					// A pinned Model is a dependency of the named Agent on this
+					// Node (ADR 0095). The Conductor's subject chain names only the
+					// requester, so the Agent's subject is spelled out here. A
 					// caller-selected Model still requires the caller's own approval.
-					let consumer = entry
-						.as_ref()
-						.filter(|_| pinned.is_some())
-						.map(EntityRef::from);
+					let consumer = match entry.as_ref().filter(|_| pinned.is_some()) {
+						Some(agent) => {
+							let node = store.deployment.node(access.catalog_node().await?);
+							Some(aidash_domain::qualified_agent(
+								&node,
+								&agent.id,
+								&agent.version,
+							))
+						}
+						None => None,
+					};
 					let resolved: Result<_> =
 						aidash_application::authorization::catalog::resolve_for(
 							&mut crate::bootstrap::catalog_scope(access),

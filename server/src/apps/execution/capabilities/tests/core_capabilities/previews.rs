@@ -111,11 +111,12 @@ async fn gateway(c: &CoreFixture) -> std::sync::Arc<dyn aidash_application::prev
 	))
 	.await
 	.unwrap();
-	let store = aidash_server::store::Store::from_pool(pool, c.f.config.deployment.clone())
-		.await
-		.unwrap()
-		.with_dashboard_policy(c.f.config.dashboard_policy())
-		.with_preview(Some("localhost".into()), Some(3000));
+	let store =
+		aidash_server::store::Store::from_gateway_pool(pool.into(), c.f.config.deployment.clone())
+			.await
+			.unwrap()
+			.with_dashboard_policy(c.f.config.dashboard_policy())
+			.with_preview(Some("localhost".into()), Some(3000));
 	preview_gateway_for_test(store, "localhost")
 }
 

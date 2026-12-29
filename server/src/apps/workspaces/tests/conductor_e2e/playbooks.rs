@@ -1345,8 +1345,9 @@ async fn playbook_open_person_seat_needs_requester_confirmation(
 	}
 }
 
+// 0.1.3 and older have no Exposure policy, so their Runs end with
+// `exposure_retired` (ADR 0250).
 #[rstest::rstest]
-#[case("0.1.3")]
 #[case("0.1.4")]
 #[case("0.1.5")]
 #[case("0.1.6")]

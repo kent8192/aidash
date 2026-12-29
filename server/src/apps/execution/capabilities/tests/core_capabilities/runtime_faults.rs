@@ -64,8 +64,8 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 	let (status,op)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"code":"private_value=91\nfrom pathlib import Path\nPath('kept.txt').write_text('kept')"})).await;
 	assert_eq!(status, 200, "{op}");
 	let first = operation_until(&c, run.id, "python", &op["operation_id"], &["completed"]).await;
-	// Age only this Run's Task Pod journal so the real idle monitor stops the
-	// Pod. The next Python call observes the stopped heap as a session reset.
+	// Age only this Run's Task Pod journal, from which the Runner reports the
+	// idle time. The next Python call observes the stopped heap as a session reset.
 	use aidash_application::scratch::space_base::TaskPodDirectory;
 	let runner =
 		c.f.store
@@ -131,44 +131,27 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 	.await
 	.expect("completed command must finish its idle activity update");
 	value["last_command_at"] = json!(chrono::Utc::now().timestamp() - 600);
-	let pod_uid = value["admitted_pod_uid"]
-		.as_str()
-		.expect("admitted Pod UID");
 	let temporary = path_on_disk.with_extension("idle-test");
 	std::fs::write(&temporary, serde_json::to_vec(&value).unwrap()).unwrap();
 	std::fs::rename(&temporary, &path_on_disk).unwrap();
-	// The idle monitor and the lease reconcile share the cluster with the
+	// The Layer gives up its volume only after the Runner confirmed the stop
+	// and the final copy is saved. The stop shares the cluster with the
 	// remaining cases, so allow the same budget the operation waits use.
 	tokio::time::timeout(std::time::Duration::from_secs(600), async {
-		loop {
-			let journal: Value =
-				serde_json::from_slice(&std::fs::read(&path_on_disk).unwrap()).unwrap();
-			if journal["terminated_pods"]
-				.as_array()
-				.is_some_and(|pods| pods.iter().any(|pod| pod.as_str() == Some(pod_uid)))
-			{
-				let current =
-					test_root(async |outside| c.f.store
-						.placements(outside, Some(space), Some(run.id), None)
-						.await).await
-						.unwrap();
-				if current.iter().any(|pod| {
-					pod.fence.pod_id == placement.fence.pod_id
-						&& pod.fence.pod_generation > placement.fence.pod_generation
-				}) {
-					break;
-				}
-			}
+		while !test_root(async |outside| {
+			c.f.store
+				.placements(outside, Some(space), Some(run.id), None)
+				.await
+		})
+		.await
+		.unwrap()
+		.is_empty()
+		{
 			tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 		}
 	})
 	.await
-	.unwrap_or_else(|error| {
-		panic!(
-			"idle monitor and lease reconciliation must retire the admitted Pod generation: {error}; journal: {}",
-			std::fs::read_to_string(&path_on_disk).unwrap()
-		)
-	});
+	.expect("a Pod that reported ten idle minutes must stop and leave a saved Layer");
 	let (status,reset)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"expected_session_id":first["session_id"],"code":"raise RuntimeError('stale code executed')"})).await;
 	assert_eq!(status, 200, "{reset}");
 	let reset = operation_until(&c, run.id, "python", &reset["operation_id"], &["failed"]).await;

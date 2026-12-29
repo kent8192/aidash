@@ -79,7 +79,7 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Condition, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -158,15 +158,27 @@ impl Stream {
 			.await
 			.map_err(framework)
 	}
-	pub(crate) async fn committed_range(
-		&self,
+	/// The committed events of one tenant's streams from the first sequence of
+	/// each range through its last, in sequence order and in one statement.
+	pub(crate) async fn committed_ranges(
 		tx: &mut dyn TransactionExecutor,
-		min_sequence: i64,
-		max_sequence: i64,
-	) -> Result<Vec<JournalEvent>> {
-		if max_sequence < min_sequence {
-			return Ok(Vec::new());
+		tenant: &str,
+		ranges: &BTreeMap<Uuid, (i64, i64)>,
+	) -> Result<BTreeMap<Uuid, Vec<JournalEvent>>> {
+		let mut by_stream = BTreeMap::<Uuid, Vec<JournalEvent>>::new();
+		if ranges.is_empty() {
+			return Ok(by_stream);
 		}
+		let wanted = ranges
+			.iter()
+			.fold(Condition::any(), |any, (subnode, (min, max))| {
+				any.add(
+					Condition::all()
+						.add(Expr::col("subnode").eq(Expr::value(*subnode)))
+						.add(Expr::col("sequence").gte(Expr::value(*min)))
+						.add(Expr::col("sequence").lte(Expr::value(*max))),
+				)
+			});
 		let (sql, values) = Query::select()
 			.columns(
 				[
@@ -182,20 +194,18 @@ impl Stream {
 				.map(Alias::new),
 			)
 			.from(Alias::new("subnode_journal_events"))
-			.and_where(Expr::col("tenant").eq(Expr::value(self.tenant.clone())))
-			.and_where(Expr::col("subnode").eq(Expr::value(self.subnode)))
-			.and_where(Expr::col("sequence").gte(Expr::value(min_sequence)))
-			.and_where(Expr::col("sequence").lte(Expr::value(max_sequence)))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+			.cond_where(wanted)
 			.and_where(crate::database::native::committed_row(None))
+			.order_by(Alias::new("subnode"), reinhardt::query::Order::Asc)
 			.order_by(Alias::new("sequence"), reinhardt::query::Order::Asc)
 			.build(PostgresQueryBuilder);
-		let rows = tx.fetch_all(&sql, convert_values(values)).await?;
-		rows.into_iter()
-			.map(|row| {
-				let row = reinhardt::db::orm::QueryRow::from_backend_row(row);
-				serde_json::from_value(row.data).map_err(Error::from)
-			})
-			.collect()
+		for row in tx.fetch_all(&sql, convert_values(values)).await? {
+			let row = reinhardt::db::orm::QueryRow::from_backend_row(row);
+			let event: JournalEvent = serde_json::from_value(row.data)?;
+			by_stream.entry(event.subnode).or_default().push(event);
+		}
+		Ok(by_stream)
 	}
 	pub(crate) async fn uncommitted_rows(
 		&self,

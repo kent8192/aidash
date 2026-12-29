@@ -241,6 +241,8 @@ struct State {
 	invocations: Mutex<BTreeMap<String, (String, Option<Value>)>>,
 	agent_refusals: Mutex<std::collections::BTreeSet<String>>,
 	invocation_reasons: Mutex<BTreeMap<String, String>>,
+	/// The retry count that each dispatch saved with the Run.
+	dispatched_retries: Mutex<Vec<Option<u32>>>,
 	invocation_delivery_counts: Mutex<BTreeMap<String, u32>>,
 	invocation_delivery_pending: Mutex<std::collections::BTreeSet<String>>,
 	reconciliation_prompts: Mutex<Vec<String>>,
@@ -864,9 +866,11 @@ impl ExecutionStore for Backend {
 		input: &Value,
 		replay_safe: bool,
 	) -> Result<InvocationOutcome> {
-		let _ = (run, name, input, replay_safe);
+		let _ = (name, input, replay_safe);
 		assert_eq!(token, self.0.token);
 		self.record("invocation.start");
+		let retry = run.recovery.retry.as_ref().map(|retry| retry.count);
+		self.0.dispatched_retries.lock().unwrap().push(retry);
 		let mut invocations = self.0.invocations.lock().unwrap();
 		let unexecuted = invocations.get(key).is_none_or(|(status, _)| {
 			status == "REFUSED"
@@ -2777,6 +2781,7 @@ fn fixture() -> Fixture {
 		invocations: Mutex::new(BTreeMap::new()),
 		agent_refusals: Mutex::default(),
 		invocation_reasons: Mutex::new(BTreeMap::new()),
+		dispatched_retries: Mutex::default(),
 		invocation_delivery_counts: Mutex::new(BTreeMap::new()),
 		invocation_delivery_pending: Mutex::new(Default::default()),
 		reconciliation_prompts: Mutex::new(vec![]),
@@ -13458,4 +13463,43 @@ fn committed_wait_validates_committed_waiting_receipts() {
 		),
 		None
 	);
+}
+
+/// A dispatch saves the Run before the call can fail, so the bounded retries
+/// only end when that save keeps their count (#2824).
+#[rstest]
+#[tokio::test]
+async fn a_dispatch_keeps_the_retry_count_until_the_step_ends(mut fixture: Fixture) {
+	let tool = Scripted::new(
+		ToolSpec {
+			name: "probe".into(),
+			description: "Probe".into(),
+			parameters: json!({"type":"object"}),
+		},
+		"workspace_read",
+	);
+	*tool.outputs.lock().unwrap() = [json!({"ok": true})].into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert("probe".into(), tool.clone());
+	respond(&mut fixture.run, vec![call("probe", "probe", json!({}))]);
+	fixture.run.recovery.retry = Some(aidash_domain::RetryState {
+		count: 3,
+		at: chrono::Utc::now(),
+		waits: 0,
+	});
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert_eq!(tool.invocations(), 1);
+	assert_eq!(
+		*fixture.backend.0.dispatched_retries.lock().unwrap(),
+		[Some(3)]
+	);
+	let (event, saved) = last_write(&fixture);
+	let kind = aidash_domain::run_state::RunEventKind::ToolRecorded;
+	assert_eq!(event, kind.as_str());
+	let ended = saved.worker_snapshot(kind).unwrap();
+	assert_eq!(ended.pending["recovery"]["retry"], Value::Null);
 }

@@ -42,7 +42,8 @@ pub(super) struct LeaseKey {
 	pub(super) job_id: Uuid,
 	pub(super) run_id: Uuid,
 	pub(super) task_id: Uuid,
-	pub(super) control_revision: i64,
+	/// `None` when the publication does not depend on the Run's control.
+	pub(super) control_revision: Option<i64>,
 	pub(super) attempts: i64,
 	pub(super) owner_token: Uuid,
 	pub(super) fence: Option<aidash_domain::scratch::execution_pod::ExecutionFence>,
@@ -395,7 +396,7 @@ impl<'a> Claim<'a> {
 			job_id: self.job.id,
 			run_id: self.job.run_id,
 			task_id: self.job.task_id,
-			control_revision: self.job.plan.control_revision,
+			control_revision: self.job.plan.fenced_revision(),
 			attempts: self.job.attempts,
 			owner_token: self.owner_token,
 			fence: self.job.plan.fence,

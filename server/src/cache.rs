@@ -480,6 +480,7 @@ pub struct JournalCache {
 	ttl: Option<Duration>,
 	history_generation: u64,
 	stats: Arc<CacheStats>,
+	off: bool,
 }
 
 impl Default for JournalCache {
@@ -495,6 +496,19 @@ impl JournalCache {
 		Self::in_memory(config.ttl, config.history_generation)
 	}
 
+	/// A handle that keeps nothing, for a process whose database role may not
+	/// read the Directory placement that every cache key carries.
+	pub(crate) fn off() -> Self {
+		Self {
+			off: true,
+			..Self::in_memory_default()
+		}
+	}
+
+	pub(crate) fn is_off(&self) -> bool {
+		self.off
+	}
+
 	/// Create a local-only `InMemoryCache`.
 	pub fn in_memory(ttl: Option<Duration>, history_generation: u64) -> Self {
 		Self {
@@ -502,6 +516,7 @@ impl JournalCache {
 			ttl,
 			history_generation,
 			stats: Arc::new(CacheStats::default()),
+			off: false,
 			cleanup: Arc::default(),
 			pointer_lock: Arc::default(),
 		}
@@ -523,6 +538,7 @@ impl JournalCache {
 			ttl,
 			history_generation,
 			stats: Arc::new(CacheStats::default()),
+			off: false,
 			cleanup: Arc::default(),
 			pointer_lock: Arc::default(),
 		})
@@ -560,6 +576,7 @@ impl JournalCache {
 			ttl,
 			history_generation,
 			stats: Arc::new(CacheStats::default()),
+			off: false,
 			cleanup: Arc::default(),
 			pointer_lock: Arc::default(),
 		}
@@ -574,6 +591,7 @@ impl JournalCache {
 			ttl: self.ttl,
 			history_generation,
 			stats: self.stats.clone(),
+			off: self.off,
 		}
 	}
 

@@ -539,7 +539,9 @@ async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
 				i.content
 					.starts_with("Aidash notice [work_queue_wave_settled]")
 					&& i.content.contains(r#""queue":"big""#)
-			}) {
+			}) && scenario.card().await["task_plan"]["plan"]["entries"]["batch"]["execution"]
+			== "finished"
+		{
 			break inputs;
 		}
 		assert!(

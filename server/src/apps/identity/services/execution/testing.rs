@@ -4,7 +4,7 @@
 //! retirement path without driving the Conductor through a model call. They
 //! are not production entry points: no route calls them.
 use super::{Access, Error, Federation, Result, conductor};
-use crate::apps::execution::repositories::external_agent_profiles as profiles;
+use crate::apps::execution::repositories::{external_agent_profiles as profiles, settle};
 use crate::apps::identity::services::{identity::SubjectIdentity, interaction};
 use crate::apps::workspaces::repositories::goals;
 use crate::database::fixture::PoolFixture as _;
@@ -14,6 +14,11 @@ use aidash_domain::{
 };
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use std::{
+	collections::HashMap,
+	sync::{LazyLock, Mutex, PoisonError},
+	time::Instant,
 };
 use uuid::Uuid;
 
@@ -224,7 +229,8 @@ pub async fn delegate_external(
 
 impl super::Step {
 	/// Run the worker copy and pause between its transaction and the
-	/// attempt to restore the original step lease.
+	/// attempt to restore the original step lease. The copy takes the lease
+	/// first, as a step that calls tools holds it.
 	pub async fn drive_copy(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -232,8 +238,9 @@ impl super::Step {
 		input: serde_json::Value,
 		before_restore: impl std::future::Future<Output = ()> + Send,
 	) -> Result<serde_json::Value> {
-		self.0
-			.authority()
+		let authority = self.0.authority();
+		authority.take_back(outside).await?;
+		authority
 			.drive_tool_before_restore(
 				outside,
 				store,
@@ -511,7 +518,28 @@ pub async fn work_queue_evaluation_pass(
 	f: &Federation,
 	now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-	conductor::work_queues::evaluation_pass_at(f, now).await
+	conductor::work_queues::evaluation_pass_at(f, now).await?;
+	sweep_card_writer(f).await
+}
+
+/// What the server's own [`settle::sweep`] does beside the queue evaluation: start
+/// the Card Writer again where an earlier turn gave up or was not started.
+async fn sweep_card_writer(f: &Federation) -> Result<()> {
+	static SWEPT: LazyLock<Mutex<HashMap<Uuid, Instant>>> = LazyLock::new(Default::default);
+	let waiting = test_root(async |outside| settle::waiting(outside, &f.store).await).await?;
+	for (tenant, card) in waiting {
+		{
+			let mut swept = SWEPT.lock().unwrap_or_else(PoisonError::into_inner);
+			let first_seen = *swept.entry(card).or_insert_with(Instant::now);
+			if first_seen.elapsed() < settle::SWEEP_EVERY {
+				continue;
+			}
+			swept.insert(card, Instant::now());
+		}
+		let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
+		settle::start(f.clone(), scope, card);
+	}
+	Ok(())
 }
 
 /// The coordinator of one external account (ADR 0252 §6), called as the sign-in

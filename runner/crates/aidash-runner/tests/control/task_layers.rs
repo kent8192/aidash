@@ -276,6 +276,49 @@ async fn a_busy_pod_is_not_quiescent_and_an_idle_pod_stays_live_for_checkpoint()
 	assert_eq!(answer, json!({"quiescent": true}));
 }
 
+/// The server stops a Pod by the idle time the Runner reports (ADR 0181). A
+/// command holds the Pod, and what an ended command left behind does not.
+#[tokio::test]
+async fn the_snapshot_reports_how_long_a_pod_ran_no_command() {
+	let rig = Rig::new().await;
+	let idle = async || {
+		let poll = "/v3/task-pods/observations?boot=00000000-0000-0000-0000-000000000000&after=0";
+		let reply = rig.server.call(poll, None).await;
+		reply["snapshot"]["pods"][0]["idle_seconds"].clone()
+	};
+	let (pod, _) = rig.running().await;
+	assert!(idle().await.as_u64().unwrap() < 60);
+
+	let submit = request("command_submit");
+	let id = submit["body"]["operation_id"].as_str().unwrap().to_owned();
+	accepted(&rig.server, &submit).await;
+	let age = || {
+		let placement = &submit["body"]["placement"];
+		let id = placement["pod_id"].as_str().unwrap();
+		let journal = rig.root.path().join(format!(
+			"task-pods/{id}/task-{id}-1/execution-v2-spaces/{pod}.json"
+		));
+		let mut state: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+		let last = state["last_command_at"].as_f64().unwrap();
+		state["last_command_at"] = json!(last - 600.);
+		fs::write(&journal, state.to_string()).unwrap();
+	};
+	age();
+	assert_eq!(idle().await, 0, "a command holds the Pod");
+
+	*rig.cluster.leaves_processes.lock().unwrap() = Some(id.clone());
+	rig.cluster.finish(&id);
+	let mut poll = request("command_result");
+	poll["body"]["operation_id"] = json!(id);
+	let ended = accepted(&rig.server, &poll).await;
+	assert_eq!(ended["left_running"], format!("{id}.left"), "{ended}");
+	assert!(idle().await.as_u64().unwrap() < 60);
+	age();
+	assert!((600..660).contains(&idle().await.as_u64().unwrap()));
+	let answer = accepted(&rig.server, &request("layer_quiesce")).await;
+	assert_eq!(answer, json!({"quiescent": true}));
+}
+
 /// The archive is larger than any request the Runner accepts. Its first bytes
 /// reach the server directly from the live Execution Pod with zero offline
 /// reader Pods, and stopped or crashed Pods refuse with `layer_gone` (ADR 0278).
