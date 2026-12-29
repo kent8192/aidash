@@ -3466,15 +3466,18 @@ pub(crate) async fn retry_participant_in_item(
 	Ok(())
 }
 
-/// Complete every non-terminal Participant child Task under `item_task_id` before Fold.
+/// End every non-terminal Participant child Task under `item_task_id` before Fold. A
+/// seat somebody holds is completed even when its Run has not begun: its Task may have
+/// taken over the Task Layer of the seat's former one, and a Fold reads completed
+/// children only. `actor` abandons a seat that nobody has taken.
 pub(crate) async fn complete_item_participants_in_tx(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	state: &mut Saved,
 	queue_name: &str,
 	item_id: &str,
-) -> Result<Vec<Uuid>> {
-	let mut abandon = Vec::new();
+	actor: &str,
+) -> Result<()> {
 	let (exec_item_id, entries, participant_outputs) = {
 		let Some(exec) = state
 			.runtime
@@ -3482,7 +3485,7 @@ pub(crate) async fn complete_item_participants_in_tx(
 			.get(queue_name)
 			.and_then(|q| q.executions.get(item_id))
 		else {
-			return Ok(abandon);
+			return Ok(());
 		};
 		let entries: Vec<(String, Uuid, Option<Uuid>)> = exec
 			.participants
@@ -3514,8 +3517,27 @@ pub(crate) async fn complete_item_participants_in_tx(
 			}
 			continue;
 		}
-		if task.status != TaskStatus::Running || task.owner.is_none() {
-			abandon.push(task_id);
+		let Some(owner) = task.owner.clone() else {
+			super::journal::effects::apply_effects(
+				&mut **tx,
+				store,
+				&[
+					aidash_domain::topology::journal::Effect::CancelParticipantTask {
+						task: task_id,
+					},
+				],
+			)
+			.await?;
+			let cancelled = goals::task(&mut **tx, task_id, false).await?;
+			store
+				.abandon_task_in(
+					tx,
+					task_id,
+					cancelled.revision,
+					"The item met its goal before anybody took this seat.",
+					actor,
+				)
+				.await?;
 			journal_item_participant_updated(
 				store,
 				&mut **tx,
@@ -3529,8 +3551,10 @@ pub(crate) async fn complete_item_participants_in_tx(
 			)
 			.await?;
 			continue;
+		};
+		if task.status != TaskStatus::Running {
+			super::journal::effects::start_participant(&mut **tx, store, &task, &owner).await?;
 		}
-		let owner = task.owner.clone().unwrap_or_default();
 		let key = format!("wq-part-complete:{exec_item_id}:{name}:{task_id}");
 		let text = participant_outputs
 			.get(&name)
@@ -3573,7 +3597,7 @@ pub(crate) async fn complete_item_participants_in_tx(
 		)
 		.await?;
 	}
-	Ok(abandon)
+	Ok(())
 }
 
 /// Cancel active child Tasks/Runs before abandoning terminal children on `Verdict::Impossible`.
