@@ -16,7 +16,8 @@ use aidash_server::authorization::services::execution::testing::{
 use aidash_server::database::native::{query, query_scalar};
 use common::native_application as fixture;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, JoinType, OnConflict, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, TableRef,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -4488,8 +4489,9 @@ async fn joined_aidash_queue_seat_isolates_same_text_authors_and_enforces_read_r
 		Query::select()
 			.column((Alias::new("p"), Alias::new("resource_id")))
 			.from_as(Alias::new("authorization_run_inputs"), Alias::new("i"))
-			.inner_join(
-				(Alias::new("authorization_publications"), Alias::new("p")),
+			.join(
+				JoinType::InnerJoin,
+				TableRef::table_alias(Alias::new("authorization_publications"), Alias::new("p")),
 				Expr::col((Alias::new("p"), Alias::new("resource_id")))
 					.equals((Alias::new("i"), Alias::new("resource_id")))
 					.and(
