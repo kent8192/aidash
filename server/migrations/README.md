@@ -102,6 +102,11 @@ PostgreSQL evaluates a policy for the rows a statement scans. A statement withou
 scope therefore raises as soon as there is a row it could have seen, and finds
 nothing in a table that is empty for everyone.
 
+A policy with an `OR` can't narrow an index scan. A query that does more than look up
+a row by its `id` therefore names `workspace_id` itself, although the policy already
+limits what it sees. Without it PostgreSQL reads the other Workspaces' rows too and
+drops them: one measured query read 1,025 pages instead of 6.
+
 `server/src/database/policy.rs` renders these statements. The migration that
 creates a table also applies its policy, in the same transaction. The assets are
 copies of the rendering, and the test
