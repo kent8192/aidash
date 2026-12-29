@@ -1,3 +1,5 @@
+#[path = "execution/binding_authority.rs"]
+mod binding_authority;
 #[path = "execution/conductor.rs"]
 pub(crate) mod conductor;
 #[path = "execution/lease.rs"]
@@ -31,7 +33,6 @@ use crate::{
 	registry::{AgentConfig, EntityRef, Search},
 	store::Store,
 };
-use aidash_application::authorization::execution::guard::definition_changed;
 use aidash_application::capabilities::files::{scratch_access_denied, scratch_policy_changed};
 use aidash_domain::coordination::request::RequestRefusal;
 use aidash_domain::tool::outside::{Ended, OutsideRefusal, external_agent::Admission};
@@ -6307,103 +6308,6 @@ pub(in crate::apps::identity) async fn authorize_guard(
 	result.map_err(|error| access.named_since(mark, error))
 }
 
-struct SnapshotAuthority {
-	authority: WorkerAuthority,
-	run: Run,
-}
-#[async_trait::async_trait]
-impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority {
-	async fn refresh(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		run: &Run,
-	) -> aidash_application::Result<()> {
-		if run.id != self.run.id {
-			return Err(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::WrongScope,
-			));
-		}
-
-		aidash_application::authorization::tools::refresh(
-			outside,
-			&crate::bootstrap::agent_tool_repository(&self.authority, run),
-		)
-		.await?;
-		Ok(())
-	}
-
-	async fn check(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		run: &Run,
-		binding: &aidash_domain::registry::bindings::ResolvedBinding,
-	) -> aidash_application::Result<()> {
-		if run.id != self.run.id {
-			return Err(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::WrongScope,
-			));
-		}
-		let mut phase = self.authority.phase(outside).await?;
-		let result: Result<()> = async {
-			let access: &mut Access = &mut phase;
-			if binding.identity.registry_deployment != access.node_id {
-				return Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::WrongScope,
-				));
-			}
-			let current =
-				catalog::entry(access, &binding.identity.local(), "registry.read").await?;
-			let current = aidash_domain::registry::bindings::memory_defaults::as_pinned(
-				current,
-				&binding.definition,
-			);
-			if aidash_domain::registry::rules::digest(&serde_json::to_value(&current)?)
-				!= binding.digest
-			{
-				return Err(definition_changed(&binding.identity.local()).into());
-			}
-			crate::marketplace::check_pinned(access, &current).await?;
-
-			Ok(())
-		}
-		.await;
-		phase.finish(result).await.map_err(Into::into)
-	}
-	async fn check_metadata(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		run: &Run,
-		binding: &aidash_domain::registry::bindings::ResolvedBinding,
-	) -> aidash_application::Result<()> {
-		if run.id != self.run.id {
-			return Err(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::WrongScope,
-			));
-		}
-		let mut phase = self.authority.phase(outside).await?;
-		let result: Result<()> = async {
-			let access: &mut Access = &mut phase;
-			if binding.identity.registry_deployment != access.node_id {
-				return Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::WrongScope,
-				));
-			}
-			let current = aidash_domain::registry::bindings::memory_defaults::as_pinned(
-				catalog::metadata(access, &binding.identity.local()).await?,
-				&binding.definition,
-			);
-			if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?)
-				!= binding.digest
-			{
-				return Err(definition_changed(&binding.identity.local()).into());
-			}
-			Ok(())
-		}
-		.await;
-		phase.finish(result).await.map_err(Into::into)
-	}
-}
-
 /// The authority of an inference recheck, before the task that runs it has taken
 /// it. The recheck's transaction belongs to that task, not to the step that asks
 /// for it: the step goes on with its provider call meanwhile, and only the
@@ -6468,7 +6372,7 @@ impl Guard {
 	pub(crate) fn binding_authority(
 		&self,
 	) -> Arc<dyn aidash_application::ports::bindings::BindingAuthority> {
-		Arc::new(SnapshotAuthority {
+		Arc::new(binding_authority::SnapshotAuthority {
 			authority: self.authority.clone(),
 			run: self.run.clone(),
 		})
