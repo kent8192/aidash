@@ -10216,7 +10216,6 @@ async fn a_busy_budget_delays_a_reservation_without_aborting_its_attempt(
 	#[with(true, true)]
 	scoped_pair: Pair,
 ) {
-	use aidash_server::database::lock_order::{self, LockKey, LockMode, LockResource};
 	let p = scoped_pair;
 	let request: Uuid = sqlx::query_scalar(
 		&Query::select()
@@ -10227,19 +10226,17 @@ async fn a_busy_budget_delays_a_reservation_without_aborting_its_attempt(
 	.fetch_one(p.b.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	let mut other = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	lock_order::query_one(
-		other.as_mut(),
-		LockResource::GenerationBudgets,
-		vec![LockKey::Uuid(request)],
-		LockMode::Update,
-		None,
-		Query::select()
+	// The step below runs on this task, which may hold no tracked transaction.
+	let mut other = p.b.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query(
+		&Query::select()
 			.column(Alias::new("request_id"))
 			.from(Alias::new("generation_budgets"))
 			.and_where(Expr::col("request_id").eq(Expr::value(request)))
-			.to_owned(),
+			.lock(reinhardt::query::LockType::Update)
+			.to_string(PostgresQueryBuilder),
 	)
+	.execute(&mut *other)
 	.await
 	.unwrap();
 	let dispatches = async || -> Vec<String> {
