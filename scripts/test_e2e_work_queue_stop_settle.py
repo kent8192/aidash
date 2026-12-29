@@ -73,6 +73,15 @@ class ReleaseWorkerStackTests(unittest.TestCase):
             context["thread"]["tasks"].append({"id": "child", "status": "COMPLETED"})
             self.assertNotIn("tool_calls", reply())
 
+    def test_coordinator_loads_the_task_tool_before_it_creates_the_child(self):
+        fixture = stack.StackFixture(None)
+        context = {"identity": {"agent_id": "coordinator"}, "thread": {"tasks": []}}
+        body = {"tools": [{"type": "function", "function": {"name": "capability_load"}}]}
+        with patch.object(golden_path, "native_run_context", return_value=(context, [])):
+            [call] = fixture.infer(body)["choices"][0]["message"]["tool_calls"]
+        self.assertEqual(call["function"]["name"], "capability_load")
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"alias": "task_create"})
+
 
 class WorkQueueStopFixtureTests(unittest.TestCase):
     def test_conductor_script_proposes_goal_and_applies_queued_plan(self):

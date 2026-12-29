@@ -175,6 +175,7 @@ class WorkQueueStopFixture:
         else:
             text = "Participant completed."
 
+        calls = golden_path.load_first(body, history, calls)
         if "system" in body:
             content = ([{"type": "text", "text": text}] if text else []) + [
                 {"type": "tool_use", "id": c["id"], "name": c["name"], "input": c["arguments"]}
