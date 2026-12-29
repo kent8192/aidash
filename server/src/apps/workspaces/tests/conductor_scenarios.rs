@@ -8913,7 +8913,7 @@ async fn register_shell_worker(scenario: &Scenario) {
 	)
 	.await;
 	assert_eq!(status, 200, "{approved}");
-	worker.config["bindings"] = json!(offered.iter().map(|group| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":group.bundle.id,"version":group.bundle.version},"narrow":{}})).collect::<Vec<_>>());
+	worker.config["bindings"] = json!(offered.iter().map(|group| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":group.bundle.id,"version":group.bundle.version},"narrow":{},"exposure":"eager"})).collect::<Vec<_>>());
 	let entry = json!(worker);
 	let (status, registered) = common::post(
 		&scenario.app,
