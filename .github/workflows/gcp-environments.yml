@@ -224,9 +224,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # images.py builds app/postgres/sandbox from source; observer/control/edge
-        # only from the trusted checkout; nats/caddy are reviewed upstream digests.
-        image: [app, postgres, sandbox, observer, nats, control, edge, caddy]
+        # images.py builds app/sandbox from source; control/nats from the
+        # trusted checkout; caddy is a reviewed upstream digest (ADR 0276, 0277).
+        image: [app, sandbox, nats, control, caddy]
     permissions:
       contents: read
     steps:

@@ -62,7 +62,7 @@ impl Pool {
 	pub(super) fn new(driver: sqlx::PgPool, name: Option<&'static str>, fair: bool) -> Self {
 		let size = driver.options().get_max_connections() as usize;
 		let fair = fair.then(|| Arc::new(super::fair_share::FairShare::new(size)));
-		let in_flight = super::authority_change::InFlightLocks::new(driver.connect_options());
+		let in_flight = super::authority_change::InFlightLocks::new(driver.clone());
 		Self {
 			cross_cell: Arc::new(tokio::sync::Semaphore::new(size)),
 			backend: super::limits::pool_backend(
@@ -142,9 +142,9 @@ impl Pool {
 	) -> Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>> {
 		self.memory_recovery.clone()
 	}
-	pub(crate) fn require_memory_serving(&self) -> Result<()> {
+	pub(crate) async fn require_memory_serving(&self) -> Result<()> {
 		match &self.memory_recovery {
-			Some(recovery) => Ok(recovery.require_serving()?),
+			Some(recovery) => Ok(recovery.require_serving().await?),
 			None => Err(Error::SemanticUnavailable),
 		}
 	}
@@ -1151,6 +1151,9 @@ impl Execution {
 pub trait Decode: Sized {
 	fn decode(row: &Row, columns: &[&str]) -> Result<Self>;
 }
+/// A row type that finds its columns by their names. A tuple does not, so it
+/// can only be read with explicit columns.
+pub trait Named: Decode {}
 impl Decode for Row {
 	fn decode(row: &Row, _: &[&str]) -> Result<Self> {
 		Ok(Row(row.0.clone()))
@@ -1267,6 +1270,7 @@ macro_rules! native_record {
 				})
 			}
 		}
+		impl $crate::database::native::Named for $name {}
 	};
 }
 

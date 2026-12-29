@@ -241,6 +241,30 @@ fn record_holds_survive_absent_execution_and_terminal_status_wins() {
 }
 
 #[test]
+fn a_correction_that_is_here_waits_only_for_a_slot() {
+	let mut q = WorkQueueState::new("q", None);
+	let mut item = record();
+	item.awaiting_correction = true;
+	let mut exec = execution();
+	exec.phase = ItemPhase::WaitingForCorrection;
+	assert_eq!(
+		activity(&q, &item, Some(&exec)),
+		Suspended(Wait::AwaitingCorrection)
+	);
+	exec.pending_notices.push(PendingItemNotice {
+		recipient: Some("a".into()),
+		messages: vec![NoticeText::agent("corrected")],
+		pieces: vec![],
+	});
+	assert_eq!(activity(&q, &item, Some(&exec)), Runnable);
+	q.stopped = true;
+	assert_eq!(
+		activity(&q, &item, Some(&exec)),
+		Suspended(Wait::QueueAdmission(QueueAdmissionWait::QueueClosed))
+	);
+}
+
+#[test]
 fn phase_witnesses_advance_through_judgment_routing_and_fold() {
 	use ItemPhase::*;
 	let q = WorkQueueState::new("q", None);

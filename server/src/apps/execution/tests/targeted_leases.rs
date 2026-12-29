@@ -775,6 +775,15 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 		.create_with_conn(&mut db, &waiting)
 		.await
 		.unwrap();
+	// The scan leaves a sleeping Run out until something asks for it.
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	crate::apps::execution::activation::repositories::durable::request_native(
+		tx.as_mut(),
+		waiting.id,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 
 	let probed = Arc::new(AtomicBool::new(false));
 	let probe_error = Arc::new(tokio::sync::Mutex::new(None));

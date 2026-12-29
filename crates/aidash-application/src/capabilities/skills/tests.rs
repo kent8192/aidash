@@ -73,6 +73,8 @@ mod exposure {
 		required: Vec<String>,
 		reads: Vec<Uuid>,
 		denied: BTreeSet<Uuid>,
+		/// The Tenant policy refuses every action.
+		refuses: bool,
 		/// Whether the owner has read what a call asks for.
 		draws: bool,
 	}
@@ -156,6 +158,9 @@ mod exposure {
 		}
 		async fn require(&mut self, resource: &Resource, action: &str) -> Result<()> {
 			self.required.push(format!("{}:{action}", resource.id));
+			if self.refuses {
+				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+			}
 			Ok(())
 		}
 		async fn for_run(&mut self, _: &RunMetadata) -> Result<Area> {
@@ -286,6 +291,7 @@ mod exposure {
 			required: vec![],
 			reads: vec![],
 			denied: BTreeSet::new(),
+			refuses: false,
 			draws: true,
 		}
 	}
@@ -352,6 +358,15 @@ mod exposure {
 			);
 		}
 		assert_eq!(scope.updates, 0);
+		// A model call prepares these records, so the refusal names the tool (#530).
+		scope.refuses = true;
+		let Err(Error::AuthorityRefused(refusal)) = self::direct(&mut scope, &run).await else {
+			panic!("a refused reader must name its tool");
+		};
+		assert_eq!(
+			refusal.to_string(),
+			"skill_asset_read: tool.invoke was denied"
+		);
 	}
 
 	fn area(manifest: Value) -> Area {

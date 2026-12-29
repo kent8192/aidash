@@ -187,9 +187,6 @@ jobs:
           - workspace: desktop
             directory: desktop/src-tauri
             features: ""
-          - workspace: observer
-            directory: enterprise/infra/gcp/observer
-            features: ""
           - workspace: acp
             directory: crates/aidash-integrations/acp
             features: ""
@@ -472,6 +469,11 @@ jobs:
             echo "Concurrent attachment copies, pass $attempt"
             cargo test --locked --test identity execution_authorization::subnode_end_waits_for_a_call_in_progress -- --test-threads=4
           done
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        # core_capabilities runs the shipped Reports app and its Script tools.
+        with:
+          # The version the App Pod image runs.
+          deno-version: 2.9.8
       - name: Run capability tests against an admitted kind Runner
         if: ${{ !cancelled() }}
         env:
@@ -499,7 +501,7 @@ jobs:
           context: .
           file: deploy/postgres/Dockerfile
           target: test
-          tags: aidash-orm-test-postgres:17-pg-jsonschema-0.3.4
+          tags: aidash-orm-test-postgres:17-pgvector-0.8.7
           load: true
           cache-from: type=gha,scope=aidash-test-postgres
           cache-to: type=gha,mode=max,scope=aidash-test-postgres
@@ -618,7 +620,7 @@ jobs:
           context: .
           file: deploy/postgres/Dockerfile
           target: test
-          tags: aidash-orm-test-postgres:17-pg-jsonschema-0.3.4
+          tags: aidash-orm-test-postgres:17-pgvector-0.8.7
           load: true
           cache-from: type=gha,scope=aidash-test-postgres
           cache-to: type=gha,mode=max,scope=aidash-test-postgres

@@ -2325,7 +2325,13 @@ async fn recover_after_missed_wake(
 
 	// Only admission requires the writable Subnode. NO KEY UPDATE permits
 	// concurrent FK checks by the committing completion transaction.
-	let mut holder = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut holder = s
+		.runtime
+		.store
+		.pool
+		.begin_elsewhere(&TEST_FIXTURE)
+		.await
+		.unwrap();
 	let nodes: Vec<Uuid> = aidash_server::database::lock_order::scalar_all(
 		&mut *holder,
 		aidash_server::database::lock_order::LockResource::Subnodes,
@@ -2493,7 +2499,12 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 		if let Some(sender) = lock_once.take() {
 			let runtime = runtime.clone();
 			return Some(Box::pin(async move {
-				let mut holder = runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+				let mut holder = runtime
+					.store
+					.pool
+					.begin_elsewhere(&TEST_FIXTURE)
+					.await
+					.unwrap();
 				let rows: Vec<Uuid> = aidash_server::database::lock_order::scalar_all(
 					&mut *holder,
 					aidash_server::database::lock_order::LockResource::Threads,

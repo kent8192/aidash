@@ -76,13 +76,18 @@ fn attachment_selection_checks_modality_routes_and_wav_fallback(mut model: Model
 	model.media_routes = vec![routes(vec!["wav".into()])];
 	assert!(thread_attachment_wav(&model, "audio/mpeg").unwrap());
 	model.media_routes[0].expires_at = Utc::now() - Duration::seconds(1);
-	assert!(
-		matches!(thread_attachment_wav(&model, "audio/mpeg"), Err(Error::Invalid(message)) if message.contains("audio/mpeg") && message.contains("current route"))
+	assert_eq!(
+		thread_attachment_wav(&model, "audio/mpeg"),
+		Err(PodFault::AttachmentNotModelInput {
+			media_type: "audio/mpeg".into()
+		})
 	);
 	model.modalities = vec!["text".into()];
-	let error = thread_attachment_wav(&model, "audio/ogg").unwrap_err();
-	assert!(
-		matches!(error, Error::Invalid(message) if message == "this model cannot read audio/ogg through any current route")
+	assert_eq!(
+		thread_attachment_wav(&model, "audio/ogg"),
+		Err(PodFault::AttachmentNotModelInput {
+			media_type: "audio/ogg".into()
+		})
 	);
 }
 

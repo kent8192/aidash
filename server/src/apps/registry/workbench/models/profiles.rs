@@ -18,21 +18,21 @@ impl AgentTestProfile {
 		id: &str,
 	) -> Result<TestProfile> {
 		use reinhardt::query::ColumnRef;
-		let row = crate::database::lock_order::query_optional(
+		// The check of the draft has written its audit record by now, and the
+		// cursor of those ranks last (ADR 0256).
+		let row = crate::database::lock_order::late::query_optional(
 			tx,
 			crate::database::lock_order::LockResource::AgentTestProfiles,
 			vec![crate::database::lock_order::LockKey::Text(format!(
 				"{tenant}:{id}"
 			))],
 			crate::database::lock_order::LockMode::Share,
-			None,
 			Query::select()
 				.column(ColumnRef::Asterisk)
 				.from(Alias::new(Self::table_name()))
 				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 				.and_where(Expr::col("id").eq(Expr::value(id)))
 				.to_owned(),
-			None,
 		)
 		.await?
 		.ok_or_else(|| Error::NotFound("test profile".into()))?;

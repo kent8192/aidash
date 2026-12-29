@@ -91,11 +91,12 @@ class StackFixture(gp.Fixture):
             else:
                 name, arguments = "task_wait", {"seconds": 2}
             if text is None:
-                calls.append({"id": str(uuid.uuid4()), "type": "function",
-                              "function": {"name": name, "arguments": json.dumps(arguments)}})
+                calls = gp.load_first(body, history, [{"id": str(uuid.uuid4()), "name": name, "arguments": arguments}])
         message = {"role": "assistant", "content": text}
         if calls:
-            message["tool_calls"] = calls
+            message["tool_calls"] = [{"id": call["id"], "type": "function",
+                                      "function": {"name": call["name"], "arguments": json.dumps(call["arguments"])}}
+                                     for call in calls]
         return {"choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if calls else "stop"}],
                 "usage": {"prompt_tokens": 120, "completion_tokens": 50}}
 

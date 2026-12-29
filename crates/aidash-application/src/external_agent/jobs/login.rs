@@ -1,7 +1,7 @@
 //! Sign-in uses a second job with the same account profile and no Task prompt.
 use super::{
-	RunnerCapabilities, State, acknowledge, authorize_scope, persist, state_matches,
-	verify_observation,
+	RunnerCapabilities, State, acknowledge, authorize_scope, merge_direct_control_completion,
+	persist, reattach_control_if_awaiting, state_matches, verify_observation,
 };
 use crate::{
 	Error, Result,
@@ -105,6 +105,9 @@ impl Login {
 	) -> Result<()> {
 		if let Some(signed_in) = self.completed {
 			acknowledge(outside, runner, self.job_id).await?;
+			repository
+				.direct_control_finish(outside, snapshot, self.job_id)
+				.await?;
 			return in_scope(repository, outside, snapshot, move |scope, _| {
 				Box::pin(async move {
 					let Some((loaded, current_cancelling)) =
@@ -136,12 +139,23 @@ impl Login {
 				.request(outside, "POST", &format!("{path}/cancel"), None)
 				.await?
 		} else if self.submitted {
-			runner.request(outside, "GET", &path, None).await?
+			let observed = runner.request(outside, "GET", &path, None).await?;
+			reattach_control_if_awaiting(
+				outside,
+				repository,
+				runner,
+				snapshot,
+				&path,
+				self.job_id,
+				observed,
+			)
+			.await?
 		} else {
 			// The original reply and Run history were committed before the
 			// sign-in job was prepared. Repeating either call is idempotent.
 			acknowledge(outside, runner, expected.id).await?;
 			let mut body = json!({"operation_id":self.job_id,"profile_id":expected.input["profile_id"],
+				"tenant":snapshot.tenant,
 				"job":{"harness":expected.input["job"]["harness"], "timeout_seconds":SIGN_IN_SECONDS + 90,
 					"request":{"operation":"authenticate"}}});
 			if let Some(capabilities) = &self.runner_capabilities {
@@ -151,12 +165,35 @@ impl Login {
 				{
 					body["credential_generation"] = json!(generation);
 				}
+				if capabilities.direct_control
+					&& let Some(control) = repository
+						.prepare_external_agent_direct_control(
+							outside,
+							snapshot,
+							self.job_id,
+							AcpProfileMode::MasterSerialized,
+							&body["job"],
+							&[],
+							None,
+						)
+						.await?
+				{
+					body["control"] = serde_json::to_value(control)?;
+				}
 			}
 			runner
 				.request(outside, "POST", JOBS_PATH, Some(&body))
 				.await?
 		};
-		let observed = verify_observation(self.job_id, observed)?;
+		let mut observed = verify_observation(self.job_id, observed)?;
+		if matches!(observed.state, State::Completed | State::Uncertain)
+			&& observed.reply.is_none()
+			&& let Some(payload) = repository
+				.direct_control_completion(outside, snapshot, self.job_id)
+				.await?
+		{
+			merge_direct_control_completion(&mut observed, payload)?;
+		}
 		self.submitted = true;
 		if observed.state.settled() {
 			// Commit the receipt outcome before acknowledging it, so an
@@ -179,14 +216,21 @@ impl Login {
 				.ok_or_else(|| Error::Invalid("invalid External Agent selection".into()))?;
 			let harness: Harness = serde_json::from_value(expected.input["job"]["harness"].clone())
 				.map_err(|_| Error::Invalid("invalid External Agent selection".into()))?;
-			let challenge = match runner
-				.request(outside, "GET", &format!("{path}/auth"), None)
-				.await
+			let challenge = if let Some(direct) = repository
+				.direct_control_sign_in_challenge(outside, snapshot, self.job_id)
+				.await?
 			{
-				Ok(value) => Some(value),
-				// The harness has not written its challenge yet.
-				Err(error) if error.runner_code() == Some(&Code::PodUnavailable) => None,
-				Err(error) => return Err(error),
+				direct.ok()
+			} else {
+				match runner
+					.request(outside, "GET", &format!("{path}/auth"), None)
+					.await
+				{
+					Ok(value) => Some(value),
+					// The harness has not written its challenge yet.
+					Err(error) if error.runner_code() == Some(&Code::PodUnavailable) => None,
+					Err(error) => return Err(error),
+				}
 			};
 			if let Some(value) = challenge {
 				let parsed: Challenge = serde_json::from_value(value).map_err(|_| {

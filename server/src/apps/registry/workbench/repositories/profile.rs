@@ -230,8 +230,8 @@ impl ProfileRepository for Repository<'_> {
 		let expected = actions.check_binding(outside, pool).await?;
 		let result = pool
 			.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
-				actions
-					.require(
+				let allowed = actions
+					.decide(
 						&mut *tx,
 						expected,
 						pool.dashboard_policy().as_ref(),
@@ -240,7 +240,9 @@ impl ProfileRepository for Repository<'_> {
 						id,
 					)
 					.await?;
-				AgentTestProfile::save(tx, tenant, id, input).await
+				let saved = AgentTestProfile::save(tx, tenant, id, input).await?;
+				allowed.record(tx).await?;
+				Ok(saved)
 			})
 			.await;
 		actions.record_denial(pool).await?;

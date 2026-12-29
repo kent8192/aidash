@@ -2228,6 +2228,15 @@ pub fn outside_recipients(doc: &Topology, queue: &str) -> BTreeSet<String> {
 		.collect()
 }
 
+/// Who hands work on to whom. A Back Pass returns work instead.
+pub fn forward_passes(doc: &Topology) -> BTreeSet<[&str; 2]> {
+	routes(doc)
+		.into_iter()
+		.filter(|route| route.back.is_none())
+		.map(|route| [route.from, route.to])
+		.collect()
+}
+
 /// Upstream feeders outside all Work Queues may enqueue waves into a Work Queue.
 pub fn can_enqueue(doc: &Topology, caller: &str, queue: &str) -> bool {
 	!enqueue_entries(doc, caller, queue).is_empty()

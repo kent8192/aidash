@@ -42,8 +42,6 @@ from policy import (
     build_needed,
     current_release,
     eligible_base,
-    failed_stop_due,
-    idle_due,
     preview_command,
     transition,
 )
@@ -710,7 +708,7 @@ def refresh_gcip_environments(config, store, terraform, managed, revision, affec
                 if kube.health(cluster, identity) != previous["release_sha"]:
                     raise Refused("GCIP refresh changed the authorized running source")
                 current_entry(store, identity, generation)
-                kube.admission(cluster, identity, "open")
+                kube.open_edge(cluster, identity)
                 public_health(output)
                 quiesced = False
             elif not previous["published"]:
@@ -826,30 +824,6 @@ def validate_staging_publication(config, store, terraform):
                  staging_publication_run_id=str(os.environ["GITHUB_RUN_ID"]), staging_verified_at=int(time.time()), staging_publication_pending=True)
 
 
-def require_backup_covers_retained_volumes(cluster, identity):
-    """Every required claim exists, and only the ledger is excluded."""
-    namespace = kube.namespace_of(identity)
-    claims = cluster.items("persistentvolumeclaim", namespace)
-    observed = {claim["metadata"]["name"] for claim in claims}
-    missing = sorted(set(kube.CLAIMS) - observed)
-    if missing:
-        raise Refused(
-            "Retained volumes are missing before the Pre-update Backup: " + ", ".join(missing)
-        )
-    unexpected = sorted(
-        f"{item.get('kind', 'Resource')}/{item['metadata']['name']}"
-        for item in cluster.excluded(namespace, kube.BACKUP_LABEL, kube.BACKUP_EXCLUDE)
-        if not (
-            item.get("kind") == "PersistentVolumeClaim"
-            and item["metadata"]["name"] == kube.LEDGER_CLAIM
-        )
-    )
-    if unexpected:
-        raise Refused(
-            "Resources are excluded from the Pre-update Backup: " + ", ".join(unexpected)
-        )
-
-
 def pre_update_backup(config, store, terraform, identity, generation, entry):
     """Back up the sealed Environment before anything changes. Failure parks the
     update as `failed`; only an explicit retry_failed starts a new generation."""
@@ -872,7 +846,6 @@ def pre_update_backup(config, store, terraform, identity, generation, entry):
             )
         return
     kube.protect(cluster, identity)
-    require_backup_covers_retained_volumes(cluster, identity)
     # Applying the object does not wait for the backup agent's reconciliation.
     # Keep the same deployment reserve as the subsequent backup wait.
     def ready_to_backup():
@@ -1266,34 +1239,15 @@ def reconcile_locked(config, store, terraform, managed):
                 or (entry.get("failed_deployment_at") is not None and not release)
             )
             if failed_or_waiting and not entry.get("start_pending"):
-                if (
-                    identity != "production" and previous and previous["running"]
-                    and not previous["published"] and failed_stop_due(entry, time.time())
-                ):
-                    # Nobody can reach a gated failed release, and its Runner is at
-                    # zero or crash-looping, so no observation can ever prove it idle.
-                    # Stop it as an explicit force would. Sealing could restart its
-                    # writers, and a stop interrupted here resumes on the force path.
-                    current_entry(store, identity, generation)
-                    sealed = False
-                    update_entry(store, identity, generation, desired="stopped", force=True)
-                    stop_environment(store, terraform, managed, identity, generation)
-                    update_entry(
-                        store,
-                        identity,
-                        generation,
-                        applied=managed[identity],
-                        published=False,
-                        status="stopped",
-                        gcip_quiesced=False,
-                    )
-                    continue
                 if entry.get("failed_deployment_generation") != generation and not release:
                     update_entry(store, identity, generation, status="awaiting_build")
                 restore_presealed_running_host(terraform, store, identity, presealed, managed)
                 continue
             changed = deployment_changed(entry, previous, output)
             needs_deploy = bool(release) and changed
+            if needs_deploy:
+                # A missing setting must not seal a healthy running host.
+                delivery.tls_secret(config, preview=identity == "develop" or identity.startswith("pr-"))
             if previous and previous["running"]:
                 if entry.get("gcip_quiesced") and not (needs_deploy and entry.get("force")):
                     update_entry(store, identity, generation, status="waiting_for_gcip_refresh")
@@ -1301,8 +1255,6 @@ def reconcile_locked(config, store, terraform, managed):
                 cluster = terraform.cluster()
                 if needs_deploy and not sealed:
                     if entry.get("force"):
-                        # Explicit force skips the activity verdict and also
-                        # repairs an Environment whose edge never became available.
                         try:
                             kube.gate(cluster, identity)
                         except Exception:
@@ -1318,48 +1270,11 @@ def reconcile_locked(config, store, terraform, managed):
                         continue
                     sealed = True
                 elif not needs_deploy:
-                    observation = kube.activity(cluster, identity)
-                    try:
-                        due = identity != "production" and observation is not None and idle_due(
-                            observation, time.time(), entry.get("keepalive_at", 0)
-                        )
-                    except Refused:
-                        # An unknown or stale snapshot never authorizes a stop.
-                        due = False
-                    if due:
-                        if kube.seal(
-                            cluster, identity, idle_only=True,
-                            keepalive_at=entry.get("keepalive_at", 0),
-                        ):
-                            sealed = True
-                            # A new request wins over this inactivity decision.
-                            current_entry(store, identity, generation)
-                            update_entry(
-                                store,
-                                identity,
-                                generation,
-                                desired="stopped",
-                                status="idle_stop_requested",
-                            )
-                            stop_environment(store, terraform, managed, identity, generation)
-                            update_entry(
-                                store,
-                                identity,
-                                generation,
-                                applied=managed[identity],
-                                published=False,
-                                status="stopped",
-                            )
-                        restore_presealed_running_host(terraform, store, identity, presealed, managed)
-                        continue
                     # Renewal also reaches quiet, already-running previews.
-                    # This touches only the trusted edge certificate and never
-                    # changes the app release, migrations or outcome receipt.
+                    # Nonproduction Environments do not stop automatically on idle (ADR 0276).
                     current_entry(store, identity, generation)
                     if delivery.install_tls(config, cluster, identity, output):
                         public_health(output)
-                    # The deployed images keep running unchanged; only a needed
-                    # deployment waits for a release from this trusted commit.
                     if not release and (changed or not entry.get("release")):
                         update_entry(
                             store, identity, generation, status="awaiting_build"
@@ -1409,13 +1324,6 @@ def reconcile_locked(config, store, terraform, managed):
                 )
                 restore_presealed_running_host(terraform, store, identity, presealed, managed)
                 continue
-            if entry["kind"] == "pr" and not entry.get("hostname_token") and (not previous or not previous["running"]):
-                # The shared preview disk moves only after the previous
-                # preview's edge and attachment are gone.
-                cluster = terraform.cluster(required=False)
-                if cluster is not None and not kube.preview_tls_available(cluster, identity):
-                    update_entry(store, identity, generation, status="waiting_for_preview_tls")
-                    continue
             # A manual resume is a single start authorization, not permission
             # to start again after a later stop.
             update_entry(store, identity, generation, start_pending=False)
@@ -1462,7 +1370,6 @@ def reconcile_locked(config, store, terraform, managed):
             cluster = terraform.cluster()
             kube.prepare(
                 cluster, identity,
-                terraform.shared_outputs()["preview_tls_volume_handle"] if entry["kind"] == "pr" and not entry.get("hostname_token") else None,
                 protected=bool(config.get("pre_update_backup_plan")),
             )
             delivery.install_tls(config, cluster, identity, output)
@@ -1496,7 +1403,7 @@ def reconcile_locked(config, store, terraform, managed):
                 keep_sealed=keep_sealed,
             )
             current_entry(store, identity, generation)
-            kube.admission(cluster, identity, "open")
+            kube.open_edge(cluster, identity)
             # Certificate issuance requires live DNS; validate it before declaring ready.
             public_health(output)
             current_entry(store, identity, generation)

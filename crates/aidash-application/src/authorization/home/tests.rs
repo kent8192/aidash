@@ -402,6 +402,10 @@ impl HomeScope for Scope {
 			attributes,
 		}
 	}
+	async fn hold_task(&mut self, _: Uuid) -> Result<()> {
+		self.repository.call("task.hold");
+		Ok(())
+	}
 	async fn task_read(&mut self, _: Uuid) -> Result<Task> {
 		self.repository.call("task.read");
 		if self.repository.state.lock().unwrap().task_read_unreachable {
@@ -685,6 +689,7 @@ async fn cancellation_fences_delivered_messages_and_task_revision_after_receiver
 	.unwrap();
 	let calls = repository.calls();
 	let rpc = calls.iter().position(|c| c.ends_with("/control")).unwrap();
+	let hold = calls.iter().rposition(|c| c == "task.hold").unwrap();
 	let revoke = calls.iter().position(|c| c == "revoke").unwrap();
 	let task_lock = calls.iter().position(|c| c == "task.control_lock").unwrap();
 	let close = calls
@@ -692,7 +697,9 @@ async fn cancellation_fences_delivered_messages_and_task_revision_after_receiver
 		.position(|c| c == "close_human_requests")
 		.unwrap();
 	let cancel = calls.iter().position(|c| c == "cancel_task").unwrap();
-	assert!(rpc < revoke && revoke < task_lock && task_lock < close && close < cancel);
+	assert!(
+		rpc < hold && hold < revoke && revoke < task_lock && task_lock < close && close < cancel
+	);
 	let state = repository.state.lock().unwrap();
 	assert_eq!(
 		state.cancelled,

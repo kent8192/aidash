@@ -69,3 +69,23 @@ pub async fn recorded<T>(future: impl Future<Output = T>) -> (T, Vec<String>) {
 	let statements = recorder.0.lock().unwrap().clone();
 	(value, statements)
 }
+
+/// The statements sent more than once, the most frequent first, with their
+/// literals left out. A failed limit names the query that a loop repeats.
+pub fn repeated(statements: &[String]) -> String {
+	let mut counts = std::collections::BTreeMap::<String, usize>::new();
+	for statement in statements {
+		let shape: String = statement
+			.split('\'')
+			.step_by(2)
+			.collect::<Vec<_>>()
+			.join("?");
+		*counts.entry(shape).or_default() += 1;
+	}
+	let mut counts: Vec<_> = counts.into_iter().filter(|(_, count)| *count > 1).collect();
+	counts.sort_by_key(|count| std::cmp::Reverse(count.1));
+	counts
+		.iter()
+		.map(|(shape, count)| format!("\n{count} x {shape}"))
+		.collect()
+}

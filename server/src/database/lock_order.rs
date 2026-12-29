@@ -13,8 +13,9 @@ pub(crate) use queries::{
 	GatewayLock, advisory_xact_late, execute_built_row_update, execute_checked_child_insert_for,
 	execute_checked_insert_for, execute_fresh_row_returning_optional,
 	execute_insert_returning_optional, execute_ordered_update, execute_ordered_update_ids,
-	execute_row_update, execute_table_dml, execute_update_returning_optional, gateway_found_late,
-	gateway_rows, lock_event_keys, locked_ids, query_all_models, query_optional_columns,
+	execute_row_update, execute_table_dml, execute_update_returning_optional, gateway_found,
+	gateway_found_late, gateway_rows, lock_event_keys, locked_ids, query_all_models,
+	query_optional_columns,
 };
 pub use queries::{
 	advisory_xact, advisory_xact_shared, execute_delete_for, execute_fresh_row,
@@ -688,7 +689,11 @@ impl Tracker {
 		let panic = !self.production;
 		#[cfg(not(test))]
 		let panic = cfg!(debug_assertions);
-		assert!(!panic, "database lock order violation at {resource:?}");
+		assert!(
+			!panic,
+			"database lock order violation at {resource:?} after {:?}",
+			self.history.last_committed().map(|(held, _)| held)
+		);
 		Err(Error::LockOrderViolation)
 	}
 

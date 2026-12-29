@@ -6,7 +6,6 @@ use aidash_server_test_support::sender_schedule;
 #[path = "../../../execution/tests/support/worker_process.rs"]
 mod worker_process;
 use aidash_application::tenancy::TEST_FIXTURE;
-use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{
 	Error,
@@ -946,13 +945,14 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 	assert!(done.visible);
 	for (node, thread) in [(&a, wa), (&b, wb)] {
 		assert_eq!(node.get(&format!("/api/threads/{thread}")).await.0, 200);
+		let share = common::share(&a.f, &manifest, &node.address).await;
 		assert_eq!(
 			aidash_server::database::test_root(async |outside| participant::finish(
 				outside,
 				&node.f,
 				None,
 				a.address.as_str(),
-				&common::share(&a.f, &manifest, &node.address).await
+				&share
 			)
 			.await)
 			.await
@@ -1027,13 +1027,14 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 			.as_str(),
 			"ABORTED"
 		);
+		let share = common::share(&a.f, &manifest, &node.address).await;
 		assert_eq!(
 			aidash_server::database::test_root(async |outside| participant::finish(
 				outside,
 				&node.f,
 				None,
 				a.address.as_str(),
-				&common::share(&a.f, &manifest, &node.address).await
+				&share
 			)
 			.await)
 			.await
@@ -1432,27 +1433,15 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		"{committed:?}"
 	);
 	for _ in 0..2 {
+		let share = common::share(&a.f, &manifest, &a.address).await;
 		aidash_server::database::test_root(async |outside| {
-			participant::finish(
-				outside,
-				&a.f,
-				None,
-				a.address.as_str(),
-				&common::share(&a.f, &manifest, &a.address).await,
-			)
-			.await
+			participant::finish(outside, &a.f, None, a.address.as_str(), &share).await
 		})
 		.await
 		.unwrap();
+		let share = common::share(&a.f, &manifest, &b.address).await;
 		aidash_server::database::test_root(async |outside| {
-			participant::finish(
-				outside,
-				&b.f,
-				None,
-				a.address.as_str(),
-				&common::share(&a.f, &manifest, &b.address).await,
-			)
-			.await
+			participant::finish(outside, &b.f, None, a.address.as_str(), &share).await
 		})
 		.await
 		.unwrap();
@@ -2858,7 +2847,7 @@ async fn node_closure_fences_a_participant_snapshot_taken_before_deletion(
 	let mut barrier =
 		a.f.store
 			.control_pool
-			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.begin_elsewhere(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
 			.unwrap();
 	let blocker: i32 = aidash_server::database::native::query_scalar(

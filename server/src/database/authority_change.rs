@@ -408,7 +408,7 @@ pub(crate) async fn enter_releasing(
 /// active lock on this `Pool` with no open transaction (`idle`, no `xact_start`)
 /// and closes immediately whenever the held count drops to zero.
 pub struct InFlightLocks {
-	options: Arc<sqlx::postgres::PgConnectOptions>,
+	driver: sqlx::PgPool,
 	state: Mutex<SentinelState>,
 }
 
@@ -477,9 +477,9 @@ impl Drop for InFlightHoldGuard {
 }
 
 impl InFlightLocks {
-	pub(crate) fn new(options: Arc<sqlx::postgres::PgConnectOptions>) -> Arc<Self> {
+	pub(crate) fn new(driver: sqlx::PgPool) -> Arc<Self> {
 		Arc::new(Self {
-			options,
+			driver,
 			state: Mutex::new(SentinelState::Idle),
 		})
 	}
@@ -745,7 +745,8 @@ async fn run_in_flight_sentinel(
 					{
 						Ok(false)
 					} else {
-						execute_acquire(&locks.options, &mut conn, held.is_empty(), &key).await
+						let options = locks.driver.connect_options();
+						execute_acquire(&options, &mut conn, held.is_empty(), &key).await
 					};
 					finish_acquire(&locks, &mut conn, &mut held, key, acquired, reply).await;
 				}

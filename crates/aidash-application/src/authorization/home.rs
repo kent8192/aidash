@@ -94,6 +94,7 @@ fn subject<R: HomeRepository>(
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 }
 async fn managed_task(scope: &mut dyn HomeScope, id: Uuid, read: bool) -> Result<Task> {
+	scope.hold_task(id).await?;
 	if read {
 		return scope.task_read(id).await;
 	}
@@ -140,6 +141,7 @@ pub async fn message<R: HomeRepository>(
 	let grant = requester(repository, task, id, true).await?;
 	let admission = with_scope(repository, move |scope| {
 		Box::pin(async move {
+			scope.hold_task(task).await?;
 			let task = scope.task_read(task).await?;
 			let resource = scope.thread(task.thread_id).await?;
 			scope.require(&resource, "message.create").await?;
@@ -195,6 +197,7 @@ pub async fn decline_call<R: HomeRepository>(
 			let task = if own {
 				managed_task(scope, task, true).await?
 			} else {
+				scope.hold_task(task).await?;
 				scope.task_read(task).await?
 			};
 			let resource = scope.task_resource(&task).await?;
@@ -515,6 +518,7 @@ pub async fn control<R: HomeRepository>(
 			Box::pin(async move {
 				// Take the grant lease before the Task, as Home command writers do.
 				// A failed authorization recheck rolls back the revocation.
+				scope.hold_task(task).await?;
 				scope.revoke(id).await?;
 				let current = scope
 					.control_task(task, true)
@@ -1204,6 +1208,7 @@ pub async fn delegate_with_selection<R: HomeRepository>(
 		let selection_owned = selection.cloned();
 		let (prior, prepare_model) = with_scope(repository, move |scope| {
 			Box::pin(async move {
+				scope.hold_task(task).await?;
 				// For the model, a missing task and one the Run may not see read the same.
 				let task = scope.task_read(task).await.map_err(|error| match error {
 					Error::ForbiddenBecause(_) if by_tool => {

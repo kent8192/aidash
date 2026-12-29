@@ -459,14 +459,6 @@
       "reason": "Stateless broker secret refresh task with no database pool (ADR 0234)."
     },
     {
-      "path": "enterprise/infra/gcp/observer/src/main.rs",
-      "site": "begin",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "A separate program with one connection of its own and no task root; it opens one read-only snapshot (ADR 0234)."
-    },
-    {
       "path": "server/src/apps/drives/index.rs",
       "site": "run_plan",
       "kind": "raw-spawn",
@@ -892,11 +884,19 @@
     },
     {
       "path": "server/src/apps/identity/services/node_purge/copy/shared.rs",
-      "site": "refresh",
+      "site": "refresh_in",
       "kind": "tx-owner",
       "count": 1,
       "stage": "permanent",
       "reason": "Works in one Cell while the task holds a transaction in another; `begin_in_cell` is the named owner (ADR 0227, ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/identity/services/node_purge/copy/shared.rs",
+      "site": "refresh_under_claim",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Opens the destination Cell while a move holds the Directory claim; `serializable_in_cell` is the named owner (ADR 0227, ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/node_purge/copy/shared.rs",
@@ -1129,6 +1129,14 @@
       "count": 1,
       "stage": "permanent",
       "reason": "Named Cross-Cell protocol owner opens home on the connection its plan reserved (ADR 0234)."
+    },
+    {
+      "path": "server/src/database/cells.rs",
+      "site": "impl Home::atomic",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Named Cross-Cell protocol owner runs home on the connection its plan reserved while the other Cells are open (ADR 0234)."
     },
     {
       "path": "server/src/database/contention.rs",

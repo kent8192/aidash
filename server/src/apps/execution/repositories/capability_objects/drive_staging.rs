@@ -2,10 +2,9 @@
 //!
 //! Reservations commit before any Runner/pod or blob-store write begins, so no
 //! database transaction stays open during external I/O. Active leases protect
-//! uncatalogued and newly uploaded digests from GC, `reap_transfers`, and
-//! `reconcile_orphan_batch` until Drive adoption consumes them. An expired one
-//! is released by `reap_transfers`, the only place that deletes its bytes
-//! (#2015, ADR 0234).
+//! uncatalogued and newly uploaded digests from GC and `reap_transfers` until
+//! Drive adoption consumes them. An expired one is released by
+//! `reap_transfers`, the only place that deletes its bytes (#2015, ADR 0234, ADR 0276).
 //!
 //! Every reservation names the one storage generation its bytes go to, so
 //! nothing here can touch the object of another writer (ADR 0255 §1a).

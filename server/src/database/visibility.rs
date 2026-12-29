@@ -622,7 +622,7 @@ mod tests {
 
 		let stale = child(expected).await;
 		let begun = stale.value.0.as_ref().unwrap_err();
-		assert!(begun.has_database_code(VISIBILITY_CHANGED_CODE), "{begun}");
+		assert!(matches!(begun, Error::StaleInference), "{begun}");
 		assert!(
 			stale.value.1.is_err(),
 			"an autocommit statement is refused as well"

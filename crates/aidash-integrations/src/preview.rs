@@ -212,7 +212,11 @@ fn error_response(error: aidash_application::Error) -> Response<Body> {
 		Error::Conflict(message) if message == "PREVIEW_EXPIRED" => {
 			plain(StatusCode::GONE, "preview stopped")
 		}
-		_ => plain(StatusCode::INTERNAL_SERVER_ERROR, "preview unavailable"),
+		error => {
+			// The browser learns nothing of the cause, so the operator must.
+			tracing::error!(%error, "preview request failed");
+			plain(StatusCode::INTERNAL_SERVER_ERROR, "preview unavailable")
+		}
 	}
 }
 

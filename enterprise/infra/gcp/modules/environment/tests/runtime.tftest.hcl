@@ -19,10 +19,34 @@ variables {
 }
 
 override_resource {
+  target = google_service_account.migration
+  values = {
+    name  = "projects/aidash-fixture/serviceAccounts/fixture-migration@aidash-fixture.iam.gserviceaccount.com"
+    email = "fixture-migration@aidash-fixture.iam.gserviceaccount.com"
+  }
+}
+
+override_resource {
   target = google_service_account.egress
   values = {
     name  = "projects/aidash-fixture/serviceAccounts/fixture-egress@aidash-fixture.iam.gserviceaccount.com"
     email = "fixture-egress@aidash-fixture.iam.gserviceaccount.com"
+  }
+}
+
+override_resource {
+  target = google_service_account.runner
+  values = {
+    name  = "projects/aidash-fixture/serviceAccounts/fixture-runner@aidash-fixture.iam.gserviceaccount.com"
+    email = "fixture-runner@aidash-fixture.iam.gserviceaccount.com"
+  }
+}
+
+override_resource {
+  target = google_service_account.preview
+  values = {
+    name  = "projects/aidash-fixture/serviceAccounts/fixture-preview@aidash-fixture.iam.gserviceaccount.com"
+    email = "fixture-preview@aidash-fixture.iam.gserviceaccount.com"
   }
 }
 

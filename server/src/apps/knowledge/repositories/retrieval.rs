@@ -1,7 +1,11 @@
 //! Current-source reads adapt a leased native transaction to retrieval ports.
 use super::mutations::Entries;
 use crate::apps::knowledge::services::core::{self as native, service};
-use crate::{Result as NativeResult, store::Store};
+use crate::{
+	Result as NativeResult,
+	database::lock_order::{self, LockKey, LockMode, LockResource},
+	store::Store,
+};
 use aidash_application::{
 	Result,
 	ports::semantic::{
@@ -123,12 +127,15 @@ impl SemanticRetrievalSession for Retrieval<'_, '_> {
 					"(thread_id = ?)".to_owned(),
 					vec![Expr::value(thread).into()],
 				));
-			crate::database::lock_order::queries::query_optional_as(
+			// See `candidates`: the caller's authority can hold later rows.
+			let keys = vec![LockKey::Uuid(thread)];
+			let behavior = lock_order::late(lease.tx(), LockResource::SemanticIndexes, &keys);
+			lock_order::queries::query_optional_as(
 				lease.tx().as_mut(),
-				crate::database::lock_order::LockResource::SemanticIndexes,
-				vec![crate::database::lock_order::LockKey::Uuid(thread)],
-				crate::database::lock_order::LockMode::Share,
-				None,
+				LockResource::SemanticIndexes,
+				keys,
+				LockMode::Share,
+				behavior,
 				query,
 			)
 			.await
@@ -157,12 +164,17 @@ impl SemanticRetrievalSession for Retrieval<'_, '_> {
 					)),
 					reinhardt::query::Order::Asc,
 				);
-			crate::database::lock_order::queries::query_all_as(
+			// Authorizing the task of a remote search can already have locked
+			// single entries its producers disclosed, and a generated executor's
+			// authority later rows still (ADR 0256).
+			let keys = vec![LockKey::All];
+			let behavior = lock_order::late(lease.tx(), LockResource::SemanticEntries, &keys);
+			lock_order::queries::query_all_as(
 				lease.tx().as_mut(),
-				crate::database::lock_order::LockResource::SemanticEntries,
-				vec![crate::database::lock_order::LockKey::All],
-				crate::database::lock_order::LockMode::Share,
-				None,
+				LockResource::SemanticEntries,
+				keys,
+				LockMode::Share,
+				behavior,
 				query,
 				Some("id"),
 			)

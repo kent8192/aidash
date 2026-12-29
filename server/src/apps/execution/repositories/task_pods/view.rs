@@ -185,10 +185,10 @@ pub(super) async fn saved_layer(
 					None => None,
 				};
 				Source::Stowed(Box::new(StowedTree {
+					patch: boot_patch::uninstalled(layer, &tree)?,
 					tree,
 					base: stint::version(tx, layer.base_version_id).await?,
 					inherited,
-					patch: fold::uninstalled_patch(layer)?,
 					patch_version: layer.patch_version_id,
 				}))
 			}
@@ -1209,8 +1209,8 @@ pub(crate) struct SavedTree {
 	copy: Option<Box<CopyTree>>,
 }
 
-/// The ready tree of a saved copy, and the uninstalled patch the next mount
-/// would lay under it.
+/// The ready tree of a saved copy, and the patch it lacks, which the next
+/// mount lays over it.
 #[derive(Clone, Debug)]
 struct CopyTree {
 	tree: ReadyTree,
@@ -1333,8 +1333,8 @@ impl SavedTree {
 			named: tree.effective_work.id,
 			patch: None,
 			copy: Some(Box::new(CopyTree {
+				patch: boot_patch::uninstalled(layer, &tree)?,
 				tree,
-				patch: fold::uninstalled_patch(layer)?,
 			})),
 			..Self::composed(tx, layer).await?
 		})

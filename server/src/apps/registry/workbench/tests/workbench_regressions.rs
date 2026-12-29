@@ -204,7 +204,7 @@ fn workbench(
 		}
 		assert_eq!(request(&app, &common::administrator_token(&f.store.pool).await, "POST", "/api/authorization/acme", json!({"expected_revision":0,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0, 200);
 		let token = common::subject_credential(&f.store, "acme", "alice").await;
-		let (status, draft) = request(&app, &token, "POST", "/api/workbench/drafts", json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Regression fixture"},"description":{"en":"Fixture"},"config":{"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Summarize","bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"fixture-tool","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],"remove_default":["memory_list","memory_grep","memory_read","memory_amend"]}}})).await;
+		let (status, draft) = request(&app, &token, "POST", "/api/workbench/drafts", json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Regression fixture"},"description":{"en":"Fixture"},"config":{"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Summarize","exposure":{"version":"deferred@1"},"bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"fixture-tool","version":"1.0.0"},"alias":"plugin_0","exposure":"eager","narrow":{}}],"remove_default":["memory_list","memory_grep","memory_read","memory_amend"]}}})).await;
 		assert_eq!(status, 200, "draft: {draft}");
 		Workbench {
 			_fixture: application_fixture,
@@ -1402,7 +1402,7 @@ async fn creator_prompt_validation_charges_only_bound_agent_tools(
 	let mut entry = wb.draft["entry"].clone();
 	// Binding availability is independent of the task_delegate default.
 	entry["config"]["bindings"] = if bound {
-		json!([{"kind":"tool","target":{"registry_deployment":wb.f.config.deployment,"id":"oversized-agent-tool","version":"1.0.0"},"alias":"plugin_0","narrow":{}}])
+		json!([{"kind":"tool","target":{"registry_deployment":wb.f.config.deployment,"id":"oversized-agent-tool","version":"1.0.0"},"alias":"plugin_0","exposure":"eager","narrow":{}}])
 	} else {
 		json!([])
 	};
@@ -2409,7 +2409,7 @@ async fn deferred_sandbox_replays_loads_only_between_model_requests(
 ) {
 	let wb = workbench;
 	let mut entry = wb.draft["entry"].clone();
-	entry["config"]["exposure"] = json!({"version":"deferred@1"});
+	entry["config"]["bindings"][0]["exposure"] = json!("deferred");
 	wb.call(
 		"PUT",
 		&wb.path(),

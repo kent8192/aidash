@@ -298,14 +298,20 @@ impl SemanticEntriesSession for Entries<'_, '_> {
 					"(thread_id = ? AND key = ?)".to_owned(),
 					vec![Expr::value(thread).into(), Expr::value(key).into()],
 				));
+			let resource = crate::database::lock_order::LockResource::SemanticEntries;
+			let keys = vec![crate::database::lock_order::LockKey::Text(format!(
+				"{thread}\0{key}"
+			))];
+			// A reconfiguration reads the entries by key again after it locked
+			// them all and scheduled their points.
+			let behavior =
+				crate::database::lock_order::late_in(lease.tx().as_mut(), resource, &keys).await?;
 			crate::database::lock_order::queries::query_optional_as(
 				lease.tx().as_mut(),
-				crate::database::lock_order::LockResource::SemanticEntries,
-				vec![crate::database::lock_order::LockKey::Text(format!(
-					"{thread}\0{key}"
-				))],
+				resource,
+				keys,
 				crate::database::lock_order::LockMode::Update,
-				None,
+				behavior,
 				query,
 			)
 			.await

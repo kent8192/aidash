@@ -35,9 +35,14 @@ Restore operation is a data restoration milestone; application acceptance follow
    current independently retained Home ledger's identity, epoch/revisions and
    digest. Do not copy credential values into evidence.
 2. Confirm on the source cluster that the ProtectedApplication selects unlabelled
-   resources and excludes the ledger claim/volume. The script checks every page
-   of the completed Backup's volume inventory, its source cluster, application
-   scope and successful volume data; an absent or incomplete inventory fails.
+   resources and excludes the ledger claim/volume. The script validates the
+   completed Backup with the same rule as `control/backup.py`: it requires a
+   succeeded state, positive `resourceCount`, `containsSecrets`, non-permissive
+   mode, exact application scope, matching source cluster, and consistent volume
+   metadata. Stateless zero-volume baselines (`volumeCount == 0` with an empty
+   volume inventory) are accepted; backups with `volumeCount > 0` must also
+   report `containsVolumeData` and a complete, succeeded volume inventory that
+   excludes the Home ledger.
 3. Obtain cloud access to create a project under the drill folder, attach its
    billing account, enable the listed APIs, create GKE, and manage Backup for GKE
    and the one source-project IAM member/Restore Channel. Use Application Default

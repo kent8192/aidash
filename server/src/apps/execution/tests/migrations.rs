@@ -127,6 +127,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0203_decision_counts_state"),
 	("identity", "0204_relay_runs"),
 	("identity", "0205_declared_model_state"),
+	("identity", "0206_node_name_row_lock"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -378,16 +379,18 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
 	("execution", "0335_journal_maintenance"),
-	("execution", "0340_script_tool_model_calls"),
 	("execution", "0336_cancelled_failure_delivery_backoff"),
 	("execution", "0337_pod_heartbeats"),
 	("execution", "0338_staging_claims"),
 	("execution", "0339_pinned_definition_locks"),
+	("execution", "0340_script_tool_model_calls"),
 	("execution", "0341_fold_verification_and_completion_reviews"),
 	("execution", "0342_app_previews"),
 	("execution", "0343_app_previews_state"),
 	("execution", "0344_explicit_run_control_provenance"),
 	("execution", "0345_declared_model_state"),
+	("execution", "0346_card_effects_card_relation"),
+	("execution", "0347_runner_journal_schema"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -886,10 +889,8 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	let first = fresh_database.await;
 	let second = second.await;
 	let directory = first.directory.path();
-	let first_db =
-		postgres::prepare_database(&first.url, "cell_test", postgres::PgroongaRecovery::Off).await;
-	let second_db =
-		postgres::prepare_database(&second.url, "cell_test", postgres::PgroongaRecovery::Off).await;
+	let first_db = postgres::prepare_database(&first.url, "cell_test").await;
+	let second_db = postgres::prepare_database(&second.url, "cell_test").await;
 	let mut migrate = deployment_command(&first_db.owner_url, directory);
 	let cell_settings = moved_channel::second_cell_settings(&second_db.owner_url);
 	std::fs::write(directory.join("settings/container.toml"), cell_settings).unwrap();
@@ -1341,7 +1342,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.execute(&mut *tx)
 		.await
 		.unwrap();
-	let search = "SELECT id FROM memory_documents WHERE body &@ 'cellverification' OR title &@ 'cellverification'";
+	let search = "SELECT id FROM memory_documents WHERE body ILIKE '%cellverification%' OR title ILIKE '%cellverification%'";
 	let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {search}"))
 		.fetch_all(&mut *tx)
 		.await
@@ -2928,13 +2929,17 @@ async fn remove_agent_cluster_migrates_registry_drafts_requests_and_generation_t
 	let installed: aidash_domain::registry::Entry = serde_json::from_value(stored.clone()).unwrap();
 	let _: aidash_domain::registry::bindings::AgentBindings =
 		serde_json::from_value(installed.config).unwrap();
+	// An Agent stored without an exposure policy stays readable, but
+	// registry/0145 no longer admits it. Name one, so only `cluster` decides.
+	let mut current = stored["config"].clone();
+	current["exposure"] = json!({"version": "deferred@1"});
 	let accepts: bool = sqlx::query_scalar("SELECT public.aidash_agent_bindings_is_valid($1)")
-		.bind(&stored["config"])
+		.bind(&current)
 		.fetch_one(&mut *tx)
 		.await
 		.unwrap();
 	assert!(accepts);
-	let mut old = stored["config"].clone();
+	let mut old = current;
 	old["cluster"] = serde_json::Value::Null;
 	let accepts_old: bool = sqlx::query_scalar("SELECT public.aidash_agent_bindings_is_valid($1)")
 		.bind(&old)
@@ -3188,7 +3193,10 @@ async fn native_migrations_build_a_fresh_schema_and_preserve_records_on_replay(
 		.and_where(Expr::col("indexname").eq("memory_documents_full_text"))
 		.to_string(PostgresQueryBuilder);
 	let index: String = sqlx::query_scalar(&index).fetch_one(&pool).await.unwrap();
-	assert!(index.contains("USING pgroonga (body, title)"), "{index}");
+	assert!(
+		index.contains("USING gin") && index.contains("gin_trgm_ops"),
+		"{index}"
+	);
 
 	// Assert: every generated app migration was applied exactly once and data survived.
 	let applied = recorder.get_applied_migrations().await.unwrap();
@@ -3500,7 +3508,7 @@ async fn preprovisioned_extension_allows_database_scoped_migrations(
 	let fixture = fresh_database.await;
 	let admin = PgPool::connect(&fixture.url).await.unwrap();
 	let role = "scoped_fixture";
-	sqlx::raw_sql("CREATE EXTENSION pg_jsonschema WITH SCHEMA public; CREATE EXTENSION vector; CREATE EXTENSION pgroonga;")
+	sqlx::raw_sql("CREATE EXTENSION pg_trgm WITH SCHEMA public; CREATE EXTENSION vector;")
 		.execute(&admin)
 		.await
 		.unwrap();
@@ -3558,7 +3566,7 @@ async fn preprovisioned_extension_allows_database_scoped_migrations(
 	);
 	assert!(recorded_keys(&fixture.connection).await.is_empty());
 	let extension_owner: String = sqlx::query_scalar(
-		"SELECT pg_get_userbyid(extowner) FROM pg_extension WHERE extname='pg_jsonschema'",
+		"SELECT pg_get_userbyid(extowner) FROM pg_extension WHERE extname='pg_trgm'",
 	)
 	.fetch_one(&admin)
 	.await
@@ -3658,7 +3666,7 @@ async fn baseline_preserves_a_preinstalled_extension_during_reversal(
 	// Arrange: extension ownership belongs to whoever runs the Deployment, before native history.
 	let fixture = fresh_database.await;
 	let create = reinhardt::db::migrations::Operation::CreateExtension {
-		name: "pg_jsonschema".into(),
+		name: "pg_trgm".into(),
 		if_not_exists: false,
 		schema: Some("public".into()),
 	}
@@ -3695,17 +3703,14 @@ async fn baseline_preserves_a_preinstalled_extension_during_reversal(
 			&Query::select()
 				.column(Alias::new("extname"))
 				.from((Alias::new("pg_catalog"), Alias::new("pg_extension")))
-				.and_where(Expr::col(Alias::new("extname")).eq("pg_jsonschema"))
+				.and_where(Expr::col(Alias::new("extname")).eq("pg_trgm"))
 				.to_string(PostgresQueryBuilder),
 			vec![],
 		)
 		.await
 		.unwrap();
 	assert_eq!(extensions.len(), 1);
-	assert_eq!(
-		extensions[0].get::<String>("extname").unwrap(),
-		"pg_jsonschema"
-	);
+	assert_eq!(extensions[0].get::<String>("extname").unwrap(), "pg_trgm");
 }
 
 #[rstest]
@@ -4506,7 +4511,7 @@ async fn complete_baseline_reverses_and_reapplies_through_the_management_graph(
 			&Query::select()
 				.column(Alias::new("extname"))
 				.from((Alias::new("pg_catalog"), Alias::new("pg_extension")))
-				.and_where(Expr::col(Alias::new("extname")).eq("pg_jsonschema"))
+				.and_where(Expr::col(Alias::new("extname")).eq("pg_trgm"))
 				.to_string(PostgresQueryBuilder),
 			vec![],
 		)
@@ -4901,7 +4906,7 @@ async fn agent_default_removals_agree_with_rust(#[future] fresh_database: Migrat
 		(json!(["compaction"]), false, false),
 		(json!(["unknown"]), false, false),
 	] {
-		let config = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work","remove_default":removals});
+		let config = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work","exposure":{"version":"deferred@1"},"remove_default":removals});
 		let rust = serde_json::from_value::<aidash_domain::registry::bindings::AgentBindings>(
 			config.clone(),
 		)
@@ -4952,7 +4957,7 @@ async fn native_context_policy_sql_matches_rust(#[future] fresh_database: Migrat
 
 /// Values the database admits and Rust refuses, as `(field, value, Issue)`. The
 /// migration that resolves the Issue deletes the entry; a stale one fails.
-const ADMITTED_ONLY_BY_SQL: &[(&str, &str, u32)] = &[("exposure", "legacy@1", 2137)];
+const ADMITTED_ONLY_BY_SQL: &[(&str, &str, u32)] = &[];
 
 /// Every word the validators starting with `prefix` mention, so a value only
 /// the database knows is judged as well.
@@ -5012,7 +5017,7 @@ async fn policy_versions_admitted_by_sql_match_rust(#[future] fresh_database: Mi
 	let fixture = fresh_database.await;
 	fixture.migrate().await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
-	let agent = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work"});
+	let agent = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work","exposure":{"version":"deferred@1"}});
 	let source = json!({"provider":"aidash.native-context/1","operation":"workspace_retrieval","tools":{"read":[],"write":[],"detail":null},"query":"accepted-inputs-first@1"});
 	let agent_schema = serde_json::to_value(schemars::schema_for!(AgentBindings)).unwrap();
 	let source_schema = serde_json::to_value(schemars::schema_for!(SourceDeclaration)).unwrap();
@@ -8193,18 +8198,26 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 ) {
 	let fixture = fresh_database.await;
 	let directory = fixture.directory.path();
-	let db = postgres::prepare_database(
-		&fixture.url,
-		"exposure_0138_replay",
-		postgres::PgroongaRecovery::Off,
-	)
-	.await;
+	let db = postgres::prepare_database(&fixture.url, "exposure_0138_replay").await;
 	let pre = deployment_command_excluding(
 		&db.owner_url,
 		directory,
 		&[
+			// The whole chain after 0137: a later migration without its
+			// predecessor would run before the schema it changes.
 			("registry", "0138_retire_exposure_budgets_and_unload"),
 			("registry", "0139_prompt_cache_ttl"),
+			("registry", "0140_script_tools_descriptor"),
+			("registry", "0141_script_tools"),
+			("registry", "0142_script_tools_rls"),
+			("registry", "0143_script_tools_state"),
+			("registry", "0144_model_family"),
+			("registry", "0145_deferred_exposure"),
+			("registry", "0146_app_kind_and_tools"),
+			("registry", "0147_app_kind_state"),
+			("registry", "0148_script_tool_flows"),
+			("registry", "0149_script_tool_flows_rls"),
+			("registry", "0150_script_tool_flows_state"),
 		],
 	)
 	.arg("migrate")
@@ -8772,15 +8785,22 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 		0
 	);
 
-	// Publishing the migrated pre-0138 Workbench draft succeeds under strict
-	// post-0138 registration validation with 1.1.0 exposure declarations.
-	let publish_draft = register(Uuid::new_v4(), &migrated_draft_stored)
-		.await
-		.unwrap();
+	// 0138 stored the draft at 1.1.0. The Workbench moves a saved draft to the
+	// current exposure tools before it registers one (#2506), so do the same.
+	let mut draft_entry = migrated_draft_stored.clone();
+	let moved = aidash_domain::registry::bindings::repin_exposure_tools(
+		deployment,
+		&mut draft_entry["config"],
+	);
+	assert_eq!(moved.len(), 2);
+	let current = |operation: &str| {
+		aidash_domain::registry::bindings::QualifiedRef::builtin(deployment, operation).version
+	};
+	let publish_draft = register(Uuid::new_v4(), &draft_entry).await.unwrap();
 	assert_eq!(
 		publish_draft.status().as_u16(),
 		200,
-		"migrated pre-0138 draft carrying re-pinned 1.1.0 exposure tools must publish cleanly"
+		"migrated pre-0138 draft must publish with the current exposure tools"
 	);
 	let published_body: Value = publish_draft.json().await.unwrap();
 	assert_eq!(published_body["id"], "published-draft-agent");
@@ -8789,11 +8809,11 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 		.unwrap();
 	assert!(published_norm.iter().any(|item| {
 		item["binding"]["target"]["id"] == "aidash.capability_describe"
-			&& item["binding"]["target"]["version"] == "1.1.0"
+			&& item["binding"]["target"]["version"] == current("capability_describe")
 	}));
 	assert!(published_norm.iter().any(|item| {
 		item["binding"]["target"]["id"] == "aidash.capability_load"
-			&& item["binding"]["target"]["version"] == "1.1.0"
+			&& item["binding"]["target"]["version"] == current("capability_load")
 	}));
 	assert!(
 		published_norm
@@ -11988,7 +12008,7 @@ async fn drive_tool_contract_admits_seeded_descriptors_and_independent_default_r
 	}
 	let agent = |remove_default| {
 		json!({"model":{"id":"model","version":"1.0.0"},
-			"instructions":"Work","remove_default":remove_default})
+			"instructions":"Work","exposure":{"version":"deferred@1"},"remove_default":remove_default})
 	};
 	let accepts_agent = async |remove_default| {
 		contract_accepts(
@@ -13062,7 +13082,8 @@ async fn unrecorded_calls_backfill_only_ended_runs_and_reverse(
 
 	// Apply just the two invocation migrations. Later Task Layer migrations
 	// remove columns required by the reverse of 0252.
-	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let source =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"));
 	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
 	let data = source
 		.get_migration("execution", "0250_invocation_unrecorded")
@@ -16487,7 +16508,7 @@ async fn pod_heartbeats_physical_keys_and_rollback_preserve_timestamps(
 			.bind(base).bind(space).bind(format!("sha256:{}", "ab".repeat(32))).execute(&mut *tx).await.unwrap();
 		aidash_server::database::native::query("INSERT INTO execution_task_layers (id,tenant,scratch_space_id,task_id,task_generation,base_version_id,storage_bytes,last_active_at) VALUES ($1,'acme',$2,$3,1,$4,21474836480,$5)")
 			.bind(layer).bind(space).bind(task).bind(base).bind(earlier).execute(&mut *tx).await.unwrap();
-		aidash_server::database::native::query("INSERT INTO execution_task_pods (id,tenant,scratch_space_id,layer_id,task_id,generation,state,image,cpu_millis,memory_bytes,storage_bytes,last_active_at,lease_expires_at) VALUES ($1,'acme',$2,$3,$4,1,'running','runner:test',1000,1073741824,21474836480,$5,$5)")
+		aidash_server::database::native::query("INSERT INTO execution_task_pods (id,tenant,scratch_space_id,layer_id,task_id,generation,state,image,cpu_millis,memory_bytes,storage_bytes,placement_backoff_ms,last_active_at,lease_expires_at) VALUES ($1,'acme',$2,$3,$4,1,'running','runner:test',1000,1073741824,21474836480,0,$5,$5)")
 			.bind(pod).bind(space).bind(layer).bind(task).bind(earlier).execute(&mut *tx).await.unwrap();
 		aidash_server::database::native::query(
 			"UPDATE execution_pod_heartbeats SET observed_at = $2, lease_expires_at = $3 WHERE pod_id = $1",

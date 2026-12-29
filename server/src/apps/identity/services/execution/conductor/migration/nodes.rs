@@ -51,11 +51,8 @@ async fn load_journal_state(
 	domain_journal::State,
 )> {
 	let stream = journal::stream(tx, subnode).await?;
-	let rows = stream.rows(tx).await?;
-	let events = stream.decode(rows)?;
-	let state = domain_journal::fold(&events)
-		.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why}")))?;
-	Ok((stream, state))
+	let folded = stream.folded(tx).await?;
+	Ok((stream, std::sync::Arc::unwrap_or_clone(folded.state)))
 }
 
 /// Append a host-authored `Change::NodeMigration` event (`sender_task` is always
@@ -280,13 +277,7 @@ async fn locked_participant_executions(
 	local_thread: Uuid,
 	admission_id: Uuid,
 ) -> Result<Vec<ExecutionRow>> {
-	let rows: Vec<(
-		Uuid,
-		aidash_domain::RunPhase,
-		aidash_domain::RunControl,
-		aidash_domain::ControlSource,
-		Option<Uuid>,
-	)> = crate::database::lock_order::queries::query_all_as(
+	crate::database::lock_order::query_all(
 		&mut *tx,
 		crate::database::lock_order::LockResource::TaskExecutions,
 		vec![crate::database::lock_order::LockKey::All],
@@ -309,21 +300,21 @@ async fn locked_participant_executions(
 			)
 			.order_by(Alias::new("id"), Order::Asc)
 			.to_owned(),
+		None,
 		Some("id"),
 	)
-	.await?;
-	Ok(rows
-		.into_iter()
-		.map(
-			|(id, phase, control, control_source, lease_owner)| ExecutionRow {
-				id,
-				phase,
-				control,
-				control_source,
-				lease_owner,
-			},
-		)
-		.collect())
+	.await?
+	.iter()
+	.map(|row| {
+		Ok(ExecutionRow {
+			id: row.try_get("id")?,
+			phase: row.try_get("phase")?,
+			control: row.try_get("control")?,
+			control_source: row.try_get("control_source")?,
+			lease_owner: row.try_get("lease_owner")?,
+		})
+	})
+	.collect()
 }
 
 /// Restrict coordination to verified, already-stopped delegated work.
@@ -2566,11 +2557,16 @@ mod tests {
 		let migration_id = "mig-local-wire-1";
 		let plan_digest = "digest-local-wire-1";
 
-		let mut tx = store.pool.begin(&scope).await.unwrap();
-		Authorization::load_with_mode(&mut tx, "acme", true)
-			.await
-			.unwrap();
-		crate::transactions::gate::read_in(&mut tx).await.unwrap();
+		// Each side works in transactions of its own, as over the wire.
+		let opened = async || {
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			Authorization::load_with_mode(&mut tx, "acme", true)
+				.await
+				.unwrap();
+			crate::transactions::gate::read_in(&mut tx).await.unwrap();
+			tx
+		};
+		let mut tx = opened().await;
 		crate::database::lock_order::execute_update_for_mode(
 			&mut *tx,
 			crate::database::lock_order::LockResource::Threads,
@@ -2585,6 +2581,8 @@ mod tests {
 		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+		let mut tx = opened().await;
 		insert_admission(
 			&mut *tx,
 			"acme",
@@ -2604,6 +2602,8 @@ mod tests {
 			requires_confirmation: false,
 			estimated_cost_nanocredits: 0,
 		};
+		tx.commit().await.unwrap();
+		let mut tx = opened().await;
 		let prep = prepare_participant_in(
 			&mut *tx,
 			"acme",
@@ -2626,6 +2626,8 @@ mod tests {
 			prep.readiness,
 			domain::NodeReadiness::Ready { .. }
 		));
+		tx.commit().await.unwrap();
+		let mut tx = opened().await;
 		start_coordination_in(
 			&mut *tx,
 			"acme",
@@ -2641,6 +2643,8 @@ mod tests {
 		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+		let mut tx = opened().await;
 		record_migration_readiness_in(
 			&mut *tx,
 			coord_thread.id,
@@ -2651,6 +2655,8 @@ mod tests {
 		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+		let mut tx = opened().await;
 		finalize_coordination_in(&mut *tx, coord_thread.id, migration_id, true, None)
 			.await
 			.unwrap();

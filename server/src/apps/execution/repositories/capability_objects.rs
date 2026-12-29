@@ -17,7 +17,7 @@ use aidash_application::{
 use reinhardt::query::{Alias, Expr, IntoValue as _, OnConflict, PostgresQueryBuilder, Query};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 // Cleanup retries must not consume the connection pool while a publication
@@ -384,7 +384,7 @@ pub(crate) struct PendingObject {
 	kind: String,
 	size: u64,
 	written: u64,
-	file: Option<tokio::fs::File>,
+	file: Option<transfer::UploadSpool>,
 	hash: Sha256,
 	pool: crate::database::native::Pool,
 	tenant: String,
@@ -468,31 +468,29 @@ impl PendingObject {
 	}
 
 	async fn seal_in(
-		mut self,
+		self,
 		outside: Option<&mut OutsideTx>,
 		expected: Option<&str>,
 	) -> Result<SealedObject> {
-		let hash = format!("{:x}", std::mem::take(&mut self.hash).finalize());
-		if self.written != self.size || expected.is_some_and(|expected| hash != expected) {
+		let mut this = self;
+		let hash = format!("{:x}", std::mem::take(&mut this.hash).finalize());
+		if this.written != this.size || expected.is_some_and(|expected| hash != expected) {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
+		this.seal_verified_in(outside, hash).await
+	}
+
+	async fn seal_verified_in(
+		mut self,
+		outside: Option<&mut OutsideTx>,
+		hash: String,
+	) -> Result<SealedObject> {
 		self.file
 			.as_mut()
 			.expect("pending upload file")
 			.sync_all()
 			.await?;
 		let tenant = self.tenant.clone();
-		if self.lease.is_none() {
-			// Persist the proposed digest before exposing a blob so a later
-			// maintenance pass can find a write whose DB transaction rolled back.
-			// A leased reservation records it in the database instead.
-			self.runtime
-				.write_intent(
-					self.id,
-					&serde_json::json!({"id": self.id, "tenant": tenant, "digest": hash}),
-				)
-				.await?;
-		}
 		let digest: aidash_domain::capabilities::Digest = hash
 			.parse()
 			.map_err(|_| Error::Invalid("invalid object digest".into()))?;
@@ -534,12 +532,6 @@ impl PendingObject {
 			id = %self.id, ?transport, publication = ?publication.elapsed(),
 			digest_held = ?locked.elapsed(), "object catalogue committed"
 		);
-		if self.lease.is_some()
-			&& let Err(error) = self.runtime.remove_upload_files(self.id).await
-		{
-			// The release of the reservation tries again.
-			tracing::warn!(id = %self.id, %error, "stored object's spool remains");
-		}
 		Ok(SealedObject { upload: self, hash })
 	}
 
@@ -1077,16 +1069,13 @@ impl Runtime {
 		let Some(released) = self.release_row(pool, tenant, id, release).await? else {
 			return Ok(false);
 		};
-		let finished = async {
-			if let Some(marked) = released.marked {
-				delete_released(pool.clone(), self.blob_store().await?, marked).await;
-			}
-			self.remove_upload_files(id).await
-		};
-		// The row is gone, so only the marker or the files are left to repeat.
-		finished
-			.await
-			.map_err(|error| SettlementError::NonRetryable { error, attempts: 1 })?;
+		if let Some(marked) = released.marked {
+			let blobs = self
+				.blob_store()
+				.await
+				.map_err(|error| SettlementError::NonRetryable { error, attempts: 1 })?;
+			delete_released(pool.clone(), blobs, marked).await;
+		}
 		Ok(true)
 	}
 
@@ -1217,30 +1206,14 @@ impl Runtime {
 		.value
 	}
 
-	/// Remove the local spool and intent of a released reservation.
-	async fn remove_upload_files(&self, id: Uuid) -> Result<()> {
-		for path in [
-			self.object_path(id),
-			self.0.storage.join(".intents").join(id.to_string()),
-			self.0.storage.join(".intents").join(format!(".{id}.new")),
-		] {
-			match tokio::fs::remove_file(path).await {
-				Ok(()) => {}
-				Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-				Err(error) => return Err(error.into()),
-			}
-		}
-		Ok(())
-	}
-	/// Remove durable local upload intents and spools for a deleted Tenant.
+	/// Wait for pre-deletion upload transactions and release abandoned `core_blob_uploads`
+	/// reservations for a deleted Tenant (ADR 0276).
 	pub(crate) async fn purge_tenant_intents(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 		tenant: &str,
 	) -> Result<()> {
-		// A detached transfer has no local intent file. The purge job
-		// retries this step after the active writer exits or its lease lapses.
 		let transferring = crate::database::native::query_scalar::<Uuid>(
 			&Query::select()
 				.column("id")
@@ -1255,254 +1228,35 @@ impl Runtime {
 		if transferring.is_some() {
 			return Err(transfer::busy());
 		}
-		async fn belongs_to(
-			path: &std::path::Path,
-			tenant: &str,
-			id: Uuid,
-		) -> Result<Option<bool>> {
-			let mut options = tokio::fs::OpenOptions::new();
-			options.read(true);
-			#[cfg(unix)]
-			options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-			let file = match options.open(path).await {
-				Ok(file) => file,
-				Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-				Err(error) => return Err(error.into()),
-			};
-			let metadata = file.metadata().await?;
-			if !metadata.is_file() || metadata.len() > 8192 {
-				return Ok(None);
-			}
-			let mut bytes = Vec::new();
-			file.take(8193).read_to_end(&mut bytes).await?;
-			let Ok(intent) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-				return Ok(None);
-			};
-			if intent["tenant"].as_str().is_none() || intent["id"] != id.to_string() {
-				return Ok(None);
-			}
-			Ok(Some(intent["tenant"] == tenant))
-		}
-		let mut entries = match tokio::fs::read_dir(self.0.storage.join(".intents")).await {
-			Ok(entries) => entries,
-			Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-			Err(error) => return Err(error.into()),
-		};
-		while let Some(entry) = entries.next_entry().await? {
-			let name = entry.file_name();
-			let Some(name) = name.to_str() else { continue };
-			let id = name
-				.strip_prefix('.')
-				.and_then(|s| s.strip_suffix(".new"))
-				.unwrap_or(name);
-			let Ok(id) = Uuid::parse_str(id) else {
-				continue;
-			};
-			// Do not wait for unrelated Tenants' in-flight uploads.
-			if belongs_to(&entry.path(), tenant, id).await? == Some(false) {
-				continue;
-			}
-			let path = entry.path();
-			let object_path = self.object_path(id);
-			let pool = pool.clone();
-			let tenant_owned = tenant.to_owned();
+		let ids: Vec<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column("id")
+				.from("core_blob_uploads")
+				.and_where(Expr::col("tenant").eq(tenant))
+				.order_by("id", reinhardt::query::Order::Asc)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(pool.in_scope_with(outside, &MAINTENANCE))
+		.await?;
+		for id in ids {
+			let pool_clone = pool.clone();
 			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 				Box::pin(async move {
-					pool.scoped_with(outside, &MAINTENANCE, async |tx| {
-						lock_object(tx.as_mut(), id).await?;
-						// Re-read after locking because the writer may have replaced the intent.
-						if belongs_to(&path, &tenant_owned, id).await? != Some(true) {
-							return Ok(());
-						}
-						for path in [object_path, path] {
-							match tokio::fs::remove_file(path).await {
-								Ok(()) => {}
-								Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-								Err(error) => return Err(error.into()),
-							}
-						}
-						Ok(())
-					})
-					.await
+					pool_clone
+						.scoped_with(outside, &MAINTENANCE, async |tx| {
+							lock_object(tx.as_mut(), id).await
+						})
+						.await
 				})
 			})
 			.await
 			.map_err(|error| Error::Internal(error.to_string()))?
 			.value?;
-		}
-		Ok(())
-	}
-	/// Reconcile crash/rollback debris without impersonating a user. A writer
-	/// holds the same object lock until its database transaction commits. Once
-	/// acquired, absence of the object row proves these bytes have no owner.
-	pub(crate) async fn reconcile_orphan_batch(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		pool: &crate::database::native::Pool,
-		cursor: &mut Option<tokio::fs::ReadDir>,
-	) -> Result<()> {
-		let intents = self.0.storage.join(".intents");
-		if cursor.is_none() {
-			*cursor = match tokio::fs::read_dir(&intents).await {
-				Ok(entries) => Some(entries),
-				Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-				Err(e) => return Err(e.into()),
-			};
-		}
-		for _ in 0..32 {
-			let Some(entry) = cursor.as_mut().unwrap().next_entry().await? else {
-				*cursor = None;
-				break;
-			};
-			let name = entry.file_name();
-			let Some(name) = name.to_str() else {
-				continue;
-			};
-			let temporary_name = name.strip_prefix('.').and_then(|s| s.strip_suffix(".new"));
-			let temporary = temporary_name.is_some();
-			let id = Uuid::parse_str(temporary_name.unwrap_or(name));
-			let Ok(id) = id else {
-				continue;
-			};
-			let released = pool
-				.scoped_with(outside, &MAINTENANCE, async |tx| {
-					if !try_lock_object(tx.as_mut(), id).await? {
-						return Ok(None);
-					}
-					// A leased reservation belongs to its writer, and once it lapses to
-					// `reap_transfers`, which reads the key its bytes may have reached from
-					// the row. This intent does not name that key.
-					let leased: Option<Uuid> = crate::database::native::query_scalar(
-						&Query::select()
-							.column(Alias::new("id"))
-							.from(Alias::new("core_blob_uploads"))
-							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-							.and_where(Expr::col(Alias::new("lease_until")).is_not_null())
-							.limit(1)
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_optional(&mut **tx)
-					.await?;
-					if leased.is_some() {
-						return Ok(None);
-					}
-					if temporary {
-						match tokio::fs::remove_file(entry.path()).await {
-							Ok(()) => {}
-							Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-							Err(e) => return Err(e.into()),
-						}
-						return Ok(None);
-					}
-					let mut options = tokio::fs::OpenOptions::new();
-					options.read(true);
-					#[cfg(unix)]
-					options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-					let file = match options.open(entry.path()).await {
-						Ok(file) => file,
-						Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-						Err(e) => return Err(e.into()),
-					};
-					let metadata = file.metadata().await?;
-					if !metadata.is_file() || metadata.len() > 8192 {
-						return Err(Error::Conflict("unsafe object ownership intent".into()));
-					}
-					let mut bytes = vec![];
-					file.take(8193).read_to_end(&mut bytes).await?;
-					let intent: serde_json::Value = match serde_json::from_slice(&bytes) {
-						Ok(intent) => intent,
-						Err(error) => {
-							tracing::warn!(%id, %error, "skipping malformed object ownership intent");
-							return Ok(None);
-						}
-					};
-					if intent["id"] != id.to_string()
-						|| intent["tenant"].as_str().is_none_or(str::is_empty)
-					{
-						tracing::warn!(%id, "skipping invalid object ownership intent");
-						return Ok(None);
-					}
-					let mut marked = None;
-					if let Some(hash) = intent["digest"].as_str() {
-						let digest = hash.parse().map_err(|_| {
-							Error::Conflict("invalid object ownership intent".into())
-						})?;
-						let tenant = intent["tenant"].as_str().ok_or(Error::Internal(
-							"an object ownership intent has no Tenant".into(),
-						))?;
-						if !super::blob_fencing::try_lock_digest(tx, tenant, hash).await?
-							|| super::blob_fencing::deleting(tx, tenant, hash).await?
-						{
-							return Ok(None);
-						}
-						// The reservation names the key its writer bound. Without one the
-						// writer has stored nothing yet, or releases its own late
-						// object when it ends.
-						let bound: Option<(i64, Option<i64>)> = crate::database::native::query_as(
-							&Query::select()
-								.columns(["size", "storage_generation"].map(Alias::new))
-								.from(Alias::new("core_blob_uploads"))
-								.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-								.to_string(PostgresQueryBuilder),
-						)
-						.columns(&["size", "storage_generation"])
-						.fetch_optional(&mut **tx)
-						.await?;
-						if let Some((size, Some(generation))) = bound {
-							let generation = StorageGeneration::from_column(generation)?;
-							if !catalogued_at(tx, tenant, hash, generation).await?
-								&& !other_writer(tx, tenant, hash, id, generation).await?
-							{
-								marked = Some(
-									super::blob_fencing::deletion::mark(
-										tx, tenant, digest, generation, size, false,
-									)
-									.await?,
-								);
-							}
-						}
-					}
-					crate::database::native::query(
-						&Query::delete()
-							.from_table(Alias::new("core_blob_uploads"))
-							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-							.to_string(PostgresQueryBuilder),
-					)
-					.execute(&mut **tx)
-					.await?;
-					Ok(Some(Released { marked }))
-				})
-				.await?;
-			let Some(Released { marked }) = released else {
-				continue;
-			};
-			if let Some(marked) = marked
-				&& let Err(error) = super::blob_fencing::deletion::finish(
-					pool,
-					self.blob_store().await?.as_ref(),
-					outside,
-					&marked,
-				)
+			self.release_upload(pool, tenant, id, Release::Expired)
 				.await
-			{
-				tracing::warn!(%id, %error, "orphan intent's blob deletion pending");
-			}
-			match tokio::fs::remove_file(self.object_path(id)).await {
-				Ok(()) => {}
-				Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-				Err(e) => return Err(e.into()),
-			}
-
-			match tokio::fs::remove_file(entry.path()).await {
-				Ok(()) => {}
-				Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-				Err(e) => return Err(e.into()),
-			}
+				.map_err(SettlementError::into_error)?;
 		}
 		Ok(())
-	}
-	fn object_path(&self, id: Uuid) -> PathBuf {
-		self.0.storage.join(id.simple().to_string())
 	}
 	/// Names an already stored, verified blob as a new object, without writing
 	/// its bytes again. The caller's transaction must hold another row naming
@@ -1571,20 +1325,6 @@ impl Runtime {
 		size: u64,
 		conversion_credit: i64,
 	) -> Result<PendingObject> {
-		tokio::fs::create_dir_all(&self.0.storage).await?;
-		if tokio::fs::symlink_metadata(&self.0.storage)
-			.await?
-			.file_type()
-			.is_symlink()
-		{
-			return Err(Error::Invalid(
-				"object storage must not be a symlink".into(),
-			));
-		}
-		if !access.core_gc_complete {
-			self.reconcile_orphans(access).await?;
-			access.core_gc_complete = true;
-		}
 		let tenant = access.identity.tenant.clone();
 		self.begin_object_with_quota(
 			&mut access.tx,
@@ -1599,6 +1339,20 @@ impl Runtime {
 			},
 		)
 		.await
+	}
+	pub(super) async fn spool_directory(&self) -> Result<PathBuf> {
+		use crate::apps::execution::capabilities::serializers::core::BlobStorage;
+		if matches!(self.0.blob_storage, BlobStorage::Local) {
+			self.prepare_storage().await?;
+			return Ok(self.0.storage.clone());
+		}
+		let dir = self
+			.worker_spool()
+			.directory()
+			.map(PathBuf::from)
+			.unwrap_or_else(std::env::temp_dir);
+		tokio::fs::create_dir_all(&dir).await?;
+		Ok(dir)
 	}
 	async fn prepare_storage(&self) -> Result<()> {
 		tokio::fs::create_dir_all(&self.0.storage).await?;
@@ -1622,7 +1376,7 @@ impl Runtime {
 
 	/// Start an object with no transaction open. The committed reservation
 	/// keeps its bytes from every sweep for as long as the returned value lives
-	/// (ADR 0255 §1c). Write the blocks, [`PendingObject::seal`] them, and then
+	/// (ADR 0255 §1c, ADR 0276). Write the blocks, [`PendingObject::seal`] them, and then
 	/// [`SealedObject::publish`] the object in the transaction that names it.
 	pub(crate) async fn stage_object(
 		&self,
@@ -1642,16 +1396,15 @@ impl Runtime {
 			.map_err(crate::database::limits::refused_after_unconfirmed)?;
 		outside.assert_current_task("Runtime::stage_object");
 		let bytes = i64::try_from(size).map_err(|_| Error::Invalid("OBJECT_LIMIT".into()))?;
-		self.prepare_storage().await?;
+		self.check_spool_ceiling(size)?;
+		let _ = self.spool_directory().await?;
 		if !grandfather_existing {
 			self.check_object_volume(bytes)?;
 		}
 		let id = Uuid::new_v4();
-		// The lease comes first: the maintenance pass removes an intent
-		// without one.
 		self.reserve_upload(pool, tenant, id, bytes, grandfather_existing, true)
 			.await?;
-		// Dropping this releases the reservation and removes its files.
+		// Dropping this releases the reservation.
 		let mut pending = PendingObject {
 			runtime: self.clone(),
 			id,
@@ -1676,13 +1429,73 @@ impl Runtime {
 				},
 			)),
 		};
-		self.write_intent(
-			id,
-			&serde_json::json!({"id":id,"tenant":tenant,"area_id":area,"kind":kind,"size":size}),
-		)
-		.await?;
-		pending.file = Some(self.create_spool(id).await?);
+		pending.file = Some(
+			self.upload_spool(tenant, size, "object_stage", transfer::SpoolWait::Wait)
+				.await?,
+		);
 		Ok(pending)
+	}
+
+	/// Stage and seal an already-written [`transfer::UploadSpool`] whose SHA-256
+	/// is `digest`, reusing its existing `WorkerSpool` reservation without
+	/// taking a second reservation or copying its bytes.
+	pub(crate) async fn seal_from_spool(
+		&self,
+		outside: &mut OutsideTx,
+		pool: &crate::database::native::Pool,
+		tenant: &str,
+		object: NewObject<'_>,
+		spool: transfer::UploadSpool,
+		digest: &str,
+	) -> Result<SealedObject> {
+		let NewObject {
+			area,
+			kind,
+			size,
+			grandfather_existing,
+		} = object;
+		outside
+			.require_disposed("Runtime::seal_from_spool")
+			.map_err(crate::database::limits::refused_after_unconfirmed)?;
+		outside.assert_current_task("Runtime::seal_from_spool");
+		let bytes = i64::try_from(size).map_err(|_| Error::Invalid("OBJECT_LIMIT".into()))?;
+		digest
+			.parse::<aidash_domain::capabilities::Digest>()
+			.map_err(|_| Error::Invalid("invalid object digest".into()))?;
+		let _ = self.spool_directory().await?;
+		if !grandfather_existing {
+			self.check_object_volume(bytes)?;
+		}
+		let id = Uuid::new_v4();
+		self.reserve_upload(pool, tenant, id, bytes, grandfather_existing, true)
+			.await?;
+		let pending = PendingObject {
+			runtime: self.clone(),
+			id,
+			area,
+			kind: kind.into(),
+			size,
+			written: size,
+			file: Some(spool),
+			hash: Sha256::new(),
+			pool: pool.clone(),
+			tenant: tenant.to_owned(),
+			grandfather_existing,
+			conversion_credit: 0,
+			late: None,
+			lease: Some(Renewal::hold(
+				pool,
+				outside,
+				Leases {
+					tenant: tenant.to_owned(),
+					purpose: Purpose::Object,
+					ids: vec![id],
+				},
+			)),
+		};
+		pending
+			.seal_verified_in(Some(outside), digest.to_owned())
+			.await
 	}
 
 	/// [`Self::stage_object`] and seal of bytes held in memory.
@@ -1700,32 +1513,6 @@ impl Runtime {
 		pending.seal(outside, expected).await
 	}
 
-	/// Record durably which upload owns the local files of `id`.
-	async fn write_intent(&self, id: Uuid, intent: &serde_json::Value) -> Result<()> {
-		let intents = self.0.storage.join(".intents");
-		tokio::fs::create_dir_all(&intents).await?;
-		let temporary = intents.join(format!(".{id}.new"));
-		let mut options = tokio::fs::OpenOptions::new();
-		options.write(true).create_new(true);
-		#[cfg(unix)]
-		options.mode(0o600);
-		let mut file = options.open(&temporary).await?;
-		file.write_all(&serde_json::to_vec(intent)?).await?;
-		file.sync_all().await?;
-		tokio::fs::rename(&temporary, intents.join(id.to_string())).await?;
-		tokio::fs::File::open(&intents).await?.sync_all().await?;
-		Ok(())
-	}
-
-	/// The local file an object's blocks are collected in.
-	async fn create_spool(&self, id: Uuid) -> std::io::Result<tokio::fs::File> {
-		let mut options = tokio::fs::OpenOptions::new();
-		options.read(true).write(true).create_new(true);
-		#[cfg(unix)]
-		options.mode(0o600);
-		options.open(self.object_path(id)).await
-	}
-
 	async fn begin_object_with_quota(
 		&self,
 		tx: &mut crate::database::native::Transaction,
@@ -1741,9 +1528,10 @@ impl Runtime {
 			conversion_credit,
 		} = reservation;
 		let size = i64::try_from(size).map_err(|_| Error::Invalid("OBJECT_LIMIT".into()))?;
+		self.check_spool_ceiling(size as u64)?;
 		let pool = tx.pool().clone();
 		let tenant = tenant.to_owned();
-		self.prepare_storage().await?;
+		let _ = self.spool_directory().await?;
 		// Ownership survives a database rollback or process crash. The advisory
 		// lock keeps a collector from mistaking an uncommitted object for an orphan.
 		// Nobody else knows this new id, so the lock never waits, and its place
@@ -1756,26 +1544,22 @@ impl Runtime {
 		if !grandfather_existing {
 			self.check_object_volume(size)?;
 		}
-		let final_path = self.0.storage.join(".intents").join(id.to_string());
-		// The object advisory lock serializes writers of this id. Preserve an
-		// existing intent instead of replacing its recovery evidence.
-		match tokio::fs::symlink_metadata(&final_path).await {
-			Ok(_) => return Err(Error::Conflict("OBJECT_INTENT_EXISTS".into())),
-			Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-			Err(error) => return Err(error.into()),
-		}
-		self.write_intent(
-			id,
-			&serde_json::json!({"id":id,"tenant":tenant,"area_id":area,"kind":kind,"size":size}),
-		)
-		.await?;
 		self.reserve_upload(&pool, &tenant, id, size, grandfather_existing, false)
 			.await?;
-		let file = match self.create_spool(id).await {
+		// Runs with a DB transaction open: never wait for spool space.
+		let file = match self
+			.upload_spool(
+				&tenant,
+				size as u64,
+				"object_begin",
+				transfer::SpoolWait::NoWait,
+			)
+			.await
+		{
 			Ok(file) => file,
 			Err(error) => {
 				self.schedule_release(pool.clone(), tenant.clone(), id, None);
-				return Err(error.into());
+				return Err(error);
 			}
 		};
 		Ok(PendingObject {
@@ -1794,110 +1578,6 @@ impl Runtime {
 			late: None,
 			lease: None,
 		})
-	}
-
-	async fn reconcile_orphans(&self, access: &mut Access) -> Result<()> {
-		let intents = self.0.storage.join(".intents");
-		let mut entries = match tokio::fs::read_dir(&intents).await {
-			Ok(entries) => entries,
-			Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-			Err(error) => return Err(error.into()),
-		};
-		let known: Vec<Uuid> = {
-			let query_bind_1 = &access.identity.tenant;
-			crate::database::native::query_scalar(
-				&Query::select()
-					.column(Alias::new("id"))
-					.from(Alias::new("core_objects"))
-					.and_where(
-						reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("tenant"))).eq(
-							SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							),
-						),
-					)
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_all(&mut **access.tx)
-			.await?
-		};
-		let known = known.into_iter().collect::<std::collections::HashSet<_>>();
-		while let Some(entry) = entries.next_entry().await? {
-			let Some(id) = entry
-				.file_name()
-				.to_str()
-				.and_then(|name| Uuid::parse_str(name).ok())
-			else {
-				continue;
-			};
-			if known.contains(&id) {
-				continue;
-			}
-			if !entry.file_type().await?.is_file() {
-				return Err(Error::Conflict("unsafe object ownership intent".into()));
-			}
-			let metadata: serde_json::Value =
-				match serde_json::from_slice(&tokio::fs::read(entry.path()).await?) {
-					Ok(metadata) => metadata,
-					Err(error) => {
-						tracing::warn!(%id, %error, "skipping malformed object ownership intent");
-						continue;
-					}
-				};
-			if metadata["tenant"] != access.identity.tenant {
-				continue;
-			}
-			// Digest-bearing intents also name a possibly orphaned cloud blob;
-			// only the maintenance pass removes them under the digest lock.
-			if metadata["digest"].is_string() {
-				continue;
-			}
-			if !try_lock_object(access.tx.as_mut(), id).await? {
-				continue;
-			}
-			let exists: Option<Uuid> = {
-				let query_bind_1 = id;
-				crate::database::native::query_scalar(
-					&Query::select()
-						.column(Alias::new("id"))
-						.from(Alias::new("core_objects"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **access.tx)
-				.await?
-			};
-			if exists.is_some() {
-				continue;
-			}
-			let reservation: Option<Uuid> = crate::database::native::query_scalar(
-				&Query::select()
-					.column(Alias::new("id"))
-					.from(Alias::new("core_blob_uploads"))
-					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut **access.tx)
-			.await?;
-			if reservation.is_some() {
-				continue;
-			}
-			match tokio::fs::remove_file(self.object_path(id)).await {
-				Ok(()) => {}
-				Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-				Err(error) => return Err(error.into()),
-			}
-			tokio::fs::remove_file(entry.path()).await?;
-		}
-		Ok(())
 	}
 	pub(crate) async fn validate_object(
 		&self,

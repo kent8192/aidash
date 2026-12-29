@@ -10,6 +10,14 @@ pub struct JobRequest {
 	#[serde(deserialize_with = "canonical_id")]
 	pub operation_id: Uuid,
 	pub profile_id: String,
+	/// Owning Tenant identity propagated into allocation billing receipts
+	/// (ADR 0278/0279). Distinct from the hashed `profile_id` / `profile` key.
+	#[serde(
+		default,
+		deserialize_with = "present",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub tenant: Option<String>,
 	pub job: Job,
 	#[serde(
 		default,
@@ -37,6 +45,46 @@ pub struct JobRequest {
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub instance: Option<Uuid>,
+	/// Direct internal Aidash ACP control API endpoint and short-lived single-Operation
+	/// bearer token (ADR 0279). Never persisted to the Runner journal.
+	#[serde(
+		default,
+		deserialize_with = "present",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub control: Option<AcpControl>,
+}
+
+/// Direct internal Aidash ACP control connection injected into the trusted ACP Pod
+/// (ADR 0279). The token is redacted from debug output and excluded from journals.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpControl {
+	pub url: String,
+	pub token: String,
+	#[serde(
+		default,
+		deserialize_with = "present",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub egress_ip: Option<String>,
+	#[serde(
+		default,
+		deserialize_with = "present",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub egress_port: Option<u16>,
+}
+
+impl std::fmt::Debug for AcpControl {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("AcpControl")
+			.field("url", &self.url)
+			.field("token", &"[redacted]")
+			.field("egress_ip", &self.egress_ip)
+			.field("egress_port", &self.egress_port)
+			.finish()
+	}
 }
 
 /// How a job mounts the person's profile.
@@ -49,14 +97,16 @@ pub enum ProfileMode {
 	MasterSerialized,
 }
 
-/// How the Runner copies a profile for `ProfileMode::EphemeralSnapshot`.
+/// How the Runner handles externalized profile and session storage (ADR 0279).
+/// CSI volume clones (`csi_clone`) and snapshotter Pods (`snapshotter_pod`) are
+/// retired; every ACP Pod mounts bounded `emptyDir` volumes and loads encrypted
+/// profile bundles and session archives from external storage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SnapshotStrategy {
-	#[default]
 	Serialized,
-	CsiClone,
-	SnapshotterPod,
+	#[default]
+	ExternalStorage,
 }
 
 /// What the job API of this Runner supports. Older Runners omit it.
@@ -67,6 +117,10 @@ pub struct JobCapabilities {
 	pub structured_failures: bool,
 	pub credential_generation: bool,
 	pub gateway_ephemeral_profile: bool,
+	#[serde(default)]
+	pub direct_control: bool,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub snapshot_harnesses: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -130,6 +184,10 @@ pub struct JobResponse {
 	/// The Runner had no record of this job when it was cancelled.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub unknown: Option<bool>,
+	/// The job is `accepted` but needs fresh direct-control credentials before dispatch
+	/// (for example after Runner leadership failover).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub awaiting_control: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

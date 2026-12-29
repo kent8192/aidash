@@ -1,5 +1,13 @@
 # Aidash native migration history
 
+For ADR 0278, `execution/0347_runner_journal_schema` (after
+`execution/0346_card_effects_card_relation`) creates the dedicated `runner`
+schema, revokes public schema access, and creates `runner.leader_leases`,
+`runner.journal_entries`, and `runner.allocation_receipts` with partial indexes
+for pending and active receipts. The step uses raw SQL because Reinhardt has no
+typed operation for creating a schema outside `public` or revoking `PUBLIC`
+schema privileges. Reversal drops the indexes, tables, and `runner` schema.
+
 For #1856 and #2137 (ADR 0268), `registry/0145_deferred_exposure` follows
 `registry/0144_model_family`. It removes retired Skill defaults from saved
 definitions, requests and drafts, and wraps PostgreSQL validators to require
@@ -641,7 +649,7 @@ sequence reversal order. Reverse scripts drop triggers/functions in reverse orde
 remove identity configuration, detach/drop explicit sequences, and delete only
 baseline seed rows.
 Transaction-local settings have no persistent inverse; their backward files use
-an explicit no-op DO block. The initial native migration creates `pg_jsonschema`
+an explicit no-op DO block. The initial native migration creates `pg_trgm`
 using a conditional procedural operation with an explicit ownership marker. An
 administrator may provision this extension in an empty database before the
 application migrates using its scoped role. Reversal preserves borrowed
@@ -705,7 +713,7 @@ PostgreSQL sequence/identity operations
 [#6506](https://github.com/kent8192/reinhardt-web/issues/6506), column-default
 restoration, and typed extension reversal
 [#6516](https://github.com/kent8192/reinhardt-web/issues/6516). The physical baseline preserves the legacy schema. Its environment migration
-creates and comments `pg_jsonschema` only when absent. A preprovisioned extension
+creates and comments `pg_trgm` only when absent. A preprovisioned extension
 retains its owner and comment; reversal drops only an extension carrying this
 history's ownership marker. This conditional ownership lifecycle is procedural
 DDL because native `CreateExtension { if_not_exists: true }` intentionally cannot
@@ -759,8 +767,7 @@ from `server/`, where the native command requires `src/bin/manage.rs`. Pass
 `--migration-dir /absolute/path/to/migrations` when selecting a different history. Inspect
 the generated app migration, and retain any procedural DDL required by the business
 invariants. Use one history throughout; do not run the retired SeaORM migrator.
-`temporary-db` is inappropriate for this baseline because a generic PostgreSQL
-image does not provide its required `pg_jsonschema` extension.
+`temporary-db` requires a PostgreSQL image that provides the `vector` extension alongside `pg_trgm`.
 
 ## Tenancy scope settings
 
@@ -955,8 +962,8 @@ The forward and backward SQL assets from `registry/0008_provider_descriptors` to
 
 1. Stop new writes and request graceful shutdown of every old server and worker.
    Wait for drain, then back up their database and retain the old binaries.
-2. Provision a separate empty PostgreSQL 17 database with the `pg_jsonschema` 0.3.4
-   library available. Apply the local administration steps in
+2. Provision a separate empty PostgreSQL 17 database with `pg_trgm` and `vector`
+   available. Apply the local administration steps in
    `deploy/postgres/init-roles.sh` and `deploy/postgres/workload-roles.sql` to set up
    the owner, the server/worker DML group, the gateway roles and the extensions.
    Configure the full-DN certificate map for this Cell. The migration Job receives
@@ -1002,7 +1009,7 @@ python3 scripts/test-migration-schema.py \
 The verifier repeats `manage migrate` and runs
 `makemigrations --state-source files --dry-run --check`. It compares all public
 tables, columns, constraints, indexes, triggers, functions, aggregates, sequences, and the
-`pg_jsonschema`, `vector`, and `pgroonga` extensions. Names, types, defaults,
+`pg_trgm` and `vector` extensions. Names, types, defaults,
 generated columns, key definitions, deferred/validated flags, index predicates,
 trigger enablement/function bodies, and sequence ownership/settings must match
 verbatim. Counts alone never establish parity. The script removes only its own
@@ -1994,3 +2001,12 @@ Rollback restores the implicit revision increment and system attribution of 0076
 models. They are state-only: PostgreSQL keeps every index, foreign key and check
 that the models leave undeclared, and gets no new check for the typed state
 columns.
+
+`execution/0346` records the foreign key `card_effects_threads_fkey` of 0316 in
+the ORM state. It is state-only and changes nothing in PostgreSQL.
+
+`identity/0206_node_name_row_lock` (after `identity/0205_declared_model_state`)
+adds `public.aidash_lock_node_name(text, text)` so `aidash_worker` can acquire
+the `FOR KEY SHARE` lock on `node_names` during Node purge without table-level
+`UPDATE` privileges on Directory-owned `node_names`. Reversal drops only the
+function.

@@ -6,13 +6,13 @@ pub(crate) mod effects;
 pub(crate) mod reconcile;
 
 use super::*;
-use crate::apps::execution::models::subnode_journal::{Append, EffectPolicy, JournalEvent, Stream};
-use crate::apps::workspaces::models::Publisher;
+use crate::apps::execution::models::subnode_journal::{
+	Append, EffectPolicy, Folded, JournalEvent, Stream, origin_of,
+};
 use crate::cache::{
 	CachedSubnodeJournal, JournalCache, JournalIdentity, SUBNODE_JOURNAL_FORMAT_VERSION,
 	event_digest,
 };
-use aidash_domain::agent_result::render_texts;
 use aidash_domain::settlement::{PilotGate, PilotGateConfig, QueueId};
 use aidash_domain::topology::{
 	journal::{self, Change, Command, Effect, Event, State},
@@ -21,7 +21,10 @@ use aidash_domain::topology::{
 };
 use reinhardt::db::{backends::TransactionExecutor, orm::execution::convert_values};
 use reinhardt::query::{JoinType, Order, TableRef};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+	collections::{BTreeMap, BTreeSet},
+	sync::Arc,
+};
 
 pub(super) async fn stream(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<Stream> {
 	let row = native::query(
@@ -82,26 +85,23 @@ pub(crate) async fn fetch_targets(
 	if unique.is_empty() {
 		return Ok(BTreeMap::new());
 	}
-	let mut head = Query::select();
-	head.distinct_on([Alias::new("subnode")])
-		.columns(["subnode", "sequence", "dedup_key"].map(Alias::new))
-		.from(Alias::new("subnode_journal_events"))
-		.and_where(Expr::col("subnode").is_in(unique.iter().copied().map(Expr::value)))
-		.and_where(native::committed_row(None))
-		.order_by(Alias::new("subnode"), Order::Asc)
-		.order_by(Alias::new("sequence"), Order::Desc);
-
-	// The transaction can have an XID for unrelated work. Probe beyond each
-	// committed head in this same snapshot before loading any private suffix.
-	let direct = Query::select()
-		.expr(Expr::value(1_i64))
-		.from_as(Alias::new("subnode_journal_events"), Alias::new("pending"))
-		.and_where(Expr::col(("pending", "subnode")).equals(("t", "id")))
-		.and_where(Expr::col(("pending", "sequence")).gt(Expr::cust("COALESCE(head.sequence, 0)")))
-		.to_owned();
+	// The latest event of each stream, and the latest that is not this
+	// transaction's own, in the same snapshot. Each reads the end of an index.
+	let last = |column: &'static str, committed: bool| {
+		// orm-query-exception: a subquery on the outer row, filtered by its `xmin`
+		let mut last = Query::select();
+		last.column(("e", column))
+			.from_as(Alias::new("subnode_journal_events"), Alias::new("e"))
+			.and_where(Expr::col(("e", "subnode")).equals(("t", "id")))
+			.order_by(("e", "sequence"), Order::Desc)
+			.limit_literal(1);
+		if committed {
+			last.and_where(native::committed_row(Some("e")));
+		}
+		Expr::subquery(last)
+	};
 	let mut query = Query::select();
 	query
-		.with_cte("head", head)
 		.column((Alias::new("t"), Alias::new("id")))
 		.column((Alias::new("t"), Alias::new("tenant")))
 		.column((Alias::new("t"), Alias::new("node")))
@@ -117,12 +117,10 @@ pub(crate) async fn fetch_targets(
 			Expr::cust("public.aidash_cache_placement(t.tenant, t.node)"),
 			Alias::new("placement"),
 		)
-		.expr_as(
-			Expr::cust("COALESCE(head.sequence, 0)"),
-			Alias::new("committed_sequence"),
-		)
-		.column((Alias::new("head"), Alias::new("dedup_key")))
-		.expr_as(Expr::exists(direct), Alias::new("has_direct_appends"))
+		.expr_as(origin_of(("t", "id")), Alias::new("origin"))
+		.expr_as(last("sequence", true), Alias::new("committed_sequence"))
+		.expr_as(last("dedup_key", true), Alias::new("dedup_key"))
+		.expr_as(last("sequence", false), Alias::new("last_sequence"))
 		.from_as(Alias::new("threads"), Alias::new("t"))
 		.join(
 			JoinType::LeftJoin,
@@ -136,10 +134,6 @@ pub(crate) async fn fetch_targets(
 				Alias::new("ara"),
 			),
 			Expr::col(("ara", "id")).equals(("lc", "incoming_admission")),
-		)
-		.left_join(
-			Alias::new("head"),
-			Expr::col(("head", "subnode")).equals(("t", "id")),
 		)
 		.and_where(Expr::col(("t", "id")).is_in(unique.iter().copied().map(Expr::value)));
 
@@ -158,11 +152,19 @@ pub(crate) async fn fetch_targets(
 			.and_then(|value| Uuid::parse_str(value).ok())
 			.unwrap_or(local_card);
 		let placement: String = row.try_get("placement")?;
-		let committed_seq_raw: i64 = row.try_get("committed_sequence")?;
-		let committed_sequence = u64::try_from(committed_seq_raw)
+		let last: Option<i64> = row.try_get("last_sequence")?;
+		// Without an origin, this transaction may have begun or rewritten the
+		// Journal. No cache can hold that history, so all of it counts as private.
+		let origin: Option<String> = row.try_get("origin")?;
+		let (committed, head_dedup_key): (Option<i64>, Option<String>) = match origin {
+			Some(_) => (
+				row.try_get("committed_sequence")?,
+				row.try_get("dedup_key")?,
+			),
+			None => (None, None),
+		};
+		let committed_sequence = u64::try_from(committed.unwrap_or_default())
 			.map_err(|_| Error::Internal("Negative Subnode Journal sequence".into()))?;
-		let head_dedup_key: Option<String> = row.try_get("dedup_key")?;
-		let has_direct_appends: bool = row.try_get("has_direct_appends")?;
 		targets.insert(
 			subnode,
 			SubnodeTarget {
@@ -173,10 +175,11 @@ pub(crate) async fn fetch_targets(
 					node,
 					card_trace,
 					subnode,
+					origin: origin.unwrap_or_default(),
 				},
 				committed_sequence,
 				head_dedup_key,
-				has_direct_appends,
+				has_direct_appends: last > committed,
 			},
 		);
 	}
@@ -315,27 +318,6 @@ async fn full_reconstruct_committed(
 	Ok((state, management_subnode))
 }
 
-fn apply_uncommitted_overlay(
-	stream: &Stream,
-	uncommitted: Vec<JournalEvent>,
-	mut state: State,
-	mut management_subnode: Option<Uuid>,
-) -> Result<(State, Option<Uuid>)> {
-	if uncommitted.is_empty() {
-		return Ok((state, management_subnode));
-	}
-	let decoded = stream.decode_with_management(uncommitted)?;
-	for (event, mgmt) in decoded {
-		state = state
-			.appended(&event)
-			.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why}")))?;
-		if matches!(event.change, Change::TopologyApplied(_)) {
-			management_subnode = mgmt;
-		}
-	}
-	Ok((state, management_subnode))
-}
-
 /// Validate all heads in one statement. Group cold misses by tenant so
 /// adding participants does not add full Journal queries.
 pub(super) async fn load_batch(
@@ -353,7 +335,7 @@ pub(super) async fn load_batch(
 	for (&id, target) in &targets {
 		let stream = target.stream();
 		let committed = if target.committed_sequence == 0 {
-			Some((State::default(), None))
+			Some(Default::default())
 		} else if let Some(hit) = cache
 			.get_exact_journal(
 				&target.identity,
@@ -371,7 +353,7 @@ pub(super) async fn load_batch(
 		} else {
 			None
 		};
-		let Some((state, physical)) = committed else {
+		let Some(committed) = committed else {
 			misses.entry(stream.tenant).or_default().insert(id);
 			continue;
 		};
@@ -380,8 +362,8 @@ pub(super) async fn load_batch(
 		let suffix = stream
 			.uncommitted_rows(tx, max, target.has_direct_appends)
 			.await?;
-		let (state, physical) = apply_uncommitted_overlay(&stream, suffix, state, physical)?;
-		result.insert(id, saved_from_state(stream, state, physical)?);
+		let folded = Folded::from(committed).extended(&stream, suffix)?;
+		result.insert(id, saved_from_state(stream, folded)?);
 	}
 	for (tenant, ids) in misses {
 		let mut rows = Stream::stored_rows_for(tx, &tenant, &ids).await?;
@@ -401,10 +383,9 @@ pub(super) async fn load_batch(
 					"Subnode Journal head changed during replay".into(),
 				));
 			}
-			let (state, physical) =
-				full_reconstruct_committed(events, &stream, target, cache).await?;
-			let (state, physical) = apply_uncommitted_overlay(&stream, suffix, state, physical)?;
-			result.insert(id, saved_from_state(stream, state, physical)?);
+			let committed = full_reconstruct_committed(events, &stream, target, cache).await?;
+			let folded = Folded::from(committed).extended(&stream, suffix)?;
+			result.insert(id, saved_from_state(stream, folded)?);
 		}
 	}
 	let stopped: Vec<Uuid> = result
@@ -461,8 +442,8 @@ pub(crate) async fn read_cached(
 
 pub(crate) async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<Option<Saved>> {
 	let stream = stream(tx, thread).await?;
-	let rows = stream.rows(tx).await?;
-	let mut saved = reconstruct(stream, rows)?;
+	let folded = stream.folded(tx).await?;
+	let mut saved = saved_from_state(stream, folded)?;
 	if let Some(team) = saved.as_mut()
 		&& team.state.stopped.is_some()
 	{
@@ -473,8 +454,8 @@ pub(crate) async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Resu
 	Ok(saved)
 }
 
-/// Resolve the Card trace once for sibling Subnodes. Restore each distinct
-/// Journal once, including transaction-local appends, before projecting it.
+/// Resolve the Card trace once for sibling Subnodes. Read their distinct
+/// Journals in one statement, including transaction-local appends.
 pub(super) async fn read_many(
 	tx: &mut dyn TransactionExecutor,
 	threads: BTreeSet<Uuid>,
@@ -492,8 +473,7 @@ pub(super) async fn read_many(
 	.fetch_all(&mut *tx)
 	.await?;
 	let mut traces = BTreeMap::new();
-	let mut streams = BTreeMap::new();
-	let mut tenants = BTreeMap::<String, BTreeSet<Uuid>>::new();
+	let mut streams = Vec::with_capacity(records.len());
 	for row in records {
 		let subnode: Uuid = row.try_get("id")?;
 		let tenant: String = row.try_get("tenant")?;
@@ -509,29 +489,23 @@ pub(super) async fn read_many(
 					.unwrap_or(local),
 			),
 		};
-		tenants.entry(tenant.clone()).or_default().insert(subnode);
-		streams.insert(
+		streams.push(Stream {
+			tenant,
+			node: row.try_get("node")?,
+			card,
 			subnode,
-			Stream {
-				tenant,
-				node: row.try_get("node")?,
-				card,
-				subnode,
-			},
-		);
+		});
 	}
 	if streams.len() != threads.len() {
 		return Err(Error::NotFound("Subnode Thread".into()));
 	}
+	let mut folded = Stream::folded_all(tx, &streams).await?;
 	let mut teams = BTreeMap::new();
-	for (tenant, ids) in tenants {
-		let mut rows = Stream::rows_for(tx, &tenant, &ids).await?;
-		for id in ids {
-			let stream = streams.remove(&id).expect("grouped stream");
-			let team = reconstruct(stream, rows.remove(&id).unwrap_or_default())?
-				.ok_or_else(|| Error::NotFound("Subnode Journal".into()))?;
-			teams.insert(id, team);
-		}
+	for stream in streams {
+		let id = stream.subnode;
+		let team = saved_from_state(stream, folded.remove(&id).unwrap_or_default())?
+			.ok_or_else(|| Error::NotFound("Subnode Journal".into()))?;
+		teams.insert(id, team);
 	}
 	let stopped: Vec<Uuid> = teams
 		.iter()
@@ -548,24 +522,9 @@ pub(super) async fn read_many(
 	Ok(teams)
 }
 
-fn reconstruct(stream: Stream, rows: Vec<JournalEvent>) -> Result<Option<Saved>> {
-	let physical = rows
-		.iter()
-		.rev()
-		.find(|row| row.event.0["change"].get("topology_applied").is_some())
-		.and_then(|row| row.management_subnode);
-	let events = stream.decode(rows)?;
-	let state = journal::fold(&events)
-		.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why}")))?;
-	saved_from_state(stream, state, physical)
-}
-
-fn saved_from_state(
-	stream: Stream,
-	state: State,
-	management_subnode: Option<Uuid>,
-) -> Result<Option<Saved>> {
-	let physical = management_subnode.map(SubnodeId);
+fn saved_from_state(stream: Stream, folded: Folded) -> Result<Option<Saved>> {
+	let physical = folded.management_subnode.map(SubnodeId);
+	let state = Arc::unwrap_or_clone(folded.state);
 	let Some(applied) = state.topology.as_ref() else {
 		return Ok(None);
 	};
@@ -1375,23 +1334,17 @@ pub(crate) async fn record_spend(
 		let conductor = RunInput::read_run(tx, id).await?;
 		let key = format!("team-notice:send-hold:{thread}:{}:{index}", event.sequence);
 		let cause = state.cause_at(event.sequence);
-		let content = render_texts(&notice.messages);
 		if crate::apps::execution::services::input_ledger::closing(&conductor) {
 			// A late provider report still contributes spend. The notice remains
 			// on the Thread if the original Conductor Run has already ended.
-			let source =
-				work_queues::notice_thread(tx, store.deployment.as_str(), &conductor).await?;
-			crate::apps::workspaces::models::Message::publish_message(
-				&mut *tx,
-				crate::apps::workspaces::models::NewMessage {
-					thread: source,
-					sender: "system",
-					content: &content,
-					key: Some(&key),
-					publisher: Publisher::System,
-					cause,
-				},
-				aidash_domain::provenance::Audience::Thread(source),
+			work_queues::leave_notice_in(
+				store,
+				tx,
+				&conductor,
+				&notice.messages,
+				&key,
+				None,
+				cause,
 			)
 			.await?;
 		} else {

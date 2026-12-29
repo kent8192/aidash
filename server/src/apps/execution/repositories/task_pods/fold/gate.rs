@@ -55,28 +55,31 @@ struct CandidateInputs {
 	base: SpaceBaseVersion,
 }
 
-async fn observe(
-	tx: &mut Transaction,
-	layer: &TaskLayer,
-	pod: Option<&TaskPod>,
-) -> Result<Option<Source>> {
-	if layer.has_volume && pod.is_some_and(live) {
+/// What a Layer holds, once no sandbox writes to it. `None` while one still may,
+/// or while the tree of its copy is on its way.
+///
+/// This asks for no copy. An idle Pod is stopped, and its final copy is saved
+/// before it goes (ADR 0278). Between two looks at the same completion the
+/// Layer may be resumed and written to, so a copy named after the completion
+/// would show the second look what the first one saw.
+async fn observe(tx: &mut Transaction, rows: &lifecycle::Rows) -> Result<Option<Source>> {
+	let layer = &rows.layer;
+	if layer.has_volume && rows.pod.as_ref().is_some_and(live) {
 		lifecycle::apply(tx, layer.id, &Event::IdleStop, Utc::now()).await?;
-		inherit::request_copy(tx, layer).await?;
 		return Ok(None);
 	}
 	let patch = match layer.patch_version_id {
 		Some(id) => Some(stint::version(tx, id).await?),
 		None => None,
 	};
-	if let Some(saved) = selected(tx, layer).await? {
+	if let Some(saved) = resting(rows)? {
 		return match read::tree_of(&mut **tx, saved.id)
 			.await?
 			.ok_or(Error::TransactionPending)?
 		{
 			TreeStatus::Ready(tree) => Ok(Some(Source::Saved {
+				uninstalled: boot_patch::uninstalled(layer, &tree)?,
 				tree: Box::new(tree),
-				uninstalled: uninstalled_patch(layer)?,
 				patch,
 			})),
 			TreeStatus::NotRequested => {
@@ -91,7 +94,6 @@ async fn observe(
 		};
 	}
 	if awaits_copy(layer) {
-		inherit::request_copy(tx, layer).await?;
 		return Ok(None);
 	}
 	if let Some(cause) = forfeited(layer) {
@@ -137,7 +139,7 @@ async fn snapshot(
 		own = lifecycle::load(tx, layer.id).await?;
 	}
 	let source = if let Some(own) = own {
-		let Some(source) = observe(tx, &own.layer, own.pod.as_ref()).await? else {
+		let Some(source) = observe(tx, &own).await? else {
 			return Ok(None);
 		};
 		if matches!(source, Source::Nothing) && waiting.is_empty() {
@@ -164,7 +166,7 @@ async fn snapshot(
 	if let Some(parent) = parent {
 		let pending = stint::pending(tx, space, parent.id).await?;
 		if let Some(rows) = rows(tx, space, parent.id).await? {
-			let Some(source) = observe(tx, &rows.layer, rows.pod.as_ref()).await? else {
+			let Some(source) = observe(tx, &rows).await? else {
 				return Ok(None);
 			};
 			target = Some(

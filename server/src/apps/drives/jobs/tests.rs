@@ -1549,23 +1549,17 @@ async fn drive_job_active_staging_reservation_protects_blob_from_gc(database: Da
 
 	assert!(!f.collect(&digest).await, "a live reservation keeps it");
 
-	let intents = f._directory.path().join(".intents");
-	tokio::fs::create_dir_all(&intents).await.unwrap();
-	tokio::fs::write(
-		intents.join(res.id.to_string()),
-		json!({"id": res.id, "tenant": TENANT, "digest": digest}).to_string(),
-	)
-	.await
-	.unwrap();
-	let mut cursor = None;
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			f.store
-				.capabilities
-				.reconcile_orphan_batch(outside, &f.store.pool, &mut cursor)
-				.await
-		},
-	))
+	with_outside(async |outside| {
+		f.store
+			.capabilities
+			.reap_transfers(
+				outside,
+				&f.store.pool,
+				None,
+				std::time::Duration::from_secs(10),
+			)
+			.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(f.upload_rows(res.id).await.len(), 1);

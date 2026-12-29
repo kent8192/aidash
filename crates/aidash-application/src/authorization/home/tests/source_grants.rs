@@ -199,6 +199,10 @@ impl HomeScope for SourceSession {
 			attributes,
 		}
 	}
+	async fn hold_task(&mut self, _: Uuid) -> Result<()> {
+		self.repository.call("task.hold");
+		Ok(())
+	}
 	async fn task_read(&mut self, _: Uuid) -> Result<Task> {
 		self.repository.call("task.read");
 		Ok(self.task.clone())

@@ -107,6 +107,23 @@ async fn add_thread_under(
 ) -> (Uuid, Uuid) {
 	let thread = Uuid::new_v4();
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	// Only a conducted Thread has Threads under it.
+	if let Some(parent) = parent {
+		lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			LockResource::Threads,
+			vec![LockKey::Uuid(parent)],
+			LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value(Alias::new("conducted"), true)
+					.and_where(Expr::col("id").eq(Expr::value(parent)));
+			},
+		)
+		.await
+		.unwrap();
+	}
 	lock_order::execute_fresh_row(
 		tx.as_mut(),
 		LockResource::Threads,

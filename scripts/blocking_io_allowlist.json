@@ -3,13 +3,6 @@
   "description": "ADR 0255 site-scoped audited synchronous file I/O inside async code outside task_pods and the harness execution driver. New sites fail; stale or moved entries fail.",
   "entries": [
     {
-      "path": "server/src/apps/execution/repositories/operations/external_agent_artifacts.rs",
-      "site": "retain",
-      "count": 1,
-      "category": "legacy-followup",
-      "reason": "Pre-existing tempfile::tempfile() spool creation for External Agent artifact downloads; move into spawn_blocking in a follow-up outside the task_pods archive engine (ADR 0255 PR 1B scope)."
-    },
-    {
       "path": "server/src/apps/federation/peer/services/key_commands.rs",
       "site": "operate",
       "count": 1,

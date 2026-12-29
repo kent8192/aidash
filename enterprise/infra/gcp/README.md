@@ -1,10 +1,13 @@
 # GCP deployment environments
 
 This provisions nonproduction GCP Environments on one shared GKE Standard
-cluster using Terraform, a trusted GitHub Actions controller, Helm and
-infrastructure-side activity observation. Application and Runner business logic
-are unchanged. Nonproduction uses one shared cluster; production uses a separately
-bootstrapped project, backend, cluster and runtime identities. See the
+cluster using Terraform, a trusted GitHub Actions controller, Helm, Cloud SQL
+for PostgreSQL 17, and Google Cloud Storage (ADR 0276, ADR 0277). Application
+and Runner business logic are unchanged. Nonproduction uses one shared cluster
+and one shared always-on Cloud SQL instance with per-Environment logical
+databases and IAM users; production uses a separately bootstrapped project,
+backend, regional cluster, Regional HA Cloud SQL instance, and runtime
+identities. See the
 [release deployment runbook](../../docs/operations/release-deployment.md) for
 the develop-to-main flow, protected environments, random hosts and notification
 setup. With every nonproduction Environment stopped, no nonproduction node runs.
@@ -20,52 +23,52 @@ Production stays running on normal capacity.
 
 All Environments share the zonal GKE Standard cluster `aidash` in
 `us-central1-a` (Dataplane V2, Workload Identity, private Cluster Nodes with Cloud
-NAT, Kubernetes 1.37 or later). Each Environment owns:
+NAT, Kubernetes 1.37 or later). Every standing Kubernetes workload runs as a
+stateless `Deployment` with zero retained PVCs (ADR 0276). Each Environment owns:
 
 - namespaces `aidash-<id>` (app), `aidash-<id>-sandbox` (Execution Pods),
   `aidash-<id>-trusted` (guard, which the Runner may exec into) and
   `aidash-<id>-installer` (privileged installer; the Runner has no rights there);
 - an Ubuntu/containerd N2 node pool (`n2-standard-4` by default) labelled and
   tainted `aidash.run/environment=<id>`; nothing else schedules there;
-- server and worker Google service accounts bound through Workload Identity, a
-  Secret Manager runtime secret and, when enabled, GCIP tenants;
-- retained PVCs on the `aidash-retain` StorageClass (`pd-balanced`, `Retain`):
-  PostgreSQL, NATS JetStream, Runner journal, Home ledger (`memory-recovery`, the
-  ledger in its `home/` child) and capability objects (`capability-objects`, the
-  store in its `objects/` child). A fresh disk root belongs to root, so the
-  application UID creates and restricts those children itself; the migration Job
-  mounts the ledger claim root and initializes `home/` before the writers start.
+- distinct `server`, `worker`, `egress`, `runner`, and `preview` Google service
+  accounts bound through Workload Identity, a Secret Manager runtime secret and,
+  when enabled, GCIP tenants;
+- one isolated logical database and per-role `CLOUD_IAM_SERVICE_ACCOUNT` users
+  on the Private IP Cloud SQL for PostgreSQL 17 instance (ADR 0277), plus
+  dedicated GCS buckets (`-capabilities` for capability blobs and upload staging,
+  and versioned `-memory-ledger` for the independent Home revocation ledger).
 
-A small untainted E2 system pool runs one node only while any Environment runs.
+A small untainted E2 system pool runs one node per zone, two in production, only
+while any Environment runs.
 Boot disks are bounded (system 30 GB `pd-standard`, Environment nodes 50 GB
-`pd-balanced`): GKE's 100 GB default exhausts the default 250 GB regional
-`SSD_TOTAL_GB` quota, which Environment boot disks share with retained PVCs.
-PostgreSQL 17 with pgvector/PGroonga and NATS JetStream are single-replica
-StatefulSets from [the Environment chart](helm/environment/README.md); web/API,
-workers and the opt-in gVisor execution components come from
+`pd-balanced`). Stateless NATS JetStream (`StorageType::Memory`, `R=3` in
+production, `R=1` in nonproduction) and the stateless Caddy edge come from
+[the Environment chart](helm/environment/README.md); web/API, workers, and the
+opt-in gVisor execution components come from
 [the application chart](../../../deploy/helm/aidash/README.md). Execution Pods run
 upstream gVisor installed by the privileged installer DaemonSet from the archive
 bundled in the trusted `control` image, so a new or recreated Cluster Node needs
 only Artifact Registry, not Google's gVisor release bucket.
 
 Only one Environment of each kind may run; other PR requests wait for the preview
-slot. Stopped PRs retain their own independent data. `stop` scales the
-Environment's workloads and node pool to zero, removes its LoadBalancer and DNS
-record and keeps PVCs, Secrets and identities. `resume` restores them.
-`destroy` deletes the namespaces, the retained disks bound to their claims, the
-node pool, service accounts and runtime secret. A closed/merged PR is destroyed
-by reconciliation, regardless of its build result. Reopening it requires a fresh
-explicit request.
+slot. Stopped PRs retain their own independent Cloud SQL logical database and
+GCS buckets. `stop` scales the Environment's Deployments and node pool to zero,
+removes its LoadBalancer and DNS record, and keeps Cloud SQL data, GCS buckets,
+Secrets, and identities. `resume` restores them. `destroy` uninstalls Helm
+releases, deletes the four namespaces, and retires the node pool, logical
+database, GCS buckets, service accounts, and runtime secret. A closed/merged PR
+is destroyed by reconciliation, regardless of its build result. Reopening it
+requires a fresh explicit request.
 
 Each running Environment has its own L4 passthrough LoadBalancer Service for the
 edge (ephemeral IP, `externalTrafficPolicy: Local`) and a DNS-only Cloudflare A
 record. New staging/PR incarnations receive a 128-bit random hostname beneath
-`preview.aidash.run`, stable through updates and stop/resume. The trusted edge
-uses a separately provisioned wildcard certificate from Secret Manager; its key
-is never mounted in the application or source build. Unknown Host values are
-rejected and no per-host ACME certificate is issued. Legacy fixed-host PRs retain
-the old preview TLS disk only until a verified update or retirement; new random
-hosts never bind that shared claim.
+`preview.aidash.run`, stable through updates and stop/resume. The stateless Caddy
+edge mounts a read-only `kubernetes.io/tls` Secret provisioned from Secret
+Manager (`aidash-preview-tls` wildcard for staging/PR, `aidash-edge-tls` for
+fixed hosts); its private key is never mounted in the application or source
+build. Unknown Host values are rejected and no per-host ACME PVC is provisioned.
 
 With `release_flow_enabled`, successful protected-develop push CI creates or
 resumes staging automatically at that exact current SHA and creates a matching
@@ -80,19 +83,19 @@ overrides persist across updates.
 
 - `bootstrap/`: shared private state/release buckets, Artifact Registry, APIs,
   deployment/publisher identities and GitHub Workload Identity Federation.
-- `environments/`: the shared network, Cloud NAT, node service account, GKE
-  cluster and system pool, preview TLS disk, broker grants and the DNS-only
-  Cloudflare A records. The existing DNS zone is not owned.
+- `environments/`: the shared network, Cloud NAT, Private Services Access,
+  Cloud SQL for PostgreSQL 17 instance, node service account, GKE cluster and
+  system pool, broker grants, and the DNS-only Cloudflare A records. The
+  existing DNS zone is not owned.
 - `modules/environment/`: per-Environment node pool, Workload Identity service
-  accounts, runtime secret metadata, BYOK grants and GCIP tenants.
-- `helm/environment/`: PostgreSQL, NATS, edge (Caddy + Nginx admission) and the
-  activity collector chart.
+  accounts, Cloud SQL logical database and IAM users, GCS buckets, runtime
+  secret metadata, BYOK grants, and GCIP tenants.
+- `helm/environment/`: stateless NATS JetStream (`StorageType::Memory`) and
+  stateless Caddy edge chart (zero PVCs, zero in-cluster PostgreSQL).
 - `control/`: authorized requests, generation fencing, image publication,
   desired-state reconciliation and Kubernetes/Helm lifecycle operations.
-- `observer/`: separate Rust program; SeaQuery/SeaORM, read-only transactions,
-  no changes to the application schema.
 - `tests/`, `check.sh`: provider-mocked Terraform tests, controller regressions,
-  real PostgreSQL queries, the edge admission container check and Helm rendering.
+  real PostgreSQL queries, the stateless edge check, and Helm rendering.
 
 WIF trusts numeric repository/owner IDs and exact workflow, execution branch
 and GitHub Environment claims (see
@@ -103,16 +106,16 @@ charts from the protected `automation_branch`, pinned to the one commit the firs
 job resolved, so every build, publish and apply job of a run uses the same
 trusted code. Production applies the checkout of the release source S, which the
 staged bundle was built from, after its `main` dispatcher and admission checks. Source images
-(`app`, `postgres`, `sandbox`) are built from an exact SHA
+(`app`, `sandbox`) are built from an exact SHA
 in a separate job without cloud credentials, using trusted Dockerfiles. A
 `sandbox` source whose `runner/admission_probe.py` (legacy `runner/probe.py`) does not emit the trusted Runner's
 admission probe protocol is refused before it is built.
-Privileged images (`observer`, `control` for the Runner/guard/installer and
-`edge`) are built only from the trusted checkout, including for fork previews.
-The `edge` and `control` images install exact package versions from one Ubuntu
-or Debian archive snapshot on a digest-pinned base, so a rebuild reproduces them.
-NATS and Caddy use reviewed upstream linux/amd64 digests in `control/images.py`.
-A publisher job copies all eight image archives to digest-addressed private
+Privileged images (`nats` and `control` for the Runner/guard/installer) are
+built only from the trusted checkout, including for fork previews.
+The `control` image installs exact package versions from one Ubuntu or Debian
+archive snapshot on a digest-pinned base, so a rebuild reproduces it.
+Caddy uses a reviewed upstream linux/amd64 digest in `control/images.py`.
+A publisher job copies all five image archives to digest-addressed private
 registry entries without executing them; `release.json` records each digest and
 the trusted commit that built them. A retained release is deployed only by a
 controller running from that commit; production promotes the complete staged
@@ -173,6 +176,23 @@ configured. The project is never inferred from a developer's `gcloud` default.
    terraform -chdir=enterprise/infra/gcp/bootstrap apply bootstrap.tfplan
    terraform -chdir=enterprise/infra/gcp/bootstrap output -json configuration
    ```
+
+   **Re-apply required for Cloud SQL IAM and external storage buckets (ADR 0276, ADR 0277):** Before the next GCP
+   deployment against an existing bootstrap project, re-apply
+   `enterprise/infra/gcp/bootstrap` so:
+   - `google_project_iam_member.deploy_node_roles` allows the deploy identity to
+     grant `roles/cloudsql.client` and `roles/cloudsql.instanceUser` at project
+     level (alongside `roles/container.defaultNodeServiceAccount`).
+   - `memory_bucket_create` and `external_storage_bucket_configure` apply
+     unconditionally for the mandatory `-capabilities` and `-memory-ledger`
+     buckets even when `memory_recovery_nonproduction_enabled` is false (while
+     `-memory-history` and `-memory-archives` stay behind that flag).
+   - Nonproduction bootstrap also grants `external_storage_bucket_delete`
+     (`storage.buckets.delete`, `storage.objects.list`, `storage.objects.delete`)
+     strictly on `-capabilities` and `-memory-ledger` so `force_destroy` teardown
+     works; production never receives delete access.
+     Without this update, applying the environment stack fails on
+     `modules/environment/cloudsql.tf`.
 
 4. Migrate the initial local bootstrap state into the new private bucket. Copy
    `bootstrap/backend.tf.example` to the ignored `bootstrap/backend.tf`, then:
@@ -358,86 +378,40 @@ start authorization cannot restart it. An unknown node count aborts recovery for
 inspection rather than assuming it is safe to stop a possibly live pool.
 
 A deployment brings the Environment node pool (and the system pool) up, ensures
-the `aidash-retain` StorageClass, namespaces, Secrets and retained PVCs, installs
-the `env` chart (PostgreSQL, NATS, edge, activity collector), runs a one-shot Job
-for migrations, Home ledger initialization and activation provisioning, then
-installs the `app` chart. Readiness requires the server Deployment's
+the namespaces and runtime Secrets with zero PVCs, installs the `app` and `env`
+charts (stateless NATS and Caddy edge), runs a one-shot Job for migrations, GCS
+Home ledger initialization and activation provisioning against Cloud SQL, then
+scales up the writers and edge. Readiness requires the server Deployment's
 `aidash.run/source-sha` annotation to equal the authorized SHA, complete rollouts,
 a ready Runner and the public HTTPS node identity. The controller verifies the rollout/source, publishes the edge LoadBalancer IP
-in DNS, opens admission, then verifies public HTTPS and node identity before
+in DNS, scales the edge Deployment up, then verifies public HTTPS and node identity before
 marking ready and queuing notifications. A timeout leaves the
 generation failed for manual inspection, without replaying unknown work.
 
-## Idle stop, updates and failure recovery
+## Updates, scaling, and failure recovery
 
-The edge counts admitted sign-in/submission/save/execution requests, including
-in-flight writes not yet visible in PostgreSQL, and the dashboard's pointer or
-keyboard interaction heartbeat (`POST /auth/activity`, at most every 15 seconds).
-Polling, session checks, token refresh, logout, health checks, reading,
-scrolling and unsent drafts do not renew the deadline. The activity CronJob
-samples durable work every minute into its ConfigMap. The read-only observer
-covers Runs, leases, capability operations, verification, generation,
-transactions and active transfers; the Runner's `/v1/activity` covers pending and
-unproven operations. Completed work and explicit resume renew the idle deadline.
-Transfer receipts have no completion timestamp: a newly observed completion
-starts a full idle hour at observation time. Pure human-input/approval waits may
-idle; approval expiration remains wall-clock based.
+Automatic 60-minute idle shutdown, the activity CronJob, `aidash-infra-observer`,
+and the Nginx admission sidecar were retired under ADR 0276. Nonproduction
+Environments stay running until explicitly stopped (`/preview stop` or
+`action=stop`) or destroyed when their PR closes. Cloud SQL always stays
+`activation_policy = "ALWAYS"` and is never stopped on idle.
 
-Before stop, update, idle stop, broker change or BYOK destroy, the controller
-seals the Environment as described in the
-[Phase 4 handoff](../../docs/operations/issue-155-phase4.md): close edge
-admission, scale server and worker to zero and wait for their Pods to exit, then
-run the activity Job and require a fresh observation. Busy, failed, stale or
-unavailable observations restore server, worker and admission and defer. Only an
-idle verdict permits stopping the Runner, edge and StatefulSets. Work started
-between the last idle observation and the drain can be interrupted **even
-without `force`**. Explicit `force=true` skips the observation. Neither drain
-completion nor Kubernetes eviction is termination proof; uncertain operations are
-never replayed by infrastructure.
+Before stop, update, broker change, or BYOK destroy, the controller seals the
+Environment by scaling the stateless Caddy edge Deployment to zero and draining
+the server and worker Deployments.
 
-Admission is also recorded durably in the controller-owned ConfigMap
-`env-environment-admission` (`state: open|closed`), which every edge reads at
-start: closing records `closed` first, opening records `open` last, and deploys
-and stops record `closed`. A rescheduled or restarted edge (Spot preemption, node
-loss, container restart) therefore resumes serving without a controller call, and
-any partial failure leaves it closed. An Environment without live Pods is already
-sealed.
-
-The nonproduction stop threshold is 60 minutes. Production has no idle stop,
-Spot capacity or automatic destroy path. Reconciliation is scheduled every five minutes
-and GitHub scheduling/startup can be delayed; **this is not an exact shutdown-time
-SLA**. PR-close cleanup has the same scheduling delay. If Actions is disabled or
-observation/IAM fails, an Environment can keep accruing charges; inspect failed
-runs. No idle timer resumes a stopped Environment.
-
-- **Zone loss in production:** production's retained disks are regional and its
-  disk-holding workloads are StatefulSets under Stateful HA, so they move to the
-  standby pools in `us-central1-b`, which scale up from zero (ADR 0067). Only
-  the cluster autoscaler grows them, and it halts when more than three nodes
-  and more than 45% are NotReady, so production is limited to two Environment
-  nodes beside its system node; if it halts anyway, resize the standby pools by
-  hand as in the release deployment guide. The
-  `aidash-retain` StorageClass in production's own cluster is created regional,
-  and the controller refuses a production cluster whose class is zonal, because
-  class parameters cannot change. Nonproduction stays in one zone.
+- **Zone loss in production:** all standing workloads are stateless Deployments
+  across `us-central1-a` and `us-central1-b` with zero PVCs (no GKE Stateful HA
+  or 2-node cap). Production PostgreSQL runs on Regional HA Cloud SQL with
+  automated failover, and capability blobs and the Home ledger live in GCS.
 - **Node loss and Spot preemption:** GKE recreates the node and Kubernetes
-  reschedules the Pods; retained disks reattach to the replacement. There is no
-  power observation or automatic normal-capacity fallback. In-flight operations
-  surface as uncertain through the existing Runner recovery and are not replayed.
-  If Spot capacity is unavailable, the pool stays unscheduled: stop, or resume
-  with `vm_mode=normal`.
-- **Deployment/migration/readiness failure:** data is retained and DNS withdrawn;
-  no destructive rollback or database downgrade is attempted. A nonproduction
-  Environment left unpublished stops one hour after the failure, which leaves time
-  to inspect it with `kubectl`. An update whose build has not arrived keeps this
-  stop scheduled, with the hour measured from the latest request or keepalive.
-  A pending failed receipt is retried after the stop. This acts like an explicit `force=true` stop because
-  its Runner usually cannot report activity, so any work still running is interrupted
-  and surfaces as uncertain. Repair the cause and use explicit `resume` (with
-  `force=true` if admission observation is broken); on staging, the next successful
-  Release CI also starts it again. A failed deployment generation is not retried by
-  cron. HTTPS readiness checks the Environment's node identity, not just an HTTP 200
-  from an old preview IP.
+  reschedules the stateless Pods immediately without persistent-disk attach waits.
+  In-flight operations surface as uncertain through the externalized Runner
+  journal in PostgreSQL and are not replayed automatically.
+- **Deployment/migration/readiness failure:** data in Cloud SQL and GCS is
+  retained and DNS is withdrawn; no destructive rollback or database downgrade
+  is attempted. Failed deployments remain gated until an explicit `resume` or
+  `stop` (on staging, the next successful Release CI also starts it again).
 - **Runtime credential rotation:** add a new version to that Environment's
   Secret Manager secret using secure file/stdin input, then explicitly resume
   with `force=true` to rematerialize `app-runtime`. Changing a GitHub seed secret
@@ -448,10 +422,10 @@ runs. No idle timer resumes a stopped Environment.
   tombstones; deleting it loses stale-run fencing. Terraform's own backend lock
   is separate and also requires proving the owner has stopped before recovery.
 - **Partial Terraform apply:** inspect the plan and state before retrying. The
-  controller rejects plans deleting the cluster, the preview TLS disk or KMS keys,
-  deleting a node pool outside an explicit retirement, or scaling a node pool up
-  from zero for an Environment that is not starting. Do not reset state or
-  delete retained PVs to get a clean plan.
+  controller rejects plans deleting the cluster, the Cloud SQL instance, or KMS
+  keys, deleting a node pool outside an explicit retirement, or scaling a node
+  pool up from zero for an Environment that is not starting. Do not reset state
+  to get a clean plan.
 
 Inspect workloads with `kubectl -n aidash-<id>` using credentials from
 `gcloud container clusters get-credentials aidash --location us-central1-a --dns-endpoint`.

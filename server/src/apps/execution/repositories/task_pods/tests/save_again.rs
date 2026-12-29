@@ -9,8 +9,7 @@ use crate::{
 	authorization::{Authorization, access::Access, identity::SubjectIdentity},
 };
 use aidash_domain::scratch::lifecycle::{
-	CheckpointKey, CheckpointState, Command, ObservationKind, PodEndReason, SAVE_ATTEMPTS,
-	layer::save_backoff,
+	CheckpointKey, CheckpointState, Command, SAVE_ATTEMPTS, layer::save_backoff,
 };
 use serde_json::json;
 
@@ -102,24 +101,11 @@ async fn save_again_retries_unsaved_layer_and_enforces_state_and_authority(
 		let _ = access.finish(refused).await;
 	}
 
-	// End the Task, stop its Pod, and fail the final snapshot SAVE_ATTEMPTS
-	// times so the Layer transitions to Unsaved.
+	// End the Task so the live Pod is held in Draining while the pre-stop final
+	// snapshot fails SAVE_ATTEMPTS times and transitions the Layer to Unsaved.
 	rig.end_task(task).await;
 	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
 		.await;
-	rig.step(
-		layer,
-		observed(
-			&placed,
-			ObservationKind::PodGone {
-				uid: "uid-1".into(),
-				reason: PodEndReason::Stopped,
-			},
-			now,
-		),
-		now,
-	)
-	.await;
 	for attempt in 1..=SAVE_ATTEMPTS {
 		let task_generation = rig.slot(layer).await.layer.task_generation;
 		let key = CheckpointKey::Final(task_generation);
@@ -134,8 +120,16 @@ async fn save_again_retries_unsaved_layer_and_enforces_state_and_authority(
 		)
 		.await;
 		if attempt < SAVE_ATTEMPTS {
-			now += save_backoff(attempt);
+			let target = now + save_backoff(attempt);
+			while now + chrono::Duration::seconds(20) < target {
+				now += chrono::Duration::seconds(20);
+				rig.step(layer, observed(&placed, started("claim-1"), now), now)
+					.await;
+			}
+			now = target;
 			rig.step(layer, Event::Tick, now).await;
+			rig.step(layer, observed(&placed, started("claim-1"), now), now)
+				.await;
 		}
 	}
 	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Unsaved);

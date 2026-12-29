@@ -48,7 +48,7 @@ export function TenantAccess({
         )}
       {subject && overview.data && (
         <OwnCredentials
-          key={tenant}
+          key={`own-credentials-${tenant}`}
           tenant={tenant}
           subject={subject}
           canIssue={can("credential.create")}
@@ -77,24 +77,24 @@ export function TenantAccess({
         canUpdate={can("tenant.update")}
       />
       {can("tenant.update") && (
-        <TenantEmbeddingSettings key={tenant} tenant={tenant} />
+        <TenantEmbeddingSettings key={`embedding-${tenant}`} tenant={tenant} />
       )}
       {can("policy.read") && (
         <DataProtectionSettings
-          key={tenant}
+          key={`data-protection-${tenant}`}
           tenant={tenant}
           canUpdate={can("policy.update")}
         />
       )}
       <TenantIdentityAdministration
-        key={tenant}
+        key={`identity-${tenant}`}
         tenant={tenant}
         // A member without administration actions still leaves from here.
         fallback={subject ? <LeaveTenantButton tenant={tenant} /> : fallback}
       />
       {(can("secret.manage") || can("secret.use")) && (
         <TenantSecrets
-          key={tenant}
+          key={`secrets-${tenant}`}
           tenant={tenant}
           canManage={can("secret.manage")}
           canUse={can("secret.use")}
@@ -134,7 +134,7 @@ export function TenantAccess({
       ].some(can) ||
         !!overview.data?.issuable_subjects?.length) && (
         <TenantPolicyAdministration
-          key={tenant}
+          key={`policy-${tenant}`}
           tenant={tenant}
           can={can}
           issuableSubjects={overview.data?.issuable_subjects ?? []}

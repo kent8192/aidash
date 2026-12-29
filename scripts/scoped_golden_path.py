@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from golden_path import tool_descriptor, tool_binding, api_request, completion_messages, entity, tenant_subject, default_node, register_node, list_federation_tools, native_run_context, wait_for
+from golden_path import tool_descriptor, tool_binding, api_request, completion_messages, entity, tenant_subject, default_node, register_node, list_federation_tools, load_first, native_run_context, wait_for
 
 # Budget for a scoped Run to reach its crash boundary, and again to complete
 # after the SIGKILL. Each durable phase performs bounded Home RPCs before its
@@ -192,16 +192,21 @@ class Providers:
                         with fixture.lock:
                             fixture.model_calls[scenario] += 1
                         tools = {item["call"]["name"] for item in history}
-                        if "thread_message" not in tools:
-                            name, arguments = "thread_message", {"content": "Scoped progress: " + scenario}
-                        elif "scoped_effect" not in tools:
-                            name, arguments = "scoped_effect", {"scenario": scenario}
-                        else:
-                            name = None
+                        remaining = [
+                            {"id": name, "name": name, "arguments": arguments}
+                            for name, arguments in (("thread_message", {"content": "Scoped progress: " + scenario}),
+                                                    ("scoped_effect", {"scenario": scenario}))
+                            if name not in tools
+                        ]
+                        # Load both tools before the first effect, so a recovery
+                        # after it still needs exactly the remaining inferences.
+                        calls = load_first(body, history, remaining)
+                        if calls is remaining:
+                            calls = remaining[:1]
                         message = {"role": "assistant", "content": "Scoped result: " + scenario}
-                        if name:
-                            message = {"role": "assistant", "content": None, "tool_calls": [{"id": name, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]}
-                        result = {"choices": [{"index": 0, "finish_reason": "tool_calls" if name else "stop", "message": message}], "usage": {"prompt_tokens": 120, "completion_tokens": 50}}
+                        if calls:
+                            message = {"role": "assistant", "content": None, "tool_calls": [{"id": call["id"], "type": "function", "function": {"name": call["name"], "arguments": json.dumps(call["arguments"])}} for call in calls]}
+                        result = {"choices": [{"index": 0, "finish_reason": "tool_calls" if calls else "stop", "message": message}], "usage": {"prompt_tokens": 120, "completion_tokens": 50}}
                     payload = json.dumps(result).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")

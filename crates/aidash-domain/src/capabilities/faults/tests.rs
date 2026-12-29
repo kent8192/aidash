@@ -118,6 +118,14 @@ fn words() -> String {
 	FAILS
 )]
 #[case(
+	PodFault::AttachmentNotModelInput { media_type: "application/json".into() },
+	FaultKind::Invalid,
+	"attachment_not_model_input",
+	"this model cannot read application/json through any current route",
+	"The model of this Run does not take a file of this type as input. The file's type is quoted.",
+	FAILS
+)]
+#[case(
 	PodFault::ReferenceDocumentAsModelInput,
 	FaultKind::Invalid,
 	"representation_unavailable",
@@ -775,6 +783,7 @@ fn a_moved_context_keeps_the_advice_people_read(#[case] tool: &str, #[case] advi
 
 #[rstest]
 #[case(PodFault::InputUnreadable { words: words() }, QuoteAuthor::InputDecoder, "words")]
+#[case(PodFault::AttachmentNotModelInput { media_type: words() }, QuoteAuthor::Node, "words")]
 #[case(PodFault::PodAdmissionFailed { words: words() }, QuoteAuthor::Service, "words")]
 #[case(PodFault::SessionReset { words: words() }, QuoteAuthor::Service, "words")]
 #[case(PodFault::ScratchAccessDenied { check: words() }, QuoteAuthor::Node, "words")]
@@ -1384,6 +1393,11 @@ fn every_tool_of_this_family_has_its_receipts_read_here() {
 #[case(RunnerAnswer::ScratchDiskFull.code(), &["shell"])]
 #[case(PodEnd::PatchDiskFull { words: words() }.explain().code(), &["shell"])]
 #[case(RunnerAnswer::PythonUnavailable.code(), &["shell"])]
+#[case(PodFault::AttachmentNeedsPageImage.explain().code(), &["attachment_copy"])]
+#[case(
+	PodFault::AttachmentNotModelInput { media_type: words() }.explain().code(),
+	&["attachment_copy"]
+)]
 #[case(PodFault::CopyWouldDisclose.explain().code(), &[])]
 #[case(RunnerAnswer::InvalidPath.code(), &[])]
 fn a_way_forward_is_offered_by_operation(#[case] code: AgentCode, #[case] operations: &[&str]) {

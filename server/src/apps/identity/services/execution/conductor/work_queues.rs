@@ -13,6 +13,7 @@ use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::queue::QueueRefusal;
 use aidash_domain::coordination::team::TeamToolRefusal;
 pub(crate) use deadlock::build_card_liveness_wait_graph as card_liveness_wait_graph;
+pub(crate) use deadlock::{awaited_node, queue_outlooks};
 #[path = "work_queues/deliveries.rs"]
 pub(crate) mod deliveries;
 #[path = "work_queues/expert.rs"]
@@ -3465,15 +3466,18 @@ pub(crate) async fn retry_participant_in_item(
 	Ok(())
 }
 
-/// Complete every non-terminal Participant child Task under `item_task_id` before Fold.
+/// End every non-terminal Participant child Task under `item_task_id` before Fold. A
+/// seat somebody holds is completed even when its Run has not begun: its Task may have
+/// taken over the Task Layer of the seat's former one, and a Fold reads completed
+/// children only. `actor` abandons a seat that nobody has taken.
 pub(crate) async fn complete_item_participants_in_tx(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	state: &mut Saved,
 	queue_name: &str,
 	item_id: &str,
-) -> Result<Vec<Uuid>> {
-	let mut abandon = Vec::new();
+	actor: &str,
+) -> Result<()> {
 	let (exec_item_id, entries, participant_outputs) = {
 		let Some(exec) = state
 			.runtime
@@ -3481,7 +3485,7 @@ pub(crate) async fn complete_item_participants_in_tx(
 			.get(queue_name)
 			.and_then(|q| q.executions.get(item_id))
 		else {
-			return Ok(abandon);
+			return Ok(());
 		};
 		let entries: Vec<(String, Uuid, Option<Uuid>)> = exec
 			.participants
@@ -3513,8 +3517,27 @@ pub(crate) async fn complete_item_participants_in_tx(
 			}
 			continue;
 		}
-		if task.status != TaskStatus::Running || task.owner.is_none() {
-			abandon.push(task_id);
+		let Some(owner) = task.owner.clone() else {
+			super::journal::effects::apply_effects(
+				&mut **tx,
+				store,
+				&[
+					aidash_domain::topology::journal::Effect::CancelParticipantTask {
+						task: task_id,
+					},
+				],
+			)
+			.await?;
+			let cancelled = goals::task(&mut **tx, task_id, false).await?;
+			store
+				.abandon_task_in(
+					tx,
+					task_id,
+					cancelled.revision,
+					"The item met its goal before anybody took this seat.",
+					actor,
+				)
+				.await?;
 			journal_item_participant_updated(
 				store,
 				&mut **tx,
@@ -3528,8 +3551,10 @@ pub(crate) async fn complete_item_participants_in_tx(
 			)
 			.await?;
 			continue;
+		};
+		if task.status != TaskStatus::Running {
+			super::journal::effects::start_participant(&mut **tx, store, &task, &owner).await?;
 		}
-		let owner = task.owner.clone().unwrap_or_default();
 		let key = format!("wq-part-complete:{exec_item_id}:{name}:{task_id}");
 		let text = participant_outputs
 			.get(&name)
@@ -3572,7 +3597,7 @@ pub(crate) async fn complete_item_participants_in_tx(
 		)
 		.await?;
 	}
-	Ok(abandon)
+	Ok(())
 }
 
 /// Cancel active child Tasks/Runs before abandoning terminal children on `Verdict::Impossible`.
@@ -8279,6 +8304,17 @@ async fn settle_in_tx_inner(
 					part_update = Some((ItemParticipantStatus::RetryPending, None));
 				} else if let Some(status) = status_without_host_return(&exec_ro, &participant_name)
 				{
+					if status == ItemParticipantStatus::Completed
+						&& let Some(queue) = state.runtime.queues.get_mut(&queue_name)
+					{
+						let source = exec_ro
+							.participants
+							.get(&participant_name)
+							.and_then(ItemParticipant::source);
+						queue.update_progress(&item_id, |prog| {
+							prog.record_closing_words(source, &participant_name, &completion.text);
+						});
+					}
 					let wait_reason = (status != ItemParticipantStatus::Completed)
 						.then(|| {
 							exec_ro
@@ -9567,6 +9603,34 @@ pub(crate) async fn deliver_notice_in(
 	)
 	.await?;
 	admit_notice_message(store, tx, run_id, &message, &key).await
+}
+
+/// Leave a notice for `conductor`, whose Run takes no more input, on its Thread. The
+/// Run keeps its ID when a person resumes or reopens its Task, and reads the notice then.
+pub(super) async fn leave_notice_in(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	conductor: &Run,
+	texts: &[NoticeText],
+	key: &str,
+	producer: Option<Uuid>,
+	cause: Option<(i64, &str, Uuid)>,
+) -> Result<()> {
+	let thread = notice_thread(&mut *tx, store.deployment.as_str(), conductor).await?;
+	Message::publish_message(
+		&mut *tx,
+		NewMessage {
+			thread,
+			sender: "system",
+			content: &render_texts(texts),
+			key: Some(key),
+			publisher: Publisher::notice(texts, producer),
+			cause,
+		},
+		Audience::Run(conductor.id),
+	)
+	.await?;
+	Ok(())
 }
 
 /// Admit a stored notice to the input ledger of `run_id`. A second call changes nothing.
@@ -11760,10 +11824,12 @@ mod tests {
 				AcpProfileMode::EphemeralSnapshot,
 				AcpProfileMode::MasterSerialized,
 			],
-			snapshot_strategy: "csi_clone".into(),
+			snapshot_strategy: "external_storage".into(),
 			structured_failures: true,
 			credential_generation: true,
 			gateway_ephemeral_profile: true,
+			direct_control: true,
+			snapshot_harnesses: Vec::new(),
 		};
 		assert_eq!(
 			caps_full.preferred_profile_mode(&json!({"operation": "prompt"}), false),

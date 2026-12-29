@@ -2232,7 +2232,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	let credential = common::issued_credential(&b.store, "acme", "alice").await;
 	let (status,body)=common::set_peer_mapping(&b,"acme","alice",json!({"node":bn.node,"source_node":an,"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await;
 	assert_eq!(status, 200, "{body}");
-	let inspect = json!({"agent":{"id":conductor::ID,"version":conductor::TOPOLOGY_VERSION},"requirements":{},"tool_request":["*"]});
+	let inspect = json!({"agent":{"id":conductor::ID,"version":conductor::VERSION},"requirements":{},"tool_request":["*"]});
 	let (status, refused) = common::peer_request(
 		&ba,
 		(&a, "acme"),
@@ -2854,6 +2854,12 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 					.map(|name| (name, &tool["function"]))
 			})
 			.collect();
+		for operation in conductor::TEAM_TOOLS {
+			assert!(first_tools.contains_key(operation), "{first_tools:?}");
+		}
+		for operation in ["goal_propose", "task_plan_apply", "request_reply"] {
+			assert!(!first_tools.contains_key(operation), "{first_tools:?}");
+		}
 		assert_eq!(
 			first_tools.contains_key("queue_delivery_read"),
 			via_queue,
@@ -2879,14 +2885,13 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 					.map(|event| common::tool_receipt(&event["result"]))
 					.unwrap_or_else(|| panic!("missing receipt for {tool_name}: {history:?}"))
 			};
-			// The peer executor pins Legacy exposure. Discovery is deferred-only,
-			// so the receiver answers the probe like any missing tool (ADR 0139).
-			assert_eq!(run_after.agent_version, conductor::TOPOLOGY_VERSION);
-			assert!(!first_tools.contains_key("capability_describe"));
+			assert_eq!(run_after.agent_version, conductor::VERSION);
 			let described = receipt_for("capability_describe");
-			assert_eq!(described["status"], "rejected", "{described}");
-			assert_eq!(described["error"]["code"], "tool_unavailable");
-			assert_eq!(described["error"]["may_have_run"], false);
+			assert_eq!(described["alias"], "queue_delivery_read", "{described}");
+			assert_eq!(
+				described["detail"]["parameters"], first_tools["queue_delivery_read"]["parameters"],
+				"the described schema is the one the Conductor was given"
+			);
 
 			let builtins = aidash_application::tools::builtins();
 			for name in ["queue_delivery_read", "queue_delivery_decide"] {
@@ -8130,6 +8135,8 @@ async fn a_queued_task_plan_entry_runs_until_its_items_settle(
 		],
 	)
 	.await;
+	// The Card Writer judges the plan wait below, which rests on the items alone.
+	scenario.runtime.store.set_conductor_requests(true);
 	let root = scenario.until(RunPhase::Waiting).await;
 	let authority =
 		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)

@@ -46,6 +46,8 @@ async fn decide(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or_else(|| Error::NotFound("Task Layer not found".into()))?;
+	crate::apps::workspaces::repositories::conducted::hold_of_task(&mut access.tx, layer.task_id)
+		.await?;
 	// Locked, so the Task cannot resume while the decision commits.
 	let (thread, status) = inspection::task_info(&mut **access.tx, layer.task_id, true)
 		.await?

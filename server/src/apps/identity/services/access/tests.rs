@@ -278,7 +278,6 @@ fn access() -> Access {
 		node: None,
 		node_address: None,
 		marketplace_audit: None,
-		core_gc_complete: false,
 		remote_read_cache: Default::default(),
 		unavailable_peers: Default::default(),
 		row_silence: None,
@@ -868,8 +867,10 @@ async fn finishing_a_compound_check_bounds_audit_round_trips(
 				last_insert_id: None,
 			})
 		}
+		// The cursor's advisory lock is taken by a query. Nothing reads its row.
 		async fn fetch_one(&mut self, _: &str, _: Vec<QueryValue>) -> DbResult<Row> {
-			unreachable!("audit writes return no rows")
+			self.0.fetch_add(1, Ordering::Relaxed);
+			Ok(Row::new())
 		}
 		async fn fetch_all(&mut self, _: &str, _: Vec<QueryValue>) -> DbResult<Vec<Row>> {
 			unreachable!("audit writes return no rows")

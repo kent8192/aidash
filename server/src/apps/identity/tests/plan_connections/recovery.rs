@@ -152,6 +152,8 @@ async fn uncertainty_survives_interrupted_terminal_cleanup(
 	.unwrap();
 	task.abort();
 	assert!(task.await.unwrap_err().is_cancelled());
+	// The interrupted disconnect refuses a reconnection until its claim ends.
+	expire_refresh_claim(&fixture.f.store.control_pool, row.id).await;
 	let (service, store) = service_with_key(&fixture, &"41".repeat(32), vec![]).await;
 	// With no pin, the interrupted destroy removed the last encrypted
 	// intent. A new grant must retain uncertainty about that lost evidence.

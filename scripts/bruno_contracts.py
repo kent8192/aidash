@@ -54,6 +54,8 @@ PEER = {
     "Authorization": "Bearer not-a-federation-token",
     "X-Aidash-Protocol": "0.6",
 }
+# The token prefix with a payload no server signed.
+ACP_OPERATION = {"Authorization": "Bearer aidash-acp-op-v1.e30.e30"}
 COOKIE = {
     "Cookie": "{{session_cookie}}",
     "Origin": "{{browser_origin}}",
@@ -940,6 +942,18 @@ def render():
                 immutable=method != "GET",
             )
             continue
+        if path.startswith("/internal/acp/"):
+            # Only the token minted for one Operation opens these routes (ADR
+            # 0279). No public response carries that token, so these scenarios
+            # prove that nothing else is admitted.
+            for label, headers in [
+                ("Require the Operation token", {}),
+                ("Refuse an Operation token that does not verify", ACP_OPERATION),
+                ("Refuse a Subject Credential", SUBJECT),
+                ("Refuse a Deployment Administrator", DEPLOYMENT_ADMINISTRATOR),
+            ]:
+                add(endpoint, label, 401, headers=headers, immutable=method != "GET")
+            continue
         if path == "/api/tenants" and method == "POST":
             # The creation API authenticates itself, after parsing the body.
             label = json.dumps({"label": "Bruno contract"})
@@ -1017,9 +1031,16 @@ def render():
         if route["name"] == "thread-correct":
             uri = path.replace("{id}", MISSING)
             body = json.dumps({"reason": "The total in row 12 is wrong", "deliverable_ids": [MISSING]})
+            with_model = json.dumps({
+                "reason": "The total in row 12 is wrong",
+                "deliverable_ids": [MISSING],
+                "task_model": {"model": {"id": "model", "version": "1.0.0"}},
+            })
             add(endpoint, "Anonymous correction is rejected", 401, path=uri, body=body)
-            add(endpoint, "An unavailable Thread takes no correction", 404,
+            add(endpoint, "A correction without a Conductor model is rejected", 422,
                 path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "An unavailable Thread takes no correction", 403,
+                path=uri, headers=SUBJECT, body=with_model)
             add(endpoint, "A correction names what it corrects", 400,
                 path=uri, headers=SUBJECT, body='{"reason": "The total in row 12 is wrong"}')
             continue
@@ -1027,7 +1048,7 @@ def render():
             uri = path.replace("{id}", MISSING).replace("{call}", MISSING)
             body = json.dumps({"settlement_id": MISSING, "note": "Checked by hand"})
             add(endpoint, "Anonymous call check is rejected", 401, path=uri, body=body)
-            add(endpoint, "An unavailable Task has no calls to check", 404,
+            add(endpoint, "An unavailable Task has no calls to check", 403,
                 path=uri, headers=SUBJECT, body=body)
             add(endpoint, "Typed call IDs reject invalid UUIDs", 400,
                 path=path.replace("{id}", MISSING).replace("{call}", "not-a-uuid"),
@@ -1049,7 +1070,7 @@ def render():
             body = json.dumps({"expected_revision": 0, "document": {}, "changes": [],
                                "summary": "Add review", "reason": "Check the result"})
             add(endpoint, "Anonymous Topology Request is rejected", 401, path=uri, body=body)
-            add(endpoint, "A direct Thread has no Conductor to receive an edit", 403,
+            add(endpoint, "A direct Thread has no Conductor to receive an edit", 409,
                 path=uri, headers=SUBJECT, body=body)
             add(endpoint, "A Topology Request requires a base revision and reason", 422,
                 path=uri, headers=SUBJECT, body="{}")

@@ -483,7 +483,7 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 		run.context.events().find_map(|event| match event {
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.id == "read-guide" =>
-				Some(&aidash_domain::agent_result::payload(result)["text"]),
+				Some(&aidash_domain::agent_result::payload(result)["content"]),
 			_ => None,
 		}),
 		Some(&json!("Approved guide"))
@@ -3118,7 +3118,7 @@ struct ToolCallApprovals {
 	script: Arc<AtomicUsize>,
 	/// When set, the model's first call is `human_request`, a question for a person.
 	question: Arc<AtomicBool>,
-	/// When set, the model's first call is `duty_create` (#557).
+	/// When set, the model loads `duty_create` and then calls it (#557).
 	schedule: Arc<AtomicBool>,
 	/// The model's calls in order, by tool name and arguments, instead of the above.
 	calls: Arc<std::sync::Mutex<Vec<(&'static str, Value)>>>,
@@ -3252,9 +3252,11 @@ fn tool_call_router(
 									.any(|tool| tool["function"]["name"] == "plugin_1")
 							});
 						let asks = called == 0 && question.load(Ordering::SeqCst);
-						let schedules = called == 0 && schedule.load(Ordering::SeqCst);
+						let schedules = schedule.load(Ordering::SeqCst);
 						let name = if asks {
 							"human_request"
+						} else if schedules && called == 0 {
+							"capability_load"
 						} else if schedules {
 							"duty_create"
 						} else if reads_first {
@@ -3264,6 +3266,8 @@ fn tool_call_router(
 						};
 						let arguments = if asks {
 							json!({"kind":"QUESTION","prompt":"Which one?"})
+						} else if schedules && called == 0 {
+							json!({"alias":"duty_create"})
 						} else if schedules {
 							json!({"title":"Weekly digest","mission":"Summarize the week.","trigger":{"kind":"cron","expression":"0 9 * * 1","time_zone":"UTC"}})
 						} else {
@@ -5821,12 +5825,13 @@ async fn approval_review_approves_a_delegated_model_first_and_the_delegator_then
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let deployment = f.config.deployment.to_string();
 	// delegator → agent tool `delegation` → delegate → delegated-model.
-	let definitions = [
+	let mut definitions = [
 		json!({"id":"delegated-model","version":"1.0.0","kind":"model","name":{"en":"Delegated model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}}),
 		json!({"id":"delegate","version":"1.0.0","kind":"agent","name":{"en":"Delegate"},"description":{"en":"fixture"},"config":{"model":{"id":"delegated-model","version":"1.0.0"},"instructions":"Answer","bindings":[],"remove_default":["file_search","file_read"]}}),
 		json!({"id":"delegation","version":"1.0.0","kind":"tool","name":{"en":"Delegation"},"description":{"en":"fixture"},"config":{"registry_deployment":deployment,"provider":"integration.agent@1","operation":"invoke","default_alias":"delegate_peer","tier":"integration","narrow":{},"transport":{"transport":"agent","node_id":deployment,"agent":{"id":"delegate","version":"1.0.0"}}}}),
-		json!({"id":"delegator","version":"1.0.0","kind":"agent","name":{"en":"Delegator"},"description":{"en":"fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Delegate","bindings":[{"kind":"tool","target":{"registry_deployment":deployment,"id":"delegation","version":"1.0.0"},"alias":"delegate_peer","narrow":{}}],"remove_default":["file_search","file_read"]}}),
+		json!({"id":"delegator","version":"1.0.0","kind":"agent","name":{"en":"Delegator"},"description":{"en":"fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Delegate","bindings":[{"kind":"tool","target":{"registry_deployment":deployment,"id":"delegation","version":"1.0.0"},"alias":"delegate_peer","exposure":"eager","narrow":{}}],"remove_default":["file_search","file_read"]}}),
 	];
+	common::expose_every_tool(&deployment, &mut definitions[3]["config"]);
 	for definition in definitions {
 		let (status, body) = app.post_as(&alice, "/api/registry", definition).await;
 		assert_eq!(status, 200, "{body}");
@@ -6544,12 +6549,16 @@ async fn memory_learning_roles_enter_catalog_approval_without_a_grant(
 	.await
 	.unwrap();
 	assert!(!enabled);
-	let jobs: i64 =
-		sqlx::query_scalar("SELECT count(*) FROM memory_engine_jobs WHERE tenant = 'acme'")
-			.fetch_one(f.store.pool.fixture_driver())
-			.await
-			.unwrap();
-	assert_eq!(jobs, 0);
+	// Personal learning is on by default (ADR 0242), so sources may queue. Without
+	// a payer no queued source may reach a model.
+	let learned: i64 = sqlx::query_scalar(
+		"SELECT (SELECT count(*) FROM memory_model_operations WHERE tenant = 'acme') \
+		 + (SELECT count(*) FROM memory_engine_jobs WHERE tenant = 'acme' AND state = 'complete')",
+	)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(learned, 0);
 	assert!(openrouter.mints.lock().unwrap().is_empty());
 	cleanup(f, &url, &schema).await;
 }
@@ -6978,7 +6987,7 @@ async fn catalog_request_fulfilled_by_an_ordinary_approval_stays_final(
 	let unreviewable = json!({"id":"unreviewable","version":"1.0.0","kind":"agent",
 		"name":{"en":"Unreviewable"},"description":{"en":"Invalid bindings"},
 		"config":{"model":{"id":"model","version":"1.0.0"},
-			"instructions":"Wait","bindings":[twice.clone(),twice],"remove_default":[]}});
+			"instructions":"Wait","exposure":{"version":"deferred@1"},"bindings":[twice.clone(),twice],"remove_default":[]}});
 	{
 		use reinhardt::query::{Alias, IntoValue, PostgresQueryBuilder, Query};
 		sqlx::query(
@@ -7058,7 +7067,7 @@ async fn catalog_request_turns_stale_after_a_missing_dependency_is_registered(
 	let broken = json!({"id":"broken","version":"1.0.0","kind":"agent",
 		"name":{"en":"Broken"},"description":{"en":"Missing dependency"},
 		"config":{"model":{"id":"model","version":"1.0.0"},
-			"instructions":"Wait","bindings":[{"kind":"tool","target":{
+			"instructions":"Wait","exposure":{"version":"deferred@1"},"bindings":[{"kind":"tool","target":{
 				"registry_deployment":deployment,"id":"later","version":"1.0.0"},
 				"narrow":{}}],"remove_default":[]}});
 	let metadata = serde_json::to_string(&broken).unwrap();
@@ -7449,37 +7458,13 @@ impl SubnodeRig {
 				};
 				entry["config"]["bindings"].as_array_mut().unwrap().push(json!({"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"aidash.outbound_get","version":"1.0.0"},"alias":"outbound_get","narrow":narrow}));
 			}
-			Self::expose_every_tool(f.config.deployment.as_str(), &mut entry["config"]);
+			common::expose_every_tool(f.config.deployment.as_str(), &mut entry["config"]);
 			let (status, body) = app.post_as(&token, "/api/registry", entry).await;
 			assert_eq!(status, 200, "register {name}: {body}");
 			let (status, body) = app.post_as(&token, "/api/authorization/acme/catalog", json!({"node":node.node.as_str(),"entry":{"id":name,"version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
 			assert_eq!(status, 200, "approve {name}: {body}");
 		}
 		(policy, token, node, task_id)
-	}
-
-	/// Put every tool of an Agent in the Exposure set of its Runs. A model loads
-	/// a deferred tool in an earlier request, and a scripted call has none.
-	fn expose_every_tool(deployment: &str, config: &mut Value) {
-		use aidash_domain::registry::bindings::{Binding, DEFAULT_TOOLS, QualifiedRef};
-		let removed = config["remove_default"].as_array().cloned();
-		let removed = removed.unwrap_or_default();
-		let bindings = config["bindings"].as_array_mut().unwrap();
-		for name in DEFAULT_TOOLS {
-			let target = QualifiedRef::builtin(deployment, name);
-			if !removed.contains(&json!(name))
-				&& !bindings
-					.iter()
-					.any(|binding| binding["target"]["id"] == target.id)
-			{
-				bindings.push(json!(Binding::tool(target)));
-			}
-		}
-		for binding in bindings {
-			if binding["kind"] == "tool" {
-				binding["exposure"] = json!("eager");
-			}
-		}
 	}
 
 	/// Script one model tool call on `run` and let the worker take one step.
@@ -11074,6 +11059,80 @@ async fn a_changed_tool_destination_requires_fresh_approval(
 	cleanup(f, &url, &schema).await;
 }
 
+/// A person approves an Agent that uses the outbound GET bundle without approving
+/// the bundle first, so the next version of that Agent carries over too (#2705).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_dependency_that_needs_no_approval_does_not_stop_the_carry(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut agent = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
+	agent.binding_normalization = None;
+	agent.version = "1.1.0".into();
+	agent.config["bindings"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({"kind":"bundle","target":{
+			"registry_deployment":f.config.deployment,
+			"id":"aidash.bundle.outbound_get","version":"1.0.0"
+		},"narrow":{}}));
+	let (status, body) = app.post_as(&token, "/api/registry", json!(agent)).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = app
+		.post_as(
+			&token,
+			"/api/authorization/acme/catalog",
+			json!({
+				"node":node,"entry":{"id":"research","version":"1.1.0"},"enabled":true,
+				"expected_revision":0,"carry_over":true,"scope":"node"
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let mut register = async |version: &str| {
+		agent.version = version.into();
+		agent.config["instructions"] = json!(format!("instructions of {version}"));
+		let (status, body) = app.post_as(&token, "/api/registry", json!(agent)).await;
+		assert_eq!(status, 200, "{body}");
+		body["carry_results"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|result| result["node"] == node.as_str())
+			.unwrap()
+			.clone()
+	};
+	let carry = register("1.2.0").await;
+	assert_eq!(carry["source_version"], "1.1.0", "{carry}");
+	assert_eq!(carry["unapproved_dependencies"], json!([]), "{carry}");
+	assert_eq!(carry["carried"], true, "{carry}");
+	// The Tenant's own tool does need an approval, and without it the carry stops.
+	let (status, body) = app
+		.post_as(
+			&token,
+			"/api/authorization/acme/catalog",
+			json!({
+				"node":node,"entry":{"id":"http","version":"1.0.0"},"enabled":false,
+				"expected_revision":1,"scope":"node"
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let carry = register("1.3.0").await;
+	assert_eq!(
+		carry["unapproved_dependencies"],
+		json!([{"id":"http","version":"1.0.0"}]),
+		"{carry}"
+	);
+	assert_eq!(carry["carried"], false, "{carry}");
+	cleanup(f, &url, &schema).await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn registering_a_compatible_agent_carries_its_groups_and_dependency_restrictions(
@@ -11228,10 +11287,10 @@ async fn registering_a_compatible_agent_carries_its_groups_and_dependency_restri
 async fn an_agent_registers_a_schedule_only_once_its_person_approves(
 	#[future(awt)] tool_call_approvals: ToolCallApprovals,
 ) {
-	// Arrange: the model's one call registers a Schedule.
+	// Arrange: the model loads the tool, then registers a Schedule.
 	let t = tool_call_approvals;
 	t.schedule.store(true, Ordering::SeqCst);
-	t.script.store(1, Ordering::SeqCst);
+	t.script.store(2, Ordering::SeqCst);
 	let (f, url, schema) = t.application.runtime.parts();
 	let (token, run) = claimed_run(&t, &f, |_| {}).await;
 	let harness = Harness {
@@ -11322,6 +11381,7 @@ async fn calls_that_begin_their_own_transaction_run_from_a_step_that_holds_its_l
 		.await;
 	assert_eq!(status, 200, "{trigger}");
 	let calls = vec![
+		("capability_load", json!({"alias":"duty_list"})),
 		("duty_list", json!({})),
 		(
 			"deliverable_note",
@@ -11363,7 +11423,7 @@ async fn calls_that_begin_their_own_transaction_run_from_a_step_that_holds_its_l
 			.map(|(name, _)| *name)
 			.collect::<Vec<_>>()
 	);
-	assert!(made[0].1.to_string().contains("CI watcher"), "{made:?}");
+	assert!(made[1].1.to_string().contains("CI watcher"), "{made:?}");
 	let driver = f.store.pool.fixture_driver();
 	let noted: Value =
 		sqlx::query_scalar("SELECT outside_versions FROM task_executions WHERE id = $1")
@@ -11530,7 +11590,7 @@ async fn a_denied_schedule_tool_call_registers_nothing(
 	// Arrange
 	let t = tool_call_approvals;
 	t.schedule.store(true, Ordering::SeqCst);
-	t.script.store(1, Ordering::SeqCst);
+	t.script.store(2, Ordering::SeqCst);
 	let (f, url, schema) = t.application.runtime.parts();
 	let (token, run) = claimed_run(&t, &f, |_| {}).await;
 	let harness = Harness {
@@ -12024,6 +12084,101 @@ async fn tool_backports_carry_from_a_lower_version_and_new_hosts_require_consent
 		.map(|row| row["entry_version"].as_str().unwrap())
 		.collect();
 	assert_eq!(enabled, ["1.0.0", "1.0.1", "1.1.0"].into_iter().collect());
+	cleanup(f, &url, &schema).await;
+}
+
+/// Every Agent binds the preinstalled memory tools by default, and a Run uses
+/// them without a Catalog Approval. Saving a Generation Policy, carrying an
+/// approval to a new version and the Workbench preview follow the same rule.
+#[rstest::rstest]
+#[tokio::test]
+async fn preinstalled_memory_tools_need_no_approval_outside_a_run(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	// Arrange
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, body) = app.post_as(
+		&token,
+		"/api/authorization/acme/catalog",
+		json!({"node":node,"entry":{"id":"research","version":"1.0.0"},"enabled":true,"expected_revision":1,"carry_over":true,"scope":"node"}),
+	).await;
+	assert_eq!(status, 200, "{body}");
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut agent = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
+
+	// Act and assert: a new version keeps the approval.
+	agent.version = "1.0.1".into();
+	agent.binding_normalization = None;
+	let (status, registered) = app.post_as(&token, "/api/registry", json!(agent)).await;
+	assert_eq!(status, 200, "{registered}");
+	let outcome = registered["carry_results"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|row| row["node"] == node.as_str())
+		.unwrap();
+	assert_eq!(outcome["unapproved_dependencies"], json!([]), "{outcome}");
+	assert_eq!(outcome["carried"], true, "{outcome}");
+
+	// Act and assert: the Workbench shows the tools as available.
+	let (status, preview) = app
+		.post_as(
+			&token,
+			"/api/workbench/versions/research/1.0.0/permissions",
+			json!({"tenant":"acme","subject":"alice"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{preview}");
+	let memory_tools: Vec<_> = preview["rows"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|row| {
+			row["reference"]["id"]
+				.as_str()
+				.is_some_and(|id| id.starts_with("aidash.memory_"))
+		})
+		.collect();
+	assert!(!memory_tools.is_empty(), "{preview}");
+	assert!(
+		memory_tools
+			.iter()
+			.all(|row| row["catalog_enabled"] == true),
+		"{memory_tools:?}"
+	);
+
+	// Act and assert: a Generation Policy takes the Agent as its template, until
+	// the Tenant switches the tools off.
+	let mut template = json!(agent);
+	template["id"] = json!("research-template");
+	template["capabilities"] = json!(["special.research"]);
+	let spec = json!({"enabled":true,"template":template,"permissions":{"roles":[],"groups":[],"attributes":{}},"approval_required":true,"limits":{"max_agents":4,"max_concurrent":2,"max_depth":2,"lifetime_seconds":3600}});
+	let (status, saved) = app
+		.post_as(
+			&token,
+			"/api/generation/acme/policies/research",
+			json!({"expected_revision":0,"spec":spec}),
+		)
+		.await;
+	assert_eq!(status, 200, "{saved}");
+	sqlx::query(
+		"INSERT INTO tenant_execution_settings (tenant, lease_recovery_limit, disabled_preinstalled_tools, revision, updated_at, updated_by) \
+		 VALUES ('acme', 2, '[\"aidash.memory_lookup\"]', 1, now(), 'test')",
+	)
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let (status, refused) = app
+		.post_as(
+			&token,
+			"/api/generation/acme/policies/switched-off",
+			json!({"expected_revision":0,"spec":spec}),
+		)
+		.await;
+	assert_eq!(status, 400, "{refused}");
 	cleanup(f, &url, &schema).await;
 }
 

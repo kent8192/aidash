@@ -2,8 +2,10 @@
 {{- $gcip := "" -}}
 {{- if not (kindIs "invalid" .Values.gcip.settings) -}}{{- $gcip = include "aidash.gcip" . -}}{{- end -}}
 {{- if $p.required -}}
-{{- if or (empty .Values.memoryRecovery.existingClaim) (empty $p.historyBucket) (empty $p.archiveBucket) -}}
-{{- fail "protected memory requires a ledger claim, distinct history/archive buckets and a maintenance Secret" -}}
+{{- $backend := .Values.memoryRecovery.backend | default "" -}}
+{{- $bucket := .Values.memoryRecovery.bucket | default "" -}}
+{{- if or (empty $backend) (empty $bucket) (empty $p.historyBucket) (empty $p.archiveBucket) -}}
+{{- fail "protected memory requires an Object Storage ledger backend/bucket and distinct history and archive buckets" -}}
 {{- end -}}
 {{- if eq $p.historyBucket $p.archiveBucket -}}{{ fail "memory history and body archives require separate buckets" }}{{- end -}}
 {{- if not (regexMatch "^sha256:[0-9a-f]{64}$" .Values.image.digest) -}}{{ fail "memory recovery Jobs require a digest-pinned application image" }}{{- end -}}
@@ -45,10 +47,8 @@ spec:
             app.kubernetes.io/instance: {{ $root.Release.Name }}
             app.kubernetes.io/component: {{ printf "memory-%s" $role }}
             aidash.run/metadata-server: allowed
-            {{- if eq $role "backup" }}
-            aidash.run/co-located: "true"
-            {{- end }}
         spec:
+          hostNetwork: false
           serviceAccountName: {{ $name }}
           automountServiceAccountToken: false
           restartPolicy: Never
@@ -58,9 +58,6 @@ spec:
             runAsGroup: 10001
             fsGroup: 10001
             seccompProfile: { type: RuntimeDefault }
-          {{- if eq $role "backup" }}
-          affinity: {{ include "aidash.affinity" $root | nindent 12 }}
-          {{- end }}
           {{- with $root.Values.environment.nodeSelector }}
           nodeSelector: {{ toYaml . | nindent 12 }}
           {{- end }}
@@ -79,16 +76,17 @@ spec:
                 - aidash
                 - memory-recovery
                 - {{ ternary "backup-all" "prune-remote" (eq $role "backup") }}
-                - --directory
-                - {{ $root.Values.memoryRecovery.directory | quote }}
               env:
-                - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $root "role" "aidash_memory_recovery") | quote }} }
+                - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $root "role" "aidash_memory_recovery" "iamUserKey" (ternary "memoryRecovery" "memoryRecoveryPrune" (eq $role "backup"))) | quote }} }
+                {{- include "aidash.databaseAuthEnv" (dict "root" $root "role" "aidash_memory_recovery") | nindent 16 }}
                 - { name: AIDASH_DEPLOYMENT_ID, value: {{ $root.Values.deployment.id | quote }} }
                 - { name: AIDASH_ENDPOINT, value: {{ $root.Values.deployment.endpoint | default (printf "http://%s-backend.%s.svc:8080" $root.Release.Name $root.Release.Namespace) | quote }} }
                 {{- if $gcip }}
                 - { name: AIDASH_GCIP_SETTINGS, value: /etc/aidash/gcip/settings.json }
                 {{- end }}
-                - { name: AIDASH_MEMORY_RECOVERY_DIR, value: {{ $root.Values.memoryRecovery.directory | quote }} }
+                {{- with (include "aidash.memoryRecoveryEnv" $root) }}
+                {{- . | nindent 16 }}
+                {{- end }}
                 - { name: AIDASH_MEMORY_RECOVERY_REQUIRED, value: "true" }
                 {{- if eq $role "backup" }}
                 - { name: AIDASH_MEMORY_RECOVERY_HISTORY_BUCKET, value: {{ $p.historyBucket | quote }} }
@@ -110,13 +108,6 @@ spec:
                 {{- if $gcip }}
                 - { name: gcip, mountPath: /etc/aidash/gcip, readOnly: true }
                 {{- end }}
-                {{- if eq $role "backup" }}
-                - name: memory-recovery
-                  mountPath: {{ $root.Values.memoryRecovery.directory | quote }}
-                  {{- with $root.Values.memoryRecovery.subPath }}
-                  subPath: {{ . | quote }}
-                  {{- end }}
-                {{- end }}
           volumes:
             {{- include "aidash.materialVolumes" $root | nindent 12 }}
             - {{ include "aidash.enrolmentVolume" $root | nindent 14 | trim }}
@@ -125,10 +116,6 @@ spec:
             {{- if $gcip }}
             - name: gcip
               configMap: { name: {{ printf "%s-aidash-gcip" $root.Release.Name }} }
-            {{- end }}
-            {{- if eq $role "backup" }}
-            - name: memory-recovery
-              persistentVolumeClaim: { claimName: {{ $root.Values.memoryRecovery.existingClaim | quote }} }
             {{- end }}
 {{- end }}
 {{- end }}

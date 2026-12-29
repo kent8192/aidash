@@ -2779,6 +2779,14 @@ async fn a_waiting_item_request_never_fails_the_item(
 		)
 		.await
 		.unwrap();
+	// The item goes on, so the Conductor may wait for its team again.
+	let tasks = conductor(&s).await.recovery.team_tasks;
+	assert_eq!(
+		testing::conductor_wait(&s.runtime, s.run, Some(AbandoningWait::TeamWait), &tasks)
+			.await
+			.unwrap(),
+		None
+	);
 	drive(&s, "the item seat resumes with the answer", || async {
 		prompts(&shared, "reader/page-1").len() >= 2
 	})
@@ -2898,6 +2906,50 @@ async fn a_wait_needs_a_live_proof_even_with_nothing_runnable(
 		conductor(&s).await.phase() == RunPhase::Completed
 	})
 	.await;
+}
+
+/// 19. A seat asleep in `task_wait` wakes on every input. Its timer backs the
+/// Conductor's wait, which must not end the Conductor's Run (#2755).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conductor_may_wait_while_a_seat_sleeps_in_task_wait(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["a", "b"]);
+	script.conductor = opening(&star_team(&["b"], "standard"));
+	script.brain = Some(Box::new(|_: &str| say(IDLE)));
+	script.member(
+		"a",
+		[
+			call("capability_load", json!({"alias":"task_wait"})),
+			call("task_wait", json!({"seconds":3600})),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	drive(&s, "the seat sleeps while the Conductor waits", || async {
+		conductor(&s).await.phase() == RunPhase::Waiting
+			&& member_runs(&s, "a").await.iter().any(|run| {
+				matches!(&run.state, RunState::Waiting(wait)
+					if matches!(wait.as_ref(), WaitingState::TaskWait { .. }))
+			})
+	})
+	.await;
+	// A person's message wakes the Conductor. It ends its turn, and the host
+	// checks the next wait against the sleeping seat.
+	let turns = conductor_prompts(&shared).len();
+	s.followup("Any news?").await;
+	drive(&s, "the Conductor waits again", || async {
+		conductor_prompts(&shared).len() > turns && conductor(&s).await.phase() == RunPhase::Waiting
+	})
+	.await;
+	assert!(
+		!conductor_prompts(&shared)
+			.iter()
+			.any(|text| text.contains("The Conductor may not")),
+		"the seat's timer backs the wait"
+	);
 }
 
 /// 19. A team the Conductor designed but never put to work backs no wait:

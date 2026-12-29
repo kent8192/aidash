@@ -1086,7 +1086,7 @@ impl Controller {
 					}),
 				)
 				.map_err(unwritten)?;
-				match std::fs::remove_file(expired) {
+				match crate::journal::remove(&expired) {
 					Ok(()) => {}
 					Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
 					Err(_) => return Err(unavailable()),
@@ -1570,8 +1570,9 @@ impl Controller {
 		input["host_evidence"] = report;
 		Ok((guard, input))
 	}
-	/// Start the Pod `b` describes on the claim `volume` allows, or prove the
-	/// one that already runs.
+	/// Start the Pod `b` describes with a Pod-owned CSI Generic Ephemeral Volume
+	/// (or size-bounded disk `emptyDir` fallback when no storage class is
+	/// configured, ADR 0278), or prove the one that already runs.
 	pub(crate) async fn ensure_pod(
 		&self,
 		b: &Value,
@@ -1587,15 +1588,10 @@ impl Controller {
 			.apply_policy(&serde_json::from_value(policy(&self.config)?).map_err(|_| bad())?)
 			.await
 			.map_err(|_| fail("admission_unverified"))?;
-		let claim = field(&settings["claim"]["metadata"], "name")?;
+		let claim = field(&settings, "claim_name")?;
+		let uses_csi = settings["uses_csi"] == true;
 		let image = field(b, "image")?;
 		let base = field(&settings["pod"]["spec"]["containers"][0], "image")?;
-		let existing = self
-			.kube
-			.get_claim(claim)
-			.await
-			.map_err(|_| unavailable())?;
-		volume.admit(existing.as_ref())?;
 		// The lease can end while the request waits or reads.
 		let placement = &b["placement"];
 		let warm = placement["task_id"].is_null();
@@ -1605,24 +1601,21 @@ impl Controller {
 			}
 			self.open_lease().map(|_| ())
 		};
-		let mounted = if let Some(v) = existing {
-			v
-		} else {
-			open()?;
+		let existing_pod = self.pod(&name).await?;
+		let existing_claim = if uses_csi {
 			self.kube
-				.create_claim(
-					&serde_json::from_value(settings["claim"].clone()).map_err(|_| bad())?,
-				)
+				.get_claim(claim)
 				.await
-				.map_err(|_| fail("volume_unprovisionable"))?
+				.map_err(|_| unavailable())?
+		} else {
+			None
 		};
-		// Other controllers may add labels of their own.
-		let held = json!(mounted.metadata.labels);
-		let wanted = settings["claim"]["metadata"]["labels"].as_object();
-		if !wanted.is_some_and(|wanted| wanted.iter().all(|(key, value)| held[key] == *value)) {
-			return Err(fail("unconfirmed_layer_volume"));
+		if uses_csi {
+			volume.admit(existing_claim.as_ref())?;
+		} else {
+			volume.admit_ephemeral(existing_pod.as_ref())?;
 		}
-		let mut pod = match self.pod(&name).await? {
+		let mut pod = match existing_pod {
 			Some(p) => p,
 			None => {
 				open()?;
@@ -1636,6 +1629,37 @@ impl Controller {
 		if pod.metadata.deletion_timestamp.is_some() {
 			return Err(fail("termination_unconfirmed"));
 		}
+		let mounted = if uses_csi {
+			let claim_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+			let found = loop {
+				if let Some(v) = self
+					.kube
+					.get_claim(claim)
+					.await
+					.map_err(|_| unavailable())?
+				{
+					break v;
+				}
+				if tokio::time::Instant::now() >= claim_deadline {
+					return Err(fail("volume_unprovisionable"));
+				}
+				tokio::time::sleep(Duration::from_millis(100)).await;
+			};
+			// Verify CSI Generic Ephemeral claim labels match our template.
+			let held = json!(found.metadata.labels);
+			let wanted = settings["claim_labels"].as_object();
+			if !wanted.is_some_and(|wanted| wanted.iter().all(|(key, value)| held[key] == *value)) {
+				return Err(fail("unconfirmed_layer_volume"));
+			}
+			Some(found)
+		} else {
+			None
+		};
+		let mounted_uid = if let Some(ref c) = mounted {
+			c.metadata.uid.clone()
+		} else {
+			Some(format!("ephemeral-{uid}"))
+		};
 		let path = self.space_file(&name);
 		let mut state = if path.try_exists().map_err(|_| unavailable())? {
 			read(&path).map_err(|_| unavailable())?
@@ -1672,7 +1696,7 @@ impl Controller {
 		if !warm && running && state["pod_uid"] == uid && state["compatible"] == false {
 			return Err(fail("runner_protocol_mismatch"));
 		}
-		if !warm && running && already_admitted(&state, &uid, mounted.metadata.uid.as_deref()) {
+		if !warm && running && already_admitted(&state, &uid, mounted_uid.as_deref()) {
 			self.require_current_helper(&name, &uid, &mut state).await?;
 			// The Pod keeps its admission while its guest is busy, but a receipt
 			// promises that it can take a command now.
@@ -1697,13 +1721,20 @@ impl Controller {
 			if state != recorded {
 				save(&path, &state).map_err(unwritten)?;
 			}
-			return pod_receipt(name, claim, &mounted, image_changed);
+			return pod_receipt(
+				name,
+				claim,
+				mounted.as_ref(),
+				&current,
+				mounted_uid,
+				image_changed,
+			);
 		}
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
 		state["pod_uid"] = json!(uid);
 		state["pod"] = json!(name);
 		state["claim"] = json!(claim);
-		state["claim_uid"] = json!(mounted.metadata.uid);
+		state["claim_uid"] = json!(mounted_uid);
 		state["task_generation"] = b["placement"]["task_generation"].clone();
 		state["scratch_space_id"] = json!(allocation(b)?);
 		state["admitted"] = json!(false);
@@ -1748,12 +1779,9 @@ impl Controller {
 						.await;
 					if matches!(waiting.outcome,Outcome::Remote(s) if s.status.as_deref()==Some("Success"))
 					{
-						// The Pod names its volume by name only, and the name can have
-						// passed to another volume before the Pod mounted it. `prepare`
-						// waits here before its first write, so nothing goes on until
-						// the mounted volume is confirmed.
-						self.confirm_mount(b, claim, mounted.metadata.uid.as_deref())
-							.await?;
+						if uses_csi {
+							self.confirm_mount(b, claim, mounted_uid.as_deref()).await?;
+						}
 						state["guard"] = self.guarded(&pod, b, true).await?.1;
 						self.save_pod_guard(&uid, &state["guard"], false)?;
 						save(&path, &state).map_err(unwritten)?;
@@ -1772,9 +1800,10 @@ impl Controller {
 		state["guard_terminated"] = json!(false);
 		self.save_pod_guard(&uid, &state["guard"], false)?;
 		save(&path, &state).map_err(unwritten)?;
-		// This Runner may not have seen the init container wait.
-		self.confirm_mount(b, claim, mounted.metadata.uid.as_deref())
-			.await?;
+		if uses_csi {
+			// This Runner may not have seen the init container wait.
+			self.confirm_mount(b, claim, mounted_uid.as_deref()).await?;
+		}
 		let helper: HelperManifest =
 			serde_json::from_value(self.helper(&name, &["manifest"]).await?)
 				.map_err(|_| fail("runner_protocol_mismatch"))?;
@@ -1874,7 +1903,7 @@ impl Controller {
 			.await?;
 		let digest = actual.rsplit_once('@').map(|p| p.1);
 		let observation = json!({"pod_uid":uid,"generation":placement["pod_generation"],"base_digest":digest,"compatible":compatible,"update_detected":update});
-		let metadata = json!({"scratch_space_id":allocation(b)?,"pod":name,"claim":claim,"claim_uid":mounted.metadata.uid,"last_command_at":now(),"docker_enabled":b["docker_enabled"],"command_slots":slots,"admitted":compatible&&!warm});
+		let metadata = json!({"scratch_space_id":allocation(b)?,"pod":name,"claim":claim,"claim_uid":mounted_uid,"last_command_at":now(),"docker_enabled":b["docker_enabled"],"command_slots":slots,"admitted":compatible&&!warm});
 		if compatible && !warm {
 			state["admitted_pod_uid"] = json!(uid)
 		}
@@ -1882,10 +1911,32 @@ impl Controller {
 		map.extend(metadata.as_object().unwrap().clone());
 		map.extend(observation.as_object().unwrap().clone());
 		save(&path, &state).map_err(unwritten)?;
-		pod_receipt(name, claim, &mounted, changed)
+		pod_receipt(name, claim, mounted.as_ref(), &pod, mounted_uid, changed)
+	}
+	/// Persist a closed command-admission gate under the same `execution_lock`
+	/// used by `accept_command`, keeping new submissions refused through final
+	/// checkpoint capture (ADR 0278).
+	pub(crate) async fn close_command_admission(&self, pod: &str, uid: &str) -> Reply<()> {
+		let _lock = self.execution_lock.lock().await;
+		let path = self.space_file(pod);
+		let mut state = read(&path).map_err(|_| unavailable())?;
+		if state["pod_uid"] == uid {
+			state["admitted"] = json!(false);
+			if let Some(map) = state.as_object_mut() {
+				map.remove("admitted_pod_uid");
+			}
+			save(&path, &state).map_err(unwritten)?;
+		}
+		Ok(())
 	}
 	/// Tell the guest whether it may take commands, and how many at a time.
-	async fn allow_commands(&self, pod: &str, uid: &str, open: bool, slots: u64) -> Reply<()> {
+	pub(crate) async fn allow_commands(
+		&self,
+		pod: &str,
+		uid: &str,
+		open: bool,
+		slots: u64,
+	) -> Reply<()> {
 		let patch = json!({"metadata":{"uid":uid,"annotations":{
 			"aidash.run/command-admission": if open { "1" } else { "0" },
 			"aidash.run/command-slots": slots.to_string(),
@@ -2104,7 +2155,7 @@ impl Controller {
 				return Err(fail("purge_unconfirmed"));
 			}
 		}
-		std::fs::remove_file(path).map_err(|_| unavailable())
+		crate::journal::remove(&path).map_err(|_| unavailable())
 	}
 	pub(crate) fn has_activity(&self, b: &Value) -> Reply<bool> {
 		let name = pod_name(b)?;
@@ -2117,24 +2168,78 @@ impl Controller {
 				.and_then(|s| s["last_command_at"].as_f64())
 				.is_some_and(|t| t > now()))
 	}
+
+	/// Stop any active commands (and background children they spawned) on the
+	/// live Pod before capturing a final Task Layer checkpoint so no writer
+	/// races verification or disappears between verification and `StopPod`
+	/// (ADR 0278). Keeps the owning Pod and its ephemeral volume alive.
+	pub(crate) async fn quiesce_active_commands(
+		&self,
+		pod_name: &str,
+		pod_uid: &str,
+		placement: &Value,
+	) -> Reply<()> {
+		let active_ids: Vec<String> = self
+			.records()?
+			.into_iter()
+			.filter(|r| r["pod"] == pod_name && active(r))
+			.filter_map(|r| r["operation_id"].as_str().map(str::to_owned))
+			.collect();
+		for id in &active_ids {
+			// Use `stop` (not `stop-command`) so background processes started by
+			// the command are halted as well while retaining the Pod.
+			if let Err(err) = self.helper(pod_name, &["stop", id, pod_uid]).await {
+				tracing::warn!(
+					code = ?err.code(),
+					message = err.message(),
+					pod = pod_name,
+					operation = id,
+					"helper stop before final checkpoint failed"
+				);
+			}
+		}
+		if active_ids.is_empty() {
+			return Ok(());
+		}
+		let body = json!({"placement": placement});
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+		loop {
+			if !self.has_activity(&body)? {
+				return Ok(());
+			}
+			if tokio::time::Instant::now() >= deadline {
+				return Err(crate::refusal(
+					StatusCode::CONFLICT,
+					aidash_runner_protocol::ExecutionPodErrorCode::CommandConflict,
+					"Task Layer still has active writers; refusing racing final checkpoint",
+				));
+			}
+			tokio::time::sleep(Duration::from_millis(200)).await;
+		}
+	}
 }
-/// What `pods/ensure` answers. The UID of the claim and its Thread wipes name
-/// the volume behind the Pod, so that a patch receipt is only looked for on the
-/// volume the patch was claimed on (#2188).
+/// What `pods/ensure` answers. The UID of the Pod-owned ephemeral volume and
+/// its Thread wipes identify the volume behind the Pod (#2188, ADR 0278).
 fn pod_receipt(
-	pod: String,
+	pod_name: String,
 	claim: &str,
-	volume: &PersistentVolumeClaim,
+	volume: Option<&PersistentVolumeClaim>,
+	pod: &Pod,
+	claim_uid: Option<String>,
 	image_changed: bool,
 ) -> Reply<PodReceipt> {
+	let clears = match volume {
+		Some(volume) => thread_clears(volume)?,
+		None => crate::task_pods::pod_thread_clears(pod)?,
+	};
 	Ok(PodReceipt {
 		protocol: "aidash-runner/3".into(),
-		pod,
+		pod: pod_name,
 		claim: claim.into(),
 		reset: false,
 		image_changed,
-		claim_uid: volume.metadata.uid.clone(),
-		clears: thread_clears(volume)?,
+		claim_uid,
+		clears,
 	})
 }
 fn policy(cfg: &Value) -> Reply<Value> {
@@ -2209,7 +2314,7 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 		.as_u64()
 		.filter(|&n| n > 0)
 		.ok_or_else(bad)?;
-	// A claim outlives Pods, so it carries no generation (ADR 0217).
+	// Pod-owned CSI Generic Ephemeral Volume labels (ADR 0278).
 	let claim_labels = json!({
 		"aidash.run/task-layer": layer,
 		"aidash.run/scratch-space": space,
@@ -2220,7 +2325,7 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 	if let Some(task_gen) = placement["task_generation"].as_u64().filter(|&n| n > 0) {
 		labels["aidash.run/task-generation"] = json!(task_gen.to_string());
 	}
-	let claim_name = format!("task-layer-{layer}");
+	let claim_name = format!("{name}-scratch");
 	let memory = b["memory_bytes"].as_u64().ok_or_else(bad)?;
 	let storage = b["capacity_bytes"].as_u64().ok_or_else(bad)?;
 	let cpu = b["cpu_millis"]
@@ -2242,10 +2347,32 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 	{
 		return Err(bad());
 	}
-	let mut claim = json!({"metadata":{"name":claim_name,"labels":claim_labels},"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":storage.to_string()}}}});
-	if let Some(class) = cfg["storage_class"].as_str() {
-		claim["spec"]["storageClassName"] = json!(class)
-	}
+	let storage_class = cfg["storage_class"]
+		.as_str()
+		.filter(|class| !class.is_empty());
+	let uses_csi = storage_class.is_some();
+	let scratch_volume = if let Some(class) = storage_class {
+		json!({
+			"name": "scratch",
+			"ephemeral": {
+				"volumeClaimTemplate": {
+					"metadata": { "labels": claim_labels },
+					"spec": {
+						"accessModes": ["ReadWriteOnce"],
+						"storageClassName": class,
+						"resources": { "requests": { "storage": storage.to_string() } }
+					}
+				}
+			}
+		})
+	} else {
+		// Clusters without CSI ephemeral volume support fall back to a
+		// size-bounded disk emptyDir (never memory-backed, ADR 0278).
+		json!({
+			"name": "scratch",
+			"emptyDir": { "sizeLimit": storage.to_string() }
+		})
+	};
 	let docker = b["docker_enabled"].as_bool().ok_or_else(bad)?;
 	let mut caps = vec![
 		"SYS_ADMIN",
@@ -2283,8 +2410,7 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 		json!({"name":"AIDASH_DOCKER_ENABLED","value":docker.to_string()}),
 		json!({"name":"AIDASH_IMAGE_ID","value":image}),
 	];
-	let mut volumes =
-		vec![json!({"name":"scratch","persistentVolumeClaim":{"claimName":claim_name}})];
+	let mut volumes = vec![scratch_volume];
 	let mut mounts = vec![json!({"name":"scratch","mountPath":"/scratch-system"})];
 	for (key, dir, limit) in [
 		("helpers", "/.aidash-helpers", 67108864),
@@ -2341,7 +2467,9 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 	);
 	let metadata = json!({"name":name,"labels":labels,"annotations":{"aidash.run/settings":hash,"aidash.run/task-reservation":reservation.to_string(),"aidash.run/epoch":(now() as u64).to_string(),"aidash.run/task-placement":placement.to_string()}});
 	let spec = json!({"runtimeClassName":runtime,"nodeSelector":selector,"tolerations":cfg["tolerations"],"restartPolicy":"Never","automountServiceAccountToken":false,"enableServiceLinks":false,"hostNetwork":false,"hostPID":false,"hostIPC":false,"volumes":volumes,"containers":[execution],"initContainers":[helpers,init],"resources":{"requests":requests,"limits":capacity}});
-	Ok(json!({"claim":claim,"pod":{"metadata":metadata,"spec":spec}}))
+	Ok(
+		json!({"claim_name":claim_name,"claim_labels":claim_labels,"uses_csi":uses_csi,"pod":{"metadata":metadata,"spec":spec}}),
+	)
 }
 
 #[cfg(test)]

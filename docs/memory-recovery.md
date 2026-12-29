@@ -1,10 +1,17 @@
 # Built-in Memory recovery
 
-Each logical Home has a dedicated persistent `AIDASH_MEMORY_RECOVERY_DIR`.
-HTTP and worker processes for the same Home share this directory. PostgreSQL
-backups must not rewind it. The initial profile requires local filesystem
-locking, atomic rename and file/directory fsync; a different shared filesystem
-needs its own acceptance evidence.
+Each logical Home has an independent recovery ledger. PostgreSQL backups must
+not rewind it.
+
+- **Local development** uses `FileRecovery` on a dedicated persistent
+  `AIDASH_MEMORY_RECOVERY_DIR` shared by local HTTP and worker processes. It
+  requires local filesystem locking, atomic rename, and file/directory fsync.
+- **Kubernetes deployments** use `ObjectStorageRecovery` backed by Object
+  Storage (`memoryRecovery.backend`: `gcs` or `s3`, and
+  `memoryRecovery.bucket`), serialized with conditional writes
+  (`ifGenerationMatch` on GCS or `If-Match` on S3) and per-operation metadata
+  generation checks ([ADR 0276](adr/0276-stateless-workloads-and-externalized-durable-state.md)).
+  No PersistentVolumeClaim is mounted on `server` or `worker` Pods.
 
 `epoch.cbor` anchors the Home identity and `ledger.cbor` stores its serving
 gate. `units/<unit-uuid>.cbor` holds the permanent floors of the retired Memory
@@ -23,29 +30,23 @@ cargo run -p aidash-server --bin aidash -- memory-recovery init \
   --directory /absolute/persistent/home-memory-recovery
 ```
 
-Compose, `cargo make k8s-up` and the GCP host installer run
-`memory-recovery init-if-missing` after migrations and before starting the app.
+Compose and Kubernetes bootstrap Jobs run `memory-recovery init-if-missing`
+after migrations and before starting the app.
 It initializes only a Home with no ledger and no epoch anchor. It validates
 existing state and preserves a closed serving gate. Partial, corrupt or
 mismatched state fails deployment bootstrap and requires recovery; it never
-replaces an epoch. Do not repair a missing volume by running `init` again.
+replaces an epoch. Do not repair missing state by running `init` again.
 
-Set `AIDASH_MEMORY_RECOVERY_DIR` to that same absolute path when starting the
-Home HTTP server and workers.
+For local development, set `AIDASH_MEMORY_RECOVERY_DIR` to that same absolute
+path when starting the Home HTTP server and workers.
 
-For Helm, provision one Home-owned claim and initialize its directory with the
-application UID/GID 10001. Set `memoryRecovery.existingClaim` to this claim and
-`memoryRecovery.directory` to the absolute mounted directory. The chart mounts
-the same claim in the server and worker. If the initialized Home is a child of
-the claim root, set `memoryRecovery.subPath` to that relative directory. The
-local Kubernetes initializer creates `home/`, and `cargo make k8s-up` mounts
-that child at `/var/lib/aidash/memory-recovery/home` for both roles. The chart
-never initializes or replaces an epoch. Run the one-time command in a separate
-Job with the same image, database
-credentials, Home identity and volume. A newly mounted volume root may be owned
-by root: create/chown the Home directory before running `init`, rather than
-depending on `fsGroup` to grant permission to chmod the volume root. Separate
-Home identities must use separate claims/directories.
+For Helm, configure `memoryRecovery.backend` (`gcs` or `s3`) and
+`memoryRecovery.bucket` (plus `memoryRecovery.prefix` when multiple Homes share
+a bucket) with workload identity permissions on the bucket. The chart injects
+`AIDASH_MEMORY_RECOVERY_BACKEND` and `AIDASH_MEMORY_RECOVERY_BUCKET` into
+`server`, `worker`, and the migration/verification Jobs so every replica stays
+stateless and scales horizontally across Cluster Nodes. Separate Home
+identities must use separate buckets or prefixes.
 
 `memory-recovery prepare-restore` closes the persistent gate before recovery
 work, and `memory-recovery status` reports the epoch and the gate. The per-bank

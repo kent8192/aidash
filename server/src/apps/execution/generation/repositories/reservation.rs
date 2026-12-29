@@ -69,8 +69,11 @@ impl GenerationUsageAuthority for NativeUsageAuthority<'_> {
 		})
 	}
 	async fn policy_enabled(&mut self, job: &Request) -> Result<bool> {
+		// This check runs at any point of a transaction, so it holds no row. A
+		// policy's writers hold the Tenant's authorization policy for update,
+		// which every `Access` shares until it ends.
 		let policy =
-			super::policy::load(&mut self.catalog.0.tx, &job.tenant, &job.policy_id, false).await?;
+			super::policy::read(&mut self.catalog.0.tx, &job.tenant, &job.policy_id).await?;
 		Ok(policy.spec.enabled)
 	}
 	async fn task_model(&mut self, job: &Request) -> Result<Option<aidash_domain::TaskModel>> {

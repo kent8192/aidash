@@ -1,6 +1,6 @@
 -- Extension index methods and NULLS NOT DISTINCT are unsupported by Reinhardt migrations.
 CREATE UNIQUE INDEX memory_bank_scope ON memory_banks (home, tenant, workspace_id, participant_id) NULLS NOT DISTINCT;
-CREATE INDEX memory_units_full_text ON memory_units USING pgroonga (text);
+CREATE INDEX memory_units_full_text ON memory_units USING gin (text public.gin_trgm_ops);
 
 -- Trigger installation is unsupported by Reinhardt's typed migration operations.
 -- The same global visibility fence used by Messages, Artifacts and semantic sources
