@@ -1018,12 +1018,13 @@ async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_
 			"remove_default": ["file_search", "file_read"]
 		}
 	});
-	crate::common::register_entry(
+	let ordinary = crate::common::register_entry(
 		&f.registry,
 		&tenant,
 		serde_json::from_value(ordinary_entry).unwrap(),
 	)
 	.await;
+	common::approve_agent(&f, "acme", &ordinary).await;
 	let set_catalog_approval = async |agent_id: &str, rev: i64, approved: bool| {
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			aidash_server::authorization::Authorization {
@@ -1046,8 +1047,6 @@ async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_
 		.await
 		.unwrap();
 	};
-	set_catalog_approval("ordinary", 0, true).await;
-
 	// 1. Seed a stopped Run with a saved Failed target (and future initial wake_at).
 	let (status, claimed) = common::request(
 		&app,
