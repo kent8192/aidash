@@ -1,0 +1,841 @@
+use super::*;
+use crate::{
+	execution::terminal::{self, OutcomeSink},
+	recovery::{Archive, ScratchStorage, Volume},
+};
+use aidash_application::{
+	Error,
+	coordination::Outcome,
+	model_calls::PlanRetry,
+	ports::{NoProgress, WorkspaceRepository},
+	test_support::{MemoryRepository, participants},
+};
+use aidash_domain::{
+	NoteContent, RunKind, RunPhase, ScratchCheckpoint, ScratchSpace, TaskStatus,
+	identity::Principal,
+	notice::Interrupt,
+	projection::native::{NativeMessage, Source},
+	provider::{
+		ModelContext, ModelRequest, ModelResponse,
+		usage::{ProviderCost, ReportedUsage},
+	},
+	task::Leave,
+};
+use chrono::Utc;
+use serde_json::{Value, json};
+use std::{
+	collections::VecDeque,
+	sync::{
+		Mutex,
+		atomic::{AtomicBool, Ordering},
+	},
+	time::Duration,
+};
+use tokio::sync::watch;
+
+#[derive(Default)]
+struct Transport {
+	prompts: Mutex<Vec<ModelRequest>>,
+	replies: Mutex<VecDeque<Result<ModelResponse>>>,
+	refresh: AtomicBool,
+	started: tokio::sync::Notify,
+}
+impl Transport {
+	fn reply(&self, calls: Vec<ToolCall>, text: &str) {
+		self.replies.lock().unwrap().push_back(Ok(ModelResponse {
+			tool_calls: calls,
+			text: text.into(),
+			usage_complete: true,
+			reported: ReportedUsage {
+				cost: Some(ProviderCost {
+					nanocredits: 7,
+					upstream_nanocredits: None,
+				}),
+				..Default::default()
+			},
+			..Default::default()
+		}));
+	}
+}
+#[async_trait]
+impl ModelProvider for Transport {
+	async fn infer(
+		&self,
+		_: &mut OutsideTx,
+		request: ModelRequest,
+		_: &dyn InferenceProgressSink,
+	) -> Result<ModelResponse> {
+		self.prompts.lock().unwrap().push(request);
+		self.started.notify_one();
+		let next = self.replies.lock().unwrap().pop_front();
+		match next {
+			Some(result) => result,
+			None => std::future::pending().await,
+		}
+	}
+	async fn infer_attempt(
+		&self,
+		outside: &mut OutsideTx,
+		request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+		retry: &mut PlanRetry,
+	) -> Result<ModelResponse> {
+		if self.refresh.swap(false, Ordering::SeqCst) {
+			return Err(
+				retry.refreshed(request, std::time::Instant::now() + Duration::from_secs(60))
+			);
+		}
+		self.infer(outside, request, progress).await
+	}
+}
+
+#[derive(Default)]
+struct Environment {
+	model: Arc<Transport>,
+	invoked: Mutex<Vec<Invocation>>,
+	reconciled: Mutex<Vec<Invocation>>,
+}
+#[async_trait]
+impl Runtime for Environment {
+	fn free_slots(&self) -> u64 {
+		1
+	}
+
+	async fn bind(&self, _: &mut OutsideTx, _: &TaskRun, _: AttemptId) -> Result<Binding> {
+		let tools = [
+			"candidate_submit",
+			"help_request",
+			"specialist_create",
+			"work_claim",
+			"retire",
+			"file_read",
+			"human_request",
+			"memory_lookup",
+			"notify",
+		]
+		.into_iter()
+		.map(|name| ToolSpec {
+			name: name.into(),
+			description: name.into(),
+			parameters: json!({"type":"object"}),
+		})
+		.collect();
+		Ok(Binding {
+			route: aidash_application::coordination::InferenceRoute {
+				model: "reader".into(),
+				connection_id: None,
+			},
+			instructions: "Inspect missing pages.".into(),
+			input_format: InputFormat::Chat,
+			max_output_tokens: None,
+			estimate_nanocredits: 10,
+			tools,
+			provider: self.model.clone(),
+			progress: Arc::new(NoProgress),
+		})
+	}
+	async fn invoke(&self, _: &mut OutsideTx, invocation: Invocation) -> Result<ToolOutcome> {
+		let lost = invocation.call.name == "notify";
+		self.invoked.lock().unwrap().push(invocation);
+		if lost {
+			return Err(Error::Unavailable("transport failed".into()));
+		}
+		Ok(ToolOutcome::Returned(AgentResult::Done {
+			data: json!({"pages":[1,2,4]}),
+		}))
+	}
+	async fn reconcile(&self, _: &mut OutsideTx, invocation: Invocation) -> Result<ToolOutcome> {
+		self.reconciled.lock().unwrap().push(invocation);
+		Ok(ToolOutcome::WaitingForEvent("receipt".into()))
+	}
+}
+
+#[derive(Default)]
+struct Storage {
+	lost: Mutex<Option<Vec<(ScratchCheckpoint, String)>>>,
+	mounted: Mutex<Vec<Option<Uuid>>>,
+	purged: Mutex<Vec<ScratchSpace>>,
+}
+#[async_trait]
+impl ScratchStorage for Storage {
+	async fn inspect(&self, _: &mut OutsideTx, _: RunAuthority) -> Result<Volume> {
+		Ok(self
+			.lost
+			.lock()
+			.unwrap()
+			.take()
+			.map_or(Volume::Present, Volume::Lost))
+	}
+	async fn mount(
+		&self,
+		_: &mut OutsideTx,
+		_: RunAuthority,
+		copy: Option<&ScratchCheckpoint>,
+	) -> Result<()> {
+		self.mounted.lock().unwrap().push(copy.map(|copy| copy.id));
+		Ok(())
+	}
+	async fn checkpoint(&self, _: &mut OutsideTx, _: RunAuthority, _: u64) -> Result<Archive> {
+		Ok(Archive {
+			id: Uuid::new_v4(),
+			sha256: "f".repeat(64),
+		})
+	}
+	async fn purge(&self, _: &mut OutsideTx, space: ScratchSpace) -> Result<()> {
+		self.purged.lock().unwrap().push(space);
+		Ok(())
+	}
+}
+
+struct Delivery(Mutex<Vec<Outcome>>);
+#[async_trait]
+impl OutcomeSink for Delivery {
+	async fn deliver(&self, _: &mut OutsideTx, outcome: Outcome) -> Result<()> {
+		let mut attempts = self.0.lock().unwrap();
+		attempts.push(outcome);
+		if attempts.len() == 1 {
+			return Err(Error::Unavailable("lost receipt".into()));
+		}
+		Ok(())
+	}
+}
+
+struct Fixture {
+	repo: Arc<MemoryRepository>,
+	runtime: Arc<Environment>,
+	storage: Arc<Storage>,
+	space: ScratchSpace,
+	worker: Arc<Worker<MemoryRepository>>,
+	drain: watch::Sender<bool>,
+}
+impl Fixture {
+	fn new(steps: u16) -> Self {
+		let now = Utc::now();
+		let (mut state, leased) = participants(1, now);
+		let auth = leased[0];
+		state.leave(auth, Leave::Yield, now).unwrap();
+		let space = ScratchSpace {
+			workspace_id: auth.workspace_id,
+			task_id: auth.task_id,
+			run_id: auth.run_id,
+		};
+		let repo = Arc::new(MemoryRepository::new(state));
+		let runtime = Arc::new(Environment::default());
+		let storage = Arc::new(Storage::default());
+		let (drain, rx) = watch::channel(false);
+		let worker = Arc::new(
+			Worker::new(
+				repo.clone(),
+				runtime.clone(),
+				storage.clone(),
+				Settings {
+					worker_id: "reader".into(),
+					lease: Duration::from_secs(30),
+					steps_per_slot: steps.try_into().unwrap(),
+				},
+				rx,
+			)
+			.unwrap(),
+		);
+		Self {
+			repo,
+			runtime,
+			storage,
+			space,
+			worker,
+			drain,
+		}
+	}
+
+	async fn run(&self, outside: &mut OutsideTx, space: ScratchSpace) -> Result<Option<RunPhase>> {
+		let (_stop, rx) = watch::channel(None);
+		tokio::time::timeout(
+			Duration::from_secs(5),
+			self.worker.execute(outside, space, rx),
+		)
+		.await
+		.expect("Worker should release its Slot")
+	}
+}
+fn call(name: &str, args: Value) -> ToolCall {
+	ToolCall {
+		id: Uuid::new_v4().to_string(),
+		name: name.into(),
+		arguments: args,
+	}
+}
+
+#[tokio::test]
+async fn a_judge_can_investigate_but_cannot_replace_and_delivery_retries_the_same_answer() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(10);
+		let submit = call(
+			"candidate_submit",
+			json!({"goal_revision":1,"answer_text":"Page 3 is missing."}),
+		);
+		let model = &fx.runtime.model;
+		model.reply(vec![submit.clone(), call("retire", json!({}))], "");
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Retired)
+		);
+		let snapshot = fx.repo.snapshot();
+		let task = &snapshot.tasks[&fx.space.task_id];
+		let judge = task
+			.runs
+			.values()
+			.find(|run| run.role_kind == RunKind::GoalJudge)
+			.unwrap();
+		let judge_space = ScratchSpace {
+			run_id: judge.id,
+			..fx.space
+		};
+		model.refresh.store(true, Ordering::SeqCst);
+		model.reply(
+			vec![submit, call("file_read", json!({"path":"source"}))],
+			"",
+		);
+		model.reply(
+			vec![],
+			r#"{"verdict":"accepted","reason":"Only page 3 is missing."}"#,
+		);
+		assert_eq!(
+			fx.run(outside, judge_space).await.unwrap(),
+			Some(RunPhase::Completed)
+		);
+		let final_state = fx.repo.snapshot();
+		let task = &final_state.tasks[&fx.space.task_id];
+		assert_eq!(task.task.status, TaskStatus::Completed);
+		assert_eq!(task.task.started_judgment_attempts, 1);
+		assert_eq!(task.judgments[0].dispatches, 3);
+		assert_eq!(task.candidates.len(), 1);
+		assert_eq!(final_state.task_allowance(&task.task).spent_nanocredits, 21);
+		assert_eq!(
+			final_state.task_allowance(&task.task).reserved_nanocredits,
+			0
+		);
+		{
+			let calls = fx.runtime.invoked.lock().unwrap();
+			assert_eq!(calls.len(), 1);
+			assert_eq!(calls[0].call.name, "file_read");
+			assert_eq!(
+				calls[0].investigating.as_ref().unwrap().id,
+				task.candidates[0].id
+			);
+			let prompts = model.prompts.lock().unwrap();
+			assert!(
+				prompts[1]
+					.tools
+					.iter()
+					.all(|t| t.name != "candidate_submit" && t.name != "notify")
+			);
+			assert!(
+				prompts[2]
+					.input_body()
+					.to_string()
+					.contains("tool_not_for_this_run")
+			);
+		}
+		let sink = Delivery(Mutex::new(vec![]));
+		let send = async |outside: &mut OutsideTx| {
+			terminal::deliver(
+				outside,
+				&*fx.repo,
+				&*fx.storage,
+				&sink,
+				fx.space.workspace_id,
+				fx.space.task_id,
+			)
+			.await
+		};
+		assert!(send(outside).await.is_err());
+		assert!(send(outside).await.unwrap());
+		assert!(!send(outside).await.unwrap());
+		let attempts = sink.0.lock().unwrap();
+		assert_eq!(attempts.len(), 2);
+		assert_eq!(attempts[0], attempts[1]);
+		assert_eq!(
+			attempts[1].deliverable.as_ref().unwrap().answer_text,
+			"Page 3 is missing."
+		);
+	})
+	.await
+}
+
+#[tokio::test]
+async fn resume_mounts_only_its_newest_intact_copy_and_reports_a_gap_outside_the_tool_receipt() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(8);
+		let model = &fx.runtime.model;
+		model.reply(
+			vec![call("human_request", json!({"question":"Which edition?"}))],
+			"",
+		);
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::WaitingForHuman)
+		);
+		assert!(fx.storage.purged.lock().unwrap().is_empty());
+		let snapshot = fx.repo.snapshot();
+		let run = &snapshot.tasks[&fx.space.task_id].runs[&fx.space.run_id];
+		let checkpoint = |through_step| ScratchCheckpoint {
+			id: Uuid::new_v4(),
+			space: fx.space,
+			execution_generation: run.execution_generation,
+			through_step,
+			sha256: "a".repeat(64),
+			saved_at: run.last_progress_at,
+		};
+		let own = checkpoint(1);
+		let mut other = checkpoint(2);
+		other.space.run_id = Uuid::new_v4().into();
+		*fx.storage.lost.lock().unwrap() = Some(vec![
+			(checkpoint(0), "a".repeat(64)),
+			(own.clone(), "a".repeat(64)),
+			(other, "a".repeat(64)),
+			(checkpoint(2), "b".repeat(64)),
+		]);
+		fx.repo
+			.transact(outside, fx.space.workspace_id, |state, now| {
+				state.answer_run(
+					fx.space.task_id,
+					fx.space.run_id,
+					state.workspace.owner_identity_id,
+					json!("second edition"),
+					now,
+				)?;
+				state.create_note(
+					Principal::Person(state.workspace.owner_identity_id),
+					NoteContent {
+						title: "OCR hint".into(),
+						body: "Blueberry procedure".into(),
+						tags: Default::default(),
+					},
+					None,
+					now,
+				)?;
+				Ok(())
+			})
+			.await
+			.unwrap();
+		model.reply(vec![call("memory_lookup", json!({"query":"OCR"}))], "");
+		model.reply(vec![call("retire", json!({}))], "");
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Retired)
+		);
+		assert_eq!(*fx.storage.mounted.lock().unwrap(), vec![Some(own.id)]);
+		assert!(fx.storage.purged.lock().unwrap().contains(&fx.space));
+		let prompts = model.prompts.lock().unwrap();
+		let ModelContext::Native(native) = &prompts[1].context else {
+			panic!("expected Native request")
+		};
+		let NativeMessage::Tool { envelope, .. } = &native.history[1] else {
+			panic!("expected a tool receipt")
+		};
+		assert_eq!(envelope.source, Source::Tool);
+		assert_eq!(envelope.content["status"], "waiting");
+		assert!(native.history.iter().any(|m| {
+			let NativeMessage::Data { envelope, .. } = m else {
+				return false;
+			};
+			envelope.source == Source::PodNotice && envelope.content["scratch_gap_detected"] == true
+		}));
+		let resumed = prompts[1].input_body().to_string();
+		assert!(resumed.contains("second edition"));
+		assert!(!resumed.contains("Blueberry procedure"));
+		assert!(
+			prompts[2]
+				.input_body()
+				.to_string()
+				.contains("Blueberry procedure")
+		);
+		let context = &fx.repo.snapshot().tasks[&fx.space.task_id].contexts[&fx.space.run_id];
+		assert!(!context.to_string().contains("Blueberry procedure"));
+	})
+	.await
+}
+
+#[tokio::test]
+async fn loss_between_invoke_and_receipt_reconciles_the_original_call_without_sending_it_again() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(5);
+		let model = &fx.runtime.model;
+		model.reply(vec![call("notify", json!({"item":"receipt"}))], "");
+		assert!(matches!(
+			fx.run(outside, fx.space).await,
+			Err(Error::Unavailable(_))
+		));
+		fx.repo.set_time(Utc::now() + chrono::Duration::minutes(1));
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::WaitingForOperation)
+		);
+		let first = fx.runtime.invoked.lock().unwrap();
+		let recovered = fx.runtime.reconciled.lock().unwrap();
+		assert_eq!(first.len(), 1);
+		assert_eq!(recovered.len(), 1);
+		assert_eq!(first[0].id, recovered[0].id);
+		assert!(first[0].authority.generation < recovered[0].authority.generation);
+		assert_eq!(model.prompts.lock().unwrap().len(), 1);
+	})
+	.await
+}
+
+#[tokio::test]
+async fn an_interrupt_cuts_an_inflight_dispatch_and_keeps_its_original_reservation() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(2);
+		let (stop, rx) = watch::channel(None);
+		let run = fx.worker.execute(outside, fx.space, rx);
+		let interrupt = async {
+			fx.runtime.model.started.notified().await;
+			stop.send_replace(Some(Interrupt::AccessLost));
+		};
+		let (phase, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+			tokio::join!(run, interrupt)
+		})
+		.await
+		.unwrap();
+		assert_eq!(phase.unwrap(), Some(RunPhase::Stopped));
+		let snapshot = fx.repo.snapshot();
+		let reservation = snapshot.reservations.values().next().unwrap();
+		assert_eq!(reservation.counts(), (0, 10));
+		assert_eq!(reservation.run_id, fx.space.run_id);
+		fx.repo
+			.transact(outside, fx.space.workspace_id, |state, now| {
+				assert!(state.settle(reservation.attempt_id, 4, now)?);
+				assert!(!state.settle(reservation.attempt_id, 4, now)?);
+				Ok(())
+			})
+			.await
+			.unwrap();
+		assert_eq!(
+			fx.repo.snapshot().reservations[&reservation.attempt_id].counts(),
+			(4, 0)
+		);
+	})
+	.await
+}
+
+#[tokio::test]
+async fn a_quantum_checkpoints_the_reply_and_drain_blocks_new_leases() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(1);
+		fx.runtime.model.reply(vec![call("retire", json!({}))], "");
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Ready)
+		);
+		let before = fx.repo.snapshot().tasks[&fx.space.task_id].runs[&fx.space.run_id].clone();
+		assert!(before.scratch_checkpoint_id.is_some());
+		fx.drain.send_replace(true);
+		assert_eq!(fx.run(outside, fx.space).await.unwrap(), None);
+		assert_eq!(
+			before,
+			fx.repo.snapshot().tasks[&fx.space.task_id].runs[&fx.space.run_id]
+		);
+		fx.drain.send_replace(false);
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Retired)
+		);
+		assert_eq!(fx.runtime.model.prompts.lock().unwrap().len(), 1);
+	})
+	.await
+}
+
+#[tokio::test]
+async fn a_preexisting_stop_prevents_the_first_dispatch() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(1);
+		let (_stop, rx) = watch::channel(Some(Interrupt::Stopped));
+		assert_eq!(
+			fx.worker.execute(outside, fx.space, rx).await.unwrap(),
+			Some(RunPhase::Stopped)
+		);
+		assert!(fx.repo.snapshot().reservations.is_empty());
+		assert!(fx.runtime.model.prompts.lock().unwrap().is_empty());
+		assert_eq!(*fx.storage.purged.lock().unwrap(), [fx.space]);
+	})
+	.await
+}
+
+#[tokio::test]
+async fn an_uncertain_dispatch_waits_for_a_receipt_before_resuming_the_same_run() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(4);
+		let model = &fx.runtime.model;
+		model
+			.replies
+			.lock()
+			.unwrap()
+			.push_back(Err(Error::Unavailable("connection dropped".into())));
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::WaitingForOperation)
+		);
+		let pending = fx.repo.snapshot();
+		let reservation = pending.reservations.values().next().unwrap();
+		assert_eq!(reservation.counts(), (0, 10));
+		assert_eq!(model.prompts.lock().unwrap().len(), 1);
+		fx.repo
+			.transact(outside, fx.space.workspace_id, |state, now| {
+				assert!(state.settle(reservation.attempt_id, 4, now)?);
+				Ok(())
+			})
+			.await
+			.unwrap();
+		model.reply(vec![call("retire", json!({}))], "");
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Retired)
+		);
+		let final_state = fx.repo.snapshot();
+		let task = &final_state.tasks[&fx.space.task_id].task;
+		assert_eq!(final_state.task_allowance(task).spent_nanocredits, 11);
+		assert_eq!(final_state.reservations.len(), 2);
+		assert!(
+			final_state
+				.reservations
+				.values()
+				.all(|r| r.run_id == fx.space.run_id)
+		);
+	})
+	.await
+}
+
+#[tokio::test]
+async fn dreaming_learns_from_a_closed_task_and_charges_only_the_workspace() {
+	use aidash_application::memory::Dreaming;
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(4);
+		let id = fx.space.task_id;
+		let run_id = fx
+			.repo
+			.transact(outside, fx.space.workspace_id, |state, now| {
+				state.workspace.dreaming_enabled = true;
+				state.stop_task(id, state.workspace.owner_identity_id, now)?;
+				let agent = state.task(id)?.run(fx.space.run_id)?.agent();
+				let Dreaming::Started(run) = state.start_dreaming(id, agent, true, 10, now)? else {
+					panic!("learning not scheduled")
+				};
+				Ok(run)
+			})
+			.await
+			.unwrap();
+		let model = &fx.runtime.model;
+		let facts = json!({"facts":[{
+			"title":"Review","text":"Find missing pages.",
+			"kind":"world","learning":"fact","source":0
+		}]});
+		model.reply(vec![], &facts.to_string());
+		assert_eq!(
+			fx.run(outside, ScratchSpace { run_id, ..fx.space })
+				.await
+				.unwrap(),
+			Some(RunPhase::Completed)
+		);
+		let snapshot = fx.repo.snapshot();
+		let task = &snapshot.tasks[&id].task;
+		assert_eq!(task.status, TaskStatus::Stopped);
+		assert_eq!(snapshot.memory.len(), 1);
+		assert_eq!(snapshot.task_allowance(task).spent_nanocredits, 0);
+		assert_eq!(
+			snapshot
+				.allowance(snapshot.workspace.created_at)
+				.spent_nanocredits,
+			7
+		);
+		let prompts = model.prompts.lock().unwrap();
+		assert!(prompts[0].tools.is_empty());
+		assert!(prompts[0].response_format.is_some());
+	})
+	.await
+}
+
+#[tokio::test]
+async fn stale_replacement_names_the_candidate_and_a_limit_pauses_without_losing_the_answer() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(2);
+		let id = fx.space.task_id;
+		fx.repo
+			.transact(outside, fx.space.workspace_id, |state, _| {
+				state.task_mut(id)?.task.max_judgment_attempts = 1;
+				Ok(())
+			})
+			.await
+			.unwrap();
+		let submit = |answer: &str, replaces: Option<Uuid>| {
+			call(
+				"candidate_submit",
+				json!({
+					"answer_text":answer,"goal_revision":1,"expected_active_candidate_id":replaces
+				}),
+			)
+		};
+		let model = &fx.runtime.model;
+		model.reply(
+			vec![
+				submit("First", None),
+				submit("Second", Some(Uuid::new_v4())),
+			],
+			"",
+		);
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Ready)
+		);
+		let first = fx.repo.snapshot().tasks[&id].candidates[0].id;
+		model.reply(vec![submit("Replacement", Some(first.get()))], "");
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Ready)
+		);
+		{
+			let prompts = model.prompts.lock().unwrap();
+			let ModelContext::Native(context) = &prompts[1].context else {
+				panic!()
+			};
+			let envelope = context
+				.history
+				.iter()
+				.rev()
+				.find_map(|m| match m {
+					NativeMessage::Tool { envelope, .. } => Some(envelope),
+					_ => None,
+				})
+				.unwrap();
+			assert_eq!(envelope.content["status"], "rejected");
+			assert_eq!(envelope.content["current_candidate_id"], json!(first));
+			assert_eq!(envelope.content["goal_revision"], 1);
+		}
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Ready)
+		);
+		let snapshot = fx.repo.snapshot();
+		let task = &snapshot.tasks[&id];
+		assert_eq!(task.task.status, TaskStatus::WaitingForHuman);
+		assert_eq!(task.candidates.len(), 2);
+		assert_eq!(task.candidates[1].answer_text, "Replacement");
+		assert_eq!(task.task.started_judgment_attempts, 1);
+	})
+	.await
+}
+
+#[tokio::test]
+async fn a_specialist_joins_once_and_a_bad_lookup_does_not_replay_the_claim() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(9);
+		let model = &fx.runtime.model;
+		let agent = json!({"agent_id":"page-reader","agent_version":"1.0.0"});
+		let helper = |need: &str| call("help_request", json!({"agent":agent,"need":need}));
+		model.reply(
+			vec![
+				call(
+					"specialist_create",
+					json!({
+						"agent":agent,"name":"Page reader","instructions":"Compare pages.","uses":{}
+					}),
+				),
+				helper("Find omissions"),
+				helper("  FIND omissions  "),
+				call(
+					"work_claim",
+					json!({
+						"resource_kind":"page","resource_key":"3","input_version":"edition-2"
+					}),
+				),
+				call("memory_lookup", json!({"limit":0})),
+			],
+			"",
+		);
+		model.reply(vec![call("retire", json!({}))], "");
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Retired)
+		);
+		let snapshot = fx.repo.snapshot();
+		let task = &snapshot.tasks[&fx.space.task_id];
+		assert_eq!(task.runs.len(), 2);
+		assert_eq!(task.specialists.len(), 1);
+		assert_eq!(task.help.len(), 1);
+		let peer = task.help[0].admitted_run_id.unwrap();
+		assert!(task.runs[&peer].is_task_local_specialist);
+		assert_eq!(task.claims.len(), 1);
+		assert_eq!(task.claims[0].holder_run_id, fx.space.run_id);
+		assert!(task.claims[0].released_at.is_some());
+		let prompts = model.prompts.lock().unwrap();
+		assert!(
+			prompts[1]
+				.input_body()
+				.to_string()
+				.contains("arguments_not_decoded")
+		);
+		assert!(fx.runtime.invoked.lock().unwrap().is_empty());
+	})
+	.await
+}
+
+#[tokio::test]
+async fn a_parked_inference_wakes_only_after_its_estimate_fits_and_reuses_its_run() {
+	use aidash_application::{
+		coordination::worker_demand, ports::WorkerScan, workspaces::Settings as Change,
+	};
+	use aidash_domain::scaling::SlotFacts;
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(2);
+		let workspace = fx.space.workspace_id;
+		let room = async |outside: &mut OutsideTx, amount| {
+			fx.repo
+				.transact(outside, workspace, move |state, now| {
+					let limit = state.tasks[&fx.space.task_id]
+						.task
+						.judge_headroom_nanocredits
+						+ amount;
+					state.change_settings(
+						state.workspace.owner_identity_id,
+						Change {
+							monthly_budget_nanocredits: Some(Some(limit)),
+							..Default::default()
+						},
+						now,
+					)
+				})
+				.await
+				.unwrap()
+		};
+		let slots = SlotFacts {
+			effective_ready: 0,
+			most: 2,
+		};
+		room(outside, 9).await;
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::WaitingForOperation)
+		);
+		assert!(fx.runtime.model.prompts.lock().unwrap().is_empty());
+		assert_eq!(
+			worker_demand(fx.repo.demand(outside).await.unwrap(), slots).demand_slots,
+			0
+		);
+		room(outside, 10).await;
+		assert_eq!(
+			worker_demand(fx.repo.demand(outside).await.unwrap(), slots).released_waits,
+			1
+		);
+		fx.runtime.model.reply(vec![], "Done");
+		let (_stop, rx) = watch::channel(None);
+		let (auth, phase) = fx
+			.worker
+			.execute_next(outside, workspace, rx)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(auth.run_id, fx.space.run_id);
+		assert_eq!(phase, RunPhase::Retired);
+		assert_eq!(fx.repo.snapshot().reservations.len(), 1);
+	})
+	.await
+}

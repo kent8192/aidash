@@ -41,8 +41,7 @@ fancy-regex = "0.16"
 metrics.workspace = true
 
 [features]
-# Test-only Provider Credential write port (ADR 0006). Production dependencies
-# never enable it.
+# In-memory Workspace, Egress, Plugin and credential adapters for downstream tests.
 test-support = []
 
 [dev-dependencies]

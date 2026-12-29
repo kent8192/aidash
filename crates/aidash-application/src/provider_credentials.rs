@@ -3,6 +3,7 @@ use crate::{Error, OutsideTx, Result, provider_authorization::Target};
 use aidash_domain::provider_credentials::{
 	Binding, KeyOrigin, Provider, ProviderCredential, State,
 };
+use aidash_domain::{WorkspaceId, workspace::Access};
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use hmac::{Hmac, Mac};
@@ -19,7 +20,6 @@ pub struct Validation {
 pub trait KeyValidator: Send + Sync {
 	async fn validate(&self, provider: Provider, key: &SecretString) -> Result<Validation>;
 }
-/// The write port of the Secret Store: Key Material, Plan Tokens and Tenant
 /// Public metadata sealed alongside a stored OAuth Client secret on Cloud.
 #[derive(Clone, Debug)]
 pub struct ClientBinding {
@@ -34,32 +34,37 @@ pub struct ClientBinding {
 #[async_trait]
 pub trait Store: Send + Sync {
 	fn resource(&self, id: Uuid) -> String;
-	async fn create(&self, outside: &mut crate::OutsideTx, tenant: &str, id: Uuid) -> Result<()>;
+	async fn create(
+		&self,
+		outside: &mut crate::OutsideTx,
+		workspace_id: WorkspaceId,
+		id: Uuid,
+	) -> Result<()>;
 	async fn add_version(
 		&self,
 		outside: &mut crate::OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		resource: &str,
 		key: &SecretString,
 	) -> Result<String>;
-	/// Every operation names the Tenant whose Key Material it touches, so a
-	/// store inside the database works in that Tenant's scope.
+	/// Every operation names the Workspace whose Key Material it touches, so a
+	/// store inside the database works in that Workspace's scope.
 	async fn versions(
 		&self,
 		outside: &mut crate::OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		resource: &str,
 	) -> Result<Vec<String>>;
 	async fn disable(
 		&self,
 		outside: &mut crate::OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		version: &str,
 	) -> Result<()>;
 	async fn destroy(
 		&self,
 		outside: &mut crate::OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		version: &str,
 	) -> Result<()>;
 	/// Ends a resource for good, with every version it still holds. A resource
@@ -70,13 +75,17 @@ pub trait Store: Send + Sync {
 	async fn delete(
 		&self,
 		outside: &mut crate::OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		resource: &str,
 	) -> Result<()>;
 	/// Deletes again what reached a deleted name after its deletion, because it
 	/// was sent before. Returns how many names could not be cleaned. A Store that
 	/// refuses such a write itself has nothing to do.
-	async fn sweep_retired(&self, _outside: &mut OutsideTx) -> Result<usize> {
+	async fn sweep_retired(
+		&self,
+		_outside: &mut OutsideTx,
+		_workspace_id: WorkspaceId,
+	) -> Result<usize> {
 		Ok(0)
 	}
 	/// Ends a resource whose versions the caller has destroyed one by one. It
@@ -88,13 +97,17 @@ pub trait Store: Send + Sync {
 	async fn delete_emptied(
 		&self,
 		outside: &mut crate::OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		resource: &str,
 	) -> Result<()> {
-		if !self.versions(outside, tenant, resource).await?.is_empty() {
+		if !self
+			.versions(outside, workspace_id, resource)
+			.await?
+			.is_empty()
+		{
 			return Err(not_empty());
 		}
-		self.delete(outside, tenant, resource).await
+		self.delete(outside, workspace_id, resource).await
 	}
 	/// Whether this Store implements OAuth Client secret storage.
 	fn supports_oauth_client_secrets(&self) -> bool {
@@ -112,19 +125,19 @@ pub trait Store: Send + Sync {
 	async fn create_oauth_client(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_tenant: &str,
+		_workspace_id: WorkspaceId,
 		_id: Uuid,
 	) -> Result<()> {
 		Err(Error::OAuthClientSecretsUnavailable)
 	}
-	/// One person's MCP OAuth token journal, in its own Store namespace.
+	/// A Workspace's MCP OAuth token journal, in its own Store namespace.
 	fn connection_resource(&self, id: Uuid) -> String {
 		format!("aidash-store/oauth-connections/{id}")
 	}
 	async fn create_connection(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_tenant: &str,
+		_workspace_id: WorkspaceId,
 		_id: Uuid,
 	) -> Result<()> {
 		Err(Error::ConnectionStoreUnavailable)
@@ -133,12 +146,13 @@ pub trait Store: Send + Sync {
 	async fn add_client_version(
 		&self,
 		outside: &mut crate::OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		resource: &str,
 		_binding: ClientBinding,
 		secret: &SecretString,
 	) -> Result<String> {
-		self.add_version(outside, tenant, resource, secret).await
+		self.add_version(outside, workspace_id, resource, secret)
+			.await
 	}
 
 	/// Plan Tokens share the Store under their own namespace (ADR 0008).
@@ -150,68 +164,125 @@ pub trait Store: Send + Sync {
 	async fn create_plan(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_tenant: &str,
+		_workspace_id: WorkspaceId,
 		_id: Uuid,
 	) -> Result<()> {
 		Err(Error::Invalid(
 			"this Secret Store does not hold Plan Tokens".into(),
 		))
 	}
-	/// The resource holding one Tenant Secret's values, under its own
+	/// The resource holding one Workspace Secret's values, under its own
 	/// namespace (ADR 0051).
 	fn secret_resource(&self, id: Uuid) -> String {
-		format!("aidash-store/tenant-secrets/{id}")
+		format!("aidash-store/workspace-secrets/{id}")
 	}
-	/// Whether one Tenant Secret version seals the value together with the
+	/// Whether one Workspace Secret version seals the value together with the
 	/// hosts it may be sent to (ADR 0096). A Store that does needs the value
 	/// again to change them; a Store that does not keeps hosts in PostgreSQL.
 	fn seals_secret_hosts(&self) -> bool {
 		false
 	}
-	/// Creates one Tenant Secret's resource. A Store that cannot hold Tenant
+	/// Creates one Workspace Secret's resource. A Store that cannot hold Workspace
 	/// Secrets refuses.
 	async fn create_secret(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_tenant: &str,
+		_workspace_id: WorkspaceId,
 		_id: Uuid,
 	) -> Result<()> {
 		Err(Error::Invalid(
-			"this Secret Store does not hold Tenant Secrets".into(),
+			"this Secret Store does not hold Workspace Secrets".into(),
 		))
 	}
-	/// The resource holding one person's Saved Site Sign-in for one site
-	/// (ADR 0164), under its own namespace.
-	fn site_signin_resource(&self, id: Uuid) -> String {
-		format!("aidash-store/site-signins/{id}")
-	}
-	/// Creates one Saved Site Sign-in's resource. A Store whose values the
-	/// server cannot read back, such as Cloud's write-only Secret Manager
-	/// adapter, refuses: a storage state is read by the server itself.
-	async fn create_site_signin(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_tenant: &str,
-		_id: Uuid,
-	) -> Result<()> {
-		Err(Error::Invalid(
-			"this Secret Store does not hold Saved Site Sign-ins".into(),
-		))
-	}
-	/// Writes one Tenant Secret version. A Store that seals hosts with the
+	/// Writes one Workspace Secret version. A Store that seals hosts with the
 	/// value uses them; a Store that does not ignores them and calls
 	/// [`Store::add_version`].
 	async fn add_secret_version(
 		&self,
 		outside: &mut crate::OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		resource: &str,
 		_hosts: &[String],
 		value: &SecretString,
 	) -> Result<String> {
-		self.add_version(outside, tenant, resource, value).await
+		self.add_version(outside, workspace_id, resource, value)
+			.await
 	}
 }
+/// PostgreSQL credential store wire contract shared with encryption adapters.
+/// The adapter uses HKDF-SHA256 with this salt and seals with AES-256-GCM.
+pub const HKDF_SALT: &[u8] = b"aidash-provider-credential-store/v1";
+pub const KEY_CHECK: &[u8] = b"aidash-provider-credential-store/key-check/v1";
+pub const ENCRYPTION_INFO: &[u8] = b"encryption/aes-256-gcm";
+pub const KEY_ID_INFO: &[u8] = b"key-identifier";
+
+fn encode(label: &[u8], fields: &[&[u8]]) -> Vec<u8> {
+	let mut aad = label.to_vec();
+	for field in fields {
+		aad.extend_from_slice(&(field.len() as u64).to_be_bytes());
+		aad.extend_from_slice(field);
+	}
+	aad
+}
+pub fn version_aad(workspace_id: WorkspaceId, resource: &str, version: i64) -> Vec<u8> {
+	encode(
+		HKDF_SALT,
+		&[
+			workspace_id.to_string().as_bytes(),
+			resource.as_bytes(),
+			&version.to_be_bytes(),
+		],
+	)
+}
+pub fn check_aad(id: &str) -> Vec<u8> {
+	encode(KEY_CHECK, &[id.as_bytes()])
+}
+/// Global credential_store_keys metadata. Neither the master key nor a
+/// decrypted credential crosses this port.
+#[derive(Clone)]
+pub struct KeyCheck {
+	pub key_id: String,
+	pub check_nonce: [u8; 12],
+	pub check_ciphertext: Vec<u8>,
+	pub created_at: chrono::DateTime<Utc>,
+}
+
+#[async_trait]
+pub trait KeyCheckRepository: Send + Sync {
+	/// Insert only if absent. Return the durable row, including when a
+	/// concurrent registration won. Never replace a failed check.
+	async fn register_or_load(
+		&self,
+		outside: &mut OutsideTx,
+		candidate: KeyCheck,
+	) -> Result<KeyCheck>;
+	/// Inspect every registered key at startup or during key rotation.
+	async fn registered(&self, outside: &mut OutsideTx) -> Result<Vec<KeyCheck>>;
+}
+
+/// The encryption adapter authenticates the stored ciphertext with the
+/// configured key and verifies its plaintext equals KEY_CHECK.
+pub async fn register_key(
+	outside: &mut OutsideTx,
+	repository: &dyn KeyCheckRepository,
+	candidate: KeyCheck,
+	verify: impl FnOnce(&[u8; 12], &[u8], &[u8]) -> Result<()>,
+) -> Result<()> {
+	let key_id = candidate.key_id.clone();
+	if key_id.is_empty() || candidate.check_ciphertext.is_empty() {
+		return Err(Error::Invalid("invalid credential store key check".into()));
+	}
+	let stored = repository.register_or_load(outside, candidate).await?;
+	if stored.key_id != key_id || stored.check_ciphertext.is_empty() {
+		return Err(Error::Invalid("credential store key check mismatch".into()));
+	}
+	verify(
+		&stored.check_nonce,
+		&stored.check_ciphertext,
+		&check_aad(&key_id),
+	)
+}
+
 /// A write named a resource that was deleted. The writer decided on it before
 /// the deletion; the record that owned the resource has ended or moved on.
 pub fn retired() -> Error {
@@ -232,7 +303,7 @@ pub fn not_empty() -> Error {
 pub(crate) async fn settle_versions(
 	outside: &mut crate::OutsideTx,
 	store: &dyn Store,
-	tenant: &str,
+	workspace_id: WorkspaceId,
 	mut versions: Vec<String>,
 	pinned: &str,
 	refused: Option<&str>,
@@ -252,14 +323,14 @@ pub(crate) async fn settle_versions(
 				.zip(number(pinned))
 				.is_some_and(|(version, pinned)| version > pinned)
 		{
-			store.destroy(outside, tenant, &version).await?;
+			store.destroy(outside, workspace_id, &version).await?;
 		} else {
-			store.disable(outside, tenant, &version).await?;
+			store.disable(outside, workspace_id, &version).await?;
 		}
 	}
 	Ok(())
 }
-/// Durable per-Tenant fencing token for Provider Credential mutations and
+/// Durable per-Workspace fencing token for Provider Credential mutations and
 /// reconciliation so no DB transaction or advisory lock ever spans validator
 /// or Secret Store I/O (ADR 0234).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,29 +347,46 @@ pub enum ClaimOutcome {
 
 #[async_trait]
 pub trait Repository: Send + Sync {
-	async fn get(&self, tenant: &str, id: Uuid) -> Result<ProviderCredential>;
+	/// Require a current execution generation and current Workspace access
+	/// before redeeming any admitted pin, including on a retry.
+	async fn check_run(&self, authority: aidash_domain::RunAuthority) -> Result<()>;
+
+	async fn get(&self, workspace_id: WorkspaceId, id: Uuid) -> Result<ProviderCredential>;
 	async fn list(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		offset: usize,
 		limit: usize,
 	) -> Result<Vec<ProviderCredential>>;
-	async fn count(&self, tenant: &str) -> Result<usize>;
-	async fn bindings(&self, tenant: &str) -> Result<Vec<Binding>>;
-	async fn acquire_claim(&self, tenant: &str, lease_seconds: i64) -> Result<ClaimOutcome>;
-	async fn release_claim(&self, tenant: &str, claim: Claim) -> Result<()>;
-	async fn get_fenced(&self, tenant: &str, claim: Claim, id: Uuid) -> Result<ProviderCredential>;
-	async fn bindings_fenced(&self, tenant: &str, claim: Claim) -> Result<Vec<Binding>>;
+	async fn count(&self, workspace_id: WorkspaceId) -> Result<usize>;
+	async fn bindings(&self, workspace_id: WorkspaceId) -> Result<Vec<Binding>>;
+	async fn acquire_claim(
+		&self,
+		workspace_id: WorkspaceId,
+		lease_seconds: i64,
+	) -> Result<ClaimOutcome>;
+	async fn release_claim(&self, workspace_id: WorkspaceId, claim: Claim) -> Result<()>;
+	async fn get_fenced(
+		&self,
+		workspace_id: WorkspaceId,
+		claim: Claim,
+		id: Uuid,
+	) -> Result<ProviderCredential>;
+	async fn bindings_fenced(
+		&self,
+		workspace_id: WorkspaceId,
+		claim: Claim,
+	) -> Result<Vec<Binding>>;
 	async fn insert_fenced(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		claim: Claim,
-		max_per_tenant: usize,
+		max_per_workspace: usize,
 		value: &ProviderCredential,
 	) -> Result<()>;
 	async fn save_fenced(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		claim: Claim,
 		expected_revision: i64,
 		value: &ProviderCredential,
@@ -307,7 +395,7 @@ pub trait Repository: Send + Sync {
 	) -> Result<()>;
 	async fn bind_fenced(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		claim: Claim,
 		expected_revision: i64,
 		value: &Binding,
@@ -318,6 +406,7 @@ pub trait Repository: Send + Sync {
 	/// cleanup inventory; Secret Manager secrets are never listed.
 	async fn reconciliation_candidates(
 		&self,
+		workspace_id: WorkspaceId,
 		after: Option<Uuid>,
 		limit: usize,
 	) -> Result<Vec<ProviderCredential>>;
@@ -335,7 +424,7 @@ pub struct Service {
 	/// Provider Authorization code exchange; the only production source of Key Material.
 	pub exchange: Arc<dyn crate::provider_authorization::Exchange>,
 	pub fingerprint_key: SecretString,
-	pub max_per_tenant: usize,
+	pub max_per_workspace: usize,
 	/// Whether Key Material may also come from a person or Host Access rather
 	/// than Provider Authorization. Only a Self-hosted Deployment, whose host
 	/// already reads the Secret Store, sets it (ADR 0006, amended by #877).
@@ -345,7 +434,7 @@ pub struct Service {
 #[schemars(rename = "ProviderCredentialMetadata")]
 pub struct Metadata {
 	pub id: Uuid,
-	pub tenant: String,
+	pub workspace_id: WorkspaceId,
 	pub provider: Provider,
 	pub base_url: String,
 	pub fingerprint: String,
@@ -364,7 +453,7 @@ impl From<ProviderCredential> for Metadata {
 	fn from(v: ProviderCredential) -> Self {
 		Self {
 			id: v.id,
-			tenant: v.tenant,
+			workspace_id: v.workspace_id,
 			provider: v.provider,
 			base_url: v.base_url,
 			fingerprint: v.fingerprint,
@@ -434,16 +523,33 @@ pub struct Reconciliation {
 pub const RECONCILIATION_BATCH_SIZE: usize = 25;
 
 impl Service {
+	async fn credential(
+		&self,
+		workspace_id: WorkspaceId,
+		id: Uuid,
+		claim: Option<Claim>,
+	) -> Result<ProviderCredential> {
+		let row = match claim {
+			Some(claim) => self.repository.get_fenced(workspace_id, claim, id).await?,
+			None => self.repository.get(workspace_id, id).await?,
+		};
+		if row.workspace_id != workspace_id || row.id != id {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
+		}
+		Ok(row)
+	}
 	async fn with_claim<T>(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		work: impl AsyncFnOnce(Claim) -> Result<T>,
 	) -> Result<T> {
 		let mut acquired = None;
 		for _ in 0..CLAIM_WAIT_ATTEMPTS {
 			match self
 				.repository
-				.acquire_claim(tenant, CLAIM_LEASE_SECONDS)
+				.acquire_claim(workspace_id, CLAIM_LEASE_SECONDS)
 				.await?
 			{
 				ClaimOutcome::Acquired(claim) => {
@@ -459,7 +565,7 @@ impl Service {
 			Error::Conflict("Provider Credential update is already in progress".into())
 		})?;
 		let result = work(claim).await;
-		if let Err(error) = self.repository.release_claim(tenant, claim).await {
+		if let Err(error) = self.repository.release_claim(workspace_id, claim).await {
 			tracing::warn!(%error, "Provider Credential claim could not be released");
 		}
 		result
@@ -474,16 +580,16 @@ impl Service {
 		}
 		Ok(())
 	}
-	fn fingerprint(&self, tenant: &str, key: &SecretString) -> (String, String) {
-		// Derive independent Tenant keys; identical Key Material has different fingerprints.
-		let mut tenant_key =
+	fn fingerprint(&self, workspace_id: WorkspaceId, key: &SecretString) -> (String, String) {
+		// Derive independent Workspace keys; identical Key Material has different fingerprints.
+		let mut workspace_key =
 			Hmac::<Sha256>::new_from_slice(self.fingerprint_key.expose_secret().as_bytes())
 				.expect("HMAC accepts arbitrary keys");
-		tenant_key.update(b"aidash-provider-credential-fingerprint-v1\0");
-		tenant_key.update(tenant.as_bytes());
-		let tenant_key = tenant_key.finalize().into_bytes();
+		workspace_key.update(b"aidash-provider-credential-fingerprint-v1\0");
+		workspace_key.update(workspace_id.get().as_bytes());
+		let workspace_key = workspace_key.finalize().into_bytes();
 		let mut digest =
-			Hmac::<Sha256>::new_from_slice(&tenant_key).expect("HMAC accepts derived key");
+			Hmac::<Sha256>::new_from_slice(&workspace_key).expect("HMAC accepts derived key");
 		digest.update(key.expose_secret().as_bytes());
 		let bytes = digest.finalize().into_bytes();
 		let fingerprint = bytes[..8].iter().map(|b| format!("{b:02x}")).collect();
@@ -507,15 +613,18 @@ impl Service {
 	pub async fn authorize(
 		&self,
 		outside: &mut crate::OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		provider: Provider,
 		target: Target,
 		code: &str,
 		verifier: &SecretString,
-		actor: &str,
+		by: Access,
 	) -> std::result::Result<Validated, AuthorizationFailure> {
+		by.require_owner(workspace_id).map_err(Error::from)?;
+		let actor = &by.identity_id().to_string();
 		Provider::credential(provider.id()).map_err(Error::from)?;
-		self.check_authorization(tenant, provider, target).await?;
+		self.check_authorization(workspace_id, provider, target)
+			.await?;
 		let key = self.exchange.exchange(provider, code, verifier).await?;
 		let digest = crate::provider_authorization::key_digest(&key);
 		let key_settings_url = provider.key_settings_url(&digest);
@@ -523,7 +632,7 @@ impl Service {
 			Target::Connect { id } => {
 				self.write_new(
 					outside,
-					tenant,
+					workspace_id,
 					id,
 					provider,
 					key,
@@ -539,7 +648,7 @@ impl Service {
 			} => {
 				self.write_rotation(
 					outside,
-					tenant,
+					workspace_id,
 					id,
 					expected_revision,
 					key,
@@ -559,13 +668,13 @@ impl Service {
 	/// predictable refusal does not leave an unused key behind.
 	async fn check_authorization(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		provider: Provider,
 		target: Target,
 	) -> Result<()> {
 		match target {
 			Target::Connect { .. } => {
-				if self.repository.count(tenant).await? >= self.max_per_tenant {
+				if self.repository.count(workspace_id).await? >= self.max_per_workspace {
 					return Err(Error::Conflict("Provider Credential quota reached".into()));
 				}
 			}
@@ -573,7 +682,7 @@ impl Service {
 				id,
 				expected_revision,
 			} => {
-				let row = self.repository.get(tenant, id).await?;
+				let row = self.credential(workspace_id, id, None).await?;
 				row.check_revision(expected_revision)?;
 				row.require_active()?;
 				if row.provider != provider {
@@ -589,7 +698,7 @@ impl Service {
 	async fn write_new(
 		&self,
 		outside: &mut crate::OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		id: Uuid,
 		provider: Provider,
 		key: SecretString,
@@ -603,10 +712,10 @@ impl Service {
 				"Provider Credential ID must be UUIDv7".into(),
 			));
 		}
-		let (fingerprint, last4) = self.fingerprint(tenant, &key);
+		let (fingerprint, last4) = self.fingerprint(workspace_id, &key);
 		let mut row = ProviderCredential {
 			id,
-			tenant: tenant.into(),
+			workspace_id,
 			provider,
 			base_url: provider.base_url().into(),
 			secret_resource: self.store.resource(id),
@@ -621,9 +730,9 @@ impl Service {
 			revoked_at: None,
 			revision: 1,
 		};
-		self.with_claim(tenant, async |claim| {
+		self.with_claim(workspace_id, async |claim| {
 			self.repository
-				.insert_fenced(tenant, claim, self.max_per_tenant, &row)
+				.insert_fenced(workspace_id, claim, self.max_per_workspace, &row)
 				.await?;
 			let validation = match self.validator.validate(provider, &key).await {
 				Ok(v) => v,
@@ -631,21 +740,28 @@ impl Service {
 					row.state = State::Deleted;
 					row.revision += 1;
 					self.repository
-						.save_fenced(tenant, claim, 1, &row, "provider_credential.deleted", actor)
+						.save_fenced(
+							workspace_id,
+							claim,
+							1,
+							&row,
+							"provider_credential.deleted",
+							actor,
+						)
 						.await?;
 					return Err(e);
 				}
 			};
-			self.store.create(outside, tenant, id).await?;
+			self.store.create(outside, workspace_id, id).await?;
 			let version = self
 				.store
-				.add_version(outside, tenant, &row.secret_resource, &key)
+				.add_version(outside, workspace_id, &row.secret_resource, &key)
 				.await?;
-			let pending = self.repository.get_fenced(tenant, claim, id).await?;
+			let pending = self.credential(workspace_id, id, Some(claim)).await?;
 			if pending.state != State::Pending {
 				// Reconciliation may win while an external create is in flight.
 				self.store
-					.delete(outside, &row.tenant, &row.secret_resource)
+					.delete(outside, row.workspace_id, &row.secret_resource)
 					.await?;
 				return Err(Error::Conflict(
 					"Provider Credential creation expired".into(),
@@ -656,7 +772,14 @@ impl Service {
 			row.revision += 1;
 			if let Err(error) = self
 				.repository
-				.save_fenced(tenant, claim, 1, &row, "provider_credential.created", actor)
+				.save_fenced(
+					workspace_id,
+					claim,
+					1,
+					&row,
+					"provider_credential.created",
+					actor,
+				)
 				.await
 			{
 				self.settle_failed_write(outside, claim, &row).await;
@@ -674,7 +797,7 @@ impl Service {
 	async fn write_rotation(
 		&self,
 		outside: &mut crate::OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		id: Uuid,
 		expected: i64,
 		key: SecretString,
@@ -683,16 +806,16 @@ impl Service {
 		actor: &str,
 	) -> Result<Validated> {
 		Self::validate_key(&key)?;
-		self.with_claim(tenant, async |claim| {
-			let mut row = self.repository.get_fenced(tenant, claim, id).await?;
+		self.with_claim(workspace_id, async |claim| {
+			let mut row = self.credential(workspace_id, id, Some(claim)).await?;
 			row.check_revision(expected)?;
 			let old = row.require_active()?.to_owned();
 			let validation = self.validator.validate(row.provider, &key).await?;
 			let version = self
 				.store
-				.add_version(outside, tenant, &row.secret_resource, &key)
+				.add_version(outside, workspace_id, &row.secret_resource, &key)
 				.await?;
-			let (fingerprint, last4) = self.fingerprint(tenant, &key);
+			let (fingerprint, last4) = self.fingerprint(workspace_id, &key);
 			let previous_key_settings_url = row
 				.key_digest
 				.as_deref()
@@ -708,7 +831,7 @@ impl Service {
 			if let Err(error) = self
 				.repository
 				.save_fenced(
-					tenant,
+					workspace_id,
 					claim,
 					expected,
 					&row,
@@ -727,7 +850,7 @@ impl Service {
 			let mut warnings = validation.warnings;
 			if self
 				.store
-				.disable(outside, &row.tenant, &old)
+				.disable(outside, row.workspace_id, &old)
 				.await
 				.is_err()
 			{
@@ -763,19 +886,21 @@ impl Service {
 	/// new Provider Credential or, on `Reconnect`, as its new version (#892).
 	/// Only a Deployment with [`Self::supplied_keys`] accepts it; everywhere
 	/// else Provider Authorization stays the only source (ADR 0006). No key
-	/// digest is kept: the same pasted key may be stored in several Tenants,
+	/// digest is kept: the same pasted key may be stored in several Workspaces,
 	/// so it must not correlate them the way a freshly issued key cannot.
 	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins the supplied key and its target.
 	pub async fn supply(
 		&self,
 		outside: &mut crate::OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		provider: Provider,
 		target: Target,
 		key: SecretString,
 		key_origin: KeyOrigin,
-		actor: &str,
+		by: Access,
 	) -> Result<Validated> {
+		by.require_owner(workspace_id).map_err(Error::from)?;
+		let actor = &by.identity_id().to_string();
 		if !self.supplied_keys {
 			return Err(Error::Conflict("SUPPLIED_KEYS_UNAVAILABLE".into()));
 		}
@@ -787,14 +912,23 @@ impl Service {
 		provider.require_credential()?;
 		match target {
 			Target::Connect { id } => {
-				self.write_new(outside, tenant, id, provider, key, None, key_origin, actor)
-					.await
+				self.write_new(
+					outside,
+					workspace_id,
+					id,
+					provider,
+					key,
+					None,
+					key_origin,
+					actor,
+				)
+				.await
 			}
 			Target::Reconnect {
 				id,
 				expected_revision,
 			} => {
-				let row = self.repository.get(tenant, id).await?;
+				let row = self.credential(workspace_id, id, None).await?;
 				if row.provider != provider {
 					return Err(Error::Invalid(
 						"the key's provider does not match the Provider Credential".into(),
@@ -802,7 +936,7 @@ impl Service {
 				}
 				self.write_rotation(
 					outside,
-					tenant,
+					workspace_id,
 					id,
 					expected_revision,
 					key,
@@ -817,14 +951,16 @@ impl Service {
 	pub async fn revoke(
 		&self,
 		outside: &mut crate::OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		id: Uuid,
 		expected: i64,
-		actor: &str,
+		by: Access,
 	) -> Result<Metadata> {
+		by.require_owner(workspace_id).map_err(Error::from)?;
+		let actor = &by.identity_id().to_string();
 		let row = self
-			.with_claim(tenant, async |claim| {
-				let mut row = self.repository.get_fenced(tenant, claim, id).await?;
+			.with_claim(workspace_id, async |claim| {
+				let mut row = self.credential(workspace_id, id, Some(claim)).await?;
 				row.check_revision(expected)?;
 				row.require_active()?;
 				// Close effective access durably before external effects. A failed commit
@@ -835,7 +971,7 @@ impl Service {
 				row.revision += 1;
 				self.repository
 					.save_fenced(
-						tenant,
+						workspace_id,
 						claim,
 						expected,
 						&row,
@@ -858,14 +994,16 @@ impl Service {
 	pub async fn delete(
 		&self,
 		outside: &mut crate::OutsideTx,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		id: Uuid,
 		expected: i64,
-		actor: &str,
+		by: Access,
 	) -> Result<Metadata> {
+		by.require_owner(workspace_id).map_err(Error::from)?;
+		let actor = &by.identity_id().to_string();
 		let row = self
-			.with_claim(tenant, async |claim| {
-				let mut row = self.repository.get_fenced(tenant, claim, id).await?;
+			.with_claim(workspace_id, async |claim| {
+				let mut row = self.credential(workspace_id, id, Some(claim)).await?;
 				row.check_revision(expected)?;
 				if row.state == State::Deleted || row.state == State::Pending {
 					return Err(Error::Conflict(
@@ -874,7 +1012,7 @@ impl Service {
 				}
 				if self
 					.repository
-					.bindings_fenced(tenant, claim)
+					.bindings_fenced(workspace_id, claim)
 					.await?
 					.iter()
 					.any(|b| b.provider_credential_id == Some(id))
@@ -888,7 +1026,7 @@ impl Service {
 				row.revision += 1;
 				self.repository
 					.save_fenced(
-						tenant,
+						workspace_id,
 						claim,
 						expected,
 						&row,
@@ -908,27 +1046,34 @@ impl Service {
 		}
 		Ok(row.into())
 	}
-	/// Ends every Provider Credential of a Tenant being purged, and with it
+	/// Ends every Provider Credential of a Workspace being purged, and with it
 	/// the Key Material stored outside the database (ADR 0061). Unlike
-	/// [`Self::delete`] it ignores Bindings, which are purged with the Tenant,
+	/// [`Self::delete`] it ignores Bindings, which are purged with the Workspace,
 	/// and it also ends Pending and Revoked credentials. It fails when any
 	/// external secret could not be destroyed, so the caller retries; each
 	/// credential's durable `Deleted` mark and version pin let the retry resume.
-	pub async fn purge_tenant(
+	pub async fn purge_workspace(
 		&self,
 		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		actor: &str,
+		workspace_id: WorkspaceId,
+		by: Access,
 	) -> Result<()> {
+		by.require_owner(workspace_id).map_err(Error::from)?;
+		let actor = &by.identity_id().to_string();
 		let mut offset = 0;
 		loop {
 			let page = self
 				.repository
-				.list(tenant, offset, PURGE_PAGE_SIZE)
+				.list(workspace_id, offset, PURGE_PAGE_SIZE)
 				.await?;
 			let exhausted = page.len() < PURGE_PAGE_SIZE;
 			offset += page.len();
 			for row in page {
+				if row.workspace_id != workspace_id {
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					));
+				}
 				self.purge_credential(outside, row, actor).await?;
 			}
 			if exhausted {
@@ -946,22 +1091,22 @@ impl Service {
 			// No version is pinned yet; deleting the resource is idempotent
 			// across a crash before or after the secret exists.
 			self.store
-				.delete(outside, &row.tenant, &row.secret_resource)
+				.delete(outside, row.workspace_id, &row.secret_resource)
 				.await?;
 		}
 		if row.state != State::Deleted {
 			// Deleted is the durable intent; the pin stays as the cleanup marker.
-			let tenant = row.tenant.clone();
+			let workspace_id = row.workspace_id;
 			let id = row.id;
 			row = self
-				.with_claim(&tenant, async |claim| {
-					let mut current = self.repository.get_fenced(&tenant, claim, id).await?;
+				.with_claim(workspace_id, async |claim| {
+					let mut current = self.credential(workspace_id, id, Some(claim)).await?;
 					let expected = current.revision;
 					current.state = State::Deleted;
 					current.revision += 1;
 					self.repository
 						.save_fenced(
-							&tenant,
+							workspace_id,
 							claim,
 							expected,
 							&current,
@@ -976,8 +1121,8 @@ impl Service {
 		if row.pinned_version.is_some() {
 			// Wait for the claim: a purge that skipped a busy one would report
 			// success with the Key Material still stored.
-			let tenant = row.tenant.clone();
-			self.with_claim(&tenant, async |claim| {
+			let workspace_id = row.workspace_id;
+			self.with_claim(workspace_id, async |claim| {
 				self.settle_candidate_fenced(outside, claim, &row, false)
 					.await
 			})
@@ -987,40 +1132,46 @@ impl Service {
 	}
 	pub async fn bind(
 		&self,
-		tenant: &str,
+		workspace_id: WorkspaceId,
 		provider: Provider,
 		id: impl Into<Option<Uuid>>,
 		expected: i64,
-		actor: &str,
+		by: Access,
 	) -> Result<Binding> {
+		by.require_owner(workspace_id).map_err(Error::from)?;
+		let actor = &by.identity_id().to_string();
 		provider.require_credential()?;
 		let id = id.into();
-		self.with_claim(tenant, async |claim| {
+		self.with_claim(workspace_id, async |claim| {
 			if let Some(id) = id {
-				let row = self.repository.get_fenced(tenant, claim, id).await?;
+				let row = self.credential(workspace_id, id, Some(claim)).await?;
 				row.require_active()?;
-				if row.tenant != tenant || row.provider != provider {
+				if row.provider != provider {
 					return Err(Error::Invalid(
-						"Provider Credential binding target does not match Tenant and provider"
+						"Provider Credential binding target does not match Workspace and provider"
 							.into(),
 					));
 				}
 			}
 			let binding = Binding {
-				tenant: tenant.into(),
+				workspace_id,
 				provider,
 				provider_credential_id: id,
 				revision: expected + 1,
 			};
 			self.repository
-				.bind_fenced(tenant, claim, expected, &binding, actor)
+				.bind_fenced(workspace_id, claim, expected, &binding, actor)
 				.await?;
 			Ok(binding)
 		})
 		.await
 	}
-	pub async fn reconcile(&self, outside: &mut crate::OutsideTx) -> Result<usize> {
-		let result = self.reconcile_page(outside, None).await?;
+	pub async fn reconcile(
+		&self,
+		outside: &mut crate::OutsideTx,
+		workspace_id: WorkspaceId,
+	) -> Result<usize> {
+		let result = self.reconcile_page(outside, workspace_id, None).await?;
 		if result.failed != 0 {
 			return Err(Error::upstream(
 				crate::upstream::Service::SecretStore,
@@ -1031,15 +1182,16 @@ impl Service {
 		Ok(result.cleaned)
 	}
 	/// Run one bounded page. Callers retain `next` and delay before the next
-	/// pass, including failures, so one outage cannot starve later Tenants.
+	/// pass, including failures, so one outage cannot starve later credentials.
 	pub async fn reconcile_page(
 		&self,
 		outside: &mut crate::OutsideTx,
+		workspace_id: WorkspaceId,
 		after: Option<Uuid>,
 	) -> Result<Reconciliation> {
 		let candidates = self
 			.repository
-			.reconciliation_candidates(after, RECONCILIATION_BATCH_SIZE)
+			.reconciliation_candidates(workspace_id, after, RECONCILIATION_BATCH_SIZE)
 			.await?;
 		let next = if candidates.len() == RECONCILIATION_BATCH_SIZE {
 			candidates.last().map(|row| row.id)
@@ -1052,6 +1204,11 @@ impl Service {
 			next,
 		};
 		for candidate in candidates {
+			if candidate.workspace_id != workspace_id {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
+			}
 			match self.reconcile_candidate(outside, candidate).await {
 				Ok(true) => result.cleaned += 1,
 				Ok(false) => {}
@@ -1067,7 +1224,7 @@ impl Service {
 	) -> Result<bool> {
 		let ClaimOutcome::Acquired(claim) = self
 			.repository
-			.acquire_claim(&candidate.tenant, CLAIM_LEASE_SECONDS)
+			.acquire_claim(candidate.workspace_id, CLAIM_LEASE_SECONDS)
 			.await?
 		else {
 			return Ok(false);
@@ -1077,15 +1234,14 @@ impl Service {
 			.await;
 		let _ = self
 			.repository
-			.release_claim(&candidate.tenant, claim)
+			.release_claim(candidate.workspace_id, claim)
 			.await;
 		result
 	}
 	/// Reads `row` again under `claim`, after the Store was listed for it.
 	async fn confirm_unchanged(&self, claim: Claim, row: &ProviderCredential) -> Result<()> {
 		let current = self
-			.repository
-			.get_fenced(&row.tenant, claim, row.id)
+			.credential(row.workspace_id, row.id, Some(claim))
 			.await?;
 		current.check_revision(row.revision)?;
 		Ok(())
@@ -1100,8 +1256,7 @@ impl Service {
 		abandoned: bool,
 	) -> Result<bool> {
 		let mut row = self
-			.repository
-			.get_fenced(&candidate.tenant, claim, candidate.id)
+			.credential(candidate.workspace_id, candidate.id, Some(claim))
 			.await?;
 		let expected = row.revision;
 		let refused = candidate
@@ -1113,13 +1268,13 @@ impl Service {
 			State::Pending if abandoned || row.created_at <= Utc::now() - Duration::minutes(5) => {
 				// Delete is idempotent across crashes before/after Secret creation.
 				self.store
-					.delete(outside, &row.tenant, &row.secret_resource)
+					.delete(outside, row.workspace_id, &row.secret_resource)
 					.await?;
 				row.state = State::Deleted;
 				row.revision += 1;
 				self.repository
 					.save_fenced(
-						&candidate.tenant,
+						candidate.workspace_id,
 						claim,
 						expected,
 						&row,
@@ -1132,13 +1287,13 @@ impl Service {
 			State::Active => {
 				let versions = self
 					.store
-					.versions(outside, &row.tenant, &row.secret_resource)
+					.versions(outside, row.workspace_id, &row.secret_resource)
 					.await?;
 				self.confirm_unchanged(claim, &row).await?;
 				settle_versions(
 					outside,
 					self.store.as_ref(),
-					&row.tenant,
+					row.workspace_id,
 					versions,
 					row.require_active()?,
 					refused,
@@ -1148,31 +1303,37 @@ impl Service {
 			State::Revoked => {
 				for version in self
 					.store
-					.versions(outside, &row.tenant, &row.secret_resource)
+					.versions(outside, row.workspace_id, &row.secret_resource)
 					.await?
 				{
 					if refused == Some(version.as_str()) {
-						self.store.destroy(outside, &row.tenant, &version).await?;
+						self.store
+							.destroy(outside, row.workspace_id, &version)
+							.await?;
 					} else {
-						self.store.disable(outside, &row.tenant, &version).await?;
+						self.store
+							.disable(outside, row.workspace_id, &version)
+							.await?;
 					}
 				}
 			}
 			State::Deleted if row.pinned_version.is_some() => {
 				for version in self
 					.store
-					.versions(outside, &row.tenant, &row.secret_resource)
+					.versions(outside, row.workspace_id, &row.secret_resource)
 					.await?
 				{
-					self.store.destroy(outside, &row.tenant, &version).await?;
+					self.store
+						.destroy(outside, row.workspace_id, &version)
+						.await?;
 				}
 				self.store
-					.delete(outside, &row.tenant, &row.secret_resource)
+					.delete(outside, row.workspace_id, &row.secret_resource)
 					.await?;
 				row.pinned_version = None;
 				self.repository
 					.save_fenced(
-						&candidate.tenant,
+						candidate.workspace_id,
 						claim,
 						expected,
 						&row,
@@ -1198,7 +1359,7 @@ pub mod testing {
 	pub trait KeyMaterialWritePort {
 		async fn create(
 			&self,
-			tenant: &str,
+			workspace_id: WorkspaceId,
 			id: Uuid,
 			provider: Provider,
 			key: SecretString,
@@ -1206,7 +1367,7 @@ pub mod testing {
 		) -> Result<Validated>;
 		async fn rotate(
 			&self,
-			tenant: &str,
+			workspace_id: WorkspaceId,
 			id: Uuid,
 			expected: i64,
 			key: SecretString,
@@ -1217,7 +1378,7 @@ pub mod testing {
 	impl KeyMaterialWritePort for Service {
 		async fn create(
 			&self,
-			tenant: &str,
+			workspace_id: WorkspaceId,
 			id: Uuid,
 			provider: Provider,
 			key: SecretString,
@@ -1226,7 +1387,7 @@ pub mod testing {
 			crate::OutsideTx::test_root(async |outside| {
 				self.write_new(
 					outside,
-					tenant,
+					workspace_id,
 					id,
 					provider,
 					key,
@@ -1240,7 +1401,7 @@ pub mod testing {
 		}
 		async fn rotate(
 			&self,
-			tenant: &str,
+			workspace_id: WorkspaceId,
 			id: Uuid,
 			expected: i64,
 			key: SecretString,
@@ -1249,7 +1410,7 @@ pub mod testing {
 			crate::OutsideTx::test_root(async |outside| {
 				self.write_rotation(
 					outside,
-					tenant,
+					workspace_id,
 					id,
 					expected,
 					key,

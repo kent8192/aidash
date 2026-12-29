@@ -1,6 +1,6 @@
+use super::refusal_note::{self, Note};
 use super::*;
-use crate::authorization::refusal_note::{self, Note};
-use aidash_domain::tool::RefusalCheck;
+use aidash_domain::ForbiddenReason;
 use futures_util::FutureExt;
 use std::{
 	panic::AssertUnwindSafe,
@@ -74,7 +74,7 @@ async fn every_child_keeps_the_callers_restriction_except_detached_work() {
 	let supervisor = DrainSupervisor::new(1);
 
 	let seen = restricted(
-		Limit("one tenant"),
+		Limit("one workspace"),
 		OutsideTx::with_owner(OutsideTx::with_root(check, async |outside| {
 			let plain = spawn_isolated(outside, current()).join().await.value;
 			let root = spawn_isolated_root(outside, move |_| Box::pin(current()));
@@ -97,7 +97,7 @@ async fn every_child_keeps_the_callers_restriction_except_detached_work() {
 	)
 	.await;
 
-	assert_eq!(seen, ([Some("one tenant"); 4], None));
+	assert_eq!(seen, ([Some("one workspace"); 4], None));
 	assert_eq!(restriction::<Limit>(), None);
 }
 
@@ -107,7 +107,10 @@ async fn collect_all_orders_results_and_merges_refusal_notes_in_call_order() {
 	let first_wait = Arc::clone(&first_release);
 
 	let merged = refusal_note::within(async {
-		refusal_note::set(Note::new(RefusalCheck::Policy, Some("parent.initial")));
+		refusal_note::set(Note::new(
+			ForbiddenReason::NotGranted,
+			Some("parent.initial"),
+		));
 		let outputs = OutsideTx::with_owner(OutsideTx::with_root(
 			|_| {},
 			async move |outside| {
@@ -115,12 +118,12 @@ async fn collect_all_orders_results_and_merges_refusal_notes_in_call_order() {
 				group.spawn(outside, async move {
 					assert_eq!(refusal_note::take(), None);
 					first_wait.notified().await;
-					refusal_note::set(Note::new(RefusalCheck::Policy, Some("first")));
+					refusal_note::set(Note::new(ForbiddenReason::NotGranted, Some("first")));
 					"first"
 				});
 				group.spawn(outside, async move {
 					assert_eq!(refusal_note::take(), None);
-					refusal_note::set(Note::new(RefusalCheck::Catalog, Some("second")));
+					refusal_note::set(Note::new(ForbiddenReason::NotVisible, Some("second")));
 					first_release.notify_one();
 					"second"
 				});
@@ -139,7 +142,7 @@ async fn collect_all_orders_results_and_merges_refusal_notes_in_call_order() {
 
 	assert_eq!(
 		merged,
-		Some(Note::new(RefusalCheck::Catalog, Some("second")))
+		Some(Note::new(ForbiddenReason::NotVisible, Some("second")))
 	);
 }
 
@@ -223,7 +226,7 @@ async fn fail_fast_aborts_siblings_and_waits_for_cleanup_before_returning_error(
 			let wait_started = Arc::clone(&sibling_started);
 			group.spawn(outside, async move {
 				wait_started.notified().await;
-				refusal_note::set(Note::new(RefusalCheck::Policy, Some("boom.check")));
+				refusal_note::set(Note::new(ForbiddenReason::NotGranted, Some("boom.check")));
 				Err("boom")
 			});
 			group.join_fail_fast().await
@@ -237,7 +240,7 @@ async fn fail_fast_aborts_siblings_and_waits_for_cleanup_before_returning_error(
 	assert_eq!(failed.error, "boom");
 	assert_eq!(
 		failed.refusal_note,
-		Some(Note::new(RefusalCheck::Policy, Some("boom.check")))
+		Some(Note::new(ForbiddenReason::NotGranted, Some("boom.check")))
 	);
 	assert!(
 		cleanup_finished.load(Ordering::SeqCst),

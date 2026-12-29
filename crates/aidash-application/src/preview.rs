@@ -1,7 +1,14 @@
 //! Issue one-time Live preview tickets and recheck authority at the gateway.
-use crate::{Error, Result};
+use crate::{Error, Result, coordination::WorkspaceState};
 use aidash_domain::preview::{
-	PreviewKind, PreviewLabel, PreviewSecret, TICKET_PATH, TICKET_SECONDS, origin,
+	PreviewKind, PreviewLabel, PreviewSecret, Session, TICKET_PATH, TICKET_SECONDS, Ticket,
+	landing_path_is_safe, origin, refuse_shared_registrable_domain,
+};
+use aidash_domain::{
+	Artifact, ArtifactVersionRef, ForbiddenReason, WorkspaceId,
+	ids::{FileId, IdentityId},
+	workspace::Access,
+	workspace_files::{FileContent, WorkspaceFile},
 };
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -27,33 +34,175 @@ impl Availability {
 	}
 }
 
+/// A random subdomain is pinned to one exact resource. A published
+/// Artifact is available after its author has retired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+	Preview(PreviewKind),
+	Artifact {
+		workspace_id: WorkspaceId,
+		version: ArtifactVersionRef,
+	},
+}
+
+/// The persistent versions visible to the current Workspace member. Read
+/// the rows on each view, even when the bytes have already been cached.
+#[async_trait]
+pub trait Files: Send {
+	fn access(&self) -> Access;
+	async fn file(&mut self, id: FileId, version: i32) -> Result<WorkspaceFile>;
+	async fn artifact(&mut self, version: ArtifactVersionRef) -> Result<Artifact>;
+}
+
+/// A read of the versions available in a single Workspace transaction.
+/// The borrow cannot outlive the membership and source checks of that read.
+pub struct Published<'a> {
+	state: &'a WorkspaceState,
+	by: Access,
+}
+
+impl WorkspaceState {
+	pub fn preview_files(&self, viewer: IdentityId) -> Result<Published<'_>> {
+		Ok(Published {
+			state: self,
+			by: self.access(viewer)?,
+		})
+	}
+}
+
+#[async_trait]
+impl Files for Published<'_> {
+	fn access(&self) -> Access {
+		self.by
+	}
+
+	async fn file(&mut self, id: FileId, version: i32) -> Result<WorkspaceFile> {
+		Ok(self
+			.state
+			.file_version(self.by.identity_id(), id, version)?
+			.file
+			.clone())
+	}
+
+	async fn artifact(&mut self, version: ArtifactVersionRef) -> Result<Artifact> {
+		let workspace = self.by.workspace_id();
+		self.state
+			.tasks
+			.values()
+			.filter(|state| {
+				state.task.workspace_id == workspace && !state.withdrawn.contains(&version)
+			})
+			.find_map(|state| {
+				state.artifacts.iter().find(|artifact| {
+					artifact.task_id == state.task.id
+						&& artifact.workspace_id == workspace
+						&& artifact.reference() == version
+				})
+			})
+			.cloned()
+			.ok_or_else(|| Error::NotFound("Artifact".into()))
+	}
+}
+
+impl Target {
+	/// Resolve before issuing a ticket and on every file request. The
+	/// returned digest is the only object the gateway may download.
+	pub async fn content(&self, files: &mut dyn Files) -> Result<FileContent> {
+		let by = files.access();
+		let content = match self {
+			Self::Preview(
+				kind @ PreviewKind::File {
+					workspace_id,
+					file_id,
+					version,
+				},
+			) if *version > 0 => {
+				by.within(*workspace_id)?;
+				let file = files.file(*file_id, *version).await?;
+				kind.admit_file(&file, by)?;
+				file.content
+			}
+			Self::Artifact {
+				workspace_id,
+				version,
+			} if version.version > 0 => {
+				by.within(*workspace_id)?;
+				let artifact = files.artifact(*version).await?;
+				by.within(artifact.workspace_id)?;
+				if artifact.reference() != *version {
+					return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
+				}
+				FileContent {
+					sha256: artifact.sha256,
+					size_bytes: artifact.size_bytes,
+					media_type: artifact.media_type,
+				}
+			}
+			_ => return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible)),
+		};
+		if !(0..=MAX_PAGE_BYTES as i64).contains(&content.size_bytes) {
+			return Err(Error::Refused("preview_size_limit".into()));
+		}
+		Ok(content)
+	}
+}
+
 /// A persisted Preview: one random subdomain per viewable thing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Preview {
 	pub id: Uuid,
 	pub label: PreviewLabel,
-	pub kind: PreviewKind,
+	pub kind: Target,
 }
 
-/// The ticket facts the adapter stores; the secret itself never is.
+/// Only the ticket digest is persisted alongside the viewer and expiration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TicketIssue {
 	pub preview_id: Uuid,
-	pub subject: String,
 	pub credential_id: Uuid,
-	pub origin: String,
 	pub digest: String,
-	pub expires_at: DateTime<Utc>,
-	/// A Federation viewer must keep its Peer Mapping and Run admission current.
-	pub peer: Option<Peer>,
+	pub ticket: Ticket,
 }
 
+/// A session is bound to the origin's pinned resource and the viewer
+/// whose dashboard requested it. Store it atomically with ticket consumption.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Peer {
-	pub sender: String,
-	pub receiver: String,
-	pub subject: String,
-	pub run_id: Uuid,
+pub struct ViewingSession {
+	pub id: Uuid,
+	pub preview: Preview,
+	pub credential_id: Uuid,
+	pub session: Session,
+	pub frame_ancestor: String,
+}
+
+impl TicketIssue {
+	/// Supply the preview resolved from the request's host, and recheck
+	/// membership and the dashboard credential in the same transaction.
+	pub fn exchange(
+		&mut self,
+		preview: Preview,
+		secret: &PreviewSecret,
+		by: Access,
+		credential_id: Uuid,
+		dashboard_origin: &str,
+		now: DateTime<Utc>,
+	) -> Result<ViewingSession> {
+		use subtle::ConstantTimeEq;
+		if self.preview_id != preview.id
+			|| self.credential_id != credential_id
+			|| !bool::from(self.digest.as_bytes().ct_eq(secret.digest().as_bytes()))
+		{
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
+		}
+		let session = self.ticket.accept(now, by, &origin(dashboard_origin)?)?;
+		Ok(ViewingSession {
+			id: Uuid::new_v4(),
+			preview,
+			credential_id,
+			session,
+			frame_ancestor: self.ticket.origin.clone(),
+		})
+	}
 }
 
 /// What the dashboard opens: the Preview's ticket URL.
@@ -65,19 +214,19 @@ pub struct Issued {
 
 /// The authority and persistence the ticket use case needs.
 #[async_trait]
-pub trait Scope: Send {
+pub trait Scope: Files {
 	/// `None` means this Deployment offers no Previews.
 	fn preview_domain(&self) -> Option<&str>;
 	fn public_port(&self) -> Option<u16>;
 	/// The dashboard origin that requested this ticket.
 	fn origin(&self) -> &str;
-	fn subject(&self) -> &str;
+
 	fn credential_id(&self) -> Uuid;
-	fn peer(&self) -> Option<&Peer> {
-		None
-	}
+	/// Check membership and target liveness in the transaction that stores
+	/// the ticket. The gateway exchanges it once using [`Ticket::accept`].
 	async fn ticket(&mut self, ticket: TicketIssue) -> Result<()>;
-	async fn live_preview(&mut self, id: Uuid) -> Result<Preview>;
+	/// Resolve an authorized resource to its pinned random origin.
+	async fn preview(&mut self, kind: &Target) -> Result<Preview>;
 	/// The screen of one open Browser Handover (ADR 0163), for the person the
 	/// request asks and only while it is unanswered and before its deadline.
 	/// `port` is the Pod port the gateway forwards it to.
@@ -85,12 +234,10 @@ pub trait Scope: Send {
 	/// adapter records it with the screen for the gateway.
 	async fn handover_screen(
 		&mut self,
-		_request: Uuid,
-		_port: u16,
-		_pod_host: &str,
-	) -> Result<HandoverScreen> {
-		Err(Error::NotFound("handover unavailable".into()))
-	}
+		request: Uuid,
+		port: u16,
+		pod_host: &str,
+	) -> Result<HandoverScreen>;
 }
 
 /// A Browser Handover's Preview and the page its ticket exchange lands on.
@@ -104,12 +251,42 @@ pub struct HandoverScreen {
 /// A Preview response for one URL path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
-	pub tenant: String,
+	pub workspace_id: WorkspaceId,
 	pub session: Uuid,
 	pub frame_ancestor: String,
 	pub media_type: String,
 	pub content_disposition: Option<String>,
 	pub bytes: Vec<u8>,
+}
+
+/// Verify the session against fresh membership and bind the response to
+/// the exact digest and length. Call this after fetching the bounded bytes.
+pub async fn file_page(
+	files: &mut dyn Files,
+	view: &ViewingSession,
+	bytes: Vec<u8>,
+	now: DateTime<Utc>,
+) -> Result<Page> {
+	use sha2::{Digest as _, Sha256};
+	let access = files.access();
+	view.session.accept(now, access)?;
+	let content = view.preview.kind.content(files).await?;
+	let digest = content
+		.sha256
+		.strip_prefix("sha256:")
+		.unwrap_or(&content.sha256);
+	if bytes.len() as i64 != content.size_bytes || format!("{:x}", Sha256::digest(&bytes)) != digest
+	{
+		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+	}
+	Ok(Page {
+		workspace_id: access.workspace_id(),
+		session: view.id,
+		frame_ancestor: origin(&view.frame_ancestor)?,
+		media_type: content.media_type,
+		content_disposition: None,
+		bytes,
+	})
 }
 
 /// The ticket the gateway exchanges.
@@ -124,7 +301,7 @@ pub struct Exchange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proxy {
 	pub preview_id: Uuid,
-	pub tenant: String,
+	pub workspace_id: WorkspaceId,
 	pub session: Uuid,
 	pub frame_ancestor: String,
 	/// `<pod address>:<declared port>`; only the gateway reaches it.
@@ -133,116 +310,6 @@ pub struct Proxy {
 	/// for; the gateway refuses requests naming any other (ADR 0163). `None` for a
 	/// Live preview.
 	pub screen_token: Option<String>,
-}
-
-/// Ticket issuance facts for a Tenant App Placement origin (#1658).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppTicket {
-	pub preview_id: Uuid,
-	pub placement_id: Uuid,
-	pub tenant: String,
-	pub subject: String,
-	pub credential_id: Uuid,
-	pub origin: String,
-	pub digest: String,
-	pub expires_at: DateTime<Utc>,
-}
-
-/// A static asset served directly by the Preview gateway without waking an App Pod (#1658).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppStaticAsset {
-	pub placement_id: Uuid,
-	pub tenant: String,
-	pub session: Uuid,
-	pub frame_ancestor: String,
-	pub cdn_allowlist: Vec<String>,
-	pub media_type: String,
-	pub bytes: Vec<u8>,
-}
-
-/// Resolution result for a Tenant App Placement gateway request (#1658).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppProxyTarget {
-	pub preview_id: Uuid,
-	pub placement_id: Uuid,
-	pub app_version_id: Uuid,
-	pub app_id: String,
-	pub version: String,
-	pub tenant: String,
-	pub session: Uuid,
-	pub frame_ancestor: String,
-	pub cdn_allowlist: Vec<String>,
-	pub upstream: AppUpstream,
-	pub read_only: bool,
-}
-
-/// What answers a request to an app.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AppUpstream {
-	/// A file under `static/`, which needs no Pod (#1658 d16).
-	Static(AppStaticAsset),
-	Pod {
-		/// `<pod address>:<port>`; only the Preview gateway reaches it.
-		address: String,
-		/// Lasts 60 s and is read-only for GET and HEAD. The browser never gets it.
-		viewer_token: String,
-	},
-	/// The Pod is on its way (#1658 d19).
-	Starting,
-	/// No node has room for it now.
-	NoRoom,
-	/// The app does not start.
-	Failed,
-}
-
-/// Authorized subscription target for the gateway-hosted `/_aidash/events` SSE stream (#1658).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppEventStream {
-	pub preview_id: Uuid,
-	pub placement_id: Uuid,
-	pub app_version_id: Uuid,
-	pub tenant: String,
-	pub session: Uuid,
-	pub frame_ancestor: String,
-	pub cdn_allowlist: Vec<String>,
-	pub subject: String,
-	/// Whether the version may read Records, and so hears of their changes.
-	pub records: bool,
-	/// Declared Aidash data kinds (#1866 d12) the viewer may receive pointer-only notices for.
-	pub declared_kinds: Vec<aidash_domain::app_api::AidashDataKind>,
-	/// Readable local Nodes after applying Placement scope narrowing.
-	pub allowed_nodes: Vec<aidash_domain::nodes::NodeName>,
-}
-
-impl AppEventStream {
-	/// Whether the viewer may be told `notice`.
-	pub fn admits(&self, notice: &AppNotice) -> bool {
-		let declared = notice
-			.kind
-			.map_or(self.records, |kind| self.declared_kinds.contains(&kind));
-		declared
-			&& notice.pointer["node"]
-				.as_str()
-				.is_some_and(|name| self.allowed_nodes.iter().any(|node| node.as_str() == name))
-	}
-}
-
-/// A pointer to something that changed (#1656 decision 6). It carries no values:
-/// the page refetches with the viewer's own authority.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppNotice {
-	/// The Aidash data kind that changed; `None` for a Record.
-	pub kind: Option<aidash_domain::app_api::AidashDataKind>,
-	/// Names the `node` of the change, and for a Record where in it.
-	pub pointer: serde_json::Value,
-}
-
-/// What an open app page is told about while its viewer may still look.
-#[async_trait]
-pub trait AppChangeFeed: Send {
-	/// The changes since the last call. It fails once the viewer may no longer
-	/// look, which ends the stream.
-	async fn next(&mut self) -> Result<Vec<AppNotice>>;
 }
 
 /// The gateway's authority: exchange a ticket once, then recheck every request.
@@ -255,56 +322,47 @@ pub trait Authority: Send + Sync {
 	/// probes authority without extending the idle deadline.
 	/// It stops the preview when authority is gone.
 	async fn live(&self, host: &str, cookie: &str, activity: bool) -> Result<Option<Proxy>>;
-	/// A Tenant App Placement request: recheck viewer authority on every request,
-	/// mint a 60 s Viewer Token (read-only for GET/HEAD), and return either a
-	/// `static/` asset or the App Pod upstream to proxy to (#1658).
-	async fn app(
-		&self,
-		_host: &str,
-		_cookie: &str,
-		_method: &str,
-		_path: &str,
-	) -> Result<Option<AppProxyTarget>> {
-		Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied,
-		))
-	}
-	/// Authorize a `/_aidash/events` SSE subscription for a Tenant App Placement
-	/// without waking its App Pod (#1658).
-	async fn app_events(&self, _host: &str, _cookie: &str) -> Result<Option<AppEventStream>> {
-		Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied,
-		))
-	}
-	/// Renews the activity annotation of a ready App Pod while a long-running
-	/// request (such as `runAgent`) is in flight so capacity eviction does not
-	/// terminate it (#1658).
-	async fn app_touch(&self, _tenant: &str, _app_id: &str, _version: &str) {}
-	/// The changes to forward on an authorized event stream, from now on.
-	async fn app_changes(
-		&self,
-		_host: &str,
-		_cookie: &str,
-		_stream: &AppEventStream,
-	) -> Result<Box<dyn AppChangeFeed>> {
-		Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied,
-		))
-	}
 	/// Adds the bytes actually sent to the viewing session's record.
-	async fn served(&self, tenant: &str, session: Uuid, bytes: u64) -> Result<()>;
+	async fn served(&self, workspace_id: WorkspaceId, session: Uuid, bytes: u64) -> Result<()>;
+}
+
+/// Issue a one-time ticket for one exact version, after rechecking it.
+pub async fn issue_file(scope: &mut dyn Scope, file_id: FileId, version: i32) -> Result<Issued> {
+	let target = Target::Preview(PreviewKind::File {
+		workspace_id: scope.access().workspace_id(),
+		file_id,
+		version,
+	});
+	target.content(scope).await?;
+	issue(scope, target).await
+}
+
+pub async fn issue_artifact(scope: &mut dyn Scope, version: ArtifactVersionRef) -> Result<Issued> {
+	let target = Target::Artifact {
+		workspace_id: scope.access().workspace_id(),
+		version,
+	};
+	target.content(scope).await?;
+	issue(scope, target).await
 }
 
 /// Issue a one-time ticket under the current Run's read authority.
 pub async fn issue_live(scope: &mut dyn Scope, live_preview_id: Uuid) -> Result<Issued> {
-	// Resolve the resource before checking Deployment configuration, so an
-	// unknown or invisible Live preview has the same 404 in every profile.
-	let preview = scope.live_preview(live_preview_id).await?;
-	let domain = scope
-		.preview_domain()
-		.ok_or_else(|| Error::Conflict("PREVIEW_UNAVAILABLE".into()))?
-		.to_owned();
-	issue_ticket(scope, preview, &domain, None).await
+	let target = Target::Preview(PreviewKind::Live {
+		workspace_id: scope.access().workspace_id(),
+		live_preview_id,
+	});
+	issue(scope, target).await
+}
+
+async fn issue(scope: &mut dyn Scope, target: Target) -> Result<Issued> {
+	// Resolve before checking deployment configuration so an invisible
+	// resource reports the same error in every profile.
+	let preview = scope.preview(&target).await?;
+	if preview.kind != target {
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+	}
+	issue_ticket(scope, preview, None).await
 }
 
 /// Issue a one-time ticket for the screen of a Browser Handover. The ticket
@@ -316,11 +374,14 @@ pub async fn issue_handover(
 	pod_host: &str,
 ) -> Result<Issued> {
 	let screen = scope.handover_screen(request, port, pod_host).await?;
-	let domain = scope
-		.preview_domain()
-		.ok_or_else(|| Error::Conflict("PREVIEW_UNAVAILABLE".into()))?
-		.to_owned();
-	issue_ticket(scope, screen.preview, &domain, Some(&screen.landing)).await
+	let target = Target::Preview(PreviewKind::Handover {
+		workspace_id: scope.access().workspace_id(),
+		request_id: request,
+	});
+	if screen.preview.kind != target || !landing_path_is_safe(&screen.landing) {
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+	}
+	issue_ticket(scope, screen.preview, Some(&screen.landing)).await
 }
 
 /// The URL a ticket opens: the exchange path, the secret and, optionally, the
@@ -343,24 +404,29 @@ pub fn ticket_url(
 async fn issue_ticket(
 	scope: &mut dyn Scope,
 	preview: Preview,
-	domain: &str,
 	landing: Option<&str>,
 ) -> Result<Issued> {
 	let origin = origin(scope.origin())?;
+	let domain = scope
+		.preview_domain()
+		.ok_or_else(|| Error::Conflict("PREVIEW_UNAVAILABLE".into()))?;
+	refuse_shared_registrable_domain(domain, &origin)?;
+	let host = preview.label.host(domain);
 	let secret = PreviewSecret::generate()?;
 	let expires_at = Utc::now() + TimeDelta::seconds(TICKET_SECONDS);
 	scope
 		.ticket(TicketIssue {
 			preview_id: preview.id,
-			subject: scope.subject().to_owned(),
 			credential_id: scope.credential_id(),
-			peer: scope.peer().cloned(),
-			origin,
 			digest: secret.digest(),
-			expires_at,
+			ticket: Ticket {
+				viewer: scope.access().into(),
+				expires_at,
+				origin,
+				used_at: None,
+			},
 		})
 		.await?;
-	let host = preview.label.host(domain);
 	Ok(Issued {
 		url: ticket_url(&host, scope.public_port(), &secret, landing),
 		expires_at,
@@ -369,6 +435,5 @@ async fn issue_ticket(
 
 pub mod live;
 
-/// The media type without its parameters.
 #[cfg(test)]
 mod tests;

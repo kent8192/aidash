@@ -62,10 +62,12 @@ fn a_comma_inside_a_quoted_resource_metadata_url_does_not_split_the_challenge() 
 	assert_eq!(
 		parse_challenge(
 			401,
-			Some(r#"Bearer resource_metadata="https://as.example/prm,tenant", scope="files:read""#)
+			Some(
+				r#"Bearer resource_metadata="https://as.example/prm,workspace", scope="files:read""#
+			)
 		),
 		Challenge::Unauthorized {
-			resource_metadata: resource_metadata("https://as.example/prm,tenant"),
+			resource_metadata: resource_metadata("https://as.example/prm,workspace"),
 			scope: Some("files:read".into()),
 		}
 	);
