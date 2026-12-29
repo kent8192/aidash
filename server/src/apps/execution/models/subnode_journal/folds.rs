@@ -250,7 +250,7 @@ pub(crate) fn origin_of(subnode: (&'static str, &'static str)) -> SimpleExpr {
 /// Read each stream from the event its fold ends with, or from the first one.
 async fn read_after(
 	tx: &mut dyn TransactionExecutor,
-	streams: &[&Stream],
+	streams: &BTreeSet<&Stream>,
 	known: &BTreeMap<&Stream, Fold>,
 ) -> Result<BTreeMap<Uuid, Vec<Stored>>> {
 	const TABLE: &str = "subnode_journal_events";
@@ -331,10 +331,10 @@ pub(super) async fn stored(
 			.collect()
 	};
 	let mut result = BTreeMap::new();
-	let mut unread: Vec<&Stream> = streams.iter().collect();
+	let mut unread: BTreeSet<&Stream> = streams.iter().collect();
 	while !unread.is_empty() {
 		let mut rows = read_after(tx, &unread, &known).await?;
-		let mut replaced = Vec::new();
+		let mut replaced = BTreeSet::new();
 		for stream in unread {
 			let rows = rows.remove(&stream.subnode).unwrap_or_default();
 			let fold = known.remove(stream);
@@ -346,7 +346,7 @@ pub(super) async fn stored(
 				if rows.first().is_some_and(|row| row.mark.origin.is_some()) {
 					folds().forget(stream, fold);
 				}
-				replaced.push(stream);
+				replaced.insert(stream);
 			} else {
 				result.insert(stream.subnode, continued(stream, fold, rows)?);
 			}

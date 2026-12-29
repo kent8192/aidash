@@ -147,7 +147,9 @@ impl Journal {
 		let fold = folds().get(&self.stream).unwrap();
 		let known = BTreeMap::from([(&self.stream, fold)]);
 		let mut tx = self.begin().await;
-		let rows = read_after(&mut *tx, &[&self.stream], &known).await.unwrap();
+		let rows = read_after(&mut *tx, &BTreeSet::from([&self.stream]), &known)
+			.await
+			.unwrap();
 		tx.rollback().await.unwrap();
 		rows[&self.stream.subnode]
 			.iter()
@@ -491,7 +493,8 @@ async fn several_journals_are_read_in_one_statement(#[future(awt)] database: Dat
 	.await
 	.unwrap();
 	let empty = new_stream(&journal.store, &journal.scope).await;
-	let streams = [journal.stream.clone(), unread, empty];
+	let twice = journal.stream.clone();
+	let streams = [journal.stream.clone(), unread, empty, twice];
 	let read_all = async || {
 		let mut tx = journal.begin().await;
 		let folded = Stream::folded_all(&mut *tx, &streams).await.unwrap();
@@ -504,7 +507,7 @@ async fn several_journals_are_read_in_one_statement(#[future(awt)] database: Dat
 	let sequences = streams
 		.each_ref()
 		.map(|s| folded[&s.subnode].state.sequence);
-	assert_eq!(sequences, [4, 1, 0]);
+	assert_eq!(sequences, [4, 1, 0, 4]);
 	assert_eq!(
 		view(&folded[&journal.stream.subnode]),
 		journal.replayed().await
@@ -517,7 +520,7 @@ async fn several_journals_are_read_in_one_statement(#[future(awt)] database: Dat
 	let sequences = streams
 		.each_ref()
 		.map(|s| folded[&s.subnode].state.sequence);
-	assert_eq!(sequences, [4, 1, 0]);
+	assert_eq!(sequences, [4, 1, 0, 4]);
 	assert_eq!(
 		view(&folded[&journal.stream.subnode]),
 		journal.replayed().await
