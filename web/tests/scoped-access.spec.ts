@@ -265,7 +265,8 @@ test("subject dashboard completes a conversation and clears expired access", asy
             (task: { title: string }) => task.title === id,
           )?.status;
         },
-        // Worker finalization follows the model response, Goal judgment and durable recovery.
+        // Worker finalization follows the model response, Goal judgment, and
+        // durable recovery; slower polling also avoids lock contention with /api/state.
         { timeout: 60000, intervals: [500, 1000] },
       )
       .toBe("COMPLETED");

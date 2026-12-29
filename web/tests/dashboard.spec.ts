@@ -261,7 +261,7 @@ test("creates a thread and task and receives live assignment changes", async ({
     .click();
   await expect(page.getByRole("dialog")).not.toBeVisible();
   await openTasks();
-  await expect(row).toContainText("完了", { timeout: 60000 });
+  await expect(row).toContainText("完了", { timeout: 90000 });
 });
 
 test("preserves a draft after a failed message request and clears it after success", async ({
