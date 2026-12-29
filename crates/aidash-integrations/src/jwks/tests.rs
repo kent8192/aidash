@@ -46,3 +46,35 @@ async fn jwks_cache_respects_expiry_rotation_and_unknown_key_throttling() {
 	keys.key("rotated").await.unwrap();
 	assert_eq!(requests.load(Ordering::SeqCst), 3);
 }
+
+#[test]
+fn only_one_matching_rsa_verification_key_can_authorize_a_login() {
+	let symmetric = serde_json::from_value(json!({
+		"keys": [{"kid":"fixture", "kty":"oct", "k":"YWJj"}]
+	}))
+	.unwrap();
+	assert!(matches!(
+		key_from_set(&symmetric, "fixture"),
+		Err(Error::Unauthorized)
+	));
+	let fixture: Value = serde_json::from_str(include_str!("signing-test-only.jwks.json")).unwrap();
+	for (field, value) in [
+		("alg", json!("RS384")),
+		("use", json!("enc")),
+		("key_ops", json!(["sign"])),
+	] {
+		let mut jwks = fixture.clone();
+		jwks["keys"][0][field] = value;
+		let keys: JwkSet = serde_json::from_value(jwks).unwrap();
+		assert!(matches!(
+			key_from_set(&keys, "fixture"),
+			Err(Error::Unauthorized)
+		));
+	}
+	let mut ambiguous: JwkSet = serde_json::from_value(fixture).unwrap();
+	ambiguous.keys.push(ambiguous.keys[0].clone());
+	assert!(matches!(
+		key_from_set(&ambiguous, "fixture"),
+		Err(Error::Unauthorized)
+	));
+}

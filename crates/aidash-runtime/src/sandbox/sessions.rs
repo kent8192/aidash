@@ -1,5 +1,5 @@
 //! Own all sandbox jobs and pending admissions through process shutdown and bounded drain.
-use aidash_application::{Error, Result, registry::workbench::sandbox::execution::SessionId};
+use aidash_application::{Error, Result, ports::tools::SessionScope};
 use futures_util::future::poll_fn;
 use std::{
 	future::Future,
@@ -23,7 +23,7 @@ struct State {
 	cancelled: bool,
 	driving: bool,
 	pending: usize,
-	jobs: JoinSet<(SessionId, Result<()>)>,
+	jobs: JoinSet<(SessionScope, Result<()>)>,
 }
 impl Default for Sessions {
 	fn default() -> Self {
@@ -68,7 +68,9 @@ impl Sessions {
 		let state = self.inner.state.lock().unwrap();
 		state.pending == 0 && state.jobs.is_empty()
 	}
-	async fn next(&self) -> std::result::Result<(SessionId, Result<()>), tokio::task::JoinError> {
+	async fn next(
+		&self,
+	) -> std::result::Result<(SessionScope, Result<()>), tokio::task::JoinError> {
 		poll_fn(|cx| {
 			let mut state = self.inner.state.lock().unwrap();
 			if state.jobs.is_empty() {
@@ -115,7 +117,7 @@ impl Permit {
 	/// The job owns application adapters, never this Sessions owner or a server runtime clone.
 	pub fn spawn(
 		self,
-		id: SessionId,
+		id: SessionScope,
 		job: impl Future<Output = Result<()>> + Send + 'static,
 	) -> Result<()> {
 		{
@@ -149,10 +151,10 @@ impl Drop for Driver {
 		self.0.inner.changed.notify_one();
 	}
 }
-fn observe(result: std::result::Result<(SessionId, Result<()>), tokio::task::JoinError>) {
+fn observe(result: std::result::Result<(SessionScope, Result<()>), tokio::task::JoinError>) {
 	match result {
 		Ok((session_id, Err(error))) => {
-			tracing::error!(%session_id,%error,"sandbox session completion failed")
+			tracing::error!(?session_id, %error, "sandbox session completion failed")
 		}
 		Err(error) => tracing::error!(%error,"sandbox session task failed"),
 		Ok((_, Ok(()))) => {}

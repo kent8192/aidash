@@ -1,14 +1,17 @@
 //! Approved outbound HTTP pins every DNS answer and verifies each redirect before I/O.
 use crate::{Error, Result};
-use aidash_application::ports::capabilities::outbound::{FetchPolicy, OutboundTransport};
 use aidash_domain::capabilities::outbound::{permitted_origin, public_ip};
-use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::{net::SocketAddr, time::Duration as StdDuration};
+/// The Workspace's permitted HTTPS origins and response byte cap.
+pub struct FetchPolicy {
+	pub origins: Vec<String>,
+	pub output_bytes: u64,
+}
+
 pub struct OutboundHttp;
-#[async_trait]
-impl OutboundTransport for OutboundHttp {
-	async fn fetch(
+impl OutboundHttp {
+	pub async fn fetch(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		url: &str,
@@ -23,13 +26,14 @@ impl OutboundTransport for OutboundHttp {
 				.is_some_and(|a| a.contains(&json!(origin)))
 			{
 				return Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::PolicyDenied,
+					aidash_domain::ForbiddenReason::NotGranted,
 				));
 			}
 			let host = parsed
 				.host_str()
 				.ok_or(Error::Invalid("the fetched URL has no host".into()))?;
-			let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, 443))
+			let addresses: Vec<SocketAddr> = outside
+				.exclusive(async || tokio::net::lookup_host((host, 443)).await)
 				.await
 				.map_err(|error| Error::Port(Box::new(error)))?
 				.collect();
@@ -38,7 +42,7 @@ impl OutboundTransport for OutboundHttp {
 				|| addresses.iter().any(|a| !public_ip(a.ip()))
 			{
 				return Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::PolicyDenied,
+					aidash_domain::ForbiddenReason::NotGranted,
 				));
 			}
 			let client = reqwest::Client::builder()

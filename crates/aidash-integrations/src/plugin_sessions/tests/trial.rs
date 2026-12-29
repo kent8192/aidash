@@ -1,0 +1,382 @@
+//! Exercise the Workspace use case through a streamable HTTP server and a
+//! recording Execution Pod transport. The Pod never runs in this process.
+use super::*;
+use crate::{
+	marketplace::{ArtifactFiles, Sources},
+	plugin_trial::IsolatedPluginTrialHost,
+};
+use aidash_application::{
+	OutsideTx,
+	plugins::{self, Package, PluginRepository},
+	ports::tools::{StdioPluginHost, StdioStart},
+};
+use aidash_domain::{
+	Artifact, ArtifactVersionRef, ExecutionGeneration, PluginData, PluginSource, Workspace,
+	WorkspaceKind, WorkspacePlugin,
+	agent_plugin::{
+		self, CheckReport, Component, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile,
+		check::{Problem, Required, TrialCall},
+	},
+	artifact::ArtifactFile,
+	ids::PluginId,
+	task::Actor,
+	workspace::{Access, WorkspaceSlug},
+};
+use chrono::Utc;
+
+struct Published {
+	artifact: Artifact,
+	files: Vec<PluginFile>,
+}
+
+impl Published {
+	fn new(workspace_id: WorkspaceId, remote: &RemoteServer) -> Self {
+		let manifest = json!({"$schema":PLUGIN_SCHEMA, "name":"sample"});
+		let mcp = json!({"$schema":MCP_SCHEMA,"mcpServers":{
+			"docs":{"type":"streamable-http","url":remote.url.as_str()},
+			"local":{"type":"stdio","command":"python3","args":["server.py"]},
+		}});
+		let files = [
+			("plugin.json", manifest.to_string()),
+			("mcp.json", mcp.to_string()),
+			("server.py", "print('ready')".into()),
+			(
+				"skills/docs/SKILL.md",
+				"---\nname: docs\ndescription: Find examples.\n---\n\nCall alpha.\n".into(),
+			),
+			("skills/broken/SKILL.md", "missing front matter".into()),
+		]
+		.into_iter()
+		.map(|(path, content)| PluginFile {
+			path: path.into(),
+			bytes: content.into_bytes(),
+		})
+		.collect::<Vec<_>>();
+		Self {
+			artifact: Artifact {
+				id: Uuid::new_v4().into(),
+				workspace_id,
+				task_id: Uuid::new_v4().into(),
+				name: "example".into(),
+				version: 4,
+				sha256: agent_plugin::tree_digest(&files),
+				size_bytes: files.iter().map(|file| file.bytes.len() as i64).sum(),
+				storage_key: "example/4".into(),
+				media_type: "application/zip".into(),
+				author_run_id: Uuid::new_v4().into(),
+				author_generation: ExecutionGeneration::FIRST.next().unwrap(),
+				input_version: None,
+				completed_range: None,
+				files_manifest: Some(
+					files
+						.iter()
+						.map(|f| ArtifactFile {
+							path: f.path.clone(),
+							sha256: aidash_domain::digest::raw_hex_sha256(&f.bytes),
+							size_bytes: f.bytes.len() as i64,
+						})
+						.collect(),
+				),
+				created_at: Utc::now(),
+			},
+			files,
+		}
+	}
+}
+
+#[async_trait]
+impl ArtifactFiles for Published {
+	async fn published(
+		&self,
+		_: &mut OutsideTx,
+		workspace: WorkspaceId,
+		_: Actor<'_>,
+		_: ArtifactVersionRef,
+	) -> Result<(Artifact, Vec<PluginFile>)> {
+		assert_eq!(workspace, self.artifact.workspace_id);
+		Ok((self.artifact.clone(), self.files.clone()))
+	}
+}
+
+struct Store {
+	published: Arc<Published>,
+	pin: Mutex<Option<WorkspacePlugin>>,
+}
+
+#[async_trait]
+impl PluginRepository for Store {
+	async fn package(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		by: Actor<'_>,
+		source: &PluginSource,
+	) -> Result<Package> {
+		Sources {
+			marketplace: None,
+			artifacts: self.published.clone(),
+		}
+		.package(outside, workspace, by, source)
+		.await
+	}
+	async fn insert(
+		&self,
+		_: &mut OutsideTx,
+		_: Actor<'_>,
+		plugin: &WorkspacePlugin,
+		files: &[PluginFile],
+	) -> Result<WorkspacePlugin> {
+		assert_eq!(files, self.published.files);
+		*self.pin.lock().unwrap() = Some(plugin.clone());
+		Ok(plugin.clone())
+	}
+	async fn get(&self, _: WorkspaceId, _: Actor<'_>, _: PluginId) -> Result<WorkspacePlugin> {
+		Ok(self.pin.lock().unwrap().clone().unwrap())
+	}
+	async fn list(&self, _: WorkspaceId, _: Actor<'_>) -> Result<Vec<WorkspacePlugin>> {
+		Ok(self.pin.lock().unwrap().iter().cloned().collect())
+	}
+	async fn pinned_files(
+		&self,
+		_: &mut OutsideTx,
+		_: Actor<'_>,
+		_: &WorkspacePlugin,
+	) -> Result<Vec<PluginFile>> {
+		Ok(self.published.files.clone())
+	}
+	async fn record_check(
+		&self,
+		_: Actor<'_>,
+		_: &WorkspacePlugin,
+		report: &CheckReport,
+	) -> Result<()> {
+		self.pin.lock().unwrap().as_mut().unwrap().last_check = Some(report.clone());
+		Ok(())
+	}
+	async fn settings(&self, _: Access, _: &WorkspacePlugin) -> Result<()> {
+		panic!("a trial cannot enable the package")
+	}
+	async fn data(&self, _: Actor<'_>, _: &WorkspacePlugin, _: &str) -> Result<Option<PluginData>> {
+		panic!("a trial cannot read persistent data")
+	}
+	async fn compare_and_save(&self, _: Actor<'_>, _: i64, _: &PluginData) -> Result<()> {
+		panic!("a trial cannot publish persistent data")
+	}
+}
+
+#[derive(Default)]
+struct Environment {
+	discarded: Mutex<Vec<Uuid>>,
+	methods: Arc<Mutex<Vec<String>>>,
+}
+struct Pod {
+	scope: SessionScope,
+	methods: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl TrialEnvironment for Environment {
+	async fn isolate(
+		&self,
+		_: &mut OutsideTx,
+		_: Actor<'_>,
+		scope: SessionScope,
+		plugin: &WorkspacePlugin,
+		files: &[PluginFile],
+	) -> Result<Arc<dyn StdioPluginHost>> {
+		assert!(matches!(scope, SessionScope::Trial { .. }));
+		assert_eq!(scope.workspace_id(), plugin.workspace_id);
+		assert_eq!(agent_plugin::tree_digest(files), plugin.package.digest);
+		Ok(Arc::new(Pod {
+			scope,
+			methods: self.methods.clone(),
+		}))
+	}
+	async fn connection(
+		&self,
+		_: &mut OutsideTx,
+		_: SessionScope,
+		_: &PluginServer,
+		_: &RemoteServer,
+	) -> Result<Option<CallSecret>> {
+		Ok(None)
+	}
+	async fn admit_call(
+		&self,
+		_: &mut OutsideTx,
+		_: SessionScope,
+		_: &PluginServer,
+		_: &RemoteServer,
+		_: Option<&CallSecret>,
+		call: StdioInvocation<'_>,
+	) -> Result<()> {
+		assert_eq!(call.schema_digest, digest(&alpha()));
+		if call.tool == "alpha" && call.arguments == &json!({"q":"intro"}) {
+			Ok(())
+		} else {
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+		}
+	}
+	async fn discard(&self, _: &mut OutsideTx, scope: SessionScope) -> Result<()> {
+		self.discarded.lock().unwrap().push(scope.id());
+		Ok(())
+	}
+}
+
+#[async_trait]
+impl StdioPluginHost for Pod {
+	async fn admit(
+		&self,
+		_: &mut OutsideTx,
+		scope: SessionScope,
+		_: &PluginServer,
+		call: Option<StdioInvocation<'_>>,
+	) -> Result<()> {
+		assert_eq!(scope, self.scope);
+		if let Some(call) = call {
+			assert_eq!(call.tool, "echo");
+			assert_eq!(call.arguments["text"], "test");
+		}
+		Ok(())
+	}
+	async fn start(&self, _: &mut OutsideTx, start: &StdioStart) -> Result<()> {
+		assert_eq!(start.scope, self.scope);
+		assert!(
+			start
+				.launch
+				.plugin_data
+				.contains(&self.scope.id().to_string())
+		);
+		Ok(())
+	}
+	async fn exchange(
+		&self,
+		_: &mut OutsideTx,
+		scope: SessionScope,
+		_: Uuid,
+		message: Value,
+		_: u32,
+	) -> Result<Value> {
+		assert_eq!(scope, self.scope);
+		let method = message["method"].as_str().unwrap();
+		self.methods.lock().unwrap().push(method.into());
+		let result = match method {
+			"initialize" => json!({"protocolVersion":"2025-06-18"}),
+			"notifications/initialized" => return Ok(Value::Null),
+			"tools/list" => json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}),
+			"tools/call" => {
+				json!({"content":[{"type":"text","text":message["params"]["arguments"]["text"]}]})
+			}
+			other => panic!("unexpected request {other}"),
+		};
+		Ok(json!({"jsonrpc":"2.0","id":message["id"],"result":result}))
+	}
+	async fn stop(&self, _: &mut OutsideTx, scope: SessionScope, _: Uuid) -> Result<()> {
+		assert_eq!(scope, self.scope);
+		self.methods.lock().unwrap().push("stop".into());
+		Ok(())
+	}
+}
+
+#[tokio::test]
+async fn artifact_trial_checks_required_skills_and_exact_calls_then_discards_both_sessions() {
+	let fixture = Fixture::start().await;
+	let workspace = Workspace::new(
+		Uuid::new_v4().into(),
+		WorkspaceKind::Shared,
+		Uuid::new_v4().into(),
+		WorkspaceSlug::parse("trial").unwrap(),
+		"Trial",
+		Utc::now(),
+	)
+	.unwrap();
+	let by = Actor::Person(Access::read(&workspace, Some(&workspace.owner_membership())).unwrap());
+	let published = Arc::new(Published::new(workspace.id, &fixture.config));
+	let source = |version| PluginSource::Artifact {
+		artifact_id: published.artifact.id,
+		version,
+	};
+	let store = Store {
+		published: published.clone(),
+		pin: Mutex::default(),
+	};
+	let environment = Arc::new(Environment::default());
+	let host = IsolatedPluginTrialHost {
+		origins: fixture.sessions.origins.clone(),
+		clients: fixture.sessions.clients.clone(),
+		environment: environment.clone(),
+	};
+	OutsideTx::test_root(async |outside| {
+		assert!(matches!(
+			plugins::pin(outside, &store, workspace.id, by, source(5)).await,
+			Err(Error::Conflict(_))
+		));
+		let pin = plugins::pin(outside, &store, workspace.id, by, source(4))
+			.await
+			.unwrap();
+		let mut required = Required::everything(
+			&agent_plugin::load(&published.files).unwrap(),
+			vec![
+				TrialCall {
+					server: "docs".to_owned().try_into().unwrap(),
+					tool: "alpha".into(),
+					arguments: json!({"q":"changed"}),
+				},
+				TrialCall {
+					server: "local".to_owned().try_into().unwrap(),
+					tool: "echo".into(),
+					arguments: json!({"text":"test"}),
+				},
+			],
+		);
+		let failed = plugins::test(outside, &store, &host, workspace.id, by, pin.id, &required)
+			.await
+			.unwrap();
+		let broken = Component::Skill("broken".into());
+		assert!(
+			failed
+				.problems
+				.iter()
+				.any(|p| matches!(p, Problem::Skipped { component, .. } if component == &broken))
+		);
+		assert!(
+			failed
+				.problems
+				.iter()
+				.any(|p| matches!(p, Problem::CallFailed { tool, .. } if tool == "alpha"))
+		);
+		assert_eq!(fixture.fake.count("tools/call"), 0);
+
+		required.components.remove(&broken);
+		required.calls[0].arguments = json!({"q":"intro"});
+		let passed = plugins::test(outside, &store, &host, workspace.id, by, pin.id, &required)
+			.await
+			.unwrap();
+		assert!(passed.passed(), "{passed:?}");
+		let stored = store.pin.lock().unwrap().clone().unwrap();
+		assert_eq!(stored.last_check, Some(passed));
+		assert!(!stored.enabled && stored.saved_by.is_none());
+	})
+	.await;
+	assert_eq!(fixture.fake.count("initialize"), 2);
+	assert_eq!(fixture.fake.count("tools/call"), 1);
+	assert_eq!(
+		fixture.fake.call_params()[0]["arguments"],
+		json!({"q":"intro"})
+	);
+	assert_eq!(fixture.fake.deleted(), ["s1", "s2"]);
+	let discarded = environment.discarded.lock().unwrap();
+	assert_eq!(discarded.len(), 2);
+	assert_ne!(discarded[0], discarded[1]);
+	assert_eq!(
+		*environment.methods.lock().unwrap(),
+		[
+			"initialize",
+			"notifications/initialized",
+			"tools/list",
+			"tools/call",
+			"stop"
+		]
+		.repeat(2)
+	);
+}

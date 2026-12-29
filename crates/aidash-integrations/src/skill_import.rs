@@ -1,13 +1,12 @@
 //! Resolve public Skill packages from GitHub or skills.sh without executing
 //! repository content or forwarding user-controlled URLs to arbitrary hosts.
 use crate::{Error, Result};
-use aidash_application::ports::registry::SkillSource;
+use aidash_application::OutsideTx;
 use aidash_application::upstream::Service;
 use aidash_domain::registry::skill_import::{
 	ImportRequest, ImportResult, ImportedSkill, validate_imported_instructions,
 };
 use aidash_domain::registry::{SkillFile, rules::valid_skill_file_path};
-use async_trait::async_trait;
 use base64::Engine;
 use reqwest::{Client, Url};
 use std::time::Duration;
@@ -146,7 +145,13 @@ impl Source {
 	}
 
 	pub(crate) fn reference_paths(&self) -> impl Iterator<Item = (String, String)> + '_ {
-		let longest = self.ref_and_path.len() - usize::from(self.blob);
+		// A full commit fixes the directory boundary. Do not probe a branch
+		// with the same prefix or treat part of a pinned directory as a ref.
+		let longest = if self.ref_and_path.first().is_some_and(|s| is_sha(s)) {
+			1
+		} else {
+			self.ref_and_path.len() - usize::from(self.blob)
+		};
 		(1..=longest).rev().map(|length| {
 			(
 				self.ref_and_path[..length].join("/"),
@@ -319,6 +324,7 @@ async fn gh_api(
 	limit: usize,
 	accept: &str,
 	refusal: Refusal,
+	token: &str,
 ) -> Result<Option<Vec<u8>>> {
 	let parsed = Url::parse(url).map_err(|error| Error::Invalid(error.to_string()))?;
 	let endpoint = format!(
@@ -337,6 +343,9 @@ async fn gh_api(
 		.arg("-H")
 		.arg(format!("Accept: {accept}"))
 		.env("GH_HOST", "github.com")
+		// gh gives GH_TOKEN priority; never switch accounts on a retry.
+		.env("GH_TOKEN", token)
+		.env("GITHUB_TOKEN", token)
 		.stdin(std::process::Stdio::null())
 		.stdout(std::process::Stdio::piped())
 		.stderr(std::process::Stdio::null())
@@ -394,6 +403,16 @@ pub(crate) async fn api_get(client: &Client, url: &str, limit: usize) -> Result<
 	api_get_with_accept(client, url, limit, "application/vnd.github+json").await
 }
 
+fn github_token(url: &str) -> Option<String> {
+	if !url.starts_with("https://api.github.com/") {
+		return None;
+	}
+	["GITHUB_TOKEN", "GH_TOKEN"]
+		.into_iter()
+		.filter_map(|name| std::env::var(name).ok())
+		.find(|token| !token.is_empty())
+}
+
 async fn api_get_with_accept(
 	client: &Client,
 	url: &str,
@@ -401,13 +420,11 @@ async fn api_get_with_accept(
 	accept: &str,
 ) -> Result<Option<Vec<u8>>> {
 	let mut response = client.get(url).header("accept", accept);
-	// Compose passes an unset variable through as empty; GitHub refuses an empty
-	// bearer token, so it must count as no token.
-	if let Some(token) = ["GITHUB_TOKEN", "GH_TOKEN"]
-		.into_iter()
-		.filter_map(|name| std::env::var(name).ok())
-		.find(|token| !token.is_empty())
-	{
+	// Only the official API receives the configured package-source credential.
+	// A test endpoint, anonymous request or failed token cannot borrow an
+	// account from the host's GitHub CLI configuration.
+	let token = github_token(url);
+	if let Some(token) = &token {
 		response = response.bearer_auth(token);
 	}
 	let mut response = response.send().await.map_err(|error| {
@@ -424,7 +441,17 @@ async fn api_get_with_accept(
 		return Ok(None);
 	}
 	if let Some(refusal) = Refusal::of(&mut response).await {
-		return gh_api(url, limit, accept, refusal).await;
+		return match (refusal, token) {
+			(Refusal::RateLimited, Some(token)) => {
+				gh_api(url, limit, accept, refusal, &token).await
+			}
+			(Refusal::RateLimited, None) => {
+				Err(Error::Invalid("GitHub API rate limit reached".into()))
+			}
+			(Refusal::Unauthorized, _) => Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			)),
+		};
 	}
 	if !response.status().is_success() {
 		return Err(Error::Invalid(format!(
@@ -448,6 +475,10 @@ async fn api_get_with_accept(
 	Ok(Some(bytes))
 }
 
+fn is_sha(value: &str) -> bool {
+	value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 async fn commit(
 	client: &Client,
 	source: &Source,
@@ -468,10 +499,10 @@ async fn commit(
 	};
 	let sha = std::str::from_utf8(&bytes).map_err(|error| Error::Invalid(error.to_string()))?;
 	let sha = sha.trim();
-	if sha.len() != 40 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+	if !is_sha(sha) || (is_sha(reference) && !sha.eq_ignore_ascii_case(reference)) {
 		return Err(Error::Invalid("invalid GitHub commit SHA response".into()));
 	}
-	api_get(
+	let commit: Option<Commit> = api_get(
 		client,
 		source
 			.api_with_base(&endpoints.api, &format!("git/commits/{sha}"))?
@@ -480,7 +511,13 @@ async fn commit(
 	)
 	.await?
 	.map(|bytes| serde_json::from_slice(&bytes).map_err(Error::from))
-	.transpose()
+	.transpose()?;
+	if commit.as_ref().is_some_and(|value| value.sha != sha) {
+		return Err(Error::Invalid(
+			"GitHub commit lookup returned a different revision".into(),
+		));
+	}
+	Ok(commit)
 }
 
 fn candidates(tree: &Tree, selected_dir: Option<&str>) -> Vec<String> {
@@ -790,7 +827,7 @@ fn skills_sh_base() -> String {
 /// Points every public import host (GitHub web, API and raw, and skills.sh) at one local
 /// fake, so integration tests drive the real transport without the network (ADR 0006).
 /// Only the `test-support` feature, enabled by dev-dependencies, compiles it; the request URL
-/// a Tenant submits is still parsed against the real hosts.
+/// a Workspace member submits is still parsed against the real hosts.
 #[cfg(feature = "test-support")]
 pub mod test_support {
 	use reqwest::Url;
@@ -817,10 +854,15 @@ pub mod test_support {
 #[derive(Default)]
 pub struct PublicSkillSource;
 
-#[async_trait]
-impl SkillSource for PublicSkillSource {
-	async fn import(&self, request: ImportRequest) -> Result<ImportResult> {
-		import_with_endpoints(request, &GitHubEndpoints::official()).await
+impl PublicSkillSource {
+	pub async fn import(
+		&self,
+		outside: &mut OutsideTx,
+		request: ImportRequest,
+	) -> Result<ImportResult> {
+		outside
+			.exclusive(async || import_with_endpoints(request, &GitHubEndpoints::official()).await)
+			.await
 	}
 }
 

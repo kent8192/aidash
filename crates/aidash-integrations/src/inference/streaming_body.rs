@@ -1,11 +1,9 @@
 //! Streaming HTTP inference request serializer with incremental base64,
 //! single-source `Content-Length`, pre-egress integrity checks, upload stall
-//! separation, and zero-RAM Closing Extraction tee-to-spool (ADR 0246).
+//! separation, and disk-backed request capture (ADR 0246).
 use crate::{Error, Result};
-use aidash_application::ports::{
-	RequestCaptureSink,
-	execution::media::{MediaOpener, OpenedMedia},
-};
+use aidash_application::ports::RequestCaptureSink;
+use aidash_domain::media::MediaHandle;
 use aidash_domain::provider::{
 	ContentPart,
 	wire::{WireBody, WireSegment},
@@ -21,6 +19,52 @@ use std::{
 	time::Duration,
 };
 use tokio::{io::AsyncReadExt, time::Instant};
+
+/// Opened verified media stream held alive for the duration of HTTP upload.
+pub struct OpenedMedia {
+	pub reader: aidash_application::ports::blob_store::BlobReader,
+	pub size_bytes: u64,
+	pub sha256: String,
+	/// Keeps any disk-backed spool file alive and its capacity reserved until dropped.
+	pub _guard: Option<Box<dyn Send + Sync>>,
+}
+
+/// Reopens [`MediaHandle`]s at HTTP dispatch and on retry after rechecking authority (ADR 0246).
+#[async_trait::async_trait]
+pub trait MediaOpener: Send + Sync {
+	/// Recheck current execution authority for `handle` on initial send, 401 retry,
+	/// history replay, and worker restart.
+	async fn recheck_authority(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		handle: &MediaHandle,
+	) -> Result<()>;
+
+	/// Open a stream for `handle`. When `handle.requires_pre_egress_spool()` is true,
+	/// implementations MUST copy to the disk-backed worker spool and verify exact
+	/// byte length and SHA-256 BEFORE returning (zero bytes sent upstream on corruption).
+	async fn open(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		handle: &MediaHandle,
+	) -> Result<OpenedMedia>;
+
+	/// Open every handle of one request before any byte is sent. An
+	/// implementation that spools reserves the request's whole spool need at
+	/// once before opening any file (#1957 H8), so a request never waits for
+	/// spool while holding part of it.
+	async fn open_batch(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		handles: &[&MediaHandle],
+	) -> Result<Vec<OpenedMedia>> {
+		let mut opened = Vec::with_capacity(handles.len());
+		for handle in handles {
+			opened.push(self.open(outside, handle).await?);
+		}
+		Ok(opened)
+	}
+}
 
 /// Fixed read chunk size (64 KiB). Intentionally NOT a multiple of 3 (65536 % 3 == 1)
 /// so incremental base64 carry logic is exercised uniformly across arbitrary chunks.
@@ -154,10 +198,9 @@ pub(crate) struct PreparedMedia {
 /// Recheck execution authority and open every referenced media slot before
 /// opening the outbound HTTP stream.
 ///
-/// Mutable Scratch Space, legacy DB-inline attachments, transcoded audio,
-/// remote attachments, and unverified BlobStore objects are copied to the
+/// Mutable Scratch Space, transcoded audio and unverified BlobStore objects are copied to the
 /// disk-backed worker spool and SHA-256-verified inside `opener.open(...)`
-/// before returning, guaranteeing 0 bytes leave the node on corruption.
+/// before returning, guaranteeing 0 bytes leave the worker on corruption.
 pub(crate) async fn prepare_media(
 	outside: &mut aidash_application::OutsideTx,
 	wire_body: &WireBody,
@@ -222,7 +265,7 @@ pub(crate) async fn prepare_media(
 	Ok(PreparedMedia { opened, inline })
 }
 
-/// Optional Closing Extraction capture guard ensuring `abort()` runs on early drop.
+/// Optional request capture guard ensuring `abort()` runs on early drop.
 struct CaptureGuard(Option<Box<dyn RequestCaptureSink>>);
 
 impl CaptureGuard {
@@ -230,7 +273,7 @@ impl CaptureGuard {
 		if let Some(sink) = self.0.as_mut()
 			&& let Err(error) = sink.write_chunk(bytes)
 		{
-			tracing::debug!(%error, "closing extraction spool capture aborted; falling back to journal");
+			tracing::debug!(%error, "request capture aborted");
 			if let Some(sink) = self.0.take() {
 				sink.abort();
 			}
@@ -241,7 +284,7 @@ impl CaptureGuard {
 		if let Some(sink) = self.0.take()
 			&& let Err(error) = sink.finish()
 		{
-			tracing::debug!(%error, "closing extraction spool capture finish failed; falling back to journal");
+			tracing::debug!(%error, "request capture finish failed");
 		}
 	}
 }
@@ -277,7 +320,7 @@ struct StreamState {
 }
 
 impl StreamState {
-	/// Finish the Closing Extraction capture and start the response-header
+	/// Finish the request capture and start the response-header
 	/// deadline as soon as the last validated frame is produced. Hyper's HTTP/1
 	/// writer stops polling once `Content-Length` bytes are written, so the
 	/// terminal `None` poll may never come.
@@ -550,7 +593,7 @@ pub(crate) fn apply_streaming_body(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use aidash_application::ports::execution::media::OpenedMedia;
+
 	use async_trait::async_trait;
 	use futures_util::StreamExt;
 	use http_body_util::BodyExt;
@@ -703,7 +746,7 @@ mod tests {
 			) -> aidash_application::Result<Vec<OpenedMedia>> {
 				let total = handles.iter().map(|handle| handle.size_bytes).sum();
 				let mut reservation: SpoolReservation =
-					self.0.reserve("tenant", total, "request_media").await?;
+					self.0.reserve("workspace", total, "request_media").await?;
 				let mut opened = Vec::new();
 				for handle in handles {
 					let file = reservation.file(handle.size_bytes, "blob_verify")?;
@@ -736,7 +779,9 @@ mod tests {
 							page_image: sha.clone(),
 							page: 1,
 							source_digest: sha,
-							origin: aidash_domain::media::PageImageOrigin::Reference {
+							source: aidash_domain::media::DocumentSource {
+scope: aidash_domain::capabilities::operations::FileScope::WorkspaceFiles,
+file_id: uuid::Uuid::from_u128(7), version: 1,
 								path: "doc.pdf".into(),
 							},
 						},
@@ -871,7 +916,11 @@ mod tests {
 						page_image: sha.clone(),
 						page: 1,
 						source_digest: sha.clone(),
-						origin: aidash_domain::media::PageImageOrigin::Reference {
+						source: aidash_domain::media::DocumentSource {
+							scope:
+								aidash_domain::capabilities::operations::FileScope::WorkspaceFiles,
+							file_id: uuid::Uuid::from_u128(7),
+							version: 1,
 							path: "doc.pdf".into(),
 						},
 					},
@@ -1044,9 +1093,9 @@ mod tests {
 
 		let config: aidash_domain::model::ModelConfig = serde_json::from_value(serde_json::json!({
 			"provider": "chatgpt",
-			"plan_connection": "openai",
-			"model_id": "gpt-test",
-			"endpoint": format!("http://{addr}"),
+			"plan_connection": "chatgpt",
+			"model_id": "gpt-6.3-astra",
+			"endpoint": "https://api.openai.com/v1",
 			"context_window": 128000,
 			"modalities": ["text", "image"],
 			"cost": {}
@@ -1063,7 +1112,10 @@ mod tests {
 			access: Arc::new(StaticPlanAccess {
 				endpoint: format!("http://{addr}"),
 			}),
-			context: Default::default(),
+			context: crate::inference::tests::run_context(
+				uuid::Uuid::new_v4().into(),
+				"gpt-6.3-astra",
+			),
 			cache_salt: None,
 			media_opener: Some(bad_opener.clone()),
 		};
@@ -1121,7 +1173,10 @@ mod tests {
 			access: Arc::new(StaticPlanAccess {
 				endpoint: format!("http://{addr}"),
 			}),
-			context: Default::default(),
+			context: crate::inference::tests::run_context(
+				uuid::Uuid::new_v4().into(),
+				"gpt-6.3-astra",
+			),
 			cache_salt: None,
 			media_opener: Some(good_opener.clone()),
 		};

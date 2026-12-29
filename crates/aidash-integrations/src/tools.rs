@@ -1,14 +1,13 @@
 //! HTTP and MCP transports for validated application tools.
 use crate::{broker, keyless::Clients};
-use aidash_application::execution::bounded_utf8_end;
 use aidash_application::upstream::Service;
 use aidash_application::{
 	Error, Result, ports::tools::ToolTransport, provider_access::KeylessAccess,
-	tenant_secrets::CallSecret, tools::required,
+	workspace_secrets::CallSecret,
 };
 use aidash_domain::agent_result::{CHANGE_MAY_HAVE_STARTED, outside_body};
 use aidash_domain::tool::outside::{Ended, OutsideRefusal};
-use aidash_domain::{keyless::Destination, tool::ToolConfig};
+use aidash_domain::{WorkspaceId, keyless::Destination, tool::ToolConfig};
 use async_trait::async_trait;
 use rmcp::{
 	RoleClient, ServiceExt,
@@ -22,6 +21,8 @@ use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 pub(crate) mod auth;
 pub(crate) mod mcp;
+mod operation;
+pub use operation::WorkspaceTools;
 
 /// A broker-owned failure is only expected when this call is brokered. An
 /// upstream response with the same header passthrough is the tool's own.
@@ -54,31 +55,9 @@ fn brokered_send_error(error: reqwest::Error) -> Error {
 	}
 }
 
-/// Total budget for a native `http_get`, covering DNS resolution and the request.
-const NATIVE_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 pub(crate) const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const TOOL_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-async fn resolve_within<I>(
-	deadline: tokio::time::Instant,
-	lookup: impl Future<Output = std::io::Result<I>>,
-) -> Result<Vec<std::net::SocketAddr>>
-where
-	I: Iterator<Item = std::net::SocketAddr>,
-{
-	tokio::time::timeout_at(deadline, lookup)
-		.await
-		.map_err(|_| {
-			Error::upstream(
-				Service::Web,
-				"resolve HTTP tool host",
-				"HTTP tool DNS resolution timed out",
-			)
-		})?
-		.map(Iterator::collect)
-		.map_err(|error| Error::Port(Box::new(error)))
-}
-
-/// The clients of Tenant tool endpoints. Neither follows redirects or uses a
+/// The clients of Workspace tool endpoints. Neither follows redirects or uses a
 /// system proxy: a proxy resolves names itself, which would bypass the
 /// address check of `public`.
 #[derive(Clone)]
@@ -103,6 +82,7 @@ impl ToolClients {
 			mcp_permitted: reqwest::Client::builder()
 				.connect_timeout(TOOL_CONNECT_TIMEOUT)
 				.redirect(reqwest::redirect::Policy::none())
+				.retry(reqwest::retry::never())
 				.user_agent(crate::USER_AGENT)
 				.no_proxy()
 				.build()
@@ -111,6 +91,7 @@ impl ToolClients {
 				.timeout(TOOL_TIMEOUT)
 				.connect_timeout(TOOL_CONNECT_TIMEOUT)
 				.redirect(reqwest::redirect::Policy::none())
+				.retry(reqwest::retry::never())
 				.user_agent(crate::USER_AGENT)
 				.no_proxy()
 				.build()
@@ -133,11 +114,11 @@ impl ToolClients {
 			Destination::PublicOnly => &self.mcp_public,
 			Destination::Forbidden => {
 				return Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::PolicyDenied,
+					aidash_domain::ForbiddenReason::NotGranted,
 				));
 			}
 		};
-		// A brokered connection or Tenant Secret is routed to the broker, which is Deployment
+		// A brokered connection or Workspace Secret is routed to the broker, which is Deployment
 		// configuration and may be an in-cluster private address.
 		Ok(
 			if matches!(
@@ -163,7 +144,7 @@ impl ToolClients {
 			Destination::Forbidden => {
 				tracing::warn!("tool endpoint refused: its host is a non-public address");
 				Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::PolicyDenied,
+					aidash_domain::ForbiddenReason::NotGranted,
 				))
 			}
 		}
@@ -178,24 +159,26 @@ fn tool_destination(origins: &KeylessAccess, endpoint: &str) -> Result<Destinati
 			reqwest::Url::parse(endpoint).map_err(|_| refused(OutsideRefusal::EndpointInvalid))?;
 		if url.scheme() != "https" {
 			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
+				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
 	}
 	Ok(destination)
 }
 
-/// A Tenant chooses a tool's endpoint, so the Keyless endpoint rule decides
+/// A Workspace chooses a tool's endpoint, so the Keyless endpoint rule decides
 /// where each call may connect (ADR 0036).
 #[derive(Clone)]
 pub struct HttpTools {
+	workspace_id: WorkspaceId,
 	origins: KeylessAccess,
 	clients: ToolClients,
 	preinstalled: bool,
 }
 impl HttpTools {
-	pub fn new(origins: KeylessAccess, clients: ToolClients) -> Self {
+	pub fn new(workspace_id: WorkspaceId, origins: KeylessAccess, clients: ToolClients) -> Self {
 		Self {
+			workspace_id,
 			origins,
 			clients,
 			preinstalled: false,
@@ -222,56 +205,24 @@ impl ToolTransport for HttpTools {
 		key: &str,
 		secret: Option<&CallSecret>,
 	) -> Result<Value> {
+		// The unjournaled transport is exclusively for known reads. Every
+		// other call must consume a DispatchPermit through WorkspaceTools.
+		if !configuration.replay().is_read_only() {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
+		}
+		let endpoint = match configuration {
+			ToolConfig::Http { endpoint, .. } | ToolConfig::Mcp { endpoint, .. } => endpoint,
+			ToolConfig::Script(_) => return Err(refused(OutsideRefusal::TransportUnconfigured)),
+		};
+		if auth::validate_workspace(secret, self.workspace_id).is_err()
+			|| auth::validate(secret, endpoint).is_err()
+		{
+			return Ok(tool_policy_refusal());
+		}
 		match configuration {
-			ToolConfig::Native {
-				operation,
-				allowed_hosts,
-			} if operation == "http_get" => {
-				let url = aidash_application::tools::validate_native_http_url(
-					required(&input, "url")?,
-					allowed_hosts,
-				)?;
-				let host = url
-					.host_str()
-					.ok_or(Error::Invalid("the tool URL has no host".into()))?;
-				// One deadline bounds resolution and the pinned request together.
-				let deadline = tokio::time::Instant::now() + NATIVE_HTTP_TIMEOUT;
-				let addresses =
-					resolve_within(deadline, tokio::net::lookup_host((host, 443))).await?;
-				if addresses.is_empty()
-					|| addresses.len() > 32
-					|| addresses.iter().any(|address| {
-						!aidash_domain::capabilities::outbound::public_ip(address.ip())
-					}) {
-					return Err(Error::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::PolicyDenied,
-					));
-				}
-				let client = reqwest::Client::builder()
-					.no_proxy()
-					.redirect(reqwest::redirect::Policy::none())
-					.user_agent(crate::USER_AGENT)
-					.timeout(deadline.saturating_duration_since(tokio::time::Instant::now()))
-					.resolve_to_addrs(host, &addresses)
-					.build()
-					.map_err(crate::http_error)?;
-				outside
-					.exclusive(async || {
-						let response = client
-							.get(url.clone())
-							.send()
-							.await
-							.map_err(crate::http_error)?;
-						web_fetch_response(response, &url).await
-					})
-					.await
-			}
-			ToolConfig::Http {
-				endpoint,
-				replay,
-				oauth_connection,
-				..
-			} => {
+			ToolConfig::Http { endpoint, .. } => {
 				// Keep the destination authority check even when the request goes
 				// to the broker: the endpoint must still be one this call may use.
 				let endpoint_client = match self.client(endpoint) {
@@ -281,42 +232,21 @@ impl ToolTransport for HttpTools {
 					}
 					Err(error) => return Err(error),
 				};
-				if let Some(resource) = oauth_connection {
-					aidash_domain::oauth_connections::validate_destination(resource, endpoint)?;
-					match secret {
-						Some(
-							CallSecret::Connection { record, .. }
-							| CallSecret::BrokeredConnection { record, .. },
-						) if record.resource
-							== aidash_domain::oauth_connections::canonical_resource(resource)? => {}
-						_ => return Err(unusable(resource)),
-					}
-				}
-				let failed = |error| match oauth_connection {
-					Some(resource) => unusable(resource),
-					None => auth::source_error(error, endpoint),
-				};
+				let failed = |error| auth::source_error(error, endpoint);
 				let request = if let Some(
 					CallSecret::Brokered { source, rest, .. }
 					| CallSecret::BrokeredConnection { source, rest, .. },
 				) = secret
 				{
-					// The broker is Deployment configuration, not the Tenant's
+					// The broker is Deployment configuration, not the Workspace's
 					// choice, so it may be an in-cluster private address.
 					// A broker-owned `connection_required` (the grant ended at refresh) is
 					// typed here, never inferred from a body.
 					let route = source.route().await.map_err(failed)?;
-					let rest = if oauth_connection.is_some() {
-						aidash_application::tenant_secrets::forward_rest(endpoint)?
-					} else {
-						rest.clone()
-					};
-					let mut url = broker::forward_url(&route.base, &rest)?;
-					if oauth_connection.is_some() {
-						let endpoint = reqwest::Url::parse(endpoint)
-							.map_err(|_| refused(OutsideRefusal::EndpointInvalid))?;
-						url.set_query(endpoint.query());
+					if route.workspace_id != self.workspace_id {
+						return Ok(tool_policy_refusal());
 					}
+					let url = broker::forward_url(&route.base, rest)?;
 					self.clients
 						.permitted
 						.post(url)
@@ -328,10 +258,18 @@ impl ToolTransport for HttpTools {
 						.post(endpoint)
 						.header("idempotency-key", key)
 						.json(&input);
-					if let Some(CallSecret::Value { value, .. }) = secret {
-						// A self-hosted Tenant Secret goes as the bearer
-						// credential, exactly as before broker deployments.
-						request.bearer_auth(value.expose_secret())
+					if let Some(CallSecret::Value { value, attach, .. }) = secret {
+						match attach {
+							aidash_capability::workspace_secret::Attach::Bearer => {
+								request.bearer_auth(value.expose_secret())
+							}
+							aidash_capability::workspace_secret::Attach::Header { name }
+								if aidash_domain::workspace_secrets::header_valid(name) =>
+							{
+								request.header(name, value.expose_secret())
+							}
+							_ => return Err(refused(OutsideRefusal::HeaderInvalid)),
+						}
 					} else if let Some(CallSecret::Connection { source, .. }) = secret {
 						request.bearer_auth(source.bearer().await.map_err(failed)?.expose_secret())
 					} else {
@@ -374,20 +312,13 @@ impl ToolTransport for HttpTools {
 							};
 						}
 						let status = response.status();
-						let unsafe_failure = status.is_server_error()
-							&& !matches!(replay.as_str(), "read_only" | "idempotent");
-						if matches!(status.as_u16(), 408 | 429)
-							|| (status.is_server_error() && !unsafe_failure)
-						{
-							let retry_after = tool_retry_after(response.headers());
+						if status.as_u16() == 429 {
 							return Err(Error::ToolNotDelivered {
 								message: format!("HTTP tool returned {status}"),
-								retry_after,
+								retry_after: tool_retry_after(response.headers()),
 							});
 						}
-						if (status.is_client_error() && !matches!(status.as_u16(), 408 | 429))
-							|| unsafe_failure
-						{
+						if status.is_client_error() || status.is_server_error() {
 							let mut body = Vec::new();
 							while body.len() < 4096 {
 								let Ok(Some(chunk)) = response.chunk().await else {
@@ -399,7 +330,7 @@ impl ToolTransport for HttpTools {
 							return Ok(status_receipt(
 								status.as_u16(),
 								bounded_tool_body(&body),
-								unsafe_failure,
+								status.as_u16() == 408 || status.is_server_error(),
 							));
 						}
 						if !response.status().is_success() {
@@ -419,25 +350,15 @@ impl ToolTransport for HttpTools {
 					.await
 			}
 			ToolConfig::Mcp {
-				endpoint,
 				tool_name,
 				idempotency_argument,
-				replay,
+				schema_digest,
 				..
 			} => {
 				let client = match self.client(endpoint) {
-					Ok(client) => client,
-					Err(error) => {
-						return tool_service_failure(
-							error,
-							matches!(replay.as_str(), "read_only" | "idempotent"),
-						);
-					}
-				};
-				let client = if is_brokered(secret) {
-					&self.clients.permitted
-				} else {
-					client
+					Ok(client) if !is_brokered(secret) => client,
+					Ok(_) => &self.clients.permitted,
+					Err(error) => return tool_service_failure(error, true),
 				};
 				let mut args = input
 					.as_object()
@@ -446,68 +367,42 @@ impl ToolTransport for HttpTools {
 				if let Some(argument) = idempotency_argument {
 					args.insert(argument.clone(), json!(key));
 				}
-				let mut result = outside
-					.exclusive(async || {
-						mcp_call(McpCall {
-							client,
-							endpoint,
-							tool: tool_name,
-							arguments: args.clone(),
-							secret,
-							replay_safe: matches!(replay.as_str(), "read_only" | "idempotent"),
-							preinstalled: self.preinstalled,
-							verify_read_only: self.preinstalled && replay == "read_only",
-						})
-						.await
-					})
-					.await;
+				let call = McpCall {
+					client,
+					endpoint,
+					tool: tool_name,
+					arguments: args,
+					secret,
+					preinstalled: self.preinstalled,
+					schema_digest,
+				};
+				let first = call.clone();
+				let mut result = outside.exclusive(async move || mcp_call(first).await).await;
 				if let Err(error) = &result
 					&& auth::retry(error, secret).await
 				{
-					result = outside
-						.exclusive(async || {
-							mcp_call(McpCall {
-								client,
-								endpoint,
-								tool: tool_name,
-								arguments: args,
-								secret,
-								replay_safe: matches!(replay.as_str(), "read_only" | "idempotent"),
-								preinstalled: self.preinstalled,
-								verify_read_only: self.preinstalled && replay == "read_only",
-							})
-							.await
-						})
-						.await;
+					result = outside.exclusive(async move || mcp_call(call).await).await;
 				}
-				match result {
-					Err(error) => {
-						let error = auth::finish(error, secret);
-						match auth::error_value(&error) {
-							Some(value) => Ok(value),
-							None => tool_service_failure(
-								error,
-								matches!(replay.as_str(), "read_only" | "idempotent"),
-							),
-						}
-					}
-					value => value,
-				}
+				result.or_else(|error| {
+					let error = auth::finish(error, secret);
+					auth::error_value(&error).map_or_else(|| tool_service_failure(error, true), Ok)
+				})
 			}
-			_ => Err(refused(OutsideRefusal::TransportUnconfigured)),
+			ToolConfig::Script(_) => Err(refused(OutsideRefusal::TransportUnconfigured)),
 		}
 	}
 }
+
 /// One outbound MCP call, packed so the signature stays readable.
+#[derive(Clone)]
 struct McpCall<'a> {
 	client: &'a reqwest::Client,
 	endpoint: &'a str,
 	tool: &'a str,
 	arguments: serde_json::Map<String, Value>,
 	secret: Option<&'a CallSecret>,
-	replay_safe: bool,
+	schema_digest: &'a str,
 	preinstalled: bool,
-	verify_read_only: bool,
 }
 
 async fn mcp_call(call: McpCall<'_>) -> Result<Value> {
@@ -517,31 +412,30 @@ async fn mcp_call(call: McpCall<'_>) -> Result<Value> {
 		tool,
 		arguments,
 		secret,
-		replay_safe,
+		schema_digest,
 		preinstalled,
-		verify_read_only,
 	} = call;
-	auth::validate(secret, endpoint)?;
 	let service = match mcp_session(client, endpoint, secret, preinstalled).await {
 		Ok(service) => service,
-		Err(error) => return tool_setup_failure(error, replay_safe),
+		Err(error) => return tool_setup_failure(error, true),
 	};
-	if verify_read_only {
-		let hint = tokio::time::timeout(
-			aidash_application::mcp_listing::MCP_LIST_TIMEOUT,
-			listed_hint(&service, tool),
-		)
-		.await
-		.unwrap_or_else(|_| {
-			Err(aidash_application::ports::tools::ListFailure::ListingTimeout.into())
-		});
-		if !matches!(hint, Ok(Some(true))) {
-			let _ = service.cancel().await;
-			return match hint {
-				Ok(_) => Err(refused(OutsideRefusal::NoLongerReadOnly)),
-				Err(error) => tool_setup_failure(error, replay_safe),
-			};
+	let verified = match listed_tool(&service, tool).await {
+		Ok((digest, hint)) => {
+			if digest != schema_digest {
+				Err(refused(OutsideRefusal::CapabilityChanged {
+					tool: tool.into(),
+				}))
+			} else if preinstalled && hint != Some(true) {
+				Err(refused(OutsideRefusal::NoLongerReadOnly))
+			} else {
+				Ok(())
+			}
 		}
+		Err(error) => Err(error),
+	};
+	if let Err(error) = verified {
+		let _ = service.cancel().await;
+		return tool_setup_failure(error, true);
 	}
 	let result = service
 		.call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments))
@@ -550,7 +444,7 @@ async fn mcp_call(call: McpCall<'_>) -> Result<Value> {
 	match result {
 		Ok(value) => mcp::result_value(value),
 		Err(rmcp::service::ServiceError::McpError(error)) => {
-			mcp_protocol_result(error.code.0, &error.message, replay_safe)
+			mcp_protocol_result(error.code.0, &error.message, true)
 		}
 		Err(error) => Err(mcp::call_error(&error)),
 	}
@@ -559,13 +453,6 @@ async fn mcp_call(call: McpCall<'_>) -> Result<Value> {
 /// The error of a call refused before anything was sent.
 fn refused(refusal: OutsideRefusal) -> Error {
 	refusal.error().into()
-}
-
-/// The call of a tool bound to an OAuth Connection that cannot be used.
-fn unusable(resource: &str) -> Error {
-	refused(OutsideRefusal::OauthConnectionUnusable {
-		resource: resource.to_owned(),
-	})
 }
 
 /// The receipt of an HTTP error status the tool's service answered with.
@@ -618,7 +505,7 @@ pub(crate) fn mcp_protocol_result(code: i32, message: &str, replay_safe: bool) -
 
 fn bounded_tool_body(bytes: &[u8]) -> String {
 	let decoded = String::from_utf8_lossy(bytes);
-	decoded[..bounded_utf8_end(&decoded, 0, 4096)].to_owned()
+	decoded[..decoded.floor_char_boundary(4096)].to_owned()
 }
 
 pub(crate) fn tool_retry_after(
@@ -642,7 +529,7 @@ pub(crate) fn tool_retry_after(
 	)
 }
 
-pub(crate) fn tool_service_failure(error: Error, replay_safe: bool) -> Result<Value> {
+pub(crate) fn tool_service_failure(error: Error, _replay_safe: bool) -> Result<Value> {
 	match error {
 		Error::ToolServiceStatus {
 			status,
@@ -651,13 +538,13 @@ pub(crate) fn tool_service_failure(error: Error, replay_safe: bool) -> Result<Va
 		} => {
 			if (200..300).contains(&status) {
 				Ok(json!({"message":"The call succeeded but its result could not be read."}))
-			} else if matches!(status, 408 | 429) || (status >= 500 && replay_safe) {
+			} else if status == 429 {
 				Err(Error::ToolNotDelivered {
 					message: format!("MCP tool returned HTTP {status}"),
 					retry_after,
 				})
 			} else {
-				Ok(status_receipt(status, body, status >= 500))
+				Ok(status_receipt(status, body, status == 408 || status >= 500))
 			}
 		}
 		Error::ForbiddenBecause(_) => Ok(tool_policy_refusal()),
@@ -669,6 +556,14 @@ pub(crate) fn tool_service_failure(error: Error, replay_safe: bool) -> Result<Va
 /// setup answer cannot make the tool's effect uncertain.
 pub(crate) fn tool_setup_failure(error: Error, replay_safe: bool) -> Result<Value> {
 	match error {
+		Error::ToolServiceStatus {
+			status,
+			retry_after,
+			..
+		} => Err(Error::ToolNotDelivered {
+			message: format!("MCP setup returned HTTP {status}"),
+			retry_after,
+		}),
 		Error::Port(source)
 			if source.downcast_ref::<aidash_application::ports::tools::ListFailure>()
 				== Some(&aidash_application::ports::tools::ListFailure::ListingTimeout) =>
@@ -1002,7 +897,7 @@ pub(crate) fn decode_mcp_http_status(message: &str) -> Option<Error> {
 }
 /// An initialized session with the MCP server at `endpoint`, over the bounded
 /// transport. Invocation and the registration form's hint share it, so both
-/// share the same bounded transport. Only invocation may attach a Tenant Secret.
+/// share the same bounded transport. Only invocation may attach a Workspace Secret.
 async fn mcp_session(
 	client: &reqwest::Client,
 	endpoint: &str,
@@ -1012,7 +907,7 @@ async fn mcp_session(
 	let mut config = StreamableHttpClientTransportConfig::with_uri(endpoint.to_owned());
 	let client = match secret {
 		// A brokered session sends every request to the broker and carries a
-		// fresh Tenant Secret Capability Token instead of a bearer value.
+		// fresh Workspace Secret Capability Token instead of a bearer value.
 		Some(
 			CallSecret::Brokered { source, rest, .. }
 			| CallSecret::BrokeredConnection { source, rest, .. },
@@ -1023,8 +918,20 @@ async fn mcp_session(
 				.map_err(|error| auth::source_error(error, endpoint))?;
 			mcp::BoundedClient::brokered(client.clone(), source.clone(), rest.clone(), route)
 		}
-		Some(CallSecret::Value { value, .. }) => {
-			config = config.auth_header(value.expose_secret());
+		Some(CallSecret::Value { value, attach, .. }) => {
+			use aidash_capability::workspace_secret::Attach;
+			config = match attach {
+				Attach::Bearer => config.auth_header(value.expose_secret()),
+				Attach::Header { name } if aidash_domain::workspace_secrets::header_valid(name) => {
+					let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+						.map_err(|_| refused(OutsideRefusal::HeaderInvalid))?;
+					let mut value = reqwest::header::HeaderValue::from_str(value.expose_secret())
+						.map_err(|_| refused(OutsideRefusal::HeaderInvalid))?;
+					value.set_sensitive(true);
+					config.custom_headers([(name, value)].into())
+				}
+				_ => return Err(refused(OutsideRefusal::HeaderInvalid)),
+			};
 			mcp::BoundedClient::direct(client.clone())
 		}
 		Some(CallSecret::Connection { source, .. }) => {
@@ -1043,7 +950,7 @@ async fn mcp_session(
 /// prefills the registration form. It never makes an operation read-only
 /// (ADR 0078), so nothing at run time reads it.
 ///
-/// The Tenant chooses `endpoint` before any approval, so it is reached like a
+/// The Workspace chooses `endpoint` before any approval, so it is reached like a
 /// Keyless endpoint (ADR 0036): public addresses only, or an origin the
 /// Deployment permits, without redirects. A refused address is `Forbidden`.
 pub async fn mcp_read_only_hint(
@@ -1066,7 +973,7 @@ pub async fn mcp_read_only_hint(
 					}
 					other => other,
 				})?;
-		let hint = listed_hint(&service, tool_name).await;
+		let hint = listed_tool(&service, tool_name).await.map(|(_, hint)| hint);
 		let _ = service.cancel().await;
 		hint
 	})
@@ -1074,10 +981,10 @@ pub async fn mcp_read_only_hint(
 	.map_err(|_| Error::from(aidash_application::ports::tools::ListFailure::ListingTimeout))?
 }
 
-async fn listed_hint(
+async fn listed_tool(
 	service: &RunningService<RoleClient, ()>,
 	tool_name: &str,
-) -> Result<Option<bool>> {
+) -> Result<(String, Option<bool>)> {
 	let tools = aidash_application::mcp_listing::list(|cursor| async move {
 		let page = service
 			.list_tools(Some(PaginatedRequestParams::default().with_cursor(cursor)))
@@ -1095,45 +1002,18 @@ async fn listed_hint(
 			next_cursor: page.next_cursor,
 		})
 	}).await?;
-	let tool = tools
-		.into_iter()
-		.find(|tool| tool.name == tool_name)
+	let mut matches = tools.into_iter().filter(|tool| tool.name == tool_name);
+	let tool = matches
+		.next()
 		.ok_or_else(|| Error::Invalid("the MCP server lists no tool with that name".into()))?;
-	Ok(tool
-		.annotations
-		.and_then(|annotations| annotations.read_only_hint))
-}
-
-async fn web_fetch_response(mut response: reqwest::Response, url: &reqwest::Url) -> Result<Value> {
-	let status = response.status();
-	if matches!(
-		status,
-		reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND
-	) {
-		// These terminal source rejections are evidence the agent can work around.
-		// Other errors, including transient 408/429 responses, retain worker retries.
-		let url = &url.as_str()[..bounded_utf8_end(url.as_str(), 0, 2048)];
-		let status = status.as_u16();
-		return Ok(OutsideRefusal::ServiceStatus {
-			status,
-			body: None,
-			change_may_have_started: false,
-		}
-		.mark(
-			Ended::Failed,
-			json!({"ok":false,"error":{"kind":"http_status","url":url,"status":status}}),
-		));
+	if matches.next().is_some() {
+		return Err(Error::Invalid("ambiguous MCP tool name".into()));
 	}
-	response.error_for_status_ref().map_err(crate::http_error)?;
-	let mut bytes = Vec::new();
-	while let Some(chunk) = response.chunk().await.map_err(crate::http_error)? {
-		if bytes.len() + chunk.len() > 256_000 {
-			// The request was sent and answered; only its content is not read.
-			return Ok(OutsideRefusal::ResponseTooLarge.receipt(Ended::Failed));
-		}
-		bytes.extend_from_slice(&chunk);
-	}
-	Ok(json!({"text":String::from_utf8_lossy(&bytes)}))
+	Ok((
+		aidash_domain::agent_plugin::schema_digest(&serde_json::to_value(tool.input_schema)?),
+		tool.annotations
+			.and_then(|annotations| annotations.read_only_hint),
+	))
 }
 
 #[cfg(test)]

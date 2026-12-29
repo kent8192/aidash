@@ -2,7 +2,7 @@
 //! once, when the version is registered (#1657 d5). Nothing is installed or
 //! executed here: the pin decides which bytes are accepted.
 use crate::{Error, Result, keyless, response};
-use aidash_application::ports::registry::{ScriptPackage, ScriptPackages};
+use aidash_application::script_tools::{ScriptPackage, ScriptPackages};
 use aidash_application::upstream::Service;
 use aidash_domain::tool::script::ScriptDependency;
 use async_trait::async_trait;

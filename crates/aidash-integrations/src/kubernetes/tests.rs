@@ -33,7 +33,7 @@ fn settings(endpoint: String, token_file: String) -> Settings {
 	Settings {
 		endpoint,
 		token_file,
-		namespace: "tenant-a".into(),
+		namespace: "aidash-test".into(),
 		release: "release-a".into(),
 		ca_file: String::new(),
 	}
@@ -62,7 +62,7 @@ async fn pagination_preserves_opaque_continuations_and_rejects_partial_observati
 	}
 	let (endpoint, _server) = serve(
 		Router::new()
-			.route("/api/v1/namespaces/tenant-a/pods", get(handler))
+			.route("/api/v1/namespaces/aidash-test/pods", get(handler))
 			.with_state(calls.clone()),
 	)
 	.await;
@@ -94,15 +94,15 @@ async fn projected_tokens_are_resolved_again_after_rotation() {
 	}
 	let router = Router::new()
 		.route(
-			"/apis/apps/v1/namespaces/tenant-a/deployments",
+			"/apis/apps/v1/namespaces/aidash-test/deployments",
 			get(handler),
 		)
 		.route(
-			"/apis/apps/v1/namespaces/tenant-a/statefulsets",
+			"/apis/apps/v1/namespaces/aidash-test/statefulsets",
 			get(handler),
 		)
-		.route("/api/v1/namespaces/tenant-a/pods", get(handler))
-		.route("/api/v1/namespaces/tenant-a/events", get(handler))
+		.route("/api/v1/namespaces/aidash-test/pods", get(handler))
+		.route("/api/v1/namespaces/aidash-test/events", get(handler))
 		.with_state(headers_seen.clone());
 	let (endpoint, _server) = serve(router).await;
 	let directory = tempfile::tempdir().unwrap();
@@ -136,27 +136,27 @@ async fn projected_tokens_are_resolved_again_after_rotation() {
 #[tokio::test]
 async fn stateful_sets_are_observed_beside_deployments() {
 	// Arrange: production runs its disk-holding workloads as StatefulSets (ADR 0067).
-	let workload = |name: &str| json!({"items":[{"metadata":{"name":name,"uid":name,"namespace":"tenant-a","labels":{"app.kubernetes.io/name":"aidash","app.kubernetes.io/instance":"release-a","app.kubernetes.io/component":name}},"spec":{"replicas":1},"status":{"readyReplicas":1}}],"metadata":{}});
+	let workload = |name: &str| json!({"items":[{"metadata":{"name":name,"uid":name,"namespace":"aidash-test","labels":{"app.kubernetes.io/name":"aidash","app.kubernetes.io/instance":"release-a","app.kubernetes.io/component":name}},"spec":{"replicas":1},"status":{"readyReplicas":1}}],"metadata":{}});
 	let (deployment, stateful_set) = (workload("edge"), workload("server"));
 	let empty = json!({"items":[],"metadata":{}});
 	let router = Router::new()
 		.route(
-			"/apis/apps/v1/namespaces/tenant-a/deployments",
+			"/apis/apps/v1/namespaces/aidash-test/deployments",
 			get(move || async move { Json(deployment) }),
 		)
 		.route(
-			"/apis/apps/v1/namespaces/tenant-a/statefulsets",
+			"/apis/apps/v1/namespaces/aidash-test/statefulsets",
 			get(move || async move { Json(stateful_set) }),
 		)
 		.route(
-			"/api/v1/namespaces/tenant-a/pods",
+			"/api/v1/namespaces/aidash-test/pods",
 			get({
 				let empty = empty.clone();
 				move || async move { Json(empty) }
 			}),
 		)
 		.route(
-			"/api/v1/namespaces/tenant-a/events",
+			"/api/v1/namespaces/aidash-test/events",
 			get(move || async move { Json(empty) }),
 		);
 	let (endpoint, _server) = serve(router).await;
@@ -183,10 +183,10 @@ async fn the_four_lists_share_one_observation_limit() {
 	}
 	let mut router = Router::new();
 	for path in [
-		"/apis/apps/v1/namespaces/tenant-a/deployments",
-		"/apis/apps/v1/namespaces/tenant-a/statefulsets",
-		"/api/v1/namespaces/tenant-a/pods",
-		"/api/v1/namespaces/tenant-a/events",
+		"/apis/apps/v1/namespaces/aidash-test/deployments",
+		"/apis/apps/v1/namespaces/aidash-test/statefulsets",
+		"/api/v1/namespaces/aidash-test/pods",
+		"/api/v1/namespaces/aidash-test/events",
 	] {
 		router = router.route(path, get(handler));
 	}
@@ -199,18 +199,18 @@ async fn the_four_lists_share_one_observation_limit() {
 #[rstest]
 fn protocol_decoding_preserves_replica_conditions_and_restart_details() {
 	// Arrange
-	let metadata = |name: &str, release: &str| json!({"name":name,"uid":name,"namespace":"tenant-a","generation":2,"labels":{"app.kubernetes.io/name":"aidash","app.kubernetes.io/instance":release,"app.kubernetes.io/component":"worker"}});
+	let metadata = |name: &str, release: &str| json!({"name":name,"uid":name,"namespace":"aidash-test","generation":2,"labels":{"app.kubernetes.io/name":"aidash","app.kubernetes.io/instance":release,"app.kubernetes.io/component":"worker"}});
 	let own = json!({"metadata":metadata("own","release-a"),"spec":{"replicas":3},"status":{"readyReplicas":1,"observedGeneration":1}});
 	let other = json!({"metadata":metadata("other","release-b")});
 	let pod = json!({"metadata":metadata("pod","release-a"),"status":{"phase":"Pending","containerStatuses":[{"name":"aidash","restartCount":2,"state":{"waiting":{"reason":"CrashLoopBackOff","message":"restart pending"}}}]}});
 	let events = vec![
-		json!({"metadata":{"namespace":"tenant-a"},"involvedObject":{"uid":"pod","name":"pod"},"reason":"BackOff"}),
-		json!({"metadata":{"namespace":"tenant-a"},"involvedObject":{"uid":"other"},"message":"must not leak"}),
+		json!({"metadata":{"namespace":"aidash-test"},"involvedObject":{"uid":"pod","name":"pod"},"reason":"BackOff"}),
+		json!({"metadata":{"namespace":"aidash-test"},"involvedObject":{"uid":"other"},"message":"must not leak"}),
 	];
 	// Act
 	let observations = inventory(vec![own, other.clone()], vec![pod, other], events);
 	let status = aidash_domain::deployment::DeploymentStatus::snapshot(
-		"tenant-a",
+		"aidash-test",
 		"release-a",
 		observations,
 	);

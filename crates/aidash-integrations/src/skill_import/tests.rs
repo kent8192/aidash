@@ -504,11 +504,15 @@ fn rejects_github_instructions_that_registry_cannot_store() {
 async fn github_cli_receives_only_allowlisted_environment() {
 	use std::os::unix::fs::PermissionsExt;
 	if std::env::var_os("AIDASH157_GH_ENV_SENTINEL").is_some() {
+		let url = "https://api.github.com/repos/fixture/project";
+		assert!(super::github_token("https://api.github.com.example/").is_none());
+		assert!(super::github_token("http://127.0.0.1/").is_none());
 		let output = super::gh_api(
-			"https://api.github.com/repos/fixture/project",
+			url,
 			4096,
 			"application/json",
-			super::Refusal::Unauthorized,
+			super::Refusal::RateLimited,
+			&super::github_token(url).unwrap(),
 		)
 		.await
 		.unwrap()
@@ -516,14 +520,14 @@ async fn github_cli_receives_only_allowlisted_environment() {
 		let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
 		assert_eq!(
 			value,
-			serde_json::json!({"sentinel":"absent","master":"absent","fingerprint":"absent","host":"github.com","token":"fixture-token","proxy":"fixture-proxy"})
+			serde_json::json!({"sentinel":"absent","master":"absent","fingerprint":"absent","host":"github.com","token":"fixture-token","cli_token":"fixture-token","proxy":"fixture-proxy"})
 		);
 		return;
 	}
 	let dir = tempfile::tempdir().unwrap();
 	let gh = dir.path().join("gh");
 	std::fs::write(&gh, r#"#!/bin/sh
-printf '{"sentinel":"%s","master":"%s","fingerprint":"%s","host":"%s","token":"%s","proxy":"%s"}' "${AIDASH157_GH_ENV_SENTINEL-absent}" "${AIDASH_PROVIDER_STORE_MASTER_KEY-absent}" "${AIDASH_PROVIDER_FINGERPRINT_KEY-absent}" "$GH_HOST" "$GITHUB_TOKEN" "$https_proxy"
+printf '{"sentinel":"%s","master":"%s","fingerprint":"%s","host":"%s","token":"%s","cli_token":"%s","proxy":"%s"}' "${AIDASH157_GH_ENV_SENTINEL-absent}" "${AIDASH_PROVIDER_STORE_MASTER_KEY-absent}" "${AIDASH_PROVIDER_FINGERPRINT_KEY-absent}" "$GH_HOST" "$GITHUB_TOKEN" "$GH_TOKEN" "$https_proxy"
 "#).unwrap();
 	std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
 	let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -538,6 +542,7 @@ printf '{"sentinel":"%s","master":"%s","fingerprint":"%s","host":"%s","token":"%
 		.env("AIDASH_PROVIDER_FINGERPRINT_KEY", "fixture-fingerprint")
 		.env("GH_HOST", "override.invalid")
 		.env("GITHUB_TOKEN", "fixture-token")
+		.env("GH_TOKEN", "different-account")
 		.env("https_proxy", "fixture-proxy")
 		.status()
 		.unwrap();

@@ -11,6 +11,11 @@ workspace = true
 
 [dependencies]
 aidash-runner-protocol.workspace = true
+aidash-harness = { workspace = true, optional = true }
+aes-gcm = { version = "0.10", optional = true }
+cap-std = { version = "3.4.6", optional = true }
+hkdf = { version = "0.12", optional = true }
+zeroize = { version = "1", optional = true }
 x509-parser = "0.18"
 rcgen = { version = "0.14", optional = true }
 tokio-rustls = { version = "0.26", features = ["ring"], optional = true }
@@ -98,16 +103,6 @@ sha2 = "0.10"
 flate2 = "1"
 hmac = "0.12"
 
-# The Deployment Key file: PKCS#8 PEM, Ed25519 (ADR 0064).
-ed25519-dalek = { version = "2.2", features = [
-  "pkcs8",
-  "pem",
-  "zeroize",
-  "rand_core",
-] }
-pkcs8 = { version = "0.10", features = ["pem"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
-
 jsonwebtoken = { version = "11.1", default-features = false, features = [
   "aws_lc_rs",
 ] }
@@ -123,6 +118,11 @@ default = ["cloud-adapters"]
 # Standalone consumers select authentication/JWKS without worker, NATS or runtime adapters.
 cloud-adapters = [
   "dep:aidash-runtime",
+  "dep:aidash-harness",
+  "dep:aes-gcm",
+  "dep:cap-std",
+  "dep:hkdf",
+  "dep:zeroize",
   "dep:async-nats",
   "dep:tokio-rustls",
   "dep:hayro",
