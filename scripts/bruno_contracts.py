@@ -1031,9 +1031,16 @@ def render():
         if route["name"] == "thread-correct":
             uri = path.replace("{id}", MISSING)
             body = json.dumps({"reason": "The total in row 12 is wrong", "deliverable_ids": [MISSING]})
+            with_model = json.dumps({
+                "reason": "The total in row 12 is wrong",
+                "deliverable_ids": [MISSING],
+                "task_model": {"model": {"id": "model", "version": "1.0.0"}},
+            })
             add(endpoint, "Anonymous correction is rejected", 401, path=uri, body=body)
-            add(endpoint, "An unavailable Thread takes no correction", 404,
+            add(endpoint, "A correction without a Conductor model is rejected", 422,
                 path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "An unavailable Thread takes no correction", 403,
+                path=uri, headers=SUBJECT, body=with_model)
             add(endpoint, "A correction names what it corrects", 400,
                 path=uri, headers=SUBJECT, body='{"reason": "The total in row 12 is wrong"}')
             continue
@@ -1041,7 +1048,7 @@ def render():
             uri = path.replace("{id}", MISSING).replace("{call}", MISSING)
             body = json.dumps({"settlement_id": MISSING, "note": "Checked by hand"})
             add(endpoint, "Anonymous call check is rejected", 401, path=uri, body=body)
-            add(endpoint, "An unavailable Task has no calls to check", 404,
+            add(endpoint, "An unavailable Task has no calls to check", 403,
                 path=uri, headers=SUBJECT, body=body)
             add(endpoint, "Typed call IDs reject invalid UUIDs", 400,
                 path=path.replace("{id}", MISSING).replace("{call}", "not-a-uuid"),
@@ -1063,7 +1070,7 @@ def render():
             body = json.dumps({"expected_revision": 0, "document": {}, "changes": [],
                                "summary": "Add review", "reason": "Check the result"})
             add(endpoint, "Anonymous Topology Request is rejected", 401, path=uri, body=body)
-            add(endpoint, "A direct Thread has no Conductor to receive an edit", 403,
+            add(endpoint, "A direct Thread has no Conductor to receive an edit", 409,
                 path=uri, headers=SUBJECT, body=body)
             add(endpoint, "A Topology Request requires a base revision and reason", 422,
                 path=uri, headers=SUBJECT, body="{}")

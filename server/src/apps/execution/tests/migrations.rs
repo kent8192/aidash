@@ -127,6 +127,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0203_decision_counts_state"),
 	("identity", "0204_relay_runs"),
 	("identity", "0205_declared_model_state"),
+	("identity", "0206_node_name_row_lock"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),

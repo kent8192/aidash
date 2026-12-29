@@ -255,6 +255,7 @@ test.describe("Agent form", () => {
       importer.getByRole("button", { name: "Add to Agent" }),
     ).toHaveCount(0);
 
+    await dialog.getByLabel("Additional instructions").fill("Review changes.");
     const body = await register(page);
     expect(body.config.agent_plugins).toEqual([reference]);
   });
@@ -285,7 +286,7 @@ test.describe("Agent form", () => {
       .click();
     await expect(
       page.getByText(
-        "Select at least one Skill or enter additional instructions.",
+        "Select at least one eager Skill or enter additional instructions.",
       ),
     ).toBeVisible();
     await dialog.getByLabel("Additional instructions").fill("Answer briefly.");
@@ -316,7 +317,7 @@ test.describe("Agent form", () => {
       .click();
     await expect(
       page.getByText(
-        "Select at least one Skill or enter additional instructions.",
+        "Select at least one eager Skill or enter additional instructions.",
       ),
     ).toBeVisible();
   });

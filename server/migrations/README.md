@@ -2004,3 +2004,9 @@ columns.
 
 `execution/0346` records the foreign key `card_effects_threads_fkey` of 0316 in
 the ORM state. It is state-only and changes nothing in PostgreSQL.
+
+`identity/0206_node_name_row_lock` (after `identity/0205_declared_model_state`)
+adds `public.aidash_lock_node_name(text, text)` so `aidash_worker` can acquire
+the `FOR KEY SHARE` lock on `node_names` during Node purge without table-level
+`UPDATE` privileges on Directory-owned `node_names`. Reversal drops only the
+function.

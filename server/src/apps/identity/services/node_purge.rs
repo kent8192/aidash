@@ -328,47 +328,40 @@ async fn lock_audit_owner(tx: &mut dyn TransactionExecutor, deletion: &NodeDelet
 	nodes::lock_tenant(tx, &deletion.tenant).await?;
 	// KeyShare protects lifecycle identity without taking the deletion-row
 	// Update lock before audit rows. Acquire NodeNames (170) before TenantDeletions (220).
-	for (resource, table, predicate) in [
-		(
-			crate::database::lock_order::LockResource::NodeNames,
-			"node_names",
-			Expr::col("tenant")
-				.eq(Expr::value(&deletion.tenant))
-				.and(Expr::col("name").eq(Expr::value(&deletion.node))),
-		),
-		(
-			crate::database::lock_order::LockResource::TenantDeletions,
-			"tenant_deletions",
-			Expr::col("tenant")
-				.eq(Expr::value(&deletion.tenant))
-				.and(Expr::col("restored_at").is_null())
-				.and(Expr::col("purged_at").is_not_null()),
-		),
-	] {
-		if crate::database::lock_order::query_optional(
-			tx,
-			resource,
-			vec![crate::database::lock_order::LockKey::Text(
-				if table == "node_names" {
-					deletion.node.clone()
-				} else {
-					deletion.tenant.clone()
-				},
-			)],
-			crate::database::lock_order::LockMode::KeyShare,
-			None,
-			Query::select()
-				.expr(Expr::value(1_i32))
-				.from(Alias::new(table))
-				.and_where(predicate)
-				.to_owned(),
-			None,
-		)
-		.await?
-		.is_none()
-		{
-			return Err(error);
-		}
+	if !crate::apps::identity::repositories::node_recovery::hold_name(
+		tx,
+		&deletion.tenant,
+		&deletion.node,
+	)
+	.await?
+	{
+		return Err(error);
+	}
+	// orm-query-exception: KeyShare lock on the purged Tenant tombstone before audit expiry.
+	if crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::TenantDeletions,
+		vec![crate::database::lock_order::LockKey::Text(
+			deletion.tenant.clone(),
+		)],
+		crate::database::lock_order::LockMode::KeyShare,
+		None,
+		Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("tenant_deletions"))
+			.and_where(
+				Expr::col("tenant")
+					.eq(Expr::value(&deletion.tenant))
+					.and(Expr::col("restored_at").is_null())
+					.and(Expr::col("purged_at").is_not_null()),
+			)
+			.to_owned(),
+		None,
+	)
+	.await?
+	.is_none()
+	{
+		return Err(error);
 	}
 	Ok(())
 }

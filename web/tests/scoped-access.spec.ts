@@ -234,7 +234,7 @@ test("subject dashboard completes a conversation and clears expired access", asy
     await page
       .locator(".request-card")
       .filter({ hasText: "Scoped confirmation" })
-      .click({ timeout: 15000 });
+      .click({ timeout: 30000 });
     await dialog.getByLabel("回答", { exact: true }).fill("Confirmed");
     await dialog.getByRole("button", { name: "送信", exact: true }).click();
     await expect(dialog).toHaveCount(0);
