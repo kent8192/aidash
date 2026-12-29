@@ -1240,7 +1240,11 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 	(reference.version == current.version
 		|| pre_scratch_tool_version(operation) == Some(reference.version.as_str())
 		|| reference.version == "1.0.0"
-		|| (reference.version == "1.1.0" && matches!(operation, "queue_enqueue" | "work_return"))
+		|| (reference.version == "1.1.0"
+			&& matches!(
+				operation,
+				"queue_enqueue" | "work_return" | "capability_describe" | "capability_load"
+			))
 		|| (reference.version == "1.2.0" && operation == "task_plan_apply")
 		// The documents before a Topology held Duties (#1659).
 		|| crate::tools::conductor::version_before_duties(operation)

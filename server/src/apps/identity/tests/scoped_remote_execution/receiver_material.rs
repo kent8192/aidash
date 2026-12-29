@@ -330,7 +330,9 @@ async fn remote_librarian_reads_only_its_pinned_references_and_stops_on_withdraw
 		),
 	]);
 	let found = read_result(&p, 1).await;
-	let matches = found["matches"].as_array().unwrap();
+	let matches = found["matches"]
+		.as_array()
+		.unwrap_or_else(|| panic!("the search did not answer: {found}"));
 	assert_eq!(matches.len(), 1, "{found}");
 	assert_eq!(matches[0]["path"], "references/catalog.md");
 	assert_eq!(matches[0]["file_id"], json!(files[0].1));

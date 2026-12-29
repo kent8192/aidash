@@ -159,11 +159,17 @@ impl Slot {
 		let mut push = |wait| waits.push(SlotWaitResolver::Layer(wait));
 		let task_generation = self.layer.task_generation;
 		match self.layer.state {
-			LayerState::Saving if !self.pod_quiet() => push(Wait::PodQuiet {
-				task_generation,
-				stop_at: self.pod.as_ref().and_then(|pod| pod.stop_at),
-			}),
-			// Once quiet, settle has requested the final checkpoint below or begun release.
+			LayerState::Saving
+				if (self.layer.claim_uid.is_none() && !self.pod_quiet())
+					|| (self.layer.claim_uid.is_some() && !self.ready_for_final_snapshot()) =>
+			{
+				push(Wait::PodQuiet {
+					task_generation,
+					stop_at: self.pod.as_ref().and_then(|pod| pod.stop_at),
+				})
+			}
+			// Once draining (or quiet when unclaimed), settle has requested the
+			// final checkpoint below or begun release.
 			LayerState::Saving | LayerState::Active | LayerState::Stowed | LayerState::Released => {
 			}
 			LayerState::Unsaved => push(Wait::SaveAgainOrDiscard {
@@ -171,18 +177,24 @@ impl Slot {
 				can_discard: self.layer.task_ended,
 			}),
 			LayerState::Recovering => {
-				// verify_newest resolves immediately when there is no saved copy.
-				if let Some(copy) = self.newest_saved() {
+				if self.layer.has_volume {
+					push(Wait::VolumeGone {
+						task_generation,
+						claim_uid: self.layer.claim_uid.clone(),
+					});
+				} else if let Some(copy) = self.newest_saved() {
+					// verify_newest resolves immediately when there is no saved copy.
 					push(Wait::CopyChecked {
 						checkpoint: copy.key,
 						digest: copy.digest.clone().unwrap_or_default(),
 					});
 				}
 			}
-			LayerState::Releasing => push(Wait::VolumeGone {
+			LayerState::Releasing if self.pod_quiet() => push(Wait::VolumeGone {
 				task_generation,
 				claim_uid: self.layer.claim_uid.clone(),
 			}),
+			LayerState::Releasing => {}
 		}
 		for copy in &self.checkpoints {
 			let checkpoint = copy.key;

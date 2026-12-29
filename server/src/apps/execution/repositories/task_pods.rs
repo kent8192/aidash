@@ -1024,6 +1024,41 @@ pub(super) async fn retire_provisioning(
 	Ok(())
 }
 
+#[cfg(feature = "capability-runtime-tests")]
+impl Store {
+	/// Stow the Layer of `task` as an idle holder's is, for tests on a real
+	/// Runner. The outbox saves the live Pod's files before it stops the Pod
+	/// (ADR 0278); stopping the Pod at the Runner would lose them.
+	#[doc(hidden)]
+	pub async fn stow_task_layer(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		space: Uuid,
+		task: Uuid,
+	) -> Result<()> {
+		use aidash_application::tenancy::TenancyScope;
+		let tx = self
+			.control_pool
+			.begin_with(outside, &TenancyScope::tenant(tenant)?)
+			.await?;
+		let mut locked = locked::Locked::space(tx, tenant, space).await?;
+		let layer = TaskLayer::objects()
+			.filter(TaskLayer::field_scratch_space_id().eq(space))
+			.filter(TaskLayer::field_task_id().eq(task))
+			.filter(TaskLayer::field_state().eq(LayerState::Active.as_str().to_owned()))
+			.all_with_executor(&mut **locked.tx())
+			.await
+			.map_err(DbError::from)?
+			.pop()
+			.ok_or_else(|| Error::Conflict("the Task has no active Layer".into()))?;
+		lifecycle::apply(locked.tx(), layer.id, &Event::Wait, Utc::now()).await?;
+		locked.commit().await?;
+		outbox::wake();
+		Ok(())
+	}
+}
+
 /// What the Runner reports about the node's room for a Task Pod (#1503).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

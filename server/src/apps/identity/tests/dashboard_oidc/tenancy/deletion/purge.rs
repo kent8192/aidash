@@ -588,7 +588,9 @@ async fn purge_removes_uncommitted_blob_keys_and_intents_only_for_the_deleted_te
 	d.federation.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
 	d.app.context.set_singleton(d.federation.clone());
 	let digest = aidash_server::capabilities::objects::digest(b"orphan");
+	let pool = d.federation.store.pool.fixture_driver();
 	let mut paths = Vec::new();
+	let mut upload_ids = Vec::new();
 	for owner in [&tenant, &neighbour] {
 		let hash = aidash_server::capabilities::objects::digest(owner.as_bytes());
 		let blob = directory
@@ -606,23 +608,24 @@ async fn purge_removes_uncommitted_blob_keys_and_intents_only_for_the_deleted_te
 			.join(&hash)
 			.join("abandoned");
 		let id = Uuid::new_v4();
-		let intent = directory.path().join(".intents").join(id.to_string());
-		let spool = directory.path().join(id.simple().to_string());
-		for path in [&blob, &temporary, &intent] {
+		for path in [&blob, &temporary] {
 			tokio::fs::create_dir_all(path.parent().unwrap())
 				.await
 				.unwrap();
 		}
 		tokio::fs::write(&blob, b"orphan").await.unwrap();
 		tokio::fs::write(&temporary, b"orphan").await.unwrap();
-		tokio::fs::write(
-			&intent,
-			serde_json::to_vec(&json!({"id":id,"tenant":owner,"digest":digest})).unwrap(),
+		sqlx::query(
+			"INSERT INTO core_blob_uploads (id, tenant, size, digest, purpose, storage_generation) VALUES ($1, $2, 6, $3, 'object', 1)",
 		)
+		.bind(id)
+		.bind(owner)
+		.bind(&digest)
+		.execute(pool)
 		.await
 		.unwrap();
-		tokio::fs::write(&spool, b"orphan").await.unwrap();
-		paths.push([blob, temporary, intent, spool]);
+		paths.push([blob, temporary]);
+		upload_ids.push(id);
 	}
 	let (status, body) = d.delete(&alice, &context, &tenant).await;
 	assert_eq!(status, 200, "{body}");
@@ -634,5 +637,19 @@ async fn purge_removes_uncommitted_blob_keys_and_intents_only_for_the_deleted_te
 	for path in &paths[1] {
 		assert!(path.exists(), "purge removed neighbour {path:?}");
 	}
+	let purged_upload: Option<Uuid> =
+		sqlx::query_scalar("SELECT id FROM core_blob_uploads WHERE id = $1")
+			.bind(upload_ids[0])
+			.fetch_optional(pool)
+			.await
+			.unwrap();
+	let neighbour_upload: Option<Uuid> =
+		sqlx::query_scalar("SELECT id FROM core_blob_uploads WHERE id = $1")
+			.bind(upload_ids[1])
+			.fetch_optional(pool)
+			.await
+			.unwrap();
+	assert!(purged_upload.is_none(), "purge left core_blob_uploads row");
+	assert_eq!(neighbour_upload, Some(upload_ids[1]));
 	d.finish().await;
 }

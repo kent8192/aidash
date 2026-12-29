@@ -49,10 +49,12 @@ run "complete_nonproduction_configuration" {
   state_key = "nonproduction-configuration"
   variables {
     preview_tls_secret_id = "aidash-preview-wildcard-tls"
+    edge_tls_secret_id    = "aidash-edge-tls"
     delivery_configuration = {
       cloudflare_zone_id    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       release_app_bot_login = "aidash-release[bot]"
       preview_tls_secret    = "aidash-preview-wildcard-tls"
+      edge_tls_secret       = "aidash-edge-tls"
     }
   }
   assert {
@@ -63,6 +65,11 @@ run "complete_nonproduction_configuration" {
       output.delivery_configuration.automation_branch == "develop/0.1.0" &&
       output.delivery_configuration.trusted_branch == "main" &&
       output.delivery_configuration.preview_tls_secret == "aidash-preview-wildcard-tls" &&
+      output.delivery_configuration.edge_tls_secret == "aidash-edge-tls" &&
+      google_secret_manager_secret.edge_tls[0].secret_id == "aidash-edge-tls" &&
+      google_secret_manager_secret_iam_member.deploy_edge_tls[0].secret_id == "aidash-edge-tls" &&
+      google_secret_manager_secret_iam_member.deploy_edge_tls[0].role == "roles/secretmanager.secretAccessor" &&
+      google_secret_manager_secret_iam_member.deploy_edge_tls[0].member == "serviceAccount:${google_service_account.automation["deploy"].email}" &&
       !output.delivery_configuration.release_flow_enabled &&
       !output.delivery_configuration.gke_backup_enabled &&
       output.delivery_configuration.node_count == tomap({ develop = 1, test = 1, pr = 1 })
@@ -83,6 +90,7 @@ run "production_backup_and_monitoring_are_scoped" {
     delivery_configuration = {
       cloudflare_zone_id    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       release_app_bot_login = "aidash-release[bot]"
+      edge_tls_secret       = "aidash-edge-tls"
     }
   }
   assert {
@@ -230,6 +238,20 @@ run "delivery_cannot_publish_missing_preview_tls_secret" {
     delivery_configuration = {
       cloudflare_zone_id    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       release_app_bot_login = "aidash-release[bot]"
+      edge_tls_secret       = "aidash-edge-tls"
+    }
+  }
+  expect_failures = [var.delivery_configuration]
+}
+
+run "delivery_cannot_publish_missing_edge_tls_secret" {
+  command = plan
+  variables {
+    preview_tls_secret_id = "aidash-preview-wildcard-tls"
+    delivery_configuration = {
+      cloudflare_zone_id    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      release_app_bot_login = "aidash-release[bot]"
+      preview_tls_secret    = "aidash-preview-wildcard-tls"
     }
   }
   expect_failures = [var.delivery_configuration]

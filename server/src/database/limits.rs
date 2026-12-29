@@ -104,12 +104,11 @@ pub(super) fn pool_backend_with_deadline(
 	deadline: Option<Duration>,
 ) -> Arc<Bounded> {
 	let size = pool.options().get_max_connections() as usize;
-	let connect_options = pool.connect_options();
 	// Always wrapped, even with no deadline or name: the Visibility Epoch
 	// check (ADR 0153) lives here.
 	Arc::new(Bounded {
-		inner: PostgresBackend::new(pool),
-		connect_options,
+		inner: PostgresBackend::new(pool.clone()),
+		pool,
 		active: Arc::default(),
 		deadline,
 		name,
@@ -415,7 +414,7 @@ macro_rules! checked {
 
 pub(super) struct Bounded {
 	inner: PostgresBackend,
-	connect_options: Arc<PgConnectOptions>,
+	pool: sqlx::PgPool,
 	active: Arc<AtomicUsize>,
 	deadline: Option<Duration>,
 	name: Option<&'static str>,
@@ -486,9 +485,10 @@ fn map_sqlx_error(error: sqlx::Error) -> reinhardt::core::exception::Error {
 		_ => None,
 	};
 	let kind = match &error {
-		sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => {
-			DatabaseErrorKind::Connection
-		}
+		sqlx::Error::Io(_)
+		| sqlx::Error::Tls(_)
+		| sqlx::Error::Protocol(_)
+		| sqlx::Error::PoolClosed => DatabaseErrorKind::Connection,
 		sqlx::Error::PoolTimedOut => DatabaseErrorKind::Timeout,
 		_ => code
 			.as_deref()
@@ -720,10 +720,8 @@ impl Bounded {
 		.await
 		.map_err(|error| not_opened(self.name, self.size, error))?;
 		let identity = row.into_identity();
-		let mut disposal = super::disposal::take_slot_with_probe(
-			identity,
-			Some(Arc::clone(&self.connect_options)),
-		);
+		let mut disposal =
+			super::disposal::take_slot_with_probe(identity, Some(self.pool.connect_options()));
 
 		#[cfg(test)]
 		{
@@ -822,8 +820,9 @@ impl Bounded {
 		}
 		let Opening { disposal, tx } = opening;
 		let mut owner = Box::new(Remembering::new_with_disposal(Box::new(tx), disposal));
+		let connect_options = self.pool.connect_options();
 		if let Err(error) = owner
-			.stage_events(self.publication, &self.connect_options, already_identified)
+			.stage_events(self.publication, &connect_options, already_identified)
 			.await
 		{
 			if let Err(rollback_error) = owner.rollback().await {

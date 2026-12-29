@@ -987,7 +987,7 @@ async fn desktop_exchange_rechecks_revocation_after_waiting_for_identity(
 	let waiters = Query::select()
 		.expr(Expr::cust("count(*)"))
 		.from(Alias::new("pg_stat_activity"))
-		.and_where(Expr::col(Alias::new("application_name")).eq(Expr::value(&schema)))
+		.and_where(Expr::cust("datname = current_database()"))
 		.and_where(Expr::col(Alias::new("wait_event_type")).eq(Expr::value("Lock")))
 		.and_where(Expr::col(Alias::new("query")).like("%dashboard_identities%"))
 		.to_string(PostgresQueryBuilder);

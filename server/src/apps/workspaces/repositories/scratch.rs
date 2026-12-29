@@ -1080,6 +1080,7 @@ pub(crate) async fn wipe_pending_space(
 }
 
 pub(crate) async fn request_thread_wipe(access: &mut Access, thread: Uuid) -> Result<()> {
+	super::conducted::hold(&mut access.tx, thread).await?;
 	access.require_thread(thread, "thread.read").await?;
 	access.require_thread(thread, "message.create").await?;
 	super::conducted::require_open(&mut access.tx, thread).await?;

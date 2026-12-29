@@ -49,6 +49,15 @@ impl UseRecheck {
 	}
 }
 
+/// A definition reads differently from the one the Run was admitted with, for
+/// example after an update of a system declaration (ADR 0202).
+pub fn definition_changed(definition: &EntityRef) -> Error {
+	Error::Conflict(format!(
+		"admitted definition changed: {}@{}",
+		definition.id, definition.version
+	))
+}
+
 fn embedding_unavailable() -> Error {
 	Error::Invalid("reference embedding is unavailable; register a new agent version".into())
 }
@@ -213,7 +222,7 @@ async fn check_binding(
 			return Err(if is_reference_embedding {
 				embedding_unavailable()
 			} else {
-				Error::Conflict("admitted definition changed".into())
+				definition_changed(&saved.identity.local())
 			});
 		}
 	}

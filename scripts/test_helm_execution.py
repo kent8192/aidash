@@ -1,6 +1,5 @@
 """Chart contract tests for scheduling, privileges and retained single writers."""
 import hashlib
-import importlib.util
 import ipaddress
 import json
 import os
@@ -9,9 +8,10 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
 
 import yaml
+
+from test_app_pods_cluster import app_pod_policy
 
 ROOT = Path(__file__).resolve().parents[1]
 DIGEST = '@sha256:' + 'b' * 64
@@ -68,9 +68,10 @@ esac
 class ChartsTest(unittest.TestCase):
     aidash = 'deploy/helm/aidash'
     environment = 'enterprise/infra/gcp/helm/environment'
-    # The Runner requires the application's capability object claim.
-    base = {'deployment': {'id': 'aidash://fixture'}, 'existingSecret': 'fixture',
-            'capabilities': {'storage': {'existingClaim': 'objects'}}}
+    base = {'deployment': {'id': 'aidash://fixture'}, 'existingSecret': 'fixture'}
+    # The Runner requires Object Storage for capability objects (ADR 0276).
+    with_runner_storage = {**base, 'capabilities': {'storage': {'type': 's3', 'bucket': 'fixture-objects'}}}
+    env_base = {'edge': {'hostname': 'fixture.example', 'tlsSecret': 'fixture-edge-tls'}}
 
     def test_enrolment_uses_projected_pod_tokens_and_only_the_server_can_review(self):
         objects = render(self.aidash, self.base)
@@ -98,56 +99,75 @@ class ChartsTest(unittest.TestCase):
     def test_database_budget_accepts_twelve_per_process_and_refuses_eleven(self):
         # 1 GiB with 25% headroom and 98 MiB shared buffers supports 67
         # connections. Jobs, superusers and one Preview replica reserve 31.
+        # Standing server/worker Deployments always surge +1 each on RollingUpdate,
+        # so server=2 + worker=1 + 2 surge = 5 processes share the remaining connections.
         database = {'postgresMemoryLimit': '1Gi', 'sharedBuffersMiB': 98}
         preview = {'enabled': True, 'inProcess': False, 'domain': 'preview.fixture.example'}
-        values = dict(self.base, server={'replicas': 2}, database=database, preview=preview)
+        values = dict(self.base, server={'replicas': 1}, database={'postgresMemoryLimit': '1Gi', 'sharedBuffersMiB': 90}, preview=preview)
+        # 1 GiB * 0.75 - 90 = 678 / 10 = 67; minus 31 = 36 / 3 (server=1, worker=1, +1 surge? wait: server=1+1, worker=1+1 -> 4).
+        # Use 1200Mi: 1200*0.75 - 108 = 792 / 10 = 79; minus 31 = 48 / 4 = 12 per process.
+        database = {'postgresMemoryLimit': '1200Mi', 'sharedBuffersMiB': 108}
+        values = dict(self.base, server={'replicas': 1}, database=database, preview=preview)
         self.assertEqual(self.database_budgets(values), [12, 12])
         self.assertEqual(self.database_budgets(dict(values, preview=dict(preview, inProcess=True))),
                          [14, 14])
         with self.assertRaises(subprocess.CalledProcessError):
-            self.database_budgets(dict(values, database=dict(database, sharedBuffersMiB=108)))
+            self.database_budgets(dict(values, database=dict(database, sharedBuffersMiB=118)))
 
-    def test_database_budget_reserves_the_rolling_update_surge(self):
-        # Without a shared claim both Deployments roll with maxSurge: 1, so two
-        # server, one worker and one surge Pod each share the connections.
+    def test_database_budget_always_reserves_the_rolling_update_surge(self):
+        # All standing Deployments roll with maxSurge: 1 (ADR 0276), so two
+        # server, one worker and one surge Pod each share the 565 available
+        # connections five ways (113 each).
         values = {'deployment': {'id': 'aidash://fixture'}, 'existingSecret': 'fixture',
                   'server': {'replicas': 2}}
-        rolling = self.database_budgets(values)
-        recreated = self.database_budgets(dict(values, capabilities=self.base['capabilities']))
-        # The default 565 available connections split five ways, then three ways.
-        self.assertEqual((rolling, recreated), ([113, 113], [188, 188]))
+        self.assertEqual(self.database_budgets(values), [113, 113])
+        # Zero server replicas surges only the worker (worker=1 + surge=1 = 2).
+        self.assertEqual(self.database_budgets(dict(values, server={'replicas': 0})), [282, 282])
 
-    def test_database_sizing_agrees_across_application_and_environment_charts(self):
-        values = {'postgres': POSTGRES,
-                  'edge': {'hostname': 'fixture.example', 'admissionImage': 'admission' + DIGEST},
-                  'activity': {'existingSecret': 'observer', 'observerImage': 'observer' + DIGEST,
-                               'collectorImage': 'collector' + DIGEST}}
-        for memory, shared in ((None, None), ('5G', 128)):
-            with self.subTest(memory=memory):
-                environment = values
-                application = dict(self.base, server={'replicas': 0})
-                if memory is not None:
-                    environment = dict(values, postgres=dict(POSTGRES, sharedBuffersMiB=shared,
-                                                              resources={'limits': {'memory': memory}}))
-                    application['database'] = {'postgresMemoryLimit': memory, 'sharedBuffersMiB': shared}
-                objects = render(self.environment, environment)
-                postgres = select(objects, 'StatefulSet', '-postgres')
-                args = postgres['spec']['template']['spec']['containers'][0]['args']
-                max_connections = int(next(arg.split('=')[1] for arg in args
-                                           if arg.startswith('max_connections=')))
-                # With only one worker and both gateways disabled, the rendered
-                # budget plus the jobs and superuser reserves is max_connections.
-                self.assertEqual(self.database_budgets(application)[1] + 23, max_connections)
+    def test_database_auth_modes_render_explicit_policy_and_skip_local_postgres_for_cloud_sql(self):
+        # Default workload_certificate mode renders self-hosted Postgres StatefulSet + verify-full URL.
+        default_objects = render(self.aidash, self.base)
+        self.assertTrue(any(o['kind'] == 'StatefulSet' and o['metadata']['name'].endswith('-postgres') for o in default_objects))
+        server_env = self.container_env(default_objects, '-aidash-server')
+        self.assertEqual(server_env['AIDASH_DATABASE_AUTH_MODE'], 'workload_certificate')
+        self.assertEqual(server_env['AIDASH_EXPECTED_DATABASE_ROLE'], 'aidash_server')
+        self.assertIn('sslmode=verify-full', server_env['DATABASE_URL'])
 
-    def test_protected_memory_schedules_backup_and_independent_prune(self):
+        # Cloud SQL IAM mode omits in-cluster Postgres, uses passwordless IAM principal with sslmode=require.
+        cloud_sql = dict(self.base, database={
+            'authMode': 'cloud_sql_iam',
+            'host': '10.40.0.10',
+            'port': 5432,
+            'iamUsers': {
+                'owner': 'owner@proj.iam',
+                'server': 'server@proj.iam',
+                'worker': 'worker@proj.iam',
+                'egress': 'egress@proj.iam',
+                'preview': 'preview@proj.iam',
+                'runner': 'runner@proj.iam',
+                'memoryRecovery': 'memory@proj.iam',
+                'memoryRecoveryPrune': 'memory-prune@proj.iam',
+            },
+        })
+        iam_objects = render(self.aidash, cloud_sql)
+        self.assertFalse(any(o['metadata']['name'].endswith('-postgres') for o in iam_objects))
+        iam_env = self.container_env(iam_objects, '-aidash-server')
+        self.assertEqual(iam_env['AIDASH_DATABASE_AUTH_MODE'], 'cloud_sql_iam')
+        self.assertEqual(iam_env['AIDASH_EXPECTED_DATABASE_ROLE'], 'aidash_server')
+        self.assertEqual(iam_env['DATABASE_URL'], 'postgres://server%40proj.iam@10.40.0.10:5432/aidash_a?sslmode=require')
+        # Missing host or IAM user fails closed at template time.
+        with self.assertRaises(subprocess.CalledProcessError):
+            render(self.aidash, dict(self.base, database={'authMode': 'cloud_sql_iam'}))
+
+    def test_protected_memory_schedules_stateless_object_storage_backup_and_prune(self):
         gcip = {'dashboard': {'gcip': {'project_id': 'fixture', 'web_api_key': 'public',
                                       'public_origin': 'https://fixture.aidash.run', 'tenant_bindings': {}}}}
         values = {**self.base, 'deployment': {'id': 'aidash://fixture', 'endpoint': 'https://fixture.aidash.run'},
                   'gcip': {'settings': gcip}, 'image': {'repository': 'aidash', 'digest': 'sha256:' + 'a' * 64},
-                  'memoryRecovery': {'existingClaim': 'memory', 'directory': '/var/lib/aidash/memory-recovery/home',
-                                     'subPath': 'home', 'protection': {
+                  'memoryRecovery': {'backend': 'gcs', 'bucket': 'fixture-ledger',
+                                     'protection': {
                                          'required': True, 'historyBucket': 'fixture-history',
-                                         'archiveBucket': 'fixture-archives', 'existingSecret': 'maintenance',
+                                         'archiveBucket': 'fixture-archives',
                                          'backupServiceAccount': {'annotations': {'iam.gke.io/gcp-service-account': 'backup@fixture.iam.gserviceaccount.com'}},
                                          'pruneServiceAccount': {'annotations': {'iam.gke.io/gcp-service-account': 'prune@fixture.iam.gserviceaccount.com'}}}}}
         objects = render(self.aidash, values)
@@ -161,6 +181,7 @@ class ChartsTest(unittest.TestCase):
             pod = job['spec']['jobTemplate']['spec']['template']['spec']
             container = pod['containers'][0]
             self.assertIn(action, container['args'])
+            self.assertNotIn('--directory', container['args'])
             self.assertEqual(container['image'], 'aidash@sha256:' + 'a' * 64)
             self.assertNotIn('envFrom', container)
             self.assertIn('aidash_memory_recovery@', next(e['value'] for e in container['env'] if e['name'] == 'DATABASE_URL'))
@@ -168,22 +189,22 @@ class ChartsTest(unittest.TestCase):
             self.assertEqual(env['AIDASH_DEPLOYMENT_ID'], 'aidash://fixture')
             self.assertEqual(env['AIDASH_ENDPOINT'], 'https://fixture.aidash.run')
             self.assertEqual(env['AIDASH_GCIP_SETTINGS'], '/etc/aidash/gcip/settings.json')
+            self.assertEqual(env['AIDASH_MEMORY_RECOVERY_BUCKET'], 'fixture-ledger')
+            self.assertNotIn('AIDASH_MEMORY_RECOVERY_DIR', env)
             mount = next(item for item in container['volumeMounts'] if item['name'] == 'gcip')
             self.assertTrue(mount['readOnly'])
             self.assertEqual(next(item for item in pod['volumes'] if item['name'] == 'gcip')['configMap']['name'], 'fixture-aidash-gcip')
             self.assertEqual(pod['securityContext']['runAsUser'], 10001)
             self.assertTrue(container['securityContext']['readOnlyRootFilesystem'])
-            mounted = [volume for volume in pod['volumes'] if 'persistentVolumeClaim' in volume]
-            if name == 'backup':
-                self.assertEqual(mounted, [{'name': 'memory-recovery', 'persistentVolumeClaim': {'claimName': 'memory'}}])
-                self.assertIn('podAffinity', pod['affinity'])
-            else:
-                self.assertEqual(mounted, [], 'pruning must run after total ledger disk loss')
+            self.assertEqual([volume for volume in pod['volumes'] if 'persistentVolumeClaim' in volume], [])
+            self.assertNotIn('affinity', pod)
         for role in ('server', 'worker'):
             container = select(objects, 'Deployment', '-aidash-' + role)['spec']['template']['spec']['containers'][0]
             env = {item['name']: item.get('value') for item in container['env']}
             self.assertEqual(env['AIDASH_MEMORY_RECOVERY_REQUIRED'], 'true')
+            self.assertEqual(env['AIDASH_MEMORY_RECOVERY_BUCKET'], 'fixture-ledger')
             self.assertEqual(env['AIDASH_MEMORY_RECOVERY_HISTORY_BUCKET'], 'fixture-history')
+            self.assertNotIn('AIDASH_MEMORY_RECOVERY_DIR', env)
 
     def test_protected_memory_rejects_incomplete_storage_configuration(self):
         command = ['helm', 'template', 'fixture', str(ROOT / self.aidash), '-f', '-']
@@ -250,30 +271,39 @@ class ChartsTest(unittest.TestCase):
             env = select(objects, 'Deployment', '-aidash-' + role)['spec']['template']['spec']['containers'][0]['env']
             self.assertNotIn('AIDASH_CAPABILITY_PROFILE', [variable['name'] for variable in env])
 
-    def test_shared_rwo_claims_co_locate_roles_and_avoid_update_surge(self):
+    def test_standing_workloads_use_object_storage_and_rolling_updates_without_pvcs(self):
         affinity = {'nodeAffinity': {'preferredDuringSchedulingIgnoredDuringExecution': []}}
-        ledger = dict(self.base, capabilities={'storage': {'existingClaim': ''}}, memoryRecovery={'existingClaim': 'ledger'})
-        objects_only = dict(self.base)
-        for values, mounts in ((ledger, {'memory-recovery': ('ledger', '/var/lib/aidash/memory-recovery')}),
-                               (objects_only, {'capabilities': ('objects', '/var/lib/aidash/capabilities')})):
-            objects = render(self.aidash, dict(values, affinity=affinity))
-            for role in ('server', 'worker'):
-                deployment = select(objects, 'Deployment', '-aidash-' + role)
-                self.assertEqual(deployment['spec']['strategy'], {'type': 'Recreate'})
-                pod = deployment['spec']['template']
-                term = pod['spec']['affinity']['podAffinity']['requiredDuringSchedulingIgnoredDuringExecution'][0]
-                self.assertEqual(term['topologyKey'], 'kubernetes.io/hostname')
-                for key, value in term['labelSelector']['matchLabels'].items():
-                    self.assertEqual(pod['metadata']['labels'][key], value)
-                self.assertIn('nodeAffinity', pod['spec']['affinity'])
-                self.assertEqual(pod['spec']['securityContext']['fsGroup'], 10001)
-                claims = {volume['name']: volume['persistentVolumeClaim']['claimName'] for volume in pod['spec']['volumes']
-                          if 'persistentVolumeClaim' in volume}
-                paths = {mount['name']: mount['mountPath'] for mount in pod['spec']['containers'][0]['volumeMounts']}
-                self.assertEqual({name: (claims[name], paths[name]) for name in claims}, mounts)
-        # Without a shared claim the roles roll independently.
-        unshared = render(self.aidash, dict(self.base, capabilities={'storage': {'existingClaim': ''}}))
-        self.assertEqual(select(unshared, 'Deployment', '-aidash-server')['spec']['strategy']['type'], 'RollingUpdate')
+        values = {
+            **self.with_runner_storage,
+            'memoryRecovery': {'backend': 's3', 'bucket': 'fixture-memory'},
+            'affinity': affinity,
+        }
+        objects = render(self.aidash, values)
+        for role in ('server', 'worker'):
+            deployment = select(objects, 'Deployment', '-aidash-' + role)
+            self.assertEqual(deployment['spec']['strategy']['type'], 'RollingUpdate')
+            pod = deployment['spec']['template']
+            self.assertEqual(pod['spec']['affinity'], affinity)
+            self.assertNotIn('aidash.run/co-located', pod['metadata']['labels'])
+            self.assertEqual([v for v in pod['spec']['volumes'] if 'persistentVolumeClaim' in v], [])
+            env = {item['name']: item.get('value') for item in pod['spec']['containers'][0]['env']}
+            self.assertEqual(env['AIDASH_MEMORY_RECOVERY_S3_BUCKET'], 'fixture-memory')
+            profile = json.loads(self.mounted(objects, role, 'AIDASH_CAPABILITY_PROFILE'))
+            self.assertEqual(profile, {'admission': False, 'blob_storage': {'type': 's3', 'bucket': 'fixture-objects'}})
+        # Removed PVC and Stateful HA values are rejected by schema validation.
+        for retired in (
+            {'capabilities': {'storage': {'existingClaim': 'objects'}}},
+            {'memoryRecovery': {'existingClaim': 'ledger'}},
+            {'workloadKind': 'StatefulSet'},
+            {'highAvailability': {'enabled': True}},
+        ):
+            with self.subTest(retired=retired), self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, **retired))
+
+    def test_the_chart_accepts_the_values_of_the_app_pod_cluster_test(self):
+        # That test needs a cluster, so a retired value would show only there.
+        policy = yaml.safe_load(app_pod_policy())
+        self.assertEqual((policy['kind'], policy['metadata']['name']), ('NetworkPolicy', 'aidash-app-pods'))
 
     @staticmethod
     def container_env(objects, suffix):
@@ -285,9 +315,9 @@ class ChartsTest(unittest.TestCase):
                      'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST},
                      'guard': {'enabled': True, 'image': 'control' + DIGEST},
                      'egress': {'enabled': True, 'clusterIP': '10.96.0.90', 'port': 8950}}
-        scaled = dict(self.base, execution=execution, otelCollector={'enabled': True},
+        scaled = dict(self.with_runner_storage, execution=execution, otelCollector={'enabled': True},
                       worker={'autoscaling': {'enabled': True}}, executionAlerts={'enabled': True})
-        for values in (dict(self.base, execution=execution), scaled):
+        for values in (dict(self.with_runner_storage, execution=execution), scaled):
             objects = render(self.aidash, values, 'app')
             self.assertNotIn('AIDASH_METRICS_LISTEN', json.dumps(objects))
             for deployment in (value for value in objects if value['kind'] == 'Deployment'):
@@ -324,7 +354,7 @@ class ChartsTest(unittest.TestCase):
                      'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST},
                      'guard': {'enabled': True, 'image': 'control' + DIGEST},
                      'egress': {'enabled': True, 'clusterIP': '10.96.0.90', 'port': 8950}}
-        values = dict(self.base, execution=execution, otelCollector={
+        values = dict(self.with_runner_storage, execution=execution, otelCollector={
             'enabled': True, 'exporters': {'googlecloud': {'enabled': True, 'project': 'staging'}}})
         objects = render(self.aidash, values, 'app', namespace='tenant-app')
         endpoint = 'http://app-otel-collector.tenant-app.svc:4318'
@@ -384,11 +414,12 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(self.container_env(external, '-aidash-worker')['OTEL_METRIC_EXPORT_INTERVAL'], '15000')
 
         # Enabling worker.autoscaling omits worker spec.replicas, reserves DB budget, and renders HPA.
-        unshared_base = dict(self.base, capabilities={'storage': {'existingClaim': ''}})
-        scaled = render(self.aidash, dict(unshared_base, otelCollector={'enabled': True}, worker={'autoscaling': {
+        scaled = render(self.aidash, dict(self.base, otelCollector={'enabled': True}, worker={'autoscaling': {
             'enabled': True, 'minReplicas': 2, 'maxReplicas': 6, 'targetRunnableItemsPerPod': 5}}), 'app')
         worker_scaled = select(scaled, 'Deployment', '-aidash-worker')
         self.assertNotIn('replicas', worker_scaled['spec'])
+        self.assertEqual(worker_scaled['spec']['strategy']['type'], 'RollingUpdate')
+        self.assertNotIn('affinity', worker_scaled['spec']['template']['spec'])
         self.assertEqual(select(scaled, 'Deployment', '-aidash-server')['spec']['replicas'], 1)
         scaled_pod = worker_scaled['spec']['template']
         scaled_env = {item['name']: item.get('value') for item in scaled_pod['spec']['containers'][0]['env']}
@@ -408,17 +439,6 @@ class ChartsTest(unittest.TestCase):
                 'target': {'type': 'AverageValue', 'averageValue': '5'},
             },
         }])
-
-        # With memoryRecovery.existingClaim, worker Pods stay co-located on one Node while autoscaling.
-        colocated = render(self.aidash, dict(unshared_base, otelCollector={'enabled': True},
-                                             memoryRecovery={'existingClaim': 'memory-recovery'},
-                                             worker={'autoscaling': {'enabled': True}}), 'app')
-        colocated_worker = select(colocated, 'Deployment', '-aidash-worker')
-        self.assertNotIn('replicas', colocated_worker['spec'])
-        self.assertEqual(colocated_worker['spec']['strategy'], {'type': 'Recreate'})
-        self.assertEqual(colocated_worker['spec']['template']['spec']['affinity']['podAffinity']
-                         ['requiredDuringSchedulingIgnoredDuringExecution'][0]['topologyKey'],
-                         'kubernetes.io/hostname')
 
         for invalid in (
             {'worker': {'autoscaling': {'enabled': True, 'minReplicas': 4, 'maxReplicas': 2}}},
@@ -472,15 +492,15 @@ class ChartsTest(unittest.TestCase):
             'archiveSpool': {'sizeLimit': '256Mi'},
             'resources': {'requests': {'ephemeral-storage': '1Gi'}, 'limits': {'ephemeral-storage': '1536Mi'}},
         }
-        for kind, worker, path, size, budget, request, limit in (
-            ('Deployment', {}, '/var/lib/aidash/spool', '2Gi', 2 * 1024**3, '5Gi', '5Gi'),
-            ('Deployment', {'spool': {'sizeLimit': '768Mi'}}, '/var/lib/aidash/spool',
+        for worker, path, size, budget, request, limit in (
+            ({}, '/var/lib/aidash/spool', '2Gi', 2 * 1024**3, '5Gi', '5Gi'),
+            ({'spool': {'sizeLimit': '768Mi'}}, '/var/lib/aidash/spool',
              '768Mi', 768 * 1024**2, '5Gi', '5Gi'),
-            ('StatefulSet', custom, '/data/inference', '768Mi', 700000000, '1Gi', '1536Mi'),
+            (custom, '/data/inference', '768Mi', 700000000, '1Gi', '1536Mi'),
         ):
-            with self.subTest(kind=kind, worker=worker):
-                objects = render(self.aidash, dict(self.base, workloadKind=kind, worker=worker))
-                pod = select(objects, kind, '-aidash-worker')['spec']['template']['spec']
+            with self.subTest(worker=worker):
+                objects = render(self.aidash, dict(self.base, worker=worker))
+                pod = select(objects, 'Deployment', '-aidash-worker')['spec']['template']['spec']
                 container = pod['containers'][0]
                 env = {item['name']: item.get('value') for item in container['env']}
                 self.assertEqual(env['AIDASH_WORKER_SPOOL_DIR'], path)
@@ -533,7 +553,7 @@ class ChartsTest(unittest.TestCase):
             {'spool': {'medium': 'Memory'}},
             {'spool': {'path': 'relative'}},
             {'spool': {'path': '/tmp'}},
-            {'spool': {'path': '/var/lib/aidash/capabilities/objects'}},
+            {'spool': {'path': '/var/lib/aidash/archive-spool/sub'}},
             {'spool': {'sizeLimit': '0Mi'}},
             {'spool': {'maxBytes': 0}},
             {'spool': {'sizeLimit': '1Gi', 'maxBytes': 1024**3 + 1}},
@@ -576,7 +596,7 @@ class ChartsTest(unittest.TestCase):
             self.assertEqual(origins, ['http://ollama.lan:11434,https://models.lan'])
         # The runtime image serves the web bundle; nothing selects frontend Pods.
         self.assertEqual(sorted(value['metadata']['name'] for value in objects if value['kind'] in ('Deployment', 'Service')),
-                         ['app-aidash-server', 'app-aidash-worker', 'app-backend', 'app-nats', 'app-postgres', 'app-workload-issuer'])
+                         ['app-aidash-server', 'app-aidash-worker', 'app-backend', 'app-nats', 'app-nats', 'app-postgres', 'app-workload-issuer'])
         policy = select(objects, 'NetworkPolicy', '-backend')['spec']
         backend = select(objects, 'Service', '-backend')['spec']['selector']
         self.assertEqual(policy['podSelector']['matchLabels'], backend)
@@ -609,10 +629,7 @@ class ChartsTest(unittest.TestCase):
         self.assertIn('add_header Content-Security-Policy "frame-ancestors \'none\'" always;', nginx)
         self.assertIn('add_header X-Frame-Options "DENY" always;', nginx)
 
-        values = {'postgres': POSTGRES,
-                  'edge': {'hostname': 'fixture.example', 'admissionImage': 'admission' + DIGEST},
-                  'activity': {'existingSecret': 'observer', 'observerImage': 'observer' + DIGEST,
-                               'collectorImage': 'collector' + DIGEST}}
+        values = self.env_base
         rendered_edge = render(self.environment, values)
         caddy = select(rendered_edge, 'ConfigMap', '-edge')['data']['Caddyfile']
         self.assertEqual(caddy.count('header +Content-Security-Policy "frame-ancestors \'none\'"'), 1)
@@ -665,11 +682,29 @@ class ChartsTest(unittest.TestCase):
         jobs = [o for o in objects if o['kind'] == 'Job']
         self.assertEqual(len(jobs), 1)
         self.assertIn('aidash migrate && aidash activation-provision', jobs[0]['spec']['template']['spec']['containers'][0]['args'])
-        for role in ('postgres', 'nats'):
-            dependency = select(objects, 'StatefulSet', '-' + role)['spec']
-            self.assertEqual(dependency['replicas'], 1)
-            self.assertTrue(dependency['volumeClaimTemplates'])
-            self.assertEqual(dependency['template']['spec']['serviceAccountName'], 'fixture-' + role)
+        postgres = select(objects, 'StatefulSet', '-postgres')['spec']
+        self.assertEqual(postgres['replicas'], 1)
+        self.assertTrue(postgres['volumeClaimTemplates'])
+        self.assertEqual(postgres['template']['spec']['serviceAccountName'], 'fixture-postgres')
+        # NATS runs as a stateless Memory JetStream Deployment with zero PVCs (ADR 0276).
+        nats = select(objects, 'Deployment', '-nats')['spec']
+        self.assertEqual(nats['replicas'], 1)
+        self.assertFalse([v for v in nats['template']['spec']['volumes'] if 'persistentVolumeClaim' in v])
+        self.assertEqual(nats['template']['spec']['serviceAccountName'], 'fixture-nats')
+        # Production runs a 3-Pod NATS Raft cluster without persistent disks.
+        clustered = render(self.aidash, dict(self.base, workloadCertificates={'natsReplicas': 3}, activation={'replicas': 3}))
+        # The Job that provisions the streams asks for the same copies as the servers.
+        provisioning = next(o for o in clustered if o['kind'] == 'Job')
+        for workload in (provisioning, select(clustered, 'Deployment', '-aidash-server')):
+            env = {e['name']: e.get('value') for e in workload['spec']['template']['spec']['containers'][0]['env']}
+            self.assertEqual(env['AIDASH_ACTIVATION_REPLICAS'], '3')
+        for servers, copies in ((3, 1), (1, 3)):
+            with self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, workloadCertificates={'natsReplicas': servers}, activation={'replicas': copies}))
+        nats_cluster = select(clustered, 'Deployment', '-nats')['spec']
+        self.assertEqual(nats_cluster['replicas'], 3)
+        nats_env = {e['name']: e.get('value') for e in nats_cluster['template']['spec']['containers'][0]['env']}
+        self.assertEqual(nats_env['AIDASH_NATS_CLUSTER_ROUTES'], 'nats://fixture-nats.environment.svc:6222')
         compose = yaml.safe_load((ROOT / 'compose.yaml').read_text())['services']
         self.assertFalse(set(compose['backend']['depends_on']) & {'postgres', 'nats', 'migration'})
         self.assertEqual(set(compose['migration']['depends_on']), {'postgres', 'nats'})
@@ -685,11 +720,17 @@ class ChartsTest(unittest.TestCase):
                      'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST,
                                 'uncertainRetentionSeconds': 23},
                      'guard': {'enabled': True, 'image': 'control' + DIGEST}}
-        values = dict(self.base, execution=execution)
+        values = dict(self.with_runner_storage, execution=execution)
         objects = render(self.aidash, values, 'app', namespace='aidash-pr-1')
         runner_profile = json.loads(select(objects, 'ConfigMap', '-execution-profile')['data']['profile.json'])
         self.assertEqual(runner_profile['runner']['uncertain_retention_seconds'], 23)
-        runner_container = select(objects, 'Deployment', '-execution-runner')['spec']['template']['spec']['containers'][0]
+        self.assertNotIn('journal', runner_profile['runner'])
+        runner_pod = select(objects, 'Deployment', '-execution-runner')['spec']['template']['spec']
+        self.assertEqual([v for v in runner_pod['volumes'] if 'persistentVolumeClaim' in v], [])
+        runner_container = runner_pod['containers'][0]
+        runner_env = {e['name']: e.get('value') for e in runner_container['env']}
+        self.assertIn('aidash_runner@', runner_env['DATABASE_URL'])
+        self.assertEqual(json.loads(runner_env['AIDASH_RUNNER_BLOB_STORAGE']), {'type': 's3', 'bucket': 'fixture-objects'})
         self.assertIn('runner', runner_container['command'])
         self.assertIn('/opt/aidash/workload_enrol.py', runner_container['command'])
         self.assertEqual(runner_container['command'][-1], '--')
@@ -705,15 +746,12 @@ class ChartsTest(unittest.TestCase):
             self.assertNotIn('token_env', profile['runner'])
             route = next(e['value'] for e in container['env'] if e['name'] == 'AIDASH_RUNNER_CONNECT_HOST')
             self.assertEqual(route, service['metadata']['name'])
-            # Capability objects live in a child of the retained claim: the store
-            # chmods its directory, which a root-owned volume root would refuse.
-            mounts = {item['mountPath']: item['name'] for item in container['volumeMounts']}
-            self.assertEqual(os.path.dirname(profile['storage']), '/var/lib/aidash/capabilities')
-            self.assertEqual(mounts[os.path.dirname(profile['storage'])], 'capabilities')
+            self.assertEqual(profile['blob_storage'], {'type': 's3', 'bucket': 'fixture-objects'})
+            self.assertNotIn('storage', profile)
         self.assertEqual(profiles[0], profiles[1])
         profile = profiles[0]
         # Exactly the Rust `Profile` fields (deny_unknown_fields): no Runner-only host_tasks.
-        self.assertEqual(set(profile), {'admission', 'storage', 'cpu', 'memory_bytes', 'processes', 'working_bytes',
+        self.assertEqual(set(profile), {'admission', 'blob_storage', 'cpu', 'memory_bytes', 'processes', 'working_bytes',
                                         'temporary_bytes', 'output_bytes', 'maximum_seconds', 'background_maximum_seconds',
                                         'idle_seconds', 'operation_seconds', 'runner'})
         self.assertIs(profile['admission'], True)
@@ -728,9 +766,9 @@ class ChartsTest(unittest.TestCase):
         short = render(self.aidash, dict(values, execution=dict(execution, limits={'maximum_seconds': 30})))
         profile = json.loads(self.mounted(short, 'server', 'AIDASH_CAPABILITY_PROFILE'))
         self.assertEqual((profile['operation_seconds'], profile['maximum_seconds']), (30, 30))
-        # Admission without a retained object store would write to a read-only root.
+        # Admission without Object Storage fails closed.
         with self.assertRaises(subprocess.CalledProcessError):
-            render(self.aidash, dict(values, capabilities={'storage': {'existingClaim': ''}}))
+            render(self.aidash, dict(values, capabilities={'storage': {'type': '', 'bucket': ''}}))
         # Cluster-scoped objects of same-named releases in other Environments stay distinct.
         other = dict(execution, sandboxNamespace='aidash-test-sandbox', trustedNamespace='aidash-test-trusted',
                      installerNamespace='aidash-test-installer',
@@ -750,7 +788,7 @@ class ChartsTest(unittest.TestCase):
                      'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST},
                      'guard': {'enabled': True, 'image': 'control' + DIGEST},
                      'egress': {'enabled': True, 'clusterIP': '10.96.0.90', 'port': 8950}}
-        values = dict(self.base, execution=execution)
+        values = dict(self.with_runner_storage, execution=execution)
         objects = render(self.aidash, values, 'app', namespace='tenant-app')
         service = select(objects, 'Service', '-egress')['spec']
         self.assertEqual((service['type'], service['clusterIP']), ('ClusterIP', '10.96.0.90'))
@@ -797,9 +835,10 @@ class ChartsTest(unittest.TestCase):
             self.assertEqual(settings['endpoint'], 'http://10.96.0.90:8950')
             self.assertEqual(settings['tenant_endpoints'], {'acme': 'http://10.96.0.91:8950'})
         # Ten replicas in each of two groups reserve eighty connections apiece.
+        # RollingUpdate surges +1 server and +1 worker, splitting 405 connections four ways (101).
         work = select(custom, 'Deployment', '-aidash-worker')
         env = work['spec']['template']['spec']['containers'][0]['env']
-        self.assertIn({'name': 'AIDASH_DATABASE_CONNECTION_BUDGET', 'value': '202'}, env)
+        self.assertIn({'name': 'AIDASH_DATABASE_CONNECTION_BUDGET', 'value': '101'}, env)
         policy = select(objects, 'NetworkPolicy', '-egress-internal')['spec']
         self.assertEqual(policy['podSelector']['matchLabels']['app.kubernetes.io/component'], 'egress')
         ingress = policy['ingress'][0]
@@ -828,7 +867,7 @@ class ChartsTest(unittest.TestCase):
         for in_process, component in ((False, 'preview'), (True, 'server')):
             with self.subTest(in_process=in_process):
                 preview = {'enabled': True, 'domain': 'aidashusercontent.app', 'inProcess': in_process}
-                objects = render(self.aidash, dict(self.base, execution=execution, preview=preview))
+                objects = render(self.aidash, dict(self.with_runner_storage, execution=execution, preview=preview))
                 data = select(objects, 'ConfigMap', '-execution-profile')['data']
                 self.assertEqual(json.loads(data['profile.json'])['runner']['app_pods'], {'image': 'apps' + DIGEST})
                 self.assertEqual(json.loads(data['execution-pods.json'])['proxy_endpoint'], 'http://10.96.0.90:8950')
@@ -859,16 +898,16 @@ class ChartsTest(unittest.TestCase):
                     self.assertIn(token_key, container['env'], name)
                     self.assertNotIn('envFrom', container)
         plain = dict(execution, runner={key: value for key, value in execution['runner'].items() if key != 'appPods'})
-        objects = render(self.aidash, dict(self.base, execution=plain))
+        objects = render(self.aidash, dict(self.with_runner_storage, execution=plain))
         self.assertNotIn('app_pods', json.loads(select(objects, 'ConfigMap', '-execution-profile')['data']['profile.json'])['runner'])
         self.assertEqual(named(objects, 'fixture-app-pods'), [])
         for bad in (dict(execution, runner=dict(execution['runner'], appPods={'image': 'apps:latest'})),
                     dict(execution, egress={'enabled': False})):
             with self.assertRaises(subprocess.CalledProcessError):
-                render(self.aidash, dict(self.base, execution=bad))
+                render(self.aidash, dict(self.with_runner_storage, execution=bad))
 
-    def test_external_agent_jobs_wires_gateway_from_egress_or_explicit_overrides(self):
-        acp = {'enabled': True, 'image': 'acp' + DIGEST, 'storageClassName': 'csi-rwop',
+    def test_external_agent_jobs_wires_gateway_and_control_endpoint_without_pvcs(self):
+        acp = {'enabled': True, 'image': 'acp' + DIGEST,
                'proxyIP': '192.0.2.20', 'proxyPort': 3128}
         execution = {'sandboxImage': 'sandbox' + DIGEST,
                      'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST,
@@ -876,13 +915,18 @@ class ChartsTest(unittest.TestCase):
                      'guard': {'enabled': True, 'image': 'control' + DIGEST},
                      'egress': {'enabled': True, 'clusterIP': '10.96.0.90', 'port': 8950,
                                 'ipGroups': {'dedicated': {'clusterIP': '10.96.0.91', 'tenants': ['acme']}}}}
-        objects = render(self.aidash, dict(self.base, execution=execution), 'app', namespace='tenant-app')
+        objects = render(self.aidash, dict(self.with_runner_storage, execution=execution), 'app', namespace='tenant-app')
         runner_profile = json.loads(select(objects, 'ConfigMap', '-execution-profile')['data']['profile.json'])
         self.assertEqual(runner_profile['runner']['external_agent_jobs'], {
             'image': 'acp' + DIGEST,
-            'storage_class': 'csi-rwop',
             'proxy_ip': '192.0.2.20',
             'proxy_port': 3128,
+            'control_endpoint': 'http://app-backend.tenant-app.svc:8080',
+            'control_namespace': 'tenant-app',
+            'control_selector': {
+                'app.kubernetes.io/instance': 'app',
+                'app.kubernetes.io/component': 'server',
+            },
             'gateway_ip': '10.96.0.90',
             'gateway_port': 8950,
             'gateway_origin': 'http://10.96.0.90:8950',
@@ -897,52 +941,52 @@ class ChartsTest(unittest.TestCase):
             'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'app-sandbox'}},
             'podSelector': {'matchLabels': {'aidash-external-agent': 'true'}},
         }, egress_policy['ingress'][0]['from'])
+        # Trusted ACP Pods may reach the release backend Service for direct HTTP control (ADR 0279).
+        backend_policy = select(objects, 'NetworkPolicy', '-backend')['spec']
+        self.assertIn({
+            'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'app-sandbox'}},
+            'podSelector': {'matchLabels': {'aidash-external-agent': 'true'}},
+        }, backend_policy['ingress'][0]['from'])
 
         explicit = dict(execution, egress={'enabled': False},
                         runner={**execution['runner'], 'externalAgentJobs': {
                             **acp, 'gatewayIP': '10.96.0.95', 'gatewayPort': 9000,
                             'gatewayOrigin': 'http://10.96.0.95:9000',
                         }})
-        explicit_objects = render(self.aidash, dict(self.base, execution=explicit), 'app', namespace='tenant-app')
+        explicit_objects = render(self.aidash, dict(self.with_runner_storage, execution=explicit), 'app', namespace='tenant-app')
         explicit_profile = json.loads(select(explicit_objects, 'ConfigMap', '-execution-profile')['data']['profile.json'])
         self.assertEqual(explicit_profile['runner']['external_agent_jobs']['gateway_ip'], '10.96.0.95')
         self.assertEqual(explicit_profile['runner']['external_agent_jobs']['gateway_port'], 9000)
         self.assertEqual(explicit_profile['runner']['external_agent_jobs']['gateway_origin'], 'http://10.96.0.95:9000')
 
         plain = dict(execution, egress={'enabled': False})
-        plain_objects = render(self.aidash, dict(self.base, execution=plain), 'app', namespace='tenant-app')
+        plain_objects = render(self.aidash, dict(self.with_runner_storage, execution=plain), 'app', namespace='tenant-app')
         plain_profile = json.loads(select(plain_objects, 'ConfigMap', '-execution-profile')['data']['profile.json'])
         self.assertNotIn('gateway_ip', plain_profile['runner']['external_agent_jobs'])
 
-    def test_external_agent_snapshots_are_opt_in_and_can_read_their_storage_class(self):
-        acp = {'enabled': True, 'image': 'acp' + DIGEST, 'storageClassName': 'csi-rwop',
-               'proxyIP': '192.0.2.20', 'proxyPort': 3128}
+    def test_external_agent_jobs_reject_retired_csi_volume_clone_fields_and_accept_snapshot_harnesses(self):
+        acp = {'enabled': True, 'image': 'acp' + DIGEST, 'proxyIP': '192.0.2.20', 'proxyPort': 3128}
 
         def objects(settings):
             execution = {'sandboxImage': 'sandbox' + DIGEST,
                          'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST,
                                     'externalAgentJobs': settings},
                          'guard': {'enabled': True, 'image': 'control' + DIGEST}}
-            return render(self.aidash, dict(self.base, execution=execution), 'app', namespace='tenant-app')
+            return render(self.aidash, dict(self.with_runner_storage, execution=execution), 'app', namespace='tenant-app')
 
         def profile(rendered):
             return json.loads(select(rendered, 'ConfigMap', '-execution-profile')['data']['profile.json'])
 
         plain = objects(acp)
-        self.assertNotIn('snapshot_strategy', profile(plain)['runner']['external_agent_jobs'])
+        self.assertNotIn('storage_class', profile(plain)['runner']['external_agent_jobs'])
         self.assertFalse([value for value in plain if value['kind'] == 'ClusterRole'
                           and value['metadata']['name'].endswith('-external-agent-storage')])
 
-        clones = objects({**acp, 'snapshotStrategy': 'csi_clone'})
-        settings = profile(clones)['runner']['external_agent_jobs']
-        self.assertEqual(settings['snapshot_strategy'], 'csi_clone')
-        self.assertEqual(settings['snapshot_harnesses'], [])
-        self.assertEqual(settings['snapshot_wait_seconds'], 120)
-        self.assertEqual(select(clones, 'ClusterRole', '-external-agent-storage')['rules'], [
-            {'apiGroups': ['storage.k8s.io'], 'resources': ['storageclasses'],
-             'resourceNames': ['csi-rwop'], 'verbs': ['get']}])
-        for invalid in ({'snapshotStrategy': 'shared'}, {'snapshotHarnesses': ['gemini']},
-                        {'snapshotWaitSeconds': 0}):
+        with_harnesses = objects({**acp, 'snapshotHarnesses': ['claude_code', 'codex']})
+        self.assertEqual(profile(with_harnesses)['runner']['external_agent_jobs']['snapshot_harnesses'],
+                         ['claude_code', 'codex'])
+        for invalid in ({'storageClassName': 'csi-rwop'}, {'snapshotStrategy': 'csi_clone'},
+                        {'snapshotHarnesses': ['gemini']}, {'snapshotWaitSeconds': 60}):
             with self.subTest(invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
                 objects({**acp, **invalid})
 
@@ -951,9 +995,9 @@ class ChartsTest(unittest.TestCase):
                      'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST},
                      'guard': {'enabled': True, 'image': 'control' + DIGEST},
                      'egress': {'enabled': True, 'clusterIP': '10.96.0.90'}}
-        invalid = [dict(self.base, execution=dict(execution, egress={'enabled': True, 'clusterIP': ''})),
-                   dict(self.base, execution=dict(execution, runner={'enabled': False})),
-                   dict(self.base, execution=execution, providerCredentials={'settings': {
+        invalid = [dict(self.with_runner_storage, execution=dict(execution, egress={'enabled': True, 'clusterIP': ''})),
+                   dict(self.with_runner_storage, execution=dict(execution, runner={'enabled': False})),
+                   dict(self.with_runner_storage, execution=execution, providerCredentials={'settings': {
                        'fingerprint_key': {'env': 'AIDASH_PROVIDER_FINGERPRINT_KEY'},
                        'store': {'kind': 'secret_manager', 'byok_project_id': 'aidash-byok-1', 'environment_id': 'pr-1'},
                        'broker': None, 'tenant_secret_broker': None}})]
@@ -999,7 +1043,7 @@ class ChartsTest(unittest.TestCase):
                     'store': {'kind': 'postgres', 'master_key': {'env': 'AIDASH_PROVIDER_STORE_MASTER_KEY'}},
                     'broker': None, 'tenant_secret_broker': None}
         for descriptor in (postgres, 'postgres'):
-            objects = render(self.aidash, dict(self.base, execution=execution, providerCredentials={'settings': descriptor}))
+            objects = render(self.aidash, dict(self.with_runner_storage, execution=execution, providerCredentials={'settings': descriptor}))
             spec = select(objects, 'Deployment', '-egress')['spec']['template']['spec']
             self.assertFalse(any(v['name'] == 'provider-credentials' for v in spec['volumes']))
             env = {e['name']: e for e in spec['containers'][0]['env']}
@@ -1013,7 +1057,7 @@ class ChartsTest(unittest.TestCase):
             self.assertEqual(env['AIDASH_APP_API_URL']['value'],
                              env['AIDASH_SECRET_ATTACHER_HOST']['value'].join(('http://', ':8080/')))
             self.assertIn(8080, [p['port'] for p in service['ports']])
-        guarded = render(self.aidash, dict(self.base, execution=execution, providerCredentials={'settings': postgres},
+        guarded = render(self.aidash, dict(self.with_runner_storage, execution=execution, providerCredentials={'settings': postgres},
                                            backendIngress={'podSelectors': [{'aidash.run/edge': 'env'}]}))
         gateway = select(guarded, 'Deployment', '-egress')['spec']['selector']['matchLabels']
         gateway = {key: value for key, value in gateway.items() if key != 'aidash.run/egress-ip-group'}
@@ -1025,12 +1069,12 @@ class ChartsTest(unittest.TestCase):
                   'audience': 'pr-1-tsec', 'kid': 'server-key-1'}
         cloud = {'fingerprint_key': {'env': 'AIDASH_PROVIDER_FINGERPRINT_KEY'}, 'store': store,
                  'broker': None, 'tenant_secret_broker': tenant}
-        render(self.aidash, dict(self.base, execution=execution, providerCredentials={'settings': cloud}))
+        render(self.aidash, dict(self.with_runner_storage, execution=execution, providerCredentials={'settings': cloud}))
         for missing in (dict(cloud, tenant_secret_broker=None),
                         dict(cloud, tenant_secret_broker=dict(tenant, audience='pr-1')),
                         dict(cloud, tenant_secret_broker=dict(tenant, audience='develop-tsec'))):
             with self.subTest(descriptor=missing), self.assertRaises(subprocess.CalledProcessError):
-                render(self.aidash, dict(self.base, execution=execution,
+                render(self.aidash, dict(self.with_runner_storage, execution=execution,
                                          providerCredentials={'settings': missing}))
 
     def test_managed_provider_and_gcip_settings_are_validated_and_mounted(self):
@@ -1108,62 +1152,33 @@ class ChartsTest(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             render(self.aidash, dict(values, deployment={'id': 'aidash://fixture'}))
 
-    def test_production_disk_holders_are_statefulsets_that_stateful_ha_fails_over(self):
+    def test_all_standing_workloads_render_as_stateless_deployments_with_zero_pvcs(self):
         execution = {'createNamespaces': True, 'sandboxImage': 'sandbox@sha256:' + 'a' * 64,
                      'runtimeClass': {'create': True},
-                     'runner': {'enabled': True, 'existingSecret': 'runner', 'image': 'trusted-runner' + DIGEST},
+                     'runner': {'enabled': True, 'replicas': 2, 'existingSecret': 'runner', 'image': 'trusted-runner' + DIGEST},
                      'guard': {'enabled': True, 'image': 'trusted-guard' + DIGEST},
                      'installer': {'enabled': True, 'image': 'trusted-installer' + DIGEST}}
-        claims = {'memoryRecovery': {'existingClaim': 'memory-recovery', 'directory': '/var/lib/aidash/memory-recovery/home'},
-                  'capabilities': {'storage': {'existingClaim': 'objects'}}}
-        failover = {'workloadKind': 'StatefulSet', 'highAvailability': {'enabled': True}}
-        values = dict(self.base, execution=execution, environment={'nodeSelector': {'pool': 'execution'}}, **claims)
-        objects = render(self.aidash, dict(values, **failover))
-        names = ['fixture-aidash-server', 'fixture-aidash-worker', 'fixture-execution-runner', 'fixture-nats', 'fixture-postgres']
-        workloads = {value['metadata']['name']: value for value in objects if value['kind'] == 'StatefulSet'}
-        self.assertEqual(sorted(workloads), names)
-        self.assertFalse([value for value in objects if value['kind'] == 'Deployment' and value['metadata']['name'] in names])
-        for name, workload in workloads.items():
-            # One Pod at a time keeps a ReadWriteOnce claim on one Cluster Node.
-            self.assertEqual(workload['spec']['replicas'], 1)
-            self.assertEqual(workload['spec']['serviceName'], name)
-            self.assertEqual(workload['spec']['updateStrategy'], {'type': 'RollingUpdate'})
-            self.assertNotIn('strategy', workload['spec'])
-        # Server and worker share their claims, so they still move together.
-        for role in ('server', 'worker'):
-            terms = workloads[f'fixture-aidash-{role}']['spec']['template']['spec']['affinity']['podAffinity']
-            self.assertEqual(terms['requiredDuringSchedulingIgnoredDuringExecution'][0]['topologyKey'], 'kubernetes.io/hostname')
-        ha = {value['metadata']['name']: value['spec'] for value in objects if value['kind'] == 'HighAvailabilityApplication'}
-        self.assertEqual(sorted(ha), names)
-        for spec in ha.values():
-            self.assertEqual(spec['resourceSelection'], {'resourceKind': 'StatefulSet'})
-            self.assertEqual(spec['policy']['storageSettings'], {'requireRegionalStorage': True})
-            self.assertEqual(spec['policy']['failoverSettings'], {
-                'forceDeleteStrategy': 'AfterNodeUnreachable', 'afterNodeUnreachable': {'afterNodeUnreachableSeconds': 20}})
-        environment = {'postgres': POSTGRES,
-                       'edge': {'hostname': 'fixture.example', 'admissionImage': 'admission' + DIGEST},
-                       'activity': {'existingSecret': 'observer', 'observerImage': 'observer' + DIGEST,
-                                    'collectorImage': 'collector' + DIGEST}}
-        objects = render(self.environment, dict(environment, **failover))
-        edge = select(objects, 'StatefulSet', '-edge')
-        self.assertEqual(edge['spec']['serviceName'], 'fixture-environment-edge')
-        self.assertNotIn('strategy', edge['spec'])
-        self.assertEqual(sorted(value['metadata']['name'] for value in objects if value['kind'] == 'HighAvailabilityApplication'),
-                         ['fixture-environment-edge', 'fixture-environment-nats', 'fixture-environment-postgres'])
-        # Outside production nothing changes: Deployments and no HA resources.
-        for chart, plain in ((self.aidash, values), (self.environment, environment)):
-            objects = render(chart, plain)
-            self.assertFalse([value for value in objects if value['kind'] == 'HighAvailabilityApplication'])
-        self.assertEqual(select(render(self.environment, environment), 'Deployment', '-edge')['spec']['strategy'], {'type': 'Recreate'})
+        values = dict(self.with_runner_storage, execution=execution,
+                      memoryRecovery={'backend': 'gcs', 'bucket': 'fixture-ledger'},
+                      database={'authMode': 'cloud_sql_iam', 'host': '10.40.0.10',
+                                'iamUsers': {k: f'{k}@proj.iam' for k in ('owner', 'server', 'worker', 'egress', 'preview', 'runner', 'memoryRecovery', 'memoryRecoveryPrune')}},
+                      workloadCertificates={'natsReplicas': 3}, activation={'replicas': 3},
+                      environment={'nodeSelector': {'pool': 'execution'}})
+        objects = render(self.aidash, values)
+        self.assertFalse([value for value in objects if value['kind'] in ('StatefulSet', 'HighAvailabilityApplication', 'PersistentVolumeClaim')])
+        deployments = {value['metadata']['name']: value for value in objects if value['kind'] == 'Deployment'}
+        self.assertEqual(deployments['fixture-execution-runner']['spec']['replicas'], 2)
+        self.assertEqual(deployments['fixture-execution-runner']['spec']['strategy']['type'], 'RollingUpdate')
+        self.assertEqual(deployments['fixture-nats']['spec']['replicas'], 3)
+        for name in ('fixture-aidash-server', 'fixture-aidash-worker', 'fixture-execution-runner', 'fixture-nats'):
+            pod = deployments[name]['spec']['template']['spec']
+            self.assertEqual([v for v in pod['volumes'] if 'persistentVolumeClaim' in v], [], name)
 
-    def test_high_availability_needs_statefulsets(self):
-        for chart, values in ((self.aidash, self.base), (self.environment, {'postgres': POSTGRES,
-                              'edge': {'hostname': 'fixture.example', 'admissionImage': 'admission' + DIGEST},
-                              'activity': {'existingSecret': 'observer', 'observerImage': 'observer' + DIGEST,
-                                           'collectorImage': 'collector' + DIGEST}})):
-            for invalid in ({'highAvailability': {'enabled': True}}, {'workloadKind': 'DaemonSet'}):
-                with self.subTest(chart=chart, invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
-                    render(chart, dict(values, **invalid))
+        env_objects = render(self.environment, {'nats': {'replicas': 3}, 'edge': {'hostname': 'fixture.example', 'tlsSecret': 'fixture-tls', 'replicas': 2}})
+        self.assertFalse([value for value in env_objects if value['kind'] in ('StatefulSet', 'HighAvailabilityApplication', 'PersistentVolumeClaim', 'CronJob')])
+        self.assertEqual(select(env_objects, 'Deployment', '-edge')['spec']['replicas'], 2)
+        self.assertEqual(select(env_objects, 'Deployment', '-edge')['spec']['strategy']['type'], 'RollingUpdate')
+        self.assertEqual(select(env_objects, 'Deployment', '-nats')['spec']['replicas'], 3)
 
     def test_shared_task_pod_switch_defaults_off_on_server_and_worker(self):
         for enabled in (False, True):
@@ -1186,7 +1201,7 @@ class ChartsTest(unittest.TestCase):
                               'storageClassName': 'bounded', 'allowDocker': True,
                               'proxy': {'endpoint': 'http://10.96.0.90:8950', 'namespace': 'gateway',
                                         'podSelector': {'app': 'proxy'}}}}
-        objects = render(self.aidash, dict(self.base, execution=execution,
+        objects = render(self.aidash, dict(self.with_runner_storage, execution=execution,
                                            environment={'nodeSelector': {'pool': 'execution'}}))
         self.assertEqual(select(objects, 'RuntimeClass', '-runsc-docker')['handler'], 'runsc-docker')
         self.assertEqual(select(objects, 'Namespace', '-sandbox')['metadata']['labels']['pod-security.kubernetes.io/enforce'], 'privileged')
@@ -1203,12 +1218,12 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(cache, env['AIDASH_NODE_CACHE'])
         for source in ('imageVolume', 'nodeCache'):
             pods = dict(execution['pods'], imageSource=source, warmPoolSize=0)
-            rendered = render(self.aidash, dict(self.base, execution=dict(execution, pods=pods)))
+            rendered = render(self.aidash, dict(self.with_runner_storage, execution=dict(execution, pods=pods)))
             config = json.loads(select(rendered, 'ConfigMap', '-profile')['data']['execution-pods.json'])
             self.assertEqual((config['image_source'], config['warm_pool_size']), (source, 0))
         for invalid in ({'imageSource': 'guess'}, {'warmPoolSize': 17}):
             with self.subTest(invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
-                render(self.aidash, dict(self.base, execution=dict(execution, pods=dict(execution['pods'], **invalid))))
+                render(self.aidash, dict(self.with_runner_storage, execution=dict(execution, pods=dict(execution['pods'], **invalid))))
         self.assertEqual(settings['proxy_selector'], {'app': 'proxy'})
         self.assertTrue(settings['allow_docker'])
         rules = select(objects, 'Role', '-sandbox')['rules']
@@ -1230,7 +1245,7 @@ class ChartsTest(unittest.TestCase):
                      'runner': {'enabled': True, 'existingSecret': 'runner', 'image': 'trusted-runner' + DIGEST},
                      'guard': {'enabled': True, 'image': 'trusted-guard' + DIGEST},
                      'installer': {'enabled': True, 'image': 'trusted-installer' + DIGEST}}
-        objects = render(self.aidash, dict(self.base, execution=execution,
+        objects = render(self.aidash, dict(self.with_runner_storage, execution=execution,
                                            environment={'nodeSelector': {'pool': 'execution'}}))
         binary = '/opt/aidash/aidash-node-guard'
         for role, args in [('-guard', ['watch']), ('-installer', ['gvisor-installer', 'install'])]:
@@ -1270,7 +1285,7 @@ class ChartsTest(unittest.TestCase):
                          {'fixture-sandbox', 'fixture-guard'})
         for clash in ('fixture-guard', 'fixture-sandbox', 'environment'):
             with self.assertRaises(subprocess.CalledProcessError):
-                render(self.aidash, dict(self.base, execution=dict(execution, installerNamespace=clash),
+                render(self.aidash, dict(self.with_runner_storage, execution=dict(execution, installerNamespace=clash),
                                          environment={'nodeSelector': {'pool': 'execution'}}))
         guard = select(objects, 'DaemonSet', '-guard')['spec']['template']['spec']
         # The guard follows the installed label, which is never withdrawn during a
@@ -1295,19 +1310,19 @@ class ChartsTest(unittest.TestCase):
         # A Sentry path the guard cannot see would silently disable its identity check.
         unseen = dict(execution, paths={'sentryBinaries': ['/opt/elsewhere/runsc']})
         with self.assertRaises(subprocess.CalledProcessError):
-            render(self.aidash, dict(self.base, execution=unseen, environment={'nodeSelector': {'pool': 'execution'}}))
+            render(self.aidash, dict(self.with_runner_storage, execution=unseen, environment={'nodeSelector': {'pool': 'execution'}}))
         # The pinned runtime splits the Sentry; without its path no kill could be verified.
         runsc_only = dict(execution, paths={'sentryBinaries': ['/usr/local/bin/runsc']})
         with self.assertRaises(subprocess.CalledProcessError):
-            render(self.aidash, dict(self.base, execution=runsc_only, environment={'nodeSelector': {'pool': 'execution'}}))
+            render(self.aidash, dict(self.with_runner_storage, execution=runsc_only, environment={'nodeSelector': {'pool': 'execution'}}))
         # The Runner's isolation probe goes through this release's guard.
         unguarded = dict(execution, guard={'enabled': False})
         with self.assertRaises(subprocess.CalledProcessError):
-            render(self.aidash, dict(self.base, execution=unguarded, environment={'nodeSelector': {'pool': 'execution'}}))
+            render(self.aidash, dict(self.with_runner_storage, execution=unguarded, environment={'nodeSelector': {'pool': 'execution'}}))
         # Namespace and RuntimeClass overrides that YAML reads as other scalars stay strings.
         quoted = dict(execution, sandboxNamespace='true', trustedNamespace='null', installerNamespace='false',
                       runtimeClass={'create': True, 'name': 'true'})
-        names = render(self.aidash, dict(self.base, execution=quoted, environment={'nodeSelector': {'pool': 'execution'}}))
+        names = render(self.aidash, dict(self.with_runner_storage, execution=quoted, environment={'nodeSelector': {'pool': 'execution'}}))
         self.assertEqual(sorted(value['metadata']['name'] for value in names if value['kind'] == 'Namespace'), ['false', 'null', 'true'])
         self.assertEqual([value['metadata']['name'] for value in names if value['kind'] == 'RuntimeClass'], ['true'])
         runtime_rule = next(rule for rule in select(names, 'ClusterRole', '-runtime')['rules']
@@ -1318,21 +1333,17 @@ class ChartsTest(unittest.TestCase):
                 self.assertIsInstance(value['metadata']['namespace'], str, value['kind'])
             for subject in value.get('subjects', []):
                 self.assertIsInstance(subject['namespace'], str, value['kind'])
-        # Runner Secret selectors and the reused journal claim stay strings too.
-        names = render(self.aidash, dict(self.base, environment={'nodeSelector': {'pool': 'execution'}},
-                                         execution=dict(execution, runner=dict(execution['runner'], existingSecret='true',
-                                                                               tokenKey='null', journal={'existingClaim': 'true'}))))
-        runner_pod = select(names, 'Deployment', '-execution-runner')['spec']['template']['spec']
-        self.assertIn('workload-enrolment', [v['name'] for v in runner_pod['volumes']])
-        journal = next(volume for volume in runner_pod['volumes'] if volume['name'] == 'journal')
-        self.assertEqual(journal['persistentVolumeClaim']['claimName'], 'true')
+        # Runner rejects retired journal PVC configuration (ADR 0278).
+        with self.assertRaises(subprocess.CalledProcessError):
+            render(self.aidash, dict(self.with_runner_storage, environment={'nodeSelector': {'pool': 'execution'}},
+                                     execution=dict(execution, runner=dict(execution['runner'], journal={'existingClaim': 'true'}))))
         # The installer writes the version to one label and `true` to the other; one key cannot hold both.
         with self.assertRaises(subprocess.CalledProcessError):
-            render(self.aidash, dict(self.base, environment={'nodeSelector': {'pool': 'execution'}},
+            render(self.aidash, dict(self.with_runner_storage, environment={'nodeSelector': {'pool': 'execution'}},
                                      execution=dict(execution, gvisor={'installedLabel': 'aidash.run/gvisor'})))
         runner = select(objects, 'Deployment', '-execution-runner')
         self.assertEqual(runner['spec']['replicas'], 1)
-        self.assertEqual(runner['spec']['strategy']['type'], 'Recreate')
+        self.assertEqual(runner['spec']['strategy']['type'], 'RollingUpdate')
         self.assertEqual(runner['spec']['template']['spec']['containers'][0]['image'], 'trusted-runner' + DIGEST)
         profile = json.loads(select(objects, 'ConfigMap', '-execution-profile')['data']['profile.json'])
         self.assertEqual(profile['processes'], 128)
@@ -1348,10 +1359,10 @@ class ChartsTest(unittest.TestCase):
             'matchExpressions': [{'key': 'app.kubernetes.io/component', 'operator': 'In',
                                   'values': ['server', 'worker', 'migration']}]}}],
             'ports': [{'protocol': 'TCP', 'port': 8949}]})
-        collector = dict(execution, runner=dict(execution['runner'], ingress={'podSelectors': [{'aidash.run/activity': 'env'}]}))
-        policy = select(render(self.aidash, dict(self.base, execution=collector, environment={'nodeSelector': {'pool': 'execution'}})),
+        collector = dict(execution, runner=dict(execution['runner'], ingress={'podSelectors': [{'aidash.run/peer': 'env'}]}))
+        policy = select(render(self.aidash, dict(self.with_runner_storage, execution=collector, environment={'nodeSelector': {'pool': 'execution'}})),
                         'NetworkPolicy', '-execution-runner')['spec']
-        self.assertEqual(policy['ingress'][0]['from'][1:], [{'podSelector': {'matchLabels': {'aidash.run/activity': 'env'}}}])
+        self.assertEqual(policy['ingress'][0]['from'][1:], [{'podSelector': {'matchLabels': {'aidash.run/peer': 'env'}}}])
 
     def test_installer_needs_a_selector_guard_state_is_per_release_and_process_floor(self):
         execution = {'createNamespaces': True, 'sandboxImage': 'sandbox@sha256:' + 'a' * 64,
@@ -1402,7 +1413,7 @@ class ChartsTest(unittest.TestCase):
                 # The Runner always requires its release's guard.
                 execution['guard'] = {'enabled': True, 'image': 'guard' + DIGEST}
             execution.setdefault(component, {}).update(enabled=True, image='trusted:latest')
-            values = dict(self.base, execution=execution, environment={'nodeSelector': {'pool': 'execution'}})
+            values = dict(self.with_runner_storage, execution=execution, environment={'nodeSelector': {'pool': 'execution'}})
             with self.subTest(component=component):
                 with self.assertRaises(subprocess.CalledProcessError):
                     render(self.aidash, values)
@@ -1412,21 +1423,15 @@ class ChartsTest(unittest.TestCase):
         render(self.aidash, self.base)
 
     def test_environment_trusted_images_must_be_pinned_by_digest(self):
-        values = {'postgres': POSTGRES,
-                  'edge': {'hostname': 'fixture.example', 'admissionImage': 'admission' + DIGEST},
-                  'activity': {'existingSecret': 'observer', 'observerImage': 'observer' + DIGEST,
-                               'collectorImage': 'collector' + DIGEST}}
+        values = {'edge': {'hostname': 'fixture.example', 'tlsSecret': 'fixture-tls'}}
         objects = render(self.environment, values)
-        # Shipped Caddy and NATS defaults are digest pinned too: one receives all public
-        # traffic, the other runs with the retained JetStream volume.
-        for kind, suffix, index in (('Deployment', '-edge', 0), ('StatefulSet', '-nats', 0)):
-            container = select(objects, kind, suffix)['spec']['template']['spec']['containers'][index]
+        # Shipped Caddy and NATS defaults are digest pinned.
+        for suffix in ('-edge', '-nats'):
+            container = select(objects, 'Deployment', suffix)['spec']['template']['spec']['containers'][0]
             self.assertRegex(container['image'], r'@sha256:[0-9a-f]{64}$')
         values = dict(values, nats={'image': 'nats' + DIGEST})
         render(self.environment, values)
-        for section, key in (('edge', 'admissionImage'), ('edge', 'caddyImage'),
-                             ('activity', 'observerImage'), ('activity', 'collectorImage'),
-                             ('postgres', 'image'), ('nats', 'image')):
+        for section, key in (('edge', 'caddyImage'), ('nats', 'image')):
             with self.subTest(section=section, image=key):
                 mutable = dict(values, **{section: dict(values[section], **{key: 'image:latest'})})
                 with self.assertRaises(subprocess.CalledProcessError):
@@ -1438,7 +1443,7 @@ class ChartsTest(unittest.TestCase):
         base = {'sandboxImage': 'sandbox' + DIGEST, 'runner': runner, 'guard': guard}
 
         def accepted(release='fixture', **execution):
-            render(self.aidash, dict(self.base, execution=dict(base, **execution)), release)
+            render(self.aidash, dict(self.with_runner_storage, execution=dict(base, **execution)), release)
 
         accepted()
         # The Runner Service is `<release>-execution-runner`; a DNS label holds 63 characters.
@@ -1448,7 +1453,7 @@ class ChartsTest(unittest.TestCase):
         # Execution Pods resize pod-level requests in place, which needs Kubernetes 1.37.
         for version, ok in (('1.36.9', False), ('1.37.0', True), ('v1.37.1-gke.1000', True)):
             with self.subTest(kube_version=version):
-                values = dict(self.base, execution=base)
+                values = dict(self.with_runner_storage, execution=base)
                 if ok:
                     render(self.aidash, values, kube_version=version)
                 else:
@@ -1476,99 +1481,53 @@ class ChartsTest(unittest.TestCase):
                         accepted(limits={limit: value})
         # The installer only writes the runtime under /usr/local/bin.
         installer = {'enabled': True, 'image': 'installer' + DIGEST}
-        values = dict(self.base, environment={'nodeSelector': {'pool': 'execution'}})
+        values = dict(self.with_runner_storage, environment={'nodeSelector': {'pool': 'execution'}})
         render(self.aidash, dict(values, execution=dict(base, installer=installer)))
         with self.assertRaises(subprocess.CalledProcessError):
             render(self.aidash, dict(values, execution=dict(base, installer=installer, paths={'runsc': '/opt/bin/runsc'})))
 
-    def test_gcp_persistence_local_lb_private_admission_and_activity(self):
-        values = {'postgres': POSTGRES,
-            'edge': {'hostname': 'fixture.example', 'admissionImage': 'admission' + DIGEST},
-            'activity': {'existingSecret': 'observer', 'observerImage': 'observer' + DIGEST,
-                         'collectorImage': 'collector' + DIGEST}}
+    def test_gcp_environment_renders_stateless_nats_and_caddy_edge_with_zero_pvcs(self):
+        values = {'edge': {'hostname': 'fixture.example', 'tlsSecret': 'fixture-edge-tls'}}
         objects = render(self.environment, values)
-        # Releases share one cluster; StorageClass and the preview TLS PV are controller-owned.
         cluster_scoped = ('StorageClass', 'PersistentVolume', 'Namespace', 'ClusterRole', 'ClusterRoleBinding')
         self.assertEqual([value['kind'] for value in objects if value['kind'] in cluster_scoped], [])
-        for role in ('postgres', 'nats'):
-            state = select(objects, 'StatefulSet', '-' + role)['spec']
-            self.assertEqual(state['replicas'], 1)
-            self.assertEqual(state['persistentVolumeClaimRetentionPolicy'], {'whenDeleted': 'Retain', 'whenScaled': 'Retain'})
-            self.assertEqual(state['volumeClaimTemplates'][0]['spec']['accessModes'], ['ReadWriteOnce'])
-            self.assertEqual(state['volumeClaimTemplates'][0]['spec']['storageClassName'], 'aidash-retain')
-        # The controller's migration Job reaches the dependencies alongside server and worker;
-        # the activity observer reaches only PostgreSQL, never the unauthenticated NATS port.
-        application, egress, observer, maintenance = select(objects, 'NetworkPolicy', '-dependencies')['spec']['ingress']
+        self.assertFalse(any(value['kind'] in ('StatefulSet', 'PersistentVolumeClaim', 'CronJob', 'HighAvailabilityApplication') for value in objects))
+
+        nats = select(objects, 'Deployment', '-nats')['spec']
+        self.assertEqual(nats['replicas'], 1)
+        self.assertEqual([v for v in nats['template']['spec']['volumes'] if 'persistentVolumeClaim' in v], [])
+        # NATS accepts only same-namespace server, worker, and migration traffic on 4222.
+        (application,) = select(objects, 'NetworkPolicy', '-dependencies')['spec']['ingress']
         self.assertEqual(application['from'], [{'podSelector': {'matchExpressions': [
             {'key': 'app.kubernetes.io/component', 'operator': 'In', 'values': ['server', 'worker', 'migration']}]}}])
-        self.assertEqual(application['ports'], [{'protocol': 'TCP', 'port': 5432}, {'protocol': 'TCP', 'port': 4222}])
-        self.assertEqual(egress['from'], [{'podSelector': {'matchLabels': {'app.kubernetes.io/component': 'egress'}}}])
-        self.assertEqual(egress['ports'], [{'protocol': 'TCP', 'port': 5432}])
-        postgres = select(objects, 'StatefulSet', '-postgres')['spec']['template']['spec']['containers'][0]
-        self.assertEqual(postgres['args'], ['-c', 'shared_buffers=256MB', '-c', 'max_connections=588'])
-        self.assertEqual(postgres['resources']['limits']['memory'], '8Gi')
-        self.assertEqual(postgres['resources']['requests']['memory'], '256Mi')
-        for memory, maximum in (('4097Mi', 281), ('8G', 546), ('8.589934592e9', 588)):
-            with self.subTest(memory=memory):
-                resized = render(self.environment, dict(values, postgres=dict(POSTGRES, resources={
-                    'limits': {'memory': memory},
-                })))
-                postgres = select(resized, 'StatefulSet', '-postgres')['spec']['template']['spec']['containers'][0]
-                self.assertEqual(postgres['args'], ['-c', 'shared_buffers=256MB', '-c', f'max_connections={maximum}'])
-        self.assertEqual(observer['from'], [{'podSelector': {'matchLabels': {'aidash.run/activity': 'fixture'}}}])
-        self.assertEqual(observer['ports'], [{'protocol': 'TCP', 'port': 5432}])
-        self.assertEqual(maintenance['ports'], [{'protocol': 'TCP', 'port': 5432}])
-        # A preview edge mounts the controller-bound shared TLS claim instead of its own.
-        own = select(objects, 'PersistentVolumeClaim', '-tls')
-        self.assertEqual(own['metadata']['annotations'], {'helm.sh/resource-policy': 'keep'})
-        preview = render(self.environment, dict(values, edge=dict(values['edge'], existingTlsClaim='preview-tls')))
-        self.assertFalse(any(value['kind'] == 'PersistentVolumeClaim' for value in preview))
-        tls = next(volume for volume in select(preview, 'Deployment', '-edge')['spec']['template']['spec']['volumes']
-                   if volume['name'] == 'tls')
-        self.assertEqual(tls['persistentVolumeClaim']['claimName'], 'preview-tls')
+        self.assertEqual(application['ports'], [{'protocol': 'TCP', 'port': 4222}])
+
+        # Production 3-Pod NATS cluster adds Raft peer ingress on 6222 and cluster routes.
+        prod_objects = render(self.environment, {**values, 'nats': {'replicas': 3}})
+        prod_nats = select(prod_objects, 'Deployment', '-nats')['spec']
+        self.assertEqual(prod_nats['replicas'], 3)
+        prod_env = {e['name']: e.get('value') for e in prod_nats['template']['spec']['containers'][0]['env']}
+        self.assertEqual(prod_env['AIDASH_NATS_CLUSTER_ROUTES'], 'nats://fixture-environment-nats.environment.svc:6222')
+        self.assertEqual(len(select(prod_objects, 'NetworkPolicy', '-dependencies')['spec']['ingress']), 2)
+
+        # Edge terminates TLS from a required read-only Secret and runs only Caddy (no admission/activity).
+        with self.assertRaises(subprocess.CalledProcessError):
+            render(self.environment, {'edge': {'hostname': 'fixture.example'}})
         service = select(objects, 'Service', '-edge')
         self.assertEqual(service['spec']['externalTrafficPolicy'], 'Local')
         self.assertEqual([port['port'] for port in service['spec']['ports']], [80, 443])
-        # Desired admission is controller-owned (kube.ADMISSION): mounted optionally and
-        # read-only, never rendered, so neither install nor upgrade resets it.
-        named = render(self.environment, values, 'env')
-        self.assertFalse(any(value['kind'] == 'ConfigMap' and value['metadata']['name'].endswith('-admission')
-                             for value in named))
-        pod = select(named, 'Deployment', '-edge')['spec']['template']['spec']
-        state = next(volume for volume in pod['volumes'] if volume['name'] == 'admission-state')
-        self.assertEqual(state['configMap'], {'name': 'env-environment-admission', 'optional': True})
-        admission = next(container for container in pod['containers'] if container['name'] == 'admission')
-        self.assertIn({'name': 'admission-state', 'mountPath': '/etc/aidash-admission', 'readOnly': True},
-                      admission['volumeMounts'])
-        caddy = next(container for container in pod['containers'] if container['name'] == 'caddy')
-        self.assertNotIn('admission-state', [mount['name'] for mount in caddy['volumeMounts']])
-        # The last meaningful request survives an admission-container restart on a small
-        # emptyDir that only the admission container (not Caddy) can write.
-        persisted = next(volume for volume in pod['volumes'] if volume['name'] == 'activity-state')
-        self.assertEqual(persisted['emptyDir'], {'sizeLimit': '1Mi'})
-        self.assertIn({'name': 'activity-state', 'mountPath': '/var/lib/aidash-activity'}, admission['volumeMounts'])
-        self.assertNotIn('activity-state', [mount['name'] for mount in caddy['volumeMounts']])
-        conf = select(named, 'ConfigMap', '-edge')['data']['admission.conf']
-        # One stamp file, restored at start and replaced only by the serialized fold.
-        self.assertEqual(conf.count('/var/lib/aidash-activity/last_active'), 1)
-        self.assertEqual(conf.count('require("aidash_activity").persist()'), 2)
-        self.assertEqual(conf.count('os.rename('), 1)
-        self.assertIn('io.open("/etc/aidash-admission/state", "r")', conf)
-        self.assertIn('ngx.shared.aidash_activity:set("closed", not open)', conf)
-        job = select(objects, 'CronJob', '-activity')['spec']
-        self.assertEqual(job['schedule'], '* * * * *')
-        self.assertEqual(job['concurrencyPolicy'], 'Forbid')
+        pod = select(objects, 'Deployment', '-edge')['spec']['template']['spec']
+        self.assertEqual([c['name'] for c in pod['containers']], ['caddy'])
+        tls = next(volume for volume in pod['volumes'] if volume['name'] == 'edge-tls')
+        self.assertEqual(tls['secret'], {'secretName': 'fixture-edge-tls', 'defaultMode': 256})
         for value in objects:
-            if value['kind'] in ('Deployment', 'StatefulSet'):
+            if value['kind'] == 'Deployment':
                 pod = value['spec']['template']['spec']
                 self.assertFalse(pod['hostNetwork'])
                 self.assertTrue(all(term.get('tolerationSeconds', 30) < 300 for term in pod['tolerations']))
 
-    def test_edge_proxies_only_the_selected_firebase_sign_in_helper_ahead_of_admission(self):
-        values = {'postgres': POSTGRES,
-            'edge': {'hostname': 'fixture.example', 'admissionImage': 'admission' + DIGEST},
-            'activity': {'existingSecret': 'observer', 'observerImage': 'observer' + DIGEST,
-                         'collectorImage': 'collector' + DIGEST}}
+    def test_edge_proxies_only_the_selected_firebase_sign_in_helper_directly_to_backend(self):
+        values = self.env_base
 
         def edge(**selected):
             objects = render(self.environment, dict(values, edge=dict(values['edge'], **selected)))
@@ -1576,15 +1535,8 @@ class ChartsTest(unittest.TestCase):
             return select(objects, 'ConfigMap', '-edge')['data']['Caddyfile'], annotations['checksum/config']
 
         plain, plain_checksum = edge()
-        self.assertIn(
-            'fixture.example {\n'
-            '  header >Referrer-Policy no-referrer\n'
-            '  header +Content-Security-Policy "frame-ancestors \'none\'"\n'
-            '  header >X-Frame-Options DENY\n'
-            '  reverse_proxy 127.0.0.1:8088\n'
-            '}',
-            plain,
-        )
+        self.assertIn('tls /etc/aidash-edge-tls/tls.crt /etc/aidash-edge-tls/tls.key', plain)
+        self.assertIn('reverse_proxy http://aidash-backend:8080 {', plain)
         self.assertIn('@origin host fixture.example', plain)
         self.assertIn('respond 404', plain)
         self.assertEqual(edge(firebaseProject=''), (plain, plain_checksum))
@@ -1598,18 +1550,14 @@ class ChartsTest(unittest.TestCase):
         for directive in ('header_up Host {upstream_hostport}', 'header_up -Cookie',
                           'header_up -Authorization', 'header_down -Set-Cookie'):
             self.assertIn(directive, helper)
-        self.assertNotIn('127.0.0.1:8088', helper)
-        self.assertIn('reverse_proxy 127.0.0.1:8088', application)
+        self.assertNotIn('aidash-backend:8080', helper)
+        self.assertIn('reverse_proxy http://aidash-backend:8080 {', application)
         for invalid in ('Aidash-Fixture', 'aidash-fixture.evil.example {', 'x'):
             with self.subTest(project=invalid), self.assertRaises(subprocess.CalledProcessError):
                 edge(firebaseProject=invalid)
 
-    def test_environment_labels_stay_strings_and_edge_keeps_no_file_access_log(self):
-        values = {'postgres': POSTGRES,
-                  'edge': {'hostname': 'fixture.example', 'admissionImage': 'admission' + DIGEST},
-                  'activity': {'existingSecret': 'observer', 'observerImage': 'observer' + DIGEST,
-                               'collectorImage': 'collector' + DIGEST}}
-        # Valid release names that YAML would otherwise read as booleans or null.
+    def test_environment_labels_stay_strings(self):
+        values = self.env_base
         for release in ('true', 'null'):
             with self.subTest(release=release):
                 objects = render(self.environment, values, release)
@@ -1621,84 +1569,16 @@ class ChartsTest(unittest.TestCase):
                         if isinstance(labels, dict):
                             self.assertTrue(all(isinstance(label, str) for label in labels.values()
                                                 if not isinstance(label, dict)), (value['kind'], labels))
-                policy = select(objects, 'NetworkPolicy', '-dependencies')['spec']
-                self.assertIn({'podSelector': {'matchLabels': {'aidash.run/activity': release}}},
-                              policy['ingress'][2]['from'])
-        # A release namespace that YAML would read as a boolean stays a string too.
-        objects = render(self.environment, values, namespace='true')
-        binding = select(objects, 'RoleBinding', '-activity')
-        self.assertEqual([subject['namespace'] for subject in binding['subjects']], ['true'])
-        # Configurable Secret and StorageClass names stay strings too.
-        names = dict(values, postgres=dict(POSTGRES, existingSecret='true'),
-                     activity=dict(values['activity'], existingSecret='null'),
-                     storage={'className': 'true'})
-        objects = render(self.environment, names)
-        postgres = select(objects, 'StatefulSet', '-postgres')['spec']
-        self.assertNotIn('envFrom', postgres['template']['spec']['containers'][0])
-        self.assertEqual(postgres['volumeClaimTemplates'][0]['spec']['storageClassName'], 'true')
-        self.assertEqual(select(objects, 'PersistentVolumeClaim', '-tls')['spec']['storageClassName'], 'true')
-        collector = select(objects, 'CronJob', '-activity')['spec']['jobTemplate']['spec']['template']['spec']
-        references = [variable['valueFrom']['secretKeyRef']['name']
-                      for container in collector['initContainers'] + collector['containers']
-                      for variable in container.get('env', []) if 'secretKeyRef' in variable.get('valueFrom', {})]
-        self.assertEqual(references, [])
-        admission = next(value['data']['admission.conf'] for value in render(self.environment, values)
-                         if value['kind'] == 'ConfigMap' and 'admission.conf' in value.get('data', {}))
-        logs = [line.strip() for line in admission.splitlines() if line.strip().startswith('access_log')]
-        self.assertEqual(logs, ['access_log off;', 'access_log off;'])
 
     def test_environment_names_fit_kubernetes_limits(self):
-        values = {'postgres': POSTGRES,
-                  'edge': {'hostname': 'fixture.example', 'admissionImage': 'admission' + DIGEST},
-                  'activity': {'existingSecret': 'observer', 'observerImage': 'observer' + DIGEST,
-                               'collectorImage': 'collector' + DIGEST}}
+        values = self.env_base
         objects = render(self.environment, values, 'r' * 31)
         for value in objects:
             name = value['metadata']['name']
-            # StatefulSets and CronJobs append 11 controller-generated characters.
-            limit = 52 if value['kind'] in ('StatefulSet', 'CronJob') else 63
-            if value['kind'] in ('Service', 'StatefulSet', 'CronJob', 'Deployment', 'ConfigMap'):
-                self.assertLessEqual(len(name), limit, (value['kind'], name))
-        self.assertEqual(len(select(objects, 'Service', '-environment-postgres')['metadata']['name']), 52)
+            if value['kind'] in ('Service', 'Deployment', 'ConfigMap'):
+                self.assertLessEqual(len(name), 63, (value['kind'], name))
         with self.assertRaises(subprocess.CalledProcessError):
             render(self.environment, values, 'r' * 32)
-
-    def test_only_the_activity_collector_receives_the_patch_token(self):
-        values = {'postgres': POSTGRES,
-                  'edge': {'hostname': 'fixture.example', 'admissionImage': 'admission' + DIGEST},
-                  'activity': {'existingSecret': 'observer', 'observerImage': 'observer' + DIGEST,
-                               'collectorImage': 'collector' + DIGEST}}
-        job = select(render(self.environment, values), 'CronJob', '-activity')
-        pod = job['spec']['jobTemplate']['spec']['template']['spec']
-        self.assertIs(pod['automountServiceAccountToken'], False)
-        api = next(volume for volume in pod['volumes'] if volume['name'] == 'api')
-        sources = api['projected']['sources']
-        self.assertEqual([next(iter(source)) for source in sources],
-                         ['serviceAccountToken', 'configMap', 'downwardAPI'])
-        account = '/var/run/secrets/kubernetes.io/serviceaccount'
-        (enrol, observer), (collector,) = pod['initContainers'], pod['containers']
-        self.assertEqual(enrol['command'][-1], 'prepare')
-        self.assertIn('enrolment', [m['name'] for m in enrol['volumeMounts']])
-        self.assertNotIn(api['name'], [mount['name'] for mount in observer['volumeMounts']])
-        self.assertIn({'name': api['name'], 'mountPath': account, 'readOnly': True}, collector['volumeMounts'])
-        # A failed observer must not fail the Pod: the collector still runs, finds no
-        # database evidence and publishes its busy snapshot. Success is renamed whole.
-        script = observer['command'][2]
-        self.assertEqual(observer['command'][:2], ['sh', '-c'])
-        for released, status, published in ((False, 0, False), (True, 1, False), (True, 0, True)):
-            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                (root / 'bin').mkdir()
-                (root / 'snapshot').mkdir()
-                if released:
-                    (root / 'observe').touch()
-                fake = root / 'bin/aidash-infra-observer'
-                fake.write_text(f'#!/bin/sh\necho partial\nexit {status}\n')
-                fake.chmod(0o755)
-                result = subprocess.run(['sh', '-c', script.replace('/snapshot', str(root / 'snapshot')).replace('/run/aidash/workload', str(root))],
-                                        env=dict(os.environ, PATH=f'{root / "bin"}:{os.environ["PATH"]}'))
-                self.assertEqual(result.returncode, 0)
-                self.assertEqual((root / 'snapshot/database.json').exists(), published)
 
 
     def test_preview_gateway_renders_apart_with_a_wildcard_ingress_and_sandbox_policy(self):
@@ -1745,7 +1625,7 @@ class ChartsTest(unittest.TestCase):
                      'runtimeClass': {'create': True, 'name': 'fixture-runsc'},
                      'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST},
                      'guard': {'enabled': True, 'image': 'control' + DIGEST}}
-        values = {**self.base,
+        values = {**self.with_runner_storage,
                   'preview': {'enabled': True, 'domain': 'aidashusercontent.app', 'inProcess': False,
                               'podPort': 3000, 'limits': {'idle_seconds': 600, 'absolute_seconds': 3600}},
                   'execution': execution}
@@ -1780,7 +1660,7 @@ class MetadataServerEgressTest(unittest.TestCase):
     # Dataplane V2 enforces policy before the DNAT, Calico after it, so both must be blocked.
     metadata = tuple(ipaddress.ip_address(address) for address in ('169.254.169.254', '169.254.169.252'))
     workloads = ('-aidash-server', '-aidash-worker', '-frontend', '-execution-runner', '-installer', '-guard',
-                 '-environment-postgres', '-environment-nats', '-environment-edge', '-environment-activity')
+                 '-environment-nats', '-environment-edge')
     allowlist = frozenset({'server', 'worker'})
     label = 'aidash.run/metadata-server'
     aidash = ChartsTest.aidash
@@ -1820,13 +1700,10 @@ class MetadataServerEgressTest(unittest.TestCase):
                      'runner': {'enabled': True, 'existingSecret': 'runner', 'image': 'runner' + digest},
                      'guard': {'enabled': True, 'image': 'guard' + digest},
                      'installer': {'enabled': True, 'image': 'installer' + digest}}
-        application = render(self.aidash, dict(ChartsTest.base, execution=execution,
-                                               memoryRecovery={'existingClaim': 'ledger'},
+        application = render(self.aidash, dict(ChartsTest.with_runner_storage, execution=execution,
+                                               memoryRecovery={'backend': 's3', 'bucket': 'fixture-ledger'},
                                                environment={'nodeSelector': {'pool': 'execution'}}))
-        dependencies = render(self.environment, {
-            'postgres': POSTGRES, 'edge': {'hostname': 'fixture.example', 'admissionImage': 'admission' + digest},
-            'activity': {'existingSecret': 'observer', 'observerImage': 'observer' + digest,
-                         'collectorImage': 'collector' + digest}})
+        dependencies = render(self.environment, ChartsTest.env_base)
         return application, dependencies
 
     def test_policy_selects_every_workload_except_server_and_worker(self):
@@ -1894,9 +1771,7 @@ class MetadataServerEgressTest(unittest.TestCase):
             labels = select(objects, 'Deployment', '-aidash-' + role)['spec']['template']['metadata']['labels']
             self.assertEqual(labels[self.label], 'allowed')
         environment = render(self.environment, {
-            'metadataServerEgress': {'enabled': False}, 'postgres': POSTGRES,
-            'edge': {'hostname': 'fixture.example', 'admissionImage': 'admission@sha256:' + 'b' * 64},
-            'activity': {'enabled': False}})
+            'metadataServerEgress': {'enabled': False}, **ChartsTest.env_base})
         self.assertFalse(any('metadata-egress' in value['metadata']['name'] for value in environment))
 
     def test_no_aidash_pod_uses_the_host_network(self):
@@ -1919,215 +1794,6 @@ class MetadataServerEgressTest(unittest.TestCase):
         self.assertFalse(self.selects(selector, {self.label: 'allowed'}))
         self.assertFalse(self.selects(selector, {self.label: ''}))
 
-
-class ActivityTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        spec = importlib.util.spec_from_file_location('activity', ROOT / 'enterprise/infra/gcp/helm/environment/files/activity.py')
-        cls.activity = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.activity)
-
-    def summary(self, receipts):
-        # Stand-in for the observer: a fixed-size count and digest of the receipt IDs.
-        return {'completed_transfers_count': len(receipts), 'completed_transfers_digest': self.activity.digest(receipts)}
-
-    def combine(self, previous, counts=None, transfers=None, completion=0):
-        return self.activity.combine(
-            dict(self.summary(transfers or []), protocol='aidash-infra-activity/1', counts=counts or {},
-                 last_work_completed=completion), {'inflight': 0, 'last_active': 0, 'closed': False},
-            {'protocol': 'aidash-runner-activity/1', 'counts': {'runner': 0}}, previous, 10000)
-
-    def test_seal_release_names_its_own_job_and_requires_five_minutes(self):
-        job = 'seal-' + 'a' * 32
-        for released, remaining, expect in ((True, 300, True), (True, 299, False), (False, 3600, False)):
-            with self.subTest(released=released, remaining=remaining):
-                recorded = []
-                def request(_url, _token, recorded=recorded, released=released, **kwargs):
-                    if kwargs.get('method') == 'PATCH':
-                        recorded.append(json.loads(kwargs['data'])['data'])
-                    return {'data': {'released.' + (job if released else 'seal-b'): 'true'}}
-                with (patch.object(self.activity, 'configmap', return_value=('url', 'token', None)),
-                      patch.object(self.activity, 'request', request),
-                      patch.object(self.activity.time, 'monotonic', side_effect=[0, 1, 2, 481]),
-                      patch.object(self.activity.time, 'sleep'),
-                      patch.object(self.activity.time, 'time', return_value=100)):
-                    self.assertEqual(self.activity.await_release(job, 100 + remaining), expect)
-                self.assertEqual(recorded, [{'prepared.' + job: 'true'}])
-        with patch.object(self.activity, 'configmap', side_effect=AssertionError('minute Job does not wait')):
-            self.assertTrue(self.activity.await_release('env-environment-activity-123', self.activity.time.time() + 3600))
-
-    def test_observation_gap_blocks_stop_and_renews_full_idle_interval(self):
-        for previous in ({}, {'observed_at': 9700, 'last_active': 5000, 'busy': False}):
-            result = self.combine(previous)
-            self.assertTrue(result['busy'])
-            self.assertTrue(result['observation_gap'])
-            self.assertEqual(result['last_active'], 10000)
-
-    def test_completion_transfers_and_busy_history_keep_idle_fencing(self):
-        previous = {'observed_at': 9950, 'last_active': 5000, 'busy': False}
-        self.assertEqual(self.combine(previous, completion=9990)['last_active'], 9990)
-        self.assertEqual(self.combine(previous, transfers=['new'])['last_active'], 10000)
-        self.assertFalse(self.combine(previous, counts={'database_work': 1})['busy'])
-        self.assertTrue(self.combine(previous, counts={'leases': 1})['busy'])
-        self.assertEqual(self.combine(dict(previous, busy=True))['last_active'], 10000)
-
-    def test_missing_database_evidence_publishes_a_busy_snapshot(self):
-        idle = {'protocol': 'aidash-infra-activity/1', 'busy': False, 'observed_at': 9990, 'last_active': 5000}
-        patches = []
-
-        def request(url, token=None, *, data=None, method=None, context=None):
-            if method == 'PATCH':
-                patches.append(json.loads(data))
-                return {}
-            if url.endswith('/configmaps/activity'):
-                return {'metadata': {'resourceVersion': '7'}, 'data': {'snapshot.json': json.dumps(idle)}}
-            return {'inflight': 0, 'last_active': 0, 'closed': False}
-
-        environment = {'KUBERNETES_SERVICE_HOST': 'api', 'KUBERNETES_SERVICE_PORT': '443',
-                       'ACTIVITY_CONFIGMAP': 'activity', 'EDGE_ACTIVITY_ENDPOINT': 'http://edge',
-                       'RUNNER_SERVICE': 'runner', 'WORKLOAD_CELL': 'default'}
-        # The observer init container exited without writing /snapshot/database.json.
-        with (patch.dict(os.environ, environment),
-              patch.object(Path, 'is_file', return_value=True),
-              patch.object(self.activity, 'request', request),
-              patch.object(self.activity.ssl, 'create_default_context'),
-              patch.object(Path, 'read_text', return_value='value'),
-              patch.object(Path, 'read_bytes', side_effect=FileNotFoundError('database.json'))):
-            self.activity.main()
-        (published,) = patches
-        self.assertEqual(published['metadata'], {'resourceVersion': '7'})
-        snapshot = json.loads(published['data']['snapshot.json'])
-        self.assertTrue(snapshot['busy'])
-        self.assertTrue(snapshot['observation_gap'])
-
-    def test_concurrent_publication_recombines_against_the_winner(self):
-        # The minute CronJob and the controller's seal Job race on one resourceVersion.
-        database = dict(self.summary([]), protocol='aidash-infra-activity/1', counts={'runs': 0},
-                        last_work_completed=0)
-        snapshots = [('7', {'protocol': 'aidash-infra-activity/1', 'busy': True, 'observed_at': 9900}),
-                     ('8', {'protocol': 'aidash-infra-activity/1', 'busy': False, 'observed_at': 9990,
-                            'last_active': 5000, 'completed_transfers_digest': self.activity.digest([])})]
-        environment = {'KUBERNETES_SERVICE_HOST': 'api', 'KUBERNETES_SERVICE_PORT': '443',
-                       'ACTIVITY_CONFIGMAP': 'activity', 'EDGE_ACTIVITY_ENDPOINT': 'http://edge',
-                       'RUNNER_SERVICE': 'runner', 'WORKLOAD_CELL': 'default'}
-        for conflicts, code in ((1, 409), (3, 409), (1, 500)):
-            with self.subTest(conflicts=conflicts, code=code):
-                reads, patches = [], []
-
-                # Bind this subTest's state as defaults; a closure would read the loop's latest values.
-                def request(url, token=None, *, data=None, method=None, context=None,
-                            reads=reads, patches=patches, conflicts=conflicts, code=code):
-                    if method == 'PATCH':
-                        patches.append(json.loads(data))
-                        if len(patches) <= conflicts:
-                            raise self.activity.urllib.error.HTTPError(url, code, 'conflict', {}, None)
-                        return {}
-                    if url.endswith('/configmaps/activity'):
-                        version, snapshot = snapshots[min(len(reads), 1)]
-                        reads.append(version)
-                        return {'metadata': {'resourceVersion': version}, 'data': {'snapshot.json': json.dumps(snapshot)}}
-                    if url.endswith('/v1/activity'):
-                        return {'protocol': 'aidash-runner-activity/1', 'counts': {'runner': 0}}
-                    return {'inflight': 0, 'last_active': 0, 'closed': True}
-
-                with (patch.dict(os.environ, environment),
-                      patch.object(Path, 'is_file', return_value=True),
-              patch.object(self.activity, 'request', request),
-                      patch.object(self.activity.ssl, 'create_default_context'),
-                      patch.object(self.activity, 'runner_activity', side_effect=lambda: request('https://runner/v1/activity')),
-                      patch.object(self.activity.time, 'time', return_value=10000),
-                      patch.object(Path, 'read_text', return_value='value'),
-                      patch.object(Path, 'read_bytes', return_value=json.dumps(database).encode())):
-                    if conflicts == 1 and code == 409:
-                        self.activity.main()
-                    else:
-                        with self.assertRaises(self.activity.urllib.error.HTTPError):
-                            self.activity.main()
-                if code != 409:
-                    self.assertEqual(len(patches), 1)
-                    continue
-                if conflicts == 3:
-                    self.assertEqual(len(patches), self.activity.PUBLISH_ATTEMPTS)
-                    continue
-                self.assertEqual([item['metadata']['resourceVersion'] for item in patches], ['7', '8'])
-                published = json.loads(patches[-1]['data']['snapshot.json'])
-                # Combined against the winner's idle snapshot, not the stale busy one.
-                self.assertFalse(published['busy'])
-                self.assertFalse(published['observation_gap'])
-                self.assertEqual(published['last_active'], 5000)
-                self.assertEqual(published['observed_at'], 10000)
-
-    def test_persisted_snapshot_keeps_a_bounded_transfer_digest(self):
-        previous = {'observed_at': 9950, 'last_active': 5000, 'busy': False}
-        first = self.combine(previous, transfers=['a', 'b'])
-        self.assertNotIn('completed_transfers', first)
-        self.assertEqual(first['completed_transfers_count'], 2)
-        settled = dict(first, last_active=5000, observed_at=9950)
-        self.assertEqual(self.combine(settled, transfers=['b', 'a'])['last_active'], 5000)
-        self.assertEqual(self.combine(settled, transfers=['a', 'b', 'c'])['last_active'], 10000)
-        self.assertEqual(self.combine(settled, transfers=['a'])['last_active'], 10000)
-        # The pair is the renewal key: an unchanged digest with another count renews.
-        self.assertEqual(self.combine(dict(settled, completed_transfers_count=3), transfers=['a', 'b'])['last_active'], 10000)
-        legacy = dict(previous, completed_transfers=['a', 'b'])
-        self.assertEqual(self.combine(legacy, transfers=['b', 'a'])['last_active'], 5000)
-        self.assertEqual(self.combine(legacy, transfers=['a', 'b', 'c'])['last_active'], 10000)
-
-    def test_a_very_large_receipt_set_keeps_the_observation_and_snapshot_bounded(self):
-        previous = {'observed_at': 9950, 'last_active': 5000, 'busy': False}
-        receipts = [f'{n:036d}' for n in range(50000)]
-        settled = dict(self.combine(previous, transfers=receipts), last_active=5000, observed_at=9950)
-        self.assertLess(len(json.dumps(self.summary(receipts))), 512)
-        self.assertLess(len(json.dumps(settled)), 2048)
-        self.assertEqual(self.combine(settled, transfers=receipts)['last_active'], 5000)
-        # One new receipt out of fifty thousand still renews the idle interval.
-        renewed = self.combine(settled, transfers=receipts + ['f' * 36])
-        self.assertEqual(renewed['last_active'], 10000)
-        self.assertEqual(renewed['completed_transfers_count'], 50001)
-
-    def test_an_observation_that_is_not_the_bounded_contract_is_unavailable(self):
-        valid = dict(self.summary(['a']), protocol='aidash-infra-activity/1', counts={})
-        edge, runner = {'inflight': 0, 'last_active': 0, 'closed': False}, {'protocol': 'aidash-runner-activity/1', 'counts': {}}
-        previous = {'observed_at': 9950, 'last_active': 5000, 'busy': False}
-        self.activity.combine(valid, edge, runner, previous, 10000)
-        legacy = dict(valid, completed_transfers=['a'])
-        for name, database in (
-                ('receipt list beside a summary', legacy),
-                ('receipt list without a summary', {key: value for key, value in legacy.items() if not key.startswith('completed_transfers_')}),
-                ('missing digest', {key: value for key, value in valid.items() if key != 'completed_transfers_digest'}),
-                ('missing count', {key: value for key, value in valid.items() if key != 'completed_transfers_count'}),
-                ('negative count', dict(valid, completed_transfers_count=-1)),
-                ('boolean count', dict(valid, completed_transfers_count=True)),
-                ('short digest', dict(valid, completed_transfers_digest='abc')),
-                ('uppercase digest', dict(valid, completed_transfers_digest='A' * 64))):
-            with self.subTest(name), self.assertRaises((KeyError, ValueError)):
-                self.activity.combine(database, edge, runner, previous, 10000)
-
-    def test_an_oversized_observation_file_publishes_a_busy_snapshot(self):
-        idle = {'protocol': 'aidash-infra-activity/1', 'busy': False, 'observed_at': 9990, 'last_active': 5000}
-        patches = []
-
-        def request(url, token=None, *, data=None, method=None, context=None):
-            if method == 'PATCH':
-                patches.append(json.loads(data))
-                return {}
-            if url.endswith('/configmaps/activity'):
-                return {'metadata': {'resourceVersion': '7'}, 'data': {'snapshot.json': json.dumps(idle)}}
-            return {'inflight': 0, 'last_active': 0, 'closed': False}
-
-        environment = {'KUBERNETES_SERVICE_HOST': 'api', 'KUBERNETES_SERVICE_PORT': '443',
-                       'ACTIVITY_CONFIGMAP': 'activity', 'EDGE_ACTIVITY_ENDPOINT': 'http://edge',
-                       'RUNNER_SERVICE': 'runner', 'WORKLOAD_CELL': 'default'}
-        database = dict(self.summary([]), protocol='aidash-infra-activity/1', counts={}, padding='x' * 70000)
-        with (patch.dict(os.environ, environment),
-              patch.object(Path, 'is_file', return_value=True),
-              patch.object(self.activity, 'request', request),
-              patch.object(self.activity.ssl, 'create_default_context'),
-              patch.object(Path, 'read_text', return_value='value'),
-              patch.object(Path, 'read_bytes', return_value=json.dumps(database).encode())):
-            self.activity.main()
-        snapshot = json.loads(patches[0]['data']['snapshot.json'])
-        self.assertTrue(snapshot['busy'])
-        self.assertTrue(snapshot['observation_gap'])
 
 if __name__ == '__main__':
     unittest.main()

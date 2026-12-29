@@ -156,10 +156,9 @@ impl Feed {
 }
 
 /// The saved copy the Fold of Layer `c` reads (`Slot::copy_since`): the one its
-/// completion asked for or a later one. A Layer that was being saved already
-/// was asked for none, so its final copy counts; one no sandbox mounted holds
-/// what it started from. Until that copy is there, picking the Layer up would
-/// only take a slot of the batch.
+/// completion asked for or a later one. A Layer whose volume is going has its
+/// final copy, and one no sandbox mounted holds what it started from. Until
+/// that copy is there, picking the Layer up would only take a slot of the batch.
 fn copy_since_completion() -> SelectStatement {
 	// `fold::complete` names the copy after the Completion Message.
 	let asked = Query::select()
@@ -182,17 +181,7 @@ fn copy_since_completion() -> SelectStatement {
 		)
 		.and_where(Expr::col(("t", "id")).equals(("c", "task_id")))
 		.to_owned();
-	let last = Query::select()
-		.expr(Func::max(Expr::col(("f", "position")).into()))
-		.from_as("execution_layer_checkpoints", "f")
-		.and_where(Expr::col(("f", "layer_id")).equals(("c", "id")))
-		.and_where(Expr::col(("f", "final_generation")).equals(("c", "task_generation")))
-		.to_owned();
-	let since = Func::coalesce(
-		[asked, last]
-			.map(|position| SimpleExpr::SubQuery(None, Box::new(position)))
-			.into(),
-	);
+	let asked = SimpleExpr::SubQuery(None, Box::new(asked));
 	Query::select()
 		.expr(Expr::value(1))
 		.from_as("execution_layer_checkpoints", "k")
@@ -201,7 +190,8 @@ fn copy_since_completion() -> SelectStatement {
 		.and_where(
 			Condition::any()
 				.add(Expr::col(("c", "claim_uid")).is_null())
-				.add(Expr::col(("k", "position")).gte(since)),
+				.add(Expr::col(("c", "state")).eq(LayerState::Releasing.as_str()))
+				.add(Expr::col(("k", "position")).gte(asked)),
 		)
 		.to_owned()
 }
@@ -397,7 +387,9 @@ async fn end_task(
 	{
 		return Ok(());
 	}
-	let now = Utc::now();
+	// The step cuts its time to microseconds. A stop time with nanoseconds
+	// would lie after it, and the Pod would not drain yet.
+	let now = lifecycle::clock(Utc::now());
 	let stop_at = stop_at(&mut **tx, rows.layer.task_id, now).await?;
 	lifecycle::apply_rows(&mut **tx, rows, &Event::TaskEnded { stop_at }, now).await?;
 	tx.commit().await?;

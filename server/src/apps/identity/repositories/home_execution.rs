@@ -175,6 +175,11 @@ impl<A: std::ops::DerefMut<Target = Access> + Send> HomeScope for Scope<A> {
 	fn resource(&self, kind: &str, id: Uuid, attributes: Value) -> Resource {
 		self.access.resource(kind, id, attributes)
 	}
+	async fn hold_task(&mut self, id: Uuid) -> Result<()> {
+		crate::apps::workspaces::repositories::conducted::hold_of_task(&mut self.access.tx, id)
+			.await
+			.map_err(Into::into)
+	}
 	async fn task_read(&mut self, id: Uuid) -> Result<Task> {
 		self.access.task_read(id).await.map_err(Into::into)
 	}

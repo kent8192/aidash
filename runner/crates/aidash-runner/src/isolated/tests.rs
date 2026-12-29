@@ -3,7 +3,10 @@ use crate::kube_transport::{Exec, Execution, KubeTransport, Outcome, Output, Wat
 use k8s_openapi::{api::networking::v1::NetworkPolicy, apimachinery::pkg::apis::meta::v1::Status};
 use std::{
 	collections::{HashMap, HashSet},
-	sync::{Arc, LazyLock, Mutex},
+	sync::{
+		Arc, LazyLock, Mutex,
+		atomic::{AtomicBool, Ordering},
+	},
 };
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 
@@ -1297,4 +1300,147 @@ async fn a_worker_that_ends_before_its_hook_fails_at_once() {
 	let message = message.downcast_ref::<String>().unwrap();
 	assert!(message.contains("refused"), "{message}");
 	assert!(!HOOKS.lock().unwrap().contains_key(&(Pause::Settle, op)));
+}
+
+#[tokio::test]
+async fn acknowledged_outputs_are_reclaimed_after_delete_failure_while_unacked_survive() {
+	use crate::journal::postgres::PostgresJournal;
+	use std::collections::BTreeMap;
+
+	let entries = Arc::new(Mutex::new(BTreeMap::new()));
+	let fail_delete = Arc::new(AtomicBool::new(true));
+	let instance = Uuid::new_v4();
+	let op_ack = Uuid::new_v4();
+	let op_unacked = Uuid::new_v4();
+	let make_record = |op: Uuid| {
+		let mut record = json!({
+			"profile": "document",
+			"operation_id": op,
+			"status": "succeeded",
+			"termination_confirmed": true,
+			"acknowledged": false,
+		});
+		record["result_digest"] = json!(result_digest(&record));
+		record
+	};
+	let ack_key = format!("isolated/outputs/{op_ack}/out.json");
+	let unacked_key = format!("isolated/outputs/{op_unacked}/out.json");
+	{
+		let mut map = entries.lock().unwrap();
+		map.insert(
+			format!("isolated/document-{op_ack}.json"),
+			make_record(op_ack),
+		);
+		map.insert(
+			format!("isolated/document-{op_unacked}.json"),
+			make_record(op_unacked),
+		);
+		map.insert(ack_key.clone(), json!({ "data": "YWJj" }));
+		map.insert(unacked_key.clone(), json!({ "data": "ZGVm" }));
+	}
+
+	// Runner 1 hydrates, acknowledges op_ack while PostgreSQL delete fails.
+	let dir1 = tempfile::tempdir().unwrap();
+	let pg1 = PostgresJournal::mock_with_entries_for_test(entries.clone(), fail_delete.clone());
+	pg1.set_lease_for_test(true, 1, instance, Duration::from_secs(30));
+	crate::journal::register_postgres(dir1.path(), &pg1);
+	pg1.hydrate_into(dir1.path()).unwrap();
+	let runner1 = Arc::new(
+		Controller::new(Arc::new(RaceKube::default()), dir1.path().into(), json!({}))
+			.with_postgres_journal(pg1.clone()),
+	);
+	let ack_local = dir1.path().join(format!("isolated/{op_ack}.files"));
+	fs::create_dir_all(&ack_local).unwrap();
+	fs::write(ack_local.join("out"), b"abc").unwrap();
+
+	let acked = runner1
+		.acknowledge_document(
+			op_ack,
+			DocumentAck {
+				result_digest: result_digest(&make_record(op_ack)),
+			},
+		)
+		.await
+		.unwrap();
+	assert!(acked.acknowledged);
+	assert!(!ack_local.exists(), "local staging dir should be removed");
+	assert!(
+		!dir1
+			.path()
+			.join(format!("isolated/outputs/{op_ack}"))
+			.exists(),
+		"local hydrated output dir should be removed"
+	);
+	assert!(
+		entries.lock().unwrap().contains_key(&ack_key),
+		"injected failure keeps the persisted output in PostgreSQL for now"
+	);
+
+	// Runner 2 replaces Runner 1 after PostgreSQL recovers, hydrates, and runs GC.
+	fail_delete.store(false, Ordering::Release);
+	let dir2 = tempfile::tempdir().unwrap();
+	let pg2 = PostgresJournal::mock_with_entries_for_test(entries.clone(), fail_delete.clone());
+	pg2.set_lease_for_test(true, 2, instance, Duration::from_secs(30));
+	crate::journal::register_postgres(dir2.path(), &pg2);
+	pg2.hydrate_into(dir2.path()).unwrap();
+	let runner2 = Arc::new(
+		Controller::new(Arc::new(RaceKube::default()), dir2.path().into(), json!({}))
+			.with_postgres_journal(pg2.clone()),
+	);
+	runner2.gc_isolated_outputs().await;
+
+	let remaining = entries.lock().unwrap();
+	assert!(
+		!remaining.contains_key(&ack_key),
+		"acknowledged output must be deleted by replacement Runner GC"
+	);
+	assert!(
+		remaining.contains_key(&unacked_key),
+		"unacknowledged output must survive GC"
+	);
+	drop(remaining);
+	assert!(
+		!dir2.path().join(&ack_key).exists(),
+		"acknowledged hydrated mirror file must be removed"
+	);
+	assert!(
+		dir2.path().join(&unacked_key).exists(),
+		"unacknowledged hydrated mirror file must remain"
+	);
+}
+
+#[tokio::test]
+async fn output_gc_yields_while_postgres_stalls() {
+	use crate::journal::postgres::PostgresJournal;
+	use std::collections::BTreeMap;
+
+	let entries = Arc::new(Mutex::new(BTreeMap::new()));
+	let dir = tempfile::tempdir().unwrap();
+	let pg = PostgresJournal::mock_with_entries_for_test(
+		entries.clone(),
+		Arc::new(AtomicBool::new(false)),
+	);
+	pg.set_lease_for_test(true, 1, Uuid::new_v4(), Duration::from_secs(30));
+	let runner = Controller::new(Arc::new(RaceKube::default()), dir.path().into(), json!({}))
+		.with_postgres_journal(pg);
+
+	// Holding the entries keeps the mock database worker from replying.
+	let (held_tx, held_rx) = std::sync::mpsc::channel();
+	let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+	let holder = std::thread::spawn(move || {
+		let _entries = entries.lock().unwrap();
+		held_tx.send(()).unwrap();
+		// Bounded so a blocking GC fails the assertion instead of hanging.
+		let _ = release_rx.recv_timeout(Duration::from_secs(5));
+	});
+	held_rx.recv().unwrap();
+
+	let stalled =
+		tokio::time::timeout(Duration::from_millis(100), runner.gc_isolated_outputs()).await;
+	let _ = release_tx.send(());
+	holder.join().unwrap();
+	assert!(
+		stalled.is_err(),
+		"GC must yield to lease supervision while PostgreSQL does not reply"
+	);
 }

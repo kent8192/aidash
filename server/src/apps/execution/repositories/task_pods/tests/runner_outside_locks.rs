@@ -98,7 +98,9 @@ async fn barrier_runner(
 							.body(StreamBody::new(frames).boxed_unsync())
 							.unwrap()
 					} else {
-						let (status, reply) = if path.ends_with("/layer/release") {
+						let (status, reply) = if path.ends_with("/pods/stop") {
+							(200, json!({"stopped": true, "gone": true}))
+						} else if path.ends_with("/layer/release") {
 							if block {
 								control.delete.entered.notify_one();
 								control.delete.release.notified().await;
@@ -210,21 +212,8 @@ async fn second_task_places_and_starts_stint_while_snapshot_stream_and_delete_bl
 	)
 	.await;
 	rig.end_task(first).await;
-	rig.step(first_layer, Event::TaskEnded { stop_at: now }, now)
-		.await;
 	let saving = rig
-		.step(
-			first_layer,
-			observed(
-				&first_placed,
-				ObservationKind::PodGone {
-					uid: "uid-1".into(),
-					reason: PodEndReason::Stopped,
-				},
-				now,
-			),
-			now,
-		)
+		.step(first_layer, Event::TaskEnded { stop_at: now }, now)
 		.await;
 	assert_eq!(saving.step.slot.layer.state, LayerState::Saving);
 	assert!(
@@ -248,8 +237,20 @@ async fn second_task_places_and_starts_stint_while_snapshot_stream_and_delete_bl
 		rig.commands(first_layer)
 			.await
 			.iter()
+			.any(|c| matches!(c, Command::StopPod { .. })),
+		"snapshot completion must enqueue StopPod through lifecycle::next (ADR 0278)"
+	);
+
+	// Stop the Pod before confirming its ephemeral volume is gone.
+	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, first_layer).await)
+		.await
+		.unwrap();
+	assert!(
+		rig.commands(first_layer)
+			.await
+			.iter()
 			.any(|c| matches!(c, Command::DeleteVolume { .. })),
-		"snapshot completion must enqueue DeleteVolume through lifecycle::next"
+		"PodGone must enqueue DeleteVolume through lifecycle::next"
 	);
 
 	place_during_call(&rig, first_layer, &control.delete).await;
@@ -415,20 +416,14 @@ async fn stint_start_when_space_base_moved_pins_and_records_idle_stop_and_take_s
 
 	assert_eq!(after.last_stint_id, Some(stint_id));
 	let commands = rig.commands(layer).await;
-	// IdleStop is introduced in the parallel lifecycle lane. Check its exact
-	// persisted variant and generation, since a forced StopPod is unsafe here.
+	// Under ADR 0278, Stint rebase queues IdleStop first; once quiesce_layer
+	// freezes the live Pod, Event::Wait schedules the Final snapshot before
+	// StopPod and DeleteVolume.
 	let idle = json!({"IdleStop": {"pod_generation": placed.fence.pod_generation}});
 	assert!(
 		commands
 			.iter()
 			.any(|cmd| serde_json::to_value(cmd).unwrap() == idle),
-		"{commands:?}"
-	);
-	assert!(
-		commands.iter().any(
-			|cmd| matches!(cmd, Command::TakeSnapshot {task_generation, ..}
-		if *task_generation == placed.fence.task_generation)
-		),
 		"{commands:?}"
 	);
 }
@@ -680,21 +675,7 @@ async fn sweep_stale_stint_request_does_not_delay_the_current_final_snapshot(
 	rig.end_task(task).await;
 	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
 		.await;
-	rig.step(
-		layer,
-		observed(
-			&placed,
-			ObservationKind::PodGone {
-				uid: "uid-1".into(),
-				reason: PodEndReason::Stopped,
-			},
-			now,
-		),
-		now,
-	)
-	.await;
 	let pending = rig.slot(layer).await;
-	assert_ne!(pending.layer.task_generation, placed.fence.task_generation);
 	assert_eq!(pending.checkpoints.len(), 2);
 	assert!(pending.checkpoints.iter().all(|c| c.requested));
 	timeout(
@@ -711,10 +692,12 @@ async fn sweep_stale_stint_request_does_not_delay_the_current_final_snapshot(
 		aidash_domain::scratch::lifecycle::CheckpointKey::Final(saved.layer.task_generation)
 	);
 	assert_eq!(control.calls().len(), 1);
-	assert!(matches!(
-		rig.commands(layer).await.as_slice(),
-		[Command::DeleteVolume { .. }]
-	));
+	assert!(
+		rig.commands(layer)
+			.await
+			.iter()
+			.any(|c| matches!(c, Command::StopPod { .. }))
+	);
 }
 
 /// A successor can take the Space while a snapshot streams. A late receipt
@@ -766,9 +749,10 @@ async fn delayed_checkpoint_cannot_acknowledge_a_retired_generation(
 	assert_eq!(after.layer.task_id, next);
 	assert!(after.layer.task_generation > before.layer.task_generation);
 	assert_eq!(after.layer.base_version_id, before.layer.base_version_id);
-	assert!(after.layer.has_volume);
+	assert_eq!(after.layer.state, LayerState::Stowed.as_str());
+	assert!(!after.layer.has_volume);
 	assert_eq!(after.pod.as_ref().unwrap().task_id, Some(next));
-	assert_eq!(after.layer.claim_uid.as_deref(), Some("old"));
+	assert!(after.layer.claim_uid.is_none());
 	assert_eq!(
 		after.pod.as_ref().unwrap().storage_bytes,
 		committed.pod.as_ref().unwrap().storage_bytes
@@ -812,22 +796,23 @@ async fn delayed_checkpoint_cannot_acknowledge_a_retired_generation(
 			.iter()
 			.all(|p| p.ends_with("/layer/checkpoint"))
 	);
+	// Under ADR 0278, handover ends the predecessor Pod and its ephemeral
+	// volume (state = Stowed, has_volume = false). When the abandoned Stint
+	// checkpoint's retry timer expires, Tick settles it to Missing instead of
+	// requesting another snapshot from a gone volume.
 	let deadline = after.checkpoints[0].retry_at.unwrap();
 	let retake = rig.step(layer, Event::Tick, deadline).await;
-	assert!(retake.step.commands.iter().any(|command| matches!(
-		command,
-		Command::TakeSnapshot { task_generation, .. }
-			if *task_generation == retake.step.slot.layer.task_generation
-	)));
+	assert!(
+		!retake
+			.step
+			.commands
+			.iter()
+			.any(|command| matches!(command, Command::TakeSnapshot { .. })),
+		"no snapshot can be retaken once handover retired the ephemeral volume: {:?}",
+		retake.step.commands
+	);
 	let retaken = rig.rows(layer).await;
-	assert_eq!(
-		retaken.checkpoints[0].task_generation,
-		retaken.layer.task_generation
-	);
-	assert_eq!(
-		retaken.checkpoints[0].pod_generation,
-		Some(retaken.pod.unwrap().generation)
-	);
+	assert_eq!(retaken.checkpoints[0].state, "missing");
 }
 
 /// The commands of `layer` are due now, whatever they wait for.

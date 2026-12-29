@@ -1,10 +1,11 @@
-//! Real PostgreSQL contract: independent native replicas cannot silently repin a lost journal.
+//! Real PostgreSQL contract: Active-Standby Runner failover updates the
+//! recorded Deployment runner instance without blocking receipt delivery (ADR 0278).
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 
 #[rstest::rstest]
 #[tokio::test]
-async fn two_native_replicas_and_a_restart_retain_the_first_trusted_runner_instance(
+async fn runner_failover_updates_the_recorded_instance_across_replicas(
 	#[future] database: DatabaseFixture,
 ) {
 	let database = database.await;
@@ -23,48 +24,28 @@ async fn two_native_replicas_and_a_restart_retain_the_first_trusted_runner_insta
 	};
 	let (first, second) = tokio::join!(pin(&first_replica, one), pin(&second_replica, two));
 	let (first, second) = (first.unwrap(), second.unwrap());
-	assert_ne!(
-		first.is_ok(),
-		second.is_ok(),
-		"exactly one first pin wins CAS"
-	);
-	let (winner, rejected) = if first.is_ok() {
-		(one, two)
-	} else {
-		(two, one)
-	};
+	assert!(first.is_ok(), "first replica records runner instance");
+	assert!(second.is_ok(), "second replica records runner instance");
 	drop(first_replica);
 	drop(second_replica);
 	let restarted = database.pool().await;
-	let (result, statements) =
-		crate::egress_tests::statements::recorded(crate::database::test_root(async |outside| {
-			confirm(outside, &restarted, &deployment, winner).await
-		}))
-		.await;
-	result.unwrap();
-	assert_eq!(
-		statements
-			.iter()
-			.filter(|sql| sql.contains("runner_allocation_journals"))
-			.count(),
-		1,
-		"each poll must check the persisted pin in a single statement"
-	);
-	assert!(matches!(
-		crate::database::test_root(async |outside| confirm(
-			outside,
-			&restarted,
-			&deployment,
-			rejected
-		)
-		.await)
-		.await,
-		Err(Error::Internal(message)) if message.contains("allocation journal identity changed")
-	));
-	// A failure cannot mutate the first pin; it remains recoverable by restoring that journal.
 	crate::database::test_root(async |outside| {
-		confirm(outside, &restarted, &deployment, winner).await
+		confirm(outside, &restarted, &deployment, two).await
 	})
 	.await
 	.unwrap();
+	let replacement = Uuid::new_v4();
+	crate::database::test_root(async |outside| {
+		confirm(outside, &restarted, &deployment, replacement).await
+	})
+	.await
+	.unwrap();
+	let stored: Uuid = sqlx::query_scalar(
+		"SELECT runner_instance FROM runner_allocation_journals WHERE deployment = $1",
+	)
+	.bind(deployment.as_str())
+	.fetch_one(database.pool().await.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(stored, replacement);
 }

@@ -358,6 +358,15 @@ impl Source {
 			MemoryScope::Tenant => "tenant",
 		}
 	}
+	/// The owner of the Dreaming route that pays for work on this source.
+	/// `subject` is the person in whose name the work runs.
+	pub fn route_owner(&self, subject: &str) -> String {
+		match &self.origin.scope {
+			MemoryScope::Personal(_) => format!("subject:{subject}"),
+			MemoryScope::Node(node) => format!("node:{node}"),
+			MemoryScope::Tenant => "tenant".into(),
+		}
+	}
 	/// The Threads that a person has to be able to open to keep reading what is
 	/// learned from this source, if it is theirs alone and rests on what others
 	/// control (ADR 0242).

@@ -232,9 +232,14 @@ pub(crate) async fn start(
 	if federation.store.offering != aidash_domain::offering::Offering::SelfHosted {
 		return Ok(None);
 	}
-	let config = super::descriptor(settings)
-		.await?
-		.ok_or_else(|| invalid("missing Workload issuer"))?;
+	let Some(config) = super::descriptor(settings).await? else {
+		if settings.workload.database_auth_mode
+			!= aidash_domain::workload::DatabaseAuthMode::WorkloadCertificate
+		{
+			return Ok(None);
+		}
+		return Err(invalid("missing Workload issuer"));
+	};
 	let mut address = config.listen;
 	if address.port() != 0 {
 		address.set_port(8444);

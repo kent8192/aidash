@@ -55,6 +55,14 @@ class CredentialBrokerTerraformTests(unittest.TestCase):
             ("projects/aidash-byok-fixture/roles/aidashByokManage", "serviceAccount:server@aidash-fixture.iam.gserviceaccount.com"),
             ("roles/cloudkms.signer", "serviceAccount:server@aidash-fixture.iam.gserviceaccount.com"),
             ("roles/cloudkms.signer", "serviceAccount:worker@aidash-fixture.iam.gserviceaccount.com"),
+            ("roles/cloudsql.client", "serviceAccount:server@aidash-fixture.iam.gserviceaccount.com"),
+            ("roles/cloudsql.client", "serviceAccount:worker@aidash-fixture.iam.gserviceaccount.com"),
+            ("roles/cloudsql.instanceUser", "serviceAccount:server@aidash-fixture.iam.gserviceaccount.com"),
+            ("roles/cloudsql.instanceUser", "serviceAccount:worker@aidash-fixture.iam.gserviceaccount.com"),
+            ("roles/storage.objectAdmin", "serviceAccount:server@aidash-fixture.iam.gserviceaccount.com"),
+            ("roles/storage.objectAdmin", "serviceAccount:server@aidash-fixture.iam.gserviceaccount.com"),
+            ("roles/storage.objectAdmin", "serviceAccount:worker@aidash-fixture.iam.gserviceaccount.com"),
+            ("roles/storage.objectAdmin", "serviceAccount:worker@aidash-fixture.iam.gserviceaccount.com"),
         ])
 
     def resources(self, run, kind):

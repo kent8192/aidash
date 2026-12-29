@@ -73,15 +73,12 @@ impl CapabilityCommand for Diagnostics {
 #[cfg(test)]
 mod tests {
 	#[test]
-	fn every_cluster_profile_includes_the_generated_pgroonga_flush_query() {
-		let query = super::acceptance::pgroonga_ready();
-		assert!(query.contains("pgroonga_command"));
-		assert!(query.contains("io_flush"));
+	fn cluster_profiles_omit_legacy_pgroonga_readiness_queries() {
 		for document in [
 			super::acceptance::document(),
 			super::remote_memory::document(),
 		] {
-			assert_eq!(document["pgroonga_ready"], query);
+			assert!(document.get("pgroonga_ready").is_none());
 		}
 	}
 

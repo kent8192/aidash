@@ -549,43 +549,64 @@ async fn settle_items_under_one_run(database: DatabaseFixture) {
 		items.push((item, task.id));
 	}
 	let mut state = journal::read(&mut *tx, card).await.unwrap().unwrap();
+	let feeder = Uuid::new_v4();
 	let mut changes = vec![
-		JournalChange::ParticipantJoined {
-			participant: "feeder".into(),
-			task: Uuid::new_v4(),
-		},
-		JournalChange::Enqueued {
-			queue: "pages".into(),
-			waiter: Some("feeder".into()),
-			wave: Some("w1".into()),
-			items: items
-				.iter()
-				.map(|(item, _)| QueueItemSpec {
-					item_id: (*item).into(),
-					instruction: "Read page".into(),
-					inputs: vec![],
-					completion_criteria: None,
-					evidence_requirements: vec![],
-				})
-				.collect(),
-		},
+		(
+			None,
+			JournalChange::ParticipantJoined {
+				participant: "feeder".into(),
+				task: feeder,
+			},
+		),
+		// A member enqueues under its own Task.
+		(
+			Some(feeder),
+			JournalChange::Enqueued {
+				queue: "pages".into(),
+				waiter: Some("feeder".into()),
+				wave: Some("w1".into()),
+				items: items
+					.iter()
+					.map(|(item, _)| QueueItemSpec {
+						item_id: (*item).into(),
+						instruction: "Read page".into(),
+						inputs: vec![],
+						completion_criteria: None,
+						evidence_requirements: vec![],
+					})
+					.collect(),
+			},
+		),
 	];
-	changes.extend(
-		items
-			.iter()
-			.map(|(item, task)| JournalChange::ItemDispatched {
+	changes.extend(items.iter().map(|(item, task)| {
+		(
+			None,
+			JournalChange::ItemDispatched {
 				queue: "pages".into(),
 				item: (*item).into(),
 				task: *task,
 				budget_refused: false,
 				thread: None,
-			}),
-	);
-	for (index, change) in changes.into_iter().enumerate() {
-		state
-			.change_in(&env.store, &mut *tx, change, format!("seed-{index}"))
+			},
+		)
+	}));
+	for (index, (sender, change)) in changes.into_iter().enumerate() {
+		let (event, _) = state
+			.append_in(
+				&env.store,
+				&mut *tx,
+				change,
+				format!("seed-{index}"),
+				sender,
+				Utc::now(),
+			)
 			.await
 			.unwrap();
+		assert!(
+			!matches!(event.change, JournalChange::Refused(_)),
+			"{:?}",
+			event.change
+		);
 	}
 
 	// An item whose Task still has a Fold to come completes unsettled, and is
@@ -1087,8 +1108,9 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 	let feeder_task = start(run.task_id).await;
 
 	// `pass` invokes `dispatch_pending_for_thread`, which asserts open == 0.
-	// Production opens `OutsideTx` at the task root before acquiring `Access`.
-	let authority = crate::database::run_owner(crate::database::run_root(async |outside| {
+	// Production opens `OutsideTx` at the task root before acquiring `Access`,
+	// and one turn keeps both until its Run has settled.
+	crate::database::run_owner(crate::database::run_root(async |outside| {
 		let access = super::super::super::access_for_run(outside, &store, &run.metadata(), true)
 			.await
 			.unwrap()
@@ -1119,30 +1141,27 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 			1,
 			"conduct must restore its authority transaction after dispatch"
 		);
-		authority
+
+		// `Home::complete` with an active worker authority also dispatches with open == 0.
+		let home = crate::federation::Home::new(f.clone(), run.clone())
+			.with_authority(Some(authority.clone()));
+		let key = run.completion_key();
+		let completion = Completion::new(feeder_task.id, &key, "Completed".into(), None);
+		Box::pin(home.complete(outside, &key, &completion, &[]))
+			.await
+			.unwrap();
+		drop(home);
+		assert_eq!(
+			crate::database::provider_io::open(),
+			1,
+			"Home::complete must restore its authority transaction after dispatch"
+		);
+
+		assert!(authority.is_held().await);
+		authority.finish(Ok(())).await.unwrap();
+		assert_eq!(crate::database::provider_io::open(), 0);
 	}))
 	.await;
-
-	// `Home::complete` with an active worker authority also dispatches with open == 0.
-	let home = crate::federation::Home::new(f.clone(), run.clone())
-		.with_authority(Some(authority.clone()));
-	let key = run.completion_key();
-	let completion = Completion::new(feeder_task.id, &key, "Completed".into(), None);
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		Box::pin(home.complete(outside, &key, &completion, &[])).await
-	}))
-	.await
-	.unwrap();
-	drop(home);
-	assert_eq!(
-		crate::database::provider_io::open(),
-		1,
-		"Home::complete must restore its authority transaction after dispatch"
-	);
-
-	assert!(authority.is_held().await);
-	authority.finish(Ok(())).await.unwrap();
-	assert_eq!(crate::database::provider_io::open(), 0);
 
 	let mut tx = store.pool.begin(&scope).await.unwrap();
 	let saved = journal::read(&mut *tx, card.id).await.unwrap().unwrap();
@@ -1155,7 +1174,7 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 		crate::database::test_root(async |outside| store.run(outside, &scope, reader_id).await)
 			.await
 			.unwrap();
-	start(reader.task_id).await;
+	let reader_task = start(reader.task_id).await;
 	if settle_via_evaluator {
 		// Commit the return without the dispatch that follows it in a worker, so
 		// that the evaluator finds the item ready for judgment.
@@ -1186,6 +1205,18 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 		})
 		.await;
 		assert_eq!(returned["status"], "returned");
+		// The reader's Run ends with words of its own, which the judge needs too.
+		let key = reader.completion_key();
+		store
+			.complete(
+				&scope,
+				reader_task.id,
+				reader_task.owner.as_deref().unwrap(),
+				&key,
+				&Completion::new(reader_task.id, &key, "No line is missing".into(), None),
+			)
+			.await
+			.unwrap();
 
 		let federation = f.clone();
 		let mut pass = tokio::spawn(async move { evaluation_pass(&federation).await });
@@ -1198,7 +1229,9 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 				},
 				Some((body, release)) = requests.recv() => {
 					judged += 1;
-					assert!(body.to_string().contains("Page one transcribed"), "{body}");
+					for words in ["Page one transcribed", "No line is missing"] {
+						assert!(body.to_string().contains(words), "{words}: {body}");
+					}
 					release.send(()).unwrap();
 				}
 			}

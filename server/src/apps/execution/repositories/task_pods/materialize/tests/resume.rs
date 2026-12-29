@@ -481,68 +481,76 @@ async fn a_vanished_volume_comes_back_with_all_that_was_kept(
 	assert!(!boot_patch(&rig, layer).await.installed);
 }
 
-/// A patch that waited for the next Pod when the Task was Stowed is written with
-/// the Task's own files.
+/// A patch no Pod wrote yet when the Task was Stowed is not in the Stow copy. The
+/// next Pod writes it over what that copy gives back.
 #[rstest::rstest]
 #[tokio::test]
 async fn a_patch_no_pod_wrote_outlasts_a_stow(#[future] database: DatabaseFixture) {
 	let db = database.await;
 	let rig = Rig::new(&db, None).await;
 	seed(&rig).await;
-	let (task, layer, placed) = placed_layer(&rig).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
 	let now = lifecycle::clock(Utc::now());
 	rig.step(layer, stopped(&placed, now), now).await;
 	let file = give_patch(&rig, layer).await;
-	stow(&rig, layer, &placed, &every_kind(&rig), true).await;
+	let placed = placed_again(&rig, task).await;
+	acknowledge(&rig, &placed).await;
+	stow(&rig, layer, &placed, &home_only(), true).await;
 
 	let placed = placed_again(&rig, task).await;
 
-	let mut expected = visible(&rig);
+	let mut expected = seeded(&rig);
 	expected.insert("patched.txt".into(), file);
 	assert_eq!(mounted(&rig, &placed).await, expected);
 }
 
-/// A Pod that ended before it got ready may have written some of the patch. The
-/// next patch names each path of that one, so a file a child deleted meanwhile
-/// goes from the volume too.
+/// A Pod that ended before it got ready took its volume with it, whether or not
+/// the server knew that volume (ADR 0278). The next one still holds what the copy
+/// recorded, with what a child changed meanwhile.
 #[rstest::rstest]
+#[case::its_volume_was_never_known(false, LayerState::Active)]
+#[case::its_volume_was_known(true, LayerState::Stowed)]
 #[tokio::test]
-async fn the_next_patch_undoes_what_a_pod_began_to_write(#[future] database: DatabaseFixture) {
+async fn a_pod_that_ended_before_it_got_ready_costs_no_files(
+	#[future] database: DatabaseFixture,
+	#[case] known: bool,
+	#[case] left: LayerState,
+) {
 	let db = database.await;
 	let rig = Rig::new(&db, None).await;
 	let (task, layer, _) = stowed(&rig, &every_kind(&rig), true).await;
 	let placed = placed_again(&rig, task).await;
-	acknowledge(&rig, &placed).await;
 	let now = lifecycle::clock(Utc::now());
-	rig.step(layer, stopped(&placed, now), now).await;
+	if known {
+		acknowledge(&rig, &placed).await;
+	}
+	let ended = rig.step(layer, stopped(&placed, now), now).await;
+	if known {
+		let checkpoint = ended.step.slot.newest_saved().unwrap().key;
+		let present = true;
+		rig.step(
+			layer,
+			Event::CopyChecked {
+				checkpoint,
+				present,
+			},
+			now,
+		)
+		.await;
+	}
+	assert_eq!(rig.slot(layer).await.layer.state, left);
 	let before = visible(&rig);
 	let started_from =
 		fixtures::store_version(&rig.store, "acme", rig.space, before.clone(), false).await;
-	let deleted = format!("{}/a.txt", home(&rig));
 	let mut result = before;
-	result.remove(&deleted);
+	result.remove(&format!("{}/a.txt", home(&rig)));
 	child_result(&rig, task, &started_from, result.clone()).await;
 
-	assert_eq!(
-		start_stint(&rig.store, task).await,
-		[PodNotice::RunnerPin],
-		"only a new copy tells what the Pod wrote"
-	);
-	let asked = rig
-		.rows(layer)
-		.await
-		.checkpoints
-		.into_iter()
-		.find(|row| row.state == CheckpointState::Pending.as_str())
-		.expect("the Stint asked for a copy")
-		.id;
-	upload_copy(&rig, layer, asked, &home_only(), true).await;
-	drain(&rig).await;
 	assert_eq!(start_stint(&rig.store, task).await, Vec::<PodNotice>::new());
 	let placed = placed_again(&rig, task).await;
 
 	assert_eq!(mounted(&rig, &placed).await, result);
-	assert_eq!(patched(&rig.store, &placed).await[&deleted], None);
 }
 
 /// A Stint mounts the Layer at once for files that only its patch has. A patch

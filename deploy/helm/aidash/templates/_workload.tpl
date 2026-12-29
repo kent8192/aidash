@@ -1,47 +1,3 @@
-{{- /* The kind of the disk-holding server, worker and Runner. GKE's Stateful HA
-fails StatefulSets over to another zone (ADR 0067). */ -}}
-{{- define "aidash.workloadKind" -}}
-{{- $kind := .Values.workloadKind | default "Deployment" -}}
-{{- if not (has $kind (list "Deployment" "StatefulSet")) -}}
-{{- fail "workloadKind must be Deployment or StatefulSet" -}}
-{{- end -}}
-{{- if and .Values.highAvailability.enabled (ne $kind "StatefulSet") -}}
-{{- fail "highAvailability requires workloadKind StatefulSet" -}}
-{{- end -}}
-{{- $kind -}}
-{{- end -}}
-
-{{- /* Rollout fields: a StatefulSet replaces its one Pod in place, which an RWO
-claim needs; `deployment` holds the Deployment's own strategy. */ -}}
-{{- define "aidash.workloadRollout" -}}
-{{- if eq .kind "StatefulSet" -}}
-serviceName: {{ .name }}
-podManagementPolicy: Parallel
-updateStrategy: { type: RollingUpdate }
-{{- else -}}
-{{ .deployment }}
-{{- end -}}
-{{- end -}}
-
-{{- /* Stateful HA force-deletes a StatefulSet's Pod once its Cluster Node is
-unreachable and force-attaches its regional disks on the node it moves to. */ -}}
-{{- define "aidash.highAvailability" -}}
-apiVersion: ha.gke.io/v1
-kind: HighAvailabilityApplication
-metadata:
-  name: {{ .name }}
-spec:
-  resourceSelection:
-    resourceKind: StatefulSet
-  policy:
-    storageSettings:
-      requireRegionalStorage: true
-    failoverSettings:
-      forceDeleteStrategy: AfterNodeUnreachable
-      afterNodeUnreachable:
-        afterNodeUnreachableSeconds: {{ .seconds | int }}
-{{- end -}}
-
 {{- /* Count the maximum across every group, including the default shared one. */ -}}
 {{- define "aidash.egressMaxReplicasPerGroup" -}}
 10
@@ -123,14 +79,10 @@ spooling is off. Takes the role name and its values. */ -}}
 {{- define "aidash.databaseConnectionBudget" -}}
 {{- $workerReplicas := include "aidash.workerMaxReplicas" . | int -}}
 {{- $replicas := add .Values.server.replicas $workerReplicas -}}
-{{- /* A rolling Deployment update surges one extra server and one extra worker
-      Pod (maxSurge: 1 in workloads.yaml) while the old Pods still hold their
-      connections. Colocated releases use Recreate and StatefulSets do not surge. */ -}}
-{{- $colocated := or .Values.memoryRecovery.existingClaim .Values.capabilities.storage.existingClaim -}}
-{{- if and (eq (include "aidash.workloadKind" .) "Deployment") (not $colocated) -}}
-  {{- range $count := list .Values.server.replicas $workerReplicas -}}
-    {{- if gt (int $count) 0 -}}{{- $replicas = add $replicas 1 -}}{{- end -}}
-  {{- end -}}
+{{- /* Every standing server and worker Deployment rolls with maxSurge: 1
+      (ADR 0276) while old Pods still hold their connections. */ -}}
+{{- range $count := list .Values.server.replicas $workerReplicas -}}
+  {{- if gt (int $count) 0 -}}{{- $replicas = add $replicas 1 -}}{{- end -}}
 {{- end -}}
 {{- $gateways := 0 -}}
 {{- if .Values.execution.egress.enabled -}}
@@ -180,10 +132,48 @@ readOnly: true
 - { name: workload-trust, configMap: { name: {{ .Release.Name }}-workload-trust } }
 {{- end -}}
 {{- define "aidash.workloadDatabaseURL" -}}
+{{- $db := .root.Values.database -}}
+{{- $mode := $db.authMode | default "workload_certificate" -}}
 {{- $config := .root.Values.workloadCertificates -}}
+{{- $port := int ($db.port | default 5432) -}}
+{{- if eq $mode "cloud_sql_iam" -}}
+{{- $host := required "database.host is required when database.authMode is cloud_sql_iam" $db.host -}}
+{{- $roleKey := .iamUserKey | default (trimPrefix "aidash_" .role) -}}
+{{- if eq $roleKey "memory_recovery" -}}{{- $roleKey = "memoryRecovery" -}}{{- end -}}
+{{- $iamUser := index ($db.iamUsers | default dict) $roleKey -}}
+{{- $user := required (printf "database.iamUsers.%s is required when database.authMode is cloud_sql_iam" $roleKey) $iamUser -}}
+{{- printf "postgres://%s@%s:%d/%s?sslmode=require" (replace "@" "%40" $user) $host $port $config.databaseName -}}
+{{- else if eq $mode "local" -}}
 {{- $prefix := ternary (printf "%s-environment" $config.environmentRelease) .root.Release.Name (ne $config.environmentRelease "") -}}
-{{- $service := default (printf "%s-postgres.%s.svc" $prefix .root.Release.Namespace) $config.postgresService -}}
-{{- printf "postgres://%s@%s:5432/%s?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key" .role $service $config.databaseName -}}
+{{- $host := default (default (printf "%s-postgres.%s.svc" $prefix .root.Release.Namespace) $config.postgresService) $db.host -}}
+{{- printf "postgres://%s@%s:%d/%s" .role $host $port $config.databaseName -}}
+{{- else -}}
+{{- $prefix := ternary (printf "%s-environment" $config.environmentRelease) .root.Release.Name (ne $config.environmentRelease "") -}}
+{{- $service := default (default (printf "%s-postgres.%s.svc" $prefix .root.Release.Namespace) $config.postgresService) $db.host -}}
+{{- printf "postgres://%s@%s:%d/%s?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key" .role $service $port $config.databaseName -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "aidash.databaseAuthEnv" -}}
+{{- $mode := .root.Values.database.authMode | default "workload_certificate" -}}
+- { name: AIDASH_DATABASE_AUTH_MODE, value: {{ $mode | quote }} }
+- { name: AIDASH_EXPECTED_DATABASE_ROLE, value: {{ .role | quote }} }
+{{- end -}}
+
+{{- define "aidash.memoryRecoveryEnv" -}}
+{{- $backend := .Values.memoryRecovery.backend | default "" -}}
+{{- $bucket := .Values.memoryRecovery.bucket | default "" -}}
+{{- if and $backend (not $bucket) -}}{{ fail "memoryRecovery.bucket is required when memoryRecovery.backend is set" }}{{- end -}}
+{{- if and $bucket (not $backend) -}}{{ fail "memoryRecovery.backend must be gcs or s3 when memoryRecovery.bucket is set" }}{{- end -}}
+{{- if eq $backend "gcs" -}}
+- { name: AIDASH_MEMORY_RECOVERY_BUCKET, value: {{ $bucket | quote }} }
+{{- else if eq $backend "s3" -}}
+- { name: AIDASH_MEMORY_RECOVERY_S3_BUCKET, value: {{ $bucket | quote }} }
+{{- end -}}
+{{- end -}}
+
+{{- define "aidash.needsMetadataServer" -}}
+{{- if or (eq (.Values.database.authMode | default "workload_certificate") "cloud_sql_iam") (eq (.Values.capabilities.storage.type | default "") "gcs") (eq (.Values.memoryRecovery.backend | default "") "gcs") -}}true{{- end -}}
 {{- end -}}
 
 {{- define "aidash.workloadNatsURL" -}}

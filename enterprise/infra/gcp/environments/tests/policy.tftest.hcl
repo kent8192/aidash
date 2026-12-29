@@ -3,7 +3,16 @@
 # See enterprise/LICENSE.
 
 mock_provider "google" {
+  mock_resource "google_compute_network" {
+    defaults = { id = "projects/aidash-fixture/global/networks/aidash" }
+  }
   mock_resource "google_cloud_run_v2_service" { defaults = { uri = "https://broker.run.app" } }
+  mock_resource "google_sql_database_instance" {
+    defaults = {
+      connection_name    = "aidash-fixture:us-central1:aidash-nonproduction"
+      private_ip_address = "10.40.1.10"
+    }
+  }
   mock_resource "google_service_account" {
     defaults = {
       name  = "projects/aidash-fixture/serviceAccounts/fixture@aidash-fixture.iam.gserviceaccount.com"
@@ -36,8 +45,16 @@ run "empty_runs_no_node_or_dns" {
     error_message = "Brokers require explicit Provider Credential enablement."
   }
   assert {
-    condition     = google_compute_disk.preview_tls.name == "aidash-preview-tls" && google_compute_disk.preview_tls.size == 10 && output.preview_tls_volume_handle == "projects/aidash-fixture/zones/us-central1-a/disks/aidash-preview-tls"
-    error_message = "The preview TLS store must survive every PR and be addressable as a static volume."
+    condition = (
+      google_sql_database_instance.aidash.database_version == "POSTGRES_17" &&
+      google_sql_database_instance.aidash.settings[0].availability_type == "ZONAL" &&
+      google_sql_database_instance.aidash.settings[0].activation_policy == "ALWAYS" &&
+      !google_sql_database_instance.aidash.settings[0].ip_configuration[0].ipv4_enabled &&
+      google_sql_database_instance.aidash.settings[0].ip_configuration[0].ssl_mode == "ENCRYPTED_ONLY" &&
+      one(google_sql_database_instance.aidash.settings[0].database_flags).name == "cloudsql.iam_authentication" &&
+      one(google_sql_database_instance.aidash.settings[0].database_flags).value == "on"
+    )
+    error_message = "Nonproduction must share one always-on Private IP Cloud SQL PostgreSQL 17 instance with IAM authentication (ADR 0277)."
   }
   assert {
     condition = (
@@ -47,7 +64,7 @@ run "empty_runs_no_node_or_dns" {
       google_container_cluster.aidash.release_channel[0].channel == "REGULAR" &&
       google_container_cluster.aidash.datapath_provider == "ADVANCED_DATAPATH" &&
       google_container_cluster.aidash.workload_identity_config[0].workload_pool == "aidash-fixture.svc.id.goog" &&
-      output.cluster == { name = "aidash", location = "us-central1-a", project_id = "aidash-fixture", workload_pool = "aidash-fixture.svc.id.goog", pod_cidr = "10.44.0.0/14", zones = ["us-central1-a"] }
+      output.cluster == { name = "aidash", location = "us-central1-a", project_id = "aidash-fixture", workload_pool = "aidash-fixture.svc.id.goog", pod_cidr = "10.44.0.0/14", zones = tolist(["us-central1-a"]) }
     )
     error_message = "One protected zonal Dataplane V2 cluster with Workload Identity hosts every environment."
   }
@@ -89,6 +106,13 @@ run "identities_are_separated" {
       email = "worker@aidash-fixture.iam.gserviceaccount.com"
     }
   }
+  override_resource {
+    target = module.environment["test"].google_service_account.migration
+    values = {
+      name  = "projects/aidash-fixture/serviceAccounts/migration@aidash-fixture.iam.gserviceaccount.com"
+      email = "migration@aidash-fixture.iam.gserviceaccount.com"
+    }
+  }
   variables {
     environments = {
       test = {
@@ -108,8 +132,6 @@ run "identities_are_separated" {
         secret_prefix                              = "aidash-test-cred-"
         broker_service_account_email               = "aidash-test-broker@aidash-fixture.iam.gserviceaccount.com"
         signing_key_id                             = "projects/aidash-fixture/locations/us-central1/keyRings/aidash-test-capability/cryptoKeys/capability"
-        tenant_secret_broker_service_account_email = "aidash-test-tsec@aidash-fixture.iam.gserviceaccount.com"
-        tenant_secret_signing_key_id               = "projects/aidash-fixture/locations/us-central1/keyRings/aidash-test-capability/cryptoKeys/tenant-secret"
         tenant_secret_broker_service_account_email = "aidash-test-tsec@aidash-fixture.iam.gserviceaccount.com"
         tenant_secret_signing_key_id               = "projects/aidash-fixture/locations/us-central1/keyRings/aidash-test-capability/cryptoKeys/tenant-secret"
       }
@@ -132,12 +154,13 @@ run "identities_are_separated" {
   }
   assert {
     condition = (
-      !google_container_cluster.aidash.addons_config[0].stateful_ha_config[0].enabled &&
-      output.cluster.zones == ["us-central1-a"] &&
-      length(google_container_node_pool.system_standby) == 0 &&
-      length(module.environment["test"].standby_node_pools) == 0
+      length(google_container_cluster.aidash.addons_config[0].stateful_ha_config) == 0 &&
+      output.cluster.zones == tolist(["us-central1-a"]) &&
+      output.environments["test"].cloudsql.database_name == "aidash_test" &&
+      endswith(output.environments["test"].storage.capabilities_bucket, "-capabilities") &&
+      endswith(output.environments["test"].storage.memory_recovery_bucket, "-memory-ledger")
     )
-    error_message = "Nonproduction stays in one zone: no standby pools and no Stateful HA (ADR 0067)."
+    error_message = "Nonproduction uses stateless workloads with zero Stateful HA, per-Environment Cloud SQL DBs, and GCS storage buckets (ADR 0276, ADR 0277)."
   }
   assert {
     condition     = !contains(google_container_cluster.aidash.node_locations, google_container_cluster.aidash.location)
@@ -147,6 +170,7 @@ run "identities_are_separated" {
     condition = (
       output.environments["test"].server_service_account == "server@aidash-fixture.iam.gserviceaccount.com" &&
       output.environments["test"].worker_service_account == "worker@aidash-fixture.iam.gserviceaccount.com" &&
+      output.environments["test"].migration_service_account == "migration@aidash-fixture.iam.gserviceaccount.com" &&
       output.environments["test"].gcip.runtime_service_account == "server@aidash-fixture.iam.gserviceaccount.com" &&
       output.environments["test"].namespace == "aidash-test" && output.environments["test"].node_pool == "aidash-test-aaaaaaaaaaaa" &&
       output.environments["test"].hostname == "test.aidash.run" && output.environments["test"].runtime_secret == "aidash-test-aaaaaaaaaaaa-runtime"

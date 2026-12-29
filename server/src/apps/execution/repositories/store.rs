@@ -693,6 +693,24 @@ impl Store {
 		pool: sqlx::PgPool,
 		deployment: aidash_domain::nodes::DeploymentId,
 	) -> Result<Self> {
+		Self::from_pool_inner(pool, deployment, true).await
+	}
+
+	/// Open a `Store` for ledger-initializing commands (`init`,
+	/// `init-if-missing`) before any revocation ledger exists so startup does
+	/// not emit a false `memory_recovery_closed` alert.
+	pub(crate) async fn from_pool_without_recovery_verify(
+		pool: sqlx::PgPool,
+		deployment: aidash_domain::nodes::DeploymentId,
+	) -> Result<Self> {
+		Self::from_pool_inner(pool, deployment, false).await
+	}
+
+	async fn from_pool_inner(
+		pool: sqlx::PgPool,
+		deployment: aidash_domain::nodes::DeploymentId,
+		verify_recovery: bool,
+	) -> Result<Self> {
 		let (control_pool, restoration_pool) = {
 			let control = pool
 				.options()
@@ -716,6 +734,7 @@ impl Store {
 			restoration_pool.into(),
 			None,
 			deployment,
+			verify_recovery,
 		)
 		.await
 	}
@@ -730,6 +749,7 @@ impl Store {
 			pools.work,
 			Some(pools.recovery),
 			deployment,
+			true,
 		)
 		.await
 	}
@@ -739,7 +759,7 @@ impl Store {
 		deployment: aidash_domain::nodes::DeploymentId,
 	) -> Result<Self> {
 		let mut store =
-			Self::from_pools(pool.clone(), pool.clone(), pool, None, deployment).await?;
+			Self::from_pools(pool.clone(), pool.clone(), pool, None, deployment, true).await?;
 		// Standalone gateways share one pool across all handles, including
 		// derived runtimes. They do not run the execution worker.
 		store.process_recovery_pool = Some(store.pool.clone());
@@ -753,6 +773,7 @@ impl Store {
 		restoration_pool: Pool,
 		process_recovery_pool: Option<Pool>,
 		deployment: aidash_domain::nodes::DeploymentId,
+		verify_recovery: bool,
 	) -> Result<Self> {
 		let ceiling = tool_parallelism(
 			std::env::var("AIDASH_TOOL_PARALLELISM").ok().as_deref(),
@@ -768,19 +789,28 @@ impl Store {
 				working_memory,
 				worker_spool,
 			));
-		let memory_recovery = std::env::var_os("AIDASH_MEMORY_RECOVERY_DIR")
-			.map(|directory| {
-				crate::semantic::repositories::recovery::FileRecovery::from_env(
-					directory.into(),
-					deployment.to_string(),
-				)
-			})
-			.transpose()?
-			.map(|recovery| {
-				std::sync::Arc::new(recovery)
-					as std::sync::Arc<dyn aidash_application::ports::memory::MemoryRecovery>
-			});
-		if let Some(recovery) = &memory_recovery {
+		let memory_recovery: Option<
+			std::sync::Arc<dyn aidash_application::ports::memory::MemoryRecovery>,
+		> = if let Some(object_recovery) =
+			crate::semantic::repositories::recovery::object_store::ObjectStorageRecovery::from_env(
+				deployment.to_string(),
+			)? {
+			Some(std::sync::Arc::new(object_recovery))
+		} else {
+			std::env::var_os("AIDASH_MEMORY_RECOVERY_DIR")
+				.map(|directory| {
+					crate::semantic::repositories::recovery::FileRecovery::from_env(
+						directory.into(),
+						deployment.to_string(),
+					)
+				})
+				.transpose()?
+				.map(|recovery| {
+					std::sync::Arc::new(recovery)
+						as std::sync::Arc<dyn aidash_application::ports::memory::MemoryRecovery>
+				})
+		};
+		if verify_recovery && let Some(recovery) = &memory_recovery {
 			let _ = recovery.verify().await;
 		}
 		let provider_clients = crate::semantic::backend::clients()?;
@@ -821,7 +851,7 @@ impl Store {
 			run_drains: Default::default(),
 			tenancies: Default::default(),
 			tool_slots,
-			step_admission,
+			step_admission: step_admission.clone(),
 			cache_salt: None,
 			usage: std::sync::Arc::new(aidash_application::usage::NoUsage),
 			admission: std::sync::Arc::new(aidash_application::usage::AlwaysAdmit),
@@ -834,7 +864,8 @@ impl Store {
 			managed_webhook_secrets: None,
 			provider_key_material_reader: None,
 			capability_issuer: None,
-			capabilities: crate::capabilities::Runtime::from_env()?,
+			capabilities: crate::capabilities::Runtime::from_env()?
+				.with_worker_spool(step_admission.spool().clone()),
 			http_services: Default::default(),
 			in_process: Default::default(),
 			grant_peer_cache: Default::default(),
@@ -1119,10 +1150,11 @@ impl Store {
 			tenancies: self.tenancies.clone(),
 			tool_slots: self.tool_slots.clone(),
 			step_admission: std::sync::Arc::new(
-				crate::database::admission::StepAdmission::with_budgets(
+				crate::database::admission::StepAdmission::with_all_budgets(
 					worker_pool_connections(self.tool_slots.ceiling()),
 					self.tool_slots.ceiling(),
 					self.step_admission.memory().clone(),
+					self.step_admission.http_memory().clone(),
 					self.step_admission.spool().clone(),
 				),
 			),
@@ -8559,16 +8591,14 @@ tx.as_mut(),
 						Expr::value(input_key).into(),
 					],
 				));
-			crate::database::lock_order::query_optional(
+			crate::database::lock_order::late::query_optional(
 				tx.as_mut(),
 				crate::database::lock_order::LockResource::RemoteRunMessageFences,
 				vec![crate::database::lock_order::LockKey::Text(format!(
 					"{task_id}:{run_id}:{input_key}"
 				))],
 				crate::database::lock_order::LockMode::Update,
-				None,
 				fence_query,
-				None,
 			)
 			.await?
 			.map(|row| {
@@ -8888,16 +8918,14 @@ tx.as_mut(),
 						Expr::value(key).into(),
 					],
 				));
-			crate::database::lock_order::query_optional(
+			crate::database::lock_order::late::query_optional(
 				tx.as_mut(),
 				crate::database::lock_order::LockResource::RemoteRunMessageFences,
 				vec![crate::database::lock_order::LockKey::Text(format!(
 					"{task_id}:{run_id}:{key}"
 				))],
 				crate::database::lock_order::LockMode::Update,
-				None,
 				fence_query,
-				None,
 			)
 			.await?
 			.map(|row| {

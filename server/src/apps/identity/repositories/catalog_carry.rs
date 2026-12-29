@@ -249,7 +249,7 @@ impl CarryScope for TenantCarry<'_> {
 	}
 	async fn approved(&mut self, node: &NodeAddress, dependency: &EntityRef) -> Result<bool> {
 		let tenant = self.tenant.to_owned();
-		catalog_approvals::approved(self.tx, &tenant, &node.node, dependency).await
+		catalog_approvals::usable(self.tx, &tenant, node, dependency).await
 	}
 	async fn write_carried(
 		&mut self,

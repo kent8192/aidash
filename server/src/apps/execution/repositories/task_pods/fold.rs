@@ -52,7 +52,7 @@ use aidash_domain::{
 	capabilities::Digest,
 	deliverable::Completion,
 	merge::{self, ContentLoader, Resolution},
-	scratch::lifecycle::{CheckpointState, MaterializationState},
+	scratch::lifecycle::{Checkpoint, CheckpointState, MaterializationState, Slot},
 	settlement::{AttemptEvidence, AttemptId},
 };
 use reinhardt::query::{
@@ -910,11 +910,28 @@ async fn compute(
 /// later one. An earlier copy lacks what the Task wrote since (#2710). `None`
 /// while that copy is still to come, and for a Layer a person discarded.
 fn selected(rows: &lifecycle::Rows, copy: Uuid) -> Result<Option<LayerCheckpoint>> {
-	if rows.layer.discarded || awaiting_ensured_claim(&rows.layer, rows.pod.as_ref()) {
+	if awaiting_ensured_claim(&rows.layer, rows.pod.as_ref()) {
+		return Ok(None);
+	}
+	kept(rows, |slot| slot.copy_since(copy))
+}
+
+/// The saved copy that holds all a Layer holds. `None` while a sandbox may
+/// still write to it, and for a Layer a person discarded.
+fn resting(rows: &lifecycle::Rows) -> Result<Option<LayerCheckpoint>> {
+	kept(rows, Slot::resting_copy)
+}
+
+/// The row of the copy `choose` picks. None for a Layer a person discarded.
+fn kept(
+	rows: &lifecycle::Rows,
+	choose: impl Fn(&Slot) -> Option<&Checkpoint>,
+) -> Result<Option<LayerCheckpoint>> {
+	if rows.layer.discarded {
 		return Ok(None);
 	}
 	let slot = lifecycle::slot_of(rows)?;
-	let found = slot.copy_since(copy).and_then(|copy| copy.id);
+	let found = choose(&slot).and_then(|copy| copy.id);
 	Ok(rows
 		.checkpoints
 		.iter()

@@ -429,6 +429,7 @@ pub struct PendingJudgment {
 #[serde(rename_all = "snake_case")]
 pub enum JudgmentOutcome {
 	InFlightUnknown,
+	/// Settled without a verdict: an unparseable reply, or a provider refusal.
 	Malformed,
 	Recorded(Box<VerdictRecord>),
 }

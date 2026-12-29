@@ -1644,7 +1644,7 @@ impl Repository<'_> {
 			tenant: snapshot.tenant,
 			subject: snapshot.principal,
 		};
-		Access::scoped(outside, self.store, &identity, async |access| {
+		Access::scoped_saved(outside, self.store, &identity, async |access| {
 			access.subjects = serde_json::from_value(snapshot.subjects)?;
 			let mut check = access.rechecking(op.run_id);
 			let run = check.run_for_action(op.run_id).await?;

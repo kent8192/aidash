@@ -34,7 +34,7 @@ use std::{
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
 pub(crate) use storage::StorageSample;
-pub(crate) use thread_wipe::thread_clears;
+pub(crate) use thread_wipe::{pod_thread_clears, thread_clears};
 use uuid::Uuid;
 
 fn now() -> u64 {
@@ -202,7 +202,7 @@ impl Controller {
 		let (pod_id, space) = (pod_id.to_string(), space.to_string());
 		let placement = json!({"pod_id":pod_id,"layer_id":pod_id,"scratch_space_id":space,"pod_generation":generation,"task_id":null,"task_generation":null,"manifest_bytes":2,"base_manifest":hex::encode(Sha256::digest(b"{}"))});
 		let own = name(&placement);
-		let claim_name = live::claim_name(&pod_id);
+		let claim_name = live::claim_name(&own);
 
 		let _lock = self.execution_lock.lock().await;
 		let pods = if settings.is_some() {
@@ -238,7 +238,7 @@ impl Controller {
 
 		let Some(settings) = settings else {
 			if self.retired_generation(&pod_id)? < generation {
-				self.retire_warm_pods(warm, placement, &claim_name).await?;
+				self.retire_warm_pods(warm, placement).await?;
 				self.pool_retired
 					.lock()
 					.map_err(|_| unavailable())?
@@ -273,44 +273,51 @@ impl Controller {
 		})
 	}
 	/// Delete the Warm Pods of one row, ended ones too, the requested generation even if
-	/// only its journal is left, and the volume no Task claimed.
-	async fn retire_warm_pods(
-		&self,
-		mut warm: Vec<V>,
-		requested: V,
-		claim_name: &str,
-	) -> Reply<()> {
+	/// only its journal is left, and wait for their Pod-owned ephemeral volumes to go.
+	async fn retire_warm_pods(&self, mut warm: Vec<V>, requested: V) -> Reply<()> {
 		let placement_layer = requested["layer_id"].clone();
-		if !warm.iter().any(|p| name(p) == name(&requested))
+		let requested_name = name(&requested);
+		if !warm.iter().any(|p| name(p) == requested_name)
 			&& self.task_journal(&requested)?.is_dir()
 		{
 			warm.push(requested);
 		}
+		let mut claims = vec![live::claim_name(&requested_name)];
 		for p in warm {
+			let pod_name = name(&p);
+			let claim_name = live::claim_name(&pod_name);
+			if !claims.contains(&claim_name) {
+				claims.push(claim_name);
+			}
 			let request = json!({"placement":p});
 			self.execution_scope(&request)?.stop_pod(&request).await?;
 		}
 		// Another Pod on the volume belongs to a Task that took the Layer over.
-		if self.layer_mounted(id(&placement_layer)?).await? {
+		if self
+			.layer_mounted(&requested_name, id(&placement_layer)?)
+			.await?
+		{
 			return Err(stale());
 		}
-		if let Some(claim) = self
-			.kube
-			.get_claim(claim_name)
-			.await
-			.map_err(|_| unavailable())?
-		{
-			let uid = claim
-				.metadata
-				.uid
-				.filter(|uid| !uid.is_empty())
-				.ok_or_else(unavailable)?;
-			self.kube
-				.delete_claim(claim_name, &uid)
+		for claim_name in claims {
+			if let Some(claim) = self
+				.kube
+				.get_claim(&claim_name)
 				.await
-				.map_err(|_| unavailable())?;
-			if !self.claim_gone(claim_name, &uid, CLAIM_WAIT).await {
-				return Err(unavailable());
+				.map_err(|_| unavailable())?
+			{
+				let uid = claim
+					.metadata
+					.uid
+					.filter(|uid| !uid.is_empty())
+					.ok_or_else(unavailable)?;
+				self.kube
+					.delete_claim(&claim_name, &uid)
+					.await
+					.map_err(|_| unavailable())?;
+				if !self.claim_gone(&claim_name, &uid, CLAIM_WAIT).await {
+					return Err(unavailable());
+				}
 			}
 		}
 		Ok(())

@@ -882,13 +882,19 @@ impl Error {
 				_ => false,
 			}
 		}
+		/// A failed acquisition wraps the driver's error more than once.
+		fn driver_error<'a>(
+			error: &'a (dyn std::error::Error + 'static),
+		) -> Option<&'a sqlx::Error> {
+			std::iter::successors(error.source(), |source| source.source())
+				.find_map(|source| source.downcast_ref())
+		}
 		match self {
 			Self::Database(error) => connection_error(error),
 			Self::Framework(framework) => framework.database_error().is_some_and(|error| {
 				error.code().is_some_and(connection_code)
-					|| std::error::Error::source(error)
-						.or_else(|| std::error::Error::source(framework))
-						.and_then(|source| source.downcast_ref::<sqlx::Error>())
+					|| driver_error(error)
+						.or_else(|| driver_error(framework))
 						.map_or_else(
 							|| error.kind() == DatabaseErrorKind::Connection,
 							connection_error,

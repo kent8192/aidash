@@ -278,6 +278,9 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 				return Some(next);
 			}
 			if st.conductor_calls == 5 {
+				return Some(call("capability_load", json!({"alias": "queue_wave_read"})));
+			}
+			if st.conductor_calls == 6 {
 				let wave = st
 					.wave_id
 					.clone()
@@ -944,8 +947,9 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 		guard
 			.conductor_tools
 			.iter()
-			.all(|offered| offered.contains(&"queue_wave_read".to_owned())),
-		"Conductor must be offered queue_wave_read: {:?}",
+			.take(5)
+			.all(|offered| !offered.contains(&"queue_wave_read".to_owned())),
+		"The Conductor must load queue_wave_read first: {:?}",
 		guard.conductor_tools
 	);
 	assert!(

@@ -55,24 +55,24 @@ struct CandidateInputs {
 	base: SpaceBaseVersion,
 }
 
-/// What a Layer holds now, read from the copy `copy` or a later one. `None`
-/// while that copy, or its tree, is on its way.
-async fn observe(
-	tx: &mut Transaction,
-	rows: &lifecycle::Rows,
-	copy: Uuid,
-) -> Result<Option<Source>> {
+/// What a Layer holds, once no sandbox writes to it. `None` while one still may,
+/// or while the tree of its copy is on its way.
+///
+/// This asks for no copy. An idle Pod is stopped, and its final copy is saved
+/// before it goes (ADR 0278). Between two looks at the same completion the
+/// Layer may be resumed and written to, so a copy named after the completion
+/// would show the second look what the first one saw.
+async fn observe(tx: &mut Transaction, rows: &lifecycle::Rows) -> Result<Option<Source>> {
 	let layer = &rows.layer;
 	if layer.has_volume && rows.pod.as_ref().is_some_and(live) {
 		lifecycle::apply(tx, layer.id, &Event::IdleStop, Utc::now()).await?;
-		inherit::request_fresh_copy(tx, layer, copy).await?;
 		return Ok(None);
 	}
 	let patch = match layer.patch_version_id {
 		Some(id) => Some(stint::version(tx, id).await?),
 		None => None,
 	};
-	if let Some(saved) = selected(rows, copy)? {
+	if let Some(saved) = resting(rows)? {
 		return match read::tree_of(&mut **tx, saved.id)
 			.await?
 			.ok_or(Error::TransactionPending)?
@@ -94,7 +94,6 @@ async fn observe(
 		};
 	}
 	if awaits_copy(layer) {
-		inherit::request_fresh_copy(tx, layer, copy).await?;
 		return Ok(None);
 	}
 	if let Some(cause) = forfeited(layer) {
@@ -110,16 +109,12 @@ async fn rows(tx: &mut Transaction, space: Uuid, task: Uuid) -> Result<Option<li
 	}
 }
 
-/// The inputs of the Fold that `task`'s completion `message` will run, and of
-/// the Layer or Space Base it goes to. The Fold reads the copy named after the
-/// completion, so every look at the same completion reads the same one.
 async fn snapshot(
 	tx: &mut Transaction,
 	tenant: &str,
 	space: Uuid,
 	task: &Task,
 	parent: Option<&Task>,
-	message: Uuid,
 ) -> Result<Option<CandidateInputs>> {
 	let base = bases::current_version(&mut **tx, space)
 		.await?
@@ -144,7 +139,7 @@ async fn snapshot(
 		own = lifecycle::load(tx, layer.id).await?;
 	}
 	let source = if let Some(own) = own {
-		let Some(source) = observe(tx, &own, message).await? else {
+		let Some(source) = observe(tx, &own).await? else {
 			return Ok(None);
 		};
 		if matches!(source, Source::Nothing) && waiting.is_empty() {
@@ -171,8 +166,7 @@ async fn snapshot(
 	if let Some(parent) = parent {
 		let pending = stint::pending(tx, space, parent.id).await?;
 		if let Some(rows) = rows(tx, space, parent.id).await? {
-			let copy = Uuid::new_v5(&message, rows.layer.id.as_bytes());
-			let Some(source) = observe(tx, &rows, copy).await? else {
+			let Some(source) = observe(tx, &rows).await? else {
 				return Ok(None);
 			};
 			target = Some(
@@ -205,8 +199,6 @@ pub(crate) struct Prepared {
 	siblings: Vec<stint::ChildInput>,
 	parent_task: Option<Task>,
 	base: SpaceBaseVersion,
-	/// The Completion Message the candidate was prepared for.
-	message: Uuid,
 	pub(crate) review: Option<Uuid>,
 }
 
@@ -248,16 +240,9 @@ impl Prepared {
 				return Err(Error::TransactionPending);
 			}
 		}
-		let now = snapshot(
-			tx,
-			tenant,
-			space,
-			task,
-			self.parent_task.as_ref(),
-			self.message,
-		)
-		.await?
-		.ok_or(Error::TransactionPending)?;
+		let now = snapshot(tx, tenant, space, task, self.parent_task.as_ref())
+			.await?
+			.ok_or(Error::TransactionPending)?;
 		if !self.same_inputs(&now) {
 			return Err(Error::TransactionPending);
 		}
@@ -745,7 +730,6 @@ impl Gate<'_> {
 						self.thread.scratch_space_id,
 						&folded.inputs.task,
 						candidate.parent_task.as_ref(),
-						candidate.message,
 					)
 					.await?
 					.ok_or(Error::TransactionPending)?;
@@ -909,8 +893,7 @@ pub(crate) async fn prepare(
 	}
 	let space = thread.scratch_space_id;
 	let task = home.task(outside).await?;
-	let message = completion.message_id;
-	let mut candidate = build(outside, store, &scope, tenant, space, &task, message).await?;
+	let mut candidate = build(outside, store, &scope, tenant, space, &task).await?;
 	candidate.review = approved.as_ref().map(|r| r.id);
 	let gate = Gate {
 		home,
@@ -938,7 +921,6 @@ pub(in crate::apps::execution::repositories::task_pods) async fn build(
 	tenant: &str,
 	space: Uuid,
 	task: &Task,
-	message: Uuid,
 ) -> Result<Prepared> {
 	let parent_task = match task.parent_id {
 		Some(id) => Some(store.task(outside, scope, id).await?),
@@ -949,15 +931,7 @@ pub(in crate::apps::execution::repositories::task_pods) async fn build(
 		.control_pool
 		.scoped_with(outside, scope, async |tx| {
 			let mut locked = Locked::borrow(tx, tenant, space).await?;
-			snapshot(
-				locked.tx(),
-				tenant,
-				space,
-				task,
-				parent_task.as_ref(),
-				message,
-			)
-			.await
+			snapshot(locked.tx(), tenant, space, task, parent_task.as_ref()).await
 		})
 		.await?;
 	let Some(CandidateInputs {
@@ -983,7 +957,6 @@ pub(in crate::apps::execution::repositories::task_pods) async fn build(
 		siblings,
 		parent_task,
 		base,
-		message,
 		review: None,
 	})
 }

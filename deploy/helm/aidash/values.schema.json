@@ -227,6 +227,18 @@
         "runner": {
           "type": "object",
           "properties": {
+            "replicas": { "type": "integer", "minimum": 1, "maximum": 5 },
+            "serviceAccount": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "annotations": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string" }
+                }
+              }
+            },
+            "journal": false,
             "uncertainRetentionSeconds": { "type": "integer", "minimum": 1 },
             "appPods": {
               "type": "object",
@@ -239,7 +251,6 @@
               "properties": {
                 "enabled": { "type": "boolean" },
                 "image": { "type": "string" },
-                "storageClassName": { "type": "string" },
                 "proxyIP": { "type": "string" },
                 "proxyPort": {
                   "type": "integer",
@@ -253,20 +264,13 @@
                   "maximum": 65535
                 },
                 "gatewayOrigin": { "type": "string" },
-                "snapshotStrategy": {
-                  "enum": ["serialized", "csi_clone", "snapshotter_pod"]
-                },
+                "controlEndpoint": { "type": "string" },
                 "snapshotHarnesses": {
                   "type": "array",
                   "uniqueItems": true,
                   "items": {
                     "enum": ["claude_code", "codex", "antigravity"]
                   }
-                },
-                "snapshotWaitSeconds": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 3600
                 }
               }
             },
@@ -276,6 +280,10 @@
             "image": {
               "type": "string",
               "minLength": 1
+            },
+            "tmpSizeLimit": {
+              "type": "string",
+              "minLength": 2
             },
             "ingress": {
               "type": "object",
@@ -501,12 +509,60 @@
         "sourceSha": { "type": "string", "pattern": "^([0-9a-f]{40})?$" }
       }
     },
+    "workloadKind": false,
+    "highAvailability": false,
+    "memoryRecovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "backend": { "enum": ["", "gcs", "s3"] },
+        "bucket": { "type": "string" },
+        "protection": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "required": { "type": "boolean" },
+            "historyBucket": { "type": "string" },
+            "archiveBucket": { "type": "string" },
+            "backupSchedule": { "type": "string" },
+            "pruneSchedule": { "type": "string" },
+            "spoolMaxFiles": { "type": "integer", "minimum": 1 },
+            "spoolMaxBytes": { "type": "integer", "minimum": 1 },
+            "backupServiceAccount": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "annotations": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string" }
+                }
+              }
+            },
+            "pruneServiceAccount": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "annotations": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "capabilities": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
         "storage": {
           "type": "object",
-          "properties": { "existingClaim": { "type": "string" } }
+          "additionalProperties": false,
+          "properties": {
+            "type": { "enum": ["", "gcs", "s3"] },
+            "bucket": { "type": "string" }
+          }
         }
       }
     },
@@ -666,6 +722,25 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 86400
+        },
+        "authMode": {
+          "enum": ["workload_certificate", "cloud_sql_iam", "local"]
+        },
+        "host": { "type": "string" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "iamUsers": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "owner": { "type": "string" },
+            "server": { "type": "string" },
+            "worker": { "type": "string" },
+            "egress": { "type": "string" },
+            "preview": { "type": "string" },
+            "runner": { "type": "string" },
+            "memoryRecovery": { "type": "string" },
+            "memoryRecoveryPrune": { "type": "string" }
+          }
         }
       }
     },

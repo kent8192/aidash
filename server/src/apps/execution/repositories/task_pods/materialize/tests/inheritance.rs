@@ -630,18 +630,17 @@ pub(super) async fn stow(
 	provenance: bool,
 ) -> Uuid {
 	let now = lifecycle::clock(Utc::now());
-	let copy = |applied: &lifecycle::Applied| {
-		applied.step.commands.iter().find_map(|c| match c {
+	let waited = rig.step(layer, Event::Wait, now).await;
+	let key = waited
+		.step
+		.commands
+		.iter()
+		.find_map(|c| match c {
 			Command::TakeSnapshot { checkpoint, .. } => Some(*checkpoint),
 			_ => None,
 		})
-	};
-	let mut quiet = rig.step(layer, Event::Wait, now).await;
-	if copy(&quiet).is_none() {
-		quiet = rig.step(layer, stopped(placed, now), now).await;
-	}
-	let key = copy(&quiet).expect("the Stow copy is taken once no sandbox writes");
-	let generation = quiet.step.slot.layer.task_generation;
+		.expect("the Stow copy is taken from the live Draining Pod (ADR 0278)");
+	let generation = waited.step.slot.layer.task_generation;
 	let digest = store_archive(rig, bytes).await;
 	let saved = rig
 		.step(
@@ -668,7 +667,9 @@ pub(super) async fn stow(
 			.unwrap();
 		tx.commit().await.unwrap();
 	}
-	if saved.step.slot.layer.state != LayerState::Stowed {
+	let gone = rig.step(layer, stopped(placed, now), now).await;
+	let generation = gone.step.slot.layer.task_generation;
+	if gone.step.slot.layer.state != LayerState::Stowed {
 		let deleted = rig
 			.step(
 				layer,

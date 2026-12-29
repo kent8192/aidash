@@ -192,6 +192,10 @@ async fn busy_placement_row_releases_the_whole_attempt(
 			crate::database::lock_order::LockResource::ExecutionTaskCapacityWaits
 		}
 		"execution_task_layers" => crate::database::lock_order::LockResource::ExecutionTaskLayers,
+		"execution_layer_checkpoints" => {
+			crate::database::lock_order::LockResource::ExecutionLayerCheckpoints
+		}
+		"messages" => crate::database::lock_order::LockResource::Messages,
 		"execution_task_pods" => crate::database::lock_order::LockResource::ExecutionTaskPods,
 		other => panic!("unexpected table in test fixture: {other}"),
 	};
@@ -212,9 +216,8 @@ async fn busy_placement_row_releases_the_whole_attempt(
 	assert_eq!(locked, id);
 
 	timeout(WATCHDOG, async {
-		let mut tool = queue.tool().await;
-		let parent = pid(&mut tool).await;
-		let Err(error) = queue.use_pod(tool, async || {}).await else {
+		let (parent, result) = queue.use_pod_observed().await;
+		let Err(error) = result else {
 			panic!("placement skipped a mandatory {row:?} row")
 		};
 		queue.assert_placement_contention(error);
@@ -254,7 +257,7 @@ async fn busy_placement_row_releases_the_whole_attempt(
 				None
 			);
 		}
-		let result = queue.use_pod(queue.tool().await, async || {}).await;
+		let result = queue.use_pod(async || {}).await;
 		let expected_wait = match row {
 			Required::Checkpoint | Required::SourceLayer => Some("checkpoint"),
 			Required::Eviction => Some("evicted"),
@@ -281,11 +284,7 @@ async fn busy_placement_row_releases_the_whole_attempt(
 				.unwrap();
 				// The Item starts from the copy's Checkpoint Tree.
 				settle_trees(&rig.store).await;
-				let context = queue
-					.use_pod(queue.tool().await, async || {})
-					.await
-					.unwrap()
-					.unwrap();
+				let context = queue.use_pod(async || {}).await.unwrap().unwrap();
 				assert_eq!(context.runtime.execution_fence().unwrap().task_id, task);
 				assert_eq!(queue.capacity_wait().await, None);
 				let runner = rig.runner.lock().unwrap();

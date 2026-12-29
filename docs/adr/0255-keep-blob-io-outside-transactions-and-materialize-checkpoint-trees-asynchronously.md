@@ -309,7 +309,7 @@ archive across all eight consumers:
    Layer that fits. Until the tree is ready it may only ask for a larger
    volume; when it exceeds the ceiling, placement asks for the tree and waits.
 8. **Resuming a Layer on a new volume (`inherit.rs::resume`, #2713)**: A Stowed
-   Layer, one handed over without its volume and one whose volume vanished all
+   Layer, one that was handed over and one that lost its volume (ADR 0278) all
    start from the copy `layer.restore` names. The server turns that copy into
    files and the Runner restores none, so the placement asks for the tree and
    waits for it. The copy's inherited layout becomes the Layer's inherited

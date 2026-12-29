@@ -49,7 +49,7 @@ def application_scope(scope):
 
 
 def inspect_membership(membership):
-    """The live selector must include the whole namespace except the ledger claim."""
+    """The live selector must cover the stateless production namespace with zero retained PVCs (ADR 0276)."""
     if membership is None:
         raise Refused("The live ProtectedApplication membership was not observed")
     application = membership.get("application") or {}
@@ -61,22 +61,18 @@ def inspect_membership(membership):
             or selector.get("matchExpressions") != [{"key": BACKUP_LABEL, "operator": "NotIn", "values": ["exclude"]}]):
         raise Refused("The live ProtectedApplication selector differs from configuration")
     namespace = APPLICATION[0]["namespace"]
-    claims = {
-        claim["metadata"]["name"]: claim for claim in membership.get("claims", [])
+    claims = [
+        claim["metadata"]["name"] for claim in membership.get("claims", [])
         if claim.get("metadata", {}).get("namespace") == namespace
-    }
-    if not {LEDGER_CLAIM, "capability-objects"} <= claims.keys():
-        raise Refused("Retained volumes are missing from the production namespace")
-    if claims[LEDGER_CLAIM]["metadata"].get("labels", {}).get(BACKUP_LABEL) != "exclude":
-        raise Refused("The Home recovery ledger is not excluded from the ProtectedApplication")
+    ]
+    if claims:
+        raise Refused("Unexpected retained PersistentVolumeClaims exist in the stateless production namespace")
     excluded = {
         (item.get("kind"), item.get("metadata", {}).get("namespace"), item.get("metadata", {}).get("name"))
         for item in membership.get("excluded", [])
     }
-    if (excluded != {("PersistentVolumeClaim", namespace, LEDGER_CLAIM)}
-            or any(claim["metadata"].get("labels", {}).get(BACKUP_LABEL) == "exclude"
-                   for name, claim in claims.items() if name != LEDGER_CLAIM)):
-        raise Refused("The ProtectedApplication excludes resources other than the ledger, or its exclusion inventory is incomplete")
+    if excluded:
+        raise Refused("The ProtectedApplication excludes resources unexpectedly")
 
 
 CLUSTER_SCOPES = ("allGroupKinds", "selectedGroupKinds", "excludedGroupKinds")
@@ -171,8 +167,8 @@ def inspect(config, operations, cluster, plan, backups, channel, uptime, policie
     if (not latest.get("name", "").startswith(plan["name"] + "/backups/")
             or latest.get("clusterMetadata", {}).get("cluster") != expected_cluster
             or not application_scope(latest)
-            or not latest.get("containsVolumeData") or not latest.get("containsSecrets")
-            or latest.get("volumeCount", 0) < 1):
+            or not latest.get("containsSecrets")
+            or latest.get("resourceCount", 0) < 1):
         raise Refused("The successful backup does not contain the configured production data")
     inspect_membership(membership)
     configured = bool(operations.get("pre_update_backup_plan"))

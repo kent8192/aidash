@@ -1054,31 +1054,44 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 				.await
 				.unwrap();
 		}
-		let mut row_lock = d.federation.store.pool.begin(&scope).await.unwrap();
-		let pid: i32 = aidash_server::database::native::query_scalar(
-			&Query::select()
-				.expr(Expr::cust("pg_backend_pid()"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(&mut *row_lock)
-		.await
-		.unwrap();
 		let resource = aidash_server::database::lock_order::LockResource::from_table(table)
 			.expect("core table");
-		let _: Uuid = aidash_server::database::lock_order::scalar_one(
-			row_lock.as_mut(),
-			resource,
-			vec![aidash_server::database::lock_order::LockKey::Uuid(id)],
-			aidash_server::database::lock_order::LockMode::Update,
-			None,
-			Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new(table))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.to_owned(),
-		)
-		.await
-		.unwrap();
+		// The mutation runs in this task, which may hold no transaction (ADR 0224),
+		// so the row is held by a task of its own.
+		let (locked, holder) = tokio::sync::oneshot::channel::<i32>();
+		let (release, released) = tokio::sync::oneshot::channel::<()>();
+		let row_lock = tokio::spawn({
+			let (pool, scope) = (d.federation.store.pool.clone(), scope.clone());
+			async move {
+				let mut tx = pool.begin(&scope).await.unwrap();
+				let pid = aidash_server::database::native::query_scalar(
+					&Query::select()
+						.expr(Expr::cust("pg_backend_pid()"))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_one(&mut *tx)
+				.await
+				.unwrap();
+				let _: Uuid = aidash_server::database::lock_order::scalar_one(
+					tx.as_mut(),
+					resource,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(id)],
+					aidash_server::database::lock_order::LockMode::Update,
+					None,
+					Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new(table))
+						.and_where(Expr::col("id").eq(Expr::value(id)))
+						.to_owned(),
+				)
+				.await
+				.unwrap();
+				locked.send(pid).unwrap();
+				released.await.unwrap();
+				tx.rollback().await.unwrap();
+			}
+		});
+		let pid = holder.await.expect("the row is locked");
 		// Safety Stop is a Deployment administration route; abandoning a Task is
 		// the Tenant member's act (#484).
 		let operation = async {
@@ -1095,11 +1108,16 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 			result = &mut operation => panic!("mutation did not wait for its row: {result:?}"),
 			() = common::wait_for_blocked(&d.federation.store.pool, pid, 1) => {},
 		}
-		let mut deletion_fence = d.federation.store.pool.begin(&scope).await.unwrap();
-		{
-			let acquire = async {
+		let mut deletion_fence = tokio::spawn({
+			let (pool, scope, tenant) = (
+				d.federation.store.pool.clone(),
+				scope.clone(),
+				tenant.clone(),
+			);
+			async move {
+				let mut tx = pool.begin(&scope).await.unwrap();
 				aidash_server::database::lock_order::scalar_one::<String>(
-					deletion_fence.as_mut(),
+					tx.as_mut(),
 					aidash_server::database::lock_order::LockResource::AuthorizationBundles,
 					vec![aidash_server::database::lock_order::LockKey::Text(
 						tenant.clone(),
@@ -1113,21 +1131,21 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 						.to_owned(),
 				)
 				.await
-				.unwrap()
-			};
-			tokio::pin!(acquire);
-			assert!(
-				tokio::time::timeout(std::time::Duration::from_millis(250), &mut acquire)
-					.await
-					.is_err(),
-				"{endpoint} released its policy fence before mutation"
-			);
-			row_lock.rollback().await.unwrap();
-			let (status, body) = operation.await;
-			assert_eq!(status, 200, "{endpoint}: {body}");
-			acquire.await;
-		}
-		deletion_fence.rollback().await.unwrap();
+				.unwrap();
+				tx.rollback().await.unwrap();
+			}
+		});
+		assert!(
+			tokio::time::timeout(std::time::Duration::from_millis(250), &mut deletion_fence)
+				.await
+				.is_err(),
+			"{endpoint} released its policy fence before mutation"
+		);
+		release.send(()).unwrap();
+		row_lock.await.unwrap();
+		let (status, body) = operation.await;
+		assert_eq!(status, 200, "{endpoint}: {body}");
+		deletion_fence.await.unwrap();
 	}
 	let state = || async {
 		sqlx::query_as::<_, (String, Option<String>)>(

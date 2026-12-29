@@ -1019,7 +1019,6 @@ async fn observe(
 ) -> Result<Observed> {
 	if layer.has_volume && pod.is_some_and(live) {
 		lifecycle::apply(tx, layer.id, &Event::IdleStop, Utc::now()).await?;
-		inherit::request_copy(tx, layer).await?;
 		return Ok(Observed::Pinned(PodNotice::RunnerPin));
 	}
 	let resuming = BootPatch::of(layer)?.filter(|patch| patch.resumes.is_some());

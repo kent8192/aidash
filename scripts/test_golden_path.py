@@ -289,6 +289,43 @@ class ClusterResearchTests(unittest.TestCase):
                     )
 
 
+class DeferredToolTests(unittest.TestCase):
+    """A scripted model loads a deferred tool before it calls it (ADR 0250)."""
+
+    calls = [{"id": "call-0", "name": "task_create", "arguments": {}},
+             {"id": "call-1", "name": "task_create", "arguments": {}},
+             {"id": "call-2", "name": "task_wait", "arguments": {}}]
+
+    @staticmethod
+    def offering(*names, native=False):
+        return {"tools": [{"name": name} if native else {"type": "function", "function": {"name": name}} for name in names]}
+
+    def test_loads_each_tool_the_request_does_not_offer_once(self):
+        for native in (False, True):
+            with self.subTest(native=native):
+                body = self.offering("capability_load", "task_wait", native=native)
+                self.assertEqual(golden_path.load_first(body, [], self.calls),
+                                 [{"id": "load-task_create", "name": "capability_load", "arguments": {"alias": "task_create"}}])
+
+    def test_calls_the_tools_once_they_are_offered(self):
+        loaded = [{"call": {"name": "capability_load", "arguments": {"alias": "task_create"}}, "result": {}}]
+        body = self.offering("capability_load", "task_create", "task_wait")
+        self.assertIs(golden_path.load_first(body, loaded, self.calls), self.calls)
+
+    def test_a_load_that_offers_nothing_fails_instead_of_repeating(self):
+        loaded = [{"call": {"name": "capability_load", "arguments": {"alias": "task_create"}}, "result": {}}]
+        with self.assertRaisesRegex(AssertionError, "still not offered"):
+            golden_path.load_first(self.offering("capability_load"), loaded, self.calls)
+
+    def test_the_coordinator_loads_discovery_before_it_discovers(self):
+        context = {"identity": {"agent_id": "coordinator"}, "task": {"id": "root", "title": "Research"},
+                   "thread": {"tasks": [], "messages": []}}
+        with patch.object(golden_path, "native_run_context", return_value=(context, [])):
+            [call] = golden_path.Fixture("home").infer(
+                {"model": "fixture", "system": "", **self.offering("capability_load", native=True)})["content"]
+        self.assertEqual((call["name"], call["input"]), ("capability_load", {"alias": "agent_discover"}))
+
+
 class ResearchCrashFixtureTests(unittest.TestCase):
     def test_delegates_actix_only_after_both_sibling_tasks_complete(self):
         fixture = golden_path.Fixture("home", "peer")
