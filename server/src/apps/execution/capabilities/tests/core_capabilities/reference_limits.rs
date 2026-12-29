@@ -218,7 +218,7 @@ async fn a_textless_reference_document_renders_a_page_for_its_agent(
 	let response = c.app.api_http.request(http::Method::POST,"/api/agents/personal")
         .header("Authorization",format!("Bearer {}",c.token))
         .header("Idempotency-Key",Uuid::new_v4().to_string())
-        .json(&json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Page reader"},"description":{"en":"Read a page"},"config":{"model":{"id":"document-vision","version":"1.0.0"},"instructions":"Read the reference document.","bindings":[],"remove_default":[]}},"documents":[{"name":"blank.pdf","media_type":"application/pdf","upload_id":upload}]}))
+        .json(&json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Page reader"},"description":{"en":"Read a page"},"config":{"model":{"id":"document-vision","version":"1.0.0"},"instructions":"Read the reference document.","exposure":"deferred@1","bindings":[],"remove_default":[]}},"documents":[{"name":"blank.pdf","media_type":"application/pdf","upload_id":upload}]}))
         .send().await.unwrap();
 	assert_eq!(response.status_code(), 200, "{:?}", response.body());
 	let agent = response.json_value().unwrap();

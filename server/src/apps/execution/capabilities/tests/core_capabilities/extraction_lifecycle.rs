@@ -121,6 +121,10 @@ fn extraction_lifecycle_fixture(
 					assert_eq!(cancelled["status"], "cancelled");
 				}
 				expected_runner = if staged { "cancelled" } else { "completed" };
+			} else {
+				// The Runner records the refused intent, so a late request
+				// cannot start the job (#2119).
+				expected_runner = "cancelled";
 			}
 			{
 				let query_bind_1 = id;
@@ -248,7 +252,7 @@ async fn revoked_undispatched_extraction_intent_releases_its_original_object(
 			None
 		)
 		.await["status"],
-		"absent"
+		f.expected_runner
 	);
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();

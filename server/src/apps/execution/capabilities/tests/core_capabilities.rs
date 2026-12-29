@@ -764,7 +764,10 @@ async fn isolated_shell_survives_worker_restart_and_confirms_descendant_cancella
 	assert_eq!(repeated["operation_id"], first["operation_id"]);
 	let mut changed = input;
 	changed["command"] = json!("printf duplicate >> count.txt");
-	assert_eq!(c.app.post_as(&c.token, &path, changed).await.0, 409);
+	// A typed refusal answers 400 and names its own code (ADR 0258).
+	let (status, refused) = c.app.post_as(&c.token, &path, changed).await;
+	assert_eq!(status, 400, "{refused}");
+	assert_eq!(refused["error"]["code"], "idempotency_conflict");
 	let finished =
 		operation_until(&c, run.id, "shell", &first["operation_id"], &["completed"]).await;
 	assert_eq!(finished["termination_confirmed"], true);
