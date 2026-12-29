@@ -1,7 +1,10 @@
-//! Tenant Secret Capability Tokens (ADR 0095): a kind of token of its own that
-//! names one Tenant Secret at one version and the only destination it may reach.
+//! Workspace Secret Capability Tokens (ADR 0095): a kind of token of its own that
+//! names one Workspace Secret at one version and the only destination it may reach.
 //! The broker never accepts one kind as the other.
-use crate::{Failure, KeyMaterialError, PublicKeys, SignError, TOKEN_TTL_SECS, TokenSigner, jws};
+use crate::{
+	Failure, KeyMaterialError, PublicKeys, RunSubject, SignError, TOKEN_TTL_SECS, TokenSigner,
+	connection::version_valid, jws,
+};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,18 +13,19 @@ use zeroize::Zeroizing;
 
 pub mod sealed;
 
-/// The broker alone may read a sealed Tenant Secret version. The bytes are
+/// The broker alone may read a sealed Workspace Secret version. The bytes are
 /// opened with `sealed::open`; a caller never receives the value.
 #[async_trait::async_trait]
 pub trait SealedSecretSource: Send + Sync {
 	async fn access(
 		&self,
+		workspace_id: Uuid,
 		secret: &str,
 		version: &str,
 	) -> Result<Zeroizing<Vec<u8>>, KeyMaterialError>;
 }
 
-/// The JWS `typ` of a token that authorizes one call that carries a Tenant Secret.
+/// The JWS `typ` of a token that authorizes one call that carries a Workspace Secret.
 pub const SECRET_TOKEN_TYPE: &str = "aidash-secret-call+jwt";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,22 +55,22 @@ impl Attach {
 	}
 }
 
-/// What a call is made for. A subject that names a Tenant must name the token's.
+/// A call is bound to its Workspace. Requests from a private Scratch
+/// Space use its Run's execution generation like every other tool call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum SecretSubject {
-	/// A tool call in a Run.
-	Run { run: String, call: Uuid },
-	/// An Egress operation, a Live preview or a stdio session.
-	Operation { operation: Uuid, tenant: String },
-	/// A request from one Scratch Space, independent of any Run.
-	ScratchSpace {
-		tenant: String,
-		node: String,
-		space: Uuid,
+	Run(RunSubject),
+	/// An operation outside a Run, such as an OAuth exchange.
+	Operation {
+		operation: Uuid,
+		workspace_id: Uuid,
 	},
 	/// A Workbench test call.
-	Workbench { tenant: String, call: Uuid },
+	Workbench {
+		workspace_id: Uuid,
+		call: Uuid,
+	},
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,9 +82,9 @@ pub struct SecretClaims {
 	pub exp: u64,
 	pub jti: Uuid,
 	pub kid: String,
-	pub tenant: String,
-	/// The Tenant Secret id.
-	pub secret: Uuid,
+	pub workspace_id: Uuid,
+	/// The Workspace Secret id.
+	pub secret_id: Uuid,
 	/// The pinned Secret Store version.
 	pub version: String,
 	pub destination: Destination,
@@ -95,42 +99,29 @@ impl SecretClaims {
 	/// clock. `PublicKeys::verify_secret` adds those, and an issuer may use this
 	/// to refuse claims a broker would reject.
 	pub fn validate(&self) -> Result<(), Failure> {
-		if self.tenant.is_empty() || self.tenant.len() > 256 {
-			return Err(Failure::Tenant);
+		if self.workspace_id.is_nil() {
+			return Err(Failure::Workspace);
 		}
-		if self.secret.is_nil() || !version_valid(&self.version) {
+		if self.secret_id.is_nil() || !version_valid(&self.version) {
 			return Err(Failure::ClaimViolation);
 		}
 		match &self.sub {
-			SecretSubject::Run { run, call } if run.is_empty() || call.is_nil() => {
-				return Err(Failure::ClaimViolation);
+			SecretSubject::Run(subject) => subject.validate(self.workspace_id)?,
+			SecretSubject::Operation { workspace_id, .. }
+			| SecretSubject::Workbench { workspace_id, .. }
+				if *workspace_id != self.workspace_id =>
+			{
+				return Err(Failure::Workspace);
 			}
 			SecretSubject::Operation { operation, .. } if operation.is_nil() => {
 				return Err(Failure::ClaimViolation);
 			}
-			SecretSubject::Operation { tenant, .. }
-			| SecretSubject::ScratchSpace { tenant, .. }
-			| SecretSubject::Workbench { tenant, .. }
-				if tenant != &self.tenant =>
-			{
-				return Err(Failure::Tenant);
-			}
 			SecretSubject::Workbench { call, .. } if call.is_nil() => {
-				return Err(Failure::ClaimViolation);
-			}
-			SecretSubject::ScratchSpace { node, space, .. }
-				if node.is_empty()
-					|| node.len() > 256
-					|| node.chars().any(char::is_control)
-					|| space.is_nil() =>
-			{
 				return Err(Failure::ClaimViolation);
 			}
 			_ => {}
 		}
-		if !origin_valid(&self.destination.origin)
-			|| !path_prefix_valid(&self.destination.path_prefix)
-		{
+		if self.destination.validated_origin().is_none() {
 			return Err(Failure::Destination);
 		}
 		if !methods_valid(&self.methods) {
@@ -153,7 +144,7 @@ pub async fn mint_secret(
 }
 
 impl PublicKeys {
-	/// A Tenant Secret token, with the same structural checks as `verify`.
+	/// A Workspace Secret token, with the same structural checks as `verify`.
 	/// `issuers` maps each accepted `kid` to the one issuer that key may speak
 	/// for: a kid absent from the map is unknown, and a claim that names another
 	/// issuer is refused. `now` is supplied by admission; expiry is never checked
@@ -189,31 +180,32 @@ impl PublicKeys {
 	}
 }
 
-/// `https://host[:port]`, lowercase, with neither credentials nor a path.
-fn origin_valid(origin: &str) -> bool {
-	let Some(authority) = origin.strip_prefix("https://") else {
-		return false;
-	};
-	if authority.is_empty()
-		|| !origin.is_ascii()
-		|| origin.bytes().any(|b| b.is_ascii_uppercase())
-		|| authority.contains(['/', '?', '#', '@', '\\'])
-		|| authority
-			.bytes()
-			.any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-	{
-		return false;
+impl Destination {
+	/// Credentials go only to the host of a canonical HTTPS origin.
+	fn validated_origin(&self) -> Option<url::Url> {
+		let origin = &self.origin;
+		let authority = origin.strip_prefix("https://")?;
+		if authority.is_empty()
+			|| !origin.is_ascii()
+			|| origin.bytes().any(|b| b.is_ascii_uppercase())
+			|| authority.contains(['/', '?', '#', '@', '\\'])
+			|| authority
+				.bytes()
+				.any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+			|| !path_prefix_valid(&self.path_prefix)
+		{
+			return None;
+		}
+		let url = url::Url::parse(origin).ok()?;
+		(url.scheme() == "https"
+			&& url.host_str().is_some_and(|host| !host.is_empty())
+			&& url.username().is_empty()
+			&& url.password().is_none()
+			&& url.query().is_none()
+			&& url.fragment().is_none()
+			&& url.path() == "/")
+			.then_some(url)
 	}
-	let Ok(url) = url::Url::parse(origin) else {
-		return false;
-	};
-	url.scheme() == "https"
-		&& url.host_str().is_some_and(|host| !host.is_empty())
-		&& url.username().is_empty()
-		&& url.password().is_none()
-		&& url.query().is_none()
-		&& url.fragment().is_none()
-		&& url.path() == "/"
 }
 
 fn path_prefix_valid(prefix: &str) -> bool {
@@ -245,7 +237,7 @@ fn methods_valid(methods: &[String]) -> bool {
 
 /// The same header-name rules as `ExternalService::validate`.
 /// Whether the broker may attach a value in header `name`. The domain mirrors
-/// this rule in `aidash_domain::tenant_secrets::header_valid`.
+/// this rule in `aidash_domain::workspace_secrets::header_valid`.
 pub fn header_valid(name: &str) -> bool {
 	let name = name.to_ascii_lowercase();
 	!name.is_empty()
@@ -262,10 +254,6 @@ pub fn header_valid(name: &str) -> bool {
 		) && !name.starts_with("sec-")
 		&& !name.starts_with("x-forwarded-")
 		&& !name.starts_with("x-aidash-")
-}
-
-fn version_valid(version: &str) -> bool {
-	!version.is_empty() && !version.starts_with('0') && version.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[cfg(test)]

@@ -6,10 +6,9 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub mod connection;
-pub mod federation;
 mod jws;
-pub mod tenant_secret;
 pub mod webhook;
+pub mod workspace_secret;
 
 pub const TOKEN_TTL_SECS: u64 = 60;
 pub const TOKEN_TYPE: &str = "aidash-capability+jwt";
@@ -20,10 +19,6 @@ pub enum Operation {
 	Chat,
 	Discovery,
 	Embeddings,
-	/// One System One request to a Decider's provider (a Decision Attempt).
-	/// It is always alone in `ops`, for a Run or approval-observation subject,
-	/// with no output bound.
-	Decision,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,30 +26,47 @@ pub enum Operation {
 pub enum Maintenance {
 	ReferenceIndexing,
 	MemoryIndexing,
-	MemoryRetention,
-	MemoryReflection,
 	MemoryRetrieval,
-	/// One approved question from a Script tool or an app (#1657 d17).
+	/// One bounded question from a standalone Script tool.
 	ScriptTool,
+}
+
+/// The execution that may issue one call. The broker must check this against
+/// the active lease at dispatch. A takeover revokes the previous generation
+/// even when a token has time left (ADR 0283).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunSubject {
+	pub workspace_id: Uuid,
+	pub task_id: Uuid,
+	pub run_id: Uuid,
+	pub execution_generation: i64,
+	pub call: Uuid,
+}
+
+impl RunSubject {
+	fn validate(&self, workspace_id: Uuid) -> Result<(), Failure> {
+		if self.workspace_id != workspace_id {
+			return Err(Failure::Workspace);
+		}
+		if self.task_id.is_nil()
+			|| self.run_id.is_nil()
+			|| self.execution_generation <= 0
+			|| self.call.is_nil()
+		{
+			return Err(Failure::ClaimViolation);
+		}
+		Ok(())
+	}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum TokenSubject {
-	Run {
-		run: String,
-		call: Uuid,
-	},
-	/// An independently leased Shadow observation, including Generation
-	/// approvals that do not have an executing Run.
-	ApprovalObservation {
-		observation: Uuid,
-		tenant: String,
-		call: Uuid,
-	},
+	Run(RunSubject),
 	Maintenance {
 		maintenance: Maintenance,
-		tenant: String,
+		workspace_id: Uuid,
 	},
 }
 
@@ -108,7 +120,7 @@ pub struct Claims {
 	/// Exact provider-owned tools admitted for this inference; absent denies all.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub provider_tools: Vec<ProviderTool>,
-	/// An omitted claim requires ZDR, as older tokens did.
+	/// An omitted claim requires ZDR.
 	#[serde(default, skip_serializing_if = "DataProtectionRequirement::is_default")]
 	pub data_protection: DataProtectionRequirement,
 	pub iss: String,
@@ -117,7 +129,7 @@ pub struct Claims {
 	pub exp: u64,
 	pub jti: Uuid,
 	pub kid: String,
-	pub tenant: String,
+	pub workspace_id: Uuid,
 	pub provider: String,
 	pub credential: Uuid,
 	pub version: String,
@@ -140,19 +152,12 @@ pub struct Claims {
 	)]
 	pub max_output_tokens: Option<u64>,
 	/// Authorizes `{"type":"ephemeral"}` prompt-cache breakpoints on message text
-	/// parts (ADR 0019). Omitted from the wire when unset, so tokens without the
-	/// authority keep their shape and older brokers still read them.
+	/// parts (ADR 0019).
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub cache_breakpoints: bool,
 	/// Authorizes `"ttl":"1h"` on explicit prompt-cache breakpoints (ADR 0267).
-	/// Omitted from the wire when unset so 5-minute and legacy tokens keep their bytes.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub extended_cache_ttl: bool,
-	/// The OpenRouter hosts of the Decider Route a Decisions API request must
-	/// name, in order, as `provider.only` (ADR 0066). Empty for every other
-	/// token, including a System One Decision Attempt's, and then omitted.
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub hosts: Vec<String>,
 }
 
 // Absence and explicit JSON null are different on a signed boundary.
@@ -181,16 +186,7 @@ impl Claims {
 		if self.ops.contains(&Operation::Chat) {
 			return self.generative_limit().is_some();
 		}
-		// A Decision uses zero. Discovery and Embeddings retain their
-		// positive numeric markers and authorize no completion.
-		self.output_limit.is_none()
-			&& self.max_output_tokens.is_some_and(|n| {
-				if self.ops == [Operation::Decision] {
-					n == 0
-				} else {
-					n > 0
-				}
-			})
+		self.output_limit.is_none() && self.max_output_tokens.is_some_and(|n| n > 0)
 	}
 }
 
@@ -205,8 +201,8 @@ pub enum Failure {
 	Expired,
 	#[error("audience")]
 	Audience,
-	#[error("tenant")]
-	Tenant,
+	#[error("workspace")]
+	Workspace,
 	#[error("credential")]
 	Credential,
 	#[error("operation")]
@@ -244,8 +240,7 @@ pub async fn mint(claims: &Claims, signer: &dyn TokenSigner) -> Result<SecretStr
 	jws::mint(claims, TOKEN_TYPE, &claims.kid, signer).await
 }
 
-/// The 32 raw bytes of an Ed25519 public key in SubjectPublicKeyInfo PEM, which
-/// a Deployment Key ID digests.
+/// The 32 raw bytes of an Ed25519 public key in SubjectPublicKeyInfo PEM.
 pub fn public_key_bytes(pem: &str) -> Result<[u8; 32], SignError> {
 	use ed25519_dalek::pkcs8::DecodePublicKey;
 	Ok(VerifyingKey::from_public_key_pem(pem)
@@ -309,31 +304,19 @@ impl PublicKeys {
 		{
 			return Err(Failure::ClaimViolation);
 		}
-		if claims.tenant.is_empty() || claims.tenant.len() > 256 {
-			return Err(Failure::Tenant);
+		if claims.workspace_id.is_nil() {
+			return Err(Failure::Workspace);
 		}
 		match &claims.sub {
-			TokenSubject::Run { run, call } if run.is_empty() || call.is_nil() => {
-				return Err(Failure::ClaimViolation);
+			TokenSubject::Run(subject) => subject.validate(claims.workspace_id)?,
+			TokenSubject::Maintenance { workspace_id, .. }
+				if *workspace_id != claims.workspace_id =>
+			{
+				return Err(Failure::Workspace);
 			}
-			TokenSubject::Maintenance { tenant, .. } if tenant != &claims.tenant => {
-				return Err(Failure::Tenant);
-			}
-			TokenSubject::ApprovalObservation { tenant, .. } if tenant != &claims.tenant => {
-				return Err(Failure::Tenant);
-			}
-			TokenSubject::ApprovalObservation {
-				observation, call, ..
-			} if observation.is_nil() || call.is_nil() => {
-				return Err(Failure::ClaimViolation);
-			}
-			_ => {}
+			TokenSubject::Maintenance { .. } => {}
 		}
-		if claims.credential.is_nil()
-			|| claims.version.is_empty()
-			|| claims.version.starts_with('0')
-			|| !claims.version.bytes().all(|c| c.is_ascii_digit())
-		{
+		if claims.credential.is_nil() || !connection::version_valid(&claims.version) {
 			return Err(Failure::Credential);
 		}
 		if claims.ops.is_empty()
@@ -349,7 +332,9 @@ impl PublicKeys {
 		if matches!(
 			claims.sub,
 			TokenSubject::Maintenance {
-				maintenance: Maintenance::ReferenceIndexing,
+				maintenance: Maintenance::ReferenceIndexing
+					| Maintenance::MemoryIndexing
+					| Maintenance::MemoryRetrieval,
 				..
 			}
 		) && claims.ops.as_slice() != [Operation::Embeddings]
@@ -363,7 +348,7 @@ impl PublicKeys {
 				..
 			}
 		) {
-			// The Script SDK asks a bounded question. Its catalog lookups are
+			// The Script SDK asks a bounded question. Its model lookups are
 			// separate Discovery tokens, never extra operations on a Chat token.
 			if !matches!(
 				claims.ops.as_slice(),
@@ -395,7 +380,7 @@ impl PublicKeys {
 		if !claims.provider_tools.is_empty() {
 			let mut kinds = std::collections::BTreeSet::new();
 			if claims.ops != [Operation::Chat]
-				|| !matches!(claims.sub, TokenSubject::Run { .. })
+				|| !matches!(claims.sub, TokenSubject::Run(_))
 				|| claims.provider_tools.len() > 32
 				|| claims.provider_tools.iter().any(|tool| {
 					!kinds.insert(&tool.tool_type)
@@ -415,24 +400,6 @@ impl PublicKeys {
 			return Err(Failure::ClaimViolation);
 		}
 		if claims.extended_cache_ttl && !claims.cache_breakpoints {
-			return Err(Failure::ClaimViolation);
-		}
-		// A Decision Attempt returns probabilities, not completion tokens (ADR 0041).
-		if claims.ops.contains(&Operation::Decision) {
-			if claims.ops.len() != 1
-				|| claims.cache_breakpoints
-				|| !matches!(
-					claims.sub,
-					TokenSubject::Run { .. } | TokenSubject::ApprovalObservation { .. }
-				) {
-				return Err(Failure::ClaimViolation);
-			}
-		} else if !claims.hosts.is_empty()
-			|| (matches!(claims.sub, TokenSubject::ApprovalObservation { .. })
-				&& (claims.ops != [Operation::Discovery]
-					|| claims.max_output_tokens != Some(1)
-					|| claims.cache_breakpoints))
-		{
 			return Err(Failure::ClaimViolation);
 		}
 		Ok(claims)
@@ -480,7 +447,12 @@ mod tests;
 /// The broker alone may read pinned Key Material. Errors never retain provider input.
 #[async_trait::async_trait]
 pub trait KeyMaterialSource: Send + Sync {
-	async fn access(&self, secret: &str, version: &str) -> Result<SecretString, KeyMaterialError>;
+	async fn access(
+		&self,
+		workspace_id: Uuid,
+		secret: &str,
+		version: &str,
+	) -> Result<SecretString, KeyMaterialError>;
 }
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 pub enum KeyMaterialError {
@@ -493,23 +465,28 @@ pub enum KeyMaterialError {
 /// A redacting in-memory source for broker tests, never selected by the binary.
 #[derive(Default)]
 pub struct InMemoryKeyMaterialSource {
-	values: std::sync::Mutex<BTreeMap<(String, String), SecretString>>,
+	values: std::sync::Mutex<BTreeMap<(Uuid, String, String), SecretString>>,
 }
 impl InMemoryKeyMaterialSource {
-	pub fn insert(&self, secret: String, version: String, value: SecretString) {
+	pub fn insert(&self, workspace_id: Uuid, secret: String, version: String, value: SecretString) {
 		self.values
 			.lock()
 			.expect("Key Material lock")
-			.insert((secret, version), value);
+			.insert((workspace_id, secret, version), value);
 	}
 }
 #[async_trait::async_trait]
 impl KeyMaterialSource for InMemoryKeyMaterialSource {
-	async fn access(&self, secret: &str, version: &str) -> Result<SecretString, KeyMaterialError> {
+	async fn access(
+		&self,
+		workspace_id: Uuid,
+		secret: &str,
+		version: &str,
+	) -> Result<SecretString, KeyMaterialError> {
 		self.values
 			.lock()
 			.map_err(|_| KeyMaterialError::StoreUnavailable)?
-			.get(&(secret.to_owned(), version.to_owned()))
+			.get(&(workspace_id, secret.to_owned(), version.to_owned()))
 			.cloned()
 			.ok_or(KeyMaterialError::Unavailable)
 	}

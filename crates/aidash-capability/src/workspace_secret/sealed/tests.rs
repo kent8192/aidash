@@ -26,8 +26,28 @@ fn round_trips_and_normalizes_its_hosts() {
 		})
 	);
 	let opened = open(&bytes).unwrap();
-	assert_eq!(opened.hosts, ["api.example.com", "b.example"]);
-	assert_eq!(opened.value.expose_secret(), "canary-value");
+	assert_eq!(opened.hosts(), ["api.example.com", "b.example"]);
+	let mut destination = crate::workspace_secret::Destination {
+		origin: "https://api.example.com:8443".into(),
+		path_prefix: "/v1/".into(),
+	};
+	assert_eq!(
+		opened.value_for(&destination).unwrap().expose_secret(),
+		"canary-value"
+	);
+	for origin in [
+		"https://sub.api.example.com",
+		"https://api.example.com.other",
+		"http://api.example.com",
+	] {
+		destination.origin = origin.into();
+		assert!(opened.value_for(&destination).is_err());
+	}
+	destination.origin = "https://b.example".into();
+	assert_eq!(
+		opened.value_for(&destination).unwrap().expose_secret(),
+		"canary-value"
+	);
 }
 
 #[test]
@@ -77,7 +97,8 @@ fn sealing_invalid_hosts_is_refused_without_a_payload() {
 }
 
 #[test]
-fn the_error_never_mentions_a_value() {
-	assert!(!SealedError.to_string().contains("canary"));
-	assert_eq!(MAX_HOSTS, 16);
+fn sealing_refuses_an_unreadable_oversize_payload_without_disclosing_its_value() {
+	let secret = "canary".repeat(MAX_SEALED_BYTES / 6);
+	let error = seal(&hosts(&["api.example.com"]), &secret).unwrap_err();
+	assert!(!error.to_string().contains("canary"));
 }

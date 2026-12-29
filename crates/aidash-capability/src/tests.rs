@@ -2,6 +2,16 @@ use super::*;
 use crate::jws::{Header, encode};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use secrecy::ExposeSecret;
+pub(crate) fn run_subject() -> RunSubject {
+	RunSubject {
+		workspace_id: Uuid::from_u128(10),
+		task_id: Uuid::from_u128(11),
+		run_id: Uuid::from_u128(12),
+		execution_generation: 1,
+		call: Uuid::from_u128(13),
+	}
+}
+
 fn claims() -> Claims {
 	Claims {
 		provider_tools: vec![],
@@ -12,21 +22,17 @@ fn claims() -> Claims {
 		exp: 160,
 		jti: Uuid::new_v4(),
 		kid: "kms/versions/1".into(),
-		tenant: "tenant-a".into(),
+		workspace_id: Uuid::from_u128(10),
 		provider: "openrouter".into(),
 		credential: Uuid::new_v4(),
 		version: "1".into(),
-		sub: TokenSubject::Run {
-			run: "run-1".into(),
-			call: Uuid::new_v4(),
-		},
+		sub: TokenSubject::Run(run_subject()),
 		ops: vec![Operation::Chat],
 		model: "author/model".into(),
 		output_limit: None,
 		max_output_tokens: Some(100),
 		cache_breakpoints: false,
 		extended_cache_ttl: false,
-		hosts: vec![],
 	}
 }
 #[tokio::test]
@@ -69,18 +75,18 @@ async fn verifies_and_rejects_each_claim_failure() {
 		Failure::InvalidSignature
 	);
 	for (change, expected) in [
-		(0, Failure::Tenant),
+		(0, Failure::Workspace),
 		(1, Failure::Credential),
 		(2, Failure::Operation),
 		(3, Failure::Model),
 		(4, Failure::ClaimViolation),
-		(5, Failure::Tenant),
+		(5, Failure::Workspace),
 		(6, Failure::Credential),
 		(7, Failure::ClaimViolation),
 	] {
 		let mut value = claims();
 		match change {
-			0 => value.tenant.clear(),
+			0 => value.workspace_id = Uuid::nil(),
 			1 => value.credential = Uuid::nil(),
 			2 => value.ops.clear(),
 			3 => value.model = "author/../model".into(),
@@ -88,7 +94,7 @@ async fn verifies_and_rejects_each_claim_failure() {
 			5 => {
 				value.sub = TokenSubject::Maintenance {
 					maintenance: Maintenance::MemoryIndexing,
-					tenant: "tenant-b".into(),
+					workspace_id: Uuid::from_u128(11),
 				}
 			}
 			6 => value.version = "latest".into(),
@@ -128,11 +134,11 @@ async fn cache_breakpoint_authority_round_trips_and_is_omitted_when_unset() {
 }
 
 #[tokio::test]
-async fn token_signed_before_cache_breakpoints_existed_still_verifies() {
+async fn an_omitted_cache_claim_confers_no_authority() {
 	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
 	let mut keys = PublicKeys::default();
 	keys.insert(signer.kid().into(), signer.public_key());
-	// The payload is exactly what an older issuer signed: no `cache_breakpoints` key.
+	// No `cache_breakpoints` key.
 	let mut payload = serde_json::to_value(claims()).unwrap();
 	assert!(
 		payload
@@ -229,11 +235,12 @@ async fn signed_output_authority_is_explicit_unambiguous_and_operation_specific(
 }
 
 #[tokio::test]
-async fn script_tool_subject_round_trips_only_single_question_or_catalog_scope() {
+async fn script_tool_subject_round_trips_only_single_question_or_discovery_scope() {
 	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
 	let mut keys = PublicKeys::default();
 	keys.insert(signer.kid().into(), signer.public_key());
-	let subject = serde_json::json!({"maintenance":"script_tool","tenant":"tenant-a"});
+	let subject =
+		serde_json::json!({"maintenance":"script_tool","workspace_id":Uuid::from_u128(10)});
 	let subject: TokenSubject = serde_json::from_value(subject).unwrap();
 	for (operation, max_output_tokens) in [(Operation::Chat, 100), (Operation::Discovery, 1)] {
 		let mut value = claims();
@@ -248,12 +255,11 @@ async fn script_tool_subject_round_trips_only_single_question_or_catalog_scope()
 		assert_eq!(verified.ops, vec![operation]);
 		assert_eq!(
 			serde_json::to_value(verified.sub).unwrap(),
-			serde_json::json!({"maintenance":"script_tool","tenant":"tenant-a"})
+			serde_json::json!({"maintenance":"script_tool","workspace_id":Uuid::from_u128(10)})
 		);
 	}
 	for operations in [
 		vec![Operation::Embeddings],
-		vec![Operation::Decision],
 		vec![Operation::Chat, Operation::Discovery],
 	] {
 		let mut value = claims();
@@ -267,17 +273,16 @@ async fn script_tool_subject_round_trips_only_single_question_or_catalog_scope()
 		);
 	}
 	for (change, expected) in [
-		(0, Failure::Tenant),
+		(0, Failure::Workspace),
 		(1, Failure::ClaimViolation),
 		(2, Failure::ClaimViolation),
 		(3, Failure::ClaimViolation),
 		(4, Failure::ClaimViolation),
-		(5, Failure::ClaimViolation),
 	] {
 		let mut value = claims();
 		value.sub = subject.clone();
 		match change {
-			0 => value.tenant = "tenant-b".into(),
+			0 => value.workspace_id = Uuid::from_u128(11),
 			1 => value.provider_tools.push(ProviderTool {
 				tool_type: "openrouter:web_search".into(),
 				parameters_digest: format!("sha256:{}", "0".repeat(64)),
@@ -292,7 +297,6 @@ async fn script_tool_subject_round_trips_only_single_question_or_catalog_scope()
 				value.max_output_tokens = Some(2);
 			}
 			4 => value.cache_breakpoints = true,
-			5 => value.hosts = vec!["host".into()],
 			_ => unreachable!(),
 		}
 		let token = mint(&value, &signer).await.unwrap();
@@ -312,47 +316,42 @@ async fn maintenance_subject_records_purpose_separately_from_operation() {
 	for (purpose, wire) in [
 		(Maintenance::ReferenceIndexing, "reference_indexing"),
 		(Maintenance::MemoryIndexing, "memory_indexing"),
-		(Maintenance::MemoryRetention, "memory_retention"),
-		(Maintenance::MemoryReflection, "memory_reflection"),
 		(Maintenance::MemoryRetrieval, "memory_retrieval"),
 	] {
-		for operation in [Operation::Chat, Operation::Embeddings] {
-			if purpose == Maintenance::ReferenceIndexing && operation == Operation::Chat {
-				continue;
-			}
-			let mut value = claims();
-			value.sub = TokenSubject::Maintenance {
-				maintenance: purpose,
-				tenant: value.tenant.clone(),
-			};
-			value.ops = vec![operation];
-			let token = mint(&value, &signer).await.unwrap();
-			let verified = keys
-				.verify(token.expose_secret(), "worker", "environment", 100)
-				.unwrap();
-			assert_eq!(verified.sub, value.sub);
-			assert_eq!(verified.ops, vec![operation]);
-			assert_eq!(
-				serde_json::to_value(&verified.sub).unwrap(),
-				serde_json::json!({"maintenance": wire, "tenant": "tenant-a"})
-			);
-		}
+		let mut value = claims();
+		value.sub = TokenSubject::Maintenance {
+			maintenance: purpose,
+			workspace_id: value.workspace_id,
+		};
+		value.ops = vec![Operation::Embeddings];
+		let token = mint(&value, &signer).await.unwrap();
+		let verified = keys
+			.verify(token.expose_secret(), "worker", "environment", 100)
+			.unwrap();
+		assert_eq!(verified.sub, value.sub);
+		assert_eq!(verified.ops, vec![Operation::Embeddings]);
+		assert_eq!(
+			serde_json::to_value(&verified.sub).unwrap(),
+			serde_json::json!({"maintenance": wire, "workspace_id": Uuid::from_u128(10)})
+		);
+		// Paid model work such as Dreaming must be attributed to a Run.
+		value.ops = vec![Operation::Chat];
+		let token = mint(&value, &signer).await.unwrap();
+		assert!(matches!(
+			keys.verify(token.expose_secret(), "worker", "environment", 100),
+			Err(Failure::Operation)
+		));
 	}
-	let mut rejected = claims();
-	rejected.sub = TokenSubject::Maintenance {
-		maintenance: Maintenance::ReferenceIndexing,
-		tenant: rejected.tenant.clone(),
-	};
-	rejected.ops = vec![Operation::Chat];
-	let token = mint(&rejected, &signer).await.unwrap();
-	assert!(matches!(
-		keys.verify(token.expose_secret(), "worker", "environment", 100),
-		Err(Failure::Operation)
-	));
 	// Even a correctly signed token cannot use the obsolete call-kind subjects.
-	for obsolete in ["memory_embedding", "memory_model"] {
+	for obsolete in [
+		"memory_embedding",
+		"memory_model",
+		"memory_retention",
+		"memory_reflection",
+	] {
 		let mut value = serde_json::to_value(claims()).unwrap();
-		value["sub"] = serde_json::json!({"maintenance": obsolete, "tenant": "tenant-a"});
+		value["sub"] =
+			serde_json::json!({"maintenance": obsolete, "workspace_id": Uuid::from_u128(10)});
 		let header = Header {
 			alg: "EdDSA".into(),
 			typ: TOKEN_TYPE.into(),
@@ -384,67 +383,6 @@ async fn enforces_jws_format_and_key_binding() {
 	}
 }
 
-#[tokio::test]
-async fn decision_tokens_are_alone_for_a_run_without_an_output_bound() {
-	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
-	let mut keys = PublicKeys::default();
-	keys.insert(signer.kid().into(), signer.public_key());
-	let decision = || {
-		let mut value = claims();
-		value.ops = vec![Operation::Decision];
-		value.model = "typesafe/jev-1.13".into();
-		value.max_output_tokens = Some(0);
-		value
-	};
-	let token = mint(&decision(), &signer).await.unwrap();
-	let verified = keys
-		.verify(token.expose_secret(), "worker", "environment", 100)
-		.unwrap();
-	assert_eq!(verified.ops, vec![Operation::Decision]);
-	assert_eq!(
-		serde_json::to_value(&verified.ops).unwrap(),
-		serde_json::json!(["decision"])
-	);
-	// A Decisions API attempt signs its Route's hosts (ADR 0066).
-	let mut routed = decision();
-	routed.hosts = vec!["cloudflare".into(), "deepinfra".into()];
-	let token = mint(&routed, &signer).await.unwrap();
-	let verified = keys
-		.verify(token.expose_secret(), "worker", "environment", 100)
-		.unwrap();
-	assert_eq!(verified.hosts, routed.hosts);
-	for change in 0..5 {
-		let mut value = decision();
-		match change {
-			// A completion bound means nothing for probabilities; refuse rather than ignore it.
-			0 => value.max_output_tokens = Some(1),
-			// A Decision Attempt never shares a token with inference.
-			1 => value.ops.push(Operation::Chat),
-			2 => value.cache_breakpoints = true,
-			// Jev calls are Run provider calls, never Tenant maintenance (ADR 0041).
-			3 => {
-				value.sub = TokenSubject::Maintenance {
-					maintenance: Maintenance::MemoryIndexing,
-					tenant: value.tenant.clone(),
-				}
-			}
-			// Only a Decision Attempt is bound to Route hosts.
-			4 => {
-				value = claims();
-				value.hosts = vec!["cloudflare".into()];
-			}
-			_ => unreachable!(),
-		}
-		let token = mint(&value, &signer).await.unwrap();
-		assert_eq!(
-			keys.verify(token.expose_secret(), "worker", "environment", 100)
-				.unwrap_err(),
-			Failure::ClaimViolation,
-			"change {change}"
-		);
-	}
-}
-
 #[test]
 fn a_public_key_pem_yields_its_raw_bytes_and_nothing_else_does() {
 	use ed25519_dalek::pkcs8::{EncodePublicKey, spki::der::pem::LineEnding};
@@ -458,91 +396,67 @@ fn a_public_key_pem_yields_its_raw_bytes_and_nothing_else_does() {
 }
 
 #[tokio::test]
-async fn observation_tokens_are_tenant_bound_decision_attempts_without_a_run() {
+async fn a_run_grant_requires_its_workspace_task_and_positive_generation() {
 	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
 	let mut keys = PublicKeys::default();
 	keys.insert(signer.kid().into(), signer.public_key());
-	let observation = Uuid::from_u128(42);
-	let call = Uuid::from_u128(43);
-	let mut wire = serde_json::to_value(claims()).unwrap();
-	wire["sub"] = serde_json::json!({
-		"observation": observation, "tenant": "tenant-a", "call": call,
-	});
-	wire["ops"] = serde_json::json!(["decision"]);
-	wire["model"] = "typesafe/jev-1.14".into();
-	wire["max_output_tokens"] = 0.into();
-	for change in 0..8 {
-		let mut value = wire.clone();
-		let expected = match change {
-			0 => None,
-			1 => {
-				value["sub"]["tenant"] = "tenant-b".into();
-				Some(Failure::Tenant)
-			}
-			2 => {
-				value["sub"]["observation"] = serde_json::json!(Uuid::nil());
-				Some(Failure::ClaimViolation)
-			}
-			3 => {
-				value["sub"]["call"] = serde_json::json!(Uuid::nil());
-				Some(Failure::ClaimViolation)
-			}
-			4 => {
-				value["ops"] = serde_json::json!(["chat"]);
-				value["max_output_tokens"] = 100.into();
-				Some(Failure::ClaimViolation)
-			}
-			5 => {
-				value["ops"] = serde_json::json!(["decision", "chat"]);
-				Some(Failure::ClaimViolation)
-			}
-			6 => {
-				value["max_output_tokens"] = 1.into();
-				Some(Failure::ClaimViolation)
-			}
-			7 => {
-				value["cache_breakpoints"] = true.into();
-				Some(Failure::ClaimViolation)
-			}
-			_ => unreachable!(),
-		};
-		let claims: Claims = serde_json::from_value(value).unwrap();
-		let token = mint(&claims, &signer).await.unwrap();
-		let result = keys.verify(token.expose_secret(), "worker", "environment", 100);
-		if let Some(expected) = expected {
-			assert_eq!(result.unwrap_err(), expected, "change {change}");
-		} else {
-			let verified = result.unwrap();
-			assert_eq!(serde_json::to_value(verified.sub).unwrap(), wire["sub"]);
-			assert_eq!(verified.ops, vec![Operation::Decision]);
-		}
+	let original = run_subject();
+	for (subject, expected) in [
+		(
+			RunSubject {
+				workspace_id: Uuid::new_v4(),
+				..original
+			},
+			Failure::Workspace,
+		),
+		(
+			RunSubject {
+				task_id: Uuid::nil(),
+				..original
+			},
+			Failure::ClaimViolation,
+		),
+		(
+			RunSubject {
+				execution_generation: 0,
+				..original
+			},
+			Failure::ClaimViolation,
+		),
+		(
+			RunSubject {
+				execution_generation: -1,
+				..original
+			},
+			Failure::ClaimViolation,
+		),
+	] {
+		let mut value = claims();
+		value.sub = TokenSubject::Run(subject);
+		let token = mint(&value, &signer).await.unwrap();
+		assert_eq!(
+			keys.verify(token.expose_secret(), "worker", "environment", 100)
+				.unwrap_err(),
+			expected
+		);
 	}
 }
 
 #[tokio::test]
-async fn observation_discovery_token_cannot_authorize_a_decision() {
-	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
-	let mut keys = PublicKeys::default();
-	keys.insert(signer.kid().into(), signer.public_key());
-	let mut value = claims();
-	value.sub = TokenSubject::ApprovalObservation {
-		observation: Uuid::from_u128(42),
-		tenant: value.tenant.clone(),
-		call: Uuid::from_u128(43),
-	};
-	value.ops = vec![Operation::Discovery];
-	value.max_output_tokens = Some(1);
-	let token = mint(&value, &signer).await.unwrap();
-	let verified = keys
-		.verify(token.expose_secret(), "worker", "environment", 100)
-		.unwrap();
-	assert_eq!(verified.ops, vec![Operation::Discovery]);
-	value.ops.push(Operation::Decision);
-	let token = mint(&value, &signer).await.unwrap();
-	assert!(
-		keys.verify(token.expose_secret(), "worker", "environment", 100)
-			.is_err()
-	);
+async fn the_same_resource_and_version_are_private_to_the_workspace() {
+	let source = InMemoryKeyMaterialSource::default();
+	let workspace_id = Uuid::new_v4();
+	source.insert(workspace_id, "service".into(), "2".into(), "first".into());
+	let other = Uuid::new_v4();
+	assert!(matches!(
+		source.access(other, "service", "2").await,
+		Err(KeyMaterialError::Unavailable)
+	));
+	source.insert(other, "service".into(), "2".into(), "second".into());
+	for (id, expected) in [(workspace_id, "first"), (other, "second")] {
+		let secret = source.access(id, "service", "2").await.unwrap();
+		assert_eq!(secret.expose_secret(), expected);
+	}
 }
 
 #[tokio::test]
@@ -602,8 +516,8 @@ async fn provider_tools_authority_is_bound_to_one_run_inference_operation() {
 	);
 	value.ops = vec![Operation::Chat];
 	value.sub = TokenSubject::Maintenance {
-		maintenance: Maintenance::MemoryIndexing,
-		tenant: value.tenant.clone(),
+		maintenance: Maintenance::ScriptTool,
+		workspace_id: value.workspace_id,
 	};
 	let token = mint(&value, &signer).await.unwrap();
 	assert!(

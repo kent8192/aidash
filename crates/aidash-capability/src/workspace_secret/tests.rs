@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::run_subject;
 use crate::{
 	Claims, InMemorySigner, Operation, TokenSigner, TokenSubject,
 	jws::{Header, encode},
@@ -10,7 +11,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 const ISS: &str = "server";
-const AUD: &str = "tenant-secret";
+const AUD: &str = "workspace-secret";
 const KID: &str =
 	"projects/app/locations/global/keyRings/server/cryptoKeys/secret/cryptoKeyVersions/1";
 
@@ -36,8 +37,8 @@ fn claims() -> SecretClaims {
 		exp: 160,
 		jti: Uuid::from_u128(1),
 		kid: KID.into(),
-		tenant: "tenant-a".into(),
-		secret: Uuid::from_u128(2),
+		workspace_id: Uuid::from_u128(10),
+		secret_id: Uuid::from_u128(2),
 		version: "3".into(),
 		destination: Destination {
 			origin: "https://api.example.com".into(),
@@ -45,10 +46,7 @@ fn claims() -> SecretClaims {
 		},
 		methods: vec!["GET".into(), "POST".into()],
 		attach: Attach::Bearer,
-		sub: SecretSubject::Run {
-			run: "run-1".into(),
-			call: Uuid::from_u128(3),
-		},
+		sub: SecretSubject::Run(run_subject()),
 		max_response_bytes: Some(262_144),
 	}
 }
@@ -63,21 +61,17 @@ fn provider_claims() -> Claims {
 		exp: 160,
 		jti: Uuid::from_u128(4),
 		kid: KID.into(),
-		tenant: "tenant-a".into(),
+		workspace_id: Uuid::from_u128(10),
 		provider: "openrouter".into(),
 		credential: Uuid::from_u128(5),
 		version: "1".into(),
-		sub: TokenSubject::Run {
-			run: "run-1".into(),
-			call: Uuid::from_u128(3),
-		},
+		sub: TokenSubject::Run(run_subject()),
 		ops: vec![Operation::Chat],
 		model: "author/model".into(),
 		output_limit: None,
 		max_output_tokens: Some(100),
 		cache_breakpoints: false,
 		extended_cache_ttl: false,
-		hosts: vec![],
 	}
 }
 
@@ -93,21 +87,13 @@ async fn round_trips_every_attach_and_subject() {
 		},
 	] {
 		for sub in [
-			SecretSubject::Run {
-				run: "run-1".into(),
-				call: Uuid::from_u128(3),
-			},
+			SecretSubject::Run(run_subject()),
 			SecretSubject::Operation {
 				operation: Uuid::from_u128(6),
-				tenant: "tenant-a".into(),
-			},
-			SecretSubject::ScratchSpace {
-				tenant: "tenant-a".into(),
-				node: "node-a".into(),
-				space: Uuid::from_u128(8),
+				workspace_id: Uuid::from_u128(10),
 			},
 			SecretSubject::Workbench {
-				tenant: "tenant-a".into(),
+				workspace_id: Uuid::from_u128(10),
 				call: Uuid::from_u128(7),
 			},
 		] {
@@ -134,10 +120,10 @@ async fn round_trips_every_attach_and_subject() {
 	assert_eq!(
 		serde_json::to_value(SecretSubject::Operation {
 			operation: Uuid::from_u128(6),
-			tenant: "tenant-a".into(),
+			workspace_id: Uuid::from_u128(10),
 		})
 		.unwrap(),
-		json!({"operation": Uuid::from_u128(6), "tenant": "tenant-a"})
+		json!({"operation": Uuid::from_u128(6), "workspace_id": Uuid::from_u128(10)})
 	);
 }
 
@@ -201,9 +187,9 @@ async fn accepts_canonical_https_origins_and_root_prefixes() {
 
 fn apply(value: &mut SecretClaims, case: usize) {
 	match case {
-		0 => value.tenant.clear(),
-		1 => value.tenant = "x".repeat(257),
-		2 => value.secret = Uuid::nil(),
+		0 => value.workspace_id = Uuid::nil(),
+		1 => value.workspace_id = Uuid::from_u128(11),
+		2 => value.secret_id = Uuid::nil(),
 		3 => value.version = "latest".into(),
 		4 => value.version = "01".into(),
 		5 => value.version = "0".into(),
@@ -246,38 +232,38 @@ fn apply(value: &mut SecretClaims, case: usize) {
 			};
 		}
 		28 => {
-			value.sub = SecretSubject::Run {
-				run: "".into(),
-				call: Uuid::from_u128(3),
-			};
+			value.sub = SecretSubject::Run(RunSubject {
+				run_id: Uuid::nil(),
+				..run_subject()
+			})
 		}
 		29 => {
-			value.sub = SecretSubject::Run {
-				run: "run-1".into(),
+			value.sub = SecretSubject::Run(RunSubject {
 				call: Uuid::nil(),
-			};
+				..run_subject()
+			})
 		}
 		30 => {
 			value.sub = SecretSubject::Operation {
 				operation: Uuid::nil(),
-				tenant: "tenant-a".into(),
+				workspace_id: Uuid::from_u128(10),
 			};
 		}
 		31 => {
 			value.sub = SecretSubject::Operation {
 				operation: Uuid::from_u128(6),
-				tenant: "tenant-b".into(),
+				workspace_id: Uuid::from_u128(11),
 			};
 		}
 		32 => {
 			value.sub = SecretSubject::Workbench {
-				tenant: "tenant-a".into(),
+				workspace_id: Uuid::from_u128(10),
 				call: Uuid::nil(),
 			};
 		}
 		33 => {
 			value.sub = SecretSubject::Workbench {
-				tenant: "tenant-b".into(),
+				workspace_id: Uuid::from_u128(11),
 				call: Uuid::from_u128(7),
 			};
 		}
@@ -297,8 +283,8 @@ async fn rejects_each_violation_with_its_own_code() {
 	let signer = signer();
 	let keys = keys(&signer);
 	for (case, expected) in [
-		(0, Failure::Tenant),
-		(1, Failure::Tenant),
+		(0, Failure::Workspace),
+		(1, Failure::Workspace),
 		(2, Failure::ClaimViolation),
 		(3, Failure::ClaimViolation),
 		(4, Failure::ClaimViolation),
@@ -328,9 +314,9 @@ async fn rejects_each_violation_with_its_own_code() {
 		(28, Failure::ClaimViolation),
 		(29, Failure::ClaimViolation),
 		(30, Failure::ClaimViolation),
-		(31, Failure::Tenant),
+		(31, Failure::Workspace),
 		(32, Failure::ClaimViolation),
-		(33, Failure::Tenant),
+		(33, Failure::Workspace),
 		(34, Failure::ClaimViolation),
 		(35, Failure::ClaimViolation),
 		(36, Failure::ClaimViolation),
@@ -522,33 +508,17 @@ async fn a_token_without_the_optional_response_bound_still_verifies() {
 }
 
 #[test]
-fn scratch_scope_subject_is_tenant_bound_and_nonempty() {
+fn a_run_secret_cannot_be_used_without_an_execution_generation() {
 	let mut value = claims();
-	value.sub = SecretSubject::ScratchSpace {
-		tenant: "tenant-a".into(),
-		node: "node-a".into(),
-		space: Uuid::from_u128(8),
-	};
-	assert!(value.validate().is_ok());
-	let encoded = serde_json::to_value(&value.sub).unwrap();
-	let decoded: SecretSubject = serde_json::from_value(encoded).unwrap();
-	assert_eq!(decoded, value.sub);
-	value.sub = SecretSubject::ScratchSpace {
-		tenant: "tenant-b".into(),
-		node: "node-a".into(),
-		space: Uuid::from_u128(8),
-	};
-	assert!(value.validate().is_err());
-	value.sub = SecretSubject::ScratchSpace {
-		tenant: "tenant-a".into(),
-		node: "".into(),
-		space: Uuid::from_u128(8),
-	};
-	assert!(value.validate().is_err());
-	value.sub = SecretSubject::ScratchSpace {
-		tenant: "tenant-a".into(),
-		node: "node-a".into(),
-		space: Uuid::nil(),
-	};
-	assert!(value.validate().is_err());
+	value.sub = SecretSubject::Run(RunSubject {
+		execution_generation: 0,
+		..run_subject()
+	});
+	assert_eq!(value.validate(), Err(Failure::ClaimViolation));
+	let mut wire = serde_json::to_value(claims()).unwrap();
+	wire["sub"]
+		.as_object_mut()
+		.unwrap()
+		.remove("execution_generation");
+	assert!(serde_json::from_value::<SecretClaims>(wire).is_err());
 }
