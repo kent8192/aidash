@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: deprecated
 ---
 
 # Each Work Queue Item runs its own internal Topology

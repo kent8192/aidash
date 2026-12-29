@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: deprecated
 ---
 
 # 0194. A restarted Participant continues in its old Task Layer

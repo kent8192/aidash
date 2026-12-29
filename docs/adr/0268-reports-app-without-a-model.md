@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # Reports Built Without a Model as a Tenant App
 
 Decided across grilling sessions from 2026-11-18 to 2026-12-12 and revised on 2026-12-16 (umbrella Issue #1654; #1868 decisions 1 to 22). Teams running many Agents need one glance showing what waits on them, what stopped, what each Duty finished, spend, and whether work moves their KGIs and KPIs. Rather than adding a core Report feature, dedicated subscription tables, or a mail renderer, Aidash ships **Reports** as a built-in Tenant App ([ADR 0250](0250-tenant-apps-and-app-placements.md)) built without a model from records the viewer may read.

@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # Approval Modes and Approval Rules are a person's own approvals inside the Tenant's policy
 
 Amended by ADR 0127 (2026-11-11): a Personal Tenant's owner may use Bypass, and a Workbench test asks the person who started it.

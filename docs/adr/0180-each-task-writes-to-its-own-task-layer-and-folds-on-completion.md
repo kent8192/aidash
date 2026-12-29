@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # Each Task writes to its own Task Layer and Folds on completion
 
 [ADR 0210](0210-task-layer-storage-grows-with-use.md) adds the checks for reclaiming a waiting or paused Task's volume while preserving its Layer.

@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: deprecated
 ---
 
 # A Catalog Approval restriction names whoever uses the definition directly, and nothing is denied for good

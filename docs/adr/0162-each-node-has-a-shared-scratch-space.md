@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # Each Node has a shared Scratch Space
 
 Decided on 2026-11-26 for #1020. Amends [ADR 0111](0111-agents-work-in-a-shared-scratch-space-and-keep-only-what-they-register.md).

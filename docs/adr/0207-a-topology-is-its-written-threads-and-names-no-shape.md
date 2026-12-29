@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # A Topology is its written Threads and names no shape
 
 Decided on 2026-12-11 in a grilling session (#1513). ADR 0175 had the Conductor name a shape (one, chain, star, tree, ring, mesh, board, composed by series, parallel, substitute, loop and overlay) and also write the Threads out. The host expanded the name and refused a document whose Threads differed from the expansion, or whose shape the current stage did not run. ADR 0193 placed a Work Queue only as the value of `parallel` or as a `star` spoke. The owner judged a closed, finite set of shapes an unjust limit on the model: a structure outside them may be the best one for a task, and edits made after a Task's feedback may move a team away from every named shape. Offering shapes as guidance is fine; refusing anything that departs from them is not.

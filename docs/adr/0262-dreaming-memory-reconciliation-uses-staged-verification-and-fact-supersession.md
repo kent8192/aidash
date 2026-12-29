@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: deprecated
 ---
 
 # Dreaming Memory Reconciliation uses staged verification and provenance-bearing Fact Supersession

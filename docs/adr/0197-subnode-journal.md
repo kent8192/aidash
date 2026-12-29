@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: deprecated
 ---
 
 # A Subnode Journal records the life of one team

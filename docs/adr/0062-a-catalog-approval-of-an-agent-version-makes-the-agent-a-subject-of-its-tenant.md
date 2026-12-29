@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # A Catalog Approval of an agent version makes the agent a subject of its Tenant
 
 Every execution decision evaluates each agent in a Run's chain as a subject of the Tenant's

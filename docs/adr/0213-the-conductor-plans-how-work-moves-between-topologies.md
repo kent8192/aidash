@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: deprecated
 ---
 
 # The Conductor plans how work moves between Topologies

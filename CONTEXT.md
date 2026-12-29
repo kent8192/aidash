@@ -1,10 +1,69 @@
 # Aidash
 
-Aidash runs and governs AI agents for tenants across federated nodes. This glossary fixes the terms used in issues, code and documentation.
+Aidash lets people give work to AI agents and share the results. This glossary fixes the terms used in issues, code and documentation.
 
 ## Language
 
-### Tenancy and authorization
+### Workspaces
+
+**Workspace**:
+The boundary for related Tasks, files and connections. People may belong to more than one Workspace, each with its own data and access rules.
+
+**Personal Workspace**:
+A Workspace created automatically for one person. Only that person can use it.
+
+**Shared Workspace**:
+A Workspace people join by invitation. Everyone in it can read its entire Task and Artifact history.
+
+**Owner**:
+The person who controls a Workspace's membership, connections, credentials, spending limits and deletion. The Owner can transfer ownership.
+
+**Member**:
+A person who has joined a Shared Workspace and can work on Tasks, use Agents and Skills, and work with files there.
+
+**Memory**:
+Knowledge kept for later Tasks in the same Workspace. Everyone in a Shared Workspace can use its Memory. A person's private Memory stays in their Personal Workspace.
+
+**Dreaming**:
+Background work that extracts and organizes reusable knowledge from completed Tasks in the same Workspace.
+
+**Memory Lookup**:
+A search for relevant notes in the current Workspace. Unconfirmed notes appear as suggestions that may be wrong.
+
+**Memory Edit**:
+A person's correction or deletion of a note in Workspace Memory.
+
+**Collection**:
+A named set of structured Records in one Workspace.
+
+**Record**:
+An entry in a Collection with a stable identity and a history of changes.
+
+**Record Version**:
+An immutable snapshot of a Record after a change, including who changed it and when.
+
+**Collection Rule**:
+A condition that new writes must satisfy, such as a required field or a unique value.
+
+**Script tool**:
+A versioned program that can be run independently or used by an Agent or a Duty.
+
+**Workspace API**:
+The operations available to a caller within one Workspace.
+
+**Script SDK**:
+The subset of Workspace operations available to a running script.
+
+**Connection**:
+A Workspace's access to an outside service, limited to a particular account, destination and set of permitted operations.
+
+**Egress gateway**:
+The service that mediates outbound traffic, enforces destination limits and supplies credentials on behalf of a Run.
+
+**Tool call approval**:
+Consent from the Requester or Owner for a specified operation with a particular Connection and arguments.
+
+### Tenancy and authorization (previous model)
 
 **Tenant**:
 An isolation boundary that owns subjects, policies, catalog approvals and Provider Credentials.
@@ -208,7 +267,7 @@ The provider-hosted consent through which a Tenant obtains a Provider Credential
 _Avoid_: Key upload, key entry, connect flow
 
 **Plan Connection**:
-One subject's grant, obtained through Sign in with ChatGPT, that lets Runs whose delegation chain starts at that subject draw on that person's ChatGPT plan allowance, in any Node of the subject's Tenant. It belongs to one subject in one Tenant, is never shared with other subjects, never serves a Run that arrived through Federation or Tenant maintenance, and is not a Provider Credential. A subject that more than one External Identity is mapped to cannot hold one, and only the External Identity that connected it may use it. No Data Protection Level governs it; a Tenant may forbid Plan Connections, and then no Run whose delegation chain carries that Tenant's content uses one, nor does a chain that includes a Tenant on another Deployment. A Deployment may forbid Plan Connections for every Tenant on it.
+A person's authorization to use their own ChatGPT plan in their Personal Workspace.
 _Avoid_: ChatGPT credential, subscription key, ChatGPT login
 
 **Plan Token**:
@@ -256,8 +315,7 @@ An External Identity's pending request to be approved into a Tenant. Where a Ten
 _Avoid_: signup, invitation
 
 **Invitation**:
-A single-use, expiring link a Tenant Administrator or a Deployment Administrator issues so that whoever opens it can make a Registration Request addressed to that Tenant. Opening it spends nothing; the first request made with it spends it, whatever that request's outcome. It may propose Assignable Groups. Unless its issuer chose that opening it joins directly, an administrator still approves the request and chooses the groups; when they did, the request counts as approved by the issuer, provided the issuer can still approve it then.
-_Avoid_: invite code, join link, signup
+An offer from the Owner to join a Shared Workspace and gain access to its history.
 
 **Mapping**:
 An approved link from an External Identity to one subject in one Tenant, approved by a Deployment Administrator or by a Tenant Administrator of that Tenant.
@@ -344,8 +402,56 @@ _Avoid_: plan, edition, level
 ### Deployment and execution
 
 **Task**:
-One piece of requested work in a Workspace, such as "total last month's sales sheet". A Task may have a parent and depend on other Tasks; it is completed, failed or abandoned as a whole.
-_Avoid_: job, ticket, request (unqualified)
+One request for work in a Workspace, with a Goal and a single outcome. Agents choose their parts of the work within that Task.
+_Avoid_: job, ticket
+
+**Requester**:
+The person who asks for the work and decides whether to change its Goal.
+_Avoid_: owner, delegator
+
+**Goal**:
+The result the Task must achieve. The initial request sets the first version. A proposed change takes effect when the Requester accepts it.
+_Avoid_: Completion Condition, Duty Goal, Completion Policy, acceptance criteria
+
+**Agent**:
+A versioned definition of the model, instructions and Skills available to a Run. An Agent can be reusable or specific to one Task.
+
+**Task-local Agent**:
+An Agent created for a particular Task. A person can save its definition for reuse elsewhere.
+
+**External Agent**:
+An Agent that participates in a Task through an external harness under the same rules as its peers.
+
+**Plugin**:
+A versioned package of Skills and tools. Each Agent version specifies the exact Plugin versions it uses.
+
+**Skill**:
+Instructions and supporting material for a particular kind of work. A Skill can be used on its own or as part of a Plugin.
+
+**Plugin data**:
+Working files kept for a Plugin during a Run. A Plugin can retain data for the same Agent in the same Workspace when persistence is explicitly enabled.
+
+**Duty**:
+A standing request to start a Task or provide input to a waiting Task when a specified event occurs.
+
+**Duty Trigger**:
+A schedule, incoming webhook, Workspace event or polling condition that activates a Duty.
+
+**Watcher**:
+A script that periodically checks for changes and reports events to a Duty.
+
+**Duty filter**:
+A script that determines whether an event should activate a Duty.
+
+**Slot**:
+The capacity to execute one step of a Run at a time. Different Runs can use the same Slot in succession.
+
+**Scratch Space**:
+The working files of one Run. Other Runs see only what the Run explicitly shares.
+_Avoid_: shared workspace, scratch (unqualified), temp folder, sandbox, desk (an analogy only)
+
+**Retirement**:
+An Agent's decision to end its Run after completing or handing over its work. A successor joins the same Task in a new Run.
 
 **Task Dependency** (ADRs 0177 and 0213):
 A prerequisite that names a result one Task needs from another and who confirms it, such as an editor approving a particular draft for publication. A confirmed version retains its original source even after the producing Task leaves the active plan.
@@ -361,8 +467,8 @@ An open Task that nobody is working on or can start: none of its Runs is under w
 _Avoid_: orphan Task, unstarted child, undelegated Task
 
 **Run**:
-One execution life of one agent version at one Task. Authority, budgets, cancellation and recovery all apply per Run, and a Run that is retried after an eligible failure or a rewritten Goal keeps its history and records a separate Task Settlement for each terminal attempt. A Task can have several Runs, such as a follow-up after new input or a delegated attempt elsewhere. A Run is not tied to any container: the place its commands execute outlives it.
-_Avoid_: session, job, execution (unqualified), container, Sprint (considered and rejected in #1271)
+One Agent's participation in a Task, including pauses and recovery. Several concurrent Runs can use the same Agent version, and a replacement starts a new Run.
+_Avoid_: container, session
 
 **Current Wait** (#1848):
 What a Run is waiting for right now, such as a busy record, a reply or its Settle. It is shown while the Run waits and cleared when the Run moves on.
@@ -500,10 +606,6 @@ _Avoid_: blacklist, deny list
 The Node that created a Remote Grant. Its people follow and control the Run the grant started on the other Node; the other Node's people only pause and cancel it, and answer the asks about that Node's Federation Tool Allowance.
 _Avoid_: source node, asking node
 
-**Requester**:
-The person a Remote Grant acts for, whether they asked themselves or their Agent asked. It is the same person the started Run acts for. Others on the Home may hold authority over that Run without being its Requester.
-_Avoid_: owner, delegator
-
 **Registry**:
 The definitions of agents, models, tools, skills and other components that belong to one Tenant. There is no Registry shared between Tenants: a Tenant installs what it takes from the Marketplace or from a file as its own copy, and only built-in definitions are common to a Deployment.
 _Avoid_: shared registry, global registry, catalog
@@ -523,14 +625,6 @@ _Avoid_: setup wizard, admin agent, configuration bot
 **Subnode**:
 A group of agents that an agent creates inside its own Node to carry out one part of a larger Task, lasting until its creator dissolves it or the creating Run ends. It is not a Node: it has no identity or address of its own. Its members are agent versions approved on that Node, the creator's own agent among them if it chooses, and one of them, its leader, runs every Task given to the Subnode. Its members may use only what the creating Run, the Subnode's allowance and their own definitions all permit, and hand work only to each other, though they may write to the agent that created it. The creator and the members alike may add approved agents to it or remove idle ones. It has its own Workspace, which the creating Run may read and which stays readable with the creating Run's records once the Subnode ends. Once it ends, nothing new can be written to that Workspace, and no Agent can write to its Memory or ask a person anything from it. A Run that was working there can still end, and a person can still correct or delete that Memory. A Read Recheck of the creating Run crosses into that Workspace, though only the creating Run reads it directly. A Task the creating Run gives the Subnode reaches its members without a Read Recheck of what that Run had read, so withdrawing what that Run read does not stop them; anyone else who opens it is still checked. The other way does not hold: what a member writes to the creating Run stays bound to what that member read, so withdrawing it hides the message from everyone and stops the creating Run that received it. A Subnode never creates another Subnode. A Subnode Task may carry a range of the creating Run's Context Journal, which counts as that Run's read and which the members read only through Journal Query.
 _Avoid_: Crew, team, Node (a Subnode has no identity)
-
-**Agent Plugin**:
-A package in the open Agent Plugins format, carrying Skills and MCP servers, that an Agent version holds as a pinned copy, together with the exact packages its stdio MCP servers need, so that only that Agent's Runs can use them. It comes from a GitHub repository or from the Marketplace. It adds no definition of its own to the Tenant's Registry, and a changed copy needs a new Agent version.
-_Avoid_: plugin (unqualified)
-
-**Agent Plugin data**:
-The files an Agent Plugin's stdio MCP servers keep between Runs, one set per Scratch Space, Agent and Agent Plugin. Everyone allowed to use that Scratch Space shares it, as they share the space's content, and it survives new Agent versions and the space's wipes. It disappears with its Scratch Space or its Agent, and anyone allowed to use the space can clear it for one Agent Plugin.
-_Avoid_: plugin state (also used for session memory), plugin data (unqualified)
 
 **Marketplace**:
 The one place, operated by Aidash, where Publishers offer Listings that set up or extend a Tenant to every Deployment connected to it. A Self-hosted Deployment is connected only if its Deployment Administrators connect it, and nothing installed from it needs it to keep running. Tenants share definitions with each other only through it or through a file.
@@ -612,18 +706,6 @@ _Avoid_: helper image, Scratch Space execution image (supplies the guest root)
 A process that an Agent's command leaves running in the Execution Pod after the command returns, whether started on purpose or left behind by a command that finished. One started on purpose has a time limit and keeps its Execution Pod running until it ends or the limit passes; one left behind has no limit and keeps nothing running. It belongs to the Run that started it, is listed with that Run, and its output can be read later. A person or an Agent can stop it, and it stops when that Run is cancelled or its authority to read what it read is revoked, but not when the Run completes.
 _Avoid_: daemon, detached job, orphan process
 
-**External service**:
-A definition of one secure Web address that Sandboxed code may reach through the Egress gateway using the methods it allows. The gateway can attach a Tenant Secret or the Run owner's OAuth access token. A Tenant defines its own and makes it available to a Scratch Space, whose users' Agents may then all use it; no Agent definition names one, and only code in an Execution Pod can reach one. It is usable there only through a Catalog Approval that covers the Scratch Space's Node and is not limited to certain users or Agents, and always in the newest version so approved. Withdrawing that approval, or taking the service off the Scratch Space, also stops requests already under way. Approving one admits anything the code sends to it.
-_Avoid_: egress allowlist, allowed domain, proxy target, Agent's External service binding
-
-**Egress gateway**:
-The only destination an Execution Pod can reach. It lets code reach the hosts its Scratch Space allows, recording the host and the bytes, and forwards requests to the External services available to that Scratch Space, attaching their configured credentials and recording each request.
-_Avoid_: proxy (unqualified), NAT, sandbox network
-
-**Host connection**:
-One connection that Sandboxed code makes through the Egress gateway to a host its Scratch Space allows. Aidash records its host, its bytes and the Run whose code made it, not its contents, and attaches no Tenant Secret, unlike a request to an External service. The Run is what the code says it is: code in a shared Execution Pod can claim another Run, so the record is not a security boundary.
-_Avoid_: proxy connection, tunnel, HTTPS proxy
-
 **Run Credential**:
 The secret that processes a Run starts in an Execution Pod present to the Egress gateway, so the gateway can name the Run and refuse it once the Run is stopped or refused. It authorizes traffic; it does not identify a command, so a resent command may carry a different one. A Run may hold more than one at a time.
 _Avoid_: proxy credential, egress token, Run token
@@ -701,6 +783,8 @@ _Avoid_: preview (unqualified), preview environment (an Environment), port forwa
 **Preview gateway**:
 The only way into an Execution Pod or an App Pod. It admits a person allowed to view a Live preview or a Tenant App, forwards their browser's requests to that preview's Web server or App Server (with `Partitioned` cookies, `Sec-Fetch-Site: same-origin` write guards, HTMX/`Last-Event-ID` forwarding and Pod-less `static/` serving for apps), and serves `/_aidash/events` pointer-only SSE streams directly.
 _Avoid_: ingress, reverse proxy (unqualified), tunnel
+
+### Installed applications (previous model)
 
 **Tenant App** (#1658; ADR 0250):
 A versioned web application definition in a Tenant's Registry, built in by Aidash, installed from the Marketplace as a Listing, or written or customized by the Tenant Configurator. Each version packages an App Server, HTMX pages, pre-built CSS, `static/` assets, a settings JSON Schema, unified Declared Effects and optional bundled Python or TypeScript (Deno) Script tools (`<app>.<tool>`) and Duty templates. Built-in apps need no Catalog Approval; every other app is approved per version.
@@ -951,21 +1035,11 @@ _Avoid_: offload learning, learn job (unqualified)
 **Closing Extraction**:
 The Phase 1 Dreaming pass for a completed or failed Run. It extracts a Memory Episode from the Run's eligible Context Journal (reading offloaded ranges in bounded slices when needed) without a separate offload-time extraction pass. When the last accepted provider request is still available and compatible with the authorized route, the pass may replay its prefix as an optimization.
 
-**Built-in Memory**:
-The Tenant's collection of versioned Memory Documents maintained by Dreaming and Agent Memory Edits across three Memory Scopes (Personal, Node and Tenant), navigated progressively through Memory Indexes and Memory Lookup. Each document preserves optional category tags (`Fact`, `Preference`, `Procedure`, `Failure`), temporal validity, durable human-confirmed amendments and conflicting evidence, and is immediately revoked and regenerated from surviving Memory Episodes, amendments and current sources when a contributing source is deleted, unshared or loses access.
-_Avoid_: default memory, preinstalled memory, Dreaming Memory, Hindsight (the upstream project)
+### Memory partitions and learning (previous model)
 
 **Node-shared Memory** (superseded by Memory Scope):
 The former name for the Node-scoped portion of Built-in Memory, now one of the three Memory Scopes (Personal, Node and Tenant).
 _Avoid_: Tenant-public memory, Agent-private memory (for this scope)
-
-**Dreaming**:
-Background extraction, synthesis, compression and pruning that distills eligible sources into Memory Episodes and maintains Memory Indexes, Memory Topics and Skill or Playbook candidates within each Memory Scope.
-_Avoid_: memory consolidation, background synthesis
-
-**Memory Scope**:
-One of the three visibility boundaries for Memory Documents — Personal (partitioned per individual subject across their Agents, per Duty Thread generation, or per Home Remote Grant participant), Node or Tenant — governing bodies, indexes, snippets and candidates, with no separate restricted scope.
-_Avoid_: memory bank, restricted memory
 
 **Memory Document**:
 A versioned Markdown record addressed by a virtual path within a Memory Scope: a Memory Index, Memory Topic or Memory Episode.
@@ -994,14 +1068,6 @@ _Avoid_: memory consolidation, claim reconciliation, dreaming judge
 **Fact Supersession**:
 An independent, role-tagged provenance record from Memory Reconciliation stating that one Episode Fact completely replaces or duplicates another, excluding the superseded Episode Fact from Memory Topic synthesis without mutating its Memory Episode and reverting dynamically if the winning provenance is revoked or a person pins the superseded fact via Undo.
 _Avoid_: claim supersession, unit overwrite, retraction
-
-**Memory Lookup**:
-The Internal Preinstalled read-only progressive navigation tools (`memory_list`, bounded POSIX Extended Regular Expression subset `memory_grep` with cursor pagination, and line-range `memory_read`) an Agent uses in parallel `Tool Batch` calls to inspect authorized Memory Documents.
-_Avoid_: Recall (collides with Marketplace Recall), Memory REPL, Journal Query
-
-**Memory Edit**:
-The Internal Preinstalled structured editing interface an Agent uses within its authorized Memory Scope (and non-escalating source boundary, serialized per document path) to create, amend, replace sections, mark superseded entries or propose verification in Memory Documents, keeping bounded snapshots and durable host-verified human amendments rather than destructive deletion; humans update Memory Document text through Agents rather than direct editing.
-_Avoid_: retain, direct user edit
 
 **Episode Promotion**:
 A person's opt-in action to grant a previewed and optionally edited Memory Episode from a Personal Run into the Node or Tenant Memory Scope under a distinct sharing grant, forbidden when the Run read third-party restricted sources and immediately reversible through a host unshare control.
@@ -1074,10 +1140,6 @@ _Avoid_: Parallel group, wave, fan-out
 The number of one Run's tool calls executing at once. Runs share the process's slots for batched calls. `AIDASH_TOOL_PARALLELISM` sets the process ceiling from 1 to 4 and defaults to 1. The server fixes the internal Run ceiling at 64.
 _Avoid_: Concurrency (unqualified), worker slots
 
-**Tool call approval**:
-An eligible person's authorization for one exact call of a Tenant's HTTP or MCP tool or of Page reading, which the Run waits for and then makes. It is decided by an Eligible approver and may be given once or as a Run grant. A call to a remote MCP server of an Agent Plugin needs one too; a call to its stdio MCP server does not, because that server is Sandboxed.
-_Avoid_: External approval, workbench approval, external write approval
-
 **Read-only operation**:
 An operation of a Tenant's HTTP or MCP tool definition that the definition's version declares to change nothing outside Aidash, so its calls need no Tool call approval. What an MCP server says about its own tools never makes one, and it implies no Concurrency safety. A tool of an Agent Plugin's remote MCP server becomes one when the Agent version declares it together with the digest of the input schema it was declared against.
 _Avoid_: Read-only hint, safe tool
@@ -1091,12 +1153,8 @@ A call of a Tenant's HTTP or MCP tool, or of an Agent Plugin's MCP server, whose
 _Avoid_: tool outage, external error
 
 **Uncertain Call**:
-A tool call that may have reached its service but whose outcome Aidash never learned, because the worker stopped or the answer was lost after the request was sent. A replay-safe tool is called again under the same idempotency key; any other tool waits for a person to reconcile what the service did, told which of the two happened. Once #2199 lands, Aidash first consults its own records for such a tool, then leaves the check to the Agent when the tool names the Agent as its checker and the Run can read what is in question, and only otherwise waits for a person (ADR 0258).
+A call that may have changed something outside Aidash and whose outcome is still unknown. The Task needs to establish what happened before anyone repeats that action.
 _Avoid_: unfinished invocation, maybe-completed call
-
-**Unrecorded Call**:
-A tool call whose Run ended, or moved on without returning to it, before Aidash recorded its outcome. Nobody reconciles it and it is never made again; when the tool is not replay-safe, the Run's error says the call may have partly happened. Unlike an Uncertain Call, no Run waits on it.
-_Avoid_: abandoned call, orphaned invocation, stale invocation
 
 **Time Limit**:
 How long a command or Python cell may run, counted from the moment it starts. Preparing its sandbox does not count.
@@ -1182,14 +1240,10 @@ _Avoid_: Designated approver, approver (unqualified), reviewer, approval group
 An approver's decision to admit a Run's later requests of the same kind to the same destination until it expires. For Page reading the destination is the page's host, so the grant covers later pages and parts on that host the approver has not seen, and it also ends at the Run's next user input. For a call of a Tenant's tool the destination is one operation of the tool, and new user input does not end it. For a Sampling approval the destination is one MCP server of an Agent Plugin, and new user input does not end it either.
 _Avoid_: standing approval, allowlist, allow for this Run (the button, not the record)
 
-### Completion
+### Shared working files (previous model)
 
 **Working Area** (retired, #1019):
 The former file store and Run queue. Nodes now provide Scratch Space for work in progress and Drive for versioned files.
-
-**Scratch Space**:
-A disposable place where Agents actually work: they install tools, download data and keep build output there across commands and Tasks. Every Node has one that its Threads, Duties and Subnodes share, and anyone who may give work to the Node can see it; a separate named one can be made in the Node for work that must be kept apart, and a person picks it when starting a Thread. A Card's nested Threads and Subnodes work in the space its top-level Thread picked, and the Conductor cannot change it. Nothing in it is kept as a File version and nothing wipes it on a timer: its content goes only when someone clears it or its Node goes. What should outlive it is published to a Drive.
-_Avoid_: shared workspace, scratch (unqualified), temp folder, sandbox, desk (an analogy only)
 
 **Default Scratch Space**:
 The Scratch Space available to people who can give work to a Node and to its administrators. It holds the Node's shared files and the working folders for its Threads and Duties.
@@ -1198,6 +1252,25 @@ The Scratch Space available to people who can give work to a Node and to its adm
 A Scratch Space on a Node shared by its creator and explicit members. A Thread can select it when it starts.
 
 ### Collaboration
+
+**Message**:
+A contribution to a Task, such as a conversation, a statement of intended work, a fact, an observation, a failure, a suggestion, a change summary or a system notice.
+
+**Board**:
+A view of a Task's Messages that brings together ongoing work, findings, suggestions and results.
+
+**Notice**:
+An update brought to an Agent's attention, such as a direct question or a summary of changes on the Board.
+
+**Work Claim**:
+A Run's announcement that it is taking on part of a Task. An exclusive Work Claim reserves a precisely identified part for a limited time, while exploratory work remains open to peers.
+
+**Completion Candidate**:
+A proposed answer to a particular version of a Task's Goal, together with the exact Artifact versions submitted for judgment. Sharing a draft alone does not submit it.
+
+**Goal judge**:
+An independent Agent that investigates whether a Completion Candidate meets the Goal. It reports defects to the Board and asks a person about unresolved questions.
+_Avoid_: Approval Judge, Completion Gate
 
 **Thread**:
 The ordered exchange inside one Workspace where a person requests work, answers questions, decides approvals, receives Deliverables and asks for corrections. Tasks, Runs, approvals and Drive Versions are referred to from it, never copied into it. Each message records its sender: a person, or the Agent whose Run wrote it, never the person who started that Run.
@@ -1214,10 +1287,6 @@ _Avoid_: ACP server, MCP server (unqualified), outward adapter, connector
 **External harness**:
 An agent program, such as Claude Code, Codex or Antigravity, that Aidash drives over the Agent Client Protocol either through tool delegation from an Aidash Agent or directly for an External Agent Participant.
 _Avoid_: Harness Bridge, model provider
-
-**External Agent** (ADRs 0187, 0193, 0252 and 0279):
-An approved Registry definition that binds one External harness with its optional model and guidance to run directly as a Topology Participant without a wrapper Aidash model, and the work-history actor that performs work through an External harness. Each run executes in a gVisor-isolated ACP Pod that talks to Aidash under Run-scoped authority and uses either an External Agent Profile or an API-key Gateway depending on the Deployment Offering.
-_Avoid_: CLI wrapper, host agent, BYOK agent, wrapper agent
 
 **External Agent Profile** (ADRs 0252 and 0279):
 The Tenant-scoped boundary of one requester and one External harness that owns sign-in credentials, credential generations, coalesced sign-in or API-key holds, and shared subscription allowance outages, kept separate from per-Run ACP session state. Runs on one profile are serialized until a recorded refresh-token test shows that concurrent runs do not invalidate the stored credentials. How the profile authenticates is fixed by the Deployment Offering and the harness.
@@ -1271,9 +1340,11 @@ _Avoid_: reindex (same model), migration (schema)
 A current administrator's separate consent to risk a second charge for part of a switch they have authority to make. An explicit refusal cancels that switch, while an unanswered request keeps new paid work for it on hold.
 _Avoid_: Drive indexing confirmation, estimate approval
 
-**Deliverable** (updated for #2075):
-A result a Task produces, assigned an immutable identity at generation time and verified by content digest; Drive versions, Fold targets, Completion Message attachments, deliveries and Outside Versions attach to that identity as each stage commits.
-_Avoid_: artifact, output, result (unqualified)
+**Artifact**:
+A shared work product with identifiable, immutable versions. A Run can share a version while the Task is still in progress.
+
+**Deliverable**:
+The set of Artifact versions accepted as the final result of a Task.
 
 **Correction Request**:
 A person's request in a Thread to change one Deliverable, naming the exact Drive Versions it concerns. It starts a new Task that records what it corrects; the corrected Drive Versions stay as they were, and nothing the earlier Task did outside Aidash is repeated or approved again without a fresh approval.
@@ -1329,10 +1400,6 @@ _Avoid_: setup wizard, first-run admin, initial operator
 One Agent's unbroken stretch of work on one Task, from waking until it goes to sleep. It ends when the Task enters a wait the Agent cannot move forward itself, such as a person's answer, an outside result or a child Task, so one Task may span many Stints; input that arrives while it is awake and a takeover after a crash stay inside it.
 _Avoid_: Run (its former name), session, shift, activation
 
-**Duty**:
-A standing responsibility in a Node that one Agent, one Playbook or the Conductor carries out for the person who set it up, with its mission, procedure, triggers, routing, budget, memory and its own Thread. It never completes and has no authority of its own: every Task it starts acts for its requester, and it stops when that person leaves until its named successor takes it over, becoming its requester while it stays stopped. Deleting its Thread stops it too; its requester's next edit or resume opens a new Thread for it, without the old Thread's memory. Its Tasks work in the Node's Scratch Space unless it names one of the Node's named spaces its requester may use (#1274). Deleting that named space stops it, as does its requester no longer being allowed to use it; it resumes only once it names a space its requester may use. A Node may hold any number of Duties.
-_Avoid_: post, role, standing task, routine, watcher (one of its parts)
-
 **Duty Seat** (#1659; ADR 0266):
 A Duty a Topology holds as part of a team. Aidash creates it when the team starts, for the person the Thread works for, and ends it for good with the Thread. A Topology may also name a standing Duty, one that person already has, which outlives the Thread.
 _Avoid_: temporary Duty, setup Task, Duty observation, Participant (a Duty Seat has no place in the team's Threads)
@@ -1349,25 +1416,12 @@ _Avoid_: system prompt, global prompt, company policy (the Tenant's policy decid
 Standing directions for every Agent working in one Node, which only that Node's administrators change. They rank below Tenant Instructions and above the Agent definition's instructions.
 _Avoid_: system prompt, department prompt, Node goal
 
-**Duty Trigger** (#1656; ADR 0214):
-A Duty's subscription to events, narrowed by where they come from, which also says what happens to an event that arrives while the Duty is busy. The sources are a time, a request arriving at its webhook, a Watcher's finding, an event sent in a Node or from another Node, the completion of another Duty's Task, a Delayed Event and committed data changes (`data_change`, #1655; ADR 0247). A `data_change` trigger may carry one search condition evaluated at delivery as the Duty's Requester; a non-matching event is recorded as filtered and starts nothing.
-_Avoid_: Schedule (now one kind of Duty Trigger), cron job, hook, subscription (as a thing apart from a Duty)
-
-**Watcher**:
-A script of a Duty that looks at an outside service on its own schedule and turns what it finds into events for the Duty.
-_Avoid_: poller, monitor, Agent (a Watcher uses no model)
-
-**Router**:
-The script of a Duty that decides, for each event no Task has booked, whether to drop it, act on it itself, give it to an open Task or start a new Task; a Duty without one starts a new Task per event.
-_Avoid_: dispatcher, filter, rule
-
 **Delayed Event** (#1656; ADR 0214):
 An event that carries the time at which it is delivered, once. Sending it again under the same topic and key replaces the one still waiting. Aidash concludes nothing from it: whoever receives it looks at the data then and decides whether something is missing.
 _Avoid_: timer, timeout, reminder, expectation, scheduled event (a time is a Duty Trigger)
 
 **Budget**:
-An optional spending allowance on a Tenant, Node, Duty or person, per month or in total, with an optional Soft Limit that mails chosen recipients and an optional Hard Limit that stops, or puts to sleep, the work it covers. What an Agent creates draws on its creator's Budget.
-_Avoid_: quota, token budget, spend cap
+A monetary spending limit for a Workspace or a Task. All Runs and Goal judgments on a Task draw on its Workspace Budget and any limit set for the Task.
 
 **Drive**:
 A Node's collection of versioned files. A person who may give work to the Node can publish directly, and a Task can publish during its work. An open Drive is readable within the Tenant, while a private folder is visible only to its owner and the Node's administrators.
@@ -1381,21 +1435,7 @@ _Avoid_: Working Area File, Thread Attachment, Reference File
 The contents of a Drive after one publication, with its author and the Task when one published it. A Deliverable names its Task's Drive Versions and the paths it changed.
 _Avoid_: Working Area revision, Outside Version
 
-**Collection** (#1655; ADR 0247):
-A named store of versioned JSON Records inside one Node, created with no pre-declared schema and no migration, with optional Collection Rules and an optional version-retention period. Deleting a Collection hides it immediately and removes its content after 30 days, until which a Node Administrator can restore it.
-_Avoid_: table, database, Drive, Library, Memory
-
-**Record** (#1655; ADR 0247):
-One JSON document inside a Collection, carrying an id, a monotonically increasing version number, who changed it and when, and its Record Versions. Updates apply RFC 7396 JSON Merge Patch checked against an expected version; a deleted Record leaves a `"deleted"` Record Version and can be restored for 90 days.
-_Avoid_: row, document, item, Drive File
-
-**Record Version** (#1655; ADR 0247):
-An immutable snapshot of a Record after one insert, update, delete or restore, storing its data, changed fields, actor, time, provenance (Run, Tenant App version, Script tool version and causing event) and optional evidence references (a Drive Version, an event or a URL). Readable under the caller's current access; every version of a live Record is kept unless its Collection sets a retention period.
-_Avoid_: revision (when referring to the stored snapshot), audit log, Drive Version
-
-**Collection Rule** (#1655; ADR 0247):
-An optional constraint on one field path of a Collection: `unique`, `required`, `type` (`text`, `number`, `integer`, `boolean` or `datetime`) or same-Node `reference`. Rules apply to new writes without rewriting existing data; existing violations can be listed, and adding a `unique` rule is refused while duplicates exist.
-_Avoid_: schema, migration, SQL constraint, foreign key
+### Application data access (previous model)
 
 **Aidash data** (#1866; ADR 0248):
 The eight read-only kinds of data Aidash itself keeps—`tasks`, `runs`, `drive`, `people`, `duties`, `decisions`, `spend` and allowlisted `settings`—exposed through the App API under the acting person's authority, unified Declared Effects and Placement scope, never written by apps or scripts.
@@ -1408,14 +1448,6 @@ _Avoid_: REST data API, dynamic GraphQL schema, internal admin API
 **Instruction precedence** (supersedes the earlier entry, #1010):
 The order in which a model resolves conflicting directions: the Harness Contract, then human answers, then Tenant Instructions, then Node Instructions, then the Agent definition's instructions and Skills, then a Duty's mission and procedure, then the task and its messages, then Repository rules, then data, which never directs. It shapes only how work is done; runtime authorization alone decides what may execute.
 _Avoid_: priority, override order, trust order
-
-**Goal** (ADR 0274):
-The completion condition set by a Task's requester, its Duty's procedure or the Agent that created it. For an Item Task it applies to the combined result.
-_Avoid_: Completion Condition, Duty Goal, Completion Policy, acceptance criteria
-
-**Goal judge** (ADRs 0161, 0273 and 0274):
-An independent Agent that assesses whether a Goal is met, not yet met or impossible. It can investigate evidence for an ordinary Task or a Work Queue Item without changing the work under review, and considers available observations without treating a missing record as proof of failure.
-_Avoid_: Approval Judge, Completion Gate
 
 **Goal Scope** (ADR 0238):
 The typed boundary of what a Goal judge evaluates, either one standalone Task or one Work Queue Item with its own instruction, assigned inputs, and whether its Completion Criteria came from the queue or an item override. A shared queue criterion binds the judge to the target item's own work and never requires sibling items' deliverables.
@@ -1467,9 +1499,8 @@ _Avoid_: managed Thread, orchestrated Thread
 A top-level Thread without a Conductor: one started with an Agent as its Thread target, a Duty's Thread, or the Tenant Configurator's Thread. It keeps the behaviour of ADR 0140, and exists only until stage 3 of #1271.
 _Avoid_: legacy Thread, plain Thread
 
-**Participant** (Agents from stage 1; External Agents, people and other Nodes from stage 3; ADR 0192, ADR 0193):
-A person, an approved Agent, an approved External Agent, or another Node that takes part in a Thread. A Topology Participant references the definition by identifier and states why it is placed there; Agent instructions, roles, tools, Secrets, and models live on the Registry definition, while work-specific instructions belong to the Task. The Conductor names a model only for an Agent whose definition leaves the model unset.
-_Avoid_: member (a Tenant's member), subscriber, Draft Agent
+**Participant**:
+A person or Agent taking part in a Task. Each Agent's participation is identified by its Run.
 
 **Conductor** (from stage 1):
 The Built-in agent of a top-level Thread that proposes the Goal for the requester to approve, breaks the request into Tasks and decides each Task's Topology and Work Queue declarations. It checks the returned work against the Goal before an independent Judge assesses the final answer. It never does the work itself and never rewrites an Agent definition.
@@ -1704,15 +1735,7 @@ _Avoid_: mesh (its former Node-wide form), topology view, Federation graph, Agen
 The history of a Card in Graph View, including the Topology, execution state, deliveries and Recipient Decisions of a selected Work Queue Item at a given point in time.
 _Avoid_: rerun, retry
 
-### Script tools and Apps
-
-**Script tool** (#1657; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
-A versioned Tool written in Python, Shell, or TypeScript (Deno) that runs inside a sandboxed Execution Pod and declares its Declared Effects up front. A Script tool must pass every deterministic example test before registration.
-_Avoid_: inline script (a Duty Router or Watcher script restricted to Records), macro, plugin
-
-**Script SDK** (#1657; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
-The `aidash` client library (Python, TypeScript, and Shell CLI) inside Execution Pods that calls the App API over `http://api.aidash.internal` using per-command credentials.
-_Avoid_: agent SDK, direct database client
+### Script tools and applications (previous model)
 
 **Script Runner** (#1657; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
 The model-less built-in agent (`aidash.script-runner`) that executes direct Script tool invocations ("try it" and API runs) under the caller's own authority.
@@ -1730,7 +1753,7 @@ _Avoid_: cross-Node permission, Tenant-wide access
 A transient Agent drafted inside a Tenant's Generation Policy by a Script tool calling `aidash.agent.run` or `start` with a `policyId` and `reason`.
 _Avoid_: anonymous agent, subagent
 
-### Reports
+### Reports (previous model)
 
 **KGI**:
 A business result a person sets for a Tenant or a Node, with a target, kept as a Record in that Node's `kgi` Collection (Tenant KGIs live in the Tenant's default Node). Its number comes only from Aidash's records, a Marketplace measurement, a certified script or a person's entry, never from a number a model wrote. A Tenant and each Node hold only as many as the Tenant's limit allows.

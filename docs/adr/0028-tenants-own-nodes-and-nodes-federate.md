@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # Tenants own Nodes, and every Node-to-Node exchange is Federation
 
 Until now one Deployment was one Node: a single federation identity whose

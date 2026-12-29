@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # A Scratch Space reaches its External services through its proxy, and no Agent binds them
 
 Decided on 2026-11-16 (#738). ADR 0111 made External services available to a Scratch Space instead of bound to a Run, and ADR 0136 gave each process in an Execution Pod a proxy credential for its Run. Until now the only admission for an External service was the legacy `/v1/<operation-token>/<service>/<path>` route. Its token belonged to one Runner operation, its limits were per operation, and it checked the Agent's own binding to the service. No Pod process could use it.

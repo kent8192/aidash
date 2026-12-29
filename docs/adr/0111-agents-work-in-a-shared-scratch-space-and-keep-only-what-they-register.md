@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # Agents work in a shared Scratch Space and keep only what they register
 
 Decided on 2026-11-02 for #697. Agents work in a **Scratch Space**: a named, persistent but disposable disk with its own settings, which a person picks when starting a conversation and which everyone allowed to use it shares. Each Scratch Space has one long-running, gVisor-isolated Execution Pod, from the image its settings name, in which every command, interpreter session, stdio MCP server and Live preview of its Agents runs. A Working Area keeps only what an Agent explicitly registers from the Scratch Space, in content-addressed object storage. Strict guarantees (exact content, versions, sharing, recovery, Checks) apply to that registered content alone. The Pod reaches the hosts its Scratch Space allows through an HTTPS proxy that records the host and the bytes. Tenant Secrets still never enter a Pod: the Egress gateway attaches them for the External services available to the Scratch Space.

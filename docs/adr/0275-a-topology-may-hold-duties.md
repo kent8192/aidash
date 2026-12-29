@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # A Topology may hold Duties
 
 Decided on 2026-12-13 and 2026-12-23 in the grillings of #1659 (decisions 5 to 8, 12 and 14). A team often needs something that keeps watching while it works: a mailbox that receives the reply, a check that runs every hour. Until now the Conductor added a setup Task whose Agent created a Duty by hand and named the awaited event in `duty_observation` ([ADR 0177](0177-tasks-choose-their-own-topologies-and-declare-dependencies.md)). The Duty was missing from the document, so nobody could read which one a team relied on, a Playbook could not carry it, and nothing ended it when the work was over.

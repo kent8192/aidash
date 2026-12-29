@@ -1,0 +1,59 @@
+---
+status: accepted
+---
+
+# Duties deliver events to ordinary Tasks
+
+A Duty describes when to act, the Goal, the input and the execution
+limits. A schedule, webhook, Workspace event or polling result can
+activate it. Treat event content as data. It cannot choose a new
+Requester, grant access or rewrite a Goal.
+
+## Enabling unattended work
+
+An Agent may draft a Duty. The Requester reviews the purpose, frequency,
+Connections and Budget before enabling it. The Owner can stop it. If
+the Requester leaves, stop until another person explicitly takes over
+and resumes it. Use the [Workspace Budget](0282-sharing-and-spending-follow-the-workspace.md)
+and the usual Task limits.
+
+Only the Owner can grant advance consent to a recurring external action.
+Specify its Connection, destination, operation, target and expiration.
+Outside that grant, apply [ordinary consent](0286-connections-and-plugins-use-workspace-access.md).
+Recheck the grant and access at execution time.
+
+## Delivery
+
+A Watcher can poll a permitted Connection without a model call.
+Record each event before acting on it. Deduplicate retries of the same
+event. Deliver matching input to an existing explicit wait once. For
+other events, run any configured Duty filter without invoking a model.
+Record filtered events without starting work. Start one ordinary Task
+for each eligible delivery using the same entry point as a direct
+request. Retain distinct events in order while the Duty is busy. Only
+an explicit setting for state updates may keep just the latest pending
+value per key. Keep the event history even when updates are combined.
+
+Keep delivery separate from Agent decisions about work. The host handles
+timers, delivery retries and stall detection. It must make eligible work
+visible to [Kubernetes](0284-scale-execution-capacity-independently-of-participation.md)
+even when no Worker is running.
+
+## Notices
+
+Enforce stops, loss of access and Budget limits immediately, even if
+no Agent reads a Notice. Present direct questions and mentions on the
+next turn, summarize unread Board changes and leave detailed records
+searchable on demand. Keep Notices separate from tool results. Showing
+a Notice does not prove an Agent acted on it.
+
+## Checks
+
+1. Deliver the same event twice to a waiting Task. Resume it once with
+   no new Task. Two distinct requests during a busy period must both run.
+2. Replay two state updates for one key and one for another. Only a Duty
+   configured to combine updates may drop the intermediate delivery.
+3. Remove the Requester or expire advance consent between enqueueing
+   and execution. No pending event may exercise the old authority.
+4. Deliver a mention during a tool call. Its recorded result stays
+   unchanged. A stop during the same call applies without another turn.

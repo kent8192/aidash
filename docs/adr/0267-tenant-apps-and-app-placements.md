@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # Tenant Apps and App Placements
 
 Decided on 2026-12-13 and revised on 2026-12-16, 2026-12-19 and 2026-12-23 in the grilling on systems a Tenant builds for itself (umbrella Issue #1654; #1658 decisions 1 to 50). A Live preview (#405) lets a person inspect a Web server inside a Run's Execution Pod, but teams also need a stable entry point that survives the creating Thread, Run, and disposable Scratch Space. Aidash therefore serves built-in, Marketplace and Configurator-written **Tenant Apps** inside the dashboard, placed and configured through **App Placements**, with each package supplying its own App Server and running isolated in an **App Pod** behind the Preview gateway.

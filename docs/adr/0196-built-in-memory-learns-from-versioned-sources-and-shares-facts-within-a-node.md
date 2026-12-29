@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: deprecated
 ---
 
 # Built-in Memory learns from versioned sources and shares facts within a Node

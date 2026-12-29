@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # Saved Topologies replace the Agent target and the Cluster
 
 Decided on 2026-12-01 and 2026-12-02 in the topology grilling (#1271, decisions 12, 18, 30, 31 and 34 to 37). ADR 0173 makes every request a Thread with a Conductor, and ADR 0175 makes every team a Topology document. Three things still name an Agent directly: a Thread started with an Agent target, a Duty, and the Tenant Configurator. A Cluster, a Registry definition that names a coordinating Agent, is no longer a Thread target and remains only as a Registry kind. Work for another Node is a Remote Grant for one Agent version, and it cannot be given from inside a Subnode (ADR 0110).

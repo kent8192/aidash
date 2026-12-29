@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # A Duty may hand work to the Conductor
 
 Decided on 2026-12-13 and 2026-12-23 in the grillings of #1659 (decisions 1 to 4, 9, 15, 16 and 20). A Duty names an Agent or a Playbook, and both fix the team before the work is known. A Duty that watches something meets cases nobody has described: the invoice is missing for a new reason, the check fails in an unfamiliar way. The Conductor can choose a team for such a case, but until now only a person's request reached it, with a person approving its Goal.

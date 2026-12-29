@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: deprecated
 ---
 
 # Conductor Requests, typed tool continuations, and verified Conductor waits

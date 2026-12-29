@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # Shadow approval observation is independent of Auto enforcement
 
 Decided on 2026-10-23 for #103 and #109. A Tenant may explicitly select an exact, Catalog-approved Shadow approval Decider to observe the approvals its people decide. Observation is independent of the person's Approval Mode and Rules and does not change, settle or withhold the protected call. Existing Auto enforcement, Tenant ceilings and designated-approver checks remain governed by ADR 0076 and ADR 0077.

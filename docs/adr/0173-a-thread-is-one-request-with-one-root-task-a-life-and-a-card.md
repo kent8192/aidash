@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # A Thread is one request, with one Root Task, a life of its own and a Card
 
 Decided on 2026-12-01 and 2026-12-02 in the topology grilling (#1271, decisions 1 to 12 and 37 to 40). ADR 0140 made the Thread the container that took over from the Workspace: every Task belongs to one, and a Thread "may hold several Root Tasks over time". A person had to name an Agent to start one, a Duty kept one Thread for all its Tasks, and nothing showed what the Threads of a Node were doing. Messages between Agents were written into a Thread but delivered along the Task tree, so a Thread recorded an exchange without carrying it.

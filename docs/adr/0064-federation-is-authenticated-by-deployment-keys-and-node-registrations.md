@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # Federation is authenticated by Deployment Keys and Node Registrations, not by shared Peer Credentials
 
 Federation used one shared bearer secret per pair of Deployments (a Peer Credential), which only

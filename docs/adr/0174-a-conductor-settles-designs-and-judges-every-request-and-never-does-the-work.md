@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # A Conductor settles, designs and judges every request, and never does the work
 
 Decided on 2026-12-01 and 2026-12-02 in the topology grilling (#1271, decisions 13 to 20 and 28). A person had to choose an Agent before saying what they wanted, so they had to know which Agent fitted. The Agent they chose then both split the work and did part of it. In a run on 2026-11-28 and 29 a coordinating Agent that only dealt work out and waited used 7.7 M input tokens against 10.8 M for its three workers, most of it in a wait loop (#1191, #1185). A team could use only what its creating Run could (ADR 0110), so an Agent that organised others needed every tool they needed.

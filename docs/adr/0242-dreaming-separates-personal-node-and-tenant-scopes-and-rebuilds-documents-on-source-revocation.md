@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: deprecated
 ---
 
 # Dreaming separates Personal, Node and Tenant scopes and rebuilds documents on source revocation

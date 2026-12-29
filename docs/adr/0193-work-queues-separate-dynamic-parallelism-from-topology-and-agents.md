@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: deprecated
 ---
 
 # 0193. Work Queues separate dynamic parallelism from Topology structure and Agent definitions

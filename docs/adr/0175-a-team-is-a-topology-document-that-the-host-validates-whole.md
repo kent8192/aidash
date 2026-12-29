@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # A team is a Topology document that the host validates whole
 
 Amended by ADR 0207 (2026-12-11): the document names no shape. The host neither expands nor compares a shape, refuses nothing by stage, and the Graph View draws no region per shape; intended cycles are declared by Back Passes on the Threads.

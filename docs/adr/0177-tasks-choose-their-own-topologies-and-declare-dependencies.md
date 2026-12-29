@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # Each Task can have its own Topology and declare what it waits for
 
 [ADR 0216](0216-return-held-work-before-failing-a-team.md) amends how the host handles a Participant that ends while holding work.

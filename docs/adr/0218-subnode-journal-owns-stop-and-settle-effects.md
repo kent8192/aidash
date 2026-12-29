@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: deprecated
 ---
 
 # Subnode Journal owns Stop, Settle and Finished effects

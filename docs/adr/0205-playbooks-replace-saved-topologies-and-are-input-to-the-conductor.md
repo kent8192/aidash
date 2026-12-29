@@ -1,3 +1,7 @@
+---
+status: deprecated
+---
+
 # Playbooks replace saved Topologies and are input to the Conductor
 
 Decided on 2026-12-10 and 2026-12-11 in the Playbook grilling (#1497, decisions 1 to 21). ADR 0176 lets a person save one Topology in the Registry and start a Thread or a Duty with it, and the host applies it exactly as saved. That gives repeatability, but nothing that carries how people who know a kind of work structure it: which Tasks to split out, in what order, and with which seats. A saved Topology also names Agent versions that another Tenant does not have, so it cannot be distributed.

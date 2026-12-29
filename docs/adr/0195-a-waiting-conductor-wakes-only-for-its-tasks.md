@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: deprecated
 ---
 
 # 0195. A waiting Conductor wakes only for changes to its Tasks, and a member that returns its work ends its Task
