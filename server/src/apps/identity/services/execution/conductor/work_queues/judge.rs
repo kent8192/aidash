@@ -5141,6 +5141,9 @@ async fn prepare_judge_call(
 					return Ok(None);
 				}
 				let mut timeout = std::time::Duration::from_secs(120);
+				let meta_index = checkpoint.as_ref().map_or(attempt_index, |p| {
+					u8::try_from(p.state.attempts.len()).unwrap_or(u8::MAX)
+				});
 				if let Some(p) = checkpoint.as_mut() {
 					timeout = timeout.min(std::time::Duration::from_millis(p.state.remaining().1));
 					let before = (!first).then(|| p.clone());
@@ -5173,7 +5176,7 @@ async fn prepare_judge_call(
 					&mut **access.tx,
 					&tenant,
 					candidate.creator_run_id,
-					&candidate.attempt_meta_key(attempt_index),
+					&candidate.attempt_meta_key(meta_index),
 					&candidate.receipt_identity(),
 					serde_json::to_value(JudgeAttemptMeta {
 						model: model.clone(),
